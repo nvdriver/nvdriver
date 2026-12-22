@@ -4655,6 +4655,7 @@ impl LiveEngine {
                 // Bring-up probe: stash the aliased compute method-init list
                 // (0xb197 -> 0xb1c0 per entry) for the poll-path live replay.
                 if out.status == NvStatus::OK {
+                    // Bring-up note: stash reached (0x4d58_0bd2 = entry count).
                     let dst = unsafe { &mut *ptr::addr_of_mut!(ALIAS_LIST) };
                     let mut n = 0usize;
                     for chunk in lists.sw_method_init.as_chunks::<8>().0 {
@@ -4674,6 +4675,13 @@ impl LiveEngine {
                         n += 8;
                     }
                     ALIAS_LEN.store(n as u32, Ordering::Relaxed);
+                    unsafe {
+                        nv_rs_bringup_note(pci, 0x4d58_0bd2, n as u32);
+                    }
+                } else {
+                    unsafe {
+                        nv_rs_bringup_note(pci, 0x4d58_0bd3, out.status.0);
+                    }
                 }
                 out
             }
