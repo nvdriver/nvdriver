@@ -7,8 +7,8 @@ and is not implemented here.
 ## Question
 
 Can `nvdriver` offer an opt-in TU102 FP16 tensor-core speed unlock comparable to the
-pre-driver community tools that unlock full-rate FP16-accumulate tensor math on
-Turing?
+pre-driver community tools that unlock full-rate FP16 tensor math with FP32
+accumulation (FP16->FP32) on Turing?
 
 ## Short answer
 
@@ -52,11 +52,13 @@ explicit user approval.
 - `[header]` No public RM control in the 580.178.04 SDK exposes tensor speed
   selectors or ACR mutex release, and there is no public NVML or NVAPI (public)
   control for them either.
-- `[doc]` Turing boot flow: `nvdriver` reads the VBIOS, extracts the FWSEC image
-  (code type `0xE0`), patches the RSA-3K signature by fuse version, loads and runs
-  FWSEC-FRTS (carves WPR2, copies the verified VBIOS into the FRTS region), runs the
-  booter (signed, from firmware) and then GSP-RM; boot preparation resets the
-  GSP/SEC2 falcons and programs WPR2. The GSP falcon security (fuse-based PLM/SS
+- `[doc]` Turing boot flow: `nvdriver` reads the VBIOS through the PROM window, finds
+  FWSEC by its application ID (`0x05`/`0x85`) in the BIT falcon-ucode table and takes its
+  V2 descriptor (the type `0xE0` expansion image only serves to translate addresses past
+  image 0). It patches the FWSEC command into DMEM, runs FWSEC-FRTS through the generic
+  bootloader (carves WPR2, copies the verified VBIOS into the FRTS region), runs the booter
+  (signed, bundled in the module) and then GSP-RM; boot preparation resets the GSP/SEC2
+  falcons and programs WPR2. The GSP falcon security (fuse-based PLM/SS
   registers) only accepts signed/authorized microcode for the protected writes.
   Raw host writes to those registers bypass the RM control surface and the
   safeguards that make a driver safe to load on many systems.
@@ -88,25 +90,28 @@ No unlock is attempted by this study. If explicit user approval is given, measur
 a dedicated test card in a VFIO guest only, with fan 98-100 %, `-pm 1`, `-pl 220`
 (220 W on the test card), abort at >= 90 C or `(GPU Slowdown Temp - 2 C)` if
 lower, or on any thermal/HW slowdown event, Xid, CUDA error or hang; 83-89 C is
-logged and normal.
+logged, and counts as normal only while it is below that abort temperature.
 
 1. Baseline under stock 580.178.04 (no unlock): raw PTX FP16->FP32 tensor MMA
    throughput and cuBLAS `4096^3` FP16->FP32 (CUDA 13 / `sm_75`), plus temperature,
-   power, clocks, Xid and dmesg; record `nvidia-smi -q -d CLOCK/-d POWER/-d
-   TEMPERATURE`.
+   power, clocks, Xid and dmesg; record `nvidia-smi -q -d CLOCK,POWER,TEMPERATURE`.
 2. Baseline under `nvdriver` (no unlock, same parameters): same measurements,
    confirming the driver itself neither gains nor loses tensor rate.
 3. Optional, **only after separate explicit user approval**: pre-boot unlock from the host
    initramfs, then repeat the same measurements in both arms (stock and `nvdriver`),
-   watching temperature/power and stopping on any limit above. Note that per the
-   published behaviour the unlock does not persist past a physical GPU power cycle;
-   revert = guest power cycle and stock module restore. Record exact PCI ID, firmware
-   and driver versions; if the card's `1e30` ID is unsupported by the pre-boot
-   module, report that result and stop.
+   watching temperature/power and stopping on any limit above. The unlock is expected to
+   survive guest power cycles, warm resets and PCIe/VFIO resets until a physical GPU power
+   cycle (recorded on Ada in `40-series-notes.md`, not measured on TU102). To revert,
+   disable the host initramfs unlock, physically power-cycle the GPU (a guest power cycle
+   is not enough), and only then restore the stock module. Record exact PCI ID, firmware
+   and driver versions; if the card's `1e30` ID is unsupported by the pre-boot module,
+   report that result and stop.
 
-Live status: no FP16 unlock measurement has been run in this tree. The optional
-read-only baseline (steps 1-2, no unlock, no register I/O) is a pending VFIO guest
-check; it does not change this study or add code.
+Live status: no FP16 unlock measurement has been run in this tree. The optional baseline
+(steps 1-2, no unlock, no raw register I/O) is a pending VFIO guest check. It is not
+read-only: it sets the fan speed, persistence mode (`-pm 1`) and the power limit
+(`-pl 220`), so those changes need approval too and should be restored afterwards. It
+does not change this study or add code.
 
 ## Acceptance
 
