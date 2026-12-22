@@ -309,6 +309,8 @@ fn set_notification_is_host_nonstall(node: &Node, client: u32, object: u32, ev_i
 /// own action for the index, SINGLE or REPEAT only from DISABLE (else `NV_ERR_INVALID_STATE`), DISABLE always.
 /// Returns the status the control ends with.
 fn record_subdevice_action(gpu: u32, client: u32, subdevice: u32, ev_idx: u32, action: u32) -> u32 {
+    // SAFETY: `NONSTALL_ACTIONS` changes only under the RM API node lock, which the control path calling this holds;
+    // the shared borrow ends with `current`, before `nonstall_action_fits` and `set_nonstall_action` borrow it again.
     let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
     let current = table
         .iter()
@@ -391,6 +393,9 @@ fn notify_subdevices<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
             .find(client, source)
             .is_some_and(|en| en.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice && en.gpu_id == gpu)
     };
+    // SAFETY: `NONSTALL_ACTIONS` changes only under the RM API node lock, which the event pass calling this holds
+    // (`nv_rs_gpu_events` runs under it); nothing inside the loop touches the table, so the exclusive borrow is the
+    // only one while it lives.
     let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
     let mut changed = false;
     for a in table.iter_mut() {
@@ -400,6 +405,9 @@ fn notify_subdevices<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
         if !is_subdevice(a.client, a.source) {
             continue;
         }
+        // Stock ignores the delivery's result and disarms a SINGLE action either way: 580.178.04
+        // `gpuNotifySubDeviceEvent_IMPL` (gpu_rmapi.c) drops `osEventNotificationWithInfo`'s status (which is always
+        // NV_OK, os.c) and then resets SINGLE to DISABLE unconditionally.
         let _ = notify_object_events(g, gpu, classes, a.client, a.source, index, info);
         if a.action == NOTIFY_ACTION_SINGLE {
             // back to DISABLE, which holds no record
@@ -7950,8 +7958,9 @@ pub(crate) fn post_nvpcf_events(node: &Node) {
                 let _ = deliver_matched_event(g, gpu, events, e, 0, (0, 0), &mut ring_full, &mut queued);
             }
         }
-        if a.action == 1 {
-            a.action = 0;
+        if a.action == NOTIFY_ACTION_SINGLE {
+            // back to DISABLE, which holds no record ([`set_nonstall_action`])
+            *a = EMPTY_NONSTALL_ACTION;
             NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
     }
@@ -18626,6 +18635,10 @@ mod tests {
                 );
                 post_nvpcf_events(&node);
                 assert!(take_posted_event_data().is_empty());
+                // The disarmed SINGLE frees its record: DISABLE holds none.
+                // SAFETY: the test thread is the only user of `NONSTALL_ACTIONS` here.
+                let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
+                assert!(!table.iter().any(|e| e.used && e.gpu == gpu && e.client == client && e.source == sub));
                 // REPEAT stays armed across notifies.
                 arm(client, sub, 2);
                 post_nvpcf_events(&node);
