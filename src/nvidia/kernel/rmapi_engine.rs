@@ -13578,15 +13578,21 @@ impl LiveEnginePool {
                 is_nvlink: use_nvlink,
                 generation,
             };
-        } else if acquire_ref {
-            self.engines[idx_a].p2p_peers[peer_a].refcount =
-                self.engines[idx_a].p2p_peers[peer_a]
-                    .refcount
-                    .saturating_add(1);
-            self.engines[idx_b].p2p_peers[peer_b].refcount =
-                self.engines[idx_b].p2p_peers[peer_b]
-                    .refcount
-                    .saturating_add(1);
+        } else {
+            // A successful repair of an existing pair makes the mailbox usable again;
+            // keep the generation and the reference counts.
+            self.engines[idx_a].p2p_peers[peer_a].mailbox_valid = true;
+            self.engines[idx_b].p2p_peers[peer_b].mailbox_valid = true;
+            if acquire_ref {
+                self.engines[idx_a].p2p_peers[peer_a].refcount =
+                    self.engines[idx_a].p2p_peers[peer_a]
+                        .refcount
+                        .saturating_add(1);
+                self.engines[idx_b].p2p_peers[peer_b].refcount =
+                    self.engines[idx_b].p2p_peers[peer_b]
+                        .refcount
+                        .saturating_add(1);
+            }
         }
         if a_gv100 {
             // Clear route-cleanup debt only after the confirmed pair is published; a
@@ -27391,6 +27397,57 @@ mod tests {
         assert!(pool.engines[0].p2p_peers.iter().all(|s| s.remote_gpu_id == 0));
         assert!(pool.engines[1].p2p_peers.iter().all(|s| s.remote_gpu_id == 0));
         assert_eq!(pool.peer_id_for(31, 32), None);
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
+    fn gv100_p2p_failed_repair_then_successful_repair_restores_lookup() {
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(-19));
+        let mut pool = hshub_pool(&mock, 61, 62);
+        assert_eq!(
+            pool.setup_p2p_mailbox(61, 0x1000, 0x2000, 62, 0x3000, 0x4000),
+            Some((4, 4, 1))
+        );
+        let generation = pool.engines[0].p2p_peers[4].generation;
+        assert_eq!(pool.peer_id_for(61, 62), Some(4));
+        assert_eq!(pool.peer_id_for(62, 61), Some(4));
+
+        // Simulate the state left by a failed repair of the existing pair: both flags
+        // cleared, records and generation kept.
+        pool.engines[0].p2p_peers[4].mailbox_valid = false;
+        pool.engines[1].p2p_peers[4].mailbox_valid = false;
+        assert_eq!(pool.peer_id_for(61, 62), None);
+        assert_eq!(pool.peer_id_for(62, 61), None);
+
+        // A lookup-driven repair (acquire_ref == false) restores both flags, keeps the
+        // generation and does not add a reference.
+        assert!(pool
+            .ensure_p2p_mailbox(61, 0x1000, 0x2000, 62, 0x3000, 0x4000)
+            .is_some());
+        assert!(pool.engines[0].p2p_peers[4].mailbox_valid);
+        assert!(pool.engines[1].p2p_peers[4].mailbox_valid);
+        assert_eq!(pool.engines[0].p2p_peers[4].refcount, 1);
+        assert_eq!(pool.engines[1].p2p_peers[4].refcount, 1);
+        assert_eq!(pool.engines[0].p2p_peers[4].generation, generation);
+        assert_eq!(pool.peer_id_for(61, 62), Some(4));
+        assert_eq!(pool.peer_id_for(62, 61), Some(4));
+
+        // A setup-driven repair (acquire_ref == true) restores both flags and takes the
+        // reference.
+        pool.engines[0].p2p_peers[4].mailbox_valid = false;
+        pool.engines[1].p2p_peers[4].mailbox_valid = false;
+        assert_eq!(
+            pool.setup_p2p_mailbox(61, 0x1000, 0x2000, 62, 0x3000, 0x4000),
+            Some((4, 4, generation))
+        );
+        assert!(pool.engines[0].p2p_peers[4].mailbox_valid);
+        assert!(pool.engines[1].p2p_peers[4].mailbox_valid);
+        assert_eq!(pool.engines[0].p2p_peers[4].refcount, 2);
+        assert_eq!(pool.engines[1].p2p_peers[4].refcount, 2);
+        assert_eq!(pool.peer_id_for(61, 62), Some(4));
+        assert_eq!(pool.peer_id_for(62, 61), Some(4));
         set_mock_runtime_hshub_update(None);
     }
 
