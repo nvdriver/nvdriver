@@ -121,7 +121,8 @@ trial_release() { # trial_release GSP_RM
             [ "${r%%.*}" = "$1" ] && m+=("$r")
         done <<< "$(nv_rs_profile_releases)"
         if [ "${#m[@]}" -ne 1 ]; then
-            echo "ABORT: GSP_RM=$1 names ${#m[@]} compiled-in driver profiles (${m[*]:-none}); give the exact release" >&2
+            echo "ABORT: GSP_RM=$1 names ${#m[@]} compiled-in driver profiles (${m[*]:-none}); give the exact release" \
+                "(compiled in: $(nv_rs_profile_releases | paste -sd ' ' -))" >&2
             return 1
         fi
         TRIAL_REL=${m[0]}
@@ -132,7 +133,15 @@ trial_release() { # trial_release GSP_RM
     fi
     TRIAL_FORM=${TRIAL_REL%%.*}
 }
-trial_release "${GSP_RM:-580}" || exit 1
+# The namespace child (__ns) and the watchdog (__watchdog) take the release `run` resolved (TRIAL_REL, TRIAL_FORM in
+# their environment) instead of reading the checkout's profile registry again: a registry that changed in between
+# must not stop them after the console is off and the module loaded.
+case "${1:-}" in
+    __ns|__watchdog)
+        [ -n "${TRIAL_REL:-}" ] && [ -n "${TRIAL_FORM:-}" ] || { TRIAL_REL=$NV_VER; TRIAL_FORM=580; } ;;
+    *) trial_release "${GSP_RM:-580}" || exit 1 ;;
+esac
+export TRIAL_REL TRIAL_FORM
 # the exact release, not the major: the firmware and userspace checks are for that release, and a major would pick
 # the newest compiled-in profile of it
 INSMOD_ARGS="$INSMOD_ARGS $(nv_rs_release_args "$TRIAL_FORM" "$TRIAL_REL")"
@@ -155,7 +164,7 @@ for _p in "${_words[@]}"; do
     esac
     EXTRA_ARGS+=("$_p")
 done
-export GSP_RM   # the namespace child (__ns) picks the userspace by the release it names
+export GSP_RM
 NO_REBOOT=${NO_REBOOT:-0}
 export NO_REBOOT   # the watchdog (__watchdog) restarts nothing with NO_REBOOT=1 either
 FWPROF_DIR=$FW_ROOT/nvidia/$TRIAL_REL
@@ -1027,7 +1036,8 @@ run() {
     if [ "$TRIAL_FORM" != 580 ]; then
         check_fw_profile; check_userspace_profile
         # the checkout lists the profile; the module that runs must have it compiled in as well
-        nv_rs_check_core_profile "$PREP/nvidia_rs.ko" "$TRIAL_REL" || die "$PREP/nvidia_rs.ko has no $TRIAL_REL profile"
+        # (the staged copy, the module insmod loads)
+        nv_rs_check_core_profile "$KO" "$TRIAL_REL" || die "$KO has no $TRIAL_REL profile"
     fi
     [ "$(cfg REF_DRIVER)" = "$TRIAL_REL" ] \
         || log "WARN: the reference results were recorded on driver '$(cfg REF_DRIVER)', not the GSP_RM=$TRIAL_REL release; the run is not compared with its own release (rerun prepare on that driver)"

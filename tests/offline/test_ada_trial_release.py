@@ -2,6 +2,7 @@
 """The release the Ada trial boots (GSP_RM): 580, or any compiled-in driver profile."""
 from pathlib import Path
 import re
+import shlex
 import subprocess
 import unittest
 
@@ -19,7 +20,7 @@ class TestAdaTrialRelease(unittest.TestCase):
     def run_release(self, gsp_rm, profiles=None):
         """Runs trial_release GSP_RM; with PROFILES, the compiled-in profiles are those releases, else the tree's."""
         if profiles is None:
-            prelude = f". {DESKTOP}\n"
+            prelude = f". {shlex.quote(str(DESKTOP))}\n"
         else:
             listing = "".join(f"{r}\n" for r in profiles)
             prelude = (
@@ -59,6 +60,12 @@ class TestAdaTrialRelease(unittest.TestCase):
         r = self.run_release("620", profiles=["620.73.04", "620.85.02"])
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("names 2 compiled-in driver profiles (620.73.04 620.85.02)", r.stderr)
+
+    def test_unknown_major_lists_the_profiles(self):
+        r = self.run_release("622", profiles=["615.71.09", "620.85.02"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("names 0 compiled-in driver profiles (none)", r.stderr)
+        self.assertIn("(compiled in: 615.71.09 620.85.02)", r.stderr)
 
     def test_release_without_profile_is_refused(self):
         for value in ("580.196.07", "615.71.10", "622", "615.71", "abc", ""):
