@@ -77,12 +77,39 @@ void nv_rs_rmapi_node_unlock(void);
 bool nv_rs_uvm_drain_deferred_work(void);
 extern void nv_rs_uvm_queue_backing_reclaim(bool retry);
 
+/* Both locks, in the order above. A managed mmap can hold nv_rs_uvm_lock for seconds, so wait for it without
+ * the RM node lock: holding that one meanwhile would stop every RM ioctl of every process. After a few lost
+ * races, wait with it held so that the caller always gets through. */
+static int nv_rs_uvm_lock_with_node(bool interruptible)
+{
+    u32 tries;
+
+    for (tries = 0; tries < 8; tries++) {
+        nv_rs_rmapi_node_lock();
+        if (mutex_trylock(&nv_rs_uvm_lock))
+            return 0;
+        nv_rs_rmapi_node_unlock();
+        if (!interruptible)
+            mutex_lock(&nv_rs_uvm_lock);
+        else if (mutex_lock_interruptible(&nv_rs_uvm_lock))
+            return -ERESTARTSYS;
+        mutex_unlock(&nv_rs_uvm_lock);
+    }
+    nv_rs_rmapi_node_lock();
+    if (!interruptible) {
+        mutex_lock(&nv_rs_uvm_lock);
+    } else if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
+        nv_rs_rmapi_node_unlock();
+        return -ERESTARTSYS;
+    }
+    return 0;
+}
+
 bool nv_rs_uvm_drain_deferred_work(void)
 {
     bool pending;
 
-    nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_with_node(false);
     pending = nv_rs_uvm_drain_deferred_frees();
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
@@ -794,8 +821,7 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     (void)inode;
     if (!handle)
         return 0;
-    nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_with_node(false);
     nv_rs_uvm_file_release(handle->state);
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
@@ -953,11 +979,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         }
     }
     need_rm_lock = nv_rs_uvm_cmd_needs_rm_lock(cmd);
-    if (need_rm_lock)
-        nv_rs_rmapi_node_lock();
-    if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
-        if (need_rm_lock)
-            nv_rs_rmapi_node_unlock();
+    rc = need_rm_lock ? nv_rs_uvm_lock_with_node(true) : mutex_lock_interruptible(&nv_rs_uvm_lock);
+    if (rc) {
         if (target_file)
             fput(target_file);
         if (buf != stack_buf)
