@@ -4168,6 +4168,24 @@ fn nvml_complete_parity_controls() {
     );
     assert_eq!(u32::from_le_bytes(acc[8..12].try_into().unwrap()), 1);
 
+    // Process accounting (0x00000b03): no process has an entry, and nothing is written.
+    let mut proc_info = [0xa5u8; 48];
+    proc_info[0..4].copy_from_slice(&0x0000_0100u32.to_le_bytes());
+    let request = proc_info;
+    assert_eq!(
+        super::client::get_proc_accounting_info(&OneGpu, &proc_info),
+        status::OBJECT_NOT_FOUND
+    );
+    proc_info[0..4].copy_from_slice(&0x0000_0200u32.to_le_bytes());
+    assert_eq!(
+        super::client::get_proc_accounting_info(&OneGpu, &proc_info),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        super::client::get_proc_accounting_info(&OneGpu, &request[..47]),
+        status::INVALID_ARGUMENT
+    );
+
     // 10. Accounting PIDs (0x00000b04): exact 16012-byte buffer, count at +16008.
     let mut pids = [0xa5u8; 16012];
     pids[0..4].copy_from_slice(&0x0000_0100u32.to_le_bytes());
@@ -5416,7 +5434,7 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
     use std::collections::BTreeSet;
 
     // 1. Verify 100.0% coverage of all 2,096 unique control IDs in 580.178.04 control_table::METHODS
-    //    across gpu::IMPLEMENTED (2,076) + client::IMPLEMENTED (20 in table) with 0 duplicates.
+    //    across gpu::IMPLEMENTED (2,075) + client::IMPLEMENTED (21 in table) with 0 duplicates.
     let table_ids: BTreeSet<u32> = control_table::METHODS.iter().map(|m| m.id).collect();
     assert_eq!(table_ids.len(), 2096);
 
@@ -5438,8 +5456,8 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
             client_in_table += 1;
         }
     }
-    assert_eq!(gpu::IMPLEMENTED.len(), 2076);
-    assert_eq!(client_in_table, 20);
+    assert_eq!(gpu::IMPLEMENTED.len(), 2075);
+    assert_eq!(client_in_table, 21);
     assert_eq!(seen.len(), 2096);
     assert_eq!(seen, table_ids);
 
