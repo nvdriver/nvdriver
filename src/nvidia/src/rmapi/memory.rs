@@ -1671,10 +1671,10 @@ pub fn derive_attrs(block: &mut [u8], class: u32, flags: u32) -> Result<(), NvSt
 
 /// `sysmemConstruct` up to the page allocation. On success the block holds the reply.
 pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
-    system_for_arch(block, false)
+    system_for_arch(block, false, true)
 }
 
-pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, NvStatus> {
+pub fn system_for_arch(block: &mut [u8], turing_plus: bool, huge: bool) -> Result<System, NvStatus> {
     let mut params = Params::read(block);
     validate(&mut params)?;
     if params.location() == 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -1688,7 +1688,7 @@ pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, Nv
     } else {
         Space::System
     };
-    let (page, _) = resources_for_arch(&mut params, space, turing_plus, true, true)?;
+    let (page, _) = resources_for_arch(&mut params, space, turing_plus, true, huge)?;
     if params.flags & (VIRTUAL_ONLY | FLAG_FIXED) != 0
         || params.attr2 & 0x40 != 0
         || params.space != 0
@@ -1745,7 +1745,7 @@ pub fn virtual_memory(
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Result<Option<Extent>, NvStatus> {
     let mut params = Params::read(block);
-    let result = virtual_request(&mut params, heap, None, Some(used), None, false);
+    let result = virtual_request(&mut params, heap, None, Some(used), None, false, true);
     if result.is_ok() {
         params.write(block);
     }
@@ -1758,7 +1758,7 @@ pub fn virtual_memory_sorted(
     heap: &Heap,
     sorted_used: &[Extent],
 ) -> Result<Option<Extent>, NvStatus> {
-    virtual_memory_sorted_for_arch(block, heap, sorted_used, None, false)
+    virtual_memory_sorted_for_arch(block, heap, sorted_used, None, false, true)
 }
 
 /// Architecture- and SplitVAS-aware [`virtual_memory_sorted`].
@@ -1768,6 +1768,7 @@ pub fn virtual_memory_sorted_for_arch(
     sorted_used: &[Extent],
     server_reserved: Option<Extent>,
     turing_plus: bool,
+    huge: bool,
 ) -> Result<Option<Extent>, NvStatus> {
     let mut params = Params::read(block);
     let result = virtual_request(
@@ -1777,6 +1778,7 @@ pub fn virtual_memory_sorted_for_arch(
         None,
         server_reserved,
         turing_plus,
+        huge,
     );
     if result.is_ok() {
         params.write(block);
@@ -1811,6 +1813,7 @@ fn virtual_request(
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
     server_reserved: Option<Extent>,
     turing_plus: bool,
+    huge: bool,
 ) -> Result<Option<Extent>, NvStatus> {
     validate(params)?;
     if params.flags & FLAG_VIRTUAL == 0 {
@@ -1818,7 +1821,7 @@ fn virtual_request(
     }
     let default_page = params.page_attr() == 0;
     let request_page = params.page_attr();
-    let (page, align) = resources_for_arch(params, Space::Virtual, turing_plus, false, true)?;
+    let (page, align) = resources_for_arch(params, Space::Virtual, turing_plus, false, huge)?;
     if params.flags & FLAG_KERNEL_PRIVILEGED != 0 {
         return Err(status::INSUFFICIENT_PERMISSIONS);
     }
@@ -3404,6 +3407,7 @@ impl<A: RmAlloc> Table<A> {
         heap: &Heap,
         reserved: Option<Extent>,
         turing_plus: bool,
+        huge: bool,
     ) -> Result<Option<Extent>, NvStatus> {
         self.virtual_alloc_reserved_matching(
             block,
@@ -3411,6 +3415,7 @@ impl<A: RmAlloc> Table<A> {
             reserved,
             None,
             turing_plus,
+            huge,
             |obj_client, _, owner| obj_client == client && owner == space,
         )
     }
@@ -3434,6 +3439,7 @@ impl<A: RmAlloc> Table<A> {
         reserved: Option<Extent>,
         extra_reserved: Option<Extent>,
         turing_plus: bool,
+        huge: bool,
         same_space: impl Fn(u32, u32, u32) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
         self.virtual_alloc_reserved_matching_with_pending(
@@ -3442,6 +3448,7 @@ impl<A: RmAlloc> Table<A> {
             reserved,
             extra_reserved,
             turing_plus,
+            huge,
             None,
             |client, _handle, gpu, space| same_space(client, gpu, space),
             |_| true,
@@ -3456,6 +3463,7 @@ impl<A: RmAlloc> Table<A> {
         reserved: Option<Extent>,
         extra_reserved: Option<Extent>,
         turing_plus: bool,
+        huge: bool,
         hw_space: Option<(u32, u64, u64)>,
         same_space: impl Fn(u32, u32, u32, u32) -> bool,
         mut push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
@@ -3522,6 +3530,7 @@ impl<A: RmAlloc> Table<A> {
             &self.scratch.as_slice()[..merged_len],
             reserved,
             turing_plus,
+            huge,
         )
     }
     /// Allocates a guaranteed non-overlapping GPU VA range for `NV_ESC_RM_MAP_MEMORY_DMA`
@@ -4404,7 +4413,7 @@ pub fn map_protection(flags: u32) -> u32 {
 /// Returns the effective page size selected for a virtual memory allocation request
 /// (`gvaspaceApplyDefaultAlignment`), preserving explicit 4K/64K/2M requests and
 /// default-page selections whose reply clears `NVOS32_ATTR_PAGE_SIZE`.
-pub fn virtual_selected_page_size(block: &[u8], turing_plus: bool) -> u64 {
+pub fn virtual_selected_page_size(block: &[u8], turing_plus: bool, huge: bool) -> u64 {
     if block.len() < PARAMS {
         return PAGE_64K;
     }
@@ -4414,7 +4423,7 @@ pub fn virtual_selected_page_size(block: &[u8], turing_plus: bool) -> u64 {
         1 => PAGE_4K,
         2 => PAGE_64K,
         3 => PAGE_2M,
-        _ => match resources_for_arch(&mut params, Space::Virtual, turing_plus, false, true) {
+        _ => match resources_for_arch(&mut params, Space::Virtual, turing_plus, false, huge) {
             Ok((PAGE_2M, _)) => PAGE_2M,
             _ => PAGE_64K,
         },
@@ -5718,7 +5727,7 @@ mod tests {
         put(&mut block, 24, 2 << 23);
         put_quad(&mut block, 64, 0x0010_0000);
         // Even with an empty `sorted_used`, nonfixed placement must skip `server_reserved`.
-        let ext = virtual_memory_sorted_for_arch(&mut block, &heap, &[], Some(srv), true)
+        let ext = virtual_memory_sorted_for_arch(&mut block, &heap, &[], Some(srv), true, true)
             .unwrap()
             .unwrap();
         assert!(ext.base > srv.last);
@@ -5730,9 +5739,9 @@ mod tests {
         put(&mut fixed_block, 24, 2 << 23);
         put_quad(&mut fixed_block, 80, srv.base);
         put_quad(&mut fixed_block, 64, 0x0010_0000);
-        assert_eq!(virtual_selected_page_size(&fixed_block, true), PAGE_64K);
+        assert_eq!(virtual_selected_page_size(&fixed_block, true, true), PAGE_64K);
         assert_eq!(
-            virtual_memory_sorted_for_arch(&mut fixed_block, &heap, &[], Some(srv), true),
+            virtual_memory_sorted_for_arch(&mut fixed_block, &heap, &[], Some(srv), true, true),
             Err(status::INSUFFICIENT_RESOURCES)
         );
 

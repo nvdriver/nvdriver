@@ -7894,9 +7894,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .gpus
             .facts_mut(device.gpu_id)
             .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+        // 2 MiB huge pages are a Pascal+ (MMU v2) capability; Maxwell (v1) refuses and
+        // never promotes (pr1623 `supports_huge_2m`).
+        let huge = self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .is_some_and(|f| f.mmu_format() != MmuFormat::Ver1);
         let mut reply = [0u8; memory::PARAMS];
         copy_block(&mut reply, &params[..memory::PARAMS]);
-        let request = match memory::system_for_arch(&mut reply, turing_plus) {
+        let request = match memory::system_for_arch(&mut reply, turing_plus, huge) {
             Ok(request) => request,
             Err(status) => return status,
         };
@@ -8092,6 +8098,10 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             .gpus
             .facts_mut(device.gpu_id)
             .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
+        let huge = self
+            .gpus
+            .facts_mut(device.gpu_id)
+            .is_some_and(|f| f.mmu_format() != MmuFormat::Ver1);
         let gsp_reserved = if is_gsp_rm {
             Some(memory::Extent {
                 base: 0x1_0000_0000,
@@ -8144,6 +8154,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             gsp_reserved,
             kernel_ctx_reserved,
             turing_plus,
+            huge,
             target_hw_space,
             |obj_client, obj_handle, obj_gpu, owner| {
                 if obj_client == 0 || (obj_gpu != 0 && obj_gpu != device.gpu_id) {
