@@ -203,7 +203,8 @@ device aliases are shared, so with a second GPU bound these steps take `/dev/nvi
 ```sh
 ls -d /sys/bus/pci/drivers/nvidia_rs/*:*                # must list only the GPU you are unloading
 sudo bash tools/bind_dev_nodes.sh --list-bound          # must succeed, with no "refusing unrelated mount"
-find /dev -maxdepth 1 -name 'nvidia*' -type l           # must print nothing
+find /dev -maxdepth 1 -type l \( -name nvidiactl -o -name nvidia-uvm -o -name nvidia-modeset \
+    -o -name 'nvidia[0-9]*' \)                             # must print nothing
 ```
 
 `--unbind` does not check what is mounted on the `/dev/nvidia*` paths, and it follows symlinks, while
