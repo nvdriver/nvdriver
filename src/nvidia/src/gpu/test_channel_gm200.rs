@@ -423,6 +423,7 @@ pub fn build_push_words<F: FnMut(u32)>(
     put(&[method(subch, 0, 1), class]);
     if class == 0xb1c0 {
         // Bisect probe: libcuda's real PB0 method sequence after SET_OBJECT
+        // (countdown + cluster removed in bisect steps 1-2)
         // (dumped 2026-12-21, 172 words). Subchannel-1 headers verbatim; the
         // tail semaphore address is patched to the test GR semaphore page.
         for &(hdr, data) in &[
@@ -436,19 +437,6 @@ pub fn build_push_words<F: FnMut(u32)>(
         // minimal PB passed; isolating countdown vs cluster vs tail.
         for k in 0..0u32 {
             put(&[0x2001_2092, 0x0003_403f - k]);
-        }
-        for &(hdr, data) in &[
-            (0x2001_255e, 0x0000_0000),
-            (0x2001_255f, 0x000f_ffff),
-            (0x2001_2557, 0x0000_0012),
-            (0x2001_2558, 0x0200_0000),
-            (0x2001_2559, 0x0000_0000),
-            (0x2001_2982, 0x0000_0000),
-            (0x2001_2086, 0x0000_0001),
-            (0x2001_2582, 0x0000_0011),
-            (0x2001_2583, 0x0000_0000),
-        ] {
-            put(&[hdr, data]);
         }
         put(&[
             0x2004_26c0,
