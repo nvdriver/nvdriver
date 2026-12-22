@@ -173,6 +173,12 @@ pub const SIZE_580_PMGR_PWR_POLICY_GET_CONTROL: usize = 4_432;
 pub const SIZE_610_PMGR_PWR_POLICY_GET_CONTROL: usize = 13_840;
 pub const SIZE_595_PMGR_PWR_POLICY_GET_CONTROL: usize = 6_356;
 
+/// `0x208090b0`, of which the open headers have no layout: 1,056 bytes in 595.112.07, recorded
+/// from its stock driver on a Quadro RTX 6000.
+pub const CMD_CLK_90B0: u32 = crate::rmapi::ctrl_ext4::CMD_CLK_90B0;
+pub const SIZE_580_CLK_90B0: usize = 928;
+pub const SIZE_595_CLK_90B0: usize = 1_056;
+
 /// 610.43.03 thermal device/channel info (`nvidia-smi -q` captures on a CMP 50HX):
 /// 580 has 32 entries (`0x38` B / `0x2c` B) after a `0x14` / `0x30` header; 610 keeps the
 /// same field offsets per entry but widens the count to 255 (`0x64` B / `0x3c` B) after a
@@ -237,6 +243,15 @@ const PSTATE_610: Records = Records {
     stride: 0x228,
 };
 const PSTATE_KNOWN: usize = 0x12c;
+/// The records of `0x208090b0`: 595 appends one word, zero in the recordings, to each.
+const CLK_90B0_RECORD_580: Records = Records {
+    start: 0x20,
+    stride: 0x1c,
+};
+const CLK_90B0_RECORD_595: Records = Records {
+    start: 0x20,
+    stride: 0x20,
+};
 /// Power monitor channels. The wide reply has 128 slots and, after them, the 580 tail word.
 const PWR_CHANNEL_580: Records = Records {
     start: 0xc,
@@ -459,6 +474,7 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_PERF_PSTATES_GET_INFO, SIZE_610_PERF_PSTATES_GET_INFO) => {
             Some(SIZE_580_PERF_PSTATES_GET_INFO)
         }
+        (CMD_CLK_90B0, SIZE_595_CLK_90B0) => Some(SIZE_580_CLK_90B0),
         (CMD_PERF_PSTATES_GET_STATUS, SIZE_610_PERF_PSTATES_GET_STATUS) => {
             Some(SIZE_580_PERF_PSTATES_GET_STATUS)
         }
@@ -670,6 +686,12 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
         CMD_PERF_PSTATES_GET_INFO
             if r620_in.len() == SIZE_610_PERF_PSTATES_GET_INFO
                 && v580_out.len() == SIZE_580_PERF_PSTATES_GET_INFO =>
+        {
+            // Output-only control.
+            Ok(())
+        }
+        CMD_CLK_90B0
+            if r620_in.len() == SIZE_595_CLK_90B0 && v580_out.len() == SIZE_580_CLK_90B0 =>
         {
             // Output-only control.
             Ok(())
@@ -1146,6 +1168,20 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             widen_records(v580_in, r620_out, PSTATE_580, PSTATE_610, PSTATE_KNOWN);
             Ok(())
         }
+        CMD_CLK_90B0
+            if v580_in.len() == SIZE_580_CLK_90B0 && r620_out.len() == SIZE_595_CLK_90B0 =>
+        {
+            zero(r620_out);
+            copy(&mut r620_out[..0x20], &v580_in[..0x20]);
+            widen_records(
+                v580_in,
+                r620_out,
+                CLK_90B0_RECORD_580,
+                CLK_90B0_RECORD_595,
+                CLK_90B0_RECORD_580.stride,
+            );
+            Ok(())
+        }
         CMD_PERF_PSTATES_GET_STATUS
             if v580_in.len() == SIZE_580_PERF_PSTATES_GET_STATUS
                 && r620_out.len() == SIZE_610_PERF_PSTATES_GET_STATUS =>
@@ -1580,6 +1616,13 @@ mod tests {
                 SIZE_610_PERF_PSTATES_GET_INFO,
                 PSTATES_INFO_580,
                 PSTATES_INFO_595,
+            ),
+            (
+                CMD_CLK_90B0,
+                SIZE_580_CLK_90B0,
+                SIZE_595_CLK_90B0,
+                CLK_90B0_580,
+                CLK_90B0_595,
             ),
         ] {
             assert_eq!(target_580_size(cmd, size_595), Some(size_580));

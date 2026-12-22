@@ -207,8 +207,8 @@ a new entry starts at SD-26.
 ## RM control translation
 
 ### SD-56: the 595/610 clock and power replies are rebuilt from the 580 ones
-- **Stock:** its own driver answers `0x2080_9019` (12,336 B), `0x2080_a0a7` (17,676 B) and `0x2080_a613`
-  (79,936 B) in the caller's layout (recorded from 595.112.07 on a Quadro RTX 6000).
+- **Stock:** its own driver answers `0x2080_9019` (12,336 B), `0x2080_a0a7` (17,676 B), `0x2080_a613`
+  (79,936 B) and `0x2080_90b0` (1,056 B) in the caller's layout (recorded from 595.112.07 on a Quadro RTX 6000).
 - **nvdriver:** asks 580 GSP-RM and copies each record to its place at the wider stride. Only the part of a record
   (and of the `0x2080_a613` tail) seen populated in both layouts is copied: bytes past it are left zero and the
   reply is still `OK`. In `0x2080_a613`, if channel 9 is empty, `+0x1558` holds the board total from the header.
