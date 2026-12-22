@@ -5748,7 +5748,7 @@ impl LiveEngine {
                     // Bring-up probe: one-shot live replay of the aliased compute
                     // method-init list while the libcuda compute ctx is stalled
                     // (armed from poll 10, past the bring-up test channels).
-                    crate::rmapi_engine::debug_alias_compute_replay(self.gpu_id, poll >= 10);
+                    crate::rmapi_engine::debug_alias_compute_replay(self.gpu_id, false); // probe20: poll replay disabled (too late); promote_ctx replays pre-doorbell
                     // Bring-up experiment: FE_CTXSW_HALT bit11 (0x800) reads set in
                     // every poll while GET==1 — clear it so FE can proceed (golden
                     // writes 0 during replay). Note 0b6e counts clears.
@@ -7485,6 +7485,52 @@ impl Engine for LiveEngine {
                     self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
                 }
                 self.flush_bus();
+            }
+        }
+        // Probe20 (2026-12-22): replay the aliased compute method-init list
+        // (graphics region-7 entries with class 0xb197 -> 0xb1c0) NOW, at
+        // promote/bind, before libcuda can ring the GP_PUT doorbell. The
+        // test channel replays after ctx load, before its doorbell; the
+        // poll-path replay (probe19, bd1=1333 at poll>=10) fires ~10s after
+        // the FE has wedged on SET_OBJECT and does not unwedge it. Notes:
+        // 0x4d58_0bd5 = entries replayed, 0x4d58_0bd6 = FE_METHOD_ADDR after.
+        {
+            use nv_rs_core::gpu::gr_golden::Io as _;
+            let len = ALIAS_LEN.load(Ordering::Relaxed) as usize;
+            if len > 0 && len <= 0x2b00 {
+                // SAFETY: module-lifetime static, single-writer at creation.
+                let list = unsafe {
+                    core::slice::from_raw_parts(ptr::addr_of!(ALIAS_LIST).cast::<u8>(), len)
+                };
+                let mut last_data = 0u32;
+                let mut first = true;
+                let mut count = 0u32;
+                for chunk in list[..len].as_chunks::<8>().0 {
+                    let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+                    if first || data != last_data {
+                        let _ = <Self as nv_rs_core::gpu::gr_golden::Io>::write32(
+                            self,
+                            nv_rs_core::gpu::gr_golden::FE_METHOD_DATA,
+                            data,
+                        );
+                        last_data = data;
+                        first = false;
+                    }
+                    let _ = <Self as nv_rs_core::gpu::gr_golden::Io>::write32(
+                        self,
+                        nv_rs_core::gpu::gr_golden::FE_METHOD_ADDR,
+                        addr | 0x8000_0000,
+                    );
+                    count += 1;
+                }
+                self.flush_bus();
+                self.note(0x4d58_0bd5, count);
+                let after = <Self as nv_rs_core::gpu::gr_golden::Io>::read32(
+                    self,
+                    nv_rs_core::gpu::gr_golden::FE_METHOD_ADDR,
+                );
+                self.note(0x4d58_0bd6, after);
             }
         }
         status::OK
