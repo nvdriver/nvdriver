@@ -901,6 +901,22 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         Io::write32(e, reg, prev | 0x10);
         let _ = Io::read32(e, reg);
     }
+    // Probe22c (2026-12-23): variant A (64 CWD writes + 6 same-VALUE repeats)
+    // hangs (ce8b44d0) — per-VEID pending-slot hazard; the consumer never
+    // drains. Stock's creation clear-block programs CWD-cluster regs we never
+    // write; on GM204, 0x405b10 reads 0x1000 where stock-GV100 writes
+    // 0xff001800 (0x405b04/08/0c/… read as PRI-error here, so only 0x405b10
+    // is touched). Set it before submit and see if the repeats now drain.
+    {
+        const CWD_Q: u32 = 0x40_5b10;
+        let prev = Io::read32(e, CWD_Q);
+        e.report(REPORT_PROBE, prev);
+        if (prev & 0xfff0_0000) != 0xbad0_0000 && prev != u32::MAX {
+            Io::write32(e, CWD_Q, 0xff00_1800);
+            let after = Io::read32(e, CWD_Q);
+            e.report(REPORT_PROBE + 1, after);
+        }
+    }
     let mut submitted = true;
     for op in lfifo::encode_runlist_submit_mmio((runlist >> 12) as u32, 0, 2, RUNLIST) {
         submitted &= exec(e, op);
