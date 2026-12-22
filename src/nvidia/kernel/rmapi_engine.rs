@@ -1347,6 +1347,7 @@ pub struct BoundGrInstance {
     pub wfi_restored: bool,
     pub wfi_may_be_torn: bool,
     pub disable_confirmed: bool,
+    pub rollback_enable_on_preempt_fail: bool,
 }
 
 /// Internal GV100 Copy Engine (`0xC3B5`) channel state for physical-VRAM zero-scrubbing
@@ -2807,14 +2808,15 @@ impl LiveEngine {
     }
 
     /// Checked CCSR channel disable (`_nv040204rm` + `_nv027717rm` bit-0 `ENABLE == 0` readback).
-    fn disable_channel_checked(&mut self, channel: u32) -> bool {
+    fn disable_channel_checked_ex(&mut self, channel: u32) -> (bool, bool) {
         let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
         let Ok(cur) = self.pci_read32_checked(reg) else {
-            return false;
+            return (false, false);
         };
         if cur == u32::MAX || (cur >> 20) == 0xbad {
-            return false;
+            return (false, false);
         }
+        let was_enabled = (cur & 0x1) != 0;
         let write_ok = if self.arch_mode.is_legacy_8b_runlist() {
             self.exec_legacy_mmio_checked(legacy_fifo::ccsr_disable_mmio(channel, cur))
                 .is_ok()
@@ -2822,12 +2824,17 @@ impl LiveEngine {
             self.pci_write32_checked(reg, cur | 0x800).is_ok()
         };
         if !write_ok {
-            return false;
+            return (false, was_enabled);
         }
-        matches!(
+        let disabled = matches!(
             self.pci_read32_checked(reg),
             Ok(v) if v != u32::MAX && (v >> 20) != 0xbad && (v & 0x1) == 0
-        )
+        );
+        (disabled, was_enabled)
+    }
+
+    fn disable_channel_checked(&mut self, channel: u32) -> bool {
+        self.disable_channel_checked_ex(channel).0
     }
 
     /// Maps a contiguous VRAM range `[phys_base, phys_base + bytes)` at `va_base`
@@ -8072,27 +8079,34 @@ impl LiveEngine {
         }
         let b_len = self.bound_gr_instances.len();
         for i in 0..b_len {
+            self.bound_gr_instances.as_mut_slice()[i].rollback_enable_on_preempt_fail = false;
             let b = self.bound_gr_instances.as_slice()[i];
             if b.group_id == group_id
                 && b.evict_pending
                 && !is_wfi_done(&b, self.gpu_id, self.tsg_gr_mappings.as_slice())
             {
-                let dis_ok = if owner.channel_owns_instance(self.gpu_id, b.channel, b.instance_addr)
-                {
-                    self.disable_channel_checked(b.channel)
-                } else {
-                    true
-                };
-                self.bound_gr_instances.as_mut_slice()[i].disable_confirmed = dis_ok;
+                let (dis_ok, was_enabled) =
+                    if owner.channel_owns_instance(self.gpu_id, b.channel, b.instance_addr) {
+                        self.disable_channel_checked_ex(b.channel)
+                    } else {
+                        (true, false)
+                    };
+                let slot = &mut self.bound_gr_instances.as_mut_slice()[i];
+                slot.disable_confirmed = dis_ok;
+                slot.rollback_enable_on_preempt_fail =
+                    was_enabled && !b.wfi_may_be_torn && !(b.wfi_cleared && !b.wfi_restored);
             }
         }
         let Ok(we_disabled) = self.preempt_and_disable_runlist(0) else {
             for i in 0..b_len {
                 let b = self.bound_gr_instances.as_slice()[i];
-                if b.group_id == group_id
+                self.bound_gr_instances.as_mut_slice()[i].rollback_enable_on_preempt_fail = false;
+                if b.rollback_enable_on_preempt_fail
+                    && b.group_id == group_id
                     && b.evict_pending
                     && !is_wfi_done(&b, self.gpu_id, self.tsg_gr_mappings.as_slice())
                     && !b.wfi_may_be_torn
+                    && !(b.wfi_cleared && !b.wfi_restored)
                     && should_reenable(&b, self.gpu_id)
                     && (!has_surviving_gr(&b, self.gpu_id)
                         || can_restore_wfi(&b, self.gpu_id, self.tsg_gr_mappings.as_slice()))
@@ -8103,6 +8117,9 @@ impl LiveEngine {
             }
             return false;
         };
+        for i in 0..b_len {
+            self.bound_gr_instances.as_mut_slice()[i].rollback_enable_on_preempt_fail = false;
+        }
         let group_ctx_live = self
             .tsg_gr_ctxs
             .iter()
@@ -8771,6 +8788,7 @@ impl LiveEngine {
                         wfi_restored: false,
                         wfi_may_be_torn: true,
                         disable_confirmed: disabled,
+                        rollback_enable_on_preempt_fail: false,
                     });
                 }
                 self.mark_tsg_gr_ctx_retire_unconfirmed(object.group, !was_active);
@@ -8791,6 +8809,7 @@ impl LiveEngine {
                     b.wfi_restored = false;
                     b.wfi_may_be_torn = false;
                     b.disable_confirmed = false;
+                    b.rollback_enable_on_preempt_fail = false;
                 }
             }
         } else {
@@ -8805,6 +8824,7 @@ impl LiveEngine {
                 wfi_restored: false,
                 wfi_may_be_torn: false,
                 disable_confirmed: false,
+                rollback_enable_on_preempt_fail: false,
             });
         }
         status::OK
@@ -27189,6 +27209,7 @@ mod tests {
                 wfi_restored: false,
                 wfi_may_be_torn: true,
                 disable_confirmed: true,
+                rollback_enable_on_preempt_fail: false,
             });
         }
         mock.with(|m| {
@@ -27250,6 +27271,7 @@ mod tests {
                 wfi_restored: false,
                 wfi_may_be_torn: true,
                 disable_confirmed: true,
+                rollback_enable_on_preempt_fail: false,
             });
             eng.active = false;
         }
@@ -27279,6 +27301,7 @@ mod tests {
                 wfi_restored: false,
                 wfi_may_be_torn: false,
                 disable_confirmed: false,
+                rollback_enable_on_preempt_fail: false,
             });
             eng.active = false;
         }
@@ -28595,6 +28618,7 @@ mod tests {
                 wfi_restored: false,
                 wfi_may_be_torn: false,
                 disable_confirmed: true,
+                rollback_enable_on_preempt_fail: false,
             })
             .is_some());
         assert!(eng.has_retained_rm_gr_ctx_in_pdb(0x100, sibling_pdb));
@@ -28672,6 +28696,7 @@ mod tests {
                 wfi_restored: false,
                 wfi_may_be_torn: false,
                 disable_confirmed: true,
+                rollback_enable_on_preempt_fail: false,
             })
             .is_some());
         // With WFI cleared and un-restored under join recovery (even before or after
@@ -28695,6 +28720,131 @@ mod tests {
         // Once WFI restoration is confirmed, `Engine::enable` is permitted again.
         eng.bound_gr_instances.as_mut_slice()[0].wfi_restored = true;
         assert_eq!(eng.enable(0x100, 4, inst), status::OK);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn failed_preempt_rollback_keeps_cleared_wfi_and_predisabled_channels_disabled() {
+        use nv_rs_core::rmapi::channel::Engine;
+
+        struct AllSurvivingOwner;
+        impl RunlistOwner for AllSurvivingOwner {
+            fn submit_runlist(&self, _: &mut dyn Engine, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+                status::OK
+            }
+            fn is_channel_instance_enabled(&self, _: u32, _: u32, _: u64) -> bool {
+                true
+            }
+            fn channel_instance_needs_rm_gr_binding(&self, _: u32, _: u32, _: u32, _: u64) -> bool {
+                true
+            }
+        }
+
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.active = true;
+        eng.gpu_id = 0x100;
+        eng.pci = mock.pci();
+
+        let sibling_pdb = 0x60_0000;
+        assert!(eng
+            .tsg_gr_ctxs
+            .push(TsgGrCtx {
+                active: true,
+                retire_unconfirmed: true,
+                release_requested: false,
+                join_recovery_pending: true,
+                group_id: 9,
+                vram: 0x70_0000,
+            })
+            .is_some());
+        assert!(eng
+            .tsg_gr_mappings
+            .push(TsgGrMapping {
+                group_id: 9,
+                pde3: sibling_pdb,
+                ctx_va: 0x20_0000,
+                main_sz: 0x1000,
+                global_pending: true,
+                rollback_unmap_pending: false,
+                live_repair_pending: false,
+            })
+            .is_some());
+
+        let inst4 = Instance {
+            address: 0x50_0000,
+            aperture: Aperture::Video,
+        };
+        let inst5 = Instance {
+            address: 0x51_0000,
+            aperture: Aperture::Video,
+        };
+        let inst6 = Instance {
+            address: 0x52_0000,
+            aperture: Aperture::Video,
+        };
+        let inst7 = Instance {
+            address: 0x53_0000,
+            aperture: Aperture::Video,
+        };
+        // Pre-enable channels 6 and 7 in CCSR; channels 4 and 5 start CCSR-disabled (`0`).
+        assert_eq!(eng.enable(0x100, 6, inst6), status::OK);
+        assert_eq!(eng.enable(0x100, 7, inst7), status::OK);
+        let ccsr4 = CCSR_BASE + 4 + 8 * 4;
+        let ccsr5 = CCSR_BASE + 4 + 8 * 5;
+        let ccsr6 = CCSR_BASE + 4 + 8 * 6;
+        let ccsr7 = CCSR_BASE + 4 + 8 * 7;
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr4)), Ok(0));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr5)), Ok(0));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(1));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr7)), Ok(1));
+
+        // ch4: cleared WFI (`wfi_cleared = true, wfi_restored = false`) and CCSR-disabled;
+        // ch5: intact WFI but ALREADY CCSR-disabled before this call;
+        // ch6: intact WFI and CCSR-enabled before this call (disabled by this call);
+        // ch7: cleared WFI (`wfi_cleared = true, wfi_restored = false`) even if CCSR was enabled.
+        for (ch, inst, wfi_cleared, dis_conf) in [
+            (4u32, inst4, true, true),
+            (5u32, inst5, false, true),
+            (6u32, inst6, false, false),
+            (7u32, inst7, true, false),
+        ] {
+            assert!(eng
+                .bound_gr_instances
+                .push(BoundGrInstance {
+                    group_id: 9,
+                    channel: ch,
+                    instance_addr: inst.address,
+                    instance_aperture: inst.aperture,
+                    pde3: sibling_pdb,
+                    evict_pending: true,
+                    wfi_cleared,
+                    wfi_restored: false,
+                    wfi_may_be_torn: false,
+                    disable_confirmed: dis_conf,
+                    rollback_enable_on_preempt_fail: false,
+                })
+                .is_some());
+        }
+
+        // Fail `preempt_and_disable_runlist(0)`:
+        // - ch4 & ch7 (cleared WFI) MUST stay disabled;
+        // - ch5 (already CCSR-disabled before call) MUST stay disabled;
+        // - ch6 (CCSR-enabled before call with intact WFI) MUST be re-enabled.
+        mock.with(|m| m.fail_sched_disable_write = true);
+        assert!(!eng.try_evict_pending_gr_instances(9, Some(&AllSurvivingOwner)));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr4)), Ok(0));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr5)), Ok(0));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(1));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr7)), Ok(0));
+        assert!(eng.bound_gr_instances.as_slice()[0].disable_confirmed);
+        assert!(eng.bound_gr_instances.as_slice()[1].disable_confirmed);
+        assert!(!eng.bound_gr_instances.as_slice()[2].disable_confirmed);
+        assert!(eng.bound_gr_instances.as_slice()[3].disable_confirmed);
+        assert!(eng
+            .bound_gr_instances
+            .iter()
+            .all(|b| !b.rollback_enable_on_preempt_fail));
         eng.clear_and_free();
     }
 
