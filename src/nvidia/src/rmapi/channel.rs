@@ -3442,9 +3442,6 @@ impl<A: RmAlloc> Table<A> {
         };
         if self.group_has_pending_cleanup(client, channel.group) {
             self.drain_pending_rollbacks(engine, channel.gpu, Some(channel.runlist));
-            if self.group(client, channel.group).is_some_and(|g| !g.in_use) {
-                return status::OK;
-            }
             if self.group_has_pending_cleanup(client, channel.group) {
                 return status::INVALID_STATE;
             }
@@ -3474,6 +3471,9 @@ impl<A: RmAlloc> Table<A> {
             } else {
                 None
             };
+        if self.group(client, channel.group).is_some_and(|g| !g.in_use) {
+            return status::OK;
+        }
         let Ok(word) = fifo::ccsr_binding(channel.instance.address, channel.instance.aperture)
         else {
             if let Some(gr_obj) = joined_gr.as_ref() {
@@ -6834,6 +6834,7 @@ mod unit_tests {
         fail_submit: Option<NvStatus>,
         fail_enable: Option<NvStatus>,
         fail_disable: Option<NvStatus>,
+        fail_gr_alloc: Option<NvStatus>,
         fail_first_preempt: bool,
         gr_reset_busy: bool,
         fail_unbind_channel: Option<u32>,
@@ -6843,6 +6844,8 @@ mod unit_tests {
         unbinds: u32,
         enables: u32,
         disables: u32,
+        gr_allocs: u32,
+        last_gr_joining_scheduled: Option<bool>,
         submits: u32,
         emitted_channels: u32,
     }
@@ -6853,6 +6856,7 @@ mod unit_tests {
                 fail_submit,
                 fail_enable: None,
                 fail_disable: None,
+                fail_gr_alloc: None,
                 fail_first_preempt: false,
                 gr_reset_busy: false,
                 fail_unbind_channel: None,
@@ -6862,6 +6866,8 @@ mod unit_tests {
                 unbinds: 0,
                 enables: 0,
                 disables: 0,
+                gr_allocs: 0,
+                last_gr_joining_scheduled: None,
                 submits: 0,
                 emitted_channels: 0,
             }
@@ -6993,8 +6999,10 @@ mod unit_tests {
         fn gr_reset_in_flight(&self, _: u32) -> bool {
             self.gr_reset_busy
         }
-        fn gr_object_alloc(&mut self, _: u32, _: &GrObject) -> NvStatus {
-            status::OK
+        fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
+            self.gr_allocs += 1;
+            self.last_gr_joining_scheduled = Some(object.joining_scheduled_group);
+            self.fail_gr_alloc.unwrap_or(status::OK)
         }
         fn gr_object_free(&mut self, _: u32, _: &GrObject) {}
         fn gr_context_buffers(
@@ -7377,6 +7385,7 @@ mod unit_tests {
         // binding the newly joined channel.
         let mut t4 = Table::new();
         seed_group_and_channel(&mut t4, client, group, ch_a);
+        t4.group_mut(client, group).unwrap().in_use = true;
         let mut eng4 = ScheduleRetryEngine::new(None);
         eng4.fail_enable = Some(status::INVALID_STATE);
         assert_eq!(
@@ -7453,6 +7462,7 @@ mod unit_tests {
 
         let mut t7 = Table::new();
         seed_group_and_channel(&mut t7, client, group, ch_a);
+        t7.group_mut(client, group).unwrap().in_use = true;
         let mut eng7 = ScheduleRetryEngine::new(None);
         eng7.fail_enable = Some(status::INVALID_STATE);
         eng7.fail_unbind_channel = Some(2);
@@ -7535,6 +7545,77 @@ mod unit_tests {
         assert!(!t8.channel(client, ch_a).unwrap().unbind_rollback_pending);
         assert!(t8.group(client, group).unwrap().in_use);
         assert!(!t8.group(client, group).unwrap().schedule_pending);
+
+        // 9. When `schedule_joined` drains pending RC cleanup and resets `group.in_use = false` on
+        // a group with a live RM-managed GR object, it MUST still run GR admission and
+        // `gr_object_alloc(..., joining_scheduled_group = true)` before returning `OK`, preserving
+        // join-specific `NOT_SUPPORTED` when no saved golden context is available and installing
+        // the shared GR binding without binding CCSR on the now-idle group.
+        let mut t9 = Table::new();
+        seed_group_and_channel(&mut t9, client, group, ch_a);
+        assert!(t9
+            .objects
+            .insert(Object {
+                client,
+                handle: 0xc597_0001,
+                channel: ch_a,
+                class: 0xc597,
+                engine_descriptor: 0,
+                engine: ENGINE_GR0,
+                rm_managed_gr: true,
+            })
+            .is_some());
+        let mut eng9 = ScheduleRetryEngine::new(None);
+        let mut os9 = NoOs;
+        assert_eq!(
+            t9.schedule(&mut eng9, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        eng9.fail_disable = Some(status::INVALID_STATE);
+        assert!(t9
+            .rc_recover_by_instance(&mut eng9, &mut os9, 0, 0x4000, 31, 0)
+            .is_some());
+        assert!(t9.group(client, group).unwrap().in_use);
+        let b9_slot = t9.channels.alloc_slot().unwrap();
+        let mut ch_b9 = t9.channel(client, ch_a).unwrap();
+        ch_b9.handle = ch_b;
+        ch_b9.id = 3;
+        ch_b9.cid = 3;
+        ch_b9.instance = Instance {
+            address: 0x5000,
+            aperture: Aperture::Video,
+        };
+        ch_b9.bound = false;
+        ch_b9.enabled = false;
+        ch_b9.on_runlist = false;
+        ch_b9.disables = 0;
+        ch_b9.disable_rollback_pending = false;
+        ch_b9.unbind_rollback_pending = false;
+        t9.channels[b9_slot] = Some(ch_b9);
+
+        // Drain succeeds (`group.in_use` becomes `false`), but missing golden context still
+        // returns join-specific `NOT_SUPPORTED`.
+        eng9.fail_disable = None;
+        eng9.fail_gr_alloc = Some(status::NOT_SUPPORTED);
+        assert_eq!(
+            t9.schedule_joined(&mut eng9, &resolver, client, ch_b),
+            status::NOT_SUPPORTED
+        );
+        assert!(!t9.group(client, group).unwrap().in_use);
+        assert_eq!(eng9.gr_allocs, 1);
+        assert_eq!(eng9.last_gr_joining_scheduled, Some(true));
+        assert_eq!(eng9.binds, 1);
+
+        // Once golden context is available, `schedule_joined` installs the shared GR binding and
+        // returns `OK` without CCSR-binding the channel into the now-idle group.
+        eng9.fail_gr_alloc = None;
+        assert_eq!(
+            t9.schedule_joined(&mut eng9, &resolver, client, ch_b),
+            status::OK
+        );
+        assert_eq!(eng9.gr_allocs, 2);
+        assert_eq!(eng9.binds, 1);
+        assert!(!t9.channel(client, ch_b).unwrap().bound);
     }
 
     #[test]
