@@ -5401,12 +5401,16 @@ impl LiveEngine {
                     // ioctl trace) is in the same space: if either walk comes back
                     // `aperture = Invalid`, the directory itself is the blocker.
                     self.note_va_walk(0x4d58_02d4, pdb_phys, 0x2_02b0_0000);
-                    // Probe 11 (2026-12-22): dump GPFIFO entries 0..3, walk and
-                    // dump entry0/entry1 pushbuffer heads, once. Notes:
-                    // 1300/1301 gpfifo phys lo/hi, 1310+2e entry e words,
-                    // 1500 entry1 walk (+20/+21 phys), 1400+i entry1 words,
-                    // 1600 entry0 walk (+20/+21 phys), 1700+i entry0 words.
-                    {
+                    // Bring-up probe: the GR main-context VA GPCCS loads through this
+                    // PDB (promote main_va) must decode to the group slot ctx phys.
+                    let main_va_poll = MAIN_VA_WATCH.load(Ordering::Relaxed);
+                    // Probe 12 (2026-12-22): probe 11 fired on the first poll
+                    // (wrong channel; PRI-fault reads). Gate on the libcuda
+                    // promote having happened (main_va_poll != 0) and GP_PUT
+                    // >= 1, then dump GPFIFO entries 0..3 and entry0/entry1
+                    // pushbuffer heads once. Notes as probe 11; 1302 = entries
+                    // decoded count, 1303 = gp_phys valid.
+                    if main_va_poll != 0 && self.pramin_read32(userd + 0x8c) >= 1 {
                         use core::sync::atomic::AtomicBool;
                         static PFIFO_DUMPED: AtomicBool = AtomicBool::new(false);
                         if !PFIFO_DUMPED.swap(true, Ordering::Relaxed) {
@@ -5430,15 +5434,20 @@ impl LiveEngine {
                                 }
                             };
                             let gp_phys = translate(gpfifo_va);
+                            self.note(0x4d58_1303, u32::from(gp_phys != u64::MAX));
                             self.note(0x4d58_1300, gp_phys as u32);
                             self.note(0x4d58_1301, (gp_phys >> 32) as u32);
                             let mut entry_va = [0u64; 2];
+                            let mut decoded = 0u32;
                             if gp_phys != u64::MAX {
                                 for e in 0..4u64 {
                                     let w0 = self.pramin_read32(gp_phys + 8 * e);
                                     let w1 = self.pramin_read32(gp_phys + 8 * e + 4);
                                     self.note(0x4d58_1310 + 2 * e as u32, w0);
                                     self.note(0x4d58_1311 + 2 * e as u32, w1);
+                                    if (w0 & 0xfff0_0000) != 0xbad0_0000 {
+                                        decoded += 1;
+                                    }
                                     if e < 2 {
                                         entry_va[e as usize] = u64::from(w0 & !3)
                                             | (u64::from(w1 & 0xff) << 32);
@@ -5464,11 +5473,9 @@ impl LiveEngine {
                                     }
                                 }
                             }
+                            self.note(0x4d58_1302, decoded);
                         }
                     }
-                    // Bring-up probe: the GR main-context VA GPCCS loads through this
-                    // PDB (promote main_va) must decode to the group slot ctx phys.
-                    let main_va_poll = MAIN_VA_WATCH.load(Ordering::Relaxed);
                     // Bring-up probe: watch values + pre-walk checked read of the slot.
                     self.note(0x4d58_003e, (main_va_poll >> 12) as u32);
                     self.note(
