@@ -13305,6 +13305,29 @@ impl LiveEnginePool {
         )
     }
 
+    /// Retries checked clears for unowned PCIe mailbox slots that still carry
+    /// cleanup debt from a teardown clear that failed once. Called before slot
+    /// selection so a transient failure does not quarantine the slot for the rest
+    /// of the runtime. A slot whose clear fails again keeps its debt bit and stays
+    /// excluded from allocation.
+    fn retry_pending_p2p_mailbox_clears(&mut self, idx: usize) {
+        let pending = self.engines[idx].p2p_mailbox_cleanup_pending;
+        if pending == 0 || self.engines[idx].pci.is_null() {
+            return;
+        }
+        for peer_id in 0..8usize {
+            let bit = 1u8 << peer_id;
+            if pending & bit == 0 {
+                continue;
+            }
+            if self.engines[idx].p2p_peers[peer_id].remote_gpu_id != 0 {
+                continue;
+            }
+            let cleared = self.engines[idx].destroy_p2p_mailbox_slot_checked(peer_id as u8);
+            self.engines[idx].record_p2p_mailbox_cleanup(peer_id as u8, !cleared);
+        }
+    }
+
     #[inline(never)]
     fn setup_p2p_mailbox_inner(
         &mut self,
@@ -13421,6 +13444,8 @@ impl LiveEnginePool {
                 (peer_a, peer_b, false)
             }
             None => {
+                self.retry_pending_p2p_mailbox_clears(idx_a);
+                self.retry_pending_p2p_mailbox_clears(idx_b);
                 let slot_range = |is_gv100: bool| {
                     if use_nvlink {
                         (0usize, 4usize)
@@ -27477,25 +27502,27 @@ mod tests {
         assert_eq!(pool.engines[1].p2p_mailbox_cleanup_pending & (1 << 4), 0);
         assert!(pool.engines[0].has_retirement_work());
 
-        // Allocation skips the debt slot on endpoint A; endpoint B reuses its slot.
+        // Setup retries the pending clear before selecting slots; while the write
+        // still fails the debt stays and endpoint A skips the slot, endpoint B
+        // reuses its own slot.
+        mock.with(|m| m.fail_ccsr_write = Some(0x13_9048 + 4 * 0x40));
         let (pa2, pb2, generation2) = pool
             .setup_p2p_mailbox(71, 0x1000, 0x2000, 72, 0x3000, 0x4000)
             .unwrap();
         assert_ne!(pa2, 4, "endpoint A must not reuse a slot with pending cleanup");
         assert_eq!(pb2, 4);
+        assert_eq!(pool.engines[0].p2p_mailbox_cleanup_pending & (1 << 4), 1 << 4);
 
-        // A later successful checked clear removes the debt and re-enables retirement.
-        assert!(pool.engines[0].destroy_p2p_mailbox_slot_checked(4));
-        pool.engines[0].record_p2p_mailbox_cleanup(4, false);
-        assert_eq!(pool.engines[0].p2p_mailbox_cleanup_pending, 0);
-        assert!(!pool.engines[0].has_retirement_work());
-
-        // After the pair is released the cleared slot is allocated again.
+        // Once the write succeeds, the next setup retries the clear, removes the
+        // debt and reuses the slot.
         pool.teardown_p2p_mailbox(71, 72, generation2);
+        assert_eq!(pool.engines[0].p2p_mailbox_cleanup_pending & (1 << 4), 1 << 4);
         let (pa3, _, _) = pool
             .setup_p2p_mailbox(71, 0x1000, 0x2000, 72, 0x3000, 0x4000)
             .unwrap();
         assert_eq!(pa3, 4);
+        assert_eq!(pool.engines[0].p2p_mailbox_cleanup_pending, 0);
+        assert!(!pool.engines[0].has_retirement_work());
         set_mock_runtime_hshub_update(None);
     }
 
