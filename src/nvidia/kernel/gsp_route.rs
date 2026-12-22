@@ -7946,7 +7946,8 @@ pub(crate) fn post_nvpcf_events(node: &Node) {
                 && (e.notify_index & nv_rs_core::rmapi::event::NOTIFY_INDEX_MASK)
                     == NOTIFIER_NVPCF_EVENTS
             {
-                let _ = deliver_matched_event(g, gpu, events, e, 0, &mut ring_full, &mut queued);
+                // `gpuNotifySubDeviceEvent(pGpu, NV2080_NOTIFIERS_NVPCF_EVENTS, NULL, 0, 0, 0)` (osapi.c): no info32/info16
+                let _ = deliver_matched_event(g, gpu, events, e, 0, (0, 0), &mut ring_full, &mut queued);
             }
         }
         if a.action == 1 {
