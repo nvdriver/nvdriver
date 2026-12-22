@@ -1114,6 +1114,9 @@ pub(crate) struct Ga10xGpu {
     pub gr_sm_order_buf: [u8; 10_264],
     /// True once any ZBC table write (`0x9096_0101/0102/0104/0105`) ran on this GPU session.
     pub zbc_mutated: bool,
+    /// Unsent `NV0080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE` (`0x0080_2004`) decrements
+    /// carried over from retired `Device` mirrors whose disable attempt failed before execution.
+    pub cuda_limit_pending_disables: u32,
     /// Per-GPU cache of immutable RM controls and `GET_INFO` indices (`rmapi_cache.c`).
     pub rm_ctrl_cache: nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache,
     /// Opt-in laptop OEM TGP override safety guard and discovered VBIOS envelope (all-zero valid).
@@ -1148,6 +1151,15 @@ pub(crate) struct Ga10xGpu {
     laptop_tgp_ext_ambiguous_policy: u8,
     laptop_tgp_ext_ambiguous_gen: u32,
     laptop_tgp_ext_ambiguous_mw: u32,
+    /// Cached MIG GPU instance memory sizes (`[FULL, HALF, QUARTER, EIGHTH]`) for patching
+    /// `NV2080_CTRL_CMD_GPU_DESCRIBE_PARTITIONS` (`0x2080_0185`) replies where GSP-RM leaves
+    /// `memorySize == 0`. All-zero valid for `Heap::zeroed()`.
+    mig_mem_sizes_probed: bool,
+    mig_partitionable_set: bool,
+    mig_partitionable_range_valid: bool,
+    mig_partitionable_start: u64,
+    mig_partitionable_end: u64,
+    mig_mem_sizes: nv_rs_core::gpu::mig_partitions::MigPartitionMemSizes,
     /// Test-only slot for `ga10x_kchan` unit tests (no runtime consumers bound yet on this branch).
     #[cfg(test)]
     pub(crate) test_kchan: crate::ga10x_kchan::KernelCeChannel,
@@ -1320,6 +1332,141 @@ impl Ga10xGpu {
             Some(m) => m.param_size as usize == bytes,
             None => self.gmc(),
         }
+    }
+
+    /// Queries and caches MIG GPU instance memory sizes (`[FULL, HALF, QUARTER, EIGHTH]`)
+    /// matching stock 580.178.04 `memmgrSetPartitionableMem_IMPL` (`0x2080_0a51`) +
+    /// `kmigmgrLoadStaticInfo_KERNEL` (`0x2080_0a66`) + `gpuGetVmmuSegmentSize` (`0x2080_017e`)
+    /// + `kmemsysPopulateMIGGPUInstanceMemConfig_KERNEL`.
+    ///
+    /// Caches only on definite outcomes (`NV_OK` or `NV_ERR_NOT_SUPPORTED`); transient RM or
+    /// transport failures return `None` without caching so a subsequent `0x2080_0185` can retry.
+    #[inline(never)]
+    pub(crate) fn mig_partition_mem_sizes(
+        &mut self,
+    ) -> Option<nv_rs_core::gpu::mig_partitions::MigPartitionMemSizes> {
+        use nv_rs_core::gpu::mig_partitions as mp;
+        const ST_NOT_SUPPORTED: u32 = 0x56;
+
+        if self.mem.zero_fb {
+            return None;
+        }
+        if self.mig_mem_sizes_probed {
+            return Some(self.mig_mem_sizes);
+        }
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        if c == 0 || s == 0 {
+            return None;
+        }
+        if !self.ctrl_size_matches(mp::CMD_GPU_GET_VMMU_SEGMENT_SIZE, mp::VMMU_SEGMENT_SIZE_BYTES)
+        {
+            self.mig_mem_sizes = mp::MigPartitionMemSizes::ZERO;
+            self.mig_mem_sizes_probed = true;
+            return Some(self.mig_mem_sizes);
+        }
+        let mut scratch = crate::ga10x_mem::params(mp::SWIZZ_ID_RANGE_BYTES).ok()?;
+
+        let seg_buf = &mut scratch.get()[..mp::VMMU_SEGMENT_SIZE_BYTES];
+        let vmmu_seg = match self.rm_control_with_copyback(
+            c,
+            s,
+            mp::CMD_GPU_GET_VMMU_SEGMENT_SIZE,
+            seg_buf,
+        ) {
+            Ok((0, true)) => {
+                let seg = fw::rd64(seg_buf, 0).unwrap_or(0);
+                if seg == 0 {
+                    self.mig_mem_sizes = mp::MigPartitionMemSizes::ZERO;
+                    self.mig_mem_sizes_probed = true;
+                    return Some(self.mig_mem_sizes);
+                }
+                seg
+            }
+            Ok((ST_NOT_SUPPORTED, _)) => {
+                self.mig_mem_sizes = mp::MigPartitionMemSizes::ZERO;
+                self.mig_mem_sizes_probed = true;
+                return Some(self.mig_mem_sizes);
+            }
+            Ok(_) | Err(_) => return None,
+        };
+
+        // Inform Physical RM of the CPU-RM FB partitionable bounds before querying swizzId
+        // page ranges (`memmgrSetPartitionableMem_IMPL` -> `0x2080_0a51`) so GSP-RM's
+        // AMAPLIB context is initialized and aligned bounds are available for Ampere fallback.
+        // Any transient error, missing copyback, or malformed bounds returns `None` so the
+        // next describe request retries setup rather than finalizing a stale cache.
+        if !self.mig_partitionable_set {
+            if !self.ctrl_size_matches(
+                mp::CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM,
+                mp::SET_PARTITIONABLE_MEM_BYTES,
+            ) {
+                self.mig_partitionable_set = true;
+            } else {
+                let (part_size, bot_rsvd, top_rsvd) = mp::compute_partitionable_mem_inputs(
+                    self.mem.info.fb_length,
+                    self.mem.client_base,
+                    self.mem.client_last,
+                    self.mem.pma_total(),
+                )?;
+                let part_buf = &mut scratch.get()[..mp::SET_PARTITIONABLE_MEM_BYTES];
+                mp::encode_set_partitionable_mem(part_buf, part_size, bot_rsvd, top_rsvd);
+                match self.rm_control_with_copyback(
+                    c,
+                    s,
+                    mp::CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM,
+                    part_buf,
+                ) {
+                    Ok((0, true)) => {
+                        let (lo, hi) = mp::decode_set_partitionable_mem_reply(part_buf)?;
+                        self.mig_partitionable_start = lo;
+                        self.mig_partitionable_end = hi;
+                        self.mig_partitionable_range_valid = true;
+                        self.mig_partitionable_set = true;
+                    }
+                    Ok((ST_NOT_SUPPORTED, _)) => {
+                        self.mig_partitionable_set = true;
+                    }
+                    Ok(_) | Err(_) => return None,
+                }
+            }
+        }
+
+        let range_supported = self.ctrl_size_matches(
+            mp::CMD_INTERNAL_STATIC_KMIGMGR_GET_SWIZZ_ID_FB_MEM_PAGE_RANGES,
+            mp::SWIZZ_ID_RANGE_BYTES,
+        );
+        if range_supported {
+            let range_buf = scratch.get();
+            fw::zero(range_buf);
+            match self.rm_control_with_copyback(
+                c,
+                s,
+                mp::CMD_INTERNAL_STATIC_KMIGMGR_GET_SWIZZ_ID_FB_MEM_PAGE_RANGES,
+                range_buf,
+            ) {
+                Ok((0, true)) => {
+                    let sizes = mp::MigPartitionMemSizes::from_swizz_id_ranges(vmmu_seg, range_buf)?;
+                    self.mig_mem_sizes = sizes;
+                    self.mig_mem_sizes_probed = true;
+                    return Some(sizes);
+                }
+                Ok((ST_NOT_SUPPORTED, _)) => {}
+                Ok(_) | Err(_) => return None,
+            }
+        }
+
+        // Ampere (GA100) fallback when 0x2080_0a66 returns NV_ERR_NOT_SUPPORTED.
+        let (lo, hi) = if self.mig_partitionable_range_valid {
+            (self.mig_partitionable_start, self.mig_partitionable_end)
+        } else if self.mem.client_base <= self.mem.client_last {
+            (self.mem.client_base, self.mem.client_last)
+        } else {
+            return None;
+        };
+        let sizes = mp::MigPartitionMemSizes::from_partitionable_range_ga100(vmmu_seg, lo, hi)?;
+        self.mig_mem_sizes = sizes;
+        self.mig_mem_sizes_probed = true;
+        Some(sizes)
     }
 
     /// Applies changed `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` via GSP-RM's
@@ -2016,6 +2163,13 @@ impl Ga10xGpu {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_scrub_rc_for_test(&mut self) {
+        if !self.gsp.is_null() {
+            unsafe { (*self.gsp).scrub_rc = true };
+        }
+    }
+
     /// Drains unsolicited async events from GSP-RM's message queue into `posted_events`.
     pub(crate) fn drain_gsp_msgq(&mut self) -> usize {
         if self.gsp.is_null() {
@@ -2634,13 +2788,15 @@ impl Ga10xGpu {
         ] {
             fw::wr32(b, o, v).map_err(|_| EINVAL)?;
         }
-        let (res, _) = self.rpc_scratch(function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
+        let (res, n) = self.rpc_scratch(function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
+        if res != 0 {
+            return Ok(res);
+        }
+        if n < DUP_OBJECT_PAYLOAD_BYTES {
+            return Err(EIO);
+        }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        Ok(if res != 0 {
-            res
-        } else {
-            fw::rd32(b, 24).unwrap_or(0x40)
-        })
+        Ok(fw::rd32(b, 24).unwrap_or(0x40))
     }
 
     /// A control on GSP-RM's internal subdevice that keeps the RM status: a teardown log built from this
@@ -5703,6 +5859,15 @@ impl Ga10xGpu {
 
 // ---- the slot table ----
 
+/// The published GA10x GPU with the lowest PCI address: stock's `gpumgrGetGpu(0)` when one GPU is attached.
+pub(crate) fn first_gpu_id() -> Option<u32> {
+    SLOTS
+        .iter()
+        .filter(|s| s.state.load(Ordering::Acquire) == ACTIVE)
+        .map(|s| s.gpu_id.load(Ordering::Relaxed))
+        .min()
+}
+
 /// The GA10x GPU `gpu_id`, once published.
 pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     for s in SLOTS.iter() {
@@ -6225,7 +6390,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
 }
 
 fn hold_if_unclean(gpu_id: u32, g: &Ga10xGpu) {
-    if crate::ga10x_scrub::unclean(g) {
+    if crate::ga10x_scrub::client_may_write(g) {
         let _ = unsafe { crate::rmapi_node::ga10x_hold_video(gpu_id) };
     }
 }
@@ -7237,4 +7402,42 @@ mod tests {
 
         reset_slots_for_test();
     }
+
+    #[test]
+    fn rm_dup_object_rejects_short_success_reply() {
+        let gpu_id = 0x0007_0101u32;
+        let client = 0xc1e0_0101u32;
+        // rpc_result = 0 with fewer payload bytes than the 28-byte DUP_OBJECT reply: the RM
+        // status field would otherwise be read from the zeroed request scratch and look like Ok(0).
+        let short = [0u8; 12];
+        let dup_res = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::DUP_OBJECT, &short)],
+            |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    g.rm_dup_object(client, client, 0, client, 0x1234, 0)
+                })
+            },
+        );
+        assert_eq!(dup_res, Err(EIO));
+    }
+
+    #[test]
+    fn rm_dup_object_reads_status_from_complete_reply() {
+        let gpu_id = 0x0007_0102u32;
+        let client = 0xc1e0_0102u32;
+        let mut dup_reply = [0u8; DUP_OBJECT_PAYLOAD_BYTES];
+        fw::wr32(&mut dup_reply, 24, 0x57).unwrap();
+        let dup_res = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::DUP_OBJECT, &dup_reply)],
+            |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    g.rm_dup_object(client, client, 0, client, 0x1234, 0)
+                })
+            },
+        );
+        assert_eq!(dup_res, Ok(0x57));
+    }
+
 }
