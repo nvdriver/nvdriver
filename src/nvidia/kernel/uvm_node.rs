@@ -2092,34 +2092,6 @@ impl Backend for KernelUvmBackend {
                 }
                 tree.globals_mapped = true;
             }
-            // Bring-up overlay: libcuda's PB0 tail releases into its stock-layout
-            // semaphore VA (0x1_02a0fff0 page 0x1_02a0f000, or 0x02a0f000 if the
-            // hi word is sequence not address). Map the shared sema page at both
-            // candidates so the release lands regardless of derivation.
-            if resources.iter().any(|&(rid, _)| rid == 1) {
-                if let Ok((_, _, _, _, ctx_vram, _)) =
-                    unsafe { rmapi_node::lookup_channel(client, handle) }
-                {
-                    if let Some(dma) = unsafe { alloc_sema_page(client, handle, ctx_vram) } {
-                        tree.map_page_4k(
-                            0x1_02a0_f000,
-                            dma,
-                            false,
-                            Protection::ReadWriteAtomic,
-                            true,
-                        );
-                        tree.map_page_4k(
-                            0x02a0_f000,
-                            dma,
-                            false,
-                            Protection::ReadWriteAtomic,
-                            true,
-                        );
-                        // Bring-up probe: full PB0 dump at bind (headers decode).
-                        debug_dump_channel(gpu_id, true);
-                    }
-                }
-            }
         }
         let (st, gpu_id) = unsafe { rmapi_node::bind_channel_context(client, handle, resources) };
         if let Some(tree) = find_tree_by_client_and_gpu_mut(client, gpu_id) {
