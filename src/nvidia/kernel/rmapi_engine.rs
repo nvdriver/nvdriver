@@ -4832,6 +4832,8 @@ impl LiveEngine {
             // FE method-addr latch: did the FE get past the compute class root?
             0x40_4488,
             0x40_448c,
+            // FECS current instance (bit31 = instance loaded; REA expected after load).
+            0x40_9b00,
         ]
         .into_iter()
         .enumerate()
