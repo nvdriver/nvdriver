@@ -2035,6 +2035,10 @@ pub struct Channel {
     /// Rollback failed to confirm `engine.unbind` after binding a channel that was previously
     /// unbound; `bound` stays `true` until a subsequent unbind or schedule resolves it.
     pub unbind_rollback_pending: bool,
+    /// A prior wait-mode `preempt` or multi-channel `stop_channel` failed to re-enable this
+    /// channel after temporarily disabling it; cleared once a non-skip `schedule` restores it
+    /// (or on RC recovery, teardown, UVM stop, or group idle reset).
+    pub reenable_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3340,6 +3344,7 @@ impl<A: RmAlloc> Table<A> {
             retire_pending: false,
             disable_rollback_pending: false,
             unbind_rollback_pending: false,
+            reenable_pending: false,
         });
         if group.in_use && !flag_3b0 {
             // `_nv019338rm` step 5: a channel that joins a group in use is scheduled by
@@ -3439,14 +3444,15 @@ impl<A: RmAlloc> Table<A> {
         })
     }
 
-    fn record_failed_member_reenable(&mut self, client: u32, group: u32, idx: usize) {
+    fn group_has_pending_reenable(&self, client: u32, group: u32) -> bool {
+        self.members(client, group).any(|ch| ch.reenable_pending)
+    }
+
+    fn record_failed_member_reenable(&mut self, idx: usize) {
         if let Some(ch) = self.channels[idx].as_mut() {
             ch.enabled = false;
-            ch.enable_staged = false;
             ch.disable_rollback_pending = true;
-        }
-        if let Some(g) = self.group_mut(client, group) {
-            g.schedule_pending = true;
+            ch.reenable_pending = true;
         }
     }
 
@@ -3470,6 +3476,11 @@ impl<A: RmAlloc> Table<A> {
         {
             g.in_use = false;
             g.schedule_pending = false;
+            for ch in self.channels.iter_mut().flatten() {
+                if !ch.retire_pending && ch.client == client && ch.group == group {
+                    ch.reenable_pending = false;
+                }
+            }
         }
     }
 
@@ -3565,6 +3576,7 @@ impl<A: RmAlloc> Table<A> {
             channel.enabled = true;
             channel.disable_rollback_pending = false;
             channel.unbind_rollback_pending = false;
+            channel.reenable_pending = false;
             channel.on_runlist = true;
             channel.enable_staged = true;
         }
@@ -4612,7 +4624,11 @@ impl<A: RmAlloc> Table<A> {
             if self.group_has_pending_cleanup(client, handle) {
                 return status::INVALID_STATE;
             }
-            return status::OK;
+            if !self.group_has_pending_reenable(client, handle)
+                || (enable && !skip_submit && skip_enable)
+            {
+                return status::OK;
+            }
         }
         if !enable || skip_submit {
             // The disable direction of 0xa06c0201 and the effect of bSkipSubmit on the
@@ -4621,15 +4637,18 @@ impl<A: RmAlloc> Table<A> {
         }
         let (was_in_use, was_schedule_pending) = (group.in_use, group.schedule_pending);
         let group_was_pending = was_in_use && was_schedule_pending;
+        let reenable_only = was_in_use && !was_schedule_pending;
         // Internal control 0xa06c0201 (`_nv039891rm` -> `_nv028266rm` -> `_nv028267rm`):
         // per channel in list order bind, enable and runlist membership; one flush for
         // the whole group. On a retry after `schedule_pending`, already-staged members keep
         // their prior bind/enable/disable-ref state while newly joined or unenabled members
         // (e.g. `flag_3b0` or prior `bSkipEnable`) are staged before submitting the runlist.
+        // When `reenable_only` is true, only members carrying `reenable_pending` are restored.
         let mut was_bound = [0u64; 2];
         let mut was_enabled = [0u64; 2];
         let mut was_on_runlist = [0u64; 2];
         let mut was_enable_staged = [0u64; 2];
+        let mut was_reenable_pending = [0u64; 2];
         let mut did_dec_disable = [0u64; 2];
         let mut attempted_enable = [0u64; 2];
         let set_bit = |bits: &mut [u64; 2], idx: usize| {
@@ -4657,8 +4676,17 @@ impl<A: RmAlloc> Table<A> {
             if channel.enable_staged {
                 set_bit(&mut was_enable_staged, touched);
             }
-            let need_bind = !(group_was_pending && channel.bound && channel.on_runlist);
-            let need_enable = !skip_enable && !(group_was_pending && channel.enable_staged);
+            if channel.reenable_pending {
+                set_bit(&mut was_reenable_pending, touched);
+            }
+            let need_bind =
+                !reenable_only && !(group_was_pending && channel.bound && channel.on_runlist);
+            let need_enable = !skip_enable
+                && if reenable_only {
+                    channel.reenable_pending
+                } else {
+                    !(group_was_pending && channel.enable_staged && !channel.reenable_pending)
+                };
             let will_enable_now = need_enable && channel.disables.saturating_sub(1) == 0;
             if channel.disable_rollback_pending && !will_enable_now {
                 bind_err = Some(status::INVALID_STATE);
@@ -4696,6 +4724,7 @@ impl<A: RmAlloc> Table<A> {
                     }
                     channel.enabled = true;
                     channel.disable_rollback_pending = false;
+                    channel.reenable_pending = false;
                 }
                 channel.enable_staged = true;
             }
@@ -4713,6 +4742,7 @@ impl<A: RmAlloc> Table<A> {
                 &was_enabled,
                 &was_on_runlist,
                 &was_enable_staged,
+                &was_reenable_pending,
                 &did_dec_disable,
                 &attempted_enable,
             );
@@ -4738,6 +4768,7 @@ impl<A: RmAlloc> Table<A> {
                 &was_enabled,
                 &was_on_runlist,
                 &was_enable_staged,
+                &was_reenable_pending,
                 &did_dec_disable,
                 &attempted_enable,
             );
@@ -4760,6 +4791,7 @@ impl<A: RmAlloc> Table<A> {
         was_enabled: &[u64; 2],
         was_on_runlist: &[u64; 2],
         was_enable_staged: &[u64; 2],
+        was_reenable_pending: &[u64; 2],
         did_dec_disable: &[u64; 2],
         attempted_enable: &[u64; 2],
     ) {
@@ -4784,6 +4816,7 @@ impl<A: RmAlloc> Table<A> {
                 channel.disables = channel.disables.saturating_add(1);
             }
             channel.enable_staged = get_bit(was_enable_staged, m);
+            channel.reenable_pending = get_bit(was_reenable_pending, m);
             if !get_bit(was_bound, m) && channel.bound {
                 if !channel.disable_rollback_pending
                     && engine.unbind(channel.gpu, channel.id) == status::OK
@@ -5015,7 +5048,7 @@ impl<A: RmAlloc> Table<A> {
             seen += 1;
             if member.enabled && engine.enable(group.gpu, member.id, member.instance) != status::OK
             {
-                self.record_failed_member_reenable(client, handle, idx);
+                self.record_failed_member_reenable(idx);
             }
         }
         result
@@ -5266,6 +5299,7 @@ impl<A: RmAlloc> Table<A> {
                     let chid = ch.id;
                     ch.enabled = false;
                     ch.enable_staged = false;
+                    ch.reenable_pending = false;
                     ch.disables = ch.disables.saturating_add(1);
                     if ch.on_runlist || ch.runlist_removal_state != 0 {
                         needs_runlist_removal = true;
@@ -6003,6 +6037,7 @@ impl<A: RmAlloc> Table<A> {
                 channel.enabled = false;
                 channel.enable_staged = false;
                 channel.disable_rollback_pending = !disable_ok;
+                channel.reenable_pending = false;
             }
             if !disable_ok {
                 removal_confirmed = false;
@@ -6097,7 +6132,7 @@ impl<A: RmAlloc> Table<A> {
                 prev = Some(cid);
                 engine.channel_status(gpu, m_id);
                 if m_enabled && m_id != id && engine.enable(gpu, m_id, m_inst) != status::OK {
-                    self.record_failed_member_reenable(client, group_handle, m_idx);
+                    self.record_failed_member_reenable(m_idx);
                 }
             }
             if let Some(group_id) = group_id {
@@ -6278,6 +6313,7 @@ impl<A: RmAlloc> Table<A> {
             if let Some(ch) = self.channels[index].as_mut() {
                 ch.retire_pending = true;
                 ch.on_runlist = false;
+                ch.reenable_pending = false;
                 ch.client = 0;
                 ch.handle = 0;
                 ch.group = 0;
@@ -6416,6 +6452,7 @@ impl<A: RmAlloc> Table<A> {
             Some(channel) => {
                 channel.context_bound = false;
                 channel.enabled = false;
+                channel.reenable_pending = false;
                 true
             }
             None => false,
@@ -6838,6 +6875,7 @@ mod unit_tests {
                 retire_pending: false,
                 disable_rollback_pending: false,
                 unbind_rollback_pending: false,
+                reenable_pending: false,
             });
         }
 
@@ -7170,6 +7208,7 @@ mod unit_tests {
             retire_pending: false,
             disable_rollback_pending: false,
             unbind_rollback_pending: false,
+            reenable_pending: false,
         });
     }
 
@@ -7395,6 +7434,7 @@ mod unit_tests {
             retire_pending: false,
             disable_rollback_pending: false,
             unbind_rollback_pending: false,
+            reenable_pending: false,
         });
 
         eng2.fail_submit = None;
@@ -7802,9 +7842,11 @@ mod unit_tests {
         assert!(t11.channel(client, ch_a).unwrap().enabled);
         assert!(t11.channel(client, ch_a).unwrap().on_runlist);
 
-        // 12. Wait-mode `preempt` whose post-preempt `engine.enable` fails must clear `enabled`
-        // and `enable_staged`, retain `disable_rollback_pending`, and mark `schedule_pending` so
-        // a later `schedule` cleans up and retries enabling instead of hitting the in-use fast path.
+        // 12. Wait-mode `preempt` whose post-preempt `engine.enable` fails must clear `enabled`,
+        // retain `disable_rollback_pending`, and record `reenable_pending` independently of
+        // `schedule_pending` so a later skip-enable `[1, 0, 1]` honors intentional skip-enable
+        // without erasing the obligation, and a subsequent `[1, 0, 0]` restores ONLY the failed
+        // member (leaving intentionally skip-enabled and unbound `flag_3b0` siblings untouched).
         let mut t12 = Table::new();
         seed_group_and_channel(&mut t12, client, group, ch_a);
         let mut eng12 = ScheduleRetryEngine::new(None);
@@ -7812,6 +7854,25 @@ mod unit_tests {
             t12.schedule(&mut eng12, &resolver, client, group, &[1, 0, 0]),
             status::OK
         );
+        // Add an intentionally skip-enabled sibling (`enabled = false, enable_staged = false`).
+        let ch_b12_handle = ch_b;
+        let b12_slot = t12.channels.alloc_slot().unwrap();
+        let mut ch_b12 = t12.channel(client, ch_a).unwrap();
+        ch_b12.handle = ch_b12_handle;
+        ch_b12.id = 3;
+        ch_b12.cid = 3;
+        ch_b12.instance = Instance {
+            address: 0x5000,
+            aperture: Aperture::Video,
+        };
+        ch_b12.enabled = false;
+        ch_b12.enable_staged = false;
+        t12.channels[b12_slot] = Some(ch_b12);
+
+        // Also verify when `schedule_pending` was already set (prior runlist submit timeout):
+        // `[1, 0, 1]` drains `disable_rollback_pending`, finishes the pending runlist submit,
+        // clears `schedule_pending`, and STILL preserves `ch_a.reenable_pending`.
+        t12.group_mut(client, group).unwrap().schedule_pending = true;
         eng12.fail_enable = Some(status::INVALID_STATE);
         let preempt_wait = [1u8, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(
@@ -7819,20 +7880,91 @@ mod unit_tests {
             status::OK
         );
         assert!(!t12.channel(client, ch_a).unwrap().enabled);
-        assert!(!t12.channel(client, ch_a).unwrap().enable_staged);
         assert!(t12.channel(client, ch_a).unwrap().disable_rollback_pending);
-        assert!(t12.group(client, group).unwrap().schedule_pending);
+        assert!(t12.channel(client, ch_a).unwrap().reenable_pending);
 
+        // Skip-enable `[1, 0, 1]` drains disable rollback and completes the pending submit
+        // without enabling `ch_a`, preserving `reenable_pending`.
+        assert_eq!(
+            t12.schedule(&mut eng12, &resolver, client, group, &[1, 0, 1]),
+            status::OK
+        );
+        assert_eq!(eng12.enables, 2);
+        assert!(!t12.channel(client, ch_a).unwrap().enabled);
+        assert!(!t12.channel(client, ch_a).unwrap().disable_rollback_pending);
+        assert!(t12.channel(client, ch_a).unwrap().reenable_pending);
+        assert!(!t12.group(client, group).unwrap().schedule_pending);
+
+        // Add an unbound `flag_3b0` sibling after `schedule_pending` clears to verify the
+        // `reenable_only` pass neither binds it nor enables intentionally skip-enabled `ch_b`.
+        let ch_c12_handle = 0xc56f_0003u32;
+        let c12_slot = t12.channels.alloc_slot().unwrap();
+        let mut ch_c12 = t12.channel(client, ch_a).unwrap();
+        ch_c12.handle = ch_c12_handle;
+        ch_c12.id = 4;
+        ch_c12.cid = 4;
+        ch_c12.flag_3b0 = true;
+        ch_c12.instance = Instance {
+            address: 0x6000,
+            aperture: Aperture::Video,
+        };
+        ch_c12.bound = false;
+        ch_c12.enabled = false;
+        ch_c12.on_runlist = false;
+        ch_c12.enable_staged = false;
+        ch_c12.reenable_pending = false;
+        t12.channels[c12_slot] = Some(ch_c12);
+
+        // A second `[1, 0, 1]` still honors skip-enable and preserves `reenable_pending`.
+        assert_eq!(
+            t12.schedule(&mut eng12, &resolver, client, group, &[1, 0, 1]),
+            status::OK
+        );
+        assert_eq!(eng12.enables, 2);
+        assert!(t12.channel(client, ch_a).unwrap().reenable_pending);
+
+        // Unsupported `[0, 0, 0]` / `[1, 1, 0]` must not falsely return OK while `reenable_pending`.
+        assert_eq!(
+            t12.schedule(&mut eng12, &resolver, client, group, &[0, 0, 0]),
+            status::NOT_SUPPORTED
+        );
+        assert_eq!(
+            t12.schedule(&mut eng12, &resolver, client, group, &[1, 1, 0]),
+            status::NOT_SUPPORTED
+        );
+        assert!(t12.channel(client, ch_a).unwrap().reenable_pending);
+
+        // A failed `[1, 0, 0]` rollback must also retain `reenable_pending`.
+        assert_eq!(
+            t12.schedule(&mut eng12, &resolver, client, group, &[1, 0, 0]),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng12.enables, 3);
+        assert!(t12.channel(client, ch_a).unwrap().reenable_pending);
+
+        // Once enable recovers, `[1, 0, 0]` restores ONLY `ch_a`, leaving intentionally
+        // skip-enabled `ch_b` disabled and `flag_3b0` `ch_c` untouched.
         eng12.fail_enable = None;
         assert_eq!(
             t12.schedule(&mut eng12, &resolver, client, group, &[1, 0, 0]),
             status::OK
         );
-        assert_eq!(eng12.enables, 3);
+        assert_eq!(eng12.enables, 4);
         assert!(t12.channel(client, ch_a).unwrap().enabled);
-        assert!(t12.channel(client, ch_a).unwrap().enable_staged);
         assert!(!t12.channel(client, ch_a).unwrap().disable_rollback_pending);
+        assert!(!t12.channel(client, ch_a).unwrap().reenable_pending);
+        assert!(!t12.channel(client, ch_b12_handle).unwrap().enabled);
+        assert!(!t12.channel(client, ch_b12_handle).unwrap().enable_staged);
+        assert!(!t12.channel(client, ch_c12_handle).unwrap().bound);
+        assert!(!t12.channel(client, ch_c12_handle).unwrap().enabled);
         assert!(!t12.group(client, group).unwrap().schedule_pending);
+
+        // A subsequent `[1, 0, 0]` now takes the in-use fast path without double-enabling.
+        assert_eq!(
+            t12.schedule(&mut eng12, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(eng12.enables, 4);
     }
 
     #[test]
@@ -8038,6 +8170,7 @@ mod unit_tests {
                 retire_pending: false,
                 disable_rollback_pending: false,
                 unbind_rollback_pending: false,
+                reenable_pending: false,
             });
         }
 
@@ -8286,6 +8419,7 @@ mod unit_tests {
             retire_pending: false,
             disable_rollback_pending: false,
             unbind_rollback_pending: false,
+            reenable_pending: false,
         });
 
         // 1. Ordinary rebuild hits the pending-runlist guard (returns 0x65).
@@ -8367,6 +8501,7 @@ mod unit_tests {
             retire_pending: false,
             disable_rollback_pending: false,
             unbind_rollback_pending: false,
+            reenable_pending: false,
         });
         eng.pending_blocked = true;
         eng.wait_clears_pending = true;
@@ -8706,6 +8841,7 @@ mod unit_tests {
             retire_pending: false,
             disable_rollback_pending: false,
             unbind_rollback_pending: false,
+            reenable_pending: false,
         });
         let c2 = table.channels.alloc_slot().unwrap();
         table.channels[c2] = Some(Channel {
@@ -8752,6 +8888,7 @@ mod unit_tests {
             retire_pending: false,
             disable_rollback_pending: false,
             unbind_rollback_pending: false,
+            reenable_pending: false,
         });
 
         let mut eng = PendingRecoveryEngine {
@@ -8868,6 +9005,7 @@ mod unit_tests {
                     retire_pending: false,
                     disable_rollback_pending: false,
                     unbind_rollback_pending: false,
+                    reenable_pending: false,
                     roots: None,
                 });
             }
