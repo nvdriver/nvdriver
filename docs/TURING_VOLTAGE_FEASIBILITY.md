@@ -13,7 +13,7 @@ through GSP-RM 580.178.04, and no such control exists in the public interface.
 What is in scope without explicit hardware approval:
 
 - read-only voltage telemetry parity: the VBIOS voltage table and PWM voltage device,
-  the discovered primary logic rail, and hwmon `in0_input` (millivolts);
+  the discovered primary rail (see below), and hwmon `in0_input` (millivolts);
 - indirect effects through controls that already exist: GPU clock locks, the board
   power limit, and clock-domain V/F offsets (on this board the V/F offset bounds are
   `[0, 0]`).
@@ -57,8 +57,9 @@ and not acceptable as a normal feature).
     - `parse_volt_config` in `src/nvidia/src/gpu/gv100_pmu_tables.rs` parses the voltage
       rail and device tables (BIT `'P'` offsets `0x68` and `0x6c`): PWM period from the PWM
       frequency, min/max/base and boot microvolts, and offset scale. Its scope is GV100.
-  - `src/nvidia/src/gpu/hwmon_telemetry.rs` discovers the primary logic rail from
-    `0x2080_b201` (`NV2080_CTRL_CMD_VOLT_RAILS_GET_INFO`) and mirrors
+  - `src/nvidia/src/gpu/hwmon_telemetry.rs` picks the primary rail from
+    `0x2080_b201` (`NV2080_CTRL_CMD_VOLT_RAILS_GET_INFO`): the first rail reported in the
+    logic domain or, if none is, the lowest-numbered rail. It mirrors
     `0x2080_b202` (`VOLT_RAILS_GET_STATUS`) into the hwmon sample; the Linux adapter
     (`kernel-open/nvidia/hwmon_adapter.c`) publishes `in0_input` in millivolts. The
     attribute exists whenever the hwmon device is registered, valid reading or not: a read
@@ -86,8 +87,9 @@ card are:
    and reports `0 Invalid Argument`; the dedicated `-d VOLTAGE` capture is recorded in
    the live result below.
 2. hwmon `in0_input` (millivolts) from both drivers at idle and during a short
-   `cudaload` fp32 run. `nvdriver` publishes `in0_input` from the primary logic rail
-   reported by `0x2080_b201`/`0x2080_b202`; whether stock exposes a comparable
+   `cudaload` fp32 run. `nvdriver` publishes `in0_input` from the primary rail
+   (the logic-domain rail if one is reported, otherwise the lowest-numbered one) of
+   `0x2080_b201`/`0x2080_b202`; whether stock exposes a comparable
    reading was not established here.
 3. The VBIOS voltage table range (min/max/base microvolts, PWM vs GPIO mode, PWM
    frequency) compared with the live PWM voltage reading and the `nvidia-smi`
