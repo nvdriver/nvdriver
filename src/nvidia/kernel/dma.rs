@@ -71,6 +71,12 @@ unsafe extern "C" {
         alignment: u64,
         result: *mut RawBacking,
     ) -> i32;
+    fn nv_rs_dma_allocate_low(
+        ctx: *mut c_void,
+        bytes: u64,
+        alignment: u64,
+        result: *mut RawBacking,
+    ) -> i32;
     fn nv_rs_dma_map(ctx: *mut c_void, backing: *const RawBacking, result: *mut RawMapping) -> i32;
     fn nv_rs_dma_unmap(
         ctx: *mut c_void,
@@ -178,6 +184,20 @@ impl LinuxDma {
     fn from_raw(raw: *mut c_void) -> Result<Self, BackendError> {
         Ok(Self {
             context: Some(NonNull::new(raw).ok_or(BackendError(EIO))?),
+        })
+    }
+    /// Allocates coherent memory guaranteed to lie below 4 GiB (`GFP_DMA32`).
+    pub fn allocate_low(&mut self, bytes: u64, alignment: u64) -> Result<Backing, BackendError> {
+        let mut raw = RawBacking::default();
+        status(unsafe {
+            nv_rs_dma_allocate_low(self.context()?, bytes, alignment, &mut raw)
+        })?;
+        Ok(Backing {
+            token: raw.token,
+            cpu_token: raw.cpu_token,
+            bytes: raw.bytes,
+            alignment: raw.alignment,
+            coherent: raw.coherent == 1,
         })
     }
     /// # Safety

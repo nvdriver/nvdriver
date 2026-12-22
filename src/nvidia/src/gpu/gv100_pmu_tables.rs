@@ -776,6 +776,9 @@ fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
 }
 
 fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+    if power_sensor_v20(vb) {
+        return pwr_equation_v20(vb, o);
+    }
     let t = vb.table(0x40)?;
     let volt = vb.table(0x6c)?;
     let vmax = vb.u32(volt + usize::from(vb.b(volt + 1)?) + 12)?; // [O] volt device 0 max uV
@@ -819,6 +822,9 @@ fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option
 
 fn pwr_sensor<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let t = vb.table(0x28)?;
+    if power_sensor_v20(vb) {
+        return pwr_sensor_v20(vb, o);
+    }
     let i2c = vb.dcb_i2c_devices()?;
     let (ihs, in_, ies) = (
         usize::from(vb.b(i2c + 1)?),
@@ -899,6 +905,7 @@ struct PwrDevices {
     rel_n: usize,
     mask: u32,
     phys_mask: u32,
+    sum_mask: u32,
     smask: u32,
     top: u16,
     has_rel_table: bool,
@@ -927,7 +934,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
         return None;
     }
 
-    let (mut mask, mut phys_mask) = (0u32, 0u32);
+    let (mut mask, mut phys_mask, mut sum_mask) = (0u32, 0u32, 0u32);
     let mut i = 0;
     while i < n {
         let v = t + hs + i * es;
@@ -938,6 +945,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
             }
             0x02 => {
                 mask |= 1 << i;
+                sum_mask |= 1 << i;
                 let (a, b) = (vb.b(v + 14)?, vb.b(v + 15)?);
                 if a >= 32 || b >= 32 {
                     return None;
@@ -1012,6 +1020,7 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
         rel_n,
         mask,
         phys_mask,
+        sum_mask,
         smask,
         top,
         has_rel_table,
@@ -1020,6 +1029,9 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
 }
 
 fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+    if power_sensor_v20(vb) {
+        return pwr_device_v20(vb, o);
+    }
     let d = pwr_devices(vb)?;
 
     // Build direct relationship channel indices for computing transitive `dependentChMask`
@@ -1338,7 +1350,7 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     while i < n {
         let v = t + hs + i * es;
         let ty = vb.b(v)?;
-        let class = pwr_policy_class(ty);
+        let class = if power_sensor_v20(vb) { ty } else { pwr_policy_class(ty) };
         let (pmu_type, b5) = match class {
             0x0a => (0x0b, 3),
             0x04 => (0x03, 1),
@@ -1394,7 +1406,7 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     let mut i = 0;
     while i < n {
         let v = t + hs + i * es;
-        match pwr_policy_class(vb.b(v)?) {
+        match if power_sensor_v20(vb) { vb.b(v)? } else { pwr_policy_class(vb.b(v)?) } {
             0x0a => {
                 m0a |= 1 << i;
                 if vb.b(v + 34)? != 0 {
@@ -1425,11 +1437,53 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     o.u32(0x30, m0a1)?;
     o.u32(0x34, m04)?;
     o.u8(0x4c, 0xff)?;
-    o.u8(0x58, 1)?;
+    o.u32(0x58, if power_sensor_v20(vb) { 0x1000 } else { 1 })?;
     o.u8(0x88, 0xff)?;
     // Sub-group 1 after the 32 slots: BIT 'P' slot 0x4c (5-byte entries: type, u16
     // weight FXP8.8 -> FXP4.12). Sub-group 2: slot 0x44 (count only; empty here). [O]
     let sub = 0xa0 + 32 * 0x1e0;
+    let sub2 = sub + 0x10 + 32 * 0x30;
+    let version = vb.b(t)?;
+    if power_sensor_v20(vb) && version == 0x30 && hs >= 0x20 {
+        let (ss, sn) = (usize::from(vb.b(t + 8)?), usize::from(vb.b(t + 9)?));
+        if ss < 6 || sn > 32 {
+            return None;
+        }
+        let sub_start = hs.checked_add(n.checked_mul(es)?)?;
+        let mut count = 0usize;
+        let mut i = 0;
+        while i < sn {
+            let r = t + sub_start + i * ss;
+            let ty = vb.b(r)? & 0x0f;
+            i += 1;
+            if ty == 0 {
+                continue;
+            }
+            // Only the type-1 descriptor (main-slot reference + weight) is known.
+            if ty != 1 {
+                return None;
+            }
+            let idx = u32::from(vb.b(r + 1)?);
+            if idx >= 32 || mask & (1 << idx) == 0 {
+                continue;
+            }
+            if count >= 32 {
+                return None;
+            }
+            let e = sub + 0x10 + count * 0x30;
+            o.u32(e + 4, idx)?;
+            o.u16(e + 8, vb.u16(r + 2)?)?;
+            count += 1;
+        }
+        o.u32(sub, 0x01 | 0xff << 8 | 0xff << 16)?;
+        o.u16(sub + 4, count as u16)?;
+        o.u32(sub + 8, if count == 32 { u32::MAX } else { (1u32 << count) - 1 })?;
+        // the list; slot 0x44 on GP104 is not a policy count).
+        o.u32(sub2, 0x01 | 0xff << 8 | 0xff << 16)?;
+        o.u16(sub2 + 4, 0)?;
+        o.u32(sub2 + 8, 0)?;
+        return Some(());
+    }
     let rel = vb.table(0x4c)?;
     let (rhs, res, rn) = (
         usize::from(vb.b(rel + 1)?),
@@ -1835,6 +1889,463 @@ pub fn parse_volt_config(vb: &Vbios<'_>) -> Option<VbiosVoltConfig> {
         });
     }
     found
+}
+
+
+// ---- GP104 v2.0 PMU board-object tables (Gen 680-689) ----
+/// True for the GP104 v2.0 power-sensor table (`BIT 'P'` slot 0x28: version
+/// the V100 v1.x layout.  Also identifies the GP104 board-object variants.
+fn power_sensor_v20(vb: &Vbios<'_>) -> bool {
+    let Some(t) = vb.table(0x28) else {
+        return false;
+    };
+    let (Some(ver), Some(es)) = (vb.b(t), vb.b(t + 2)) else {
+        return false;
+    };
+    (ver & 0xf0) == 0x20 && es == 21
+}
+
+/// GP104 v2.0 PWR_SENSOR table (`BIT 'P'` slot 0x28, version 0x20, 8-byte
+fn pwr_sensor_v20<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+    let t = vb.table(0x28)?;
+    let (hs, es, n) = (
+        usize::from(vb.b(t + 1)?),
+        usize::from(vb.b(t + 2)?),
+        usize::from(vb.b(t + 3)?),
+    );
+    if hs <= 3 || es != 21 || n > 32 {
+        return None;
+    }
+    let i2c = vb.dcb_i2c_devices()?;
+    let (ihs, in_, ies) = (
+        usize::from(vb.b(i2c + 1)?),
+        usize::from(vb.b(i2c + 2)?),
+        usize::from(vb.b(i2c + 3)?),
+    );
+    let mut mask = 0u32;
+    let mut top = 0u16;
+    let mut i = 0usize;
+    while i < n {
+        let v = t + hs + i * es;
+        let ty = vb.b(v)? & 0x0f;
+        if ty == 0 {
+            i += 1;
+            continue;
+        }
+        let d1 = vb.u32(v + 1)?;
+        let d2 = vb.u32(v + 5)?;
+        let d3 = vb.u32(v + 9)?;
+        let d4 = vb.u32(v + 13)?;
+        let d5 = vb.u32(v + 17)?;
+        let e = 0x20 + i * 0x3f0;
+        match ty {
+            1 => {
+                // carries the INA3221 (DCB device type 0x4e -> class 0x4e).
+                let dev = (d1 & 0xff) as usize;
+                if dev >= in_ {
+                    return None;
+                }
+                let dev_type = vb.b(i2c + ihs + dev * ies)?;
+                if dev_type != 0x4e {
+                    return None;
+                }
+                o.u32(e, 0x4e)?;
+                o.u32(e + 4, 0x1000)?;
+                // and +4 is base+0x24 (0x1000).  The three dwords at
+                // +0x0e/+0x12/+0x16 come from record+c8/cc/d0, which
+                // and the three 16-bit shunt calibration values in the high
+                // half: low16(D2), high16(D2), low16(D3).  For GP104 entry
+                // 0 these are 0x05000001/0x02000001/0x02000001 (5/2/2 mOhm
+                // INA3221 shunts); dropping them leaves the firmware unable
+                // to compute current and power.  +0x1a is high16(D3), +0x1c
+                // record+d8)` (+0x28 is record+de).
+                let bit8 = u32::from((d1 >> 8) & 1);
+                o.u8(e + 0x0c, (d1 & 0xff) as u8)?; // record+0x21
+                o.u32(e + 0x0e, bit8 | ((d2 & 0xffff) << 16))?; // record+c8
+                o.u32(e + 0x12, bit8 | (((d2 >> 16) & 0xffff) << 16))?; // record+cc
+                o.u32(e + 0x16, bit8 | ((d3 & 0xffff) << 16))?; // record+d0
+                o.copy(e + 0x1a, vb, v + 11, 2)?; // record+d4 = high16(D3)
+                o.copy(e + 0x1c, vb, v + 13, 2)?; // record+d6 = low16(D4)
+                o.u32(e + 0x20, gpio_sensor_selector(vb, ((d4 >> 16) & 0xff) as u8))?;
+                let da = if (d5 & 0xffff) != 0 { (d5 & 0xffff) as u16 } else { 0x1000 };
+                o.u16(e + 0x24, da)?; // record+da low16
+                o.u16(e + 0x26, (d5 >> 16) as u16)?; // record+dc high16
+                // record+de (entry +0x28) is zero for this type.
+            }
+            2 => {
+                let subtype = (d1 & 0x0f) as usize;
+                if subtype != 6 {
+                    return None;
+                }
+                let d3_sub = (d3 >> 4) & 0x0f;
+                if d3_sub > 3 {
+                    return None;
+                }
+                o.u32(e, 0x07)?; // class byte (object byte 0)
+                o.u32(e + 4, 0x1000)?;
+                o.u8(e + 0x0c, ((d1 >> 8) & 1) as u8)?; // record+c8
+                // (`shr $4, %dil`): record+0xce is (D1 & 0xff) >> 4, not
+                // (D1 >> 4) & 0xff.  On GP104 entries 5/6 this gives the enum
+                // values 1/0; the PMU's 0x1609c sensor-type check rejects >= 3.
+                o.u8(e + 0x0d, (((d1 & 0xff) >> 4) & 0xff) as u8)?; // record+ce
+                o.u8(e + 0x0e, ((d3 >> 24) & 0xff) as u8)?; // record+cb
+                o.u8(e + 0x0f, ((d3 >> 16) & 0xff) as u8)?; // record+cc
+                // +0x10/+0x11 (record+cd, record+d1), +0x14 (record+d4),
+                // +0x18/+0x1c (object e4/e8) and +0x20 (record+ec) are zero
+                // for this subtype's v2.0 path.
+                o.u16(e + 0x24, (d4 & 0x1ff) as u16)?; // record+d8
+                o.u8(e + 0x26, ((d4 >> 9) & 7) as u8)?; // record+da
+                o.u16(e + 0x28, ((d4 >> 12) & 0x1ff) as u16)?; // record+dc
+                o.u8(e + 0x2a, ((d4 >> 21) & 7) as u8)?; // record+de
+                o.u16(e + 0x2c, (d5 & 0x1ff) as u16)?; // record+e0
+                o.u8(e + 0x2e, ((d5 >> 9) & 7) as u8)?; // record+e2
+                o.u8(e + 0x2f, ((d5 >> 12) & 0xf) as u8)?; // record+e3
+            }
+            _ => return None,
+        }
+        mask |= 1 << i;
+        top = i as u16 + 1;
+        i += 1;
+    }
+    // Header extras: +0x0c = pmgr+0x21c0 (1 because the class-0x07 sensor
+    // entries are present); +0x10 = pmgr+0x21d4.  On GP104,
+    o.e32_header(0x27, top, mask, 0)?;
+    o.u32(0x0c, 1)?;
+    o.u32(0x10, 108_000)?;
+    Some(())
+}
+
+/// capability mapping for rows read from DCB 4.1 is mode byte 3 & 0x1f:
+/// 0x13 -> 0x80000, 0x16 -> 0x200, 0x17 -> 0x1000, 8 -> 0x40000,
+/// never set).  On GP104 the INA3221 sensor entry has D4>>16 = 0xcb; DCB
+fn gpio_sensor_selector(vb: &Vbios<'_>, function: u8) -> u32 {
+    let idx = function as usize;
+    if idx > 0xfd {
+        return 0;
+    }
+    let target = u32::from(GPIO_FUNC_MAP[idx]);
+    if target == 0 {
+        return 0;
+    }
+    let Some(dcb) = vb.u16(0x36).map(usize::from) else {
+        return 0;
+    };
+    if vb.b(dcb) != Some(0x41) {
+        return 0;
+    }
+    let Some(gpio) = vb.u16(dcb + 10).map(usize::from) else {
+        return 0;
+    };
+    if vb.b(gpio) != Some(0x41) {
+        return 0;
+    }
+    let Some(hs) = vb.b(gpio + 1).map(usize::from).filter(|&v| v >= 4) else {
+        return 0;
+    };
+    let Some(count) = vb.b(gpio + 2).map(usize::from) else {
+        return 0;
+    };
+    let Some(es) = vb.b(gpio + 3).map(usize::from).filter(|&v| v >= 5) else {
+        return 0;
+    };
+    let queries: [(u32, u32); 5] = [
+        (0x800, 1),
+        (0x200, 2),
+        (0x1000, 4),
+        (0x40000, 0x8000),
+        (0x80000, 0x10000),
+    ];
+    for &(query, result) in queries.iter() {
+        let mut hits = 0u32;
+        let mut hit_function = 0u32;
+        let mut i = 0usize;
+        while i < count {
+            let row = gpio + hs + i * es;
+            let Some(raw) = vb.b(row + 1) else {
+                return 0;
+            };
+            if raw != 0xff {
+                let mapped = if usize::from(raw) <= 0xfd {
+                    u32::from(GPIO_FUNC_MAP[usize::from(raw)])
+                } else {
+                    0
+                };
+                let Some(byte2) = vb.b(row + 2) else {
+                    return 0;
+                };
+                let Some(byte3) = vb.b(row + 3) else {
+                    return 0;
+                };
+                let mode = byte3 & 0x1f;
+                let mut caps = 0u32;
+                if matches!(byte2, 0x59 | 0x5c | 0x5d | 0x5e) {
+                    caps |= 1;
+                }
+                match mode {
+                    0x13 => caps |= 0x80000,
+                    0x16 => caps |= 0x200,
+                    0x17 => caps |= 0x1000,
+                    8 => caps |= 0x40000,
+                    9 | 10 => caps |= 0x30000,
+                    _ => {}
+                }
+                if caps & query != 0 {
+                    hits += 1;
+                    hit_function = mapped;
+                }
+            }
+            i += 1;
+        }
+        if hits == 1 && hit_function == target {
+            return result;
+        }
+    }
+    0
+}
+
+/// Gen 689: the single PMGR power-monitor channel on a v2.0 `PWR_DEVICE`
+/// and byte1 `0xf5` sets `pmgr+0xde0 = 1 << entry_index` and
+/// `PWR_MONITOR_GET_STATUS`). GP104 has this at entry 0 (`02 f5 ...`), so
+/// the mask is `0x1` and the channel is 0. `None` if the table has no such
+/// entry.
+pub fn pwr_monitor_channel_mask(vb: &Vbios<'_>) -> Option<(u32, u8)> {
+    let t = vb.table(0x3c)?;
+    if vb.b(t)? & 0xf0 != 0x20 {
+        return None;
+    }
+    let (hs, es, n) = (
+        usize::from(vb.b(t + 1)?),
+        usize::from(vb.b(t + 2)?),
+        usize::from(vb.b(t + 3)?),
+    );
+    if hs < 4 || es < 2 || n == 0 || n > 32 {
+        return None;
+    }
+    let mut found = None;
+    let mut i = 0;
+    while i < n {
+        let v = t + hs + i * es;
+        let ty = vb.b(v)?;
+        if ty & 0x0f == 0x02
+            && ((ty >> 4) & 0x03) <= 0x01
+            && vb.b(v + 1)? == 0xf5
+        {
+            found = Some((1u32 << i, i as u8));
+        }
+        i += 1;
+    }
+    found
+}
+
+const GPIO_FUNC_MAP: [u8; 254] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    17, 18, 19, 0, 21, 22, 23, 24, 25, 26, 27, 0, 29, 0, 0, 32,
+    33, 34, 35, 36, 62, 54, 0, 40, 41, 42, 43, 44, 45, 46, 63, 64,
+    141, 66, 0, 0, 121, 122, 56, 57, 220, 221, 222, 0, 0, 71, 72, 145,
+    73, 74, 75, 76, 74, 0, 0, 0, 0, 78, 79, 80, 82, 122, 87, 88,
+    84, 90, 91, 92, 93, 0, 133, 134, 135, 136, 95, 96, 97, 98, 100, 101,
+    102, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 99, 138, 139, 140, 137,
+    144, 117, 0, 147, 148, 149, 150, 147, 146, 151, 152, 10, 154, 125, 126, 127,
+    119, 120, 128, 159, 158, 164, 160, 161, 0, 0, 165, 166, 167, 168, 169, 170,
+    171, 172, 173, 174, 175, 176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186,
+    187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202,
+    203, 204, 205, 206, 208, 0, 0, 0, 0, 0, 0, 209, 210, 211, 212, 213,
+    214, 215, 216, 130, 129, 0, 0, 30, 28, 217, 218, 219, 0, 131, 0, 142,
+    0, 69, 70, 0, 0, 58, 59, 60, 61, 65, 67, 0, 68, 81, 20, 31,
+    39, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 47, 143, 155,
+    162, 163, 207, 223, 224, 225, 0, 0, 0, 226, 227, 228, 229, 230,
+];
+
+
+fn pwr_equation_v20<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+    let t = vb.table(0x40)?;
+    // equation tables. GP104 ships version 0x10 with a 1-byte kind, two u16s and
+    // either 4, 5 or 6 dwords (`1b2w4d`/`1b2w5d`/`1b2w6d`), chosen by the stride.
+    if (vb.b(t)? & 0xf0) != 0x10 {
+        return None;
+    }
+    let (hs, es, n) = (
+        usize::from(vb.b(t + 1)?),
+        usize::from(vb.b(t + 2)?),
+        usize::from(vb.b(t + 3)?),
+    );
+    if hs <= 4 || es < 0x15 || n > 32 {
+        return None;
+    }
+    let words = if es <= 0x18 {
+        4usize
+    } else if es <= 0x1c {
+        5
+    } else {
+        6
+    };
+    let mut mask = 0u32;
+    let mut top = 0u16;
+    let mut i = 0;
+    while i < n {
+        let v = t + hs + i * es;
+        let kind = vb.b(v)? & 0x0f;
+        if kind == 0 {
+            i += 1;
+            continue;
+        }
+        let f1 = u32::from(vb.u16(v + 1)?);
+        let f2 = u32::from(vb.u16(v + 3)?);
+        let mut dw = [0u32; 6];
+        let mut k = 0;
+        while k < words {
+            dw[k] = vb.u32(v + 5 + 4 * k)?;
+            k += 1;
+        }
+        let e = 0x10 + i * 0x30;
+        match kind {
+            0x01 | 0x02 | 0x04 => return None, // no GP104 board here uses these
+            0x03 => {
+                // entry +8..+0x14.
+                if words < 3 {
+                    return None;
+                }
+                o.u32(e, 2)?;
+                o.u32(e + 8, dw[0])?;
+                o.u32(e + 0x0c, dw[1])?;
+                o.u32(e + 0x10, dw[2] & 0xffff)?;
+                o.u32(e + 0x14, dw[2] >> 16)?;
+            }
+            0x05 => {
+                // field3..field6 at +0xc..+0x18, bytes field7[0..2] at +0x1c.
+                if words < 5 {
+                    return None;
+                }
+                o.u32(e, 4)?;
+                o.u16(e + 6, f1 as u16)?;
+                o.u16(e + 8, f2 as u16)?;
+                o.u32(e + 0x0c, dw[0])?;
+                o.u32(e + 0x10, dw[1])?;
+                o.u32(e + 0x14, dw[2])?;
+                o.u32(e + 0x18, dw[3])?;
+                o.u8(e + 0x1c, dw[4] as u8)?;
+                o.u8(e + 0x1d, (dw[4] >> 8) as u8)?;
+            }
+            0x06 => {
+                o.u32(e, 5)?;
+                o.u32(e + 8, dw[0])?;
+            }
+            0x07 => {
+                // field6, fixed 1.3 V ceiling at +0x1c.
+                if words < 4 {
+                    return None;
+                }
+                o.u32(e, 6)?;
+                o.u32(e + 8, dw[0])?;
+                o.u32(e + 0x0c, dw[1])?;
+                o.u32(e + 0x10, dw[2] & 0xffff)?;
+                o.u32(e + 0x14, dw[2] >> 16)?;
+                o.u8(e + 0x18, dw[3] as u8)?;
+                o.u32(e + 0x1c, 0x0013_d620)?;
+            }
+            0x08 => {
+                // and low16(field8) at +0x20/+0x22.
+                if words < 5 {
+                    return None;
+                }
+                o.u32(e, 7)?;
+                o.u16(e + 6, f1 as u16)?;
+                o.u16(e + 8, f2 as u16)?;
+                o.u32(e + 0x0c, dw[0])?;
+                o.u32(e + 0x10, dw[1])?;
+                o.u32(e + 0x14, dw[2])?;
+                o.u32(e + 0x18, dw[3])?;
+                o.u8(e + 0x1c, dw[4] as u8)?;
+                o.u8(e + 0x1d, (dw[4] >> 8) as u8)?;
+                o.u16(e + 0x20, (dw[4] >> 16) as u16)?;
+                if words > 5 {
+                    o.u16(e + 0x22, dw[5] as u16)?;
+                }
+            }
+            _ => return None,
+        }
+        mask |= 1 << i;
+        top = i as u16 + 1;
+        i += 1;
+    }
+    // slot (`class+0x1a + 1`), not the mask popcount. GP104 has entries at
+    // slots 0 and 2, so the count is 3; a popcount of 2 lets the PMU reject
+    // the group (firmware halt interrupt).
+    o.e32_header(0x26, top, mask, 0)
+}
+
+fn pwr_device_v20<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+    let d = pwr_devices(vb)?;
+
+    let mut i = 0;
+    while i < d.n {
+        let v = d.t + d.hs + i * d.es;
+        let ty = vb.b(v)?;
+        if d.mask & 1 << i != 0 {
+            let e = 0x30 + i * 0x150;
+            o.u32(e, if ty == 0x01 { 3 } else { 1 })?;
+            o.u32(e + 4, u32::from(vb.b(v + 1)?))?;
+            o.u32(e + 0x0c, u32::from(vb.u16(v + 6)?))?;
+            o.u32(e + 0x18, 0x1000)?;
+            o.u8(e + 0x30, vb.b(v + 14)?)?;
+            o.u8(e + 0x31, vb.b(v + 15)?)?;
+            // leaves zero on GP104 (including for type-2 summation entries).
+        }
+        i += 1;
+    }
+
+    o.e32_header(0x28, pwr_device_slots(d.mask), d.mask, 0)?;
+    // class-0x28 SET surface (`0x203b0`):
+    // +0x0c..+0x11 = pmgr+0xdd9/0xdda/0xddc/0xdde (zero on GP104),
+    // +0x12 = pmgr+0xe00 = 100 (samplingPeriodms), +0x14 = pmgr+0xde0 = 1,
+    // +0x18 = pmgr+0xde4 = physical type-1 channel mask (0xc38 on GP104),
+    // +0x1c = pmgr+0xde8 bitset of type-2 summation channel indices (0x83 on
+    // GP104; reference writes this bitset, not `mask & 0xff`),
+    // +0x20..+0x24 = 5x 0xff (pmgr+0xe02..e06).
+    o.u16(0x12, 100)?;
+    o.u32(0x14, 1)?;
+    o.u32(0x18, d.phys_mask)?;
+    o.u32(0x1c, d.sum_mask)?;
+    let mut k = 0;
+    while k < 5 {
+        o.u8(0x20 + k, 0xff)?;
+        k += 1;
+    }
+
+    // Sub-group after the 32 channel slots (`0x30 + 32*0x150 = 0x2a30`, surface `0x22de0`):
+    // PWR_CHRELATIONSHIP table. reference populates it from the VBIOS relationship
+    // entries (`2b1d`: u8 type, u8 chIdx, i32 weight FXP4.12); PMU firmware 0x17a0f/0x17b3a
+    // halts if this header (`01 ff ff 00`) is missing.
+    let sub = 0x30 + 32 * 0x150;
+    if d.has_rel_table {
+        let rel_base = d.t + d.hs + d.n * d.es;
+        let mut j = 0;
+        while j < d.rel_n {
+            let r = rel_base + j * d.rel_es;
+            if vb.b(r)? == 1 {
+                let ch = u32::from(vb.b(r + 1)?);
+                let weight = vb.u32(r + 2)?;
+                o.u32(sub + 0x10 + j * 0x40 + 4, ch)?;
+                o.u32(sub + 0x10 + j * 0x40 + 8, weight)?;
+            }
+            j += 1;
+        }
+    } else if d.subgroup_safe {
+        let mut i = 0;
+        while i < d.n {
+            let v = d.t + d.hs + i * d.es;
+            if vb.b(v)? == 0x02 {
+                let (a, b) = (usize::from(vb.b(v + 14)?), usize::from(vb.b(v + 15)?));
+                o.u32(sub + 0x10 + a * 0x40 + 4, 1)?;
+                o.u32(sub + 0x10 + a * 0x40 + 8, 0xffff_f000)?;
+                o.u32(sub + 0x10 + b * 0x40 + 8, 0x1000)?;
+            }
+            i += 1;
+        }
+    }
+    o.u32(sub, 0x01 | 0xff << 8 | 0xff << 16)?;
+    o.u16(sub + 4, d.top)?;
+    o.u32(sub + 8, d.smask)
 }
 
 #[cfg(test)]

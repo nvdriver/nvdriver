@@ -78,6 +78,20 @@ impl PdbWords {
             hi: (directory.address >> 32) as u32,
         }
     }
+
+    /// The GF100/GK104 legacy join (`gf100_vmm_join`): the 64-bit word at `0x200`
+    /// = `pd_addr | target(1:0) | VOL(2)` with target `0 = VRAM, 2 = SYS_COH,
+    /// 3 = SYS_NCOH` — no version-2 flags (bits 10/11 are address bits in this format).
+    pub fn gf100(directory: &PageDir) -> Self {
+        let mut lo = (directory.address & !0xffff) as u32;
+        if directory.sysmem {
+            lo |= 2 | 4;
+        }
+        Self {
+            lo,
+            hi: (directory.address >> 32) as u32,
+        }
+    }
 }
 
 /// The base words in the original's order (`kgmmuInstBlkInit_IMPL`): the address limit
@@ -103,6 +117,27 @@ pub fn directory_words(
         return result;
     }
     sink(Op::Flush)
+}
+
+/// The GF100/GK104 legacy join words (`gf100_vmm_join`): the directory at 0x200
+/// (64-bit, target bits in the low two), then `va_limit - 1` exactly (no `|0xfff`)
+/// at 0x208, high word first per `directory_words` ordering.
+pub fn directory_words_legacy(
+    base: PdbWords,
+    limit: u64,
+    sink: &mut dyn FnMut(Op) -> NvStatus,
+) -> NvStatus {
+    let result = sink(Op::Write(&[
+        (RAMIN_PAGE_DIR_BASE_HI, base.hi),
+        (RAMIN_PAGE_DIR_BASE_LO, base.lo),
+    ]));
+    if result != status::OK {
+        return result;
+    }
+    sink(Op::Write64 {
+        offset: RAMIN_ADR_LIMIT_LO,
+        value: limit.wrapping_sub(1),
+    })
 }
 
 /// The directory words of the zombie-subcontext dummy page (`kfifoGetDummyPageMemDesc`):
@@ -180,6 +215,12 @@ pub fn ramfc_words(
     ]));
     if result != status::OK {
         return result;
+    }
+    if parameters.legacy {
+        let result = sink(Op::Write(&[word(0x08), word(0x0c)]));
+        if result != status::OK {
+            return result;
+        }
     }
     let result = sink(Op::Modify {
         offset: RAMFC_VEID_WORD,
@@ -268,6 +309,32 @@ pub fn notification(
         (base + 4, time[1], 4),
         (base + 14, u32::from(status), 2),
     ]
+}
+
+/// The compute-class `SET_REPORT_SEMAPHORE` packet in a client pushbuffer is an
+/// INC packet on subchannel 1 with method `0x6c0` and at least four data words:
+/// `{address_hi, address_lo, payload, flags}`.
+pub fn is_set_report_semaphore_header(word: u32) -> bool {
+    (word >> 29) == 1
+        && ((word >> 16) & 0x1fff) >= 4
+        && ((word >> 13) & 7) == 1
+        && (word & 0xfff) == 0x6c0
+}
+
+pub fn report_semaphore_va(words: &[u32]) -> Option<u64> {
+    let mut found = None;
+    let mut i = 0usize;
+    while i < words.len() {
+        let word = words[i];
+        if is_set_report_semaphore_header(word) && i + 2 < words.len() {
+            let va = (u64::from(words[i + 1]) << 32) | u64::from(words[i + 2]);
+            if va != 0 {
+                found = Some(va);
+            }
+        }
+        i += 1;
+    }
+    found
 }
 
 /// The sum of 0x20801218: each buffer rounded up to its alignment, plus one alignment

@@ -548,6 +548,14 @@ size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap)
 static unsigned int v100_p0_volt_uv = 0;
 module_param(v100_p0_volt_uv, uint, 0444);
 MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV)");
+/* Explicit per-GPU opt-in for reference N2=14 DRAMPLL P0 (4006 MHz). Default 0
+ * keeps N2=13 (3713 MHz) for every GP104. Bit N selects PCI bus number N;
+ * only set bits for cards that previously passed strict voltage and DQ
+ * training gates at N2=14 (06/09 deterministically fail training). */
+static unsigned int gp104_mclk_n2_14_mask = 0;
+module_param(gp104_mclk_n2_14_mask, uint, 0644);
+MODULE_PARM_DESC(gp104_mclk_n2_14_mask, "Bitmask by PCI bus number of GP104 GPUs allowed to train N2=14 P0 (4006 MHz); default 0 = N2=13 for all");
+u32 nv_rs_gp104_mclk_n2_14_mask(void) { return READ_ONCE(gp104_mclk_n2_14_mask); }
 u32 nv_rs_v100_p0_volt_uv(void) {
     if (v100_p0_volt_uv == 0)
         return 0;

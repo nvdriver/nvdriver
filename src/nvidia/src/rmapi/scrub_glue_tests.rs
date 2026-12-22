@@ -87,6 +87,7 @@ impl Engine for Scripted {
             flag_3f9: false,
             engine_mode_84c: None,
             subdevice: 0,
+            legacy_image: false,
         }
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
@@ -126,7 +127,7 @@ impl Engine for Scripted {
     fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
         status::NOT_SUPPORTED
     }
-    fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+    fn enable(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
         status::NOT_SUPPORTED
     }
     fn disable(&mut self, _: u32, _: u32) -> NvStatus {

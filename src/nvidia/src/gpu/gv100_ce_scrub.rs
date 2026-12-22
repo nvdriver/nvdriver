@@ -1386,6 +1386,185 @@ pub fn stop_scrub_ce_with_rc<H: ScrubCeHw>(
     }
 }
 
+
+// ---- GP100/Pascal CE push encoders (Gen 696) ----
+/// `NVC0B5_SET_DST_PHYS_MODE_TARGET_COHERENT_SYSMEM` (`clc0b5.h:64`): GP100
+/// sysmem-coherent physical destination aperture (used for UVM PTE clears).
+pub const PHYS_MODE_COHERENT_SYSMEM: u32 = 0x1;
+
+/// `PASCAL_CHANNEL_GPFIFO_A` host `WFI` method (`clc06f.h:193`), on host
+/// subchannel 0.
+pub const METHOD_HOST_WFI: u32 = 0x0000_0078;
+
+/// `NVC0B5_LAUNCH_DMA` for `uvm_hal_maxwell_ce_memset_8` with the
+/// `UVM_PUSH_FLAG_CE_NEXT_PIPELINED` flag reference `uvm_pte_batch_clear_ptes`
+/// sets: pipelined DMA | pitch src/dst | remap enable | physical dst, no flush
+/// (the trailing host WFI + MEMBAR_SYS orders it).
+pub const LAUNCH_DMA_GP100_MEMSET_PIPELINED: u32 = LAUNCH_DMA_TRANSFER_PIPELINED
+    | LAUNCH_DMA_SRC_PITCH
+    | LAUNCH_DMA_DST_PITCH
+    | LAUNCH_DMA_REMAP_ENABLE
+    | LAUNCH_DMA_DST_PHYSICAL;
+
+/// `GP100_COPY` (`0xC0B5`) *one-word* semaphore release: `clc0b5.h` gives
+/// `LAUNCH_DMA_SEMAPHORE_TYPE` at bits 4:3 (`RELEASE_ONE_WORD_SEMAPHORE = 1`,
+/// `RELEASE_FOUR_WORD_SEMAPHORE = 2`) and `FLUSH_ENABLE` at bit 2, so the
+/// SYS-flushed 32-bit release is `0x4 | (1 << 3) = 0x0c`, the same constant
+/// reference `uvm_hal_volta_ce_semaphore_release` emits for the Volta class.
+///
+/// Gen 595 hardware proved this the hard way: the old `0x14` is flush plus
+/// `RELEASE_FOUR_WORD_SEMAPHORE`, not "one word with a different bit". The
+/// client's `0x0543ff7c` is a 32-bit host semaphore at a 4-byte-aligned
+/// offset; a four-word release there leaves the diag CE `ON_ENG` and the
+/// write never lands (`0af7 = 0x17000001`, test sem stayed 1). Gen 490's
+/// decode of the client's own `LAUNCH_DMA = 0x14` was correct for *that*
+/// push: its `0x0540fff0` target is a 16-byte UVM tracking semaphore.
+pub const LAUNCH_DMA_GP100_SEMAPHORE_RELEASE: u32 = 0x0c;
+
+#[inline]
+fn push_gp100_semaphore_release(
+    out: &mut [u32],
+    len: &mut usize,
+    sem_va: u64,
+    seq: u32,
+) -> bool {
+    push_word(out, len, method_inc(SUBCH_CE, METHOD_SET_SEMAPHORE_A, 3))
+        && push_word(out, len, ((sem_va >> 32) as u32) & 0x1_ffff)
+        && push_word(out, len, sem_va as u32)
+        && push_word(out, len, seq)
+        && push_word(out, len, method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1))
+        && push_word(out, len, LAUNCH_DMA_GP100_SEMAPHORE_RELEASE)
+}
+
+/// Gen 490: one `SET_OBJECT(class_id)` followed by `releases` 1-word semaphore
+/// releases on CE subchannel 4. The driver's Pascal diagnostic channel uses
+/// this to write the client's host semaphore and its own VRAM completion
+/// semaphore in a single GPU-side push.
+pub fn encode_gp100_release_push(
+    class_id: u32,
+    releases: &[(u64, u32)],
+    out: &mut [u32],
+) -> Option<usize> {
+    let mut len = 0usize;
+    if !push_word(out, &mut len, method_inc(SUBCH_CE, METHOD_SET_OBJECT, 1))
+        || !push_word(out, &mut len, class_id)
+    {
+        return None;
+    }
+    for &(sem_va, seq) in releases {
+        if !push_gp100_semaphore_release(out, &mut len, sem_va, seq) {
+            return None;
+        }
+    }
+    Some(len)
+}
+
+/// Gen 696: reference `uvm_page_table_range_vec_clear_ptes_gpu` +
+/// `uvm_tlb_batch_single_invalidate` push on a Pascal CE channel (`0xC0B5`).
+/// Sequence: sysmem-coherent CE `memset_8` zero clears of the PTE entry ranges
+/// (physical addresses), host WFI + MEMBAR_SYS (`uvm_hal_wfi_membar`), host
+/// MEM_OP all-PDB TLB invalidate (`tlb_invalidate_all`: PDB_ONE=ONE,
+/// GPC=ENABLE, level=ALL, sysmem-coherent PDB, ACK_GLOBALLY) + MEMBAR_SYS,
+/// then a 1-word completion semaphore release. Returns the dword count.
+pub fn encode_gp100_pte_clear_push(
+    class_id: u32,
+    ranges: &[(u64, u64)],
+    pdb_phys: u64,
+    pdb_is_sysmem: bool,
+    sem_va: u64,
+    seq: u32,
+    out: &mut [u32],
+) -> Option<usize> {
+    if ranges.is_empty() {
+        return None;
+    }
+    let mut len = 0usize;
+    if !push_word(out, &mut len, method_inc(SUBCH_CE, METHOD_SET_OBJECT, 1))
+        || !push_word(out, &mut len, class_id)
+    {
+        return None;
+    }
+    // `uvm_hal_maxwell_ce_memset_8`: SET_REMAP_CONST_A/B/COMPONENTS (0,
+    // 8-byte component remap) then `maxwell_memset_push_phys_mode`'s
+    // SET_DST_PHYS_MODE.
+    if !push_word(
+        out,
+        &mut len,
+        method_inc(SUBCH_CE, METHOD_SET_REMAP_CONST_A, 3),
+    ) || !push_word(out, &mut len, 0)
+        || !push_word(out, &mut len, 0)
+        || !push_word(out, &mut len, REMAP_COMPONENTS_8B)
+        || !push_word(
+            out,
+            &mut len,
+            method_inc(SUBCH_CE, METHOD_SET_DST_PHYS_MODE, 1),
+        )
+        || !push_word(out, &mut len, PHYS_MODE_COHERENT_SYSMEM)
+    {
+        return None;
+    }
+    for &(phys, bytes) in ranges {
+        if bytes == 0 || (bytes & 7) != 0 || (bytes >> 3) > 0xffff_ffff {
+            return None;
+        }
+        if !push_word(
+            out,
+            &mut len,
+            method_inc(SUBCH_CE, METHOD_OFFSET_OUT_UPPER, 2),
+        ) || !push_word(out, &mut len, ((phys >> 32) as u32) & 0x1_ffff)
+            || !push_word(out, &mut len, phys as u32)
+            || !push_word(
+                out,
+                &mut len,
+                method_inc(SUBCH_CE, METHOD_LINE_LENGTH_IN, 1),
+            )
+            || !push_word(out, &mut len, (bytes >> 3) as u32)
+            || !push_word(out, &mut len, method_inc(SUBCH_CE, METHOD_LAUNCH_DMA, 1))
+            || !push_word(out, &mut len, LAUNCH_DMA_GP100_MEMSET_PIPELINED)
+        {
+            return None;
+        }
+    }
+    // `uvm_hal_wfi_membar(push, UVM_MEMBAR_SYS)`: host WFI + MEMBAR_SYS.
+    if !push_word(out, &mut len, method_inc(0, METHOD_HOST_WFI, 1))
+        || !push_word(out, &mut len, 0)
+        || !push_word(out, &mut len, method_inc(0, 0x28, 4))
+        || !push_word(out, &mut len, 0)
+        || !push_word(out, &mut len, 0)
+        || !push_word(out, &mut len, 0)
+        || !push_word(out, &mut len, 5u32 << 27)
+    {
+        return None;
+    }
+    // Host MEM_OP TLB invalidate (`uvm_hal_pascal_host_tlb_invalidate_all`
+    // with PAGE_TABLE_LEVEL_ALL, GPC_ENABLE=0, PDB_ONE=0, ACK_GLOBALLY).
+    let pdb_lo = ((pdb_phys >> 12) & 0x000f_ffff) as u32;
+    let aperture: u32 = if pdb_is_sysmem { 2 } else { 0 };
+    let pdb_hi = ((pdb_phys >> 32) & 0x07ff_ffff) as u32;
+    if !push_word(out, &mut len, method_inc(0, 0x28, 4))
+        || !push_word(out, &mut len, 0)
+        || !push_word(out, &mut len, 0)
+        || !push_word(
+            out,
+            &mut len,
+            (1u32 << 5) | (aperture << 10) | (pdb_lo << 12),
+        )
+        || !push_word(out, &mut len, (0x9u32 << 27) | pdb_hi)
+        // `uvm_hal_tlb_invalidate_membar(push, UVM_MEMBAR_SYS)`.
+        || !push_word(out, &mut len, method_inc(0, 0x28, 4))
+        || !push_word(out, &mut len, 0)
+        || !push_word(out, &mut len, 0)
+        || !push_word(out, &mut len, 0)
+        || !push_word(out, &mut len, 5u32 << 27)
+    {
+        return None;
+    }
+    if !push_gp100_semaphore_release(out, &mut len, sem_va, seq) {
+        return None;
+    }
+    Some(len)
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;

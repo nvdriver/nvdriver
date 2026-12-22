@@ -179,6 +179,10 @@ pub struct Entry<'a> {
     image_bytes: u32,
     policy: Policy,
     placement: Option<Placement>,
+    /// A client the manager keeps in the WPR without a signature. The reference
+    /// header with `bin_version = 0xffffffff` from client+7c == 0); the HS
+    /// app copies the image when the header status is COPY.
+    unsigned: bool,
 }
 fn align(value: u32, alignment: u32) -> Result<u32, Error> {
     value
@@ -218,6 +222,7 @@ impl<'a> Entry<'a> {
             image_bytes,
             policy,
             placement: None,
+            unsigned: false,
         }
     }
     /// A client with a segment table (NVDEC on the selected chip).
@@ -233,7 +238,18 @@ impl<'a> Entry<'a> {
             image_bytes,
             policy,
             placement: None,
+            unsigned: false,
         }
+    }
+    /// Keeps a zero-signature client in the WPR (`status = 1`). Only the
+    /// reference GP104 PMU client uses this: its LSFM signature record is the
+    /// and the header's `bin_version` is `0xffffffff`.
+    pub fn unsigned(mut self) -> Self {
+        self.unsigned = true;
+        self
+    }
+    pub fn is_unsigned(&self) -> bool {
+        self.unsigned
     }
     pub fn signature(&self) -> Signature<'a> {
         self.signature
@@ -451,7 +467,7 @@ impl AllocationRequest {
 /// The original logs an assertion and continues when the image address, the
 /// application offset, the data offset or the code offset is not a multiple
 /// of 256; here such a descriptor is rejected.
-fn loader_boot_descriptor(
+pub(crate) fn loader_boot_descriptor(
     loader: &Loader,
     image_gpu_base: u64,
     dma_context: u32,

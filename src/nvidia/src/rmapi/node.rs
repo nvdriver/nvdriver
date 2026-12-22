@@ -1610,6 +1610,69 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if channel.gpu != parent.gpu_id {
                     return status::INVALID_OBJECT_PARENT;
                 }
+                // Gen 696 GP104: the legacy runtime binds its own BAR1 page tree in
+                // `setup_legacy_bar1_userd` and allocates USERD slots as BAR1 aperture
+                // offsets (`bar1_userd_base + chid * 0x200`). reference maps the FIFO's UD
+                // aperture uncached through BAR1; do not route it through the generic
+                // VRAM identity window (which rejects the Pascal legacy runtime).
+                if channel.legacy_bar1_userd
+                    && !channel.pascal_bar1_userd
+                    && self
+                        .gpus
+                        .facts(channel.gpu)
+                        .is_some_and(|facts| facts.is_gp104())
+                {
+                    let flags = match memory::map_flags(sent) {
+                        Ok(flags) => flags,
+                        Err(status) => return status,
+                    };
+                    if channel.userd_memory != 0 {
+                        return status::INVALID_REQUEST;
+                    }
+                    let (map_offset, map_length) = if flags >> 17 & 1 == 0 {
+                        (offset, length)
+                    } else {
+                        (0, crate::fifo::USERD_BYTES as u64)
+                    };
+                    if map_offset >= crate::fifo::USERD_BYTES as u64 {
+                        return status::INVALID_BASE;
+                    }
+                    if map_length == 0
+                        || map_offset
+                            .checked_add(map_length)
+                            .is_none_or(|end| end > crate::fifo::USERD_BYTES as u64)
+                    {
+                        return status::INVALID_LIMIT;
+                    }
+                    if !self.classes.memory.mapping_room() {
+                        return status::INSUFFICIENT_RESOURCES;
+                    }
+                    let address = match os.map_legacy_userd(
+                        channel.gpu,
+                        (channel.userd & !0x1ff) + map_offset,
+                        map_length,
+                        descriptor,
+                    ) {
+                        Ok(address) => address,
+                        Err(status) => return status,
+                    };
+                    set_word(top, 44, flags);
+                    top[32..40].copy_from_slice(&address.to_le_bytes());
+                    let _ = self.classes.memory.add_mapping(memory::Mapping {
+                        client,
+                        memory: handle,
+                        gpu: channel.gpu,
+                        address,
+                        video: true,
+                        kernel: is_kernel,
+                        phys_only: false,
+                        kernel_io: false,
+                        userd_cookie: 0,
+                        bar1_cookie: 0,
+                        runtime_bar1: false,
+                    });
+                    return status::OK;
+                }
                 let size = if channel.pascal_bar1_userd {
                     userd_block = Some(channel.id / channel::CHID_BLOCK);
                     crate::fifo::USERD_BYTES as u64
@@ -2109,16 +2172,35 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }) => (space, range, pte_kind, sparse),
                 _ => (0, None, 0, false),
             };
-        let (space_dir_gpu, space_pdb) = match self.classes.resolve_space_page_dir_checked_with_gpu(
+        // Legacy pre-GSP (Gen 696 GP104): the legacy live engine keeps one
+        // RM-managed default page directory. libcuda 580 allocates an
+        // RM-managed explicit `0x90f1` VASpace (base 0x5000000) and maps DMA
+        // into it without UVM committing a PDB; reference RM and the verified Gen
+        // 700 path fall back to the default directory instead of refusing the
+        // map with OBJECT_NOT_FOUND. Keep origin's fail-closed resolution for
+        // every other chip.
+        let target_gpu = dma_gpu.or(dev_gpu);
+        let legacy_pre_gsp = target_gpu
+            .and_then(|gpu| self.gpus.facts(gpu))
+            .is_some_and(|facts| facts.is_legacy_pre_gsp());
+        let resolved = self.classes.resolve_space_page_dir_checked_with_gpu(
             client,
             va_space_handle,
             dev_handle,
             dma,
-        ) {
-            Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
-            Ok(Some((dir_gpu, dir))) => (dir_gpu, dir.address),
-            Ok(None) => (0, 0),
-            Err(st) => return st,
+        );
+        let (space_dir_gpu, space_pdb) = if legacy_pre_gsp {
+            match resolved {
+                Ok(Some((dir_gpu, dir))) if !dir.sysmem => (dir_gpu, dir.address),
+                _ => (0, 0),
+            }
+        } else {
+            match resolved {
+                Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
+                Ok(Some((dir_gpu, dir))) => (dir_gpu, dir.address),
+                Ok(None) => (0, 0),
+                Err(st) => return st,
+            }
         };
         let space_id = self
             .classes
@@ -3028,6 +3110,38 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             _ => status::INVALID_ARGUMENT,
         };
+        // Local Gen 441/696 GP104: the client's GP entries carry a 30-bit
+        // GET (a 4 GB window) with GET_HI = 0, so the PBDMA fetches a
+        // high sysmem pushbuffer at the 32-bit-truncated VA. Alias the same
+        // pages there so the entry resolves against this mapping. Keep the
+        // origin fail-closed behavior on every other chip.
+        if st == status::OK
+            && plan.va_aligned > 0x1_0000_0000
+            && self
+                .gpus
+                .facts(plan.gpu)
+                .is_some_and(|facts| facts.is_gp104())
+        {
+            let alias = plan.va_aligned & 0xffff_ffff;
+            if alias >= 0x1000_0000 {
+                let pages = match backing {
+                    Backing::System { pages, .. } | Backing::UserPages { pages, .. } => {
+                        Some(pages)
+                    }
+                    _ => None,
+                };
+                if let Some(pages) = pages {
+                    let _ = engine.map_default_sysmem(
+                        plan.gpu,
+                        alias,
+                        pages,
+                        plan.mem_off_aligned / 0x1000,
+                        plan.map_len.div_ceil(0x1000),
+                        false,
+                    );
+                }
+            }
+        }
         Ok(st)
     }
 
@@ -6896,6 +7010,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // PCIe P100 on stock 580.178.04 reports async CE0/CE1 and dedicated GRCE2.
             // Publish one mapping for the CE caps and engine/class enumeration.
             Some(CeMapping::from_present_mask(0x07, 0))
+        } else if arch[..2] == [0x130, 4] {
+            // Gen 675: GP104's GV100-shaped PCE words fault 0xbadf5040; keep
+            // COPY0 only (stub mask 0x1fe), matching reference's raw-word class pass.
+            // Exposing COPY0..3 regressed CUDA context creation (Gen 674).
+            Some(CeMapping::from_registers(&words).unwrap_or_else(|| CeMapping::from_raw(&words)))
         } else {
             CeMapping::from_registers_for_arch(arch, &words)
         };

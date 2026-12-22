@@ -148,6 +148,14 @@ unsafe extern "C" {
     ) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_unmap_pascal_userd(cookie: u64);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_os_map_legacy_userd(
+        gpu_id: u32,
+        offset: u64,
+        length: u64,
+        descriptor: i32,
+        address: *mut u64,
+    ) -> u32;
     fn nv_rs_rmapi_os_kernel_write(
         gpu_id: u32,
         token: u64,
@@ -870,6 +878,23 @@ impl OsMemory for KernelOs {
     #[cfg(not(nv_rs_edu_guest))]
     fn unmap_pascal_userd(&mut self, cookie: u64) {
         unsafe { nv_rs_rmapi_os_unmap_pascal_userd(cookie) };
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    fn map_legacy_userd(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        let mut address = 0u64;
+        // SAFETY: out pointer is a live local; node mutex is held.
+        match unsafe {
+            nv_rs_rmapi_os_map_legacy_userd(gpu, offset, length, descriptor, &mut address)
+        } {
+            0 => Ok(address),
+            error => Err(NvStatus(error)),
+        }
     }
     fn unmap_video(&mut self, _: u32, _: u64) {}
     fn unmap_video_cookie(&mut self, gpu: u32, _address: u64, bar1_cookie: u64) {

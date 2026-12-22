@@ -134,6 +134,8 @@ pub trait Io {
     }
     fn write32(&mut self, offset: u32, value: u32);
     fn delay_us(&mut self, microseconds: u32);
+    /// Optional bring-up note sink; tests and non-live callers keep the no-op default.
+    fn note(&mut self, _code: u32, _value: u32) {}
 }
 
 /// Instance-block target field (bits 29:28) of the FECS operand; same
@@ -1770,6 +1772,1433 @@ pub fn create_golden<I: Io>(
     regions: &GoldenRegions<'_>,
 ) -> NvStatus {
     create_golden_diag(io, inst_block_phys, regions, &GlobalCtxBuffers::default()).status
+}
+
+
+// ---- GP104/Pascal proven golden-context path (ported from Gen 700) ----
+/// PFIFO engine status (`0x2640 + id*8`, gk104 layout: bit 31 busy,
+pub const FIFO_ENGINE_STATUS: u32 = 0x26_40;
+
+/// PFIFO runlist base/submit pair (`0x2270`/`0x2274`); the submit word's
+/// bits 23:20 select the runlist and the low 16 bits count its entries.
+pub const FIFO_RUNLIST_BASE: u32 = 0x22_70;
+
+pub const FECS_TRACEPC: u32 = 0x40_914c;
+
+pub const GPCCS_TRACEPC: u32 = 0x41_a14c;
+
+/// PGRAPH command FIFO control: bit 0 `PULL` enables executing commands
+/// arriving through `DISPATCH_CMD`; bit 16 is normally set too. The reference
+/// leaves `0x400500 = 0x10001` for the whole golden create (reference 217516.448).
+pub const PGRAPH_FIFO_CONTROL: u32 = 0x40_0500;
+
+/// PGRAPH command FIFO status: bit 0 `EMPTY`, bits 4-15 `OCCUPIED`,
+/// bits 16-23 `GET`, bits 24-31 `PUT`.
+pub const PGRAPH_FIFO_STATUS: u32 = 0x40_0504;
+
+/// PFIFO flush control (`NV_PFIFO_FLUSH`). The reference's golden create issues
+/// `0x70000 = 1` (GR engine) just before the ctxsw reset (reference 217533.836732;
+/// the readback is 0). Gen 379 pairs it with the GR-context invalidate so
+/// the following bind arms a real context load.
+pub const NV_PFIFO_FLUSH: u32 = 0x70_000;
+
+/// FECS host interrupt status: bit 0 = ucode/method error, bit 19 = watchdog.
+/// Nouveau's `gf100_gr_ctxctl_isr` decodes the error block and W1C-acks the
+/// status through [`FECS_INTR_ACK`]; nothing in our path ever did.
+pub const FECS_INTR_STATUS: u32 = 0x40_9c18;
+
+pub const FECS_INTR_ACK: u32 = 0x40_9c20;
+
+pub const FECS_ERR_CLASS: u32 = 0x40_9808;
+
+pub const FECS_ERR_ADDR: u32 = 0x40_980c;
+
+pub const FECS_ERR_DATA: u32 = 0x40_9810;
+
+pub const FECS_ERR_CODE: u32 = 0x40_9814;
+
+pub const MMU_INVALIDATE_PDB: u32 = 0x10_0cb8;
+
+pub const MMU_INVALIDATE_UPPER: u32 = 0x10_0cec;
+
+pub const MMU_INVALIDATE_TRIGGER: u32 = 0x10_0cbc;
+
+pub const MMU_INVALIDATE_STATUS: u32 = 0x10_0c80;
+
+/// PGRAPH SCC RAM init trigger. GP104 `gf100_grctx_generate` (nouveau,
+/// analysis: `nvkm_wr32(device, 0x40802c, 1)` "Init SCC RAM") issues this
+/// after the ctxsw reset and before the FECS bind / golden pack. The
+/// installed GP104 netlist `sw_ctx.bin` does not contain the word (518
+/// 12-byte records checked), so no generation before 378 ever wrote it.
+pub const PGRAPH_SCC_RAM_INIT: u32 = 0x40_802c;
+
+/// PMC PFIFO engine control. `gf100_grctx_generate_main` clears it for
+/// the whole MMIO + icmd pack (`nvkm_mc_unk260(device, 0)`) and restores
+/// 1 after the `sw_method_init` replay (`nvkm_mc_unk260(device, 1)`).
+pub const PMC_UNK260: u32 = 0x260;
+
+/// GP104 `gp102_grctx_generate_attrib` constants (`gp104_grctx` in
+/// nouveau's ctxgp104.c): attrib_nr = 0x320, alpha_nr = 0x800,
+/// alpha_nr_max = 0xc00, gfxp_nr = 0xba8.
+pub const GP104_ATTRIB_NR: u32 = 0x320;
+
+pub const GP104_ALPHA_NR: u32 = 0x800;
+
+pub const GP104_ALPHA_NR_MAX: u32 = 0xc00;
+
+pub const GP104_GFXP_NR: u32 = 0xba8;
+
+/// FECS ctxsw-control mailbox (`0x409804`), the status word of the
+/// `0xffffffff`-data method family (`gf100_gr_fecs_ctrl_ctxsw`).
+pub const FECS_MAILBOX1: u32 = 0x40_9804;
+
+/// programs per-TPC/GPC SM ID registers, CWD/PD per-GPC TPC counts (`0x405870..0x40587c`,
+/// `0x406028..0x406034`), `CWD_FS` (`0x405b00 = (tpc_count << 8) | gpc_count`),
+/// and CWD SM ID lookup tables (`0x405b60..`, `0x405ba0..0x405bdc`).
+///
+/// Gen 640: shared `gf117_grctx_generate_rop_mapping` result. The boot
+/// golden save rebuilds its context image from the FECS template, which
+/// restores the static `sw_ctx` defaults on the GPC/TPC-broadcast words
+/// (`418bxx`/`41bfxx`) on every channel load, so the kernel also needs
+/// these values for its per-channel MMIO patch list.
+#[derive(Clone, Copy)]
+pub struct RopMapping {
+    pub row_word: u32,
+    pub data: [u32; 6],
+    pub data2: [u32; 2],
+}
+
+/// Derive `gf117_grctx_generate_rop_mapping` from the live GPC/TPC
+/// geometry (`gf100_gr_oneinit_tiles` + the GP104 row-offset rule).
+pub fn compute_rop_mapping(gpc_tpc_counts: &[u8]) -> Option<RopMapping> {
+    let gpc_count = gpc_tpc_counts.len().min(32);
+    let mut tpc_total = 0u32;
+    let mut tpc_max = 0u32;
+    let mut i = 0usize;
+    while i < gpc_count {
+        let n = u32::from(gpc_tpc_counts[i]);
+        tpc_total += n;
+        if n > tpc_max {
+            tpc_max = n;
+        }
+        i += 1;
+    }
+    if gpc_count == 0 || tpc_total == 0 {
+        return None;
+    }
+    let row_offset: u32 = match tpc_total {
+        15 => 0x06,
+        14 => 0x05,
+        13 => 0x02,
+        11 => 0x07,
+        10 => 0x06,
+        7 | 5 => 0x01,
+        3 => 0x02,
+        2 | 1 => 0x01,
+        _ => {
+            let primes = [3u32, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61];
+            let mut r = 3u32;
+            for &p in primes.iter() {
+                if tpc_total % p != 0 {
+                    r = p;
+                    break;
+                }
+            }
+            r
+        }
+    };
+    let mut gpc_map = [0u8; 32];
+    let mut i = 0usize;
+    while i < gpc_count {
+        gpc_map[i] = i as u8;
+        i += 1;
+    }
+    let mut sorted = false;
+    while !sorted {
+        sorted = true;
+        let mut j = 0usize;
+        while j + 1 < gpc_count {
+            let a = usize::from(gpc_map[j]);
+            let b = usize::from(gpc_map[j + 1]);
+            if u8::from(gpc_tpc_counts[b]) > u8::from(gpc_tpc_counts[a]) {
+                gpc_map.swap(j, j + 1);
+                sorted = false;
+            }
+            j += 1;
+        }
+    }
+    let tpc_max_i = tpc_max as i32;
+    let mut mul_factor = gpc_count as i32 * tpc_max_i;
+    mul_factor = if mul_factor & 1 != 0 { 2 } else { 1 };
+    let comm_denom = gpc_count as i32 * tpc_max_i * mul_factor;
+    let mut init_frac = [0i32; 32];
+    let mut run_err = [0i32; 32];
+    let mut j = 0usize;
+    while j < gpc_count {
+        let g = usize::from(gpc_map[j]);
+        let frac = i32::from(gpc_tpc_counts[g]) * gpc_count as i32 * mul_factor;
+        init_frac[j] = frac;
+        run_err[j] = frac + (j as i32 * tpc_max_i * mul_factor - comm_denom / 2);
+        j += 1;
+    }
+    let mut tile = [0u8; 32];
+    let mut filled = 0u32;
+    while filled < tpc_total && filled < 32 {
+        let mut k = 0usize;
+        while k < gpc_count && filled < tpc_total && filled < 32 {
+            if run_err[k] * 2 >= comm_denom {
+                tile[filled as usize] = gpc_map[k];
+                filled += 1;
+                run_err[k] += init_frac[k] - comm_denom;
+            } else {
+                run_err[k] += init_frac[k];
+            }
+            k += 1;
+        }
+    }
+    let mut rop_data = [0u32; 6];
+    i = 0;
+    while i < 32 {
+        rop_data[i / 6] |= u32::from(tile[i] & 0x7) << ((i % 6) * 5);
+        i += 1;
+    }
+    let mut ntpcv = (tpc_total & 0xff) as u8;
+    let mut shift = 0u32;
+    while ntpcv != 0 && (ntpcv & 0x10) == 0 {
+        ntpcv <<= 1;
+        shift += 1;
+    }
+    let mut data2 = [0u32; 2];
+    if ntpcv != 0 {
+        let n = u32::from(ntpcv);
+        data2[0] = (n << 16) | (shift << 21) | ((((1u32 << 5) % n) << 24) & 0xffff_ffff);
+        let mut q = 1u32;
+        while q < 7 {
+            data2[1] |= (((1u32 << (q + 5)) % n) << ((q - 1) * 5)) & 0xffff_ffff;
+            q += 1;
+        }
+    }
+    Some(RopMapping {
+        row_word: (tpc_total << 8) | row_offset,
+        data: rop_data,
+        data2,
+    })
+}
+
+/// Gen 381: reference-rate idle wait for the first GO_IDLE. Nouveau's
+/// `gf100_gr_wait_idle` polls at ~ms intervals (`nvkm_msec`, 2 s) and only
+/// looks at `0x40060c` bit 0 plus the FECS chsw bit; the 1 us hammering in
+/// [`wait_gr_idle`] is a different timing profile (gen 329/330 already showed
+/// that tight PGRAPH polling starves an in-flight switch). Poll at 0.5 ms for
+/// 2.5 s and use the reference condition.
+pub fn wait_gr_idle_sparse<I: Io>(io: &mut I) -> NvStatus {
+    for _ in 0..5000 {
+        let _ = io.read32(GR_STATUS);
+        let enabled = (io.read32(PMC_ENABLE) & PMC_ENABLE_GR) != 0;
+        if !enabled {
+            return NvStatus::OK;
+        }
+        let gr_busy = io.read32(GR_ACTIVITY_PENDING) & 1 != 0;
+        let chsw = io.read32(0x40_9808) & 0x0008_0000 != 0;
+        if !gr_busy && !chsw {
+            return NvStatus::OK;
+        }
+        io.delay_us(500);
+    }
+    TIMEOUT
+}
+
+/// Gen 322: complete the FECS `SIGNAL.BAR_0` request from the host.
+///
+/// `SIGNAL` (`0x409400`) bit 8 is documented as "BAR_0: when BAR has all bits
+/// from `BAR_REQMASK[0] & BAR_REQMASK[1]` set" (`gf100_pgraph/ctxctl.xml`).
+/// The FECS boot routine reads fuse `0x409604` (GP104: `0x08040004`, low five
+/// bits `4`) and programs the mask to `(1 << 4) - 1 = 0xf`. The four GPCCS
+/// instances normally answer a forwarded FECS command by writing their own
+/// one-hot bit to `BAR_SET` (`0x409418 = 1 << gpc`). During this bring-up the
+/// aggregate BAR is left incomplete (observed live: the FECS stays in the
+/// `0x2521` BAR_0 spin after the `0x21` push and after the bind's `0x13`
+/// forward), so every FECS `0x2521` wait needs the host to supply the bits.
+/// `BAR_SET` accepts one one-hot write at a time; a multi-bit write (`0xf`)
+/// is ignored, while the sequence `1, 2, 4, 8` completes the mask.
+///
+/// The mask registers read back zero from the host, so the writes below are
+/// write-only by design; re-asserting them is harmless when the FECS boot
+/// already programmed `0xf`.
+pub fn fecs_bar_kick<I: Io>(io: &mut I) {
+    io.write32(0x40_940c, 0x0000_000f); // BAR_REQMASK[0]
+    io.write32(0x40_9410, 0x0000_000f); // BAR_REQMASK[1]
+    for bit in [1u32, 2, 4, 8] {
+        io.write32(0x40_9418, bit); // BAR_SET[0]
+    }
+}
+
+/// True for the FECS `0x2521` BAR_0 wait loop (`0x2521..0x254a`). The branch
+/// history PC alternates between `0x2537` and `0x2546` while the loop spins.
+#[inline]
+pub fn fecs_in_bar_wait(pc: u32) -> bool {
+    (0x2521..=0x254a).contains(&pc)
+}
+
+/// `gf100_gr_fecs_ctrl_ctxsw` (nouveau `gr/gf100.c`): `0x409804 =
+/// 0xffffffff`, `0x409800 = 0`, then `0x409500 = 0xffffffff` and the
+/// method into `0x409504`; the ucode overwrites `0x409804` with `1`
+/// (done) or `2` (error). Method `0x04` is `gf100_gr_fecs_halt_pipeline`
+/// (the only quiesce the reference runs *before* its PGRAPH block reset),
+/// `0x38` is stop-ctxsw and `0x39` start-ctxsw.
+///
+/// Gen 609: the method handler drives the same `0x2521..0x254a` BAR_0
+/// wait every FECS command does, and each proxy is preceded by the
+/// handler's own `I[0x10500] = 0` BAR clear, so a single kick can be
+/// erased. Re-assert `fecs_bar_kick` while the branch-history PC is
+/// inside the loop, exactly like `fecs_bind_gp104`/`fecs_save_gp104`.
+pub fn fecs_ctrl_ctxsw<I: Io>(io: &mut I, mthd: u32) -> NvStatus {
+    io.write32(FECS_MAILBOX1, 0xffff_ffff);
+    io.write32(FECS_MAILBOX0, 0);
+    io.write32(FECS_METHOD_DATA, 0xffff_ffff);
+    io.write32(FECS_METHOD_PUSH, mthd);
+    for i in 0..MAX_POLLS {
+        let st = io.read32(FECS_MAILBOX1);
+        if st == 0x0000_0001 {
+            return NvStatus::OK;
+        }
+        if st == 0x0000_0002 {
+            return GENERIC;
+        }
+        if (i & 0x3f) == 0 && fecs_in_bar_wait(io.read32(FECS_TRACEPC)) {
+            fecs_bar_kick(io);
+        }
+        io.delay_us(1);
+    }
+    TIMEOUT
+}
+
+/// `inst_block_word_vidmem(inst_block_phys)`, polls `0x409800` for `0x10` (ok) or `0x21` (fail).
+///
+/// Gen 322: the bind handler forwards a GPCCS command, then waits in `0x2521`
+/// for the aggregate BAR_0. The kick is applied only once the branch history
+/// shows the FECS actually inside that wait, so a fast reference bind is not
+/// disturbed and the earliest kick cannot be erased by the handler's own
+/// `I[0x10500] = 0` BAR clear.
+pub fn fecs_bind_gp104<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
+    let inst_word = inst_block_word_vidmem(inst_block_phys);
+    io.write32(FECS_MAILBOX0_CLEAR, 0x30);
+    io.write32(FECS_METHOD_DATA, inst_word);
+    io.write32(FECS_METHOD_PUSH, FECS_METHOD_BIND);
+    // Gen 370: re-kick for the whole poll. The bind path has a single
+    // `0x2521` wait today, but the branch-history PC can still read inside
+    // the loop from the previous wait, so a one-shot kick can fire before
+    // the handler's own `I[0x10500] = 0` BAR clear and be erased.
+    for i in 0..MAX_POLLS {
+        let mb0 = io.read32(FECS_MAILBOX0);
+        if mb0 == 0x10 {
+            return NvStatus::OK;
+        }
+        if mb0 == 0x21 {
+            return GENERIC;
+        }
+        if (i & 0x3ff) == 0 && fecs_in_bar_wait(io.read32(0x40_914c)) {
+            fecs_bar_kick(io);
+        }
+        io.delay_us(1);
+    }
+    TIMEOUT
+}
+
+/// clears `0x409840 = 0x03`, submits FECS method with `inst_block_word_vidmem(inst_block_phys)`,
+/// polls `0x409800` for `0x01` (ok) or `0x02` (fail).
+pub fn fecs_save_gp104<I: Io>(io: &mut I, inst_block_phys: u64, method: u32) -> NvStatus {
+    let inst_word = inst_block_word_vidmem(inst_block_phys);
+    io.write32(FECS_MAILBOX0_CLEAR, 0x03);
+    io.write32(FECS_METHOD_DATA, inst_word);
+    io.write32(FECS_METHOD_PUSH, method);
+    // Gen 369/370: the golden-save handler (`0x5457` -> `0x4c82` ->
+    // `0x410c`) drives the FECS `0x2521..0x254a` BAR_0 wait, but the method
+    // performs *several* of them (`0x42b0`, `0x4405`, `0x4442`), each
+    // preceded by the `0x6dc` proxy that writes `I[0x10500] = 0` (BAR
+    // clear). Gen 369 kicked once, at `i = 0`: the branch-history PC still
+    // read inside `0x2521` from the bind's wait, the kick was erased by the
+    // handler's next BAR clear, and the save timed out (`0x65`,
+    // `0x801b = 2`, BHPC `0x2537`, SIGNAL `0x202`). Gen 370 re-kicks every
+    // ~1 ms for the whole poll while the BHPC is inside the loop.
+    // Live gen 369 proof that the kick itself works: a fresh method-`0x21`
+    // push parks the FECS at `0x2537` with SIGNAL `0x202`, and
+    // `fecs_bar_kick` (`0x40940c/0x409410 = 0xf` + one-hot `0x409418 =
+    // 1,2,4,8`) sets SIGNAL to `0x302` and returns the FECS to `0x58b6`.
+    let mut kicks = 0u32;
+    for i in 0..MAX_POLLS {
+        let mb0 = io.read32(FECS_MAILBOX0);
+        if mb0 == 0x01 {
+            io.note(0x4643_801c, kicks);
+            if kicks > 0 {
+                io.note(0x4643_801b, 1);
+            }
+            return NvStatus::OK;
+        }
+        if mb0 == 0x02 {
+            io.note(0x4643_801c, kicks);
+            return GENERIC;
+        }
+        if (i & 0x3ff) == 0 && fecs_in_bar_wait(io.read32(0x40_914c)) {
+            fecs_bar_kick(io);
+            kicks = kicks.saturating_add(1);
+        }
+        io.delay_us(1);
+    }
+    io.note(0x4643_801c, kicks);
+    if kicks > 0 {
+        io.note(0x4643_801b, 2);
+    }
+    TIMEOUT
+}
+
+pub fn fecs_golden_save_gp104<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
+    fecs_save_gp104(io, inst_block_phys, FECS_METHOD_GOLDEN_SAVE)
+}
+
+/// save/unload (method `0x01`), then clears bit 31 of `0x409b00` (`GR_CUR_CTX`).
+pub fn fecs_unload_ctx_gp104<I: Io>(io: &mut I, inst_block_phys: u64) -> NvStatus {
+    let st = fecs_bind_gp104(io, inst_block_phys);
+    let st = if st == NvStatus::OK {
+        fecs_save_gp104(io, inst_block_phys, FECS_METHOD_SAVE)
+    } else {
+        st
+    };
+    // The current-context valid bit is host state, not a FECS method result:
+    // clear it even when the teardown methods time out, or the next context
+    // switch sees a context that is no longer bound.
+    let cur = io.read32(GR_CUR_CTX);
+    io.write32(GR_CUR_CTX, cur & 0x7fff_ffff);
+    st
+}
+
+/// programs global circular buffers (`PAGEPOOL`, `BUNDLE_CB`, `ATTRIBUTE_CB`) and
+/// per-PPC CB sizes directly into PGRAPH registers before `sw_bundle_init`.
+/// gen 372 GP104 overrides: `0x405830 = 0x320` (attrib_nr),
+/// `0x4064c8 = 0x01800900` (0x180 state limit, 0x900 token limit) and the
+/// GP104 attrib-CB base/size pair `0x419b00/0x419b04`
+/// (`gp100_grctx_generate_attrib_cb`). The Volta pair `0x419e00/0x419e04`
+/// is kept for the GV100 path.
+pub fn program_global_ctx_buffers_gp104<I: Io>(
+    io: &mut I,
+    regions: &GoldenRegions<'_>,
+    cb: &GlobalCtxBuffers,
+) {
+    if cb.bundle_cb_va == 0 || cb.pagepool_va == 0 || cb.attrib_cb_va == 0 {
+        return;
+    }
+    let pagepool_base = (cb.pagepool_va >> 8) as u32;
+    let bundle_base = (cb.bundle_cb_va >> 8) as u32;
+    let bundle_sz_word = 0x8000_0000 | (cb.bundle_cb_size >> 8);
+    let attrib_base = (cb.attrib_cb_va >> 12) as u32;
+    let attrib_sz_word = 0x8000_0000 | (cb.attrib_cb_size >> 7);
+
+    io.write32(SCC_RM_PAGEPOOL_BASE, pagepool_base);
+    io.write32(SCC_RM_PAGEPOOL, 0x8007_d800);
+    io.write32(GPCS_GCC_RM_PAGEPOOL_BASE, pagepool_base);
+    io.write32(GPCS_GCC_RM_PAGEPOOL, 0);
+    io.write32(SCC_RM_BUNDLE_CB_BASE, bundle_base);
+    io.write32(SCC_RM_BUNDLE_CB_SIZE, bundle_sz_word);
+    io.write32(GPCS_SWDX_RM_BUNDLE_CB_BASE, bundle_base);
+    io.write32(GPCS_SWDX_RM_BUNDLE_CB_SIZE, bundle_sz_word);
+    io.write32(0x40_64c8, 0x0180_0900);
+    io.write32(0x41_8810, 0x8000_0000 | attrib_base);
+    io.write32(0x41_9848, 0x1000_0000 | attrib_base);
+    io.write32(0x41_9c2c, 0x1000_0000 | attrib_base);
+    // Gen 372: GP104 attrib-CB base/size pair (`gp100_grctx_generate_attrib_cb`).
+    io.write32(0x41_9b00, attrib_base);
+    io.write32(0x41_9b04, attrib_sz_word);
+    io.write32(GPCS_ATTRIB_CB_BASE, attrib_base);
+    io.write32(GPCS_ATTRIB_CB_SIZE, attrib_sz_word);
+    io.write32(0x40_5830, 0x320);
+    io.write32(0x40_585c, 0x800);
+    io.write32(0x40_64c4, 0x0200_ffff);
+
+    // Gen 378: GP104 `gp102_grctx_generate_attrib` direct values. The
+    // pre-378 block carried GV100 constants (o+0xc0 = 0x2730, o+0xf0 =
+    // 0xd80, bo base 0x1e000 = 0xc00*40, fixed 2/3 TPCs per PPC). The
+    // installed GP104 geometry (live: 4 GPCs, TPCs 5/5/4/5 = 19, PPC TPC
+    // masks 0x09/0x12/0x04 per GPC) gives ppc_tpc_max = 2, gs =
+    // 0xba8*2 = 0x1750, bs = 0x320*2 = 0x640 and bo = 0xc00*19 =
+    // 0xe400. `write_golden_ctx_header` already builds the per-channel
+    // MMIO patch list with exactly these formulas; the golden template
+    // itself must match it, not the GV100 values. Per-PPC presence comes
+    // from the live PPC TPC mask (`GPC + 0xc30 + ppc*4`), as in nouveau's
+    // `gr->ppc_mask`/`ppc_tpc_nr`.
+    let gpc_count = usize::from(regions.gpc_count).min(6);
+    let mut tpc_total = 0u32;
+    for &tpc_cnt_u8 in regions.gpc_tpc_counts.iter().take(gpc_count) {
+        tpc_total += u32::from(tpc_cnt_u8);
+    }
+    let mut ppc_tpc_max = 1u32;
+    for gpc in 0..gpc_count {
+        let gpc_base = GPC_UNICAST_BASE + (gpc as u32) * GPC_STRIDE;
+        for ppc in 0..3u32 {
+            let raw = io.read32(gpc_base + 0xc30 + ppc * 4);
+            if raw & 0xffff_0000 == 0xbadf_0000 {
+                continue;
+            }
+            ppc_tpc_max = ppc_tpc_max.max((raw & 0x1f).count_ones());
+        }
+    }
+    let gs = GP104_GFXP_NR * ppc_tpc_max;
+    let bs = GP104_ATTRIB_NR * ppc_tpc_max;
+    let mut beta_off = GP104_ALPHA_NR_MAX * tpc_total;
+    let mut alpha_off = 0u32;
+    let mut first_note = true;
+    for gpc in 0..gpc_count {
+        let gpc_base = GPC_UNICAST_BASE + (gpc as u32) * GPC_STRIDE;
+        for ppc in 0..3u32 {
+            let mask = io.read32(gpc_base + 0xc30 + ppc * 4) & 0x1f;
+            if mask == 0 {
+                continue;
+            }
+            let n = mask.count_ones();
+            let ppc_base = gpc_base + PPC_IN_GPC_BASE + ppc * PPC_STRIDE;
+            io.write32(ppc_base + 0xc0, gs);
+            io.write32(gpc_base + 0xc44 + ppc * 4, bs);
+            io.write32(ppc_base + 0xf4, beta_off);
+            io.write32(ppc_base + 0xf0, bs);
+            io.write32(ppc_base + 0xe4, GP104_ALPHA_NR * n);
+            io.write32(ppc_base + 0xf8, alpha_off);
+            io.write32(0x41_8ea0 + (gpc as u32 * 3 + ppc) * 4, bs);
+            if first_note {
+                let read_ppc_c0 = io.read32(ppc_base + 0xc0);
+                let read_ppc_f0 = io.read32(ppc_base + 0xf0);
+                let read_gpc_c44 = io.read32(gpc_base + 0xc44 + ppc * 4);
+                io.note(0x4643_8043, read_ppc_c0);
+                io.note(0x4643_8044, read_ppc_f0);
+                io.note(0x4643_8045, read_gpc_c44);
+                first_note = false;
+            }
+            beta_off += gs;
+            alpha_off += GP104_ALPHA_NR_MAX * n;
+        }
+    }
+    io.write32(0x41_81e4, 0x100);
+    io.write32(0x41_befc, 0x100);
+    let v = io.read32(0x41_980c);
+    io.write32(0x41_980c, v | 0x10);
+    let v = io.read32(0x41_be08);
+    io.write32(0x41_be08, v | 0x4);
+}
+
+pub fn program_cwd_floorsweep_gp104<I: Io>(io: &mut I, regions: &GoldenRegions<'_>) {
+    if regions.gpc_count == 0 {
+        return;
+    }
+    let gpc_count = usize::from(regions.gpc_count).min(32);
+
+    // Gen 351: the original walks the chip's geometry records in fuse order;
+    // TPC0, then every GPC's TPC1, ...), so a record's flat id is its
+    // position in that walk. The forward map byte is `(gpc << 4) | tpc`; the
+    // inverse map is word `gpc + (tpc >> 2) * gpc_count`, byte `tpc & 3`
+    // (reference: word 0 = 0x120c0600 for GPC0/TPC0..3 with six GPCs).
+    //
+    // Gen 641: GP104 uses the gm107-class SM-ID triple (`TPC+0x698`,
+    // offset `TPC+0x608` (which is PM_B_SIGSEL on GP104; live gen 640
+    // showed `TPC+0x698 = 0` and `GPC+0xc10 = 0` in the client context).
+    let max_tpc = regions
+        .gpc_tpc_counts
+        .iter()
+        .take(gpc_count)
+        .copied()
+        .max()
+        .unwrap_or(0);
+    let mut sm_id = 0u32;
+    let mut cwd_sm_words = [0u32; 16];
+    let mut inv_sm_words = [0u32; 16];
+    for tpc in 0..usize::from(max_tpc) {
+        for gpc in 0..gpc_count {
+            if tpc >= usize::from(regions.gpc_tpc_counts[gpc]) {
+                continue;
+            }
+            let gpc_base = GPC_UNICAST_BASE + (gpc as u32) * GPC_STRIDE;
+            let tpc_base = gpc_base + TPC_IN_GPC_BASE + (tpc as u32) * TPC_STRIDE;
+            io.write32(tpc_base + 0x698, sm_id);
+            io.write32(gpc_base + 0xc10 + (tpc as u32) * 4, sm_id & 0xff);
+            io.write32(tpc_base + 0x088, sm_id);
+
+            let word = (sm_id / 4) as usize;
+            let lane = (sm_id % 4) * 8;
+            if word < cwd_sm_words.len() {
+                cwd_sm_words[word] |= (((gpc as u32) & 0xf) << 4 | ((tpc as u32) & 0xf)) << lane;
+            }
+            let inv_idx = gpc + (tpc >> 2) * gpc_count;
+            if inv_idx < inv_sm_words.len() {
+                inv_sm_words[inv_idx] |= (sm_id & 0xff) << ((tpc & 3) * 8);
+            }
+            sm_id += 1;
+        }
+    }
+
+    for word_idx in 0..4usize {
+        let base = word_idx * 8;
+        let mut packed = 0u32;
+        for lane in 0..8usize {
+            let cnt = u32::from(regions.gpc_tpc_counts[base + lane] & 0xf);
+            packed |= cnt << (lane * 4);
+        }
+        io.write32(CWD_GPC_TPC_ID_BASE + (word_idx as u32) * 4, packed);
+        io.write32(PD_GPC_TPC_ID_BASE + (word_idx as u32) * 4, packed);
+    }
+    io.write32(
+        CWD_FS,
+        (u32::from(regions.tpc_count) << 8) | u32::from(regions.gpc_count),
+    );
+
+    // Gen 401: `gm200_grctx_generate_tpc_mask` (gp104's `.tpc_mask`
+    // callback, called from `gf100_grctx_generate_floorsweep` right after
+    // `gpc_tpc_nr`): the FE's context broadcast selects TPCs from
+    // `0x4041c4`, one `func->tpc_nr`-wide group per GPC (GP104
+    // `func->tpc_nr` = 5), each group `(1 << live_tpc_count) - 1`.
+    // Nothing in the live path wrote it, so it read 0 at the gen 400
+    // failure while the GPCs wedged from bundle entry 0x80 — the first
+    // TPC-context method (`0xb1`).
+    let mut tpc_mask = 0u32;
+    for gpc in 0..gpc_count {
+        let n = u32::from(regions.gpc_tpc_counts[gpc] & 0x1f);
+        let group = if n == 0 { 0 } else { u32::MAX >> (32 - n) };
+        let shift = gpc as u32 * 5;
+        if shift < 32 {
+            tpc_mask |= group << shift;
+        }
+    }
+    io.write32(0x40_41c4, tpc_mask);
+    io.note(0x4643_80d8, tpc_mask);
+
+    let num_sm_words = if sm_id == 0 {
+        0
+    } else {
+        (((sm_id - 1) >> 2) + 1).min(16) as usize
+    };
+    for (i, &w) in cwd_sm_words.iter().enumerate().take(num_sm_words) {
+        io.write32(CWD_SM_ID_BASE + (i as u32) * 4, w);
+    }
+    // Two words per GPC cover the eight TPC slots `(tpc >> 2) * gpc_count`.
+    for (i, &w) in inv_sm_words.iter().enumerate().take(2 * gpc_count) {
+        io.write32(CWD_GPC_TPC_SM_ID_BASE + (i as u32) * 4, w);
+    }
+    // Gen 639: the two remaining `gf100_grctx_generate_floorsweep`
+    // callbacks for GP104 (`gp104_grctx.rop_mapping =
+    // gf117_grctx_generate_rop_mapping` and `.dist_skip_table =
+    // gm200_grctx_generate_dist_skip_table`). The kernel's `sw_ctx` pack
+    // leaves static defaults here (reference `.842585/.843045/.843131/
+    // .843498` writes `4064d0 = 0`, `418bb8/41bfd0/4078bc = 0x103`), and
+    // the reference golden create overwrites them with topology-derived
+    // values at `.844432-.844500`. Without the dynamic pass the golden
+    // context carries a 1-TPC / empty-skip map on a 4-GPC 19-TPC chip.
+    if let Some(rop) = compute_rop_mapping(&regions.gpc_tpc_counts[..gpc_count]) {
+        let row_word = rop.row_word;
+        io.write32(0x41_8bb8, row_word);
+        io.write32(0x41_bfd0, row_word | rop.data2[0]);
+        io.write32(0x41_bfe4, rop.data2[1]);
+        io.write32(0x40_78bc, row_word);
+        let mut i = 0usize;
+        while i < 6 {
+            io.write32(0x41_8b08 + (i as u32) * 4, rop.data[i]);
+            io.write32(0x41_bf00 + (i as u32) * 4, rop.data[i]);
+            io.write32(0x40_780c + (i as u32) * 4, rop.data[i]);
+            i += 1;
+        }
+
+        // `gm200_grctx_generate_dist_skip_table`: excess TPCs above the
+        // smallest PPC TPC count are skipped in the PD distribution map.
+        // Read the live per-PPC TPC masks (GP104 has 3 PPCs per GPC).
+        let mut ppc_masks = [[0u8; 3]; 32];
+        let mut ppc_tpc_min = 0u8;
+        let mut g = 0usize;
+        while g < gpc_count && g < 32 {
+            let gpc_base = GPC_UNICAST_BASE + (g as u32) * GPC_STRIDE;
+            let mut ppc = 0usize;
+            while ppc < 3 {
+                let raw = io.read32(gpc_base + 0xc30 + (ppc as u32) * 4);
+                let m = (raw & 0xff) as u8;
+                ppc_masks[g][ppc] = m;
+                if m != 0 {
+                    let n = m.count_ones() as u8;
+                    if ppc_tpc_min == 0 || n < ppc_tpc_min {
+                        ppc_tpc_min = n;
+                    }
+                }
+                ppc += 1;
+            }
+            g += 1;
+        }
+        let mut skip_bytes = [0u8; 32];
+        let mut g = 0usize;
+        while g < gpc_count && g < 32 {
+            let mut ppc = 0usize;
+            while ppc < 3 {
+                let mask = ppc_masks[g][ppc];
+                if mask != 0 {
+                    let mut kept = mask;
+                    let mut n = mask.count_ones() as u8;
+                    while n > ppc_tpc_min {
+                        kept &= kept.wrapping_sub(1);
+                        n -= 1;
+                    }
+                    skip_bytes[g] |= kept ^ mask;
+                }
+                ppc += 1;
+            }
+            g += 1;
+        }
+        let mut skip_data = [0u32; 8];
+        let mut w = 0usize;
+        while w < 8 {
+            let b = w * 4;
+            skip_data[w] = u32::from_le_bytes([
+                skip_bytes[b],
+                skip_bytes[b + 1],
+                skip_bytes[b + 2],
+                skip_bytes[b + 3],
+            ]);
+            io.write32(0x40_64d0 + (w as u32) * 4, skip_data[w]);
+            w += 1;
+        }
+        io.note(0x4643_80d9, skip_data[0]);
+    }
+    // `gm200_grctx_generate_r406500` (GP104 `.r406500`): runs right after
+    // the dist-skip table in the floorsweep.
+    io.write32(0x40_6500, 0);
+}
+
+/// page directory. The PDB word is `(pdb >> 12) << 4`, the upper 40:40+ bits
+/// land in `0x100cec`, and the trigger is `0x8000_0005` (all-VA + sysmembar).
+/// Hardware sets bit 15 of `0x100c80` when the invalidation retires
+pub fn gmmu_invalidate_pdb<I: Io>(io: &mut I, pdb: u64) {
+    io.write32(MMU_INVALIDATE_PDB, ((pdb >> 12) as u32) << 4);
+    io.write32(MMU_INVALIDATE_UPPER, ((pdb >> 40) & 0xf_ffff) as u32);
+    io.write32(MMU_INVALIDATE_TRIGGER, 0x8000_0005);
+    for _ in 0..MAX_POLLS {
+        if (io.read32(MMU_INVALIDATE_STATUS) & 0x0000_8000) != 0 {
+            return;
+        }
+        io.delay_us(1);
+    }
+}
+
+fn replay_bundle_list_gp104<I: Io>(io: &mut I, list: &[u8], progress: &mut u32) -> NvStatus {
+    let mut last_data = 0u32;
+    let mut first = true;
+    // `0xe100` GO_IDLE entries; after a GO_IDLE it calls the idle helper,
+    // shows `R 40060c = 0` right after the entry, but the reference code does
+    // not abort when it is set). Gen 384 skipped the GO_IDLEs and later
+    // hit the post-config idle wait, whose result the reference discards; gen
+    // 386 restores that wait as non-fatal (see `replay_init_lists_gp104`).
+    let mut go_idle_written = 0u32;
+    let mut go_idle_timeouts = 0u32;
+    let mut last_go_idle_ok = 0u32;
+    let mut entries_written = 0u32;
+    for (idx, chunk) in list.as_chunks::<8>().0.iter().enumerate() {
+        *progress = idx as u32;
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        entries_written += 1;
+        if first || data != last_data {
+            io.write32(FE_BUNDLE_DATA, data);
+            last_data = data;
+            first = false;
+        }
+        io.write32(FE_BUNDLE_ADDR, addr);
+        // Keep the gen 350/381 entry samples (0x805c/0x8056..0x805b).
+        let activity = io.read32(GR_ACTIVITY_PENDING);
+        let fifo = io.read32(FIFO_ENGINE_STATUS);
+        match idx {
+            0 => {
+                let gpc_busy = io.read32(0x40_0604);
+                let gpccs_pc = io.read32(GPCCS_TRACEPC);
+                io.note(0x4643_7f6e, activity);
+                io.note(0x4643_7f6f, fifo);
+                io.note(0x4643_805c, gpc_busy);
+                io.note(0x4643_805d, gpccs_pc);
+            }
+            1 => {
+                let gpc_busy = io.read32(0x40_0604);
+                let gpccs_pc = io.read32(GPCCS_TRACEPC);
+                io.note(0x4643_8056, activity);
+                io.note(0x4643_8057, gpc_busy);
+                io.note(0x4643_8058, gpccs_pc);
+            }
+            4 => {
+                let gpc_busy = io.read32(0x40_0604);
+                let gpccs_pc = io.read32(GPCCS_TRACEPC);
+                io.note(0x4643_8059, activity);
+                io.note(0x4643_805a, gpc_busy);
+                io.note(0x4643_805b, gpccs_pc);
+            }
+            16 => {
+                io.note(0x4643_7f39, activity);
+                io.note(0x4643_7f3a, fifo);
+            }
+            _ => {}
+        }
+        // 0/1/4 and `0x400604 = 0x0f` after the list, but not where the
+        // transition happens. Sample the busy/FE/status state over the first
+        // 24 entries (the first arm + GO_IDLE window) and sparsely after.
+        // `0x8080` packs idx | gpc_busy << 16 | fe << 31.
+        if idx < 24 || idx % 64 == 0 || idx == 959 {
+            let gpc_busy = io.read32(0x40_0604) & 0xf;
+            let activity = io.read32(GR_ACTIVITY_PENDING) & 1;
+            let bundle_status = io.read32(GR_STATUS);
+            let ctxctl_status = io.read32(0x40_9c00);
+            let fifo_status = io.read32(FIFO_ENGINE_STATUS);
+            io.note(
+                0x4643_8080,
+                (idx as u32 & 0xffff) | (gpc_busy << 16) | (activity << 31),
+            );
+            io.note(0x4643_8081, bundle_status);
+            io.note(0x4643_8082, ctxctl_status);
+            io.note(0x4643_8086, fifo_status);
+        }
+        if (addr as i16) == -0x1f00 {
+            go_idle_written += 1;
+            // Gen 388: snapshot both sides of the GO_IDLE drain. `0x8083`
+            // packs idx | pre_gpc << 16 | post_gpc << 20 | pre_fe << 24 |
+            // post_fe << 25 | ok << 26.
+            let pre_gpc = io.read32(0x40_0604) & 0xf;
+            let pre_fe = io.read32(GR_ACTIVITY_PENDING) & 1;
+            let st = wait_gr_idle_sparse(io);
+            let post_gpc = io.read32(0x40_0604) & 0xf;
+            let post_fe = io.read32(GR_ACTIVITY_PENDING) & 1;
+            last_go_idle_ok = u32::from(st == NvStatus::OK);
+            if st != NvStatus::OK {
+                go_idle_timeouts += 1;
+            }
+            io.note(
+                0x4643_8083,
+                (idx as u32 & 0xffff)
+                    | (pre_gpc << 16)
+                    | (post_gpc << 20)
+                    | (pre_fe << 24)
+                    | (post_fe << 25)
+                    | (last_go_idle_ok << 26),
+            );
+            if st != NvStatus::OK {
+                // Gen 388: who is still running after a failed drain. The
+                // FECS BHPC and GPCCS BHPC tell whether either daemon was
+                // asked to service the GO_IDLE.
+                let fecs_pc = io.read32(0x40_914c);
+                let gpccs_pc = io.read32(0x41_a14c);
+                io.note(0x4643_8084, fecs_pc);
+                io.note(0x4643_8085, gpccs_pc);
+                // Gen 399: distinguish an illegal-method/class trap on the
+                // first icmd from a pure FE/GPC context handshake stall.
+                // `0x400100` = PGRAPH INTR, `0x400704`/`0x400708` = trapped
+                // method/data, `0x400504` = dispatch FIFO status (bit 0
+                // EMPTY), `0x409c00` = HUB ctxctl, `0x400604` = GPC status.
+                let pgraph_intr = io.read32(0x40_0100);
+                let trapped_addr = io.read32(0x40_0704);
+                let trapped_data = io.read32(0x40_0708);
+                let dispatch_fifo = io.read32(PGRAPH_FIFO_STATUS);
+                let hub_ctxctl = io.read32(0x40_9c00);
+                let gpc_status = io.read32(0x40_0604);
+                io.note(0x4643_808a, pgraph_intr);
+                io.note(0x4643_808b, trapped_addr);
+                io.note(0x4643_808c, trapped_data);
+                io.note(0x4643_808d, dispatch_fifo);
+                io.note(0x4643_808e, hub_ctxctl);
+                io.note(0x4643_808f, gpc_status);
+            }
+        }
+        // The reference `gf100_gr_icmd` always polls 0x400700 bit 2 after the
+        // entry, GO_IDLE included.
+        let st = wait_fe_bundle_ready(io);
+        if st != NvStatus::OK {
+            return st;
+        }
+    }
+    io.note(0x4643_806c, go_idle_written);
+    io.note(0x4643_806d, go_idle_timeouts);
+    io.note(0x4643_806e, entries_written);
+    let final_activity = io.read32(GR_ACTIVITY_PENDING);
+    let final_gpc_busy = io.read32(0x40_0604);
+    let final_fifo = io.read32(FIFO_ENGINE_STATUS);
+    io.note(0x4643_806f, final_activity);
+    io.note(0x4643_8070, final_gpc_busy);
+    io.note(0x4643_8071, final_fifo);
+    io.note(0x4643_8072, last_go_idle_ok);
+    NvStatus::OK
+}
+
+/// for every `sw_veid_bundle_init` entry with `(addr as i16) != -0x1f00`,
+/// broadcasts `addr | ((veid & 0x3f) << 20)` across all 64 GV100 VEIDs;
+/// for `(addr as i16) == -0x1f00` (`0xe100`), writes `addr` once and waits for GR idle.
+fn replay_veid_bundle_list_gp104<I: Io>(io: &mut I, list: &[u8], progress: &mut u32) -> NvStatus {
+    let mut last_data = 0u32;
+    let mut first = true;
+    for (idx, chunk) in list.as_chunks::<8>().0.iter().enumerate() {
+        *progress = idx as u32;
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        if first || data != last_data {
+            io.write32(FE_BUNDLE_DATA, data);
+            last_data = data;
+            first = false;
+        }
+        if (addr as i16) == -0x1f00 {
+            io.write32(FE_BUNDLE_ADDR, addr);
+            // Gen 385: the reference ignores a GO_IDLE idle-wait timeout and
+            // keeps replaying; the bundle-ready poll that `gf100_gr_icmd`
+            // always performs is the real gate.
+            let _ = wait_gr_idle_sparse(io);
+            let st = wait_fe_bundle_ready(io);
+            if st != NvStatus::OK {
+                return st;
+            }
+        } else {
+            for veid in 0..GV100_MAX_SUBCTX {
+                io.write32(FE_BUNDLE_ADDR, addr | ((veid & 0x3f) << 20));
+                let st = wait_fe_bundle_ready(io);
+                if st != NvStatus::OK {
+                    return st;
+                }
+            }
+        }
+    }
+    NvStatus::OK
+}
+
+/// `sw_veid_bundle_init`, and `sw_method_init` onto the bound Graphics context.
+pub fn replay_init_lists_gp104<I: Io>(
+    io: &mut I,
+    regions: &GoldenRegions<'_>,
+    global_cbs: &GlobalCtxBuffers,
+    pdb: u64,
+    substep: &mut u32,
+    progress: &mut u32,
+) -> NvStatus {
+    // Gen 400: record `0x400500` at the top of the replay (before the
+    // `sw_ctx_load` MMIO pack and the global-CB/CWD writes) so the probe can
+    // tell whether the pre-create force actually holds for the whole pack.
+    let replay_fifo_ctl = io.read32(PGRAPH_FIFO_CONTROL);
+    io.note(0x4643_80fb, replay_fifo_ctl);
+
+    // Gen 329: the reference invalidates the scratch PDB right after the FECS
+    // `R 100c80 0x208001; W 100cb8 0x7fffa20; W 100cec 0; W 100cbc
+    // 0x80000005; R 100c80 0x208001`). Without it the FECS context switch
+    // never retires and `0x40060c` bit 0 stays set forever (gen 328:
+    // substep 1, `0x409b00 = 0x801fc73f`).
+    if pdb != 0 {
+        gmmu_invalidate_pdb(io, pdb);
+    }
+
+    // Gen 379: PMC 0x260 is a GF100-only `nvkm_mc_unk260` register. GP104's
+    // `gp100_mc` has no `.unk260` callback and the read returns the
+    // `0xbad00200` sentinel; gen 378's write had no effect on the wedge.
+    // Keep the read as a diagnostic and do not write it. Sample the pack
+    // entry state: `0x8041`/`0x8049` = `0x40060c`/`0x2640`, `0x8048` =
+    // `0x409b00`, `0x804a`/`0x804b` = `0x400700`/`0x400604`.
+    let pmc_unk260_off = io.read32(PMC_UNK260);
+    let pack_entry_activity = io.read32(GR_ACTIVITY_PENDING);
+    let pack_entry_cur_ctx = io.read32(GR_CUR_CTX);
+    let pack_entry_fifo = io.read32(FIFO_ENGINE_STATUS);
+    let pack_entry_status = io.read32(GR_STATUS);
+    let pack_entry_gpc_busy = io.read32(0x40_0604);
+    io.note(0x4643_8040, pmc_unk260_off);
+    io.note(0x4643_8041, pack_entry_activity);
+    io.note(0x4643_8048, pack_entry_cur_ctx);
+    io.note(0x4643_8049, pack_entry_fifo);
+    io.note(0x4643_804a, pack_entry_status);
+    io.note(0x4643_804b, pack_entry_gpc_busy);
+    // Gen 387: the GPCCS PM arm (`0x41acfc`, aliases GPC0+0xcfc) and the
+    // daemon PC at pack entry. With the `0x13e8` patch the arm must read 0
+    // and the PC must be in the 0x33xx main loop, not parked at
+    // 0x0eb6-0x0ec1 in the `0xe97` wait.
+    let pack_entry_gpccs_arm = io.read32(0x41_acfc);
+    let pack_entry_gpccs_pc = io.read32(0x41_a14c);
+    io.note(0x4643_8079, pack_entry_gpccs_arm);
+    io.note(0x4643_807a, pack_entry_gpccs_pc);
+
+    // Gen 381: the reference resets the FE bundle engine at the very start of
+    // `0x400204 = 0`, `0x400208 = 0`, `0x400208 = 0`. Gens 349-380 set
+    // only `0x400208 = 0x80000000` immediately before the bundle, so a
+    // stale bundle data/config register from the pre-save could survive
+    // into the create's first entry. Reproduce the reference reset here.
+    io.write32(FE_BUNDLE_DATA, 0);
+    io.write32(FE_BUNDLE_CONFIG, 0);
+    io.write32(FE_BUNDLE_CONFIG, 0);
+
+    // Gen 346: restore the pre-pack idle wait and make it succeed. The reference
+    // `0x40060c` read (0) -> MMIO pack (217533.836866..842214), so the wait
+    // belongs here; gen 345 proved the pack itself does not clear the
+    // FECS-boot-armed latch (its post-pack substep-2 wait timed out). The real
+    // difference was the CCSR enable trigger: the bench wrote bit 8 (`0x100`),
+    // so the channels it bound were never ENABLED (gen 340/341 read back
+    // `0x7f83 = 0x12000000`). The reference writes bit 10 (`0x400`) and reads back
+    // `0x11000001` (reference 217504.748597 / 217534.116164), so fixing the trigger
+    // lets the post-FECS-boot republish actually start the channels and leave
+    // the FE idle for this wait.
+    *substep = 1;
+    let st = wait_gr_idle(io);
+    if st != NvStatus::OK {
+        return st;
+    }
+
+    // sw_ctx_load (netlist region 5): 12-byte (addr, index, value) triples.
+    for chunk in regions.sw_ctx_load.as_chunks::<12>().0 {
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let value = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        io.write32(addr, value);
+    }
+
+    // reads back 0x33e (written by its sw_ctx pack) and writes 0x3e, i.e.
+    // CLEARS bits 8:9. Gen 352: that register is GV100-only. The installed
+    // GP104 `sw_ctx.bin` (gp102 symlink) has no `0x419bd8` record, and a raw
+    // read returns the unallocated-PIO pattern `0xbadf5040`; gen 351 then
+    // through an accessor object (`index 0x3d8`), not a hardcoded address.
+    // Only apply the read-modify-write when the read is real.
+    let r = io.read32(0x41_9bd8);
+    let written = if r & 0xffff_0000 == 0xbadf_0000 {
+        r
+    } else {
+        let w = r & 0xffff_f8ff;
+        io.write32(0x41_9bd8, w);
+        w
+    };
+    io.note(0x4643_7f3d, r);
+    io.note(0x4643_7f3f, written);
+
+    // Gen 350: activity/FIFO right after the `sw_ctx` pack, before its idle
+    // wait, so a busy FE can be attributed to the pack rather than the
+    // upcoming bundle list.
+    let activity = io.read32(GR_ACTIVITY_PENDING);
+    let fifo = io.read32(FIFO_ENGINE_STATUS);
+    io.note(0x4643_7f6b, activity);
+    io.note(0x4643_7f6c, fifo);
+
+    *substep = 2;
+    let st = wait_gr_idle(io);
+    if st != NvStatus::OK {
+        return st;
+    }
+
+    // Save & clear 0x404154.
+    let saved_404154 = io.read32(FE_CTXSW_HALT_REG);
+    let _ = io.read32(FE_CTXSW_HALT_REG);
+    io.write32(FE_CTXSW_HALT_REG, 0);
+
+    program_global_ctx_buffers_gp104(io, regions, global_cbs);
+    // Gen 372: prove the GP104 direct values landed (expect
+    // `0x01800900`, `0x320`, `0x80013058`).
+    let read_4064c8 = io.read32(0x40_64c8);
+    let read_405830 = io.read32(0x40_5830);
+    let read_419b04 = io.read32(0x41_9b04);
+    io.note(0x4643_800d, read_4064c8);
+    io.note(0x4643_800e, read_405830);
+    io.note(0x4643_800f, read_419b04);
+
+    program_cwd_floorsweep_gp104(io, regions);
+
+    *substep = 3;
+    let st = wait_gr_idle(io);
+    if st != NvStatus::OK {
+        return st;
+    }
+
+    // Gen 382: this is GV100-only. `gp104_grctx` has no `.r400088`
+    // callback, and the GP104 `sw_nonctx.bin` itself writes
+    // `0x400088 = 0xfe17bfe7` (bits 18:17 set). Gen 381 sampled the
+    // GV100-style clear result (`0x8054 = 0xfe11bfe7`) and the first
+    // GO_IDLE still never drained with the GPCs idle, so the reference
+    // GP104's forced clock bits are the remaining bundle-path
+    // difference.
+    if false {
+        let clk = io.read32(GR_CLK_GATE_CTRL);
+        io.write32(GR_CLK_GATE_CTRL, clk & 0xfff9_ffff);
+    }
+
+    // Gen 381: sample the live context's global-CB/SCC view at pack entry.
+    // If these do not hold the gen 371 patch values, the bind did not apply
+    // the MMIO list (or applied it to a different context) and the GPCs
+    // cannot consume the bundle. Notes `0x804e..0x8055`.
+    // Gen 382: `0x8054` now proves the GP104 path left `0x400088` at the
+    // `sw_nonctx` value (`0xfe17bfe7`, bits 18:17 set); the GV100 path
+    // still clears them (`0xfe01bfe7`).
+    let cb_bundle_base = io.read32(0x40_8004);
+    let cb_bundle_size = io.read32(0x40_8008);
+    let cb_pagepool_base = io.read32(0x40_800c);
+    let cb_pagepool = io.read32(0x40_8010);
+    let cb_attrib_base = io.read32(0x41_9b00);
+    let cb_attrib_size = io.read32(0x41_9b04);
+    let cb_clk = io.read32(GR_CLK_GATE_CTRL);
+    let cb_scc = io.read32(PGRAPH_SCC_RAM_INIT);
+    io.note(0x4643_804e, cb_bundle_base);
+    io.note(0x4643_804f, cb_bundle_size);
+    io.note(0x4643_8050, cb_pagepool_base);
+    io.note(0x4643_8051, cb_pagepool);
+    io.note(0x4643_8052, cb_attrib_base);
+    io.note(0x4643_8053, cb_attrib_size);
+    io.note(0x4643_8054, cb_clk);
+    io.note(0x4643_8055, cb_scc);
+
+    // Gen 399: the PGRAPH command FIFO is the path the FE uses to dispatch
+    // commands (GO_IDLE included) to the GPCs: `0x400500` bit 0 `PULL`
+    // enables executing commands arriving via `DISPATCH_CMD`, bit 16 is
+    // normally set. The reference leaves `0x10001` there for the whole golden
+    // create, while the gen 398 failed state read 0 with the dispatch FIFO
+    // already empty (the GO_IDLE had been consumed; re-enabling afterwards
+    // did not drain the engine). Force the reference value at pack entry if
+    // PULL is clear so a disabled FIFO cannot gate the GO_IDLE, and record
+    // the entry state plus the FECS host-interrupt enable (the reference
+    // re-arms `0x409c24 = 0xe0002` after its FECS boot). Notes `0x8087` =
+    // `0x400500`, `0x8088` = `0x400504`, `0x8089` = `0x409c24`,
+    // `0x8090` = forced-PULL count.
+    let fifo_ctl_before = io.read32(PGRAPH_FIFO_CONTROL);
+    let fifo_status = io.read32(PGRAPH_FIFO_STATUS);
+    let fecs_intr_enable = io.read32(0x40_9c24);
+    let mut fifo_pull_forced = 0u32;
+    if fifo_ctl_before & 1 == 0 {
+        io.write32(PGRAPH_FIFO_CONTROL, 0x0001_0001);
+        fifo_pull_forced = 1;
+    }
+    io.note(0x4643_8087, fifo_ctl_before);
+    io.note(0x4643_8088, fifo_status);
+    io.note(0x4643_8089, fecs_intr_enable);
+    io.note(0x4643_8090, fifo_pull_forced);
+
+    // Enable bundle broadcast and replay sw_bundle_init + sw_veid_bundle_init.
+    io.write32(FE_BUNDLE_CONFIG, 0x8000_0000);
+    let activity = io.read32(GR_ACTIVITY_PENDING);
+    io.note(0x4643_7f6d, activity);
+    *substep = 4;
+    let st = replay_bundle_list_gp104(io, regions.sw_bundle_init, progress);
+    if st != NvStatus::OK {
+        io.write32(FE_BUNDLE_CONFIG, 0);
+        if false {
+            let clk = io.read32(GR_CLK_GATE_CTRL);
+            io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+        }
+        io.write32(FE_CTXSW_HALT_REG, saved_404154);
+        return st;
+    }
+    *substep = 5;
+    let st = replay_veid_bundle_list_gp104(io, regions.sw_veid_bundle_init, progress);
+    io.write32(FE_BUNDLE_CONFIG, 0);
+    if st != NvStatus::OK {
+        if false {
+            let clk = io.read32(GR_CLK_GATE_CTRL);
+            io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+        }
+        io.write32(FE_CTXSW_HALT_REG, saved_404154);
+        return st;
+    }
+
+    // 0x64611f — a full idle wait whose result is discarded; only after
+    // that does it call slot +0x1248 (r400088) and restore `0x404154`
+    // (0x64613c), then enter the method loop at 0x646158. A second
+    // both drains (`R 003080/002640/409b00/000200` then `R 40060c`) on
+    // either side of `W 400208 = 0`. Gen 385 removed the first wait based
+    // on a partial read of this tail; that was wrong. Gen 386 restores
+    // it, and mirrors the reference by ignoring both results: the FECS
+    // re-establishes the engine state.
+    *substep = 6;
+    let post_cfg_wait = wait_gr_idle_sparse(io);
+    let post_cfg_gpc_busy = io.read32(0x40_0604);
+    let post_cfg_status = io.read32(GR_STATUS);
+    io.note(0x4643_8076, u32::from(post_cfg_wait == NvStatus::OK));
+    io.note(0x4643_8077, post_cfg_gpc_busy);
+    io.note(0x4643_8078, post_cfg_status);
+
+    if false {
+        let clk = io.read32(GR_CLK_GATE_CTRL);
+        io.write32(GR_CLK_GATE_CTRL, clk | 0x6_0000);
+    }
+    io.write32(FE_CTXSW_HALT_REG, saved_404154);
+    // sw_method_init (netlist region 7): 8-byte (addr, data) pairs.
+    *substep = 7;
+    let mut last_data = 0u32;
+    let mut first = true;
+    for chunk in regions.sw_method_init.as_chunks::<8>().0 {
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        if method_class_kind(addr as u16) == 4 {
+            continue;
+        }
+        if first || data != last_data {
+            io.write32(FE_METHOD_DATA, data);
+            last_data = data;
+            first = false;
+        }
+        io.write32(FE_METHOD_ADDR, addr | 0x8000_0000);
+    }
+
+    // Gen 379: no PMC 0x260 restore; the register is not implemented on
+    // GP104 (see the pack-entry comment above).
+
+    let r = io.read32(0x41_8800);
+    io.write32(0x41_8800, r | 0x20_0000);
+    let r = io.read32(0x41_be10);
+    io.write32(0x41_be10, r | 0x80_0000);
+    let r = io.read32(0x40_8804);
+    io.write32(0x40_8804, r | 0x400_0000);
+
+    // Gen 484: GP104 `gp104_grctx.r419a3c` -> `gm200_grctx_generate_r419a3c`,
+    // called by the reference right after `sw_method_init` (`nmask(0x419a3c,
+    // 0x14, 0)`). The GP102 netlist template carries `0x8000181e`; the reference
+    // golden image must read `0x8000180a` (TPCS bits 2/4 clear).
+    // Gen 485 notes the immediate readback (`0x4643_80fc`): the live engine
+    // does take `0x8000180a`, but the saved image and the per-client FECS
+    // golden save keep the template word, so the image itself is patched in
+    // `activate`/`gr_object_alloc`.
+    let r = io.read32(0x41_9a3c);
+    io.write32(0x41_9a3c, r & !0x14);
+    let tpcs_after = io.read32(0x41_9a3c);
+    io.note(0x4643_80fc, tpcs_after);
+
+    // straight into the epilogue, so its result is discarded. Log it and
+    // continue to step 5 (`fecs_golden_save_gp104`), which is what actually
+    // re-establishes the engine state for the golden image.
+    let final_activity = io.read32(GR_ACTIVITY_PENDING);
+    let final_gpc_busy = io.read32(0x40_0604);
+    io.note(0x4643_8073, final_activity);
+    io.note(0x4643_8074, final_gpc_busy);
+    let st = wait_gr_idle(io);
+    io.note(0x4643_8075, u32::from(st == NvStatus::OK));
+    NvStatus::OK
+}
+
+/// Diagnostic outcome of [`create_golden_diag_gp104`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp104GoldenOutcome {
+    pub status: NvStatus,
+    /// Step where execution stopped (or `7` on full completion):
+    /// `1` = pre-idle, `2` = ctxsw_reset, `3` = fecs_bind_gp104, `4` = replay_init_lists_gp104,
+    /// `5` = fecs_golden_save_gp104, `6` = fecs_unload_ctx_gp104, `7` = post-idle / done.
+    pub step: u32,
+    /// Gen 328: within step 4, which wait/replay stopped:
+    /// `1` = pre-idle, `2` = after `sw_ctx_load`, `3` = after global CBs/CWD,
+    /// `4` = `sw_bundle_init`, `5` = `sw_veid_bundle_init`,
+    /// `6` = idle wait after `0x400208 = 0`, `7` = `sw_method_init` pass and
+    /// the final idle wait (both reference idle results are non-fatal).
+    pub substep: u32,
+    /// Entry index reached in the failing bundle/VEID list.
+    pub progress: u32,
+    pub fecs_mailbox0: u32,
+    pub gr_status: u32,
+    /// Gen 328: register snapshot taken at the failure point, so the live
+    /// probe can tell a stuck engine from a cleared one after the fact.
+    pub activity: u32,
+    pub cur_ctx: u32,
+    pub bundle_config: u32,
+    pub halt: u32,
+    /// Gen 329: `0x100c80` at the failure point; bit 15 set means the last
+    /// golden PDB invalidate retired.
+    pub mmu_status: u32,
+    /// Gen 330: `0x40060c` after the reference post-bind settle window.
+    pub settle_activity: u32,
+    /// Gen 330: `0x2640` (PFIFO engine status) after the settle window.
+    pub settle_fifo: u32,
+    /// Gen 332: cold-start context-switch outcome. 0 = `0x40060c` bit 0 was
+    /// already clear at the 5 ms settle, 1 = the retry bind retired it,
+    /// 2 = still busy after the retry bind plus a 200 ms wait, 3 = the
+    /// retry bind failed.
+    pub idle_delay_ms: u32,
+    pub idle_fecs_pc: u32,
+    pub idle_gpccs_pc: u32,
+    /// Gen 333: register state at function entry, before the pre-idle wait,
+    /// so the probe can tell whether the cold failure starts from a stale
+    /// current context (`0x409b00`) or a FIFO already switching (`0x2640`,
+    /// `0x40060c`) before the golden code touches anything.
+    pub pre_ctx: u32,
+    pub pre_fifo: u32,
+    pub pre_activity: u32,
+    pub pre_runlist: u32,
+}
+
+/// Take the failure-point snapshot used by [`Gp104GoldenOutcome`].
+fn golden_finish_gp104<I: Io>(
+    io: &mut I,
+    status: NvStatus,
+    step: u32,
+    substep: u32,
+    progress: u32,
+) -> Gp104GoldenOutcome {
+    Gp104GoldenOutcome {
+        status,
+        step,
+        substep,
+        progress,
+        fecs_mailbox0: io.read32(FECS_MAILBOX0),
+        gr_status: io.read32(GR_STATUS),
+        activity: io.read32(GR_ACTIVITY_PENDING),
+        cur_ctx: io.read32(GR_CUR_CTX),
+        bundle_config: io.read32(FE_BUNDLE_CONFIG),
+        halt: io.read32(FE_CTXSW_HALT_REG),
+        mmu_status: io.read32(MMU_INVALIDATE_STATUS),
+        settle_activity: 0,
+        settle_fifo: 0,
+        idle_delay_ms: 0,
+        idle_fecs_pc: 0,
+        idle_gpccs_pc: 0,
+        pre_ctx: 0,
+        pre_fifo: 0,
+        pre_activity: 0,
+        pre_runlist: 0,
+    }
+}
+
+/// Complete GV100 golden context creation sequence with per-step diagnostics.
+pub fn create_golden_diag_gp104<I: Io>(
+    io: &mut I,
+    inst_block_phys: u64,
+    pdb: u64,
+    regions: &GoldenRegions<'_>,
+    global_cbs: &GlobalCtxBuffers,
+) -> Gp104GoldenOutcome {
+    // Gen 333: the state the golden code inherits. If the FIFO was already
+    // switching a stale runlist channel before the first bind, `0x2640`
+    // bit 31 is set here and the golden bind's switch cannot retire behind
+    // it (live gen 332: `0x2640 = 0x8a980080`, next.id 0xa98, while the
+    // runlist memory held uninitialized VRAM).
+    let pre_ctx = io.read32(GR_CUR_CTX);
+    let pre_fifo = io.read32(FIFO_ENGINE_STATUS);
+    let pre_activity = io.read32(GR_ACTIVITY_PENDING);
+    let pre_runlist = io.read32(FIFO_RUNLIST_BASE);
+    // Gen 379/380: the reference enters the golden create with no GR context.
+    // instance at .836866/.836869, and only then reads `0x807fdb90` at
+    // .842162; the 5.2 ms settle (.836902 -> .842109) retires that load
+    // before the pack starts at .8422. The reference also flushes PFIFO GR
+    // (`0x70000 = 1`) at .836732. Our `schedule_golden_bench` pre-save
+    // leaves the context bound; gen 380 therefore runs the reference's FECS
+    // unload teardown (`bind` + method 1) in `create_golden_from_files`
+    // before this call, so `0x409b00` already has bit 31 clear here and
+    // the GPCs are empty. This clear is now a defensive no-op for callers
+    // that did not run the unload (e.g. the activation path); the flush is
+    // still the reference's pre-create step.
+    let unload_ctx = pre_ctx & 0x7fff_ffff;
+    io.write32(GR_CUR_CTX, unload_ctx);
+    io.write32(NV_PFIFO_FLUSH, 1);
+    let mut flush_clear = 0u32;
+    for _ in 0..MAX_POLLS {
+        if io.read32(NV_PFIFO_FLUSH) == 0 {
+            flush_clear = 1;
+            break;
+        }
+        io.delay_us(1);
+    }
+    let unloaded_ctx = io.read32(GR_CUR_CTX);
+    io.note(0x4643_8046, unloaded_ctx);
+    io.note(0x4643_8047, flush_clear);
+    let mut substep = 0u32;
+    let mut progress = 0u32;
+    let st = wait_gr_idle(io);
+    if st != NvStatus::OK {
+        return golden_finish_gp104(io, st, 1, 0, 0);
+    }
+    let st = ctxsw_reset(io);
+    if st != NvStatus::OK {
+        return golden_finish_gp104(io, st, 2, 0, 0);
+    }
+    // Gen 378: GP104 `gf100_grctx_generate` initializes SCC RAM right
+    // after the ctxsw reset and before the instance bind / pack
+    // (`nvkm_wr32(device, 0x40802c, 1)`, "Init SCC RAM"). The installed
+    // GP104 `sw_ctx.bin` has no 0x40802c record and no earlier generation
+    // wrote it, so the FE's first cached-method write has always run
+    // against uninitialized SCC RAM (gens 322-377 all time out on that
+    // first write with all GPCs reporting busy).
+    io.write32(PGRAPH_SCC_RAM_INIT, 1);
+    let scc_ram_init = io.read32(PGRAPH_SCC_RAM_INIT);
+    io.note(0x4643_803f, scc_ram_init);
+    let st = fecs_bind_gp104(io, inst_block_phys);
+    if st != NvStatus::OK {
+        return golden_finish_gp104(io, st, 3, 0, 0);
+    }
+    // Gen 330: the reference leaves a ~5.2 ms host-only window between the bind
+    // no MMIO in between). The FECS context switch retires during it; the
+    // next read of `0x40060c` is already 0. Polling the GR/FIFO registers
+    // immediately starves that switch (gen 329 live: the bit only cleared
+    // after the driver stopped polling, with the golden context still
+    // current). Reproduce the settle window with no register accesses.
+    io.delay_us(5_000);
+    let settle_activity = io.read32(GR_ACTIVITY_PENDING);
+    let settle_fifo = io.read32(FIFO_ENGINE_STATUS);
+    // Gen 358: the FECS boot/bind leaves its host interrupt asserted
+    // (`0x409c18 = 1`, `0x409c20 = 0` live). The reference ISR decodes the
+    // method-error block and W1C-acks it. Ack before the pack so a stale
+    // error interrupt cannot hold the falcon's attention during the
+    // first context switch.
+    let fecs_intr = io.read32(FECS_INTR_STATUS);
+    if fecs_intr != 0 {
+        let err_class = io.read32(FECS_ERR_CLASS);
+        let err_code = io.read32(FECS_ERR_CODE);
+        let err_addr = io.read32(FECS_ERR_ADDR);
+        let err_data = io.read32(FECS_ERR_DATA);
+        io.note(0x4643_7fb8, fecs_intr);
+        io.note(0x4643_7fb9, err_class);
+        io.note(0x4643_7fba, err_code);
+        io.note(0x4643_7fbb, err_addr);
+        io.note(0x4643_7fbc, err_data);
+        io.write32(FECS_INTR_ACK, fecs_intr);
+        let after_ack = io.read32(FECS_INTR_STATUS);
+        io.note(0x4643_7fbd, after_ack);
+    }
+    // Gen 331 measured the cold start: `0x40060c` bit 0 stayed set through
+    // an 8 s sparse-sampling window even though both falcons were back in
+    // their idle loops (`0x58b6` FECS, `0x33xx` GPCCS). The failure snapshot
+    // shows `0x409b00` already holds the bound instance (bit 31 set), so the
+    // FE committed the instance but never retired the switch.
+    //
+    // Gen 330 live probes proved that re-pushing the same bind on this card
+    // ACKs (mailbox `0x10`) and leaves `0x40060c` at 0 immediately, and that
+    // a warm bind after a full `ctxsw_reset` does the same. Gen 332 therefore
+    // retries the bind once when the cold switch has not retired after the
+    // reference's 5.2 ms window, then waits a bounded 200 ms without further
+    // binds. `idle_delay_ms` records the outcome: 0 = idle at the settle,
+    // 1 = cleared after the retry bind, 2 = still busy after the retry,
+    // 3 = the retry bind itself failed.
+    let mut idle_delay_ms = 0u32;
+    let mut idle_fecs_pc = io.read32(FECS_TRACEPC);
+    let mut idle_gpccs_pc = io.read32(GPCCS_TRACEPC);
+    if settle_activity & 1 != 0 {
+        idle_delay_ms = 2;
+        if fecs_bind_gp104(io, inst_block_phys) != NvStatus::OK {
+            idle_delay_ms = 3;
+        } else {
+            for _ in 0..MAX_POLLS {
+                if io.read32(GR_ACTIVITY_PENDING) & 1 == 0 {
+                    idle_delay_ms = 1;
+                    break;
+                }
+                io.delay_us(1);
+            }
+        }
+        idle_fecs_pc = io.read32(FECS_TRACEPC);
+        idle_gpccs_pc = io.read32(GPCCS_TRACEPC);
+    }
+    let st = replay_init_lists_gp104(io, regions, global_cbs, pdb, &mut substep, &mut progress);
+    let mut out = if st != NvStatus::OK {
+        golden_finish_gp104(io, st, 4, substep, progress)
+    } else {
+        let st = fecs_golden_save_gp104(io, inst_block_phys);
+        if st != NvStatus::OK {
+            golden_finish_gp104(io, st, 5, 0, 0)
+        } else {
+            // bit 31. The golden image was saved by step 5 already; on this
+            // GP104 the teardown's second bind does not complete even though
+            // the bind/save protocol itself works. Keep the saved image and
+            // finish instead of discarding an otherwise complete golden
+            // context.
+            let _unload = fecs_unload_ctx_gp104(io, inst_block_phys);
+            // The FECS teardown can leave the engine busy on this GP104; the
+            // golden image itself has been written by step 5, so the idle wait
+            // must not discard it. The first channel context switch
+            // re-establishes the engine state from that image.
+            let _ = wait_gr_idle(io);
+            golden_finish_gp104(io, NvStatus::OK, 7, 0, 0)
+        }
+    };
+    out.settle_activity = settle_activity;
+    out.settle_fifo = settle_fifo;
+    out.idle_delay_ms = idle_delay_ms;
+    out.idle_fecs_pc = idle_fecs_pc;
+    out.idle_gpccs_pc = idle_gpccs_pc;
+    out.pre_ctx = pre_ctx;
+    out.pre_fifo = pre_fifo;
+    out.pre_activity = pre_activity;
+    out.pre_runlist = pre_runlist;
+    out
 }
 
 #[cfg(test)]

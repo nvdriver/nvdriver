@@ -17,7 +17,12 @@ NODE_MUTEX = re.compile(
     r"|nv_rs_rmapi_lock_acquire_interruptible\s*\(\s*\))"
 )
 NODE_UNLOCK = re.compile(r"\bmutex_unlock\s*\(\s*&nv_rs_rmapi_lock\s*\)")
-CALLER_HOLDS_NODE = ("uvm_bind_channel_resources", "uvm_hw_set_page_directory")
+CALLER_HOLDS_NODE = (
+    "uvm_bind_channel_resources",
+    "uvm_hw_set_page_directory",
+    "setup_p2p_mailbox_pair_locked",
+    "teardown_p2p_mailbox_pair_locked",
+)
 NATIVE_CALL = re.compile(
     r"\b(?:uvm_hw_(?!set_page_directory\b)\w+|(?:setup|teardown)_p2p_mailbox_pair)\s*\("
 )

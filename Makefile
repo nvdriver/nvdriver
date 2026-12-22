@@ -12,9 +12,12 @@ modules:
 	cd $(ROOT) && \
 		KERNEL_OUTPUT=$(call nv_rs_shell_quote,$(realpath $(KERNEL_OUTPUT))) \
 		python3 tools/check_kernel_module.py
+# BRIDGE_CONFORMANCE=0 skips the nvidia-uvm/modeset symbol conformance checks,
+# which need the vendor kernel modules (e.g. inside a Nix build sandbox).
+# Default 1 keeps the full conformance gate.
 uvm-bridge: modules
 	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/uvm_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
-	cd $(ROOT) && python3 tools/check_uvm_symbol_conformance.py $(TARGET_STOCK_ABI_ARG) $(UVM_CONFORMANCE_ARGS)
+	@test "$(BRIDGE_CONFORMANCE)" = "0" || { cd $(ROOT) && python3 tools/check_uvm_symbol_conformance.py $(TARGET_STOCK_ABI_ARG) $(UVM_CONFORMANCE_ARGS); }
 # NV_RS_MODESET_RELEASE: release of the stock nvidia-modeset.ko the bridge serves (580.x or a driver profile's).
 # Unset, the target stock ABI decides: a full release is used as given; the 580 major gives REFERENCE_DRIVER_VERSION,
 # another major the one compiled-in driver profile of that major (src/nvidia/src/profile/v<major>_*.rs; with none or
@@ -26,7 +29,7 @@ NV_RS_MODESET_RELEASE ?= $(strip $(if $(NV_RS_MODESET_TARGET),$(if $(word 3,$(su
 modeset-bridge: modules
 	@test -n "$(NV_RS_MODESET_RELEASE)" || { echo "modeset-bridge: no single driver profile for target stock ABI $(NV_RS_MODESET_TARGET); set NV_RS_MODESET_RELEASE=<release>"; exit 2; }
 	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/modeset_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers NV_RS_MODESET_RELEASE=$(NV_RS_MODESET_RELEASE) modules
-	cd $(ROOT) && python3 tools/check_modeset_symbol_conformance.py --release $(NV_RS_MODESET_RELEASE) $(TARGET_STOCK_ABI_ARG) $(MODESET_CONFORMANCE_ARGS)
+	@test "$(BRIDGE_CONFORMANCE)" = "0" || { cd $(ROOT) && python3 tools/check_modeset_symbol_conformance.py --release $(NV_RS_MODESET_RELEASE) $(TARGET_STOCK_ABI_ARG) $(MODESET_CONFORMANCE_ARGS); }
 # Staging is mandatory: this project must never replace the working driver.
 modules_install: modules
 	@stage=$(call nv_rs_shell_quote,$(INSTALL_MOD_PATH)); \

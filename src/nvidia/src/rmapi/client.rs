@@ -781,6 +781,11 @@ pub trait SystemView {
     fn nvlink_link_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> u8 {
         0
     }
+    /// PCIe P2P peer id assigned on `local_gpu` for `remote_gpu`, or `None`
+    /// when no PCIe mailbox mapping exists (`BUS_INVALID_PEER`).
+    fn p2p_peer_id(&self, _local_gpu: u32, _remote_gpu: u32) -> Option<u8> {
+        None
+    }
     /// System properties +0x6c, +0x6d and +0x6e, which select the fabric status of 0x136.
     fn fabric(&self) -> [bool; 3] {
         [false; 3]
@@ -1073,24 +1078,21 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
         }
     }
     // 0x12b (`NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_V2`, 8348 bytes): fill busPeerIds (+0x9c)
-    // and busEgmPeerIds (+0x109c) with BUS_INVALID_PEER (0xffffffff), except valid peer pairs.
-    // In _nv000117rm [A] the row end advances by the requested gpuCount (0x912e9).
-    // MAX_GPUS sizes the buffer, while each row has only raw_count entries.
+    // and busEgmPeerIds (+0x109c) with BUS_INVALID_PEER (0xffffffff). reference
+    // `CliGetSystemP2pCaps` writes the compact `gpuCount x gpuCount` matrix at
+    // `busPeerIds[i * gpuCount + j]`, taking each entry from `kbusGetPeerId_HAL(local,
+    // remote)` (the mapping's dynamically allocated peer id, or INVALID if unmapped).
     if params.len() >= 8348 {
         for off in (0x9c..8348).step_by(4) {
             put(params, off, INVALID_ID);
         }
-        if gpu_count > 1 {
-            for a in 0..raw_count {
-                let id_a = get(params, 4 * a);
-                for b in 0..raw_count {
-                    let id_b = get(params, 4 * b);
-                    if id_a != id_b
-                        && (system.has_reciprocal_nvlink(id_a, id_b)
-                            || system.pcie_p2p_allowed(id_a, id_b))
-                    {
-                        put(params, 0x9c + 4 * (a * raw_count + b), 0);
-                    }
+        let matrix_count = if gpu_count == 1 { 1 } else { raw_count };
+        for a in 0..matrix_count {
+            let id_a = get(params, 4 * a);
+            for b in 0..matrix_count {
+                let id_b = get(params, 4 * b);
+                if let Some(peer) = system.p2p_peer_id(id_a, id_b) {
+                    put(params, 0x9c + 4 * (a * matrix_count + b), u32::from(peer));
                 }
             }
         }
@@ -1926,14 +1928,13 @@ pub(crate) mod tests {
             &[0, 0, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0, 0, 0, 0, 0]
         );
 
-        // 0x12b packs the peer IDs by gpuCount. Both directions must be in the
-        // first four slots, with no extra IDs in the unused tail or EGM table.
+        // 0x12b reports the peer IDs from SystemView::p2p_peer_id (none set here).
         let mut ext = [0u8; 8348];
         ext[..0x84].copy_from_slice(&buf[..0x84]);
         assert_eq!(p2p_get_caps_v2(&TwoGpus, &mut ext), status::OK);
         assert_eq!(get(&ext, 0x9c), INVALID_ID);
-        assert_eq!(get(&ext, 0x9c + 4), 0);
-        assert_eq!(get(&ext, 0x9c + 8), 0);
+        assert_eq!(get(&ext, 0x9c + 4), INVALID_ID);
+        assert_eq!(get(&ext, 0x9c + 8), INVALID_ID);
         assert!(ext[0x9c + 12..].iter().all(|&byte| byte == 0xff));
 
         // Matrix query (0x13a)
@@ -1947,6 +1948,72 @@ pub(crate) mod tests {
         assert_eq!(get(&mat, 72 + 4), 0x47); // (0,1) PCIe BAR1 P2P
         assert_eq!(get(&mat, 72 + 4 * 8), 0x47); // (1,0) PCIe BAR1 P2P
         assert_eq!(get(&mat, 72 + 4 * 9), 0x67); // (1,1) loopback
+    }
+
+    #[test]
+    fn p2p_get_caps_v2_ext_matrix_is_compact_and_tracks_peer_ids() {
+        struct Peers;
+        impl SystemView for Peers {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, i: usize) -> Option<AttachedGpu> {
+                match i {
+                    0 => Some(AttachedGpu {
+                        gpu_id: 0x0100,
+                        gpu_instance: 0,
+                        device_instance: 0,
+                        subdevice_instance: 0,
+                        board_id: 0,
+                        numa_id: INVALID_ID,
+                        sli_status: 0,
+                        flags: IdFlags::default(),
+                    }),
+                    1 => Some(AttachedGpu {
+                        gpu_id: 0x0200,
+                        gpu_instance: 1,
+                        device_instance: 1,
+                        subdevice_instance: 0,
+                        board_id: 0,
+                        numa_id: INVALID_ID,
+                        sli_status: 0,
+                        flags: IdFlags::default(),
+                    }),
+                    _ => None,
+                }
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn p2p_peer_id(&self, local_gpu: u32, remote_gpu: u32) -> Option<u8> {
+                match (local_gpu, remote_gpu) {
+                    (0x0100, 0x0200) => Some(2),
+                    (0x0200, 0x0100) => Some(5),
+                    (0x0100, 0x0100) => Some(1),
+                    _ => None,
+                }
+            }
+        }
+        let mut buf = [0u8; 8348];
+        put(&mut buf, 0, 0x0100);
+        put(&mut buf, 4, 0x0200);
+        put(&mut buf, 0x80, 2);
+        assert_eq!(p2p_get_caps_v2(&Peers, &mut buf), status::OK);
+        assert_eq!(get(&buf, 0x9c), 1);
+        assert_eq!(get(&buf, 0x9c + 4), 2);
+        assert_eq!(get(&buf, 0x9c + 8), 5);
+        assert_eq!(get(&buf, 0x9c + 12), INVALID_ID);
+        assert_eq!(get(&buf, 0x9c + 16), INVALID_ID);
+        for off in (0x109c..0x109c + 16).step_by(4) {
+            assert_eq!(get(&buf, off), INVALID_ID);
+        }
+        let mut loopback = [0u8; 8348];
+        put(&mut loopback, 0, 0x0100);
+        put(&mut loopback, 4, 0x0100);
+        put(&mut loopback, 0x80, 2);
+        assert_eq!(p2p_get_caps_v2(&Peers, &mut loopback), status::OK);
+        assert_eq!(get(&loopback, 0x9c), 1);
+        assert_eq!(get(&loopback, 0x9c + 4), INVALID_ID);
     }
 
     #[test]
@@ -2066,8 +2133,8 @@ pub(crate) mod tests {
             status::OK
         );
         assert_eq!(get(&buf, 0x84), 0x1b);
-        assert_eq!(get(&buf, 0x9c + 4), 0);
-        assert_eq!(get(&buf, 0x9c + 8), 0);
+        assert_eq!(get(&buf, 0x9c + 4), INVALID_ID);
+        assert_eq!(get(&buf, 0x9c + 8), INVALID_ID);
     }
 
     #[test]

@@ -28,6 +28,7 @@
 //! Storage is fixed-size; a full table answers INSUFFICIENT_RESOURCES where the original
 //! would allocate.
 use crate::fifo::{self, RamfcParameters, RamfcServices};
+use crate::gpu::legacy_hal::fifo as legacy_fifo;
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
 use crate::rmapi::memory::{self, Backing, OsMemory, OsToken};
@@ -242,6 +243,9 @@ pub struct RamfcPolicy {
     pub engine_mode_84c: Option<u32>,
     /// GPU+0xcb0: subdevice instance, selects the RAMFC SUBDEVICE mask bit.
     pub subdevice: u8,
+    /// Maxwell/Pascal chips program the legacy RAMFC image (`gk104_chan_ramfc`);
+    /// GV100 and later keep the veid/method-buffer image even for legacy classes.
+    pub legacy_image: bool,
 }
 
 /// What the graphics side is asked for when a 0xc3c0 object is allocated.
@@ -298,6 +302,13 @@ pub trait Engine {
     /// (`kfifoEngineInfoXlate_GV100` `_nv040256rm`; `mmu/engine_discovery.rs`, built from
     /// the PTOP registers). `None` when the table has no such engine. Level 6.
     fn engine_runlist(&mut self, gpu: u32, engine: u32) -> Option<u32>;
+    /// Whether the runlist parses TSG header entries. Volta+ always does; the
+    /// Maxwell/Pascal HAL returns true only for the GR engine's runlist.
+    fn runlist_supports_tsg(&mut self, _gpu: u32, _runlist: u32) -> bool {
+        true
+    }
+    /// Live bring-up diagnostic: the client's engine binding and its runlist.
+    fn note_bind(&mut self, _engine: u32, _runlist: u32, _handle: u32) {}
 
     /// GPU-object inputs of the RAMFC image (`_nv027965rm`, `_nv027989rm`,
     /// `_nv028020rm`). No hardware access.
@@ -418,6 +429,18 @@ pub trait Engine {
     /// write and BAR2 TLB invalidate), 512 zero bytes, unmap; not BAR1, PRAMIN or a copy
     /// engine (REA notes Q3.2). Never skipped for framebuffer USERD on a GV100. Level 4.
     fn userd_clear(&mut self, gpu: u32, address: u64, bytes: u32) -> NvStatus;
+    /// Legacy USERD allocation. Default hands out one instance-block page.
+    fn userd_alloc(&mut self, gpu: u32, chid: u32) -> Result<u64, NvStatus> {
+        self.instance_alloc(gpu, chid).map(|instance| instance.address & !0x1ff)
+    }
+    /// USERD address written into RAMFC +0x08/+0x0c.
+    fn userd_ramfc_address(&mut self, _gpu: u32, userd: u64) -> u64 {
+        userd
+    }
+    /// Legacy USERD slot free bookkeeping.
+    fn userd_free(&mut self, _gpu: u32, _chid: u32) {}
+    /// Last channel of the GPU was closed.
+    fn all_channels_closed(&mut self, _gpu: u32) {}
 
     /// `kfifoChannelBind` slot OBJFIFO+0x360 (`_nv027684rm`): W `0x800000 + 8 * channel`
     /// = `word` (`fifo::ccsr_binding`: `0x80000000 | target << 28 | instance >> 12`).
@@ -429,7 +452,7 @@ pub trait Engine {
     /// read of OBJFIFO+0x390 `_nv027717rm` (R the same register). The disable count of the
     /// physical channel is kept by the caller: this is only called when it is zero.
     /// Level 6.
-    fn enable(&mut self, gpu: u32, channel: u32) -> NvStatus;
+    fn enable(&mut self, gpu: u32, channel: u32, runlist: u32) -> NvStatus;
 
     /// `_nv027688rm` -> KernelFifo+0x2c8 `_nv040204rm`: R `0x800004 + 8 * channel`,
     /// W the value `| 0x800`. Every call writes, also for a channel that is already
@@ -497,6 +520,20 @@ pub trait Engine {
     /// R/W 0x2a00, `_nv028258rm`) is serviced by the stall interrupt path afterwards.
     /// Level 6 (`fifo/context.rs`).
     fn runlist_submit(&mut self, gpu: u32, runlist: u32) -> NvStatus;
+    /// Live diagnostic: USERD GP_GET progress words packed 16 bits each.
+    fn userd_progress(&mut self, _gpu: u32) -> u64 {
+        0
+    }
+    /// Live bring-up diagnostic note.
+    fn bringup_note(&mut self, _code: u32, _value: u32) {}
+    /// Whether this GPU's MMU uses the GF100/GK104 legacy page-directory format.
+    fn legacy_mmu(&mut self, _gpu: u32) -> bool {
+        false
+    }
+    /// Live diagnostic on each polled MC_SERVICE_INTERRUPTS.
+    fn poll_progress(&mut self, _gpu: u32) {}
+    /// Live diagnostic: page directory and instance of a new channel.
+    fn note_directory(&mut self, _gpu: u32, _address: u64, _sysmem: bool, _instance: u64) {}
 
     /// TSG header fields `(TIMESLICE_TIMEOUT, TIMESLICE_SCALE)` for a timeslice in
     /// microseconds. Only the default (1,024 us = 0x80, 3) is established; the encoding of
@@ -1629,6 +1666,7 @@ impl Engine for NoEngine {
             flag_3f9: false,
             engine_mode_84c: None,
             subdevice: 0,
+            legacy_image: false,
         }
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
@@ -1668,7 +1706,7 @@ impl Engine for NoEngine {
     fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
         status::NOT_SUPPORTED
     }
-    fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+    fn enable(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
         status::NOT_SUPPORTED
     }
     fn disable(&mut self, _: u32, _: u32) -> NvStatus {
@@ -1819,6 +1857,8 @@ pub struct Group {
     pub timeslice_us: u64,
     pub interleave_level: u8,
     pub legacy: bool,
+    /// `KernelChannelGroup::bAllocatedByRm`: the group was created internally.
+    pub by_rm: bool,
     /// Bit v: VEID v is allocated (`pSubctxIdHeap`).
     pub subcontexts: u64,
     /// BAR2 addresses of the fault method buffers, by runqueue.
@@ -1926,6 +1966,9 @@ pub struct Channel {
     pub internal_userd: bool,
     /// This channel's slot was allocated from the bound Pascal BAR1 VRAM pool.
     pub pascal_bar1_userd: bool,
+    /// The legacy runtime allocated this channel's USERD slot in its own BAR1 page tree
+    /// (`setup_legacy_bar1_userd`), so `userd` is a BAR1 aperture offset, not VRAM offset.
+    pub legacy_bar1_userd: bool,
     pub userd_base: u64,
     pub userd: u64,
     pub userd_aperture: Aperture,
@@ -2576,6 +2619,7 @@ impl<A: RmAlloc> Table<A> {
             legacy_shares: [0; 2],
             in_use: false,
             schedule_pending: false,
+            by_rm: false,
         });
         status::OK
     }
@@ -2825,6 +2869,9 @@ impl<A: RmAlloc> Table<A> {
             if result != status::OK {
                 return result;
             }
+            if let Some(group) = self.group_mut(request.client, rm_group) {
+                group.by_rm = true;
+            }
             (rm_group, rm_group)
         };
         let cleanup_rm_group = |table: &mut Self, engine: &mut dyn Engine| {
@@ -3003,8 +3050,22 @@ impl<A: RmAlloc> Table<A> {
         let userd_memory = word(request.params, 0x20);
         let userd_offset = quad(request.params, 0x40);
         let mut pascal_bar1_userd = false;
+        let mut legacy_internal_userd = false;
+        let mut ramfc_userd_override = 0u64;
         let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) =
-            if userd_memory == 0 {
+            if userd_memory == 0 && engine.legacy_mmu(request.gpu) {
+                match engine.userd_alloc(request.gpu, id) {
+                    Ok(address) => {
+                        legacy_internal_userd = true;
+                        ramfc_userd_override = engine.userd_ramfc_address(request.gpu, address);
+                        (address, address, Aperture::Video, 0, 0, None)
+                    }
+                    Err(error) => {
+                        cleanup_rm_group(self, engine);
+                        return error;
+                    }
+                }
+            } else if userd_memory == 0 {
                 if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
                     let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
                     let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
@@ -3108,7 +3169,17 @@ impl<A: RmAlloc> Table<A> {
                 return cleared;
             }
         }
-        let Ok(userd_words) = fifo::userd_words(userd & !0x1ff, userd_aperture) else {
+        let ramfc_userd = if legacy_internal_userd {
+            ramfc_userd_override
+        } else {
+            userd
+        };
+        let userd_words_result = if engine.legacy_mmu(request.gpu) {
+            fifo::userd_words(ramfc_userd & !0x1ff, Aperture::Video)
+        } else {
+            fifo::userd_words(userd & !0x1ff, userd_aperture)
+        };
+        let Ok(userd_words) = userd_words_result else {
             cleanup_rm_group(self, engine);
             return status::INVALID_ADDRESS;
         };
@@ -3169,7 +3240,10 @@ impl<A: RmAlloc> Table<A> {
                 userd,
                 userd_aperture,
                 userd_sysmem,
+                ramfc_userd,
                 userd_words,
+                userd_memory,
+                legacy_internal_userd,
                 acquire_timeout: flags & CHANNEL_FLAG_ACQUIRE_TIMEOUT != 0,
                 privileged: request.admin,
             },
@@ -3203,6 +3277,7 @@ impl<A: RmAlloc> Table<A> {
             userd_memory,
             internal_userd: userd_memory == 0,
             pascal_bar1_userd,
+            legacy_bar1_userd: legacy_internal_userd,
             userd_base: base,
             userd,
             userd_aperture,
@@ -3260,15 +3335,17 @@ impl<A: RmAlloc> Table<A> {
         if channel.runlist == 0 && engine.gr_reset_in_flight(channel.gpu) {
             return status::BUSY_RETRY;
         }
-        let Ok(word) = fifo::ccsr_binding(channel.instance.address, channel.instance.aperture)
-        else {
-            return status::INVALID_STATE;
-        };
-        let result = engine.bind(channel.gpu, channel.id, word);
-        if result != status::OK {
-            return result;
+        if !channel.bound {
+            let Ok(word) = fifo::ccsr_binding(channel.instance.address, channel.instance.aperture)
+            else {
+                return status::INVALID_STATE;
+            };
+            let result = engine.bind(channel.gpu, channel.id, word);
+            if result != status::OK {
+                return result;
+            }
         }
-        let result = engine.enable(channel.gpu, channel.id);
+        let result = engine.enable(channel.gpu, channel.id, channel.runlist);
         if result != status::OK {
             return result;
         }
@@ -3299,6 +3376,7 @@ impl<A: RmAlloc> Table<A> {
             &physical.directory,
             physical.space.space.fault_capable && replay,
         );
+        let legacy_mmu = engine.legacy_mmu(gpu);
         let mut roots = DynVec::new();
         if !roots.try_push((physical.directory.address, physical.directory.sysmem)) {
             return Err(status::NO_MEMORY);
@@ -3351,10 +3429,27 @@ impl<A: RmAlloc> Table<A> {
                 space.fault_capable && replay,
             )))
         };
-        let mut result = image::directory_words(base, physical.space.space.limit, &mut |op| {
-            apply(engine, gpu, instance, op)
-        });
-        if result == status::OK {
+        let legacy_base = PdbWords::gf100(&physical.directory);
+        let join_base = if physical.space.space.externally_owned {
+            base
+        } else {
+            legacy_base
+        };
+        let mut result = if legacy_mmu {
+            image::directory_words_legacy(join_base, physical.space.space.limit, &mut |op| {
+                apply(engine, gpu, instance, op)
+            })
+        } else {
+            image::directory_words(base, physical.space.space.limit, &mut |op| {
+                apply(engine, gpu, instance, op)
+            })
+        };
+        if result == status::OK && legacy_mmu {
+            result = image::subcontext_words(
+                &mut |veid| Ok((veid < LEGACY_SUBCONTEXTS).then_some(join_base)),
+                &mut |op| apply(engine, gpu, instance, op),
+            );
+        } else if result == status::OK {
             result =
                 image::subcontext_words(&mut space_of, &mut |op| apply(engine, gpu, instance, op));
         }
@@ -3367,6 +3462,7 @@ impl<A: RmAlloc> Table<A> {
         let parameters = RamfcParameters {
             gpfifo_va: physical.gpfifo,
             gpfifo_entries: physical.entries,
+            userd_va: physical.ramfc_userd,
             channel_id: physical.id as u16,
             veid: physical.veid as u8,
             device_mask: 0,
@@ -3377,6 +3473,7 @@ impl<A: RmAlloc> Table<A> {
             flag_3f9: policy.flag_3f9 || physical.privileged,
             engine_mode_84c: policy.engine_mode_84c,
             method_buffer: Some(group.method_buffers[usize::from(physical.runqueue)]),
+            legacy: policy.legacy_image,
         };
         let result = engine.instance_begin(gpu, instance, Phase::Ramfc);
         if result != status::OK {
@@ -3392,7 +3489,12 @@ impl<A: RmAlloc> Table<A> {
         }
         // `_nv040419rm`: never skipped for USERD in video memory; integrated sysmem USERD has no
         // BAR2 window so zero its slot via the kernel mapping before scheduling.
-        if physical.userd_aperture == Aperture::Video {
+        if physical.userd_memory != 0 && physical.userd_aperture == Aperture::Video {
+            let result = engine.userd_clear(gpu, physical.userd, fifo::USERD_BYTES as u32);
+            if result != status::OK {
+                return Err(result);
+            }
+        } else if !physical.legacy_internal_userd && physical.userd_aperture == Aperture::Video {
             let result = engine.userd_clear(gpu, physical.userd, fifo::USERD_BYTES as u32);
             if result != status::OK {
                 return Err(result);
@@ -3956,6 +4058,7 @@ impl<A: RmAlloc> Table<A> {
         max_entries: usize,
     ) -> (NvStatus, RunlistInterleaveMode, bool) {
         let max_entries = max_entries.min(engine.runlist_max_entries(gpu));
+        let legacy_rl = engine.ramfc_policy(gpu).legacy_image;
         let result = engine.runlist_begin(gpu, runlist);
         if result != status::OK {
             return (result, RunlistInterleaveMode::Uniform, false);
@@ -3986,13 +4089,22 @@ impl<A: RmAlloc> Table<A> {
                 }
                 ch_count += 1;
                 if scratch_ok {
-                    let Some(entry) = image::runlist_entry_with_aperture(
+                    let entry = if legacy_rl {
+                        let [w0, w1] = legacy_fifo::encode_runlist_channel_v1(
+                            ch.id,
+                            u32::from(ch.runqueue),
+                            ch.instance.address,
+                        );
+                        [w0, w1, 0, 0]
+                    } else if let Some(entry) = image::runlist_entry_with_aperture(
                         ch.userd,
                         ch.userd_aperture,
                         ch.instance,
                         ch.id,
                         ch.runqueue,
-                    ) else {
+                    ) {
+                        entry
+                    } else {
                         return (status::INVALID_STATE, RunlistInterleaveMode::Uniform, false);
                     };
                     if !channels_scratch.try_push(RunlistChannelScratch {
@@ -4011,8 +4123,18 @@ impl<A: RmAlloc> Table<A> {
                     &mut channels_scratch.as_mut_slice()[ch_start..ch_start + ch_count],
                 );
                 let (timeout, scale) = Self::encode_timeslice(group.timeslice_us);
+                let tsg_supported = !legacy_rl || engine.runlist_supports_tsg(gpu, runlist);
+                if !tsg_supported && !group.by_rm {
+                    return (status::INVALID_STATE, RunlistInterleaveMode::Uniform, false);
+                }
+                let header = if legacy_rl {
+                    let [w0, w1] = legacy_fifo::encode_runlist_tsg_v1(group.id, ch_count as u32);
+                    [w0, w1, group.id & 0xfff, 0]
+                } else {
+                    image::runlist_header(timeout, scale, ch_count as u32, group.id)
+                };
                 if !groups_scratch.try_push(RunlistGroupScratch {
-                    header: image::runlist_header(timeout, scale, ch_count as u32, group.id),
+                    header,
                     id: group.id,
                     interleave_level: group.interleave_level,
                     ch_start: ch_start as u32,
@@ -4241,7 +4363,7 @@ impl<A: RmAlloc> Table<A> {
         if enable && skip_submit && skip_enable {
             return status::INVALID_ARGUMENT;
         }
-        if self.member_count(client, handle) == 0 || (group.in_use && !group.schedule_pending) {
+        if self.member_count(client, handle) == 0 {
             return status::OK;
         }
         if !enable || skip_submit {
@@ -4288,7 +4410,7 @@ impl<A: RmAlloc> Table<A> {
             }
             let need_bind = !(group_was_pending && channel.bound && channel.on_runlist);
             let need_enable = !skip_enable && !(group_was_pending && channel.enable_staged);
-            if need_bind {
+            if need_bind && !channel.bound {
                 let Ok(word) =
                     fifo::ccsr_binding(channel.instance.address, channel.instance.aperture)
                 else {
@@ -4309,8 +4431,8 @@ impl<A: RmAlloc> Table<A> {
                     set_bit(&mut did_dec_disable, touched);
                 }
                 channel.disables = channel.disables.saturating_sub(1);
-                if channel.disables == 0 {
-                    let result = engine.enable(channel.gpu, channel.id);
+                if channel.disables == 0 && !channel.enabled {
+                    let result = engine.enable(channel.gpu, channel.id, channel.runlist);
                     if result != status::OK {
                         touched += 1;
                         bind_err = Some(result);
@@ -4614,7 +4736,7 @@ impl<A: RmAlloc> Table<A> {
         let result = engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout));
         for member in self.members(client, handle).take(count) {
             if member.enabled {
-                let _ = engine.enable(group.gpu, member.id);
+                let _ = engine.enable(group.gpu, member.id, u32::from(member.runlist));
             }
         }
         result
@@ -4652,8 +4774,10 @@ impl<A: RmAlloc> Table<A> {
             return status::OBJECT_NOT_FOUND;
         };
         let Some(runlist) = engine.engine_runlist(gpu, engine_type) else {
+            engine.note_bind(engine_type, u32::MAX, handle);
             return status::INVALID_ARGUMENT;
         };
+        engine.note_bind(engine_type, runlist, handle);
         self.set_runlist(client, handle, runlist)
     }
 
@@ -5591,7 +5715,7 @@ impl<A: RmAlloc> Table<A> {
             self.for_each_member_in_order(client, group_handle, count, |member| {
                 engine.channel_status(gpu, member.id);
                 if member.enabled && member.id != id {
-                    let _ = engine.enable(gpu, member.id);
+                    let _ = engine.enable(gpu, member.id, u32::from(member.runlist));
                 }
             });
             if let Some(group_id) = group_id {
@@ -5716,6 +5840,9 @@ impl<A: RmAlloc> Table<A> {
         } else {
             engine.instance_free(channel.gpu, channel.id, channel.instance);
         }
+        if channel.userd_memory == 0 {
+            engine.userd_free(channel.gpu, channel.id);
+        }
         engine.channel_retired(channel.gpu);
     }
 
@@ -5790,6 +5917,14 @@ impl<A: RmAlloc> Table<A> {
             if let Some(group) = self.group_mut(client, group_handle) {
                 group.runlist_assigned = false;
             }
+        }
+        if !self
+            .channels
+            .iter()
+            .flatten()
+            .any(|other| other.gpu == channel.gpu && !other.retire_pending)
+        {
+            engine.all_channels_closed(channel.gpu);
         }
     }
 
@@ -5977,7 +6112,10 @@ struct Physical<'a> {
     userd: u64,
     userd_aperture: Aperture,
     userd_sysmem: Option<SysmemUserd>,
+    ramfc_userd: u64,
     userd_words: [u32; 2],
+    userd_memory: u32,
+    legacy_internal_userd: bool,
     acquire_timeout: bool,
     privileged: bool,
 }
@@ -6040,6 +6178,7 @@ mod unit_tests {
                 flag_3f9: false,
                 engine_mode_84c: None,
                 subdevice: 0,
+                legacy_image: false,
             }
         }
         fn timestamp(&mut self, _: u32) -> [u32; 2] {
@@ -6082,7 +6221,7 @@ mod unit_tests {
         fn bind(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
             status::OK
         }
-        fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+        fn enable(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
             status::OK
         }
         fn disable(&mut self, _: u32, _: u32) -> NvStatus {
@@ -6210,6 +6349,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: false,
                 schedule_pending: false,
+                by_rm: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -6239,6 +6379,7 @@ mod unit_tests {
                 userd_pages: 0,
                 internal_userd: false,
                 pascal_bar1_userd: false,
+                legacy_bar1_userd: false,
                 gpfifo: 0,
                 entries: 16,
                 roots: None,
@@ -6362,6 +6503,7 @@ mod unit_tests {
                 flag_3f9: false,
                 engine_mode_84c: None,
                 subdevice: 0,
+                legacy_image: false,
             }
         }
         fn timestamp(&mut self, _: u32) -> [u32; 2] {
@@ -6405,7 +6547,7 @@ mod unit_tests {
             self.binds += 1;
             status::OK
         }
-        fn enable(&mut self, _: u32, _: u32) -> NvStatus {
+        fn enable(&mut self, _: u32, _: u32, _: u32) -> NvStatus {
             self.enables += 1;
             status::OK
         }
@@ -6516,6 +6658,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: false,
             schedule_pending: false,
+            by_rm: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -6541,6 +6684,7 @@ mod unit_tests {
             userd_memory: 0,
             internal_userd: false,
             pascal_bar1_userd: false,
+                legacy_bar1_userd: false,
             userd_base: 0,
             userd: 0,
             userd_aperture: Aperture::Video,
@@ -6764,6 +6908,7 @@ mod unit_tests {
             userd_memory: 0,
             internal_userd: false,
             pascal_bar1_userd: false,
+                legacy_bar1_userd: false,
             userd_base: 0,
             userd: 0,
             userd_aperture: Aperture::Video,
@@ -6880,8 +7025,8 @@ mod unit_tests {
             fn bind(&mut self, g: u32, c: u32, w: u32) -> NvStatus {
                 self.inner.bind(g, c, w)
             }
-            fn enable(&mut self, g: u32, c: u32) -> NvStatus {
-                self.inner.enable(g, c)
+            fn enable(&mut self, g: u32, c: u32, _rl: u32) -> NvStatus {
+                self.inner.enable(g, c, _rl)
             }
             fn disable(&mut self, g: u32, c: u32) -> NvStatus {
                 self.inner.disable(g, c)
@@ -6970,6 +7115,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: true,
                 schedule_pending: false,
+                by_rm: false,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -6995,6 +7141,7 @@ mod unit_tests {
                 userd_memory: 0,
                 internal_userd: false,
                 pascal_bar1_userd: false,
+                legacy_bar1_userd: false,
                 userd_base: 0,
                 userd: 0,
                 userd_aperture: Aperture::Video,
@@ -7114,8 +7261,8 @@ mod unit_tests {
             fn bind(&mut self, g: u32, c: u32, w: u32) -> NvStatus {
                 self.inner.bind(g, c, w)
             }
-            fn enable(&mut self, g: u32, c: u32) -> NvStatus {
-                self.inner.enable(g, c)
+            fn enable(&mut self, g: u32, c: u32, _rl: u32) -> NvStatus {
+                self.inner.enable(g, c, _rl)
             }
             fn disable(&mut self, g: u32, c: u32) -> NvStatus {
                 self.inner.disable(g, c)
@@ -7216,6 +7363,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: true,
             schedule_pending: false,
+            by_rm: false,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -7241,6 +7389,7 @@ mod unit_tests {
             userd_memory: 0,
             internal_userd: false,
             pascal_bar1_userd: false,
+                legacy_bar1_userd: false,
             userd_base: 0,
             userd: 0,
             userd_aperture: Aperture::Video,
@@ -7320,6 +7469,7 @@ mod unit_tests {
             userd_memory: 0,
             internal_userd: false,
             pascal_bar1_userd: false,
+                legacy_bar1_userd: false,
             userd_base: 0,
             userd: 0,
             userd_aperture: Aperture::Video,
@@ -7490,8 +7640,8 @@ mod unit_tests {
             fn bind(&mut self, g: u32, c: u32, w: u32) -> NvStatus {
                 self.inner.bind(g, c, w)
             }
-            fn enable(&mut self, g: u32, c: u32) -> NvStatus {
-                self.inner.enable(g, c)
+            fn enable(&mut self, g: u32, c: u32, _rl: u32) -> NvStatus {
+                self.inner.enable(g, c, _rl)
             }
             fn disable(&mut self, g: u32, c: u32) -> NvStatus {
                 self.inner.disable(g, c)
@@ -7589,6 +7739,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: true,
             schedule_pending: false,
+            by_rm: false,
         });
 
         // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).
@@ -7657,6 +7808,7 @@ mod unit_tests {
             userd_memory: 0,
             internal_userd: false,
             pascal_bar1_userd: false,
+                legacy_bar1_userd: false,
             userd_base: 0,
             userd: 0x8100_0000,
             userd_aperture: Aperture::SystemCoherent,
@@ -7701,6 +7853,7 @@ mod unit_tests {
             userd_memory: 0,
             internal_userd: false,
             pascal_bar1_userd: false,
+                legacy_bar1_userd: false,
             userd_base: 0x88_0000,
             userd: 0x88_0000,
             userd_aperture: Aperture::Video,
@@ -7790,6 +7943,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: true,
                 schedule_pending: false,
+                by_rm: false,
             });
             for (handle, id) in [(0xc56f_0001u32, 7u32), (0xc56f_0002, 8)] {
                 let slot = table.channels.alloc_slot().unwrap();
@@ -7816,6 +7970,7 @@ mod unit_tests {
                     userd_memory: 0,
                     internal_userd: false,
                     pascal_bar1_userd: false,
+                legacy_bar1_userd: false,
                     userd_base: 0,
                     userd: 0,
                     userd_aperture: Aperture::Video,

@@ -2354,6 +2354,19 @@ pub trait OsMemory {
         Err(status::NOT_SUPPORTED)
     }
     fn unmap_pascal_userd(&mut self, _cookie: u64) {}
+    /// Hardware: legacy pre-GSP GP104 channel USERD mapping. The legacy BAR1 page tree
+    /// maps the USERD pool at the top of the aperture, so `offset` is already a BAR1
+    /// aperture offset; the mapping is uncached and the response is the BAR1 address.
+    /// Default NOT_SUPPORTED.
+    fn map_legacy_userd(
+        &mut self,
+        _gpu: u32,
+        _offset: u64,
+        _length: u64,
+        _descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
     fn unmap_video(&mut self, gpu: u32, address: u64);
     /// Dynamic-BAR1-aware variant of [`Self::unmap_video`] receiving the immutable `bar1_cookie`
     /// so `NV_ESC_RM_UPDATE_DEVICE_MAPPING_INFO` (`0x5e`) rewriting `address` never loses teardown state.

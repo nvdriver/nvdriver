@@ -3336,6 +3336,18 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x130, 0)
     }
+    /// GP104 (`0x134`, Pascal): the legacy runtime builds its own BAR1 USERD page tree
+    /// and addresses USERD slots as BAR1 aperture offsets (`setup_legacy_bar1_userd`).
+    pub fn is_gp104(&self) -> bool {
+        let [architecture, implementation, _] = self.arch();
+        (architecture, implementation) == (0x130, 4)
+    }
+    /// A pre-GSP chip the legacy attach drives (Maxwell `GM107`–`GM206`, Pascal
+    /// `GP100`–`GP108`): the `legacy_hal` profile set covers its boot decode.
+    /// Volta and the GSP-RM chips (Turing and up) do not match these profiles.
+    pub fn is_legacy_pre_gsp(&self) -> bool {
+        crate::gpu::legacy_hal::chip::profile_for_pmc_boot(self.boot0, 0).is_some()
+    }
     /// The InfoROM read from the flash file system, on a Tesla P100 PCIe 16 GB (GP100,
     /// 10de:15f8) only; `None` on every other chip and board, or when it was not found.
     pub fn gp100_pcie_16gb_inforom(
@@ -12840,7 +12852,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_ARCH_INFO => arch_info(gpu, params),
             // 0x20801702 `_nv058224rm` [D]: NV2080_CTRL_CMD_MC_SERVICE_INTERRUPTS (4 bytes).
-            CMD_MC_SERVICE_INTERRUPTS => status::OK,
+            // The legacy GP104 runtime needs the Gen 430/448 progress and event-poll
+            // hooks; every other chip keeps origin's no-op control body.
+            CMD_MC_SERVICE_INTERRUPTS => {
+                if gpu.is_gp104() {
+                    let _ = self.engine.userd_progress(entry.gpu_id);
+                    let _ = self.engine.poll_progress(entry.gpu_id);
+                }
+                status::OK
+            }
             // 0x20801703 `_nv058221rm` [D]: NV2080_CTRL_CMD_MC_GET_MANUFACTURER (4 bytes, GPU+0xcf0).
             CMD_MC_GET_MANUFACTURER => {
                 put(params, 0, 0x10de);

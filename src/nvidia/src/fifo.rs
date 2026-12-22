@@ -23,6 +23,10 @@ pub enum Error {
 pub struct RamfcParameters {
     pub gpfifo_va: u64,
     pub gpfifo_entries: u32,
+    /// Framebuffer address of the channel's USERD control block: the PBDMA
+    /// reads `GP_PUT` (+0x8c) and writes `GP_GET` (+0x88) through the pointer
+    /// in RAMFC words 0x08/0x0c.
+    pub userd_va: u64,
     pub channel_id: u16,
     pub veid: u8,
     pub device_mask: u32,
@@ -36,6 +40,9 @@ pub struct RamfcParameters {
     /// descriptor table. A CPU pointer or arbitrary physical/DMA address is not
     /// an interchangeable value. None preserves existing220/224 words.
     pub method_buffer: Option<u64>,
+    /// Maxwell/Pascal RAMFC image (`gk104_chan_ramfc_write`): fixed words at 0x9c,
+    /// 0xac, 0xb8, 0xfc and no Volta-only veid/method-buffer fields.
+    pub legacy: bool,
 }
 /// Narrow required software-timeslice registration, engine metadata lookup and
 /// actual system-memory publication flush used by028300. No whole constructor
@@ -114,39 +121,73 @@ pub fn initialize_ramfc(
     };
     put(memory, 0x94, 0x30000000 | (mask & 0xfff));
     put(memory, 0x30, acquire_word(p));
+    if p.legacy {
+        put(memory, 0x9c, 0x100);
+        if let Some(pointer) = p.method_buffer {
+            put(memory, 0x220, pointer as u32);
+            put(memory, 0x224, (pointer >> 32) as u32);
+            put(memory, 0xac, 0x0003_001f);
+        } else {
+            put(memory, 0xac, 0x0002_001f);
+        }
+        put(memory, 0xb8, 0xf800_0000);
+        put(memory, 0xfc, 0x1000_0010);
+        put(memory, 0xe8, u32::from(p.channel_id));
+        put(memory, 0xe4, if p.privileged { 0x20 } else { 0 });
+        put(memory, 0xf8, 0x1000_3080);
+        put(memory, 0x08, p.userd_va as u32);
+        put(memory, 0x0c, (p.userd_va >> 32) as u32);
+        put(
+            memory,
+            0x4c,
+            (p.gpfifo_va >> 32) as u32 | (p.gpfifo_entries.trailing_zeros() << 16),
+        );
+    } else {
+        let timeslice_status = service(services.register_timeslice())?;
+        put(memory, 0xf8, 0x1000_3080);
+        put(memory, 0xe8, u32::from(p.channel_id));
+        put(memory, 0xe4, if p.privileged { 0x20 } else { 0 });
+        put(memory, 0xfc, u32::from(p.veid) << 8);
+        put(
+            memory,
+            0x218,
+            (get(memory, 0x218) & !0x3f) | u32::from(p.veid),
+        );
+        put(memory, 0xf4, if p.flag_3f9 { 0x100 } else { 0 });
+        if let Some(pointer) = p.method_buffer {
+            put(memory, 0x220, pointer as u32);
+            put(memory, 0x224, (pointer >> 32) as u32);
+        }
+        put(
+            memory,
+            0xf4,
+            get(memory, 0xf4)
+                | 0x1000
+                | if p.engine_mode_84c == Some(2) {
+                    0x20
+                } else {
+                    0
+                },
+        );
+        let status = service(services.resolve_copy_engine_runlist())?;
+        if status != NvStatus::OK {
+            return Err(Error::Executed(status));
+        }
+        put(memory, 0xac, get(memory, 0xac) | 0x20000);
+        let flush_status = service(services.flush_system_memory(memory))?;
+        return Ok(RamfcCompletion {
+            timeslice_status,
+            flush_status,
+        });
+    }
     let timeslice_status = service(services.register_timeslice())?;
-    //028021 logs/ignores an executed registration error, then still writes f8.
-    put(memory, 0xf8, 0x10003080);
+    put(memory, 0xf8, 0x1000_3080);
     put(memory, 0xe8, u32::from(p.channel_id));
     put(memory, 0xe4, if p.privileged { 0x20 } else { 0 });
-    put(memory, 0xfc, u32::from(p.veid) << 8);
-    put(
-        memory,
-        0x218,
-        (get(memory, 0x218) & !0x3f) | u32::from(p.veid),
-    );
-    put(memory, 0xf4, if p.flag_3f9 { 0x100 } else { 0 });
-    if let Some(pointer) = p.method_buffer {
-        put(memory, 0x220, pointer as u32);
-        put(memory, 0x224, (pointer >> 32) as u32);
-    }
-    put(
-        memory,
-        0xf4,
-        get(memory, 0xf4)
-            | 0x1000
-            | if p.engine_mode_84c == Some(2) {
-                0x20
-            } else {
-                0
-            },
-    );
     let status = service(services.resolve_copy_engine_runlist())?;
     if status != NvStatus::OK {
         return Err(Error::Executed(status));
     }
-    //Original028292 creation=true skips preempt/FBflush before setting CE valid.
-    put(memory, 0xac, get(memory, 0xac) | 0x20000);
     let flush_status = service(services.flush_system_memory(memory))?;
     Ok(RamfcCompletion {
         timeslice_status,
@@ -319,6 +360,8 @@ mod tests {
             let p = RamfcParameters {
                 gpfifo_va: 0x1234500000 + u64::from(variant) * 0x10000,
                 gpfifo_entries: 1 << (1 + variant % 20),
+                userd_va: 0,
+                legacy: false,
                 channel_id: ((variant * 127) & 0xfff) as u16,
                 veid: (variant * 2) as u8,
                 device_mask: if variant % 2 == 1 { 0 } else { variant },

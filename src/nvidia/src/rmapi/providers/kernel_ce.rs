@@ -139,13 +139,28 @@ impl CeMapping {
         if values.iter().any(|value| value >> 20 == 0xbad) {
             return None;
         }
+        Some(Self::from_raw(values))
+    }
+
+    /// The same words with no fault test. Used for legacy GP10x chips whose
+    /// GV100-shaped PCE registers fault (`0xbadf5040` has low nibble 0, so LCE 0
+    /// is referenced and only COPY0 stays unstubbed, matching reference's class
+    pub fn from_raw(values: &[u32; PCE_COUNT + GRCE_COUNT]) -> Self {
         let mut mapping = Self {
             pce2lce: [0; PCE_COUNT],
             grce: [0; GRCE_COUNT],
         };
-        mapping.pce2lce.copy_from_slice(&values[..PCE_COUNT]);
-        mapping.grce.copy_from_slice(&values[PCE_COUNT..]);
-        Some(mapping)
+        let mut i = 0;
+        while i < PCE_COUNT {
+            mapping.pce2lce[i] = values[i];
+            i += 1;
+        }
+        let mut i = 0;
+        while i < GRCE_COUNT {
+            mapping.grce[i] = values[PCE_COUNT + i];
+            i += 1;
+        }
+        mapping
     }
 
     /// Constructs a synthetic `CeMapping` exposing exactly the LCE bits in `present_mask`
@@ -494,7 +509,7 @@ mod tests {
 
     #[test]
     fn traced_board_stubs_only_the_last_engine() {
-        // First reads of the physical transcript of 0000:b3:00.0.
+        // First reads of a physical observation.
         let mapping = CeMapping {
             pce2lce: [2, 3, 4, 4, 5, 5, 6, 7, 0xf],
             grce: [0x4000_0004, 0x4000_0005],
@@ -518,6 +533,34 @@ mod tests {
         assert!(CeMapping::from_registers(&values).is_some());
         values[3] = 0xbad0_0200;
         assert!(CeMapping::from_registers(&values).is_none());
+    }
+
+    #[test]
+    fn gp104_fault_words_leave_only_copy0() {
+        // GP104: the nine PCE2LCE words and GRCE_CONFIG(1) answer the bus-fault
+        // pattern; GRCE_CONFIG(0) reads 9. The reference class pass uses the raw
+        // words, leaving LCE 0 as the only unstubbed copy engine (Gen 675).
+        let mut values = [0xbadf_5040u32; PCE_COUNT + GRCE_COUNT];
+        values[PCE_COUNT] = 9;
+        let mapping = CeMapping::from_raw(&values);
+        assert_eq!(mapping.stubbed(), 0x1fe);
+        let loaded = stage(DisplayFuse { jtag: 0xa, fuse: 0 }, &mapping);
+        let mut block = [0u8; ENGINES_BYTES];
+        assert_eq!(engines(loaded, &mut block), status::OK);
+        let count = u32::from_le_bytes(block[..4].try_into().unwrap()) as usize;
+        let mut copy0 = 0;
+        let mut other_copy = false;
+        for index in 0..count {
+            let word =
+                u32::from_le_bytes(block[4 + 4 * index..8 + 4 * index].try_into().unwrap());
+            if word == 0x9 {
+                copy0 += 1;
+            } else if (0xa..=0x12).contains(&word) {
+                other_copy = true;
+            }
+        }
+        assert_eq!(copy0, 1);
+        assert!(!other_copy);
     }
 
     #[test]

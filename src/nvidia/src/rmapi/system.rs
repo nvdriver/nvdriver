@@ -53,6 +53,10 @@ pub struct GpuTable {
     /// themselves never move: copying them is lowered to memcpy calls, which the kernel
     /// build of this crate cannot link.
     order: [u8; MAX_GPUS],
+    /// Per-GPU PCIe P2P peer IDs (`KernelBus.p2pPcie`): slot i holds the remote GPU
+    /// id using peer id i, or 0 when the slot is free. Kept in sync with the engine
+    /// mailbox slots so `0x12b` reports the peer IDs hardware/UVM use.
+    p2p_peers: [[u32; 8]; MAX_GPUS],
     /// Short GPU name populated from GSP-RM static config (stored outside `Gpu` to keep `GpuFacts` compact).
     short_names: [[u8; 64]; MAX_GPUS],
     /// Per-GPU dirty bit set when a RUSD poll-mask update fails so a later request retries
@@ -87,6 +91,7 @@ impl GpuTable {
         Self {
             gpus: [None; MAX_GPUS],
             order: [NO_SLOT; MAX_GPUS],
+            p2p_peers: [[0; 8]; MAX_GPUS],
             short_names: [[0; 64]; MAX_GPUS],
             rusd_poll_dirty: [false; MAX_GPUS],
             translating_iommu: [false; MAX_GPUS],
@@ -109,6 +114,7 @@ impl GpuTable {
         let position = self.len();
         self.gpus[slot] = Some(gpu);
         self.order[position] = slot as u8;
+        self.p2p_peers[slot] = [0; 8];
         let mut i = 0usize;
         while i < 64 {
             self.short_names[slot][i] = core::hint::black_box(0);
@@ -140,6 +146,7 @@ impl GpuTable {
             .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
             .ok_or(ENOENT)?;
         self.gpus[slot] = None;
+        self.p2p_peers[slot] = [0; 8];
         let mut i = 0usize;
         while i < 64 {
             self.short_names[slot][i] = core::hint::black_box(0);
@@ -248,6 +255,50 @@ impl GpuTable {
             .iter()
             .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
             .is_some_and(|slot| self.translating_iommu[slot])
+    }
+    /// Lowest PCIe P2P peer id assigned on `local_gpu` for `remote_gpu` (reference
+    /// `kbusGetPeerId_GM107`: `LOWESTBITIDX_32(peerNumberMask[gpuInst])`).
+    pub fn p2p_peer_id(&self, local_gpu: u32, remote_gpu: u32) -> Option<u8> {
+        let slot = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == local_gpu))?;
+        self.p2p_peers[slot]
+            .iter()
+            .position(|&remote| remote != 0 && remote == remote_gpu)
+            .map(|peer| peer as u8)
+    }
+    /// Records that `local_gpu` uses peer id `peer_id` for `remote_gpu`.
+    pub fn set_p2p_peer_id(&mut self, local_gpu: u32, remote_gpu: u32, peer_id: u8) {
+        if peer_id >= 8 {
+            return;
+        }
+        if let Some(slot) = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == local_gpu))
+        {
+            self.p2p_peers[slot][usize::from(peer_id)] = remote_gpu;
+        }
+    }
+    /// Clears `local_gpu`'s peer id `peer_id` if it maps to `remote_gpu`.
+    pub fn clear_p2p_peer_id(&mut self, local_gpu: u32, remote_gpu: u32, peer_id: u8) {
+        if peer_id >= 8 {
+            return;
+        }
+        if let Some(slot) = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == local_gpu))
+        {
+            if self.p2p_peers[slot][usize::from(peer_id)] == remote_gpu {
+                self.p2p_peers[slot][usize::from(peer_id)] = 0;
+            }
+        }
+    }
+    /// Removes the GPU's peer table (device removal / reset).
+    pub fn clear_all_p2p_peers(&mut self) {
+        self.p2p_peers = [[0; 8]; MAX_GPUS];
     }
     /// Returns `true` when raw physical BAR0/BAR1 PCIe P2P is permitted between `gpu_a` and
     /// `gpu_b` (`force_p2p` enabled and neither GPU sits behind a translating IOMMU).
@@ -687,6 +738,9 @@ impl SystemView for GpuTable {
     fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
         self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
     }
+    fn p2p_peer_id(&self, local_gpu: u32, remote_gpu: u32) -> Option<u8> {
+        GpuTable::p2p_peer_id(self, local_gpu, remote_gpu)
+    }
     fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
         let Some(gpu) = self
             .gpus
@@ -911,6 +965,37 @@ mod tests {
         assert_eq!(bytes[0], 1);
         assert_eq!(bytes[8], 0xb3);
         assert_eq!(bytes[72 + 8], 0x3d);
+    }
+    #[test]
+    fn p2p_peer_ids_track_slots_and_return_lowest() {
+        let mut table = GpuTable::new();
+        for (index, bus) in [0x01u8, 0x03, 0x06].into_iter().enumerate() {
+            table
+                .add(Gpu {
+                    card: card(bus, index as u32),
+                    extra: 0,
+                    excluded: false,
+                    attached: None,
+                    facts: None,
+                    opens: 0,
+                })
+                .unwrap();
+        }
+        assert_eq!(table.p2p_peer_id(0x0100, 0x0300), None);
+        table.set_p2p_peer_id(0x0100, 0x0300, 4);
+        table.set_p2p_peer_id(0x0100, 0x0600, 2);
+        table.set_p2p_peer_id(0x0100, 0x0300, 1);
+        assert_eq!(table.p2p_peer_id(0x0100, 0x0300), Some(1));
+        assert_eq!(table.p2p_peer_id(0x0100, 0x0600), Some(2));
+        assert_eq!(table.p2p_peer_id(0x0300, 0x0100), None);
+        table.clear_p2p_peer_id(0x0100, 0x0300, 1);
+        assert_eq!(table.p2p_peer_id(0x0100, 0x0300), Some(4));
+        table.clear_p2p_peer_id(0x0100, 0x0300, 4);
+        assert_eq!(table.p2p_peer_id(0x0100, 0x0300), None);
+        table.set_p2p_peer_id(0x0100, 0x0100, 7);
+        assert_eq!(table.p2p_peer_id(0x0100, 0x0100), Some(7));
+        table.clear_all_p2p_peers();
+        assert_eq!(table.p2p_peer_id(0x0100, 0x0600), None);
     }
     #[test]
     fn memory_block_size_is_latched() {

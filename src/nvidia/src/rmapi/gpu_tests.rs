@@ -2358,7 +2358,7 @@ fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
 
 #[test]
 fn hardware_fuse_sha1_uuid_matches_gv100_b3_silicon() {
-    // Exact fuses recorded from physical Tesla V100 0000:b3:00.0 (target/trace/b3-bar0.txt)
+    // Exact fuses recorded from a physical Tesla V100
     // and verified against stock nvidia.ko cuDeviceGetUuid inside VFIO VM.
     let uuid = compute_gpu_uuid_from_fuses(
         0x1,         // 0x2125c OPT_VENDOR_CODE
@@ -2979,6 +2979,10 @@ fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
     assert_eq!(copy_engines, [9, 10, 11]);
 
     let default = CeMapping::default_for_arch([0x130, 0, 0xa1]).unwrap();
+    // GP104: unreadable 0x104040.. words are used as data by the reference class
+    // pass, leaving COPY0 only (Gen 675; exposing COPY0..3 regressed CUDA
+    // context creation).
+    let gp104_raw = CeMapping::from_raw(&[BAD; kernel_ce::PCE_COUNT + kernel_ce::GRCE_COUNT]);
     let cases = [
         (
             GP100,
@@ -2999,7 +3003,7 @@ fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
         ),
         (GP100, P100_PCIE, [BAD; 6], BAD, 3, default),
         (GP100, 0x15f9_10de, [BAD; 6], BAD, BAD, default),
-        (0x1340_00a1, 0x1b87_10de, [BAD; 6], BAD, BAD, default),
+        (0x1340_00a1, 0x1b87_10de, [BAD; 6], BAD, BAD, gp104_raw),
     ];
     for (boot, pci, pce, grce, link, expected) in cases {
         let node = attach(boot, pci, pce, grce, link);
@@ -6456,6 +6460,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
                 flag_3f9: false,
                 engine_mode_84c: None,
                 subdevice: 0,
+                legacy_image: false,
             }
         }
         fn timestamp(&mut self, _: u32) -> [u32; 2] {
@@ -6538,7 +6543,7 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         fn bind(&mut self, _: u32, _: u32, _: u32) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
-        fn enable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+        fn enable(&mut self, _: u32, _: u32, _: u32) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
         fn disable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
@@ -15541,6 +15546,7 @@ mod pr10_tests {
                 flag_3f9: false,
                 engine_mode_84c: None,
                 subdevice: 0,
+                legacy_image: false,
             }
         }
         fn timestamp(&mut self, _: u32) -> [u32; 2] {
@@ -15635,7 +15641,7 @@ mod pr10_tests {
         fn bind(&mut self, _: u32, _: u32, _: u32) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
-        fn enable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+        fn enable(&mut self, _: u32, _: u32, _: u32) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
         fn disable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
@@ -16092,6 +16098,82 @@ mod pr10_tests {
         assert_eq!(word(&fb2, 24), 3 * 1024 * 1024);
         assert_eq!(word(&fb2, 32), 0x3f);
         assert_eq!(word(&fb2, 40), 24);
+    }
+
+    #[test]
+    fn legacy_pre_gsp_rm_managed_vaspace_dma_map_falls_back_to_default_pdb() {
+        // Gen 696 GP104: libcuda allocates a second RM-managed `0x90f1`
+        // VASpace (base 0x5000000) and maps DMA into a `0x50a0` range that
+        // names it, without any UVM-committed page directory. Origin's
+        // fail-closed explicit-space check returns OBJECT_NOT_FOUND; the
+        // legacy pre-GSP path must keep Gen 700's default-PDB mapping.
+        let mut node = Box::new(Node::new());
+        let gpu_id = 0x1041u32;
+        let mut gpu = ga106(0, gpu_id);
+        let mut facts = GpuFacts::new(0x1340_00a1, 0x1b82_10de, 0x10de_1458, 0xa1);
+        let base = gpu.facts.as_ref().unwrap();
+        facts.bars = base.bars;
+        facts.video = base.video;
+        facts.vram_total_bytes = base.vram_total_bytes;
+        gpu.facts = Some(facts);
+        assert!(gpu.facts.as_ref().unwrap().is_legacy_pre_gsp());
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(10, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let mut vas_p = [0u8; 56];
+        vas_p[40..48].copy_from_slice(&0x500_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x9001, 0x90f1, &mut vas_p),
+            0
+        );
+        let mut virt = [0u8; memory::PARAMS];
+        virt[0..4].copy_from_slice(&1u32.to_le_bytes());
+        virt[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED).to_le_bytes());
+        virt[64..72].copy_from_slice(&0x20_0000u64.to_le_bytes());
+        virt[80..88].copy_from_slice(&0x500_0000u64.to_le_bytes());
+        virt[108..112].copy_from_slice(&0x9001u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x5001, 0x50a0, &mut virt),
+            0
+        );
+        let mut vid_p = [0u8; memory::PARAMS];
+        vid_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vid_p[24..28].copy_from_slice(&0x0002_0000u32.to_le_bytes());
+        vid_p[64..72].copy_from_slice(&0x20_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                dev,
+                0x4001,
+                memory::CLASS_VIDEO,
+                &mut vid_p
+            ),
+            0
+        );
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&dev.to_le_bytes());
+        map_top[8..12].copy_from_slice(&0x5001u32.to_le_bytes());
+        map_top[12..16].copy_from_slice(&0x4001u32.to_le_bytes());
+        map_top[0x18..0x20].copy_from_slice(&0x20_0000u64.to_le_bytes());
+        map_top[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes());
+        map_top[0x30..0x38].copy_from_slice(&0x500_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut map_top, &mut []),
+            0
+        );
+        assert_eq!(u64::from_le_bytes(map_top[0x30..0x38].try_into().unwrap()), 0x500_0000);
+        assert_eq!(eng.vram_maps.len(), 1);
+        assert_eq!(eng.vram_maps[0].1, 0, "legacy map uses the RM default PDB");
     }
 
     #[test]
@@ -17156,6 +17238,7 @@ mod pr10_tests {
                 flag_3f9: false,
                 engine_mode_84c: None,
                 subdevice: 0,
+                legacy_image: false,
             }
         }
         fn timestamp(&mut self, _: u32) -> [u32; 2] {
@@ -17206,7 +17289,7 @@ mod pr10_tests {
         fn bind(&mut self, _: u32, _: u32, _: u32) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
-        fn enable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+        fn enable(&mut self, _: u32, _: u32, _: u32) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
         fn disable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {

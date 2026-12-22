@@ -1055,6 +1055,9 @@ pub mod mmu_v2_pascal {
         VideoMemory = 1,
         SysMemCoh = 2,
         SysMemNcoh = 3,
+        /// GPU-peer video memory. Only meaningful in a PTE; the shared enum
+        /// carries the PDE numbering (video = 1, invalid = 0).
+        Peer = 4,
     }
 
     impl Aperture {
@@ -1064,6 +1067,26 @@ pub mod mmu_v2_pascal {
                 2 => Self::SysMemCoh,
                 3 => Self::SysMemNcoh,
                 _ => Self::Invalid,
+            }
+        }
+
+        /// PTE aperture field (bits 2:1): 0 = video memory, 1 = peer memory,
+        /// 2 = system coherent, 3 = system non-coherent.
+        pub const fn pte_bits(self) -> u64 {
+            match self {
+                Self::Invalid | Self::VideoMemory => 0,
+                Self::Peer => 1,
+                Self::SysMemCoh => 2,
+                Self::SysMemNcoh => 3,
+            }
+        }
+
+        pub const fn from_pte_bits(v: u64) -> Self {
+            match v & 3 {
+                0 => Self::VideoMemory,
+                1 => Self::Peer,
+                2 => Self::SysMemCoh,
+                _ => Self::SysMemNcoh,
             }
         }
     }
@@ -1193,14 +1216,14 @@ pub mod mmu_v2_pascal {
     pub const fn encode_pte(p: PteParams) -> u64 {
         let mut raw: u64 = 0;
         raw |= p.valid as u64;
-        raw |= ((p.aperture as u64) & 0x3) << 1;
+        raw |= p.aperture.pte_bits() << 1;
         raw |= (p.volatile as u64) << 3;
         raw |= (p.encrypted as u64) << 4;
         raw |= (p.privilege as u64) << 5;
         raw |= (p.read_only as u64) << 6;
         raw |= (p.atomic_disable as u64) << 7;
         match p.aperture {
-            Aperture::VideoMemory => {
+            Aperture::VideoMemory | Aperture::Peer => {
                 raw |= ((p.phys_addr >> 12) & 0x01ff_ffff) << 8;
                 raw |= ((p.peer_id as u64) & 0x7) << 33;
                 raw |= ((p.comptagline as u64) & 0x3_ffff) << 36;
@@ -1214,9 +1237,9 @@ pub mod mmu_v2_pascal {
     }
 
     pub const fn decode_pte(raw: u64) -> PteParams {
-        let aperture = Aperture::from_bits(((raw >> 1) & 0x3) as u8);
+        let aperture = Aperture::from_pte_bits(raw >> 1);
         let (phys_addr, peer_id, comptagline) = match aperture {
-            Aperture::VideoMemory => (
+            Aperture::VideoMemory | Aperture::Peer => (
                 ((raw >> 8) & 0x01ff_ffff) << 12,
                 ((raw >> 33) & 0x7) as u8,
                 ((raw >> 36) & 0x3_ffff) as u32,
@@ -1289,7 +1312,7 @@ pub mod mmu_v2_pascal {
             Aperture::VideoMemory => 0u32,
             Aperture::SysMemCoh => 2u32,
             Aperture::SysMemNcoh => 3u32,
-            Aperture::Invalid => 0u32,
+            Aperture::Invalid | Aperture::Peer => 0u32,
         };
         let mut word_200 = ((pdb_phys as u32) & 0xffff_f000)
             | ((volatile as u32) << 2)
@@ -1814,8 +1837,10 @@ pub mod fifo {
     pub const NV_PCCSR_CHANNEL_BASE: u32 = 0x0080_0004;
     pub const NV_PCCSR_CHANNEL_STRIDE: u32 = 8;
     pub const NV_PCCSR_CHANNEL_INST_BIND: u32 = 0x8000_0000;
-    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0100;
+    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0400;
     pub const NV_PCCSR_CHANNEL_ENABLE_CLR: u32 = 0x0000_0800;
+    /// Nouveau `gk104_fifo_init`: the USERD BAR1-window base register.
+    pub const NV_PFIFO_USERD_WINDOW: u32 = 0x0022_54;
 
     pub const NV_PPBDMA_BASE: u32 = 0x0004_0000;
     pub const NV_PPBDMA_STRIDE: u32 = 0x0000_2000;
@@ -1911,27 +1936,22 @@ pub mod fifo {
         (fields == 0).then_some(copy)
     }
 
-    /// Encode an 8-byte Maxwell/Pascal channel runlist entry (`NV_RAMRL_ENTRY` type=CHID).
-    pub const fn encode_runlist_channel_v1(chid: u32) -> [u32; 2] {
-        [chid & 0x0fff, 0]
+    /// GP10X layout (nouveau `gp100_runl_insert_chan`): word0 = `chid` bits 13:0
+    /// with the runqueue at bit 14 and TSG entries distinguished by bit 13;
+    /// word1 = instance block >> 12.
+    pub const fn encode_runlist_channel_v1(chid: u32, runq: u32, instance: u64) -> [u32; 2] {
+        [
+            (chid & 0x3fff) | ((runq & 1) << 14),
+            ((instance >> 12) & 0x0fff_ffff) as u32,
+        ]
     }
 
-    /// Encode an 8-byte Maxwell/Pascal TSG header runlist entry (`NV_RAMRL_ENTRY` type=TSG).
-    /// - word0: bit 0 = 1 (`TYPE_TSG`), bits `15:8` = timeslice (`scale << 4 | timeout`),
-    ///   bits `23:16` = `tsg_length`
-    /// - word1: bits `11:0` = `tsg_id`
-    pub const fn encode_runlist_tsg_v1(
-        tsg_id: u32,
-        tsg_length: u8,
-        timeslice_scale: u8,
-        timeslice_timeout: u8,
-    ) -> [u32; 2] {
-        let w0 = 1u32
-            | (((timeslice_timeout as u32) & 0xf) << 8)
-            | (((timeslice_scale as u32) & 0xf) << 12)
-            | ((tsg_length as u32) << 16);
-        let w1 = tsg_id & 0x0fff;
-        [w0, w1]
+    /// Encode an 8-byte Maxwell/Pascal TSG header runlist entry (`gk110_runl_insert_cgrp`).
+    pub const fn encode_runlist_tsg_v1(tsg_id: u32, chan_nr: u32) -> [u32; 2] {
+        [
+            ((chan_nr & 0x3f) << 26) | (128 << 18) | (3 << 14) | 0x2000 | (tsg_id & 0x1fff),
+            0,
+        ]
     }
 
     /// Pascal TSG identifier, timeslice and member count share word zero.
@@ -2018,11 +2038,23 @@ pub mod fifo {
         }
     }
 
-    /// Exact `_nv027818rm`: enable channel via `0x800004 + chid * 8 |= 0x100`.
-    pub const fn ccsr_enable_mmio(chid: u32, cur_status: u32) -> MmioOp {
+    pub const fn ccsr_enable_mmio(chid: u32, cur_status: u32, runlist_id: u32) -> MmioOp {
         MmioOp::Write32 {
             reg: NV_PCCSR_CHANNEL_BASE + chid * NV_PCCSR_CHANNEL_STRIDE,
-            val: cur_status | NV_PCCSR_CHANNEL_ENABLE_SET,
+            val: ccsr_enable_word(cur_status, runlist_id),
+        }
+    }
+
+    pub const fn ccsr_enable_word(cur_status: u32, runlist_id: u32) -> u32 {
+        (cur_status & 0xfff0_0000)
+            | ((runlist_id & 0xf) << 16)
+            | NV_PCCSR_CHANNEL_ENABLE_SET
+    }
+
+    pub const fn userd_window_mmio() -> MmioOp {
+        MmioOp::Write32 {
+            reg: NV_PFIFO_USERD_WINDOW,
+            val: 0x1000_0000,
         }
     }
 
@@ -2510,9 +2542,11 @@ mod tests {
         assert_eq!(raw_m, ORIGINAL_MMU_V2_PDE_MULTI_VECTOR);
         assert_eq!(mmu_v2_pascal::decode_pde_multi(raw_m), pde_m);
 
+        // The reference vector carries hardware aperture 1 with a peer index, so
+        // it is a peer PTE; the `Aperture` enum's PDE numbering calls peer 4.
         let pte = mmu_v2_pascal::PteParams {
             valid: true,
-            aperture: mmu_v2_pascal::Aperture::VideoMemory,
+            aperture: mmu_v2_pascal::Aperture::Peer,
             volatile: true,
             encrypted: false,
             privilege: true,
@@ -2526,6 +2560,25 @@ mod tests {
         let raw_pte = mmu_v2_pascal::encode_pte(pte);
         assert_eq!(raw_pte, ORIGINAL_MMU_V2_PTE_VECTOR);
         assert_eq!(mmu_v2_pascal::decode_pte(raw_pte), pte);
+
+        // Hardware video-memory PTEs use aperture 0 (PDEs use 1). This is the
+        // exact leaf the SEC2 VRAM instance installs for the HS image at
+        // 0x1000_0000 (gen 270 encoded it as 1 = peer and the bootloader's
+        // xcld faulted).
+        let video_pte = mmu_v2_pascal::encode_pte(mmu_v2_pascal::PteParams {
+            valid: true,
+            aperture: mmu_v2_pascal::Aperture::VideoMemory,
+            volatile: false,
+            encrypted: false,
+            privilege: false,
+            read_only: false,
+            atomic_disable: false,
+            phys_addr: 0x1000_0000,
+            peer_id: 0,
+            comptagline: 0,
+            kind: 0,
+        });
+        assert_eq!(video_pte, 0x0100_0001);
 
         // Pascal TLB invalidate writes BOTH 0x100cb8 and 0x100cec
         let params = mmu_v2_pascal::TlbInvalidateParams {
@@ -2672,8 +2725,8 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gm107), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp100), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
-        assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
-        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
+        assert_eq!(fifo::encode_runlist_channel_v1(0x42, 1, 0x1fca45000), [0x4042, 0x1fca45]);
+        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4), [0x1200_e007, 0]);
         assert_eq!(
             fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),
             Some([0x2201_2007, 0])
@@ -2707,10 +2760,10 @@ mod tests {
             }
         );
         assert_eq!(
-            fifo::ccsr_enable_mmio(5, 0),
+            fifo::ccsr_enable_mmio(5, 0, 0),
             MmioOp::Write32 {
                 reg: 0x80002c,
-                val: 0x100
+                val: 0x400
             }
         );
         assert_eq!(
