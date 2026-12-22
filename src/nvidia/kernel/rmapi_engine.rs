@@ -4775,11 +4775,14 @@ impl LiveEngine {
     ) -> bool {
         let pci = self.pci;
         let chid = self.num_channels.saturating_sub(1).min(0xfff);
-        // Bring-up probe order (Dec 22): COMPUTE first — the second-graphics control
-        // failed with an unrelated 0x56/step-0 error, so run the compute class on the
-        // virgin FE to discriminate 'compute class fails' from 'second run fails'.
+        // Bring-up probe order (Dec 22, round 2): GRAPHICS first (with the libcuda
+        // countdown both classes share now) — the 15:42 graphics-as-second run
+        // hit the unrelated 0x56/step-0 second-run failure before executing PB,
+        // so discriminate on a virgin FE: graphics+countdown71 vs compute.
         // Report offset 0x800 keeps the compute run's ERR/FAIL/MARK block separate
         // from the graphics run's (both write NOTE+0x14+idx).
+        let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden);
+        self.flush_bus();
         TEST_REPORT_OFFSET.store(0x800, Ordering::Relaxed);
         let alias_len = ALIAS_LEN.load(Ordering::Relaxed) as usize;
         let alias_slice = if alias_len > 0 && alias_len <= 0x2b00 {
@@ -4797,8 +4800,6 @@ impl LiveEngine {
             nv_rs_core::gpu::test_channel_gm200::run_class(self, chid, golden, 0xb1c0, alias_slice);
         self.flush_bus();
         TEST_REPORT_OFFSET.store(0, Ordering::Relaxed);
-        let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden);
-        self.flush_bus();
         let compute_words = [
             compute.status.0,
             compute.step,
