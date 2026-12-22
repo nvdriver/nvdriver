@@ -21,6 +21,11 @@
 //! `skylineVgpcSize` from 12 to 32 bytes, NVLink appends `nvlpwIdx` to each 208-byte link record
 //! and `enabledNvlpwMask` after the 64 links (link mask size stays 1). `0x2080_0110` is 68 B in
 //! both 595 and 620, so the R620 translation already covers it.
+//!
+//! `0x2080_9019`, `0x2080_a0a7` and `0x2080_a613` have the same sizes and record layout in 595.112.07
+//! and 610.43.03 userspace. Those layouts are not in the open headers: they are the 580 records at a
+//! wider stride, read off replies of one Quadro RTX 6000 from the stock 595.112.07 driver and from
+//! 580 GSP-RM (`r595_reply_vectors.rs`) (`[O]`).
 
 use crate::gpu::ga10x_gsp::{copy, zero};
 use crate::le::idx::{self, u32 as rd32};
@@ -150,6 +155,7 @@ const PWR_POLICY_REL_ENTRY_SIZE: usize = 36;
 
 /// 610.43.03 userspace sizes for the power/clock telemetry controls whose layouts grew
 /// beyond the 580.178.04 tables (sizes from live `libnvidia-ml.so.610.43.03` ioctl captures).
+/// `libnvidia-ml.so.595.112.07` uses the same `0x2080_9019`, `0x2080_a0a7` and `0x2080_a613` sizes.
 pub const CMD_CLK_DOMAINS_GET_INFO: u32 = 0x2080_9019;
 pub const SIZE_580_CLK_DOMAINS_GET_INFO: usize = 10_800;
 pub const SIZE_610_CLK_DOMAINS_GET_INFO: usize = 12_336;
@@ -166,6 +172,7 @@ pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
 pub const SIZE_580_PMGR_PWR_POLICY_GET_CONTROL: usize = 4_432;
 pub const SIZE_610_PMGR_PWR_POLICY_GET_CONTROL: usize = 13_840;
 pub const SIZE_595_PMGR_PWR_POLICY_GET_CONTROL: usize = 6_356;
+
 /// 610.43.03 thermal device/channel info (`nvidia-smi -q` captures on a CMP 50HX):
 /// 580 has 32 entries (`0x38` B / `0x2c` B) after a `0x14` / `0x30` header; 610 keeps the
 /// same field offsets per entry but widens the count to 255 (`0x64` B / `0x3c` B) after a
@@ -200,8 +207,61 @@ const THERMAL_CHANNEL_HDR_610: usize = 0x34;
 const THERMAL_CHANNEL_COUNT: usize = 32;
 const THERMAL_CHANNEL_ENTRY_580: usize = 0x2c;
 const THERMAL_CHANNEL_ENTRY_610: usize = 0x3c;
-const CLK_DOMAIN_COUNT: usize = 10;
-const CLK_DOMAIN_ENTRY_610: usize = 0x180;
+
+/// Where the records of a reply start and how far apart they are.
+#[derive(Clone, Copy)]
+struct Records {
+    start: usize,
+    stride: usize,
+}
+
+/// Records in each of the three replies below, as 580.178.04 sizes them.
+const RECORDS_580: usize = 32;
+/// Clock domains: `known` is the part of a record that was seen populated in both layouts.
+const CLK_DOMAIN_580: Records = Records {
+    start: 0x30,
+    stride: 0x150,
+};
+const CLK_DOMAIN_610: Records = Records {
+    start: 0x30,
+    stride: 0x180,
+};
+const CLK_DOMAIN_KNOWN: usize = 0x50;
+/// P-states.
+const PSTATE_580: Records = Records {
+    start: 0xc,
+    stride: 0x1d4,
+};
+const PSTATE_610: Records = Records {
+    start: 0xc,
+    stride: 0x228,
+};
+const PSTATE_KNOWN: usize = 0x12c;
+/// Power monitor channels. The wide reply has 128 slots and, after them, the 580 tail word.
+const PWR_CHANNEL_580: Records = Records {
+    start: 0xc,
+    stride: 0x204,
+};
+const PWR_CHANNEL_610: Records = Records {
+    start: 0x28,
+    stride: 0x258,
+};
+const PWR_CHANNEL_KNOWN: usize = 0x60;
+const PWR_STATUS_TAIL_580: usize = 0x408c;
+const PWR_STATUS_TAIL_610: usize = 0x1_2c28;
+
+/// Copies the records of a 580 reply to their places in the wider reply. Bytes past `known`
+/// have no known place there and are left zero (stock divergence SD-56).
+fn widen_records(v580: &[u8], out: &mut [u8], from: Records, to: Records, known: usize) {
+    let mut i = 0usize;
+    while i < RECORDS_580 {
+        copy(
+            &mut out[to.start + i * to.stride..][..known],
+            &v580[from.start + i * from.stride..][..known],
+        );
+        i += 1;
+    }
+}
 
 /// `NV2080_CTRL_CMD_GET_GPU_FABRIC_PROBE_INFO_PARAMS`: 56 B in 580, 320 B in 615/620/621.
 pub const SIZE_580_GPU_FABRIC_PROBE_INFO: usize = 56;
@@ -980,12 +1040,26 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             if v580_in.len() == SIZE_580_PMGR_PWR_MONITOR_GET_STATUS
                 && r620_out.len() == SIZE_610_PMGR_PWR_MONITOR_GET_STATUS =>
         {
-            // 610 NVML reads the board total power (mW) at +0x1558 of the 79,936-byte reply.
             zero(r620_out);
-            let mw = rd32(v580_in, 0x008);
-            wr32(r620_out, 0x24, mw);
-            wr32(r620_out, 0x40, mw);
-            wr32(r620_out, 0x1558, mw);
+            copy(&mut r620_out[..8], &v580_in[..8]);
+            let total_mw = rd32(v580_in, 0x008);
+            wr32(r620_out, 0x24, total_mw);
+            copy(
+                &mut r620_out[PWR_STATUS_TAIL_610..][..4],
+                &v580_in[PWR_STATUS_TAIL_580..][..4],
+            );
+            widen_records(
+                v580_in,
+                r620_out,
+                PWR_CHANNEL_580,
+                PWR_CHANNEL_610,
+                PWR_CHANNEL_KNOWN,
+            );
+            // NVML reads the board total at +0x1558, which is channel 9's power. A board without
+            // that channel gets the total from the header there (stock divergence SD-56).
+            if rd32(r620_out, 0x1558) == 0 {
+                wr32(r620_out, 0x1558, total_mw);
+            }
             Ok(())
         }
         CMD_FAN_COOLER_GET_INFO
@@ -1052,32 +1126,24 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             if v580_in.len() == SIZE_580_CLK_DOMAINS_GET_INFO
                 && r620_out.len() == SIZE_610_CLK_DOMAINS_GET_INFO =>
         {
-            // 610 NVML needs the clock-domain flags in its 0x180-byte entry layout. The
-            // ten legacy domains are fixed; write their canonical flags directly so the
-            // 610 domain map (and thus Max Clocks) never depends on the GSP-RM 580 stride.
             zero(r620_out);
             copy(&mut r620_out[..0x30], &v580_in[..0x30]);
-            const DOMAIN_FLAGS: [u32; CLK_DOMAIN_COUNT] =
-                [1, 2, 0x10, 4, 8, 0x10_0000, 0x8_0000, 0x40, 0x20_0000, 0x20];
-            let mut i = 0usize;
-            while i < CLK_DOMAIN_COUNT {
-                let d = 0x30 + i * CLK_DOMAIN_ENTRY_610;
-                wr32(r620_out, d + 4, DOMAIN_FLAGS[i]);
-                i += 1;
-            }
+            widen_records(
+                v580_in,
+                r620_out,
+                CLK_DOMAIN_580,
+                CLK_DOMAIN_610,
+                CLK_DOMAIN_KNOWN,
+            );
             Ok(())
         }
         CMD_PERF_PSTATES_GET_INFO
             if v580_in.len() == SIZE_580_PERF_PSTATES_GET_INFO
                 && r620_out.len() == SIZE_610_PERF_PSTATES_GET_INFO =>
         {
-            // Minimal 610 pstate table header NVML needs to locate the Max Clocks entries;
-            // the clock values themselves come from the 610 PSTATES_GET_STATUS reply.
             zero(r620_out);
-            wr32(r620_out, 0x04, 0x49);
-            wr32(r620_out, 0x08, 0x35);
-            wr32(r620_out, 0xd00, 0x1);
-            wr32(r620_out, 0xd08, 0x40402);
+            copy(&mut r620_out[..0xc], &v580_in[..0xc]);
+            widen_records(v580_in, r620_out, PSTATE_580, PSTATE_610, PSTATE_KNOWN);
             Ok(())
         }
         CMD_PERF_PSTATES_GET_STATUS
@@ -1484,6 +1550,81 @@ mod tests {
             decode_single_reply(fan, &v580, &mut out),
             Err(status::NOT_SUPPORTED.0)
         );
+    }
+
+    include!("r595_reply_vectors.rs");
+
+    fn reply(size: usize, words: &[(usize, u32)]) -> std::vec::Vec<u8> {
+        let mut out = vec![0u8; size];
+        for &(at, value) in words {
+            wr32(&mut out, at, value);
+        }
+        out
+    }
+
+    /// The clock domain and P-state replies do not change between calls, so the stock 595 reply
+    /// is what the 580 one of the same card must turn into, byte for byte.
+    #[test]
+    fn r595_clock_domain_and_pstate_replies_match_stock() {
+        for (cmd, size_580, size_595, words_580, words_595) in [
+            (
+                CMD_CLK_DOMAINS_GET_INFO,
+                SIZE_580_CLK_DOMAINS_GET_INFO,
+                SIZE_610_CLK_DOMAINS_GET_INFO,
+                CLK_DOMAINS_580,
+                CLK_DOMAINS_595,
+            ),
+            (
+                CMD_PERF_PSTATES_GET_INFO,
+                SIZE_580_PERF_PSTATES_GET_INFO,
+                SIZE_610_PERF_PSTATES_GET_INFO,
+                PSTATES_INFO_580,
+                PSTATES_INFO_595,
+            ),
+        ] {
+            assert_eq!(target_580_size(cmd, size_595), Some(size_580));
+            let mut out = vec![0xffu8; size_595];
+            decode_single_reply(cmd, &reply(size_580, words_580), &mut out).unwrap();
+            assert_eq!(out, reply(size_595, words_595));
+        }
+    }
+
+    #[test]
+    fn r595_power_status_reply_fills_what_stock_fills() {
+        let cmd = CMD_PMGR_PWR_MONITOR_GET_STATUS;
+        let v580 = reply(SIZE_580_PMGR_PWR_MONITOR_GET_STATUS, POWER_STATUS_580);
+        let mut out = vec![0xffu8; SIZE_610_PMGR_PWR_MONITOR_GET_STATUS];
+        decode_single_reply(cmd, &v580, &mut out).unwrap();
+        // The two recordings are of different moments: the same words are populated.
+        let filled: std::vec::Vec<usize> = (0..out.len())
+            .step_by(4)
+            .filter(|&at| rd32(&out, at) != 0)
+            .collect();
+        let stock: std::vec::Vec<usize> = POWER_STATUS_595.iter().map(|&(at, _)| at).collect();
+        assert_eq!(filled, stock);
+        assert_eq!(rd32(&out, 0x24), rd32(&v580, 0x08));
+        // Channel 1: energy, power, voltage, at the same place in its record.
+        for field in [0x10, 0x18, 0x20] {
+            assert_eq!(rd32(&out, 0x280 + field), rd32(&v580, 0x210 + field));
+        }
+        // Channel 19, the last one this card has.
+        assert_eq!(rd32(&out, 0x2cb4), rd32(&v580, 0x265c));
+    }
+
+    #[test]
+    fn r595_replies_leave_words_of_unknown_place_zero() {
+        for (cmd, size_580, size_595, at) in [
+            (CMD_CLK_DOMAINS_GET_INFO, 10_800, 12_336, 0x30 + 0x50),
+            (CMD_PERF_PSTATES_GET_INFO, 14_988, 17_676, 0xc + 0x12c),
+            (CMD_PMGR_PWR_MONITOR_GET_STATUS, 16_916, 79_936, 0xc + 0x60),
+            (CMD_PMGR_PWR_MONITOR_GET_STATUS, 16_916, 79_936, 0x4090),
+        ] {
+            let mut v580 = vec![0u8; size_580];
+            wr32(&mut v580, at, 1);
+            let mut out = vec![0xffu8; size_595];
+            decode_single_reply(cmd, &v580, &mut out).unwrap();
+            assert!(out.iter().all(|&b| b == 0), "{cmd:#x} +{at:#x}");
+        }
     }
 
     #[test]
@@ -2341,34 +2482,8 @@ mod tests {
         assert_eq!(rd32(&out, 0x0c), 0xff);
         assert_eq!(rd32(&out, 0x1a0), 225_000);
 
-        // 0x2080_9019: canonical domain flags land in the 610 0x180-byte entries
-        // regardless of the GSP-RM 580 entry stride.
-        let flags = [
-            1u32, 2, 0x10, 4, 8, 0x10_0000, 0x8_0000, 0x40, 0x20_0000, 0x20,
-        ];
-        let req = vec![0u8; SIZE_610_CLK_DOMAINS_GET_INFO];
-        let mut v580 = vec![0u8; SIZE_580_CLK_DOMAINS_GET_INFO];
-        encode_single_req(CMD_CLK_DOMAINS_GET_INFO, &req, &mut v580).unwrap();
-        wr32(&mut v580, 0x04, 0x3ff);
-        let mut out = vec![0xffu8; SIZE_610_CLK_DOMAINS_GET_INFO];
-        decode_single_reply(CMD_CLK_DOMAINS_GET_INFO, &v580, &mut out).unwrap();
-        assert_eq!(rd32(&out, 0x04), 0x3ff);
-        for (i, flag) in flags.iter().enumerate() {
-            assert_eq!(rd32(&out, 0x30 + i * CLK_DOMAIN_ENTRY_610 + 4), *flag);
-        }
-
-        // 0x2080_a0a7 / a0a8: max clocks from the populated 580 P-state table copy:
+        // 0x2080_a0a8: max clocks from the populated 580 P-state table copy:
         // GPC +0xe90, MCLK +0xed0, NVDCLK +0xf30 -> +0x1838/+0x1878/+0x18d8.
-        let req = vec![0u8; SIZE_610_PERF_PSTATES_GET_INFO];
-        let mut v580 = vec![0u8; SIZE_580_PERF_PSTATES_GET_INFO];
-        encode_single_req(CMD_PERF_PSTATES_GET_INFO, &req, &mut v580).unwrap();
-        let mut out = vec![0xffu8; SIZE_610_PERF_PSTATES_GET_INFO];
-        decode_single_reply(CMD_PERF_PSTATES_GET_INFO, &v580, &mut out).unwrap();
-        assert_eq!(rd32(&out, 0x04), 0x49);
-        assert_eq!(rd32(&out, 0x08), 0x35);
-        assert_eq!(rd32(&out, 0xd00), 1);
-        assert_eq!(rd32(&out, 0xd08), 0x40402);
-
         let mut req = vec![0u8; SIZE_610_PERF_PSTATES_GET_STATUS];
         wr32(&mut req, 4, 0x49);
         let mut v580 = vec![0u8; SIZE_580_PERF_PSTATES_GET_STATUS];
