@@ -879,6 +879,21 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
     exec(e, lfifo::ccsr_enable_mmio(chid, cur));
     let cur = Io::read32(e, lfifo::ccsr_status_reg(chid));
     exec(e, lfifo::ccsr_enable_set_mmio(chid, cur));
+    // Bring-up probe: force FECS/GPCCS/BE clocks on and LEAVE them on (stock's
+    // ctxsw_reset forces then restores; our FE ctxsw user state stays 0, i.e. the
+    // ctxsw firmware never engages, possibly leaving the GPC method consumer
+    // clock-gated so the FE method queue never drains past ~64 entries).
+    for (reg, note_id) in [
+        (crate::gpu::gr_golden::FECS_FORCE_CLK, 0x4d58_0bd4u32),
+        (crate::gpu::gr_golden::GPCCS_FORCE_CLK, 0x4d58_0bd5u32),
+        (crate::gpu::gr_golden::BE_FORCE_CLK, 0x4d58_0bd6u32),
+    ] {
+        let prev = Io::read32(e, reg);
+        e.report(0, prev);
+        let _ = note_id;
+        Io::write32(e, reg, prev | 0x10);
+        let _ = Io::read32(e, reg);
+    }
     let mut submitted = true;
     for op in lfifo::encode_runlist_submit_mmio((runlist >> 12) as u32, 0, 2, RUNLIST) {
         submitted &= exec(e, op);
