@@ -11301,6 +11301,12 @@ fn hshub_route_confirmed(
     let Some(hshub_ltcs) = hshub_read32_checked(eng, nvl::HSHUB_NUM_ACTIVE_LTCS) else {
         return false;
     };
+    let Some(hshub_ltcs2) = hshub_read32_checked(eng, nvl::HSHUB_NUM_ACTIVE_LTCS2) else {
+        return false;
+    };
+    if hshub_ltcs2 != snapshot.ltcs2 {
+        return false;
+    }
     ((snapshot.ltcs & bit) != 0) == use_nvlink && ((hshub_ltcs & bit) != 0) == use_nvlink
 }
 
@@ -11380,6 +11386,17 @@ struct ProgrammedHshubRoute {
     baseline: HshubSnapshot,
 }
 
+/// Effective post-write snapshot: the checked readback, or the confirmed target with the
+/// current runtime sequence when a register read is unavailable. A completed runtime
+/// update advances the sequence, so the pre-update target sequence would make a later
+/// rollback look stale.
+fn effective_hshub_snapshot(eng: &LiveEngine, target: HshubSnapshot) -> HshubSnapshot {
+    read_hshub_snapshot(eng).unwrap_or_else(|| HshubSnapshot {
+        seq: runtime_hshub_seq(eng.pci),
+        ..target
+    })
+}
+
 fn program_hshub_route(
     eng: &LiveEngine,
     peer_id: u8,
@@ -11407,7 +11424,7 @@ fn program_hshub_route(
         }
         if rc == 0 && hshub_route_confirmed(eng, peer_id, use_nvlink, link_mask) {
             return Some(ProgrammedHshubRoute {
-                effective: read_hshub_snapshot(eng).unwrap_or(target),
+                effective: effective_hshub_snapshot(eng, target),
                 baseline: snapshot,
             });
         }
@@ -11419,7 +11436,7 @@ fn program_hshub_route(
             return None;
         }
         return Some(ProgrammedHshubRoute {
-            effective: read_hshub_snapshot(eng).unwrap_or(target),
+            effective: effective_hshub_snapshot(eng, target),
             baseline: snapshot,
         });
     }
@@ -13018,7 +13035,8 @@ impl LiveEnginePool {
     }
 
     /// Programs one direction of the GV100 hardware PCIe P2P Mailbox (`_nv039581rm` ->
-    /// `_nv018646rm` on `local`, `_nv018649rm` + `_nv039666rm` on `remote`).
+    /// `_nv018646rm` on `local`, `_nv018649rm` + `_nv039666rm` on `remote`). Returns
+    /// false when a required mailbox read or write fails.
     #[inline(never)]
     fn program_p2p_mailbox_one_way(
         local: &LiveEngine,
@@ -13028,7 +13046,7 @@ impl LiveEnginePool {
         bar0_r: u64,
         bar1_r: u64,
         peer_r: u8,
-    ) {
+    ) -> bool {
         let local_to_remote = bar0_l.wrapping_add(0x13_9000);
         let remote_to_local = bar0_r.wrapping_add(0x13_9000);
         let remote_bar1_off = u64::from(peer_r) * 0x1_0000;
@@ -13039,29 +13057,63 @@ impl LiveEnginePool {
         // 1. `0x20800a71` -> `_nv018646rm` (`busSetupMailboxLocal_GP100`/`GV100`) on `local`:
         let rreqmb = remote_to_local.wrapping_add(off_r).wrapping_add(0x68);
         let wreqmb = remote_to_local.wrapping_add(off_r).wrapping_add(0x70);
-        local.wr32(0x13_9048 + off_l, rreqmb as u32);
-        local.wr32(0x13_904c + off_l, (rreqmb >> 32) as u32);
-        local.wr32(0x13_9050 + off_l, wmbox_addr as u32);
-        local.wr32(0x13_9054 + off_l, (wmbox_addr >> 32) as u32);
-        local.wr32(0x13_9058 + off_l, wreqmb as u32);
-        local.wr32(0x13_905c + off_l, (wreqmb >> 32) as u32);
-        let local_wmbox_lo = local.rd32(0x13_9040 + off_l);
-        let local_wmbox_hi = local.rd32(0x13_9044 + off_l);
-        let local_wmbox = (u64::from(local_wmbox_hi) << 32) | u64::from(local_wmbox_lo);
+        let programmed = (|| -> Option<()> {
+            local
+                .pci_write32_checked(0x13_9048 + off_l, rreqmb as u32)
+                .ok()?;
+            local
+                .pci_write32_checked(0x13_904c + off_l, (rreqmb >> 32) as u32)
+                .ok()?;
+            local
+                .pci_write32_checked(0x13_9050 + off_l, wmbox_addr as u32)
+                .ok()?;
+            local
+                .pci_write32_checked(0x13_9054 + off_l, (wmbox_addr >> 32) as u32)
+                .ok()?;
+            local
+                .pci_write32_checked(0x13_9058 + off_l, wreqmb as u32)
+                .ok()?;
+            local
+                .pci_write32_checked(0x13_905c + off_l, (wreqmb >> 32) as u32)
+                .ok()?;
+            let local_wmbox_lo = local.pci_read32_checked(0x13_9040 + off_l).ok()?;
+            let local_wmbox_hi = local.pci_read32_checked(0x13_9044 + off_l).ok()?;
+            if local_wmbox_lo == u32::MAX
+                || local_wmbox_hi == u32::MAX
+                || (local_wmbox_lo >> 20) == 0xbad
+                || (local_wmbox_hi >> 20) == 0xbad
+            {
+                return None;
+            }
+            let local_wmbox = (u64::from(local_wmbox_hi) << 32) | u64::from(local_wmbox_lo);
 
-        // 2. `0x20800a72` -> `_nv018649rm` (`busSetupMailboxRemote_GP100`/`GV100`) on `remote`:
-        let bar1_slot_cfg = (((remote_bar1_off >> 16) as u32) * 2) & 0x7_fffe;
-        let rresp = local_to_remote
-            .wrapping_add(0x1000)
-            .wrapping_add(u64::from(peer_l) * 0x100);
-        remote.wr32(0x13_9064 + off_r, bar1_slot_cfg);
-        remote.wr32(0x13_92fc + off_r, rresp as u32);
-        remote.wr32(0x13_9300 + off_r, (rresp >> 32) as u32);
+            // 2. `0x20800a72` -> `_nv018649rm` (`busSetupMailboxRemote_GP100`/`GV100`) on `remote`:
+            let bar1_slot_cfg = (((remote_bar1_off >> 16) as u32) * 2) & 0x7_fffe;
+            let rresp = local_to_remote
+                .wrapping_add(0x1000)
+                .wrapping_add(u64::from(peer_l) * 0x100);
+            remote
+                .pci_write32_checked(0x13_9064 + off_r, bar1_slot_cfg)
+                .ok()?;
+            remote
+                .pci_write32_checked(0x13_92fc + off_r, rresp as u32)
+                .ok()?;
+            remote
+                .pci_write32_checked(0x13_9300 + off_r, (rresp >> 32) as u32)
+                .ok()?;
 
-        // 3. `_nv039666rm` (`kbusWriteP2PMailbox_GP100`/`GV100`) on `remote`:
-        let _ = remote.rd32(0x13_9068 + off_r);
-        remote.wr32(0x13_9068 + off_r, local_wmbox as u32);
-        remote.wr32(0x13_906c + off_r, (local_wmbox >> 32) as u32);
+            // 3. `_nv039666rm` (`kbusWriteP2PMailbox_GP100`/`GV100`) on `remote`:
+            remote.pci_read32_checked(0x13_9068 + off_r).ok()?;
+            remote
+                .pci_write32_checked(0x13_9068 + off_r, local_wmbox as u32)
+                .ok()?;
+            remote
+                .pci_write32_checked(0x13_906c + off_r, (local_wmbox >> 32) as u32)
+                .ok()?;
+            Some(())
+        })()
+        .is_some();
+        programmed
     }
 
     /// Returns the assigned hardware peer ID (`0..7`) on `local_gpu` targeting `remote_gpu`,
@@ -13280,6 +13332,8 @@ impl LiveEnginePool {
                 if slot.is_nvlink {
                     let cleared = self.engines[local].clear_nvlink_peer_route_checked(peer as u8);
                     self.engines[local].record_p2p_route_cleanup(peer as u8, !cleared);
+                } else {
+                    self.engines[local].destroy_p2p_mailbox_slot(peer as u8);
                 }
                 self.engines[local].p2p_peers[peer] = P2pPeerSlot::empty();
             }
@@ -13444,7 +13498,7 @@ impl LiveEnginePool {
                 );
             }
         } else {
-            Self::program_p2p_mailbox_one_way(
+            let mailbox_ok = Self::program_p2p_mailbox_one_way(
                 &self.engines[idx_a],
                 bar0_a,
                 peer_a as u8,
@@ -13452,8 +13506,7 @@ impl LiveEnginePool {
                 bar0_b,
                 bar1_b,
                 peer_b as u8,
-            );
-            Self::program_p2p_mailbox_one_way(
+            ) && Self::program_p2p_mailbox_one_way(
                 &self.engines[idx_b],
                 bar0_b,
                 peer_b as u8,
@@ -13462,6 +13515,30 @@ impl LiveEnginePool {
                 bar1_a,
                 peer_a as u8,
             );
+            if !mailbox_ok {
+                // Fail closed before publishing peer records: clear the mailbox slots and
+                // roll back any HSHUB route already programmed for the pair.
+                self.engines[idx_a].destroy_p2p_mailbox_slot(peer_a as u8);
+                self.engines[idx_b].destroy_p2p_mailbox_slot(peer_b as u8);
+                let restored_a = match (eff_a, base_a) {
+                    (Some(a), Some(baseline)) => {
+                        let rollback = HshubSnapshot { seq: a.seq, ..baseline };
+                        restore_hshub_snapshot(&self.engines[idx_a], &rollback)
+                    }
+                    _ => true,
+                };
+                let restored_b = match snap_b {
+                    Some(snap) => restore_hshub_snapshot(&self.engines[idx_b], &snap),
+                    None => true,
+                };
+                if !restored_a {
+                    self.engines[idx_a].record_p2p_route_cleanup(peer_a as u8, true);
+                }
+                if !restored_b {
+                    self.engines[idx_b].record_p2p_route_cleanup(peer_b as u8, true);
+                }
+                return None;
+            }
         }
 
         if is_new {
