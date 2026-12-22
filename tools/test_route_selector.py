@@ -39,3 +39,62 @@ with tempfile.TemporaryDirectory() as t:
  subprocess.run(['rustc','--edition=2021','-','-o',exe],input=selector,text=True,check=True)
  subprocess.run([exe],check=True)
 print('selector: both directions, foreign file, aliases, range, channel, detached tree PASS')
+
+# Compile the bridge query and transport policies with synthetic device IDs.
+# Model a cached mailbox ID even on a native-only route.
+bridge = r'''
+#![allow(dead_code, unused_unsafe)]
+struct NvStatus(u32);
+impl NvStatus {const INVALID_ARGUMENT:Self=Self(31); const OK:Self=Self(0);}
+mod nv_rs_core {pub mod uvm {pub mod status {
+    pub const BUSY_RETRY:crate::NvStatus=crate::NvStatus(67);
+}}}
+struct LockGuard;
+impl LockGuard {fn acquire()->Self{Self}}
+struct NodeTryGuard;
+impl NodeTryGuard {fn acquire()->Option<Self>{Some(Self)}}
+const INVALID_PEER_ID:u32=u32::MAX;
+#[derive(Debug,PartialEq,Eq)]
+pub enum UvmLinkType {None,Pcie,NvLink2}
+struct PeerLink {
+    link_type:UvmLinkType,peer_id_a_to_b:u32,peer_id_b_to_a:u32,
+    egm_peer_id_a_to_b:u32,egm_peer_id_b_to_a:u32,optimal_write_ce_a:u32,
+    optimal_write_ce_b:u32,total_line_rate_mbps:u32,bar1_dma_addr:[u64;2],bar1_dma_size:[u64;2],
+}
+type UvmGpuP2PCapsParams=(UvmLinkType,u32,u32);
+struct Iface;
+fn iface_mut()->Iface{Iface}
+impl Iface {
+    fn device_hw_ids(&self,d:u64)->Option<(u32,u32)>{Some((d as u32,0))}
+    fn get_p2p_caps(&self,_:u64,_:u64,l:PeerLink)->Result<UvmGpuP2PCapsParams,NvStatus>{
+        Ok((l.link_type,l.peer_id_a_to_b,l.peer_id_b_to_a))
+    }
+}
+mod rmapi_node {
+    fn tu116_pair(a:u32,b:u32)->bool{a==0x2900 || b==0x2900}
+    pub fn nvlink_link_count(a:u32,b:u32)->u32{u32::from(a+b==3)}
+    pub fn pcie_p2p_allowed(a:u32,b:u32)->bool{a+b==7}
+    pub fn p2p_peer_ids(_:u32,_:u32)->Option<(u8,u8)>{Some((2,3))}
+''' + function('rmapi_node.rs', 'pub(crate) unsafe fn p2p_transport_allowed(') + '''
+}
+''' + function('uvm_interface_ffi.rs', 'pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(') + '''
+fn main(){
+    use UvmLinkType::*;
+    for (a,b,link) in [(0x2800,0x2900,None),(0x2500,0x2900,None),
+                              (1,2,NvLink2),(3,4,Pcie),(5,6,None)] {
+        for (x,y) in [(a,b),(b,a)] {
+            let raw=link!=None;
+            assert_eq!(unsafe{rmapi_node::p2p_transport_allowed(x,y)},raw);
+            let mut caps=(None,0,0);
+            assert_eq!(unsafe{nv_rs_uvm_iface_get_p2p_caps(x.into(),y.into(),&mut caps)},0);
+            assert_eq!(caps.0,link);
+            assert_eq!((caps.1,caps.2),if raw{(2,3)}else{(INVALID_PEER_ID,INVALID_PEER_ID)});
+        }
+    }
+}
+'''
+with tempfile.TemporaryDirectory() as t:
+    exe = Path(t) / 'bridge'
+    subprocess.run(['rustc', '--edition=2021', '-', '-o', exe], input=bridge, text=True, check=True)
+    subprocess.run([exe], check=True)
+print('bridge: native-only, denied, raw PCIe and NVLink capability queries PASS')

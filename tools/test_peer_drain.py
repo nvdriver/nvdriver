@@ -8,6 +8,8 @@ def check(body):
         subprocess.run(['rustc','-Adead_code','--edition=2021',str(f),'-o',d+'/check'],check=True)
         subprocess.run([d+'/check'],check=True)
 
+page_retired = function('uvm_node.rs', 'fn page_retired(')
+mapped_overlap = function('uvm_node.rs', 'fn mapped_overlap(')
 retire='\n'.join(function('uvm_node.rs', 'fn '+name+'(') for name in
                  ('finish_peer_unmap', 'finish_tlb_recovery', 'has_retired_leases'))
 check("""
@@ -16,7 +18,7 @@ enum PeerLeaseState {Prepared,Mapped,Retired,Uncleared}
 struct Win {bytes:u64}
 struct Mapping {va:u64,window:Win,state:PeerLeaseState,remaining:usize,retired:Vec<usize>}
 impl Mapping {
- fn overlap(&self,b:u64,e:u64)->std::ops::Range<u64>{b.max(self.va)..e.min(self.va+self.window.bytes)}
+"""+page_retired+mapped_overlap+"""
  fn release(&mut self,_:usize){panic!("premature DMA release after TLB only")}
 }
 const PAGE_4K:u64=4096;
@@ -35,7 +37,10 @@ fn main(){
   if partial {
    assert!(t.finish_peer_unmap(4096,8192,true,true));
    assert!(t.finish_peer_unmap(4096,8192,true,true));
-   assert_eq!(t.peer_mappings[0].as_ref().unwrap().remaining,1);
+   let lease=t.peer_mappings[0].as_ref().unwrap();
+   assert_eq!(lease.remaining,1);
+   assert_eq!(lease.mapped_overlap(4096,8192),None);
+   assert_eq!(lease.mapped_overlap(4096,12288),Some(4096..12288));
    assert!(t.finish_peer_unmap(8192,12288,true,true));
   } else {assert!(t.finish_peer_unmap(4096,12288,true,true));}
   assert_eq!(t.peer_mappings[0].as_ref().unwrap().state,PeerLeaseState::Retired);
@@ -464,6 +469,7 @@ struct Win{bytes:u64}
 enum PeerLeaseState{Mapped,Retired,Prepared,Uncleared}
 struct Lease{state:PeerLeaseState,owner:usize,pin:Option<Pin>,requester_session:u64,
              window:Win,va:u64,retired:Vec<usize>}
+impl Lease {"""+page_retired+"""}
 #[derive(PartialEq)]
 enum TreeHold{Normal,PendingInvalidation}
 static ROOT_USED:AtomicUsize=AtomicUsize::new(0);

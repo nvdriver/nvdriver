@@ -1078,14 +1078,16 @@ pub(crate) unsafe fn pcie_p2p_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
     false
 }
 
-/// Returns `true` when P2P transport is permitted between `gpu_a` and `gpu_b` — either via
-/// reciprocal active NVLink 2.0 links or via allowed raw-BAR PCIe P2P.
+/// Peer aperture PTEs and the external UVM bridge require a raw link.
+/// Native TU116 maps a requester-specific DMA address in the integrated
+/// UVM path. A mailbox ID alone cannot supply that translation or its pin.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn p2p_transport_allowed(gpu_a: u32, gpu_b: u32) -> bool {
+    // SAFETY: the caller holds the RM node lock for the link and policy lookups.
     unsafe {
-        (nvlink_link_count(gpu_a, gpu_b) > 0 && nvlink_link_count(gpu_b, gpu_a) > 0)
-            || native_pair(gpu_a, gpu_b)
-            || pcie_p2p_allowed(gpu_a, gpu_b)
+        !tu116_pair(gpu_a, gpu_b)
+            && ((nvlink_link_count(gpu_a, gpu_b) > 0 && nvlink_link_count(gpu_b, gpu_a) > 0)
+                || pcie_p2p_allowed(gpu_a, gpu_b))
     }
 }
 
@@ -1104,11 +1106,8 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
         if local_gpu == 0
             || remote_gpu == 0
             || local_gpu == remote_gpu
-            || pcie_peer_denied(local_gpu, remote_gpu)
+            || !p2p_transport_allowed(local_gpu, remote_gpu)
         {
-            return None;
-        }
-        if !p2p_transport_allowed(local_gpu, remote_gpu) {
             return None;
         }
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
@@ -1214,7 +1213,7 @@ pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u
             return None;
         }
         let _node_guard = RmapiNodeLockGuard::acquire();
-        if pcie_peer_denied(gpu_a, gpu_b) || !p2p_transport_allowed(gpu_a, gpu_b) {
+        if !p2p_transport_allowed(gpu_a, gpu_b) {
             return None;
         }
         let ptr = RMAPI_NODE_PTR;

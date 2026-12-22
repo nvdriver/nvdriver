@@ -374,8 +374,21 @@ struct PeerMapping {
 }
 
 impl PeerMapping {
-    fn overlap(&self, base: u64, end: u64) -> core::ops::Range<u64> {
-        base.max(self.va)..end.min(self.va + self.window.bytes)
+    fn page_retired(&self, page: usize) -> bool {
+        let width = usize::BITS as usize;
+        self.retired.as_slice()[page / width] & (1usize << (page % width)) != 0
+    }
+
+    /// An external mapping can reuse a hole in a still-live peer lease.
+    /// Only pages still covered by this lease can defer their clear to root teardown.
+    fn mapped_overlap(&self, base: u64, end: u64) -> Option<core::ops::Range<u64>> {
+        let range = base.max(self.va)..end.min(self.va + self.window.bytes);
+        if self.state != PeerLeaseState::Mapped || range.is_empty() {
+            return None;
+        }
+        let first = ((range.start - self.va) / PAGE_4K) as usize;
+        let last = ((range.end - self.va) / PAGE_4K) as usize;
+        (first..last).any(|page| !self.page_retired(page)).then_some(range)
     }
 
     fn release(&mut self, dev: *mut c_void) {
@@ -1210,14 +1223,10 @@ impl SysmemPageTree {
         loop {
             let Some(m) = self.peer_mappings.as_slice()[index].as_ref() else { return false };
             let pages = (m.window.bytes / PAGE_4K) as usize;
-            let retired = |p: usize| {
-                let width = usize::BITS as usize;
-                m.retired.as_slice()[p / width] & (1usize << (p % width)) != 0
-            };
-            while page < pages && retired(page) { page += 1; }
+            while page < pages && m.page_retired(page) { page += 1; }
             if page == pages { return true; }
             let start = page;
-            while page < pages && !retired(page) { page += 1; }
+            while page < pages && !m.page_retired(page) { page += 1; }
             let base = m.va + start as u64 * PAGE_4K;
             if !self.unmap_range(base, (page - start) as u64 * PAGE_4K) {
                 return false;
@@ -1278,10 +1287,7 @@ impl SysmemPageTree {
     fn finish_peer_unmap(&mut self, base: u64, end: u64, unmapped: bool, revoked: bool) -> bool {
         for slot in self.peer_mappings.iter_mut() {
             let Some(m) = slot.as_mut() else { continue };
-            let overlap = m.overlap(base, end);
-            if m.state != PeerLeaseState::Mapped || overlap.is_empty() {
-                continue;
-            }
+            let Some(overlap) = m.mapped_overlap(base, end) else { continue };
             if !unmapped {
                 // The failed store may be anywhere in the requested interval.
                 m.state = PeerLeaseState::Uncleared;
@@ -5081,7 +5087,7 @@ impl Backend for KernelUvmBackend {
                 .peer_mappings
                 .iter()
                 .flatten()
-                .any(|m| m.state == PeerLeaseState::Mapped && !m.overlap(base, end).is_empty());
+                .any(|m| m.mapped_overlap(base, end).is_some());
             // Close stops channels and detaches the root below. Defer peer lease
             // release to that path so one timeout cannot abort the rest of close.
             if self.releasing_file && peer {
@@ -12591,6 +12597,63 @@ mod tests {
 
         tree.destroy(&mut pools);
         pools.pools.clear_and_free();
+    }
+
+    #[test]
+    fn close_clears_a_local_mapping_in_a_partially_retired_peer_window() {
+        for flush_ok in [true, false] {
+            let _tlb = if flush_ok { TlbInvalidateGuard::completes() } else { TlbInvalidateGuard::fails() };
+            let trees = PageTreesTestGuard::lock();
+            let token = 0xfeed_1004;
+            let base = 0x2_0000_0000;
+            let word = usize::BITS as usize;
+            let pages = word + 2;
+            let hole = base + (word as u64 - 1) * PAGE_4K;
+            let mut tree = SysmemPageTree::new();
+            tree.token = token;
+            tree.gpu_id = 0x2800;
+            tree.active = true;
+            assert_eq!(tree.alloc_page(0), Some(0));
+
+            // Retire two pages across a bitmap word boundary, leaving both ends live.
+            let mapping = PeerMapping {
+                requester_session: 1,
+                owner_session: 1,
+                pin: None,
+                va: base,
+                window: PeerDmaWindow { bar_phys: 0, dma: 0, bytes: pages as u64 * PAGE_4K },
+                owner: ptr::null_mut(),
+                remaining: pages,
+                retired: KernelVec::new_zeroed(2).unwrap(),
+                state: PeerLeaseState::Mapped,
+            };
+            assert!(tree.peer_mappings.push(Some(mapping)).is_some());
+            assert!(tree.finish_peer_unmap(hole, hole + 2 * PAGE_4K, true, true));
+            for va in [hole, hole + PAGE_4K] {
+                assert!(tree.map_page_4k(va, va, false, Protection::ReadWrite, false));
+            }
+            let (pt, off) = tree.pte_slot_4k(hole, SplitTlb::Locked).unwrap();
+            assert_ne!(tree.read64(pt, off).unwrap(), 0);
+            trees.push(tree);
+            let mut backend = KernelUvmBackend { releasing_file: true, ..Default::default() };
+            let live = backend.unmap_external_checked(token, base, PAGE_4K);
+            let reused = backend.unmap_external_checked(token, hole, 2 * PAGE_4K);
+            let tree = find_tree_mut(token).unwrap();
+            // The synthetic lease owns no DMA cookie, so release just its bitmap.
+            let mut mapping = tree.peer_mappings.as_mut_slice()[0].take().unwrap();
+            mapping.retired.clear_and_free();
+            assert_eq!(mapping.remaining, word);
+            assert!(mapping.state == PeerLeaseState::Mapped);
+            assert_eq!(live.unwrap(), UnmapOutcome::Ok);
+            assert_eq!(tree.read64(pt, off).unwrap(), 0);
+            assert_eq!(tree.read64(pt, off + 8).unwrap(), 0);
+            assert_eq!(tree.tlb_rollback_pending, !flush_ok);
+            assert_eq!(reused.unwrap(), if flush_ok {
+                UnmapOutcome::Ok
+            } else {
+                UnmapOutcome::PostUnmapUnconfirmed(nv_rs_core::rmapi::status::TIMEOUT)
+            });
+        }
     }
 
     #[test]

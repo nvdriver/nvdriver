@@ -61,6 +61,13 @@ mapping will succeed. Each native requester needs a DMA IOMMU domain.
 A missing or identity domain fails mapping with `-ERANGE` and logs
 `reason=domain`. Bidirectional access requires a DMA domain on both GPUs.
 
+The built-in UVM path creates and retires a separate DMA mapping for
+each requester. The external UVM bridge cannot represent those mappings
+with a peer aperture ID. Its `GetP2PCaps` query therefore reports no raw
+PCIe link for TU116, even when RM advertises a native CUDA route. The
+bridge cannot create a raw peer object or return peer aperture PTEs for
+that pair.
+
 The UVM bridge can query a duplicated video allocation's physical
 segments even when peer mapping is disabled. Those addresses describe
 the owner's backing. The query grants no peer access and supplies no
