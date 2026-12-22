@@ -20070,6 +20070,8 @@ mod tests {
         wr(&mut top, 4, subdev);
         wr(&mut top, 8, 0x2080_3d08);
         wr(&mut top, 24, 1);
+        // Not a status `pre` writes here, so the zero below is the handler's own write.
+        wr(&mut top, 28, ST_BUSY_RETRY);
         let mut params = [0xffu8; 1];
         let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
