@@ -1386,6 +1386,11 @@ fn sync_hwmon_after_power_limit_set(
             g.pwr_tgp_valid = true;
         }
         sync_hwmon_from_gsp_reply(node, gpu_id, 0x2080_a61f, &cap);
+        if g.pwr_tgp_valid && g.pwr_tgp_policy_idx == eff_policy_idx {
+            if let Some(mw) = nv_rs_core::rmapi::nvml_ctrl::parse_pmgr_pwr_limit_mw(&cap) {
+                crate::rmapi_node::publish_gsp_power_cap_mw(gpu_id, mw);
+            }
+        }
     }
 }
 

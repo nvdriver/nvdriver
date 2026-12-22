@@ -223,6 +223,8 @@ pub(crate) struct Ga10xVbiosFacts {
     pub(crate) ecc_capable: Option<bool>,
     pub(crate) pwr_limits: Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits>,
     pub(crate) chip_sku: [u8; 4],
+    /// GSP-RM was already running at this open, so the power cap in force is not the default.
+    pub(crate) reopened: bool,
 }
 
 /// Reads the VBIOS-derived facts a GSP-RM GPU publishes (`BIOSDATA` version, P0 clocks, perf
@@ -360,12 +362,23 @@ fn apply_ga10x_vbios_facts(facts: &mut GpuFacts, gpu_id: u32, vbios: &Ga10xVbios
     if let Some((version, oem)) = vbios.bios {
         facts.bios_version = version;
         facts.bios_oem_version = oem;
+        // Only a version that was read: after a failed first read the fields still hold the
+        // registration seed, which the procfs `Video BIOS:` line must not print.
+        facts.bios_version_read = true;
     }
-    facts.bios_version_read = true;
     facts.vbios_clocks = vbios.clocks;
     facts.perf_test_spec = vbios.perf_test_spec;
     facts.vbios_ecc_capable = vbios.ecc_capable;
-    if let Some(limits) = vbios.pwr_limits {
+    if vbios.reopened {
+        // GSP-RM kept running with the cap in force, which may be an operator's: record the
+        // envelope without publishing its default as the cap. A failed read keeps the last one.
+        if let Some(limits) = vbios.pwr_limits.filter(|limits| limits.is_ordered()) {
+            facts.vbios_pwr_limits = Some(limits);
+            if let Some(slot) = power_limit_slot(gpu_id, true) {
+                store_vbios_power_limits(slot, limits.min_mw, limits.default_mw, limits.max_mw);
+            }
+        }
+    } else if let Some(limits) = vbios.pwr_limits {
         facts.set_vbios_pwr_limits(limits);
         set_gpu_vbios_power_limits(gpu_id, limits.min_mw, limits.default_mw, limits.max_mw);
     } else {
@@ -722,6 +735,9 @@ pub(crate) unsafe fn ga10x_publish_telemetry(
     temp_max_c: u32,
     temp_crit_c: u32,
 ) {
+    if power_cap_mw != 0 {
+        publish_gsp_power_cap_mw(gpu_id, power_cap_mw);
+    }
     // GSP telemetry updates live samples; GSP memory-clock validity stays Unread.
     unsafe {
         if power_cap_mw != 0 || temp_max_c != 0 || temp_crit_c != 0 {
@@ -5375,17 +5391,22 @@ pub(crate) fn gpu_power_limit_mw(gpu_id: u32) -> u32 {
         .unwrap_or(0)
 }
 
+/// Stores `slot`'s VBIOS `PWR_POLICY` limits without touching the power cap.
+fn store_vbios_power_limits(slot: &PowerLimitSlot, min_mw: u32, default_mw: u32, max_mw: u32) {
+    // Publish `min`/`default` before `max` (Release) so readers loading `max` first
+    // with Acquire observe a consistent triplet.
+    slot.vbios_min_mw.store(min_mw, Ordering::Relaxed);
+    slot.vbios_default_mw.store(default_mw, Ordering::Relaxed);
+    slot.vbios_max_mw.store(max_mw, Ordering::Release);
+}
+
 /// Records VBIOS `PWR_POLICY` TGP limits `(min_mw, default_mw, max_mw)` for `gpu_id`
 /// and publishes `default_mw` to hwmon/rmapi when no user power limit has been set yet.
 #[cfg_attr(nv_rs_edu_guest, allow(dead_code))]
 #[inline]
 pub(crate) fn set_gpu_vbios_power_limits(gpu_id: u32, min_mw: u32, default_mw: u32, max_mw: u32) {
     if let Some(slot) = power_limit_slot(gpu_id, true) {
-        // Publish `min`/`default` before `max` (Release) so readers loading `max` first
-        // with Acquire observe a consistent triplet.
-        slot.vbios_min_mw.store(min_mw, Ordering::Relaxed);
-        slot.vbios_default_mw.store(default_mw, Ordering::Relaxed);
-        slot.vbios_max_mw.store(max_mw, Ordering::Release);
+        store_vbios_power_limits(slot, min_mw, default_mw, max_mw);
         if let Some(cap_mw) = retarget_user_limit(slot, min_mw, max_mw, Some(default_mw)) {
             publish_power_cap_mw(gpu_id, cap_mw);
         }
@@ -5420,6 +5441,15 @@ fn take_vbios_power_limits(slot: &PowerLimitSlot) -> bool {
     slot.vbios_min_mw.store(0, Ordering::Relaxed);
     slot.vbios_default_mw.store(0, Ordering::Relaxed);
     had
+}
+
+/// Publishes the cap GSP-RM reports for its TGP policy to the RM API side (the `power` procfs
+/// file), so it follows a limit change instead of keeping the VBIOS default a boot published.
+/// hwmon gets the same reading through its own sample.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn publish_gsp_power_cap_mw(gpu_id: u32, cap_mw: u32) {
+    // SAFETY: plain values; the C side looks the GPU up under its own lock.
+    unsafe { nv_rs_rmapi_set_power_cap_mw(gpu_id, cap_mw) };
 }
 
 /// Publishes `cap_mw` as `gpu_id`'s power cap to the RM API side and to hwmon (`power1_cap`).
@@ -7332,9 +7362,43 @@ fn ga10x_facts_publishes_vbios_facts_from_prom() {
     );
     assert_eq!((revision, oem), (0x0102_0304, 0x02));
 
-    // The published fields are the reader's: clearing the snapshot clears the stale record.
+    unsafe extern "C" {
+        fn nv_rs_test_last_power_cap_mw() -> u32;
+    }
+    // SAFETY: the test stub returns a plain value; the kernel unit tests run single-threaded.
+    let published_cap = || unsafe { nv_rs_test_last_power_cap_mw() };
+    assert_eq!(published_cap(), 260_000, "a boot publishes the VBIOS default");
+
+    // The cap GSP-RM reports replaces the default; a poll that read no cap keeps the last one.
+    for (reported, expected) in [(200_000, 200_000), (0, 200_000)] {
+        // SAFETY: the test holds the engine pool lock and is the only user of the node.
+        unsafe {
+            ga10x_publish_telemetry(gpu_id, None, None, None, None, None, None, reported, 0, 0)
+        };
+        assert_eq!(published_cap(), expected);
+    }
+
+    // A reopen of a running GSP-RM keeps the cap in force, whether or not the read succeeds.
     let empty = crate::rmapi_node::Ga10xVbiosFacts::default();
     let facts = unsafe { (*raw).gpus.facts_mut(gpu_id) }.expect("facts");
+    facts.power_limit_mw = 180_000;
+    publish_power_cap_mw(gpu_id, 180_000);
+    for read in [vbios, empty] {
+        let reopen = crate::rmapi_node::Ga10xVbiosFacts { reopened: true, ..read };
+        apply_ga10x_vbios_facts(facts, gpu_id, &reopen);
+        assert_eq!(facts.power_limit_mw, 180_000);
+        assert_eq!(published_cap(), 180_000);
+        assert_eq!(facts.vbios_pwr_limits, Some(expected_limits));
+        assert_eq!(gpu_vbios_power_limits(gpu_id), Some(expected_limits));
+        assert_eq!((facts.bios_version, facts.bios_version_read), (0x0102_0304, true));
+    }
+
+    // A first open whose reads all fail leaves the seed version marked as not read.
+    let mut unread = GpuFacts::new(0x1620_00a1, 0x1e30_10de, 0x12ba_10de, 0xa1);
+    apply_ga10x_vbios_facts(&mut unread, 0xec00_0e31, &empty);
+    assert!(!unread.bios_version_read);
+
+    // The published fields are the reader's: clearing the snapshot clears the stale record.
     apply_ga10x_vbios_facts(facts, gpu_id, &empty);
     assert_eq!(facts.vbios_clocks, None);
     assert_eq!(facts.perf_test_spec, None);

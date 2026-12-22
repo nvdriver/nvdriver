@@ -6353,7 +6353,9 @@ fn open_vbios(pci: *mut c_void, gpu_id: u32) -> Result<crate::rmapi_node::Ga10xV
     if get(gpu_id).is_none() {
         return boot(pci, gpu_id);
     }
-    Ok(unsafe { crate::rmapi_node::ga10x_read_vbios_facts(pci) })
+    let mut vbios = unsafe { crate::rmapi_node::ga10x_read_vbios_facts(pci) };
+    vbios.reopened = true;
+    Ok(vbios)
 }
 
 pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {

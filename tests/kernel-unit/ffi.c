@@ -158,10 +158,13 @@ void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 te
 {
     (void)gpu_id; (void)power_cap_mw; (void)temp_max_c; (void)temp_crit_c;
 }
+static u32 last_power_cap_mw;
 void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw)
 {
-    (void)gpu_id; (void)power_cap_mw;
+    (void)gpu_id;
+    last_power_cap_mw = power_cap_mw;
 }
+u32 nv_rs_test_last_power_cap_mw(void) { return last_power_cap_mw; }
 void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff)
 {
     (void)gpu_id; (void)gc6; (void)gcoff;
