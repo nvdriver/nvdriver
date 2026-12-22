@@ -143,8 +143,8 @@ kernel, 220 W cap, fan 98–100 %; see the TU102 field report, PR #1861 and foll
   **545.1 GB/s** (+6.6 %), fp32 15857.2 at the 220 W cap (66–72 °C), no Xid. Stock 620 with application
   profile key `0x166c5e=0` gave 659.1 / 545.5.
 - The CUDA matrix additionally showed the CUDA limit control dominates the stock default P2 behaviour; the
-  approved live probe below confirmed that the offset parameters are no-ops on this TU102 card because
-  their VBIOS bounds are `[0, 0]` kHz.
+  approved live probe below found no effect from the offset parameters on this TU102 card, whose VBIOS
+  bounds are `[0, 0]` kHz.
 
 Why power cap matters: fp32 GEMM already draws 214–223 W at P0, so the board is power-bound and GSP-RM
 backs clocks off to stay inside the cap; a GPC V/F offset moves the target curve but is expected to yield
@@ -172,21 +172,21 @@ The first live step was **Probe 1 — does TU102 expose the clock domains at all
 the approved probe): dmesg was expected to show `GSP clock VBIOS bounds gpc ...` and `... mclk ...`
 and `GSP clock offsets (gpc_khz, mclk_khz, mask, status)` with status 0 and the mask bits set (current
 master logs these at `ga10x.rs:1364-1387` and `:1472-1479`). The probe observed both bounds logs with
-`[0, 0]` kHz bounds; the clamped offsets
-therefore produced `patched_mask == 0`, no SET_CONTROL and no offsets log. A missing offsets log alone does
+`[0, 0]` kHz bounds and no offsets log, so no SET_CONTROL was sent; whether GET_CONTROL succeeded and the
+offsets were clamped to zero was not recorded. A missing offsets log alone does
 not prove domain absence (zero bounds clamp to the same outcome, and a failed RPC or GET_CONTROL also emits
 no offsets log): diagnose each domain from its bounds log and distinguish an RPC failure from a zero clamp.
-With both domains present and zero-bounded, the remaining offset arms are no-ops on this card and no further
-negative experiments are needed.
+With both domains present and zero-bounded, the remaining offset arms cannot apply an offset on this card and
+no further negative experiments are needed.
 
 | Arm | Parameters (in addition to defaults above) | Expected | Risk / note |
 |---|---|---|---|
 | 0 | none (baseline, already have) | 610.6 / 511.2 / 15996 | none |
 | 1 | `disable_cuda_p2=1` | P0/7000, 658.7 / 545.1 (re-verify) | low; proven |
-| 2 | `disable_cuda_p2=1 mem_clk_offset_mhz=500` | probe saw `[0, 0]` MCLK bounds, so clamped to 0 with no bandwidth change | low–med; probe 1 |
+| 2 | `disable_cuda_p2=1 mem_clk_offset_mhz=500` | probe saw `[0, 0]` MCLK bounds, so no offset applied and no bandwidth change | low–med; probe 1 |
 | 3 | `disable_cuda_p2=1 mem_clk_offset_mhz=1000` | further bandwidth only with nonzero MCLK headroom (none on this card) | med |
-| 4 | `disable_cuda_p2=1 gpc_clk_offset_mhz=100` | fp32 ≈0 at 220 W; probe saw `[0, 0]` GPC bounds (clamped to 0) | med; stability |
-| 5 | `disable_cuda_p2=1 gpc_clk_offset_mhz=100 mem_clk_offset_mhz=500` | combined conservative step (clamped to 0 on this card) | med |
+| 4 | `disable_cuda_p2=1 gpc_clk_offset_mhz=100` | fp32 ≈0 at 220 W; probe saw `[0, 0]` GPC bounds (no offset applied) | med; stability |
+| 5 | `disable_cuda_p2=1 gpc_clk_offset_mhz=100 mem_clk_offset_mhz=500` | combined conservative step (zero bounds on this card) | med |
 | 6 | live NVML `-lgc/-lmc` on a running session (no reload) | informational: whether 580 GSP-RM Turing accepts live controls | low |
 
 When changing offsets without a reload, use this procedure for every arm. Reading a parameter back shows
@@ -195,20 +195,24 @@ the requested value, not what the GPU has applied: sysfs writes are synced by an
 throughout (persistence mode on), and apply one change at a time `[A]`:
 
 1. **Clear the memory offset.** Write `mem_clk_offset_mhz=0`. Then read `mem_clk_offset_map` under
-   `/sys/module/nvidia_rs/parameters/`: an entry for the tested GPU (`0000:01:00.0` or `01:00.0`) overrides
-   the global value (`ga10x.rs:274-291`), so remove it. Write the map back without that entry but with the
-   entries of any other GPU, since an empty line would remove those too. Confirm the clear (below).
+   `/sys/module/nvidia_rs/parameters/`. A full entry (`0000:01:00.0`) or a short one (`01:00.0`) overrides the
+   global value for the tested GPU. A short entry also matches the same bus and device in every other PCI
+   domain (`hbm_clock.rs:2100-2126`), so keep it. If any entry matches, write the map back with all other
+   entries unchanged and `0000:01:00.0=0` at the end, replacing any full entry for this GPU: the last match
+   wins. Confirm the clear (below).
 2. **Then clear the GPC offset** the same way, with `gpc_clk_offset_mhz` and `gpc_clk_offset_map`, and confirm
-   it. The global value goes first in both steps because removing an entry applies it. Memory goes first
-   because a new GPC value could otherwise be applied together with the previous arm's memory value. A value
-   left by an earlier arm persists: running arm 4 directly after arm 3 without these steps leaves memory at
-   `1000` and tests both offsets.
-3. **Write the arm's non-zero offsets**, one at a time, confirming each before the next.
-4. **Read back** both global parameters and both maps, then measure.
+   it. Memory goes first because a new GPC value could otherwise be applied together with the previous arm's
+   memory value. A value left by an earlier arm persists: running arm 4 directly after arm 3 without these
+   steps leaves memory at `1000` and tests both offsets.
+3. **Write the arm's non-zero offsets**, one at a time, confirming each before the next. If the map has an
+   entry for the tested GPU, put the value in the final `0000:01:00.0` entry, because the global value is
+   ignored for that GPU. Otherwise write the global parameter.
+4. **Read back** both global parameters and both maps (the last matching map entry wins over the global
+   value), then measure.
 
 To confirm a write, look for a new dmesg line `GSP clock offsets (gpc_khz, mclk_khz, mask, status)` logged
-after it (`ga10x.rs:1472-1479`) with the tested GPU's PCI address in its prefix: a global write syncs every
-active GPU, and each logs its own line. Its fields are hexadecimal. The mask must include the domain written (`1`
+after it (`ga10x.rs:1472-1479`) with the tested GPU's PCI address in its prefix: a write syncs every active
+GPU, and each GPU that sends a change logs its own line. Its fields are hexadecimal. The mask must include the domain written (`1`
 GPC, `2` memory), the status must be `0`, and that domain's kHz value must be `0` for a clear or the
 expected clamped value otherwise (GPC `+100` MHz is `186a0`; memory `500` is `3d090`). A domain not in
 the mask was not written by that sync, whatever its kHz field shows.
@@ -248,11 +252,11 @@ userspace/GSP-RM, fan 100 %, `-pm 1` + `-pl 220` read back as 220 W, abort at >=
 
 - `0x2080_9029` returns both programmable domains (GPCCLK index 0, MCLK index 1), but their
   `freq_delta_min_khz..freq_delta_max_khz` bounds are **0..0 kHz** on this TU102 card/VBIOS/GFW.
-  `DomainRange::clamp_khz` therefore clamps the requested +500 MHz effective MCLK / +100 MHz GPCCLK
-  offsets to 0 kHz; `patch_control_offsets` produces `patched_mask = 0`, so no `0x2080_d031` SET_CONTROL is
-  sent. The missing `GSP clock offsets ...` log line is consistent with `patched_mask == 0`; the zero
-  bounds logs above, not the missing offsets log, establish the zero clamp.
-- Within noise the three arms are identical, confirming the parameters are silent no-ops here. No Xid,
+  With these bounds `DomainRange::clamp_khz` would clamp the requested +500 MHz effective MCLK / +100 MHz
+  GPCCLK offsets to 0 kHz. The logs do not show that this happened: `0x2080_9030` GET_CONTROL status was not
+  recorded, and both a failed GET_CONTROL and a zero clamp send no `0x2080_d031` SET_CONTROL and log no
+  `GSP clock offsets ...` line. The result is "bounds `[0, 0]`, nothing sent".
+- Within noise the three arms are identical: the parameters had no measurable effect here. No Xid,
   MMU fault, RC, CUDA error or temperature abort occurred; teardown was clean (`rmmod` 0, `fwsec-sb` 0 0,
   `booter-unload` result 0, WPR2 hi 0) and stock 580.178.04 restored.
 - This matches the earlier `[T]` observation that the Quadro RTX 6000 offers a `0 - 0` clock-offset range
