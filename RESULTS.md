@@ -831,3 +831,14 @@ word); disable countdown rewrite to isolate the class-swap variable.
   the blocker — FE wedges at/before the first method regardless of class. Next: probe 19 walks
   entry0's own pushbuffer VA 0x200200000 (never verified mapped; probe10 walked 0x202b00000)
   and dumps FE bundle state vs test channel.
+
+### Probe 19 (c6786df8, module 2026-12-22-1946) — pushbuffer/sema VAs ARE mapped; stall FE-internal
+- Poll walks at the stall (notes 0x4d58_02e4+ pushbuffer VA 0x2_00200000, 0x02f4+ sema page
+  0x2_02a0f000) are stable and valid: PDE present, small PTE valid=1, aperture=2 (SysMemCoh),
+  kind=0, privilege=1; pushbuffer PTE raw 0x00000004_00fc0003 -> IOVA 0xfc000000; sema PTE raw
+  0x00000004_00fbf0f3 -> IOVA 0xfbf0f000. So entry0's page and the semaphore page were never
+  missing from the tree PDB — the unmapped-pushbuffer hypothesis is dead. CU SMOKE rc=124
+  unchanged, GP_PUT=GP_GET=1 frozen. Host restored golden (llama active, bindings golden,
+  /health ok, /dev/vfio 755). Next: FE/GR resident-state dump at the stall vs the working
+  test channel (bundle address/state regs), and remove the probe-18 class swap (proven not
+  the blocker; keep the pushbuffer stock).
