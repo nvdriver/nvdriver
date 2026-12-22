@@ -189,18 +189,28 @@ modprobe.d file while doing manual loads (direct `insmod` is unaffected).
 
 ### Clean unload and restoring stock
 
+First stop every process using the GPU, including `nvidia-persistenced` and `nvdriver-tune.service` if they
+are running. Then use one of the two paths below.
+
+**Remove an `./install.sh` installation.** Run `sudo ./uninstall.sh`. It removes the `/dev/nvidia*` bind
+mounts, unbinds the GPUs, unloads the companion modules and `nvidia_rs`, and removes the installed modules and
+host configuration. Read its warnings: a module that is still in use stays loaded until the next boot.
+
+**Unload only (for example after a manual load).** Remove the device aliases first, then the companion modules
+(`./install.sh` may have loaded DRM, modeset, peermem or bridge modules), then unbind and unload `nvidia_rs`:
+
 ```sh
+sudo bash tools/bind_dev_nodes.sh --unbind
+for m in nvidia_rs_drm nvidia_rs_modeset nvidia_rs_peermem nvidia_rs_modeset_bridge nvidia_rs_uvm_bridge; do
+  if [ -d "/sys/module/$m" ]; then sudo rmmod "$m"; fi
+done
 echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null
 sudo rmmod nvidia_rs
 ```
 
-Unbind first: the runtime worker keeps a module reference while a GPU is bound.
-
-If the one-command installer loaded the companion modules (`nvidia_rs_drm`, `nvidia_rs_modeset`,
-`nvidia_rs_peermem`, or the UVM/modeset bridges), `rmmod nvidia_rs` fails while they remain loaded. Run
-`sudo ./uninstall.sh` before a raw unload, or unload the companions first in reverse dependency order
-(`nvidia_rs_drm`, `nvidia_rs_modeset`, `nvidia_rs_peermem`, `nvidia_rs_modeset_bridge`,
-`nvidia_rs_uvm_bridge`), then `sudo rmmod nvidia_rs`.
+A raw `rmmod` without the `--unbind` step leaves the bind mount on `/dev/nvidia-uvm`, so stock UVM cannot
+use that path again. Unbind the GPU before `rmmod nvidia_rs`: the runtime worker keeps a module reference
+while a GPU is bound.
 
 Before loading the stock driver again, remove any boot policy that keeps it out. A trial install
 (`AUTOLOAD=0`, the default) leaves the stock modules loadable. An `AUTOLOAD=1` install writes
@@ -337,7 +347,7 @@ runs matched stock read/copy bandwidth.
 
 ### 6.4 Clean unload check
 
-Unbind and `rmmod nvidia_rs` (Section 4), then confirm `dmesg` has no `Xid`, `BUG:`, `Oops`, `WARNING:` or
+Unload `nvidia_rs` as described in Section 4, then confirm `dmesg` has no `Xid`, `BUG:`, `Oops`, `WARNING:` or
 hung-task lines from the run, and that the stock modules load and enumerate the card again without a reboot.
 
 ---
@@ -423,7 +433,7 @@ hung-task lines from the run, and that the stock modules load and enumerate the 
 | `cuInit` returns 999 while `nvidia-smi` works, especially as root in a VFIO guest | CUDA's UVM sysfs probe could not find `/sys/module/nvidia_uvm/initstate`. The link is on by default (`uvm_sysfs_compat=1`) when `nvidia_rs` owns major 195; if it was turned off with `uvm_sysfs_compat=0`, load `nvidia_rs` with `uvm_sysfs_compat=1`, or run the workload through `tools/rmapi_namespace_launcher.py` per [docs/INSTALL.md](INSTALL.md) Troubleshooting. |
 | `Failed to initialize NVML: GPU access blocked by the operating system` | The NVIDIA userspace library did not see `/sys/module/nvidia/initstate == "live"`, usually because `nvidia_rs` does not own `/dev/nvidia*` or stock `nvidia` reloaded. Follow the namespace-launcher / modprobe steps in [docs/INSTALL.md](INSTALL.md) Troubleshooting. |
 | Manual `insmod nvidia_rs.ko` fails with `File exists`, or your parameters were ignored | A `/dev/nvidia*` open auto-modprobed `nvidia_rs` with default options (after `install.sh` wrote the char-major alias). Stop holders, use `tools/dev_reload.sh` with `NV_RS_DEV_RELOAD_BDF`, check `/sys/module/nvidia_rs/parameters/`, or temporarily add `install nvidia_rs /bin/false` to modprobe.d for manual loads. |
-| `rmmod nvidia_rs` reports the module is in use | A process still holds `/dev/nvidia*` (CUDA, `nvidia-smi`, containers, or a session node). Stop it, unbind the GPU first (`echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/unbind`, replacing the address with your GPU's PCI address), then `rmmod nvidia_rs`. |
+| `rmmod nvidia_rs` reports the module is in use | A process still holds `/dev/nvidia*` (CUDA, `nvidia-smi`, containers, or a session node). A loaded companion module (`nvidia_rs_drm`, `nvidia_rs_modeset`, a bridge) also holds it. Stop the processes, then follow the unload order in Section 4: device aliases, companion modules, GPU unbind, `rmmod nvidia_rs`. |
 | First open with `ga10x_gsp=0 gsp_abi=620` stops after stage 2 with `ETIMEDOUT`; or `ga10x_gsp_rm=615` is refused | The `gsp_bringup` 620 arm is not wired and GMCAPI profiles are AD10x-only on `master`. Use the default `ga10x_gsp=1 ga10x_gsp_rm=580` with a 580 GSP-RM image; the unmerged #1818 stack uses `ga10x_gsp=1 ga10x_gsp_rm=620.73.04` instead (Section 2). |
 | `RM_MAP_MEMORY ... status=0x1f` during a second context or concurrent encoder | On earlier trees a video object was placed above the 256 MiB static BAR1 window. Current `master` enables hybrid dynamic BAR1 on non-ReBAR MMU v2 GSP-RM GPUs ([#1913](https://github.com/nvdriver/nvdriver/pull/1913)); check dmesg for a BAR1 fallback, and note that one context per process works. See Section 8. |
 | Cold boot halts with `booter-load ... mbox0 = 0xb` on a laptop/MX Turing part | Open issue [#1252](https://github.com/nvdriver/nvdriver/issues/1252) (reported on TU117M/TU116/TU106M). Desktop cards did not show it in the TU117 report. |
