@@ -2444,7 +2444,9 @@ impl<A: RmAlloc> Table<A> {
         };
         let mut result =
             image::directory_words(base, limit, &mut |op| apply(engine, gpu, instance, op));
-        if result == status::OK {
+        // Maxwell MMU v1 has no subcontext table (`_nv040836rm` writes only the directory);
+        // writing PDB words at +0x2a0 corrupts fields the FE reads there (pr1623 approach, MIT).
+        if result == status::OK && !maxwell {
             result = image::subcontext_words(&space_of, &mut |op| apply(engine, gpu, instance, op));
         }
         engine.instance_end(gpu, instance, Phase::Directory);
