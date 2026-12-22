@@ -154,7 +154,7 @@ mod kernel_alloc {
 
 static EMPTY: Node = Node::new();
 #[cfg(not(nv_rs_edu_guest))]
-static mut LIVE_ENGINES: LiveEnginePool = LiveEnginePool::new();
+pub(crate) static mut LIVE_ENGINES: LiveEnginePool = LiveEnginePool::new();
 
 /// Caller holds the RM API node lock and has no outstanding borrow of the live engines.
 #[cfg(not(nv_rs_edu_guest))]

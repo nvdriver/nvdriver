@@ -7,6 +7,7 @@
 use crate::irq::{IrqCallbacks, NONE, WAKE_THREAD};
 use crate::kernel_vec::KernelVec;
 use core::ffi::c_void;
+use core::ptr;
 use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
@@ -4651,6 +4652,29 @@ impl LiveEngine {
                     out.status = NvStatus::INSUFFICIENT_RESOURCES;
                     out.step = NOTE_STEP_RUNTIME_SETUP;
                 }
+                // Bring-up probe: stash the aliased compute method-init list
+                // (0xb197 -> 0xb1c0 per entry) for the poll-path live replay.
+                if out.status == NvStatus::OK {
+                    let dst = unsafe { &mut *ptr::addr_of_mut!(ALIAS_LIST) };
+                    let mut n = 0usize;
+                    for chunk in lists.sw_method_init.as_chunks::<8>().0 {
+                        let addr = u32::from_le_bytes([
+                            chunk[0], chunk[1], chunk[2], chunk[3],
+                        ]);
+                        if addr as u16 != 0xb197 || n + 8 > dst.len() {
+                            continue;
+                        }
+                        let hi = addr & 0xffff_0000;
+                        let aliased = hi | 0xb1c0;
+                        let data = [
+                            chunk[4], chunk[5], chunk[6], chunk[7],
+                        ];
+                        dst[n..n + 4].copy_from_slice(&aliased.to_le_bytes());
+                        dst[n + 4..n + 8].copy_from_slice(&data);
+                        n += 8;
+                    }
+                    ALIAS_LEN.store(n as u32, Ordering::Relaxed);
+                }
                 out
             }
             _ => nv_rs_core::gpu::gr_golden::GoldenOutcome {
@@ -5450,6 +5474,9 @@ impl LiveEngine {
                     }
                     // Bring-up probe: PB0 bisect patch (countdown -> sema tail), once.
                     crate::uvm_node::debug_patch_pb0(self.gpu_id);
+                    // Bring-up probe: one-shot live replay of the aliased compute
+                    // method-init list while the compute ctx is current.
+                    crate::rmapi_engine::debug_alias_compute_replay(self.gpu_id);
                     // Bring-up experiment: FE_CTXSW_HALT bit11 (0x800) reads set in
                     // every poll while GET==1 — clear it so FE can proceed (golden
                     // writes 0 during replay). Note 0b6e counts clears.
@@ -5820,6 +5847,52 @@ pub struct GoldenFeed<'a> {
 /// Bring-up probe: per-run Report note offset (graphics 0, compute 0x800) so the
 /// two runs' report blocks don't overwrite each other.
 static TEST_REPORT_OFFSET: AtomicU32 = AtomicU32::new(0);
+
+/// Bring-up probe: aliased compute-class sw_method_init list (class bytes
+/// rewritten 0xb197 -> 0xb1c0), stashed at golden creation for a one-shot
+/// live replay from the poll path while the compute ctx is current.
+static mut ALIAS_LIST: [u8; 0x2b00] = [0; 0x2b00];
+static ALIAS_LEN: AtomicU32 = AtomicU32::new(0);
+
+/// One-shot live replay of the aliased compute method-init list via the FE
+/// METHOD trigger, called from the poll block while the compute channel is
+/// stalled. Note 0x4d58_0bd1 = entry count replayed.
+pub(crate) fn debug_alias_compute_replay(gpu_id: u32) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    static DONE: AtomicBool = AtomicBool::new(false);
+    if DONE.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    let len = ALIAS_LEN.load(Ordering::Relaxed) as usize;
+    if len == 0 || len > 0x2b00 {
+        return;
+    }
+    // SAFETY: module-lifetime static, single-writer at creation, read here.
+    let list = unsafe { core::slice::from_raw_parts(ptr::addr_of!(ALIAS_LIST).cast::<u8>(), len) };
+    let mut last_data = 0u32;
+    let mut first = true;
+    let mut count = 0u32;
+    for chunk in list[..len].as_chunks::<8>().0 {
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        if first || data != last_data {
+            self_note(gpu_id, nv_rs_core::gpu::gr_golden::FE_METHOD_DATA, data);
+            last_data = data;
+            first = false;
+        }
+        self_note(gpu_id, nv_rs_core::gpu::gr_golden::FE_METHOD_ADDR, addr | 0x8000_0000);
+        count += 1;
+    }
+    self_note(gpu_id, 0x4d58_0bd1, count);
+}
+
+fn self_note(gpu_id: u32, reg: u32, value: u32) {
+    unsafe {
+        if let Some(eng) = (&*core::ptr::addr_of!(crate::rmapi_node::LIVE_ENGINES)).by_gpu(gpu_id) {
+            eng.wr32(u64::from(reg), value);
+        }
+    }
+}
 
 impl nv_rs_core::gpu::test_channel_gm200::Report for LiveEngine {
     fn report(&mut self, index: usize, value: u32) {
