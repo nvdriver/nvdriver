@@ -194,21 +194,21 @@ the requested value, not what the GPU has applied: sysfs writes are synced by an
 (`gpu_owner.c:846-861`) that can run between two writes, and the sync can fail. Keep the GPU open
 throughout (persistence mode on), and apply one change at a time `[A]`:
 
-1. **Clear the memory offset.** Write `mem_clk_offset_mhz=0`. Then read `mem_clk_offset_map` under
-   `/sys/module/nvidia_rs/parameters/`. A full entry (`0000:01:00.0`) or a short one (`01:00.0`) overrides the
-   global value for the tested GPU. A short entry also matches the same bus and device in every other PCI
-   domain (`hbm_clock.rs:2100-2126`), so keep it. If any entry matches, write the map back with all other
-   entries unchanged and `0000:01:00.0=0` at the end, replacing any full entry for this GPU: the last match
-   wins. Confirm the clear (below).
-2. **Then clear the GPC offset** the same way, with `gpc_clk_offset_mhz` and `gpc_clk_offset_map`, and confirm
-   it. Memory goes first because a new GPC value could otherwise be applied together with the previous arm's
-   memory value. A value left by an earlier arm persists: running arm 4 directly after arm 3 without these
-   steps leaves memory at `1000` and tests both offsets.
-3. **Write the arm's non-zero offsets**, one at a time, confirming each before the next. If the map has an
-   entry for the tested GPU, put the value in the final `0000:01:00.0` entry, because the global value is
-   ignored for that GPU. Otherwise write the global parameter.
-4. **Read back** both global parameters and both maps (the last matching map entry wins over the global
-   value), then measure.
+Write only the per-GPU maps, `mem_clk_offset_map` and `gpc_clk_offset_map` under
+`/sys/module/nvidia_rs/parameters/`, and leave `mem_clk_offset_mhz` and `gpc_clk_offset_mhz` unchanged: a
+global write changes the target of every GPU that has no matching map entry. To set a value for the tested
+GPU, read the map, remove any full entry for this GPU (`0000:01:00.0`), and write the map back with
+`0000:01:00.0=<MHz>` at the end. Keep all other entries, including a short one (`01:00.0`), which also matches
+the same bus and device in other PCI domains. The last match wins (`hbm_clock.rs:2100-2126`), and a map entry
+overrides the global value.
+
+1. **Clear the memory offset:** set `0` in `mem_clk_offset_map` and confirm the clear (below).
+2. **Then clear the GPC offset** the same way in `gpc_clk_offset_map`, and confirm it. Memory goes first
+   because a new GPC value could otherwise be applied together with the previous arm's memory value. A value
+   left by an earlier arm persists: running arm 4 directly after arm 3 without these steps leaves memory at
+   `1000` and tests both offsets.
+3. **Set the arm's non-zero offsets** in the maps, one at a time, confirming each before the next.
+4. **Read back** both maps, then measure.
 
 To confirm a write, look for a new dmesg line `GSP clock offsets (gpc_khz, mclk_khz, mask, status)` logged
 after it (`ga10x.rs:1472-1479`) with the tested GPU's PCI address in its prefix: a write syncs every active
