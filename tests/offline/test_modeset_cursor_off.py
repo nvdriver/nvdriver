@@ -106,6 +106,7 @@ struct nv_rs_kms_head_state {
 
 struct nv_rs_kms_device {
     struct mutex commit_lock;
+    bool removing;
     u8 *disp_bar0;
     bool hw_channels_ready;
     bool cursor_ready[4];
@@ -121,6 +122,11 @@ static int g_cursor_push_calls = 0;
 static u32 g_last_hbase = 0;
 static int g_core_kickoffs = 0;
 static int g_cursor_moves = 0;
+
+static bool kms_dev_removing_locked(const struct nv_rs_kms_device *dev) {
+    assert(nv_rs_kms_lock.held > 0);
+    return dev->removing;
+}
 
 static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {
     return dev->caps.core_channel_class >= 0xc97dU;
@@ -243,6 +249,16 @@ int main(void) {
     g_dev.caps.core_channel_class = 0xc97dU;
     assert(nv_rs_modeset_set_cursor_image(&f, &p) == 0);
     assert(g_last_hbase == 0x2800U);
+
+    /* Step 6: GPU-removal early admission cutoff under commit_lock. */
+    g_dev.removing = true;
+    int kicks_before = g_core_kickoffs;
+    assert(nv_rs_modeset_set_cursor_image(&f, &p) == -ENODEV);
+    assert(g_core_kickoffs == kicks_before);
+    assert(nv_rs_modeset_owner_lock.held == 0);
+    assert(f.lock.held == 0);
+    assert(g_dev.commit_lock.held == 0);
+    assert(nv_rs_kms_lock.held == 0);
     return 0;
 }
 """

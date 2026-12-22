@@ -10963,24 +10963,25 @@ static int nv_rs_modeset_authorize_disp_head_locked(struct nv_rs_modeset_file *f
 	struct nv_rs_kms_device_slot *dev;
 	struct nv_rs_kms_device *kms_dev;
 	bool authorized = false;
+	bool removing = false;
+	u32 head_dpy_mask = 0;
 
 	dev = nv_rs_modeset_find_device_locked(f, device_handle);
 	if (!dev || disp_handle < 1u || disp_handle > dev->num_disps ||
 	    head >= dev->num_heads || head >= NV_RS_KMS_MAX_HEADS)
 		return -EINVAL;
 	kms_dev = dev->kms_dev;
+	if (kms_dev) {
+		mutex_lock(&nv_rs_kms_lock);
+		removing = kms_dev_removing_locked(kms_dev);
+		head_dpy_mask = kms_dev->heads[head].hw_dpy_id ?
+				kms_dev->heads[head].hw_dpy_id :
+				kms_dev->heads[head].dpy_id;
+		mutex_unlock(&nv_rs_kms_lock);
+	}
 	if (nv_rs_modeset_is_owner_locked(f, dev)) {
 		authorized = true;
 	} else if (allow_layer_perms) {
-		u32 head_dpy_mask = 0;
-
-		if (kms_dev) {
-			mutex_lock(&nv_rs_kms_lock);
-			head_dpy_mask = kms_dev->heads[head].hw_dpy_id ?
-					kms_dev->heads[head].hw_dpy_id :
-					kms_dev->heads[head].dpy_id;
-			mutex_unlock(&nv_rs_kms_lock);
-		}
 		if (nv_rs_nvkms_perm_has_head((u64)(uintptr_t)f, dev->rm_device_id,
 					      disp_handle - 1u, head, head_dpy_mask,
 					      1u /* main layer */) != 0)
@@ -10988,9 +10989,10 @@ static int nv_rs_modeset_authorize_disp_head_locked(struct nv_rs_modeset_file *f
 	}
 	if (!authorized)
 		return -EPERM;
-	if (!kms_dev)
+	if (!kms_dev || removing)
 		return -ENODEV;
-	*out_kms_dev = kms_dev;
+	if (out_kms_dev)
+		*out_kms_dev = kms_dev;
 	return 0;
 }
 
@@ -10999,6 +11001,7 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 {
 	u32 req[4] = { 0, 0, 0, 0 }; /* deviceHandle, dispHandle, head, surfaceHandle */
 	struct nv_rs_kms_device *kms_dev = NULL;
+	bool removing = false;
 	u32 zero = 0;
 	int rc;
 
@@ -11025,7 +11028,10 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 		return -EINVAL;
 	}
 	mutex_lock(&kms_dev->commit_lock);
-	if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
+	mutex_lock(&nv_rs_kms_lock);
+	removing = kms_dev_removing_locked(kms_dev);
+	mutex_unlock(&nv_rs_kms_lock);
+	if (removing || !kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
 	    !kms_dev->cursor_ready[req[2]]) {
 		rc = -ENODEV;
 	} else if (req[3] == 0) {
@@ -11147,6 +11153,7 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 	u32 req[3] = { 0, 0, 0 };
 	u32 in_surf = 0, out_surf = 0;
 	u8 in_en = 0, out_en = 0;
+	struct nv_rs_kms_device_slot *dev;
 	struct nv_rs_kms_device *kms_dev = NULL;
 	u32 zero = 0;
 	int rc;
@@ -11165,33 +11172,41 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 	memcpy(&out_surf, req_buf + 40u, 4u);
 	out_en = req_buf[52u];
 	/* Hold owner_lock -> f->lock -> commit_lock -> nv_rs_kms_lock continuously across
-	 * head/display-scoped authorization, surface lookup, and Core LUT update. */
+	 * head/display-scoped authorization, removal check, surface lookup, and Core LUT update. */
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	mutex_lock(&f->lock);
-	rc = nv_rs_modeset_authorize_disp_head_locked(f, req[0], req[1], req[2], true, &kms_dev);
-	if (rc) {
-		mutex_unlock(&f->lock);
-		mutex_unlock(&nv_rs_modeset_owner_lock);
-		return rc;
-	}
-	if ((in_surf != 0 && !nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], in_surf)) ||
-	    (out_surf != 0 && !nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], out_surf))) {
+	dev = nv_rs_modeset_find_device_locked(f, req[0]);
+	if (!dev || req[1] < 1u || req[1] > dev->num_disps ||
+	    req[2] >= dev->num_heads || req[2] >= NV_RS_KMS_MAX_HEADS) {
 		mutex_unlock(&f->lock);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		return -EINVAL;
 	}
-	mutex_lock(&kms_dev->commit_lock);
-	if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready || !kms_dev->core_pb.cpu_va) {
-		rc = -ENODEV;
-	} else if (in_en != 0 || out_en != 0 || in_surf != 0 || out_surf != 0) {
-		/* Active LUT surface DMA upload requires LUT ctxdma binding; do not report fake success. */
-		rc = -ENODEV;
-	} else {
-		/* Recheck head/display authorization under commit_lock so a concurrent DRM
-		 * commit changing the head's display binding cannot race CORE_UPDATE. */
+	kms_dev = dev->kms_dev;
+	if (!kms_dev) {
 		rc = nv_rs_modeset_authorize_disp_head_locked(f, req[0], req[1], req[2],
-							      true, &kms_dev);
-		if (rc == 0) {
+							      true, NULL);
+		mutex_unlock(&f->lock);
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+		return rc ? rc : -ENODEV;
+	}
+	/* Serialize with concurrent DRM commits before reading the head's display binding so
+	 * a delegated caller is judged against the post-commit binding and removal state. */
+	mutex_lock(&kms_dev->commit_lock);
+	rc = nv_rs_modeset_authorize_disp_head_locked(f, req[0], req[1], req[2], true, NULL);
+	if (rc == 0) {
+		if ((in_surf != 0 &&
+		     !nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], in_surf)) ||
+		    (out_surf != 0 &&
+		     !nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], out_surf))) {
+			rc = -EINVAL;
+		} else if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
+			   !kms_dev->core_pb.cpu_va) {
+			rc = -ENODEV;
+		} else if (in_en != 0 || out_en != 0 || in_surf != 0 || out_surf != 0) {
+			/* Active LUT surface DMA upload requires LUT ctxdma binding; do not report fake success. */
+			rc = -ENODEV;
+		} else {
 			void __iomem *core_ctrl = kms_dev->disp_bar0 + 0x000U;
 
 			if (!nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,

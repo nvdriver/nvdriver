@@ -5635,64 +5635,26 @@ typedef int32_t s32;
 #define NV_RS_KMS_CONN_HDMI 2U
 #define NV_RS_KMS_CONN_DP   3U
 #define NV_RS_KMS_CONN_EDP  4U
-#define NVDISP_SOR_PROTO_HDMI_FRL 5U
-#define NVDISP_SOR_PROTO_DP_A 8U
-#define NVDISP_SOR_PROTO_DP_B 9U
-#define NV_UDISP_CHANNEL_STRIDE 0x1000U
-#define NVDISP_CORE_HEAD_BASE 0x2000U
-#define NVDISP_CORE_SOR_SET_CTRL_BASE 0x0300U
-#define NVDISP_CORE_WIN_SET_CTRL_BASE 0x1000U
-#define NVDISP_CORE_WIN_FMT_BOUNDS_OFF 0x04U
-#define NVDISP_CORE_WIN_MAX_SCALE_OFF 0x0cU
-#define NVDISP_CORE_WIN_USAGE_BOUNDS_OFF 0x10U
-#define NVDISP_CORE_UPDATE 0x0200U
-#define NVDISP_SCALE_FACTOR_1X_XY 0x00100010U
-#define NVDISP_HEAD_SET_CONTROL_OR 0x0000U
-#define NVDISP_HEAD_SET_CONTROL 0x0004U
-#define NVDISP_HEAD_SET_OUTPUT_SCALER 0x0008U
-#define NVDISP_HEAD_SET_PCLK_CFG 0x000cU
-#define NVDISP_HEAD_SET_DISPLAY_ID0 0x0020U
-#define NVDISP_HEAD_SET_PCLK_FREQ 0x0024U
-#define NVDISP_HEAD_SET_PCLK_FREQ_HI 0x0028U
-#define NVDISP_HEAD_SET_PCLK_MAX 0x002cU
-#define NVDISP_HEAD_SET_PCLK_MAX_HI 0x0030U
-#define NVDISP_HEAD_SET_MAX_OUT_SCALE 0x0034U
-#define NVDISP_HEAD_SET_USAGE_BOUNDS 0x0038U
-#define NVDISP_HEAD_SET_RASTER_SIZE 0x003cU
-#define NVDISP_HEAD_SET_RASTER_SYNC 0x0040U
-#define NVDISP_HEAD_SET_RASTER_BLK_END 0x0044U
-#define NVDISP_HEAD_SET_RASTER_BLK_ST 0x0048U
-#define NVDISP_HEAD_SET_MIN_FRAME_IDLE 0x004cU
-#define NVDISP_HEAD_SET_HBLANK_DELAY 0x0050U
-#define NVDISP_HEAD_SET_VP_POINT_IN 0x0054U
-#define NVDISP_HEAD_SET_VP_SIZE_IN 0x0058U
-#define NVDISP_HEAD_SET_VP_OUT_ADJUST 0x005cU
-#define NVDISP_HEAD_SET_VP_SIZE_OUT 0x0060U
-#define NVDISP_HEAD_SET_CONTEXT_DMA_CRC 0x0180U
-#define NVDISP_HEAD_SET_CRC_CONTROL 0x0184U
-#define NVDISP_HEAD_SET_CTRL_CURSOR 0x009cU
-#define NVDISP_WIN_SET_SIZE 0x0100U
-#define NVDISP_WIN_SET_STORAGE 0x0104U
-#define NVDISP_WIN_SET_PARAMS 0x0108U
-#define NVDISP_WIN_SET_PLANAR_STRG0 0x010cU
-#define NVDISP_WIN_SET_SURF_HI_ISO0 0x0110U
-#define NVDISP_WIN_SET_SURF_LO_ISO0 0x0114U
-#define NVDISP_WIN_SET_CTX_DMA_ISO0 0x0118U
-#define NVDISP_WIN_SET_POINT_IN0 0x0118U
-#define NVDISP_WIN_SET_OFFSET_ISO0 0x011cU
-#define NVDISP_WIN_SET_CROPPED_SIZE_IN 0x0120U
-#define NVDISP_WIN_SET_SIZE_OUT 0x0124U
-#define NVDISP_WIN_SET_CONTROL 0x0128U
-#define NVDISP_WIN_PRESENT_CTRL_NON_TEARING 0x00000001U
-#define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
-#define NVDISP_WIN_UPDATE 0x0200U
+{extract_block(source, "#define NV_UDISP_CHANNEL_STRIDE", "#define NVDISP_WIN_SET_SURF_LO_ISO0    0x0670U")}
+{extract_block(source, "#define NVDISP_HEAD_SET_CONTEXT_DMA_CRC", "#define NVDISP_HEAD_SET_CRC_CONTROL     0x0184U")}
 #ifndef ETIMEDOUT
 #define ETIMEDOUT 110
 #endif
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited pr_warn
 static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;
-static void mutex_lock(int *m) {{ assert(*m == 0); *m = 1; }}
+static int *commit_lock_hook_target = NULL;
+static u32 *commit_lock_hook_dpy_ptr = NULL;
+static u32 commit_lock_hook_dpy_val = 0U;
+static void mutex_lock(int *m) {{
+    assert(*m == 0);
+    *m = 1;
+    if (m == commit_lock_hook_target && commit_lock_hook_dpy_ptr) {{
+        *commit_lock_hook_dpy_ptr = commit_lock_hook_dpy_val;
+        commit_lock_hook_target = NULL;
+        commit_lock_hook_dpy_ptr = NULL;
+    }}
+}}
 static void mutex_unlock(int *m) {{ assert(*m == 1); *m = 0; }}
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
@@ -5721,6 +5683,7 @@ struct nv_rs_kms_head_state {{
 }};
 struct nv_rs_kms_device {{
     int commit_lock;
+    bool removing;
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     bool dp_manual_enabled;
     u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
@@ -5764,6 +5727,10 @@ static u32 last_cursor_push_w = 0;
 
 static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_rs_modeset_file *f, u32 h) {{
     return (f->dev.in_use && f->dev.handle == h) ? &f->dev : NULL;
+}}
+static bool kms_dev_removing_locked(const struct nv_rs_kms_device *d) {{
+    assert(nv_rs_kms_lock == 1);
+    return d->removing;
 }}
 static bool nv_rs_modeset_is_owner_locked(const struct nv_rs_modeset_file *f,
                                           const struct nv_rs_kms_device_slot *d) {{
@@ -5998,6 +5965,34 @@ int main(void) {{
     assert(nv_rs_modeset_set_lut(&f_perm, &lut_p) == -EPERM);
     assert_no_locks_held(&f_perm, &dev);
     assert(dev.heads[0].lut_seq == 2U);
+
+    /* 6. Concurrent DRM commit handoff: head 0 starts on ungranted display 2U and transitions
+     * to granted display 1U before commit_lock is acquired. SET_LUT must wait for commit_lock
+     * and judge the delegated caller against the post-commit binding rather than rejecting early. */
+    commit_lock_hook_target = &dev.commit_lock;
+    commit_lock_hook_dpy_ptr = &dev.heads[0].hw_dpy_id;
+    commit_lock_hook_dpy_val = 1U;
+    assert(nv_rs_modeset_set_lut(&f_perm, &lut_p) == 0);
+    assert_no_locks_held(&f_perm, &dev);
+    assert(dev.heads[0].lut_seq == 3U);
+
+    /* 7. GPU-removal early admission cutoff: once dev.removing is set (before slot revocation),
+     * authorized cursor-off and SET_LUT calls must return -ENODEV without polling/kicking Core. */
+    dev.removing = true;
+    put_before = dev.core_put;
+    kicks_before = core_kickoff_calls;
+    u32 cursor_pushes_before = cursor_push_calls;
+    assert(nv_rs_modeset_set_cursor_image(&f_owner, &cur_p) == -ENODEV);
+    assert_no_locks_held(&f_owner, &dev);
+    assert(nv_rs_modeset_set_lut(&f_owner, &lut_p) == -ENODEV);
+    assert_no_locks_held(&f_owner, &dev);
+    assert(nv_rs_modeset_set_lut(&f_perm, &lut_p) == -ENODEV);
+    assert_no_locks_held(&f_perm, &dev);
+    assert(dev.core_put == put_before);
+    assert(core_kickoff_calls == kicks_before);
+    assert(cursor_push_calls == cursor_pushes_before);
+    assert(dev.heads[0].lut_seq == 3U);
+    dev.removing = false;
     return 0;
 }}
 """
