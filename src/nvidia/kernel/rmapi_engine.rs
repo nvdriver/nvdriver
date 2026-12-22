@@ -24494,6 +24494,19 @@ mod tests {
             EngineArchMode::Pascal(ChipId::Gp107),
         ] {
             eng.arch_mode = mode;
+            eng.ptop_video = if mode.is_maxwell() {
+                Some(legacy_fifo::PtopVideoRunlists {
+                    nvdec0: Some(legacy_fifo::PtopEngineInfo { runlist: 1, reset_bit: 15 }),
+                    nvenc: [
+                        Some(legacy_fifo::PtopEngineInfo { runlist: 2, reset_bit: 18 }),
+                        Some(legacy_fifo::PtopEngineInfo { runlist: 4, reset_bit: 19 }),
+                        Some(legacy_fifo::PtopEngineInfo { runlist: 5, reset_bit: 20 }),
+                    ],
+                    sec2: Some(legacy_fifo::PtopEngineInfo { runlist: 3, reset_bit: 14 }),
+                })
+            } else {
+                None
+            };
             for (engine, runlist) in VIDEO.into_iter().chain(OTHER) {
                 assert_eq!(eng.engine_runlist(0, engine), Some(runlist), "{mode:?} {engine:#x}");
             }
