@@ -5498,6 +5498,25 @@ pub fn cc_capabilities(system: &SystemProps, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// The two system-wide confidential-computing queries, on a system whose GPUs have the feature off (nvidia_rs never
+/// turns it on): 0xcb330104 `NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_GPUS_STATE` (1 byte, `bAcceptClientRequest`) is 0, and
+/// 0xc56f010e `NV_CONF_COMPUTE_CTRL_GET_SECURITY_POLICY` (8 bytes, `attackerAdvantage`) is the default. As stock
+/// 580.178.04 answers on a Quadro RTX 6000 [O]. The GV100 emulation recorded `INVALID_LOCK_STATE` for them
+/// (`ctrl_ext10`), because it called the handlers without the locks they check.
+pub fn cc_system_query(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
+    /// `SECURITY_POLICY_ATTACKER_ADVANTAGE_DEFAULT` (ctrlc56f.h)
+    const ATTACKER_ADVANTAGE_DEFAULT: u32 = 60;
+    match cmd {
+        ctrl_ext10::CMD_CLS_CB33_0104 => clear(params),
+        ctrl_ext10::CMD_CLS_C56F_010E => {
+            clear(params);
+            put(params, 0, ATTACKER_ADVANTAGE_DEFAULT);
+        }
+        _ => return None,
+    }
+    Some(status::OK)
+}
+
 /// 0x20800145: the client takes the compute-mode reservation of the GPU.
 pub fn acquire_reservation(gpu: &mut GpuProps, client: u32) -> NvStatus {
     match gpu.compute_mode_rules {
@@ -12670,6 +12689,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         let system = self.gpus.props;
         if method.id == CMD_CC_CAPABILITIES {
             return cc_capabilities(&system, params);
+        }
+        if let Some(st) = cc_system_query(method.id, params) {
+            return st;
         }
         if matches!(
             entry.kind,

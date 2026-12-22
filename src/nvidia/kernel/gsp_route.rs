@@ -2782,6 +2782,13 @@ pub(crate) fn pre(
         );
         return Some(0);
     }
+    // GSP-RM refuses these two with 0x40; in stock the CPU-RM answers them (no ROUTE_TO_PHYSICAL).
+    if m.class == nv_rs_core::rmapi::gpu::CLASS_CONFIDENTIAL_COMPUTE {
+        if let Some(st) = nv_rs_core::rmapi::gpu::cc_system_query(cmd, params) {
+            wr(top, 28, st.0);
+            return Some(0);
+        }
+    }
     match cmd {
         // NV2080_CTRL_CMD_RUSD_GET_SUPPORTED_FEATURES (flags 0x10b, not ROUTE_TO_PHYSICAL): the kernel-side RM's
         // `subdeviceCtrlCmdRusdGetSupportedFeatures_IMPL`, NON_POLLING | POLLING for a bare-metal GSP client. Answered

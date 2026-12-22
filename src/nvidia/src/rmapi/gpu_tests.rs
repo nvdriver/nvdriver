@@ -27276,3 +27276,42 @@ fn fb_info_v2_gsp_gpu_without_topology_does_not_guess_gv100_hbm2() {
         0x1000
     );
 }
+
+/// Stock 580.178.04 on a Quadro RTX 6000: both succeed, with 0 and 60.
+#[test]
+fn confidential_computing_queries_answer_with_the_feature_off() {
+    use super::{channel::NoEngine, ctrl_ext10};
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let size = crate::resources::parameter_size(CLASS_CONFIDENTIAL_COMPUTE, true).unwrap();
+    let block = std::vec![0u8; size as usize];
+    let (rc, compute) = alloc(&mut node, &who, owner, CLASS_CONFIDENTIAL_COMPUTE, &block);
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut control = |cmd, params: &mut [u8]| {
+        let handles = [owner, compute];
+        capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            handles,
+            cmd,
+            params,
+            &mut [],
+        )
+    };
+    let mut accepts = [0xa5u8; 1];
+    assert_eq!(control(ctrl_ext10::CMD_CLS_CB33_0104, &mut accepts), 0);
+    assert_eq!(accepts, [0]);
+    let mut policy = [0xa5u8; 8];
+    assert_eq!(control(ctrl_ext10::CMD_CLS_C56F_010E, &mut policy), 0);
+    assert_eq!(u64::from_le_bytes(policy), 60);
+}
