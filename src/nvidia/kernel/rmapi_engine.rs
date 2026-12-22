@@ -7067,6 +7067,24 @@ impl Engine for LiveEngine {
                 .iter()
                 .any(|e| e.buffer_id == 0 && e.gpu_virt_addr != 0)
         {
+            // Bring-up probe (gm204-cuctx-stall-audit discriminator 1): run the full
+            // FE ctxsw engage sequence (`_nv031734rm`) on the runtime path at promote;
+            // it has only run at golden creation, and FE_CTXSW_USER_STATE reads 0 in
+            // every libcuda poll. Notes 0x4d58_01d0/1/2 = user-state before/status/after.
+            {
+                let before = nv_rs_core::gpu::gr_golden::Io::read32(
+                    self,
+                    nv_rs_core::gpu::gr_golden::FE_CTXSW_USER_STATE,
+                );
+                self.note(0x4d58_01d0, before);
+                let st = nv_rs_core::gpu::gr_golden::ctxsw_reset(self);
+                self.note(0x4d58_01d1, st.0);
+                let after = nv_rs_core::gpu::gr_golden::Io::read32(
+                    self,
+                    nv_rs_core::gpu::gr_golden::FE_CTXSW_USER_STATE,
+                );
+                self.note(0x4d58_01d2, after);
+            }
             // Maxwell: the group's main context is a golden copy; point its header at the
             // shared patch list (`_nv033190rm` header words, as the test channel).
             let ctx = self
