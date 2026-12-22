@@ -5401,6 +5401,11 @@ impl LiveEngine {
                     // ioctl trace) is in the same space: if either walk comes back
                     // `aperture = Invalid`, the directory itself is the blocker.
                     self.note_va_walk(0x4d58_02d4, pdb_phys, 0x2_02b0_0000);
+                    // Probe 19: entry0's own pushbuffer VA (0x2_0020_0000 in the
+                    // probes 16+17 CPU dumps) and the semaphore page were never
+                    // verified mapped in this PDB.
+                    self.note_va_walk(0x4d58_02e4, pdb_phys, 0x2_0020_0000);
+                    self.note_va_walk(0x4d58_02f4, pdb_phys, 0x2_02a0_f000);
                     // Bring-up probe: the GR main-context VA GPCCS loads through this
                     // PDB (promote main_va) must decode to the group slot ctx phys.
                     let main_va_poll = MAIN_VA_WATCH.load(Ordering::Relaxed);
