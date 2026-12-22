@@ -432,7 +432,9 @@ pub fn build_push_words<F: FnMut(u32)>(
         ] {
             put(&[hdr, data]);
         }
-        for k in 0..71u32 {
+        // Bisect step 1 (Dec 22): countdown block removed — full replica hung,
+        // minimal PB passed; isolating countdown vs cluster vs tail.
+        for k in 0..0u32 {
             put(&[0x2001_2092, 0x0003_403f - k]);
         }
         for &(hdr, data) in &[
