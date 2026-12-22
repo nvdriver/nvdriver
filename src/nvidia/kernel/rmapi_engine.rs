@@ -5754,25 +5754,6 @@ impl LiveEngine {
                             TRUNCATED.store(true, Ordering::Relaxed);
                         }
                     }
-                    // Probe21: CWD cluster + clear-block regs at the stall, once.
-                    {
-                        use core::sync::atomic::{AtomicBool, Ordering};
-                        static CWD_DUMPED: AtomicBool = AtomicBool::new(false);
-                        if !CWD_DUMPED.swap(true, Ordering::Relaxed) {
-                            for (i, reg) in [
-                                0x40_5b00u32, 0x40_5b04, 0x40_5b08, 0x40_5b0c, 0x40_5b10,
-                                0x40_5b14, 0x40_5b18, 0x40_5b1c, 0x40_5b20, 0x40_5b24,
-                                0x40_5b28, 0x40_5b2c, 0x40_5b30, 0x40_5b34, 0x40_5b38,
-                                0x40_5b3c, 0x40_5800, 0x40_5830, 0x40_5834, 0x40_585c,
-                            ]
-                            .iter()
-                            .enumerate()
-                            {
-                                let v = self.rd32(u64::from(*reg));
-                                self.note(0x4d58_0e40 + i as u32, v);
-                            }
-                        }
-                    }
                     // Bring-up probe: one-shot live replay of the aliased compute
                     // method-init list while the libcuda compute ctx is stalled
                     // (armed from poll 10, past the bring-up test channels).
