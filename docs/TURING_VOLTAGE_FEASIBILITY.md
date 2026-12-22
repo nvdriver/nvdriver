@@ -48,15 +48,23 @@ and not acceptable as a normal feature).
   non-zero offsets (NVML rc 999) and `nvmlDeviceSetClockOffsets` returns rc 3
   (Not Supported) on stock 580 and on `nvdriver`.
 - `[A]` Read-only voltage telemetry already present in this tree:
-  - `src/nvidia/src/gpu/vbios_voltage_map.rs` and `src/nvidia/src/gpu/rom_bit.rs`
-    parse the VBIOS voltage table (BIT token `'P'` slot `0x0c`) and its PWM voltage
-    device: min/max/base microvolts, PWM frequency, offset scale, VID/PWM modes. The
-    parser is a pure function over the in-memory VBIOS image.
+  - VBIOS parsers, all pure functions over an in-memory VBIOS image (the hwmon path below
+    does not use them):
+    - `src/nvidia/src/gpu/rom_bit.rs` locates the BIT structure and its tokens.
+    - `src/nvidia/src/gpu/vbios_voltage_map.rs` parses the version `0x20` voltage map table
+      that BIT `'P'` version 2 data dword 8 points at: the header, and each entry's mode,
+      coefficients and min/max limits.
+    - `parse_volt_config` in `src/nvidia/src/gpu/gv100_pmu_tables.rs` parses the voltage
+      rail and device tables (BIT `'P'` offsets `0x68` and `0x6c`): PWM period from the PWM
+      frequency, min/max/base and boot microvolts, and offset scale. Its scope is GV100.
   - `src/nvidia/src/gpu/hwmon_telemetry.rs` discovers the primary logic rail from
     `0x2080_b201` (`NV2080_CTRL_CMD_VOLT_RAILS_GET_INFO`) and mirrors
     `0x2080_b202` (`VOLT_RAILS_GET_STATUS`) into the hwmon sample; the Linux adapter
-    (`kernel-open/nvidia/hwmon_adapter.c`) publishes `in0_input` in millivolts when a
-    valid rail reading exists. This is a read-only mirror of what stock userspace
+    (`kernel-open/nvidia/hwmon_adapter.c`) publishes `in0_input` in millivolts. The
+    attribute exists whenever the hwmon device is registered, valid reading or not: a read
+    returns `-ENODATA` when there is no valid, fresh rail sample, so monitoring software
+    must check the read result, not whether the file exists. This is a read-only mirror of
+    what stock userspace
     queries; it writes nothing.
   - The legacy GV100 PWM duty path (`gm107_p0_boost` / `gv100_p0_boost` /
     `pmu_volt`) is GV100-only and is not reachable on GSP-RM Turing.
@@ -79,8 +87,8 @@ card are:
    the live result below.
 2. hwmon `in0_input` (millivolts) from both drivers at idle and during a short
    `cudaload` fp32 run. `nvdriver` publishes `in0_input` from the primary logic rail
-   reported by `0x2080_b201`/`0x2080_b202`; stock exposes the same voltage telemetry
-   through its own hwmon/nvml path.
+   reported by `0x2080_b201`/`0x2080_b202`; whether stock exposes a comparable
+   reading was not established here.
 3. The VBIOS voltage table range (min/max/base microvolts, PWM vs GPIO mode, PWM
    frequency) compared with the live PWM voltage reading and the `nvidia-smi`
    voltage/power fields where present.
@@ -100,9 +108,10 @@ Live capture result (read-only, TU102 Quadro RTX 6000 in a VFIO guest, matched
   property of the guest kernel's hwmon class, not a missing driver field; the
   `nvdriver` hwmon `in0_input` path described above remains available on kernels
   that provide hwmon.
-- No missing or extra voltage field appeared in either arm, so no follow-up spec is
-  needed for a read-only voltage field on this board. No voltage setter exists in
-  either arm's NVML surface.
+- No missing or extra `nvidia-smi` voltage field appeared in either arm, so no follow-up
+  spec is needed for `nvidia-smi` on this board. This conclusion does not cover hwmon
+  `in0_input` parity or the VBIOS-range comparison with a live reading (items 2 and 3
+  above): neither was measured. No voltage setter exists in either arm's NVML surface.
 - The 4 s load ran at 49 C / 220.7 W (stock, P2 / 6500 MHz, 16079.7 GFLOPS) and
   51 C / 224.1 W (`nvdriver`, P0 / 7000 MHz, 16010.6 GFLOPS), 0 Xid/BUG/Oops, with
   clean unload and stock restore.
@@ -125,5 +134,6 @@ Live capture result (read-only, TU102 Quadro RTX 6000 in a VFIO guest, matched
    outputs at idle and during the same 4 s load; logged temperature, power, Xid.
 3. Diff: same presence/absence of fields on both arms (no voltage fields in
    `-d VOLTAGE`; no hwmon class in this guest kernel for either driver); 0 Xid; clean
-   unload and stock restore. No missing read-only field was found, so no follow-up
-   spec is opened.
+   unload and stock restore. No missing `nvidia-smi` field was found, so no follow-up
+   spec is opened for it. hwmon `in0_input` parity and the VBIOS-range comparison remain
+   unmeasured.
