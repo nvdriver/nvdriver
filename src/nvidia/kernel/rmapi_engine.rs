@@ -7939,15 +7939,13 @@ impl LiveEngine {
             for peer_id in 0..8usize {
                 let bit = 1u8 << peer_id;
                 let slot = self.p2p_peers[peer_id];
-                if slot.remote_gpu_id != 0 && !slot.is_nvlink
-                    && !self.destroy_p2p_mailbox_slot_checked(peer_id as u8)
-                {
-                    self.record_p2p_mailbox_cleanup(peer_id as u8, true);
+                if slot.remote_gpu_id != 0 && !slot.is_nvlink {
+                    let cleared = self.destroy_p2p_mailbox_slot_checked(peer_id as u8);
+                    self.record_p2p_mailbox_cleanup(peer_id as u8, !cleared);
                 }
-                if (self.p2p_mailbox_cleanup_pending & bit) != 0
-                    && self.destroy_p2p_mailbox_slot_checked(peer_id as u8)
-                {
-                    self.record_p2p_mailbox_cleanup(peer_id as u8, false);
+                if (self.p2p_mailbox_cleanup_pending & bit) != 0 {
+                    let cleared = self.destroy_p2p_mailbox_slot_checked(peer_id as u8);
+                    self.record_p2p_mailbox_cleanup(peer_id as u8, !cleared);
                 }
                 let needs_clear = (slot.remote_gpu_id != 0 && slot.is_nvlink)
                     || (self.p2p_route_cleanup_pending & bit) != 0;
@@ -13377,8 +13375,10 @@ impl LiveEnginePool {
                 if slot.is_nvlink {
                     let cleared = self.engines[local].clear_nvlink_peer_route_checked(peer as u8);
                     self.engines[local].record_p2p_route_cleanup(peer as u8, !cleared);
-                } else if !self.engines[local].destroy_p2p_mailbox_slot_checked(peer as u8) {
-                    self.engines[local].record_p2p_mailbox_cleanup(peer as u8, true);
+                } else {
+                    let cleared =
+                        self.engines[local].destroy_p2p_mailbox_slot_checked(peer as u8);
+                    self.engines[local].record_p2p_mailbox_cleanup(peer as u8, !cleared);
                 }
                 self.engines[local].p2p_peers[peer] = P2pPeerSlot::empty();
             }
@@ -13578,12 +13578,10 @@ impl LiveEnginePool {
                 // Fail closed before publishing peer records: clear the mailbox slots and
                 // roll back any HSHUB route already programmed for the pair, using each
                 // endpoint's completed update sequence.
-                if !self.engines[idx_a].destroy_p2p_mailbox_slot_checked(peer_a as u8) {
-                    self.engines[idx_a].record_p2p_mailbox_cleanup(peer_a as u8, true);
-                }
-                if !self.engines[idx_b].destroy_p2p_mailbox_slot_checked(peer_b as u8) {
-                    self.engines[idx_b].record_p2p_mailbox_cleanup(peer_b as u8, true);
-                }
+                let cleared_a = self.engines[idx_a].destroy_p2p_mailbox_slot_checked(peer_a as u8);
+                self.engines[idx_a].record_p2p_mailbox_cleanup(peer_a as u8, !cleared_a);
+                let cleared_b = self.engines[idx_b].destroy_p2p_mailbox_slot_checked(peer_b as u8);
+                self.engines[idx_b].record_p2p_mailbox_cleanup(peer_b as u8, !cleared_b);
                 let restored_a = match (eff_a, base_a) {
                     (Some(a), Some(baseline)) => {
                         let rollback = HshubSnapshot { seq: a.seq, ..baseline };
@@ -13717,16 +13715,19 @@ impl LiveEnginePool {
                 };
                 if self.engines[idx_a].p2p_peers[peer_a].is_nvlink {
                     clear_hshub(&mut self.engines[idx_a], peer_a as u8);
-                } else if !self.engines[idx_a].destroy_p2p_mailbox_slot_checked(peer_a as u8) {
-                    self.engines[idx_a].record_p2p_mailbox_cleanup(peer_a as u8, true);
+                } else {
+                    let cleared =
+                        self.engines[idx_a].destroy_p2p_mailbox_slot_checked(peer_a as u8);
+                    self.engines[idx_a].record_p2p_mailbox_cleanup(peer_a as u8, !cleared);
                 }
                 self.engines[idx_a].p2p_peers[peer_a] = P2pPeerSlot::empty();
                 if b_matches {
                     if self.engines[idx_b].p2p_peers[peer_b].is_nvlink {
                         clear_hshub(&mut self.engines[idx_b], peer_b as u8);
-                    } else if !self.engines[idx_b].destroy_p2p_mailbox_slot_checked(peer_b as u8)
-                    {
-                        self.engines[idx_b].record_p2p_mailbox_cleanup(peer_b as u8, true);
+                    } else {
+                        let cleared =
+                            self.engines[idx_b].destroy_p2p_mailbox_slot_checked(peer_b as u8);
+                        self.engines[idx_b].record_p2p_mailbox_cleanup(peer_b as u8, !cleared);
                     }
                     self.engines[idx_b].p2p_peers[peer_b] = P2pPeerSlot::empty();
                 }
