@@ -804,3 +804,21 @@ returns 0xff, FE wedges with no exception. IOMMU group 19 type is DMA-FQ
 Probe 17 fix: nv_rs_rmapi_os_page_dma_batch now returns page_to_phys() in
 dmas_out (both callers feed GPU PTEs: uvm_node map_page_4k_kind and gsp_route
 map4k_range_sysmem); dm->encoded keeps the IOVA for dma_unmap pairing.
+
+### Probe 17/18 — IOVA revert + class-swap offset fix (2026-12-22)
+
+Probe 17 (PTE carries real phys) regressed GP_GET 1->0: PBDMA fetch
+translates through the device IOMMU domain, so the dma_map_page IOVA
+in the PTE was correct; probe 15's FF reads were the CPU ioremap path
+being rejected for RAM. Probe 17 reverted in probe 18.
+
+CPU-side dump (debug_dump_channel, probes 16-17 runs) gives entry 0:
+va 0x2_00200000, 45 dwords, priv=0; pushbuffer = SET_OBJECT 0xb1c0,
+then methods 0x20012040/0, 0x20012085/0x01000000, 0x200120c4/0x502,
+0x200426c0 sema 0x2_02a0fff0, then countdown repeats. The long-standing
+debug_patch_pb0 countdown rewrite fired in probes 16-17 (note 0b70)
+without unblocking. Its class-swap (0xb1c0->0xb197) never fired: it
+read/wrote byte 8 instead of byte 4.
+
+Probe 18: revert probe 17; fix swap offsets (byte 4, preserve high
+word); disable countdown rewrite to isolate the class-swap variable.

@@ -6434,10 +6434,12 @@ static noinline u32 nv_rs_rmapi_os_page_dma_batch_per_page_locked(
                 (*newly_mapped_count)++;
             }
         }
-        /* Probe17 fix: GPU PTEs must carry the page's physical address, not the
-         * dma_map_page IOVA (which lives in dm->dev's domain and decodes to an
-         * e820 hole for the GPU fabric). `encoded` keeps the IOVA for unmap. */
-        dmas_out[i] = (u64)page_to_phys(alloc->pages[pg]);
+        /* Probe18 REVERT of probe17: returning real phys regressed GP_GET
+         * 1->0. PBDMA fetch translates through dm->dev's IOMMU domain
+         * (IOVA 0xffc00000 -> page phys), so the encoded IOVA is the
+         * correct GPU PTE payload; probe15's FF reads were the CPU
+         * ioremap path being rejected for RAM, not wrong PTEs. */
+        dmas_out[i] = dm->encoded[pg] - 1;
         if (i == 0) {
             static unsigned int probe16_count;
             if (probe16_count++ < 16) {
