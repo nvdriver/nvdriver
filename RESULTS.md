@@ -822,3 +822,12 @@ read/wrote byte 8 instead of byte 4.
 
 Probe 18: revert probe 17; fix swap offsets (byte 4, preserve high
 word); disable countdown rewrite to isolate the class-swap variable.
+
+### Probe 18 (2e765a7a, module 2026-12-22-1940) — class swap fired, stall unchanged
+- Probe17 reverted (dmas_out back to encoded IOVA). debug_patch_pb0 class swap fixed to byte 4
+  (SET_OBJECT data is high half of u64#0): notes 0b73=0xc1a9 fired at 19:41:26, data word now
+  0xb197. Countdown rewrite disabled. CU SMOKE rc=124 unchanged; GP_PUT=GP_GET=1 frozen;
+  semaphore page all-zero (release never landed). Conclusion: compute-class SET_OBJECT is NOT
+  the blocker — FE wedges at/before the first method regardless of class. Next: probe 19 walks
+  entry0's own pushbuffer VA 0x200200000 (never verified mapped; probe10 walked 0x202b00000)
+  and dumps FE bundle state vs test channel.
