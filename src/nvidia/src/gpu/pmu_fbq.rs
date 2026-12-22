@@ -936,7 +936,9 @@ impl Transport {
                 self.irregular_messages = self.irregular_messages.saturating_add(1);
                 self.execute_irregular = true;
             }
-            self.next_number = message.number.wrapping_add(1);
+            if message.checksum_ok {
+                self.next_number = message.number.wrapping_add(1);
+            }
             let rejected = u32::from(message.length) + 4 >= MESSAGE_ELEMENT
                 || message.unit >= UNIT_LIMIT
                 || (message.unit != 0 && message.bytes > MESSAGE_BYTES_LIMIT);
@@ -969,6 +971,11 @@ impl Transport {
                 return Err(NOT_SUPPORTED);
             }
             io.write32(MSGQ_TAIL, (position + 1) % ELEMENTS)?;
+            // Stock divergence SD-36: count a bad-checksum frame only after
+            // consuming its slot, using the expected number as the basis.
+            if !message.checksum_ok {
+                self.next_number = expected_number.wrapping_add(1);
+            }
             if !pmu_events::is_reply(&self.message) {
                 let now = io.event_time()?;
                 self.statistics.record(now, &self.message);
@@ -995,11 +1002,6 @@ impl Transport {
                 // Stock divergence SD-36: refuse an irregular voltage reply
                 // before it can complete or retire its owner.
                 if mutating_voltage {
-                    if !message.checksum_ok {
-                        // The queue consumed one slot. Advance from the
-                        // expected number because the wire number may be damaged.
-                        self.next_number = expected_number.wrapping_add(1);
-                    }
                     // A polling waiter can drain past an unrelated late reply.
                     // Active replies and direct service still report the refusal.
                     if active.is_none() && self.in_poll {

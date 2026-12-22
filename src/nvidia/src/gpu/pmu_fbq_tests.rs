@@ -3398,21 +3398,26 @@ fn execute_outcome_irregular_and_saturated_pre_wait_controls() {
         );
     }
 
-    // Interleaved irregular event before clean matched reply -> Uncertain.
-    let (mut gated, mut transport) = EventModel::gated();
-    enqueue_raw(
-        &mut gated.inner,
-        &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 1, 1),
-    );
-    enqueue_raw(
-        &mut gated.inner,
-        &message_element(0x0f, 24, 20, 0x0f, 4, 1, 0, 2, 0),
-    );
-    gated.irqstat = pmu_irq_service::BIT_MESSAGE;
-    assert_eq!(
-        run_checked(&mut transport, &mut gated, &mut hshub_update()),
-        (ok_irreg, unc_ok)
-    );
+    // An irregular event preserves the evidence and the next clean reply.
+    for (number, mut request) in [
+        (1, hshub_update().to_vec()),
+        (9, sd36_request(true, None).0),
+    ] {
+        let (mut gated, mut transport) = EventModel::gated();
+        enqueue_raw(
+            &mut gated.inner,
+            &message_element(0x03, 24, 20, 0x03, 0, 0, 0, number, 1),
+        );
+        enqueue_raw(
+            &mut gated.inner,
+            &message_element(0x0f, 24, 20, 0x0f, 4, 1, 0, 2, 0),
+        );
+        gated.irqstat = pmu_irq_service::BIT_MESSAGE;
+        assert_eq!(
+            run_checked(&mut transport, &mut gated, &mut request),
+            (ok_irreg, unc_ok)
+        );
+    }
 
     // Gated trailing MSGQ frame after clean matched reply: clean control vs
     // checksum-valid rejected forms (`size > 0x30`, `unit >= 0x22`,
@@ -3470,7 +3475,22 @@ fn execute_outcome_irregular_and_saturated_pre_wait_controls() {
             ),
             (exp_rej, exp_irreg, tail, 3, irq)
         );
-        gated.inner.registers.insert(MSGQ_TAIL, 3);
+        if bad != 0 {
+            // Reread the same rejected slot, then let a clean frame take its place.
+            assert_eq!(transport.receive(&mut gated, &mut []), Ok(()));
+            assert_eq!(
+                (gated.inner.registers[&MSGQ_TAIL], transport.next_number),
+                (tail, 2)
+            );
+            gated.inner.registers.insert(MSGQ_HEAD, tail);
+            enqueue_raw(
+                &mut gated.inner,
+                &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 2, 0),
+            );
+            assert_eq!(transport.receive(&mut gated, &mut []), Ok(()));
+        } else {
+            gated.inner.registers.insert(MSGQ_TAIL, 3);
+        }
         enqueue_raw(
             &mut gated.inner,
             &message_element(0x0f, 24, 20, 0x0f, 4, 2, 0, 3, 0),
