@@ -304,3 +304,108 @@ unsafe impl OwnedCandidate for Candidate {
 
 // Retained source storage/GPU ownership must not be discarded to shrink errors.
 const _: () = assert!(core::mem::size_of::<Failure>() <= 256);
+
+#[cfg(all(test, feature = "host"))]
+mod acpi_chunk_tests {
+    use super::{read_acpi_rom_chunk, AcpiRomReadError};
+    use core::ffi::c_void;
+
+    unsafe extern "C" {
+        fn nv_rs_test_rom_acpi_set(rc: i32, status: u32, fill: u8);
+        fn nv_rs_test_rom_acpi_reset();
+        fn nv_rs_test_rom_acpi_stats(
+            calls: *mut u32,
+            last_offset: *mut u32,
+            last_bytes: *mut u32,
+            last_pci: *mut *mut c_void,
+        );
+    }
+
+    struct ResetGuard;
+
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            // SAFETY: restores host test fixture global mock state in `tests/kernel-unit/ffi.c`.
+            unsafe { nv_rs_test_rom_acpi_reset() };
+        }
+    }
+
+    fn stats() -> (u32, u32, u32, *mut c_void) {
+        let mut calls = 0u32;
+        let mut last_offset = 0u32;
+        let mut last_bytes = 0u32;
+        let mut last_pci = core::ptr::null_mut();
+        // SAFETY: all four out-pointers are valid stack locals for the duration of the call.
+        unsafe {
+            nv_rs_test_rom_acpi_stats(&mut calls, &mut last_offset, &mut last_bytes, &mut last_pci);
+        }
+        (calls, last_offset, last_bytes, last_pci)
+    }
+
+    #[test]
+    fn read_acpi_rom_chunk_succeeds_and_forwards_parameters() {
+        let _guard = ResetGuard;
+        let fake_pci = 0x1234usize as *mut c_void;
+        // SAFETY: configures single-threaded host C fixture before calling wrapper.
+        unsafe { nv_rs_test_rom_acpi_set(0, 0, 0x40) };
+
+        let mut small = [0u8; 16];
+        // SAFETY: host test fixture treats `fake_pci` as an opaque token; `small` is writable.
+        let res = unsafe { read_acpi_rom_chunk(fake_pci, 0x1000, &mut small) };
+        assert_eq!(res, Ok(()));
+        assert_eq!(stats(), (1, 0x1000, 16, fake_pci));
+        for (i, b) in small.iter().enumerate() {
+            assert_eq!(*b, 0x40u8.wrapping_add(i as u8));
+        }
+
+        // Exact 4096-byte boundary must be admitted and copied cleanly.
+        // SAFETY: reconfigures host C fixture for the 4 KiB boundary case.
+        unsafe { nv_rs_test_rom_acpi_set(0, 0, 0xa5) };
+        let mut full = [0u8; 4096];
+        // SAFETY: `full` is a writable 4096-byte buffer; host fixture never dereferences `fake_pci`.
+        let res_full = unsafe { read_acpi_rom_chunk(fake_pci, 0x2000, &mut full) };
+        assert_eq!(res_full, Ok(()));
+        assert_eq!(stats(), (1, 0x2000, 4096, fake_pci));
+        assert_eq!(full[0], 0xa5);
+        assert_eq!(full[4095], 0xa5u8.wrapping_add(255));
+    }
+
+    #[test]
+    fn read_acpi_rom_chunk_classifies_transport_failures_and_firmware_statuses() {
+        let _guard = ResetGuard;
+        let mut buf = [0u8; 64];
+
+        // Transport errors (`rc != 0`) take precedence even when firmware status is 0 or nonzero.
+        for (rc, status) in [(-19i32, 0u32), (-5, 0xffff), (-22, 0x56)] {
+            // SAFETY: configures host C fixture return code and status.
+            unsafe { nv_rs_test_rom_acpi_set(rc, status, 0) };
+            // SAFETY: `buf` is writable; host fixture returns `rc` without dereferencing null.
+            let err = unsafe { read_acpi_rom_chunk(core::ptr::null_mut(), 0, &mut buf) };
+            assert_eq!(err, Err(AcpiRomReadError::Transport(rc)));
+            assert_eq!(stats().0, 1);
+        }
+
+        // Zero transport return with nonzero `NvStatus` maps to `AcpiRomReadError::Status`.
+        for status in [0xffffu32, 0x1f, 0x3d, 0x56] {
+            // SAFETY: configures host C fixture return code 0 and firmware status `status`.
+            unsafe { nv_rs_test_rom_acpi_set(0, status, 0) };
+            // SAFETY: `buf` is writable; host fixture writes `status` and returns 0.
+            let err = unsafe { read_acpi_rom_chunk(core::ptr::null_mut(), 0x200, &mut buf) };
+            assert_eq!(err, Err(AcpiRomReadError::Status(status)));
+            assert_eq!(stats().0, 1);
+        }
+    }
+
+    #[test]
+    fn read_acpi_rom_chunk_rejects_oversized_requests_before_ffi() {
+        let _guard = ResetGuard;
+        // SAFETY: configures host C fixture so any unexpected FFI call would increment `calls`.
+        unsafe { nv_rs_test_rom_acpi_set(0, 0, 0x11) };
+
+        let mut oversized = [0u8; 4097];
+        // SAFETY: `oversized` is writable; wrapper rejects `> 4096` before invoking C FFI.
+        let err = unsafe { read_acpi_rom_chunk(core::ptr::null_mut(), 0, &mut oversized) };
+        assert_eq!(err, Err(AcpiRomReadError::Status(0x1f)));
+        assert_eq!(stats().0, 0, "oversized request must not invoke C FFI");
+    }
+}

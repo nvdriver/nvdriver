@@ -268,13 +268,30 @@ pub fn walk_expansion_rom(data: &[u8], honor_npde: bool) -> ExpansionRomWalk {
         } else if header_sig != 0x5249_4350 {
             break;
         }
-        let (Some(blocks_off), Some(ctype_off), Some(last_off), Some(header_end)) = (
+        let (Some(len_off), Some(blocks_off), Some(ctype_off), Some(last_off), Some(header_end)) = (
+            header.checked_add(0x0a),
             header.checked_add(0x10),
             header.checked_add(0x14),
             header.checked_add(0x15),
             header.checked_add(0x16),
         ) else {
             break;
+        };
+        let pcir_end = if honor_npde {
+            let Ok(pcir_len_u16) = word(data, len_off) else {
+                break;
+            };
+            // Strict ACPI validation requires the declared PCIR structure length to
+            // cover every field consumed below (up through the indicator byte at +0x15).
+            if pcir_len_u16 < 0x16 {
+                break;
+            }
+            let Some(end) = header.checked_add(u32::from(pcir_len_u16)) else {
+                break;
+            };
+            end
+        } else {
+            0
         };
         let (Ok(blocks_u16), Ok(ctype), Ok(last_byte)) = (
             word(data, blocks_off),
@@ -310,15 +327,6 @@ pub fn walk_expansion_rom(data: &[u8], honor_npde: bool) -> ExpansionRomWalk {
         if (original_end as usize) > data.len() {
             break;
         }
-        let Some(len_off) = header.checked_add(0x0a) else {
-            break;
-        };
-        let Ok(pcir_len_u16) = word(data, len_off) else {
-            break;
-        };
-        let Some(pcir_end) = header.checked_add(u32::from(pcir_len_u16)) else {
-            break;
-        };
         if original_bytes != 0 && pcir_end > original_end {
             break;
         }
@@ -658,5 +666,46 @@ pub(super) mod tests {
         put16(&mut zero_blocks, 0x50, 0);
         zero_blocks[0x55] = 0x80;
         assert_eq!(declared_extent(&zero_blocks), None);
+
+        // Malformed PCIR structure length below the 0x16 bytes consumed by the walker
+        // (e.g. 0x00, 0x10, 0x15) must be rejected in strict mode even when bytes at +0x10/+0x15
+        // look like a valid terminal image, while legacy PCIR-only BAR0 mode preserves its walk.
+        for bad_len in [0x00u32, 0x10, 0x15] {
+            let mut short_pcir = std::vec![0u8; 512];
+            put16(&mut short_pcir, 0x00, 0xaa55);
+            put16(&mut short_pcir, 0x18, 0x40);
+            put32(&mut short_pcir, 0x40, 0x5249_4350);
+            put16(&mut short_pcir, 0x4a, bad_len);
+            put16(&mut short_pcir, 0x50, 1);
+            short_pcir[0x55] = 0x80;
+            assert_eq!(declared_extent(&short_pcir), None);
+            assert_eq!(
+                walk_expansion_rom(&short_pcir, true),
+                ExpansionRomWalk {
+                    img0_len: 0,
+                    uefi_skip: 0,
+                    declared_extent: None,
+                }
+            );
+            assert_eq!(
+                walk_expansion_rom(&short_pcir, false),
+                ExpansionRomWalk {
+                    img0_len: 512,
+                    uefi_skip: 0,
+                    declared_extent: None,
+                }
+            );
+        }
+        // Minimum valid PCIR structure length (0x16) and standard length (0x18) are accepted.
+        for ok_len in [0x16u32, 0x18] {
+            let mut valid_pcir = std::vec![0u8; 512];
+            put16(&mut valid_pcir, 0x00, 0xaa55);
+            put16(&mut valid_pcir, 0x18, 0x40);
+            put32(&mut valid_pcir, 0x40, 0x5249_4350);
+            put16(&mut valid_pcir, 0x4a, ok_len);
+            put16(&mut valid_pcir, 0x50, 1);
+            valid_pcir[0x55] = 0x80;
+            assert_eq!(declared_extent(&valid_pcir), Some(512));
+        }
     }
 }

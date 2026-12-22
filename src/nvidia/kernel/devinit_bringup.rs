@@ -817,9 +817,10 @@ fn read_prom_image(
 /// before accepting the capture (never treating `0xffff` alone as proof of EOF).
 ///
 /// PCI transport errors (e.g. `-ENODEV` on removal) propagate immediately. If ACPI `_ROM`
-/// is unavailable or incomplete and BAR0 word 0 is readable non-zero data (neither `0`,
-/// `u32::MAX`, nor a `0xbad*` PRI fault), falls back to BAR0 PROM so headerless /
-/// `NVGI`-prefixed raw PROM images remain usable by `parse_devinit_from_rom`.
+/// is unavailable, incomplete, or (when BAR0 word 0 is readable non-zero data) passes
+/// structural validation without containing a parseable Devinit image, falls back to BAR0
+/// PROM so headerless / `NVGI`-prefixed raw PROM images remain usable by
+/// `parse_devinit_from_rom`.
 /// Returns `(rom, from_acpi)`.
 fn capture_rom_prom_or_acpi_with_alloc(
     mut read_prom32: impl FnMut(u32) -> Result<u32, i32>,
@@ -833,6 +834,7 @@ fn capture_rom_prom_or_acpi_with_alloc(
             false,
         ));
     }
+    let bar0_readable = first != 0 && first != u32::MAX && (first >> 20) != 0xbad;
     let mut acpi_oom = false;
     if let Some(mut buf) = alloc_buf(nv_rs_core::gpu::rom_acpi::CAPACITY) {
         let dst = buf.as_mut_slice();
@@ -850,14 +852,19 @@ fn capture_rom_prom_or_acpi_with_alloc(
                         break;
                     }
                     if let Some(extent) = rom_validate::declared_extent(&dst[..off]) {
-                        return Ok((
-                            CapturedRom {
-                                buf,
-                                len: extent,
-                                from_acpi: true,
-                            },
-                            true,
-                        ));
+                        if !bar0_readable
+                            || vbios_devinit::parse_devinit_from_acpi_rom(&dst[..extent]).is_ok()
+                        {
+                            return Ok((
+                                CapturedRom {
+                                    buf,
+                                    len: extent,
+                                    from_acpi: true,
+                                },
+                                true,
+                            ));
+                        }
+                        break;
                     }
                 }
                 Err(AcpiRomReadError::Transport(rc)) => return Err(rc),
@@ -868,7 +875,7 @@ fn capture_rom_prom_or_acpi_with_alloc(
     } else {
         acpi_oom = true;
     }
-    if first != 0 && first != u32::MAX && (first >> 20) != 0xbad {
+    if bar0_readable {
         return Ok((
             read_prom_image(first, &mut read_prom32, &mut alloc_buf)?,
             false,
@@ -1321,6 +1328,60 @@ mod rom_capture_tests {
         }
     }
 
+    fn write_minimal_devinit_payload(
+        rom: &mut [u8],
+        bit_off: usize,
+        tbl_logical: u32,
+        tbl_phys: usize,
+    ) {
+        // BIT header + Falcon Data token pointing to `tbl_logical`.
+        let ptr_off = bit_off + 0x20;
+        rom[bit_off..bit_off + 6].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[bit_off + 8] = 12; // hdr_sz
+        rom[bit_off + 9] = 6; // tok_sz
+        rom[bit_off + 10] = 1; // tok_cnt
+        rom[bit_off + 12] = 0x70; // Falcon Data token
+        rom[bit_off + 13] = 2; // dver
+        rom[bit_off + 14..bit_off + 16].copy_from_slice(&4u16.to_le_bytes());
+        rom[bit_off + 16..bit_off + 18].copy_from_slice(&(ptr_off as u16).to_le_bytes());
+        rom[ptr_off..ptr_off + 4].copy_from_slice(&tbl_logical.to_le_bytes());
+
+        // PMU lookup table at `tbl_phys` -> Devinit descriptor at `tbl_logical + 0x100` (`tbl_phys + 0x100`).
+        let desc_logical = tbl_logical + 0x100;
+        let desc_phys = tbl_phys + 0x100;
+        rom[tbl_phys] = 1; // tbl_ver
+        rom[tbl_phys + 1] = 6; // tbl_hs
+        rom[tbl_phys + 2] = 6; // tbl_es
+        rom[tbl_phys + 3] = 1; // tbl_ec
+        rom[tbl_phys + 6] = 4; // app_id = Devinit
+        rom[tbl_phys + 7] = 1; // tgt_id = PMU
+        rom[tbl_phys + 8..tbl_phys + 12].copy_from_slice(&desc_logical.to_le_bytes());
+
+        // FALCON_UCODE_DESC_V1 at `desc_phys` (`ucode_rom_offset = desc_phys + 0x30`, DMEM at `+0xb0`).
+        rom[desc_phys..desc_phys + 4].copy_from_slice(&0x0100u32.to_le_bytes()); // stored_sz
+        rom[desc_phys + 0x0c..desc_phys + 0x10].copy_from_slice(&0x0100u32.to_le_bytes()); // interface_off
+        rom[desc_phys + 0x14..desc_phys + 0x18].copy_from_slice(&0x0080u32.to_le_bytes()); // imem_load_size
+        rom[desc_phys + 0x24..desc_phys + 0x28].copy_from_slice(&0x0080u32.to_le_bytes()); // dmem_offset
+        rom[desc_phys + 0x28..desc_phys + 0x2c].copy_from_slice(&0x0100u32.to_le_bytes()); // dmem_phys_base
+        rom[desc_phys + 0x2c..desc_phys + 0x30].copy_from_slice(&0x0080u32.to_le_bytes()); // dmem_load_size
+
+        // App Interface Table at `desc_phys + 0xb0` -> Devinit Interface at DMEM 0x120 (`desc_phys + 0xd0`).
+        let app = desc_phys + 0xb0;
+        let di = desc_phys + 0xd0;
+        rom[app] = 1;
+        rom[app + 1] = 4;
+        rom[app + 2] = 8;
+        rom[app + 3] = 1;
+        rom[app + 4..app + 8].copy_from_slice(&1u32.to_le_bytes()); // aid = 1
+        rom[app + 8..app + 12].copy_from_slice(&0x0120u32.to_le_bytes()); // aoff
+        rom[di..di + 2].copy_from_slice(&1u16.to_le_bytes()); // version = 1
+        rom[di + 0x08..di + 0x0c].copy_from_slice(&0x0200u32.to_le_bytes()); // tables_dmem_off
+        rom[di + 0x0c..di + 0x10].copy_from_slice(&(tbl_logical + 0x300).to_le_bytes());
+        rom[di + 0x10..di + 0x14].copy_from_slice(&0x0240u32.to_le_bytes()); // scripts_dmem_off
+        rom[di + 0x14..di + 0x18].copy_from_slice(&(tbl_logical + 0x340).to_le_bytes());
+        rom[di + 0x1c..di + 0x1e].copy_from_slice(&0x0040u16.to_le_bytes()); // scripts_size
+    }
+
     #[test]
     fn acpi_multi_image_npde_rom_parses_end_to_end_with_vbios_devinit() {
         use super::{capture_rom_prom_or_acpi, vbios_devinit};
@@ -1338,48 +1399,7 @@ mod rom_capture_tests {
         rom[npde + 8..npde + 10].copy_from_slice(&8u16.to_le_bytes());
         rom[npde + 10] = 0x00;
         write_pci_rom_header(&mut rom, 8192, 5, 0xe0, true);
-
-        // Image 0 BIT header + Falcon Data token pointing to logical 0x1100 (-> physical 0x2100).
-        rom[0x100..0x106].copy_from_slice(b"\xff\xb8BIT\x00");
-        rom[0x108] = 12; // hdr_sz
-        rom[0x109] = 6; // tok_sz
-        rom[0x10a] = 1; // tok_cnt
-        rom[0x10c] = 0x70; // Falcon Data token
-        rom[0x10d] = 2; // dver
-        rom[0x10e..0x110].copy_from_slice(&4u16.to_le_bytes());
-        rom[0x110..0x112].copy_from_slice(&0x0120u16.to_le_bytes());
-        rom[0x120..0x124].copy_from_slice(&0x1100u32.to_le_bytes());
-
-        // Image 2 (physical 0x2000) PMU lookup table at 0x2100 -> Devinit descriptor at logical 0x1200 (-> physical 0x2200).
-        rom[0x2100] = 1; // tbl_ver
-        rom[0x2101] = 6; // tbl_hs
-        rom[0x2102] = 6; // tbl_es
-        rom[0x2103] = 1; // tbl_ec
-        rom[0x2106] = 4; // app_id = Devinit
-        rom[0x2107] = 1; // tgt_id = PMU
-        rom[0x2108..0x210c].copy_from_slice(&0x1200u32.to_le_bytes());
-
-        // FALCON_UCODE_DESC_V1 at 0x2200 (`ucode_rom_offset = 0x2230`, DMEM at `0x22b0`).
-        rom[0x2200..0x2204].copy_from_slice(&0x0100u32.to_le_bytes()); // stored_sz
-        rom[0x220c..0x2210].copy_from_slice(&0x0100u32.to_le_bytes()); // interface_off
-        rom[0x2214..0x2218].copy_from_slice(&0x0080u32.to_le_bytes()); // imem_load_size
-        rom[0x2224..0x2228].copy_from_slice(&0x0080u32.to_le_bytes()); // dmem_offset
-        rom[0x2228..0x222c].copy_from_slice(&0x0100u32.to_le_bytes()); // dmem_phys_base
-        rom[0x222c..0x2230].copy_from_slice(&0x0080u32.to_le_bytes()); // dmem_load_size
-
-        // App Interface Table at 0x22b0 -> Devinit Interface at DMEM 0x120 (physical 0x22d0).
-        rom[0x22b0] = 1;
-        rom[0x22b1] = 4;
-        rom[0x22b2] = 8;
-        rom[0x22b3] = 1;
-        rom[0x22b4..0x22b8].copy_from_slice(&1u32.to_le_bytes()); // aid = 1
-        rom[0x22b8..0x22bc].copy_from_slice(&0x0120u32.to_le_bytes()); // aoff
-        rom[0x22d0..0x22d2].copy_from_slice(&1u16.to_le_bytes()); // version = 1
-        rom[0x22d8..0x22dc].copy_from_slice(&0x0200u32.to_le_bytes()); // tables_dmem_off
-        rom[0x22dc..0x22e0].copy_from_slice(&0x1400u32.to_le_bytes()); // tables_rom_logical (-> 0x2400)
-        rom[0x22e0..0x22e4].copy_from_slice(&0x0240u32.to_le_bytes()); // scripts_dmem_off
-        rom[0x22e4..0x22e8].copy_from_slice(&0x1440u32.to_le_bytes()); // scripts_rom_logical (-> 0x2440)
-        rom[0x22ec..0x22ee].copy_from_slice(&0x0040u16.to_le_bytes()); // scripts_size
+        write_minimal_devinit_payload(&mut rom, 0x100, 0x1100, 0x2100);
 
         let (captured, from_acpi) = capture_rom_prom_or_acpi(
             |_| Ok(0),
@@ -1407,6 +1427,71 @@ mod rom_capture_tests {
         // Raw BAR0 parser (`parse_devinit_from_rom`) keeps legacy PCIR-only stride (`3072`),
         // so it must not apply NPDE (`4096`) to existing raw BAR0 captures.
         assert!(vbios_devinit::parse_devinit_from_rom(captured.as_slice()).is_err());
+    }
+
+    #[test]
+    fn headerless_bar0_fallback_preserved_when_acpi_lacks_devinit_payload() {
+        use super::{capture_rom_prom_or_acpi, rom, vbios_devinit, GV100_DEVINIT_PROM_BYTES};
+        use crate::rom_acquire::AcpiRomReadError;
+
+        // Usable NVGI-prefixed BAR0 PROM with a valid Devinit BIT payload.
+        let mut bar0 = std::vec![0u8; GV100_DEVINIT_PROM_BYTES];
+        bar0[0..4].copy_from_slice(b"NVGI");
+        write_minimal_devinit_payload(&mut bar0, 0x100, 0x0500, 0x0500);
+
+        // ACPI image has a structurally valid terminal PCIR header, but NO BIT / Devinit token.
+        let mut acpi_no_bit = std::vec![0u8; 4096];
+        write_pci_rom_header(&mut acpi_no_bit, 0, 1, 0x00, true);
+
+        let (captured, from_acpi) = capture_rom_prom_or_acpi(
+            |reg| {
+                let off = (reg - rom::PROM_BASE) as usize;
+                Ok(u32::from_le_bytes(bar0[off..off + 4].try_into().unwrap()))
+            },
+            |off, dst| {
+                let start = off as usize;
+                let end = start + dst.len();
+                if end > acpi_no_bit.len() {
+                    return Err(AcpiRomReadError::Status(0xffff));
+                }
+                dst.copy_from_slice(&acpi_no_bit[start..end]);
+                Ok(())
+            },
+        )
+        .expect("must fall back to usable NVGI BAR0 when ACPI lacks Devinit firmware");
+        assert!(!from_acpi);
+        assert!(!captured.from_acpi());
+        assert_eq!(&captured.as_slice()[..4], b"NVGI");
+        let parsed_bar0 = vbios_devinit::parse_devinit_from_rom(captured.as_slice())
+            .expect("BAR0 fallback image must parse Devinit cleanly");
+        assert_eq!(parsed_bar0.ucode_rom_offset, 0x0630);
+
+        // Conversely, when ACPI carries both a valid terminal PCIR chain AND a valid Devinit
+        // payload, ACPI is selected cleanly.
+        let mut acpi_with_bit = std::vec![0u8; 4096];
+        write_pci_rom_header(&mut acpi_with_bit, 0, 8, 0x00, true);
+        write_minimal_devinit_payload(&mut acpi_with_bit, 0x100, 0x0900, 0x0900);
+        let (captured_acpi, from_acpi2) = capture_rom_prom_or_acpi(
+            |reg| {
+                let off = (reg - rom::PROM_BASE) as usize;
+                Ok(u32::from_le_bytes(bar0[off..off + 4].try_into().unwrap()))
+            },
+            |off, dst| {
+                let start = off as usize;
+                let end = start + dst.len();
+                if end > acpi_with_bit.len() {
+                    return Err(AcpiRomReadError::Status(0xffff));
+                }
+                dst.copy_from_slice(&acpi_with_bit[start..end]);
+                Ok(())
+            },
+        )
+        .expect("valid Devinit-bearing ACPI image must be selected");
+        assert!(from_acpi2);
+        assert!(captured_acpi.from_acpi());
+        let parsed_acpi = vbios_devinit::parse_devinit_from_acpi_rom(captured_acpi.as_slice())
+            .expect("selected ACPI image must parse Devinit cleanly");
+        assert_eq!(parsed_acpi.ucode_rom_offset, 0x0a30);
     }
 }
 
