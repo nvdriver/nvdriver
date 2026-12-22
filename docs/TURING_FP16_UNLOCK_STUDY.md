@@ -101,8 +101,11 @@ Before step 1, in this order:
   control mode and speed setting of the same GPU, read through the interface that will set them. Select the
   test GPU by that UUID when changing and restoring settings; GPU order can change after a reboot.
 - Then establish that no earlier unlock is active: confirm that the host initramfs unlock is
-  disabled and, if one ever ran on this card, physically power-cycle the GPU. Note this with
-  the baseline data.
+  disabled and that `nvdriver` will load with `unlock_ada_tensor=0` (alias
+  `unlock_tensor_fp32_acc`; despite the name it also covers Turing). If either unlock ever ran on
+  this card, disable both and then physically power-cycle the GPU: reloading with the flag at `0`
+  is not known to clear the hardware state. Record the flag value and this check with the
+  baseline data.
 
 1. Baseline under stock 580.178.04 (no unlock): raw PTX FP16->FP32 tensor MMA
    throughput and cuBLAS `4096^3` FP16->FP32 (CUDA 13 / `sm_75`), plus temperature,
@@ -114,8 +117,8 @@ Before step 1, in this order:
    watching temperature/power and stopping on any limit above. The unlock is expected to
    survive guest power cycles, warm resets and PCIe/VFIO resets until a physical GPU power
    cycle (recorded on Ada in `40-series-notes.md`, not measured on TU102). To revert,
-   disable the host initramfs unlock, physically power-cycle the GPU (a guest power cycle
-   is not enough), and only then restore the stock module. Record exact PCI ID, firmware
+   disable the host initramfs unlock and set `unlock_ada_tensor=0`, physically power-cycle
+   the GPU (a guest power cycle is not enough), and only then restore the stock module. Record exact PCI ID, firmware
    and driver versions; if the card's `1e30` ID is unsupported by the pre-boot module,
    report that result and stop.
 
