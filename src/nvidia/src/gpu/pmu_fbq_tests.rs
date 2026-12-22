@@ -2186,8 +2186,12 @@ fn sd36_refuses_corrupt_active_and_direct_late_voltage_replies() {
             assert!(held_free < before);
             let mut number = number;
             for route in 0..if live { 2 } else { 3 } {
-                number = number.wrapping_add(1);
-                enqueue_raw(&mut io.inner, &reply_message(1, (0, 0, number, 0, 0, 1, 4)));
+                // Skip the expected number when the checksum is valid.
+                number = number.wrapping_add(1 + u16::from(bad == 0));
+                enqueue_raw(
+                    &mut io.inner,
+                    &reply_message(1, (0, 0, number, 0, 0, bad, 4)),
+                );
                 io.irqstat = BIT_MESSAGE;
                 let result = match route {
                     0 => transport.receive(&mut io, &mut []).map(|()| NvStatus::OK),
@@ -2200,7 +2204,11 @@ fn sd36_refuses_corrupt_active_and_direct_late_voltage_replies() {
                     .map(|_| NvStatus::OK),
                     _ => transport.try_acquire_fixed_surface(&mut io, FixedSurface::VoltRailSet),
                 };
-                assert_eq!(result, Err(INVALID_STATE), "route={route} live={live}");
+                assert_eq!(
+                    result,
+                    Err(INVALID_STATE),
+                    "route={route} live={live} bad_checksum={bad}"
+                );
                 assert!(io.irqsclr_writes.is_empty());
                 assert_eq!(sd36_owners(&transport), owners);
                 assert_eq!(transport.cancelled_mask, 1 << 1);
