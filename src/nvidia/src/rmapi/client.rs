@@ -1556,7 +1556,11 @@ pub fn build_version_with_version(
 
 pub const SHARE_TYPE_CLIENT: u16 = 3;
 pub const SHARE_TYPE_MAX: u16 = 8;
-pub const ACCESS_DUP_OBJECT: u32 = 1;
+/// `RS_ACCESS_MASK` bit of `RS_ACCESS_DUP_OBJECT` (0, `rs_access.h`): duplicate the object into another client.
+pub const ACCESS_DUP_OBJECT: u32 = 1 << 0;
+/// `RS_ACCESS_MASK` bit of `RS_ACCESS_DEBUG` (2, `rs_access.h`): open a debugger session on the object
+/// (`ksmdbgssnConstruct_IMPL` checks it, kernel_sm_debugger_session.c).
+pub const ACCESS_DEBUG: u32 = 1 << 2;
 pub const SHARE_ACTION_REVOKE: u8 = 1;
 pub const SHARE_ACTION_REQUIRE: u8 = 2;
 pub const SHARE_ACTION_COMPOSE: u8 = 4;
