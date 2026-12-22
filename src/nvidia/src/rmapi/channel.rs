@@ -3465,6 +3465,8 @@ impl<A: RmAlloc> Table<A> {
         }
         let result = engine.enable(channel.gpu, channel.id, channel.instance);
         if result != status::OK {
+            let _ = engine.disable(channel.gpu, channel.id);
+            let _ = engine.unbind(channel.gpu, channel.id);
             if let Some(gr_obj) = joined_gr.as_ref() {
                 engine.gr_object_free(channel.gpu, gr_obj);
             }
@@ -4530,6 +4532,7 @@ impl<A: RmAlloc> Table<A> {
         let mut was_on_runlist = [0u64; 2];
         let mut was_enable_staged = [0u64; 2];
         let mut did_dec_disable = [0u64; 2];
+        let mut attempted_enable = [0u64; 2];
         let set_bit = |bits: &mut [u64; 2], idx: usize| {
             if idx < MAX_GROUP_CHANNELS {
                 bits[idx >> 6] |= 1u64 << (idx & 63);
@@ -4579,6 +4582,7 @@ impl<A: RmAlloc> Table<A> {
                 }
                 channel.disables = channel.disables.saturating_sub(1);
                 if channel.disables == 0 {
+                    set_bit(&mut attempted_enable, touched);
                     let result = engine.enable(channel.gpu, channel.id, channel.instance);
                     if result != status::OK {
                         touched += 1;
@@ -4604,6 +4608,7 @@ impl<A: RmAlloc> Table<A> {
                 &was_on_runlist,
                 &was_enable_staged,
                 &did_dec_disable,
+                &attempted_enable,
             );
             return err;
         }
@@ -4628,6 +4633,7 @@ impl<A: RmAlloc> Table<A> {
                 &was_on_runlist,
                 &was_enable_staged,
                 &did_dec_disable,
+                &attempted_enable,
             );
         } else if let Some(group) = self.group_mut(client, handle) {
             group.schedule_pending = true;
@@ -4649,6 +4655,7 @@ impl<A: RmAlloc> Table<A> {
         was_on_runlist: &[u64; 2],
         was_enable_staged: &[u64; 2],
         did_dec_disable: &[u64; 2],
+        attempted_enable: &[u64; 2],
     ) {
         let get_bit = |bits: &[u64; 2], idx: usize| -> bool {
             idx < MAX_GROUP_CHANNELS && ((bits[idx >> 6] >> (idx & 63)) & 1) != 0
@@ -4662,7 +4669,7 @@ impl<A: RmAlloc> Table<A> {
             .take(touched)
         {
             channel.on_runlist = get_bit(was_on_runlist, m);
-            if !get_bit(was_enabled, m) && channel.enabled {
+            if !get_bit(was_enabled, m) && (channel.enabled || get_bit(attempted_enable, m)) {
                 let _ = engine.disable(channel.gpu, channel.id);
                 channel.enabled = false;
             }
@@ -6673,13 +6680,16 @@ mod unit_tests {
 
     struct ScheduleRetryEngine {
         fail_submit: Option<NvStatus>,
+        fail_enable: Option<NvStatus>,
         fail_first_preempt: bool,
         gr_reset_busy: bool,
         fail_unbind_channel: Option<u32>,
         preempt_calls: u32,
         observed_allow_gr_reset: Option<bool>,
         binds: u32,
+        unbinds: u32,
         enables: u32,
+        disables: u32,
         submits: u32,
         emitted_channels: u32,
     }
@@ -6688,13 +6698,16 @@ mod unit_tests {
         fn new(fail_submit: Option<NvStatus>) -> Self {
             Self {
                 fail_submit,
+                fail_enable: None,
                 fail_first_preempt: false,
                 gr_reset_busy: false,
                 fail_unbind_channel: None,
                 preempt_calls: 0,
                 observed_allow_gr_reset: None,
                 binds: 0,
+                unbinds: 0,
                 enables: 0,
+                disables: 0,
                 submits: 0,
                 emitted_channels: 0,
             }
@@ -6765,13 +6778,15 @@ mod unit_tests {
         }
         fn enable(&mut self, _: u32, _: u32, _: Instance) -> NvStatus {
             self.enables += 1;
-            status::OK
+            self.fail_enable.unwrap_or(status::OK)
         }
         fn disable(&mut self, _: u32, _: u32) -> NvStatus {
+            self.disables += 1;
             status::OK
         }
         fn channel_idle(&mut self, _: u32, _: u32) {}
         fn unbind(&mut self, _: u32, channel: u32) -> NvStatus {
+            self.unbinds += 1;
             if self.fail_unbind_channel == Some(channel) {
                 status::INVALID_STATE
             } else {
@@ -7169,6 +7184,53 @@ mod unit_tests {
         assert!(!t2.channel(client, ch_b).unwrap().enable_staged);
         assert_eq!(t2.channel(client, ch_a).unwrap().disables, 2);
         assert_eq!(t2.channel(client, ch_b).unwrap().disables, 1);
+
+        // 4. Failed enable after a prior [1, 0, 1] schedule_pending timeout must still disable the
+        // channel during rollback (in case the CCSR write landed before readback failed), while
+        // keeping its prior bound/on_runlist/schedule_pending state intact.
+        let mut t3 = Table::new();
+        seed_group_and_channel(&mut t3, client, group, ch_a);
+        let mut eng3 = ScheduleRetryEngine::new(Some(NvStatus(0x65)));
+        assert_eq!(
+            t3.schedule(&mut eng3, &resolver, client, group, &[1, 0, 1]),
+            NvStatus(0x65)
+        );
+        assert!(t3.channel(client, ch_a).unwrap().bound);
+        assert!(t3.channel(client, ch_a).unwrap().on_runlist);
+        assert!(!t3.channel(client, ch_a).unwrap().enabled);
+        assert!(t3.group(client, group).unwrap().schedule_pending);
+
+        eng3.fail_submit = None;
+        eng3.fail_enable = Some(status::INVALID_STATE);
+        assert_eq!(
+            t3.schedule(&mut eng3, &resolver, client, group, &[1, 0, 0]),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng3.enables, 1);
+        assert_eq!(eng3.disables, 1);
+        assert_eq!(eng3.unbinds, 0);
+        assert!(t3.channel(client, ch_a).unwrap().bound);
+        assert!(t3.channel(client, ch_a).unwrap().on_runlist);
+        assert!(!t3.channel(client, ch_a).unwrap().enabled);
+        assert!(!t3.channel(client, ch_a).unwrap().enable_staged);
+        assert!(t3.group(client, group).unwrap().schedule_pending);
+
+        // 5. `schedule_joined` also disables and unbinds if `engine.enable` returns an error after
+        // binding the newly joined channel.
+        let mut t4 = Table::new();
+        seed_group_and_channel(&mut t4, client, group, ch_a);
+        let mut eng4 = ScheduleRetryEngine::new(None);
+        eng4.fail_enable = Some(status::INVALID_STATE);
+        assert_eq!(
+            t4.schedule_joined(&mut eng4, &resolver, client, ch_a),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng4.binds, 1);
+        assert_eq!(eng4.enables, 1);
+        assert_eq!(eng4.disables, 1);
+        assert_eq!(eng4.unbinds, 1);
+        assert!(!t4.channel(client, ch_a).unwrap().bound);
+        assert!(!t4.channel(client, ch_a).unwrap().enabled);
     }
 
     #[test]
