@@ -7195,7 +7195,7 @@ impl Engine for LiveEngine {
                 }
                 unsafe { nv_rs_bringup_note(self.pci, 0x4d58_0010, (ctx >> 12) as u32) };
             }
-            // Probe 6 (2026-12-22): the slot image's saved CB base words hold
+            // Probe 7 (2026-12-22): probe6 full-size scan; live restore source is deeper.
             // GOLDEN-space VAs (bundle 0x40450, pagepool 0x40650, attrib page
             // 0x406d); FECS load restores them over the patch list, and golden
             // VAs are unmapped in the runtime PDB. Dump the save area
@@ -7208,8 +7208,8 @@ impl Engine for LiveEngine {
                 }
                 let (bva, pva, ava) = (self.legacy_globals[0].0, self.legacy_globals[1].0, self.legacy_globals[2].0);
                 let (rb, rp, ra) = ((bva >> 8) as u32, (pva >> 8) as u32, ((ava >> 12) as u32) & 0x0fff_ffff);
-                let (mut nb, mut np, mut na) = (0u32, 0u32, 0u32);
-                let end = self.gr_ctx_sizes[0].size.min(0x2000);
+                let (mut nb, mut np, mut na, mut na2, mut na3) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                let end = self.gr_ctx_sizes[0].size.min(0x8_0000);
                 let mut off = 0x800u64;
                 while off + 4 <= end {
                     let w = self.pramin_read32(ctx + off);
@@ -7218,6 +7218,8 @@ impl Engine for LiveEngine {
                         0x0004_0650 => { np += 1; Some(rp) }
                         0x8000_406d => { na += 1; Some(0x8000_0000 | ra) }
                         0x1000_406d => { na += 1; Some(0x1000_0000 | ra) }
+                        0x0000_406d => { na2 += 1; Some(ra) }
+                        0x0004_06d0 => { na3 += 1; Some((ava >> 8) as u32) }
                         _ => None,
                     };
                     if let Some(v) = new {
@@ -7229,6 +7231,8 @@ impl Engine for LiveEngine {
                 self.note(0x4d58_0d20, nb);
                 self.note(0x4d58_0d21, np);
                 self.note(0x4d58_0d22, na);
+                self.note(0x4d58_0d23, na2);
+                self.note(0x4d58_0d24, na3);
             }
             let main_entry = entries.iter().find(|e| e.buffer_id == 0);
             let main_va = main_entry.map_or(0, |e| e.gpu_virt_addr);
