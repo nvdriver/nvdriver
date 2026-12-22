@@ -395,7 +395,8 @@ pub const fn r610_resized_control(cmd: u32) -> Option<u32> {
 /// R595 (595.112.07) resized RM controls that `r620_translate` maps onto the 580.178.04 layout:
 /// sizes from the 595 `nv-kernel.o_binary` export table, equal to `libcuda.so.595.112.07`'s
 /// paramsSize immediates; the fan and power policy ones are from a stock `nvidia-smi` capture
-/// (#2264), and `0x2080_90b0` are recorded from the stock 595.112.07 driver. Other 595
+/// (#2264), and `0x2080_90b0` and `0x2080_a0a8`
+/// are recorded from the stock 595.112.07 driver. Other 595
 /// resizes stay refused (no verified translation).
 pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
     match cmd {
@@ -406,6 +407,7 @@ pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
         0x2080_a618 => Some(8_632),
         0x2080_a61a => Some(6_356),
         0x2080_90b0 => Some(1_056),
+        0x2080_a0a8 => Some(23_180),
         _ => None,
     }
 }
@@ -2634,7 +2636,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let gsp_only_size = r610_resized_control(request.cmd) == Some(request.params_size)
             || (matches!(
                 request.cmd,
-                0x2080_852e | 0x2080_a618 | 0x2080_a61a | ctrl_ext4::CMD_CLK_90B0
+                0x2080_852e | 0x2080_a618 | 0x2080_a61a | ctrl_ext4::CMD_CLK_90B0 | 0x2080_a0a8
             ) && r595_resized_control(request.cmd) == Some(request.params_size));
         if active == abi::Abi::R580
             && gsp_only_size

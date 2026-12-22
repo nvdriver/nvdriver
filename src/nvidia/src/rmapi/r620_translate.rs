@@ -165,6 +165,8 @@ pub const SIZE_610_PERF_PSTATES_GET_INFO: usize = 17_676;
 pub const CMD_PERF_PSTATES_GET_STATUS: u32 = 0x2080_a0a8;
 pub const SIZE_580_PERF_PSTATES_GET_STATUS: usize = 19_724;
 pub const SIZE_610_PERF_PSTATES_GET_STATUS: usize = 32_908;
+/// `libnvidia-ml.so.595.112.07`'s size, recorded from its stock driver on a Quadro RTX 6000.
+pub const SIZE_595_PERF_PSTATES_GET_STATUS: usize = 23_180;
 pub const CMD_PMGR_PWR_MONITOR_GET_STATUS: u32 = 0x2080_a613;
 pub const SIZE_580_PMGR_PWR_MONITOR_GET_STATUS: usize = 16_916;
 pub const SIZE_610_PMGR_PWR_MONITOR_GET_STATUS: usize = 79_936;
@@ -243,6 +245,16 @@ const PSTATE_610: Records = Records {
     stride: 0x228,
 };
 const PSTATE_KNOWN: usize = 0x12c;
+/// P-state status, as 595 sizes it.
+const PSTATE_STATUS_580: Records = Records {
+    start: 0xc,
+    stride: 0x268,
+};
+const PSTATE_STATUS_595: Records = Records {
+    start: 0xc,
+    stride: 0x2d4,
+};
+const PSTATE_STATUS_KNOWN: usize = 0x144;
 /// The records of `0x208090b0`: 595 appends one word, zero in the recordings, to each.
 const CLK_90B0_RECORD_580: Records = Records {
     start: 0x20,
@@ -475,6 +487,9 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
             Some(SIZE_580_PERF_PSTATES_GET_INFO)
         }
         (CMD_CLK_90B0, SIZE_595_CLK_90B0) => Some(SIZE_580_CLK_90B0),
+        (CMD_PERF_PSTATES_GET_STATUS, SIZE_595_PERF_PSTATES_GET_STATUS) => {
+            Some(SIZE_580_PERF_PSTATES_GET_STATUS)
+        }
         (CMD_PERF_PSTATES_GET_STATUS, SIZE_610_PERF_PSTATES_GET_STATUS) => {
             Some(SIZE_580_PERF_PSTATES_GET_STATUS)
         }
@@ -697,8 +712,10 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             Ok(())
         }
         CMD_PERF_PSTATES_GET_STATUS
-            if r620_in.len() == SIZE_610_PERF_PSTATES_GET_STATUS
-                && v580_out.len() == SIZE_580_PERF_PSTATES_GET_STATUS =>
+            if matches!(
+                r620_in.len(),
+                SIZE_595_PERF_PSTATES_GET_STATUS | SIZE_610_PERF_PSTATES_GET_STATUS
+            ) && v580_out.len() == SIZE_580_PERF_PSTATES_GET_STATUS =>
         {
             // Request selects the pstate/domain mask at +0x04 (0x49 on nvidia-smi);
             // the 580 request carries the same input word.
@@ -1184,6 +1201,21 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
         }
         CMD_PERF_PSTATES_GET_STATUS
             if v580_in.len() == SIZE_580_PERF_PSTATES_GET_STATUS
+                && r620_out.len() == SIZE_595_PERF_PSTATES_GET_STATUS =>
+        {
+            zero(r620_out);
+            copy(&mut r620_out[..0xc], &v580_in[..0xc]);
+            widen_records(
+                v580_in,
+                r620_out,
+                PSTATE_STATUS_580,
+                PSTATE_STATUS_595,
+                PSTATE_STATUS_KNOWN,
+            );
+            Ok(())
+        }
+        CMD_PERF_PSTATES_GET_STATUS
+            if v580_in.len() == SIZE_580_PERF_PSTATES_GET_STATUS
                 && r620_out.len() == SIZE_610_PERF_PSTATES_GET_STATUS =>
         {
             // The Turing 580.178.04 GSP-RM reply keeps the same header block at 0x000 and
@@ -1598,8 +1630,9 @@ mod tests {
         out
     }
 
-    /// The clock domain and P-state replies do not change between calls, so the stock 595 reply
-    /// is what the 580 one of the same card must turn into, byte for byte.
+    /// These replies were recorded equal in state on both drivers (the P-state status follows the
+    /// boost limit, so its pair is of moments with the same one): the stock 595 reply is what the
+    /// 580 one of the same card must turn into, byte for byte.
     #[test]
     fn r595_clock_domain_and_pstate_replies_match_stock() {
         for (cmd, size_580, size_595, words_580, words_595) in [
@@ -1624,12 +1657,29 @@ mod tests {
                 CLK_90B0_580,
                 CLK_90B0_595,
             ),
+            (
+                CMD_PERF_PSTATES_GET_STATUS,
+                SIZE_580_PERF_PSTATES_GET_STATUS,
+                SIZE_595_PERF_PSTATES_GET_STATUS,
+                PSTATES_STATUS_580,
+                PSTATES_STATUS_595,
+            ),
         ] {
             assert_eq!(target_580_size(cmd, size_595), Some(size_580));
             let mut out = vec![0xffu8; size_595];
             decode_single_reply(cmd, &reply(size_580, words_580), &mut out).unwrap();
             assert_eq!(out, reply(size_595, words_595));
         }
+    }
+
+    /// The request's P-state mask (0x5b on a TU102) reaches GSP-RM.
+    #[test]
+    fn r595_pstate_status_request_keeps_the_mask() {
+        let mut req = vec![0u8; SIZE_595_PERF_PSTATES_GET_STATUS];
+        wr32(&mut req, 4, 0x5b);
+        let mut v580 = vec![0u8; SIZE_580_PERF_PSTATES_GET_STATUS];
+        encode_single_req(CMD_PERF_PSTATES_GET_STATUS, &req, &mut v580).unwrap();
+        assert_eq!(rd32(&v580, 4), 0x5b);
     }
 
     #[test]
@@ -1661,6 +1711,7 @@ mod tests {
             (CMD_PERF_PSTATES_GET_INFO, 14_988, 17_676, 0xc + 0x12c),
             (CMD_PMGR_PWR_MONITOR_GET_STATUS, 16_916, 79_936, 0xc + 0x60),
             (CMD_PMGR_PWR_MONITOR_GET_STATUS, 16_916, 79_936, 0x4090),
+            (CMD_PERF_PSTATES_GET_STATUS, 19_724, 23_180, 0xc + 0x144),
         ] {
             let mut v580 = vec![0u8; size_580];
             wr32(&mut v580, at, 1);
