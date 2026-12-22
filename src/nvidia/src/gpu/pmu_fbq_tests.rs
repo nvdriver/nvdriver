@@ -2160,7 +2160,7 @@ fn sd36_refuses_corrupt_active_and_direct_late_voltage_replies() {
         } else {
             (0, Some(1), None)
         };
-        for (expected, number, bad) in [(1u16, 9u16, 0), (u16::MAX, u16::MAX, 1)] {
+        for (expected, number, bad) in [(1u16, 9u16, 0), (u16::MAX, 9, 1)] {
             let (mut io, mut transport) = EventModel::gated();
             let before = command_free(&transport);
             transport.next_number = expected;
@@ -2184,7 +2184,8 @@ fn sd36_refuses_corrupt_active_and_direct_late_voltage_replies() {
             assert_eq!(request, outbound);
             let held_free = command_free(&transport);
             assert!(held_free < before);
-            let mut number = number;
+            // A bad checksum leaves only the expected number for the consumed slot.
+            let mut number = if bad == 0 { number } else { expected };
             for route in 0..if live { 2 } else { 3 } {
                 // Skip the expected number when the checksum is valid.
                 number = number.wrapping_add(1 + u16::from(bad == 0));

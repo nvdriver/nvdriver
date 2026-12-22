@@ -984,40 +984,33 @@ impl Transport {
             else {
                 return Err(NOT_SUPPORTED);
             };
-            let pending = match self.pending {
-                Some(pending) if sequence == pending.sequence && !pending.done => {
-                    // stock divergence SD-36: check per-element MSGQ framing
-                    // validity (independent of saturating `irregular_messages`)
-                    // before completing an active mutating voltage owner
-                    // (`VoltRailSet` or live `0x0e/0x02`).
-                    if frame_irregular && pending.is_mutating_voltage() {
-                        return Err(INVALID_STATE);
+            let active = self
+                .pending
+                .filter(|pending| sequence == pending.sequence && !pending.done);
+            if frame_irregular {
+                let mutating_voltage = match active {
+                    Some(pending) => pending.is_mutating_voltage(),
+                    None => self.is_cancelled_mutating_voltage_owner(sequence),
+                };
+                // Stock divergence SD-36: refuse an irregular voltage reply
+                // before it can complete or retire its owner.
+                if mutating_voltage {
+                    if !message.checksum_ok {
+                        // The queue consumed one slot. Advance from the
+                        // expected number because the wire number may be damaged.
+                        self.next_number = expected_number.wrapping_add(1);
                     }
-                    pending
+                    // A polling waiter can drain past an unrelated late reply.
+                    // Active replies and direct service still report the refusal.
+                    if active.is_none() && self.in_poll {
+                        continue;
+                    }
+                    return Err(INVALID_STATE);
                 }
-                _ => {
-                    // stock divergence SD-36: check per-element MSGQ framing
-                    // validity before retiring a cancelled mutating voltage
-                    // owner (`VoltRailSet` or live `0x0e/0x02`). Never retire
-                    // or clear ownership on a corrupt frame; inside a
-                    // `Transport::poll` pass (memory, queue, reply, or public
-                    // `wait`, including its post-expiry pass), keep
-                    // `execute_irregular` set and continue draining so
-                    // unrelated waiting passes are not aborted on this consumed
-                    // frame, while direct `receive`, IRQ service, and
-                    // `try_acquire_*` refuse immediately with
-                    // `Err(INVALID_STATE)`.
-                    if frame_irregular && self.is_cancelled_mutating_voltage_owner(sequence) {
-                        if !message.checksum_ok {
-                            // The queue consumed one slot. Advance from the
-                            // expected number because the wire number may be damaged.
-                            self.next_number = expected_number.wrapping_add(1);
-                        }
-                        if self.in_poll {
-                            continue;
-                        }
-                        return Err(INVALID_STATE);
-                    }
+            }
+            let pending = match active {
+                Some(pending) => pending,
+                None => {
                     // Phase 3 (`_nv052433rm` 0xa07689): retire without
                     // copying into the caller's buffer. Clear `cancelled_mask`
                     // before `retire` so a partial retirement error cannot
