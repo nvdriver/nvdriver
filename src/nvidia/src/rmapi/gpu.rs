@@ -4081,7 +4081,9 @@ fn bus_info_lookup(
     let bus = (gpu_id >> 8) & 0xff;
     let slot = gpu_id & 0xff;
     if let Some(caps) = link_caps {
-        if cpu_rm_info::bus_info_needs_link_caps(idx) {
+        // `caps.irq` may predate the MSI vector here (read at attach), so INTLINE stays unanswered.
+        if idx != cpu_rm_info::BUS_INFO_INDEX_INTLINE && cpu_rm_info::bus_info_needs_link_caps(idx)
+        {
             return cpu_rm_info::bus_info(idx, caps);
         }
     }

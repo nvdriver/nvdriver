@@ -26650,6 +26650,7 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
         root: 0x0041_2083,             // Host Max Gen 3 x8
         gpu_ctrl_status: 0x1081_0040,  // Current Gen 1 x8
         root_ctrl_status: 0x1081_0040, // Root Current Gen 1 x8
+        irq: 37,
     };
     let mut sub = Gp100Subdevice::with_chip(0x1200_80a1, 0x17c8_10de);
     sub.facts().pcie_link_caps = Some(caps);
