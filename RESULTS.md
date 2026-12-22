@@ -763,3 +763,15 @@ No PFIFO or GR interrupt is pending at the stall (0x2a00 = 0, 0x400100 = 0).
 Next A/B: same module with `vram_limit_mb=4096` — if the stall clears,
 FB-size programming is implicated for FE-side fetches of libcuda buffers
 allocated in the top 512 MiB. Host restored golden after the run.
+
+A/B (`vram_limit_mb=4096`, same module): negative — `CU SMOKE rc=124`,
+GP_PUT = GP_GET = 1, GPFIFO phys still 0xffc00000, BAR1 reads still fail
+(BAR1 resource length bound in `nv_rs_pci_bar1_map`). FB-size programming
+is ruled out as the stall cause. Reframing from GP_PUT = 1: libcuda has
+submitted exactly one entry, so the wedge is likely *inside entry 0*
+(the context-creation synchronous pushbuffer) rather than entry 1 — if
+`cuCtxCreate_v2` never returns, the launch entry is never submitted.
+Probe 15 therefore reads the GPFIFO through host sysmem: the GPFIFO PTE
+is SysMemCoh at host phys 0xffc00000 (48 GiB host RAM), so a new
+`nv_rs_sysmem_read32` ioremap shim reads entries and pushbuffer heads.
+Host restored golden after the A/B run.

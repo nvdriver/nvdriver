@@ -58,6 +58,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_unmap(pci: *mut c_void);
     fn nv_rs_pci_bar1_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
     fn nv_rs_pci_bar1_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
+    fn nv_rs_sysmem_read32(phys: u64, value: *mut u32) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_runtime_park_wait(pci: *mut c_void) -> i32;
     fn nv_rs_runtime_gr_reset_complete(pci: *mut c_void, rc: i32);
@@ -108,6 +109,12 @@ pub(crate) fn read_vram32(pci: *mut c_void, offset: u64, value: &mut u32) -> boo
     let status = unsafe { nv_rs_pci_bar1_read32(pci, offset - start, value) };
     unsafe { nv_rs_pci_bar1_unmap(pci) };
     status == 0
+}
+
+/// Reads one host sysmem word through an ioremap (diagnostic path for buffers
+/// the GPU reaches through SysMemCoh PTEs, which PRAMIN/BAR1 cannot decode).
+pub(crate) fn sysmem_read32(phys: u64, value: &mut u32) -> bool {
+    (phys & 3) == 0 && unsafe { nv_rs_sysmem_read32(phys, value) } == 0
 }
 
 /// Note codes of this option. tools/run_hardware_first_open.py names them.

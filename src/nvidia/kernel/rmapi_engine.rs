@@ -5441,9 +5441,13 @@ impl LiveEngine {
                             // Probe 14: PRAMIN faults at gpfifo phys
                             // 0xffc00000 (top of FB); read GPFIFO + pushbuffers
                             // through BAR1 instead.
+                            // GPFIFO lives in host sysmem (SysMemCoh PTE):
+                            // BAR1 fails there, fall back to ioremap reads.
                             let read32 = |phys: u64| -> u32 {
                                 let mut v = 0u32;
                                 if crate::bar1_bringup::read_vram32(self.pci, phys, &mut v) {
+                                    v
+                                } else if crate::bar1_bringup::sysmem_read32(phys, &mut v) {
                                     v
                                 } else {
                                     0xffff_ffff

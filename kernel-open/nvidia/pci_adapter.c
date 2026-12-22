@@ -1419,6 +1419,22 @@ int nv_rs_pci_bar1_write32(struct nv_rs_pci *p, u64 offset, u32 value)
 {
     return nv_rs_pci_bar1_access(p, offset, &value, true);
 }
+/* One host sysmem word by physical address (diagnostic read path for buffers
+ * the GPU reaches through SysMemCoh PTEs, which PRAMIN/BAR1 cannot decode). */
+int nv_rs_sysmem_read32(u64 phys, u32 *value)
+{
+    void __iomem *map;
+    u64 base;
+    if (!value)
+        return -EINVAL;
+    base = phys & ~0xfffull;
+    map = ioremap(base, 0x1000);
+    if (!map)
+        return -ENOMEM;
+    *value = readl(map + (phys - base));
+    iounmap(map);
+    return 0;
+}
 int nv_rs_pci_bar1_zero_wc(struct nv_rs_pci *p, u64 offset, u64 bytes)
 {
 #if !defined(NV_RS_PCI_HOST_FIXTURE) && !defined(NV_RS_PCI_TEST_EDU)
