@@ -1081,8 +1081,20 @@ mod tests {
     #[test]
     fn ucodes_paths_match_release_and_container_without_wrong_release_fallback() {
         use GspFirmwareChipFamily::*;
-        const FAMILIES: [GspFirmwareChipFamily; 11] = [
-            Tu10x, Tu11x, Ga100, Ga10x, Ad10x, Gh100, Gb10x, Gb20x, Gb10y, Gb20y, Null,
+        // Container names as docs/GSP_FIRMWARE.md lists them, written out so that a wrong
+        // production mapping cannot also supply the expected value.
+        const FAMILIES: [(GspFirmwareChipFamily, Option<&str>); 11] = [
+            (Tu10x, Some("tu10x")),
+            (Tu11x, Some("tu10x")),
+            (Ga100, Some("tu10x")),
+            (Ga10x, Some("ga10x")),
+            (Ad10x, Some("ga10x")),
+            (Gh100, Some("ga10x")),
+            (Gb10x, Some("ga10x")),
+            (Gb20x, Some("ga10x")),
+            (Gb10y, Some("ga10x")),
+            (Gb20y, Some("ga10x")),
+            (Null, None),
         ];
         const RELEASES: [GspFwRelease; 6] = [
             GspFwRelease::V580_178_04,
@@ -1092,18 +1104,17 @@ mod tests {
             GspFwRelease::V620_73_04,
             GspFwRelease::V620_85_02,
         ];
-        for family in FAMILIES {
-            let container = FirmwareContainer::for_family(family);
+        for (family, kind_name) in FAMILIES {
             for release in RELEASES {
                 let image = ucodes_filename_cstr_for_release(family, release);
-                match (family, container, release) {
+                match (family, kind_name, release) {
                     (Null, _, _) => {
                         assert!(image.is_none(), "{family:?} {release:?}");
                         assert!(FirmwareFiles::for_family(family, release).is_none());
                     }
                     (
                         _,
-                        Some(_),
+                        Some(kind_name),
                         GspFwRelease::V580_178_04
                         | GspFwRelease::V580_196_07
                         | GspFwRelease::V580_173_02,
@@ -1114,18 +1125,16 @@ mod tests {
                         assert!(files.ucodes_cstr.is_none());
                         assert_eq!(
                             files.image_cstr,
-                            firmware_filename_cstr_for_release(family, release).unwrap()
+                            std::format!("nvidia/{}/gsp_{kind_name}.bin\0", release.dir())
+                                .as_bytes(),
+                            "{family:?} {release:?}"
                         );
                     }
-                    (_, Some(kind), _) => {
+                    (_, Some(kind_name), _) => {
                         // R620 containers load a per-release ucodes_<container>.bin beside the image.
                         let files = FirmwareFiles::for_family(family, release).unwrap();
                         let ucodes = image.expect("R620 ucodes path");
                         let ucodes_s = core::str::from_utf8(&ucodes[..ucodes.len() - 1]).unwrap();
-                        let kind_name = match kind {
-                            FirmwareContainer::Tu10x => "tu10x",
-                            FirmwareContainer::Ga10x => "ga10x",
-                        };
                         assert_eq!(
                             ucodes_s,
                             std::format!("nvidia/{}/ucodes_{kind_name}.bin", release.dir()),
