@@ -7233,6 +7233,35 @@ impl Engine for LiveEngine {
                 self.note(0x4d58_0d22, na);
                 self.note(0x4d58_0d23, na2);
                 self.note(0x4d58_0d24, na3);
+                // Probe 8 (2026-12-22): walk PDE960 -> big/small PTE[0]; compare
+                // against slot phys (ctx) and template phys (gr_ctx_vram).
+                // Notes 0x4d58_0e00..07: big_tab, big_phys, small_tab, small_phys, slot, template (>>12), bigpte_lo, smallpte_lo.
+                {
+                    let w200 = self.pramin_read32(instance.address + 0x200);
+                    let w204 = self.pramin_read32(instance.address + 0x204);
+                    let pdb = u64::from(w200 & 0xffff_f000) | (u64::from(w204 & 0xff) << 32);
+                    let pde_lo = self.pramin_read32(pdb + 8 * 960);
+                    let pde_hi = self.pramin_read32(pdb + 8 * 960 + 4);
+                    let pde = (u64::from(pde_hi) << 32) | u64::from(pde_lo);
+                    let big_tab = ((pde >> 4) & 0x01ff_ffff) << 12;
+                    let small_tab = ((pde >> 36) & 0x01ff_ffff) << 12;
+                    let de_phys = |tab: u64| -> (u64, u32) {
+                        let lo = self.pramin_read32(tab);
+                        let hi = self.pramin_read32(tab + 4);
+                        let pte = (u64::from(hi) << 32) | u64::from(lo);
+                        (((pte >> 4) & 0x01ff_ffff) << 12, lo)
+                    };
+                    let (big_phys, bp_lo) = de_phys(big_tab);
+                    let (small_phys, sp_lo) = de_phys(small_tab);
+                    self.note(0x4d58_0e00, (big_tab >> 12) as u32);
+                    self.note(0x4d58_0e01, (big_phys >> 12) as u32);
+                    self.note(0x4d58_0e02, (small_tab >> 12) as u32);
+                    self.note(0x4d58_0e03, (small_phys >> 12) as u32);
+                    self.note(0x4d58_0e04, (ctx >> 12) as u32);
+                    self.note(0x4d58_0e05, (self.gr_ctx_vram >> 12) as u32);
+                    self.note(0x4d58_0e06, bp_lo);
+                    self.note(0x4d58_0e07, sp_lo);
+                }
             }
             let main_entry = entries.iter().find(|e| e.buffer_id == 0);
             let main_va = main_entry.map_or(0, |e| e.gpu_virt_addr);
