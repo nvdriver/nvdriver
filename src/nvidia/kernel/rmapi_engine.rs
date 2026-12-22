@@ -11845,8 +11845,7 @@ impl Engine for LiveEngine {
                 && (b.wfi_may_be_torn
                     || (b.wfi_cleared
                         && !b.wfi_restored
-                        && self.has_live_join_recovery(b.group_id)
-                        && !self.has_healthy_tsg_gr_mapping(b.group_id, b.pde3)))
+                        && self.has_live_join_recovery(b.group_id)))
         }) {
             return status::STATE_IN_USE;
         }
@@ -28675,10 +28674,11 @@ mod tests {
                 disable_confirmed: true,
             })
             .is_some());
-        // With mapping repair still pending (no healthy `TsgGrMapping` for sibling_pdb),
-        // `Engine::enable` must refuse to hardware-enable the sibling channel.
+        // With WFI cleared and un-restored under join recovery (even before or after
+        // mapping repair), `Engine::enable` must refuse to hardware-enable the sibling.
         assert_eq!(eng.enable(0x100, 4, inst), status::STATE_IN_USE);
-        // Once the healthy mapping exists, `Engine::enable` is permitted again.
+        // Inserting only a healthy mapping record does NOT restore WFI, so `Engine::enable`
+        // must remain refused until confirmed WFI restoration (`wfi_restored = true`).
         assert!(eng
             .tsg_gr_mappings
             .push(TsgGrMapping {
@@ -28691,6 +28691,9 @@ mod tests {
                 live_repair_pending: false,
             })
             .is_some());
+        assert_eq!(eng.enable(0x100, 4, inst), status::STATE_IN_USE);
+        // Once WFI restoration is confirmed, `Engine::enable` is permitted again.
+        eng.bound_gr_instances.as_mut_slice()[0].wfi_restored = true;
         assert_eq!(eng.enable(0x100, 4, inst), status::OK);
         eng.clear_and_free();
     }

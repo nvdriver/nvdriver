@@ -5579,6 +5579,16 @@ impl<A: RmAlloc> Table<A> {
                         slot.bound = false;
                     }
                 }
+                let needs_userd_release = ch.userd_aperture == Aperture::Video
+                    || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0);
+                if memory_os.is_none()
+                    && needs_userd_release
+                    && !self
+                        .retired_userds
+                        .reserve_total(self.retired_userds.len().saturating_add(1))
+                {
+                    continue;
+                }
                 self.free_channel_instance(engine, idx, &ch);
                 let gid = ch.group_id;
                 let live_group = self
@@ -5600,9 +5610,7 @@ impl<A: RmAlloc> Table<A> {
                 if live_group.is_none() && !any_channel_with_gid {
                     engine.method_buffers_free(ch.gpu, gid);
                 }
-                if ch.userd_aperture == Aperture::Video
-                    || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0)
-                {
+                if needs_userd_release {
                     if let Some(target) = memory_os.as_deref_mut() {
                         release_userd_orphan(
                             self,
