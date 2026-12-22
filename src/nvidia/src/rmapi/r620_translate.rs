@@ -120,11 +120,16 @@ const PWR_MONITOR_REL_ENTRY_SIZE: usize = 48;
 
 pub const SIZE_580_FAN_COOLER_INFO: usize = 528;
 pub const SIZE_620_FAN_COOLER_INFO: usize = 1_432;
-/// 595.112.07 `0x2080_852e`. Only the reply of a card without a fan is known: all zeros.
+/// 595.112.07 `0x2080_852e`: the 620 struct without its word at `+0x14`, with shorter entries. All zeros on a card
+/// without a fan.
 pub const SIZE_595_FAN_COOLER_INFO: usize = 596;
 const FAN_COOLER_COUNT: usize = 16;
 const FAN_COOLER_INFO_ENTRY_580: usize = 32;
 const FAN_COOLER_INFO_ENTRY_620: usize = 88;
+const FAN_COOLER_INFO_ENTRY_595: usize = 36;
+/// The cooler type of a Quadro RTX 6000, which 595.112.07 numbers differently in the info reply.
+const FAN_COOLER_TYPE_580: u32 = 2;
+const FAN_COOLER_TYPE_595: u32 = 3;
 
 pub const SIZE_580_FAN_COOLER_STATUS: usize = 776;
 pub const SIZE_620_FAN_COOLER_STATUS: usize = 844;
@@ -987,11 +992,29 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             if v580_in.len() == SIZE_580_FAN_COOLER_INFO
                 && r620_out.len() == SIZE_595_FAN_COOLER_INFO =>
         {
-            // The cooler mask is at +0x04 in the 580 reply. The 595 entries are not known.
-            if rd32(v580_in, 0x04) != 0 {
-                return Err(status::NOT_SUPPORTED.0);
-            }
             zero(r620_out);
+            let mask = rd32(v580_in, 4);
+            if mask == 0 {
+                return Ok(());
+            }
+            wr32(r620_out, 0, 1);
+            wr32(r620_out, 4, mask);
+            copy(&mut r620_out[0x0c..0x14], &v580_in[0x08..0x10]);
+            let mut i = 0usize;
+            while i < FAN_COOLER_COUNT {
+                if mask & (1 << i) != 0 {
+                    let s = 0x10 + i * FAN_COOLER_INFO_ENTRY_580;
+                    let d = 0x14 + i * FAN_COOLER_INFO_ENTRY_595;
+                    // The 595 numbers of the other types are not known.
+                    if rd32(v580_in, s) != FAN_COOLER_TYPE_580 {
+                        zero(r620_out);
+                        return Err(status::NOT_SUPPORTED.0);
+                    }
+                    wr32(r620_out, d, FAN_COOLER_TYPE_595);
+                    copy(&mut r620_out[d + 8..d + 36], &v580_in[s + 4..s + 32]);
+                }
+                i += 1;
+            }
             Ok(())
         }
         CMD_PMGR_PWR_POLICY_GET_INFO
@@ -1440,8 +1463,23 @@ mod tests {
         let mut out = vec![0xffu8; SIZE_595_FAN_COOLER_INFO];
         decode_single_reply(fan, &v580, &mut out).unwrap();
         assert!(out.iter().all(|&b| b == 0));
-        // A card with a fan: refused, its 595 entries are not known.
-        wr32(&mut v580, 0x04, 1);
+        // Stock 580.178.04 and 595.112.07 replies on a Quadro RTX 6000, which has one fan.
+        let entry = [0x47, 0x0d02_0102, 0x1000, 0x0a, 27_000, 0x60, 5_000];
+        for (at, value) in [(0x04, 1), (0x08, 1), (0x0c, 0xffff_ff00), (0x10, 2)] {
+            wr32(&mut v580, at, value);
+        }
+        let mut stock = vec![0u8; SIZE_595_FAN_COOLER_INFO];
+        for (at, value) in [(0, 1), (0x04, 1), (0x0c, 1), (0x10, 0xffff_ff00), (0x14, 3)] {
+            wr32(&mut stock, at, value);
+        }
+        for (i, value) in entry.into_iter().enumerate() {
+            wr32(&mut v580, 0x14 + 4 * i, value);
+            wr32(&mut stock, 0x1c + 4 * i, value);
+        }
+        decode_single_reply(fan, &v580, &mut out).unwrap();
+        assert_eq!(out, stock);
+        // Another cooler type: refused, its 595 number is not known.
+        wr32(&mut v580, 0x10, 1);
         assert_eq!(
             decode_single_reply(fan, &v580, &mut out),
             Err(status::NOT_SUPPORTED.0)
