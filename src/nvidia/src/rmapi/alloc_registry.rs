@@ -3192,7 +3192,10 @@ mod tests {
         }
         assert_eq!(popped, 4);
         assert_eq!(ledger.detached_count(), 0);
-        assert_eq!(ledger.shrink_target(UVM_DMA_SHRINK_FLOOR_CAP), Some(0));
+        // An empty slab at the floor stays warm now that the keep cap is 1,024;
+        // one record above it still releases to 0.
+        assert_eq!(ledger.shrink_target(UVM_DMA_SHRINK_FLOOR_CAP), None);
+        assert_eq!(ledger.shrink_target(UVM_DMA_EMPTY_KEEP_CAP + 1), Some(0));
     }
 
     #[test]
@@ -4937,12 +4940,16 @@ mod sysmem_memtype_tests {
 }
 
 /// Maximum slab capacity kept without freeing when completely idle
-/// (`64 * 56 B = 3,584 B`, fits in `kmalloc-4k` with zero `vmalloc` pages).
-pub const UVM_DMA_EMPTY_KEEP_CAP: usize = 64;
+/// (`1,024 * 56 B = 56 KiB`). A 2 MiB mapping is 512 records, so a repeated
+/// allocate/free cycle refills the kept slab instead of re-growing from zero
+/// and rehashing at every doubling step; idle cost rises to 56 KiB.
+pub const UVM_DMA_EMPTY_KEEP_CAP: usize = 1024;
 
 /// Minimum slab capacity before low-occupancy compaction triggers
-/// (`1,024 * 56 B = 56 KiB`, the `vmalloc` threshold).
-pub const UVM_DMA_SHRINK_MIN_CAP: usize = 1024;
+/// (`2,048 * 56 B = 112 KiB`). Leaves a slab sized by a recent 512-record
+/// burst (1,024 slots) untouched when a few records stay behind, so the next
+/// burst inserts without growing and rehashing again.
+pub const UVM_DMA_SHRINK_MIN_CAP: usize = 2048;
 
 /// Floor capacity retained after low-occupancy compaction while live entries exist
 /// (`256 * 56 B = 14 KiB`, `kmalloc-16k`, zero `vmalloc` pages).
