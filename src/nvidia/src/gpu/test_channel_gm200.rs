@@ -437,9 +437,6 @@ pub fn build_push_words<F: FnMut(u32)>(
         ] {
             put(&[hdr, data]);
         }
-        for k in 0..71u32 {
-            put(&[0x2001_2092, 0x0003_4100 - k]);
-        }
         for &(hdr, data) in &[] as &[(u32, u32)] {
             put(&[hdr, data]);
         }
@@ -450,6 +447,11 @@ pub fn build_push_words<F: FnMut(u32)>(
             1,
             0,
         ]);
+    }
+    // Bring-up probe: countdown for BOTH classes (71x method 0x248, data
+    // descending from 0x34100) — does the graphics channel drain it?
+    for k in 0..71u32 {
+        put(&[method(subch, 0x248, 1), 0x0003_4100 - k]);
     }
     put(&mark(1));
     put(&[
