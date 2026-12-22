@@ -178,6 +178,57 @@ pub(crate) fn debug_patch_pb0(gpu_id: u32) {
     }
 }
 
+/// Probe21 (2026-12-22): PB0's CWD_REF_COUNTER countdown (0x3403f-k) walks
+/// VEIDs 63..0 ONCE in the first 64 writes (VALUE=832 = word>>8); the FE wedge
+/// sits exactly at write 65+ = the first VEID REPEAT (VALUE 831) — a per-VEID
+/// pending-slot hazard. Zero the countdown block (words 8..167) so the FE sees
+/// SET_OBJECT + 3 methods + sema release only. Called at promote (before the
+/// doorbell) and retried from the poll until it lands, because libcuda may
+/// write PB0 after bind. Returns true when the patch was applied.
+pub(crate) fn debug_truncate_pb0(gpu_id: u32) -> bool {
+    use core::sync::atomic::Ordering;
+    let find = |va: u64| -> Option<(u64, u64)> {
+        for slot in 0..16 {
+            let b = SITE0_VA[slot].load(Ordering::Relaxed);
+            let l = SITE0_LEN[slot].load(Ordering::Relaxed);
+            if b != 0 && va >= b && va < b.saturating_add(l) {
+                return Some((
+                    SITE0_TOK[slot].load(Ordering::Relaxed),
+                    SITE0_PAGE[slot].load(Ordering::Relaxed) + (va - b) / 0x1000,
+                ));
+            }
+        }
+        None
+    };
+    let located = find(0x2_0000_0000).and_then(|(gtok, gpage)| {
+        let e0 = debug_token_read(gtok, gpage, 0);
+        if e0 == u64::MAX {
+            return None;
+        }
+        find(e0 & 0xff_ff_ff_f000)
+    });
+    let Some((token, page)) = located else {
+        return false;
+    };
+    // Stock header witness: word0 = 0x2001_2000 (SET_OBJECT), word1 data 0xb1c0.
+    let w0 = debug_token_read(token, page, 0);
+    if (w0 as u32) != 0x2001_2000 {
+        return false;
+    }
+    for off in (32..672u64).step_by(8) {
+        debug_token_write(token, page, off, 0);
+    }
+    unsafe {
+        crate::rmapi_node::gpu_note(gpu_id, 0x4d58_0bd7, 0x7ac7);
+        crate::rmapi_node::gpu_note(
+            gpu_id,
+            0x4d58_0bd8,
+            debug_token_read(token, page, 32) as u32,
+        );
+    }
+    true
+}
+
 /// Bring-up probe: dump the channel GPFIFO entry 0 and the pushbuffer it points
 /// at, read CPU-side through the recorded sysmem maps. Called from the poll
 /// diagnostic; internally decimated.
