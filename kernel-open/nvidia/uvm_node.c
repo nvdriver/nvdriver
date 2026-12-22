@@ -1027,6 +1027,10 @@ static void nv_rs_uvm_vma_close(struct vm_area_struct *vma)
     handle = vma->vm_file->private_data;
     if (!handle)
         return;
+    /* exit_mmap() of a dying process: its files are still open and its channels may still run, so unmapping
+     * here would fault them (Xid 31). The release of the file frees its ranges. */
+    if (atomic_read(&vma->vm_mm->mm_users) == 0)
+        return;
     mutex_lock(&nv_rs_uvm_lock);
     nv_rs_uvm_file_vma_closed(handle->state, (u64)vma->vm_start);
     mutex_unlock(&nv_rs_uvm_lock);
