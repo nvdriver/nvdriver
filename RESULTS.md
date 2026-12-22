@@ -750,3 +750,16 @@ past our 3584 MiB limit, where PRAMIN reads return PRI-fault words
 not the gate. Probe 14 reads the GPFIFO and pushbuffers through BAR1
 (`bar1_bringup::read_vram32`). Stall unchanged (`CU SMOKE rc=124`). Host
 restored golden after the run.
+
+Probe 14 (`257c6f1d`, module `2026-12-22-1905`): BAR1 reads fail too — every
+`read_vram32` at phys 0xffc00000 returns failure (0xffffffff sentinel; the
+decoded count of 4 is bogus). Finding from the walk data: the GPFIFO phys
+0xffc00000 (top 4 MiB of the FB) is a client-heap allocation above the
+3584 MiB `vram_limit_mb` clamp and outside the internal arena window (cursor
+0xdd000000, floor 0xc4000000 at 3584 MiB capacity); host-side PRAMIN/BAR1
+cannot decode phys >= 0xe0000000 (PRI faults / BAR1 map failure) while
+PBDMA's fetch through the SysMemCoh PTE evidently can (entry 0 consumed).
+No PFIFO or GR interrupt is pending at the stall (0x2a00 = 0, 0x400100 = 0).
+Next A/B: same module with `vram_limit_mb=4096` — if the stall clears,
+FB-size programming is implicated for FE-side fetches of libcuda buffers
+allocated in the top 512 MiB. Host restored golden after the run.
