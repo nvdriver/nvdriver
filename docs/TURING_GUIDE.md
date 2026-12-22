@@ -196,8 +196,18 @@ are running. Then use one of the two paths below.
 mounts, unbinds the GPUs, unloads the companion modules and `nvidia_rs`, and removes the installed modules and
 host configuration. Read its warnings: a module that is still in use stays loaded until the next boot.
 
-**Unload only (for example after a manual load).** Remove the device aliases first, then the companion modules
-(`./install.sh` may have loaded DRM, modeset, peermem or bridge modules), then unbind and unload `nvidia_rs`:
+**Unload only (for example after a manual load).** This is for a host where `nvidia_rs` drives one GPU. The
+device aliases are shared, so with a second GPU bound these steps take `/dev/nvidia-uvm` away from it and
+`rmmod` then fails. Check both of these first:
+
+```sh
+ls -d /sys/bus/pci/drivers/nvidia_rs/*:*                # must list only the GPU you are unloading
+sudo bash tools/bind_dev_nodes.sh --list-bound          # must not fail with "refusing unrelated mount"
+```
+
+`--unbind` does not check what is mounted on the `/dev/nvidia*` paths, so do not run it if the second command
+refuses. Then remove the device aliases, then the companion modules (`./install.sh` may have loaded DRM,
+modeset, peermem or bridge modules), then unbind and unload `nvidia_rs`:
 
 ```sh
 sudo bash tools/bind_dev_nodes.sh --unbind
