@@ -20096,8 +20096,8 @@ mod tests {
                 wr(&mut params, 0, req_len);
                 wr(&mut params, 8, 0x1000);
                 let mut nested = std::vec![0xa5u8; req_len as usize];
-                let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
-                    ga10x::with_test_control_gpu(gpu, gsp, || {
+                let (res, writes) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+                    let res = ga10x::with_test_control_gpu(gpu, gsp, || {
                         assert!(add(Mirror {
                             gpu,
                             owner,
@@ -20127,9 +20127,11 @@ mod tests {
                         );
                         drop_client(gpu, client);
                         r
-                    })
+                    });
+                    (res, gsp.test_cmdq_writes())
                 });
                 assert_eq!(res, Some(0), "{cmd:#x} size {req_len}");
+                assert_eq!(writes, 0, "{cmd:#x} size {req_len} must send no RPC");
                 assert_eq!(
                     rd(&top, 28),
                     ST_INVALID_ARGUMENT,
