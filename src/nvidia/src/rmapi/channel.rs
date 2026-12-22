@@ -2029,6 +2029,12 @@ pub struct Channel {
     /// Teardown could not yet confirm runlist removal because an earlier runlist submission was
     /// still pending; `unbind` and `instance_free` are deferred until recovery completes both.
     pub retire_pending: bool,
+    /// Rollback or teardown failed to confirm `engine.disable`; hardware may still be enabled and
+    /// must be disabled before skip-enable schedules, unbind, or retirement can complete.
+    pub disable_rollback_pending: bool,
+    /// Rollback failed to confirm `engine.unbind` after binding a channel that was previously
+    /// unbound; `bound` stays `true` until a subsequent unbind or schedule resolves it.
+    pub unbind_rollback_pending: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3332,6 +3338,8 @@ impl<A: RmAlloc> Table<A> {
             rm_group,
             group_id: group.id,
             retire_pending: false,
+            disable_rollback_pending: false,
+            unbind_rollback_pending: false,
         });
         if group.in_use && !flag_3b0 {
             // `_nv019338rm` step 5: a channel that joins a group in use is scheduled by
@@ -3463,10 +3471,28 @@ impl<A: RmAlloc> Table<A> {
             }
             return result;
         }
+        if let Some(ch) = self.channel_mut(client, handle) {
+            ch.bound = true;
+            ch.unbind_rollback_pending = false;
+        }
         let result = engine.enable(channel.gpu, channel.id, channel.instance);
         if result != status::OK {
-            let _ = engine.disable(channel.gpu, channel.id);
-            let _ = engine.unbind(channel.gpu, channel.id);
+            let disabled = engine.disable(channel.gpu, channel.id) == status::OK;
+            if !disabled {
+                if let Some(ch) = self.channel_mut(client, handle) {
+                    ch.disable_rollback_pending = true;
+                    ch.unbind_rollback_pending = true;
+                }
+            } else if engine.unbind(channel.gpu, channel.id) == status::OK {
+                if let Some(ch) = self.channel_mut(client, handle) {
+                    ch.bound = false;
+                    ch.disable_rollback_pending = false;
+                    ch.unbind_rollback_pending = false;
+                }
+            } else if let Some(ch) = self.channel_mut(client, handle) {
+                ch.disable_rollback_pending = false;
+                ch.unbind_rollback_pending = true;
+            }
             if let Some(gr_obj) = joined_gr.as_ref() {
                 engine.gr_object_free(channel.gpu, gr_obj);
             }
@@ -3475,6 +3501,8 @@ impl<A: RmAlloc> Table<A> {
         if let Some(channel) = self.channel_mut(client, handle) {
             channel.bound = true;
             channel.enabled = true;
+            channel.disable_rollback_pending = false;
+            channel.unbind_rollback_pending = false;
             channel.on_runlist = true;
             channel.enable_staged = true;
         }
@@ -4546,7 +4574,7 @@ impl<A: RmAlloc> Table<A> {
             .flatten()
             .filter(|channel| channel.client == client && channel.group == handle)
         {
-            if channel.bound {
+            if channel.bound && !channel.unbind_rollback_pending {
                 set_bit(&mut was_bound, touched);
             }
             if channel.enabled {
@@ -4560,6 +4588,11 @@ impl<A: RmAlloc> Table<A> {
             }
             let need_bind = !(group_was_pending && channel.bound && channel.on_runlist);
             let need_enable = !skip_enable && !(group_was_pending && channel.enable_staged);
+            let will_enable_now = need_enable && channel.disables.saturating_sub(1) == 0;
+            if channel.disable_rollback_pending && !will_enable_now {
+                bind_err = Some(status::INVALID_STATE);
+                break;
+            }
             if need_bind {
                 let Ok(word) =
                     fifo::ccsr_binding(channel.instance.address, channel.instance.aperture)
@@ -4573,6 +4606,7 @@ impl<A: RmAlloc> Table<A> {
                     break;
                 }
                 channel.bound = true;
+                channel.unbind_rollback_pending = false;
                 channel.on_runlist = true;
             }
             if need_enable {
@@ -4590,6 +4624,7 @@ impl<A: RmAlloc> Table<A> {
                         break;
                     }
                     channel.enabled = true;
+                    channel.disable_rollback_pending = false;
                 }
                 channel.enable_staged = true;
             }
@@ -4670,16 +4705,23 @@ impl<A: RmAlloc> Table<A> {
         {
             channel.on_runlist = get_bit(was_on_runlist, m);
             if !get_bit(was_enabled, m) && (channel.enabled || get_bit(attempted_enable, m)) {
-                let _ = engine.disable(channel.gpu, channel.id);
+                let disabled = engine.disable(channel.gpu, channel.id) == status::OK;
                 channel.enabled = false;
+                channel.disable_rollback_pending = !disabled;
             }
             if get_bit(did_dec_disable, m) {
                 channel.disables = channel.disables.saturating_add(1);
             }
             channel.enable_staged = get_bit(was_enable_staged, m);
             if !get_bit(was_bound, m) && channel.bound {
-                let _ = engine.unbind(channel.gpu, channel.id);
-                channel.bound = false;
+                if !channel.disable_rollback_pending
+                    && engine.unbind(channel.gpu, channel.id) == status::OK
+                {
+                    channel.bound = false;
+                    channel.unbind_rollback_pending = false;
+                } else {
+                    channel.unbind_rollback_pending = true;
+                }
             }
         }
         if let Some(group) = self.group_mut(client, handle) {
@@ -5148,7 +5190,8 @@ impl<A: RmAlloc> Table<A> {
                     if ch.bound {
                         had_bound = true;
                     }
-                    let _ = engine.disable(gpu, chid);
+                    let disable_ok = engine.disable(gpu, chid) == status::OK;
+                    ch.disable_rollback_pending = !disable_ok;
                 }
             }
         }
@@ -5233,8 +5276,17 @@ impl<A: RmAlloc> Table<A> {
                 if let Some(ch) = self.channels[idx].as_mut() {
                     if !ch.retire_pending && ch.client == client && ch.group == group_handle {
                         let chid = ch.id;
+                        if ch.disable_rollback_pending {
+                            if engine.disable(gpu, chid) == status::OK {
+                                ch.disable_rollback_pending = false;
+                            } else {
+                                all_unbound = false;
+                                continue;
+                            }
+                        }
                         if !ch.bound || engine.unbind(gpu, chid) == status::OK {
                             ch.bound = false;
+                            ch.unbind_rollback_pending = false;
                         } else {
                             all_unbound = false;
                         }
@@ -5576,6 +5628,14 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             };
             if ch.retire_pending && ch.gpu == gpu && ch.runlist == runlist {
+                if ch.disable_rollback_pending {
+                    if engine.disable(ch.gpu, ch.id) != status::OK {
+                        continue;
+                    }
+                    if let Some(slot) = self.channels[idx].as_mut() {
+                        slot.disable_rollback_pending = false;
+                    }
+                }
                 if ch.bound {
                     if engine.unbind(ch.gpu, ch.id) != status::OK {
                         // Keep the channel, its group_id, and its BAR2 method buffers
@@ -5584,6 +5644,7 @@ impl<A: RmAlloc> Table<A> {
                     }
                     if let Some(slot) = self.channels[idx].as_mut() {
                         slot.bound = false;
+                        slot.unbind_rollback_pending = false;
                     }
                 }
                 let needs_userd_release = ch.userd_aperture == Aperture::Video
@@ -5641,6 +5702,39 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    fn drain_pending_rollbacks(&mut self, engine: &mut dyn Engine, gpu: u32, runlist: Option<u32>) {
+        for idx in 0..self.channels.len() {
+            let Some(ch) = self.channels[idx] else {
+                continue;
+            };
+            if ch.retire_pending
+                || ch.gpu != gpu
+                || !runlist.is_none_or(|rl| ch.runlist == rl)
+                || (!ch.disable_rollback_pending && !ch.unbind_rollback_pending)
+            {
+                continue;
+            }
+            let mut disable_pending = ch.disable_rollback_pending;
+            if disable_pending && engine.disable(ch.gpu, ch.id) == status::OK {
+                disable_pending = false;
+                if let Some(slot) = self.channels[idx].as_mut() {
+                    slot.disable_rollback_pending = false;
+                }
+            }
+            if !disable_pending
+                && ch.unbind_rollback_pending
+                && !ch.on_runlist
+                && ch.bound
+                && engine.unbind(ch.gpu, ch.id) == status::OK
+            {
+                if let Some(slot) = self.channels[idx].as_mut() {
+                    slot.bound = false;
+                    slot.unbind_rollback_pending = false;
+                }
+            }
+        }
+    }
+
     fn reap_retired_channels_internal(
         &mut self,
         engine: &mut dyn Engine,
@@ -5648,6 +5742,7 @@ impl<A: RmAlloc> Table<A> {
         gpu: u32,
         runlist: u32,
     ) {
+        self.drain_pending_rollbacks(engine, gpu, Some(runlist));
         let has_retired = self
             .channels
             .iter()
@@ -5692,6 +5787,7 @@ impl<A: RmAlloc> Table<A> {
         mut memory_os: Option<&mut UserdReleaseTarget<'_, A>>,
         gpu: u32,
     ) {
+        self.drain_pending_rollbacks(engine, gpu, None);
         let mut visited_mask = 0u64;
         let mut last_high_rl: Option<u32> = None;
         loop {
@@ -5805,10 +5901,14 @@ impl<A: RmAlloc> Table<A> {
             // The teardown table of `_nv028267rm` (`.rodata+0x4c5a930`), in its order:
             // disable, group preempt with its wait, runlist removal, the flush, the status
             // snapshot, the unbind; then the bus flush at its exit.
-            let _ = engine.disable(gpu, id);
+            let disable_ok = engine.disable(gpu, id) == status::OK;
             if let Some(channel) = self.channels[index].as_mut() {
                 channel.enabled = false;
                 channel.enable_staged = false;
+                channel.disable_rollback_pending = !disable_ok;
+            }
+            if !disable_ok {
+                removal_confirmed = false;
             }
             let mut preempt_confirmed = true;
             if let Some(group_id) = group_id {
@@ -5870,6 +5970,7 @@ impl<A: RmAlloc> Table<A> {
                 if engine.unbind(gpu, id) == status::OK {
                     if let Some(channel) = self.channels[index].as_mut() {
                         channel.bound = false;
+                        channel.unbind_rollback_pending = false;
                     }
                 } else {
                     removal_confirmed = false;
@@ -6055,7 +6156,7 @@ impl<A: RmAlloc> Table<A> {
         }
         let channel = self.channels[index].expect("slot is live");
         let group_handle = channel.group;
-        if channel.bound {
+        if channel.bound || channel.disable_rollback_pending {
             // Removal from an in-flight runlist could not be confirmed yet; defer unbind and
             // instance release until recovery waits for the pending runlist and submits an
             // updated image without this channel.
@@ -6346,6 +6447,7 @@ impl<A: RmAlloc> RunlistOwner for Table<A> {
                 && ch.id == chid
                 && ch.instance.address == instance_addr
                 && ch.enabled
+                && !ch.disable_rollback_pending
                 && ch.disables == 0
         })
     }
@@ -6619,6 +6721,8 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                disable_rollback_pending: false,
+                unbind_rollback_pending: false,
             });
         }
 
@@ -6681,6 +6785,7 @@ mod unit_tests {
     struct ScheduleRetryEngine {
         fail_submit: Option<NvStatus>,
         fail_enable: Option<NvStatus>,
+        fail_disable: Option<NvStatus>,
         fail_first_preempt: bool,
         gr_reset_busy: bool,
         fail_unbind_channel: Option<u32>,
@@ -6699,6 +6804,7 @@ mod unit_tests {
             Self {
                 fail_submit,
                 fail_enable: None,
+                fail_disable: None,
                 fail_first_preempt: false,
                 gr_reset_busy: false,
                 fail_unbind_channel: None,
@@ -6782,7 +6888,7 @@ mod unit_tests {
         }
         fn disable(&mut self, _: u32, _: u32) -> NvStatus {
             self.disables += 1;
-            status::OK
+            self.fail_disable.unwrap_or(status::OK)
         }
         fn channel_idle(&mut self, _: u32, _: u32) {}
         fn unbind(&mut self, _: u32, channel: u32) -> NvStatus {
@@ -6933,6 +7039,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            disable_rollback_pending: false,
+            unbind_rollback_pending: false,
         });
     }
 
@@ -7156,6 +7264,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            disable_rollback_pending: false,
+            unbind_rollback_pending: false,
         });
 
         eng2.fail_submit = None;
@@ -7231,6 +7341,88 @@ mod unit_tests {
         assert_eq!(eng4.unbinds, 1);
         assert!(!t4.channel(client, ch_a).unwrap().bound);
         assert!(!t4.channel(client, ch_a).unwrap().enabled);
+
+        // 6. If rollback's `engine.disable` ALSO fails on the pending [1, 0, 1] -> [1, 0, 0]
+        // retry, the channel retains `disable_rollback_pending = true`, refuses skip-enable
+        // `[1, 0, 1]` retries until disable is confirmed, and clears the obligation once
+        // disable recovers.
+        let mut t5 = Table::new();
+        seed_group_and_channel(&mut t5, client, group, ch_a);
+        let mut eng5 = ScheduleRetryEngine::new(Some(NvStatus(0x65)));
+        assert_eq!(
+            t5.schedule(&mut eng5, &resolver, client, group, &[1, 0, 1]),
+            NvStatus(0x65)
+        );
+        eng5.fail_submit = None;
+        eng5.fail_enable = Some(status::INVALID_STATE);
+        eng5.fail_disable = Some(status::INVALID_STATE);
+        assert_eq!(
+            t5.schedule(&mut eng5, &resolver, client, group, &[1, 0, 0]),
+            status::INVALID_STATE
+        );
+        assert!(t5.channel(client, ch_a).unwrap().disable_rollback_pending);
+        assert!(!t5.channel(client, ch_a).unwrap().enabled);
+        assert!(t5.channel(client, ch_a).unwrap().bound);
+        // While disable still fails, `[1, 0, 1]` refuses to proceed with a potentially enabled ch.
+        assert_eq!(
+            t5.schedule(&mut eng5, &resolver, client, group, &[1, 0, 1]),
+            status::INVALID_STATE
+        );
+        assert!(t5.channel(client, ch_a).unwrap().disable_rollback_pending);
+        // Once disable recovers, the next retry drains the obligation and succeeds cleanly.
+        eng5.fail_disable = None;
+        assert_eq!(
+            t5.schedule(&mut eng5, &resolver, client, group, &[1, 0, 1]),
+            status::OK
+        );
+        assert!(!t5.channel(client, ch_a).unwrap().disable_rollback_pending);
+        assert!(!t5.group(client, group).unwrap().schedule_pending);
+
+        // 7. When a fresh schedule or `schedule_joined` binds a channel, fails `enable`, and
+        // fails `unbind` during rollback, `channel.bound` MUST stay `true` so subsequent
+        // `channel_free` retains the instance in `retire_pending` instead of freeing a bound
+        // channel; once `unbind` recovers, `recover_retired_channels` finishes cleanup.
+        let mut t6 = Table::new();
+        seed_group_and_channel(&mut t6, client, group, ch_a);
+        let mut eng6 = ScheduleRetryEngine::new(None);
+        eng6.fail_enable = Some(status::INVALID_STATE);
+        eng6.fail_unbind_channel = Some(2);
+        assert_eq!(
+            t6.schedule(&mut eng6, &resolver, client, group, &[1, 0, 0]),
+            status::INVALID_STATE
+        );
+        assert!(t6.channel(client, ch_a).unwrap().bound);
+        assert!(t6.channel(client, ch_a).unwrap().unbind_rollback_pending);
+        t6.channel_free(&mut eng6, client, ch_a);
+        assert!(t6
+            .channels
+            .iter()
+            .flatten()
+            .any(|c| c.retire_pending && c.bound && c.id == 2));
+        eng6.fail_unbind_channel = None;
+        t6.recover_retired_channels(&mut eng6, 0);
+        assert!(!t6.channels.iter().flatten().any(|c| c.id == 2));
+
+        let mut t7 = Table::new();
+        seed_group_and_channel(&mut t7, client, group, ch_a);
+        let mut eng7 = ScheduleRetryEngine::new(None);
+        eng7.fail_enable = Some(status::INVALID_STATE);
+        eng7.fail_unbind_channel = Some(2);
+        assert_eq!(
+            t7.schedule_joined(&mut eng7, &resolver, client, ch_a),
+            status::INVALID_STATE
+        );
+        assert!(t7.channel(client, ch_a).unwrap().bound);
+        assert!(t7.channel(client, ch_a).unwrap().unbind_rollback_pending);
+        t7.channel_free(&mut eng7, client, ch_a);
+        assert!(t7
+            .channels
+            .iter()
+            .flatten()
+            .any(|c| c.retire_pending && c.bound && c.id == 2));
+        eng7.fail_unbind_channel = None;
+        t7.recover_retired_channels(&mut eng7, 0);
+        assert!(!t7.channels.iter().flatten().any(|c| c.id == 2));
     }
 
     #[test]
@@ -7434,6 +7626,8 @@ mod unit_tests {
                 context_bound: false,
                 rm_group: 0,
                 retire_pending: false,
+                disable_rollback_pending: false,
+                unbind_rollback_pending: false,
             });
         }
 
@@ -7680,6 +7874,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            disable_rollback_pending: false,
+            unbind_rollback_pending: false,
         });
 
         // 1. Ordinary rebuild hits the pending-runlist guard (returns 0x65).
@@ -7759,6 +7955,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            disable_rollback_pending: false,
+            unbind_rollback_pending: false,
         });
         eng.pending_blocked = true;
         eng.wait_clears_pending = true;
@@ -8096,6 +8294,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            disable_rollback_pending: false,
+            unbind_rollback_pending: false,
         });
         let c2 = table.channels.alloc_slot().unwrap();
         table.channels[c2] = Some(Channel {
@@ -8140,6 +8340,8 @@ mod unit_tests {
             context_bound: false,
             rm_group: 0,
             retire_pending: false,
+            disable_rollback_pending: false,
+            unbind_rollback_pending: false,
         });
 
         let mut eng = PendingRecoveryEngine {
@@ -8254,6 +8456,8 @@ mod unit_tests {
                     context_bound: true,
                     rm_group: 0,
                     retire_pending: false,
+                    disable_rollback_pending: false,
+                    unbind_rollback_pending: false,
                     roots: None,
                 });
             }

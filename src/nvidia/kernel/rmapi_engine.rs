@@ -11903,14 +11903,11 @@ impl Engine for LiveEngine {
     }
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
-        let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
-        let cur = self.rd32(reg);
-        if self.arch_mode.is_legacy_8b_runlist() {
-            self.exec_legacy_mmio(legacy_fifo::ccsr_disable_mmio(channel, cur));
+        if self.disable_channel_checked(channel) {
+            status::OK
         } else {
-            self.wr32(reg, cur | 0x800);
+            status::INVALID_STATE
         }
-        status::OK
     }
 
     fn channel_idle(&mut self, _gpu: u32, _channel: u32) {}
@@ -28931,6 +28928,12 @@ mod tests {
         assert_eq!(eng.enable(0x100, 6, inst6), status::OK);
         assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(1));
         assert!(!eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        // `LiveEngine::disable` verifies the CCSR write/readback and reports errors.
+        mock.with(|m| m.fail_ccsr_disable_write = Some(ccsr6));
+        assert_eq!(eng.disable(0x100, 6), status::INVALID_STATE);
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(1));
+        assert_eq!(eng.disable(0x100, 6), status::OK);
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(0));
         eng.clear_and_free();
     }
 
