@@ -5205,13 +5205,20 @@ impl UvmCpuDmaLedger {
         }
     }
 
-    /// Bucket of `cpu_ptr` among `buckets` (a power of two up to `2^32`): the top bits of its hash.
+    /// Bucket of `cpu_ptr` among `buckets` (a power of two up to `2^32`). The hash picks a run of
+    /// 64 buckets for each 64 pages, and the page's place in them picks the bucket in the run:
+    /// managed pages come in such blocks, and a table of millions of slots is far larger than the
+    /// CPU caches, so scattering the neighbours would cost a cache miss for every page.
     #[inline]
     fn bucket_index(cpu_ptr: usize, buckets: usize) -> usize {
-        let raw = cpu_ptr as u64;
-        let mixed = (raw >> 12) ^ raw;
-        let hash = mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
-        (hash.wrapping_mul(buckets as u64) >> 32) as usize
+        const RUN: u64 = 64;
+        let page = (cpu_ptr >> 12) as u64;
+        let hash = (page / RUN).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+        let buckets = buckets as u64;
+        if buckets <= RUN {
+            return (page.wrapping_add(hash) & buckets.saturating_sub(1)) as usize;
+        }
+        ((hash.wrapping_mul(buckets / RUN) >> 32) * RUN + page % RUN) as usize
     }
 
     /// 1-based index of the first slot in `bucket`'s chain, 0 when it is empty.
