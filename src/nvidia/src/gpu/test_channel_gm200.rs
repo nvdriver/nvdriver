@@ -437,7 +437,7 @@ pub fn build_push_words<F: FnMut(u32)>(
         ] {
             put(&[hdr, data]);
         }
-        for k in 0..32u32 {
+        for k in 0..48u32 {
             put(&[0x2001_2092, 0x0003_403f - k]);
         }
         for &(hdr, data) in &[] as &[(u32, u32)] {
