@@ -11,6 +11,35 @@ const GV100: &[u8] = b"nvidia-rs/580.178.04/gv100.fw\0";
 const GM20X: &[u8] = b"nvidia-rs/580.178.04/gm20x.fw\0";
 const GP100: &[u8] = b"nvidia-rs/580.178.04/gp100.fw\0";
 const GP10X: &[u8] = b"nvidia-rs/580.178.04/gp10x.fw\0";
+const PASCAL: &[u8] = b"nvidia-rs/580.178.04/pascal.fw\0";
+
+/// A raw firmware file (not our container), e.g. linux-firmware gr images.
+pub struct RawFirmware {
+    handle: NonNull<c_void>,
+    data: NonNull<u8>,
+    size: usize,
+}
+
+impl RawFirmware {
+    /// # Safety
+    /// `pci` is the live adapter token and the caller is in sleepable context
+    /// with no spinlocks held.
+    pub unsafe fn request(pci: *mut c_void, name: &[u8]) -> Result<Self, Error> {
+        let Requested { handle, data, size } =
+            unsafe { request_cstr(pci, name.as_ptr()) }.map_err(|e| Error::Request(e.errno()))?;
+        Ok(Self { handle, data, size })
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.size) }
+    }
+}
+
+impl Drop for RawFirmware {
+    fn drop(&mut self) {
+        unsafe { nv_rs_firmware_release(self.handle.as_ptr()) };
+    }
+}
 
 unsafe extern "C" {
     fn nv_rs_firmware_request(
@@ -118,6 +147,13 @@ impl LoadedPack {
     /// in sleepable process context without spinlocks held.
     pub unsafe fn request_gv100(pci: *mut c_void) -> Result<Self, Error> {
         unsafe { Self::request_named(pci, GV100) }
+    }
+
+    /// Load and validate the Maxwell/Pascal all-chip container (`pascal.fw`) for this PCI function.
+    /// # Safety
+    /// Same requirements as [`Self::request_gv100`].
+    pub unsafe fn request_pascal(pci: *mut c_void) -> Result<Self, Error> {
+        unsafe { Self::request_named(pci, PASCAL) }
     }
 
     /// Load and validate the Maxwell/Pascal pre-GSP container for `chip_id`.

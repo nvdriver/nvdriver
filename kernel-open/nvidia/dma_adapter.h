@@ -46,6 +46,13 @@ bool nv_rs_dma_retention_available(void);
 unsigned int nv_rs_dma_retained_count(void);
 int nv_rs_dma_allocate(struct nv_rs_dma_context *, u64 bytes, u64 alignment,
                        struct nv_rs_dma_backing *);
+/* Same, but constrained to the 32-bit DMA address window. The page comes from
+ * alloc_pages(GFP_DMA32) and dma_map_page(), matching nouveau's
+ * gf100_fb_sysmem_flush_page_init(); dma_alloc_coherent() cannot honour the
+ * constraint because the DMA API selects the zone from the device mask. Used
+ * ALLOC_32BIT_ADDRESSABLE. */
+int nv_rs_dma_allocate_low(struct nv_rs_dma_context *, u64 bytes, u64 alignment,
+                           struct nv_rs_dma_backing *);
 int nv_rs_dma_map(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *,
                   struct nv_rs_dma_mapping *);
 int nv_rs_dma_sync_device(struct nv_rs_dma_context *, const struct nv_rs_dma_backing *,

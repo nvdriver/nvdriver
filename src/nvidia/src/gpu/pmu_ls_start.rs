@@ -45,6 +45,9 @@ pub const DEBUG1: u32 = PMU_BASE + 0x090;
 pub const UNBIND_REQUEST: u32 = PMU_BASE + 0x0a4;
 pub const BIND_STATE: u32 = PMU_BASE + 0x0dc;
 pub const CPUCTL: u32 = PMU_BASE + 0x100;
+pub const IMEMC: u32 = PMU_BASE + 0x180;
+pub const IMEMT: u32 = PMU_BASE + 0x188;
+pub const IMEMD: u32 = PMU_BASE + 0x184;
 pub const BOOTVEC: u32 = PMU_BASE + 0x104;
 pub const HWCFG: u32 = PMU_BASE + 0x108;
 pub const DMACTL: u32 = PMU_BASE + 0x10c;
@@ -55,6 +58,8 @@ pub const DMEM_BOUNDARY: u32 = PMU_BASE + 0x268;
 pub const ENGINE_RESET: u32 = PMU_BASE + 0x3c0;
 pub const ENGINE_RESET_STATUS: u32 = PMU_BASE + 0x3c4;
 pub const INSTANCE: u32 = PMU_BASE + 0x480;
+/// The GP104 PMU bootloader is 0xff bytes in one 256-byte IMEM block.
+pub const BOOTLOADER_BYTES: usize = 0x100;
 pub const BIND_DONE: u32 = PMU_BASE + 0xc0c;
 pub const TRANSFER_INDEX: u32 = PMU_BASE + 0xe00;
 /// Read by the GPU function at +7c0 before the engine reset.
@@ -141,6 +146,30 @@ pub trait Io {
     fn fuse_slot_150(&mut self) -> Result<(NvStatus, bool), NvStatus>;
     /// PMU vtable +508 with argument 1 after an idle wait that expired.
     fn state_dump(&mut self) -> Result<(), NvStatus>;
+    /// Non-LS PMU only: the bootloader's byte length and IMEM offset, and
+    /// the loader descriptor that names the app's code/data sections in
+    /// the surface. The light-secure start returns None because the HS app
+    /// has already staged the image and its DMEM descriptor.
+    fn boot_image_info(&self) -> Option<(u32, u32, super::lsf_entry::Loader)> {
+        None
+    }
+    /// Engine-specific setup written after the reset and before the boot.
+    /// The reference PMU programs its interrupt routing/enable here (gen 297).
+    fn start_prepare(&mut self) -> Result<(), NvStatus> {
+        Ok(())
+    }
+    /// One little-endian bootloader word for `boot_image_info`'s length;
+    /// bytes past the end read as zero.
+    fn bootloader_word(&self, _index: u32) -> u32 {
+        0
+    }
+    /// Physical framebuffer base of the PMU app image used by the non-LS
+    /// bootloader. Defaults to the super surface (legacy layout); providers
+    /// that keep the app image in its own VRAM allocation override this so
+    /// the shared surface stays zeroed for the PMU OS.
+    fn boot_code_base(&self, surface_address: u64) -> u64 {
+        surface_address
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -149,6 +178,13 @@ pub struct Inputs {
     pub instance_address: u64,
     pub surface_address: u64,
     pub surface_bytes: u32,
+    /// Optional memory descriptor at argument block +0x04 (address in the
+    /// PMU address space and its index<<29|size word).
+    pub descriptor1_address: u64,
+    pub descriptor1_params: u32,
+    /// Optional memory descriptor at argument block +0x10.
+    pub descriptor2_address: u64,
+    pub descriptor2_params: u32,
     /// The second mapping (0x19d0-byte buffer) exists.
     pub buffer: bool,
     /// Boot vector and OS word of the authenticated image descriptor.
@@ -182,6 +218,10 @@ impl Inputs {
             instance_address: 0x7_fdf7_e000,
             surface_address: 0x7_fdb9_8000,
             surface_bytes: 0x20_7a00,
+            descriptor1_address: 0,
+            descriptor1_params: 0,
+            descriptor2_address: 0,
+            descriptor2_params: 0,
             buffer: true,
             boot_vector: 0x5e00,
             os_version: 0x249_8436,
@@ -211,6 +251,12 @@ pub struct Outcome {
 pub struct Arguments {
     /// +0x00: clock domain 0x13 frequency in Hz (kHz value times 1000).
     pub cpu_frequency_hz: u32,
+    /// +0x04: optional first memory descriptor (address low/high, params).
+    pub descriptor1_address: u64,
+    pub descriptor1_params: u32,
+    /// +0x10: optional second memory descriptor.
+    pub descriptor2_address: u64,
+    pub descriptor2_params: u32,
     /// +0x1c: address of the surface in the PMU address space.
     pub surface_address: u64,
     /// +0x24: transfer index << 29 | bytes.
@@ -225,6 +271,10 @@ impl Arguments {
     pub fn to_bytes(self) -> [u8; ARGUMENT_BYTES] {
         let mut out = [0; ARGUMENT_BYTES];
         out[..4].copy_from_slice(&self.cpu_frequency_hz.to_le_bytes());
+        out[0x04..0x0c].copy_from_slice(&self.descriptor1_address.to_le_bytes());
+        out[0x0c..0x10].copy_from_slice(&self.descriptor1_params.to_le_bytes());
+        out[0x10..0x18].copy_from_slice(&self.descriptor2_address.to_le_bytes());
+        out[0x18..0x1c].copy_from_slice(&self.descriptor2_params.to_le_bytes());
         out[0x1c..0x24].copy_from_slice(&self.surface_address.to_le_bytes());
         out[0x24..0x28].copy_from_slice(&self.surface_params.to_le_bytes());
         out[0x28..0x2c].copy_from_slice(&self.flags.to_le_bytes());
@@ -417,22 +467,61 @@ pub const fn dmem_bytes(hwcfg: u32) -> u32 {
 }
 
 /// The DMEM port write Falcon+1e0 as the argument writer uses it.
-fn write_arguments<S: Io>(
-    io: &mut S,
-    offset: u32,
-    bytes: &[u8; ARGUMENT_BYTES],
-) -> Result<(), NvStatus> {
+fn write_dmem<S: Io>(io: &mut S, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
     let boundary = io.read32(DMEM_BOUNDARY)? << 8;
-    let protected = offset.wrapping_add(ARGUMENT_BYTES as u32) > boundary;
+    let protected = offset.wrapping_add(bytes.len() as u32) > boundary;
     let mode = if protected { PROTECTED } else { 0 };
     io.write32(DMEMC, (offset & 0xffff) | AUTO_WRITE | mode)?;
-    for word in bytes.as_chunks::<4>().0 {
-        io.write32(DMEMD, u32::from_le_bytes(*word))?;
+    let mut chunks = bytes.chunks_exact(4);
+    for word in &mut chunks {
+        io.write32(DMEMD, u32::from_le_bytes([word[0], word[1], word[2], word[3]]))?;
+        if protected {
+            io.read32(DMEMC)?;
+        }
+    }
+    let rest = chunks.remainder();
+    if !rest.is_empty() {
+        let mut word = [0u8; 4];
+        for (destination, source) in word.iter_mut().zip(rest.iter()) {
+            *destination = core::hint::black_box(*source);
+        }
+        io.write32(DMEMD, u32::from_le_bytes(word))?;
         if protected {
             io.read32(DMEMC)?;
         }
     }
     Ok(())
+}
+
+/// from `Io::bootloader_word` and zero-padded. The non-LS PMU bootloader
+/// (loader descriptor +0x58/+0x5c) is at most one block; a longer one
+/// would need a tag per block, which the GP104 image does not use.
+fn write_imem<S: Io>(io: &mut S, offset: u32, length: u32) -> Result<(), NvStatus> {
+    if offset & 0xff != 0 || length > BOOTLOADER_BYTES as u32 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    io.write32(IMEMC, (offset & 0xffff_ff00) | AUTO_WRITE)?;
+    io.write32(IMEMT, (offset >> 8) & 0xffff)?;
+    let mut words = 0u32;
+    while words * 4 < length {
+        io.write32(IMEMD, io.bootloader_word(words))?;
+        words += 1;
+    }
+    while words & 0x3f != 0 {
+        io.write32(IMEMD, 0)?;
+        words += 1;
+    }
+    Ok(())
+}
+
+/// Zeroes a fixed buffer without letting LLVM turn the pattern into a
+/// `memset` call: the kernel module gate forbids both that symbol's GOT
+/// relocation and its use. `black_box` keeps the stores opaque, so the
+/// prior all-zero array initializer becomes dead instead of a memset.
+fn zero_buffer(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        *byte = core::hint::black_box(0u8);
+    }
 }
 
 struct Run {
@@ -455,6 +544,10 @@ fn boot<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
     };
     let mut arguments = Arguments {
         cpu_frequency_hz: frequency.wrapping_mul(1000),
+        descriptor1_address: inputs.descriptor1_address,
+        descriptor1_params: inputs.descriptor1_params,
+        descriptor2_address: inputs.descriptor2_address,
+        descriptor2_params: inputs.descriptor2_params,
         surface_address: 0,
         surface_params: 0,
         flags: 0,
@@ -483,7 +576,42 @@ fn boot<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
     arguments.surface_address = run.surface_va;
     arguments.surface_params = DMA_INDEX_VIRTUAL << 29 | inputs.surface_bytes;
     run.arguments = arguments.to_bytes();
-    write_arguments(
+    // Non-LS PMU: the bootloader in IMEM and the 0x54-byte
+    // `flcn_bl_dmem_desc_v2` at DMEM 0, built from the surface address the
+    // mapping got. The LS start has both already (the HS app staged them).
+    if let Some((length, imem, loader)) = io.boot_image_info() {
+        // Gen 292: after the forced VBIOS PREOS halt the DMEM boundary can
+        // read 0, and `write_dmem` then takes the protected path and the
+        // port silently drops the descriptor and the argument block (gen
+        // 291: DMEM+0x20.. read back all zero). The reference has DMEM bytes /
+        // the PMU descriptor), so restore that value before any port use.
+        io.write32(DMEM_BOUNDARY, bytes >> 8)?;
+        // Gen 293: the reference reaches the start with DMACTL bit 0 set
+        // with CPUCTL bit 6 set (R 0x10a100 = 0x50, then W 0x52). The
+        // PMU app halts immediately without both, even though the
+        // bootloader runs and copies the image.
+        io.write32(DMACTL, 1)?;
+        let control = io.read32(CPUCTL)?;
+        io.write32(CPUCTL, control | 0x40)?;
+        write_imem(io, imem, length.min(BOOTLOADER_BYTES as u32))?;
+        let mut descriptor = [0u8; super::wpr_blob::BOOT_DESCRIPTOR_BYTES];
+        zero_buffer(&mut descriptor);
+        // The bootloader reads through the UCODE aperture: the DMA bases
+        // are framebuffer physical addresses (the reference uses
+        // `Falcon+0x5f0`, the surface's framebuffer address), not the PMU
+        // virtual mapping the argument block carries.
+        let image_base = io.boot_code_base(inputs.surface_address);
+        super::lsf_entry::loader_boot_descriptor(
+            &loader,
+            image_base,
+            0,
+            Some(bytes.wrapping_sub(ARGUMENT_BYTES as u32)),
+            &mut descriptor,
+        )
+        .map_err(|_| NvStatus(0x1f))?;
+        write_dmem(io, 0, &descriptor)?;
+    }
+    write_dmem(
         io,
         bytes.wrapping_sub(ARGUMENT_BYTES as u32),
         &run.arguments,
@@ -570,6 +698,7 @@ fn body<S: Io>(io: &mut S, inputs: &Inputs, run: &mut Run) -> Result<NvStatus, N
             return Ok(status);
         }
     }
+    io.start_prepare()?;
     let status = boot(io, inputs, run)?;
     if status != NvStatus::OK {
         return Ok(status);

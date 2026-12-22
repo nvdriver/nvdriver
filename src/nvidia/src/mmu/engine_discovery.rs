@@ -95,7 +95,7 @@ impl Topology {
     /// Fill caller-owned scratch storage without moving a snapshot on the
     /// kernel stack. Only active runlist masks are meaningful. A failed
     /// read leaves partial scratch that must never be published.
-    pub(crate) fn read_into(
+    pub fn read_into(
         &mut self,
         io: &mut impl RegisterIo,
         variant: RuntimeVariant,
@@ -103,7 +103,7 @@ impl Topology {
         self.read_into_for(io, variant, Profile::Gv100)
     }
 
-    pub(crate) fn read_into_for(
+    pub fn read_into_for(
         &mut self,
         io: &mut impl RegisterIo,
         variant: RuntimeVariant,
@@ -163,7 +163,7 @@ impl Topology {
         self.engines_for(Profile::Gv100)
     }
 
-    pub(crate) fn engines_for(&self, profile: Profile) -> Engines<'_> {
+    pub fn engines_for(&self, profile: Profile) -> Engines<'_> {
         Engines {
             topology: self,
             profile,

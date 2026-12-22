@@ -205,6 +205,28 @@ impl<A: RmAlloc> Table<A> {
             .copied()
     }
 
+    /// matching the reference `EVENTNOTIFICATION` list that `MC_SERVICE_INTERRUPTS` walks.
+    pub fn registered_engine_events(&self, out: &mut [(u32, u64)]) -> usize {
+        let mut n = 0usize;
+        for slot in self.events.iter() {
+            let Some(event) = slot else { continue };
+            if !event.nonstall || n >= out.len() {
+                continue;
+            }
+            let Some(record) = self
+                .os
+                .iter()
+                .flatten()
+                .find(|record| record.serial == event.record)
+            else {
+                continue;
+            };
+            out[n] = (event.notify_index & NOTIFY_INDEX_MASK, record.file);
+            n += 1;
+        }
+        n
+    }
+
     /// `NV_ESC_ALLOC_OS_EVENT`. `Err` is the escape's own failure (wrong size: the ioctl
     /// fails and the block is not touched); otherwise the status field holds the result.
     pub fn alloc_os_event(&mut self, file: u64, top: &mut [u8]) -> Result<(), NvStatus> {
@@ -494,6 +516,41 @@ mod tests {
         assert_eq!(release(0), Some((0, 0xe0)));
         assert_eq!(release(1), None);
         assert_eq!(table.events.count(), 1);
+    }
+
+    #[test]
+    fn registered_engine_events_maps_nonstall_events_to_os_files() {
+        let mut table = Table::<DefaultAlloc>::new();
+        let mut top = [0u8; ESCAPE_BYTES];
+        put(&mut top, 0, 0xc1d0_0001);
+        put(&mut top, 8, 10);
+        table.alloc_os_event(0x1111, &mut top).unwrap();
+        put(&mut top, 8, 11);
+        table.alloc_os_event(0x2222, &mut top).unwrap();
+        let serial10 = table.record(0xc1d0_0001, 10).unwrap().serial;
+        let serial11 = table.record(0xc1d0_0001, 11).unwrap().serial;
+        for (handle, notify_index, record, nonstall) in [
+            (0xe0, 0x0c, serial10, false),
+            (0xe1, 0x0800_000c, serial11, true),
+            (0xe2, 0x0d, 0xdead, true),
+        ] {
+            *table.events.ensure_slot().unwrap() = Some(Event {
+                client: 1,
+                handle,
+                class: CLASS_OS_EVENT,
+                source: 0x50,
+                notify_index,
+                record,
+                callback_fn: 0,
+                callback_arg: 0,
+                nonstall,
+                gpu_id: 0,
+            });
+        }
+        let mut out = [(0u32, 0u64); 8];
+        assert_eq!(table.registered_engine_events(&mut out), 1);
+        assert_eq!(out[0], (0x0c, 0x2222));
+        assert_eq!(table.registered_engine_events(&mut []), 0);
     }
 
     #[test]

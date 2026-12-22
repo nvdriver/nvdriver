@@ -581,6 +581,12 @@ pub struct ReplayableFaultRing {
     pub pending_cancel_global: bool,
     pub pending_cancel_count: u32,
     pub pending_first_cancelled: Option<CoalescedFault>,
+    /// BAR0 offset of the GET register (GV100 `0x100e40`, Pascal `0x2a7c`).
+    pub get_reg: u32,
+    /// BAR0 offset of the PUT register (GV100 `0x100e44`, Pascal `0x2a80`).
+    pub put_reg: u32,
+    /// `true` for the GV100 two-step GET write; false for Pascal's single plain index write.
+    pub two_step_get: bool,
     /// Retained hardware `GET(1)` write when a checked BAR0 `write_get` fails after ring
     /// slots were already consumed (`VALID` cleared); retried before the next pass finishes
     /// so fetched fatal/serviceable entries are never dropped.
@@ -619,11 +625,43 @@ impl ReplayableFaultRing {
             pending_cancel_global: false,
             pending_cancel_count: 0,
             pending_first_cancelled: None,
+            get_reg: FAULT_BUFFER_GET,
+            put_reg: FAULT_BUFFER_PUT,
+            two_step_get: true,
             pending_get_sync: false,
             cancelled_queue: [CancelledFault::empty(); MAX_QUEUED_CANCELLED_FAULTS],
             cancelled_head: 0,
             cancelled_len: 0,
             cancelled_ready_len: 0,
+        }
+    }
+
+    /// Reads the hardware PUT index through this ring's register map.
+    #[inline]
+    fn read_put_reg(&self, io: &mut impl RegisterIo) -> Result<PutStatus, NvStatus> {
+        let raw = io.read32(self.put_reg)?;
+        if self.put_reg == FAULT_BUFFER_PUT {
+            Ok(PutStatus {
+                index: raw & PTR_MASK,
+                getptr_corrupted: (raw & PUT_GETPTR_CORRUPTED) != 0,
+                overflow: (raw & PUT_OVERFLOW) != 0,
+            })
+        } else {
+            Ok(PutStatus {
+                index: raw & PASCAL_FB_PTR_MASK,
+                getptr_corrupted: false,
+                overflow: false,
+            })
+        }
+    }
+
+    /// Advances the hardware GET index through this ring's register map.
+    #[inline]
+    fn write_get_reg(&self, io: &mut impl RegisterIo, index: u32) -> Result<(), NvStatus> {
+        if self.two_step_get {
+            write_get(io, index, true)
+        } else {
+            pascal_write_get(io, index)
         }
     }
 
@@ -894,8 +932,8 @@ impl ReplayableFaultRing {
         let put = read_put(io)?.index;
         self.enabled = true;
         self.max_entries = max_entries;
-        self.cached_get = get;
-        self.cached_put = put;
+        self.cached_get = get % max_entries.max(1);
+        self.cached_put = put % max_entries.max(1);
         self.pending_get_sync = false;
         self.clear_pending_replay_start();
         self.clear_pending_cancel();
@@ -939,7 +977,7 @@ impl ReplayableFaultRing {
         if idx < ring.len() && FaultPacket::is_valid_raw(&ring[idx]) {
             return Ok(true);
         }
-        let put = read_put(io)?;
+        let put = self.read_put_reg(io)?;
         if put.overflow {
             self.overflow_count = self.overflow_count.saturating_add(1);
         }
@@ -985,7 +1023,7 @@ impl ReplayableFaultRing {
         let mut getptr_corrupted_seen = false;
 
         if self.cached_get == self.cached_put {
-            let put = read_put(io)?;
+            let put = self.read_put_reg(io)?;
             overflow_seen = put.overflow;
             getptr_corrupted_seen = put.getptr_corrupted;
             if overflow_seen {
@@ -999,7 +1037,7 @@ impl ReplayableFaultRing {
         let mut raw_fetched = 0u32;
         let mut coalesced_count = 0usize;
 
-        while get != put && raw_fetched < max_raw {
+        while get != put && raw_fetched < max_raw && get < self.max_entries {
             let slot = &mut ring[get as usize];
             if !FaultPacket::is_valid_raw(slot) {
                 // Hardware may still be completing the PCIe write for this slot.
@@ -1055,7 +1093,7 @@ impl ReplayableFaultRing {
 
         if raw_fetched > 0 || overflow_seen || getptr_corrupted_seen {
             self.cached_get = get;
-            if let Err(err) = write_get(io, get, true) {
+            if let Err(err) = self.write_get_reg(io, get) {
                 self.pending_get_sync = true;
                 if !defer_get_write_err || raw_fetched == 0 {
                     return Err(err);
@@ -1374,6 +1412,93 @@ pub fn pick_fault_range<T>(
         }
     }
     first.map(|(range, _)| range)
+}
+
+
+// ---- Pascal GP100 fault-buffer register map ----
+/// Pascal GP100 replayable fault buffer registers — the `0x2a70` HOST block, NOT the
+/// GV100 `0x100e38` block. Verified from three independent sources:
+///   `0x2a74 = addr >> 32`, `0x2a70 = addr & 0xffffffff`, then a read-modify-write of
+///   and computes `count * 32` rounded up to 4 KiB as the required buffer size.
+/// - nouveau `gp100_fault_buffer_info` (`drivers/gpu/drm/nouveau/nvkm/subdev/fault/gp100.c`):
+///   `entries = rd32(0x2a78)`, `get = 0x2a7c`, `put = 0x2a80`; `init` writes
+///   `0x2a74 = upper_32_bits(addr)`, `0x2a70 = lower_32_bits(addr)` then sets bit 0.
+/// - entry size 32 bytes (`NVB069_FAULT_BUF_SIZE`), one buffer on GP100-family.
+/// There is no SIZE register on Pascal: the hardware entry count is fixed in the
+/// `0x2a78` strap and the buffer must cover all of it (`ALIGN_4K(count * 32)`).
+pub const PASCAL_FB_LO: u32 = 0x0000_2a70;
+
+pub const PASCAL_FB_HI: u32 = 0x0000_2a74;
+
+pub const PASCAL_FB_COUNT: u32 = 0x0000_2a78;
+
+pub const PASCAL_FB_GET: u32 = 0x0000_2a7c;
+
+pub const PASCAL_FB_PUT: u32 = 0x0000_2a80;
+
+/// `PASCAL_FB_LO` bit 0 = buffer valid/enable (reference sets it last, clears it to disable).
+pub const PASCAL_FB_VALID: u32 = 1 << 0;
+
+/// Entry size in bytes for the Pascal (B069) fault packet.
+pub const PASCAL_FB_ENTRY_SIZE: u32 = 32;
+
+/// Pointer/index field mask for GET/PUT/COUNT (same 20-bit field as Volta+).
+pub const PASCAL_FB_PTR_MASK: u32 = 0x000f_ffff;
+
+/// Reads the Pascal hardware entry count (`0x2a78`, read-only strap).
+pub fn pascal_read_count(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
+    Ok(io.read32(PASCAL_FB_COUNT)? & PASCAL_FB_PTR_MASK)
+}
+
+/// sequence (`HI`, `LO` with bit 0 clear, read `LO`, `LO | 1` — enable written last).
+/// `phys_addr` is the device-visible 4 KiB-aligned physical address of a ring covering
+/// `pascal_read_count()` 32-byte entries. Returns the final `LO` readback.
+pub fn pascal_enable_replayable_fault_buffer(
+    io: &mut impl RegisterIo,
+    phys_addr: u64,
+) -> Result<u32, NvStatus> {
+    if (phys_addr & 0xfff) != 0 {
+        return Err(NvStatus::INVALID_ARGUMENT);
+    }
+    // 1. HI first (reference order: `0x2a74 = addr >> 32`).
+    io.write32(PASCAL_FB_HI, (phys_addr >> 32) as u32)?;
+    // 2. LO with the valid bit clear (buffer quiescent while the base lands).
+    io.write32(PASCAL_FB_LO, (phys_addr as u32) & 0xffff_f000)?;
+    // 3. Read-modify-write LO with VALID set — enable last, exactly as the reference does.
+    let cur = io.read32(PASCAL_FB_LO)?;
+    let enabled = (cur & 0xffff_f000) | PASCAL_FB_VALID;
+    io.write32(PASCAL_FB_LO, enabled)?;
+    // 4. Diagnostic readback (reference performs no read; ours verifies the register exists).
+    Ok(io.read32(PASCAL_FB_LO)?)
+}
+
+/// read `LO`, clear bit 0, write back.
+pub fn pascal_disable_replayable_fault_buffer(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+    let cur = io.read32(PASCAL_FB_LO)?;
+    io.write32(PASCAL_FB_LO, cur & !PASCAL_FB_VALID)?;
+    Ok(())
+}
+
+/// Reads the Pascal `PUT` index (`0x2a80`, read-only). Pascal's PUT has no documented
+/// overflow/corrupted flag bits, so both flags are always `false`.
+pub fn pascal_read_put(io: &mut impl RegisterIo) -> Result<PutStatus, NvStatus> {
+    let raw = io.read32(PASCAL_FB_PUT)?;
+    Ok(PutStatus {
+        index: raw & PASCAL_FB_PTR_MASK,
+        getptr_corrupted: false,
+        overflow: false,
+    })
+}
+
+/// Reads the Pascal `GET` index (`0x2a7c`).
+pub fn pascal_read_get(io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
+    Ok(io.read32(PASCAL_FB_GET)? & PASCAL_FB_PTR_MASK)
+}
+
+/// Writes the Pascal `GET` index (`0x2a7c`) as a single plain write — the reference
+pub fn pascal_write_get(io: &mut impl RegisterIo, index: u32) -> Result<(), NvStatus> {
+    io.write32(PASCAL_FB_GET, index & PASCAL_FB_PTR_MASK)?;
+    Ok(())
 }
 
 #[cfg(test)]

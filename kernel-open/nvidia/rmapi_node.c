@@ -3704,6 +3704,8 @@ u32 nv_rs_rmapi_os_map_register(u32 gpu_id, u64 offset, u64 length, bool write_o
 u32 nv_rs_rmapi_os_map_doorbell(u32 gpu_id, u64 offset, u64 length, s32 descriptor, u64 *address);
 u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
                              u64 *address, u64 *owner);
+u32 nv_rs_rmapi_os_map_legacy_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
+                                    u64 *address);
 u32 nv_rs_rmapi_os_map_video_scatter(u32 gpu_id, u64 bar1_base,
                                      const struct nv_rs_extent *extents, size_t count,
                                      s32 descriptor, u64 *address, u64 *owner);
@@ -3739,6 +3741,7 @@ u32 nv_rs_rmapi_os_kernel_cmpxchg_u32(u32 gpu_id, u64 token, u64 offset,
 u32 nv_rs_rmapi_os_mem_check_atomic(u32 gpu_id, u64 token, u64 offset, u64 length);
 u32 nv_rs_rmapi_os_mem_pin_atomic(u32 gpu_id, u64 token, u64 offset, u64 length);
 void nv_rs_rmapi_os_mem_unpin_atomic(u64 token);
+u32 nv_rs_rmapi_os_cpu_ptr(u64 token, u64 page_index, u8 **cpu);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
 u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_out);
@@ -8390,6 +8393,23 @@ u32 nv_rs_rmapi_os_kernel_cmpxchg_u32(u32 gpu_id, u64 token, u64 offset,
 }
 
 /* Resolves the physical address of one 4 KiB page of a 0x3e system-memory allocation. */
+u32 nv_rs_rmapi_os_cpu_ptr(u64 token, u64 page_index, u8 **cpu)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    u32 rc = 0;
+
+    if (!cpu)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc || alloc->external_dma || page_index >= alloc->count)
+        rc = NV_RS_STATUS_INVALID_ARGUMENT;
+    else
+        *cpu = (u8 *)page_address(alloc->pages[page_index]);
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
+}
+
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys)
 {
     struct nv_rs_rmapi_alloc *alloc;
@@ -9509,6 +9529,61 @@ u32 nv_rs_rmapi_os_map_video(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
             status = NV_RS_STATUS_STATE_IN_USE;
         else
             status = NV_RS_STATUS_NO_MEMORY;
+    }
+    fput(target);
+    return status;
+}
+
+/* Legacy pre-GSP GP104 channel USERD map: `setup_legacy_bar1_userd` binds a BAR1 page
+ * tree whose top 2 MiB maps the USERD pool, so `offset` is already a BAR1 aperture
+ * offset. reference maps the FIFO UD aperture uncached (`caching = 1`). */
+u32 nv_rs_rmapi_os_map_legacy_userd(u32 gpu_id, u64 offset, u64 length, s32 descriptor,
+                                    u64 *address)
+{
+    struct file *target;
+    struct nv_rs_rmapi_file *context;
+    struct nv_rs_rmapi_gpu_node *node;
+    u64 aligned_off, aligned_len, io_phys = 0, user_addr = 0;
+    u32 status = 0;
+    if (!address || !length)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    aligned_off = offset & PAGE_MASK;
+    aligned_len = PAGE_ALIGN((offset & ~PAGE_MASK) + length);
+    if (!aligned_len)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    target = fget(descriptor);
+    if (!target)
+        return NV_RS_STATUS_INVALID_ARGUMENT;
+    context = target->private_data;
+    if (!nv_rs_is_gpu_file(target) || !context || context->gpu < 0 ||
+        context->gpu >= NV_RS_RMAPI_MAX_GPUS) {
+        status = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else if (!nv_rs_rmapi_context_on_gpu(context, gpu_id)) {
+        status = NV_RS_STATUS_INVALID_ARGUMENT;
+    } else {
+        node = &nv_rs_rmapi_gpu_nodes[context->gpu];
+        if (!node->live || node->generation != context->generation ||
+            (node->boot0 >> 20 & 0x1ff) != 0x134 ||
+            !nv_rs_gpu_slot_validate_bar1((u32)context->gpu, context->generation,
+                                          aligned_off, aligned_len, offset,
+                                          &io_phys, &user_addr)) {
+            status = NV_RS_STATUS_INVALID_ARGUMENT;
+        } else if (nv_rs_dyn_bar1_file_busy(context)) {
+            status = NV_RS_STATUS_STATE_IN_USE;
+        } else if (!context->owner) {
+            status = NV_RS_STATUS_INVALID_STATE;
+        } else {
+            int rc;
+            mutex_lock(&nv_rs_rmapi_alloc_lock);
+            rc = nv_rs_file_map_insert_io(context->owner, io_phys, aligned_len, 3, 1);
+            mutex_unlock(&nv_rs_rmapi_alloc_lock);
+            if (rc == 0)
+                *address = user_addr;
+            else if (rc == 1)
+                status = NV_RS_STATUS_STATE_IN_USE;
+            else
+                status = NV_RS_STATUS_NO_MEMORY;
+        }
     }
     fput(target);
     return status;

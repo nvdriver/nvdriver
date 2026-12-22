@@ -200,6 +200,10 @@ fn hex(bytes: &[u8]) -> String {
 fn traced_argument_block_layout() {
     let arguments = Arguments {
         cpu_frequency_hz: 540_000_000,
+        descriptor1_address: 0,
+        descriptor1_params: 0,
+        descriptor2_address: 0,
+        descriptor2_params: 0,
         surface_address: SURFACE_VA,
         surface_params: DMA_INDEX_VIRTUAL << 29 | 0x20_7a00,
         flags: 0,

@@ -40,6 +40,29 @@ static void shared_words(void)
  device.removed=false;
 }
 static void capacity_and_generation(void){struct nv_rs_dma_context*c=open_context();struct nv_rs_dma_backing b[64],other;struct nv_rs_dma_mapping m;for(unsigned i=0;i<64;i++)CHECK(nv_rs_dma_allocate(c,4096,4096,&b[i])==0);CHECK(nv_rs_dma_allocate(c,4096,4096,&other)==-ENOSPC);CHECK(nv_rs_dma_release(c,&b[0])==0);CHECK(nv_rs_dma_allocate(c,4096,4096,&other)==0);CHECK(other.token!=b[0].token);CHECK(nv_rs_dma_map(c,&b[0],&m)==-EINVAL);CHECK(nv_rs_dma_release(c,&other)==0);for(unsigned i=1;i<64;i++)CHECK(nv_rs_dma_release(c,&b[i])==0);atomic_store(&nv_rs_dma_next_token.value,S64_MAX);CHECK(nv_rs_dma_allocate(c,4096,4096,&other)==-ENOSPC);CHECK(nv_rs_dma_context_close(c)==0);}
+static void low_page(void){
+ struct nv_rs_dma_context*c=open_context();struct nv_rs_dma_backing b;struct nv_rs_dma_mapping m;u32 word=0;
+ unsigned pages=mock_page_alloc_calls,frees=mock_page_free_calls;
+ CHECK(nv_rs_dma_allocate_low(c,0,4096,&b)==-EINVAL);
+ CHECK(nv_rs_dma_allocate_low(c,4096,3,&b)==-EINVAL);
+ mock_page_failure=true;CHECK(nv_rs_dma_allocate_low(c,4096,4096,&b)==-ENOMEM);mock_page_failure=false;
+ mock_map_page_failure=true;CHECK(nv_rs_dma_allocate_low(c,4096,4096,&b)==-ENOMEM);mock_map_page_failure=false;
+ CHECK(mock_page_free_calls==frees+1);
+ mock_address=0x100000000ULL;CHECK(nv_rs_dma_allocate_low(c,4096,4096,&b)==-ERANGE);mock_address=0;
+ CHECK(mock_page_free_calls==frees+2);
+ CHECK(nv_rs_dma_allocate_low(c,4096,4096,&b)==0);
+ CHECK(mock_page_alloc_calls==pages+4);
+ CHECK(c->slots[0].page!=NULL&&c->slots[0].cpu!=NULL);
+ CHECK(((unsigned char*)c->slots[0].cpu)[0]==0&&((unsigned char*)c->slots[0].cpu)[4095]==0);
+ CHECK(nv_rs_dma_map(c,&b,&m)==0);
+ CHECK(m.address<=0xffffffffULL&&m.address+4095<=0xffffffffULL);
+ CHECK(nv_rs_dma_write_word(c,&b,&m,0,0x1234abcd)==0);
+ CHECK(nv_rs_dma_read_word(c,&b,&m,0,&word)==0&&word==0x1234abcd);
+ CHECK(nv_rs_dma_unmap(c,&b,&m)==0);
+ CHECK(nv_rs_dma_release(c,&b)==0);
+ CHECK(mock_page_free_calls==frees+3);
+ CHECK(nv_rs_dma_context_close(c)==0);
+}
 static void forced_close(void){struct nv_rs_dma_context*c=open_context();struct nv_rs_dma_backing a,b;struct nv_rs_dma_mapping m;unsigned freed=99,before=mock_live_allocations;CHECK(nv_rs_dma_allocate(c,4096,4096,&a)==0);CHECK(nv_rs_dma_allocate(c,8192,4096,&b)==0);CHECK(nv_rs_dma_map(c,&b,&m)==0);CHECK(nv_rs_dma_context_live(c)==2);CHECK(nv_rs_dma_context_close(c)==-EBUSY);CHECK(device.refs==2&&device.dma_users==1);nv_rs_dma_context_leaked(c);CHECK(mock_leak_reports==1&&mock_leak_reported_allocations==2);CHECK(mock_live_allocations==before+2);CHECK(nv_rs_dma_context_force_close(NULL,&freed)==-EINVAL);CHECK(nv_rs_dma_context_force_close(c,&freed)==0);CHECK(freed==2);CHECK(mock_live_allocations==before);CHECK(device.refs==1&&device.dma_users==0);c=open_context();CHECK(nv_rs_dma_context_force_close(c,NULL)==0);CHECK(device.refs==1&&device.dma_users==0);CHECK(nv_rs_dma_context_live(NULL)==0);}
 static void platform_device(void)
 {
@@ -155,4 +178,4 @@ static void retention_limit(void)
   CHECK(c==NULL&&fresh.refs==1&&fresh.dma_users==0);
  }
 }
-int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();forced_close();platform_device();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);abandon_pci_on_quarantine();capacity_and_generation();retention_limit();/* 159 retention sets plus the earlier abandoned one stay allocated by design */CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==160);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}
+int main(void){atomic_compare_exchange_contract();init();lifecycle();failures();cross_context();cpu_copy();shared_words();low_page();forced_close();platform_device();CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==0);abandon_pci_on_quarantine();capacity_and_generation();retention_limit();/* 159 retention sets plus the earlier abandoned one stay allocated by design */CHECK(device.refs==1&&device.dma_users==0&&mock_live_allocations==160);printf("DMA actual C adapter fixture: %u checks passed; allocations=%u frees=%u\n",assertions,mock_alloc_calls,mock_free_calls);return 0;}

@@ -440,6 +440,20 @@ impl timer_init::Io for TimerInit<'_> {
     }
 }
 
+fn timer_init_with_selection(
+    guard: &mut LockedGpuRegisters,
+    selection: timer_init::Selection,
+) -> Result<NvStatus, i32> {
+    let mut state = timer_init::InitState::from_owner(0);
+    let mut io = TimerInit {
+        registers: guard,
+        clock: crate::clock::LinuxClock,
+    };
+    timer_init::initialize_locked(&mut io, &mut state, &selection)
+        .map(|executed| executed.status())
+        .map_err(status_errno)
+}
+
 /// GV100 timer StateInitLocked _nv059663rm. The timer object is not
 /// constructed here: its byte 24e is the value the GV100 property initializer
 /// _nv005844rm selects (clear) and its busy word starts at zero as the
@@ -462,14 +476,77 @@ fn timer_init_locked(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result
         })
     }
     .map_err(|error| error.kernel)??;
-    let mut state = timer_init::InitState::from_owner(0);
-    let mut io = TimerInit {
-        registers: guard,
-        clock: crate::clock::LinuxClock,
+    timer_init_with_selection(guard, selection)
+}
+
+/// GP104/legacy Pascal timer StateInitLocked. The legacy bring-up has no
+/// GV100 device-software image (`Profile::from_normal_pci` and `pf_construct`
+/// only construct the Volta profile), so use the constructor defaults
+/// GPU/OBJTMR object: GPU+90b, +998, +69e4 and +e01 are clear/zero, and
+/// OBJTMR+24e is clear.
+fn legacy_pascal_timer_init_locked(guard: &mut LockedGpuRegisters) -> Result<NvStatus, i32> {
+    timer_init_with_selection(
+        guard,
+        timer_init::Selection {
+            gpu_90b: false,
+            timer_24e: false,
+            gpu_998: false,
+            gpu_69e4: 0,
+            gpu_e01: false,
+        },
+    )
+}
+
+/// InitLocked before the conditional VBIOS PMU Devinit cold POST. The Devinit
+/// itself runs next in `gp104_runtime_vram` under the same register lock.
+/// Already-POSTed cards keep the normal path: the legacy ACR flow expects the
+/// VBIOS PMC state, and only unposted secondaries take this path.
+#[inline(never)]
+fn legacy_pascal_pre_init(guard: &mut LockedGpuRegisters) {
+    let pci = guard.pci_token();
+    let Ok(post_reg) = guard.read(nv_rs_core::gpu::vbios_devinit::REG_DEVINIT_COMPLETED) else {
+        return;
     };
-    timer_init::initialize_locked(&mut io, &mut state, &selection)
-        .map(|executed| executed.status())
-        .map_err(status_errno)
+    if post_reg & nv_rs_core::gpu::vbios_devinit::DEVINIT_COMPLETED_BIT != 0 {
+        return;
+    }
+    let mut state = mc_reset::State {
+        gpu_96c: 0,
+        gpu_de8: 0,
+        mc_1c0: 0,
+        kernel_bif_2358: 0,
+        intr_16d0: 0,
+    };
+    let reset = mc_reset::reset_engines(
+        &mut McReset(guard),
+        mc_reset::Inputs {
+            gpu_1f70_190a: Some(false),
+            gpu_52fc: false,
+            gpu_6d29: false,
+            gpu_2328_7f9: None,
+            gpu_69e4: 0,
+            gpu_dec: 0,
+        },
+        &mut state,
+        mc_reset::EngineList::all(),
+        0,
+    );
+    let value = match reset {
+        Ok(status) => status.0,
+        Err(status) => 0x8000_0000 | status.0,
+    };
+    // SAFETY: pci is this lease's live BAR0 token and the notes are write-only
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_MC_RESET, value);
+        nv_rs_bringup_note(pci, NOTE_MC_RESET_ENABLE, state.gpu_de8);
+    }
+    let timer = legacy_pascal_timer_init_locked(guard);
+    let timer_value = match timer {
+        Ok(status) => status.0,
+        Err(status) => 0x8000_0000 | status as u32,
+    };
+    // SAFETY: same diagnostic note contract as above.
+    unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_TIMER, timer_value) };
 }
 
 /// Note codes of the BAR2 bring-up level.
@@ -1836,6 +1913,7 @@ const NOTE_LEGACY_CHIP: u32 = 0x4c47_0001;
 const NOTE_LEGACY_STAGE: u32 = 0x4c47_0002;
 const NOTE_LEGACY_ACR: u32 = 0x4c47_0003;
 const NOTE_LEGACY_FECS_SZ: u32 = 0x4c47_0004;
+const NOTE_LEGACY_TIMER: u32 = 0x4c47_0009;
 const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
@@ -2509,9 +2587,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let _api = unsafe { ApiGuard::acquire() };
         unsafe { crate::rmapi_node::check_pci_runtime_recovery(pci) }?;
     }
-    // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
-    // sleepable context before locking BAR0 register I/O.
-    let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
+    // Load the Maxwell/Pascal pre-GSP firmware pack in sleepable context
+    // before locking BAR0 register I/O. GP104 uses the all-chip pascal.fw
+    // container whose records the legacy GP104 path selects directly.
+    let legacy_fw = unsafe {
+        if profile.id == ChipId::Gp104 {
+            LoadedPack::request_pascal(pci)
+        } else {
+            LoadedPack::request_legacy(pci, profile.id)
+        }
+    };
     match &legacy_fw {
         Ok(loaded) => {
             let count = loaded.pack().map(|p| p.len()).unwrap_or(0);
@@ -2534,7 +2619,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
-    // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
+    //    unposted Pascal board: GP104 full engine reset + OBJTMR InitLocked.
+    //    The VBIOS PMU cold POST follows in `gp104_runtime_vram` below.
+    if profile.id.is_pascal() {
+        legacy_pascal_pre_init(&mut guard);
+    }
+
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
     let family = if profile.id.is_pascal() {
@@ -2715,15 +2805,17 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
                 let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
-                if let Ok(loaded) = &legacy_fw {
-                    if let Ok(pack) = loaded.pack() {
-                        if let Ok(mb0) = run_legacy_acr_hs_falcon(
-                            &mut guard,
-                            &pack,
-                            profile.id,
-                            plan.falcon_base,
-                        ) {
-                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+                if profile.id != ChipId::Gp104 {
+                    if let Ok(loaded) = &legacy_fw {
+                        if let Ok(pack) = loaded.pack() {
+                            if let Ok(mb0) = run_legacy_acr_hs_falcon(
+                                &mut guard,
+                                &pack,
+                                profile.id,
+                                plan.falcon_base,
+                            ) {
+                                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+                            }
                         }
                     }
                 }
@@ -2763,9 +2855,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // `FECS_METHOD_WFI_GOLDEN_SAVE` 0x09) with data 0 when FECS returned a valid size.
             // Keep the wire sequence unchanged until stock 580 evidence settles whether 0x04
             // should be dropped (#1918); full golden-save bring-up is tracked separately.
-            let halt_ops =
-                pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_HALT_PIPELINE, 0);
-            let _ = exec_legacy_mmio_ops(&mut guard, &halt_ops);
+            if profile.id != ChipId::Gp104 {
+                let halt_ops =
+                    pre_gsp_boot::fecs_method_push_mmio(pre_gsp_boot::FECS_METHOD_HALT_PIPELINE, 0);
+                let _ = exec_legacy_mmio_ops(&mut guard, &halt_ops);
+            }
             u64::from(fecs_size)
         } else {
             0x18_0000
@@ -2815,7 +2909,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 vram_bytes,
                 userd_eligible,
             )?;
-            let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
+            let mut legacy_ina3221 = if profile.id == ChipId::Gp104 {
+                None
+            } else {
+                crate::rmapi_node::legacy_ina3221_config(pci)
+            };
             let init_power_mw = match legacy_ina3221 {
                 None => {
                     nv_rs_bringup_note(pci, NOTE_LEGACY_INA3221, 0xff00_0000);
@@ -2848,6 +2946,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             };
             crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            // Origin's park wait wakes every 200 ms for live power-cap
+            // convergence (#853); the GP104 PMGR telemetry poll is a 1 Hz
+            // copy-out RPC, so throttle it to one tick per second.
+            const LEGACY_TICK_NS: u64 = 1_000_000_000;
+            let mut last_legacy_tick_ns = crate::clock::LinuxClock.monotonic_ns();
             let mut park_err: Option<i32> = None;
             loop {
                 match nv_rs_runtime_park_wait(pci) {
@@ -2857,13 +2960,27 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         crate::rmapi_engine::notify_gr_reset_complete(pci);
                     }
                     2 => {
-                        let hw_power_mw = legacy_ina3221.and_then(|cfg| {
-                            match poll_legacy_ina3221(lease, cfg, false) {
-                                LegacyIna3221Poll::Identified(mw) => mw,
-                                LegacyIna3221Poll::Unavailable { .. } => None,
+                        if profile.id == ChipId::Gp104 {
+                            let now = crate::clock::LinuxClock.monotonic_ns();
+                            if now.wrapping_sub(last_legacy_tick_ns) >= LEGACY_TICK_NS {
+                                last_legacy_tick_ns = now;
+                                crate::rmapi_node::runtime_legacy_tick(pci);
                             }
-                        });
-                        crate::rmapi_node::update_live_telemetry(pci, 0, None, hw_power_mw, None);
+                        } else {
+                            let hw_power_mw = legacy_ina3221.and_then(|cfg| {
+                                match poll_legacy_ina3221(lease, cfg, false) {
+                                    LegacyIna3221Poll::Identified(mw) => mw,
+                                    LegacyIna3221Poll::Unavailable { .. } => None,
+                                }
+                            });
+                            crate::rmapi_node::update_live_telemetry(
+                                pci,
+                                0,
+                                None,
+                                hw_power_mw,
+                                None,
+                            );
+                        }
                     }
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
                     rc => {

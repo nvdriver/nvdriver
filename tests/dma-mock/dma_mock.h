@@ -11,6 +11,8 @@
 #define BUILD_BUG_ON(x) _Static_assert(!(x),"FFI layout mismatch")
 #define PAGE_SIZE 4096UL
 #define GFP_KERNEL 0
+#define GFP_DMA32 0
+#define __GFP_ZERO 0
 #define U64_MAX UINT64_MAX
 #define S64_MAX INT64_MAX
 typedef struct { atomic_llong value; } atomic64_t;
@@ -59,6 +61,22 @@ struct mock_dma_record { void *cpu; size_t bytes; dma_addr_t address; };
 static struct mock_dma_record mock_dma_records[256];
 static inline void *dma_alloc_coherent(struct device *d,size_t n,dma_addr_t *a,int flags){void*p;(void)d;(void)flags;assert(!mock_require_op_allocation || mock_op_allocation_held);mock_alloc_calls++;if(mock_alloc_failure || mock_alloc_calls==mock_alloc_fail_at)return NULL;p=malloc(n);if(!p)return NULL;mock_last_cpu=p;mock_last_bytes=n;memset(p,0xab,n);*a=mock_address?mock_address:(0x100000+((u64)mock_alloc_calls<<16));mock_live_allocations++;for(unsigned i=0;i<256;i++){if(!mock_dma_records[i].cpu){mock_dma_records[i]=(struct mock_dma_record){p,n,*a};break;}assert(i!=255);}if(mock_remove_during_allocate)mock_pci->removed=true;return p;}
 static inline void dma_free_coherent(struct device*d,size_t n,void*p,dma_addr_t a){(void)d;(void)n;(void)a;assert(mock_live_allocations);mock_live_allocations--;mock_free_calls++;for(unsigned i=0;i<256;i++){if(mock_dma_records[i].cpu==p){mock_dma_records[i].cpu=NULL;break;}assert(i!=255);}free(p);}
+#define DMA_BIDIRECTIONAL 0
+#define DMA_TO_DEVICE 1
+#define DMA_FROM_DEVICE 2
+static inline unsigned get_order(size_t n){unsigned o=0;while(((size_t)PAGE_SIZE<<o)<n)o++;return o;}
+struct page {void *addr;size_t bytes;bool used;};
+static struct page mock_page_pool[64];
+static unsigned mock_page_alloc_calls,mock_page_free_calls,mock_page_map_calls,mock_page_unmap_calls;
+static bool mock_page_failure,mock_map_page_failure;
+static inline struct page *alloc_pages(int flags,unsigned order){(void)flags;size_t bytes=PAGE_SIZE<<order;void*p;mock_page_alloc_calls++;if(mock_page_failure)return NULL;p=calloc(1,bytes);if(!p)return NULL;for(unsigned i=0;i<64;i++){if(!mock_page_pool[i].used){mock_page_pool[i]=(struct page){p,bytes,true};return &mock_page_pool[i];}}free(p);return NULL;}
+static inline void *page_address(struct page *p){return p->addr;}
+static inline void __free_pages(struct page *p,unsigned order){(void)order;assert(p&&p->used);mock_page_free_calls++;free(p->addr);memset(p,0,sizeof *p);}
+static inline dma_addr_t dma_map_page(struct device*d,struct page*p,size_t offset,size_t size,int dir){(void)d;(void)dir;assert(p&&p->used&&offset+size<=p->bytes);mock_page_map_calls++;if(mock_map_page_failure)return 0;return mock_address?mock_address:(0x080000+((u64)mock_page_map_calls<<16));}
+static inline int dma_mapping_error(struct device*d,dma_addr_t a){(void)d;(void)a;return a==0;}
+static inline void dma_unmap_page(struct device*d,dma_addr_t a,size_t n,int dir){(void)d;(void)a;(void)n;(void)dir;mock_page_unmap_calls++;}
+static inline void dma_sync_single_for_cpu(struct device*d,dma_addr_t a,size_t n,int dir){(void)d;(void)a;(void)n;(void)dir;mock_cpu_barriers++;}
+static inline void dma_sync_single_for_device(struct device*d,dma_addr_t a,size_t n,int dir){(void)d;(void)a;(void)n;(void)dir;mock_device_barriers++;}
 #define dma_wmb() do{atomic_thread_fence(memory_order_release);mock_device_barriers++;}while(0)
 static unsigned mock_full_barriers;
 static unsigned mock_leak_reports,mock_leak_reported_allocations;

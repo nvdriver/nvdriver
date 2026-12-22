@@ -63,6 +63,8 @@ pub(super) struct RecordingEngine {
     pub dummy: Option<u64>,
     /// The engine has no serviced replayable fault buffer (the legacy Pascal runtime).
     pub no_replayable_faults: bool,
+    /// GF100/GK104 legacy page-directory format (GP104 legacy runtime).
+    pub legacy_mmu: bool,
     pascal_pool: Option<u64>,
     ce2_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
@@ -85,6 +87,7 @@ impl Default for RecordingEngine {
                 flag_3f9: false,
                 engine_mode_84c: None,
                 subdevice: 0,
+                legacy_image: false,
             },
             time: 0x1122_3344_5566_7788,
             log: Vec::new(),
@@ -96,6 +99,7 @@ impl Default for RecordingEngine {
             timeslice: None,
             dummy: None,
             no_replayable_faults: false,
+            legacy_mmu: false,
             pascal_pool: None,
             ce2_runlist: None,
             unavailable_userd_block: None,
@@ -287,6 +291,10 @@ impl Engine for RecordingEngine {
         self.result("userd-scrub")
     }
 
+    fn legacy_mmu(&mut self, _: u32) -> bool {
+        self.legacy_mmu
+    }
+
     fn userd_clear(&mut self, _: u32, address: u64, bytes: u32) -> NvStatus {
         self.log.push(format!("userd-clear {address:x} {bytes:x}"));
         self.result("userd-clear")
@@ -295,7 +303,7 @@ impl Engine for RecordingEngine {
         self.log.push(format!("bind ch={channel:x} {word:x}"));
         self.result("bind")
     }
-    fn enable(&mut self, _: u32, channel: u32) -> NvStatus {
+    fn enable(&mut self, _: u32, channel: u32, _runlist: u32) -> NvStatus {
         self.log.push(format!("enable ch={channel:x}"));
         self.result("enable")
     }
@@ -425,6 +433,8 @@ pub(super) struct TestOs {
     pub bar1_doorbell: Option<u64>,
     pub freed: Vec<OsToken>,
     userd_calls: Vec<String>,
+    /// `(gpu, BAR1 offset, length, fd)` of each legacy GP104 channel USERD map.
+    legacy_userd_maps: Vec<(u32, u64, u64, i32)>,
     /// `lock_user_pages` and `register_user_pages` succeed (class 0x71 objects).
     pub user_pages: bool,
     /// `(BAR1 offset, length)` of each user video map.
@@ -543,6 +553,17 @@ impl OsMemory for TestOs {
 
     fn unmap_pascal_userd(&mut self, cookie: u64) {
         self.userd_calls.push(format!("revoke {cookie}"));
+    }
+
+    fn map_legacy_userd(
+        &mut self,
+        gpu: u32,
+        offset: u64,
+        length: u64,
+        descriptor: i32,
+    ) -> Result<u64, NvStatus> {
+        self.legacy_userd_maps.push((gpu, offset, length, descriptor));
+        Ok(0xbe30_0000 + offset)
     }
 
     fn unmap_video(&mut self, _: u32, _: u64) {}
@@ -1347,6 +1368,7 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
             flag_3f9: true,
             engine_mode_84c: Some(2),
             subdevice: 0,
+            legacy_image: false,
         },
         ..Default::default()
     };
@@ -4760,6 +4782,8 @@ fn ramfc_write_list_reproduces_the_encoder() {
         let parameters = RamfcParameters {
             gpfifo_va: 0x2_0040_3000,
             gpfifo_entries: 0x400,
+            userd_va: 0,
+            legacy: false,
             channel_id: 0x2f,
             veid,
             device_mask: 0,
@@ -5098,6 +5122,61 @@ fn gp100_ce2_allocation_preserves_the_compute_channel_runlist() {
 }
 
 #[test]
+fn gp104_legacy_channel_maps_userd_through_legacy_bar1_offset() {
+    let mut world = World::bare();
+    let mut facts = GpuFacts::new(0x1340_00a1, 0x1b82_10de, 0x0000_10de, 0xa1);
+    facts.video = v100().facts.unwrap().video;
+    world.node.gpus.set_facts(GPU, facts).unwrap();
+    world.engine.legacy_mmu = true;
+    let client = world.client;
+    let who = world.who;
+    world.populate(client);
+    world.compute_group(TSG, SHARE);
+
+    let mut params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    params.userd = 0;
+    params.userd_offset = 0;
+    assert_eq!(
+        world
+            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &params.bytes())
+            .0,
+        0
+    );
+    let channel = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert!(channel.internal_userd);
+    assert!(!channel.pascal_bar1_userd);
+    let userd = channel.userd;
+
+    let mut map = [0u8; 0x38];
+    put(&mut map, 0, client);
+    put(&mut map, 4, DEVICE);
+    put(&mut map, 8, CH0);
+    put(&mut map, 24, crate::fifo::USERD_BYTES as u32);
+    put(&mut map, 48, 17);
+    let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+    assert_eq!((rc, word(&reply, 40)), (0, 0));
+    assert_eq!(word(&reply, 44), 0x0300_0000);
+    assert_eq!(
+        u64::from_le_bytes(reply[32..40].try_into().unwrap()),
+        0xbe30_0000 + (userd & !0x1ff)
+    );
+    assert_eq!(
+        world.os.legacy_userd_maps,
+        [(GPU, userd & !0x1ff, crate::fifo::USERD_BYTES as u64, 17)]
+    );
+
+    // FIFO_MAPPING flag selects the whole 512-byte USERD slot.
+    put(&mut map, 16, 0x200);
+    put(&mut map, 24, 0x200);
+    put(&mut map, 44, 1 << 17);
+    let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
+    assert_eq!((rc, word(&reply, 40)), (0, 0));
+    assert_eq!(world.os.legacy_userd_maps.len(), 2);
+    assert_eq!(world.os.legacy_userd_maps[1].1, userd & !0x1ff);
+    assert_eq!(world.os.legacy_userd_maps[1].2, crate::fifo::USERD_BYTES as u64);
+}
+
+#[test]
 fn pascal_userd_map_requires_owned_backing_and_revokes_the_mapping_cookie() {
     for boot0 in [0x1300_00a1, 0x1340_00a1] {
         let mut world = World::bare();
@@ -5229,7 +5308,7 @@ fn gp102_channel_zero_maps_userd_with_default_flags() {
     put(&mut map, 0, client);
     put(&mut map, 4, DEVICE);
     put(&mut map, 8, CH0);
-    put(&mut map, 24, fifo::USERD_BYTES as u32);
+    put(&mut map, 24, crate::fifo::USERD_BYTES as u32);
     put(&mut map, 48, 17);
     let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &map, &[], &mut []);
     assert_eq!(
@@ -5240,7 +5319,7 @@ fn gp102_channel_zero_maps_userd_with_default_flags() {
     assert_eq!(mapped, 0xd000_0000);
 
     let mut oversize = map;
-    put(&mut oversize, 24, fifo::USERD_BYTES as u32 + 1);
+    put(&mut oversize, 24, crate::fifo::USERD_BYTES as u32 + 1);
     let (rc, reply, _) = world.call(&who, escape::RM_MAP_MEMORY, true, &oversize, &[], &mut []);
     assert_eq!((rc, word(&reply, 40)), (0, status::INVALID_LIMIT.0));
 
@@ -5920,7 +5999,7 @@ fn gv11b_sysmem_userd_channel_lifecycle_succeeds() {
     );
     assert_eq!(
         world.os.stored.get(&(1, 0x2000)).map(Vec::as_slice),
-        Some([0u8; fifo::USERD_BYTES].as_slice()),
+        Some([0u8; crate::fifo::USERD_BYTES].as_slice()),
         "GV11B sysmem USERD slot must be zeroed via OsMemory kernel mapping"
     );
 
@@ -5949,7 +6028,7 @@ fn gv11b_sysmem_userd_channel_lifecycle_succeeds() {
     put(&mut map, 0, client);
     put(&mut map, 4, SUBDEVICE);
     put(&mut map, 8, CH0);
-    map[24..32].copy_from_slice(&(fifo::USERD_BYTES as u64).to_le_bytes());
+    map[24..32].copy_from_slice(&(crate::fifo::USERD_BYTES as u64).to_le_bytes());
     let (rc, out, _) = world.call(
         &world.who.clone(),
         escape::RM_MAP_MEMORY,
@@ -6068,11 +6147,11 @@ fn gv11b_sysmem_userd_resolves_distinct_dma_and_retains_pages_until_channel_free
     assert_ne!(c0.userd, c1.userd);
     assert_eq!(
         world.os.stored.get(&(1, 0x2000)).map(Vec::as_slice),
-        Some([0u8; fifo::USERD_BYTES].as_slice())
+        Some([0u8; crate::fifo::USERD_BYTES].as_slice())
     );
     assert_eq!(
         world.os.stored.get(&(2, 0x2000)).map(Vec::as_slice),
-        Some([0u8; fifo::USERD_BYTES].as_slice())
+        Some([0u8; crate::fifo::USERD_BYTES].as_slice())
     );
 
     // Freeing USERD while CH0 and CH2 are still alive must retain token 1 as an orphan.

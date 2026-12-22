@@ -386,6 +386,47 @@ u32 nv_rs_test_fast_nonstall_total_posts(void)
     return total;
 }
 bool nv_rs_rmapi_gp104_ce_config(u32, u32 *) { return false; }
+void *nv_rs_rom_buffer_alloc(size_t bytes)
+{
+    if (!bytes || bytes > 0xffffffffULL)
+        return NULL;
+    return calloc(1, bytes);
+}
+void nv_rs_rom_buffer_free(void *buffer) { free(buffer); }
+int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *destination, u32 *status)
+{
+    (void)pci;
+    (void)offset;
+    (void)bytes;
+    (void)destination;
+    if (!status)
+        return -EINVAL;
+    *status = 0x1f;
+    return 0;
+}
+int nv_rs_firmware_request(void *pci, const char *name, const uint8_t **data, size_t *size,
+                           void **handle)
+{
+    (void)pci;
+    (void)name;
+    if (data)
+        *data = NULL;
+    if (size)
+        *size = 0;
+    if (handle)
+        *handle = NULL;
+    return -ENOENT;
+}
+void nv_rs_firmware_release(void *handle) { (void)handle; }
+u32 nv_rs_rmapi_os_cpu_ptr(u64 token, u64 page_index, uint8_t **cpu)
+{
+    (void)token;
+    (void)page_index;
+    if (cpu)
+        *cpu = NULL;
+    return 0x2f;
+}
+u32 nv_rs_gp104_mclk_n2_14_mask(void) { return 0; }
 u64 nv_rs_rmapi_os_ctl_fd_owner(int) { return 0; }
 u32 nv_rs_rmapi_os_ns_pid(u32 pid) { return pid; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
@@ -599,6 +640,7 @@ UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_write, u32, u64, u64, const ui
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_lock_user_pages, u64, u64, bool, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_doorbell, u32, u64, u64, int, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_pascal_userd, u32, u64, u64, int, u64, u32, u64 *, u64 *)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_legacy_userd, u32, u64, u64, int, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_register, u32, u64, u64, bool, int, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video, u32, u64, u64, int, u64 *, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_map_video_dyn, u32, const struct nv_rs_extent *, size_t, bool, u64, int, u64 *)

@@ -251,6 +251,18 @@ pub trait Io {
     fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus>;
     /// Copy into the mapped surface.
     fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus>;
+    /// Position register of a command queue (GV100 0x10a800/0x10a804, GP104 0x10a4a0/0x10a4a4).
+    fn queue_head(&mut self, queue: Queue) -> u32 {
+        queue.head()
+    }
+    /// Ring offset of a command queue inside the mapped surface.
+    fn queue_offset(&mut self, queue: Queue) -> u32 {
+        queue.offset()
+    }
+    /// Bytes of one command element in the ring.
+    fn command_element(&mut self) -> u32 {
+        COMMAND_ELEMENT
+    }
     /// Copy a command element into the mapped surface: `header`, then
     /// `request`, then zeros up to `COMMAND_ELEMENT` bytes. The original
     /// makes one 0x800-byte copy, and so does this default; a provider that
@@ -658,6 +670,37 @@ impl Default for Transport {
 }
 
 impl Transport {
+    /// The last message element as received.
+    pub fn init_element(&self) -> &[u8; MESSAGE_ELEMENT as usize] {
+        &self.message
+    }
+
+    /// Initializes this transport in place; the owner keeps it in fixed storage
+    /// rather than moving a value this large (`memcpy` is refused by the module gate).
+    pub fn reset(&mut self) {
+        self.memory = None;
+        self.ready = false;
+        self.failed = false;
+        self.falcon_value = 0;
+        self.last_sequence = 0;
+        self.next_number = 1;
+        self.irregular_messages = 0;
+        self.pending = None;
+        self.cancelled_mask = 0;
+        self.cancelled_off = [core::hint::black_box(0); SEQUENCES as usize];
+        self.cancelled_element = [core::hint::black_box(0); SEQUENCES as usize];
+        self.volt_rail_status_owner = None;
+        self.elements = [Elements::default(); 2];
+        self.region_sent = false;
+        self.build = [[0u8; BUILD_FIELD_BYTES]; 2];
+        self.message = [0u8; MESSAGE_ELEMENT as usize];
+        self.statistics = pmu_events::Statistics::default();
+        self.rejected_messages = 0;
+        self.detach_pending = false;
+        self.interrupt_entry = None;
+        self.last_execute_published = false;
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ready
     }
@@ -957,7 +1000,7 @@ impl Transport {
         reply: &mut [u8],
     ) -> Result<ReplyCopy, NvStatus> {
         let Slot { queue, index, .. } = pending.slot;
-        let source = queue.offset() + index * COMMAND_ELEMENT + REQUEST_OFFSET;
+        let source = io.queue_offset(queue) + index * io.command_element() + REQUEST_OFFSET;
         // With flags bit 1 the original copies 0x10 bytes into a buffer
         // of its own: the caller's request keeps what was posted.
         if flags & 2 != 0 {
@@ -983,7 +1026,8 @@ impl Transport {
             None => Ok(()),
         };
         self.elements[slot.queue as usize].in_use &= !Elements::bit(slot.index);
-        let head = io.read32(slot.queue.head())?;
+        let head_reg = io.queue_head(slot.queue);
+        let head = io.read32(head_reg)?;
         self.elements[slot.queue as usize].advance(head);
         released
     }
@@ -1161,10 +1205,9 @@ impl Transport {
         }
         request[0xc..0x10].fill(0);
         request[4] = STATUS_PRESET;
-        match request[0] & 3 {
-            0 => {}
-            1 => return Ok(NO_CALLBACK),
-            _ => return Err(NOT_SUPPORTED),
+        let mode = request[0] & 3;
+        if mode == 1 {
+            return Ok(NO_CALLBACK);
         }
         let Some(sequence) = self.next_sequence() else {
             return Ok(NO_MEMORY);
@@ -1222,6 +1265,10 @@ impl Transport {
             }
         };
         self.last_execute_published = true;
+        if mode != 0 {
+            // Fire-and-forget: return immediately; the PMU's completion arrives as an event.
+            return Ok(NvStatus::OK);
+        }
         self.elements[queue as usize].in_use |= Elements::bit(slot.index);
         self.pending = Some(Pending {
             slot,
@@ -1273,9 +1320,10 @@ impl Transport {
         timeout: &mut S::Timeout,
     ) -> Result<Option<Slot>, NvStatus> {
         let heap_offset = u16::try_from(reserved).map_err(|_| INVALID_STATE)?;
-        let index = io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        io.read32(queue.head())?;
+        let head_register = io.queue_head(queue);
+        let index = io.read32(head_register)?;
+        io.read32(head_register)?;
+        io.read32(head_register)?;
         if index >= ELEMENTS {
             return Err(INVALID_STATE);
         }
@@ -1295,9 +1343,11 @@ impl Transport {
         let (header, _) =
             command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)
                 .ok_or(INVALID_STATE)?;
-        io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
+        let ring = io.queue_offset(queue);
+        let element = io.command_element();
+        io.surface_write_command(ring + index * element, &header, request)?;
         io.bus_flush()?;
-        io.write32(queue.head(), (index + 1) % ELEMENTS)?;
+        io.write32(head_register, (index + 1) % ELEMENTS)?;
         Ok(Some(Slot {
             queue,
             index,

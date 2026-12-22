@@ -67,6 +67,10 @@ struct nv_rs_dma_slot {
     void *cpu;
     dma_addr_t dma;
     bool mapped;
+    /* Non-NULL only for the low (GFP_DMA32) page path: the page was taken from
+     * the page allocator and dma_map_page(), so it must be unmapped and freed
+     * with dma_unmap_page()/__free_pages(), not dma_free_coherent(). */
+    struct page *page;
 };
 struct nv_rs_dma_context {
     struct device *device;
@@ -203,6 +207,15 @@ int nv_rs_dma_context_close(struct nv_rs_dma_context *ctx)
     context_destroy(ctx);
     return 0;
 }
+static void free_slot(struct nv_rs_dma_context *ctx, struct nv_rs_dma_slot *s)
+{
+    if (s->page) {
+        dma_unmap_page(ctx->device, s->dma, s->allocated, DMA_BIDIRECTIONAL);
+        __free_pages(s->page, get_order(s->allocated));
+    } else {
+        dma_free_coherent(ctx->device, s->allocated, s->cpu, s->dma);
+    }
+}
 int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *freed)
 {
     unsigned int i, count = 0;
@@ -215,7 +228,7 @@ int nv_rs_dma_context_force_close(struct nv_rs_dma_context *ctx, unsigned int *f
     for (i = 0; i < NV_RS_DMA_SLOTS; ++i) {
         struct nv_rs_dma_slot *s = &ctx->slots[i];
         if (!s->cpu) continue;
-        dma_free_coherent(ctx->device, s->allocated, s->cpu, s->dma);
+        free_slot(ctx, s);
         memset(s, 0, sizeof(*s));
         ++count;
     }
@@ -367,6 +380,67 @@ int nv_rs_dma_allocate(struct nv_rs_dma_context *ctx, u64 bytes, u64 alignment,
               .bytes = bytes, .alignment = alignment, .coherent = 1 };
     mutex_unlock(&ctx->lock); return 0;
 }
+/*
+ * 32-bit-addressable allocation. The PFB sysmem flush page must live below
+ * ADDRESSABLE and nouveau uses alloc_page(GFP_KERNEL | GFP_DMA32). Passing
+ * GFP_DMA32 to dma_alloc_coherent() does not work: the DMA API clears the
+ * zone flags and picks the zone from the device's 47-bit coherent mask, which
+ * is exactly how gen 512 still got a page at 0x1_260b_7000. Allocate the page
+ * through the page allocator (where GFP_DMA32 is honoured) and map it with
+ * dma_map_page(), matching nouveau's gf100_fb_sysmem_flush_page_init().
+ */
+int nv_rs_dma_allocate_low(struct nv_rs_dma_context *ctx, u64 bytes, u64 alignment,
+                           struct nv_rs_dma_backing *result)
+{
+    unsigned int i, order;
+    size_t allocated;
+    u64 last, token;
+    struct nv_rs_dma_slot *s;
+    struct page *page;
+    dma_addr_t dma;
+
+    if (!ctx || !result || bytes == 0 || bytes > NV_RS_DMA_MAX_BYTES ||
+        alignment < PAGE_SIZE || alignment > NV_RS_DMA_MAX_BYTES ||
+        !is_power_of_2(alignment)) return -EINVAL;
+    allocated = max_t(size_t, (size_t)bytes, (size_t)alignment);
+    order = get_order(allocated);
+    mutex_lock(&ctx->lock);
+    if (context_removed(ctx)) { mutex_unlock(&ctx->lock); return -ENODEV; }
+    token = allocate_token();
+    if (!token) { mutex_unlock(&ctx->lock); return -ENOSPC; }
+    for (i = 0; i < NV_RS_DMA_SLOTS && ctx->slots[i].cpu; ++i) {}
+    if (i == NV_RS_DMA_SLOTS) { mutex_unlock(&ctx->lock); return -ENOSPC; }
+    s = &ctx->slots[i];
+    page = alloc_pages(GFP_KERNEL | GFP_DMA32 | __GFP_ZERO, order);
+    if (!page) { mutex_unlock(&ctx->lock); return -ENOMEM; }
+    dma = dma_map_page(ctx->device, page, 0, allocated, DMA_BIDIRECTIONAL);
+    if (dma_mapping_error(ctx->device, dma)) {
+        __free_pages(page, order);
+        mutex_unlock(&ctx->lock); return -ENOMEM;
+    }
+    if (context_removed(ctx)) {
+        dma_unmap_page(ctx->device, dma, allocated, DMA_BIDIRECTIONAL);
+        __free_pages(page, order);
+        mutex_unlock(&ctx->lock); return -ENODEV;
+    }
+    /* The whole point of this path: the programmed bus address must fit in
+     * 32 bits. GFP_DMA32 should guarantee it; verify instead of trusting it,
+     * and fall back to an error rather than program a page the FE cannot
+     * flush. */
+    if (((u64)dma & (alignment - 1)) ||
+        check_add_overflow((u64)dma, bytes - 1, &last) || last > ctx->mask ||
+        last > 0xffffffffULL) {
+        dma_unmap_page(ctx->device, dma, allocated, DMA_BIDIRECTIONAL);
+        __free_pages(page, order);
+        mutex_unlock(&ctx->lock); return -ERANGE;
+    }
+    s->token = token;
+    s->bytes = bytes; s->alignment = alignment; s->allocated = allocated;
+    s->cpu = page_address(page); s->page = page; s->dma = dma; s->mapped = false;
+    *result = (struct nv_rs_dma_backing){ .token = token, .cpu_token = token,
+              .bytes = bytes, .alignment = alignment, .coherent = 1 };
+    mutex_unlock(&ctx->lock); return 0;
+}
 int nv_rs_dma_map(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing *b,
                   struct nv_rs_dma_mapping *result)
 {
@@ -425,6 +499,13 @@ static void nv_rs_dma_flush_cache_range(const void *cpu, u64 offset, u64 bytes)
 }
 #endif
 
+/* Page-backed slots are a real streaming mapping (dma_map_page), so the CPU
+ * must sync around device writes. Coherent slots are handled by the x86
+ * cache flush above; ARM64 coherent mappings are already non-cacheable. */
+static bool slot_needs_sync(const struct nv_rs_dma_slot *s)
+{
+    return s->page != NULL;
+}
 static int sync_range(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing *b,
                       const struct nv_rs_dma_mapping *mapping, u64 offset, u64 bytes,
                       bool for_device)
@@ -441,9 +522,13 @@ static int sync_range(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_back
      * On x86 the coherent allocation is write-back cacheable, so both for-device
      * and for-CPU syncs flush/invalidate the range for No-Snoop DMA (#558). */
     if (for_device) {
+        if (slot_needs_sync(s))
+            dma_sync_single_for_device(ctx->device, s->dma + offset, (size_t)bytes, DMA_TO_DEVICE);
         nv_rs_dma_flush_cache_range(s->cpu, offset, bytes);
         dma_wmb();
     } else {
+        if (slot_needs_sync(s))
+            dma_sync_single_for_cpu(ctx->device, s->dma + offset, (size_t)bytes, DMA_FROM_DEVICE);
         dma_rmb();
         nv_rs_dma_flush_cache_range(s->cpu, offset, bytes);
     }
@@ -479,7 +564,7 @@ int nv_rs_dma_release(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_back
     if (ctx->pci_abandoned) { mutex_unlock(&ctx->lock); return -ENODEV; }
     s = lookup(ctx, b);
     if (!s || s->mapped) { mutex_unlock(&ctx->lock); return s ? -EBUSY : -EINVAL; }
-    dma_free_coherent(ctx->device, s->allocated, s->cpu, s->dma);
+    free_slot(ctx, s);
     memset(s, 0, sizeof(*s)); mutex_unlock(&ctx->lock); return 0;
 }
 
@@ -494,7 +579,9 @@ int nv_rs_dma_read(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing
     if (!s || end > s->bytes) { mutex_unlock(&ctx->lock); return -EINVAL; }
     if (bytes) {
         /* Coherent DMA allocations are already mapped non-cacheable/coherent on
-         * non-coherent ARM64; only memory barriers are valid (never dma_sync_single_*). */
+         * non-coherent ARM64; page-backed slots need an explicit streaming sync. */
+        if (slot_needs_sync(s))
+            dma_sync_single_for_cpu(ctx->device, s->dma + offset, (size_t)bytes, DMA_FROM_DEVICE);
         dma_rmb();
         memcpy(destination, (char *)s->cpu + offset, (size_t)bytes);
     }
@@ -512,6 +599,8 @@ int nv_rs_dma_write(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backin
     if (bytes) {
         memcpy((char *)s->cpu + offset, source, (size_t)bytes);
         dma_wmb();
+        if (slot_needs_sync(s))
+            dma_sync_single_for_device(ctx->device, s->dma + offset, (size_t)bytes, DMA_TO_DEVICE);
     }
     mutex_unlock(&ctx->lock); return 0;
 }
@@ -532,8 +621,15 @@ static int shared_word(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_bac
     if (!s || !s->mapped || !mapping_matches(s, mapping) || end > s->bytes) {
         mutex_unlock(&ctx->lock); return -EINVAL;
     }
-    if (write) WRITE_ONCE(*(u32 *)((char *)s->cpu + offset), *value);
-    else *value = READ_ONCE(*(u32 *)((char *)s->cpu + offset));
+    if (write) {
+        if (slot_needs_sync(s))
+            dma_sync_single_for_device(ctx->device, s->dma + offset, 4, DMA_TO_DEVICE);
+        WRITE_ONCE(*(u32 *)((char *)s->cpu + offset), *value);
+    } else {
+        if (slot_needs_sync(s))
+            dma_sync_single_for_cpu(ctx->device, s->dma + offset, 4, DMA_FROM_DEVICE);
+        *value = READ_ONCE(*(u32 *)((char *)s->cpu + offset));
+    }
     mutex_unlock(&ctx->lock); return 0;
 }
 int nv_rs_dma_read_word(struct nv_rs_dma_context *ctx, const struct nv_rs_dma_backing *b,
@@ -576,5 +672,7 @@ int nv_rs_dma_flush_sysmem(struct nv_rs_dma_context *ctx, const struct nv_rs_dma
     /* Exact580 SYSTEM_MEMORY kbusFlushSingle path: full CPU fence. Coherent DMA
      * allocations are already non-cacheable/coherent on ARM64. */
     mb();
+    if (slot_needs_sync(s))
+        dma_sync_single_for_device(ctx->device, s->dma, (size_t)s->bytes, DMA_BIDIRECTIONAL);
     mutex_unlock(&ctx->lock); return 0;
 }

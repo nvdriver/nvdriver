@@ -308,6 +308,7 @@ impl Engine for OracleEngine {
             flag_3f9: false,
             engine_mode_84c: Some(2),
             subdevice: 0,
+            legacy_image: false,
         }
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
@@ -475,7 +476,7 @@ impl Engine for OracleEngine {
         self.0.borrow_mut().write(0x80_0000 + 8 * channel, word);
         status::OK
     }
-    fn enable(&mut self, _: u32, channel: u32) -> NvStatus {
+    fn enable(&mut self, _: u32, channel: u32, _: u32) -> NvStatus {
         let mut fixture = self.0.borrow_mut();
         let register = Fixture::ccsr(channel) + 4;
         let value = fixture.read(register);
