@@ -679,3 +679,37 @@ host `commit_global_buffers` returned true and the runtime values persist in lat
 stalls at SET_OBJECT (`CU SMOKE rc=124`). CB-register VA divergence is therefore not the
 blocker (at least not once FE has wedged). Remaining never-tried stock item: priv-access
 maps at promote (audit G / discriminator 3); also open is why patch replay never lands.
+
+Probe 6 (`316b2d11`, module `2026-12-22-1815`): rewrite the slot image's saved CB base
+words to runtime VAs at promote. Void as designed: the first promote dump shows golden
+words (ctx+0x904 = 0x00040450 bundle, +0x90c = 0x00040650 pagepool) but the second
+promote already shows runtime words (0x01180100 / 0x01180300) — firmware patch replay
+does edit the VRAM image, just not before live-register restore. Promote-#1 rewrite
+counts were bundle 1 / pagepool 1 / attrib 0; stall unchanged (`CU SMOKE rc=124`),
+first-poll live regs still golden.
+
+Probe 7 (module `2026-12-22-1821`): full-image scan for golden CB words at promote.
+Counts at promote #1: bundle x5, pagepool x5, attrib GPC-form (0x8000406d) x30, plain
+page and VA>>8 forms x0. Image fully runtime before load, yet first-poll live regs
+still golden (0x40800c = 0x00040650, 0x418810 = 0x8000406d). So live restore does not
+source these regs from the image words scanned — or from the slot image at all.
+
+Probe 8 (module `2026-12-22-1828`): PDE->PTE walk for main ctx VA 0xf00200000 at
+promote (notes 0x4d58_0e00..07). PDE960 decodes to big table 0xdc304000 / small table
+0xdc053000, but both PTE[0] are empty (big raw lo = 1, small raw lo = 0; phys 0).
+Slot phys = 0xdc073000, template phys = 0xdcbba000. Root cause found in git history:
+commit `74bcea61` (2026-12-22 17:26) replaced the promote-time
+`uvm_map_range(pdb, pdb, main_va, phys, size, true)` with a no-op "retain already
+mapped" experiment; nothing else maps main_va, so firmware load has fetched through
+an unmapped PTE since then (all probes since 17:26 ran with this defect; the stall
+itself predates it).
+
+Probe 9 (module `2026-12-22-1834`): restore the `uvm_map_range` call in promote
+(probe-7 image rewrite kept). Map result note 0x4d58_0017 = 1. First-poll live CB
+regs are now runtime from the start (0x40800c = 0x01180300, 0x418810 = 0x80118040) and
+METHOD_ADDR latches 0x0085b1c0 (the working test-channel value; previously
+0x0d00b1c0). Header words at first poll: count 0x38 at ctx+0x10, patch VA
+0x118000000 at +0x14/+0x18, mode 1 at +0x1c. GP_PUT = GP_GET = 1 still frozen and
+`CU SMOKE rc=124`: entry 0 is consumed and FE stalls inside entry 1 with correct
+load state. Remaining stock item never A/B'd: priv-access maps (audit G). Host
+restored golden after each run.
