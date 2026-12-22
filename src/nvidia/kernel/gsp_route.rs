@@ -12735,7 +12735,7 @@ pub(crate) use crate::ga10x_mem::PtWindow;
 /// A zeroed 4 KiB UVM page table in `gpu`'s kernel-side video memory ([`nv_rs_core::uvm::mmu_v2::uvm_pt_in_vidmem`]),
 /// the [`uvm_pt_generation`] of the allocator it came from, and the BAR1 window the tree writes it through
 /// ([`uvm_pt_wr64`], also under `.mmap` without this lock). `None`: `option_sys`, not a GA10x GPU, no BAR1
-/// write-combined window, or past half the area. The caller holds the RM API node's lock.
+/// write-combined window or no free page in it, or past half the area. The caller holds the RM API node's lock.
 pub(crate) fn uvm_pt_alloc(gpu: u32, option_sys: bool) -> Option<(u64, u32, PtWindow)> {
     let g = ga10x::get(gpu)?;
     let area = g.mem.int_top - g.mem.int_floor;
@@ -12743,7 +12743,7 @@ pub(crate) fn uvm_pt_alloc(gpu: u32, option_sys: bool) -> Option<(u64, u32, PtWi
     if !nv_rs_core::uvm::mmu_v2::uvm_pt_in_vidmem(option_sys, window.is_some(), g.mem.int_used, area) {
         return None;
     }
-    Some((g.mem.alloc(0x1000, 0x1000)?, g.mem.generation, window?))
+    Some((g.mem.alloc_pt()?, g.mem.generation, window?))
 }
 
 /// The generation of `gpu`'s kernel-side video memory allocator; `None`: it has none now. The caller holds the RM
