@@ -775,3 +775,23 @@ Probe 15 therefore reads the GPFIFO through host sysmem: the GPFIFO PTE
 is SysMemCoh at host phys 0xffc00000 (48 GiB host RAM), so a new
 `nv_rs_sysmem_read32` ioremap shim reads entries and pushbuffer heads.
 Host restored golden after the A/B run.
+
+Probe 15 (`a26209e2`, module `2026-12-22-1918`): the ioremap read path fires
+(19:18:34, GP 1/1) but every GPFIFO entry word and pushbuffer word reads
+0xffffffff, and the entry-0/entry-1 VA walks in the probe come back empty
+(bogus FF entries decode to unmapped VAs). Decisive external check
+(`/sys/firmware/memmap`): host phys 0xffc00000 is inside the Reserved
+e820 hole (0xff000000 Reserved; below-4GiB System RAM ends ~0x79e00000) —
+it is neither RAM nor framebuffer. So the SysMemCoh PTE does not encode
+the data page's real host phys, which means PBDMA's fetch also goes to
+the hole: entry 0 "consumed" (GP_GET advanced) with garbage input is
+consistent with the FE-internal wedge and no exception. New prime
+suspect: `nv_rs_rmapi_os_page_dma_batch` returns `dma_map_page` results
+— with VT-d enabled (vfio iommu groups exist) that is an IOVA, not
+`page_to_phys`; writing the IOVA into the GPU sysmem PTE points the GPU
+at the wrong host address. The in-C probe print (`batch_map: dma/phys/
+w0..w3`) never fired in any run: GPFIFO pages at map time were already
+`encoded[]`-preset, skipping both the print and fresh `dma_map_page`.
+Probe 16 prints dma vs phys vs contents on the preset path too. Host
+restored golden after the run (llama active, bindings golden, /health
+ok, /dev/vfio 755); CU SMOKE rc=124 unchanged.
