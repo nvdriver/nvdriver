@@ -1753,6 +1753,9 @@ pub struct LiveEngine {
     /// Bitmask of NVLink peer slots whose HSHUB route still needs clearing after the
     /// software record was retired; retried with checked reads/writes until confirmed.
     p2p_route_cleanup_pending: u8,
+    /// Bitmask of PCIe peer slots whose mailbox registers still need clearing after a
+    /// failed checked clear; the slot is not reused until the clear is confirmed.
+    p2p_mailbox_cleanup_pending: u8,
     /// GV100 NVLink 2.0 MINION ready flag, one-time PHY/PLL init flag, and per-link peer topology.
     pub nvlink_ready: bool,
     pub nvlink_phy_init_done: bool,
@@ -1987,6 +1990,7 @@ impl LiveEngine {
             uvm_rl_entries: [const { KernelVec::new() }; MAX_RUNLISTS],
             p2p_peers: [P2pPeerSlot::empty(); 8],
             p2p_route_cleanup_pending: 0,
+            p2p_mailbox_cleanup_pending: 0,
             nvlink_ready: false,
             nvlink_phy_init_done: false,
             nvlink_links: [nv_rs_core::gpu::nvlink::NvlinkLiveLinkInfo {
@@ -7694,6 +7698,7 @@ impl LiveEngine {
             || self.has_pascal_userd_bar1()
             || self.has_bar1_pinned_vram()
             || self.p2p_route_cleanup_pending != 0
+            || self.p2p_mailbox_cleanup_pending != 0
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -7702,6 +7707,7 @@ impl LiveEngine {
             && !self.has_pascal_userd_bar1()
             && !self.has_bar1_pinned_vram()
             && self.p2p_route_cleanup_pending == 0
+            && self.p2p_mailbox_cleanup_pending == 0
         {
             return true;
         }
@@ -7933,8 +7939,15 @@ impl LiveEngine {
             for peer_id in 0..8usize {
                 let bit = 1u8 << peer_id;
                 let slot = self.p2p_peers[peer_id];
-                if slot.remote_gpu_id != 0 && !slot.is_nvlink {
-                    self.destroy_p2p_mailbox_slot(peer_id as u8);
+                if slot.remote_gpu_id != 0 && !slot.is_nvlink
+                    && !self.destroy_p2p_mailbox_slot_checked(peer_id as u8)
+                {
+                    self.record_p2p_mailbox_cleanup(peer_id as u8, true);
+                }
+                if (self.p2p_mailbox_cleanup_pending & bit) != 0
+                    && self.destroy_p2p_mailbox_slot_checked(peer_id as u8)
+                {
+                    self.record_p2p_mailbox_cleanup(peer_id as u8, false);
                 }
                 let needs_clear = (slot.remote_gpu_id != 0 && slot.is_nvlink)
                     || (self.p2p_route_cleanup_pending & bit) != 0;
@@ -7947,6 +7960,9 @@ impl LiveEngine {
                     }
                 }
             }
+            if self.p2p_mailbox_cleanup_pending != 0 {
+                p2p_clean = false;
+            }
         } else {
             for peer_id in 0..8usize {
                 let slot = self.p2p_peers[peer_id];
@@ -7954,7 +7970,8 @@ impl LiveEngine {
                     self.record_p2p_route_cleanup(peer_id as u8, true);
                 }
             }
-            p2p_clean = self.p2p_route_cleanup_pending == 0;
+            p2p_clean = self.p2p_route_cleanup_pending == 0
+                && self.p2p_mailbox_cleanup_pending == 0;
         }
         for slot in self.p2p_peers.iter_mut() {
             unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
@@ -8120,20 +8137,41 @@ impl LiveEngine {
     /// Clears one GV100 hardware PCIe P2P Mailbox peer slot (`_nv018452rm`
     /// `busDestroyMailbox_GP100`/`GV100`).
     #[inline(never)]
-    pub fn destroy_p2p_mailbox_slot(&self, peer_id: u8) {
+    pub fn destroy_p2p_mailbox_slot_checked(&self, peer_id: u8) -> bool {
         if self.pci.is_null() || peer_id >= 8 {
-            return;
+            return false;
         }
         let off = u64::from(peer_id) * 0x40;
-        self.wr32(0x13_9048 + off, 0);
-        self.wr32(0x13_904c + off, 0);
-        self.wr32(0x13_9050 + off, 0);
-        self.wr32(0x13_9054 + off, 0);
-        self.wr32(0x13_9058 + off, 0);
-        self.wr32(0x13_905c + off, 0);
-        self.wr32(0x13_92fc + off, 0);
-        self.wr32(0x13_9300 + off, 0);
-        self.wr32(0x13_9064 + off, 0x7_ffff);
+        let writes: [(u64, u32); 9] = [
+            (0x13_9048 + off, 0),
+            (0x13_904c + off, 0),
+            (0x13_9050 + off, 0),
+            (0x13_9054 + off, 0),
+            (0x13_9058 + off, 0),
+            (0x13_905c + off, 0),
+            (0x13_92fc + off, 0),
+            (0x13_9300 + off, 0),
+            (0x13_9064 + off, 0x7_ffff),
+        ];
+        let mut ok = true;
+        for (offset, value) in writes {
+            if self.pci_write32_checked(offset, value).is_err() {
+                ok = false;
+            }
+        }
+        ok
+    }
+
+    fn record_p2p_mailbox_cleanup(&mut self, peer_id: u8, pending: bool) {
+        if peer_id >= 8 {
+            return;
+        }
+        let bit = 1u8 << peer_id;
+        if pending {
+            self.p2p_mailbox_cleanup_pending |= bit;
+        } else {
+            self.p2p_mailbox_cleanup_pending &= !bit;
+        }
     }
 
     /// Clears one NVLink HSHUB peer route to PCIe using checked snapshot reads and
@@ -11960,6 +11998,7 @@ impl LiveEnginePool {
             engine.pascal_userd_bar1 = None;
             engine.pt_quiescence_unconfirmed = false;
             engine.p2p_route_cleanup_pending = 0;
+            engine.p2p_mailbox_cleanup_pending = 0;
             engine.uvm_lifetime = 0;
             engine.removing_pci = core::ptr::null_mut();
             engine.gpu_id = 0;
@@ -13338,8 +13377,8 @@ impl LiveEnginePool {
                 if slot.is_nvlink {
                     let cleared = self.engines[local].clear_nvlink_peer_route_checked(peer as u8);
                     self.engines[local].record_p2p_route_cleanup(peer as u8, !cleared);
-                } else {
-                    self.engines[local].destroy_p2p_mailbox_slot(peer as u8);
+                } else if !self.engines[local].destroy_p2p_mailbox_slot_checked(peer as u8) {
+                    self.engines[local].record_p2p_mailbox_cleanup(peer as u8, true);
                 }
                 self.engines[local].p2p_peers[peer] = P2pPeerSlot::empty();
             }
@@ -13396,11 +13435,23 @@ impl LiveEnginePool {
                 let peer_a = lo_a
                     + self.engines[idx_a].p2p_peers[lo_a..hi_a]
                         .iter()
-                        .position(|s| s.remote_gpu_id == 0)?;
+                        .enumerate()
+                        .position(|(i, s)| {
+                            s.remote_gpu_id == 0
+                                && (self.engines[idx_a].p2p_mailbox_cleanup_pending
+                                    & (1u8 << (lo_a + i)))
+                                    == 0
+                        })?;
                 let peer_b = lo_b
                     + self.engines[idx_b].p2p_peers[lo_b..hi_b]
                         .iter()
-                        .position(|s| s.remote_gpu_id == 0)?;
+                        .enumerate()
+                        .position(|(i, s)| {
+                            s.remote_gpu_id == 0
+                                && (self.engines[idx_b].p2p_mailbox_cleanup_pending
+                                    & (1u8 << (lo_b + i)))
+                                    == 0
+                        })?;
                 (peer_a, peer_b, true)
             }
         };
@@ -13527,8 +13578,12 @@ impl LiveEnginePool {
                 // Fail closed before publishing peer records: clear the mailbox slots and
                 // roll back any HSHUB route already programmed for the pair, using each
                 // endpoint's completed update sequence.
-                self.engines[idx_a].destroy_p2p_mailbox_slot(peer_a as u8);
-                self.engines[idx_b].destroy_p2p_mailbox_slot(peer_b as u8);
+                if !self.engines[idx_a].destroy_p2p_mailbox_slot_checked(peer_a as u8) {
+                    self.engines[idx_a].record_p2p_mailbox_cleanup(peer_a as u8, true);
+                }
+                if !self.engines[idx_b].destroy_p2p_mailbox_slot_checked(peer_b as u8) {
+                    self.engines[idx_b].record_p2p_mailbox_cleanup(peer_b as u8, true);
+                }
                 let restored_a = match (eff_a, base_a) {
                     (Some(a), Some(baseline)) => {
                         let rollback = HshubSnapshot { seq: a.seq, ..baseline };
@@ -13662,15 +13717,16 @@ impl LiveEnginePool {
                 };
                 if self.engines[idx_a].p2p_peers[peer_a].is_nvlink {
                     clear_hshub(&mut self.engines[idx_a], peer_a as u8);
-                } else {
-                    self.engines[idx_a].destroy_p2p_mailbox_slot(peer_a as u8);
+                } else if !self.engines[idx_a].destroy_p2p_mailbox_slot_checked(peer_a as u8) {
+                    self.engines[idx_a].record_p2p_mailbox_cleanup(peer_a as u8, true);
                 }
                 self.engines[idx_a].p2p_peers[peer_a] = P2pPeerSlot::empty();
                 if b_matches {
                     if self.engines[idx_b].p2p_peers[peer_b].is_nvlink {
                         clear_hshub(&mut self.engines[idx_b], peer_b as u8);
-                    } else {
-                        self.engines[idx_b].destroy_p2p_mailbox_slot(peer_b as u8);
+                    } else if !self.engines[idx_b].destroy_p2p_mailbox_slot_checked(peer_b as u8)
+                    {
+                        self.engines[idx_b].record_p2p_mailbox_cleanup(peer_b as u8, true);
                     }
                     self.engines[idx_b].p2p_peers[peer_b] = P2pPeerSlot::empty();
                 }
