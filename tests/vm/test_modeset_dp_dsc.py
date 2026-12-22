@@ -4568,6 +4568,7 @@ static bool ca_multi, ca_rgb8;
 {mark_fn}
 {pending_fn}
 {needs_quiesce_fn}
+{extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
 {detach_head_core(source, detach_window(source))}
 {drain_fn}
 {rollback_fn}

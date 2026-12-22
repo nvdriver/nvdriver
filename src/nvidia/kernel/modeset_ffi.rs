@@ -1222,6 +1222,9 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8, allow_local_fallback: bool) -> 
             Ok(_) => {
                 #[cfg(not(nv_rs_edu_guest))]
                 if target_is_evo {
+                    let is_disp_channel_class =
+                        nv_rs_core::gpu::display::display_channels::DispChannelClass::from_rm_class(h_class)
+                            .is_ok();
                     let needs_evo_hw_ch =
                         nv_rs_core::gpu::evo_v0205::evo_channel_info(h_class, instance).is_some();
                     match crate::evo_display::alloc_channel(
@@ -1242,7 +1245,7 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8, allow_local_fallback: bool) -> 
                             }
                             return Some(evo_rc);
                         }
-                        None if needs_evo_hw_ch => {
+                        None if needs_evo_hw_ch || is_disp_channel_class => {
                             let _ = disp_mut().free_object_for(h_client, h_object_new);
                             if registered_evo_obj {
                                 let _ = crate::evo_display::unregister_disp_object(
