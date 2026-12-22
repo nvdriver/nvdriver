@@ -226,6 +226,29 @@ fn replay_with_unk260_clear<I: Io>(
     restore(io, saved_404154);
 
     replay_method_init(io, inputs.sw_method_init);
+    // Maxwell compute (0xb1c0) runs on the same GR engine and shares the graphics
+    // class's method program, but the firmware's sw_method_init only covers the
+    // class the golden creation ran for (0xb197). Without the aliased replay the
+    // FE hangs inside SET_OBJECT(0xb1c0) fetching the never-uploaded class root
+    // {0x0d00, class} (root cause of the cuCtxCreate stall, 2026-12-22).
+    let mut last_data = 0u32;
+    let mut first = true;
+    for chunk in inputs.sw_method_init.as_chunks::<8>().0 {
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if addr as u16 != 0xb197 {
+            continue;
+        }
+        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        if first || data != last_data {
+            io.write32(super::gr_golden::FE_METHOD_DATA, data);
+            last_data = data;
+            first = false;
+        }
+        io.write32(
+            super::gr_golden::FE_METHOD_ADDR,
+            (addr & 0xffff_0000) | 0xb1c0 | 0x8000_0000,
+        );
+    }
     io.write32(0x260, 1);
     post_init(io);
     (wait_gr_idle(io), 5)
