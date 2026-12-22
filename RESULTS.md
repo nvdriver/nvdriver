@@ -795,3 +795,12 @@ w0..w3`) never fired in any run: GPFIFO pages at map time were already
 Probe 16 prints dma vs phys vs contents on the preset path too. Host
 restored golden after the run (llama active, bindings golden, /health
 ok, /dev/vfio 755); CU SMOKE rc=124 unchanged.
+
+Probe 16 (9a1406a4, module 2026-12-22-1929): batch_preset print CONFIRMS dma!=phys:
+GPFIFO page dma=0xffc00000 (IOVA, preset path) vs phys=0x623ae4000. GPU PTEs carry
+the IOVA, which decodes to an e820 hole in the GPU fabric's view -> entry-0 fetch
+returns 0xff, FE wedges with no exception. IOMMU group 19 type is DMA-FQ
+(translated), but the IOVA lives in dm->dev's domain, not usable by the GPU.
+Probe 17 fix: nv_rs_rmapi_os_page_dma_batch now returns page_to_phys() in
+dmas_out (both callers feed GPU PTEs: uvm_node map_page_4k_kind and gsp_route
+map4k_range_sysmem); dm->encoded keeps the IOVA for dma_unmap pairing.

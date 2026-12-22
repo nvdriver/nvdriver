@@ -6434,13 +6434,16 @@ static noinline u32 nv_rs_rmapi_os_page_dma_batch_per_page_locked(
                 (*newly_mapped_count)++;
             }
         }
-        dmas_out[i] = dm->encoded[pg] - 1;
+        /* Probe17 fix: GPU PTEs must carry the page's physical address, not the
+         * dma_map_page IOVA (which lives in dm->dev's domain and decodes to an
+         * e820 hole for the GPU fabric). `encoded` keeps the IOVA for unmap. */
+        dmas_out[i] = (u64)page_to_phys(alloc->pages[pg]);
         if (i == 0) {
             static unsigned int probe16_count;
             if (probe16_count++ < 16) {
                 u64 *w = page_address(alloc->pages[pg]);
-                pr_info("nv_rs batch_preset: gpu=%u pg=%llu dma=0x%llx phys=0x%llx w0=0x%016llx w1=0x%016llx w2=0x%016llx w3=0x%016llx\n",
-                    gpu_id, (unsigned long long)pg,
+                pr_info("nv_rs batch_preset: gpu=%u pg=%llu dev=%s dma=0x%llx phys=0x%llx w0=0x%016llx w1=0x%016llx w2=0x%016llx w3=0x%016llx\n",
+                    gpu_id, (unsigned long long)pg, dev_name(dm->dev),
                     (unsigned long long)(dm->encoded[pg] - 1),
                     (unsigned long long)page_to_phys(alloc->pages[pg]),
                     (unsigned long long)w[0], (unsigned long long)w[1],
