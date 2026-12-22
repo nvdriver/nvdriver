@@ -448,10 +448,17 @@ pub fn build_push_words<F: FnMut(u32)>(
             0,
         ]);
     }
-    // Bring-up probe: countdown for BOTH classes (71x method 0x248, data
-    // descending from 0x34100) — does the graphics channel drain it?
-    for k in 0..71u32 {
-        put(&[method(subch, 0x248, 1), 0x0003_4100 - k]);
+    // Probe22b (2026-12-23): CWD_REF_COUNTER field decode — word = (VALUE<<8)|VEID
+    // (VALUE bits[19:8], init 832 = 0x340; VEID bits[5:0], init 63). Libcuda's 71
+    // writes = VEIDs 63..0 ONCE (VALUE 832) + VEIDs 63..57 REPEATED (VALUE 831);
+    // the FE wedge sits at the first repeat AND the first VALUE!=832. Variant A
+    // disambiguates: 64 fresh VEID writes (VALUE 832) + 6 REPEATS with the SAME
+    // VALUE 832. Hang => VEID-repeat hazard; pass => VALUE-change trigger.
+    for veid in (0..64u32).rev() {
+        put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
+    }
+    for veid in (58..64u32).rev() {
+        put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
     }
     put(&mark(1));
     put(&[
