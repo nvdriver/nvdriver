@@ -2449,21 +2449,41 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || old_pde3 == 0 || new_pde3 == 0 {
             return;
         }
-        if vidmem {
+        // Maxwell (pr1623): skip the PDE3 slot-0 copy (the v2-format entry would
+        // land in slot 0 of the v1 tree PD), encode the v1 PDB word (no VER2 bit;
+        // per-VAS 64K bit11 on GM20x), and skip the subcontext +0x2a0 writes.
+        let maxwell = self.arch_mode.is_maxwell();
+        if vidmem && !maxwell {
             let rm_pde3_0_lo = self.pramin_read32(old_pde3);
             let rm_pde3_0_hi = self.pramin_read32(old_pde3 + 4);
             self.pramin_write32(new_pde3, rm_pde3_0_lo);
             self.pramin_write32(new_pde3 + 4, rm_pde3_0_hi);
         }
-        let aperture_bits: u32 = if vidmem { 0x0 } else { 0x2 };
-        let pdb_lo = ((new_pde3 as u32) & !0xfff) | 0xc00 | aperture_bits;
+        let pdb_lo = if maxwell {
+            let mut lo = (new_pde3 as u32) & !0xfff;
+            if matches!(
+                self.arch_mode,
+                EngineArchMode::Maxwell(ChipId::Gm200 | ChipId::Gm204 | ChipId::Gm206)
+            ) {
+                lo |= 0x800;
+            }
+            if !vidmem {
+                lo |= 0x6;
+            }
+            lo
+        } else {
+            let aperture_bits: u32 = if vidmem { 0x0 } else { 0x2 };
+            ((new_pde3 as u32) & !0xfff) | 0xc00 | aperture_bits
+        };
         let pdb_hi = (new_pde3 >> 32) as u32;
         for &inst in channel_insts {
             if inst != 0 {
                 self.pramin_write32(inst + 0x200, pdb_lo);
                 self.pramin_write32(inst + 0x204, pdb_hi);
-                self.pramin_write32(inst + 0x2a0, pdb_lo);
-                self.pramin_write32(inst + 0x2a4, pdb_hi);
+                if !maxwell {
+                    self.pramin_write32(inst + 0x2a0, pdb_lo);
+                    self.pramin_write32(inst + 0x2a4, pdb_hi);
+                }
             }
         }
         self.flush_bus();
