@@ -6341,6 +6341,38 @@ fn kernel_initialize<const R: usize, const C: usize>(
     ioctl::get32(&block, 8)
 }
 
+/// A dying process keeps its managed ranges until the file is released; `munmap` drops them at once.
+#[test]
+fn managed_range_outlives_the_vma_of_a_dying_process() {
+    const BASE: u64 = 0x7f00_0000_0000;
+    fn validate(file: &mut KernelFile<16, 4>, mock: &mut Mock) -> u32 {
+        let mut block = [0u8; 0x18];
+        put64(&mut block, 0, BASE);
+        put64(&mut block, 8, 0x20_0000);
+        let command = ioctl::UVM_VALIDATE_VA_RANGE;
+        assert_eq!(
+            file.ioctl(&ENV, mock, command, &mut block, false, None),
+            Ok(0)
+        );
+        ioctl::get32(&block, 16)
+    }
+    let mut mock = Mock::default();
+    let mut file = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut file, &mut mock, 0), 0);
+    let vma = Vma {
+        start: BASE,
+        end: BASE + 0x20_0000,
+        offset: BASE,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(0));
+    file.vma_closed(&mut mock, BASE, true);
+    assert_eq!(validate(&mut file, &mut mock), 0);
+    file.vma_closed(&mut mock, BASE, false);
+    assert_eq!(validate(&mut file, &mut mock), ADDRESS);
+}
+
 /// `UVM_INITIALIZE` on the host model's file type; returns rmStatus.
 fn initialize(file: &mut TestFile, mock: &mut Mock, flags: u64) -> u32 {
     call(

@@ -5816,14 +5816,14 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
 /// # Safety
 /// `file` was initialized.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u64) {
+pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u64, exiting: bool) {
     unsafe {
         if !valid(file) {
             return;
         }
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let mut backend = KernelUvmBackend::default();
-        (&mut *file).vma_closed(&mut backend, start);
+        (&mut *file).vma_closed(&mut backend, start, exiting);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
     }
 }

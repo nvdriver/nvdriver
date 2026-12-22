@@ -4291,7 +4291,9 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         mmap_va_space(&mut self.va_space, environment, backend, vma)
     }
 
-    pub fn vma_closed(&mut self, backend: &mut impl Backend, start: u64) {
+    /// `exiting`: the process is dying. Its files are still open and its channels may still run, so
+    /// unmapping managed pages now would fault them (Xid 31); [`Self::release`] frees the ranges.
+    pub fn vma_closed(&mut self, backend: &mut impl Backend, start: u64, exiting: bool) {
         if self.kind != 1 {
             return;
         }
@@ -4306,7 +4308,7 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
             Some(Range {
                 kind: RangeKind::Managed { vma_base, .. },
                 ..
-            }) => {
+            }) if !exiting => {
                 let base = *vma_base;
                 let _ = backend.managed_unmap(base);
                 self.va_space.remove_vma_ranges(base);
