@@ -7310,9 +7310,9 @@ impl Engine for LiveEngine {
                         CTX_SIZE_WATCH.store(size, Ordering::Relaxed);
                         self.note(0x4d58_0018, self.pramin_read32(slot60));
                         self.note(0x4d58_0019, self.pramin_read32(slot60 + 4));
-                        // EXPERIMENT (Dec 22): retain already mapped main_va (journal PDE
-                        // unchanged by this map); skip to test whether this remap corrupts PTEs.
-                        let res: Option<()> = Some(());
+                        // Probe 9 (2026-12-22): restore the main_va mapping removed by
+                        // the retain experiment (74bcea61); probe8 shows both PTEs empty.
+                        let res = self.uvm_map_range(pdb_phys, pdb_phys, main_va, phys, size, true);
                         self.note(0x4d58_0017, u32::from(res.is_some()));
                         self.note(0x4d58_001b, self.pramin_read32(slot60));
                         self.note(0x4d58_001c, self.pramin_read32(slot60 + 4));
