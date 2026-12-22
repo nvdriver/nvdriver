@@ -4540,7 +4540,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     vram_bytes,
                 ),
                 userd_eligible,
-                signed.as_ref().is_some_and(|slot| slot.as_ref().is_running()),
+                signed.as_ref().and_then(|slot| slot.as_ref().running()),
                 gp104_fb,
                 defer_gp104_irq_arm,
             ) {
@@ -4961,10 +4961,6 @@ impl SignedState {
             Self::Running(signed_gr) => Some(signed_gr),
             Self::Firmware(_) => None,
         }
-    }
-
-    fn is_running(&self) -> bool {
-        matches!(self, Self::Running(_))
     }
 }
 
