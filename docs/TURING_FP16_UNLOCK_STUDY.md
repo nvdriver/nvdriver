@@ -92,6 +92,15 @@ a dedicated test card in a VFIO guest only, with fan 98-100 %, `-pm 1`, `-pl 220
 lower, or on any thermal/HW slowdown event, Xid, CUDA error or hang; 83-89 C is
 logged, and counts as normal only while it is below that abort temperature.
 
+Before step 1:
+
+- Establish that no earlier unlock is active: confirm that the host initramfs unlock is
+  disabled and, if one ever ran on this card, physically power-cycle the GPU. Note this with
+  the baseline data.
+- Record the settings the plan changes, to restore afterwards: persistence mode and power
+  limit (`nvidia-smi --query-gpu=persistence_mode,power.limit --format=csv`), and the fan
+  control mode and speed setting, read through the interface that will set them.
+
 1. Baseline under stock 580.178.04 (no unlock): raw PTX FP16->FP32 tensor MMA
    throughput and cuBLAS `4096^3` FP16->FP32 (CUDA 13 / `sm_75`), plus temperature,
    power, clocks, Xid and dmesg; record `nvidia-smi -q -d CLOCK,POWER,TEMPERATURE`.
@@ -110,7 +119,7 @@ logged, and counts as normal only while it is below that abort temperature.
 Live status: no FP16 unlock measurement has been run in this tree. The optional baseline
 (steps 1-2, no unlock, no raw register I/O) is a pending VFIO guest check. It is not
 read-only: it sets the fan speed, persistence mode (`-pm 1`) and the power limit
-(`-pl 220`), so those changes need approval too and should be restored afterwards. It
+(`-pl 220`), so those changes need approval too, and the recorded values must be restored afterwards. It
 does not change this study or add code.
 
 ## Acceptance
