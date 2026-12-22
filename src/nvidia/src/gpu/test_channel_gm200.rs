@@ -481,8 +481,29 @@ fn alloc_zeroed<V: Vram>(v: &mut V, bytes: u64) -> Option<u64> {
 
 /// Builds the channel on `chid`, runs it and tears it down. `golden` is the
 /// golden run's memory; its context is copied, the global buffers are shared.
+/// One-shot replay of an (addr, data) FE method-init list via the METHOD
+/// trigger (out of line to keep `run_class`'s stack frame bounded).
+#[inline(never)]
+fn replay_alias_list<E: Io>(e: &mut E, list: &[u8]) {
+    if list.is_empty() {
+        return;
+    }
+    let mut last_data = 0u32;
+    let mut first = true;
+    for chunk in list.as_chunks::<8>().0 {
+        let addr = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let data = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        if first || data != last_data {
+            Io::write32(e, super::gr_golden::FE_METHOD_DATA, data);
+            last_data = data;
+            first = false;
+        }
+        Io::write32(e, super::gr_golden::FE_METHOD_ADDR, addr | 0x8000_0000);
+    }
+}
+
 pub fn run<E: Io + Vram + Bar1 + Report>(e: &mut E, chid: u32, golden: &Backings) -> Outcome {
-    run_class(e, chid, golden, MAXWELL_B)
+    run_class(e, chid, golden, MAXWELL_B, &[])
 }
 
 /// [`run`] binding an arbitrary class (bring-up probe: compute 0xb1c0).
@@ -491,6 +512,7 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
     chid: u32,
     golden: &Backings,
     class: u32,
+    alias_list: &[u8],
 ) -> Outcome {
     let mut out = Outcome {
         status: NvStatus::OK,
@@ -747,6 +769,10 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
     }
     if submitted {
         out.step = 2;
+        // Bring-up probe: replay the aliased compute method-init list with this
+        // channel's ctx current (after load, before the doorbell) — if the FE
+        // method store is per-context, the compute entries land in this ctx.
+        replay_alias_list(e, alias_list);
         let gp_put = u64::from(chid) * USERD_BYTES + u64::from(lfifo::USERD_GP_PUT_OFFSET);
         let _ = e.bar1_write32(gp_put, 1);
         e.flush();

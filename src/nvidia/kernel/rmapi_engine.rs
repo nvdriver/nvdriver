@@ -4781,7 +4781,20 @@ impl LiveEngine {
         // Report offset 0x800 keeps the compute run's ERR/FAIL/MARK block separate
         // from the graphics run's (both write NOTE+0x14+idx).
         TEST_REPORT_OFFSET.store(0x800, Ordering::Relaxed);
-        let compute = nv_rs_core::gpu::test_channel_gm200::run_class(self, chid, golden, 0xb1c0);
+        let alias_len = ALIAS_LEN.load(Ordering::Relaxed) as usize;
+        let alias_slice = if alias_len > 0 && alias_len <= 0x2b00 {
+            // SAFETY: stashed at golden creation, single writer, read here.
+            unsafe {
+                core::slice::from_raw_parts(
+                    core::ptr::addr_of!(ALIAS_LIST).cast::<u8>(),
+                    alias_len,
+                )
+            }
+        } else {
+            &[][..]
+        };
+        let compute =
+            nv_rs_core::gpu::test_channel_gm200::run_class(self, chid, golden, 0xb1c0, alias_slice);
         self.flush_bus();
         TEST_REPORT_OFFSET.store(0, Ordering::Relaxed);
         let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden);
