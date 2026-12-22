@@ -846,7 +846,6 @@ fn capture_rom_prom_or_acpi_with_alloc(
     }
     let bar0_readable = first != 0 && first != u32::MAX && (first >> 20) != 0xbad;
     let mut acpi_oom = false;
-    let mut acpi_structural: Option<(HeapBuf, usize)> = None;
     if let Some(mut buf) = alloc_buf(nv_rs_core::gpu::rom_acpi::CAPACITY) {
         let dst = buf.as_mut_slice();
         let mut off = 0usize;
@@ -873,7 +872,8 @@ fn capture_rom_prom_or_acpi_with_alloc(
                                 true,
                             ));
                         }
-                        acpi_structural = Some((buf, extent));
+                        // Drop the payload-free 512 KiB ACPI buffer before attempting
+                        // the 256 KiB BAR0 fallback allocation.
                         break;
                     }
                 }
@@ -884,24 +884,6 @@ fn capture_rom_prom_or_acpi_with_alloc(
         }
     } else {
         acpi_oom = true;
-    }
-    if let Some((acpi_buf, extent)) = acpi_structural {
-        match read_prom_image(first, &mut read_prom32, &mut alloc_buf) {
-            Ok(bar0) if rom_has_devinit_payload(bar0.as_slice(), false) => {
-                return Ok((bar0, false));
-            }
-            Ok(_) | Err(-12) => {
-                return Ok((
-                    CapturedRom {
-                        buf: acpi_buf,
-                        len: extent,
-                        from_acpi: true,
-                    },
-                    true,
-                ));
-            }
-            Err(rc) => return Err(rc),
-        }
     }
     let bar0 = read_prom_image(first, &mut read_prom32, &mut alloc_buf)?;
     if bar0_readable || rom_has_devinit_payload(bar0.as_slice(), false) {
@@ -1086,6 +1068,7 @@ mod rom_capture_tests {
         rom[npde + 8..npde + 10].copy_from_slice(&8u16.to_le_bytes());
         rom[npde + 10] = 0x00;
         write_pci_rom_header(&mut rom, 8192, 5, 0xe0, true);
+        write_minimal_devinit_payload(&mut rom, 0x100, 0x1100, 0x2100);
         rom
     }
 
@@ -1367,6 +1350,8 @@ mod rom_capture_tests {
         tbl_phys: usize,
     ) {
         // BIT header + Falcon Data token pointing to `tbl_logical`.
+        rom[bit_off..bit_off + 0x40].fill(0);
+        rom[tbl_phys..tbl_phys + 0x380].fill(0);
         let ptr_off = bit_off + 0x20;
         rom[bit_off..bit_off + 6].copy_from_slice(b"\xff\xb8BIT\x00");
         rom[bit_off + 8] = 12; // hdr_sz
@@ -1524,6 +1509,48 @@ mod rom_capture_tests {
         let parsed_acpi = vbios_devinit::parse_devinit_from_acpi_rom(captured_acpi.as_slice())
             .expect("selected ACPI image must parse Devinit cleanly");
         assert_eq!(parsed_acpi.ucode_rom_offset, 0x0a30);
+
+        // When ACPI has no Devinit payload and BAR0 is unmapped (all zeros), capture must
+        // reject with `-5` rather than returning the unusable ACPI image.
+        let no_devinit_err = capture_rom_prom_or_acpi(
+            |_| Ok(0),
+            |off, dst| {
+                let start = off as usize;
+                let end = start + dst.len();
+                if end > acpi_no_bit.len() {
+                    return Err(AcpiRomReadError::Status(0xffff));
+                }
+                dst.copy_from_slice(&acpi_no_bit[start..end]);
+                Ok(())
+            },
+        );
+        assert_eq!(no_devinit_err.err(), Some(-5));
+
+        // If the 256 KiB BAR0 fallback allocation fails after rejecting a payload-free ACPI
+        // image, preserve `-12` (`-ENOMEM`) instead of returning the unusable ACPI bytes.
+        let bar0_oom = super::capture_rom_prom_or_acpi_with_alloc(
+            |reg| {
+                let off = (reg - rom::PROM_BASE) as usize;
+                Ok(u32::from_le_bytes(bar0[off..off + 4].try_into().unwrap()))
+            },
+            |off, dst| {
+                let start = off as usize;
+                let end = start + dst.len();
+                if end > acpi_no_bit.len() {
+                    return Err(AcpiRomReadError::Status(0xffff));
+                }
+                dst.copy_from_slice(&acpi_no_bit[start..end]);
+                Ok(())
+            },
+            |bytes| {
+                if bytes == GV100_DEVINIT_PROM_BYTES {
+                    None
+                } else {
+                    super::HeapBuf::alloc(bytes)
+                }
+            },
+        );
+        assert_eq!(bar0_oom.err(), Some(-12));
     }
 
     #[test]
