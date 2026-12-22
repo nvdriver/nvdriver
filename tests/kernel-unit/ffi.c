@@ -148,23 +148,38 @@ int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
-static int test_rom_acpi_rc = 0;
-static u32 test_rom_acpi_status = 0x56; /* NV_ERR_NOT_SUPPORTED */
-static uint8_t test_rom_acpi_fill = 0;
-static u32 test_rom_acpi_calls = 0;
-static u32 test_rom_acpi_last_offset = 0;
-static u32 test_rom_acpi_last_bytes = 0;
-static void *test_rom_acpi_last_pci = NULL;
+static _Thread_local struct {
+    int rc;
+    u32 status;
+    uint8_t fill;
+    const uint8_t *image;
+    size_t image_len;
+    u32 calls;
+    u32 last_offset;
+    u32 last_bytes;
+    void *last_pci;
+} test_rom_acpi = {
+    .status = 0x56, /* NV_ERR_NOT_SUPPORTED */
+};
 
 void nv_rs_test_rom_acpi_set(int rc, u32 status, uint8_t fill)
 {
-    test_rom_acpi_rc = rc;
-    test_rom_acpi_status = status;
-    test_rom_acpi_fill = fill;
-    test_rom_acpi_calls = 0;
-    test_rom_acpi_last_offset = 0;
-    test_rom_acpi_last_bytes = 0;
-    test_rom_acpi_last_pci = NULL;
+    test_rom_acpi.rc = rc;
+    test_rom_acpi.status = status;
+    test_rom_acpi.fill = fill;
+    test_rom_acpi.image = NULL;
+    test_rom_acpi.image_len = 0;
+    test_rom_acpi.calls = 0;
+    test_rom_acpi.last_offset = 0;
+    test_rom_acpi.last_bytes = 0;
+    test_rom_acpi.last_pci = NULL;
+}
+
+void nv_rs_test_rom_acpi_set_image(const uint8_t *image, size_t image_len)
+{
+    nv_rs_test_rom_acpi_set(0, 0, 0);
+    test_rom_acpi.image = image;
+    test_rom_acpi.image_len = image_len;
 }
 
 void nv_rs_test_rom_acpi_reset(void)
@@ -175,30 +190,40 @@ void nv_rs_test_rom_acpi_reset(void)
 void nv_rs_test_rom_acpi_stats(u32 *calls, u32 *last_offset, u32 *last_bytes, void **last_pci)
 {
     if (calls)
-        *calls = test_rom_acpi_calls;
+        *calls = test_rom_acpi.calls;
     if (last_offset)
-        *last_offset = test_rom_acpi_last_offset;
+        *last_offset = test_rom_acpi.last_offset;
     if (last_bytes)
-        *last_bytes = test_rom_acpi_last_bytes;
+        *last_bytes = test_rom_acpi.last_bytes;
     if (last_pci)
-        *last_pci = test_rom_acpi_last_pci;
+        *last_pci = test_rom_acpi.last_pci;
 }
 
 int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *destination, u32 *nv_status)
 {
-    test_rom_acpi_calls++;
-    test_rom_acpi_last_pci = pci;
-    test_rom_acpi_last_offset = offset;
-    test_rom_acpi_last_bytes = bytes;
+    test_rom_acpi.calls++;
+    test_rom_acpi.last_pci = pci;
+    test_rom_acpi.last_offset = offset;
+    test_rom_acpi.last_bytes = bytes;
     if (!nv_status)
         return -EINVAL;
-    *nv_status = test_rom_acpi_status;
-    if (test_rom_acpi_rc != 0)
-        return test_rom_acpi_rc;
-    if (test_rom_acpi_status == 0 && destination) {
+    *nv_status = test_rom_acpi.status;
+    if (test_rom_acpi.rc != 0)
+        return test_rom_acpi.rc;
+    if (test_rom_acpi.status == 0 && destination) {
         unsigned char *out = (unsigned char *)destination;
-        for (u32 i = 0; i < bytes; i++)
-            out[i] = (unsigned char)(test_rom_acpi_fill + (i & 0xff));
+        if (test_rom_acpi.image) {
+            if ((size_t)offset > test_rom_acpi.image_len ||
+                (size_t)bytes > test_rom_acpi.image_len - (size_t)offset) {
+                *nv_status = 0xffff; /* NV_ERR_GENERIC */
+                return 0;
+            }
+            for (u32 i = 0; i < bytes; i++)
+                out[i] = test_rom_acpi.image[(size_t)offset + i];
+        } else {
+            for (u32 i = 0; i < bytes; i++)
+                out[i] = (unsigned char)(test_rom_acpi.fill + (i & 0xff));
+        }
     }
     return 0;
 }

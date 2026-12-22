@@ -305,88 +305,86 @@ pub fn walk_expansion_rom(data: &[u8], honor_npde: bool) -> ExpansionRomWalk {
             break;
         };
         let pcir_last = last_byte >> 7;
-        if !honor_npde {
-            if idx == 0 {
-                walk.img0_len = original_bytes as usize;
-            } else if ctype == 3 {
-                walk.uefi_skip = walk.uefi_skip.saturating_add(original_bytes as usize);
-            }
-            if original_bytes == 0 || pcir_last != 0 {
-                break;
-            }
-            let Some(next_off) = offset.checked_add(original_bytes) else {
+        let (stride_bytes, last, next_off) = if !honor_npde {
+            (
+                original_bytes,
+                pcir_last,
+                offset.checked_add(original_bytes),
+            )
+        } else {
+            let Some(original_end) = offset.checked_add(original_bytes) else {
                 break;
             };
-            offset = next_off;
-            idx += 1;
-            continue;
-        }
-        let Some(original_end) = offset.checked_add(original_bytes) else {
-            break;
-        };
-        if (original_end as usize) > data.len() {
-            break;
-        }
-        if original_bytes != 0 && pcir_end > original_end {
-            break;
-        }
-        let Some(npde_ext) = pcir_end.checked_add(0x0f).map(|n| n & !0x0f) else {
-            break;
-        };
-        let (next_blocks, last) = if original_bytes != 0 {
-            if npde_ext.checked_add(4).is_some_and(|e| e <= original_end) {
-                let Ok((nb, nl, _)) =
-                    npde(&data[..original_end as usize], header, blocks, pcir_last)
-                else {
+            if (original_end as usize) > data.len() {
+                break;
+            }
+            if original_bytes != 0 && pcir_end > original_end {
+                break;
+            }
+            let Some(npde_ext) = pcir_end.checked_add(0x0f).map(|n| n & !0x0f) else {
+                break;
+            };
+            let (next_blocks, last) = if original_bytes != 0 {
+                if npde_ext.checked_add(4).is_some_and(|e| e <= original_end) {
+                    let Ok((nb, nl, _)) =
+                        npde(&data[..original_end as usize], header, blocks, pcir_last)
+                    else {
+                        break;
+                    };
+                    (nb, nl)
+                } else {
+                    (blocks, pcir_last)
+                }
+            } else if npde_ext
+                .checked_add(4)
+                .is_some_and(|e| (e as usize) <= data.len())
+            {
+                let Ok((nb, nl, _)) = npde(data, header, blocks, pcir_last) else {
                     break;
                 };
                 (nb, nl)
             } else {
-                (blocks, pcir_last)
-            }
-        } else if npde_ext
-            .checked_add(4)
-            .is_some_and(|e| (e as usize) <= data.len())
-        {
-            let Ok((nb, nl, _)) = npde(data, header, blocks, pcir_last) else {
                 break;
             };
-            (nb, nl)
-        } else {
-            break;
+            let Some(next_bytes) = next_blocks.checked_mul(0x200) else {
+                break;
+            };
+            let Some(next_end) = offset.checked_add(next_bytes) else {
+                break;
+            };
+            if next_bytes == 0 || (next_end as usize) > data.len() {
+                break;
+            }
+            if original_bytes == 0
+                && (pcir_end > next_end
+                    || !npde_ext.checked_add(4).is_some_and(|e| e <= next_end)
+                    || npde(&data[..next_end as usize], header, blocks, pcir_last).is_err())
+            {
+                break;
+            }
+            if header_end > original_end && header_end > next_end {
+                break;
+            }
+            max_end = max_end.max(original_end as usize).max(next_end as usize);
+            (next_bytes, last, Some(next_end))
         };
-        let Some(next_bytes) = next_blocks.checked_mul(0x200) else {
-            break;
-        };
-        let Some(next_end) = offset.checked_add(next_bytes) else {
-            break;
-        };
-        if next_bytes == 0 || (next_end as usize) > data.len() {
-            break;
-        }
-        if original_bytes == 0
-            && (pcir_end > next_end
-                || !npde_ext.checked_add(4).is_some_and(|e| e <= next_end)
-                || npde(&data[..next_end as usize], header, blocks, pcir_last).is_err())
-        {
-            break;
-        }
-        if header_end > original_end && header_end > next_end {
-            break;
-        }
         if idx == 0 {
-            walk.img0_len = next_bytes as usize;
+            walk.img0_len = stride_bytes as usize;
         } else if ctype == 3 {
-            walk.uefi_skip = walk.uefi_skip.saturating_add(next_bytes as usize);
+            walk.uefi_skip = walk.uefi_skip.saturating_add(stride_bytes as usize);
         }
-        max_end = max_end.max(original_end as usize).max(next_end as usize);
-        if last != 0 {
-            walk.declared_extent = Some(max_end);
+        if stride_bytes == 0 || last != 0 {
+            if honor_npde && last != 0 {
+                walk.declared_extent = Some(max_end);
+            }
             break;
         }
-        // `next_bytes > 0` guarantees `next_end > offset`, bounding iterations
+        let Some(next_off) = next_off else {
+            break;
+        };
+        // `stride_bytes > 0` guarantees `next_off > offset`, bounding iterations
         // by `data.len() / 512`.
-        offset = next_end;
+        offset = next_off;
         idx += 1;
     }
     walk

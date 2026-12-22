@@ -306,12 +306,14 @@ unsafe impl OwnedCandidate for Candidate {
 const _: () = assert!(core::mem::size_of::<Failure>() <= 256);
 
 #[cfg(all(test, feature = "host"))]
-mod acpi_chunk_tests {
+pub(crate) mod acpi_chunk_tests {
     use super::{read_acpi_rom_chunk, AcpiRomReadError};
     use core::ffi::c_void;
+    use core::marker::PhantomData;
 
     unsafe extern "C" {
         fn nv_rs_test_rom_acpi_set(rc: i32, status: u32, fill: u8);
+        fn nv_rs_test_rom_acpi_set_image(image: *const u8, image_len: usize);
         fn nv_rs_test_rom_acpi_reset();
         fn nv_rs_test_rom_acpi_stats(
             calls: *mut u32,
@@ -321,12 +323,29 @@ mod acpi_chunk_tests {
         );
     }
 
-    struct ResetGuard;
+    pub(crate) struct ResetGuard;
 
     impl Drop for ResetGuard {
         fn drop(&mut self) {
-            // SAFETY: restores host test fixture global mock state in `tests/kernel-unit/ffi.c`.
+            // SAFETY: restores this thread's `_Thread_local` mock state in `tests/kernel-unit/ffi.c`.
             unsafe { nv_rs_test_rom_acpi_reset() };
+        }
+    }
+
+    pub(crate) struct AcpiImageGuard<'a> {
+        _reset: ResetGuard,
+        _image: PhantomData<&'a [u8]>,
+    }
+
+    impl<'a> AcpiImageGuard<'a> {
+        pub(crate) fn install(image: &'a [u8]) -> Self {
+            // SAFETY: `image` remains live and immutable for `'a`, and `_reset` clears the
+            // `_Thread_local` pointer in `tests/kernel-unit/ffi.c` before `Self` drops.
+            unsafe { nv_rs_test_rom_acpi_set_image(image.as_ptr(), image.len()) };
+            Self {
+                _reset: ResetGuard,
+                _image: PhantomData,
+            }
         }
     }
 
@@ -346,7 +365,7 @@ mod acpi_chunk_tests {
     fn read_acpi_rom_chunk_succeeds_and_forwards_parameters() {
         let _guard = ResetGuard;
         let fake_pci = 0x1234usize as *mut c_void;
-        // SAFETY: configures single-threaded host C fixture before calling wrapper.
+        // SAFETY: configures this thread's `_Thread_local` host C fixture before calling wrapper.
         unsafe { nv_rs_test_rom_acpi_set(0, 0, 0x40) };
 
         let mut small = [0u8; 16];

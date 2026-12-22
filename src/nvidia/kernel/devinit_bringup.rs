@@ -803,6 +803,15 @@ fn read_prom_image(
     })
 }
 
+#[inline(never)]
+fn rom_has_devinit_payload(bytes: &[u8], from_acpi: bool) -> bool {
+    if from_acpi {
+        vbios_devinit::parse_devinit_from_acpi_rom(bytes).is_ok()
+    } else {
+        vbios_devinit::parse_devinit_from_rom(bytes).is_ok()
+    }
+}
+
 /// Captures the VBIOS image from BAR0 PROM (`0x300000`) when its first word carries a
 /// PCI/NVIDIA expansion ROM signature (`0xaa55`, `0x4e56`, `0xbb77`), or falls back to
 /// ACPI `_ROM` (`rom_acpi::CAPACITY`, 512 KiB) for Optimus mobile GPUs whose VBIOS is
@@ -817,9 +826,10 @@ fn read_prom_image(
 /// before accepting the capture (never treating `0xffff` alone as proof of EOF).
 ///
 /// PCI transport errors (e.g. `-ENODEV` on removal) propagate immediately. If ACPI `_ROM`
-/// is unavailable, incomplete, or (when BAR0 word 0 is readable non-zero data) passes
-/// structural validation without containing a parseable Devinit image, falls back to BAR0
-/// PROM so headerless / `NVGI`-prefixed raw PROM images remain usable by
+/// is unavailable, incomplete, or passes structural validation without containing a
+/// parseable Devinit image, falls back to BAR0 PROM whenever BAR0 word 0 is readable
+/// non-zero data or the captured raw BAR0 PROM contains a parseable Devinit payload, so
+/// both `NVGI`-prefixed and zero-prefixed raw PROM images remain usable by
 /// `parse_devinit_from_rom`.
 /// Returns `(rom, from_acpi)`.
 fn capture_rom_prom_or_acpi_with_alloc(
@@ -836,6 +846,7 @@ fn capture_rom_prom_or_acpi_with_alloc(
     }
     let bar0_readable = first != 0 && first != u32::MAX && (first >> 20) != 0xbad;
     let mut acpi_oom = false;
+    let mut acpi_structural: Option<(HeapBuf, usize)> = None;
     if let Some(mut buf) = alloc_buf(nv_rs_core::gpu::rom_acpi::CAPACITY) {
         let dst = buf.as_mut_slice();
         let mut off = 0usize;
@@ -852,9 +863,7 @@ fn capture_rom_prom_or_acpi_with_alloc(
                         break;
                     }
                     if let Some(extent) = rom_validate::declared_extent(&dst[..off]) {
-                        if !bar0_readable
-                            || vbios_devinit::parse_devinit_from_acpi_rom(&dst[..extent]).is_ok()
-                        {
+                        if rom_has_devinit_payload(&dst[..extent], true) {
                             return Ok((
                                 CapturedRom {
                                     buf,
@@ -864,6 +873,7 @@ fn capture_rom_prom_or_acpi_with_alloc(
                                 true,
                             ));
                         }
+                        acpi_structural = Some((buf, extent));
                         break;
                     }
                 }
@@ -875,11 +885,27 @@ fn capture_rom_prom_or_acpi_with_alloc(
     } else {
         acpi_oom = true;
     }
-    if bar0_readable {
-        return Ok((
-            read_prom_image(first, &mut read_prom32, &mut alloc_buf)?,
-            false,
-        ));
+    if let Some((acpi_buf, extent)) = acpi_structural {
+        match read_prom_image(first, &mut read_prom32, &mut alloc_buf) {
+            Ok(bar0) if rom_has_devinit_payload(bar0.as_slice(), false) => {
+                return Ok((bar0, false));
+            }
+            Ok(_) | Err(-12) => {
+                return Ok((
+                    CapturedRom {
+                        buf: acpi_buf,
+                        len: extent,
+                        from_acpi: true,
+                    },
+                    true,
+                ));
+            }
+            Err(rc) => return Err(rc),
+        }
+    }
+    let bar0 = read_prom_image(first, &mut read_prom32, &mut alloc_buf)?;
+    if bar0_readable || rom_has_devinit_payload(bar0.as_slice(), false) {
+        return Ok((bar0, false));
     }
     Err(if acpi_oom { -12 } else { -5 })
 }
@@ -1026,7 +1052,13 @@ mod rom_capture_tests {
         );
     }
 
-    fn write_pci_rom_header(rom: &mut [u8], off: usize, blocks: u16, code_type: u8, last: bool) {
+    pub(super) fn write_pci_rom_header(
+        rom: &mut [u8],
+        off: usize,
+        blocks: u16,
+        code_type: u8,
+        last: bool,
+    ) {
         rom[off..off + 2].copy_from_slice(&0xaa55u16.to_le_bytes());
         rom[off + 0x18..off + 0x1a].copy_from_slice(&0x0040u16.to_le_bytes());
         let pcir = off + 0x40;
@@ -1328,7 +1360,7 @@ mod rom_capture_tests {
         }
     }
 
-    fn write_minimal_devinit_payload(
+    pub(super) fn write_minimal_devinit_payload(
         rom: &mut [u8],
         bit_off: usize,
         tbl_logical: u32,
@@ -1492,6 +1524,39 @@ mod rom_capture_tests {
         let parsed_acpi = vbios_devinit::parse_devinit_from_acpi_rom(captured_acpi.as_slice())
             .expect("selected ACPI image must parse Devinit cleanly");
         assert_eq!(parsed_acpi.ucode_rom_offset, 0x0a30);
+    }
+
+    #[test]
+    fn zero_prefixed_bar0_prom_with_devinit_payload_falls_back_when_acpi_unavailable() {
+        use super::{capture_rom_prom_or_acpi, rom, vbios_devinit, GV100_DEVINIT_PROM_BYTES};
+        use crate::rom_acquire::AcpiRomReadError;
+
+        // Raw PROM whose first dword is zero, erased (`u32::MAX`), or matches `0xbad*`
+        // must still reach `parse_devinit_from_rom` when it carries a valid BIT/Devinit
+        // payload and ACPI `_ROM` is unavailable (`0x56`).
+        for first_word in [0u32, u32::MAX, 0xbadf_1000] {
+            let mut bar0 = std::vec![0u8; GV100_DEVINIT_PROM_BYTES];
+            bar0[0..4].copy_from_slice(&first_word.to_le_bytes());
+            write_minimal_devinit_payload(&mut bar0, 0x100, 0x0500, 0x0500);
+
+            let (captured, from_acpi) = capture_rom_prom_or_acpi(
+                |reg| {
+                    let off = (reg - rom::PROM_BASE) as usize;
+                    Ok(u32::from_le_bytes(bar0[off..off + 4].try_into().unwrap()))
+                },
+                |_, _| Err(AcpiRomReadError::Status(0x56)),
+            )
+            .expect("parseable raw BAR0 PROM must remain usable regardless of first dword");
+            assert!(!from_acpi);
+            assert!(!captured.from_acpi());
+            assert_eq!(
+                u32::from_le_bytes(captured.as_slice()[0..4].try_into().unwrap()),
+                first_word
+            );
+            let parsed = vbios_devinit::parse_devinit_from_rom(captured.as_slice())
+                .expect("zero-prefixed BAR0 fallback image must parse Devinit cleanly");
+            assert_eq!(parsed.ucode_rom_offset, 0x0630);
+        }
     }
 }
 
