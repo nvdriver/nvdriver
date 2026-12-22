@@ -1634,7 +1634,7 @@ fn video_request<A: RmAlloc>(
             let mut tail_idx: Option<usize> = None;
             let mut next_slot_hint = 0usize;
             let mut alloc_err: Option<NvStatus> = None;
-            free_blocks_sorted(first, last, sorted, reverse, |low, high| -> Option<()> {
+            let mut take_free = |low: u64, high: u64| -> Option<()> {
                 let (start_min, span) = aligned_free_span(low, high, frame_page)?;
                 let take = span.min(remaining);
                 let seg_base = if reverse {
@@ -1679,7 +1679,19 @@ fn video_request<A: RmAlloc>(
                 logical_off += take;
                 remaining -= take;
                 (remaining == 0).then_some(())
-            });
+            };
+            // A large request takes the free space above the static BAR1 window before any
+            // inside it. The split is rounded up to the page, so the two walks together hold
+            // the same whole pages as one walk of the range.
+            let split = if split_window && bytes > BAR1_MAPPABLE_SMALL_MAX {
+                upper_first.next_multiple_of(frame_page)
+            } else {
+                first
+            };
+            let done = free_blocks_sorted(split, last, sorted, reverse, &mut take_free);
+            if done.is_none() && split > first {
+                free_blocks_sorted(first, split - 1, sorted, reverse, &mut take_free);
+            }
             if let Some(err) = alloc_err {
                 free_scatter_chain(scatters_ref, head_id);
                 return Err(err);
@@ -8223,14 +8235,114 @@ mod tests {
             .unwrap();
         assert_eq!(g.offset, 0x1400_0000);
 
-        // Clearing the limit restores plain first-fit placement for subsequent requests: the
-        // low window is full, so the next fit is the hole after the large allocation.
-        table.set_bar1_mappable_end(5, 0);
-        let mut block = request(0x20_0000);
-        let g = table
+        // Clearing the limit restores plain first-fit placement: on an empty heap a large
+        // request takes the bottom again (with the window still set it would go above it).
+        let mut cleared: Table = Table::new();
+        cleared.set_bar1_mappable_end(5, 0x1000_0000);
+        cleared.set_bar1_mappable_end(5, 0);
+        let mut block = request(0x400_0000);
+        let g = cleared
             .video_alloc_for_arch(5, &mut block, &region, true)
             .unwrap();
-        assert_eq!(g.offset, 0x1400_0000);
+        assert_eq!((g.offset, g.size), (0x900_0000, 0x400_0000));
+    }
+
+    #[test]
+    fn bar1_mappable_window_scatter_takes_free_space_above_the_window_first() {
+        let region = VideoRegion {
+            base: 0x8f4_0000,
+            last: 0x5ec3_ffff,
+        };
+        // A heap whose only free space is `holes` (ascending `[base, end)`).
+        let heap = |window_end: u64, holes: &[(u64, u64)]| {
+            let mut table: Table = Table::new();
+            table.set_bar1_mappable_end(5, window_end);
+            let mut cursor = region.base;
+            let end = region.last + 1;
+            for (handle, &(base, limit)) in (0x100u32..).zip(holes.iter().chain(&[(end, end)])) {
+                table
+                    .insert(Object {
+                        client: 0xc1d0_0001,
+                        handle,
+                        gpu: 5,
+                        size: base - cursor,
+                        backing: Backing::Video {
+                            offset: cursor,
+                            bytes: base - cursor,
+                            page: PAGE_4K,
+                            pte_kind: 0,
+                            scatter_id: 0,
+                        },
+                        p2p: 0,
+                        device_read_only: false,
+                        duped: false,
+                    })
+                    .unwrap();
+                cursor = limit;
+            }
+            table
+        };
+        let alloc = |table: &mut Table, size: u64| {
+            let mut block = make_video_block(size, 3, 0, 0);
+            table
+                .video_alloc_for_arch(5, &mut block, &region, true)
+                .unwrap()
+        };
+        let phys = |table: &Table, granted: &Video, off: u64| {
+            let object = Object {
+                client: 0xc1d0_0001,
+                handle: 1,
+                gpu: 5,
+                size: granted.size,
+                backing: Backing::Video {
+                    offset: granted.offset,
+                    bytes: granted.size,
+                    page: granted.page,
+                    pte_kind: 0,
+                    scatter_id: granted.scatter_id,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            table.video_phys_at(&object, off)
+        };
+
+        // 32 MiB free inside the window and two 32 MiB holes above it: 64 MiB fits no single
+        // hole and takes both upper ones, leaving the window free.
+        let holes = [
+            (0x0900_0000, 0x0b00_0000),
+            (0x1000_0000, 0x1200_0000),
+            (0x1400_0000, 0x1600_0000),
+        ];
+        let mut table = heap(0x1000_0000, &holes);
+        let g = alloc(&mut table, 0x400_0000);
+        assert_eq!(phys(&table, &g, 0), Some((0x1000_0000, 0x200_0000)));
+        assert_eq!(
+            phys(&table, &g, 0x200_0000),
+            Some((0x1400_0000, 0x200_0000))
+        );
+
+        // What the upper holes cannot hold still comes from inside the window.
+        let mut table = heap(0x1000_0000, &holes);
+        let g = alloc(&mut table, 0x600_0000);
+        assert_eq!(phys(&table, &g, 0), Some((0x1000_0000, 0x200_0000)));
+        assert_eq!(
+            phys(&table, &g, 0x200_0000),
+            Some((0x1400_0000, 0x200_0000))
+        );
+        assert_eq!(
+            phys(&table, &g, 0x400_0000),
+            Some((0x0900_0000, 0x200_0000))
+        );
+
+        // A window end inside a 2 MiB page must not lose the free page that holds it: the
+        // request needs every free page.
+        let holes = [(0x0f00_0000, 0x1100_0000), (0x1400_0000, 0x1600_0000)];
+        let mut table = heap(0x1000_1000, &holes);
+        let g = alloc(&mut table, 0x400_0000);
+        assert_eq!(g.size, 0x400_0000);
+        assert_eq!(table.scatter_segment_count(), 3);
     }
 
     #[test]
