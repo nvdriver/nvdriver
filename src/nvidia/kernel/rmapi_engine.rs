@@ -5483,8 +5483,9 @@ impl LiveEngine {
                     // Bring-up probe: PB0 bisect patch (countdown -> sema tail), once.
                     crate::uvm_node::debug_patch_pb0(self.gpu_id);
                     // Bring-up probe: one-shot live replay of the aliased compute
-                    // method-init list while the compute ctx is current.
-                    crate::rmapi_engine::debug_alias_compute_replay(self.gpu_id);
+                    // method-init list while the libcuda compute ctx is stalled
+                    // (armed from poll 10, past the bring-up test channels).
+                    crate::rmapi_engine::debug_alias_compute_replay(self.gpu_id, poll >= 10);
                     // Bring-up experiment: FE_CTXSW_HALT bit11 (0x800) reads set in
                     // every poll while GET==1 — clear it so FE can proceed (golden
                     // writes 0 during replay). Note 0b6e counts clears.
@@ -5865,10 +5866,10 @@ static ALIAS_LEN: AtomicU32 = AtomicU32::new(0);
 /// One-shot live replay of the aliased compute method-init list via the FE
 /// METHOD trigger, called from the poll block while the compute channel is
 /// stalled. Note 0x4d58_0bd1 = entry count replayed.
-pub(crate) fn debug_alias_compute_replay(gpu_id: u32) {
+pub(crate) fn debug_alias_compute_replay(gpu_id: u32, armed: bool) {
     use core::sync::atomic::{AtomicBool, Ordering};
     static DONE: AtomicBool = AtomicBool::new(false);
-    if DONE.swap(true, Ordering::Relaxed) {
+    if !armed || DONE.swap(true, Ordering::Relaxed) {
         return;
     }
     let len = ALIAS_LEN.load(Ordering::Relaxed) as usize;
@@ -5891,7 +5892,13 @@ pub(crate) fn debug_alias_compute_replay(gpu_id: u32) {
         self_note(gpu_id, nv_rs_core::gpu::gr_golden::FE_METHOD_ADDR, addr | 0x8000_0000);
         count += 1;
     }
-    self_note(gpu_id, 0x4d58_0bd1, count);
+    unsafe {
+        if let Some(eng) =
+            (&*core::ptr::addr_of!(crate::rmapi_node::LIVE_ENGINES)).by_gpu(gpu_id)
+        {
+            eng.note(0x4d58_0bd1, count);
+        }
+    }
 }
 
 fn self_note(gpu_id: u32, reg: u32, value: u32) {
