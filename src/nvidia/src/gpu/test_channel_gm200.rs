@@ -438,12 +438,8 @@ pub fn build_push_words<F: FnMut(u32)>(
         for k in 0..0u32 {
             put(&[0x2001_2092, 0x0003_403f - k]);
         }
-        put(&[
-            0x2004_26c0,
-            2,
-            gr_sem_va as u32,
-            (gr_sem_va >> 32) as u32,
-        ]);
+        // Bisect step 3: tail semaphore removed (>setup x3 only).
+        let _ = gr_sem_va;
     }
     put(&mark(1));
     put(&[
