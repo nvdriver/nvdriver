@@ -669,3 +669,13 @@ negative. Next: probe 5 — pagepool/attrib CB regs are never host-programmed at
 (probe 3 did bundle only) and the VRAM patch list carrying them may never replay (pre-probe-3
 polls read bundle regs 0, not runtime VA); one-shot full stock `commit_global_buffers` with
 runtime VAs in the poll, with pre/post pagepool-reg samples (notes 0x4d58_0c00..08).
+
+Probe 5 (`d39ceea6`, module `2026-12-22-1808`): negative, but proves two things. First
+poll reads (notes 0x4d58_0c00..03) show FECS load restored pagepool/attrib CB regs with
+**golden-space** VAs (0x40800c = 0x00040650, 0x418810 = 0x8000406d) — the VRAM patch list
+never overwrites them with runtime VAs (replay absent or image-restore wins). The one-shot
+host `commit_global_buffers` returned true and the runtime values persist in later polls
+(0x40800c = 0x01180300, 0x418810 = 0x80118040; size word 0x80000000 either way), yet FE still
+stalls at SET_OBJECT (`CU SMOKE rc=124`). CB-register VA divergence is therefore not the
+blocker (at least not once FE has wedged). Remaining never-tried stock item: priv-access
+maps at promote (audit G / discriminator 3); also open is why patch replay never lands.
