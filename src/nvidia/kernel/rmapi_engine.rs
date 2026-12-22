@@ -8046,10 +8046,13 @@ impl LiveEngine {
                         slot.wfi_restored = false;
                         slot.wfi_may_be_torn = false;
                         slot.disable_confirmed = false;
+                        slot.rollback_enable_on_preempt_fail = false;
                         idx += 1;
                     } else if has_surviving_gr(&b, self.gpu_id) {
                         // Distinct-PDB sibling whose MAIN mapping is pending rollback:
                         // keep disabled with cleared WFI until mapping recovery finishes.
+                        self.bound_gr_instances.as_mut_slice()[idx]
+                            .rollback_enable_on_preempt_fail = false;
                         idx += 1;
                     } else {
                         let last = self.bound_gr_instances.len() - 1;
@@ -8079,29 +8082,30 @@ impl LiveEngine {
         }
         let b_len = self.bound_gr_instances.len();
         for i in 0..b_len {
-            self.bound_gr_instances.as_mut_slice()[i].rollback_enable_on_preempt_fail = false;
             let b = self.bound_gr_instances.as_slice()[i];
             if b.group_id == group_id
                 && b.evict_pending
                 && !is_wfi_done(&b, self.gpu_id, self.tsg_gr_mappings.as_slice())
             {
-                let (dis_ok, was_enabled) =
-                    if owner.channel_owns_instance(self.gpu_id, b.channel, b.instance_addr) {
-                        self.disable_channel_checked_ex(b.channel)
-                    } else {
-                        (true, false)
-                    };
+                let owns = owner.channel_owns_instance(self.gpu_id, b.channel, b.instance_addr);
+                let (dis_ok, was_enabled) = if owns {
+                    self.disable_channel_checked_ex(b.channel)
+                } else {
+                    (true, false)
+                };
                 let slot = &mut self.bound_gr_instances.as_mut_slice()[i];
                 slot.disable_confirmed = dis_ok;
-                slot.rollback_enable_on_preempt_fail =
-                    was_enabled && !b.wfi_may_be_torn && !(b.wfi_cleared && !b.wfi_restored);
+                if owns && !b.wfi_may_be_torn && !(b.wfi_cleared && !b.wfi_restored) {
+                    slot.rollback_enable_on_preempt_fail |= was_enabled;
+                } else {
+                    slot.rollback_enable_on_preempt_fail = false;
+                }
             }
         }
         let Ok(we_disabled) = self.preempt_and_disable_runlist(0) else {
             for i in 0..b_len {
                 let b = self.bound_gr_instances.as_slice()[i];
-                self.bound_gr_instances.as_mut_slice()[i].rollback_enable_on_preempt_fail = false;
-                if b.rollback_enable_on_preempt_fail
+                let restore_permitted = b.rollback_enable_on_preempt_fail
                     && b.group_id == group_id
                     && b.evict_pending
                     && !is_wfi_done(&b, self.gpu_id, self.tsg_gr_mappings.as_slice())
@@ -8109,16 +8113,26 @@ impl LiveEngine {
                     && !(b.wfi_cleared && !b.wfi_restored)
                     && should_reenable(&b, self.gpu_id)
                     && (!has_surviving_gr(&b, self.gpu_id)
-                        || can_restore_wfi(&b, self.gpu_id, self.tsg_gr_mappings.as_slice()))
-                    && self.enable_channel_checked(b.channel)
-                {
-                    self.bound_gr_instances.as_mut_slice()[i].disable_confirmed = false;
+                        || can_restore_wfi(&b, self.gpu_id, self.tsg_gr_mappings.as_slice()));
+                if restore_permitted {
+                    if self.enable_channel_checked(b.channel) {
+                        let slot = &mut self.bound_gr_instances.as_mut_slice()[i];
+                        slot.disable_confirmed = false;
+                        slot.rollback_enable_on_preempt_fail = false;
+                    }
+                    // Retain `rollback_enable_on_preempt_fail` when CCSR re-enable fails so a
+                    // subsequent retry restores the channel once CCSR writes recover.
+                } else if b.group_id == group_id {
+                    self.bound_gr_instances.as_mut_slice()[i].rollback_enable_on_preempt_fail =
+                        false;
                 }
             }
             return false;
         };
         for i in 0..b_len {
-            self.bound_gr_instances.as_mut_slice()[i].rollback_enable_on_preempt_fail = false;
+            if self.bound_gr_instances.as_slice()[i].group_id == group_id {
+                self.bound_gr_instances.as_mut_slice()[i].rollback_enable_on_preempt_fail = false;
+            }
         }
         let group_ctx_live = self
             .tsg_gr_ctxs
@@ -11878,6 +11892,15 @@ impl Engine for LiveEngine {
             self.wr32(reg, cur | 0x400);
         }
         let _ = self.rd32(reg);
+        for b in self.bound_gr_instances.iter_mut() {
+            if b.channel == channel
+                && b.instance_addr == instance.address
+                && b.instance_aperture == instance.aperture
+            {
+                b.rollback_enable_on_preempt_fail = false;
+                b.disable_confirmed = false;
+            }
+        }
         status::OK
     }
 
@@ -28827,11 +28850,27 @@ mod tests {
                 .is_some());
         }
 
-        // Fail `preempt_and_disable_runlist(0)`:
-        // - ch4 & ch7 (cleared WFI) MUST stay disabled;
-        // - ch5 (already CCSR-disabled before call) MUST stay disabled;
-        // - ch6 (CCSR-enabled before call with intact WFI) MUST be re-enabled.
-        mock.with(|m| m.fail_sched_disable_write = true);
+        // Pass 1: fail both `preempt_and_disable_runlist(0)` and `enable_channel_checked(6)`.
+        // ch6 stays disabled for now, MUST retain `rollback_enable_on_preempt_fail == true`,
+        // while ch4/ch5/ch7 stay disabled with `rollback_enable_on_preempt_fail == false`.
+        mock.with(|m| {
+            m.fail_sched_disable_write = true;
+            m.fail_ccsr_enable_write = Some(ccsr6);
+        });
+        assert!(!eng.try_evict_pending_gr_instances(9, Some(&AllSurvivingOwner)));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr4)), Ok(0));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr5)), Ok(0));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(0));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr7)), Ok(0));
+        assert!(!eng.bound_gr_instances.as_slice()[0].rollback_enable_on_preempt_fail);
+        assert!(!eng.bound_gr_instances.as_slice()[1].rollback_enable_on_preempt_fail);
+        assert!(eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        assert!(!eng.bound_gr_instances.as_slice()[3].rollback_enable_on_preempt_fail);
+
+        // Pass 2: CCSR enable recovers while runlist pause still fails. Even though ch6 now reads
+        // `was_enabled == false`, its retained obligation re-enables ch6 cleanly while ch4/ch5/ch7
+        // remain disabled!
+        mock.with(|m| m.fail_ccsr_enable_write = None);
         assert!(!eng.try_evict_pending_gr_instances(9, Some(&AllSurvivingOwner)));
         assert_eq!(mock.with(|m| m.pci_read32(ccsr4)), Ok(0));
         assert_eq!(mock.with(|m| m.pci_read32(ccsr5)), Ok(0));
@@ -28845,6 +28884,28 @@ mod tests {
             .bound_gr_instances
             .iter()
             .all(|b| !b.rollback_enable_on_preempt_fail));
+
+        // Pass 3: if a pending rollback obligation exists when the owner no longer permits enable,
+        // the retry skips re-enable and drops the stale obligation.
+        struct DisabledOwner;
+        impl RunlistOwner for DisabledOwner {
+            fn submit_runlist(&self, _: &mut dyn Engine, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+                status::OK
+            }
+            fn is_channel_instance_enabled(&self, _: u32, _: u32, _: u64) -> bool {
+                false
+            }
+            fn channel_instance_needs_rm_gr_binding(&self, _: u32, _: u32, _: u32, _: u64) -> bool {
+                true
+            }
+        }
+        mock.with(|m| m.fail_ccsr_enable_write = Some(ccsr6));
+        assert!(!eng.try_evict_pending_gr_instances(9, Some(&AllSurvivingOwner)));
+        assert!(eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        mock.with(|m| m.fail_ccsr_enable_write = None);
+        assert!(!eng.try_evict_pending_gr_instances(9, Some(&DisabledOwner)));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(0));
+        assert!(!eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
         eng.clear_and_free();
     }
 
