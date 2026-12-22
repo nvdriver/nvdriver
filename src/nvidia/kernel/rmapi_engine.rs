@@ -4816,6 +4816,9 @@ impl LiveEngine {
             0x40_0700,
             0x40_4154,
             0x41_a018,
+            // FE method-addr latch: did the FE get past the compute class root?
+            0x40_4488,
+            0x40_448c,
         ]
         .into_iter()
         .enumerate()
