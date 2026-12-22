@@ -8303,7 +8303,12 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                 if src_is_modeset
                     || !(&*node)
                         .server
-                        .may_dup_from(&user_caller, h_client_src, h_object_src)
+                        .may_dup_from(
+                            &user_caller,
+                            nv_rs_core::le::idx::u32(top, 0x00),
+                            h_client_src,
+                            h_object_src,
+                        )
                 {
                     nv_rs_core::le::idx::put_u32(
                         top,
