@@ -7195,6 +7195,41 @@ impl Engine for LiveEngine {
                 }
                 unsafe { nv_rs_bringup_note(self.pci, 0x4d58_0010, (ctx >> 12) as u32) };
             }
+            // Probe 6 (2026-12-22): the slot image's saved CB base words hold
+            // GOLDEN-space VAs (bundle 0x40450, pagepool 0x40650, attrib page
+            // 0x406d); FECS load restores them over the patch list, and golden
+            // VAs are unmapped in the runtime PDB. Dump the save area
+            // (0x904..) then rewrite golden base words to runtime VAs.
+            // Notes: 0x4d58_0d00+i = ctx+0x8f0+4i dump; 0d20/21/22 = rewrite counts.
+            if let Some(ctx) = self.tsg_gr_ctxs.iter().find(|s| s.active && s.group_id == group).map(|s| s.vram) {
+                for i in 0..32u32 {
+                    let w = self.pramin_read32(ctx + 0x8f0 + 4 * u64::from(i));
+                    self.note(0x4d58_0d00 + i, w);
+                }
+                let (bva, pva, ava) = (self.legacy_globals[0].0, self.legacy_globals[1].0, self.legacy_globals[2].0);
+                let (rb, rp, ra) = ((bva >> 8) as u32, (pva >> 8) as u32, ((ava >> 12) as u32) & 0x0fff_ffff);
+                let (mut nb, mut np, mut na) = (0u32, 0u32, 0u32);
+                let end = self.gr_ctx_sizes[0].size.min(0x2000);
+                let mut off = 0x800u64;
+                while off + 4 <= end {
+                    let w = self.pramin_read32(ctx + off);
+                    let new = match w {
+                        0x0004_0450 => { nb += 1; Some(rb) }
+                        0x0004_0650 => { np += 1; Some(rp) }
+                        0x8000_406d => { na += 1; Some(0x8000_0000 | ra) }
+                        0x1000_406d => { na += 1; Some(0x1000_0000 | ra) }
+                        _ => None,
+                    };
+                    if let Some(v) = new {
+                        self.pramin_write32(ctx + off, v);
+                    }
+                    off += 4;
+                }
+                self.flush_bus();
+                self.note(0x4d58_0d20, nb);
+                self.note(0x4d58_0d21, np);
+                self.note(0x4d58_0d22, na);
+            }
             let main_entry = entries.iter().find(|e| e.buffer_id == 0);
             let main_va = main_entry.map_or(0, |e| e.gpu_virt_addr);
             unsafe {
