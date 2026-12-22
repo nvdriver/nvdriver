@@ -5453,50 +5453,40 @@ impl LiveEngine {
                     self.note(0x4d58_0b31, self.rd32(0x40_4154));
                     let user_state_poll = self.rd32(0x40_4170);
                     self.note(0x4d58_0b32, user_state_poll);
-                    // Probe 4 (2026-12-22): one-shot full FE ctxsw_reset in the
-                    // poll path, after any FECS load of the slot ctx (probe 2 at
-                    // promote was negative — likely pre-load). Re-write runtime
-                    // CB regs afterwards since ctxsw_reset/load may clear them.
-                    // 0x4d58_0bf5 = ctxsw_reset status, 0x4d58_0bf6 = user-state
-                    // after, 0x4d58_0bf8 = METHOD_ADDR (0x404488) after.
+                    // Probe 5 (2026-12-22): pagepool/attrib CB regs are never
+                    // host-programmed at runtime (probe 3 did bundle only); the
+                    // VRAM patch list that should carry them may never replay.
+                    // Sample them every poll, then one-shot the full stock
+                    // commit_global_buffers with runtime VAs (post-load).
+                    // 0x4d58_0c00..03 = 0x40800c/0x408010/0x418810/0x4064cc,
+                    // 0x4d58_0c04 = commit ret, 0x4d58_0c05..08 = same regs post.
+                    self.note(0x4d58_0c00, self.rd32(0x40_800c));
+                    self.note(0x4d58_0c01, self.rd32(0x40_8010));
+                    self.note(0x4d58_0c02, self.rd32(0x41_8810));
+                    self.note(0x4d58_0c03, self.rd32(0x40_64cc));
                     {
                         use core::sync::atomic::AtomicBool;
-                        static CTXSW_TRIED: AtomicBool = AtomicBool::new(false);
-                        if user_state_poll == 0
-                            && !CTXSW_TRIED.swap(true, Ordering::Relaxed)
-                        {
-                            let st = nv_rs_core::gpu::gr_golden::ctxsw_reset(self);
-                            self.note(0x4d58_0bf5, st.0);
-                            self.note(0x4d58_0bf6, self.rd32(0x40_4170));
-                            {
-                                use nv_rs_core::gpu::gr_golden::Io as _;
-                                let base = (LEGACY_GLOBALS_VA >> 8) as u32;
-                                let _ =
-                                    <Self as nv_rs_core::gpu::gr_golden::Io>::write32(
-                                        self,
-                                        0x40_8004,
-                                        base,
-                                    );
-                                let _ =
-                                    <Self as nv_rs_core::gpu::gr_golden::Io>::write32(
-                                        self,
-                                        0x40_8008,
-                                        0x8000_0030,
-                                    );
-                                let _ =
-                                    <Self as nv_rs_core::gpu::gr_golden::Io>::write32(
-                                        self,
-                                        0x41_8e24,
-                                        base,
-                                    );
-                                let _ =
-                                    <Self as nv_rs_core::gpu::gr_golden::Io>::write32(
-                                        self,
-                                        0x41_8e28,
-                                        0x8000_0030,
-                                    );
-                            }
-                            self.note(0x4d58_0bf8, self.rd32(0x40_4488));
+                        static PP_TRIED: AtomicBool = AtomicBool::new(false);
+                        if !PP_TRIED.swap(true, Ordering::Relaxed) {
+                            let g = self.legacy_globals;
+                            let buffers =
+                                nv_rs_core::gpu::gr_golden_gm200::Buffers {
+                                    pagepool_va: g[1].0,
+                                    pagepool_bytes: g[1].2,
+                                    bundle_va: g[0].0,
+                                    attrib_va: g[2].0,
+                                };
+                            let ok = nv_rs_core::gpu::gr_golden_gm200::commit_global_buffers(
+                                self,
+                                &buffers,
+                                &nv_rs_core::gpu::gr_golden_gm200::Sizes::gm200_defaults(),
+                                &nv_rs_core::gpu::gr_golden_gm200::Geometry::default(),
+                            );
+                            self.note(0x4d58_0c04, u32::from(ok));
+                            self.note(0x4d58_0c05, self.rd32(0x40_800c));
+                            self.note(0x4d58_0c06, self.rd32(0x40_8010));
+                            self.note(0x4d58_0c07, self.rd32(0x41_8810));
+                            self.note(0x4d58_0c08, self.rd32(0x40_64cc));
                         }
                     }
                     // Bring-up probe: FE bundle/method pointers (load progress).

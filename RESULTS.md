@@ -659,3 +659,13 @@ after promote) resets FE state / CB regs, so host-side fixes at promote cannot e
 the test channel works because the golden ctx stays resident. Next probe: one-shot
 `ctxsw_reset` in the stall poll itself (post-load), notes 0x4d58_0bf5/0bf6/0bf8, plus
 post-create USER_STATE reference (0x4d58_0bf9).
+
+Probe 4 (`04c534e9`, module `2026-12-22-1802`): one-shot `ctxsw_reset` in the poll fired
+exactly once (status OK), METHOD_ADDR unchanged (0x0085b1c0), `CU SMOKE rc=124`. But the
+post-create reference (0x4d58_0bf9) also reads 0 in the working state: the register reads 0
+when idle (`ctxsw_reset` itself treats bit4==0 as "halted"), so USER_STATE=0 at the stall is
+not evidence of FE disengagement and the audit-B discriminator is void — probes 2–4 are all
+negative. Next: probe 5 — pagepool/attrib CB regs are never host-programmed at runtime
+(probe 3 did bundle only) and the VRAM patch list carrying them may never replay (pre-probe-3
+polls read bundle regs 0, not runtime VA); one-shot full stock `commit_global_buffers` with
+runtime VAs in the poll, with pre/post pagepool-reg samples (notes 0x4d58_0c00..08).
