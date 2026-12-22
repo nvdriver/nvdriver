@@ -267,8 +267,8 @@ boot) or 580.196.07.
 - `#799` / `#436` list the `gsp_ga10x.bin` label on Turing; F-TU102-2 is the same cosmetic class on
   `ga10x_gsp.rs`.
 - The GA102GL field report (`docs/FIELD-REPORT-rtx-a4500-ga102gl.md`) documents the R620-userspace-vs-580
-  controls and the `ga10x_gsp=0` + `gsp_abi=620` timeout on another chip; this report records the same
-  cross-version controls on TU102 and the TU102 620 attempt's clean recovery.
+  controls and the `ga10x_gsp=0` + `gsp_abi=620` timeout on another chip; this report records a similar
+  cross-version symptom on TU102, with different rejected controls, and the TU102 620 attempt's clean recovery.
 - `#1252` (cold `booter-load` `mbox0=0xb` on laptop TU117M/TU116/TU106M) was not encountered on this desktop
   TU102; the card's first nvdriver open here was warm after stock unload, so this report does not claim a
   cold-boot result.
