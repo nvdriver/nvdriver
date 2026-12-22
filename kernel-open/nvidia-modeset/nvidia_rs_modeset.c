@@ -9068,6 +9068,17 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 						    m->pixel_clock_khz, &sor_proto, &or_index);
 		if (proto_rc != 0)
 			return proto_rc;
+
+		/* Up to 36 nvdisp_pb_push1 calls (288 bytes) when detaching old SOR + will_flip.
+		 * Reserve ring space BEFORE assigning a SOR in the crossbar so a ring-full -EBUSY
+		 * cannot leave an unsubmitted SOR reservation blocking pending SOR DPMS power-down. */
+		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 320U)) {
+			pr_warn("nvidia_rs_modeset: EVO modeset pb full core_put=0x%x hw_put=0x%x hw_get=0x%x disp_class=0x%x bar0=0x%llx\n",
+				dev->core_put, readl(core_ctrl), readl(core_ctrl + 4U),
+				dev->caps.disp_class, (unsigned long long)dev->caps.bar0_phys);
+			return -EBUSY;
+		}
+
 		assign_st = kms_assign_sor_gsp_status(dev, commit->dpy_id, &sor);
 		if (assign_st == 0x56U) {
 			/* DCB 4.0 boards without SOR crossbar (e.g. GM107): use OR_GET_INFO index. */
@@ -9077,14 +9088,6 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		}
 		if (sor >= 4U)
 			return -EOPNOTSUPP;
-
-		/* Up to 36 nvdisp_pb_push1 calls (288 bytes) when detaching old SOR + will_flip. */
-		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 320U)) {
-			pr_warn("nvidia_rs_modeset: EVO modeset pb full core_put=0x%x hw_put=0x%x hw_get=0x%x disp_class=0x%x bar0=0x%llx\n",
-				dev->core_put, readl(core_ctrl), readl(core_ctrl + 4U),
-				dev->caps.disp_class, (unsigned long long)dev->caps.bar0_phys);
-			return -EBUSY;
-		}
 
 		/* If this head is moving off another SOR, detach the previous SOR in the
 		 * same UPDATE batch before attaching the new SOR so the old SOR does not
