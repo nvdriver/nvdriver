@@ -681,6 +681,7 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
         done: false,
         reply_copy: ReplyCopy::None,
         fixed_surface: None,
+        live_voltage_set: false,
     });
     let tail = model.registers[&MSGQ_TAIL];
     let message = (MSGQ_OFFSET + tail * MESSAGE_ELEMENT) as usize;
@@ -1665,6 +1666,7 @@ fn arm_active_lpq_pending(io: &mut EventModel, transport: &mut Transport, fw_sta
         done: false,
         reply_copy: ReplyCopy::None,
         fixed_surface: None,
+        live_voltage_set: false,
     });
 }
 
@@ -2033,6 +2035,375 @@ fn volt_rail_status_rpc() -> [u8; crate::gpu::pmu_volt::RPC_SIZE_BOARDOBJGRP_CMD
     crate::gpu::pmu_volt::build_volt_boardobjgrp_get_status_rpc(
         crate::gpu::pmu_volt::CLASS_VOLT_RAIL,
     )
+}
+
+fn sd36_request(live: bool, surface: Option<FixedSurface>) -> (Vec<u8>, usize) {
+    use crate::gpu::pmu_volt as volt;
+    if live {
+        let mut request = [0; volt::RPC_SIZE_VOLT_SET_VOLTAGE];
+        volt::init_volt_set_voltage_rpc(
+            &mut request,
+            volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
+            0,
+            800_000,
+        );
+        (request.to_vec(), 0)
+    } else if surface == Some(FixedSurface::VoltRailStatus) {
+        (
+            volt_rail_status_rpc().to_vec(),
+            volt::VOLT_RAIL_STATUS_ENTRY_BYTES,
+        )
+    } else {
+        (
+            volt::build_volt_boardobjgrp_set_rpc(volt::CLASS_VOLT_RAIL).to_vec(),
+            volt::VOLT_RAIL_ENTRY_BYTES,
+        )
+    }
+}
+
+fn sd36_owners(transport: &Transport) -> (u64, Option<u8>, Option<u8>) {
+    (
+        transport.cancelled_volt_set_mask,
+        transport.volt_rail_set_owner,
+        transport.volt_rail_status_owner,
+    )
+}
+
+#[track_caller]
+fn sd36_timeout(
+    io: &mut Model,
+    transport: &mut Transport,
+    live: bool,
+    surface: Option<FixedSurface>,
+) {
+    let (mut request, scratch) = sd36_request(live, surface);
+    io.checks = vec![TIMEOUT.0];
+    assert_eq!(
+        transport.execute_with_scratch_scoped(io, Queue::Low, &mut request, scratch, surface),
+        outcome_of(Ok(TIMEOUT), true, ReplyCopy::None, false)
+    );
+}
+
+#[test]
+fn sd36_tags_outbound_commands_and_retires_exact_owners() {
+    let rail = Some(FixedSurface::VoltRailSet);
+    let status = Some(FixedSurface::VoltRailStatus);
+    for (live, surface, owners) in [
+        (false, None, (0, None, None)),
+        (false, rail, (0, Some(1), None)),
+        (false, status, (0, None, Some(1))),
+        (true, None, (1 << 1, None, None)),
+        (true, rail, (1 << 1, Some(1), None)),
+    ] {
+        let (mut io, mut transport) = ready();
+        let before = command_free(&transport);
+        sd36_timeout(&mut io, &mut transport, live, surface);
+        assert_eq!(
+            sd36_owners(&transport),
+            owners,
+            "live={live} surface={surface:?}"
+        );
+        assert_eq!(transport.has_unretired_voltage_set(), live);
+        assert_eq!(transport.cancelled_mask, 1 << 1);
+
+        if let Some(surface) = surface {
+            let (mut request, scratch) = sd36_request(live, Some(surface));
+            let original = request.clone();
+            io.trace.clear();
+            assert_eq!(
+                transport.execute_with_scratch_for_fixed_surface(
+                    &mut io,
+                    Queue::Low,
+                    &mut request,
+                    scratch,
+                    surface
+                ),
+                Ok(STATE_IN_USE)
+            );
+            assert_eq!(request, original);
+            assert!(io.trace.is_empty());
+            assert!(!transport.last_execute_published());
+        }
+
+        inject_reply(&mut io, 1, 1);
+        assert_eq!(transport.receive(&mut io, &mut []), Ok(()));
+        assert_eq!(sd36_owners(&transport), (0, None, None));
+        assert_eq!(transport.cancelled_mask, 0);
+        assert_eq!(command_free(&transport), before);
+    }
+
+    let (mut io, mut transport) = roomy_transport();
+    transport.last_sequence = 62;
+    for (live, surface) in [(true, None), (false, rail), (true, None), (false, status)] {
+        sd36_timeout(&mut io, &mut transport, live, surface);
+    }
+    assert_eq!(
+        sd36_owners(&transport),
+        ((1 << 63) | (1 << 1), Some(0), Some(2))
+    );
+    inject_reply(&mut io, 1, 1);
+    assert_eq!(transport.receive(&mut io, &mut []), Ok(()));
+    assert_eq!(sd36_owners(&transport), (1 << 63, Some(0), Some(2)));
+    assert_eq!(transport.cancelled_mask, (1 << 63) | (1 << 2) | 1);
+    transport.shut_down();
+    assert_eq!(sd36_owners(&transport), (0, None, None));
+    assert_eq!(transport.cancelled_mask, 0);
+}
+
+#[test]
+fn sd36_refuses_corrupt_active_and_direct_late_voltage_replies() {
+    use crate::gpu::pmu_irq_service::{self, BIT_MESSAGE};
+    for live in [false, true] {
+        let surface = (!live).then_some(FixedSurface::VoltRailSet);
+        let owners = if live {
+            (1 << 1, None, None)
+        } else {
+            (0, Some(1), None)
+        };
+        for (expected, number, bad) in [(1u16, 9u16, 0), (u16::MAX, u16::MAX, 1)] {
+            let (mut io, mut transport) = EventModel::gated();
+            let before = command_free(&transport);
+            transport.next_number = expected;
+            transport.irregular_messages = u32::MAX;
+            io.inner.replies = vec![(1, 1, number, 0, 0, bad, 4)];
+            let (mut request, scratch) = sd36_request(live, surface);
+            let mut outbound = request.clone();
+            // Publication presets the status byte before any reply can be copied.
+            outbound[4] = STATUS_PRESET;
+            let outcome = transport.execute_with_scratch_scoped(
+                &mut io,
+                Queue::Low,
+                &mut request,
+                scratch,
+                surface,
+            );
+            assert_eq!(
+                outcome,
+                outcome_of(Err(INVALID_STATE), true, ReplyCopy::None, true)
+            );
+            assert_eq!(request, outbound);
+            let held_free = command_free(&transport);
+            assert!(held_free < before);
+            let mut number = number;
+            for route in 0..if live { 2 } else { 3 } {
+                number = number.wrapping_add(1);
+                enqueue_raw(&mut io.inner, &reply_message(1, (0, 0, number, 0, 0, 1, 4)));
+                io.irqstat = BIT_MESSAGE;
+                let result = match route {
+                    0 => transport.receive(&mut io, &mut []).map(|()| NvStatus::OK),
+                    1 => pmu_irq_service::service(
+                        &mut io,
+                        &mut transport,
+                        &pmu_irq_service::Gate::running(pmu_irq_service::STATE_INIT_DONE),
+                        &mut [],
+                    )
+                    .map(|_| NvStatus::OK),
+                    _ => transport.try_acquire_fixed_surface(&mut io, FixedSurface::VoltRailSet),
+                };
+                assert_eq!(result, Err(INVALID_STATE), "route={route} live={live}");
+                assert!(io.irqsclr_writes.is_empty());
+                assert_eq!(sd36_owners(&transport), owners);
+                assert_eq!(transport.cancelled_mask, 1 << 1);
+                assert_eq!(command_free(&transport), held_free);
+                assert!(!transport.in_poll);
+                assert!(!transport.has_failed());
+            }
+            inject_reply(&mut io.inner, 1, number.wrapping_add(1));
+            assert_eq!(transport.receive(&mut io, &mut []), Ok(()));
+            assert_eq!(sd36_owners(&transport), (0, None, None));
+            assert_eq!(transport.cancelled_mask, 0);
+            assert_eq!(command_free(&transport), before);
+        }
+    }
+}
+
+#[test]
+fn sd36_partial_retirement_reserves_the_id_without_a_second_release() {
+    for (live, surface) in [
+        (true, None),
+        (false, Some(FixedSurface::VoltRailSet)),
+        (false, Some(FixedSurface::VoltRailStatus)),
+    ] {
+        let (mut io, mut transport) = roomy_transport();
+        let before = command_free(&transport);
+        sd36_timeout(&mut io, &mut transport, live, surface);
+        let owners = sd36_owners(&transport);
+        leave_unanswered(&mut io, &mut transport, Queue::Low, 1);
+        for (sequence, number) in [(1, 1), (2, 2)] {
+            enqueue_raw(
+                &mut io,
+                &reply_message(sequence, (0, 0, number, 0, 0, 0, 4)),
+            );
+        }
+        io.fail_head_after_successful_copy = true;
+        io.reply_copy_succeeded = true;
+        let tail = io.registers[&MSGQ_TAIL];
+        assert_eq!(transport.receive(&mut io, &mut []), Err(NvStatus(0x999)));
+        assert_eq!(io.registers[&MSGQ_TAIL], (tail + 1) % ELEMENTS);
+        assert_eq!(transport.cancelled_mask, 1 << 2);
+        assert_eq!(sd36_owners(&transport), owners);
+
+        io.fail_head_after_successful_copy = false;
+        assert_eq!(transport.receive(&mut io, &mut []), Ok(()));
+        assert_eq!(transport.cancelled_mask, 0);
+        inject_reply(&mut io, 1, 3);
+        assert_eq!(transport.receive(&mut io, &mut []), Err(NOT_SUPPORTED));
+        assert_eq!(command_free(&transport), before);
+        // At wrap, the allocator must skip 1 even with no cancelled slot for it.
+        transport.last_sequence = 63;
+        assert_eq!(transport.next_sequence(), Some(0));
+        transport.last_sequence = 0;
+        assert_eq!(transport.next_sequence(), Some(2));
+        assert_eq!(sd36_owners(&transport), owners);
+        assert!(!transport.has_failed());
+    }
+}
+
+// Stage the trailing frame while leaving it hidden until Model publishes
+// the leading reply and advances MSGQ_HEAD during an interrupt pass.
+fn sd36_stage_trailing(io: &mut Model, sequence: u8, reply: Reply) -> u32 {
+    let head = io.registers[&MSGQ_HEAD];
+    io.registers.insert(MSGQ_HEAD, (head + 1) % ELEMENTS);
+    enqueue_raw(io, &reply_message(sequence, reply));
+    io.registers.insert(MSGQ_HEAD, head);
+    io.trailing = 1;
+    head
+}
+
+#[test]
+fn sd36_public_detach_wait_drains_a_corrupt_late_frame() {
+    use crate::gpu::pmu_irq_service::BIT_MESSAGE;
+    for live in [false, true] {
+        for expiry in [false, true] {
+            for detached_first in [false, true] {
+                let (mut io, mut transport) = EventModel::gated();
+                sd36_timeout(
+                    &mut io.inner,
+                    &mut transport,
+                    live,
+                    (!live).then_some(FixedSurface::VoltRailSet),
+                );
+                let owners = sd36_owners(&transport);
+                let held_free = command_free(&transport);
+                transport.detach_pending = true;
+                let (late, detached) = if detached_first { (2, 1) } else { (1, 2) };
+                let late = (0, 0, late, 0, 0, 1, 4);
+                let detached = (0, 0, detached, 0, 0, 0, 1);
+                let [(seq, mut first), (second_seq, second)] = if detached_first {
+                    [(0, detached), (1, late)]
+                } else {
+                    [(1, late), (0, detached)]
+                };
+                if expiry {
+                    first.0 = io.inner.passes + 2;
+                    first.1 = sd36_stage_trailing(&mut io.inner, second_seq, second);
+                    io.inner.reply_sequence = Some(seq);
+                    io.inner.replies = vec![first];
+                } else {
+                    enqueue_raw(&mut io.inner, &reply_message(seq, first));
+                    enqueue_raw(&mut io.inner, &reply_message(second_seq, second));
+                }
+                io.inner.checks = vec![TIMEOUT.0];
+                assert_eq!(
+                    transport.wait(&mut io, REPLY_CHECK_LINE, &mut [], |t| !t.detach_pending),
+                    Ok(NvStatus::OK)
+                );
+                assert_eq!(io.inner.checks.len(), usize::from(!expiry));
+                assert!(!transport.detach_pending);
+                assert_eq!(io.irqsclr_writes, [BIT_MESSAGE]);
+                assert_eq!(
+                    io.inner.registers[&MSGQ_TAIL],
+                    io.inner.registers[&MSGQ_HEAD]
+                );
+                assert_eq!(sd36_owners(&transport), owners);
+                assert_eq!(transport.cancelled_mask, 1 << 1);
+                assert_eq!(command_free(&transport), held_free);
+
+                io.inner.checks = vec![NOT_SUPPORTED.0];
+                assert_eq!(
+                    transport.wait(&mut io, REPLY_CHECK_LINE, &mut [], |_| false),
+                    Err(NOT_SUPPORTED)
+                );
+                enqueue_raw(&mut io.inner, &reply_message(1, (0, 0, 3, 0, 0, 1, 4)));
+                assert_eq!(transport.receive(&mut io, &mut []), Err(INVALID_STATE));
+                assert!(!transport.in_poll);
+                assert!(!transport.has_failed());
+            }
+        }
+    }
+}
+
+#[test]
+fn sd36_late_corruption_preserves_an_unrelated_waiters_reply_and_evidence() {
+    let (mut io, mut transport) = EventModel::gated();
+    sd36_timeout(&mut io.inner, &mut transport, true, None);
+    let held_free = command_free(&transport);
+    // Stage the old owner's corrupt frame after the new command's clean
+    // reply. Both are read in the new owner's reply wait.
+    let head = sd36_stage_trailing(&mut io.inner, 1, (0, 0, 2, 0, 0, 1, 4));
+    io.inner.replies = vec![(io.inner.passes + 1, head, 1, 0, 0, 0, 4)];
+    let (outcome, fan_reply) = run_checked(&mut transport, &mut io, &mut hshub_update());
+    assert_eq!(
+        outcome,
+        outcome_of(Ok(NvStatus::OK), true, ReplyCopy::CallerFull, true)
+    );
+    assert_eq!(fan_reply, PmuFanLoadReply::Uncertain(0x8000_0000));
+    assert_eq!(sd36_owners(&transport), (1 << 1, None, None));
+    assert_eq!(transport.cancelled_mask, 1 << 1);
+    assert_eq!(command_free(&transport), held_free);
+    assert!(!transport.in_poll);
+}
+
+#[test]
+fn sd36_raw_fan_load_refusal_precedes_fixed_surface_busy() {
+    for surface in [FixedSurface::VoltRailSet, FixedSurface::VoltRailStatus] {
+        let (mut io, mut transport) = ready();
+        for held in [false, true] {
+            if held {
+                sd36_timeout(&mut io, &mut transport, false, Some(surface));
+            }
+            let published = io.published_lpq.len();
+            let free = command_free(&transport);
+            let owners = sd36_owners(&transport);
+            io.trace.clear();
+            io.checks = vec![TIMEOUT.0];
+            for load in [false, true] {
+                for queue in [Queue::Low, Queue::High] {
+                    let original = build_pmu_fan_load_rpc(load);
+                    let mut request = original;
+                    assert_eq!(
+                        transport.execute_with_scratch_for_fixed_surface(
+                            &mut io,
+                            queue,
+                            &mut request,
+                            0x40,
+                            surface
+                        ),
+                        Err(NOT_SUPPORTED)
+                    );
+                    assert_eq!(request, original);
+                    assert!(!transport.last_execute_published());
+                    assert_eq!(
+                        transport.execute_with_scratch_scoped(
+                            &mut io,
+                            queue,
+                            &mut request,
+                            0x40,
+                            Some(surface)
+                        ),
+                        outcome_of(Err(NOT_SUPPORTED), false, ReplyCopy::None, false)
+                    );
+                    assert_eq!(request, original);
+                    assert!(!transport.last_execute_published());
+                }
+            }
+            assert_eq!(io.checks, [TIMEOUT.0]);
+            assert!(io.trace.is_empty());
+            assert_eq!(io.published_lpq.len(), published);
+            assert_eq!(command_free(&transport), free);
+            assert_eq!(sd36_owners(&transport), owners);
+        }
+    }
 }
 
 /// Fixed-surface ownership attaches strictly at `cancel_published`: answered

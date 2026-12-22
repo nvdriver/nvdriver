@@ -52,6 +52,7 @@ use super::{
     pmu_command_memory::{Allocation, CommandMemory},
     pmu_events, pmu_irq_service,
     pmu_reply::{self, firmware_status},
+    pmu_volt,
 };
 use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
@@ -162,6 +163,8 @@ impl Queue {
 pub enum FixedSurface {
     /// `VOLT_RAIL` `CMD_GET_STATUS` (`0x1e6da0`, `0xc10` bytes).
     VoltRailStatus,
+    /// `VOLT_RAIL` `CMD_SET` (`0x1e5770`, `0xa20` bytes; stock divergence SD-36).
+    VoltRailSet,
 }
 
 /// How [`Transport::receive`] copied a matched PMU reply.
@@ -490,6 +493,15 @@ struct Pending {
     done: bool,
     reply_copy: ReplyCopy,
     fixed_surface: Option<FixedSurface>,
+    /// True when the original outbound request before copy was a live
+    /// `RM_PMU_UNIT_VOLT` (`0x0e`) `VOLT_SET_VOLTAGE` (`0x02`) RPC.
+    live_voltage_set: bool,
+}
+
+impl Pending {
+    fn is_mutating_voltage(&self) -> bool {
+        self.live_voltage_set || self.fixed_surface == Some(FixedSurface::VoltRailSet)
+    }
 }
 
 /// The driver's side of one command queue: which elements hold a command
@@ -580,6 +592,11 @@ pub struct Transport {
     /// Firmware still owns that reservation until a late reply runs
     /// `_nv028653rm` / `_nv028656rm`.
     cancelled_mask: u64,
+    /// Subset of cancelled sequence ids belonging to live `VOLT_SET_VOLTAGE`
+    /// (`0x0e/0x02`) commands (stock divergence SD-36). Bit `i` is set only in
+    /// `cancel_published` for a published `0x0e/0x02` request and cleared only
+    /// when that exact sequence retires cleanly in `receive` or on `shut_down`.
+    cancelled_volt_set_mask: u64,
     /// Command-heap offset of each cancelled sequence, indexed by sequence
     /// id like stock's 64 slots: every id that can be cancelled has a place
     /// for its offset, so a late reply always returns the memory. An entry
@@ -591,9 +608,18 @@ pub struct Transport {
     /// Cancelled sequence that still owns the fixed `VOLT_RAIL` `GET_STATUS`
     /// super-surface region (`0x1e6da0`), if any. Set only in
     /// `cancel_published` for a command explicitly scoped to that region, and
-    /// cleared only when that exact sequence retires in `take_cancelled` or in
-    /// `shut_down`.
+    /// cleared only when that exact sequence retires cleanly or in `shut_down`.
     volt_rail_status_owner: Option<u8>,
+    /// Cancelled sequence that still owns the fixed `VOLT_RAIL` `CMD_SET`
+    /// super-surface region (`0x1e5770`), if any (stock divergence SD-36).
+    /// Populated only for commands explicitly scoped with
+    /// [`FixedSurface::VoltRailSet`] (an unscoped group timeout leaves it
+    /// `None`). Disjointness from `volt_rail_status_owner` and
+    /// `cancelled_volt_set_mask` is a caller-tagging precondition: group
+    /// `VOLT_RAIL` `CMD_SET` callers must pass `FixedSurface::VoltRailSet`
+    /// and live `0x0e/0x02` callers must remain unscoped (scoping a live
+    /// `0x0e/0x02` as `VoltRailSet` records both).
+    volt_rail_set_owner: Option<u8>,
     /// The elements of each command queue, indexed by `Queue`.
     elements: [Elements; 2],
     /// The region command was accepted (OBJACR+37d).
@@ -621,6 +647,13 @@ pub struct Transport {
     execute_irregular: bool,
     /// Private authoritative GV100 fan cooling record bound to this transport.
     fan_cooling: TransportFanCooling,
+    /// True while inside `Transport::poll` (memory, queue, reply, and public
+    /// `wait` passes, including the post-expiry pass), restored on every exit
+    /// so `receive` retains a corrupt late frame for a cancelled mutating
+    /// voltage owner without aborting unrelated waiting passes while direct
+    /// `receive`, IRQ service, and `try_acquire_*` still refuse with
+    /// `Err(INVALID_STATE)`.
+    in_poll: bool,
 }
 
 impl Default for Transport {
@@ -636,12 +669,14 @@ impl Default for Transport {
             irregular_messages: 0,
             pending: None,
             cancelled_mask: 0,
+            cancelled_volt_set_mask: 0,
             // An opaque zero: a constant fill this long sits next to the
             // other zeroed fields and the in-place initialiser would become
             // a memset call, which check_kernel_module.py refuses.
             cancelled_off: [core::hint::black_box(0); SEQUENCES as usize],
             cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
             volt_rail_status_owner: None,
+            volt_rail_set_owner: None,
             elements: [Elements::default(); 2],
             region_sent: false,
             build: [[0; BUILD_FIELD_BYTES]; 2],
@@ -653,6 +688,7 @@ impl Default for Transport {
             last_execute_published: false,
             execute_irregular: false,
             fan_cooling: TransportFanCooling::default(),
+            in_poll: false,
         }
     }
 }
@@ -690,12 +726,14 @@ impl Transport {
     fn fixed_surface_owner(&self, surface: FixedSurface) -> Option<u8> {
         match surface {
             FixedSurface::VoltRailStatus => self.volt_rail_status_owner,
+            FixedSurface::VoltRailSet => self.volt_rail_set_owner,
         }
     }
 
     fn fixed_surface_owner_mut(&mut self, surface: FixedSurface) -> &mut Option<u8> {
         match surface {
             FixedSurface::VoltRailStatus => &mut self.volt_rail_status_owner,
+            FixedSurface::VoltRailSet => &mut self.volt_rail_set_owner,
         }
     }
 
@@ -703,6 +741,30 @@ impl Transport {
     /// command and therefore cannot be overwritten yet.
     pub fn is_fixed_surface_held(&self, surface: FixedSurface) -> bool {
         self.fixed_surface_owner(surface).is_some()
+    }
+
+    /// Returns whether `sequence` currently belongs to a cancelled mutating
+    /// voltage command (`FixedSurface::VoltRailSet` or live `0x0e/0x02`
+    /// `VOLT_SET_VOLTAGE`).
+    fn is_cancelled_mutating_voltage_owner(&self, sequence: u8) -> bool {
+        Self::cancelled_bit(sequence).is_some_and(|bit| self.cancelled_volt_set_mask & bit != 0)
+            || self.volt_rail_set_owner == Some(sequence)
+    }
+
+    /// Returns whether this transport currently tracks any published, unretired
+    /// live `VOLT_SET_VOLTAGE` (`0x0e/0x02`) command in its active queue
+    /// session (stock divergence SD-36).
+    ///
+    /// Classified from the original outbound request header (`0x0e/0x02`)
+    /// regardless of fixed-surface scoping; disjointness from
+    /// [`FixedSurface::VoltRailSet`] (`0x0e/0x00` class `0x12`) assumes callers
+    /// leave live `0x0e/0x02` unscoped and scope group `VOLT_RAIL` `CMD_SET`
+    /// with `FixedSurface::VoltRailSet`. Returning `false` reports only that
+    /// this `Transport` holds no cancelled `0x0e/0x02` sequence in its current
+    /// session; it does not prove retirement across `shut_down` or a
+    /// replacement `Transport` generation, and does not certify rail effect.
+    pub fn has_unretired_voltage_set(&self) -> bool {
+        self.cancelled_volt_set_mask != 0
     }
 
     /// Ensures `surface` is not still held by an unretired cancelled command
@@ -763,11 +825,14 @@ impl Transport {
         self.ready = false;
         self.pending = None;
         self.cancelled_mask = 0;
+        self.cancelled_volt_set_mask = 0;
         self.volt_rail_status_owner = None;
+        self.volt_rail_set_owner = None;
         self.memory = None;
         self.elements = [Elements::default(); 2];
         self.execute_irregular = false;
         self.fan_cooling.rollover_allowed = true;
+        self.in_poll = false;
     }
 
     /// The first message: _nv052433rm with the PMU not yet initialised.
@@ -865,7 +930,8 @@ impl Transport {
             let mut element = [0u8; MESSAGE_ELEMENT as usize];
             io.surface_read(MSGQ_OFFSET + position * MESSAGE_ELEMENT, &mut element)?;
             let message = MessageElement::parse(&element);
-            if message.number != self.next_number || !message.checksum_ok {
+            let frame_irregular = message.number != self.next_number || !message.checksum_ok;
+            if frame_irregular {
                 self.irregular_messages = self.irregular_messages.saturating_add(1);
                 self.execute_irregular = true;
             }
@@ -918,12 +984,43 @@ impl Transport {
                 return Err(NOT_SUPPORTED);
             };
             let pending = match self.pending {
-                Some(pending) if sequence == pending.sequence && !pending.done => pending,
+                Some(pending) if sequence == pending.sequence && !pending.done => {
+                    // stock divergence SD-36: check per-element MSGQ framing
+                    // validity (independent of saturating `irregular_messages`)
+                    // before completing an active mutating voltage owner
+                    // (`VoltRailSet` or live `0x0e/0x02`).
+                    if frame_irregular && pending.is_mutating_voltage() {
+                        return Err(INVALID_STATE);
+                    }
+                    pending
+                }
                 _ => {
+                    // stock divergence SD-36: check per-element MSGQ framing
+                    // validity before retiring a cancelled mutating voltage
+                    // owner (`VoltRailSet` or live `0x0e/0x02`). Never retire
+                    // or clear ownership on a corrupt frame; inside a
+                    // `Transport::poll` pass (memory, queue, reply, or public
+                    // `wait`, including its post-expiry pass), keep
+                    // `execute_irregular` set and continue draining so
+                    // unrelated waiting passes are not aborted on this consumed
+                    // frame, while direct `receive`, IRQ service, and
+                    // `try_acquire_*` refuse immediately with
+                    // `Err(INVALID_STATE)`.
+                    if frame_irregular && self.is_cancelled_mutating_voltage_owner(sequence) {
+                        if self.in_poll {
+                            continue;
+                        }
+                        return Err(INVALID_STATE);
+                    }
                     // Phase 3 (`_nv052433rm` 0xa07689): retire without
-                    // copying into the caller's buffer.
+                    // copying into the caller's buffer. Clear `cancelled_mask`
+                    // before `retire` so a partial retirement error cannot
+                    // double-release or re-retire the slot, and release fixed-
+                    // surface / live-voltage tracking only after clean retire
+                    // (stock divergence SD-36).
                     if let Some(slot) = self.take_cancelled(sequence) {
                         self.retire(io, slot)?;
+                        self.release_cancelled_tracking(sequence);
                         continue;
                     }
                     return Err(NOT_SUPPORTED);
@@ -1021,6 +1118,21 @@ impl Transport {
         timeout: &mut S::Timeout,
         done: impl Fn(&Self) -> bool,
     ) -> Result<NvStatus, NvStatus> {
+        let was_in_poll = self.in_poll;
+        self.in_poll = true;
+        let status = self.poll_inner(io, line, scratch, timeout, done);
+        self.in_poll = was_in_poll;
+        status
+    }
+
+    fn poll_inner<S: Io>(
+        &mut self,
+        io: &mut S,
+        line: u32,
+        scratch: &mut [u8],
+        timeout: &mut S::Timeout,
+        done: impl Fn(&Self) -> bool,
+    ) -> Result<NvStatus, NvStatus> {
         loop {
             if io.interrupt_pass()? {
                 self.pass(io, scratch)?;
@@ -1077,7 +1189,11 @@ impl Transport {
     /// is still held by an unretired cancelled command. If the published
     /// command exits before its reply arrives, `cancel_published` associates
     /// `surface` with that cancelled sequence until its matching late reply
-    /// retires in `take_cancelled` or `shut_down` runs.
+    /// retires cleanly or `shut_down` runs. Callers must pass
+    /// [`FixedSurface::VoltRailSet`] for group `VOLT_RAIL` `CMD_SET` commands
+    /// and leave live `0x0e/0x02` unscoped: an unscoped group timeout leaves
+    /// `volt_rail_set_owner` unset, while scoping a live `0x0e/0x02` as
+    /// `VoltRailSet` records both.
     pub fn execute_with_scratch_for_fixed_surface<S: Io>(
         &mut self,
         io: &mut S,
@@ -1150,6 +1266,11 @@ impl Transport {
         fixed_surface: Option<FixedSurface>,
         reply_copy: &mut ReplyCopy,
     ) -> Result<NvStatus, NvStatus> {
+        // Identify live `VOLT_SET_VOLTAGE` (`0x0e/0x02`) from the original
+        // outbound request before any wait or reply copy can overwrite it
+        // (stock divergence SD-36).
+        let live_voltage_set =
+            request[1] == pmu_volt::UNIT_VOLT && request[2] == pmu_volt::FUNC_VOLT_SET_VOLTAGE;
         if !self.ready {
             return Ok(NOT_READY);
         }
@@ -1230,6 +1351,7 @@ impl Transport {
             done: false,
             reply_copy: ReplyCopy::None,
             fixed_surface,
+            live_voltage_set,
         });
         // The pending record ends with this call on every exit: a provider
         // failure inside the wait must not leave it for a later caller's
@@ -1313,7 +1435,10 @@ impl Transport {
     fn sequence_in_use(&self, sequence: u8) -> bool {
         self.pending
             .is_some_and(|pending| pending.sequence == sequence)
-            || Self::cancelled_bit(sequence).is_some_and(|bit| self.cancelled_mask & bit != 0)
+            || Self::cancelled_bit(sequence)
+                .is_some_and(|bit| (self.cancelled_mask | self.cancelled_volt_set_mask) & bit != 0)
+            || self.volt_rail_status_owner == Some(sequence)
+            || self.volt_rail_set_owner == Some(sequence)
     }
 
     /// `_nv028648rm`: successor of the last allocated index, wrapping, skipping
@@ -1330,8 +1455,10 @@ impl Transport {
     }
 
     /// What a cancelled sequence still occupies, which the caller retires;
-    /// `None` when the sequence was not cancelled. The entry is free for the
-    /// id's next use afterwards.
+    /// `None` when the sequence was not cancelled. Clears `cancelled_mask`
+    /// immediately so a partial retirement failure cannot re-retire or
+    /// double-release the slot; fixed-surface and live-voltage tracking clear
+    /// in `release_cancelled_tracking` only after `retire` succeeds.
     fn take_cancelled(&mut self, sequence: u8) -> Option<Slot> {
         let bit = Self::cancelled_bit(sequence)?;
         if self.cancelled_mask & bit == 0 {
@@ -1340,10 +1467,21 @@ impl Transport {
         let offset = self.cancelled_off.get(usize::from(sequence)).copied()?;
         let element = self.cancelled_element.get(usize::from(sequence)).copied()?;
         self.cancelled_mask &= !bit;
-        if self.volt_rail_status_owner == Some(sequence) {
-            self.volt_rail_status_owner = None;
-        }
         Some(Slot::from_element_byte(element, offset))
+    }
+
+    /// Releases fixed-surface and live-voltage-set tracking for `sequence`
+    /// once its matching late reply has cleanly retired.
+    fn release_cancelled_tracking(&mut self, sequence: u8) {
+        if let Some(bit) = Self::cancelled_bit(sequence) {
+            self.cancelled_volt_set_mask &= !bit;
+        }
+        for surface in [FixedSurface::VoltRailStatus, FixedSurface::VoltRailSet] {
+            let owner = self.fixed_surface_owner_mut(surface);
+            if *owner == Some(sequence) {
+                *owner = None;
+            }
+        }
     }
 
     /// `_nv028625rm`: the sequence stays reserved and keeps its command
@@ -1361,6 +1499,9 @@ impl Transport {
         *offset = pending.slot.heap_offset;
         *element = pending.slot.element_byte();
         self.cancelled_mask |= bit;
+        if pending.live_voltage_set {
+            self.cancelled_volt_set_mask |= bit;
+        }
         if let Some(surface) = pending.fixed_surface {
             *self.fixed_surface_owner_mut(surface) = Some(pending.sequence);
         }
