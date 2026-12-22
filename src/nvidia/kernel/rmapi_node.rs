@@ -3537,6 +3537,9 @@ unsafe fn read_vbios_facts(
         facts.perf_test_spec = None;
         facts.vbios_fan_cooler_built = None;
         let mut vbios_pwr_limits = None;
+        // Chip SKU carried by the ACPI `_ROM` image, read in the fallback block below;
+        // the final read imports it and keeps the BAR0 value only when `_ROM` had none.
+        let mut acpi_chip_sku: Option<[u8; 4]> = None;
         // PROM, then ACPI `_ROM`; published after the block (`publish_bios_version`).
         let mut bios = nv_rs_core::rmapi::nvml_ctrl::read_prom_bios_version(&rd);
         if perf_spec_without_bios_version {
@@ -3590,6 +3593,15 @@ unsafe fn read_vbios_facts(
                     && let Some(acpi) = acpi_bver
                 {
                     bios = Some(acpi);
+                    let acpi_sku =
+                        nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(|addr| {
+                            acpi_cache.read32(addr, acpi_fetch)
+                        });
+                    acpi_chip_sku = if acpi_cache.take_read_failure() {
+                        None
+                    } else {
+                        acpi_sku
+                    };
                     let acpi_clocks =
                         nv_rs_core::rmapi::nvml_ctrl::read_prom_vbios_p0_clocks(|addr| {
                             acpi_cache.read32(addr, acpi_fetch)
@@ -3744,9 +3756,12 @@ unsafe fn read_vbios_facts(
             }
         }
         // Set on every activation: an unreadable SKU must not keep the one an earlier
-        // activation of this record read, so it falls back to "896".
-        facts.vbios_chip_sku =
-            nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
+        // activation of this record read, so it falls back to "896". Import the SKU from
+        // the ACPI `_ROM` image when it carried one; the BAR0 read stays as fallback and
+        // never overwrites a successful `_ROM` result.
+        facts.vbios_chip_sku = acpi_chip_sku
+            .or_else(|| nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd))
+            .unwrap_or([0; 4]);
         (bios, vbios_pwr_limits)
     }
 }
@@ -11904,4 +11919,124 @@ fn read_vbios_facts_reads_runtime_perf_spec_without_bios_version() {
     };
     assert_eq!(bios, None);
     assert_eq!(legacy_facts.perf_test_spec, None);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_imports_chip_sku_from_acpi_rom_fallback() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+
+    unsafe extern "C" {
+        fn nv_rs_test_rom_acpi_image_set(img: *const u8);
+    }
+
+    // ACPI `_ROM` image: BIT header at 0x100 with tokens B, P and i; chip SKU "1E3".
+    let mut rom = [0u8; 0x1000];
+    rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+    rom[0x108] = 12;
+    rom[0x109] = 6;
+    rom[0x10a] = 3;
+    prom_token(&mut rom, 0x10c, b'B', 0, 0, 0x200);
+    prom_token(&mut rom, 0x112, b'P', 2, 0x9c, 0x300);
+    prom_token(&mut rom, 0x118, b'i', 2, 0x60, 0x500);
+    let mut sum = 0u8;
+    for byte in &rom[0x100..0x10b] {
+        sum = sum.wrapping_add(*byte);
+    }
+    rom[0x10b] = 0u8.wrapping_sub(sum);
+    put_u32(&mut rom, 0x200, 0x0102_0304);
+    rom[0x204] = 0x02;
+    rom[0x500 + 0x30] = b'1';
+    rom[0x500 + 0x31] = b'E';
+    rom[0x500 + 0x32] = b'3';
+    rom[0x500 + 0x43] = 1;
+
+    // BAR0 PROM: no readable BIT header at all, so version and SKU only exist in `_ROM`.
+    let rd = |_addr: u64| -> u32 { 0 };
+    let try_rd = |_addr: u64| -> Option<u32> { None };
+
+    let mut facts =
+        nv_rs_core::rmapi::gpu::GpuFacts::new(0x1620_00a1, 0x1e30_10de, 0x12ba_10de, 0xa1);
+    let (bios, _) = unsafe {
+        nv_rs_test_rom_acpi_image_set(rom.as_ptr());
+        let read = read_vbios_facts(core::ptr::null_mut(), &mut facts, rd, try_rd, true, None);
+        nv_rs_test_rom_acpi_image_set(core::ptr::null());
+        read
+    };
+    assert_eq!(bios, Some((0x0102_0304, 0x02)));
+    assert_eq!(
+        facts.vbios_chip_sku,
+        *b"1E3\0",
+        "a chip SKU readable only from the ACPI `_ROM` image must be imported"
+    );
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn read_vbios_facts_keeps_bar0_chip_sku_when_acpi_rom_lacks_it() {
+    use crate::rmapi_node::vbios_prom_test_support::{prom_token, put_u32};
+
+    unsafe extern "C" {
+        fn nv_rs_test_rom_acpi_image_set(img: *const u8);
+    }
+
+    // BAR0 PROM: valid BIT header with only the i token (chip SKU "1E8"), no B version,
+    // so activation falls into the ACPI `_ROM` path while the BAR0 SKU read still works.
+    let mut prom = [0u8; 0x1000];
+    prom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+    prom[0x108] = 12;
+    prom[0x109] = 6;
+    prom[0x10a] = 1;
+    prom_token(&mut prom, 0x10c, b'i', 2, 0x60, 0x500);
+    let mut sum = 0u8;
+    for byte in &prom[0x100..0x10b] {
+        sum = sum.wrapping_add(*byte);
+    }
+    prom[0x10b] = 0u8.wrapping_sub(sum);
+    prom[0x500 + 0x30] = b'1';
+    prom[0x500 + 0x31] = b'E';
+    prom[0x500 + 0x32] = b'8';
+
+    // ACPI `_ROM` image: BIT header with a B token only, no i token.
+    let mut rom = [0u8; 0x1000];
+    rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
+    rom[0x108] = 12;
+    rom[0x109] = 6;
+    rom[0x10a] = 1;
+    prom_token(&mut rom, 0x10c, b'B', 0, 0, 0x200);
+    let mut sum = 0u8;
+    for byte in &rom[0x100..0x10b] {
+        sum = sum.wrapping_add(*byte);
+    }
+    rom[0x10b] = 0u8.wrapping_sub(sum);
+    put_u32(&mut rom, 0x200, 0x0506_0708);
+    rom[0x204] = 0x01;
+
+    let rd = |addr: u64| -> u32 {
+        let Some(off) = addr.checked_sub(0x30_0000) else {
+            return 0;
+        };
+        let off = off as usize;
+        if off + 4 <= prom.len() {
+            u32::from_le_bytes([prom[off], prom[off + 1], prom[off + 2], prom[off + 3]])
+        } else {
+            0
+        }
+    };
+    let try_rd = |addr: u64| -> Option<u32> { Some(rd(addr)) };
+
+    let mut facts =
+        nv_rs_core::rmapi::gpu::GpuFacts::new(0x1620_00a1, 0x1e30_10de, 0x12ba_10de, 0xa1);
+    let (bios, _) = unsafe {
+        nv_rs_test_rom_acpi_image_set(rom.as_ptr());
+        let read = read_vbios_facts(core::ptr::null_mut(), &mut facts, rd, try_rd, true, None);
+        nv_rs_test_rom_acpi_image_set(core::ptr::null());
+        read
+    };
+    assert_eq!(bios, Some((0x0506_0708, 0x01)));
+    assert_eq!(
+        facts.vbios_chip_sku,
+        *b"1E8\0",
+        "the BAR0 SKU must survive when the `_ROM` image carries none"
+    );
 }

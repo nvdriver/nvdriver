@@ -149,9 +149,18 @@ int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
+static const uint8_t *test_rom_acpi_image;
+void nv_rs_test_rom_acpi_image_set(const uint8_t *img) { test_rom_acpi_image = img; }
 int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *dst, u32 *status)
 {
-    (void)pci; (void)offset; (void)bytes; (void)dst;
+    (void)pci;
+    if (test_rom_acpi_image && offset == 0 && bytes == 4096) {
+        uint8_t *out = (uint8_t *)dst;
+        for (u32 i = 0; i < bytes; i++)
+            out[i] = test_rom_acpi_image[i];
+        if (status) *status = 0;
+        return 0;
+    }
     if (status) *status = 0xffff;
     return -1;
 }
