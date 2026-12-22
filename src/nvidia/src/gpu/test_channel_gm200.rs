@@ -587,6 +587,31 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         let value = Vram::read32(e, ctx + off);
         e.report(REPORT_COPY + i, value);
     }
+    // Bring-up probe (theory B): if the copied ctx image carries the graphics
+    // class id (0xb197) in a header word, GPCCS/FE may treat the ctx as graphics
+    // and stall at SET_OBJECT(0xb1c0). Scan the copy for 0xb197 dwords and, for
+    // the compute run, rewrite them to the compute class. Report index 221:
+    // match count | first-offset << 16.
+    if class == 0xb1c0 {
+        let mut hits = 0u32;
+        let mut first_off = 0u32;
+        let mut off = 0u64;
+        while off < golden.ctx_bytes {
+            let w = Vram::read32(e, ctx + off);
+            if w == MAXWELL_B {
+                if hits == 0 {
+                    first_off = off as u32;
+                }
+                hits += 1;
+                if hits <= 8 {
+                    Vram::write32(e, ctx + off, 0xb1c0);
+                }
+            }
+            off += 4;
+        }
+        e.report(221, hits | first_off << 16);
+        e.flush();
+    }
     let (mut nonzero, mut mismatches) = (0u32, 0u32);
     let mut off = 0;
     while off < PROBE_SCAN_BYTES.min(golden.ctx_bytes) {
