@@ -5441,6 +5441,24 @@ impl LiveEngine {
                             self.note(0x4d58_0bc1 + 2 * i as u32, w as u32);
                             self.note(0x4d58_0bc2 + 2 * i as u32, (w >> 32) as u32);
                         }
+                        // Bring-up probe: nonzero map of the whole legacy CB span —
+                        // which offsets did the activation actually populate?
+                        {
+                            let mut slot = 0u32;
+                            let mut off = 0u64;
+                            while off < 0x2_0000 && slot < 48 {
+                                let w = self
+                                    .pramin_read64_checked(cb_phys + off)
+                                    .unwrap_or(0);
+                                if w != 0 {
+                                    self.note(0x4d58_0be0 + 2 * slot, off as u32);
+                                    self.note(0x4d58_0be1 + 2 * slot, w as u32);
+                                    slot += 1;
+                                }
+                                off += 8;
+                            }
+                            self.note(0x4d58_0bdf, slot);
+                        }
                     }
                     self.note_va_walk(0x4d58_0b80, pdb_phys, 0x1_1801_0000);
                     if let Ok(w) = mmu_v1::walk_va(0x1_1801_0000, 16) {
