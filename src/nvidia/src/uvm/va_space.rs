@@ -20,6 +20,7 @@ pub use super::channel_stop::{ChannelStop, TreeHold};
 use super::gpu_ops::Unavailable;
 use super::ioctl::{self, errno, get32, get64, put32, put64, uuid, MappingAttributes};
 use super::status;
+use super::table::Table;
 use nv_rs_abi::NvStatus;
 
 pub const PAGE_SIZE: u64 = 0x1000;
@@ -351,6 +352,11 @@ impl UnmapOutcome {
 /// The GPU- and RM-facing half of the module. Method comments name the calls of the stock
 /// module each one stands for; see `analysis/closed-driver-580/uvm.md` for their effects.
 pub trait Backend {
+    /// `len` entries, each from `fill`, for a `VaSpace` table, or `None` when there is no
+    /// memory. The caller holds no spinlock: this may sleep.
+    fn table<T: 'static>(&mut self, len: usize, fill: impl Fn() -> T) -> Option<&'static mut [T]>;
+    /// Frees a table that [`Backend::table`] gave; the caller keeps no reference to it.
+    fn free_table<T: 'static>(&mut self, table: &'static mut [T]);
     /// `uvm_gpu_retain_by_uuid`: `nvUvmInterfaceRegisterGpu`, `GetGpuInfo` and, for the
     /// first user of a GPU, its whole initialization.
     fn retain_gpu(
@@ -896,26 +902,27 @@ pub enum MmState {
 }
 
 /// `uvm_va_space_t`: capacity `R` for ranges, external mappings and range groups each,
-/// `C` for registered channels. A full table answers `NV_ERR_NO_MEMORY`, the status of
-/// the module's failed allocation at the same point.
-#[derive(Clone, Debug)]
+/// `C` for registered channels. Each table is allocated for its first entry. A full table, or
+/// one that could not be allocated, answers `NV_ERR_NO_MEMORY`, the status of the module's
+/// failed allocation at the same point.
+#[derive(Debug)]
 pub struct VaSpace<const R: usize, const C: usize> {
     flags: u64,
     mm_state: MmState,
     /// The ranges in `ranges[..range_count]`, all `Some`, sorted by start; they do not
     /// overlap, so their ends are sorted too. Stock keeps them in a `uvm_range_tree_t`.
-    ranges: [Option<Range>; R],
+    ranges: Table<Option<Range>, R>,
     range_count: usize,
     /// The external mappings in `maps[..map_count]`, sorted by `(gpu, start)`; those of one
     /// GPU do not overlap. Stock keeps them in a `uvm_range_tree_t` per GPU and range.
-    maps: [ExternalMap; R],
+    maps: Table<ExternalMap, R>,
     map_count: usize,
     range_group_counter: u64,
-    range_groups: [u64; R],
-    range_group_prevent_migration: [bool; R],
+    range_groups: Table<u64, R>,
+    range_group_prevent_migration: Table<bool, R>,
     enabled_peers: [u64; 8],
     gpus: [Option<Gpu>; MAX_GPUS],
-    channels: [Option<Channel>; C],
+    channels: Table<Option<Channel>, C>,
     mps_server_id: u64,
     mps_client_server_id: u64,
     tools_event_mask: u64,
@@ -1157,16 +1164,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Self {
             flags,
             mm_state: MmState::Uninitialized,
-            ranges: [None; R],
+            ranges: Table::new(),
             range_count: 0,
-            maps: [NO_MAP; R],
+            maps: Table::new(),
             map_count: 0,
             range_group_counter: 0,
-            range_groups: [0; R],
-            range_group_prevent_migration: [false; R],
+            range_groups: Table::new(),
+            range_group_prevent_migration: Table::new(),
             enabled_peers: [0; 8],
             gpus: [None; MAX_GPUS],
-            channels: [None; C],
+            channels: Table::new(),
             mps_server_id: 0,
             mps_client_server_id: 0,
             tools_event_mask: 0,
@@ -1232,8 +1239,14 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// Allocation of the range object, then `uvm_range_tree_add`.
-    fn insert(&mut self, start: u64, end: u64, kind: RangeKind) -> Result<usize, NvStatus> {
-        if self.range_count == R {
+    fn insert(
+        &mut self,
+        backend: &mut impl Backend,
+        start: u64,
+        end: u64,
+        kind: RangeKind,
+    ) -> Result<usize, NvStatus> {
+        if self.range_count == R || !self.ranges.allocate(backend, || None) {
             return Err(status::NO_MEMORY);
         }
         let index = self.range_lower(start);
@@ -1312,9 +1325,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `uvm_api_create_range_group`.
-    fn create_range_group(&mut self, block: &mut [u8]) -> NvStatus {
+    fn create_range_group(&mut self, backend: &mut impl Backend, block: &mut [u8]) -> NvStatus {
         // The id is taken before the insertion can fail.
         self.range_group_counter += 1;
+        if !self.range_groups.allocate(backend, || 0)
+            || !self
+                .range_group_prevent_migration
+                .allocate(backend, || false)
+        {
+            return status::NO_MEMORY;
+        }
         let Some(idx) = self.range_groups.iter().position(|slot| *slot == 0) else {
             return status::NO_MEMORY;
         };
@@ -1748,7 +1768,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         backend: &mut impl Backend,
         gpu: u8,
     ) -> Result<bool, Unavailable> {
-        for index in 0..C {
+        for index in 0..self.channels.len() {
             let Some(channel) = self.channels[index]
                 .as_ref()
                 .filter(|channel| channel.gpu == gpu)
@@ -1795,7 +1815,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(());
         };
         let keep = self.stop_gpu_channels(backend, gpu)?;
-        for index in 0..C {
+        for index in 0..self.channels.len() {
             if self.channels[index]
                 .as_ref()
                 .is_some_and(|channel| channel.gpu == gpu)
@@ -1863,12 +1883,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     }
 
     /// `uvm_api_create_external_range` -> `uvm_create_external_range`.
-    fn create_external_range(&mut self, block: &[u8]) -> NvStatus {
+    fn create_external_range(&mut self, backend: &mut impl Backend, block: &[u8]) -> NvStatus {
         let (base, length) = (get64(block, 0), get64(block, 8));
         if range_invalid(base, length, PAGE_SIZE_4K) {
             return status::INVALID_ADDRESS;
         }
-        match self.insert(base, base + length - 1, RangeKind::External) {
+        match self.insert(backend, base, base + length - 1, RangeKind::External) {
             Ok(_) => status::OK,
             Err(result) => result,
         }
@@ -2092,6 +2112,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 }
                 if self.map_count == R {
                     backend.external_map_table_full(gpu.id);
+                    result = status::NO_MEMORY;
+                    break;
+                }
+                if !self.maps.allocate(backend, || NO_MAP) {
                     result = status::NO_MEMORY;
                     break;
                 }
@@ -2661,7 +2685,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             return Ok(status::INVALID_ADDRESS);
         }
         let kind = RangeKind::SkedReflected { gpu: Some(gpu.id) };
-        let index = match self.insert(base, base + length - 1, kind) {
+        let index = match self.insert(backend, base, base + length - 1, kind) {
             Ok(index) => index,
             Err(result) => return Ok(result),
         };
@@ -2705,7 +2729,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             read_only: 0,
             owner: None,
         };
-        let index = match self.insert(base, end, empty) {
+        let index = match self.insert(backend, base, end, empty) {
             Ok(index) => index,
             Err(result) => return Ok(result),
         };
@@ -2857,7 +2881,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         {
             result = status::INVALID_CHANNEL;
         }
-        let slot = self.channels.iter().position(Option::is_none);
+        let slot = if self.channels.allocate(backend, || None) {
+            self.channels.iter().position(Option::is_none)
+        } else {
+            None
+        };
         if result == status::OK && slot.is_none() {
             result = status::NO_MEMORY;
         }
@@ -2883,7 +2911,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if result != status::OK {
                     break;
                 }
-                match self.channel_range(gpu.id, &info, resource, base, end) {
+                match self.channel_range(backend, gpu.id, &info, resource, base, end) {
                     Ok((start, new)) => {
                         channel.ranges[index] = start;
                         created[index] = new;
@@ -2972,6 +3000,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     /// otherwise the first hole of the caller's window that fits (`find_va_in_range`).
     fn channel_range(
         &mut self,
+        backend: &mut impl Backend,
         gpu: u8,
         info: &ChannelInfo,
         resource: &ChannelResource,
@@ -3024,7 +3053,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             tsg: info.tsg,
             descriptor: resource.descriptor,
         };
-        self.insert(start, start + resource.size - 1, kind)?;
+        self.insert(backend, start, start + resource.size - 1, kind)?;
         Ok((start, true))
     }
 
@@ -3708,6 +3737,17 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Ok(status::OK)
     }
 
+    /// Frees the tables, forgetting what is left in them.
+    fn free_tables(&mut self, backend: &mut impl Backend) {
+        self.range_count = 0;
+        self.map_count = 0;
+        self.ranges.free(backend);
+        self.maps.free(backend);
+        self.range_groups.free(backend);
+        self.range_group_prevent_migration.free(backend);
+        self.channels.free(backend);
+    }
+
     /// `uvm_va_space_destroy`.
     fn destroy(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
         for gpu in 0..MAX_GPUS as u8 {
@@ -3842,7 +3882,7 @@ pub enum MmTarget<'a, const R: usize, const C: usize> {
 /// in the file object because this crate has no heap; the adapter allocates one `File`
 /// per open.
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum File<const R: usize, const C: usize> {
     /// The per-file latches set at open, which `UVM_INITIALIZE` hands to the VA space:
     /// `r615_uvm_free` ([`File::set_r615_uvm_free`]) and `init_flags_mask`
@@ -3882,6 +3922,7 @@ fn mmap_va_space<const R: usize, const C: usize>(
         return Ok(-errno::EINVAL);
     }
     let result = match va_space.insert(
+        backend,
         start,
         end - 1,
         RangeKind::Managed {
@@ -4121,7 +4162,9 @@ impl<const R: usize, const C: usize> File<R, C> {
     /// `uvm_release`.
     pub fn release(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
         if let Self::VaSpace(va_space) = self {
-            va_space.destroy(backend)?;
+            let destroyed = va_space.destroy(backend);
+            va_space.free_tables(backend);
+            destroyed?;
         }
         *self = Self::open();
         Ok(())
@@ -4317,7 +4360,10 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
 
     pub fn release(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
         if self.kind == 1 {
-            self.va_space.destroy(backend)?;
+            let destroyed = self.va_space.destroy(backend);
+            // The file's memory is freed next whether or not this succeeded.
+            self.va_space.free_tables(backend);
+            destroyed?;
         }
         self.kind = 0;
         Ok(())
@@ -4388,7 +4434,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             | ioctl::UVM_CLEAR_ALL_ACCESS_COUNTERS => status::OK,
             ioctl::UVM_REGISTER_GPU => self.register_gpu(backend, block)?,
             ioctl::UVM_UNREGISTER_GPU => self.unregister_gpu(backend, block)?,
-            ioctl::UVM_CREATE_RANGE_GROUP => self.create_range_group(block),
+            ioctl::UVM_CREATE_RANGE_GROUP => self.create_range_group(backend, block),
             ioctl::UVM_DESTROY_RANGE_GROUP => self.destroy_range_group(block),
             ioctl::UVM_SET_RANGE_GROUP => self.set_range_group(backend, block)?,
             ioctl::UVM_PREVENT_MIGRATION_RANGE_GROUPS => {
@@ -4495,7 +4541,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_UNREGISTER_GPU_VASPACE => self.unregister_gpu_va_space(backend, block)?,
             ioctl::UVM_REGISTER_CHANNEL => self.register_channel(backend, block)?,
             ioctl::UVM_UNREGISTER_CHANNEL => self.unregister_channel(backend, block)?,
-            ioctl::UVM_CREATE_EXTERNAL_RANGE => self.create_external_range(block),
+            ioctl::UVM_CREATE_EXTERNAL_RANGE => self.create_external_range(backend, block),
             ioctl::UVM_MAP_EXTERNAL_ALLOCATION => {
                 self.map_external_allocation(environment, backend, block)?
             }
