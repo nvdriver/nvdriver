@@ -7263,6 +7263,43 @@ impl Engine for LiveEngine {
                     self.note(0x4d58_0e07, sp_lo);
                 }
             }
+            // Probe 10 (2026-12-22): dump slot + template ctx header words
+            // 0x00..0x100 (priv ctl +0x8, priv access map +0xa0..0xa8) and the
+            // shared patch list, once per boot. Notes 0x4d58_1000+i slot header
+            // word i, 0x1100+i template word i, 0x1200+2i patch entry i reg,
+            // 0x1201+2i its value.
+            {
+                use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+                static HEADER_DUMPED: AtomicBool = AtomicBool::new(false);
+                if !HEADER_DUMPED.swap(true, AtomicOrdering::Relaxed) {
+                    if let Some(ctx) = self
+                        .tsg_gr_ctxs
+                        .iter()
+                        .find(|s| s.active && s.group_id == group)
+                        .map(|s| s.vram)
+                    {
+                        for i in 0..64u32 {
+                            let w = self.pramin_read32(ctx + 4 * u64::from(i));
+                            self.note(0x4d58_1000 + i, w);
+                        }
+                    }
+                    if self.gr_ctx_vram != 0 {
+                        for i in 0..64u32 {
+                            let w = self.pramin_read32(self.gr_ctx_vram + 4 * u64::from(i));
+                            self.note(0x4d58_1100 + i, w);
+                        }
+                    }
+                    let (patch, count) = self.legacy_patch;
+                    if patch != 0 {
+                        for i in 0..count {
+                            let reg = self.pramin_read32(patch + 8 * u64::from(i));
+                            let val = self.pramin_read32(patch + 8 * u64::from(i) + 4);
+                            self.note(0x4d58_1200 + 2 * i, reg);
+                            self.note(0x4d58_1201 + 2 * i, val);
+                        }
+                    }
+                }
+            }
             let main_entry = entries.iter().find(|e| e.buffer_id == 0);
             let main_va = main_entry.map_or(0, |e| e.gpu_virt_addr);
             unsafe {
