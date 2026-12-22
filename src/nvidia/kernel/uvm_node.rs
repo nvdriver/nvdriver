@@ -860,7 +860,10 @@ impl SysmemPageTree {
             } else {
                 mmu_v1::Aperture::SystemCoherent
             };
-            return self.write_pte_4k(va, mmu_v1::make_pte(aperture, phys, prot, cached));
+            // Probe (mirrors pr1623 channel_resource_pte): privilege bit on
+            // tree-mapped pages — GPCCS ctx loads may require it. The Dec-21
+            // privilege test was masked by the then-unfixed VOL=1 bug.
+            return self.write_pte_4k(va, mmu_v1::make_pte(aperture, phys, prot, cached) | mmu_v1::PTE_PRIVILEGE_TRUE);
         }
         self.write_pte_4k(
             va,
