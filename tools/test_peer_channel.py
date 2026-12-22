@@ -243,6 +243,13 @@ mod gsp_route {
     CALLS.lock().unwrap().clear();
  }
 """ + function(route,'fn mark_free_reply_lost(') + function(route,'fn group_retry_result(') + function(route,'fn explicit_native_group_free(') + function(route,'fn status(') + function(route,'fn rm_free_object(') + r"""
+ // Record upstream CUDA limit cleanup on both sides of the device FREE.
+ fn disable_cuda_limit_for_teardown(g:&mut Ga10xGpu,gpu:u32,client:u32,dev:Option<u32>){
+    assert_eq!((gpu,client,dev),(g.gpu_id,1,Some(5)));record_rpc(101)
+ }
+ fn stash_pending_cuda_limit_disables(g:&mut Ga10xGpu,gpu:u32,client:u32,dev:Option<u32>){
+    assert_eq!((gpu,client,dev),(g.gpu_id,1,Some(5)));record_rpc(102)
+ }
  pub fn device_close(g:&mut Ga10xGpu, native:bool)->Vec<u32>{
     let mut node=Node{gpus:nv_rs_core::rmapi::system::GpuTable(native),gpu_nice:nv_rs_core::gpu_nice::GpuNiceTable};
     let d=Mirror{owner:0,used:true,gpu:g.gpu_id,client:1,parent:1,object:5,class:0x80,free_reply_lost:false};
@@ -334,10 +341,10 @@ fn check(g:u32,good:bool){
  }
 }
 #[test] fn device_before_client(){
- for (id,on,rpc,expected,good) in [(0x2800,true,Ok((0,16)),vec![42,5,0],true),
-        (0x2900,true,Ok((0,15)),vec![42,5],false),
-        (0x2700,true,Ok((0,16)),vec![5],false),
-        (0x2800,false,Ok((0,16)),vec![5],false)] {
+ for (id,on,rpc,expected,good) in [(0x2800,true,Ok((0,16)),vec![42,101,5,102,0],true),
+        (0x2900,true,Ok((0,15)),vec![42,101,5,102],false),
+        (0x2700,true,Ok((0,16)),vec![101,5,102],false),
+        (0x2800,false,Ok((0,16)),vec![101,5,102],false)] {
     let mut buf=[0u8;16];let mut g=ga10x::get(id).unwrap();
     g.scratch=buf.as_mut_ptr();g.rpc=rpc;g.objs.chan[0].handle=42;
     assert_eq!(gsp_route::device_close(&mut g,on),expected);

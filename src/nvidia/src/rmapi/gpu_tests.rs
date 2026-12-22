@@ -4173,6 +4173,43 @@ fn nvml_complete_parity_controls() {
         status::OK
     );
     assert_eq!(u32::from_le_bytes(acc[8..12].try_into().unwrap()), 1);
+
+    // 10. Accounting PIDs (0x00000b04): exact 16012-byte buffer, count at +16008.
+    let mut pids = [0xa5u8; 16012];
+    pids[0..4].copy_from_slice(&0x0000_0100u32.to_le_bytes());
+    assert_eq!(
+        super::client::get_accounting_pids(&OneGpu, &mut pids),
+        status::OK
+    );
+    assert_eq!(&pids[0..4], &0x0000_0100u32.to_le_bytes());
+    assert!(pids[4..16008].iter().all(|&b| b == 0xa5));
+    assert_eq!(
+        u32::from_le_bytes(pids[16008..16012].try_into().unwrap()),
+        0
+    );
+
+    let mut unknown = [0xa5u8; 16012];
+    unknown[0..4].copy_from_slice(&0x0000_9999u32.to_le_bytes());
+    let unknown_before = unknown;
+    assert_eq!(
+        super::client::get_accounting_pids(&OneGpu, &mut unknown),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(unknown, unknown_before);
+
+    for len in [0usize, 4, 8, 16008, 16016] {
+        let mut short = [0xa5u8; 16016];
+        if len >= 4 {
+            short[0..4].copy_from_slice(&0x0000_0100u32.to_le_bytes());
+        }
+        let before = short;
+        assert_eq!(
+            super::client::get_accounting_pids(&OneGpu, &mut short[..len]),
+            status::INVALID_ARGUMENT,
+            "len {len}"
+        );
+        assert_eq!(short, before, "len {len}");
+    }
 }
 
 /// Stock 580.178.04 on the Quadro RTX 6000 (`10de:1e30`) answers `GPU_GET_INFOROM_OBJECT_VERSION`
@@ -5385,7 +5422,7 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
     use std::collections::BTreeSet;
 
     // 1. Verify 100.0% coverage of all 2,096 unique control IDs in 580.178.04 control_table::METHODS
-    //    across gpu::IMPLEMENTED (2,077) + client::IMPLEMENTED (19 in table) with 0 duplicates.
+    //    across gpu::IMPLEMENTED (2,076) + client::IMPLEMENTED (20 in table) with 0 duplicates.
     let table_ids: BTreeSet<u32> = control_table::METHODS.iter().map(|m| m.id).collect();
     assert_eq!(table_ids.len(), 2096);
 
@@ -5407,8 +5444,8 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
             client_in_table += 1;
         }
     }
-    assert_eq!(gpu::IMPLEMENTED.len(), 2077);
-    assert_eq!(client_in_table, 19);
+    assert_eq!(gpu::IMPLEMENTED.len(), 2076);
+    assert_eq!(client_in_table, 20);
     assert_eq!(seen.len(), 2096);
     assert_eq!(seen, table_ids);
 
@@ -7110,6 +7147,19 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
 }
 
 #[test]
+fn info_v2_short_buffers_are_rejected_without_panic() {
+    // A one-entry request needs the count word and a complete index/value pair.
+    let mut storage = [0xa5; 12];
+    storage[..4].copy_from_slice(&1u32.to_le_bytes());
+    for len in 0..storage.len() {
+        let mut params = storage;
+        assert_eq!(gpu_info_v2(&mut params[..len]), status::INVALID_ARGUMENT);
+        assert_eq!(bus_info_v2(0, &mut params[..len]), status::INVALID_ARGUMENT);
+        assert_eq!(params, storage);
+    }
+}
+
+#[test]
 fn vram_clamp_single_source_agrees_across_fb_info_v2_and_vid_heap_info() {
     use crate::mmu::vram::clamp_vram_bytes;
     use crate::rmapi::memory::VideoRegion;
@@ -7838,7 +7888,25 @@ fn turing_gsp_objects_get_placeholders_and_other_gpus_keep_their_constructors() 
         .is_some_and(|f| f.is_gsp_rm() && !f.is_ga10x()));
     let (st, group) = alloc(&mut node, &who, device, 0xa06c, &zeros);
     assert_eq!(st, 0, "KEPLER_CHANNEL_GROUP_A on a TU116");
-    let (st, _share) = alloc(&mut node, &who, group, 0x9067, &zeros);
+    use super::channel;
+
+    // MULTIPLE_VASPACES has no implicit space. An unknown space and an
+    // impossible SPECIFIED id must report the space failure first.
+    let mut params = [0u8; channel::SHARE_PARAMS];
+    params[..4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+    params[4..8].copy_from_slice(&channel::SHARE_SPECIFIED.to_le_bytes());
+    params[8..].copy_from_slice(&channel::MAX_SUBCONTEXTS.to_le_bytes());
+    assert_eq!(
+        alloc(&mut node, &who, group, 0x9067, &params).0,
+        status::OBJECT_NOT_FOUND.0
+    );
+    let mut vas = [0u8; super::vaspace::PARAMS_BYTES];
+    vas[40..48].copy_from_slice(&0x10_0000u64.to_le_bytes());
+    let (st, space) = alloc(&mut node, &who, device, super::vaspace::CLASS_VASPACE, &vas);
+    assert_eq!(st, 0);
+    params[..4].copy_from_slice(&space.to_le_bytes());
+    params[8..].copy_from_slice(&2u32.to_le_bytes());
+    let (st, _share) = alloc(&mut node, &who, group, 0x9067, &params);
     assert_eq!(st, 0, "FERMI_CONTEXT_SHARE_A");
     let (st, channel) = alloc(&mut node, &who, group, 0xc46f, &zeros);
     assert_eq!(st, 0, "TURING_CHANNEL_GPFIFO_A");
@@ -8085,6 +8153,76 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     crate::rmapi::abi::set_thread_override(None);
     assert_eq!(st_gmc, 0);
     assert!(p_01a3_gmc.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let run_ctrl = |node: &mut Node, obj: u32, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&obj.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+
+    // Every R610-only size stays admitted by the plan (so the GSP route can translate it),
+    // but a native 580 body must not answer it with the 580 layout.
+    for (cmd, size) in [
+        (0x2080_0102u32, 580usize),
+        (0x2080_9019, 12_336),
+        (0x2080_a0a7, 17_676),
+        (0x2080_a0a8, 32_908),
+        (0x2080_a06e, 12),
+        (0x2080_a613, 79_936),
+        (0x2080_a618, 20_000),
+        (0x2080_a61a, 13_840),
+    ] {
+        assert!(crate::rmapi::server::resized_control_matches(
+            cmd,
+            size as u32
+        ));
+        let mut params = std::vec![0xffu8; size];
+        assert_eq!(
+            run_ctrl(&mut node, subdev, cmd, &mut params),
+            status::NOT_SUPPORTED.0,
+            "R610 size {size} of {cmd:#x} must be refused on the native path"
+        );
+    }
+
+    // The 580 table sizes still reach their native bodies and succeed (not refused as
+    // R610-only, not rejected by the plan).
+    let mut info580 = std::vec![0u8; 564];
+    info580[0..4].copy_from_slice(&1u32.to_le_bytes());
+    info580[4..8].copy_from_slice(&0x11u32.to_le_bytes());
+    assert_eq!(
+        run_ctrl(&mut node, subdev, 0x2080_0102, &mut info580),
+        status::OK.0
+    );
+    let mut a06e580 = std::vec![0u8; 1];
+    assert_eq!(
+        run_ctrl(&mut node, subdev, 0x2080_a06e, &mut a06e580),
+        status::OK.0
+    );
 }
 
 #[test]
@@ -27101,4 +27239,78 @@ fn passthru_virtualization_mode_matches_580_rm() {
     assert_eq!(word(&params, 0), 1); // NV0080_CTRL_GPU_VIRTUALIZATION_MODE_PASSTHROUGH
     assert_eq!(params[4], 0); // isGridBuild = false
     assert_eq!(&params[5..8], &[0xff, 0xff, 0xff]);
+}
+
+#[test]
+fn fb_info_v2_gsp_gpu_without_topology_does_not_guess_gv100_hbm2() {
+    let bars = PciBars {
+        bar0: 0xde00_0000,
+        bar0_size: 0x100_0000,
+        bar1: 0x40_0000_0000,
+        bar1_size: 0x1000_0000,
+        bar2: 0,
+        bar2_size: 0,
+    };
+    // TU102 Quadro RTX 6000 (10de:1e30), 24 GiB, no board topology recorded: bus width and
+    // RAM type must be NOT_SUPPORTED, not GV100 HBM2's 0x1000 / 0xf defaults.
+    let tu102 = GpuFacts::new(0x1620_00a1, 0x1e30_10de, 0x12ba_10de, 0xa1);
+    assert!(!tu102.is_ga10x());
+    assert!(tu102.uses_gsp_rm());
+    assert!(tu102.fb_topology.is_none());
+    for idx in [0x0bu32, 0x0du32, 0x14, 0x1b, 0x22, 0x23, 0x2b] {
+        let mut params = [0u8; 4 + 4 + 8];
+        params[0..4].copy_from_slice(&1u32.to_le_bytes());
+        params[4..8].copy_from_slice(&idx.to_le_bytes());
+        assert_eq!(
+            fb_info_v2_for_gpu(&tu102, &bars, 0x6_0000_0000, 0, &mut params),
+            status::NOT_SUPPORTED,
+            "index {idx:#x}"
+        );
+        assert_eq!(u32::from_le_bytes(params[8..12].try_into().unwrap()), 0);
+    }
+    // HBM2 tip index 0xd is not synthesized either.
+    let mut hbm = [0u8; 16];
+    hbm[0..4].copy_from_slice(&1u32.to_le_bytes());
+    hbm[4..8].copy_from_slice(&0xdu32.to_le_bytes());
+    assert_eq!(
+        fb_info_v2_for_gpu(&tu102, &bars, 0x6_0000_0000, 0, &mut hbm),
+        status::NOT_SUPPORTED
+    );
+
+    // A recorded board topology is still answered on the same Turing facts.
+    let mut with_topo = tu102;
+    with_topo.fb_topology = Some(FbTopology {
+        bus_width: 384,
+        ram_type: 0x09,
+        fbp_count: 12,
+        fbp_mask: 0xfff,
+        ltc_count: 12,
+        ltc_mask: 0xfff,
+        lts_count: 96,
+        l2_size: 0x60_0000,
+        bank_swizzle_alignment: None,
+    });
+    let mut bus = [0u8; 16];
+    bus[0..4].copy_from_slice(&1u32.to_le_bytes());
+    bus[4..8].copy_from_slice(&0xbu32.to_le_bytes());
+    assert_eq!(
+        fb_info_v2_for_gpu(&with_topo, &bars, 0x6_0000_0000, 0, &mut bus),
+        status::OK
+    );
+    assert_eq!(u32::from_le_bytes(bus[8..12].try_into().unwrap()), 384);
+
+    // Pre-GSP GP102 keeps its register/GV100-fallback geometry path.
+    let p40 = GpuFacts::new(0x1320_00a1, 0x1b38_10de, 0x11a2_10de, 0xa1);
+    assert!(!p40.uses_gsp_rm());
+    let mut legacy = [0u8; 16];
+    legacy[0..4].copy_from_slice(&1u32.to_le_bytes());
+    legacy[4..8].copy_from_slice(&0xbu32.to_le_bytes());
+    assert_eq!(
+        fb_info_v2_for_gpu(&p40, &bars, 0x6_0000_0000, 0, &mut legacy),
+        status::OK
+    );
+    assert_eq!(
+        u32::from_le_bytes(legacy[8..12].try_into().unwrap()),
+        0x1000
+    );
 }
