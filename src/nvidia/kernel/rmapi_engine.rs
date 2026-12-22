@@ -11883,25 +11883,23 @@ impl Engine for LiveEngine {
         }) {
             return status::STATE_IN_USE;
         }
-        self.record_channel(channel);
-        let reg = CCSR_BASE + 4 + 8 * u64::from(channel);
-        let cur = self.rd32(reg);
-        if self.arch_mode.is_legacy_8b_runlist() && !self.arch_mode.is_pascal() {
-            self.exec_legacy_mmio(legacy_fifo::ccsr_enable_mmio(channel, cur));
-        } else {
-            self.wr32(reg, cur | 0x400);
-        }
-        let _ = self.rd32(reg);
+        let enabled = self.enable_channel_checked(channel);
         for b in self.bound_gr_instances.iter_mut() {
             if b.channel == channel
                 && b.instance_addr == instance.address
                 && b.instance_aperture == instance.aperture
             {
-                b.rollback_enable_on_preempt_fail = false;
                 b.disable_confirmed = false;
+                if enabled {
+                    b.rollback_enable_on_preempt_fail = false;
+                }
             }
         }
-        status::OK
+        if enabled {
+            status::OK
+        } else {
+            status::INVALID_STATE
+        }
     }
 
     fn disable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
@@ -28905,6 +28903,33 @@ mod tests {
         mock.with(|m| m.fail_ccsr_enable_write = None);
         assert!(!eng.try_evict_pending_gr_instances(9, Some(&DisabledOwner)));
         assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(0));
+        assert!(!eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+
+        // Pass 4: `LiveEngine::enable` must verify the CCSR enable write/readback before
+        // clearing a pending `rollback_enable_on_preempt_fail` obligation. If direct enable fails
+        // (write fault or unconfirmed bit-0 readback), the obligation stays pending so a later
+        // eviction retry can still restore ch6 once CCSR recovers; once `enable` succeeds, it
+        // clears the obligation.
+        assert_eq!(eng.enable(0x100, 6, inst6), status::OK);
+        mock.with(|m| m.fail_ccsr_enable_write = Some(ccsr6));
+        assert!(!eng.try_evict_pending_gr_instances(9, Some(&AllSurvivingOwner)));
+        assert!(eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        mock.with(|m| m.fail_ccsr_enable_write = Some(ccsr6));
+        assert_eq!(eng.enable(0x100, 6, inst6), status::INVALID_STATE);
+        assert!(eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        mock.with(|m| m.fail_ccsr_enable_readback = Some(ccsr6));
+        assert_eq!(eng.enable(0x100, 6, inst6), status::INVALID_STATE);
+        assert!(eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        // Recovery via retry succeeds because the obligation was preserved.
+        assert!(!eng.try_evict_pending_gr_instances(9, Some(&AllSurvivingOwner)));
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(1));
+        assert!(!eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        // And a confirmed direct `LiveEngine::enable` clears a pending obligation.
+        mock.with(|m| m.fail_ccsr_enable_write = Some(ccsr6));
+        assert!(!eng.try_evict_pending_gr_instances(9, Some(&AllSurvivingOwner)));
+        assert!(eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
+        assert_eq!(eng.enable(0x100, 6, inst6), status::OK);
+        assert_eq!(mock.with(|m| m.pci_read32(ccsr6)), Ok(1));
         assert!(!eng.bound_gr_instances.as_slice()[2].rollback_enable_on_preempt_fail);
         eng.clear_and_free();
     }
