@@ -6,6 +6,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <string.h>
 #include "linux/types.h"
 
 struct nv_rs_irq_ops;
@@ -626,10 +627,28 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_reset_in_flight; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
-UNEXPECTED_KERNEL_CALL(u64, nv_rs_uvm_cpu_to_dma, u32, void *)
+/* managed mmap: identity DMA; chunk allocation with an injectable failure after half of one chunk */
+u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu) { (void)gpu_id; return (uintptr_t)cpu; }
+u32 test_uvm_insert_calls;
+u32 test_uvm_insert_fail_call; /* 1-based, 0 never */
+int nv_rs_uvm_alloc_insert_pages(void *vma, u64 addr, void **cpu_out, u32 count)
+{
+    bool fail = ++test_uvm_insert_calls == test_uvm_insert_fail_call;
+    u32 i, n = fail ? count / 2 : count;
+
+    (void)addr;
+    if (!vma || !count || count > 64)
+        abort();
+    for (i = 0; i < n; i++) {
+        if (cpu_out[i] || !(cpu_out[i] = aligned_alloc(4096, 4096)))
+            abort();
+        memset(cpu_out[i], 0, 4096);
+    }
+    return fail ? -ENOMEM : 0;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_uvm_insert_page, void *, u64, void *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_cond_resched, void)
-UNEXPECTED_KERNEL_CALL(u64, nv_rs_uvm_eager_budget_bytes, void)
+void nv_rs_uvm_cond_resched(void) {}
+u64 nv_rs_uvm_eager_budget_bytes(void) { return 1ull << 30; }
 
 static u32 test_os_pages_uc_calls;
 static u32 test_os_pages_wc_calls;
