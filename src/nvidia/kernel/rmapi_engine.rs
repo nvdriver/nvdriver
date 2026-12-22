@@ -4799,6 +4799,15 @@ impl LiveEngine {
                 let value = nv_rs_core::gpu::gr_golden::Io::read32(self, reg);
                 nv_rs_bringup_note(pci, 0x4d58_0be0 + i as u32, value);
             }
+            // Probe 4: FE ctxsw user-state in the working post-create state.
+            nv_rs_bringup_note(
+                pci,
+                0x4d58_0bf9,
+                nv_rs_core::gpu::gr_golden::Io::read32(
+                    self,
+                    nv_rs_core::gpu::gr_golden::FE_CTXSW_USER_STATE,
+                ),
+            );
             if let Some(ctx) = ctx_vram {
                 let mut first = 0xffff_ffffu32;
                 let mut count = 0u32;
@@ -5442,7 +5451,54 @@ impl LiveEngine {
                     // Bring-up probe: GR interrupt + FE ctxsw state.
                     self.note(0x4d58_0b30, self.rd32(0x40_0100));
                     self.note(0x4d58_0b31, self.rd32(0x40_4154));
-                    self.note(0x4d58_0b32, self.rd32(0x40_4170));
+                    let user_state_poll = self.rd32(0x40_4170);
+                    self.note(0x4d58_0b32, user_state_poll);
+                    // Probe 4 (2026-12-22): one-shot full FE ctxsw_reset in the
+                    // poll path, after any FECS load of the slot ctx (probe 2 at
+                    // promote was negative — likely pre-load). Re-write runtime
+                    // CB regs afterwards since ctxsw_reset/load may clear them.
+                    // 0x4d58_0bf5 = ctxsw_reset status, 0x4d58_0bf6 = user-state
+                    // after, 0x4d58_0bf8 = METHOD_ADDR (0x404488) after.
+                    {
+                        use core::sync::atomic::AtomicBool;
+                        static CTXSW_TRIED: AtomicBool = AtomicBool::new(false);
+                        if user_state_poll == 0
+                            && !CTXSW_TRIED.swap(true, Ordering::Relaxed)
+                        {
+                            let st = nv_rs_core::gpu::gr_golden::ctxsw_reset(self);
+                            self.note(0x4d58_0bf5, st.0);
+                            self.note(0x4d58_0bf6, self.rd32(0x40_4170));
+                            {
+                                use nv_rs_core::gpu::gr_golden::Io as _;
+                                let base = (LEGACY_GLOBALS_VA >> 8) as u32;
+                                let _ =
+                                    <Self as nv_rs_core::gpu::gr_golden::Io>::write32(
+                                        self,
+                                        0x40_8004,
+                                        base,
+                                    );
+                                let _ =
+                                    <Self as nv_rs_core::gpu::gr_golden::Io>::write32(
+                                        self,
+                                        0x40_8008,
+                                        0x8000_0030,
+                                    );
+                                let _ =
+                                    <Self as nv_rs_core::gpu::gr_golden::Io>::write32(
+                                        self,
+                                        0x41_8e24,
+                                        base,
+                                    );
+                                let _ =
+                                    <Self as nv_rs_core::gpu::gr_golden::Io>::write32(
+                                        self,
+                                        0x41_8e28,
+                                        0x8000_0030,
+                                    );
+                            }
+                            self.note(0x4d58_0bf8, self.rd32(0x40_4488));
+                        }
+                    }
                     // Bring-up probe: FE bundle/method pointers (load progress).
                     self.note(0x4d58_0b33, self.rd32(0x40_0200));
                     self.note(0x4d58_0b34, self.rd32(0x40_4488));
