@@ -380,12 +380,16 @@ pub fn push_words_class(gr_sem_va: u64, host_sem_va: u64, class: u32) -> [u32; P
         words[at..at + chunk.len()].copy_from_slice(chunk);
         at += chunk.len();
     };
+    // Bring-up probe: libcuda binds compute on subchannel 1 (PB0 headers
+    // 0x20012000 decode subch=1); mirror that for the compute class so the test
+    // channel isolates class handling from subchannel choice.
+    let subch = if class == 0xb1c0 { 1 } else { 0 };
     put(&host(host_sem_va, HOST_PAYLOAD, HOST_RELEASE));
     put(&mark(0));
-    put(&[method(0, 0, 1), class]);
+    put(&[method(subch, 0, 1), class]);
     put(&mark(1));
     put(&[
-        method(0, 0x1b00, 4),
+        method(subch, 0x1b00, 4),
         (gr_sem_va >> 32) as u32 & 0xff,
         gr_sem_va as u32,
         GR_PAYLOAD,
