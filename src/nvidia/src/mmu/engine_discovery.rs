@@ -766,7 +766,12 @@ pub fn observe_hardware_activity<B: RegisterIo>(
     let current_context = io.read32(GR_CUR_CTX).map_err(Error::Backend)?;
     let activity_pending = io.read32(GR_ACTIVITY_PENDING).map_err(Error::Backend)?;
     let status_refresh = io.read32(GR_STATUS_REFRESH).map_err(Error::Backend)?;
-    for value in [pmc_enable, current_context, activity_pending, status_refresh] {
+    for value in [
+        pmc_enable,
+        current_context,
+        activity_pending,
+        status_refresh,
+    ] {
         if crate::gpu::bar0_poll::is_pri_fault_word(value) {
             return Err(Error::RegisterFault);
         }
@@ -1173,7 +1178,10 @@ mod tests {
         };
         assert!(matches!(
             observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
-            Ok(HardwareActivity::UnknownEngine { device_type: 99, .. })
+            Ok(HardwareActivity::UnknownEngine {
+                device_type: 99,
+                ..
+            })
         ));
     }
 
