@@ -728,3 +728,14 @@ GP_GET = 1). Poll-time VA walks all decode valid now: GPFIFO VA 0x200000000,
 pushbuffer page 0x202b00000, main_va -> slot phys 0xdc073000, bundle
 0x118010000, semaphore VA. Next: probe 11 dumps GPFIFO entries 0..3 and the
 entry0/entry1 pushbuffer heads. Host restored golden after the run.
+
+Probe 11 (`2b3ada28`, module `2026-12-22-1848`) and probe 12 (`c7f60c30`, module
+`2026-12-22-1853`): GPFIFO/pushbuffer dump probes, both void. Probe 11 fired on
+the first poll and probe 12 at 18:53:54 despite the `main_va_poll != 0` /
+GP_PUT >= 1 gate: both translated `gpfifo_va` through a non-libcuda channel's
+PDB, yielding phys 0xffc00000 (past the 3584 MiB VRAM limit) and PRI-fault
+entry reads (0xbad0ac46...); decoded-entry count 0. The CCSR channel visible
+at early polls is not the libcuda compute channel (or its instance PDB is not
+the runtime tree). Probe 13 additionally gates on `pdb_phys ==
+legacy_tree_root`. Stall unchanged in both runs (`CU SMOKE rc=124`). Host
+restored golden after each run.

@@ -5410,7 +5410,12 @@ impl LiveEngine {
                     // >= 1, then dump GPFIFO entries 0..3 and entry0/entry1
                     // pushbuffer heads once. Notes as probe 11; 1302 = entries
                     // decoded count, 1303 = gp_phys valid.
-                    if main_va_poll != 0 && self.pramin_read32(userd + 0x8c) >= 1 {
+                    let tree_root13 = unsafe { crate::uvm_node::legacy_tree_root(self.gpu_id) };
+                    if main_va_poll != 0
+                        && tree_root13 != 0
+                        && pdb_phys == tree_root13
+                        && self.pramin_read32(userd + 0x8c) >= 1
+                    {
                         use core::sync::atomic::AtomicBool;
                         static PFIFO_DUMPED: AtomicBool = AtomicBool::new(false);
                         if !PFIFO_DUMPED.swap(true, Ordering::Relaxed) {
@@ -5435,6 +5440,14 @@ impl LiveEngine {
                             };
                             let gp_phys = translate(gpfifo_va);
                             self.note(0x4d58_1303, u32::from(gp_phys != u64::MAX));
+                            self.note(0x4d58_1304, (pdb_phys >> 12) as u32);
+                            self.note(0x4d58_1305, (tree_root13 >> 12) as u32);
+                            self.note(0x4d58_1306, (gpfifo_va >> 12) as u32);
+                            self.note(
+                                0x4d58_1307,
+                                self.pramin_read32(userd + 0x8c)
+                                    | (self.pramin_read32(userd + 0x88) << 16),
+                            );
                             self.note(0x4d58_1300, gp_phys as u32);
                             self.note(0x4d58_1301, (gp_phys >> 32) as u32);
                             let mut entry_va = [0u64; 2];
