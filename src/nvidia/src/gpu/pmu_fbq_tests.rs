@@ -2343,23 +2343,36 @@ fn sd36_public_detach_wait_drains_a_corrupt_late_frame() {
 
 #[test]
 fn sd36_late_corruption_preserves_an_unrelated_waiters_reply_and_evidence() {
-    let (mut io, mut transport) = EventModel::gated();
-    sd36_timeout(&mut io.inner, &mut transport, true, None);
-    let held_free = command_free(&transport);
-    // Stage the old owner's corrupt frame after the new command's clean
-    // reply. Both are read in the new owner's reply wait.
-    let head = sd36_stage_trailing(&mut io.inner, 1, (0, 0, 2, 0, 0, 1, 4));
-    io.inner.replies = vec![(io.inner.passes + 1, head, 1, 0, 0, 0, 4)];
-    let (outcome, fan_reply) = run_checked(&mut transport, &mut io, &mut hshub_update());
-    assert_eq!(
-        outcome,
-        outcome_of(Ok(NvStatus::OK), true, ReplyCopy::CallerFull, true)
-    );
-    assert_eq!(fan_reply, PmuFanLoadReply::Uncertain(0x8000_0000));
-    assert_eq!(sd36_owners(&transport), (1 << 1, None, None));
-    assert_eq!(transport.cancelled_mask, 1 << 1);
-    assert_eq!(command_free(&transport), held_free);
-    assert!(!transport.in_poll);
+    for (mut request, [(first_seq, mut first), (second_seq, second)]) in [
+        (
+            hshub_update().to_vec(),
+            [(2, (0, 0, 1, 0, 0, 0, 4)), (1, (0, 0, 2, 0, 0, 1, 4))],
+        ),
+        (
+            sd36_request(true, None).0,
+            // The first frame carries a damaged number. The voltage waiter
+            // still expects the next consumed slot's number, 2.
+            [(1, (0, 0, 9, 0, 0, 1, 4)), (2, (0, 0, 2, 0, 0, 0, 4))],
+        ),
+    ] {
+        let (mut io, mut transport) = EventModel::gated();
+        sd36_timeout(&mut io.inner, &mut transport, true, None);
+        let held_free = command_free(&transport);
+        first.0 = io.inner.passes + 1;
+        first.1 = sd36_stage_trailing(&mut io.inner, second_seq, second);
+        io.inner.reply_sequence = Some(first_seq);
+        io.inner.replies = vec![first];
+        let (outcome, fan_reply) = run_checked(&mut transport, &mut io, &mut request);
+        assert_eq!(
+            outcome,
+            outcome_of(Ok(NvStatus::OK), true, ReplyCopy::CallerFull, true)
+        );
+        assert_eq!(fan_reply, PmuFanLoadReply::Uncertain(0x8000_0000));
+        assert_eq!(sd36_owners(&transport), (1 << 1, None, None));
+        assert_eq!(transport.cancelled_mask, 1 << 1);
+        assert_eq!(command_free(&transport), held_free);
+        assert!(!transport.in_poll);
+    }
 }
 
 #[test]

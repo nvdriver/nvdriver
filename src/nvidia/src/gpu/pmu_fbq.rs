@@ -930,7 +930,8 @@ impl Transport {
             let mut element = [0u8; MESSAGE_ELEMENT as usize];
             io.surface_read(MSGQ_OFFSET + position * MESSAGE_ELEMENT, &mut element)?;
             let message = MessageElement::parse(&element);
-            let frame_irregular = message.number != self.next_number || !message.checksum_ok;
+            let expected_number = self.next_number;
+            let frame_irregular = message.number != expected_number || !message.checksum_ok;
             if frame_irregular {
                 self.irregular_messages = self.irregular_messages.saturating_add(1);
                 self.execute_irregular = true;
@@ -1007,6 +1008,11 @@ impl Transport {
                     // `try_acquire_*` refuse immediately with
                     // `Err(INVALID_STATE)`.
                     if frame_irregular && self.is_cancelled_mutating_voltage_owner(sequence) {
+                        if !message.checksum_ok {
+                            // The queue consumed one slot. Advance from the
+                            // expected number because the wire number may be damaged.
+                            self.next_number = expected_number.wrapping_add(1);
+                        }
                         if self.in_poll {
                             continue;
                         }
