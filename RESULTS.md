@@ -739,3 +739,14 @@ at early polls is not the libcuda compute channel (or its instance PDB is not
 the runtime tree). Probe 13 additionally gates on `pdb_phys ==
 legacy_tree_root`. Stall unchanged in both runs (`CU SMOKE rc=124`). Host
 restored golden after each run.
+
+Probe 13 (`f5ad74eb`, module `2026-12-22-1859`): the tree-root gate fired at
+the stall (19:00:01: pdb = tree root 0xdc306000, gpfifo_va 0x200000000,
+GP_PUT = GP_GET = 1), and translate agrees with `note_va_walk` at the same
+poll: the GPFIFO PTE points at phys 0xffc00000 (raw PTE
+0x00000004_00ffc003, aperture SysMemCoh) — the top 4 MiB of the 4 GiB FB,
+past our 3584 MiB limit, where PRAMIN reads return PRI-fault words
+(0xbad0ac46...) instead of data. So probes 11-13 are void on the read path,
+not the gate. Probe 14 reads the GPFIFO and pushbuffers through BAR1
+(`bar1_bringup::read_vram32`). Stall unchanged (`CU SMOKE rc=124`). Host
+restored golden after the run.

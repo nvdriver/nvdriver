@@ -5438,6 +5438,17 @@ impl LiveEngine {
                                     u64::MAX
                                 }
                             };
+                            // Probe 14: PRAMIN faults at gpfifo phys
+                            // 0xffc00000 (top of FB); read GPFIFO + pushbuffers
+                            // through BAR1 instead.
+                            let read32 = |phys: u64| -> u32 {
+                                let mut v = 0u32;
+                                if crate::bar1_bringup::read_vram32(self.pci, phys, &mut v) {
+                                    v
+                                } else {
+                                    0xffff_ffff
+                                }
+                            };
                             let gp_phys = translate(gpfifo_va);
                             self.note(0x4d58_1303, u32::from(gp_phys != u64::MAX));
                             self.note(0x4d58_1304, (pdb_phys >> 12) as u32);
@@ -5454,8 +5465,8 @@ impl LiveEngine {
                             let mut decoded = 0u32;
                             if gp_phys != u64::MAX {
                                 for e in 0..4u64 {
-                                    let w0 = self.pramin_read32(gp_phys + 8 * e);
-                                    let w1 = self.pramin_read32(gp_phys + 8 * e + 4);
+                                    let w0 = read32(gp_phys + 8 * e);
+                                    let w1 = read32(gp_phys + 8 * e + 4);
                                     self.note(0x4d58_1310 + 2 * e as u32, w0);
                                     self.note(0x4d58_1311 + 2 * e as u32, w1);
                                     if (w0 & 0xfff0_0000) != 0xbad0_0000 {
@@ -5480,7 +5491,7 @@ impl LiveEngine {
                                     self.note(walk_id + 0x21, (phys >> 32) as u32);
                                     if phys != u64::MAX {
                                         for i in 0..32u64 {
-                                            let w = self.pramin_read32(phys + 4 * i);
+                                            let w = read32(phys + 4 * i);
                                             self.note(words_id + i as u32, w);
                                         }
                                     }
