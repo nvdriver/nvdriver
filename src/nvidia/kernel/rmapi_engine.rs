@@ -3484,6 +3484,33 @@ impl LiveEngine {
         }
         self.pramin_write32(ctx + 0x10, count);
         self.flush_bus();
+        // Probe (2026-12-22): scan slot image for bundle-CB save words.
+        // 0x4d58_0bf0 = first offset of 0x80000030, 0x4d58_0bf1 = count,
+        // 0x4d58_0bf2 = first offset of 0x00040450 (creation base word).
+        {
+            let bytes = self.gr_ctx_sizes[0].size;
+            let mut first_sz = 0xffff_ffffu32;
+            let mut cnt_sz = 0u32;
+            let mut first_base = 0xffff_ffffu32;
+            let mut off = 0u64;
+            while off + 4 <= bytes {
+                let w = self.pramin_read32(ctx + off);
+                if w == 0x8000_0030 {
+                    if first_sz == 0xffff_ffff {
+                        first_sz = off as u32;
+                    }
+                    cnt_sz += 1;
+                } else if w == 0x0004_0450 && first_base == 0xffff_ffff {
+                    first_base = off as u32;
+                }
+                off += 4;
+            }
+            unsafe {
+                nv_rs_bringup_note(self.pci, 0x4d58_0bf0, first_sz);
+                nv_rs_bringup_note(self.pci, 0x4d58_0bf1, cnt_sz);
+                nv_rs_bringup_note(self.pci, 0x4d58_0bf2, first_base);
+            }
+        }
     }
 
     pub fn gr_context_buffer_for_group(
@@ -7095,23 +7122,19 @@ impl Engine for LiveEngine {
                 .iter()
                 .any(|e| e.buffer_id == 0 && e.gpu_virt_addr != 0)
         {
-            // Bring-up probe (gm204-cuctx-stall-audit discriminator 1): run the full
-            // FE ctxsw engage sequence (`_nv031734rm`) on the runtime path at promote;
-            // it has only run at golden creation, and FE_CTXSW_USER_STATE reads 0 in
-            // every libcuda poll. Notes 0x4d58_01d0/1/2 = user-state before/status/after.
+            // Probe (2026-12-22): re-program bundle-CB regs with RUNTIME values.
+            // Golden creation wrote them with the golden-space VA (0x4045000);
+            // FECS load of the slot ctx may restore those (wrong-space) values
+            // or clear them (poll reads base=0/size enable=0 at stall). Writing
+            // the legacy-globals VA here tests whether FE bundle fetch then works.
             {
-                let before = nv_rs_core::gpu::gr_golden::Io::read32(
-                    self,
-                    nv_rs_core::gpu::gr_golden::FE_CTXSW_USER_STATE,
-                );
-                self.note(0x4d58_01d0, before);
-                let st = nv_rs_core::gpu::gr_golden::ctxsw_reset(self);
-                self.note(0x4d58_01d1, st.0);
-                let after = nv_rs_core::gpu::gr_golden::Io::read32(
-                    self,
-                    nv_rs_core::gpu::gr_golden::FE_CTXSW_USER_STATE,
-                );
-                self.note(0x4d58_01d2, after);
+                use nv_rs_core::gpu::gr_golden::Io as _;
+                let base = (LEGACY_GLOBALS_VA >> 8) as u32;
+                let _ = <Self as nv_rs_core::gpu::gr_golden::Io>::write32(self, 0x40_8004, base);
+                let _ = <Self as nv_rs_core::gpu::gr_golden::Io>::write32(self, 0x40_8008, 0x8000_0030);
+                let _ = <Self as nv_rs_core::gpu::gr_golden::Io>::write32(self, 0x41_8e24, base);
+                let _ = <Self as nv_rs_core::gpu::gr_golden::Io>::write32(self, 0x41_8e28, 0x8000_0030);
+                self.note(0x4d58_01d0, base);
             }
             // Maxwell: the group's main context is a golden copy; point its header at the
             // shared patch list (`_nv033190rm` header words, as the test channel).
