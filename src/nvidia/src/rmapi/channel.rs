@@ -3426,13 +3426,28 @@ impl<A: RmAlloc> Table<A> {
                 || ch.unbind_rollback_pending
                 || ch.runlist_removal_state != 0
         }) || self.group(client, group).is_some_and(|g| {
-            self.channels.iter().flatten().any(|ch| {
-                ch.retire_pending
-                    && ch.gpu == g.gpu
-                    && ch.group_id == g.id
-                    && (ch.disable_rollback_pending || ch.unbind_rollback_pending)
-            })
+            self.has_retiring_group_member(g.gpu, g.id)
+                && (self
+                    .members(client, group)
+                    .all(|m| !m.bound && !m.on_runlist)
+                    || self.channels.iter().flatten().any(|ch| {
+                        ch.retire_pending
+                            && ch.gpu == g.gpu
+                            && ch.group_id == g.id
+                            && (ch.disable_rollback_pending || ch.unbind_rollback_pending)
+                    }))
         })
+    }
+
+    fn record_failed_member_reenable(&mut self, client: u32, group: u32, idx: usize) {
+        if let Some(ch) = self.channels[idx].as_mut() {
+            ch.enabled = false;
+            ch.enable_staged = false;
+            ch.disable_rollback_pending = true;
+        }
+        if let Some(g) = self.group_mut(client, group) {
+            g.schedule_pending = true;
+        }
     }
 
     fn clear_group_in_use_if_cleanup_idle(
@@ -4986,9 +5001,21 @@ impl<A: RmAlloc> Table<A> {
             let _ = engine.disable(group.gpu, member.id);
         }
         let result = engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout));
-        for member in self.members(client, handle).take(count) {
-            if member.enabled {
-                let _ = engine.enable(group.gpu, member.id, member.instance);
+        let mut seen = 0usize;
+        for idx in 0..self.channels.len() {
+            if seen >= count {
+                break;
+            }
+            let Some(member) = self.channels[idx] else {
+                continue;
+            };
+            if member.retire_pending || member.client != client || member.group != handle {
+                continue;
+            }
+            seen += 1;
+            if member.enabled && engine.enable(group.gpu, member.id, member.instance) != status::OK
+            {
+                self.record_failed_member_reenable(client, handle, idx);
             }
         }
         result
@@ -6049,12 +6076,30 @@ impl<A: RmAlloc> Table<A> {
         }
         engine.bus_flush(gpu);
         if several && !flag_3b0 {
-            self.for_each_member_in_order(client, group_handle, count, |member| {
-                engine.channel_status(gpu, member.id);
-                if member.enabled && member.id != id {
-                    let _ = engine.enable(gpu, member.id, member.instance);
+            let mut prev: Option<u32> = None;
+            for _ in 0..count {
+                let next = self
+                    .channels
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, slot)| slot.as_ref().map(|ch| (i, ch)))
+                    .filter(|(_, ch)| {
+                        !ch.retire_pending
+                            && ch.client == client
+                            && ch.group == group_handle
+                            && prev.is_none_or(|p| ch.cid > p)
+                    })
+                    .min_by_key(|(_, ch)| ch.cid)
+                    .map(|(i, ch)| (i, ch.cid, ch.id, ch.enabled, ch.instance));
+                let Some((m_idx, cid, m_id, m_enabled, m_inst)) = next else {
+                    break;
+                };
+                prev = Some(cid);
+                engine.channel_status(gpu, m_id);
+                if m_enabled && m_id != id && engine.enable(gpu, m_id, m_inst) != status::OK {
+                    self.record_failed_member_reenable(client, group_handle, m_idx);
                 }
-            });
+            }
             if let Some(group_id) = group_id {
                 let _ = engine.preempt_group(gpu, group_id, false, None);
             }
@@ -7702,6 +7747,92 @@ mod unit_tests {
         assert!(t10.channel(client, ch_a).unwrap().on_runlist);
         assert!(t10.group(client, group).unwrap().in_use);
         assert!(!t10.group(client, group).unwrap().schedule_pending);
+
+        // 11. Flag-free retiring member (e.g., failed `unbind` in `stop_channel` leaving
+        // `retire_pending = true`, `bound = true`, both rollback flags `false`) while surviving
+        // TSG members are off-list after RC must STILL be treated as pending cleanup so `schedule`
+        // refuses until retirement completes and resets `group.in_use`, then stages the survivor.
+        let mut t11 = Table::new();
+        seed_group_and_channel(&mut t11, client, group, ch_a);
+        let b11_slot = t11.channels.alloc_slot().unwrap();
+        let mut ch_b11 = t11.channel(client, ch_a).unwrap();
+        ch_b11.handle = ch_b;
+        ch_b11.id = 3;
+        ch_b11.cid = 3;
+        ch_b11.instance = Instance {
+            address: 0x5000,
+            aperture: Aperture::Video,
+        };
+        t11.channels[b11_slot] = Some(ch_b11);
+        let mut eng11 = ScheduleRetryEngine::new(None);
+        let mut os11 = NoOs;
+        assert_eq!(
+            t11.schedule(&mut eng11, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        eng11.fail_unbind_channel = Some(3);
+        assert!(t11
+            .rc_recover_by_instance(&mut eng11, &mut os11, 0, 0x4000, 31, 0)
+            .is_some());
+        t11.channel_free(&mut eng11, client, ch_b);
+        // Clear both rollback flags on the retiring bound member to match a flag-free
+        // `stop_channel` unbind failure.
+        for ch in t11.channels.iter_mut().flatten() {
+            if ch.retire_pending && ch.id == 3 {
+                ch.disable_rollback_pending = false;
+                ch.unbind_rollback_pending = false;
+            }
+        }
+        assert!(t11
+            .channels
+            .iter()
+            .flatten()
+            .any(|c| c.retire_pending && c.bound && c.id == 3));
+        assert_eq!(
+            t11.schedule(&mut eng11, &resolver, client, group, &[1, 0, 0]),
+            status::INVALID_STATE
+        );
+        eng11.fail_unbind_channel = None;
+        assert_eq!(
+            t11.schedule(&mut eng11, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert!(!t11.channels.iter().flatten().any(|c| c.id == 3));
+        assert!(t11.channel(client, ch_a).unwrap().bound);
+        assert!(t11.channel(client, ch_a).unwrap().enabled);
+        assert!(t11.channel(client, ch_a).unwrap().on_runlist);
+
+        // 12. Wait-mode `preempt` whose post-preempt `engine.enable` fails must clear `enabled`
+        // and `enable_staged`, retain `disable_rollback_pending`, and mark `schedule_pending` so
+        // a later `schedule` cleans up and retries enabling instead of hitting the in-use fast path.
+        let mut t12 = Table::new();
+        seed_group_and_channel(&mut t12, client, group, ch_a);
+        let mut eng12 = ScheduleRetryEngine::new(None);
+        assert_eq!(
+            t12.schedule(&mut eng12, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        eng12.fail_enable = Some(status::INVALID_STATE);
+        let preempt_wait = [1u8, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(
+            t12.preempt(&mut eng12, client, group, &preempt_wait),
+            status::OK
+        );
+        assert!(!t12.channel(client, ch_a).unwrap().enabled);
+        assert!(!t12.channel(client, ch_a).unwrap().enable_staged);
+        assert!(t12.channel(client, ch_a).unwrap().disable_rollback_pending);
+        assert!(t12.group(client, group).unwrap().schedule_pending);
+
+        eng12.fail_enable = None;
+        assert_eq!(
+            t12.schedule(&mut eng12, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(eng12.enables, 3);
+        assert!(t12.channel(client, ch_a).unwrap().enabled);
+        assert!(t12.channel(client, ch_a).unwrap().enable_staged);
+        assert!(!t12.channel(client, ch_a).unwrap().disable_rollback_pending);
+        assert!(!t12.group(client, group).unwrap().schedule_pending);
     }
 
     #[test]
