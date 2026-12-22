@@ -12,7 +12,8 @@ stock driver observed on the same hardware, `[A]` = derived from source or arith
 Run on the matched 580.178.04 stack in the VFIO guest (`6.12.122` held kernel; stock 580 userspace; CUDA 13.2
 cuBLAS/cuBLASLt libraries staged in the guest for the math tests; fan 98–100 %, 220 W cap confirmed with
 `nvidia-smi -pm 1` + `-pl 220`). The nvdriver arm used `master` `c25c91a1` plus the two follow-up fixes
-(`nvidia_rs.ko` sha256 `3429a610…`) with **`disable_cuda_p2=1`** and `driver_version=580.178.04`; the stock
+(`nvidia_rs.ko` sha256 `3429a610…`) with **`disable_cuda_p2=1`** and `driver_version=580.178.04` (the
+*tested build* below); the stock
 arm used stock 580.178.04 modules on the same card/guest. The matrix harness is a small CUDA program
 exercising cuBLAS/cuBLASLt, the runtime API, fork, streams/events/graphs, managed memory, a 20 GiB
 allocation, pinned async copies and a 31 s kernel, an NVML query script, and the repository's
@@ -31,14 +32,14 @@ allocation, pinned async copies and a 31 s kernel, an NVML query script, and the
 | Managed memory 256 MiB + GPU/CPU prefetch | OK, value verified | OK, value verified | **PASS** |
 | Pinned host 256 MiB `cudaMemcpyAsync` | H2D 13.05 / D2H 13.17 GB/s | H2D 13.03 / D2H 13.17 GB/s | **PASS** |
 | Large allocation `cudaMalloc(20 GiB)` + memset + first/mid/last verify | alloc 1.6 ms, memset 35.7 ms, verified | alloc 1.4 ms, memset 33.0 ms, verified | **PASS** |
-| Managed oversubscription: 4 GiB managed while 20 GiB device held | PASS, 621.9 ms | **FAIL** `cudaMallocManaged` error 999; kernel `rt UVM mmap ... rc=-12` | **FAIL** at `c25c91a1` (Finding 1) |
+| Managed oversubscription: 4 GiB managed while 20 GiB device held | PASS, 621.9 ms | **FAIL** `cudaMallocManaged` error 999; kernel `rt UVM mmap ... rc=-12` | **FAIL** on the tested build (Finding 1) |
 | Long kernel > 30 s (mapped-flag spin, 1 block) | 31.00 s, OK | 31.00 s, OK | **PASS** |
 | Xid reporting: deliberate bad-address kernel (separate process) | sync 700; `NVRM: Xid (PCI:0000:01:00): 31 ...` | sync 700; GSP-RM MMU fault/RC lines + stock-format `NVRM: Xid (PCI:0000:01:00): 31, pid=…, name=…, channel …`; `nvidia-smi` healthy after | **PASS** |
 | `cuda-parity-suite` (`sm_75` cubin) | all present-lib checks pass (cuFFT/cuRAND/NVRTC/cuSPARSE/cuSOLVER keys false because those CUDA libs are not installed in the guest) | stopped at `cuCtxCreate(&ctx_b, 0, dev): status=1`; kernel logged `rt RM_MAP_MEMORY handle=0x5c000015 status=0x1f` and `handle=0x5c0000a1 status=0x1f` | **FAIL** (Finding 2) |
 
-### Finding 1: single managed allocation > 256 MiB returned CUDA error 999 / `UVM mmap rc=-12` at `c25c91a1` `[O]` `[A]`
+### Finding 1: single managed allocation > 256 MiB returned CUDA error 999 / `UVM mmap rc=-12` on the tested build `[O]` `[A]`
 
-At `c25c91a1`, with 20 GiB of `cudaMalloc` held, `cudaMallocManaged(4 GiB)` failed
+On the tested build, with 20 GiB of `cudaMalloc` held, `cudaMallocManaged(4 GiB)` failed
 (`cudaMallocManaged=unknown error`, CUDA error 999) and the kernel logged `nvidia_rs: rt UVM mmap [...] rc=-12`.
 A size sweep without the 20 GiB allocation found that 64 MiB and 256 MiB succeeded, while
 `256 MiB + 4 KiB`, 512 MiB, 1 GiB and 4 GiB all failed with 999. A 256 MiB managed allocation while
@@ -54,28 +55,35 @@ Re-run the 4 GiB case there before drawing conclusions about its cause or a fix.
 
 ### Finding 2: second `cuCtxCreate` in one process fails with `RM_MAP_MEMORY` status `0x1f` on a 256 MiB BAR1 `[O]` `[A]`
 
-`cuda-parity-suite` stops at `cuCtxCreate(&ctx_b, 0, dev): status=1`; the kernel logs two
+On the tested build, `cuda-parity-suite` stops at `cuCtxCreate(&ctx_b, 0, dev): status=1`; the kernel logs two
 `rt RM_MAP_MEMORY ... status=0x1f` refusals. This is the same 256 MiB-BAR1 CPU-map refusal documented on
 TU117 (`#562`/`#1163`; `validate_bar1_map` in `src/nvidia/src/rmapi/alloc_registry.rs`, called from
 `rmapi_node.c` map paths): the GPU has a 256 MiB BAR1 (`0x10000000`), and a context buffer placed above that
-window cannot be mapped because dynamic BAR1 is only initialized for GV100 on master (`rmapi_engine.rs`
-requires `VoltaGv100`). Our three-process test passes because each process creates one context; multiple
-contexts in one process hit the unmappable window. Engineering it needs BAR1 dynamic mapping for Turing
-(a separate follow-up) or low-window placement changes, not a local tweak.
+window could not be mapped. At `c25c91a1` `[A]` the only dynamic BAR1 is the LiveEngine one, which is
+limited to GV100 (`rmapi_engine.rs` requires `VoltaGv100`); the GSP-RM path that TU102 uses had none. Our
+three-process test passes because each process creates one context; multiple contexts in one process hit the
+unmappable window.
+`master` `2cef8910`, which this branch is rebased onto, has a GSP-RM dynamic BAR1 path with no chip check:
+`plan_gsp_dynamic_bar1` (`src/nvidia/src/gpu/ga10x_gsp.rs`) plans it for non-MMU-v3 GPUs whose BAR1 is
+smaller than client video memory, and `src/nvidia/kernel/ga10x_mem.rs` activates the plan. That path has not
+been run on this card. Re-run `cuda-parity-suite` there before drawing conclusions about whether Turing still
+needs BAR1 work.
 
 ## Suggested support-matrix update (for the maintainers to decide)
 
 The `Quadro RTX / TITAN RTX / T-Series (RTX 8000–3000, T1200–T400)` row of the README support matrix still
 rates Core 50 % and CUDA 25 %, based on historical Quadro RTX 6000 items `#39`/`#544` and no current
-master TU102 Quadro live verification. This report provides live TU102 (Quadro RTX 6000, `10de:1e30`) VFIO
-evidence on bare `master` `c25c91a1`: default GSP-RM `580.178.04` boot, `nvidia-smi`/`-q` enumeration,
-and clean unload/stock restore. The matrix above also compares CUDA operations and pinned host-to-device
-and device-to-host copies against stock 580.178.04 using the two follow-up fixes.
+master TU102 Quadro live verification. The base report (PR #1861) provides live TU102 (Quadro RTX 6000,
+`10de:1e30`) VFIO evidence on bare `master` `c25c91a1`: default GSP-RM `580.178.04` boot, `nvidia-smi`/`-q`
+enumeration, and clean unload/stock restore. The matrix above also compares CUDA operations and pinned
+host-to-device and device-to-host copies against stock 580.178.04, on `c25c91a1` plus the two follow-up fixes
+with `disable_cuda_p2=1`.
 
 A possible edit (the report does not change the matrix itself):
-- Core 50 % → 75 %: "Verified live GSP-RM 580.178.04 boot on Quadro RTX 6000 (TU102, VFIO, this report)".
+- Core 50 % → 75 %: "Verified live GSP-RM 580.178.04 boot on Quadro RTX 6000 (TU102, VFIO, PR #1861 report)".
 - CUDA 25 % → 50 %: "CUDA context and kernel tests and pinned host-to-device and device-to-host copies
-  matched stock 580.178.04 on Quadro RTX 6000 (TU102, VFIO, this report); `cuda-parity-suite` ran and
+  matched stock 580.178.04 on Quadro RTX 6000 (TU102, VFIO, this report; `c25c91a1` plus two follow-up
+  fixes, `disable_cuda_p2=1`); `cuda-parity-suite` ran and
   stopped at the second `cuCtxCreate` failure (see the matrix above)".
 - Graphics and Display stay as they are: this was a headless VFIO guest with no monitor on the GPU.
 
@@ -90,8 +98,10 @@ nvdriver open followed a stock-module unload in the same boot) or 580.196.07.
 - VFIO guest only; the matrix did not test bare-metal boot, cold GPU power-on before any stock driver,
   display/modeset, Vulkan/graphics, NVENC/NVDEC, cuFFT/cuRAND/NVRTC/cuSPARSE/cuSOLVER, suspend/resume, ECC
   error injection, multi-GPU, or 580.196.07.
-- The matrix found two nvdriver-vs-stock gaps on this card: managed allocations above 256 MiB failed
-  at `c25c91a1` (Finding 1), and a second CUDA context in one process failed with a 256 MiB-BAR1 map
-  refusal (Finding 2). The 4 GiB managed case needs a rerun on the current tree (`master` `2cef8910`).
+- The matrix found two nvdriver-vs-stock gaps on this card with the tested build: managed allocations above
+  256 MiB failed (Finding 1), and a second CUDA context in one process failed with a 256 MiB-BAR1 map
+  refusal (Finding 2). The 4 GiB managed case and `cuda-parity-suite` need a rerun on the current tree
+  (`master` `2cef8910`).
   Single-context CUDA, cuBLAS/cuBLASLt GEMMs (FP16/BF16/INT8), 3-process concurrency, 20 GiB allocation,
-  pinned async copies, graphs/streams/events, a 31 s kernel and Xid reporting all matched stock.
+  pinned async copies, graphs/streams/events, a 31 s kernel and Xid reporting all matched stock on the tested
+  build.
