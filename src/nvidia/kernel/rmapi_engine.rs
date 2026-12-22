@@ -4761,6 +4761,34 @@ impl LiveEngine {
                     slot.load(core::sync::atomic::Ordering::Relaxed),
                 );
             }
+            // Probe (2026-12-22): bundle-CB regs after creation + template scan.
+            // 0x4d58_0be0..3 = 0x408004/0x408008/0x418e24/0x418e28 post-create;
+            // 0x4d58_0be4 = first offset in template of word 0x80000030 (bundle
+            // CB size word), 0x4d58_0be5 = its count, 0x4d58_0be6 = ctx_bytes.
+            for (i, reg) in [0x40_8004u32, 0x40_8008, 0x41_8e24, 0x41_8e28]
+                .into_iter()
+                .enumerate()
+            {
+                let value = nv_rs_core::gpu::gr_golden::Io::read32(self, reg);
+                nv_rs_bringup_note(pci, 0x4d58_0be0 + i as u32, value);
+            }
+            if let Some(ctx) = ctx_vram {
+                let mut first = 0xffff_ffffu32;
+                let mut count = 0u32;
+                let mut off = 0u64;
+                while off + 4 <= ctx_bytes {
+                    if self.pramin_read32(ctx + off) == 0x8000_0030 {
+                        if first == 0xffff_ffff {
+                            first = off as u32;
+                        }
+                        count += 1;
+                    }
+                    off += 4;
+                }
+                nv_rs_bringup_note(pci, 0x4d58_0be4, first);
+                nv_rs_bringup_note(pci, 0x4d58_0be5, count);
+                nv_rs_bringup_note(pci, 0x4d58_0be6, ctx_bytes as u32);
+            }
             // GR activity before (0x474f0020..2f) and after (0x474f0030..3f) the bundles.
             for (row, base) in [0x474f_0020u32, 0x474f_0030].into_iter().enumerate() {
                 for (i, slot) in nv_rs_core::gpu::golden_create_gm200::SNAPSHOT[row]
