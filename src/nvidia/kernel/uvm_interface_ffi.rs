@@ -4508,6 +4508,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
         let (peer_a, peer_b, nvlink_links, pcie_ok) =
             match (iface.device_hw_ids(dev_a), iface.device_hw_ids(dev_b)) {
                 (Some((g_a, _)), Some((g_b, _))) if g_a != 0 && g_b != 0 && g_a != g_b => {
+                    // The bridge returns peer aperture IDs, never the translated
+                    // DMA leases that integrated UVM builds for native TU116.
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let Some(_node) = NodeTryGuard::acquire() else {
+                        return nv_rs_core::uvm::status::BUSY_RETRY.0;
+                    };
                     let nvl_ab = crate::rmapi_node::nvlink_link_count(g_a, g_b);
                     let nvl_ba = crate::rmapi_node::nvlink_link_count(g_b, g_a);
                     let nvl = if nvl_ab > 0 && nvl_ba > 0 {
@@ -4516,7 +4522,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
                         0
                     };
                     let ok = crate::rmapi_node::pcie_p2p_allowed(g_a, g_b);
-                    match crate::rmapi_node::p2p_peer_ids(g_a, g_b) {
+                    let ids = if nvl != 0 || ok {
+                        crate::rmapi_node::p2p_peer_ids(g_a, g_b)
+                    } else {
+                        None
+                    };
+                    match ids {
                         Some((pa, pb)) => (u32::from(pa), u32::from(pb), nvl, ok),
                         None => (INVALID_PEER_ID, INVALID_PEER_ID, nvl, ok),
                     }

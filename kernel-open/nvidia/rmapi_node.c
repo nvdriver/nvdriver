@@ -1259,15 +1259,22 @@ module_param_cb(wb_highorder_pool_mb, &nv_rs_wb_ho_pool_cap_ops, &wb_highorder_p
 MODULE_PARM_DESC(wb_highorder_pool_mb,
                  "Max MiB of high-order WB sysmem pages cached in shrinker-backed pool (-1=auto: 256 when only live GSP-RM GPUs run an active R620+ release, 0 if any pre-GSP GPU is present or on R580/R615; 0=disabled; >0=explicit MiB)");
 
-/*
- * Configurable PCIe P2P override bitmask (default 0x11 = PCIe BAR1 P2P Read+Write
- * unlocked; pass 0x211 to also opt into PCIe P2P Atomics).
- */
 static unsigned int force_p2p = 0x11;
 module_param(force_p2p, uint, 0444);
 MODULE_PARM_DESC(force_p2p,
-                 "PCIe P2P override bitmask (default 0x11 = Read+Write; 0x211 = Read+Write+Atomics)");
+                 "Bits 0x01/0x10 enable PCIe peer read/write policy "
+                 "(default 0x11), with bit 0x200 advertising atomics.");
 module_param_named(NVreg_ForceP2P, force_p2p, uint, 0444);
+
+bool nv_rs_native_policy_enabled(void)
+{
+    return force_p2p == 0x11;
+}
+
+bool nv_rs_pcie_peers_forced_off(void)
+{
+    return force_p2p == 0;
+}
 
 /*
  * GSP-RM wire protocol ABI version for Turing-Blackwell-Rubin GPUs:

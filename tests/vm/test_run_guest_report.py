@@ -51,9 +51,9 @@ class GuestReportTests(unittest.TestCase):
         self.report.parent.mkdir()
         self.report.write_text('{"passed": true, "from_previous_run": true}\n', encoding="utf-8")
 
-    def run_fixture(self, launch):
+    def run_fixture(self, launch, *args):
         with (
-            patch.object(sys, "argv", [str(self.runner)]),
+            patch.object(sys, "argv", [str(self.runner), *args]),
             patch.object(os, "access", return_value=True),
             patch.object(subprocess, "run", launch),
             contextlib.redirect_stdout(io.StringIO()),
@@ -71,6 +71,17 @@ class GuestReportTests(unittest.TestCase):
         outcome = subprocess.CompletedProcess([], 0, '[timestamp] NV_RS_VM_PASS {"checks":wrong}\n', "")
         errors = self.run_fixture(lambda *args, outcome=outcome, **kwargs: outcome)
         self.assertIn("unreadable EDU guest result", errors)
+
+    def test_tcg_does_not_change_subsequent_runs(self):
+        seen = []
+        def launch(command, **kwargs):
+            seen.append((command[command.index("-machine") + 1], kwargs["timeout"]))
+            raise OSError("fixture stopped after checking the command")
+        with patch.dict(os.environ, NV_RS_VM_ACCEL="kvm"):
+            self.run_fixture(launch, "--tcg")
+            self.assertEqual(os.environ["NV_RS_VM_ACCEL"], "kvm")
+            self.run_fixture(launch)
+        self.assertEqual(seen, [("q35,accel=tcg", 240), ("q35,accel=kvm", 90)])
 
     def test_tcg_uses_a_software_cpu_without_the_kvm_group_helper(self):
         def launch(command, **kwargs):

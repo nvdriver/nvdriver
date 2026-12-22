@@ -19,6 +19,7 @@
 #include "gpu_owner.h"
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
+#include "uvm_node.h"
 #include "acpi_power_adapter.h"
 extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
                                u16 subvendor, u16 subdevice);
@@ -194,6 +195,11 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     info.subvendor = pdev->subsystem_vendor; info.subdevice = pdev->subsystem_device;
     error = nv_rs_gpu_owner_create(lease, &info, &owner);
     if (error) goto fail_lease;
+    error = nv_rs_peer_provider_init(pdev);
+    if (error) {
+        nv_rs_gpu_owner_remove(owner);
+        return error;
+    }
     if (nv_rs_acpi_power_register(pdev) < 0)
         dev_warn(&pdev->dev, "failed to register ACPI power notifier\n");
     error = nv_rs_gpu_owner_register_open(owner);
@@ -318,8 +324,8 @@ static void nv_rs_remove(struct pci_dev *pdev)
         }
     }
 #endif
-    /* No engines/IRQs are active during current preparation. Future runtime
-     * must quiesce them before this final driver-reference handoff. */
+    /* Close admission and fence both directions before losing the requester. */
+    nv_rs_peer_withdraw_provider(pdev, nv_rs_pdev_gpu_id(pdev));
     nv_rs_open_trace("remove-enter");
     nv_rs_acpi_power_unregister(pdev);
     nv_rs_hwmon_unregister(pdev);
@@ -366,6 +372,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
         struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
         if (lease) {
+            nv_rs_peer_retire_requester(pdev, lease);
             if (!nv_rs_rmapi_defer_pci_dma_unmap(lease))
                 nv_rs_rmapi_unmap_pci_dma(lease);
             nv_rs_pci_put(lease);
@@ -574,6 +581,14 @@ static int nv_rs_pm_suspend_lost(struct pci_dev *pdev,
 
 static int nv_rs_pm_do_resume(struct device *dev);
 
+/* No-op or nested PM callbacks can leave the other suspend state set.
+ * Do not release that endpoint's admission hold until both have cleared. */
+static void nv_rs_pm_reopen_peer_if_active(struct pci_dev *pdev, void *gpu)
+{
+    if (!nv_rs_gpu_pm_is_suspended(gpu) && !nv_rs_gpu_pm_is_runtime_suspended(gpu))
+        nv_rs_peer_pm_done(pdev);
+}
+
 /* Faithful 580.178.04 S3/S4 & RTD3 power-management lifecycle matching
  * nvidia/nv.c (nv_pmops_*, nvidia_suspend/resume, nvidia_transition_dynamic_power)
  * and nv-kernel.o_binary (rm_power_management @ 0x6ee4bd0,
@@ -591,10 +606,14 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
         return 0;
     nv_rs_pm_flush_runtime_err_recovery(owner);
     gpu = nv_rs_gpu_owner_state(owner);
+    if (nv_rs_peer_pm_busy(pdev))
+        return -EBUSY;
     decision = nv_rs_gpu_pm_suspend_begin(gpu, action,
                                           nv_rs_gpu_owner_runtime_active(owner), &gpu_id);
-    if (decision < 0)
+    if (decision < 0) {
+        nv_rs_pm_reopen_peer_if_active(pdev, gpu);
         return -EIO;
+    }
     if (decision == 0) {
         nv_rs_gpu_pm_forget_heap_zero(gpu_id);
         if (action == NV_RS_PM_ACTION_STANDBY && nv_rs_pci_save_state_master_disabled(pdev)) {
@@ -607,6 +626,7 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
     diagnostic_locked = nv_rs_gpu_owner_trylock_diagnostic_open(owner);
     if (!diagnostic_locked && nv_rs_gpu_pm_verify_alive(gpu) == 0) {
         nv_rs_gpu_pm_suspend_rollback(gpu);
+        nv_rs_pm_reopen_peer_if_active(pdev, gpu);
         return -EBUSY;
     }
 
@@ -722,8 +742,10 @@ static int nv_rs_pm_do_resume(struct device *dev)
     decision = nv_rs_gpu_pm_resume_begin(gpu, &flags, &gpu_id);
     if (decision < 0)
         return -EIO;
-    if (decision == 0)
+    if (decision == 0) {
+        nv_rs_pm_reopen_peer_if_active(pdev, gpu);
         return 0;
+    }
 
     quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
@@ -810,6 +832,7 @@ static int nv_rs_pm_do_resume(struct device *dev)
     pm_runtime_enable(dev);
     /* Notify modeset after GPU and runtime engines are restored (nv.c:4590). */
     nv_rs_modeset_notify_resume(gpu_id);
+    nv_rs_pm_reopen_peer_if_active(pdev, gpu);
     return 0;
 }
 
@@ -881,6 +904,10 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
         return 0;
     if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner))
         return -EBUSY;
+    if (nv_rs_peer_pm_busy(pdev)) {
+        nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+        return -EBUSY;
+    }
 
     gpu = nv_rs_gpu_owner_state(owner);
     gpu_id = nv_rs_pdev_gpu_id(pdev);
@@ -895,6 +922,7 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
         if (error)
             error = nv_rs_pmops_runtime_resume(dev) ? -EIO : -EBUSY;
     } else if (decision < 0) {
+        nv_rs_pm_reopen_peer_if_active(pdev, gpu);
         error = decision == -EAGAIN ? -EAGAIN : -EIO;
     }
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
@@ -992,6 +1020,7 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
         if (flags & NV_RS_PM_RESUME_FROM_SYSTEM)
             nv_rs_modeset_notify_resume(gpu_id);
     }
+    nv_rs_pm_reopen_peer_if_active(pdev, gpu);
     return 0;
 }
 
@@ -1033,26 +1062,32 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
 {
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     bool worker_stopped = true;
-    dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
-    /* Contain DMA immediately before waiting on the runtime worker, bound the
-     * wait so PCIe AER receives the recovery decision promptly, and reassert
-     * Bus Master clear afterward in case an in-flight bring-up re-enabled it. */
+    bool peer_live;
+
+    /* Block new opens and contain DMA before the peer gate, which may be
+     * held across a sleeping DMA-BUF map on an unrelated GPU pair. */
+    if (owner)
+        nv_rs_gpu_owner_set_aer_recovering(owner, true);
     pci_clear_master(pdev);
     if (owner) {
-        nv_rs_gpu_owner_set_aer_recovering(owner, true);
-        if (nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
-            nv_rs_gpu_owner_unlock_diagnostic_open(owner);
-        } else {
-            struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
+        struct nv_rs_pci *lease = nv_rs_gpu_owner_pci_get(owner);
 
-            nv_rs_pci_revoke_bus_master_for_suspend(lease);
-            nv_rs_pci_put(lease);
+        /* Runtime bring-up can enable DMA without holding diagnostic_open.
+         * Revoke under the lease lock before waiting on the peer gate. */
+        nv_rs_pci_revoke_bus_master_for_suspend(lease);
+        nv_rs_pci_put(lease);
+        if (nv_rs_gpu_owner_trylock_diagnostic_open(owner))
+            nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+        else
             nv_rs_gpu_pm_mark_suspend_teardown_skipped(nv_rs_pdev_gpu_id(pdev));
-        }
-        worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     }
+    peer_live = nv_rs_peer_block_endpoint(pdev);
+    dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
+    if (owner)
+        worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
+    /* Keep Bus Master clear across worker retirement. */
     pci_clear_master(pdev);
-    if (state == pci_channel_io_perm_failure)
+    if (peer_live || state == pci_channel_io_perm_failure)
         return PCI_ERS_RESULT_DISCONNECT;
     /* Refuse slot reset if the runtime worker did not retire before the
      * deadline so the PCI core never resets the device while the worker can
@@ -1079,7 +1114,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     u32 quarantine_state;
 
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
-    if (!owner || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
+    if (nv_rs_peer_block_endpoint(pdev) || !owner || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
         pci_clear_master(pdev);
         dev_err(&pdev->dev, "nvidia_rs: diagnostic open did not retire during AER slot_reset; disconnecting device\n");
         return PCI_ERS_RESULT_DISCONNECT;
@@ -1247,6 +1282,7 @@ int nv_rs_pci_driver_register(void)
 #endif
         return error;
     }
+    nv_rs_driver.driver.suppress_bind_attrs = nv_rs_lab_no_unbind();
     nv_rs_acpi_power_init();
     error = pci_register_driver(&nv_rs_driver);
     if (error) {

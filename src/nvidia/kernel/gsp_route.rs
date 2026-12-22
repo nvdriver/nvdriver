@@ -11,7 +11,7 @@
 //! client); the controls that are the kernel side's own are answered here; when GSP-RM refuses one, nvdriver's own
 //! answer is used. Frees and file closes are mirrored. All entry points run under the RM API node's lock.
 use crate::ga10x::{self, is_ga10x_ambiguous_staged, Ga10xGpu};
-use crate::ga10x_objects::{self as objs, rm_free_confirmed};
+use crate::ga10x_objects::{self as objs, rm_free_confirmed, PeerCheck};
 use crate::rmapi_node::Node;
 use nv_rs_core::gpu::cpu_rm_info;
 use nv_rs_core::gpu::ga10x_gsp as fw;
@@ -620,6 +620,8 @@ struct Mirror {
     /// True once an ambiguous/timed-out `0x0080_1909` RPC left GSP-RM's refcount unknown;
     /// disables local short-circuiting so subsequent calls forward directly to GSP-RM.
     cuda_limit_desynced: bool,
+    /// This particular native group or child FREE lost its transport reply.
+    free_reply_lost: bool,
     /// Intrusive hash-chain next slot (`0` = end, else `slot_index + 1`) for `class != CLASS_ROOT`.
     next: u16,
 }
@@ -667,6 +669,7 @@ const EMPTY: Mirror = Mirror {
     descendant_alloc_key: 0,
     cuda_limit_refcnt: 0,
     cuda_limit_desynced: false,
+    free_reply_lost: false,
     next: 0,
 };
 
@@ -1058,6 +1061,9 @@ fn clear_mirror_slot(idx: usize) {
     t[idx].used = false;
     t[idx].zbc_mutated = false;
     t[idx].next = 0;
+    if is_gsp_channel_class(e.class) && peer_session_slot(e.gpu).is_some() {
+        retry_native_drain();
+    }
     let mut hi = mirror_hi();
     while hi > 0 && !t[hi - 1].used {
         hi -= 1;
@@ -1344,12 +1350,16 @@ pub(crate) fn is_live_subdevice(client: u32, gpu: u32, handle: u32) -> bool {
 
 /// Slot index of a mirrored object (not a client root) via O(1) hash lookup.
 fn find_slot(client: u32, object: u32) -> Option<usize> {
+    find_slot_matching(client, object, |_| true)
+}
+
+fn find_slot_matching(client: u32, object: u32, matches: impl Fn(&Mirror) -> bool) -> Option<usize> {
     let t = table();
     let mut cur = mirror_buckets()[mirror_bucket_idx(client, object)];
     while cur != 0 {
         let idx = (cur - 1) as usize;
         let m = t[idx];
-        if m.used && m.client == client && m.object == object && m.class != CLASS_ROOT {
+        if m.used && m.client == client && m.object == object && m.class != CLASS_ROOT && matches(&m) {
             return Some(idx);
         }
         cur = m.next;
@@ -1360,6 +1370,13 @@ fn find_slot(client: u32, object: u32) -> Option<usize> {
 /// A mirrored object (not a client root) via O(1) hash lookup.
 fn find(client: u32, object: u32) -> Option<Mirror> {
     find_slot(client, object).map(|idx| table()[idx])
+}
+
+pub(crate) fn channel_free_reply_lost(gpu: u32, client: u32, handle: u32) -> bool {
+    // A newer mirror with the same handles on another GPU can head the bucket.
+    find_slot_matching(client, handle, |m| {
+        m.gpu == gpu && m.free_reply_lost && is_gsp_channel_class(m.class)
+    }).is_some()
 }
 
 /// The mirror of `parent` that `object` may be made under in GSP-RM: the caller's own (`owner`) and on the GPU the RM
@@ -1449,7 +1466,11 @@ fn record(g: &mut Ga10xGpu, m: Mirror) -> Result<(), u32> {
     if add(m) {
         return Ok(());
     }
-    if rm_free_confirmed(g.rm_free(m.client, m.parent, m.object)) {
+    let released = g.rm_free(m.client, m.parent, m.object);
+    if is_gsp_channel_class(m.class) && released != Ok(0) {
+        channel_uncertain(m.gpu);
+    }
+    if rm_free_confirmed(released) {
         objs::obj_free(g, m.client, m.object);
     }
     Err(ST_NO_MEMORY)
@@ -1626,6 +1647,9 @@ fn drop_subtree(
             && e.object == object
             && e.class != CLASS_ROOT
         {
+            if is_gsp_channel_class(e.class) && (!release_fw || g.is_none()) {
+                channel_uncertain(gpu);
+            }
             drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, client, e);
         }
     }
@@ -1640,6 +1664,11 @@ fn drop_subtree(
             let parent_present = (e.parent == client && find_root(gpu, client).is_some())
                 || find(client, e.parent).is_some_and(|p| p.gpu == gpu);
             if !parent_present {
+                // The orphan sweep is not a FREE acknowledgement for this
+                // channel. Even a successful unrelated FREE can reach here.
+                if is_gsp_channel_class(e.class) {
+                    channel_uncertain(gpu);
+                }
                 drop_mirror_slot(gpu_nice, g.as_deref_mut(), release_fw, i, client, e);
                 changed = true;
             }
@@ -1651,11 +1680,26 @@ fn drop_subtree(
 }
 
 fn drop_client(gpu: u32, client: u32) {
+    retire_client_mirrors(gpu, client, false, false);
+}
+
+fn retire_client_mirrors(gpu: u32, client: u32, confirmed_bulk: bool, mut residual: bool) {
+    // Capture lost-reply evidence before deleting any mirrors.
+    let can_advance = confirmed_bulk && peer_session_slot(gpu).is_some()
+        && channel_evidence_intact(gpu);
     let hi = mirror_hi();
     for i in 0..hi {
         let e = table()[i];
         if e.used && e.gpu == gpu && e.client == client {
+            residual |= is_gsp_channel_class(e.class);
             clear_mirror_slot(i);
+        }
+    }
+    if residual {
+        if can_advance {
+            advance_peer_generation(gpu);
+        } else {
+            channel_uncertain(gpu);
         }
     }
 }
@@ -1682,6 +1726,9 @@ pub(crate) fn forget_gpu(gpu: u32, gpu_nice: Option<&mut nv_rs_core::gpu_nice::G
     for i in 0..hi {
         let e = table()[i];
         if e.used && e.gpu == gpu {
+            if is_gsp_channel_class(e.class) {
+                channel_uncertain(gpu);
+            }
             clear_mirror_slot(i);
         }
     }
@@ -1735,6 +1782,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64) -> bool {
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
+        free_reply_lost: false,
         next: 0,
     };
     if add(root) {
@@ -4876,8 +4924,23 @@ pub(crate) fn post(
         0x29 if top.len() >= 16 => {
             let (root, parent, object) = (rd(top, 0), rd(top, 4), rd(top, 8));
             let st = rd(top, 12);
+            // The native free removed the group before this post-hook. Keep
+            // firmware state on a refused child or group FREE, and permit a
+            // retry only from the same client/file after the host object is gone.
+            if object != root && (st == 0 || (st == ST_INVALID_OBJECT_HANDLE
+                && node.server.client_owner(root) == Some(owner)
+                && node.classes.find(root, object).is_none()))
+            {
+                if let Some(result) = explicit_native_group_free(
+                    &mut node.gpu_nice, &node.gpus, owner, root, object,
+                ) {
+                    wr(top, 12, result);
+                    clear_pre_unmapped_dma();
+                    return;
+                }
+            }
             if st != 0 {
-                // A retained root is the only case where this escape still has work: `free_client`
+                // A retained root may also need another attempt: `free_client`
                 // keeps the `CLASS_ROOT` mirror when the firmware does not confirm the free, and a
                 // retry gets either `INVALID_OBJECT_HANDLE` (native object gone) or `INVALID_CLIENT`
                 // (another file reused the native client number, #1515). Returning here would leave
@@ -4892,7 +4955,7 @@ pub(crate) fn post(
                     // earlier native failure, and a stale non-zero would make the caller
                     // park the DMA buffers of a client whose mirror this free just dropped,
                     // with nothing left that could free them later.
-                    wr(top, 12, free_client(&mut node.gpu_nice, root, owner));
+                    wr(top, 12, free_client(&mut node.gpu_nice, &node.gpus, root, owner));
                 }
                 clear_pre_unmapped_dma();
                 return;
@@ -4902,7 +4965,7 @@ pub(crate) fn post(
                 // A retained mirror of another file can hold the same number, and taking its owner
                 // would run the firmware and scheduler cleanup for that other client while leaving
                 // the caller's own records behind.  The escape already authenticated the caller.
-                let st = free_client(&mut node.gpu_nice, root, owner);
+                let st = free_client(&mut node.gpu_nice, &node.gpus, root, owner);
                 // The status word is what the caller reads to decide whether the firmware released
                 // the client: a discarded failure would let the display code free DMA buffers the
                 // firmware may still own, and leaving a zero there would claim a success the free
@@ -4910,7 +4973,7 @@ pub(crate) fn post(
                 if st != 0 {
                     wr(top, 12, st);
                 }
-            } else if let Some(r) = rm_free_object(&mut node.gpu_nice, root, parent, object, true) {
+            } else if let Some(r) = rm_free_object(&mut node.gpu_nice, &node.gpus, root, parent, object, true, false) {
                 let st = err(r);
                 if st != 0 {
                     wr(top, 12, st);
@@ -4949,7 +5012,7 @@ pub(crate) fn post(
                     // NVOS32 +0x04 is the device, not the object's parent: use the mirror's.
                     let root = rd(top, 0);
                     if let Some(m) = find(root, object) {
-                        rm_free_object(&mut node.gpu_nice, root, m.parent, object, true);
+                        rm_free_object(&mut node.gpu_nice, &node.gpus, root, m.parent, object, true, false);
                     }
                 }
             }
@@ -5033,6 +5096,9 @@ fn post_dup_object(
         err(r),
     );
     if r != Ok(0) {
+        if r.is_err() && is_gsp_channel_class(src_m.class) {
+            channel_uncertain(src_m.gpu);
+        }
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(status(r));
     }
@@ -5055,6 +5121,7 @@ fn post_dup_object(
         descendant_alloc_key: src_m.descendant_alloc_key,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
+        free_reply_lost: false,
         next: 0,
     };
     if let Err(st) = record(g, m) {
@@ -5582,7 +5649,7 @@ fn pre_free(node: &mut Node, owner: u64, client: u32, parent: u32, object: u32) 
                     })
                 {
                     if let Some(r) =
-                        rm_free_object(&mut node.gpu_nice, client, parent, object, false)
+                        rm_free_object(&mut node.gpu_nice, &node.gpus, client, parent, object, false, false)
                     {
                         let st = err(r);
                         if st != 0 {
@@ -6879,6 +6946,7 @@ fn post_alloc(
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
+        free_reply_lost: false,
         next: 0,
     };
     match class {
@@ -7383,22 +7451,42 @@ fn free_memory_users(
 ) -> Option<u32> {
     let mut gpus = [u32::MAX; 8];
     let mut n = 0;
+    // Check every owned GPU before freeing any live channel. A lost
+    // ALLOC on a later GPU keeps the shared memory and its live users intact
+    // until firmware confirms release of the channel or its client.
     for r in active_roots() {
-        if r.used && r.client == client && r.owner == owner && n < gpus.len() {
-            gpus[n] = r.gpu;
-            n += 1;
+        if !r.used || r.client != client || r.owner != owner {
+            continue;
+        }
+        let Some(g) = ga10x::get(r.gpu) else { return Some(ST_INVALID_STATE) };
+        loop {
+            match objs::channel_using_memory(g, client, object) {
+                None => break,
+                Some(objs::ChannelMemoryUser::Unconfirmed) => return Some(ST_INVALID_STATE),
+                Some(objs::ChannelMemoryUser::Pending(chan)) => {
+                    match objs::release_pending_channel(g, client, chan) {
+                        Some(Ok(0)) => continue,
+                        Some(reply) => return Some(status(reply)),
+                        None => return Some(ST_INVALID_STATE),
+                    }
+                }
+                Some(objs::ChannelMemoryUser::Live(..)) => {
+                    let Some(slot) = gpus.get_mut(n) else { return Some(ST_INVALID_STATE) };
+                    *slot = r.gpu;
+                    n += 1;
+                    break;
+                }
+            }
         }
     }
     for &gpu in &gpus[..n] {
-        let Some(g) = ga10x::get(gpu) else { continue };
-        while let Some((chan, tsg)) = objs::channel_using_memory(g, client, object) {
-            if let Some(result) = objs::release_pending_channel(g, client, chan) {
-                if result != Ok(0) {
-                    return Some(status(result));
-                }
-                continue;
-            }
-            let r = g.rm_free(client, tsg, chan);
+        let Some(g) = ga10x::get(gpu) else { return Some(ST_INVALID_STATE) };
+        while let Some(user) = objs::channel_using_memory(g, client, object) {
+            let objs::ChannelMemoryUser::Live(chan, tsg) = user else {
+                return Some(ST_INVALID_STATE);
+            };
+            let staged = g.rm_free_staged(client, tsg, chan);
+            let r = staged.map_err(|(e, _)| e);
             trace(
                 b"free channel before its memory (channel, memory, status)\0",
                 chan,
@@ -7407,6 +7495,12 @@ fn free_memory_users(
                 0,
             );
             if r != Ok(0) {
+                // A definite refusal or an unsent FREE leaves the channel
+                // live for retry. Only a lost outcome invalidates peer evidence.
+                if is_ga10x_ambiguous_staged(staged) {
+                    mark_free_reply_lost(gpu, client, chan);
+                    channel_uncertain(gpu);
+                }
                 return Some(status(r));
             }
             drop_subtree(gpu_nice, Some(&mut *g), true, gpu, client, chan);
@@ -7416,17 +7510,130 @@ fn free_memory_users(
     None
 }
 
+/// Report the actual result even when a missing child prevented the group RPC.
+#[inline(never)]
+fn explicit_native_group_free(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    gpus: &nv_rs_core::rmapi::system::GpuTable,
+    owner: u64,
+    root: u32,
+    object: u32,
+) -> Option<u32> {
+    let group = find(root, object)?;
+    if group.class != 0xa06c || !native_endpoint(gpus, group.gpu) {
+        return None;
+    }
+    // NVOS00 ignores hObjectParent. Use the authenticated mirror.
+    if group.owner != owner {
+        return Some(ST_INVALID_OBJECT_HANDLE);
+    }
+    let reply = rm_free_object(gpu_nice, gpus, root, group.parent, object, false, true);
+    Some(reply.map_or(ST_INVALID_STATE, status))
+}
+
+/// The early device/client walk normally sends only the topmost group to GSP-RM.
+/// Native peer teardown also needs each channel's own FREE acknowledgement.
+/// Collect those while the group is still present, before the orphan sweep can
+/// lose their identities. This also covers an explicit FREE of the group.
+#[inline(never)]
+fn rm_free_object(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    gpus: &nv_rs_core::rmapi::system::GpuTable,
+    root: u32,
+    parent: u32,
+    object: u32,
+    drop_on_failure: bool,
+    explicit_group: bool,
+) -> Option<Result<u32, i32>> {
+    if let Some(group) = find(root, object)
+        .filter(|m| m.class == 0xa06c && native_endpoint(gpus, m.gpu))
+    {
+        let mut freed = false;
+        // The RM lock excludes slot reuse. Each confirmed free can remove
+        // children and shrink mirror_hi(), but it never moves another slot.
+        for i in 0..mirror_hi() {
+            let ch = table()[i];
+            if !ch.used || ch.gpu != group.gpu || ch.client != root
+                || ch.owner != group.owner || ch.parent != object || ch.class != 0xc46f
+            {
+                continue;
+            }
+            // Only dispatch the exact mirror selected by the normal free path.
+            if find(root, ch.object).is_none_or(|m| {
+                m.gpu != ch.gpu || m.owner != ch.owner || m.parent != object || m.class != ch.class
+            }) {
+                channel_uncertain(group.gpu);
+                return None;
+            }
+            let reply = rm_free_one(gpu_nice, root, object, ch.object, false, explicit_group);
+            if reply != Some(Ok(0)) {
+                // A refusal or pre-publication failure leaves the live mirror
+                // available for retry. A lost reply is tracked on that exact
+                // mirror. Losing the mirror without proof remains terminal.
+                if reply.is_none() {
+                    channel_uncertain(group.gpu);
+                }
+                return reply;
+            }
+            // The work is queued under the RM lock and runs after this
+            // transaction. A later refusal must not lose partial progress.
+            if !freed {
+                retry_native_drain();
+                freed = true;
+            }
+        }
+    }
+    rm_free_one(gpu_nice, root, parent, object, drop_on_failure, explicit_group)
+}
+
+// Keep the unresolved object visible to shared-buffer preflight. Different
+// GPUs can have the same client and object handles. RM excludes slot reuse.
+fn mark_free_reply_lost(gpu: u32, client: u32, object: u32) {
+    if let Some(i) = find_slot_matching(client, object, |m| m.gpu == gpu) {
+        table()[i].free_reply_lost = true;
+    }
+}
+
+/// Only a scoped retry of an already deleted host group may resolve a
+/// lost FREE reply as confirmed absence. Never restore channel evidence.
+fn group_retry_result(
+    m: Mirror,
+    explicit: bool,
+    staged: Result<u32, (i32, bool)>,
+) -> Result<u32, i32> {
+    let result = staged.map_err(|(e, _)| e);
+    let channel = is_gsp_channel_class(m.class);
+    if is_ga10x_ambiguous_staged(staged) && (explicit || channel) {
+        mark_free_reply_lost(m.gpu, m.client, m.object);
+        if !explicit {
+            channel_uncertain(m.gpu);
+        }
+    }
+    if !explicit {
+        return result;
+    }
+    if m.free_reply_lost && result == Ok(objs::ST_OBJECT_NOT_FOUND) {
+        if channel {
+            channel_uncertain(m.gpu);
+        }
+        Ok(0)
+    } else {
+        result
+    }
+}
+
 /// The kernel side of an `RM_FREE` of `object` (not a client) below `parent`: its callbacks and memory mappers go, and
 /// GSP-RM frees it if it is mirrored. Then its mirrors go, and its kernel-side state once GSP-RM confirmed; after a
 /// refusal or an RPC error the mirrors stay unless `drop_on_failure`. A mirror whose GPU is gone just goes. Returns
 /// GSP-RM's answer; `None` when no free went to GSP-RM.
 #[inline(never)]
-fn rm_free_object(
+fn rm_free_one(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
     root: u32,
     parent: u32,
     object: u32,
     drop_on_failure: bool,
+    explicit_group: bool,
 ) -> Option<Result<u32, i32>> {
     // Cancel any queued or in-flight `0x78`/`0x7e` callbacks for this object before
     // returning to the caller.
@@ -7465,14 +7672,15 @@ fn rm_free_object(
     if m.is_device() {
         disable_cuda_limit_for_teardown(g, m.gpu, root, Some(object));
     }
-    let r = g.rm_free(root, parent, object);
+    let staged = g.rm_free_staged(root, parent, object);
     trace(
         b"free (client, object, class, status)\0",
         root,
         object,
         m.class,
-        err(r),
+        err(staged.map_err(|(e, _)| e)),
     );
+    let r = group_retry_result(m, explicit_group, staged);
     if r == Ok(0) {
         if g.disp_instmem_pa != 0 && g.disp_binds_hi != 0 {
             disp_instmem_unbind_all(g, root, object);
@@ -7512,7 +7720,8 @@ impl FailedGpus {
 /// Before an `RM_FREE` of a device (`object`, a GSP-RM `0x80`) or of a whole client (`object == client`): each
 /// device's topmost channel groups and channels are freed in GSP-RM first, in pending-free-list order, where stock RM
 /// sends each object's free as it destroys it (`serverFreeResourceRpcUnderLock`). Otherwise nvdriver's walk unmaps
-/// their memory before GSP-RM hears of the free. One free per topmost group or channel (GSP-RM frees what is below);
+/// their memory before GSP-RM hears of the free. One free per topmost group or channel, plus the individual
+/// channel acknowledgements required by native peer mappings (see [`rm_free_object`]);
 /// invalidated dependants outside the subtree are left to the walk. A refused free keeps its mirror for the device
 /// free and the walk goes on, as stock asserts the status and continues (`clientFreeResource`); after an RPC error
 /// the GPU goes into `failed` (the caller keeps it across devices) and gets no more. `owner`: the file of the
@@ -7550,7 +7759,7 @@ fn free_channel_groups_first(
         };
         if !failed.contains(m.gpu)
             && matches!(
-                rm_free_object(&mut node.gpu_nice, client, m.parent, handle, false),
+                rm_free_object(&mut node.gpu_nice, &node.gpus, client, m.parent, handle, false, false),
                 Some(Err(_))
             )
         {
@@ -7807,6 +8016,7 @@ fn channel(
         err_ctxdma,
         err_ctxdma_id,
         dev_space_id,
+        |handle| node.classes.space_id_of(client, handle),
     )
 }
 
@@ -9486,7 +9696,66 @@ pub(crate) fn cancel_kernel_event(gpu: u32, client: u32, handle: u32) {
     });
     kcb_track_remove(client, handle);
 }
+// Closing the control file can leave all the channels in GSP-RM after UVM
+// has already detached its roots. A bulk client FREE cannot stand in for
+// the individual acknowledgements required by peer_channels_gone.
 #[inline(never)]
+fn close_native_channels(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    g: &mut Ga10xGpu,
+    client: u32,
+    bulk_follows: bool,
+) -> bool {
+    let gpu = g.gpu_id;
+    if !channel_evidence_intact(gpu) || find_root(gpu, client).is_none() {
+        return false;
+    }
+    let mut freed = false;
+    // The RM lock excludes allocation and slot reuse. drop_subtree can
+    // remove children and reduce the high-water mark, but never moves slots.
+    for i in 0..mirror_hi() {
+        let m = table()[i];
+        if !m.used || m.gpu != gpu || m.client != client || m.class != 0xc46f {
+            continue;
+        }
+        let staged = g.rm_free_staged(client, m.parent, m.object);
+        if is_ga10x_ambiguous_staged(staged) {
+            table()[i].free_reply_lost = true;
+        }
+        let result = staged.map_err(|(err, _)| err);
+        trace(
+            b"native close channel (client, gpu, object, status)\0",
+            client,
+            gpu,
+            m.object,
+            err(result),
+        );
+        if result != Ok(0) {
+            // A client close still owns the mirror under RM until the bulk
+            // result below. A device-only release has no such confirmation.
+            if !bulk_follows { channel_uncertain(gpu); }
+            break;
+        }
+        // Same acknowledged release as an explicit RM object FREE.
+        drop_subtree(gpu_nice, Some(&mut *g), true, gpu, client, m.object);
+        freed = true;
+        if !channel_evidence_intact(gpu) {
+            break;
+        }
+    }
+    freed
+}
+
+fn native_endpoint(gpus: &nv_rs_core::rmapi::system::GpuTable, gpu: u32) -> bool {
+    if gpu == 0x2900 {
+        [0x2100, 0x2500, 0x2600, 0x2700, 0x2800]
+            .iter()
+            .any(|&other| gpus.native_pair(other, gpu))
+    } else {
+        gpus.native_pair(gpu, 0x2900)
+    }
+}
+
 /// Forgets every root mirror of `client` under `owner` without touching the firmware.
 fn forget_client(client: u32, owner: u64) {
     let hi = mirror_hi();
@@ -9520,6 +9789,7 @@ fn authorized_gpus(client: u32, owner: u64) -> ([u32; 8], usize) {
 #[inline(never)]
 fn free_client(
     gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    gpus: &nv_rs_core::rmapi::system::GpuTable,
     client: u32,
     owner: u64,
 ) -> u32 {
@@ -9538,6 +9808,14 @@ fn free_client(
                 g.ev.cancel_kernel_cb(client, 0);
             }
             kcb_track_remove_gpu(gpu, client, 0);
+        }
+    }
+    let mut retry = false;
+    for &gpu in authorized {
+        if native_endpoint(gpus, gpu) {
+            if let Some(g) = ga10x::get(gpu) {
+                retry |= close_native_channels(gpu_nice, g, client, true);
+            }
         }
     }
     drop_mem_mapper_client(client, owner);
@@ -9573,6 +9851,11 @@ fn free_client(
                 err(r),
                 0,
             );
+            let residual = g.objs.client_has_channels(client);
+            if r != Ok(0) && (residual || table()[..mirror_hi()].iter().any(|m|
+                m.used && m.gpu == gpu && m.client == client && is_gsp_channel_class(m.class))) {
+                channel_uncertain(gpu);
+            }
             if rm_free_confirmed(r) {
                 // Preserve any unsent disable obligations before dropping this client's mirrors so
                 // a retryable disable error (`BUSY_RETRY` / pre-publish failure) followed by a
@@ -9585,7 +9868,7 @@ fn free_client(
                 // includes OBJECT_NOT_FOUND, because a retried free whose earlier reply was lost
                 // finds the object already gone -- the same status the reclaimer and the KMS
                 // teardown accept as a release.
-                drop_client(gpu, client);
+                retire_client_mirrors(gpu, client, r == Ok(0) && native_endpoint(gpus, gpu), residual);
                 if ncleared < cleared.len() {
                     cleared[ncleared] = gpu;
                     ncleared += 1;
@@ -9618,7 +9901,15 @@ fn free_client(
         // its scheduler records, and a GPU whose free was refused keeps them for the retry.
         gpu_nice.remove_client_scoped(client, Some(&cleared[..ncleared]));
     }
+    if retry { retry_native_drain(); }
     status
+}
+
+// The UVM close worker may have run before the last channel disappeared.
+// Queue a new pass under RM -> UVM after this RM transaction. It can only
+// reclaim detached roots after a full drain.
+pub(crate) fn retry_native_drain() {
+    crate::uvm_node::retry_peer_drain();
 }
 
 #[inline(never)]
@@ -9838,6 +10129,7 @@ pub(crate) fn test_seed_client_root_and_action(
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
         cuda_limit_desynced: false,
+        free_reply_lost: false,
         next: 0,
     }));
     set_nonstall_action(client, gpu, source, ev_idx, action);
@@ -9864,7 +10156,11 @@ pub(crate) fn test_clear_fast_nonstall_state() {
 
 /// A file was released: its clients go, in GSP-RM too.
 #[inline(never)]
-pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u64) {
+pub(crate) fn close(
+    gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable,
+    gpus: &nv_rs_core::rmapi::system::GpuTable,
+    owner: u64,
+) {
     while let Some(c) = active_roots()
         .iter()
         .find(|e| e.used && e.owner == owner)
@@ -9877,7 +10173,7 @@ pub(crate) fn close(gpu_nice: &mut nv_rs_core::gpu_nice::GpuNiceTable, owner: u6
         unpublish_fast_semsurf_client(c);
         let mut status = 0u32;
         for _ in 0..CLOSE_FREE_TRIES {
-            status = free_client(gpu_nice, c, owner);
+            status = free_client(gpu_nice, gpus, c, owner);
             // `free_client` keeps the root mirror exactly when a retry still has something to free:
             // firmware refusing the free leaves it, a confirmed free and an absent session both drop
             // it.  Without the mirror a retry can only repeat the host-side cleanup and then report
@@ -9913,27 +10209,44 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
             .copied();
         let Some(m) = gone else { break };
         detached_any = true;
-        disable_cuda_limit_for_teardown(g, gpu, m.client, Some(m.object));
-        let r = g.rm_free(m.client, m.parent, m.object);
-        trace(
-            b"free detached device (client, object, status)\0",
-            m.client,
-            m.object,
-            err(r),
-            0,
-        );
-        stash_pending_cuda_limit_disables(g, gpu, m.client, Some(m.object));
-        drop_subtree(
-            &mut node.gpu_nice,
-            Some(&mut *g),
-            r == Ok(0),
-            gpu,
-            m.client,
-            m.object,
-        );
+        release_detached_device(node, g, m);
     }
     if !detached_any {
         drain_pending_cuda_limit_disables(g, gpu);
+    }
+}
+
+// At last device-file close the local devices are already gone. GSP-RM
+// still has their channels. Collect individual acknowledgements now, before
+// the parent FREE makes them indistinguishable from unconfirmed orphans.
+#[inline(never)]
+fn release_detached_device(node: &mut Node, g: &mut Ga10xGpu, m: Mirror) {
+    let gpu = g.gpu_id;
+    let native = native_endpoint(&node.gpus, gpu);
+    let retry = native && close_native_channels(&mut node.gpu_nice, g, m.client, false);
+    disable_cuda_limit_for_teardown(g, gpu, m.client, Some(m.object));
+    let r = g.rm_free(m.client, m.parent, m.object);
+    trace(
+        b"free detached device (client, object, status)\0",
+        m.client,
+        m.object,
+        err(r),
+        0,
+    );
+    if native && r != Ok(0) {
+        channel_uncertain(gpu);
+    }
+    stash_pending_cuda_limit_disables(g, gpu, m.client, Some(m.object));
+    drop_subtree(
+        &mut node.gpu_nice,
+        Some(&mut *g),
+        r == Ok(0),
+        gpu,
+        m.client,
+        m.object,
+    );
+    if retry {
+        retry_native_drain();
     }
 }
 
@@ -11681,7 +11994,7 @@ fn fast_semsurf_control_with(
                         }
                         i += 1;
                     }
-                    if let Some(s) = slot {
+                    if slot.is_some() {
                         let kcb_reserved = if callback_fn != 0 {
                             if !crate::ga10x_events::SEMSURF_KCB
                                 .try_reserve(RM_DEFERRED_KCB_RESERVE)
@@ -12462,13 +12775,141 @@ pub(crate) fn ga10x_stop_channel(
     handle: u32,
     immediate: bool,
 ) -> Option<nv_rs_core::uvm::channel_stop::ChannelStop> {
-    let m = find(client, handle)?;
-    if !is_gsp_channel_class(m.class) {
-        return None;
-    }
-    let g = ga10x::get(m.gpu)?;
+    use nv_rs_core::uvm::channel_stop::ChannelStop;
+    let Some(m) = find(client, handle).filter(|m| is_gsp_channel_class(m.class)) else {
+        let mut retained = false;
+        ga10x::each_active(|g| {
+            if g.objs.has_channel_reservation(client, handle) {
+                channel_uncertain(g.gpu_id);
+                retained = true;
+            }
+        });
+        return retained.then_some(ChannelStop::Unconfirmed);
+    };
+    let Some(g) = ga10x::get(m.gpu) else {
+        channel_uncertain(m.gpu);
+        return Some(ChannelStop::Unconfirmed);
+    };
     let sub = subdevice_of(client, m.gpu).unwrap_or(0);
     Some(objs::stop_channel(g, client, sub, handle, immediate))
+}
+
+// BEGIN peer channel evidence
+// Retain negative evidence across mirror deletion and handle reuse. A
+// verified successor session must never authorize draining an older lease.
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+static UNCERTAIN: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+static OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+struct PeerSession {
+    generation: AtomicU64,
+    // First generation published by this firmware instance. Bulk client
+    // cleanup advances generation, but never changes the requester.
+    first: AtomicU64,
+    revoke_lost: AtomicBool,
+}
+
+static PEER_SESSIONS: [PeerSession; 6] = [const { PeerSession {
+    generation: AtomicU64::new(0),
+    first: AtomicU64::new(0),
+    revoke_lost: AtomicBool::new(false),
+} }; 6];
+
+fn peer_session_slot(gpu: u32) -> Option<&'static PeerSession> {
+    let index = [0x2100, 0x2500, 0x2600, 0x2700, 0x2800, 0x2900]
+        .iter().position(|&id| id == gpu)?;
+    Some(&PEER_SESSIONS[index])
+}
+
+pub(crate) fn peer_session(gpu: u32) -> u64 {
+    peer_session_slot(gpu).map_or(0, |s| s.generation.load(Ordering::SeqCst))
+}
+
+/// Under the RM lock, only for provider withdrawal. Backing release
+/// still requires exact lease generations at both endpoints.
+pub(crate) fn peer_requester_matches(gpu: u32, generation: u64) -> bool {
+    let Some(session) = peer_session_slot(gpu) else { return false };
+    let first = session.first.load(Ordering::SeqCst);
+    first != 0 && !OVERFLOW.load(Ordering::SeqCst)
+        && first <= generation && generation <= session.generation.load(Ordering::SeqCst)
+}
+
+// Advance the lease generation without clearing any uncertainty latch.
+// An accepted bulk FREE ends a client's ability to submit new work, but
+// cannot establish the individual channel acknowledgements for old DMA.
+fn advance_peer_generation(gpu: u32) {
+    let Some(session) = peer_session_slot(gpu) else { return };
+    let Some(next) = session.generation.load(Ordering::SeqCst).checked_add(1) else {
+        OVERFLOW.store(true, Ordering::SeqCst);
+        return;
+    };
+    session.generation.store(next, Ordering::SeqCst);
+    retry_native_drain();
+}
+
+/// Only successful firmware publication can clear a terminal error.
+pub(crate) fn peer_session_published(gpu: u32) {
+    let Some(session) = peer_session_slot(gpu) else { return };
+    advance_peer_generation(gpu);
+    session.first.store(session.generation.load(Ordering::SeqCst), Ordering::SeqCst);
+    session.revoke_lost.store(false, Ordering::SeqCst);
+    for slot in &UNCERTAIN {
+        let _ = slot.compare_exchange(u64::from(gpu) + 1, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+pub(crate) fn channel_uncertain(gpu: u32) {
+    let key = u64::from(gpu) + 1;
+    for slot in &UNCERTAIN {
+        match slot.compare_exchange(0, key, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return,
+            Err(old) if old == key => return,
+            _ => (),
+        }
+    }
+    OVERFLOW.store(true, Ordering::SeqCst);
+}
+
+pub(crate) fn channel_evidence_intact(gpu: u32) -> bool {
+    !OVERFLOW.load(Ordering::SeqCst)
+        && !table()[..mirror_hi()].iter().any(|m| m.used && m.gpu == gpu
+            && m.free_reply_lost && is_gsp_channel_class(m.class))
+        && UNCERTAIN.iter().all(|s| s.load(Ordering::SeqCst) != u64::from(gpu) + 1)
+}
+// END peer channel evidence
+
+/// A retained golden client is recoverable. An acknowledged retry clears
+/// its hold without clearing any independent terminal channel error.
+pub(crate) fn peer_evidence_ready(gpu: u32) -> bool {
+    peer_evidence_ready_for(gpu, PeerCheck::Drain)
+}
+
+pub(crate) fn peer_evidence_ready_for(gpu: u32, check: PeerCheck) -> bool {
+    if !channel_evidence_intact(gpu) { return false; }
+    let g = ga10x::get(gpu);
+    !g.as_ref().is_some_and(|g| g.golden_held.held || g.objs.has_peer_blocker(check))
+        && table()[..mirror_hi()].iter().all(|m| {
+            !m.used || m.gpu != gpu || !is_gsp_channel_class(m.class)
+                || g.as_ref().is_some_and(|g| g.objs.tracks_channel(m.client, m.object))
+        })
+}
+
+/// Only the requester's channels can issue through this tree. Other VA
+/// spaces are independent. Mirrored aliases without an identity still block.
+pub(crate) fn peer_space_idle(gpu: u32, id: u64) -> bool {
+    if !peer_evidence_ready(gpu) { return false; }
+    let Some(g) = ga10x::get(gpu) else { return false };
+    g.objs.space_idle(id)
+}
+
+/// Caller holds the RM lock through both endpoint checks and detach.
+pub(crate) fn peer_channels_gone(gpu: u32) -> bool {
+    channel_evidence_intact(gpu)
+        && ga10x::get(gpu).is_some_and(|g| g.objs.no_live_channels())
+        // A duplicated channel can have a mirror but no local Chan slot.
+        && !table()[..mirror_hi()].iter().any(|m| {
+            m.used && m.gpu == gpu && is_gsp_channel_class(m.class)
+        })
 }
 
 /// True when `gpu` is a Turing–Blackwell GPU run by GSP-RM.
@@ -12686,6 +13127,39 @@ pub(crate) fn scrub_chunk(index: usize) -> (u64, u64, u32) {
 pub(crate) fn scrub_retire(gpu: u32) {
     if let Some(g) = ga10x::get(gpu) {
         crate::ga10x_scrub::fail(g);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerRevoke {
+    Complete,
+    BeforeSubmit,
+    Blocked,
+}
+
+/// Fence the requester before any normal release of peer backing.
+/// No generic invalidate fallback: that would drop the system barrier.
+pub(crate) fn tu116_peer_revoke(gpu: u32) -> bool {
+    tu116_peer_revoke_status(gpu) == PeerRevoke::Complete
+}
+
+pub(crate) fn tu116_peer_revoke_status(gpu: u32) -> PeerRevoke {
+    let Some(session) = peer_session_slot(gpu) else { return PeerRevoke::Blocked };
+    if session.revoke_lost.load(Ordering::SeqCst) || !crate::rmapi_node::tu116_pair(gpu, gpu) {
+        return PeerRevoke::Blocked;
+    }
+    let Some(g) = ga10x::get(gpu) else { return PeerRevoke::Blocked };
+    if g.gpu_id != gpu || g.mem.v3 { return PeerRevoke::Blocked; }
+    match g.mem.tu116_peer_revoke() {
+        Ok(()) => PeerRevoke::Complete,
+        Err((_, false)) => PeerRevoke::BeforeSubmit,
+        Err((_, true)) => {
+            // Provider withdrawal can also reach this path without a
+            // channel-idle check. Never resubmit after losing the ACK.
+            session.revoke_lost.store(true, Ordering::SeqCst);
+            channel_uncertain(gpu);
+            PeerRevoke::Blocked
+        }
     }
 }
 
@@ -12920,29 +13394,32 @@ pub(crate) fn ga10x_bind(client: u32, handle: u32, resources: &[(u32, u64)]) -> 
     Some(st)
 }
 
-/// P2P between GPUs one of which is a GA10x: the bus address of `owner`'s video memory at `vram_off` (`len` bytes)
-/// through its BAR1 identity window (the GA10x one maps all of VRAM; a V100's nvdriver window as far as
-/// `bar1_identity_bytes` says). The mapping GPU's PTEs then point there with the system-memory aperture: a PCIe write
-/// to the peer's BAR (no mailbox, nothing asked of GSP-RM). `None`: not such a pair, or outside the window.
+/// Resolves an extent in the owner's BAR1 identity window. TU116 excludes
+/// the reserved mailbox tail and passes this resource to the DMA provider.
+/// Other supported GPUs use a direct BAR mapping under the IOMMU policy.
 #[inline(never)]
-pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -> Option<u64> {
-    if !ga10x_gpu(local) && !ga10x_gpu(owner) {
+pub(crate) fn ga10x_peer_bar1_resource(local: u32, owner: u32, vram_off: u64, len: u64) -> Option<u64> {
+    if crate::rmapi_node::pcie_peers_forced_off() || (!ga10x_gpu(local) && !ga10x_gpu(owner)) {
         return None;
     }
-    if !unsafe { crate::rmapi_node::pcie_p2p_allowed(local, owner) } {
+    // TU116 uses this resource only to prepare requester-specific DMA mappings.
+    // The raw BAR path remains subject to upstream's translating-IOMMU policy.
+    if !crate::rmapi_node::tu116_pair(local, owner)
+        && !unsafe { crate::rmapi_node::pcie_p2p_allowed(local, owner) } {
         return None;
     }
     let end = vram_off.checked_add(len)?;
     if let Some(g) = ga10x::get(owner) {
-        if end > g.mem.bar1_mapped {
-            return None;
+        if !crate::rmapi_node::tu116_pair(local, owner) {
+            return (end <= g.mem.bar1_mapped).then(|| g.mem.bar1_phys.checked_add(vram_off)).flatten();
         }
-        return Some(g.mem.bar1_phys + vram_off);
+        return nv_rs_core::gpu::multi_gpu::peer_identity_resource(
+            g.mem.bar1_phys, g.mem.bar1_mapped, vram_off, len);
     }
     if end > crate::rmapi_node::bar1_identity_bytes(owner) {
         return None;
     }
-    unsafe { crate::rmapi_node::bar1_p2p_bus_base(owner) }.map(|b| b + vram_off)
+    unsafe { crate::rmapi_node::bar1_identity_resource_start(owner) }.and_then(|b| b.checked_add(vram_off))
 }
 
 // ---- for nvidia_rs_modeset.ko (display scanout / pushbuffer memory & CtxDMA) ----
@@ -13459,6 +13936,7 @@ pub(crate) fn modeset_gsp_register_mem(
             descendant_alloc_key: 0,
             cuda_limit_refcnt: 0,
             cuda_limit_desynced: false,
+            free_reply_lost: false,
             next: 0,
         },
     )
@@ -14740,11 +15218,11 @@ mod tests {
             |gsp| {
                 let (r1, r2) = ga10x::with_test_control_gpu(gpu, gsp, || {
                     setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 1, false)]);
-                    let r1 = free_client(&mut node.gpu_nice, client, owner);
+                    let r1 = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     let slot = find_slot(client, dev).unwrap();
                     assert_eq!(table()[slot].cuda_limit_refcnt, 0);
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
-                    let r2 = free_client(&mut node.gpu_nice, client, owner);
+                    let r2 = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     drop_client(gpu, client);
                     (r1, r2)
                 });
@@ -14779,7 +15257,7 @@ mod tests {
             |gsp| {
                 let r = ga10x::with_test_control_gpu(gpu, gsp, || {
                     setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 0, true)]);
-                    let r = rm_free_object(&mut node.gpu_nice, client, client, dev, true);
+                    let r = rm_free_object(&mut node.gpu_nice, &node.gpus, client, client, dev, true, false);
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
                     drop_client(gpu, client);
                     r
@@ -14830,7 +15308,7 @@ mod tests {
             |gsp| {
                 let r = ga10x::with_test_control_gpu(gpu, gsp, || {
                     setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 0, false)]);
-                    let r = free_client(&mut node.gpu_nice, client, owner);
+                    let r = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     drop_client(gpu, client);
                     r
                 });
@@ -14861,16 +15339,16 @@ mod tests {
                         let g = ga10x::get(gpu).unwrap();
                         setup_client_devices(g, client, &[(dev, 1, false)]);
                         setup_client_devices(g, other_client, &[(other_dev, 1, false)]);
-                        let r1 = free_client(&mut node.gpu_nice, client, owner);
+                        let r1 = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                         let slot = find_slot(client, dev).unwrap();
                         assert!(!table()[slot].needs_cuda_limit_disable());
                         assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
                         // Unrelated client's active device is untouched.
                         let other_slot = find_slot(other_client, other_dev).unwrap();
                         assert_eq!(table()[other_slot].cuda_limit_refcnt, 1);
-                        let r2 = free_client(&mut node.gpu_nice, client, owner);
+                        let r2 = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                         assert_eq!(table()[other_slot].cuda_limit_refcnt, 1);
-                        let r_other = free_client(&mut node.gpu_nice, other_client, owner);
+                        let r_other = free_client(&mut node.gpu_nice, &node.gpus, other_client, owner);
                         drop_client(gpu, client);
                         drop_client(gpu, other_client);
                         (r1, r2, r_other)
@@ -14906,7 +15384,7 @@ mod tests {
         );
 
         // 6) Two active devices of the same client (nested refcounts 3 and 2) both hit retryable
-        //    `BUSY_RETRY` on `0x0080_2004` and are dropped via `rm_free_object(..., true)`:
+        //    `BUSY_RETRY` on `0x0080_2004` and are dropped via `rm_free_object(..., true, false)`:
         //    `cuda_limit_pending_disables` records exactly 2 distinct firmware decrements (not 1
         //    and not 5), so `free_client` sends TWO `0x0080_2004` RPCs before `FREE(client)` and
         //    a subsequent `free_client` retry sends zero further disables.
@@ -14928,15 +15406,15 @@ mod tests {
                         client,
                         &[(dev, 3, false), (dev2, 2, false)],
                     );
-                    let dr1 = rm_free_object(&mut node.gpu_nice, client, client, dev, true);
+                    let dr1 = rm_free_object(&mut node.gpu_nice, &node.gpus, client, client, dev, true, false);
                     assert!(find_slot(client, dev).is_none());
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 1);
-                    let dr2 = rm_free_object(&mut node.gpu_nice, client, client, dev2, true);
+                    let dr2 = rm_free_object(&mut node.gpu_nice, &node.gpus, client, client, dev2, true, false);
                     assert!(find_slot(client, dev2).is_none());
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 2);
-                    let cr1 = free_client(&mut node.gpu_nice, client, owner);
+                    let cr1 = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
-                    let cr2 = free_client(&mut node.gpu_nice, client, owner);
+                    let cr2 = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     drop_client(gpu, client);
                     (dr1, dr2, cr1, cr2)
                 });
@@ -14999,7 +15477,7 @@ mod tests {
                     sync_gpu(&mut node, gpu);
                     assert!(find_slot(client, dev).is_none());
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 1);
-                    let cr = free_client(&mut node.gpu_nice, client, owner);
+                    let cr = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
                     drop_client(gpu, client);
                     cr
@@ -15039,7 +15517,7 @@ mod tests {
             |gsp| {
                 let cr = ga10x::with_test_control_gpu(gpu, gsp, || {
                     setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 2, false)]);
-                    let cr = free_client(&mut node.gpu_nice, client, owner);
+                    let cr = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     assert!(find_root(gpu, client).is_none());
                     assert!(find_slot(client, dev).is_none());
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 1);
@@ -15076,12 +15554,12 @@ mod tests {
                     let g = ga10x::get(gpu).unwrap();
                     setup_client_devices(g, client, &[(dev, 1, false)]);
                     setup_client_devices(g, other_client, &[(other_dev, 1, false)]);
-                    let ra = free_client(&mut node.gpu_nice, client, owner);
+                    let ra = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     assert!(find_root(gpu, client).is_none());
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 1);
                     let other_slot = find_slot(other_client, other_dev).unwrap();
                     assert_eq!(table()[other_slot].cuda_limit_refcnt, 1);
-                    let rb = free_client(&mut node.gpu_nice, other_client, owner);
+                    let rb = free_client(&mut node.gpu_nice, &node.gpus, other_client, owner);
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
                     drop_client(gpu, other_client);
                     (ra, rb)
@@ -15624,6 +16102,188 @@ mod tests {
     }
 
     #[test]
+    fn retained_gsp_stop_is_unconfirmed() {
+        use nv_rs_core::uvm::channel_stop::ChannelStop;
+        let gpu = 0x7401;
+        let client = 0xc1e0_7401;
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert_eq!(ga10x_stop_channel(client, 42, false), None);
+                let g = ga10x::get(gpu).unwrap();
+                g.objs.test_seed_chan(0, client, 7, 42, 8);
+                assert_eq!(ga10x_stop_channel(client, 42, false), Some(ChannelStop::Unconfirmed));
+                assert!(add(Mirror {
+                    used: true, gpu: gpu + 1, client, parent: 7, object: 43, class: 0xc46f, ..EMPTY
+                }));
+                assert_eq!(ga10x_stop_channel(client, 43, false), Some(ChannelStop::Unconfirmed));
+                drop_client(gpu + 1, client);
+            });
+        });
+    }
+
+    #[test]
+    fn live_memory_free_preserves_retryable_evidence() {
+        for published in [false, true] {
+            crate::ga10x_gsp::with_test_enodev_transport(published, |gsp| {
+                check_live_memory_free(gsp, ST_INVALID_STATE, published, false);
+            });
+        }
+        for status in [ST_INVALID_STATE, ST_TIMEOUT] {
+            let mut reply = [0; 16];
+            fw::wr32(&mut reply, 12, status).unwrap();
+            crate::ga10x_gsp::with_test_rm_replies(&[
+                (fw::function::FREE, &reply),
+                (fw::function::FREE, &[0; 16]),
+            ], |gsp| {
+                check_live_memory_free(gsp, status, status == ST_TIMEOUT, true);
+            });
+        }
+    }
+
+    fn check_live_memory_free(
+        gsp: &mut crate::ga10x_gsp::Ga10xGsp, expected: u32, ambiguous: bool, retry: bool,
+    ) {
+        let gpu = 0x2100;
+        let client = 0xc1e0_2100;
+        let owner = 0xfeed_1001;
+        let mut nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        ga10x::with_test_control_gpu(gpu, gsp, || {
+            peer_session_published(gpu);
+            assert!(add(Mirror {
+                used: true, gpu, owner, client, parent: client, object: client,
+                class: CLASS_ROOT, ..EMPTY
+            }));
+            assert!(add(Mirror {
+                used: true, gpu, owner, client, parent: client, object: 42,
+                class: 0xc46f, ..EMPTY
+            }));
+            objs::test_seed_memory_user(ga10x::get(gpu).unwrap(), client, 0, 11, 12, false);
+            assert!(peer_evidence_ready(gpu));
+            assert_eq!(free_memory_users(&mut nice, client, owner, 11), Some(expected));
+            assert!(ga10x::get(gpu).unwrap().objs.tracks_channel(client, 42));
+            assert_eq!(peer_evidence_ready(gpu), !ambiguous);
+            assert_eq!(channel_free_reply_lost(gpu, client, 42), ambiguous);
+            if retry {
+                // A lost acknowledgment blocks both buffers until a direct
+                // channel FREE, which still cannot erase terminal uncertainty.
+                if ambiguous {
+                    assert_eq!(free_memory_users(&mut nice, client, owner, 12), Some(ST_INVALID_STATE));
+                    assert_eq!(rm_free_one(&mut nice, client, 0, 42, false, false), Some(Ok(0)));
+                }
+                assert_eq!(free_memory_users(&mut nice, client, owner, 12), None);
+                assert!(ga10x::get(gpu).unwrap().objs.no_live_channels());
+                assert_eq!(peer_evidence_ready(gpu), !ambiguous);
+            }
+            drop_client(gpu, client);
+            peer_session_published(gpu);
+        });
+    }
+
+    #[test]
+    fn pending_channel_absence_allows_shared_buffer_free() {
+        let gpu = 0x0007_0003;
+        let client = 0xc1e0_0003;
+        let owner = 0xfeed_1001;
+        let mut nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        let mut absent = [0u8; 16];
+        fw::wr32(&mut absent, 12, objs::ST_OBJECT_NOT_FOUND).unwrap();
+        crate::ga10x_gsp::with_test_rm_replies(&[
+            (fw::function::FREE, &absent),
+            (fw::function::FREE, &[0; 16]),
+        ], |gsp| {
+            ga10x::with_test_control_gpu(gpu, gsp, || {
+                assert!(add(Mirror {
+                    used: true, gpu, owner, client, parent: client, object: client,
+                    class: CLASS_ROOT, ..EMPTY
+                }));
+                let g = ga10x::get(gpu).unwrap();
+                objs::test_seed_memory_user(g, client, 0, 11, 0, false);
+                objs::test_seed_memory_user(g, client, 1, 11, 12, true);
+                assert!(g.objs.has_peer_blocker(PeerCheck::Drain));
+                assert!(!peer_evidence_ready_for(gpu, PeerCheck::MapRequester(9)));
+                assert!(!peer_evidence_ready_for(gpu, PeerCheck::MapOwner));
+                assert_eq!(free_memory_users(&mut nice, client, owner, 11), None);
+                let g = ga10x::get(gpu).unwrap();
+                assert!(g.objs.no_live_channels());
+                assert!(!g.objs.has_peer_blocker(PeerCheck::Drain));
+                assert_eq!(objs::channel_using_memory(g, client, 12), None);
+                drop_client(gpu, client);
+            });
+        });
+    }
+
+    #[test]
+    fn lost_channel_reply_blocks_buffer_free() {
+        for free in [None, Some(Err((-5, true))), Some(Ok(ST_TIMEOUT))] {
+            check_unconfirmed_memory_user(free);
+        }
+    }
+
+    fn check_unconfirmed_memory_user(free: Option<Result<u32, (i32, bool)>>) {
+        let lost_alloc = free.is_none();
+        let gpu = 0x0007_0003;
+        let client = 0xc1e0_0003;
+        let owner = 0xfeed_1001;
+        let mut nice = nv_rs_core::gpu_nice::GpuNiceTable::new();
+        let first = gpu - 1;
+        // Refuse both pending-channel retries. Only the surviving sibling can be freed.
+        let mut busy = [0u8; 16];
+        fw::wr32(&mut busy, 12, ST_INVALID_STATE).unwrap();
+        let replies = [
+            (fw::function::FREE, &busy[..]),
+            (fw::function::FREE, &busy[..]),
+            (fw::function::FREE, &[0u8; 16][..]),
+        ];
+        let start = if lost_alloc { 0 } else { 2 };
+        crate::ga10x_gsp::with_test_rm_replies(&replies[start..], |gsp| {
+            ga10x::with_two_test_control_gpus(first, gpu, gsp, || {
+                for gpu in [first, gpu] {
+                    assert!(add(Mirror {
+                        used: true, gpu, owner, client, parent: client, object: client,
+                        class: CLASS_ROOT, ..EMPTY
+                    }));
+                }
+                let other = ga10x::get(first).unwrap();
+                objs::test_seed_memory_user(other, client, 0, 11, 0, false);
+                let g = ga10x::get(gpu).unwrap();
+                objs::test_seed_memory_user(g, client, 0, 11, 0, false);
+                assert_eq!(objs::channel_using_memory(g, client, 11),
+                    Some(objs::ChannelMemoryUser::Live(42, 0)));
+                objs::test_seed_memory_user(g, client, 1, 11, 12, lost_alloc);
+                if let Some(reply) = free {
+                    let retained = Mirror {
+                        used: true, gpu, owner, client, parent: client, object: 43,
+                        class: 0xc46f, ..EMPTY
+                    };
+                    assert!(add(retained));
+                    assert!(add(Mirror {
+                        used: true, gpu: first, owner, client, parent: client, object: 43,
+                        class: 0xc46f, ..EMPTY
+                    }));
+                    assert_eq!(group_retry_result(retained, true, reply), reply.map_err(|(e, _)| e));
+                    assert!(channel_free_reply_lost(gpu, client, 43));
+                    assert!(!channel_free_reply_lost(first, client, 43));
+                }
+                for mem in [11, 12] {
+                    assert_eq!(free_memory_users(&mut nice, client, owner + 1, mem), None);
+                    assert_eq!(free_memory_users(&mut nice, client, owner, mem), Some(ST_INVALID_STATE));
+                }
+                assert_eq!(free_memory_users(&mut nice, client, owner, 13), None);
+                assert!(ga10x::get(first).unwrap().objs.tracks_channel(client, 42));
+                let g = ga10x::get(gpu).unwrap();
+                assert!(g.objs.tracks_channel(client, 42));
+                objs::client_free(g, client);
+                for mem in [11, 12] {
+                    assert_eq!(free_memory_users(&mut nice, client, owner, mem), None);
+                }
+                assert!(!ga10x::get(first).unwrap().objs.tracks_channel(client, 42));
+                drop_client(first, client);
+                drop_client(gpu, client);
+            });
+        });
+    }
+
+    #[test]
     fn failed_record_rollback_preserves_chan_and_blocks_duplicate_retry() {
         let gpu = 0x0007_0003u32;
         let client = 0xc1e0_0003u32;
@@ -15669,8 +16329,8 @@ mod tests {
                     );
                     let mut user = [0u8; 0x170];
                     let retry_st = objs::channel_alloc(
-                        g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, true, 0, 0, 0, 0,
-                        false, 0, 0, 0, 0,
+                        g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, true, 0, 0, 0, 0, false,
+                        0, 0, 0, 0, |_| 0,
                     );
                     let chan_records = g.objs.test_count_chan(client, handle);
                     (rec_res, retry_st, chan_records)
@@ -15786,13 +16446,13 @@ mod tests {
             ],
             &mut |node| {
                 assert_eq!(
-                    rm_free_object(&mut node.gpu_nice, client, compute, event, true),
+                    rm_free_object(&mut node.gpu_nice, &node.gpus, client, compute, event, true, false),
                     Some(Ok(0))
                 );
             },
         );
         let after_client_free = free_with_queued(&after_event_free, &mut |node| {
-            assert_eq!(free_client(&mut node.gpu_nice, client, owner), 0);
+            assert_eq!(free_client(&mut node.gpu_nice, &node.gpus, client, owner), 0);
         });
         drop_client(gpu, client);
         // the freed event's posts go; another client's post for the same handle and the client's other event stay

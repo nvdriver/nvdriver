@@ -29,7 +29,7 @@ pub const INVALID_ID: u32 = 0xffff_ffff;
 pub const ATTACH_ALL_PROBED: u32 = 0xffff;
 /// Default `force_p2p` override bitmask (`0x11` = PCIe BAR1 P2P Read + Write unlocked).
 pub const FORCE_P2P_DEFAULT: u32 = 0x11;
-/// Opt-in bit in `force_p2p` (`0x211`) to advertise PCIe P2P Atomics (`NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED`).
+/// Legacy nvdriver bit that advertises PCIe atomics for nonzero overrides.
 pub const FORCE_P2P_ATOMICS_BIT: u32 = 0x200;
 /// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED` (bit 4).
 pub const P2P_CAPS_ATOMICS_SUPPORTED: u32 = 1 << 4;
@@ -766,8 +766,17 @@ pub trait SystemView {
     fn force_p2p(&self) -> u32 {
         FORCE_P2P_DEFAULT
     }
-    /// Whether raw-BAR PCIe P2P is permitted between `gpu_a` and `gpu_b` (`force_p2p` enabled
-    /// and neither peer sits behind a translating IOMMU).
+    fn vmm_read_pair(&self, _local: u32, _remote: u32) -> bool {
+        false
+    }
+    fn pcie_peer_denied(&self, local: u32, remote: u32) -> bool {
+        self.force_p2p() == 0
+            && local != remote
+            && (self.nvlink_link_mask(local, remote) == 0
+                || self.nvlink_link_mask(remote, local) == 0)
+    }
+    /// PCIe capability query. Raw BAR access and requester-mapped TU116 DMA
+    /// use separate transport checks in the kernel.
     fn pcie_p2p_allowed(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
         (self.force_p2p() & FORCE_P2P_DEFAULT) != 0
     }
@@ -1020,12 +1029,14 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             params[0x90 + i] = core::hint::black_box(b);
         }
     } else {
+        let mut denied = false;
         let mut all_nvlink = true;
         let mut all_p2p_allowed = true;
         for a in 0..raw_count {
             let id_a = get(params, 4 * a);
             for b in 0..raw_count {
                 let id_b = get(params, 4 * b);
+                denied |= id_a != id_b && system.pcie_peer_denied(id_a, id_b);
                 if id_a != id_b {
                     let nvl = system.has_reciprocal_nvlink(id_a, id_b);
                     if !nvl {
@@ -1037,7 +1048,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                 }
             }
         }
-        if all_nvlink {
+        if all_nvlink && !denied {
             // Active GV100 NVLink 2.0 P2P: READ (0x01) | WRITE (0x02) | NVLINK (0x08) | ATOMICS (0x10).
             put(params, 0x84, 0x1b);
             // Optimal 2-PCE NVLink P2P LCEs on GV100 (`LCE 4` = PCE 2+3, `LCE 5` = PCE 4+5).
@@ -1047,7 +1058,23 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
             for (i, &b) in NVLINK_STATUS.iter().enumerate() {
                 params[0x90 + i] = core::hint::black_box(b);
             }
-        } else if all_p2p_allowed {
+        } else if raw_count == 2 && system.vmm_read_pair(get(params, 0), get(params, 4)) {
+            // READ | PCI | BAR1, no peer IDs, atomics or write permission.
+            put(params, 0x84, 0x45);
+            for (i, b) in [0u8, 4, 5, 5, 0, 5, 0, 5, 5, 0, 0, 0]
+                .into_iter()
+                .enumerate()
+            {
+                params[0x90 + i] = core::hint::black_box(b);
+            }
+        } else if system.force_p2p() == 0 {
+            put(params, 0x84, 0);
+            // R615/R620 reports reads and writes disabled by registry, with no supported transport.
+            const DISABLED_STATUS: [u8; 12] = [4, 4, 5, 5, 5, 5, 5, 5, 5, 0, 0, 0];
+            for (i, &b) in DISABLED_STATUS.iter().enumerate() {
+                params[0x90 + i] = core::hint::black_box(b);
+            }
+        } else if all_p2p_allowed && !denied {
             // Exact `_nv000117rm` PCIe BAR1 P2P path (`p2p_type == 1`):
             // READ (0x1) | WRITE (0x2) | PCI (0x4) | BAR1 (0x40) = 0x47; no LOOPBACK (0x20).
             // Opt-in `force_p2p=0x211` also sets ATOMICS_SUPPORTED (0x10 -> 0x57).
@@ -1086,6 +1113,7 @@ pub fn p2p_get_caps_v2<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
                 for b in 0..raw_count {
                     let id_b = get(params, 4 * b);
                     if id_a != id_b
+                        && !system.pcie_peer_denied(id_a, id_b)
                         && (system.has_reciprocal_nvlink(id_a, id_b)
                             || system.pcie_p2p_allowed(id_a, id_b))
                     {
@@ -1288,7 +1316,7 @@ pub fn boost_group_info(params: &mut [u8]) -> NvStatus {
 /// 0x13a `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX` (`_nv019705rm`, 1352 bytes):
 /// `grpACount` (+0), `grpBCount` (+4), `gpuIdGrpA[8]` (+8), `gpuIdGrpB[8]` (+40),
 /// `p2pCaps[8][8]` (+72), `p2pOptimalReadCEs[8][8]` (+328), `p2pOptimalWriteCEs[8][8]` (+584),
-/// `p2pCapsStatus[8][8]` (+840). Self-entries report loopback caps (`0x67` on GV100).
+/// and reverse read/write CE masks (+840/+1096). Self-entries report loopback caps (`0x67` on GV100).
 pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
     if params.len() < 1352 {
         return status::INVALID_PARAM_STRUCT;
@@ -1348,7 +1376,11 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
                     put(params, 72 + 4 * idx, 0x1b);
                     put(params, 328 + 4 * idx, ce_mask); // p2pOptimalReadCEs
                     put(params, 584 + 4 * idx, ce_mask); // p2pOptimalWriteCEs
-                } else if system.pcie_p2p_allowed(id_a, id_b) {
+                } else if system.vmm_read_pair(id_a, id_b) {
+                    put(params, 72 + 4 * idx, 0x45);
+                } else if !system.pcie_peer_denied(id_a, id_b)
+                    && system.pcie_p2p_allowed(id_a, id_b)
+                {
                     let peer_caps = 0x47
                         | if (system.force_p2p() & FORCE_P2P_ATOMICS_BIT) != 0 {
                             P2P_CAPS_ATOMICS_SUPPORTED
@@ -1880,6 +1912,69 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn tu116_admission_denied_pair() {
+        struct TwoGpus(bool);
+        impl SystemView for TwoGpus {
+            fn vmm_read_pair(&self, a: u32, b: u32) -> bool {
+                self.0 && a != b
+            }
+            fn pcie_peer_denied(&self, a: u32, b: u32) -> bool {
+                a != b
+            }
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, i: usize) -> Option<AttachedGpu> {
+                match i {
+                    0 => Some(AttachedGpu {
+                        gpu_id: 0x0100,
+                        gpu_instance: 0,
+                        device_instance: 0,
+                        subdevice_instance: 0,
+                        board_id: 0,
+                        numa_id: INVALID_ID,
+                        sli_status: 0,
+                        flags: IdFlags::default(),
+                    }),
+                    1 => Some(AttachedGpu {
+                        gpu_id: 0x0200,
+                        gpu_instance: 1,
+                        device_instance: 1,
+                        subdevice_instance: 0,
+                        board_id: 0,
+                        numa_id: INVALID_ID,
+                        sli_status: 0,
+                        flags: IdFlags::default(),
+                    }),
+                    _ => None,
+                }
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+        }
+        let mut buf = [0u8; 176];
+        put(&mut buf, 0, 0x0100);
+        put(&mut buf, 4, 0x0200);
+        put(&mut buf, 0x80, 2);
+        assert_eq!(p2p_get_caps_v2(&TwoGpus(false), &mut buf), status::OK);
+        assert_eq!(get(&buf, 0x84), 0);
+        assert_eq!(&buf[0x90..0x92], &[5, 5]);
+        assert_eq!(p2p_get_caps_v2(&TwoGpus(true), &mut buf), status::OK);
+        assert_eq!(get(&buf, 0x84), 0x45);
+        assert_eq!(&buf[0x90..0x92], &[0, 4]);
+        let mut mat = [0u8; 1352];
+        put(&mut mat, 0, 2);
+        put(&mut mat, 8, 0x0100);
+        put(&mut mat, 12, 0x0200);
+        assert_eq!(p2p_caps_matrix(&TwoGpus(false), &mut mat), status::OK);
+        assert_eq!(get(&mat, 76), 0);
+        assert_eq!(get(&mat, 104), 0);
+        assert_eq!(p2p_caps_matrix(&TwoGpus(true), &mut mat), status::OK);
+        assert_eq!(get(&mat, 76), 0x45);
+        assert_eq!(get(&mat, 104), 0x45);
+    }
+    #[test]
     fn p2p_get_caps_v2_and_matrix_two_gpus_pcie_bar1() {
         struct TwoGpus;
         impl SystemView for TwoGpus {
@@ -1999,6 +2094,7 @@ pub(crate) mod tests {
     fn p2p_caps_respect_force_p2p_zero_and_translating_iommu() {
         struct TwoGpusNoPcie {
             nvlink: bool,
+            force: u32,
         }
         impl SystemView for TwoGpusNoPcie {
             fn probed(&self, _: usize) -> Option<ProbedGpu> {
@@ -2020,8 +2116,11 @@ pub(crate) mod tests {
             fn imex_channel_count(&self) -> u32 {
                 0
             }
+            fn pcie_p2p_allowed(&self, _: u32, _: u32) -> bool {
+                false
+            }
             fn force_p2p(&self) -> u32 {
-                0
+                self.force
             }
             fn nvlink_link_mask(&self, local_gpu: u32, remote_gpu: u32) -> u8 {
                 if self.nvlink && local_gpu != remote_gpu {
@@ -2038,11 +2137,27 @@ pub(crate) mod tests {
         put(&mut buf, 4, 0x0200);
         put(&mut buf, 0x80, 2);
         assert_eq!(
-            p2p_get_caps_v2(&TwoGpusNoPcie { nvlink: false }, &mut buf),
+            p2p_get_caps_v2(
+                &TwoGpusNoPcie {
+                    nvlink: false,
+                    force: 0
+                },
+                &mut buf
+            ),
             status::OK
         );
         assert_eq!(get(&buf, 0x84), 0);
-        assert_eq!(buf[0x90], 5);
+        // An explicit registry disable and an unsupported transport both lack
+        // peer IDs, but only the former reports DISABLED_BY_REGKEY.
+        assert_eq!(&buf[0x90..0x92], &[4, 4]);
+        assert_eq!(get(&buf, 0x9c + 4), INVALID_ID);
+        let translated = TwoGpusNoPcie {
+            nvlink: false,
+            force: FORCE_P2P_DEFAULT,
+        };
+        assert_eq!(p2p_get_caps_v2(&translated, &mut buf), status::OK);
+        assert_eq!(get(&buf, 0x84), 0);
+        assert_eq!(&buf[0x90..0x92], &[5, 5]);
         assert_eq!(get(&buf, 0x9c + 4), INVALID_ID);
         assert_eq!(get(&buf, 0x9c + 8), INVALID_ID);
 
@@ -2052,7 +2167,13 @@ pub(crate) mod tests {
         put(&mut mat, 8, 0x0100);
         put(&mut mat, 12, 0x0200);
         assert_eq!(
-            p2p_caps_matrix(&TwoGpusNoPcie { nvlink: false }, &mut mat),
+            p2p_caps_matrix(
+                &TwoGpusNoPcie {
+                    nvlink: false,
+                    force: 0
+                },
+                &mut mat
+            ),
             status::OK
         );
         assert_eq!(get(&mat, 72), 0x67); // self
@@ -2062,7 +2183,13 @@ pub(crate) mod tests {
 
         // Active NVLink peers are still advertised even when PCIe P2P is disabled.
         assert_eq!(
-            p2p_get_caps_v2(&TwoGpusNoPcie { nvlink: true }, &mut buf),
+            p2p_get_caps_v2(
+                &TwoGpusNoPcie {
+                    nvlink: true,
+                    force: 0
+                },
+                &mut buf
+            ),
             status::OK
         );
         assert_eq!(get(&buf, 0x84), 0x1b);

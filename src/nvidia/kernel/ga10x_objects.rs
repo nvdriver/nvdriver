@@ -142,6 +142,9 @@ struct Chan {
     engine: u32,
     /// Bound `FERMI_VASPACE_A` handle (from `hContextShare`, `hVASpace`, parent TSG, or `DEV_DEFAULT_VAS`).
     vas: u32,
+    /// Capture the immutable identity before a VA handle can be recycled.
+    /// Unknown bindings conservatively prevent retirement.
+    peer_space_id: u64,
     chid: u32,
     inst: u64,
     /// Kernel-owned method buffer for standalone Device-parented channels (`0` when TSG-owned).
@@ -184,6 +187,8 @@ struct Chan {
     /// backing memory stays retained until `client_free`/`release_all`, while the entry is no
     /// longer eligible for host-side control lookup or TSG error-notifier fan-out.
     host_retired: bool,
+    /// An unsent or refused STOP or EVICT blocks drain until retry or retirement.
+    stop_refused: bool,
     /// ALLOC was ambiguous and FREE did not confirm removal. Reserve the ChID
     /// and memory dependencies, but never expose this slot as a usable channel.
     alloc_pending: bool,
@@ -191,6 +196,23 @@ struct Chan {
     /// (VEID) `subctx`, the share's id (`pKernelCtxShareApi->pShareData->subctxId`).
     in_subctx: bool,
     subctx: u32,
+}
+
+impl Chan {
+    fn occupied(&self) -> bool {
+        self.handle != 0
+    }
+
+    fn may_use_space(&self, id: u64) -> bool {
+        self.peer_space_id == 0 || self.peer_space_id == id
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum PeerCheck {
+    Drain,
+    MapRequester(u64),
+    MapOwner,
 }
 
 #[derive(Clone, Copy)]
@@ -281,6 +303,41 @@ pub(crate) struct Objects {
 }
 
 impl Objects {
+    /// A reply to STOP_CHANNEL (including an error) is not proof of retirement.
+    /// Require the entire laboratory device to have no live channel entries.
+    pub(crate) fn no_live_channels(&self) -> bool {
+        self.chan.iter().all(|c| !c.occupied())
+    }
+
+    pub(crate) fn space_idle(&self, id: u64) -> bool {
+        id != 0 && self.chan.iter().all(|c|
+            !c.occupied() || !c.may_use_space(id))
+    }
+
+    pub(crate) fn tracks_channel(&self, client: u32, handle: u32) -> bool {
+        self.chan(client, handle).is_some()
+    }
+
+    pub(crate) fn has_peer_blocker(&self, check: PeerCheck) -> bool {
+        // Only the requester installs peer PTEs. The owner supplies pinned
+        // backing. Keep both endpoints conservative when retiring mappings.
+        self.active_channels().iter().any(|c| {
+            c.alloc_pending || c.stop_refused && match check {
+                PeerCheck::Drain => true,
+                PeerCheck::MapRequester(id) => c.may_use_space(id),
+                PeerCheck::MapOwner => false,
+            }
+        })
+    }
+
+    pub(crate) fn has_channel_reservation(&self, client: u32, handle: u32) -> bool {
+        self.channel_slot(client, handle).is_some()
+    }
+
+    pub(crate) fn client_has_channels(&self, client: u32) -> bool {
+        self.chan.iter().any(|c| c.occupied() && c.client == client)
+    }
+
     fn active_tsgs(&self) -> &[Tsg] {
         &self.tsg[..self.tsg_end]
     }
@@ -304,7 +361,7 @@ impl Objects {
     }
 
     fn shrink_chan_end(&mut self) {
-        while self.chan_end > 0 && self.chan[self.chan_end - 1].handle == 0 {
+        while self.chan_end > 0 && !self.chan[self.chan_end - 1].occupied() {
             self.chan_end -= 1;
         }
     }
@@ -368,18 +425,30 @@ impl Objects {
             && self.chan_mem_buckets[chan_mem_bucket(client, memory)] != 0
     }
 
-    fn find_channel_using_memory(&self, client: u32, memory: u32) -> Option<(u32, u32)> {
+    fn find_channel_using_memory(&self, gpu: u32, client: u32, memory: u32) -> Option<ChannelMemoryUser> {
         if !self.chan_mem_may_exist(client, memory) {
             return None;
         }
-        self.active_channels()
-            .iter()
-            .find(|c| {
-                c.handle != 0
-                    && c.client == client
-                    && (c.userd_mem == memory || c.err_mem == memory)
-            })
-            .map(|c| (c.handle, c.parent))
+        let mut pending = None;
+        let mut live = None;
+        for c in self.active_channels() {
+            if c.client != client || (c.userd_mem != memory && c.err_mem != memory) {
+                continue;
+            }
+            // Refuse the free before tearing down a sibling sharing the same buffer.
+            if c.alloc_pending {
+                pending = Some(ChannelMemoryUser::Pending(c.handle));
+                continue;
+            }
+            if c.host_retired || crate::gsp_route::channel_free_reply_lost(gpu, client, c.handle)
+            {
+                return Some(ChannelMemoryUser::Unconfirmed);
+            }
+            if c.handle != 0 && live.is_none() {
+                live = Some(ChannelMemoryUser::Live(c.handle, c.parent));
+            }
+        }
+        pending.or(live)
     }
 
     /// Returns `true` if any live or retained `Vas` entry for `client` occupies `handle` either
@@ -1445,17 +1514,23 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
         }
     }
     let pages = [(c.inst, 0x1000), falcon];
+    let was_pending = c.alloc_pending;
     let old_client = c.client;
     let old_userd_mem = c.userd_mem;
     let old_err_mem = c.err_mem;
     let c = &mut g.objs.chan[i];
     c.handle = 0;
+    // Keep the instance reset separate so LLVM cannot coalesce the
+    // adjacent field clears into a kernel-forbidden memset call.
+    // SAFETY: the RM lock gives exclusive access to this aligned field.
+    unsafe { core::ptr::write_volatile(&mut c.inst, 0) };
     c.client = 0;
     c.parent = 0;
     c.tsg = 0;
     c.internal_tsg_slot = 0;
     c.engine = 0;
     c.vas = 0;
+    c.peer_space_id = 0;
     c.own_mthd = 0;
     c.own_mthd_size = 0;
     c.flcn_ctx_pa = 0;
@@ -1472,6 +1547,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     c.alloc_seq = 0;
     c.privileged = false;
     c.host_retired = false;
+    c.stop_refused = false;
     c.alloc_pending = false;
     c.userd_mem = 0;
     c.err_mem = 0;
@@ -1484,6 +1560,11 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     g.objs.chan_mem_remove(old_client, old_err_mem);
     g.objs.shrink_chan_end();
     g.mem.retire_channel_pages(&pages);
+    // A pending channel has no mirror to wake parked peer mappings.
+    // This also covers a confirmed FREE of its parent or client.
+    if was_pending {
+        crate::gsp_route::retry_native_drain();
+    }
 }
 #[inline(never)]
 fn unmap_ctx_bufs(
@@ -1814,6 +1895,7 @@ pub(crate) fn channel_alloc(
     err_ctxdma: u32,
     err_ctxdma_id: u64,
     dev_space_id: u64,
+    space_id: impl FnOnce(u32) -> u64,
 ) -> Result<u32, i32> {
     if object == 0 {
         return Ok(ST_INVALID_ARGUMENT);
@@ -1836,7 +1918,7 @@ pub(crate) fn channel_alloc(
         .objs
         .chan
         .iter()
-        .position(|c| c.handle == 0)
+        .position(|c| !c.occupied())
         .ok_or(ENOSPC)?;
     let chid = g.objs.free_chid(CHID_MIN).ok_or(ENOSPC)? as u32;
     let l = channel_layout(g);
@@ -1955,6 +2037,14 @@ pub(crate) fn channel_alloc(
         c.internal_tsg_slot = 0;
         c.engine = chan_engine;
         c.vas = chan_vas;
+        // An ambiguous allocation blocks drain in every space until reconciled.
+        c.peer_space_id = if pending {
+            0
+        } else if tsg_idx.is_none() && chan_vas == parent {
+            dev_space_id
+        } else {
+            space_id(chan_vas)
+        };
         c.chid = chid;
         c.inst = inst;
         c.own_mthd = own_mthd;
@@ -2027,6 +2117,22 @@ pub(crate) fn channel_alloc(
     Ok(0)
 }
 
+#[cfg(test)]
+pub(crate) fn test_seed_memory_user(
+    g: &mut Ga10xGpu, client: u32, slot: usize, userd: u32, notifier: u32, pending: bool,
+) {
+    let chid = CHID_MIN + slot;
+    g.objs.test_seed_chan(slot, client, 0, 42 + slot as u32, chid as u32);
+    let c = &mut g.objs.chan[slot];
+    c.alloc_pending = pending;
+    c.host_retired = pending;
+    c.userd_mem = userd;
+    c.err_mem = notifier;
+    g.objs.chan_mem_add(client, userd);
+    g.objs.chan_mem_add(client, notifier);
+    g.objs.chid_set(chid, true);
+}
+
 /// The `NV_CHANNEL_ALLOC_PARAMS` layout GSP-RM speaks (and the client sent): 615.71.09's with `ga10x_gsp_rm=615`.
 pub(crate) fn channel_layout(g: &Ga10xGpu) -> nv_rs_core::gpu::gsp_gmc::rm_layout::ChannelAlloc {
     use nv_rs_core::gpu::gsp_gmc::rm_layout::{channel_alloc, CHANNEL_ALLOC_580};
@@ -2051,7 +2157,7 @@ const GOLD_GR: u32 = 0xbaba_0046;
 /// `held` records possible firmware use. Only a failed client free leaves a held attempt in g.golden_held.
 #[derive(Clone, Copy)]
 pub(crate) struct GoldenTemps {
-    held: bool,
+    pub(crate) held: bool,
     chid: u32,
     pages: [(u64, u64); 4],
     mthd: u64,
@@ -2071,10 +2177,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
     // attempt is freed and no new attempt starts (it would ask GSP-RM for the same handles). When that attempt made
     // the golden context, only this cleanup is left, and each GR allocation tries it again
     if g.golden_held.held {
-        if !matches!(
-            g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT),
-            Ok(0 | ST_OBJECT_NOT_FOUND)
-        ) {
+        if !rm_free_confirmed(g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT)) {
             return if g.golden_done {
                 Ok(())
             } else {
@@ -2092,6 +2195,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
         let t = g.golden_held;
         g.golden_held.held = false;
         golden_release(g, t);
+        crate::gsp_route::retry_native_drain();
     }
     if g.golden_done {
         return Ok(());
@@ -2165,7 +2269,7 @@ fn golden(g: &mut Ga10xGpu) -> Result<(), i32> {
         golden_release(g, t);
     } else {
         let freed = g.rm_free(GOLD_CLIENT, 0, GOLD_CLIENT);
-        if matches!(freed, Ok(0 | ST_OBJECT_NOT_FOUND)) {
+        if rm_free_confirmed(freed) {
             golden_release(g, t);
         } else {
             ga10x_gsp::error(
@@ -2859,9 +2963,17 @@ fn reconcile_pending_channel(g: &mut Ga10xGpu, client: u32, object: u32) -> Resu
 }
 
 // ---- channel queries and controls the kernel side answers ----
-/// A channel of `client` whose USERD or error notifier is the client's memory object `memory`: `(channel, group)`.
-pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Option<(u32, u32)> {
-    g.objs.find_channel_using_memory(client, memory)
+/// Only a confirmed allocation supplies a handle and parent for an individual FREE.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ChannelMemoryUser {
+    Live(u32, u32),
+    Pending(u32),
+    Unconfirmed,
+}
+
+/// A channel whose USERD or error notifier uses the client's memory object.
+pub(crate) fn channel_using_memory(g: &Ga10xGpu, client: u32, memory: u32) -> Option<ChannelMemoryUser> {
+    g.objs.find_channel_using_memory(g.gpu_id, client, memory)
 }
 
 /// `NVC36F_CTRL_CMD_GPFIFO_SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX` (0xc36f010a):
@@ -3474,10 +3586,9 @@ pub(crate) fn work_submit_token(
 /// the channel's own client and subdevice (`channel_stop::gsp_stop_channel`). EVICT_CTX goes out whatever
 /// STOP_CHANNEL returned, as in stock (each control is only `NV_ASSERT_OK`, nv_gpu_ops.c:10961-10988).
 ///
-/// `Unconfirmed` when neither control was answered: nothing shows that GSP-RM finished the stop, and the integrated
+/// `Unconfirmed` when STOP was never submitted or neither control was answered. In either case the integrated
 /// UVM then keeps the channel's GPU VA space instead of unmapping it (`VaSpace::remove_gpu_va_space`). Logged once
-/// here. A channel the kernel side no longer has was freed in GSP-RM (`obj_free` runs only after GSP-RM freed it):
-/// `Stopped`.
+/// here. A GSP mirror without a matching channel record cannot prove a stop either.
 #[inline(never)]
 pub(crate) fn stop_channel(
     g: &mut Ga10xGpu,
@@ -3487,7 +3598,8 @@ pub(crate) fn stop_channel(
     immediate: bool,
 ) -> ChannelStop {
     let Some(c) = g.objs.chan(client, handle) else {
-        return ChannelStop::Stopped;
+        crate::gsp_route::channel_uncertain(g.gpu_id);
+        return ChannelStop::Unconfirmed;
     };
     let ch = g.objs.chan[c];
     let engine = if ch.tsg != 0 {
@@ -3507,8 +3619,17 @@ pub(crate) fn stop_channel(
     // EVICT_CTX. GSP-RM answers in order (620.73.04 kernel_gsp.c:3957-3961, :1852-1854), so EVICT_CTX's reply
     // comes only after GSP-RM has finished the stop; the late STOP_CHANNEL reply is dropped as stale
     // (`Ga10xGsp::wait`).
+    let mut ambiguous = false;
+    let mut stop_unsent = false;
     let r = channel_stop::gsp_stop_channel(
-        &mut |object, cmd, p: &mut [u8]| g.rm_control(client, object, cmd, p),
+        &mut |object, cmd, p: &mut [u8]| {
+            let staged = g.rm_control_staged(client, object, cmd, p);
+            ambiguous |= is_ga10x_ambiguous_staged(staged);
+            if cmd == channel_stop::STOP_CHANNEL {
+                stop_unsent = matches!(staged, Err((_, false)));
+            }
+            staged.map_err(|(e, _)| e)
+        },
         client,
         subdevice,
         handle,
@@ -3526,13 +3647,26 @@ pub(crate) fn stop_channel(
             0,
         );
     }
-    let outcome = r.outcome();
+    // A lost outcome or missing GR subdevice invalidates peer evidence.
+    // Definite refusals and unsent controls can be retried on this channel.
+    if ambiguous || (engine == 1 && r.evict.is_none()) {
+        crate::gsp_route::channel_uncertain(g.gpu_id);
+    } else {
+        let refused = r.stop != Ok(0) || r.evict.is_some_and(|e| e != Ok(0));
+        g.objs.chan[c].stop_refused = refused;
+        if ch.stop_refused && !refused {
+            crate::gsp_route::retry_native_drain();
+        }
+    }
+    // stock divergence SD-29. An ordered EVICT reply can only witness a
+    // STOP that was submitted. Otherwise UVM must retain the mappings.
+    let outcome = if stop_unsent { ChannelStop::Unconfirmed } else { r.outcome() };
     if outcome == ChannelStop::Unconfirmed {
         let errno =
             |reply: Result<u32, i32>| reply.err().map_or(0, |e| u64::from(e.unsigned_abs()));
         ga10x_gsp::error(
             g.pci,
-            b"stop channel: no answer to STOP_CHANNEL or EVICT_CTX, not confirmed stopped (errno, errno, handle)\0",
+            b"stop channel: STOP_CHANNEL not confirmed (stop errno, evict errno, handle)\0",
             errno(r.stop),
             r.evict.map_or(0, errno),
             u64::from(handle),
@@ -3823,7 +3957,9 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
 #[inline(never)]
 pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
     for i in 0..g.objs.chan_end {
-        if g.objs.chan[i].handle != 0 && g.objs.chan[i].client == client {
+        if g.objs.chan[i].occupied() && g.objs.chan[i].client == client {
+            // free_client captured the residual channels before this
+            // cleanup and handles the bulk result under the same RM lock.
             chan_release(g, i);
         }
     }
@@ -3848,7 +3984,8 @@ pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
 #[inline(never)]
 pub(crate) fn release_all(g: &mut Ga10xGpu) {
     for i in 0..g.objs.chan_end {
-        if g.objs.chan[i].handle != 0 {
+        if g.objs.chan[i].occupied() {
+            crate::gsp_route::channel_uncertain(g.gpu_id);
             chan_release(g, i);
         }
     }
@@ -3951,6 +4088,7 @@ pub(crate) fn seed_test_channel(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::uvm_interface_ffi::TEST_BACKING_RECLAIM_QUEUE_COUNT as RECLAIM_REQUESTS;
 
     fn with_zero_fb_replies(replies: &[(u32, &[u8])], test: impl FnOnce(&mut Ga10xGpu)) {
         unsafe extern "C" {
@@ -3979,7 +4117,38 @@ mod tests {
         let mut user = [0; 0x170];
         fw::wr32(&mut user, channel_layout(g).h_userd_memory, 4).unwrap();
         channel_alloc(g, 1, 3, 2, 0xc56f, &mut user, 0x10_0000, false,
-                      0x20_0000, 0, 0, 64, false, 5, 0, 0, 0)
+                      0x20_0000, 0, 0, 64, false, 5, 0, 0, 0, |_| 0)
+    }
+
+    #[test]
+    fn unsent_stop_isolates_native_map_admission_but_keeps_drain_blocked() {
+        use crate::gsp_route::{peer_evidence_ready, peer_evidence_ready_for, peer_session_published};
+        use PeerCheck::{MapOwner, MapRequester};
+
+        let gpu = 0x2500;
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                peer_session_published(gpu);
+                let g = crate::ga10x::get(gpu).unwrap();
+                g.objs.test_seed_chan(0, 1, 0, 42, CHID_MIN as u32);
+                g.objs.chan[0].engine = 2;
+                g.objs.chan[0].peer_space_id = 7;
+                assert_eq!(stop_channel(g, 1, 0, 42, false), ChannelStop::Unconfirmed);
+                assert!(!peer_evidence_ready(gpu));
+                assert!(!peer_evidence_ready_for(gpu, MapRequester(7)));
+                assert!(peer_evidence_ready_for(gpu, MapRequester(8)));
+                assert!(peer_evidence_ready_for(gpu, MapOwner));
+
+                // An unknown requester identity could alias either tree.
+                crate::ga10x::get(gpu).unwrap().objs.chan[0].peer_space_id = 0;
+                assert!(!peer_evidence_ready_for(gpu, MapRequester(8)));
+                crate::ga10x::get(gpu).unwrap().objs.chan[0].peer_space_id = 7;
+                crate::gsp_route::channel_uncertain(gpu);
+                assert!(!peer_evidence_ready_for(gpu, MapRequester(8)));
+                assert!(!peer_evidence_ready_for(gpu, MapOwner));
+                peer_session_published(gpu);
+            });
+        });
     }
 
     #[test]
@@ -4003,11 +4172,14 @@ mod tests {
             assert_eq!(allocate_test_channel(g), Ok(nv_rs_core::rmapi::status::TIMEOUT.0));
             assert_eq!(channel_chid(g, 1, 2), None);
             for mem in [4, 5] {
-                assert_eq!(channel_using_memory(g, 1, mem), Some((2, 3)));
+                assert_eq!(channel_using_memory(g, 1, mem), Some(ChannelMemoryUser::Pending(2)));
             }
             assert_ne!(g.objs.free_chid(CHID_MIN), Some(first));
+            let before = RECLAIM_REQUESTS.get();
             assert_eq!(allocate_test_channel(g), Err(EBUSY));
+            assert_eq!(RECLAIM_REQUESTS.get(), before);
             assert_eq!(allocate_test_channel(g), Ok(0));
+            assert_eq!(RECLAIM_REQUESTS.get(), before + 1);
             assert_eq!(channel_chid(g, 1, 2), Some(first as u32));
             assert_eq!(g.objs.test_count_chan(1, 2), 1);
             obj_free(g, 1, 2);
@@ -4026,9 +4198,11 @@ mod tests {
         ], |g| {
             g.objs.test_seed_tsg(0, 1, 3, 1);
             assert!(allocate_test_channel(g).is_err());
-            let (chan, _) = channel_using_memory(g, 1, 5).unwrap();
+            let Some(ChannelMemoryUser::Pending(chan)) = channel_using_memory(g, 1, 5) else { panic!() };
+            let before = RECLAIM_REQUESTS.get();
             assert_eq!(release_pending_channel(g, 1, chan), Some(Ok(0)));
             assert_eq!(release_pending_channel(g, 1, chan), None);
+            assert_eq!(RECLAIM_REQUESTS.get(), before + 1);
             assert_eq!(channel_using_memory(g, 1, 4), None);
             assert_eq!(channel_using_memory(g, 1, 5), None);
             assert_eq!(g.objs.chan_mem_count, 0);
@@ -4045,10 +4219,13 @@ mod tests {
             let first = g.objs.free_chid(CHID_MIN);
             assert!(allocate_test_channel(g).is_err());
             retire_channels_host(g, 1, Some(3));
+            let before = RECLAIM_REQUESTS.get();
             obj_free(g, 2, 3);
+            assert_eq!(RECLAIM_REQUESTS.get(), before);
             assert_ne!(g.objs.free_chid(CHID_MIN), first);
             assert!(has_retained_channel_memory(g, 1));
             obj_free(g, 1, 3);
+            assert_eq!(RECLAIM_REQUESTS.get(), before + 1);
             assert_eq!(g.objs.free_chid(CHID_MIN), first);
             assert!(!has_retained_channel_memory(g, 1));
             assert_eq!(g.objs.chan_mem_count, 0);
@@ -4376,6 +4553,34 @@ mod tests {
     }
 
     #[test]
+    fn lost_channel_alloc_reserves_chid_until_client_retirement() {
+        with_zero_fb_replies(&[
+            (fw::function::GSP_RM_ALLOC, &[]),
+            (fw::function::FREE, &[]),
+            (fw::function::FREE, &[]),
+        ], |g| {
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            let first = g.objs.free_chid(CHID_MIN).unwrap();
+            assert!(allocate_test_channel(g).is_err());
+            assert!(!g.objs.tracks_channel(1, 2));
+            assert!(!g.objs.space_idle(7));
+            assert!(!g.objs.no_live_channels());
+            assert!(matches!(release_pending_channel(g, 1, 2), Some(Err(_))));
+            assert_ne!(g.objs.free_chid(CHID_MIN), Some(first));
+            for mem in [4, 5] {
+                assert_eq!(channel_using_memory(g, 1, mem), Some(ChannelMemoryUser::Pending(2)));
+            }
+            client_free(g, 1);
+            assert_eq!(g.objs.free_chid(CHID_MIN), Some(first));
+            assert!(g.objs.no_live_channels());
+            assert!(g.objs.space_idle(7));
+            for mem in [4, 5] {
+                assert_eq!(channel_using_memory(g, 1, mem), None);
+            }
+        });
+    }
+
+    #[test]
     fn channel_alloc_rejects_retained_duplicate_handle_before_rm_alloc() {
         let gpu_id = 0x0007_0002u32;
         let client = 0xc1e0_0002u32;
@@ -4394,8 +4599,8 @@ mod tests {
 
                 let mut user = [0u8; 0x170];
                 let st = channel_alloc(
-                    g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, true, 0, 0, 0, 0,
-                    false, 0, 0, 0, 0,
+                    g, client, parent, handle, 0xc56f, &mut user, 0x10_0000, true, 0, 0, 0, 0, false, 0,
+                    0, 0, 0, |_| unreachable!("duplicate channel rejected before VA lookup"),
                 );
                 let count = g
                     .objs
@@ -4587,7 +4792,7 @@ mod tests {
         let mut o = zeroed_objects();
         assert_eq!(o.chan_mem_count, 0);
         assert!(!o.chan_mem_may_exist(0xc1, 0x1001));
-        assert!(o.find_channel_using_memory(0xc1, 0x1001).is_none());
+        assert!(o.find_channel_using_memory(0, 0xc1, 0x1001).is_none());
 
         // Attach USERD and error notifier handles for a channel.
         o.chan[3].client = 0xc1;
@@ -4603,16 +4808,16 @@ mod tests {
         assert!(o.chan_mem_may_exist(0xc1, 0x1001));
         assert!(o.chan_mem_may_exist(0xc1, 0x1002));
         assert_eq!(
-            o.find_channel_using_memory(0xc1, 0x1001),
-            Some((0x5000, 0x6000))
+            o.find_channel_using_memory(0, 0xc1, 0x1001),
+            Some(ChannelMemoryUser::Live(0x5000, 0x6000))
         );
         assert_eq!(
-            o.find_channel_using_memory(0xc1, 0x1002),
-            Some((0x5000, 0x6000))
+            o.find_channel_using_memory(0, 0xc1, 0x1002),
+            Some(ChannelMemoryUser::Live(0x5000, 0x6000))
         );
         // Unattached allocations miss in O(1).
-        assert!(o.find_channel_using_memory(0xc1, 0x9999).is_none());
-        assert!(o.find_channel_using_memory(0xc2, 0x1001).is_none());
+        assert!(o.find_channel_using_memory(0, 0xc1, 0x9999).is_none());
+        assert!(o.find_channel_using_memory(0, 0xc2, 0x1001).is_none());
 
         // Detach and shrink back to empty.
         o.chan[3].handle = 0;

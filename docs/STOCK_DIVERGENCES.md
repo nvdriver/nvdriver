@@ -22,6 +22,23 @@ a new entry starts at SD-26.
 
 ---
 
+## UVM
+
+### SD-29 — Retain mappings if STOP_CHANNEL was never submitted
+
+- **Stock** NVIDIA 580.178.04 asserts the STOP_CHANNEL and graphics EVICT_CTX results in
+  `nv_gpu_ops.c` lines 10960–10988. The UVM wrapper in `nv_uvm_interface.c` lines 1431–1438
+  returns void. See the references in `src/nvidia/src/uvm/channel_stop.rs`.
+- **nvdriver** UVM receives `Unconfirmed` if STOP could not be submitted, even if EVICT answered.
+  A retry can clear the channel blocker. UVM still retains the affected tree and mappings at teardown.
+  A distinct requester address space can continue to create native peer mappings.
+- **Why** An ordered reply to a later command provides no evidence about a command that never
+  entered the queue. The channel could still use the mappings.
+- **Stock's likely reason** Stock may rely on RM completing teardown internally. This is a hypothesis.
+- **Suspect it when** GPU VA mappings stay resident after a STOP submission failure and a successful EVICT.
+- **Code** `src/nvidia/kernel/ga10x_objects.rs`, `stop_channel`.
+- **Status** Active.
+
 ## PMU and FBQ
 
 ### SD-28 — Stricter `FAN_LOAD` reply validation (full caller copy and clean MSGQ framing)

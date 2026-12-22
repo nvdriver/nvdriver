@@ -5716,6 +5716,7 @@ pub(crate) fn choose_turing_vram_kind(alloc_kind: u32, attr: u32) -> u8 {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct P2pLinkEntry {
+    mailbox_held: bool,
     client: u32,
     handle: u32,
     gpu_a: u32,
@@ -5728,6 +5729,7 @@ struct SpaceEntry {
     handle: u32,
     /// Shared identity across original and `NV_ESC_RM_DUP_OBJECT` handles to the same VA space.
     space_id: u64,
+    original_gpu: u32,
     space: Constructed,
     /// The page directory the owner of an externally owned space registered.
     directory: Option<PageDir>,
@@ -7929,6 +7931,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             client: dst_client,
             handle: dst_handle,
             space_id: src.space_id,
+            original_gpu: src.original_gpu,
             space: src.space,
             directory: src.directory,
         }) {
@@ -7951,6 +7954,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
         }
         if removed_sid != 0 {
             self.refresh_virtual_roots_for_space(gpu, removed_sid);
+        }
+    }
+    pub fn external_identity(&self, client: u32, handle: u32) -> Option<(u64, u32)> {
+        let e = self
+            .spaces
+            .iter()
+            .flatten()
+            .find(|e| e.client == client && e.handle == handle)?;
+        let gpu = self.ancestor_device(client, handle)?.gpu_id;
+        match e.space {
+            Constructed::New(s) if s.externally_owned && gpu != 0 && gpu == e.original_gpu => {
+                Some((e.space_id, gpu))
+            }
+            _ => None,
         }
     }
     /// Returns the page directory recorded for `(client, handle)`, if any.
@@ -9391,6 +9408,11 @@ pub fn grant_client_video<A: RmAlloc>(
     ) {
         return Err(status::INSUFFICIENT_RESOURCES);
     }
+    // Give a retained scrubber its recovery attempt before the gate. A
+    // cleared scrub hold alone says nothing about PCI DMA quarantine.
+    if engine.video_heap_blocked(gpu_id) {
+        return Err(status::TIMEOUT);
+    }
     if memory.video_held(gpu_id) {
         return Err(status::INSUFFICIENT_RESOURCES);
     }
@@ -9590,6 +9612,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             client: object.client,
             handle: object.handle,
             space_id,
+            original_gpu: device.gpu_id,
             space,
             directory: None,
         }) {
@@ -9642,6 +9665,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let (gpu_a, gpu_b) = (entry_a.gpu_id, entry_b.gpu_id);
         if gpu_a != gpu_b
             && !crate::rmapi::client::SystemView::has_reciprocal_nvlink(&*self.gpus, gpu_a, gpu_b)
+            && !self.gpus.native_access(gpu_a, gpu_b)
             && !self.gpus.pcie_p2p_allowed_pair(gpu_a, gpu_b)
         {
             return status::NOT_SUPPORTED;
@@ -9667,6 +9691,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         put(params, 64, 0);
         put(params, 68, 0);
         *slot = Some(P2pLinkEntry {
+            mailbox_held: false,
             client: object.client,
             handle: object.handle,
             gpu_a,
@@ -9676,6 +9701,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let result = self.child(object, Kind::P2p);
         if result != status::OK {
             self.classes.remove(object.client, object.handle);
+            return result;
+        }
+        // BAR1 mappings are resolved on the authorized UVM allocation.
+        // There is no hardware mailbox and no peer aperture ID to reserve.
+        if self.gpus.native_pair(gpu_a, gpu_b) {
             return result;
         }
         if gpu_a != gpu_b {
@@ -9689,6 +9719,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     .engine
                     .p2p_mailbox_setup(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
                 {
+                    if let Some(link) = self
+                        .classes
+                        .p2p_links
+                        .iter_mut()
+                        .flatten()
+                        .find(|l| l.client == object.client && l.handle == object.handle)
+                    {
+                        link.mailbox_held = true;
+                    }
                     put(params, 8, 1u32 << peer_a);
                     put(params, 12, 1u32 << peer_b);
                 }
@@ -12097,7 +12136,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .find(|l| l.client == object.client && l.handle == object.handle)
                     .copied()
                 {
-                    if link.gpu_a != link.gpu_b {
+                    if link.mailbox_held {
                         self.engine.p2p_mailbox_teardown(link.gpu_a, link.gpu_b);
                     }
                 }
@@ -15060,6 +15099,7 @@ mod waiter_tests {
                 client: 1,
                 handle: 0x90f1,
                 space_id: split_sid,
+                original_gpu: gpu_id,
                 space: Constructed::New(VaSpace::DEVICE_DEFAULT),
                 directory: None,
             })

@@ -626,6 +626,22 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_retire_pci_dma, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_runtime_request_hshub_update, void *, u32, u32, u32, u32)
 bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_reset_in_flight; }
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
+
+/* These host fixtures have no PCI provider or live native peer leases. */
+u32 nv_rs_native_mask(void) { return 0; }
+bool nv_rs_lab_read_enabled(void) { return false; }
+bool nv_rs_pcie_peers_forced_off(void) { return false; }
+UNEXPECTED_KERNEL_CALL(void, nv_rs_probe_stage, u32, u32, u64)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_peer_valid, void *)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_peer_drainable, void *)
+UNEXPECTED_KERNEL_CALL(int, nv_rs_peer_read_status, void *)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_peer_dma_drainable, void *)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_peer_withdraw_dma, void *)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_lab_read_configured, void)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_peer_endpoints_open, unsigned int, unsigned int)
+UNEXPECTED_KERNEL_CALL(bool, nv_rs_peer_retire_begin, void *)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_peer_retire_end, void)
+UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_peer_unmap, void *, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_uvm_cpu_to_dma, u32, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_uvm_insert_page, void *, u64, void *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_cond_resched, void)

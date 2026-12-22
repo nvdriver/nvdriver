@@ -14,6 +14,7 @@ use nv_rs_abi::NvStatus;
 
 #[allow(clippy::struct_excessive_bools)]
 struct Scripted {
+    quarantined: bool,
     active: bool,
     sem: u32,
     next_seq: u32,
@@ -42,6 +43,7 @@ struct Scripted {
 impl Scripted {
     fn live() -> Self {
         Self {
+            quarantined: false,
             active: true,
             sem: 0,
             next_seq: 1,
@@ -66,6 +68,9 @@ impl Scripted {
 }
 
 impl Engine for Scripted {
+    fn video_heap_blocked(&self, gpu: u32) -> bool {
+        gpu == 7 && self.quarantined
+    }
     fn has_engine(&self) -> bool {
         false
     }
@@ -317,6 +322,21 @@ fn free_frame(table: &mut memory::Table, engine: &mut Scripted) {
 fn grant(table: &mut memory::Table, engine: &mut Scripted) -> Result<memory::ScrubGrant, NvStatus> {
     let mut block = video_block();
     gpu::grant_client_video(table, engine, 7, &mut block, &region(), false)
+}
+
+#[test]
+fn quarantined_gpu_cannot_grant_after_scrubber_recovery() {
+    for active in [true, false] {
+        let (mut table, mut engine) = armed();
+        engine.active = active;
+        engine.quarantined = true;
+        assert!(matches!(
+            grant(&mut table, &mut engine),
+            Err(status::TIMEOUT)
+        ));
+        engine.quarantined = false;
+        assert!(grant(&mut table, &mut engine).is_ok());
+    }
 }
 
 /// A freed frame is Clean only after its seq completes. No CPU zero, no re-arm.
