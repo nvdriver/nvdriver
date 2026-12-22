@@ -13,6 +13,7 @@ pub enum Error {
     RmType,
     NoPbdma,
     Length,
+    RegisterFault,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Metadata {
@@ -23,6 +24,11 @@ pub struct Metadata {
 }
 #[path = "engine_discovery_data.rs"]
 mod data;
+
+// Original RM's ENG_INVALID sentinel. The engine metadata database omits it:
+// it identifies a PTOP device that is not a FIFO hardware engine. This is
+// skipped only by the opt-in physical M40 activity scan below.
+const INVALID_ENGINE_CLASS: u32 = 0xb33b_1500;
 pub fn device_class(device_type: u32) -> u32 {
     data::DEVICE_CLASS_MAP
         .get(device_type as usize)
@@ -238,8 +244,65 @@ impl Engines<'_> {
         self.trailing
     }
 }
+/// The activity observer needs only PBDMA routing metadata, not the 256-byte
+/// PTOP snapshot. Keep that view separate so its kernel stack frame stays small.
+trait EngineTopology {
+    fn pbdmas_for_runlist(&self, runlist: u8) -> Result<Pbdmas, Error>;
+    fn skip_unknown_devices(&self) -> bool;
+}
+
+impl EngineTopology for Topology {
+    fn pbdmas_for_runlist(&self, runlist: u8) -> Result<Pbdmas, Error> {
+        Topology::pbdmas_for_runlist(self, runlist)
+    }
+
+    fn skip_unknown_devices(&self) -> bool {
+        self.skip_unknown_devices
+    }
+}
+
+struct ActivityTopology<'a> {
+    pbdma_count: u8,
+    fault_id_base: u8,
+    runlist_masks: &'a [u32; 16],
+}
+
+impl EngineTopology for ActivityTopology<'_> {
+    fn pbdmas_for_runlist(&self, runlist: u8) -> Result<Pbdmas, Error> {
+        if runlist >= 16 || self.pbdma_count > 16 {
+            return Err(Error::PbdmaCount);
+        }
+        let mut out = Pbdmas {
+            ids: [0; 2],
+            fault_ids: [0; 2],
+            count: 0,
+        };
+        for (id, mask) in self.runlist_masks[..usize::from(self.pbdma_count)]
+            .iter()
+            .enumerate()
+        {
+            if mask & (1u32 << runlist) != 0 {
+                if out.count == 2 {
+                    return Err(Error::PbdmaCount);
+                }
+                out.ids[out.count as usize] = id as u32;
+                out.fault_ids[out.count as usize] = u32::from(self.fault_id_base) + id as u32;
+                out.count += 1;
+            }
+        }
+        if out.count == 0 {
+            return Err(Error::NoPbdma);
+        }
+        Ok(out)
+    }
+
+    fn skip_unknown_devices(&self) -> bool {
+        false
+    }
+}
+
 impl Chain {
-    fn skipped(self, topology: &Topology) -> Option<SkippedDevice> {
+    fn skipped<T: EngineTopology>(self, topology: &T) -> Option<SkippedDevice> {
         let enumeration = self.enumeration?;
         let runlist = (enumeration >> 21) & 15;
         // The constructor copies the first two matching PBDMA fault IDs.
@@ -263,10 +326,11 @@ impl Chain {
     }
     /// `Ok(None)` is a device the original skips: no engine metadata while
     /// KernelFifo+7c1 is set.
-    fn decode(
+    fn decode<T: EngineTopology>(
         self,
-        topology: &Topology,
+        topology: &T,
         profile: Profile,
+        skip_known_non_engine: bool,
     ) -> Result<Option<HardwareEngine>, Error> {
         let enumeration = self.enumeration.ok_or(Error::IncompleteChain)?;
         let device_type = self.device_type.ok_or(Error::IncompleteChain)?;
@@ -280,7 +344,15 @@ impl Chain {
             if enumeration & 0x20 != 0 {
                 decode_device_data_for(raw, profile)?;
             }
-            return if topology.skip_unknown_devices {
+            // The M40 activity observer may ignore only the known ENG_INVALID
+            // mapping. Unknown device types and ordinary engine discovery retain
+            // their original fail-closed / selected-binder behavior.
+            if skip_known_non_engine
+                && data::DEVICE_CLASS_MAP.get(device_type as usize) == Some(&INVALID_ENGINE_CLASS)
+            {
+                return Ok(None);
+            }
+            return if topology.skip_unknown_devices() {
                 Ok(None)
             } else {
                 Err(Error::UnknownEngine)
@@ -330,7 +402,7 @@ impl Iterator for Engines<'_> {
             if raw & 0x80000000 == 0 {
                 let chain = self.chain;
                 self.chain = Chain::EMPTY;
-                match chain.decode(self.topology, self.profile) {
+                match chain.decode(self.topology, self.profile, false) {
                     Ok(Some(engine)) => {
                         self.trailing = None;
                         return Some(Ok(engine));
@@ -631,6 +703,195 @@ pub fn observe_runlist_references<B: RegisterIo>(
     }
     Ok(ReferenceObservation::NoReferencesObserved)
 }
+
+/// Why a read-only physical-GPU activity sample is considered busy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareActivity {
+    Idle,
+    GrBusy {
+        pmc_enable: u32,
+        current_context: u32,
+        activity_pending: u32,
+        status_refresh: u32,
+    },
+    UnknownEngine {
+        ptop_word_index: u8,
+        enumeration: u32,
+        device_type: u32,
+        data: u32,
+    },
+    FifoEngineBusy {
+        fifo_tag: u8,
+        status: u32,
+    },
+}
+
+impl HardwareActivity {
+    /// Unknown engine metadata is busy: it must never qualify an idle downshift.
+    pub const fn is_busy(self) -> bool {
+        !matches!(self, Self::Idle)
+    }
+}
+
+/// Read-only M40/GM200 PF activity observation.
+///
+/// This reads GR's active-context predicate and every recognized PTOP/FIFO
+/// engine, including independent copy, video, and SEC2 engines. PTOP is
+/// consumed as a stream to avoid constructing the full 256-byte device table
+/// on the kernel stack. The stock `_nv027871rm` engine-status helper returns
+/// bit 15 as its busy result; bit 31 alone is not treated as busy.
+///
+/// The M40's PTOP contains a device mapped to the known `ENG_INVALID` class
+/// (`0xb33b1500`). Only that known sentinel is skipped here. Unknown device
+/// types, malformed chains, register faults, and MMIO errors fail closed.
+pub fn observe_hardware_activity<B: RegisterIo>(
+    io: &mut B,
+    variant: RuntimeVariant,
+) -> Result<HardwareActivity, Error> {
+    const PBDMA_STATUS: u32 = 0x3080;
+    const ENGINE_STATUS: u32 = 0x2640;
+    const GR_STATUS_REFRESH: u32 = 0x40_0700;
+    const PMC_ENABLE: u32 = 0x200;
+    const GR_CUR_CTX: u32 = 0x40_9b00;
+    const GR_ACTIVITY_PENDING: u32 = 0x40_060c;
+
+    let pmc_enable = io.read32(PMC_ENABLE).map_err(Error::Backend)?;
+    let current_context = io.read32(GR_CUR_CTX).map_err(Error::Backend)?;
+    let activity_pending = io.read32(GR_ACTIVITY_PENDING).map_err(Error::Backend)?;
+    let status_refresh = io.read32(GR_STATUS_REFRESH).map_err(Error::Backend)?;
+    for value in [pmc_enable, current_context, activity_pending, status_refresh] {
+        if crate::gpu::bar0_poll::is_pri_fault_word(value) {
+            return Err(Error::RegisterFault);
+        }
+    }
+    if (pmc_enable & (1 << 12)) != 0
+        && (current_context & 0x8000_0000) != 0
+        && (activity_pending & 1) != 0
+    {
+        return Ok(HardwareActivity::GrBusy {
+            pmc_enable,
+            current_context,
+            activity_pending,
+            status_refresh,
+        });
+    }
+    if variant != RuntimeVariant::PfMonolithic {
+        return Err(Error::Runtime);
+    }
+
+    let cfg = io.read32(0x2004).map_err(Error::Backend)?;
+    let pbdma_count = cfg & 0xff;
+    if pbdma_count > 16 {
+        return Err(Error::PbdmaCount);
+    }
+    // Non-zero distinct initial values avoid a compiler-generated zero-fill;
+    // only the prefix below pbdma_count is read or consumed.
+    let mut runlist_masks = core::array::from_fn(|index| index as u32);
+    for (i, mask) in runlist_masks[..pbdma_count as usize].iter_mut().enumerate() {
+        *mask = io.read32(0x2390 + i as u32 * 4).map_err(Error::Backend)?;
+    }
+    let fault_id_base = ((io.read32(0x2004).map_err(Error::Backend)? >> 16) & 0xff) as u8;
+    let topology = ActivityTopology {
+        pbdma_count: pbdma_count as u8,
+        fault_id_base,
+        runlist_masks: &runlist_masks,
+    };
+
+    // Stream the 64 PTOP words. Only the active runlists and FIFO tags are
+    // retained, not a full [u32; 64] device_words snapshot.
+    let mut chain = Chain::EMPTY;
+    let mut engine_count = 0usize;
+    let mut active_runlists = 0u16;
+    let mut active_tags = 0u16;
+    for index in 0..64u32 {
+        let raw = io.read32(0x22700 + index * 4).map_err(Error::Backend)?;
+        match raw & 3 {
+            0 => continue,
+            1 => chain.data = Some(raw),
+            2 => chain.enumeration = Some(raw),
+            3 => chain.device_type = Some((raw >> 2) & 0x1fff_ffff),
+            _ => unreachable!(),
+        }
+        if raw & 0x8000_0000 == 0 {
+            let completed = chain;
+            chain = Chain::EMPTY;
+            match completed.decode(&topology, Profile::Gv100, true) {
+                Ok(Some(engine)) => {
+                    if engine.pbdmas.count == 0 {
+                        return Err(Error::NoPbdma);
+                    }
+                    engine_count += 1;
+                    active_runlists |= 1u16 << engine.runlist;
+                    active_tags |= 1u16 << engine.fifo_tag;
+                }
+                Ok(None) => {}
+                Err(Error::UnknownEngine) => {
+                    return Ok(HardwareActivity::UnknownEngine {
+                        ptop_word_index: index as u8,
+                        enumeration: completed.enumeration.unwrap_or(0),
+                        device_type: completed.device_type.unwrap_or(0),
+                        data: completed.data.unwrap_or(0),
+                    });
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    if !chain.empty() {
+        return Err(Error::IncompleteChain);
+    }
+    if engine_count == 0 {
+        return Err(Error::UnknownEngine);
+    }
+
+    // Validate the first PBDMA on every active runlist before examining FIFO
+    // status. A fault readback is never interpreted as an idle device.
+    for runlist in 0..16u8 {
+        if active_runlists & (1u16 << runlist) == 0 {
+            continue;
+        }
+        let pbdmas = topology.pbdmas_for_runlist(runlist)?;
+        let pbdma = io
+            .read32(PBDMA_STATUS.wrapping_add(pbdmas.ids[0].wrapping_mul(4)))
+            .map_err(Error::Backend)?;
+        if crate::gpu::bar0_poll::is_pri_fault_word(pbdma) {
+            return Err(Error::RegisterFault);
+        }
+    }
+
+    // A refresh read precedes each FIFO status sample, as in stock's helper.
+    for tag in 0..16u8 {
+        if active_tags & (1u16 << tag) == 0 {
+            continue;
+        }
+        let refresh = io.read32(GR_STATUS_REFRESH).map_err(Error::Backend)?;
+        if crate::gpu::bar0_poll::is_pri_fault_word(refresh) {
+            return Err(Error::RegisterFault);
+        }
+        let status = io
+            .read32(ENGINE_STATUS.wrapping_add(u32::from(tag).wrapping_mul(8)))
+            .map_err(Error::Backend)?;
+        if crate::gpu::bar0_poll::is_pri_fault_word(status) {
+            return Err(Error::RegisterFault);
+        }
+        if (status & 0x0000_8000) != 0 {
+            return Ok(HardwareActivity::FifoEngineBusy {
+                fifo_tag: tag,
+                status,
+            });
+        }
+    }
+    Ok(HardwareActivity::Idle)
+}
+
+/// Boolean convenience wrapper for users that do not need diagnostic details.
+pub fn any_hardware_engine_busy<B: RegisterIo>(
+    io: &mut B,
+    variant: RuntimeVariant,
+) -> Result<bool, Error> {
+    Ok(observe_hardware_activity(io, variant)?.is_busy())
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -726,6 +987,197 @@ mod tests {
             }
         }
     }
+    struct ActivityIo {
+        topology: Topology,
+        busy_tag: Option<u32>,
+        busy_status: u32,
+        gr_active: bool,
+        fail: Option<u32>,
+    }
+    impl RegisterIo for ActivityIo {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if self.fail == Some(offset) {
+                return Err(NvStatus(0x51));
+            }
+            if offset == 0x2004 {
+                return Ok((u32::from(self.topology.fault_id_base) << 16)
+                    | u32::from(self.topology.pbdma_count));
+            }
+            if (0x2390..0x23d0).contains(&offset) {
+                return Ok(self.topology.runlist_masks[((offset - 0x2390) / 4) as usize]);
+            }
+            if (0x22700..0x22800).contains(&offset) {
+                return Ok(self.topology.device_words[((offset - 0x22700) / 4) as usize]);
+            }
+            if offset == 0x200 {
+                return Ok(if self.gr_active { 1 << 12 } else { 0 });
+            }
+            if offset == 0x40_9b00 {
+                return Ok(if self.gr_active { 0x8000_0000 } else { 0 });
+            }
+            if offset == 0x40_060c {
+                return Ok(u32::from(self.gr_active));
+            }
+            if offset == 0x40_0700 || (0x3080..0x30c0).contains(&offset) {
+                return Ok(0);
+            }
+            if (0x2640..0x2800).contains(&offset) && (offset - 0x2640).is_multiple_of(8) {
+                let tag = (offset - 0x2640) / 8;
+                return Ok(if self.busy_tag == Some(tag) {
+                    self.busy_status
+                } else {
+                    0
+                });
+            }
+            panic!("unexpected activity read {offset:#x}");
+        }
+
+        fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
+            panic!("activity observer must be read-only");
+        }
+    }
+
+    #[test]
+    fn physical_activity_observes_copy_and_gr_work_without_writes() {
+        let mut io = ActivityIo {
+            topology: topology(),
+            busy_tag: Some(2),
+            busy_status: 1 << 15,
+            gr_active: false,
+            fail: None,
+        };
+        assert_eq!(
+            observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
+            Ok(HardwareActivity::FifoEngineBusy {
+                fifo_tag: 2,
+                status: 1 << 15,
+            })
+        );
+        assert_eq!(
+            any_hardware_engine_busy(&mut io, RuntimeVariant::PfMonolithic),
+            Ok(true)
+        );
+
+        // The stock helper's result is bit 15; unrelated bit 31 alone is idle.
+        io.busy_status = 1 << 31;
+        assert_eq!(
+            observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
+            Ok(HardwareActivity::Idle)
+        );
+        io.busy_status = 1 << 15;
+        io.busy_tag = None;
+        io.gr_active = true;
+        assert!(matches!(
+            observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
+            Ok(HardwareActivity::GrBusy {
+                pmc_enable,
+                current_context,
+                activity_pending,
+                ..
+            }) if pmc_enable == 1 << 12
+                && current_context == 0x8000_0000
+                && activity_pending == 1
+        ));
+        assert_eq!(
+            any_hardware_engine_busy(&mut io, RuntimeVariant::PfMonolithic),
+            Ok(true)
+        );
+        io.gr_active = false;
+        assert_eq!(
+            observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
+            Ok(HardwareActivity::Idle)
+        );
+    }
+
+    #[test]
+    fn physical_activity_skips_only_known_eng_invalid_and_rejects_unknowns() {
+        let mut known_non_engine = topology();
+        let original = known_non_engine.device_words;
+        known_non_engine.device_words[3..6].copy_from_slice(&[
+            0x9082_8c3e,
+            0x8000_0007,
+            0x0010_40ad,
+        ]);
+        known_non_engine.device_words[6..9].copy_from_slice(&original[3..6]);
+        let mut io = ActivityIo {
+            topology: known_non_engine,
+            busy_tag: Some(2),
+            busy_status: 1 << 15,
+            gr_active: false,
+            fail: None,
+        };
+        assert_eq!(
+            observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
+            Ok(HardwareActivity::FifoEngineBusy {
+                fifo_tag: 2,
+                status: 1 << 15,
+            })
+        );
+        io.busy_tag = None;
+        assert_eq!(
+            observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
+            Ok(HardwareActivity::Idle)
+        );
+
+        // Malformed DATA remains malformed even on the known non-engine row.
+        let mut malformed_non_engine = topology();
+        malformed_non_engine.device_words[3..6].copy_from_slice(&[
+            0x9082_8c3e,
+            0x8000_0007,
+            0x0010_40a9,
+        ]);
+        let mut io = ActivityIo {
+            topology: malformed_non_engine,
+            busy_tag: None,
+            busy_status: 1 << 15,
+            gr_active: false,
+            fail: None,
+        };
+        assert_eq!(
+            observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
+            Err(Error::MalformedChain)
+        );
+
+        // A type outside the extracted map is genuinely unknown and fails closed.
+        let mut unknown = topology();
+        unknown.device_words[1] = 0x8000_0003 | (99 << 2);
+        let mut io = ActivityIo {
+            topology: unknown,
+            busy_tag: None,
+            busy_status: 1 << 15,
+            gr_active: false,
+            fail: None,
+        };
+        assert!(matches!(
+            observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
+            Ok(HardwareActivity::UnknownEngine { device_type: 99, .. })
+        ));
+    }
+
+    #[test]
+    fn physical_activity_fails_closed_on_pri_faults_and_mmio_errors() {
+        let mut io = ActivityIo {
+            topology: topology(),
+            busy_tag: None,
+            busy_status: 0,
+            gr_active: false,
+            fail: None,
+        };
+        io.fail = Some(0x2650);
+        assert_eq!(
+            observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
+            Err(Error::Backend(NvStatus(0x51)))
+        );
+
+        io.fail = None;
+        io.busy_status = u32::MAX;
+        io.busy_tag = Some(2);
+        assert_eq!(
+            observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
+            Err(Error::RegisterFault)
+        );
+    }
+
     fn topology() -> Topology {
         let mut words = [0; 64];
         words[..6].copy_from_slice(&[
