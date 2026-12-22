@@ -5401,6 +5401,71 @@ impl LiveEngine {
                     // ioctl trace) is in the same space: if either walk comes back
                     // `aperture = Invalid`, the directory itself is the blocker.
                     self.note_va_walk(0x4d58_02d4, pdb_phys, 0x2_02b0_0000);
+                    // Probe 11 (2026-12-22): dump GPFIFO entries 0..3, walk and
+                    // dump entry0/entry1 pushbuffer heads, once. Notes:
+                    // 1300/1301 gpfifo phys lo/hi, 1310+2e entry e words,
+                    // 1500 entry1 walk (+20/+21 phys), 1400+i entry1 words,
+                    // 1600 entry0 walk (+20/+21 phys), 1700+i entry0 words.
+                    {
+                        use core::sync::atomic::AtomicBool;
+                        static PFIFO_DUMPED: AtomicBool = AtomicBool::new(false);
+                        if !PFIFO_DUMPED.swap(true, Ordering::Relaxed) {
+                            let translate = |va: u64| -> u64 {
+                                let Ok(w) = mmu_v1::walk_va(va, 16) else {
+                                    return u64::MAX;
+                                };
+                                let dec = mmu_v1::decode_pde_multi(
+                                    self.pramin_peek64(pdb_phys + 8 * u64::from(w.pde_index)),
+                                );
+                                if dec.addr_small == 0 {
+                                    return u64::MAX;
+                                }
+                                let pte = mmu_v1::decode_pte(self.pramin_peek64(
+                                    dec.addr_small + 8 * u64::from(w.small_pte_index),
+                                ));
+                                if pte.valid {
+                                    pte.phys_addr + (va & 0xfff)
+                                } else {
+                                    u64::MAX
+                                }
+                            };
+                            let gp_phys = translate(gpfifo_va);
+                            self.note(0x4d58_1300, gp_phys as u32);
+                            self.note(0x4d58_1301, (gp_phys >> 32) as u32);
+                            let mut entry_va = [0u64; 2];
+                            if gp_phys != u64::MAX {
+                                for e in 0..4u64 {
+                                    let w0 = self.pramin_read32(gp_phys + 8 * e);
+                                    let w1 = self.pramin_read32(gp_phys + 8 * e + 4);
+                                    self.note(0x4d58_1310 + 2 * e as u32, w0);
+                                    self.note(0x4d58_1311 + 2 * e as u32, w1);
+                                    if e < 2 {
+                                        entry_va[e as usize] = u64::from(w0 & !3)
+                                            | (u64::from(w1 & 0xff) << 32);
+                                    }
+                                }
+                                for (idx, (walk_id, words_id)) in [
+                                    (0x4d58_1600u32, 0x4d58_1700u32),
+                                    (0x4d58_1500, 0x4d58_1400),
+                                ]
+                                .iter()
+                                .enumerate()
+                                {
+                                    let va = entry_va[idx];
+                                    self.note_va_walk(*walk_id, pdb_phys, va);
+                                    let phys = translate(va);
+                                    self.note(walk_id + 0x20, phys as u32);
+                                    self.note(walk_id + 0x21, (phys >> 32) as u32);
+                                    if phys != u64::MAX {
+                                        for i in 0..32u64 {
+                                            let w = self.pramin_read32(phys + 4 * i);
+                                            self.note(words_id + i as u32, w);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // Bring-up probe: the GR main-context VA GPCCS loads through this
                     // PDB (promote main_va) must decode to the group slot ctx phys.
                     let main_va_poll = MAIN_VA_WATCH.load(Ordering::Relaxed);

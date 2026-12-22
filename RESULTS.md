@@ -713,3 +713,18 @@ METHOD_ADDR latches 0x0085b1c0 (the working test-channel value; previously
 `CU SMOKE rc=124`: entry 0 is consumed and FE stalls inside entry 1 with correct
 load state. Remaining stock item never A/B'd: priv-access maps (audit G). Host
 restored golden after each run.
+
+Probe 10 (`447394cb`, module `2026-12-22-1841`): dump slot + template ctx header
+words 0x00..0x100 and the shared patch list at first promote. Slot and template
+headers are identical except the patch-header words (+0x10 count 0x38,
++0x14/+0x18 patch VA 0x118000000, +0x1c mode 1; template zero) and +0xf4 (slot 0
+rewritten by `header_values`, template 2). The priv words +0xa0/+0xa4/+0xa8 are
+0 in both images and the +0x8 priv-ctl word is 4 in both, so a priv-access-map
+pointer divergence in the header is ruled out (audit G via header pointer:
+dead). Patch list = 56 entries, exactly `commit_global_buffers` with runtime
+VAs and real geometry (entries 0..15 global CB regs; 16..55 per-PPC attrib
+regs). Stall unchanged (`CU SMOKE rc=124`, METHOD_ADDR 0x0085b1c0, GP_PUT =
+GP_GET = 1). Poll-time VA walks all decode valid now: GPFIFO VA 0x200000000,
+pushbuffer page 0x202b00000, main_va -> slot phys 0xdc073000, bundle
+0x118010000, semaphore VA. Next: probe 11 dumps GPFIFO entries 0..3 and the
+entry0/entry1 pushbuffer heads. Host restored golden after the run.
