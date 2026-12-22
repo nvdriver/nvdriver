@@ -3588,6 +3588,23 @@ fn physical_pre_gsp_without_kernel_nvlink(gpu: &GpuFacts) -> bool {
             == Some(false)
 }
 
+/// A physical TU102 (Turing implementation 2), the Turing chip whose NVLink replies are recorded.
+fn is_tu102(gpu: &GpuFacts) -> bool {
+    let [architecture, implementation, _] = gpu.arch();
+    !gpu.props.is_virtual && architecture == 0x160 && implementation == 2
+}
+
+/// Completes GSP-RM's reply to `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_STATUS` on a TU102. GSP-RM says OK and names no
+/// link (Quadro RTX 6000, 580.178.04); stock's CPU-RM reports links 0 and 1. A reply that names a link is kept.
+pub fn complete_nvlink_status(gpu: &GpuFacts, gpu_id: u32, params: &mut [u8]) {
+    if is_tu102(gpu)
+        && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580
+        && get(params, 0) == 0
+    {
+        crate::gpu::nvlink::encode_status_tu102(gpu_id, gpu.pci_device_id, params);
+    }
+}
+
 /// The Tesla P100 PCIe 16 GB board (GP100, 10de:15f8), where stock 580.178.04 enables no
 /// NVLink link [O] (the SXM2 module, 10de:15f9, has four links); the 12 GB PCIe board
 /// (10de:15f7) was not observed and keeps its prior answers.
@@ -13345,10 +13362,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 crate::gpu::nvlink::encode_status_no_enabled_links(params)
             }
+            // Stock answers both NVLink controls on the CPU side; a GSP-RM GPU reaches this core when
+            // GSP-RM says NOT_SUPPORTED. TU102: links 0 and 1. Other Turing chips keep the GV100 shape.
+            CMD_NVLINK_STATUS
+                if is_tu102(gpu) && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 =>
+            {
+                crate::gpu::nvlink::encode_status_tu102(entry.gpu_id, gpu.pci_device_id, params)
+            }
             CMD_NVLINK_CAPS => {
-                let profile = crate::gpu::nvlink::NvlinkProfile::for_family(
-                    crate::gpu::chip_arch::ArchFamily::Volta,
-                );
+                use crate::gpu::chip_arch::ArchFamily;
+                let profile = crate::gpu::nvlink::NvlinkProfile::for_family(if is_tu102(gpu) {
+                    ArchFamily::Turing
+                } else {
+                    ArchFamily::Volta
+                });
                 let link_mask = (1u64 << profile.max_links) - 1;
                 crate::gpu::nvlink::encode_caps(profile, link_mask, link_mask, params)
             }

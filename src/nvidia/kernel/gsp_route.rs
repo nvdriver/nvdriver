@@ -3891,6 +3891,10 @@ pub(crate) fn pre(
         }
     } else if cmd == 0x0080_1307 && params.len() >= 3 {
         patch_fb_caps_gsp(params);
+    } else if copied_back && cmd == nv_rs_core::rmapi::gpu::CMD_NVLINK_STATUS && m.class == 0x2080 {
+        if let Some(facts) = node.gpus.facts_mut(m.gpu) {
+            nv_rs_core::rmapi::gpu::complete_nvlink_status(facts, m.gpu, params);
+        }
     } else if copied_back
         && cmd == nv_rs_core::gpu::mig_partitions::CMD_GPU_DESCRIBE_PARTITIONS
         && m.class == 0x2080

@@ -27315,3 +27315,78 @@ fn gp100_offers_no_core_voltage_before_a_reading() {
         );
     }
 }
+
+/// Stock 580.178.04 `0x20803001` reply (48 bytes, zeroed request) on a Quadro RTX 6000 (TU102,
+/// 10de:1e30) with no NVLink bridge [O].
+const TU102_STOCK_NVLINK_CAPS: &str = "\
+    9f15000004040404030000000300000001000000000000000300000000000000\
+    01000000000000000300000000000000";
+
+/// The first 448 bytes (header and links 0 and 1) of the `0x20803002` reply on the same board;
+/// the request had only `bSublinkStateInst` (+0x18) set. The GPU was on PCI bus 1.
+const TU102_STOCK_NVLINK_STATUS: &str = "\
+    0300000000000000010000000000000003000000000000000100000000000000\
+    801100000108000000000000070700040401000002648901409618005a620200\
+    4b060000b5640000b56400000100000000000000b56400000000ff0000000000\
+    0000000000000000000000000000000000000000000000000000000000000000\
+    000000000000000000000000000000000000000000000000ff00000000000000\
+    0000000000000000000000000000000000000000000000000100000000000000\
+    0100000000000000de10301e0000000002000000000000000000000000000000\
+    0000000000000000000000000000000080110000010800000000000007070004\
+    0401000002648901409618005a6202004b060000b5640000b564000001000000\
+    00000000b56400000000ff010000000000000000000000000000000000000000\
+    0000000000000000000000000000000000000000000000000000000000000000\
+    0000000000000000ff0000000000000000000000000000000000000000000000\
+    000000000000000001000000000000000100000000000000de10301e00000000\
+    0200000000000000000000000000000000000000000000000000000000000000";
+
+#[test]
+fn tu102_nvlink_caps_and_status_match_stock_without_a_bridge() {
+    let (st, caps) = subdevice_control_on(0x1620_00a1, 0x1e30, CMD_NVLINK_CAPS, std::vec![0; 48]);
+    assert_eq!(st, 0);
+    assert_eq!(caps, hex(TU102_STOCK_NVLINK_CAPS));
+
+    let mut request = std::vec![0u8; 13344];
+    request[0x18] = 1;
+    let (st, status) = subdevice_control_on(0x1620_00a1, 0x1e30, CMD_NVLINK_STATUS, request);
+    assert_eq!(st, 0);
+    let mut want = hex(TU102_STOCK_NVLINK_STATUS);
+    // `localDeviceInfo.bus` of both links: the test GPU sits on bus 0xb3, the recorded one on 1.
+    for bus in [0x20 + 0x98 + 0x08, 0xf0 + 0x98 + 0x08] {
+        assert_eq!(want[bus], 1);
+        want[bus] = 0xb3;
+    }
+    assert_eq!(status[..448], want[..]);
+    assert!(status[448..].iter().all(|&b| b == 0), "no further link");
+
+    // GSP-RM's reply on this board: OK, no link named, request byte kept.
+    let facts = GpuFacts::new(0x1620_00a1, 0x1e30_10de, 0x12ba_10de, 0xa1);
+    let mut empty = std::vec![0u8; 13344];
+    empty[0x18] = 1;
+    complete_nvlink_status(&facts, 0xb300, &mut empty);
+    assert_eq!(empty[..448], want[..]);
+    // A reply that names a link, and another chip's, stay as they are.
+    let mut live = std::vec![0u8; 13344];
+    live[0] = 1;
+    let before = live.clone();
+    complete_nvlink_status(&facts, 0xb300, &mut live);
+    assert_eq!(live, before);
+    let tu104 = GpuFacts::new(0x1640_00a1, 0x1e30_10de, 0x12ba_10de, 0xa1);
+    let mut other = std::vec![0u8; 13344];
+    complete_nvlink_status(&tu104, 0xb300, &mut other);
+    assert!(other.iter().all(|&b| b == 0));
+
+    // GV100 keeps its six NVLink 2.0 links.
+    let (st, caps) = subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_CAPS, std::vec![0; 48]);
+    assert_eq!(st, 0);
+    assert_eq!(
+        [word(&caps, 0x00), word(&caps, 0x04)],
+        [0x111f, 0x0202_0202]
+    );
+    assert_eq!(word(&caps, 0x0c), 0x3f);
+    let (st, status) =
+        subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_STATUS, std::vec![0; 13344]);
+    assert_eq!(st, 0);
+    assert_eq!(word(&status, 0x00), 0x3f);
+    assert_eq!(status[0x20 + 5 * 0xd0 + 0x0f], 2, "link 5 nvlinkVersion");
+}
