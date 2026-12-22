@@ -27458,6 +27458,48 @@ mod tests {
     }
 
     #[test]
+    fn gv100_p2p_mailbox_cleanup_debt_blocks_reuse_until_cleared() {
+        let mock = MockPraminGuard::install();
+        install_hshub_stock_regs(&mock);
+        set_mock_runtime_hshub_update(Some(-19));
+        let mut pool = hshub_pool(&mock, 71, 72);
+        let (pa, pb, generation) = pool
+            .setup_p2p_mailbox(71, 0x1000, 0x2000, 72, 0x3000, 0x4000)
+            .unwrap();
+        assert_eq!((pa, pb), (4, 4));
+        assert!(!pool.engines[0].has_retirement_work());
+
+        // One mailbox slot write fails during teardown: endpoint A keeps cleanup debt.
+        mock.with(|m| m.fail_ccsr_write = Some(0x13_9048 + 4 * 0x40));
+        pool.teardown_p2p_mailbox(71, 72, generation);
+        assert_eq!(pool.engines[0].p2p_peers[4].remote_gpu_id, 0);
+        assert_eq!(pool.engines[0].p2p_mailbox_cleanup_pending & (1 << 4), 1 << 4);
+        assert_eq!(pool.engines[1].p2p_mailbox_cleanup_pending & (1 << 4), 0);
+        assert!(pool.engines[0].has_retirement_work());
+
+        // Allocation skips the debt slot on endpoint A; endpoint B reuses its slot.
+        let (pa2, pb2, generation2) = pool
+            .setup_p2p_mailbox(71, 0x1000, 0x2000, 72, 0x3000, 0x4000)
+            .unwrap();
+        assert_ne!(pa2, 4, "endpoint A must not reuse a slot with pending cleanup");
+        assert_eq!(pb2, 4);
+
+        // A later successful checked clear removes the debt and re-enables retirement.
+        assert!(pool.engines[0].destroy_p2p_mailbox_slot_checked(4));
+        pool.engines[0].record_p2p_mailbox_cleanup(4, false);
+        assert_eq!(pool.engines[0].p2p_mailbox_cleanup_pending, 0);
+        assert!(!pool.engines[0].has_retirement_work());
+
+        // After the pair is released the cleared slot is allocated again.
+        pool.teardown_p2p_mailbox(71, 72, generation2);
+        let (pa3, _, _) = pool
+            .setup_p2p_mailbox(71, 0x1000, 0x2000, 72, 0x3000, 0x4000)
+            .unwrap();
+        assert_eq!(pa3, 4);
+        set_mock_runtime_hshub_update(None);
+    }
+
+    #[test]
     fn gv100_p2p_failed_repair_then_successful_repair_restores_lookup() {
         let mock = MockPraminGuard::install();
         install_hshub_stock_regs(&mock);
