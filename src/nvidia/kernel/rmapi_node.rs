@@ -3481,7 +3481,8 @@ pub(crate) unsafe fn activate_runtime(
             // runtime will start from here: publish the VBIOS power-policy envelope only now.
             // A failed activation must not leave a changed power-limit slot or hwmon cap.
             if let Some(f) = node.gpus.facts_mut(gpu_id) {
-                apply_vbios_power_limits(f, gpu_id, vbios_power_limits);
+                let limits = runtime_power_limits(gpu_id, vbios_power_limits);
+                apply_vbios_power_limits(f, gpu_id, limits);
             }
             let (pdev_cookie, bar0_vaddr) = pci_dev_and_bar0_vaddr(pci);
             let (fault_ring_cpu, fault_ring_size) = (*ptr::addr_of!(LIVE_ENGINES))
@@ -3764,6 +3765,19 @@ unsafe fn read_vbios_facts(
             .unwrap_or([0; 4]);
         (bios, vbios_pwr_limits)
     }
+}
+
+/// The `PWR_POLICY` limits the runtime activation publishes: those it `read`, else the envelope
+/// already in the per-GPU power-limit slot. The GV100 PMU level publishes the board's envelope
+/// there before `activate_runtime` runs, and a failed PROM / `_ROM` read is no reason to replace
+/// it with the board fallback. The slot is released when the GPU is removed, so it never holds
+/// another board's limits.
+#[cfg(not(nv_rs_edu_guest))]
+fn runtime_power_limits(
+    gpu_id: u32,
+    read: Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits>,
+) -> Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits> {
+    read.or_else(|| gpu_vbios_power_limits(gpu_id))
 }
 
 /// Publishes the `PWR_POLICY` limits returned by [`read_vbios_facts`] into `facts` and the
@@ -11898,6 +11912,17 @@ fn read_vbios_facts_reads_runtime_perf_spec_without_bios_version() {
     assert_eq!(power_limits, None);
     assert_eq!(runtime_facts.perf_test_spec, Some(expected));
     assert_eq!(gpu_vbios_power_limits(0xec00_0f82), Some(prior_limits));
+    // Runtime activation keeps the envelope the PMU level published when it read none itself.
+    let limits = runtime_power_limits(0xec00_0f82, power_limits);
+    apply_vbios_power_limits(&mut runtime_facts, 0xec00_0f82, limits);
+    assert_eq!(runtime_facts.vbios_pwr_limits, Some(prior_limits));
+    assert_eq!(runtime_facts.power_limit_mw, prior_limits.default_mw);
+    assert_eq!(gpu_vbios_power_limits(0xec00_0f82), Some(prior_limits));
+    // Limits it did read win over the slot, and an empty slot leaves nothing to keep.
+    let read = nv_rs_core::rmapi::nvml_ctrl::PwrLimits { max_mw: 240_000, ..prior_limits };
+    assert_eq!(runtime_power_limits(0xec00_0f82, Some(read)), Some(read));
+    assert_eq!(runtime_power_limits(0xec00_0f83, None), None);
+    // The legacy path applies its read as is, so `None` clears the slot.
     apply_vbios_power_limits(&mut runtime_facts, 0xec00_0f82, power_limits);
     assert_eq!(gpu_vbios_power_limits(0xec00_0f82), None);
     reset_gpu_power_limit_slot(0xec00_0f82);
