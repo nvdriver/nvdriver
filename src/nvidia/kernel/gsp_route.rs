@@ -20070,9 +20070,10 @@ mod tests {
         wr(&mut top, 4, subdev);
         wr(&mut top, 8, 0x2080_3d08);
         wr(&mut top, 24, 1);
+        for byte in [0xffu8, 0xaa] {
         // Not a status `pre` writes here, so the zero below is the handler's own write.
         wr(&mut top, 28, ST_BUSY_RETRY);
-        let mut params = [0xffu8; 1];
+        let mut params = [byte];
         let res = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
                 assert!(add(Mirror {
@@ -20108,6 +20109,7 @@ mod tests {
         });
         assert_eq!(res, Some(0));
         assert_eq!(rd(&top, 28), 0);
-        assert_eq!(params, [0xff], "3d08 must not overwrite the caller's byte");
+        assert_eq!(params, [byte], "3d08 must not overwrite the caller's byte");
+        }
     }
 }
