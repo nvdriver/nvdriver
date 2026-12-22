@@ -5627,6 +5627,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef int32_t s32;
 
+#define __KERNEL__
 #define __iomem
 #define __user
 #define NV_RS_KMS_MAX_HEADS 4U
@@ -5790,9 +5791,13 @@ static int nv_rs_nvkms_validate_set_lut(u64 a, u32 sz, u32 d, u32 disp, u32 head
     (void)a; (void)sz; (void)d; (void)disp; (void)head; return 0;
 }}
 static int nv_rs_nvkms_surface_exists(u64 f, u32 d, u32 s) {{ (void)f; (void)d; (void)s; return 1; }}
-static int kms_validate_mode_locked(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u32 sor,
-                                    const struct nv_rs_kms_mode_timings *m, u32 fmt) {{
-    (void)d; (void)dpy; (void)ct; (void)sor; (void)m; (void)fmt; return 0;
+static int kms_validate_output_bpc_locked(struct nv_rs_kms_device *d, u32 dpy, u32 ct, u32 sor,
+                                          const struct nv_rs_kms_mode_timings *m, u32 fmt,
+                                          bool *out_10bpc) {{
+    (void)d; (void)dpy; (void)ct; (void)sor; (void)m; (void)fmt;
+    if (out_10bpc)
+        *out_10bpc = false;
+    return 0;
 }}
 static bool nvdisp_win_resolve_src_rect(const struct nv_rs_kms_head_commit *c, u32 *xy, u32 *wh) {{
     (void)c; (void)xy; (void)wh; return false;
