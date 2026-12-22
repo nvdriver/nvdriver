@@ -92,14 +92,17 @@ a dedicated test card in a VFIO guest only, with fan 98-100 %, `-pm 1`, `-pl 220
 lower, or on any thermal/HW slowdown event, Xid, CUDA error or hang; 83-89 C is
 logged, and counts as normal only while it is below that abort temperature.
 
-Before step 1:
+Before step 1, in this order:
 
-- Establish that no earlier unlock is active: confirm that the host initramfs unlock is
+- Record the settings the plan changes, to restore afterwards, before any reboot, driver unload or
+  power cycle: these can reset a software-set power limit, so a later query may show the default. Record the
+  GPU UUID with each setting
+  (`nvidia-smi --query-gpu=uuid,pci.bus_id,persistence_mode,power.limit --format=csv`), and the fan
+  control mode and speed setting of the same GPU, read through the interface that will set them. Select the
+  test GPU by that UUID when changing and restoring settings; GPU order can change after a reboot.
+- Then establish that no earlier unlock is active: confirm that the host initramfs unlock is
   disabled and, if one ever ran on this card, physically power-cycle the GPU. Note this with
   the baseline data.
-- Record the settings the plan changes, to restore afterwards: persistence mode and power
-  limit (`nvidia-smi --query-gpu=persistence_mode,power.limit --format=csv`), and the fan
-  control mode and speed setting, read through the interface that will set them.
 
 1. Baseline under stock 580.178.04 (no unlock): raw PTX FP16->FP32 tensor MMA
    throughput and cuBLAS `4096^3` FP16->FP32 (CUDA 13 / `sm_75`), plus temperature,
