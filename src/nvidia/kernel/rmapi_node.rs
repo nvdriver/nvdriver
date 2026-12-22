@@ -3653,7 +3653,7 @@ pub(crate) unsafe fn update_live_telemetry(
         } else {
             None
         };
-        let mut cur_gpc_khz = None;
+        let cur_gpc_khz;
         if matches!(f.arch()[0], 0x110 | 0x120) {
             let clocks = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|off| {
                 let mut v = 0;
@@ -3802,7 +3802,7 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_power_mw = 0;
         }
         #[cfg(test)]
-        let _ = invalidate_hwmon_mem_clk;
+        let _ = (invalidate_hwmon_mem_clk, bar0_ok, cur_gpc_khz);
         #[cfg(not(test))]
         {
             unsafe extern "C" {

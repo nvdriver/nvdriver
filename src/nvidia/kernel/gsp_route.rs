@@ -15218,11 +15218,11 @@ mod tests {
             |gsp| {
                 let (r1, r2) = ga10x::with_test_control_gpu(gpu, gsp, || {
                     setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 1, false)]);
-                    let r1 = free_client(&mut node.gpu_nice, client, owner);
+                    let r1 = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     let slot = find_slot(client, dev).unwrap();
                     assert_eq!(table()[slot].cuda_limit_refcnt, 0);
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
-                    let r2 = free_client(&mut node.gpu_nice, client, owner);
+                    let r2 = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     drop_client(gpu, client);
                     (r1, r2)
                 });
@@ -15257,7 +15257,7 @@ mod tests {
             |gsp| {
                 let r = ga10x::with_test_control_gpu(gpu, gsp, || {
                     setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 0, true)]);
-                    let r = rm_free_object(&mut node.gpu_nice, client, client, dev, true);
+                    let r = rm_free_object(&mut node.gpu_nice, &node.gpus, client, client, dev, true, false);
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
                     drop_client(gpu, client);
                     r
@@ -15308,7 +15308,7 @@ mod tests {
             |gsp| {
                 let r = ga10x::with_test_control_gpu(gpu, gsp, || {
                     setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 0, false)]);
-                    let r = free_client(&mut node.gpu_nice, client, owner);
+                    let r = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     drop_client(gpu, client);
                     r
                 });
@@ -15339,16 +15339,16 @@ mod tests {
                         let g = ga10x::get(gpu).unwrap();
                         setup_client_devices(g, client, &[(dev, 1, false)]);
                         setup_client_devices(g, other_client, &[(other_dev, 1, false)]);
-                        let r1 = free_client(&mut node.gpu_nice, client, owner);
+                        let r1 = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                         let slot = find_slot(client, dev).unwrap();
                         assert!(!table()[slot].needs_cuda_limit_disable());
                         assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
                         // Unrelated client's active device is untouched.
                         let other_slot = find_slot(other_client, other_dev).unwrap();
                         assert_eq!(table()[other_slot].cuda_limit_refcnt, 1);
-                        let r2 = free_client(&mut node.gpu_nice, client, owner);
+                        let r2 = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                         assert_eq!(table()[other_slot].cuda_limit_refcnt, 1);
-                        let r_other = free_client(&mut node.gpu_nice, other_client, owner);
+                        let r_other = free_client(&mut node.gpu_nice, &node.gpus, other_client, owner);
                         drop_client(gpu, client);
                         drop_client(gpu, other_client);
                         (r1, r2, r_other)
@@ -15384,7 +15384,7 @@ mod tests {
         );
 
         // 6) Two active devices of the same client (nested refcounts 3 and 2) both hit retryable
-        //    `BUSY_RETRY` on `0x0080_2004` and are dropped via `rm_free_object(..., true)`:
+        //    `BUSY_RETRY` on `0x0080_2004` and are dropped via `rm_free_object(..., true, false)`:
         //    `cuda_limit_pending_disables` records exactly 2 distinct firmware decrements (not 1
         //    and not 5), so `free_client` sends TWO `0x0080_2004` RPCs before `FREE(client)` and
         //    a subsequent `free_client` retry sends zero further disables.
@@ -15406,15 +15406,15 @@ mod tests {
                         client,
                         &[(dev, 3, false), (dev2, 2, false)],
                     );
-                    let dr1 = rm_free_object(&mut node.gpu_nice, client, client, dev, true);
+                    let dr1 = rm_free_object(&mut node.gpu_nice, &node.gpus, client, client, dev, true, false);
                     assert!(find_slot(client, dev).is_none());
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 1);
-                    let dr2 = rm_free_object(&mut node.gpu_nice, client, client, dev2, true);
+                    let dr2 = rm_free_object(&mut node.gpu_nice, &node.gpus, client, client, dev2, true, false);
                     assert!(find_slot(client, dev2).is_none());
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 2);
-                    let cr1 = free_client(&mut node.gpu_nice, client, owner);
+                    let cr1 = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
-                    let cr2 = free_client(&mut node.gpu_nice, client, owner);
+                    let cr2 = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     drop_client(gpu, client);
                     (dr1, dr2, cr1, cr2)
                 });
@@ -15477,7 +15477,7 @@ mod tests {
                     sync_gpu(&mut node, gpu);
                     assert!(find_slot(client, dev).is_none());
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 1);
-                    let cr = free_client(&mut node.gpu_nice, client, owner);
+                    let cr = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
                     drop_client(gpu, client);
                     cr
@@ -15517,7 +15517,7 @@ mod tests {
             |gsp| {
                 let cr = ga10x::with_test_control_gpu(gpu, gsp, || {
                     setup_client_devices(ga10x::get(gpu).unwrap(), client, &[(dev, 2, false)]);
-                    let cr = free_client(&mut node.gpu_nice, client, owner);
+                    let cr = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     assert!(find_root(gpu, client).is_none());
                     assert!(find_slot(client, dev).is_none());
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 1);
@@ -15554,12 +15554,12 @@ mod tests {
                     let g = ga10x::get(gpu).unwrap();
                     setup_client_devices(g, client, &[(dev, 1, false)]);
                     setup_client_devices(g, other_client, &[(other_dev, 1, false)]);
-                    let ra = free_client(&mut node.gpu_nice, client, owner);
+                    let ra = free_client(&mut node.gpu_nice, &node.gpus, client, owner);
                     assert!(find_root(gpu, client).is_none());
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 1);
                     let other_slot = find_slot(other_client, other_dev).unwrap();
                     assert_eq!(table()[other_slot].cuda_limit_refcnt, 1);
-                    let rb = free_client(&mut node.gpu_nice, other_client, owner);
+                    let rb = free_client(&mut node.gpu_nice, &node.gpus, other_client, owner);
                     assert_eq!(ga10x::get(gpu).unwrap().cuda_limit_pending_disables, 0);
                     drop_client(gpu, other_client);
                     (ra, rb)
