@@ -5692,8 +5692,8 @@ typedef int32_t s32;
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited pr_warn
 static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;
-#define mutex_lock(m) ((void)(m))
-#define mutex_unlock(m) ((void)(m))
+static void mutex_lock(int *m) {{ assert(*m == 0); *m = 1; }}
+static void mutex_unlock(int *m) {{ assert(*m == 1); *m = 0; }}
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
 static int copy_from_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
@@ -5868,6 +5868,14 @@ static bool ca_multi, ca_rgb8;
 {set_cursor_fn}
 {set_lut_fn}
 
+static void assert_no_locks_held(const struct nv_rs_modeset_file *f,
+                                 const struct nv_rs_kms_device *d) {{
+    assert(nv_rs_modeset_owner_lock == 0);
+    assert(nv_rs_kms_lock == 0);
+    assert(f->lock == 0);
+    assert(d->commit_lock == 0);
+}}
+
 int main(void) {{
     struct nv_rs_kms_device dev;
     struct nv_rs_modeset_file f_owner, f_other, f_perm;
@@ -5933,6 +5941,7 @@ int main(void) {{
     u32 put_before = dev.core_put;
     u32 kicks_before = core_kickoff_calls;
     assert(nv_rs_modeset_set_cursor_image(&f_other, &cur_p) == -EPERM);
+    assert_no_locks_held(&f_other, &dev);
     assert(dev.core_put == put_before);
     assert(core_kickoff_calls == kicks_before);
     assert(cursor_push_calls == 1U);
@@ -5944,6 +5953,7 @@ int main(void) {{
     memcpy(lut_buf, lut_req, sizeof(lut_req));
     struct nv_rs_kms_ioctl_params lut_p = {{ .address = (u64)(uintptr_t)lut_buf, .size = sizeof(lut_buf) }};
     assert(nv_rs_modeset_set_lut(&f_other, &lut_p) == -EPERM);
+    assert_no_locks_held(&f_other, &dev);
     assert(dev.core_put == put_before);
     assert(core_kickoff_calls == kicks_before);
     assert(dev.heads[0].lut_seq == 0U);
@@ -5952,6 +5962,7 @@ int main(void) {{
      * cached DRM cursor state (hw_cursor_handle_id, hw_cursor_w) is invalidated. */
     dev.heads[0].cursor_surface_handle = 7U;
     assert(nv_rs_modeset_set_cursor_image(&f_owner, &cur_p) == 0);
+    assert_no_locks_held(&f_owner, &dev);
     assert(cursor_push_calls == 2U);
     assert(last_cursor_push_handle == 0ULL && last_cursor_push_w == 0U);
     assert(dev.heads[0].cursor_surface_handle == 0U);
@@ -5966,10 +5977,13 @@ int main(void) {{
     /* 5. Owner and a file with head/display-scoped permission can issue disabled SET_LUT
      * on the granted head/display, while ungranted head, ungranted display, and cursor-off fail -EPERM. */
     assert(nv_rs_modeset_set_lut(&f_owner, &lut_p) == 0);
+    assert_no_locks_held(&f_owner, &dev);
     assert(dev.heads[0].lut_seq == 1U);
     assert(nv_rs_modeset_set_lut(&f_perm, &lut_p) == 0);
+    assert_no_locks_held(&f_perm, &dev);
     assert(dev.heads[0].lut_seq == 2U);
     assert(nv_rs_modeset_set_cursor_image(&f_perm, &cur_p) == -EPERM);
+    assert_no_locks_held(&f_perm, &dev);
 
     u8 lut_head1_buf[72];
     memset(lut_head1_buf, 0, sizeof(lut_head1_buf));
@@ -5977,10 +5991,12 @@ int main(void) {{
     memcpy(lut_head1_buf, lut_head1_req, sizeof(lut_head1_req));
     struct nv_rs_kms_ioctl_params lut_head1_p = {{ .address = (u64)(uintptr_t)lut_head1_buf, .size = sizeof(lut_head1_buf) }};
     assert(nv_rs_modeset_set_lut(&f_perm, &lut_head1_p) == -EPERM);
+    assert_no_locks_held(&f_perm, &dev);
     assert(dev.heads[1].lut_seq == 0U);
 
     dev.heads[0].hw_dpy_id = 2U;
     assert(nv_rs_modeset_set_lut(&f_perm, &lut_p) == -EPERM);
+    assert_no_locks_held(&f_perm, &dev);
     assert(dev.heads[0].lut_seq == 2U);
     return 0;
 }}
