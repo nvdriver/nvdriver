@@ -194,26 +194,31 @@ the requested value, not what the GPU has applied: sysfs writes are synced by an
 (`gpu_owner.c:846-861`) that can run between two writes, and the sync can fail. Keep the GPU open
 throughout (persistence mode on), and apply one change at a time `[A]`:
 
-1. **Check the per-BDF maps.** Read `gpc_clk_offset_map` and `mem_clk_offset_map` under
-   `/sys/module/nvidia_rs/parameters/`. An entry for the tested GPU (`0000:01:00.0` or `01:00.0`) overrides
-   the global value (`ga10x.rs:274-291`), so remove it, for example by writing an empty line to the map.
-2. **Clear the memory offset, then the GPC offset.** Write `mem_clk_offset_mhz=0` and confirm the clear (below)
-   before writing `gpc_clk_offset_mhz=0`, and confirm that too. Otherwise a new GPC value can be applied
-   together with the previous arm's memory value. A value left by an earlier arm persists: running arm 4
-   directly after arm 3 without this step leaves memory at `1000` and tests both offsets.
+1. **Clear the memory offset.** Write `mem_clk_offset_mhz=0`. Then read `mem_clk_offset_map` under
+   `/sys/module/nvidia_rs/parameters/`: an entry for the tested GPU (`0000:01:00.0` or `01:00.0`) overrides
+   the global value (`ga10x.rs:274-291`), so remove it. Write the map back without that entry but with the
+   entries of any other GPU, since an empty line would remove those too. Confirm the clear (below).
+2. **Then clear the GPC offset** the same way, with `gpc_clk_offset_mhz` and `gpc_clk_offset_map`, and confirm
+   it. The global value goes first in both steps because removing an entry applies it. Memory goes first
+   because a new GPC value could otherwise be applied together with the previous arm's memory value. A value
+   left by an earlier arm persists: running arm 4 directly after arm 3 without these steps leaves memory at
+   `1000` and tests both offsets.
 3. **Write the arm's non-zero offsets**, one at a time, confirming each before the next.
 4. **Read back** both global parameters and both maps, then measure.
 
 To confirm a write, look for a new dmesg line `GSP clock offsets (gpc_khz, mclk_khz, mask, status)` logged
-after it (`ga10x.rs:1472-1479`). Its fields are hexadecimal. The mask must include the domain written (`1`
+after it (`ga10x.rs:1472-1479`) with the tested GPU's PCI address in its prefix: a global write syncs every
+active GPU, and each logs its own line. Its fields are hexadecimal. The mask must include the domain written (`1`
 GPC, `2` memory), the status must be `0`, and that domain's kHz value must be `0` for a clear or the
 expected clamped value otherwise (GPC `+100` MHz is `186a0`; memory `500` is `3d090`). A domain not in
 the mask was not written by that sync, whatever its kHz field shows.
 
 Two cases log no offsets line: clearing a domain that sysfs holds no offset on (none applied earlier, or
-only a zero-clamped request), and requesting a value on a domain whose bounds are `[0, 0]`, which is then a
-no-op. Establish the second from that domain's `GSP clock VBIOS bounds ...` line, not from the missing
-offsets line. Current master prints the bounds lines only if an offset was already configured when the GPU
+only a zero-clamped request), and requesting a value on a domain whose bounds are `[0, 0]`. That domain's
+`GSP clock VBIOS bounds ...` line shows the bounds, but not that the request was clamped to zero: if the
+driver's GET_CONTROL call fails after the bounds are read, it also sends nothing and logs no offsets line.
+The offset is not applied either way, so record the result as "bounds `[0, 0]`, nothing sent", not as a
+confirmed clamp. Current master prints the bounds lines only if an offset was already configured when the GPU
 was first opened, so to get them, reload with the offset as a module parameter. In any other case (no
 expected line after a few seconds, or a non-zero status), do not measure. A zero write clears only an offset
 that sysfs set, not one set through NVML.
