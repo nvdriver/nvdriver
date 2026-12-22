@@ -18,7 +18,7 @@ NVIDIA-signed firmware through the falcon/booter flow and writes protected speed
 selectors (and releases an ACR mutex). `nvdriver`'s clean-room surface (GSP-RM and
 public RM controls) exposes no such control, and bundling a third-party signed
 payload mechanism inside the driver would conflict with the project's clean-room and
-no-bundled-payload rules. A future opt-in would need separate design review and
+no-bundled-payload rules. Any new opt-in path would need separate design review and
 explicit user approval.
 
 ## What the community mechanism does (published facts)
@@ -69,9 +69,14 @@ explicit user approval.
   way that can reset or hang the card. All require explicit user approval. On a card with
   marginal cooling and a 220 W cap, the higher tensor draw the unlock permits is
   also a real thermal risk.
-- `[inferred]` A normal opt-in module parameter cannot reach these selectors
-  through GSP-RM controls, so adding a placeholder parameter or a partially wired
-  path would be misleading. None is added here.
+- `[inferred]` These selectors cannot be reached through GSP-RM controls. This study adds no
+  parameter and no code.
+
+One default-off path already exists in the tree: with `unlock_ada_tensor=1` (alias
+`unlock_tensor_fp32_acc`), GSP bring-up calls `try_unlock_tensor_fp32_acc`, which writes the
+SS0/SS1 selectors through BAR0 when their protection mask allows a level-0 write. It does not
+use the signed-firmware mechanism described above. It was not tried on this card, and using or
+changing it needs the same separate approval.
 
 ## Non-nvdriver routes (documentation only)
 
