@@ -3420,6 +3420,14 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    fn group_has_pending_cleanup(&self, client: u32, group: u32) -> bool {
+        self.members(client, group).any(|ch| {
+            ch.disable_rollback_pending
+                || ch.unbind_rollback_pending
+                || ch.runlist_removal_state != 0
+        })
+    }
+
     /// Bind, enable, runlist membership and flush for one channel that joined a
     /// scheduled group.
     fn schedule_joined(
@@ -3432,6 +3440,15 @@ impl<A: RmAlloc> Table<A> {
         let Some(channel) = self.channel(client, handle) else {
             return status::INVALID_STATE;
         };
+        if self.group_has_pending_cleanup(client, channel.group) {
+            self.drain_pending_rollbacks(engine, channel.gpu, Some(channel.runlist));
+            if self.group(client, channel.group).is_some_and(|g| !g.in_use) {
+                return status::OK;
+            }
+            if self.group_has_pending_cleanup(client, channel.group) {
+                return status::INVALID_STATE;
+            }
+        }
         let Some(graphics) = Self::is_graphics(engine, &channel) else {
             return status::NOT_SUPPORTED;
         };
@@ -4535,12 +4552,21 @@ impl<A: RmAlloc> Table<A> {
             }
         }
         self.reap_retired_channels(engine, group.gpu, runlist);
+        let Some(group) = self.group(client, handle) else {
+            return status::INVALID_STATE;
+        };
         let (enable, skip_submit, skip_enable) = (params[0] != 0, params[1] != 0, params[2] != 0);
         // `_nv028267rm` entry: both skips with an enable are refused.
         if enable && skip_submit && skip_enable {
             return status::INVALID_ARGUMENT;
         }
-        if self.member_count(client, handle) == 0 || (group.in_use && !group.schedule_pending) {
+        if self.member_count(client, handle) == 0 {
+            return status::OK;
+        }
+        if group.in_use && !group.schedule_pending {
+            if self.group_has_pending_cleanup(client, handle) {
+                return status::INVALID_STATE;
+            }
             return status::OK;
         }
         if !enable || skip_submit {
@@ -5280,6 +5306,9 @@ impl<A: RmAlloc> Table<A> {
                             if engine.disable(gpu, chid) == status::OK {
                                 ch.disable_rollback_pending = false;
                             } else {
+                                if ch.bound {
+                                    ch.unbind_rollback_pending = true;
+                                }
                                 all_unbound = false;
                                 continue;
                             }
@@ -5288,6 +5317,7 @@ impl<A: RmAlloc> Table<A> {
                             ch.bound = false;
                             ch.unbind_rollback_pending = false;
                         } else {
+                            ch.unbind_rollback_pending = true;
                             all_unbound = false;
                         }
                     }
@@ -5715,8 +5745,10 @@ impl<A: RmAlloc> Table<A> {
                 continue;
             }
             let mut disable_pending = ch.disable_rollback_pending;
+            let mut cleared_any = false;
             if disable_pending && engine.disable(ch.gpu, ch.id) == status::OK {
                 disable_pending = false;
+                cleared_any = true;
                 if let Some(slot) = self.channels[idx].as_mut() {
                     slot.disable_rollback_pending = false;
                 }
@@ -5724,13 +5756,29 @@ impl<A: RmAlloc> Table<A> {
             if !disable_pending
                 && ch.unbind_rollback_pending
                 && !ch.on_runlist
+                && ch.runlist_removal_state == 0
                 && ch.bound
                 && engine.unbind(ch.gpu, ch.id) == status::OK
             {
+                cleared_any = true;
                 if let Some(slot) = self.channels[idx].as_mut() {
                     slot.bound = false;
                     slot.unbind_rollback_pending = false;
                 }
+            }
+            if cleared_any
+                && ch.group != 0
+                && self.members(ch.client, ch.group).all(|m| {
+                    !m.bound
+                        && !m.on_runlist
+                        && !m.disable_rollback_pending
+                        && !m.unbind_rollback_pending
+                        && m.runlist_removal_state == 0
+                })
+                && let Some(group) = self.group_mut(ch.client, ch.group)
+            {
+                group.in_use = false;
+                group.schedule_pending = false;
             }
         }
     }
@@ -7423,6 +7471,70 @@ mod unit_tests {
         eng7.fail_unbind_channel = None;
         t7.recover_retired_channels(&mut eng7, 0);
         assert!(!t7.channels.iter().flatten().any(|c| c.id == 2));
+
+        // 8. When RC recovery removes a group from the runlist (`removal_confirmed == true`) but
+        // both disable attempts fail, it keeps `disable_rollback_pending` + `unbind_rollback_pending`
+        // + `bound` + `group.in_use = true` and skips `unbind`. Subsequent `schedule` must refuse
+        // while disable or unbind still fails (never falsely returning `OK`), and once disable
+        // then unbind recover, deferred cleanup clears `group.in_use` and re-stages the group.
+        let mut t8 = Table::new();
+        seed_group_and_channel(&mut t8, client, group, ch_a);
+        let mut eng8 = ScheduleRetryEngine::new(None);
+        let mut os8 = NoOs;
+        assert_eq!(
+            t8.schedule(&mut eng8, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        eng8.fail_disable = Some(status::INVALID_STATE);
+        assert!(t8
+            .rc_recover_by_instance(&mut eng8, &mut os8, 0, 0x4000, 31, 0)
+            .is_some());
+        assert_eq!(eng8.unbinds, 0);
+        assert!(t8.channel(client, ch_a).unwrap().disable_rollback_pending);
+        assert!(t8.channel(client, ch_a).unwrap().unbind_rollback_pending);
+        assert!(t8.channel(client, ch_a).unwrap().bound);
+        assert!(!t8.channel(client, ch_a).unwrap().on_runlist);
+        assert!(t8.group(client, group).unwrap().in_use);
+        assert!(!t8.group(client, group).unwrap().schedule_pending);
+
+        // While disable still fails, `schedule` refuses and does not unbind.
+        assert_eq!(
+            t8.schedule(&mut eng8, &resolver, client, group, &[1, 0, 0]),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng8.unbinds, 0);
+        assert!(t8.channel(client, ch_a).unwrap().disable_rollback_pending);
+
+        // Once disable recovers but unbind fails, disable clears while unbind stays pending and
+        // `schedule` still refuses.
+        eng8.fail_disable = None;
+        eng8.fail_unbind_channel = Some(2);
+        assert_eq!(
+            t8.schedule(&mut eng8, &resolver, client, group, &[1, 0, 0]),
+            status::INVALID_STATE
+        );
+        assert_eq!(eng8.unbinds, 1);
+        assert!(!t8.channel(client, ch_a).unwrap().disable_rollback_pending);
+        assert!(t8.channel(client, ch_a).unwrap().unbind_rollback_pending);
+        assert!(t8.channel(client, ch_a).unwrap().bound);
+
+        // Once unbind recovers, deferred cleanup unbinds, resets `group.in_use`, and `schedule`
+        // re-binds, re-enables, and restores the runlist entry cleanly.
+        eng8.fail_unbind_channel = None;
+        assert_eq!(
+            t8.schedule(&mut eng8, &resolver, client, group, &[1, 0, 0]),
+            status::OK
+        );
+        assert_eq!(eng8.unbinds, 2);
+        assert_eq!(eng8.binds, 2);
+        assert_eq!(eng8.enables, 2);
+        assert!(t8.channel(client, ch_a).unwrap().bound);
+        assert!(t8.channel(client, ch_a).unwrap().enabled);
+        assert!(t8.channel(client, ch_a).unwrap().on_runlist);
+        assert!(!t8.channel(client, ch_a).unwrap().disable_rollback_pending);
+        assert!(!t8.channel(client, ch_a).unwrap().unbind_rollback_pending);
+        assert!(t8.group(client, group).unwrap().in_use);
+        assert!(!t8.group(client, group).unwrap().schedule_pending);
     }
 
     #[test]
