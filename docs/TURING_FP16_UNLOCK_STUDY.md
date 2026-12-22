@@ -113,7 +113,7 @@ Before step 1, in this order:
 2. Baseline under `nvdriver` (no unlock, same parameters): same measurements,
    confirming the driver itself neither gains nor loses tensor rate.
 3. Optional, **only after separate explicit user approval**, and only after confirming that the
-   pre-boot module supports PCI ID `10de:1e30` (otherwise stop here): pre-boot unlock from the host
+   pre-boot module supports PCI ID `10de:1e30` (if not, record that result and stop here): pre-boot unlock from the host
    initramfs, then repeat the same measurements in both arms (stock and `nvdriver`),
    watching temperature/power and stopping on any limit above. The unlock is expected to
    survive guest power cycles, warm resets and PCIe/VFIO resets until a physical GPU power
