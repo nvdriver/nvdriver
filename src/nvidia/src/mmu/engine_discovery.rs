@@ -304,18 +304,9 @@ impl EngineTopology for ActivityTopology<'_> {
 impl Chain {
     fn skipped<T: EngineTopology>(self, topology: &T) -> Option<SkippedDevice> {
         let enumeration = self.enumeration?;
-        let runlist = (enumeration >> 21) & 15;
+        let runlist = ((enumeration >> 21) & 15) as u8;
         // The constructor copies the first two matching PBDMA fault IDs.
-        let mut pbdma_fault_ids = [0; 2];
-        let masks = &topology.runlist_masks[..usize::from(topology.pbdma_count.min(16))];
-        for (lane, (id, _)) in pbdma_fault_ids.iter_mut().zip(
-            masks
-                .iter()
-                .enumerate()
-                .filter(|(_, mask)| *mask & (1 << runlist) != 0),
-        ) {
-            *lane = u32::from(topology.fault_id_base) + id as u32;
-        }
+        let pbdma_fault_ids = topology.pbdmas_for_runlist(runlist).ok()?.fault_ids;
         Some(SkippedDevice {
             reset_bit: (enumeration >> 9) & 31,
             interrupt_bit: (enumeration >> 15) & 31,
