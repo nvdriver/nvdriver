@@ -339,7 +339,7 @@ pub const HOST_RELEASE_WFI: u32 = 0x0100_0002;
 /// Pushbuffer words: host release (no WFI), mark 0 (host release with WFI:
 /// GR idle with the channel's context, no GR method yet), SET_OBJECT, mark 1
 /// (WFI), GR semaphore, mark 2 (WFI).
-pub const PUSH_WORDS: usize = 27;
+pub const PUSH_WORDS: usize = 200;
 /// Marks 1 and 2 follow the host semaphore at this stride.
 pub const MARK_STRIDE: u64 = 0x10;
 pub const MARK_PAYLOADS: [u32; 3] = [0xcafe_0003, 0xcafe_0004, 0xcafe_0005];
@@ -352,12 +352,45 @@ pub const fn method(subch: u32, mthd: u32, count: u32) -> u32 {
 /// release (one word). The host release comes first so a run tells whether the
 /// channel was fetched before any GR method (FECS state at that moment is
 /// reported, `REPORT_AT_HOST`).
+#[cfg(test)]
 pub fn push_words(gr_sem_va: u64, host_sem_va: u64) -> [u32; PUSH_WORDS] {
     push_words_class(gr_sem_va, host_sem_va, MAXWELL_B)
 }
 
 /// [`push_words`] binding an arbitrary class (bring-up probe: compute 0xb1c0).
+#[cfg(test)]
 pub fn push_words_class(gr_sem_va: u64, host_sem_va: u64, class: u32) -> [u32; PUSH_WORDS] {
+    let mut words = [0u32; PUSH_WORDS];
+    push_words_class_into(&mut words, gr_sem_va, host_sem_va, class);
+    words
+}
+
+///-push_words_class`] writing into a caller buffer (out of line: the replica
+/// body must not grow `run_class`'s stack frame past the kernel bound).
+#[inline(never)]
+pub fn push_words_class_into(
+    words: &mut [u32; PUSH_WORDS],
+    gr_sem_va: u64,
+    host_sem_va: u64,
+    class: u32,
+) -> usize {
+    let mut at = 0usize;
+    build_push_words(gr_sem_va, host_sem_va, class, |w| {
+        words[at] = w;
+        at += 1;
+    });
+    at
+}
+
+/// Streams the pushbuffer words through `emit` (no caller array — the kernel
+/// stack bound forbids an 800-byte local). Returns the word count.
+#[inline(never)]
+pub fn build_push_words<F: FnMut(u32)>(
+    gr_sem_va: u64,
+    host_sem_va: u64,
+    class: u32,
+    mut emit: F,
+) -> usize {
     let host = |va: u64, payload: u32, release: u32| {
         [
             method(0, 0x10, 4),
@@ -374,11 +407,12 @@ pub fn push_words_class(gr_sem_va: u64, host_sem_va: u64, class: u32) -> [u32; P
             HOST_RELEASE_WFI,
         )
     };
-    let mut words = [0u32; PUSH_WORDS];
     let mut at = 0;
     let mut put = |chunk: &[u32]| {
-        words[at..at + chunk.len()].copy_from_slice(chunk);
-        at += chunk.len();
+        for &w in chunk {
+            emit(w);
+            at += 1;
+        }
     };
     // Bring-up probe: libcuda binds compute on subchannel 1 (PB0 headers
     // 0x20012000 decode subch=1); mirror that for the compute class so the test
@@ -387,6 +421,40 @@ pub fn push_words_class(gr_sem_va: u64, host_sem_va: u64, class: u32) -> [u32; P
     put(&host(host_sem_va, HOST_PAYLOAD, HOST_RELEASE));
     put(&mark(0));
     put(&[method(subch, 0, 1), class]);
+    if class == 0xb1c0 {
+        // Bisect probe: libcuda's real PB0 method sequence after SET_OBJECT
+        // (dumped 2026-12-21, 172 words). Subchannel-1 headers verbatim; the
+        // tail semaphore address is patched to the test GR semaphore page.
+        for &(hdr, data) in &[
+            (0x2001_2040u32, 0x0000_0000u32),
+            (0x2001_2085, 0x0100_0000),
+            (0x2001_20c4, 0x0000_0502),
+        ] {
+            put(&[hdr, data]);
+        }
+        for k in 0..71u32 {
+            put(&[0x2001_2092, 0x0003_403f - k]);
+        }
+        for &(hdr, data) in &[
+            (0x2001_255e, 0x0000_0000),
+            (0x2001_255f, 0x000f_ffff),
+            (0x2001_2557, 0x0000_0012),
+            (0x2001_2558, 0x0200_0000),
+            (0x2001_2559, 0x0000_0000),
+            (0x2001_2982, 0x0000_0000),
+            (0x2001_2086, 0x0000_0001),
+            (0x2001_2582, 0x0000_0011),
+            (0x2001_2583, 0x0000_0000),
+        ] {
+            put(&[hdr, data]);
+        }
+        put(&[
+            0x2004_26c0,
+            2,
+            gr_sem_va as u32,
+            (gr_sem_va >> 32) as u32,
+        ]);
+    }
     put(&mark(1));
     put(&[
         method(subch, 0x1b00, 4),
@@ -396,7 +464,25 @@ pub fn push_words_class(gr_sem_va: u64, host_sem_va: u64, class: u32) -> [u32; P
         0x1000_0000,
     ]);
     put(&mark(2));
-    words
+    at
+}
+
+/// Streams the pushbuffer words straight to VRAM (no caller array — the
+/// kernel stack bound forbids an 800-byte local). Returns the word count.
+#[inline(never)]
+pub fn write_push_words<E: Vram>(
+    e: &mut E,
+    base: u64,
+    gr_sem_va: u64,
+    host_sem_va: u64,
+    class: u32,
+) -> usize {
+    let mut off = 0u64;
+    build_push_words(gr_sem_va, host_sem_va, class, |w| {
+        Vram::write32(e, base + off, w);
+        off += 4;
+    });
+    (off / 4) as usize
 }
 
 /// One GPFIFO entry for `words` 32-bit words at `va`.
@@ -709,11 +795,14 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
     for (off, value) in ramfc_words(chid, work_va + GPFIFO_OFFSET, userd) {
         Vram::write32(e, inst + u64::from(off), value);
     }
-    let push = push_words_class(work_va + GR_SEM_OFFSET, work_va + HOST_SEM_OFFSET, class);
-    for (i, &w) in push.iter().enumerate() {
-        Vram::write32(e, work + PUSH_OFFSET + 4 * i as u64, w);
-    }
-    let entry = gpfifo_entry(work_va + PUSH_OFFSET, push.len() as u32);
+    let push_len = write_push_words(
+        e,
+        work + PUSH_OFFSET,
+        work_va + GR_SEM_OFFSET,
+        work_va + HOST_SEM_OFFSET,
+        class,
+    );
+    let entry = gpfifo_entry(work_va + PUSH_OFFSET, push_len as u32);
     Vram::write32(e, work + GPFIFO_OFFSET, entry[0]);
     Vram::write32(e, work + GPFIFO_OFFSET + 4, entry[1]);
     let tsg = const { tsg_header(TSG_ID, 1) };
