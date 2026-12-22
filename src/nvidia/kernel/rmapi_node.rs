@@ -4576,13 +4576,13 @@ pub(crate) unsafe fn set_vaspace_page_directory_full(
 }
 
 /// Cross-node lookup of a `0xc36f` channel object for `/dev/nvidia-rs-uvm`.
-/// Returns `Ok((runlist_id, group_id, chid, inst_addr, gr_ctx_vram, gr_ctx_size))` or an
+/// Returns `Ok((runlist_id, group_id, chid, inst_addr, graphics, gr_ctx_vram, gr_ctx_size))` or an
 /// RM error status (e.g. `INVALID_CHANNEL`, `NV_ERR_TIMEOUT` on pending CE retirement).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn lookup_channel(
     client: u32,
     handle: u32,
-) -> Result<(u32, u32, u32, u64, u64, u64), nv_rs_abi::NvStatus> {
+) -> Result<(u32, u32, u32, u64, bool, u64, u64), nv_rs_abi::NvStatus> {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
@@ -4592,34 +4592,26 @@ pub(crate) unsafe fn lookup_channel(
         let Some(info) = node.classes.channels.channel_info(client, handle) else {
             return Err(nv_rs_core::rmapi::status::INVALID_CHANNEL);
         };
-        // The 0x20801210 control may have arrived before this first bind: its
-        // compute mode is on the group and is written into the new MAIN image here,
-        // before the group can run. Later lookups return the image and write nothing.
-        let compute_preempt_mode = if node.gpus.props.v100_cilp {
-            node.classes
-                .channels
-                .group(client, info.group)
-                .map_or(0, |group| group.compute_preemption as u32)
+        let engine = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu);
+        // On a Tesla P100 the graphics copy engine (LCE 2) shares runlist 0: only a channel with
+        // a graphics or compute object gets a graphics context there.
+        let graphics = if engine.as_ref().is_some_and(|engine| engine.has_signed_gr()) {
+            info.has_graphics_object
         } else {
-            0
+            info.runlist == 0
         };
-        let (ctx_vram, ctx_size) = if info.runlist == 0 {
-            match (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(info.gpu) {
-                Some(eng) => eng.gr_context_buffer_for_group(
-                    info.group_id,
-                    &node.classes.channels,
-                    compute_preempt_mode,
-                )?,
-                None => (0, 0),
+        let (ctx_vram, ctx_size) = match engine {
+            Some(engine) if graphics => {
+                engine.gr_context_buffer_for_group(info.group_id, &node.classes.channels)?
             }
-        } else {
-            (0, 0)
+            _ => (0, 0),
         };
         Ok((
             info.runlist,
             info.group_id,
             info.id,
             info.instance.address,
+            graphics,
             ctx_vram,
             ctx_size,
         ))
