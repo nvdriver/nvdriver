@@ -1349,7 +1349,7 @@ mod tests {
         prof.testing_domain = ClockDomain::Gpc;
         prof.testing_ndiv = 184;
         assert!(prof.reconcile_crash_breadcrumb(false));
-        assert!(prof.gpc_ndiv > 0 && prof.gpc_ndiv < 184);
+        assert_eq!(prof.gpc_ndiv, 172);
         assert!(prof.pending_sync_gpc);
         assert_eq!(prof.pending_restore_gpc, None);
     }
