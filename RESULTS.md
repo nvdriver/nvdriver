@@ -627,3 +627,35 @@ PFIFO enable regs 0x2208/0x220c/0x2210/0x40104 still read the `0xbad00200` guard
 R3 fixes are correct to carry but do not move the channel stall; the remaining blocker is
 golden channel/runlist bring-up (R5 step 7), with the sentinel reads suggesting the BAR0
 guard is not serving the PFIFO enable window on GM204.
+
+### Phase 2h addendum — cuCtxCreate stall audit and pr1623-parity probes, all negative; bundle-CB VA divergence isolated (2026-12-22)
+
+`analysis/closed-driver-580/gm204-cuctx-stall-audit.md` (commit `abeb4d3b`) restated the
+stall as axioms vs unproven candidates (A–G) with three discriminators. The PMU path stays
+green throughout (INIT, FECS/GPCCS bootstrap, FECS size query); `cu_smoke` still stalls in
+libcuda's `RM_CONTROL 0x20801702` poll with `CU SMOKE rc=124` on every run below.
+
+Parity probes toward pr1623 (each its own cold run, rc=124): privilege bit on tree PTEs
+(`503bb9b3`, module 1653); Maxwell `set_page_directory` v1 PDB word, no slot-0 copy/+0x2a0
+writes (`ac10b7f9`, 1702); no 2 MiB promotion on Maxwell MMU v1 (`bf8246de`, 1709); skip
+subcontext table writes on MMU v1 (`fc96aeee`, 1714); don't set RAMFC +0xac bit16 at promote
+(`1e9f64d8`, 1719); skip promote `main_va` remap (`74bcea61`, 1726); drop semaphore overlay
+maps in `bind_channel` (`1b8211a3`, 1735). None moves the stall.
+
+Discriminator 1 (audit): full FE `ctxsw_reset` (`_nv031734rm` sequence) at promote instead
+of creation-only (`51d8147a`, 1742) — negative; FE_CTXSW_USER_STATE (0x404170) still reads 0
+in every libcuda poll.
+
+Bundle-CB VA divergence (this branch's creation uses per-copy dynamic VAs; pr1623 uses fixed
+VAs so creation VA == runtime VA): post-golden-create regs are correct in golden space
+(0x408004/0x418e24 = 0x00040450, sizes 0x408008/0x418e28 = 0x80000030; golden step 7 OK) and
+the template carries the size word 0x80000030 (first offset 0x908, count 5) (`2887f7a3`, 1749).
+Probe 3 (`1d1a4d61`, 1755): slot image == template (size @0x908 ×5, base word 0x00040450
+@0x904), and promote now re-programs the bundle-CB regs with runtime values
+(0x01180100/0x80000030) — they survive into the stall poll, FE starts fetching bundles
+(FE_BUNDLE_ADDR 0 → 0x1e100), but FE_CTXSW_USER_STATE remains 0, METHOD_ADDR latch stays
+0x0085b1c0, no exceptions. Leading hypothesis: timing — FECS load of the slot ctx (async,
+after promote) resets FE state / CB regs, so host-side fixes at promote cannot engage FE;
+the test channel works because the golden ctx stays resident. Next probe: one-shot
+`ctxsw_reset` in the stall poll itself (post-load), notes 0x4d58_0bf5/0bf6/0bf8, plus
+post-create USER_STATE reference (0x4d58_0bf9).
