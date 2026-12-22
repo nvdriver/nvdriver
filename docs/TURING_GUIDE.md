@@ -198,15 +198,17 @@ host configuration. Read its warnings: a module that is still in use stays loade
 
 **Unload only (for example after a manual load).** This is for a host where `nvidia_rs` drives one GPU. The
 device aliases are shared, so with a second GPU bound these steps take `/dev/nvidia-uvm` away from it and
-`rmmod` then fails. Check both of these first:
+`rmmod` then fails. Run all three checks first:
 
 ```sh
 ls -d /sys/bus/pci/drivers/nvidia_rs/*:*                # must list only the GPU you are unloading
-sudo bash tools/bind_dev_nodes.sh --list-bound          # must not fail with "refusing unrelated mount"
+sudo bash tools/bind_dev_nodes.sh --list-bound          # must succeed, with no "refusing unrelated mount"
+find /dev -maxdepth 1 -name 'nvidia*' -type l           # must print nothing
 ```
 
-`--unbind` does not check what is mounted on the `/dev/nvidia*` paths, so do not run it if the second command
-refuses. Then remove the device aliases, then the companion modules (`./install.sh` may have loaded DRM,
+`--unbind` does not check what is mounted on the `/dev/nvidia*` paths, and it follows symlinks, while
+`--list-bound` does not report them. Do not run it if the second command fails or the third prints a path.
+Otherwise remove the device aliases, then the companion modules (`./install.sh` may have loaded DRM,
 modeset, peermem or bridge modules), then unbind and unload `nvidia_rs`:
 
 ```sh
