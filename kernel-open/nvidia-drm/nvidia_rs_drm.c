@@ -6491,10 +6491,11 @@ static struct drm_device *nv_rs_drm_get_modeset_dev(u32 gpu_id)
 	return dev;
 }
 
-/* Release any drm_crtc_commit references attached by a failed
- * drm_atomic_helper_commit_duplicated_state() attempt before retaining the
- * snapshot for retry, so the next drm_atomic_helper_setup_commit() does not
- * overwrite non-NULL commit pointers without dropping their refs. */
+/* Release any drm_crtc_commit references and helper-owned internal events
+ * attached by a failed drm_atomic_helper_commit_duplicated_state() attempt
+ * before retaining the snapshot for retry, so the next
+ * drm_atomic_helper_setup_commit() does not overwrite non-NULL commit/event
+ * pointers without dropping their refs or freeing the aborted internal event. */
 static void nv_rs_drm_reset_failed_commit_state(nv_rs_drm_atomic_state_t *st)
 {
 	struct drm_crtc *crtc;
@@ -6514,7 +6515,23 @@ static void nv_rs_drm_reset_failed_commit_state(nv_rs_drm_atomic_state_t *st)
 			st->crtcs[i].commit = NULL;
 		}
 		if (new_crtc_state && new_crtc_state->commit) {
-			drm_crtc_commit_put(new_crtc_state->commit);
+			struct drm_crtc_commit *commit = new_crtc_state->commit;
+
+			/* Mirror __drm_atomic_helper_crtc_destroy_state(): release the
+			 * extra ref taken by drm_atomic_helper_setup_commit() for event
+			 * completion and free any helper-allocated internal event before
+			 * clearing new_crtc_state->commit. */
+			if (new_crtc_state->event && commit->abort_completion) {
+				drm_crtc_commit_put(commit);
+				commit->abort_completion = false;
+			}
+			if (commit->event) {
+				if (new_crtc_state->event == commit->event)
+					new_crtc_state->event = NULL;
+				kfree(commit->event);
+				commit->event = NULL;
+			}
+			drm_crtc_commit_put(commit);
 			new_crtc_state->commit = NULL;
 		}
 	}
