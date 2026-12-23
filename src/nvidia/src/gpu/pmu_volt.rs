@@ -2594,6 +2594,29 @@ mod tests {
     }
 
     #[test]
+    fn default_therm_device_entry_encodes_admitted_classes() {
+        for (class, selector, expected_selector) in [
+            (0x02, Some(0), 0),
+            (0x02, Some(5), 5),
+            (0x10, Some(0), 0),
+            (0x10, Some(3), 3),
+            (0x03, None, 0),
+            (0x11, None, 0),
+        ] {
+            let mut buf = [0xa5; THERM_DEVICE_ENTRY_BYTES];
+            let mut expected = [0; THERM_DEVICE_ENTRY_BYTES];
+            expected[0] = class;
+            expected[6] = expected_selector;
+            assert_eq!(
+                write_gv100_therm_device_default_entry(&mut buf, class, selector),
+                Some(()),
+                "class {class:#04x}, selector {selector:?}",
+            );
+            assert_eq!(buf, expected, "class {class:#04x}, selector {selector:?}");
+        }
+    }
+
+    #[test]
     fn therm_channel_bound_scaling_uses_stock_product_rounding() {
         for (temp, scaling, offset_sw, expected) in [
             (1, 0x7f, 0, 0),
