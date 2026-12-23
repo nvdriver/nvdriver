@@ -4731,13 +4731,15 @@ static void nv_rs_crtc_collect_retiring_fbs(
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 }
 
-static void nv_rs_crtc_set_active_fb(struct nv_rs_drm_crtc *nv_crtc,
-				     struct drm_framebuffer *new_fb,
-				     bool defer_release)
+static unsigned int nv_rs_crtc_set_active_fb_collect(
+	struct nv_rs_drm_crtc *nv_crtc,
+	struct drm_framebuffer *new_fb,
+	bool defer_release,
+	struct drm_framebuffer **drop_fbs,
+	unsigned int max_drops)
 {
 	struct drm_crtc *crtc = &nv_crtc->base;
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
-	struct drm_framebuffer *drop_fbs[NV_RS_CRTC_MAX_RETIRING_FBS + 2];
 	struct drm_framebuffer *old_fb;
 	unsigned int drop_n = 0, i;
 	unsigned long flags;
@@ -4748,31 +4750,30 @@ static void nv_rs_crtc_set_active_fb(struct nv_rs_drm_crtc *nv_crtc,
 	if (new_fb && READ_ONCE(nv_dev->removing)) {
 		/* Block new active_fb installs once teardown has started so a late
 		 * flush cannot recreate an active_fb -> GEM -> drm_device cycle. */
-		drop_fbs[drop_n++] = new_fb;
+		if (drop_n < max_drops)
+			drop_fbs[drop_n++] = new_fb;
 		new_fb = NULL;
 		defer_release = false;
 	}
 	old_fb = nv_crtc->active_fb;
 	if (old_fb == new_fb) {
 		nv_crtc->active_fb_gen++;
-		if (new_fb)
+		if (new_fb && drop_n < max_drops)
 			drop_fbs[drop_n++] = new_fb;
 		if (!defer_release)
 			nv_rs_crtc_drain_retiring_fbs_locked(nv_crtc, drop_fbs,
 							     &drop_n,
-							     ARRAY_SIZE(drop_fbs));
+							     max_drops);
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-		for (i = 0; i < drop_n; i++)
-			drm_framebuffer_put(drop_fbs[i]);
-		return;
+		return drop_n;
 	}
 	nv_crtc->active_fb = new_fb;
 	nv_crtc->active_fb_gen++;
 	if (!defer_release) {
-		if (old_fb)
+		if (old_fb && drop_n < max_drops)
 			drop_fbs[drop_n++] = old_fb;
 		nv_rs_crtc_drain_retiring_fbs_locked(nv_crtc, drop_fbs, &drop_n,
-						     ARRAY_SIZE(drop_fbs));
+						     max_drops);
 	} else if (old_fb) {
 		int existing = -1, free_slot = -1, oldest = 0;
 
@@ -4792,25 +4793,39 @@ static void nv_rs_crtc_set_active_fb(struct nv_rs_drm_crtc *nv_crtc,
 
 			if (target > nv_crtc->retiring_fbs[existing].vblank_seq)
 				nv_crtc->retiring_fbs[existing].vblank_seq = target;
-			drop_fbs[drop_n++] = old_fb;
+			if (drop_n < max_drops)
+				drop_fbs[drop_n++] = old_fb;
 		} else if (free_slot >= 0) {
 			if (drm_crtc_vblank_get(crtc) == 0) {
 				nv_crtc->retiring_fbs[free_slot].fb = old_fb;
 				nv_crtc->retiring_fbs[free_slot].vblank_seq =
 					drm_crtc_vblank_count(crtc) + 1ULL;
-			} else {
+			} else if (drop_n < max_drops) {
 				drop_fbs[drop_n++] = old_fb;
 			}
 		} else {
 			/* All slots busy: reuse the oldest slot's vblank ref and drop
 			 * its FB outside event_lock. */
-			drop_fbs[drop_n++] = nv_crtc->retiring_fbs[oldest].fb;
+			if (drop_n < max_drops)
+				drop_fbs[drop_n++] = nv_crtc->retiring_fbs[oldest].fb;
 			nv_crtc->retiring_fbs[oldest].fb = old_fb;
 			nv_crtc->retiring_fbs[oldest].vblank_seq =
 				drm_crtc_vblank_count(crtc) + 1ULL;
 		}
 	}
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	return drop_n;
+}
+
+static void nv_rs_crtc_set_active_fb(struct nv_rs_drm_crtc *nv_crtc,
+				     struct drm_framebuffer *new_fb,
+				     bool defer_release)
+{
+	struct drm_framebuffer *drop_fbs[NV_RS_CRTC_MAX_RETIRING_FBS + 2];
+	unsigned int drop_n, i;
+
+	drop_n = nv_rs_crtc_set_active_fb_collect(nv_crtc, new_fb, defer_release,
+						  drop_fbs, ARRAY_SIZE(drop_fbs));
 	for (i = 0; i < drop_n; i++)
 		drm_framebuffer_put(drop_fbs[i]);
 }
@@ -4906,8 +4921,8 @@ static void nv_rs_crtc_recovery_work(struct work_struct *work)
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 
 	rc = nv_kms.commit_head(kms, &commit);
-	nv_rs_drm_release_indirect_detached_fbs(nv_dev);
 	nv_rs_kms_exit(idx);
+	nv_rs_drm_release_indirect_detached_fbs(nv_dev);
 	if (!commit.enable) {
 		struct drm_framebuffer *drop_fbs[NV_RS_CRTC_MAX_RETIRING_FBS + 1];
 		unsigned int drop_n = 0, i;
@@ -5041,25 +5056,29 @@ static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
 	drm_crtc_vblank_on(crtc);
 }
 
-static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
-					  nv_rs_drm_atomic_state_t *state,
-					  struct nv_rs_kms_device *kms)
+static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
+				      nv_rs_drm_atomic_state_t *state)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+	struct nv_rs_kms_device *kms;
 	struct nv_rs_kms_head_commit commit;
+	struct drm_framebuffer *drop_fbs[NV_RS_CRTC_MAX_RETIRING_FBS + 2];
+	unsigned int drop_n = 0, i;
 	int disable_rc = 0;
+	int idx;
 	bool is_phys_evo = nv_dev->has_physical_connectors &&
 			   nv_dev->caps.disp_class != 0U &&
 			   nv_dev->caps.disp_class < 0xc370U;
 
 	(void)state;
-	/* Stop any autonomous EVO flip recovery before detaching scanout, and
-	 * complete any accepted atomic event via drm_crtc_send_vblank_event()
-	 * so OUT_FENCE_PTR and flip_done terminate cleanly. */
+	/* Stop any autonomous EVO flip recovery BEFORE entering the KMS SRCU
+	 * read section so dropping any recovery FB cannot wait on kms_detached
+	 * while holding a KMS SRCU read lock. */
 	nv_rs_crtc_cancel_recovery(nv_crtc);
 	/* Detach scanout window and wait for Core UPDATE completion before
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
+	kms = nv_rs_kms_enter(nv_dev, &idx);
 	mutex_lock(&nv_crtc->cursor_lock);
 	if (kms) {
 		int tries;
@@ -5095,7 +5114,8 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 			spin_lock_irqsave(&crtc->dev->event_lock, flags);
 			nv_crtc->disable_detach_pending = false;
 			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-			nv_rs_crtc_set_active_fb(nv_crtc, NULL, false);
+			drop_n = nv_rs_crtc_set_active_fb_collect(
+				nv_crtc, NULL, false, drop_fbs, ARRAY_SIZE(drop_fbs));
 		} else {
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, disable_rc);
@@ -5121,6 +5141,9 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 	}
 	WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 	mutex_unlock(&nv_crtc->cursor_lock);
+	nv_rs_kms_exit(idx);
+	for (i = 0; i < drop_n; i++)
+		drm_framebuffer_put(drop_fbs[i]);
 	drm_crtc_vblank_off(crtc);
 	if (crtc->state && !crtc->state->active && crtc->state->event) {
 		unsigned long flags;
@@ -5134,16 +5157,6 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 		crtc->state->event = NULL;
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
-}
-
-/* nv_rs_crtc_atomic_disable_kms() inside a section (nv_rs_kms_enter), which the GPU's removal waits for */
-static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
-				      nv_rs_drm_atomic_state_t *state)
-{
-	int idx;
-
-	nv_rs_crtc_atomic_disable_kms(crtc, state, nv_rs_kms_enter(to_nv_drm_dev(crtc->dev), &idx));
-	nv_rs_kms_exit(idx);
 }
 
 /* Extract highest CEA-861 SAD sample-rate code (1..7: 32..192 kHz) matching
@@ -5232,25 +5245,29 @@ static void nv_rs_fill_commit_audio_eld(struct nv_rs_drm_connector *nv_conn,
 	commit->audio_max_freq = nv_rs_eld_max_freq_code(commit->audio_eld, copy_len);
 }
 
-static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
-					nv_rs_drm_atomic_state_t *state,
-					struct nv_rs_kms_device *kms)
+static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
+				    nv_rs_drm_atomic_state_t *state)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	struct nv_rs_kms_device *kms;
 	struct nv_rs_kms_head_commit commit;
+	struct drm_framebuffer *drop_fbs[NV_RS_CRTC_MAX_RETIRING_FBS + 2];
+	unsigned int drop_n = 0, i;
 	unsigned long flags;
 	int commit_rc = 0;
+	int idx;
+	bool did_commit = false;
 	bool is_phys_evo = nv_dev->has_physical_connectors &&
 			   nv_dev->caps.disp_class != 0U &&
 			   nv_dev->caps.disp_class < 0xc370U;
 
 	if (is_phys_evo) {
-		/* Stop any in-flight recovery retry before issuing the newer commit so
-		 * the worker can never program a stale framebuffer after this flush, and
-		 * cancel any superseded unconfirmed predecessor event with -ECANCELED so
-		 * this flush's success branch cannot signal the predecessor as succeeded. */
+		/* Stop any in-flight recovery retry BEFORE entering the KMS SRCU read
+		 * section so dropping stale_fb cannot wait on kms_detached while holding
+		 * a KMS SRCU read lock, and cancel any superseded unconfirmed predecessor
+		 * event with -ECANCELED so this flush's success branch cannot signal it. */
 		struct drm_framebuffer *stale_fb = NULL;
 		struct drm_pending_vblank_event *stale_event = NULL;
 
@@ -5270,6 +5287,7 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 			drm_framebuffer_put(stale_fb);
 	}
 
+	kms = nv_rs_kms_enter(nv_dev, &idx);
 	if (kms && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
 		struct drm_plane_state *cs = crtc->cursor ? crtc->cursor->state : NULL;
@@ -5278,6 +5296,7 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 
 		u64 prev_fb_gen = 0ULL;
 
+		did_commit = true;
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		nv_crtc->disable_detach_pending = false;
 		prev_fb_gen = nv_crtc->active_fb ? nv_crtc->active_fb_gen : 0ULL;
@@ -5379,7 +5398,9 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 					     crtc_state ? crtc_state->async_flip : 0, commit_rc);
 			if (commit_rc == 0) {
 				if (is_phys_evo)
-					nv_rs_crtc_set_active_fb(nv_crtc, primary_visible ? ps->fb : NULL, true);
+					drop_n = nv_rs_crtc_set_active_fb_collect(
+						nv_crtc, primary_visible ? ps->fb : NULL, true,
+						drop_fbs, ARRAY_SIZE(drop_fbs));
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
 					   (commit.cursor_mem && cs && cs->fb) ?
 					   cs->fb->base.id : 0);
@@ -5392,9 +5413,16 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 			}
 		}
 		mutex_unlock(&nv_crtc->cursor_lock);
-		if (is_phys_evo)
-			nv_rs_drm_release_indirect_detached_fbs(nv_dev);
 	}
+	nv_rs_kms_exit(idx);
+
+	/* Drop displaced and indirectly-detached framebuffers AFTER exiting the KMS
+	 * SRCU read section so releasing the last GEM reference can never wait on
+	 * kms_detached while blocking synchronize_srcu() in nv_rs_drm_detach_kms(). */
+	for (i = 0; i < drop_n; i++)
+		drm_framebuffer_put(drop_fbs[i]);
+	if (did_commit && is_phys_evo)
+		nv_rs_drm_release_indirect_detached_fbs(nv_dev);
 
 	if (is_phys_evo && commit_rc != 0 && !READ_ONCE(nv_dev->removing) &&
 	    !READ_ONCE(nv_dev->suspended)) {
@@ -5468,16 +5496,6 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		if (drop_fb)
 			drm_framebuffer_put(drop_fb);
 	}
-}
-
-/* nv_rs_crtc_atomic_flush_kms() inside a section (nv_rs_kms_enter), which the GPU's removal waits for */
-static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
-				    nv_rs_drm_atomic_state_t *state)
-{
-	int idx;
-
-	nv_rs_crtc_atomic_flush_kms(crtc, state, nv_rs_kms_enter(to_nv_drm_dev(crtc->dev), &idx));
-	nv_rs_kms_exit(idx);
 }
 
 static const struct drm_crtc_helper_funcs nv_rs_crtc_helper_funcs = {
