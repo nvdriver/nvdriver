@@ -1107,3 +1107,9 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   still 0x80070000 at SET_OBJECT. Big-half preference ruled out.
 - Probe47: variant11 puts the test Space at VA base 0xf0000000 (PDE960,
   libcuda-like layout) to test VA-layout dependence.
+
+### Probe47 (cb82e017, modules 1525) — VA layout confirmed as differentiator
+- Variant11 (test Space va_base=0xf0000000, PDE60): compute traps at
+  SET_OBJECT with the exact libcuda signature (0x80070000/data0), step2.
+  Low-VA test Space (PDE1) passes the same PB. Bisect PDE threshold next
+  (variants 12/13/14 = PDE2/16/32).
