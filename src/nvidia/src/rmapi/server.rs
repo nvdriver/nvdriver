@@ -404,6 +404,7 @@ pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
         0x2080_019f => Some(400),
         0x2080_3002 => Some(13_864),
         0x2080_852e => Some(596),
+        0x2080_8530 => Some(980),
         0x2080_a618 => Some(8_632),
         0x2080_a61a => Some(6_356),
         0x2080_90b0 => Some(1_056),

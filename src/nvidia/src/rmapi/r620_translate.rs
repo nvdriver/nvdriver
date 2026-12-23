@@ -44,6 +44,7 @@ pub const CMD_NVLINK_GET_STATUS: u32 = 0x2080_3002;
 pub const CMD_NVLINK_GET_PLATFORM_INFO: u32 = 0x2080_3083;
 pub const CMD_FAN_COOLER_GET_INFO: u32 = 0x2080_852e;
 pub const CMD_FAN_COOLER_GET_STATUS: u32 = 0x2080_852f;
+pub const CMD_FAN_COOLER_GET_CONTROL: u32 = 0x2080_8530;
 pub const CMD_PMGR_PWR_POLICY_GET_INFO: u32 = 0x2080_a618;
 pub const CMD_BINARY_API_108: u32 = 0x2081_0108;
 
@@ -140,6 +141,11 @@ pub const SIZE_580_FAN_COOLER_STATUS: usize = 776;
 pub const SIZE_620_FAN_COOLER_STATUS: usize = 844;
 const FAN_COOLER_STATUS_ENTRY_580: usize = 48;
 const FAN_COOLER_STATUS_ENTRY_620: usize = 52;
+/// `0x2080_8530`, fan control settings: 595.112.07 adds a word at `+0x08` and one after the type of each record.
+pub const SIZE_580_FAN_COOLER_CONTROL: usize = 912;
+pub const SIZE_595_FAN_COOLER_CONTROL: usize = 980;
+const FAN_COOLER_CONTROL_ENTRY_580: usize = 56;
+const FAN_COOLER_CONTROL_ENTRY_595: usize = 60;
 
 pub const SIZE_580_PMGR_PWR_POLICY_INFO: usize = 8_620;
 pub const SIZE_620_PMGR_PWR_POLICY_INFO: usize = 20_512;
@@ -464,6 +470,9 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
             Some(SIZE_580_FAN_COOLER_INFO)
         }
         (CMD_FAN_COOLER_GET_STATUS, SIZE_620_FAN_COOLER_STATUS) => Some(SIZE_580_FAN_COOLER_STATUS),
+        (CMD_FAN_COOLER_GET_CONTROL, SIZE_595_FAN_COOLER_CONTROL) => {
+            Some(SIZE_580_FAN_COOLER_CONTROL)
+        }
         (CMD_PMGR_PWR_MONITOR_GET_INFO, SIZE_620_PMGR_PWR_MONITOR_INFO) => {
             Some(SIZE_580_PMGR_PWR_MONITOR_INFO)
         }
@@ -668,6 +677,14 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
                 && v580_out.len() == SIZE_580_FAN_COOLER_INFO =>
         {
             // Output-only control.
+            Ok(())
+        }
+        CMD_FAN_COOLER_GET_CONTROL
+            if r620_in.len() == SIZE_595_FAN_COOLER_CONTROL
+                && v580_out.len() == SIZE_580_FAN_COOLER_CONTROL =>
+        {
+            // The mask of the wanted coolers.
+            wr32(v580_out, 0x08, rd32(r620_in, 0x0c));
             Ok(())
         }
         CMD_PMGR_PWR_POLICY_GET_CONTROL
@@ -1125,6 +1142,32 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                     }
                     wr32(r620_out, d, FAN_COOLER_TYPE_595);
                     copy(&mut r620_out[d + 8..d + 36], &v580_in[s + 4..s + 32]);
+                }
+                i += 1;
+            }
+            Ok(())
+        }
+        CMD_FAN_COOLER_GET_CONTROL
+            if v580_in.len() == SIZE_580_FAN_COOLER_CONTROL
+                && r620_out.len() == SIZE_595_FAN_COOLER_CONTROL =>
+        {
+            zero(r620_out);
+            let mask = rd32(v580_in, 0x08);
+            wr32(r620_out, 0, 1);
+            copy(&mut r620_out[0x04..0x08], &v580_in[0x04..0x08]);
+            wr32(r620_out, 0x0c, mask);
+            let mut i = 0usize;
+            while i < FAN_COOLER_COUNT {
+                if mask & (1 << i) != 0 {
+                    let s = 0x10 + i * FAN_COOLER_CONTROL_ENTRY_580;
+                    let d = 0x14 + i * FAN_COOLER_CONTROL_ENTRY_595;
+                    // The 595 numbers of the other types are not known.
+                    if rd32(v580_in, s) != FAN_COOLER_TYPE_580 {
+                        zero(r620_out);
+                        return Err(status::NOT_SUPPORTED.0);
+                    }
+                    wr32(r620_out, d, FAN_COOLER_TYPE_595);
+                    copy(&mut r620_out[d + 8..d + 60], &v580_in[s + 4..s + 56]);
                 }
                 i += 1;
             }
@@ -1616,6 +1659,69 @@ mod tests {
         wr32(&mut v580, 0x10, 1);
         assert_eq!(
             decode_single_reply(fan, &v580, &mut out),
+            Err(status::NOT_SUPPORTED.0)
+        );
+    }
+
+    /// Stock 580.178.04 and 595.112.07 replies on a Quadro RTX 6000, which has one fan.
+    #[test]
+    fn r595_fan_control_reply_matches_the_stock_capture() {
+        let cmd = CMD_FAN_COOLER_GET_CONTROL;
+        assert_eq!(target_580_size(cmd, 980), Some(912));
+        assert_eq!(target_580_size(cmd, 912), None);
+
+        let mut req = vec![0u8; SIZE_595_FAN_COOLER_CONTROL];
+        wr32(&mut req, 0x0c, 1);
+        let mut v580 = vec![0u8; SIZE_580_FAN_COOLER_CONTROL];
+        encode_single_req(cmd, &req, &mut v580).unwrap();
+        assert_eq!(v580, reply(SIZE_580_FAN_COOLER_CONTROL, &[(0x08, 1)]));
+
+        let v580 = reply(
+            SIZE_580_FAN_COOLER_CONTROL,
+            &[
+                (0x00, 0xff),
+                (0x04, 1),
+                (0x08, 1),
+                (0x10, 2),
+                (0x14, 1_200),
+                (0x18, 3_600),
+                (0x24, 0x4ccd),
+                (0x28, 0x1_0000),
+                (0x34, 0x1_0000),
+                (0x38, 0xb85),
+            ],
+        );
+        let stock = reply(
+            SIZE_595_FAN_COOLER_CONTROL,
+            &[
+                (0x00, 1),
+                (0x04, 1),
+                (0x0c, 1),
+                (0x14, 3),
+                (0x1c, 1_200),
+                (0x20, 3_600),
+                (0x2c, 0x4ccd),
+                (0x30, 0x1_0000),
+                (0x3c, 0x1_0000),
+                (0x40, 0xb85),
+            ],
+        );
+        let mut out = vec![0xffu8; SIZE_595_FAN_COOLER_CONTROL];
+        decode_single_reply(cmd, &v580, &mut out).unwrap();
+        assert_eq!(out, stock);
+
+        // The last record ends with the buffer in both layouts.
+        let mut last = reply(
+            SIZE_580_FAN_COOLER_CONTROL,
+            &[(0x08, 1 << 15), (0x10 + 15 * 56, 2), (908, 7)],
+        );
+        decode_single_reply(cmd, &last, &mut out).unwrap();
+        assert_eq!(rd32(&out, 0x14 + 15 * 60), 3);
+        assert_eq!(rd32(&out, 976), 7);
+        // Another cooler type: refused, its 595 number is not known.
+        wr32(&mut last, 0x10 + 15 * 56, 1);
+        assert_eq!(
+            decode_single_reply(cmd, &last, &mut out),
             Err(status::NOT_SUPPORTED.0)
         );
     }
