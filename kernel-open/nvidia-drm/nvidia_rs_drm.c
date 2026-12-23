@@ -6491,6 +6491,51 @@ static struct drm_device *nv_rs_drm_get_modeset_dev(u32 gpu_id)
 	return dev;
 }
 
+/* Release any drm_crtc_commit references attached by a failed
+ * drm_atomic_helper_commit_duplicated_state() attempt before retaining the
+ * snapshot for retry, so the next drm_atomic_helper_setup_commit() does not
+ * overwrite non-NULL commit pointers without dropping their refs. */
+static void nv_rs_drm_reset_failed_commit_state(nv_rs_drm_atomic_state_t *st)
+{
+	struct drm_crtc *crtc;
+	struct drm_crtc_state *new_crtc_state;
+	struct drm_plane *plane;
+	struct drm_plane_state *new_plane_state;
+	struct drm_connector *conn;
+	struct drm_connector_state *new_conn_state;
+	int i;
+
+	if (!st)
+		return;
+
+	for_each_new_crtc_in_state(st, crtc, new_crtc_state, i) {
+		if (st->crtcs[i].commit) {
+			drm_crtc_commit_put(st->crtcs[i].commit);
+			st->crtcs[i].commit = NULL;
+		}
+		if (new_crtc_state && new_crtc_state->commit) {
+			drm_crtc_commit_put(new_crtc_state->commit);
+			new_crtc_state->commit = NULL;
+		}
+	}
+	for_each_new_plane_in_state(st, plane, new_plane_state, i) {
+		if (new_plane_state && new_plane_state->commit) {
+			drm_crtc_commit_put(new_plane_state->commit);
+			new_plane_state->commit = NULL;
+		}
+	}
+	for_each_new_connector_in_state(st, conn, new_conn_state, i) {
+		if (new_conn_state && new_conn_state->commit) {
+			drm_crtc_commit_put(new_conn_state->commit);
+			new_conn_state->commit = NULL;
+		}
+	}
+	if (st->fake_commit) {
+		drm_crtc_commit_put(st->fake_commit);
+		st->fake_commit = NULL;
+	}
+}
+
 static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
 {
 	struct drm_device *dev = nv_dev->dev;
@@ -6590,6 +6635,8 @@ static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
 		WRITE_ONCE(nv_dev->evo_resume_committing, true);
 		ret = drm_atomic_helper_commit_duplicated_state(st, &ctx);
 		WRITE_ONCE(nv_dev->evo_resume_committing, false);
+		if (ret != 0)
+			nv_rs_drm_reset_failed_commit_state(st);
 		if (ret == -EDEADLK) {
 			mutex_lock(&nv_dev->suspend_lock);
 			if (!READ_ONCE(nv_dev->removing) &&
