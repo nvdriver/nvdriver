@@ -345,6 +345,10 @@ pub enum BitClockPtrs {
         vbe_mode_pclk_ptr: u32,
         clocks_table_ptr: u32,
         clock_programming_ptr: u32,
+        nafll_table_ptr: u32,
+        adc_table_ptr: u32,
+        /// Zero when the token ends before the optional pointer.
+        freq_controller_table_ptr: u32,
     },
 }
 
@@ -562,32 +566,26 @@ pub fn parse_bit_perf_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitPerfPt
 /// another data version, a version 1 token of fewer than 14 bytes (this function's own bound:
 /// stock's rule for it is not derived) and a version 2 token of fewer than 24 bytes.
 pub fn parse_bit_clock_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitClockPtrs, NvStatus> {
-    let [d0, d4, d8, d12] = bit_four_ptrs(data, tok, BitTokenId::Clock)?;
+    let rec = bit_token_data(data, tok, BitTokenId::Clock)?;
+    let word = |off| crate::le::get::u32(rec, off).unwrap_or(0);
     match (tok.data_version, tok.data_size) {
         (1, 14..) => Ok(BitClockPtrs::V1 {
-            pll_register_table_ptr: d0,
-            clock_script_ptr: d4,
-            pll_info_ptr: d8 as u16,
-            fifo_table_ptr: (tok.data_size >= 16).then_some((d12 >> 16) as u16),
+            pll_register_table_ptr: word(0),
+            clock_script_ptr: word(4),
+            pll_info_ptr: word(8) as u16,
+            fifo_table_ptr: (tok.data_size >= 16).then_some((word(12) >> 16) as u16),
         }),
         (2, 24..) => Ok(BitClockPtrs::V2 {
-            pll_info_ptr: d0,
-            vbe_mode_pclk_ptr: d4,
-            clocks_table_ptr: d8,
-            clock_programming_ptr: d12,
+            pll_info_ptr: word(0),
+            vbe_mode_pclk_ptr: word(4),
+            clocks_table_ptr: word(8),
+            clock_programming_ptr: word(12),
+            nafll_table_ptr: word(16),
+            adc_table_ptr: word(20),
+            freq_controller_table_ptr: word(24),
         }),
         _ => Err(NvStatus(0x56)),
     }
-}
-
-fn bit_four_ptrs(data: &[u8], tok: &BitTokenEntry, id: BitTokenId) -> Result<[u32; 4], NvStatus> {
-    let rec = bit_token_data(data, tok, id)?;
-    let rd_u32 = |pos: usize| -> u32 {
-        rec.get(pos..pos + 4)
-            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-            .unwrap_or(0)
-    };
-    Ok([rd_u32(0), rd_u32(4), rd_u32(8), rd_u32(12)])
 }
 
 /// The data bytes of `tok`, when the token has the expected id and lies inside `data`.
@@ -1265,16 +1263,17 @@ mod tests {
             .unwrap();
         assert_eq!((tok.data_version, tok.data_size), (2, 28));
         let c = parse_bit_clock_ptrs(TU106, &tok).unwrap();
-        assert_eq!(
+        assert_eq!(c.pll_info_ptr(), 0x4fa9);
+        assert!(matches!(
             c,
             BitClockPtrs::V2 {
                 pll_info_ptr: 0x4fa9,
                 vbe_mode_pclk_ptr: 0,
                 clocks_table_ptr: 0x7490,
                 clock_programming_ptr: 0xf12c,
+                ..
             }
-        );
-        assert_eq!(c.pll_info_ptr(), 0x4fa9);
+        ));
     }
 
     /// Invented values: the size limits of each version, and refusal of the rest.
@@ -1309,6 +1308,9 @@ mod tests {
                     vbe_mode_pclk_ptr: 0x1716_1514,
                     clocks_table_ptr: 0x1b1a_1918,
                     clock_programming_ptr: 0x1f1e_1d1c,
+                    nafll_table_ptr: 0x2322_2120,
+                    adc_table_ptr: 0x2726_2524,
+                    freq_controller_table_ptr: if size >= 28 { 0x2b2a_2928 } else { 0 },
                 })
             );
         }

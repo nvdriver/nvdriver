@@ -155,7 +155,7 @@ pub fn parse_clk_prog_master_ratio(
     })
 }
 
-fn pmu_rom_offset(len: usize, pointer: u32, base: u32, expansion: u32) -> Option<usize> {
+pub(super) fn pmu_rom_offset(len: usize, pointer: u32, base: u32, expansion: u32) -> Option<usize> {
     let p = if pointer <= base {
         pointer
     } else {
@@ -365,7 +365,7 @@ fn vfe(vb: &Vbios<'_>) -> Option<Vfe> {
 }
 /// Number of leading non-zero type bytes among `n` entries; None if a non-zero entry
 /// follows a zero one (a sparse table) or a read is out of bounds.
-fn contiguous_count(n: usize, ty: impl Fn(usize) -> Option<u8>) -> Option<usize> {
+pub(super) fn contiguous_count(n: usize, ty: impl Fn(usize) -> Option<u8>) -> Option<usize> {
     let mut count = 0;
     let mut gap = false;
     let mut k = 0;

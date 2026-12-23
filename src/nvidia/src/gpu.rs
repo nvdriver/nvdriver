@@ -241,6 +241,9 @@ pub mod vrr_gsync;
 pub mod wpr_blob;
 pub mod wpr_shadow;
 
+/// Offline GV100 UNIT_CLK table parsing and SET encoding.
+pub mod pmu_clk_groups;
+
 /// Exact original _nv006055 runtime-to-HAL selector. Callers must select the
 /// actual virtualization/firmware policy; PF monolithic is not a global default.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
