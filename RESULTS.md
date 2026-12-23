@@ -992,3 +992,15 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   0xf4/0xac/0xfc/0x218 = 0. Probe32 write was a no-op; stall unchanged.
 - New differentiator: privilege (test e4=0 vs libcuda e4=0x20). Probe33:
   variant9 = variant1 PB + privileged RAMFC in test channel.
+
+### Probe33 (e22df18f, module 2026-12-23-1352) — privileged test channel passes
+- Variant9 (test compute, RAMFC e4=0x20 privileged, variant1 PB): PASSES.
+  Privilege alone does not reproduce the libcuda trap; priv-access maps not
+  required for FE dispatch (test channel has none). Test channel also applies
+  a real patch list (REPORT_PATCH=544), so patch application is not the
+  differentiator either. Bundle CB span (128KiB) covers content (<=0x1e100).
+- Remaining test-vs-libcuda diffs: address-space layout (test low VAs vs
+  tree high VAs), instance builder path, schedule path. New suspect:
+  instance VA-limit hi word (inst+0x20c) never dumped; lo=0xffffffff seen.
+  Probe34 dumps limit/WFI/method-buffer words at promote and widens the
+  limit hi if short.
