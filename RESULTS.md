@@ -1214,3 +1214,8 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   passing test and trapped libcuda channels: inconclusive, not innocent.
 - Probe57: dump live CWD_FS (0x405b00) in both channels (never swept;
   image shadow reads 0xaf vs floorsweep 0xd04).
+
+### Probe57 (91dbebc7, module 2026-12-23-1655) — CWD_FS innocent
+- Libcuda live CWD_FS = 0xd04 (correct floorsweep value, not shadow
+  0xaf). Test sweep reads 0 post-teardown (timing). Probe58: defer PB
+  write until after GPCCS load in test channel (stamp-ordering test).
