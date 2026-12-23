@@ -1224,3 +1224,11 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - Variant22 (PB written after submit+load): compute PASSES. GPCCS
   stamp-ordering theory dead. Remaining: sysmem backing (probe59
   variant23), inter-channel preempt.
+
+### Probe59 (a977724c, module 2026-12-23-1722) — sysmem backing innocent
+- Variant23 (work buffer in host sysmem, IOVA PTEs like libcuda): compute
+  PASSES; mid-run GPCCS stamps are test-pattern (magic/ctx-size), so the
+  libcuda stamp divergence is not sysmem-keyed either. All 8 promotes
+  precede first PUT (same slot) — no inter-channel load in between.
+- Probe60: full mid-run instance dump (test, pre-doorbell) vs libcuda
+  poll dump — fair-timing full-word diff.
