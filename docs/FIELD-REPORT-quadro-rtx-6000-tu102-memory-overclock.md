@@ -1,4 +1,4 @@
-# Field report: memory overclock on a Quadro RTX 6000 (TU102) without flashing
+# Field report: memory and core overclock on a Quadro RTX 6000 (TU102) without flashing
 
 Status: **observed on physical silicon, 2026-12-23**, one card in a VFIO guest. The clocks were raised under NVIDIA's open
 **620.73.04** kernel modules with a small patch, **not** under `nvidia_rs.ko`: nvdriver boots TU102 with 580 GSP-RM, which
@@ -6,6 +6,7 @@ cannot take a VBIOS from the host.
 
 - CUDA memory clock **6500 → 7900 MHz**, read bandwidth **598 → 727 GB/s** (+21 %), no data errors in about 65 s of checked load.
 - 8100 MHz passed a 5 s check. At 8200 MHz GSP-RM stopped answering; a PCI function reset brought the card back.
+- The core range opens the same way: +200 MHz gave no wrong results, alone or with the memory at 7900 MHz; +275 MHz did.
 - Nothing is written to the card. Loading a driver without the override brings the stock limits back.
 
 Evidence tags: `[O]` observed on this card, `[A]` read from source or images, not tested on its own.
@@ -85,7 +86,7 @@ The offset applies to every P-state: CUDA runs in P2 (6500 MHz stock), so P0 (70
 
 ## Results `[O]`
 
-Power limit 220 W. The test fills 24.4 GB with values that depend on address and pass, and compares every word on the GPU;
+Memory only, core offset 0, power limit 220 W. The test fills 24.4 GB with values that depend on address and pass, and compares every word on the GPU;
 bandwidth is from the comparing reads. It found an error planted on purpose in each session.
 
 | NVML offset | `clocks.mem` in CUDA | Read | Load | Errors | GPU |
@@ -107,6 +108,34 @@ bandwidth is from the comparing reads. It found an error planted on purpose in e
 After the failure the card did not start again until its function was reset. With all NVIDIA modules unloaded:
 `echo 1 > /sys/bus/pci/devices/0000:01:00.0/reset`.
 
+## Core clock `[O]`
+
+The GPC row of the same table is 0..0 too. For both: `--gpc -1000 1000 --mem -1000 3000`, then
+`nvmlDeviceSetGpcClkVfOffset`. It counts in core MHz and shifts the voltage/frequency curve, so the voltage limits stay.
+
+The test repeats chaotic FP32 and FP64 maps with integer work, 589,824 threads, and compares every result with a reference
+from the same session at offset 0. "Light" runs 512 threads, where the clock is highest. It found a planted error in each session.
+
+| Core offset | Power limit | Heavy load | Light load | Wrong results | Speed, heavy |
+|---|---|---|---|---|---|
+| 0 | 220 W | 1950 MHz | 1965 MHz | 0 | 5.04 runs/s |
+| 100 | 220 W | 2010 MHz | 2040 MHz | 0 | 5.17 |
+| 200 | 220 W | 2055 MHz | 2130 MHz | 0 | 5.34 |
+| 200 | 260 W | 2115 MHz | 2115 MHz | 0 | 5.47 |
+| 250 | 260 W | 2145 MHz | 2160 MHz | 0 | 5.53 |
+| 275 | 260 W | 2190 MHz | - | **26 in the first run** | - |
+
+Each load ran 3 s, so +250 is where it still ran, not a recommendation. The clocks are single readings.
+
+Both together, core +200 and memory 2800, in one session that started with stock clocks:
+
+| Load | Result |
+|---|---|
+| Calculation, 220 W | 5.19 runs/s, stock 4.85 (+7 %), 0 wrong |
+| Memory, 220 W | 728.5 GB/s, stock 598.2 (+22 %), 0 errors |
+| Both at once for about 20 s, 260 W | 0 wrong, 0 errors, 77 °C |
+| Light load for 5 s, 260 W, and five program starts | 0 wrong, all started |
+
 ## Also seen
 
 The VBIOS also has a factory memory offset (entry A1 of the factory clock record). Set to +100 MHz together with the wider
@@ -115,9 +144,9 @@ same edit changed nothing.
 
 ## Not tested
 
-- Hours of load, real applications, ECC on (it is off here), a second card, other boards.
+- Hours of load, real applications, tensor cores, RT cores and graphics under a core offset, ECC on (it is off here), a second card, other boards.
 - A 5 s run says little about stability: 8000 and 8100 MHz are where it still ran, not a recommendation.
 - `nvidia_rs.ko` with the override. Its 615 and 620 profiles know the field (`args.vbiosOverrideArgs`), but nothing fills it.
 
-Memory above its rated clock can corrupt data without a message. Raise the offset in small steps, check the data, and stay
+A core or memory clock that is too high can corrupt data without a message. Raise the offset in small steps, check the data, and stay
 clearly below the first failure.
