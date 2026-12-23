@@ -6773,7 +6773,12 @@ fn vulkan_rm_escapes_controls_and_usermode_bar0_parity() {
         fn bind(&mut self, _: u32, _: u32, _: u32) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
-        fn enable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+        fn enable(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+        ) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
         fn disable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
@@ -16284,7 +16289,12 @@ mod pr10_tests {
         fn bind(&mut self, _: u32, _: u32, _: u32) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
-        fn enable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+        fn enable(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+        ) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
         fn disable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
@@ -17860,7 +17870,12 @@ mod pr10_tests {
         fn bind(&mut self, _: u32, _: u32, _: u32) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
-        fn enable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {
+        fn enable(
+            &mut self,
+            _: u32,
+            _: u32,
+            _: crate::rmapi::channel::Instance,
+        ) -> nv_rs_abi::NvStatus {
             status::NOT_SUPPORTED
         }
         fn disable(&mut self, _: u32, _: u32) -> nv_rs_abi::NvStatus {

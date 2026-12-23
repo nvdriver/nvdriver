@@ -3130,6 +3130,40 @@ pub(crate) unsafe fn global_ctx_buffers_phys(gpu_id: u32) -> [(u64, u64, u64); 3
     }
 }
 
+/// Allocates a lifetime-pinned native-UVM channel retain token for `(client, handle)`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn uvm_pin_native_channel(
+    client: u32,
+    handle: u32,
+) -> Result<u64, nv_rs_abi::NvStatus> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        (&mut *ptr).classes.channels.uvm_pin_native(client, handle)
+    }
+}
+
+/// Resolves `(client, handle, gpu_id)` strictly for the live (`!retire_pending`) channel
+/// authorized by native-UVM retain `retained`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn channel_handles_by_uvm_pin(
+    retained: u64,
+) -> Result<(u32, u32, u32), nv_rs_abi::NvStatus> {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return Err(nv_rs_core::rmapi::status::INVALID_STATE);
+        }
+        (&*ptr)
+            .classes
+            .channels
+            .live_channel_handles_by_uvm_pin(retained)
+            .ok_or(nv_rs_core::rmapi::status::INVALID_CHANNEL)
+    }
+}
+
 /// Resolves the GPU id of a channel object without mutating its context-bound state.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn channel_gpu_id(client: u32, handle: u32) -> Result<u32, nv_rs_abi::NvStatus> {
@@ -3251,6 +3285,99 @@ pub(crate) unsafe fn stop_channel_context(
     }
 }
 
+/// Stops a retained pre-GSP / GV100 channel bound to its lifetime-pinned `UvmPin`
+/// (`retained`) rather than a wrapping `cid`, so `cid` or handle reuse can never redirect
+/// the stop to another channel. Reports `ChannelStop::Unconfirmed` while a `retire_pending`
+/// runlist entry or deferred `BoundGrInstance` WFI eviction for the pinned instance remains
+/// unconfirmed.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn stop_channel_context_by_uvm_pin(
+    retained: u64,
+    immediate: bool,
+) -> nv_rs_core::uvm::channel_stop::ChannelStop {
+    use nv_rs_core::uvm::channel_stop::ChannelStop;
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return ChannelStop::Stopped;
+        }
+        let (pin, live_handles) = {
+            let node = &*ptr;
+            let Some(pin) = node.classes.channels.uvm_pin_info(retained) else {
+                return ChannelStop::Stopped;
+            };
+            let live_handles = node
+                .classes
+                .channels
+                .live_channel_handles_by_uvm_pin(retained)
+                .map(|(client, handle, _)| (client, handle));
+            (pin, live_handles)
+        };
+        if let Some((client, handle)) = live_handles {
+            if stop_channel_context(client, handle, immediate) != ChannelStop::Stopped {
+                return ChannelStop::Unconfirmed;
+            }
+            let node = &*ptr;
+            if (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).has_pending_gr_evict_for_instance(
+                pin.gpu,
+                pin.address,
+                &node.classes.channels,
+            ) {
+                return ChannelStop::Unconfirmed;
+            }
+            return ChannelStop::Stopped;
+        }
+        let node = &mut *ptr;
+        if let Some((gpu, runlist, _, _, _)) =
+            node.classes.channels.retiring_channel_by_uvm_pin_full(retained)
+        {
+            node.classes.channels.reap_retired_channels(
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                gpu,
+                runlist,
+            );
+            if let Some((gpu, _, group_id, chid, instance)) =
+                node.classes.channels.retiring_channel_by_uvm_pin_full(retained)
+            {
+                if let Some(eng) = (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).by_gpu_mut(gpu) {
+                    if eng.active {
+                        use nv_rs_core::rmapi::channel::Engine;
+                        let _ = eng.evict_ctx(gpu, group_id, chid, instance);
+                    }
+                }
+                return ChannelStop::Unconfirmed;
+            }
+        }
+        if (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).has_pending_gr_evict_for_instance(
+            pin.gpu,
+            pin.address,
+            &node.classes.channels,
+        ) {
+            return ChannelStop::Unconfirmed;
+        }
+        ChannelStop::Stopped
+    }
+}
+
+/// Attempts to reap a `retire_pending` channel pinned under UVM bridge retain `retained`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn reap_retiring_pinned_channel(retained: u64) {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return;
+        }
+        let node = &mut *ptr;
+        if let Some((gpu, runlist)) = node.classes.channels.retiring_channel_by_uvm_pin(retained) {
+            node.classes.channels.reap_retired_channels(
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                gpu,
+                runlist,
+            );
+        }
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_void) -> bool {
@@ -3275,12 +3402,28 @@ pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
         fn nv_rs_rmapi_retire_pci_dma(pci: *mut core::ffi::c_void);
         fn nv_rs_pci_put(pci: *mut core::ffi::c_void);
     }
-    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-    engines.retire_removed_pci(gpu_id, |pci| {
+    let mut drained = true;
+    let mut start = 0;
+    loop {
+        // End the `LIVE_ENGINES` borrow before running teardown callbacks (`nv_rs_rmapi_retire_pci_dma`
+        // -> `SysmemPageTree::destroy` -> `uvm_unpin_memory` / `uvm_unpin_channel`), which borrow
+        // `LIVE_ENGINES` themselves.
+        // SAFETY: caller serializes `LIVE_ENGINES` under the RM API lock; shared borrow ends here.
+        let Some((slot, pci)) =
+            (unsafe { &*ptr::addr_of!(LIVE_ENGINES) }).next_removed_pci_slot(gpu_id, start)
+        else {
+            break;
+        };
+        start = slot + 1;
+        // SAFETY: `pci` is the retained removed PCI handle recorded on `slot`.
         if unsafe { nv_rs_pci_drain_removed_dma(pci) } != 0 {
-            return false;
+            drained = false;
+            continue;
         }
+        // SAFETY: `LIVE_ENGINES` is unborrowed here, so page-tree teardown may safely unpin
+        // deferred memory objects and kept native-UVM channels without aliasing `LIVE_ENGINES`.
         unsafe { nv_rs_rmapi_retire_pci_dma(pci) };
+        // SAFETY: caller serializes `RMAPI_NODE_PTR` under the RM API lock.
         if let Some(node) = unsafe { RMAPI_NODE_PTR.as_mut() } {
             node.recover_mem_mapper_map_pins(
                 &mut KernelOs,
@@ -3291,9 +3434,15 @@ pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
         }
         #[cfg(not(feature = "host"))]
         crate::uvm_interface_ffi::queue_backing_reclaim();
+        // SAFETY: releases the PCI reference retained by `defer_pci_removal_engine`.
         unsafe { nv_rs_pci_put(pci) };
-        true
-    })
+        // SAFETY: all teardown callbacks finished; exclusive borrow of `LIVE_ENGINES` does not alias.
+        unsafe {
+            (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
+                .finish_retire_removed_pci_slot(slot, gpu_id, pci);
+        }
+    }
+    drained
 }
 
 #[cfg(not(nv_rs_edu_guest))]
