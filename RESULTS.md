@@ -1291,3 +1291,8 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - Next backwards diff: va_space register_channel resources[]/created[]
   for ctx resource (probe8: main_va PTEs empty at promote despite
   map_and_bind_channel mapping resources before bind).
+
+### Probe66 — GM200 netlist descriptor for GM204 (on1493 alignment)
+- on1493 uses NETLIST_DESCRIPTOR (0x11482b8, GM200 record) unconditionally,
+  incl. GM204 (its Dec 15 GM204 cuCtxCreate worked). Ours selected the
+  GM204 record 0x1147fd0. A/B: Gm204 => NETLIST_DESCRIPTOR.

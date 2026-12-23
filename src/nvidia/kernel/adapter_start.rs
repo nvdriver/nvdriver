@@ -4092,7 +4092,9 @@ fn netlist_descriptor_for(chip: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> Op
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
     match chip {
         ChipId::Gm200 => Some(NETLIST_DESCRIPTOR),
-        ChipId::Gm204 => Some(NETLIST_DESCRIPTOR_GM204),
+        // Probe66: on1493 (working GM204 Dec 15) uses the GM200 record for
+        // GM204 too; A/B whether our GM204 record lists poison creation.
+        ChipId::Gm204 => Some(NETLIST_DESCRIPTOR),
         _ => None,
     }
 }
