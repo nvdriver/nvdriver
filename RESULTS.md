@@ -1162,3 +1162,8 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   (nothing saved) and status extraction was misaligned. Probe52
   (variant19): execute entry0 fully first, then verified
   preempt+resubmit, then a minimal entry1.
+
+### Probe52 (e65e7960, module 2026-12-23-1607) — verified preempt innocent
+- Variant19: entry0 executes, verified preempt+resubmit (both return 1),
+  entry1 SET_OBJECT executes and completes. Self-preempt save/restore does
+  not corrupt FE state. Probe53: full instance-block dump diff.
