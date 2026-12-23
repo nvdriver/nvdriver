@@ -577,16 +577,9 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
         let tid = prom_u8(rd32, p);
         let tver = prom_u8(rd32, p + 1);
         let tsize = u32::from(prom_u16(rd32, p + 2));
-        let Some(dptr) = adjust_prom_ptr(
-            prom_bit_token_pointer(rd32, p, tok_sz),
-            image0_end,
-            expansion_delta,
-        ) else {
+        let Some(dptr) = prom_bit_token_data_ptr(rd32, p, tok_sz, tsize) else {
             continue;
         };
-        if tsize > PROM_BYTES - dptr {
-            continue;
-        }
         if tid == TOKEN_CLOCK && tver == 2 && tsize >= 12 {
             clocks_table_raw = prom_u32(rd32, dptr + 0x08);
         } else if tid == TOKEN_PERF && tver == 2 && tsize >= 4 {
@@ -4398,14 +4391,10 @@ pub fn read_prom_vbios_volt_pwm_v50(mut rd32: impl FnMut(u64) -> u32) -> Option<
             continue;
         }
         let size = u32::from(prom_u16(&mut rd32, p + 2));
-        let Some(dptr) = adjust_prom_ptr(
-            prom_bit_token_pointer(&mut rd32, p, tok_sz),
-            image0_end,
-            expansion_delta,
-        ) else {
+        let Some(dptr) = prom_bit_token_data_ptr(&mut rd32, p, tok_sz, size) else {
             continue;
         };
-        if size > PROM_BYTES - dptr || size < VOLT_DEV_SLOT + 4 {
+        if size < VOLT_DEV_SLOT + 4 {
             continue;
         }
         let raw_ptr = prom_u32(&mut rd32, dptr + VOLT_DEV_SLOT);
@@ -4496,6 +4485,45 @@ pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<
     policies.policies_built(&mut rd32)
 }
 
+/// Adapts a fallible 32-bit PROM reader (`FnMut(u64) -> Option<u32>`) for PROM decoders, latching
+/// any read failure so substituted `0` words can never produce a valid result.
+struct CheckedPromReader<F> {
+    prom: F,
+    failed: bool,
+}
+
+impl<F: FnMut(u64) -> Option<u32>> CheckedPromReader<F> {
+    fn new(prom: F) -> Self {
+        Self {
+            prom,
+            failed: false,
+        }
+    }
+
+    fn read32(&mut self, addr: u64) -> u32 {
+        if self.failed {
+            return 0;
+        }
+        (self.prom)(addr).unwrap_or_else(|| {
+            self.failed = true;
+            0
+        })
+    }
+
+    fn finish<T>(self, value: Option<T>) -> Option<T> {
+        if self.failed {
+            None
+        } else {
+            value
+        }
+    }
+}
+
+#[inline(always)]
+fn prom_byte_opt(rd32: &mut impl FnMut(u64) -> u32, off: usize) -> Option<u8> {
+    (off < PROM_BYTES as usize).then(|| prom_u8(rd32, off as u32))
+}
+
 /// The 20 bytes that `0x20802605` (`_nv058697rm`) copies from OBJVOLT when stock 580.178.04 took
 /// the legacy volt load (`_nv060929rm`), i.e. when [`read_prom_vbios_volt3x_built`] is
 /// `Some(false)`:
@@ -4524,24 +4552,12 @@ pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<
 /// `+0x14a` clear, from GPU `+0x90e`/`+0x4de2`).
 #[inline(never)]
 pub fn read_prom_volt_legacy_block(
-    mut prom: impl FnMut(u64) -> Option<u32>,
+    prom: impl FnMut(u64) -> Option<u32>,
     fuse: impl FnMut(u64) -> Option<u32>,
 ) -> Option<[u8; 20]> {
-    let mut read_failed = false;
-    let block = decode_volt_legacy_block(
-        |address| {
-            prom(address).unwrap_or_else(|| {
-                read_failed = true;
-                0
-            })
-        },
-        fuse,
-    );
-    if read_failed {
-        None
-    } else {
-        block
-    }
+    let mut reader = CheckedPromReader::new(prom);
+    let block = decode_volt_legacy_block(|address| reader.read32(address), fuse);
+    reader.finish(block)
 }
 
 /// [`read_prom_volt_legacy_block`] over a PROM reader that cannot report a failed read.
@@ -4562,7 +4578,7 @@ fn decode_volt_legacy_block(
     let raw = prom_u32(&mut rd32, token + VOLTAGE_MAP_SLOT);
     let map = crate::gpu::vbios_voltage_map::voltage_map20_header_with(
         adjust_prom_ptr(raw, image0_end, delta)?,
-        |at| (at < PROM_BYTES).then(|| prom_u8(&mut rd32, at)),
+        |at| prom_byte_opt(&mut rd32, at as usize),
     )?;
 
     // BIT 'V' version 1 (`3w`): word 0 the field table, word 1 the register table.
@@ -4665,21 +4681,90 @@ fn prom_vfield_fuse(
 #[inline(never)]
 pub fn read_prom_vbios_fan_cooler_built(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
     const FAN_COOLER_SLOT: u32 = 22 * 4;
-    const MIN_TOKEN_BYTES: u32 = FAN_COOLER_SLOT + 4;
 
-    let (token_ptr, token_size, image0_end, expansion_delta) = prom_bit_perf_v2_token(&mut rd32)?;
-    if token_size < MIN_TOKEN_BYTES {
-        return Some(false);
-    }
-    let Some(coolers) = PerfGroupTable::at_slot(
-        &mut rd32,
-        (token_ptr, image0_end, expansion_delta),
-        FAN_COOLER_SLOT,
-    )?
+    let token = prom_bit_perf_v2_token(&mut rd32)?;
+    let PromPerfSlot::Table(coolers) = prom_perf_slot_table(&mut rd32, token, FAN_COOLER_SLOT)?
     else {
         return Some(false);
     };
     coolers.fan_coolers_built(&mut rd32)
+}
+
+/// Focused PROM GPIO PWM-polarity observer (`bPwmInverted`, `true` = active-low DCB 4.1 GPIO
+/// `on_data == 0`, `_nv030016rm`) for NVML / `hwmon` readback.
+///
+/// Validates the `BIT 'P'` slot `0x5c` Fan Policy Table (single active policy per SD-64,
+/// monotonic `_nv027098rm` curve via `gv100_pmu::validate_policy_curve`, target `cooler_idx < 16`)
+/// when present (failing closed on truncated `BIT 'P'` tokens `< 0x60`, and requiring a unique
+/// active cooler at slot `< 16` when slot `0x5c` is explicitly zero), validates the target cooler
+/// row's type, PWM/RPM bounds, and extended percentage fields in `BIT 'P'` slot `0x58` via
+/// `gv100_pmu::decode_cooler_row_fields_with` (`_nv013029rm` / `_nv027030rm`) in a single forward
+/// table scan, and decodes its DCB 4.1 GPIO polarity (`DCB + 0x0a`) via the shared
+/// `fan_cooler::gv100_pmu` helpers. Returns `None` if any PROM read fails (using a fallible
+/// reader such as [`CachedPromPage::try_read32`]) so substituted zero words cannot bypass bounds
+/// checks. Intentionally does **not** read or validate the `BIT 'P'+0x14`/`+0x48`/`+0x4c` thermal
+/// device/channel/adjustment calibration tables, which `fan_cooler::gv100_pmu::inspect_vbios_fan_tables`
+/// enforces separately during full PMU bring-up.
+#[inline(never)]
+pub fn read_prom_vbios_fan_pwm_inverted(rd32: impl FnMut(u64) -> Option<u32>) -> Option<bool> {
+    let mut reader = CheckedPromReader::new(rd32);
+    let res = decode_prom_vbios_fan_pwm_inverted(|addr| reader.read32(addr));
+    reader.finish(res)
+}
+
+#[inline(always)]
+fn decode_prom_vbios_fan_pwm_inverted(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
+    use crate::gpu::fan_cooler::gv100_pmu::{
+        find_dcb41_gpio_by_func_with, find_dcb41_gpio_table_with,
+    };
+    const FAN_COOLER_SLOT: u32 = 22 * 4;
+    const FAN_POLICY_SLOT: u32 = 23 * 4;
+
+    let token = prom_bit_perf_v2_token(&mut rd32)?;
+    let PromPerfSlot::Table(coolers) = prom_perf_slot_table(&mut rd32, token, FAN_COOLER_SLOT)?
+    else {
+        return None;
+    };
+    if !coolers.is_valid_fan_cooler_table() {
+        return None;
+    }
+    let target_idx = match prom_perf_slot_table(&mut rd32, token, FAN_POLICY_SLOT)? {
+        PromPerfSlot::Truncated => return None,
+        PromPerfSlot::Zero => None,
+        PromPerfSlot::Table(policies) => {
+            Some(policies.single_active_fan_policy_cooler_idx(&mut rd32)??)
+        }
+    };
+    let row = coolers.resolve_fan_cooler_row(&mut rd32, target_idx)?;
+    let prom_len = PROM_BYTES as usize;
+    let mut read_prom_byte = |off| prom_byte_opt(&mut rd32, off);
+    let gpio = find_dcb41_gpio_table_with(prom_len, &mut read_prom_byte)??;
+    find_dcb41_gpio_by_func_with(gpio, prom_len, row.pwm_func, &mut read_prom_byte)
+        .map(|entry| entry.active_low)
+}
+
+enum PromPerfSlot {
+    Truncated,
+    Zero,
+    Table(PerfGroupTable),
+}
+
+/// Reads a `BIT 'P'` v2 table header at byte offset `slot`, distinguishing a truncated token
+/// (`PromPerfSlot::Truncated`), an explicit zero pointer (`PromPerfSlot::Zero`), and a valid
+/// table (`PromPerfSlot::Table`), returning `None` on out-of-bounds/corrupt table headers.
+fn prom_perf_slot_table(
+    rd32: &mut impl FnMut(u64) -> u32,
+    token: (u32, u32, u32, u32),
+    slot: u32,
+) -> Option<PromPerfSlot> {
+    let (token_ptr, token_size, image0_end, expansion_delta) = token;
+    if token_size < slot.checked_add(4)? {
+        return Some(PromPerfSlot::Truncated);
+    }
+    match PerfGroupTable::at_slot(rd32, (token_ptr, image0_end, expansion_delta), slot)? {
+        None => Some(PromPerfSlot::Zero),
+        Some(table) => Some(PromPerfSlot::Table(table)),
+    }
 }
 
 /// The data pointer and size of the first BIT `'P'` version 2 token whose data lies inside the
@@ -4692,6 +4777,20 @@ fn prom_bit_perf_v2_token(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32
     const TOKEN_PERF: u8 = 0x50;
 
     prom_bit_token(rd32, TOKEN_PERF, 2)
+}
+
+/// Validates a BIT directory token's raw ROM data pointer and declared byte span against
+/// `PROM_BYTES`, matching stock `_nv037435rm` (`0x262690..0x2626a3`) / `_nv000068rm` (`0x24d519`)
+/// where the directory pointer is a raw ROM byte offset without expansion remapping (expansion
+/// adjustment applies only to table pointers read from inside the token payload, `_nv059991rm`).
+fn prom_bit_token_data_ptr(
+    rd32: &mut impl FnMut(u64) -> u32,
+    entry: u32,
+    tok_sz: u32,
+    size: u32,
+) -> Option<u32> {
+    let dptr = prom_bit_token_pointer(rd32, entry, tok_sz);
+    (dptr != 0 && dptr < PROM_BYTES && size <= PROM_BYTES - dptr).then_some(dptr)
 }
 
 /// [`prom_bit_perf_v2_token`] for any BIT token id and data version.
@@ -4710,14 +4809,7 @@ fn prom_bit_token(
             continue;
         }
         let size = u32::from(prom_u16(rd32, p + 2));
-        let Some(dptr) = adjust_prom_ptr(
-            prom_bit_token_pointer(rd32, p, tok_sz),
-            image0_end,
-            expansion_delta,
-        ) else {
-            continue;
-        };
-        if size <= PROM_BYTES - dptr {
+        if let Some(dptr) = prom_bit_token_data_ptr(rd32, p, tok_sz, size) {
             return Some((dptr, size, image0_end, expansion_delta));
         }
     }
@@ -4756,9 +4848,17 @@ impl PerfGroupTable {
         if ptr.checked_add(4)? > PROM_BYTES {
             return None;
         }
+        // Read the four mandatory header bytes in ascending address order so a single-page
+        // `CachedPromPage` never refetches the preceding 4 KiB page on cross-page headers.
+        let version = prom_u8(rd32, ptr);
         let header_size = u32::from(prom_u8(rd32, ptr + 1));
-        // The whole declared header must lie inside the window, whatever the entry count.
-        if ptr.checked_add(header_size)? > PROM_BYTES {
+        let entry_size = u32::from(prom_u8(rd32, ptr + 2));
+        let count = u32::from(prom_u8(rd32, ptr + 3));
+        // The whole declared table (header + all entries) must lie inside the PROM window.
+        let table_bytes = count
+            .checked_mul(entry_size)
+            .and_then(|bytes| header_size.checked_add(bytes))?;
+        if ptr.checked_add(table_bytes)? > PROM_BYTES {
             return None;
         }
         let byte4 = if header_size >= 5 {
@@ -4768,12 +4868,25 @@ impl PerfGroupTable {
         };
         Some(Self {
             ptr,
-            version: prom_u8(rd32, ptr),
+            version,
             header_size,
-            entry_size: u32::from(prom_u8(rd32, ptr + 2)),
-            count: u32::from(prom_u8(rd32, ptr + 3)),
+            entry_size,
+            count,
             byte4,
         })
+    }
+
+    /// Bounds-checked PROM offset of entry `index`, or `None` if `index >= self.count` or the
+    /// entry extends past `PROM_BYTES`.
+    fn entry_offset(&self, index: u32) -> Option<u32> {
+        if index >= self.count {
+            return None;
+        }
+        let entry = self
+            .ptr
+            .checked_add(self.header_size)?
+            .checked_add(index.checked_mul(self.entry_size)?)?;
+        (entry.checked_add(self.entry_size)? <= PROM_BYTES).then_some(entry)
     }
 
     /// The type byte (entry byte 0) of every entry, until `pred` holds for one. `None` when an
@@ -4785,13 +4898,7 @@ impl PerfGroupTable {
     ) -> Option<bool> {
         let mut n = 0u32;
         while n < self.count {
-            let entry = self
-                .ptr
-                .checked_add(self.header_size)?
-                .checked_add(n.checked_mul(self.entry_size)?)?;
-            if entry.checked_add(self.entry_size)? > PROM_BYTES {
-                return None;
-            }
+            let entry = self.entry_offset(n)?;
             if pred(prom_u8(rd32, entry)) {
                 return Some(true);
             }
@@ -4841,15 +4948,108 @@ impl PerfGroupTable {
         self.any_entry_type(rd32, |t| (1..=5).contains(&t))
     }
 
+    /// `_nv000199rm` -> `_nv013029rm` header predicate: version `0x1x`, header size 4 or more,
+    /// entry size `0x16` or more (`0x40` otherwise).
+    fn is_valid_fan_cooler_table(&self) -> bool {
+        self.version & 0xf0 == 0x10 && self.header_size >= 4 && self.entry_size >= 0x16
+    }
+
     /// `_nv000199rm` -> `_nv013029rm`: version `0x1x`, header size 4 or more, entry size `0x16`
     /// or more (`0x40` otherwise; `> 0x19` still decodes the common 25-byte prefix and advances
     /// by `entry_size`, as seen on Pascal `esz=0x1a`). Entry types 1 (`ACTIVE`) and 2
     /// (`ACTIVE_PWM`) build a cooler; type 0 (`INVALID`) and other types are skipped.
     fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
-        if self.version & 0xf0 != 0x10 || self.header_size < 4 || self.entry_size < 0x16 {
+        if !self.is_valid_fan_cooler_table() {
             return None;
         }
-        self.any_entry_type(rd32, |t| t == 1 || t == 2)
+        self.any_entry_type(
+            rd32,
+            crate::gpu::fan_cooler::gv100_pmu::is_active_fan_cooler_type,
+        )
+    }
+
+    /// Validates every entry type in a Fan Cooler table (`0` = empty, `1 | 2` = active via
+    /// `gv100_pmu::is_active_fan_cooler_type`), decodes and validates the candidate target cooler
+    /// row in place during the single forward scan via `gv100_pmu::decode_cooler_row_fields_with`
+    /// (preventing a second PROM page-cache pass), and enforces the 16-slot RM interface cap
+    /// (`slot < 16`):
+    /// - `target_idx = Some(idx)`: requires `idx < 16` and a valid active cooler at slot `idx`.
+    /// - `target_idx = None` (policy pointer explicitly zero): requires a **unique** active
+    ///   cooler across the entire table, located at slot `< 16` (failing closed on zero,
+    ///   multiple, or `>= 16` active coolers).
+    fn resolve_fan_cooler_row(
+        &self,
+        rd32: &mut impl FnMut(u64) -> u32,
+        target_idx: Option<u32>,
+    ) -> Option<crate::gpu::fan_cooler::gv100_pmu::ValidatedCoolerRow> {
+        let mut active_count = 0u32;
+        let mut selected: Option<(u32, crate::gpu::fan_cooler::gv100_pmu::ValidatedCoolerRow)> =
+            None;
+        let mut n = 0u32;
+        while n < self.count {
+            let eo = self.entry_offset(n)?;
+            if target_idx == Some(n) || (target_idx.is_none() && active_count == 0) {
+                let row = crate::gpu::fan_cooler::gv100_pmu::decode_cooler_row_fields_with(
+                    eo as usize,
+                    self.entry_size as usize,
+                    |off| prom_byte_opt(rd32, off),
+                )
+                .ok()?;
+                if let Some(row) = row {
+                    active_count += 1;
+                    selected = Some((n, row));
+                }
+            } else {
+                let ty = prom_u8(rd32, eo);
+                if crate::gpu::fan_cooler::gv100_pmu::is_active_fan_cooler_type(ty) {
+                    active_count += 1;
+                } else if ty != 0 {
+                    return None;
+                }
+            }
+            n += 1;
+        }
+        let (slot, row) = selected?;
+        if target_idx.is_none() && active_count != 1 {
+            return None;
+        }
+        (slot < 16).then_some(row)
+    }
+
+    /// Validates a VBIOS Fan Policy Table (`BIT 'P'` slot `0x5c`, `_nv013030rm`) and returns the
+    /// sole active policy's target cooler index (`Some(Some(cooler_idx))`), `Some(None)` if no
+    /// active policy is present, or `None` if malformed, unrecognized, invalid curve
+    /// (`_nv027098rm` via `gv100_pmu::validate_policy_curve`), or multi-policy (stock divergence
+    /// SD-64).
+    fn single_active_fan_policy_cooler_idx(
+        &self,
+        rd32: &mut impl FnMut(u64) -> u32,
+    ) -> Option<Option<u32>> {
+        if self.version & 0xf0 != 0x10 || self.header_size < 5 || self.entry_size < 53 {
+            return None;
+        }
+        let mut target = None;
+        let mut n = 0u32;
+        while n < self.count {
+            let eo = self.entry_offset(n)?;
+            let ty = prom_u8(rd32, eo);
+            if ty == 1 {
+                crate::gpu::fan_cooler::gv100_pmu::validate_policy_curve(
+                    prom_u32(rd32, eo + 17),
+                    prom_u32(rd32, eo + 21),
+                    prom_u32(rd32, eo + 25),
+                    prom_u32(rd32, eo + 29),
+                )?;
+                if target.is_some() {
+                    return None;
+                }
+                target = Some(u32::from(prom_u8(rd32, eo + 2)));
+            } else if ty != 0 {
+                return None;
+            }
+            n += 1;
+        }
+        Some(target)
     }
 }
 
@@ -4876,14 +5076,10 @@ pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<Pw
             continue;
         }
         let tsize = u32::from(prom_u16(&mut rd32, p + 2));
-        let Some(dptr) = adjust_prom_ptr(
-            prom_bit_token_pointer(&mut rd32, p, tok_sz),
-            image0_end,
-            expansion_delta,
-        ) else {
+        let Some(dptr) = prom_bit_token_data_ptr(&mut rd32, p, tok_sz, tsize) else {
             continue;
         };
-        if tsize > PROM_BYTES - dptr || tsize < PWR_POLICY_SLOT + 4 {
+        if tsize < PWR_POLICY_SLOT + 4 {
             continue;
         }
         pwr_policy_raw = prom_u32(&mut rd32, dptr + PWR_POLICY_SLOT);
@@ -5016,14 +5212,10 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
             continue;
         }
         let size = u32::from(prom_u16(&mut rd32, p + 2));
-        let Some(dptr) = adjust_prom_ptr(
-            prom_bit_token_pointer(&mut rd32, p, tok_sz),
-            image0_end,
-            expansion_delta,
-        ) else {
+        let Some(dptr) = prom_bit_token_data_ptr(&mut rd32, p, tok_sz, size) else {
             continue;
         };
-        if size > PROM_BYTES - dptr || size < PWR_SENSORS_SLOT + 4 {
+        if size < PWR_SENSORS_SLOT + 4 {
             continue;
         }
         let raw_ptr = prom_u32(&mut rd32, dptr + PWR_SENSORS_SLOT);
@@ -7263,6 +7455,602 @@ mod tests {
             [0u8; 0x500],
         ] {
             assert_eq!(read_prom_vbios_fan_cooler_built(prom_reader(&prom)), None);
+        }
+    }
+
+    #[test]
+    fn read_prom_vbios_fan_pwm_inverted_decodes_dcb41_polarity() {
+        let mut entry = [0u8; 26];
+        entry[0] = 2;
+        entry[10] = 0x09; // pwm_func
+        let mut table = [0u8; 30];
+        table[..4].copy_from_slice(&[0x10, 4, 26, 1]);
+        table[4..30].copy_from_slice(&entry);
+        let mut prom = fan_cooler_prom(0x9c, 0x300, &table);
+        // DCB 4.1 at 0x380 -> GPIO table at 0x3c0
+        prom[0x36..0x38].copy_from_slice(&0x0380u16.to_le_bytes());
+        prom[0x380] = 0x41;
+        prom[0x381] = 23;
+        prom[0x386..0x38a].copy_from_slice(&0x4edc_bdcbu32.to_le_bytes());
+        prom[0x38a..0x38c].copy_from_slice(&0x03c0u16.to_le_bytes());
+        prom[0x3c0..0x3c4].copy_from_slice(&[0x41, 6, 1, 5]);
+        let w0: u32 = 16 | (0x09 << 8);
+        prom[0x3c6..0x3ca].copy_from_slice(&w0.to_le_bytes());
+        // on_data=0 (bit 6 clear) -> active-low -> inverted=true
+        prom[0x3ca] = 0xbf;
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&prom)),
+            Some(true)
+        );
+        // on_data=1 (bit 6 set) -> active-high -> inverted=false
+        prom[0x3ca] = 0xff;
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&prom)),
+            Some(false)
+        );
+
+        // Two active coolers of opposite polarity (slot 0: func 0x09 active-high; slot 1: func
+        // 0x10 active-low) with a BIT 'P'+0x5c Fan Policy targeting slot 1 must return slot 1's
+        // polarity, matching `gv100_pmu::inspect_vbios_fan_tables`.
+        let mut two_table = [0u8; 4 + 26 * 2];
+        two_table[..4].copy_from_slice(&[0x10, 4, 26, 2]);
+        two_table[4] = 1; // slot 0: active type 1
+        two_table[4 + 10] = 0x09; // pwm_func -> active-high
+        two_table[4 + 26] = 2; // slot 1: active type 2
+        two_table[4 + 26 + 10] = 0x10; // pwm_func -> active-low
+        let mut prom2 = fan_cooler_prom(0x9c, 0x300, &two_table);
+        // Point BIT 'P' slot 0x5c (`0x200 + 0x5c`) at Fan Policy table at 0x400 (1 entry, 54 B)
+        // with a valid strictly-increasing 3-point curve (`_nv027098rm`).
+        prom2[0x25c..0x260].copy_from_slice(&0x0400u32.to_le_bytes());
+        prom2[0x400..0x405].copy_from_slice(&[0x10, 5, 54, 1, 0]);
+        let write_policy_row = |buf: &mut [u8], off: usize, cooler_idx: u8, tj1_c: u32| {
+            buf[off] = 1; // policy type 1
+            buf[off + 2] = cooler_idx;
+            buf[off + 17..off + 21].copy_from_slice(&0x0064_3c14u32.to_le_bytes()); // 20%, 60%, 100%
+            buf[off + 21..off + 25]
+                .copy_from_slice(&((1100u32 << 16) | (40u32 << 5)).to_le_bytes());
+            buf[off + 25..off + 29]
+                .copy_from_slice(&((2400u32 << 16) | (tj1_c << 5)).to_le_bytes());
+            buf[off + 29..off + 33]
+                .copy_from_slice(&((3770u32 << 16) | (90u32 << 5)).to_le_bytes());
+        };
+        write_policy_row(&mut prom2, 0x405, 1, 70);
+        // DCB 4.1 at 0x380 -> GPIO table at 0x3c0 with two distinct functions of opposite polarity.
+        prom2[0x36..0x38].copy_from_slice(&0x0380u16.to_le_bytes());
+        prom2[0x380] = 0x41;
+        prom2[0x381] = 23;
+        prom2[0x386..0x38a].copy_from_slice(&0x4edc_bdcbu32.to_le_bytes());
+        prom2[0x38a..0x38c].copy_from_slice(&0x03c0u16.to_le_bytes());
+        prom2[0x3c0..0x3c4].copy_from_slice(&[0x41, 6, 2, 5]);
+        prom2[0x3c6..0x3ca].copy_from_slice(&(16u32 | (0x09 << 8)).to_le_bytes());
+        prom2[0x3ca] = 0xff; // slot 0 func 0x09 -> active-high (inverted=false)
+        prom2[0x3cb..0x3cf].copy_from_slice(&(17u32 | (0x10 << 8)).to_le_bytes());
+        prom2[0x3cf] = 0xbf; // slot 1 func 0x10 -> active-low (inverted=true)
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&prom2)),
+            Some(true)
+        );
+        // Switching policy target to slot 0 returns slot 0's active-high polarity.
+        prom2[0x407] = 0;
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&prom2)),
+            Some(false)
+        );
+        // Equal adjacent curve temperatures (`_nv027098rm` `dt <= 0`) must fail closed.
+        write_policy_row(&mut prom2, 0x405, 1, 40);
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&prom2)),
+            None
+        );
+        // Restore valid curve; out-of-range cooler target or multi-policy table fails closed.
+        write_policy_row(&mut prom2, 0x405, 2, 70);
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&prom2)),
+            None
+        );
+        write_policy_row(&mut prom2, 0x405, 1, 70);
+        prom2[0x403] = 2; // 2 policy entries
+        write_policy_row(&mut prom2, 0x405 + 54, 0, 70);
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&prom2)),
+            None
+        );
+
+        // Shared three-image expansion-ROM fixture (`image0_end = 0x600`, `expansion_delta = 0x200`)
+        // exercised through BOTH `read_prom_vbios_fan_pwm_inverted` and
+        // `gv100_pmu::inspect_vbios_fan_tables`: the BIT directory's 'P' pointer is used raw
+        // (`0x860` in 6-byte directory, `0x1_0600` in 8-byte directory) while table pointers
+        // inside the 'P' payload (`0x700..0x7c0 > 0x600`) remap by `+0x200` to `0x900..0x9c0`.
+        // Placing a valid decoy 'P' payload at `raw + 0x200` targeting opposite-polarity slot 0
+        // proves neither entry point shifts the directory data pointer.
+        use crate::gpu::fan_cooler::gv100_pmu::inspect_vbios_fan_tables;
+        use crate::gpu::fan_cooler::{
+            VbiosCoolingConfig, NV_PGC6_SCI_FAN_CFG0, SCI_FAN_CFG0_ENABLE,
+        };
+        use crate::gpu::gv100_pmu_tables::Vbios;
+        use crate::gpu::registers::RegisterIo;
+        struct SciIo;
+        impl RegisterIo for SciIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                Ok(if offset == NV_PGC6_SCI_FAN_CFG0 {
+                    SCI_FAN_CFG0_ENABLE | 1000
+                } else {
+                    0
+                })
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                Err(nv_rs_abi::NvStatus::NOT_SUPPORTED)
+            }
+        }
+        extern crate std;
+        let mut rom = std::vec![0u8; 0x1_0a00];
+        // PCIR chain: image 0 = 0x600, image 1 (UEFI 0x03) = 0x200 -> delta = 0x200, image 2 last.
+        for (off, blocks, code_type, ind) in [
+            (0x0000usize, 3u16, 0x00u8, 0x00u8),
+            (0x0600usize, 1u16, 0x03u8, 0x00u8),
+            (0x0800usize, 0x81u16, 0x00u8, 0x80u8),
+        ] {
+            rom[off..off + 2].copy_from_slice(&[0x55, 0xaa]);
+            rom[off + 0x18..off + 0x1a].copy_from_slice(&0x1cu16.to_le_bytes());
+            let pcir = off + 0x1c;
+            rom[pcir..pcir + 4].copy_from_slice(b"PCIR");
+            rom[pcir + 0x10..pcir + 0x12].copy_from_slice(&blocks.to_le_bytes());
+            rom[pcir + 0x14] = code_type;
+            rom[pcir + 0x15] = ind;
+        }
+        // DCB 4.1 at 0x380 -> GPIO table at 0x3c0:
+        //   slot 0: func 0x10 -> pin 17, PmgrPwm (out_hw_enum=0x5c), active-high (on_data=1)
+        //   slot 1: func 0x09 -> pin 16, SciFan (out_hw_enum=0x00, en=1/1), active-low (on_data=0)
+        rom[0x36..0x38].copy_from_slice(&0x0380u16.to_le_bytes());
+        rom[0x380] = 0x41;
+        rom[0x381] = 23;
+        rom[0x386..0x38a].copy_from_slice(&0x4edc_bdcbu32.to_le_bytes());
+        rom[0x38a..0x38c].copy_from_slice(&0x03c0u16.to_le_bytes());
+        rom[0x3c0..0x3c4].copy_from_slice(&[0x41, 6, 2, 5]);
+        rom[0x3c6..0x3ca].copy_from_slice(&(17u32 | (0x10 << 8) | (0x5c << 16)).to_le_bytes());
+        rom[0x3ca] = 0xff; // active-high
+        rom[0x3cb..0x3cf].copy_from_slice(&(16u32 | (0x09 << 8)).to_le_bytes());
+        rom[0x3cf] = 0xbf; // active-low, off_enable=1, on_enable=1
+                           // THERM_DEVICE at 0x900 (raw 0x700) & THERM_CHANNEL at 0x920 (raw 0x720).
+        rom[0x900..0x907].copy_from_slice(&[0x10, 4, 3, 1, 0x01, 0x00, 0x00]);
+        rom[0x920..0x929].copy_from_slice(&[0x10, 9, 5, 1, 0, 0, 0, 0, 0]);
+        rom[0x929..0x92e].copy_from_slice(&[0x01, 0x00, 0x05, 0x00, 0xc1]);
+        // FAN_COOLER at 0x980 (raw 0x780): slot 0 = type 1 active-high, slot 1 = type 2 SCI active-low.
+        rom[0x980..0x984].copy_from_slice(&[0x10, 4, 26, 2]);
+        let write_cooler = |buf: &mut [u8], off: usize, ty: u8, func: u8| {
+            buf[off] = ty;
+            buf[off + 2..off + 6].copy_from_slice(&0x02ff_6414u32.to_le_bytes()); // 20..100%, no tach
+            let d2 = u32::from(func) | (27_000u32 << 8);
+            buf[off + 10..off + 14].copy_from_slice(&d2.to_le_bytes());
+            buf[off + 14..off + 18].copy_from_slice(&((3770u32 << 16) | 1100u32).to_le_bytes());
+            buf[off + 18..off + 22].copy_from_slice(&0x1388_0b85u32.to_le_bytes());
+            buf[off + 22..off + 26].copy_from_slice(&0x0000_6400u32.to_le_bytes());
+        };
+        write_cooler(&mut rom, 0x984, 1, 0x10);
+        write_cooler(&mut rom, 0x984 + 26, 2, 0x09);
+        // Real FAN_POLICY at 0x9c0 (raw 0x7c0) targets slot 1 (active-low); decoy at 0xa00 (raw 0x800) targets slot 0.
+        rom[0x9c0..0x9c5].copy_from_slice(&[0x10, 5, 54, 1, 0]);
+        write_policy_row(&mut rom, 0x9c5, 1, 70);
+        rom[0xa00..0xa05].copy_from_slice(&[0x10, 5, 54, 1, 0]);
+        write_policy_row(&mut rom, 0xa05, 0, 70);
+        // Distinct real vs decoy Power Policy v3.0 tables (`BIT 'P'+0x2c`) to verify consistent
+        // raw BIT directory addressing across `prom_perf_tables`, `read_prom_vbios_pwr_limits`,
+        // `read_prom_vbios_fan_pwm_inverted`, and `Vbios::new_validated`.
+        let real_pwr = PwrLimits {
+            min_mw: 130_000,
+            default_mw: 250_000,
+            max_mw: 300_000,
+        };
+        let decoy_pwr = PwrLimits {
+            min_mw: 100_000,
+            default_mw: 150_000,
+            max_mw: 200_000,
+        };
+        let write_pwr_table = |buf: &mut [u8], off: usize, limits: PwrLimits| {
+            buf[off..off + 4].copy_from_slice(&[0x30, 12, 16, 1]);
+            buf[off + 0x0a] = 0; // tgpPolicyIdx = 0
+            buf[off + 12] = 0x21;
+            buf[off + 14..off + 18].copy_from_slice(&limits.min_mw.to_le_bytes());
+            buf[off + 18..off + 22].copy_from_slice(&limits.default_mw.to_le_bytes());
+            buf[off + 22..off + 26].copy_from_slice(&limits.max_mw.to_le_bytes());
+        };
+        write_pwr_table(&mut rom, 0xb00, real_pwr); // raw 0x900 + 0x200 -> 0xb00
+        write_pwr_table(&mut rom, 0xb40, decoy_pwr); // raw 0x940 + 0x200 -> 0xb40
+        let write_p_payload = |buf: &mut [u8], off: usize, pwr_raw: u32, policy_raw: u32| {
+            buf[off + 0x14..off + 0x18].copy_from_slice(&0x0700u32.to_le_bytes());
+            buf[off + 0x2c..off + 0x30].copy_from_slice(&pwr_raw.to_le_bytes());
+            buf[off + 0x48..off + 0x4c].copy_from_slice(&0x0720u32.to_le_bytes());
+            buf[off + 0x58..off + 0x5c].copy_from_slice(&0x0780u32.to_le_bytes());
+            buf[off + 0x5c..off + 0x60].copy_from_slice(&policy_raw.to_le_bytes());
+        };
+        for (tok_sz, real_p, decoy_p) in [(6u8, 0x0860u32, 0x0a60u32), (8u8, 0x1_0600, 0x1_0800)] {
+            write_p_payload(&mut rom, real_p as usize, 0x0900, 0x07c0);
+            write_p_payload(&mut rom, decoy_p as usize, 0x0940, 0x0800);
+            bit_header_at(&mut rom, 0x100, 12, tok_sz, 1, true);
+            rom[0x10c] = 0x50;
+            rom[0x10d] = 2;
+            rom[0x10e..0x110].copy_from_slice(&0x0080u16.to_le_bytes());
+            if tok_sz >= 8 {
+                rom[0x110..0x114].copy_from_slice(&real_p.to_le_bytes());
+            } else {
+                rom[0x110..0x112].copy_from_slice(&(real_p as u16).to_le_bytes());
+            }
+            assert_eq!(
+                read_prom_vbios_fan_pwm_inverted(try_prom_reader(&rom)),
+                Some(true),
+                "PROM path must use raw BIT P ptr {real_p:#x} (tok_sz={tok_sz})"
+            );
+            assert_eq!(
+                read_prom_vbios_pwr_limits(prom_reader(&rom)),
+                Some(real_pwr),
+                "PROM power limits must use raw BIT P ptr {real_p:#x} (tok_sz={tok_sz})"
+            );
+            let mut pr = prom_reader(&rom);
+            let perf = prom_perf_tables(&mut pr).expect("prom_perf_tables must decode");
+            assert_eq!(perf.perf_token_ptr, real_p);
+            let vb = Vbios::new_validated(&rom, 0x100, 0x600, 0x200).unwrap();
+            let mut io = SciIo;
+            let dec = inspect_vbios_fan_tables(&vb, &mut io);
+            assert_eq!(
+                VbiosCoolingConfig::from_summary(dec.summary),
+                VbiosCoolingConfig::Active { sci_fan: true },
+                "slice path must match for raw BIT P ptr {real_p:#x} (tok_sz={tok_sz})"
+            );
+            assert_eq!(dec.primary_cooler_slot, 1);
+            assert!(dec.primary_pwm_inverted);
+        }
+
+        // Null BIT 'P' v2 `data_ptr == 0` must return `None` on the PROM path too.
+        let mut null_p_prom = prom;
+        null_p_prom[0x1c0..0x1c2].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&null_p_prom)),
+            None
+        );
+
+        // Invalid parent DCB header (`ver = 0, hdr_len = 0`, `ver = 0x43`, or `hdr_len = 22`)
+        // must fail closed on the PROM path (`find_dcb41_gpio_table_with`).
+        for (ver, hdr_len) in [(0u8, 0u8), (0x43, 53), (0x41, 22)] {
+            let mut bad_dcb_prom = prom;
+            bad_dcb_prom[0x380] = ver;
+            bad_dcb_prom[0x381] = hdr_len;
+            assert_eq!(
+                read_prom_vbios_fan_pwm_inverted(try_prom_reader(&bad_dcb_prom)),
+                None
+            );
+        }
+
+        // Truncated BIT 'P' token (`size = 0x5c`, missing slot `0x5c` Fan Policy) must fail closed
+        // (`None`) instead of falling back to cooler scanning (tested with two opposite-polarity
+        // coolers AND with a single active cooler).
+        let mut trunc_two = prom2;
+        trunc_two[0x1be..0x1c0].copy_from_slice(&0x005cu16.to_le_bytes());
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&trunc_two)),
+            None
+        );
+        let mut trunc_one = prom;
+        trunc_one[0x1be..0x1c0].copy_from_slice(&0x005cu16.to_le_bytes());
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&trunc_one)),
+            None
+        );
+
+        // Policy-absent (`BIT 'P'+0x5c == 0`) with two active coolers must fail closed (`None`)
+        // whether their polarities differ or match; with a single active cooler (even after a
+        // type-0 hole) it returns that cooler's polarity; an unrecognized cooler type fails closed.
+        let mut no_pol_two = prom2;
+        no_pol_two[0x25c..0x260].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&no_pol_two)),
+            None
+        );
+        no_pol_two[0x3cf] = 0xff; // both slots active-high -> still ambiguous (2 active coolers)
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&no_pol_two)),
+            None
+        );
+        no_pol_two[0x304] = 0; // slot 0 becomes empty type-0 hole -> slot 1 is sole active cooler
+        no_pol_two[0x3cf] = 0xbf; // slot 1 active-low
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&no_pol_two)),
+            Some(true)
+        );
+        no_pol_two[0x304] = 3; // unrecognized cooler type in slot 0 -> fail closed
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&no_pol_two)),
+            None
+        );
+        // Policy-present path also fails closed when another cooler slot holds an unrecognized type.
+        let mut pol_unrec = prom2;
+        pol_unrec[0x403] = 1;
+        write_policy_row(&mut pol_unrec, 0x405, 0, 70);
+        pol_unrec[0x304 + 26] = 3; // slot 1 unrecognized
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&pol_unrec)),
+            None
+        );
+
+        // Policy-absent (`BIT 'P'+0x5c == 0`) enforces the same 16-slot RM interface cap (`< 16`)
+        // as the policy-bound path: a unique active cooler at slot 15 succeeds, while 16 empty
+        // rows + active slot 16 (or active slot 0 + active slot 16) fails closed.
+        let mut slot_prom = std::vec![0u8; 0x800];
+        slot_prom[..prom.len()].copy_from_slice(&prom);
+        slot_prom[0x25c..0x260].copy_from_slice(&0u32.to_le_bytes()); // policy pointer = 0
+        slot_prom[0x258..0x25c].copy_from_slice(&0x0500u32.to_le_bytes());
+        slot_prom[0x3ca] = 0xbf; // active-low
+                                 // 15 empty rows + active cooler at slot 15 (`count = 16`).
+        slot_prom[0x500..0x504].copy_from_slice(&[0x10, 4, 26, 16]);
+        slot_prom[0x504 + 15 * 26..0x504 + 16 * 26].copy_from_slice(&entry);
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&slot_prom)),
+            Some(true),
+            "policy-absent unique active cooler at slot 15 must succeed"
+        );
+        // 16 empty rows + active cooler at slot 16 (`count = 17`) -> fail closed (`None`).
+        slot_prom[0x500..0x504].copy_from_slice(&[0x10, 4, 26, 17]);
+        slot_prom[0x504 + 15 * 26..0x504 + 16 * 26].fill(0);
+        slot_prom[0x504 + 16 * 26..0x504 + 17 * 26].copy_from_slice(&entry);
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&slot_prom)),
+            None,
+            "policy-absent active cooler at slot 16 (>= 16) must fail closed"
+        );
+        // Active cooler at slot 0 + active cooler at slot 16 (`count = 17`) -> fail closed (`None`).
+        slot_prom[0x504..0x504 + 26].copy_from_slice(&entry);
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&slot_prom)),
+            None,
+            "policy-absent active slot 0 + active slot 16 must fail closed"
+        );
+
+        // Target cooler row RPM and PWM bounds are validated via shared
+        // `gv100_pmu::decode_cooler_row_fields_with` (`_nv013029rm` / `_nv027030rm`):
+        // - inverted RPM (`rpm_min = 4000 > rpm_max = 1000`) fails closed in both policy-bound
+        //   and policy-absent modes, while equal RPM bounds (`1500 == 1500`) succeed;
+        // - invalid PWM bounds (`pwm_max = 101`, `pwm_min = 80 > pwm_max = 20`, or extended
+        //   `pwm_floor_offset_pct = 101` / `max_fan_pwm_pct = 101` in 26-byte rows) fail closed;
+        // - short 22-byte `2b5d` rows default `d5 = 0` without reading bytes `+22..+26`.
+        let mut pol_bounds = prom2;
+        pol_bounds[0x403] = 1;
+        write_policy_row(&mut pol_bounds, 0x405, 1, 70);
+        // Policy-bound target slot 1 starts at `0x304 + 26`.
+        let mut inv_rpm_pol = pol_bounds;
+        inv_rpm_pol[0x304 + 26 + 14..0x304 + 26 + 18]
+            .copy_from_slice(&((1000u32 << 16) | 4000u32).to_le_bytes());
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&inv_rpm_pol)),
+            None,
+            "policy-bound target cooler with inverted RPM bounds must fail closed"
+        );
+        let mut eq_rpm_pol = pol_bounds;
+        eq_rpm_pol[0x304 + 26 + 14..0x304 + 26 + 18]
+            .copy_from_slice(&((1500u32 << 16) | 1500u32).to_le_bytes());
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&eq_rpm_pol)),
+            Some(true),
+            "policy-bound target cooler with equal RPM bounds must succeed"
+        );
+        // Policy-absent (`BIT 'P'+0x5c == 0`) target cooler at `0x304`.
+        let mut inv_rpm_no_pol = prom;
+        inv_rpm_no_pol[0x3ca] = 0xbf;
+        inv_rpm_no_pol[0x304 + 14..0x304 + 18]
+            .copy_from_slice(&((1000u32 << 16) | 4000u32).to_le_bytes());
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&inv_rpm_no_pol)),
+            None,
+            "policy-absent target cooler with inverted RPM bounds must fail closed"
+        );
+        for (off, bytes, label) in [
+            (2usize, [20u8, 101u8], "pwm_max > 100"),
+            (2usize, [80u8, 20u8], "pwm_min > pwm_max"),
+            (22usize, [101u8, 0u8], "pwm_floor_offset_pct > 100"),
+            (22usize, [0u8, 101u8], "max_fan_pwm_pct > 100"),
+        ] {
+            let mut bad_pwm = pol_bounds;
+            bad_pwm[0x304 + 26 + off..0x304 + 26 + off + 2].copy_from_slice(&bytes);
+            assert_eq!(
+                read_prom_vbios_fan_pwm_inverted(try_prom_reader(&bad_pwm)),
+                None,
+                "policy-bound target cooler with {label} must fail closed"
+            );
+            let mut bad_pwm_no_pol = prom;
+            bad_pwm_no_pol[0x3ca] = 0xbf;
+            bad_pwm_no_pol[0x304 + off..0x304 + off + 2].copy_from_slice(&bytes);
+            assert_eq!(
+                read_prom_vbios_fan_pwm_inverted(try_prom_reader(&bad_pwm_no_pol)),
+                None,
+                "policy-absent target cooler with {label} must fail closed"
+            );
+        }
+        // Short 22-byte `2b5d` cooler layout: trailing bytes `+22..+26` belong to nothing/next row
+        // and must NOT be read as `d5`.
+        let mut short_row = prom;
+        short_row[0x3ca] = 0xbf;
+        short_row[0x302] = 22; // entry_size = 22 (`2b5d`)
+        short_row[0x304 + 22..0x304 + 26].copy_from_slice(&[0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(
+            read_prom_vbios_fan_pwm_inverted(try_prom_reader(&short_row)),
+            Some(true),
+            "22-byte 2b5d cooler row must default d5=0 and succeed"
+        );
+
+        // Full declared cooler table extent (`ptr + hdr_sz + count * entry_size <= PROM_BYTES`)
+        // must be validated before scanning: `count = 2` (`26 B` each) placed so entry 0 fits
+        // inside `PROM_BYTES` and entry 1 runs past `PROM_BYTES` (and also at `PROM_BYTES - 26`)
+        // must fail closed in BOTH policy-absent and policy-present modes.
+        for cooler_at in [PROM_BYTES - 30, PROM_BYTES - 26] {
+            let mut oob_prom = std::vec![0u8; PROM_BYTES as usize];
+            oob_prom[..prom2.len()].copy_from_slice(&prom2);
+            oob_prom[0x258..0x25c].copy_from_slice(&cooler_at.to_le_bytes());
+            let avail = (PROM_BYTES - cooler_at) as usize;
+            oob_prom[cooler_at as usize..].copy_from_slice(&two_table[..avail]);
+            // Policy-present targeting slot 0 (which itself fits when `cooler_at == PROM_BYTES - 30`).
+            oob_prom[0x403] = 1;
+            write_policy_row(&mut oob_prom, 0x405, 0, 70);
+            assert_eq!(
+                read_prom_vbios_fan_pwm_inverted(try_prom_reader(&oob_prom)),
+                None,
+                "policy-present must reject truncated cooler table at {cooler_at:#x}"
+            );
+            // Policy-absent (`BIT 'P'+0x5c == 0`).
+            oob_prom[0x25c..0x260].copy_from_slice(&0u32.to_le_bytes());
+            assert_eq!(
+                read_prom_vbios_fan_pwm_inverted(try_prom_reader(&oob_prom)),
+                None,
+                "policy-absent must reject truncated cooler table at {cooler_at:#x}"
+            );
+        }
+
+        // Cross-page `PerfGroupTable::read` headers (`0xffd`, `0xffe`) must read the four
+        // mandatory header bytes in ascending address order so a single-page `CachedPromPage`
+        // fetches `[0, 0x1000]` once without refetching page `0` (verified on both Fan Cooler
+        // and VOLT 3.x device headers).
+        for hdr_at in [0x0ffdu32, 0x0ffeu32] {
+            let mut cross = std::vec![0u8; 0x2000];
+            cross[..prom.len()].copy_from_slice(&prom);
+            cross[0x258..0x25c].copy_from_slice(&hdr_at.to_le_bytes());
+            cross[hdr_at as usize..hdr_at as usize + table.len()].copy_from_slice(&table);
+            let mut page_buf = [0u8; 4096];
+            let mut cache = CachedPromPage::new(&mut page_buf);
+            let mut fetches = std::vec::Vec::new();
+            let built = read_prom_vbios_fan_cooler_built(|addr| {
+                cache.read32(addr, |pg, dst| {
+                    fetches.push(pg);
+                    let start = pg as usize;
+                    dst.copy_from_slice(&cross[start..start + 4096]);
+                    true
+                })
+            });
+            assert_eq!(built, Some(true), "cross-page cooler at {hdr_at:#x}");
+            assert_eq!(
+                fetches,
+                [0u32, 0x1000],
+                "cross-page cooler header at {hdr_at:#x} must not refetch page 0"
+            );
+            assert!(!cache.take_read_failure());
+        }
+        {
+            let devices = volt3x_devices([2, 0, 0, 0, 0, 0, 0, 0]);
+            let base = volt3x_prom(0xa0, &GV100_RAILS, &devices, &GV100_POLICIES);
+            let mut cross_v = std::vec![0u8; 0x2000];
+            cross_v[..base.len()].copy_from_slice(&base);
+            // Place devices header at `0xffe` (crossing page boundary) and policies at `0x1200`.
+            cross_v[0x200 + 27 * 4..0x204 + 27 * 4].copy_from_slice(&0x0ffeu32.to_le_bytes());
+            cross_v[0x0ffe..0x0ffe + devices.len()].copy_from_slice(&devices);
+            cross_v[0x200 + 28 * 4..0x204 + 28 * 4].copy_from_slice(&0x1200u32.to_le_bytes());
+            cross_v[0x1200..0x1200 + GV100_POLICIES.len()].copy_from_slice(&GV100_POLICIES);
+            let mut page_buf = [0u8; 4096];
+            let mut cache = CachedPromPage::new(&mut page_buf);
+            let mut fetches = std::vec::Vec::new();
+            let built = read_prom_vbios_volt3x_built(|addr| {
+                cache.read32(addr, |pg, dst| {
+                    fetches.push(pg);
+                    let start = pg as usize;
+                    dst.copy_from_slice(&cross_v[start..start + 4096]);
+                    true
+                })
+            });
+            assert_eq!(built, Some(true));
+            assert_eq!(
+                fetches,
+                [0u32, 0x1000, 0, 0x1000],
+                "cross-page VOLT3.x device header at 0xffe must not trigger extra page refetches"
+            );
+            assert!(!cache.take_read_failure());
+        }
+
+        // Failed PROM page read on the page holding cooler bounds (`0x1000`) while `pwm_func`
+        // (`0xffe`) and DCB/GPIO (`0x380..0x3d0`) on page `0` remain readable must still fail
+        // closed (`None`) in both policy-bound and policy-absent modes, never returning
+        // `Some(true)` from zero-filled fallback bytes.
+        for with_policy in [false, true] {
+            for floor_pct in [101u8, 0u8] {
+                let mut split_rom = std::vec![0u8; 0x2000];
+                split_rom[..prom.len()].copy_from_slice(&prom);
+                split_rom[0x3ca] = 0xbf; // active-low
+                split_rom[0x258..0x25c].copy_from_slice(&0x0ff0u32.to_le_bytes());
+                // Header at `0xff0..0xff4`, 26-byte row 0 at `0xff4..0x100e`:
+                // `pwm_func` at `+10 = 0xffe` (page 0), `pwm_floor_offset_pct` at `+22 = 0x100a` (page 0x1000).
+                split_rom[0x0ff0..0x0ff4].copy_from_slice(&[0x10, 4, 26, 1]);
+                let mut row = entry;
+                row[22] = floor_pct;
+                split_rom[0x0ff4..0x0ff4 + 26].copy_from_slice(&row);
+                if with_policy {
+                    split_rom[0x25c..0x260].copy_from_slice(&0x0400u32.to_le_bytes());
+                    split_rom[0x400..0x405].copy_from_slice(&[0x10, 5, 54, 1, 0]);
+                    write_policy_row(&mut split_rom, 0x405, 0, 70);
+                }
+                let expected_readable = if floor_pct > 100 { None } else { Some(true) };
+                let mut page_buf = [0u8; 4096];
+                let mut ok_cache = CachedPromPage::new(&mut page_buf);
+                let ok_res = read_prom_vbios_fan_pwm_inverted(|addr| {
+                    ok_cache.try_read32(addr, |pg, dst| {
+                        let start = pg as usize;
+                        dst.copy_from_slice(&split_rom[start..start + 4096]);
+                        true
+                    })
+                });
+                assert_eq!(
+                    ok_res, expected_readable,
+                    "readable bounds page (with_policy={with_policy}, floor_pct={floor_pct})"
+                );
+                let mut fail_cache = CachedPromPage::new(&mut page_buf);
+                let fail_res = read_prom_vbios_fan_pwm_inverted(|addr| {
+                    fail_cache.try_read32(addr, |pg, dst| {
+                        if pg == 0x1000 {
+                            return false;
+                        }
+                        let start = pg as usize;
+                        dst.copy_from_slice(&split_rom[start..start + 4096]);
+                        true
+                    })
+                });
+                assert_eq!(
+                    fail_res, None,
+                    "failed bounds page 0x1000 must fail closed (with_policy={with_policy}, floor_pct={floor_pct})"
+                );
+            }
+        }
+
+        // Single-pass candidate cooler decoding: valid target row at `0xff8..0x1012` (header at
+        // `0xff4..0xff8`) followed by an empty type-0 row at `0x1012..0x102c` on page `0x1000`
+        // must fetch `[0, 0x1000, 0]` once in both policy-bound and policy-absent modes with zero
+        // extra round trip through `CachedPromPage`.
+        for with_policy in [false, true] {
+            let mut single_pass = std::vec![0u8; 0x2000];
+            single_pass[..prom.len()].copy_from_slice(&prom);
+            single_pass[0x3ca] = 0xbf; // active-low
+            single_pass[0x258..0x25c].copy_from_slice(&0x0ff4u32.to_le_bytes());
+            single_pass[0x0ff4..0x0ff8].copy_from_slice(&[0x10, 4, 26, 2]);
+            single_pass[0x0ff8..0x0ff8 + 26].copy_from_slice(&entry);
+            // Slot 1 at `0x1012..0x102c` remains zero (empty type-0 row on page 0x1000).
+            if with_policy {
+                single_pass[0x25c..0x260].copy_from_slice(&0x0400u32.to_le_bytes());
+                single_pass[0x400..0x405].copy_from_slice(&[0x10, 5, 54, 1, 0]);
+                write_policy_row(&mut single_pass, 0x405, 0, 70);
+            }
+            let mut page_buf = [0u8; 4096];
+            let mut cache = CachedPromPage::new(&mut page_buf);
+            let mut fetches = std::vec::Vec::new();
+            let res = read_prom_vbios_fan_pwm_inverted(|addr| {
+                cache.try_read32(addr, |pg, dst| {
+                    fetches.push(pg);
+                    let start = pg as usize;
+                    dst.copy_from_slice(&single_pass[start..start + 4096]);
+                    true
+                })
+            });
+            assert_eq!(
+                res,
+                Some(true),
+                "cross-page single-pass cooler scan (with_policy={with_policy})"
+            );
+            assert_eq!(
+                fetches,
+                [0u32, 0x1000, 0],
+                "cross-page cooler scan must not rescan slot 0 (with_policy={with_policy})"
+            );
         }
     }
 

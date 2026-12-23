@@ -8,6 +8,7 @@ use crate::gpu::hbm_clock::is_bus_error;
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
+pub mod gv100_pmu;
 mod ownership;
 pub use ownership::PmuFanOwnership;
 
@@ -529,6 +530,14 @@ pub struct VbiosFanTableSummary {
     pub active_sci_fan_cooler_mask: u32,
 }
 
+impl VbiosFanTableSummary {
+    /// Returns whether any cooler or policy row failed validation or was unrecognized.
+    #[must_use]
+    pub const fn has_unrecognized_entries(self) -> bool {
+        self.unrecognized_cooler_present || self.unrecognized_policy_present
+    }
+}
+
 /// VBIOS cooling classification derived from [`VbiosFanTableSummary`].
 ///
 /// Defaults to [`Self::Unknown`] (fail-closed). Describes VBIOS table structure only; presence
@@ -555,8 +564,7 @@ impl VbiosCoolingConfig {
     #[must_use]
     pub const fn from_summary(summary: VbiosFanTableSummary) -> Self {
         if !matches!(summary.evidence, VbiosFanTableEvidence::Verified)
-            || summary.unrecognized_cooler_present
-            || summary.unrecognized_policy_present
+            || summary.has_unrecognized_entries()
             || (summary.policy_target_cooler_mask & !summary.active_cooler_mask) != 0
             || (summary.active_sci_fan_cooler_mask & !summary.active_cooler_mask) != 0
             || (summary.active_policy_mask != 0) != (summary.policy_target_cooler_mask != 0)

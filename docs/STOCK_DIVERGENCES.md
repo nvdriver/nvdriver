@@ -545,3 +545,37 @@ a new entry starts at SD-26.
   `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_flr_unbound`), `kernel-open/nvidia/pci_driver.c`
   (`release_retained_store`, comment `stock divergence SD-49`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`gsp_after_reset`).
 - **Status:** open.
+
+---
+
+## Fan Control
+
+### SD-64 — Unconditional single-policy restriction during GV100 VBIOS Fan Policy inspection
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv013030rm` `0x2b460c`, `0x2b49f8`–`0x2b4a31`). `_nv013030rm` loads `OBJPMU` from `GPU+0x2120` (`0x2b460c`) and rejects `active_policy_count > 1` with `NV_ERR_INVALID_STATE` (`0x40`) only when the `OBJPMU+0x92b` multi-policy PDB flag is absent or clear; boards with `OBJPMU+0x92b != 0` may construct multiple active Fan Policy entries.
+- **nvdriver**: `inspect_vbios_fan_tables` unconditionally leaves `VbiosFanTableSummary::evidence` unverified (`MissingOrInvalid` -> `VbiosCoolingConfig::Unknown`) whenever `active_policy_mask.count_ones() > 1`, without modelling `OBJPMU+0x92b`.
+- **Why**: All GV100 boards in the target corpus carry at most one active Fan Policy entry (single blower), and the GV100 PMU fan bring-up path currently binds a single cooler/policy thermal-channel pair and primary status slot; failing closed avoids silently misconfiguring a multi-fan board that relies on multi-policy arbitration.
+- **Stock's likely reason**: Guess: stock shares `_nv013030rm` across multi-fan GeForce/workstation SKUs (dual/triple-fan cards with independent coolers and policies) that opt into multi-policy arbitration via the per-SKU `OBJPMU+0x92b` PDB property.
+- **Suspect it when**: A dual-fan or multi-policy GV100-class VBIOS with two valid active Fan Policy rows classifies as `VbiosCoolingConfig::Unknown` (`stage=1 a=0x0`) and skips `UNIT_FAN` bring-up.
+- **Code**: `src/nvidia/src/gpu/fan_cooler/gv100_pmu.rs` (`inspect_vbios_fan_tables`, comment `stock divergence SD-64`).
+- **Status**: Open.
+
+### SD-65 — Fail-closed signed overflow rejection in GV100 Fan Policy slope calculation
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv027098rm` `0x469f9c`–`0x469fcb`). After checking curve monotonicity (`dt > 0`, `dp >= 0`, `dr >= 0`), `_nv027098rm` computes the fixed-point PWM and RPM curve slopes with wrapping 32-bit `shl`, `add`, and signed `idiv`, storing the result unconditionally without checking for 32-bit signed overflow (for example, `drpm = 40000` over `30 °C` wraps negative on `shl $16` and stores `0xfffcacce`, i.e., `-217906`).
+- **nvdriver**: `validate_policy_curve` uses `i32::checked_mul(1 << 8)` / `i32::checked_mul(1 << 16)`, `checked_add`, and `u32::try_from`, rejecting any Fan Policy row whose slope numerator or scaled slope overflows signed `i32` (failing closed in both `inspect_vbios_fan_tables` and `read_prom_vbios_fan_pwm_inverted`).
+- **Why**: Prevents a malformed or extreme VBIOS curve (`drpm >= 32768`) from silently wrapping to a negative fixed-point fan slope and misconfiguring autonomous PMU fan control.
+- **Stock's likely reason**: Guess: real production fan curves span at most a few thousand RPM across tens of degrees Celsius (well below `32768` RPM per segment), so stock omitted explicit 32-bit overflow guards on the intermediate fixed-point shift.
+- **Suspect it when**: A VBIOS Fan Policy row with monotonic temperatures and RPMs whose per-segment RPM delta is `>= 32768` is rejected (`VbiosCoolingConfig::Unknown` / `read_prom_vbios_fan_pwm_inverted == None`) instead of wrapping to a negative slope.
+- **Code**: `src/nvidia/src/gpu/fan_cooler/gv100_pmu.rs` (`validate_policy_curve`, comment `stock divergence SD-65`).
+- **Status**: Open.
+
+### SD-73 — Fail-closed rejection of non-positive GV100 Thermal Adjustment scaling and inverted bounds
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv000261rm` `0x2a4fd8`–`0x2a5011`, `_nv016161rm` `0xa779b7`–`0xa77a25`, `_nv058885rm` `0xa7415a`–`0xa74182`). RM copies `scaling` (`i16`) and `offsetSw` (`i16`) from `BIT 'P'+0x4c` onto the channel object without checking `scaling > 0`, computes `minTemp` and `maxTemp` by scaling `[-40 °C, +150 °C]` with `scaling`, and forwards those bounds verbatim to the PMU `THERM_CHANNEL` `SET` entry even when `scaling < 0` inverts them (`minTemp > maxTemp`, e.g. `scaling = -256` -> `+40 °C` min, `-150 °C` max) or `scaling == 0` collapses them (`minTemp == maxTemp`).
+- **nvdriver**: `resolve_vbios_gpu_therm_channel` rejects `scaling <= 0` or `min_temp >= max_temp` fail-closed (`Err(())`), preventing `inspect_vbios_fan_tables` from marking the configuration `Verified` or exposing inverted/collapsed calibration bounds to PMU consumers.
+- **Why**: A negative or zero thermal slope makes the channel clamp bounds inverted (`minTemp > maxTemp`) or constant (`minTemp == maxTemp`), which would break autonomous PMU thermal feedback on a corrupted VBIOS table.
+- **Stock's likely reason**: Guess: real production VBIOS thermal calibration slopes are strictly positive (~`1.0`, `0x0100`), so RM omitted an explicit sign/order check when loading `BIT 'P'+0x4c`.
+- **Suspect it when**: A VBIOS `BIT 'P'+0x4c` Thermal Adjustment row with `scaling <= 0` causes `inspect_vbios_fan_tables` to classify as `VbiosCoolingConfig::Unknown` and skip `UNIT_FAN` bring-up.
+- **Code**: `src/nvidia/src/gpu/fan_cooler/gv100_pmu.rs` (`resolve_vbios_gpu_therm_channel`, comment `stock divergence SD-73`).
+- **Status**: Open.

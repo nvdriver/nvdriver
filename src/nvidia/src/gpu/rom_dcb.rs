@@ -3,6 +3,23 @@ use super::rom_validate::SafetyError;
 use nv_rs_abi::NvStatus;
 
 pub(super) const DCB_SIGNATURE: u32 = 0x4edc_bdcb;
+
+/// Fixed header layout length read by stock `_nv000066rm` (`0x24d840..0x24d842`,
+/// `0x24d8c7..0x24d91c`) for DCB 4.0–4.2 (`declared_len >= 23`).
+pub(super) const fn dcb40_42_layout_len(declared_len: usize) -> Option<usize> {
+    if declared_len < 23 {
+        None
+    } else if declared_len >= 35 {
+        Some(35)
+    } else if declared_len >= 27 {
+        Some(27)
+    } else if declared_len >= 25 {
+        Some(25)
+    } else {
+        Some(23)
+    }
+}
+
 fn put(output: &mut [u8; 60], index: usize, value: u32) {
     output[index..index + 4].copy_from_slice(&value.to_le_bytes());
 }
@@ -24,19 +41,16 @@ pub fn parse_header(
         return Ok(NvStatus(0x37));
     };
     let length = base[1] as usize;
-    if (version == 0x43 && length < 53) || (version != 0x43 && length < 23) {
-        return Ok(NvStatus(0x40));
-    }
     let needed = if version == 0x43 {
+        if length < 53 {
+            return Ok(NvStatus(0x40));
+        }
         53
-    } else if length >= 35 {
-        35
-    } else if length >= 27 {
-        27
-    } else if length >= 25 {
-        25
     } else {
-        23
+        let Some(needed) = dcb40_42_layout_len(length) else {
+            return Ok(NvStatus(0x40));
+        };
+        needed
     };
     let Some(input) = data.get(offset..offset.saturating_add(needed)) else {
         return Ok(NvStatus(0x37));

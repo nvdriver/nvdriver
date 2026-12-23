@@ -180,31 +180,52 @@ pub struct Vbios<'a> {
     /// `expansion` (`gr_level::vbios_expansion`; strict `>` as in `gr_level::vbios_overrides`).
     base: u32,
     expansion: u32,
+    /// `true` only when constructed via [`Self::new_validated`] (validated BIT signature,
+    /// header size, directory bounds, and 8-bit header checksum).
+    bit_header_validated: bool,
 }
 
 impl<'a> Vbios<'a> {
     /// `bit`: offset of the BIT header (`rom_bit::locate`).
     pub fn new(rom: &'a [u8], bit: u32, base: u32, expansion: u32) -> Option<Self> {
-        let bit = bit as usize;
-        let header_size = usize::from(*rom.get(bit + 8)?);
-        let token_size = usize::from(*rom.get(bit + 9)?);
-        let tokens = usize::from(*rom.get(bit + 10)?);
-        if !(6..8).contains(&token_size) {
+        let bit_off = bit as usize;
+        let header_size = *rom.get(bit_off.checked_add(8)?)?;
+        let token_size = *rom.get(bit_off.checked_add(9)?)?;
+        let token_entries = *rom.get(bit_off.checked_add(10)?)?;
+        if token_size < 6 {
             return None;
         }
-        let mut i = 0;
-        while i < tokens {
-            let t = bit + header_size + token_size * i;
-            if *rom.get(t)? == 0x50 && *rom.get(t + 1)? == 2 {
-                // BIT token: id, version, data size (u16), data pointer (u16).
-                let size = usize::from(u16::from_le_bytes([*rom.get(t + 2)?, *rom.get(t + 3)?]));
-                let data = usize::from(u16::from_le_bytes([*rom.get(t + 4)?, *rom.get(t + 5)?]));
+        let hdr = crate::gpu::rom_bit::BitHeader {
+            id: 0,
+            signature: 0,
+            bcd_version: 0,
+            header_size,
+            token_size,
+            token_entries,
+            checksum: 0,
+        };
+        let mut i = 0usize;
+        while i < usize::from(token_entries) {
+            let tok = crate::gpu::rom_bit::read_bit_token(rom, bit, &hdr, i).ok()?;
+            if tok.id == 0x50 && tok.data_version == 2 {
+                let size = usize::from(tok.data_size);
+                // Stock `_nv037435rm` (`0x262690..0x2626a3`) passes the BIT directory data
+                // pointer directly as a raw ROM offset without expansion remapping; the
+                // expansion delta applies only to table pointers inside the 'P' payload
+                // (`Vbios::remap`, `_nv059991rm` `0x25c08d..0x25c0ae`). Reject `data == 0`
+                // (matching `nvml_ctrl::prom_bit_token_data_ptr`) so a null token pointer
+                // cannot alias the PCI ROM header at offset 0.
+                let data = usize::try_from(tok.data_ptr).ok()?;
+                if data == 0 || data.checked_add(size).is_none_or(|end| end > rom.len()) {
+                    return None;
+                }
                 return Some(Self {
                     rom,
                     p: data,
                     p_len: size,
                     base,
                     expansion,
+                    bit_header_validated: false,
                 });
             }
             i += 1;
@@ -212,45 +233,73 @@ impl<'a> Vbios<'a> {
         None
     }
 
-    fn b(&self, at: usize) -> Option<u8> {
+    /// Strict constructor requiring a validated BIT header (`rom_bit::is_valid_bit_header_at`:
+    /// signature, `header_size >= 12`, full directory bounds, and 8-bit header checksum) plus
+    /// an in-bounds `BIT 'P'` v2 token span.
+    pub fn new_validated(rom: &'a [u8], bit: u32, base: u32, expansion: u32) -> Option<Self> {
+        if !crate::gpu::rom_bit::is_valid_bit_header_at(rom, bit as usize) {
+            return None;
+        }
+        let mut vb = Self::new(rom, bit, base, expansion)?;
+        vb.bit_header_validated = true;
+        Some(vb)
+    }
+
+    pub(crate) const fn bit_header_validated(&self) -> bool {
+        self.bit_header_validated
+    }
+
+    pub(crate) const fn len(&self) -> usize {
+        self.rom.len()
+    }
+
+    pub(crate) fn b(&self, at: usize) -> Option<u8> {
         self.rom.get(at).copied()
     }
-    fn u16(&self, at: usize) -> Option<u16> {
-        Some(u16::from_le_bytes([self.b(at)?, self.b(at + 1)?]))
+    pub(crate) fn u16(&self, at: usize) -> Option<u16> {
+        crate::le::get::u16(self.rom, at)
     }
-    fn u32(&self, at: usize) -> Option<u32> {
-        Some(u32::from_le_bytes([
-            self.b(at)?,
-            self.b(at + 1)?,
-            self.b(at + 2)?,
-            self.b(at + 3)?,
-        ]))
+    pub(crate) fn u32(&self, at: usize) -> Option<u32> {
+        crate::le::get::u32(self.rom, at)
     }
     fn remap(&self, pointer: u32) -> Option<usize> {
         pmu_rom_offset(self.rom.len(), pointer, self.base, self.expansion)
     }
-    /// BIT 'P' table pointer at `slot` (byte offset into the 'P' data). A slot outside
-    /// the token's declared data size is absent, not read from whatever follows it.
-    fn table(&self, slot: usize) -> Option<usize> {
+    /// Raw 32-bit BIT 'P' table pointer at `slot` (byte offset into the 'P' data). A slot
+    /// outside the token's declared data size is absent, not read from whatever follows it.
+    fn table_raw(&self, slot: usize) -> Option<u32> {
         if slot.checked_add(4)? > self.p_len {
             return None;
         }
-        self.remap(self.u32(self.p + slot)?)
+        self.u32(self.p + slot)
+    }
+    /// BIT 'P' table pointer at `slot` (byte offset into the 'P' data). A slot outside
+    /// the token's declared data size is absent, not read from whatever follows it.
+    fn table(&self, slot: usize) -> Option<usize> {
+        self.remap(self.table_raw(slot)?)
+    }
+    /// BIT 'P' table pointer at `slot`, distinguishing an explicitly absent/zero slot
+    /// (`Some(None)`) from a short/truncated BIT 'P' token or corrupt pointer (`None`).
+    pub(crate) fn table_opt(&self, slot: usize) -> Option<Option<usize>> {
+        let raw = self.table_raw(slot)?;
+        if raw == 0 {
+            return Some(None);
+        }
+        self.remap(raw).map(Some)
+    }
+    /// DCB 4.x GPIO assignment table offset (`DCB + 0x0a`), delegating to the shared
+    /// `fan_cooler::gv100_pmu::find_dcb41_gpio_table_with` validator.
+    pub(crate) fn dcb_gpio_table(&self) -> Option<Option<usize>> {
+        crate::gpu::fan_cooler::gv100_pmu::find_dcb41_gpio_table_with(self.rom.len(), |off| {
+            self.b(off)
+        })
     }
     fn pmgr_dcb(&self) -> Option<&'a [u8]> {
-        let dcb = usize::from(self.u16(0x36)?);
-        let header = self.rom.get(dcb..)?;
-        let &[version, len] = header.first_chunk()?;
-        // _nv000066rm and _nv000071rm: the 4.0–4.2 header uses 16-bit
-        // table pointers. DCB 4.3 has a separate 32-bit layout.
-        if dcb == 0
-            || !(0x40..=0x42).contains(&version)
-            || len < 23
-            || le::get::u32(header, 6)? != rom_dcb::DCB_SIGNATURE
-        {
-            return None;
-        }
-        header.get(..usize::from(len))
+        let (dcb, hdr_len) =
+            crate::gpu::fan_cooler::gv100_pmu::find_dcb4x_header_with(self.rom.len(), |off| {
+                self.b(off)
+            })??;
+        self.rom.get(dcb..dcb.checked_add(hdr_len)?)
     }
 
     fn dcb_i2c_devices(&self, dcb: &[u8]) -> Option<RomRows<'a>> {
