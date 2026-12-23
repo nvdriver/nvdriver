@@ -934,3 +934,9 @@ enable.
 Writing region-6 value 0xe007bfe7 to 0x400088 pre-submit (readback exact)
 does not unblock variant=0: identical trap (0x10248/0x33fff). Clock-gate
 bits are not the CWD drain enable.
+
+Probe 27 (`ba8b7e34`, module `2026-12-23-1315`): temporal split — entry0 ends
+after CWD write #1, 1 s delay, entry1 starts with the VALUE-changing write #2.
+Still wedges (trap 0x33fff). The drain never happens (state), it is not merely
+slow. Probe 28: explicit fecs_bind of the test instance pre-doorbell plus
+PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
