@@ -3197,6 +3197,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     None,
                     None,
                     None,
+                    true,
                 );
             }
             if profile.id.is_pascal() {
