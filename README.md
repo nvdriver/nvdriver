@@ -138,9 +138,11 @@ driver as the default (`GRUB_DEFAULT=saved`, the nvidia_rs entries are one-shot 
 boot is one reboot away from a working desktop. Elsewhere it leaves `GRUB_DEFAULT` as it is: check that the default
 is the stock entry, and pick it in the GRUB menu after a failed boot if it is not. Either way the stock entry only
 helps while the stock modules may load: an earlier `./install.sh` with `AUTOLOAD=1` wrote `/etc/modprobe.d/nvdriver.conf`,
-which blacklists them and turns `install nvidia` into `/bin/false`. Before relying on the stock entry, rerun
-`./install.sh` with `AUTOLOAD=0` (or remove that file) and rebuild the initramfs, which may hold a copy of it. `tools/reload_stage1.sh` reloads
-Stage 1 on a running system from an SSH session.
+which blacklists them and turns `install nvidia` into `/bin/false`, and `/etc/modules-load.d/nvdriver.conf`, which
+loads `nvidia_rs` at boot before the stock driver can claim the GPU. Before relying on the stock entry, rerun
+`./install.sh` with `AUTOLOAD=0`, or remove both files; on a GV100 set up as below, also remove
+`/etc/modprobe.d/nvidia-blacklist.conf`. Then rebuild the initramfs, which may hold copies of them.
+`tools/reload_stage1.sh` reloads Stage 1 on a running system from an SSH session.
 
 ### Volta (GV100) on bare metal
 
