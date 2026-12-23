@@ -41,12 +41,7 @@ unsafe extern "C" {
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
 }
 
-static mut EVO_SLOTS: [EvoGpuSlot; MAX_EVO_GPUS] = [
-    EvoGpuSlot::empty(),
-    EvoGpuSlot::empty(),
-    EvoGpuSlot::empty(),
-    EvoGpuSlot::empty(),
-];
+static mut EVO_SLOTS: [EvoGpuSlot; MAX_EVO_GPUS] = [const { EvoGpuSlot::empty() }; MAX_EVO_GPUS];
 static mut EVO_DISP_OBJS: [EvoDispObj; MAX_EVO_DISP_OBJS] = [EvoDispObj::empty(); MAX_EVO_DISP_OBJS];
 
 const BAR1_PUB_ATTEMPTED: u64 = 1u64 << 63;
@@ -73,12 +68,8 @@ impl PublishedEvoBar1 {
     }
 }
 
-static PUBLISHED_EVO_BAR1: [PublishedEvoBar1; MAX_EVO_GPUS] = [
-    PublishedEvoBar1::empty(),
-    PublishedEvoBar1::empty(),
-    PublishedEvoBar1::empty(),
-    PublishedEvoBar1::empty(),
-];
+static PUBLISHED_EVO_BAR1: [PublishedEvoBar1; MAX_EVO_GPUS] =
+    [const { PublishedEvoBar1::empty() }; MAX_EVO_GPUS];
 
 #[inline(never)]
 unsafe fn publish_slot_bar1(slot: &EvoGpuSlot) {
@@ -139,7 +130,7 @@ fn read_published_bar1(gpu_id: u32) -> Option<u64> {
     None
 }
 
-const MAX_EVO_GPUS: usize = 4;
+const MAX_EVO_GPUS: usize = 8;
 const MAX_EVO_DISP_OBJS: usize = 64;
 const EVO_HW_CLIENT_ID: u32 = 1;
 const MAX_BAR1_IDENTITY_BYTES: u64 = 256 * 1024 * 1024;
@@ -395,8 +386,14 @@ unsafe fn setup_maxwell_bar1(
     unsafe {
         *bar1_attempted = true;
         *bar1_identity_bytes = 0;
-        let mapped = bar1_size.min(MAX_BAR1_IDENTITY_BYTES);
-        if vram_bytes < 0x2000_0000 || mapped < 0x0800_0000 {
+        // Cap the 1:1 BAR1 identity extent at both PCI BAR1 size / MAX_BAR1_IDENTITY_BYTES
+        // and the legacy RM heap floor (16 MiB-aligned) so small `vram_limit_mb` budgets
+        // (e.g. 256 MiB -> floor 224 MiB) bind cleanly without aliasing engine/BAR1 tables
+        // in the top guard (`[vram_top - 2 MiB .. vram_top)`).
+        let (_, vram_floor, _) = nv_rs_core::mmu::vram::legacy_vram_window(vram_bytes);
+        let max_vram_bar1 = vram_floor & !0x00ff_ffff;
+        let mapped = bar1_size.min(MAX_BAR1_IDENTITY_BYTES).min(max_vram_bar1);
+        if vram_bytes < 0x0400_0000 || mapped < 0x0200_0000 {
             return;
         }
         let Ok(mmu_ctrl) = rd32_valid(pci, REG_PFB_PRI_MMU_CTRL) else {
@@ -441,7 +438,11 @@ unsafe fn setup_maxwell_bar1(
             let mut e = 0usize;
             while e < entries_per_pde {
                 let pa = (pde_idx as u64) * pde_span + (e as u64) * page_bytes;
-                let pte = v1_pte_vidmem(pa, true);
+                let pte = if pa < mapped {
+                    v1_pte_vidmem(pa, true)
+                } else {
+                    [0u32, 0u32]
+                };
                 let addr = pt_phys + (e as u64) * 8;
                 let win = (addr >> 16) as u32;
                 if win != cur_win {
@@ -708,7 +709,7 @@ unsafe fn quiesce_channel(
 #[inline(never)]
 unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes: u64) {
     unsafe {
-        if vram_bytes < 0x2000_0000 {
+        if vram_bytes < 0x0400_0000 {
             return;
         }
         // Quiesce all leftover Base, Cursor, and Core channels to DEALLOC (0).

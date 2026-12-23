@@ -5939,8 +5939,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Backing::Video {
                         offset: cur_off,
                         bytes: cur_bytes,
+                        scatter_id,
                         ..
-                    } if cur_off == offset && cur_bytes >= bytes
+                    } if cur_off == offset && cur_bytes >= bytes && scatter_id == 0
                 )
         })
     }
