@@ -140,7 +140,8 @@ is the stock entry, and pick it in the GRUB menu after a failed boot if it is no
 helps while the stock modules may load: an earlier `./install.sh` with `AUTOLOAD=1` wrote `/etc/modprobe.d/nvdriver.conf`,
 which blacklists them and turns `install nvidia` into `/bin/false`, and `/etc/modules-load.d/nvdriver.conf`, which
 loads `nvidia_rs` at boot before the stock driver can claim the GPU. Before relying on the stock entry, rerun
-`./install.sh` with `AUTOLOAD=0`, or remove both files; on a GV100 set up as below, also remove
+`./install.sh` with `AUTOLOAD=0`, or remove both files and `systemctl disable nvdriver-devnodes.service` (it would
+wait for nvidia_rs's control node on every stock boot); on a GV100 set up as below, also remove
 `/etc/modprobe.d/nvidia-blacklist.conf`. Then rebuild the initramfs, which may hold copies of them.
 `tools/reload_stage1.sh` reloads Stage 1 on a running system from an SSH session.
 
