@@ -1243,3 +1243,10 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   (bundle VA == creation VA) masks it. Slot-image descriptor rewrite
   (probe6/7) was only tested while main_va was unmapped (confounded) and
   disabled since probe35. Probe61: re-enable rewrite on clean HEAD.
+
+### Probe61 (db2478c6, module 2026-12-23-1741) — descriptor rewrite negative
+- Re-enabled probe7 slot-image CB-descriptor rewrite at promote (was
+  disabled since probe35; only tested while main_va unmapped pre-probe9).
+  Counts 5/5/30 at first promote. GPCCS load cleaner (WFI lo intact
+  0x200004 vs probe60's rewritten 0xd) yet FE still traps at SET_OBJECT
+  (0x80070000), CU SMOKE rc=124.
