@@ -8,7 +8,7 @@ cannot take a VBIOS from the host.
 - CUDA memory clock **6500 → 7900 MHz**, read bandwidth **598 → 727 GB/s** (+21 %), no data errors in about 65 s of checked load.
 - 8100 MHz passed a 5 s check. At 8200 MHz GSP-RM stopped answering; a PCI function reset brought the card back.
 - The core range opens the same way: +200 MHz gave no wrong results, alone or with the memory at 7900 MHz; +275 MHz did.
-- Two cards on one host, CUDA in P0: 8100 MHz with core +200 passed about 30 s of mixed load on each; 8400 MHz gave memory errors on both.
+- Two cards on one host, CUDA in P0: 8100 MHz with core +200 passed 60-75 s of mixed load on each. Core +250 failed on both, 8400 MHz gave memory errors on both.
 - Nothing is written to the card. Loading a driver without the override brings the stock limits back.
 
 Evidence tags: `[O]` observed on this card, `[A]` read from source or images, not tested on its own.
@@ -162,6 +162,18 @@ These steps ran for a few seconds each. Both cards now use offset 2200 (8100 MHz
 |---|---|---|
 | Calculation, heavy load | 5.48 runs/s, stock 4.86 | 5.33 runs/s, stock 4.83 |
 | Memory and calculation at once, about 30 s | 0 errors, 0 wrong, 67 °C | 0 errors, 0 wrong, 87 °C, core clock drops |
+
+A longer test followed, with card B at 230 W and memory and calculation running at once:
+
+| Memory / core | Card A | Card B |
+|---|---|---|
+| 8100 / +200 | passed, 60 s | passed, 75 s |
+| 8200 / +200 | **1 wrong calculation** in a 60 s run | passed, 60 s |
+| 8100 / +250 | **program crashed** (Xid 13) in a 35 s run | **1 wrong calculation** in 2 s |
+| 8200 / +250 | **1 memory error** in a 35 s run | **4 memory errors** in 4 s |
+
+So the +250 that ran for 3 s in the core table above is not stable, and +200 leaves less than 50 MHz of margin. +150 was about 2 % slower
+than +200 in the calculation test. Another test overlapped on card A during its +250 runs, so those two results are less certain.
 
 To keep it over driver loads:
 
