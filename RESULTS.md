@@ -1232,3 +1232,14 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   precede first PUT (same slot) — no inter-channel load in between.
 - Probe60: full mid-run instance dump (test, pre-doorbell) vs libcuda
   poll dump — fair-timing full-word diff.
+
+### Probe60 (03d10d29, module 2026-12-23-1732) — aligned inst diff: no smoking gun
+- Anchor-corrected aligned diff (test base note 0x434801c7): all diffs
+  phys-derived/timing except inst+0xec (libcuda=1 vs test=0) and WFI lo
+  (libcuda GPCCS-rewrote 0x200004 -> 0xd at load; test intact 0x04000004).
+- Theory: GPCCS load fetches via image CB descriptors (golden VAs,
+  unmapped in libcuda PDB) before patch application => load error (0xd),
+  FE state unrestored => SET_OBJECT trap. Test Space layout coincidence
+  (bundle VA == creation VA) masks it. Slot-image descriptor rewrite
+  (probe6/7) was only tested while main_va was unmapped (confounded) and
+  disabled since probe35. Probe61: re-enable rewrite on clean HEAD.
