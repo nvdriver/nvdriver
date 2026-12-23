@@ -1136,7 +1136,7 @@ struct ThermChannelDeviceRow {
 impl ThermChannelDeviceRow {
     // _nv018080rm writes the class. _nv058885rm writes the common state and
     // _nv016153rm writes the device/provider pair. The auxiliary state at
-    // +0x14/+0x15/+0x18 is zero for the captured GV100 GPU-provider rows.
+    // +0x14/+0x15/+0x18 is zero for these default-state GV100 rows.
     fn write(self, buf: &mut [u8; THERM_CHANNEL_ENTRY_BYTES]) {
         le::idx::zero(buf);
         buf[0x00] = 0x01; // NV2080_CTRL_THERMAL_THERM_CHANNEL_CLASS_DEVICE
@@ -1163,11 +1163,49 @@ pub fn write_therm_channel_device_entry_calibrated(
     provider: u8,
     calibration: Option<ThermChannelCalibration>,
 ) -> Option<()> {
-    // _nv059295rm selects the unscaled SFXP24.8 bounds after checking
-    // the provider count (10 for GV100, _nv058972rm).
-    let (min_temp, max_temp) = match provider {
-        0 | 1 | 4..=9 => (-40 << 8, 150 << 8),
-        2 | 3 => (-256 << 8, 0xfff8),
+    write_gv100_therm_channel_device_entry_calibrated(
+        buf,
+        channel_type,
+        0,
+        Gv100ThermDeviceClass::Gpu,
+        provider,
+        calibration,
+    )
+}
+
+/// THERM_DEVICE classes with verified GV100 provider ranges.
+#[derive(Clone, Copy)]
+pub enum Gv100ThermDeviceClass {
+    Gpu,
+    I2cMax6649,
+    GpuGpcCombined,
+    GpuGpcSci,
+    Hbm2Combined,
+}
+
+/// Encodes one initialized GV100 channel row with zero auxiliary state.
+/// The caller has already admitted the device and resolved its E32 slot,
+/// THERM_DEVICE class, channel type and optional calibration.
+/// An out-of-range slot or provider returns `None` with the row untouched.
+pub fn write_gv100_therm_channel_device_entry_calibrated(
+    buf: &mut [u8; THERM_CHANNEL_ENTRY_BYTES],
+    channel_type: u8,
+    device: u8,
+    class: Gv100ThermDeviceClass,
+    provider: u8,
+    calibration: Option<ThermChannelCalibration>,
+) -> Option<()> {
+    if u32::from(device) >= u32::BITS {
+        return None;
+    }
+    use Gv100ThermDeviceClass::*;
+    // _nv016161rm validates the device's provider range before applying calibration.
+    // Bounds come from _nv059295rm, _nv059287rm, _nv059289rm and _nv045169rm.
+    let (min_temp, max_temp) = match (class, provider) {
+        (Gpu, 0 | 1 | 4..=9) | (I2cMax6649, 0 | 1) => (-40 << 8, 150 << 8),
+        (Gpu, 2 | 3) => (-256 << 8, 0xfff8),
+        (GpuGpcCombined, 0) => (-256 << 8, 255 << 8),
+        (GpuGpcSci | Hbm2Combined, 0) => (0, 127 << 8),
         _ => return None,
     };
     let adjustment = calibration.unwrap_or(ThermChannelCalibration {
@@ -1182,7 +1220,7 @@ pub fn write_therm_channel_device_entry_calibrated(
         min_temp: adjustment.scale_bound(min_temp),
         max_temp: adjustment.scale_bound(max_temp),
         channel_type,
-        device: 0,
+        device,
         provider,
     }
     .write(buf);
@@ -2628,6 +2666,55 @@ mod tests {
             assert_eq!(untouched, [0xa5; THERM_CHANNEL_ENTRY_BYTES]);
         }
     }
+    #[test]
+    fn calibrated_therm_channel_checks_additional_device_classes() {
+        use Gv100ThermDeviceClass::*;
+        for (class, device, channel_type, min, max, provider_count) in [
+            (I2cMax6649, 1, 0, -40i32, 150i32, 2),
+            (GpuGpcCombined, 9, 0, -256, 255, 1),
+            (GpuGpcSci, 11, 3, 0, 127, 1),
+            (Hbm2Combined, 31, 3, 0, 127, 1),
+        ] {
+            for provider in 0..provider_count {
+                let mut actual = [0xa5; THERM_CHANNEL_ENTRY_BYTES];
+                let mut expected = [0; THERM_CHANNEL_ENTRY_BYTES];
+                expected[0] = 1;
+                expected[7] = 1;
+                expected[0x0a] = 1;
+                expected[0x0c..0x10].copy_from_slice(&(min << 8).to_le_bytes());
+                expected[0x10..0x14].copy_from_slice(&(max << 8).to_le_bytes());
+                expected[0x1c] = channel_type;
+                expected[0x24] = device;
+                expected[0x25] = provider;
+                write_gv100_therm_channel_device_entry_calibrated(
+                    &mut actual,
+                    channel_type,
+                    device,
+                    class,
+                    provider,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(actual, expected);
+            }
+            for (device, provider) in [(device, provider_count), (device, u8::MAX), (32, 0)] {
+                let mut actual = [0xa5; THERM_CHANNEL_ENTRY_BYTES];
+                assert_eq!(
+                    write_gv100_therm_channel_device_entry_calibrated(
+                        &mut actual,
+                        channel_type,
+                        device,
+                        class,
+                        provider,
+                        None,
+                    ),
+                    None
+                );
+                assert_eq!(actual, [0xa5; THERM_CHANNEL_ENTRY_BYTES]);
+            }
+        }
+    }
+
     #[test]
     fn volt_ceiling_reduces_ndiv_and_rejects_undervolted_request() {
         // Explicit NDIV 0 (boot clocks untouched) bypasses the positive-NDIV search.
