@@ -868,6 +868,19 @@ pub(crate) struct RcNotify {
     pub gone: GoneChannel,
     /// `ECC_NOTIFIER_WRITE_ACK`s GSP-RM asked for after this record and before the next one ([`Ga10xGsp::owe_ecc_ack`]).
     pub acks_after: u32,
+    /// When the record arrived, in the order [`next_event_order`] counts ([`Ga10xGsp::push_rc_notify`] sets it): stock
+    /// handled the record then, so only the CPU-RM actions armed before it are its subscribers.
+    pub queued_at: u64,
+}
+
+/// One order for the CPU-RM notification actions being armed and the RC records arriving: a record handled later
+/// than stock would (a busy notifier, a channel freed meanwhile) still notifies only the actions that existed when it
+/// arrived.
+static EVENT_ORDER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The next number of [`EVENT_ORDER`], above every one handed out before.
+pub(crate) fn next_event_order() -> u64 {
+    EVENT_ORDER.fetch_add(1, core::sync::atomic::Ordering::SeqCst).wrapping_add(1)
 }
 
 /// What an `RC_TRIGGERED` handler needs of the channel its record named once the channel is freed
@@ -2943,6 +2956,7 @@ impl Ga10xGsp {
                     channel_gone: false,
                     gone: GoneChannel::default(),
                     acks_after: 0,
+                    queued_at: 0,
                 });
             }
             Event::MmuFaultQueued => self.error(b"GSP-RM: MMU fault queued\0", 0, 0, 0, 0),
@@ -3097,7 +3111,8 @@ impl Ga10xGsp {
 
     /// Queues an RC for [`crate::ga10x_objects::rc_triggered`] and asks for an event pass. Only a failed allocation
     /// loses the record.
-    fn push_rc_notify(&mut self, rc: RcNotify) {
+    fn push_rc_notify(&mut self, mut rc: RcNotify) {
+        rc.queued_at = next_event_order();
         let q = &mut self.rc_notify.0;
         if q.len() == q.cap() && self.rc_notify_head > 0 {
             retain_untaken(q, &mut self.rc_notify_head, |_| true);

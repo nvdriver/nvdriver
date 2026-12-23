@@ -191,6 +191,7 @@ fn write_rc_notifiers<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
                     NV2080_NOTIFIERS_RC_ERROR,
                     &Delivery::list(rc.except_type, rc.partition),
                     &mut ring_full,
+                    rc.queued_at,
                 );
             }
             objs::RcOutcome::Busy | objs::RcOutcome::Stopped(0) => {}
@@ -463,7 +464,7 @@ fn deliver_gsp_post<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
         .find(ev.client, ev.source)
         .is_some_and(|en| en.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice);
     if on_subdevice || nv_rs_core::profile::active().is_none() {
-        let _ = notify_subdevices(g, gpu, classes, idx, &d, kcb_ring_full);
+        let _ = notify_subdevices(g, gpu, classes, idx, &d, kcb_ring_full, u64::MAX);
     } else {
         let _ = notify_object_events(g, gpu, classes, ev.client, ev.source, idx, &d, kcb_ring_full);
     }
@@ -540,8 +541,9 @@ fn notify_subdevices<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     index: u32,
     d: &Delivery,
     kcb_ring_full: &mut bool,
+    arrived: u64,
 ) -> u32 {
-    notify_by_actions(g, gpu, classes, index, d, kcb_ring_full, |client, source| {
+    notify_by_actions(g, gpu, classes, index, d, kcb_ring_full, arrived, |client, source| {
         classes
             .find(client, source)
             .is_some_and(|en| en.kind == nv_rs_core::rmapi::gpu::Kind::Subdevice && en.gpu_id == gpu)
@@ -550,7 +552,10 @@ fn notify_subdevices<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
 
 /// One notification to every object on `gpu` that `is_target` accepts and whose CPU-RM action for `index` is not
 /// DISABLE (`gpuNotifySubDeviceEvent`, `kdispNotifyEvent`): its events of that index are posted as `d` says, then a
-/// SINGLE action goes back to DISABLE. Returns `ST_NO_MEMORY` when some event could not be handed a callback.
+/// SINGLE action goes back to DISABLE. `arrived` is when the notification arrived ([`crate::ga10x_gsp::next_event_order`];
+/// `u64::MAX` for one handled as it arrives): an action armed after it is not notified, since stock had handled the
+/// notification by then and found that action DISABLE. Returns `ST_NO_MEMORY` when some event could not be handed a
+/// callback.
 fn notify_by_actions<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &Ga10xGpu,
     gpu: u32,
@@ -558,6 +563,7 @@ fn notify_by_actions<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     index: u32,
     d: &Delivery,
     kcb_ring_full: &mut bool,
+    arrived: u64,
     is_target: impl Fn(u32, u32) -> bool,
 ) -> u32 {
     // SAFETY: the event pass calling this holds the RM API node lock (`nv_rs_gpu_events` runs under it); nothing inside
@@ -565,7 +571,7 @@ fn notify_by_actions<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     let table = unsafe { nonstall_actions_mut() };
     let (mut changed, mut st) = (false, 0u32);
     for a in table.iter_mut() {
-        if a.gpu != gpu || a.ev_idx != index || a.action == NOTIFY_ACTION_DISABLE {
+        if a.gpu != gpu || a.ev_idx != index || a.action == NOTIFY_ACTION_DISABLE || a.armed_at > arrived {
             continue;
         }
         if !is_target(a.client, a.source) {
@@ -619,7 +625,16 @@ fn notify_display_semaphores<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc
     };
     let mut refused = 0u32;
     if win_sem != 0
-        && notify_by_actions(g, gpu, classes, NVC370_NOTIFIERS_WIN_SEM, &sem([win_sem, 0], 1), kcb_ring_full, is_disp_api)
+        && notify_by_actions(
+            g,
+            gpu,
+            classes,
+            NVC370_NOTIFIERS_WIN_SEM,
+            &sem([win_sem, 0], 1),
+            kcb_ring_full,
+            u64::MAX,
+            is_disp_api,
+        )
             != 0
     {
         refused += 1;
@@ -636,6 +651,7 @@ fn notify_display_semaphores<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc
                 NVC370_NOTIFIERS_RG_SEM,
                 &sem([head as u32, sem_idx], 2),
                 kcb_ring_full,
+                u64::MAX,
                 is_disp_api,
             ) != 0
             {
@@ -1954,7 +1970,15 @@ pub(crate) fn fail_channels<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>
     if lost && let Some(c) = classes {
         // the list delivery of (xid, 0); a full callback ring is only noted for this call
         let mut kcb_ring_full = false;
-        notify_subdevices(g, gpu, c, NV2080_NOTIFIERS_GPU_UNAVAILABLE, &Delivery::list(xid, 0), &mut kcb_ring_full);
+        notify_subdevices(
+            g,
+            gpu,
+            c,
+            NV2080_NOTIFIERS_GPU_UNAVAILABLE,
+            &Delivery::list(xid, 0),
+            &mut kcb_ring_full,
+            u64::MAX,
+        );
     }
     let (told, failed, unwoken) = objs::rc_all_channels(
         g,
@@ -8375,6 +8399,9 @@ struct NonstallAction {
     source: u32,
     ev_idx: u32,
     action: u32,
+    /// When the action was set from DISABLE, in [`crate::ga10x_gsp::next_event_order`]'s order: a notification that
+    /// arrived before it is not the action's ([`notify_by_actions`]).
+    armed_at: u64,
 }
 
 impl NonstallAction {
@@ -8460,7 +8487,8 @@ fn set_nonstall_action(client: u32, gpu: u32, source: u32, ev_idx: u32, action: 
         }
         return true;
     }
-    if table.push(NonstallAction { gpu, client, source, ev_idx, action }).is_none() {
+    let armed_at = crate::ga10x_gsp::next_event_order();
+    if table.push(NonstallAction { gpu, client, source, ev_idx, action, armed_at }).is_none() {
         return false;
     }
     NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -8486,7 +8514,15 @@ pub(crate) fn post_nvpcf_events(node: &Node) {
         return;
     };
     let mut kcb_ring_full = false;
-    notify_subdevices(g, gpu, &node.classes, NOTIFIER_NVPCF_EVENTS, &Delivery::list(0, 0), &mut kcb_ring_full);
+    notify_subdevices(
+        g,
+        gpu,
+        &node.classes,
+        NOTIFIER_NVPCF_EVENTS,
+        &Delivery::list(0, 0),
+        &mut kcb_ring_full,
+        u64::MAX,
+    );
 }
 
 /// Drops the nonstall action records of `client`, but only on the GPUs this session was authorized
@@ -19583,6 +19619,20 @@ mod tests {
                 post_nvpcf_events(&node);
                 post_nvpcf_events(&node);
                 assert_eq!(take_posted_event_data().len(), 2);
+                // A notification that arrived before the action was armed (a record handled late) is not its own:
+                // it posts nothing and leaves the SINGLE action armed for the next one.
+                assert_eq!(record_notify_action(gpu, client, sub, NOTIFIER_NVPCF_EVENTS, 0, true), 0);
+                let arrived = crate::ga10x_gsp::next_event_order();
+                arm(client, sub, 1);
+                let mut ring_full = false;
+                let g = ga10x::get(gpu).unwrap();
+                let d = Delivery::list(0, 0);
+                let _ = notify_subdevices(g, gpu, &node.classes, NOTIFIER_NVPCF_EVENTS, &d, &mut ring_full, arrived);
+                assert!(take_posted_event_data().is_empty());
+                assert_eq!(nonstall_action(gpu, client, sub, NOTIFIER_NVPCF_EVENTS), NOTIFY_ACTION_SINGLE);
+                post_nvpcf_events(&node);
+                assert_eq!(take_posted_event_data().len(), 1);
+                assert_eq!(nonstall_action(gpu, client, sub, NOTIFIER_NVPCF_EVENTS), NOTIFY_ACTION_DISABLE);
                 // Freeing the subdevice drops its action: a same-handle subdevice starts disarmed.
                 let m = Mirror { used: true, gpu, client, parent: client, object: sub, class: 0x2080, ..EMPTY };
                 assert!(add(m));
