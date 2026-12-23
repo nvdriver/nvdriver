@@ -330,7 +330,7 @@ const POLLS: u32 = 200_000;
 
 /// The GM200 RAMFC stores after the zero fill of 0x200 bytes, in 580's
 /// slot order.
-pub fn ramfc_words(chid: u32, gpfifo_va: u64, userd: u64) -> [(u32, u32); 12] {
+pub fn ramfc_words(chid: u32, gpfifo_va: u64, userd: u64, pb_variant: u32) -> [(u32, u32); 12] {
     let [userd_lo, userd_hi] = userd_words(userd, Aperture::Video).unwrap_or([0, 0]);
     [
         (0x48, gpfifo_va as u32),
@@ -345,7 +345,8 @@ pub fn ramfc_words(chid: u32, gpfifo_va: u64, userd: u64) -> [(u32, u32); 12] {
         (0x30, RAMFC_ACQUIRE),
         (0xf8, 0x1000_3080),
         (0xe8, chid & 0xfff),
-        (0xe4, 0),
+        // Probe33: variant9 sets privileged (libcuda channel e4=0x20).
+        (0xe4, if pb_variant == 9 { 0x20 } else { 0 }),
         (0x08, userd_lo),
         (0x0c, userd_hi),
     ]
@@ -522,7 +523,7 @@ pub fn build_push_words<F: FnMut(u32)>(
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
         }
-        1 => {
+        1 | 9 => {
             for veid in (0..64u32).rev() {
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
@@ -911,7 +912,7 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
     let (lo, hi) = engine_pointer(ctx_va);
     Vram::write32(e, inst + ENGINE_PTR_LO, lo);
     Vram::write32(e, inst + ENGINE_PTR_HI, hi);
-    for (off, value) in ramfc_words(chid, work_va + GPFIFO_OFFSET, userd) {
+    for (off, value) in ramfc_words(chid, work_va + GPFIFO_OFFSET, userd, pb_variant) {
         Vram::write32(e, inst + u64::from(off), value);
     }
     let push_len = write_push_words(

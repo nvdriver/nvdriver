@@ -985,3 +985,10 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   test-only 0x9c=0x100; libcuda-only 0xf4=0x1000, 0xac bit17 (stock-faithful);
   acquire identical (0x7ffff902). Probe32: dump RAMFC key words at promote,
   set 0x9c=0x100.
+
+### Probe32 (67662911, module 2026-12-23-1346) — 0x9c already present; privilege found
+- RAMFC pre-dump at promote (notes 0x4d58_0c90-95): e4=0x20 (libcuda channel
+  PRIVILEGED), 0x9c=0x100 already (fifo path writes it; static diff missed),
+  0xf4/0xac/0xfc/0x218 = 0. Probe32 write was a no-op; stall unchanged.
+- New differentiator: privilege (test e4=0 vs libcuda e4=0x20). Probe33:
+  variant9 = variant1 PB + privileged RAMFC in test channel.

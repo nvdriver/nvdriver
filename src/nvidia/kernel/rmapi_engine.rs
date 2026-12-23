@@ -7643,20 +7643,6 @@ impl Engine for LiveEngine {
                 self.note(0x4d58_0bd6, after);
             }
         }
-        // Probe32 (2026-12-23): RAMFC diff vs working test channel. Dump key
-        // words (0xe4 privileged, 0xf4 config, 0xac, 0xfc veid, 0x218 veid,
-        // 0x9c) then set test-only 0x9c=0x100. Notes 0x4d58_0c90+i pre,
-        // 0x4d58_0c98 = 0x9c readback after.
-        if self.uses_mmu_v1() {
-            for (i, off) in [0xe4u64, 0xf4, 0xac, 0xfc, 0x218, 0x9c].iter().enumerate() {
-                let v = self.pramin_read32(instance.address + off);
-                self.note(0x4d58_0c90 + i as u32, v);
-            }
-            self.pramin_write32(instance.address + 0x9c, 0x100);
-            self.flush_bus();
-            let rb = self.pramin_read32(instance.address + 0x9c);
-            self.note(0x4d58_0c98, rb);
-        }
         status::OK
     }
 
