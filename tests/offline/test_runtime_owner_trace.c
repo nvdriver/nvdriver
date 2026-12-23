@@ -11,6 +11,7 @@
 #error "Worker trace requires active assertions"
 #endif
 
+typedef uint32_t u32;
 struct task_struct { int result; unsigned puts; };
 struct pm_state { bool suspended, resume_failed; };
 struct nv_rs_pci { int id; };
@@ -19,6 +20,10 @@ struct nv_rs_gpu_owner {
     struct task_struct *runtime_task;
     struct pm_state *gpu;
     bool open_removing, aer_recovering;
+    bool runtime_gr_reset_spin;
+    int runtime_gr_reset_rc, runtime_hshub_rc;
+    u32 runtime_hshub_cfg[4];
+    unsigned runtime_gr_reset_done, runtime_hshub_done;
     int runtime_starting;
     int key, runtime_error, runtime_gr_reset_state;
     bool runtime_parked, runtime_started, runtime_stopping, runtime_stop_req;
@@ -38,8 +43,9 @@ static unsigned waits, stop_wakes, stop_waits;
 
 struct scenario {
     const char *name, *expected;
-    int activate, revoke, result;
-    bool unparked;
+    int activate, revoke, cleanup, teardown, result;
+    u32 slots;
+    bool unparked, incomplete, fail_gr, fail_hshub;
     int injected_join, expected_error;
 };
 static const struct scenario *test;
@@ -47,7 +53,9 @@ static const struct scenario *test;
 void record(struct nv_rs_pci *pci, unsigned char tag)
 {
     assert(pci == active->pci && length + 1 < sizeof(trace));
-    assert(api == (strchr("ARLDF", tag) != NULL));
+    if (tag == 'G')
+        assert(active->runtime_gr_reset_state == 2);
+    assert(api == (strchr("ARLDFCSQ", tag) != NULL));
     trace[length++] = tag;
     trace[length] = 0;
 }
@@ -56,6 +64,9 @@ void record(struct nv_rs_pci *pci, unsigned char tag)
 #define nv_rs_gpu_pm_is_suspended(gpu) ((gpu)->suspended)
 #define nv_rs_gpu_pm_has_resume_failed(gpu) ((gpu)->resume_failed)
 #define nv_rs_open_trace(tag) assert(active->runtime_stopped)
+#define spin_lock mutex_lock
+#define spin_unlock mutex_unlock
+#define atomic_set_release smp_store_release
 #define READ_ONCE(x) (x)
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define smp_store_release(p, v) (*(p) = (v))
@@ -142,6 +153,13 @@ static void complete(unsigned *p)
         assert(access == active->runtime_parked);
         assert(active->runtime_error == (access ? 0 : test->unparked ? -EIO : test->result));
         record(active->pci, access ? 'R' : 'E');
+    } else if (p == &active->runtime_gr_reset_done) {
+        assert(active->runtime_gr_reset_spin && !active->runtime_gr_reset_state);
+        assert(active->runtime_gr_reset_rc == (test->fail_gr ? -5 : 0));
+        record(active->pci, 'g');
+    } else if (p == &active->runtime_hshub_done) {
+        assert(!active->runtime_hshub_req && active->runtime_hshub_rc == (test->fail_hshub ? -5 : 0));
+        record(active->pci, 'h');
     } else {
         assert(p == &active->runtime_stop && active->runtime_lock && *p == stop_wakes);
     }
@@ -190,7 +208,7 @@ static void put_task_struct(struct task_struct *task)
     ++task->puts;
 }
 static void schedule_wait(struct nv_rs_gpu_owner *, const int *, bool, unsigned);
-static int mock_hold(struct nv_rs_pci *);
+extern int mock_hold(struct nv_rs_pci *, int, int, u32, int, bool, bool, bool);
 
 static int nv_rs_gpu_first_open(int *key)
 {
@@ -203,7 +221,8 @@ static int nv_rs_gpu_first_open(int *key)
     if (test->unparked)
         return 0;
     mutex_lock(&api);
-    int rc = mock_hold(active->pci);
+    int rc = mock_hold(active->pci, test->activate, test->cleanup, test->slots, test->teardown,
+                       test->incomplete, test->fail_gr, test->fail_hshub);
     mutex_unlock(&api);
     return rc;
 }
@@ -240,31 +259,23 @@ static void schedule_wait(struct nv_rs_gpu_owner *owner, const int *wq, bool pen
         assert(!pending);
         check_reuse(owner);
         break;
-    case 2:
-        assert(!pending);
+    case 2: // competing requests
+        owner->runtime_gr_reset_state = 1;
+        owner->runtime_hshub_req = true;
+        break;
+    case 3:
+        assert(pending && owner->runtime_hshub_req);
+        assert(owner->runtime_gr_reset_done == 1 && !owner->runtime_gr_reset_spin);
+        break;
+    case 4: // model the stop caller while the worker is asleep
+        owner->runtime_gr_reset_state = 1;
+        owner->runtime_hshub_req = true;
+        assert(owner->runtime_hshub_done == 1);
         stop_worker(owner);
         break;
     default:
         assert(false);
     }
-}
-
-static int mock_hold(struct nv_rs_pci *pci)
-{
-    int rc = test->activate;
-    if (!rc) {
-        rc = nv_rs_runtime_park_wait(pci);
-        if (rc > 0) {
-            assert(rc == 2);
-            record(pci, 'T');
-            rc = nv_rs_runtime_park_wait(pci);
-            assert(rc == 0);
-            rc = test->result;
-        }
-    }
-    record(pci, 'D');
-    record(pci, 'F');
-    return rc;
 }
 
 static void check_admission(struct pm_state *pm)
@@ -293,6 +304,7 @@ static void check_admission(struct pm_state *pm)
 static void join_worker(struct nv_rs_gpu_owner *owner, bool removal)
 {
     check_stop_counts(1);
+    assert(owner->runtime_hshub_req && owner->runtime_gr_reset_state == 1);
     assert(owner->runtime_stopping && owner->runtime_task == current && !current->puts);
     assert(!nv_rs_runtime_stop_pending(owner));
     assert(open_gpu_locked(owner) == -ECANCELED);
@@ -318,6 +330,7 @@ static bool run_scenario(struct pm_state *pm, struct nv_rs_pci *target, bool rem
     struct nv_rs_gpu_owner owner = {
         .pci = target, .runtime_task = &worker, .gpu = pm,
         .runtime_error = 1,
+        .runtime_hshub_cfg = {1, 2, 3, 4},
     };
     active = nv_rs_runtime_owners[1] = &owner;
     current = nv_rs_runtime_tasks[1] = &worker;
@@ -344,16 +357,25 @@ static bool run_scenario(struct pm_state *pm, struct nv_rs_pci *target, bool rem
     return parked;
 }
 
-int main(void)
+void run_cases(void)
 {
     static const struct scenario cases[] = {
-        {"park, tick, bounded stop", "ARWTLDFXOJ", .result = 0},
+        {"park, tick, competing wakes, bounded stop", "ARWTGgNHhLDFXOJ", .result = 0},
+        {"GR callback fails", "ARWTGgNHhLDFXOJ", .fail_gr = true},
         {"activation fails", "DFEX", .activate = -16, .result = -16},
         {"revoked before ready", "ADFEX", .revoke = -19, .result = -19},
-        {"worker error precedes join error", "ARWTLDFXOJ",
-         .result = -16, .injected_join = -4, .expected_error = -16},
-        {"late join fails", "ARWTLDFXOJ", .injected_join = -4, .expected_error = -4},
+        {"revoked and cleanup fails", "ADCSQFEX", .revoke = -19, .cleanup = -16,
+         .slots = 0x63, .teardown = -22, .result = -19},
+        {"late cleanup and slots fail", "ARWTGgNHhLDCSQFXOJ", .cleanup = -16, .slots = 0x63,
+         .teardown = -22, .result = -16, .injected_join = -4, .expected_error = -16},
+        {"late slots fail", "ARWTGgNHhLDSQFXOJ", .slots = 0x63, .result = -5, .expected_error = -5},
+        {"stage teardown fails", "ARWTGgNHhLDFXOJ", .teardown = -22, .result = -22, .expected_error = -22},
+        {"late join fails", "ARWTGgNHhLDFXOJ", .injected_join = -4, .expected_error = -4},
         {"unparked success", "EX", .unparked = true},
+        {"incomplete PMU steps", "ARWTGgNHhLDFXOJ", .incomplete = true,
+         .result = -5, .expected_error = -5},
+        {"HSHUB callback fails", "ARWTGgNHhLDFXOJ", .fail_hshub = true},
+        {"revoked and teardown fails", "ADFEX", .revoke = -19, .teardown = -22, .result = -22},
     };
     struct pm_state pm = {0};
     struct nv_rs_pci target = {1}, peer = {2};
@@ -368,5 +390,4 @@ int main(void)
             assert(run_scenario(&pm, &target, true));
         assert(nv_rs_runtime_owners[0] == &sibling && nv_rs_runtime_tasks[0] == &other);
     }
-    return 0;
 }
