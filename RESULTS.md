@@ -1304,3 +1304,10 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - Remaining backwards-diff areas: adapter_start activation (Gen2 gates,
   PRAMIN canary, FB sizing), service_interrupts trap handling,
   channel_alloc tail, uvm tree creation.
+
+### Probe67 — probe66 reverted; on1493 never validated GM200-record on GM204
+- on1493-wt (Dec 15) has no RESULTS and no GM204 cuCtxCreate success
+  record; f17f83ca died at RM_MAP_MEMORY validate_bar1_map rejection
+  (never reached FE dispatch). Its GM200-descriptor use is inherited
+  from the GM200 path, not a validated GM204 choice. Keep GM204 record
+  (4f9b552f flip stands).
