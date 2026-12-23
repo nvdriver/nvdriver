@@ -216,6 +216,29 @@ pub struct ExpansionRomWalk {
     pub declared_extent: Option<usize>,
 }
 
+/// Returns `true` when `npde_ext` does not hold an active NPDE (`"NPDE"`, rev
+/// `0x100`/`0x101`) or its declared 16-bit structure length fits within `bound`.
+fn npde_declared_len_fits(data: &[u8], npde_ext: u32, bound: u32) -> bool {
+    let Ok(sig) = dword(data, npde_ext) else {
+        return false;
+    };
+    if sig != 0x4544_504e {
+        return true;
+    }
+    let Ok(rev) = word(data, npde_ext + 4) else {
+        return false;
+    };
+    if ![0x100, 0x101].contains(&rev) {
+        return true;
+    }
+    let Ok(length) = word(data, npde_ext + 6) else {
+        return false;
+    };
+    npde_ext
+        .checked_add(u32::from(length))
+        .is_some_and(|end| end <= bound)
+}
+
 /// Walks the PCI expansion ROM image chain from offset 0, tracking
 /// `(img0_len, uefi_skip)` for Devinit logical-to-ROM translation.
 ///
@@ -328,11 +351,13 @@ pub fn walk_expansion_rom(data: &[u8], honor_npde: bool) -> ExpansionRomWalk {
             };
             let (next_blocks, last) = if original_bytes != 0 {
                 if npde_ext.checked_add(4).is_some_and(|e| e <= original_end) {
-                    let Ok((nb, nl, _)) =
-                        npde(&data[..original_end as usize], header, blocks, pcir_last)
-                    else {
+                    let img_slice = &data[..original_end as usize];
+                    let Ok((nb, nl, _)) = npde(img_slice, header, blocks, pcir_last) else {
                         break;
                     };
+                    if !npde_declared_len_fits(img_slice, npde_ext, original_end) {
+                        break;
+                    }
                     (nb, nl)
                 } else {
                     (blocks, pcir_last)
@@ -360,7 +385,8 @@ pub fn walk_expansion_rom(data: &[u8], honor_npde: bool) -> ExpansionRomWalk {
             if original_bytes == 0
                 && (pcir_end > next_end
                     || !npde_ext.checked_add(4).is_some_and(|e| e <= next_end)
-                    || npde(&data[..next_end as usize], header, blocks, pcir_last).is_err())
+                    || npde(&data[..next_end as usize], header, blocks, pcir_last).is_err()
+                    || !npde_declared_len_fits(&data[..next_end as usize], npde_ext, next_end))
             {
                 break;
             }
@@ -776,5 +802,36 @@ pub(super) mod tests {
                 declared_extent: None,
             }
         );
+
+        // Strict walk rejects an active NPDE whose declared structure length extends past its
+        // image bound (both nonzero-block `original_end` and zero-block `next_end`), while
+        // `validate()` and the legacy BAR0 walk (`honor_npde = false`) keep their behavior.
+        for pcir_blocks in [1u32, 0] {
+            let mut oversized_npde = std::vec![0u8; 512];
+            put16(&mut oversized_npde, 0x00, 0xaa55);
+            put16(&mut oversized_npde, 0x18, 0x40);
+            put32(&mut oversized_npde, 0x40, 0x5249_4350);
+            put16(&mut oversized_npde, 0x4a, 0x18); // npde_ext = 0x60
+            put16(&mut oversized_npde, 0x50, pcir_blocks);
+            oversized_npde[0x55] = 0x80;
+            put32(&mut oversized_npde, 0x60, 0x4544_504e); // "NPDE"
+            put16(&mut oversized_npde, 0x64, 0x0100); // rev 0x0100
+            put16(&mut oversized_npde, 0x66, 0x01a1); // 0x60 + 0x1a1 = 0x201 > 0x200
+            put16(&mut oversized_npde, 0x68, 1);
+            oversized_npde[0x6a] = 0x80;
+            assert_eq!(declared_extent(&oversized_npde), None);
+            assert_eq!(
+                walk_expansion_rom(&oversized_npde, true),
+                ExpansionRomWalk {
+                    img0_len: 0,
+                    uefi_skip: 0,
+                    declared_extent: None,
+                }
+            );
+            assert_eq!(
+                walk_expansion_rom(&oversized_npde, false).img0_len,
+                (pcir_blocks as usize) * 512
+            );
+        }
     }
 }

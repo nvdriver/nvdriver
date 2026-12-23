@@ -1606,6 +1606,24 @@ mod rom_capture_tests {
         )
         .unwrap();
         assert_eq!((packed_bar0_nosec.sec_code_off, packed_bar0_nosec.sec_code_size), (0, 0));
+
+        // Empty code DMA upload (`imem_load_size == 0`) in ACPI must be rejected so usable
+        // BAR0 fallback wins instead of failing later in `stage_devinit_dma` with `-EINVAL`.
+        let mut empty_code_acpi = std::vec![0u8; 4096];
+        write_pci_rom_header(&mut empty_code_acpi, 0, 8, 0x00, true);
+        write_minimal_devinit_payload(&mut empty_code_acpi, 0x100, 0x0900, 0x0900);
+        empty_code_acpi[desc_phys + 0x14..desc_phys + 0x18]
+            .copy_from_slice(&0u32.to_le_bytes()); // imem_load_size = 0
+        let mut nvgi_bar0 = std::vec![0u8; super::GV100_DEVINIT_PROM_BYTES];
+        nvgi_bar0[0..4].copy_from_slice(b"NVGI");
+        write_minimal_devinit_payload(&mut nvgi_bar0, 0x100, 0x0500, 0x0500);
+        let (fallback_empty, from_acpi_empty) = capture_rom_prom_or_acpi(
+            |reg| read_bar0_word(&nvgi_bar0, reg),
+            |off, dst| read_acpi_slice(&empty_code_acpi, empty_code_acpi.len(), off, dst),
+        )
+        .expect("empty-code ACPI candidate must fall back to usable BAR0 PROM");
+        assert!(!from_acpi_empty);
+        assert_eq!(&fallback_empty.as_slice()[..4], b"NVGI");
     }
 
     #[test]

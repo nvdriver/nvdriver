@@ -539,6 +539,9 @@ fn validate_devinit_pack_layout<'a>(
         .checked_add(0xff)
         .map(|v| v & !0xff)
         .ok_or(Error::OversizedImage)?;
+    if code_sz == 0 || data_sz == 0 {
+        return Err(Error::BadUcodeDesc);
+    }
     if code_sz >= MAX_DEVINIT_DMA_BYTES || data_sz >= MAX_DEVINIT_DMA_BYTES {
         return Err(Error::OversizedImage);
     }
@@ -561,7 +564,14 @@ fn validate_devinit_pack_layout<'a>(
     let scr_end = scr_start
         .checked_add(img.scripts_size as usize)
         .ok_or(Error::BufferTooSmall)?;
-    if data_cap < data_sz || dmem_end > data_sz || tbl_end > data_sz || scr_end > data_sz {
+    if data_cap < data_sz
+        || (img.dmem_load_size != 0 && dmem_end > data_sz)
+        || (img.tables_size != 0 && tbl_end > data_sz)
+        || (img.scripts_size != 0 && scr_end > data_sz)
+        || dmem_end > data_cap
+        || tbl_end > data_cap
+        || scr_end > data_cap
+    {
         return Err(Error::BufferTooSmall);
     }
     if ranges_overlap(dmem_start, dmem_end, tbl_start, tbl_end)
@@ -2109,6 +2119,44 @@ mod tests {
                 packed_no_sec.sec_code_size,
             ),
             (0x200, 0x200, 0, 0)
+        );
+
+        // Empty DMA upload (either `code_sz == 0` or `data_sz == 0`) must be rejected because
+        // `dma_adapter` refuses zero-byte DMA allocations with `-EINVAL`.
+        let mut zero_code = img;
+        zero_code.imem_load_size = 0;
+        zero_code.imem_sec_size = 0;
+        assert!(!devinit_packable(&full_rom, &zero_code));
+        assert_eq!(
+            pack_devinit_buffers(&full_rom, &zero_code, &mut big_code, &mut big_data),
+            Err(Error::BadUcodeDesc)
+        );
+        let mut zero_data = img;
+        zero_data.dmem_load_size = 0;
+        zero_data.tables_size = 0;
+        zero_data.scripts_size = 0;
+        assert!(!devinit_packable(&full_rom, &zero_data));
+        assert_eq!(
+            pack_devinit_buffers(&full_rom, &zero_data, &mut big_code, &mut big_data),
+            Err(Error::BadUcodeDesc)
+        );
+
+        // Empty `tables` / `scripts` regions (`size == 0`) past `data_sz` write no bytes and
+        // remain accepted as long as their offset fits inside `data_cap` (no slice panic).
+        let mut empty_tbl_past = img;
+        empty_tbl_past.tables_size = 0;
+        empty_tbl_past.tables_dmem_off = 0x300;
+        assert!(devinit_packable(&full_rom, &empty_tbl_past));
+        assert!(
+            pack_devinit_buffers(&full_rom, &empty_tbl_past, &mut big_code, &mut big_data).is_ok()
+        );
+        // Still rejected when the empty offset exceeds `data_cap`.
+        let mut empty_tbl_oob = empty_tbl_past;
+        empty_tbl_oob.tables_dmem_off = (MAX_DEVINIT_DMA_BYTES + 0x100) as u32;
+        assert!(!devinit_packable(&full_rom, &empty_tbl_oob));
+        assert_eq!(
+            pack_devinit_buffers(&full_rom, &empty_tbl_oob, &mut big_code, &mut big_data),
+            Err(Error::BufferTooSmall)
         );
     }
 
