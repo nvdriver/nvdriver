@@ -14845,7 +14845,8 @@ int nv_rs_rmapi_node_init(void)
                         "installed; the first open of an AD10x GPU fails until it is\n",
                         nv_rs_profile_version, nv_rs_profile_version);
             if ((sel == 1 || sel == 2) && open_items)
-                pr_warn("nvidia_rs: driver profile %s: %u item(s) of reports/driver-profiles/%s.md not ported yet\n",
+                pr_warn("nvidia_rs: driver profile %s: %u open item(s) not ported or reviewed yet (inherited ones "
+                        "included); `tools/driver_profile.py report %s` lists or reports them\n",
                         nv_rs_profile_version, open_items, nv_rs_profile_version);
             else if (sel == -1)
                 pr_warn("nvidia_rs: ga10x_gsp_rm=%s: no compiled-in driver profile for this release; GA10x keeps "

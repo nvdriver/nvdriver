@@ -137,7 +137,9 @@ adding its id to `analysis/driver-profiles/<release>/reviewed.json`
 (`{"<id>": {"evidence": "<digest from the report>", "note": "what was done, commit"}}`) and running
 `python3 tools/driver_profile.py generate`. The digest covers the data the item was raised on: when a re-extraction
 or another base changes that data, the decision no longer closes the item and it is open again. Until then the profile's `open_items` is non-zero and the
-driver warns when it is selected.
+driver warns when it is selected. The warning names `python3 tools/driver_profile.py report <release>`: for the first profile
+that prints its items, for a later one it writes the report of the items it raised. An item it inherits from its
+base is in the base's report (or the first profile's list) and is closed in that release's `reviewed.json`.
 
 A report compares a release with its base only. What is still open in the base's report (and, in turn, its base's)
 is open in the release as well: `open_items` adds those items, each id once, and they are closed in the

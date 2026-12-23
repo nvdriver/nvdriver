@@ -605,7 +605,10 @@ def cmd_add(args) -> int:
     else:
         generate_if_present()
         print("  first profile: no report")
-        print_first_items(version)
+        # the generation this run published (or a later `add`'s, checked), listed whole
+        with reading_data():
+            check_generation(version)
+            print_first_items(version)
     return 0
 
 
@@ -1758,11 +1761,13 @@ def cmd_report(args) -> int:
     base = args.base or previous(args.release)
     if not base:
         # the first profile: no report file (its sections other than the RPC interface have no base), its items
-        # printed with what `analysis/driver-profiles/<release>/reviewed.json` needs to close them
-        check_generation(args.release)
-        print(f"  {args.release}: first profile, compared with the {RPC_BASE} RPC interface built into nvdriver "
-              f"(no report written)")
-        print_first_items(args.release)
+        # printed with what `analysis/driver-profiles/<release>/reviewed.json` needs to close them; the checked
+        # generation is the one listed (no `add` publishes in between)
+        with reading_data():
+            check_generation(args.release)
+            print(f"  {args.release}: first profile, compared with the {RPC_BASE} RPC interface built into nvdriver "
+                  f"(no report written)")
+            print_first_items(args.release)
         return 0
     write_report(args.release, base)
     return 0
