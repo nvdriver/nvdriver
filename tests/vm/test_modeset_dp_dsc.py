@@ -3632,7 +3632,8 @@ static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{
     c->window_channel_class = mock_caps_win_class;
     return 0;
 }}
-static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return 0; }}
+static int mock_open_gpu_rc = 0;
+static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return mock_open_gpu_rc; }}
 static bool probe_channels, probe_core_unavailable;
 static u32 fail_head, irq_calls, gpu_closes, client_frees, dma_frees;
 static u32 detached_windows, freed_windows, core_frees;
@@ -3929,9 +3930,31 @@ static void test_pre_gsp_and_core_failure_open(void) {{
         assert(dev->refcount == 1U);
     }}
     kms_close_device(dev);
+    dev = NULL;
     assert(gpu_closes == 1U && client_frees == 1U && dma_frees == 2U);
 
-    /* 5. Headless compute GPU (display_present == 0, e.g. Tesla V100): opens cleanly. */
+    /* 5. Display GPU whose nv_rs_modeset_open_gpu() fails (rm_open=false):
+     * scanout open fails closed (-EIO), while render-only open still succeeds
+     * and blocks scanout reuse until closed. */
+    mock_open_gpu_rc = -EBUSY;
+    mock_caps_display_present = 1U;
+    mock_caps_is_gsp_rm = 1U;
+    mock_caps_core_class = 0xc67dU;
+    mock_caps_win_class = 0xc67eU;
+    irq_calls = gpu_closes = client_frees = dma_frees = 0U;
+    assert(kms_open_device(0x4200U, &dev) == -EIO && !dev);
+    assert(!nv_rs_kms_creating && !irq_calls && gpu_closes == 0U);
+    assert(kms_open_render_device(0x4200U, &dev) == 0 && dev != NULL && !dev->rm_open);
+    {{
+        struct nv_rs_kms_device *scanout = NULL;
+        assert(kms_open_device(0x4200U, &scanout) == -EIO && !scanout);
+        assert(dev->refcount == 1U);
+    }}
+    kms_close_device(dev);
+    dev = NULL;
+    mock_open_gpu_rc = 0;
+
+    /* 6. Headless compute GPU (display_present == 0, e.g. Tesla V100): opens cleanly. */
     mock_caps_display_present = 0U;
     mock_caps_is_gsp_rm = 0U;
     mock_caps_core_class = 0xc37dU;

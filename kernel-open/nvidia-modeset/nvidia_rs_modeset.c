@@ -2065,6 +2065,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 						} else {
 							pr_warn("nvidia_rs_modeset: failed to bind core notifier ctxdma (rc=0x%x)\n",
 								bind_st);
+							notify_err = bind_st;
 							notifier_ok = false;
 						}
 					} else {
@@ -2104,23 +2105,32 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 				for (h = 0; core_init_ok && h < head_count; h++) {
 					u32 h_pb_mem = NV_KMS_H_WIN_PB_MEM_BASE + h;
 					u32 h_pb_ctx = NV_KMS_H_WIN_PB_CTX_BASE + h;
+					u32 win_st;
 
 					if (nv_rs_modeset_dma_alloc(dev->gpu_id,
 								    NVDISP_PB_RING_BYTES,
-								    &dev->win_pb[h]) != 0)
+								    &dev->win_pb[h]) != 0) {
+						st = NV_ERR_NO_MEMORY;
 						break;
-					if (nv_rs_modeset_gsp_register_mem(
+					}
+					win_st = nv_rs_modeset_gsp_register_mem(
 						    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
 						    h_pb_mem, 0x003eU,
 						    dev->win_pb[h].dma_addr,
-						    dev->win_pb[h].size, 0, 0) != 0)
+						    dev->win_pb[h].size, 0, 0);
+					if (win_st != 0U) {
+						st = win_st;
 						break;
-					if (nv_rs_modeset_gsp_alloc_ctxdma(
+					}
+					win_st = nv_rs_modeset_gsp_alloc_ctxdma(
 						    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
 						    NV_KMS_H_SUBDEVICE, h_pb_ctx,
 						    h_pb_mem, 0, 0,
-						    dev->win_pb[h].size - 1) != 0)
+						    dev->win_pb[h].size - 1);
+					if (win_st != 0U) {
+						st = win_st;
 						break;
+					}
 					memset(&ch_p, 0, sizeof(ch_p));
 					ch_p.channel_instance = h;
 					ch_p.h_object_buffer = h_pb_ctx;
@@ -2128,11 +2138,12 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 					 * channel never runs, GET stays 0xffffffff and every
 					 * flip fails with -EBUSY in nvdisp_pb_make_room(). */
 					ch_p.p_control = dev->win_pb[h].dma_addr;
-					if (kms_rm_alloc_sized(h_client, NV_KMS_H_NVDISPLAY,
-							       NV_KMS_H_WIN_CH_BASE + h,
-							       dev->caps.window_channel_class,
-							       &ch_p,
-							       sizeof(ch_p)) == 0) {
+					win_st = kms_rm_alloc_sized(h_client, NV_KMS_H_NVDISPLAY,
+								    NV_KMS_H_WIN_CH_BASE + h,
+								    dev->caps.window_channel_class,
+								    &ch_p,
+								    sizeof(ch_p));
+					if (win_st == 0U) {
 						void __iomem *wc;
 
 						dev->win_ready[h] = true;
@@ -2205,6 +2216,7 @@ win_crc_notifier:
 							}
 						}
 					} else {
+						st = win_st;
 						break;
 					}
 					if (dev->caps.cursor_channel_class != 0) {
@@ -2654,7 +2666,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev);
 
 static bool kms_requires_hw_channels(const struct nv_rs_kms_device *dev)
 {
-	return dev->rm_open && dev->caps.display_present &&
+	return dev->caps.display_present &&
 	       dev->caps.core_channel_class != 0U &&
 	       dev->caps.window_channel_class != 0U;
 }

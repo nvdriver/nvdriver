@@ -148,7 +148,10 @@ static u32 g_fake_bar0[0x20000 / 4];
 static u32 g_notify_reg_mem_rc = 0U;
 static u32 g_core_reg_mem_rc = 0U;
 static u32 g_alloc_ctx_rc = 0U;
+static u32 g_bind_ctx_rc = 0U;
 static u32 g_core_alloc_rc = 0U;
+static u32 g_win_fail_head = 0xffffffffU;
+static u32 g_win_alloc_rc = 0U;
 static bool g_dma_alloc_fail_core = false;
 static u32 g_boot_route_calls = 0U;
 
@@ -161,6 +164,9 @@ static u32 kms_rm_alloc_sized(u32 c, u32 p, u32 o, u32 cls, void *param, u32 sz)
     (void)c; (void)p; (void)cls; (void)param; (void)sz;
     if (o == NV_KMS_H_CORE_CH)
         return g_core_alloc_rc;
+    if (g_win_fail_head < NV_RS_KMS_MAX_HEADS &&
+        o == NV_KMS_H_WIN_CH_BASE + g_win_fail_head)
+        return g_win_alloc_rc;
     return 0U;
 }
 static u32 kms_rm_control(u32 c, u32 o, u32 cmd, void *param, u32 sz) {
@@ -198,7 +204,7 @@ static u32 nv_rs_modeset_gsp_alloc_ctxdma(u32 g, u32 c, u32 d, u32 s, u32 ctx,
     return g_alloc_ctx_rc;
 }
 static u32 nv_rs_modeset_gsp_bind_ctxdma(u32 g, u32 c, u32 ch, u32 ctx) {
-    (void)g; (void)c; (void)ch; (void)ctx; return 0U;
+    (void)g; (void)c; (void)ch; (void)ctx; return g_bind_ctx_rc;
 }
 static bool nvdisp_core_is_c9_plus(const struct nv_rs_kms_device *dev) {
     return dev->caps.core_channel_class >= 0xc97dU;
@@ -365,6 +371,61 @@ int main(void) {
     assert(dev.rm_disp_ready);
     assert(g_boot_route_calls == 0U);
     assert(strstr(g_last_done_log, "rc=0x56") != NULL);
+
+    /* 7. Core notifier bind_ctxdma failure (0x56): retains RM bind status in summary rc. */
+    memset(&dev, 0, sizeof(dev));
+    g_last_done_log[0] = '\0';
+    g_notify_reg_mem_rc = 0U;
+    g_core_reg_mem_rc = 0U;
+    g_alloc_ctx_rc = 0U;
+    g_bind_ctx_rc = 0x56U;
+    g_core_alloc_rc = 0U;
+    g_win_fail_head = 0xffffffffU;
+    g_dma_alloc_fail_core = false;
+    g_boot_route_calls = 0U;
+    dev.gpu_id = 0x100U;
+    dev.disp_bar0 = g_fake_bar0;
+    dev.caps.display_present = 1U;
+    dev.caps.is_gsp_rm = 1U;
+    dev.caps.max_heads = 4U;
+    dev.caps.disp_class = 0xc670U;
+    dev.caps.core_channel_class = 0xc67dU;
+    dev.caps.window_channel_class = 0xc67eU;
+    kms_init_rm_display_session(&dev);
+    assert(dev.notify_ready);
+    assert(dev.core_ch_ready);
+    assert(!dev.hw_channels_ready);
+    assert(dev.rm_disp_ready);
+    assert(strstr(g_last_done_log, "rc=0x56") != NULL);
+
+    /* 8. Window 1 RM allocation failure (0x65): records failing status instead of rc=0x0. */
+    memset(&dev, 0, sizeof(dev));
+    g_last_done_log[0] = '\0';
+    g_notify_reg_mem_rc = 0U;
+    g_core_reg_mem_rc = 0U;
+    g_alloc_ctx_rc = 0U;
+    g_bind_ctx_rc = 0U;
+    g_core_alloc_rc = 0U;
+    g_win_fail_head = 1U;
+    g_win_alloc_rc = 0x65U;
+    g_dma_alloc_fail_core = false;
+    g_boot_route_calls = 0U;
+    dev.gpu_id = 0x100U;
+    dev.disp_bar0 = g_fake_bar0;
+    dev.caps.display_present = 1U;
+    dev.caps.is_gsp_rm = 1U;
+    dev.caps.max_heads = 4U;
+    dev.caps.disp_class = 0xc670U;
+    dev.caps.core_channel_class = 0xc67dU;
+    dev.caps.window_channel_class = 0xc67eU;
+    kms_init_rm_display_session(&dev);
+    assert(dev.notify_ready);
+    assert(dev.core_ch_ready);
+    assert(dev.hw_channels_ready);
+    assert(dev.win_ready[0] && !dev.win_ready[1]);
+    assert(g_boot_route_calls == 0U);
+    assert(strstr(g_last_done_log, "rc=0x65") != NULL);
+    g_win_fail_head = 0xffffffffU;
 
     return 0;
 }
