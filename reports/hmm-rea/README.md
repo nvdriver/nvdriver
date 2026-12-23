@@ -214,3 +214,40 @@ Code on `pr/uvm-hmm-h1` (stacked on `pr/uvm-hmm-v2`). Evidence [OGKM 615]; the R
   mode, `uvm_va_space.c:845-850`) that `uvm_hmm_is_enabled(va_space)` also needs, and `migrations_enabled`
   (`uvm_disable_sam_migration`, `UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS`, the `!UVM_CAN_USE_DEVICE_PRIVATE_MEMREMAP_PAGES()` hack).
 
+
+## 10. H2: the VA space's mm (offline)
+
+Code on `pr/uvm-hmm-h2` (stacked on `pr/uvm-hmm-h1`). Evidence [OGKM 615] (`kernel-open/nvidia-uvm/uvm.c`,
+`uvm_va_space_mm.c`, `uvm_va_space.c`, `uvm_user_channel.c`); the REA pass against the closed 615.71.09
+`nvidia-uvm.ko` is still owed.
+
+- `HMM_SUPPORT` (`kernel/uvm_node.rs`) now has `va_space_mm: true`, `pageable_faults: false`. Under a 6xx profile on a
+  kernel with `CONFIG_MMU_NOTIFIER` and `uvm_enable_va_space_mm` (default 1), a VA space outside multi-process sharing
+  mode has an mm association, as in stock. Under 580.178.04 (no profile) nothing changes.
+- **References** (`kernel-open/nvidia/uvm_node.c`, per file handle):
+  - `UVM_INITIALIZE` keeps the creating mm with `mmgrab` (`uvm_va_space_mm_register`, `uvm_va_space_mm.c:182-216`).
+    Stock does this under the mmap write lock together with the VA space's creation; here it follows the core's
+    `UVM_INITIALIZE` under the UVM lock, which is what serializes concurrent initializers. The
+    `__mmu_notifier_register` stock adds for pageable access belongs to H3.
+  - `UVM_MM_INITIALIZE` takes `mmget_not_zero` on that mm, and the call binds it only with that reference
+    (`!mm || !mmget_not_zero(mm)` is `NV_ERR_PAGE_TABLE_NOT_AVAIL`, `uvm.c:110-114`). A bound mm file keeps the user
+    reference and the VA-space file (`fget`); otherwise both are dropped after the locks.
+  - Closing the mm file (`uvm_release_mm`, `uvm.c:231-247`): `nv_rs_uvm_file_mm_shutdown`, then `mmdrop`, `mmput` and
+    `fput`, in stock's order and with no lock held (`mmput` can tear the mm down, which closes this module's VMAs).
+  - Closing a VA-space file whose mm was never bound drops the `mmgrab` (`uvm_va_space_destroy`, `uvm_va_space.c:648-649`).
+- **Core** (`uvm/va_space.rs`):
+  - `VaSpace::bind_mm` is the one `uvm_api_mm_initialize` decision for the host model (`File`) and the kernel's
+    `KernelFile` (the two copies of it are gone); `NV_ERR_IN_USE` is now `status::IN_USE`.
+  - `VaSpace::mm_shutdown` (`uvm_va_space_mm_shutdown`, `uvm_va_space_mm.c:328-427`): `disallow_new_registers`, every
+    user channel stopped and then detached, `user_channels_stopped`, the mm `RELEASED`. A GPU VA space with an
+    unconfirmed stop keeps its channels mapped, as in `remove_gpu_va_space`.
+  - After it, `UVM_REGISTER_GPU` answers `NV_ERR_PAGE_TABLE_NOT_AVAIL` (`uvm_va_space.c:892-896`, after the
+    duplicate check, the GPU released again) and `UVM_REGISTER_CHANNEL` `NV_ERR_INVALID_STATE` (`uvm_user_channel.c:557-558`,
+    before the duplicate check). `UVM_REGISTER_GPU_VASPACE` already needed an alive mm.
+- **Not done in H2, and why:** the replayable fault buffers are not flushed and nothing waits for retainers, because
+  no fault or worker path takes the mm before H3; `nvUvmInterfaceUnsetPageDirectory` stays with the GPU VA space's
+  destruction (it has no effect on accesses outside MPS, and these VA spaces are not MPS servers). Both come with H3.
+- **What changes on the card:** `UVM_MM_INITIALIZE` answers `NV_OK` as stock 615 (was `NV_WARN_NOTHING_TO_DO`), and
+  `UVM_REGISTER_GPU_VASPACE` before it answers `NV_ERR_PAGE_TABLE_NOT_AVAIL`, as stock. `UVM_PAGEABLE_MEM_ACCESS`
+  stays 0 until H3.
+- Tests (core): `kernel_mm_initialize_needs_a_live_mm`, `mm_shutdown_stops_and_detaches_the_channels_and_closes_registration`.
