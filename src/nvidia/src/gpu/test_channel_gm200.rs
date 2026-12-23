@@ -242,6 +242,10 @@ pub const WEDGE_REGS: [u32; 70] = [
 pub const SHADOW_OFFSETS: [u64; 4] = [0x244, 0x248, 0x24c, 0x250];
 pub const REPORT_WEDGE: usize = REPORT_COUNT + 1;
 pub const REPORT_SHADOW: usize = REPORT_WEDGE + WEDGE_REGS.len();
+/// Probe53: full test instance block dump (0x0..0x230 step 4) at run end,
+/// for word-level diff against the libcuda channel instance.
+pub const REPORT_INST: usize = REPORT_SHADOW + 2 * SHADOW_OFFSETS.len();
+pub const INST_DUMP_WORDS: usize = 0x230 / 4;
 /// The TSG holding the test channel. 580 schedules every channel inside a TSG
 /// (runlist TSG header, then the channel entries; preempt by TSG).
 pub const TSG_ID: u32 = 0;
@@ -1267,6 +1271,11 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         e.report(REPORT_SHADOW + i, value);
         let value = Vram::read32(e, ctx + off);
         e.report(REPORT_SHADOW + SHADOW_OFFSETS.len() + i, value);
+    }
+    // Probe53: dump own instance block (pre-teardown) for diff vs libcuda.
+    for i in 0..INST_DUMP_WORDS {
+        let value = Vram::read32(e, inst + 4 * i as u64);
+        e.report(REPORT_INST + i, value);
     }
     for i in 0..MARK_PAYLOADS.len() {
         let value = Vram::read32(e, work + HOST_SEM_OFFSET + (i as u64 + 1) * MARK_STRIDE);

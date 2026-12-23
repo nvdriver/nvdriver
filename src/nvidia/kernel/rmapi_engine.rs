@@ -5873,6 +5873,18 @@ impl LiveEngine {
                             }
                         }
                     }
+                    // Probe53: full libcuda instance-block dump (0x0..0x230)
+                    // once, for word diff vs the test-channel instance.
+                    {
+                        use core::sync::atomic::{AtomicBool, Ordering};
+                        static INSTDUMP_DONE: AtomicBool = AtomicBool::new(false);
+                        if !INSTDUMP_DONE.swap(true, Ordering::Relaxed) {
+                            for i in 0..140u32 {
+                                let w = self.pramin_read32(inst + 4 * u64::from(i));
+                                self.note(0x4d58_0d80 + i, w);
+                            }
+                        }
+                    }
                     // Probe21: retry the PB0 countdown truncation every poll
                     // until it lands (promote may run before libcuda writes PB0).
                     {
