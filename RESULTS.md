@@ -901,3 +901,23 @@ word); disable countdown rewrite to isolate the class-swap variable.
   earlier than the test channel's write-65 point — load/restore state remains
   the open differentiator for the libcuda path. Host restored golden after each
   run (llama active, bindings golden, /health ok, /dev/vfio 755).
+
+### Probe23c/24 — variant=0 trap point; FE force-on inconclusive (2026-12-23)
+- Variant=2 compute-first (same module): compute PASSES end-to-end (step 5,
+  both semaphores) — same-VALUE VEID repeats drain. Libcuda sweep: live CWD
+  tables populated post-load (load does not zero them), object table slots
+  {0xb197,0xb1c0,0xa140,0x902d} (4 slots, PRI beyond), shadow template==slot.
+- Variant=0 compute-first: HANGS. Trap regs pinpoint the wedge: trapped addr
+  0x10248, trapped data 0x33fff = write #65, the first VALUE-changing
+  ref-counter update (VEID 63, VALUE 832->831). So the compute wedge trigger
+  is precisely a VALUE-changing update to a VEID whose previous update is
+  unconsumed; same-value rewrites drain. Graphics-class 0x248 wedges are
+  separate (likely class-invalid method; graphics variant1 hangs identically
+  to variant2, trap data = first write).
+- Probe24: FE power-mode force-on in the test channel (0x404170=0x12 left
+  set) — readback 0 (MODE bits do not read back; engagement unconfirmed),
+  variant=0 still hangs with identical trap. FECS/GPCCS/BE force-clocks were
+  already active in all Dec 23 test runs. Consumer still unidentified;
+  candidates: per-GPC GPCCS processing, FECS ctxsw mailbox path (mbx0/mbx2=1
+  at stall), DS constraint regs (0x405830 is genuine GM20x REA, differs from
+  GV100 trace legitimately).
