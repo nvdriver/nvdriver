@@ -1895,6 +1895,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	u32 sub_params = 0;
 	u32 disp_params = 0;
 	u32 st, h, head_count;
+	bool want_hw_channels;
 	struct nv0073_get_num_heads_params heads_p;
 	ktime_t t_start = ktime_get(), t_mark = t_start;
 
@@ -1971,6 +1972,9 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	head_count = dev->num_heads ? dev->num_heads : dev->caps.max_heads;
 	if (head_count == 0 || head_count > NV_RS_KMS_MAX_HEADS)
 		head_count = 1;
+	want_hw_channels = dev->caps.display_present &&
+			   dev->caps.core_channel_class != 0U &&
+			   dev->caps.window_channel_class != 0U;
 
 	/* Notifier ctxdma: nouveau corec57d_init() programs SET_CONTEXT_DMA_NOTIFIER
 	 * first, before any window/head method; without it the engine rejects the
@@ -1979,37 +1983,50 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	 * window push buffers below: the front end writes this buffer itself, and
 	 * registering it as SYSMEM (0x003e) halved flip event delivery on TU106
 	 * (30 fps instead of 59 fps at 1080p60). */
-	if (dev->caps.display_present &&
-	    nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_NOTIFIER_SIZE, &dev->notify_pb) == 0 &&
-	    nv_rs_modeset_gsp_register_mem(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
-					   NV_KMS_H_SYNC_PB_MEM, 0x0040U,
-					   dev->notify_pb.dma_addr, dev->notify_pb.size,
-					   0, 0) == 0 &&
-	    nv_rs_modeset_gsp_alloc_ctxdma(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
-					   NV_KMS_H_SUBDEVICE, NV_KMS_H_SYNC_PB_CTX,
-					   NV_KMS_H_SYNC_PB_MEM, 0, 0,
-					   dev->notify_pb.size - 1) == 0)
-		dev->notify_ready = true;
-	else if (dev->caps.display_present)
-		pr_warn("nvidia_rs_modeset: display notifier ctxdma setup failed\n");
+	if (dev->caps.display_present) {
+		u32 notify_rc = 0U;
+
+		if (nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_NOTIFIER_SIZE,
+					    &dev->notify_pb) != 0) {
+			notify_rc = 0x59U; /* NV_ERR_NO_MEMORY */
+		} else if ((notify_rc = nv_rs_modeset_gsp_register_mem(
+				    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
+				    NV_KMS_H_SYNC_PB_MEM, 0x0040U,
+				    dev->notify_pb.dma_addr, dev->notify_pb.size,
+				    0, 0)) == 0U &&
+			   (notify_rc = nv_rs_modeset_gsp_alloc_ctxdma(
+				    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
+				    NV_KMS_H_SUBDEVICE, NV_KMS_H_SYNC_PB_CTX,
+				    NV_KMS_H_SYNC_PB_MEM, 0, 0,
+				    dev->notify_pb.size - 1)) == 0U) {
+			dev->notify_ready = true;
+		}
+		if (!dev->notify_ready) {
+			st = notify_rc ? notify_rc : 0x56U;
+			pr_warn("nvidia_rs_modeset: display notifier ctxdma setup failed (rc=0x%x)\n",
+				st);
+		}
+	}
 	KMS_MARK("notifier-ctxdma");
 
 	/* Allocate DMA-coherent Core + per-head Window & CursorImm channels on display GPUs. */
-	if (dev->caps.display_present && dev->caps.core_channel_class != 0 &&
-	    dev->caps.window_channel_class != 0 &&
+	if (want_hw_channels &&
 	    nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_PB_RING_BYTES, &dev->core_pb) == 0) {
 		struct nvdisp_dma_ch_alloc_params ch_p;
 		struct nvdisp_pio_ch_alloc_params cur_p;
 		bool core_init_ok = false;
+		u32 core_rc = 0U;
 
-		if (nv_rs_modeset_gsp_register_mem(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
-						   NV_KMS_H_CORE_PB_MEM, 0x003eU,
-						   dev->core_pb.dma_addr, dev->core_pb.size,
-						   0, 0) == 0 &&
-		    nv_rs_modeset_gsp_alloc_ctxdma(dev->gpu_id, h_client, NV_KMS_H_DEVICE,
-						   NV_KMS_H_SUBDEVICE, NV_KMS_H_CORE_PB_CTX,
-						   NV_KMS_H_CORE_PB_MEM, 0, 0,
-						   dev->core_pb.size - 1) == 0) {
+		if ((core_rc = nv_rs_modeset_gsp_register_mem(
+			     dev->gpu_id, h_client, NV_KMS_H_DEVICE,
+			     NV_KMS_H_CORE_PB_MEM, 0x003eU,
+			     dev->core_pb.dma_addr, dev->core_pb.size,
+			     0, 0)) == 0U &&
+		    (core_rc = nv_rs_modeset_gsp_alloc_ctxdma(
+			     dev->gpu_id, h_client, NV_KMS_H_DEVICE,
+			     NV_KMS_H_SUBDEVICE, NV_KMS_H_CORE_PB_CTX,
+			     NV_KMS_H_CORE_PB_MEM, 0, 0,
+			     dev->core_pb.size - 1)) == 0U) {
 			memset(&ch_p, 0, sizeof(ch_p));
 			ch_p.channel_instance = 0;
 			ch_p.h_object_buffer = NV_KMS_H_CORE_PB_CTX;
@@ -2077,8 +2094,11 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 										  dev->core_put);
 					}
 				}
-				if (!core_init_ok)
+				if (!core_init_ok) {
 					pr_warn("nvidia_rs_modeset: core channel init did not complete\n");
+					if (st == 0U)
+						st = 0xffffU;
+				}
 				for (h = 0; core_init_ok && h < head_count; h++) {
 					u32 h_pb_mem = NV_KMS_H_WIN_PB_MEM_BASE + h;
 					u32 h_pb_ctx = NV_KMS_H_WIN_PB_CTX_BASE + h;
@@ -2204,14 +2224,17 @@ win_crc_notifier:
 				pr_warn("nvidia_rs_modeset: core channel alloc failed rc=0x%x\n", st);
 			}
 		} else {
-			pr_warn("nvidia_rs_modeset: core push buffer setup (register_mem/alloc_ctxdma) failed\n");
+			st = core_rc ? core_rc : 0x56U;
+			pr_warn("nvidia_rs_modeset: core push buffer setup (register_mem/alloc_ctxdma) failed (rc=0x%x)\n",
+				st);
 		}
-	} else if (dev->caps.display_present && dev->caps.core_channel_class != 0 &&
-		   dev->caps.window_channel_class != 0) {
+	} else if (want_hw_channels) {
+		st = 0x59U; /* NV_ERR_NO_MEMORY */
 		pr_warn("nvidia_rs_modeset: core push buffer DMA alloc failed\n");
 	}
 
-	dev->rm_disp_ready = true;
+	if (!want_hw_channels || dev->core_ch_ready)
+		dev->rm_disp_ready = true;
 
 done:
 	pr_info("nvidia_rs_modeset: display session init done: h_client=0x%x notify=%u core=%u win=%u%u%u%u rc=0x%x\n",
@@ -2827,23 +2850,40 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			dev->num_heads = 1;
 	}
 
-	/* 580.178.04 _nv003147kms -> _nv002625kms: a failed Window
-	 * allocation tears down the whole session. Once RM has granted Core,
-	 * every exposed head needs its primary Window. Keep software and
-	 * non-Core devices on their existing paths. Never publish or register
-	 * callbacks for a partial session: another open must be able to retry. */
-	if (dev->core_ch_ready) {
-		for (i = 0; i < (int)dev->num_heads; i++) {
-			if (!dev->win_ready[i]) {
-				pr_warn("nvidia_rs_modeset: gpu_id=%u missing Window for head %d\n",
-					gpu_id, i);
-				break;
+	/* 580.178.04 _nv003147kms -> _nv002625kms: a failed Core or Window
+	 * allocation tears down the whole session. Every exposed display-capable
+	 * hardware GPU with RM channel classes requires initialized Core and
+	 * primary Window channels; pre-GSP GPUs without a hardware channel path
+	 * fail closed here instead of publishing unusable connectors (#2301).
+	 * Keep headless, placeholder, and virtual devices on their existing paths.
+	 * Never publish or register callbacks for a partial session: another open
+	 * must be able to retry. */
+	if (dev->core_ch_ready ||
+	    (dev->rm_open && dev->caps.display_present &&
+	     dev->caps.core_channel_class != 0U &&
+	     dev->caps.window_channel_class != 0U)) {
+		if (dev->core_ch_ready) {
+			for (i = 0; i < (int)dev->num_heads; i++) {
+				if (!dev->win_ready[i]) {
+					pr_warn("nvidia_rs_modeset: gpu_id=%u missing Window for head %d\n",
+						gpu_id, i);
+					break;
+				}
 			}
+		} else {
+			i = 0;
+			pr_warn("nvidia_rs_modeset: gpu_id=%u hardware display channels unavailable (core_class=0x%x is_gsp_rm=%u); failing open\n",
+				gpu_id, dev->caps.core_channel_class,
+				dev->caps.is_gsp_rm);
 		}
 		if (!dev->hw_channels_ready || i != (int)dev->num_heads) {
+			int fail_rc = (!dev->core_ch_ready && !dev->caps.is_gsp_rm)
+					  ? -EOPNOTSUPP : -EIO;
+
+			kms_creating_drop();
 			kms_put_device_locked(dev);
 			mutex_unlock(&nv_rs_kms_open_lock);
-			return -EIO;
+			return fail_rc;
 		}
 	}
 
@@ -3223,7 +3263,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 					    dev->core_put, readl(dev->disp_bar0 + 0x004U));
 	}
 
-	if (dev->disp_bar0) {
+	if (dev->disp_bar0 && dev->rm_disp_ready) {
 		u32 s, hh;
 
 		/* Snapshot the display engine exactly as we hand it back, so the

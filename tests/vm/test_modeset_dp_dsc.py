@@ -3552,7 +3552,7 @@ struct nv_rs_kms_retained_session {{
 struct nv_rs_kms_gpu_caps {{
     u32 gpu_id, max_heads, max_sors, max_windows, generic_page_kind, page_kind_generation, sector_layout;
     u32 core_channel_class, window_channel_class, cursor_channel_class, disp_class;
-    u8 display_present;
+    u8 display_present, is_gsp_rm;
     u64 bar0_phys, bar0_size;
 }};
 struct nv_rs_kms_head_state {{
@@ -3616,20 +3616,37 @@ static u64 atomic64_inc_return(atomic_uint_fast64_t *v) {{ return (u64)atomic_fe
 #define kms_vblank_irq_trampoline NULL
 static void *ioremap(u64 a, unsigned long s) {{ (void)a; (void)s; return NULL; }}
 static void iounmap(void *p) {{ (void)p; }}
-static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{ (void)g; memset(c, 0, sizeof(*c)); c->max_heads = 2; return 0; }}
+static u8 mock_caps_display_present, mock_caps_is_gsp_rm;
+static u32 mock_caps_core_class, mock_caps_win_class;
+static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{
+    (void)g;
+    memset(c, 0, sizeof(*c));
+    c->max_heads = 2;
+    c->display_present = mock_caps_display_present;
+    c->is_gsp_rm = mock_caps_is_gsp_rm;
+    c->core_channel_class = mock_caps_core_class;
+    c->window_channel_class = mock_caps_win_class;
+    return 0;
+}}
 static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return 0; }}
-static bool probe_channels;
+static bool probe_channels, probe_core_unavailable;
 static u32 fail_head, irq_calls, gpu_closes, client_frees, dma_frees;
 static u32 detached_windows, freed_windows, core_frees;
 static void nv_rs_modeset_close_gpu(u32 g, void *p) {{
     (void)g; (void)p;
-    if (probe_channels)
+    if (probe_channels || probe_core_unavailable)
         ++gpu_closes;
 }}
 static bool mock_init_rm_ok = true;
 static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
     if (mock_init_rm_ok)
         d->h_client = 0xc1d00001U;
+    if (probe_core_unavailable) {{
+        d->num_heads = 4U;
+        d->notify_pb.os_handle = &d->notify_pb;
+        d->core_pb.os_handle = &d->core_pb;
+        return;
+    }}
     if (!probe_channels)
         return;
     d->caps.core_channel_class = 0xc67dU;
@@ -3645,7 +3662,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *d) {{
     }}
 }}
 static int nv_rs_modeset_register_irq_callback(int t, u32 g, u32 h, int z, unsigned long f, unsigned long a) {{ (void)t;(void)g;(void)h;(void)z;(void)f;(void)a;
-    if (probe_channels)
+    if (probe_channels || probe_core_unavailable)
         ++irq_calls;
     return -1;
 }}
@@ -3655,7 +3672,7 @@ static void cancel_delayed_work_sync(int *w) {{ (void)w; }}
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{ (void)d;(void)f;(void)h;(void)a; }}
 static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d;(void)e; }}
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{
-    if (probe_channels) {{
+    if (probe_channels || probe_core_unavailable) {{
         assert(b->os_handle && client_frees);
         ++dma_frees;
     }}
@@ -3703,6 +3720,11 @@ static pthread_cond_t sync_c = PTHREAD_COND_INITIALIZER;
 
 static u32 kms_rm_free_status(u32 r, u32 p, u32 o) {{
     (void)r; (void)p;
+    if (probe_core_unavailable) {{
+        assert(!p && o == r);
+        ++client_frees;
+        return mock_free_client_st;
+    }}
     if (probe_channels) {{
         if (o == r) {{
             assert(!p && core_frees);
@@ -3810,6 +3832,7 @@ static void test_partial_window_open(void) {{
         irq_calls = gpu_closes = client_frees = dma_frees = 0;
         detached_windows = freed_windows = core_frees = 0;
         assert(kms_open_device(0x10U, &dev) == -EIO && !dev);
+        assert(!nv_rs_kms_creating);
         assert(list_empty(&nv_rs_kms_devices) && list_empty(&nv_rs_kms_closing_devices));
         assert(!irq_calls && gpu_closes == 1 && client_frees == 1 && core_frees == 1);
         assert(detached_windows == (1U << missing) - 1 && freed_windows == detached_windows);
@@ -3843,8 +3866,52 @@ static void test_partial_window_open(void) {{
     probe_channels = false;
 }}
 
+static void test_pre_gsp_and_core_failure_open(void) {{
+    struct nv_rs_kms_device *dev = NULL;
+
+    /* 1. Pre-GSP Pascal EVO display GPU (#2301): fails closed with -EOPNOTSUPP. */
+    probe_core_unavailable = true;
+    mock_caps_display_present = 1U;
+    mock_caps_is_gsp_rm = 0U;
+    mock_caps_core_class = 0x987dU;
+    mock_caps_win_class = 0x927cU;
+    irq_calls = gpu_closes = client_frees = dma_frees = 0U;
+    assert(kms_open_device(0x4200U, &dev) == -EOPNOTSUPP && !dev);
+    assert(!nv_rs_kms_creating);
+    assert(list_empty(&nv_rs_kms_devices) && list_empty(&nv_rs_kms_closing_devices));
+    assert(!irq_calls && gpu_closes == 1U && client_frees == 1U && dma_frees == 2U);
+
+    /* 2. GSP-RM display GPU where Core channel setup fails before core_ch_ready: -EIO. */
+    mock_caps_is_gsp_rm = 1U;
+    mock_caps_core_class = 0xc67dU;
+    mock_caps_win_class = 0xc67eU;
+    irq_calls = gpu_closes = client_frees = dma_frees = 0U;
+    assert(kms_open_device(0x4200U, &dev) == -EIO && !dev);
+    assert(!nv_rs_kms_creating);
+    assert(list_empty(&nv_rs_kms_devices) && list_empty(&nv_rs_kms_closing_devices));
+    assert(!irq_calls && gpu_closes == 1U && client_frees == 1U && dma_frees == 2U);
+
+    /* 3. Headless compute GPU (display_present == 0, e.g. Tesla V100): opens cleanly. */
+    mock_caps_display_present = 0U;
+    mock_caps_is_gsp_rm = 0U;
+    mock_caps_core_class = 0xc37dU;
+    mock_caps_win_class = 0xc37eU;
+    irq_calls = gpu_closes = client_frees = dma_frees = 0U;
+    assert(kms_open_device(0xb300U, &dev) == 0 && dev != NULL);
+    assert(!nv_rs_kms_creating);
+    kms_close_device(dev);
+    assert(gpu_closes == 1U && client_frees == 1U && dma_frees == 2U);
+
+    probe_core_unavailable = false;
+    mock_caps_display_present = 0U;
+    mock_caps_is_gsp_rm = 0U;
+    mock_caps_core_class = 0U;
+    mock_caps_win_class = 0U;
+}}
+
 int main(void) {{
     test_partial_window_open();
+    test_pre_gsp_and_core_failure_open();
     struct nv_rs_kms_device *old_dev = NULL, *new_dev = NULL;
     pthread_t th;
 
