@@ -426,6 +426,7 @@ pub(crate) fn start(
     }
     let Ok(mut space) = Space::new(Layout {
         big_page_shift: BIG_PAGE_SHIFT,
+        va_base: 0,
         instance_block: base + INSTANCE,
         directory: base + DIRECTORY,
         table: base + TABLE,

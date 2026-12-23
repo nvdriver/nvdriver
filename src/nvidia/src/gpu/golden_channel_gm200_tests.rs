@@ -8,6 +8,7 @@ fn mapped() -> (Space, GoldenMap) {
 }
 
 const LAYOUT: Layout = Layout {
+    va_base: 0,
     big_page_shift: 16,
     instance_block: 0x5_8000_0000,
     directory: 0x5_8000_1000,

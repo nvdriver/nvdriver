@@ -2108,6 +2108,7 @@ fn run_legacy_acr_hs_falcon(
         let Ok(mut space) = nv_rs_core::gpu::pmu_vaspace_v1::Space::new(
             nv_rs_core::gpu::pmu_vaspace_v1::Layout {
                 big_page_shift: 16,
+                va_base: 0,
                 instance_block: GM204_PMU_INSTANCE,
                 directory: GM204_PMU_INSTANCE + 0x1_000,
                 table: GM204_PMU_INSTANCE + 0x1_0000,

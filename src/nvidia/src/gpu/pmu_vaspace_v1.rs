@@ -71,6 +71,13 @@ pub const fn directory_bytes(big_page_shift: u8) -> u64 {
     (entries * 8 + PAGE - 1) & !(PAGE - 1)
 }
 
+/// Probe47: directory bytes for a space whose span starts at `base`.
+pub const fn directory_bytes_at(base: u64, big_page_shift: u8) -> u64 {
+    let limit = base + VA_EXTENT - 1;
+    let entries = (limit >> (big_page_shift as u32 + 10)) + 1;
+    (entries * 8 + PAGE - 1) & !(PAGE - 1)
+}
+
 /// Bytes of one small page table: one 8-byte entry per 4 KiB of the span.
 pub const fn table_bytes(big_page_shift: u8) -> u64 {
     8 << (big_page_shift as u32 - 2)
@@ -81,6 +88,9 @@ pub const fn table_bytes(big_page_shift: u8) -> u64 {
 pub struct Layout {
     /// 16 (64 KiB big pages) or 17 (128 KiB).
     pub big_page_shift: u8,
+    /// Probe47: VA of the span start; 0 = [`va_start`] (stock single-span
+    /// layout). Nonzero puts the span at a libcuda-like high PDE.
+    pub va_base: u64,
     pub instance_block: u64,
     /// [`directory_bytes`] at this address.
     pub directory: u64,
@@ -137,9 +147,14 @@ impl Space {
         if layout.instance_block >= top || layout.directory >= top || layout.table >= top {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        let start = if layout.va_base != 0 {
+            layout.va_base
+        } else {
+            va_start(shift)
+        };
         Ok(Self {
             layout,
-            next: va_start(shift),
+            next: start,
             mappings: [None; MAPPINGS],
         })
     }
@@ -173,7 +188,12 @@ impl Space {
             .ok_or(NvStatus::NOT_SUPPORTED)?;
         let va = self.next;
         let size = (bytes + PAGE - 1) & !(PAGE - 1);
-        let span_end = va_start(self.layout.big_page_shift) * 2;
+        let span_start = if self.layout.va_base != 0 {
+            self.layout.va_base
+        } else {
+            va_start(self.layout.big_page_shift)
+        };
+        let span_end = span_start + va_start(self.layout.big_page_shift);
         if va + size > span_end {
             return Err(NvStatus::NOT_SUPPORTED);
         }
@@ -191,6 +211,11 @@ impl Space {
     /// (0x208, 0x20c), then the root (0x204, 0x200).
     pub fn instance_words(&self) -> [(u64, u32); 4] {
         let shift = self.layout.big_page_shift;
+        let limit = if self.layout.va_base != 0 {
+            self.layout.va_base + VA_EXTENT - 1
+        } else {
+            va_limit(shift)
+        };
         let pdb = encode_inst_pdb(
             ChipId::Gm200,
             self.layout.directory,
@@ -198,7 +223,7 @@ impl Space {
             false,
             shift == 16,
             0,
-            va_limit(shift),
+            limit,
         );
         let base = self.layout.instance_block;
         [
@@ -212,8 +237,12 @@ impl Space {
     /// The directory entry of the first span: small table only, big half
     /// invalid.
     pub fn directory_entry(&self) -> (u64, u64) {
-        let index =
-            va_start(self.layout.big_page_shift) >> (self.layout.big_page_shift as u32 + 10);
+        let start = if self.layout.va_base != 0 {
+            self.layout.va_base
+        } else {
+            va_start(self.layout.big_page_shift)
+        };
+        let index = start >> (self.layout.big_page_shift as u32 + 10);
         let entry = encode_pde_multi(PdeMultiParams {
             aperture_big: PdeAperture::Invalid,
             size: PdeSize::Full,

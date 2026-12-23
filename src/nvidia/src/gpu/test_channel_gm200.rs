@@ -58,7 +58,9 @@ use super::gr_golden::{is_pri_error, Io, GR_STATUS};
 use super::gr_golden_gm200::{commit_global_buffers, Buffers, Sizes};
 use super::legacy_hal::fifo as lfifo;
 use super::legacy_hal::MmioOp;
-use super::pmu_vaspace_v1::{directory_bytes, table_bytes, Backing, Layout, Space};
+use super::pmu_vaspace_v1::{
+    directory_bytes, directory_bytes_at, table_bytes, Backing, Layout, Space,
+};
 use crate::fifo::userd_words;
 use crate::mmu::ramin::Aperture;
 use nv_rs_abi::NvStatus;
@@ -523,7 +525,7 @@ pub fn build_push_words<F: FnMut(u32)>(
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
         }
-        1 | 9 | 10 => {
+        1 | 9 | 10 | 11 => {
             for veid in (0..64u32).rev() {
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
@@ -739,7 +741,14 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
     };
     let mem = (|| {
         let inst = alloc_zeroed(e, 0x1000)?;
-        let dir = alloc_zeroed(e, directory_bytes(BIG_PAGE_SHIFT))?;
+        // Probe47: variant11 puts the space at PDE960 (libcuda-like); the
+        // directory must cover entries up to the limit's PDE.
+        let dir_bytes = if pb_variant == 11 {
+            directory_bytes_at(0xf000_0000, BIG_PAGE_SHIFT)
+        } else {
+            directory_bytes(BIG_PAGE_SHIFT)
+        };
+        let dir = alloc_zeroed(e, dir_bytes)?;
         let table = alloc_zeroed(e, table_bytes(BIG_PAGE_SHIFT))?;
         let ctx = e.alloc(golden.ctx_bytes.div_ceil(0x1000) * 0x1000, 0x1000)?;
         let work = alloc_zeroed(e, WORK_BYTES)?;
@@ -858,6 +867,7 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
 
     let Ok(mut space) = Space::new(Layout {
         big_page_shift: BIG_PAGE_SHIFT,
+        va_base: if pb_variant == 11 { 0xf000_0000 } else { 0 },
         instance_block: inst,
         directory: dir,
         table,
@@ -956,6 +966,7 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
     // the block mapped for the CPU.
     let Ok(mut bar1) = Space::new(Layout {
         big_page_shift: BIG_PAGE_SHIFT,
+        va_base: 0,
         instance_block: b_inst,
         directory: b_dir,
         table: b_table,

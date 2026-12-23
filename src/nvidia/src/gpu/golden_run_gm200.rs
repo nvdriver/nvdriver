@@ -435,6 +435,7 @@ pub fn run<E: Io + Vram>(
         instance_block: inst,
         directory: dir,
         table,
+            va_base: 0,
     };
     let backings = Backings {
         ctx,
