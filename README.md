@@ -40,10 +40,10 @@ userspace**: `libcuda.so`, `nvidia-smi`/NVML, NVENC/NVDEC, Vulkan/OpenGL, PyTorc
 
 | GPU family | Path | Status ([details](docs/PARITY_AND_UNLOCKS.md)) |
 |---|---|---|
-| **Volta** (GV100: Tesla V100, Quadro GV100, Titan V) | pre-GSP, native | Live silicon verified against stock (0-diff); head-to-head numbers in [PERFORMANCE.md](docs/PERFORMANCE.md) |
+| **Volta** (GV100: Tesla V100, Quadro GV100, Titan V) | pre-GSP, native | Tesla V100: live silicon verified against stock (0-diff), head-to-head numbers in [PERFORMANCE.md](docs/PERFORMANCE.md); Quadro GV100 verified on silicon; Titan V not yet tested on silicon |
 | **Ada Lovelace** (AD102–AD107: RTX 4060–4090, L4, L40) | GSP-RM | Live silicon verified on RTX 4060; Stage 2 desktop, video and HDMI audio on RTX 4060 |
 | **Ampere** (GA100, GA102–GA107) | GSP-RM | Community-verified on silicon (RTX A4500, RTX 3080 Ti desktop) |
-| **Turing** (TU102–TU117) | GSP-RM | Community-verified on silicon (RTX 2060/2070, GTX 1650) |
+| **Turing** (TU102–TU117) | GSP-RM | Community-verified on silicon (RTX 2060, GTX 1650; RTX 2070 on stacked integration branches, not bare `master`) |
 | **Blackwell 2** (GB202–GB207: RTX 50, RTX PRO Blackwell) | GSP-RM | Partial hardware coverage |
 | **Pascal** (GP100–GP108) | pre-GSP, native | Partial hardware coverage |
 | **Maxwell 1 / 2** (GM107/GM108, GM200–GM206) | pre-GSP, native | Partial hardware bring-up |
@@ -136,7 +136,10 @@ it mandatory ([docs/KERNEL_COMPAT.md](docs/KERNEL_COMPAT.md)).
 as `615.71.09` gets the Stage 1 entry only). On Ubuntu and Debian it keeps the distribution's entry with the stock
 driver as the default (`GRUB_DEFAULT=saved`, the nvidia_rs entries are one-shot through `grub-reboot`), so a failed
 boot is one reboot away from a working desktop. Elsewhere it leaves `GRUB_DEFAULT` as it is: check that the default
-is the stock entry, and pick it in the GRUB menu after a failed boot if it is not. `tools/reload_stage1.sh` reloads
+is the stock entry, and pick it in the GRUB menu after a failed boot if it is not. Either way the stock entry only
+helps while the stock modules may load: an earlier `./install.sh` with `AUTOLOAD=1` wrote `/etc/modprobe.d/nvdriver.conf`,
+which blacklists them and turns `install nvidia` into `/bin/false`. Before relying on the stock entry, rerun
+`./install.sh` with `AUTOLOAD=0` (or remove that file) and rebuild the initramfs, which may hold a copy of it. `tools/reload_stage1.sh` reloads
 Stage 1 on a running system from an SSH session.
 
 ### Volta (GV100) on bare metal
