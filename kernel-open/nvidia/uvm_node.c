@@ -766,20 +766,26 @@ int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
 /* Most pages one nv_rs_uvm_alloc_insert_pages call takes (the Rust caller's chunk). */
 #define NV_RS_UVM_INSERT_BATCH 64u
 
-/* `count` zeroed order-0 pages into cpu_out (all NULL on entry), inserted at `addr`. High-order blocks are
- * split, so each page is freed on its own by nv_rs_uvm_free_pt_page(); a block that is not free at once is
- * not waited for (no reclaim or compaction), a smaller one is taken. On error the pages already in cpu_out
- * stay the caller's. */
+/* Up to this size a mapping is filled from single pages: they come from the per-CPU lists, while splitting
+ * blocks and merging them again costs more than it saves (measured on a TU102, about even at 16 MiB). */
+#define NV_RS_UVM_SINGLE_PAGES_MAX (16ul << 20)
+
+/* `count` zeroed order-0 pages into cpu_out (all NULL on entry), inserted at `addr`. A mapping over
+ * NV_RS_UVM_SINGLE_PAGES_MAX takes high-order blocks. They are split, so each page is freed on its own by
+ * nv_rs_uvm_free_pt_page(); a block that is not free at once is not waited for (no reclaim or compaction),
+ * a smaller one is taken. On error the pages already in cpu_out stay the caller's. */
 int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 count)
 {
     struct vm_area_struct *vma = vma_ptr;
     struct page *pages[NV_RS_UVM_INSERT_BATCH];
+    bool blocks;
     u32 done = 0, i;
 
     if (!vma || !cpu_out || !count || count > NV_RS_UVM_INSERT_BATCH)
         return -EINVAL;
+    blocks = vma->vm_end - vma->vm_start > NV_RS_UVM_SINGLE_PAGES_MAX;
     while (done < count) {
-        unsigned int order = ilog2(count - done);
+        unsigned int order = blocks ? ilog2(count - done) : 0;
         struct page *head = NULL;
 
         for (; order > 0; order--) {
