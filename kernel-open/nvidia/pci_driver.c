@@ -84,11 +84,11 @@ static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 }
 /* Register reads for the RM API device node: the locked BAR0 read of the PCI lease. The
  * node only reads (rmapi_node.h); the lease reference taken at probe is dropped by it. */
-static int nv_rs_rmapi_read32(void *cookie, u64 offset, u32 *value)
+static int nv_rs_pci_rmapi_read32(void *cookie, u64 offset, u32 *value)
 {
     return nv_rs_pci_read32(cookie, offset, value);
 }
-static void nv_rs_rmapi_release(void *cookie)
+static void nv_rs_pci_rmapi_release(void *cookie)
 {
     nv_rs_pci_put(cookie);
 }
@@ -218,7 +218,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         dev_warn(&pdev->dev, "not listed on the RM API control node (%d)\n", error);
     else {
         if (nv_rs_pci_get(lease) &&
-            nv_rs_rmapi_node_gpu_reader(pdev, nv_rs_rmapi_read32, nv_rs_rmapi_release, lease))
+            nv_rs_rmapi_node_gpu_reader(pdev, nv_rs_pci_rmapi_read32, nv_rs_pci_rmapi_release, lease))
             nv_rs_pci_put(lease);
         nv_rs_rmapi_node_gpu_runtime(pdev, owner);
     }
