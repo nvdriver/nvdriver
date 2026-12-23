@@ -1259,3 +1259,8 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   promote is header-write + WFI + unconditional RAMFC bit16 only; retain
   has NO sema resource. Probe62 aligns ours: unconditional bit16,
   sema resource removed.
+
+### Probe62 (2ce2d17e, module 2026-12-23-1855) — on1493 alignment negative
+- RAMFC+0xac bit16 always set (was gated !mmu_v1) + sema resource removed:
+  libcuda trap unchanged 0x80070000. Probe63 strips promote extras
+  (CB reprogram + image rewrite disabled; main_va map kept).
