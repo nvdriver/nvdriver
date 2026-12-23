@@ -116,7 +116,7 @@ extern int nv_rs_nvkms_surface_register(u64 file_id, u32 device_handle, u32 rm_d
                                         u8 use_fd, s32 plane0_fd, u64 plane0_offset,
                                         u32 plane0_pitch, u64 plane0_size, u32 width,
                                         u32 height, u32 layout, u32 format,
-                                        u64 backing_token, u32 *out_surface_handle);
+                                        u64 backing_token, u8 r620, u32 *out_surface_handle);
 extern int nv_rs_nvkms_surface_unregister(u64 file_id, u32 device_handle, u32 surface_handle,
                                           u8 skip_sync);
 extern int nv_rs_nvkms_surface_grant(u64 owner_file_id, u32 device_handle, u32 surface_handle,
@@ -226,6 +226,8 @@ extern int nv_rs_nvkms_mode_validate(const void *timing, u32 max_w, u32 max_h, u
 extern u32 nv_rs_nvkms_edid_name(const u8 *edid, u32 edid_len, u8 *out_name, u32 out_cap);
 extern u8 nv_rs_nvkms_surface_exists(u64 file_id, u32 device_handle, u32 surface_handle);
 extern int nv_rs_nvkms_validate_flip_580(u64 address, u32 size, u32 device_handle,
+                                         u64 p_flip_head, u32 num_flip_heads);
+extern int nv_rs_nvkms_validate_flip_620(u64 address, u32 size, u32 device_handle,
                                          u64 p_flip_head, u32 num_flip_heads);
 extern int nv_rs_nvkms_event_interest_ok(u64 address, u32 size, u32 mask);
 extern int nv_rs_nvkms_perm_grant(u64 owner_file_id, u32 owner_device_handle, u32 rm_device_id,
@@ -1059,6 +1061,7 @@ EXPORT_SYMBOL(nv_rs_nvkms_mode_validate);
 EXPORT_SYMBOL(nv_rs_nvkms_edid_name);
 EXPORT_SYMBOL(nv_rs_nvkms_surface_exists);
 EXPORT_SYMBOL(nv_rs_nvkms_validate_flip_580);
+EXPORT_SYMBOL(nv_rs_nvkms_validate_flip_620);
 EXPORT_SYMBOL(nv_rs_nvkms_event_interest_ok);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_grant);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_grant_rm_dev);

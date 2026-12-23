@@ -2902,6 +2902,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
     layout: u32,
     format: u32,
     backing_token: u64,
+    r620: u8,
     out_surface_handle: *mut u32,
 ) -> i32 {
     let reg = unsafe { &mut *core::ptr::addr_of_mut!(NVKMS_SURFACES) };
@@ -2919,6 +2920,7 @@ pub unsafe extern "C" fn nv_rs_nvkms_surface_register(
         layout,
         format,
         backing_token,
+        r620 != 0,
     ) {
         Ok(h) => {
             if !out_surface_handle.is_null() {
@@ -3388,6 +3390,26 @@ pub extern "C" fn nv_rs_nvkms_validate_flip_580(
     num_flip_heads: u32,
 ) -> i32 {
     match nv_rs_core::nvkms::validate_flip_580(
+        address,
+        size,
+        device_handle,
+        p_flip_head,
+        num_flip_heads,
+    ) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_nvkms_validate_flip_620(
+    address: u64,
+    size: u32,
+    device_handle: u32,
+    p_flip_head: u64,
+    num_flip_heads: u32,
+) -> i32 {
+    match nv_rs_core::nvkms::validate_flip_620(
         address,
         size,
         device_handle,
