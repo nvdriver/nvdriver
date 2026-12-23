@@ -204,11 +204,13 @@ device aliases are shared, so with a second GPU bound these steps take `/dev/nvi
 ls -d /sys/bus/pci/drivers/nvidia_rs/*:*                # must list only the GPU you are unloading
 sudo bash tools/bind_dev_nodes.sh --list-bound          # must succeed, with no "refusing unrelated mount"
 find /dev -maxdepth 1 -type l \( -name nvidiactl -o -name nvidia-uvm -o -name nvidia-modeset \
-    -o -name 'nvidia[0-9]*' \)                             # must print nothing
+    -o -name 'nvidia[0-9]*' -o -name nvidia-caps \)       # must print nothing
 ```
 
 `--unbind` does not check what is mounted on the `/dev/nvidia*` paths, and it follows symlinks, while
 `--list-bound` does not report them. Do not run it if the second command fails or the third prints a path.
+The third check also covers `/dev/nvidia-caps`: `--unbind` removes the cap nodes inside it and then the
+directory itself, and both follow a symlink.
 Otherwise remove the device aliases, then the companion modules (`./install.sh` may have loaded DRM,
 modeset, peermem or bridge modules), then unbind and unload `nvidia_rs`:
 
