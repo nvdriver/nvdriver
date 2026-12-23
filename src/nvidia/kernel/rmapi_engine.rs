@@ -11950,7 +11950,6 @@ impl Engine for LiveEngine {
     }
 
     fn method_buffers_free(&mut self, _gpu: u32, group: u32) {
-        self.release_tsg_gr_ctx(group, None);
         self.unmap_bar2_method_buffers(Some(group));
         let mut i = 0;
         while i < self.raw_method_bufs.len() {
@@ -13554,6 +13553,49 @@ impl LiveEnginePool {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
+    pub(crate) fn next_removed_pci_slot(
+        &self,
+        gpu_id: u32,
+        start: usize,
+    ) -> Option<(usize, *mut c_void)> {
+        self.engines
+            .iter()
+            .enumerate()
+            .skip(start)
+            .find(|(_, engine)| engine.gpu_id == gpu_id && !engine.removing_pci.is_null())
+            .map(|(idx, engine)| (idx, engine.removing_pci))
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    pub(crate) fn finish_retire_removed_pci_slot(
+        &mut self,
+        slot: usize,
+        gpu_id: u32,
+        pci: *mut c_void,
+    ) {
+        let Some(engine) = self.engines.get_mut(slot) else {
+            return;
+        };
+        if engine.gpu_id != gpu_id || engine.removing_pci != pci {
+            return;
+        }
+        if let Some(mut bar1) = engine.deferred_bar1.take() {
+            bar1.retire_removed();
+        }
+        engine.clear_and_free();
+        engine.bar1_ext_pdb = 0;
+        engine.bar1_ext_pde1 = 0;
+        engine.bar1_ext_dir_end = 0;
+        engine.bar1_ext_bytes = 0;
+        engine.pascal_userd_bar1 = None;
+        engine.pt_quiescence_unconfirmed = false;
+        engine.uvm_lifetime = 0;
+        engine.removing_pci = core::ptr::null_mut();
+        engine.gpu_id = 0;
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
     pub(crate) fn retire_removed_pci(
         &mut self,
@@ -13561,27 +13603,14 @@ impl LiveEnginePool {
         mut drain_dma: impl FnMut(*mut c_void) -> bool,
     ) -> bool {
         let mut drained = true;
-        for engine in &mut self.engines {
-            if engine.gpu_id != gpu_id || engine.removing_pci.is_null() {
-                continue;
-            }
-            if !drain_dma(engine.removing_pci) {
+        let mut start = 0;
+        while let Some((slot, pci)) = self.next_removed_pci_slot(gpu_id, start) {
+            start = slot + 1;
+            if !drain_dma(pci) {
                 drained = false;
                 continue;
             }
-            if let Some(mut bar1) = engine.deferred_bar1.take() {
-                bar1.retire_removed();
-            }
-            engine.clear_and_free();
-            engine.bar1_ext_pdb = 0;
-            engine.bar1_ext_pde1 = 0;
-            engine.bar1_ext_dir_end = 0;
-            engine.bar1_ext_bytes = 0;
-            engine.pascal_userd_bar1 = None;
-            engine.pt_quiescence_unconfirmed = false;
-            engine.uvm_lifetime = 0;
-            engine.removing_pci = core::ptr::null_mut();
-            engine.gpu_id = 0;
+            self.finish_retire_removed_pci_slot(slot, gpu_id, pci);
         }
         drained
     }
