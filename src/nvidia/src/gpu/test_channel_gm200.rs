@@ -563,6 +563,11 @@ pub fn build_push_words<F: FnMut(u32)>(
                 put(&[method(subch, 0x248, 1), 0x0003_3e00 | veid]);
             }
         }
+        11 | 12 | 13 | 14 => {
+            for veid in (0..64u32).rev() {
+                put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
+            }
+        }
         _ => {
             for k in 0..71u32 {
                 put(&[method(subch, 0x248, 1), 0x0003_403f - k]);
@@ -743,10 +748,12 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         let inst = alloc_zeroed(e, 0x1000)?;
         // Probe47: variant11 puts the space at PDE960 (libcuda-like); the
         // directory must cover entries up to the limit's PDE.
-        let dir_bytes = if pb_variant == 11 {
-            directory_bytes_at(0xf000_0000, BIG_PAGE_SHIFT)
-        } else {
-            directory_bytes(BIG_PAGE_SHIFT)
+        let dir_bytes = match pb_variant {
+            11 => directory_bytes_at(0xf000_0000, BIG_PAGE_SHIFT),
+            12 => directory_bytes_at(0x0800_0000, BIG_PAGE_SHIFT),
+            13 => directory_bytes_at(0x4000_0000, BIG_PAGE_SHIFT),
+            14 => directory_bytes_at(0x8000_0000, BIG_PAGE_SHIFT),
+            _ => directory_bytes(BIG_PAGE_SHIFT),
         };
         let dir = alloc_zeroed(e, dir_bytes)?;
         let table = alloc_zeroed(e, table_bytes(BIG_PAGE_SHIFT))?;
@@ -867,7 +874,13 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
 
     let Ok(mut space) = Space::new(Layout {
         big_page_shift: BIG_PAGE_SHIFT,
-        va_base: if pb_variant == 11 { 0xf000_0000 } else { 0 },
+        va_base: match pb_variant {
+            11 => 0xf000_0000,
+            12 => 0x0800_0000,
+            13 => 0x4000_0000,
+            14 => 0x8000_0000,
+            _ => 0,
+        },
         instance_block: inst,
         directory: dir,
         table,
