@@ -1279,3 +1279,8 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - Remaining on1493 divergences: runlist build, golden creation order,
   channel_alloc instance words beyond build_channel, service_interrupts
   trap handling details. Backwards diff continues statically.
+
+### Probe65 — creation alias replay disabled (on1493 alignment)
+- golden_create_gm200: ours-only 1333-entry aliased compute method-init
+  replay at creation gated off (absent in pr1623-on1493). Hypothesis: it
+  poisons the saved image store section.
