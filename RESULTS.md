@@ -1100,3 +1100,10 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   32), and the populate loop skipped the first chunk (round-up bug), so the
   theory was neither confirmed nor refuted. Smoke rc=124 unchanged.
 - Probe46: chunk loop includes first chunk; dumps read big PTE[32].
+
+### Probe45/46 (f56f61af/96592207, modules 1512/1517) — big-PTE theory dead
+- PDE960 big PTE[32] was 0/0 before mapping; populated correctly by
+  uvm_map_range (0x00dc0711 -> slot phys). Smoke unchanged rc=124, trap
+  still 0x80070000 at SET_OBJECT. Big-half preference ruled out.
+- Probe47: variant11 puts the test Space at VA base 0xf0000000 (PDE960,
+  libcuda-like layout) to test VA-layout dependence.
