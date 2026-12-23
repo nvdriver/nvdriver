@@ -88,6 +88,104 @@ impl Environment {
         cpu_va_bits: 48,
         global_status: status::OK,
     };
+
+    /// The environment the stock module has at load, on x86-64 with four-level paging:
+    ///
+    /// - 580.178.04 ([`ModuleConfig::open_module`] false): [`Self::PROPRIETARY_BUILD`].
+    /// - The open module of a 6xx release ([OGKM 615.71.09] `kernel-open/nvidia-uvm/`):
+    ///   - `va_space_mm` is `uvm_va_space_mm_enabled_system()` (`uvm_va_space_mm.c:167-170`):
+    ///     `UVM_CAN_USE_MMU_NOTIFIERS() && uvm_enable_va_space_mm`.
+    ///   - `pageable_memory` is the system-wide half of `uvm_va_space_init_pageable_mem_access_enabled`
+    ///     (`uvm_va_space.c:189-203`): ATS supported and enabled, or `uvm_hmm_is_enabled_system_wide()`
+    ///     (`uvm_hmm.c:130-145`: not `uvm_disable_hmm`, no Confidential Computing,
+    ///     `uvm_va_space_mm_enabled_system()`; constant false without `UVM_IS_CONFIG_HMM()`,
+    ///     `uvm_hmm.h:420-430`). nvidia_rs supports neither ATS (x86-64 GPUs without
+    ///     `atsSupported`) nor Confidential Computing, so both are false here. The per-VA-space half
+    ///     (an mm, no `UVM_INIT_FLAGS_DISABLE_PAGEABLE_ACCESS`) stays with the VA space.
+    pub const fn stock(config: ModuleConfig) -> Self {
+        if !config.open_module {
+            return Self::PROPRIETARY_BUILD;
+        }
+        let va_space_mm = config.mmu_notifiers && config.enable_va_space_mm;
+        let hmm_system_wide = config.config_hmm && !config.disable_hmm && va_space_mm;
+        Self {
+            va_space_mm,
+            pageable_memory: hmm_system_wide,
+            ..Self::PROPRIETARY_BUILD
+        }
+    }
+
+    /// `self` with only what the kernel side implements switched on: a VA space gets an mm only
+    /// with [`HmmSupport::va_space_mm`], and pageable memory needs that and
+    /// [`HmmSupport::pageable_faults`]. Anything else would tell libcuda that `malloc()` memory
+    /// works on the GPU while nothing services its faults.
+    pub const fn limited_to(self, support: HmmSupport) -> Self {
+        let va_space_mm = self.va_space_mm && support.va_space_mm;
+        Self {
+            va_space_mm,
+            pageable_memory: self.pageable_memory && va_space_mm && support.pageable_faults,
+            ..self
+        }
+    }
+}
+
+/// What the stock module's [`Environment`] is decided from when it loads.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModuleConfig {
+    /// The release's `nvidia-uvm.ko` is the open-module build: a 6xx driver profile is active.
+    /// False on the 580.178.04 path, whose proprietary build has no MMU notifiers.
+    pub open_module: bool,
+    /// `UVM_CAN_USE_MMU_NOTIFIERS()` (`uvm_linux.h:121-125`): `CONFIG_MMU_NOTIFIER`.
+    pub mmu_notifiers: bool,
+    /// `UVM_IS_CONFIG_HMM()` (`uvm_linux.h:90-94`): `CONFIG_HMM_MIRROR`, `CONFIG_DEVICE_PRIVATE` and
+    /// `migrate_device_range()` (conftest `NV_MIGRATE_DEVICE_RANGE_PRESENT`).
+    pub config_hmm: bool,
+    /// Module parameter `uvm_enable_va_space_mm` (`uvm_va_space_mm.c:159`, default 1).
+    pub enable_va_space_mm: bool,
+    /// Module parameter `uvm_disable_hmm` (`uvm_hmm.c:29`, default false).
+    pub disable_hmm: bool,
+}
+
+impl ModuleConfig {
+    /// [`Self::mmu_notifiers`] in the word the C side reports (`uvm_node.c`).
+    pub const MMU_NOTIFIERS: u32 = 1 << 0;
+    /// [`Self::config_hmm`].
+    pub const CONFIG_HMM: u32 = 1 << 1;
+    /// [`Self::enable_va_space_mm`].
+    pub const ENABLE_VA_SPACE_MM: u32 = 1 << 2;
+    /// [`Self::disable_hmm`].
+    pub const DISABLE_HMM: u32 = 1 << 3;
+
+    /// The kernel configuration and module parameters from the C side's word, with
+    /// [`Self::open_module`] from the active driver profile.
+    pub const fn from_bits(bits: u32, open_module: bool) -> Self {
+        Self {
+            open_module,
+            mmu_notifiers: bits & Self::MMU_NOTIFIERS != 0,
+            config_hmm: bits & Self::CONFIG_HMM != 0,
+            enable_va_space_mm: bits & Self::ENABLE_VA_SPACE_MM != 0,
+            disable_hmm: bits & Self::DISABLE_HMM != 0,
+        }
+    }
+}
+
+/// The HMM steps nvidia_rs's kernel side implements (`reports/hmm-rea/README.md` §6).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HmmSupport {
+    /// H2: `UVM_MM_INITIALIZE` takes a reference on the caller's mm and tears it down with the
+    /// VA space (`uvm_va_space_mm_register` / `uvm_va_space_mm_unregister`).
+    pub va_space_mm: bool,
+    /// H3: GPU faults on pageable addresses are serviced (`hmm_range_fault()`), and CPU-side
+    /// invalidations reach the GPU mappings (`mmu_interval_notifier`).
+    pub pageable_faults: bool,
+}
+
+impl HmmSupport {
+    /// Neither step: every VA space behaves as under [`Environment::PROPRIETARY_BUILD`].
+    pub const NONE: Self = Self {
+        va_space_mm: false,
+        pageable_faults: false,
+    };
 }
 
 /// `uvm_rm_user_object_t`: an RM object named by the caller.

@@ -27,6 +27,10 @@ endif
 ifeq ($(shell grep -qs 'vma_start_write' $(NV_RS_MM_HEADERS) && echo y),y)
 ccflags-y += -DNV_RS_HAVE_VMA_START_WRITE
 endif
+# migrate_device_range() (6.1): part of stock UVM's UVM_IS_CONFIG_HMM() (conftest NV_MIGRATE_DEVICE_RANGE_PRESENT)
+ifeq ($(shell grep -qs 'migrate_device_range' $(srctree)/include/linux/migrate.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_MIGRATE_DEVICE_RANGE
+endif
 # pin_user_pages() lost its `vmas` argument in 6.5 (stock conftest: NV_PIN_USER_PAGES_HAS_ARGS_VMAS)
 ifeq ($(shell grep -A2 'long pin_user_pages.unsigned long start' $(srctree)/include/linux/mm.h 2>/dev/null | grep -q 'vm_area_struct' && echo y),y)
 ccflags-y += -DNV_RS_PIN_USER_PAGES_HAS_VMAS

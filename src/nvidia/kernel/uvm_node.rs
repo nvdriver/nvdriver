@@ -18,8 +18,8 @@ use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPa
 use nv_rs_core::uvm::status;
 use nv_rs_core::uvm::va_space::{
     Backend, ChannelInfo, ChannelResource, ChannelStop, Environment, ExternalHostMapFailure,
-    GpuProperties, KernelFile, ManagedUnmapReason, Protection, QuarantineOutcome, RmUserObject,
-    TreeHold, UnmapOutcome, Vma, FILE_CHANNELS, FILE_RANGES,
+    GpuProperties, HmmSupport, KernelFile, ManagedUnmapReason, ModuleConfig, Protection, QuarantineOutcome,
+    RmUserObject, TreeHold, UnmapOutcome, Vma, FILE_CHANNELS, FILE_RANGES,
 };
 use nv_rs_core::uvm::{mmu_v2, mmu_v3, tools};
 
@@ -5469,6 +5469,35 @@ mod r620_table {
     pub(super) fn va_space_gone(_: u32, _: u64) {}
 }
 
+/// The kernel configuration and stock module parameters `uvm_node.c` reported at load
+/// ([`ModuleConfig::from_bits`]); 0 until then.
+static MODULE_CONFIG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// The HMM steps of `reports/hmm-rea/README.md` §6 this kernel side implements. Neither H2 (the VA
+/// space's mm) nor H3 (GPU faults on pageable addresses) is here yet, so every VA space keeps the
+/// 580.178.04 behaviour (`UVM_PAGEABLE_MEM_ACCESS` 0, `UVM_MM_INITIALIZE` `NV_WARN_NOTHING_TO_DO`)
+/// whatever the profile and kernel would give stock; each step switches its half on here. Until then the stock
+/// switches `uvm_enable_va_space_mm` and `uvm_disable_hmm` are accepted (a modprobe.d line written for stock loads)
+/// and have no effect, which `uvm_node.c` reports for a non-default value.
+const HMM_SUPPORT: HmmSupport = HmmSupport::NONE;
+
+/// Called once by `nv_rs_uvm_node_init` before the device node exists: the `ModuleConfig` bits.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_set_module_config(bits: u32) {
+    MODULE_CONFIG.store(bits, core::sync::atomic::Ordering::Release);
+}
+
+/// The environment of every UVM request: what the stock module of the active release has on this
+/// kernel with these parameters ([`Environment::stock`]; 580.178.04 without a driver profile),
+/// limited to [`HMM_SUPPORT`].
+fn environment() -> Environment {
+    let config = ModuleConfig::from_bits(
+        MODULE_CONFIG.load(core::sync::atomic::Ordering::Acquire),
+        nv_rs_core::profile::active().is_some(),
+    );
+    Environment::stock(config).limited_to(HMM_SUPPORT)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_uvm_file_size() -> usize {
     mem::size_of::<UvmFile>()
@@ -5626,7 +5655,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
         let rc = with_rmapi_lock(|| {
             match (&mut *file).ioctl(
-                &Environment::PROPRIETARY_BUILD,
+                &environment(),
                 &mut backend,
                 command,
                 slice,
@@ -5830,7 +5859,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
             shared_rw,
             same_mm,
         };
-        let rc = match (&mut *file).mmap(&Environment::PROPRIETARY_BUILD, &mut backend, &desc) {
+        let rc = match (&mut *file).mmap(&environment(), &mut backend, &desc) {
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };
@@ -6121,6 +6150,25 @@ fn retire_page_trees(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HMM H1 end to end: whatever `uvm_node.c` reports (every ModuleConfig bit, `nv_rs_uvm_set_module_config`) and
+    /// whether a driver profile is active, [`environment`] keeps the 580.178.04 behaviour (no VA-space mm, no pageable
+    /// access) while no HMM step is implemented, and is exactly the stock mapping limited to that.
+    #[test]
+    fn environment_keeps_the_580_behaviour_while_no_hmm_step_is_implemented() {
+        for profile in [None, Some(0)] {
+            nv_rs_core::profile::select(profile);
+            for bits in 0..16 {
+                nv_rs_uvm_set_module_config(bits);
+                let env = environment();
+                assert!(!env.va_space_mm && !env.pageable_memory, "profile {profile:?} bits {bits:#x}");
+                let config = ModuleConfig::from_bits(bits, nv_rs_core::profile::active().is_some());
+                assert_eq!(env, Environment::stock(config).limited_to(HmmSupport::NONE));
+            }
+        }
+        nv_rs_core::profile::select(None);
+        nv_rs_uvm_set_module_config(0);
+    }
 
     std::thread_local! {
         static PT_ALLOC_OOM: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
