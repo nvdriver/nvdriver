@@ -7522,6 +7522,51 @@ impl Engine for LiveEngine {
             // VAs are unmapped in the runtime PDB. Dump the save area
             // (0x904..) then rewrite golden base words to runtime VAs.
             // Notes: 0x4d58_0d00+i = ctx+0x8f0+4i dump; 0d20/21/22 = rewrite counts.
+            // Probe50 (2026-12-23): slot-vs-template full-image compare at
+            // promote (CE/PRAMIN copy integrity). Header words excluded.
+            // Notes: 0x4d58_0cb0 = mismatch count, 0cb1 = first offset,
+            // 0cb2 = slot word, 0cb3 = template word.
+            {
+                use core::sync::atomic::{AtomicU32, Ordering};
+                static COMPARES: AtomicU32 = AtomicU32::new(0);
+                if COMPARES.fetch_add(1, Ordering::Relaxed) < 2 {
+                    if let Some(slot) = self
+                        .tsg_gr_ctxs
+                        .iter()
+                        .find(|s| s.active && s.group_id == group)
+                        .map(|s| s.vram)
+                    {
+                        let size = self.gr_ctx_sizes[0].size;
+                        let skip = |off: u64| {
+                            matches!(off, 0x10 | 0x14 | 0x18 | 0x1c | 0x20 | 0x28 | 0x2c | 0xf4 | 0xf8)
+                        };
+                        let mut count = 0u32;
+                        let mut first_off = 0xffff_ffffu32;
+                        let mut first_slot = 0u32;
+                        let mut first_tmpl = 0u32;
+                        let mut off = 0u64;
+                        while off + 4 <= size {
+                            if !skip(off) {
+                                let a = self.pramin_read32(slot + off);
+                                let b = self.pramin_read32(self.gr_ctx_vram + off);
+                                if a != b {
+                                    count += 1;
+                                    if first_off == 0xffff_ffff {
+                                        first_off = off as u32;
+                                        first_slot = a;
+                                        first_tmpl = b;
+                                    }
+                                }
+                            }
+                            off += 4;
+                        }
+                        self.note(0x4d58_0cb0, count);
+                        self.note(0x4d58_0cb1, first_off);
+                        self.note(0x4d58_0cb2, first_slot);
+                        self.note(0x4d58_0cb3, first_tmpl);
+                    }
+                }
+            }
             // Probe35: disabled (never A/B'd since probe9; suspect for libcuda
             // SET_OBJECT trap). None => dump+rewrite skipped.
             if let Some(ctx) = None::<u64> {
