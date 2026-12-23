@@ -767,8 +767,8 @@ int nv_rs_uvm_insert_page(void *vma_ptr, u64 addr, void *cpu_ptr)
 #define NV_RS_UVM_INSERT_BATCH 64u
 
 /* Up to this size a mapping is filled from single pages: they come from the per-CPU lists, while splitting
- * blocks and merging them again costs more than it saves (measured on a TU102, about even at 16 MiB). */
-#define NV_RS_UVM_SINGLE_PAGES_MAX (16ul << 20)
+ * blocks and merging them again costs more than it saves (measured on a TU102 at 2 and 4 MiB; blocks win at 16). */
+#define NV_RS_UVM_SINGLE_PAGES_MAX (8ul << 20)
 
 /* `count` zeroed order-0 pages into cpu_out (all NULL on entry), inserted at `addr`. A mapping over
  * NV_RS_UVM_SINGLE_PAGES_MAX takes high-order blocks. They are split, so each page is freed on its own by
