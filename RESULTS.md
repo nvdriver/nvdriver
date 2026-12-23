@@ -1156,3 +1156,9 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   execution (nothing saved) and resubmit status extraction was
   misaligned. Probe52 (variant19): execute entry0 fully, then verified
   preempt+resubmit, then entry1 minimal PB.
+
+### Probe51 (838bc403, module 2026-12-23-1601) — vacuous preempt
+- Variant18 passes, but its preempt+resubmit ran before any PB execution
+  (nothing saved) and status extraction was misaligned. Probe52
+  (variant19): execute entry0 fully first, then verified
+  preempt+resubmit, then a minimal entry1.

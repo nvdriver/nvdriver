@@ -450,6 +450,19 @@ pub fn build_push_words<F: FnMut(u32)>(
     // VEIDs, mark1, GR release, mark2. The driver waits for entry0's host
     // release, delays, then rings PUT=2 — seconds between the two writes
     // to the same VEID. Pass => drain is merely slow; hang => never drains.
+    // Probe52: entry1 (second GPFIFO entry after a verified preempt cycle):
+    // SET_OBJECT + GR semaphore release to the caller's (alt) semaphore VA.
+    if pb_variant == 20 {
+        put(&[method(subch, 0, 1), class]);
+        put(&[
+            method(subch, 0x1b00, 4),
+            (gr_sem_va >> 32) as u32 & 0xff,
+            gr_sem_va as u32,
+            GR_PAYLOAD,
+            0x1000_0000,
+        ]);
+        return at;
+    }
     if pb_variant == 6 {
         put(&host(host_sem_va, HOST_PAYLOAD, HOST_RELEASE));
         put(&mark(0));
@@ -525,7 +538,7 @@ pub fn build_push_words<F: FnMut(u32)>(
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
         }
-        1 | 9 | 10 | 11 | 15 | 17 | 18 => {
+        1 | 9 | 10 | 11 | 15 | 17 | 18 | 19 => {
             for veid in (0..64u32).rev() {
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
@@ -964,6 +977,19 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         Vram::write32(e, work + GPFIFO_OFFSET + 8, entry1[0]);
         Vram::write32(e, work + GPFIFO_OFFSET + 12, entry1[1]);
     }
+    if pb_variant == 19 {
+        let push_len1 = write_push_words(
+            e,
+            work + PUSH_OFFSET + 0x2000,
+            work_va + GR_SEM_OFFSET + 0x1000,
+            work_va + HOST_SEM_OFFSET,
+            class,
+            20,
+        );
+        let entry1 = gpfifo_entry(work_va + PUSH_OFFSET + 0x2000, push_len1 as u32);
+        Vram::write32(e, work + GPFIFO_OFFSET + 8, entry1[0]);
+        Vram::write32(e, work + GPFIFO_OFFSET + 12, entry1[1]);
+    }
     let tsg = const { tsg_header(TSG_ID, 1) };
     let rl = lfifo::encode_runlist_channel_v1([0, 0, (inst as u32) | chid, (inst >> 32) as u32]);
     for (i, w) in [tsg[0], tsg[1], rl[0], rl[1]].into_iter().enumerate() {
@@ -1143,7 +1169,36 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
             if ok {
                 out.step = 4;
             }
-            if out.step != 4 && pb_variant != 18 {
+            if ok && pb_variant == 19 {
+                // Probe52: entry0 fully executed. Verified preempt/save +
+                // reload cycle (firmware saves FE state into the slot image
+                // at preempt; restore at resubmit), then entry1 (minimal
+                // SET_OBJECT + alt semaphore). SET_OBJECT trap here =>
+                // save/restore corruption (the libcuda mechanism candidate).
+                Io::write32(e, PFIFO_PREEMPT, PREEMPT_TSG | TSG_ID);
+                let preempted = poll(e, PFIFO_PREEMPT, 1 << 20, 0);
+                e.report(REPORT_COUNT, u32::from(preempted));
+                for _ in 0..100 {
+                    e.delay_us(10_000);
+                }
+                let mut resubmitted = true;
+                for op in lfifo::encode_runlist_submit_mmio((runlist >> 12) as u32, 0, 2, RUNLIST) {
+                    resubmitted &= exec(e, op);
+                }
+                e.report(REPORT_PROBE + 8, u32::from(resubmitted));
+                let _loaded = poll(e, 0x40_9b00, 1 << 31, 1 << 31);
+                let cur9b = Io::read32(e, 0x40_9b00);
+                e.report(REPORT_PROBE + 9, cur9b);
+                let _ = e.bar1_write32(gp_put, 2);
+                e.flush();
+                let (ok3, v3) = poll_vram(e, work + GR_SEM_OFFSET + 0x1000, GR_PAYLOAD);
+                out.gr_sem = v3;
+                e.report(REPORT_PROBE + 5, v3);
+                if !ok3 {
+                    out.step = 3;
+                }
+            }
+            if out.step != 4 && pb_variant != 18 && pb_variant != 19 {
                 // Probe39: wait for the trap latch, then the exact stock
                 // sequence (`_nv032696rm` + `_nv033529rm`): FIFO access off
                 // (both bits), read trap regs, W1C intr, FIFO on. Loop <=8x.
