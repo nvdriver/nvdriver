@@ -1183,3 +1183,11 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   Stock sets bit30 too (sysmem PB is stock), so it is a bystander.
 - GPCCS-written fetch-state words (inst+0x50..0x60, +0x74, nonzero only
   in libcuda instance) are the next unsampled suspect area.
+
+### Suspect #1/#3 audit (Dec 23) — fetch-state words + PTE flags innocent
+- Libcuda-only inst words +0x50..0x60 decode as active PBDMA fetch
+  descriptors (+0x54 = GP_BASE>>12, +0x5c low = PB0 length 0xb4);
+  test zeros are post-teardown timing. +0x74=0xbab0cf0d unknown stamp.
+- Sysmem PTE flags audit clean vs pr1623 (kind 0=pitch, VOL=0 cached,
+  SysMemCoh, privilege set). Remaining: inter-channel preempt (untested
+  cleanly), handler bit-cases for SET_OBJECT trap class.
