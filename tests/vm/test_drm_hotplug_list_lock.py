@@ -32,6 +32,8 @@ struct nv_rs_drm_device {
     u32 evo_resume_retries, evo_rebuild_retries;
     u64 user_commit_gen;
     void *evo_suspend_task;
+    u64 evo_suspend_gen;
+    bool evo_suspend_gen_valid;
     nv_rs_drm_atomic_state_t *suspend_state;
     struct drm_device *dev;
     struct nv_rs_drm_crtc crtcs[2];

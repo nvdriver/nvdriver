@@ -522,6 +522,8 @@ struct nv_rs_drm_device {
 	bool evo_resume_committing;
 	bool evo_resume_hw_failed;
 	struct task_struct *evo_suspend_task;
+	u64 evo_suspend_gen;
+	bool evo_suspend_gen_valid;
 	struct mutex evo_poll_lock;
 	struct nv_rs_kms_connector_info evo_poll_conns[NV_RS_KMS_MAX_CONNECTORS];
 	u32 evo_poll_count;
@@ -4132,6 +4134,16 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 					cancel_delayed_work(&nv_dev->evo_resume_work);
 				nv_rs_drm_atomic_state_put(stale);
 			}
+		} else if (commit_ret == 0 && nv_dev &&
+			   READ_ONCE(nv_dev->evo_suspend_task) == current) {
+			/* Capture user_commit_gen inside drm_atomic_helper_suspend()'s
+			 * modeset-lock window so a commit that completed before suspend
+			 * acquired the modeset locks (and is included in the snapshot)
+			 * does not spuriously invalidate the snapshot at publication. */
+			mutex_lock(&nv_dev->suspend_lock);
+			nv_dev->evo_suspend_gen = nv_dev->user_commit_gen;
+			nv_dev->evo_suspend_gen_valid = true;
+			mutex_unlock(&nv_dev->suspend_lock);
 		}
 		return commit_ret;
 	}
@@ -6929,6 +6941,8 @@ static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 			nv_dev->evo_rebuild_retries = 0;
 			need_snap = (nv_dev->suspend_state == NULL);
 			suspend_gen = nv_dev->user_commit_gen;
+			nv_dev->evo_suspend_gen = suspend_gen;
+			nv_dev->evo_suspend_gen_valid = false;
 			mutex_unlock(&nv_dev->suspend_lock);
 			if (need_snap) {
 				nv_rs_drm_atomic_state_t *st;
@@ -6938,10 +6952,14 @@ static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 				WRITE_ONCE(nv_dev->evo_suspend_task, NULL);
 
 				if (!IS_ERR(st)) {
+					u64 expected_gen;
+
 					mutex_lock(&nv_dev->suspend_lock);
+					expected_gen = nv_dev->evo_suspend_gen_valid ?
+						       nv_dev->evo_suspend_gen : suspend_gen;
 					if (!nv_dev->suspend_state &&
 					    !READ_ONCE(nv_dev->removing) &&
-					    nv_dev->user_commit_gen == suspend_gen) {
+					    nv_dev->user_commit_gen == expected_gen) {
 						nv_dev->suspend_state = st;
 						nv_dev->evo_resume_retries = 0;
 						st = NULL;
