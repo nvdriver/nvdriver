@@ -1519,6 +1519,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INSUFFICIENT_RESOURCES;
             }
         }
+        self.classes
+            .rebind_copied_context_dma(obj.client, obj.handle);
         if src_entry.kind == Kind::VaSpace {
             let st = self
                 .classes
@@ -5523,6 +5525,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         };
         if self.classes.insert_entry(sem_entry).is_err() {
@@ -5579,6 +5582,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             };
             if self.classes.insert_entry(max_entry).is_err() {
@@ -6117,6 +6121,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .is_err()
@@ -6341,6 +6346,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
+        self.classes
+            .rebind_copied_context_dma(obj.client, obj.handle);
         // an imported 0xde object is another reference to the exported one, as a `NV_ESC_RM_DUP_OBJECT` copy is,
         // reached through the export's own reference (the exported handle may be gone or reused by now)
         let st = match exp.rusd_ref {
@@ -6627,6 +6634,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     check_i += 1;
                 }
                 let mut i = 0u16;
+                let mut result = status::OK;
                 while i < num_objects {
                     let slot_idx = index + i;
                     if self.exports.find_slot(fd_owner, slot_idx).is_none() {
@@ -6645,12 +6653,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 set_word(params, 8 + 4 * usize::from(i), h_obj);
                                 params[0x208 + usize::from(i)] = obj_type;
                             }
-                            Err(st) => return st,
+                            Err(st) => {
+                                result = st;
+                                break;
+                            }
                         }
                     }
                     i += 1;
                 }
-                status::OK
+                // A context DMA imported before its memory in this batch binds only once that
+                // memory is in (`import_slot` bound it to none): every object imported so far.
+                for k in 0..usize::from(i) {
+                    if params[0x208 + k] != 0 {
+                        self.classes
+                            .rebind_copied_context_dma(request.client, word(params, 8 + 4 * k));
+                    }
+                }
+                result
             }
             _ => status::NOT_SUPPORTED,
         }
@@ -8378,6 +8397,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -9019,6 +9039,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -9077,6 +9098,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -9101,6 +9123,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -9273,6 +9296,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -9352,6 +9376,7 @@ mod version_negotiation_tests {
                     ctxdma_flags: 0,
                     ctxdma_offset: 0,
                     ctxdma_limit: 0,
+                    ctxdma_memory_id: 0,
                     is_notifier: false,
                 })
                 .unwrap();
@@ -9376,6 +9401,7 @@ mod version_negotiation_tests {
                     ctxdma_flags: 0,
                     ctxdma_offset: 0,
                     ctxdma_limit: 0,
+                    ctxdma_memory_id: 0,
                     is_notifier: false,
                 })
                 .unwrap();
