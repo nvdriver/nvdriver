@@ -516,6 +516,12 @@ pub fn build_push_words<F: FnMut(u32)>(
     // 6 repeats VEID 63..58 SAME VALUE 832 (variant A, hangs). Word =
     // (VALUE<<8)|VEID.
     match pb_variant {
+        8 => {
+            // Probe31: variant1 PB shape (64 fresh); replay skipped in run_class.
+            for veid in (0..64u32).rev() {
+                put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
+            }
+        }
         1 => {
             for veid in (0..64u32).rev() {
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
@@ -1040,7 +1046,12 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         // Bring-up probe: replay the aliased compute method-init list with this
         // channel's ctx current (after load, before the doorbell) — if the FE
         // method store is per-context, the compute entries land in this ctx.
-        replay_alias_list(e, alias_list);
+        // Probe31: pb_variant 8 = variant1 PBshape but SKIP the pre-doorbell
+        // replay. If compute then traps like libcuda (method 0), the FE
+        // method store is per-ctx and loaded copies start empty.
+        if pb_variant != 8 {
+            replay_alias_list(e, alias_list);
+        }
         let gp_put = u64::from(chid) * USERD_BYTES + u64::from(lfifo::USERD_GP_PUT_OFFSET);
         let _ = e.bar1_write32(gp_put, 1);
         e.flush();

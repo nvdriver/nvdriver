@@ -962,3 +962,14 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   wedge forever, same-value repeats drain.
 - Probe30: add trap regs (0x400704/708/40060c) + FE_METHOD_ADDR to the shared
   sweep so the libcuda channel's own wedge method is named at its first poll.
+
+### Probe30 (8d29e7b5, module 2026-12-23-1333) — libcuda FE trap datum
+- Variant=1 compute-first: test compute PASSES (Dec22 replicated). Libcuda PUT=1
+  spins rc=124; poll sweep fires first poll: trapped addr (0x400704) =
+  0x80070000, trapped data = 0, GR pending (0x40060c) = 0, FE_METHOD_ADDR =
+  0x0085b1c0 (probe20 promote alias replay latch).
+- nvgpu trap fields: method = bits[13:2], subch = bits[18:16]. Clean test
+  wedge 0x10248 = subch1/method0x248 exact. Libcuda 0x80070000 decodes
+  method 0 (SET_OBJECT) with bit31 set and subch field 7 (invalid) — libcuda
+  FE traps at class bind/bundle fetch in the loaded ctx, a different point
+  than the test VALUE-change wedge. Matches probe28's perturbed signature.
