@@ -9,13 +9,14 @@ import argparse
 import hashlib
 import io
 import json
-import os
 from pathlib import Path
 import re
 import subprocess
 import sys
 import tarfile
 import tempfile
+
+from ensure_host_rlibs import resolve_rustc
 
 ROOT = Path(__file__).resolve().parents[1]
 SNAPSHOT = "rm/super_surface_post_init.bin"
@@ -109,13 +110,14 @@ def read_capture(raw, expected_sha256):
 
 
 def decode_surface(surface):
+    rustc = str(resolve_rustc(None))
     libs = Path(subprocess.check_output(
-        [sys.executable, "tools/ensure_host_rlibs.py"], cwd=ROOT, text=True
+        [sys.executable, "tools/ensure_host_rlibs.py", "--rustc", rustc], cwd=ROOT, text=True
     ).strip())
     with tempfile.TemporaryDirectory() as tmp:
         reader = Path(tmp) / "vf_capture"
         subprocess.run([
-            os.environ.get("RUSTC", "rustc"), "--edition=2024", "-Dwarnings",
+            rustc, "--edition=2024", "-Dwarnings",
             "-L", f"dependency={libs}", "--extern", f"nv_rs_core={libs}/libnv_rs_core.rlib",
             "tools/check_gv100_vf_capture.rs", "-o", reader,
         ], cwd=ROOT, check=True)
