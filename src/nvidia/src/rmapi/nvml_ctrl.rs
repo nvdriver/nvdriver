@@ -4650,7 +4650,7 @@ fn prom_vfield_fuse(
 /// `Some(true)`: Fan Cooler Table is present with at least one entry of type `1` or `2`.
 /// `Some(false)`: `BIT 'P'` v2 omits slot `0x58` (`size < 0x5c`), slot `0x58` is `0`, or no entry
 /// has type `1` or `2` (passive/headless boards).
-/// `None`: no `BIT 'P'` v2 token in PROM, or an unmodelled/truncated Fan Cooler Table.
+/// `None`: no `BIT 'P'` v2 token, an invalid/truncated table, or an oversized table with a cooler.
 #[inline(never)]
 pub fn read_prom_vbios_fan_cooler_built(mut rd32: impl FnMut(u64) -> u32) -> Option<bool> {
     const FAN_COOLER_SLOT: u32 = 22 * 4;
@@ -4836,11 +4836,10 @@ impl PerfGroupTable {
     /// (`ACTIVE_PWM`) build a cooler; type 0 (`INVALID`) and other types are skipped.
     fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
         const MAX_FAN_SLOTS: u32 = 32;
-        // Stock divergence SD-85: refuse oversized or truncated declarations before using any entry.
+        // Stock divergence SD-85: preflight the declared extent before inspecting entries.
         if self.version & 0xf0 != 0x10
             || self.header_size < 4
             || self.entry_size < 0x16
-            || self.count > MAX_FAN_SLOTS
             || !crate::gpu::rom_bit::table_extent_fits(
                 PROM_BYTES as usize,
                 self.ptr as usize,
@@ -4851,7 +4850,9 @@ impl PerfGroupTable {
         {
             return None;
         }
-        self.any_entry_type(rd32, |t| t == 1 || t == 2)
+        let built = self.any_entry_type(rd32, |t| t == 1 || t == 2)?;
+        // Passive rows consume no slots. Keep confirmed passivity on fully bounded tables.
+        (!built || self.count <= MAX_FAN_SLOTS).then_some(built)
     }
 }
 
@@ -7304,6 +7305,12 @@ mod tests {
         );
         prom[0x303] = 33;
         assert_eq!(read_prom_vbios_fan_cooler_built(prom_reader(&prom)), None);
+
+        prom[0x304 + 31 * 0x16] = 0;
+        assert_eq!(
+            read_prom_vbios_fan_cooler_built(prom_reader(&prom)),
+            Some(false)
+        );
 
         // The final declared entry misses the window by one byte, even though entry 0 is active.
         let near = PROM_BYTES - (4 + 2 * 0x16) + 1;

@@ -574,13 +574,13 @@ a new entry starts at SD-26.
 
 ## VBIOS Fan 2.x admission
 
-### SD-85 — Fan Cooler Table count and extent are checked before entry classification
+### SD-85 — Fan Cooler Table extent is checked before classification
 
 - **Stock**: 580.178.04 `_nv000199rm` dispatches to `_nv013029rm`, which reads entries individually, skips non-cooler types and attempts insertion at each active entry's slot (loop at `0x2b4402`, insertion at `0x2b43f0`).
-- **nvdriver**: Rejects a declared count above the 32 slots of the cooler group or an extent outside the PROM window before returning an active-cooler result.
-- **Why**: An active prefix cannot establish the validity of an oversized or truncated declaration.
+- **nvdriver**: Rejects an extent outside the PROM window before inspecting entries. A fully bounded table with no supported active types is confirmed passive at any count. A table above 32 rows with an active type returns unknown.
+- **Why**: An active prefix cannot establish a valid cooler group from an oversized or truncated declaration. Confirmed passivity suppresses the legacy PWM fallback.
 - **Stock's likely reason**: The stock loop constructs objects as it reads them and can report failures during the walk.
-- **Suspect it when**: A malformed cooler table falls back to unclassified fan capability even though an early entry is active.
+- **Suspect it when**: A truncated table or an oversized table with an active entry falls back to unclassified fan capability.
 - **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PerfGroupTable::fan_coolers_built`).
 - **Status**: Open.
 
