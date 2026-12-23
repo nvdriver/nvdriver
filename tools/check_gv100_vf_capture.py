@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -110,7 +111,12 @@ def read_capture(raw, expected_sha256):
 
 
 def decode_surface(surface):
-    rustc = str(resolve_rustc(None))
+    caller_dir = Path.cwd()
+    os.chdir(ROOT)
+    try:
+        rustc = str(resolve_rustc(None))
+    finally:
+        os.chdir(caller_dir)
     libs = Path(subprocess.check_output(
         [sys.executable, "tools/ensure_host_rlibs.py", "--rustc", rustc], cwd=ROOT, text=True
     ).strip())
