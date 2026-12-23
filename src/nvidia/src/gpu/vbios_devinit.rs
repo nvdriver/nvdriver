@@ -475,12 +475,26 @@ fn copy_bytes(dst: &mut [u8], src: &[u8]) {
 
 /// Exact `_nv000288rm` DMA buffer packer for `buf_code` (`vbios+0x1670`) and
 /// `buf_data` (`vbios+0x1678`).
-pub fn pack_devinit_buffers(
-    rom: &[u8],
+struct ValidatedDevinitPack<'a> {
+    code_sz: usize,
+    data_sz: usize,
+    code_dst_start: usize,
+    code_dst_end: usize,
+    dmem_end: usize,
+    tbl_end: usize,
+    scr_end: usize,
+    imem_src: &'a [u8],
+    dmem_src: &'a [u8],
+    tables_src: &'a [u8],
+    scripts_src: &'a [u8],
+}
+
+fn validate_devinit_pack_layout<'a>(
+    rom: &'a [u8],
     img: &DevinitImage,
-    code_buf: &mut [u8],
-    data_buf: &mut [u8],
-) -> Result<PackedDevinit, Error> {
+    code_cap: usize,
+    data_cap: usize,
+) -> Result<ValidatedDevinitPack<'a>, Error> {
     let code_sz = ((img.imem_load_size as usize).wrapping_add(0xff)) & !0xff;
     let data_raw = (img.dmem_load_size as usize)
         .saturating_add(img.tables_size as usize)
@@ -493,7 +507,7 @@ pub fn pack_devinit_buffers(
     let code_dst_end = code_dst_start
         .checked_add(img.imem_load_size as usize)
         .ok_or(Error::BufferTooSmall)?;
-    if code_buf.len() < code_sz || code_dst_end > code_buf.len() {
+    if code_cap < code_sz || code_dst_end > code_cap {
         return Err(Error::BufferTooSmall);
     }
     let dmem_end = (img.dmem_phys_base as usize)
@@ -505,11 +519,7 @@ pub fn pack_devinit_buffers(
     let scr_end = (img.scripts_dmem_off as usize)
         .checked_add(img.scripts_size as usize)
         .ok_or(Error::BufferTooSmall)?;
-    if data_buf.len() < data_sz
-        || dmem_end > data_buf.len()
-        || tbl_end > data_buf.len()
-        || scr_end > data_buf.len()
-    {
+    if data_cap < data_sz || dmem_end > data_cap || tbl_end > data_cap || scr_end > data_cap {
         return Err(Error::BufferTooSmall);
     }
 
@@ -537,13 +547,45 @@ pub fn pack_devinit_buffers(
         .and_then(|end| rom.get(img.scripts_rom_off..end))
         .ok_or(Error::Truncated)?;
 
-    zero_bytes(&mut code_buf[..code_sz]);
-    copy_bytes(&mut code_buf[code_dst_start..code_dst_end], imem_src);
-
-    zero_bytes(&mut data_buf[..data_sz]);
-    copy_bytes(
-        &mut data_buf[img.dmem_phys_base as usize..dmem_end],
+    Ok(ValidatedDevinitPack {
+        code_sz,
+        data_sz,
+        code_dst_start,
+        code_dst_end,
+        dmem_end,
+        tbl_end,
+        scr_end,
+        imem_src,
         dmem_src,
+        tables_src,
+        scripts_src,
+    })
+}
+
+/// Returns whether `img` passes the same DMA size, destination-bounds, and ROM
+/// slice-bounds validation that [`pack_devinit_buffers`] enforces for cold POST.
+pub fn devinit_packable(rom: &[u8], img: &DevinitImage) -> bool {
+    validate_devinit_pack_layout(rom, img, MAX_DEVINIT_DMA_BYTES, MAX_DEVINIT_DMA_BYTES).is_ok()
+}
+
+pub fn pack_devinit_buffers(
+    rom: &[u8],
+    img: &DevinitImage,
+    code_buf: &mut [u8],
+    data_buf: &mut [u8],
+) -> Result<PackedDevinit, Error> {
+    let layout = validate_devinit_pack_layout(rom, img, code_buf.len(), data_buf.len())?;
+
+    zero_bytes(&mut code_buf[..layout.code_sz]);
+    copy_bytes(
+        &mut code_buf[layout.code_dst_start..layout.code_dst_end],
+        layout.imem_src,
+    );
+
+    zero_bytes(&mut data_buf[..layout.data_sz]);
+    copy_bytes(
+        &mut data_buf[img.dmem_phys_base as usize..layout.dmem_end],
+        layout.dmem_src,
     );
     if let Some(bs_off) = img.boot_status_dmem_off {
         if let Some(z) = (bs_off as usize).checked_add(8) {
@@ -553,17 +595,17 @@ pub fn pack_devinit_buffers(
         }
     }
     copy_bytes(
-        &mut data_buf[img.tables_dmem_off as usize..tbl_end],
-        tables_src,
+        &mut data_buf[img.tables_dmem_off as usize..layout.tbl_end],
+        layout.tables_src,
     );
     copy_bytes(
-        &mut data_buf[img.scripts_dmem_off as usize..scr_end],
-        scripts_src,
+        &mut data_buf[img.scripts_dmem_off as usize..layout.scr_end],
+        layout.scripts_src,
     );
 
     Ok(PackedDevinit {
-        code_buf_size: code_sz as u32,
-        data_buf_size: data_sz as u32,
+        code_buf_size: layout.code_sz as u32,
+        data_buf_size: layout.data_sz as u32,
         non_sec_code_off: img.imem_phys_base,
         non_sec_code_size: img.imem_load_size.wrapping_sub(img.imem_sec_size),
         sec_code_off: img

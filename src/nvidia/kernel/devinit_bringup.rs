@@ -805,11 +805,12 @@ fn read_prom_image(
 
 #[inline(never)]
 fn rom_has_devinit_payload(bytes: &[u8], from_acpi: bool) -> bool {
-    if from_acpi {
-        vbios_devinit::parse_devinit_from_acpi_rom(bytes).is_ok()
+    let parsed = if from_acpi {
+        vbios_devinit::parse_devinit_from_acpi_rom(bytes)
     } else {
-        vbios_devinit::parse_devinit_from_rom(bytes).is_ok()
-    }
+        vbios_devinit::parse_devinit_from_rom(bytes)
+    };
+    parsed.is_ok_and(|img| vbios_devinit::devinit_packable(bytes, &img))
 }
 
 /// Captures the VBIOS image from BAR0 PROM (`0x300000`) when its first word carries a
@@ -1551,6 +1552,50 @@ mod rom_capture_tests {
             },
         );
         assert_eq!(bar0_oom.err(), Some(-12));
+
+        // An ACPI image whose parsed Devinit descriptor exceeds `MAX_DEVINIT_DMA_BYTES`
+        // (`OversizedImage` in `pack_devinit_buffers`) must also be rejected in favor of
+        // a usable BAR0 fallback (and fail with `-5` when BAR0 is unmapped).
+        let mut acpi_oversized = std::vec![0u8; 0x1_2000]; // 72 KiB (144 * 512 B)
+        write_pci_rom_header(&mut acpi_oversized, 0, 144, 0x00, true);
+        write_minimal_devinit_payload(&mut acpi_oversized, 0x100, 0x0900, 0x0900);
+        let desc_phys = 0x0900 + 0x100;
+        acpi_oversized[desc_phys + 0x14..desc_phys + 0x18]
+            .copy_from_slice(&0x0001_0000u32.to_le_bytes()); // imem_load_size == 64 KiB
+        let parsed_ov = vbios_devinit::parse_devinit_from_acpi_rom(&acpi_oversized)
+            .expect("parser alone accepts 64 KiB IMEM inside a 72 KiB ROM");
+        assert!(!vbios_devinit::devinit_packable(&acpi_oversized, &parsed_ov));
+        let (fallback_oversized, from_acpi_ov) = capture_rom_prom_or_acpi(
+            |reg| {
+                let off = (reg - rom::PROM_BASE) as usize;
+                Ok(u32::from_le_bytes(bar0[off..off + 4].try_into().unwrap()))
+            },
+            |off, dst| {
+                let start = off as usize;
+                let end = start + dst.len();
+                if end > acpi_oversized.len() {
+                    return Err(AcpiRomReadError::Status(0xffff));
+                }
+                dst.copy_from_slice(&acpi_oversized[start..end]);
+                Ok(())
+            },
+        )
+        .expect("oversized ACPI Devinit payload must fall back to usable BAR0 PROM");
+        assert!(!from_acpi_ov);
+        assert_eq!(&fallback_oversized.as_slice()[..4], b"NVGI");
+        let unmapped_oversized = capture_rom_prom_or_acpi(
+            |_| Ok(0),
+            |off, dst| {
+                let start = off as usize;
+                let end = start + dst.len();
+                if end > acpi_oversized.len() {
+                    return Err(AcpiRomReadError::Status(0xffff));
+                }
+                dst.copy_from_slice(&acpi_oversized[start..end]);
+                Ok(())
+            },
+        );
+        assert_eq!(unmapped_oversized.err(), Some(-5));
     }
 
     #[test]
