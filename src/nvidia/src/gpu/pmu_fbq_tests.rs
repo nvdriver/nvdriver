@@ -2168,6 +2168,8 @@ fn detach_wait_drains_corrupt_late_rail_set_at_expiry() {
     assert_eq!(transport.cancelled_offset(1), None);
     assert!(transport.sequence_in_use(1));
     assert_eq!(transport.fixed_surface_owner(rail), Some(1));
+    transport.shut_down();
+    assert!(transport.has_lost_voltage_authority());
 }
 
 fn live_voltage_request() -> [u8; crate::gpu::pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE] {
@@ -2252,6 +2254,7 @@ fn live_voltage_late_retirement_releases_only_the_cleanly_retired_sequence() {
     assert!(transport.has_unretired_voltage_set() && transport.is_fixed_surface_held(rail));
     transport.shut_down();
     assert!(!transport.has_unretired_voltage_set() && !transport.is_fixed_surface_held(rail));
+    assert!(transport.has_lost_voltage_authority());
 }
 
 #[test]
@@ -2266,17 +2269,161 @@ fn execute_drains_corrupt_late_live_voltage_with_irregular_evidence() {
     );
     enqueue_raw(&mut io.inner, &reply_message(2, (0, 0, 3, 0, 0, 0, 4)));
     io.irqstat = pmu_irq_service::BIT_MESSAGE;
+    let outcome = transport.execute_outcome(&mut io, &mut live_voltage_request());
     assert_eq!(
-        run_checked(&mut transport, &mut io, &mut live_voltage_request()),
-        (
-            outcome_of(Ok(NvStatus::OK), true, ReplyCopy::CallerFull, true),
-            PmuFanLoadReply::Uncertain(0x8000_0000),
-        )
+        outcome,
+        outcome_of(Ok(NvStatus::OK), true, ReplyCopy::CallerFull, true)
+    );
+    assert_eq!(
+        classify_pmu_fan_load_reply(outcome, transport.has_failed()),
+        PmuFanLoadReply::Uncertain(0x8000_0000)
     );
     assert_eq!(transport.irregular_messages, 1);
     assert_eq!(transport.cancelled_mask, 1 << 1);
     assert!(transport.has_unretired_voltage_set());
     assert_eq!(command_free(&transport), held);
+}
+
+#[test]
+fn combined_voltage_acquire_waits_one_pass_for_each_remaining_owner() {
+    let (mut io, mut transport) = EventModel::gated();
+    let rail = FixedSurface::VoltRailSet;
+    assert_eq!(transport.try_acquire_voltage_set(&mut io), Ok(NvStatus::OK));
+    assert_eq!(io.inner.passes, 0);
+    timeout_live_voltage(&mut io.inner, &mut transport);
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut io, rail),
+        Ok(NvStatus::OK)
+    );
+    io.inner.trace.clear();
+    assert_eq!(transport.try_acquire_voltage_set(&mut io), Ok(STATE_IN_USE));
+    assert_eq!(io.inner.trace, ["irq"]);
+
+    timeout_rail_set(&mut io.inner, &mut transport);
+    let passes = io.inner.passes;
+    enqueue_raw(&mut io.inner, &reply_message(1, (0, 0, 1, 0, 0, 1, 4)));
+    io.irqstat = pmu_irq_service::BIT_MESSAGE;
+    assert_eq!(
+        transport.try_acquire_voltage_set(&mut io),
+        Err(INVALID_STATE)
+    );
+    assert_eq!(transport.cancelled_mask, 0b110);
+    for (seq, status, owner) in [(1, STATE_IN_USE, Some(2)), (2, NvStatus::OK, None)] {
+        inject_reply(&mut io.inner, seq, u16::from(seq) + 1);
+        io.irqstat = pmu_irq_service::BIT_MESSAGE;
+        assert_eq!(transport.try_acquire_voltage_set(&mut io), Ok(status));
+        assert_eq!(transport.fixed_surface_owner(rail), owner);
+        assert!(!transport.has_unretired_voltage_set());
+    }
+    assert_eq!(io.irqsclr_writes, [pmu_irq_service::BIT_MESSAGE; 2]);
+    assert_eq!(io.inner.passes, passes);
+    assert_eq!(io.inner.published_lpq.len(), 2);
+    assert!(!transport.has_unretired_voltage_mutation_or_rail_set());
+    assert_eq!(transport.cancelled_mask, 0);
+}
+
+#[test]
+fn voltage_authority_lost_on_dirty_shutdown_stays_lost_on_same_transport() {
+    use crate::gpu::pmu_volt::{build_volt_rail_get_voltage_rpc, VOLT_RAIL_ENTRY_BYTES};
+    use FixedSurface as Fs;
+
+    // None uses real cancelled commands. Some marks the modeled active command done or pending.
+    for (live, group, pending_done) in [
+        (false, false, None),
+        (true, false, None),
+        (false, true, None),
+        (true, true, None),
+        (true, false, Some(false)),
+        (false, true, Some(false)),
+        (true, false, Some(true)),
+    ] {
+        let (mut model, mut transport) = roomy_transport();
+        leave_unanswered(&mut model, &mut transport, Queue::High, 1);
+        if let Some(done) = pending_done {
+            let mut io = EventModel::new(model);
+            arm_active_lpq_pending(&mut io, &mut transport, 0);
+            let pending = transport.pending.as_mut().unwrap();
+            pending.sequence = 2;
+            pending.live_voltage_set = live;
+            pending.fixed_surface = group.then_some(Fs::VoltRailSet);
+            pending.done = done;
+            model = io.inner;
+        } else {
+            if live {
+                timeout_live_voltage(&mut model, &mut transport);
+            }
+            if group {
+                timeout_rail_set(&mut model, &mut transport);
+            }
+        }
+        let lost = (live || group) && pending_done != Some(true);
+        let want = if lost {
+            Err(INVALID_STATE)
+        } else {
+            Ok(NvStatus::OK)
+        };
+        assert!(!transport.has_lost_voltage_authority());
+        for number in 1..=2 {
+            transport.shut_down();
+            assert_eq!(transport.cancelled_mask, 0);
+            assert_eq!(transport.pending, None);
+            assert_eq!(transport.fixed_surface_owners, u64::MAX);
+            assert!(!transport.has_unretired_voltage_set() && !transport.has_failed());
+            assert_eq!(transport.has_lost_voltage_authority(), lost);
+            assert_eq!(
+                transport.try_acquire_voltage_set(&mut model),
+                if lost { want } else { Ok(NOT_READY) }
+            );
+
+            (model, _) = ready();
+            model.registers.insert(MSGQ_TAIL, 0);
+            assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+            model.trace.clear();
+            assert_eq!(transport.try_acquire_voltage_set(&mut model), want);
+            assert_eq!(
+                transport.try_acquire_fixed_surface(&mut model, Fs::VoltRailSet),
+                want
+            );
+            for surface in Fs::RELEASE_BEFORE_RETIRE
+                .into_iter()
+                .chain([Fs::VoltRailStatus])
+            {
+                assert_eq!(
+                    transport.try_acquire_fixed_surface(&mut model, surface),
+                    Ok(NvStatus::OK)
+                );
+            }
+            let rejected = outcome_of(Err(INVALID_STATE), false, ReplyCopy::None, false);
+            if lost {
+                assert_eq!(
+                    transport.execute_outcome(&mut model, &mut live_voltage_request()),
+                    rejected
+                );
+                assert_eq!(
+                    transport.execute_with_scratch_outcome(
+                        &mut model,
+                        Queue::Low,
+                        &mut rail_set_request(),
+                        VOLT_RAIL_ENTRY_BYTES,
+                        Some(Fs::VoltRailSet)
+                    ),
+                    rejected
+                );
+            }
+            let mut raw = build_pmu_fan_load_rpc(true);
+            assert_eq!(
+                transport.execute_outcome(&mut model, &mut raw),
+                outcome_of(Err(NOT_SUPPORTED), false, ReplyCopy::None, false)
+            );
+            assert_eq!(raw, build_pmu_fan_load_rpc(true));
+            assert!(model.trace.is_empty() && model.published_lpq.is_empty());
+            model.replies = vec![(1, 1, number, 0, 0, 0, 4)];
+            assert_eq!(
+                transport.execute_outcome(&mut model, &mut build_volt_rail_get_voltage_rpc(0)),
+                outcome_of(Ok(NvStatus::OK), true, ReplyCopy::CallerFull, false)
+            );
+        }
+    }
 }
 
 /// Fixed-surface ownership attaches strictly at `cancel_published`: answered
@@ -3041,6 +3188,7 @@ fn fixed_surface_all_four_variants_retire_independently_and_clear_on_shut_down()
     }
     t.shut_down();
     assert!(!t.is_ready() && all_held(&t, [false; 4]));
+    assert!(!t.has_lost_voltage_authority());
 }
 
 #[test]

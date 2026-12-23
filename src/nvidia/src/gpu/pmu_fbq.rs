@@ -524,8 +524,15 @@ struct Pending {
 }
 
 impl Pending {
-    fn is_mutating_voltage(&self) -> bool {
-        self.live_voltage_set || self.fixed_surface == Some(FixedSurface::VoltRailSet)
+    const fn is_mutating_voltage_command(
+        live_voltage_set: bool,
+        fixed_surface: Option<FixedSurface>,
+    ) -> bool {
+        live_voltage_set || matches!(fixed_surface, Some(FixedSurface::VoltRailSet))
+    }
+
+    const fn is_mutating_voltage(&self) -> bool {
+        Self::is_mutating_voltage_command(self.live_voltage_set, self.fixed_surface)
     }
 }
 
@@ -635,6 +642,12 @@ pub struct Transport {
     /// `0xff` = unowned). The scalar keeps `Transport::default()` free of
     /// aggregate `memcpy`/`memset` lowering in the kernel object.
     fixed_surface_owners: u64,
+    /// Sticky same-object latch set when `shut_down` clears an active or
+    /// cancelled live `0x0e/0x02` `VOLT_SET_VOLTAGE` or `VoltRailSet` command
+    /// without confirmed retirement (stock divergence SD-36). Never cleared by
+    /// `receive_init`; does not mark generic `failed` and does not prove
+    /// cross-session retirement on a newly constructed `Transport`.
+    voltage_authority_lost: bool,
     /// The elements of each command queue, indexed by `Queue`.
     elements: [Elements; 2],
     /// The region command was accepted (OBJACR+37d).
@@ -691,6 +704,7 @@ impl Default for Transport {
             cancelled_off: [core::hint::black_box(0); SEQUENCES as usize],
             cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
             fixed_surface_owners: u64::MAX,
+            voltage_authority_lost: false,
             elements: [Elements::default(); 2],
             region_sent: false,
             build: [[0; BUILD_FIELD_BYTES]; 2],
@@ -778,36 +792,98 @@ impl Transport {
         self.cancelled_volt_set_mask != 0
     }
 
-    /// Ensures `surface` is not still held by an unretired cancelled command
-    /// before the caller writes into that fixed super-surface region.
+    /// Returns whether `shut_down` on this `Transport` instance previously
+    /// cleared an active or cancelled live `VOLT_SET_VOLTAGE` (`0x0e/0x02`) or
+    /// `FixedSurface::VoltRailSet` command without confirmed retirement
+    /// (stock divergence SD-36).
     ///
-    /// When `surface` is held, runs at most one non-blocking interrupt service
-    /// pass (if `Io::interrupt_pass()` reports a pending PMU interrupt) so an
-    /// already-queued late reply can retire the cancelled owner, then rechecks
-    /// ownership. Does not start a timeout wait or publish any command.
-    pub fn try_acquire_fixed_surface<S: Io>(
+    /// Sticky across `shut_down` and `receive_init` on the same `Transport`
+    /// object only. Returning `false` on a freshly constructed `Transport`
+    /// does not prove retirement across a replaced transport or session.
+    pub fn has_lost_voltage_authority(&self) -> bool {
+        self.voltage_authority_lost
+    }
+
+    /// Returns whether this transport currently tracks any unretired live
+    /// `VOLT_SET_VOLTAGE` (`0x0e/0x02`) or [`FixedSurface::VoltRailSet`]
+    /// command in its active queue session (stock divergence SD-36).
+    ///
+    /// Keeps [`Self::has_unretired_voltage_set`] live-only and excludes
+    /// [`FixedSurface::VoltRailStatus`]. Applies to this live session only:
+    /// returning `false` does not prove retirement across `shut_down` (check
+    /// [`Self::has_lost_voltage_authority`] on the same object) or a replaced
+    /// `Transport` generation, and does not resolve FBQ wire stale-sequence
+    /// aliases (`+0x14` carries no wire generation/cookie).
+    pub fn has_unretired_voltage_mutation_or_rail_set(&self) -> bool {
+        self.has_unretired_voltage_set() || self.is_fixed_surface_held(FixedSurface::VoltRailSet)
+    }
+
+    fn try_acquire_guarded<S: Io>(
         &mut self,
         io: &mut S,
-        surface: FixedSurface,
+        requires_voltage_authority: bool,
+        is_held: impl Fn(&Self) -> bool,
     ) -> Result<NvStatus, NvStatus> {
-        if self.failed || self.pending.is_some() {
+        // stock divergence SD-36: reject voltage reacquisition once dirty
+        // shutdown latched `voltage_authority_lost`, keeping STATUS and
+        // unrelated traffic independent.
+        if self.failed
+            || self.pending.is_some()
+            || (requires_voltage_authority && self.voltage_authority_lost)
+        {
             return Err(INVALID_STATE);
         }
         if !self.ready {
             return Ok(NOT_READY);
         }
-        if !self.is_fixed_surface_held(surface) {
+        if !is_held(self) {
             return Ok(NvStatus::OK);
         }
         if io.interrupt_pass()? {
             let mut scratch = [0u8; 0x18];
             self.pass(io, &mut scratch)?;
         }
-        Ok(if self.is_fixed_surface_held(surface) {
+        Ok(if is_held(self) {
             STATE_IN_USE
         } else {
             NvStatus::OK
         })
+    }
+
+    /// Ensures `surface` is not still held by an unretired cancelled command
+    /// before the caller writes into that fixed super-surface region.
+    ///
+    /// When `surface` is held, runs at most one non-blocking interrupt service
+    /// pass (if `Io::interrupt_pass()` reports a pending PMU interrupt) so an
+    /// already-queued late reply can retire the cancelled owner, then rechecks
+    /// ownership. Does not start a timeout wait or publish any command. For
+    /// [`FixedSurface::VoltRailSet`], also refuses with `Err(INVALID_STATE)`
+    /// once [`Self::has_lost_voltage_authority`] is latched.
+    pub fn try_acquire_fixed_surface<S: Io>(
+        &mut self,
+        io: &mut S,
+        surface: FixedSurface,
+    ) -> Result<NvStatus, NvStatus> {
+        self.try_acquire_guarded(
+            io,
+            Pending::is_mutating_voltage_command(false, Some(surface)),
+            |transport| transport.is_fixed_surface_held(surface),
+        )
+    }
+
+    /// Ensures neither a live `VOLT_SET_VOLTAGE` (`0x0e/0x02`) nor a
+    /// [`FixedSurface::VoltRailSet`] command remains unretired in this
+    /// transport session before continuing voltage mutation or recovery
+    /// (stock divergence SD-36).
+    ///
+    /// Runs at most one non-blocking interrupt service pass total when either
+    /// blocker is held, never publishes a command or starts a timeout wait,
+    /// and refuses with `Err(INVALID_STATE)` once
+    /// [`Self::has_lost_voltage_authority`] is latched. `Ok(NvStatus::OK)`
+    /// applies to this live session only and does not prove retirement across
+    /// a replaced `Transport` generation.
+    pub fn try_acquire_voltage_set<S: Io>(&mut self, io: &mut S) -> Result<NvStatus, NvStatus> {
+        self.try_acquire_guarded(io, true, Self::has_unretired_voltage_mutation_or_rail_set)
     }
 
     /// Mask bit of a sequence id. A reply byte of 64 or more has no bit; the
@@ -832,7 +908,19 @@ impl Transport {
 
     /// The transport's teardown at unload (_nv052443rm with the kernel-side
     /// object's _nv051831rm): nothing is ready or pending afterwards.
+    ///
+    /// stock divergence SD-36: checks active/cancelled live `0x0e/0x02` and
+    /// `VoltRailSet` state before clearing records and latches sticky
+    /// `voltage_authority_lost` on this `Transport` instance if any unretired
+    /// voltage command was swept away.
     pub fn shut_down(&mut self) {
+        let dirty_voltage = self.has_unretired_voltage_mutation_or_rail_set()
+            || self
+                .pending
+                .is_some_and(|pending| !pending.done && pending.is_mutating_voltage());
+        if dirty_voltage {
+            self.voltage_authority_lost = true;
+        }
         self.ready = false;
         self.pending = None;
         self.cancelled_mask = 0;
@@ -1169,6 +1257,12 @@ impl Transport {
         self.execute_on(io, Queue::Low, request)
     }
 
+    /// Like [`Self::execute`], returning per-execution copy and framing
+    /// evidence alongside the transport status without duplicating dispatch.
+    pub fn execute_outcome<S: Io>(&mut self, io: &mut S, request: &mut [u8]) -> ExecuteOutcome {
+        self.execute_with_scratch_outcome(io, Queue::Low, request, 0, None)
+    }
+
     /// _nv052461rm with its queue argument.
     pub fn execute_on<S: Io>(
         &mut self,
@@ -1212,7 +1306,9 @@ impl Transport {
     /// super-surface region.
     ///
     /// Returns `Ok(STATE_IN_USE)` without allocating or publishing if `surface`
-    /// is still held by an unretired cancelled command. If the published
+    /// is still held by an unretired cancelled command. For
+    /// [`FixedSurface::VoltRailSet`], returns `Err(INVALID_STATE)` once
+    /// [`Self::has_lost_voltage_authority`] is latched. If the published
     /// command exits before its reply arrives, `cancel_published` associates
     /// `surface` with that cancelled sequence until its matching late reply
     /// releases it or `shut_down` runs. Callers must pass
@@ -1297,6 +1393,11 @@ impl Transport {
         // (stock divergence SD-36).
         let live_voltage_set =
             request[1] == pmu_volt::UNIT_VOLT && request[2] == pmu_volt::FUNC_VOLT_SET_VOLTAGE;
+        if self.voltage_authority_lost
+            && Pending::is_mutating_voltage_command(live_voltage_set, fixed_surface)
+        {
+            return Err(INVALID_STATE);
+        }
         if !self.ready {
             return Ok(NOT_READY);
         }
