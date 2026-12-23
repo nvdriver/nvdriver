@@ -688,6 +688,86 @@ fn gpu_thermal_rom_preserves_group_slots_and_last_adjustment() {
 }
 
 #[test]
+fn thermal_device_candidates_keep_rom_ordinals_and_require_caller_admission() {
+    use pmu_volt::THERM_DEVICE_ENTRY_BYTES;
+
+    const DEVICES: usize = 0x180;
+    let mut rom = rom_with_p(0x50);
+    rom[11] = rom[..11].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
+    rom[0x54..0x58].copy_from_slice(&(DEVICES as u32).to_le_bytes());
+    rom[DEVICES..DEVICES + 4].copy_from_slice(&[0x10, 4, 3, 33]);
+    for (slot, data) in [
+        (0, [0x01, 0, 0]),
+        (1, [0x02, 0, 0]),
+        (4, [0x03, 0xfe, 0]),
+        (9, [0x72, 3, 0]),
+        (18, [0x70, 3, 0]),
+        (31, [0x71, 0xfe, 0]),
+        (32, [0x02, 5, 0]),
+    ] {
+        let row = DEVICES + 4 + slot * 3;
+        rom[row..row + 3].copy_from_slice(&data);
+    }
+
+    let vbios = Vbios::new(&rom, 0, 0x400, 0).unwrap();
+    let candidates = vbios.gv100_thermal_device_candidates().unwrap();
+    let dirty = [0xa5; THERM_DEVICE_ENTRY_BYTES];
+    let mut out = dirty;
+    for slot in [0, 2, 9, 32, u8::MAX] {
+        assert_eq!(candidates.candidate_at(slot), None);
+        assert_eq!(
+            candidates.write_admitted_slot(slot, |_, _| panic!("absent candidate"), &mut out),
+            None,
+        );
+        assert_eq!(out, dirty);
+    }
+    assert_eq!(
+        candidates.write_admitted_slot(1, |_, _| false, &mut out),
+        None
+    );
+    assert_eq!(out, dirty);
+
+    for (slot, class, selector, selector_byte) in [
+        (1, 0x02, Some(0), 0),
+        (4, 0x03, None, 0),
+        (18, 0x10, Some(3), 3),
+        (31, 0x11, None, 0),
+    ] {
+        let expected_candidate = Gv100ThermalDeviceCandidate { class, selector };
+        assert_eq!(candidates.candidate_at(slot), Some(expected_candidate));
+        let mut out = dirty;
+        let mut expected = [0; THERM_DEVICE_ENTRY_BYTES];
+        expected[0] = class;
+        expected[6] = selector_byte;
+        assert_eq!(
+            candidates.write_admitted_slot(
+                slot,
+                |index, candidate| (index, candidate) == (slot, expected_candidate),
+                &mut out,
+            ),
+            Some(())
+        );
+        assert_eq!(out, expected);
+    }
+
+    rom[DEVICES + 2] = 2;
+    let vbios = Vbios::new(&rom, 0, 0x400, 0).unwrap();
+    assert!(vbios.gv100_thermal_device_candidates().is_none());
+    rom[DEVICES + 2] = 3;
+    rom[DEVICES + 3] = u8::MAX;
+    let vbios = Vbios::new(&rom, 0, 0x400, 0).unwrap();
+    assert!(vbios.gv100_thermal_device_candidates().is_none());
+
+    // A short later token shadows the full one even though the old table is valid.
+    rom[DEVICES + 3] = 33;
+    rom[10] = 2;
+    rom[11] = rom[11].wrapping_sub(1);
+    rom[18..24].copy_from_slice(&[b'P', 2, 0x4f, 0, 0x90, 0]);
+    let vbios = Vbios::new(&rom, 0, 0x400, 0).unwrap();
+    assert!(vbios.gv100_thermal_device_candidates().is_none());
+}
+
+#[test]
 fn gpu_thermal_device0_projection_checks_sparse_slots_and_publishes_header_last() {
     use pmu_volt::THERM_CHANNEL_HDR_BYTES;
 
