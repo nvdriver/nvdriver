@@ -943,6 +943,14 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         Io::write32(e, reg, prev | 0x10);
         let _ = Io::read32(e, reg);
     }
+    // Probe24 (2026-12-23): force FE power mode ON and leave it (0x404170 =
+    // gr_fe_pwr_mode: MODE=2 force_on | REQ_SEND bit4). Stock ends the creation
+    // handshake in AUTO (0). If the CWD consumer is clock-gated in AUTO while
+    // the FE is otherwise idle-ish, VALUE-changing ref-counter updates never
+    // drain (variant0 trap at write65). Readback reported at REPORT_COUNT.
+    Io::write32(e, 0x40_4170, 0x12);
+    let pwr = Io::read32(e, 0x40_4170);
+    e.report(REPORT_COUNT, pwr);
     let mut submitted = true;
     for op in lfifo::encode_runlist_submit_mmio((runlist >> 12) as u32, 0, 2, RUNLIST) {
         submitted &= exec(e, op);
