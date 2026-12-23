@@ -4,7 +4,9 @@ The fixture compiles nv_rs_uvm_node_init() and nv_rs_uvm_module_config() as writ
 against mock helpers, sets the two module parameters, and checks the ModuleConfig bits handed to
 nv_rs_uvm_set_module_config (nv_rs_core::uvm::va_space::ModuleConfig: MMU_NOTIFIERS 1, CONFIG_HMM 2,
 ENABLE_VA_SPACE_MM 4, DISABLE_HMM 8) and that a non-default value is reported (no HMM step reads them yet). The
-kernel configuration bits stay 0: the fixture has no CONFIG_MMU_NOTIFIER or CONFIG_HMM_MIRROR.
+kernel configuration is the fixture's too: IS_ENABLED(CONFIG_MMU_NOTIFIER) is a macro of the build, and the HMM
+symbols (CONFIG_HMM_MIRROR, CONFIG_DEVICE_PRIVATE, NV_RS_HAVE_MIGRATE_DEVICE_RANGE) are defined or not per binary,
+so every bit is checked against its source.
 """
 from pathlib import Path
 import shutil
@@ -24,7 +26,11 @@ FIXTURE = r"""
 
 typedef uint16_t u16;
 typedef uint32_t u32;
-#define IS_ENABLED(option) 0
+#ifndef FIXTURE_MMU_NOTIFIER
+#define FIXTURE_MMU_NOTIFIER 0
+#endif
+#define IS_ENABLED(option) FIXTURE_##option
+#define FIXTURE_CONFIG_MMU_NOTIFIER FIXTURE_MMU_NOTIFIER
 typedef unsigned short umode_t;
 struct kobject { struct kobject *parent; };
 struct miscdevice { int minor; const char *name; umode_t mode; };
@@ -70,27 +76,48 @@ def extract_init_source():
     return source[start:end]
 
 
+HMM_SYMBOLS = ["-DCONFIG_HMM_MIRROR", "-DCONFIG_DEVICE_PRIVATE", "-DNV_RS_HAVE_MIGRATE_DEVICE_RANGE"]
+# one binary per kernel configuration: none, MMU notifiers only, HMM only, both, and HMM with one symbol missing
+KERNELS = {
+    "none": [],
+    "notifiers": ["-DFIXTURE_MMU_NOTIFIER=1"],
+    "hmm": HMM_SYMBOLS,
+    "both": ["-DFIXTURE_MMU_NOTIFIER=1"] + HMM_SYMBOLS,
+    "hmm_without_migrate": HMM_SYMBOLS[:2],
+}
+
+
 class UvmHmmModuleConfig(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.TemporaryDirectory()
         c_source = Path(cls.tmp.name) / "fixture.c"
         c_source.write_text(FIXTURE % extract_init_source())
-        cls.binary = Path(cls.tmp.name) / "fixture"
         compiler = shutil.which("cc")
         if not compiler:
             raise unittest.SkipTest("requires cc")
-        subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", str(c_source), "-o", str(cls.binary)],
-                       check=True)
+        cls.binaries = {}
+        for name, flags in KERNELS.items():
+            binary = Path(cls.tmp.name) / f"fixture-{name}"
+            subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", *flags, str(c_source), "-o",
+                            str(binary)], check=True)
+            cls.binaries[name] = binary
 
     @classmethod
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def run_init(self, enable_va_space_mm, disable_hmm):
-        proc = subprocess.run([str(self.binary), str(enable_va_space_mm), str(int(disable_hmm))],
+    def run_init(self, enable_va_space_mm, disable_hmm, kernel="none"):
+        proc = subprocess.run([str(self.binaries[kernel]), str(enable_va_space_mm), str(int(disable_hmm))],
                               check=True, capture_output=True, text=True)
         return {key: int(value) for key, value in (item.split("=") for item in proc.stdout.split())}
+
+    def test_kernel_configuration_reaches_its_bits(self):
+        # CONFIG_MMU_NOTIFIER -> 0x1; CONFIG_HMM_MIRROR + CONFIG_DEVICE_PRIVATE + migrate_device_range() -> 0x2
+        for kernel, bits in (("none", 0x4), ("notifiers", 0x5), ("hmm", 0x6), ("both", 0x7),
+                             ("hmm_without_migrate", 0x4)):
+            self.assertEqual(self.run_init(1, False, kernel), {"rc": 0, "bits": bits, "notices": 0}, kernel)
+        self.assertEqual(self.run_init(0, True, "both"), {"rc": 0, "bits": 0xb, "notices": 1})
 
     def test_defaults_report_va_space_mm_and_no_notice(self):
         self.assertEqual(self.run_init(1, False), {"rc": 0, "bits": 0x4, "notices": 0})
