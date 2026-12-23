@@ -10,7 +10,7 @@ that need REA-first porting (AGENTS.md section 1).
                                          | --nv-kernel nv-kernel.o_binary | --rmapi-tables tables.json)
                                         [--firmware-dir DIR] [--base RELEASE]
     python3 tools/driver_profile.py generate [--check]
-    python3 tools/driver_profile.py report RELEASE [--base RELEASE]
+    python3 tools/driver_profile.py report RELEASE [--base RELEASE]   # the first profile: its items, no file
     python3 tools/driver_profile.py registry [--profile-rs PATH]
 
 `add` needs the open-gpu-kernel-modules checkout at the release's tag (`git clone --branch <release>
@@ -605,8 +605,7 @@ def cmd_add(args) -> int:
     else:
         generate_if_present()
         print("  first profile: no report")
-        for i in open_items(version):
-            print(f"  OPEN {i['text']}")
+        print_first_items(version)
     return 0
 
 
@@ -951,7 +950,7 @@ def invariant_items(facts: dict) -> list:
 def open_items(version: str) -> list:
     """The blocking report items not yet reviewed, recomputed from the current inputs against the report's base
     (a saved report can be older than the data or nvdriver's code); without a report (the first profile) the
-    fixed invariants.
+    fixed invariants and the GSP-RM RPC interface against the one built into nvdriver (`RPC_BASE`).
 
     A report compares a release with its base only, so what is still open in the base (and, through its report, in
     the base's base) is open in the release too: those items are added, each id once. A review closes an item only
@@ -969,12 +968,28 @@ def open_items(version: str) -> list:
         if base:
             die(f"{version}: no report against {base}; run `python3 tools/driver_profile.py report {version} "
                 f"--base {base}`")
-        items = invariant_items(load(version, "facts.json"))
+        items = first_items(version)
     own = [i for i in items if i["blocking"] and not review_closes(version, i)]
     if base is None:
         return own
     ids = {i["id"] for i in own}
     return own + [i for i in open_items(base) if i["id"] not in ids]
+
+
+def first_items(version: str) -> list:
+    """The items of the first profile, which has no report: its invariants, and its GSP-RM RPC interface against the
+    580.178.04 one nvdriver is written for (`RPC_BASE`, which has no profile; the other sections have nothing to
+    compare with)."""
+    return invariant_items(load(version, "facts.json")) + rpc_items(version, RPC_BASE)
+
+
+def print_first_items(version: str) -> None:
+    """Each blocking item of the first profile with the id and evidence digest its `reviewed.json` entry needs, and
+    whether a review closes it."""
+    for i in first_items(version):
+        if i["blocking"]:
+            state = "reviewed" if review_closes(version, i) else "OPEN"
+            print(f"  {state} {i['id']} (evidence {i['evidence']}): {i['text']}")
 
 
 def review_closes(version: str, it: dict) -> bool:
@@ -1496,9 +1511,21 @@ def fixed_functions() -> set:
     return used
 
 
+# The release whose GSP-RM RPC interface is built into nvdriver (`gsp_rpc_profile.BASE_JSON`, `gsp_rpc::func`): the
+# RPC base of the first profile, which has no earlier profile to compare with.
+RPC_BASE = "580.178.04"
+
+
+def load_rpc(version: str) -> dict:
+    """`rpc.json` of a profile, or for `RPC_BASE` the built-in interface (`analysis/gsp-rpc/580.178.04.json`)."""
+    if version == RPC_BASE:
+        return json.loads(gsp_rpc_profile.BASE_JSON.read_text())
+    return load(version, "rpc.json")
+
+
 def rpc_items(version: str, base: str) -> list:
     items = []
-    new, old = load(version, "rpc.json"), load(base, "rpc.json")
+    new, old = load_rpc(version), load_rpc(base)
     lists = gsp_event_lists()
     handled, required = lists if lists else (None, {})
     fixed = fixed_functions()
@@ -1730,7 +1757,13 @@ def cmd_registry(args) -> int:
 def cmd_report(args) -> int:
     base = args.base or previous(args.release)
     if not base:
-        die(f"no profile older than {args.release} to compare with")
+        # the first profile: no report file (its sections other than the RPC interface have no base), its items
+        # printed with what `analysis/driver-profiles/<release>/reviewed.json` needs to close them
+        check_generation(args.release)
+        print(f"  {args.release}: first profile, compared with the {RPC_BASE} RPC interface built into nvdriver "
+              f"(no report written)")
+        print_first_items(args.release)
+        return 0
     write_report(args.release, base)
     return 0
 

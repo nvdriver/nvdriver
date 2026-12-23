@@ -126,6 +126,12 @@ The report lists, per section, what changed:
    The 580.178.04 interface built into nvdriver is `analysis/gsp-rpc/580.178.04.json`
    (`src/nvidia/src/gpu/gsp_event_base.rs`, `python3 tools/gsp_rpc_profile.py --base [--check]`).
 
+The first profile (615.71.09) has no earlier profile, so it has no report: its open items are the invariants and
+section 8 against the 580.178.04 RPC interface built into nvdriver (`analysis/gsp-rpc/580.178.04.json`), closed in
+its own `reviewed.json`. Every later profile inherits them through `open_items`. No report file is written for it:
+`python3 tools/driver_profile.py report 615.71.09` prints each of these items with its id, its evidence digest and
+whether a review closes it.
+
 Every item of sections 2 to 8 is ported REA-first (AGENTS.md section 1) or found not to matter, then closed by
 adding its id to `analysis/driver-profiles/<release>/reviewed.json`
 (`{"<id>": {"evidence": "<digest from the report>", "note": "what was done, commit"}}`) and running
