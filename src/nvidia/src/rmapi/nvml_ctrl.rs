@@ -5034,7 +5034,8 @@ pub fn try_read_prom_vbios_fan_cooler_built(rd32: impl FnMut(u64) -> Option<u32>
 /// (`NV_ERR_NOT_SUPPORTED`) and `bFan2xEnabled` stays `0`, so `0x2080852e` returns an empty mask
 /// (`NV_OK`) and `0x2080852f` returns `NV_ERR_NOT_SUPPORTED`.
 ///
-/// `Some(true)`: Fan Cooler Table is present with at least one entry of type `1` or `2`.
+/// `Some(true)`: Fan Cooler Table has at least one active entry and all active entries have
+/// ordered RPM bounds. This PROM check does not establish runtime cooler identity.
 /// `Some(false)`: `BIT 'P'` v2 omits slot `0x58` (`size < 0x5c`), slot `0x58` is `0`, or no entry
 /// has type `1` or `2` (passive/headless boards).
 /// `None`: no `BIT 'P'` v2 token, an invalid/truncated table, or an oversized table with a cooler.
@@ -5218,9 +5219,9 @@ impl PerfGroupTable {
     }
 
     /// `_nv000199rm` -> `_nv013029rm`: version `0x1x`, header size 4 or more, entry size `0x16`
-    /// or more (`0x40` otherwise; `> 0x19` still decodes the common 25-byte prefix and advances
-    /// by `entry_size`, as seen on Pascal `esz=0x1a`). Entry types 1 (`ACTIVE`) and 2
-    /// (`ACTIVE_PWM`) build a cooler; type 0 (`INVALID`) and other types are skipped.
+    /// or more (`0x40` otherwise). Stock reads a 22-byte layout through stride 25 and a
+    /// 26-byte layout from stride 26. Both place the RPM pair at row byte 14. Only types
+    /// 1 (`ACTIVE`) and 2 (`ACTIVE_PWM`) reach the cooler constructors.
     fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
         const MAX_FAN_SLOTS: u32 = 32;
         // Stock divergence SD-85: preflight the declared extent before inspecting entries.
@@ -5237,9 +5238,27 @@ impl PerfGroupTable {
         {
             return None;
         }
-        let built = self.any_entry_type(rd32, |t| t == 1 || t == 2)?;
-        // Passive rows consume no slots. Keep confirmed passivity on fully bounded tables.
-        (!built || self.count <= MAX_FAN_SLOTS).then_some(built)
+        let mut built = false;
+        // The extent check above bounds the stride arithmetic and all RPM reads.
+        let mut entry = self.ptr + self.header_size;
+        for _ in 0..self.count {
+            if matches!(prom_u8(rd32, entry), 1 | 2) {
+                // Passive rows consume no slots. The cap applies once we see an active row.
+                if self.count > MAX_FAN_SLOTS {
+                    return None;
+                }
+                // _nv013029rm unpacks min then max. Group init runs the sanity callbacks
+                // registered by both active constructors, reaching _nv027030rm. It rejects
+                // min > max (0x464a53..0x464a61) and gates equality on OBJPMU+0x91a.
+                let rpm = prom_u32(rd32, entry + 14);
+                if (rpm & 0xffff) > (rpm >> 16) {
+                    return None;
+                }
+                built = true;
+            }
+            entry += self.entry_size;
+        }
+        Some(built)
     }
 }
 
@@ -7685,6 +7704,45 @@ mod tests {
             [0u8; 0x500],
         ] {
             assert_eq!(read_prom_vbios_fan_cooler_built(prom_reader(&prom)), None);
+        }
+    }
+
+    #[test]
+    fn fan_cooler_built_checks_rpm_bounds_in_each_active_row() {
+        let classify = |prom: &[u8]| try_read_prom_vbios_fan_cooler_built(try_prom_reader(prom));
+        for (entry_size, cooler_type) in [(22, 1), (25, 2), (26, 2)] {
+            let mut table = [0u8; 4 + 3 * 26];
+            table[..4].copy_from_slice(&[0x10, 4, entry_size, 3]);
+            let first = 4;
+            let passive = first + usize::from(entry_size);
+            let last = passive + usize::from(entry_size);
+            for (entry, ty, bounds) in [
+                (first, cooler_type, [1100u16, 3770]),
+                (passive, 0, [4000, 1000]),
+                (last, cooler_type, [1500, 1500]),
+            ] {
+                table[entry] = ty;
+                table[entry + 14..entry + 16].copy_from_slice(&bounds[0].to_le_bytes());
+                table[entry + 16..entry + 18].copy_from_slice(&bounds[1].to_le_bytes());
+            }
+            let mut prom = fan_cooler_prom(0x9c, 0x300, &table);
+            assert_eq!(classify(&prom), Some(true));
+
+            let rpm = 0x300 + last + 14;
+            let unreadable = PROM_BASE + (rpm as u64 & !3);
+            let mut read = prom_reader(&prom);
+            assert_eq!(
+                try_read_prom_vbios_fan_cooler_built(
+                    move |addr| (addr != unreadable).then(|| read(addr))
+                ),
+                None
+            );
+
+            prom[rpm..rpm + 2].copy_from_slice(&1501u16.to_le_bytes());
+            assert_eq!(classify(&prom), None);
+            prom[0x300 + last] = 0;
+            prom[0x300 + first] = 0;
+            assert_eq!(classify(&prom), Some(false));
         }
     }
 
