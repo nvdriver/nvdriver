@@ -2095,7 +2095,7 @@ struct nv_rs_kms_head_state {
     bool hw_detach_pending;
     bool hw_disable_cleanup_pending;
     u32  hw_pending_cleanup_dpy_mask;
-    u32  hw_dpy_id, hw_sor;
+    u32  hw_dpy_id, hw_sor, hw_pending_dpy_id, hw_pending_sor;
     bool hw_dsc_enabled;
     struct nv_rs_dp_dsc_plan hw_dsc_plan;
     u64  hw_cursor_handle_id;
@@ -2862,7 +2862,7 @@ struct nv_rs_kms_head_state {{
     bool hw_detach_pending;
     bool hw_disable_cleanup_pending;
     u32  hw_pending_cleanup_dpy_mask;
-    u32  hw_dpy_id, hw_sor;
+    u32  hw_dpy_id, hw_sor, hw_pending_dpy_id, hw_pending_sor;
     bool hw_dsc_enabled;
     bool hw_win_off;
     struct {{ u32 hdisplay; }} hw_mode;
@@ -4375,7 +4375,7 @@ struct nv_rs_modeset_dma_buf {{ void *cpu_va; }};
 struct nv_rs_kms_head_state {{
     u8 active; u32 dpy_id, flip_seq; bool hw_win_off, hw_win_off_unconfirmed;
     bool hw_active, hw_detach_pending, hw_disable_cleanup_pending, hw_dsc_enabled, crc_notifier_ready, hw_audio_active;
-    u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
+    u32 hw_dpy_id, hw_pending_cleanup_dpy_mask, hw_sor, hw_pending_dpy_id, hw_pending_sor, hw_sor_proto, hw_cursor_w, hw_fb_format, crc_notifier_ctxdma;
     u32 hw_audio_dpy_id, hw_audio_cleanup_mask, hw_audio_cleanup_dpy_id;
     u8 hw_audio_eld[NV_RS_KMS_ELD_MAX_BYTES], hw_audio_eld_len, hw_audio_max_freq;
     u64 hw_cursor_handle_id;

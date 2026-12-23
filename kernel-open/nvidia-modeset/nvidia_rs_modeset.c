@@ -950,6 +950,8 @@ struct nv_rs_kms_head_state {
 	bool hw_active;
 	u32  hw_dpy_id;
 	u32  hw_sor; /* NVDISP_SOR_NONE: another head has taken the SOR this head had */
+	u32  hw_pending_dpy_id;          /* Submitted EVO display ID if enable SV failed */
+	u32  hw_pending_sor;             /* Submitted EVO SOR if enable SV failed */
 	u32  hw_sor_proto;
 	u64  hw_cursor_handle_id;
 	u32  hw_cursor_w;
@@ -4299,7 +4301,7 @@ static int kms_query_connectors_impl(struct nv_rs_kms_device *dev,
 					for (bit = 0; bit < 32U; bit++) {
 						u32 id = 1U << bit;
 
-						if ((supported_mask & id) == 0U)
+						if ((supported_mask & query_mask & id) == 0U)
 							continue;
 						sink_obs_gen[bit] =
 							kms_dp_sink_bump_obs_locked(dev, bit);
@@ -7973,18 +7975,27 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 
 	if (kms_is_evo(dev)) {
 		u32 evo_hbase = head * 0x300U;
-		u32 sor = hs->hw_sor < 4U ? hs->hw_sor : 0U;
+		u32 sor = (hs->hw_dpy_id != 0U && hs->hw_sor < 4U) ? hs->hw_sor : 4U;
+		u32 pending_sor = (hs->hw_pending_dpy_id != 0U && hs->hw_pending_sor < 4U) ?
+				  hs->hw_pending_sor : 4U;
+		u32 sv_sor = (pending_sor < 4U) ? pending_sor : ((sor < 4U) ? sor : 0U);
 		int sv_rc;
 
-		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 48U))
+		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 56U))
 			return false;
 		/* NV957D_SOR_SET_CONTROL(sor) = 0, HEAD_SET_CONTEXT_DMA_ISO = 0, DISPLAY_ID = 0, UPDATE = 0 */
-		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x200U + sor * 0x20U, 0U);
+		if (sor < 4U)
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x200U + sor * 0x20U, 0U);
+		if (pending_sor < 4U && pending_sor != sor)
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+					0x200U + pending_sor * 0x20U, 0U);
+		if (sor >= 4U && pending_sor >= 4U)
+			nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x200U + sv_sor * 0x20U, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, evo_hbase + 0x474U, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, evo_hbase + 0x52cU, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
-		sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sor, 0U, 0U, 2U);
+		sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sv_sor, 0U, 0U, 2U);
 		return sv_rc == 0 && nvdisp_pb_wait_idle(core_ctrl, dev->core_put);
 	}
 
@@ -8822,6 +8833,8 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		mutex_unlock(&nv_rs_kms_lock);
 		hs->hw_disable_cleanup_pending = false;
 		hs->hw_dpy_id = 0;
+		hs->hw_pending_dpy_id = 0;
+		hs->hw_pending_sor = 0;
 		hs->hw_fb_format = 0;
 		hs->hw_evo_wh = 0;
 		hs->hw_evo_storage = 0;
@@ -8885,7 +8898,9 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		if (!ohs->hw_detach_pending)
 			continue;
 		if (!ohs->hw_disable_pending) {
-			if (commit->dpy_id != 0U && ohs->hw_dpy_id == commit->dpy_id)
+			if (commit->dpy_id != 0U &&
+			    (ohs->hw_dpy_id == commit->dpy_id ||
+			     ohs->hw_pending_dpy_id == commit->dpy_id))
 				return -EBUSY;
 			continue;
 		}
@@ -8893,7 +8908,9 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 			/* Only block this head if it is taking over the same output
 			 * still owned by the unquiesced head; healthy unrelated heads
 			 * keep flipping while the failed head retries independently. */
-			if (commit->dpy_id != 0U && ohs->hw_dpy_id == commit->dpy_id)
+			if (commit->dpy_id != 0U &&
+			    (ohs->hw_dpy_id == commit->dpy_id ||
+			     ohs->hw_pending_dpy_id == commit->dpy_id))
 				return -EBUSY;
 			continue;
 		}
@@ -8908,6 +8925,8 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		mutex_unlock(&nv_rs_kms_lock);
 		ohs->hw_disable_cleanup_pending = false;
 		ohs->hw_dpy_id = 0;
+		ohs->hw_pending_dpy_id = 0;
+		ohs->hw_pending_sor = 0;
 		ohs->hw_fb_format = 0;
 		ohs->hw_evo_wh = 0;
 		ohs->hw_evo_storage = 0;
@@ -8937,6 +8956,8 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		mutex_unlock(&nv_rs_kms_lock);
 		hs->hw_disable_cleanup_pending = false;
 		hs->hw_dpy_id = 0;
+		hs->hw_pending_dpy_id = 0;
+		hs->hw_pending_sor = 0;
 		hs->hw_fb_format = 0;
 		hs->hw_evo_wh = 0;
 		hs->hw_evo_storage = 0;
@@ -9077,8 +9098,11 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 				sv_rc, head, sor, m->pixel_clock_khz);
 			hs->hw_active = false;
 			hs->hw_detach_pending = true;
-			hs->hw_sor = sor;
-			hs->hw_dpy_id = commit->dpy_id;
+			/* Retain previous hw_dpy_id / hw_sor until detach is confirmed,
+			 * and record the newly submitted display/SOR separately so both
+			 * are guarded against cross-head reuse and detached on retry. */
+			hs->hw_pending_sor = sor;
+			hs->hw_pending_dpy_id = commit->dpy_id;
 			return sv_rc;
 		}
 
@@ -9089,6 +9113,8 @@ static int kms_hw_commit_head_evo(struct nv_rs_kms_device *dev,
 		hs->hw_disable_cleanup_pending = false;
 		hs->hw_dpy_id = commit->dpy_id;
 		hs->hw_sor = sor;
+		hs->hw_pending_dpy_id = 0;
+		hs->hw_pending_sor = 0;
 		hs->hw_sor_proto = sor_proto;
 		hs->hw_mode = commit->mode;
 		hs->hw_fb_format = commit->fb_format;
