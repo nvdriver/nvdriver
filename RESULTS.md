@@ -1284,3 +1284,10 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - golden_create_gm200: ours-only 1333-entry aliased compute method-init
   replay at creation gated off (absent in pr1623-on1493). Hypothesis: it
   poisons the saved image store section.
+
+### Probe65 (8fa7f081, module 2026-12-23-1947) — creation alias innocent
+- Creation-time aliased compute replay disabled: trap unchanged
+  0x80070000/data0, PUT=GET=1, WFI lo intact, rc=124. Test passes.
+- Next backwards diff: va_space register_channel resources[]/created[]
+  for ctx resource (probe8: main_va PTEs empty at promote despite
+  map_and_bind_channel mapping resources before bind).
