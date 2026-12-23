@@ -10,6 +10,41 @@
 #include "linux/types.h"
 #include <string.h>
 
+/* Minimal no-op adapters for the first-open stage fixture. */
+u32 nv_rs_pci_upstream_max_gen(void *pci) { (void)pci; return 3; }
+u32 nv_rs_pci_upstream_get_target_gen(void *pci) { (void)pci; return 0; }
+int nv_rs_pci_upstream_set_target_gen(void *pci, u32 gen) { (void)pci; (void)gen; return 0; }
+bool nv_rs_pci_bdf(void *pci, uint16_t *domain, uint8_t *bus, uint8_t *dev, uint8_t *func)
+{
+    (void)pci; *domain = 0; *bus = 0; *dev = 0; *func = 0; return true;
+}
+u32 nv_rs_force_pcie_gen(void) { return 0; }
+size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap) { (void)out; (void)cap; return 0; }
+bool nv_rs_bringup_bar1(void) { return false; }
+bool nv_rs_runtime_engines(void) { return false; }
+bool nv_rs_nvlink_enabled(void) { return false; }
+void nv_rs_hardware_inventory_log(void *pci, u32 off, u32 value)
+{ (void)pci; (void)off; (void)value; }
+void nv_rs_hardware_inventory_firmware(void *pci, int error, u32 records, u32 bytes)
+{ (void)pci; (void)error; (void)records; (void)bytes; }
+void nv_rs_clock_system_time(u32 *seconds, u32 *microseconds)
+{ *seconds = 7; *microseconds = 8; }
+int nv_rs_software_manager_lock(void) { return 0; }
+void nv_rs_software_manager_unlock(void) {}
+static const uint8_t *fixture_firmware_data;
+static size_t fixture_firmware_size;
+void fixture_firmware_set(const uint8_t *data, size_t size)
+{ fixture_firmware_data = data; fixture_firmware_size = size; }
+int nv_rs_firmware_request(void *pci, const uint8_t *name, const uint8_t **data, size_t *size, void **handle)
+{ (void)pci; (void)name; if (!fixture_firmware_data) return -2; *data = fixture_firmware_data; *size = fixture_firmware_size; *handle = (void *)fixture_firmware_data; return 0; }
+void nv_rs_firmware_release(void *handle) { (void)handle; }
+int nv_rs_registry_close(void *context) { (void)context; return 0; }
+bool nv_rs_hardware_inventory(void) { return false; }
+void fixture_gpu_owner_destroy(void *owner) { (void)owner; }
+void fixture_gpu_owner_retry(void *owner) { (void)owner; }
+int fixture_gpu_owner_lock(void *owner) { (void)owner; return 0; }
+void fixture_gpu_owner_unlock(void *owner) { (void)owner; }
+
 struct nv_rs_irq_ops;
 struct nv_rs_extent;
 
@@ -48,7 +83,8 @@ u64 nv_rs_clock_monotonic_ns(void)
         abort();
     return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
 }
-u64 nv_rs_clock_tick_resolution_ns(void) { return 1; }
+/* Host stand-in for clock_adapter.c: one 4 ms tick (HZ=250), the same order as a kernel jiffy. */
+u64 nv_rs_clock_tick_resolution_ns(void) { return 4000000; }
 
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
 {
@@ -63,7 +99,29 @@ int nv_rs_uvm_alloc_pt_page_for_dev(void *dev, uint64_t *dma, void **cpu, bool *
     *coherent = false;
     return nv_rs_uvm_alloc_pt_page(dma, cpu);
 }
-void nv_rs_uvm_free_pt_page(void *cpu) { free(cpu); }
+/* The pages freed since nv_rs_test_uvm_mmap_reset(), as far as they fit. */
+static void *test_uvm_freed_pages[64];
+static u32 test_uvm_freed_count;
+
+void nv_rs_uvm_free_pt_page(void *cpu)
+{
+    if (test_uvm_freed_count < 64)
+        test_uvm_freed_pages[test_uvm_freed_count] = cpu;
+    test_uvm_freed_count++;
+    free(cpu);
+}
+
+/* How often `cpu` was freed. Aborts when the log overflowed. */
+u32 nv_rs_test_uvm_frees_of(const void *cpu)
+{
+    u32 found = 0;
+
+    if (test_uvm_freed_count > 64)
+        abort();
+    for (u32 i = 0; i < test_uvm_freed_count; ++i)
+        found += test_uvm_freed_pages[i] == cpu;
+    return found;
+}
 bool nv_rs_uvm_pt_location_vid(void) { return true; }
 void nv_rs_uvm_write64_for_dev(void *dev, void *cpu, u64 dma, bool coherent, u32 offset, u64 val)
 {
@@ -729,26 +787,57 @@ bool nv_rs_runtime_gr_reset_in_flight(void *pci) { (void)pci; return test_gr_res
 UNEXPECTED_KERNEL_CALL(void, nv_rs_uvm_free_fault_ring, void *, void *, u64)
 /* managed mmap: identity DMA; chunk allocation with an injectable failure after half of one chunk */
 u64 nv_rs_uvm_cpu_to_dma(u32 gpu_id, void *cpu) { (void)gpu_id; return (uintptr_t)cpu; }
+static u32 test_uvm_inserted_pages;
+static int test_uvm_insert_page_rc;
+static u64 test_uvm_eager_budget = 16ULL * 1024 * 1024;
 u32 test_uvm_insert_calls;
 u32 test_uvm_insert_fail_call; /* 1-based, 0 never */
+
+void nv_rs_test_uvm_mmap_reset(int insert_rc, u64 budget_bytes)
+{
+    test_uvm_inserted_pages = 0;
+    test_uvm_insert_page_rc = insert_rc;
+    test_uvm_eager_budget = budget_bytes;
+    test_uvm_freed_count = 0;
+}
+
+u32 nv_rs_test_uvm_inserted_pages(void)
+{
+    return test_uvm_inserted_pages;
+}
+
 int nv_rs_uvm_alloc_insert_pages(void *vma, u64 addr, void **cpu_out, u32 count)
 {
     bool fail = ++test_uvm_insert_calls == test_uvm_insert_fail_call;
     u32 i, n = fail ? count / 2 : count;
 
-    (void)addr;
-    if (!vma || !count || count > 64)
+    if (!vma || (addr & 0xfffULL) || !count || count > 64)
         abort();
     for (i = 0; i < n; i++) {
         if (cpu_out[i] || !(cpu_out[i] = aligned_alloc(4096, 4096)))
             abort();
         memset(cpu_out[i], 0, 4096);
     }
-    return fail ? -ENOMEM : 0;
+    if (fail)
+        return -ENOMEM;
+    test_uvm_inserted_pages += count;
+    return 0;
 }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_uvm_insert_page, void *, u64, void *)
+
+int nv_rs_uvm_insert_page(void *vma, u64 va, void *cpu)
+{
+    if (!vma || !cpu || (va & 0xfffULL))
+        return -22;
+    test_uvm_inserted_pages++;
+    return test_uvm_insert_page_rc;
+}
+
 void nv_rs_uvm_cond_resched(void) {}
-u64 nv_rs_uvm_eager_budget_bytes(void) { return 1ull << 30; }
+
+u64 nv_rs_uvm_eager_budget_bytes(void)
+{
+    return test_uvm_eager_budget;
+}
 
 static u32 test_os_pages_uc_calls;
 static u32 test_os_pages_wc_calls;

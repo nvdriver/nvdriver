@@ -621,6 +621,10 @@ pub struct Transport {
     memory: Option<CommandMemory>,
     ready: bool,
     failed: bool,
+    /// True only when a caller explicitly recorded a validated PMU Falcon halt
+    /// via `mark_falcon_halted` (stock divergence SD-36); never set by non-halt
+    /// transport failures such as failed `receive_init` or plain `mark_failed`.
+    falcon_halted: bool,
     falcon_value: u16,
     last_sequence: u8,
     next_number: u16,
@@ -698,6 +702,7 @@ impl Default for Transport {
             memory: None,
             ready: false,
             failed: false,
+            falcon_halted: false,
             falcon_value: 0,
             last_sequence: 0,
             next_number: 1,
@@ -745,11 +750,28 @@ impl Transport {
         self.failed
     }
 
-    /// Marks the transport failed (e.g. after observing a halted PMU Falcon) so subsequent
-    /// `execute*` calls immediately return `Err(INVALID_STATE)` without allocating or publishing
-    /// commands to a dead PMU.
+    /// Returns whether this transport has explicitly recorded a validated PMU
+    /// Falcon halt via [`Self::mark_falcon_halted`]. Distinct from
+    /// [`Self::has_failed`], which also latches on non-halt failures (such as
+    /// failed `receive_init` or plain `mark_failed`).
+    pub fn is_falcon_halted(&self) -> bool {
+        self.falcon_halted
+    }
+
+    /// Marks the transport failed so subsequent `execute*` and acquire calls
+    /// immediately return `Err(INVALID_STATE)` without allocating or publishing
+    /// commands. Does not record a validated PMU Falcon halt; use
+    /// [`Self::mark_falcon_halted`] when hardware confirms a halt.
     pub fn mark_failed(&mut self) {
         self.failed = true;
+    }
+
+    /// Records a validated PMU Falcon halt and marks the transport failed
+    /// (stock divergence SD-36). Sticky across `shut_down` and `receive_init`;
+    /// never clears unretired voltage debt or `has_lost_voltage_authority`.
+    pub fn mark_falcon_halted(&mut self) {
+        self.falcon_halted = true;
+        self.mark_failed();
     }
 
     /// Returns whether the most recent `execute*` call completed its queue-head

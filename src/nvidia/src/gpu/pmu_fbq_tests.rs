@@ -1491,6 +1491,76 @@ fn a_failure_after_the_doorbell_keeps_the_command_memory() {
 }
 
 #[test]
+fn falcon_halt_evidence_is_separate_from_generic_failed_and_preserves_debt() {
+    use self::live_voltage_request as sd36_request;
+
+    let assert_fault_flags = |transport: &Transport, failed: bool, halted: bool| {
+        assert_eq!(transport.has_failed(), failed);
+        assert_eq!(transport.is_falcon_halted(), halted);
+    };
+    let init_model = |status| {
+        let mut model = Model::new(0);
+        model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+            .copy_from_slice(&init_message(&BTreeMap::from([("status".into(), status)])));
+        model
+    };
+
+    let mut failed = Transport::default();
+    assert_fault_flags(&failed, false, false);
+    failed.mark_failed();
+    assert_fault_flags(&failed, true, false);
+    failed.mark_falcon_halted();
+    assert_fault_flags(&failed, true, true);
+    failed.shut_down();
+    assert_fault_flags(&failed, true, true);
+
+    let mut init_failed = Transport::default();
+    assert_eq!(
+        init_failed.receive_init(&mut init_model(1)),
+        Ok(NOT_SUPPORTED)
+    );
+    assert_fault_flags(&init_failed, true, false);
+    init_failed.mark_falcon_halted();
+    assert_fault_flags(&init_failed, true, true);
+
+    let assert_sticky_after_shutdown = |transport: &Transport| {
+        assert_fault_flags(transport, true, true);
+        assert!(transport.has_lost_voltage_authority());
+    };
+    let (mut io, mut transport) = EventModel::gated();
+    let mut request = sd36_request();
+    io.inner.checks = vec![0x65];
+    assert_eq!(transport.execute(&mut io, &mut request), Ok(TIMEOUT));
+    assert!(transport.has_unretired_voltage_set());
+    assert_fault_flags(&transport, false, false);
+
+    transport.mark_falcon_halted();
+    assert_fault_flags(&transport, true, true);
+    assert!(transport.has_unretired_voltage_set());
+
+    // Plain Model catches IRQSTAT reads handled without a trace by EventModel.
+    io.inner.trace.clear();
+    assert_eq!(
+        transport.try_acquire_voltage_set(&mut io.inner),
+        Err(INVALID_STATE)
+    );
+    assert_eq!(
+        transport.execute(&mut io.inner, &mut hshub_update()),
+        Err(INVALID_STATE)
+    );
+    assert!(io.inner.trace.is_empty());
+
+    transport.shut_down();
+    assert_sticky_after_shutdown(&transport);
+    let mut fresh_init = init_model(0);
+    assert_eq!(transport.receive_init(&mut fresh_init), Err(INVALID_STATE));
+    assert!(fresh_init.trace.is_empty());
+    assert_sticky_after_shutdown(&transport);
+    transport.mark_falcon_halted();
+    assert_sticky_after_shutdown(&transport);
+}
+
+#[test]
 fn mark_failed_blocks_future_execute_without_consuming_command_memory() {
     let (mut model, mut transport) = ready();
     let before = command_free(&transport);
@@ -4429,6 +4499,43 @@ mod fan_session_tests {
         assert_eq!(gs.unload_pmu_fan(&mut t_gated, &mut gated), Ok(()));
         assert_eq!(gated.irqstat, 0);
         assert_eq!(session_tuple(&gs, &t_gated, &gated), FREE_UNCONFIRMED);
+    }
+
+    #[test]
+    fn orphaned_fan_load_timeout_retains_ownership_after_falcon_halt() {
+        let (mut model, mut transport) = {
+            let (mut model, mut transport, mut startup) =
+                new_configured_session(ACTIVE_SCI_SUMMARY);
+            model.checks = vec![TIMEOUT.0];
+            assert_eq!(
+                startup.load_pmu_fan(&mut transport, &mut model),
+                PmuFanLoadReply::Uncertain(0x8000_0000 | TIMEOUT.0)
+            );
+            assert_eq!(model.published_lpq, [(0x12, 1, 1)]);
+            (model, transport)
+        };
+        let cancelled = transport.cancelled_offset(1).expect("published fan load");
+        let free_before = command_free(&transport);
+
+        // The startup handle is gone. A halt is not a clean fan unload or reply retirement.
+        transport.mark_falcon_halted();
+        assert!(transport.is_falcon_halted());
+        let mut rollback = Gv100CoolingSession::new(&mut transport, &model).unwrap();
+        assert_eq!(session_tuple(&rollback, &transport, &model), HELD_UNCERTAIN);
+        model.trace.clear();
+        assert_eq!(
+            rollback.unload_pmu_fan(&mut transport, &mut model),
+            Err(INVALID_STATE.0)
+        );
+        assert!(model.trace.is_empty());
+        assert_eq!(transport.cancelled_offset(1), Some(cancelled));
+        assert_eq!(command_free(&transport), free_before);
+        assert_eq!(session_tuple(&rollback, &transport, &model), HELD_UNCERTAIN);
+
+        transport.shut_down();
+        let newer = bound_model(&transport, 1, 2);
+        assert!(Gv100CoolingSession::new(&mut transport, &newer).is_none());
+        assert_eq!(session_tuple(&rollback, &transport, &model), HELD_UNCERTAIN);
     }
 
     /// Peers, transport identity (including pointer-ignoring providers and same-storage
