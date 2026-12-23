@@ -94,6 +94,13 @@ unsafe extern "C" {
         count: u64,
         dmas_out: *mut u64,
     ) -> u32;
+    fn nv_rs_rmapi_os_dma_single_seg(
+        gpu_id: u32,
+        token: u64,
+        start_page: u64,
+        count: u64,
+        dma_base_out: *mut u64,
+    ) -> u32;
     fn nv_rs_uvm_pt_location_vid() -> bool;
     fn nv_rs_uvm_eager_budget_bytes() -> u64;
     fn nv_rs_rmapi_os_page_dma_peek_batch(
@@ -762,6 +769,7 @@ impl SysmemPageTree {
         self.vid = None;
         self.vid_lost = false;
         self.channel_tlb_dirty = false;
+        self.closed_owner = 0;
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.rm_space_id = rm_space_id;
@@ -908,6 +916,9 @@ impl SysmemPageTree {
         self.active = false;
         self.globals_mapped = false;
         self.hold = TreeHold::Normal;
+        // A range held for this tree can stay pending past it (behind another kept tree), and
+        // the slot's next tree belongs to another file: it must not carry this retirement id.
+        self.closed_owner = 0;
     }
 
     fn semaphore_mapping_index(&self, pool: usize) -> Option<usize> {
@@ -2617,6 +2628,7 @@ fn rollback_managed_map_cpu_gpu(
             active: true,
             pending_free: false,
             unmap_pending: false,
+            unheld_unmap_pending: false,
             owner,
             closed_owner: 0,
             base,
@@ -2729,9 +2741,34 @@ fn fetch_window_dmas(
     Ok(())
 }
 
+enum SysmemDmaSource<F> {
+    Contiguous(u64),
+    Batched(F),
+}
+
+/// The DMA address of page `page` of a window: an offset into the single segment `contig_dma`, the window's base in it,
+/// or else the entry the batched lookup stored in `dma_buf`.
+#[inline]
+fn window_page_dma(contig_dma: Option<u64>, dma_buf: &[u64], page: usize) -> u64 {
+    match contig_dma {
+        Some(base) => base + (page as u64) * PAGE_4K,
+        None => dma_buf[page],
+    }
+}
+
+/// Whether the 16 pages from `page` of a window are one 64 KiB-aligned run. The caller makes sure they lie in the
+/// window: inside a single segment only the alignment is left to check.
+#[inline]
+fn window_is_64k_run(contig_dma: Option<u64>, dma_buf: &[u64], page: usize) -> bool {
+    match contig_dma {
+        Some(_) => window_page_dma(contig_dma, dma_buf, page).is_multiple_of(PAGE_64K),
+        None => mmu_v2::is_64k_contiguous_sysmem(dma_buf, page),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn map_external_sysmem_runs_into(
+fn map_external_sysmem_runs_source<F>(
     tree: &mut SysmemPageTree,
     dma_buf: &mut [u64; 512],
     base: u64,
@@ -2740,15 +2777,12 @@ fn map_external_sysmem_runs_into(
     prot: Protection,
     cached: bool,
     kind: u64,
-    mut fetch_dma_batch: impl FnMut(u64, &mut [u64]) -> u32,
-) -> Result<(), ExternalHostMapFailure> {
-    if !length.is_multiple_of(PAGE_4K) {
-        return Err(ExternalHostMapFailure {
-            status: status::INVALID_ARGUMENT,
-            stage: c"host-align",
-            mapped_bytes: 0,
-        });
-    }
+    mut source: SysmemDmaSource<F>,
+) -> Result<(), ExternalHostMapFailure>
+where
+    F: FnMut(u64, &mut [u64]) -> u32,
+{
+    debug_assert!(length.is_multiple_of(PAGE_4K));
     let tpl = tree.sysmem_pte_template(prot, cached, kind);
     let tree_v3 = tree.v3;
     let no_mem = |mapped_bytes| ExternalHostMapFailure {
@@ -2762,25 +2796,35 @@ fn map_external_sysmem_runs_into(
         let remain_pages = (length - cur) / PAGE_4K;
         let page_in_pt = (va & (PAGE_2M - 1)) / PAGE_4K;
         let n = (512 - page_in_pt).min(remain_pages) as usize;
-        let page = start_page + cur / PAGE_4K;
-        if let Err(st) = fetch_window_dmas(page, &mut dma_buf[..n], &mut fetch_dma_batch) {
-            return Err(ExternalHostMapFailure {
-                status: st,
-                stage: c"host-dma",
-                mapped_bytes: cur,
-            });
-        }
+        let win_contig_dma = match source {
+            SysmemDmaSource::Contiguous(dma_base) => Some(dma_base + cur),
+            SysmemDmaSource::Batched(ref mut fetch_dma_batch) => {
+                let page = start_page + cur / PAGE_4K;
+                if let Err(st) = fetch_window_dmas(page, &mut dma_buf[..n], fetch_dma_batch) {
+                    return Err(ExternalHostMapFailure {
+                        status: st,
+                        stage: c"host-dma",
+                        mapped_bytes: cur,
+                    });
+                }
+                None
+            }
+        };
         let Some((p0, i0)) = tree.pde0_alloc(va) else {
             return Err(no_mem(cur));
         };
         let mut small_pt = tree.find_child(p0, i0);
         let mut big_pt = tree.find_big_child(p0, i0);
-        if n == 512
+        let can_2m = n == 512
             && small_pt.is_none()
             && big_pt.is_none()
-            && mmu_v2::is_2m_contiguous_sysmem(dma_buf)
-        {
-            let pte_2m = mmu_v2::sysmem_pte_from_template(tpl, dma_buf[0], tree_v3);
+            && match win_contig_dma {
+                Some(d0) => d0.is_multiple_of(PAGE_2M),
+                None => mmu_v2::is_2m_contiguous_sysmem(dma_buf),
+            };
+        if can_2m {
+            let d0 = window_page_dma(win_contig_dma, dma_buf, 0);
+            let pte_2m = mmu_v2::sysmem_pte_from_template(tpl, d0, tree_v3);
             // the new 2 MiB PTE maps every page, so a record of unmapped pages goes ([`pde0_split::write_2m`])
             let mut entry = Pde0Slot::new(tree, p0, i0, SplitTlb::Unavailable);
             if pde0_split::write_2m(&mut entry, pte_2m) == Write2m::Written {
@@ -2809,7 +2853,7 @@ fn map_external_sysmem_runs_into(
             && (n & 0xf) == 0
             && (0..n)
                 .step_by(16)
-                .all(|off| mmu_v2::is_64k_contiguous_sysmem(&dma_buf[..n], off));
+                .all(|off| window_is_64k_run(win_contig_dma, &dma_buf[..n], off));
         let mut k = 0usize;
         let mut batch_start: Option<usize> = None;
         while k < n {
@@ -2817,11 +2861,12 @@ fn map_external_sysmem_runs_into(
             let chunk_va = va + (k as u64) * PAGE_4K;
             let can_64k = (cur_ip & 0xf) == 0
                 && k + 16 <= n
-                && mmu_v2::is_64k_contiguous_sysmem(&dma_buf[..n], k)
+                && window_is_64k_run(win_contig_dma, &dma_buf[..n], k)
                 && small_pt.is_none_or(|sp| tree.small_chunk_empty(sp, cur_ip as u32));
             if can_64k {
                 let big_idx = (cur_ip >> 4) as u32;
-                let pte_64k = mmu_v2::sysmem_pte_from_template(tpl, dma_buf[k], tree_v3);
+                let dma_k = window_page_dma(win_contig_dma, dma_buf, k);
+                let pte_64k = mmu_v2::sysmem_pte_from_template(tpl, dma_k, tree_v3);
                 let promoted = if let Some(bp) = big_pt {
                     if !tree.write64(bp, big_idx * 8, pte_64k) {
                         return Err(no_mem(cur + (k as u64) * PAGE_4K));
@@ -2891,7 +2936,8 @@ fn map_external_sysmem_runs_into(
             }
             let count = (16 - (cur_ip & 0xf)).min(n - k);
             for j in 0..count {
-                dma_buf[k + j] = mmu_v2::sysmem_pte_from_template(tpl, dma_buf[k + j], tree_v3);
+                let page_dma = window_page_dma(win_contig_dma, dma_buf, k + j);
+                dma_buf[k + j] = mmu_v2::sysmem_pte_from_template(tpl, page_dma, tree_v3);
             }
             if batch_start.is_none() {
                 batch_start = Some(k);
@@ -2911,6 +2957,82 @@ fn map_external_sysmem_runs_into(
         cur += (n as u64) * PAGE_4K;
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn map_external_sysmem_runs_into(
+    tree: &mut SysmemPageTree,
+    dma_buf: &mut [u64; 512],
+    base: u64,
+    length: u64,
+    start_page: u64,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+    fetch_dma_batch: impl FnMut(u64, &mut [u64]) -> u32,
+) -> Result<(), ExternalHostMapFailure> {
+    map_external_sysmem_runs_with(
+        tree,
+        dma_buf,
+        base,
+        length,
+        start_page,
+        prot,
+        cached,
+        kind,
+        |_, _| Err(status::NOT_SUPPORTED),
+        fetch_dma_batch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn map_external_sysmem_runs_with(
+    tree: &mut SysmemPageTree,
+    dma_buf: &mut [u64; 512],
+    base: u64,
+    length: u64,
+    start_page: u64,
+    prot: Protection,
+    cached: bool,
+    kind: u64,
+    try_single_seg: impl FnOnce(u64, u64) -> Result<u64, NvStatus>,
+    fetch_dma_batch: impl FnMut(u64, &mut [u64]) -> u32,
+) -> Result<(), ExternalHostMapFailure> {
+    if !length.is_multiple_of(PAGE_4K) {
+        return Err(ExternalHostMapFailure {
+            status: status::INVALID_ARGUMENT,
+            stage: c"host-align",
+            mapped_bytes: 0,
+        });
+    }
+    if length == 0 {
+        return Ok(());
+    }
+    let refused = |status| {
+        Err(ExternalHostMapFailure {
+            status,
+            stage: c"host-dma",
+            mapped_bytes: 0,
+        })
+    };
+    let source = match try_single_seg(start_page, length / PAGE_4K) {
+        Ok(dma_base)
+            if dma_base.is_multiple_of(PAGE_4K) && dma_base.checked_add(length).is_some() =>
+        {
+            SysmemDmaSource::Contiguous(dma_base)
+        }
+        // `nv_rs_rmapi_os_dma_single_seg` (rmapi_node.c, where the contract is stated) refuses such a segment itself.
+        // Checked again because `dma_base + cur` below must not overflow in the kernel.
+        Ok(_) => return refused(status::INVALID_ADDRESS),
+        // The probe is optional. After `NO_MEMORY` the batched lookup may still succeed: `fetch_window_dmas` halves
+        // its windows.
+        Err(status::NOT_SUPPORTED | status::NO_MEMORY) => SysmemDmaSource::Batched(fetch_dma_batch),
+        Err(st) => return refused(st),
+    };
+    map_external_sysmem_runs_source(
+        tree, dma_buf, base, length, start_page, prot, cached, kind, source,
+    )
 }
 
 fn flush_small_batch(
@@ -2940,8 +3062,9 @@ fn map_external_sysmem_runs(
     cached: bool,
     kind: u64,
 ) -> Result<(), ExternalHostMapFailure> {
+    // SAFETY: Caller holds `nv_rs_rmapi_lock`, serializing exclusive access to `PT_DMA_SCRATCH`.
     let dma_buf = unsafe { &mut *ptr::addr_of_mut!(PT_DMA_SCRATCH) };
-    map_external_sysmem_runs_into(
+    map_external_sysmem_runs_with(
         tree,
         dma_buf,
         base,
@@ -2950,8 +3073,29 @@ fn map_external_sysmem_runs(
         prot,
         cached,
         kind,
-        |page, out| unsafe {
-            nv_rs_rmapi_os_page_dma_batch(gpu_id, token, page, out.len() as u64, out.as_mut_ptr())
+        |page, count| {
+            let mut dma_base = 0u64;
+            // SAFETY: `&mut dma_base` is a valid, aligned out-pointer for this FFI call.
+            let rc = unsafe {
+                nv_rs_rmapi_os_dma_single_seg(gpu_id, token, page, count, &mut dma_base)
+            };
+            if rc == 0 {
+                Ok(dma_base)
+            } else {
+                Err(NvStatus(rc))
+            }
+        },
+        |page, out| {
+            // SAFETY: `out.as_mut_ptr()` points to `out.len()` writable `u64` elements.
+            unsafe {
+                nv_rs_rmapi_os_page_dma_batch(
+                    gpu_id,
+                    token,
+                    page,
+                    out.len() as u64,
+                    out.as_mut_ptr(),
+                )
+            }
         },
     )
 }
@@ -4672,6 +4816,7 @@ impl Backend for KernelUvmBackend {
             active: true,
             pending_free: false,
             unmap_pending: false,
+            unheld_unmap_pending: false,
             owner,
             closed_owner: 0,
             base,
@@ -4919,6 +5064,10 @@ struct ManagedRange {
     active: bool,
     pending_free: bool,
     unmap_pending: bool,
+    /// Held for one tree (`managed_slot_held`), and its PTEs in another, non-blocked tree could
+    /// not be removed yet: the drain retries that removal (and flushes) without waiting for the
+    /// hold, which only keeps the backing.
+    unheld_unmap_pending: bool,
     owner: usize,
     closed_owner: u16,
     base: u64,
@@ -4932,6 +5081,7 @@ impl ManagedRange {
             active: false,
             pending_free: false,
             unmap_pending: false,
+            unheld_unmap_pending: false,
             owner: 0,
             closed_owner: 0,
             base: 0,
@@ -4959,13 +5109,29 @@ impl ManagedRange {
 
 static NEXT_CLOSED_OWNER: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(1);
 
+/// A retirement identity no pending range or tree still carries: a range held for a kept
+/// tree can stay pending for long, and a reused id would let it match another file's tree.
+/// Callers hold the UVM lock. With every id taken (65,535 retained files) the next one is
+/// reused, as before.
 fn next_closed_owner() -> u16 {
-    loop {
+    let ranges = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
+    let trees = unsafe { &*ptr::addr_of!(PAGE_TREES) };
+    let in_use = |id: u16| {
+        ranges.iter().any(|slot| slot.closed_owner == id)
+            || trees.iter().any(|tree| tree.active && tree.closed_owner == id)
+    };
+    let mut candidate = 0;
+    for _ in 0..=u16::MAX as u32 {
         let id = NEXT_CLOSED_OWNER.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        if id != 0 {
+        if id == 0 {
+            continue;
+        }
+        if !in_use(id) {
             return id;
         }
+        candidate = id;
     }
+    candidate.max(1)
 }
 
 static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
@@ -5075,24 +5241,58 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     } else {
         SplitTlb::TryLock
     };
+    let mut tlb_pending = tlb_pending;
+    let mut unheld_left = false;
     if has_pending_free {
         for slot in ranges.iter_mut() {
             if !slot.pending_free || !slot.unmap_pending {
                 continue;
             }
+            if managed_slot_held(slot, trees.as_slice()) {
+                // The hold keeps the backing and the held trees' PTEs; a non-blocked tree's
+                // removal that failed before is retried now, and flushed below once it is done.
+                if slot.unheld_unmap_pending {
+                    let total_len = (slot.pages as u64).saturating_mul(PAGE_4K);
+                    let mut done = true;
+                    for tree in trees.iter_mut() {
+                        if tree.active
+                            && slot.matches_tree(tree)
+                            && !managed_teardown_blocked(tree)
+                            && !tree.unmap_range_in(slot.base, total_len, split_tlb)
+                        {
+                            done = false;
+                        }
+                    }
+                    if done {
+                        slot.unheld_unmap_pending = false;
+                        tlb_pending = true;
+                    } else {
+                        unheld_left = true;
+                    }
+                }
+                continue;
+            }
             let total_len = (slot.pages as u64).saturating_mul(PAGE_4K);
             let mut all_unmapped = true;
+            let mut unheld_failed = false;
             for tree in trees.iter_mut() {
-                if tree.active
-                    && slot.matches_tree(tree)
-                    && !tree.unmap_range_in(slot.base, total_len, split_tlb)
-                {
+                if !tree.active || !slot.matches_tree(tree) {
+                    continue;
+                }
+                if managed_teardown_blocked(tree) {
                     all_unmapped = false;
+                } else if !tree.unmap_range_in(slot.base, total_len, split_tlb) {
+                    all_unmapped = false;
+                    unheld_failed = true;
                 }
             }
             if all_unmapped {
                 slot.unmap_pending = false;
+                slot.unheld_unmap_pending = false;
                 slot.base = 0;
+            } else {
+                // A hold that appears before the next pass must not postpone this retry.
+                slot.unheld_unmap_pending = unheld_failed;
             }
         }
     }
@@ -5100,12 +5300,20 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     // the tree itself (unbounded tree count) so an unrelated GPU whose flush fails cannot
     // block another file's pending_free backing.
     let mut all_flushed = true;
-    for tree in trees.iter_mut() {
+    for index in 0..trees.len() {
+        let needed = {
+            let all = trees.as_slice();
+            let tree = &all[index];
+            // A kept tree's mappings stay as they are, so the global fallback never flushes it;
+            // an Unstopped tree still serves a live process and keeps its flushes.
+            tree.active
+                && ((tlb_pending && tree.hold != TreeHold::Kept)
+                    || ranges.iter().any(|s| {
+                        s.pending_free && s.matches_tree(tree) && !managed_slot_held(s, all)
+                    }))
+        };
+        let tree = &mut trees.as_mut_slice()[index];
         tree.drain_flush_failed = false;
-        if !tree.active {
-            continue;
-        }
-        let needed = tlb_pending || ranges.iter().any(|s| s.pending_free && s.matches_tree(tree));
         if !needed {
             continue;
         }
@@ -5117,7 +5325,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     let mut any_pending_failed = false;
     if has_pending_free {
         for slot in ranges.iter_mut() {
-            if !slot.pending_free {
+            if !slot.pending_free || managed_slot_held(slot, trees.as_slice()) {
                 continue;
             }
             let owner_flushed = !trees
@@ -5132,9 +5340,25 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
         }
     }
     TLB_FLUSH_PENDING.store(
-        !all_flushed || any_pending_failed,
+        !all_flushed || any_pending_failed || unheld_left,
         core::sync::atomic::Ordering::Release,
     );
+}
+
+/// Managed-range teardown leaves a tree's mappings alone while a channel in it may still run:
+/// after an unconfirmed stop ([`TreeHold::Unstopped`]) and once the tree is kept whole
+/// ([`TreeHold::Kept`]). The range then stays pending with its backing pages, the fail-safe
+/// `channel_stop` describes, instead of losing PTEs under a running channel (#2089).
+fn managed_teardown_blocked(tree: &SysmemPageTree) -> bool {
+    matches!(tree.hold, TreeHold::Unstopped | TreeHold::Kept)
+}
+
+/// A pending range that waits only for a held tree: no invalidate can make progress on it, so
+/// it neither asks for TLB flushes nor keeps the global flush flag set.
+fn managed_slot_held(slot: &ManagedRange, trees: &[SysmemPageTree]) -> bool {
+    trees
+        .iter()
+        .any(|tree| tree.active && slot.matches_tree(tree) && managed_teardown_blocked(tree))
 }
 
 fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
@@ -5154,16 +5378,34 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         SplitTlb::TryLock
     };
     let mut all_unmapped = true;
+    let mut unheld_failed = false;
     for tree in trees.iter_mut() {
-        if tree.active && tree.owner == owner && !tree.unmap_range_in(base, total_len, split_tlb) {
+        if !tree.active || tree.owner != owner {
+            continue;
+        }
+        if managed_teardown_blocked(tree) {
             all_unmapped = false;
+        } else if !tree.unmap_range_in(base, total_len, split_tlb) {
+            all_unmapped = false;
+            unheld_failed = true;
         }
     }
-    // 2. Flush GPU TLBs before returning backing host pages to Linux.
-    let mut all_flushed = true;
+    // 2. Flush GPU TLBs before returning backing host pages to Linux. A range held for a tree
+    //    keeps its pages until the hold is gone, but every tree whose PTEs were removed above is
+    //    still invalidated now: a cached translation on a healthy GPU must not outlive its PTEs
+    //    because another GPU's tree is held. One that cannot be confirmed sets the global flush
+    //    flag, whose fallback in the drain flushes every tree but a kept one.
+    let held = managed_slot_held(slot, trees.as_slice());
+    let mut all_flushed = !held;
+    let mut flush_failed = false;
     for tree in trees.iter() {
-        if tree.active && tree.owner == owner && !managed_tlb_flushed(tree, rmapi_lock_held) {
+        if tree.active
+            && tree.owner == owner
+            && !managed_teardown_blocked(tree)
+            && !managed_tlb_flushed(tree, rmapi_lock_held)
+        {
             all_flushed = false;
+            flush_failed = true;
         }
     }
     // 3. Free backing host pages only after GPU PTE removal and TLB invalidation have completed.
@@ -5174,15 +5416,22 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         free_managed_backing_pages(pages, ptr_array);
         *slot = ManagedRange::empty();
     } else {
-        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
         slot.active = false;
         slot.pending_free = true;
         slot.unmap_pending = !all_unmapped;
+        // A failed removal from a non-blocked tree is remembered also without a hold: a hold that
+        // appears later sends the drain to the held branch, which retries it only by this flag.
+        slot.unheld_unmap_pending = unheld_failed;
         if all_unmapped {
             slot.base = 0;
         }
-        arm_managed_flush_worker();
-        unsafe { nv_rs_uvm_schedule_deferred_drain() };
+        // A range that waits only for a held tree waits for its retirement, not for a flush
+        // (unless a healthy tree's flush failed).
+        if !held || flush_failed || slot.unheld_unmap_pending {
+            TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+            arm_managed_flush_worker();
+            unsafe { nv_rs_uvm_schedule_deferred_drain() };
+        }
     }
 }
 
@@ -5485,13 +5734,18 @@ mod r620_table {
 /// ([`ModuleConfig::from_bits`]); 0 until then.
 static MODULE_CONFIG: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
-/// The HMM steps of `reports/hmm-rea/README.md` §6 this kernel side implements. Neither H2 (the VA
-/// space's mm) nor H3 (GPU faults on pageable addresses) is here yet, so every VA space keeps the
-/// 580.178.04 behaviour (`UVM_PAGEABLE_MEM_ACCESS` 0, `UVM_MM_INITIALIZE` `NV_WARN_NOTHING_TO_DO`)
-/// whatever the profile and kernel would give stock; each step switches its half on here. Until then the stock
-/// switches `uvm_enable_va_space_mm` and `uvm_disable_hmm` are accepted (a modprobe.d line written for stock loads)
-/// and have no effect, which `uvm_node.c` reports for a non-default value.
-const HMM_SUPPORT: HmmSupport = HmmSupport::NONE;
+/// The HMM steps of `reports/hmm-rea/README.md` §6 this kernel side implements. H2 is here: a VA space
+/// of a 6xx profile on a kernel with MMU notifiers takes a reference on its mm at `UVM_INITIALIZE`,
+/// `UVM_MM_INITIALIZE` binds it (`NV_OK` as stock, not `NV_WARN_NOTHING_TO_DO`), and closing that file
+/// shuts the VA space down ([`nv_rs_uvm_file_mm_shutdown`], `uvm_node.c`). H3 (GPU faults on pageable
+/// addresses) is not, so `UVM_PAGEABLE_MEM_ACCESS` stays 0 whatever the profile and kernel would give
+/// stock. Of the stock switches (parameters of nvidia_rs, set as `options nvidia_rs`; an `options nvidia_uvm` line
+/// does not reach them), `uvm_enable_va_space_mm` now counts; `uvm_disable_hmm` has no effect until H3, which
+/// `uvm_node.c` reports for a non-default value.
+const HMM_SUPPORT: HmmSupport = HmmSupport {
+    va_space_mm: true,
+    pageable_faults: false,
+};
 
 /// Called once by `nv_rs_uvm_node_init` before the device node exists: the `ModuleConfig` bits.
 #[unsafe(no_mangle)]
@@ -5499,13 +5753,17 @@ pub extern "C" fn nv_rs_uvm_set_module_config(bits: u32) {
     MODULE_CONFIG.store(bits, core::sync::atomic::Ordering::Release);
 }
 
-/// The environment of every UVM request: what the stock module of the active release has on this
-/// kernel with these parameters ([`Environment::stock`]; 580.178.04 without a driver profile),
-/// limited to [`HMM_SUPPORT`].
-fn environment() -> Environment {
+/// The environment of a UVM request on `file`: what the stock module of the release this file's
+/// process expects has on this kernel with these parameters ([`Environment::stock`]). The release
+/// is open-module when a 6xx driver profile is active, or when the process negotiated RM major
+/// >= 610 ([`KernelFile::open_module`]; stock 610+ ships the open nvidia-uvm with HMM) - the
+/// latter covers Turing's 580 GSP-RM path with 610 userspace. No major negotiated yet: 580.178.04
+/// (proprietary) behaviour. Limited to [`HMM_SUPPORT`].
+fn environment(file: &UvmFile) -> Environment {
+    let open = nv_rs_core::profile::active().is_some() || file.open_module();
     let config = ModuleConfig::from_bits(
         MODULE_CONFIG.load(core::sync::atomic::Ordering::Acquire),
-        nv_rs_core::profile::active().is_some(),
+        open,
     );
     Environment::stock(config).limited_to(HMM_SUPPORT)
 }
@@ -5634,6 +5892,9 @@ pub unsafe extern "C" fn nv_rs_uvm_route_size(command: u32, size: *mut usize) ->
     }
 }
 
+/// `mm_live` (`UVM_MM_INITIALIZE` only): the C side took a user reference (`mmget_not_zero`) on the
+/// mm `UVM_INITIALIZE` grabbed for `mm_other`'s VA space.
+///
 /// # Safety
 /// `file` was initialized; `block` holds `length` bytes; `mm_other` is either null or
 /// another initialized `UvmFile` distinct from `file`. `diagnostic` is writable.
@@ -5645,6 +5906,7 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
     length: usize,
     mm_same: bool,
     mm_other: *mut UvmFile,
+    mm_live: bool,
     diagnostic: *mut ExternalMapDiagnostic,
     rm_lock_held: bool,
 ) -> i32 {
@@ -5665,14 +5927,18 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         };
         let mut backend = KernelUvmBackend::default();
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+        let target_environment = other.as_deref().map(environment);
         let rc = with_rmapi_lock(|| {
+            let env = environment(&*file);
             match (&mut *file).ioctl(
-                &environment(),
+                &env,
                 &mut backend,
                 command,
                 slice,
                 mm_same,
                 other,
+                target_environment.as_ref(),
+                mm_live,
             ) {
                 Ok(rc) => rc,
                 Err(_) => EOPNOTSUPP,
@@ -5871,7 +6137,8 @@ pub unsafe extern "C" fn nv_rs_uvm_file_mmap(
             shared_rw,
             same_mm,
         };
-        let rc = match (&mut *file).mmap(&environment(), &mut backend, &desc) {
+        let env = environment(&*file);
+        let rc = match (&mut *file).mmap(&env, &mut backend, &desc) {
             Ok(rc) => rc,
             Err(_) => EOPNOTSUPP,
         };
@@ -5893,6 +6160,50 @@ pub unsafe extern "C" fn nv_rs_uvm_file_vma_closed(file: *mut UvmFile, start: u6
         let mut backend = KernelUvmBackend::default();
         (&mut *file).vma_closed(&mut backend, start, exiting);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+    }
+}
+
+/// Whether `file` is a VA space with an mm association (`uvm_va_space_mm_enabled`): after a
+/// successful `UVM_INITIALIZE` the C side takes a reference on the caller's mm for it (`mmgrab`,
+/// `uvm_va_space_mm_register`).
+///
+/// # Safety
+/// `file` was initialized; the caller holds the UVM lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_mm_enabled(file: *mut UvmFile) -> bool {
+    unsafe { valid(file) && (&*file).mm_enabled(&environment(&*file)) }
+}
+
+/// Whether `file` became the holder of another file's mm (`UVM_FD_MM`) in `UVM_MM_INITIALIZE`.
+///
+/// # Safety
+/// `file` was initialized; the caller holds the UVM lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_is_mm(file: *mut UvmFile) -> bool {
+    unsafe { valid(file) && (&*file).is_mm() }
+}
+
+/// The mm file bound to `file`'s VA space is closing (`uvm_release_mm` -> `uvm_va_space_mm_unregister` ->
+/// `uvm_va_space_mm_shutdown`): its channels are stopped and detached, no further GPU or channel is
+/// registered, and the mm is released. The C side then drops its references on the mm.
+///
+/// # Safety
+/// `file` was initialized; the caller holds the RM API node lock and the UVM lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_mm_shutdown(file: *mut UvmFile) {
+    unsafe {
+        if !valid(file) {
+            return;
+        }
+        // the release path holds the RM API node's lock and then nv_rs_uvm_lock (uvm_node.c), as for
+        // nv_rs_uvm_file_release: the channels it stops are RM objects
+        with_rmapi_lock(|| {
+            drain_deferred_tlb_and_frees(true);
+            *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+            let mut backend = KernelUvmBackend::default();
+            let _ = (&mut *file).mm_shutdown(&mut backend);
+            *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+        });
     }
 }
 
@@ -6079,7 +6390,13 @@ pub unsafe extern "C" fn nv_rs_uvm_retire_gpu_page_trees(dev: *mut c_void) {
     unsafe {
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
+        let active_before = trees.iter().filter(|t| t.active).count();
         retire_page_trees(trees.as_mut_slice(), pools, |tree| tree.dev == dev);
+        if trees.iter().filter(|t| t.active).count() < active_before {
+            // As after a deferred tree removal: a range held for a retired tree can go now,
+            // and nothing else schedules a drain for it (`managed_slot_held`).
+            drain_deferred_tlb_and_frees(false);
+        }
     }
 }
 
@@ -6127,16 +6444,25 @@ pub unsafe extern "C" fn nv_rs_uvm_node_cleanup() {
 unsafe fn cleanup() {
     unsafe {
         crate::uvm_interface_ffi::clear_iface_storage();
+        // Unload frees everything (semaphore pools and every tree below, held or not), so the
+        // managed backing that held trees kept is released here too rather than leaked.
+        for tree in (&mut *ptr::addr_of_mut!(PAGE_TREES)).iter_mut() {
+            if managed_teardown_blocked(tree) {
+                tree.hold = TreeHold::Normal;
+            }
+        }
         let ranges = &mut *ptr::addr_of_mut!(MANAGED_RANGES);
         for slot in ranges.iter_mut() {
             free_managed_range_slot(slot, true);
         }
         drain_deferred_tlb_and_frees(true);
-        ranges.clear_and_free();
 
         let pools = &mut *ptr::addr_of_mut!(SEM_POOLS);
         let trees = &mut *ptr::addr_of_mut!(PAGE_TREES);
         retire_page_trees(trees.as_mut_slice(), pools, |_| true);
+        // A range whose unmap or flush still failed in that drain stays pending; with every tree
+        // destroyed nothing maps its pages any more, so they are freed before the records go.
+        let _ = free_ranges_left_at_unload(ranges);
         for pool in pools.pools.iter_mut() {
             pool.free_pages();
         }
@@ -6144,6 +6470,22 @@ unsafe fn cleanup() {
         trees.clear_and_free();
         *ptr::addr_of_mut!(PENDING_TREE_RETRY_CURSOR) = 0;
     }
+}
+
+/// Unload, after every page tree is destroyed: frees the backing of the managed ranges still
+/// pending (their unmap or flush failed in the last drain) and drops every record. Returns how
+/// many pending ranges it freed.
+fn free_ranges_left_at_unload(ranges: &mut KernelVec<ManagedRange>) -> usize {
+    let mut freed = 0;
+    for slot in ranges.iter_mut() {
+        if slot.pending_free {
+            free_managed_backing_pages(slot.pages as usize, slot.cpu_pages);
+            *slot = ManagedRange::empty();
+            freed += 1;
+        }
+    }
+    ranges.clear_and_free();
+    freed
 }
 
 fn retire_page_trees(
@@ -6163,22 +6505,57 @@ fn retire_page_trees(
 mod tests {
     use super::*;
 
-    /// HMM H1 end to end: whatever `uvm_node.c` reports (every ModuleConfig bit, `nv_rs_uvm_set_module_config`) and
-    /// whether a driver profile is active, [`environment`] keeps the 580.178.04 behaviour (no VA-space mm, no pageable
-    /// access) while no HMM step is implemented, and is exactly the stock mapping limited to that.
+    /// HMM end to end: whatever `uvm_node.c` reports (every ModuleConfig bit, `nv_rs_uvm_set_module_config`) and
+    /// whether a driver profile is active, [`environment`] is the stock mapping limited to the implemented steps: since
+    /// H2 the VA space's mm follows the open module (profile, MMU notifiers, `uvm_enable_va_space_mm`), and pageable
+    /// access stays off until H3.
     #[test]
-    fn environment_keeps_the_580_behaviour_while_no_hmm_step_is_implemented() {
+    fn environment_follows_the_stock_mapping_limited_to_the_implemented_steps() {
+        let file = UvmFile::new();
         for profile in [None, Some(0)] {
             nv_rs_core::profile::select(profile);
             for bits in 0..16 {
                 nv_rs_uvm_set_module_config(bits);
-                let env = environment();
-                assert!(!env.va_space_mm && !env.pageable_memory, "profile {profile:?} bits {bits:#x}");
-                let config = ModuleConfig::from_bits(bits, nv_rs_core::profile::active().is_some());
-                assert_eq!(env, Environment::stock(config).limited_to(HmmSupport::NONE));
+                let env = environment(&file);
+                let open = nv_rs_core::profile::active().is_some() || file.open_module();
+                let config = ModuleConfig::from_bits(bits, open);
+                assert_eq!(env, Environment::stock(config).limited_to(HMM_SUPPORT), "bits {bits:#x}");
+                let mm = open
+                    && bits & ModuleConfig::MMU_NOTIFIERS != 0
+                    && bits & ModuleConfig::ENABLE_VA_SPACE_MM != 0;
+                assert_eq!(env.va_space_mm, mm, "profile {profile:?} bits {bits:#x}");
+                assert!(!env.pageable_memory, "profile {profile:?} bits {bits:#x}");
             }
         }
         nv_rs_core::profile::select(None);
+        nv_rs_uvm_set_module_config(0);
+    }
+
+    /// A process that negotiated RM major >= 610 latches `INIT_FLAGS_MASK_R610` and expects the
+    /// open module's UVM (stock 610+ ships it with HMM), even under the 580 GSP-RM profile.
+    #[test]
+    fn environment_is_open_module_for_rm610_userspace_without_a_profile() {
+        nv_rs_core::profile::select(None);
+        nv_rs_uvm_set_module_config(0xf);
+        for (major, open) in [
+            (None, false),
+            (Some(580), false),
+            (Some(595), false),
+            (Some(610), true),
+            (Some(615), true),
+            (Some(620), true),
+        ] {
+            let mut file = UvmFile::new();
+            file.latch_init_flags_mask(major);
+            assert_eq!(file.open_module(), open, "major {major:?}");
+            let config = ModuleConfig::from_bits(0xf, open);
+            assert_eq!(
+                environment(&file),
+                Environment::stock(config).limited_to(HMM_SUPPORT),
+                "major {major:?}"
+            );
+            assert_eq!(environment(&file).va_space_mm, open, "major {major:?}");
+        }
         nv_rs_uvm_set_module_config(0);
     }
 
@@ -7812,6 +8189,268 @@ mod tests {
         TLB_FLUSH_OK.with(core::cell::Cell::get)
     }
 
+    /// #2089: after an unconfirmed channel stop the tree is held, so managed teardown neither
+    /// unmaps the range from it nor frees the backing, also on the deferred drain; a tree
+    /// kept whole is treated the same.
+    #[test]
+    fn managed_teardown_keeps_ranges_of_held_trees() {
+        let _guard = RealFlushGuard;
+        for hold in [TreeHold::Unstopped, TreeHold::Kept] {
+            let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+            let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+            assert!(trees.is_empty() && ranges.is_empty());
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.owner = 1;
+            tree.gpu_id = 3;
+            tree.hold = hold;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            assert_eq!(trees.push(tree), Some(0));
+            let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
+            free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+            let kept = ranges.as_slice()[slot];
+            assert!(kept.pending_free && kept.unmap_pending, "{hold:?}");
+            assert_eq!(kept.cpu_pages, pages);
+            // Waiting for a held tree is no flush work: the global flag stays clear.
+            assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire), "{hold:?}");
+            let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
+            let kept = ranges.as_slice()[slot];
+            assert!(kept.pending_free && kept.unmap_pending, "{hold:?} after the drain");
+            assert_eq!(kept.cpu_pages, pages);
+            assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire), "{hold:?}");
+            assert!(TLB_FLUSHES.with(|f| f.borrow().is_empty()), "{hold:?}: no flush for a held range");
+            // A confirmed stop lifts the hold: the next drain unmaps and frees as before.
+            trees.as_mut_slice()[0].hold = TreeHold::Normal;
+            let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
+            assert!(!ranges.as_slice()[slot].pending_free, "{hold:?} released");
+            release_real_flush_fixture();
+        }
+    }
+
+    /// A range held for one GPU's tree still loses its PTEs in a healthy tree of the same file,
+    /// and that tree is invalidated at once: its cached translations must not outlive the PTEs
+    /// while the backing waits for the hold. A flush that fails sets the global flush flag, and
+    /// the drain retries it although the range itself still waits.
+    #[test]
+    fn a_held_tree_does_not_postpone_the_invalidate_of_a_healthy_one() {
+        let _guard = RealFlushGuard;
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        for (gpu_id, hold) in [(3, TreeHold::Kept), (4, TreeHold::Normal)] {
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.owner = 1;
+            tree.gpu_id = gpu_id;
+            tree.hold = hold;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            assert!(trees.push(tree).is_some());
+        }
+        let flushed = || TLB_FLUSHES.with(|f| f.borrow().iter().map(|&(gpu, _)| gpu).collect::<std::vec::Vec<_>>());
+        // The healthy tree's flush is confirmed right away: no flush work is left.
+        let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+        assert_eq!(flushed(), [4]);
+        assert!(ranges.as_slice()[slot].pending_free);
+        assert_eq!(ranges.as_slice()[slot].cpu_pages, pages);
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        // A failed flush is retried by the drain although the range is held.
+        TLB_FLUSHES.with(|f| f.borrow_mut().clear());
+        TLB_FLUSH_OK.with(|ok| ok.set(false));
+        let (second, _) = push_managed_page(ranges, 1, 0x2_0020_0000);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[second], true);
+        assert_eq!(flushed(), [4]);
+        assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        TLB_FLUSHES.with(|f| f.borrow_mut().clear());
+        let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
+        assert_eq!(flushed(), [4]);
+        assert!(ranges.as_slice()[second].pending_free, "still held for GPU 3");
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        release_real_flush_fixture();
+    }
+
+    /// A held range whose PTE removal failed in a healthy tree (`unheld_unmap_pending`, as munmap
+    /// leaves it) has that removal retried by the drain without waiting for the hold, and the
+    /// healthy tree flushed; the backing still waits for the held tree.
+    #[test]
+    fn the_drain_retries_a_healthy_trees_unmap_of_a_held_range() {
+        let _guard = RealFlushGuard;
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        for (gpu_id, hold) in [(3, TreeHold::Kept), (4, TreeHold::Normal)] {
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.owner = 1;
+            tree.gpu_id = gpu_id;
+            tree.hold = hold;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            assert!(trees.push(tree).is_some());
+        }
+        let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        {
+            let range = &mut ranges.as_mut_slice()[slot];
+            range.active = false;
+            range.pending_free = true;
+            range.unmap_pending = true;
+            range.unheld_unmap_pending = true;
+        }
+        // No other flush work: the drain runs for the pending range, and flushes GPU 4 only
+        // because the retry removed its PTEs.
+        TLB_FLUSHES.with(|f| f.borrow_mut().clear());
+        TLB_FLUSH_PENDING.store(false, core::sync::atomic::Ordering::Release);
+        let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
+        let range = ranges.as_slice()[slot];
+        assert!(!range.unheld_unmap_pending);
+        assert!(range.pending_free && range.unmap_pending, "still held for GPU 3");
+        assert_eq!(range.cpu_pages, pages);
+        assert_eq!(
+            TLB_FLUSHES.with(|f| f.borrow().iter().map(|&(gpu, _)| gpu).collect::<std::vec::Vec<_>>()),
+            [4]
+        );
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        release_real_flush_fixture();
+    }
+
+    /// Without a hold, the drain's ordinary unmap retry also settles a recorded healthy-tree
+    /// failure: once every tree is unmapped the flag goes, even while the flush is still owed.
+    #[test]
+    fn an_unheld_unmap_retry_clears_its_flag() {
+        let _guard = RealFlushGuard;
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.gpu_id = 4;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert!(trees.push(tree).is_some());
+        let (slot, _) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        {
+            let range = &mut ranges.as_mut_slice()[slot];
+            range.active = false;
+            range.pending_free = true;
+            range.unmap_pending = true;
+            range.unheld_unmap_pending = true;
+        }
+        TLB_FLUSH_OK.with(|ok| ok.set(false));
+        let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
+        let range = ranges.as_slice()[slot];
+        assert!(range.pending_free && !range.unmap_pending, "unmapped, flush still owed");
+        assert!(!range.unheld_unmap_pending);
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        release_real_flush_fixture();
+    }
+
+    /// Unload frees the backing of a managed range that is still pending after the last drain
+    /// (its flush failed): the trees are gone by then, and the records are dropped.
+    #[test]
+    fn unload_frees_ranges_still_pending_after_the_last_drain() {
+        let _guard = RealFlushGuard;
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        let (slot, _) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        {
+            let range = &mut ranges.as_mut_slice()[slot];
+            range.active = false;
+            range.pending_free = true;
+        }
+        assert_eq!(free_ranges_left_at_unload(ranges), 1);
+        assert!(ranges.is_empty());
+    }
+
+    /// The global flush fallback (set by unrelated unmap work) skips a kept tree, which only
+    /// holds frozen mappings, so its held range neither gets flushed nor keeps the flag set.
+    #[test]
+    fn global_flush_fallback_skips_kept_trees() {
+        let _guard = RealFlushGuard;
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.gpu_id = 3;
+        tree.hold = TreeHold::Kept;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert_eq!(trees.push(tree), Some(0));
+        let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+        TLB_FLUSHES.with(|f| f.borrow_mut().clear());
+        TLB_FLUSH_PENDING.store(true, core::sync::atomic::Ordering::Release);
+        let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
+        assert!(TLB_FLUSHES.with(|f| f.borrow().is_empty()));
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        assert_eq!(ranges.as_slice()[slot].cpu_pages, pages);
+        release_real_flush_fixture();
+    }
+
+    /// PCI retirement of the GPU whose kept tree held a managed range frees that range's
+    /// backing right away; nothing else would schedule a drain for a held range.
+    #[test]
+    fn pci_retirement_frees_ranges_held_for_its_trees() {
+        let _guard = RealFlushGuard;
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        // The only tree here: a null device matches it alone (pages are freed without one).
+        let dev = ptr::null_mut::<c_void>();
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.gpu_id = 3;
+        tree.dev = dev;
+        tree.hold = TreeHold::Kept;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert_eq!(trees.push(tree), Some(0));
+        let (slot, _) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+        assert!(ranges.as_slice()[slot].pending_free);
+        unsafe { with_rmapi_lock(|| nv_rs_uvm_retire_gpu_page_trees(dev)) };
+        let freed = ranges.as_slice()[slot];
+        assert!(!freed.pending_free && freed.cpu_pages.is_null());
+        release_real_flush_fixture();
+    }
+
+    /// A destroyed tree drops its retirement id: a range still pending behind another kept tree of
+    /// the closed file never matches the next tree in that slot, which belongs to another file.
+    #[test]
+    fn a_destroyed_tree_drops_its_retirement_id() {
+        let mut pools = SemaphorePoolTable::new();
+        let mut range = ManagedRange::empty();
+        range.closed_owner = 7;
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.closed_owner = 7;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert!(range.matches_tree(&tree));
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        assert_eq!(tree.closed_owner, 0);
+        // The slot's next tree, of another file.
+        tree.active = true;
+        tree.owner = 2;
+        assert!(!range.matches_tree(&tree));
+    }
+
+    /// A retirement id still carried by a pending range or a live tree is not handed out
+    /// again: a range held for a kept tree could otherwise match another file's tree.
+    #[test]
+    fn closed_owner_ids_in_use_are_skipped() {
+        let _guard = RealFlushGuard;
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let start = NEXT_CLOSED_OWNER.load(core::sync::atomic::Ordering::Relaxed).max(1);
+        let (slot, _) = push_managed_page(ranges, 1, 0x2_0000_0000);
+        ranges.as_mut_slice()[slot].closed_owner = start;
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.closed_owner = start.wrapping_add(1).max(1);
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert!(trees.push(tree).is_some());
+        NEXT_CLOSED_OWNER.store(start, core::sync::atomic::Ordering::Relaxed);
+        let id = next_closed_owner();
+        assert_ne!(id, start);
+        assert_ne!(id, start.wrapping_add(1).max(1));
+        release_real_flush_fixture();
+    }
+
     #[test]
     fn managed_backing_stays_pending_until_a_tlb_flush_is_confirmed() {
         let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
@@ -7830,6 +8469,7 @@ mod tests {
             active: true,
             pending_free: false,
             unmap_pending: false,
+            unheld_unmap_pending: false,
             owner: 1,
             closed_owner: 0,
             base: 0x2_0000_0000,
@@ -7903,6 +8543,7 @@ mod tests {
             active: true,
             pending_free: false,
             unmap_pending: false,
+            unheld_unmap_pending: false,
             owner,
             closed_owner: 0,
             base,
@@ -7921,6 +8562,16 @@ mod tests {
     }
 
     fn release_real_flush_fixture() {
+        // Lift test holds first and release ranges a test left active, so the drain below
+        // frees their pages instead of the records being cleared under them.
+        for tree in unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) }.iter_mut() {
+            if managed_teardown_blocked(tree) {
+                tree.hold = TreeHold::Normal;
+            }
+        }
+        for slot in unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.iter_mut() {
+            free_managed_range_slot(slot, true);
+        }
         REAL_GPU_TLB_FLUSH.with(|flag| flag.set(false));
         TLB_FLUSH_OK.with(|ok| ok.set(true));
         TLB_FLUSHES.with(|flushes| flushes.borrow_mut().clear());
@@ -8050,8 +8701,11 @@ mod tests {
         );
 
         unsafe { nv_rs_uvm_file_release(file_ptr) };
+        // Release keeps the tree (`Kept`): the range now waits for its retirement, which needs a
+        // confirmed invalidate, so it no longer keeps the global flush flag set.
+        let kept = unsafe { &*ptr::addr_of!(MANAGED_RANGES) }.as_slice()[0];
         assert!(
-            pending_page_kept(pages),
+            kept.pending_free && kept.cpu_pages == pages,
             "file release freed backing while its tree was still active"
         );
         {
@@ -10457,6 +11111,7 @@ mod tests {
                     active: false,
                     pending_free: true,
                     unmap_pending: true,
+                    unheld_unmap_pending: false,
                     owner: OWNER,
                     closed_owner: 0,
                     base,
@@ -11857,6 +12512,502 @@ mod tests {
         assert_eq!(tree.deferred_external_pins.len(), 32);
         assert_eq!(tree.deferred_external_pins.cap(), cap);
         tree.deferred_external_pins.clear_and_free();
+    }
+
+    #[test]
+    fn map_external_sysmem_single_seg_fast_path_2m_64k_and_4k_offsets() {
+        const GPU: u32 = 26;
+        let _tlb = TlbInvalidateGuard::completes();
+        let _vid = fake_vid_mem::install(GPU, 1, 32);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        let mut dma_buf = [0u64; 512];
+
+        // 1. 2 MiB-aligned single-seg DMA base -> 2 MiB PTEs with 0 batched fetches.
+        let va_2m = 0x2_0000_0000u64;
+        let dma_2m = 0x5_0000_0000u64;
+        let mut batch_calls = 0usize;
+        let mut single_args = None;
+        // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    va_2m,
+                    2 * PAGE_2M,
+                    17,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |sp, cnt| {
+                        single_args = Some((sp, cnt));
+                        Ok(dma_2m)
+                    },
+                    |_page, _out| {
+                        batch_calls += 1;
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(single_args, Some((17, 1024)));
+        assert_eq!(batch_calls, 0);
+        for w in 0..2u64 {
+            let (p0, i0) = tree.pde0_of(va_2m + w * PAGE_2M).unwrap();
+            assert!(tree.find_child(p0, i0).is_none());
+            assert!(tree.find_big_child(p0, i0).is_none());
+            assert_eq!(
+                tree.read64(p0, u32::from(i0) * 16).unwrap(),
+                expected_sysmem_pte(dma_2m + w * PAGE_2M, false)
+            );
+        }
+
+        // 2. 64 KiB-aligned (non-2M) single-seg DMA base -> 64 KiB big PTEs, 0 batched fetches.
+        let va_64k = 0x2_0040_0000u64;
+        let dma_64k = 0x6_0001_0000u64;
+        // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    va_64k,
+                    PAGE_2M,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Ok(dma_64k),
+                    |_page, _out| {
+                        batch_calls += 1;
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(batch_calls, 0);
+        let (p0, i0) = tree.pde0_of(va_64k).unwrap();
+        let bp = tree.find_big_child(p0, i0).unwrap();
+        assert!(tree.find_child(p0, i0).is_none());
+        for chunk in 0..32u64 {
+            assert_eq!(
+                tree.read64(bp, (chunk as u32) * 8).unwrap(),
+                expected_sysmem_pte(dma_64k + chunk * PAGE_64K, false)
+            );
+        }
+
+        // 3. +4 KiB-aligned (non-64K) single-seg DMA base, as behind the guard page of stock divergence SD-26 -> 4 KiB PTEs,
+        //    0 batched fetches.
+        let va_4k = 0x2_0060_0000u64;
+        let dma_4k = 0x7_0000_1000u64;
+        // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    va_4k,
+                    PAGE_2M,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Ok(dma_4k),
+                    |_page, _out| {
+                        batch_calls += 1;
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(batch_calls, 0);
+        let (p0, i0) = tree.pde0_of(va_4k).unwrap();
+        let sp = tree.find_child(p0, i0).unwrap();
+        assert!(tree.find_big_child(p0, i0).is_none());
+        for pg in [0u64, 1, 15, 16, 255, 511] {
+            assert_eq!(
+                tree.read64(sp, (pg as u32) * 8).unwrap(),
+                expected_sysmem_pte(dma_4k + pg * PAGE_4K, false)
+            );
+        }
+
+        // 4. Matching +4 KiB VA & +4 KiB DMA base -> 15x4K head + 2x64K big middle + 1x4K tail.
+        let va_mix = 0x2_0080_1000u64;
+        let dma_mix = 0x8_0000_1000u64;
+        let mix_pages = 15 + 32 + 1;
+        // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    va_mix,
+                    mix_pages * PAGE_4K,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Ok(dma_mix),
+                    |_page, _out| {
+                        batch_calls += 1;
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(batch_calls, 0);
+        let (p0, i0) = tree.pde0_of(va_mix).unwrap();
+        let sp = tree.find_child(p0, i0).unwrap();
+        let bp = tree.find_big_child(p0, i0).unwrap();
+        for pg in 0..15u64 {
+            assert_eq!(
+                tree.read64(sp, ((1 + pg) as u32) * 8).unwrap(),
+                expected_sysmem_pte(dma_mix + pg * PAGE_4K, false)
+            );
+        }
+        for chunk in 1..3u64 {
+            assert_eq!(
+                tree.read64(bp, (chunk as u32) * 8).unwrap(),
+                expected_sysmem_pte(0x8_0000_0000u64 + chunk * PAGE_64K, false)
+            );
+        }
+        assert_eq!(
+            tree.read64(sp, 48 * 8).unwrap(),
+            expected_sysmem_pte(dma_mix + 47 * PAGE_4K, false)
+        );
+
+        // SAFETY: Test-only simulated RM API lock for tearing down `fake_vid_mem` tables.
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    #[test]
+    fn map_external_sysmem_single_seg_fallback_and_empty_lengths() {
+        const GPU: u32 = 27;
+        let _tlb = TlbInvalidateGuard::completes();
+        let _vid = fake_vid_mem::install(GPU, 1, 16);
+        let mut pools = SemaphorePoolTable::new();
+        let mut tree = tree_with_root(GPU);
+        let mut dma_buf = [0u64; 512];
+        let base = 0x3_0000_0000u64;
+
+        // 1. NOT_SUPPORTED falls back to batched fetches seamlessly.
+        let mut batch_calls = 0usize;
+        // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    base,
+                    4 * PAGE_4K,
+                    10,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Err(status::NOT_SUPPORTED),
+                    |page, out| {
+                        batch_calls += 1;
+                        assert_eq!(page, 10);
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            *slot = 0x9_0000_0000u64 + (i as u64) * 2 * PAGE_4K;
+                        }
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(batch_calls, 1);
+        let (p0, i0) = tree.pde0_of(base).unwrap();
+        let sp = tree.find_child(p0, i0).unwrap();
+        for i in 0..4u64 {
+            assert_eq!(
+                tree.read64(sp, (i as u32) * 8).unwrap(),
+                expected_sysmem_pte(0x9_0000_0000u64 + i * 2 * PAGE_4K, false)
+            );
+        }
+
+        // 1b. Transient NO_MEMORY from the optional single-seg probe falls back to the batched
+        // path and preserves `fetch_window_dmas` batch-halving recovery.
+        let mut oom_fallback_sizes = Vec::new();
+        // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    base + PAGE_2M,
+                    4 * PAGE_4K,
+                    20,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| Err(status::NO_MEMORY),
+                    |page, out| {
+                        oom_fallback_sizes.push((page, out.len()));
+                        if out.len() > 2 {
+                            return status::NO_MEMORY.0;
+                        }
+                        for (i, slot) in out.iter_mut().enumerate() {
+                            *slot = 0x9_1000_0000u64 + ((page - 20) + i as u64) * 2 * PAGE_4K;
+                        }
+                        0
+                    },
+                )
+                .unwrap();
+            });
+        }
+        assert_eq!(oom_fallback_sizes, vec![(20, 4), (20, 2), (22, 2)]);
+        let (p0_oom, i0_oom) = tree.pde0_of(base + PAGE_2M).unwrap();
+        let sp_oom = tree.find_child(p0_oom, i0_oom).unwrap();
+        for i in 0..4u64 {
+            assert_eq!(
+                tree.read64(sp_oom, (i as u32) * 8).unwrap(),
+                expected_sysmem_pte(0x9_1000_0000u64 + i * 2 * PAGE_4K, false)
+            );
+        }
+
+        // 2. Zero-length and unaligned lengths never invoke either DMA closure.
+        let mut touched_single = false;
+        let mut touched_batch = false;
+        // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+        unsafe {
+            with_rmapi_lock(|| {
+                map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    base,
+                    0,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| {
+                        touched_single = true;
+                        Ok(0)
+                    },
+                    |_page, _out| {
+                        touched_batch = true;
+                        0
+                    },
+                )
+                .unwrap();
+                let align_err = map_external_sysmem_runs_with(
+                    &mut tree,
+                    &mut dma_buf,
+                    base,
+                    123,
+                    0,
+                    Protection::ReadWriteAtomic,
+                    false,
+                    mmu_v2::PTE_KIND_GENERIC_16BX2,
+                    |_sp, _cnt| {
+                        touched_single = true;
+                        Ok(0)
+                    },
+                    |_page, _out| {
+                        touched_batch = true;
+                        0
+                    },
+                )
+                .unwrap_err();
+                assert_eq!(align_err.status, status::INVALID_ARGUMENT);
+                assert_eq!(align_err.stage, c"host-align");
+            });
+        }
+        assert!(!touched_single && !touched_batch);
+
+        // SAFETY: Test-only simulated RM API lock for tearing down `fake_vid_mem` tables.
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+    }
+
+    /// What the consumer makes of every answer `nv_rs_rmapi_os_dma_single_seg` can give (the contract at its C
+    /// definition; its side is checked by `tests/offline/test_rmapi_dma_o1_sync_and_single_seg.py`, case 5).
+    #[test]
+    fn map_external_sysmem_single_seg_contract_table() {
+        const GPU: u32 = 29;
+        const DMA: u64 = 0xb_0000_0000;
+        const BATCH_DMA: u64 = 0xd_0000_0000;
+        /// Where the PTEs come from, or the status nothing is mapped with.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Want {
+            Probe,
+            Batch,
+            Refused(NvStatus),
+        }
+        use Want::{Batch, Probe, Refused};
+        // the address `pages` pages below 2^64
+        let below_top = |pages: u64| u64::MAX - pages * PAGE_4K + 1;
+        let cases = [
+            (Ok(DMA), 2, Probe),
+            (Ok(0), 2, Probe),
+            // the end of the span is the last page boundary that fits
+            (Ok(below_top(3)), 2, Probe),
+            (Ok(below_top(514)), 513, Probe),
+            // it is 2^64, or behind it
+            (Ok(below_top(2)), 2, Refused(status::INVALID_ADDRESS)),
+            (Ok(below_top(513)), 513, Refused(status::INVALID_ADDRESS)),
+            (Ok(below_top(1)), 1, Refused(status::INVALID_ADDRESS)),
+            (Ok(below_top(1)), 2, Refused(status::INVALID_ADDRESS)),
+            // not page-aligned
+            (Ok(DMA + 0x800), 2, Refused(status::INVALID_ADDRESS)),
+            (Ok(1), 1, Refused(status::INVALID_ADDRESS)),
+            (Ok(u64::MAX), 1, Refused(status::INVALID_ADDRESS)),
+            // the two statuses that fall back, and all others
+            (Err(status::NOT_SUPPORTED), 2, Batch),
+            (Err(status::NO_MEMORY), 2, Batch),
+            (Err(status::INVALID_ARGUMENT), 2, Refused(status::INVALID_ARGUMENT)),
+            (Err(status::INVALID_ADDRESS), 2, Refused(status::INVALID_ADDRESS)),
+            (Err(status::BUSY_RETRY), 2, Refused(status::BUSY_RETRY)),
+            (Err(NvStatus(u32::MAX)), 2, Refused(NvStatus(u32::MAX))),
+        ];
+        let base = 0x5_0000_0000u64;
+        for (answer, pages, want) in cases {
+            let _tlb = TlbInvalidateGuard::completes();
+            let _vid = fake_vid_mem::install(GPU, 1, 16);
+            let mut pools = SemaphorePoolTable::new();
+            let mut tree = tree_with_root(GPU);
+            let mut dma_buf = [0u64; 512];
+            let mut probes = Vec::new();
+            let mut batch_calls = 0usize;
+            let before = fake_vid_mem::with(|fake| fake.words.clone());
+            // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+            let result = unsafe {
+                with_rmapi_lock(|| {
+                    map_external_sysmem_runs_with(
+                        &mut tree,
+                        &mut dma_buf,
+                        base,
+                        pages * PAGE_4K,
+                        7,
+                        Protection::ReadWriteAtomic,
+                        false,
+                        mmu_v2::PTE_KIND_GENERIC_16BX2,
+                        |start, count| {
+                            probes.push((start, count));
+                            answer
+                        },
+                        |start, out| {
+                            batch_calls += 1;
+                            for (page, slot) in (start - 7..).zip(out.iter_mut()) {
+                                *slot = BATCH_DMA + page * PAGE_4K;
+                            }
+                            0
+                        },
+                    )
+                })
+            };
+            let case = format!("{answer:x?}, {pages} pages");
+            assert_eq!(probes, [(7, pages)], "{case}");
+            assert_eq!(batch_calls, usize::from(want == Batch), "{case}");
+            let first = match want {
+                Probe => answer.unwrap(),
+                Batch => BATCH_DMA,
+                Refused(expected) => {
+                    let err = result.unwrap_err();
+                    assert_eq!(
+                        (err.status, err.stage, err.mapped_bytes),
+                        (expected, c"host-dma", 0),
+                        "{case}"
+                    );
+                    assert!(fake_vid_mem::with(|fake| fake.words == before), "{case}");
+                    // SAFETY: Test-only simulated RM API lock for tearing down `fake_vid_mem` tables.
+                    unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+                    continue;
+                }
+            };
+            result.unwrap();
+            for page in [0, pages - 1] {
+                let (p0, i0) = tree.pde0_of(base + page * PAGE_4K).unwrap();
+                let sp = tree.find_child(p0, i0).unwrap();
+                assert_eq!(
+                    tree.read64(sp, (page % 512) as u32 * 8).unwrap(),
+                    expected_sysmem_pte(first + page * PAGE_4K, false),
+                    "{case}, page {page}"
+                );
+            }
+            // SAFETY: Test-only simulated RM API lock for tearing down `fake_vid_mem` tables.
+            unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        }
+    }
+
+    /// The DMA lookups of a mapping whose whole range is not admitted while its parts are (no memory for the
+    /// whole-range PFN index), windows of 512 pages first. `tests/offline/test_rmapi_dma_o1_sync_and_single_seg.py`
+    /// (case 4g) sends the 1024- and 8-page requests to the production C lookup.
+    #[test]
+    fn map_external_sysmem_whole_range_admission_exhaustion_request_sequence() {
+        const GPU: u32 = 28;
+        // (start page, page count, admitted)
+        type Request = (u64, u64, bool);
+        let cases: [(u64, &[Request]); 3] = [
+            // two windows, neither covers the allocation
+            (1024, &[(0, 512, true), (512, 512, true)]),
+            // the first window covers the whole allocation: refused like the probe, then halved
+            (512, &[(0, 512, false), (0, 256, true), (256, 256, true)]),
+            (8, &[(0, 8, false), (0, 4, true), (4, 4, true)]),
+        ];
+        let base = 0x4_0000_0000u64;
+        // not contiguous, so every page has its own PTE
+        let page_dma = |page: u64| 0xc_0000_0000u64 + page * 2 * PAGE_4K;
+        for (pages, expected) in cases {
+            let _tlb = TlbInvalidateGuard::completes();
+            let _vid = fake_vid_mem::install(GPU, 1, 16);
+            let mut pools = SemaphorePoolTable::new();
+            let mut tree = tree_with_root(GPU);
+            let mut dma_buf = [0u64; 512];
+            let mut probes = Vec::new();
+            let mut requests: Vec<Request> = Vec::new();
+            // SAFETY: Test-only simulated RM API lock for thread-local `fake_vid_mem`.
+            unsafe {
+                with_rmapi_lock(|| {
+                    map_external_sysmem_runs_with(
+                        &mut tree,
+                        &mut dma_buf,
+                        base,
+                        pages * PAGE_4K,
+                        0,
+                        Protection::ReadWriteAtomic,
+                        false,
+                        mmu_v2::PTE_KIND_GENERIC_16BX2,
+                        |start, count| {
+                            probes.push((start, count));
+                            Err(status::NOT_SUPPORTED)
+                        },
+                        |start, out| {
+                            let count = out.len() as u64;
+                            let admitted = count < pages;
+                            requests.push((start, count, admitted));
+                            if !admitted {
+                                return status::NO_MEMORY.0;
+                            }
+                            for (page, slot) in (start..).zip(out.iter_mut()) {
+                                *slot = page_dma(page);
+                            }
+                            0
+                        },
+                    )
+                    .unwrap();
+                });
+            }
+            assert_eq!(probes, [(0, pages)]);
+            assert_eq!(requests, expected, "{pages} pages");
+            for page in 0..pages {
+                let (p0, i0) = tree.pde0_of(base + page * PAGE_4K).unwrap();
+                let sp = tree.find_child(p0, i0).unwrap();
+                assert_eq!(
+                    tree.read64(sp, (page % 512) as u32 * 8).unwrap(),
+                    expected_sysmem_pte(page_dma(page), false),
+                    "page {page} of {pages}"
+                );
+            }
+            // SAFETY: Test-only simulated RM API lock for tearing down `fake_vid_mem` tables.
+            unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        }
     }
 
     #[test]

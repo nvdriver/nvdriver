@@ -309,6 +309,14 @@ pub trait Engine {
     /// after the first-open spine).
     fn timestamp(&mut self, gpu: u32) -> [u32; 2];
 
+    /// The GPU's PTIMER in nanoseconds for an RM control that returns it
+    /// (`tmrGetCurrentTime`), or the status to return instead of a time. A provider
+    /// that cannot read PTIMER refuses (the default). Unlike [`Self::timestamp`], a
+    /// failed or implausible read is an error, never a zero time.
+    fn read_ptimer_checked(&mut self, _gpu: u32) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+
     /// The dummy page of the zombie-subcontext workaround (`kfifoGetDummyPageMemDesc`,
     /// KernelFifo+0x470; one zeroed 4 KiB page of video memory made by KernelFifo
     /// PostLoad `_nv040427rm`): its physical address. Subcontext 0 of a channel in a

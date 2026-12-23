@@ -8,11 +8,25 @@
 
 #include <string.h>
 #include "linux/types.h"
+#include <string.h>
 
 struct nv_rs_irq_ops;
 struct nv_rs_extent;
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t live_fan_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void nv_rs_live_fan_lock_acquire(void)
+{
+    if (pthread_mutex_lock(&live_fan_lock))
+        abort();
+}
+
+void nv_rs_live_fan_lock_release(void)
+{
+    if (pthread_mutex_unlock(&live_fan_lock))
+        abort();
+}
 
 size_t nv_rs_gpu_registry_lock(void)
 {
@@ -142,7 +156,37 @@ u32 nv_rs_test_last_xid_line(uint8_t *out, u32 len)
 /* An error-notifier write answers what the test set. */
 static u32 kernel_write_status;
 void nv_rs_test_kernel_write_status(u32 status) { kernel_write_status = status; }
-u32 nv_rs_rmapi_os_kernel_write(u32, u64, u64, const uint8_t *, size_t) { return kernel_write_status; }
+/* While the log is on, the writes into the memory of client allocations: `token << 32 | offset` and the bytes. */
+static bool kernel_write_log_on;
+static u32 kernel_write_count;
+static u64 kernel_write_at[16];
+static uint8_t kernel_write_bytes[16][16];
+void fixture_kernel_write_log(bool on)
+{
+    kernel_write_log_on = on;
+    kernel_write_count = 0;
+    memset(kernel_write_bytes, 0, sizeof(kernel_write_bytes));
+}
+u32 fixture_kernel_write_take(u32 i, u64 *at, uint8_t *bytes)
+{
+    if (i < kernel_write_count) {
+        *at = kernel_write_at[i];
+        memcpy(bytes, kernel_write_bytes[i], 16);
+    }
+    return kernel_write_count;
+}
+u32 nv_rs_rmapi_os_kernel_write(u32, u64 token, u64 offset, const uint8_t *bytes, size_t length)
+{
+    if (kernel_write_log_on) {
+        if (kernel_write_count == 16 || length > 16) {
+            fputs("kernel write log: too many or too long writes\n", stderr);
+            abort();
+        }
+        kernel_write_at[kernel_write_count] = token << 32 | offset;
+        memcpy(kernel_write_bytes[kernel_write_count++], bytes, length);
+    }
+    return kernel_write_status;
+}
 u32 nv_rs_pci_gpu_id(void *) { return UINT32_MAX; }
 void nv_rs_gsp_falcon_stop_error(void *, u32) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
@@ -625,6 +669,12 @@ u32 nv_rs_rmapi_os_page_dma_batch(u32, u64 token, u64 start, u64 count, u64 *out
     for (u64 i = 0; i < count; i++)
         out[i] = token + (start + i) * 0x1000;
     return 0;
+}
+/* The same contiguous addresses as the batch above, in one answer. */
+u32 nv_rs_rmapi_os_dma_single_seg(u32 gpu, u64 token, u64 start, u64 count, u64 *base)
+{
+    (void)count;
+    return nv_rs_rmapi_os_page_dma_batch(gpu, token, start, 1, base);
 }
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_peek_batch, u32, u64, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_match_offset, u64, u64, u64 *)

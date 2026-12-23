@@ -3754,6 +3754,12 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 			mutex_unlock(&nv_dev->master_lock);
 		}
 	}
+	/* DRM counts the flip of a legacy cursor update as done at once, so the commits after it do not wait for it.
+	 * One that takes a full commit carries a window flip, and those piled up in the window's ring until its
+	 * framebuffer was gone. Stock waits for the previous flip in every commit (nv_drm_atomic_commit), so only the
+	 * update that just moves the cursor stays unsynchronised. */
+	if (!state->async_update)
+		state->legacy_cursor_update = false;
 	return drm_atomic_helper_commit(dev, state, nonblock);
 }
 

@@ -11,6 +11,7 @@
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/sched/mm.h>
 #include <linux/slab.h>
 #include <linux/swiotlb.h>
 #include <linux/sysfs.h>
@@ -34,6 +35,7 @@ struct nv_rs_external_map_diagnostic {
     u64 mapped_bytes;
 };
 
+#define NV_RS_UVM_INITIALIZE 0x30000001
 #define NV_RS_UVM_MM_INITIALIZE 0x4b
 
 extern size_t nv_rs_uvm_file_size(void);
@@ -46,9 +48,12 @@ extern int nv_rs_uvm_route_status_offset(u32 command, size_t *offset);
 extern int nv_rs_uvm_file_route_size(const void *file, u32 command, size_t *size);
 extern int nv_rs_uvm_file_route_status_offset(const void *file, u32 command, size_t *offset);
 extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t length,
-                                bool mm_same, void *mm_other, struct nv_rs_external_map_diagnostic *diagnostic,
-                                bool rm_lock_held);
+                                bool mm_same, void *mm_other, bool mm_live,
+                                struct nv_rs_external_map_diagnostic *diagnostic, bool rm_lock_held);
 extern int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t length);
+extern bool nv_rs_uvm_file_mm_enabled(void *file);
+extern bool nv_rs_uvm_file_is_mm(void *file);
+extern void nv_rs_uvm_file_mm_shutdown(void *file);
 extern int nv_rs_uvm_file_mmap(void *file, void *vma, u64 start, u64 end,
                                u64 offset, bool shared_rw, bool same_mm);
 extern void nv_rs_uvm_file_vma_closed(void *file, u64 start, bool exiting);
@@ -853,8 +858,27 @@ int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 co
 #endif
 }
 
+/*
+ * The VA space's mm (HMM H2, 615 uvm_va_space_mm.c / uvm.c), for a VA space with an mm association
+ * (nv_rs_uvm_file_mm_enabled):
+ * - UVM_INITIALIZE keeps the creating mm in the VA-space file's handle with a reference on the structure (mmgrab,
+ *   uvm_va_space_mm_register);
+ * - UVM_MM_INITIALIZE on a second file takes a user reference on it (mmget_not_zero) and holds the VA-space file
+ *   (fget), so that file outlives it;
+ * - closing that mm file shuts the VA space down (nv_rs_uvm_file_mm_shutdown), then drops the structure
+ *   reference, the user reference and the file (uvm_release_mm: mmdrop in uvm_va_space_mm_unregister, mmput,
+ *   fput), with no lock held: mmput can tear the mm down, and that closes this module's VMAs;
+ * - a VA-space file closed without an mm file drops the structure reference (uvm_va_space_destroy for
+ *   UVM_VA_SPACE_MM_STATE_UNINITIALIZED).
+ * mm and mm_uvm_file change under nv_rs_uvm_lock.
+ */
 struct nv_rs_uvm_handle {
     void *state;
+    /* VA-space file: the mm the UVM_INITIALIZE that created the VA space grabbed; NULL once its mm file released
+     * it, as uvm_release_mm clears va_space_mm.mm (uvm.c:245) */
+    struct mm_struct *mm;
+    /* mm file: the VA-space file it holds */
+    struct file *mm_uvm_file;
 };
 
 static int nv_rs_uvm_open(struct inode *inode, struct file *file)
@@ -889,13 +913,36 @@ static int nv_rs_uvm_open(struct inode *inode, struct file *file)
 static int nv_rs_uvm_release(struct inode *inode, struct file *file)
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
+    struct mm_struct *mm = NULL;
     (void)inode;
     if (!handle)
         return 0;
     nv_rs_uvm_lock_with_node(false);
+    if (handle->mm_uvm_file) {
+        /* uvm_release_mm: the VA space is shut down before its mm goes */
+        struct nv_rs_uvm_handle *va = handle->mm_uvm_file->private_data;
+
+        nv_rs_uvm_file_mm_shutdown(va->state);
+        mm = va->mm;
+        va->mm = NULL;
+    } else {
+        /* a VA space whose mm was never bound (uvm_va_space_destroy) */
+        mm = handle->mm;
+        handle->mm = NULL;
+    }
     nv_rs_uvm_file_release(handle->state);
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
+    if (handle->mm_uvm_file) {
+        /* uvm_va_space_mm_unregister's mmdrop, then uvm_release_mm's mmput and fput */
+        if (mm) {
+            mmdrop(mm);
+            mmput(mm);
+        }
+        fput(handle->mm_uvm_file);
+    } else if (mm) {
+        mmdrop(mm);
+    }
     kvfree(handle->state);
     kfree(handle);
     return 0;
@@ -1010,9 +1057,12 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
 {
     struct nv_rs_uvm_handle *handle = file->private_data;
     struct file *target_file = NULL;
+    struct nv_rs_uvm_handle *other_handle = NULL;
+    struct mm_struct *put_mm = NULL;
     void *mm_other = NULL;
     bool mm_same = false;
     bool need_rm_lock;
+    bool mm_live = false;
     bool log_runtime, have_status = false;
     size_t size = 0, status_off = 0;
     u8 stack_buf[128];
@@ -1045,8 +1095,10 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
             struct nv_rs_uvm_handle *other = target_file->private_data;
             if (other == handle)
                 mm_same = true;
-            else if (other)
+            else if (other) {
                 mm_other = other->state;
+                other_handle = other;
+            }
         }
     }
     need_rm_lock = nv_rs_uvm_cmd_needs_rm_lock(cmd);
@@ -1058,8 +1110,32 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
             kvfree(buf);
         return -ERESTARTSYS;
     }
-    rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other,
-                              &diagnostic, need_rm_lock);
+    if (other_handle && other_handle->mm) {
+        /* uvm_api_mm_initialize: a user reference on the VA space's mm, kept only if the call binds it */
+        mm_live = mmget_not_zero(other_handle->mm);
+        if (mm_live)
+            put_mm = other_handle->mm;
+    }
+    {
+        bool was_mm = nv_rs_uvm_file_is_mm(handle->state);
+        bool had_mm_association = nv_rs_uvm_file_mm_enabled(handle->state);
+
+        rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other, mm_live,
+                                  &diagnostic, need_rm_lock);
+        if (cmd == NV_RS_UVM_MM_INITIALIZE && put_mm && !was_mm && nv_rs_uvm_file_is_mm(handle->state)) {
+            /* bound: this file now holds the user reference and the VA-space file */
+            handle->mm_uvm_file = target_file;
+            target_file = NULL;
+            put_mm = NULL;
+        }
+        /* uvm_va_space_mm_register, once, by the UVM_INITIALIZE that created the VA space: a repeated one on the
+         * same file answers from the existing VA space and registers nothing (uvm_api_initialize) */
+        if (cmd == NV_RS_UVM_INITIALIZE && !had_mm_association && current->mm &&
+            nv_rs_uvm_file_mm_enabled(handle->state)) {
+            mmgrab(current->mm);
+            handle->mm = current->mm;
+        }
+    }
     /* Resolve the per-file layout under the lock, then read the final status after tools copy. */
     log_runtime = nv_rs_runtime_engines();
     if (log_runtime)
@@ -1068,6 +1144,9 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     mutex_unlock(&nv_rs_uvm_lock);
     if (need_rm_lock)
         nv_rs_rmapi_node_unlock();
+    /* an unbound user reference and the target file go with no lock held */
+    if (put_mm)
+        mmput(put_mm);
     if (target_file)
         fput(target_file);
     /* the tools commands that move data through user memory finish here, outside both locks */
@@ -1153,10 +1232,14 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
 
     if (mutex_lock_interruptible(&nv_rs_uvm_lock))
         return -ERESTARTSYS;
+    /* uvm_mmap: with an mm association every vma must come from the VA space's mm (va_space_mm.mm != current->mm
+     * -> -EOPNOTSUPP, uvm.c:782-788). handle->mm is NULL once the mm file released it, as stock's va_space_mm.mm
+     * (uvm.c:245), so every mapping is refused from then on, and a freed mm's address is never compared. Without an
+     * association the Rust side ignores this, and an mm file is refused there first (-EBADFD). */
     rc = nv_rs_uvm_file_mmap(handle->state, vma, (u64)vma->vm_start,
                              (u64)vma->vm_end,
                              (u64)vma->vm_pgoff << PAGE_SHIFT,
-                             shared_rw, true);
+                             shared_rw, handle->mm && handle->mm == current->mm);
     mutex_unlock(&nv_rs_uvm_lock);
     if (nv_rs_runtime_engines() && rc != 0)
         pr_info("nvidia_rs: rt UVM mmap [0x%lx, 0x%lx) off=0x%lx rc=%d\n",
@@ -1204,18 +1287,23 @@ static bool nv_rs_sysfs_nvidia_uvm_linked;
 
 /*
  * The stock open module's switches for the VA space's mm and HMM (OGKM 615.71.09 uvm_va_space_mm.c:159,
- * uvm_hmm.c:29), same names, types and defaults, so a modprobe.d line written for stock loads unchanged. They count
- * only with a 6xx driver profile, and only for what the kernel side implements (uvm_node.rs: HMM_SUPPORT); while
- * that is nothing, a non-default value is accepted and reported as having no effect (nv_rs_uvm_node_init).
+ * uvm_hmm.c:29), same names, types and defaults, but parameters of nvidia_rs, whose integrated UVM replaces
+ * nvidia_uvm: a setting is written `options nvidia_rs <name>=<value>`, and an `options nvidia_uvm ...` line does not
+ * reach it (the module it names is not loaded). /sys/module/nvidia_rs/parameters/<name> shows the value in effect.
+ * They count only with a 6xx driver profile, and only for what the kernel side implements (uvm_node.rs:
+ * HMM_SUPPORT): uvm_enable_va_space_mm since H2; uvm_disable_hmm is accepted and a non-default value reported as
+ * having no effect until H3 (nv_rs_uvm_node_init).
  */
 static int uvm_enable_va_space_mm = 1;
 module_param(uvm_enable_va_space_mm, int, 0444);
 MODULE_PARM_DESC(uvm_enable_va_space_mm,
                  "Set to 0 to disable UVM from using mmu_notifiers to create an association between a UVM VA space "
-                 "and a process. This will also disable pageable memory access via either ATS or HMM.");
+                 "and a process. This will also disable pageable memory access via either ATS or HMM. "
+                 "(nvidia_rs: set as options nvidia_rs; an options nvidia_uvm line does not reach it)");
 static bool uvm_disable_hmm;
 module_param(uvm_disable_hmm, bool, 0444);
-MODULE_PARM_DESC(uvm_disable_hmm, "Force-disable HMM functionality in the UVM driver. Default: false.");
+MODULE_PARM_DESC(uvm_disable_hmm, "Force-disable HMM functionality in the UVM driver. Default: false. "
+                 "(nvidia_rs: set as options nvidia_rs; an options nvidia_uvm line does not reach it)");
 
 /* ModuleConfig bits (nv_rs_core::uvm::va_space). */
 #define NV_RS_UVM_CFG_MMU_NOTIFIERS      0x1u
@@ -1248,11 +1336,10 @@ int nv_rs_uvm_node_init(void)
 
     nv_rs_uvm_device.mode = nv_rs_device_file_initial_mode();
     nv_rs_uvm_set_module_config(nv_rs_uvm_module_config());
-    /* no HMM step reads the switches yet (HMM_SUPPORT): say so rather than ignore a non-default value */
-    if (uvm_enable_va_space_mm != 1 || uvm_disable_hmm)
-        pr_notice("nvidia_rs: UVM: uvm_enable_va_space_mm=%d uvm_disable_hmm=%d accepted as the stock module's "
-                  "switches; no effect until the VA space's mm and HMM are implemented\n",
-                  uvm_enable_va_space_mm, (int)uvm_disable_hmm);
+    /* no HMM step reads uvm_disable_hmm yet (HMM_SUPPORT, H3): say so rather than ignore it */
+    if (uvm_disable_hmm)
+        pr_notice("nvidia_rs: UVM: uvm_disable_hmm=1 accepted as the stock module's switch; no effect until HMM "
+                  "(pageable memory access) is implemented\n");
     status = misc_register(&nv_rs_uvm_device);
 
     if (status)

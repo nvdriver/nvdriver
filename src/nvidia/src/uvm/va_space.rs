@@ -1007,6 +1007,13 @@ pub enum MmState {
 pub struct VaSpace<const R: usize, const C: usize> {
     flags: u64,
     mm_state: MmState,
+    /// `disallow_new_registers` ([OGKM 615] `uvm_va_space_mm.c:346`): the VA space's mm is being torn
+    /// down ([`Self::mm_shutdown`]), so no GPU is registered any more (`uvm_va_space.c:892-896`).
+    disallow_new_registers: bool,
+    /// `user_channels_stopped` ([OGKM 615] `uvm_va_space.c:686-707`): every user channel was stopped
+    /// ([`Self::mm_shutdown`]); it never goes back, and no channel is registered after it
+    /// (`uvm_user_channel.c:557-558`).
+    user_channels_stopped: bool,
     /// The ranges in `ranges[..range_count]`, all `Some`, sorted by start; they do not
     /// overlap, so their ends are sorted too. Stock keeps them in a `uvm_range_tree_t`.
     ranges: Table<Option<Range>, R>,
@@ -1262,6 +1269,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         Self {
             flags,
             mm_state: MmState::Uninitialized,
+            disallow_new_registers: false,
+            user_channels_stopped: false,
             ranges: Table::new(),
             range_count: 0,
             maps: Table::new(),
@@ -1289,6 +1298,91 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     /// `uvm_va_space_mm_enabled`.
     fn mm_enabled(&self, environment: &Environment) -> bool {
         self.flags & ioctl::INIT_FLAGS_MULTI_PROCESS_SHARING_MODE == 0 && environment.va_space_mm
+    }
+
+    /// `uvm_api_mm_initialize` ([OGKM 615] `uvm.c:59-135`) on the VA space the `uvmFd` names, from the
+    /// point where that file is known to be a VA space: `caller_uninitialized` is whether the calling
+    /// file has no type yet (`uvm_fd_type_init`, else `NV_ERR_IN_USE`), and `mm_live` whether the kernel
+    /// side holds the mm `UVM_INITIALIZE` grabbed and `mmget_not_zero` took a user reference on it.
+    fn bind_mm(
+        &mut self,
+        environment: &Environment,
+        caller_uninitialized: bool,
+        mm_live: bool,
+    ) -> NvStatus {
+        // The mm file is not required and may be released.
+        if !self.mm_enabled(environment) {
+            return status::WARN_NOTHING_TO_DO;
+        }
+        // uvm_fd_type_init fails on a file that already has a type.
+        if !caller_uninitialized {
+            return status::IN_USE;
+        }
+        match self.mm_state {
+            MmState::Alive => status::INVALID_STATE,
+            MmState::Released => status::PAGE_TABLE_NOT_AVAIL,
+            // `!mm || !mmget_not_zero(mm)`
+            MmState::Uninitialized if !mm_live => status::PAGE_TABLE_NOT_AVAIL,
+            MmState::Uninitialized => {
+                self.mm_state = MmState::Alive;
+                status::OK
+            }
+        }
+    }
+
+    /// `uvm_va_space_mm_shutdown` ([OGKM 615] `uvm_va_space_mm.c:328-427`), when the file that holds the
+    /// mm goes (`uvm_release_mm` -> `uvm_va_space_mm_unregister`):
+    /// - no GPU is registered any more (`disallow_new_registers`);
+    /// - every user channel is stopped (`uvm_va_space_stop_all_user_channels`, then
+    ///   `user_channels_stopped`), then every channel is detached
+    ///   (`uvm_va_space_detach_all_user_channels`). The channels of a GPU VA space with a stop that was not
+    ///   confirmed stay registered, with their reservations and mappings, as [`Self::unregister_channel`] keeps
+    ///   them: [`Self::remove_gpu_va_space`] still finds them when that GPU VA space goes and keeps it whole;
+    /// - the mm is released (`UVM_VA_SPACE_MM_STATE_RELEASED`): `UVM_MM_INITIALIZE` and
+    ///   `UVM_REGISTER_GPU_VASPACE` answer `NV_ERR_PAGE_TABLE_NOT_AVAIL` from then on.
+    ///
+    /// Not done here, and why: the replayable fault buffers are not flushed and nothing waits for
+    /// retainers, because no fault or worker path takes the mm before H3 (`reports/hmm-rea` §10);
+    /// `nvUvmInterfaceUnsetPageDirectory` is left to the GPU VA space's destruction, since it has no
+    /// effect on accesses outside MPS (the comment at the call), and these VA spaces are not MPS
+    /// servers ([`Self::mm_enabled`]).
+    ///
+    /// The caller cannot keep the mm (the file that holds it is going), so a backend failure does not stop the
+    /// shutdown halfway: every GPU and channel is still visited, the states are set, and the first failure is
+    /// returned. A GPU whose stop could not be issued counts as not confirmed stopped ([`Self::hold_unstopped`]),
+    /// so its channels stay registered and mapped as for [`ChannelStop::Unconfirmed`].
+    fn mm_shutdown(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
+        let mut result = Ok(());
+        let mut note = |step: Result<(), Unavailable>| {
+            if result.is_ok() {
+                result = step;
+            }
+        };
+        self.disallow_new_registers = true;
+        if !self.user_channels_stopped {
+            for gpu in 0..MAX_GPUS as u8 {
+                if self.gpu_va_space(gpu).is_none() {
+                    continue;
+                }
+                for index in 0..self.channels.len() {
+                    if let Err(error) = self.stop_channel_at(backend, gpu, index) {
+                        note(Err(error));
+                        note(self.hold_unstopped(backend, gpu));
+                    }
+                }
+            }
+            self.user_channels_stopped = true;
+        }
+        for index in 0..self.channels.len() {
+            let Some(gpu) = self.channels[index].as_ref().map(|channel| channel.gpu) else {
+                continue;
+            };
+            if self.unstopped_gpus >> gpu & 1 == 0 {
+                note(self.detach_channel(backend, index, false));
+            }
+        }
+        self.mm_state = MmState::Released;
+        result
     }
 
     /// `uvm_va_space_pageable_mem_access_supported` (580.178.04 `uvm_va_space.c:2133-2147`), and
@@ -1676,6 +1770,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             backend.release_gpu(properties.id, &properties.uuid)?;
             return Ok(status::INVALID_DEVICE);
         }
+        // The VA space's mm is being torn down, so don't allow more work (`uvm_va_space.c:892-896`).
+        if self.disallow_new_registers {
+            backend.release_gpu(properties.id, &properties.uuid)?;
+            return Ok(status::PAGE_TABLE_NOT_AVAIL);
+        }
         let system_wide_atomics_enabled =
             properties.replayable_faults_supported && !properties.scoped_atomics_supported;
         self.gpus[slot] = Some(Gpu {
@@ -1867,19 +1966,31 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         gpu: u8,
     ) -> Result<bool, Unavailable> {
         for index in 0..self.channels.len() {
-            let Some(channel) = self.channels[index]
-                .as_ref()
-                .filter(|channel| channel.gpu == gpu)
-                .map(|channel| channel.token)
-            else {
-                continue;
-            };
-            let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate)?;
-            if stop == ChannelStop::Unconfirmed {
-                self.hold_unstopped(backend, gpu)?;
-            }
+            self.stop_channel_at(backend, gpu, index)?;
         }
         Ok(self.unstopped_gpus >> gpu & 1 != 0)
+    }
+
+    /// Stops the channel at `index` if it is in the GPU VA space of `gpu`, and holds that GPU VA space when the stop
+    /// is not confirmed ([`Self::hold_unstopped`]).
+    fn stop_channel_at(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: u8,
+        index: usize,
+    ) -> Result<(), Unavailable> {
+        let Some(channel) = self.channels[index]
+            .as_ref()
+            .filter(|channel| channel.gpu == gpu)
+            .map(|channel| channel.token)
+        else {
+            return Ok(());
+        };
+        let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate)?;
+        if stop == ChannelStop::Unconfirmed {
+            self.hold_unstopped(backend, gpu)?;
+        }
+        Ok(())
     }
 
     fn quarantine_gpu_va_space(
@@ -2969,7 +3080,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 position -= 1;
             }
         }
-        // uvm_register_channel_under_write.
+        // uvm_register_channel_under_write: no channel after all user channels were stopped.
+        if result == status::OK && self.user_channels_stopped {
+            result = status::INVALID_STATE;
+        }
         if result == status::OK
             && self
                 .channels
@@ -3896,6 +4010,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.flags = 0;
         self.unstopped_gpus = 0;
         self.mm_state = MmState::Uninitialized;
+        self.disallow_new_registers = false;
+        self.user_channels_stopped = false;
         self.range_group_counter = 0;
         self.mps_server_id = 0;
         self.mps_client_server_id = 0;
@@ -4141,13 +4257,11 @@ impl<const R: usize, const C: usize> File<R, C> {
 
     /// `uvm_api_mm_initialize`.
     fn mm_initialize(&mut self, environment: &Environment, target: MmTarget<'_, R, C>) -> NvStatus {
-        // uvm_fd_type_init fails on a file that already has a type (NV_ERR_IN_USE).
-        const IN_USE: NvStatus = NvStatus(0x17);
         let va_space = match target {
             MmTarget::NotUvm => return status::INVALID_ARGUMENT,
             MmTarget::Caller => {
                 return match self {
-                    Self::VaSpace(va_space) if va_space.mm_enabled(environment) => IN_USE,
+                    Self::VaSpace(va_space) if va_space.mm_enabled(environment) => status::IN_USE,
                     Self::VaSpace(_) => status::WARN_NOTHING_TO_DO,
                     _ => status::INVALID_ARGUMENT,
                 }
@@ -4155,22 +4269,16 @@ impl<const R: usize, const C: usize> File<R, C> {
             MmTarget::Other(Self::VaSpace(va_space)) => va_space,
             MmTarget::Other(_) => return status::INVALID_ARGUMENT,
         };
-        // The mm file is not required and may be released.
-        if !va_space.mm_enabled(environment) {
-            return status::WARN_NOTHING_TO_DO;
+        // This host model holds no mm, so the one a VA space was created in is always alive.
+        let result = va_space.bind_mm(
+            environment,
+            matches!(self, Self::Uninitialized { .. }),
+            true,
+        );
+        if result == status::OK {
+            *self = Self::Mm;
         }
-        if !matches!(self, Self::Uninitialized { .. }) {
-            return IN_USE;
-        }
-        match va_space.mm_state {
-            MmState::Alive => status::INVALID_STATE,
-            MmState::Released => status::PAGE_TABLE_NOT_AVAIL,
-            MmState::Uninitialized => {
-                va_space.mm_state = MmState::Alive;
-                *self = Self::Mm;
-                status::OK
-            }
-        }
+        result
     }
 
     /// `uvm_ioctl`: `block` is the parameter block the adapter copied in, exactly
@@ -4257,6 +4365,15 @@ impl<const R: usize, const C: usize> File<R, C> {
         }
     }
 
+    /// The mm file bound to this VA space goes: [`VaSpace::mm_shutdown`], as [`KernelFile::mm_shutdown`].
+    /// Nothing for a file that is not a VA space.
+    pub fn mm_shutdown(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
+        match self {
+            Self::VaSpace(va_space) => va_space.mm_shutdown(backend),
+            _ => Ok(()),
+        }
+    }
+
     /// `uvm_release`.
     pub fn release(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
         if let Self::VaSpace(va_space) = self {
@@ -4303,6 +4420,13 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         self.va_space.init_flags_mask = ioctl::init_flags_mask_for_rm_major(negotiated_major);
     }
 
+    /// nvidia_rs: whether this file's process expects the open module's behaviour. A process
+    /// that negotiated RM major >= 610 carries [`ioctl::INIT_FLAGS_MASK_R610`] (stock 610+
+    /// ships the open nvidia-uvm with HMM); older userspace uses the proprietary module.
+    pub fn open_module(&self) -> bool {
+        self.init_flags_mask() == ioctl::INIT_FLAGS_MASK_R610
+    }
+
     /// nvidia_rs: the RM memory object behind `[va, va + len)`, which must lie inside one external mapping:
     /// `(hClient, hMemory, offset of va in it)`. None when this file is not a VA space or nothing covers it.
     pub fn external_object(&self, va: u64, len: u64) -> Option<(u32, u32, u64)> {
@@ -4336,6 +4460,26 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         self.is_va_space() && self.va_space.tools_page_is_managed(address)
     }
 
+    /// The file holds a reference on the mm of another file's VA space (`UVM_FD_MM`).
+    pub fn is_mm(&self) -> bool {
+        self.kind == 2
+    }
+
+    /// A VA space that has an mm association (`uvm_va_space_mm_enabled`): `UVM_INITIALIZE` takes a
+    /// reference on the creating mm for it (`uvm_va_space_mm_register`, `mmgrab`).
+    pub fn mm_enabled(&self, environment: &Environment) -> bool {
+        self.kind == 1 && self.va_space.mm_enabled(environment)
+    }
+
+    /// The mm file bound to this VA space goes (`uvm_release_mm` -> `uvm_va_space_mm_unregister`):
+    /// [`VaSpace::mm_shutdown`]. Nothing for a file that is not a VA space.
+    pub fn mm_shutdown(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
+        if self.kind != 1 {
+            return Ok(());
+        }
+        self.va_space.mm_shutdown(backend)
+    }
+
     pub fn ioctl(
         &mut self,
         environment: &Environment,
@@ -4344,6 +4488,8 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         block: &mut [u8],
         mm_target_same: bool,
         mm_target_other: Option<&mut Self>,
+        mm_target_environment: Option<&Environment>,
+        mm_live: bool,
     ) -> Result<i32, Unavailable> {
         if command == ioctl::UVM_DEINITIALIZE {
             return Ok(0);
@@ -4377,35 +4523,27 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
                     }
                 }
                 ioctl::UVM_MM_INITIALIZE => {
-                    const IN_USE: NvStatus = NvStatus(0x17);
                     if mm_target_same {
-                        if self.kind == 1 {
-                            if self.va_space.mm_enabled(environment) {
-                                IN_USE
-                            } else {
-                                status::WARN_NOTHING_TO_DO
-                            }
+                        // uvm_fd_type_init on the VA-space file itself.
+                        if self.kind != 1 {
+                            status::INVALID_ARGUMENT
+                        } else if self.va_space.mm_enabled(environment) {
+                            status::IN_USE
                         } else {
-                            status::INVALID_ARGUMENT
-                        }
-                    } else if let Some(other) = mm_target_other {
-                        if other.kind != 1 {
-                            status::INVALID_ARGUMENT
-                        } else if !other.va_space.mm_enabled(environment) {
                             status::WARN_NOTHING_TO_DO
-                        } else if self.kind != 0 {
-                            IN_USE
-                        } else {
-                            match other.va_space.mm_state {
-                                MmState::Alive => status::INVALID_STATE,
-                                MmState::Released => status::PAGE_TABLE_NOT_AVAIL,
-                                MmState::Uninitialized => {
-                                    other.va_space.mm_state = MmState::Alive;
-                                    self.kind = 2;
-                                    status::OK
-                                }
-                            }
                         }
+                    } else if let Some(other) = mm_target_other.filter(|other| other.kind == 1) {
+                        // The target file's process may have negotiated a different RM major
+                        // than the caller's (open-module environment); bind it under its own.
+                        let target_environment = mm_target_environment.unwrap_or(environment);
+                        let result =
+                            other
+                                .va_space
+                                .bind_mm(target_environment, self.kind == 0, mm_live);
+                        if result == status::OK {
+                            self.kind = 2;
+                        }
+                        result
                     } else {
                         status::INVALID_ARGUMENT
                     }

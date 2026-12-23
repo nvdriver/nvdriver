@@ -3,7 +3,7 @@
 The fixture compiles nv_rs_uvm_node_init() and nv_rs_uvm_module_config() as written in kernel-open/nvidia/uvm_node.c
 against mock helpers, sets the two module parameters, and checks the ModuleConfig bits handed to
 nv_rs_uvm_set_module_config (nv_rs_core::uvm::va_space::ModuleConfig: MMU_NOTIFIERS 1, CONFIG_HMM 2,
-ENABLE_VA_SPACE_MM 4, DISABLE_HMM 8) and that a non-default value is reported (no HMM step reads them yet). The
+ENABLE_VA_SPACE_MM 4, DISABLE_HMM 8) and that uvm_disable_hmm is reported (no HMM step reads it before H3; uvm_enable_va_space_mm counts since H2). The
 kernel configuration is the fixture's too: IS_ENABLED(CONFIG_MMU_NOTIFIER) is a macro of the build, and the HMM
 symbols (CONFIG_HMM_MIRROR, CONFIG_DEVICE_PRIVATE, NV_RS_HAVE_MIGRATE_DEVICE_RANGE) are defined or not per binary,
 so every bit is checked against its source.
@@ -123,14 +123,14 @@ class UvmHmmModuleConfig(unittest.TestCase):
         self.assertEqual(self.run_init(1, False), {"rc": 0, "bits": 0x4, "notices": 0})
 
     def test_each_switch_reaches_its_bit_and_is_reported(self):
-        self.assertEqual(self.run_init(0, False), {"rc": 0, "bits": 0x0, "notices": 1})
+        self.assertEqual(self.run_init(0, False), {"rc": 0, "bits": 0x0, "notices": 0})
         self.assertEqual(self.run_init(1, True), {"rc": 0, "bits": 0xc, "notices": 1})
         self.assertEqual(self.run_init(0, True), {"rc": 0, "bits": 0x8, "notices": 1})
 
     def test_any_nonzero_enable_counts_as_enabled_as_stock(self):
-        # uvm_va_space_mm.c tests `if (uvm_enable_va_space_mm)`: 2 enables it as 1 does; it is not the default, so it
-        # is reported
-        self.assertEqual(self.run_init(2, False), {"rc": 0, "bits": 0x4, "notices": 1})
+        # uvm_va_space_mm.c tests `if (uvm_enable_va_space_mm)`: 2 enables it as 1 does; it counts since H2, so it is
+        # not reported
+        self.assertEqual(self.run_init(2, False), {"rc": 0, "bits": 0x4, "notices": 0})
 
 
 if __name__ == "__main__":

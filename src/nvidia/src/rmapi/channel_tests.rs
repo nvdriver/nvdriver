@@ -51,6 +51,8 @@ pub(super) struct RecordingEngine {
     pub kernel: KernelIds,
     pub policy: RamfcPolicy,
     pub time: u64,
+    /// When set, [`Engine::read_ptimer_checked`] fails with it instead of returning `time`.
+    pub ptimer_error: Option<NvStatus>,
     pub log: Vec<String>,
     /// Words of each instance block, by (address, offset).
     pub words: BTreeMap<(u64, u32), u32>,
@@ -87,6 +89,7 @@ impl Default for RecordingEngine {
                 subdevice: 0,
             },
             time: 0x1122_3344_5566_7788,
+            ptimer_error: None,
             log: Vec::new(),
             words: BTreeMap::new(),
             buffers: Vec::new(),
@@ -138,6 +141,12 @@ impl Engine for RecordingEngine {
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
+    }
+    fn read_ptimer_checked(&mut self, _: u32) -> Result<u64, NvStatus> {
+        match self.ptimer_error {
+            Some(st) => Err(st),
+            None => Ok(self.time),
+        }
     }
     fn map_default_sysmem(
         &mut self,
