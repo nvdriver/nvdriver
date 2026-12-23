@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Show or widen the clock offset range in a copy of a Turing VBIOS.
+
+Works on files only and never opens a GPU. The output is an image for a driver that hands
+GSP-RM a VBIOS from memory (`vbiosOverrideArgs`, 615 and newer). Do not flash it.
+
+  vbios_clock_offset_range.py card.rom
+  vbios_clock_offset_range.py card.rom out.bin --mem -1000 3000
+
+Values are the table's own MHz. For memory, NVML shows twice as much (transfer rate), and
+`clocks.mem` of nvidia-smi moves by the same MHz as the table.
+
+Layout: BIT token 'C' version 2 holds the clocks table pointer at +8 (nvgpu `bios.h`,
+`vbios_clocks_table_35`): a 9-byte header, then ten 11-byte rows. Rows 0 (GPC) and 2 (memory)
+have their signed minimum and maximum MHz at +3 and +5.
+"""
+
+import argparse
+import struct
+import sys
+from pathlib import Path
+
+HEADER = bytes.fromhex("35090b0a03e8030000")
+ROW = 11
+ROWS = {"gpc": 0, "mem": 2}
+GSP_LIMIT = 512 * 1024  # what GSP-RM accepts for Turing, counted from the legacy image
+
+
+class RomError(ValueError):
+    pass
+
+
+def _u16(rom, at):
+    if at < 0 or at + 2 > len(rom):
+        raise RomError(f"read at {at:#x} is outside the file")
+    return struct.unpack_from("<H", rom, at)[0]
+
+
+def _u32(rom, at):
+    return _u16(rom, at) | _u16(rom, at + 2) << 16
+
+
+def images(rom):
+    """Returns (start, length, code type) of each image in the first chain."""
+    out, at = [], 0
+    while True:
+        if rom[at : at + 2] not in (b"\x55\xaa", b"VN"):
+            raise RomError(f"no image at {at:#x}")
+        pcir = at + _u16(rom, at + 0x18)
+        if rom[pcir : pcir + 4] not in (b"PCIR", b"NPDS"):
+            raise RomError(f"no PCI data structure for the image at {at:#x}")
+        size = _u16(rom, pcir + 0x10) * 512
+        if size == 0 or at + size > len(rom):
+            raise RomError(f"the image at {at:#x} is cut off")
+        out.append((at, size, rom[pcir + 0x14]))
+        last = rom[pcir + 0x15]
+        # NVIDIA's extension (NPDE) overrides the PCI "last image" bit: private images follow the EFI one.
+        ext = (pcir + _u16(rom, pcir + 0xA) + 15) & ~15
+        if rom[ext : ext + 4] == b"NPDE":
+            size, last = _u16(rom, ext + 8) * 512, rom[ext + 0xA]
+            if size == 0 or at + size > len(rom):
+                raise RomError(f"the image at {at:#x} is cut off")
+            out[-1] = (out[-1][0], size, out[-1][2])
+        at += size
+        if last & 0x80:
+            return out
+
+
+def clock_table(rom, legacy):
+    """Returns the offset of the clocks table; it has to lie in the legacy image."""
+    bit = rom.find(b"\xff\xb8BIT\0", 0, legacy)
+    if bit < 0:
+        raise RomError("no BIT header")
+    head, size, count = _u16(rom, bit + 8) & 0xFF, _u16(rom, bit + 9) & 0xFF, _u16(rom, bit + 10) & 0xFF
+    for i in range(count):
+        token = bit + head + i * size
+        if _u16(rom, token) == 0x0243:  # id 'C', version 2
+            table = _u32(rom, _u16(rom, token + 4) + 8)
+            if table + len(HEADER) + 10 * ROW > legacy or not rom.startswith(HEADER, table):
+                raise RomError("the clocks table has another layout than the known Turing one")
+            return table
+    raise RomError("no BIT token C version 2")
+
+
+def ranges(rom):
+    legacy = images(rom)[0][1]
+    table = clock_table(rom, legacy)
+    return {n: struct.unpack_from("<hh", rom, table + len(HEADER) + r * ROW + 3) for n, r in ROWS.items()}
+
+
+def widen(rom, new):
+    """Returns the first image chain with new ranges and a valid legacy checksum."""
+    chain = images(rom)
+    start, legacy, code = chain[0]
+    if start or code:
+        raise RomError("the file does not start with a legacy image")
+    if sum(rom[:legacy]) & 0xFF:
+        raise RomError("the checksum of the legacy image is already wrong")
+    end = chain[-1][0] + chain[-1][1]
+    if end > GSP_LIMIT:
+        raise RomError(f"the images take {end} bytes, GSP-RM accepts {GSP_LIMIT}")
+    table = clock_table(rom, legacy)
+    out = bytearray(rom[:end])
+    for name, (low, high) in new.items():
+        if not -32768 <= low <= 0 <= high <= 32767:
+            raise RomError(f"{name}: the range has to include 0 and fit 16 bits")
+        struct.pack_into("<hh", out, table + len(HEADER) + ROWS[name] * ROW + 3, low, high)
+    out[legacy - 1] = (out[legacy - 1] - sum(out[:legacy])) & 0xFF
+    return bytes(out)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("rom", type=Path)
+    p.add_argument("out", type=Path, nargs="?")
+    for name in ROWS:
+        p.add_argument(f"--{name}", type=int, nargs=2, metavar=("MIN", "MAX"), help="new range, table MHz")
+    a = p.parse_args(argv)
+    new = {n: tuple(getattr(a, n)) for n in ROWS if getattr(a, n)}
+    if bool(new) != bool(a.out):
+        p.error("an output file and at least one new range go together")
+    try:
+        rom = a.rom.read_bytes()
+        for name, (low, high) in ranges(rom).items():
+            print(f"{name}: {low}..{high} MHz")
+        if new:
+            out = widen(rom, new)
+            with a.out.open("xb") as f:
+                f.write(out)
+            changed = [i for i, b in enumerate(out) if b != rom[i]]
+            print(f"wrote {len(out)} bytes, changed: " + " ".join(f"{i:#x}" for i in changed))
+    except (RomError, OSError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
