@@ -1031,3 +1031,12 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - Probe37: GR interrupt enables (stock: 0x40013c=0x3901f3, 0x400140=0x100,
   0x400148=0x110) written pre-submit in the test channel — our bring-up
   never writes 0x4001xx; trap recovery may be interrupt-driven firmware.
+
+### Probe37 (f88efe77, module 2026-12-23-1418) — GR intr enables negative
+- Stock enable block (0x40013c=0x3901f3, 0x400140=0x100, 0x400148=0x110)
+  written pre-submit: GM204 readbacks mostly masked (40013c -> 0x10001,
+  400140 -> 4, 400148 -> 0x100). Variant0 still hangs, trap identical.
+- REA graphics.md:426: stock GR handler _nv032696rm reads 0x400100 +
+  trap regs 0x400704/708/70c, toggles GR FIFO access (_nv033529rm),
+  clears by write-back — "or the engine stalls on the first error".
+  Probe38 performs that sequence at the wedge in the test channel.

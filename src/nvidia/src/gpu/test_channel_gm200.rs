@@ -1086,6 +1086,32 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
             if ok {
                 out.step = 4;
             }
+            if out.step != 4 {
+                // Probe38: stock GR trap service (`_nv032696rm`): read intr +
+                // trap regs, toggle GR FIFO access (`_nv033529rm`), write-back
+                // clear. Our bring-up never services GR interrupts
+                // (live_pci_irq=0), so the VALUE-change trap wedges FE forever.
+                let intr = Io::read32(e, 0x40_0100);
+                e.report(REPORT_PROBE + 5, intr);
+                let ta = Io::read32(e, 0x40_0704);
+                let td = Io::read32(e, 0x40_0708);
+                e.report(REPORT_PROBE + 6, ta);
+                e.report(REPORT_PROBE + 7, td);
+                let cur = Io::read32(e, GR_FIFO_ACCESS);
+                Io::write32(e, GR_FIFO_ACCESS, cur & !0x1_0000);
+                if intr != 0 {
+                    Io::write32(e, 0x40_0100, intr);
+                }
+                Io::write32(e, GR_FIFO_ACCESS, cur | 0x1_0000);
+                let intr_after = Io::read32(e, 0x40_0100);
+                e.report(REPORT_PROBE + 8, intr_after);
+                let (ok2, v2) = poll_vram(e, work + GR_SEM_OFFSET, GR_PAYLOAD);
+                out.gr_sem = v2;
+                e.report(REPORT_PROBE + 9, v2);
+                if ok2 {
+                    out.step = 4;
+                }
+            }
         } else {
             out.gr_sem = Vram::read32(e, work + GR_SEM_OFFSET);
         }
