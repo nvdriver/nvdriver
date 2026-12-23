@@ -483,6 +483,9 @@ struct ValidatedDevinitPack<'a> {
     dmem_end: usize,
     tbl_end: usize,
     scr_end: usize,
+    non_sec_code_size: u32,
+    sec_code_off: u32,
+    sec_code_size: u32,
     imem_src: &'a [u8],
     dmem_src: &'a [u8],
     tables_src: &'a [u8],
@@ -495,19 +498,18 @@ fn validate_devinit_pack_layout<'a>(
     code_cap: usize,
     data_cap: usize,
 ) -> Result<ValidatedDevinitPack<'a>, Error> {
-    if img.imem_sec_size > img.imem_load_size
-        || img
-            .imem_phys_base
-            .checked_add(img.imem_sec_base)
-            .is_none_or(|sec_off| sec_off < img.imem_virt_base)
-    {
-        return Err(Error::BadUcodeDesc);
-    }
-    let code_sz = ((img.imem_load_size as usize).wrapping_add(0xff)) & !0xff;
+    let code_sz = (img.imem_load_size as usize)
+        .checked_add(0xff)
+        .map(|v| v & !0xff)
+        .ok_or(Error::OversizedImage)?;
     let data_raw = (img.dmem_load_size as usize)
-        .saturating_add(img.tables_size as usize)
-        .saturating_add(img.scripts_size as usize);
-    let data_sz = data_raw.wrapping_add(0xff) & !0xff;
+        .checked_add(img.tables_size as usize)
+        .and_then(|v| v.checked_add(img.scripts_size as usize))
+        .ok_or(Error::OversizedImage)?;
+    let data_sz = data_raw
+        .checked_add(0xff)
+        .map(|v| v & !0xff)
+        .ok_or(Error::OversizedImage)?;
     if code_sz >= MAX_DEVINIT_DMA_BYTES || data_sz >= MAX_DEVINIT_DMA_BYTES {
         return Err(Error::OversizedImage);
     }
@@ -515,7 +517,7 @@ fn validate_devinit_pack_layout<'a>(
     let code_dst_end = code_dst_start
         .checked_add(img.imem_load_size as usize)
         .ok_or(Error::BufferTooSmall)?;
-    if code_cap < code_sz || code_dst_end > code_cap {
+    if code_cap < code_sz || code_dst_end > code_sz {
         return Err(Error::BufferTooSmall);
     }
     let dmem_end = (img.dmem_phys_base as usize)
@@ -527,8 +529,36 @@ fn validate_devinit_pack_layout<'a>(
     let scr_end = (img.scripts_dmem_off as usize)
         .checked_add(img.scripts_size as usize)
         .ok_or(Error::BufferTooSmall)?;
-    if data_cap < data_sz || dmem_end > data_cap || tbl_end > data_cap || scr_end > data_cap {
+    if data_cap < data_sz || dmem_end > data_sz || tbl_end > data_sz || scr_end > data_sz {
         return Err(Error::BufferTooSmall);
+    }
+
+    // Validate the complete secure-code segment inside the loaded IMEM range
+    // `[code_dst_start .. code_dst_end]` and the aligned `sec_code_size` upload
+    // range inside `[0 .. code_sz]` with checked arithmetic.
+    let non_sec_code_size = img
+        .imem_load_size
+        .checked_sub(img.imem_sec_size)
+        .ok_or(Error::BadUcodeDesc)?;
+    let sec_code_off = img
+        .imem_phys_base
+        .checked_add(img.imem_sec_base)
+        .and_then(|v| v.checked_sub(img.imem_virt_base))
+        .ok_or(Error::BadUcodeDesc)?;
+    let sec_code_size = img
+        .imem_sec_size
+        .checked_add(0xff)
+        .map(|v| v & !0xff)
+        .ok_or(Error::BadUcodeDesc)?;
+    let sec_off = sec_code_off as usize;
+    let sec_raw_end = sec_off
+        .checked_add(img.imem_sec_size as usize)
+        .ok_or(Error::BadUcodeDesc)?;
+    let sec_aligned_end = sec_off
+        .checked_add(sec_code_size as usize)
+        .ok_or(Error::BadUcodeDesc)?;
+    if sec_off < code_dst_start || sec_raw_end > code_dst_end || sec_aligned_end > code_sz {
+        return Err(Error::BadUcodeDesc);
     }
 
     let imem_src = img
@@ -563,6 +593,9 @@ fn validate_devinit_pack_layout<'a>(
         dmem_end,
         tbl_end,
         scr_end,
+        non_sec_code_size,
+        sec_code_off,
+        sec_code_size,
         imem_src,
         dmem_src,
         tables_src,
@@ -570,19 +603,11 @@ fn validate_devinit_pack_layout<'a>(
     })
 }
 
-/// Returns whether `img` passes [`pack_devinit_buffers`] validation AND its packed
-/// code/data destinations fit within the DMA upload prefix (`code_sz` / `data_sz`)
-/// that cold POST actually stages.
+/// Returns whether `img` passes the same [`validate_devinit_pack_layout`] checks
+/// (DMA size, upload-prefix destination bounds, secure-code range, and ROM slices)
+/// that [`pack_devinit_buffers`] enforces for cold POST.
 pub fn devinit_packable(rom: &[u8], img: &DevinitImage) -> bool {
-    let Ok(layout) =
-        validate_devinit_pack_layout(rom, img, MAX_DEVINIT_DMA_BYTES, MAX_DEVINIT_DMA_BYTES)
-    else {
-        return false;
-    };
-    layout.code_dst_end <= layout.code_sz
-        && layout.dmem_end <= layout.data_sz
-        && layout.tbl_end <= layout.data_sz
-        && layout.scr_end <= layout.data_sz
+    validate_devinit_pack_layout(rom, img, MAX_DEVINIT_DMA_BYTES, MAX_DEVINIT_DMA_BYTES).is_ok()
 }
 
 pub fn pack_devinit_buffers(
@@ -606,7 +631,7 @@ pub fn pack_devinit_buffers(
     );
     if let Some(bs_off) = img.boot_status_dmem_off {
         if let Some(z) = (bs_off as usize).checked_add(8) {
-            if z.checked_add(4).is_some_and(|e| e <= data_buf.len()) {
+            if z.checked_add(4).is_some_and(|e| e <= layout.data_sz) {
                 copy_bytes(&mut data_buf[z..z + 4], &0u32.to_le_bytes());
             }
         }
@@ -624,12 +649,9 @@ pub fn pack_devinit_buffers(
         code_buf_size: layout.code_sz as u32,
         data_buf_size: layout.data_sz as u32,
         non_sec_code_off: img.imem_phys_base,
-        non_sec_code_size: img.imem_load_size.wrapping_sub(img.imem_sec_size),
-        sec_code_off: img
-            .imem_phys_base
-            .wrapping_add(img.imem_sec_base)
-            .wrapping_sub(img.imem_virt_base),
-        sec_code_size: img.imem_sec_size.wrapping_add(0xff) & !0xff,
+        non_sec_code_size: layout.non_sec_code_size,
+        sec_code_off: layout.sec_code_off,
+        sec_code_size: layout.sec_code_size,
     })
 }
 
@@ -1815,6 +1837,65 @@ mod tests {
         assert_eq!(
             pack_devinit_buffers(&full_rom, &bad_dst, &mut code_buf, &mut data_buf),
             Err(Error::BufferTooSmall)
+        );
+
+        // BAR0 and ACPI share the exact same upload-prefix bounds: a layout whose DMEM
+        // extends past `data_sz` (`dmem_phys_base=0x100`, `data_sz=0x100`) must be rejected
+        // by `pack_devinit_buffers` as well as `devinit_packable`, even with large buffers.
+        let mut past_upload = img;
+        past_upload.dmem_phys_base = 0x100;
+        past_upload.dmem_load_size = 0x80;
+        past_upload.tables_dmem_off = 0x200;
+        past_upload.scripts_dmem_off = 0x240;
+        let mut big_code = vec![0u8; MAX_DEVINIT_DMA_BYTES];
+        let mut big_data = vec![0u8; MAX_DEVINIT_DMA_BYTES];
+        assert!(!devinit_packable(&full_rom, &past_upload));
+        assert_eq!(
+            pack_devinit_buffers(&full_rom, &past_upload, &mut big_code, &mut big_data),
+            Err(Error::BufferTooSmall)
+        );
+
+        // Complete secure-code range validation: reject secure segments that start beyond
+        // loaded IMEM (`imem_load_size=0x80`, `imem_sec_base=0x100`, `imem_sec_size=0x40`),
+        // exceed `imem_load_size`, or whose 256B-aligned `sec_code_size` overruns `code_sz`.
+        for (load, sec_base, sec_size) in [
+            (0x80u32, 0x100u32, 0x40u32),
+            (0x80, 0x60, 0x40),
+            (0x180, 0x101, 0x7f),
+            (0x80, 0x00, 0x100),
+        ] {
+            let mut bad_sec = img;
+            bad_sec.imem_load_size = load;
+            bad_sec.imem_sec_base = sec_base;
+            bad_sec.imem_sec_size = sec_size;
+            assert!(
+                !devinit_packable(&full_rom, &bad_sec),
+                "load={load:#x} sec_base={sec_base:#x} sec_size={sec_size:#x}"
+            );
+            assert_eq!(
+                pack_devinit_buffers(&full_rom, &bad_sec, &mut big_code, &mut big_data),
+                Err(Error::BadUcodeDesc),
+                "load={load:#x} sec_base={sec_base:#x} sec_size={sec_size:#x}"
+            );
+        }
+
+        // Valid contiguous secure-code layout (like GV100: non-sec 0..0x100, sec 0x100..0x180,
+        // aligned sec_code_size=0x100 fitting inside code_sz=0x200) succeeds cleanly.
+        let mut ok_sec = img;
+        ok_sec.imem_load_size = 0x180;
+        ok_sec.imem_sec_base = 0x100;
+        ok_sec.imem_sec_size = 0x80;
+        assert!(devinit_packable(&full_rom, &ok_sec));
+        let packed_ok =
+            pack_devinit_buffers(&full_rom, &ok_sec, &mut big_code, &mut big_data).unwrap();
+        assert_eq!(
+            (
+                packed_ok.code_buf_size,
+                packed_ok.non_sec_code_size,
+                packed_ok.sec_code_off,
+                packed_ok.sec_code_size,
+            ),
+            (0x200, 0x100, 0x100, 0x100)
         );
     }
 

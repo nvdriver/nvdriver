@@ -804,13 +804,21 @@ fn read_prom_image(
 }
 
 #[inline(never)]
-fn rom_has_devinit_payload(bytes: &[u8], from_acpi: bool) -> bool {
-    let parsed = if from_acpi {
+fn parse_devinit_for_source(
+    bytes: &[u8],
+    from_acpi: bool,
+) -> Result<vbios_devinit::DevinitImage, vbios_devinit::Error> {
+    if from_acpi {
         vbios_devinit::parse_devinit_from_acpi_rom(bytes)
     } else {
         vbios_devinit::parse_devinit_from_rom(bytes)
-    };
-    parsed.is_ok_and(|img| vbios_devinit::devinit_packable(bytes, &img))
+    }
+}
+
+#[inline(never)]
+fn rom_has_devinit_payload(bytes: &[u8], from_acpi: bool) -> bool {
+    parse_devinit_for_source(bytes, from_acpi)
+        .is_ok_and(|img| vbios_devinit::devinit_packable(bytes, &img))
 }
 
 /// Captures the VBIOS image from BAR0 PROM (`0x300000`) when its first word carries a
@@ -939,12 +947,7 @@ fn gp104_cold_post(
     }
     let pack = firmware.pack().map_err(|_| -22)?;
     let prom_bytes = prom.as_slice();
-    let image = if prom.from_acpi() {
-        vbios_devinit::parse_devinit_from_acpi_rom(prom_bytes)
-    } else {
-        vbios_devinit::parse_devinit_from_rom(prom_bytes)
-    }
-    .map_err(|_| -22)?;
+    let image = parse_devinit_for_source(prom_bytes, prom.from_acpi()).map_err(|_| -22)?;
     let mut code = HeapBuf::alloc(vbios_devinit::MAX_DEVINIT_DMA_BYTES).ok_or(-12)?;
     let mut data = HeapBuf::alloc(vbios_devinit::MAX_DEVINIT_DMA_BYTES).ok_or(-12)?;
     let packed = vbios_devinit::pack_devinit_buffers(

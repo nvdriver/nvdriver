@@ -323,29 +323,54 @@ pub(crate) mod acpi_chunk_tests {
         );
     }
 
-    pub(crate) struct ResetGuard;
+    pub(crate) struct ResetGuard {
+        // `!Send` + `!Sync`: must be dropped on the originating thread whose
+        // `_Thread_local` fixture state in `tests/kernel-unit/ffi.c` it resets.
+        _not_send_sync: PhantomData<*const ()>,
+    }
+
+    impl ResetGuard {
+        pub(crate) fn new() -> Self {
+            Self {
+                _not_send_sync: PhantomData,
+            }
+        }
+    }
 
     impl Drop for ResetGuard {
         fn drop(&mut self) {
-            // SAFETY: restores this thread's `_Thread_local` mock state in `tests/kernel-unit/ffi.c`.
+            // SAFETY: `!Send + !Sync` ensures drop executes on the originating thread,
+            // resetting that thread's `_Thread_local` mock state in `tests/kernel-unit/ffi.c`.
             unsafe { nv_rs_test_rom_acpi_reset() };
         }
     }
 
-    pub(crate) struct AcpiImageGuard<'a> {
-        _reset: ResetGuard,
-        _image: PhantomData<&'a [u8]>,
+    pub(crate) struct AcpiImageGuard {
+        // Owns the heap-allocated image buffer at a stable address; explicit `Drop`
+        // clears the originating thread's `_Thread_local` pointer BEFORE `_owned` drops.
+        _owned: std::boxed::Box<[u8]>,
+        _not_send_sync: PhantomData<*const ()>,
     }
 
-    impl<'a> AcpiImageGuard<'a> {
-        pub(crate) fn install(image: &'a [u8]) -> Self {
-            // SAFETY: `image` remains live and immutable for `'a`, and `_reset` clears the
-            // `_Thread_local` pointer in `tests/kernel-unit/ffi.c` before `Self` drops.
-            unsafe { nv_rs_test_rom_acpi_set_image(image.as_ptr(), image.len()) };
+    impl AcpiImageGuard {
+        pub(crate) fn install(image: &[u8]) -> Self {
+            let owned: std::boxed::Box<[u8]> = image.into();
+            // SAFETY: `owned` has a stable heap address for the lifetime of `Self`;
+            // `!Send + !Sync` guarantees `Drop` runs on this same thread and clears
+            // `_Thread_local` state in `tests/kernel-unit/ffi.c` before `_owned` frees.
+            unsafe { nv_rs_test_rom_acpi_set_image(owned.as_ptr(), owned.len()) };
             Self {
-                _reset: ResetGuard,
-                _image: PhantomData,
+                _owned: owned,
+                _not_send_sync: PhantomData,
             }
+        }
+    }
+
+    impl Drop for AcpiImageGuard {
+        fn drop(&mut self) {
+            // SAFETY: runs before `_owned` is dropped on the originating thread (`!Send + !Sync`),
+            // clearing the `_Thread_local` pointer in `tests/kernel-unit/ffi.c`.
+            unsafe { nv_rs_test_rom_acpi_reset() };
         }
     }
 
@@ -363,7 +388,7 @@ pub(crate) mod acpi_chunk_tests {
 
     #[test]
     fn read_acpi_rom_chunk_succeeds_and_forwards_parameters() {
-        let _guard = ResetGuard;
+        let _guard = ResetGuard::new();
         let fake_pci = 0x1234usize as *mut c_void;
         // SAFETY: configures this thread's `_Thread_local` host C fixture before calling wrapper.
         unsafe { nv_rs_test_rom_acpi_set(0, 0, 0x40) };
@@ -391,7 +416,7 @@ pub(crate) mod acpi_chunk_tests {
 
     #[test]
     fn read_acpi_rom_chunk_classifies_transport_failures_and_firmware_statuses() {
-        let _guard = ResetGuard;
+        let _guard = ResetGuard::new();
         let mut buf = [0u8; 64];
 
         // Transport errors (`rc != 0`) take precedence even when firmware status is 0 or nonzero.
@@ -417,7 +442,7 @@ pub(crate) mod acpi_chunk_tests {
 
     #[test]
     fn read_acpi_rom_chunk_rejects_oversized_requests_before_ffi() {
-        let _guard = ResetGuard;
+        let _guard = ResetGuard::new();
         // SAFETY: configures host C fixture so any unexpected FFI call would increment `calls`.
         unsafe { nv_rs_test_rom_acpi_set(0, 0, 0x11) };
 
