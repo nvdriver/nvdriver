@@ -2,6 +2,7 @@
 /* Linux allocation/ordered deferred execution only. RM thread/GPU lock policy
  * and event eligibility/list/callback semantics belong to the Rust owner. */
 #include <linux/slab.h>
+#include <linux/sched.h>
 #include <linux/workqueue.h>
 #include <linux/spinlock.h>
 #include <linux/atomic.h>
