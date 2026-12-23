@@ -849,6 +849,9 @@ struct nv_rs_uvm_handle {
     void *state;
     /* VA-space file: the mm UVM_INITIALIZE grabbed; NULL once its mm file released it */
     struct mm_struct *mm;
+    /* VA-space file: which mm that was, kept after the reference goes, as stock keeps va_space_mm.mm for
+     * uvm_mmap's check; only compared, never dereferenced */
+    const struct mm_struct *mm_id;
     /* mm file: the VA-space file it holds */
     struct file *mm_uvm_file;
 };
@@ -1109,6 +1112,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         nv_rs_uvm_file_mm_enabled(handle->state)) {
         mmgrab(current->mm);
         handle->mm = current->mm;
+        handle->mm_id = current->mm;
     }
     /* Resolve the per-file layout under the lock, then read the final status after tools copy. */
     log_runtime = nv_rs_runtime_engines();
@@ -1206,10 +1210,12 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
 
     if (mutex_lock_interruptible(&nv_rs_uvm_lock))
         return -ERESTARTSYS;
+    /* uvm_mmap: with an mm association every vma must come from the VA space's mm (va_space_mm.mm != current->mm
+     * -> -EOPNOTSUPP); without one the Rust side ignores this, and an mm file is refused there first (-EBADFD) */
     rc = nv_rs_uvm_file_mmap(handle->state, vma, (u64)vma->vm_start,
                              (u64)vma->vm_end,
                              (u64)vma->vm_pgoff << PAGE_SHIFT,
-                             shared_rw, true);
+                             shared_rw, handle->mm_id == current->mm);
     mutex_unlock(&nv_rs_uvm_lock);
     if (nv_rs_runtime_engines() && rc != 0)
         pr_info("nvidia_rs: rt UVM mmap [0x%lx, 0x%lx) off=0x%lx rc=%d\n",
