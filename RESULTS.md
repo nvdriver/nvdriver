@@ -1012,3 +1012,12 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - Remaining libcuda-only interventions never A/B'd since probe9: probe6/7
   slot-image rewrite and probe20 promote alias replay. Probe35 disables
   both in the libcuda promote path.
+
+### Probe35 (02b1ec2e, module 2026-12-23-1406) — retained stack innocent
+- Probe7 image rewrite + probe20 promote replay disabled in libcuda path:
+  trap signature identical (0x80070000/0), PUT=GET=1, sema zero, rc124.
+  Live bundle regs go runtime by 2nd poll even without rewrite (patch
+  replay at load works; probe5's "absent" was first-poll timing).
+- Remaining diffs: schedule path (driver legacy runlist entries count=1
+  vs stock/test TSG count=2), VA layout, instance builder. Probe36:
+  post-submit/pre-doorbell fecs_bind in test channel on variant0.

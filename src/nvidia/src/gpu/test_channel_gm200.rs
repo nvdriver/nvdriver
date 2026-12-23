@@ -1052,6 +1052,13 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         // method store is per-ctx and loaded copies start empty.
         if pb_variant != 8 {
             replay_alias_list(e, alias_list);
+            // Probe36: explicit FECS bind of this instance AFTER ctx load
+            // (post-submit, pre-doorbell — probe28 bound pre-submit and only
+            // perturbed the trap signature). If the FECS ctxsw loop must be
+            // bound to drain CWD ref-counter VALUE changes / recover traps,
+            // variant0 now passes. Status at REPORT_PROBE+2.
+            let bind_st = super::gr_golden::fecs_bind(e, inst);
+            e.report(REPORT_PROBE + 2, bind_st.0);
         }
         let gp_put = u64::from(chid) * USERD_BYTES + u64::from(lfifo::USERD_GP_PUT_OFFSET);
         let _ = e.bar1_write32(gp_put, 1);
