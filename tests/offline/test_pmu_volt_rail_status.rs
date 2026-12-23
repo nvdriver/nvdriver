@@ -474,7 +474,7 @@ impl Io for PmuIo<'_, '_> {
                 .copy_from_slice(&self.max_limit_uv.to_le_bytes());
         }
         if let Mode::ReplyWithClass(reply_class) = self.mode {
-            assert_ne!(reply_class, class_id);
+            assert_ne!(reply_class, self.surface[at + 0x10]);
             // The LPQ post is visible. Change the echoed class before queuing the reply.
             self.surface[at + 0x10] = reply_class;
         }
@@ -788,17 +788,25 @@ fn pacing_and_halt_margins_preserved_across_pre_and_post_retirement_errors() {
     }
 
     // Unconfirmed/PRI-fault CPUCTL does not latch transport failure.
+    reset_logs();
     for cpuctl in [0u32, 0xbad0_0010, u32::MAX] {
         io.registers.cpuctl.set(cpuctl);
-        pmu_handle_if_halted(&mut io, 0);
+        assert!(!pmu_handle_if_halted(&mut io, 0));
         assert!(!io.state.transport.borrow().has_failed());
+        assert!(!io.state.transport.borrow().is_falcon_halted());
     }
     // Confirmed halt (0x10) latches failure and clears cached status shape.
     *io.state.status_shape.borrow_mut() = Some((1, 2));
     io.registers.cpuctl.set(0x10);
-    pmu_handle_if_halted(&mut io, 0);
+    assert!(pmu_handle_if_halted(&mut io, 0));
     assert!(io.state.transport.borrow().has_failed());
+    assert!(io.state.transport.borrow().is_falcon_halted());
     assert!(io.state.status_shape.borrow().is_none());
+    assert!(pmu_handle_if_halted(&mut io, 0));
+    assert_eq!(*io.registers.icd_writes.borrow(), [0x1508, 0x1408, 0x0e08]);
+    POWER_LOGS.with(|logs| {
+        assert_eq!(logs.borrow().as_slice(), &[(6, 0x0002_3695, 0xff00, 0x42)]);
+    });
 
     // Post-retirement Ack error on a fresh transport resets backoff (`answered=true`).
     let state2 = State::default();
@@ -808,6 +816,23 @@ fn pacing_and_halt_margins_preserved_across_pre_and_post_retirement_errors() {
     let (_, answered2) = runtime_pmu_volt_ask(&mut io2, 0, Some(800_000), 850_000);
     assert!(answered2);
     assert!(!io2.held());
+
+    reset_logs();
+    io2.state.transport.borrow_mut().mark_failed();
+    *io2.state.status_shape.borrow_mut() = Some((1, 2));
+    io2.registers.cpuctl.set(0xbad0_0010);
+    assert!(!pmu_handle_if_halted(&mut io2, 0));
+    assert!(io2.state.transport.borrow().has_failed());
+    assert!(!io2.state.transport.borrow().is_falcon_halted());
+    assert_eq!(*io2.state.status_shape.borrow(), Some((1, 2)));
+
+    io2.registers.cpuctl.set(0x10);
+    assert!(pmu_handle_if_halted(&mut io2, 0));
+    assert!(io2.state.transport.borrow().has_failed());
+    assert!(io2.state.transport.borrow().is_falcon_halted());
+    assert!(io2.state.status_shape.borrow().is_none());
+    assert!(io2.registers.icd_writes.borrow().is_empty());
+    POWER_LOGS.with(|logs| assert!(logs.borrow().is_empty()));
 }
 
 #[test]

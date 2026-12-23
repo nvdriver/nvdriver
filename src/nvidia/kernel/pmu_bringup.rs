@@ -6774,9 +6774,9 @@ fn transport_has_failed(parts_ptr: *mut Parts<'_>) -> bool {
 ///
 /// Rejects bus-error (`0xffff_ffff`) and PRI-fault (`0xbad0_xxxx`, matching
 /// `devinit_bringup.rs`) words before testing bit 4 so a transient PRI read fault never
-/// disables the PMU transport. On the first genuine halt observation, logs ICD
-/// `(PC, SP, r14)` once, marks the FBQ transport permanently failed, and disables PMU power
-/// polling so subsequent 1 Hz ticks never publish commands to or spam logs for a dead PMU.
+/// disables the PMU transport. A genuine halt latches explicit halt evidence and
+/// disables PMU power polling (stock divergence SD-36). Log ICD `(PC, SP, r14)` only
+/// when the transport had not already failed.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_handle_halted_cpuctl(io: &mut PmuIo<'_, '_>, gpu_id: u32, cpuctl: u32) -> bool {
@@ -6785,8 +6785,8 @@ fn pmu_handle_halted_cpuctl(io: &mut PmuIo<'_, '_>, gpu_id: u32, cpuctl: u32) ->
     }
     if !field!(io, transport).has_failed() {
         pmu_log_halt_icd(io, gpu_id);
-        field!(io, transport).mark_failed();
     }
+    field!(io, transport).mark_falcon_halted();
     *field!(io, status_shape) = None;
     true
 }
