@@ -238,7 +238,7 @@ struct nv_rs_drm_device {
 
 static inline void nv_rs_drm_atomic_state_put(nv_rs_drm_atomic_state_t *s) { (void)s; }
 static inline void nv_rs_crtc_cancel_recovery(struct nv_rs_drm_crtc *c) { (void)c; }
-static inline void nv_rs_crtc_set_active_fb(struct nv_rs_drm_crtc *c, void *fb) { (void)c; (void)fb; }
+static inline void nv_rs_crtc_set_active_fb(struct nv_rs_drm_crtc *c, void *fb, bool defer) { (void)c; (void)fb; (void)defer; }
 static inline void nv_rs_drm_release_active_fbs(struct nv_rs_drm_device *d) { (void)d; }
 
 static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {

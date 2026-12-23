@@ -429,6 +429,8 @@ struct nv_rs_drm_file_priv {
 	u64 unique_id;
 };
 
+#define NV_RS_CRTC_MAX_RETIRING_FBS 4U
+
 struct nv_rs_drm_crtc {
 	struct drm_crtc base;
 	u32 head;
@@ -436,6 +438,10 @@ struct nv_rs_drm_crtc {
 	u32 hw_cursor_fb_id;
 	struct drm_pending_vblank_event *pending_event;
 	struct drm_framebuffer *active_fb;
+	struct {
+		struct drm_framebuffer *fb;
+		u64 vblank_seq;
+	} retiring_fbs[NV_RS_CRTC_MAX_RETIRING_FBS];
 	u64 active_fb_gen;
 	bool disable_detach_pending;
 	u64 disable_detach_seq;
@@ -4666,22 +4672,132 @@ static void nv_rs_crtc_complete_failed_event_locked(
 	drm_crtc_send_vblank_event(crtc, ev);
 }
 
-static void nv_rs_crtc_set_active_fb(struct nv_rs_drm_crtc *nv_crtc,
-				     struct drm_framebuffer *new_fb)
+static void nv_rs_crtc_drain_retiring_fbs_locked(
+	struct nv_rs_drm_crtc *nv_crtc,
+	struct drm_framebuffer **drop_fbs,
+	unsigned int *drop_n,
+	unsigned int max_drop)
 {
 	struct drm_crtc *crtc = &nv_crtc->base;
+	unsigned int i;
+
+	for (i = 0; i < NV_RS_CRTC_MAX_RETIRING_FBS; i++) {
+		if (nv_crtc->retiring_fbs[i].fb && *drop_n < max_drop) {
+			drop_fbs[(*drop_n)++] = nv_crtc->retiring_fbs[i].fb;
+			nv_crtc->retiring_fbs[i].fb = NULL;
+			nv_crtc->retiring_fbs[i].vblank_seq = 0;
+			drm_crtc_vblank_put(crtc);
+		}
+	}
+}
+
+static void nv_rs_crtc_collect_retiring_fbs(
+	struct nv_rs_drm_crtc *nv_crtc,
+	struct drm_framebuffer **drop_fbs,
+	unsigned int *drop_n,
+	unsigned int max_drop)
+{
+	struct drm_crtc *crtc = &nv_crtc->base;
+	unsigned long flags;
+	unsigned int i;
+	u64 now;
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	now = drm_crtc_vblank_count(crtc);
+	for (i = 0; i < NV_RS_CRTC_MAX_RETIRING_FBS; i++) {
+		if (nv_crtc->retiring_fbs[i].fb &&
+		    nv_crtc->retiring_fbs[i].vblank_seq <= now &&
+		    *drop_n < max_drop) {
+			drop_fbs[(*drop_n)++] = nv_crtc->retiring_fbs[i].fb;
+			nv_crtc->retiring_fbs[i].fb = NULL;
+			nv_crtc->retiring_fbs[i].vblank_seq = 0;
+			drm_crtc_vblank_put(crtc);
+		}
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+}
+
+static void nv_rs_crtc_set_active_fb(struct nv_rs_drm_crtc *nv_crtc,
+				     struct drm_framebuffer *new_fb,
+				     bool defer_release)
+{
+	struct drm_crtc *crtc = &nv_crtc->base;
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
+	struct drm_framebuffer *drop_fbs[NV_RS_CRTC_MAX_RETIRING_FBS + 2];
 	struct drm_framebuffer *old_fb;
+	unsigned int drop_n = 0, i;
 	unsigned long flags;
 
 	if (new_fb)
 		drm_framebuffer_get(new_fb);
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	if (new_fb && READ_ONCE(nv_dev->removing)) {
+		/* Block new active_fb installs once teardown has started so a late
+		 * flush cannot recreate an active_fb -> GEM -> drm_device cycle. */
+		drop_fbs[drop_n++] = new_fb;
+		new_fb = NULL;
+		defer_release = false;
+	}
 	old_fb = nv_crtc->active_fb;
+	if (old_fb == new_fb) {
+		if (new_fb)
+			drop_fbs[drop_n++] = new_fb;
+		if (!defer_release)
+			nv_rs_crtc_drain_retiring_fbs_locked(nv_crtc, drop_fbs,
+							     &drop_n,
+							     ARRAY_SIZE(drop_fbs));
+		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+		for (i = 0; i < drop_n; i++)
+			drm_framebuffer_put(drop_fbs[i]);
+		return;
+	}
 	nv_crtc->active_fb = new_fb;
 	nv_crtc->active_fb_gen++;
+	if (!defer_release) {
+		if (old_fb)
+			drop_fbs[drop_n++] = old_fb;
+		nv_rs_crtc_drain_retiring_fbs_locked(nv_crtc, drop_fbs, &drop_n,
+						     ARRAY_SIZE(drop_fbs));
+	} else if (old_fb) {
+		int existing = -1, free_slot = -1, oldest = 0;
+
+		for (i = 0; i < NV_RS_CRTC_MAX_RETIRING_FBS; i++) {
+			if (nv_crtc->retiring_fbs[i].fb == old_fb) {
+				existing = (int)i;
+				break;
+			}
+			if (!nv_crtc->retiring_fbs[i].fb && free_slot < 0)
+				free_slot = (int)i;
+			if (nv_crtc->retiring_fbs[i].vblank_seq <
+			    nv_crtc->retiring_fbs[oldest].vblank_seq)
+				oldest = (int)i;
+		}
+		if (existing >= 0) {
+			u64 target = drm_crtc_vblank_count(crtc) + 1ULL;
+
+			if (target > nv_crtc->retiring_fbs[existing].vblank_seq)
+				nv_crtc->retiring_fbs[existing].vblank_seq = target;
+			drop_fbs[drop_n++] = old_fb;
+		} else if (free_slot >= 0) {
+			if (drm_crtc_vblank_get(crtc) == 0) {
+				nv_crtc->retiring_fbs[free_slot].fb = old_fb;
+				nv_crtc->retiring_fbs[free_slot].vblank_seq =
+					drm_crtc_vblank_count(crtc) + 1ULL;
+			} else {
+				drop_fbs[drop_n++] = old_fb;
+			}
+		} else {
+			/* All slots busy: reuse the oldest slot's vblank ref and drop
+			 * its FB outside event_lock. */
+			drop_fbs[drop_n++] = nv_crtc->retiring_fbs[oldest].fb;
+			nv_crtc->retiring_fbs[oldest].fb = old_fb;
+			nv_crtc->retiring_fbs[oldest].vblank_seq =
+				drm_crtc_vblank_count(crtc) + 1ULL;
+		}
+	}
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-	if (old_fb)
-		drm_framebuffer_put(old_fb);
+	for (i = 0; i < drop_n; i++)
+		drm_framebuffer_put(drop_fbs[i]);
 }
 
 static void nv_rs_drm_release_indirect_detached_fbs(struct nv_rs_drm_device *nv_dev)
@@ -4701,7 +4817,8 @@ static void nv_rs_drm_release_indirect_detached_fbs(struct nv_rs_drm_device *nv_
 	for (h = 0; h < nv_dev->num_heads && mask; h++) {
 		if (mask & BIT(h)) {
 			struct nv_rs_drm_crtc *other = &nv_dev->crtcs[h];
-			struct drm_framebuffer *old_fb = NULL;
+			struct drm_framebuffer *drop_fbs[NV_RS_CRTC_MAX_RETIRING_FBS + 1];
+			unsigned int drop_n = 0, i;
 			unsigned long flags;
 
 			spin_lock_irqsave(&nv_dev->dev->event_lock, flags);
@@ -4709,16 +4826,20 @@ static void nv_rs_drm_release_indirect_detached_fbs(struct nv_rs_drm_device *nv_
 				if (other->disable_detach_pending &&
 				    other->disable_detach_seq == detached_seqs[h])
 					other->disable_detach_pending = false;
-				if (other->active_fb &&
-				    other->active_fb_gen == detached_seqs[h]) {
-					old_fb = other->active_fb;
-					other->active_fb = NULL;
+				if (other->active_fb_gen == detached_seqs[h]) {
+					if (other->active_fb) {
+						drop_fbs[drop_n++] = other->active_fb;
+						other->active_fb = NULL;
+					}
 					other->active_fb_gen++;
+					nv_rs_crtc_drain_retiring_fbs_locked(
+						other, drop_fbs, &drop_n,
+						ARRAY_SIZE(drop_fbs));
 				}
 			}
 			spin_unlock_irqrestore(&nv_dev->dev->event_lock, flags);
-			if (old_fb)
-				drm_framebuffer_put(old_fb);
+			for (i = 0; i < drop_n; i++)
+				drm_framebuffer_put(drop_fbs[i]);
 		}
 	}
 }
@@ -4773,7 +4894,8 @@ static void nv_rs_crtc_recovery_work(struct work_struct *work)
 	nv_rs_drm_release_indirect_detached_fbs(nv_dev);
 	nv_rs_kms_exit(idx);
 	if (!commit.enable) {
-		struct drm_framebuffer *old_active_fb = NULL;
+		struct drm_framebuffer *drop_fbs[NV_RS_CRTC_MAX_RETIRING_FBS + 1];
+		unsigned int drop_n = 0, i;
 
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		if (!nv_crtc->recovery_active ||
@@ -4786,16 +4908,20 @@ static void nv_rs_crtc_recovery_work(struct work_struct *work)
 		}
 		if (rc == 0) {
 			nv_crtc->disable_detach_pending = false;
-			if (nv_crtc->active_fb &&
-			    nv_crtc->active_fb_gen == commit.disable_seq) {
-				old_active_fb = nv_crtc->active_fb;
-				nv_crtc->active_fb = NULL;
+			if (nv_crtc->active_fb_gen == commit.disable_seq) {
+				if (nv_crtc->active_fb) {
+					drop_fbs[drop_n++] = nv_crtc->active_fb;
+					nv_crtc->active_fb = NULL;
+				}
 				nv_crtc->active_fb_gen++;
+				nv_rs_crtc_drain_retiring_fbs_locked(
+					nv_crtc, drop_fbs, &drop_n,
+					ARRAY_SIZE(drop_fbs));
 			}
 			nv_rs_crtc_finish_recovery_locked(nv_crtc, &drop_fb, &ev);
 			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-			if (old_active_fb)
-				drm_framebuffer_put(old_active_fb);
+			for (i = 0; i < drop_n; i++)
+				drm_framebuffer_put(drop_fbs[i]);
 			if (drop_fb)
 				drm_framebuffer_put(drop_fb);
 			if (held_fb)
@@ -4821,7 +4947,7 @@ static void nv_rs_crtc_recovery_work(struct work_struct *work)
 		return;
 	}
 	if (rc == 0)
-		nv_rs_crtc_set_active_fb(nv_crtc, held_fb);
+		nv_rs_crtc_set_active_fb(nv_crtc, held_fb, true);
 	if (held_fb)
 		drm_framebuffer_put(held_fb);
 
@@ -4954,7 +5080,7 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 			spin_lock_irqsave(&crtc->dev->event_lock, flags);
 			nv_crtc->disable_detach_pending = false;
 			spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
-			nv_rs_crtc_set_active_fb(nv_crtc, NULL);
+			nv_rs_crtc_set_active_fb(nv_crtc, NULL, false);
 		} else {
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, disable_rc);
@@ -5238,7 +5364,7 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 					     crtc_state ? crtc_state->async_flip : 0, commit_rc);
 			if (commit_rc == 0) {
 				if (is_phys_evo)
-					nv_rs_crtc_set_active_fb(nv_crtc, primary_visible ? ps->fb : NULL);
+					nv_rs_crtc_set_active_fb(nv_crtc, primary_visible ? ps->fb : NULL, true);
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
 					   (commit.cursor_mem && cs && cs->fb) ?
 					   cs->fb->base.id : 0);
@@ -6010,7 +6136,7 @@ static void nv_rs_drm_release(struct drm_device *dev)
 
 		for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
 			nv_rs_crtc_cancel_recovery(&nv_dev->crtcs[i]);
-			nv_rs_crtc_set_active_fb(&nv_dev->crtcs[i], NULL);
+			nv_rs_crtc_set_active_fb(&nv_dev->crtcs[i], NULL, false);
 		}
 		cancel_work_sync(&nv_dev->evo_hotplug_work);
 		drm_kms_helper_poll_fini(dev);
@@ -6366,6 +6492,7 @@ static void nv_rs_drm_release_active_fbs(struct nv_rs_drm_device *nv_dev)
 
 	if (!nv_dev || !nv_dev->mode_config_inited)
 		return;
+	WRITE_ONCE(nv_dev->removing, true);
 	is_phys_evo = nv_dev->has_physical_connectors &&
 		      nv_dev->caps.disp_class != 0U &&
 		      nv_dev->caps.disp_class < 0xc370U;
@@ -6389,7 +6516,7 @@ static void nv_rs_drm_release_active_fbs(struct nv_rs_drm_device *nv_dev)
 			WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 			mutex_unlock(&nv_crtc->cursor_lock);
 		}
-		nv_rs_crtc_set_active_fb(nv_crtc, NULL);
+		nv_rs_crtc_set_active_fb(nv_crtc, NULL, false);
 	}
 }
 
@@ -6792,18 +6919,22 @@ static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 			nv_rs_drm_stop_polling(devs[idx]);
 		if (modeset && is_evo && devs[idx] && nv_dev->mode_config_inited) {
 			bool need_snap;
+			u64 suspend_gen = 0;
 
 			mutex_lock(&nv_dev->suspend_lock);
 			nv_dev->evo_rebuild_pending = true;
 			nv_dev->evo_rebuild_retries = 0;
 			need_snap = (nv_dev->suspend_state == NULL);
+			suspend_gen = nv_dev->user_commit_gen;
 			mutex_unlock(&nv_dev->suspend_lock);
 			if (need_snap) {
 				nv_rs_drm_atomic_state_t *st = drm_atomic_helper_suspend(devs[idx]);
 
 				if (!IS_ERR(st)) {
 					mutex_lock(&nv_dev->suspend_lock);
-					if (!nv_dev->suspend_state) {
+					if (!nv_dev->suspend_state &&
+					    !READ_ONCE(nv_dev->removing) &&
+					    nv_dev->user_commit_gen == suspend_gen) {
 						nv_dev->suspend_state = st;
 						nv_dev->evo_resume_retries = 0;
 						st = NULL;
@@ -6895,14 +7026,24 @@ static void nv_rs_drm_cb_hotplug(u32 gpu_id, u32 dpy_mask)
 
 static void nv_rs_drm_cb_vblank(u32 gpu_id, u32 head)
 {
+	struct drm_framebuffer *drop_fbs[NV_RS_CRTC_MAX_RETIRING_FBS];
+	unsigned int drop_n = 0, i;
 	struct nv_rs_drm_device *nv_dev;
 
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && head < nv_dev->num_heads)
-			drm_crtc_handle_vblank(&nv_dev->crtcs[head].base);
+		if (nv_dev->gpu_id == gpu_id && head < nv_dev->num_heads) {
+			struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[head];
+
+			drm_crtc_handle_vblank(&nv_crtc->base);
+			nv_rs_crtc_collect_retiring_fbs(nv_crtc, drop_fbs,
+							&drop_n,
+							ARRAY_SIZE(drop_fbs));
+		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
+	for (i = 0; i < drop_n; i++)
+		drm_framebuffer_put(drop_fbs[i]);
 }
 
 static const struct nv_rs_kms_drm_callbacks nv_rs_drm_kms_callbacks = {

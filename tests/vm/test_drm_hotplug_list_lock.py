@@ -14,9 +14,11 @@ MOCK = r"""
 #include <stddef.h>
 #include <stdint.h>
 typedef uint32_t u32;
+typedef uint64_t u64;
 struct mutex { bool held; };
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
+struct drm_framebuffer { int refs; };
 struct drm_device { int refs, sections; bool unplugged; struct { bool poll_enabled; } mode_config; };
 struct drm_crtc { int vblanks; };
 struct nv_rs_drm_crtc { struct drm_crtc base; };
@@ -28,18 +30,23 @@ struct nv_rs_drm_device {
     struct mutex evo_poll_lock, suspend_lock;
     int evo_resume_work, evo_hotplug_work;
     u32 evo_resume_retries, evo_rebuild_retries;
+    u64 user_commit_gen;
     nv_rs_drm_atomic_state_t *suspend_state;
     struct drm_device *dev;
     struct nv_rs_drm_crtc crtcs[2];
 };
 #define NV_RS_KMS_MAX_GPUS 8U
 #define NV_RS_KMS_MAX_HEADS 2U
+#define NV_RS_CRTC_MAX_RETIRING_FBS 4U
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define READ_ONCE(x) (x)
 #define IS_ERR(p) ((p) == NULL)
 static bool nv_rs_drm_exiting;
 static bool drm_dev_is_unplugged(struct drm_device *d) { return d->unplugged; }
 static void nv_rs_crtc_cancel_recovery(struct nv_rs_drm_crtc *c) { (void)c; }
+static void nv_rs_crtc_collect_retiring_fbs(struct nv_rs_drm_crtc *c, struct drm_framebuffer **d, unsigned int *n, unsigned int m) { (void)c; (void)d; (void)n; (void)m; }
+static void drm_framebuffer_put(struct drm_framebuffer *fb) { (void)fb; }
 static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *d) { (void)d; }
 static void cancel_delayed_work_sync(int *w) { (void)w; }
 static void cancel_work_sync(int *w) { (void)w; }
