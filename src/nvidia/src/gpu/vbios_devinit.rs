@@ -492,6 +492,10 @@ struct ValidatedDevinitPack<'a> {
     scripts_src: &'a [u8],
 }
 
+const fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    a_start < a_end && b_start < b_end && a_start < b_end && b_start < a_end
+}
+
 fn validate_devinit_pack_layout<'a>(
     rom: &'a [u8],
     img: &DevinitImage,
@@ -520,25 +524,38 @@ fn validate_devinit_pack_layout<'a>(
     if code_cap < code_sz || code_dst_end > code_sz {
         return Err(Error::BufferTooSmall);
     }
-    let dmem_end = (img.dmem_phys_base as usize)
+    let dmem_start = img.dmem_phys_base as usize;
+    let dmem_end = dmem_start
         .checked_add(img.dmem_load_size as usize)
         .ok_or(Error::BufferTooSmall)?;
-    let tbl_end = (img.tables_dmem_off as usize)
+    let tbl_start = img.tables_dmem_off as usize;
+    let tbl_end = tbl_start
         .checked_add(img.tables_size as usize)
         .ok_or(Error::BufferTooSmall)?;
-    let scr_end = (img.scripts_dmem_off as usize)
+    let scr_start = img.scripts_dmem_off as usize;
+    let scr_end = scr_start
         .checked_add(img.scripts_size as usize)
         .ok_or(Error::BufferTooSmall)?;
     if data_cap < data_sz || dmem_end > data_sz || tbl_end > data_sz || scr_end > data_sz {
         return Err(Error::BufferTooSmall);
     }
+    if ranges_overlap(dmem_start, dmem_end, tbl_start, tbl_end)
+        || ranges_overlap(dmem_start, dmem_end, scr_start, scr_end)
+        || ranges_overlap(tbl_start, tbl_end, scr_start, scr_end)
+    {
+        return Err(Error::BadUcodeDesc);
+    }
 
     // Validate the complete secure-code segment inside the loaded IMEM range
-    // `[code_dst_start .. code_dst_end]` and the aligned `sec_code_size` upload
-    // range inside `[0 .. code_sz]` with checked arithmetic.
+    // `[code_dst_start .. code_dst_end]` (disjoint from the non-secure prefix
+    // `[code_dst_start .. non_sec_end]` whenever `imem_sec_size > 0`) and the
+    // aligned `sec_code_size` upload range inside `[0 .. code_sz]`.
     let non_sec_code_size = img
         .imem_load_size
         .checked_sub(img.imem_sec_size)
+        .ok_or(Error::BadUcodeDesc)?;
+    let non_sec_end = code_dst_start
+        .checked_add(non_sec_code_size as usize)
         .ok_or(Error::BadUcodeDesc)?;
     let sec_code_off = img
         .imem_phys_base
@@ -557,7 +574,11 @@ fn validate_devinit_pack_layout<'a>(
     let sec_aligned_end = sec_off
         .checked_add(sec_code_size as usize)
         .ok_or(Error::BadUcodeDesc)?;
-    if sec_off < code_dst_start || sec_raw_end > code_dst_end || sec_aligned_end > code_sz {
+    if sec_off < code_dst_start
+        || (img.imem_sec_size > 0 && sec_off < non_sec_end)
+        || sec_raw_end > code_dst_end
+        || sec_aligned_end > code_sz
+    {
         return Err(Error::BadUcodeDesc);
     }
 
@@ -1857,12 +1878,16 @@ mod tests {
 
         // Complete secure-code range validation: reject secure segments that start beyond
         // loaded IMEM (`imem_load_size=0x80`, `imem_sec_base=0x100`, `imem_sec_size=0x40`),
-        // exceed `imem_load_size`, or whose 256B-aligned `sec_code_size` overruns `code_sz`.
+        // overlap the non-secure prefix (`imem_load_size=0x200`, `imem_sec_base=0x0` or
+        // `0x80`, `imem_sec_size=0x100`), exceed `imem_load_size`, or whose 256B-aligned
+        // `sec_code_size` overruns `code_sz`.
         for (load, sec_base, sec_size) in [
             (0x80u32, 0x100u32, 0x40u32),
             (0x80, 0x60, 0x40),
             (0x180, 0x101, 0x7f),
             (0x80, 0x00, 0x100),
+            (0x200, 0x00, 0x100),
+            (0x200, 0x80, 0x100),
         ] {
             let mut bad_sec = img;
             bad_sec.imem_load_size = load;
@@ -1876,6 +1901,32 @@ mod tests {
                 pack_devinit_buffers(&full_rom, &bad_sec, &mut big_code, &mut big_data),
                 Err(Error::BadUcodeDesc),
                 "load={load:#x} sec_base={sec_base:#x} sec_size={sec_size:#x}"
+            );
+        }
+
+        // Overlapping DMEM / tables / scripts destination ranges must be rejected by both
+        // `devinit_packable` and `pack_devinit_buffers` so packing never overwrites DMEM.
+        for (dmem_off, dmem_len, tbl_off, tbl_len, scr_off, scr_len) in [
+            (0x00u32, 0x80u32, 0x00u32, 0x40u32, 0x00u32, 0x40u32),
+            (0x00, 0x80, 0x40, 0x40, 0x80, 0x40),
+            (0x00, 0x80, 0x80, 0x40, 0x40, 0x40),
+            (0x00, 0x80, 0x80, 0x40, 0xa0, 0x40),
+        ] {
+            let mut overlap = img;
+            overlap.dmem_phys_base = dmem_off;
+            overlap.dmem_load_size = dmem_len;
+            overlap.tables_dmem_off = tbl_off;
+            overlap.tables_size = tbl_len;
+            overlap.scripts_dmem_off = scr_off;
+            overlap.scripts_size = scr_len;
+            assert!(
+                !devinit_packable(&full_rom, &overlap),
+                "dmem={dmem_off:#x}+{dmem_len:#x} tbl={tbl_off:#x}+{tbl_len:#x} scr={scr_off:#x}+{scr_len:#x}"
+            );
+            assert_eq!(
+                pack_devinit_buffers(&full_rom, &overlap, &mut big_code, &mut big_data),
+                Err(Error::BadUcodeDesc),
+                "dmem={dmem_off:#x}+{dmem_len:#x} tbl={tbl_off:#x}+{tbl_len:#x} scr={scr_off:#x}+{scr_len:#x}"
             );
         }
 

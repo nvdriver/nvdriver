@@ -1076,10 +1076,29 @@ mod rom_capture_tests {
         rom
     }
 
+    fn read_acpi_slice(
+        rom: &[u8],
+        cutoff: usize,
+        off: u32,
+        dst: &mut [u8],
+    ) -> Result<(), crate::rom_acquire::AcpiRomReadError> {
+        let start = off as usize;
+        let end = start + dst.len();
+        if end > cutoff.min(rom.len()) {
+            return Err(crate::rom_acquire::AcpiRomReadError::Status(0xffff));
+        }
+        dst.copy_from_slice(&rom[start..end]);
+        Ok(())
+    }
+
+    fn read_bar0_word(bar0: &[u8], reg: u32) -> Result<u32, i32> {
+        let off = (reg - super::rom::PROM_BASE) as usize;
+        Ok(u32::from_le_bytes(bar0[off..off + 4].try_into().unwrap()))
+    }
+
     #[test]
     fn prom_without_signature_falls_back_to_acpi_and_steps_down_non_4k_tail() {
         use super::capture_rom_prom_or_acpi;
-        use crate::rom_acquire::AcpiRomReadError;
 
         let fake_rom = build_non_4k_multi_image_rom();
         let mut req_sizes = std::vec::Vec::new();
@@ -1087,13 +1106,7 @@ mod rom_capture_tests {
             |_| Ok(0),
             |off, dst| {
                 req_sizes.push(dst.len());
-                let start = off as usize;
-                let end = start + dst.len();
-                if end > fake_rom.len() {
-                    return Err(AcpiRomReadError::Status(0xffff));
-                }
-                dst.copy_from_slice(&fake_rom[start..end]);
-                Ok(())
+                read_acpi_slice(&fake_rom, fake_rom.len(), off, dst)
             },
         )
         .expect("ACPI _ROM fallback must capture full non-4K-aligned image");
@@ -1107,21 +1120,12 @@ mod rom_capture_tests {
     #[test]
     fn acpi_truncated_prefix_after_0xffff_is_rejected() {
         use super::capture_rom_prom_or_acpi;
-        use crate::rom_acquire::AcpiRomReadError;
 
         let fake_rom = build_non_4k_multi_image_rom();
         for cutoff in [4096usize, 8192, 10240] {
             let err = capture_rom_prom_or_acpi(
                 |_| Ok(0),
-                |off, dst| {
-                    let start = off as usize;
-                    let end = start + dst.len();
-                    if end > cutoff {
-                        return Err(AcpiRomReadError::Status(0xffff));
-                    }
-                    dst.copy_from_slice(&fake_rom[start..end]);
-                    Ok(())
-                },
+                |off, dst| read_acpi_slice(&fake_rom, cutoff, off, dst),
             );
             assert_eq!(
                 err.err(),
@@ -1153,13 +1157,7 @@ mod rom_capture_tests {
                     if !acpi_truncated {
                         return Err(AcpiRomReadError::Status(0x56));
                     }
-                    let start = off as usize;
-                    let end = start + dst.len();
-                    if end > 4096 {
-                        return Err(AcpiRomReadError::Status(0xffff));
-                    }
-                    dst.copy_from_slice(&fake_rom[start..end]);
-                    Ok(())
+                    read_acpi_slice(&fake_rom, 4096, off, dst)
                 },
             )
             .expect("readable headerless BAR0 PROM must remain usable when ACPI fails");
@@ -1408,7 +1406,6 @@ mod rom_capture_tests {
     #[test]
     fn acpi_multi_image_npde_rom_parses_end_to_end_with_vbios_devinit() {
         use super::{capture_rom_prom_or_acpi, vbios_devinit};
-        use crate::rom_acquire::AcpiRomReadError;
 
         // Multi-image VBIOS where Image 1 (UEFI) has PCIR blocks=6, last=1 overridden by
         // NPDE stride=8, last=0 so Image 2 (NVFW, non-4K tail) starts at physical 0x2000.
@@ -1426,15 +1423,7 @@ mod rom_capture_tests {
 
         let (captured, from_acpi) = capture_rom_prom_or_acpi(
             |_| Ok(0),
-            |off, dst| {
-                let start = off as usize;
-                let end = start + dst.len();
-                if end > rom.len() {
-                    return Err(AcpiRomReadError::Status(0xffff));
-                }
-                dst.copy_from_slice(&rom[start..end]);
-                Ok(())
-            },
+            |off, dst| read_acpi_slice(&rom, rom.len(), off, dst),
         )
         .expect("multi-image NPDE ACPI _ROM capture must succeed");
         assert!(from_acpi);
@@ -1454,8 +1443,7 @@ mod rom_capture_tests {
 
     #[test]
     fn headerless_bar0_fallback_preserved_when_acpi_lacks_devinit_payload() {
-        use super::{capture_rom_prom_or_acpi, rom, vbios_devinit, GV100_DEVINIT_PROM_BYTES};
-        use crate::rom_acquire::AcpiRomReadError;
+        use super::{capture_rom_prom_or_acpi, vbios_devinit, GV100_DEVINIT_PROM_BYTES};
 
         // Usable NVGI-prefixed BAR0 PROM with a valid Devinit BIT payload.
         let mut bar0 = std::vec![0u8; GV100_DEVINIT_PROM_BYTES];
@@ -1467,19 +1455,8 @@ mod rom_capture_tests {
         write_pci_rom_header(&mut acpi_no_bit, 0, 1, 0x00, true);
 
         let (captured, from_acpi) = capture_rom_prom_or_acpi(
-            |reg| {
-                let off = (reg - rom::PROM_BASE) as usize;
-                Ok(u32::from_le_bytes(bar0[off..off + 4].try_into().unwrap()))
-            },
-            |off, dst| {
-                let start = off as usize;
-                let end = start + dst.len();
-                if end > acpi_no_bit.len() {
-                    return Err(AcpiRomReadError::Status(0xffff));
-                }
-                dst.copy_from_slice(&acpi_no_bit[start..end]);
-                Ok(())
-            },
+            |reg| read_bar0_word(&bar0, reg),
+            |off, dst| read_acpi_slice(&acpi_no_bit, acpi_no_bit.len(), off, dst),
         )
         .expect("must fall back to usable NVGI BAR0 when ACPI lacks Devinit firmware");
         assert!(!from_acpi);
@@ -1495,19 +1472,8 @@ mod rom_capture_tests {
         write_pci_rom_header(&mut acpi_with_bit, 0, 8, 0x00, true);
         write_minimal_devinit_payload(&mut acpi_with_bit, 0x100, 0x0900, 0x0900);
         let (captured_acpi, from_acpi2) = capture_rom_prom_or_acpi(
-            |reg| {
-                let off = (reg - rom::PROM_BASE) as usize;
-                Ok(u32::from_le_bytes(bar0[off..off + 4].try_into().unwrap()))
-            },
-            |off, dst| {
-                let start = off as usize;
-                let end = start + dst.len();
-                if end > acpi_with_bit.len() {
-                    return Err(AcpiRomReadError::Status(0xffff));
-                }
-                dst.copy_from_slice(&acpi_with_bit[start..end]);
-                Ok(())
-            },
+            |reg| read_bar0_word(&bar0, reg),
+            |off, dst| read_acpi_slice(&acpi_with_bit, acpi_with_bit.len(), off, dst),
         )
         .expect("valid Devinit-bearing ACPI image must be selected");
         assert!(from_acpi2);
@@ -1520,34 +1486,15 @@ mod rom_capture_tests {
         // reject with `-5` rather than returning the unusable ACPI image.
         let no_devinit_err = capture_rom_prom_or_acpi(
             |_| Ok(0),
-            |off, dst| {
-                let start = off as usize;
-                let end = start + dst.len();
-                if end > acpi_no_bit.len() {
-                    return Err(AcpiRomReadError::Status(0xffff));
-                }
-                dst.copy_from_slice(&acpi_no_bit[start..end]);
-                Ok(())
-            },
+            |off, dst| read_acpi_slice(&acpi_no_bit, acpi_no_bit.len(), off, dst),
         );
         assert_eq!(no_devinit_err.err(), Some(-5));
 
         // If the 256 KiB BAR0 fallback allocation fails after rejecting a payload-free ACPI
         // image, preserve `-12` (`-ENOMEM`) instead of returning the unusable ACPI bytes.
         let bar0_oom = super::capture_rom_prom_or_acpi_with_alloc(
-            |reg| {
-                let off = (reg - rom::PROM_BASE) as usize;
-                Ok(u32::from_le_bytes(bar0[off..off + 4].try_into().unwrap()))
-            },
-            |off, dst| {
-                let start = off as usize;
-                let end = start + dst.len();
-                if end > acpi_no_bit.len() {
-                    return Err(AcpiRomReadError::Status(0xffff));
-                }
-                dst.copy_from_slice(&acpi_no_bit[start..end]);
-                Ok(())
-            },
+            |reg| read_bar0_word(&bar0, reg),
+            |off, dst| read_acpi_slice(&acpi_no_bit, acpi_no_bit.len(), off, dst),
             |bytes| {
                 if bytes == GV100_DEVINIT_PROM_BYTES {
                     None
@@ -1571,34 +1518,15 @@ mod rom_capture_tests {
             .expect("parser alone accepts 64 KiB IMEM inside a 72 KiB ROM");
         assert!(!vbios_devinit::devinit_packable(&acpi_oversized, &parsed_ov));
         let (fallback_oversized, from_acpi_ov) = capture_rom_prom_or_acpi(
-            |reg| {
-                let off = (reg - rom::PROM_BASE) as usize;
-                Ok(u32::from_le_bytes(bar0[off..off + 4].try_into().unwrap()))
-            },
-            |off, dst| {
-                let start = off as usize;
-                let end = start + dst.len();
-                if end > acpi_oversized.len() {
-                    return Err(AcpiRomReadError::Status(0xffff));
-                }
-                dst.copy_from_slice(&acpi_oversized[start..end]);
-                Ok(())
-            },
+            |reg| read_bar0_word(&bar0, reg),
+            |off, dst| read_acpi_slice(&acpi_oversized, acpi_oversized.len(), off, dst),
         )
         .expect("oversized ACPI Devinit payload must fall back to usable BAR0 PROM");
         assert!(!from_acpi_ov);
         assert_eq!(&fallback_oversized.as_slice()[..4], b"NVGI");
         let unmapped_oversized = capture_rom_prom_or_acpi(
             |_| Ok(0),
-            |off, dst| {
-                let start = off as usize;
-                let end = start + dst.len();
-                if end > acpi_oversized.len() {
-                    return Err(AcpiRomReadError::Status(0xffff));
-                }
-                dst.copy_from_slice(&acpi_oversized[start..end]);
-                Ok(())
-            },
+            |off, dst| read_acpi_slice(&acpi_oversized, acpi_oversized.len(), off, dst),
         );
         assert_eq!(unmapped_oversized.err(), Some(-5));
 
@@ -1622,23 +1550,40 @@ mod rom_capture_tests {
             .expect("parser alone accepts non-contiguous DMEM offsets");
         assert!(!vbios_devinit::devinit_packable(&acpi_past_upload, &parsed_past));
         let (fallback_past, from_acpi_past) = capture_rom_prom_or_acpi(
-            |reg| {
-                let off = (reg - rom::PROM_BASE) as usize;
-                Ok(u32::from_le_bytes(bar0[off..off + 4].try_into().unwrap()))
-            },
-            |off, dst| {
-                let start = off as usize;
-                let end = start + dst.len();
-                if end > acpi_past_upload.len() {
-                    return Err(AcpiRomReadError::Status(0xffff));
-                }
-                dst.copy_from_slice(&acpi_past_upload[start..end]);
-                Ok(())
-            },
+            |reg| read_bar0_word(&bar0, reg),
+            |off, dst| read_acpi_slice(&acpi_past_upload, acpi_past_upload.len(), off, dst),
         )
         .expect("ACPI layout extending past DMA upload prefix must fall back to BAR0");
         assert!(!from_acpi_past);
         assert_eq!(&fallback_past.as_slice()[..4], b"NVGI");
+
+        // An ACPI candidate with overlapping DMEM/tables/scripts destinations (all at 0)
+        // must be rejected so it cannot suppress a usable BAR0 fallback.
+        let mut acpi_overlap_dmem = std::vec![0u8; 4096];
+        write_pci_rom_header(&mut acpi_overlap_dmem, 0, 8, 0x00, true);
+        write_minimal_devinit_payload(&mut acpi_overlap_dmem, 0x100, 0x0900, 0x0900);
+        acpi_overlap_dmem[desc_phys + 0xd0 + 0x08..desc_phys + 0xd0 + 0x0c]
+            .copy_from_slice(&0x0000u32.to_le_bytes()); // tables_dmem_off = 0 (overlaps DMEM)
+        acpi_overlap_dmem[desc_phys + 0xd0 + 0x10..desc_phys + 0xd0 + 0x14]
+            .copy_from_slice(&0x0000u32.to_le_bytes()); // scripts_dmem_off = 0 (overlaps DMEM/tables)
+        let parsed_ov_dmem = vbios_devinit::parse_devinit_from_acpi_rom(&acpi_overlap_dmem)
+            .expect("parser alone accepts overlapping DMEM/tables/scripts offsets");
+        assert!(!vbios_devinit::devinit_packable(
+            &acpi_overlap_dmem,
+            &parsed_ov_dmem
+        ));
+        let (fallback_ov_dmem, from_acpi_ov_dmem) = capture_rom_prom_or_acpi(
+            |reg| read_bar0_word(&bar0, reg),
+            |off, dst| read_acpi_slice(&acpi_overlap_dmem, acpi_overlap_dmem.len(), off, dst),
+        )
+        .expect("ACPI image with overlapping DMEM/tables/scripts must fall back to BAR0");
+        assert!(!from_acpi_ov_dmem);
+        assert_eq!(&fallback_ov_dmem.as_slice()[..4], b"NVGI");
+        let unmapped_ov_dmem = capture_rom_prom_or_acpi(
+            |_| Ok(0),
+            |off, dst| read_acpi_slice(&acpi_overlap_dmem, acpi_overlap_dmem.len(), off, dst),
+        );
+        assert_eq!(unmapped_ov_dmem.err(), Some(-5));
 
         // Inconsistent secure-code metadata (`imem_sec_size > imem_load_size`) must be
         // rejected as `BadUcodeDesc` by both `pack_devinit_buffers` and `devinit_packable`.
@@ -1660,19 +1605,8 @@ mod rom_capture_tests {
         )
         .is_err());
         let (fallback_sec, from_acpi_sec) = capture_rom_prom_or_acpi(
-            |reg| {
-                let off = (reg - rom::PROM_BASE) as usize;
-                Ok(u32::from_le_bytes(bar0[off..off + 4].try_into().unwrap()))
-            },
-            |off, dst| {
-                let start = off as usize;
-                let end = start + dst.len();
-                if end > acpi_bad_sec.len() {
-                    return Err(AcpiRomReadError::Status(0xffff));
-                }
-                dst.copy_from_slice(&acpi_bad_sec[start..end]);
-                Ok(())
-            },
+            |reg| read_bar0_word(&bar0, reg),
+            |off, dst| read_acpi_slice(&acpi_bad_sec, acpi_bad_sec.len(), off, dst),
         )
         .expect("ACPI image with inconsistent imem_sec_size must fall back to BAR0");
         assert!(!from_acpi_sec);
@@ -1681,7 +1615,7 @@ mod rom_capture_tests {
 
     #[test]
     fn zero_prefixed_bar0_prom_with_devinit_payload_falls_back_when_acpi_unavailable() {
-        use super::{capture_rom_prom_or_acpi, rom, vbios_devinit, GV100_DEVINIT_PROM_BYTES};
+        use super::{capture_rom_prom_or_acpi, vbios_devinit, GV100_DEVINIT_PROM_BYTES};
         use crate::rom_acquire::AcpiRomReadError;
 
         // Raw PROM whose first dword is zero, erased (`u32::MAX`), or matches `0xbad*`
@@ -1693,10 +1627,7 @@ mod rom_capture_tests {
             write_minimal_devinit_payload(&mut bar0, 0x100, 0x0500, 0x0500);
 
             let (captured, from_acpi) = capture_rom_prom_or_acpi(
-                |reg| {
-                    let off = (reg - rom::PROM_BASE) as usize;
-                    Ok(u32::from_le_bytes(bar0[off..off + 4].try_into().unwrap()))
-                },
+                |reg| read_bar0_word(&bar0, reg),
                 |_, _| Err(AcpiRomReadError::Status(0x56)),
             )
             .expect("parseable raw BAR0 PROM must remain usable regardless of first dword");
