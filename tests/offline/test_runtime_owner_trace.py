@@ -1,4 +1,4 @@
-"""Compile the runtime owner stop and reclaim paths against a host schedule."""
+"""Compile runtime owner stop, reclaim, and worker lifecycle on the host."""
 
 import os
 from pathlib import Path
@@ -10,7 +10,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 C_HARNESS = Path(__file__).with_suffix(".c")
-EXPECTED_SCHEDULES = 6
+EXPECTED_SCHEDULES = 9
 
 
 def section(source: str, start: str, end: str = "\n}\n") -> str:
@@ -30,6 +30,10 @@ def _extract_worker() -> str:
     return "\n".join(
         section(owner, signature)
         for signature in (
+            "static int runtime_kthread_fn(",
+            "static struct nv_rs_gpu_owner *find_runtime_owner(",
+            "static void nv_rs_runtime_publish_ready_cb(",
+            "int nv_rs_runtime_park_wait(",
             "static bool nv_rs_gpu_owner_runtime_reclaim_locked(",
             "static bool nv_rs_gpu_owner_runtime_stop_impl(",
             "static bool nv_rs_runtime_stop_pending(",

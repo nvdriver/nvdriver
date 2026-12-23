@@ -3,6 +3,7 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -19,22 +20,26 @@ struct nv_rs_gpu_owner {
     struct pm_state *gpu;
     bool open_removing, aer_recovering;
     int runtime_starting;
-    int key, runtime_error;
+    int key, runtime_error, runtime_gr_reset_state;
     bool runtime_parked, runtime_started, runtime_stopping, runtime_stop_req;
-    bool runtime_lock;
-    unsigned runtime_stopped, runtime_stop;
+    bool runtime_hshub_req, runtime_lock;
     int runtime_wq;
+    unsigned runtime_ready, runtime_stopped, runtime_stop;
 };
 
-static struct task_struct *current;
+#define NV_RS_MAX_RUNTIME_OWNERS 2
+static struct nv_rs_gpu_owner *nv_rs_runtime_owners[NV_RS_MAX_RUNTIME_OWNERS];
+static struct task_struct *nv_rs_runtime_tasks[NV_RS_MAX_RUNTIME_OWNERS], *current;
+static bool runtime_owner_lock, api, access;
 static struct nv_rs_gpu_owner *active;
 static char trace[64];
 static size_t length;
-static unsigned stop_wakes, stop_waits;
+static unsigned waits, stop_wakes, stop_waits;
 
 struct scenario {
     const char *name, *expected;
-    int result;
+    int activate, revoke, result;
+    bool unparked;
     int injected_join, expected_error;
 };
 static const struct scenario *test;
@@ -42,6 +47,7 @@ static const struct scenario *test;
 void record(struct nv_rs_pci *pci, unsigned char tag)
 {
     assert(pci == active->pci && length + 1 < sizeof(trace));
+    assert(api == (strchr("ARLDF", tag) != NULL));
     trace[length++] = tag;
     trace[length] = 0;
 }
@@ -55,6 +61,7 @@ void record(struct nv_rs_pci *pci, unsigned char tag)
 #define smp_store_release(p, v) (*(p) = (v))
 #define smp_load_acquire(p) (*(p))
 #define atomic_read(p) (*(p))
+#define dev_err(...) ((void)0)
 #define dev_warn(...) ((void)0)
 #define jiffies 1UL
 #define time_before(a, b) ((a) < (b))
@@ -64,6 +71,7 @@ void record(struct nv_rs_pci *pci, unsigned char tag)
 #define wake_up(q) wake_runtime(q)
 #define try_wait_for_completion(p) try_wait_completion(p)
 #define wait_for_completion_timeout(p, ms) wait_completion_timeout((p), (ms))
+#define wait_event_idle_timeout(q, cond, ms) schedule_wait(owner, &(q), (cond), (ms))
 
 static void check_stop_counts(unsigned expected)
 {
@@ -93,6 +101,14 @@ static unsigned wait_completion_timeout(const unsigned *p, unsigned long ms)
     return ms && done;
 }
 
+static int atomic_cmpxchg(int *p, int old, int value)
+{
+    int before = *p;
+    if (before == old)
+        *p = value;
+    return before;
+}
+
 static void mutex_lock(bool *held) { assert(!*held); *held = true; }
 static void mutex_unlock(bool *held) { assert(*held); *held = false; }
 static bool mutex_trylock(bool *held)
@@ -103,10 +119,55 @@ static bool mutex_trylock(bool *held)
     return true;
 }
 
+static void nv_rs_rm_api_unlock(void)
+{
+    assert(!access && active->runtime_ready);
+    mutex_unlock(&api);
+    record(active->pci, 'W');
+}
+
+static void nv_rs_rm_api_lock(void)
+{
+    assert(active->runtime_stop_req);
+    mutex_lock(&api);
+    record(active->pci, 'L');
+}
+
+// Only runtime_stopped (complete_all) is waited on. Other counts record signals.
 static void complete(unsigned *p)
 {
+    assert(*p < UINT_MAX);
     ++*p;
-    assert(p == &active->runtime_stop && active->runtime_lock && *p == stop_wakes);
+    if (p == &active->runtime_ready) {
+        assert(access == active->runtime_parked);
+        assert(active->runtime_error == (access ? 0 : test->unparked ? -EIO : test->result));
+        record(active->pci, access ? 'R' : 'E');
+    } else {
+        assert(p == &active->runtime_stop && active->runtime_lock && *p == stop_wakes);
+    }
+}
+
+static void complete_all(unsigned *p)
+{
+    assert(p == &active->runtime_stopped && !runtime_owner_lock);
+    assert(!nv_rs_runtime_owners[1] && !nv_rs_runtime_tasks[1]);
+    *p = UINT_MAX;
+    record(active->pci, 'X');
+}
+
+static int nv_rs_pci_call_unless_suspend_revoked(struct nv_rs_pci *pci,
+                                                 void (*publish)(void *), void *ctx)
+{
+    assert(!runtime_owner_lock);
+    assert(pci == (publish ? active : nv_rs_runtime_owners[0])->pci);
+    if (publish)
+        record(pci, 'A');
+    if (!test->revoke && publish) {
+        mutex_lock(&access);
+        publish(ctx);
+        mutex_unlock(&access);
+    }
+    return test->revoke;
 }
 
 static void check_task_ref(const struct task_struct *task)
@@ -128,12 +189,23 @@ static void put_task_struct(struct task_struct *task)
     check_task_ref(task);
     ++task->puts;
 }
+static void schedule_wait(struct nv_rs_gpu_owner *, const int *, bool, unsigned);
+static int mock_hold(struct nv_rs_pci *);
 
 static int nv_rs_gpu_first_open(int *key)
 {
-    assert(key == &active->key && active->runtime_stopped);
-    record(active->pci, 'O');
-    return -ECANCELED;
+    assert(key == &active->key);
+    if (active->runtime_stopped) {
+        // Detect entry only. Never restart the worker from a diagnostic probe.
+        record(active->pci, 'O');
+        return -ECANCELED;
+    }
+    if (test->unparked)
+        return 0;
+    mutex_lock(&api);
+    int rc = mock_hold(active->pci);
+    mutex_unlock(&api);
+    return rc;
 }
 
 #include "worker.inc"
@@ -159,6 +231,65 @@ static void stop_worker(struct nv_rs_gpu_owner *owner)
     mutex_unlock(&owner->runtime_lock);
 }
 
+static void schedule_wait(struct nv_rs_gpu_owner *owner, const int *wq, bool pending, unsigned ms)
+{
+    assert(owner == active && wq == &owner->runtime_wq && !api && !runtime_owner_lock && !access && ms == 200);
+    assert(owner->runtime_ready && owner->runtime_parked);
+    switch (++waits) {
+    case 1: // timeout
+        assert(!pending);
+        check_reuse(owner);
+        break;
+    case 2:
+        assert(!pending);
+        stop_worker(owner);
+        break;
+    default:
+        assert(false);
+    }
+}
+
+static int mock_hold(struct nv_rs_pci *pci)
+{
+    int rc = test->activate;
+    if (!rc) {
+        rc = nv_rs_runtime_park_wait(pci);
+        if (rc > 0) {
+            assert(rc == 2);
+            record(pci, 'T');
+            rc = nv_rs_runtime_park_wait(pci);
+            assert(rc == 0);
+            rc = test->result;
+        }
+    }
+    record(pci, 'D');
+    record(pci, 'F');
+    return rc;
+}
+
+static void check_admission(struct pm_state *pm)
+{
+    // No worker task here, so the task fallback cannot hide a missing gate.
+    struct nv_rs_gpu_owner owner = {.gpu = pm};
+    active = &owner;
+    owner.open_removing = true;
+    assert(open_gpu_locked(&owner) == -ENODEV);
+    owner.open_removing = false;
+    owner.aer_recovering = true;
+    assert(open_gpu_locked(&owner) == -EBUSY);
+    owner.aer_recovering = false;
+    owner.runtime_starting = 1;
+    assert(open_gpu_locked(&owner) == -EBUSY);
+    owner.runtime_starting = 0;
+    owner.runtime_started = true;
+    pm->suspended = true;
+    assert(open_gpu_locked(&owner) == -EBUSY);
+    pm->resume_failed = true;
+    assert(open_gpu_locked(&owner) == 0);
+    *pm = (struct pm_state){0};
+    active = NULL;
+}
+
 static void join_worker(struct nv_rs_gpu_owner *owner, bool removal)
 {
     check_stop_counts(1);
@@ -181,46 +312,61 @@ static void join_worker(struct nv_rs_gpu_owner *owner, bool removal)
     assert(owner->runtime_error == test->expected_error);
 }
 
-static void run_scenario(struct pm_state *pm, struct nv_rs_pci *target, bool removal)
+static bool run_scenario(struct pm_state *pm, struct nv_rs_pci *target, bool removal)
 {
     struct task_struct worker = {0};
     struct nv_rs_gpu_owner owner = {
         .pci = target, .runtime_task = &worker, .gpu = pm,
-        .runtime_error = 1, .runtime_parked = true,
+        .runtime_error = 1,
     };
-    active = &owner;
-    current = &worker;
-    length = stop_wakes = stop_waits = 0;
+    active = nv_rs_runtime_owners[1] = &owner;
+    current = nv_rs_runtime_tasks[1] = &worker;
+    assert(!api);
+    length = waits = stop_wakes = stop_waits = 0;
+    struct nv_rs_gpu_owner *peer = nv_rs_runtime_owners[0];
+    assert(nv_rs_runtime_park_wait(peer->pci) == test->revoke);
+    assert(!peer->runtime_ready && !api);
     assert(open_gpu_locked(active) == -EBUSY);
-    check_reuse(&owner);
-    stop_worker(&owner);
-
-    // Model the worker reporting its result and retiring after the timeout.
-    assert(owner.runtime_parked);
-    worker.result = owner.runtime_error = test->result;
-    owner.runtime_stopped = UINT_MAX;
-    join_worker(&owner, removal);
+    worker.result = runtime_kthread_fn(active);
+    assert(worker.result == test->result);
+    assert(owner.runtime_error == (test->unparked ? -EIO : test->result));
+    assert(owner.runtime_ready == 1 && owner.runtime_stopped == UINT_MAX && !api);
+    bool parked = owner.runtime_parked;
+    if (parked)
+        join_worker(&owner, removal);
+    else
+        check_stop_counts(0);
     printf("%s  %s  worker=%d owner=%d join=%s\n", test->name, trace, worker.result,
-           owner.runtime_error, removal ? "removal" : "reclaim");
+           owner.runtime_error, !parked ? "starter omitted" : removal ? "removal" : "reclaim");
     assert(strcmp(trace, test->expected) == 0);
     current = NULL;
     active = NULL;
+    return parked;
 }
 
 int main(void)
 {
     static const struct scenario cases[] = {
-        {"bounded stop", "OJ", .result = 0},
-        {"worker error precedes join error", "OJ",
+        {"park, tick, bounded stop", "ARWTLDFXOJ", .result = 0},
+        {"activation fails", "DFEX", .activate = -16, .result = -16},
+        {"revoked before ready", "ADFEX", .revoke = -19, .result = -19},
+        {"worker error precedes join error", "ARWTLDFXOJ",
          .result = -16, .injected_join = -4, .expected_error = -16},
-        {"late join fails", "OJ", .injected_join = -4, .expected_error = -4},
+        {"late join fails", "ARWTLDFXOJ", .injected_join = -4, .expected_error = -4},
+        {"unparked success", "EX", .unparked = true},
     };
     struct pm_state pm = {0};
-    struct nv_rs_pci target = {1};
+    struct nv_rs_pci target = {1}, peer = {2};
+    struct task_struct other = {0};
+    struct nv_rs_gpu_owner sibling = {.pci = &peer, .runtime_task = &other};
+    nv_rs_runtime_owners[0] = &sibling;
+    nv_rs_runtime_tasks[0] = &other;
+    check_admission(&pm);
     for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
         test = &cases[i];
-        run_scenario(&pm, &target, false);
-        run_scenario(&pm, &target, true);
+        if (run_scenario(&pm, &target, false))
+            assert(run_scenario(&pm, &target, true));
+        assert(nv_rs_runtime_owners[0] == &sibling && nv_rs_runtime_tasks[0] == &other);
     }
     return 0;
 }
