@@ -263,6 +263,7 @@ struct nv_rs_kms_ops {
 	int (*set_drm_callbacks)(const struct nv_rs_kms_drm_callbacks *cb);
 
 	int (*open_device)(u32 gpu_id, struct nv_rs_kms_device **out_dev);
+	int (*open_render_device)(u32 gpu_id, struct nv_rs_kms_device **out_dev);
 	void (*close_device)(struct nv_rs_kms_device *dev);
 
 	int (*get_gpu_caps)(struct nv_rs_kms_device *dev,
@@ -342,7 +343,7 @@ struct nv_rs_kms_ops {
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      3U
+#define NV_RS_KMS_ABI_VERSION      4U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

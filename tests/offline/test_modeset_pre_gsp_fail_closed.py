@@ -49,6 +49,7 @@ typedef uint64_t u64;
 typedef int64_t ktime_t;
 
 #define __iomem
+#define NV_ERR_NO_MEMORY 0x00000051U
 #define PAGE_SIZE 4096U
 #define NV_RS_KMS_MAX_HEADS 4U
 #define NV_UDISP_CHANNEL_STRIDE 0x1000U
@@ -144,7 +145,8 @@ struct nvdisp_pio_ch_alloc_params { u32 channel_instance; };
 
 static u8 g_fake_dma[4096];
 static u32 g_fake_bar0[0x20000 / 4];
-static u32 g_reg_mem_rc = 0U;
+static u32 g_notify_reg_mem_rc = 0U;
+static u32 g_core_reg_mem_rc = 0U;
 static u32 g_alloc_ctx_rc = 0U;
 static u32 g_core_alloc_rc = 0U;
 static bool g_dma_alloc_fail_core = false;
@@ -185,8 +187,10 @@ static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *buf) {
 }
 static u32 nv_rs_modeset_gsp_register_mem(u32 g, u32 c, u32 d, u32 m, u32 cls,
                                           u64 addr, u64 sz, u32 kind, u32 flags) {
-    (void)g; (void)c; (void)d; (void)m; (void)cls; (void)addr; (void)sz; (void)kind; (void)flags;
-    return g_reg_mem_rc;
+    (void)g; (void)c; (void)d; (void)cls; (void)addr; (void)sz; (void)kind; (void)flags;
+    if (m == NV_KMS_H_SYNC_PB_MEM)
+        return g_notify_reg_mem_rc;
+    return g_core_reg_mem_rc;
 }
 static u32 nv_rs_modeset_gsp_alloc_ctxdma(u32 g, u32 c, u32 d, u32 s, u32 ctx,
                                           u32 m, u32 flags, u64 off, u64 lim) {
@@ -224,7 +228,8 @@ int main(void) {
     /* 1. Pre-GSP Pascal EVO (Quadro P4000, GP104, #2301): gsp_register_mem returns 0x56. */
     memset(&dev, 0, sizeof(dev));
     g_last_done_log[0] = '\0';
-    g_reg_mem_rc = 0x56U;
+    g_notify_reg_mem_rc = 0x56U;
+    g_core_reg_mem_rc = 0x56U;
     g_alloc_ctx_rc = 0U;
     g_core_alloc_rc = 0U;
     g_dma_alloc_fail_core = false;
@@ -249,7 +254,8 @@ int main(void) {
     /* 2. GSP-RM display GPU where Core channel RM alloc fails (0x65 NV_ERR_TIMEOUT). */
     memset(&dev, 0, sizeof(dev));
     g_last_done_log[0] = '\0';
-    g_reg_mem_rc = 0U;
+    g_notify_reg_mem_rc = 0U;
+    g_core_reg_mem_rc = 0U;
     g_alloc_ctx_rc = 0U;
     g_core_alloc_rc = 0x65U;
     g_dma_alloc_fail_core = false;
@@ -268,10 +274,11 @@ int main(void) {
     assert(!dev.rm_disp_ready);
     assert(strstr(g_last_done_log, "rc=0x65") != NULL);
 
-    /* 3. GSP-RM display GPU where core_pb DMA allocation fails (-ENOMEM -> 0x59). */
+    /* 3. GSP-RM display GPU where core_pb DMA allocation fails (-ENOMEM -> 0x51 NV_ERR_NO_MEMORY). */
     memset(&dev, 0, sizeof(dev));
     g_last_done_log[0] = '\0';
-    g_reg_mem_rc = 0U;
+    g_notify_reg_mem_rc = 0U;
+    g_core_reg_mem_rc = 0U;
     g_core_alloc_rc = 0U;
     g_dma_alloc_fail_core = true;
     dev.gpu_id = 0x100U;
@@ -286,12 +293,13 @@ int main(void) {
     assert(!dev.core_ch_ready);
     assert(!dev.hw_channels_ready);
     assert(!dev.rm_disp_ready);
-    assert(strstr(g_last_done_log, "rc=0x59") != NULL);
+    assert(strstr(g_last_done_log, "rc=0x51") != NULL);
 
     /* 4. Headless compute GPU (display_present=0, e.g. Tesla V100): keeps rm_disp_ready=true. */
     memset(&dev, 0, sizeof(dev));
     g_last_done_log[0] = '\0';
-    g_reg_mem_rc = 0x56U;
+    g_notify_reg_mem_rc = 0x56U;
+    g_core_reg_mem_rc = 0x56U;
     g_dma_alloc_fail_core = false;
     dev.gpu_id = 0xb300U;
     dev.caps.display_present = 0U;
@@ -307,7 +315,8 @@ int main(void) {
     /* 5. Healthy GSP-RM display GPU: full Core + 4 Windows succeed. */
     memset(&dev, 0, sizeof(dev));
     g_last_done_log[0] = '\0';
-    g_reg_mem_rc = 0U;
+    g_notify_reg_mem_rc = 0U;
+    g_core_reg_mem_rc = 0U;
     g_alloc_ctx_rc = 0U;
     g_core_alloc_rc = 0U;
     g_dma_alloc_fail_core = false;
@@ -329,6 +338,33 @@ int main(void) {
     assert(dev.win_ready[0] && dev.win_ready[1] && dev.win_ready[2] && dev.win_ready[3]);
     assert(g_boot_route_calls == 1U);
     assert(strstr(g_last_done_log, "rc=0x0") != NULL);
+
+    /* 6. Notifier-only registration failure with successful Core channel alloc:
+     * preserves core_ch_ready=true & rm_disp_ready=true for teardown while leaving
+     * hw_channels_ready=false so kms_open_device() rolls back with -EIO. */
+    memset(&dev, 0, sizeof(dev));
+    g_last_done_log[0] = '\0';
+    g_notify_reg_mem_rc = 0x56U;
+    g_core_reg_mem_rc = 0U;
+    g_alloc_ctx_rc = 0U;
+    g_core_alloc_rc = 0U;
+    g_dma_alloc_fail_core = false;
+    g_boot_route_calls = 0U;
+    dev.gpu_id = 0x100U;
+    dev.disp_bar0 = g_fake_bar0;
+    dev.caps.display_present = 1U;
+    dev.caps.is_gsp_rm = 1U;
+    dev.caps.max_heads = 4U;
+    dev.caps.disp_class = 0xc670U;
+    dev.caps.core_channel_class = 0xc67dU;
+    dev.caps.window_channel_class = 0xc67eU;
+    kms_init_rm_display_session(&dev);
+    assert(!dev.notify_ready);
+    assert(dev.core_ch_ready);
+    assert(!dev.hw_channels_ready);
+    assert(dev.rm_disp_ready);
+    assert(g_boot_route_calls == 0U);
+    assert(strstr(g_last_done_log, "rc=0x56") != NULL);
 
     return 0;
 }

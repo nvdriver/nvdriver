@@ -3440,7 +3440,11 @@ int main(void) {{
         adopt_fn = extract_function(source, "static void kms_dp_adopt_retained_cleanups_locked(")
         cancel_pwr_fn = extract_function(source, "static void kms_dp_cancel_pending_power_off_locked(")
         has_closing_fn = extract_function(source, "static bool kms_has_closing_device(")
+        req_hw_fn = extract_function(source, "static bool kms_requires_hw_channels(")
+        hw_err_fn = extract_function(source, "static int kms_hw_channels_error(")
+        open_mode_fn = extract_function(source, "static int kms_open_device_mode(")
         open_fn = extract_function(source, "static int kms_open_device(")
+        open_render_fn = extract_function(source, "static int kms_open_render_device(")
         close_fn = close_device(source)
         set_dpy_attr_fn = extract_function(source, "static long nv_rs_modeset_set_dpy_attribute(")
         # the removal table and the in-creation mark kms_open_device consults (nv_rs_ms_cb_remove sets them), up to
@@ -3798,7 +3802,11 @@ static u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu, u32 client, u32 cls, u32 he
     return 0;
 }}
 {close_fn}
+{req_hw_fn}
+{hw_err_fn}
+{open_mode_fn}
 {open_fn}
+{open_render_fn}
 {set_dpy_attr_fn}
 
 static void *closer_thread(void *arg) {{
@@ -3891,7 +3899,39 @@ static void test_pre_gsp_and_core_failure_open(void) {{
     assert(list_empty(&nv_rs_kms_devices) && list_empty(&nv_rs_kms_closing_devices));
     assert(!irq_calls && gpu_closes == 1U && client_frees == 1U && dma_frees == 2U);
 
-    /* 3. Headless compute GPU (display_present == 0, e.g. Tesla V100): opens cleanly. */
+    /* 3. Pre-GSP render-only open (nvidia_rs_drm modeset=0) succeeds, while a
+     * concurrent scanout open on that same GPU is still refused (-EOPNOTSUPP). */
+    mock_caps_display_present = 1U;
+    mock_caps_is_gsp_rm = 0U;
+    mock_caps_core_class = 0x987dU;
+    mock_caps_win_class = 0x927cU;
+    irq_calls = gpu_closes = client_frees = dma_frees = 0U;
+    assert(kms_open_render_device(0x4200U, &dev) == 0 && dev != NULL);
+    assert(!nv_rs_kms_creating && dev->refcount == 1U);
+    {{
+        struct nv_rs_kms_device *scanout = NULL;
+        assert(kms_open_device(0x4200U, &scanout) == -EOPNOTSUPP && !scanout);
+        assert(dev->refcount == 1U);
+    }}
+    kms_close_device(dev);
+    assert(gpu_closes == 1U && client_frees == 1U && dma_frees == 2U);
+
+    /* 4. GSP-RM render-only open stays eligible on pre-Core failure, while a
+     * concurrent scanout open on that same GPU is still refused (-EIO). */
+    mock_caps_is_gsp_rm = 1U;
+    mock_caps_core_class = 0xc67dU;
+    mock_caps_win_class = 0xc67eU;
+    irq_calls = gpu_closes = client_frees = dma_frees = 0U;
+    assert(kms_open_render_device(0x4200U, &dev) == 0 && dev != NULL);
+    {{
+        struct nv_rs_kms_device *scanout = NULL;
+        assert(kms_open_device(0x4200U, &scanout) == -EIO && !scanout);
+        assert(dev->refcount == 1U);
+    }}
+    kms_close_device(dev);
+    assert(gpu_closes == 1U && client_frees == 1U && dma_frees == 2U);
+
+    /* 5. Headless compute GPU (display_present == 0, e.g. Tesla V100): opens cleanly. */
     mock_caps_display_present = 0U;
     mock_caps_is_gsp_rm = 0U;
     mock_caps_core_class = 0xc37dU;

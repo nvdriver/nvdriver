@@ -5212,7 +5212,9 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	atomic64_set(&nv_dev->master_start_time, 0);
 
 	nv_dev->gpu_id = gpu_id;
-	ret = nv_kms.open_device(gpu_id, &nv_dev->kms_dev);
+	ret = (!modeset && nv_kms.open_render_device)
+		      ? nv_kms.open_render_device(gpu_id, &nv_dev->kms_dev)
+		      : nv_kms.open_device(gpu_id, &nv_dev->kms_dev);
 	if (ret)
 		goto err_free;
 	ret = nv_kms.get_gpu_caps(nv_dev->kms_dev, &nv_dev->caps);

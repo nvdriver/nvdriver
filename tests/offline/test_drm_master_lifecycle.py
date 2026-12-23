@@ -252,6 +252,7 @@ static int stub_get_gpu_caps(void *kms, struct nv_rs_kms_gpu_caps *caps) {
 
 struct nv_kms_ops {
     int (*open_device)(u32 gpu_id, void **out);
+    int (*open_render_device)(u32 gpu_id, void **out);
     void (*close_device)(void *kms);
     int (*get_gpu_caps)(void *kms, struct nv_rs_kms_gpu_caps *caps);
     void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
@@ -259,6 +260,7 @@ struct nv_kms_ops {
 };
 static struct nv_kms_ops nv_kms = {
     .open_device = stub_open_device,
+    .open_render_device = stub_open_device,
     .close_device = stub_close_device,
     .get_gpu_caps = stub_get_gpu_caps,
     .set_drm_master = record_set_master,

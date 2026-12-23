@@ -1895,6 +1895,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	u32 sub_params = 0;
 	u32 disp_params = 0;
 	u32 st, h, head_count;
+	u32 notify_err = 0U;
 	bool want_hw_channels;
 	struct nv0073_get_num_heads_params heads_p;
 	ktime_t t_start = ktime_get(), t_mark = t_start;
@@ -1988,7 +1989,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 
 		if (nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_NOTIFIER_SIZE,
 					    &dev->notify_pb) != 0) {
-			notify_rc = 0x59U; /* NV_ERR_NO_MEMORY */
+			notify_rc = NV_ERR_NO_MEMORY;
 		} else if ((notify_rc = nv_rs_modeset_gsp_register_mem(
 				    dev->gpu_id, h_client, NV_KMS_H_DEVICE,
 				    NV_KMS_H_SYNC_PB_MEM, 0x0040U,
@@ -2002,7 +2003,8 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 			dev->notify_ready = true;
 		}
 		if (!dev->notify_ready) {
-			st = notify_rc ? notify_rc : 0x56U;
+			notify_err = notify_rc ? notify_rc : 0x56U;
+			st = notify_err;
 			pr_warn("nvidia_rs_modeset: display notifier ctxdma setup failed (rc=0x%x)\n",
 				st);
 		}
@@ -2097,7 +2099,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 				if (!core_init_ok) {
 					pr_warn("nvidia_rs_modeset: core channel init did not complete\n");
 					if (st == 0U)
-						st = 0xffffU;
+						st = notify_err ? notify_err : 0xffffU;
 				}
 				for (h = 0; core_init_ok && h < head_count; h++) {
 					u32 h_pb_mem = NV_KMS_H_WIN_PB_MEM_BASE + h;
@@ -2229,7 +2231,7 @@ win_crc_notifier:
 				st);
 		}
 	} else if (want_hw_channels) {
-		st = 0x59U; /* NV_ERR_NO_MEMORY */
+		st = NV_ERR_NO_MEMORY;
 		pr_warn("nvidia_rs_modeset: core push buffer DMA alloc failed\n");
 	}
 
@@ -2650,7 +2652,20 @@ static bool kms_has_closing_device(u32 gpu_id)
 
 static void kms_put_device_locked(struct nv_rs_kms_device *dev);
 
-static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
+static bool kms_requires_hw_channels(const struct nv_rs_kms_device *dev)
+{
+	return dev->rm_open && dev->caps.display_present &&
+	       dev->caps.core_channel_class != 0U &&
+	       dev->caps.window_channel_class != 0U;
+}
+
+static int kms_hw_channels_error(const struct nv_rs_kms_device *dev)
+{
+	return (!dev->core_ch_ready && !dev->caps.is_gsp_rm) ? -EOPNOTSUPP : -EIO;
+}
+
+static int kms_open_device_mode(u32 gpu_id, bool require_scanout,
+				struct nv_rs_kms_device **out_dev)
 {
 	struct nv_rs_kms_device *dev, *existing;
 	struct nv_rs_kms_gpu_caps probe_caps;
@@ -2682,6 +2697,13 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 			if (existing->gpu_id == gpu_id && existing->refcount > 0 && !existing->removing &&
 			    !(gpu_bound && existing->is_placeholder)) {
+				if (require_scanout && kms_requires_hw_channels(existing) &&
+				    !existing->hw_channels_ready) {
+					int fail_rc = kms_hw_channels_error(existing);
+
+					mutex_unlock(&nv_rs_kms_lock);
+					return fail_rc;
+				}
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
 				existing->refcount++;
@@ -2711,6 +2733,14 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		list_for_each_entry(existing, &nv_rs_kms_devices, link) {
 			if (existing->gpu_id == gpu_id && existing->refcount > 0 && !existing->removing &&
 			    !(gpu_bound && existing->is_placeholder)) {
+				if (require_scanout && kms_requires_hw_channels(existing) &&
+				    !existing->hw_channels_ready) {
+					int fail_rc = kms_hw_channels_error(existing);
+
+					mutex_unlock(&nv_rs_kms_lock);
+					mutex_unlock(&nv_rs_kms_open_lock);
+					return fail_rc;
+				}
 				if (existing->h_client != 0U)
 					kms_dp_adopt_retained_cleanups_locked(existing);
 				existing->refcount++;
@@ -2790,8 +2820,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 			 * to unwind.  Publishing it instead would answer -EIO to every flip
 			 * for the rest of the device's life. */
 			kms_map_disp_bar0(dev);
-			if (dev->caps.display_present && dev->caps.bar0_phys != 0 &&
-			    !dev->disp_bar0) {
+			if (require_scanout && dev->caps.display_present &&
+			    dev->caps.bar0_phys != 0 && !dev->disp_bar0) {
 				pr_warn("nvidia_rs_modeset: display user area unmappable, refusing to open gpu_id=%u\n",
 					gpu_id);
 				/* The front-end mapping is separate and may have come
@@ -2851,17 +2881,17 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	}
 
 	/* 580.178.04 _nv003147kms -> _nv002625kms: a failed Core or Window
-	 * allocation tears down the whole session. Every exposed display-capable
-	 * hardware GPU with RM channel classes requires initialized Core and
-	 * primary Window channels; pre-GSP GPUs without a hardware channel path
-	 * fail closed here instead of publishing unusable connectors (#2301).
-	 * Keep headless, placeholder, and virtual devices on their existing paths.
-	 * Never publish or register callbacks for a partial session: another open
-	 * must be able to retry. */
+	 * allocation tears down the whole session. Scanout opens
+	 * (`require_scanout=true`: `/dev/nvidia-modeset` ALLOC_DEVICE and
+	 * `nvidia_rs_drm modeset=1`) require initialized Core and primary
+	 * Window channels on display-capable hardware GPUs so pre-GSP GPUs
+	 * fail closed instead of publishing unusable connectors (#2301).
+	 * Render-only opens (`nvidia_rs_drm modeset=0`) stay eligible when no
+	 * partial Core session was created. Keep headless, placeholder, and
+	 * virtual devices on their existing paths. Never publish or register
+	 * callbacks for a partial session: another open must be able to retry. */
 	if (dev->core_ch_ready ||
-	    (dev->rm_open && dev->caps.display_present &&
-	     dev->caps.core_channel_class != 0U &&
-	     dev->caps.window_channel_class != 0U)) {
+	    (require_scanout && kms_requires_hw_channels(dev))) {
 		if (dev->core_ch_ready) {
 			for (i = 0; i < (int)dev->num_heads; i++) {
 				if (!dev->win_ready[i]) {
@@ -2877,8 +2907,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				dev->caps.is_gsp_rm);
 		}
 		if (!dev->hw_channels_ready || i != (int)dev->num_heads) {
-			int fail_rc = (!dev->core_ch_ready && !dev->caps.is_gsp_rm)
-					  ? -EOPNOTSUPP : -EIO;
+			int fail_rc = kms_hw_channels_error(dev);
 
 			kms_creating_drop();
 			kms_put_device_locked(dev);
@@ -2919,6 +2948,16 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 
 	*out_dev = dev;
 	return 0;
+}
+
+static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
+{
+	return kms_open_device_mode(gpu_id, true, out_dev);
+}
+
+static int kms_open_render_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
+{
+	return kms_open_device_mode(gpu_id, false, out_dev);
 }
 
 static void kms_init_mem_entry_sync(struct nv_rs_kms_mem_entry *entry)
@@ -9031,6 +9070,7 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->enumerate_gpus          = kms_enumerate_gpus;
 	out_ops->set_drm_callbacks       = kms_set_drm_callbacks;
 	out_ops->open_device             = kms_open_device;
+	out_ops->open_render_device      = kms_open_render_device;
 	out_ops->close_device            = kms_close_device;
 	out_ops->get_gpu_caps            = kms_get_gpu_caps;
 	out_ops->query_connectors        = kms_query_connectors;
