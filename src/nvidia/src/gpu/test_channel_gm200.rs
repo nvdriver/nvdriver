@@ -250,6 +250,9 @@ pub const REPORT_INST: usize = REPORT_SHADOW + 2 * SHADOW_OFFSETS.len();
 /// (0xb197,0x6c0) (0xb1c0,0) (0xb197,0). Index written without trigger bit31;
 /// data reg read back. Lives past the 140-word REPORT_INST dump.
 pub const REPORT_STORE: usize = REPORT_INST + 140;
+/// Probe60: mid-run (post-load, pre-doorbell) full instance dump
+/// inst+0x40..0x230 step4 (120 words) for fair-timing diff vs libcuda.
+pub const REPORT_MID: usize = REPORT_STORE + 8;
 pub const INST_DUMP_WORDS: usize = 0x230 / 4;
 /// The TSG holding the test channel. 580 schedules every channel inside a TSG
 /// (runlist TSG header, then the channel entries; preempt by TSG).
@@ -1143,6 +1146,11 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         for i in 0..10u32 {
             let v = Vram::read32(e, inst + 0x50 + 4 * u64::from(i));
             e.report(REPORT_PROBE + 10 + i as usize, v);
+        }
+        // Probe60: full mid-run inst dump +0x40..0x230 (120 words).
+        for i in 0..120u32 {
+            let v = Vram::read32(e, inst + 0x40 + 4 * u64::from(i));
+            e.report(REPORT_MID + i as usize, v);
         }
         // Probe58: variant22 writes PB+GPFIFO entry only now (post-load),
         // like libcuda (PB0 written after bind-submit load). If GPCCS
