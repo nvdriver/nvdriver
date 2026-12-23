@@ -2703,6 +2703,10 @@ pub struct GpuFacts {
     /// BAR0 0x1373a0 and 0x21c04 as the attach-time fuse query of the display engines read
     /// them; `None` while the driver has not read them from the GPU.
     pub display_fuse: Option<DisplayFuse>,
+    /// Whether the full attach-register sweep (`gpu_attach_registers`) has completed
+    /// (CE mapping, GR floorsweeping, VGX, ECC, NVLink, die temp), kept separate from
+    /// early runtime-cached `display_fuse` reads so activation never skips attach collection.
+    pub attach_registers_loaded: bool,
     /// Whether the missing-engine sweep of PreInit has been applied to the class database.
     pub swept: bool,
     /// The copy-engine topology (`providers::kernel_ce`).
@@ -3113,6 +3117,7 @@ impl GpuFacts {
             is_vgx: false,
             pci_class: 0,
             display_fuse: None,
+            attach_registers_loaded: false,
             swept: false,
             ce: CeState::NotLoaded,
             gp104_topology: None,

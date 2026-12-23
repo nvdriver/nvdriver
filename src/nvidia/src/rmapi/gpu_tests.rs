@@ -27075,6 +27075,7 @@ mod pr10_tests {
             let f = node.gpus.facts_mut(id0).unwrap();
             f.pci_device_id = 0x1dba_10de;
             f.display_fuse = Some(DisplayFuse { jtag: 0, fuse: 0 });
+            f.attach_registers_loaded = true;
             f.video = Some(crate::rmapi::memory::VideoRegion {
                 base: 0,
                 last: 0x0fff_ffff,
@@ -27093,6 +27094,7 @@ mod pr10_tests {
         {
             let f = node.gpus.facts_mut(id1).unwrap();
             f.display_fuse = Some(DisplayFuse { jtag: 0xa, fuse: 1 });
+            f.attach_registers_loaded = true;
             assert!(!f.uses_gsp_rm());
             assert!(!f.allows_display_rm_objects());
         }
@@ -27312,12 +27314,14 @@ mod pr10_tests {
             status::NOT_SUPPORTED.0
         );
 
-        // `gpu_needs_attach_registers` retries when `display_fuse` is None (minor 2) or cached
-        // a PRI fault word (minor 4), while valid unfused (minor 0) and fused-off (minor 1) stay
-        // cached without rereading.
+        // `gpu_needs_attach_registers` retries when `display_fuse` is None (minor 2), when only
+        // `display_fuse` was cached without running the full attach sweep (minor 3), or when
+        // `display_fuse` cached a PRI fault word (minor 4), while valid completed sweeps
+        // (minors 0 and 1) stay cached without rereading.
         assert!(!node.gpu_needs_attach_registers(0));
         assert!(!node.gpu_needs_attach_registers(1));
         assert!(node.gpu_needs_attach_registers(2));
+        assert!(node.gpu_needs_attach_registers(3));
         assert!(node.gpu_needs_attach_registers(4));
 
         // Pre-GSP class 0x79 (and 0x05->0x79) OS event under a BinaryApi display parent with an

@@ -3545,30 +3545,30 @@ static bool kms_free_memory_entry_try(struct nv_rs_kms_device *dev,
 			entry->unconfirmed_ctxdma_handle = 0;
 		}
 	}
+	if (entry->dma_unconfirmed) {
+		unsigned long flags;
+		bool pending;
+
+		/* the consumer's final release: until the client's free is confirmed, the RM side's owner
+		 * (the retained-memory list) keeps the entry and frees it then */
+		spin_lock_irqsave(&nv_rs_kms_disowned_lock, flags);
+		entry->consumer_held = false;
+		pending = entry->rm_pending;
+		spin_unlock_irqrestore(&nv_rs_kms_disowned_lock, flags);
+		if (pending)
+			return true;
+		kms_release_sysmem_dma(entry);
+		kms_release_sysmem_pages(entry);
+		kms_destroy_mem_entry_sync(entry);
+		kfree(entry);
+		return true;
+	}
 	if (entry->sysmem_dma_sgt) {
 		/* A GSP-mirrored pre-C9 scanout sysmem handle holds a live GPU DMA
 		 * mapping. Confirm the RM/GSP free before unmapping DMA or releasing
 		 * page references; on refusal, return unresolved so the caller queues
 		 * it on pending_free_mem_list for retry while keeping pages pinned
 		 * until RM confirms or client teardown completes. */
-		if (entry->dma_unconfirmed) {
-			unsigned long flags;
-			bool pending;
-
-			/* the consumer's final release: until the client's free is confirmed, the RM side's owner
-			 * (the retained-memory list) keeps the entry and frees it then */
-			spin_lock_irqsave(&nv_rs_kms_disowned_lock, flags);
-			entry->consumer_held = false;
-			pending = entry->rm_pending;
-			spin_unlock_irqrestore(&nv_rs_kms_disowned_lock, flags);
-			if (pending)
-				return true;
-			kms_release_sysmem_dma(entry);
-			kms_release_sysmem_pages(entry);
-			kms_destroy_mem_entry_sync(entry);
-			kfree(entry);
-			return true;
-		}
 		if (!kms_release_entry_rm_handles(dev, entry, false))
 			return false;
 		kms_release_sysmem_dma(entry);
@@ -4216,14 +4216,21 @@ static int kms_query_connectors_impl(struct nv_rs_kms_device *dev,
 		 * Report no connector, and no virtual one in place of a real display.
 		 * stock divergence SD-62: stock does not register the DRM device at all. */
 		if (supported_mask != 0 && !dev->hw_channels_ready) {
+			bool had_phys;
+
 			mutex_lock(&dev->conn_probe_lock);
+			had_phys = dev->has_physical_connectors;
 			dev->has_physical_connectors = true;
 			dev->connector_probe_ok = true;
 			mutex_unlock(&dev->conn_probe_lock);
 			pr_warn("nvidia_rs_modeset: no display channels, so displays 0x%x are not offered\n",
 				supported_mask);
 			*out_count = 0;
-			return 0;
+			/* On initial enumeration (had_phys == false), report 0 connectors so
+			 * DRM registers headless (SD-62). Once physical connectors exist (e.g.
+			 * during post-suspend EVO channel rebuild), return -EAGAIN so detect
+			 * preserves last-known status instead of caching a transient disconnect. */
+			return had_phys ? -EAGAIN : 0;
 		}
 		if (supported_mask != 0) {
 			u32 retries;
@@ -5712,11 +5719,17 @@ static void kms_disown_memory(struct nv_rs_kms_device *dev,
 	entry = container_of(mem, struct nv_rs_kms_mem_entry, mem);
 	mutex_lock(&nv_rs_kms_lock);
 	if (!entry->disowned) {
+		bool defer_for_detach = kms_is_evo(dev) &&
+					kms_dev_has_pending_detach(dev) &&
+					(entry->mem.rm_ctxdma_handle ||
+					 entry->unconfirmed_ctxdma_handle);
+
 		list_del_init(&entry->link);
 		entry->disowned = true;
-		if (!kms_release_entry_rm_handles(dev, entry, false)) {
-			/* left to the device's RM client free at its final close */
-			if (entry->sysmem_dma_sgt) {
+		if (defer_for_detach || !kms_release_entry_rm_handles(dev, entry, false)) {
+			/* left to the device's RM client free at its final close (or
+			 * retained until a stalled EVO detach is confirmed) */
+			if (entry->sysmem_dma_sgt || defer_for_detach) {
 				unsigned long flags;
 
 				spin_lock_irqsave(&nv_rs_kms_disowned_lock, flags);

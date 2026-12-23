@@ -5721,6 +5721,11 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 						      NV_RS_KMS_MAX_CONNECTORS, &conn_count);
 			if (ret == 0)
 				break;
+			if (ret == -EAGAIN) {
+				conn_count = 0;
+				ret = 0;
+				break;
+			}
 			usleep_range(5000, 10000);
 		}
 		if (ret) {
