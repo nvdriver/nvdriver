@@ -547,7 +547,7 @@ pub fn build_push_words<F: FnMut(u32)>(
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
         }
-        1 | 9 | 10 | 11 | 15 | 17 | 18 | 19 | 22 => {
+        1 | 9 | 10 | 11 | 15 | 17 | 18 | 19 | 22 | 23 => {
             for veid in (0..64u32).rev() {
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
@@ -921,9 +921,18 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         (patch, PATCH_BYTES),
     ];
     let mut vas = [0u64; 6];
-    for (va, &(phys, bytes)) in vas.iter_mut().zip(maps.iter()) {
-        match space.map(phys, bytes, Backing::Video) {
-            Ok(v) => *va = v,
+    // Probe59: variant23 backs the work buffer with sysmem (mapped
+    // System like libcuda's GPFIFO/pushbuffer pages). Indexed loop (not
+    // zipped iterators) to keep run_class's stack frame bounded.
+    for i in 0..6usize {
+        let (phys, bytes) = maps[i];
+        let backing = if pb_variant == 23 && i == 4 {
+            Backing::System
+        } else {
+            Backing::Video
+        };
+        match space.map(phys, bytes, backing) {
+            Ok(v) => vas[i] = v,
             Err(status) => {
                 out.status = status;
                 return out;

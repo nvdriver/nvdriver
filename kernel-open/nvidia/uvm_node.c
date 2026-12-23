@@ -323,6 +323,27 @@ void nv_rs_uvm_free_fault_ring(void *dev_ptr, void *cpu_ptr, u64 dma_addr)
     }
 }
 
+/* Probe59: DMA-coherent block for the sysmem-backed test work buffer. */
+int nv_rs_test_sysmem_block(u32 gpu_id, u64 bytes, u64 *dma_out, void **cpu_out)
+{
+    struct device *dev;
+    dma_addr_t dma = 0;
+    void *cpu;
+    if (!dma_out || !cpu_out || bytes == 0 || (bytes & (PAGE_SIZE - 1)))
+        return -EINVAL;
+    dev = nv_rs_uvm_dev_get(gpu_id);
+    if (!dev)
+        return -ENODEV;
+    cpu = dma_alloc_coherent(dev, bytes, &dma, GFP_KERNEL);
+    put_device(dev);
+    if (!cpu)
+        return -ENOMEM;
+    memset(cpu, 0, bytes);
+    *dma_out = (u64)dma;
+    *cpu_out = cpu;
+    return 0;
+}
+
 u64 nv_rs_uvm_cpu_to_phys(void *cpu_ptr)
 {
     if (!cpu_ptr)

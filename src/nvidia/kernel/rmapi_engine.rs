@@ -51,6 +51,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_test_pb_variant() -> u32;
+    fn nv_rs_test_sysmem_block(gpu_id: u32, bytes: u64, dma_out: *mut u64, cpu_out: *mut *mut c_void) -> i32;
     fn nv_rs_test_skip() -> u32;
     fn nv_rs_test_compute_first() -> u32;
     fn nv_rs_os_busy_us(microseconds: u32);
@@ -6325,17 +6326,66 @@ impl LiveEngine {
     }
 }
 
+/// Probe59: sysmem-backed test work buffer `(dma, cpu, bytes)`; Vram
+/// accesses inside the range route to the CPU mapping (variant23 only).
+static mut SYSWORK: Option<(u64, usize, u64)> = None;
+static SYSWORK_TAKEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn syswork_cpu(phys: u64) -> Option<usize> {
+    match unsafe { *ptr::addr_of!(SYSWORK) } {
+        Some((dma, cpu, bytes)) if phys >= dma && phys - dma < bytes => {
+            Some(cpu + (phys - dma) as usize)
+        }
+        _ => None,
+    }
+}
+
 impl nv_rs_core::gpu::golden_run_gm200::Vram for LiveEngine {
+    #[inline(never)]
     fn alloc(&mut self, bytes: u64, align: u64) -> Option<u64> {
+        // Probe59: the test channel's work buffer (first WORK_BYTES alloc)
+        // becomes a DMA-coherent sysmem block under variant23, mimicking
+        // libcuda's sysmem GPFIFO/pushbuffer backing.
+        if bytes == 0x4000 && unsafe { nv_rs_test_pb_variant() } == 23
+            && !SYSWORK_TAKEN.swap(true, Ordering::Relaxed)
+        {
+            let mut dma = 0u64;
+            let mut cpu: *mut c_void = ptr::null_mut();
+            if unsafe { nv_rs_test_sysmem_block(self.gpu_id, bytes, &mut dma, &mut cpu) } == 0
+                && dma != 0
+                && !cpu.is_null()
+            {
+                unsafe { *ptr::addr_of_mut!(SYSWORK) = Some((dma, cpu as usize, bytes)) };
+                return Some(dma);
+            }
+        }
         self.alloc_vram(bytes, align)
     }
+    #[inline(never)]
     fn zero(&mut self, phys: u64, bytes: u64) {
+        if let Some(cpu) = syswork_cpu(phys) {
+            let mut off = 0u64;
+            while off < bytes {
+                unsafe { core::ptr::write_volatile((cpu as *mut u32).add((off / 4) as usize), 0) };
+                off += 4;
+            }
+            return;
+        }
         self.pramin_zero(phys, bytes);
     }
+    #[inline(never)]
     fn write32(&mut self, phys: u64, value: u32) {
+        if let Some(cpu) = syswork_cpu(phys) {
+            unsafe { core::ptr::write_volatile(cpu as *mut u32, value) };
+            return;
+        }
         self.pramin_write32(phys, value);
     }
+    #[inline(never)]
     fn read32(&mut self, phys: u64) -> u32 {
+        if let Some(cpu) = syswork_cpu(phys) {
+            return unsafe { core::ptr::read_volatile(cpu as *const u32) };
+        }
         self.pramin_read32(phys)
     }
     fn copy(&mut self, dst: u64, src: u64, bytes: u64) {

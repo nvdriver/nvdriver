@@ -1219,3 +1219,8 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - Libcuda live CWD_FS = 0xd04 (correct floorsweep value, not shadow
   0xaf). Test sweep reads 0 post-teardown (timing). Probe58: defer PB
   write until after GPCCS load in test channel (stamp-ordering test).
+
+### Probe58 (e0807653, module 2026-12-23-1703) — deferred PB write innocent
+- Variant22 (PB written after submit+load): compute PASSES. GPCCS
+  stamp-ordering theory dead. Remaining: sysmem backing (probe59
+  variant23), inter-channel preempt.
