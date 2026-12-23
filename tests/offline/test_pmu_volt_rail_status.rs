@@ -4,7 +4,7 @@ use core::{
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
-    pmu_events,
+    gv100_pmu_tables, pmu_events,
     pmu_fbq::{
         self, COMMAND_ELEMENT, ELEMENTS, FixedSurface, HPQ_HEAD, Io, LPQ_HEAD, LPQ_OFFSET,
         MESSAGE_ELEMENT, MSGQ_HEAD, MSGQ_OFFSET, MSGQ_TAIL, Queue, REQUEST_OFFSET, Transport,
@@ -36,6 +36,7 @@ struct State {
     budget: RefCell<Option<u64>>,
     volt_pacing: RefCell<pmu_volt::VoltAskPacing>,
     status_shape: RefCell<Option<(u32, u16)>>,
+    power_req_buf: RefCell<Vec<u8>>,
 }
 
 struct Reg {
@@ -216,6 +217,14 @@ fn custom_msg(
 
 impl<'a, 'b> PmuIo<'a, 'b> {
     fn started(state: &'a State, rpc: &'b RefCell<[u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]>) -> Self {
+        Self::started_with_command_bytes(state, rpc, 0x0400)
+    }
+
+    fn started_with_command_bytes(
+        state: &'a State,
+        rpc: &'b RefCell<[u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]>,
+        command_bytes: u16,
+    ) -> Self {
         let mut io = Self {
             state,
             rpc,
@@ -243,7 +252,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             fw_on_func: None,
             number: 1,
         };
-        let init = init_message(0x0400);
+        let init = init_message(command_bytes);
         io.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize].copy_from_slice(&init);
         let mut t = state.transport.borrow_mut();
         assert_eq!(t.receive_init(&mut io), Ok(NvStatus::OK));
@@ -446,6 +455,56 @@ impl Io for PmuIo<'_, '_> {
         _: &[u8; MESSAGE_ELEMENT as usize],
     ) -> Result<NvStatus, NvStatus> {
         Ok(NvStatus::OK)
+    }
+}
+
+#[test]
+fn perf_set_diagnostic_requires_a_full_clean_acknowledgment() {
+    for (mode, command, reply, expected_status, expected_class) in [
+        (Mode::AutoReply, 0, None, 0, Some(0x1c)),
+        (Mode::AutoReply, 1, None, 0, Some(0x1b)),
+        (Mode::AutoReply, 2, None, 0, Some(0x19)),
+        (Mode::AutoReply, 3, None, 0, Some(0x1a)),
+        (Mode::Silent, 2, Some((2, 0)), 0, None),
+        (Mode::Silent, 2, Some((0, 1)), 0, None),
+        (Mode::Fw(2), 2, None, NvStatus::INVALID_ARGUMENT.0, None),
+        (Mode::Silent, 2, None, pmu_fbq::TIMEOUT.0, None),
+        (
+            Mode::Reject,
+            2,
+            None,
+            0x8000_0000 | pmu_fbq::INVALID_STATE.0,
+            None,
+        ),
+        (Mode::AutoReply, gv100_pmu_tables::COPY_OUT_CMD, None, 0, None),
+    ] {
+        reset_logs();
+        let state = State::default();
+        state
+            .power_req_buf
+            .borrow_mut()
+            .resize(gv100_pmu_tables::REQUEST_MAX, 0);
+        let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let mut io = PmuIo::started_with_command_bytes(&state, &rpc, 0x0600);
+        io.mode = mode;
+        if let Some((flags, bad_checksum)) = reply {
+            // The new transport will publish sequence 1 before it services this response.
+            let mut frame = custom_msg(0x0f, 24, 20, 0x0f, 4, 1, flags, 1);
+            frame[0x0e] ^= bad_checksum;
+            io.enqueue_raw(&frame);
+        }
+        assert_eq!(
+            pmu_send_built(&mut io, command),
+            (expected_status, 0),
+            "{mode:?}"
+        );
+        POWER_LOGS.with(|logs| {
+            let expected: Vec<_> = expected_class
+                .into_iter()
+                .map(|class| (10, class, 0, 0))
+                .collect();
+            assert_eq!(*logs.borrow(), expected, "{mode:?}");
+        });
     }
 }
 

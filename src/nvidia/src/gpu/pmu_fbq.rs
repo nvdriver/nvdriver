@@ -228,6 +228,13 @@ pub struct ExecuteOutcome {
     pub irregular: bool,
 }
 
+impl ExecuteOutcome {
+    /// Whether the call received a full caller-buffer reply with clean MSGQ framing.
+    pub const fn has_clean_caller_reply(self) -> bool {
+        self.reply_copy.is_caller_full() && !self.irregular
+    }
+}
+
 /// Fail-closed replacement classification of a `RM_PMU_RPC_ID_FAN_LOAD` result
 /// (stock divergence SD-28: stricter than stock `_nv052461rm`, which maps
 /// untouched caller `+5` without requiring full copy or clean MSGQ framing).
@@ -260,7 +267,7 @@ pub const fn classify_pmu_fan_load_reply(
     // stock divergence SD-28: require full caller copy, healthy transport, and
     // zero newly irregular or queue-rejected MSGQ frames during the call before
     // trusting an ACK or explicit firmware rejection.
-    let trusted = !transport_failed && outcome.reply_copy.is_caller_full() && !outcome.irregular;
+    let trusted = !transport_failed && outcome.has_clean_caller_reply();
     match outcome.status {
         Ok(st) if trusted && st.0 == NvStatus::OK.0 => PmuFanLoadReply::AckOk,
         Ok(st) if trusted && st.0 != TIMEOUT.0 => PmuFanLoadReply::Rejected(st.0),

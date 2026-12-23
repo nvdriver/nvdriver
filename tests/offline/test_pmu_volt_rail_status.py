@@ -32,7 +32,7 @@ FUNCTIONS = [
 def extract_production(bringup_path: Path) -> str:
     source = bringup_path.read_text(encoding="utf-8")
     chunks = []
-    for name in FUNCTIONS:
+    for name in dict.fromkeys((*FUNCTIONS, "pmu_send_built")):
         marker = f"fn {name}("
         start = source.index(marker)
         end = source.index("\n}", start) + 2
