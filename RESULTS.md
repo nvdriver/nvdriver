@@ -1021,3 +1021,13 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - Remaining diffs: schedule path (driver legacy runlist entries count=1
   vs stock/test TSG count=2), VA layout, instance builder. Probe36:
   post-submit/pre-doorbell fecs_bind in test channel on variant0.
+
+### Probe36 (19acd393, module 2026-12-23-1412) — fecs_bind post-submit negative
+- Explicit FECS bind of the test instance after submit (pre-doorbell):
+  variant0 still hangs, trap identical (0x10248/0x33fff). Libcuda sweep trap
+  changed to 0x10248/0x33ffe (write #66) — libcuda wedges at the same CWD
+  VALUE-change write as the test channel (audit-A equivalence supported);
+  earlier 0x80070000 signature was stale latch/sweep timing.
+- Probe37: GR interrupt enables (stock: 0x40013c=0x3901f3, 0x400140=0x100,
+  0x400148=0x110) written pre-submit in the test channel — our bring-up
+  never writes 0x4001xx; trap recovery may be interrupt-driven firmware.

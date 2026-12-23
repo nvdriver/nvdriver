@@ -1030,14 +1030,21 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         Io::write32(e, reg, prev | 0x10);
         let _ = Io::read32(e, reg);
     }
-    // Probe24 (2026-12-23): force FE power mode ON and leave it (0x404170 =
-    // gr_fe_pwr_mode: MODE=2 force_on | REQ_SEND bit4). Stock ends the creation
-    // handshake in AUTO (0). If the CWD consumer is clock-gated in AUTO while
-    // the FE is otherwise idle-ish, VALUE-changing ref-counter updates never
-    // drain (variant0 trap at write65). Readback reported at REPORT_COUNT.
-    Io::write32(e, 0x40_4170, 0x12);
-    let pwr = Io::read32(e, 0x40_4170);
-    e.report(REPORT_COUNT, pwr);
+    // Probe37 (2026-12-23): GR interrupt enables (stock first-open block,
+    // b3 trace t=217516: 0x40013c=0x3901f3, 0x400140=0x100, 0x400148=0x110).
+    // Our bring-up never writes 0x4001xx. If FE trap recovery is interrupt-
+    // driven (FECS firmware clears the CWD VALUE-change trap on GR intr),
+    // mask=0 wedges the FE forever at the trap. Readbacks reported at
+    // REPORT_COUNT / REPORT_PROBE+3 / +4.
+    Io::write32(e, 0x40_013c, 0x3901_f3);
+    Io::write32(e, 0x40_0140, 0x100);
+    Io::write32(e, 0x40_0148, 0x110);
+    let en0 = Io::read32(e, 0x40_013c);
+    let en1 = Io::read32(e, 0x40_0140);
+    let en2 = Io::read32(e, 0x40_0148);
+    e.report(REPORT_COUNT, en0);
+    e.report(REPORT_PROBE + 3, en1);
+    e.report(REPORT_PROBE + 4, en2);
     let mut submitted = true;
     for op in lfifo::encode_runlist_submit_mmio((runlist >> 12) as u32, 0, 2, RUNLIST) {
         submitted &= exec(e, op);
@@ -1052,13 +1059,6 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         // method store is per-ctx and loaded copies start empty.
         if pb_variant != 8 {
             replay_alias_list(e, alias_list);
-            // Probe36: explicit FECS bind of this instance AFTER ctx load
-            // (post-submit, pre-doorbell — probe28 bound pre-submit and only
-            // perturbed the trap signature). If the FECS ctxsw loop must be
-            // bound to drain CWD ref-counter VALUE changes / recover traps,
-            // variant0 now passes. Status at REPORT_PROBE+2.
-            let bind_st = super::gr_golden::fecs_bind(e, inst);
-            e.report(REPORT_PROBE + 2, bind_st.0);
         }
         let gp_put = u64::from(chid) * USERD_BYTES + u64::from(lfifo::USERD_GP_PUT_OFFSET);
         let _ = e.bar1_write32(gp_put, 1);
