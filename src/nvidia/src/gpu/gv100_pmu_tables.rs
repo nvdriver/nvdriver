@@ -18,6 +18,7 @@
 //! Every VBIOS read is bounds-checked: a table this code does not understand yields
 //! `None`, never a panic.
 
+use super::rom_bit::{BitDirHeader, BitTokenId};
 use super::rom_dcb::{self, DcbGpioEntry, DcbI2cEntry};
 use crate::le;
 
@@ -173,9 +174,7 @@ pub(super) fn pmu_rom_offset(len: usize, pointer: u32, base: u32, expansion: u32
 #[derive(Clone, Copy)]
 pub struct Vbios<'a> {
     rom: &'a [u8],
-    p: usize,
-    /// The 'P' token's declared data size: slots at or past it are absent.
-    p_len: usize,
+    directory: BitDirHeader,
     /// Pointers above `base` (the legacy image length) live in the extended image: add
     /// `expansion` (`gr_level::vbios_expansion`; strict `>` as in `gr_level::vbios_overrides`).
     base: u32,
@@ -185,31 +184,26 @@ pub struct Vbios<'a> {
 impl<'a> Vbios<'a> {
     /// `bit`: offset of the BIT header (`rom_bit::locate`).
     pub fn new(rom: &'a [u8], bit: u32, base: u32, expansion: u32) -> Option<Self> {
-        let bit = bit as usize;
-        let header_size = usize::from(*rom.get(bit + 8)?);
-        let token_size = usize::from(*rom.get(bit + 9)?);
-        let tokens = usize::from(*rom.get(bit + 10)?);
-        if !(6..8).contains(&token_size) {
-            return None;
-        }
-        let mut i = 0;
-        while i < tokens {
-            let t = bit + header_size + token_size * i;
-            if *rom.get(t)? == 0x50 && *rom.get(t + 1)? == 2 {
-                // BIT token: id, version, data size (u16), data pointer (u16).
-                let size = usize::from(u16::from_le_bytes([*rom.get(t + 2)?, *rom.get(t + 3)?]));
-                let data = usize::from(u16::from_le_bytes([*rom.get(t + 4)?, *rom.get(t + 5)?]));
-                return Some(Self {
-                    rom,
-                    p: data,
-                    p_len: size,
-                    base,
-                    expansion,
-                });
-            }
-            i += 1;
-        }
-        None
+        let directory =
+            BitDirHeader::read_dimensions(&mut |at| rom.get(at).copied(), bit as usize)?;
+        let vbios = Self {
+            rom,
+            directory,
+            base,
+            expansion,
+        };
+        vbios.perf_token(0)?;
+        Some(vbios)
+    }
+
+    fn perf_token(&self, min_size: usize) -> Option<usize> {
+        let (ptr, _) = self.directory.find_token(
+            &mut |at| self.rom.get(at).copied(),
+            self.rom.len(),
+            (BitTokenId::Perf, 2),
+            min_size,
+        )?;
+        Some(ptr)
     }
 
     fn b(&self, at: usize) -> Option<u8> {
@@ -232,10 +226,12 @@ impl<'a> Vbios<'a> {
     /// BIT 'P' table pointer at `slot` (byte offset into the 'P' data). A slot outside
     /// the token's declared data size is absent, not read from whatever follows it.
     fn table(&self, slot: usize) -> Option<usize> {
-        if slot.checked_add(4)? > self.p_len {
-            return None;
-        }
-        self.remap(self.u32(self.p + slot)?)
+        self.table_with_min_size(slot, 0)
+    }
+
+    fn table_with_min_size(&self, slot: usize, min_size: usize) -> Option<usize> {
+        let p = self.perf_token(min_size.max(slot.checked_add(4)?))?;
+        self.remap(self.u32(p + slot)?)
     }
     fn pmgr_dcb(&self) -> Option<&'a [u8]> {
         let dcb = usize::from(self.u16(0x36)?);
@@ -2254,10 +2250,9 @@ fn volt_table<'a>(
     vb: &Vbios<'a>,
     slot: usize,
 ) -> Option<(u8, u8, core::slice::ChunksExact<'a, u8>)> {
-    if vb.p_len < VOLT_BIT_P_MIN_BYTES || vb.p.checked_add(vb.p_len)? > vb.rom.len() {
-        return None;
-    }
-    let at = vb.table(slot).filter(|&at| at != 0)?;
+    let at = vb
+        .table_with_min_size(slot, VOLT_BIT_P_MIN_BYTES)
+        .filter(|&at| at != 0)?;
     let &[ver, hs, es, n] = vb.rom.get(at..)?.first_chunk::<4>()?;
     let ver_hi = ver >> 4;
     let (min_hs, min_es) = match (slot, ver_hi) {

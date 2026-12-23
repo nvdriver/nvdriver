@@ -624,3 +624,16 @@ a new entry starts at SD-26.
   a chip reports more than 16 PBDMAs and units above 15 are not cleared.
 - **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`).
 - **Status:** open.
+
+## VBIOS BIT token admission
+
+### SD-87 — BIT directory entries with `data_ptr == 0` are skipped
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv037435rm` (`0x262690..0x2626a8`) passes a token's raw `data_ptr` straight to `_nv060179rm` -> `_nv000068rm` (`0x24d519..0x24d54e`), which checks `data_ptr + packed_size <= image_size` without testing `data_ptr == 0`.
+- **nvdriver**: Shared `BitDirHeader::find_token` skips a matching entry with `data_ptr == 0` when selecting a payload for a VBIOS slice or a checked PROM consumer. **Why**: Offset `0` of every PCI option ROM is the `0x55 0xaa` ROM header, never a valid BIT token payload; rejecting `0` prevents a zeroed/unpopulated directory pointer from aliasing the ROM header. **Stock's likely reason**: The VBIOS builder is expected to supply a populated pointer. **Suspect it when**: A synthetic or corrupted ROM places a BIT token payload at image offset `0` and both slice and PROM parsers skip it.
+- **Code**: `src/nvidia/src/gpu/rom_bit.rs` (`BitDirHeader::find_token`, comment `Stock divergence SD-87`). **Status**: Open.
+
+### SD-86 — BIT admission requires the full declared token payload
+
+- **Stock**: `_nv037435rm` chooses an unpack format by token size. `_nv000068rm` checks the packed size of that format against the image end.
+- **nvdriver**: `BitDirHeader::find_token` requires the whole declared span to fit. This treats an incomplete declaration as malformed even when the requested slot fits. **Stock's likely reason**: The format reader only needs the bytes it decodes. **Suspect it when**: A usable prefix of a truncated BIT token is skipped. **Code**: `src/nvidia/src/gpu/rom_bit.rs` (`BitDirHeader::find_token`). **Status**: Open.

@@ -444,17 +444,33 @@ pub fn read_bit_token(
     let entry = data
         .get(pos..pos.saturating_add(need))
         .ok_or(NvStatus(0x37))?;
-    let data_ptr = if wide {
-        u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]])
-    } else {
-        u32::from(u16::from_le_bytes([entry[4], entry[5]]))
-    };
+    let data_ptr =
+        read_bit_token_pointer_with(&mut |at| entry.get(at).copied(), 0, hdr.token_size as usize)
+            .ok_or(NvStatus(0x37))?;
     Ok(BitTokenEntry {
         id: entry[0],
         data_version: entry[1],
         data_size: u16::from_le_bytes([entry[2], entry[3]]),
         data_ptr,
     })
+}
+
+/// Reads the raw directory pointer: 16 bits for 6–7-byte entries, 32 bits for longer entries.
+pub(crate) fn read_bit_token_pointer_with(
+    read: &mut impl FnMut(usize) -> Option<u8>,
+    entry: usize,
+    token_size: usize,
+) -> Option<u32> {
+    let lo = u32::from(read_bit_word(read, entry + 4)?);
+    if token_size >= 8 {
+        Some(lo | (u32::from(read_bit_word(read, entry + 6)?) << 16))
+    } else {
+        Some(lo)
+    }
+}
+
+fn read_bit_word(read: &mut impl FnMut(usize) -> Option<u8>, at: usize) -> Option<u16> {
+    Some(u16::from(read(at)?) | (u16::from(read(at + 1)?) << 8))
 }
 
 /// Finds the first BIT token with `token_id` in the BIT directory at `bit_offset`.
@@ -742,16 +758,58 @@ impl BitDirHeader {
                 return None;
             }
         }
+        Self::read_dimensions(read, offset)
+    }
+
+    pub(crate) fn read_dimensions(
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        offset: usize,
+    ) -> Option<Self> {
         Some(Self {
             offset,
-            header_size: usize::from(read(offset + 8)?),
-            token_size: usize::from(read(offset + 9)?),
-            token_count: usize::from(read(offset + 10)?),
+            header_size: usize::from(read(offset.checked_add(8)?)?),
+            token_size: usize::from(read(offset.checked_add(9)?)?),
+            token_count: usize::from(read(offset.checked_add(10)?)?),
         })
     }
 
     pub(crate) fn has_valid_sizes(self) -> bool {
         self.header_size >= 12 && self.token_size >= 6
+    }
+
+    /// Finds the last matching token whose full declared payload fits and supplies `min_size`.
+    /// Directory pointers are raw offsets (stock `_nv037435rm`). Consumers remap table pointers.
+    pub(crate) fn find_token(
+        self,
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        rom_len: usize,
+        (id, version): (BitTokenId, u8),
+        min_size: usize,
+    ) -> Option<(usize, usize)> {
+        if self.token_size < 6 {
+            return None;
+        }
+        table_extent_end(
+            rom_len,
+            self.offset,
+            self.header_size,
+            self.token_size,
+            self.token_count,
+        )?;
+        let dir = self.offset + self.header_size;
+        (0..self.token_count).rev().find_map(|i| {
+            let entry = dir + i * self.token_size;
+            if read(entry)? != id as u8 || read(entry + 1)? != version {
+                return None;
+            }
+            let size = usize::from(read_bit_word(read, entry + 2)?);
+            if size < min_size {
+                return None;
+            }
+            let ptr = read_bit_token_pointer_with(read, entry, self.token_size)? as usize;
+            // Stock divergence SD-87 (null pointers) and SD-86 (declared extent).
+            (ptr != 0 && ptr < rom_len && size <= rom_len - ptr).then_some((ptr, size))
+        })
     }
 
     /// Requires the full directory extent and an 8-bit wrapping header sum of zero.

@@ -31,6 +31,21 @@ fn fixture_program(rom: &[u8]) -> Option<ClkProgMasterRatio<'_>> {
 }
 
 #[test]
+fn vbios_selects_the_last_usable_raw_perf_token_per_slot() {
+    let mut rom = vec![0u8; 0x10100];
+    rom[8..11].copy_from_slice(&[12, 8, 5]);
+    // Earlier 16-bit, raw 32-bit, slot-0-only, truncated, null.
+    rom[12..52].copy_from_slice(&[
+        b'P', 2, 8, 0, 0x80, 0, 0, 0, b'P', 2, 8, 0, 0x10, 0, 1, 0, b'P', 2, 4, 0, 0x90, 0, 0, 0,
+        b'P', 2, 8, 0, 0xfc, 0, 1, 0, b'P', 2, 8, 0, 0, 0, 0, 0,
+    ]);
+    rom[0x90] = 0x41;
+    rom[0x10014] = 0x42;
+    let vb = Vbios::new(&rom, 0, 0x8000, 0x100).unwrap();
+    assert_eq!((vb.table(0), vb.table(4)), (Some(0x41), Some(0x42)));
+}
+
+#[test]
 fn gv100_program_four_reads_fll_and_slave_ratios_by_domain() {
     let mut rom = clk_prog_fixture();
     let program = fixture_program(&rom).unwrap();

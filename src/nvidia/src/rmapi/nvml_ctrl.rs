@@ -119,13 +119,15 @@ fn prom_byte_opt(rd32: &mut impl FnMut(u64) -> u32, off: usize) -> Option<u8> {
     (off < PROM_BYTES as usize).then(|| prom_u8(rd32, off as u32))
 }
 
+use crate::gpu::rom_bit::{read_bit_token_pointer_with, BitDirHeader, BitTokenId};
+
 /// Scans the first 4 KiB for a BIT header with 1–64 tokens. Unchecked readers stop
 /// at the first signature. Checked readers require a bounded directory and valid checksum.
-fn prom_bit_scan(rd32: &mut impl FnMut(u64) -> u32, verify: bool) -> Option<(u32, u32, u32, u32)> {
+fn prom_bit_scan(rd32: &mut impl FnMut(u64) -> u32, verify: bool) -> Option<BitDirHeader> {
     let len = PROM_BYTES as usize;
     let mut read = |at| prom_byte_opt(rd32, at);
     for off in 0..=0x1000 - 12 {
-        let Some(header) = crate::gpu::rom_bit::BitDirHeader::read_with(&mut read, off, len) else {
+        let Some(header) = BitDirHeader::read_with(&mut read, off, len) else {
             continue;
         };
         let count_ok = (1..=64).contains(&header.token_count);
@@ -137,36 +139,33 @@ fn prom_bit_scan(rd32: &mut impl FnMut(u64) -> u32, verify: bool) -> Option<(u32
         } else if !count_ok || !header.has_valid_sizes() {
             return None;
         }
-        return Some((
-            header.offset as u32,
-            header.header_size as u32,
-            header.token_size as u32,
-            header.token_count as u32,
-        ));
+        return Some(header);
     }
     None
 }
 
 /// Finds the BIT header when its sizes are usable; the first signature is authoritative.
 fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
-    prom_bit_scan(rd32, false)
+    prom_bit_scan(rd32, false).map(prom_bit_offsets)
+}
+
+fn prom_bit_offsets(header: BitDirHeader) -> (u32, u32, u32, u32) {
+    (
+        header.offset as u32,
+        header.header_size as u32,
+        header.token_size as u32,
+        header.token_count as u32,
+    )
 }
 
 /// Data pointer of the BIT token entry at `p` (16-bit, or 32-bit for 8-byte entries).
 fn prom_bit_token_pointer(rd32: &mut impl FnMut(u64) -> u32, p: u32, tok_sz: u32) -> u32 {
-    if tok_sz >= 8 {
-        u32::from_le_bytes([
-            prom_u8(rd32, p + 4),
-            prom_u8(rd32, p + 5),
-            prom_u8(rd32, p + 6),
-            prom_u8(rd32, p + 7),
-        ])
-    } else {
-        u32::from(u16::from_le_bytes([
-            prom_u8(rd32, p + 4),
-            prom_u8(rd32, p + 5),
-        ]))
-    }
+    read_bit_token_pointer_with(
+        &mut |at| prom_byte_opt(rd32, at),
+        p as usize,
+        tok_sz as usize,
+    )
+    .unwrap_or(0)
 }
 
 /// Reads `(bios_version, oem_version)` from the GPU's PROM BIT `'B'` (`BIOSDATA`) token
@@ -312,7 +311,7 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
 /// Finds the BIT header when its 8-bit checksum
 /// (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes, skipping unusable candidates.
 fn prom_bit_header_checked(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
-    prom_bit_scan(rd32, true)
+    prom_bit_scan(rd32, true).map(prom_bit_offsets)
 }
 
 /// Per-board P0 / Boost / CUDA_MAX clock ratings (kHz) parsed from the GPU's PROM VBIOS
@@ -548,47 +547,16 @@ struct PromPerfTables {
 }
 
 #[inline(never)]
-fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables> {
-    const TOKEN_CLOCK: u8 = 0x43;
-    const TOKEN_PERF: u8 = 0x50;
-
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut *rd32)?;
-    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut *rd32);
-
-    let mut clocks_table_raw = 0u32;
-    let mut perf_table_raw = 0u32;
-    let mut vpstate_raw = 0u32;
-    let mut perf_token_ptr = 0u32;
-    let mut perf_token_size = 0u32;
-
-    let mut i = 0u32;
-    while i < tok_cnt {
-        let p = bit_off + hdr_sz + i * tok_sz;
-        i += 1;
-        let tid = prom_u8(rd32, p);
-        let tver = prom_u8(rd32, p + 1);
-        let tsize = u32::from(prom_u16(rd32, p + 2));
-        let Some(dptr) = adjust_prom_ptr(
-            prom_bit_token_pointer(rd32, p, tok_sz),
-            image0_end,
-            expansion_delta,
-        ) else {
-            continue;
-        };
-        if tsize > PROM_BYTES - dptr {
-            continue;
-        }
-        if tid == TOKEN_CLOCK && tver == 2 && tsize >= 12 {
-            clocks_table_raw = prom_u32(rd32, dptr + 0x08);
-        } else if tid == TOKEN_PERF && tver == 2 && tsize >= 4 {
-            perf_table_raw = prom_u32(rd32, dptr);
-            perf_token_ptr = dptr;
-            perf_token_size = tsize;
-            if tsize >= 0x3c {
-                vpstate_raw = prom_u32(rd32, dptr + 0x38);
-            }
-        }
-    }
+fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32, perf_min: u32) -> Option<PromPerfTables> {
+    let header = prom_bit_scan(rd32, true)?;
+    let (image0_end, expansion_delta) = prom_expansion_rom_delta(rd32);
+    let clocks_table_raw = prom_token_in_header(rd32, header, (BitTokenId::Clock, 2), 12)
+        .map_or(0, |(ptr, _)| prom_u32(rd32, ptr + 0x08));
+    let perf = prom_token_in_header(rd32, header, (BitTokenId::Perf, 2), perf_min);
+    let perf_table_raw = perf.map_or(0, |(ptr, _)| prom_u32(rd32, ptr));
+    let (perf_token_ptr, perf_token_size) = perf.unwrap_or_default();
+    let vpstate_raw = prom_token_in_header(rd32, header, (BitTokenId::Perf, 2), 0x3c)
+        .map_or(0, |(ptr, _)| prom_u32(rd32, ptr + 0x38));
 
     Some(PromPerfTables {
         clocks_table_raw,
@@ -599,6 +567,21 @@ fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables>
         image0_end,
         expansion_delta,
     })
+}
+
+fn prom_token_in_header(
+    rd32: &mut impl FnMut(u64) -> u32,
+    header: BitDirHeader,
+    token: (BitTokenId, u8),
+    min_size: u32,
+) -> Option<(u32, u32)> {
+    let (ptr, size) = header.find_token(
+        &mut |at| prom_byte_opt(rd32, at),
+        PROM_BYTES as usize,
+        token,
+        min_size as usize,
+    )?;
+    Some((ptr as u32, size as u32))
 }
 
 /// The PERF TEST SPEC record of the VBIOS as stock 580.178.04 keeps it (perf `+0x88198`) and
@@ -622,7 +605,7 @@ pub struct PerfTestSpec {
 /// 0 this deliberately differs from stock, which reads the image header at offset 0 as a table.
 #[inline(never)]
 pub fn read_prom_perf_test_spec(mut rd32: impl FnMut(u64) -> u32) -> Option<PerfTestSpec> {
-    let tables = prom_perf_tables(&mut rd32)?;
+    let tables = prom_perf_tables(&mut rd32, 0x48)?;
     if tables.perf_token_size < 0x48 {
         return None;
     }
@@ -771,7 +754,7 @@ fn vpstate_v20_has_distinct_cuda_max(
 pub fn read_prom_vbios_factory_oc(
     mut rd32: impl FnMut(u64) -> u32,
 ) -> Option<VbiosFactoryOcOverlay> {
-    let tables = prom_perf_tables(&mut rd32)?;
+    let tables = prom_perf_tables(&mut rd32, 0x9c)?;
     if tables.perf_token_size < 0x9c {
         return None;
     }
@@ -952,7 +935,7 @@ pub fn read_prom_vbios_p0_clocks(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbi
         image0_end,
         expansion_delta,
         ..
-    } = prom_perf_tables(&mut rd32)?;
+    } = prom_perf_tables(&mut rd32, 4)?;
 
     // Maxwell (P-state Table 4.0): only the P0 memory clock is taken. The graphics clocks of
     // this table are not decoded here, and the Virtual P-state 1.0 table has its own entry
@@ -4493,7 +4476,7 @@ pub fn gsp_pmgr_legacy_policy_remap_candidates(
 /// A P-state 5.0 board returns `None` whatever its table says.
 #[inline(never)]
 pub fn read_prom_vbios_vpstate_v10_boost_khz(mut rd32: impl FnMut(u64) -> u32) -> Option<u32> {
-    let tables = prom_perf_tables(&mut rd32)?;
+    let tables = prom_perf_tables(&mut rd32, 4)?;
     let pstate50 = adjust_prom_ptr(
         tables.perf_table_raw,
         tables.image0_end,
@@ -4595,7 +4578,7 @@ pub fn read_prom_vbios_tesla_clocks(
         if read_prom_vbios_factory_oc(&mut rd32).is_some() {
             return None;
         }
-        let tables = prom_perf_tables(&mut rd32)?;
+        let tables = prom_perf_tables(&mut rd32, 4)?;
         let table = |raw: u32, len: u32| {
             adjust_prom_ptr(raw, tables.image0_end, tables.expansion_delta)
                 .filter(|&at| at <= PROM_BYTES - len)
@@ -4761,7 +4744,7 @@ pub fn read_prom_vbios_volt_pwm_v50(mut rd32: impl FnMut(u64) -> u32) -> Option<
     const HEADER_MIN_BYTES: u32 = 26;
     const REGULATOR_MODE_PWM: u8 = 3;
 
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_scan(&mut rd32, true)?;
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut rd32)?;
     let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut rd32);
     let mut i = 0u32;
     while i < tok_cnt {
@@ -5370,7 +5353,7 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
     const PWR_DEV_CLASS_I2C: u8 = 0x01;
     const I2C_DEV_TYPE_INA3221: u8 = 0x4e;
 
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_scan(&mut rd32, true)?;
+    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut rd32)?;
     let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut rd32);
 
     // 1. Locate DCB 4.x header (`0x36`), I2C port table (`DCB+0x04`), and I2C devices (`DCB+0x12`).
@@ -6255,11 +6238,11 @@ mod tests {
             rom[0x1054] = 0x03;
             rom[0x1055] = 0x80;
 
-            // BIT header at 0x100 with 2 tokens: 'C' (0x43) and 'P' (0x50)
+            // BIT header at 0x100 with usable C/P followed by undersized duplicates
             rom[0x100..0x106].copy_from_slice(b"\xff\xb8BIT\x00");
             rom[0x108] = 12; // hdr_sz
             rom[0x109] = 6; // tok_sz
-            rom[0x10a] = 2; // tok_cnt
+            rom[0x10a] = 4; // tok_cnt
             let cksum = rom[0x100..0x10b]
                 .iter()
                 .fold(0u8, |acc, &b| acc.wrapping_add(b));
@@ -6275,6 +6258,7 @@ mod tests {
             rom[0x114..0x116].copy_from_slice(&0x0040u16.to_le_bytes());
             rom[0x116..0x118].copy_from_slice(&0x0220u16.to_le_bytes());
 
+            rom[0x118..0x124].copy_from_slice(&[b'C', 2, 11, 0, 0x60, 2, b'P', 2, 3, 0, 0x60, 2]);
             // BIT 'C'[2] clocks_table_ptr = 0x0400 (inside image 0, unshifted)
             rom[0x208..0x20c].copy_from_slice(&0x0400u32.to_le_bytes());
             rom[0x400] = 0x10; // ver
