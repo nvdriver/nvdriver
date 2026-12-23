@@ -5611,6 +5611,9 @@ int main(void) {{
     def test_cursor_off_invalidates_hw_cursor_cache_and_enforces_ownership(self) -> None:
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         commit_fn = extract_function(source, "static int kms_hw_commit_head(")
+        find_disp_head_fn = extract_function(
+            source, "static struct nv_rs_kms_device_slot *nv_rs_modeset_find_disp_head_locked("
+        )
         auth_fn = extract_function(source, "static int nv_rs_modeset_authorize_disp_head_locked(")
         set_cursor_fn = extract_function(source, "static long nv_rs_modeset_set_cursor_image(")
         set_lut_fn = extract_function(source, "static long nv_rs_modeset_set_lut(")
@@ -5670,7 +5673,7 @@ static void mutex_unlock(int *m) {{ assert(*m == 1); *m = 0; }}
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 static inline u32 readl(const void *p) {{ (void)p; return 0U; }}
 static int copy_from_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
-static int copy_to_user(void *dst, const void *src, size_t n) {{ memcpy(dst, src, n); return 0; }}
+static int copy_to_user(void *dst, const void *src, size_t n);
 
 struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; u32 cmd; }};
 struct nv_rs_kms_mode_timings {{
@@ -5734,10 +5737,24 @@ struct nv_rs_modeset_file {{
 
 static u32 cursor_push_calls = 0, core_kickoff_calls = 0;
 static u32 nvkms_kickoff_lock_checks = 0, nvkms_cursor_push_lock_checks = 0;
+static u32 nvkms_copy_to_user_lock_checks = 0;
 static const struct nv_rs_kms_device *active_nvkms_dev = NULL;
 static const struct nv_rs_modeset_file *active_nvkms_file = NULL;
 static u64 last_cursor_push_handle = 0;
 static u32 last_cursor_push_w = 0;
+
+static int copy_to_user(void *dst, const void *src, size_t n) {{
+    if (active_nvkms_dev) {{
+        assert(nv_rs_modeset_owner_lock == 0);
+        assert(nv_rs_kms_lock == 0);
+        assert(active_nvkms_dev->commit_lock == 0);
+        if (active_nvkms_file)
+            assert(active_nvkms_file->lock == 0);
+        nvkms_copy_to_user_lock_checks++;
+    }}
+    memcpy(dst, src, n);
+    return 0;
+}}
 
 static void assert_nvkms_push_locks_held(const struct nv_rs_kms_device *d) {{
     if (!active_nvkms_dev)
@@ -5872,6 +5889,7 @@ static bool ca_multi, ca_rgb8;
 {extract_function(source, "static void ca_independent_core_update(")}
 {extract_function(source, "static void ca_restore_boot(")}
 {commit_fn}
+{find_disp_head_fn}
 {auth_fn}
 {set_cursor_fn}
 {set_lut_fn}
@@ -6064,6 +6082,7 @@ int main(void) {{
     assert(dev.heads[0].lut_seq == 3U);
     assert(nvkms_cursor_push_lock_checks == 1U);
     assert(nvkms_kickoff_lock_checks == 4U);
+    assert(nvkms_copy_to_user_lock_checks == 4U);
     dev.removing = false;
     return 0;
 }}

@@ -10954,6 +10954,19 @@ static bool nv_rs_modeset_has_disp_head(struct nv_rs_modeset_file *f,
 	return found;
 }
 
+/* Caller must hold f->lock. */
+static struct nv_rs_kms_device_slot *nv_rs_modeset_find_disp_head_locked(
+	struct nv_rs_modeset_file *f, u32 device_handle, u32 disp_handle, u32 head)
+{
+	struct nv_rs_kms_device_slot *dev;
+
+	dev = nv_rs_modeset_find_device_locked(f, device_handle);
+	if (!dev || disp_handle < 1u || disp_handle > dev->num_disps ||
+	    head >= dev->num_heads || head >= NV_RS_KMS_MAX_HEADS)
+		return NULL;
+	return dev;
+}
+
 /* Caller must hold nv_rs_modeset_owner_lock and f->lock in that order. */
 static int nv_rs_modeset_authorize_disp_head_locked(struct nv_rs_modeset_file *f,
 						    u32 device_handle, u32 disp_handle,
@@ -10966,9 +10979,8 @@ static int nv_rs_modeset_authorize_disp_head_locked(struct nv_rs_modeset_file *f
 	bool removing = false;
 	u32 head_dpy_mask = 0;
 
-	dev = nv_rs_modeset_find_device_locked(f, device_handle);
-	if (!dev || disp_handle < 1u || disp_handle > dev->num_disps ||
-	    head >= dev->num_heads || head >= NV_RS_KMS_MAX_HEADS)
+	dev = nv_rs_modeset_find_disp_head_locked(f, device_handle, disp_handle, head);
+	if (!dev)
 		return -EINVAL;
 	kms_dev = dev->kms_dev;
 	if (kms_dev) {
@@ -11175,9 +11187,8 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 	 * head/display-scoped authorization, removal check, surface lookup, and Core LUT update. */
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	mutex_lock(&f->lock);
-	dev = nv_rs_modeset_find_device_locked(f, req[0]);
-	if (!dev || req[1] < 1u || req[1] > dev->num_disps ||
-	    req[2] >= dev->num_heads || req[2] >= NV_RS_KMS_MAX_HEADS) {
+	dev = nv_rs_modeset_find_disp_head_locked(f, req[0], req[1], req[2]);
+	if (!dev) {
 		mutex_unlock(&f->lock);
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		return -EINVAL;

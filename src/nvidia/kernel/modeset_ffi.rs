@@ -3646,6 +3646,8 @@ pub unsafe extern "C" fn nv_rs_nvkms_perm_has_head(
     head_dpy_mask: u32,
     required_layers: u8,
 ) -> u8 {
+    // SAFETY: Caller holds `nv_rs_modeset_owner_lock`, which serializes all
+    // accesses to `NVKMS_PERMS`.
     let tbl = unsafe { &*core::ptr::addr_of!(NVKMS_PERMS) };
     if tbl.has_head_layer_permission(
         file_id,
