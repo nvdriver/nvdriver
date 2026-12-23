@@ -1762,6 +1762,7 @@ impl SysmemPageTree {
         )
     }
 
+    /// Pitch kind, also from Turing on (stock divergence SD-52).
     fn map_page_4k(
         &mut self,
         va: u64,
@@ -2956,9 +2957,9 @@ fn map_external_sysmem_runs(
 }
 
 /// UVM peer mapping into a GA10x pair's BAR1 window: system-memory-aperture PTEs to the owner's BAR1 bus address,
-/// uncached, without atomics (PCIe), pitch kind; 2 MiB PTEs where the VA, the bus address and the length allow (as
-/// nvdriver's own video-memory path and NVIDIA's UVM for external memory), 4 KiB at the edges. With 4 KiB tables for
-/// 20 GiB of peer memory the V100's stores into it ran at a quarter of the speed.
+/// uncached, without atomics (PCIe), pitch kind (stock divergence SD-52); 2 MiB PTEs where the VA, the bus address and
+/// the length allow (as nvdriver's own video-memory path and NVIDIA's UVM for external memory), 4 KiB at the edges. With
+/// 4 KiB tables for 20 GiB of peer memory the V100's stores into it ran at a quarter of the speed.
 /// Maps a contiguous peer BAR1 span into `tree`. On error returns `(written_bytes, status)` so
 /// the caller can unmap any published prefix through checked rollback and TLB invalidation.
 #[cfg(not(nv_rs_edu_guest))]
@@ -3755,7 +3756,6 @@ impl Backend for KernelUvmBackend {
         let is_video = backing.is_video;
         let mem_gpu_id = backing.gpu;
         let token_or_vram = backing.address;
-        let obj_pte_kind = backing.pte_kind;
         let Some(tree) = find_tree_mut(gpu_va_space) else {
             return Ok(status::INVALID_STATE);
         };
@@ -3788,11 +3788,12 @@ impl Backend for KernelUvmBackend {
             prot = mmu_v2::peer_protection(prot, has_nvlink);
         }
         let kind = if is_peer_vram {
+            // whatever the object recorded (stock divergence SD-52)
             mmu_v2::PTE_KIND_PITCH
         } else if attributes.format_type == 1 {
             mmu_v2::PTE_KIND_GENERIC_16BX2
         } else {
-            u64::from(obj_pte_kind)
+            u64::from(backing.pte_kind_on(tree.gpu_id))
         };
         if is_video {
             if (base & (PAGE_4K - 1)) != 0
@@ -4403,6 +4404,7 @@ impl Backend for KernelUvmBackend {
             return Ok(status::NO_MEMORY);
         };
         let pool = &mut table.pools.as_mut_slice()[pool_idx];
+        // pitch, also from Turing on (stock divergence SD-52)
         let tpl = tree.sysmem_pte_template(protection, cached, mmu_v2::PTE_KIND_PITCH);
         let tree_v3 = tree.v3;
         let mut cached_pt: Option<(u64, usize, u16, usize, bool)> = None;
@@ -5319,6 +5321,7 @@ impl FaultPageMapper for ManagedFaultMapper {
                                     },
                                 );
                             if contiguous {
+                                // pitch, also from Turing on (stock divergence SD-52)
                                 let pte = mmu_v2::make_pte_4k_kind(
                                     base_dma,
                                     false,
@@ -9567,6 +9570,58 @@ mod tests {
             let (p0, i0) = tree.pde0_of(base).unwrap();
             assert_eq!(tree.read64(tree.find_big_child(p0, i0).unwrap(), 0).unwrap(), expected_64k);
         }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn external_maps_write_the_kind_for_the_mapping_gpu() {
+        unsafe extern "C" {
+            fn nv_rs_test_page_dma_batch(on: bool);
+        }
+        const GPU: u32 = 0x4200;
+        let _tlb = TlbInvalidateGuard::completes();
+        let _rm_lock = rmapi_node::lock_test_engine_pool();
+        let page_trees = PageTreesTestGuard::lock();
+        let base = 0x2_0000_0000u64;
+        let attrs = MappingAttributes {
+            gpu_uuid: [0; 16],
+            mapping_type: 1,
+            caching_type: 1,
+            format_type: 0,
+            element_bits: 0,
+            compression_type: 0,
+        };
+        // SAFETY: sets a flag of this thread in the C test stubs.
+        unsafe { nv_rs_test_page_dma_batch(true) };
+        // the leaf writers make 0xfe 6, and leave the entry empty for a kind that MMU version 3 has no bits for
+        // (stock divergence SD-52)
+        rmapi_node::check_uvm_kinds(GPU, 6, None, |client, object| {
+            let token = 0x1_0000 + u64::from(object);
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.token = token;
+            tree.owner = 1;
+            tree.gpu_id = GPU;
+            tree.v3 = v3_tables(GPU);
+            tree.ga10x_leaf = ga10x_leaf(GPU);
+            assert_eq!(tree.alloc_page(0), Some(0));
+            page_trees.push(tree);
+            let memory = RmUserObject { control_fd: -1, client, object };
+            assert_eq!(
+                KernelUvmBackend::default().map_external(token, &memory, base, PAGE_4K, 0, &attrs),
+                Ok(status::OK)
+            );
+            let tree = find_tree_mut(token).unwrap();
+            let (p0, i0) = tree.pde0_of(base).unwrap();
+            let pte = tree.read64(tree.find_child(p0, i0).unwrap(), 0).unwrap();
+            if pte == 0 {
+                return None;
+            }
+            assert_eq!(pte & 1, 1);
+            Some(if tree.v3 { (pte >> 8) as u8 & 0xf } else { (pte >> 56) as u8 })
+        });
+        // SAFETY: as above.
+        unsafe { nv_rs_test_page_dma_batch(false) };
     }
 
     #[cfg(not(nv_rs_edu_guest))]

@@ -5376,43 +5376,67 @@ static void nv_rs_drm_cb_gpu_remove(u32 gpu_id)
 	nv_rs_drm_destroy_device(found);
 }
 
-static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
+/* The DRM device of a GPU with modesetting, with a reference. Callers go on without nv_rs_drm_list_lock: turning a head
+ * on or off waits for a vblank, and nv_rs_drm_cb_vblank() needs that lock to deliver it. */
+static struct drm_device *nv_rs_drm_get_modeset_dev(u32 gpu_id)
 {
 	struct nv_rs_drm_device *nv_dev;
-
-	mutex_lock(&nv_rs_drm_list_lock);
-	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev)
-			drm_kms_helper_poll_disable(nv_dev->dev);
-	}
-	mutex_unlock(&nv_rs_drm_list_lock);
-}
-
-static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
-{
-	struct nv_rs_drm_device *nv_dev;
+	struct drm_device *dev = NULL;
 
 	mutex_lock(&nv_rs_drm_list_lock);
 	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
 		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev) {
-			drm_kms_helper_poll_enable(nv_dev->dev);
-			drm_kms_helper_hotplug_event(nv_dev->dev);
+			dev = nv_dev->dev;
+			drm_dev_get(dev);
+			break;
 		}
 	}
 	mutex_unlock(&nv_rs_drm_list_lock);
+	return dev;
+}
+
+static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
+{
+	struct drm_device *dev = nv_rs_drm_get_modeset_dev(gpu_id);
+
+	if (!dev)
+		return;
+	drm_kms_helper_poll_disable(dev);
+	drm_dev_put(dev);
+}
+
+/* With fbdev the event lights heads itself. drm_dev_unplug() waits for the section, so the device is still registered
+ * throughout, and a device that is already unplugged gets no event. */
+static void nv_rs_drm_send_hotplug(struct drm_device *dev)
+{
+	int idx;
+
+	if (!drm_dev_enter(dev, &idx))
+		return;
+	drm_kms_helper_hotplug_event(dev);
+	drm_dev_exit(idx);
+}
+
+static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
+{
+	struct drm_device *dev = nv_rs_drm_get_modeset_dev(gpu_id);
+
+	if (!dev)
+		return;
+	drm_kms_helper_poll_enable(dev);
+	nv_rs_drm_send_hotplug(dev);
+	drm_dev_put(dev);
 }
 
 static void nv_rs_drm_cb_hotplug(u32 gpu_id, u32 dpy_mask)
 {
-	struct nv_rs_drm_device *nv_dev;
+	struct drm_device *dev = nv_rs_drm_get_modeset_dev(gpu_id);
 
 	(void)dpy_mask;
-	mutex_lock(&nv_rs_drm_list_lock);
-	list_for_each_entry(nv_dev, &nv_rs_drm_devices, link) {
-		if (nv_dev->gpu_id == gpu_id && modeset && nv_dev->dev)
-			drm_kms_helper_hotplug_event(nv_dev->dev);
-	}
-	mutex_unlock(&nv_rs_drm_list_lock);
+	if (!dev)
+		return;
+	nv_rs_drm_send_hotplug(dev);
+	drm_dev_put(dev);
 }
 
 static void nv_rs_drm_cb_vblank(u32 gpu_id, u32 head)

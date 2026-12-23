@@ -10662,11 +10662,31 @@ impl Engine for LiveEngine {
         offset: u64,
         bytes: &[u8],
     ) -> NvStatus {
-        let mut i = 0usize;
-        while i + 4 <= bytes.len() {
-            let w = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-            self.pramin_write32(address + offset + (i as u64), w);
-            i += 4;
+        // Per 32-bit word: a field that covers only part of a word (a notification's info16 at
+        // +12 and status at +14 are 2 bytes) is merged into the word it shares.
+        if bytes.is_empty() {
+            return status::OK;
+        }
+        let Some((start, end)) = address
+            .checked_add(offset)
+            .and_then(|start| Some((start, start.checked_add(bytes.len() as u64)?)))
+            .filter(|&(_, end)| end <= u64::MAX - 3)
+        else {
+            return status::INVALID_ARGUMENT;
+        };
+        let mut word = start & !3;
+        while word < end {
+            let (lo, hi) = (start.max(word), end.min(word + 4));
+            let mut value = if lo == word && hi == word + 4 {
+                [0; 4]
+            } else {
+                self.pramin_read32(word).to_le_bytes()
+            };
+            for at in lo..hi {
+                value[(at - word) as usize] = bytes[(at - start) as usize];
+            }
+            self.pramin_write32(word, u32::from_le_bytes(value));
+            word += 4;
         }
         self.flush_bus();
         status::OK
@@ -12831,6 +12851,16 @@ impl Engine for LiveEnginePool {
             return status::NOT_SUPPORTED;
         };
         nv_rs_core::rmapi::providers::bif::pex_lane_counters(
+            |offset| pci_read32_checked(pci, u64::from(offset)),
+            params,
+        )
+    }
+
+    fn pex_counters(&mut self, gpu: u32, params: &mut [u8]) -> NvStatus {
+        let Some(pci) = self.by_gpu_mut(gpu).map(|e| e.pci) else {
+            return status::NOT_SUPPORTED;
+        };
+        nv_rs_core::rmapi::providers::bif::pex_counters(
             |offset| pci_read32_checked(pci, u64::from(offset)),
             params,
         )
@@ -15349,6 +15379,40 @@ mod tests {
                 assert_eq!(eng.engine_runlist(0, engine), Some(runlist), "{mode:?} {engine:#x}");
             }
         }
+    }
+
+    /// A video-memory notification's 2-byte info16 (+12) and status (+14) fields reach memory,
+    /// each merged into the word it shares; whole words are stored as before.
+    #[test]
+    fn video_notify_write_stores_two_byte_fields() {
+        use nv_rs_core::rmapi::channel::Engine;
+        let mock = MockPraminGuard::install();
+        let mut eng = pascal_engine_with_mmu_fault(&mock, &[(0x2100, 0), (0x259c, 0)]);
+        let base = 0x10_0000u64;
+        mock.with(|p| p.write64(base + 8, 0xaaaa_aaaa_bbbb_bbbb));
+        assert_eq!(eng.video_notify_write(0x100, base, 8, &0x1234_5678u32.to_le_bytes()), status::OK);
+        assert_eq!(eng.video_notify_write(0x100, base, 12, &0x0007u16.to_le_bytes()), status::OK);
+        assert_eq!(eng.video_notify_write(0x100, base, 14, &0xffffu16.to_le_bytes()), status::OK);
+        assert_eq!(mock.with(|p| p.read64(base + 8)), 0xffff_0007_1234_5678);
+        // An empty write touches nothing, also at an unaligned offset; an address that would
+        // wrap is refused.
+        let pramin = |eng: &LiveEngine| {
+            let _ = eng;
+            MOCK_PRAMIN.with(|m| m.borrow().as_ref().unwrap().reg_writes.len())
+        };
+        let before = pramin(&eng);
+        assert_eq!(eng.video_notify_write(0x100, base, 13, &[]), status::OK);
+        assert_eq!(pramin(&eng), before);
+        assert_eq!(mock.with(|p| p.read64(base + 8)), 0xffff_0007_1234_5678);
+        assert_eq!(
+            eng.video_notify_write(0x100, u64::MAX - 1, 0, &0xffffu16.to_le_bytes()),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(
+            eng.video_notify_write(0x100, u64::MAX, 1, &[1]),
+            status::INVALID_ARGUMENT
+        );
+        eng.clear_and_free();
     }
 
     fn mock_writes_to(reg: u64) -> Vec<u32> {
@@ -20691,6 +20755,44 @@ mod tests {
                 nv_rs_uvm_reclaim_backings();
             }
         }
+    }
+
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn uvm_bridge_returns_the_kind_for_the_mapping_gpu() {
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_dup_memory, nv_rs_uvm_iface_free_duped_handle,
+            nv_rs_uvm_iface_get_external_alloc_ptes,
+        };
+        use core::ptr::null_mut;
+
+        let fixture = UvmFfiFixture::new();
+        let (vas, dev, _) = fixture.create_vas_with_parents(0x2000_0000, 0x2000_1000);
+        // 0xfe stays, as in stock; so does a depth kind on the GB20x, whose entries are written in the version 2 format
+        crate::rmapi_node::check_uvm_kinds(UvmFfiFixture::GPU_ID, 0xfe, Some(0x11), |client, handle| {
+            let (mut duped, mut kind, mut pte) = (0, 0, 0u64);
+            let (mut written, mut remaining) = (0, 0);
+            // SAFETY: every pointer is null, which these functions skip, or a live local of the size they write.
+            unsafe {
+                assert_eq!(
+                    nv_rs_uvm_iface_dup_memory(
+                        dev, client, handle, &mut duped, &mut kind, null_mut(), null_mut(), null_mut(),
+                        null_mut(), null_mut(), null_mut(), null_mut(),
+                    ),
+                    status::OK.0
+                );
+                assert_eq!(
+                    nv_rs_uvm_iface_get_external_alloc_ptes(
+                        vas, duped, 0, 0x1000, 0, 0, 0, 0x1000, &mut pte, 8, &mut written, &mut remaining,
+                    ),
+                    status::OK.0
+                );
+                assert_eq!(nv_rs_uvm_iface_free_duped_handle(dev, duped), status::OK.0);
+            }
+            assert_eq!((written, pte & 1), (1, 1));
+            assert_eq!(kind, (pte >> 56) as u32, "the reply of dup_memory and the PTE");
+            Some(kind as u8)
+        });
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]

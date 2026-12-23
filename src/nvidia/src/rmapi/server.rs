@@ -60,9 +60,9 @@ pub const MAX_WALK_DEPTH: u8 = 16;
 /// Across every compiled-in RM resource table (580 `resources::RESOURCES` and the 615/620/621
 /// profile tables), the non-`any_parent` parent->child hierarchy is acyclic with maximum depth 4
 /// below the client root (`0x37a701 -> 0xe0ac20 -> 0x2b5b80 -> 0x5d8d70 -> 0x8c1ce`), and
-/// `gpu.rs::depends_on` has maximum acyclic chain length 4 (`VASPACE -> ContextShare -> Channel
-/// -> PhysicalChannel -> Engine`). Only the five `any_parent: true` classes (`0x02`
-/// `NV01_CONTEXT_DMA` and `0x05`/`0x78`/`0x79`/`0x7e` `NV01_EVENT*`) could otherwise nest past
+/// `gpu.rs::depends_on` has maximum acyclic chain length 5 (`VASPACE -> virtual Memory ->
+/// ContextDma -> Channel -> PhysicalChannel -> Engine`). Only the five `any_parent: true` classes
+/// (`0x02` `NV01_CONTEXT_DMA` and `0x05`/`0x78`/`0x79`/`0x7e` `NV01_EVENT*`) could otherwise nest past
 /// [`MAX_WALK_DEPTH`]. Enforcing `MAX_RESOURCE_DEPTH = 8` on every resource insertion leaves
 /// 4 extra levels of `any_parent` headroom under the deepest real class and 8 levels of
 /// `depends_on` headroom below [`MAX_WALK_DEPTH`], guaranteeing allocation-free `update_pending`
@@ -334,6 +334,12 @@ pub struct Server<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc> {
     /// The early-free selection [`Self::high_priority_free_roots`] hands out (handles), held with the same room as
     /// `order`: it lists a subset of one pending-free list, so it never needs more.
     free_roots: DynVec<u32, A>,
+    /// Nested frees ([`Objects::nested_free`]) that lie outside the pending-free list being destroyed
+    /// (a device-parented channel's RM-allocated group), as `(client, handle)`: freed once that list is
+    /// done. One free can take several channels with it (memory → its context DMAs → the channels
+    /// naming them as notifier), so this is a list; each `destroy_listed` frees only what it added.
+    /// Held with the same room as `order`: every entry names a distinct live resource.
+    deferred_nested: DynVec<(u32, u32), A>,
 }
 
 impl<const C: usize, const R: usize, A: RmAlloc> Default for Server<C, R, A> {
@@ -836,6 +842,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             next_instance_id: 1,
             order: DynVec::new(),
             free_roots: DynVec::new(),
+            deferred_nested: DynVec::new(),
         }
     }
     pub fn client_count(&self) -> usize {
@@ -1949,7 +1956,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// one pending-free list. Both or the allocation is refused, so neither a free nor the GSP-RM pre-free step before
     /// it can find a list shorter than the table.
     fn reserve_free_lists(&mut self, total: usize) -> bool {
-        self.order.reserve_total(total) && self.free_roots.reserve_total(total)
+        self.order.reserve_total(total)
+            && self.free_roots.reserve_total(total)
+            && self.deferred_nested.reserve_total(total)
     }
 
     fn list_len(&self) -> usize {
@@ -2185,7 +2194,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     fn destroy_listed<O: Objects>(&mut self, target: Option<usize>, objects: &mut O) {
-        let mut deferred_nested: Option<(u32, u32)> = None;
+        let deferred_from = self.deferred_nested.len();
         let len = self.order.len();
         for position in 0..len {
             let slot = self.order[position];
@@ -2211,15 +2220,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                         if let Some(nested_res) = self.remove_resource_at(nested_slot) {
                             objects.destruct(&nested_res.object());
                         }
-                    } else if target.is_some() {
+                    } else if target.is_some()
+                        // Against the whole list: an outer frame may have queued it already.
+                        && !self
+                            .deferred_nested
+                            .as_slice()
+                            .contains(&(object.client, nested_handle))
+                    {
                         // Outside the target's list (e.g. a device-parented channel's
-                        // RM-allocated 0xa06c group): free after this list completes.
-                        deferred_nested = Some((object.client, nested_handle));
+                        // RM-allocated 0xa06c group): free after this list completes. The room
+                        // is reserved with the resource table's, so the push cannot fail.
+                        let pushed = self
+                            .deferred_nested
+                            .try_push((object.client, nested_handle));
+                        debug_assert!(pushed);
                     }
                 }
             }
         }
-        if let Some((client, handle)) = deferred_nested {
+        // Each nested free builds its own list (reusing `order`) and drains only what it adds.
+        while self.deferred_nested.len() > deferred_from {
+            let Some((client, handle)) = self.deferred_nested.pop() else {
+                break;
+            };
             self.free_object(client, handle, objects);
         }
     }

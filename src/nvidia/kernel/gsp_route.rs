@@ -4995,10 +4995,18 @@ pub(crate) fn post(
                 if st != 0 {
                     wr(top, 12, st);
                 }
-            } else if let Some(r) = rm_free_object(&mut node.gpu_nice, root, parent, object, true) {
-                let st = err(r);
-                if st != 0 {
-                    wr(top, 12, st);
+            } else {
+                if let Some(r) = rm_free_object(&mut node.gpu_nice, root, parent, object, true) {
+                    let st = err(r);
+                    if st != 0 {
+                        wr(top, 12, st);
+                    }
+                }
+                // The native free also took the context DMAs that depended on `object` (its
+                // memory): their display bindings go with them.
+                if disp_bind_may_have_client(root) {
+                    let node = &*node;
+                    ga10x::each_active(|g| unbind_freed_ctxdmas(g, node, root));
                 }
             }
             clear_pre_unmapped_dma();
@@ -5378,6 +5386,33 @@ fn gpu_pte_kind(g: &Ga10xGpu, kind: u8) -> u8 {
         nv_rs_core::rmapi::memory::gmk_only_kind(kind)
     } else {
         kind
+    }
+}
+
+/// The PTE kind for mapping on `target` a memory object of `owner` whose allocation recorded `kind`: what
+/// `memdescSetPteKind` for the owner and then `memdescGetPteKindForGpu` for the mapping GPU make of it. Only the default
+/// kind is translated between GPUs (`RM_DEFAULT_PTE_KIND`): PITCH before Turing (580.178.04 `_nv043961rm`,
+/// `_nv043922rm`), GENERIC_MEMORY from Turing on (`memmgrGetHwPteKindFromSwPteKind_TU102`). As in stock every other kind
+/// passes unchanged, also one the mapping GPU does not have (a depth kind of a Turing on a GB20x), which faults on
+/// access. For a kind above 0xf (most depth kinds from before Turing) integrated UVM writes an empty entry on MMU
+/// version 3: the map call returns OK and access faults as unmapped (stock divergence SD-52).
+/// `target` 0: the mapping GPU is not known, the owner's kind.
+pub(crate) fn uvm_memory_kind(owner: u32, target: u32, kind: u8) -> u8 {
+    // Not `ga10x_gpu`: with an active GSP-RM session it is true for GPU id 0 whatever GPU that is.
+    let gsp = |gpu| ga10x::is_ga10x(gpu) || crate::gsp_bringup::has_session_for(gpu);
+    let default_kind = |gpu| if gsp(gpu) { 0x06 } else { 0x00 };
+    // What stock's allocation would have recorded on the owner.
+    let own = if gsp(owner) {
+        let own = nv_rs_core::rmapi::memory::resolve_mapping_pte_kind(true, 0, 0, false, kind, 0)
+            .unwrap_or(kind);
+        ga10x::get(owner).map_or(own, |g| gpu_pte_kind(g, own))
+    } else {
+        kind
+    };
+    if target != 0 && own == default_kind(owner) {
+        default_kind(target)
+    } else {
+        own
     }
 }
 
@@ -9175,7 +9210,11 @@ fn disp_instmem_bind(
     let Some(entry) = node.classes.find(client, h_ctxdma) else {
         return ST_INVALID_ARGUMENT;
     };
-    let h_mem = entry.instance;
+    // Only the memory object the context DMA was bound to at construction, not a later object
+    // that reuses the handle.
+    let Some(h_mem) = node.classes.context_dma_memory(client, h_ctxdma) else {
+        return ST_INVALID_ARGUMENT;
+    };
     let ctxdma_flags = entry.ctxdma_flags;
     let ctxdma_offset = entry.ctxdma_offset;
     let ctxdma_limit = entry.ctxdma_limit;
@@ -9464,6 +9503,33 @@ fn disp_instmem_unbind_all(g: &mut Ga10xGpu, client: u32, h_ctxdma: u32) {
     for i in 0..hi {
         let b = g.disp_binds[i];
         if b.used && b.client == client && b.ctxdma == h_ctxdma {
+            clear_disp_bind_slot(g, i);
+            cleared = true;
+        }
+    }
+    if cleared {
+        let _ = g.fb_flush();
+    }
+}
+
+/// Unbinds the display bindings of `client` whose context DMA is gone: neither a context DMA of the
+/// class table (what `disp_instmem_bind` binds) nor a host-only modeset context DMA (the raw bind,
+/// whose memory free `purge_and_unbind_modeset` handles). A free of a memory object frees the
+/// context DMAs naming it as dependants (`ctxdmaConstruct`'s `refAddDependant`), and the bindings
+/// are keyed by those handles, not by the one the free named.
+#[inline(never)]
+fn unbind_freed_ctxdmas(g: &mut Ga10xGpu, node: &Node, client: u32) {
+    if g.disp_instmem_pa == 0 || g.disp_binds_hi == 0 {
+        return;
+    }
+    let mut cleared = false;
+    for i in 0..usize::from(g.disp_binds_hi) {
+        let b = g.disp_binds[i];
+        if b.used
+            && b.client == client
+            && node.classes.find(client, b.ctxdma).is_none()
+            && lookup_modeset_ctxdma(g.gpu_id, client, b.ctxdma).is_none()
+        {
             clear_disp_bind_slot(g, i);
             cleared = true;
         }
@@ -12686,7 +12752,8 @@ pub(crate) fn ga10x_unmap_default_root(
 /// A leaf PTE for a GA10x GPU: the Volta kinds UVM uses mapped to Ampere's (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06,
 /// SMSKED_MESSAGE 0xca -> 0x0f; NVIDIA's Ampere `dev_mmu.h`), and from Hopper on (`v3`, [`mmu_v3`]) in MMU format
 /// version 3. It reads no GPU state: the UVM page tree, also under `.mmap` without the RM API lock, passes what it
-/// learned of the GPU ([`ga10x_gpu`]) when it was made.
+/// learned of the GPU ([`ga10x_gpu`]) when it was made. Stock leaves the 0xfe of a Volta's memory object as it is
+/// (stock divergence SD-52).
 pub(crate) fn ga10x_kind(pte: u64, v3: bool) -> u64 {
     if pte & 1 == 0 {
         return pte;
@@ -16133,6 +16200,7 @@ mod tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .is_ok());
@@ -18694,6 +18762,49 @@ mod tests {
         EVENTS_LATER_CALLS.with(|n| n.replace(0))
     }
 
+    /// A native free whose dependants included context DMAs (a memory object's) clears their display
+    /// bindings: a binding whose context DMA is neither in the class table nor a host-only modeset
+    /// record goes, while a live context DMA's binding and another client's stay.
+    #[test]
+    fn display_bindings_of_freed_context_dmas_are_cleared() {
+        let gpu = 0xd07;
+        let (client, other) = (0xc1d0_0070, 0xc1d0_0071);
+        let (live, gone) = (0x5c00_0c01, 0x5c00_0c02);
+        let mut node = Node::new();
+        insert_test_ctxdma(&mut node.classes, client, gpu, live);
+        insert_test_ctxdma(&mut node.classes, other, gpu, gone);
+        const CTRL_HDR: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let flush_reply = [0u8; CTRL_HDR];
+        let bound = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::GSP_RM_CONTROL, &flush_reply)],
+            |gsp| {
+                ga10x::with_test_control_gpu(gpu, gsp, || {
+                    let g = ga10x::get(gpu).unwrap();
+                    g.mem.zero_fb = true;
+                    g.mem.flush_mode = fw::SysmembarFlush::GspControl;
+                    g.disp_instmem_pa = 0x10_0000;
+                    for (i, (c, h)) in [(client, live), (client, gone), (other, gone)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        g.disp_binds[i] = crate::ga10x::DispInstBind {
+                            used: true,
+                            client: c,
+                            ctxdma: h,
+                            chn_num: 1,
+                            hash_slot: i as u16,
+                            inst_32b_idx: i as u16,
+                        };
+                    }
+                    g.disp_binds_hi = 3;
+                    unbind_freed_ctxdmas(g, &node, client);
+                    [g.disp_binds[0].used, g.disp_binds[1].used, g.disp_binds[2].used]
+                })
+            },
+        );
+        assert_eq!(bound, [true, false, true]);
+    }
+
     fn insert_test_ctxdma<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
         classes: &mut nv_rs_core::rmapi::gpu::GpuClasses<N, A>,
         client: u32,
@@ -18720,6 +18831,7 @@ mod tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
                 resource_locks: [0; 3],
             })
