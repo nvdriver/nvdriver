@@ -547,7 +547,7 @@ pub fn build_push_words<F: FnMut(u32)>(
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
         }
-        1 | 9 | 10 | 11 | 15 | 17 | 18 | 19 => {
+        1 | 9 | 10 | 11 | 15 | 17 | 18 | 19 | 22 => {
             for veid in (0..64u32).rev() {
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
@@ -962,17 +962,22 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
     for (off, value) in ramfc_words(chid, work_va + GPFIFO_OFFSET, userd, pb_variant) {
         Vram::write32(e, inst + u64::from(off), value);
     }
-    let push_len = write_push_words(
-        e,
-        work + PUSH_OFFSET,
-        work_va + GR_SEM_OFFSET,
-        work_va + HOST_SEM_OFFSET,
-        class,
-        pb_variant,
-    );
-    let entry = gpfifo_entry(work_va + PUSH_OFFSET, push_len as u32);
-    Vram::write32(e, work + GPFIFO_OFFSET, entry[0]);
-    Vram::write32(e, work + GPFIFO_OFFSET + 4, entry[1]);
+    // Probe58: variant22 defers PB+entry write until after runlist submit
+    // (GPCCS load), mimicking libcuda's write-PB0-after-bind ordering.
+    let mut push_len = 0usize;
+    if pb_variant != 22 {
+        push_len = write_push_words(
+            e,
+            work + PUSH_OFFSET,
+            work_va + GR_SEM_OFFSET,
+            work_va + HOST_SEM_OFFSET,
+            class,
+            pb_variant,
+        );
+        let entry = gpfifo_entry(work_va + PUSH_OFFSET, push_len as u32);
+        Vram::write32(e, work + GPFIFO_OFFSET, entry[0]);
+        Vram::write32(e, work + GPFIFO_OFFSET + 4, entry[1]);
+    }
     if pb_variant == 6 {
         let push_len1 = write_push_words(
             e,
@@ -1129,6 +1134,25 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         for i in 0..10u32 {
             let v = Vram::read32(e, inst + 0x50 + 4 * u64::from(i));
             e.report(REPORT_PROBE + 10 + i as usize, v);
+        }
+        // Probe58: variant22 writes PB+GPFIFO entry only now (post-load),
+        // like libcuda (PB0 written after bind-submit load). If GPCCS
+        // stamps load state from entry0 at load, this now traps at
+        // SET_OBJECT (0x80070000) like libcuda.
+        if pb_variant == 22 {
+            push_len = write_push_words(
+                e,
+                work + PUSH_OFFSET,
+                work_va + GR_SEM_OFFSET,
+                work_va + HOST_SEM_OFFSET,
+                class,
+                pb_variant,
+            );
+            let entry = gpfifo_entry(work_va + PUSH_OFFSET, push_len as u32);
+            Vram::write32(e, work + GPFIFO_OFFSET, entry[0]);
+            Vram::write32(e, work + GPFIFO_OFFSET + 4, entry[1]);
+            e.report(REPORT_PROBE + 21, push_len as u32);
+            e.flush();
         }
         // Probe44 (2026-12-23): variant10 idles the loaded ctx 5s before the
         // doorbell (libcuda's channel loads at bind, kicks seconds later).
