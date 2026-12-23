@@ -1191,3 +1191,13 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - Sysmem PTE flags audit clean vs pr1623 (kind 0=pitch, VOL=0 cached,
   SysMemCoh, privilege set). Remaining: inter-channel preempt (untested
   cleanly), handler bit-cases for SET_OBJECT trap class.
+
+### Handler disasm (_nv032696rm) — trap case needs no callback for our traps
+- Bit 0x10 (trap) case: FIFO off at entry, read trap regs + object-table
+  class (subch remapped by _nv033032rm when bit31 set), FIFO bit16 on,
+  _nv031677rm dispatch, mask bit set, W1C 0x400100=0x10, resume.
+- _nv031677rm dispatches per-(class,method) callbacks from a .rodata
+  table; 0xb1c0 registers only 0x1528/0x220/0x228. Method 0x248 and
+  method 0 (SET_OBJECT) have NO callback (status 0x30, plain resume).
+  Our poll service is equivalent to stock for these traps; libcuda's
+  re-trap loop therefore means bundle fetch itself fails in its ctx.
