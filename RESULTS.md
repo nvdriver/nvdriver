@@ -973,3 +973,15 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   method 0 (SET_OBJECT) with bit31 set and subch field 7 (invalid) — libcuda
   FE traps at class bind/bundle fetch in the loaded ctx, a different point
   than the test VALUE-change wedge. Matches probe28's perturbed signature.
+
+### Probe31 (8c023277, module 2026-12-23-1340) — variant8 passes without replay
+- Compute variant8 (variant1 PB, alias replay SKIPPED) PASSES end-to-end.
+  Store-per-ctx theory dead for compute: alias replay is not what makes the
+  test channel pass. Libcuda trap unchanged (0x80070000 = method0/bit31/subch7,
+  data 0). Pass-run trap latch 0x80010248 = method 0x248 subch1 (benign).
+- Libcuda instance words at stall all sane (PDB, limit, sig, subdev
+  0x30000001, GP_BASE 0x2_00000000/1024 entries, PUT=GET=1, bundle regs
+  runtime). RAMFC builder diff (test ramfc_words vs fifo initialize_ramfc):
+  test-only 0x9c=0x100; libcuda-only 0xf4=0x1000, 0xac bit17 (stock-faithful);
+  acquire identical (0x7ffff902). Probe32: dump RAMFC key words at promote,
+  set 0x9c=0x100.
