@@ -177,6 +177,7 @@ pub mod pf;
 pub mod pf_construct;
 pub mod pmgr_i2c;
 pub mod pmu_bar2;
+pub mod pmu_clk_groups;
 pub mod pmu_command_memory;
 pub mod pmu_deferred;
 pub mod pmu_dmem;

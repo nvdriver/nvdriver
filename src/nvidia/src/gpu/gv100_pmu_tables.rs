@@ -155,7 +155,7 @@ pub fn parse_clk_prog_master_ratio(
     })
 }
 
-fn pmu_rom_offset(len: usize, pointer: u32, base: u32, expansion: u32) -> Option<usize> {
+pub(super) fn pmu_rom_offset(len: usize, pointer: u32, base: u32, expansion: u32) -> Option<usize> {
     let p = if pointer <= base {
         pointer
     } else {

@@ -591,7 +591,7 @@ fn bit_four_ptrs(data: &[u8], tok: &BitTokenEntry, id: BitTokenId) -> Result<[u3
 }
 
 /// The data bytes of `tok`, when the token has the expected id and lies inside `data`.
-fn bit_token_data<'a>(
+pub(super) fn bit_token_data<'a>(
     data: &'a [u8],
     tok: &BitTokenEntry,
     id: BitTokenId,
