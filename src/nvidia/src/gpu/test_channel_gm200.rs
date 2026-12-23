@@ -525,7 +525,7 @@ pub fn build_push_words<F: FnMut(u32)>(
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
         }
-        1 | 9 | 10 | 11 | 15 => {
+        1 | 9 | 10 | 11 | 15 | 17 => {
             for veid in (0..64u32).rev() {
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
@@ -1093,6 +1093,21 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
             for _ in 0..500 {
                 Io::delay_us(e, 10_000);
             }
+        }
+        // Probe49 (2026-12-23): variant17 forces a preempt/save + reload cycle
+        // before the doorbell (libcuda's ctx is preempted by other channels
+        // between bind-load and kick). If firmware save corrupts FE state in
+        // the slot image, this now traps at SET_OBJECT like libcuda.
+        if pb_variant == 17 {
+            Io::write32(e, PFIFO_PREEMPT, PREEMPT_TSG | TSG_ID);
+            let _preempted = poll(e, PFIFO_PREEMPT, 1 << 20, 0);
+            for _ in 0..100 {
+                Io::delay_us(e, 10_000);
+            }
+            for op in lfifo::encode_runlist_submit_mmio((runlist >> 12) as u32, 0, 2, RUNLIST) {
+                submitted &= exec(e, op);
+            }
+            e.report(REPORT_PROBE + 5, u32::from(submitted));
         }
         let gp_put = u64::from(chid) * USERD_BYTES + u64::from(lfifo::USERD_GP_PUT_OFFSET);
         let _ = e.bar1_write32(gp_put, 1);

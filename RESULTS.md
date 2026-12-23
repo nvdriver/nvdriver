@@ -1131,3 +1131,10 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   innocent (PDE1/60/256 all pass). Libcuda trap unchanged.
 - Probe48: full libcuda instance-word dump at promote vs test constants;
   pagepool/attrib PDE walks in poll sweep.
+
+### Probe48 (48070ba0, module 2026-12-23-1542) — instance words match test
+- Full libcuda instance dump per promote matches test constants (PDB,
+  limit lo/hi, sig, acquire, PB_HEADER, subdev, 0x9c, privileged e4,
+  WFI). Pagepool/attrib walks valid. Instance-builder theory dead.
+- Probe49: variant17 = preempt+resubmit cycle in test channel before
+  doorbell (save/restore corruption discriminator).
