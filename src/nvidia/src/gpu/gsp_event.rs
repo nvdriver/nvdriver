@@ -445,8 +445,10 @@ pub struct Absent {
     pub subsystem: &'static str,
 }
 
-/// The subsystem each remaining stock handler acts on; nvidia_rs constructs none of them (see
-/// `docs/GSP_EVENTS.md` for the stock condition under which GSP-RM sends each event).
+/// The subsystem each remaining stock handler acts on; nvidia_rs constructs none of them. Each event's stock handler
+/// is named in `dispatch` of `analysis/gsp-rpc/580.178.04.json` (and of each profile's
+/// `analysis/driver-profiles/<release>/rpc.json`); the condition under which GSP-RM sends the event is that handler's
+/// subsystem being constructed, in the release's kernel_gsp.c.
 pub const ABSENT: &[(&str, &str)] = &[
     ("SIM_READ", "simulation (IS_SIMULATION)"),
     ("SIM_WRITE", "simulation (IS_SIMULATION)"),
@@ -517,7 +519,8 @@ fn read(p: &[u8], f: &Field) -> u64 {
     }
 }
 
-/// Reads fields of one structure from a payload already checked to hold `sizeof` of it.
+/// Reads fields of one structure from a payload already checked to hold what its handler needs (`sizeof` of it, or for
+/// `RC_TRIGGERED` its Xid fields, [`rc_triggered_need`]); a field the payload does not hold whole reads as absent.
 #[derive(Clone, Copy)]
 struct Reader<'p> {
     p: &'p [u8],
@@ -528,7 +531,9 @@ impl<'p> Reader<'p> {
     fn opt(&self, name: &str) -> Option<u64> {
         self.s
             .field(name)
-            .filter(|f| f.count == 1)
+            .filter(|f| {
+                f.count == 1 && u64::from(f.offset) + u64::from(f.size) <= self.p.len() as u64
+            })
             .map(|f| read(self.p, f))
     }
 
@@ -560,6 +565,17 @@ fn cstr(b: &[u8]) -> &[u8] {
     &b[..n]
 }
 
+/// The bytes an `RC_TRIGGERED` record must hold: up to the end of its Xid fields (`mmuFaultAddrHi`, the last field the
+/// `NVRM: Xid` line and the scrubber are built from, [`RcTriggered::xid_report`]). Stock reads the record without a
+/// length check (`_kgspRpcRCTriggered`, kernel_gsp.c); nvidia_rs drops a record shorter than that, and reads a later
+/// field (the 615 channel info, `rcJournalBufferSize`) only when the record holds it whole, else as absent (no
+/// journal, the release's handler without channel info). A record of 44 to 47 bytes is no longer dropped for lacking
+/// the journal size.
+fn rc_triggered_need(s: &Struct) -> u32 {
+    s.field("mmuFaultAddrHi")
+        .map_or(s.bytes, |f| f.offset + f.size)
+}
+
 /// Decodes event `function` with payload `p` (the bytes after the RPC message header) as `abi`'s release
 /// dispatches it.
 pub fn decode<'a>(abi: &RpcAbi, function: u32, p: &'a [u8]) -> Event<'a> {
@@ -581,6 +597,7 @@ pub fn decode<'a>(abi: &RpcAbi, function: u32, p: &'a [u8]) -> Event<'a> {
             // padding the record does not carry (`rpc_post_event_v17_00`: `eventData` at 29, `sizeof` 32). nvidia_rs
             // read `POST_EVENT` and `OS_ERROR_LOG` that way before the layouts were extracted.
             let need = match s.fields.last() {
+                _ if name_eq(name, "RC_TRIGGERED") => rc_triggered_need(s),
                 Some(f) if f.size == 1 && f.count != 1 => f.offset,
                 _ => s.bytes,
             };

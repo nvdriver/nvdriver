@@ -313,6 +313,66 @@ fn rc_triggered_follows_each_layout() {
     ));
 }
 
+/// A record shorter than the structure but holding the Xid fields (up to `mmuFaultAddrHi`, byte 36) is decoded:
+/// the fault fields reach the Xid line and the scrubber, and a later field it does not hold whole reads as absent (no
+/// journal, no 615 channel info). Shorter than that it is dropped. In every layout: the Xid fields lead each.
+#[test]
+fn rc_triggered_needs_only_its_xid_fields() {
+    let fields: &[(&str, u64)] = &[
+        ("chid", 7),
+        ("exceptType", 31),
+        ("mmuFaultAddrLo", 0x1000),
+        ("mmuFaultAddrHi", 2),
+        ("rcJournalBufferSize", 9),
+    ];
+    let abis = core::iter::once(&base::BASE).chain(crate::profile::PROFILES.iter().map(|p| p.rpc));
+    for abi in abis {
+        let st = abi.layout("rpc_rc_triggered_v17_02").unwrap();
+        let full = rc_payload(abi, fields);
+        assert!(
+            matches!(
+                decode(abi, 0x1004, &full[..35]),
+                Event::Truncated {
+                    need: 36,
+                    have: 35,
+                    ..
+                }
+            ),
+            "{}",
+            abi.release
+        );
+        let journal = st.field("rcJournalBufferSize").unwrap();
+        for len in [36, 40, 44, 47, journal.offset as usize, st.bytes as usize] {
+            let e = decode(abi, 0x1004, &full[..len]);
+            let Event::RcTriggered(rc) = e else {
+                panic!("{} at {len}: {e:?}", abi.release)
+            };
+            assert_eq!(
+                (rc.chid, rc.except_type, rc.mmu_fault_addr),
+                (7, 31, 0x2_0000_1000),
+                "{} at {len}",
+                abi.release
+            );
+            let holds = |f: &str| {
+                st.field(f)
+                    .is_some_and(|f| (f.offset + f.size) as usize <= len)
+            };
+            assert_eq!(
+                rc.journal_bytes,
+                if holds("rcJournalBufferSize") { 9 } else { 0 },
+                "{} at {len}",
+                abi.release
+            );
+            assert_eq!(
+                rc.channel_info_type.is_some(),
+                holds("rcChannelInfoType"),
+                "{} at {len}",
+                abi.release
+            );
+        }
+    }
+}
+
 /// A future release that renumbers events, moves fields and dispatches a new event: decoding follows its tables,
 /// and the new event is reported as not ported (`tools/driver_profile.py` reports the same from `rpc.json`).
 #[test]
