@@ -1145,3 +1145,8 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   reported), so idle-preempt theory is neither confirmed nor cleanly refuted.
 - Libcuda unchanged (trap 0x80070000). Probe50: slot-vs-template full-image
   word compare at promote (CE copy integrity).
+
+### Probe50 (5116911c, module 2026-12-23-1555) — slot image == template
+- Full-image compare at promote: 0 mismatches (header words excluded).
+  CE slot copy clean; image innocent. Probe51: verified preempt+resubmit
+  cycle in test channel (probe49 cycle engagement was unconfirmed).
