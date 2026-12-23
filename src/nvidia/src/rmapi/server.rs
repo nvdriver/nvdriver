@@ -302,22 +302,24 @@ impl Client {
     }
 }
 
-/// Most `RS_SHARE_TYPE_PID` and, separately, `RS_SHARE_TYPE_CLIENT` targets one resource keeps.
+/// Most `RS_SHARE_TYPE_CLIENT` targets one resource keeps.
 const MAX_SHARED_TARGETS: usize = 16;
 
-/// One `NV_ESC_RM_SHARE` target of the resource in `slot`: a PID (`RS_SHARE_TYPE_PID`) or a client handle
-/// (`RS_SHARE_TYPE_CLIENT`). The targets live in [`Server::share_targets`], not in `Resource`: `Resource` is copied
-/// by value throughout the server, and with two inline target arrays (168 bytes) every copy became a `memcpy` call,
-/// which the kernel object must not contain (`tools/check_kernel_module.py`).
+/// One `RS_SHARE_TYPE_CLIENT` policy of the resource in `slot`: the client it names and the rights it shares. A
+/// list holds one policy per client (`rsSharePolicyEquals` compares the target only for this type). The policies
+/// live in [`Server::share_targets`], not in `Resource`: `Resource` is copied by value throughout the server, and
+/// with inline target arrays every copy became a `memcpy` call, which the kernel object must not contain
+/// (`tools/check_kernel_module.py`).
 #[derive(Clone, Copy)]
 struct ShareTarget {
     slot: usize,
-    kind: u16,
     target: u32,
     /// The rights the policy shares (`RS_SHARE_POLICY::accessMask`, [`client::ACCESS_DUP_OBJECT`] and so on).
     mask: u32,
 }
 
+/// `RS_SHARE_TYPE_ALL` (rs_access.h).
+const SHARE_TYPE_ALL: u16 = 1;
 /// `RS_SHARE_TYPE_PID` (rs_access.h).
 const SHARE_TYPE_PID: u16 = 4;
 
@@ -335,6 +337,9 @@ struct Resource {
     /// Explicit cross-client share policy (`NV_ESC_RM_SHARE` / `_nv000663rm`).
     /// The rights its `RS_SHARE_TYPE_ALL` policy shares (0: none).
     shared_all: u32,
+    /// The rights its `RS_SHARE_TYPE_PID` policy shares with the clients of the owner's own process (0: none). The
+    /// policy names no process: its target is never read (`cliresShareCallback_IMPL`, `rsSharePolicyEquals`).
+    shared_pid: u32,
     /// [`Server::share_targets`] may hold entries for this slot.
     share_targets: bool,
     /// Number of live direct child resources (`parent == self.handle`), used to skip
@@ -361,6 +366,7 @@ impl Resource {
             high_priority,
             invalidated: false,
             shared_all: 0,
+            shared_pid: 0,
             share_targets: false,
             child_count: 0,
         }
@@ -955,41 +961,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         right: u32,
     ) -> bool {
         let src_pid = self.client_pid(src_client).unwrap_or(0);
+        // RS_SHARE_TYPE_PID matches a caller of the source client's own process; the policy's target is never read
+        // (`cliresShareCallback_IMPL`, client_resource.c)
+        let same_process = caller.pid != 0 && src_pid == caller.pid;
+        // RS_SHARE_TYPE_CLIENT matches the client the object goes to (`resShareCallback_IMPL`); 0 names none
+        let dst = dst_client.filter(|dc| *dc != 0);
         // the owner has every right (`RS_ACCESS_FLAG_ALLOW_OWNER`); administrator and same-process duplication are
         // nvidia_rs's existing DUP policy and grant nothing else (stock's default PID policy shares only
         // RS_ACCESS_DUP_OBJECT, sharing.c `serverInitGlobalSharePolicies`, and RS_ACCESS_DEBUG has no
         // RS_ACCESS_FLAG_ALLOW_PRIVILEGED, rs_access_rights.c)
         let dup = right == client::ACCESS_DUP_OBJECT;
         self.client_owned_by(src_client, caller)
-            || (dup && (caller.admin || (caller.pid != 0 && src_pid == caller.pid)))
+            || (dup && (caller.admin || same_process))
             || src_slot.is_some_and(|slot| {
                 self.resources[slot].as_ref().is_some_and(|r| {
                     r.shared_all & right != 0
+                        || (same_process && r.shared_pid & right != 0)
                         || (r.share_targets
-                            && ((caller.pid != 0
-                                && self.share_target_mask(slot, SHARE_TYPE_PID, caller.pid)
-                                    & right
-                                    != 0)
-                                || dst_client.is_some_and(|dc| {
-                                    dc != 0
-                                        && self.share_target_mask(
-                                            slot,
-                                            client::SHARE_TYPE_CLIENT,
-                                            dc,
-                                        ) & right
-                                            != 0
-                                })))
+                            && dst.is_some_and(|dc| self.share_target_mask(slot, dc) & right != 0))
                 })
             })
             || self.share_list(src_client).is_some_and(|list| {
-                list.entries().any(|p| {
-                    p.action & (client::SHARE_ACTION_REVOKE | client::SHARE_ACTION_REQUIRE) == 0
-                        && p.access_mask & right != 0
-                        && (p.kind == 1
-                            || (p.kind == 4 && caller.pid != 0 && p.target == caller.pid)
-                            || (p.kind == client::SHARE_TYPE_CLIENT
-                                && dst_client.is_some_and(|dc| dc != 0 && p.target == dc)))
-                })
+                list.shared_rights(|p| match p.kind {
+                    SHARE_TYPE_ALL => true,
+                    client::SHARE_TYPE_CLIENT => dst == Some(p.target),
+                    SHARE_TYPE_PID => same_process,
+                    // OS_SECURITY_TOKEN, SMC_PARTITION, GPU and FM_CLIENT are not evaluated here: a policy of such a
+                    // type grants nothing and, as a REQUIRE, withholds its rights from the list's other grants
+                    _ => false,
+                }) & right
+                    != 0
             })
     }
     /// `ksmdbgssnConstruct_IMPL` (CPU-RM) for a `GT200_DEBUGGER` (`0x83de`) of a user: the debugged client
@@ -1207,6 +1208,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             high_priority: validated.high_priority,
             invalidated: false,
             shared_all: 0,
+            shared_pid: 0,
             share_targets: false,
             child_count: 0,
         };
@@ -1311,9 +1313,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         }
         let revoke = action & 0x1 != 0;
         let compose = action & 0x4 != 0;
+        // RS_SHARE_TYPE_PID's target is never read (`cliresShareCallback_IMPL`, `rsSharePolicyEquals`), so a PID
+        // policy of any target is accepted
         match share_type {
-            1 => {}
-            3 | 4 => {
+            SHARE_TYPE_ALL | SHARE_TYPE_PID => {}
+            client::SHARE_TYPE_CLIENT => {
                 if !revoke && target == 0 {
                     return status::INVALID_ARGUMENT;
                 }
@@ -1323,25 +1327,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if share_type == client::SHARE_TYPE_CLIENT && !revoke && !self.client_exists(target) {
             return status::INVALID_OBJECT_HANDLE;
         }
-        // Everything that can fail is decided before anything changes. A plain share starts from an empty target
-        // list, so only a compose grant can find the list full: it then takes the entry of a client that no longer
-        // exists, else it is refused.
-        let grant = share_type != 1 && !revoke;
+        // Everything that can fail is decided before anything changes. A list holds one CLIENT policy per client
+        // (`rsSharePolicyEquals`): a grant to a client the list already names adds to that policy whatever its mask,
+        // even none; only a grant to a new client needs an entry. A plain share starts from an empty list, so only a
+        // compose grant can find the list full: it then takes the entry of a client that no longer exists, else it is
+        // refused.
+        let existing = if share_type == client::SHARE_TYPE_CLIENT && compose {
+            self.share_target(slot, target)
+        } else {
+            None
+        };
         let mut placement = None;
-        if grant && !(compose && self.share_target_mask(slot, share_type, target) != 0) {
+        if share_type == client::SHARE_TYPE_CLIENT && !revoke && existing.is_none() {
             let mut count = 0;
             let mut stale = None;
             if compose {
                 for (idx, entry) in self.share_targets.iter().enumerate() {
                     let Some(t) = entry else { continue };
-                    if t.slot != slot || t.kind != share_type {
+                    if t.slot != slot {
                         continue;
                     }
                     count += 1;
-                    if stale.is_none()
-                        && share_type == client::SHARE_TYPE_CLIENT
-                        && !self.client_exists(t.target)
-                    {
+                    if stale.is_none() && !self.client_exists(t.target) {
                         stale = Some(idx);
                     }
                 }
@@ -1361,45 +1368,42 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::OBJECT_NOT_FOUND;
         };
         // Each policy keeps the rights it shares (rs_access_map.c): a plain share starts the list over
-        // (`clientShareResource_IMPL`), a grant adds its mask to the policy with the same type and target
-        // (`rsShareListInsert`), a revoke takes it away and a policy left with no right goes (`rsShareListRemove`).
+        // (`clientShareResource_IMPL`), a grant adds its mask to the policy with the same key (`rsShareListInsert`),
+        // and a revoke takes it away; a CLIENT policy a revoke leaves with no right goes (`rsShareListRemove`).
+        let update = |mask: u32| {
+            if revoke {
+                mask & !access_mask
+            } else {
+                mask | access_mask
+            }
+        };
         if !compose {
             res.shared_all = 0;
+            res.shared_pid = 0;
         }
-        if share_type == 1 {
-            res.shared_all = if revoke {
-                res.shared_all & !access_mask
-            } else {
-                res.shared_all | access_mask
-            };
+        match share_type {
+            SHARE_TYPE_ALL => res.shared_all = update(res.shared_all),
+            SHARE_TYPE_PID => res.shared_pid = update(res.shared_pid),
+            _ => {}
         }
         if placement.is_some() {
             res.share_targets = true;
         }
         if !compose {
             self.remove_share_targets(slot, |_| true);
-        } else if share_type != 1 {
-            let matches = |t: &ShareTarget| {
-                t.kind == share_type && (t.target == target || (revoke && target == 0))
-            };
-            for idx in 0..self.share_targets.len() {
-                if let Some(t) = self.share_targets[idx]
-                    .as_mut()
-                    .filter(|t| t.slot == slot && matches(t))
-                {
-                    t.mask = if revoke {
-                        t.mask & !access_mask
-                    } else {
-                        t.mask | access_mask
-                    };
-                }
+        }
+        if let Some(idx) = existing {
+            let left = self.share_targets[idx].as_mut().map(|t| {
+                t.mask = update(t.mask);
+                t.mask
+            });
+            if revoke && left == Some(0) {
+                self.share_targets.clear_slot(idx);
             }
-            self.remove_share_targets(slot, |t| t.mask == 0);
         }
         if let Some(idx) = placement {
             self.share_targets[idx] = Some(ShareTarget {
                 slot,
-                kind: share_type,
                 target,
                 mask: access_mask,
             });
@@ -1407,13 +1411,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         status::OK
     }
 
-    /// The rights the resource in `slot` shares with `target` through its `NV_ESC_RM_SHARE` targets of `kind`; 0
-    /// when it has no such target.
-    fn share_target_mask(&self, slot: usize, kind: u16, target: u32) -> u32 {
+    /// The index in [`Self::share_targets`] of the CLIENT policy that the resource in `slot` keeps for `target`.
+    fn share_target(&self, slot: usize, target: u32) -> Option<usize> {
         self.share_targets
             .iter()
-            .flatten()
-            .find(|t| t.slot == slot && t.kind == kind && t.target == target)
+            .position(|t| t.is_some_and(|t| t.slot == slot && t.target == target))
+    }
+
+    /// The rights the resource in `slot` shares with the client `target` through its CLIENT policies; 0 when it
+    /// names no such client.
+    fn share_target_mask(&self, slot: usize, target: u32) -> u32 {
+        self.share_target(slot, target)
+            .and_then(|idx| self.share_targets[idx])
             .map_or(0, |t| t.mask)
     }
 
@@ -2421,9 +2430,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         });
         self.clients[client_slot] = None;
         for idx in 0..self.share_targets.len() {
-            if self.share_targets[idx]
-                .is_some_and(|t| t.kind == client::SHARE_TYPE_CLIENT && t.target == client.handle)
-            {
+            if self.share_targets[idx].is_some_and(|t| t.target == client.handle) {
                 self.share_targets.clear_slot(idx);
             }
         }
@@ -2928,6 +2935,7 @@ mod dependant_order_tests {
                 high_priority: false,
                 invalidated: i % 13 == 0,
                 shared_all: 0,
+                shared_pid: 0,
                 share_targets: false,
                 child_count: 0,
             };
