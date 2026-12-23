@@ -27,11 +27,21 @@ def session(*requests, sync=False):
 
 class CaptureTests(unittest.TestCase):
     def test_first_session_status_and_optional_sync(self):
-        for sync in (False, True):
-            with self.subTest(sync=sync):
-                first = session(LOAD, STATUS, UNLOAD, sync=sync)
+        absent = session(LOAD, STATUS, UNLOAD)
+        synced = session(LOAD, STATUS, UNLOAD, sync=True)
+        delayed = synced.replace(SYNC, f"SS_SYNC seq=29 off=0x10600 sz=0x10 dir=1\n{SYNC}")
+        cases = (
+            ("absent", absent, False),
+            ("adjacent", synced, True),
+            ("delayed", delayed, False),
+            ("offset", synced.replace("off=0xb8c50", "off=0xb8c54"), False),
+            ("size", synced.replace("sz=0x50110", "sz=0x5010c"), False),
+            ("direction", synced.replace("dir=1", "dir=0"), False),
+        )
+        for case, first, sync in cases:
+            with self.subTest(case=case):
                 # A later generation is present and must not contribute.
-                full = first + session(LOAD, STATUS, UNLOAD, sync=True)
+                full = first + synced
                 self.assertEqual(
                     capture.first_session_readback(full, first),
                     ({"load": 1, "status": 2, "unload": 3}, sync),
@@ -46,6 +56,9 @@ class CaptureTests(unittest.TestCase):
         duplicate = trace.replace("seq=5", "seq=4")
         with self.assertRaisesRegex(ValueError, "duplicate"):
             capture.first_session_readback(duplicate, duplicate)
+        gap = trace.replace("seq=5", "seq=6")
+        with self.assertRaisesRegex(ValueError, "sequence has a gap"):
+            capture.first_session_readback(gap, gap)
         misordered = trace.replace("seq=1", "seq=2").replace(f"seq=2 {STATUS}", f"seq=1 {STATUS}")
         with self.assertRaisesRegex(ValueError, "in that order"):
             capture.first_session_readback(misordered, misordered)
