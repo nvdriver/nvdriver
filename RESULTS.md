@@ -1004,3 +1004,11 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   instance VA-limit hi word (inst+0x20c) never dumped; lo=0xffffffff seen.
   Probe34 dumps limit/WFI/method-buffer words at promote and widens the
   limit hi if short.
+
+### Probe34 (d87fab99, module 2026-12-23-1400) — VA-limit innocent
+- Inst dump at promote: limit hi (inst+0x20c) = 0xff (full 40-bit, no fix
+  needed); WFI ptr correct (main_va|4); method-buffer/subctx words 0;
+  PB_HEADER/timeslice match test constants. Trap unchanged 0x80070000.
+- Remaining libcuda-only interventions never A/B'd since probe9: probe6/7
+  slot-image rewrite and probe20 promote alias replay. Probe35 disables
+  both in the libcuda promote path.

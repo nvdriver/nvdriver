@@ -7416,7 +7416,9 @@ impl Engine for LiveEngine {
             // VAs are unmapped in the runtime PDB. Dump the save area
             // (0x904..) then rewrite golden base words to runtime VAs.
             // Notes: 0x4d58_0d00+i = ctx+0x8f0+4i dump; 0d20/21/22 = rewrite counts.
-            if let Some(ctx) = self.tsg_gr_ctxs.iter().find(|s| s.active && s.group_id == group).map(|s| s.vram) {
+            // Probe35: disabled (never A/B'd since probe9; suspect for libcuda
+            // SET_OBJECT trap). None => dump+rewrite skipped.
+            if let Some(ctx) = None::<u64> {
                 for i in 0..32u32 {
                     let w = self.pramin_read32(ctx + 0x8f0 + 4 * u64::from(i));
                     self.note(0x4d58_0d00 + i, w);
@@ -7607,7 +7609,8 @@ impl Engine for LiveEngine {
         {
             use nv_rs_core::gpu::gr_golden::Io as _;
             let len = ALIAS_LEN.load(Ordering::Relaxed) as usize;
-            if len > 0 && len <= 0x2b00 {
+            // Probe35: disabled together with probe7 rewrite (see above).
+            if false && len > 0 && len <= 0x2b00 {
                 // SAFETY: module-lifetime static, single-writer at creation.
                 let list = unsafe {
                     core::slice::from_raw_parts(ptr::addr_of!(ALIAS_LIST).cast::<u8>(), len)
