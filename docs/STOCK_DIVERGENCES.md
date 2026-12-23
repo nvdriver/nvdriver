@@ -561,3 +561,15 @@ a new entry starts at SD-26.
   `kernel-open/nvidia/pci_adapter.c` (`nv_rs_pci_flr_unbound`), `kernel-open/nvidia/pci_driver.c`
   (`release_retained_store`, comment `stock divergence SD-49`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`gsp_after_reset`).
 - **Status:** open.
+
+## PMGR power policy
+
+### SD-75 — GV100 class 0x29 SET uses initial host policy state
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv053486rm` and `_nv053533rm` serialize live policy state and client counts. `_nv051580rm` and `_nv029968rm` resolve the logical GPIO function to its lowest registered pin. `_nv053694rm` and `_nv015719rm` account for violation clients.
+- **nvdriver**: Encodes initial client counts and the PMGR PWM clock from the matched boot profile and computes violation references from ROM tails. Extended type-0 SETs require the host's nonzero ordered TGP envelope capped at 1,000,000 mW. Unsupported type-0 parameters, duplicate physical pins (SD-54), and conflicting PWM modes are refused. Other layouts use the existing V100 encoder.
+- **Why**: Initial SET encoding has ROM data and no live RM policy graph.
+- **Stock's likely reason**: Guess: serializing live objects supports policy updates and board-specific GPIO routing.
+- **Suspect it when**: Policy counts differ after reconfiguration or an extended envelope or GPIO route refuses replay.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy`, `pwr_policy_gpio`, `visit_pmgr_gpio`).
+- **Status**: Open. The full class 0x29 payload matches all three ROM-matched stock captures.
