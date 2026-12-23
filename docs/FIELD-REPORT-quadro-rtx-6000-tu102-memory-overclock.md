@@ -110,8 +110,13 @@ After the failure the card did not start again until its function was reset. Wit
 
 ## Core clock `[O]`
 
-The GPC row of the same table is 0..0 too. For both: `--gpc -1000 1000 --mem -1000 3000`, then
-`nvmlDeviceSetGpcClkVfOffset`. It counts in core MHz and shifts the voltage/frequency curve, so the voltage limits stay.
+The GPC row of the same table is 0..0 too, so this needs another copy with both ranges:
+
+```
+python3 tools/vbios_clock_offset_range.py card.rom override-both.bin --gpc -1000 1000 --mem -1000 3000
+```
+
+Unload the modules, then repeat step 4 with this file. After that `nvmlDeviceSetGpcClkVfOffset` accepts offsets. It counts in core MHz and shifts the voltage/frequency curve, so the voltage limits stay.
 
 The test repeats chaotic FP32 and FP64 maps with integer work, 589,824 threads, and compares every result with a reference
 from the same session at offset 0. "Light" runs 512 threads, where the clock is highest. It found a planted error in each session.

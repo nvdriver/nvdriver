@@ -31,6 +31,7 @@ def efi(size):
     """The last image for the PCI specification; its NVIDIA extension says that more follow."""
     b = image(size, b"\x55\xaa", b"PCIR", 3, True)
     b[0x60:0x64] = b"NPDE"
+    struct.pack_into("<HH", b, 0x64, 0x100, 0xB)
     struct.pack_into("<H", b, 0x68, size // 512)
     return b
 
@@ -67,6 +68,32 @@ class ClockOffsetRange(unittest.TestCase):
         for bad in (b"", rom()[:0x700], rom()[:0xB00], edit(TABLE, 1), edit(0x10D, 1), edit(0x300, 1), edit(0x102, 1)):
             with self.assertRaises(v.RomError):
                 v.widen(bad, {"mem": (-1000, 3000)})
+
+    def test_unusual_headers_are_refused_with_a_clear_error(self):
+        def with_word(at, value):
+            b = bytearray(rom())
+            struct.pack_into("<H", b, at, value)
+            b[LEGACY - 1] = (b[LEGACY - 1] - sum(b[:LEGACY])) & 0xFF
+            return bytes(b)
+
+        ok = with_word(0x10E, 24)
+        self.assertEqual(v.ranges(ok)["mem"], (0, 0))
+        for name, bad in {
+            "token payload": with_word(0x10E, 23),
+            "token size": with_word(0x108, 0x080C),
+            "NPDE revision": with_word(LEGACY + 0x64, 0x102),
+            "NPDE length": with_word(LEGACY + 0x66, 0xA),
+        }.items():
+            with self.subTest(name), self.assertRaises(v.RomError):
+                v.widen(bad, {"mem": (-1000, 3000)})
+        # The PCI structure starts inside the file but ends outside it.
+        cut = bytearray(0x200)
+        cut[:2] = b"\x55\xaa"
+        struct.pack_into("<H", cut, 0x18, 0x1ED)
+        cut[0x1ED:0x1F1] = b"PCIR"
+        cut[0x1FD] = 1
+        with self.assertRaises(v.RomError):
+            v.images(bytes(cut))
 
     def test_a_range_without_zero_is_refused(self):
         for bad in ((100, 3000), (-1000, -1), (0, 40000)):

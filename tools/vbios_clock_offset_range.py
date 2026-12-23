@@ -31,10 +31,14 @@ class RomError(ValueError):
     pass
 
 
-def _u16(rom, at):
-    if at < 0 or at + 2 > len(rom):
+def _u8(rom, at):
+    if not 0 <= at < len(rom):
         raise RomError(f"read at {at:#x} is outside the file")
-    return struct.unpack_from("<H", rom, at)[0]
+    return rom[at]
+
+
+def _u16(rom, at):
+    return _u8(rom, at) | _u8(rom, at + 1) << 8
 
 
 def _u32(rom, at):
@@ -53,15 +57,16 @@ def images(rom):
         size = _u16(rom, pcir + 0x10) * 512
         if size == 0 or at + size > len(rom):
             raise RomError(f"the image at {at:#x} is cut off")
-        out.append((at, size, rom[pcir + 0x14]))
-        last = rom[pcir + 0x15]
+        code, last = _u8(rom, pcir + 0x14), _u8(rom, pcir + 0x15)
         # NVIDIA's extension (NPDE) overrides the PCI "last image" bit: private images follow the EFI one.
         ext = (pcir + _u16(rom, pcir + 0xA) + 15) & ~15
         if rom[ext : ext + 4] == b"NPDE":
-            size, last = _u16(rom, ext + 8) * 512, rom[ext + 0xA]
+            if _u16(rom, ext + 4) not in (0x100, 0x101) or _u16(rom, ext + 6) < 0xB:
+                raise RomError(f"unknown NPDE header in the image at {at:#x}")
+            size, last = _u16(rom, ext + 8) * 512, _u8(rom, ext + 0xA)
             if size == 0 or at + size > len(rom):
                 raise RomError(f"the image at {at:#x} is cut off")
-            out[-1] = (out[-1][0], size, out[-1][2])
+        out.append((at, size, code))
         at += size
         if last & 0x80:
             return out
@@ -72,10 +77,14 @@ def clock_table(rom, legacy):
     bit = rom.find(b"\xff\xb8BIT\0", 0, legacy)
     if bit < 0:
         raise RomError("no BIT header")
-    head, size, count = _u16(rom, bit + 8) & 0xFF, _u16(rom, bit + 9) & 0xFF, _u16(rom, bit + 10) & 0xFF
+    head, size, count = _u8(rom, bit + 8), _u8(rom, bit + 9), _u8(rom, bit + 10)
+    if size != 6:
+        raise RomError(f"BIT tokens of {size} bytes are not known on Turing")
     for i in range(count):
         token = bit + head + i * size
         if _u16(rom, token) == 0x0243:  # id 'C', version 2
+            if _u16(rom, token + 2) < 24:
+                raise RomError("BIT token C version 2 is too short")
             table = _u32(rom, _u16(rom, token + 4) + 8)
             if table + len(HEADER) + 10 * ROW > legacy or not rom.startswith(HEADER, table):
                 raise RomError("the clocks table has another layout than the known Turing one")
