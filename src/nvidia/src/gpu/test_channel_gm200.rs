@@ -525,7 +525,7 @@ pub fn build_push_words<F: FnMut(u32)>(
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
         }
-        1 | 9 | 10 | 11 | 15 | 17 => {
+        1 | 9 | 10 | 11 | 15 | 17 | 18 => {
             for veid in (0..64u32).rev() {
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
@@ -1098,16 +1098,24 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         // before the doorbell (libcuda's ctx is preempted by other channels
         // between bind-load and kick). If firmware save corrupts FE state in
         // the slot image, this now traps at SET_OBJECT like libcuda.
-        if pb_variant == 17 {
+        if pb_variant == 18 {
+            // Probe51: VERIFIED preempt+resubmit cycle (probe49's engagement
+            // was unconfirmed). Reports: REPORT_COUNT=preempted,
+            // REPORT_PROBE+8=resubmitted, +9=0x409b00 after reload poll.
             Io::write32(e, PFIFO_PREEMPT, PREEMPT_TSG | TSG_ID);
-            let _preempted = poll(e, PFIFO_PREEMPT, 1 << 20, 0);
+            let preempted = poll(e, PFIFO_PREEMPT, 1 << 20, 0);
+            e.report(REPORT_COUNT, u32::from(preempted));
             for _ in 0..100 {
                 Io::delay_us(e, 10_000);
             }
+            let mut resubmitted = true;
             for op in lfifo::encode_runlist_submit_mmio((runlist >> 12) as u32, 0, 2, RUNLIST) {
-                submitted &= exec(e, op);
+                resubmitted &= exec(e, op);
             }
-            e.report(REPORT_PROBE + 5, u32::from(submitted));
+            e.report(REPORT_PROBE + 8, u32::from(resubmitted));
+            let _loaded = poll(e, 0x40_9b00, 0x8000_0000, 0x8000_0000);
+            let cur_inst = Io::read32(e, 0x40_9b00);
+            e.report(REPORT_PROBE + 9, cur_inst);
         }
         let gp_put = u64::from(chid) * USERD_BYTES + u64::from(lfifo::USERD_GP_PUT_OFFSET);
         let _ = e.bar1_write32(gp_put, 1);
@@ -1135,7 +1143,7 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
             if ok {
                 out.step = 4;
             }
-            if out.step != 4 {
+            if out.step != 4 && pb_variant != 18 {
                 // Probe39: wait for the trap latch, then the exact stock
                 // sequence (`_nv032696rm` + `_nv033529rm`): FIFO access off
                 // (both bits), read trap regs, W1C intr, FIFO on. Loop <=8x.
