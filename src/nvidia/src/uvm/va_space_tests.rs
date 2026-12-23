@@ -542,6 +542,9 @@ impl Backend for Mock {
         // ioctl (uvm_user_channel.c:787-788): a stop with 1 shows up in the logs below
         let suffix = if immediate { " immediate" } else { "" };
         self.log.push(format!("stop_channel {channel:x}{suffix}"));
+        if self.unavailable == Some("stop_channel") {
+            return Err(Unavailable("stop_channel"));
+        }
         let Some(replies) = self.stop_replies else {
             return Ok(ChannelStop::Stopped);
         };
@@ -1235,6 +1238,52 @@ fn mm_shutdown_stops_and_detaches_the_channels_and_closes_registration() {
         .taken()
         .iter()
         .any(|line| line.starts_with("release_gpu")));
+}
+
+/// A backend failure during the mm shutdown does not leave it halfway: every channel is still stopped and detached,
+/// registration is closed and the mm released, and the first failure is returned. A stop that could not be issued
+/// counts as unconfirmed, so its channels stay mapped and are not released.
+#[test]
+fn mm_shutdown_finishes_when_a_channel_stop_is_unavailable() {
+    let (mut file, mut mock) = ready();
+    for object in [0x84, 0x86] {
+        assert_eq!(
+            register_channel(&mut file, &mut mock, &UUID_A, object, 0, 0),
+            0
+        );
+    }
+    mock.taken();
+    mock.unavailable = Some("stop_channel");
+    assert!(file.mm_shutdown(&mut mock).is_err());
+    mock.unavailable = None;
+    let log = mock.taken();
+    for channel in ["9084", "9086"] {
+        let stop = format!("stop_channel {channel}");
+        assert!(log.contains(&stop), "{log:?}");
+        assert!(
+            !log.contains(&format!("release_channel {channel}")),
+            "{log:?}"
+        );
+    }
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+    // the states are set all the same: user_channels_stopped and UVM_VA_SPACE_MM_STATE_RELEASED
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x85, 0, 0),
+        status::INVALID_STATE.0
+    );
+    let mut block = [9u8, 0, 0, 0, 0xee, 0xee, 0xee, 0xee];
+    let mut caller = TestFile::open();
+    assert_eq!(
+        caller.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut block,
+            MmTarget::Other(&mut file)
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&block, 4), status::PAGE_TABLE_NOT_AVAIL.0);
 }
 
 #[test]

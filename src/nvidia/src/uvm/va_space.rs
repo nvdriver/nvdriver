@@ -1345,12 +1345,29 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     /// `nvUvmInterfaceUnsetPageDirectory` is left to the GPU VA space's destruction, since it has no
     /// effect on accesses outside MPS (the comment at the call), and these VA spaces are not MPS
     /// servers ([`Self::mm_enabled`]).
+    ///
+    /// The caller cannot keep the mm (the file that holds it is going), so a backend failure does not stop the
+    /// shutdown halfway: every GPU and channel is still visited, the states are set, and the first failure is
+    /// returned. A GPU whose stop could not be issued counts as not confirmed stopped ([`Self::hold_unstopped`]),
+    /// so its channels stay mapped as for [`ChannelStop::Unconfirmed`].
     fn mm_shutdown(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
+        let mut result = Ok(());
+        let mut note = |step: Result<(), Unavailable>| {
+            if result.is_ok() {
+                result = step;
+            }
+        };
         self.disallow_new_registers = true;
         if !self.user_channels_stopped {
             for gpu in 0..MAX_GPUS as u8 {
-                if self.gpu_va_space(gpu).is_some() {
-                    self.stop_gpu_channels(backend, gpu)?;
+                if self.gpu_va_space(gpu).is_none() {
+                    continue;
+                }
+                for index in 0..self.channels.len() {
+                    if let Err(error) = self.stop_channel_at(backend, gpu, index) {
+                        note(Err(error));
+                        note(self.hold_unstopped(backend, gpu));
+                    }
                 }
             }
             self.user_channels_stopped = true;
@@ -1360,10 +1377,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 continue;
             };
             let keep = self.unstopped_gpus >> gpu & 1 != 0;
-            self.detach_channel(backend, index, keep)?;
+            note(self.detach_channel(backend, index, keep));
         }
         self.mm_state = MmState::Released;
-        Ok(())
+        result
     }
 
     /// `uvm_va_space_pageable_mem_access_supported` (580.178.04 `uvm_va_space.c:2133-2147`), and
@@ -1947,19 +1964,31 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         gpu: u8,
     ) -> Result<bool, Unavailable> {
         for index in 0..self.channels.len() {
-            let Some(channel) = self.channels[index]
-                .as_ref()
-                .filter(|channel| channel.gpu == gpu)
-                .map(|channel| channel.token)
-            else {
-                continue;
-            };
-            let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate)?;
-            if stop == ChannelStop::Unconfirmed {
-                self.hold_unstopped(backend, gpu)?;
-            }
+            self.stop_channel_at(backend, gpu, index)?;
         }
         Ok(self.unstopped_gpus >> gpu & 1 != 0)
+    }
+
+    /// Stops the channel at `index` if it is in the GPU VA space of `gpu`, and holds that GPU VA space when the stop
+    /// is not confirmed ([`Self::hold_unstopped`]).
+    fn stop_channel_at(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: u8,
+        index: usize,
+    ) -> Result<(), Unavailable> {
+        let Some(channel) = self.channels[index]
+            .as_ref()
+            .filter(|channel| channel.gpu == gpu)
+            .map(|channel| channel.token)
+        else {
+            return Ok(());
+        };
+        let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate)?;
+        if stop == ChannelStop::Unconfirmed {
+            self.hold_unstopped(backend, gpu)?;
+        }
+        Ok(())
     }
 
     fn quarantine_gpu_va_space(
