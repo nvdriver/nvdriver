@@ -57,12 +57,17 @@ def images(rom):
         size = _u16(rom, pcir + 0x10) * 512
         if size == 0 or at + size > len(rom):
             raise RomError(f"the image at {at:#x} is cut off")
+        length = _u16(rom, pcir + 0xA)
+        if length < 0x16 or pcir + length > at + size:
+            raise RomError(f"the PCI data structure does not fit in the image at {at:#x}")
         code, last = _u8(rom, pcir + 0x14), _u8(rom, pcir + 0x15)
         # NVIDIA's extension (NPDE) overrides the PCI "last image" bit: private images follow the EFI one.
-        ext = (pcir + _u16(rom, pcir + 0xA) + 15) & ~15
+        ext = (pcir + length + 15) & ~15
         if rom[ext : ext + 4] == b"NPDE":
             if _u16(rom, ext + 4) not in (0x100, 0x101) or _u16(rom, ext + 6) < 0xB:
                 raise RomError(f"unknown NPDE header in the image at {at:#x}")
+            if ext + _u16(rom, ext + 6) > at + size:
+                raise RomError(f"the NPDE header does not fit in the image at {at:#x}")
             size, last = _u16(rom, ext + 8) * 512, _u8(rom, ext + 0xA)
             if size == 0 or at + size > len(rom):
                 raise RomError(f"the image at {at:#x} is cut off")
@@ -72,8 +77,9 @@ def images(rom):
             return out
 
 
-def clock_table(rom, legacy):
+def clock_table(rom, chain):
     """Returns the offset of the clocks table; it has to lie in the legacy image."""
+    legacy, end = chain[0][1], chain[-1][0] + chain[-1][1]
     bit = rom.find(b"\xff\xb8BIT\0", 0, legacy)
     if bit < 0:
         raise RomError("no BIT header")
@@ -83,9 +89,10 @@ def clock_table(rom, legacy):
     for i in range(count):
         token = bit + head + i * size
         if _u16(rom, token) == 0x0243:  # id 'C', version 2
-            if _u16(rom, token + 2) < 24:
-                raise RomError("BIT token C version 2 is too short")
-            table = _u32(rom, _u16(rom, token + 4) + 8)
+            length, payload = _u16(rom, token + 2), _u16(rom, token + 4)
+            if length < 24 or payload + length > end:
+                raise RomError("BIT token C version 2 is too short or cut off")
+            table = _u32(rom, payload + 8)
             if table + len(HEADER) + 10 * ROW > legacy or not rom.startswith(HEADER, table):
                 raise RomError("the clocks table has another layout than the known Turing one")
             return table
@@ -93,8 +100,7 @@ def clock_table(rom, legacy):
 
 
 def ranges(rom):
-    legacy = images(rom)[0][1]
-    table = clock_table(rom, legacy)
+    table = clock_table(rom, images(rom))
     return {n: struct.unpack_from("<hh", rom, table + len(HEADER) + r * ROW + 3) for n, r in ROWS.items()}
 
 
@@ -109,7 +115,7 @@ def widen(rom, new):
     end = chain[-1][0] + chain[-1][1]
     if end > GSP_LIMIT:
         raise RomError(f"the images take {end} bytes, GSP-RM accepts {GSP_LIMIT}")
-    table = clock_table(rom, legacy)
+    table = clock_table(rom, chain)
     out = bytearray(rom[:end])
     for name, (low, high) in new.items():
         if not -32768 <= low <= 0 <= high <= 32767:

@@ -83,6 +83,10 @@ class ClockOffsetRange(unittest.TestCase):
             "token size": with_word(0x108, 0x080C),
             "NPDE revision": with_word(LEGACY + 0x64, 0x102),
             "NPDE length": with_word(LEGACY + 0x66, 0xA),
+            "NPDE beyond the image": with_word(LEGACY + 0x66, 0xFFFF),
+            "PCIR length": with_word(0x4A, 0x15),
+            "PCIR beyond the image": with_word(0x4A, LEGACY - 0x40 + 1),
+            "PCIR beyond the file": with_word(0x4A, 0xFFFF),
         }.items():
             with self.subTest(name), self.assertRaises(v.RomError):
                 v.widen(bad, {"mem": (-1000, 3000)})
@@ -94,6 +98,22 @@ class ClockOffsetRange(unittest.TestCase):
         cut[0x1FD] = 1
         with self.assertRaises(v.RomError):
             v.images(bytes(cut))
+
+    def test_a_token_payload_beyond_the_image_chain_is_refused(self):
+        end = LEGACY + 0x200 + 0x400
+
+        def with_payload(at):
+            b = bytearray(rom())
+            struct.pack_into("<HH", b, 0x10E, 24, at)
+            struct.pack_into("<I", b, at + 8, TABLE)
+            b[LEGACY - 1] = (b[LEGACY - 1] - sum(b[:LEGACY])) & 0xFF
+            return bytes(b)
+
+        v.widen(with_payload(end - 24), {"mem": (-1000, 3000)})
+        # The first bad payload still ends inside the file, in the second bank; the other one ends with the file.
+        for bad in (with_payload(end - 23), with_payload(end - 12)[:end]):
+            with self.assertRaises(v.RomError):
+                v.widen(bad, {"mem": (-1000, 3000)})
 
     def test_a_range_without_zero_is_refused(self):
         for bad in ((100, 3000), (-1000, -1), (0, 40000)):
