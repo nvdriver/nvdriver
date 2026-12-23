@@ -15274,7 +15274,7 @@ mod tests {
             params: &mut p,
         };
         assert_eq!(node.classes.events.construct(&mut req, &|_| Some((Source::Subdevice, gpu))).0, 0);
-        assert_eq!(record_subdevice_action(gpu, user, sub, NV2080_NOTIFIERS_GPU_UNAVAILABLE, 2), 0);
+        assert_eq!(record_notify_action(gpu, user, sub, NV2080_NOTIFIERS_GPU_UNAVAILABLE, 2, true), 0);
         let _ = take_posted_event_data();
         crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
             ga10x::with_test_control_gpu(gpu, gsp, || {
