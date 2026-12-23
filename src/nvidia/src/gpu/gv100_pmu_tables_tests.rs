@@ -694,7 +694,8 @@ fn thermal_device_candidates_keep_rom_ordinals_and_require_caller_admission() {
     const DEVICES: usize = 0x180;
     let mut rom = rom_with_p(0x50);
     rom[11] = rom[..11].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
-    rom[0x54..0x58].copy_from_slice(&(DEVICES as u32).to_le_bytes());
+    let device_pointer = (DEVICES as u32).to_le_bytes();
+    rom[0x54..0x58].copy_from_slice(&device_pointer);
     rom[DEVICES..DEVICES + 4].copy_from_slice(&[0x10, 4, 3, 33]);
     for (slot, data) in [
         (0, [0x01, 0, 0]),
@@ -763,8 +764,12 @@ fn thermal_device_candidates_keep_rom_ordinals_and_require_caller_admission() {
     rom[10] = 2;
     rom[11] = rom[11].wrapping_sub(1);
     rom[18..24].copy_from_slice(&[b'P', 2, 0x4f, 0, 0x90, 0]);
+    rom[0xa4..0xa8].copy_from_slice(&device_pointer);
     let vbios = Vbios::new(&rom, 0, 0x400, 0).unwrap();
-    assert!(vbios.gv100_thermal_device_candidates().is_none());
+    assert!(
+        vbios.gv100_thermal_device_candidates().is_none(),
+        "short final thermal token with a valid device-table pointer"
+    );
 }
 
 #[test]
