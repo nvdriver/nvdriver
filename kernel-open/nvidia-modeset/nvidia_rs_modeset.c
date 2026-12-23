@@ -8845,7 +8845,9 @@ static void kms_evo_retry_pending_sor_dpms(struct nv_rs_kms_device *dev, u32 hea
 		mask &= ~bit;
 		for (oh = 0; oh < dev->num_heads && oh < NV_RS_KMS_MAX_HEADS; oh++) {
 			if ((dev->heads[oh].hw_active || dev->heads[oh].hw_detach_pending) &&
-			    dev->heads[oh].hw_sor == s) {
+			    ((dev->heads[oh].hw_dpy_id != 0U && dev->heads[oh].hw_sor == s) ||
+			     (dev->heads[oh].hw_pending_dpy_id != 0U &&
+			      dev->heads[oh].hw_pending_sor == s))) {
 				in_use = true;
 				break;
 			}
