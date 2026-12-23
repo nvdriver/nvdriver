@@ -200,6 +200,7 @@ check-maintainer:
 	cd $(ROOT) && python3 tools/gpu_generate_clock_inputs_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_host_time_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_therm_sensor_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_ce_scrub_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_host_time_bindings.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_thread_registration_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_timer_init_binary.py --check

@@ -28,6 +28,11 @@ if command -v flock >/dev/null 2>&1; then
             sleep 1
         fi
     done
+else
+    # The shell keeps the open file description locked after Python exits.
+    exec 9>>"$OUT/.build.lock"
+    python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
+    [ "/proc/$$/fd/9" -ef "$OUT/.build.lock" ] || exit 1
 fi
 
 cleanup_tmp() {
@@ -82,37 +87,18 @@ cd "$ROOT"
 # Match the output-tree and source-tree selectors in utils.mk.
 KERNEL_SOURCES=${KERNEL_SOURCES:-${KDIR:-${SYSSRC:-/lib/modules/${KERNEL_UNAME:-$(uname -r)}/build}}}
 KERNEL_BUILD=${KERNEL_OUTPUT:-${SYSOUT:-$KERNEL_SOURCES}}
-KERNEL_CONFIG="$KERNEL_BUILD/.config"
-RUSTC=${RUSTC:-$(command -v rustc || printf '%s/.cargo/bin/rustc' "${HOME:-}")}
-RUSTFLAGS="--cfg=nv_rs_build_product_resolved --cfg=nv_rs_edu_guest --edition=2024 --target=x86_64-unknown-none -C opt-level=2 -C panic=abort -C relocation-model=static -C code-model=kernel -C llvm-args=--max-store-memcpy=4096 -C llvm-args=--max-store-memset=4096 -C no-redzone=yes -C force-frame-pointers=yes -C overflow-checks=yes -C embed-bitcode=yes"
-# Mirror utils.mk kernel mitigation flags so the EDU guest module links and loads cleanly
-# on IBT / call-padding / rethunk / retpoline / SLS kernels (e.g. Arch 7.x, Ubuntu 7.0).
-if [ -r "$KERNEL_CONFIG" ]; then
-    if grep -q '^CONFIG_X86_KERNEL_IBT=y$' "$KERNEL_CONFIG" 2>/dev/null; then
-        RUSTFLAGS="$RUSTFLAGS -Z cf-protection=branch -C jump-tables=no"
-        export RUSTC_BOOTSTRAP=1
-    fi
-    if grep -Eq '^CONFIG_MITIGATION_RETHUNK=y$|^CONFIG_RETHUNK=y$' "$KERNEL_CONFIG" 2>/dev/null; then
-        RUSTFLAGS="$RUSTFLAGS -Z function-return=thunk-extern"
-        export RUSTC_BOOTSTRAP=1
-    fi
-    if grep -Eq '^CONFIG_MITIGATION_RETPOLINE=y$|^CONFIG_RETPOLINE=y$' "$KERNEL_CONFIG" 2>/dev/null; then
-        RUSTFLAGS="$RUSTFLAGS -Z retpoline-external-thunk -C jump-tables=no -C unsafe-allow-abi-mismatch=retpoline,retpoline-external-thunk"
-        export RUSTC_BOOTSTRAP=1
-    fi
-    if grep -Eq '^CONFIG_MITIGATION_SLS=y$|^CONFIG_SLS=y$' "$KERNEL_CONFIG" 2>/dev/null; then
-        RUSTFLAGS="$RUSTFLAGS -C target-feature=+harden-sls-ret,+harden-sls-ijmp"
-    fi
-    if grep -q '^CONFIG_CALL_PADDING=y$' "$KERNEL_CONFIG" 2>/dev/null; then
-        PAD_BYTES=$(sed -n 's/^CONFIG_FUNCTION_PADDING_BYTES=\([0-9][0-9]*\)$/\1/p' "$KERNEL_CONFIG" 2>/dev/null | head -n 1)
-        PAD_BYTES=${PAD_BYTES:-16}
-        RUSTFLAGS="$RUSTFLAGS -Z patchable-function-entry=${PAD_BYTES},${PAD_BYTES}"
-        export RUSTC_BOOTSTRAP=1
-    fi
-    if grep -q '^CONFIG_FUNCTION_ALIGNMENT_16B=y$' "$KERNEL_CONFIG" 2>/dev/null; then
-        RUSTFLAGS="$RUSTFLAGS -C llvm-args=-align-all-functions=4"
-    fi
-fi
+# Treat an exported empty RUSTC like an unset one, as the shell builder did.
+export RUSTC=${RUSTC:-$(command -v rustc || printf '%s/.cargo/bin/rustc' "${HOME:-}")}
+# Do not let outer Make command-line assignments or -e replace the selected
+# compiler and derived flags. The resolver is a single, independent target.
+# Export the kernel selector rather than passing a Make assignment, which
+# would strip leading whitespace. The resolver freezes both paths literally.
+KERNEL_OUTPUT="$KERNEL_BUILD" MAKEFLAGS= MFLAGS= MAKEOVERRIDES= make --no-print-directory -f "$ROOT/tools/vm/guest_rust.mk" flags
+# Preserve the already selected compiler; command substitution would strip
+# trailing newlines from an explicit executable name.
+RUSTFLAGS=$(cat "$OUT/rust-flags.txt")
+RUSTC_BOOTSTRAP=$(cat "$OUT/rust-bootstrap.txt")
+export RUSTC_BOOTSTRAP
 
 # Content-hashed receipts skip unchanged guest Rust compiles while staying safe
 # under git checkout (backwards mtimes), flag/toolchain changes, and fixture trees

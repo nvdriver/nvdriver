@@ -1024,6 +1024,10 @@ fn pwr_sensor_gpio_event(vb: &Vbios<'_>, dcb: &[u8], selector: u8) -> Option<u32
     Some(0)
 }
 
+fn pwr_sensor_class(raw_type: u8) -> u8 {
+    raw_type & 0x0f
+}
+
 fn pwr_sensor<S: FnMut(u32, u8)>(
     vb: &Vbios<'_>,
     support: PmgrSensorSupport,
@@ -1042,7 +1046,7 @@ fn pwr_sensor<S: FnMut(u32, u8)>(
     let mut mask = 0u32;
     for (i, row) in rows.iter().enumerate() {
         let e = 0x20 + i * 0x3f0;
-        match row[0] & 0x0f {
+        match pwr_sensor_class(row[0]) {
             0 => continue,
             1 => {
                 let index = row[1];
@@ -1244,6 +1248,39 @@ fn pwr_devices(vb: &Vbios<'_>) -> Option<PwrDevices> {
     })
 }
 
+// _nv051697rm builds the polling mask through each channel's +0x60 callback.
+// The ROM-only inputs are described in stock divergence SD-74.
+fn pwr_channel_poll_mask(vb: &Vbios<'_>, channels: &PwrDevices) -> Option<u32> {
+    // Match the older topology-only inputs accepted by the existing encoder.
+    let Some(devices) = vb.table(0x28).filter(|&offset| offset != 0) else {
+        return Some(channels.mask & 0xff);
+    };
+    // The polling callback only needs the sensor type and I2C slot.
+    let devices = RomRows::new(vb.rom.get(devices..)?, 3, 2, 4, 2)?;
+    let mut i2c_devices = None;
+    let mut mask = channels.mask & !channels.phys_mask;
+    for i in 0..channels.n {
+        let bit = 1 << i;
+        if channels.phys_mask & bit == 0 {
+            continue;
+        }
+        let channel = channels.t + channels.hs + i * channels.es;
+        let index = usize::from(vb.b(channel + 14)?);
+        // _nv015452rm forwards the query to the underlying device. The
+        // INA3221 channels, including Quadro's channel 10, are polled.
+        let device = devices.at(index)?;
+        if pwr_sensor_class(device[0]) == 1 {
+            if i2c_devices.is_none() {
+                i2c_devices = Some(vb.dcb_i2c_devices(vb.pmgr_dcb()?)?);
+            }
+            if i2c_devices.as_ref()?.at(usize::from(device[1]))?[0] == 0x4e {
+                mask |= bit;
+            }
+        }
+    }
+    Some(mask)
+}
+
 fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let d = pwr_devices(vb)?;
 
@@ -1313,8 +1350,10 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
             let e = 0x30 + i * 0x150;
             o.u32(e, if ty == 0x01 { 3 } else { 1 })?;
             o.u32(e + 4, u32::from(vb.b(v + 1)?))?;
-            o.u32(e + 0x0c, u32::from(vb.u16(v + 6)?))?;
-            o.u32(e + 0x18, 0x1000)?; // FXP4.12 1.0 (+0x1c is 0 in stock V100 PCIe capture)
+            // _nv053388rm exports the normalized coefficient and the VBIOS scale
+            // separately. Both are unity on most rows, masking the offset difference.
+            o.u32(e + 0x0c, 0x1000)?;
+            o.u32(e + 0x18, u32::from(vb.u16(v + 6)?))?;
             o.u8(e + 0x30, vb.b(v + 14)?)?;
             o.u8(e + 0x31, vb.b(v + 15)?)?;
             if ty == 0x02 {
@@ -1329,12 +1368,12 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     // Header extras verified against stock 580.178.04 super-surface captures (`0x203b0`):
     // +0x0c = 2 (PWR_MONITOR_TYPE_2X), +0x12 = 100 (samplingPeriodms), +0x14 = 1,
     // +0x18 = physicalChannelMask (type-1 channels: 0x03 SXM2, 0x833c PCIe),
-    // +0x1c = low-8 channel mask (`d.mask & 0xff`: 0x83 SXM2, 0xff PCIe), +0x20..+0x24 = 5x 0xff.
+    // +0x1c = channels available to the PMU poller, +0x20..+0x24 = five unused selectors.
     o.u32(0x0c, 2)?;
     o.u16(0x12, 100)?;
     o.u32(0x14, 1)?;
     o.u32(0x18, d.phys_mask)?;
-    o.u32(0x1c, d.mask & 0xff)?;
+    o.u32(0x1c, pwr_channel_poll_mask(vb, &d)?)?;
     let mut k = 0;
     while k < 5 {
         o.u8(0x20 + k, 0xff)?;

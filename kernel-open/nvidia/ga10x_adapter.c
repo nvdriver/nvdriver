@@ -819,11 +819,12 @@ static u32 nv_rs_read_pcie_link_ctrl_status(struct pci_dev *dev)
  * `kernel_bif.c:1256-1312, 1583-1675`): the GPU's own and, for ROOT/DOWNSTREAM indices
  * without a BR03/BR04, the root port's: `objClFindRootPort` walks the upstream bridges,
  * skipping those without a PCIe capability, until a root port. 0 for a register that
- * cannot be read. Read-only config cycles. */
+ * cannot be read. Read-only config cycles. `irq` is the device's Linux interrupt number
+ * (`NV2080_CTRL_BUS_INFO_INDEX_INTLINE`). */
 void nv_rs_ga10x_link_caps(struct nv_rs_pci *pci, u32 *gpu, u32 *root,
-                           u32 *gpu_ctrl_status, u32 *root_ctrl_status);
+                           u32 *gpu_ctrl_status, u32 *root_ctrl_status, u32 *irq);
 void nv_rs_ga10x_link_caps(struct nv_rs_pci *pci, u32 *gpu, u32 *root,
-                           u32 *gpu_ctrl_status, u32 *root_ctrl_status)
+                           u32 *gpu_ctrl_status, u32 *root_ctrl_status, u32 *irq)
 {
     struct pci_dev *pdev = pci ? nv_rs_pci_pdev(pci) : NULL;
     struct pci_dev *up;
@@ -836,8 +837,12 @@ void nv_rs_ga10x_link_caps(struct nv_rs_pci *pci, u32 *gpu, u32 *root,
         *gpu_ctrl_status = 0;
     if (root_ctrl_status)
         *root_ctrl_status = 0;
+    if (irq)
+        *irq = 0;
     if (!pdev || nv_rs_pci_is_removed(pci))
         return;
+    if (irq)
+        *irq = pdev->irq;
     if (gpu && pcie_capability_read_dword(pdev, PCI_EXP_LNKCAP, gpu) != 0)
         *gpu = 0;
     if (gpu_ctrl_status)

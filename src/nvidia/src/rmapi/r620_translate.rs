@@ -120,9 +120,16 @@ const PWR_MONITOR_REL_ENTRY_SIZE: usize = 48;
 
 pub const SIZE_580_FAN_COOLER_INFO: usize = 528;
 pub const SIZE_620_FAN_COOLER_INFO: usize = 1_432;
+/// 595.112.07 `0x2080_852e`: the 620 struct without its word at `+0x14`, with shorter entries. All zeros on a card
+/// without a fan.
+pub const SIZE_595_FAN_COOLER_INFO: usize = 596;
 const FAN_COOLER_COUNT: usize = 16;
 const FAN_COOLER_INFO_ENTRY_580: usize = 32;
 const FAN_COOLER_INFO_ENTRY_620: usize = 88;
+const FAN_COOLER_INFO_ENTRY_595: usize = 36;
+/// The cooler type of a Quadro RTX 6000, which 595.112.07 numbers differently in the info reply.
+const FAN_COOLER_TYPE_580: u32 = 2;
+const FAN_COOLER_TYPE_595: u32 = 3;
 
 pub const SIZE_580_FAN_COOLER_STATUS: usize = 776;
 pub const SIZE_620_FAN_COOLER_STATUS: usize = 844;
@@ -133,6 +140,8 @@ pub const SIZE_580_PMGR_PWR_POLICY_INFO: usize = 8_620;
 pub const SIZE_620_PMGR_PWR_POLICY_INFO: usize = 20_512;
 /// 610.43.03 `NV2080_CTRL_CMD_PMGR_PWR_POLICY_GET_INFO_PARAMS` (accepted next to 580/620).
 pub const SIZE_610_PMGR_PWR_POLICY_INFO: usize = 20_000;
+/// 595.112.07: the 580 struct followed by three words that repeat its `+0x04`, `+0x08` and `+0x10`.
+pub const SIZE_595_PMGR_PWR_POLICY_INFO: usize = 8_632;
 const PWR_POLICY_COUNT_580: usize = 32;
 const PWR_POLICY_ENTRY_580: usize = 228;
 const PWR_POLICY_ENTRY_620: usize = 260;
@@ -156,6 +165,7 @@ pub const SIZE_610_PMGR_PWR_MONITOR_GET_STATUS: usize = 79_936;
 pub const CMD_PMGR_PWR_POLICY_GET_CONTROL: u32 = 0x2080_a61a;
 pub const SIZE_580_PMGR_PWR_POLICY_GET_CONTROL: usize = 4_432;
 pub const SIZE_610_PMGR_PWR_POLICY_GET_CONTROL: usize = 13_840;
+pub const SIZE_595_PMGR_PWR_POLICY_GET_CONTROL: usize = 6_356;
 /// 610.43.03 thermal device/channel info (`nvidia-smi -q` captures on a CMP 50HX):
 /// 580 has 32 entries (`0x38` B / `0x2c` B) after a `0x14` / `0x30` header; 610 keeps the
 /// same field offsets per entry but widens the count to 255 (`0x64` B / `0x3c` B) after a
@@ -363,21 +373,26 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_NVLINK_GET_PLATFORM_INFO, SIZE_620_NVLINK_PLATFORM_INFO) => {
             Some(SIZE_580_NVLINK_PLATFORM_INFO)
         }
-        (CMD_FAN_COOLER_GET_INFO, SIZE_620_FAN_COOLER_INFO) => Some(SIZE_580_FAN_COOLER_INFO),
+        (CMD_FAN_COOLER_GET_INFO, SIZE_620_FAN_COOLER_INFO | SIZE_595_FAN_COOLER_INFO) => {
+            Some(SIZE_580_FAN_COOLER_INFO)
+        }
         (CMD_FAN_COOLER_GET_STATUS, SIZE_620_FAN_COOLER_STATUS) => Some(SIZE_580_FAN_COOLER_STATUS),
         (CMD_PMGR_PWR_MONITOR_GET_INFO, SIZE_620_PMGR_PWR_MONITOR_INFO) => {
             Some(SIZE_580_PMGR_PWR_MONITOR_INFO)
         }
         (
             CMD_PMGR_PWR_POLICY_GET_INFO,
-            SIZE_620_PMGR_PWR_POLICY_INFO | SIZE_610_PMGR_PWR_POLICY_INFO,
+            SIZE_620_PMGR_PWR_POLICY_INFO
+            | SIZE_610_PMGR_PWR_POLICY_INFO
+            | SIZE_595_PMGR_PWR_POLICY_INFO,
         ) => Some(SIZE_580_PMGR_PWR_POLICY_INFO),
         (CMD_PMGR_PWR_MONITOR_GET_STATUS, SIZE_610_PMGR_PWR_MONITOR_GET_STATUS) => {
             Some(SIZE_580_PMGR_PWR_MONITOR_GET_STATUS)
         }
-        (CMD_PMGR_PWR_POLICY_GET_CONTROL, SIZE_610_PMGR_PWR_POLICY_GET_CONTROL) => {
-            Some(SIZE_580_PMGR_PWR_POLICY_GET_CONTROL)
-        }
+        (
+            CMD_PMGR_PWR_POLICY_GET_CONTROL,
+            SIZE_610_PMGR_PWR_POLICY_GET_CONTROL | SIZE_595_PMGR_PWR_POLICY_GET_CONTROL,
+        ) => Some(SIZE_580_PMGR_PWR_POLICY_GET_CONTROL),
         (CMD_CLK_DOMAINS_GET_INFO, SIZE_610_CLK_DOMAINS_GET_INFO) => {
             Some(SIZE_580_CLK_DOMAINS_GET_INFO)
         }
@@ -538,8 +553,10 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             Ok(())
         }
         CMD_PMGR_PWR_POLICY_GET_INFO
-            if r620_in.len() == SIZE_610_PMGR_PWR_POLICY_INFO
-                && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_INFO =>
+            if matches!(
+                r620_in.len(),
+                SIZE_610_PMGR_PWR_POLICY_INFO | SIZE_595_PMGR_PWR_POLICY_INFO
+            ) && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_INFO =>
         {
             // Output-only control.
             Ok(())
@@ -553,6 +570,25 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             let mask = rd32(r620_in, 0x04);
             wr32(v580_out, 0x00, 0xff);
             wr32(v580_out, 0x04, mask);
+            Ok(())
+        }
+        CMD_FAN_COOLER_GET_INFO
+            if r620_in.len() == SIZE_595_FAN_COOLER_INFO
+                && v580_out.len() == SIZE_580_FAN_COOLER_INFO =>
+        {
+            // Output-only control.
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_CONTROL
+            if r620_in.len() == SIZE_595_PMGR_PWR_POLICY_GET_CONTROL
+                && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL =>
+        {
+            // `policyMask` is at +0x10 in both. Only policy 2, the one NVML asks for, has a known
+            // place in the 595 reply.
+            if rd32(r620_in, 0x10) != 1 << 2 {
+                return Err(status::NOT_SUPPORTED.0);
+            }
+            copy(&mut v580_out[..0x14], &r620_in[..0x14]);
             Ok(())
         }
         CMD_PMGR_PWR_POLICY_GET_CONTROL
@@ -952,6 +988,55 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             wr32(r620_out, 0x1558, mw);
             Ok(())
         }
+        CMD_FAN_COOLER_GET_INFO
+            if v580_in.len() == SIZE_580_FAN_COOLER_INFO
+                && r620_out.len() == SIZE_595_FAN_COOLER_INFO =>
+        {
+            zero(r620_out);
+            let mask = rd32(v580_in, 4);
+            if mask == 0 {
+                return Ok(());
+            }
+            wr32(r620_out, 0, 1);
+            wr32(r620_out, 4, mask);
+            copy(&mut r620_out[0x0c..0x14], &v580_in[0x08..0x10]);
+            let mut i = 0usize;
+            while i < FAN_COOLER_COUNT {
+                if mask & (1 << i) != 0 {
+                    let s = 0x10 + i * FAN_COOLER_INFO_ENTRY_580;
+                    let d = 0x14 + i * FAN_COOLER_INFO_ENTRY_595;
+                    // The 595 numbers of the other types are not known.
+                    if rd32(v580_in, s) != FAN_COOLER_TYPE_580 {
+                        zero(r620_out);
+                        return Err(status::NOT_SUPPORTED.0);
+                    }
+                    wr32(r620_out, d, FAN_COOLER_TYPE_595);
+                    copy(&mut r620_out[d + 8..d + 36], &v580_in[s + 4..s + 32]);
+                }
+                i += 1;
+            }
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_INFO
+            if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_INFO
+                && r620_out.len() == SIZE_595_PMGR_PWR_POLICY_INFO =>
+        {
+            let (head, tail) = r620_out.split_at_mut(SIZE_580_PMGR_PWR_POLICY_INFO);
+            copy(head, v580_in);
+            copy(&mut tail[..8], &v580_in[0x04..0x0c]);
+            copy(&mut tail[8..], &v580_in[0x10..0x14]);
+            Ok(())
+        }
+        CMD_PMGR_PWR_POLICY_GET_CONTROL
+            if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL
+                && r620_out.len() == SIZE_595_PMGR_PWR_POLICY_GET_CONTROL =>
+        {
+            // The limit (mW) of policy 2: +0x110 in the 580 reply, +0x188 in the 595 one.
+            zero(r620_out);
+            copy(&mut r620_out[0x0c..0x14], &v580_in[0x0c..0x14]);
+            wr32(r620_out, 0x188, rd32(v580_in, 0x110));
+            Ok(())
+        }
         CMD_PMGR_PWR_POLICY_GET_CONTROL
             if v580_in.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL
                 && r620_out.len() == SIZE_610_PMGR_PWR_POLICY_GET_CONTROL =>
@@ -1320,6 +1405,86 @@ mod tests {
     extern crate std;
     use super::*;
     use std::vec;
+
+    /// Stock 595.112.07 replies on a GTX 1650 Mobile without a fan (#2264).
+    #[test]
+    fn r595_fan_and_power_policy_replies_match_the_stock_capture() {
+        let info = CMD_PMGR_PWR_POLICY_GET_INFO;
+        assert_eq!(target_580_size(info, 8_632), Some(8_620));
+        let mut v580 = vec![0xffu8; SIZE_580_PMGR_PWR_POLICY_INFO];
+        encode_single_req(info, &[0u8; SIZE_595_PMGR_PWR_POLICY_INFO], &mut v580).unwrap();
+        assert!(v580.iter().all(|&b| b == 0));
+        for (at, value) in [
+            (0x00, 0x130),
+            (0x04, 0xe087),
+            (0x08, 0xe001),
+            (0x10, 0x86),
+            (0x228, 1_000),
+            (0x22c, 50_000),
+            (0x230, 50_000),
+            (0x217c, 0x7fff_ffff),
+        ] {
+            wr32(&mut v580, at, value);
+        }
+        let mut out = vec![0xffu8; SIZE_595_PMGR_PWR_POLICY_INFO];
+        decode_single_reply(info, &v580, &mut out).unwrap();
+        assert_eq!(out[..SIZE_580_PMGR_PWR_POLICY_INFO], v580[..]);
+        assert_eq!(rd32(&out, 0x21ac), 0xe087);
+        assert_eq!(rd32(&out, 0x21b0), 0xe001);
+        assert_eq!(rd32(&out, 0x21b4), 0x86);
+
+        let control = CMD_PMGR_PWR_POLICY_GET_CONTROL;
+        assert_eq!(target_580_size(control, 6_356), Some(4_432));
+        let mut req = vec![0u8; SIZE_595_PMGR_PWR_POLICY_GET_CONTROL];
+        let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+        wr32(&mut req, 0x10, 2);
+        assert_eq!(
+            encode_single_req(control, &req, &mut v580),
+            Err(status::NOT_SUPPORTED.0)
+        );
+        wr32(&mut req, 0x10, 4);
+        encode_single_req(control, &req, &mut v580).unwrap();
+        assert_eq!(rd32(&v580, 0x10), 4);
+        wr32(&mut v580, 0x0c, 0xff);
+        wr32(&mut v580, 0x110, 50_000);
+        let mut out = vec![0xffu8; SIZE_595_PMGR_PWR_POLICY_GET_CONTROL];
+        decode_single_reply(control, &v580, &mut out).unwrap();
+        let mut stock = vec![0u8; SIZE_595_PMGR_PWR_POLICY_GET_CONTROL];
+        wr32(&mut stock, 0x0c, 0xff);
+        wr32(&mut stock, 0x10, 4);
+        wr32(&mut stock, 0x188, 50_000);
+        assert_eq!(out, stock);
+
+        let fan = CMD_FAN_COOLER_GET_INFO;
+        assert_eq!(target_580_size(fan, 596), Some(528));
+        let mut v580 = vec![0u8; SIZE_580_FAN_COOLER_INFO];
+        encode_single_req(fan, &[0u8; SIZE_595_FAN_COOLER_INFO], &mut v580).unwrap();
+        wr32(&mut v580, 0x00, 0xff);
+        let mut out = vec![0xffu8; SIZE_595_FAN_COOLER_INFO];
+        decode_single_reply(fan, &v580, &mut out).unwrap();
+        assert!(out.iter().all(|&b| b == 0));
+        // Stock 580.178.04 and 595.112.07 replies on a Quadro RTX 6000, which has one fan.
+        let entry = [0x47, 0x0d02_0102, 0x1000, 0x0a, 27_000, 0x60, 5_000];
+        for (at, value) in [(0x04, 1), (0x08, 1), (0x0c, 0xffff_ff00), (0x10, 2)] {
+            wr32(&mut v580, at, value);
+        }
+        let mut stock = vec![0u8; SIZE_595_FAN_COOLER_INFO];
+        for (at, value) in [(0, 1), (0x04, 1), (0x0c, 1), (0x10, 0xffff_ff00), (0x14, 3)] {
+            wr32(&mut stock, at, value);
+        }
+        for (i, value) in entry.into_iter().enumerate() {
+            wr32(&mut v580, 0x14 + 4 * i, value);
+            wr32(&mut stock, 0x1c + 4 * i, value);
+        }
+        decode_single_reply(fan, &v580, &mut out).unwrap();
+        assert_eq!(out, stock);
+        // Another cooler type: refused, its 595 number is not known.
+        wr32(&mut v580, 0x10, 1);
+        assert_eq!(
+            decode_single_reply(fan, &v580, &mut out),
+            Err(status::NOT_SUPPORTED.0)
+        );
+    }
 
     #[test]
     fn channel_alloc_shifts_handle_vaspace_and_userd_fields() {

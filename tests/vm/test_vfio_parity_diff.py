@@ -1671,6 +1671,19 @@ class FinalRoundTests(unittest.TestCase):
 
 
 class LastRoundTests(unittest.TestCase):
+    def test_a_live_run_without_root_is_told_to_rerun_this_tool_not_the_runner(self) -> None:
+        err = io.StringIO()
+        with mock.patch.object(vdiff._rvg().os, "geteuid", return_value=1000), mock.patch.object(vdiff, "run_vfio_arm") as arm, \
+                contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+            vdiff.main(["--bdf", "0000:26:00.0"])
+        self.assertEqual(stop.exception.code, 2)
+        arm.assert_not_called()
+        msg = err.getvalue().strip().splitlines()[-1]
+        self.assertTrue(msg.endswith("error: the live run must be root: sudo python3 tools/vm/vfio_parity_diff.py ... "
+                                     "(--compare-only works without root)"), msg)
+        for other in ("run_vfio_guest.py", "--self-check"):  # the runner's script and an option this tool does not have
+            self.assertNotIn(other, msg)
+
     """Review fixes before the final push: each case fails without its fix."""
     OK = {"state": "passed", "passed": True}
 
@@ -1722,6 +1735,18 @@ class LastRoundTests(unittest.TestCase):
             self.assertTrue(vdiff.config_problems(rep(bad), rep(bad)), bad)
         both = {**_CFG, "romfile": True, "romfile_sha256": "a" * 64}
         self.assertEqual(vdiff.config_problems(rep(both), rep(both)), [])
+
+    def test_literal_dotted_keys_are_not_suite_timings(self) -> None:
+        for key in ("elapsed_ms", "duration_ms"):
+            with self.subTest(key=key):
+                def log(value):
+                    suite = {"passed": True, f"verified.{key}": value, "verified": {key: value}}
+                    return "PASS a ok\n" + json.dumps(suite) + "\n" + _smi_block("1 MHz")
+
+                res = self._cmp(log(5), log(7))
+                self.assertFalse(res["passed"])
+                self.assertEqual([d["field"] for d in res["strict_diffs"]], [f'suite["verified.{key}"]'])
+                self.assertEqual([d["field"] for d in res["volatile_deltas"]], [f"suite.verified.{key}"])
 
     def test_only_a_timing_field_itself_is_exempt_in_suite_summaries(self) -> None:
         def suite(elapsed):

@@ -3116,6 +3116,17 @@ pub(crate) fn has_retained_channel_memory(g: &Ga10xGpu, client: u32) -> bool {
         .any(|c| c.handle != 0 && c.client == client && (c.userd_mem != 0 || c.err_mem != 0))
 }
 
+/// Channels with an error notifier each: in the client allocation `token`, or in video memory for 0.
+#[cfg(test)]
+pub(crate) fn test_seed_notifiers(g: &mut Ga10xGpu, channels: &[(u32, u64)]) {
+    for (slot, &(client, token)) in channels.iter().enumerate() {
+        g.objs.test_seed_chan(slot, client, 0, 0xc36f_0000 + slot as u32, 10 + slot as u32);
+        let ch = &mut g.objs.chan[slot];
+        (ch.err_mem, ch.err_size, ch.err) = (0x3000, 64, token);
+        (ch.err_vram, ch.err_pa) = (token == 0, 0x10_0000);
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn test_seed_channel_userd(g: &mut Ga10xGpu, client: u32, handle: u32, userd_mem: u32) {
     g.objs.test_seed_chan(0, client, 0, handle, 0);
@@ -3126,6 +3137,9 @@ pub(crate) fn ptimer(g: &Ga10xGpu) -> u64 {
     #[cfg(test)]
     if g.mem.regs.0.is_null() {
         return 0;
+    }
+    if g.mem.hw_gone() {
+        return u64::MAX; // `tmrGetCurrentTimeEx_IMPL` of a GPU that is not attached
     }
     let r = g.mem.regs;
     loop {
@@ -3200,6 +3214,10 @@ fn write_notifier_slot(
                 tail_len,
             )
         };
+    }
+    // stock divergence SD-56; without video memory of its own the notifier is in system memory
+    if ch.err_vram && !g.mem.zero_fb && g.mem.hw_gone() {
+        return ST_INVALID_STATE;
     }
     if ch.err_vram
         && ch.err_pa != 0
@@ -3551,6 +3569,75 @@ pub(crate) fn rc_triggered(
         notify(g, c);
     }
     RcOutcome::NotifySubdevices
+}
+
+/// How often, 1 ms apart, [`rc_all_channels`] waits for busy notifier memory in all.
+const RC_ALL_BUSY_MS: u32 = 100;
+
+/// The notifications of `kgspRcAndNotifyAllChannels_IMPL` (580.178.04; `krcRcAndNotifyAllChannels_IMPL` from 615.71.09):
+/// every live channel but those of clients that `skip` names gets `except_type` in its error notifier and its
+/// listeners woken, each with [`rc_triggered`] in the channel's own scope. Stock halts the channels first; here the
+/// caller frees them right after, so a busy notifier (an overlapping DMA unmap) is tried again here, for
+/// [`RC_ALL_BUSY_MS`] over all channels, and not in a later event pass. A channel whose notifier cannot be written has
+/// its listeners woken all the same, as in stock. Returns how many channels were told, how many could not be, for want
+/// of a notifier or because its memory stayed busy, and how many of both have a listener that could not be woken (stock
+/// ignores that).
+pub(crate) fn rc_all_channels(
+    g: &mut Ga10xGpu,
+    except_type: u32,
+    skip: impl Fn(u32) -> bool,
+    mut wake_ctxdma: impl FnMut(&Ga10xGpu, u32, u32, u64) -> u32,
+    mut wake_channel: impl FnMut(&Ga10xGpu, u32, u32) -> u32,
+) -> (u32, u32, u32) {
+    let (mut told, mut failed, mut unwoken) = (0, 0, 0);
+    let mut waits = RC_ALL_BUSY_MS;
+    for i in 0..g.objs.chan_end {
+        let ch = &g.objs.chan[i];
+        if ch.handle == 0 || ch.host_retired || skip(ch.client) {
+            continue;
+        }
+        let mut rc = crate::ga10x_gsp::RcNotify {
+            chid: ch.chid,
+            except_type,
+            tsg_limit: u64::MAX,
+            handler_615: true,
+            ..Default::default()
+        };
+        rc.engine = chan_engine_nv2080(g, i).unwrap_or(1);
+        let missed = core::cell::Cell::new(false);
+        let woken = |st: u32| {
+            missed.set(missed.get() || st != 0);
+            st
+        };
+        loop {
+            let outcome = rc_triggered(
+                g,
+                &mut rc,
+                |g, client, ctxdma, id| woken(wake_ctxdma(g, client, ctxdma, id)),
+                |g, client, channel| woken(wake_channel(g, client, channel)),
+            );
+            match outcome {
+                RcOutcome::Busy if waits != 0 => {
+                    waits -= 1;
+                    crate::ga10x_gsp::sleep_us(1000);
+                    continue;
+                }
+                RcOutcome::NotifySubdevices => told += 1,
+                RcOutcome::Busy | RcOutcome::Stopped(_) => {
+                    failed += 1;
+                    let ch = &g.objs.chan[i];
+                    if ch.err_ctxdma != 0 {
+                        woken(wake_ctxdma(g, ch.client, ch.err_ctxdma, ch.err_ctxdma_id));
+                    } else {
+                        woken(wake_channel(g, ch.client, ch.handle));
+                    }
+                }
+            }
+            break;
+        }
+        unwoken += u32::from(missed.get());
+    }
+    (told, failed, unwoken)
 }
 
 /// `NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN`: `NV_CTRL_VF_DOORBELL` RUNLIST_ID (22:16) | VECTOR (11:0) = ChID
@@ -5102,6 +5189,87 @@ mod tests {
                 assert_eq!((st, written.len()), (ST_OBJECT_NOT_FOUND, 0));
             });
         });
+    }
+
+    /// Every live channel of a program gets the error and its listeners are woken; a client left out and a channel
+    /// retired on the host get nothing. A channel without a notifier, or whose notifier stays busy, is counted as not
+    /// told, and its listeners are woken all the same.
+    #[test]
+    fn rc_all_channels_tells_each_live_user_channel() {
+        unsafe extern "C" {
+            fn fixture_gsp_regs(on: bool);
+            fn nv_rs_test_kernel_write_status(status: u32);
+        }
+        // SAFETY: fixture switches; the kernel-unit tests run on one thread
+        unsafe {
+            fixture_gsp_regs(true);
+            nv_rs_test_kernel_write_status(ST_BUSY_RETRY);
+        }
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(1, gsp, || {
+                let g = crate::ga10x::get(1).unwrap();
+                g.runlist_valid[1] = true;
+                let (user, display) = (0xc1d0_0001u32, 0xc1d0_0002u32);
+                let pa = |slot: usize| 0x10_0000 + 0x100 * slot as u64;
+                for (slot, client, err_ctxdma, backed, retired) in [
+                    (0usize, user, 0x2001u32, true, false),
+                    (1, user, 0, true, false),
+                    (2, user, 0, false, false),
+                    (3, display, 0x2002, true, false),
+                    (4, user, 0x2003, true, true),
+                ] {
+                    let ch = &mut g.objs.chan[slot];
+                    ch.client = client;
+                    ch.handle = 0xc36f_0000 + slot as u32;
+                    ch.chid = 10 + slot as u32;
+                    ch.err_ctxdma = err_ctxdma;
+                    ch.host_retired = retired;
+                    if backed {
+                        ch.err_mem = 0x3000;
+                        ch.err_size = 64;
+                        ch.err_vram = true;
+                        ch.err_pa = pa(slot);
+                    }
+                    g.objs.note_chan_used(slot);
+                }
+                // notifiers in system memory that stay busy
+                for (slot, err_ctxdma) in [(5usize, 0x2005u32), (6, 0)] {
+                    let ch = &mut g.objs.chan[slot];
+                    (ch.client, ch.handle, ch.chid) = (user, 0xc36f_0000 + slot as u32, 10 + slot as u32);
+                    (ch.err_ctxdma, ch.err, ch.err_mem, ch.err_size) = (err_ctxdma, 0x55, 0x3000, 64);
+                    g.objs.note_chan_used(slot);
+                }
+                let (mut ctxdmas, mut channels) = (std::vec::Vec::new(), std::vec::Vec::new());
+                let counts = rc_all_channels(
+                    g,
+                    45,
+                    |client| client == display,
+                    |_, _, ctxdma, _| {
+                        ctxdmas.push(ctxdma);
+                        0
+                    },
+                    |_, _, channel| {
+                        channels.push(channel);
+                        ST_NO_MEMORY
+                    },
+                );
+                assert_eq!(counts, (2, 3, 3));
+                // as in stock, once by the writer and once by krcErrorNotifyClients; only by the latter without a write
+                assert_eq!(
+                    (ctxdmas, channels),
+                    (std::vec![0x2001, 0x2001, 0x2005], std::vec![0xc36f_0001, 0xc36f_0002, 0xc36f_0006])
+                );
+                let read = |slot, at| g.mem.try_rd32(pa(slot) + at).unwrap();
+                for (slot, info32, status) in [(0, 45, 0xffff), (1, 45, 0xffff), (3, 0, 0), (4, 0, 0)] {
+                    assert_eq!((read(slot, 8), read(slot, 12) >> 16), (info32, status), "channel {slot}");
+                }
+            });
+        });
+        // SAFETY: as above
+        unsafe {
+            fixture_gsp_regs(false);
+            nv_rs_test_kernel_write_status(0);
+        }
     }
 
     /// A listener failure of a member finished before a busy write survives the retry: the member is not notified
