@@ -2917,8 +2917,9 @@ impl Ga10xGsp {
                 // `ROBUST_CHANNEL_FAST_PATH_ERROR` record with `ECC_NOTIFIER_WRITE_ACK` and stops there
                 if abi.event("ECC_POSSIBLE_ERR_FAST_PATH").is_none() && rc.except_type == gsp_xid::XID_FAST_PATH {
                     self.owe_ecc_ack();
-                    // the watched CE scrubber channel still learns of its fault (the scrubber's handoff, not stock's)
-                    if rc.chid != 0 && rc.chid == self.scrub_watch_chid {
+                    // the watched CE scrubber channel still learns of its fault (the scrubber's handoff, not stock's);
+                    // a VF's ChIDs are its own (`gfid` != 0), never the scrubber's
+                    if rc.gfid == 0 && rc.chid != 0 && rc.chid == self.scrub_watch_chid {
                         self.scrub_rc = true;
                     }
                     return Ok(());
@@ -2934,7 +2935,8 @@ impl Ga10xGsp {
                 if self.xid.push_rc_triggered(&report) {
                     self.xids_later();
                 }
-                if report.chid != 0 && report.chid == self.scrub_watch_chid {
+                // the scrubber's channel is a PF channel: a VF record with the same ChID is another channel
+                if rc.gfid == 0 && report.chid != 0 && report.chid == self.scrub_watch_chid {
                     self.scrub_rc = true;
                 }
                 // the CPU-RM half of `_kgspRpcRCTriggered` needs the GPU's channels: queued for the event pass. Which

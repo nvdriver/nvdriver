@@ -565,15 +565,27 @@ fn cstr(b: &[u8]) -> &[u8] {
     &b[..n]
 }
 
-/// The bytes an `RC_TRIGGERED` record must hold: up to the end of its Xid fields (`mmuFaultAddrHi`, the last field the
-/// `NVRM: Xid` line and the scrubber are built from, [`RcTriggered::xid_report`]). Stock reads the record without a
-/// length check (`_kgspRpcRCTriggered`, kernel_gsp.c); nvidia_rs drops a record shorter than that, and reads a later
-/// field (the 615 channel info, `rcJournalBufferSize`) only when the record holds it whole, else as absent (no
-/// journal, the release's handler without channel info). A record of 44 to 47 bytes is no longer dropped for lacking
-/// the journal size.
+/// The bytes an `RC_TRIGGERED` record must hold: its Xid fields (up to `mmuFaultAddrHi`, the last field the `NVRM:
+/// Xid` line and the scrubber are built from, [`RcTriggered::xid_report`]) and, where the release's layout has them,
+/// its channel-info fields (615.71.09 and later: `rcChannelInfoType`, `instblkAddrLo`/`Hi`, `instblkAperture`). A
+/// release that has the channel info selects its handler by it (a VF record notifies nobody, a channel is matched by
+/// its instance block in its aperture): a record without all of it is dropped, not handled as an older release's.
+/// Only the journal at the end may be missing: `rcJournalBufferSize` reads as absent (no journal), so a 580.178.04
+/// record of 44 to 47 bytes is no longer dropped for lacking it. Stock reads the record without a length check
+/// (`_kgspRpcRCTriggered`, kernel_gsp.c).
 fn rc_triggered_need(s: &Struct) -> u32 {
-    s.field("mmuFaultAddrHi")
-        .map_or(s.bytes, |f| f.offset + f.size)
+    [
+        "mmuFaultAddrHi",
+        "rcChannelInfoType",
+        "instblkAddrLo",
+        "instblkAddrHi",
+        "instblkAperture",
+    ]
+    .iter()
+    .filter_map(|n| s.field(n))
+    .map(|f| f.offset + f.size)
+    .max()
+    .unwrap_or(s.bytes)
 }
 
 /// Decodes event `function` with payload `p` (the bytes after the RPC message header) as `abi`'s release

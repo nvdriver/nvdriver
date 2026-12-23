@@ -313,11 +313,12 @@ fn rc_triggered_follows_each_layout() {
     ));
 }
 
-/// A record shorter than the structure but holding the Xid fields (up to `mmuFaultAddrHi`, byte 36) is decoded:
-/// the fault fields reach the Xid line and the scrubber, and a later field it does not hold whole reads as absent (no
-/// journal, no 615 channel info). Shorter than that it is dropped. In every layout: the Xid fields lead each.
+/// A record shorter than the structure but holding the fields its handler selects by is decoded: the Xid fields
+/// (up to `mmuFaultAddrHi`, byte 36) and, in a layout that has it, the channel info (up to `instblkAperture`, byte 60
+/// from 615.71.09). Only the journal size may be missing, and reads as absent. Shorter than that it is dropped, so a
+/// 615 record never reaches the handler of a release without channel info.
 #[test]
-fn rc_triggered_needs_only_its_xid_fields() {
+fn rc_triggered_needs_its_xid_and_channel_info_fields() {
     let fields: &[(&str, u64)] = &[
         ("chid", 7),
         ("exceptType", 31),
@@ -329,20 +330,17 @@ fn rc_triggered_needs_only_its_xid_fields() {
     for abi in abis {
         let st = abi.layout("rpc_rc_triggered_v17_02").unwrap();
         let full = rc_payload(abi, fields);
+        let journal = st.field("rcJournalBufferSize").unwrap();
+        let need = st
+            .field("instblkAperture")
+            .map_or(36, |f| f.offset + f.size);
+        let short = decode(abi, 0x1004, &full[..need as usize - 1]);
         assert!(
-            matches!(
-                decode(abi, 0x1004, &full[..35]),
-                Event::Truncated {
-                    need: 36,
-                    have: 35,
-                    ..
-                }
-            ),
-            "{}",
+            matches!(short, Event::Truncated { need: n, .. } if n == need),
+            "{}: {short:?}",
             abi.release
         );
-        let journal = st.field("rcJournalBufferSize").unwrap();
-        for len in [36, 40, 44, 47, journal.offset as usize, st.bytes as usize] {
+        for len in [need as usize, journal.offset as usize, st.bytes as usize] {
             let e = decode(abi, 0x1004, &full[..len]);
             let Event::RcTriggered(rc) = e else {
                 panic!("{} at {len}: {e:?}", abi.release)
@@ -353,23 +351,36 @@ fn rc_triggered_needs_only_its_xid_fields() {
                 "{} at {len}",
                 abi.release
             );
-            let holds = |f: &str| {
-                st.field(f)
-                    .is_some_and(|f| (f.offset + f.size) as usize <= len)
-            };
             assert_eq!(
                 rc.journal_bytes,
-                if holds("rcJournalBufferSize") { 9 } else { 0 },
+                if len == st.bytes as usize { 9 } else { 0 },
                 "{} at {len}",
                 abi.release
             );
             assert_eq!(
                 rc.channel_info_type.is_some(),
-                holds("rcChannelInfoType"),
-                "{} at {len}",
+                st.field("rcChannelInfoType").is_some(),
+                "{}",
+                abi.release
+            );
+            assert_eq!(
+                rc.instblk_aperture.is_some(),
+                st.field("instblkAperture").is_some(),
+                "{}",
                 abi.release
             );
         }
+    }
+    // 580.178.04: 36 to 47 bytes (no journal size) decode
+    let p580 = rc_payload(&base::BASE, fields);
+    for len in 36..48 {
+        assert!(
+            matches!(
+                decode(&base::BASE, 0x1004, &p580[..len]),
+                Event::RcTriggered(_)
+            ),
+            "580 at {len}"
+        );
     }
 }
 
