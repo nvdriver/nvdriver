@@ -1086,3 +1086,11 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - Region7 data field is not a bundle offset (max 0xffffffff).
 - Probe44: 5s delay between submit (ctx load) and doorbell in test channel
   (idle-preempt/save-corruption discriminator).
+
+### Probe44 (29f4d258, module 2026-12-23-1506) — idle-after-load innocent
+- Variant10 (5s delay between submit/load and doorbell): compute PASSES.
+  Idle preempt/save corruption ruled out. Remaining diffs: VA layout
+  (test PDE1 small-only vs libcuda PDE960/1120 big-half valid), instance
+  builder, sysmem vs VRAM buffers.
+- Probe45: dump PDE960 big PTE[0] before/after promote mapping and
+  populate big PTEs in uvm_map_range (big-half preference suspect).
