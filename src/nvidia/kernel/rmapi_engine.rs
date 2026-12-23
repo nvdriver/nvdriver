@@ -5821,6 +5821,41 @@ impl LiveEngine {
                             TRUNCATED.store(true, Ordering::Relaxed);
                         }
                     }
+                    // Probe40 (2026-12-23): stock GR trap service in the poll
+                    // path (shape of _nv032696rm, proven in the test channel
+                    // by probe39): the FE traps on VALUE-changing
+                    // SET_CWD_REF_COUNTER writes (method 0x248) and stays
+                    // trapped until serviced — toggle GR FIFO access
+                    // (0x400500 bits 0+16, _nv033529rm), read trap regs,
+                    // write-back-clear intr. Service at most 4 traps per poll
+                    // (libcuda spins in RM_CONTROL, polls are frequent).
+                    // Notes: 0x4d58_0c90 = services, 0c91 = last trap addr,
+                    // 0c92 = last trap data.
+                    {
+                        use core::sync::atomic::{AtomicU32, Ordering};
+                        static TRAP_SERVICES: AtomicU32 = AtomicU32::new(0);
+                        for _ in 0..4 {
+                            let ta = self.rd32(0x40_0704);
+                            if ta == 0 || ((ta >> 2) & 0xfff) != 0x92 {
+                                break;
+                            }
+                            let cur = self.rd32(0x40_0500);
+                            self.wr32(0x40_0500, cur & !0x10001);
+                            let td = self.rd32(0x40_0708);
+                            let intr = self.rd32(0x40_0100);
+                            if intr != 0 {
+                                self.wr32(0x40_0100, intr);
+                            }
+                            self.wr32(0x40_0500, cur | 0x10001);
+                            self.note(
+                                0x4d58_0c90,
+                                TRAP_SERVICES.fetch_add(1, Ordering::Relaxed) + 1,
+                            );
+                            self.note(0x4d58_0c91, ta);
+                            self.note(0x4d58_0c92, td);
+                        }
+                        self.flush_bus();
+                    }
                     // Probe23: one-shot live sweep at the libcuda stall (same
                     // WEDGE_REGS as the test channel + ctx shadow words).
                     // Notes 0x4d58_0e40+i live regs, +65..68 template shadow,

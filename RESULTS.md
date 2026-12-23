@@ -1048,3 +1048,14 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   _nv032696rm: single read of intr/trap regs, per-bit W1C loop, no FECS
   mailbox writes. Probe39 waits for the trap latch (poll 0x400704) and
   repeats the exact stock sequence up to 8x.
+
+### Probe39 (e4751334, module 2026-12-23-1436) — BREAKTHROUGH: trap service cures variant0
+- Wait-for-trap stock service loop in the test channel: compute variant0
+  PASSES end-to-end (status 0, step 5, both semaphores) — first pass of the
+  stock 71-write PB0-shaped pushbuffer. FE traps on VALUE-changing
+  SET_CWD_REF_COUNTER writes and stays trapped until serviced; the stock
+  handler shape (toggle GR_FIFO_ACCESS bits 0+16 via _nv033529rm, read trap
+  regs, write-back-clear intr) is the drain/recovery mechanism. GR intr
+  reads 0 throughout; service works via trap-reg polling.
+- Probe40: same service loop in the poll path (service_interrupts) for the
+  libcuda channel — expect cuCtxCreate to complete.
