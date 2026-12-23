@@ -10741,7 +10741,7 @@ impl LiveEngine {
                         unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
                     }
                 }
-                self.restore_unblocked_non_gr_sched(0);
+                let _ = self.restore_unblocked_non_gr_sched(0, true);
             }
         }
         if disabled != status::OK { disabled } else { preempted }
@@ -13534,8 +13534,8 @@ impl LiveEngine {
             }
             self.retry_confirmed_v1_reclaims();
             if quiesced {
-                self.drain_pending_promote_rollbacks();
-                let _ = self.resolve_pending_gr0_sched_restore();
+                self.drain_pending_promote_rollbacks_excluding_with_poll(0, false);
+                let _ = self.resolve_pending_gr0_sched_restore_with_poll(false);
             }
             self.drain_quarantined_video_ctx_blocks(None, usize::MAX);
             if self.golden_scratch_unretired && quiesced {
@@ -15896,7 +15896,15 @@ impl LiveEngine {
     /// recorded by a previous failed `gr_object_alloc` / `bind_gr_ctxsw_zcull` restore.
     #[inline(never)]
     fn resolve_pending_gr0_sched_restore(&mut self) -> Result<(), NvStatus> {
-        self.drain_pending_promote_rollbacks();
+        self.resolve_pending_gr0_sched_restore_with_poll(true)
+    }
+
+    #[inline(never)]
+    fn resolve_pending_gr0_sched_restore_with_poll(
+        &mut self,
+        request_non_gr_poll: bool,
+    ) -> Result<(), NvStatus> {
+        self.drain_pending_promote_rollbacks_excluding_with_poll(0, request_non_gr_poll);
         if self.has_pending_gr0_promote_rollback() {
             return Err(status::INVALID_STATE);
         }
@@ -16120,15 +16128,24 @@ impl LiveEngine {
     }
 
     #[inline(never)]
-    fn restore_unblocked_non_gr_sched(&mut self, exclude_sched_mask: u32) {
+    fn restore_unblocked_non_gr_sched(
+        &mut self,
+        exclude_sched_mask: u32,
+        request_poll_on_err: bool,
+    ) -> Result<(), NvStatus> {
         if self.pending_non_gr_sched_restore_mask == 0 {
-            return;
+            return Ok(());
         }
         let blocked = exclude_sched_mask | self.non_gr_rollback_blocked_mask();
         let ready = self.pending_non_gr_sched_restore_mask & !blocked;
-        if ready != 0 && self.restore_non_gr_sched_mask(ready).is_err() {
-            self.request_non_gr_recovery_poll_if_needed();
+        if ready != 0 {
+            let res = self.restore_non_gr_sched_mask(ready);
+            if res.is_err() && request_poll_on_err {
+                self.request_non_gr_recovery_poll_if_needed();
+            }
+            return res;
         }
+        Ok(())
     }
 
     #[inline(never)]
@@ -16162,11 +16179,20 @@ impl LiveEngine {
 
     #[inline(never)]
     fn drain_pending_promote_rollbacks(&mut self) {
-        self.drain_pending_promote_rollbacks_excluding(0);
+        self.drain_pending_promote_rollbacks_excluding_with_poll(0, true);
     }
 
     #[inline(never)]
     fn drain_pending_promote_rollbacks_excluding(&mut self, exclude_sched_mask: u32) {
+        self.drain_pending_promote_rollbacks_excluding_with_poll(exclude_sched_mask, true);
+    }
+
+    #[inline(never)]
+    fn drain_pending_promote_rollbacks_excluding_with_poll(
+        &mut self,
+        exclude_sched_mask: u32,
+        request_poll_on_err: bool,
+    ) {
         if !self.active || self.pci.is_null() {
             return;
         }
@@ -16195,7 +16221,7 @@ impl LiveEngine {
                 i += 1;
             }
         }
-        self.restore_unblocked_non_gr_sched(exclude_sched_mask);
+        let _ = self.restore_unblocked_non_gr_sched(exclude_sched_mask, request_poll_on_err);
     }
 
     fn has_quarantined_video_ctx_blocks(&self) -> bool {
@@ -17066,7 +17092,7 @@ impl Engine for LiveEngine {
                 unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
             }
         }
-        self.restore_unblocked_non_gr_sched(0);
+        let _ = self.restore_unblocked_non_gr_sched(0, true);
         self.drain_quarantined_video_ctx_blocks(None, 4);
         let mut i = 0usize;
         while i < self.video_ctx_blocks.len() {
@@ -20588,16 +20614,18 @@ impl LiveEnginePool {
         }
         let mut need_poll = false;
         if !eng.pending_promote_rollbacks.is_empty() {
-            eng.drain_pending_promote_rollbacks();
+            eng.drain_pending_promote_rollbacks_excluding_with_poll(0, false);
         }
         if (eng.has_pending_gr0_promote_rollback()
             || eng.pending_zcull_rollback.is_some()
             || eng.pending_gr0_sched_restore.is_some())
-            && eng.resolve_pending_gr0_sched_restore().is_err()
+            && eng.resolve_pending_gr0_sched_restore_with_poll(false).is_err()
         {
             need_poll = true;
         }
-        eng.restore_unblocked_non_gr_sched(0);
+        if eng.restore_unblocked_non_gr_sched(0, false).is_err() {
+            need_poll = true;
+        }
         let non_gr_pending = eng.pending_non_gr_sched_restore_mask & !eng.hbm_sched_held();
         if non_gr_pending != 0 || eng.non_gr_rollback_blocked_mask() != 0 {
             need_poll = true;
@@ -20617,17 +20645,19 @@ impl LiveEnginePool {
             let mut sched_restore_ok = true;
             if eng.active && !eng.pci.is_null() {
                 if !eng.pending_promote_rollbacks.is_empty() {
-                    eng.drain_pending_promote_rollbacks();
+                    eng.drain_pending_promote_rollbacks_excluding_with_poll(0, false);
                 }
                 if (eng.has_pending_gr0_promote_rollback()
                     || eng.pending_zcull_rollback.is_some()
                     || eng.pending_gr0_sched_restore.is_some())
-                    && eng.resolve_pending_gr0_sched_restore().is_err()
+                    && eng.resolve_pending_gr0_sched_restore_with_poll(false).is_err()
                     && (eng.hbm_sched_held() & 1) == 0
                 {
                     sched_restore_ok = false;
                 }
-                eng.restore_unblocked_non_gr_sched(0);
+                if eng.restore_unblocked_non_gr_sched(0, false).is_err() {
+                    sched_restore_ok = false;
+                }
                 if (eng.pending_non_gr_sched_restore_mask & !eng.hbm_sched_held()) != 0
                     || eng.non_gr_rollback_blocked_mask() != 0
                 {
