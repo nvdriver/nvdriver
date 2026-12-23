@@ -951,3 +951,14 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   copies start empty; test compute passes only via pre-doorbell alias replay,
   graphics gets none, libcuda promote replay is pre-load (clobbered) and poll
   replay post-wedge. Probe29: native region-7 replay for graphics too.
+
+### Probe29 (de89e6fc, module 2026-12-23-1328) — native replay does not cure graphics
+- Native region-7 list stashed at creation and replayed pre-doorbell for the
+  graphics run (stash/plumbing verified by inspection). Graphics variant=1
+  still hangs, trap identical (0x248/0x3403f at first write). Conclusion:
+  method 0x248 has no graphics bundle (region-7 index 0x92 = 2D only) and FE
+  traps on it for 0xb197; graphics test channel is not a valid CWD instrument.
+  Compute test channel (valid) stands: fresh<=64 pass, VALUE-change repeats
+  wedge forever, same-value repeats drain.
+- Probe30: add trap regs (0x400704/708/40060c) + FE_METHOD_ADDR to the shared
+  sweep so the libcuda channel's own wedge method is named at its first poll.
