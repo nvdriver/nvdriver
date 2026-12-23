@@ -2697,6 +2697,12 @@ impl Ga10xGsp {
     ) -> Result<(u32, usize), i32> {
         let end = now_ns() + timeout_ms * 1_000_000;
         loop {
+            // `_kgspRpcRecvPoll`: a GSP-RM found dead after a drain (`kgspHealthCheck_HAL`, which reads
+            // `bFatalError`) ends the wait with NV_ERR_RESET_REQUIRED instead of running out the timeout
+            if self.fatal {
+                self.mark_stale(function, seq);
+                return Err(ENODEV);
+            }
             let left = end.saturating_sub(now_ns()) / 1000;
             if left == 0 {
                 // which side stalled: GSP-RM not consuming commands, or replies not arriving
@@ -2779,6 +2785,10 @@ impl Ga10xGsp {
                 self.mark_stale(function, seq);
                 return Err(e);
             }
+            // an `ECC_NOTIFIER_WRITE_ACK` the event asked for goes now, as stock's handler sends it from within the
+            // receive poll (`_kgspRpcRCTriggered`, `_kgspRpcEccPossibleErrFastPath`), also while GSP_INIT_DONE is
+            // awaited; one held behind queued RCs still waits for them (the element scratch is free again here)
+            self.flush_async();
         }
     }
 }
@@ -3964,6 +3974,11 @@ impl Ga10xGsp {
                     self.mark_stale(function, seq);
                     return Err(e);
                 }
+            }
+            // as `wait`: a GSP-RM marked fatal by what the drain read ends the wait (`_kgspRpcRecvPoll`)
+            if self.fatal {
+                self.mark_stale(function, seq);
+                return Err(ENODEV);
             }
             let now = now_ns();
             if now > end {
@@ -6100,7 +6115,11 @@ impl Ga10xGsp {
             let elem = unsafe { core::slice::from_raw_parts_mut(self.elem, fw::MAX_ELEMENT_BYTES) };
             match gsp_gmc::classify_status_record(t, status_payload(elem), expected, seq) {
                 StatusRecord::Awaited => return Ok(true),
-                StatusRecord::RpcEvent { function, .. } => self.rpc_event_gmc(function)?,
+                StatusRecord::RpcEvent { function, .. } => {
+                    self.rpc_event_gmc(function)?;
+                    // an ack the event asked for goes now, as in `wait` (the element scratch is free again)
+                    self.flush_async();
+                }
                 StatusRecord::GmcEvent { command, size } => self.gmc_event_gmc(command, size)?,
                 StatusRecord::OversizedGmcEvent { command, size } => {
                     self.oversized_gmc_event(command, size)?
