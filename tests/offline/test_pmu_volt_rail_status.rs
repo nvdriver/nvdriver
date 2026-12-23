@@ -474,7 +474,7 @@ impl Io for PmuIo<'_, '_> {
                 .copy_from_slice(&self.max_limit_uv.to_le_bytes());
         }
         if let Mode::ReplyWithClass(reply_class) = self.mode {
-            assert_ne!(reply_class, class_id);
+            assert_ne!(reply_class, self.surface[at + 0x10]);
             // The LPQ post is visible. Change the echoed class before queuing the reply.
             self.surface[at + 0x10] = reply_class;
         }
