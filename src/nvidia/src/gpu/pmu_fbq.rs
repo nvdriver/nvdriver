@@ -171,7 +171,12 @@ pub enum FixedSurface {
 }
 
 impl FixedSurface {
-    const COUNT: usize = 4;
+    const RELEASE_BEFORE_RETIRE: [Self; 3] = [
+        Self::FanCoolerStatus,
+        Self::ThermDeviceSet,
+        Self::ThermChannelSet,
+    ];
+    const RELEASE_AFTER_RETIRE: [Self; 1] = [Self::VoltRailStatus];
 
     const fn index(self) -> usize {
         match self {
@@ -882,11 +887,14 @@ impl Transport {
             let mut element = [0u8; MESSAGE_ELEMENT as usize];
             io.surface_read(MSGQ_OFFSET + position * MESSAGE_ELEMENT, &mut element)?;
             let message = MessageElement::parse(&element);
-            if message.number != self.next_number || !message.checksum_ok {
+            let expected_number = self.next_number;
+            if message.number != expected_number || !message.checksum_ok {
                 self.irregular_messages = self.irregular_messages.saturating_add(1);
                 self.execute_irregular = true;
             }
-            self.next_number = message.number.wrapping_add(1);
+            if message.checksum_ok {
+                self.next_number = message.number.wrapping_add(1);
+            }
             let rejected = u32::from(message.length) + 4 >= MESSAGE_ELEMENT
                 || message.unit >= UNIT_LIMIT
                 || (message.unit != 0 && message.bytes > MESSAGE_BYTES_LIMIT);
@@ -919,6 +927,11 @@ impl Transport {
                 return Err(NOT_SUPPORTED);
             }
             io.write32(MSGQ_TAIL, (position + 1) % ELEMENTS)?;
+            // Stock divergence SD-36: count a bad-checksum frame only after
+            // consuming its slot, using the expected number as the basis.
+            if !message.checksum_ok {
+                self.next_number = expected_number.wrapping_add(1);
+            }
             if !pmu_events::is_reply(&self.message) {
                 let now = io.event_time()?;
                 self.statistics.record(now, &self.message);
@@ -941,6 +954,12 @@ impl Transport {
                     // copying into the caller's buffer.
                     if let Some(slot) = self.take_cancelled(sequence) {
                         self.retire(io, slot)?;
+                        // Stock divergence SD-36: keep rail-status ownership
+                        // and its sequence reserved if late retirement fails.
+                        self.clear_fixed_surface_owner(
+                            sequence,
+                            &FixedSurface::RELEASE_AFTER_RETIRE,
+                        );
                         continue;
                     }
                     return Err(NOT_SUPPORTED);
@@ -1347,6 +1366,9 @@ impl Transport {
         self.pending
             .is_some_and(|pending| pending.sequence == sequence)
             || Self::cancelled_bit(sequence).is_some_and(|bit| self.cancelled_mask & bit != 0)
+            || FixedSurface::RELEASE_AFTER_RETIRE
+                .iter()
+                .any(|&surface| self.fixed_surface_owner(surface) == Some(sequence))
     }
 
     /// `_nv028648rm`: successor of the last allocated index, wrapping, skipping
@@ -1362,19 +1384,19 @@ impl Transport {
         None
     }
 
-    /// Clears any fixed-surface ownership held by `sequence` once its late reply retires.
-    fn clear_fixed_surface_owner(&mut self, sequence: u8) {
-        for slot in 0..FixedSurface::COUNT {
-            let shift = slot * 8;
-            if ((self.fixed_surface_owners >> shift) as u8) == sequence {
-                self.fixed_surface_owners |= 0xff << shift;
+    fn clear_fixed_surface_owner(&mut self, sequence: u8, surfaces: &[FixedSurface]) {
+        for &surface in surfaces {
+            if self.fixed_surface_owner(surface) == Some(sequence) {
+                self.set_fixed_surface_owner(surface, u8::MAX);
             }
         }
     }
 
     /// What a cancelled sequence still occupies, which the caller retires;
-    /// `None` when the sequence was not cancelled. The entry is free for the
-    /// id's next use afterwards.
+    /// `None` when the sequence was not cancelled. Clears `cancelled_mask`
+    /// immediately so a partial retirement failure cannot re-retire or
+    /// double-release the slot. Fan and THERM surfaces release here, while
+    /// rail-status ownership waits for `retire` to succeed.
     fn take_cancelled(&mut self, sequence: u8) -> Option<Slot> {
         let bit = Self::cancelled_bit(sequence)?;
         if self.cancelled_mask & bit == 0 {
@@ -1383,7 +1405,7 @@ impl Transport {
         let offset = self.cancelled_off.get(usize::from(sequence)).copied()?;
         let element = self.cancelled_element.get(usize::from(sequence)).copied()?;
         self.cancelled_mask &= !bit;
-        self.clear_fixed_surface_owner(sequence);
+        self.clear_fixed_surface_owner(sequence, &FixedSurface::RELEASE_BEFORE_RETIRE);
         Some(Slot::from_element_byte(element, offset))
     }
 

@@ -2800,6 +2800,63 @@ fn fixed_surface_all_four_variants_retire_independently_and_clear_on_shut_down()
 }
 
 #[test]
+fn late_retirement_error_preserves_only_the_rail_status_owner() {
+    use FixedSurface as Fs;
+    let (mut io, mut transport) = roomy_transport();
+    let before = command_free(&transport);
+    let surfaces = [
+        Fs::VoltRailStatus,
+        Fs::FanCoolerStatus,
+        Fs::ThermDeviceSet,
+        Fs::ThermChannelSet,
+    ];
+    for surface in surfaces {
+        io.checks = vec![TIMEOUT.0];
+        let mut rpc = if surface == Fs::VoltRailStatus {
+            volt_rail_status_rpc()
+        } else {
+            fan_cooler_status_rpc()
+        };
+        assert_eq!(
+            transport.execute_with_scratch_for_fixed_surface(
+                &mut io,
+                Queue::Low,
+                &mut rpc,
+                0x20,
+                surface
+            ),
+            Ok(TIMEOUT)
+        );
+        assert!(transport.is_fixed_surface_held(surface));
+    }
+    io.fail_head_after_successful_copy = true;
+    io.reply_copy_succeeded = true;
+    for (index, surface) in surfaces.into_iter().enumerate() {
+        let seq = index as u8 + 1;
+        let keep = surface == Fs::VoltRailStatus;
+        inject_reply(&mut io, seq, u16::from(seq));
+        assert_eq!(transport.receive(&mut io, &mut []), Err(NvStatus(0x999)));
+        assert_eq!(transport.cancelled_offset(seq), None);
+        assert_eq!(transport.is_fixed_surface_held(surface), keep);
+        assert_eq!(transport.sequence_in_use(seq), keep);
+    }
+    assert_eq!(command_free(&transport), before);
+    io.fail_head_after_successful_copy = false;
+    inject_reply(&mut io, 1, 5);
+    assert_eq!(transport.receive(&mut io, &mut []), Err(NOT_SUPPORTED));
+    assert_eq!(
+        transport.try_acquire_fixed_surface(&mut io, Fs::VoltRailStatus),
+        Ok(STATE_IN_USE)
+    );
+    transport.last_sequence = 63;
+    assert_eq!(transport.next_sequence(), Some(0));
+    transport.last_sequence = 0;
+    assert_eq!(transport.next_sequence(), Some(2));
+    transport.shut_down();
+    assert!(!transport.is_fixed_surface_held(Fs::VoltRailStatus));
+}
+
+#[test]
 fn execute_with_scratch_outcome_covers_sd28_and_error_paths() {
     use FixedSurface as Fs;
     use PmuFanLoadReply as Fan;
@@ -3141,7 +3198,7 @@ fn execute_outcome_irregular_and_saturated_pre_wait_controls() {
     let (mut gated, mut transport) = EventModel::gated();
     enqueue_raw(
         &mut gated.inner,
-        &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 1, 1),
+        &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 9, 1),
     );
     enqueue_raw(
         &mut gated.inner,
@@ -3152,6 +3209,7 @@ fn execute_outcome_irregular_and_saturated_pre_wait_controls() {
         run_checked(&mut transport, &mut gated, &mut hshub_update()),
         (ok_irreg, unc_ok)
     );
+    assert_eq!(transport.irregular_messages, 1);
 
     // Gated trailing MSGQ frame after clean matched reply: clean control vs
     // checksum-valid rejected forms (`size > 0x30`, `unit >= 0x22`,
@@ -3192,8 +3250,17 @@ fn execute_outcome_irregular_and_saturated_pre_wait_controls() {
             msg_irq,
         ),
     ] {
-        let (mut gated, mut transport) =
-            gated_with_trailing(message_element(unit, size, len, 3, 0, 0, 0, 2, bad));
+        let (mut gated, mut transport) = gated_with_trailing(message_element(
+            unit,
+            size,
+            len,
+            3,
+            0,
+            0,
+            0,
+            if bad == 0 { 2 } else { 9 },
+            bad,
+        ));
         transport.rejected_messages = init_rej;
         assert_eq!(
             run_checked(&mut transport, &mut gated, &mut hshub_update()),
@@ -3209,7 +3276,21 @@ fn execute_outcome_irregular_and_saturated_pre_wait_controls() {
             ),
             (exp_rej, exp_irreg, tail, 3, irq)
         );
-        gated.inner.registers.insert(MSGQ_TAIL, 3);
+        if bad != 0 {
+            assert_eq!(transport.receive(&mut gated, &mut []), Ok(()));
+            assert_eq!(
+                (gated.inner.registers[&MSGQ_TAIL], transport.next_number),
+                (tail, 2)
+            );
+            gated.inner.registers.insert(MSGQ_HEAD, tail);
+            enqueue_raw(
+                &mut gated.inner,
+                &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 2, 0),
+            );
+            assert_eq!(transport.receive(&mut gated, &mut []), Ok(()));
+        } else {
+            gated.inner.registers.insert(MSGQ_TAIL, 3);
+        }
         enqueue_raw(
             &mut gated.inner,
             &message_element(0x0f, 24, 20, 0x0f, 4, 2, 0, 3, 0),
