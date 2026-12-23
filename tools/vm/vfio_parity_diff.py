@@ -355,7 +355,11 @@ def diff_nested(
 
     if isinstance(stock, dict) and isinstance(rust, dict):
         for k in sorted(set(stock.keys()) | set(rust.keys())):
-            path = f"{prefix}.{k}" if prefix else k
+            # A literal suite key like "verified.elapsed_ms" is not a nested timing field.
+            if leaf_only and "." in k:
+                path = f"{prefix}[{json.dumps(k)}]"
+            else:
+                path = f"{prefix}.{k}" if prefix else k
             if k not in stock:
                 strict.append({"field": path, "stock": None, "rust": rust[k]})  # presence is never volatile
             elif k not in rust:
