@@ -1272,3 +1272,10 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 ### Probe64 — subcontext_words unconditional (on1493 alignment)
 - channel.rs build_channel: removed `&& !maxwell` gate (fc96aeee skip);
   on1493 writes subcontext table words on Maxwell too.
+
+### Probe64 (59f0ebb4, module 2026-12-23-1938) — subcontext innocent
+- subcontext_words unconditional on Maxwell (on1493 alignment): trap
+  unchanged 0x80070000/data0, PUT=GET=1, WFI lo intact, rc=124.
+- Remaining on1493 divergences: runlist build, golden creation order,
+  channel_alloc instance words beyond build_channel, service_interrupts
+  trap handling details. Backwards diff continues statically.
