@@ -804,9 +804,10 @@ def ensure_all_vfio_bound(
     ones the lock set was derived from) nothing is touched. `flag` is read before every device: a
     signal before PCI writes stops the switch at the next check, including after module loading.
     Once PCI writes start, the current device is finished before the next device's signal check. A device
-    still bound to stock `nvidia` is rechecked for active clients immediately before its unbind, so a
-    client that appears after `validate_vfio_targets` blocks that write (`force_unbind` skips the recheck,
-    as it skips the validation scan); the signal flag and the host taint are read again after that
+    still bound to stock `nvidia` is rechecked for active clients immediately before its unbind, which
+    narrows but does not close the race: a client that opens `/dev/nvidia*` after that `fuser` recheck
+    and before the unbind write is still missed (`force_unbind` skips the recheck, as it skips the
+    validation scan); the signal flag and the host taint are read again after that
     scan, so a cancel or an oops during it also blocks the write. `record` receives {bdf, before,
     after} per device (appended before the switch, `after` filled when it ends), which the report
     publishes. Nothing is ever rebound to the old driver."""

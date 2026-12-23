@@ -3390,7 +3390,7 @@ class RunDirectoryDesignTests(unittest.TestCase):
 
                 def fake_sh(cmd, **_k):
                     calls.append(cmd)
-                    if cmd.endswith("/unbind") or cmd.endswith("/bind"):
+                    if cmd.endswith("/vfio-pci/bind"):
                         (dev / "driver").unlink(missing_ok=True)
                         (dev / "driver").symlink_to(sysfs / "bus/pci/drivers/vfio-pci")
                     return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -3402,6 +3402,7 @@ class RunDirectoryDesignTests(unittest.TestCase):
                     vfio.ensure_all_vfio_bound([bdf], sys_root=sysfs, force_unbind=force)
                 self.assertEqual(scan.call_count, scans)
                 self.assertEqual(vfio.bound_driver(bdf, sys_root=sysfs), "vfio-pci")
+                self.assertTrue(any(c.endswith("/vfio-pci/bind") for c in calls), calls)
 
     def test_a_cancel_during_the_recheck_still_blocks_the_unbind(self) -> None:
         # The recheck is not instantaneous: a SIGINT that arrives while it runs must be seen before
