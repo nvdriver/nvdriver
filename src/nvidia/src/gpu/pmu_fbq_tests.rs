@@ -1491,6 +1491,76 @@ fn a_failure_after_the_doorbell_keeps_the_command_memory() {
 }
 
 #[test]
+fn falcon_halt_evidence_is_separate_from_generic_failed_and_preserves_debt() {
+    use self::live_voltage_request as sd36_request;
+
+    let assert_fault_flags = |transport: &Transport, failed: bool, halted: bool| {
+        assert_eq!(transport.has_failed(), failed);
+        assert_eq!(transport.is_falcon_halted(), halted);
+    };
+    let init_model = |status| {
+        let mut model = Model::new(0);
+        model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+            .copy_from_slice(&init_message(&BTreeMap::from([("status".into(), status)])));
+        model
+    };
+
+    let mut failed = Transport::default();
+    assert_fault_flags(&failed, false, false);
+    failed.mark_failed();
+    assert_fault_flags(&failed, true, false);
+    failed.mark_falcon_halted();
+    assert_fault_flags(&failed, true, true);
+    failed.shut_down();
+    assert_fault_flags(&failed, true, true);
+
+    let mut init_failed = Transport::default();
+    assert_eq!(
+        init_failed.receive_init(&mut init_model(1)),
+        Ok(NOT_SUPPORTED)
+    );
+    assert_fault_flags(&init_failed, true, false);
+    init_failed.mark_falcon_halted();
+    assert_fault_flags(&init_failed, true, true);
+
+    let assert_sticky_after_shutdown = |transport: &Transport| {
+        assert_fault_flags(transport, true, true);
+        assert!(transport.has_lost_voltage_authority());
+    };
+    let (mut io, mut transport) = EventModel::gated();
+    let mut request = sd36_request();
+    io.inner.checks = vec![0x65];
+    assert_eq!(transport.execute(&mut io, &mut request), Ok(TIMEOUT));
+    assert!(transport.has_unretired_voltage_set());
+    assert_fault_flags(&transport, false, false);
+
+    transport.mark_falcon_halted();
+    assert_fault_flags(&transport, true, true);
+    assert!(transport.has_unretired_voltage_set());
+
+    // Plain Model catches IRQSTAT reads handled without a trace by EventModel.
+    io.inner.trace.clear();
+    assert_eq!(
+        transport.try_acquire_voltage_set(&mut io.inner),
+        Err(INVALID_STATE)
+    );
+    assert_eq!(
+        transport.execute(&mut io.inner, &mut hshub_update()),
+        Err(INVALID_STATE)
+    );
+    assert!(io.inner.trace.is_empty());
+
+    transport.shut_down();
+    assert_sticky_after_shutdown(&transport);
+    let mut fresh_init = init_model(0);
+    assert_eq!(transport.receive_init(&mut fresh_init), Err(INVALID_STATE));
+    assert!(fresh_init.trace.is_empty());
+    assert_sticky_after_shutdown(&transport);
+    transport.mark_falcon_halted();
+    assert_sticky_after_shutdown(&transport);
+}
+
+#[test]
 fn mark_failed_blocks_future_execute_without_consuming_command_memory() {
     let (mut model, mut transport) = ready();
     let before = command_free(&transport);
