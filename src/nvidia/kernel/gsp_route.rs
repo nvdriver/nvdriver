@@ -457,7 +457,10 @@ fn deliver_gsp_post<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
         kcb: (0, 0),
         info: (pe.data, pe.info16),
         ev_data: (pe.ev_data, pe.ev_data_words.max(1)),
-        growable: false,
+        // a list post reaches every listener of the object, so it may defer more callbacks than the fixed table holds:
+        // growable, as `Delivery::list`, so no listener (the post's original target included) is dropped; the exact
+        // post above keeps the bounded table, as it did
+        growable: true,
     };
     let on_subdevice = classes
         .find(ev.client, ev.source)
@@ -483,9 +486,6 @@ const NV2080_NOTIFIERS_GPU_UNAVAILABLE: u32 = 191;
 const NOTIFY_ACTION_DISABLE: u32 = 0;
 const NOTIFY_ACTION_SINGLE: u32 = 1;
 
-/// Posts the events of `client`'s object `source` with notify index `index` (`notifyEvents` on its list, e.g.
-/// `kchannelNotifyEvent` for a channel's RC event, `osEventNotificationWithInfo` on a notifier's list) as `d` says.
-#[allow(clippy::too_many_arguments)]
 /// The events a channel's error raises on its listeners (an RC, or the teardown's `fail_user_channels`): index 0, the
 /// list delivery's empty data, and a full callback ring only noted for this call.
 fn notify_channel_error_events<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
@@ -499,6 +499,9 @@ fn notify_channel_error_events<const N: usize, A: nv_rs_core::rmapi::slab::RmAll
     notify_object_events(g, gpu, classes, client, channel, 0, &Delivery::list(0, 0), &mut ring_full)
 }
 
+/// Posts the events of `client`'s object `source` with notify index `index` (`notifyEvents` on its list, e.g.
+/// `kchannelNotifyEvent` for a channel's RC event, `osEventNotificationWithInfo` on a notifier's list) as `d` says.
+#[allow(clippy::too_many_arguments)]
 fn notify_object_events<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     g: &Ga10xGpu,
     gpu: u32,
@@ -16583,6 +16586,7 @@ mod tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .is_ok());
@@ -16636,7 +16640,7 @@ mod tests {
                 assert_eq!((pm.plug_mask, pm.unplug_mask), (0x100, 0x200));
             });
         });
-        clear_subdevice_actions(gpu, client, sub);
+        clear_nonstall_actions(|a| a.gpu == gpu && a.client == client && a.source == sub);
         assert_eq!(got, [Some([0x40_0000, 0]), Some([0, 0]), Some([0, 0]), None]);
     }
 
