@@ -1,12 +1,14 @@
 # Field report: memory and core overclock on a Quadro RTX 6000 (TU102) without flashing
 
-Status: **observed on physical silicon, 2026-12-23**, one card in a VFIO guest. The clocks were raised under NVIDIA's open
+Status: **observed on physical silicon, 2026-12-23**, one card in a VFIO guest, then
+that card and a second one on a bare-metal host. The clocks were raised under NVIDIA's open
 **620.73.04** kernel modules with a small patch, **not** under `nvidia_rs.ko`: nvdriver boots TU102 with 580 GSP-RM, which
 cannot take a VBIOS from the host.
 
 - CUDA memory clock **6500 → 7900 MHz**, read bandwidth **598 → 727 GB/s** (+21 %), no data errors in about 65 s of checked load.
 - 8100 MHz passed a 5 s check. At 8200 MHz GSP-RM stopped answering; a PCI function reset brought the card back.
 - The core range opens the same way: +200 MHz gave no wrong results, alone or with the memory at 7900 MHz; +275 MHz did.
+- Two cards on one host, CUDA in P0: 8100 MHz with core +200 passed about 30 s of mixed load on each; 8400 MHz gave memory errors on both.
 - Nothing is written to the card. Loading a driver without the override brings the stock limits back.
 
 Evidence tags: `[O]` observed on this card, `[A]` read from source or images, not tested on its own.
@@ -141,6 +143,37 @@ Both together, core +200 and memory 2800, in one session that started with stock
 | Both at once for about 20 s, 260 W | 0 wrong, 0 errors, 77 °C |
 | Light load for 5 s, 260 W, and five program starts | 0 wrong, all started |
 
+## Two cards, installed permanently `[O]`
+
+Two Quadro RTX 6000 with the same VBIOS version, on the host itself, both at 260 W. This driver build also has a separate local change that keeps
+CUDA in P0 (7000 MHz stock, not 6500). **The same NVML offset therefore gives a higher clock than in the tables above**, so
+compare `clocks.mem`, not offsets.
+
+| NVML offset | `clocks.mem` in CUDA | Card A, read | Card B, read | Memory errors A / B |
+|---|---|---|---|---|
+| 0 | 7000 MHz | 646 GB/s | 646 GB/s | 0 / 0 |
+| 2000 | 8000 MHz | 739 GB/s | 738 GB/s | 0 / 0 |
+| 2400 | 8200 MHz | 757 GB/s | 757 GB/s | 0 / 0 |
+| 2800 | 8400 MHz | 775 GB/s | 775 GB/s | **7 / 1** |
+
+These steps ran for a few seconds each. Both cards now use offset 2200 (8100 MHz) with core +200:
+
+| | Card A | Card B (weaker cooler) |
+|---|---|---|
+| Calculation, heavy load | 5.48 runs/s, stock 4.86 | 5.33 runs/s, stock 4.83 |
+| Memory and calculation at once, about 30 s | 0 errors, 0 wrong, 67 °C | 0 errors, 0 wrong, 87 °C, core clock drops |
+
+To keep it over driver loads:
+
+1. Add the patch to the DKMS source of the open modules, so that each new kernel gets a patched build. It was built for three
+   7.0 kernels.
+2. Put the two `NVreg_Registry...` options of step 4 into a file in `/etc/modprobe.d/`. For several cards, join the entries with `;`:
+   `"pci=0000:01:00.0;RmLinuxVbiosOverride=2;...;pci=0000:02:00.0;RmLinuxVbiosOverride=2;..."`.
+3. Let a service set offsets and power limits at each start. Here LACT does it (`gpu_clock_offsets`, `mem_clock_offsets`, `power_cap`).
+
+When the modules were exchanged on the running host, an RTX 4090 in the same machine did not start with the new ones
+(`unexpected WPR2 already up`). A PCI function reset of that card, with all NVIDIA modules unloaded, fixed it.
+
 ## Also seen
 
 The VBIOS also has a factory memory offset (entry A1 of the factory clock record). Set to +100 MHz together with the wider
@@ -149,7 +182,8 @@ same edit changed nothing.
 
 ## Not tested
 
-- Hours of load, real applications, tensor cores, RT cores and graphics under a core offset, ECC on (it is off here), a second card, other boards.
+- Hours of load, real applications, tensor cores, RT cores and graphics under a core offset, ECC on (it is off here), other boards.
+- A restart of the host with the permanent setup.
 - A 5 s run says little about stability: 8000 and 8100 MHz are where it still ran, not a recommendation.
 - `nvidia_rs.ko` with the override. Its 615 and 620 profiles know the field (`args.vbiosOverrideArgs`), but nothing fills it.
 
