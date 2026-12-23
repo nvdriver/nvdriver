@@ -1657,6 +1657,61 @@ impl LiveEngine {
                 });
                 self.pramin_write64(pt_small + u64::from(walk.small_pte_index) * 8, pte);
             }
+            // Probe45 (2026-12-23): populate big PTEs mirroring the small
+            // mappings. PDE960's big half was valid-but-empty (table allocated
+            // by the tree, never written); any fetch path preferring the big
+            // half reads phys 0. Write per-64K big PTEs for the same span.
+            {
+                let end_va = va_base + bytes;
+                let mut chunk_va = (va_base + 0xffff) & !0xffffu64;
+                while chunk_va < end_va {
+                    let Ok(walk) = mmu_v1::walk_va(chunk_va, 16) else {
+                        break;
+                    };
+                    let pde_addr = pde3 + u64::from(walk.pde_index) * 8;
+                    let raw_pde = u64::from(self.pramin_read32(pde_addr))
+                        | (u64::from(self.pramin_read32(pde_addr + 4)) << 32);
+                    let dec = mmu_v1::decode_pde_multi(raw_pde);
+                    let pt_big = if dec.aperture_big == mmu_v1::PdeAperture::VideoMemory
+                        && dec.addr_big != 0
+                    {
+                        dec.addr_big
+                    } else {
+                        let Some(pt) = self.alloc_vram(0x2000, 0x1000) else {
+                            return None;
+                        };
+                        self.pramin_zero(pt, 0x2000);
+                        let mut next = dec;
+                        next.aperture_big = mmu_v1::PdeAperture::VideoMemory;
+                        next.addr_big = pt;
+                        next.vol_big = true;
+                        self.pramin_write64(pde_addr, mmu_v1::encode_pde_multi(next));
+                        pt
+                    };
+                    let pte = mmu_v1::encode_pte(mmu_v1::PteParams {
+                        valid: true,
+                        privilege: false,
+                        read_only: false,
+                        encrypted: false,
+                        phys_addr: phys_base + (chunk_va - va_base),
+                        peer_id: 0,
+                        volatile: !is_video,
+                        aperture: if is_video {
+                            mmu_v1::PteAperture::VideoMemory
+                        } else {
+                            mmu_v1::PteAperture::SysMemCoh
+                        },
+                        lock: false,
+                        kind: mmu_v1::NV_MMU_PTE_KIND_PITCH,
+                        comptagline: 0,
+                        read_disable: false,
+                        write_disable: false,
+                    });
+                    let big_idx = u64::from((chunk_va >> 16) & 0x3ff);
+                    self.pramin_write64(pt_big + big_idx * 8, pte);
+                    chunk_va += 0x1_0000;
+                }
+            }
             self.flush_bus();
             if !self.flush_tlb(pde3) {
                 return None;
@@ -7614,8 +7669,27 @@ impl Engine for LiveEngine {
                         self.note(0x4d58_0019, self.pramin_read32(slot60 + 4));
                         // Probe 9 (2026-12-22): restore the main_va mapping removed by
                         // the retain experiment (74bcea61); probe8 shows both PTEs empty.
+                        // Probe45: PDE960 big PTE[0] before mapping (notes 0ca0-2), after (0ca3-5).
+                        {
+                            let pde_lo = self.pramin_read32(pdb_phys + 8 * 960);
+                            let pde_hi = self.pramin_read32(pdb_phys + 8 * 960 + 4);
+                            let raw = (u64::from(pde_hi) << 32) | u64::from(pde_lo);
+                            let big_tab = ((raw >> 4) & 0x01ff_ffff) << 12;
+                            self.note(0x4d58_0ca0, (big_tab >> 12) as u32);
+                            self.note(0x4d58_0ca1, self.pramin_read32(big_tab));
+                            self.note(0x4d58_0ca2, self.pramin_read32(big_tab + 4));
+                        }
                         let res = self.uvm_map_range(pdb_phys, pdb_phys, main_va, phys, size, true);
                         self.note(0x4d58_0017, u32::from(res.is_some()));
+                        {
+                            let pde_lo = self.pramin_read32(pdb_phys + 8 * 960);
+                            let pde_hi = self.pramin_read32(pdb_phys + 8 * 960 + 4);
+                            let raw = (u64::from(pde_hi) << 32) | u64::from(pde_lo);
+                            let big_tab = ((raw >> 4) & 0x01ff_ffff) << 12;
+                            self.note(0x4d58_0ca3, (big_tab >> 12) as u32);
+                            self.note(0x4d58_0ca4, self.pramin_read32(big_tab));
+                            self.note(0x4d58_0ca5, self.pramin_read32(big_tab + 4));
+                        }
                         self.note(0x4d58_001b, self.pramin_read32(slot60));
                         self.note(0x4d58_001c, self.pramin_read32(slot60 + 4));
                     }
