@@ -372,6 +372,25 @@ pub const fn r620_resized_control(cmd: u32) -> Option<u32> {
     }
 }
 
+/// R610 (610.43.03) resized RM controls that `r620_translate` maps onto the 580.178.04 layout:
+/// sizes from `libnvidia-ml.so.610.43.03` captures on a CMP 50HX (stock 610.43.03 and nvdriver).
+/// Only the controls with a verified translation are listed; other 610 resizes stay refused.
+pub const fn r610_resized_control(cmd: u32) -> Option<u32> {
+    match cmd {
+        0x2080_0102 => Some(580),
+        0x2080_9019 => Some(12_336),
+        0x2080_a0a7 => Some(17_676),
+        0x2080_a0a8 => Some(32_908),
+        0x2080_a06e => Some(12),
+        0x2080_a613 => Some(79_936),
+        0x2080_a618 => Some(20_000),
+        0x2080_a61a => Some(13_840),
+        0x2080_8536 => Some(25_552),
+        0x2080_853a => Some(15_352),
+        _ => None,
+    }
+}
+
 /// R595 (595.112.07) resized RM controls that `r620_translate` maps onto the 580.178.04 layout:
 /// sizes from the 595 `nv-kernel.o_binary` export table, equal to `libcuda.so.595.112.07`'s
 /// paramsSize immediates. Other 595 resizes stay refused (no verified translation).
@@ -384,9 +403,10 @@ pub const fn r595_resized_control(cmd: u32) -> Option<u32> {
     }
 }
 
-/// Whether `size` is the R620 or R595 size of `cmd` (accepted next to the 580 table size).
+/// Whether `size` is the R620, R610 or R595 size of `cmd` (accepted next to the 580 table size).
 pub const fn resized_control_matches(cmd: u32, size: u32) -> bool {
     matches!(r620_resized_control(cmd), Some(s) if s == size)
+        || matches!(r610_resized_control(cmd), Some(s) if s == size)
         || matches!(r595_resized_control(cmd), Some(s) if s == size)
 }
 
@@ -2598,6 +2618,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if !abi::native_body_applies(active, request.cmd, request.params_size) {
             return status::NOT_SUPPORTED;
         }
+        // R610-only parameter sizes are translated onto the 580 layout by the GSP route
+        // (`r620_translate::target_580_size`). A request that reaches a native (pre-GSP) body has
+        // no translation: the 580 handler would answer OK in the 580 layout, which a 610 reader
+        // cannot parse (for example `0x2080_a613` power status at `+0x1558`). Refuse it here
+        // instead, keeping the plan admission that lets the GSP route translate it.
+        if active == abi::Abi::R580
+            && r610_resized_control(request.cmd) == Some(request.params_size)
+            && !control_info(request.cmd).is_some_and(|m| m.param_size == request.params_size)
+        {
+            return status::NOT_SUPPORTED;
+        }
         // The flag checks of the original's control prologue (`_nv056312rm`): INTERNAL,
         // privilege flags, and access_right of the exported method. The deprecated v1
         // converters above have no exported method of their own; they keep their synthetic
@@ -2632,6 +2663,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_BOOST_GROUP_INFO => client::boost_group_info(params),
             client::CMD_GET_ACCOUNTING_STATE => client::get_accounting_state(system, params),
             client::CMD_GET_ACCOUNTING_PIDS => client::get_accounting_pids(system, params),
+            client::CMD_GET_PROC_ACCOUNTING_INFO => {
+                client::get_proc_accounting_info(system, params)
+            }
             client::CMD_MEMOP_ENABLE => client::memop_enable(system, params),
             client::CMD_FABRIC_STATUS => client::fabric_status(system, params),
             client::CMD_P2P_GET_CAPS_V2 | client::CMD_P2P_GET_CAPS_V2_EXT => {

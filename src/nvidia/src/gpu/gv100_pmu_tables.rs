@@ -5,7 +5,9 @@
 //! Evidence: [O] — every mapping was matched against one adapter-board V100-SXM2-16GB's
 //! stock super-surface (read back through BAR2 after a stock 580.178.04 init, in a VFIO
 //! VM) and its VBIOS, not REA-confirmed against `nv-kernel.o_binary`. On that card all nine
-//! groups are byte-identical to stock; several fields are [O] constants (marked).
+//! groups were byte-identical to stock; several fields are [O] constants (marked).
+//! Classes 0x2a and 0x27 also have [A] host/Falcon traces and [O] matched stock
+//! pre-SET captures for Tesla V100 PCIe and two Quadro GV100 VBIOS revisions.
 //! [A]: the 0x27 header word 108000 is clock domain 0x17 in `_nv020519rm`.
 //!
 //! Also the twelve requests that send them (nine `BOARDOBJ_GRP_CMD` SETs, then the
@@ -15,6 +17,9 @@
 //!
 //! Every VBIOS read is bounds-checked: a table this code does not understand yields
 //! `None`, never a panic.
+
+use super::rom_dcb::{self, DcbGpioEntry, DcbI2cEntry};
+use crate::le;
 
 /// One group as stock sends it: board-object class, super-surface offset of the group,
 /// and the length of the region stock's command covers (zero-filled before writing).
@@ -155,7 +160,7 @@ pub fn parse_clk_prog_master_ratio(
     })
 }
 
-fn pmu_rom_offset(len: usize, pointer: u32, base: u32, expansion: u32) -> Option<usize> {
+pub(super) fn pmu_rom_offset(len: usize, pointer: u32, base: u32, expansion: u32) -> Option<usize> {
     let p = if pointer <= base {
         pointer
     } else {
@@ -232,9 +237,34 @@ impl<'a> Vbios<'a> {
         }
         self.remap(self.u32(self.p + slot)?)
     }
-    fn dcb_i2c_devices(&self) -> Option<usize> {
+    fn pmgr_dcb(&self) -> Option<&'a [u8]> {
         let dcb = usize::from(self.u16(0x36)?);
-        Some(usize::from(self.u16(dcb + 0x12)?))
+        let header = self.rom.get(dcb..)?;
+        let &[version, len] = header.first_chunk()?;
+        // _nv000066rm and _nv000071rm: the 4.0–4.2 header uses 16-bit
+        // table pointers. DCB 4.3 has a separate 32-bit layout.
+        if dcb == 0
+            || !(0x40..=0x42).contains(&version)
+            || len < 23
+            || le::get::u32(header, 6)? != rom_dcb::DCB_SIGNATURE
+        {
+            return None;
+        }
+        header.get(..usize::from(len))
+    }
+
+    fn dcb_i2c_devices(&self, dcb: &[u8]) -> Option<RomRows<'a>> {
+        let table = self.dcb_table(dcb, 0x12)?;
+        let rows = RomRows::new(table, 2, 3, 4, 4)?;
+        (table[0] == 0x40).then_some(rows)
+    }
+
+    fn dcb_table(&self, dcb: &[u8], field: usize) -> Option<&'a [u8]> {
+        let offset = usize::from(le::get::u16(dcb, field)?);
+        if offset == 0 {
+            return None;
+        }
+        self.rom.get(offset..)
     }
 }
 
@@ -302,11 +332,46 @@ impl<S: FnMut(u32, u8)> Out<'_, S> {
     }
 }
 
-/// Writes group `index` (into `GROUPS`) as (offset within the group, byte) pairs. The
+/// Effective GV100 PMU sensor capabilities. An absent PMU is represented by
+/// `None` at the encoder boundary. Stock `_nv052503rm` initializes both bytes
+/// to one, and `_nv051512rm` independently checks the selected subclass byte.
+#[derive(Clone, Copy)]
+pub struct PmgrSensorSupport {
+    pub ina3221: bool,
+    pub sensor_4b: bool,
+}
+
+impl PmgrSensorSupport {
+    pub const GV100: Self = Self {
+        ina3221: true,
+        sensor_4b: true,
+    };
+
+    fn allows(self, device_type: u8) -> bool {
+        match device_type {
+            0x4b => self.sensor_4b,
+            0x4e => self.ina3221,
+            _ => false,
+        }
+    }
+}
+
+/// Writes group `index` using initialized GV100 sensor capabilities, as
+/// (offset within the group, byte) pairs. The
 /// caller zero-fills `GROUPS[index].region` first; only fields are written. A byte may be
 /// written more than once; the last write is the value. `None`: the VBIOS has a shape
 /// this code does not handle (the region may then be partly written).
 pub fn emit<S: FnMut(u32, u8)>(vb: &Vbios<'_>, index: usize, sink: &mut S) -> Option<()> {
+    emit_with_pmgr_support(vb, Some(PmgrSensorSupport::GV100), index, sink)
+}
+
+/// Write a group using the active PMU's sensor support.
+pub fn emit_with_pmgr_support<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    support: Option<PmgrSensorSupport>,
+    index: usize,
+    sink: &mut S,
+) -> Option<()> {
     let g = GROUPS.get(index)?;
     let mut o = Out {
         sink,
@@ -319,11 +384,21 @@ pub fn emit<S: FnMut(u32, u8)>(vb: &Vbios<'_>, index: usize, sink: &mut S) -> Op
         0x1a => vfe_equ(vb, &mut o),
         0x2a => i2c_dev(vb, &mut o),
         0x26 => pwr_equation(vb, &mut o),
-        0x27 => pwr_sensor(vb, &mut o),
+        0x27 => pwr_sensor(vb, support?, &mut o),
         0x28 => pwr_device(vb, &mut o),
         0x29 => pwr_policy(vb, &mut o),
         _ => None,
     }
+}
+
+/// Preflight the same serializers and capabilities used during upload.
+pub fn validate_groups(vb: &Vbios<'_>, support: Option<PmgrSensorSupport>) -> Result<(), u32> {
+    for index in 0..GROUPS.len() {
+        if emit_with_pmgr_support(vb, support, index, &mut |_, _| {}).is_none() {
+            return Err(index as u32 + 1);
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------- VFE (P slot 0x20)
@@ -365,7 +440,7 @@ fn vfe(vb: &Vbios<'_>) -> Option<Vfe> {
 }
 /// Number of leading non-zero type bytes among `n` entries; None if a non-zero entry
 /// follows a zero one (a sparse table) or a read is out of bounds.
-fn contiguous_count(n: usize, ty: impl Fn(usize) -> Option<u8>) -> Option<usize> {
+pub(super) fn contiguous_count(n: usize, ty: impl Fn(usize) -> Option<u8>) -> Option<usize> {
     let mut count = 0;
     let mut gap = false;
     let mut k = 0;
@@ -745,34 +820,115 @@ fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
 
 // ------------------------------------------------------------------- PMGR
 
-fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
-    let t = vb.dcb_i2c_devices()?;
-    let (hs, n, es) = (
-        usize::from(vb.b(t + 1)?),
-        usize::from(vb.b(t + 2)?),
-        usize::from(vb.b(t + 3)?),
-    );
-    let (mut k, mut mask) = (0usize, 0u32);
-    let mut i = 0;
-    while i < n {
-        let d = t + hs + i * es;
-        let ty = vb.b(d)?;
-        if ty != 0xff {
-            if k >= 32 {
-                return None;
-            }
-            let e = 0x10 + k * 0x10;
-            o.u32(e, u32::from(ty))?; // device type (0x4e INA3221, 0x45 ...)
-            o.u8(e + 5, k as u8)?;
-            o.u16(e + 6, u16::from(vb.b(d + 1)?))?; // 8-bit I2C address
-            o.u32(e + 8, 0xc28)?; // [O] constants, unexplained
-            o.u32(e + 0x0c, 2)?;
-            mask |= 1 << k;
-            k += 1;
+/// Bounds-check the entire declared table before interpreting individual rows.
+struct RomRows<'a> {
+    bytes: &'a [u8],
+    stride: usize,
+}
+
+impl<'a> RomRows<'a> {
+    fn new(
+        table: &'a [u8],
+        count_field: usize,
+        stride_field: usize,
+        min_header: usize,
+        min_stride: usize,
+    ) -> Option<Self> {
+        let header = usize::from(*table.get(1)?);
+        let count = usize::from(*table.get(count_field)?);
+        let stride = usize::from(*table.get(stride_field)?);
+        if header < min_header || stride < min_stride {
+            return None;
         }
-        i += 1;
+        Some(Self {
+            bytes: table.get(header..header + count * stride)?,
+            stride,
+        })
     }
-    o.e32_header(0x2a, k as u16, mask, 2) // [O] byte 6 = 2
+
+    fn iter(&self) -> core::slice::ChunksExact<'a, u8> {
+        self.bytes.chunks_exact(self.stride)
+    }
+
+    fn at(&self, index: usize) -> Option<&'a [u8]> {
+        let start = index * self.stride;
+        self.bytes.get(start..start + self.stride)
+    }
+}
+
+/// _nv060134rm skips these DCB rows before insertion into PMGR+0x2e0.
+fn i2c_host_slot(row: &[u8]) -> bool {
+    !matches!(row[0], 0xa1 | 0xd0 | 0xd2 | 0xd3 | 0xff)
+}
+
+/// _nv051508rm subclasses that set object +0x5d. _nv015177rm copies
+/// these host slot bits into PMGR+0x580 for _nv036642rm.
+fn i2c_pmu_device(device_type: u8) -> bool {
+    matches!(
+        device_type,
+        0x01 | 0x02 | 0x0c..=0x0e | 0x45 | 0x4b..=0x4e | 0x55
+            | 0x91 | 0x92 | 0xb0 | 0xb1
+    )
+}
+
+/// _nv015175rm/_nv036682rm resolve the logical CCB slot to a physical I2C
+/// port. _nv015176rm builds the transaction config from its speed.
+/// The default GV100 I2C configuration is used (stock divergence SD-54).
+fn i2c_pmu_port(ccb: &RomRows<'_>, slot: u8) -> Option<(u8, u32)> {
+    if slot >= 15 {
+        return None;
+    }
+    let row = ccb.at(usize::from(slot))?;
+    let bus = DcbI2cEntry::decode_v41(le::idx::u32(row, 0));
+    let port = bus.pmgr_i2c_port()?;
+    let config = match bus.bus_speed_khz(true, true) {
+        0..=199 => 0x628,
+        200..=299 => 0x828,
+        300..=399 => 0xa28,
+        _ => 0xc28,
+    };
+    Some((port, config))
+}
+
+fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
+    let dcb = vb.pmgr_dcb()?;
+    let devices = vb.dcb_i2c_devices(dcb)?;
+    let ccb_table = vb.dcb_table(dcb, 4)?;
+    let ccb = RomRows::new(ccb_table, 2, 3, 6, 4)?;
+    if ccb_table[0] != 0x41 {
+        return None;
+    }
+    // _nv059935rm unpacks the CCB 4.1 primary and secondary index bytes.
+    let primary = ccb_table[4];
+    let secondary = ccb_table[5];
+    let (mut slots, mut mask) = (0, 0u32);
+    for (i, row) in devices.iter().enumerate() {
+        if !i2c_host_slot(row) {
+            continue;
+        }
+        if i >= 32 {
+            return None;
+        }
+        slots = (i + 1) as u16;
+        let device_type = row[0];
+        if !i2c_pmu_device(device_type) {
+            continue;
+        }
+        let slot = if row[2] & 0x10 == 0 {
+            primary
+        } else {
+            secondary
+        };
+        let (port, config) = i2c_pmu_port(&ccb, slot)?;
+        let e = 0x10 + i * 0x10;
+        o.u8(e, device_type)?;
+        o.u8(e + 5, i as u8)?;
+        o.u16(e + 6, u16::from(row[1]))?;
+        o.u32(e + 8, config)?;
+        o.u8(e + 0x0c, port)?;
+        mask |= 1 << i;
+    }
+    o.e32_header(0x2a, slots, mask, 2) // _nv017934rm sets +6 bit 1 for a supplied mask.
 }
 
 fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
@@ -817,72 +973,141 @@ fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option
     o.e32_header(0x26, mask.count_ones() as u16, mask, 0)
 }
 
-fn pwr_sensor<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
-    let t = vb.table(0x28)?;
-    let i2c = vb.dcb_i2c_devices()?;
-    let (ihs, in_, ies) = (
-        usize::from(vb.b(i2c + 1)?),
-        usize::from(vb.b(i2c + 2)?),
-        usize::from(vb.b(i2c + 3)?),
-    );
-    let (hs, es, n) = (
-        usize::from(vb.b(t + 1)?),
-        usize::from(vb.b(t + 2)?),
-        usize::from(vb.b(t + 3)?),
-    );
-    if es < 13 || n > 32 {
+/// _nv059375rm searches effective GPIO routes in event order and checks
+/// both the unique event pin and the first pin in the function's reverse map.
+#[inline(never)]
+fn pwr_sensor_gpio_event(vb: &Vbios<'_>, dcb: &[u8], selector: u8) -> Option<u32> {
+    let function = rom_dcb::primary_gpio_function(selector);
+    if function == 0 || le::idx::u16(dcb, 0x0a) == 0 {
+        return Some(0);
+    }
+    let table = vb.dcb_table(dcb, 0x0a)?;
+    let rows = RomRows::new(table, 2, 3, 6, 5)?;
+    // Replay the primary DCB 4.1 routes (stock divergence SD-54).
+    if table[0] != 0x41 {
         return None;
     }
-    let mut mask = 0u32;
-    let mut i = 0;
-    while i < n {
-        let v = t + hs + i * es;
-        let ty = vb.b(v)?;
-        if ty != 0 {
-            mask |= 1 << i;
-            let e = 0x20 + i * 0x3f0;
-            match ty {
-                0x01 => {
-                    // I2C sensor: PMU type = the I2C device's type (0x4e INA3221).
-                    let dev = usize::from(vb.b(v + 1)?);
-                    if dev >= in_ {
-                        return None;
-                    }
-                    o.u32(e, u32::from(vb.b(i2c + ihs + dev * ies)?))?;
-                    o.u32(e + 4, 0x1000)?;
-                    // Three INA3221 channel records at +0x0e + 4c: u16 1 ([O] constant),
-                    // then VBIOS bytes 5+2c / 6+2c; config word (VBIOS 11..12) at +0x1a.
-                    // The PMU constructor (fw ~0x1165f) reads exactly these u16 offsets.
-                    let mut c = 0;
-                    while c < 3 {
-                        o.u16(e + 0x0e + 4 * c, 1)?;
-                        o.copy(e + 0x10 + 4 * c, vb, v + 5 + 2 * c, 2)?;
-                        c += 1;
-                    }
-                    o.copy(e + 0x1a, vb, v + 11, 2)?;
-                    // [O] stock 0x1000 (FXP4.12 1.0); [D] PMU firmware 0x116c8 executes
-                    // `exit` (halts) when this u16 is zero. Source field still unknown.
-                    o.u16(e + 0x24, 0x1000)?;
-                }
-                0x02 => {
-                    o.u32(e, u32::from(vb.b(v + 1)?))?; // [O] ambiguous
-                    o.u32(e + 4, 0x1000)?;
-                    // [O] AMBIGUOUS on one card: +0x0c = vb[2], +0x0e = vb[12], +0x10 =
-                    // vb[10], +0x14 = 0xa00007ef (not in the VBIOS), +0x20 = 0x1000,
-                    // +0x30 = 0xff.
-                    o.u8(e + 0x0c, vb.b(v + 2)?)?;
-                    o.u8(e + 0x0e, vb.b(v + 12)?)?;
-                    o.u8(e + 0x10, vb.b(v + 10)?)?;
-                    o.u32(e + 0x14, 0xa000_07ef)?;
-                    o.u32(e + 0x20, 0x1000)?;
-                    o.u8(e + 0x30, 0xff)?;
-                }
-                _ => {}
-            }
+    let mut seen = 0u64;
+    let mut reverse = 0u64;
+    let mut event_pins = [0u64; 4];
+    for row in rows.iter() {
+        let Some(gpio) = DcbGpioEntry::decode_v41(le::idx::u32(row, 0), u16::from(row[4])) else {
+            continue;
+        };
+        if gpio.pin == u8::MAX {
+            continue;
         }
-        i += 1;
+        let pin = 1u64 << gpio.pin;
+        if seen & pin != 0 {
+            return None;
+        }
+        seen |= pin;
+        if rom_dcb::primary_gpio_function(gpio.function) == function {
+            reverse |= pin;
+        }
+        // GV100 GPIO HAL classifies direct DCB routes after pin setup
+        // (_nv029998rm and the other slot +0x2a0 implementations).
+        match row[3] & 0x1f {
+            0x16 => event_pins[0] |= pin, // 0x200
+            0x17 => event_pins[1] |= pin, // 0x1000
+            0x08 => event_pins[2] |= pin, // 0x40000
+            0x13 => event_pins[3] |= pin, // 0x80000
+            _ => {}
+        }
     }
-    o.e32_header(0x27, n as u16, mask, 0)?;
+    let first = reverse.isolate_lowest_one();
+    for (pins, mask) in event_pins.into_iter().zip([2, 4, 0x8000, 0x10000]) {
+        if pins != 0 && pins == first {
+            return Some(mask);
+        }
+    }
+    Some(0)
+}
+
+fn pwr_sensor<S: FnMut(u32, u8)>(
+    vb: &Vbios<'_>,
+    support: PmgrSensorSupport,
+    o: &mut Out<'_, S>,
+) -> Option<()> {
+    let t = vb.table(0x28)?;
+    let table = vb.rom.get(t..)?;
+    let rows = RomRows::new(table, 3, 2, 4, 13)?;
+    // _nv000252rm dispatches by major version. This encodes the v2
+    // 1b3d, 1b4d and 1b5d families (stock divergence SD-54).
+    if t == 0 || table[0] & 0xf0 != 0x20 || rows.stride > 44 || rows.iter().len() > 32 {
+        return None;
+    }
+    let dcb = vb.pmgr_dcb()?;
+    let devices = vb.dcb_i2c_devices(dcb)?;
+    let mut mask = 0u32;
+    for (i, row) in rows.iter().enumerate() {
+        let e = 0x20 + i * 0x3f0;
+        match row[0] & 0x0f {
+            0 => continue,
+            1 => {
+                let index = row[1];
+                let device = devices.at(usize::from(index))?;
+                let device_type = device[0];
+                // _nv013043rm resolves the original host slot, then
+                // _nv051512rm requires the PMU object and its feature byte.
+                if index >= 32 || !i2c_host_slot(device) || !support.allows(device_type) {
+                    return None;
+                }
+                let event_mask = if device_type == 0x4e {
+                    // Short v2 descriptors leave the selector's dword zeroed.
+                    let selector = if row.len() >= 17 { row[15] } else { 0 };
+                    pwr_sensor_gpio_event(vb, dcb, selector)?
+                } else {
+                    0
+                };
+                // All admission and row bounds checks precede the first sink write.
+                o.u8(e, device_type)?;
+                o.u32(e + 4, 0x1000)?;
+                o.u8(e + 0x0c, index)?;
+                if device_type == 0x4b {
+                    // _nv015504rm: u32, u8, u8, u16 from the first two dwords.
+                    o.u32(e + 0x10, le::idx::u32(row, 5))?;
+                    o.u8(e + 0x14, row[9])?;
+                    o.u8(e + 0x15, row[10])?;
+                    o.u16(e + 0x16, le::idx::u16(row, 11))?;
+                } else {
+                    // _nv015503rm: FXP8.8-vs-integer flags, then shunt resistances.
+                    let fxp8_8 = u16::from(row[2] & 1);
+                    for c in 0..3 {
+                        o.u16(e + 0x0e + 4 * c, fxp8_8)?;
+                        o.u16(e + 0x10 + 4 * c, le::idx::u16(row, 5 + 2 * c))?;
+                    }
+                    o.u16(e + 0x1a, le::idx::u16(row, 11))?;
+                    if row.len() >= 17 {
+                        o.u16(e + 0x1c, le::idx::u16(row, 13))?;
+                    }
+                    o.u32(e + 0x20, event_mask)?;
+                    let scale = if row.len() >= 21 {
+                        o.u16(e + 0x26, le::idx::u16(row, 19))?;
+                        le::idx::u16(row, 17)
+                    } else {
+                        0
+                    };
+                    o.u16(e + 0x24, if scale == 0 { 0x1000 } else { scale })?;
+                }
+            }
+            2 if row[1] & 0xf == 9 => {
+                // Internal BA1XHW sensor. Retain the observed SET fields.
+                o.u8(e, 9)?;
+                o.u32(e + 4, 0x1000)?;
+                o.u8(e + 0x0c, row[2])?;
+                o.u8(e + 0x0e, row[12])?;
+                o.u8(e + 0x10, row[10])?;
+                o.u32(e + 0x14, 0xa000_07ef)?;
+                o.u32(e + 0x20, 0x1000)?;
+                o.u8(e + 0x30, 0xff)?;
+            }
+            _ => return None,
+        }
+        mask |= 1 << i;
+    }
+    let slots = (u32::BITS - mask.leading_zeros()) as u16;
+    o.e32_header(0x27, slots, mask, 0)?;
     o.u32(0x0c, 1)?; // [O] constant
     o.u32(0x10, 108_000) // [A] _nv020519rm: clock domain 0x17 -> 108000 kHz
 }
@@ -1427,8 +1652,8 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     o.u8(0x4c, 0xff)?;
     o.u8(0x58, 1)?;
     o.u8(0x88, 0xff)?;
-    // Sub-group 1 after the 32 slots: BIT 'P' slot 0x4c (5-byte entries: type, u16
-    // weight FXP8.8 -> FXP4.12). Sub-group 2: slot 0x44 (count only; empty here). [O]
+    // The current subset builds subgroup 1 from BIT 'P' slot 0x4c (5-byte entries:
+    // type, u16 weight FXP8.8 -> FXP4.12).
     let sub = 0xa0 + 32 * 0x1e0;
     let rel = vb.table(0x4c)?;
     let (rhs, res, rn) = (
@@ -1450,9 +1675,11 @@ fn pwr_policy<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
     o.u16(sub + 4, rn as u16)?;
     o.u32(sub + 8, if rn == 32 { u32::MAX } else { (1u32 << rn) - 1 })?;
     let sub2 = sub + 0x10 + 32 * 0x30;
-    let empty = vb.table(0x44)?;
+    // Stock _nv013040rm takes subgroup 2 records from the tail of PWR_POLICY.
+    // Falcon 0x17a0f reads the E32 slot count at subgroup +4. This encoder
+    // emits an empty subgroup 2, so its slot count is zero.
     o.u32(sub2, 0x01 | 0xff << 8 | 0xff << 16)?;
-    o.u16(sub2 + 4, u16::from(vb.b(empty + 3)?)) // [O] count only
+    o.u16(sub2 + 4, 0)
 }
 
 /// Power Policy 3.x uses this entry type's low nibble as the class. Stock builds the class

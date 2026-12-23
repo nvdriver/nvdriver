@@ -1776,7 +1776,8 @@ class MainEndToEndTests(unittest.TestCase):
                 flag.restore()
         report = json.loads((run_dir / "report.json").read_text()) if (run_dir / "report.json").exists() else None
         drivers = {b: vfio.bound_driver(b, sys_root=sysfs) for b in bdfs}
-        calls.update(ensure=ens.call_args, stream=stream.call_args, lifecycle=lifecycle.call_args, sysfs=sysfs, td=td)
+        calls.update(ensure=ens.call_args, stream=stream.call_args, lifecycle=lifecycle.call_args, sysfs=sysfs, td=td,
+                     stdout=out.getvalue())
         return rc, report, drivers, ran.exists(), steps
 
     def test_prepare_directory_fsync_failure_finalizes_visible_started_report(self) -> None:
@@ -2283,12 +2284,106 @@ class MainEndToEndTests(unittest.TestCase):
     def test_host_refusals_run_in_prepare_before_anything_is_locked_or_unbound(self) -> None:
         for kw, why in ((dict(taint="128"), "oops taint"),
                         (dict(extra_argv=("--bdf", "0000:09:00.0")), "no such PCI device"),   # validate_inputs is called
-                        (dict(extra_argv=("--acpi-pr3",)), "single --bdf")):
+                        (dict(extra_argv=("--acpi-pr3",)), "single --bdf"),
+                        (dict(extra_argv=("--cmd", " \n\t")), "blank --cmd"),
+                        (dict(extra_argv=("--cmd", "# nothing\n  # still nothing")), "comment-only --cmd")):
             rc, report, drivers, qemu_ran, steps = self._run(**kw)
             self.assertNotEqual(rc, 0, why)
             self.assertIsNone(report, why)  # refused before even the run directory is created
             self.assertEqual((qemu_ran, steps), (False, []), why)
             self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS}, why)
+
+    def test_an_oops_taint_or_an_unreadable_taint_is_an_argument_error(self) -> None:
+        # as every other refusal before the run directory: stderr, exit status 2, nothing created, locked or switched
+        for taint, named in (("128", "host kernel has oops taint bit set (128) before the run directory is created"),
+                             ("4224", "oops taint bit set (4224)"),  # bit 128 among others
+                             ("not a number", "cannot read the host taint before the run directory is created"),
+                             ("", "cannot read the host taint"),
+                             (None, "cannot read the host taint before the run directory is created: [Errno 5]")):
+            real_read, err = Path.read_text, io.StringIO()
+
+            def read_text(path: Path, *a, **kw):  # taint None: the file itself cannot be read
+                if taint is None and path.name == "taint":
+                    raise OSError(errno.EIO, "Input/output error")
+                return real_read(path, *a, **kw)
+            with contextlib.redirect_stderr(err), mock.patch.object(vfio, "lock_all", wraps=vfio.lock_all) as lock, \
+                    mock.patch.object(Path, "read_text", read_text):
+                rc, report, drivers, qemu_ran, steps = self._run(taint="0" if taint is None else taint)
+            self.assertEqual(rc, 2, taint)
+            self.assertIn(named, err.getvalue(), taint)
+            self.assertEqual(self.calls["stdout"], "", taint)  # _run captures stdout itself: nothing at all goes there
+            self.assertEqual((report, qemu_ran, steps), (None, False, []), taint)
+            self.assertFalse((self.calls["td"] / "run").exists(), taint)
+            self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS}, taint)
+            lock.assert_not_called()
+        rc, report, *_ = self._run(taint="64")  # a taint without the oops bit does not stop a run
+        self.assertEqual((rc, report["passed"]), (0, True))
+
+    def test_a_guest_mount_at_above_or_below_the_staged_drivers_hides_them(self) -> None:
+        # the guest's init runs in "/", so a relative mountpoint is below it; "//kmods" is "/kmods" on Linux
+        for dest in ("/kmods", "/kmods/", "/kmods/stock", "/kmods/new", "/", "//", "kmods", "./kmods/stock", ".", "",
+                     "//kmods", "/mnt/../kmods", "/kmods/..", "/lib/../kmods"):
+            self.assertTrue(vfio.guest_mount_hides_kmods(dest), repr(dest))
+        for dest in ("/mnt/extra0", "/mnt/kmods", "/kmods2", "/kmodsx/stock", "/home/u/kmods", "mnt", "/kmods/../mnt",
+                     "/repo/kmods"):
+            self.assertFalse(vfio.guest_mount_hides_kmods(dest), repr(dest))
+
+    def test_a_guest_mount_over_the_staged_drivers_is_refused_before_anything_is_touched(self) -> None:
+        disk = Path(tempfile.mkdtemp()) / "disk.img"
+        self.addCleanup(shutil.rmtree, disk.parent, True)
+        disk.write_bytes(b"")
+        # the same disk at a harmless mountpoint is accepted, so the refusals below are about the mountpoint alone
+        other = disk.with_name("other.img")
+        other.write_bytes(b"")
+        rc, report, *_ = self._run(extra_argv=("--extra-blk", f"{disk}:/mnt/a", "--extra-blk", str(other)))
+        self.assertEqual((rc, report["passed"]), (0, True))
+        # each disk at its own mountpoint, in attach order: whole lines, and each source on its own drive
+        load = "insmod /kmods/virtio_blk.ko 2>/dev/null || true"
+        self.assertEqual(self.calls["initramfs"]["args"][3].split("\n"),
+                         [load, "mkdir -p /mnt/a", "mount -t ext4 -o ro,noload /dev/vda /mnt/a",
+                          load, "mkdir -p /mnt/extra1", "mount -t ext4 -o ro,noload /dev/vdb /mnt/extra1"])
+        self.assertEqual(self.calls["qemu_build"][1]["extra_args"],
+                         ["-drive", f"file={disk},format=raw,if=virtio,readonly=on,cache=writeback",
+                          "-drive", f"file={other},format=raw,if=virtio,readonly=on,cache=writeback"])
+        for argv, named in ((("--extra-blk", f"{disk}:/kmods"), "--extra-blk would be mounted at '/kmods'"),
+                            (("--extra-blk", f"{disk}:/mnt/a", "--extra-blk", f"{disk}:kmods/stock"),
+                             "--extra-blk would be mounted at 'kmods/stock'"),  # every disk is checked, not the first
+                            (("--home-mount", "/"), "--home-mount would be mounted at '/'")):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err), mock.patch.object(vfio, "lock_all", wraps=vfio.lock_all) as lock:
+                rc, report, drivers, qemu_ran, steps = self._run(extra_argv=argv)
+            self.assertEqual(rc, 2, argv)  # an argument error
+            self.assertIn(named, err.getvalue(), argv)
+            self.assertIn("hides the staged drivers in /kmods", err.getvalue(), argv)
+            self.assertEqual((report, qemu_ran, steps), (None, False, []), argv)
+            self.assertFalse((self.calls["td"] / "run").exists(), argv)  # not even an empty run directory
+            lock.assert_not_called()
+            self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS}, argv)
+
+    def test_extra_disks_get_distinct_default_mountpoints_in_attach_order(self) -> None:
+        self.assertEqual(vfio.extra_blk_mounts(["/dev/a", "/dev/b:/data", "/dev/c:", "/dev/d:/x:y"]),
+                         [("/dev/a", "/mnt/extra0"), ("/dev/b", "/data"), ("/dev/c", "/mnt/extra2"), ("/dev/d", "/x:y")])
+        self.assertEqual(vfio.extra_blk_mounts([]), [])
+        for _, mp in vfio.extra_blk_mounts(["/dev/a", "/dev/b"]):  # the defaults themselves are never refused
+            self.assertFalse(vfio.guest_mount_hides_kmods(mp), mp)
+
+    def test_a_guest_command_of_blank_lines_and_comments_runs_nothing(self) -> None:
+        # "\r", "\v" and "\f" do not end a shell line, so a command after one of them is still inside the comment
+        for cmd in ("", " ", "\n\n", "# note", "  # note\n\n\t# more", "# note\rprintf EXEC", "# a\vtrue\n# b\ftrue",
+                    "\\\n# note", " \\\n \\\n", "# note \\\n# more", "\\", "# note\n \\"):  # a continuation joins lines, it is no command
+            self.assertTrue(vfio.guest_cmd_runs_nothing(cmd), repr(cmd))
+        # a backslash at the end of a comment does not continue it: the next line runs
+        for cmd in ("true", ":", "# note\nnvidia-smi", "nvidia-smi # note", vfio.DEFAULT_GUEST_CMD,
+                    "# note \\\ntrue", "\\\ntrue", "\r"):
+            self.assertFalse(vfio.guest_cmd_runs_nothing(cmd), repr(cmd))
+
+    def test_a_command_ending_in_a_backslash_cannot_swallow_the_line_that_reads_its_status(self) -> None:
+        for cmd, rc in (("false\\", 1), ("true\\", 0), ("sh -c 'exit 7' \\", 7), ("# note \\", 0)):
+            init = render_init(self, "rust", cmd)
+            body = init[init.index('mark "NV_RS_VFIO_RUN_START"'):init.index('mark "NV_RS_VFIO_RUN_END')]
+            script = 'mark() { :; }\n' + body + 'mark "NV_RS_VFIO_RUN_END rc=$RC"\necho "rc=$RC"\n'
+            out = subprocess.run(["sh"], input=script, capture_output=True, text=True, timeout=30)
+            self.assertEqual(out.stdout.strip(), f"rc={rc}", (cmd, out.stderr))
 
     def test_home_mount_covering_the_run_directory_is_refused_in_main(self) -> None:
         # _run puts the run directory under mkdtemp(), i.e. under tempfile.gettempdir(), whatever TMPDIR says

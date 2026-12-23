@@ -5250,8 +5250,10 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 		if (ret)
 			goto err_drm_put;
 		/* Hand off simpledrm/efifb/vesafb only after KMS setup succeeds and before
-		 * drm_dev_register so failed KMS init leaves the firmware framebuffer intact. */
-		if (nv_dev->pdev && nv_dev->caps.display_present)
+		 * drm_dev_register so failed KMS init leaves the firmware framebuffer intact.
+		 * Without a connector there is nothing to show the console on instead
+		 * (stock divergence SD-62). */
+		if (nv_dev->pdev && nv_dev->caps.display_present && nv_dev->num_connectors)
 			nv_rs_drm_remove_conflicting_fb(nv_dev->pdev);
 	}
 

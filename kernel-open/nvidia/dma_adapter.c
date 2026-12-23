@@ -329,6 +329,53 @@ static bool mapping_matches(const struct nv_rs_dma_slot *s,
     return mapping && mapping->token == s->token && mapping->address == s->dma &&
            mapping->bytes == s->bytes;
 }
+/*
+ * A failed register read returns 0xbadXXXXX (flcnretval.h: FLCN_BAR0_PRIV_PRI_ERROR_CODE 0xbad00000 with mask
+ * 0xfff00000, which includes FLCN_CSB_PRIV_PRI_ERROR_CODE 0xbadf0000 with mask 0xffff0000). GPU firmware that reads
+ * a buffer address from a register, such as the LibOS arguments in the GSP falcon's MAILBOX0, can take such an
+ * address for that error. Only the low 32 bits are compared: the 32-bit DMA lease that a PCI GPU's probe takes and
+ * keeps (kernel/gpu.rs, acquire) refuses wider coherent masks, so the high half is 0 and an address shifted right by 8 stays below
+ * the pattern.
+ */
+#define NV_RS_PRI_ERROR_MASK 0xfff00000U
+#define NV_RS_PRI_ERROR_CODE 0xbad00000U
+/* A buffer kept aside; stored in its own first bytes. */
+struct nv_rs_dma_held {
+    struct nv_rs_dma_held *next;
+    dma_addr_t dma;
+};
+/*
+ * dma_alloc_coherent() without such an address (stock divergence SD-55). A refused buffer is held while the next one
+ * is allocated, because the allocator would hand out the same address again, and freed before this returns. The
+ * window holds at most `left` buffers of this size, so with a 32-bit mask only a lack of memory ends in NULL.
+ */
+static void *dma_alloc_outside_pri_error(struct device *dev, size_t bytes, dma_addr_t *dma)
+{
+    unsigned int left = (~NV_RS_PRI_ERROR_MASK + (unsigned long)bytes) / bytes, refused = 0;
+    struct nv_rs_dma_held *held = NULL, *next;
+    void *cpu;
+    while ((cpu = dma_alloc_coherent(dev, bytes, dma, GFP_KERNEL)) != NULL &&
+           ((u32)*dma & NV_RS_PRI_ERROR_MASK) == NV_RS_PRI_ERROR_CODE) {
+        next = held;
+        held = cpu;
+        held->next = next;
+        held->dma = *dma;
+        if (refused++ == left) {
+            dev_err(dev, "nvidia_rs: no DMA buffer of %zu bytes outside 0xbadXXXXX after %u tries (looks like a failed register read to GPU firmware)\n",
+                    bytes, refused);
+            cpu = NULL;
+            break;
+        }
+    }
+    if (refused && cpu)
+        dev_info_ratelimited(dev, "nvidia_rs: %u DMA buffers at 0xbadXXXXX skipped (looks like a failed register read to GPU firmware)\n",
+                 refused);
+    for (; held; held = next) {
+        next = held->next;
+        dma_free_coherent(dev, bytes, held, held->dma);
+    }
+    return cpu;
+}
 int nv_rs_dma_allocate(struct nv_rs_dma_context *ctx, u64 bytes, u64 alignment,
                        struct nv_rs_dma_backing *result)
 {
@@ -347,7 +394,7 @@ int nv_rs_dma_allocate(struct nv_rs_dma_context *ctx, u64 bytes, u64 alignment,
     for (i = 0; i < NV_RS_DMA_SLOTS && ctx->slots[i].cpu; ++i) {}
     if (i == NV_RS_DMA_SLOTS) { mutex_unlock(&ctx->lock); return -ENOSPC; }
     s = &ctx->slots[i];
-    s->cpu = dma_alloc_coherent(ctx->device, allocated, &s->dma, GFP_KERNEL);
+    s->cpu = dma_alloc_outside_pri_error(ctx->device, allocated, &s->dma);
     if (!s->cpu) { mutex_unlock(&ctx->lock); return -ENOMEM; }
     if (context_removed(ctx)) {
         dma_free_coherent(ctx->device, allocated, s->cpu, s->dma);

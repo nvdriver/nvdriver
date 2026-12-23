@@ -89,6 +89,10 @@ struct Mock {
     /// The live references `pin_external` gave (not logged).
     pins: Vec<u32>,
     next_pin: u32,
+    /// `VaSpace` tables allocated and not yet freed (not logged).
+    tables: usize,
+    /// When true, `table` has no memory.
+    no_table_memory: bool,
     /// The `(GPU VA space, channel)` registrations `add_user_channel` entered in the fault
     /// handler's instance table (not logged), as the kernel's table keeps them: one entry per
     /// channel token, a second insert replacing the first, and a removal taking only the entry
@@ -156,6 +160,17 @@ impl Mock {
 }
 
 impl Backend for Mock {
+    fn table<T: 'static>(&mut self, len: usize, fill: impl Fn() -> T) -> Option<&'static mut [T]> {
+        if self.no_table_memory {
+            return None;
+        }
+        self.tables += 1;
+        Some((0..len).map(|_| fill()).collect::<Vec<_>>().leak())
+    }
+    // This crate forbids unsafe code, so a test table stays leaked.
+    fn free_table<T: 'static>(&mut self, _table: &'static mut [T]) {
+        self.tables -= 1;
+    }
     fn retain_gpu(
         &mut self,
         uuid: &[u8; 16],
@@ -5364,15 +5379,28 @@ fn uvm_open_charges_the_file_state_to_the_openers_memcg() {
     let adapter = include_str!("../../../../kernel-open/nvidia/uvm_node.c");
     assert!(adapter.contains("handle = kzalloc(sizeof(*handle), GFP_KERNEL_ACCOUNT);"));
     assert!(
-        adapter.contains("handle->state = kvzalloc(nv_rs_uvm_file_size(), GFP_KERNEL_ACCOUNT);")
+        adapter.contains("handle->state = kvmalloc(nv_rs_uvm_file_size(), GFP_KERNEL_ACCOUNT);")
     );
 }
 
+/// The file state is large: `nv_rs_uvm_open` fills all of it, and does so before it takes the RM node
+/// lock, which every other RM call waits for.
+#[test]
+fn uvm_open_fills_the_file_state_before_it_takes_the_node_lock() {
+    let adapter = include_str!("../../../../kernel-open/nvidia/uvm_node.c");
+    let open = adapter.split("static int nv_rs_uvm_open(").nth(1).unwrap();
+    let copy = open
+        .find("memcpy(handle->state, nv_rs_uvm_file_template(), nv_rs_uvm_file_size());")
+        .unwrap();
+    assert!(copy < open.find("nv_rs_rmapi_node_lock();").unwrap());
+}
+
 /// Issue #412: the kernel file holds more than 4,096 external mappings, and still fits the
-/// adapter's 4 MiB `kvzalloc` cap (`uvm_node.c` `nv_rs_uvm_open`).
+/// adapter's 4 MiB `kvmalloc` cap (`uvm_node.c` `nv_rs_uvm_open`).
 #[test]
 fn the_kernel_file_holds_more_than_4096_external_mappings() {
-    assert!(core::mem::size_of::<KernelFile<FILE_RANGES, FILE_CHANNELS>>() <= 4 << 20);
+    // The tables are not part of the file, which every open copies.
+    assert!(core::mem::size_of::<KernelFile<FILE_RANGES, FILE_CHANNELS>>() <= 4096);
     // A file at the kernel capacity is too large for the default test stack.
     std::thread::Builder::new()
         .stack_size(64 << 20)
@@ -6341,6 +6369,38 @@ fn kernel_initialize<const R: usize, const C: usize>(
     ioctl::get32(&block, 8)
 }
 
+/// A dying process keeps its managed ranges until the file is released; `munmap` drops them at once.
+#[test]
+fn managed_range_outlives_the_vma_of_a_dying_process() {
+    const BASE: u64 = 0x7f00_0000_0000;
+    fn validate(file: &mut KernelFile<16, 4>, mock: &mut Mock) -> u32 {
+        let mut block = [0u8; 0x18];
+        put64(&mut block, 0, BASE);
+        put64(&mut block, 8, 0x20_0000);
+        let command = ioctl::UVM_VALIDATE_VA_RANGE;
+        assert_eq!(
+            file.ioctl(&ENV, mock, command, &mut block, false, None),
+            Ok(0)
+        );
+        ioctl::get32(&block, 16)
+    }
+    let mut mock = Mock::default();
+    let mut file = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut file, &mut mock, 0), 0);
+    let vma = Vma {
+        start: BASE,
+        end: BASE + 0x20_0000,
+        offset: BASE,
+        shared_rw: true,
+        same_mm: true,
+    };
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma), Ok(0));
+    file.vma_closed(&mut mock, BASE, true);
+    assert_eq!(validate(&mut file, &mut mock), 0);
+    file.vma_closed(&mut mock, BASE, false);
+    assert_eq!(validate(&mut file, &mut mock), ADDRESS);
+}
+
 /// `UVM_INITIALIZE` on the host model's file type; returns rmStatus.
 fn initialize(file: &mut TestFile, mock: &mut Mock, flags: u64) -> u32 {
     call(
@@ -6860,6 +6920,14 @@ mod policy_tests {
     }
 
     impl Backend for PolicySpy {
+        fn table<T: 'static>(
+            &mut self,
+            len: usize,
+            fill: impl Fn() -> T,
+        ) -> Option<&'static mut [T]> {
+            Some((0..len).map(|_| fill()).collect::<Vec<_>>().leak())
+        }
+        fn free_table<T: 'static>(&mut self, _table: &'static mut [T]) {}
         fn retain_gpu(
             &mut self,
             _uuid: &[u8; 16],
@@ -8816,4 +8884,106 @@ fn register_channel_batches_channel_resource_tlb_flush_before_bind() {
             "release_channel 9070",
         ]
     );
+}
+
+fn vma_at(start: u64) -> Vma {
+    Vma {
+        start,
+        end: start + 0x20_0000,
+        offset: start,
+        shared_rw: true,
+        same_mm: true,
+    }
+}
+
+#[test]
+fn a_table_is_allocated_on_its_first_entry_and_freed_at_release() {
+    let (mut file, mut mock) = ready();
+    assert_eq!(mock.tables, 0);
+    // Requests that find nothing need no table.
+    let base = 0x2_0000_0000u64;
+    let destroy = call(
+        &mut file,
+        &mut mock,
+        ioctl::UVM_DESTROY_RANGE_GROUP,
+        &[(0, &1u64.to_le_bytes())],
+    );
+    assert_eq!(destroy.0, status::OBJECT_NOT_FOUND.0);
+    assert_eq!(
+        unregister_channel(&mut file, &mut mock, 0x84),
+        status::INVALID_CHANNEL.0
+    );
+    assert_eq!(mock.tables, 0);
+    let create = ioctl::UVM_CREATE_EXTERNAL_RANGE;
+    assert_eq!(range(&mut file, &mut mock, create, base, 0x20_0000), 0);
+    assert_eq!(mock.tables, 1);
+    assert_eq!(
+        range(&mut file, &mut mock, create, base + 0x20_0000, 0x20_0000),
+        0
+    );
+    assert_eq!(mock.tables, 1);
+    let attrs = [attributes(&UUID_A, [0; 5])];
+    assert_eq!(map(&mut file, &mut mock, base, 0x20_0000, &attrs, 1), 0);
+    assert_eq!(mock.tables, 2);
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x84, 0, 0),
+        0
+    );
+    assert_eq!(mock.tables, 3);
+    let group = call(&mut file, &mut mock, ioctl::UVM_CREATE_RANGE_GROUP, &[]);
+    assert_eq!(group.0, 0);
+    assert_eq!(mock.tables, 5);
+    file.release(&mut mock).unwrap();
+    assert_eq!(mock.tables, 0);
+}
+
+#[test]
+fn a_table_without_memory_answers_no_memory_and_a_later_request_succeeds() {
+    let (mut file, mut mock) = ready();
+    let base = 0x2_0000_0000u64;
+    let no_memory = status::NO_MEMORY.0;
+    let create = ioctl::UVM_CREATE_EXTERNAL_RANGE;
+    let attrs = [attributes(&UUID_A, [0; 5])];
+
+    mock.no_table_memory = true;
+    assert_eq!(
+        range(&mut file, &mut mock, create, base, 0x20_0000),
+        no_memory
+    );
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x84, 0, 0),
+        no_memory
+    );
+    let group = call(&mut file, &mut mock, ioctl::UVM_CREATE_RANGE_GROUP, &[]);
+    assert_eq!(group.0, no_memory);
+    assert_eq!(
+        file.mmap(&ENV, &mut mock, &vma_at(0x7f00_0000_0000)),
+        Ok(-12)
+    );
+    assert_eq!(mock.tables, 0);
+
+    mock.no_table_memory = false;
+    assert_eq!(range(&mut file, &mut mock, create, base, 0x20_0000), 0);
+    // The range table is there; the mapping table is not.
+    mock.no_table_memory = true;
+    mock.taken();
+    assert_eq!(
+        map(&mut file, &mut mock, base, 0x20_0000, &attrs, 1),
+        no_memory
+    );
+    assert!(mock.pins.is_empty());
+    assert!(!mock.taken().iter().any(|op| op.starts_with("map_external")));
+    assert!(file.va_space().unwrap().external_maps().is_empty());
+
+    mock.no_table_memory = false;
+    assert_eq!(map(&mut file, &mut mock, base, 0x20_0000, &attrs, 1), 0);
+    assert_eq!(
+        register_channel(&mut file, &mut mock, &UUID_A, 0x84, 0, 0),
+        0
+    );
+    let group = call(&mut file, &mut mock, ioctl::UVM_CREATE_RANGE_GROUP, &[]);
+    assert_eq!(group.0, 0);
+    assert_eq!(file.mmap(&ENV, &mut mock, &vma_at(0x7f00_0000_0000)), Ok(0));
+    file.release(&mut mock).unwrap();
+    assert_eq!(mock.tables, 0);
 }

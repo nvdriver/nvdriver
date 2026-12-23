@@ -4168,6 +4168,24 @@ fn nvml_complete_parity_controls() {
     );
     assert_eq!(u32::from_le_bytes(acc[8..12].try_into().unwrap()), 1);
 
+    // Process accounting (0x00000b03): no process has an entry, and nothing is written.
+    let mut proc_info = [0xa5u8; 48];
+    proc_info[0..4].copy_from_slice(&0x0000_0100u32.to_le_bytes());
+    let request = proc_info;
+    assert_eq!(
+        super::client::get_proc_accounting_info(&OneGpu, &proc_info),
+        status::OBJECT_NOT_FOUND
+    );
+    proc_info[0..4].copy_from_slice(&0x0000_0200u32.to_le_bytes());
+    assert_eq!(
+        super::client::get_proc_accounting_info(&OneGpu, &proc_info),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        super::client::get_proc_accounting_info(&OneGpu, &request[..47]),
+        status::INVALID_ARGUMENT
+    );
+
     // 10. Accounting PIDs (0x00000b04): exact 16012-byte buffer, count at +16008.
     let mut pids = [0xa5u8; 16012];
     pids[0..4].copy_from_slice(&0x0000_0100u32.to_le_bytes());
@@ -4281,27 +4299,38 @@ fn perf_get_info_a034_keeps_the_padding_bytes() {
 }
 
 /// `0x20802605` (`_nv058697rm`): `NOT_SUPPORTED`, with the parameters untouched, once stock built
-/// its VOLT 3.x groups (OBJVOLT `+0x152`); otherwise the 20-byte legacy block, still zero here.
+/// its VOLT 3.x groups (OBJVOLT `+0x152`); otherwise the 20-byte legacy block, zero when unread.
 #[test]
 fn volt_get_rail_info_2605_follows_the_volt3x_groups() {
     use super::ctrl_ext::volt_get_rail_info_2605;
 
+    let block: [u8; 20] = core::array::from_fn(|i| i as u8 + 1);
     let mut params = [0xaau8; 20];
     assert_eq!(
-        volt_get_rail_info_2605(&mut params, Some(true)),
+        volt_get_rail_info_2605(&mut params, Some(false), Some(&block)),
+        status::OK
+    );
+    assert_eq!(params, block);
+
+    let mut params = [0xaau8; 20];
+    assert_eq!(
+        volt_get_rail_info_2605(&mut params, Some(true), Some(&block)),
         status::NOT_SUPPORTED
     );
     assert_eq!(params, [0xaau8; 20]);
     for built in [Some(false), None] {
         let mut params = [0xaau8; 20];
-        assert_eq!(volt_get_rail_info_2605(&mut params, built), status::OK);
+        assert_eq!(
+            volt_get_rail_info_2605(&mut params, built, None),
+            status::OK
+        );
         assert_eq!(params, [0u8; 20]);
     }
     // The size check comes first, whatever the VOLT 3.x state.
     for built in [Some(true), Some(false), None] {
         let mut short = [0xaau8; 19];
         assert_eq!(
-            volt_get_rail_info_2605(&mut short, built),
+            volt_get_rail_info_2605(&mut short, built, Some(&block)),
             status::INVALID_PARAM_STRUCT
         );
         assert_eq!(short, [0xaau8; 19]);
@@ -5255,6 +5284,57 @@ fn ctrl_ext5_and_ext6_rea_verified_handlers() {
 }
 
 #[test]
+fn bus_1830_get_pcie_cpl_atomics_caps_replies_ok_with_zero_mask() {
+    use super::ctrl_ext6;
+    // `_nv057437rm` -> `_nv057438rm`: the PF monolithic handler returns the BIF's cached
+    // completer-atomics mask (`OBJBIF+0xc64`). The `KernelBif+0x308` probe that would fill it
+    // is a no-op on every non-Blackwell chip, so the word is 0; the VF handler
+    // `_nv057439rm` also writes 0. Stock answers OK/0 on GM107 and GV100 [E] and on a P40 [O].
+    let mut caps = [0xAAu8; 4];
+    assert_eq!(
+        ctrl_ext6::dispatch(ctrl_ext6::CMD_BUS_1830, &mut caps),
+        Some(status::OK)
+    );
+    assert_eq!(caps, [0u8; 4]);
+
+    // Exactly the 4 parameter bytes are written.
+    let mut wide = [0xAAu8; 8];
+    assert_eq!(
+        ctrl_ext6::dispatch(ctrl_ext6::CMD_BUS_1830, &mut wide),
+        Some(status::OK)
+    );
+    assert_eq!(&wide[..4], &[0u8; 4]);
+    assert_eq!(&wide[4..], &[0xAAu8; 4][..]);
+
+    // Through the RM API node, on GM107, GP102 and GV100.
+    for (boot0, device_id) in [
+        (0x1170_00a2, 0x1380),
+        (0x1320_00a1, 0x1b38),
+        (0x1400_00a1, 0x1db5),
+    ] {
+        let reply = subdevice_control_on(
+            boot0,
+            device_id,
+            ctrl_ext6::CMD_BUS_1830,
+            std::vec![0xAA; 4],
+        );
+        assert_eq!(reply, (0, std::vec![0; 4]), "boot0 {boot0:#x}");
+    }
+
+    // The neighbouring BUS controls of the same batch keep their replies.
+    let mut b182e = [0u8; 32];
+    assert_eq!(
+        ctrl_ext6::dispatch(ctrl_ext6::CMD_BUS_182E, &mut b182e),
+        Some(status::NOT_SUPPORTED)
+    );
+    let mut b1831 = [0u8; 80];
+    assert_eq!(
+        ctrl_ext6::dispatch(ctrl_ext6::CMD_BUS_1831, &mut b1831),
+        Some(status::INVALID_STATE)
+    );
+}
+
+#[test]
 fn ctrl_ext7_and_ext8_rea_verified_handlers() {
     use super::{ctrl_ext7, ctrl_ext8};
 
@@ -5416,7 +5496,7 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
     use std::collections::BTreeSet;
 
     // 1. Verify 100.0% coverage of all 2,096 unique control IDs in 580.178.04 control_table::METHODS
-    //    across gpu::IMPLEMENTED (2,076) + client::IMPLEMENTED (20 in table) with 0 duplicates.
+    //    across gpu::IMPLEMENTED (2,075) + client::IMPLEMENTED (21 in table) with 0 duplicates.
     let table_ids: BTreeSet<u32> = control_table::METHODS.iter().map(|m| m.id).collect();
     assert_eq!(table_ids.len(), 2096);
 
@@ -5438,8 +5518,8 @@ fn ctrl_ext9_and_ext10_complete_100pct_580_table() {
             client_in_table += 1;
         }
     }
-    assert_eq!(gpu::IMPLEMENTED.len(), 2076);
-    assert_eq!(client_in_table, 20);
+    assert_eq!(gpu::IMPLEMENTED.len(), 2075);
+    assert_eq!(client_in_table, 21);
     assert_eq!(seen.len(), 2096);
     assert_eq!(seen, table_ids);
 
@@ -8147,6 +8227,78 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     crate::rmapi::abi::set_thread_override(None);
     assert_eq!(st_gmc, 0);
     assert!(p_01a3_gmc.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, true, 1);
+    let client = root(&mut node, &who);
+    let block = device_block(client);
+    let (st, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &block);
+    assert_eq!(st, 0);
+    let (st, subdev) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(st, 0);
+
+    let run_ctrl = |node: &mut Node, obj: u32, cmd: u32, params: &mut Vec<u8>| -> u32 {
+        let mut req = [0u8; 32];
+        req[0..4].copy_from_slice(&client.to_le_bytes());
+        req[4..8].copy_from_slice(&obj.to_le_bytes());
+        req[8..12].copy_from_slice(&cmd.to_le_bytes());
+        req[16..24].copy_from_slice(&0x2000u64.to_le_bytes());
+        req[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = escape_call(node, &call, &req, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+
+    // Every R610-only size stays admitted by the plan (so the GSP route can translate it),
+    // but a native 580 body must not answer it with the 580 layout.
+    for (cmd, size) in [
+        (0x2080_0102u32, 580usize),
+        (0x2080_9019, 12_336),
+        (0x2080_a0a7, 17_676),
+        (0x2080_a0a8, 32_908),
+        (0x2080_a06e, 12),
+        (0x2080_a613, 79_936),
+        (0x2080_a618, 20_000),
+        (0x2080_a61a, 13_840),
+        (0x2080_8536, 25_552),
+        (0x2080_853a, 15_352),
+    ] {
+        assert!(crate::rmapi::server::resized_control_matches(
+            cmd,
+            size as u32
+        ));
+        let mut params = std::vec![0xffu8; size];
+        assert_eq!(
+            run_ctrl(&mut node, subdev, cmd, &mut params),
+            status::NOT_SUPPORTED.0,
+            "R610 size {size} of {cmd:#x} must be refused on the native path"
+        );
+    }
+
+    // The 580 table sizes still reach their native bodies and succeed (not refused as
+    // R610-only, not rejected by the plan).
+    let mut info580 = std::vec![0u8; 564];
+    info580[0..4].copy_from_slice(&1u32.to_le_bytes());
+    info580[4..8].copy_from_slice(&0x11u32.to_le_bytes());
+    assert_eq!(
+        run_ctrl(&mut node, subdev, 0x2080_0102, &mut info580),
+        status::OK.0
+    );
+    let mut a06e580 = std::vec![0u8; 1];
+    assert_eq!(
+        run_ctrl(&mut node, subdev, 0x2080_a06e, &mut a06e580),
+        status::OK.0
+    );
 }
 
 #[test]
@@ -13107,6 +13259,72 @@ fn nvlink_caps_and_status_without_kernel_nvlink_on_pre_gsp_chips() {
     assert_eq!(word(&status, 0x00), 0x3f);
 }
 
+/// Per-link and bandwidth-mode NVLink queries on pre-GSP chips without NVLink. The 580.178.04
+/// handlers (`_nv058284rm`, `_nv058266rm`, `_nv058265rm`, `_nv058281rm`, `_nv058338rm`,
+/// `_nv058275rm`, `_nv058283rm`, `_nv058273rm`, `_nv058277rm`, `_nv058279rm`, `_nv057757rm`,
+/// `_nv058626rm`, `_nv058341rm`) return NV_ERR_NOT_SUPPORTED when the Nvlink (GPU+0x2328) or KernelNvlink
+/// (GPU+0x2320) child is NULL [D]; executed offline on GM107 and GP102 worlds they all do [E].
+#[test]
+fn nvlink_queries_without_nvlink_are_not_supported_on_pre_gsp_chips() {
+    let queries: [(u32, usize); 12] = [
+        (0x2080_300e, 8),
+        (0x2080_3010, 84),
+        (0x2080_3011, 16),
+        (0x2080_3014, 3608),
+        (0x2080_3015, 2080),
+        (0x2080_303f, 8),
+        (0x2080_3044, 1560),
+        (0x2080_3087, 1),
+        (0x2080_3088, 56),
+        (0x2080_308b, 1),
+        (0x2080_c601, 792),
+        (0x2080_c701, 792),
+    ];
+    let absent: [(u32, u16); 10] = [
+        (0x1170_00a2, 0x1380),
+        (0x1180_00a2, 0x1340),
+        (0x1200_00a1, 0x17c8),
+        (0x1240_00a1, 0x13c2),
+        (0x1260_00a1, 0x1401),
+        (0x1320_00a1, 0x1b06),
+        (0x1340_00a1, 0x1b80),
+        (0x1360_00a1, 0x1c03),
+        (0x1370_00a1, 0x1c82),
+        (0x1380_00a1, 0x1d01),
+    ];
+    for (cmd, size) in queries {
+        for (boot0, device_id) in absent {
+            let (st, _) = subdevice_control_on(boot0, device_id, cmd, std::vec![0; size]);
+            assert_eq!(st, status::NOT_SUPPORTED.0, "{cmd:#x}, boot0 {boot0:#x}");
+        }
+        // Chips with NVLink, and a virtual GPU, keep their replies.
+        for (boot0, device_id, is_virtual) in [
+            (0x1400_00a1, 0x1db5, false),
+            (0x1300_00a1, 0x15f9, false),
+            (0x1320_00a1, 0x1b06, true),
+        ] {
+            let (st, _) =
+                subdevice_control_on_gpu(boot0, device_id, is_virtual, cmd, std::vec![0; size]);
+            // `nvlink_3011_ms` answers 2 for a valid link on GV100.
+            let want = if cmd == 0x2080_3011 { 2 } else { 0 };
+            assert_eq!(st, want, "{cmd:#x}, boot0 {boot0:#x}");
+        }
+    }
+    // 0x2080303e checks its parameters only after the Nvlink child.
+    for (value, link, with_nvlink) in [
+        (0u32, u32::MAX, status::OK),
+        (0x2000, 0, status::INVALID_ARGUMENT),
+    ] {
+        let params = [value.to_le_bytes(), link.to_le_bytes()].concat();
+        for (boot0, device_id) in absent {
+            let (st, _) = subdevice_control_on(boot0, device_id, 0x2080_303e, params.clone());
+            assert_eq!(st, status::NOT_SUPPORTED.0, "0x2080303e, boot0 {boot0:#x}");
+        }
+        let (st, _) = subdevice_control_on(0x1400_00a1, 0x1db5, 0x2080_303e, params);
+        assert_eq!(st, with_nvlink.0, "0x2080303e on GV100");
+    }
+}
+
 /// The no-KernelNvlink replies are derived only for a physical GPU (GPU+0xe00 clear; a VF
 /// installs `_nv057430rm` for caps and `_nv057433rm` takes its virtual branch) and only for the
 /// 580 status layout (13,344 B). A virtual GPU and an R620-sized (27,704 B) status request keep
@@ -13160,6 +13378,135 @@ fn nvlink_no_kernel_nvlink_reply_is_limited_to_physical_gpu_and_580_layout() {
             "R595 link 1 phyType at +248+4"
         );
     }
+}
+
+/// `0x208001ab` `_nv057840rm` -> GPU+0x1b0 `_nv030900rm` -> GPU+0x188: `_nv030689rm`
+/// (returns 0x56) on GM107..GM206, `_nv030690rm` (OK, status from GPU+0x170[0x1e]) on GP100
+/// and later. A virtual GPU keeps the OK reply.
+#[test]
+fn reset_status_refused_by_stock_hal_on_maxwell() {
+    const SENTINEL: u8 = 0xa5;
+    // GM107, GM108, GM200, GM204, GM206.
+    for (boot0, device_id) in [
+        (0x1170_00a2u32, 0x1380u16),
+        (0x1180_00a2, 0x1340),
+        (0x1200_00a1, 0x17c8),
+        (0x1240_00a1, 0x13c2),
+        (0x1260_00a1, 0x1401),
+    ] {
+        let (st, params) = subdevice_control_on(
+            boot0,
+            device_id,
+            super::ctrl_ext2::CMD_GPU_01AB,
+            std::vec![SENTINEL; 1],
+        );
+        assert_eq!(st, status::NOT_SUPPORTED.0, "boot0 {boot0:#x}");
+        assert_eq!(params, [SENTINEL], "params, boot0 {boot0:#x}");
+    }
+    // GP100, GP102, GP104, GP106, GP107, GP108, GV100: `_nv030690rm` answers OK. The
+    // status byte is nvdriver's existing reply (0); stock gives 0 on GP102 and GV100, offline [E].
+    for (boot0, device_id) in [
+        (0x1300_00a1u32, 0x15f0u16),
+        (0x1320_00a1, 0x1b06),
+        (0x1340_00a1, 0x1b80),
+        (0x1360_00a1, 0x1c03),
+        (0x1370_00a1, 0x1c82),
+        (0x1380_00a1, 0x1d01),
+        (0x1400_00a1, 0x1db5),
+    ] {
+        let (st, params) = subdevice_control_on(
+            boot0,
+            device_id,
+            super::ctrl_ext2::CMD_GPU_01AB,
+            std::vec![SENTINEL; 1],
+        );
+        assert_eq!(st, status::OK.0, "boot0 {boot0:#x}");
+        assert_eq!(params, [0], "boot0 {boot0:#x}");
+    }
+    // A virtual GPU takes stock's VF path, not this HAL, and keeps the reply.
+    let (st, params) = subdevice_control_on_gpu(
+        0x1170_00a2,
+        0x1380,
+        true,
+        super::ctrl_ext2::CMD_GPU_01AB,
+        std::vec![SENTINEL; 1],
+    );
+    assert_eq!(st, status::OK.0);
+    assert_eq!(params, [0]);
+}
+
+/// `0x20800160` `_nv057849rm` and `0x2080016b` `_nv057850rm` -> MemorySystem+0xc90/+0xca0:
+/// `_nv045153rm`/`_nv044832rm` (both return 0x56) on GM107..GM204; GM206 and later bind
+/// `_nv045155rm` (cached VPR base/limit) and `_nv044833rm` (live VPR registers). A virtual
+/// GPU keeps the OK reply.
+#[test]
+fn vpr_queries_refused_by_stock_hal_on_gm107_to_gm204() {
+    const SENTINEL: u8 = 0xa5;
+    // GM107, GM108, GM200, GM204.
+    for (boot0, device_id) in [
+        (0x1170_00a2u32, 0x1380u16),
+        (0x1180_00a2, 0x1340),
+        (0x1200_00a1, 0x17c8),
+        (0x1240_00a1, 0x13c2),
+    ] {
+        let (st, params) = subdevice_control_on(
+            boot0,
+            device_id,
+            super::ctrl_ext2::CMD_GPU_0160,
+            std::vec![SENTINEL; 16],
+        );
+        assert_eq!(st, status::NOT_SUPPORTED.0, "vpr caps, boot0 {boot0:#x}");
+        assert_eq!(params, [SENTINEL; 16], "vpr caps params, boot0 {boot0:#x}");
+        // Query type 0 (slot 0xc90), type 1 (slot 0xca0) and any other type all answer
+        // 0x56 on these chips.
+        for query in [0u32, 1, 2] {
+            let mut block = std::vec![SENTINEL; 24];
+            block[0..4].copy_from_slice(&query.to_le_bytes());
+            let (st, params) =
+                subdevice_control_on(boot0, device_id, super::ctrl_ext5::CMD_GPU_016B, block);
+            assert_eq!(
+                st,
+                status::NOT_SUPPORTED.0,
+                "vpr info type {query}, boot0 {boot0:#x}"
+            );
+            assert_eq!(
+                params[4..],
+                [SENTINEL; 20],
+                "vpr info type {query} params, boot0 {boot0:#x}"
+            );
+        }
+    }
+    // GM206, GP102, GV100 keep their replies: 0x160 answers all-zero OK and 0x16b type 0
+    // answers OK. Type 1 keeps nvdriver's 0x56: the original's `_nv044833rm` reads the live
+    // VPR register there, which is not modelled.
+    for (boot0, device_id) in [
+        (0x1260_00a1u32, 0x1401u16),
+        (0x1320_00a1, 0x1b06),
+        (0x1400_00a1, 0x1db5),
+    ] {
+        let (st, params) = subdevice_control_on(
+            boot0,
+            device_id,
+            super::ctrl_ext2::CMD_GPU_0160,
+            std::vec![SENTINEL; 16],
+        );
+        assert_eq!(st, status::OK.0, "boot0 {boot0:#x}");
+        assert_eq!(params, [0; 16], "boot0 {boot0:#x}");
+        let mut block = std::vec![SENTINEL; 24];
+        block[0..4].copy_from_slice(&0u32.to_le_bytes());
+        let (st, _) = subdevice_control_on(boot0, device_id, super::ctrl_ext5::CMD_GPU_016B, block);
+        assert_eq!(st, status::OK.0, "boot0 {boot0:#x}");
+    }
+    // A virtual GPU keeps the OK reply.
+    let (st, params) = subdevice_control_on_gpu(
+        0x1170_00a2,
+        0x1380,
+        true,
+        super::ctrl_ext2::CMD_GPU_0160,
+        std::vec![SENTINEL; 16],
+    );
+    assert_eq!(st, status::OK.0);
+    assert_eq!(params, [0; 16]);
 }
 
 /// `0x20803002` on a Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers with no
@@ -14916,8 +15263,12 @@ fn p106_090_thermal_thresholds_match_stock_and_gv100_is_unchanged() {
     use crate::rmapi::nvml_ctrl;
     let gv100 = GpuFacts::new(0x1400_00a1, 0x1db5_10de, 0, 0xa1);
     let p106 = GpuFacts::new(0x1360_00a1, 0x1c09_10de, 0, 0xa1);
+    let cmp50hx = GpuFacts::new(0x1620_00a1, 0x1e09_10de, 0, 0xa1);
     let mut params = [0u8; 24];
-    for (facts, shutdown) in [(gv100, 90u32), (p106, 101)] {
+
+    // Event 0x16 (the R580 NVML shutdown query) keeps its board table unchanged:
+    // GV100/Turing 90 C, P106-090 101 C.
+    for (facts, shutdown) in [(gv100, 90u32), (p106, 101), (cmp50hx, 90)] {
         params.fill(0);
         params[0] = 0x16;
         assert_eq!(
@@ -14925,18 +15276,39 @@ fn p106_090_thermal_thresholds_match_stock_and_gv100_is_unchanged() {
             status::OK
         );
         assert_eq!(word(&params, 4), shutdown << 8);
-        for (event, expected) in if shutdown == 101 {
-            [(0x0a, 98u32), (0x0c, 98), (0x0d, 98)]
-        } else {
-            [(0x0a, 90u32), (0x0c, 89), (0x0d, 87)]
-        } {
+    }
+    // Event 0x15 (the R610 NVML shutdown query) has no GV100 table value: P106-090
+    // answers its stock 101 C, every other board stays NOT_SUPPORTED instead of
+    // fabricating 90 C (GSP-RM boards answer 0x15 from the 852a/852c policy first).
+    params.fill(0);
+    params[0] = 0x15;
+    assert_eq!(
+        nvml_ctrl::thermal_event_temp_for_gpu(&p106, &mut params),
+        status::OK
+    );
+    assert_eq!(word(&params, 4), 101 << 8);
+    for facts in [gv100, cmp50hx] {
+        params.fill(0);
+        params[0] = 0x15;
+        assert_eq!(
+            nvml_ctrl::thermal_event_temp_for_gpu(&facts, &mut params),
+            status::NOT_SUPPORTED
+        );
+    }
+    // Slowdown thresholds (0x0a/0x0c/0x0d) are unchanged for every board.
+    for (facts, expected) in [
+        (gv100, [(0x0au8, 90u32), (0x0c, 89), (0x0d, 87)]),
+        (p106, [(0x0a, 98), (0x0c, 98), (0x0d, 98)]),
+        (cmp50hx, [(0x0a, 90), (0x0c, 89), (0x0d, 87)]),
+    ] {
+        for (event, temp) in expected {
             params.fill(0);
             params[0] = event;
             assert_eq!(
                 nvml_ctrl::thermal_event_temp_for_gpu(&facts, &mut params),
                 status::OK
             );
-            assert_eq!(word(&params, 4), expected << 8);
+            assert_eq!(word(&params, 4), temp << 8);
         }
     }
 }
@@ -14965,6 +15337,7 @@ fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
         (0x0au8, 94u32 << 8, 0x20u32, 0x100u32),
         (0x0c, 93 << 8, 0x20, 0x100),
         (0x0d, 91 << 8, 0x80, 0x100),
+        (0x15, 94 << 8, 0x1, 0x1),
         (0x16, 94 << 8, 0x1, 0x1),
     ] {
         params.fill(0);
@@ -27205,4 +27578,71 @@ fn fb_info_v2_gsp_gpu_without_topology_does_not_guess_gv100_hbm2() {
         u32::from_le_bytes(legacy[8..12].try_into().unwrap()),
         0x1000
     );
+}
+
+/// Stock 580.178.04 on a Quadro RTX 6000: both succeed, with 0 and 60.
+#[test]
+fn confidential_computing_queries_answer_with_the_feature_off() {
+    use super::{channel::NoEngine, ctrl_ext10};
+
+    let mut node = Box::new(Node::new());
+    node.gpus.add(v100(0)).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = caller(0, false, 1);
+    let owner = root(&mut node, &who);
+    let size = crate::resources::parameter_size(CLASS_CONFIDENTIAL_COMPUTE, true).unwrap();
+    let block = std::vec![0u8; size as usize];
+    let (rc, compute) = alloc(&mut node, &who, owner, CLASS_CONFIDENTIAL_COMPUTE, &block);
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut control = |cmd, params: &mut [u8]| {
+        let handles = [owner, compute];
+        capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            handles,
+            cmd,
+            params,
+            &mut [],
+        )
+    };
+    let mut accepts = [0xa5u8; 1];
+    assert_eq!(control(ctrl_ext10::CMD_CLS_CB33_0104, &mut accepts), 0);
+    assert_eq!(accepts, [0]);
+    let mut policy = [0xa5u8; 8];
+    assert_eq!(control(ctrl_ext10::CMD_CLS_C56F_010E, &mut policy), 0);
+    assert_eq!(u64::from_le_bytes(policy), 60);
+}
+
+/// GP100 has no core voltage reading on the legacy path: hwmon must not publish GV100's 0.83 V
+/// boot voltage as if it were measured. The other chips keep their starting value.
+#[test]
+fn gp100_offers_no_core_voltage_before_a_reading() {
+    use crate::gpu::hwmon_telemetry::{HwmonSample, VALID_VOLT};
+
+    let sample = |boot0: u32, device: u32| {
+        let facts = GpuFacts::new(boot0, device, 0x10de, 0xa1);
+        HwmonSample::default().with_volt_uv(facts.live_volt_uv)
+    };
+    for device in [0x15f7_10de, 0x15f8_10de, 0x15f9_10de] {
+        let gp100 = sample(0x1300_00a1, device);
+        assert_eq!((gp100.valid_mask & VALID_VOLT, gp100.volt_mv), (0, 0));
+    }
+    for (boot0, device) in [
+        (0x1400_00a1, 0x1db1_10de),
+        (0x1320_00a1, 0x1b38_10de),
+        (0x1340_00a1, 0x1bb3_10de),
+        (0x1240_00a1, 0x13c0_10de),
+    ] {
+        let other = sample(boot0, device);
+        assert_eq!(
+            (other.valid_mask & VALID_VOLT, other.volt_mv),
+            (VALID_VOLT, 830)
+        );
+    }
 }

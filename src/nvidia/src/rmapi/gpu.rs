@@ -330,7 +330,7 @@ pub const CMD_NVLINK_SYNC_LINKS: u32 = 0x2080_303a;
 pub const CMD_GRMGR_FS_INFO: u32 = 0x2080_3801;
 
 /// Commands on GPU-bound objects that have a body here.
-pub const IMPLEMENTED: [u32; 2076] = [
+pub const IMPLEMENTED: [u32; 2075] = [
     CMD_DEBUG_SET_EXCEPTION_MASK,
     CMD_DEBUG_READ_ALL_SM_ERROR_STATES,
     CMD_NUM_SUBDEVICES,
@@ -1542,7 +1542,6 @@ pub const IMPLEMENTED: [u32; 2076] = [
     ctrl_ext7::CMD_ROOT_0A02,
     ctrl_ext7::CMD_ROOT_0A03,
     ctrl_ext7::CMD_ROOT_0B01,
-    ctrl_ext7::CMD_ROOT_0B03,
     ctrl_ext7::CMD_ROOT_0B05,
     ctrl_ext7::CMD_ROOT_0C02,
     ctrl_ext7::CMD_ROOT_0C03,
@@ -2799,6 +2798,7 @@ pub struct GpuFacts {
     pub vbios_ina3221: Option<crate::rmapi::nvml_ctrl::VbiosIna3221>,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
+    /// Core voltage in uV for hwmon; 0 = no reading.
     pub live_volt_uv: u32,
     /// VBIOS Voltage Device Table 5.0 PWM regulator parameters (`BIT 'P'` slot `0x0c`),
     /// used on pre-GSP GPUs to compute live core voltage from `NV_THERM_VID0_PWM`/`VID1_PWM`.
@@ -2807,6 +2807,10 @@ pub struct GpuFacts {
     /// VBIOS ([`crate::rmapi::nvml_ctrl::read_prom_vbios_volt3x_built`]); `None` when not
     /// read or not modelled. Decides the `0x20802605` reply.
     pub vbios_volt3x_built: Option<bool>,
+    /// The `0x20802605` reply of the legacy volt load
+    /// ([`crate::rmapi::nvml_ctrl::read_prom_volt_legacy_block`]), read only when
+    /// `vbios_volt3x_built` is `Some(false)`.
+    pub volt_legacy_block: Option<[u8; 20]>,
     /// Whether the VBIOS Fan Cooler Table (`BIT 'P'` slot `0x58`) constructs at least one
     /// active Fan Cooler (`type == 1 || type == 2`); `Some(false)` suppresses PWM polling on
     /// passive/headless cards so `0x2080852e`/`0x2080852f` report no cooler (`Fan Speed : N/A`).
@@ -3131,9 +3135,16 @@ impl GpuFacts {
             vbios_ina3221: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
-            live_volt_uv: 830_000, // 0.83 V VBIOS boot voltage
+            // 0.83 V is GV100's VBIOS boot voltage. GP100 has no voltage reading on this path, so
+            // it starts at 0 = unknown and hwmon offers no `in0_input` (`with_volt_uv`).
+            live_volt_uv: if (arch, imp) == (0x130, 0) {
+                0
+            } else {
+                830_000
+            },
             vbios_volt_pwm: None,
             vbios_volt3x_built: None,
+            volt_legacy_block: None,
             vbios_fan_cooler_built: None,
             live_fan_pwm_fxp16: None,
             live_ecc_dram_sbe: 0,
@@ -3574,6 +3585,16 @@ fn physical_pre_gsp_without_kernel_nvlink(gpu: &GpuFacts) -> bool {
         && !gpu.props.is_virtual
         && crate::gpu::nvlink::pre_gsp_kernel_nvlink_present(architecture, implementation)
             == Some(false)
+}
+
+/// A physical (not virtual) GPU whose stock chip HAL index is between `first` and `last`
+/// inclusive, as `maxwell_pascal_chip_index` derives it (GM107 0x18 .. GP108 0x22). A
+/// virtual GPU takes stock's VF path and keeps its reply.
+fn physical_chip_index_between(gpu: &GpuFacts, first: u32, last: u32) -> bool {
+    !gpu.props.is_virtual
+        && gpu
+            .maxwell_pascal_chip_index()
+            .is_some_and(|index| (first..=last).contains(&index))
 }
 
 /// The Tesla P100 PCIe 16 GB board (GP100, 10de:15f8), where stock 580.178.04 enables no
@@ -5496,6 +5517,25 @@ pub fn cc_capabilities(system: &SystemProps, params: &mut [u8]) -> NvStatus {
         (true, false, false, false) => 1,
     };
     status::OK
+}
+
+/// The two system-wide confidential-computing queries, on a system whose GPUs have the feature off (nvidia_rs never
+/// turns it on): 0xcb330104 `NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_GPUS_STATE` (1 byte, `bAcceptClientRequest`) is 0, and
+/// 0xc56f010e `NV_CONF_COMPUTE_CTRL_GET_SECURITY_POLICY` (8 bytes, `attackerAdvantage`) is the default. As stock
+/// 580.178.04 answers on a Quadro RTX 6000 [O]. The GV100 emulation recorded `INVALID_LOCK_STATE` for them
+/// (`ctrl_ext10`), because it called the handlers without the locks they check.
+pub fn cc_system_query(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
+    /// `SECURITY_POLICY_ATTACKER_ADVANTAGE_DEFAULT` (ctrlc56f.h)
+    const ATTACKER_ADVANTAGE_DEFAULT: u32 = 60;
+    match cmd {
+        ctrl_ext10::CMD_CLS_CB33_0104 => clear(params),
+        ctrl_ext10::CMD_CLS_C56F_010E => {
+            clear(params);
+            put(params, 0, ATTACKER_ADVANTAGE_DEFAULT);
+        }
+        _ => return None,
+    }
+    Some(status::OK)
 }
 
 /// 0x20800145: the client takes the compute-mode reservation of the GPU.
@@ -12671,6 +12711,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         if method.id == CMD_CC_CAPABILITIES {
             return cc_capabilities(&system, params);
         }
+        if let Some(st) = cc_system_query(method.id, params) {
+            return st;
+        }
         if matches!(
             entry.kind,
             Kind::ChannelGroup | Kind::ContextShare | Kind::Channel | Kind::EngineObject
@@ -13324,6 +13367,26 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 =>
             {
                 crate::gpu::nvlink::encode_status_without_kernel_nvlink(params)
+            }
+            // These handlers return NV_ERR_NOT_SUPPORTED when the GPU has no Nvlink child
+            // (GPU+0x2328) or, for 0x20803087 and 0x20803088, no KernelNvlink child
+            // (GPU+0x2320) [D]. The original builds both children on the same pre-GSP chips.
+            CMD_NVLINK_GET_LINK_POWER
+            | CMD_NVLINK_GET_BYTE_1660
+            | ctrl_ext3::CMD_NVLINK_3010
+            | ctrl_ext3::CMD_NVLINK_3011
+            | ctrl_ext3::CMD_NVLINK_3015
+            | ctrl_ext3::CMD_NVLINK_303E
+            | ctrl_ext3::CMD_NVLINK_303F
+            | ctrl_ext6::CMD_NVLINK_3014
+            | ctrl_ext6::CMD_NVLINK_3044
+            | ctrl_ext6::CMD_NVLINK_3088
+            | ctrl_ext6::CMD_NVLINK_308B
+            | ctrl_ext6::CMD_CTRL_2080C6_C601
+            | ctrl_ext6::CMD_CTRL_2080C7_C701
+                if physical_pre_gsp_without_kernel_nvlink(gpu) =>
+            {
+                status::NOT_SUPPORTED
             }
             // Tesla P100 PCIe 16 GB: no enabled link, as stock 580.178.04 answers on that
             // board [O]. 580 layout only.
@@ -14399,6 +14462,28 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 4, u32::from(gpu.props.rc_clean_err_hist[1] != 0));
                 status::OK
             }
+            // `0x208001ab` `_nv057840rm` -> GPU+0x1b0 `_nv030900rm` -> GPU+0x188: GM107..GM206
+            // bind `_nv030689rm`, which returns NV_ERR_NOT_SUPPORTED (0x56), while GP100 and
+            // later bind `_nv030690rm`, which returns OK with the low bit of the
+            // GPU+0x170[0x1e] read as the status [D].
+            ctrl_ext2::CMD_GPU_01AB if physical_chip_index_between(gpu, 0x18, 0x1c) => {
+                status::NOT_SUPPORTED
+            }
+            // `0x20800160` `_nv057849rm` -> MemorySystem+0xc90: GM107..GM204 bind
+            // `_nv045153rm`, which returns NV_ERR_NOT_SUPPORTED (0x56), while GM206 and later
+            // bind `_nv045155rm`, which copies MemorySystem+0x8be8/+0x8bf0 (the VPR base and
+            // limit) [D].
+            ctrl_ext2::CMD_GPU_0160 if physical_chip_index_between(gpu, 0x18, 0x1b) => {
+                status::NOT_SUPPORTED
+            }
+            // `0x2080016b` `_nv057850rm`: query type 0 goes to MemorySystem+0xc90, type 1 to
+            // +0xca0, and any other type returns 0x56. On GM107..GM204 both slots bind a
+            // refusing function (`_nv045153rm`, `_nv044832rm`), so every type answers
+            // 0x56 [D]. GM206 and later bind real functions at both slots and keep the
+            // replies below.
+            ctrl_ext5::CMD_GPU_016B if physical_chip_index_between(gpu, 0x18, 0x1b) => {
+                status::NOT_SUPPORTED
+            }
             // `_nv057774rm` (`0x20808163`, 4 bytes): resource lock acquire (`0=>8` or unlimited
             // when `unlock_nvenc_sessions` is enabled, `1=>2`, `2=>1`, else 0x69).
             _ => self.subdevice_control_tail(object, &entry, method.id, params),
@@ -14772,9 +14857,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 )
             }
             // `_nv058697rm` (`0x20802605`, 20 bytes): `0x56` once stock built its VOLT 3.x groups.
-            ctrl_ext::CMD_VOLT_GET_RAIL_INFO_2605 => {
-                ctrl_ext::volt_get_rail_info_2605(params, gpu.vbios_volt3x_built)
-            }
+            ctrl_ext::CMD_VOLT_GET_RAIL_INFO_2605 => ctrl_ext::volt_get_rail_info_2605(
+                params,
+                gpu.vbios_volt3x_built,
+                gpu.volt_legacy_block.as_ref(),
+            ),
             // `_nv058610rm` (`0x2080a709`, 8 bytes): GPU+0x6b40 as the HAL sets it at PreInit.
             ctrl_ext::CMD_LPWR_GET_FEATURE_A709 => {
                 let [architecture, implementation, _] = gpu.arch();

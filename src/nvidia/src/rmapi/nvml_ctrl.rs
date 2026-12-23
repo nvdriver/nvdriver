@@ -62,6 +62,16 @@ impl<'a> CachedPromPage<'a> {
         core::mem::replace(&mut self.read_failed, false)
     }
 
+    /// [`Self::read32`] that returns `None` when the page fetch failed, and clears the sticky flag.
+    pub fn try_read32(
+        &mut self,
+        addr: u64,
+        fetch_page: impl FnMut(u32, &mut [u8]) -> bool,
+    ) -> Option<u32> {
+        let value = self.read32(addr, fetch_page);
+        (!self.take_read_failure()).then_some(value)
+    }
+
     /// Reads a little-endian 32-bit word at `addr` using `fetch_page(page_offset, buf)`.
     pub fn read32(&mut self, addr: u64, mut fetch_page: impl FnMut(u32, &mut [u8]) -> bool) -> u32 {
         let Some(off) = addr.checked_sub(PROM_BASE) else {
@@ -1855,7 +1865,7 @@ impl ThermalEventRegs {
             0x0a => self.evt_ext_overt_2070c,
             0x0c => self.evt_thermal0_20714,
             0x0d => self.evt_thermal1_20718,
-            0x16 => self.shutdown_20054,
+            0x15 | 0x16 => self.shutdown_20054,
             _ => return None,
         };
         if !Self::is_programmed_word(reg) {
@@ -1867,7 +1877,7 @@ impl ThermalEventRegs {
         }
         let raw_flags = ((reg >> 20) & 0xf) as u8;
         let max_flag = if pre_gp106 { 3 } else { 8 };
-        let (factor_a, factor_b, mut flags) = if event_id == 0x16 {
+        let (factor_a, factor_b, mut flags) = if event_id == 0x15 || event_id == 0x16 {
             let flags = if pre_gp106 {
                 0
             } else if raw_flags <= max_flag {
@@ -1955,7 +1965,13 @@ fn thermal_event_temp_for_board(p106_090: bool, params: &mut [u8]) -> NvStatus {
         0x0c => (if p106_090 { 0x6200 } else { 0x5900 }, 0x20, 0x100, 0x7),
         0x0d => (if p106_090 { 0x6200 } else { 0x5700 }, 0x80, 0x100, 0x7),
         0x12 | 0x13 => (0xfff8, 0x100, 0x100, 0x0),
-        // GPU Shutdown Temp: P106-090 stock 101 C, GV100 table 90 C.
+        // GPU Shutdown Temp: P106-090 stock 101 C, GV100 table 90 C. R610 NVML asks
+        // event 0x15 for the same threshold (stock 610 reply `0x5e00` = 94 C, factor 1/1,
+        // flags 7); R580 NVML asked 0x16. Event 0x15 has no GV100 table value, so on every
+        // other board it stays NOT_SUPPORTED instead of fabricating 90 C; GSP-RM boards
+        // answer 0x15 from the `0x2080_852a`/`0x2080_852c` policy before this arm runs.
+        0x15 if p106_090 => (0x6500, 0x1, 0x1, 0x7),
+        0x15 => return status::NOT_SUPPORTED,
         0x16 => (if p106_090 { 0x6500 } else { 0x5a00 }, 0x1, 0x1, 0x7),
         _ => return status::NOT_SUPPORTED,
     };
@@ -1964,6 +1980,24 @@ fn thermal_event_temp_for_board(p106_090: bool, params: &mut [u8]) -> NvStatus {
     put(params, 0x10, factor_b);
     params[0x14] = flags;
     status::OK
+}
+
+/// Fills a `0x2080_8546` (`THERMAL_EVENT_TEMP`) reply for `event_id` with `temp_c` degrees
+/// Celsius in the layout stock answers (`temp << 8` at `+0x04`, factor 1/1, flags 7).
+/// Used when GSP-RM returns `NOT_SUPPORTED` for a threshold whose value is already known
+/// from the thermal policy reply (`0x2080_852a`/`0x2080_852c`), e.g. event `0x15` on R580
+/// GSP-RM for R610 userspace.
+pub fn fill_thermal_event_temp_reply(params: &mut [u8], event_id: u8, temp_c: u32) -> bool {
+    if params.len() < 24 || temp_c == 0 || temp_c > 150 {
+        return false;
+    }
+    zero_slice(&mut params[..24]);
+    params[0] = event_id;
+    put(params, 0x04, temp_c << 8);
+    put(params, 0x0c, 0x1);
+    put(params, 0x10, 0x1);
+    params[0x14] = 0x7;
+    true
 }
 
 /// 0x2080852a `_nv058653rm` (`NV2080_CTRL_CMD_THERMAL_POLICY_GET_INFO`, 1784 bytes):
@@ -4102,6 +4136,158 @@ pub fn read_prom_vbios_volt3x_built(mut rd32: impl FnMut(u64) -> u32) -> Option<
     policies.policies_built(&mut rd32)
 }
 
+/// The 20 bytes that `0x20802605` (`_nv058697rm`) copies from OBJVOLT when stock 580.178.04 took
+/// the legacy volt load (`_nv060929rm`), i.e. when [`read_prom_vbios_volt3x_built`] is
+/// `Some(false)`:
+///
+/// | Bytes | OBJVOLT | Value |
+/// |---|---|---|
+/// | 0..4 | `+0x6b0` | speedo: header word 10 when non-zero, else VBIOS field 7 |
+/// | 4..8 | `+0x6b8` | speedo version: VBIOS field 8 (`_nv060924rm`) |
+/// | 8..12 | `+0x6bc` | voltage-map header byte 4 `& 7` |
+/// | 12..14 | `+0x6c0` | header word 5 |
+/// | 14 | `+0x6c2` | entry count |
+/// | 15 | `+0x6c3` | `0xff`: set before the load, written only for a version `0x10` table |
+/// | 16 | `+0x6c4` | header byte 7 |
+/// | 17 | `+0x6c5` | header byte 12, `0xff` when the header has none |
+/// | 18 | `+0x6c6` | header byte 8 |
+/// | 19 | `+0x6c7` | header byte 9, `0xff` when the header has none |
+///
+/// The voltage map (`_nv000274rm`) is the table at BIT `'P'` version 2 dword 8. `prom` and
+/// `fuse` read one BAR0 register each, or return `None` when the read fails.
+///
+/// `None` when a read failed, or a part is missing or not modelled: stock then leaves the block
+/// partly filled. The entry links are not checked: `_nv000274rm` has filled the whole block before
+/// `_nv060929rm` follows them, and a refused chain does not clear it. Not
+/// modelled either: the registry overrides `RMHwSpeedoOverride`, `RmPmgrSpeedoCoefficient` and
+/// `RmPmgrSpeedoOffset`, and the virtualized modes in which stock skips this load (OBJVOLT
+/// `+0x14a` clear, from GPU `+0x90e`/`+0x4de2`).
+#[inline(never)]
+pub fn read_prom_volt_legacy_block(
+    mut prom: impl FnMut(u64) -> Option<u32>,
+    fuse: impl FnMut(u64) -> Option<u32>,
+) -> Option<[u8; 20]> {
+    let mut read_failed = false;
+    let block = decode_volt_legacy_block(
+        |address| {
+            prom(address).unwrap_or_else(|| {
+                read_failed = true;
+                0
+            })
+        },
+        fuse,
+    );
+    if read_failed {
+        None
+    } else {
+        block
+    }
+}
+
+/// [`read_prom_volt_legacy_block`] over a PROM reader that cannot report a failed read.
+#[inline(always)]
+fn decode_volt_legacy_block(
+    mut rd32: impl FnMut(u64) -> u32,
+    mut fuse: impl FnMut(u64) -> Option<u32>,
+) -> Option<[u8; 20]> {
+    const TOKEN_VFIELD: u8 = 0x56;
+    const VOLTAGE_MAP_SLOT: u32 = 8 * 4;
+    const FIELD_SPEEDO: u8 = 7;
+    const FIELD_SPEEDO_VERSION: u8 = 8;
+
+    let (token, size, image0_end, delta) = prom_bit_perf_v2_token(&mut rd32)?;
+    if size < VOLTAGE_MAP_SLOT + 4 {
+        return None;
+    }
+    let raw = prom_u32(&mut rd32, token + VOLTAGE_MAP_SLOT);
+    let map = crate::gpu::vbios_voltage_map::voltage_map20_header_with(
+        adjust_prom_ptr(raw, image0_end, delta)?,
+        |at| (at < PROM_BYTES).then(|| prom_u8(&mut rd32, at)),
+    )?;
+
+    // BIT 'V' version 1 (`3w`): word 0 the field table, word 1 the register table.
+    let (token, size, _, _) = prom_bit_token(&mut rd32, TOKEN_VFIELD, 1)?;
+    if size < 6 {
+        return None;
+    }
+    let fields = u32::from(prom_u16(&mut rd32, token));
+    let registers = u32::from(prom_u16(&mut rd32, token + 2));
+    let mut field = |id| prom_vfield_fuse(&mut rd32, (fields, registers), id, &mut fuse);
+    let version = field(FIELD_SPEEDO_VERSION)?;
+    let fused = field(FIELD_SPEEDO)?;
+    let speedo = match map.word10 {
+        Some(word) if word != 0 => u32::from(word),
+        _ => fused,
+    };
+
+    let mut block = [0u8; 20];
+    crate::le::set::u32(&mut block, 0, speedo);
+    crate::le::set::u32(&mut block, 4, version);
+    crate::le::set::u32(&mut block, 8, u32::from(map.byte4 & 7));
+    crate::le::set::u16(&mut block, 12, map.word5);
+    block[14] = map.entry_count;
+    block[15] = 0xff;
+    block[16] = map.byte7;
+    block[17] = map.byte12.unwrap_or(0xff);
+    block[18] = map.byte8;
+    block[19] = map.byte9.unwrap_or(0xff);
+    Some(block)
+}
+
+/// VBIOS field `id`, as `_nv000354rm` reads it: the field-table entries (`1b1w`: id, then bits
+/// 4:0 low bit, 9:5 high bit, 15:10 register index) with that id, in table order, each appended
+/// below the previous one. Both tables have a three-byte header: version, entry size, count.
+///
+/// `None` when the field is absent, a read fails, or a register is described in a way that is not
+/// modelled. A register entry is `1b3d`; only a direct 32-bit access (`_nv000919rm`: type bits
+/// 7:5 = 1, 4:3 = 2) to the fuse range is accepted. Stock also has indexed and VGA accesses, which
+/// write a register to select the value.
+fn prom_vfield_fuse(
+    rd32: &mut impl FnMut(u64) -> u32,
+    (fields, registers): (u32, u32),
+    id: u8,
+    fuse: &mut impl FnMut(u64) -> Option<u32>,
+) -> Option<u32> {
+    const HEADER_BYTES: u32 = 3;
+    const FUSE_RANGE: core::ops::Range<u32> = 0x2_1000..0x2_2000;
+
+    if fields == 0 || registers == 0 {
+        return None;
+    }
+    let stride = u32::from(prom_u8(rd32, fields + 1));
+    let count = u32::from(prom_u8(rd32, fields + 2));
+    let register_stride = u32::from(prom_u8(rd32, registers + 1));
+    let register_count = u32::from(prom_u8(rd32, registers + 2));
+    let mut value = None;
+    let mut i = 0u32;
+    while i < count {
+        let entry = fields + HEADER_BYTES + i * stride;
+        i += 1;
+        if prom_u8(rd32, entry) != id {
+            continue;
+        }
+        let bits = u32::from(prom_u16(rd32, entry + 1));
+        let (low, high, index) = (bits & 0x1f, bits >> 5 & 0x1f, bits >> 10);
+        if high < low || index >= register_count {
+            return None;
+        }
+        let register = registers + HEADER_BYTES + index * register_stride;
+        let kind = prom_u8(rd32, register);
+        let address = prom_u32(rd32, register + 1);
+        if kind >> 5 != 1 || kind >> 3 & 3 != 2 || !FUSE_RANGE.contains(&address) {
+            return None;
+        }
+        let raw = fuse(u64::from(address))?;
+        if raw >> 20 == 0xbad || raw == u32::MAX {
+            return None;
+        }
+        let width = high - low + 1;
+        let part = raw >> low & (u32::MAX >> (32 - width));
+        value = Some(value.unwrap_or(0u32).wrapping_shl(width) | part);
+    }
+    value
+}
+
 /// Whether stock 580.178.04 builds its Fan 2.x Fan Cooler `BOARDOBJGRP` (`OBJFAN+0x139`
 /// `bFan2xEnabled`) from this VBIOS (`BIT 'P'` version 2 dword 22 = slot `0x58`).
 ///
@@ -4145,13 +4331,22 @@ pub fn read_prom_vbios_fan_cooler_built(mut rd32: impl FnMut(u64) -> u32) -> Opt
 fn prom_bit_perf_v2_token(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
     const TOKEN_PERF: u8 = 0x50;
 
+    prom_bit_token(rd32, TOKEN_PERF, 2)
+}
+
+/// [`prom_bit_perf_v2_token`] for any BIT token id and data version.
+fn prom_bit_token(
+    rd32: &mut impl FnMut(u64) -> u32,
+    id: u8,
+    version: u8,
+) -> Option<(u32, u32, u32, u32)> {
     let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut *rd32)?;
     let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut *rd32);
     let mut i = 0u32;
     while i < tok_cnt {
         let p = bit_off + hdr_sz + i * tok_sz;
         i += 1;
-        if prom_u8(rd32, p) != TOKEN_PERF || prom_u8(rd32, p + 1) != 2 {
+        if prom_u8(rd32, p) != id || prom_u8(rd32, p + 1) != version {
             continue;
         }
         let size = u32::from(prom_u16(rd32, p + 2));
@@ -4301,7 +4496,9 @@ impl PerfGroupTable {
 /// Reads the Total GPU Power (TGP) policy envelope `(min_mw, default_mw, max_mw)` from
 /// PROM VBIOS Power Policy Table 3.x (`BIT 'P'` slot `0x2c`, header `+0x0a` = `tgpPolicyIdx`,
 /// entry `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW — matching
-/// `gpu::gv100_pmu_tables::pwr_policy_tgp_limits`).
+/// `gpu::gv100_pmu_tables::pwr_policy_tgp_limits`) or 2.x (`_nv000255rm` 0x20 arm:
+/// header `+0x09` = `tgpPolicyIdx`, same entry fields; a class 0 or 7 entry builds no
+/// policy and a class above 9 rejects the table).
 #[inline(never)]
 pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<PwrLimits> {
     const TOKEN_PERF: u8 = 0x50;
@@ -4337,21 +4534,26 @@ pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<Pw
         return None;
     }
     let ver = prom_u8(&mut rd32, ptr);
-    if !(0x30..0x40).contains(&ver) {
-        return None;
-    }
+    // 3.x is `_nv013040rm`; 2.x is `_nv000255rm`'s 0x20 arm. 0x1x builds no policy and 0x4x
+    // has its own parser (`_nv013041rm`), which is not modelled here.
+    let family = ver & 0xf0;
+    let (idx_off, min_ent_sz) = match family {
+        0x30 => (0x0a, 14),
+        0x20 => (0x09, 22),
+        _ => return None,
+    };
     let hdr_sz = u32::from(prom_u8(&mut rd32, ptr + 1));
     let ent_sz = u32::from(prom_u8(&mut rd32, ptr + 2));
     let ent_cnt = u32::from(prom_u8(&mut rd32, ptr + 3));
     if hdr_sz <= 0x0a
-        || ent_sz < 14
+        || ent_sz < min_ent_sz
         || ent_cnt == 0
         || ent_cnt > 32
         || ptr.checked_add(hdr_sz)? > PROM_BYTES
     {
         return None;
     }
-    let tgp_idx = u32::from(prom_u8(&mut rd32, ptr + 0x0a));
+    let tgp_idx = u32::from(prom_u8(&mut rd32, ptr + idx_off));
     if tgp_idx >= ent_cnt {
         return None;
     }
@@ -4360,6 +4562,14 @@ pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<Pw
         .checked_add(tgp_idx.checked_mul(ent_sz)?)?;
     if entry.checked_add(14)? > PROM_BYTES {
         return None;
+    }
+    if family == 0x20 {
+        // `_nv000255rm` builds no policy for a class 0 or 7 entry and rejects the table for
+        // any other class above 9, so the TGP index must name a built policy.
+        let class = prom_u8(&mut rd32, entry) & 0x0f;
+        if class == 0 || class == 7 || class > 9 {
+            return None;
+        }
     }
     let limits = PwrLimits {
         min_mw: prom_u32(&mut rd32, entry + 2),
@@ -4561,6 +4771,7 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
 
 #[cfg(test)]
 mod tests {
+    extern crate std;
     use super::*;
 
     #[test]
@@ -4945,6 +5156,37 @@ mod tests {
             })
         );
 
+        // Power Policy 2.x (`_nv000255rm` 0x20 arm): TGP index at header +0x09 and the same
+        // entry fields. EVGA GTX 750 Ti 82.07.55.00.50 [E]: stock 0x2080a618 entry 2 is
+        // 30000/52000/52000 mW and 0x2080a61f answers 52000.
+        let mut prom2 = prom;
+        prom2[0x300..0x304].copy_from_slice(&[0x20, 0x1f, 0x29, 0x03]);
+        prom2[0x309] = 2;
+        let e2 = 0x300 + 0x1f + 2 * 0x29;
+        prom2[e2] = 0x11; // class 1
+        put_u32(&mut prom2, e2 + 2, 30_000);
+        put_u32(&mut prom2, e2 + 6, 52_000);
+        put_u32(&mut prom2, e2 + 10, 60_000);
+        assert_eq!(
+            read_prom_vbios_pwr_limits(prom_reader(&prom2)),
+            Some(PwrLimits {
+                min_mw: 30_000,
+                default_mw: 52_000,
+                max_mw: 60_000,
+            })
+        );
+        // 0xff names no entry; class 0 and 7 build no policy; class 10 rejects the table.
+        for (idx, class) in [(0xff, 0x11), (2, 0x00), (2, 0x07), (2, 0x1a)] {
+            let mut b = prom2;
+            b[0x309] = idx;
+            b[e2] = class;
+            assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&b)), None);
+        }
+        // A 2.x entry shorter than 22 bytes is not a policy entry.
+        let mut short2 = prom2;
+        short2[0x302] = 0x15;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&short2)), None);
+
         // Out-of-range tgpPolicyIdx, malformed bounds and absent slot fall back to None.
         let mut bad_idx = prom;
         bad_idx[0x30a] = 0x14;
@@ -5047,6 +5289,17 @@ mod tests {
         ev[0] = 0x16;
         put(&mut ev, 4, 100u32 << 8);
         assert_eq!(parse_thermal_event_temp_c(&ev), Some((0x16, 100)));
+        // R610 NVML asks event 0x15 for the shutdown threshold.
+        ev[0] = 0x15;
+        put(&mut ev, 4, 94u32 << 8);
+        assert_eq!(parse_thermal_event_temp_c(&ev), Some((0x15, 94)));
+        let mut filled = [0xffu8; 24];
+        assert!(fill_thermal_event_temp_reply(&mut filled, 0x15, 94));
+        assert_eq!(parse_thermal_event_temp_c(&filled), Some((0x15, 94)));
+        assert_eq!(get(&filled, 0x0c), 1);
+        assert_eq!(get(&filled, 0x10), 1);
+        assert_eq!(filled[0x14], 0x7);
+        assert!(!fill_thermal_event_temp_reply(&mut filled, 0x15, 0));
 
         // 0x2080_a613 power monitor (10.05 W = 10050 mW)
         let mut pwr = [0u8; 64];
@@ -6356,9 +6609,146 @@ mod tests {
         );
     }
 
+    /// A PROM with the BIT `'P'` v2 and `'V'` v1 tokens, field and register tables of the public
+    /// GTX 750 Ti / GTX 980 Ti images, and `map` as the voltage map with `map[3]` mode 0 entries.
+    fn legacy_volt_prom(map: &[u8]) -> std::vec::Vec<u8> {
+        let mut prom = std::vec![0u8; 0x2000];
+        prom[0x1b0..0x1b6].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0x00]);
+        prom[0x1b8] = 12;
+        prom[0x1b9] = 6;
+        prom[0x1ba] = 2;
+        let sum = prom[0x1b0..0x1bb]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        prom[0x1bb] = sum.wrapping_neg();
+        prom[0x1bc..0x1c2].copy_from_slice(&[b'P', 0x02, 0x68, 0x00, 0x00, 0x02]);
+        prom[0x1c2..0x1c8].copy_from_slice(&[b'V', 0x01, 0x06, 0x00, 0x80, 0x02]);
+        prom[0x220..0x224].copy_from_slice(&0x400u32.to_le_bytes());
+        prom[0x280..0x286].copy_from_slice(&[0xa0, 0x02, 0xc0, 0x02, 0x00, 0x00]);
+        // Field 7: register 1, bits 11:0. Field 8: register 2, bits 2:0.
+        prom[0x2a0..0x2a9].copy_from_slice(&[0x10, 3, 2, 7, 0x60, 0x05, 8, 0x40, 0x08]);
+        prom[0x2c0..0x2c3].copy_from_slice(&[0x10, 0x0d, 0x03]);
+        for (index, address) in [(1usize, 0x2_14a8u32), (2, 0x2_14a0)] {
+            let at = 0x2c3 + index * 0x0d;
+            prom[at] = 0x34;
+            prom[at + 1..at + 5].copy_from_slice(&address.to_le_bytes());
+        }
+        prom[0x400..0x400 + map.len()].copy_from_slice(map);
+        prom
+    }
+
+    // GTX 750 Ti (GM107) and GTX 980 Ti (GM200) voltage-map headers.
+    const GM107_MAP: [u8; 13] = [
+        0x20, 0x0d, 0x22, 0x5a, 0x01, 0xc8, 0x00, 0x01, 0x00, 0x03, 0x00, 0x00, 0x02,
+    ];
+    const GM200_MAP: [u8; 15] = [
+        0x20, 0x0f, 0x22, 0x65, 0x01, 0xc8, 0x00, 0x01, 0x00, 0x03, 0x00, 0x00, 0x02, 0xa0, 0x00,
+    ];
+
+    /// The two fuse words stock read on a GTX 750 Ti [O], with unrelated high bits added.
+    fn gm107_fuse(address: u64) -> Option<u32> {
+        match address {
+            0x2_14a8 => Some(0x1230_0649),
+            0x2_14a0 => Some(0x4560_0009),
+            _ => panic!("unexpected register {address:#x}"),
+        }
+    }
+
+    fn try_prom_reader(prom: &[u8]) -> impl FnMut(u64) -> Option<u32> + '_ {
+        let mut read = prom_reader(prom);
+        move |address| Some(read(address))
+    }
+
+    #[test]
+    fn volt_legacy_block_reports_the_maxwell_speedo_and_map_header() {
+        for (map, count) in [(&GM107_MAP[..], 90), (&GM200_MAP[..], 101)] {
+            let prom = legacy_volt_prom(map);
+            assert_eq!(
+                read_prom_vbios_volt3x_built(prom_reader(&prom)),
+                Some(false)
+            );
+            assert_eq!(
+                read_prom_volt_legacy_block(try_prom_reader(&prom), gm107_fuse),
+                Some([
+                    0x49, 0x06, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0xc8, 0, count, 0xff, 0x01, 0x02,
+                    0x00, 0x03,
+                ])
+            );
+        }
+    }
+
+    #[test]
+    fn volt_legacy_block_follows_the_header_size_and_speedo_override() {
+        // A non-zero word 10 replaces the fused speedo.
+        let mut map = GM107_MAP;
+        map[10..12].copy_from_slice(&[0x34, 0x12]);
+        let prom = legacy_volt_prom(&map);
+        let block = read_prom_volt_legacy_block(try_prom_reader(&prom), gm107_fuse).unwrap();
+        assert_eq!(block[..8], [0x34, 0x12, 0, 0, 1, 0, 0, 0]);
+        // Fields the header is too small for: byte 12 below 13 bytes, byte 9 below 10.
+        for (header_size, byte12, byte9) in [(12, 0xff, 0x03), (9, 0xff, 0xff)] {
+            let mut map = GM107_MAP;
+            map[1] = header_size;
+            map[3] = 0;
+            let prom = legacy_volt_prom(&map);
+            let block = read_prom_volt_legacy_block(try_prom_reader(&prom), gm107_fuse).unwrap();
+            assert_eq!(block[14..], [0, 0xff, 0x01, byte12, 0x00, byte9]);
+        }
+    }
+
+    #[test]
+    fn volt_legacy_block_needs_every_part() {
+        let good = legacy_volt_prom(&GM107_MAP);
+        let read = |prom: &[u8]| read_prom_volt_legacy_block(try_prom_reader(prom), gm107_fuse);
+        assert!(read(&good).is_some());
+        for (at, value) in [
+            (0x1c2, b'W'), // no BIT 'V' token
+            (0x1c3, 2),    // BIT 'V' of another version
+            (0x2a3, 9),    // no field 7
+            (0x2a6, 9),    // no field 8
+            (0x2a5, 0x0d), // register index past the table
+            (0x2d0, 0x54), // an indexed register access
+            (0x2d3, 0x03), // a register outside the fuse range
+            (0x400, 0x10), // a version 0x10 voltage map
+            (0x40d, 0x04), // a voltage-map entry of an unknown mode
+        ] {
+            let mut prom = good.clone();
+            prom[at] = value;
+            assert_eq!(read(&prom), None, "offset {at:#x}");
+        }
+        for failed in [None, Some(0xbadf_1100), Some(u32::MAX)] {
+            assert_eq!(
+                read_prom_volt_legacy_block(try_prom_reader(&good), |_| failed),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn volt_legacy_block_rejects_a_failed_prom_read() {
+        // Bytes 4..8 and 8..12 of the map header: the parser accepts zeros for all of them.
+        let prom = legacy_volt_prom(&GM107_MAP);
+        for failed in [0x404, 0x408] {
+            let mut read = prom_reader(&prom);
+            let block = read_prom_volt_legacy_block(
+                |address| (address != PROM_BASE + failed).then(|| read(address)),
+                gm107_fuse,
+            );
+            assert_eq!(block, None, "offset {failed:#x}");
+        }
+    }
+
+    #[test]
+    fn vfield_parts_append_below_the_previous_part() {
+        // Field 7 in two parts: register 1 bits 11:4, then register 2 bits 2:0.
+        let mut prom = legacy_volt_prom(&GM107_MAP);
+        prom[0x2a0..0x2a9].copy_from_slice(&[0x10, 3, 2, 7, 0x64, 0x05, 7, 0x40, 0x08]);
+        let value = prom_vfield_fuse(&mut prom_reader(&prom), (0x2a0, 0x2c0), 7, &mut gm107_fuse);
+        assert_eq!(value, Some(0x64 << 3 | 1));
+    }
+
     #[test]
     fn volt3x_tables_must_fit_the_prom_window() {
-        extern crate std;
         let devices = volt3x_devices([2, 0, 0, 0, 0, 0, 0, 0]);
         let base = volt3x_prom(0xa0, &GV100_RAILS, &devices, &GV100_POLICIES);
         let mut prom = std::vec![0u8; PROM_BYTES as usize];
@@ -6719,9 +7109,9 @@ mod tests {
         prom[0x38a] = 0xff;
         assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
 
-        // Non-3.x version yields None.
+        // 0x4x has a separate stock parser that is not handled here.
         prom[0x38a] = 5;
-        prom[0x380] = 0x20;
+        prom[0x380] = 0x40;
         assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
     }
 

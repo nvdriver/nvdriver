@@ -322,8 +322,9 @@ static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state
 }
 static void drm_kms_helper_poll_fini(struct drm_device *d) { (void)d; }
 static void drm_mode_config_cleanup(struct drm_device *d) { (void)d; }
-static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev) { (void)nv_dev; return 0; }
-static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; }
+static u32 g_connectors = 1, g_firmware_fb_removed;
+static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev) { nv_dev->num_connectors = g_connectors; return 0; }
+static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; g_firmware_fb_removed++; }
 static void nv_rs_drm_setup_fbdev(struct drm_device *dev) { (void)dev; }
 """
 
@@ -400,6 +401,22 @@ static void test_placeholder_replacement_clears_master(void) {
     assert(g_events[1].kind == EV_UNPLUG);
 }
 
+/* A GPU that offers no connector (#2301) must not take the console away from the firmware framebuffer. */
+static void test_firmware_framebuffer_stays_without_connectors(void) {
+    const u32 GPU_ID = 0x10de0003;
+
+    g_next_open_is_live = true;
+    modeset = true;
+    for (g_connectors = 0; g_connectors < 2; g_connectors++) {
+        g_firmware_fb_removed = 0;
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0);
+        assert(g_firmware_fb_removed == g_connectors);
+        nv_rs_drm_cb_gpu_remove(GPU_ID);
+    }
+    g_connectors = 1;
+    modeset = false;
+}
+
 static void test_removing_blocks_commit_master_and_master_drop_clears(void) {
     const u32 GPU_ID = 0x10de0002;
     struct file filp = { .fd_id = 20 };
@@ -442,6 +459,7 @@ static void test_removing_blocks_commit_master_and_master_drop_clears(void) {
 int main(void) {
     test_placeholder_replacement_clears_master();
     test_removing_blocks_commit_master_and_master_drop_clears();
+    test_firmware_framebuffer_stays_without_connectors();
     return 0;
 }
 """

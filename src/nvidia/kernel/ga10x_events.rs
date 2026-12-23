@@ -277,6 +277,8 @@ const MSI_REARM: u32 = 0x0008_8704;
 const GSP_IRQSCLR: u32 = 0x11_0004;
 const GSP_IRQSTAT: u32 = 0x11_0008;
 const GSP_INTR_RETRIGGER: u32 = 0x11_03e8;
+/// The `NV_PFALCON_FALCON_IRQSTAT` bits of the GSP that the host services: SWGEN0 (0x40) | HALT (0x10).
+const GSP_IRQ_HOST_BITS: u32 = 0x50;
 /// NVDisplay v04_01..v05_04 low-latency interrupt registers (verified in `ogkm-620.85.02`
 /// `v03_00`/`v04_01`/`v05_01`/`v05_02` `dev_disp.h` and `kern_disp*.c`/`kernel_head*.c`):
 /// - `0x611800 + 4*head`: `NV_PDISP_FE_EVT_STAT_HEAD_TIMING(head)` (W1C clear; `kheadResetPendingLastData_v03_00`,
@@ -430,8 +432,20 @@ impl<const N: usize> VblankEdgeTable<N> {
     ///
     /// The number is taken once the entry has no count in flight: a count of the entry's previous GPU that found it
     /// before that GPU gave it back has then written its number, which is not above the one returned. The wait is
-    /// for hard-IRQ code a few atomic operations long; a count on this CPU cannot be in flight here, since it would
-    /// have finished before this code resumed.
+    /// for interrupt code a few atomic operations long. Without PREEMPT_RT the count runs in hard-IRQ context, so a
+    /// count on this CPU cannot be in flight here: it finished before this code resumed.
+    ///
+    /// PREEMPT_RT: the top half (`nv_rs_irq_top`, requested without `IRQF_NO_THREAD`) runs as a forced IRQ thread,
+    /// and its `spin_lock_irqsave` does not disable preemption there. A registration caller that preempts that
+    /// thread on the same CPU between `begin_count` and `finish_count` spins here until the thread runs again. What
+    /// decides is the caller's effective priority: its own policy, or a priority inherited while it holds the RM API
+    /// node lock (`nv_rs_rmapi_lock`, a `struct mutex`, which inherits priority on PREEMPT_RT) and a higher-priority
+    /// task waits for that lock. With the default policies and no real-time task using the RM API, the caller is
+    /// `SCHED_OTHER` and the IRQ thread `SCHED_FIFO`, so the thread is scheduled ahead of it and the wait ends. A
+    /// caller whose effective priority is above the IRQ thread's, by its own policy or inherited from a real-time
+    /// waiter on the node lock, keeps the thread off this CPU and spins. A setup that runs RM API clients at a
+    /// real-time priority above the IRQ thread's needs this wait in a form that lets the counting thread finish
+    /// (e.g. sleeping until the count drops) without giving up the stale-edge exclusion above.
     fn arm(&self, gpu_id: u32, head: u32) -> Option<u64> {
         if head >= MAX_DISP_HEADS {
             return None;
@@ -1338,7 +1352,7 @@ impl Ga10xTopBus for EventsTopBus<'_> {
         // `kflcnIntrRetrigger_GA100` on Ampere+, no-op on Turing per `g_kernel_falcon_nvoc.c:645-649`).
         let stat = rd(self.e.pci, GSP_IRQSTAT);
         if stat != u32::MAX {
-            let ack = stat & 0x50; // SWGEN0 (0x40) | HALT (0x10)
+            let ack = stat & GSP_IRQ_HOST_BITS;
             if ack != 0 {
                 self.e.unhandled_gsp.store(0, Ordering::Relaxed);
                 wr(self.e.pci, GSP_IRQSCLR, ack);
@@ -1672,6 +1686,19 @@ pub(crate) fn arm(g: &mut Ga10xGpu) -> bool {
     let rc = unsafe { nv_rs_irq_arm(irq) };
     if rc == 0 {
         e.armed.store(true, Ordering::Release);
+        // The interrupts go on at the first event, long after GSP-RM booted, and by then the Falcon's SWGEN0
+        // is already set (seen as IRQSTAT 0x40 on GA106). The source is edge triggered
+        // (`kgspService_TU102`: "Clear edge triggered interrupt BEFORE ... servicing it"), so a bit that is
+        // already set sends nothing more: no GSP interrupt arrives, and what GSP-RM posts waits in its
+        // queue for the next RPC. Have the engine send it again, as the service routine does after an
+        // acknowledge (`kflcnIntrRetrigger_GA100`); the handler then acknowledges and drains.
+        let stat = rd(g.pci, GSP_IRQSTAT);
+        if e.vec[SLOT_GSP] != u32::MAX
+            && stat != u32::MAX
+            && e.msi_policy.should_retrigger_gsp(stat & GSP_IRQ_HOST_BITS)
+        {
+            wr(g.pci, GSP_INTR_RETRIGGER, 1);
+        }
     } else {
         e.on.store(false, Ordering::Release);
     }

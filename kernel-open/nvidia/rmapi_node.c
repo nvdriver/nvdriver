@@ -61,6 +61,9 @@
 #include <linux/uaccess.h>
 #include <linux/workqueue.h>
 #include <linux/vmalloc.h>
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+#include <linux/vmstat.h>
+#endif
 #ifdef CONFIG_X86
 #include <asm/cpufeature.h>
 #ifdef NV_RS_HAVE_PAT_WC_POOL
@@ -1438,8 +1441,28 @@ static void nv_rs_caps_chrdev_exit(void)
     nv_rs_caps_registered = false;
 }
 
+static unsigned int nv_rs_parse_major_version(const char *s);
+
+/* The driver version the module serves, as /proc/driver/nvidia/version reports it: RM's own version when it
+ * answers, else the profile picked at probe, else the gsp_abi default. `ver` holds `len` bytes. */
+static void nv_rs_active_driver_version(char *ver, size_t len)
+{
+    size_t got = 0;
+
+    memset(ver, 0, len);
+    if (nv_rs_rmapi_state) {
+        nv_rs_rmapi_lock_acquire();
+        got = nv_rs_rmapi_get_driver_version(ver, len);
+        mutex_unlock(&nv_rs_rmapi_lock);
+    }
+    if (got == 0 || ver[0] == '\0')
+        strscpy(ver, nv_rs_profile_version[0] ? nv_rs_profile_version : (gsp_abi == 580) ? "580.178.04" : "620.73.04",
+                len);
+}
+
 static int nv_rs_proc_params_show(struct seq_file *m, void *v)
 {
+    char ver[64];
     struct nv_rs_proc_params_live live = {
         .device_file_uid = device_file_uid,
         .device_file_gid = device_file_gid,
@@ -1451,6 +1474,9 @@ static int nv_rs_proc_params_show(struct seq_file *m, void *v)
     };
 
     (void)v;
+    /* The table of the release /proc/driver/nvidia/version reports, so the two files always agree. */
+    nv_rs_active_driver_version(ver, sizeof(ver));
+    live.profile_major = nv_rs_parse_major_version(ver);
     live.enable_msi = nv_rs_registry_msi_options(&live.registry_dwords, &live.registry_dwords_per_device);
     nv_rs_proc_params_render(m, &live);
     return 0;
@@ -1474,18 +1500,9 @@ static int nv_rs_proc_registry_show(struct seq_file *m, void *v)
 static int nv_rs_proc_version_show(struct seq_file *m, void *v)
 {
     char ver[64];
-    size_t len = 0;
 
     (void)v;
-    memset(ver, 0, sizeof(ver));
-    if (nv_rs_rmapi_state) {
-        nv_rs_rmapi_lock_acquire();
-        len = nv_rs_rmapi_get_driver_version(ver, sizeof(ver));
-        mutex_unlock(&nv_rs_rmapi_lock);
-    }
-    if (len == 0 || ver[0] == '\0')
-        strscpy(ver, nv_rs_profile_version[0] ? nv_rs_profile_version : (gsp_abi == 580) ? "580.178.04" : "620.73.04",
-                sizeof(ver));
+    nv_rs_active_driver_version(ver, sizeof(ver));
     seq_printf(m, "NVRM version: NVIDIA UNIX Open Kernel Module for x86_64  %s  Release Build  (nvdriver clean-room Rust)\n", ver);
     seq_printf(m, "GCC version:  %s\n", NV_RS_COMPILER_STRING);
     return 0;
@@ -2453,9 +2470,10 @@ struct nv_rs_ho_pool_cfg {
 
 /* Parameterized shrinker-backed high-order page pool shared by WC PAT
  * (`NV_RS_POOL_PAT`, orders 5..9) and WB (`NV_RS_POOL_WB_HO`, orders 4..9).
- * `NR_KERNEL_MISC_RECLAIMABLE` accounting is intentionally omitted here because
- * it is an enum rather than a preprocessor macro, keeping this single-file and
- * portable across older kernel headers without adding a compat probe. */
+ * Pooled pages are accounted via `NR_KERNEL_MISC_RECLAIMABLE` when probed
+ * (`NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE`), matching Stock 620.73.04/620.85.02
+ * `nv-vm.c:410-418` so `si_mem_available()` includes shrinkable pool memory
+ * in `MemAvailable`. */
 struct nv_rs_ho_pool {
     const struct nv_rs_ho_pool_cfg *cfg;
     spinlock_t lock;
@@ -2496,7 +2514,8 @@ static inline bool nv_rs_boot0_uses_gsp_rm(u32 boot0)
     return architecture >= 0x160U;
 }
 
-#ifndef NV_RS_PCI_TEST_EDU
+/* Defined here, next to the WB pool rules that also read it (tests/offline/test_rmapi_wb_ho_pool.py extracts this
+ * region); /proc/driver/nvidia/params, above, reads it through the declaration before nv_rs_proc_params_show. */
 static unsigned int nv_rs_parse_major_version(const char *s)
 {
     unsigned int major = 0;
@@ -2511,7 +2530,6 @@ static unsigned int nv_rs_parse_major_version(const char *s)
     }
     return major;
 }
-#endif
 
 static bool nv_rs_wb_ho_r620_auto_active(void)
 {
@@ -2594,6 +2612,25 @@ static inline u64 nv_rs_ho_pool_total_pages(const struct nv_rs_ho_pool *pool)
 {
     s64 n = atomic64_read(&pool->total);
     return n > 0 ? (u64)n : 0ULL;
+}
+
+/* Accounts pooled high-order pages in `NR_KERNEL_MISC_RECLAIMABLE` so
+ * `si_mem_available()` includes them in `/proc/meminfo` `MemAvailable`,
+ * matching Stock 620.73.04/620.85.02 `nv_mem_pool_mod_misc_reclaimable`
+ * (`nv-vm.c:410-418`). Called under `pool->lock` at every `pool->pages`
+ * transition (push, detach, pop) while `head` is still owned by the pool so
+ * per-node accounting balances 1:1 with `pool->pages` and never races release. */
+static inline void nv_rs_ho_pool_mod_reclaimable(struct nv_rs_ho_pool *pool,
+                                                 struct page *head, long delta_pages)
+{
+    lockdep_assert_held(&pool->lock);
+#ifdef NV_RS_HAVE_KERNEL_MISC_RECLAIMABLE
+    if (delta_pages != 0 && head)
+        mod_node_page_state(page_pgdat(head), NR_KERNEL_MISC_RECLAIMABLE, delta_pages);
+#else
+    (void)head;
+    (void)delta_pages;
+#endif
 }
 
 static inline u64 nv_rs_rmapi_total_pool_pages(void)
@@ -2777,6 +2814,7 @@ static u64 nv_rs_ho_pool_detach_locked(struct nv_rs_ho_pool *pool,
                 list_move_tail(&c->node, reclaim);
                 pool->order_pages[oi] -= c->nr_pages;
                 pool->pages -= c->nr_pages;
+                nv_rs_ho_pool_mod_reclaimable(pool, c->head, -(long)c->nr_pages);
                 avail_after = nv_rs_ho_pool_ready_pages_locked(pool);
                 detached += c->nr_pages;
             }
@@ -2920,6 +2958,7 @@ static bool nv_rs_ho_pool_try_push_chunk(struct nv_rs_ho_pool *pool, u8 order_id
         pool->order_pages[order_idx] += span;
         pool->pages += span;
         atomic64_add((s64)span, &pool->total);
+        nv_rs_ho_pool_mod_reclaimable(pool, head, (long)span);
         pushed = true;
     }
     spin_unlock(&pool->lock);
@@ -3031,6 +3070,7 @@ static u64 nv_rs_ho_pool_pop_pages(struct nv_rs_ho_pool *pool, struct page **out
             }
             pool->order_pages[oi] -= span;
             pool->pages -= span;
+            nv_rs_ho_pool_mod_reclaimable(pool, chunk->head, -(long)span);
             remain -= span;
             popped += span;
             got = true;
@@ -5003,8 +5043,9 @@ u32 nv_rs_rmapi_os_lock_user_pages(u64 address, u64 count, bool writable, u64 *t
 #ifdef lockdep_assert_not_held
     lockdep_assert_not_held(&nv_rs_rmapi_lock);
 #endif
-#ifdef FOLL_LONGTERM
-    /* Match stock 580.178.04 os-mlock.c: long-term GPU DMA pins must migrate out of CMA/movable zones. */
+#ifdef CONFIG_X86
+    /* As stock (os-mlock.c, x86 only): a pin held this long must not sit in CMA or a movable zone, and pages the pin
+     * faults in come from the unmovable free lists. FOLL_LONGTERM is an enum constant, so #ifdef cannot test for it. */
     gup_flags |= FOLL_LONGTERM;
 #endif
 
