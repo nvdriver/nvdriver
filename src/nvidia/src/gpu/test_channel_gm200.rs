@@ -224,7 +224,7 @@ pub const REPORT_COUNT: usize = REPORT_FIFO_ACCESS + 1;
 /// Probe23: FE/ctxsw state sweep at the end of every run (pass AND wedge), so
 /// the hanging state can be diffed against the passing one. FE range + FECS
 /// ctxsw mailboxes/current-ctx + object table + MME/memfmt ESRs.
-pub const WEDGE_REGS: [u32; 70] = [
+pub const WEDGE_REGS: [u32; 71] = [
     0x40_4154, 0x40_4170, 0x40_4194, 0x40_41c0, 0x40_41c4, 0x40_41d0, 0x40_41d4, 0x40_41d8,
     0x40_41ec, 0x40_41f0, 0x40_4200, 0x40_4204, 0x40_4208, 0x40_420c, 0x40_4210, 0x40_4214,
     0x40_4218, 0x40_421c, 0x40_4220, 0x40_4224, 0x40_4228, 0x40_422c, 0x40_4230, 0x40_4234,
@@ -234,7 +234,7 @@ pub const WEDGE_REGS: [u32; 70] = [
     0x40_5b60, 0x40_5b64, 0x40_5b68, 0x40_5b6c, 0x40_5b70, 0x40_5b74, 0x40_5b78, 0x40_5b7c,
     0x40_5b80, 0x40_5b84, 0x40_5b88, 0x40_5b8c, 0x40_5b90, 0x40_5b94, 0x40_5b98, 0x40_5b9c,
     0x40_5ba0, 0x40_5ba4, 0x40_5ba8, 0x40_5bac, 0x40_5bb0, 0x40_0088,
-    0x40_0704, 0x40_0708, 0x40_060c, 0x40_4488,
+    0x40_0704, 0x40_0708, 0x40_060c, 0x40_4488, 0x40_5b00,
 ];
 /// Probe23: ctx-image register-shadow words (region-8 save list mirrors
 /// 0x405b00/10/20/60 at image offsets 0x244/0x248/0x24c/0x250), template then
