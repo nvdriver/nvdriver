@@ -503,6 +503,10 @@ static unsigned int test_pb_variant = 0;
 module_param(test_pb_variant, uint, 0444);
 MODULE_PARM_DESC(test_pb_variant, "Probe23: GM200 test-channel pushbuffer countdown selector (0=stock 71-write countdown, 1=64 writes no repeats, 2=64 writes + 6 same-VALUE VEID repeats)");
 u32 nv_rs_test_pb_variant(void) { return READ_ONCE(test_pb_variant); }
+static unsigned int test_skip = 0;
+module_param(test_skip, uint, 0444);
+MODULE_PARM_DESC(test_skip, "Probe43: skip GM200 test-channel runs at activation (1=skip; smoke-only discriminator for test interference)");
+u32 nv_rs_test_skip(void) { return READ_ONCE(test_skip); }
 static unsigned int test_compute_first = 0;
 module_param(test_compute_first, uint, 0444);
 MODULE_PARM_DESC(test_compute_first, "Probe23b: run the GM200 test channel compute class first (1) instead of graphics first (0)");

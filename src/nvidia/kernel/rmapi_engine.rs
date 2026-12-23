@@ -51,6 +51,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_test_pb_variant() -> u32;
+    fn nv_rs_test_skip() -> u32;
     fn nv_rs_test_compute_first() -> u32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pascal_tlb_ack() -> u32;
@@ -4881,6 +4882,13 @@ impl LiveEngine {
         // Report offset 0x800 keeps the compute run's ERR/FAIL/MARK block separate
         // from the graphics run's (both write NOTE+0x14+idx).
         let pb_variant = unsafe { nv_rs_test_pb_variant() };
+        // Probe43: smoke-only discriminator (test_skip=1): if libcuda then
+        // progresses past SET_OBJECT, the test-channel runs (load/preempt)
+        // were the interference. Retired=true keeps activation semantics.
+        if unsafe { nv_rs_test_skip() } != 0 {
+            unsafe { nv_rs_bringup_note(pci, NOTE_TEST_CHANNEL + 0x1300, 0x5150) };
+            return true;
+        }
         let compute_first = unsafe { nv_rs_test_compute_first() } != 0;
         unsafe {
             nv_rs_bringup_note(

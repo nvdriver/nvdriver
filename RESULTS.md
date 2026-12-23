@@ -1069,3 +1069,12 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - Poll service on any NEW trap: fired once (SET_OBJECT trap), then the
   (addr,data)-change gate blocked repeats and the FE never resumed.
   Probe42 removes the change-gate: service every poll while trapped.
+
+### Probe42 (ee7bd5c0, module 2026-12-23-1455) — unconditional service, still wedged
+- Poll service fired repeatedly at trap 0x80070000/data0 (SET_OBJECT):
+  FIFO-toggle service cannot resume this trap class (unlike test CWD traps).
+  Driver runlist submit already includes TSG header (count=2 verified in
+  journal) — schedule-format theory dead. PDE960/1120 big halves are
+  valid-but-preserved; small PTEs carry the mappings and GPCCS load worked.
+- Probe43: skip test channels entirely (test_skip=1) — smoke-only run to
+  test whether test-channel load/preempt interferes with the libcuda ctx.
