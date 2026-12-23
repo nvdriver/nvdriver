@@ -5944,6 +5944,9 @@ impl LiveEngine {
                                 let v = self.pramin_read32(self.gr_ctx_vram + off);
                                 self.note(base + i as u32, v);
                             }
+                            // Probe48: pagepool/attrib PDE walks (never dumped).
+                            self.note_va_walk(0x4d58_0e90, pdb_phys, self.legacy_globals[1].0);
+                            self.note_va_walk(0x4d58_0ea0, pdb_phys, self.legacy_globals[2].0);
                             if let Some(slot) =
                                 self.tsg_gr_ctxs.iter().find(|s| s.active).map(|s| s.vram)
                             {
@@ -7770,15 +7773,14 @@ impl Engine for LiveEngine {
                 self.note(0x4d58_0bd6, after);
             }
         }
-        // Probe34 (2026-12-23): dump instance limit/WFI/method-buffer words;
-        // widen VA limit hi if short (libcuda VAs reach 0x2_00000000, test
-        // Space VAs are tiny — limit hi word was never dumped).
-        // Notes 0x4d58_0c90+i = inst+[0x208,0x20c,0x210,0x214,0x220,0x224,0x2a0,
-        // 0x2a4,0x84,0xf8]; 0x4d58_0c9c = old limit hi, 0x4d58_0c9d = new hi
-        // written (0 = none needed).
+        // Probe48 (2026-12-23): full instance-word dump vs test constants
+        // (extends probe34). Notes 0x4d58_0c90+i = inst+off[i] for the list
+        // below (pre-fix values; limit widen below kept).
         {
             for (i, off) in [
-                0x208u64, 0x20c, 0x210, 0x214, 0x220, 0x224, 0x2a0, 0x2a4, 0x84, 0xf8,
+                0x00u64, 0x04, 0x08, 0x0c, 0x10, 0x14, 0x30, 0x48, 0x4c, 0x84, 0x94, 0x9c,
+                0xac, 0xe4, 0xe8, 0xf4, 0xf8, 0xfc, 0x200, 0x204, 0x208, 0x20c, 0x210,
+                0x214, 0x218, 0x220, 0x224, 0x2a0, 0x2a4,
             ]
             .iter()
             .enumerate()
@@ -7788,15 +7790,11 @@ impl Engine for LiveEngine {
             }
             let lo = self.pramin_read32(instance.address + 0x208);
             let hi = self.pramin_read32(instance.address + 0x20c);
-            self.note(0x4d58_0c9c, hi);
             let limit64 = (u64::from(hi) << 32) | u64::from(lo);
             if limit64 < 0x2_0000_0000 {
                 self.pramin_write32(instance.address + 0x208, 0xffff_ffff);
                 self.pramin_write32(instance.address + 0x20c, 0xff);
                 self.flush_bus();
-                self.note(0x4d58_0c9d, 0xff);
-            } else {
-                self.note(0x4d58_0c9d, 0);
             }
         }
         status::OK

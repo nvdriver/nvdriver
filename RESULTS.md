@@ -1125,3 +1125,9 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - Variant11 (va_base 0xf0000000) PASSES after the writes() va_base fix.
   VA-layout theory dead. Remaining >4GiB sub-theory (bundle VA bit32+):
   variant15 (va_base 0x100000000, PDE256) tests it.
+
+### Probe47b (11e95d8a, module 2026-12-23-1537) — variant15 PDE256 passes
+- Va_base 0x100000000 (bundle VA >4GiB): compute PASSES. VA layout fully
+  innocent (PDE1/60/256 all pass). Libcuda trap unchanged.
+- Probe48: full libcuda instance-word dump at promote vs test constants;
+  pagepool/attrib PDE walks in poll sweep.
