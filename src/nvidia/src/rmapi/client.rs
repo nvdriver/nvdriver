@@ -1627,9 +1627,16 @@ impl ShareList {
         }
         granted & !denied
     }
+    /// `clientFreeAccessBackRefs_IMPL` (rs_client.c) for a client that goes away: its CLIENT grants are revoked
+    /// with a plain REVOKE policy, which `rsSharePolicyEquals` never finds equal to a REQUIRE policy, so a
+    /// requirement naming the client stays and keeps withholding its rights from every other client.
     pub fn remove_client(&mut self, client: u32) {
         for slot in &mut self.entries {
-            if slot.is_some_and(|p| p.kind == SHARE_TYPE_CLIENT && p.target == client) {
+            if slot.is_some_and(|p| {
+                p.kind == SHARE_TYPE_CLIENT
+                    && p.target == client
+                    && p.action & SHARE_ACTION_REQUIRE == 0
+            }) {
                 *slot = None;
             }
         }
@@ -1914,6 +1921,13 @@ pub(crate) mod tests {
             list.shared_rights(|p| p.kind == 1 || (p.kind == SHARE_TYPE_CLIENT && p.target == dst))
         };
         assert_eq!(to(100), 5);
+        assert_eq!(to(101), 1);
+        // the client the REQUIRE names goes away: its requirement stays, so the others are still withheld
+        list.remove_client(100);
+        assert_eq!(list.entries().count(), 2);
+        let to = |dst: u32| {
+            list.shared_rights(|p| p.kind == 1 || (p.kind == SHARE_TYPE_CLIENT && p.target == dst))
+        };
         assert_eq!(to(101), 1);
     }
     #[test]

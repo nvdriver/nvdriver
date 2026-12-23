@@ -1632,18 +1632,22 @@ fn an_inherited_require_withholds_the_rights_of_the_inherited_grants() {
     assert_eq!(inherit(&mut server, &mut objects, 0, 1, 0), status::OK);
     assert!(server.may_dup_from(&stranger, allowed, root, 0x101));
     assert!(server.may_dup_from(&stranger, other, root, 0x101));
-    // a composed REQUIRE naming one client keeps the dup right from every other
+    // a REQUIRE of a type this server does not evaluate (RS_SHARE_TYPE_GPU) admits no one through the list
+    assert_eq!(inherit(&mut server, &mut objects, 0, 6, 6), status::OK);
+    assert!(!server.may_dup_from(&stranger, allowed, root, 0x101));
+    // the owner's own right does not come from the list
+    assert!(server.may_dup_from(&owner, other, root, 0x101));
+    // a plain allow starts the list over; a composed REQUIRE naming one client keeps the dup right from every other
+    assert_eq!(inherit(&mut server, &mut objects, 0, 1, 0), status::OK);
     assert_eq!(
         inherit(&mut server, &mut objects, allowed, 3, 6),
         status::OK
     );
     assert!(server.may_dup_from(&stranger, allowed, root, 0x101));
     assert!(!server.may_dup_from(&stranger, other, root, 0x101));
-    // a REQUIRE of a type this server does not evaluate (RS_SHARE_TYPE_GPU) admits no one through the list
-    assert_eq!(inherit(&mut server, &mut objects, 0, 6, 6), status::OK);
-    assert!(!server.may_dup_from(&stranger, allowed, root, 0x101));
-    // the owner's own right does not come from the list
-    assert!(server.may_dup_from(&owner, other, root, 0x101));
+    // the named client going away removes its grants, not the requirement (`clientFreeAccessBackRefs_IMPL`)
+    assert!(server.free_client_by_handle(allowed, &mut objects));
+    assert!(!server.may_dup_from(&stranger, other, root, 0x101));
 }
 
 #[test]
