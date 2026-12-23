@@ -1242,7 +1242,8 @@ fn mm_shutdown_stops_and_detaches_the_channels_and_closes_registration() {
 
 /// A backend failure during the mm shutdown does not leave it halfway: every channel is still stopped and detached,
 /// registration is closed and the mm released, and the first failure is returned. A stop that could not be issued
-/// counts as unconfirmed, so its channels stay mapped and are not released.
+/// counts as unconfirmed, so its channels stay registered (their reservations and mappings with them) and are not
+/// released until their GPU VA space goes, which keeps it whole.
 #[test]
 fn mm_shutdown_finishes_when_a_channel_stop_is_unavailable() {
     let (mut file, mut mock) = ready();
@@ -1265,7 +1266,7 @@ fn mm_shutdown_finishes_when_a_channel_stop_is_unavailable() {
             "{log:?}"
         );
     }
-    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
+    assert_eq!(file.va_space().unwrap().registered_channels(), 2);
     // the states are set all the same: user_channels_stopped and UVM_VA_SPACE_MM_STATE_RELEASED
     assert_eq!(
         register_channel(&mut file, &mut mock, &UUID_A, 0x85, 0, 0),
@@ -2864,6 +2865,70 @@ fn a_channel_stop_without_any_answer_keeps_the_gpu_va_space() {
         mock.taken(),
         ["pool_unmap_user 200000 102", "destroy_gpu_va_space 102"]
     );
+}
+
+/// The double timeout at the mm shutdown (HMM H2, `uvm_va_space_mm_shutdown`): the channel is not detached. It stays
+/// registered with its reserved ranges and mappings, so the VA space keeps both until its GPU VA space goes, and that
+/// GPU VA space is then kept whole, as for an unconfirmed `UVM_UNREGISTER_CHANNEL`.
+#[test]
+fn mm_shutdown_keeps_a_channel_whose_stop_was_not_confirmed() {
+    let (mut file, mut mock) = ready();
+    mock.channels = vec![(0x60, Some(5), vec![resource(0, 0x1000, 0x2000, 0x1000)])];
+    assert_eq!(
+        register_channel(
+            &mut file,
+            &mut mock,
+            &UUID_A,
+            0x60,
+            0x2_0560_0000,
+            0x10_0000
+        ),
+        0
+    );
+    let reserved = |file: &TestFile| {
+        file.va_space()
+            .unwrap()
+            .ranges()
+            .filter(|range| matches!(range.kind, RangeKind::Channel { .. }))
+            .count()
+    };
+    assert_eq!(reserved(&file), 1);
+    mock.taken();
+    mock.stop_replies = Some([Err(ETIMEDOUT), Err(ETIMEDOUT)]);
+    file.mm_shutdown(&mut mock).unwrap();
+    assert_eq!(
+        mock.taken(),
+        [
+            "stop_channel 9060",
+            "control 9060 a06f0112",
+            "control 2080 2080012c",
+            "hold_gpu_va_space 101",
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 1);
+    assert_eq!(reserved(&file), 1);
+    // Its GPU VA space goes later: the channel is still there to stop, and nothing is unmapped or released.
+    mock.stop_replies = Some([Ok(0), Ok(0)]);
+    assert_eq!(
+        call(
+            &mut file,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU_VASPACE,
+            &[(0, &UUID_A)]
+        )
+        .0,
+        0
+    );
+    assert_eq!(
+        mock.taken(),
+        [
+            "stop_channel 9060",
+            "control 9060 a06f0112",
+            "control 2080 2080012c",
+            "keep_gpu_va_space 101",
+        ]
+    );
+    assert_eq!(file.va_space().unwrap().registered_channels(), 0);
 }
 
 /// The double timeout at `uvm_release` (`uvm_va_space_destroy`): the GPU VA space of the

@@ -1335,8 +1335,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     /// - no GPU is registered any more (`disallow_new_registers`);
     /// - every user channel is stopped (`uvm_va_space_stop_all_user_channels`, then
     ///   `user_channels_stopped`), then every channel is detached
-    ///   (`uvm_va_space_detach_all_user_channels`). A GPU VA space with a channel whose stop was not
-    ///   confirmed keeps its channels mapped, as in [`Self::remove_gpu_va_space`];
+    ///   (`uvm_va_space_detach_all_user_channels`). The channels of a GPU VA space with a stop that was not
+    ///   confirmed stay registered, with their reservations and mappings, as [`Self::unregister_channel`] keeps
+    ///   them: [`Self::remove_gpu_va_space`] still finds them when that GPU VA space goes and keeps it whole;
     /// - the mm is released (`UVM_VA_SPACE_MM_STATE_RELEASED`): `UVM_MM_INITIALIZE` and
     ///   `UVM_REGISTER_GPU_VASPACE` answer `NV_ERR_PAGE_TABLE_NOT_AVAIL` from then on.
     ///
@@ -1349,7 +1350,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     /// The caller cannot keep the mm (the file that holds it is going), so a backend failure does not stop the
     /// shutdown halfway: every GPU and channel is still visited, the states are set, and the first failure is
     /// returned. A GPU whose stop could not be issued counts as not confirmed stopped ([`Self::hold_unstopped`]),
-    /// so its channels stay mapped as for [`ChannelStop::Unconfirmed`].
+    /// so its channels stay registered and mapped as for [`ChannelStop::Unconfirmed`].
     fn mm_shutdown(&mut self, backend: &mut impl Backend) -> Result<(), Unavailable> {
         let mut result = Ok(());
         let mut note = |step: Result<(), Unavailable>| {
@@ -1376,8 +1377,9 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             let Some(gpu) = self.channels[index].as_ref().map(|channel| channel.gpu) else {
                 continue;
             };
-            let keep = self.unstopped_gpus >> gpu & 1 != 0;
-            note(self.detach_channel(backend, index, keep));
+            if self.unstopped_gpus >> gpu & 1 == 0 {
+                note(self.detach_channel(backend, index, false));
+            }
         }
         self.mm_state = MmState::Released;
         result
