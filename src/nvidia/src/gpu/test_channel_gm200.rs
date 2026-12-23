@@ -525,7 +525,7 @@ pub fn build_push_words<F: FnMut(u32)>(
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
         }
-        1 | 9 | 10 | 11 => {
+        1 | 9 | 10 | 11 | 15 => {
             for veid in (0..64u32).rev() {
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
@@ -753,6 +753,7 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
             12 => directory_bytes_at(0x0800_0000, BIG_PAGE_SHIFT),
             13 => directory_bytes_at(0x4000_0000, BIG_PAGE_SHIFT),
             14 => directory_bytes_at(0x8000_0000, BIG_PAGE_SHIFT),
+            15 => directory_bytes_at(0x1_0000_0000, BIG_PAGE_SHIFT),
             _ => directory_bytes(BIG_PAGE_SHIFT),
         };
         let dir = alloc_zeroed(e, dir_bytes)?;
@@ -879,6 +880,7 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
             12 => 0x0800_0000,
             13 => 0x4000_0000,
             14 => 0x8000_0000,
+            15 => 0x1_0000_0000,
             _ => 0,
         },
         instance_block: inst,

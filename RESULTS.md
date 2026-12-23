@@ -1120,3 +1120,8 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   Variant11 (PDE60) and variant12 (PDE2) failures are therefore invalid as
   VA-threshold evidence. Fixed (va_base-aware start, mirror directory_entry).
   Rerun variant11 for a true read.
+
+### Probe47-fix (fec46418, module 2026-12-23-1531) — PDE60 passes with fixed Space
+- Variant11 (va_base 0xf0000000) PASSES after the writes() va_base fix.
+  VA-layout theory dead. Remaining >4GiB sub-theory (bundle VA bit32+):
+  variant15 (va_base 0x100000000, PDE256) tests it.
