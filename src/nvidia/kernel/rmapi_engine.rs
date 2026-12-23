@@ -7643,6 +7643,35 @@ impl Engine for LiveEngine {
                 self.note(0x4d58_0bd6, after);
             }
         }
+        // Probe34 (2026-12-23): dump instance limit/WFI/method-buffer words;
+        // widen VA limit hi if short (libcuda VAs reach 0x2_00000000, test
+        // Space VAs are tiny — limit hi word was never dumped).
+        // Notes 0x4d58_0c90+i = inst+[0x208,0x20c,0x210,0x214,0x220,0x224,0x2a0,
+        // 0x2a4,0x84,0xf8]; 0x4d58_0c9c = old limit hi, 0x4d58_0c9d = new hi
+        // written (0 = none needed).
+        {
+            for (i, off) in [
+                0x208u64, 0x20c, 0x210, 0x214, 0x220, 0x224, 0x2a0, 0x2a4, 0x84, 0xf8,
+            ]
+            .iter()
+            .enumerate()
+            {
+                let w = self.pramin_read32(instance.address + off);
+                self.note(0x4d58_0c90 + i as u32, w);
+            }
+            let lo = self.pramin_read32(instance.address + 0x208);
+            let hi = self.pramin_read32(instance.address + 0x20c);
+            self.note(0x4d58_0c9c, hi);
+            let limit64 = (u64::from(hi) << 32) | u64::from(lo);
+            if limit64 < 0x2_0000_0000 {
+                self.pramin_write32(instance.address + 0x208, 0xffff_ffff);
+                self.pramin_write32(instance.address + 0x20c, 0xff);
+                self.flush_bus();
+                self.note(0x4d58_0c9d, 0xff);
+            } else {
+                self.note(0x4d58_0c9d, 0);
+            }
+        }
         status::OK
     }
 
