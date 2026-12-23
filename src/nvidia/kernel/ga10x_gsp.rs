@@ -2510,6 +2510,12 @@ impl Ga10xGsp {
 
     #[inline(never)]
     fn push(&mut self, function: u32, payload: &[u8], rpc_seq: u32) -> Result<(), i32> {
+        self.push_until(function, payload, rpc_seq, None)
+    }
+
+    /// [`Self::push`], waiting for command-queue room until `deadline` (`now_ns`) instead of up to a second per
+    /// element run; ETIMEDOUT, with nothing published, when there is none by then.
+    fn push_until(&mut self, function: u32, payload: &[u8], rpc_seq: u32, deadline: Option<u64>) -> Result<(), i32> {
         // This path boots 580 firmware, which only accepts the legacy element header.
         let abi = RPC_ABI;
         if payload.len() > fw::max_rpc_payload(abi) {
@@ -2526,7 +2532,7 @@ impl Ga10xGsp {
         }
         let (mut off, mut left) = (0usize, len);
         while left > 0 {
-            let end = now_ns() + 1_000_000_000;
+            let end = deadline.unwrap_or_else(|| now_ns() + 1_000_000_000);
             let free = loop {
                 let rptr = self.shm_rd32(q.cmdq_read_ptr()) % cnt;
                 let mut free = rptr + cnt - wptr - 1;
@@ -2788,7 +2794,7 @@ impl Ga10xGsp {
             // an `ECC_NOTIFIER_WRITE_ACK` the event asked for goes now, as stock's handler sends it from within the
             // receive poll (`_kgspRpcRCTriggered`, `_kgspRpcEccPossibleErrFastPath`), also while GSP_INIT_DONE is
             // awaited; one held behind queued RCs still waits for them (the element scratch is free again here)
-            self.flush_async();
+            self.flush_ecc_acks_in_poll();
         }
     }
 }
@@ -3324,6 +3330,11 @@ impl Ga10xGsp {
     /// (`_issueRpcAsync`). Called once the message has been handled (the element scratch is free again), and by the
     /// event pass for the requests that waited behind RCs. The first failed send ends the call.
     pub(crate) fn flush_async(&mut self) {
+        self.flush_async_until(None);
+    }
+
+    /// [`Self::flush_async`], waiting for command-queue room only until `deadline` (`now_ns`).
+    fn flush_async_until(&mut self, deadline: Option<u64>) {
         if !self.ecc_ack_owed() {
             return;
         }
@@ -3332,7 +3343,7 @@ impl Ga10xGsp {
             return;
         };
         while self.ecc_ack_owed() {
-            let Err((e, published)) = self.send_async(f, &[]) else {
+            let Err((e, published)) = self.send_async(f, &[], deadline) else {
                 self.ecc_acks_owed -= 1;
                 self.ecc_ack_tries = 0;
                 self.ecc_ack_failed = false;
@@ -3376,6 +3387,19 @@ impl Ga10xGsp {
         }
     }
 
+    /// From within a receive poll (`wait`, `drain_gmc`), right after the event that asked for an ack: stock's handler
+    /// sends it there. It takes only the room the command queue has now, so it never spends the awaited reply's time;
+    /// without room, or after a failed try, the ack is left to the flush after the wait and the deferred event pass,
+    /// as [`Self::flush_new_ecc_acks`] does.
+    fn flush_ecc_acks_in_poll(&mut self) {
+        if !self.ecc_ack_failed {
+            self.flush_async_until(Some(now_ns()));
+        } else if self.ecc_ack_owed() {
+            // SAFETY: as in `flush_new_ecc_acks`.
+            unsafe { nv_rs_rmapi_engine_events_later() };
+        }
+    }
+
     /// Whether an `ECC_NOTIFIER_WRITE_ACK` is owed and can be sent now ([`Self::flush_async`]).
     pub(crate) fn ecc_ack_owed(&self) -> bool {
         self.ecc_acks_owed != 0 && self.running && !self.fatal
@@ -3386,7 +3410,7 @@ impl Ga10xGsp {
     /// did not reach the queue. On the 580 framing that is every failure: [`Self::push`] publishes the element with the
     /// command queue's write pointer, its last step that can fail.
     #[inline(never)]
-    fn send_async(&mut self, function: u32, tx: &[u8]) -> Result<(), (i32, bool)> {
+    fn send_async(&mut self, function: u32, tx: &[u8], deadline: Option<u64>) -> Result<(), (i32, bool)> {
         if !self.running || self.fatal {
             return Err((ENODEV, false));
         }
@@ -3394,9 +3418,9 @@ impl Ga10xGsp {
         self.rpc_seq = self.rpc_seq.wrapping_add(1);
         if self.gmc {
             let max = (gsp_gmc::gmc::max_rpc_size() as usize).min(fw::MAX_ELEMENT_BYTES - ELEM_PAYLOAD);
-            self.push_gmc_record(function, tx, seq, max, None)?;
+            self.push_gmc_record(function, tx, seq, max, deadline)?;
         } else {
-            self.push(function, tx, seq).map_err(|e| (e, false))?;
+            self.push_until(function, tx, seq, deadline).map_err(|e| (e, false))?;
         }
         self.mark_stale(function, seq);
         Ok(())
@@ -6118,7 +6142,7 @@ impl Ga10xGsp {
                 StatusRecord::RpcEvent { function, .. } => {
                     self.rpc_event_gmc(function)?;
                     // an ack the event asked for goes now, as in `wait` (the element scratch is free again)
-                    self.flush_async();
+                    self.flush_ecc_acks_in_poll();
                 }
                 StatusRecord::GmcEvent { command, size } => self.gmc_event_gmc(command, size)?,
                 StatusRecord::OversizedGmcEvent { command, size } => {
