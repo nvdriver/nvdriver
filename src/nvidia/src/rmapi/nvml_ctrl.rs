@@ -7641,6 +7641,58 @@ mod tests {
     }
 
     #[test]
+    fn fan_cooler_built_falls_back_when_the_later_perf_token_is_unreadable() {
+        let mut prom = [0u8; 0x1008];
+        // The earlier P token describes a passive cooler. The later one starts on the next page.
+        prom[0xff8..0x1000].copy_from_slice(&[b'P', 2, 0x9c, 0, 0, 2, 0, 0]);
+        prom[0x1000..0x1008].copy_from_slice(&[b'P', 2, 0x9c, 0, 0x80, 2, 0, 0]);
+        prom[0x258..0x25c].copy_from_slice(&0x300u32.to_le_bytes());
+        prom[0x2d8..0x2dc].copy_from_slice(&0x340u32.to_le_bytes());
+        prom[0x300..0x305].copy_from_slice(&[0x10, 4, 0x16, 1, 0]);
+        prom[0x340..0x345].copy_from_slice(&[0x10, 4, 0x16, 1, 2]);
+        bit_header_at(&mut prom, 0xfec, 12, 8, 1, true);
+        assert_eq!(
+            try_read_prom_vbios_fan_cooler_built(try_prom_reader(&prom)),
+            Some(false)
+        );
+        bit_header_at(&mut prom, 0xfec, 12, 8, 2, true);
+
+        let mut page = [0; 0x1000];
+        let mut cache = CachedPromPage::new(&mut page);
+        let unreadable = PROM_BASE + 0x1000;
+        let mut acpi_attempted = false;
+        let acpi = try_read_prom_vbios_fan_cooler_built(|addr| {
+            cache.try_read32(addr, |offset, data| {
+                if offset == 0x1000 {
+                    assert_eq!(addr, unreadable);
+                    acpi_attempted = true;
+                    return false;
+                }
+                assert_eq!(offset, 0);
+                data.copy_from_slice(&prom[..0x1000]);
+                true
+            })
+        });
+        assert!(acpi_attempted);
+        assert_eq!(acpi, None);
+        assert_eq!(
+            acpi.or_else(|| try_read_prom_vbios_fan_cooler_built(try_prom_reader(&prom))),
+            Some(true)
+        );
+
+        let mut read_bar0 = prom_reader(&prom);
+        let mut bar0_attempted = false;
+        let built = acpi.or_else(|| {
+            try_read_prom_vbios_fan_cooler_built(|addr| {
+                bar0_attempted |= addr == unreadable;
+                (addr != unreadable).then(|| read_bar0(addr))
+            })
+        });
+        assert!(bar0_attempted);
+        assert_eq!(built, None);
+    }
+
+    #[test]
     fn read_prom_vbios_volt_pwm_v50_parses_gm200_and_decodes_live_vid0() {
         // Exact MSI GTX 980 Ti GAMING 6G (GM200, VBIOS 84.00.36.00.07) Voltage Device Table 5.0
         // header (29 bytes) at BIT 'P' slot +0x0c.
