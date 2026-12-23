@@ -5829,30 +5829,42 @@ impl LiveEngine {
                     // (0x400500 bits 0+16, _nv033529rm), read trap regs,
                     // write-back-clear intr. Service at most 4 traps per poll
                     // (libcuda spins in RM_CONTROL, polls are frequent).
-                    // Notes: 0x4d58_0c90 = services, 0c91 = last trap addr,
-                    // 0c92 = last trap data.
+                    // Notes: 0x4d58_0c10 = services, 0c11 = last trap addr,
+                    // 0c12 = last trap data. Probe41: gate widened from
+                    // method==0x248 to ANY new trap ((addr,data) changed
+                    // since last service) — libcuda's first trap is at
+                    // SET_OBJECT (method 0, 0x80070000), probe40 never fired.
                     {
                         use core::sync::atomic::{AtomicU32, Ordering};
                         static TRAP_SERVICES: AtomicU32 = AtomicU32::new(0);
+                        static LAST_TA: AtomicU32 = AtomicU32::new(0);
+                        static LAST_TD: AtomicU32 = AtomicU32::new(0);
                         for _ in 0..4 {
                             let ta = self.rd32(0x40_0704);
-                            if ta == 0 || ((ta >> 2) & 0xfff) != 0x92 {
+                            if ta == 0 {
+                                break;
+                            }
+                            let td = self.rd32(0x40_0708);
+                            if ta == LAST_TA.load(Ordering::Relaxed)
+                                && td == LAST_TD.load(Ordering::Relaxed)
+                            {
                                 break;
                             }
                             let cur = self.rd32(0x40_0500);
                             self.wr32(0x40_0500, cur & !0x10001);
-                            let td = self.rd32(0x40_0708);
                             let intr = self.rd32(0x40_0100);
                             if intr != 0 {
                                 self.wr32(0x40_0100, intr);
                             }
                             self.wr32(0x40_0500, cur | 0x10001);
+                            LAST_TA.store(ta, Ordering::Relaxed);
+                            LAST_TD.store(td, Ordering::Relaxed);
                             self.note(
-                                0x4d58_0c90,
+                                0x4d58_0c10,
                                 TRAP_SERVICES.fetch_add(1, Ordering::Relaxed) + 1,
                             );
-                            self.note(0x4d58_0c91, ta);
-                            self.note(0x4d58_0c92, td);
+                            self.note(0x4d58_0c11, ta);
+                            self.note(0x4d58_0c12, td);
                         }
                         self.flush_bus();
                     }

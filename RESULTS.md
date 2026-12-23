@@ -1059,3 +1059,8 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   reads 0 throughout; service works via trap-reg polling.
 - Probe40: same service loop in the poll path (service_interrupts) for the
   libcuda channel — expect cuCtxCreate to complete.
+
+### Probe40 (2854e1cf, module 2026-12-23-1444) — poll trap service gate too narrow
+- Poll service gated method==0x248 never fired for libcuda: first trap is at
+  SET_OBJECT (0x80070000/data0). Probe41 widens gate to any new trap
+  ((addr,data) changed), notes moved to 0x4d58_0c10-12.
