@@ -1,12 +1,12 @@
 # Field report: GeForce GTX 1060 Mobile / Max-Q (GP106M, `10de:1c20`, 6 GiB GDDR5), Dell Optimus laptop, Ubuntu 26.04.1 LTS kernel 7.0.0-48-generic
 
-Status: **observed on bare-metal physical silicon, 2026-12-21.**
-Primary results below are on **bare `master` (`c06e2d4e`)** and on an A/B cherry-pick of PR `#2104` (`cad3329f`) onto `c06e2d4e`: module load, PCI/DMA preparation, first-open hardware inventory, `nvidia-smi` (`6144 MiB`, `P8`), `cuInit`, `cuDeviceTotalMem` (`5632 MiB`), and clean unbind/`rmmod` succeed with zero Xid/DMAR/Oops/BUG events; `cuDevicePrimaryCtxRetain` fails with `999` (`CUDA_ERROR_UNKNOWN`) on bare `master` because SEC2 ACR returns `MAILBOX0=0x29` (`4c470006`) and the remaining GP106M bring-up PRs (`#1607`, `#1611`, `#1620`, `#1987`) are not yet merged.
+Status: **replacement hardware execution on bare-metal physical silicon, 2026-12-21.**
+Primary results below are on **bare `master` (`c06e2d4e`)** and on an A/B cherry-pick of PR `#2104` (`cad3329f`) onto `c06e2d4e` (replacement hardware execution with `nvidia_rs.ko`): module load, PCI/DMA preparation, first-open hardware inventory, `nvidia-smi` (`6144 MiB`, `P8`), `cuInit`, `cuDeviceTotalMem` (`5632 MiB`), and clean unbind/`rmmod` succeed with zero Xid/DMAR/Oops/BUG events. Both runs reach the same observed failure boundary at `cuDevicePrimaryCtxRetain`, which returns `999` (`CUDA_ERROR_UNKNOWN`) following `RM_CONTROL cmd=0xa06c0101 status=0x65` (`4c4700de=00000000`, `4c4700df=00100009`), alongside SEC2 ACR returning `MAILBOX0=0x29` (`4c470006`) and FECS context-size discovery falling back to `0x180000` (`4c470004`). Because these runs do not isolate individual missing components, any causal link between this failure boundary and SEC2 ACR, the open GP106M bring-up PRs (`#1607`, `#1611`, `#1620`, `#1987`), or local LS FECS/GPCCS bring-up changes is an unverified hypothesis rather than a demonstrated root cause.
 
-A clearly separated **Stacked GP106M Bring-Up Reference (NOT `master`)** section at the bottom records what the same physical silicon reaches on a local branch carrying those open PRs plus signed-PMU / LS FECS-GPCCS bring-up, to document the remaining gap from `master` to full GP106M CUDA compute.
+A clearly separated **Stacked GP106M Bring-Up Reference (NOT `master`)** section at the bottom records what the same physical silicon reaches on a local branch carrying those open PRs plus additional local signed-PMU / LS FECS-GPCCS bring-up changes, purely as unisolated hardware context.
 
-Evidence categories follow repository conventions:
-- `[O]` = observed directly on physical GP106M silicon.
+Evidence categories follow `AGENTS.md §1.3` strictly:
+- `replacement hardware execution` = observed directly on physical GP106M silicon running `nvidia_rs.ko` (kept strictly separate from stock original-driver `[T]`/`[O]` categories, which are not reported here).
 - `[A]` = derived from repository source inspection.
 - `[E]` = executed offline (unit tests, codegen/IBT module gate).
 
@@ -40,7 +40,7 @@ Redacted: hostnames, user names, local paths, GPU UUID, serial numbers.
 
 ---
 
-## Bare `master` (`c06e2d4e`) & PR `#2104` A/B Results `[O]` / `[E]`
+## Bare `master` (`c06e2d4e`) & PR `#2104` A/B Results (replacement hardware execution / `[E]`)
 
 Full public run notes were recorded on [PR #2104](https://github.com/nvdriver/nvdriver/pull/2104#issuecomment-7927663554) (2026-12-21).
 
@@ -49,7 +49,7 @@ Full public run notes were recorded on [PR #2104](https://github.com/nvdriver/nv
 - `make modules` + `tools/check_kernel_module.py`: PASS (`largest_stack: 1016`, `0` GOT relocations, `0` `memcpy`/`memset`/`memmove`, `0` SIMD/x87).
 - `gpu::legacy_hal::tests::legacy_start_does_not_push_fecs_halt_pipeline` (on `c06e2d4e` + `cad3329f`): PASS (`1 passed; 0 failed`).
 
-### Bare-metal silicon comparison `[O]`
+### Bare-metal silicon comparison (replacement hardware execution)
 
 | Check | Control: bare `master` (`c06e2d4e`) | Test: `c06e2d4e` + `#2104` (`cad3329f`) |
 |---|---|---|
@@ -64,7 +64,7 @@ Full public run notes were recorded on [PR #2104](https://github.com/nvdriver/nv
 | Runtime control failure (`open_trace`) | `4c4700de=00000000`, `4c4700df=00100009`, `RM_CONTROL cmd=0xa06c0101 status=0x65` | Byte-for-byte identical |
 | Clean PCI unbind + `rmmod` | PASS (`rc=0`), 0 Xid/DMAR/Oops/BUG/`retirement failed` | PASS (`rc=0`), 0 Xid/DMAR/Oops/BUG/`retirement failed` |
 
-### Key bare-metal hardware inventory observations `[O]`
+### Key bare-metal hardware inventory observations (replacement hardware execution)
 
 From first-open `hardware_inventory=1` on `0000:01:00.0`:
 - `0x000000` (`NV_PMC_BOOT_0`): `0x136000a1`
@@ -73,9 +73,9 @@ From first-open `hardware_inventory=1` on `0000:01:00.0`:
 - `0x088008` (`NV_XVE_REV_ID`): `0x030000a1`
 - `0x022700..0x022718` (`NV_PTOP_DEVICE_INFO`): `0x8006183e`, `0x80000003`, `0x00400005`, `0x9c028c3e`, `0x8000004f`, `0x001040ad`, `0xa0030e3e`
 
-### Scope note on `#2104` `[O]` / `[A]`
+### Scope note on `#2104` (replacement hardware execution / `[A]`)
 
-Because `gp10x.fw` SEC2 ACR returned `MAILBOX0=0x29` (`4c470006`) and bare `master` does not yet boot LS FECS/GPCCS on GP106M, FECS context size discovery fell back to `0x180000` (`4c470004=00180000`), so the `fecs_size >= 0x1000` branch modified by `#2104` was not exercised on bare `master` (same caveat as GM107).
+On both bare `master` and `master` + `#2104`, SEC2 ACR returned `MAILBOX0=0x29` (`4c470006`) and FECS context-size discovery fell back to `0x180000` (`4c470004=00180000`), so live LS FECS/GPCCS bring-up was not reached on bare `master` and the hardware FECS-boot path exercised by `#2104` was not isolated in this A/B run (same caveat noted for GM107).
 
 ---
 
@@ -97,7 +97,7 @@ Pieces from GP106M bring-up are split into small single-topic PRs against `maste
 
 ---
 
-## Stacked GP106M Bring-Up Reference (NOT bare `master`) `[O]`
+## Stacked GP106M Bring-Up Reference (NOT bare `master`, replacement hardware execution)
 
 On a separate local development branch stacking the four open PRs above (`#1607`, `#1611`, `#1620`, `#1987`) together with local GP106M signed-PMU / LS FECS-GPCCS bring-up on this same physical laptop (`0000:01:00.0`, `10de:1c20`, kernel `7.0.0-48-generic`), the following behaviors were observed live on silicon:
 
