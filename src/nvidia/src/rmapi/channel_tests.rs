@@ -8854,3 +8854,95 @@ fn first_rm_gr_alloc_snapshots_had_rm_gr_ctx_after_retained_cleanup() {
         "failed first RM GR alloc after retained cleanup leaked newly created RM GR context"
     );
 }
+
+#[test]
+fn uvm_pinned_external_sibling_defers_shared_gr_ctx_release_until_unpin() {
+    let mut world = World::new();
+    world.engine.default_pdb = Some(DIRECTORY.address);
+    let client = world.client;
+    let rm_space = 0x5c00_7200;
+    let tsg = 0x5c00_7201;
+    let share_a = 0x5c00_7205;
+    let share_b = 0x5c00_7206;
+    let ch_a = 0x5c00_7202;
+    let ch_b = 0x5c00_7203;
+    let obj_a = 0x5c00_7204;
+
+    assert_eq!(
+        world
+            .alloc(DEVICE, rm_space, vaspace::CLASS_VASPACE, &[0u8; 0x38])
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(DEVICE, tsg, channel::CLASS_GROUP, &group_params(0, 0, 1))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                tsg,
+                share_a,
+                channel::CLASS_SHARE,
+                &share_params(rm_space, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                tsg,
+                share_b,
+                channel::CLASS_SHARE,
+                &share_params(SPACE, 1, 0)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(tsg, ch_a, &ChannelParams::workload(0, rm_space, share_a))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(tsg, ch_b, &ChannelParams::workload(1, SPACE, share_b))
+            .0,
+        0
+    );
+    assert_eq!(world.alloc(ch_a, obj_a, channel::CLASS_3D_VOLTA, &[]).0, 0);
+    let gid = world.node.classes.channels.group(client, tsg).unwrap().id;
+    assert!(world.engine.rm_active_groups.contains(&gid));
+
+    // Native UVM registers external sibling B without allocating a GR object on B.
+    let tok = world
+        .node
+        .classes
+        .channels
+        .uvm_pin_native(client, ch_b)
+        .unwrap();
+
+    // Freeing A's GR object still evicts RM siblings, but keeps the shared TSG GR context
+    // reserved while B remains UVM-pinned.
+    assert_eq!(world.free(obj_a), 0);
+    assert!(world.engine.rm_bound_channels.is_empty());
+    assert!(
+        world.engine.rm_active_groups.contains(&gid),
+        "shared TSG GR context was released while external sibling remained UVM-pinned"
+    );
+
+    // Releasing B's UVM pin finally releases the deferred TSG GR context cleanly.
+    world
+        .node
+        .classes
+        .channels
+        .uvm_unpin_with_engine(&mut world.engine, tok);
+    assert!(
+        !world.engine.rm_active_groups.contains(&gid),
+        "shared TSG GR context was not released after final UVM sibling unpinned"
+    );
+}

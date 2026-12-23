@@ -2225,6 +2225,8 @@ pub struct UvmPin {
     pub handle: u32,
     pub gpu: u32,
     pub address: u64,
+    pub group_id: u32,
+    pub holds_gr_ctx: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2383,6 +2385,8 @@ impl<A: RmAlloc> Table<A> {
             handle,
             gpu: ch.gpu,
             address: ch.instance.address,
+            group_id: ch.group_id,
+            holds_gr_ctx: ch.runlist == 0,
         };
         match self.uvm_pins.insert(pin) {
             Some(_) => status::OK,
@@ -2434,37 +2438,44 @@ impl<A: RmAlloc> Table<A> {
             .find(|p| p.retained == retained)
     }
 
-    /// Drops the pin of UVM retain `retained` and returns any retired instance block
-    /// whose final pin just ended so the caller can return it to the engine pool.
-    /// Reclaims any unused reservation when release precedes channel retirement.
-    pub fn uvm_unpin(&mut self, retained: u64) -> Option<(u32, u32, Instance)> {
+    fn uvm_unpin_inner(
+        &mut self,
+        retained: u64,
+    ) -> Option<(u32, u32, bool, Option<(u32, Instance)>)> {
         let mut removed = None;
         for slot in self.uvm_pins.iter_mut() {
             if let Some(p) = *slot
                 && p.retained == retained
             {
                 *slot = None;
-                removed = Some((p.gpu, p.address));
+                removed = Some((p.gpu, p.address, p.group_id, p.holds_gr_ctx));
             }
         }
-        let (gpu, address) = removed?;
-        if self.uvm_pinned(gpu, address) {
-            return None;
-        }
-        for slot in self.deferred_instances.iter_mut() {
-            if let Some(d) = *slot
-                && d.gpu == gpu
-                && d.instance.address == address
-            {
-                *slot = None;
-                return if d.retired {
-                    Some((d.gpu, d.id, d.instance))
-                } else {
-                    None
-                };
+        let (gpu, address, group_id, holds_gr_ctx) = removed?;
+        let mut retired_inst = None;
+        if !self.uvm_pinned(gpu, address) {
+            for slot in self.deferred_instances.iter_mut() {
+                if let Some(d) = *slot
+                    && d.gpu == gpu
+                    && d.instance.address == address
+                {
+                    *slot = None;
+                    if d.retired {
+                        retired_inst = Some((d.id, d.instance));
+                    }
+                    break;
+                }
             }
         }
-        None
+        Some((gpu, group_id, holds_gr_ctx, retired_inst))
+    }
+
+    /// Drops the pin of UVM retain `retained` and returns any retired instance block
+    /// whose final pin just ended so the caller can return it to the engine pool.
+    /// Reclaims any unused reservation when release precedes channel retirement.
+    pub fn uvm_unpin(&mut self, retained: u64) -> Option<(u32, u32, Instance)> {
+        self.uvm_unpin_inner(retained)
+            .and_then(|(gpu, _, _, inst)| inst.map(|(id, instance)| (gpu, id, instance)))
     }
 
     /// Discards deferred channel instance records for `gpu` on runtime deactivation so
@@ -2477,12 +2488,37 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
-    /// Drops the pin of UVM retain `retained` and recycles any retired instance block
-    /// through `engine` once the last pin on `(gpu, address)` ends.
+    /// Drops the pin of UVM retain `retained`, recycles any retired instance block
+    /// through `engine` once the last pin on `(gpu, address)` ends, and releases any
+    /// deferred TSG GR context once the final UVM context holder for `(gpu, group_id)` ends.
     pub fn uvm_unpin_with_engine(&mut self, engine: &mut dyn Engine, retained: u64) {
-        if let Some((gpu, ch_id, inst)) = self.uvm_unpin(retained) {
-            engine.instance_free(gpu, ch_id, inst);
+        if let Some((gpu, group_id, holds_gr_ctx, retired_inst)) = self.uvm_unpin_inner(retained) {
+            if let Some((ch_id, inst)) = retired_inst {
+                engine.instance_free(gpu, ch_id, inst);
+            }
+            if holds_gr_ctx && !self.group_has_deferred_ctx_holder(gpu, group_id) {
+                let live_group = self
+                    .groups
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .find(|g| g.gpu == gpu && g.id == group_id);
+                if !live_group.is_some_and(|g| self.has_group_gr_object(g.client, g.handle)) {
+                    engine.release_group_rm_gr_ctx(gpu, group_id, self);
+                }
+            }
         }
+    }
+
+    fn has_uvm_gr_ctx_pin(&self, gpu: u32, group_id: u32) -> bool {
+        self.uvm_pins
+            .iter()
+            .flatten()
+            .any(|p| p.gpu == gpu && p.holds_gr_ctx && p.group_id == group_id)
+    }
+
+    fn group_has_deferred_ctx_holder(&self, gpu: u32, group_id: u32) -> bool {
+        self.has_retiring_group_member(gpu, group_id) || self.has_uvm_gr_ctx_pin(gpu, group_id)
     }
 
     fn uvm_pinned(&self, gpu: u32, address: u64) -> bool {
@@ -2617,7 +2653,7 @@ impl<A: RmAlloc> Table<A> {
                     .iter()
                     .flatten()
                     .any(|group| group.gpu == gpu && group.id == *id)
-                && !self.has_retiring_group_member(gpu, *id)
+                && !self.group_has_deferred_ctx_holder(gpu, *id)
         })
     }
 
@@ -2757,8 +2793,10 @@ impl<A: RmAlloc> Table<A> {
         // Keep the group's fault method buffers mapped until every unretired
         // member channel has confirmed retirement so CE_SHIM cannot fault or
         // alias recycled BAR2 slots while a bound channel is still draining.
-        if !self.has_retiring_group_member(group.gpu, group.id) {
+        if !self.group_has_deferred_ctx_holder(group.gpu, group.id) {
             engine.release_group_rm_gr_ctx(group.gpu, group.id, self);
+        }
+        if !self.has_retiring_group_member(group.gpu, group.id) {
             engine.method_buffers_free(group.gpu, group.id);
             engine.method_buffers_reuse(group.gpu, group.method_buffers);
         }
@@ -3964,7 +4002,7 @@ impl<A: RmAlloc> Table<A> {
             engine.retry_retained_rm_gr_ctxs(ch_gpu, self);
             let had_rm_gr_ctx = first_rm_in_group && engine.has_active_rm_gr_ctx(ch_gpu, group.id);
             let release_on_rollback = (first_in_group || (first_rm_in_group && !had_rm_gr_ctx))
-                && !self.has_retiring_group_member(ch_gpu, group.id);
+                && !self.group_has_deferred_ctx_holder(ch_gpu, group.id);
             let primary = GrObject {
                 group: group.id,
                 channel: ch_id,
@@ -4080,7 +4118,7 @@ impl<A: RmAlloc> Table<A> {
             .space(client, channel.space)
             .is_ok_and(|space| space.space.externally_owned);
         let last_rm = !external_space && !self.has_group_rm_gr_object(client, channel.group);
-        let release_rm_ctx = last && !self.has_retiring_group_member(channel.gpu, group.id);
+        let release_rm_ctx = last && !self.group_has_deferred_ctx_holder(channel.gpu, group.id);
         if last_rm {
             for other in self
                 .members(client, channel.group)
@@ -5867,7 +5905,7 @@ impl<A: RmAlloc> Table<A> {
                     .flatten()
                     .copied()
                     .find(|g| g.gpu == ch.gpu && g.id == gid);
-                if !self.has_retiring_group_member(ch.gpu, gid)
+                if !self.group_has_deferred_ctx_holder(ch.gpu, gid)
                     && !live_group.is_some_and(|g| self.has_group_gr_object(g.client, g.handle))
                 {
                     engine.release_group_rm_gr_ctx(ch.gpu, gid, self);

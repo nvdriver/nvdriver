@@ -6402,6 +6402,7 @@ impl LiveEngine {
         // instead of faulting with NV_PGRAPH_INTR_FECS_ERROR (0x80000) on later preemption.
         let disabled = self.disable_checked(channel);
         let mut preempted = self.preempt_group_checked(gpu, group);
+        let mut partial_wfi_clear = false;
         if disabled == status::OK && preempted == status::OK {
             // Every access checked: a WFI pointer write or flush that failed is no stop.
             let cleared = self.pramin_write32_checked(instance.address + 0x210, 0x4).is_ok()
@@ -6409,12 +6410,33 @@ impl LiveEngine {
                 && self.flush_bus_checked().is_ok();
             if !cleared {
                 preempted = status::INVALID_STATE;
+                partial_wfi_clear = true;
             }
         }
         let st = if disabled != status::OK { disabled } else { preempted };
         if st == status::OK {
             self.bound_gr_instances
                 .retain_unordered(|b| !(b.channel == channel && b.instance_addr == instance.address));
+        } else if partial_wfi_clear {
+            let mut quarantined = false;
+            for b in self.bound_gr_instances.iter_mut() {
+                if b.channel == channel
+                    && b.instance_addr == instance.address
+                    && b.instance_aperture == instance.aperture
+                {
+                    b.evict_pending = true;
+                    b.wfi_cleared = false;
+                    b.wfi_restored = false;
+                    b.wfi_may_be_torn = true;
+                    b.disable_confirmed = true;
+                    b.rollback_enable_on_preempt_fail = false;
+                    quarantined = true;
+                }
+            }
+            if quarantined {
+                #[cfg(not(nv_rs_edu_guest))]
+                crate::uvm_interface_ffi::queue_backing_reclaim();
+            }
         }
         st
     }
@@ -28790,6 +28812,55 @@ mod tests {
                     && !b.wfi_may_be_torn
             }));
             // Freeing `O1` cleans up the restored binding and releases group 4 cleanly.
+            eng.gr_object_free(gpu_id, &obj_en);
+            assert!(eng.bound_gr_instances.is_empty());
+            assert!(eng.group_id_available(gpu_id, 4));
+
+            // (10a-evict) Partial WFI clear in `evict_ctx_checked` (0x210 clears, 0x214 fails)
+            //             must preserve `Engine::evict_ctx == OK` while quarantining the RM
+            //             binding (`evict_pending`, `wfi_may_be_torn`, `disable_confirmed`) so
+            //             `enable` refuses to resume with a torn WFI pointer until recovery repairs it.
+            assert_eq!(eng.gr_object_alloc(gpu_id, &obj_en), status::OK);
+            assert_eq!(eng.enable(gpu_id, obj_en.channel, obj_en.instance), status::OK);
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch10)), Ok(1));
+            mock.with(|m| {
+                m.fail_write_phys = Some(inst1 + 0x214);
+                m.fail_write_remaining = Some(1);
+            });
+            assert_eq!(eng.evict_ctx(gpu_id, 4, obj_en.channel, obj_en.instance), status::OK);
+            assert!(eng.bound_gr_instances.iter().any(|b| {
+                b.channel == obj_en.channel
+                    && b.instance_addr == inst1
+                    && b.evict_pending
+                    && b.wfi_may_be_torn
+                    && b.disable_confirmed
+            }));
+            assert_eq!(
+                eng.enable(gpu_id, obj_en.channel, obj_en.instance),
+                status::STATE_IN_USE,
+                "enable must refuse to resume a channel whose WFI clear partially failed"
+            );
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch10)), Ok(0));
+            mock.with(|m| {
+                m.fail_write_phys = None;
+                m.fail_write_remaining = None;
+            });
+            eng.retry_retained_rm_gr_ctxs(gpu_id, &SurvivingGrOwner);
+            assert_eq!(
+                eng.pramin_read32(inst1 + 0x210),
+                ((ctx_va as u32) & !0xfff) | 0x4
+            );
+            assert_eq!(
+                eng.pramin_read32(inst1 + 0x214),
+                ((ctx_va >> 32) as u32) & 0xff
+            );
+            assert_eq!(mock.with(|m| m.pci_read32(ccsr_ch10)), Ok(1));
+            assert!(eng.bound_gr_instances.iter().any(|b| {
+                b.channel == obj_en.channel
+                    && b.instance_addr == inst1
+                    && !b.evict_pending
+                    && !b.wfi_may_be_torn
+            }));
             eng.gr_object_free(gpu_id, &obj_en);
             assert!(eng.bound_gr_instances.is_empty());
             assert!(eng.group_id_available(gpu_id, 4));
