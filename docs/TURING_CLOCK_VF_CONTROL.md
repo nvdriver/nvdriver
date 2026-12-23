@@ -200,7 +200,8 @@ global write changes the target of every GPU that has no matching map entry. To 
 GPU, read the map, remove any full entry for this GPU (`0000:01:00.0`), and write the map back with
 `0000:01:00.0=<MHz>` at the end. Keep all other entries, including a short one (`01:00.0`), which also matches
 the same bus and device in other PCI domains. The last match wins (`hbm_clock.rs:2100-2126`), and a map entry
-overrides the global value.
+overrides the global value. The map is one shared value: make sure that nobody else, person or service, writes it
+between your read and your write, or their change is lost.
 
 1. **Clear the memory offset:** set `0` in `mem_clk_offset_map` and confirm the clear (below).
 2. **Then clear the GPC offset** the same way in `gpc_clk_offset_map`, and confirm it. Memory goes first
