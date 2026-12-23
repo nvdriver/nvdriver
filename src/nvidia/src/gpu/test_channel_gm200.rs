@@ -976,6 +976,14 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
     Io::write32(e, 0x40_4170, 0x12);
     let pwr = Io::read32(e, 0x40_4170);
     e.report(REPORT_COUNT, pwr);
+    // Probe26 (2026-12-23): GR_CLK_GATE_CTRL = region-6 (sw_non_ctx_load)
+    // value, written pre-submit (creation replayed it, but ctx load /
+    // channel bind may have cleared it). If CWD clock gating blocks the
+    // ref-counter drain, variant0 (VALUE change at write 65) now passes.
+    // Readback overwrites the probe24 pwr readback at REPORT_COUNT (was 0).
+    Io::write32(e, 0x40_0088, 0xe007_bfe7);
+    let clk = Io::read32(e, 0x40_0088);
+    e.report(REPORT_COUNT, clk);
     let mut submitted = true;
     for op in lfifo::encode_runlist_submit_mmio((runlist >> 12) as u32, 0, 2, RUNLIST) {
         submitted &= exec(e, op);

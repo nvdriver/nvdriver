@@ -921,3 +921,11 @@ word); disable countdown rewrite to isolate the class-swap variable.
   candidates: per-GPC GPCCS processing, FECS ctxsw mailbox path (mbx0/mbx2=1
   at stall), DS constraint regs (0x405830 is genuine GM20x REA, differs from
   GV100 trace legitimately).
+
+### Probe25 variant=3 (70883c62, 2026-12-23) — VALUE-change hazard per se
+Variant3 (VEID63 VALUE832, then VALUE831 at write #2, then fresh VEIDs)
+hangs compute-first with trap data 0x33fff = write #2. The wedge needs no
+slot fill: a VALUE-changing ref-counter update to an unconsumed VEID stalls
+the FE permanently in our bring-up (same-value rewrites drain, variant2).
+Probe26 tests GR_CLK_GATE_CTRL (0x400088=0xe007bfe7 pre-submit) as the drain
+enable.
