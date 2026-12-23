@@ -523,7 +523,7 @@ pub fn build_push_words<F: FnMut(u32)>(
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
         }
-        1 | 9 => {
+        1 | 9 | 10 => {
             for veid in (0..64u32).rev() {
                 put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
             }
@@ -1059,6 +1059,14 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         // method store is per-ctx and loaded copies start empty.
         if pb_variant != 8 {
             replay_alias_list(e, alias_list);
+        }
+        // Probe44 (2026-12-23): variant10 idles the loaded ctx 5s before the
+        // doorbell (libcuda's channel loads at bind, kicks seconds later).
+        // If idle preempt/save corrupts FE state, this now traps at SET_OBJECT.
+        if pb_variant == 10 {
+            for _ in 0..500 {
+                Io::delay_us(e, 10_000);
+            }
         }
         let gp_put = u64::from(chid) * USERD_BYTES + u64::from(lfifo::USERD_GP_PUT_OFFSET);
         let _ = e.bar1_write32(gp_put, 1);
