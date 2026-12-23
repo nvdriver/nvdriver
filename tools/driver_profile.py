@@ -165,10 +165,6 @@ def check_generation(version: str):
     if bad:
         die(f"{version}: {', '.join(bad)} are not the generation facts.json records (an interrupted or "
             f"overlapping `add`, or one by an earlier nvdriver that did not write them); run `add` for it again")
-    missing = missing_profile_fields(load(version, "facts.json"))
-    if missing:
-        die(f"{version}: facts.json has no {', '.join(missing)} (extracted by an nvdriver that did not read them "
-            f"yet); run `add` for it again from the release's source tree")
 
 
 def profile_fields() -> set:
@@ -181,7 +177,8 @@ def profile_fields() -> set:
 def missing_profile_fields(facts: dict) -> list:
     """The profile fields a release's facts lack, sorted: a release extracted before a field existed (the digests
     still match, as nothing it wrote changed) would otherwise stop the renderer at that field before any profile is
-    written."""
+    written. Checked by the Rust step only ([`generate_locked`]): comparing releases (`report`, the base `add` picks)
+    needs no profile field, and works in a checkout without the Rust profile module."""
     have = facts.get("profile", {})
     return sorted(f for f in profile_fields() if f not in have)
 
@@ -1173,6 +1170,11 @@ def generate_locked(check: bool) -> int:
     used = used_keys()
     if used is None:
         die(f"{GSP_GMC_RS.relative_to(ROOT)} is not in this checkout: the keys nvdriver uses are not known")
+    incomplete = {v: m for v in versions if (m := missing_profile_fields(load(v, "facts.json")))}
+    if incomplete:
+        die("; ".join(f"{v}: facts.json has no {', '.join(m)}" for v, m in incomplete.items())
+            + " (extracted by an nvdriver that did not read them yet): run `add` for each again from its source tree; "
+            "no profile was rendered")
     for v, keys in all_keys.items():
         for g in ("si", "sc"):
             have = {snake(k[0]) for k in keys[g]}
