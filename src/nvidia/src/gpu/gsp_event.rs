@@ -570,9 +570,10 @@ fn cstr(b: &[u8]) -> &[u8] {
 /// its channel-info fields (615.71.09 and later: `rcChannelInfoType`, `instblkAddrLo`/`Hi`, `instblkAperture`). A
 /// release that has the channel info selects its handler by it (a VF record notifies nobody, a channel is matched by
 /// its instance block in its aperture): a record without all of it is dropped, not handled as an older release's.
-/// Only the journal at the end may be missing: `rcJournalBufferSize` reads as absent (no journal), so a 580.178.04
-/// record of 44 to 47 bytes is no longer dropped for lacking it. Stock reads the record without a length check
-/// (`_kgspRpcRCTriggered`, kernel_gsp.c).
+/// Only the fields behind them may be missing, and read as absent: the staged-dump flag (`bHangDebugDumpStaged`, from
+/// 620.85.02) and the journal size (`rcJournalBufferSize`), so a 580.178.04 record of 44 to 47 bytes is no longer
+/// dropped for lacking it. A record shorter than its structure is taken from the PF only ([`rc_triggered_short_ok`]).
+/// Stock reads the record without a length check (`_kgspRpcRCTriggered`, kernel_gsp.c).
 fn rc_triggered_need(s: &Struct) -> u32 {
     [
         "mmuFaultAddrHi",
@@ -586,6 +587,16 @@ fn rc_triggered_need(s: &Struct) -> u32 {
     .map(|f| f.offset + f.size)
     .max()
     .unwrap_or(s.bytes)
+}
+
+/// Whether an `RC_TRIGGERED` payload shorter than its structure's fixed part may be decoded: only a PF record
+/// (`gfid` 0, always held as it comes before `mmuFaultAddrHi`). A short VF record is dropped as before such records
+/// were taken at all: its ChID is the VF's, so it must not pair with a PF error log of the same Xid and ChID in the Xid
+/// queue, nor spend an armed subdevice action of the PF.
+fn rc_triggered_short_ok(s: &Struct, p: &[u8]) -> bool {
+    s.field("gfid").is_some_and(|f| {
+        u64::from(f.offset) + u64::from(f.size) <= p.len() as u64 && read(p, f) == 0
+    })
 }
 
 /// Decodes event `function` with payload `p` (the bytes after the RPC message header) as `abi`'s release
@@ -608,10 +619,14 @@ pub fn decode<'a>(abi: &RpcAbi, function: u32, p: &'a [u8]) -> Event<'a> {
             // counts with its offset only: its bytes are read as far as the record holds them, and `sizeof` may add
             // padding the record does not carry (`rpc_post_event_v17_00`: `eventData` at 29, `sizeof` 32). nvidia_rs
             // read `POST_EVENT` and `OS_ERROR_LOG` that way before the layouts were extracted.
-            let need = match s.fields.last() {
-                _ if name_eq(name, "RC_TRIGGERED") => rc_triggered_need(s),
+            let fixed = match s.fields.last() {
                 Some(f) if f.size == 1 && f.count != 1 => f.offset,
                 _ => s.bytes,
+            };
+            let need = if name_eq(name, "RC_TRIGGERED") && rc_triggered_short_ok(s, p) {
+                rc_triggered_need(s)
+            } else {
+                fixed
             };
             if (p.len() as u64) < u64::from(need) {
                 return Event::Truncated {

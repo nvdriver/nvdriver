@@ -313,10 +313,11 @@ fn rc_triggered_follows_each_layout() {
     ));
 }
 
-/// A record shorter than the structure but holding the fields its handler selects by is decoded: the Xid fields
+/// A PF record shorter than the structure but holding the fields its handler selects by is decoded: the Xid fields
 /// (up to `mmuFaultAddrHi`, byte 36) and, in a layout that has it, the channel info (up to `instblkAperture`, byte 60
-/// from 615.71.09). Only the journal size may be missing, and reads as absent. Shorter than that it is dropped, so a
-/// 615 record never reaches the handler of a release without channel info.
+/// from 615.71.09). The staged-dump flag (from 620.85.02) and the journal size behind it may be missing and read as
+/// absent, also when only part of one is held. Shorter than that it is dropped, so a 615 record never reaches the
+/// handler of a release without channel info. A short VF record is dropped whatever it holds.
 #[test]
 fn rc_triggered_needs_its_xid_and_channel_info_fields() {
     let fields: &[(&str, u64)] = &[
@@ -329,47 +330,88 @@ fn rc_triggered_needs_its_xid_and_channel_info_fields() {
     let abis = core::iter::once(&base::BASE).chain(crate::profile::PROFILES.iter().map(|p| p.rpc));
     for abi in abis {
         let st = abi.layout("rpc_rc_triggered_v17_02").unwrap();
-        let full = rc_payload(abi, fields);
+        let mut f = fields.to_vec();
+        if st.field("bHangDebugDumpStaged").is_some() {
+            f.push(("bHangDebugDumpStaged", 1));
+        }
+        let full = rc_payload(abi, &f);
         let journal = st.field("rcJournalBufferSize").unwrap();
         let need = st
             .field("instblkAperture")
-            .map_or(36, |f| f.offset + f.size);
-        let short = decode(abi, 0x1004, &full[..need as usize - 1]);
+            .map_or(36, |f| f.offset + f.size) as usize;
+        let short = decode(abi, 0x1004, &full[..need - 1]);
         assert!(
-            matches!(short, Event::Truncated { need: n, .. } if n == need),
+            matches!(short, Event::Truncated { .. }),
             "{}: {short:?}",
             abi.release
         );
-        for len in [need as usize, journal.offset as usize, st.bytes as usize] {
+        let staged = st.field("bHangDebugDumpStaged");
+        let holds = |name: &str, len: usize| {
+            st.field(name)
+                .is_some_and(|f| (f.offset + f.size) as usize <= len)
+        };
+        let journal_end = (journal.offset + journal.size) as usize;
+        for len in (need..=journal_end).chain([st.bytes as usize]) {
             let e = decode(abi, 0x1004, &full[..len]);
             let Event::RcTriggered(rc) = e else {
                 panic!("{} at {len}: {e:?}", abi.release)
             };
+            let at = |what: &str| std::format!("{} at {len}: {what}", abi.release);
             assert_eq!(
                 (rc.chid, rc.except_type, rc.mmu_fault_addr),
                 (7, 31, 0x2_0000_1000),
-                "{} at {len}",
-                abi.release
+                "{}",
+                at("xid")
             );
             assert_eq!(
                 rc.journal_bytes,
-                if len == st.bytes as usize { 9 } else { 0 },
-                "{} at {len}",
-                abi.release
+                if holds("rcJournalBufferSize", len) {
+                    9
+                } else {
+                    0
+                },
+                "{}",
+                at("journal")
+            );
+            assert_eq!(
+                rc.hang_debug_dump_staged,
+                staged
+                    .filter(|_| holds("bHangDebugDumpStaged", len))
+                    .map(|_| true),
+                "{}",
+                at("staged")
             );
             assert_eq!(
                 rc.channel_info_type.is_some(),
                 st.field("rcChannelInfoType").is_some(),
                 "{}",
-                abi.release
+                at("info")
             );
             assert_eq!(
                 rc.instblk_aperture.is_some(),
                 st.field("instblkAperture").is_some(),
                 "{}",
-                abi.release
+                at("aperture")
             );
         }
+        // a VF record must hold the whole fixed part
+        let mut vf = f.clone();
+        vf.push(("gfid", 3));
+        let vf = rc_payload(abi, &vf);
+        let fixed = st.field("rcJournalBuffer").map_or(st.bytes, |f| f.offset) as usize;
+        assert!(
+            matches!(
+                decode(abi, 0x1004, &vf[..fixed - 1]),
+                Event::Truncated { .. }
+            ),
+            "{} VF",
+            abi.release
+        );
+        assert!(
+            matches!(decode(abi, 0x1004, &vf[..fixed]), Event::RcTriggered(_)),
+            "{} VF full",
+            abi.release
+        );
     }
     // 580.178.04: 36 to 47 bytes (no journal size) decode
     let p580 = rc_payload(&base::BASE, fields);
