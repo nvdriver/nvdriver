@@ -385,6 +385,28 @@ a new entry starts at SD-26.
 - **Code**: `gsp_route::fail_channels`, `ga10x_objects::write_notifier_slot`, `Ga10xGpu::quarantine_skipped_teardown`.
 - **Status**: Open.
 
+### SD-83: runtime D3 is opt-in and works only while no client has the GPU open
+
+- **Stock**: `NVreg_DynamicPowerManagement` defaults to 3: the GPU powers down after a period of inactivity on Ampere or
+  later notebooks (mode 2, fine-grained), and never elsewhere. Mode 1 (coarse-grained) powers it down while it is not
+  initialized (580.178.04 `nv-reg.h:617-638`, `:969`). In mode 2 clients stay open: their video memory is kept in
+  self-refresh or saved to system memory (`nv-reg.h:640-654`).
+- **nvdriver**: `rtd3_enable=1` (default 0) allows runtime PM at probe, with an autosuspend delay of `rtd3_delay_ms`
+  (default 500). Every open of a device node, kernel open and exported dma-buf keeps the GPU in D0, so it suspends only
+  without a client, as stock's mode 1, and `power` reports `Enabled (coarse-grained)` as stock does for that mode
+  (`dynamic-power.c:2779-2786`). The suspend stops the runtime worker and, as stock, leaves the choice of D3cold or
+  D3hot to the PCI core. A GV100 that was opened stays in D0: its parked runtime worker holds the operation lock that
+  the suspend needs. `NVreg_DynamicPowerManagement` has no effect.
+- **Why**: a runtime suspend forgets that the client heap is zeroed, so each resume zeroes all of it again (~95 GiB on
+  GB202). That is too much to do by default, and mode 2 needs a video memory save or self-refresh that is not wired.
+- **Stock's likely reason**: guess: an idle notebook GPU costs battery life, and applications such as a compositor keep
+  the GPU open for the whole session.
+- **Suspect it when**: a GPU stays in D0 at idle (`rtd3_enable` is 0, a program still has it open, or it is a GV100), or
+  the first open after an idle time is slow with `rtd3_enable=1`.
+- **Code**: `rtd3_enable` and `nv_rs_probe` in `kernel-open/nvidia/pci_driver.c` (comment `stock divergence SD-83`),
+  `nv_rs_pci_pm_hold_acquire` in `pci_adapter.c`.
+- **Status**: Open.
+
 ## DisplayPort link training
 
 ### SD-19: SET_MANUAL_DISPLAYPORT is not sent when a DP connector is probed
@@ -467,15 +489,15 @@ a new entry starts at SD-26.
   `nvkms-evo3.c:2950-2968`, 620.85.02 `:2895-2913`) then sends the software method `NVC57E_SW_SET_MCLK_SWITCH`
   (0x02b4, `clc57esw.h`) with FALSE before that window's UPDATE and with TRUE after it. The comment there says that this
   tells RM to apply a workaround for hardware bug 2193096. The Volta, Ampere and later versions of the hook are empty.
-- **nvdriver:** sends the UPDATE alone in both directions: the window-off of a head that loses its primary framebuffer,
-  and the first flip after it or after a modeset.
+- **nvdriver:** sends the UPDATE alone in both directions: the window-off of a head that loses its primary framebuffer
+  or is detached, and the first flip after it or after a modeset.
 - **Why:** not implemented yet. The method is handled by RM, not by the display engine, and nobody has checked here
   what RM does with it.
 - **Stock's likely reason:** the source names only the bug number. Guess, from the method's name: a memory clock switch
   while a window starts or stops fetching can underflow the display or hang the switch.
 - **Suspect it when:** a Turing GPU shows a flash, an underflow or a stuck memory clock change at the moment a screen
   gets its first framebuffer or loses it, and not during ordinary flips.
-- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_commit_head`, at the window UPDATE).
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_kick_window_update`).
 - **Status:** open.
 
 ### SD-53: a window-off is confirmed from the armed window state, and a stuck window is not forced idle
@@ -486,8 +508,8 @@ a new entry starts at SD-26.
   read its methods (at least 40 ms) and until the armed surface in the window's user area is zero (at least 100 ms).
   On a timeout it returns `-ETIMEDOUT`; nvidia-drm warns, and DRM still frees the framebuffer. Until the window-off is
   confirmed or a new surface is sent, every later commit that keeps the head on without a surface waits again, cursor
-  moves included: a head whose window is stuck feels frozen. A head disable does not wait for the window; it detaches it
-  in the core channel.
+  moves included: a head whose window is stuck feels frozen. A detach of the head waits for the window too, in a commit
+  with the commit lock held, and goes on after a timeout (SD-89).
 - **Why:** the armed state answers the question directly, without an RPC, and the methods being read does not mean that
   they took effect.
 - **Stock's likely reason:** guess: one path for all channels, and a surface must never be freed while it is in use.
@@ -518,6 +540,31 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: system memory may not meet the display's bandwidth and latency needs.
 - **Suspect it when:** a Blackwell screen underflows or shows garbage while a compositor shows another GPU's buffers.
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_import_scannable`).
+- **Status:** open.
+
+### SD-89: a head is detached with two updates, the window first
+- **Stock:** `nvEvoDetachConnector` (580.178.04 `nvkms-evo.c:302-347`) turns the layers of the head off (`BlankHeadEvo`,
+  `:255-300`) and detaches the head in one update. `nvEvoUpdateC3` (`nvkms-evo3.c:3121`) interlocks the channels with
+  `SET_INTERLOCK_FLAGS` and `SET_WINDOW_INTERLOCK_FLAGS`, so both take effect together.
+- **nvdriver:** turns the window off, waits until the armed surface is zero, and then sends the core update. If there
+  is no room for the window-off, or it does not take effect in time, it logs a warning and tries to detach the head all
+  the same. A core channel without room still refuses that: the head stays and the commit fails. The window is off then,
+  unless its own channel had no room or the window-off was not confirmed. The first takeover of a firmware head
+  (`ca_sst`) does not touch the window and takes its owner away instead, so that a failed takeover can show the
+  firmware's picture again. The wait has to end before the core update. In a commit it runs with the commit lock held:
+  no other head can flip meanwhile, normally for up to a frame. With a stuck window it takes roughly 40 to 100 ms per
+  try if the channel does not read its methods, and roughly 100 to 350 ms if it reads them but the surface stays armed.
+  The last close of the device (`kms_put_device_locked`) detaches the heads that use DSC or whose detach is still
+  pending. It does so without that lock, because no commit can come any more.
+- **Why:** nvdriver does not interlock window and core updates yet. The head has to go off in any case, because DRM
+  frees the framebuffer after the disable.
+- **Stock's likely reason:** guess: no dark frame between the two steps, and the core never sees an active head without
+  its window.
+- **Suspect it when:** the picture goes dark a frame before the monitor turns off, another monitor stutters while one is
+  turned off or changes its mode, or dmesg has `window not off before the detach`. The channels keep their interlock
+  words, and nvdriver does not write those of the window. A bit that the firmware left there makes the window wait for
+  another channel and is one possible reason for the warning.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_window`, `kms_hw_detach_head_core`).
 - **Status:** open.
 
 ## RM API objects

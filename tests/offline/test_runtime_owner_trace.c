@@ -27,7 +27,7 @@ struct nv_rs_gpu_owner {
     int runtime_starting;
     int key, runtime_error, runtime_gr_reset_state;
     bool runtime_parked, runtime_started, runtime_stopping, runtime_stop_req;
-    bool runtime_hshub_req, runtime_lock;
+    bool runtime_hshub_req, runtime_lock, runtime_pm_parked;
     int runtime_wq;
     unsigned runtime_ready, runtime_stopped, runtime_stop;
 };
@@ -39,7 +39,7 @@ static bool runtime_owner_lock, api, access;
 static struct nv_rs_gpu_owner *active;
 static char trace[64];
 static size_t length;
-static unsigned waits, stop_wakes, stop_waits;
+static unsigned waits, stop_wakes, stop_waits, pm_refs;
 
 struct scenario {
     const char *name, *expected;
@@ -142,6 +142,19 @@ static void nv_rs_rm_api_lock(void)
     assert(active->runtime_stop_req);
     mutex_lock(&api);
     record(active->pci, 'L');
+}
+
+// The worker boots with one runtime-PM reference and is without it only while it is marked parked.
+static void nv_rs_pci_power_put_autosuspend(struct nv_rs_pci *pci)
+{
+    assert(pci == active->pci && active->runtime_pm_parked && pm_refs == 1);
+    --pm_refs;
+}
+
+static void nv_rs_pci_power_get_noresume(struct nv_rs_pci *pci)
+{
+    assert(pci == active->pci && active->runtime_pm_parked && !pm_refs);
+    ++pm_refs;
 }
 
 // Only runtime_stopped (complete_all) is waited on. Other counts record signals.
@@ -254,6 +267,7 @@ static void schedule_wait(struct nv_rs_gpu_owner *owner, const int *wq, bool pen
 {
     assert(owner == active && wq == &owner->runtime_wq && !api && !runtime_owner_lock && !access && ms == 200);
     assert(owner->runtime_ready && owner->runtime_parked);
+    assert(owner->runtime_pm_parked && !pm_refs);
     switch (++waits) {
     case 1: // timeout
         assert(!pending);
@@ -336,6 +350,7 @@ static bool run_scenario(struct pm_state *pm, struct nv_rs_pci *target, bool rem
     current = nv_rs_runtime_tasks[1] = &worker;
     assert(!api);
     length = waits = stop_wakes = stop_waits = 0;
+    pm_refs = 1;
     struct nv_rs_gpu_owner *peer = nv_rs_runtime_owners[0];
     assert(nv_rs_runtime_park_wait(peer->pci) == test->revoke);
     assert(!peer->runtime_ready && !api);
@@ -344,6 +359,7 @@ static bool run_scenario(struct pm_state *pm, struct nv_rs_pci *target, bool rem
     assert(worker.result == test->result);
     assert(owner.runtime_error == (test->unparked ? -EIO : test->result));
     assert(owner.runtime_ready == 1 && owner.runtime_stopped == UINT_MAX && !api);
+    assert(pm_refs == 1 && !owner.runtime_pm_parked);
     bool parked = owner.runtime_parked;
     if (parked)
         join_worker(&owner, removal);

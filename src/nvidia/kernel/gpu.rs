@@ -2484,16 +2484,36 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_resume_fail(storage: *mut KernelGpu) {
     }
 }
 
+/// The references that count against a runtime suspend: all but the first-open `GpuLease` of
+/// the parked `nvidia_rs_rtN` worker, which the suspend retires. A live GPU has at least its
+/// owner's reference, so none is an error.
+///
+/// The GV100 worker also parks with its `LockedGpuRegisters`. The lease in that guard must
+/// count: the guard holds the operation lock, and `nv_rs_gpu_pm_verify_alive` would wait for
+/// it before the suspend stops the worker. A GV100 that was opened therefore stays in D0.
+#[inline]
+const fn effective_runtime_suspend_refs(refs: u32, worker_parked: bool) -> Result<u32, i32> {
+    match refs {
+        0 => Err(-22),
+        2.. if worker_parked => Ok(refs - 1),
+        _ => Ok(refs),
+    }
+}
+
 /// RTD3 dynamic runtime suspend (`nv_pmops_runtime_suspend` -> `rm_transition_dynamic_power`).
-/// Returns `1` to perform D3hot transition, `0` for no-op, `-11` (`-EAGAIN`) if
+/// Returns `1` to perform D3 transition, `0` for no-op, `-11` (`-EAGAIN`) if
 /// active leases hold the GPU, or negative errno.
 /// # Safety
-/// `storage` is a live `KernelGpu` owned by the PCI driver.
+/// `storage` is a live `KernelGpu` owned by the PCI driver, and `worker_parked` is
+/// `nv_rs_gpu_owner_runtime_pm_parked()` of its owner.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
     storage: *mut KernelGpu,
     runtime_was_active: bool,
+    worker_parked: *const AtomicBool,
 ) -> i32 {
+    // SAFETY: the caller keeps `storage` and the owner that `worker_parked` points into live, and
+    // the worker only accesses that flag atomically.
     unsafe {
         if !valid(storage) {
             return -22;
@@ -2502,10 +2522,16 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_runtime_suspend(
         if state & (REMOVED | CLOSED) != 0 {
             return -19;
         }
-        let refs = state & REFERENCES;
+        // After the references: a retiring worker clears the flag before it drops its lease, so
+        // a set flag means that `state` counts that lease.
+        let parked = (*worker_parked).load(Ordering::Acquire);
+        let effective_refs = match effective_runtime_suspend_refs(state & REFERENCES, parked) {
+            Ok(refs) => refs,
+            Err(errno) => return errno,
+        };
         let pm = &*ptr::addr_of!((*storage).pm);
-        let _ = pm.evaluate_rtd3_policy(0, refs);
-        match pm.runtime_suspend(refs, runtime_was_active) {
+        let _ = pm.evaluate_rtd3_policy(0, effective_refs);
+        match pm.runtime_suspend(effective_refs, runtime_was_active) {
             Ok(RuntimeSuspendDecision::Noop) => 0,
             Ok(RuntimeSuspendDecision::Perform) => 1,
             Err(errno) => errno,
@@ -3628,5 +3654,34 @@ mod pm_tests {
         }
         assert_eq!(TEST_MODULE_PINS.load(Ordering::Acquire), 0);
         assert!(!has_any_waiting_gv100_recovery());
+    }
+    #[test]
+    fn runtime_suspend_accounts_for_parked_worker_internal_lease() {
+        let pm = PmState::new();
+        let suspend = |refs, runtime_was_active, worker_parked| {
+            effective_runtime_suspend_refs(refs, worker_parked)
+                .and_then(|refs| pm.runtime_suspend(refs, runtime_was_active))
+        };
+        // No reference at all is an accounting error, with or without a parked worker.
+        assert_eq!(suspend(0, true, true), Err(-22));
+        assert_eq!(suspend(0, false, false), Err(-22));
+        // The owner's own reference is never discounted.
+        assert_eq!(effective_runtime_suspend_refs(1, true), Ok(1));
+        // Without a runtime worker, refs == 2 means an external lease -> -EAGAIN (-11).
+        assert_eq!(suspend(2, false, false), Err(-11));
+        // A worker that starts, or stopped and is not joined yet, holds no lease to discount:
+        // the second reference is an external lease.
+        assert_eq!(suspend(2, true, false), Err(-11));
+        // Owner (1) + parked worker (1) + live external lease, or the register guard that the
+        // GV100 worker parks with (1) = refs 3 -> -EAGAIN (-11).
+        assert_eq!(suspend(3, true, true), Err(-11));
+        // Owner (1) + parked runtime worker internal GpuLease (1) = refs 2 -> Perform.
+        assert_eq!(suspend(2, true, true), Ok(RuntimeSuspendDecision::Perform));
+        assert_eq!(
+            pm.runtime_resume(),
+            RuntimeResumeDecision::Perform {
+                restart_runtime: true
+            }
+        );
     }
 }

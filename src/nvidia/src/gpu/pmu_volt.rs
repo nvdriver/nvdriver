@@ -1100,18 +1100,106 @@ pub fn write_therm_channel_grp_hdr(buf: &mut [u8; THERM_CHANNEL_HDR_BYTES], obj_
     buf[0x00] = 0x02; // RM_PMU_BOARDOBJGRP_TYPE_E255 (required by PMU 0x08ea8)
 }
 
-/// Serializes GV100 `RM_PMU_THERM_THERM_CHANNEL_DEVICE_BOARDOBJ_SET` (`0x30` bytes,
-/// PMU `0x08def` -> `0x08ec2` -> `0x08e0c`), binding the channel to `therm_dev_idx`
-/// provider 0 (raw internal GPU TSENSE via `0x02de1`).
+/// Signed SFXP8.8 values from a GV100 VBIOS Thermal Adjustment row (`_nv000261rm`).
+#[derive(Clone, Copy)]
+pub struct ThermChannelCalibration {
+    pub scaling: i16,
+    pub offset_sw: i16,
+}
+
+impl ThermChannelCalibration {
+    /// Stock `_nv016161rm` (`0xa779c2..0xa77a25`) rounds by the sign of the
+    /// low 32-bit product when bit 7 is set, then adds the signed offset.
+    fn scale_bound(self, temp: i32) -> i32 {
+        let product = temp.wrapping_mul(i32::from(self.scaling));
+        let mut scaled = product >> 8;
+        if product & 0x80 != 0 {
+            scaled += if product < 0 { -1 } else { 1 };
+        }
+        scaled + i32::from(self.offset_sw)
+    }
+}
+
+#[derive(Default)]
+struct ThermChannelDeviceRow {
+    scaling_enabled: bool,
+    scaling: i16,
+    offset_sw: i16,
+    range_valid: bool,
+    min_temp: i32,
+    max_temp: i32,
+    channel_type: u8,
+    device: u8,
+    provider: u8,
+}
+
+impl ThermChannelDeviceRow {
+    // _nv018080rm writes the class. _nv058885rm writes the common state and
+    // _nv016153rm writes the device/provider pair. The auxiliary state at
+    // +0x14/+0x15/+0x18 is zero for the captured GV100 GPU-provider rows.
+    fn write(self, buf: &mut [u8; THERM_CHANNEL_ENTRY_BYTES]) {
+        le::idx::zero(buf);
+        buf[0x00] = 0x01; // NV2080_CTRL_THERMAL_THERM_CHANNEL_CLASS_DEVICE
+        buf[0x04] = u8::from(self.scaling_enabled);
+        le::set::u16(buf, 0x06, self.scaling as u16);
+        le::set::u16(buf, 0x08, self.offset_sw as u16);
+        buf[0x0a] = u8::from(self.range_valid);
+        le::set::u32(buf, 0x0c, self.min_temp as u32);
+        le::set::u32(buf, 0x10, self.max_temp as u32);
+        buf[0x1c] = self.channel_type;
+        buf[0x24] = self.device;
+        buf[0x25] = self.provider;
+    }
+}
+
+/// Serializes an initialized GV100 internal GPU thermal channel for device 0.
+/// The caller supplies the resolved channel type, GPU provider and optional
+/// calibration. Absent calibration uses stock unity scaling with scaling disabled.
+/// Stock `_nv016161rm` obtains the provider's range before applying calibration.
+/// Returns `None` for provider indices 10 or greater and leaves `buf` untouched.
+pub fn write_therm_channel_device_entry_calibrated(
+    buf: &mut [u8; THERM_CHANNEL_ENTRY_BYTES],
+    channel_type: u8,
+    provider: u8,
+    calibration: Option<ThermChannelCalibration>,
+) -> Option<()> {
+    // _nv059295rm selects the unscaled SFXP24.8 bounds after checking
+    // the provider count (10 for GV100, _nv058972rm).
+    let (min_temp, max_temp) = match provider {
+        0 | 1 | 4..=9 => (-40 << 8, 150 << 8),
+        2 | 3 => (-256 << 8, 0xfff8),
+        _ => return None,
+    };
+    let adjustment = calibration.unwrap_or(ThermChannelCalibration {
+        scaling: 0x0100,
+        offset_sw: 0,
+    });
+    ThermChannelDeviceRow {
+        scaling_enabled: calibration.is_some(),
+        scaling: adjustment.scaling,
+        offset_sw: adjustment.offset_sw,
+        range_valid: true,
+        min_temp: adjustment.scale_bound(min_temp),
+        max_temp: adjustment.scale_bound(max_temp),
+        channel_type,
+        device: 0,
+        provider,
+    }
+    .write(buf);
+    Some(())
+}
+
+/// Serializes the legacy startup TSENSE row for `therm_dev_idx`, provider 0.
 pub fn write_therm_channel_device_entry(
     buf: &mut [u8; THERM_CHANNEL_ENTRY_BYTES],
     therm_dev_idx: u8,
 ) {
-    le::idx::zero(buf);
-    buf[0x00] = 0x01; // NV2080_CTRL_THERMAL_THERM_CHANNEL_CLASS_DEVICE
-    le::set::u32(buf, 0x10, 125 << 8); // maxTemp = 125.0 C (FXPS24.8)
-    buf[0x24] = therm_dev_idx; // thermDevIdx (PMU 0x08ed2)
-    buf[0x25] = 0x00; // thermDevProvIdx = GPU_PROV_TSENSE (PMU 0x08ef2)
+    ThermChannelDeviceRow {
+        max_temp: 125 << 8,
+        device: therm_dev_idx,
+        ..ThermChannelDeviceRow::default()
+    }
+    .write(buf);
 }
 
 /// Serializes the minimal GV100 `VOLT_DEVICE` BOARDOBJGRP header (`0x10` bytes) for PWM VID0.
@@ -2447,17 +2535,98 @@ mod tests {
         assert_eq!(le::u16(&tc_hdr, 0x04), THERM_CHANNEL_SLOTS as u16);
         assert_eq!(le::u32(&tc_hdr, 0x08), 0x0000_ffff);
 
-        let mut tc_ent = [0u8; THERM_CHANNEL_ENTRY_BYTES];
-        write_therm_channel_device_entry(&mut tc_ent, 0);
-        assert_eq!(tc_ent[0x00], 0x01);
-        assert_eq!(le::u32(&tc_ent, 0x10), 125 << 8);
-        assert_eq!(tc_ent[0x24], 0x00);
-        assert_eq!(tc_ent[0x25], 0x00);
+        let mut tc_ent = [0xa5; THERM_CHANNEL_ENTRY_BYTES];
+        let mut expected = [0; THERM_CHANNEL_ENTRY_BYTES];
+        expected[0x00] = 1;
+        expected[0x11] = 125;
+        expected[0x24] = 3;
+        write_therm_channel_device_entry(&mut tc_ent, 3);
+        assert_eq!(tc_ent, expected);
 
         let tc_rpc = build_unit_boardobjgrp_rpc(UNIT_THERM, CLASS_THERM_CHANNEL, false);
         assert_eq!(tc_rpc[1], UNIT_THERM);
         assert_eq!(tc_rpc[0x10], CLASS_THERM_CHANNEL);
         assert_eq!(tc_rpc[0x11], 0x00);
+    }
+
+    #[test]
+    fn therm_channel_bound_scaling_uses_stock_product_rounding() {
+        for (temp, scaling, offset_sw, expected) in [
+            (1, 0x7f, 0, 0),
+            (1, 0x80, 0, 1),
+            (1, -0x80, 0, -2),
+            (-1, 0x7f, 0, -2),
+            (-1, 0x80, 0, -2),
+            (-1, 0x81, 0, -1),
+            (i32::MAX, 256, -128, -129),
+        ] {
+            let adjustment = ThermChannelCalibration { scaling, offset_sw };
+            assert_eq!(adjustment.scale_bound(temp), expected);
+        }
+    }
+
+    #[test]
+    fn calibrated_therm_channel_device_row_distinguishes_present_adjustment() {
+        let mut buf = [0x5a; THERM_CHANNEL_ENTRY_BYTES];
+        let mut expected = [0; THERM_CHANNEL_ENTRY_BYTES];
+        expected[0x00] = 1;
+        expected[0x07] = 1;
+        expected[0x0a] = 1;
+        expected[0x0c..0x10].copy_from_slice(&(-40i32 << 8).to_le_bytes());
+        expected[0x10..0x14].copy_from_slice(&(150i32 << 8).to_le_bytes());
+        expected[0x1c] = 1;
+        expected[0x25] = 6;
+        write_therm_channel_device_entry_calibrated(&mut buf, 1, 6, None).unwrap();
+        assert_eq!(buf, expected);
+
+        expected[0x04] = 1;
+        write_therm_channel_device_entry_calibrated(
+            &mut buf,
+            1,
+            6,
+            Some(ThermChannelCalibration {
+                scaling: 0x0100,
+                offset_sw: 0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(buf, expected);
+
+        expected[0x06] = 2;
+        expected[0x08..0x0a].copy_from_slice(&(-128i16).to_le_bytes());
+        expected[0x0c..0x10].copy_from_slice(&(-10_448i32).to_le_bytes());
+        expected[0x10..0x14].copy_from_slice(&38_572i32.to_le_bytes());
+        write_therm_channel_device_entry_calibrated(
+            &mut buf,
+            1,
+            6,
+            Some(ThermChannelCalibration {
+                scaling: 0x0102,
+                offset_sw: -128,
+            }),
+        )
+        .unwrap();
+        assert_eq!(buf, expected);
+
+        expected[0x04] = 0;
+        expected[0x06] = 0;
+        expected[0x08..0x0a].copy_from_slice(&[0, 0]);
+        expected[0x0c..0x10].copy_from_slice(&(-256i32 << 8).to_le_bytes());
+        expected[0x10..0x14].copy_from_slice(&0xfff8u32.to_le_bytes());
+        for provider in [2, 3] {
+            expected[0x25] = provider;
+            write_therm_channel_device_entry_calibrated(&mut buf, 1, provider, None).unwrap();
+            assert_eq!(buf, expected);
+        }
+
+        let mut untouched = [0xa5; THERM_CHANNEL_ENTRY_BYTES];
+        for provider in [10, u8::MAX] {
+            assert_eq!(
+                write_therm_channel_device_entry_calibrated(&mut untouched, 1, provider, None),
+                None
+            );
+            assert_eq!(untouched, [0xa5; THERM_CHANNEL_ENTRY_BYTES]);
+        }
     }
     #[test]
     fn volt_ceiling_reduces_ndiv_and_rejects_undervolted_request() {
