@@ -1250,3 +1250,12 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   Counts 5/5/30 at first promote. GPCCS load cleaner (WFI lo intact
   0x200004 vs probe60's rewritten 0xd) yet FE still traps at SET_OBJECT
   (0x80070000), CU SMOKE rc=124.
+
+### Probe61 (db2478c6, module 2026-12-23-1741) — descriptor rewrite negative
+- Slot-image CB-descriptor rewrite re-enabled: fired 5/5/30 at first
+  promote; WFI lo intact at stall (0x200004 vs probe60's 0xd) but FE
+  still traps at SET_OBJECT (0x80070000), rc124.
+- Backwards check (on1493 reference, cuCtxCreate worked there Dec 15):
+  promote is header-write + WFI + unconditional RAMFC bit16 only; retain
+  has NO sema resource. Probe62 aligns ours: unconditional bit16,
+  sema resource removed.

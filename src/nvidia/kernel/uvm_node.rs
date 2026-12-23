@@ -1994,28 +1994,6 @@ impl Backend for KernelUvmBackend {
                 page_size: PAGE_4K,
             };
             out.resource_count = 1;
-            // Semaphore page: libcuda's PB0 tail releases (method 0x426c0) into a
-            // sysmem page it expects mapped in the channel window (base+0x2a0fff0
-            // in the stock layout). Report it as resource 1; va_space assigns its
-            // VA and map_channel_resource maps the DMA handle (bit63 = sysmem).
-            if let Some(dma) = unsafe { alloc_sema_page(channel.client, channel.object, ctx_vram) } {
-                out.resources[1] = ChannelResource {
-                    id: 1,
-                    descriptor: (1u64 << 63) | dma,
-                    alignment: PAGE_4K,
-                    size: PAGE_4K,
-                    page_size: PAGE_4K,
-                };
-                out.resource_count = 2;
-                unsafe {
-                    crate::rmapi_node::gpu_note(
-                        unsafe { rmapi_node::channel_gpu_id(channel.client, channel.object) }
-                            .unwrap_or(0),
-                        0x4d58_0b62,
-                        (dma >> 12) as u32,
-                    );
-                }
-            }
         } else {
             out.resource_count = 0;
         }

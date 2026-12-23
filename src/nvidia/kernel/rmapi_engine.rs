@@ -7858,13 +7858,11 @@ impl Engine for LiveEngine {
                 let hi = ((va >> 32) as u32) & 0xff;
                 self.pramin_write32(instance.address + 0x210, lo);
                 self.pramin_write32(instance.address + 0x214, hi);
-                // RAMFC +0xac bit 16 is set on Pascal+ only; on Maxwell MMU v1 the word
-                // at +0xac belongs to the v1 RAMFC layout and the bit must stay clear
-                // (pr1623 GM200 pass, approach MIT).
-                if !self.uses_mmu_v1() {
-                    let ramfc_ac = self.pramin_read32(instance.address + 0xac);
-                    self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
-                }
+                // RAMFC +0xac bit 16 always set (probe62 ports on1493: the
+                // GM204-working tree sets it unconditionally; the Maxwell
+                // gate from pr1623-wt (1e9f64d8) diverges from it).
+                let ramfc_ac = self.pramin_read32(instance.address + 0xac);
+                self.pramin_write32(instance.address + 0xac, ramfc_ac | 0x1_0000);
                 self.flush_bus();
             }
         }
