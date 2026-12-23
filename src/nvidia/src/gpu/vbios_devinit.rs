@@ -495,6 +495,14 @@ fn validate_devinit_pack_layout<'a>(
     code_cap: usize,
     data_cap: usize,
 ) -> Result<ValidatedDevinitPack<'a>, Error> {
+    if img.imem_sec_size > img.imem_load_size
+        || img
+            .imem_phys_base
+            .checked_add(img.imem_sec_base)
+            .is_none_or(|sec_off| sec_off < img.imem_virt_base)
+    {
+        return Err(Error::BadUcodeDesc);
+    }
     let code_sz = ((img.imem_load_size as usize).wrapping_add(0xff)) & !0xff;
     let data_raw = (img.dmem_load_size as usize)
         .saturating_add(img.tables_size as usize)
@@ -562,10 +570,19 @@ fn validate_devinit_pack_layout<'a>(
     })
 }
 
-/// Returns whether `img` passes the same DMA size, destination-bounds, and ROM
-/// slice-bounds validation that [`pack_devinit_buffers`] enforces for cold POST.
+/// Returns whether `img` passes [`pack_devinit_buffers`] validation AND its packed
+/// code/data destinations fit within the DMA upload prefix (`code_sz` / `data_sz`)
+/// that cold POST actually stages.
 pub fn devinit_packable(rom: &[u8], img: &DevinitImage) -> bool {
-    validate_devinit_pack_layout(rom, img, MAX_DEVINIT_DMA_BYTES, MAX_DEVINIT_DMA_BYTES).is_ok()
+    let Ok(layout) =
+        validate_devinit_pack_layout(rom, img, MAX_DEVINIT_DMA_BYTES, MAX_DEVINIT_DMA_BYTES)
+    else {
+        return false;
+    };
+    layout.code_dst_end <= layout.code_sz
+        && layout.dmem_end <= layout.data_sz
+        && layout.tbl_end <= layout.data_sz
+        && layout.scr_end <= layout.data_sz
 }
 
 pub fn pack_devinit_buffers(

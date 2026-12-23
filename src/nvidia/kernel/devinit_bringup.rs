@@ -1376,14 +1376,16 @@ mod rom_capture_tests {
         rom[tbl_phys + 8..tbl_phys + 12].copy_from_slice(&desc_logical.to_le_bytes());
 
         // FALCON_UCODE_DESC_V1 at `desc_phys` (`ucode_rom_offset = desc_phys + 0x30`, DMEM at `+0xb0`).
+        // Contiguous DMEM layout (`dmem_phys_base=0`, `dmem_load_size=0x80`, `tables=0x80..0xc0`,
+        // `scripts=0xc0..0x100`) so the packed payload fits within the 0x100-byte DMA upload prefix.
         rom[desc_phys..desc_phys + 4].copy_from_slice(&0x0100u32.to_le_bytes()); // stored_sz
-        rom[desc_phys + 0x0c..desc_phys + 0x10].copy_from_slice(&0x0100u32.to_le_bytes()); // interface_off
+        rom[desc_phys + 0x0c..desc_phys + 0x10].copy_from_slice(&0x0000u32.to_le_bytes()); // interface_off
         rom[desc_phys + 0x14..desc_phys + 0x18].copy_from_slice(&0x0080u32.to_le_bytes()); // imem_load_size
         rom[desc_phys + 0x24..desc_phys + 0x28].copy_from_slice(&0x0080u32.to_le_bytes()); // dmem_offset
-        rom[desc_phys + 0x28..desc_phys + 0x2c].copy_from_slice(&0x0100u32.to_le_bytes()); // dmem_phys_base
+        rom[desc_phys + 0x28..desc_phys + 0x2c].copy_from_slice(&0x0000u32.to_le_bytes()); // dmem_phys_base
         rom[desc_phys + 0x2c..desc_phys + 0x30].copy_from_slice(&0x0080u32.to_le_bytes()); // dmem_load_size
 
-        // App Interface Table at `desc_phys + 0xb0` -> Devinit Interface at DMEM 0x120 (`desc_phys + 0xd0`).
+        // App Interface Table at `desc_phys + 0xb0` -> Devinit Interface at DMEM 0x20 (`desc_phys + 0xd0`).
         let app = desc_phys + 0xb0;
         let di = desc_phys + 0xd0;
         rom[app] = 1;
@@ -1391,11 +1393,11 @@ mod rom_capture_tests {
         rom[app + 2] = 8;
         rom[app + 3] = 1;
         rom[app + 4..app + 8].copy_from_slice(&1u32.to_le_bytes()); // aid = 1
-        rom[app + 8..app + 12].copy_from_slice(&0x0120u32.to_le_bytes()); // aoff
+        rom[app + 8..app + 12].copy_from_slice(&0x0020u32.to_le_bytes()); // aoff
         rom[di..di + 2].copy_from_slice(&1u16.to_le_bytes()); // version = 1
-        rom[di + 0x08..di + 0x0c].copy_from_slice(&0x0200u32.to_le_bytes()); // tables_dmem_off
+        rom[di + 0x08..di + 0x0c].copy_from_slice(&0x0080u32.to_le_bytes()); // tables_dmem_off
         rom[di + 0x0c..di + 0x10].copy_from_slice(&(tbl_logical + 0x300).to_le_bytes());
-        rom[di + 0x10..di + 0x14].copy_from_slice(&0x0240u32.to_le_bytes()); // scripts_dmem_off
+        rom[di + 0x10..di + 0x14].copy_from_slice(&0x00c0u32.to_le_bytes()); // scripts_dmem_off
         rom[di + 0x14..di + 0x18].copy_from_slice(&(tbl_logical + 0x340).to_le_bytes());
         rom[di + 0x1c..di + 0x1e].copy_from_slice(&0x0040u16.to_le_bytes()); // scripts_size
     }
@@ -1596,6 +1598,82 @@ mod rom_capture_tests {
             },
         );
         assert_eq!(unmapped_oversized.err(), Some(-5));
+
+        // An ACPI layout whose packed DMEM/tables/scripts extend beyond the `data_sz` DMA
+        // upload prefix (e.g. `dmem_phys_base=0x100` while `data_sz=0x100`) must be rejected
+        // by `devinit_packable` so usable BAR0 fallback wins.
+        let mut acpi_past_upload = std::vec![0u8; 4096];
+        write_pci_rom_header(&mut acpi_past_upload, 0, 8, 0x00, true);
+        write_minimal_devinit_payload(&mut acpi_past_upload, 0x100, 0x0900, 0x0900);
+        acpi_past_upload[desc_phys + 0x0c..desc_phys + 0x10]
+            .copy_from_slice(&0x0100u32.to_le_bytes()); // interface_off
+        acpi_past_upload[desc_phys + 0x28..desc_phys + 0x2c]
+            .copy_from_slice(&0x0100u32.to_le_bytes()); // dmem_phys_base
+        acpi_past_upload[desc_phys + 0xb0 + 8..desc_phys + 0xb0 + 12]
+            .copy_from_slice(&0x0120u32.to_le_bytes()); // aoff
+        acpi_past_upload[desc_phys + 0xd0 + 0x08..desc_phys + 0xd0 + 0x0c]
+            .copy_from_slice(&0x0200u32.to_le_bytes()); // tables_dmem_off
+        acpi_past_upload[desc_phys + 0xd0 + 0x10..desc_phys + 0xd0 + 0x14]
+            .copy_from_slice(&0x0240u32.to_le_bytes()); // scripts_dmem_off
+        let parsed_past = vbios_devinit::parse_devinit_from_acpi_rom(&acpi_past_upload)
+            .expect("parser alone accepts non-contiguous DMEM offsets");
+        assert!(!vbios_devinit::devinit_packable(&acpi_past_upload, &parsed_past));
+        let (fallback_past, from_acpi_past) = capture_rom_prom_or_acpi(
+            |reg| {
+                let off = (reg - rom::PROM_BASE) as usize;
+                Ok(u32::from_le_bytes(bar0[off..off + 4].try_into().unwrap()))
+            },
+            |off, dst| {
+                let start = off as usize;
+                let end = start + dst.len();
+                if end > acpi_past_upload.len() {
+                    return Err(AcpiRomReadError::Status(0xffff));
+                }
+                dst.copy_from_slice(&acpi_past_upload[start..end]);
+                Ok(())
+            },
+        )
+        .expect("ACPI layout extending past DMA upload prefix must fall back to BAR0");
+        assert!(!from_acpi_past);
+        assert_eq!(&fallback_past.as_slice()[..4], b"NVGI");
+
+        // Inconsistent secure-code metadata (`imem_sec_size > imem_load_size`) must be
+        // rejected as `BadUcodeDesc` by both `pack_devinit_buffers` and `devinit_packable`.
+        let mut acpi_bad_sec = std::vec![0u8; 4096];
+        write_pci_rom_header(&mut acpi_bad_sec, 0, 8, 0x00, true);
+        write_minimal_devinit_payload(&mut acpi_bad_sec, 0x100, 0x0900, 0x0900);
+        acpi_bad_sec[desc_phys + 0x20..desc_phys + 0x24]
+            .copy_from_slice(&0x0100u32.to_le_bytes()); // imem_sec_size (0x100) > imem_load_size (0x80)
+        let parsed_bad_sec = vbios_devinit::parse_devinit_from_acpi_rom(&acpi_bad_sec)
+            .expect("parser alone does not check imem_sec_size <= imem_load_size");
+        assert!(!vbios_devinit::devinit_packable(&acpi_bad_sec, &parsed_bad_sec));
+        let mut code_scratch = std::vec![0u8; vbios_devinit::MAX_DEVINIT_DMA_BYTES];
+        let mut data_scratch = std::vec![0u8; vbios_devinit::MAX_DEVINIT_DMA_BYTES];
+        assert!(vbios_devinit::pack_devinit_buffers(
+            &acpi_bad_sec,
+            &parsed_bad_sec,
+            &mut code_scratch,
+            &mut data_scratch,
+        )
+        .is_err());
+        let (fallback_sec, from_acpi_sec) = capture_rom_prom_or_acpi(
+            |reg| {
+                let off = (reg - rom::PROM_BASE) as usize;
+                Ok(u32::from_le_bytes(bar0[off..off + 4].try_into().unwrap()))
+            },
+            |off, dst| {
+                let start = off as usize;
+                let end = start + dst.len();
+                if end > acpi_bad_sec.len() {
+                    return Err(AcpiRomReadError::Status(0xffff));
+                }
+                dst.copy_from_slice(&acpi_bad_sec[start..end]);
+                Ok(())
+            },
+        )
+        .expect("ACPI image with inconsistent imem_sec_size must fall back to BAR0");
+        assert!(!from_acpi_sec);
+        assert_eq!(&fallback_sec.as_slice()[..4], b"NVGI");
     }
 
     #[test]
