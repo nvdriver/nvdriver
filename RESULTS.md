@@ -1138,3 +1138,10 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   WFI). Pagepool/attrib walks valid. Instance-builder theory dead.
 - Probe49: variant17 = preempt+resubmit cycle in test channel before
   doorbell (save/restore corruption discriminator).
+
+### Probe49 (edbf4b04, module 2026-12-23-1549) — preempt cycle passes (caveat)
+- Variant17 (PREEMPT TSG + 1s + resubmit before doorbell): compute PASSES.
+  Resubmit flag read 0 (cycle may not have engaged — preempt poll result not
+  reported), so idle-preempt theory is neither confirmed nor cleanly refuted.
+- Libcuda unchanged (trap 0x80070000). Probe50: slot-vs-template full-image
+  word compare at promote (CE copy integrity).
