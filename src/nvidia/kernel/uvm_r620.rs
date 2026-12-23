@@ -289,7 +289,8 @@ impl ServiceIo for Hw<'_> {
         ga10x_gsp::now_ns()
     }
 
-    /// A cancelled fault is logged only with `gsp_route_trace`: stock nvidia-uvm prints nothing per cancel (its
+    /// A cancel is logged only with `gsp_route_trace`, with the fault it was issued for (one line for a global cancel
+    /// that covers several faults of an unknown instance block): stock nvidia-uvm prints nothing per cancel (its
     /// cancel path, uvm_gpu_replayable_faults.c, logs only a failed push or wait), and a program faulting in a loop
     /// would otherwise fill the kernel log with fault addresses at info level.
     fn event(&mut self, e: Event<'_>) {
