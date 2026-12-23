@@ -572,6 +572,18 @@ a new entry starts at SD-26.
   (`release_retained_store`, comment `stock divergence SD-49`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`gsp_after_reset`).
 - **Status:** open.
 
+## VBIOS Fan 2.x admission
+
+### SD-85 — Fan Cooler Table count and extent are checked before entry classification
+
+- **Stock**: 580.178.04 `_nv000199rm` dispatches to `_nv013029rm`, which reads entries individually, skips non-cooler types and attempts insertion at each active entry's slot (loop at `0x2b4402`, insertion at `0x2b43f0`).
+- **nvdriver**: Rejects a declared count above the 32 slots of the cooler group or an extent outside the PROM window before returning an active-cooler result.
+- **Why**: An active prefix cannot establish the validity of an oversized or truncated declaration.
+- **Stock's likely reason**: The stock loop constructs objects as it reads them and can report failures during the walk.
+- **Suspect it when**: A malformed cooler table falls back to unclassified fan capability even though an early entry is active.
+- **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PerfGroupTable::fan_coolers_built`).
+- **Status**: Open.
+
 ## PMGR power policy
 
 ### SD-75 — GV100 class 0x29 SET uses initial host policy state

@@ -4846,7 +4846,20 @@ impl PerfGroupTable {
     /// by `entry_size`, as seen on Pascal `esz=0x1a`). Entry types 1 (`ACTIVE`) and 2
     /// (`ACTIVE_PWM`) build a cooler; type 0 (`INVALID`) and other types are skipped.
     fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
-        if self.version & 0xf0 != 0x10 || self.header_size < 4 || self.entry_size < 0x16 {
+        const MAX_FAN_SLOTS: u32 = 32;
+        // Stock divergence SD-85: refuse oversized or truncated declarations before using any entry.
+        if self.version & 0xf0 != 0x10
+            || self.header_size < 4
+            || self.entry_size < 0x16
+            || self.count > MAX_FAN_SLOTS
+            || !crate::gpu::rom_bit::table_extent_fits(
+                PROM_BYTES as usize,
+                self.ptr as usize,
+                self.header_size as usize,
+                self.entry_size as usize,
+                self.count as usize,
+            )
+        {
             return None;
         }
         self.any_entry_type(rd32, |t| t == 1 || t == 2)
@@ -7264,6 +7277,30 @@ mod tests {
         ] {
             assert_eq!(read_prom_vbios_fan_cooler_built(prom_reader(&prom)), None);
         }
+    }
+
+    #[test]
+    fn fan_cooler_built_checks_the_declared_count_and_extent() {
+        let seed = fan_cooler_prom(0x9c, 0x300, &[0x10, 4, 0x16, 32]);
+        let mut prom = std::vec![0; PROM_BYTES as usize];
+        prom[..seed.len()].copy_from_slice(&seed);
+        assert_eq!(
+            read_prom_vbios_fan_cooler_built(prom_reader(&prom)),
+            Some(false)
+        );
+        prom[0x304 + 31 * 0x16] = 2;
+        assert_eq!(
+            read_prom_vbios_fan_cooler_built(prom_reader(&prom)),
+            Some(true)
+        );
+        prom[0x303] = 33;
+        assert_eq!(read_prom_vbios_fan_cooler_built(prom_reader(&prom)), None);
+
+        // The final declared entry misses the window by one byte, even though entry 0 is active.
+        let near = PROM_BYTES - (4 + 2 * 0x16) + 1;
+        prom[0x258..0x25c].copy_from_slice(&near.to_le_bytes());
+        prom[near as usize..near as usize + 5].copy_from_slice(&[0x10, 4, 0x16, 2, 2]);
+        assert_eq!(read_prom_vbios_fan_cooler_built(prom_reader(&prom)), None);
     }
 
     #[test]
