@@ -1040,3 +1040,11 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   trap regs 0x400704/708/70c, toggles GR FIFO access (_nv033529rm),
   clears by write-back — "or the engine stalls on the first error".
   Probe38 performs that sequence at the wedge in the test channel.
+
+### Probe38 (5583563e, module 2026-12-23-1429) — trap service negative (timing/bits)
+- One-shot service at gr_sem timeout: intr=0, trap regs read 0 (FE had not
+  latched yet), FIFO bit16-only toggle, re-poll failed. Libcuda unchanged.
+- _nv033529rm disasm: toggles BOTH 0x400500 bits 0+16 (mask 0x10001).
+  _nv032696rm: single read of intr/trap regs, per-bit W1C loop, no FECS
+  mailbox writes. Probe39 waits for the trap latch (poll 0x400704) and
+  repeats the exact stock sequence up to 8x.

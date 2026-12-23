@@ -1087,29 +1087,41 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
                 out.step = 4;
             }
             if out.step != 4 {
-                // Probe38: stock GR trap service (`_nv032696rm`): read intr +
-                // trap regs, toggle GR FIFO access (`_nv033529rm`), write-back
-                // clear. Our bring-up never services GR interrupts
-                // (live_pci_irq=0), so the VALUE-change trap wedges FE forever.
-                let intr = Io::read32(e, 0x40_0100);
-                e.report(REPORT_PROBE + 5, intr);
-                let ta = Io::read32(e, 0x40_0704);
-                let td = Io::read32(e, 0x40_0708);
-                e.report(REPORT_PROBE + 6, ta);
-                e.report(REPORT_PROBE + 7, td);
-                let cur = Io::read32(e, GR_FIFO_ACCESS);
-                Io::write32(e, GR_FIFO_ACCESS, cur & !0x1_0000);
-                if intr != 0 {
-                    Io::write32(e, 0x40_0100, intr);
-                }
-                Io::write32(e, GR_FIFO_ACCESS, cur | 0x1_0000);
-                let intr_after = Io::read32(e, 0x40_0100);
-                e.report(REPORT_PROBE + 8, intr_after);
-                let (ok2, v2) = poll_vram(e, work + GR_SEM_OFFSET, GR_PAYLOAD);
-                out.gr_sem = v2;
-                e.report(REPORT_PROBE + 9, v2);
-                if ok2 {
-                    out.step = 4;
+                // Probe39: wait for the trap latch, then the exact stock
+                // sequence (`_nv032696rm` + `_nv033529rm`): FIFO access off
+                // (both bits), read trap regs, W1C intr, FIFO on. Loop <=8x.
+                // Probe38 serviced before the latch set and cleared only
+                // bit16; both fixed here.
+                for _ in 0..8 {
+                    let mut ta = 0u32;
+                    for _ in 0..200_000 {
+                        ta = Io::read32(e, 0x40_0704);
+                        if ta != 0 {
+                            break;
+                        }
+                        Io::delay_us(e, 10);
+                    }
+                    if ta == 0 {
+                        break;
+                    }
+                    let cur = Io::read32(e, GR_FIFO_ACCESS);
+                    Io::write32(e, GR_FIFO_ACCESS, cur & !0x1_0001);
+                    let td = Io::read32(e, 0x40_0708);
+                    e.report(REPORT_PROBE + 5, ta);
+                    e.report(REPORT_PROBE + 6, td);
+                    let intr = Io::read32(e, 0x40_0100);
+                    e.report(REPORT_PROBE + 7, intr);
+                    if intr != 0 {
+                        Io::write32(e, 0x40_0100, intr);
+                    }
+                    Io::write32(e, GR_FIFO_ACCESS, cur | 0x1_0001);
+                    let (ok2, v2) = poll_vram(e, work + GR_SEM_OFFSET, GR_PAYLOAD);
+                    out.gr_sem = v2;
+                    e.report(REPORT_PROBE + 8, v2);
+                    if ok2 {
+                        out.step = 4;
+                        break;
+                    }
                 }
             }
         } else {
