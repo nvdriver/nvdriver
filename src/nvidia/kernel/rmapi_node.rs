@@ -1789,7 +1789,13 @@ pub(crate) unsafe fn uvm_unpin_memory(pin: u32) {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if !ptr.is_null() {
-            (&mut *ptr).classes.memory.unpin_object(pin, &mut KernelOs);
+            // SAFETY: the caller holds the RM API node lock. A `LIVE_ENGINES` borrow is
+            // only taken under that same non-reentrant lock, so no borrow of it is
+            // outstanding on this thread here; UVM entry points hold the lock
+            // themselves and are never called from inside an RM operation.
+            with_live_engines_locked(|engines| {
+                (&mut *ptr).classes.memory.unpin_object(pin, &mut KernelOs, engines)
+            });
         }
     }
 }

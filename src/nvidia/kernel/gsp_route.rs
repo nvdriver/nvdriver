@@ -20,6 +20,7 @@ use nv_rs_core::rmapi::mem_mapper::{
     classify_mm_map_result, pump_mapper_slots, MemMapperNode, MemMapperQueue,
 };
 use nv_rs_core::rmapi::memory::{Backing, OsMemory};
+use nv_rs_core::rmapi::node::nvos46;
 use nv_rs_core::rmapi::pid_info as pi;
 use nv_rs_core::rmapi::rusd;
 
@@ -5610,10 +5611,10 @@ pub(crate) fn post(
             }
         }
         0x57 if top.len() >= 0x40 => {
-            if rd(top, 0x38) == 0 {
+            if rd(top, nvos46::STATUS) == 0 {
                 if let Some(st) = post_map_memory_dma(node, os, engine, top) {
                     if st != 0 {
-                        wr(top, 0x38, st);
+                        wr(top, nvos46::STATUS, st);
                     }
                 }
             }
@@ -6286,8 +6287,8 @@ fn post_map_memory_dma(
     let mem_offset = rd64(top, 0x10);
     let req_len = rd64(top, 0x18);
     let flags = rd(top, 0x20);
-    let kind_override = rd(top, 0x28);
-    let raw_va = rd64(top, 0x30);
+    let kind_override = rd(top, nvos46::KIND_OVERRIDE);
+    let raw_va = rd64(top, nvos46::DMA_OFFSET);
     let pending = node.pending_post_dma_map_info();
     let has_pending = pending.is_some();
     let (resolved_mem, _) = node.classes.resolve_memory_with_offset(client, h_mem);
@@ -12203,7 +12204,7 @@ pub(crate) fn pump_fast_semsurf_waiters(gpu: u32) {
     );
 }
 
-/// Lock-decoupled fast path for `nv_rs_modeset_semsurf_read` (wired once PR #1233 merges).
+/// Lock-decoupled fast path for `nv_rs_modeset_semsurf_read`.
 #[cfg(test)]
 #[allow(dead_code)]
 #[inline(never)]
