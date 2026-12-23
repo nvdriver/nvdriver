@@ -1208,3 +1208,9 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   0x600dc0de at +0x74; libcuda: GP_BASE fetch descriptors, stamp
   0xbab0cf0d). USERD aperture/VA identical. Probe56: FE MME store
   readback for (0xb1c0/0xb197, method 0x248) in test + libcuda channels.
+
+### Probe56 (214d18e0, module 2026-12-23-1647) — store readback protocol invalid
+- All FE MME store readbacks (index write without trigger) = 0 in both
+  passing test and trapped libcuda channels: inconclusive, not innocent.
+- Probe57: dump live CWD_FS (0x405b00) in both channels (never swept;
+  image shadow reads 0xaf vs floorsweep 0xd04).
