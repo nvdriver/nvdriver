@@ -286,7 +286,13 @@ impl Space {
         &self,
         mut write: impl FnMut(u64, u32) -> Result<(), NvStatus>,
     ) -> Result<(), NvStatus> {
-        let start = va_start(self.layout.big_page_shift);
+        // va_base-aware like directory_entry/map (probe47 fix: bare va_start
+        // put PTEs past the table end for va_base variants).
+        let start = if self.layout.va_base != 0 {
+            self.layout.va_base
+        } else {
+            va_start(self.layout.big_page_shift)
+        };
         for mapping in self.mappings() {
             for page in 0..mapping.pages() {
                 let index = (mapping.va - start) / PAGE + page;

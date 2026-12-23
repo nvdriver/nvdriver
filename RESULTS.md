@@ -1113,3 +1113,10 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   SET_OBJECT with the exact libcuda signature (0x80070000/data0), step2.
   Low-VA test Space (PDE1) passes the same PB. Bisect PDE threshold next
   (variants 12/13/14 = PDE2/16/32).
+
+### Correction: probe47 variant11/12 failures were a Space bug, not VA layout
+- `Space::writes()` computed PTE indices from `va_start()` ignoring
+  `layout.va_base`, spilling PTEs past the table end for va_base variants.
+  Variant11 (PDE60) and variant12 (PDE2) failures are therefore invalid as
+  VA-threshold evidence. Fixed (va_base-aware start, mirror directory_entry).
+  Rerun variant11 for a true read.
