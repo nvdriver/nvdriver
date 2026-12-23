@@ -169,6 +169,8 @@ To keep it over driver loads:
    7.0 kernels.
 2. Put the two `NVreg_Registry...` options of step 4 into a file in `/etc/modprobe.d/`. For several cards, join the entries with `;`:
    `"pci=0000:01:00.0;RmLinuxVbiosOverride=2;...;pci=0000:02:00.0;RmLinuxVbiosOverride=2;..."`.
+   If the initramfs loads the NVIDIA modules, put that file and `override.bin` into the initramfs and rebuild it.
+   Early boot otherwise loads the driver without the copy.
 3. Let a service set offsets and power limits at each start. Here LACT does it (`gpu_clock_offsets`, `mem_clock_offsets`, `power_cap`).
 
 When the modules were exchanged on the running host, an RTX 4090 in the same machine did not start with the new ones
