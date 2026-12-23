@@ -10556,10 +10556,11 @@ impl LiveEngine {
     }
 
     /// The scheduling cycle [`Engine::preempt_group`] uses on a runlist that skips
-    /// `TSG_PREEMPT` (disable the runlist in `0x2630`, clear PBDMA/PFIFO interrupts, enable it
+    /// `TSG_PREEMPT` (disable the runlist in `0x2630`, issue hardware `RUNLIST_PREEMPT`
+    /// `0x2638` on live Maxwell video runlists, clear PBDMA/PFIFO interrupts, enable it
     /// again), with checked register access, so a failed cycle is not taken for a stop. Any
-    /// failure is INVALID_STATE, also a bus flush that timed out: only the `TSG_PREEMPT` poll
-    /// reports TIMEOUT (see [`Self::evict_ctx_checked`]).
+    /// failed access or bus flush is INVALID_STATE; a live Maxwell video `RUNLIST_PREEMPT`
+    /// poll that runs out returns TIMEOUT (see [`Self::evict_ctx_checked`]).
     ///
     /// The pause and the restore go through RC's `SCHED_DISABLE` journal
     /// ([`Self::pause_runlist_for_rc`], [`Self::restore_runlist_after_rc`]): the runlist's
@@ -10576,6 +10577,39 @@ impl LiveEngine {
             // Nothing latched, or the journal holds the restore and the reclaim retries it.
             return status::INVALID_STATE;
         };
+        let mut preempt_st = status::OK;
+        if self.arch_mode.is_maxwell()
+            && rl < 8
+            && (self.maxwell_video_live_runlists & (1u8 << rl)) != 0
+        {
+            // Non-TSG Maxwell video runlists (NVDEC0/NVENC0) with a bound LS Falcon
+            // context must execute hardware RUNLIST_PREEMPT (`0x2638`) so the Falcon
+            // saves and unloads its context before WFI clear or context VRAM free.
+            let rl_bit = 1u32 << rl;
+            if self.pci_write32_checked(RUNLIST_PREEMPT_REG, rl_bit).is_err() {
+                preempt_st = status::INVALID_STATE;
+            } else {
+                let mut preempted = false;
+                for _ in 0..50_000u32 {
+                    match self.read_pri_register(RUNLIST_PREEMPT_REG as u32) {
+                        Some(v) => {
+                            if (v & rl_bit) == 0 {
+                                preempted = true;
+                                break;
+                            }
+                        }
+                        None => {
+                            preempt_st = status::INVALID_STATE;
+                            break;
+                        }
+                    }
+                    unsafe { nv_rs_os_busy_us(1) };
+                }
+                if preempt_st == status::OK && !preempted {
+                    preempt_st = status::TIMEOUT;
+                }
+            }
+        }
         self.clear_pfifo_pbdma_intrs();
         let restored = self.restore_runlist_after_rc(rl, orig_disabled)
             || self.restore_runlist_after_rc(rl, orig_disabled)
@@ -10583,8 +10617,10 @@ impl LiveEngine {
         if !restored {
             return status::INVALID_STATE;
         }
-        self.flush_bus_checked()
-            .map_or(status::INVALID_STATE, |_| status::OK)
+        if self.flush_bus_checked().is_err() {
+            return status::INVALID_STATE;
+        }
+        preempt_st
     }
 
     /// Whether re-enabling `runlist` belongs to another owner right now: HBM's pause holds it,
@@ -35672,6 +35708,88 @@ mod tests {
             m.runlist_preempt_val = 1 << 2;
         });
         assert_eq!(eng.preempt_group(0, 22, true, Some(3)), status::TIMEOUT);
+
+        // Checked eviction (`evict_ctx_checked`) must also issue hardware `RUNLIST_PREEMPT`
+        // (`0x2638`) for live Maxwell video groups before clearing WFI, while keeping
+        // scheduling-only behavior when the video runlist is not live.
+        let instance = nv_rs_core::rmapi::channel::Instance {
+            address: 0x7_7918_000,
+            aperture: nv_rs_core::mmu::ramin::Aperture::Video,
+        };
+        let orig_wfi = 0x1234_5000_0000_0005u64;
+        mock.with(|m| {
+            m.latching_regs.push(SCHED_DISABLE_REG);
+            m.plain_regs.insert(SCHED_DISABLE_REG, 0);
+        });
+
+        // 1. Unbooted Maxwell video runlist: scheduling-only cycle, no 0x2638 write, WFI cleared.
+        eng.maxwell_video_live_runlists = 0;
+        mock.with(|m| {
+            m.extra_reg_writes.clear();
+            m.write64(instance.address + 0x210, orig_wfi);
+        });
+        assert_eq!(eng.evict_ctx_checked(0, 22, 6, instance), status::OK);
+        assert_eq!(mock.with(|m| m.read64(instance.address + 0x210)), 0x4);
+        assert!(
+            !mock.with(|m| m
+                .extra_reg_writes
+                .iter()
+                .any(|&(reg, _)| reg == RUNLIST_PREEMPT_REG)),
+            "unbooted Maxwell video runlist must stay scheduling-only in checked eviction"
+        );
+
+        // 2. Live NVENC0 runlist with clearing 0x2638: writes 0x2638 = 1<<2 and clears WFI.
+        eng.maxwell_video_live_runlists = 1 << 2;
+        mock.with(|m| {
+            m.extra_reg_writes.clear();
+            m.runlist_preempt_val = 0;
+            m.write64(instance.address + 0x210, orig_wfi);
+        });
+        assert_eq!(eng.evict_ctx_checked(0, 22, 6, instance), status::OK);
+        assert_eq!(mock.with(|m| m.read64(instance.address + 0x210)), 0x4);
+        assert!(
+            mock.with(|m| m
+                .extra_reg_writes
+                .iter()
+                .any(|&(reg, val)| reg == RUNLIST_PREEMPT_REG && val == (1 << 2))),
+            "live Maxwell NVENC0 checked eviction must issue RUNLIST_PREEMPT (0x2638)"
+        );
+
+        // 3. Live NVENC0 runlist with stuck 0x2638: returns TIMEOUT, preserves WFI, restores sched.
+        mock.with(|m| {
+            m.runlist_preempt_val = 1 << 2;
+            m.write64(instance.address + 0x210, orig_wfi);
+        });
+        assert_eq!(eng.evict_ctx_checked(0, 22, 6, instance), status::TIMEOUT);
+        assert_eq!(mock.with(|m| m.read64(instance.address + 0x210)), orig_wfi);
+        assert_eq!(mock.with(|m| m.plain_regs[&SCHED_DISABLE_REG]), 0);
+
+        // 4. Live NVENC0 runlist with PRI fault read on 0x2638: INVALID_STATE, preserves WFI.
+        mock.with(|m| {
+            m.runlist_preempt_val = 0xbadf_5040;
+            m.write64(instance.address + 0x210, orig_wfi);
+        });
+        assert_eq!(
+            eng.evict_ctx_checked(0, 22, 6, instance),
+            status::INVALID_STATE
+        );
+        assert_eq!(mock.with(|m| m.read64(instance.address + 0x210)), orig_wfi);
+
+        // 5. Live NVENC0 runlist with failed 0x2638 write: INVALID_STATE, preserves WFI.
+        mock.with(|m| {
+            m.runlist_preempt_val = 0;
+            m.fail_runlist_preempt_write = true;
+            m.write64(instance.address + 0x210, orig_wfi);
+        });
+        assert_eq!(
+            eng.evict_ctx_checked(0, 22, 6, instance),
+            status::INVALID_STATE
+        );
+        assert_eq!(mock.with(|m| m.read64(instance.address + 0x210)), orig_wfi);
+        mock.with(|m| {
+            m.fail_runlist_preempt_write = false;
+        });
+
         eng.clear_and_free();
     }
 
