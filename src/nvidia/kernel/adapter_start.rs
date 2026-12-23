@@ -222,6 +222,69 @@ fn log_register_inventory(lease: &GpuLease) -> Result<(), i32> {
     Ok(())
 }
 
+/// Read-only Kepler (`GK10x`) registers logged when `hardware_inventory=1`.
+///
+/// The 580.178.04 inventory table above describes a different register layout;
+/// these reads settle the 470.256.02 REA questions against real silicon before
+/// any Kepler write path exists: identity (`PMC_BOOT_0`/`PMC_BOOT_42` at
+/// `0xa00`), PTOP topology (`0x22438` FBP count, `0x2243c` FBPA count,
+/// `0x22554` FBPA override bitmap), candidate local-memory words (`0x100ce0`,
+/// `0x1183a4`, broadcast `0x10f20c`, FBPA0/1 `0x11020c`/`0x11120c`), timer,
+/// and the PMU/FECS/GPCCS/SEC2 Falcon control registers. Every access is a
+/// single read.
+static KEPLER_INVENTORY: [(u32, u32); 23] = [
+    (0x0000_0000, 2),   // PMC_BOOT_0/1
+    (0x0000_0a00, 1),   // PMC_BOOT_42 (Kepler identity word)
+    (0x0000_00a8, 4),   // Maxwell-era 0xa8 block; unimplemented on GK107
+    (0x0000_0140, 2),   // PMC_INTR_EN_0/1 (Kepler)
+    (0x0000_0200, 1),   // PMC_ENABLE
+    (0x0002_2430, 12),  // PTOP scalar topology block (0x22438 FBP, 0x2243c FBPA)
+    (0x0002_2540, 8),   // PTOP 0x22548/0x22554 FBPA override bitmap
+    (0x0002_1c00, 8),   // fuse block near 0x21c14 (Maxwell-only)
+    (0x0010_0c00, 8),   // NV_PFB_CSTATUS/geometry candidates
+    (0x0010_0ce0, 1),   // 470 `_nv030509rm` word (unimplemented on GK107)
+    (0x0010_f20c, 1),   // Maxwell broadcast FBPA CSTATUS
+    (0x0011_020c, 4),   // FBPA0 CSTATUS + following words
+    (0x0011_83a4, 1),   // 470 `_nv030508rm` word (unimplemented on GK107)
+    (0x0010_0800, 1),   // probe #2 FBPA enable candidate
+    (0x0011_1200, 12),  // FBPA1 unit window: CSTATUS at 0x11120c
+    (0x0000_9400, 4),   // PTIMER
+    (0x0010_a100, 1),   // PMU FALCON_CPUCTL
+    (0x0008_7100, 1),   // SEC2 FALCON_CPUCTL (unimplemented on GK107)
+    (0x0040_9100, 1),   // FECS FALCON_CPUCTL
+    (0x0041_a100, 1),   // GPCCS FALCON_CPUCTL
+    (0x0002_2700, 64),  // NV_PTOP_DEVICE_INFO(0..0x3f)
+    (0x0010_0c80, 1),   // PFB/MMU control word
+    (0x0010_0cac, 2),   // PFB/MMU inherited words
+];
+
+/// Probe #2 strided sweep: `(first, stride, count)` words across the PFB
+/// aperture and Falcon window candidates, read-only.
+static KEPLER_INVENTORY_STRIDED: [(u32, u32, u32); 2] = [
+    (0x0010_020c, 0x1000, 32),
+    (0x0008_4100, 0x1000, 7),
+];
+
+/// Diagnostic only: read the Kepler register inventory. No write is made.
+fn log_kepler_inventory(lease: &GpuLease) -> Result<(), i32> {
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    for &(first, count) in KEPLER_INVENTORY.iter() {
+        for index in 0..count {
+            let offset = first + index * 4;
+            let value = guard.read(offset)?;
+            unsafe { nv_rs_hardware_inventory_log(guard.pci_token(), offset, value) };
+        }
+    }
+    for &(first, stride, count) in KEPLER_INVENTORY_STRIDED.iter() {
+        for index in 0..count {
+            let offset = first + index * stride;
+            let value = guard.read(offset)?;
+            unsafe { nv_rs_hardware_inventory_log(guard.pci_token(), offset, value) };
+        }
+    }
+    Ok(())
+}
+
 /// Diagnostic only. It performs no writes and is not part of initialization.
 fn log_inventory(lease: &GpuLease) -> Result<(), i32> {
     log_register_inventory(lease)?;
@@ -1841,6 +1904,10 @@ const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
+/// Kepler (GK10x) diagnostic VRAM size, measured by `read_kepler_fb_bytes`
+/// and logged on the first-open refusal (low/high 32-bit halves; 0/0 = refused).
+const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
+const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -2491,6 +2558,31 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
+    // Kepler GK10x is recognized (admission, identity, classes, VRAM sizing),
+    // but the 470.256.02 pre-GSP HAL (devinit, MMU/TLB, FIFO, GR/FECS/PMU/ACR
+    // and firmware route) is not ported. Refuse before touching BAR0 or
+    // requesting firmware, so a Kepler open is a pure -EOPNOTSUPP refusal.
+    if profile.id.is_kepler() {
+        let pci = lease.pci_token();
+        if unsafe { nv_rs_hardware_inventory() } {
+            // Read-only diagnostic: run the measured FBPA sizing arm end-to-end
+            // and log lo/hi halves. A read failure must not change the refusal.
+            let bytes = match unsafe { lease.lock_register_io() } {
+                Ok(mut guard) => nv_rs_core::mmu::vram::read_vram_bytes_for_family(
+                    nv_rs_core::gpu::chip_arch::ArchFamily::Kepler,
+                    |reg| guard.read(reg).ok(),
+                )
+                .unwrap_or(0),
+                Err(_) => 0,
+            };
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_KEPLER_VRAM_LO, bytes as u32);
+                nv_rs_bringup_note(pci, NOTE_KEPLER_VRAM_HI, (bytes >> 32) as u32);
+            }
+        }
+        return Err(-95);
+    }
+
     let pci = lease.pci_token();
     unsafe {
         unsafe extern "C" {
@@ -2802,6 +2894,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
             fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
         }
+        // SAFETY: `lease` keeps `pci` live. ApiGuard holds the RM API lock for activation,
+        // initial telemetry and retirement. Parked ticks use the non-blocking node lock.
         unsafe {
             // `nv_rs_runtime_park_wait` drops the RM API lock while parked and takes it
             // again at stop, so the caller must own it across activate, park and
@@ -2846,8 +2940,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 }
             };
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None);
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+            if let Some(what) = profile.id.no_compute_log() {
+                nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
+            }
             let mut park_err: Option<i32> = None;
             loop {
                 match nv_rs_runtime_park_wait(pci) {
@@ -2863,7 +2960,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 LegacyIna3221Poll::Unavailable { .. } => None,
                             }
                         });
-                        crate::rmapi_node::update_live_telemetry(pci, 0, None, hw_power_mw, None);
+                        crate::rmapi_node::update_live_telemetry(
+                            pci, 0, None, hw_power_mw, None, false,
+                        );
                     }
                     3 => nv_rs_runtime_hshub_complete(pci, -95),
                     rc => {
@@ -2876,7 +2975,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
             // Invalidate live power telemetry on legacy runtime retirement so a stopped
             // producer never leaves a stale reading in RMAPI GPU facts.
-            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None);
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
@@ -3295,7 +3394,11 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     // state is touched; the GV100 firmware container probe stays in
                     // `log_inventory`, where that container is the one consumed.
                     if nv_rs_hardware_inventory() {
-                        log_register_inventory(&lease)?;
+                        if legacy_profile.id.is_kepler() {
+                            log_kepler_inventory(&lease)?;
+                        } else {
+                            log_register_inventory(&lease)?;
+                        }
                     }
                     let (runtime, level) = resolve_bringup_mode();
                     return boot_maxwell_pascal_pre_gsp(&lease, legacy_profile, level, runtime);

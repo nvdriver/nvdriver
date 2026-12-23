@@ -24,7 +24,10 @@ use super::gsp_rpc::{
     MCTP_HEADER_VERSION_1, MCTP_MAGIC, MCTP_MSG_HEADER_VENDOR_ID_NV, MSG_ELEM_HDR_620_NO_ENC,
     NVDM_TYPE_RM_RPC,
 };
-use crate::gpu::gsp_boot::{GspFirmwareChipFamily, GspFwWprMeta};
+use crate::gpu::gr_golden::is_pri_error;
+use crate::gpu::gsp_boot::{riscv_reg, GspFirmwareChipFamily, GspFwWprMeta};
+use crate::gpu::gsp_hs_falcon::{flcn_off, FalconRegs};
+use crate::gpu::msix::{GFW_BOOT, GFW_BOOT_PLM};
 
 pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
     matches!(
@@ -38,6 +41,72 @@ pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
 /// carveout (`gsp_tu10x.bin`), and its VBIOS carries a `FALCON_UCODE_DESC_V2` FWSEC.
 pub const fn uses_tu_falcons(family: GspFirmwareChipFamily) -> bool {
     is_turing(family) || matches!(family, GspFirmwareChipFamily::Ga100)
+}
+
+/// `kflcnIsRiscvActive_HAL`: the register, from the RISC-V base of a falcon, and its ACTIVE_STAT bit.
+/// `NV_PRISCV_RISCV_CORE_SWITCH_RISCV_STATUS` bit 0 (`_TU102`), `NV_PRISCV_RISCV_CPUCTL` bit 7 (`_GA102`).
+pub const fn riscv_active_stat(family: GspFirmwareChipFamily) -> (u32, u32) {
+    if uses_tu_falcons(family) {
+        (0x240, 1)
+    } else {
+        (flcn_off::RISCV_CPUCTL, flcn_off::RISCV_CPUCTL_ACTIVE_STAT)
+    }
+}
+
+/// What a GPU shows about its GSP-RM after a function-level reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspAfterReset {
+    /// The GPU's own boot has not completed, or the GSP falcon that ran it has not halted: the other registers mean
+    /// nothing yet.
+    Booting,
+    /// WPR2 is still set, the GSP RISC-V core is active, or one of them cannot be read.
+    NotStopped,
+    /// WPR2 is clear and the core is not active. Proof of the reset only if WPR2 was set before it.
+    Stopped,
+}
+
+/// The registers `gsp_after_reset` judges, to be read in this order: `NV_PFALCON_FALCON_CPUCTL` of the GSP, then GFW
+/// boot mask and progress (stock waits after an FLR for the falcon to halt, then checks the progress,
+/// `gpuWaitForGfwBootComplete_TU102`; the progress alone may still be the one from before the reset), WPR2 end (`kgspIsWpr2Up_TU102`), GSP RISC-V status. `None` for a
+/// family without a known rule: before Turing, and Hopper and later, which boot GSP-RM through the FSP.
+pub const fn gsp_after_reset_regs(family: GspFirmwareChipFamily) -> Option<[u32; 5]> {
+    if !uses_tu_falcons(family)
+        && !matches!(
+            family,
+            GspFirmwareChipFamily::Ga10x | GspFirmwareChipFamily::Ad10x
+        )
+    {
+        return None;
+    }
+    Some([
+        FalconRegs::GA102_GSP.reg_base + flcn_off::CPUCTL,
+        GFW_BOOT_PLM,
+        GFW_BOOT,
+        riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI,
+        FalconRegs::GA102_GSP.reg_base2 + riscv_active_stat(family).0,
+    ])
+}
+
+/// Judges the values of [`gsp_after_reset_regs`]. An unreadable register never counts as stopped.
+pub const fn gsp_after_reset(family: GspFirmwareChipFamily, v: [u32; 5]) -> GspAfterReset {
+    let [cpuctl, plm, progress, wpr2_hi, riscv] = v;
+    if is_pri_error(cpuctl)
+        || cpuctl & flcn_off::CPUCTL_HALTED == 0
+        || is_pri_error(plm)
+        || plm & 1 == 0
+        || is_pri_error(progress)
+        || progress & 0xff != 0xff
+    {
+        GspAfterReset::Booting
+    } else if is_pri_error(wpr2_hi)
+        || wpr2_hi >> 4 != 0
+        || is_pri_error(riscv)
+        || riscv & riscv_active_stat(family).1 != 0
+    {
+        GspAfterReset::NotStopped
+    } else {
+        GspAfterReset::Stopped
+    }
 }
 
 /// `kgspIsDebugModeEnabled_HAL`: `NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS` bit 0 clear means GSP debug mode,
@@ -652,8 +721,10 @@ pub const fn bar1_probe_va(client_base: u64, client_last: u64, mapped_len: u64) 
 /// - `[0, static_end)` remains permanently 1:1 identity-mapped in 2 MiB `PD0` entries for
 ///   GSP-RM reserved low VRAM, `Ga10xMem`'s internal `pt_wc` pool `[int_floor, int_top)`,
 ///   boot `bar1_check`, and static-BAR1 modeset allocations (such as display head LUTs).
-/// - `[dynamic_va_start, dynamic_va_end)` (`dynamic_va_start == static_end`) is managed by
-///   `DynamicBar1Hw`, remapping arbitrary physical VRAM addresses across the full VRAM heap.
+/// - `[static_end, dynamic_va_start)` is empty, or [`BAR1_PT_WINDOW`] over the top of an internal
+///   pool that lies above BAR1, so its page tables are CPU-writable there (`pt_wc`).
+/// - `[dynamic_va_start, dynamic_va_end)` is managed by `DynamicBar1Hw`, remapping arbitrary
+///   physical VRAM addresses across the full VRAM heap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GspDynamicBar1Plan {
     pub static_end: u64,
@@ -661,6 +732,9 @@ pub struct GspDynamicBar1Plan {
     pub dynamic_va_end: u64,
     pub force_64k: bool,
 }
+
+/// BAR1 space for page tables when the internal pool is not in the 1:1 prefix: 4096 tables.
+pub const BAR1_PT_WINDOW: u64 = 16 << 20;
 
 /// Plans a hybrid static-low + dynamic-high BAR1 layout for a GSP-RM GPU when its PCI BAR1
 /// aperture is smaller than usable client VRAM (`bar1_usable < client_last + 1`).
@@ -762,9 +836,16 @@ pub const fn plan_gsp_dynamic_bar1(
     {
         return None;
     }
+    let pt_window = if int_top > bar1_usable
+        && dynamic_va_end - static_end >= MIN_DYNAMIC_WITH_PREFIX + BAR1_PT_WINDOW
+    {
+        BAR1_PT_WINDOW
+    } else {
+        0
+    };
     Some(GspDynamicBar1Plan {
         static_end,
-        dynamic_va_start: static_end,
+        dynamic_va_start: static_end + pt_window,
         dynamic_va_end,
         force_64k: force_64k_for_aperture(bar1_usable),
     })
@@ -5969,6 +6050,46 @@ mod tests {
     }
 
     #[test]
+    fn a_gsp_counts_as_stopped_after_a_reset_only_when_wpr2_and_the_core_say_so() {
+        use GspAfterReset::{Booting, NotStopped, Stopped};
+        use GspFirmwareChipFamily as F;
+        for (family, status, active) in [
+            (F::Tu10x, 0x11_1240, 1),
+            (F::Tu11x, 0x11_1240, 1),
+            (F::Ga100, 0x11_1240, 1),
+            (F::Ga10x, 0x11_1388, 0x80),
+            (F::Ad10x, 0x11_1388, 0x80),
+        ] {
+            assert_eq!(
+                gsp_after_reset_regs(family),
+                Some([0x11_0100, 0x11_8128, 0x11_8234, 0x1f_a828, status])
+            );
+            let judge = |v| gsp_after_reset(family, v);
+            assert_eq!(judge([0x10, 1, 0x3ff, 0, 0]), Stopped);
+            // the bits below the WPR2 address and the other family's ACTIVE_STAT say nothing
+            assert_eq!(judge([0x10, 1, 0x3ff, 0xf, 0x81 ^ active]), Stopped);
+            // the RTX 2080 of 2026-12-22 after its failed Booter Unload
+            assert_eq!(judge([0x10, 1, 0x3ff, 0x1ff_ee00, 0]), NotStopped);
+            assert_eq!(judge([0x10, 1, 0x3ff, 0, active]), NotStopped);
+            for unreadable in [u32::MAX, 0xbadf_1100] {
+                assert_eq!(judge([0x10, 1, 0x3ff, unreadable, 0]), NotStopped);
+                assert_eq!(judge([0x10, 1, 0x3ff, 0, unreadable]), NotStopped);
+                assert_eq!(judge([unreadable; 5]), Booting);
+                assert_eq!(judge([unreadable, 1, 0x3ff, 0, 0]), Booting);
+                assert_eq!(judge([0x10, unreadable, 0x3ff, 0, 0]), Booting);
+                assert_eq!(judge([0x10, 1, unreadable, 0, 0]), Booting);
+            }
+            assert_eq!(judge([0x10, 0, 0x3ff, 0, 0]), Booting);
+            assert_eq!(judge([0x10, 1, 0x355, 0, 0]), Booting);
+            // the progress still reads as before the reset while the falcon runs
+            assert_eq!(judge([0x2, 1, 0x3ff, 0, 0]), Booting);
+        }
+        for family in [F::Null, F::Gh100, F::Gb10x, F::Gb20x, F::Gb10y, F::Gb20y] {
+            assert_eq!(gsp_after_reset_regs(family), None);
+        }
+    }
+
+    #[test]
     fn classify_booter_unload_detects_mailbox_and_wpr2_failures() {
         assert_eq!(classify_booter_unload(0, 0, 0), BooterUnloadOutcome::Clean);
         // Low 4 bits of WPR2_ADDR_HI are not part of the address field (shifted >> 4).
@@ -6408,14 +6529,23 @@ mod tests {
 
         // 2. Non-ReBAR AD102 / GA102 (24 GiB VRAM, 256 MiB BAR1, top-placed int_top > 256 MiB):
         //    preserves [0, 40 MiB) (client_base 31.5 MiB + 8 MiB prefix aligned to 2 MiB) and
-        //    gives ~216 MiB to dynamic BAR1.
+        //    gives ~200 MiB to dynamic BAR1, above 16 MiB for the page tables of the top-placed pool.
         let non_rebar_24g =
             plan_gsp_dynamic_bar1(256 * MIB, 23 * GIB, 0x01f8_0000, 22 * GIB - 1, false)
                 .expect("non-ReBAR 24 GiB GPU must enable dynamic BAR1");
         assert_eq!(non_rebar_24g.static_end, 40 * MIB);
-        assert_eq!(non_rebar_24g.dynamic_va_start, 40 * MIB);
+        assert_eq!(non_rebar_24g.dynamic_va_start, 40 * MIB + BAR1_PT_WINDOW);
         assert_eq!(non_rebar_24g.dynamic_va_end, 0x0fff_0000);
         assert!(non_rebar_24g.force_64k);
+
+        //    Quadro RTX 6000 (TU102, 24 GiB): GSP-RM's heap starts at 143.25 MiB, so the pool cannot
+        //    be below 256 MiB either; 87.9375 MiB stay dynamic.
+        let quadro =
+            plan_gsp_dynamic_bar1(256 * MIB, 0x5_f3a0_0000, 0x8f4_0000, 0x5_e64f_ffff, false)
+                .expect("Quadro RTX 6000 must enable dynamic BAR1");
+        assert_eq!(quadro.static_end, 152 * MIB);
+        assert_eq!(quadro.dynamic_va_start, 168 * MIB);
+        assert_eq!(quadro.dynamic_va_end, 0x0fff_0000);
 
         // 3. ReBAR AD102 RTX 4090 (24 GiB VRAM, 32 GiB BAR1 clamped to 24 GiB) -> static 1:1.
         assert_eq!(
@@ -8924,18 +9054,18 @@ mod tests {
 
     #[test]
     fn gsp_dynamic_bar1_teardown_avoids_lost_gpu_mmio_and_releases_on_all_pm_paths() {
-        let hw_live = glue_fn(
-            include_str!("../../kernel/ga10x_mem.rs"),
-            "pub fn bar1_hw_live(",
-        );
+        let mem = include_str!("../../kernel/ga10x_mem.rs");
+        let gone = glue_fn(mem, "unsafe fn pci_gone(");
         assert_glue_order(
-            hw_live,
+            gone,
             [
-                "nv_rs_pci_is_removed(self.regs.0)",
-                "nv_rs_pci_is_suspend_dma_revoked(self.regs.0)",
+                "nv_rs_pci_is_removed(pci)",
+                "nv_rs_pci_is_suspend_dma_revoked(pci)",
             ],
             1,
         );
+        let hw_live = glue_fn(mem, "pub fn bar1_hw_live(");
+        assert_glue_order(hw_live, ["!self.hw_gone()", "pci_gone(self.regs.0)"], 1);
         let open_body = glue_fn(include_str!("../../kernel/ga10x.rs"), "pub(crate) fn open(");
         let (lost_arm, live_arm) = open_body
             .split_once("} else {")
@@ -9085,7 +9215,13 @@ mod tests {
             "pm_runtime_mark_last_busy(",
             "pm_runtime_put_noidle(",
         ];
-        const ALLOWED: [(&str, &str, usize); 3] = [
+        const ALLOWED: [(&str, &str, usize); 4] = [
+            (
+                // `release_retained_store`, balancing its own pm_runtime_resume_and_get on a GPU without a driver.
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_put_noidle(",
+                1,
+            ),
             (
                 "kernel-open/nvidia/pci_adapter.c",
                 "pm_runtime_put_noidle(",

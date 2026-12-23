@@ -12,6 +12,7 @@
 #include <linux/string.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
+#include "dma_adapter.h"
 #include "pci_adapter.h"
 #include "pci_driver.h"
 #include "platform_driver.h"
@@ -21,7 +22,7 @@
 #include "hwmon_adapter.h"
 #include "acpi_power_adapter.h"
 extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
-                               u16 subvendor, u16 subdevice);
+                               u16 subvendor, u16 subdevice, bool named);
 extern int nv_rs_gpu_pm_suspend_begin(void *storage, u32 action,
                                       bool runtime_was_active, u32 *out_gpu_id);
 extern void nv_rs_gpu_pm_suspend_rollback(void *storage);
@@ -32,6 +33,7 @@ extern void nv_rs_gpu_pm_resume_fail(void *storage);
 extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
+extern bool nv_rs_gpu_is_diagnostic_only(const void *storage);
 extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active);
 extern int nv_rs_gpu_pm_runtime_resume_begin(void *storage, u32 *out_flags);
 extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
@@ -43,7 +45,7 @@ extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
-extern void nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
+extern bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -84,11 +86,11 @@ static bool nv_rs_pci_target_matches(const char *target, const char *bdf)
 }
 /* Register reads for the RM API device node: the locked BAR0 read of the PCI lease. The
  * node only reads (rmapi_node.h); the lease reference taken at probe is dropped by it. */
-static int nv_rs_rmapi_read32(void *cookie, u64 offset, u32 *value)
+static int nv_rs_pci_rmapi_read32(void *cookie, u64 offset, u32 *value)
 {
     return nv_rs_pci_read32(cookie, offset, value);
 }
-static void nv_rs_rmapi_release(void *cookie)
+static void nv_rs_pci_rmapi_release(void *cookie)
 {
     nv_rs_pci_put(cookie);
 }
@@ -162,12 +164,19 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 #endif
     if (!nv_rs_pci_admitted((pdev->class >> 16) & 0xff,
             (pdev->class >> 8) & 0xff, pdev->vendor, pdev->device,
-            pdev->subsystem_vendor, pdev->subsystem_device)) {
+            pdev->subsystem_vendor, pdev->subsystem_device,
+            strcmp(pci_target, "*") != 0)) {
         dev_info(&pdev->dev,
                  "nvdriver: pci_admitted rejected class=0x%02x subclass=0x%02x vendor=0x%04x device=0x%04x subsys=0x%04x:0x%04x\n",
                  (pdev->class >> 16) & 0xff, (pdev->class >> 8) & 0xff,
                  pdev->vendor, pdev->device,
                  pdev->subsystem_vendor, pdev->subsystem_device);
+        return -ENODEV;
+    }
+    /* Stock 580.178.04 nv_pci_probe ignores VFs unless built as a vGPU host. A VF shares
+     * its PF's bus, and often its slot: the GPU ID, which leaves out the function. */
+    if (pdev->is_virtfn) {
+        dev_info(&pdev->dev, "nvdriver: ignoring probe of SR-IOV virtual function\n");
         return -ENODEV;
     }
     error = nv_rs_pci_open(pdev, &lease);
@@ -218,7 +227,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         dev_warn(&pdev->dev, "not listed on the RM API control node (%d)\n", error);
     else {
         if (nv_rs_pci_get(lease) &&
-            nv_rs_rmapi_node_gpu_reader(pdev, nv_rs_rmapi_read32, nv_rs_rmapi_release, lease))
+            nv_rs_rmapi_node_gpu_reader(pdev, nv_rs_pci_rmapi_read32, nv_rs_pci_rmapi_release, lease))
             nv_rs_pci_put(lease);
         nv_rs_rmapi_node_gpu_runtime(pdev, owner);
     }
@@ -359,7 +368,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
         /* A teardown that failed may have left the firmware able to keep writing through the
          * ctxdmas it still owns.  Parked display buffers of this GPU must then not be returned to
          * the allocator, including by the drain that runs when this module unloads. */
-        nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, clean_err == 0);
+        (void)nv_rs_modeset_dma_note_gpu_quiescence(gpu_id, clean_err == 0);
     }
 #ifndef NV_RS_PCI_TEST_EDU
     {
@@ -686,17 +695,20 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
             return -EIO;
         }
     }
-    was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
-    error = nv_rs_pci_bus_master(lease, true);
-    if (error) {
-        if (was_revoked)
-            nv_rs_pci_revoke_bus_master_for_suspend(lease);
-        nv_rs_pci_put(lease);
-        dev_err(dev,
-                "PM resume Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d); leaving device in D3hot with bus mastering disabled\n",
-                gpu_id, error);
-        nv_rs_pm_return_to_d3hot(pdev, true);
-        return -EIO;
+    /* A diagnostic-only GPU keeps Bus Master off, so its DMA stays revoked too. */
+    if (!nv_rs_gpu_is_diagnostic_only(gpu)) {
+        was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
+        error = nv_rs_pci_bus_master(lease, true);
+        if (error) {
+            if (was_revoked)
+                nv_rs_pci_revoke_bus_master_for_suspend(lease);
+            nv_rs_pci_put(lease);
+            dev_err(dev,
+                    "PM resume Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d); leaving device in D3hot with bus mastering disabled\n",
+                    gpu_id, error);
+            nv_rs_pm_return_to_d3hot(pdev, true);
+            return -EIO;
+        }
     }
     nv_rs_pci_put(lease);
     if (out_was_revoked)
@@ -1156,6 +1168,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
             return PCI_ERS_RESULT_DISCONNECT;
         }
         {
+            bool diagnostic_only = nv_rs_gpu_is_diagnostic_only(nv_rs_gpu_owner_state(owner));
             bool was_revoked = false;
             int bm_err;
 
@@ -1171,20 +1184,24 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                             gpu_id);
                     return PCI_ERS_RESULT_DISCONNECT;
                 }
-                was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
+                /* A diagnostic-only GPU keeps Bus Master off, so its DMA stays revoked too. */
+                if (!diagnostic_only)
+                    was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
             }
-            bm_err = nv_rs_pci_bus_master(lease, true);
-            if (bm_err) {
-                if (was_revoked)
-                    nv_rs_pci_revoke_bus_master_for_suspend(lease);
-                nv_rs_pci_put(lease);
-                pci_clear_master(pdev);
-                if (pci_is_enabled(pdev))
-                    pci_disable_device(pdev);
-                dev_err(&pdev->dev,
-                        "nvidia_rs: AER slot_reset Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d); disconnecting device\n",
-                        gpu_id, bm_err);
-                return PCI_ERS_RESULT_DISCONNECT;
+            if (!diagnostic_only) {
+                bm_err = nv_rs_pci_bus_master(lease, true);
+                if (bm_err) {
+                    if (was_revoked)
+                        nv_rs_pci_revoke_bus_master_for_suspend(lease);
+                    nv_rs_pci_put(lease);
+                    pci_clear_master(pdev);
+                    if (pci_is_enabled(pdev))
+                        pci_disable_device(pdev);
+                    dev_err(&pdev->dev,
+                            "nvidia_rs: AER slot_reset Bus Master restore via PCI lease failed (gpu_id=0x%08x, err=%d); disconnecting device\n",
+                            gpu_id, bm_err);
+                    return PCI_ERS_RESULT_DISCONNECT;
+                }
             }
             nv_rs_pci_put(lease);
             if (was_revoked)
@@ -1220,6 +1237,64 @@ static const struct pci_device_id nv_rs_ids[] = {
     {0}
 };
 /* No MODULE_DEVICE_TABLE: do not autoload/compete for devices by product list. */
+/* `echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/release_retained`: resets an unbound GPU by FLR and then frees
+ * the memory that failed teardowns kept from it, whose module pins make rmmod fail (stock divergence SD-49). Root
+ * asks for it by name; the driver never resets a GPU for this on its own. The quarantine of the slot itself lasts
+ * until the module is reloaded. */
+static ssize_t release_retained_store(struct device_driver *driver, const char *buf, size_t count)
+{
+    struct device *dev = bus_find_device_by_name(&pci_bus_type, NULL, buf);
+    struct pci_dev *pdev;
+    unsigned int freed = 0;
+    int error;
+
+    if (!dev)
+        return -ENODEV;
+    pdev = to_pci_dev(dev);
+    /* Any PCI function can be named here: one that nothing was kept for, or another driver's, is not even woken.
+     * Asked again under the device lock. */
+    if (!nv_rs_has_retained(dev)) {
+        error = -ENOENT;
+        goto out;
+    }
+    /* With an upstream bridge that may sleep, nothing read from the GPU could be trusted. */
+    error = pm_runtime_resume_and_get(dev);
+    if (error)
+        goto out;
+    /* Not pci_dev_lock(): Linux 5.15 does not export it. */
+    if (!pci_dev_trylock(pdev)) {
+        error = -EBUSY;
+        goto out_put;
+    }
+#ifdef CONFIG_PCI_IOV
+    /* The FLR would take the virtual functions down with it. */
+    if (pci_num_vf(pdev) > 0 || nv_rs_sriov_teardown_pending(pdev))
+        error = -EBUSY;
+    else
+#endif
+        error = nv_rs_has_retained(dev) ? nv_rs_pci_flr_unbound(pdev) : -ENOENT;
+    /* The display buffers parked for this GPU go back when the module unloads, as after a confirmed stop. Recorded
+     * before anything is freed, because a second write finds nothing kept and could not make up for it. */
+    if (!error && !nv_rs_modeset_dma_note_gpu_quiescence(nv_rs_pdev_gpu_id(pdev), true))
+        error = -ENOSPC;
+    if (!error)
+        freed = nv_rs_free_retained(dev);
+    pci_dev_unlock(pdev);
+out_put:
+    pm_runtime_put_noidle(dev);
+out:
+    if (error)
+        dev_warn(dev, "nvidia_rs: release_retained refused or failed (%d); nothing was freed\n", error);
+    else
+        dev_info(dev, "nvidia_rs: FLR done, %u retained sets freed; reload nvidia_rs before binding this GPU again\n",
+                 freed);
+    put_device(dev);
+    return error ? error : count;
+}
+static DRIVER_ATTR_WO(release_retained);
+static struct attribute *nv_rs_driver_attrs[] = { &driver_attr_release_retained.attr, NULL };
+ATTRIBUTE_GROUPS(nv_rs_driver);
+
 static struct pci_driver nv_rs_driver = {
     .name = "nvidia_rs", .id_table = nv_rs_ids,
     .probe = nv_rs_probe, .remove = nv_rs_remove,
@@ -1228,6 +1303,7 @@ static struct pci_driver nv_rs_driver = {
 #endif
     .shutdown = nv_rs_shutdown,
     .err_handler = &nv_rs_err_handlers,
+    .groups = nv_rs_driver_groups,
 #ifdef CONFIG_PM
     .driver.pm = &nv_rs_pm_ops,
 #endif

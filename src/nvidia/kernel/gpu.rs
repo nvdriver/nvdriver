@@ -2656,6 +2656,28 @@ pub unsafe extern "C" fn nv_rs_gpu_pm_has_resume_failed(storage: *const KernelGp
     }
 }
 
+/// Returns true for GPUs bound solely for read-only diagnostics (Kepler GK10x,
+/// whose first open refuses with `-EOPNOTSUPP` before enabling PCI Bus Master).
+/// PM resume and AER recovery must not enable Bus Master for these devices.
+/// # Safety
+/// `storage` is a live `KernelGpu` or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_is_diagnostic_only(storage: *const KernelGpu) -> bool {
+    unsafe {
+        if !valid(storage) {
+            return false;
+        }
+        let (Ok(arch), Ok(impl_id)) = (
+            u8::try_from((*storage).architecture),
+            u8::try_from((*storage).implementation),
+        ) else {
+            return false;
+        };
+        nv_rs_core::gpu::legacy_hal::chip::profile_for_arch_impl(arch, impl_id)
+            .is_some_and(|p| p.id.is_kepler())
+    }
+}
+
 const _: () = assert!(mem::size_of::<ProbeInfo>() == 20);
 
 #[cfg(test)]
