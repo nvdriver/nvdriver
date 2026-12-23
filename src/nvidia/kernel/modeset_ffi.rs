@@ -25,6 +25,12 @@ unsafe extern "C" {
     fn nv_rs_rm_api_unlock();
     fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32, external_client: bool) -> i32;
     fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32, external_client: bool);
+    fn nv_rs_rmapi_kernel_open_gpu_instance(
+        gpu_id: u32,
+        external_client: bool,
+        token_out: *mut u64,
+    ) -> i32;
+    fn nv_rs_rmapi_kernel_close_gpu_instance(token: u64, external_client: bool) -> i32;
     fn nv_rs_rmapi_os_free_pages(token: u64);
 }
 
@@ -594,7 +600,12 @@ pub(crate) unsafe fn register_live_gpu(gpu_id: u32) {
             is_soc_disp: 0,
             os_device_ptr: 0,
         };
-        let _ = reg_mut().register_gpu(info);
+        let existed = reg_mut().gpu_info(gpu_id).is_some();
+        if reg_mut().register_gpu(info) && !track_modeset_ensure_registered(gpu_id, !existed) {
+            if !existed {
+                let _ = reg_mut().unregister_gpu(gpu_id);
+            }
+        }
     }
 }
 
@@ -624,6 +635,12 @@ pub unsafe extern "C" fn nv_rs_modeset_register_gpu(
             let _guard = LockGuard::acquire();
             let existed = reg_mut().gpu_info(gpu_id).is_some();
             let ok = reg_mut().register_gpu(info);
+            if ok && !track_modeset_ensure_registered(gpu_id, !existed) {
+                if !existed {
+                    let _ = reg_mut().unregister_gpu(gpu_id);
+                }
+                return false;
+            }
             let probe_fn = if ok && !existed {
                 reg_mut().callbacks().map_or(0, |cb| cb.probe)
             } else {
@@ -649,6 +666,9 @@ pub unsafe extern "C" fn nv_rs_modeset_unregister_gpu(gpu_id: u32) -> bool {
         let (present, remove_fn) = {
             let _guard = LockGuard::acquire();
             let present = reg_mut().begin_remove(gpu_id);
+            if present {
+                track_modeset_unregister(gpu_id);
+            }
             let remove_fn = if present {
                 reg_mut().callbacks().map_or(0, |cb| cb.remove)
             } else {
@@ -1001,58 +1021,299 @@ pub unsafe extern "C" fn nv_rs_modeset_enumerate_gpus(gpu_info: *mut NvGpuInfo) 
     }
 }
 
+/// Per-GPU modeset open tracker (guarded by `LockGuard` alongside `reg_mut()`):
+/// - Populated from both `register_live_gpu()` and `nv_rs_modeset_register_gpu()`.
+/// - Reclaimed immediately on clean `nv_rs_modeset_unregister_gpu()` (`retired_opens == 0`).
+/// - Because the 580 modeset ABI (`open_gpu(gpu_id, sp)` / `close_gpu(gpu_id, sp)`) cannot carry
+///   a session cookie, any opens still outstanding across `nv_rs_modeset_unregister_gpu()` move
+///   into `retired_opens`; a replacement GPU at the same `gpu_id` refuses `open_gpu` (`-EBUSY`)
+///   until those retired closes drain, so a late close can never decrement a live replacement.
+/// - `reg_epoch` detects removal + same-BDF reprobe across the unlocked C RMAPI open, and the
+///   opaque 64-bit `rmapi_token` (`(minor << 48) | global_seq`) binds rollback and close strictly
+///   to the original RMAPI minor+instance even if minor numbers are reassigned.
+#[derive(Clone, Copy)]
+struct ModesetGpuTrack {
+    gpu_id: u32,
+    reg_epoch: u32,
+    rmapi_token: u64,
+    live_opens: u32,
+    retired_opens: u32,
+    registered: bool,
+    in_use: bool,
+}
+
+impl ModesetGpuTrack {
+    const EMPTY: Self = Self {
+        gpu_id: 0,
+        reg_epoch: 0,
+        rmapi_token: 0,
+        live_opens: 0,
+        retired_opens: 0,
+        registered: false,
+        in_use: false,
+    };
+}
+
+static mut MODESET_GPU_TRACK: [ModesetGpuTrack; NV_MAX_GPUS * 2] =
+    [ModesetGpuTrack::EMPTY; NV_MAX_GPUS * 2];
+static mut MODESET_NEXT_REG_EPOCH: u32 = 1;
+
+unsafe fn next_reg_epoch() -> u32 {
+    unsafe {
+        let epoch_ptr = ptr::addr_of_mut!(MODESET_NEXT_REG_EPOCH);
+        let mut next = *epoch_ptr;
+        if next == 0 {
+            next = 1;
+        }
+        *epoch_ptr = next.wrapping_add(1);
+        next
+    }
+}
+
+unsafe fn track_modeset_ensure_registered(gpu_id: u32, bump_epoch: bool) -> bool {
+    unsafe {
+        let slots = &mut *ptr::addr_of_mut!(MODESET_GPU_TRACK);
+        for slot in slots.iter_mut() {
+            if slot.in_use && slot.gpu_id == gpu_id {
+                if !slot.registered || bump_epoch {
+                    slot.reg_epoch = next_reg_epoch();
+                }
+                slot.registered = true;
+                return true;
+            }
+        }
+        for slot in slots.iter_mut() {
+            if !slot.in_use {
+                *slot = ModesetGpuTrack {
+                    gpu_id,
+                    reg_epoch: next_reg_epoch(),
+                    rmapi_token: 0,
+                    live_opens: 0,
+                    retired_opens: 0,
+                    registered: true,
+                    in_use: true,
+                };
+                return true;
+            }
+        }
+        false
+    }
+}
+
+unsafe fn track_modeset_unregister(gpu_id: u32) {
+    unsafe {
+        let slots = &mut *ptr::addr_of_mut!(MODESET_GPU_TRACK);
+        for slot in slots.iter_mut() {
+            if slot.in_use && slot.gpu_id == gpu_id {
+                // The registry (begin_remove) waits for every open/close to finish before the final
+                // unregister; keep live_opens/rmapi_token so each close still calls close_gpu and
+                // releases the original RMAPI instance. Refuse new opens meanwhile.
+                slot.registered = false;
+                if slot.live_opens == 0 && slot.retired_opens == 0 {
+                    *slot = ModesetGpuTrack::EMPTY;
+                }
+                return;
+            }
+        }
+    }
+}
+
+unsafe fn track_modeset_open_preflight(gpu_id: u32) -> Result<u32, i32> {
+    unsafe {
+        let slots = &*ptr::addr_of!(MODESET_GPU_TRACK);
+        for slot in slots.iter() {
+            if slot.in_use && slot.gpu_id == gpu_id {
+                if !slot.registered {
+                    return Err(-19); // -ENODEV
+                }
+                if slot.retired_opens > 0 {
+                    return Err(-16); // -EBUSY: retired close for this gpu_id still pending
+                }
+                return Ok(slot.reg_epoch);
+            }
+        }
+        Err(-19)
+    }
+}
+
+unsafe fn track_modeset_open_commit(
+    gpu_id: u32,
+    expected_epoch: u32,
+    token: u64,
+) -> Result<(), i32> {
+    unsafe {
+        if token == 0 {
+            return Err(-19);
+        }
+        let slots = &mut *ptr::addr_of_mut!(MODESET_GPU_TRACK);
+        for slot in slots.iter_mut() {
+            if slot.in_use && slot.gpu_id == gpu_id {
+                if !slot.registered || slot.reg_epoch != expected_epoch {
+                    return Err(-19); // -ENODEV: GPU removed/re-probed mid-open
+                }
+                if slot.retired_opens > 0 {
+                    return Err(-16); // -EBUSY
+                }
+                if slot.live_opens > 0 && slot.rmapi_token != token {
+                    return Err(-19);
+                }
+                let next_count = slot.live_opens.checked_add(1).ok_or(-12)?;
+                slot.rmapi_token = token;
+                slot.live_opens = next_count;
+                return Ok(());
+            }
+        }
+        Err(-19)
+    }
+}
+
+unsafe fn track_modeset_close_locked(gpu_id: u32) -> Option<u64> {
+    unsafe {
+        let slots = &mut *ptr::addr_of_mut!(MODESET_GPU_TRACK);
+        for slot in slots.iter_mut() {
+            if slot.in_use && slot.gpu_id == gpu_id {
+                if slot.retired_opens > 0 && slot.live_opens == 0 {
+                    slot.retired_opens -= 1;
+                    if !slot.registered && slot.retired_opens == 0 {
+                        *slot = ModesetGpuTrack::EMPTY;
+                    }
+                    return None;
+                }
+                if slot.live_opens > 0 && reg_mut().close_gpu(gpu_id).is_ok() {
+                    let token = slot.rmapi_token;
+                    slot.live_opens -= 1;
+                    if slot.live_opens == 0 {
+                        slot.rmapi_token = 0;
+                        if !slot.registered && slot.retired_opens == 0 {
+                            *slot = ModesetGpuTrack::EMPTY;
+                        }
+                    }
+                    return if token != 0 { Some(token) } else { None };
+                }
+                return None;
+            }
+        }
+        None
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_gpu_reg_epoch(gpu_id: u32) -> u32 {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        let slots = &*ptr::addr_of!(MODESET_GPU_TRACK);
+        for slot in slots.iter() {
+            if slot.in_use && slot.gpu_id == gpu_id && slot.registered {
+                return slot.reg_epoch;
+            }
+        }
+        0
+    }
+}
+
 /// `open_gpu` of the 615 form (`nvidia_dev_get(gpu_id, sp, reset_aware)`, [OGKM 615] `nv.c:5476-5496`):
 /// `reset_aware` nonzero keeps the open out of the external kernel client count (`gpuIsInUse`), which the RM API
-/// node keeps with the open (`nv_rs_rmapi_kernel_open_gpu`).
+/// node keeps with the open (`nv_rs_rmapi_kernel_open_gpu_instance`). `out_epoch`, when not null, receives the
+/// registration epoch bound to this open (0 on failure).
+unsafe fn modeset_open_gpu_inner(gpu_id: u32, external_client: bool, out_epoch: *mut u32) -> i32 {
+    unsafe {
+        if !out_epoch.is_null() {
+            *out_epoch = 0;
+        }
+        // The registration open is taken first: while it is held the GPU cannot be
+        // removed (nv_rs_modeset_retire_gpu waits for in_use), so the RM API node
+        // opened below, and released on failure or at close, is this registration's.
+        let expected_epoch = {
+            let _guard = LockGuard::acquire();
+            let epoch = match track_modeset_open_preflight(gpu_id) {
+                Ok(epoch) => epoch,
+                Err(errno) => return errno,
+            };
+            if let Err(errno) = reg_mut().open_gpu(gpu_id) {
+                return errno;
+            }
+            epoch
+        };
+        let mut token: u64 = 0;
+        let rc = nv_rs_rmapi_kernel_open_gpu_instance(gpu_id, external_client, &mut token);
+        if rc != 0 {
+            let _guard = LockGuard::acquire();
+            let _ = reg_mut().close_gpu(gpu_id);
+            let _ = reg_mut().close_done(gpu_id);
+            return rc;
+        }
+        let commit_res = {
+            let _guard = LockGuard::acquire();
+            match track_modeset_open_preflight(gpu_id) {
+                Ok(epoch) if epoch == expected_epoch => {
+                    track_modeset_open_commit(gpu_id, expected_epoch, token)
+                }
+                Ok(_) => Err(-19),
+                Err(errno) => Err(errno),
+            }
+        };
+        if let Err(errno) = commit_res {
+            // Keep the registration busy (closing) until the RM API node open is released.
+            {
+                let _guard = LockGuard::acquire();
+                let _ = reg_mut().close_gpu(gpu_id);
+            }
+            let _ = nv_rs_rmapi_kernel_close_gpu_instance(token, external_client);
+            {
+                let _guard = LockGuard::acquire();
+                reg_mut().close_done(gpu_id);
+            }
+            return errno;
+        }
+        if !out_epoch.is_null() {
+            *out_epoch = expected_epoch;
+        }
+        0
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_open_gpu_reset_aware(
     gpu_id: u32,
     _sp: *mut core::ffi::c_void,
     reset_aware: u8,
 ) -> i32 {
-    unsafe {
-        let external_client = reset_aware == 0;
-        // The registration is taken first: while it is held the GPU is not removed, so the RM API node opened by
-        // address below, and released on failure or at close, belongs to this registration.
-        let open_res = {
-            let _guard = LockGuard::acquire();
-            reg_mut().open_gpu(gpu_id)
-        };
-        if let Err(errno) = open_res {
-            return errno;
-        }
-        let rc = nv_rs_rmapi_kernel_open_gpu(gpu_id, external_client);
-        if rc != 0 {
-            let _guard = LockGuard::acquire();
-            reg_mut().cancel_open(gpu_id);
-            return rc;
-        }
-        0
-    }
+    unsafe { modeset_open_gpu_inner(gpu_id, reset_aware == 0, ptr::null_mut()) }
+}
+
+/// Registration-epoch open used by `nvidia_rs_modeset.ko` (`kms_open_device`): the modeset kernel
+/// client counts as an external client, as the 580 form and stock nvidia-modeset do.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_open_gpu_epoch(gpu_id: u32, out_epoch: *mut u32) -> i32 {
+    unsafe { modeset_open_gpu_inner(gpu_id, true, out_epoch) }
 }
 
 /// `close_gpu` of the 615 form (`nvidia_dev_put(gpu_id, sp, reset_aware)`, [OGKM 615] `nv.c:5502-5519`).
-/// The RM API node is released, and the external client uncounted, only for an open this GPU registration holds
-/// (`ModesetRegistry::close_gpu`). The registration stays until the release is done (`close_done`), and a GPU is not
-/// removed while it has opens or closes in flight (`nv_rs_modeset_retire_gpu`), so the node released by address is
-/// this registration's.
+/// The RM API node instance is released, and the external client uncounted, only for an open this GPU
+/// registration holds (`ModesetRegistry::close_gpu` + tracked RMAPI token). The registration stays until
+/// the release is done (`close_done`), and a GPU is not removed while it has opens or closes in flight
+/// (`nv_rs_modeset_retire_gpu`).
+unsafe fn modeset_close_gpu_inner(gpu_id: u32, external_client: bool) {
+    unsafe {
+        let close_token = {
+            let _guard = LockGuard::acquire();
+            track_modeset_close_locked(gpu_id)
+        };
+        if let Some(token) = close_token {
+            let _ = nv_rs_rmapi_kernel_close_gpu_instance(token, external_client);
+            let _guard = LockGuard::acquire();
+            reg_mut().close_done(gpu_id);
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_modeset_close_gpu_reset_aware(
     gpu_id: u32,
     _sp: *mut core::ffi::c_void,
     reset_aware: u8,
 ) {
-    unsafe {
-        let was_open = {
-            let _guard = LockGuard::acquire();
-            reg_mut().close_gpu(gpu_id).is_ok()
-        };
-        if was_open {
-            nv_rs_rmapi_kernel_close_gpu(gpu_id, reset_aware == 0);
-            let _guard = LockGuard::acquire();
-            reg_mut().close_done(gpu_id);
-        }
-    }
+    unsafe { modeset_close_gpu_inner(gpu_id, reset_aware == 0) }
 }
 
 /// `open_gpu` of the 580 form: 580.178.04 `nvidia_dev_get` has no `reset_aware` and always counts the client

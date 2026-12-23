@@ -428,13 +428,34 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
   ```
   Run both commands again after an update that adds records to a pack. `install.sh` extracts only the packs that are missing, so it keeps an older file. `gp100.fw` has 24 records; the older one had 10 and no graphics firmware.
+- **GP107 CUDA:** Install the GP107 firmware from the Linux firmware project. The graphics initialization files belong under `/lib/firmware/nvidia/gp107/gr/`. The driver needs `sw_nonctx.bin`, `sw_ctx.bin`, `sw_bundle_init.bin` and `sw_method_init.bin` in addition to the signed GPU firmware. Compression is supported when enabled by your kernel. The matching NVIDIA driver object supplies the optional PMU packs for automatic boost.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package).
+
+GP107 CUDA bring-up does not initialize NVENC. Encoder allocations are
+rejected before scheduling work.
+
+A GP107 bring-up note `4c470026` reports the usable VRAM in MiB when
+initialization stops for insufficient memory. A zero value can indicate that
+the platform firmware did not initialize the GPU.
 
 ### GP104 recovery after a Devinit DMA timeout
 
 If a Tesla P4, GTX 1070, Quadro P400, or a board admitted by `pascal_cold_post_unverified` logs `Devinit DMA retained`, close its clients and unbind its PCI function from `nvidia_rs`. The driver keeps the DMA buffers and pins the module, so an unload attempt reports that the module is in use. For a connected function, cleanup checks for disabled bus mastering and drained PCIe transactions while it is unbound; physical disconnect also allows the retained owner to be released.
 
 Binding the connected function to `nvidia_rs` retries the drain during PCI probe. The probe returns `EAGAIN` while the old owner finishes cleanup. Once the kernel logs `Devinit DMA cleanup complete; BAR0 released`, bind again; this line can also follow physical disconnect, when there is no function to bind. If the device remains connected and the drain keeps failing, arrange a maintenance power cycle.
+
+### Preparing a GP107 device for manual unbind
+
+Close GPU applications first. As root, write `1` to
+`/sys/bus/pci/devices/<BDF>/prepare_remove` before writing the device address
+to the driver's `unbind` file. Preparation stops the runtime worker and
+blocks new runtime starts until the next bind. Only proceed with unbind if
+preparation succeeds. If preparation is interrupted or times out, the driver
+keeps the device bound while the worker retires, and the write can be retried.
+
+If firmware retirement fails and the driver reports that a reboot is required,
+it retains the hardware backing and keeps the module pinned. Reboot before
+trying to bind this GPU again or unload the module.
 
 ### `nvidia_rs` stays in use after `GSP-RM not confirmed stopped`
 
@@ -472,7 +493,6 @@ Then load the module again; until it is reloaded it keeps refusing this GPU. Whe
 | others, such as `ENOMEM` | The GPU could not be woken, enabled or mapped, or the IOMMU refused the reset. |
 
 A second write tries again, with another reset if the first got that far. If it keeps failing, only a reboot helps. If a teardown worker gives up more memory later, the module is in use again: write once more, which resets the GPU once more. A clear WPR2 after the reset proves the reset only if WPR2 was set before it; otherwise it is a consistency check (`docs/STOCK_DIVERGENCES.md`, SD-49).
-
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 
 If you have an iGPU or second GPU and IOMMU enabled, test `nvdriver` inside a disposable QEMU/KVM VFIO VM instead of bare metal:

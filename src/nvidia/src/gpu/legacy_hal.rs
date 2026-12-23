@@ -244,6 +244,14 @@ pub mod chip {
                 Self::Gp100 | Self::Gp102 | Self::Gp104 | Self::Gp106 | Self::Gp107 | Self::Gp108
             )
         }
+
+        /// GP100 brings up no video engine: no NVDEC (engine type `0x13`) or NVENC
+        /// (`0x1b..=0x1d`) firmware is loaded and no video context is set up. Its PTOP lists
+        /// those engines on runlists 1, 2, 4 and 5, so an engine bind would put a channel on a
+        /// runlist whose engine never runs it; `engine_runlist` refuses them instead.
+        pub const fn rejects_video_engine(self, engine: u32) -> bool {
+            matches!(self, Self::Gp100) && matches!(engine, 0x13 | 0x1b..=0x1d)
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -972,22 +980,46 @@ pub mod mmu_v2_pascal {
         pub is_page_table: bool,
     }
 
-    /// One 2 MiB Pascal BAR1 page-table span backed by owned VRAM.
+    /// Pascal BAR1 root: identity-maps `[0, identity_end)` to VRAM, except the
+    /// 2 MiB slot at `VA` which maps the driver-owned USERD pool with 4 KiB pages.
     ///
-    /// The caller must zero all five table pages before writing the returned
-    /// entries. Unused directory slots and PTEs must remain invalid.
+    /// Table layout (4 KiB pages): 0 PDE3, 1 PDE2, 2 PDE1 (one 8-byte entry per
+    /// 512 MiB directory), 3..3+directories PDE0 (256 16-byte dual entries per
+    /// 2 MiB slot), then one 4 KiB small PT for the USERD slot. The caller must
+    /// zero every table page before writing the returned entries. Unused entries
+    /// must remain invalid.
     pub struct Bar1VramSpan {
         table: u64,
         data: u64,
         pages: u16,
+        directories: u16,
+        identity_end: u64,
     }
 
     impl Bar1VramSpan {
         pub const PAGE: u64 = 0x1000;
         pub const VA: u64 = 0x20_0000;
-        pub const TABLE_BYTES: u64 = 5 * Self::PAGE;
+        pub const SLOT: u64 = 0x20_0000;
+        pub const DIRECTORY: u64 = 0x2000_0000;
+        pub const SLOTS: u16 = 256;
+        pub const SMALL_PTES: u16 = 512;
+        const UPPER_PAGES: u64 = 3;
 
-        pub fn new(table: u64, data: u64, bytes: u64) -> Option<Self> {
+        fn identity_end_for(identity_bytes: u64) -> Option<u64> {
+            identity_bytes
+                .max(Self::VA + Self::SLOT)
+                .checked_next_multiple_of(Self::SLOT)
+                .filter(|&end| end <= 1 << 37)
+        }
+
+        pub fn table_bytes_for(identity_bytes: u64) -> Option<u64> {
+            let directories = Self::identity_end_for(identity_bytes)?.div_ceil(Self::DIRECTORY);
+            Some((Self::UPPER_PAGES + directories + 1) * Self::PAGE)
+        }
+
+        pub fn new(table: u64, data: u64, bytes: u64, identity_bytes: u64) -> Option<Self> {
+            let identity_end = Self::identity_end_for(identity_bytes)?;
+            let directories = identity_end.div_ceil(Self::DIRECTORY) as u16;
             if table == 0
                 || data == 0
                 || bytes == 0
@@ -996,7 +1028,8 @@ pub mod mmu_v2_pascal {
             {
                 return None;
             }
-            let table_end = table.checked_add(Self::TABLE_BYTES)?;
+            let table_bytes = (Self::UPPER_PAGES + u64::from(directories) + 1) * Self::PAGE;
+            let table_end = table.checked_add(table_bytes)?;
             let data_end = data.checked_add(bytes)?;
             if table_end > 1 << 37 || data_end > 1 << 37 || (table < data_end && data < table_end) {
                 return None;
@@ -1005,10 +1038,21 @@ pub mod mmu_v2_pascal {
                 table,
                 data,
                 pages: (bytes / Self::PAGE) as u16,
+                directories,
+                identity_end,
             })
         }
 
-        pub fn directories(&self) -> [(u64, u64); 4] {
+        pub fn table_bytes(&self) -> u64 {
+            (Self::UPPER_PAGES + u64::from(self.directories) + 1) * Self::PAGE
+        }
+
+        /// VA limit for the BAR1 instance block (`instance+0x208/0x20c`).
+        pub fn limit(&self) -> u64 {
+            self.identity_end - 1
+        }
+
+        pub fn upper_directories(&self) -> [(u64, u64); 2] {
             let single = |page| {
                 encode_pde_single(PdeSingleParams {
                     aperture: Aperture::VideoMemory,
@@ -1016,28 +1060,28 @@ pub mod mmu_v2_pascal {
                     addr: self.table + page * Self::PAGE,
                 })
             };
-            let dual = encode_pde_multi(PdeMultiParams {
-                aperture_big: Aperture::Invalid,
-                vol_big: false,
-                addr_big: 0,
-                aperture_small: Aperture::VideoMemory,
-                vol_small: false,
-                addr_small: self.table + 4 * Self::PAGE,
-            });
-            // VA = 2 MiB uses PDE0 index 1 and zero for the upper indices.
-            [
-                (0, single(1)),
-                (Self::PAGE, single(2)),
-                (2 * Self::PAGE, single(3)),
-                (3 * Self::PAGE + 16 + 8, dual[1]),
-            ]
+            [(0, single(1)), (Self::PAGE, single(2))]
         }
 
-        pub fn pte(&self, index: u16) -> Option<(u64, u64)> {
-            if index >= self.pages {
+        pub fn directory_count(&self) -> u16 {
+            self.directories
+        }
+
+        /// PDE1 entry `index` (one VPDE1 entry covers 512 MiB) pointing at its PDE0 page.
+        pub fn directory_ptr(&self, index: u16) -> Option<(u64, u64)> {
+            if index >= self.directories {
                 return None;
             }
-            let page = u64::from(index);
+            let page = Self::UPPER_PAGES + u64::from(index);
+            let word = encode_pde_single(PdeSingleParams {
+                aperture: Aperture::VideoMemory,
+                volatile: false,
+                addr: self.table + page * Self::PAGE,
+            });
+            Some((2 * Self::PAGE + u64::from(index) * 8, word))
+        }
+
+        fn huge_pte(phys_addr: u64) -> u64 {
             let word = encode_pte(PteParams {
                 valid: true,
                 aperture: Aperture::VideoMemory,
@@ -1046,14 +1090,55 @@ pub mod mmu_v2_pascal {
                 privilege: false,
                 read_only: false,
                 atomic_disable: true,
-                phys_addr: self.data + page * Self::PAGE,
+                phys_addr,
                 peer_id: 0,
                 comptagline: 0,
                 kind: 0,
             });
             // GP100 PTE aperture 0 selects VRAM; its PDE aperture is 1.
             // See Nouveau's gp100_vmm_valid and gf100_vmm_aper.
-            Some((4 * Self::PAGE + 8 * page, word & !(3 << 1)))
+            word & !(3 << 1)
+        }
+
+        /// 16-byte dual PDE0 entry `(offset, low, high)` for a 2 MiB slot.
+        /// Every slot is an identity 2 MiB PTE except `VA`'s slot 1 (USERD).
+        pub fn pd0_entry(&self, directory: u16, slot: u16) -> Option<(u64, u64, u64)> {
+            if directory >= self.directories || slot >= Self::SLOTS {
+                return None;
+            }
+            let offset =
+                (Self::UPPER_PAGES + u64::from(directory)) * Self::PAGE + u64::from(slot) * 16;
+            if directory == 0 && slot == 1 {
+                let small =
+                    self.table + (Self::UPPER_PAGES + u64::from(self.directories)) * Self::PAGE;
+                let dual = encode_pde_multi(PdeMultiParams {
+                    aperture_big: Aperture::Invalid,
+                    vol_big: false,
+                    addr_big: 0,
+                    aperture_small: Aperture::VideoMemory,
+                    vol_small: false,
+                    addr_small: small,
+                });
+                return Some((offset, dual[0], dual[1]));
+            }
+            let phys = u64::from(directory) * Self::DIRECTORY + u64::from(slot) * Self::SLOT;
+            Some((offset, Self::huge_pte(phys), 0))
+        }
+
+        /// 4 KiB PTE of the USERD slot: the first `bytes` map the owned USERD pool,
+        /// the rest of the 2 MiB slot is identity VRAM.
+        pub fn pte(&self, index: u16) -> Option<(u64, u64)> {
+            if index >= Self::SMALL_PTES {
+                return None;
+            }
+            let page = u64::from(index);
+            let phys = if index < self.pages {
+                self.data + page * Self::PAGE
+            } else {
+                Self::VA + page * Self::PAGE
+            };
+            let small = (Self::UPPER_PAGES + u64::from(self.directories)) * Self::PAGE;
+            Some((small + 8 * page, Self::huge_pte(phys)))
         }
     }
 
@@ -2215,6 +2300,61 @@ mod tests {
     }
 
     #[test]
+    fn gp100_rejects_every_video_engine() {
+        use super::chip::ChipId;
+        for engine in [0x13, 0x1b, 0x1c, 0x1d] {
+            assert!(
+                ChipId::Gp100.rejects_video_engine(engine),
+                "engine {engine:#x}"
+            );
+        }
+        // GR, the copy engines and SEC2 keep their runlists.
+        for engine in [0x01, 0x09, 0x0a, 0x0b, 0x11, 0x14, 0x1a, 0x1e, 0x26] {
+            assert!(
+                !ChipId::Gp100.rejects_video_engine(engine),
+                "engine {engine:#x}"
+            );
+        }
+        // Other chips are unchanged by this guard (GP107 has its own NVENC arm).
+        for chip in [
+            ChipId::Gm200,
+            ChipId::Gp102,
+            ChipId::Gp104,
+            ChipId::Gp106,
+            ChipId::Gp107,
+        ] {
+            for engine in [0x13, 0x1b, 0x1c, 0x1d] {
+                assert!(!chip.rejects_video_engine(engine), "{chip:?} {engine:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn pascal_copy_runlists_match_gp107() {
+        // PTOP device-info records from a Quadro P2000 Mobile.
+        let words = [
+            0x8006183e, 0x80000003, 0x00400005, 0x9c028c3e, 0x8000004f, 0x001040ad, 0xa0030e3e,
+            0x8000004f, 0x041040b5, 0x94a3aa3e, 0x8000004f, 0x081040dd, 0x84289e3e, 0x80000043,
+            0x00084015, 0x8c679c3e, 0x80000037, 0x00087095, 0x8848243e, 0x8000003b, 0x001c80cd,
+            0x9080a63e, 0x8000003b, 0x041cc08d, 0x98c52c3e, 0x8000004f, 0x0c1040e5,
+        ];
+        assert_eq!(
+            fifo::pascal_copy_runlists(words),
+            Some([
+                Some(0),
+                Some(0),
+                Some(5),
+                Some(6),
+                None,
+                None,
+                None,
+                None,
+                None
+            ])
+        );
+    }
+
+    #[test]
     fn pascal_copy_runlists_match_next_p100_and_p104() {
         // PR #282 hardware fixtures (7d19fff). Nonzero words from the hardware PTOP table at BAR0 0x22700.
         let gp100 = [
@@ -2568,35 +2708,78 @@ mod tests {
     fn pascal_bar1_vram_span_has_distinct_userd_pages() {
         use mmu_v2_pascal::Bar1VramSpan as Span;
         let table = 0x3fcd_fa000;
-        let data = 0x3fce_00000;
-        let span = Span::new(table, data, Span::VA).unwrap();
+        let data = 0x3fd0_00000;
+        let vram = 16u64 << 30;
+        let table_bytes = Span::table_bytes_for(vram).unwrap();
+        assert_eq!(table_bytes, 36 * Span::PAGE);
+        let span = Span::new(table, data, Span::VA, vram).unwrap();
+        assert_eq!(span.table_bytes(), table_bytes);
+        assert_eq!(span.directory_count(), 32);
+        assert_eq!(span.limit(), vram - 1);
+        assert_eq!(
+            span.upper_directories(),
+            [(0, 0x3fcdfb02), (0x1000, 0x3fcdfc02)]
+        );
+        for index in 0..span.directory_count() {
+            let (offset, word) = span.directory_ptr(index).unwrap();
+            assert_eq!(offset, 0x2000 + 8 * u64::from(index));
+            assert_eq!(
+                word,
+                ((table + (3 + u64::from(index)) * Span::PAGE) >> 4) | 2
+            );
+        }
+        assert!(span.directory_ptr(32).is_none());
+        // VA 0..2 MiB and every slot outside the USERD slot are identity 2 MiB PTEs.
+        let small = table + 35 * Span::PAGE;
+        let (offset, low, high) = span.pd0_entry(0, 0).unwrap();
+        assert_eq!((offset, low, high), (0x3000, 0x81, 0));
+        let (offset, low, high) = span.pd0_entry(0, 1).unwrap();
+        assert_eq!(offset, 0x3010);
+        assert_eq!(low, 0);
+        assert_eq!(high, (small >> 4) | 2);
+        let (offset, low, high) = span.pd0_entry(0, 2).unwrap();
+        assert_eq!(offset, 0x3020);
+        assert_eq!(low, ((2 * Span::SLOT) >> 4) | 0x81);
+        assert_eq!(high, 0);
+        let phys = 31 * Span::DIRECTORY + 255 * Span::SLOT;
+        let (offset, low, high) = span.pd0_entry(31, 255).unwrap();
+        assert_eq!(offset, (3 + 31) * Span::PAGE + 255 * 16);
+        assert_eq!(((low >> 8) & 0x01ff_ffff) << 12, phys);
+        assert_eq!(low & 0x87, 0x81);
+        assert_eq!(high, 0);
+        assert!(span.pd0_entry(32, 0).is_none());
+        assert!(span.pd0_entry(0, 256).is_none());
+
         for index in 0..512 {
             let (offset, pte) = span.pte(index).unwrap();
-            assert_eq!(offset, 4 * Span::PAGE + 8 * u64::from(index));
+            assert_eq!(offset, 35 * Span::PAGE + 8 * u64::from(index));
             assert_eq!(pte & 7, 1); // Valid with a VRAM aperture.
             assert_eq!(
                 ((pte >> 8) & 0x01ff_ffff) << 12,
                 data + u64::from(index) * Span::PAGE
             );
         }
+        assert_eq!(span.pte(0), Some((35 * Span::PAGE, 0x3fd00081)));
+        assert_eq!(span.pte(511), Some((35 * Span::PAGE + 0xff8, 0x3fd1ff81)));
         assert!(span.pte(512).is_none());
-        assert!(Span::new(data, data, Span::PAGE).is_none());
-        assert!(Span::new(table, data, Span::VA + Span::PAGE).is_none());
-        assert_eq!(
-            span.directories(),
-            [
-                (0, 0x3fcdfb02),
-                (0x1000, 0x3fcdfc02),
-                (0x2000, 0x3fcdfd02),
-                (0x3018, 0x3fcdfe02),
-            ],
-        );
-        assert_eq!(span.pte(0), Some((0x4000, 0x3fce0081)));
-        assert_eq!(span.pte(511), Some((0x4ff8, 0x3fcfff81)));
+
+        // A smaller USERD pool leaves the rest of its 2 MiB slot identity VRAM.
+        let short = Span::new(table, data, Span::PAGE, Span::PAGE).unwrap();
+        assert_eq!(short.directory_count(), 1);
+        assert_eq!(short.limit(), 2 * Span::VA - 1);
+        assert_eq!(short.pte(0), Some((4 * Span::PAGE, 0x3fd00081)));
+        let (_, word) = short.pte(1).unwrap();
+        assert_eq!(((word >> 8) & 0x01ff_ffff) << 12, Span::VA + Span::PAGE);
+        assert!(Span::new(data, data, Span::PAGE, Span::VA).is_none());
+        assert!(Span::new(table, data, Span::VA + Span::PAGE, Span::VA).is_none());
+        let far_table = 0x1000_00000;
+        let far_data = 0x2000_00000;
+        assert!(Span::new(far_table, far_data, Span::PAGE, 1 << 37).is_some());
+        assert!(Span::new(far_table, far_data, Span::PAGE, (1 << 37) + Span::SLOT).is_none());
         let limit = 1u64 << 37;
-        assert!(Span::new(table, limit - Span::PAGE, Span::PAGE).is_some());
-        assert!(Span::new(table, limit, Span::PAGE).is_none());
-        assert!(Span::new(table, data + 1, Span::PAGE).is_none());
+        assert!(Span::new(far_table, limit - Span::PAGE, Span::PAGE, 0).is_some());
+        assert!(Span::new(far_table, limit, Span::PAGE, 0).is_none());
+        assert!(Span::new(far_table, far_data + 1, Span::PAGE, 0).is_none());
     }
 
     #[test]

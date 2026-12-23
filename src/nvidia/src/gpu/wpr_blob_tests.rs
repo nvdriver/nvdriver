@@ -1339,6 +1339,7 @@ const GP100_INPUTS: Gp100Inputs = Gp100Inputs {
     region_base: 0x3_fff0_0000,
     pmu_debug_word: 0,
     pmu_hwcfg: GP100_HWCFG,
+    lazy_graphics: true,
 };
 
 fn gp100_compose(pack: &[u8], inputs: &Gp100Inputs, output: &mut [u8]) -> Result<Composed, Error> {
@@ -1346,6 +1347,7 @@ fn gp100_compose(pack: &[u8], inputs: &Gp100Inputs, output: &mut [u8]) -> Result
     let mut scratch = vec![0xa5; gp100_scratch_bytes(&pack)?];
     let mut composed = Composed::EMPTY;
     let mut workspace = Box::new(Workspace::new());
+    let mut loader = None;
     compose_gp100_into(
         &pack,
         inputs,
@@ -1353,6 +1355,7 @@ fn gp100_compose(pack: &[u8], inputs: &Gp100Inputs, output: &mut [u8]) -> Result
         &mut scratch,
         output,
         &mut composed,
+        &mut loader,
     )?;
     Ok(composed)
 }
@@ -1535,6 +1538,7 @@ fn gp100_refuses_swapped_unsigned_and_oversized_clients() {
     let pack = Pack::parse(&bytes).unwrap();
     let mut scratch = vec![0; gp100_scratch_bytes(&pack).unwrap() - 1];
     let mut composed = Composed::EMPTY;
+    let mut loader = None;
     assert_eq!(
         compose_gp100_into(
             &pack,
@@ -1543,6 +1547,7 @@ fn gp100_refuses_swapped_unsigned_and_oversized_clients() {
             &mut scratch,
             &mut vec![0; 0x4000],
             &mut composed,
+            &mut loader,
         ),
         Err(Error::Scratch)
     );
@@ -1569,4 +1574,27 @@ fn gp100_image_from_the_extracted_records() {
     }
     let used = &output[..composed.total_bytes as usize];
     std::println!("{:#x} bytes, sha256 {}", used.len(), sha256(used));
+}
+
+#[test]
+fn gp100_graphics_policies_set_owner_pmu_and_lazy_only_when_asked() {
+    let segments = Segments {
+        ucode_size: 0x100,
+        data_size: 0x100,
+        bootloader_code_size: 0x100,
+        bootloader_data_offset: 0x100,
+        bootloader_data_size: 0x100,
+    };
+    for (policy, lazy) in [(GP100_POLICY, 0), (GP100_LAZY_GRAPHICS, 1)] {
+        let bytes = synthetic_signature(2, Some(2));
+        let signature = Signature::parse(&bytes).unwrap();
+        let entry = Entry::from_segments(signature, segments, 0x300, policy);
+        let mut wpr = [0u8; 24];
+        let mut lsb = [0u8; 240];
+        entry.write_headers(&mut wpr, &mut lsb, false).unwrap();
+        // WPR header v1: falcon id, LSB offset, bootstrap owner (0 = PMU), lazy bootstrap.
+        assert_eq!(word(&wpr, 0), 2);
+        assert_eq!(word(&wpr, 8), 0);
+        assert_eq!(word(&wpr, 12), lazy);
+    }
 }

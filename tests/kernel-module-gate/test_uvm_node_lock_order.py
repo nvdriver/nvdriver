@@ -1834,6 +1834,12 @@ static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
 static void nv_rs_rmapi_node_lock(void) { assert(!g_rmapi_lock); g_rmapi_lock = 1; }
 static void nv_rs_rmapi_node_unlock(void) { assert(g_rmapi_lock); g_rmapi_lock = 0; }
 static bool nv_rs_runtime_engines(void) { return false; }
+/* P100 host harness stubs: entry gate, hold-latency note and ktime. */
+static u64 ktime_get_ns(void) { return 0; }
+static void nv_rs_uvm_hold_note(u64 ns) { (void)ns; }
+static int nv_rs_gate_enter(void) { return 0; }
+static void nv_rs_gate_exit(void) {}
+static void nv_rs_gate_enter_release(void) {}
 
 /* The references a VA space's mm file holds. The last mmput() runs exit_mmap() and the last fput() runs
  * .release, both of which take nv_rs_uvm_lock themselves: neither may be called with a lock held. */
@@ -2227,6 +2233,8 @@ static void exit_mmap_closes_vmas(struct mm_struct *mm) {
 }
 
 int main(void) {
+    (void)nv_rs_uvm_open_entry;
+    (void)nv_rs_uvm_release_entry;
     struct address_space_operations aops = { 0 };
     struct address_space inode_map = { .a_ops = &aops };
     struct inode inode = { .i_mapping = &inode_map };

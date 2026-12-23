@@ -20,6 +20,7 @@
 #include <asm/memtype.h>
 #endif
 #include "rmapi_node.h"
+#include "entry_gate.h"
 #include "pci_adapter.h"
 #include "dma_adapter.h"
 #include "irq_adapter.h"
@@ -37,6 +38,11 @@
 #include <asm/unaligned.h>
 #endif
 void nv_rs_uvm_unmap_gpu_dev(struct device *dev) { (void)dev; }
+void nv_rs_uvm_retire_gpu_dma(struct device *dev, bool dma_quiesced)
+{
+    (void)dev;
+    (void)dma_quiesced;
+}
 void *nv_rs_uvm_kvzalloc(size_t size);
 void nv_rs_uvm_kvfree(void *ptr);
 void nv_rs_uvm_cond_resched(void);
@@ -745,6 +751,46 @@ static int rmapi_pat_pool_check(u32 gpu_id)
  if(e)pr_err("NV_RS_VM_FAIL rmapi PAT pool WC reuse/scrub: %d\n",e);
  return e;
 }
+/* Writing 1 closes the entry gate and 0 opens it, so the user test sees what its calls do meanwhile. */
+/* pci_driver.c is not linked into the EDU guest module; the /proc suspend node is host-only. */
+int nv_rs_system_pm_suspend(u32 action, u32 depth)
+{
+ (void)action; (void)depth;
+ return -EOPNOTSUPP;
+}
+int nv_rs_system_pm_resume(void)
+{
+ return 0;
+}
+
+/* Host-only adapters absent from the EDU guest module: keep the guest module linkable. */
+int nv_rs_rmapi_set_p2p_iommu(void *node, u32 mode)
+{
+ (void)node; (void)mode;
+ return 0;
+}
+int nv_rs_rmapi_set_p2p_iommu_ready(void *node, u32 gpu_id, bool ready)
+{
+ (void)node; (void)gpu_id; (void)ready;
+ return 0;
+}
+bool nv_rs_gp107_runtime_quarantined(struct nv_rs_pci *pci)
+{
+ (void)pci;
+ return false;
+}
+
+static int entry_gate_set(const char *value,const struct kernel_param *kp)
+{
+ bool closed;int e=kstrtobool(value,&closed);
+ if(e)return e;
+ if(kp->mod->state!=MODULE_STATE_LIVE)return -ENODEV; /* given at load: start() has not made the gate yet */
+ if(closed)return nv_rs_gate_close(kp,1000);
+ nv_rs_gate_open(kp);
+ return 0;
+}
+static const struct kernel_param_ops entry_gate_ops={.set=entry_gate_set};
+module_param_cb(entry_gate_closed,&entry_gate_ops,NULL,0200);
 static int rmapi_start(void)
 {
  int e=nv_rs_rmapi_node_init();
@@ -759,6 +805,13 @@ static int rmapi_start(void)
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,0);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,1);
  if(!e)e=rmapi_sysmem_check(rmapi_gpu,2);
+ if(!e){
+  u32 id=((u32)(pci_domain_nr(rmapi_gpu->bus)&0xffff)<<16)|
+         ((u32)rmapi_gpu->bus->number<<8)|PCI_SLOT(rmapi_gpu->devfn);
+  e=nv_rs_rmapi_test_retained_dma(&rmapi_gpu->dev,id);
+  if(e)pr_err("NV_RS_VM_FAIL rmapi retained DMA: %d\n",e);
+  else pr_info("NV_RS_VM_NOTE rmapi retained DMA detached before close\n");
+ }
  if(!e)e=rmapi_pat_pool_check(gpu_id);
  if(!e)e=rmapi_user_pages_check();
  if(!e)e=rmapi_user_pages_memtype_check(1);

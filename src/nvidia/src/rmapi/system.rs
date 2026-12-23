@@ -62,6 +62,13 @@ pub struct GpuTable {
     /// Per-GPU flag set when the device sits behind a translating IOMMU (non-identity domain),
     /// where raw physical BAR0/BAR1 PCIe P2P DMA would trigger IOMMU faults.
     translating_iommu: [bool; MAX_GPUS],
+    /// PCIe P2P on a translating IOMMU (`p2p_iommu` module param): 0 = disabled (caps 0 behind a
+    /// translating IOMMU, the default), 1 = peer BAR0/BAR1 identity-mapped in the GPU's IOMMU
+    /// domain, 2 = peer BAR0/BAR1 mapped with `dma_map_resource` (IOVA mailbox addresses).
+    p2p_iommu_mode: u32,
+    /// Per-GPU flag set by the kernel layer once every peer BAR mapping of this GPU's IOMMU
+    /// domain is in place; behind a translating IOMMU caps stay 0 until both peers are ready.
+    p2p_iommu_ready_slots: [bool; MAX_GPUS],
     /// Monotonic non-zero GPU instance generation assigned on each [`add`], so deferred
     /// releases (e.g. modeset VRAM tokens) cannot act on a reprobed GPU instance that
     /// reused the same `gpu_id`.
@@ -95,6 +102,8 @@ impl GpuTable {
             short_names: [[0; 64]; MAX_GPUS],
             rusd_poll_dirty: [false; MAX_GPUS],
             translating_iommu: [false; MAX_GPUS],
+            p2p_iommu_mode: 0,
+            p2p_iommu_ready_slots: [false; MAX_GPUS],
             instance_gens: [0; MAX_GPUS],
             next_instance_gen: 1,
             kernel_clients: [0; MAX_GPUS],
@@ -122,6 +131,7 @@ impl GpuTable {
         }
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
+        self.p2p_iommu_ready_slots[slot] = false;
         let instance_gen = if self.next_instance_gen == 0 {
             1
         } else {
@@ -154,6 +164,7 @@ impl GpuTable {
         }
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
+        self.p2p_iommu_ready_slots[slot] = false;
         self.instance_gens[slot] = 0;
         self.kernel_clients[slot] = 0;
         // The GPU is gone: its PBL entries must not answer for a GPU later reusing the slot.
@@ -219,6 +230,29 @@ impl GpuTable {
             self.translating_iommu[slot] = flag;
         }
     }
+    /// Sets the `p2p_iommu` mode (`0` off, `1` identity map, `2` `dma_map_resource` IOVA).
+    pub fn set_p2p_iommu(&mut self, mode: u32) {
+        self.p2p_iommu_mode = mode;
+    }
+    pub fn p2p_iommu_mode(&self) -> u32 {
+        self.p2p_iommu_mode
+    }
+    /// Records that `gpu_id`'s peer BAR mappings for the translating IOMMU are ready (or not).
+    pub fn set_p2p_iommu_ready(&mut self, gpu_id: u32, ready: bool) {
+        if let Some(slot) = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+        {
+            self.p2p_iommu_ready_slots[slot] = ready;
+        }
+    }
+    pub fn p2p_iommu_ready(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+            .is_some_and(|slot| self.p2p_iommu_ready_slots[slot])
+    }
     /// Returns the non-zero instance generation of the live GPU `gpu_id`, if present.
     pub fn instance_gen(&self, gpu_id: u32) -> Option<u32> {
         let slot = self
@@ -259,11 +293,14 @@ impl GpuTable {
             .is_some_and(|slot| self.translating_iommu[slot])
     }
     /// Returns `true` when raw physical BAR0/BAR1 PCIe P2P is permitted between `gpu_a` and
-    /// `gpu_b` (`force_p2p` enabled and neither GPU sits behind a translating IOMMU).
+    /// `gpu_b`: `force_p2p` enabled and either neither GPU sits behind a translating IOMMU,
+    /// or the `p2p_iommu` fix is enabled and the peer BAR mappings are ready on both GPUs.
     pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
-            && !self.has_translating_iommu(gpu_a)
-            && !self.has_translating_iommu(gpu_b)
+        let iommu_ok = (!self.has_translating_iommu(gpu_a) && !self.has_translating_iommu(gpu_b))
+            || (self.p2p_iommu_mode != 0
+                && self.p2p_iommu_ready(gpu_a)
+                && self.p2p_iommu_ready(gpu_b));
+        (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0 && iommu_ok
     }
 }
 
@@ -722,6 +759,12 @@ impl SystemView for GpuTable {
     }
     fn force_p2p(&self) -> u32 {
         self.force_p2p
+    }
+    fn p2p_iommu(&self) -> u32 {
+        self.p2p_iommu_mode
+    }
+    fn p2p_iommu_ready(&self, gpu_id: u32) -> bool {
+        GpuTable::p2p_iommu_ready(self, gpu_id)
     }
     fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
         self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
@@ -1257,5 +1300,46 @@ mod tests {
             ),
             None
         );
+    }
+    #[test]
+    fn pcie_p2p_allows_translating_iommu_only_when_mapped_and_ready() {
+        let mut table = GpuTable::new();
+        for bus in [2u8, 3] {
+            table
+                .add(Gpu {
+                    card: card(bus, u32::from(bus)),
+                    extra: 0,
+                    excluded: false,
+                    attached: None,
+                    facts: None,
+                    opens: 0,
+                })
+                .unwrap();
+        }
+        let (a, b) = (0x0200u32, 0x0300u32);
+        assert!(table.pcie_p2p_allowed_pair(a, b)); // no translating IOMMU: allowed by default
+        table.set_translating_iommu(b, true);
+        assert!(!table.pcie_p2p_allowed_pair(a, b)); // default: caps stay 0
+        table.set_p2p_iommu(1);
+        assert_eq!(table.p2p_iommu_mode(), 1);
+        assert!(!table.pcie_p2p_allowed_pair(a, b)); // not mapped yet
+        table.set_p2p_iommu_ready(a, true);
+        assert!(!table.pcie_p2p_allowed_pair(a, b)); // both peers must be ready
+        table.set_p2p_iommu_ready(b, true);
+        assert!(table.pcie_p2p_allowed_pair(a, b));
+        assert!(table.pcie_p2p_allowed_pair(b, a));
+        table.set_p2p_iommu(2);
+        assert!(table.pcie_p2p_allowed_pair(a, b));
+        table.set_p2p_iommu_ready(b, false);
+        assert!(!table.pcie_p2p_allowed_pair(a, b));
+        table.set_p2p_iommu_ready(b, true);
+        table.set_p2p_iommu(0);
+        assert!(!table.pcie_p2p_allowed_pair(a, b));
+        table.set_p2p_iommu(1);
+        table.force_p2p = 0;
+        assert!(!table.pcie_p2p_allowed_pair(a, b));
+        table.remove(b).unwrap();
+        table.force_p2p = crate::rmapi::client::FORCE_P2P_DEFAULT;
+        assert!(!table.p2p_iommu_ready(b));
     }
 }

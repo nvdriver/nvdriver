@@ -55,11 +55,22 @@ unsafe fn nv_rs_pci_write32(pci: *mut Pci, reg: u64, value: u32) -> i32 {
     0
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChipId {
+    Gp100,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EngineArchMode {
+    Pascal(ChipId),
+}
+
 struct LiveEngine {
     active: bool,
     pci: *mut Pci,
     gpu_id: u32,
     runtime_gen: u64,
+    arch_mode: EngineArchMode,
 }
 
 #[derive(Default)]
@@ -101,12 +112,17 @@ impl LiveEngine {
         panic!("fixture has no PFIFO interrupt");
     }
 
+    /* GP100 diagnostics are not part of the recorded PCI access sequence. */
+    fn log_gp100_fifo_faults(&self, _fifo: u32) {}
+    fn clear_gp100_cilp_intr1(&mut self, gr_intr: u32) -> u32 { gr_intr }
+    fn log_gp100_gr_fault(&self, _gr_intr: u32) {}
+
     /* ENGINE_METHODS */
 }
 
 fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
     let mut pci = Pci { status: [status, Some(0)].into(), accesses: Vec::new() };
-    LiveEngine { active: true, pci: &mut pci, gpu_id: 0, runtime_gen: 1 }.service_interrupts();
+    LiveEngine { active: true, pci: &mut pci, gpu_id: 0, runtime_gen: 1, arch_mode: EngineArchMode::Pascal(ChipId::Gp100) }.service_interrupts();
     pci.accesses
 }
 

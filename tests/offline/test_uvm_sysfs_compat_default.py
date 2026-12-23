@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "kernel-open/nvidia/uvm_node.c"
 
 FIXTURE = r"""
+#include <errno.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdio.h>
@@ -38,6 +39,10 @@ static struct kobject fixture_parent;
 static struct miscdevice nv_rs_uvm_device;
 #define module_param(name, type, perm)
 #define MODULE_PARM_DESC(name, desc)
+#define pr_err(...) ((void)0)
+
+/* Module parameter outside the extracted init range (uvm_node.c:40). */
+static unsigned int uvm_pt_vidmem;
 
 static int fixture_owns;
 static int fixture_link_result;

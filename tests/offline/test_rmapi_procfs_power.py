@@ -202,7 +202,8 @@ int main(void)
 def stock(gc6, gcoff, s0ix_platform, dynamic_boost=False, rtd3=False):
     """nv_procfs_read_power of 580.178.04, with rm_get_power_info's values for this driver: RTD3 only when opted in
     ("Enabled (coarse-grained)", else "Not supported"), GC-OFF never entered ("Active"), s0ix_pm_enabled clear
-    ("Disabled"), and Notebook Dynamic Boost reflecting ACPI \\_SB.NPCF presence."""
+    ("Disabled"), NVPCF GET_SUPPORTED answered NOT_SUPPORTED ("Not Supported"),
+    and Notebook Dynamic Boost reflecting ACPI \\_SB.NPCF presence."""
     supported = lambda b: "Supported" if b else "Not Supported"
     rtd3_str = "Enabled (coarse-grained)" if rtd3 else "Not supported"
     return (

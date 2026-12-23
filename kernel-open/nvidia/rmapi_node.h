@@ -67,6 +67,10 @@ int nv_rs_rmapi_node_gpu_add_owned(struct pci_dev *pdev, u32 boot0, struct nv_rs
 int nv_rs_rmapi_node_gpu_reader(struct pci_dev *pdev,
                                 int (*read32)(void *cookie, u64 offset, u32 *value),
                                 void (*release)(void *cookie), void *cookie);
+int nv_rs_rmapi_node_gpu_writer(struct pci_dev *pdev,
+                                int (*write32)(void *cookie, u64 offset, u32 value));
+int nv_rs_rmapi_node_gpu_writer_by_bdf(u32 domain, u8 bus, u8 slot,
+                                       int (*write32)(void *cookie, u64 offset, u32 value));
 int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc);
 int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
                                        int (*read32)(void *cookie, u64 offset, u32 *value),
@@ -86,10 +90,15 @@ bool nv_rs_rmapi_dyn_bar1_is_live(u32 gpu_id);
 bool nv_rs_rmapi_pdev_bar1_static_limit(struct pci_dev *pdev, u64 *limit_out);
 void nv_rs_rmapi_drop_revoked_dmabuf_pins(u32 gpu_id);
 struct device *nv_rs_rmapi_gpu_device_get(u32 gpu_id);
+bool nv_rs_rmapi_gpu_device_live(u32 gpu_id, struct device *dev);
+#ifdef NV_RS_PCI_TEST_EDU
+int nv_rs_rmapi_test_retained_dma(struct device *dev, u32 gpu_id);
+#endif
 void nv_rs_rmapi_file_post(u64 owner);
 bool nv_rs_rmapi_file_post_data(u64 owner, u32 h_object, u32 notify_index, u32 info32, u16 info16);
 unsigned int nv_rs_rmapi_gpu_dma_bits(u32 gpu_id);
 void nv_rs_rmapi_gpu_negotiate_dma(u32 gpu_id, unsigned int bits);
+int nv_rs_rmapi_p2p_bus_addr(u32 owner_gpu, u32 accessor_gpu, u32 bar_index, u64 *out);
 bool nv_rs_rmapi_gpu_is_suspend_dma_revoked(u32 gpu_id);
 #ifndef NV_RS_PCI_TEST_EDU
 void nv_rs_rmapi_engine_events_later(void);
@@ -121,5 +130,7 @@ u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out);
 void nv_rs_rmapi_os_release_cap(u64 token);
 /* external_client: the open counts as an external kernel client (nvidia_dev_get without reset_aware). */
 int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client);
+int nv_rs_rmapi_kernel_open_gpu_instance(u32 gpu_id, bool external_client, u64 *token_out);
 void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client);
+int nv_rs_rmapi_kernel_close_gpu_instance(u64 token, bool external_client);
 #endif

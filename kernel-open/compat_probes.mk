@@ -74,6 +74,13 @@ ifeq ($(shell grep -Fq '$(NV_RS_CLASS_DEVNODE_DECL)' $(NV_RS_CLASS_H) 2>/dev/nul
 ccflags-y += -DNV_RS_CLASS_DEVNODE_CONST_DEV
 endif
 
+# iommu_map() gained a gfp_t argument in 6.3; probe the declaration instead of
+# LINUX_VERSION_CODE so distribution backports and older kernels pick the right form.
+NV_RS_IOMMU_H := $(srctree)/include/linux/iommu.h
+ifeq ($(shell grep -A2 'int iommu_map' $(NV_RS_IOMMU_H) 2>/dev/null | grep -q 'int prot, gfp_t' && echo y),y)
+ccflags-y += -DNV_RS_IOMMU_MAP_HAS_GFP
+endif
+
 NV_RS_MODULE_H := $(srctree)/include/linux/module.h
 ifeq ($(shell grep -Eq 'MODULE_INFO\(import_ns,[[:space:]]*ns\)' $(NV_RS_MODULE_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_MODULE_IMPORT_NS_STR

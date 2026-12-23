@@ -87,6 +87,7 @@ fn release_gv100_devinit_dma(
 }
 const SCRATCH_BYTES: usize = 0x2000;
 const MAX_IMEM_WORDS: u32 = 0x4000;
+const TIMEOUT_POLLS: u64 = 1_000_000;
 const PCI_COMMAND: u32 = 0x8_8004;
 /// Apply the PR's normal-path scratch-0 and posted-bit admission checks.
 ///
@@ -149,8 +150,9 @@ impl Drop for HeapBuf {
     }
 }
 
-struct DevinitIo<'a, R = LockedGpuRegisters> {
-    guard: &'a mut R,
+pub(crate) struct DevinitIo<'a, R = LockedGpuRegisters> {
+    pub(crate) guard: &'a mut R,
+    pub(crate) monotonic_timeout: bool,
 }
 
 impl<R: RegisterIo> RegisterIo for DevinitIo<'_, R> {
@@ -215,6 +217,9 @@ impl<R: RegisterIo> flcn::Io for DevinitIo<'_, R> {
         Ok(())
     }
     fn timeout_start(&mut self, microseconds: u32, _flags: u32) -> Result<u64, NvStatus> {
+        if !self.monotonic_timeout {
+            return Ok(0);
+        }
         let mut clock = crate::clock::LinuxClock;
         // Default pre-compute Linux timeout from _nv049687.
         let duration = if microseconds == 0 {
@@ -225,7 +230,16 @@ impl<R: RegisterIo> flcn::Io for DevinitIo<'_, R> {
         Ok(clock.monotonic_ns().saturating_add(duration))
     }
     fn timeout_check(&mut self, token: &mut u64, _line: u32) -> Result<NvStatus, NvStatus> {
-        if crate::clock::LinuxClock.monotonic_ns() >= *token {
+        if self.monotonic_timeout {
+            return Ok(if crate::clock::LinuxClock.monotonic_ns() >= *token {
+                flcn::TIMEOUT
+            } else {
+                NvStatus::OK
+            });
+        }
+        *token = token.saturating_add(1);
+        unsafe { nv_rs_os_busy_us(1) };
+        if *token >= TIMEOUT_POLLS {
             Ok(flcn::TIMEOUT)
         } else {
             Ok(NvStatus::OK)
@@ -375,7 +389,7 @@ impl<R: RegisterIo> acr_unload::Services for DevinitIo<'_, R> {
     }
 }
 
-fn gp104_devinit_inputs() -> acr_unload::Inputs {
+pub(crate) fn gp104_devinit_inputs() -> acr_unload::Inputs {
     acr_unload::Inputs {
         acr: acr_unload::AcrBytes::GV100,
         gpu: GpuFlags {
@@ -647,11 +661,13 @@ pub(crate) fn cold_post_if_needed(
         saved_mailbox: None,
         byte_42f: false,
         word_f60: acr_unload::NO_IMAGE,
+        descriptor_written: false,
         dma_addresses_published: false,
     };
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
     let mut io = DevinitIo {
         guard,
+        monotonic_timeout: true,
     };
     let res = acr_unload::gv100_devinit_on_pmu(
         &mut io,
@@ -745,6 +761,7 @@ fn run_gp104_devinit(
     let pci = guard.pci_token();
     let mut io = DevinitIo {
         guard,
+        monotonic_timeout: true,
     };
     io.guard.devinit_progress().set(DevinitProgress::LaunchIncomplete);
     // The chip was validated against PMC_BOOT_0 by gp104_runtime_vram before any
@@ -1030,6 +1047,7 @@ mod tests {
         let mut registers = Registers(BTreeMap::from([(0x1584, 0x123)]));
         let mut io = DevinitIo {
             guard: &mut registers,
+            monotonic_timeout: true,
         };
 
         let word = acr_load::Services::vbios_slot_238(&mut io, 1).unwrap();
@@ -1044,6 +1062,7 @@ mod tests {
         let mut registers = Registers(BTreeMap::new());
         let mut io = DevinitIo {
             guard: &mut registers,
+            monotonic_timeout: true,
         };
         let mut clock = crate::clock::LinuxClock;
         let started = clock.monotonic_ns();

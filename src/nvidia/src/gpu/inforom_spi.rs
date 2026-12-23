@@ -284,8 +284,9 @@ pub fn read_prom_bytes<R: RegisterIo>(regs: &mut R, prom_offset: usize, out: &mu
 }
 
 /// Reusable caller-owned scratch storage for `scan_inforom_from_prom_with_scratch`.
-/// Keeping the 256-byte directory buffer, 1536-byte object buffer (large enough for
-/// 1040B `PBL` v2.00 and 1292B `PBL` v3.00 objects), decoded `PBL` page lists, and
+/// Keeping the 256-byte directory buffer, 4096-byte object buffer (large enough for the
+/// 4032-byte `ECC` v4.1 object and the 1040B `PBL` v2.00 / 1292B `PBL` v3.00 objects),
+/// decoded `PBL` page lists, and
 /// `LiveInfoRom` output in static/heap scratch eliminates kernel stack usage and
 /// avoids compiler `memset` calls on large stack arrays (#1683).
 pub struct InfoRomScanScratch {

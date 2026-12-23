@@ -2407,13 +2407,18 @@ pub const PROFILE_GA100: HbmArchProfile = HbmArchProfile {
 /// Live HBM2 memory clock of a GP100 (Tesla P100) in kHz, from the PLL coefficient word read at
 /// FBPA site 2 (`0x909250`). Uses the same frequency rule as the unlock path
 /// ([`HbmArchProfile::coeff_khz`]), so a card holding `0x0001_3501` reports 715 500 kHz and not the
-/// 1 431 000 kHz VCO frequency. `None` for an unreadable word or a result outside 400 to 1 500 MHz.
+/// 1 431 000 kHz VCO frequency. `None` for an unreadable word, an MDIV the profile does not accept
+/// (only 1 and 2 are known on GP100), or a result outside 400 to 1 500 MHz.
 #[inline]
 pub const fn gp100_live_mclk_khz(raw_coeff: u32) -> Option<u32> {
     if (raw_coeff >> 20) == 0xbad || raw_coeff == u32::MAX || raw_coeff == 0 {
         return None;
     }
-    let khz = PROFILE_GP100.coeff_khz(HbmCoeff(raw_coeff));
+    let coeff = HbmCoeff(raw_coeff);
+    if !PROFILE_GP100.accepts_mdiv(coeff.mdiv()) {
+        return None;
+    }
+    let khz = PROFILE_GP100.coeff_khz(coeff);
     if khz >= 400_000 && khz <= 1_500_000 {
         Some(khz)
     } else {
@@ -5065,6 +5070,16 @@ mod tests {
         assert_eq!(sess.backoff.active_ndiv, 78);
         assert_eq!(out.backoff_reason_mask, HbmBackoffReason::EccSbe.bit());
         assert_eq!(def.pending_backoff_ticks, 0);
+    }
+
+    #[test]
+    fn gp100_live_mclk_rejects_an_mdiv_the_profile_does_not_accept() {
+        // The NDIV 54 tune reads 729 MHz.
+        assert_eq!(gp100_live_mclk_khz(0x0001_3601), Some(729_000));
+        // MDIV=3 is neither of the two GP100 forms; it is not a clock (477 MHz by the generic rule).
+        assert_eq!(gp100_live_mclk_khz(0x0001_3503), None);
+        // Out of range (NDIV 20 at MDIV 1 = 270 MHz).
+        assert_eq!(gp100_live_mclk_khz(0x0001_1401), None);
     }
 
     #[test]

@@ -11,7 +11,7 @@ use crate::inventory;
 use crate::mmu::ramin::Aperture;
 use crate::resources;
 use crate::rmapi::cache::{self, ControlCache, SYSTEM_INSTANCE};
-use crate::rmapi::channel::{self, Engine, NoEngine};
+use crate::rmapi::channel::{self, Engine, NoEngine, PageDir};
 use crate::rmapi::client::{self, AttachedGpu, ProbedGpu, SystemView, UserWrites};
 use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::escape::{self, Route};
@@ -22,7 +22,9 @@ use crate::rmapi::providers::class_db::{self, DisplayFuse};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
 use crate::rmapi::r620_translate;
 use crate::rmapi::rusd;
-use crate::rmapi::server::{self, Alloc, Caller, Control, ControlPlan, NoObjects, Server};
+use crate::rmapi::server::{
+    self, Alloc, Caller, CloseSplit, Control, ControlPlan, NoObjects, Server,
+};
 use crate::rmapi::slab::{DefaultAlloc, RmAlloc, Slab};
 use crate::rmapi::status;
 use crate::rmapi::system::{self, GpuTable, EINVAL, ENOMEM};
@@ -2044,6 +2046,88 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes).
     /// `flags` is at `+0x20`, `flags2` at `+0x24`, `kindOverride` at `+0x28`,
     /// `dmaOffset` at `+0x30`, `status` at `+0x38`.
+    /// Upper VA limit of the target space: an explicit space keeps its geometry, a device
+    /// default space its `VASPACE_SIZE` limit, otherwise the architecture VA limit.
+    #[inline(never)]
+    fn space_limit_for_map(
+        &self,
+        client: u32,
+        va_space_handle: u32,
+        dev_handle: u32,
+        dma: u32,
+    ) -> u64 {
+        if va_space_handle != 0 {
+            self.classes
+                .space(client, va_space_handle)
+                .map_or(crate::mmu::v2_map::VA_LIMIT, |space| space.limit)
+        } else {
+            self.classes
+                .ancestor_device(client, dev_handle)
+                .or_else(|| self.classes.ancestor_device(client, dma))
+                .map_or(crate::mmu::v2_map::VA_LIMIT, |device| {
+                    if device.default_va_limit != 0 {
+                        device.default_va_limit
+                    } else {
+                        crate::mmu::v2_map::VA_LIMIT
+                    }
+                })
+        }
+    }
+
+    /// Resolves the per-space native root for an explicit `native_default_root` VA space after
+    /// the request was validated (PR #2277 #51); records the root on the space so sparse
+    /// cleanup and teardown find it. Out of line to keep `map_memory_dma`'s frame bounded.
+    #[inline(never)]
+    fn reserve_native_space_pdb(
+        &mut self,
+        client: u32,
+        va_space_handle: u32,
+        space_id: u64,
+        space_pdb: u64,
+        gpu: u32,
+        engine: &mut dyn Engine,
+    ) -> Result<u64, NvStatus> {
+        if space_pdb != 0
+            || va_space_handle == 0
+            || !self
+                .classes
+                .space(client, va_space_handle)
+                .is_some_and(|s| s.native_default_root)
+        {
+            return Ok(space_pdb);
+        }
+        let space_gpu = self
+            .classes
+            .find(client, va_space_handle)
+            .map(|e| e.gpu_id)
+            .or_else(|| {
+                self.classes
+                    .ancestor_device(client, va_space_handle)
+                    .map(|d| d.gpu_id)
+            })
+            .unwrap_or(0);
+        if space_gpu != 0 && space_gpu != gpu {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        match engine.native_space_pdb(space_gpu, space_id) {
+            Ok(Some(pdb)) => {
+                let _ = self.classes.set_split_vas_directory(
+                    client,
+                    va_space_handle,
+                    Some(PageDir {
+                        address: pdb,
+                        entries: 0,
+                        sysmem: false,
+                    }),
+                );
+                Ok(pdb)
+            }
+            // `Ok(None)`: the engine has no per-space native root; keep the shared root.
+            Ok(None) => Ok(space_pdb),
+            Err(st) => Err(st),
+        }
+    }
+
     fn map_memory_dma(
         &mut self,
         os: &mut dyn OsMemory,
@@ -2111,20 +2195,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 }) => (space, range, pte_kind, sparse),
                 _ => (0, None, 0, false),
             };
-        let (space_dir_gpu, space_pdb) = match self.classes.resolve_space_page_dir_checked_with_gpu(
-            client,
-            va_space_handle,
-            dev_handle,
-            dma,
-        ) {
+        let space_id = self
+            .classes
+            .resolve_space_id(client, va_space_handle, dev_handle, dma);
+        let (space_dir_gpu, mut space_pdb) = match self
+            .classes
+            .resolve_space_page_dir_checked_with_gpu(client, va_space_handle, dev_handle, dma)
+        {
             Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
             Ok(Some((dir_gpu, dir))) => (dir_gpu, dir.address),
             Ok(None) => (0, 0),
             Err(st) => return st,
         };
-        let space_id = self
-            .classes
-            .resolve_space_id(client, va_space_handle, dev_handle, dma);
         let (mem_h, ctx_off) = self.classes.resolve_memory_with_offset(client, handle);
         let Some(eff_offset) = mem_offset.checked_add(ctx_off) else {
             return status::INVALID_ARGUMENT;
@@ -2218,6 +2300,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
+        space_pdb = match self.reserve_native_space_pdb(
+            client,
+            va_space_handle,
+            space_id,
+            space_pdb,
+            gpu,
+            engine,
+        ) {
+            Ok(pdb) => pdb,
+            Err(st) => return st,
+        };
         // Without GSP-RM, scope cross-client overlap checks to the target hardware page
         // directory: `(gpu, 0)` is the shared default directory, while `(gpu, space_pdb)`
         // isolates independent externally-owned UVM page directories.
@@ -2226,6 +2319,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             _ => Some((gpu, space_pdb)),
         };
         let map_len_for_va = map_len_aligned.max(0x1000);
+        let space_limit = self.space_limit_for_map(client, va_space_handle, dev_handle, dma);
         let (va_aligned, dma_va_slot) = if let Some(va_raw) = fixed_va {
             let aligned = va_raw & !0xfff;
             let Some(tracked) = self.classes.memory.record_dma_va_transactional(
@@ -2257,6 +2351,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 map_len_for_va,
                 map_len_aligned,
                 shared_gpu,
+                space_limit,
             ) {
                 (alloc_va, Some((slot, None)))
             } else {
@@ -2267,16 +2362,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 } else {
                     0x1_0000
                 };
-                (
-                    self.classes.alloc_space_dma_va(
-                        gpu,
-                        space_pdb,
-                        space_id,
-                        map_len_for_va,
-                        dma_align,
-                    ),
-                    None,
-                )
+                let Some(alloc_va) = self.classes.alloc_space_dma_va(
+                    gpu,
+                    space_pdb,
+                    space_id,
+                    map_len_for_va,
+                    dma_align,
+                    space_limit,
+                ) else {
+                    return status::NO_MEMORY;
+                };
+                (alloc_va, None)
             }
         };
         let rollback_va_table = |this: &mut Self| {
@@ -2301,11 +2397,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 rollback_va_table(self);
                 return status::INVALID_ARGUMENT;
             };
-            if va_end > crate::mmu::v2_map::VA_LIMIT {
+            if va_end > crate::mmu::v2_map::VA_LIMIT || va_end.saturating_sub(1) > space_limit {
                 rollback_va_table(self);
                 return status::INVALID_ARGUMENT;
             }
-        } else if va_aligned >= crate::mmu::v2_map::VA_LIMIT {
+        } else if va_aligned >= crate::mmu::v2_map::VA_LIMIT || va_aligned > space_limit {
             rollback_va_table(self);
             return status::INVALID_ARGUMENT;
         }
@@ -5479,6 +5575,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -5536,6 +5633,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -6075,6 +6173,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -6655,6 +6754,29 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         owner: u64,
     ) -> usize {
+        self.close_full_inner(os, engine, owner, None)
+    }
+
+    /// [`Self::close_full`] that records in `split` where the time went (report 89,
+    /// diagnostic): the purges, the pending-free walk and the destructors.
+    pub fn close_full_split(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        owner: u64,
+        split: &mut CloseSplit<'_>,
+    ) -> usize {
+        self.close_full_inner(os, engine, owner, Some(split))
+    }
+
+    fn close_full_inner(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        owner: u64,
+        mut split: Option<&mut CloseSplit<'_>>,
+    ) -> usize {
+        let start = split.as_mut().map_or(0, |split| split.stamp());
         let mut purged_client_os = false;
         for index in 0..self.classes.events.os.len() {
             if self.classes.events.os[index]
@@ -6700,7 +6822,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             engine,
             nested: &mut [],
         };
-        self.server.close_owner(owner, &mut bound)
+        match split {
+            Some(split) => {
+                let purged = split.stamp();
+                split.purge_ns = split.purge_ns.saturating_add(purged.saturating_sub(start));
+                self.server.close_owner_split(owner, &mut bound, split)
+            }
+            None => self.server.close_owner(owner, &mut bound),
+        }
     }
 
     /// Detaches `client` from its closing file owner onto `retained_owner` while purging its
@@ -6898,7 +7027,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         facts.gr_fs = Some(crate::rmapi::gpu::GrFloorsweeping::from_registers(
             &fs_words,
         ));
-        facts.ecc_enabled = (values[22] >> 20) != 0xbad && (values[22] & 1) != 0;
+        let attach_ecc = (values[22] >> 20) != 0xbad && (values[22] & 1) != 0;
+        // GP100: stock `0x20800133` current follows the InfoROM `EEN` object parity
+        // (`_nv037256rm` -> `_nv037098rm`); keep it once activation has read the object.
+        facts.ecc_enabled = if facts.is_gp100() {
+            match facts.gp100_inforom {
+                Some(ir) if ir.een_valid => ir.een_ecc_enabled,
+                _ => attach_ecc,
+            }
+        } else {
+            attach_ecc
+        };
         let mut active_nvlink_mask = 0u32;
         for (link, &val) in values[23..29].iter().enumerate() {
             if (val >> 20) != 0xbad && (val & 0xff) == 3 {
@@ -6907,12 +7046,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         facts.active_nvlink_mask = active_nvlink_mask;
         let arch = facts.arch();
-        let mapping = if facts.pci_device_id == 0x15f8_10de
+        let mapping = if matches!(facts.pci_device_id, 0x15f8_10de | 0x15f9_10de)
             && arch[..2] == [0x130, 0]
             && active_nvlink_mask == 0
             && CeMapping::gp100_topology_unreadable(&words)
         {
             // PCIe P100 on stock 580.178.04 reports async CE0/CE1 and dedicated GRCE2.
+            // The P100 SXM2 (15f9) with no active NVLink link reads the same words and
+            // reports two async engines under stock (nvdriver issue 141, phamid).
             // Publish one mapping for the CE caps and engine/class enumeration.
             Some(CeMapping::from_present_mask(0x07, 0))
         } else {
@@ -8351,6 +8492,7 @@ mod version_negotiation_tests {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -8523,7 +8665,7 @@ mod version_negotiation_tests {
         fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
             NoOs.reserve_page_tables(gpu, base, size)
         }
-        fn flush_gpu_cache(&mut self, gpu: u32) {
+        fn flush_gpu_cache(&mut self, gpu: u32) -> NvStatus {
             NoOs.flush_gpu_cache(gpu)
         }
         fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
@@ -8993,6 +9135,7 @@ mod version_negotiation_tests {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -9052,6 +9195,7 @@ mod version_negotiation_tests {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -9077,6 +9221,7 @@ mod version_negotiation_tests {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -9250,6 +9395,7 @@ mod version_negotiation_tests {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -9330,6 +9476,7 @@ mod version_negotiation_tests {
                     va_mode: 0,
                     va_plain: false,
                     default_va_geometry: false,
+                    default_va_limit: 0,
                     dma_offset: 0,
                     dma_limit: 0,
                     default_pdb: None,
@@ -9355,6 +9502,7 @@ mod version_negotiation_tests {
                     va_mode: 0,
                     va_plain: false,
                     default_va_geometry: false,
+                    default_va_limit: 0,
                     dma_offset: 0,
                     dma_limit: 0,
                     default_pdb: None,
@@ -9557,7 +9705,7 @@ mod version_negotiation_tests {
             fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
                 NoOs.reserve_page_tables(gpu, base, size)
             }
-            fn flush_gpu_cache(&mut self, gpu: u32) {
+            fn flush_gpu_cache(&mut self, gpu: u32) -> NvStatus {
                 NoOs.flush_gpu_cache(gpu)
             }
             fn map_video(

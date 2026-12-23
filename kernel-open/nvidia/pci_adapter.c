@@ -969,6 +969,23 @@ void nv_rs_pci_power_put(struct nv_rs_pci *p)
     pm_runtime_put_noidle(&p->pdev->dev);
 }
 
+int nv_rs_pci_dev_power_get(struct pci_dev *pdev)
+{
+    struct nv_rs_pci *p;
+    int error;
+
+    if (!pdev)
+        return -ENODEV;
+    p = nv_rs_pci_get_by_pdev(pdev);
+    if (p) {
+        error = nv_rs_pci_power_get(p);
+        nv_rs_pci_put(p);
+        return error;
+    }
+    error = pm_runtime_resume_and_get(&pdev->dev);
+    return error < 0 ? error : 0;
+}
+
 int nv_rs_pci_dev_power_get_if_active(struct pci_dev *pdev)
 {
     if (!pdev)
@@ -1028,8 +1045,6 @@ void nv_rs_pci_power_get_noresume(struct nv_rs_pci *p)
 #endif
 
 #ifndef NV_RS_PCI_HOST_FIXTURE
-/* The caller has a reference to `p` for the call. The hold takes none: the unbind retires every
- * hold before the binding gives up its own reference, so an active hold's `pci` is always valid. */
 int nv_rs_pci_pm_hold_acquire(struct nv_rs_pci *p, struct nv_rs_pci_pm_hold *hold)
 {
     unsigned long flags;

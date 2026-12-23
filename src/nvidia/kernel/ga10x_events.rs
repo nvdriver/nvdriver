@@ -1856,6 +1856,9 @@ pub(crate) fn retry(
     crate::ga10x::each_active(|g| {
         let e = &g.ev;
         if e.on.load(Ordering::Acquire) {
+            // The GPU is read before the swap and `on` checked again after it: a concurrent
+            // `stop` clears `on` and releases the slot, so a word taken then is not posted.
+            let gpu = e.gpu.load(Ordering::Acquire);
             let mut p = e.pending.swap(0, Ordering::AcqRel);
             if g.has_posted_events()
                 || g.ecc_ack_owed()
@@ -1865,8 +1868,8 @@ pub(crate) fn retry(
             {
                 p |= 1 << SLOT_GSP;
             }
-            if p != 0 {
-                post_now(e.gpu.load(Ordering::Relaxed), p);
+            if p != 0 && e.on.load(Ordering::Acquire) {
+                post_now(gpu, p);
                 e.posts.fetch_add(1, Ordering::Relaxed);
             }
             let pm = e.take_pending_modeset();
@@ -1924,12 +1927,14 @@ pub(crate) fn retry(
         let (gpu, p) = {
             let e = unsafe { &*cell.get() };
             if e.on.load(Ordering::Acquire) {
-                let gpu = e.gpu.load(Ordering::Relaxed);
+                let gpu = e.gpu.load(Ordering::Acquire);
                 let p = e.pending.swap(0, Ordering::AcqRel);
-                if p != 0 {
+                if p != 0 && e.on.load(Ordering::Acquire) {
                     e.posts.fetch_add(1, Ordering::Relaxed);
+                    (gpu, p)
+                } else {
+                    (0, 0)
                 }
-                (gpu, p)
             } else {
                 (0, 0)
             }
@@ -1950,17 +1955,16 @@ pub(crate) fn retry(
             post_now(gpu, p);
         }
     }
-    for cell in GV100.0.iter() {
-        let e = unsafe { &*cell.get() };
-        if e.pci.load(Ordering::Acquire).is_null() || !e.on.load(Ordering::Acquire) {
+    for e in GV100.0.iter() {
+        if e.pci.load(Ordering::Acquire).is_null() {
             continue;
         }
-        let p = e.pending.swap(0, Ordering::AcqRel);
-        if p != 0 {
-            post_now(e.gpu.load(Ordering::Acquire), p);
+        if let Some((gpu, p)) = crate::gp100_events::take_pending(&e.gpu, &e.on, &e.pending) {
+            post_now(gpu, p);
             e.posts.fetch_add(1, Ordering::Relaxed);
         }
     }
+    crate::gp100_events::retry(&mut post_now);
     modeset_n
 }
 
@@ -2306,18 +2310,21 @@ pub(crate) fn slot_of_notifier(index: u32) -> Option<u32> {
 
 const MAX_GV100: usize = 8;
 
-/// One V100's events. Valid all-zero.
+/// One V100's events. Valid all-zero. Every field is atomic so live entries are only
+/// accessed through shared references (IRQ callbacks and deferred readers run alongside
+/// table lookup and owner close).
 struct Gv100 {
     pci: AtomicPtr<c_void>,
-    owner: *mut c_void,
-    /// nvdriver's own callbacks and their context (`live_pci_irq` on); `inner_ctx` null = ours alone.
-    inner: Option<IrqCallbacks>,
-    inner_ctx: *mut c_void,
+    owner: AtomicPtr<c_void>,
+    /// nvdriver's own callbacks (`*const IrqCallbacks` to a `'static` callback table) and
+    /// their context (`live_pci_irq` on); empty = ours alone.
+    inner: AtomicPtr<IrqCallbacks>,
+    inner_ctx: AtomicPtr<c_void>,
     inner_woke: AtomicBool,
     gpu: AtomicU32,
     mask: AtomicU32,
-    gr_bit: u32,
-    ce_bit: [u32; 9],
+    gr_bit: AtomicU32,
+    ce_bit: [AtomicU32; 9],
     pending: AtomicU32,
     on: AtomicBool,
     stuck: AtomicU32,
@@ -2326,27 +2333,26 @@ struct Gv100 {
     busy: AtomicU64,
 }
 
-struct Gv100Table([core::cell::UnsafeCell<Gv100>; MAX_GV100]);
-unsafe impl Sync for Gv100Table {}
+struct Gv100Table([Gv100; MAX_GV100]);
 
 #[allow(clippy::declare_interior_mutable_const)]
-const GV100_EMPTY: core::cell::UnsafeCell<Gv100> = core::cell::UnsafeCell::new(Gv100 {
+const GV100_EMPTY: Gv100 = Gv100 {
     pci: AtomicPtr::new(core::ptr::null_mut()),
-    owner: core::ptr::null_mut(),
-    inner: None,
-    inner_ctx: core::ptr::null_mut(),
+    owner: AtomicPtr::new(core::ptr::null_mut()),
+    inner: AtomicPtr::new(core::ptr::null_mut()),
+    inner_ctx: AtomicPtr::new(core::ptr::null_mut()),
     inner_woke: AtomicBool::new(false),
     gpu: AtomicU32::new(0),
     mask: AtomicU32::new(0),
-    gr_bit: u32::MAX,
-    ce_bit: [u32::MAX; 9],
+    gr_bit: AtomicU32::new(u32::MAX),
+    ce_bit: [const { AtomicU32::new(u32::MAX) }; 9],
     pending: AtomicU32::new(0),
     on: AtomicBool::new(false),
     stuck: AtomicU32::new(0),
     irqs: AtomicU64::new(0),
     posts: AtomicU64::new(0),
     busy: AtomicU64::new(0),
-});
+};
 static GV100: Gv100Table = Gv100Table([GV100_EMPTY; MAX_GV100]);
 
 const PMC_INTR_NONSTALL: u32 = 0x104;
@@ -2354,11 +2360,21 @@ const PMC_INTR_EN_SET_NONSTALL: u32 = 0x164;
 const PMC_INTR_EN_CLEAR_NONSTALL: u32 = 0x184;
 
 impl Gv100 {
+    fn inner(&self) -> Option<IrqCallbacks> {
+        let ptr = self.inner.load(Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            // The pointer is a `&'static IrqCallbacks` stored by `gv100_chain`.
+            Some(unsafe { *ptr })
+        }
+    }
+
     /// `NV_PTOP_DEVICE_INFO`: the PMC non-stall bits of GR and the copy engines (LCE).
-    fn ptop(&mut self) {
+    fn ptop(&self) {
         let pci = self.pci.load(Ordering::Relaxed);
-        self.gr_bit = u32::MAX;
-        self.ce_bit = [u32::MAX; 9];
+        let mut gr_bit = u32::MAX;
+        let mut ce_bit = [u32::MAX; 9];
         let (mut kind, mut inst, mut intr) = (u32::MAX, 0u32, u32::MAX);
         for i in 0..64 {
             let d = rd(pci, 0x2_2700 + 4 * i);
@@ -2376,20 +2392,20 @@ impl Gv100 {
                 continue; // chained: the record goes on
             }
             if kind == 0 && intr < 32 {
-                self.gr_bit = intr;
+                gr_bit = intr;
             } else if kind == 0x13 && inst < 9 && intr < 32 {
-                self.ce_bit[inst as usize] = intr;
+                ce_bit[inst as usize] = intr;
             }
             kind = u32::MAX;
             inst = 0;
             intr = u32::MAX;
         }
-        let mut m = if self.gr_bit < 32 {
-            1 << self.gr_bit
-        } else {
-            0
-        };
-        for &b in self.ce_bit.iter() {
+        self.gr_bit.store(gr_bit, Ordering::Release);
+        for (dst, src) in self.ce_bit.iter().zip(ce_bit.iter()) {
+            dst.store(*src, Ordering::Release);
+        }
+        let mut m = if gr_bit < 32 { 1 << gr_bit } else { 0 };
+        for &b in ce_bit.iter() {
             if b < 32 {
                 m |= 1 << b;
             }
@@ -2410,7 +2426,8 @@ impl Gv100 {
             return false;
         }
         let (mut got, mut stuck) = (0u32, 0u32);
-        if self.gr_bit < 32 && p & (1 << self.gr_bit) != 0 {
+        let gr_bit = self.gr_bit.load(Ordering::Acquire);
+        if gr_bit < 32 && p & (1 << gr_bit) != 0 {
             let s = rd(pci, 0x40_0120);
             // Acknowledge every pending W1C bit in `NV_PGRAPH_INTR_NONSTALL` (`NOTIFY` bit 0,
             // `SEMAPHORE` bit 1, etc.) so a non-semaphore GR non-stall interrupt does not leave
@@ -2419,10 +2436,11 @@ impl Gv100 {
                 wr(pci, 0x40_0120, s);
                 got |= 1;
             } else {
-                stuck |= 1 << self.gr_bit;
+                stuck |= 1 << gr_bit;
             }
         }
-        for (i, &b) in self.ce_bit.iter().enumerate() {
+        for (i, bit) in self.ce_bit.iter().enumerate() {
+            let b = bit.load(Ordering::Acquire);
             if b >= 32 || p & (1 << b) == 0 {
                 continue;
             }
@@ -2546,8 +2564,8 @@ static GV100_OPS: IrqCallbacks = IrqCallbacks {
 unsafe extern "C" fn chain_mask(ctx: *mut c_void) -> i32 {
     unsafe {
         let e = &*ctx.cast::<Gv100>();
-        let r = match e.inner {
-            Some(inner) => (inner.mask)(e.inner_ctx),
+        let r = match e.inner() {
+            Some(inner) => (inner.mask)(e.inner_ctx.load(Ordering::Acquire)),
             None => 0,
         };
         e.mask_hw();
@@ -2558,8 +2576,8 @@ unsafe extern "C" fn chain_mask(ctx: *mut c_void) -> i32 {
 unsafe extern "C" fn chain_unmask(ctx: *mut c_void) -> i32 {
     unsafe {
         let e = &*ctx.cast::<Gv100>();
-        let r = match e.inner {
-            Some(inner) => (inner.unmask)(e.inner_ctx),
+        let r = match e.inner() {
+            Some(inner) => (inner.unmask)(e.inner_ctx.load(Ordering::Acquire)),
             None => 0,
         };
         if e.mask.load(Ordering::Acquire) != 0 {
@@ -2575,13 +2593,14 @@ unsafe extern "C" fn chain_unmask(ctx: *mut c_void) -> i32 {
 unsafe extern "C" fn chain_top(ctx: *mut c_void, vector: u32) -> u32 {
     unsafe {
         let e = &*ctx.cast::<Gv100>();
-        let Some(inner) = e.inner else {
+        let Some(inner) = e.inner() else {
             return gv100_top(ctx, vector);
         };
-        let mut a = (inner.top)(e.inner_ctx, vector);
+        let inner_ctx = e.inner_ctx.load(Ordering::Acquire);
+        let mut a = (inner.top)(inner_ctx, vector);
         let ours = e.top();
         if a != WAKE_THREAD && e.stall_left() != 0 {
-            a = (inner.top)(e.inner_ctx, vector);
+            a = (inner.top)(inner_ctx, vector);
         }
         let pending = e.pending.load(Ordering::Acquire) != 0;
         if a == WAKE_THREAD {
@@ -2608,8 +2627,8 @@ unsafe extern "C" fn chain_thread(ctx: *mut c_void, vector: u32) {
     unsafe {
         let e = &*ctx.cast::<Gv100>();
         if e.inner_woke.swap(false, Ordering::AcqRel) {
-            if let Some(inner) = e.inner {
-                (inner.thread)(e.inner_ctx, vector);
+            if let Some(inner) = e.inner() {
+                (inner.thread)(e.inner_ctx.load(Ordering::Acquire), vector);
             }
             wr(e.pci.load(Ordering::Relaxed), MSI_REARM, 0);
         }
@@ -2634,17 +2653,15 @@ static CHAIN_OPS: IrqCallbacks = IrqCallbacks {
 
 /// The V100 at `pci`'s entry (made when new), its non-stall bits read again.
 #[inline(never)]
-fn gv100_entry(pci: *mut c_void, gpu: u32) -> Option<&'static mut Gv100> {
-    for cell in GV100.0.iter() {
-        let e = unsafe { &mut *cell.get() };
+fn gv100_entry(pci: *mut c_void, gpu: u32) -> Option<&'static Gv100> {
+    for e in GV100.0.iter() {
         if e.pci.load(Ordering::Acquire) == pci {
             e.gpu.store(gpu, Ordering::Release);
             e.ptop();
             return Some(e);
         }
     }
-    for cell in GV100.0.iter() {
-        let e = unsafe { &mut *cell.get() };
+    for e in GV100.0.iter() {
         if e.pci
             .compare_exchange(
                 core::ptr::null_mut(),
@@ -2669,10 +2686,9 @@ pub(crate) fn gv100_owner_closed(owner: *mut c_void) {
     if owner.is_null() {
         return;
     }
-    for cell in GV100.0.iter() {
-        let e = unsafe { &mut *cell.get() };
+    for e in GV100.0.iter() {
         let pci = e.pci.load(Ordering::Acquire);
-        if e.owner != owner || pci.is_null() {
+        if e.owner.load(Ordering::Acquire) != owner || pci.is_null() {
             continue;
         }
         e.on.store(false, Ordering::Release);
@@ -2686,9 +2702,9 @@ pub(crate) fn gv100_owner_closed(owner: *mut c_void) {
             e.posts.load(Ordering::Relaxed),
             e.busy.load(Ordering::Relaxed),
         );
-        e.owner = core::ptr::null_mut();
-        e.inner = None;
-        e.inner_ctx = core::ptr::null_mut();
+        e.owner.store(core::ptr::null_mut(), Ordering::Release);
+        e.inner.store(core::ptr::null_mut(), Ordering::Release);
+        e.inner_ctx.store(core::ptr::null_mut(), Ordering::Release);
         e.inner_woke.store(false, Ordering::Relaxed);
         e.gpu.store(0, Ordering::Relaxed);
         e.mask.store(0, Ordering::Relaxed);
@@ -2696,8 +2712,10 @@ pub(crate) fn gv100_owner_closed(owner: *mut c_void) {
         e.irqs.store(0, Ordering::Relaxed);
         e.posts.store(0, Ordering::Relaxed);
         e.busy.store(0, Ordering::Relaxed);
-        e.gr_bit = u32::MAX;
-        e.ce_bit = [u32::MAX; 9];
+        e.gr_bit.store(u32::MAX, Ordering::Release);
+        for bit in e.ce_bit.iter() {
+            bit.store(u32::MAX, Ordering::Release);
+        }
         e.pci.store(core::ptr::null_mut(), Ordering::Release);
     }
 }
@@ -2720,10 +2738,13 @@ pub(crate) unsafe fn gv100_chain(
         let Some(e) = gv100_entry(pci, gpu) else {
             return nv_rs_irq_bind(owner, inner, inner_ctx);
         };
-        e.owner = owner;
-        e.inner = Some(*inner);
-        e.inner_ctx = inner_ctx;
-        let rc = nv_rs_irq_bind(owner, &CHAIN_OPS, (e as *mut Gv100).cast());
+        e.owner.store(owner, Ordering::Release);
+        e.inner.store(
+            (inner as *const IrqCallbacks).cast_mut(),
+            Ordering::Release,
+        );
+        e.inner_ctx.store(inner_ctx, Ordering::Release);
+        let rc = nv_rs_irq_bind(owner, &CHAIN_OPS, (e as *const Gv100).cast_mut().cast());
         ga10x_gsp::note(
             pci,
             b"gv100 events: with nvdriver's interrupt service (rc, GPU, non-stall mask)\0",
@@ -2746,10 +2767,14 @@ pub(crate) unsafe fn gv100_alone(owner: *mut c_void, pci: *mut c_void, gpu: u32)
         let Some(e) = gv100_entry(pci, gpu) else {
             return EINVAL;
         };
-        e.owner = owner;
-        e.inner = None;
-        e.inner_ctx = core::ptr::null_mut();
-        let mut rc = nv_rs_irq_bind(owner, &GV100_OPS, (e as *mut Gv100).cast());
+        e.owner.store(owner, Ordering::Release);
+        e.inner.store(core::ptr::null_mut(), Ordering::Release);
+        e.inner_ctx.store(core::ptr::null_mut(), Ordering::Release);
+        let mut rc = nv_rs_irq_bind(
+            owner,
+            &GV100_OPS,
+            (e as *const Gv100).cast_mut().cast(),
+        );
         if rc == 0 || rc == -16 {
             rc = nv_rs_irq_arm(owner);
         }
@@ -2833,5 +2858,27 @@ mod tests {
         });
         assert_eq!(accepted.into_inner(), CALLERS * ROUNDS);
         assert_eq!(exactly_one.into_inner(), ROUNDS);
+    }
+}
+
+#[cfg(test)]
+mod retry_race_tests {
+    use super::*;
+    use core::sync::atomic::AtomicU32;
+
+    #[test]
+    fn take_pending_posts_only_while_events_are_on() {
+        let gpu = AtomicU32::new(7);
+        let on = AtomicBool::new(true);
+        let pending = AtomicU32::new(0x3);
+        assert_eq!(
+            crate::gp100_events::take_pending(&gpu, &on, &pending),
+            Some((7, 0x3))
+        );
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+        // Events off (a stop raced the swap): the word is not handed to post on GPU 0.
+        on.store(false, Ordering::Release);
+        pending.store(0x5, Ordering::Release);
+        assert_eq!(crate::gp100_events::take_pending(&gpu, &on, &pending), None);
     }
 }

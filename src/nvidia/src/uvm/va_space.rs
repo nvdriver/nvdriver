@@ -421,6 +421,27 @@ pub enum CreatedGpuVaSpace {
     New(u64),
     Borrowed,
 }
+/// The end of a [`map_external_host_pages`] that wrote every PTE: `flush` makes them visible
+/// and is false when it could not (`uvm_pt_vidmem`: the video-memory copy of the tree was not
+/// written). That is reported as a failure of the whole `length`, so the caller rolls it
+/// back like a failed write: the mapping is not recorded, and nothing else would unmap it.
+/// An earlier failure is returned as it is, without a flush (the rollback flushes).
+#[inline]
+pub fn finish_external_host_map(
+    result: Result<(), ExternalHostMapFailure>,
+    length: u64,
+    flush: impl FnOnce() -> bool,
+) -> Result<(), ExternalHostMapFailure> {
+    result?;
+    if flush() {
+        return Ok(());
+    }
+    Err(ExternalHostMapFailure {
+        status: status::INVALID_STATE,
+        stage: c"host-flush",
+        mapped_bytes: length,
+    })
+}
 
 /// Outcome of [`Backend::unmap_external_checked`], separating pre-unmap boundary-split failures
 /// (no PTEs in `[base, base + length)` were removed, so `VaSpace` keeps mapping records intact)

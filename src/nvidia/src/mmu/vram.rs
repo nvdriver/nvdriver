@@ -547,6 +547,81 @@ pub const fn legacy_vram_window(vram_bytes: u64) -> (u64, u64, u64) {
     (cursor, floor, floor.saturating_sub(1))
 }
 
+/// `gp100_vram_reserve` (module parameter): how much of the top of a Tesla P100's VRAM the
+/// signed runtime keeps for itself. 0, the default, is the layout from before the parameter.
+/// Any other value than 0, 1, 2 or 3 is taken as 0 (the shim logs it once).
+pub const fn gp100_vram_reserve_setting(raw: u32) -> u32 {
+    if raw <= 3 {
+        raw
+    } else {
+        0
+    }
+}
+
+/// Arena size for `gp100_vram_reserve` 1 and 2.
+pub const GP100_SMALL_ARENA_BYTES: u64 = 64 * 1024 * 1024;
+/// What NVIDIA's 580.178.04 driver keeps of a Tesla P100 PCIe 16 GB: `cuDeviceTotalMem` there is
+/// 17 059 545 088 bytes of 16 GiB and nvidia-smi shows "Reserved 115 MiB", so the heap ends
+/// 120 324 096 bytes (114.75 MiB, `FB_GET_INFO_V2` HEAP_SIZE 0xfe3500 KiB) below the top.
+/// `gp100_vram_reserve` 3 reserves exactly this. It is a multiple of 256 KiB, so the heap end
+/// stays on a boundary of every page size below 2 MiB.
+pub const GP100_NVIDIA_RESERVED_BYTES: u64 = 0x072c_0000;
+/// Distance of the WPR shadow from the top of VRAM: today's (settings 0 and 1) and the small one
+/// (settings 2 and 3). Everything a GP100 start places from the shadow up (at most about 15.8 MiB with
+/// the PMU RTOS) must end at or below the top; the kernel checks that at build time and the
+/// firmware preparation refuses a start whose end passes the top.
+pub const GP100_SHADOW_TOP_BYTES: u64 = 0x0800_0000;
+pub const GP100_SHADOW_TOP_SMALL_BYTES: u64 = 0x0200_0000;
+
+/// The top of VRAM on the GP100 signed runtime, for usable VRAM `fb` (`0x100ce0`, after
+/// `vram_limit_mb`) and a `gp100_vram_reserve` setting (normalised with
+/// [`gp100_vram_reserve_setting`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gp100VramLayout {
+    /// Lowest byte of the internal arena; the RM user heap is `[0, arena_floor)`.
+    pub arena_floor: u64,
+    /// The arena's first cursor (it grows down from here): the arena is `[arena_floor, arena_top)`.
+    pub arena_top: u64,
+    /// WPR shadow: the firmware and scratch area start here.
+    pub shadow: u64,
+    /// `fb - arena_floor`: what nvidia-smi shows as reserved.
+    pub reserved: u64,
+}
+
+/// The layout for `fb` and `setting`:
+/// - 0: [`legacy_vram_window`] (arena floor `fb - min(fb / 8, 512 MiB)`), shadow `fb - 128 MiB`,
+///   arena top the lower of the window's cursor and the shadow. Bit for bit the layout from
+///   before `gp100_vram_reserve`.
+/// - 1: shadow `fb - 128 MiB` as in 0, arena the 64 MiB right below it (reserved 192 MiB).
+/// - 2: shadow `fb - 32 MiB`, arena the 64 MiB right below it (reserved 96 MiB).
+/// - 3: the shadow where 2 puts it, `fb - 32 MiB`, and the arena from there down to
+///   `fb - GP100_NVIDIA_RESERVED_BYTES` (82.75 MiB): reserved 114.75 MiB, NVIDIA's figure.
+///
+/// The caller refuses the start when `shadow <= arena_floor` (VRAM too small), as before.
+pub const fn gp100_vram_layout(fb: u64, setting: u32) -> Gp100VramLayout {
+    let (cursor, window_floor, _) = legacy_vram_window(fb);
+    let top = if fb == 0 { 16 * 1024 * 1024 * 1024 } else { fb };
+    let setting = gp100_vram_reserve_setting(setting);
+    let shadow = top.saturating_sub(if setting >= 2 {
+        GP100_SHADOW_TOP_SMALL_BYTES
+    } else {
+        GP100_SHADOW_TOP_BYTES
+    });
+    let (arena_floor, arena_top) = if setting == 0 {
+        (window_floor, if cursor < shadow { cursor } else { shadow })
+    } else if setting == 3 {
+        (top.saturating_sub(GP100_NVIDIA_RESERVED_BYTES), shadow)
+    } else {
+        (shadow.saturating_sub(GP100_SMALL_ARENA_BYTES), shadow)
+    };
+    Gp100VramLayout {
+        arena_floor,
+        arena_top,
+        shadow,
+        reserved: top.saturating_sub(arena_floor),
+    }
+}
+
 #[test]
 fn ph400_cstatus_decode_matches_r580_cold_post_and_pre_devinit_observation() {
     use crate::gpu::chip_arch::ArchFamily;
@@ -1022,6 +1097,101 @@ impl<'a, const N: usize> Heap<'a, N> {
         self.records.iter().all(|slot| slot.record.is_none())
     }
 }
+/// Use of a top-down internal VRAM arena (`LiveEngine::alloc_vram` on the legacy Pascal path):
+/// a bump allocator with no free, so its use only grows for the life of an activation. Keeps
+/// what the bring-up notes report: bytes used and left at each new [`ArenaWatch::STEP`]
+/// boundary of use, failed allocations, and whether the one "arena full" warning was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ArenaWatch {
+    /// The cursor when the arena was set up (its top); 0 = not watching.
+    top: u64,
+    floor: u64,
+    /// The highest use already reported, in whole steps.
+    steps: u64,
+    failures: u32,
+    /// The arena-full warning was given (once per engine for the life of the module).
+    warned: bool,
+}
+
+impl Default for ArenaWatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ArenaWatch {
+    /// Use is reported each time it crosses a new multiple of 8 MiB.
+    pub const STEP: u64 = 8 * 1024 * 1024;
+
+    pub const fn new() -> Self {
+        Self {
+            top: 0,
+            floor: 0,
+            steps: 0,
+            failures: 0,
+            warned: false,
+        }
+    }
+
+    /// Starts watching an arena `[floor, top)` (a new activation). The warning stays given.
+    pub fn start(&mut self, top: u64, floor: u64) {
+        self.top = top;
+        self.floor = floor;
+        self.steps = 0;
+        self.failures = 0;
+    }
+
+    pub const fn watching(&self) -> bool {
+        self.top != 0
+    }
+
+    /// `(used, left)` bytes for cursor `cursor`.
+    pub const fn usage(&self, cursor: u64) -> (u64, u64) {
+        (
+            self.top.saturating_sub(cursor),
+            cursor.saturating_sub(self.floor),
+        )
+    }
+
+    /// After a successful allocation that left the cursor at `cursor`: `(used, left)` when the
+    /// use crossed a multiple of [`Self::STEP`] not reported before, else `None`.
+    pub fn allocated(&mut self, cursor: u64) -> Option<(u64, u64)> {
+        if !self.watching() {
+            return None;
+        }
+        let (used, left) = self.usage(cursor);
+        let steps = used / Self::STEP;
+        if steps > self.steps {
+            self.steps = steps;
+            Some((used, left))
+        } else {
+            None
+        }
+    }
+
+    /// After a failed allocation: true the first time (give the warning), false after.
+    pub fn failed(&mut self) -> bool {
+        if !self.watching() {
+            return false;
+        }
+        self.failures = self.failures.saturating_add(1);
+        !core::mem::replace(&mut self.warned, true)
+    }
+
+    pub const fn failures(&self) -> u32 {
+        self.failures
+    }
+}
+
+/// A byte count for a 32-bit bring-up note (saturated).
+pub const fn note_bytes(bytes: u64) -> u32 {
+    if bytes > u32::MAX as u64 {
+        u32::MAX
+    } else {
+        bytes as u32
+    }
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;
@@ -1448,6 +1618,126 @@ mod tests {
             assert!(floor < cursor, "legacy mb={mb}");
             assert!(cursor < limit, "legacy mb={mb}");
         }
+    }
+
+    #[test]
+    fn gp100_layout_for_16_gib_and_the_default() {
+        let mib = 1024 * 1024u64;
+        let fb = 16 * 1024 * mib;
+        // 0: the layout from before the parameter, the same window every legacy GPU gets.
+        let (cursor, floor, video_last) = legacy_vram_window(fb);
+        let zero = gp100_vram_layout(fb, 0);
+        assert_eq!(zero.arena_floor, floor);
+        assert_eq!(zero.arena_floor, video_last + 1);
+        assert_eq!(zero.shadow, fb - 0x0800_0000);
+        assert_eq!(zero.arena_top, cursor.min(fb - 0x0800_0000));
+        assert_eq!(
+            zero,
+            Gp100VramLayout {
+                arena_floor: 0x3_e000_0000,
+                arena_top: 0x3_f800_0000,
+                shadow: 0x3_f800_0000,
+                reserved: 512 * mib,
+            }
+        );
+        assert_eq!(
+            gp100_vram_layout(fb, 1),
+            Gp100VramLayout {
+                arena_floor: 0x3_f400_0000,
+                arena_top: 0x3_f800_0000,
+                shadow: 0x3_f800_0000,
+                reserved: 192 * mib,
+            }
+        );
+        assert_eq!(
+            gp100_vram_layout(fb, 2),
+            Gp100VramLayout {
+                arena_floor: 0x3_fa00_0000,
+                arena_top: 0x3_fe00_0000,
+                shadow: 0x3_fe00_0000,
+                reserved: 96 * mib,
+            }
+        );
+        // 3: NVIDIA's reserve. The heap [0, arena_floor) is what cuDeviceTotalMem reports:
+        // 17 059 545 088 bytes, as under NVIDIA's driver; firmware where 2 puts it.
+        let nvidia = gp100_vram_layout(fb, 3);
+        assert_eq!(
+            nvidia,
+            Gp100VramLayout {
+                arena_floor: 0x3_f8d4_0000,
+                arena_top: 0x3_fe00_0000,
+                shadow: 0x3_fe00_0000,
+                reserved: 120_324_096,
+            }
+        );
+        assert_eq!(nvidia.arena_floor, 17_059_545_088);
+        // FB_GET_INFO_V2 HEAP_SIZE (KiB) as NVIDIA's driver answers it on the card.
+        assert_eq!(nvidia.arena_floor >> 10, 0x00fe_3500);
+        assert_eq!(nvidia.reserved, 114 * mib + 768 * 1024);
+        assert_eq!(nvidia.shadow, gp100_vram_layout(fb, 2).shadow);
+        assert!(nvidia.reserved > gp100_vram_layout(fb, 2).reserved);
+        assert_eq!(nvidia.arena_floor & 0x3_ffff, 0);
+        // Unknown settings are 0.
+        for raw in [4, 7, u32::MAX] {
+            assert_eq!(gp100_vram_reserve_setting(raw), 0);
+            assert_eq!(gp100_vram_layout(fb, raw), zero);
+        }
+        for raw in 0..=3 {
+            assert_eq!(gp100_vram_reserve_setting(raw), raw);
+        }
+        // Every setting: heap below the arena, arena below the shadow, the shadow 256 KiB
+        // aligned, and room above the shadow for the RTOS firmware and scratch area (15.8 MiB)
+        // with 8 MiB to spare.
+        for fb in [16 * 1024 * mib, 12 * 1024 * mib, 4 * 1024 * mib] {
+            for setting in 0..=3 {
+                let l = gp100_vram_layout(fb, setting);
+                assert!(l.arena_floor < l.arena_top, "{fb:x} {setting}");
+                assert!(l.arena_top <= l.shadow, "{fb:x} {setting}");
+                assert_eq!(l.shadow & 0x3_ffff, 0, "{fb:x} {setting}");
+                assert!(l.shadow + 24 * mib <= fb, "{fb:x} {setting}");
+                assert_eq!(l.reserved, fb - l.arena_floor);
+            }
+        }
+        // 1 GiB at setting 0: the window floor reaches the shadow, so the start refuses
+        // (`shadow <= arena_floor`), as before.
+        let small = gp100_vram_layout(1024 * mib, 0);
+        assert!(small.shadow <= small.arena_floor);
+        // At 1 and 2 a 1 GiB card keeps a 64 MiB arena below the shadow, at 3 NVIDIA's reserve.
+        assert_eq!(gp100_vram_layout(1024 * mib, 2).reserved, 96 * mib);
+        assert_eq!(
+            gp100_vram_layout(1024 * mib, 3).reserved,
+            GP100_NVIDIA_RESERVED_BYTES
+        );
+    }
+
+    #[test]
+    fn arena_watch_reports_each_new_8_mib_step_once() {
+        let mib = 1024 * 1024u64;
+        let top = 16 * 1024 * mib - 128 * mib;
+        let floor = 16 * 1024 * mib - 512 * mib;
+        let mut watch = ArenaWatch::new();
+        // Not started: nothing reported, a failure gives no warning.
+        assert_eq!(watch.allocated(top - 9 * mib), None);
+        assert!(!watch.failed());
+        watch.start(top, floor);
+        assert_eq!(watch.allocated(top - 4 * mib), None);
+        assert_eq!(watch.allocated(top - 8 * mib), Some((8 * mib, 376 * mib)));
+        assert_eq!(watch.allocated(top - 12 * mib), None);
+        // A jump over two boundaries is one report.
+        assert_eq!(watch.allocated(top - 25 * mib), Some((25 * mib, 359 * mib)));
+        assert_eq!(watch.allocated(top - 31 * mib), None);
+        assert_eq!(watch.usage(top - 31 * mib), (31 * mib, 353 * mib));
+        // The first failure warns, later ones only count.
+        assert!(watch.failed());
+        assert!(!watch.failed());
+        assert_eq!(watch.failures(), 2);
+        // A new activation restarts the steps and the count, not the warning.
+        watch.start(top, floor);
+        assert_eq!(watch.failures(), 0);
+        assert_eq!(watch.allocated(top - 8 * mib), Some((8 * mib, 376 * mib)));
+        assert!(!watch.failed());
+        assert_eq!(note_bytes(384 * mib), 0x1800_0000);
+        assert_eq!(note_bytes(u64::MAX), u32::MAX);
     }
 
     /// Register file of a GM20x/GM10x board for the Maxwell FB-size tests. Unlisted offsets

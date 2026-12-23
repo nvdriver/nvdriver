@@ -1,4 +1,4 @@
-//! GV100 PMU command and message transport over queues in the PMU surface.
+//! Light-secure PMU command and message transport over framebuffer queues.
 //!
 //! After the light-secure start the PMU and the driver exchange fixed-size
 //! elements that live in the surface the driver allocated (framebuffer
@@ -9,6 +9,10 @@
 //! | HPQ   | 0       | head 0x10a800          | 16 x 0x800 | 0x200          |
 //! | LPQ   | 1       | head 0x10a804          | 16 x 0x800 | 0x8200         |
 //! | MSGQ  | 2       | head 0x10a4c8, tail 0x10a4cc | 16 x 0x40 | 0x10200  |
+//!
+//! The table gives the GV100 register offsets. NVIDIA's GP107 driver selects command
+//! heads 0x10a4a0 and 0x10a4a4 from Falcon queue information populated by
+//! _nv052061rm. Both chips use the same surface layout and message registers.
 //!
 //! Original functions reproduced: the transport's message function
 //! _nv052433rm (INIT branch with _nv051847rm and _nv052416rm; reply branch
@@ -94,6 +98,8 @@ pub const BUILD_FIELDS: [u32; 2] = [0x1_0624, 0x1_0634];
 pub const BUILD_FIELD_BYTES: usize = 0x10;
 pub const HPQ_HEAD: u32 = 0x10_a800;
 pub const LPQ_HEAD: u32 = 0x10_a804;
+pub const GP10X_HPQ_HEAD: u32 = 0x10_a4a0;
+pub const GP10X_LPQ_HEAD: u32 = 0x10_a4a4;
 pub const MSGQ_HEAD: u32 = 0x10_a4c8;
 pub const MSGQ_TAIL: u32 = 0x10_a4cc;
 pub const INIT_MESSAGE_BYTES: usize = 0x3c;
@@ -141,6 +147,7 @@ pub enum Queue {
 }
 
 impl Queue {
+    /// The default GV100 register. A live transport uses its selected layout.
     pub const fn head(self) -> u32 {
         match self {
             Self::High => HPQ_HEAD,
@@ -543,6 +550,69 @@ impl Pending {
     }
 }
 
+/// The 64 command-heap offsets of cancelled sequences, split into eight
+/// 16-byte parts so moving the transport never becomes a compiler-generated
+/// `memcpy` call (check_kernel_module.py refuses those).
+struct CancelledOffsets {
+    part0: [u16; 8],
+    part1: [u16; 8],
+    part2: [u16; 8],
+    part3: [u16; 8],
+    part4: [u16; 8],
+    part5: [u16; 8],
+    part6: [u16; 8],
+    part7: [u16; 8],
+}
+
+impl CancelledOffsets {
+    fn new() -> Self {
+        Self {
+            part0: [core::hint::black_box(0); 8],
+            part1: [core::hint::black_box(0); 8],
+            part2: [core::hint::black_box(0); 8],
+            part3: [core::hint::black_box(0); 8],
+            part4: [core::hint::black_box(0); 8],
+            part5: [core::hint::black_box(0); 8],
+            part6: [core::hint::black_box(0); 8],
+            part7: [core::hint::black_box(0); 8],
+        }
+    }
+
+    fn get(&self, index: usize) -> Option<&u16> {
+        if index >= SEQUENCES as usize {
+            return None;
+        }
+        let part = match index / 8 {
+            0 => &self.part0,
+            1 => &self.part1,
+            2 => &self.part2,
+            3 => &self.part3,
+            4 => &self.part4,
+            5 => &self.part5,
+            6 => &self.part6,
+            _ => &self.part7,
+        };
+        part.get(index % 8)
+    }
+
+    fn get_mut(&mut self, index: usize) -> Option<&mut u16> {
+        if index >= SEQUENCES as usize {
+            return None;
+        }
+        let part = match index / 8 {
+            0 => &mut self.part0,
+            1 => &mut self.part1,
+            2 => &mut self.part2,
+            3 => &mut self.part3,
+            4 => &mut self.part4,
+            5 => &mut self.part5,
+            6 => &mut self.part6,
+            _ => &mut self.part7,
+        };
+        part.get_mut(index % 8)
+    }
+}
+
 /// The driver's side of one command queue: which elements hold a command
 /// whose reply has not arrived, and the oldest element not yet given back.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -615,6 +685,7 @@ impl TransportFanCooling {
 }
 
 pub struct Transport {
+    command_heads: [u32; 2],
     /// Per-instance transport ID distinguishing distinct allocations and
     /// same-storage `Transport::default()` replacements.
     transport_id: u64,
@@ -644,7 +715,7 @@ pub struct Transport {
     /// id like stock's 64 slots: every id that can be cancelled has a place
     /// for its offset, so a late reply always returns the memory. An entry
     /// means something only while its bit in `cancelled_mask` is set.
-    cancelled_off: [u16; SEQUENCES as usize],
+    cancelled_off: CancelledOffsets,
     /// The queue element of the same sequence (`Slot::element_byte`). Not a
     /// `[Slot; 64]`: initialising that in place becomes a memcpy call.
     cancelled_element: [u8; SEQUENCES as usize],
@@ -676,6 +747,13 @@ pub struct Transport {
     /// When set, a wait pass that sees the PMU interrupt runs the class's
     /// interrupt service with this gate.
     pub interrupt_entry: Option<pmu_irq_service::Gate>,
+    /// Set only by `execute_short_reply` for its request: control flag 2
+    /// is accepted.
+    short_allowed: bool,
+    /// The 16-byte reply header of the last reply that carried flag 2
+    /// (`short_received` set by `receive`; cleared at each request).
+    pub short_reply: [u8; 0x10],
+    short_received: bool,
     /// True when the most recent `execute*` call completed the queue-head
     /// doorbell store (`queue.head()`), false when it returned before the store.
     last_execute_published: bool,
@@ -686,6 +764,9 @@ pub struct Transport {
     execute_irregular: bool,
     /// Private authoritative GV100 fan cooling record bound to this transport.
     fan_cooling: TransportFanCooling,
+    /// Set by `stop_after_lost_reply`: a published command whose reply did
+    /// not arrive also fails the transport.
+    lost_reply_fails: bool,
     /// True while inside `Transport::poll` (memory, queue, reply, and public
     /// `wait` passes, including the post-expiry pass), restored on every exit
     /// so `receive` retains a corrupt late frame for a cancelled mutating
@@ -697,7 +778,26 @@ pub struct Transport {
 
 impl Default for Transport {
     fn default() -> Self {
+        Self::with_command_heads([HPQ_HEAD, LPQ_HEAD])
+    }
+}
+
+impl Transport {
+    /// NVIDIA's GP107 framebuffer queues use the Pascal command doorbells.
+    pub fn for_gp107() -> Self {
+        Self::with_command_heads([GP10X_HPQ_HEAD, GP10X_LPQ_HEAD])
+    }
+
+    /// Pascal (GP10x) framebuffer queues use `0x10_a4a0` / `0x10_a4a4` command heads.
+    #[inline(always)]
+    pub fn for_pascal() -> Self {
+        Self::with_command_heads([GP10X_HPQ_HEAD, GP10X_LPQ_HEAD])
+    }
+
+    #[inline(always)]
+    fn with_command_heads(command_heads: [u32; 2]) -> Self {
         Self {
+            command_heads,
             transport_id: NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed),
             memory: None,
             ready: false,
@@ -713,7 +813,7 @@ impl Default for Transport {
             // An opaque zero: a constant fill this long sits next to the
             // other zeroed fields and the in-place initialiser would become
             // a memset call, which check_kernel_module.py refuses.
-            cancelled_off: [core::hint::black_box(0); SEQUENCES as usize],
+            cancelled_off: CancelledOffsets::new(),
             cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
             fixed_surface_owners: u64::MAX,
             voltage_authority_lost: false,
@@ -725,15 +825,26 @@ impl Default for Transport {
             rejected_messages: 0,
             detach_pending: false,
             interrupt_entry: None,
+            short_allowed: false,
+            short_reply: [0; 0x10],
+            short_received: false,
             last_execute_published: false,
             execute_irregular: false,
             fan_cooling: TransportFanCooling::default(),
+            // Opaque like the zeros above, so the constant fill next to it
+            // stays as long as it was.
+            lost_reply_fails: core::hint::black_box(false),
             in_poll: false,
         }
     }
-}
 
-impl Transport {
+    pub fn command_head(&self, queue: Queue) -> u32 {
+        match queue {
+            Queue::High => self.command_heads[0],
+            Queue::Low => self.command_heads[1],
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ready
     }
@@ -764,6 +875,18 @@ impl Transport {
     /// [`Self::mark_falcon_halted`] when hardware confirms a halt.
     pub fn mark_failed(&mut self) {
         self.failed = true;
+    }
+
+    /// From here on a published command whose reply does not arrive (a 0x65
+    /// reply wait, or an `Err` from the wait with the reply outstanding) also
+    /// fails the transport: the next `execute*` returns `Err(INVALID_STATE)`
+    /// before it allocates or publishes. The sequence is cancelled first, as
+    /// on every transport. For a session that must not go on sending to a PMU
+    /// that lost a reply: GP100's RTOS requests set the core voltage and the
+    /// clocks, and its hold and teardown paths stop on `has_failed`. No other
+    /// transport sets it.
+    pub fn stop_after_lost_reply(&mut self) {
+        self.lost_reply_fails = true;
     }
 
     /// Records a validated PMU Falcon halt and marks the transport failed
@@ -956,6 +1079,7 @@ impl Transport {
         self.cancelled_volt_set_mask = 0;
         self.fixed_surface_owners = u64::MAX;
         self.memory = None;
+        self.region_sent = false;
         self.elements = [Elements::default(); 2];
         self.execute_irregular = false;
         self.fan_cooling.rollover_allowed = true;
@@ -1162,7 +1286,7 @@ impl Transport {
                 reply_copy: ReplyCopy::None,
                 ..pending
             });
-            let copied = Self::copy_reply(io, &pending, flags, reply);
+            let copied = self.copy_reply(io, &pending, flags, reply);
             if let (Ok(reply_copy), Some(active)) = (copied, self.pending.as_mut()) {
                 active.reply_copy = reply_copy;
             }
@@ -1175,6 +1299,7 @@ impl Transport {
     /// The reply of `pending`, which the PMU wrote over the request in the
     /// command element.
     fn copy_reply<S: Io>(
+        &mut self,
         io: &mut S,
         pending: &Pending,
         flags: u8,
@@ -1183,10 +1308,12 @@ impl Transport {
         let Slot { queue, index, .. } = pending.slot;
         let source = queue.offset() + index * COMMAND_ELEMENT + REQUEST_OFFSET;
         // With flags bit 1 the original copies 0x10 bytes into a buffer
-        // of its own: the caller's request keeps what was posted.
+        // of its own: the caller's request keeps what was posted. The 16 bytes
+        // are kept (`short_reply`) for `execute_short_reply`.
         if flags & 2 != 0 {
-            let mut short = [0u8; 0x10];
-            io.surface_read(source, &mut short)?;
+            let short = &mut self.short_reply;
+            io.surface_read(source, short)?;
+            self.short_received = true;
             Ok(ReplyCopy::PrivateShort)
         } else {
             // A caller's buffer shorter than the pending request is a
@@ -1207,7 +1334,7 @@ impl Transport {
             None => Ok(()),
         };
         self.elements[slot.queue as usize].in_use &= !Elements::bit(slot.index);
-        let head = io.read32(slot.queue.head())?;
+        let head = io.read32(self.command_head(slot.queue))?;
         self.elements[slot.queue as usize].advance(head);
         released
     }
@@ -1440,9 +1567,11 @@ impl Transport {
         request[4] = STATUS_PRESET;
         match request[0] & 3 {
             0 => {}
+            2 if self.short_allowed => {}
             1 => return Ok(NO_CALLBACK),
             _ => return Err(NOT_SUPPORTED),
         }
+        self.short_received = false;
         let Some(sequence) = self.next_sequence() else {
             return Ok(NO_MEMORY);
         };
@@ -1519,18 +1648,30 @@ impl Transport {
         // (0xa07258) returns 0x65 without a transport-wide failed flag.
         // An `Err` exit with the reply still outstanding is cancelled the
         // same way: the PMU may still own the command, so its sequence and
-        // memory stay reserved until the late reply retires them.
+        // memory stay reserved until the late reply retires them. A failed wait
+        // is a transient bus fault, not a dead transport, so it cancels the
+        // published sequence without latching the failed flag.
         if let Some(pending) = self.pending.take() {
             *reply_copy = pending.reply_copy;
             if !pending.done {
                 self.cancel_published(pending);
+                // `stop_after_lost_reply`: the reply is outstanding, so
+                // nothing more is sent on this transport.
+                self.failed |= self.lost_reply_fails;
             }
         }
         let status = waited?;
         if status != NvStatus::OK {
             return Ok(status);
         }
-        Ok(match firmware_status(request[5]) {
+        // A flag-2 request keeps what was posted; its status is in the
+        // short reply.
+        let byte = if request[0] & 3 == 2 && self.short_received {
+            self.short_reply[5]
+        } else {
+            request[5]
+        };
+        Ok(match firmware_status(byte) {
             NvStatus(0x2a) => NOT_SUPPORTED,
             status => status,
         })
@@ -1550,10 +1691,11 @@ impl Transport {
         scratch_bytes: usize,
         timeout: &mut S::Timeout,
     ) -> Result<Option<Slot>, NvStatus> {
+        let head_reg = self.command_head(queue);
         let heap_offset = u16::try_from(reserved).map_err(|_| INVALID_STATE)?;
-        let index = io.read32(queue.head())?;
-        io.read32(queue.head())?;
-        io.read32(queue.head())?;
+        let index = io.read32(head_reg)?;
+        io.read32(head_reg)?;
+        io.read32(head_reg)?;
         if index >= ELEMENTS {
             return Err(INVALID_STATE);
         }
@@ -1575,7 +1717,7 @@ impl Transport {
                 .ok_or(INVALID_STATE)?;
         io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
         io.bus_flush()?;
-        io.write32(queue.head(), (index + 1) % ELEMENTS)?;
+        io.write32(head_reg, (index + 1) % ELEMENTS)?;
         Ok(Some(Slot {
             queue,
             index,
@@ -1667,6 +1809,31 @@ impl Transport {
             self.set_fixed_surface_owner(surface, pending.sequence);
         }
     }
+    /// A request with control flag 2 (`request[0] & 3 == 2`), which
+    /// `execute_with_scratch` refuses: the same posting and wait, but the
+    /// firmware answers with its 16-byte reply header only (the reply
+    /// message carries flag 2, `receive` reads 0x10 bytes). The request
+    /// keeps what was posted; the header is in `short_reply` and its status
+    /// byte is the returned status. Seen in NVIDIA's GP100 recording for
+    /// unit 0x06 function 1 and unit 0x11 function 0 (report 18d). No
+    /// public source names the flag.
+    pub fn execute_short_reply<S: Io>(
+        &mut self,
+        io: &mut S,
+        queue: Queue,
+        request: &mut [u8],
+        scratch_bytes: usize,
+    ) -> Result<NvStatus, NvStatus> {
+        // A refused request publishes nothing: do not leave an earlier request's flag set.
+        self.last_execute_published = false;
+        if request.len() < 0x10 || request[0] & 3 != 2 {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        self.short_allowed = true;
+        let result = self.execute_with_scratch(io, queue, request, scratch_bytes);
+        self.short_allowed = false;
+        result
+    }
 
     /// _nv043191rm -> _nv016743rm for a GPU without SEC2-managed bootstrap:
     /// ask the PMU to start a light-secure Falcon from its authenticated image.
@@ -1681,6 +1848,24 @@ impl Transport {
         let status = self.falcon_request_body(io, falcon, flags, region);
         io.gpu_section(false)?;
         status
+    }
+
+    /// Record WPR ownership only after the PMU acknowledges the region command.
+    pub fn register_region<S: Io>(
+        &mut self,
+        io: &mut S,
+        region: (u32, u32),
+    ) -> Result<NvStatus, NvStatus> {
+        if self.region_sent {
+            return Ok(NvStatus::OK);
+        }
+        if !self.ready {
+            return Err(NOT_READY);
+        }
+        let mut request = region_request(region.0, region.1);
+        let status = self.execute(io, &mut request)?;
+        self.region_sent = status == NvStatus::OK;
+        Ok(status)
     }
 
     fn falcon_request_body<S: Io>(
@@ -1702,15 +1887,8 @@ impl Transport {
         } else if falcon == FALCON_PMU {
             return Ok(NOT_SUPPORTED);
         }
-        if !self.region_sent {
-            if !self.ready {
-                return Err(NOT_READY);
-            }
-            let mut request = region_request(region.0, region.1);
-            if self.execute(io, &mut request)? != NvStatus::OK {
-                return Ok(GENERIC);
-            }
-            self.region_sent = true;
+        if self.register_region(io, region)? != NvStatus::OK {
+            return Ok(GENERIC);
         }
         let Some(skip_reset) = io.falcon_lookup(falcon)? else {
             return Ok(GENERIC);

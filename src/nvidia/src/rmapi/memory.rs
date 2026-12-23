@@ -1006,6 +1006,21 @@ fn aligned_free_span(low: u64, high: u64, frame_page: u64) -> Option<(u64, u64)>
     Some((start, avail))
 }
 
+/// Dynamic VA allocation window within an inclusive VA-space limit (`vaSize - 1`).
+/// A space smaller than the 4.5 GiB architecture base (for example a 4 GiB
+/// `VASPACE_SIZE` device) starts at `VA_START_MIN` instead of the base.
+pub(crate) fn dynamic_va_window(limit: u64) -> (u64, u64) {
+    const DYN_VA_BASE: u64 = 0x1_2000_0000;
+    const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
+    let last = limit.min(DYN_VA_LIMIT);
+    let first = if last >= DYN_VA_BASE {
+        DYN_VA_BASE
+    } else {
+        crate::rmapi::vaspace::VA_START_MIN
+    };
+    (first, last)
+}
+
 /// O(N) free-block walk over a pre-sorted (by `base`, non-overlapping) slice of `Extent`s.
 fn free_blocks_sorted<R>(
     first: u64,
@@ -2273,7 +2288,21 @@ pub trait OsMemory {
     fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus;
     /// Hardware: the three cache operations the original issues when GPU-cacheable system
     /// memory is released (BAR0 0x70000, 0x70010 and 0x70004 each written 1 and polled).
-    fn flush_gpu_cache(&mut self, gpu: u32);
+    /// Returns [`status::OK`] only when eviction completed.
+    fn flush_gpu_cache(&mut self, gpu: u32) -> NvStatus;
+    /// Retains (leaks) backing pages when GPU L2 eviction fails during teardown so pages
+    /// that may still have dirty GPU cache lines are never pooled or returned to the allocator.
+    fn retain_unevicted_pages(&mut self, _gpu: u32, _pages: OsToken, _count: u64) {}
+    /// Hardware: explicit GPU L2 cache flush/invalidate (`NV2080_CTRL_CMD_FB_FLUSH_GPU_CACHE`,
+    /// `op_mask` from [`crate::mmu::l2_flush`]). Propagates timeout or lost-GPU errors.
+    /// Providers without an op-aware hardware flush cannot perform nonzero masks.
+    fn flush_gpu_cache_op(&mut self, _gpu: u32, op_mask: u32) -> NvStatus {
+        if op_mask == 0 {
+            status::OK
+        } else {
+            status::NOT_SUPPORTED
+        }
+    }
     /// Resolves a POSIX file descriptor in the calling process to the `owner` token of the
     /// `/dev/nvidiactl` file it refers to, or `None` if invalid or not a control node file.
     fn ctl_fd_owner(&self, _fd: i32) -> Option<u64> {
@@ -2651,7 +2680,9 @@ impl OsMemory for NoOs {
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
         status::NOT_SUPPORTED
     }
-    fn flush_gpu_cache(&mut self, _: u32) {}
+    fn flush_gpu_cache(&mut self, _: u32) -> NvStatus {
+        status::OK
+    }
     fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
@@ -6018,6 +6049,7 @@ impl<A: RmAlloc> Table<A> {
     /// (`0x57`) on an un-ranged virtual memory handle (e.g. `0x70` `NV01_MEMORY_VIRTUAL`),
     /// above GSP-RM's `[0x1_0000_0000, 0x1_2000_0000)` reserved range, checking reservations
     /// across all handles sharing the same `space_id` via `same_space`.
+    ///
     /// Returns `(base, slot)` on success.
     #[allow(clippy::too_many_arguments)]
     pub fn alloc_dma_va_in_space(
@@ -6029,6 +6061,7 @@ impl<A: RmAlloc> Table<A> {
         size: u64,
         mapped_size: u64,
         shared_gpu: Option<(u32, u64)>,
+        limit: u64,
         mut same_space: impl FnMut(u32, u32) -> bool,
     ) -> Option<(u64, usize)> {
         self.alloc_dma_va_in_space_with_extra(
@@ -6039,6 +6072,7 @@ impl<A: RmAlloc> Table<A> {
             size,
             mapped_size,
             shared_gpu,
+            limit,
             None,
             |c, _h, _g, s| same_space(c, s),
             |_| true,
@@ -6060,12 +6094,15 @@ impl<A: RmAlloc> Table<A> {
         size: u64,
         mapped_size: u64,
         shared_gpu: Option<(u32, u64)>,
+        limit: u64,
         hw_space: Option<(u32, u64, u64)>,
         mut same_space: impl FnMut(u32, u32, u32, u32) -> bool,
         mut push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Option<(u64, usize)> {
-        const DYN_VA_BASE: u64 = 0x1_2000_0000;
-        const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
+        let (dyn_base, dyn_limit) = dynamic_va_window(limit);
+        if dyn_limit < dyn_base {
+            return None;
+        }
         let align: u64 = if size >= 0x20_0000 {
             0x20_0000
         } else {
@@ -6129,8 +6166,8 @@ impl<A: RmAlloc> Table<A> {
         sort_extents_by_base(self.scratch.as_mut_slice());
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let base = free_blocks_sorted(
-            DYN_VA_BASE,
-            DYN_VA_LIMIT,
+            dyn_base,
+            dyn_limit,
             &self.scratch.as_slice()[..merged_len],
             false,
             |gap_lo, gap_hi| {
@@ -6177,14 +6214,17 @@ impl<A: RmAlloc> Table<A> {
         memory: u32,
         size: u64,
         mapped_size: u64,
+        limit: u64,
         gpu: u32,
         explicit_new: bool,
         space_pdb: u64,
         space_id: u64,
         mut push_extra: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Option<(u64, usize)> {
-        const DYN_VA_BASE: u64 = 0x1_2000_0000;
-        const DYN_VA_LIMIT: u64 = 0x0000_7fff_ffff_ffff;
+        let (dyn_base, dyn_limit) = dynamic_va_window(limit);
+        if dyn_limit < dyn_base {
+            return None;
+        }
         let align: u64 = if size >= 0x20_0000 {
             0x20_0000
         } else {
@@ -6211,8 +6251,8 @@ impl<A: RmAlloc> Table<A> {
         sort_extents_by_base(self.scratch.as_mut_slice());
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let base = free_blocks_sorted(
-            DYN_VA_BASE,
-            DYN_VA_LIMIT,
+            dyn_base,
+            dyn_limit,
             &self.scratch.as_slice()[..merged_len],
             false,
             |gap_lo, gap_hi| {
@@ -6253,6 +6293,7 @@ impl<A: RmAlloc> Table<A> {
         dma: u32,
         memory: u32,
         size: u64,
+        limit: u64,
     ) -> Option<u64> {
         self.alloc_dma_va_in_space(
             client,
@@ -6262,6 +6303,7 @@ impl<A: RmAlloc> Table<A> {
             size,
             size.max(0x1000),
             None,
+            limit,
             |c, s| c == client && s == space,
         )
         .map(|(base, _)| base)
@@ -7319,8 +7361,11 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             if kernel_mapped {
                 os.kernel_unmap(object.gpu, pages);
             }
-            if gpu_cacheable {
-                os.flush_gpu_cache(object.gpu);
+            if gpu_cacheable && os.flush_gpu_cache(object.gpu) != status::OK {
+                // GPU L2 may still hold dirty lines for these pages: retain (leak) the backing
+                // pages rather than returning them to the allocator.
+                os.retain_unevicted_pages(object.gpu, pages, object.size / PAGE_4K);
+                return;
             }
             if shared {
                 os.release_shared_pages(pages);
@@ -7678,6 +7723,29 @@ pub fn mem_mapper_owner_may_take(
 mod tests {
     use super::*;
     extern crate std;
+
+    #[test]
+    fn dynamic_va_allocation_stays_within_small_space_geometry() {
+        let limit = 0xffff_ffffu64;
+        assert_eq!(
+            dynamic_va_window(limit),
+            (crate::rmapi::vaspace::VA_START_MIN, limit)
+        );
+        let too_small = dynamic_va_window(crate::rmapi::vaspace::VA_START_MIN - 1);
+        assert!(too_small.1 < too_small.0);
+        let mut table = Table::<DefaultAlloc>::new();
+        let first = table
+            .alloc_dma_va(1, 0x10, 0x70, 0x99, 0x1_0000, limit)
+            .expect("4 GiB space dynamic VA");
+        assert_eq!(first, crate::rmapi::vaspace::VA_START_MIN);
+        let second = table
+            .alloc_dma_va(1, 0x10, 0x71, 0x9a, 0x1_0000, limit)
+            .expect("next dynamic VA");
+        assert_eq!(second, first + 0x1_0000);
+        assert!(table
+            .alloc_dma_va(1, 0x11, 0x72, 0x9b, 0x1_0000, 0x10_0000)
+            .is_none());
+    }
 
     #[test]
     fn sysmem_mapping_takes_the_kind_a_depth_or_stencil_surface_resolves_to() {
@@ -9386,7 +9454,9 @@ mod tests {
         assert!(!table.virt_caches[ci].aliased);
         check(&mut table, 1, 0x10);
 
-        let va = table.alloc_dma_va(1, 0x10, 0x70, 0x99, 0x1_0000).unwrap();
+        let va = table
+            .alloc_dma_va(1, 0x10, 0x70, 0x99, 0x1_0000, crate::mmu::v2_map::VA_LIMIT)
+            .unwrap();
         assert_eq!(va, 0x1_2002_0000);
         assert_eq!(table.virt_caches[ci].len, 1);
         check(&mut table, 1, 0x10);
@@ -9863,7 +9933,9 @@ mod tests {
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
             status::NOT_SUPPORTED
         }
-        fn flush_gpu_cache(&mut self, _: u32) {}
+        fn flush_gpu_cache(&mut self, _: u32) -> NvStatus {
+            status::OK
+        }
         fn map_video(&mut self, _: u32, _: u64, _: u64, _: i32) -> Result<u64, NvStatus> {
             Err(status::NOT_SUPPORTED)
         }
@@ -10558,6 +10630,7 @@ mod tests {
                 0x80,
                 0x20_0000,
                 0x20_0000,
+                crate::mmu::v2_map::VA_LIMIT,
                 1,
                 false,
                 0x1_0000_0000,
@@ -10579,6 +10652,7 @@ mod tests {
                 0x81,
                 0x20_0000,
                 0x20_0000,
+                crate::mmu::v2_map::VA_LIMIT,
                 1,
                 false,
                 0x1_0000_0000,
@@ -10596,6 +10670,7 @@ mod tests {
                 0x82,
                 0x20_0000,
                 0x20_0000,
+                crate::mmu::v2_map::VA_LIMIT,
                 1,
                 false,
                 0x2_0000_0000,

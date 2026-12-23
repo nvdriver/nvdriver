@@ -765,6 +765,8 @@ fn reclaim_page_directory_backings(iface: &mut UvmInterfaceRegistry, worker: boo
         let needs_retry = crate::rmapi_node::with_uvm_backing(|engines, _| {
             engines.retry_abandoned_uvm_page_directories()
         });
+        reclaim_engine_backings(iface, false);
+        finish_retiring_tsgs_and_address_spaces(iface);
         schedule_retirement_retry(needs_retry);
     }
     if HAS_PENDING_BACKINGS.load(Ordering::Relaxed) {
@@ -871,6 +873,26 @@ mod test_locks {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rm_api_unlock() {}
+
+    #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_gpu_dma_bits(_gpu_id: u32) -> u32 {
+        47
+    }
+}
+
+/// Evicts GPU-cacheable system memory lines from `gpu_id`'s L2 cache under
+/// `nv_rs_rmapi_node_lock`. Caller must NOT hold `nv_rs_rm_api_lock`.
+unsafe fn flush_gpu_l2_sysmem_unlocked(gpu_id: u32) -> NvStatus {
+    unsafe extern "C" {
+        fn nv_rs_rmapi_node_lock();
+        fn nv_rs_rmapi_node_unlock();
+    }
+    unsafe {
+        nv_rs_rmapi_node_lock();
+        let st = crate::rmapi_node::flush_gpu_l2_sysmem(gpu_id);
+        nv_rs_rmapi_node_unlock();
+        st
+    }
 }
 
 /// Registers a live GPU in the RM↔UVM interface table with its live PCI/BAR0/DMA/PMA metadata.
@@ -882,6 +904,7 @@ mod test_locks {
 /// Must be called while `nv_rs_rm_api_lock` is already held.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[must_use]
 unsafe fn register_live_gpu_inner(
     gpu_id: u32,
     uuid: [u8; 16],
@@ -893,8 +916,13 @@ unsafe fn register_live_gpu_inner(
     fault_ring_cpu: usize,
     fault_ring_size: u32,
     pma_window: (u64, u64),
-) {
+) -> bool {
     unsafe {
+        if bar0_vaddr != 0
+            && !crate::rmapi_engine::register_live_gpu_bar0(gpu_id, bar0_vaddr as u64)
+        {
+            return false;
+        }
         let mut desc = UvmGpuDescriptor::tesla_v100(uuid, pci_device_id, fb_size_bytes);
         if let Some((family, gpu_arch, gpu_implementation, ecc_enabled)) = legacy_arch {
             desc.family = family;
@@ -911,10 +939,20 @@ unsafe fn register_live_gpu_inner(
             desc.dma_addressable_limit = limit;
         }
         let iface = iface_mut();
-        let _ = iface.add_probed_gpu(desc);
+        // The UVM registry has 16 slots, freed when a released GPU has no UVM references
+        // (`release_live_gpu`); a rejected new UUID must fail registration so the caller
+        // takes its rollback path instead of leaving UVM unable to find the GPU. An update
+        // to an existing UUID still succeeds here.
+        if iface.add_probed_gpu(desc).is_err() {
+            if bar0_vaddr != 0 {
+                let _ = crate::rmapi_engine::register_live_gpu_bar0(gpu_id, 0);
+            }
+            return false;
+        }
         // `pma_window` comes from `mmu::vram::uvm_pma_split`: disjoint from the RM user heap
         // and below the internal VRAM pool.
         iface.set_gpu_pma_window(&uuid, pma_window.0, pma_window.1);
+        true
     }
 }
 
@@ -929,6 +967,7 @@ unsafe fn register_live_gpu_inner(
 /// lock here would self-deadlock.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[must_use]
 pub(crate) unsafe fn register_live_gv100(
     gpu_id: u32,
     uuid: [u8; 16],
@@ -939,7 +978,7 @@ pub(crate) unsafe fn register_live_gv100(
     fault_ring_cpu: usize,
     fault_ring_size: u32,
     pma_window: (u64, u64),
-) {
+) -> bool {
     unsafe {
         register_live_gpu_inner(
             gpu_id,
@@ -952,7 +991,7 @@ pub(crate) unsafe fn register_live_gv100(
             fault_ring_cpu,
             fault_ring_size,
             pma_window,
-        );
+        )
     }
 }
 
@@ -965,6 +1004,7 @@ pub(crate) unsafe fn register_live_gv100(
 /// Must be called while `nv_rs_rm_api_lock` is already held.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[must_use]
 pub(crate) unsafe fn register_live_legacy_gpu(
     gpu_id: u32,
     uuid: [u8; 16],
@@ -977,7 +1017,7 @@ pub(crate) unsafe fn register_live_legacy_gpu(
     pci_dev_cookie: usize,
     bar0_vaddr: usize,
     pma_window: (u64, u64),
-) {
+) -> bool {
     unsafe {
         register_live_gpu_inner(
             gpu_id,
@@ -990,7 +1030,7 @@ pub(crate) unsafe fn register_live_legacy_gpu(
             0,
             0,
             pma_window,
-        );
+        )
     }
 }
 
@@ -1054,6 +1094,39 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unregister_gpu(uuid: *const [u8; 16]) {
         }
         let _guard = LockGuard::acquire();
         iface_mut().unregister_gpu(&*uuid);
+    }
+}
+
+/// Releases a deactivated/removed GPU's probed entry so its slot can be reused. With live
+/// UVM references the slot stays until the last `unregister_gpu`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rm_api_lock` (the UVM bridge lock, e.g. runtime teardown).
+pub(crate) unsafe fn release_live_gpu_locked(uuid: &[u8; 16]) {
+    unsafe {
+        iface_mut().release_probed_gpu(uuid);
+    }
+}
+
+/// [`release_live_gpu_locked`] for callers that do not already hold `nv_rs_rm_api_lock`.
+///
+/// # Safety
+/// Caller holds no UVM interface lock.
+pub(crate) unsafe fn release_live_gpu(uuid: &[u8; 16]) {
+    unsafe {
+        let _guard = LockGuard::acquire();
+        release_live_gpu_locked(uuid);
+    }
+}
+
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_uvm_iface_release_gpu(uuid: *const [u8; 16]) {
+    unsafe {
+        if uuid.is_null() {
+            return;
+        }
+        release_live_gpu(&*uuid);
     }
 }
 
@@ -1671,7 +1744,23 @@ fn reclaim_finished_address_spaces(iface: &mut UvmInterfaceRegistry) {
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_destroy(va_space: u64) -> u32 {
-    unsafe { destroy_channel_scope(UvmChannelScope::AddressSpace(va_space)).0 }
+    unsafe {
+        #[cfg(not(nv_rs_edu_guest))]
+        let evict_gpu = {
+            let _guard = LockGuard::acquire();
+            iface_mut().vas_cached_sysmem_gpu(va_space)
+        };
+        let st = destroy_channel_scope(UvmChannelScope::AddressSpace(va_space));
+        // Cached system memory this VA space mapped leaves the GPU's L2 with it.
+        #[cfg(not(nv_rs_edu_guest))]
+        if st == NvStatus::OK && let Some(gpu_id) = evict_gpu {
+            let flush_st = flush_gpu_l2_sysmem_unlocked(gpu_id);
+            if flush_st != NvStatus::OK {
+                return flush_st.0;
+            }
+        }
+        st.0
+    }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -1891,10 +1980,14 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_set_page_directory(
 pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> u32 {
     unsafe {
         let rm_err = core::cell::Cell::new(None);
-        run_teardown(
+        #[cfg(not(nv_rs_edu_guest))]
+        let evict_gpu = core::cell::Cell::new(None);
+        let st = NvStatus(run_teardown(
             &mut TeardownLockSet,
             || {
                 let iface = iface_mut();
+                #[cfg(not(nv_rs_edu_guest))]
+                evict_gpu.set(iface.vas_cached_sysmem_gpu(va_space));
                 let gpu = iface.vas_hw_roots(va_space).map_or(0, |(id, ..)| id);
                 let mut handles = None;
                 let _ = iface.vas_user_handles_checked(va_space, |owner, client, handle| {
@@ -1965,7 +2058,18 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_unset_page_directory(va_space: u64) -> 
                 reclaim_backings(iface, false);
                 st
             },
-        )
+        ));
+        // Cached system memory this VA space mapped leaves the GPU's L2 with its page
+        // directory. The mark stays (a teardown entry takes no API guard of its own), so
+        // `address_space_destroy` evicts once more.
+        #[cfg(not(nv_rs_edu_guest))]
+        if st == NvStatus::OK && let Some(gpu_id) = evict_gpu.get() {
+            let flush_st = flush_gpu_l2_sysmem_unlocked(gpu_id);
+            if flush_st != NvStatus::OK {
+                return flush_st.0;
+            }
+        }
+        st.0
     }
 }
 
@@ -2575,10 +2679,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
 pub unsafe extern "C" fn nv_rs_uvm_iface_free_duped_handle(device: u64, duped_handle: u32) -> u32 {
     unsafe {
         let _guard = LockGuard::acquire();
-        let (status, _pin) = iface_mut().free_duped_handle(device, duped_handle);
+        let iface = iface_mut();
+        #[cfg(not(nv_rs_edu_guest))]
+        let evict_gpu = iface.duped_handle_cached_sysmem_gpu(device, duped_handle);
+        let (status, _pin) = iface.free_duped_handle(device, duped_handle);
         #[cfg(not(nv_rs_edu_guest))]
         if status == NvStatus::OK && _pin != 0 {
             unpin_or_defer(_pin);
+        }
+        drop(_guard);
+        #[cfg(not(nv_rs_edu_guest))]
+        if status == NvStatus::OK && let Some(gpu_id) = evict_gpu {
+            let flush_st = flush_gpu_l2_sysmem_unlocked(gpu_id);
+            if flush_st != NvStatus::OK {
+                return flush_st.0;
+            }
         }
         status.0
     }
@@ -2711,10 +2826,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     }
                 }
                 #[cfg(nv_rs_edu_guest)]
-                let ch_lookup: Option<(u32, u32, u32, u64, u64, u64)> = None;
-                let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
-                    ch_lookup.unwrap_or((0, 0, 0, 0, 0, 0));
-                let engine_type = if runlist_id == 0 { 1u32 } else { 2u32 };
+                let ch_lookup: Option<(u32, u32, u32, u64, bool, u64, u64)> = None;
+                let (runlist_id, group_id, chid, inst_addr, graphics, ctx_vram, ctx_size) =
+                    ch_lookup.unwrap_or((0, 0, 0, 0, true, 0, 0));
+                let engine_type = if graphics { 1u32 } else { 2u32 };
                 if !inst_base_out.is_null() {
                     *inst_base_out = inst_addr;
                 }
@@ -2731,10 +2846,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     *engine_type_out = engine_type;
                 }
                 if !ctx_vram_out.is_null() {
-                    *ctx_vram_out = if runlist_id == 0 { ctx_vram } else { 0 };
+                    *ctx_vram_out = ctx_vram;
                 }
                 if !ctx_size_out.is_null() {
-                    *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
+                    *ctx_size_out = ctx_size;
                 }
                 if !uuid_out.is_null() {
                     let uuid = iface
@@ -3182,6 +3297,8 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
         let (page_size, total_ptes, to_write) =
             page_counts(mapping_page_size, size, pte_buf.is_null(), pte_buf_bytes);
         #[cfg(not(nv_rs_edu_guest))]
+        let mut evict_gpu: Option<u32> = None;
+        #[cfg(not(nv_rs_edu_guest))]
         if to_write > 0 {
             use nv_rs_core::uvm::mmu_v2;
             let Some(_node) = NodeTryGuard::acquire() else {
@@ -3261,11 +3378,25 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     ) {
                         return st.0;
                     }
+                    if !is_video && cached {
+                        iface.mark_cached_sysmem_mapping(va_space, duped_handle, vas_gpu_id);
+                        evict_gpu = Some(vas_gpu_id);
+                    }
                 }
             }
         }
         *num_written_out = to_write;
         *num_remaining_out = total_ptes.saturating_sub(to_write);
+        drop(_guard);
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(gpu_id) = evict_gpu {
+            let st = flush_gpu_l2_sysmem_unlocked(gpu_id);
+            if st != NvStatus::OK {
+                *num_written_out = 0;
+                *num_remaining_out = total_ptes;
+                return st.0;
+            }
+        }
         NvStatus::OK.0
     }
 }
@@ -4850,6 +4981,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_deregister_uvm_events() {
     }
 }
 
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_uvm_iface_pbdma_poll_gate(bar0_vaddr: u64, enter: bool) -> bool {
+    crate::rmapi_engine::pbdma_poll_gate_for_bar0(bar0_vaddr, enter)
+}
+
 #[cfg(test)]
 #[test]
 fn pma_bulk_free_preserves_split_capacity_under_memory_pressure() {
@@ -5051,5 +5188,69 @@ mod gsp_root_recovery_tests {
             csl_derive_nonce(&iv, &mask),
             [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x1f, 0x1f, 0x1f, 0x1f]
         );
+    }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest)))]
+mod register_live_gpu_tests {
+    use super::*;
+    use nv_rs_core::uvm::interface_dispatch::UvmGpuDescriptor;
+
+    #[test]
+    fn register_live_gpu_fails_when_the_uvm_registry_is_full() {
+        let _qguard = crate::gsp_bringup::test_quarantine_lock();
+        unsafe {
+            *test_iface_registry() = new_iface_registry();
+            {
+                let reg = test_iface_registry();
+                for i in 0..16u8 {
+                    let mut desc = UvmGpuDescriptor::tesla_v100([i; 16], 0x1db5 << 16, 16 << 30);
+                    desc.gpu_id = 0x1000 + u32::from(i);
+                    reg.add_probed_gpu(desc).unwrap();
+                }
+            }
+            // A 17th distinct UUID is rejected by the fixed 16-slot registry, so the
+            // registration reports failure instead of silently returning true.
+            assert!(!register_live_gv100(
+                0x2000,
+                [0xaa; 16],
+                0x1db5 << 16,
+                16 << 30,
+                0,
+                0,
+                0,
+                0,
+                (0, 0)
+            ));
+            // Updating an existing UUID still succeeds.
+            assert!(register_live_gv100(
+                0x1000,
+                [0; 16],
+                0x1db5 << 16,
+                16 << 30,
+                0,
+                0,
+                0,
+                0,
+                (0, 0)
+            ));
+            let (session, _) = test_iface_registry().session_create().unwrap();
+            assert!(test_iface_registry().device_create(session, &[0; 16]).is_ok());
+            assert!(test_iface_registry().device_create(session, &[0xaa; 16]).is_err());
+            // Releasing one probed GPU frees its slot for the 17th UUID.
+            test_iface_registry().release_probed_gpu(&[0; 16]);
+            assert!(register_live_gv100(
+                0x2000,
+                [0xaa; 16],
+                0x1db5 << 16,
+                16 << 30,
+                0,
+                0,
+                0,
+                0,
+                (0, 0)
+            ));
+            *test_iface_registry() = new_iface_registry();
+        }
     }
 }

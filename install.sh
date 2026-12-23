@@ -380,7 +380,7 @@ echo "== install =="
 # 580.178.04 nv-kernel.o_binary when present, so first-open bring-up works out of the box.
 if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
   pre_gsp_dir=target/firmware/nvidia-rs/580.178.04
-  pre_gsp_families=(gv100 gm20x gp100 gp10x)
+  pre_gsp_families=(gv100 gm20x gp100 gp10x gp107-acr gp107-pmu gp104-runtime)
   missing_families=()
   for family in "${pre_gsp_families[@]}"; do
     if [ ! -f "$pre_gsp_dir/$family.fw" ]; then
@@ -397,8 +397,12 @@ if [ "$EXTRACT_FIRMWARE" = "1" ] && [ -f tools/extract_gv100_firmware.py ]; then
       /usr/src/nvidia*/nvidia/nv-kernel.o_binary; do
       if [ -r "$cand" ]; then
         for family in "${missing_families[@]}"; do
+          case "$family" in
+            gp107-*) family_args=("--$family") ;;
+            *) family_args=(--family "$family") ;;
+          esac
           echo "Extracting pre-GSP firmware ($family) from $cand ..."
-          python3 tools/extract_gv100_firmware.py --rm-object "$cand" --family "$family" || \
+          python3 tools/extract_gv100_firmware.py --rm-object "$cand" "${family_args[@]}" || \
             echo "WARN: pre-GSP firmware extraction ($family) from $cand failed; continuing." >&2
         done
         break

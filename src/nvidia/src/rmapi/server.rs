@@ -271,6 +271,92 @@ pub(crate) struct ValidatedDup {
     high_priority: bool,
 }
 
+/// Classes [`CloseSplit`] counts objects of; a client with more classes counts the rest in
+/// [`CloseSplit::other_classes`].
+pub const CLOSE_SPLIT_CLASSES: usize = 16;
+
+/// Where the time of a [`Server::close_owner_split`] went (report 89, diagnostic): the
+/// pending-free walk against the destructors, the slowest single destructor, and how many
+/// objects of which classes the closed clients still held. `now` is a monotonic clock in
+/// nanoseconds; the split costs two clock reads per destroyed object.
+pub struct CloseSplit<'c> {
+    now: &'c mut dyn FnMut() -> u64,
+    /// Clients freed.
+    pub freed: usize,
+    /// Time of the file's purges before the clients are freed (`Node::close_full_split`).
+    pub purge_ns: u64,
+    /// Objects destroyed, client roots not counted.
+    pub objects: usize,
+    /// Time in `build_free_order` (all clients).
+    pub walk_ns: u64,
+    /// Time in the destructors and their list handling (all clients).
+    pub destroy_ns: u64,
+    pub slowest_ns: u64,
+    pub slowest_class: u32,
+    /// `(class, objects)`, in first-seen order.
+    pub classes: [(u32, u32); CLOSE_SPLIT_CLASSES],
+    pub other_classes: u32,
+}
+
+impl<'c> CloseSplit<'c> {
+    pub fn new(now: &'c mut dyn FnMut() -> u64) -> Self {
+        Self {
+            now,
+            freed: 0,
+            purge_ns: 0,
+            objects: 0,
+            walk_ns: 0,
+            destroy_ns: 0,
+            slowest_ns: 0,
+            slowest_class: 0,
+            classes: [(0, 0); CLOSE_SPLIT_CLASSES],
+            other_classes: 0,
+        }
+    }
+
+    /// The clock, in nanoseconds.
+    pub fn stamp(&mut self) -> u64 {
+        (self.now)()
+    }
+
+    fn destructed(&mut self, start: u64, class: u32) {
+        let ns = self.stamp().saturating_sub(start);
+        if ns > self.slowest_ns {
+            self.slowest_ns = ns;
+            self.slowest_class = class;
+        }
+    }
+
+    fn count_class(&mut self, class: u32) {
+        self.objects += 1;
+        for entry in self.classes.iter_mut() {
+            if entry.1 != 0 && entry.0 == class {
+                entry.1 = entry.1.saturating_add(1);
+                return;
+            }
+            if entry.1 == 0 {
+                *entry = (class, 1);
+                return;
+            }
+        }
+        self.other_classes = self.other_classes.saturating_add(1);
+    }
+
+    /// The two classes with the most objects, `(class, objects)`; `(0, 0)` when absent.
+    pub fn top_classes(&self) -> [(u32, u32); 2] {
+        let mut top = [(0u32, 0u32); 2];
+        for entry in self.classes.iter().filter(|entry| entry.1 != 0) {
+            if entry.1 > top[0].1 {
+                top[1] = top[0];
+                top[0] = *entry;
+            } else if entry.1 > top[1].1 {
+                top[1] = *entry;
+            }
+        }
+        top
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Freed {
     pub status: NvStatus,
@@ -850,6 +936,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
     pub fn resource_count(&self) -> usize {
         self.resources.iter().flatten().count()
+    }
+    /// Slots of the resource table, free ones included: what every child and dependant
+    /// lookup of the pending-free walk scans.
+    pub fn resource_slots(&self) -> usize {
+        self.resources.len()
     }
     pub fn client_exists(&self, handle: u32) -> bool {
         self.client_slot(handle).is_some()
@@ -1827,7 +1918,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             let child = resources::lookup(*class).zip(self.resources.alloc_slot());
             let Some((descriptor, child_slot)) = child else {
                 self.build_free_order(request.root, Some(slot), objects);
-                self.destroy_listed(Some(slot), objects);
+                self.destroy_listed(Some(slot), objects, None);
                 return status::INSUFFICIENT_RESOURCES;
             };
             self.insert_resource_at(
@@ -2094,7 +2185,151 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     /// every resource of `client`: serverFreeResourceTree's clientUpdatePendingFreeList and
     /// the RmClient post-processing `rmclientPostProcessPendingFreeList`, which moves each
     /// high-priority resource (class record `freePriority` 1) and its subtree to the front.
+    ///
+    /// Walks an index of the client's resources ([`FreeWalk`]). When the index cannot be
+    /// allocated it falls back to [`Self::build_free_order_scan`], which builds the same list
+    /// without one.
+    ///
+    /// A target without children that cannot have dependants is the whole list: the scan
+    /// lists it without a pass over the slab, where the index would first copy and sort the
+    /// whole client, so such a target takes the scan.
     fn build_free_order<O: Objects>(&mut self, client: u32, target: Option<usize>, objects: &O) {
+        if self.is_lone_leaf(target, objects) {
+            self.build_free_order_scan(client, target, objects);
+            return;
+        }
+        // The index goes before the scan runs: the scan may need that memory for the list.
+        let indexed = {
+            let mut walk = FreeWalk::<A>::new();
+            self.build_free_order_indexed(&mut walk, client, target, objects)
+        };
+        if !indexed {
+            self.build_free_order_scan(client, target, objects);
+        }
+    }
+
+    /// Whether `target` is a resource without children that cannot have dependants.
+    fn is_lone_leaf<O: Objects>(&self, target: Option<usize>, objects: &O) -> bool {
+        let Some(resource) = target.and_then(|slot| self.resources[slot]) else {
+            return false;
+        };
+        resource.child_count == 0 && !objects.may_have_dependants(&resource.object())
+    }
+
+    /// [`Self::build_free_order`] over `walk`; `false` (with `self.order` unspecified) when
+    /// memory ran out.
+    fn build_free_order_indexed<O: Objects>(
+        &mut self,
+        walk: &mut FreeWalk<A>,
+        client: u32,
+        target: Option<usize>,
+        objects: &O,
+    ) -> bool {
+        let mut target_node = WALK_NONE;
+        for (slot, entry) in self.resources.iter().enumerate() {
+            let Some(resource) = entry else { continue };
+            if resource.client != client {
+                continue;
+            }
+            let index = walk.nodes.len() as u32;
+            if target == Some(slot) {
+                target_node = index;
+            }
+            if !walk.nodes.try_push(WalkNode::new(slot, resource)) {
+                return false;
+            }
+            if !walk.by_parent.try_push(index) {
+                return false;
+            }
+        }
+        if target.is_some() && target_node == WALK_NONE {
+            return false;
+        }
+        walk.sort_by_parent();
+        match target {
+            Some(_) => {
+                if !walk.update(target_node, false, objects, 0) {
+                    return false;
+                }
+            }
+            None => {
+                let (start, end) = walk.children(client);
+                for index in start..end {
+                    let child = walk.by_parent[index];
+                    if !walk.update(child, true, objects, 0) {
+                        return false;
+                    }
+                }
+            }
+        }
+        // As in the scan: the walk follows the list as it stood before each move, and a moved
+        // entry lands in front of the walk, so going on at the remembered successor is exact.
+        let mut node = walk.head;
+        while node != WALK_NONE && node != target_node {
+            let (high_priority, next) = {
+                let entry = &walk.nodes[node as usize];
+                (entry.high_priority, entry.next)
+            };
+            if high_priority && !walk.update(node, true, objects, 0) {
+                return false;
+            }
+            node = next;
+        }
+        self.order.clear();
+        let mut node = walk.head;
+        while node != WALK_NONE {
+            let (slot, next) = {
+                let entry = &walk.nodes[node as usize];
+                (entry.slot as usize, entry.next)
+            };
+            if !self.order.try_push(slot) {
+                return false;
+            }
+            node = next;
+        }
+        true
+    }
+
+    /// The handles of the pending-free list for freeing `object` of `client` (the client
+    /// itself: the whole client, root excluded), built by the index walk or, with `scan`, by
+    /// the slab scan.
+    #[cfg(test)]
+    pub fn pending_free_handles<O: Objects>(
+        &mut self,
+        client: u32,
+        object: u32,
+        objects: &O,
+        scan: bool,
+        out: &mut dyn FnMut(u32),
+    ) {
+        let target = if object == client {
+            None
+        } else {
+            Some(self.resource_slot(client, object).expect("object exists"))
+        };
+        if scan {
+            self.build_free_order_scan(client, target, objects);
+        } else {
+            let mut walk = FreeWalk::<A>::new();
+            assert!(self.build_free_order_indexed(&mut walk, client, target, objects));
+        }
+        for &slot in self.order.as_slice() {
+            if let Some(resource) = self.resources[slot] {
+                out(resource.handle);
+            }
+        }
+    }
+
+    /// [`Self::build_free_order`] by scans of the resource slab: every child and dependant
+    /// lookup passes over all slots, and the list is an array that entries are moved
+    /// through, so the cost grows with the square of the client's size. Needs no memory
+    /// beyond `self.order`.
+    fn build_free_order_scan<O: Objects>(
+        &mut self,
+        client: u32,
+        target: Option<usize>,
+        objects: &O,
+    ) {
         self.order.clear();
         match target {
             Some(slot) => self.update_pending(slot, false, objects, 0),
@@ -2189,11 +2424,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             };
         };
         self.build_free_order(root, Some(slot), objects);
-        self.destroy_listed(Some(slot), objects);
+        self.destroy_listed(Some(slot), objects, None);
         fail(status::OK)
     }
 
-    fn destroy_listed<O: Objects>(&mut self, target: Option<usize>, objects: &mut O) {
+    fn destroy_listed<O: Objects>(
+        &mut self,
+        target: Option<usize>,
+        objects: &mut O,
+        mut split: Option<&mut CloseSplit<'_>>,
+    ) {
         let deferred_from = self.deferred_nested.len();
         let len = self.order.len();
         for position in 0..len {
@@ -2209,7 +2449,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             } else if let Some(entry) = self.resources[slot].as_mut() {
                 entry.invalidated = true;
             }
+            let start = split.as_mut().map_or(0, |split| split.stamp());
             objects.destruct(&object);
+            if let Some(split) = split.as_mut() {
+                split.destructed(start, object.class);
+                split.count_class(object.class);
+            }
             if let Some(nested_handle) = nested {
                 if let Some(nested_slot) = self.resource_slot(object.client, nested_handle) {
                     // If the nested handle is already on our pending list after `position`
@@ -2218,7 +2463,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                     let in_list = self.order.as_slice()[position + 1..].contains(&nested_slot);
                     if in_list {
                         if let Some(nested_res) = self.remove_resource_at(nested_slot) {
-                            objects.destruct(&nested_res.object());
+                            let nested_object = nested_res.object();
+                            let start = split.as_mut().map_or(0, |split| split.stamp());
+                            objects.destruct(&nested_object);
+                            if let Some(split) = split.as_mut() {
+                                split.destructed(start, nested_object.class);
+                                split.count_class(nested_object.class);
+                            }
                         }
                     } else if target.is_some()
                         // Against the whole list: an outer frame may have queued it already.
@@ -2239,12 +2490,24 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
         }
         // Each nested free builds its own list (reusing `order`) and drains only what it adds.
+        // The queued entries are freed in the list order they were found (FIFO), so reverse the
+        // block before draining it from the stack.
+        self.deferred_nested.as_mut_slice()[deferred_from..].reverse();
         while self.deferred_nested.len() > deferred_from {
             let Some((client, handle)) = self.deferred_nested.pop() else {
                 break;
             };
             self.free_object(client, handle, objects);
         }
+    }
+
+    /// Frees the resource in `slot` and its subtree; nothing when an earlier free took it.
+    fn free_slot<O: Objects>(&mut self, slot: usize, objects: &mut O) {
+        let Some(resource) = self.resources[slot] else {
+            return;
+        };
+        self.build_free_order(resource.client, Some(slot), objects);
+        self.destroy_listed(Some(slot), objects, None);
     }
 
     /// Whether the pending-free list of a whole-client free holds every resource of `client`. It holds each at most
@@ -2259,17 +2522,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
     }
 
     fn free_client<O: Objects>(&mut self, client_slot: usize, objects: &mut O) {
+        self.free_client_split(client_slot, objects, None);
+    }
+
+    fn free_client_split<O: Objects>(
+        &mut self,
+        client_slot: usize,
+        objects: &mut O,
+        mut split: Option<&mut CloseSplit<'_>>,
+    ) {
         let client = self.clients[client_slot].expect("client slot is live");
+        let start = split.as_mut().map_or(0, |split| split.stamp());
+        self.build_free_order(client.handle, None, objects);
+        let walked = split.as_mut().map_or(0, |split| split.stamp());
         // The list has room for every resource (`alloc_resource_slot`). What the walk's depth limit left out lies below
         // a listed resource, so it goes first, children first; the sweep after the list destroys anything left. A list
         // that holds every resource of the client (the usual case) leaves nothing for either: the listed free destroys
         // all of it, so neither searches the table.
-        self.build_free_order(client.handle, None, objects);
         let complete = self.lists_every_resource_of(client.handle);
         if !complete {
             self.destroy_unlisted(client.handle, true, objects);
         }
-        self.destroy_listed(None, objects);
+        self.destroy_listed(None, objects, split.as_deref_mut());
         if !complete {
             self.destroy_unlisted(client.handle, false, objects);
         }
@@ -2281,6 +2555,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class: CLIENT_CLASS_ID,
         });
         self.clients[client_slot] = None;
+        if let Some(split) = split {
+            let done = split.stamp();
+            split.walk_ns = split.walk_ns.saturating_add(walked.saturating_sub(start));
+            split.destroy_ns = split.destroy_ns.saturating_add(done.saturating_sub(walked));
+            split.freed += 1;
+        }
     }
 
     /// Destroys resources of `client` that its free list does not hold, children first. The walk that builds the list
@@ -2350,8 +2630,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let Some(slot) = self.resource_slot(client, handle) else {
             return false;
         };
-        self.build_free_order(client, Some(slot), objects);
-        self.destroy_listed(Some(slot), objects);
+        self.free_slot(slot, objects);
         true
     }
 
@@ -2443,6 +2722,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             }
         }
         freed
+    }
+
+    /// [`Self::close_owner`] that records in `split` where the time went. Frees the same
+    /// objects in the same order; returns the count `close_owner` returns.
+    pub fn close_owner_split<O: Objects>(
+        &mut self,
+        owner: u64,
+        objects: &mut O,
+        split: &mut CloseSplit<'_>,
+    ) -> usize {
+        let before = split.freed;
+        for slot in 0..self.clients.len() {
+            if self.clients[slot].is_some_and(|client| client.owner == owner) {
+                self.free_client_split(slot, objects, Some(&mut *split));
+            }
+        }
+        split.freed - before
     }
 
     /// Reassigns `client_handle`'s owning file token (used when remote GSP teardown fails on
@@ -2840,5 +3136,221 @@ mod dependant_order_tests {
             None
         );
         assert_eq!(probe.calls.get(), 0);
+    }
+}
+
+/// End of a [`FreeWalk`]'s pending-free list; no node.
+const WALK_NONE: u32 = u32::MAX;
+/// Deepest nesting the pending-free walk follows, in both builds of the list.
+const WALK_DEPTH: u8 = 16;
+
+/// One resource of the client in a [`FreeWalk`], with its place in the pending-free list.
+#[derive(Clone, Copy)]
+struct WalkNode {
+    slot: u32,
+    object: ObjectRef,
+    key: (u32, u32),
+    high_priority: bool,
+    invalidated: bool,
+    has_children: bool,
+    listed: bool,
+    deps_known: bool,
+    prev: u32,
+    next: u32,
+    /// The live dependants, `FreeWalk::deps[deps_start..][..deps_len]`, once `deps_known`.
+    deps_start: u32,
+    deps_len: u32,
+}
+
+impl WalkNode {
+    fn new(slot: usize, resource: &Resource) -> Self {
+        Self {
+            slot: slot as u32,
+            object: resource.object(),
+            key: (resource.internal_class, resource.handle),
+            high_priority: resource.high_priority,
+            invalidated: resource.invalidated,
+            has_children: resource.child_count > 0,
+            listed: false,
+            deps_known: false,
+            prev: WALK_NONE,
+            next: WALK_NONE,
+            deps_start: 0,
+            deps_len: 0,
+        }
+    }
+}
+
+/// The pending-free walk over an index of one client's resources. Children come from a
+/// list of the nodes sorted by parent (one binary search per parent), each object's
+/// dependants are collected once by one pass over the client's resources, and the
+/// pending-free list is linked through the nodes, so moving an entry to the front costs
+/// O(1). Building the index costs one pass over the resource slab and a sort.
+struct FreeWalk<A: RmAlloc> {
+    nodes: DynVec<WalkNode, A>,
+    /// Node indices in (parent handle, internal class, handle) order: the children of one
+    /// parent are one run, in child-map order.
+    by_parent: DynVec<u32, A>,
+    /// The dependant lists of the nodes, each in `(internal_class, handle)` order.
+    deps: DynVec<u32, A>,
+    head: u32,
+}
+
+impl<A: RmAlloc> FreeWalk<A> {
+    const fn new() -> Self {
+        Self {
+            nodes: DynVec::new(),
+            by_parent: DynVec::new(),
+            deps: DynVec::new(),
+            head: WALK_NONE,
+        }
+    }
+
+    fn sort_by_parent(&mut self) {
+        let nodes = self.nodes.as_slice();
+        heap_sort(self.by_parent.as_mut_slice(), &|index| {
+            let node = &nodes[index as usize];
+            (node.object.parent, node.key.0, node.key.1)
+        });
+    }
+
+    /// The run of `by_parent` that holds the children of `parent`.
+    fn children(&self, parent: u32) -> (usize, usize) {
+        let nodes = self.nodes.as_slice();
+        let sorted = self.by_parent.as_slice();
+        let parent_of = |index: &u32| nodes[*index as usize].object.parent;
+        let start = sorted.partition_point(|index| parent_of(index) < parent);
+        let len = sorted[start..].partition_point(|index| parent_of(index) == parent);
+        (start, start + len)
+    }
+
+    /// listRemove + listPrependExisting.
+    fn list_front(&mut self, node: u32) {
+        let (listed, prev, next) = {
+            let entry = &self.nodes[node as usize];
+            (entry.listed, entry.prev, entry.next)
+        };
+        if listed {
+            if self.head == node {
+                return;
+            }
+            self.nodes[prev as usize].next = next;
+            if next != WALK_NONE {
+                self.nodes[next as usize].prev = prev;
+            }
+        }
+        let head = self.head;
+        if head != WALK_NONE {
+            self.nodes[head as usize].prev = node;
+        }
+        let entry = &mut self.nodes[node as usize];
+        entry.prev = WALK_NONE;
+        entry.next = head;
+        entry.listed = true;
+        self.head = node;
+    }
+
+    /// Collects the live dependants of `node` once; `false` when memory ran out.
+    fn find_dependants<O: Objects>(&mut self, node: u32, objects: &O) -> bool {
+        if self.nodes[node as usize].deps_known {
+            return true;
+        }
+        let object = self.nodes[node as usize].object;
+        let start = self.deps.len();
+        for candidate in 0..self.nodes.len() {
+            let other = &self.nodes[candidate];
+            if other.invalidated || !objects.depends_on(&other.object, &object) {
+                continue;
+            }
+            if !self.deps.try_push(candidate as u32) {
+                return false;
+            }
+        }
+        let nodes = self.nodes.as_slice();
+        heap_sort(&mut self.deps.as_mut_slice()[start..], &|index| {
+            let node = &nodes[index as usize];
+            (0, node.key.0, node.key.1)
+        });
+        let len = (self.deps.len() - start) as u32;
+        let entry = &mut self.nodes[node as usize];
+        entry.deps_known = true;
+        entry.deps_start = start as u32;
+        entry.deps_len = len;
+        true
+    }
+
+    /// `clientUpdatePendingFreeList(node, move)`, as `Server::update_pending` does it on the
+    /// slab; `false` when memory ran out.
+    fn update<O: Objects>(
+        &mut self,
+        node: u32,
+        move_to_front: bool,
+        objects: &O,
+        depth: u8,
+    ) -> bool {
+        if depth >= WALK_DEPTH {
+            return true;
+        }
+        let (listed, has_children, object) = {
+            let entry = &self.nodes[node as usize];
+            (entry.listed, entry.has_children, entry.object)
+        };
+        if !listed || move_to_front {
+            self.list_front(node);
+        }
+        if has_children {
+            let (start, end) = self.children(object.handle);
+            for index in start..end {
+                let child = self.by_parent[index];
+                if !self.update(child, true, objects, depth + 1) {
+                    return false;
+                }
+            }
+        }
+        if objects.may_have_dependants(&object) {
+            if !self.find_dependants(node, objects) {
+                return false;
+            }
+            let (start, len) = {
+                let entry = &self.nodes[node as usize];
+                (entry.deps_start as usize, entry.deps_len as usize)
+            };
+            for index in start..start + len {
+                let dep = self.deps[index];
+                if !self.update(dep, true, objects, depth + 1) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Sorts node indices by `key` in place: a heapsort, so no allocation and no recursion.
+fn heap_sort(items: &mut [u32], key: &dyn Fn(u32) -> (u32, u32, u32)) {
+    fn sift(items: &mut [u32], key: &dyn Fn(u32) -> (u32, u32, u32), root: usize, end: usize) {
+        let mut root = root;
+        loop {
+            let mut child = 2 * root + 1;
+            if child >= end {
+                return;
+            }
+            if child + 1 < end && key(items[child]) < key(items[child + 1]) {
+                child += 1;
+            }
+            if key(items[root]) >= key(items[child]) {
+                return;
+            }
+            items.swap(root, child);
+            root = child;
+        }
+    }
+    let len = items.len();
+    for root in (0..len / 2).rev() {
+        sift(items, key, root, len);
+    }
+    for end in (1..len).rev() {
+        items.swap(0, end);
+        sift(items, key, 0, end);
     }
 }

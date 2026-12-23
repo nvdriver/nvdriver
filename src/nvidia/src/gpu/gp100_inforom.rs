@@ -75,6 +75,19 @@ pub struct Gp100InfoRom {
     pub obd: [u8; OBD_SIZE],
     /// The OBD object was complete, with a matching header.
     pub obd_valid: bool,
+    /// Decoded InfoROM `ECC` v4.1 per-partition counters: `[ltc0_sbe, ltc0_dbe, ltc1_sbe,
+    /// ltc1_dbe, fb0_sbe, fb0_dbe, fb1_sbe, fb1_dbe]` for each of 16 partitions; meaningful
+    /// only when `ecc_v41_valid`.
+    pub ecc_v41: [[u32; 8]; 16],
+    /// The `ECC` v4.1 object was read complete from the block file system and decoded.
+    pub ecc_v41_valid: bool,
+    /// The InfoROM `EEN` object (id 0xf, 112 bytes) was read complete from the block file
+    /// system; stock 580.178.04 `_nv037353rm` loads it behind the VBIOS `'i'` ECC gate.
+    pub een_valid: bool,
+    /// ECC mode current from the `EEN` object: parity (popcount & 1) of its first non-zero
+    /// 32-bit word (`_nv037098rm` -> `_nv037256rm` -> `_nv057868rm`, `0x20800133` current);
+    /// meaningful only when `een_valid`.
+    pub een_ecc_enabled: bool,
     pub versions: [ObjectVersion; MAX_OBJECTS],
     pub version_count: u8,
 }
@@ -88,6 +101,10 @@ impl Gp100InfoRom {
         img_valid: false,
         obd: [0; OBD_SIZE],
         obd_valid: false,
+        ecc_v41: [[0; 8]; 16],
+        ecc_v41_valid: false,
+        een_valid: false,
+        een_ecc_enabled: false,
         versions: [ObjectVersion {
             tag: [0; 3],
             version: 0,
@@ -136,6 +153,23 @@ impl Gp100InfoRom {
         out[0] != 0
     }
 
+    /// Step code for the bring-up note: 0 everything read; 2 no area (or a failed read,
+    /// which leaves the record cleared); 3 no object header read; 4 IMG incomplete; 5 OBD
+    /// incomplete. (1 is used by the caller: no slot.)
+    pub fn step_code(&self) -> u32 {
+        if !self.found {
+            2
+        } else if self.version_count == 0 {
+            3
+        } else if !self.img_valid {
+            4
+        } else if !self.obd_valid {
+            5
+        } else {
+            0
+        }
+    }
+
     /// Clears every field in place, without a bulk copy.
     #[inline(never)]
     pub fn clear(&mut self) {
@@ -146,6 +180,18 @@ impl Gp100InfoRom {
         self.img_valid = false;
         zero(&mut self.obd);
         self.obd_valid = false;
+        let mut p = 0usize;
+        while p < 16 {
+            let mut k = 0usize;
+            while k < 8 {
+                self.ecc_v41[p][k] = core::hint::black_box(0);
+                k += 1;
+            }
+            p += 1;
+        }
+        self.ecc_v41_valid = false;
+        self.een_valid = false;
+        self.een_ecc_enabled = false;
         for v in self.versions.iter_mut() {
             v.tag = [core::hint::black_box(0); 3];
             v.version = 0;
@@ -165,6 +211,22 @@ impl PartialEq for Gp100InfoRom {
             && self.area_size == other.area_size
             && self.img_valid == other.img_valid
             && self.obd_valid == other.obd_valid
+            && self.ecc_v41_valid == other.ecc_v41_valid
+            && self.een_valid == other.een_valid
+            && self.een_ecc_enabled == other.een_ecc_enabled
+            && {
+                let mut ok = true;
+                let mut p = 0usize;
+                while p < 16 {
+                    let mut k = 0usize;
+                    while k < 8 {
+                        ok &= core::hint::black_box(self.ecc_v41[p][k]) == other.ecc_v41[p][k];
+                        k += 1;
+                    }
+                    p += 1;
+                }
+                ok
+            }
             && self.version_count == other.version_count
             && self
                 .versions
@@ -472,18 +534,22 @@ fn pick_chunk_covering<F: FnMut(u64) -> u32>(
     Some(best)
 }
 
-/// Reads the GP100/GV100 block-FS InfoROM `PBL` object into caller-supplied scratch `buf`
-/// (up to 1536 bytes, covering v2.01 336B, v2.00 1040B, and v3.00 1292B). Reassembles
-/// iteratively by byte offset so any valid chunk length (1..=112 bytes) is supported
-/// without fixed-size chunk arrays. Returns `Some(obj_size)` when a complete `PBL` object
-/// was reassembled (#1683).
+/// Reads a GP100/GP104/GV100 block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
+/// into caller-supplied scratch `buf` (up to `buf.len()`, e.g. 4096 bytes for the 4032-byte
+/// ECC v4.1 object; PBL v2.01 336B, v2.00 1040B, v3.00 1292B). Reassembles iteratively by
+/// byte offset so any valid chunk length (`1..=112` bytes) is supported without fixed-size
+/// chunk arrays. Returns `Some(obj_size)` when a complete object was reassembled.
 #[inline(never)]
-pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Option<usize> {
+pub fn read_object_into(
+    rd32: impl FnMut(u64) -> u32,
+    tag: &[u8; 3],
+    buf: &mut [u8],
+) -> Option<usize> {
     let mut prom = Prom { rd32 };
     let (base, size) = prom.find_area()?;
-    let mut fill_up_to = |buf: &mut [u8; 1536], pos: &mut usize, limit: usize| -> Option<()> {
+    let mut fill_up_to = |buf: &mut [u8], pos: &mut usize, limit: usize| -> Option<()> {
         while *pos < limit {
-            let chunk = pick_chunk_covering(&mut prom, base, size, b"PBL", *pos as u16)??;
+            let chunk = pick_chunk_covering(&mut prom, base, size, tag, *pos as u16)??;
             let start = usize::from(chunk.offset);
             let end = start.saturating_add(usize::from(chunk.len));
             if end <= *pos || end > buf.len() {
@@ -501,7 +567,7 @@ pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Opti
     };
     let mut pos = 0usize;
     fill_up_to(buf, &mut pos, 8)?;
-    if buf[0] != b'P' || buf[1] != b'B' || buf[2] != b'L' {
+    if buf[0] != tag[0] || buf[1] != tag[1] || buf[2] != tag[2] {
         return None;
     }
     let obj_len = usize::from(crate::le::idx::u16(buf, 5));
@@ -513,6 +579,15 @@ pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Opti
     // (`prom.block_sum_ok` above) and does not maintain the inner InfoROM object
     // checksum byte, so do not reject objects on `inforom_verify_checksum`.
     Some(obj_len)
+}
+
+/// Reads the GP100/GV100 block-FS InfoROM `PBL` object into caller-supplied scratch `buf`
+/// (up to 1536 bytes, covering v2.01 336B, v2.00 1040B, and v3.00 1292B). See
+/// [`read_object_into`]. Returns `Some(obj_size)` when a complete `PBL` object was
+/// reassembled (#1683).
+#[inline(never)]
+pub fn read_pbl_into(rd32: impl FnMut(u64) -> u32, buf: &mut [u8; 1536]) -> Option<usize> {
+    read_object_into(rd32, b"PBL", buf)
 }
 
 /// Reads the GP100 InfoROM through the PROM window into `out` (cleared first).
@@ -547,6 +622,29 @@ fn read_area<F: FnMut(u64) -> u32>(prom: &mut Prom<F>, out: &mut Gp100InfoRom) -
         zero(&mut out.obd);
     }
     collect_versions(prom, base, size, out)
+}
+
+/// Decodes the ECC mode from a block-FS InfoROM `EEN` object (id 0xf, 112 bytes: 8-byte
+/// header + 26 little-endian 32-bit words). Stock 580.178.04 `_nv037098rm` (`0x68e10f0`,
+/// exact port [`crate::gpu::vbios_devinit::inforom_first_nonzero_parity`]) scans the words for
+/// the first non-zero one and returns `popcount(word) & 1`; `_nv037256rm` maps that bit to
+/// ECC mode current (`_nv057868rm`, `0x20800133`). Returns `None` unless the header names
+/// `EEN` with size 112.
+#[inline(never)]
+pub fn een_ecc_enabled_from_object(raw: &[u8]) -> Option<bool> {
+    if raw.len() < 112 || &raw[..3] != b"EEN" || crate::le::idx::u16(raw, 5) != 112 {
+        return None;
+    }
+    let mut i = 0usize;
+    while i < 26 {
+        let off = 8 + i * 4;
+        let w = u32::from_le_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]);
+        if w != 0 {
+            return Some((w.count_ones() & 1) != 0);
+        }
+        i += 1;
+    }
+    Some(false)
 }
 
 #[cfg(test)]
@@ -852,5 +950,85 @@ mod tests {
         );
         assert_eq!(sgot, Some(1292));
         assert_eq!(&sbuf[..1292], &pbl[..]);
+    }
+
+    #[test]
+    fn read_object_into_reassembles_4032b_ecc_v41_with_stale_inner_checksum() {
+        // A 4032-byte ECC v4.1 object spans 36 full 112-byte chunks.
+        let mut ecc = std::vec![0u8; 4032];
+        ecc[0..3].copy_from_slice(b"ECC");
+        ecc[3] = 4;
+        ecc[4] = 1;
+        ecc[5..7].copy_from_slice(&(4032u16).to_le_bytes());
+        ecc[7] = 0x5a; // stale inner checksum
+        let p1 = 0x10 + 20;
+        ecc[p1..p1 + 4].copy_from_slice(&5u32.to_le_bytes());
+        ecc[p1 + 4] = 1;
+        ecc[p1 + 15..p1 + 19].copy_from_slice(&33u32.to_le_bytes());
+        ecc[p1 + 19] = 102;
+
+        let mut im = Image::new(0x1_0000);
+        let mut off = 0usize;
+        while off < ecc.len() {
+            let chunk_len = (ecc.len() - off).min(0x70);
+            im.block(0x06, b"ECC", off as u16, 1, &ecc[off..off + chunk_len]);
+            off += chunk_len;
+        }
+        let bytes = &im.bytes;
+        let mut buf = [0u8; 4096];
+        let got = read_object_into(
+            |addr| {
+                let at = (addr - PROM_BASE) as usize;
+                u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+            },
+            b"ECC",
+            &mut buf,
+        );
+        assert_eq!(got, Some(4032));
+        assert_eq!(&buf[..4032], &ecc[..]);
+        let mut parts = [[0u32; 8]; 16];
+        assert!(
+            crate::gpu::vbios_devinit::parse_inforom_ecc_v41_into_with_checksum(
+                &buf[..4032],
+                false,
+                &mut parts
+            )
+        );
+        assert_eq!(parts[1], [5, 1, 0, 0, 0, 0, 33, 102]);
+    }
+    #[test]
+    fn een_object_parity_gives_stock_ecc_mode() {
+        // Captured EEN objects (112 B): header "EEN", v1, size 0x70, then 26 words.
+        let mut enabled = [0xffu8; 112];
+        enabled[..8].copy_from_slice(&[0x45, 0x45, 0x4e, 0x01, 0x00, 0x70, 0x00, 0x03]);
+        enabled[8..12].copy_from_slice(&0xffff_fffeu32.to_le_bytes()); // 03:00.0
+        let mut disabled = enabled;
+        disabled[8..12].copy_from_slice(&0xffff_fffcu32.to_le_bytes()); // 02:00.0
+        assert_eq!(een_ecc_enabled_from_object(&enabled), Some(true));
+        assert_eq!(een_ecc_enabled_from_object(&disabled), Some(false));
+        // All-zero words: parity 0; bad tag/size or short buffer: None.
+        let mut zeros = enabled;
+        zeros[8..].fill(0);
+        assert_eq!(een_ecc_enabled_from_object(&zeros), Some(false));
+        let mut bad = enabled;
+        bad[1] = b'X';
+        assert_eq!(een_ecc_enabled_from_object(&bad), None);
+        assert_eq!(een_ecc_enabled_from_object(&enabled[..111]), None);
+
+        // Reassembled through the block-FS reader exactly like the driver does.
+        let mut im = Image::new(0x1_0000);
+        im.block(0x06, b"EEN", 0, 1, &enabled);
+        let bytes = &im.bytes;
+        let mut buf = [0u8; 4096];
+        let got = read_object_into(
+            |addr| {
+                let at = (addr - PROM_BASE) as usize;
+                u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+            },
+            b"EEN",
+            &mut buf,
+        );
+        assert_eq!(got, Some(112));
+        assert_eq!(een_ecc_enabled_from_object(&buf[..112]), Some(true));
     }
 }

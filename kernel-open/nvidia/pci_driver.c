@@ -16,6 +16,7 @@
 #include "dma_adapter.h"
 #include "pci_adapter.h"
 #include "pci_driver.h"
+#include "entry_gate.h"
 #include "platform_driver.h"
 #include "sriov_reveal.h"
 #include "gpu_owner.h"
@@ -113,6 +114,10 @@ static int nv_rs_pci_rmapi_read32(void *cookie, u64 offset, u32 *value)
 {
     return nv_rs_pci_read32(cookie, offset, value);
 }
+static int nv_rs_pci_rmapi_write32(void *cookie, u64 offset, u32 value)
+{
+    return nv_rs_pci_write32(cookie, offset, value);
+}
 static void nv_rs_pci_rmapi_release(void *cookie)
 {
     nv_rs_pci_put(cookie);
@@ -167,6 +172,82 @@ static bool nv_rs_sriov_teardown_pending(const struct pci_dev *pdev)
     }
     mutex_unlock(&nv_rs_sriov_guard_lock);
     return pending;
+}
+#endif
+
+#ifdef CONFIG_PM
+#define NV_RS_POWER_STATE_IN_HIBERNATE 0u
+#define NV_RS_POWER_STATE_IN_STANDBY   1u
+#define NV_RS_POWER_STATE_RUNNING      2u
+#define NV_RS_MAX_PM_DEVICES 32
+
+/* Devices bound to this driver, in probe order, for the stock /proc/driver/nvidia/suspend
+ * global suspend/resume pass (nv.c nv_suspend_devices / nv_resume_devices). */
+struct nv_rs_pm_device {
+    struct list_head node;
+    struct pci_dev *pdev;
+};
+static LIST_HEAD(nv_rs_pm_devices);
+static DEFINE_MUTEX(nv_rs_pm_devices_lock);
+static DEFINE_MUTEX(nv_rs_system_power_state_lock);
+static u32 nv_rs_system_power_state = NV_RS_POWER_STATE_RUNNING;
+static u32 nv_rs_system_pm_active_depth = NV_RS_SYSTEM_PM_DEPTH_DEFAULT;
+/* A failed suspend rollback or partial resume left devices in a mixed state;
+ * public resume must retry recovery before RUNNING/suspended is trusted again. */
+static bool nv_rs_system_pm_recovery_pending;
+/* Entry-gate closer for a procfs suspend; held until the procfs resume. */
+static const char nv_rs_procfs_suspend_closer;
+
+static int nv_rs_pm_device_add(struct pci_dev *pdev)
+{
+    struct nv_rs_pm_device *entry = kzalloc(sizeof(*entry), GFP_KERNEL);
+
+    if (!entry)
+        return -ENOMEM;
+    entry->pdev = pci_dev_get(pdev);
+    mutex_lock(&nv_rs_pm_devices_lock);
+    list_add_tail(&entry->node, &nv_rs_pm_devices);
+    mutex_unlock(&nv_rs_pm_devices_lock);
+    return 0;
+}
+
+static void nv_rs_pm_device_remove(struct pci_dev *pdev)
+{
+    struct nv_rs_pm_device *entry, *tmp;
+
+    mutex_lock(&nv_rs_pm_devices_lock);
+    list_for_each_entry_safe(entry, tmp, &nv_rs_pm_devices, node) {
+        if (entry->pdev == pdev) {
+            list_del(&entry->node);
+            pci_dev_put(entry->pdev);
+            kfree(entry);
+            break;
+        }
+    }
+    mutex_unlock(&nv_rs_pm_devices_lock);
+}
+
+static int nv_rs_pm_snapshot_devices(struct pci_dev **out, int max)
+{
+    struct nv_rs_pm_device *entry;
+    int n = 0;
+
+    mutex_lock(&nv_rs_pm_devices_lock);
+    list_for_each_entry(entry, &nv_rs_pm_devices, node) {
+        if (n >= max)
+            break;
+        out[n++] = pci_dev_get(entry->pdev);
+    }
+    mutex_unlock(&nv_rs_pm_devices_lock);
+    return n;
+}
+
+static void nv_rs_pm_snapshot_put(struct pci_dev **devs, int n)
+{
+    int i;
+
+    for (i = 0; i < n; i++)
+        pci_dev_put(devs[i]);
 }
 #endif
 
@@ -246,9 +327,12 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     if (error < 0)
         dev_warn(&pdev->dev, "not listed on the RM API control node (%d)\n", error);
     else {
-        if (nv_rs_pci_get(lease) &&
-            nv_rs_rmapi_node_gpu_reader(pdev, nv_rs_pci_rmapi_read32, nv_rs_pci_rmapi_release, lease))
-            nv_rs_pci_put(lease);
+        if (nv_rs_pci_get(lease)) {
+            if (nv_rs_rmapi_node_gpu_reader(pdev, nv_rs_pci_rmapi_read32, nv_rs_pci_rmapi_release, lease))
+                nv_rs_pci_put(lease);
+            else
+                nv_rs_rmapi_node_gpu_writer(pdev, nv_rs_pci_rmapi_write32);
+        }
         nv_rs_rmapi_node_gpu_runtime(pdev, owner);
     }
     if (nv_rs_hwmon_register(pdev) < 0)
@@ -275,6 +359,10 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
                  "invalid rtd3_delay_ms=%u (> INT_MAX); leaving RTD3 runtime PM disabled\n",
                  rtd3_delay_ms);
     }
+#endif
+#ifdef CONFIG_PM
+    if (nv_rs_pm_device_add(pdev))
+        dev_warn(&pdev->dev, "failed to track device for system suspend coordination\n");
 #endif
     return 0;
 fail_lease:
@@ -364,9 +452,8 @@ static void nv_rs_remove(struct pci_dev *pdev)
         }
     }
 #endif
-    /* No engines/IRQs are active during current preparation. Future runtime
-     * must quiesce them before this final driver-reference handoff. */
     nv_rs_open_trace("remove-enter");
+    nv_rs_gpu_owner_begin_remove(owner);
     nv_rs_acpi_power_unregister(pdev);
     nv_rs_hwmon_unregister(pdev);
     /* Block new diagnostic /dev/nvidia-rs-<bdf> opens and join any in-flight
@@ -427,6 +514,9 @@ static void nv_rs_remove(struct pci_dev *pdev)
         }
     }
     nv_rs_gpu_owner_remove(owner);
+#ifdef CONFIG_PM
+    nv_rs_pm_device_remove(pdev);
+#endif
     nv_rs_open_trace("remove-exit");
 }
 
@@ -607,6 +697,13 @@ static int nv_rs_pm_suspend_alive(struct pci_dev *pdev,
     int stop_err, clean_err;
 
     stop_err = nv_rs_gpu_owner_runtime_stop(owner);
+    if (!nv_rs_gpu_owner_gp107_runtime_retired(owner)) {
+        /* The signed Pascal runtime did not retire: its firmware and DMA stay
+         * owned and the device must not enter D3hot. */
+        dev_warn(&pdev->dev, "Pascal runtime did not retire during PM suspend\n");
+        nv_rs_pci_put(lease);
+        return -EIO;
+    }
     clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, false);
     if (stop_err)
         dev_warn(&pdev->dev, "runtime worker teardown reported error during PM suspend (%d)\n",
@@ -630,8 +727,14 @@ static int nv_rs_pm_suspend_lost(struct pci_dev *pdev,
     nv_rs_pci_revoke_bus_master_for_suspend(lease);
     nv_rs_pci_put(lease);
     nv_rs_gpu_pm_mark_suspend_teardown_skipped(gpu_id);
-    if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000))
+    if (nv_rs_gpu_owner_is_gp107(owner)) {
+        /* The signed Pascal runtime: the worker gone and its DMA fence verified,
+         * or no suspend (quarantined firmware stays pinned). */
+        if (!nv_rs_gpu_owner_stop_lost_runtime(owner))
+            return -EIO;
+    } else if (!nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000)) {
         dev_warn(&pdev->dev, "runtime worker did not retire during lost-GPU PM suspend\n");
+    }
     return nv_rs_pm_enter_d3hot(pdev, runtime);
 }
 
@@ -783,6 +886,8 @@ static int nv_rs_pm_do_resume(struct device *dev)
 
     if (!owner)
         return 0;
+    if (nv_rs_gpu_owner_runtime_lost(owner))
+        return -EIO;
     nv_rs_pm_flush_runtime_err_recovery(owner);
     gpu = nv_rs_gpu_owner_state(owner);
     decision = nv_rs_gpu_pm_resume_begin(gpu, &flags, &gpu_id);
@@ -901,24 +1006,53 @@ static int nv_rs_pmops_prepare(struct device *dev)
 }
 #endif
 
+/* System sleep closes the entry gate from here until the resume, as stock holds nv_system_pm_lock for writing (with a
+ * bounded wait: stock divergence SD-39). The callbacks run after user tasks are frozen: closing it earlier (a PM
+ * notifier) could leave a task asleep at the gate that another one waits for uninterruptibly, and the freezer would
+ * give up. */
+static int nv_rs_pm_system_suspend(struct device *dev, u32 action)
+{
+    int error = nv_rs_gate_close(dev, NV_RS_GATE_DRAIN_MS);
+
+    if (error) {
+        dev_warn(dev, "system sleep refused: a call into the driver did not finish in %u ms (%d)\n",
+                 NV_RS_GATE_DRAIN_MS, error);
+        return error;
+    }
+    error = nv_rs_pm_do_suspend(dev, action);
+    if (error)
+        nv_rs_gate_open(dev);
+    return error;
+}
+
+/* Opens the gate whatever the resume returns: the calls then find the GPU as it is, instead of sleeping for ever. */
+static int nv_rs_pm_system_resume(struct device *dev)
+{
+    int error = nv_rs_pm_do_resume(dev);
+
+    nv_rs_gate_open(dev);
+    return error ? -EIO : 0;
+}
+
 static int nv_rs_pmops_suspend(struct device *dev)
 {
-    return nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_STANDBY);
+    return nv_rs_pm_system_suspend(dev, NV_RS_PM_ACTION_STANDBY);
 }
 
 static int nv_rs_pmops_resume(struct device *dev)
 {
-    return nv_rs_pm_do_resume(dev) ? -EIO : 0;
+    return nv_rs_pm_system_resume(dev);
 }
 
 static int nv_rs_pmops_freeze(struct device *dev)
 {
-    return nv_rs_pm_do_suspend(dev, NV_RS_PM_ACTION_HIBERNATE);
+    return nv_rs_pm_system_suspend(dev, NV_RS_PM_ACTION_HIBERNATE);
 }
 
 static int nv_rs_pmops_thaw(struct device *dev)
 {
-    (void)dev;
+    /* the image is made; a hibernation that fails from here on gets no other callback before user tasks run */
+    nv_rs_gate_open(dev);
     return 0;
 }
 
@@ -930,7 +1064,189 @@ static int nv_rs_pmops_poweroff(struct device *dev)
 
 static int nv_rs_pmops_restore(struct device *dev)
 {
-    return nv_rs_pm_do_resume(dev) ? -EIO : 0;
+    return nv_rs_pm_system_resume(dev);
+}
+
+/* Global system suspend/resume requested through /proc/driver/nvidia/suspend.
+ * Mirrors stock nv.c nv_suspend_devices/nv_resume_devices depth handling:
+ *   default: full per-GPU suspend (nv_rs_pm_do_suspend) including modeset notify, D3hot;
+ *   modeset: notify modeset only (GPU stays in D0);
+ *   uvm:     notify modeset and revoke runtime USERD admission (no D3hot). */
+static int nv_rs_system_pm_resume_depth(u32 depth)
+{
+    struct pci_dev *devs[NV_RS_MAX_PM_DEVICES];
+    int n, i, first_err = 0;
+
+    n = nv_rs_pm_snapshot_devices(devs, ARRAY_SIZE(devs));
+    for (i = 0; i < n; i++) {
+        struct device *dev = &devs[i]->dev;
+        struct nv_rs_gpu_owner *owner;
+        u32 gpu_id = nv_rs_pdev_gpu_id(devs[i]);
+        int error = 0;
+
+        device_lock(dev);
+        owner = pci_get_drvdata(devs[i]);
+        if (!owner) {
+            device_unlock(dev);
+            continue;
+        }
+        if (depth == NV_RS_SYSTEM_PM_DEPTH_DEFAULT) {
+            void *gpu = nv_rs_gpu_owner_state(owner);
+
+            /* A runtime-suspended GPU was skipped at suspend: leave its RTD3 state
+             * unchanged instead of treating procfs resume as a system resume. */
+            if (!nv_rs_gpu_pm_is_runtime_suspended(gpu))
+                error = nv_rs_pm_do_resume(dev);
+        } else if (depth == NV_RS_SYSTEM_PM_DEPTH_MODESET) {
+            nv_rs_modeset_notify_resume(gpu_id);
+        } else {
+            nv_rs_rmapi_runtime_userd_ready(gpu_id, false);
+            nv_rs_modeset_notify_resume(gpu_id);
+        }
+        device_unlock(dev);
+        if (error && !first_err) {
+            first_err = error;
+            dev_warn(dev, "system PM resume failed (%d)\n", error);
+        }
+    }
+    nv_rs_pm_snapshot_put(devs, n);
+    return first_err;
+}
+
+static int nv_rs_system_pm_suspend_depth(u32 action, u32 depth,
+                                         bool *out_rollback_failed)
+{
+    struct pci_dev *devs[NV_RS_MAX_PM_DEVICES];
+    int n, i, error = 0;
+    int rollback_error;
+
+    if (out_rollback_failed)
+        *out_rollback_failed = false;
+    n = nv_rs_pm_snapshot_devices(devs, ARRAY_SIZE(devs));
+    for (i = 0; i < n; i++) {
+        struct device *dev = &devs[i]->dev;
+        struct nv_rs_gpu_owner *owner;
+        u32 gpu_id = nv_rs_pdev_gpu_id(devs[i]);
+
+        device_lock(dev);
+        owner = pci_get_drvdata(devs[i]);
+        if (!owner) {
+            device_unlock(dev);
+            continue;
+        }
+        if (depth == NV_RS_SYSTEM_PM_DEPTH_DEFAULT) {
+            int active = nv_rs_pci_dev_power_get_if_active(devs[i]);
+
+            /* A runtime-suspended GPU already is in D3/RTD3: leave its state alone
+             * instead of reading BAR0 in suspend classification. The runtime-PM
+             * reference taken while the device is active keeps autosuspend from
+             * entering D3hot between this classification and the BAR0 read. */
+            if (active != 0) {
+                error = nv_rs_pm_do_suspend(dev, action);
+                if (active > 0)
+                    nv_rs_pci_dev_power_put_autosuspend(devs[i]);
+            }
+        } else if (depth == NV_RS_SYSTEM_PM_DEPTH_MODESET) {
+            nv_rs_modeset_notify_suspend(gpu_id);
+        } else {
+            nv_rs_modeset_notify_suspend(gpu_id);
+            nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
+        }
+        device_unlock(dev);
+        if (error) {
+            dev_warn(dev, "system PM suspend failed (%d); rolling back\n", error);
+            break;
+        }
+    }
+    nv_rs_pm_snapshot_put(devs, n);
+    if (error) {
+        rollback_error = nv_rs_system_pm_resume_depth(depth);
+        if (rollback_error) {
+            pr_warn("nvidia_rs: system PM suspend rollback failed (%d); recovery pending\n",
+                    rollback_error);
+            if (out_rollback_failed)
+                *out_rollback_failed = true;
+        }
+    }
+    return error;
+}
+
+int nv_rs_system_pm_suspend(u32 action, u32 depth)
+{
+    bool rollback_failed = false;
+    u32 state;
+    int status;
+
+    if (depth > NV_RS_SYSTEM_PM_DEPTH_UVM)
+        return -EINVAL;
+    if (action == NV_RS_SYSTEM_PM_ACTION_HIBERNATE)
+        state = NV_RS_POWER_STATE_IN_HIBERNATE;
+    else if (action == NV_RS_SYSTEM_PM_ACTION_STANDBY)
+        state = NV_RS_POWER_STATE_IN_STANDBY;
+    else
+        return -EINVAL;
+
+    mutex_lock(&nv_rs_system_power_state_lock);
+    if (nv_rs_system_pm_recovery_pending) {
+        /* The previous suspend rollback or resume did not bring every GPU back;
+         * a new suspend must not look like a completed suspended state. */
+        status = -EBUSY;
+        goto done;
+    }
+    if (nv_rs_system_power_state == state) {
+        status = 0;
+        goto done;
+    }
+    if (nv_rs_system_power_state != NV_RS_POWER_STATE_RUNNING) {
+        /* Stock nv_set_system_power_state: a second, different suspend is invalid. */
+        status = -EINVAL;
+        goto done;
+    }
+    /* Stop new RM API / UVM entries and let in-flight calls finish before the GPU goes
+     * down (stock holds nv_system_pm_lock for writing; the gate wait is bounded). */
+    status = nv_rs_gate_close(&nv_rs_procfs_suspend_closer, NV_RS_GATE_DRAIN_MS);
+    if (status) {
+        pr_warn("nvidia_rs: procfs suspend refused: a call into the driver did not finish in %u ms (%d)\n",
+                NV_RS_GATE_DRAIN_MS, status);
+        goto done;
+    }
+    nv_rs_system_pm_active_depth = depth;
+    status = nv_rs_system_pm_suspend_depth(action, depth, &rollback_failed);
+    if (status == 0) {
+        nv_rs_system_power_state = state;
+    } else {
+        if (rollback_failed)
+            nv_rs_system_pm_recovery_pending = true;
+        nv_rs_gate_open(&nv_rs_procfs_suspend_closer);
+    }
+done:
+    mutex_unlock(&nv_rs_system_power_state_lock);
+    return status;
+}
+
+int nv_rs_system_pm_resume(void)
+{
+    int status;
+
+    mutex_lock(&nv_rs_system_power_state_lock);
+    if (nv_rs_system_power_state == NV_RS_POWER_STATE_RUNNING &&
+        !nv_rs_system_pm_recovery_pending) {
+        status = 0;
+        goto done;
+    }
+    status = nv_rs_system_pm_resume_depth(nv_rs_system_pm_active_depth);
+    /* Release waiters whatever the resume returned so calls fail on the device as it is
+     * instead of sleeping forever; a failed resume leaves recovery pending for retry. */
+    nv_rs_gate_open(&nv_rs_procfs_suspend_closer);
+    if (status == 0) {
+        nv_rs_system_power_state = NV_RS_POWER_STATE_RUNNING;
+        nv_rs_system_pm_recovery_pending = false;
+    } else {
+        nv_rs_system_pm_recovery_pending = true;
+    }
+done:
+    mutex_unlock(&nv_rs_system_power_state_lock);
+    return status;
 }
 
 static int nv_rs_pmops_runtime_resume(struct device *dev);
@@ -980,6 +1296,8 @@ static int nv_rs_pmops_runtime_resume(struct device *dev)
 
     if (!owner)
         return 0;
+    if (nv_rs_gpu_owner_runtime_lost(owner))
+        return -EIO;
     gpu_id = nv_rs_pdev_gpu_id(pdev);
     quarantine_state = nv_rs_gpu_pm_quarantine_state(gpu_id);
     if (quarantine_state == NV_RS_PM_QUARANTINE_PERMANENT) {
@@ -1077,6 +1395,20 @@ static const struct dev_pm_ops nv_rs_pm_ops = {
 };
 #endif /* CONFIG_PM */
 
+#ifndef CONFIG_PM
+int nv_rs_system_pm_suspend(u32 action, u32 depth)
+{
+    (void)action;
+    (void)depth;
+    return 0;
+}
+
+int nv_rs_system_pm_resume(void)
+{
+    return 0;
+}
+#endif
+
 /* Match stock 580.178.04 nv_pci_shutdown (nvidia/nv-pci.c:786-816): detach
  * modeset first (nvidia_modeset_remove), keep Bus Master enabled while the
  * bounded runtime-worker stop cleanly unloads any active GSP session, then
@@ -1101,6 +1433,15 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     bool worker_stopped = true;
     dev_err(&pdev->dev, "nvidia_rs: PCIe AER error detected (state=%d)\n", state);
+    if (nv_rs_gpu_owner_is_gp107(owner) && state != pci_channel_io_normal) {
+        bool permanent = state == pci_channel_io_perm_failure;
+
+        /* Join the software worker without touching frozen BARs or config space. */
+        nv_rs_gpu_owner_set_aer_recovering(owner, true);
+        worker_stopped = nv_rs_gpu_owner_stop_frozen_runtime(owner, permanent);
+        return worker_stopped && !permanent ? PCI_ERS_RESULT_NEED_RESET
+                                            : PCI_ERS_RESULT_DISCONNECT;
+    }
     /* Contain DMA immediately before waiting on the runtime worker, bound the
      * wait so PCIe AER receives the recovery decision promptly, and reassert
      * Bus Master clear afterward in case an in-flight bring-up re-enabled it. */
@@ -1119,7 +1460,7 @@ static pci_ers_result_t nv_rs_aer_error_detected(struct pci_dev *pdev,
         worker_stopped = nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
     }
     pci_clear_master(pdev);
-    if (state == pci_channel_io_perm_failure)
+    if (!nv_rs_gpu_owner_gp107_runtime_retired(owner) || state == pci_channel_io_perm_failure)
         return PCI_ERS_RESULT_DISCONNECT;
     /* Refuse slot reset if the runtime worker did not retire before the
      * deadline so the PCI core never resets the device while the worker can
@@ -1145,6 +1486,14 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
     u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
     u32 quarantine_state;
 
+    if (nv_rs_gpu_owner_runtime_lost(owner) ||
+        !nv_rs_gpu_owner_gp107_runtime_retired(owner)) {
+        /* A link or slot reset does not prove that the quarantined PMU
+         * and channel state has been reset. Keep its backing pinned. */
+        nv_rs_gpu_owner_stop_frozen_runtime(owner, true);
+        pci_clear_master(pdev);
+        return PCI_ERS_RESULT_DISCONNECT;
+    }
     /* An admitted diagnostic open can still be on its way to reserving a boot slot. */
     if (!owner || !nv_rs_gpu_owner_wait_diagnostic_open(owner, 10000)) {
         pci_clear_master(pdev);
@@ -1291,6 +1640,43 @@ static const struct pci_device_id nv_rs_ids[] = {
       .class_mask = 0xff0000 },
     {0}
 };
+static ssize_t prepare_remove_store(struct device *dev,
+                                    struct device_attribute *attr,
+                                    const char *buf, size_t count)
+{
+    int status;
+
+    if (!sysfs_streq(buf, "1"))
+        return -EINVAL;
+    status = nv_rs_gpu_owner_prepare_remove(dev_get_drvdata(dev));
+    if (status)
+        return status;
+    return count;
+}
+static DEVICE_ATTR_WO(prepare_remove);
+
+static struct attribute *nv_rs_attrs[] = {
+    &dev_attr_prepare_remove.attr,
+    NULL,
+};
+
+static umode_t nv_rs_attrs_visible(struct kobject *kobj, struct attribute *attr, int index)
+{
+    struct device *dev = kobj_to_dev(kobj);
+
+    return nv_rs_gpu_owner_is_gp107(dev_get_drvdata(dev)) ? attr->mode : 0;
+}
+
+static const struct attribute_group nv_rs_attr_group = {
+    .attrs = nv_rs_attrs,
+    .is_visible = nv_rs_attrs_visible,
+};
+
+static const struct attribute_group *nv_rs_dev_groups[] = {
+    &nv_rs_attr_group,
+    NULL,
+};
+
 /* No MODULE_DEVICE_TABLE: do not autoload/compete for devices by product list. */
 /* `echo 0000:01:00.0 > /sys/bus/pci/drivers/nvidia_rs/release_retained`: resets an unbound GPU by FLR and then frees
  * the memory that failed teardowns kept from it, whose module pins make rmmod fail (stock divergence SD-49). Root
@@ -1358,6 +1744,7 @@ static struct pci_driver nv_rs_driver = {
 #endif
     .shutdown = nv_rs_shutdown,
     .err_handler = &nv_rs_err_handlers,
+    .dev_groups = nv_rs_dev_groups,
     .groups = nv_rs_driver_groups,
 #ifdef CONFIG_PM
     .driver.pm = &nv_rs_pm_ops,

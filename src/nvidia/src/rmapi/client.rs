@@ -769,6 +769,15 @@ pub trait SystemView {
     fn force_p2p(&self) -> u32 {
         FORCE_P2P_DEFAULT
     }
+    /// PCIe P2P behind a translating IOMMU (`p2p_iommu`): 0 = disabled, 1 = identity map,
+    /// 2 = `dma_map_resource` IOVA.
+    fn p2p_iommu(&self) -> u32 {
+        0
+    }
+    /// Whether the kernel layer has mapped the peer BARs of `gpu_id`'s IOMMU domain.
+    fn p2p_iommu_ready(&self, _gpu_id: u32) -> bool {
+        false
+    }
     /// Whether raw-BAR PCIe P2P is permitted between `gpu_a` and `gpu_b` (`force_p2p` enabled
     /// and neither peer sits behind a translating IOMMU).
     fn pcie_p2p_allowed(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
@@ -2088,6 +2097,87 @@ pub(crate) mod tests {
         assert_eq!(get(&buf, 0x84), 0x1b);
         assert_eq!(get(&buf, 0x9c + 4), 0);
         assert_eq!(get(&buf, 0x9c + 8), 0);
+    }
+
+    #[test]
+    fn p2p_caps_follow_pcie_p2p_allowed_for_translating_iommu_mapping() {
+        struct TwoGpusIommu {
+            allow: bool,
+        }
+        impl SystemView for TwoGpusIommu {
+            fn probed(&self, _: usize) -> Option<ProbedGpu> {
+                None
+            }
+            fn attached(&self, index: usize) -> Option<AttachedGpu> {
+                let ids = [0x0100, 0x0200];
+                ids.get(index).map(|&gpu_id| AttachedGpu {
+                    gpu_id,
+                    gpu_instance: index as u32,
+                    device_instance: index as u32,
+                    subdevice_instance: 0,
+                    board_id: 0,
+                    numa_id: INVALID_ID,
+                    sli_status: 0,
+                    flags: IdFlags::default(),
+                })
+            }
+            fn imex_channel_count(&self) -> u32 {
+                0
+            }
+            fn force_p2p(&self) -> u32 {
+                FORCE_P2P_DEFAULT
+            }
+            fn p2p_iommu(&self) -> u32 {
+                1
+            }
+            fn p2p_iommu_ready(&self, _gpu_id: u32) -> bool {
+                self.allow
+            }
+            fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
+                (self.force_p2p() & FORCE_P2P_DEFAULT) != 0
+                    && gpu_a != gpu_b
+                    && self.p2p_iommu() != 0
+                    && self.p2p_iommu_ready(gpu_a)
+                    && self.p2p_iommu_ready(gpu_b)
+            }
+            fn nvlink_link_mask(&self, _local_gpu: u32, _remote_gpu: u32) -> u8 {
+                0
+            }
+        }
+        // Mapping not ready: PCIe P2P stays disabled behind a translating IOMMU.
+        let mut buf = [0u8; 8348];
+        put(&mut buf, 0, 0x0100);
+        put(&mut buf, 4, 0x0200);
+        put(&mut buf, 0x80, 2);
+        assert_eq!(
+            p2p_get_caps_v2(&TwoGpusIommu { allow: false }, &mut buf),
+            status::OK
+        );
+        assert_eq!(get(&buf, 0x84), 0);
+        assert_eq!(get(&buf, 0x9c + 4), INVALID_ID);
+
+        // Mapping ready: 0x47 (READ|WRITE|PCI|BAR1), peer ids filled, caps matrix 0x47.
+        assert_eq!(
+            p2p_get_caps_v2(&TwoGpusIommu { allow: true }, &mut buf),
+            status::OK
+        );
+        assert_eq!(get(&buf, 0x84), 0x47);
+        assert_eq!(get(&buf, 0x9c + 4), 0);
+        assert_eq!(get(&buf, 0x9c + 8), 0);
+
+        let mut mat = [0u8; 1352];
+        put(&mut mat, 0, 2);
+        put(&mut mat, 4, 0);
+        put(&mut mat, 8, 0x0100);
+        put(&mut mat, 12, 0x0200);
+        assert_eq!(
+            p2p_caps_matrix(&TwoGpusIommu { allow: true }, &mut mat),
+            status::OK
+        );
+        assert_eq!(get(&mat, 72), 0x67);
+        assert_eq!(get(&mat, 72 + 4), 0x47);
+        assert_eq!(get(&mat, 72 + 4 * 8), 0x47);
+        assert_eq!(get(&mat, 72 + 4 * 9), 0x67);
     }
 
     #[test]

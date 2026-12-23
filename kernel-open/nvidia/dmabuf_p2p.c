@@ -55,6 +55,7 @@ struct nv_rs_dmabuf_priv {
     u64 total_size;
     u64 filled_size;
     bool allow_mmap;
+    bool may_sleep;
     bool revoked;
     /* live importer mappings (map_dma_buf not yet unmapped); a revoke waits for 0 */
     u32 mapped;
@@ -423,7 +424,17 @@ out_unlock:
  * may have been bound again since the caller chose it. -EAGAIN asks the caller to wake its binding. */
 static int nv_rs_dmabuf_pm_hold(struct nv_rs_dmabuf_priv *priv)
 {
-    int rc = nv_rs_pci_dev_power_get_if_active(priv->pdev);
+    int rc;
+
+    if (priv->may_sleep) {
+        /* Raw BAR1 export runs in a sleepable context: wait for the GPU to be
+         * active so the export owns a runtime-PM reference before publishing. */
+        if (nv_rs_pci_dev_power_get(priv->pdev) < 0)
+            return -ENODEV;
+        priv->pm_held = true;
+        return 0;
+    }
+    rc = nv_rs_pci_dev_power_get_if_active(priv->pdev);
 
     /* Negative: runtime PM is disabled, so there is nothing to hold, unless its error recovery is
      * about to enable it again. */
@@ -695,7 +706,8 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
     const struct nv_rs_dmabuf_extent *extents,
     u32 num_extents,
     const struct nv_rs_dmabuf_pin *pins,
-    u32 num_pins)
+    u32 num_pins,
+    bool may_sleep)
 {
     DEFINE_DMA_BUF_EXPORT_INFO(exp_info);
     struct nv_rs_dmabuf_priv *priv;
@@ -740,6 +752,7 @@ static struct dma_buf *nv_rs_dmabuf_create_internal(
     priv->total_size = total_size;
     priv->filled_size = batch_size;
     priv->allow_mmap = allow_mmap;
+    priv->may_sleep = may_sleep;
     has_dyn_bar1 = nv_rs_dmabuf_pins_have_dyn_bar1(pins, num_pins);
     priv->has_dyn_bar1 = has_dyn_bar1;
     memcpy(priv->extents, extents, (size_t)num_extents * sizeof(*extents));
@@ -819,7 +832,7 @@ struct dma_buf *nv_rs_dmabuf_export_create(struct pci_dev *pdev,
         return ERR_PTR(-EINVAL);
     return nv_rs_dmabuf_create_internal(pdev, owner, h_client, gpu_id, total_objects,
                                         total_size, allow_mmap, extents, num_extents, pins,
-                                        num_pins);
+                                        num_pins, false);
 }
 
 int nv_rs_dmabuf_reserve_fd(struct nv_rs_dmabuf_pending *pending, struct dma_buf *dmabuf)
@@ -1147,7 +1160,7 @@ struct dma_buf *nv_rs_dmabuf_export_bar1(struct pci_dev *pdev,
     ext.bar1_phys = bar1_start + (resource_size_t)bar1_offset;
     ext.size = size;
 
-    return nv_rs_dmabuf_create_internal(pdev, 0, 0, 0, 1, size, false, &ext, 1, NULL, 0);
+    return nv_rs_dmabuf_create_internal(pdev, 0, 0, 0, 1, size, false, &ext, 1, NULL, 0, true);
 }
 EXPORT_SYMBOL(nv_rs_dmabuf_export_bar1);
 

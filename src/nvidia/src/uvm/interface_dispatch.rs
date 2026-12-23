@@ -520,6 +520,9 @@ impl<S: PmaStorage> PmaRanges<S> {
 struct RegisteredGpu {
     desc: UvmGpuDescriptor,
     refcount: u32,
+    /// False after the GPU was released (deactivated/removed): the slot is freed once its
+    /// refcount reaches 0, or reclaimed earlier when no UVM reference remains.
+    live: bool,
     pma_floor: u64,
     pma_next_phys: u64,
     /// End of the PMA frame window (`set_gpu_pma_window`): `pma_alloc_pages` hands out no frame
@@ -716,6 +719,7 @@ struct AddressSpaceSlot {
     user_client: u32,
     user_va_space: u32,
     owner: BridgeOwner,
+    has_cached_sysmem: bool,
 }
 
 impl AddressSpaceSlot {
@@ -1007,6 +1011,7 @@ struct DupedHandleSlot {
     owner: BridgeOwner,
     /// Kernel memory pin, or zero in the educational guest.
     pin: u32,
+    cached_sysmem_gpu: Option<u32>,
 }
 
 #[allow(dead_code)]
@@ -1117,6 +1122,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if let Some(idx) = self.find_gpu_index(&desc.uuid) {
             if let Some(slot) = self.gpus[idx].as_mut() {
                 slot.desc = desc;
+                slot.live = true;
                 return Ok(idx);
             }
         }
@@ -1125,6 +1131,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                 *slot = Some(RegisteredGpu {
                     desc,
                     refcount: 0,
+                    live: true,
                     pma_floor: self.pma_floor,
                     pma_next_phys: self.pma_floor,
                     pma_limit: u64::MAX,
@@ -1132,7 +1139,39 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                 return Ok(idx);
             }
         }
+        // A slot released while still referenced by UVM and later dereferenced may have
+        // been left behind by an early release: reclaim the first such slot.
+        if let Some(idx) = self
+            .gpus
+            .iter()
+            .position(|slot| matches!(slot, Some(gpu) if !gpu.live && gpu.refcount == 0))
+        {
+            self.gpus[idx] = Some(RegisteredGpu {
+                desc,
+                refcount: 0,
+                live: true,
+                pma_floor: self.pma_floor,
+                pma_next_phys: self.pma_floor,
+                pma_limit: u64::MAX,
+            });
+            return Ok(idx);
+        }
         Err(NV_ERR_INSUFFICIENT_RESOURCES)
+    }
+
+    /// Releases the probed entry of a deactivated/removed GPU: with no UVM reference left the
+    /// slot is freed at once; otherwise it is freed by the last `unregister_gpu`.
+    pub fn release_probed_gpu(&mut self, uuid: &[u8; 16]) {
+        if let Some(idx) = self.find_gpu_index(uuid) {
+            let mut free = false;
+            if let Some(gpu) = self.gpus[idx].as_mut() {
+                gpu.live = false;
+                free = gpu.refcount == 0;
+            }
+            if free {
+                self.gpus[idx] = None;
+            }
+        }
     }
 
     fn find_gpu_index(&self, uuid: &[u8; 16]) -> Option<usize> {
@@ -1182,8 +1221,13 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     /// `nvUvmInterfaceUnregisterGpu` (`nv_uvm_interface.c:189-196`).
     pub fn unregister_gpu(&mut self, uuid: &[u8; 16]) {
         if let Some(idx) = self.find_gpu_index(uuid) {
+            let mut free = false;
             if let Some(gpu) = self.gpus[idx].as_mut() {
                 gpu.refcount = gpu.refcount.saturating_sub(1);
+                free = gpu.refcount == 0 && !gpu.live;
+            }
+            if free {
+                self.gpus[idx] = None;
             }
         }
     }
@@ -1588,6 +1632,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     user_client: 0,
                     user_va_space: 0,
                     owner: BridgeOwner::default(),
+                    has_cached_sysmem: false,
                 });
                 let (time0_offset, time1_offset) = if g.bar0_vaddr != 0 {
                     // Exact per-family NV_USERMODE_TIME_0 / TIME_1 offsets:
@@ -2128,6 +2173,24 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             Ok(g) => *g,
             Err(st) => return st,
         };
+        if g.family == ArchFamily::Pascal && g.gpu_arch == 0x130 && g.gpu_implementation == 0 {
+            // GP100 PCIe: the stock CE_GET_ALL_CAPS answer (CE0 0x0364 SYSMEM_READ, CE1 0x0368
+            // SYSMEM_WRITE, CE2 0x0361 GRCE, present 0x07); nothing for LCE 3..5.
+            let common = ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P;
+            for (idx, slot) in caps.copy_engine_caps.iter_mut().enumerate() {
+                let flags = match idx {
+                    0 => common | ce_cap_bits::SYSMEM_READ,
+                    1 => common | ce_cap_bits::SYSMEM_WRITE,
+                    2 => common | ce_cap_bits::GRCE,
+                    _ => 0,
+                };
+                *slot = UvmGpuCopyEngineCaps {
+                    flags,
+                    ce_pce_mask: if flags != 0 { 1u32 << idx } else { 0 },
+                };
+            }
+            return NvStatus::OK;
+        }
         // GV11B has four LCEs (`rmapi::gpu::ce_all_caps_for_arch`, architecture 0x150) and
         // no NVLink, so none of them is an NVLink P2P engine.
         let integrated_volta = g.gpu_arch == ARCH_VOLTA2;
@@ -2747,6 +2810,57 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .map(|c| c.va_space_handle)
     }
 
+    /// Records that `va_space` / `duped_handle` mapped GPU-cacheable system memory on `gpu_id`
+    /// so unmap (`free_duped_handle`) and teardown (`unset_page_directory` /
+    /// `address_space_destroy`) evict that GPU's L2 before the backing pages are released.
+    pub fn mark_cached_sysmem_mapping(&mut self, va_space: u64, duped_handle: u32, gpu_id: u32) {
+        for slot in self.address_spaces.iter_mut().flatten() {
+            if slot.handle == va_space {
+                slot.has_cached_sysmem = true;
+                break;
+            }
+        }
+        for slot in self.duped_handles.iter_mut().flatten() {
+            if slot.handle == duped_handle {
+                slot.cached_sysmem_gpu = Some(gpu_id);
+                break;
+            }
+        }
+    }
+
+    /// Returns the GPU ID whose L2 must be evicted when `duped_handle` is freed, if any.
+    pub fn duped_handle_cached_sysmem_gpu(&self, device: u64, duped_handle: u32) -> Option<u32> {
+        self.duped_handles
+            .iter()
+            .flatten()
+            .find(|h| h.device_handle == device && h.handle == duped_handle)
+            .and_then(|h| h.cached_sysmem_gpu)
+    }
+
+    /// Returns the GPU ID whose L2 must be evicted when `va_space` is torn down, if it ever
+    /// built cached system-memory PTEs.
+    pub fn vas_cached_sysmem_gpu(&self, va_space: u64) -> Option<u32> {
+        let vas = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|s| s.handle == va_space && s.has_cached_sysmem)?;
+        Some(
+            self.device_hw_ids(vas.device_handle)
+                .map_or(0, |(gid, _)| gid),
+        )
+    }
+
+    /// Clears `has_cached_sysmem` on `va_space` once its GPU L2 eviction has completed.
+    pub fn clear_vas_cached_sysmem(&mut self, va_space: u64) {
+        for slot in self.address_spaces.iter_mut().flatten() {
+            if slot.handle == va_space {
+                slot.has_cached_sysmem = false;
+                return;
+            }
+        }
+    }
+
     /// `(va_space_handle, user_client, user_channel)` of a retained user channel after `check` gives OK.
     pub fn retained_channel_info(
         &self,
@@ -2835,6 +2949,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     user_object: user_memory,
                     owner,
                     pin,
+                    cached_sysmem_gpu: None,
                 });
                 return Ok(handle);
             }
@@ -4239,6 +4354,55 @@ mod tests {
     use crate::gpu::multi_gpu::{arch_nvlink_uvm_type, nvlink_line_rate_mbps};
 
     #[test]
+    fn released_gpu_slot_is_reusable_and_a_referenced_one_is_not() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        for i in 0..MAX_UVM_GPUS as u8 {
+            let uuid = [i + 1; 16];
+            let desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+            assert_eq!(reg.add_probed_gpu(desc), Ok(usize::from(i)));
+        }
+        let seventeenth = [0xee; 16];
+        assert_eq!(
+            reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(seventeenth)),
+            Err(NV_ERR_INSUFFICIENT_RESOURCES)
+        );
+        // Updating an existing UUID succeeds even with every slot occupied.
+        let first = [1u8; 16];
+        assert_eq!(
+            reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb(first)),
+            Ok(0)
+        );
+        // A released slot with no UVM reference is reusable by the next GPU.
+        reg.release_probed_gpu(&[2u8; 16]);
+        assert_eq!(
+            reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100(
+                seventeenth,
+                0x1db1 << 16,
+                16 << 30
+            )),
+            Ok(1)
+        );
+        // A slot still referenced by UVM survives release until its last unregister.
+        let referenced = [3u8; 16];
+        reg.register_gpu(&referenced).unwrap();
+        reg.release_probed_gpu(&referenced);
+        assert_eq!(reg.gpu_refcount(&referenced), 1);
+        assert_eq!(
+            reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb([0xef; 16])),
+            Err(NV_ERR_INSUFFICIENT_RESOURCES)
+        );
+        reg.unregister_gpu(&referenced);
+        assert_eq!(reg.find_gpu_index(&referenced), None);
+        assert_eq!(
+            reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb([0xef; 16])),
+            Ok(2)
+        );
+        // Re-adding a released UUID brings the entry back live.
+        reg.add_probed_gpu(UvmGpuDescriptor::tesla_v100_32gb([4u8; 16]))
+            .unwrap();
+    }
+
+    #[test]
     fn duped_memory_rechecks_user_handles_and_returns_its_pin() {
         let mut reg = UvmInterfaceRegistry::new(false, false);
         let uuid = [0x31; 16];
@@ -4993,6 +5157,32 @@ mod tests {
         assert_eq!(reg.query_caps(d0), Err(NV_ERR_INVALID_OBJECT_HANDLE));
         reg.deregister_uvm_ops();
         assert!(!reg.uvm_callbacks_registered());
+    }
+
+    #[test]
+    fn gp100_copy_engine_caps_match_stock_pcie_answer() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut gp100 = UvmGpuDescriptor::tesla_v100_32gb([0x31u8; 16]);
+        gp100.family = ArchFamily::Pascal;
+        gp100.gpu_arch = 0x130;
+        gp100.gpu_implementation = 0x0;
+        reg.add_probed_gpu(gp100).unwrap();
+        let (sess, _) = reg.session_create().unwrap();
+        let dev = reg.device_create(sess, &gp100.uuid).unwrap();
+        let caps = reg.query_copy_engines_caps(dev).unwrap();
+        let common = ce_cap_bits::SUPPORTED | ce_cap_bits::SYSMEM | ce_cap_bits::P2P;
+        assert_eq!(
+            caps.copy_engine_caps[0].flags,
+            common | ce_cap_bits::SYSMEM_READ
+        );
+        assert_eq!(
+            caps.copy_engine_caps[1].flags,
+            common | ce_cap_bits::SYSMEM_WRITE
+        );
+        assert_eq!(caps.copy_engine_caps[2].flags, common | ce_cap_bits::GRCE);
+        for cap in &caps.copy_engine_caps[3..] {
+            assert_eq!((cap.flags, cap.ce_pce_mask), (0, 0));
+        }
     }
 
     #[test]
@@ -6511,5 +6701,47 @@ mod tests {
         assert_eq!(lower, [8 * GIB]);
         assert_eq!(reg.pma_free_pages(device, &lower, GIB), NvStatus::OK);
         assert_eq!(reg.pma_free_pages(device, &upper, PAGE_2M), NvStatus::OK);
+    }
+
+    #[test]
+    fn bridge_tracks_cached_sysmem_mapping_gpu_for_unmap_and_teardown() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let mut gpu_a = UvmGpuDescriptor::tesla_v100_32gb([0xa1; 16]);
+        gpu_a.gpu_id = 0x1100;
+        let mut gpu_b = UvmGpuDescriptor::tesla_v100_32gb([0xb2; 16]);
+        gpu_b.gpu_id = 0x2200;
+        reg.add_probed_gpu(gpu_a).unwrap();
+        reg.add_probed_gpu(gpu_b).unwrap();
+
+        let (sess, _) = reg.session_create().unwrap();
+        let dev_a = reg.device_create(sess, &[0xa1; 16]).unwrap();
+        let dev_b = reg.device_create(sess, &[0xb2; 16]).unwrap();
+        let (vas_a, _) = reg
+            .address_space_create(dev_a, 0x1000_0000, 0x1000_0000, false)
+            .unwrap();
+        let (vas_b, _) = reg
+            .address_space_create(dev_b, 0x1000_0000, 0x1000_0000, false)
+            .unwrap();
+        let dup_b = reg
+            .dup_memory(dev_b, 0xc1d0_0001, 0x4001, BridgeOwner::default(), 0)
+            .unwrap();
+
+        assert_eq!(reg.duped_handle_cached_sysmem_gpu(dev_b, dup_b), None);
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), None);
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_a), None);
+
+        reg.mark_cached_sysmem_mapping(vas_b, dup_b, 0x2200);
+        assert_eq!(
+            reg.duped_handle_cached_sysmem_gpu(dev_b, dup_b),
+            Some(0x2200)
+        );
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), Some(0x2200));
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_a), None);
+
+        assert_eq!(reg.free_duped_handle(dev_b, dup_b).0, NvStatus::OK);
+        assert_eq!(reg.duped_handle_cached_sysmem_gpu(dev_b, dup_b), None);
+
+        reg.clear_vas_cached_sysmem(vas_b);
+        assert_eq!(reg.vas_cached_sysmem_gpu(vas_b), None);
     }
 }

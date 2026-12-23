@@ -1061,20 +1061,26 @@ pub struct Gp100Inputs {
     pub pmu_debug_word: u32,
     /// Register 0x10a108, the PMU configuration word.
     pub pmu_hwcfg: u32,
+    /// Mark GPCCS and FECS for lazy bootstrap (`GP100_LAZY_GRAPHICS`): the PMU RTOS then
+    /// bootstraps them on request instead of the HS ACR, as Nouveau does whenever an LS RTOS
+    /// owns the WPR (gm200_acr_wpr_build: `lazy_bootstrap = rtos && id != rtos`).
+    pub lazy_graphics: bool,
 }
 
 /// The PMU owns the bootstrap (Falcon id 0) and is not lazy itself.
-const GP100_PMU: Policy = Policy {
+pub const GP100_POLICY: Policy = Policy {
     bootstrap_owner: BootstrapOwner::None,
     falcon_3a2: false,
     owner_513: false,
 };
 /// FECS and GPCCS are lazy: the ACR leaves them alone and the PMU firmware starts them when it is
 /// asked to. Nouveau sets the same bit for every Falcon but the RTOS (`gm200_acr_wpr_build`).
-const GP100_GRAPHICS: Policy = Policy {
+pub const GP100_LAZY_GRAPHICS: Policy = Policy {
     falcon_3a2: true,
-    ..GP100_PMU
+    ..GP100_POLICY
 };
+const GP100_PMU: Policy = GP100_POLICY;
+const GP100_GRAPHICS: Policy = GP100_LAZY_GRAPHICS;
 
 /// Scratch bytes `compose_gp100_into` needs for this container.
 pub fn gp100_scratch_bytes(pack: &Pack<'_>) -> Result<usize, Error> {
@@ -1131,6 +1137,7 @@ fn gp100_pmu_loader(layout: &[u8], image_bytes: u32, hwcfg: u32) -> Result<Loade
 /// out: they are not needed to start graphics. All three clients are required, so a missing
 /// signature is an error and never a smaller image.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub fn compose_gp100_into(
     pack: &Pack<'_>,
     inputs: &Gp100Inputs,
@@ -1138,6 +1145,7 @@ pub fn compose_gp100_into(
     scratch: &mut [u8],
     output: &mut [u8],
     composed: &mut Composed,
+    pmu_loader_out: &mut Option<Loader>,
 ) -> Result<(), Error> {
     if scratch.len() < gp100_scratch_bytes(pack)? {
         return Err(Error::Scratch);
@@ -1148,6 +1156,7 @@ pub fn compose_gp100_into(
         record(pack, GP100_RECORDS.pmu.image)?.header.decoded_size,
         inputs.pmu_hwcfg,
     )?;
+    *pmu_loader_out = Some(pmu_loader);
     let mut fecs = None;
     let mut gpccs = None;
     decode_and_plan(
@@ -1188,15 +1197,20 @@ fn compose_gp100_clients(
     let pmu_arguments = dmem_bytes(inputs.pmu_hwcfg)
         .checked_sub(gv100::PMU_ARGUMENT_BYTES)
         .ok_or(Error::Layout(pmu_records.layout))?;
+    let graphics = if inputs.lazy_graphics {
+        GP100_GRAPHICS
+    } else {
+        GP100_PMU
+    };
     let mut gpccs = Client {
-        entry: Entry::from_plan(gpccs, GP100_GRAPHICS),
+        entry: Entry::from_plan(gpccs, graphics),
         image: Image::Assembled(gpccs),
         dma_context: 0,
         arguments: None,
         required: true,
     };
     let mut fecs = Client {
-        entry: Entry::from_plan(fecs, GP100_GRAPHICS),
+        entry: Entry::from_plan(fecs, graphics),
         image: Image::Assembled(fecs),
         dma_context: 0,
         arguments: None,
