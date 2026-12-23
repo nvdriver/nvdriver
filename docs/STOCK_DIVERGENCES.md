@@ -583,3 +583,15 @@ a new entry starts at SD-26.
 - **Suspect it when**: Policy counts differ after reconfiguration or an extended envelope or GPIO route refuses replay.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy`, `pwr_policy_gpio`, `visit_pmgr_gpio`).
 - **Status**: Open. The full class 0x29 payload matches all three ROM-matched stock captures.
+
+## VBIOS BIT token admission
+
+### SD-84 — BIT directory entries with `data_ptr == 0` are skipped
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv037435rm` (`0x262690..0x2626a8`) passes a token's raw `data_ptr` straight to `_nv060179rm` -> `_nv000068rm` (`0x24d519..0x24d54e`), which checks `data_ptr + packed_size <= image_size` without testing `data_ptr == 0`.
+- **nvdriver**: Shared `find_bit_token_with` skips any matching BIT directory entry with `data_ptr == 0` on both the VBIOS slice (`Vbios`) and PROM (`nvml_ctrl`) paths before applying the last-valid-wins rule.
+- **Why**: Offset `0` of every PCI option ROM is the `0x55 0xaa` ROM header, never a valid BIT token payload; rejecting `0` prevents a zeroed/unpopulated directory pointer from aliasing the ROM header.
+- **Stock's likely reason**: Guess: stock trusts VBIOS build tools not to emit a zero `data_ptr` on active BIT directory entries.
+- **Suspect it when**: A synthetic or corrupted ROM places a BIT token payload at image offset `0` and both slice and PROM parsers skip it.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`find_bit_token_with`, comment `stock divergence SD-84`).
+- **Status**: Open.

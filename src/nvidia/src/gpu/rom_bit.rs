@@ -659,7 +659,7 @@ pub fn parse_bit_display_ptrs(
 /// Computes `offset + header_size + entry_size * entry_count` when all arithmetic
 /// is overflow-free and the resulting exclusive end fits within `rom_len`.
 #[inline]
-fn table_extent_end(
+pub(crate) fn table_extent_end(
     rom_len: usize,
     offset: usize,
     header_size: usize,
@@ -718,42 +718,53 @@ pub fn table_entry_offset(
         .checked_add(entry_size.checked_mul(index)?)
 }
 
-/// Returns `true` iff `rom` contains a structurally valid, checksum-verified BIT header
-/// at `offset`.
-///
-/// Requires:
-/// - signature `0xff, 0xb8, b'B', b'I', b'T', 0x00`;
-/// - `header_size >= 12` and `token_size >= 6`;
-/// - the entire header plus token directory (`header_size + token_size * token_entries`)
-///   fits inside `rom` without overflow;
-/// - the 8-bit wrapping sum of `rom[offset..offset + header_size]` equals `0`.
-pub fn is_valid_bit_header_at(rom: &[u8], offset: usize) -> bool {
-    let Some(end12) = offset.checked_add(12) else {
-        return false;
-    };
-    let Some(hdr) = rom.get(offset..end12) else {
-        return false;
-    };
-    if crate::le::idx::u16(hdr, 0) != 0xb8ff || crate::le::idx::u32(hdr, 2) != 0x0054_4942 {
-        return false;
+/// Structural layout of a validated BIT directory header (`_nv037435rm`, `"1w1d1w4b"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BitDirHeader {
+    pub offset: usize,
+    pub header_size: usize,
+    pub token_size: usize,
+    pub token_count: usize,
+}
+
+/// Validates a BIT header at `bit_offset`: signature `ff b8 "BIT" 00`, `header_size >= 12`,
+/// `token_size >= 6`, directory inside `rom_len`, and 8-bit header checksum `== 0`.
+pub(crate) fn validate_bit_header_with(
+    rd_u8: &mut impl FnMut(usize) -> Option<u8>,
+    offset: usize,
+    rom_len: usize,
+) -> Option<BitDirHeader> {
+    if offset.checked_add(12)? > rom_len {
+        return None;
     }
-    let header_size = usize::from(hdr[8]);
-    let token_size = usize::from(hdr[9]);
-    let token_entries = usize::from(hdr[10]);
+    for (k, &want) in b"\xff\xb8BIT\0".iter().enumerate() {
+        if rd_u8(offset + k)? != want {
+            return None;
+        }
+    }
+    let header_size = usize::from(rd_u8(offset + 8)?);
+    let token_size = usize::from(rd_u8(offset + 9)?);
+    let token_count = usize::from(rd_u8(offset + 10)?);
     if header_size < 12 || token_size < 6 {
-        return false;
+        return None;
     }
-    let Some(table) = table_slice(rom, offset, header_size, token_size, token_entries) else {
-        return false;
-    };
-    let Some(full_hdr) = table.get(..header_size) else {
-        return false;
-    };
+    table_extent_end(rom_len, offset, header_size, token_size, token_count)?;
     let mut sum = 0u8;
-    for &b in full_hdr {
-        sum = sum.wrapping_add(b);
+    for k in 0..header_size {
+        sum = sum.wrapping_add(rd_u8(offset + k)?);
     }
-    sum == 0
+    (sum == 0).then_some(BitDirHeader {
+        offset,
+        header_size,
+        token_size,
+        token_count,
+    })
+}
+
+/// Returns `true` iff `rom` contains a structurally valid, checksum-verified BIT header
+/// at `offset` ([`validate_bit_header_with`]).
+pub fn is_valid_bit_header_at(rom: &[u8], offset: usize) -> bool {
+    validate_bit_header_with(&mut |at| rom.get(at).copied(), offset, rom.len()).is_some()
 }
 
 /// Scans `rom` (including offsets beyond 4 KiB) for the first offset satisfying

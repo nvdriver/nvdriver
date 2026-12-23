@@ -169,6 +169,115 @@ pub(super) fn pmu_rom_offset(len: usize, pointer: u32, base: u32, expansion: u32
     (p < len).then_some(p)
 }
 
+fn read_u16_with(rd_u8: &mut impl FnMut(usize) -> Option<u8>, at: usize) -> Option<u16> {
+    Some(u16::from(rd_u8(at)?) | (u16::from(rd_u8(at.checked_add(1)?)?) << 8))
+}
+
+/// Admitted BIT directory token payload span `(data_ptr, data_size)` inside a VBIOS/PROM image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BitTokenSpan {
+    pub data_ptr: usize,
+    pub data_size: usize,
+}
+
+/// Locates the last valid BIT entry matching `(id, version)` over any byte reader (`_nv037435rm`
+/// `0x261158..0x261277`, `0x262690..0x2626a8`; `_nv000068rm` `0x24d519..0x24d54e`): 6..=7 B
+/// uses 16-bit `data_ptr`, `>= 8` B uses 32-bit raw `data_ptr`, failed/null/OOB entries are
+/// skipped and the last valid match wins (`gr_level::bit_perf_table_438`).
+pub(crate) fn find_bit_token_with(
+    rd_u8: &mut impl FnMut(usize) -> Option<u8>,
+    hdr: super::rom_bit::BitDirHeader,
+    rom_len: usize,
+    id: u8,
+    version: u8,
+) -> Option<BitTokenSpan> {
+    if hdr.token_size < 6 {
+        return None;
+    }
+    super::rom_bit::table_extent_end(
+        rom_len,
+        hdr.offset,
+        hdr.header_size,
+        hdr.token_size,
+        hdr.token_count,
+    )?;
+    let dir_base = hdr.offset + hdr.header_size;
+    let mut found = None;
+    for i in 0..hdr.token_count {
+        let entry = dir_base + i * hdr.token_size;
+        if rd_u8(entry)? != id || rd_u8(entry + 1)? != version {
+            continue;
+        }
+        let data_size = usize::from(read_u16_with(rd_u8, entry + 2)?);
+        let lo = u32::from(read_u16_with(rd_u8, entry + 4)?);
+        let raw_ptr = if hdr.token_size >= 8 {
+            lo | (u32::from(read_u16_with(rd_u8, entry + 6)?) << 16)
+        } else {
+            lo
+        };
+        // stock divergence SD-84: skip null directory `data_ptr == 0` so a zeroed entry cannot
+        // alias the PCI ROM header at offset 0.
+        let Some(p) = usize::try_from(raw_ptr).ok().filter(|&p| p != 0) else {
+            continue;
+        };
+        if p.checked_add(data_size).is_some_and(|e| e <= rom_len) {
+            found = Some(BitTokenSpan {
+                data_ptr: p,
+                data_size,
+            });
+        }
+    }
+    found
+}
+
+/// Max entry count for RM/PMU Fan 2.x `BOARDOBJGRP_E32` tables.
+pub const MAX_FAN_SLOTS: usize = 32;
+
+/// Validated VBIOS Fan 2.x v1.x table header shared by slice (`Vbios`) and PROM (`nvml_ctrl`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FanTableHeader {
+    pub ptr: usize,
+    pub header_size: usize,
+    pub entry_size: usize,
+    pub count: usize,
+}
+
+impl FanTableHeader {
+    /// Validates a v1.x Fan table header at `ptr` (`0x1x`, `hdr >= 4`, `esz >= min_esz`,
+    /// `count <= MAX_FAN_SLOTS`, full extent inside `rom_len`).
+    pub fn read_with(
+        rd_u8: &mut impl FnMut(usize) -> Option<u8>,
+        ptr: usize,
+        rom_len: usize,
+        min_esz: usize,
+    ) -> Option<Self> {
+        if ptr.checked_add(4)? > rom_len {
+            return None;
+        }
+        let (ver, hsz, esz, cnt) = (
+            rd_u8(ptr)?,
+            usize::from(rd_u8(ptr + 1)?),
+            usize::from(rd_u8(ptr + 2)?),
+            usize::from(rd_u8(ptr + 3)?),
+        );
+        if (ver & 0xf0) != 0x10 || hsz < 4 || esz < min_esz || cnt > MAX_FAN_SLOTS {
+            return None;
+        }
+        super::rom_bit::table_extent_end(rom_len, ptr, hsz, esz, cnt)?;
+        Some(Self {
+            ptr,
+            header_size: hsz,
+            entry_size: esz,
+            count: cnt,
+        })
+    }
+
+    /// Byte offset of entry `slot`, or `None` when `slot >= self.count`.
+    pub fn entry_offset(&self, slot: usize) -> Option<usize> {
+        (slot < self.count).then(|| self.ptr + self.header_size + slot * self.entry_size)
+    }
+}
+
 /// A VBIOS image with its BIT 'P' (v2) data located.
 #[derive(Clone, Copy)]
 pub struct Vbios<'a> {
@@ -180,62 +289,103 @@ pub struct Vbios<'a> {
     /// `expansion` (`gr_level::vbios_expansion`; strict `>` as in `gr_level::vbios_overrides`).
     base: u32,
     expansion: u32,
+    /// `true` only when constructed via [`Self::new_validated`] (validated BIT signature,
+    /// header size, directory bounds, and 8-bit header checksum).
+    bit_header_validated: bool,
 }
 
 impl<'a> Vbios<'a> {
     /// `bit`: offset of the BIT header (`rom_bit::locate`).
     pub fn new(rom: &'a [u8], bit: u32, base: u32, expansion: u32) -> Option<Self> {
-        let bit = bit as usize;
-        let header_size = usize::from(*rom.get(bit + 8)?);
-        let token_size = usize::from(*rom.get(bit + 9)?);
-        let tokens = usize::from(*rom.get(bit + 10)?);
-        if !(6..8).contains(&token_size) {
-            return None;
-        }
-        let mut i = 0;
-        while i < tokens {
-            let t = bit + header_size + token_size * i;
-            if *rom.get(t)? == 0x50 && *rom.get(t + 1)? == 2 {
-                // BIT token: id, version, data size (u16), data pointer (u16).
-                let size = usize::from(u16::from_le_bytes([*rom.get(t + 2)?, *rom.get(t + 3)?]));
-                let data = usize::from(u16::from_le_bytes([*rom.get(t + 4)?, *rom.get(t + 5)?]));
-                return Some(Self {
-                    rom,
-                    p: data,
-                    p_len: size,
-                    base,
-                    expansion,
-                });
-            }
-            i += 1;
-        }
-        None
+        let off = bit as usize;
+        let hdr = crate::gpu::rom_bit::BitDirHeader {
+            offset: off,
+            header_size: usize::from(*rom.get(off.checked_add(8)?)?),
+            token_size: usize::from(*rom.get(off.checked_add(9)?)?),
+            token_count: usize::from(*rom.get(off.checked_add(10)?)?),
+        };
+        Self::from_header(rom, hdr, base, expansion, false)
     }
 
-    fn b(&self, at: usize) -> Option<u8> {
+    /// Strict constructor requiring a validated BIT header (`rom_bit::validate_bit_header_with`)
+    /// plus an admitted `BIT 'P'` v2 token span.
+    pub fn new_validated(rom: &'a [u8], bit: u32, base: u32, expansion: u32) -> Option<Self> {
+        let hdr = super::rom_bit::validate_bit_header_with(
+            &mut |at| rom.get(at).copied(),
+            bit as usize,
+            rom.len(),
+        )?;
+        Self::from_header(rom, hdr, base, expansion, true)
+    }
+
+    fn from_header(
+        rom: &'a [u8],
+        hdr: super::rom_bit::BitDirHeader,
+        base: u32,
+        expansion: u32,
+        bit_header_validated: bool,
+    ) -> Option<Self> {
+        let s = find_bit_token_with(&mut |at| rom.get(at).copied(), hdr, rom.len(), 0x50, 2)?;
+        Some(Self {
+            rom,
+            p: s.data_ptr,
+            p_len: s.data_size,
+            base,
+            expansion,
+            bit_header_validated,
+        })
+    }
+
+    pub const fn bit_header_validated(&self) -> bool {
+        self.bit_header_validated
+    }
+    pub const fn len(&self) -> usize {
+        self.rom.len()
+    }
+    pub const fn is_empty(&self) -> bool {
+        self.rom.is_empty()
+    }
+    pub fn b(&self, at: usize) -> Option<u8> {
         self.rom.get(at).copied()
     }
-    fn u16(&self, at: usize) -> Option<u16> {
-        Some(u16::from_le_bytes([self.b(at)?, self.b(at + 1)?]))
+    pub fn u16(&self, at: usize) -> Option<u16> {
+        le::get::u16(self.rom, at)
     }
-    fn u32(&self, at: usize) -> Option<u32> {
-        Some(u32::from_le_bytes([
-            self.b(at)?,
-            self.b(at + 1)?,
-            self.b(at + 2)?,
-            self.b(at + 3)?,
-        ]))
+    pub fn u32(&self, at: usize) -> Option<u32> {
+        le::get::u32(self.rom, at)
     }
     fn remap(&self, pointer: u32) -> Option<usize> {
         pmu_rom_offset(self.rom.len(), pointer, self.base, self.expansion)
     }
-    /// BIT 'P' table pointer at `slot` (byte offset into the 'P' data). A slot outside
-    /// the token's declared data size is absent, not read from whatever follows it.
-    fn table(&self, slot: usize) -> Option<usize> {
+    /// Raw 32-bit BIT 'P' table pointer at `slot` (byte offset into 'P' data); `None` past `p_len`.
+    pub fn table_raw(&self, slot: usize) -> Option<u32> {
         if slot.checked_add(4)? > self.p_len {
             return None;
         }
-        self.remap(self.u32(self.p + slot)?)
+        self.u32(self.p.checked_add(slot)?)
+    }
+    fn table(&self, slot: usize) -> Option<usize> {
+        self.remap(self.table_raw(slot)?)
+    }
+    /// BIT 'P' table pointer at `slot`: `Some(None)` = explicit zero, `None` = truncated/OOB.
+    pub fn table_opt(&self, slot: usize) -> Option<Option<usize>> {
+        let raw = self.table_raw(slot)?;
+        if raw == 0 {
+            return Some(None);
+        }
+        self.remap(raw).map(Some)
+    }
+    /// DCB 4.0–4.2 GPIO table offset (`DCB+0x0a`): `Some(None)` = absent, `None` = malformed/OOB.
+    pub fn dcb_gpio_table(&self) -> Option<Option<usize>> {
+        if self.u16(0x36)? == 0 {
+            return Some(None);
+        }
+        let dcb = self.pmgr_dcb()?;
+        let gpio = usize::from(le::get::u16(dcb, 0x0a)?);
+        if gpio == 0 {
+            return Some(None);
+        }
+        (gpio < self.rom.len()).then_some(Some(gpio))
     }
     fn pmgr_dcb(&self) -> Option<&'a [u8]> {
         let dcb = usize::from(self.u16(0x36)?);
@@ -2454,3 +2604,59 @@ pub fn parse_volt_config(vb: &Vbios<'_>) -> Option<VbiosVoltConfig> {
 #[cfg(test)]
 #[path = "gv100_pmu_tables_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod bit_admission_tests {
+    use super::*;
+    extern crate std;
+    use std::vec;
+
+    #[test]
+    fn vbios_table_opt_dcb_gpio_and_fan_header_cap() {
+        let mut rom = vec![0u8; 0x800];
+        rom[..6].copy_from_slice(b"\xff\xb8BIT\0");
+        rom[7..11].copy_from_slice(&[1, 12, 6, 1]);
+        rom[11] = rom[..11].iter().fold(0u8, |a, &b| a.wrapping_sub(b));
+        rom[12..18].copy_from_slice(&[b'P', 2, 0x5c, 0, 0x00, 0x02]);
+        rom[0x250..0x258].copy_from_slice(&[0x00, 0x09, 0, 0, 0x10, 0x03, 0, 0]); // OOB, >base
+        let vb = Vbios::new_validated(&rom, 0, 0x300, 0x40).unwrap();
+        assert!(vb.bit_header_validated() && vb.len() == rom.len() && !vb.is_empty());
+        assert!(!Vbios::new(&rom, 0, 0x300, 0x40)
+            .unwrap()
+            .bit_header_validated());
+        assert_eq!(
+            (
+                vb.table_opt(0x5c),
+                vb.table_opt(0x58),
+                vb.table_opt(0x50),
+                vb.table_opt(0x54)
+            ),
+            (None, Some(None), None, Some(Some(0x350)))
+        );
+        let gpio = |r: &[u8]| Vbios::new_validated(r, 0, 0x300, 0)?.dcb_gpio_table();
+        assert_eq!(gpio(&rom), Some(None));
+        rom[0x36..0x38].copy_from_slice(&0x100u16.to_le_bytes());
+        rom[0x100..0x10a].copy_from_slice(&[0x41, 23, 0, 0, 0, 0, 0xcb, 0xbd, 0xdc, 0x4e]);
+        assert_eq!(gpio(&rom), Some(None));
+        rom[0x10a..0x10c].copy_from_slice(&0x400u16.to_le_bytes());
+        assert_eq!(gpio(&rom), Some(Some(0x400)));
+        rom[0x10a..0x10c].copy_from_slice(&0x800u16.to_le_bytes());
+        assert_eq!(gpio(&rom), None);
+        rom[0x106] ^= 1;
+        assert_eq!(gpio(&rom), None);
+
+        let mut ft = vec![0u8; 0x100 + 4 + MAX_FAN_SLOTS * 0x16];
+        ft[0x100..0x104].copy_from_slice(&[0x10, 4, 0x16, MAX_FAN_SLOTS as u8]);
+        let rd =
+            |r: &[u8], n| FanTableHeader::read_with(&mut |a| r.get(a).copied(), 0x100, n, 0x16);
+        let hdr = rd(&ft, ft.len()).expect("count=32");
+        assert_eq!(
+            (hdr.entry_offset(31), hdr.entry_offset(32)),
+            (Some(0x104 + 31 * 0x16), None)
+        );
+        assert_eq!(rd(&ft, ft.len() - 1), None);
+        ft.resize(0x100 + 4 + (MAX_FAN_SLOTS + 1) * 0x16, 0);
+        ft[0x103] = (MAX_FAN_SLOTS + 1) as u8;
+        assert_eq!(rd(&ft, ft.len()), None);
+    }
+}

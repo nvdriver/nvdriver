@@ -114,13 +114,30 @@ fn prom_u8(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u8 {
     ((w >> ((off & 3) * 8)) & 0xff) as u8
 }
 
-/// Scans the first 4 KiB of the PROM for a usable BIT header
-/// (`ff b8 "BIT" 00`) and returns `(bit_offset, header_bytes, token_bytes, token_count)`.
-///
-/// `verify` selects the callers' contract: the unchecked path stops at the first
-/// signature whose sizes are unusable, while the checksummed path skips it and keeps
-/// scanning until it finds a header whose `hdr_sz` bytes sum to zero.
-fn prom_bit_scan(rd32: &mut impl FnMut(u64) -> u32, verify: bool) -> Option<(u32, u32, u32, u32)> {
+#[inline(always)]
+fn prom_byte_opt(rd32: &mut impl FnMut(u64) -> u32, off: usize) -> Option<u8> {
+    (off < PROM_BYTES as usize).then(|| prom_u8(rd32, off as u32))
+}
+
+fn prom_bit_dir_header_checked(
+    rd32: &mut impl FnMut(u64) -> u32,
+) -> Option<crate::gpu::rom_bit::BitDirHeader> {
+    for off in 0..=0x1000 - 12 {
+        if prom_u8(rd32, off as u32) == 0xff {
+            let mut rd = |at| prom_byte_opt(rd32, at);
+            if let Some(h) =
+                crate::gpu::rom_bit::validate_bit_header_with(&mut rd, off, PROM_BYTES as usize)
+            {
+                return Some(h);
+            }
+        }
+    }
+    None
+}
+
+/// Scans the first 4 KiB of the PROM for a usable BIT header (`ff b8 "BIT" 00`); the first
+/// signature is authoritative.
+fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
     let mut off = 0u32;
     while off + 12 <= 0x1000 {
         if prom_u8(rd32, off) == 0xff
@@ -134,31 +151,13 @@ fn prom_bit_scan(rd32: &mut impl FnMut(u64) -> u32, verify: bool) -> Option<(u32
             let tok_sz = u32::from(prom_u8(rd32, off + 9));
             let tok_cnt = u32::from(prom_u8(rd32, off + 10));
             if hdr_sz < 12 || tok_sz < 6 || tok_cnt == 0 || tok_cnt > 64 {
-                if !verify {
-                    return None;
-                }
-            } else if !verify {
-                return Some((off, hdr_sz, tok_sz, tok_cnt));
-            } else if off.saturating_add(hdr_sz) <= PROM_BYTES {
-                let mut sum = 0u8;
-                let mut k = 0u32;
-                while k < hdr_sz {
-                    sum = sum.wrapping_add(prom_u8(rd32, off + k));
-                    k += 1;
-                }
-                if sum == 0 {
-                    return Some((off, hdr_sz, tok_sz, tok_cnt));
-                }
+                return None;
             }
+            return Some((off, hdr_sz, tok_sz, tok_cnt));
         }
         off += 1;
     }
     None
-}
-
-/// Finds the BIT header when its sizes are usable; the first signature is authoritative.
-fn prom_bit_header(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
-    prom_bit_scan(rd32, false)
 }
 
 /// Data pointer of the BIT token entry at `p` (16-bit, or 32-bit for 8-byte entries).
@@ -318,10 +317,16 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
     None
 }
 
-/// Finds the BIT header when its 8-bit checksum
-/// (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes, skipping unusable candidates.
+/// Finds the BIT header whose 8-bit checksum passes, skipping unusable candidates.
+#[cfg(test)]
 fn prom_bit_header_checked(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
-    prom_bit_scan(rd32, true)
+    let h = prom_bit_dir_header_checked(rd32)?;
+    Some((
+        h.offset as u32,
+        h.header_size as u32,
+        h.token_size as u32,
+        h.token_count as u32,
+    ))
 }
 
 /// Per-board P0 / Boost / CUDA_MAX clock ratings (kHz) parsed from the GPU's PROM VBIOS
@@ -558,47 +563,23 @@ struct PromPerfTables {
 
 #[inline(never)]
 fn prom_perf_tables(rd32: &mut impl FnMut(u64) -> u32) -> Option<PromPerfTables> {
-    const TOKEN_CLOCK: u8 = 0x43;
-    const TOKEN_PERF: u8 = 0x50;
-
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut *rd32)?;
+    let hdr = prom_bit_dir_header_checked(&mut *rd32)?;
     let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut *rd32);
-
-    let mut clocks_table_raw = 0u32;
-    let mut perf_table_raw = 0u32;
-    let mut vpstate_raw = 0u32;
-    let mut perf_token_ptr = 0u32;
-    let mut perf_token_size = 0u32;
-
-    let mut i = 0u32;
-    while i < tok_cnt {
-        let p = bit_off + hdr_sz + i * tok_sz;
-        i += 1;
-        let tid = prom_u8(rd32, p);
-        let tver = prom_u8(rd32, p + 1);
-        let tsize = u32::from(prom_u16(rd32, p + 2));
-        let Some(dptr) = adjust_prom_ptr(
-            prom_bit_token_pointer(rd32, p, tok_sz),
-            image0_end,
-            expansion_delta,
-        ) else {
-            continue;
-        };
-        if tsize > PROM_BYTES - dptr {
-            continue;
-        }
-        if tid == TOKEN_CLOCK && tver == 2 && tsize >= 12 {
-            clocks_table_raw = prom_u32(rd32, dptr + 0x08);
-        } else if tid == TOKEN_PERF && tver == 2 && tsize >= 4 {
-            perf_table_raw = prom_u32(rd32, dptr);
-            perf_token_ptr = dptr;
-            perf_token_size = tsize;
-            if tsize >= 0x3c {
-                vpstate_raw = prom_u32(rd32, dptr + 0x38);
+    let clocks_table_raw = prom_bit_token_in_header(rd32, hdr, 0x43, 2)
+        .filter(|&(_, sz)| sz >= 12)
+        .map_or(0, |(dptr, _)| prom_u32(rd32, dptr + 0x08));
+    let (perf_table_raw, vpstate_raw, perf_token_ptr, perf_token_size) =
+        match prom_bit_token_in_header(rd32, hdr, 0x50, 2) {
+            Some((p, sz)) if sz >= 4 => {
+                let vp = if sz >= 0x3c {
+                    prom_u32(rd32, p + 0x38)
+                } else {
+                    0
+                };
+                (prom_u32(rd32, p), vp, p, sz)
             }
-        }
-    }
-
+            _ => (0, 0, 0, 0),
+        };
     Some(PromPerfTables {
         clocks_table_raw,
         perf_table_raw,
@@ -4383,31 +4364,12 @@ use crate::gpu::gv100_pmu_tables::sign_extend_volt_22 as sign_extend_volt_v50_22
 /// with no stack ROM buffer.
 #[inline(never)]
 pub fn read_prom_vbios_volt_pwm_v50(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosVoltPwmV50> {
-    const TOKEN_PERF: u8 = 0x50;
     const VOLT_DEV_SLOT: u32 = 0x0c;
     const HEADER_MIN_BYTES: u32 = 26;
     const REGULATOR_MODE_PWM: u8 = 3;
 
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_scan(&mut rd32, true)?;
-    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut rd32);
-    let mut i = 0u32;
-    while i < tok_cnt {
-        let p = bit_off + hdr_sz + i * tok_sz;
-        i += 1;
-        if prom_u8(&mut rd32, p) != TOKEN_PERF || prom_u8(&mut rd32, p + 1) != 2 {
-            continue;
-        }
-        let size = u32::from(prom_u16(&mut rd32, p + 2));
-        let Some(dptr) = adjust_prom_ptr(
-            prom_bit_token_pointer(&mut rd32, p, tok_sz),
-            image0_end,
-            expansion_delta,
-        ) else {
-            continue;
-        };
-        if size > PROM_BYTES - dptr || size < VOLT_DEV_SLOT + 4 {
-            continue;
-        }
+    let (dptr, size, image0_end, expansion_delta) = prom_bit_perf_v2_token(&mut rd32)?;
+    if size >= VOLT_DEV_SLOT + 4 {
         let raw_ptr = prom_u32(&mut rd32, dptr + VOLT_DEV_SLOT);
         let ptr = adjust_prom_ptr(raw_ptr, image0_end, expansion_delta)?;
         if ptr.checked_add(HEADER_MIN_BYTES)? > PROM_BYTES {
@@ -4682,46 +4644,39 @@ pub fn read_prom_vbios_fan_cooler_built(mut rd32: impl FnMut(u64) -> u32) -> Opt
     coolers.fan_coolers_built(&mut rd32)
 }
 
-/// The data pointer and size of the first BIT `'P'` version 2 token whose data lies inside the
-/// PROM window, with the expansion-ROM image-0 end and delta used to adjust table pointers.
-///
-/// [`prom_perf_tables`] finds the same token, but it also reads the BIT `'C'` clock token. On the
-/// ACPI `_ROM` path a failed page read anywhere marks the whole read as failed. So that loop is not
-/// shared: a failure in the unrelated clock table must not discard the VOLT 3.x classification.
+/// Last valid BIT `'P'` v2 token in PROM + expansion `(image0_end, delta)` for payload pointers.
+/// Shares [`prom_bit_token_in_header`] with [`prom_perf_tables`] without reading BIT `'C'`.
 fn prom_bit_perf_v2_token(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
-    const TOKEN_PERF: u8 = 0x50;
-
-    prom_bit_token(rd32, TOKEN_PERF, 2)
+    prom_bit_token(rd32, 0x50, 2)
 }
 
-/// [`prom_bit_perf_v2_token`] for any BIT token id and data version.
+fn prom_bit_token_in_header(
+    rd32: &mut impl FnMut(u64) -> u32,
+    hdr: crate::gpu::rom_bit::BitDirHeader,
+    id: u8,
+    version: u8,
+) -> Option<(u32, u32)> {
+    let mut rd = |at| prom_byte_opt(rd32, at);
+    let s = crate::gpu::gv100_pmu_tables::find_bit_token_with(
+        &mut rd,
+        hdr,
+        PROM_BYTES as usize,
+        id,
+        version,
+    )?;
+    Some((s.data_ptr as u32, s.data_size as u32))
+}
+
+/// [`prom_bit_perf_v2_token`] for any `(id, version)` via shared `find_bit_token_with`.
 fn prom_bit_token(
     rd32: &mut impl FnMut(u64) -> u32,
     id: u8,
     version: u8,
 ) -> Option<(u32, u32, u32, u32)> {
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut *rd32)?;
+    let hdr = prom_bit_dir_header_checked(&mut *rd32)?;
     let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut *rd32);
-    let mut i = 0u32;
-    while i < tok_cnt {
-        let p = bit_off + hdr_sz + i * tok_sz;
-        i += 1;
-        if prom_u8(rd32, p) != id || prom_u8(rd32, p + 1) != version {
-            continue;
-        }
-        let size = u32::from(prom_u16(rd32, p + 2));
-        let Some(dptr) = adjust_prom_ptr(
-            prom_bit_token_pointer(rd32, p, tok_sz),
-            image0_end,
-            expansion_delta,
-        ) else {
-            continue;
-        };
-        if size <= PROM_BYTES - dptr {
-            return Some((dptr, size, image0_end, expansion_delta));
-        }
-    }
-    None
+    let (dptr, size) = prom_bit_token_in_header(rd32, hdr, id, version)?;
+    Some((dptr, size, image0_end, expansion_delta))
 }
 
 /// The common header of VBIOS `BIT 'P'` v2 group tables (VOLT 3.x rail/device/policy tables and
@@ -4841,14 +4796,16 @@ impl PerfGroupTable {
         self.any_entry_type(rd32, |t| (1..=5).contains(&t))
     }
 
-    /// `_nv000199rm` -> `_nv013029rm`: version `0x1x`, header size 4 or more, entry size `0x16`
-    /// or more (`0x40` otherwise; `> 0x19` still decodes the common 25-byte prefix and advances
-    /// by `entry_size`, as seen on Pascal `esz=0x1a`). Entry types 1 (`ACTIVE`) and 2
-    /// (`ACTIVE_PWM`) build a cooler; type 0 (`INVALID`) and other types are skipped.
+    /// `_nv000199rm` -> `_nv013029rm` via shared `FanTableHeader::read_with` (v1.x, `hsz >= 4`,
+    /// `esz >= 0x16`, `count <= 32`). Entry types 1 (`ACTIVE`) and 2 (`ACTIVE_PWM`) build a cooler.
     fn fan_coolers_built(&self, rd32: &mut impl FnMut(u64) -> u32) -> Option<bool> {
-        if self.version & 0xf0 != 0x10 || self.header_size < 4 || self.entry_size < 0x16 {
-            return None;
-        }
+        let mut rd = |at| prom_byte_opt(rd32, at);
+        crate::gpu::gv100_pmu_tables::FanTableHeader::read_with(
+            &mut rd,
+            self.ptr as usize,
+            PROM_BYTES as usize,
+            0x16,
+        )?;
         self.any_entry_type(rd32, |t| t == 1 || t == 2)
     }
 }
@@ -4861,33 +4818,13 @@ impl PerfGroupTable {
 /// policy and a class above 9 rejects the table).
 #[inline(never)]
 pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<PwrLimits> {
-    const TOKEN_PERF: u8 = 0x50;
     const PWR_POLICY_SLOT: u32 = 0x2c;
 
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header_checked(&mut rd32)?;
-    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut rd32);
-
-    let mut pwr_policy_raw = 0u32;
-    let mut i = 0u32;
-    while i < tok_cnt {
-        let p = bit_off + hdr_sz + i * tok_sz;
-        i += 1;
-        if prom_u8(&mut rd32, p) != TOKEN_PERF || prom_u8(&mut rd32, p + 1) != 2 {
-            continue;
-        }
-        let tsize = u32::from(prom_u16(&mut rd32, p + 2));
-        let Some(dptr) = adjust_prom_ptr(
-            prom_bit_token_pointer(&mut rd32, p, tok_sz),
-            image0_end,
-            expansion_delta,
-        ) else {
-            continue;
-        };
-        if tsize > PROM_BYTES - dptr || tsize < PWR_POLICY_SLOT + 4 {
-            continue;
-        }
-        pwr_policy_raw = prom_u32(&mut rd32, dptr + PWR_POLICY_SLOT);
+    let (dptr, tsize, image0_end, expansion_delta) = prom_bit_perf_v2_token(&mut rd32)?;
+    if tsize < PWR_POLICY_SLOT + 4 {
+        return None;
     }
+    let pwr_policy_raw = prom_u32(&mut rd32, dptr + PWR_POLICY_SLOT);
 
     let ptr = adjust_prom_ptr(pwr_policy_raw, image0_end, expansion_delta)?;
     if ptr.checked_add(4)? > PROM_BYTES {
@@ -4957,14 +4894,10 @@ pub struct VbiosIna3221 {
 /// reads with no stack ROM buffer.
 #[inline(never)]
 pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosIna3221> {
-    const TOKEN_PERF: u8 = 0x50;
     const PWR_SENSORS_SLOT: u32 = 0x28;
     const DCB_SIGNATURE: u32 = 0x4edc_bdcb;
     const PWR_DEV_CLASS_I2C: u8 = 0x01;
     const I2C_DEV_TYPE_INA3221: u8 = 0x4e;
-
-    let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_scan(&mut rd32, true)?;
-    let (image0_end, expansion_delta) = prom_expansion_rom_delta(&mut rd32);
 
     // 1. Locate DCB 4.x header (`0x36`), I2C port table (`DCB+0x04`), and I2C devices (`DCB+0x12`).
     let dcb = u32::from(prom_u16(&mut rd32, 0x36));
@@ -5008,24 +4941,8 @@ pub fn read_prom_vbios_ina3221(mut rd32: impl FnMut(u64) -> u32) -> Option<Vbios
     let secondary_i2c_port = u32::from(prom_u8(&mut rd32, i2c_ports + 5) & 0x0f);
 
     // 2. Locate Power Sensors / Devices Table v2.0 at `BIT 'P'` slot `0x28`.
-    let mut i = 0u32;
-    while i < tok_cnt {
-        let p = bit_off + hdr_sz + i * tok_sz;
-        i += 1;
-        if prom_u8(&mut rd32, p) != TOKEN_PERF || prom_u8(&mut rd32, p + 1) != 2 {
-            continue;
-        }
-        let size = u32::from(prom_u16(&mut rd32, p + 2));
-        let Some(dptr) = adjust_prom_ptr(
-            prom_bit_token_pointer(&mut rd32, p, tok_sz),
-            image0_end,
-            expansion_delta,
-        ) else {
-            continue;
-        };
-        if size > PROM_BYTES - dptr || size < PWR_SENSORS_SLOT + 4 {
-            continue;
-        }
+    let (dptr, size, image0_end, expansion_delta) = prom_bit_perf_v2_token(&mut rd32)?;
+    if size >= PWR_SENSORS_SLOT + 4 {
         let raw_ptr = prom_u32(&mut rd32, dptr + PWR_SENSORS_SLOT);
         let ptr = adjust_prom_ptr(raw_ptr, image0_end, expansion_delta)?;
         if ptr.checked_add(4)? > PROM_BYTES {
@@ -7264,6 +7181,90 @@ mod tests {
         ] {
             assert_eq!(read_prom_vbios_fan_cooler_built(prom_reader(&prom)), None);
         }
+    }
+
+    #[test]
+    fn prom_bit_token_and_fan_cooler_table_match_slice_admission() {
+        extern crate std;
+        use crate::gpu::gv100_pmu_tables::Vbios;
+        let make_prom = |tok_sz: u8, tokens: &[(u8, u8, u16, u32)], ok: bool| {
+            let mut prom = std::vec![0u8; 0xd00];
+            bit_header_at(&mut prom, 0x1b0, 12, tok_sz, tokens.len() as u8, ok);
+            for (i, &(id, ver, sz, ptr)) in tokens.iter().enumerate() {
+                let p = 0x1bc + i * usize::from(tok_sz);
+                let (pb, n) = (ptr.to_le_bytes(), if tok_sz >= 8 { 4 } else { 2 });
+                prom[p..p + 4].copy_from_slice(&[id, ver, sz as u8, (sz >> 8) as u8]);
+                prom[p + 4..p + 4 + n].copy_from_slice(&pb[..n]);
+            }
+            // Active BIT 'P' at 0x400 -> cooler 0x500 (type 2); passive at 0x480 -> 0x540 (type 0).
+            prom[0x458..0x45c].copy_from_slice(&0x500u32.to_le_bytes());
+            prom[0x4d8..0x4dc].copy_from_slice(&0x540u32.to_le_bytes());
+            prom[0x500..0x505].copy_from_slice(&[0x10, 4, 0x16, 1, 2]);
+            prom[0x540..0x545].copy_from_slice(&[0x10, 4, 0x16, 1, 0]);
+            prom
+        };
+        let built = |p: &[u8]| read_prom_vbios_fan_cooler_built(prom_reader(p));
+        let (p_act, p_pas) = ((b'P', 2, 0x60, 0x400), (b'P', 2, 0x60, 0x480));
+        let (p_null, p_oob) = ((b'P', 2, 0x60, 0), (b'P', 2, 0x60, PROM_BYTES - 0x20));
+        let cases: &[(u8, &[(u8, u8, u16, u32)], bool, Option<bool>, Option<usize>)] = &[
+            (6, &[p_null], true, None, None),
+            (8, &[p_null], true, None, None),
+            (6, &[p_null, p_act], true, Some(true), Some(0x500)),
+            (8, &[p_oob, p_act], true, Some(true), Some(0x500)),
+            (6, &[p_pas, p_act], true, Some(true), Some(0x500)),
+            (6, &[p_act, p_pas], true, Some(false), Some(0x540)),
+            (8, &[p_act, p_oob], true, Some(true), Some(0x500)),
+            (6, &[p_act], false, None, None),
+        ];
+        let slot = |v: Option<Vbios<'_>>| v.and_then(|v| v.table_opt(0x58).flatten());
+        for &(tok_sz, tokens, ok, want, want_ptr) in cases {
+            let prom = make_prom(tok_sz, tokens, ok);
+            let len = prom.len() as u32;
+            assert_eq!(built(&prom), want);
+            assert_eq!(slot(Vbios::new_validated(&prom, 0x1b0, len, 0)), want_ptr);
+            assert_eq!(
+                slot(Vbios::new(&prom, 0x1b0, len, 0)),
+                if ok { want_ptr } else { Some(0x500) }
+            );
+        }
+        // Unified token_count > 64 (65 tokens) and raw directory ptr in expansion ROM.
+        let mut toks65 = std::vec![(b'M', 1, 4, 0x500); 65];
+        toks65[64] = p_act;
+        let prom65 = make_prom(6, &toks65, true);
+        assert_eq!(built(&prom65), Some(true));
+        assert!(Vbios::new_validated(&prom65, 0x1b0, prom65.len() as u32, 0).is_some());
+        let mut exp = make_prom(6, &[(b'P', 2, 0x60, 0x800)], true);
+        for (o, p, blks, fl) in [
+            (0usize, 0x40u16, 3u16, [0u8, 0]),
+            (0x600, 0x20, 2, [3, 0x80]),
+        ] {
+            exp[o..o + 2].copy_from_slice(&[0x55, 0xaa]);
+            exp[o + 0x18..o + 0x1a].copy_from_slice(&p.to_le_bytes());
+            let pc = o + usize::from(p);
+            exp[pc..pc + 4].copy_from_slice(b"PCIR");
+            exp[pc + 0x10..pc + 0x12].copy_from_slice(&blks.to_le_bytes());
+            exp[pc + 0x14..pc + 0x16].copy_from_slice(&fl);
+        }
+        let pt = prom_perf_tables(&mut prom_reader(&exp)).unwrap();
+        let tok = prom_bit_perf_v2_token(&mut prom_reader(&exp)).unwrap();
+        assert_eq!((pt.perf_token_ptr, tok.0), (0x800, 0x800));
+
+        // Fan Cooler Table 32-entry cap parity: 32 accepted (slot 31 active), 33 rejected.
+        let mut prom = make_prom(6, &[p_act], true);
+        prom[0x500..0x504].copy_from_slice(&[0x10, 4, 0x16, 32]);
+        prom[0x504..0x504 + 32 * 0x16].fill(0);
+        assert_eq!(built(&prom), Some(false));
+        prom[0x504 + 31 * 0x16] = 2;
+        assert_eq!(built(&prom), Some(true));
+        prom[0x503] = 33;
+        assert_eq!(built(&prom), None);
+        // Declared extent past PROM_BYTES rejected even when entry 0 is active.
+        let near = PROM_BYTES - 0x20;
+        let mut big = std::vec![0u8; PROM_BYTES as usize];
+        big[..prom.len()].copy_from_slice(&prom);
+        big[0x458..0x45c].copy_from_slice(&near.to_le_bytes());
+        big[near as usize..near as usize + 5].copy_from_slice(&[0x10, 4, 0x16, 2, 2]);
+        assert_eq!(built(&big), None);
     }
 
     #[test]
