@@ -5643,16 +5643,27 @@ typedef int32_t s32;
 #define pr_warn(...) ((void)0)
 #define pr_warn_ratelimited pr_warn
 static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;
+static int *tracked_commit_lock = NULL;
+static u32 commit_lock_acquires = 0U;
 static int *commit_lock_hook_target = NULL;
 static u32 *commit_lock_hook_dpy_ptr = NULL;
 static u32 commit_lock_hook_dpy_val = 0U;
+static bool *commit_lock_hook_removing_ptr = NULL;
 static void mutex_lock(int *m) {{
     assert(*m == 0);
     *m = 1;
-    if (m == commit_lock_hook_target && commit_lock_hook_dpy_ptr) {{
-        *commit_lock_hook_dpy_ptr = commit_lock_hook_dpy_val;
+    if (m == tracked_commit_lock)
+        commit_lock_acquires++;
+    if (m == commit_lock_hook_target) {{
+        if (commit_lock_hook_dpy_ptr) {{
+            *commit_lock_hook_dpy_ptr = commit_lock_hook_dpy_val;
+            commit_lock_hook_dpy_ptr = NULL;
+        }}
+        if (commit_lock_hook_removing_ptr) {{
+            *commit_lock_hook_removing_ptr = true;
+            commit_lock_hook_removing_ptr = NULL;
+        }}
         commit_lock_hook_target = NULL;
-        commit_lock_hook_dpy_ptr = NULL;
     }}
 }}
 static void mutex_unlock(int *m) {{ assert(*m == 1); *m = 0; }}
@@ -5953,7 +5964,9 @@ int main(void) {{
     assert(dev.heads[0].hw_cursor_handle_id == 0x42ULL && dev.heads[0].hw_cursor_w == 64U);
 
     /* 2. Second file without ownership MUST be refused (-EPERM) on cursor-off and SET_LUT,
-     * pushing nothing to the Core channel and leaving cached cursor/LUT state untouched. */
+     * pushing nothing to the Core channel, never waiting on commit_lock, and leaving cached
+     * cursor/LUT state untouched. */
+    tracked_commit_lock = &dev.commit_lock;
     u8 cur_buf[52];
     memset(cur_buf, 0, sizeof(cur_buf));
     u32 cur_req[4] = {{ 1U, 1U, 0U, 0U }};
@@ -5961,9 +5974,11 @@ int main(void) {{
     struct nv_rs_kms_ioctl_params cur_p = {{ .address = (u64)(uintptr_t)cur_buf, .size = sizeof(cur_buf) }};
     u32 put_before = dev.core_put;
     u32 kicks_before = core_kickoff_calls;
+    u32 commit_locks_before = commit_lock_acquires;
     assert(call_set_cursor_image(&f_other, &dev, &cur_p) == -EPERM);
     assert(dev.core_put == put_before);
     assert(core_kickoff_calls == kicks_before);
+    assert(commit_lock_acquires == commit_locks_before);
     assert(cursor_push_calls == 1U);
     assert(dev.heads[0].hw_cursor_handle_id == 0x42ULL && dev.heads[0].hw_cursor_w == 64U);
 
@@ -5975,6 +5990,7 @@ int main(void) {{
     assert(call_set_lut(&f_other, &dev, &lut_p) == -EPERM);
     assert(dev.core_put == put_before);
     assert(core_kickoff_calls == kicks_before);
+    assert(commit_lock_acquires == commit_locks_before);
     assert(dev.heads[0].lut_seq == 0U);
 
     /* 3. Owner turns cursor off via NVKMS SET_CURSOR_IMAGE(surface=0): Core cursor-off runs and
@@ -6005,7 +6021,9 @@ int main(void) {{
     u32 lut_head1_req[3] = {{ 1U, 1U, 1U }};
     memcpy(lut_head1_buf, lut_head1_req, sizeof(lut_head1_req));
     struct nv_rs_kms_ioctl_params lut_head1_p = {{ .address = (u64)(uintptr_t)lut_head1_buf, .size = sizeof(lut_head1_buf) }};
+    commit_locks_before = commit_lock_acquires;
     assert(call_set_lut(&f_perm, &dev, &lut_head1_p) == -EPERM);
+    assert(commit_lock_acquires == commit_locks_before);
     assert(dev.heads[1].lut_seq == 0U);
 
     dev.heads[0].hw_dpy_id = 2U;
@@ -6021,12 +6039,22 @@ int main(void) {{
     assert(call_set_lut(&f_perm, &dev, &lut_p) == 0);
     assert(dev.heads[0].lut_seq == 3U);
 
-    /* 7. GPU-removal early admission cutoff: once dev.removing is set (before slot revocation),
-     * authorized cursor-off and SET_LUT calls must return -ENODEV without polling/kicking Core. */
-    dev.removing = true;
+    /* 7. GPU-removal cutoff:
+     * (a) Removal racing between authorization and commit_lock acquisition in SET_CURSOR_IMAGE
+     *     must be caught by the post-commit_lock recheck (-ENODEV, no Core push/kickoff).
+     * (b) Once dev.removing is already set (before slot revocation), authorized cursor-off and
+     *     SET_LUT calls must return -ENODEV without polling/kicking Core. */
     put_before = dev.core_put;
     kicks_before = core_kickoff_calls;
     u32 cursor_pushes_before = cursor_push_calls;
+    dev.removing = false;
+    commit_lock_hook_target = &dev.commit_lock;
+    commit_lock_hook_removing_ptr = &dev.removing;
+    assert(call_set_cursor_image(&f_owner, &dev, &cur_p) == -ENODEV);
+    assert(dev.removing == true);
+    assert(dev.core_put == put_before);
+    assert(core_kickoff_calls == kicks_before);
+    assert(cursor_push_calls == cursor_pushes_before);
     assert(call_set_cursor_image(&f_owner, &dev, &cur_p) == -ENODEV);
     assert(call_set_lut(&f_owner, &dev, &lut_p) == -ENODEV);
     assert(call_set_lut(&f_perm, &dev, &lut_p) == -ENODEV);

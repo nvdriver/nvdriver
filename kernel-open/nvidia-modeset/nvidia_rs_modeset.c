@@ -11190,6 +11190,15 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		return rc ? rc : -ENODEV;
 	}
+	/* Reject callers with no candidate ownership or head layer permission before waiting
+	 * on commit_lock so an unprivileged client cannot stall unrelated GPUs under owner_lock. */
+	if (!nv_rs_modeset_is_owner_locked(f, dev) &&
+	    nv_rs_nvkms_perm_has_head((u64)(uintptr_t)f, dev->rm_device_id,
+				      req[1] - 1u, req[2], ~0u, 1u /* main layer */) == 0) {
+		mutex_unlock(&f->lock);
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+		return -EPERM;
+	}
 	/* Serialize with concurrent DRM commits before reading the head's display binding so
 	 * a delegated caller is judged against the post-commit binding and removal state. */
 	mutex_lock(&kms_dev->commit_lock);

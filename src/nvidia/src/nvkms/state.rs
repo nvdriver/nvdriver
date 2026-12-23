@@ -3361,4 +3361,25 @@ mod tests {
         assert!(p.commit_acquire(101, retry));
         assert_eq!(p.sub_owner_dpy_scope(2, 0), Some(!1));
     }
+
+    #[test]
+    fn wildcard_dpy_mask_checks_candidate_head_authority() {
+        let mut p = PermissionTable::new();
+        let mut payload = [0u8; PERM_PAYLOAD_BYTES];
+        let mut out = [0u8; PERM_PAYLOAD_BYTES];
+        // Head 0 on disp 0 granted display 1 only.
+        payload[0] = 0x01;
+        p.grant_with_authority(1, 1, 0, 101, PERM_TYPE_MODESET, &payload, false)
+            .unwrap();
+        let (_, tok) = p.acquire(2, 1, 0, 101, &mut out).unwrap();
+        assert!(p.commit_acquire(101, tok));
+        // Wildcard head_dpy_mask identifies candidate authority on head 0, but rejects
+        // ungranted head 1 and unrelated file 3.
+        assert!(p.has_head_layer_permission(2, 0, 0, 0, u32::MAX, 1));
+        assert!(!p.has_head_layer_permission(2, 0, 0, 1, u32::MAX, 1));
+        assert!(!p.has_head_layer_permission(3, 0, 0, 0, u32::MAX, 1));
+        // After revoking display 1, even wildcard candidate authority disappears.
+        p.revoke(1, 0, 1 << PERM_TYPE_MODESET, 0x01).unwrap();
+        assert!(!p.has_head_layer_permission(2, 0, 0, 0, u32::MAX, 1));
+    }
 }
