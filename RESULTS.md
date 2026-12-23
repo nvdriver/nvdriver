@@ -1201,3 +1201,10 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   method 0 (SET_OBJECT) have NO callback (status 0x30, plain resume).
   Our poll service is equivalent to stock for these traps; libcuda's
   re-trap loop therefore means bundle fetch itself fails in its ctx.
+
+### Probe55 (f465ce9b, module 2026-12-23-1638) — GPCCS load stamps differ
+- Fair-timing mid-run inst dump: GPCCS writes +0x50..0x74 at load in both
+  channels with structurally different contents (test: ctx size/magic
+  0x600dc0de at +0x74; libcuda: GP_BASE fetch descriptors, stamp
+  0xbab0cf0d). USERD aperture/VA identical. Probe56: FE MME store
+  readback for (0xb1c0/0xb197, method 0x248) in test + libcuda channels.
