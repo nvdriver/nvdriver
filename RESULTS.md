@@ -1078,3 +1078,11 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   valid-but-preserved; small PTEs carry the mappings and GPCCS load worked.
 - Probe43: skip test channels entirely (test_skip=1) — smoke-only run to
   test whether test-channel load/preempt interferes with the libcuda ctx.
+
+### Probe43 (db22f13e, module 2026-12-23-1502) — test-skip confounded
+- test_skip=1: golden OK, promote OK, but cuCtxCreate returns 999 UNKNOWN
+  immediately (no spin, no poll sweep). Activation depends on test-channel
+  side effects; interference theory untested by this route. Parked.
+- Region7 data field is not a bundle offset (max 0xffffffff).
+- Probe44: 5s delay between submit (ctx load) and doorbell in test channel
+  (idle-preempt/save-corruption discriminator).
