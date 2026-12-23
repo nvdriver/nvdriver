@@ -5920,6 +5920,15 @@ impl LiveEngine {
                                 break;
                             }
                             let td = self.rd32(0x40_0708);
+                            // Probe54: GPCCS sets RAMFC PB_HEADER bit30 for
+                            // sysmem-backed GPFIFO (libcuda only, probe53);
+                            // FE traps at SET_OBJECT under it and FIFO-toggle
+                            // service alone does not resume. Clear bit30 here.
+                            let pbh = self.pramin_read32(inst + 0x84);
+                            if pbh & 0x4000_0000 != 0 {
+                                self.pramin_write32(inst + 0x84, pbh & !0x4000_0000);
+                                self.note(0x4d58_0c13, pbh);
+                            }
                             let cur = self.rd32(0x40_0500);
                             self.wr32(0x40_0500, cur & !0x10001);
                             let intr = self.rd32(0x40_0100);

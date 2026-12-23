@@ -1167,3 +1167,11 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - Variant19: entry0 executes, verified preempt+resubmit (both return 1),
   entry1 SET_OBJECT executes and completes. Self-preempt save/restore does
   not corrupt FE state. Probe53: full instance-block dump diff.
+
+### Probe53 (4e65d60d, module 2026-12-23-1613) — PB_HEADER bit30 correlates sysmem
+- Full instance dumps: libcuda vs test differ only in phys-derived words
+  plus RAMFC+0x84 PB_HEADER bit30 (libcuda 0x60400000, test 0x20400000).
+  No writer in our code: GPCCS sets it at load for sysmem-backed GPFIFO.
+  Variant9 (privileged test) inst+0x84 = 0x20400000 (bit30 clear, passes):
+  privilege innocent; bit30 tracks sysmem GP_BASE only.
+- Probe54: clear bit30 in poll trap-service path; watch libcuda SET_OBJECT.
