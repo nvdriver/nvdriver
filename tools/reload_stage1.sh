@@ -56,7 +56,7 @@ fi
 # this point must change neither what was checked nor what is installed, loaded or restored. nvidia_rs.ko and the
 # bridge come from the repository build when present (they replace the installed ones), else from the installed ones.
 STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
-trap 'rm -rf -- "${STAGE}"' EXIT
+trap 'rm -rf -- "${STAGE}"; nv_rs_show_log' EXIT
 stage_module() { # stage_module SRC: prints the private copy's path; fails when SRC is missing or cannot be copied
     if [ -z "$1" ] || [ ! -f "$1" ] || ! cp -- "$1" "${STAGE}/$(basename -- "$1")"; then
         echo "error: cannot copy ${1:-a required module}; nothing was replaced or torn down" >&2
@@ -108,6 +108,8 @@ if [ "${NV_RS_FORM}" != 580 ]; then
         echo "       rebuild the bridge: make modeset-bridge NV_RS_MODESET_RELEASE=${DRIVER_VER}" >&2
         exit 1
     fi
+    # the checkout compiles the release in (nv_rs_desktop_release); the core this reload loads must have it too
+    nv_rs_check_core_profile "${RS_KO}" "${DRIVER_VER}" || exit 1
 fi
 # A failed teardown restores the removed modules from the files this reload installs, so the running stack must be
 # the same release. Refuse before anything is replaced when it is not (a driver update since the stack was loaded):
@@ -354,6 +356,18 @@ for ko in "${RS_KO}" "${BRIDGE_KO}"; do
         exit 1
     fi
 done
+# The modprobe mask the teardown needs (step 3) is written now, while nothing is changed yet, beside the staged modules
+# in /run, and after the teardown only renamed into /run/modprobe.d: a rename within /run needs no space, so neither
+# this run's log nor anything else that fills /run in between can make it fail.
+mkdir -p /run/modprobe.d
+cat > "${STAGE}/nvidia-rs-mask.conf" <<'MASK'
+install nvidia /bin/true
+install nvidia_uvm /bin/true
+MASK
+# Everything was checked; from here on the reload replaces the installed modules, stops the display manager and tears
+# the stack down. It runs to its end, where a failure restores the removed modules and restarts the display manager
+# (finish_recovery): an interruption between the stop and that point would leave the display manager stopped.
+nv_rs_finish_uninterrupted /run/nvidia-rs-reload.log || exit 1
 # The installed files are the verified copies, which are also the ones loaded below.
 install -d -m 0755 "${MOD_DIR}"
 install -m 0644 "${RS_KO}" "${MOD_DIR}/nvidia_rs.ko"
@@ -547,13 +561,9 @@ if [ -e /sys/module/nvidia_rs ]; then
 fi
 
 echo "=== 3. Loading Stage 1 modules ==="
-# Written after the teardown, so a reload refused before it leaves no mask behind. nvidia_rs is gone at this point:
-# a failure here leaves an incomplete stack.
-if ! { mkdir -p /run/modprobe.d && cat > /run/modprobe.d/nvidia-rs-mask.conf <<'MASK'
-install nvidia /bin/true
-install nvidia_uvm /bin/true
-MASK
-}; then
+# Put in place after the teardown, so a reload refused before it leaves no mask behind (the staged copy goes with
+# ${STAGE}). nvidia_rs is gone at this point: a failure here leaves an incomplete stack.
+if ! mv -fT -- "${STAGE}/nvidia-rs-mask.conf" /run/modprobe.d/nvidia-rs-mask.conf; then
     echo "error: cannot write the modprobe mask; the stack is incomplete" >&2
     finish_recovery 1
 fi
@@ -579,6 +589,18 @@ if command -v udevadm >/dev/null 2>&1; then
 fi
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
     ln -sf nvidia-rs-uvm /dev/nvidia-uvm || post_load_failed "creating the /dev/nvidia-uvm link failed"
+fi
+# The nvidia-caps nodes: libcuda stats and opens /dev/nvidia-caps/nvidia-cap2 (the mig/monitor capability) for the
+# AMPERE_SMC_MONITOR_SESSION it allocates at start and skips that allocation without the node. Stock's nodes leave
+# with stock's nvidia-caps major, and nvidia_rs reports DeviceFileModify 0, so nvidia-modprobe does not create them
+# either. bind_dev_nodes.sh makes them for nvidia_rs's major (and keeps /dev/nvidiactl, which is nvidia_rs's 195:255);
+# it refuses while stock nvidia-drm is loaded, so this runs before the Stage 1 modules below.
+# The outcome is checked on the nodes themselves: the helper skips the caps without an error when nvidia_rs did not
+# register nvidia-caps (/proc/driver/nvidia-caps already present, or alloc_chrdev_region failed), and set -e can stop
+# it after the first node.
+bash "${REPO_ROOT}/tools/bind_dev_nodes.sh" --bind --only nvidiactl || true
+if [ ! -c /dev/nvidia-caps/nvidia-cap1 ] || [ ! -c /dev/nvidia-caps/nvidia-cap2 ]; then
+    echo "warning: the /dev/nvidia-caps nodes are missing or incomplete; CUDA may start without its MIG monitor session" >&2
 fi
 
 for mod in nvidia_rs_modeset_bridge nvidia_modeset nvidia_drm; do

@@ -208,7 +208,8 @@ pub fn validate(
 pub struct ExpansionRomWalk {
     /// Declared byte stride of image 0 (`0` if offset 0 has no valid image header).
     pub img0_len: usize,
-    /// Sum of UEFI (`code_type == 3`) image strides encountered after image 0.
+    /// Sum of leading UEFI (`code_type == 3`) image strides encountered after
+    /// image 0 before the first non-UEFI image.
     pub uefi_skip: usize,
     /// Total declared byte extent once a terminal image (`last != 0`) is reached
     /// and every image's declared range fits inside `data`.
@@ -238,6 +239,7 @@ pub fn walk_expansion_rom(data: &[u8], honor_npde: bool) -> ExpansionRomWalk {
     let mut offset = 0u32;
     let mut max_end = 0usize;
     let mut idx = 0usize;
+    let mut seen_non_uefi = false;
     while let Ok(sig) = word(data, offset) {
         if honor_npde {
             if !is_image_signature(u32::from(sig)) {
@@ -370,8 +372,10 @@ pub fn walk_expansion_rom(data: &[u8], honor_npde: bool) -> ExpansionRomWalk {
         };
         if idx == 0 {
             walk.img0_len = stride_bytes as usize;
-        } else if ctype == 3 {
+        } else if ctype == 3 && !seen_non_uefi {
             walk.uefi_skip = walk.uefi_skip.saturating_add(stride_bytes as usize);
+        } else if ctype != 3 {
+            seen_non_uefi = true;
         }
         if stride_bytes == 0 || last != 0 {
             if honor_npde && last != 0 {
@@ -705,5 +709,72 @@ pub(super) mod tests {
             valid_pcir[0x55] = 0x80;
             assert_eq!(declared_extent(&valid_pcir), Some(512));
         }
+
+        // Trailing UEFI image (`x86 -> NVFW (0xe0) -> UEFI (0x03)`) must NOT inflate `uefi_skip`
+        // for logical offsets inside the preceding NVFW image in either BAR0 or ACPI mode.
+        let mut trailing_uefi = std::vec![0u8; 4096 * 3];
+        for (off, blocks, ctype, last) in [
+            (0usize, 8u32, 0x00u8, 0x00u8),
+            (4096, 8, 0xe0, 0x00),
+            (8192, 8, 0x03, 0x80),
+        ] {
+            put16(&mut trailing_uefi, off, 0xaa55);
+            put16(&mut trailing_uefi, off + 0x18, 0x40);
+            put32(&mut trailing_uefi, off + 0x40, 0x5249_4350);
+            put16(&mut trailing_uefi, off + 0x4a, 0x18);
+            put16(&mut trailing_uefi, off + 0x50, blocks);
+            trailing_uefi[off + 0x54] = ctype;
+            trailing_uefi[off + 0x55] = last;
+        }
+        assert_eq!(
+            walk_expansion_rom(&trailing_uefi, true),
+            ExpansionRomWalk {
+                img0_len: 4096,
+                uefi_skip: 0,
+                declared_extent: Some(12288),
+            }
+        );
+        assert_eq!(
+            walk_expansion_rom(&trailing_uefi, false),
+            ExpansionRomWalk {
+                img0_len: 4096,
+                uefi_skip: 0,
+                declared_extent: None,
+            }
+        );
+
+        // Leading + trailing UEFI (`x86 -> UEFI (4K) -> NVFW (4K) -> UEFI (4K)`) skips only the
+        // leading UEFI image preceding NVFW.
+        let mut sandwiched_nvfw = std::vec![0u8; 4096 * 4];
+        for (off, blocks, ctype, last) in [
+            (0usize, 8u32, 0x00u8, 0x00u8),
+            (4096, 8, 0x03, 0x00),
+            (8192, 8, 0xe0, 0x00),
+            (12288, 8, 0x03, 0x80),
+        ] {
+            put16(&mut sandwiched_nvfw, off, 0xaa55);
+            put16(&mut sandwiched_nvfw, off + 0x18, 0x40);
+            put32(&mut sandwiched_nvfw, off + 0x40, 0x5249_4350);
+            put16(&mut sandwiched_nvfw, off + 0x4a, 0x18);
+            put16(&mut sandwiched_nvfw, off + 0x50, blocks);
+            sandwiched_nvfw[off + 0x54] = ctype;
+            sandwiched_nvfw[off + 0x55] = last;
+        }
+        assert_eq!(
+            walk_expansion_rom(&sandwiched_nvfw, true),
+            ExpansionRomWalk {
+                img0_len: 4096,
+                uefi_skip: 4096,
+                declared_extent: Some(16384),
+            }
+        );
+        assert_eq!(
+            walk_expansion_rom(&sandwiched_nvfw, false),
+            ExpansionRomWalk {
+                img0_len: 4096,
+                uefi_skip: 4096,
+                declared_extent: None,
+            }
+        );
     }
 }

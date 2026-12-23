@@ -1,11 +1,12 @@
 //! GV100 Cold-POST / VBIOS Devinit on PMU (`_nv031121rm`, `_nv037435rm`,
 //! `_nv000287rm`, `_nv000288rm`, `_nv000286rm` → `_nv052043rm`).
 //!
-//! If `read32(0x2240c) & 2 != 0` (already POSTed, e.g., warm bare-metal boot),
-//! this is a strict no-op. If bit 1 is clear (cold PCIe FLR on VFIO attach),
-//! reads 256 KiB of PROM (`0x300000`), extracts the signed Devinit HS IMEM +
-//! DMEM/tables/scripts, packs them into two 32 KiB coherent DMA buffers, and
-//! executes them on the PMU Falcon via `acr_unload::launch_hs` (`_nv052043rm`).
+//! The caller's normal-path admission requires scratch 0 bit 0 clear and
+//! `read32(0x2240c)` bit 1 clear; this module then rechecks `0x2240c`. If that
+//! posted bit is set (e.g., warm bare-metal boot), this is a strict no-op.
+//! Otherwise it reads 256 KiB of PROM (`0x300000`), extracts signed Devinit HS
+//! IMEM + DMEM/tables/scripts, packs them into two 32 KiB coherent DMA buffers,
+//! and executes them on the PMU Falcon via `acr_unload::launch` (`_nv052043rm`).
 use core::{ffi::c_void, mem, ptr::NonNull, slice};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
@@ -45,10 +46,85 @@ const NOTE_STATUS: u32 = 0x4449_0004;
 const NOTE_ROM_SOURCE: u32 = 0x4449_0005;
 
 const DMA_BUF_BYTES: usize = 0x8000;
+
+fn pmu_cpuctl_is_halted(read: Result<u32, i32>) -> bool {
+    read.is_ok_and(|word| {
+        word != u32::MAX && word >> 20 != 0xbad && word & flcn::CPUCTL_HALTED != 0
+    })
+}
+
+fn finish_gv100_devinit_dma(
+    guard: &mut LockedGpuRegisters,
+    dma: LinuxDma,
+    code_backing: Backing,
+    code_map: DeviceMapping,
+    data_backing: Backing,
+    data_map: DeviceMapping,
+    dma_addresses_published: bool,
+) -> Result<(), i32> {
+    if !dma_addresses_published {
+        return release_gv100_devinit_dma(dma, code_backing, code_map, data_backing, data_map);
+    }
+    let halted = pmu_cpuctl_is_halted(guard.read(acr_load::PMU_BASE + flcn::CPUCTL));
+    if !halted {
+        let pci = guard.pci_token();
+        guard.retain_devinit_dma(dma);
+        // SAFETY: `pci` came from the locked live GPU lease held by `guard`.
+        unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 0x8000_0003) };
+        return Err(-5);
+    }
+
+    release_gv100_devinit_dma(dma, code_backing, code_map, data_backing, data_map)
+}
+
+fn release_gv100_devinit_dma(
+    mut dma: LinuxDma,
+    code_backing: Backing,
+    code_map: DeviceMapping,
+    data_backing: Backing,
+    data_map: DeviceMapping,
+) -> Result<(), i32> {
+    let _ = dma.unmap(&data_backing, &data_map);
+    let _ = dma.release(&data_backing);
+    let _ = dma.unmap(&code_backing, &code_map);
+    let _ = dma.release(&code_backing);
+    let _ = dma.close();
+    Ok(())
+}
 const SCRATCH_BYTES: usize = 0x2000;
 const MAX_IMEM_WORDS: u32 = 0x4000;
-const TIMEOUT_POLLS: u64 = 1_000_000;
 const PCI_COMMAND: u32 = 0x8_8004;
+/// Apply the PR's normal-path scratch-0 and posted-bit admission checks.
+///
+/// The caller reads scratch 0 before 0x2240c. A BAR read error fails closed;
+/// stock exposes no matching error channel, and all-ones has bit 0 set. Stock
+/// can instead use cached GPU+0x929 when OBJVBIOS+0x1728 is set: cached 1 with
+/// live scratch bit 0 clear can make stock skip while this gate admits, but
+/// the only known writer sets that flag after the first `_nv000790rm` gate.
+/// The unmodelled display refinement can only clear a live 1, so omitting it
+/// can only refuse where stock launches. No hardware report observed 0x1580
+/// on a cold card.
+#[inline]
+pub(crate) fn cold_post_needed(
+    scratch0: Result<u32, i32>,
+    post_reg: Result<u32, i32>,
+) -> bool {
+    matches!(scratch0, Ok(word) if word & 1 == 0)
+        && matches!(
+            post_reg
+                .ok()
+                .and_then(vbios_devinit::decode_devinit_posted_word),
+            Some(false)
+        )
+}
+
+pub(crate) fn cold_post_required(
+    scratch0: Result<u32, i32>,
+    post_reg: Result<u32, i32>,
+    progress: DevinitProgress,
+) -> bool {
+    cold_post_needed(scratch0, post_reg) || progress == DevinitProgress::PostUnconfirmed
+}
 
 pub(crate) struct HeapBuf {
     ptr: NonNull<u8>,
@@ -79,23 +155,22 @@ impl Drop for HeapBuf {
     }
 }
 
-struct DevinitIo<'a> {
-    guard: &'a mut LockedGpuRegisters,
-    monotonic_timeout: bool,
+struct DevinitIo<'a, R = LockedGpuRegisters> {
+    guard: &'a mut R,
 }
 
-impl RegisterIo for DevinitIo<'_> {
+impl<R: RegisterIo> RegisterIo for DevinitIo<'_, R> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.guard.read(offset).map_err(|_| NvStatus(0xffff))
+        self.guard.read32(offset).map_err(|_| NvStatus(0xffff))
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.guard
-            .write(offset, value)
+            .write32(offset, value)
             .map_err(|_| NvStatus(0xffff))
     }
 }
 
-impl clock_gating::Services for DevinitIo<'_> {
+impl<R: RegisterIo> clock_gating::Services for DevinitIo<'_, R> {
     fn feature_state(&mut self, _feature: u32, _descriptor: u32) -> Result<u32, NvStatus> {
         Ok(0)
     }
@@ -136,7 +211,7 @@ impl clock_gating::Services for DevinitIo<'_> {
     }
 }
 
-impl flcn::Io for DevinitIo<'_> {
+impl<R: RegisterIo> flcn::Io for DevinitIo<'_, R> {
     type Timeout = u64;
     fn delay_us(&mut self, microseconds: u32) -> Result<(), NvStatus> {
         unsafe { nv_rs_os_busy_us(microseconds) };
@@ -146,9 +221,6 @@ impl flcn::Io for DevinitIo<'_> {
         Ok(())
     }
     fn timeout_start(&mut self, microseconds: u32, _flags: u32) -> Result<u64, NvStatus> {
-        if !self.monotonic_timeout {
-            return Ok(0);
-        }
         let mut clock = crate::clock::LinuxClock;
         // Default pre-compute Linux timeout from _nv049687.
         let duration = if microseconds == 0 {
@@ -159,16 +231,7 @@ impl flcn::Io for DevinitIo<'_> {
         Ok(clock.monotonic_ns().saturating_add(duration))
     }
     fn timeout_check(&mut self, token: &mut u64, _line: u32) -> Result<NvStatus, NvStatus> {
-        if self.monotonic_timeout {
-            return Ok(if crate::clock::LinuxClock.monotonic_ns() >= *token {
-                flcn::TIMEOUT
-            } else {
-                NvStatus::OK
-            });
-        }
-        *token = token.saturating_add(1);
-        unsafe { nv_rs_os_busy_us(1) };
-        if *token >= TIMEOUT_POLLS {
+        if crate::clock::LinuxClock.monotonic_ns() >= *token {
             Ok(flcn::TIMEOUT)
         } else {
             Ok(NvStatus::OK)
@@ -194,7 +257,7 @@ impl flcn::Io for DevinitIo<'_> {
     }
 }
 
-impl acr_wpr_region::Services for DevinitIo<'_> {
+impl<R: RegisterIo> acr_wpr_region::Services for DevinitIo<'_, R> {
     fn nv031156(&mut self) -> Result<NvStatus, NvStatus> {
         Ok(NvStatus::OK)
     }
@@ -203,7 +266,7 @@ impl acr_wpr_region::Services for DevinitIo<'_> {
     }
 }
 
-impl acr_load::Services for DevinitIo<'_> {
+impl<R: RegisterIo> acr_load::Services for DevinitIo<'_, R> {
     type Descriptor = usize;
     fn descriptor_create(
         &mut self,
@@ -283,13 +346,16 @@ impl acr_load::Services for DevinitIo<'_> {
     fn lpwr_slot_178(&mut self) -> Result<(), NvStatus> {
         Ok(())
     }
-    fn vbios_slot_238(&mut self, _: u32) -> Result<u32, NvStatus> {
-        Ok(0)
+    fn vbios_slot_238(&mut self, index: u32) -> Result<u32, NvStatus> {
+        nv_rs_core::gpu::acr_inputs::vbios_slot_238(self, index)
     }
-    fn vbios_slot_240(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
-        Ok(())
+    fn vbios_slot_240(&mut self, index: u32, value: u32) -> Result<(), NvStatus> {
+        nv_rs_core::gpu::acr_inputs::vbios_slot_240(self, index, value)
     }
     fn pmu_slot_508(&mut self) -> Result<(), NvStatus> {
+        // `_nv009524rm` -> `_nv028796rm` is the Falcon debug capture. The
+        // existing PMU bring-up adapter records CPUCTL only; this cold path
+        // has no capture sink, so preserve the documented no-op behavior.
         Ok(())
     }
     fn pmu_slot_2f8_status(&mut self, _: NvStatus) -> Result<(), NvStatus> {
@@ -300,7 +366,7 @@ impl acr_load::Services for DevinitIo<'_> {
     }
 }
 
-impl acr_unload::Services for DevinitIo<'_> {
+impl<R: RegisterIo> acr_unload::Services for DevinitIo<'_, R> {
     fn power_slot_160(&mut self) -> Result<NvStatus, NvStatus> {
         Ok(NvStatus::OK)
     }
@@ -361,44 +427,64 @@ fn gp104_devinit_inputs() -> acr_unload::Inputs {
 pub(crate) fn cold_post_if_needed(
     guard: &mut LockedGpuRegisters,
     firmware: Option<&Result<LoadedPack, crate::firmware_pack::Error>>,
-) {
+) -> Result<(), i32> {
+    if guard.devinit_progress().get() == DevinitProgress::DmaRetained {
+        return Err(-5);
+    }
     let pci = guard.pci_token();
     let Ok(post_reg) = guard.read(vbios_devinit::REG_DEVINIT_COMPLETED) else {
-        return;
+        return Err(-5);
     };
-    // Only launch cold-POST Devinit when `0x2240c` is a valid non-PRI-error word with bit 1 clear.
-    if vbios_devinit::decode_devinit_posted_word(post_reg) != Some(false) {
-        return;
+    // Keep the existing stricter-than-stock refusal for failed reads and
+    // all-ones/0xbad PRI-error words at 0x2240c: stock's helper exposes no read
+    // error channel and tests bit 1 without filtering those words. No hardware
+    // report has observed a 0xbad word at 0x2240c.
+    match vbios_devinit::decode_devinit_posted_word(post_reg) {
+        None => return Err(-5),
+        Some(true) => {
+            if guard.devinit_progress().get() == DevinitProgress::PostUnconfirmed {
+                guard.devinit_progress().set(DevinitProgress::Idle);
+            }
+            return Ok(());
+        }
+        Some(false) => {}
+    }
+    let retrying_unconfirmed = guard.devinit_progress().get() == DevinitProgress::PostUnconfirmed;
+    if retrying_unconfirmed {
+        let scratch0 = guard.read(nv_rs_core::gpu::acr_inputs::SCRATCH_BASE);
+        if !cold_post_needed(scratch0, Ok(post_reg)) {
+            return Err(-5);
+        }
     }
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 1) };
     let Some(Ok(loaded)) = firmware else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0001) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     };
     let Ok(pack) = loaded.pack() else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0001) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     };
 
     let Some(mut rom_buf) = HeapBuf::alloc(GV100_DEVINIT_PROM_BYTES) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0002) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     };
     let Some(mut code_stage) = HeapBuf::alloc(DMA_BUF_BYTES) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0003) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     };
     let Some(mut data_stage) = HeapBuf::alloc(DMA_BUF_BYTES) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0004) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     };
     let Some(mut scratch) = HeapBuf::alloc(SCRATCH_BYTES) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0005) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     };
     let Some(ws_buf) = HeapBuf::alloc(mem::size_of::<Workspace>()) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0006) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     };
 
     // Read 256 KiB of PROM (0x300000..0x340000)
@@ -406,7 +492,7 @@ pub(crate) fn cold_post_if_needed(
     for (idx, chunk) in rom_slice.chunks_exact_mut(4).enumerate() {
         let Ok(w) = guard.read(rom::PROM_BASE + (idx as u32) * 4) else {
             unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0007) };
-            return;
+            return setup_exit(retrying_unconfirmed);
         };
         chunk.copy_from_slice(&w.to_le_bytes());
     }
@@ -415,7 +501,7 @@ pub(crate) fn cold_post_if_needed(
         Ok(v) => v,
         Err(_) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0008) };
-            return;
+            return setup_exit(retrying_unconfirmed);
         }
     };
     let packed = match vbios_devinit::pack_devinit_buffers(
@@ -427,38 +513,38 @@ pub(crate) fn cold_post_if_needed(
         Ok(v) => v,
         Err(_) => {
             unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0009) };
-            return;
+            return setup_exit(retrying_unconfirmed);
         }
     };
     let code_size = packed.code_buf_size as usize;
     let data_size = packed.data_buf_size as usize;
     if code_size == 0 || code_size > DMA_BUF_BYTES || data_size == 0 || data_size > DMA_BUF_BYTES {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0009) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     }
     unsafe { nv_rs_bringup_note(pci, NOTE_STAGE, 2) };
 
     let Ok(mut dma) = (unsafe { LinuxDma::from_owned_pci(pci, 32) }) else {
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000a) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     };
     let Ok(code_backing) = dma.allocate(packed.code_buf_size as u64, 0x1000) else {
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000b) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     };
     let Ok(code_map) = dma.map(&code_backing) else {
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000c) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     };
     let Ok(data_backing) = dma.allocate(packed.data_buf_size as u64, 0x1000) else {
         let _ = dma.unmap(&code_backing, &code_map);
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000d) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     };
     let Ok(data_map) = dma.map(&data_backing) else {
         let _ = dma.release(&data_backing);
@@ -466,7 +552,7 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000e) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     };
 
     let dma_ready = unsafe {
@@ -489,7 +575,7 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_000f) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     }
 
     let desc = vbios_devinit::build_pmu_bl_desc(&packed, code_map.address, data_map.address);
@@ -504,7 +590,7 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0010) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     }
     let master_was_on = pci_cmd & 4 != 0;
     if !master_was_on && unsafe { nv_rs_pci_bus_master(pci, true) } != 0 {
@@ -514,31 +600,11 @@ pub(crate) fn cold_post_if_needed(
         let _ = dma.release(&code_backing);
         let _ = dma.close();
         unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, 0x8000_0011) };
-        return;
+        return setup_exit(retrying_unconfirmed);
     }
     // _nv031068rm (GPU+0x780, called in _nv000283rm right before _nv000286rm).
     let _ = guard.write(0x1100, 0xe);
     let _ = guard.write(0x9084, 0);
-
-    // _nv051954rm (PMU+0x310) -> _nv052402rm (PMU+0x2f0): on a cold-reset GV100,
-    // PREOS runs in Level-3 HS mode on PMU until NV_PBUS_VBIOS_SCRATCH(1) (0x1584)
-    // bit 9 (0x200) is set and PMU halts (CPUCTL 0x10a100 bit 4).
-    let s5 = (guard.read(0x1594).unwrap_or(0) >> 12) & 0xf;
-    let s6 = (guard.read(0x1598).unwrap_or(0) >> 12) & 0xf;
-    let pmu_cpuctl = guard.read(0x10_a100).unwrap_or(u32::MAX);
-    if (s5 == 5 || s5 == 8) && s6 == 1 && pmu_cpuctl != u32::MAX && (pmu_cpuctl & 0x10) == 0 {
-        let s1 = guard.read(0x1584).unwrap_or(u32::MAX);
-        if s1 != u32::MAX {
-            let _ = guard.write(0x1584, s1 | 0x200);
-            for _ in 0..50_000u32 {
-                let ctl = guard.read(0x10_a100).unwrap_or(u32::MAX);
-                if ctl == u32::MAX || (ctl & 0x10) != 0 {
-                    break;
-                }
-                unsafe { nv_rs_os_busy_us(1) };
-            }
-        }
-    }
 
     let inputs = acr_unload::Inputs {
         acr: acr_unload::AcrBytes::GV100,
@@ -587,13 +653,13 @@ pub(crate) fn cold_post_if_needed(
         saved_mailbox: None,
         byte_42f: false,
         word_f60: acr_unload::NO_IMAGE,
+        dma_addresses_published: false,
     };
     let ws = unsafe { &mut *(ws_buf.ptr.as_ptr() as *mut Workspace) };
     let mut io = DevinitIo {
         guard,
-        monotonic_timeout: false,
     };
-    let res = acr_unload::launch_hs(
+    let res = acr_unload::gv100_devinit_on_pmu(
         &mut io,
         &pack,
         ws,
@@ -607,22 +673,47 @@ pub(crate) fn cold_post_if_needed(
         Ok(s) => s.0,
         Err(_) => 0x8000_00ff,
     };
-    let post_after = io
-        .guard
-        .read(vbios_devinit::REG_DEVINIT_COMPLETED)
-        .unwrap_or(0);
+    let dma_addresses_published = pmu_state.dma_addresses_published;
+    let post_after = io.guard.read(vbios_devinit::REG_DEVINIT_COMPLETED);
     let fb_after = io.guard.read(0x10_0ce0).unwrap_or(0);
     unsafe {
         nv_rs_bringup_note(pci, NOTE_STATUS, st);
-        nv_rs_bringup_note(pci, NOTE_POST_REG, post_after);
+        nv_rs_bringup_note(pci, NOTE_POST_REG, post_after.unwrap_or(0));
         nv_rs_bringup_note(pci, NOTE_FB_RANGE, fb_after);
     }
 
-    let _ = dma.unmap(&data_backing, &data_map);
-    let _ = dma.release(&data_backing);
-    let _ = dma.unmap(&code_backing, &code_map);
-    let _ = dma.release(&code_backing);
-    let _ = dma.close();
+    finish_gv100_devinit_dma(
+        io.guard,
+        dma,
+        code_backing,
+        code_map,
+        data_backing,
+        data_map,
+        dma_addresses_published,
+    )?;
+    if st != 0
+        || post_after
+            .ok()
+            .and_then(vbios_devinit::decode_devinit_posted_word)
+            != Some(true)
+    {
+        if dma_addresses_published {
+            guard.devinit_progress().set(DevinitProgress::PostUnconfirmed);
+        }
+        return Err(-5);
+    }
+    if retrying_unconfirmed {
+        guard.devinit_progress().set(DevinitProgress::Idle);
+    }
+    Ok(())
+}
+
+fn setup_exit(retrying_unconfirmed: bool) -> Result<(), i32> {
+    if retrying_unconfirmed {
+        Err(-5)
+    } else {
+        Ok(())
+    }
 }
 
 fn stage_devinit_dma(
@@ -660,7 +751,6 @@ fn run_gp104_devinit(
     let pci = guard.pci_token();
     let mut io = DevinitIo {
         guard,
-        monotonic_timeout: true,
     };
     io.guard
         .devinit_progress()
@@ -695,12 +785,7 @@ fn run_gp104_devinit(
         &inputs,
         descriptor,
     );
-    let halted = io
-        .guard
-        .read(acr_load::PMU_BASE + flcn::CPUCTL)
-        .is_ok_and(|word| {
-            word != u32::MAX && word >> 20 != 0xbad && word & flcn::CPUCTL_HALTED != 0
-        });
+    let halted = pmu_cpuctl_is_halted(io.guard.read(acr_load::PMU_BASE + flcn::CPUCTL));
     let status = result.as_ref().map_or(0x8000_00ff, |status| status.0);
     unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, status) };
     if !halted {
@@ -1055,25 +1140,37 @@ mod rom_capture_tests {
         rom[pcir + 0x15] = if last { 0x80 } else { 0x00 };
     }
 
-    fn build_non_4k_multi_image_rom() -> std::vec::Vec<u8> {
+    fn write_npde_header(rom: &mut [u8], off: usize, stride_blocks: u16, last: bool) {
+        rom[off..off + 4].copy_from_slice(b"NPDE");
+        rom[off + 4..off + 6].copy_from_slice(&0x0100u16.to_le_bytes());
+        rom[off + 6..off + 8].copy_from_slice(&0x000cu16.to_le_bytes());
+        rom[off + 8..off + 10].copy_from_slice(&stride_blocks.to_le_bytes());
+        rom[off + 10] = if last { 0x80 } else { 0x00 };
+    }
+
+    fn build_non_4k_multi_image_rom_with_uefi_pcir(
+        uefi_pcir_blocks: u16,
+        fill_pattern: bool,
+    ) -> std::vec::Vec<u8> {
         // 10 KiB + 512 B = 10,752 bytes (21 * 512 B):
-        // Image 0 (x86, 4096 B) -> Image 1 (UEFI, 4096 B, NPDE continues) -> Image 2 (NVFW, 2560 B).
+        // Image 0 (x86, 4096 B) -> Image 1 (UEFI, NPDE stride 4096 B, continues) -> Image 2 (NVFW, 2560 B).
         let mut rom = std::vec![0u8; 4096 * 2 + 2048 + 512];
-        for (i, b) in rom.iter_mut().enumerate() {
-            *b = ((i * 31) ^ 0x5a) as u8;
+        if fill_pattern {
+            for (i, b) in rom.iter_mut().enumerate() {
+                *b = ((i * 31) ^ 0x5a) as u8;
+            }
         }
         write_pci_rom_header(&mut rom, 0, 8, 0x00, false);
-        write_pci_rom_header(&mut rom, 4096, 8, 0x03, true);
-        // NPDE at 4096 + 0x60 clears PCIR's last bit so Image 2 is required for completeness.
-        let npde = 4096 + 0x60;
-        rom[npde..npde + 4].copy_from_slice(b"NPDE");
-        rom[npde + 4..npde + 6].copy_from_slice(&0x0100u16.to_le_bytes());
-        rom[npde + 6..npde + 8].copy_from_slice(&0x000cu16.to_le_bytes());
-        rom[npde + 8..npde + 10].copy_from_slice(&8u16.to_le_bytes());
-        rom[npde + 10] = 0x00;
+        write_pci_rom_header(&mut rom, 4096, uefi_pcir_blocks, 0x03, true);
+        // NPDE at 4096 + 0x60 overrides PCIR stride/last so Image 2 starts at physical 0x2000.
+        write_npde_header(&mut rom, 4096 + 0x60, 8, false);
         write_pci_rom_header(&mut rom, 8192, 5, 0xe0, true);
         write_minimal_devinit_payload(&mut rom, 0x100, 0x1100, 0x2100);
         rom
+    }
+
+    fn build_non_4k_multi_image_rom() -> std::vec::Vec<u8> {
+        build_non_4k_multi_image_rom_with_uefi_pcir(8, true)
     }
 
     fn read_acpi_slice(
@@ -1409,17 +1506,7 @@ mod rom_capture_tests {
 
         // Multi-image VBIOS where Image 1 (UEFI) has PCIR blocks=6, last=1 overridden by
         // NPDE stride=8, last=0 so Image 2 (NVFW, non-4K tail) starts at physical 0x2000.
-        let mut rom = std::vec![0u8; 4096 * 2 + 2048 + 512]; // 10,752 B
-        write_pci_rom_header(&mut rom, 0, 8, 0x00, false);
-        write_pci_rom_header(&mut rom, 4096, 6, 0x03, true);
-        let npde = 4096 + 0x60;
-        rom[npde..npde + 4].copy_from_slice(b"NPDE");
-        rom[npde + 4..npde + 6].copy_from_slice(&0x0100u16.to_le_bytes());
-        rom[npde + 6..npde + 8].copy_from_slice(&0x000cu16.to_le_bytes());
-        rom[npde + 8..npde + 10].copy_from_slice(&8u16.to_le_bytes());
-        rom[npde + 10] = 0x00;
-        write_pci_rom_header(&mut rom, 8192, 5, 0xe0, true);
-        write_minimal_devinit_payload(&mut rom, 0x100, 0x1100, 0x2100);
+        let rom = build_non_4k_multi_image_rom_with_uefi_pcir(6, false);
 
         let (captured, from_acpi) = capture_rom_prom_or_acpi(
             |_| Ok(0),
@@ -1439,6 +1526,86 @@ mod rom_capture_tests {
         // Raw BAR0 parser (`parse_devinit_from_rom`) keeps legacy PCIR-only stride (`3072`),
         // so it must not apply NPDE (`4096`) to existing raw BAR0 captures.
         assert!(vbios_devinit::parse_devinit_from_rom(captured.as_slice()).is_err());
+
+        // `x86 -> NVFW (0xe0) -> UEFI (0x03)`: trailing UEFI image must NOT advance logical
+        // offsets pointing into NVFW, on either BAR0 or ACPI capture/parse paths.
+        let mut trailing_uefi_rom = std::vec![0u8; 4096 * 3];
+        write_pci_rom_header(&mut trailing_uefi_rom, 0, 8, 0x00, false);
+        write_pci_rom_header(&mut trailing_uefi_rom, 4096, 8, 0xe0, false);
+        write_pci_rom_header(&mut trailing_uefi_rom, 8192, 8, 0x03, true);
+        write_minimal_devinit_payload(&mut trailing_uefi_rom, 0x100, 0x1100, 0x1100);
+        let (cap_acpi_trail, from_acpi_trail) = capture_rom_prom_or_acpi(
+            |_| Ok(0),
+            |off, dst| read_acpi_slice(&trailing_uefi_rom, trailing_uefi_rom.len(), off, dst),
+        )
+        .expect("x86 -> NVFW -> UEFI ACPI _ROM capture must succeed");
+        assert!(from_acpi_trail);
+        let parsed_acpi_trail =
+            vbios_devinit::parse_devinit_from_acpi_rom(cap_acpi_trail.as_slice())
+                .expect("x86 -> NVFW -> UEFI ACPI ROM must parse NVFW offsets");
+        assert_eq!(parsed_acpi_trail.ucode_rom_offset, 0x1230);
+        assert_eq!(parsed_acpi_trail.tables_rom_off, 0x1400);
+        assert_eq!(parsed_acpi_trail.scripts_rom_off, 0x1440);
+        let mut bar0_trail = std::vec![0u8; super::GV100_DEVINIT_PROM_BYTES];
+        bar0_trail[..trailing_uefi_rom.len()].copy_from_slice(&trailing_uefi_rom);
+        let (cap_bar0_trail, from_acpi_bar0_trail) = capture_rom_prom_or_acpi(
+            |reg| read_bar0_word(&bar0_trail, reg),
+            |_, _| unreachable!("valid aa55 BAR0 must not query ACPI"),
+        )
+        .expect("x86 -> NVFW -> UEFI BAR0 capture must succeed");
+        assert!(!from_acpi_bar0_trail);
+        let parsed_bar0_trail = vbios_devinit::parse_devinit_from_rom(cap_bar0_trail.as_slice())
+            .expect("x86 -> NVFW -> UEFI BAR0 ROM must parse NVFW offsets");
+        assert_eq!(parsed_bar0_trail.ucode_rom_offset, 0x1230);
+        assert_eq!(parsed_bar0_trail.tables_rom_off, 0x1400);
+        assert_eq!(parsed_bar0_trail.scripts_rom_off, 0x1440);
+
+        // Descriptors without secure code (`imem_sec_size == 0`, `imem_phys_base == 0`,
+        // `imem_virt_base == 0x100`, `imem_sec_base == 0`) must remain accepted and packable
+        // on both BAR0 and ACPI paths.
+        let mut no_sec_rom = std::vec![0u8; 4096];
+        write_pci_rom_header(&mut no_sec_rom, 0, 8, 0x00, true);
+        write_minimal_devinit_payload(&mut no_sec_rom, 0x100, 0x0900, 0x0900);
+        let desc_phys = 0x0900 + 0x100;
+        no_sec_rom[desc_phys + 0x18..desc_phys + 0x1c]
+            .copy_from_slice(&0x0100u32.to_le_bytes()); // imem_virt_base = 0x100
+        let mut code_buf = std::vec![0u8; vbios_devinit::MAX_DEVINIT_DMA_BYTES];
+        let mut data_buf = std::vec![0u8; vbios_devinit::MAX_DEVINIT_DMA_BYTES];
+        let (cap_acpi_nosec, from_acpi_nosec) = capture_rom_prom_or_acpi(
+            |_| Ok(0),
+            |off, dst| read_acpi_slice(&no_sec_rom, no_sec_rom.len(), off, dst),
+        )
+        .expect("zero-length secure segment ACPI capture must succeed");
+        assert!(from_acpi_nosec);
+        let parsed_acpi_nosec =
+            vbios_devinit::parse_devinit_from_acpi_rom(cap_acpi_nosec.as_slice()).unwrap();
+        let packed_acpi_nosec = vbios_devinit::pack_devinit_buffers(
+            cap_acpi_nosec.as_slice(),
+            &parsed_acpi_nosec,
+            &mut code_buf,
+            &mut data_buf,
+        )
+        .unwrap();
+        assert_eq!((packed_acpi_nosec.sec_code_off, packed_acpi_nosec.sec_code_size), (0, 0));
+
+        let mut bar0_nosec = std::vec![0u8; super::GV100_DEVINIT_PROM_BYTES];
+        bar0_nosec[..no_sec_rom.len()].copy_from_slice(&no_sec_rom);
+        let (cap_bar0_nosec, from_acpi_bar0_nosec) = capture_rom_prom_or_acpi(
+            |reg| read_bar0_word(&bar0_nosec, reg),
+            |_, _| unreachable!("valid aa55 BAR0 must not query ACPI"),
+        )
+        .expect("zero-length secure segment BAR0 capture must succeed");
+        assert!(!from_acpi_bar0_nosec);
+        let parsed_bar0_nosec =
+            vbios_devinit::parse_devinit_from_rom(cap_bar0_nosec.as_slice()).unwrap();
+        let packed_bar0_nosec = vbios_devinit::pack_devinit_buffers(
+            cap_bar0_nosec.as_slice(),
+            &parsed_bar0_nosec,
+            &mut code_buf,
+            &mut data_buf,
+        )
+        .unwrap();
+        assert_eq!((packed_bar0_nosec.sec_code_off, packed_bar0_nosec.sec_code_size), (0, 0));
     }
 
     #[test]
@@ -1728,6 +1895,90 @@ pub(crate) fn gp104_runtime_vram(
     vbios_devinit::gp104_posted_vram_bytes(guard)
         .map(Some)
         .ok_or(-5)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn pmu_cpuctl_halt_requires_valid_read_and_halted_bit() {
+        assert!(pmu_cpuctl_is_halted(Ok(flcn::CPUCTL_HALTED)));
+        assert!(!pmu_cpuctl_is_halted(Ok(0)));
+        assert!(!pmu_cpuctl_is_halted(Err(-5)));
+        assert!(!pmu_cpuctl_is_halted(Ok(u32::MAX)));
+        assert!(!pmu_cpuctl_is_halted(Ok(0xbad0_0000 | flcn::CPUCTL_HALTED)));
+    }
+
+    struct Registers(BTreeMap<u32, u32>);
+
+    impl RegisterIo for Registers {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            Ok(*self.0.get(&offset).unwrap_or(&0))
+        }
+
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.0.insert(offset, value);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn cold_post_gate_requires_clear_scratch0_and_unposted_word() {
+        assert!(cold_post_needed(Ok(0), Ok(0)));
+        assert!(cold_post_needed(Ok(0x1580), Ok(0x10)));
+        assert!(!cold_post_needed(Ok(1), Ok(0)));
+        assert!(!cold_post_needed(Ok(u32::MAX), Ok(0)));
+        assert!(!cold_post_needed(Err(-5), Ok(0)));
+        assert!(!cold_post_needed(Ok(0), Err(-5)));
+        assert!(!cold_post_needed(Ok(0), Ok(u32::MAX)));
+        assert!(!cold_post_needed(Ok(0), Ok(0xbadf_3000)));
+        assert!(!cold_post_needed(Ok(1), Ok(2)));
+        assert!(!cold_post_needed(Ok(0), Ok(2)));
+    }
+
+    #[test]
+    fn kernel_devinit_io_uses_vbios_scratch_accessors_for_pmu_request() {
+        let mut registers = Registers(BTreeMap::from([(0x1584, 0x123)]));
+        let mut io = DevinitIo {
+            guard: &mut registers,
+        };
+
+        let word = acr_load::Services::vbios_slot_238(&mut io, 1).unwrap();
+        acr_load::Services::vbios_slot_240(&mut io, 1, word | 0x200).unwrap();
+
+        assert_eq!(io.guard.0.get(&0x1584), Some(&0x323));
+        assert_eq!(io.guard.0.get(&0x1580), None);
+    }
+
+    #[test]
+    fn kernel_devinit_timeout_uses_requested_duration_and_monotonic_checks() {
+        let mut registers = Registers(BTreeMap::new());
+        let mut io = DevinitIo {
+            guard: &mut registers,
+        };
+        let mut clock = crate::clock::LinuxClock;
+        let started = clock.monotonic_ns();
+        let tick = clock.tick_resolution_ns();
+        let mut deadline = flcn::Io::timeout_start(&mut io, 10_000, 0).unwrap();
+        let finished = clock.monotonic_ns();
+
+        // The deadline is read between `started` and `finished`, so bound it by that
+        // interval instead of assuming the host schedules this thread promptly.
+        assert!(deadline >= started + 10_000_000 + tick);
+        assert!(deadline <= finished + 10_000_000 + tick);
+        deadline = clock.monotonic_ns() + 1_000_000_000;
+        assert_eq!(
+            flcn::Io::timeout_check(&mut io, &mut deadline, 0),
+            Ok(NvStatus::OK)
+        );
+        deadline = 0;
+        assert_eq!(
+            flcn::Io::timeout_check(&mut io, &mut deadline, 0),
+            Ok(flcn::TIMEOUT)
+        );
+    }
 }
 
 #[cfg(test)]

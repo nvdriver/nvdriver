@@ -90,6 +90,50 @@ class DesktopProfileReleaseTests(unittest.TestCase):
                 self.assertIn(f"'{release}' is not supported", r.stderr)
                 self.assertIn("615.71.09 620.85.02", r.stderr)
 
+    def test_without_a_registry_the_core_decides(self):
+        """A checkout without the profile sources (scripts run against installed modules) takes a release of the
+        profile form as it is and leaves the decision to nv_rs_check_core_profile; anything else is still refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = _fake_profiles(Path(tmp), ["615.71.09"])
+            none = {"NV_RS_PROFILE_RS": str(Path(tmp) / "absent.rs")}
+            for env, profile_dir in [(none, Path(tmp) / "absent")]:
+                r = _bash(
+                    'nv_rs_desktop_release test-kernel && printf "%s %s\\n" "$NV_RS_RELEASE" "$NV_RS_FORM"',
+                    profile_dir=profile_dir,
+                    env={**env, "NV_RS_DRIVER_VERSION": "621.73.03"},
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.split(), ["621.73.03", "621"])
+                self.assertIn("no driver profile sources", r.stderr)
+                for release in ["621", "621.73", "621.73.03.1"]:
+                    r = _bash(
+                        "nv_rs_desktop_release test-kernel",
+                        profile_dir=profile_dir,
+                        env={**env, "NV_RS_DRIVER_VERSION": release},
+                    )
+                    self.assertEqual(r.returncode, 1, release)
+                    self.assertIn(f"'{release}' is not supported", r.stderr)
+
+    def test_half_of_the_profile_sources_is_read_as_it_is(self):
+        """Only a checkout without both the registry and the profile directory leaves the decision to the core: with
+        one of them there, the registry decides, and a release it does not offer is refused."""
+        with tempfile.TemporaryDirectory() as tmp:
+            d = _fake_profiles(Path(tmp), ["615.71.09"])
+            cases = [
+                # the registry without its directory, and the directory without its registry
+                ({"NV_RS_PROFILE_RS": str(Path(tmp) / "profile.rs")}, Path(tmp) / "absent"),
+                ({"NV_RS_PROFILE_RS": str(Path(tmp) / "absent.rs")}, d),
+            ]
+            for env, profile_dir in cases:
+                r = _bash(
+                    "nv_rs_desktop_release test-kernel",
+                    profile_dir=profile_dir,
+                    env={**env, "NV_RS_DRIVER_VERSION": "621.73.03"},
+                )
+                self.assertEqual(r.returncode, 1, (env, profile_dir))
+                self.assertIn("'621.73.03' is not supported", r.stderr)
+                self.assertNotIn("no driver profile sources", r.stderr)
+
     def test_a_profile_file_the_registry_does_not_declare_is_not_compiled_in(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = _fake_profiles(Path(tmp), ["615.71.09", "620.85.02"], unregistered=["999.1.1"])
@@ -203,6 +247,42 @@ class DesktopProfileReleaseTests(unittest.TestCase):
             r.stdout.split(),
             ["nvidia/620.85.02/gsp_ga10x.bin", "(missing)", "nvidia/620.85.02/ucodes_ga10x.bin", "(missing)"],
         )
+
+    def test_the_module_states_the_profiles_the_registry_compiles_in(self):
+        # MODULE_INFO(nv_rs_profiles, NV_RS_PROFILES): the header `generate` writes with the registry
+        self.assertEqual(
+            (ROOT / "kernel-open/nvidia/nv-rs-profiles.h").read_text(),
+            driver_profile.render_modinfo_header(driver_profile.registered(PROFILE_RS)),
+        )
+        self.assertIn(
+            "MODULE_INFO(nv_rs_profiles, NV_RS_PROFILES);",
+            (ROOT / "kernel-open/nvidia/diagnostic.c").read_text(),
+        )
+
+    def test_the_core_must_have_the_release_compiled_in(self):
+        with tempfile.TemporaryDirectory() as td:
+            bin_dir = Path(td) / "bin"
+            bin_dir.mkdir()
+            # modinfo -F nv_rs_profiles KO: the KO's file holds what the module states (empty: nothing)
+            modinfo = bin_dir / "modinfo"
+            modinfo.write_text('#!/bin/sh\n[ "$1 $2" = "-F nv_rs_profiles" ] || exit 1\ncat -- "$3"\n')
+            modinfo.chmod(0o755)
+            env = {"PATH": f"{bin_dir}:{os.path.dirname(sys.executable)}:/usr/bin:/bin"}
+            ko = Path(td) / "nvidia_rs.ko"
+            ko.write_text("615.71.09 620.85.02\n")
+            for release in ("615.71.09", "620.85.02"):
+                r = _bash(f'nv_rs_check_core_profile "{ko}" {release}', env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+            # a release only the checkout has, and a prefix of a stated one, are refused, naming what the module has
+            for release in ("621.73.03", "620.85", "20.85.02"):
+                r = _bash(f'nv_rs_check_core_profile "{ko}" {release}', env=env)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("has the driver profiles 615.71.09 620.85.02, not " + release, r.stderr)
+            # a core built before nv_rs_profiles states none
+            ko.write_text("")
+            r = _bash(f'nv_rs_check_core_profile "{ko}" 615.71.09', env=env)
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("states no driver profiles", r.stderr)
 
 
 if __name__ == "__main__":

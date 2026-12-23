@@ -145,6 +145,24 @@ pub const SHARE_ASYNC_PREFER_LOWER: u32 = 3;
 /// captured ASYNC allocation returned 0x3f) and in legacy mode.
 pub const MAX_SUBCONTEXTS: u32 = 64;
 pub const LEGACY_SUBCONTEXTS: u32 = 2;
+
+/// Pick a free VEID in the heap order of kctxshareInitCommon_IMPL (channel REA Q4.3).
+pub fn select_veid(occupied: u64, limit: u32, flags: u32, requested: u32) -> Result<u32, NvStatus> {
+    // The reservation bitmap represents at most 64 subcontexts.
+    let limit = limit.min(MAX_SUBCONTEXTS);
+    let free = |veid: u32| veid < limit && occupied >> veid & 1 == 0;
+    let veid = match flags {
+        SHARE_SYNC => free(0).then_some(0),
+        SHARE_ASYNC => (0..limit).rev().find(|veid| free(*veid)),
+        SHARE_SPECIFIED => free(requested).then_some(requested),
+        // Try zero only when the preferred nonzero range is full.
+        SHARE_ASYNC_PREFER_LOWER => (1..limit)
+            .find(|veid| free(*veid))
+            .or_else(|| free(0).then_some(0)),
+        _ => return Err(status::INVALID_ARGUMENT),
+    };
+    veid.ok_or(status::NO_MEMORY)
+}
 /// `kfifoGetMaxChannelGroupSize_GV100` = `NV_RAMRL_ENTRY_TSG_LENGTH_MAX`.
 pub const MAX_GROUP_CHANNELS: usize = 128;
 /// `kfifoGetNumRunqueues` of a GV100: one fault method buffer each per group.
@@ -290,6 +308,14 @@ pub trait Engine {
     /// in the order the record stores them: `[high, low]`. Level 6 (the timer is running
     /// after the first-open spine).
     fn timestamp(&mut self, gpu: u32) -> [u32; 2];
+
+    /// The GPU's PTIMER in nanoseconds for an RM control that returns it
+    /// (`tmrGetCurrentTime`), or the status to return instead of a time. A provider
+    /// that cannot read PTIMER refuses (the default). Unlike [`Self::timestamp`], a
+    /// failed or implausible read is an error, never a zero time.
+    fn read_ptimer_checked(&mut self, _gpu: u32) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
 
     /// The dummy page of the zombie-subcontext workaround (`kfifoGetDummyPageMemDesc`,
     /// KernelFifo+0x470; one zeroed 4 KiB page of video memory made by KernelFifo
@@ -538,6 +564,20 @@ pub trait Engine {
         false
     }
 
+    /// Context-aware variant of [`Self::rc_recover_preempt_timeout`]: supplies a predicate
+    /// identifying instance addresses belonging to the faulting/tearing-down TSG so a shared
+    /// GR0 (`allow_shared_gr_reset == false`) can still be reset when hardware proves
+    /// `FECS_CURRENT_CTX` is physically stuck on that TSG (never another client's context).
+    fn rc_recover_preempt_timeout_for_context(
+        &mut self,
+        gpu: u32,
+        runlist: u32,
+        allow_shared_gr_reset: bool,
+        _is_faulting_context: &dyn Fn(u64) -> bool,
+    ) -> bool {
+        self.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
+    }
+
     /// Returns `true` while an asynchronous runtime GR0 reset is prepared, queued, or in flight
     /// for `gpu`. New GR0 group admissions are fenced off (`BUSY_RETRY`) until the reset finishes
     /// so a timed-out teardown reset can never disrupt a subsequently admitted GR0 group.
@@ -740,6 +780,11 @@ pub trait Engine {
     /// Build a new scrub channel after a clean stop. False: the caller leaves the gpu
     /// on the synchronous alloc path. An engine whose client is still live returns false.
     fn video_scrub_rearm(&mut self, _gpu: u32) -> bool {
+        false
+    }
+    /// Whether re-arm was deferred solely because `SCRUB_VAS` invalidation is still pending,
+    /// so RMAPI can keep allocations on checked CPU zeroing without permanently closing CE scrub.
+    fn video_scrub_rearm_pending(&mut self, _gpu: u32) -> bool {
         false
     }
 
@@ -1021,6 +1066,22 @@ pub trait Engine {
         None
     }
 
+    /// `0x20801816` `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` on `gpu`: the PEX lane error
+    /// status and the four lane error counters, read from BAR0 into `params`.
+    /// Defaults to `NOT_SUPPORTED`, the answer the control dispatch keeps when no engine is
+    /// active for `gpu` (stock answers `0x56` without a bus-interface object).
+    fn pex_lane_counters(&mut self, _gpu: u32, _params: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// `0x20801813` `NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS` on `gpu`: the PEX error
+    /// counters selected by the mask in `params`, read from BAR0 into `params`.
+    /// Defaults to `NOT_SUPPORTED`, the answer the control dispatch keeps when no engine
+    /// is active for `gpu` (stock answers `0x56` without a bus-interface object).
+    fn pex_counters(&mut self, _gpu: u32, _params: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
     /// Returns `true` if `gpu` may still have an active hardware/GSP address space whose PTEs are
     /// live. Conservative by default (`true`) so failed unmaps keep backing pinned unless an engine
     /// explicitly confirms page tables are torn down.
@@ -1293,6 +1354,11 @@ fn finish_stopped_scrubber<A: RmAlloc>(
     }
     if !memory.scrub_closed(gpu) && engine.video_scrub_rearm(gpu) {
         let _ = memory.arm_scrub(gpu);
+        memory.clear_video_hold(gpu);
+    } else if !memory.scrub_closed(gpu) && engine.video_scrub_rearm_pending(gpu) {
+        // Temporary VAS-retirement cooldown: keep video grants on checked CPU zeroing without
+        // permanently closing CE scrubbing so recovery can re-arm once SCRUB_VAS retires.
+        memory.drop_scrub_channel(gpu);
         memory.clear_video_hold(gpu);
     } else {
         memory.disarm_scrub(gpu);
@@ -1726,6 +1792,11 @@ pub struct MemoryInfo {
     pub handle: u32,
     pub size: u64,
     pub backing: Backing,
+    /// The GPU the memory was allocated on.
+    pub gpu: u32,
+    /// Where a `ContextDma` alias starts in that memory, and how many bytes it covers
+    /// (`limit + 1`); 0 and `size` for a memory handle.
+    pub window: (u64, u64),
 }
 
 /// The other objects of the client a constructor has to look at (the class table of
@@ -1736,6 +1807,14 @@ pub trait Resolver {
     /// such handle OBJECT_NOT_FOUND, a handle of another class INVALID_OBJECT_HANDLE, 0 on
     /// a device without a default space INVALID_STATE.
     fn space(&self, client: u32, handle: u32) -> Result<SpaceInfo, NvStatus>;
+    /// kctxshareInitCommon checks the address space before the requested VEID.
+    fn share_space(&self, client: u32, handle: u32) -> Result<SpaceInfo, NvStatus> {
+        let space = self.space(client, handle)?;
+        if space.space.externally_owned && space.directory.is_none() {
+            return Err(status::INVALID_STATE);
+        }
+        Ok(space)
+    }
     /// A `Memory`-class object of the client.
     fn memory(&self, client: u32, handle: u32) -> Option<MemoryInfo>;
     /// Whether `handle` names any live object of `client` (used to distinguish
@@ -1803,9 +1882,14 @@ pub struct Share {
 pub struct Notifier {
     pub memory: u32,
     pub pages: OsToken,
+    /// Video address of the notifier array (already past `base`).
     pub video: Option<u64>,
+    /// Bytes of the notifier array.
     pub size: u64,
     pub kernel_mapped: bool,
+    /// Byte offset of the notifier array in `pages` (a context DMA's offset into its memory;
+    /// the 580 Vulkan driver's error notifier is a context DMA at 0x50).
+    pub base: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1821,14 +1905,22 @@ impl XidNotification {
     }
 
     fn write(self, os: &mut dyn OsMemory, gpu: u32, notifier: Notifier) -> NvStatus {
+        // The record has to fit the notifier's window (its callers check this too).
+        if NOTIFICATION_BYTES > notifier.size {
+            return status::INVALID_LIMIT;
+        }
+        let Some(mapped) = notifier.base.checked_add(notifier.size) else {
+            return status::INVALID_LIMIT;
+        };
         let temp_map = !notifier.kernel_mapped;
         if temp_map {
-            if let Err(st) = os.kernel_map(gpu, notifier.pages, notifier.size) {
+            if let Err(st) = os.kernel_map(gpu, notifier.pages, mapped) {
                 return st;
             }
         }
         let mut result = status::OK;
         for (offset, value, bytes) in self.writes() {
+            let offset = notifier.base + offset;
             result = os.kernel_write(gpu, notifier.pages, offset, &value.to_le_bytes()[..bytes]);
             if result != status::OK {
                 break;
@@ -2329,6 +2421,28 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// Returns `true` when `inst` is the instance block of any channel in `(client, group)`
+    /// on `gpu`, or equals `fallback_inst` (non-zero).
+    pub fn group_owns_instance(
+        &self,
+        gpu: u32,
+        client: u32,
+        group: u32,
+        fallback_inst: u64,
+        inst: u64,
+    ) -> bool {
+        if fallback_inst != 0 && inst == fallback_inst {
+            return true;
+        }
+        group != 0
+            && self.channels.iter().flatten().any(|ch| {
+                ch.gpu == gpu
+                    && ch.client == client
+                    && ch.group == group
+                    && ch.instance.address == inst
+            })
+    }
+
     #[inline(always)]
     pub fn channel(&self, client: u32, handle: u32) -> Option<Channel> {
         self.channels
@@ -2537,19 +2651,7 @@ impl<A: RmAlloc> Table<A> {
         } else {
             MAX_SUBCONTEXTS
         };
-        let free = |veid: u32| veid < limit && group.subcontexts >> veid & 1 == 0;
-        let veid = match flags {
-            SHARE_SYNC => free(0).then_some(0),
-            SHARE_ASYNC => (0..limit).rev().find(|veid| free(*veid)),
-            SHARE_SPECIFIED => free(requested).then_some(requested),
-            // Grows up from 1; when that range is full the whole heap is tried.
-            SHARE_ASYNC_PREFER_LOWER => (1..limit)
-                .find(|veid| free(*veid))
-                .or_else(|| free(0).then_some(0)),
-            _ => return Err(status::INVALID_ARGUMENT),
-        };
-        // eheapAlloc's failure status.
-        let veid = veid.ok_or(status::NO_MEMORY)?;
+        let veid = select_veid(group.subcontexts, limit, flags, requested)?;
         group.subcontexts |= 1 << veid;
         Ok(veid)
     }
@@ -2576,22 +2678,18 @@ impl<A: RmAlloc> Table<A> {
         );
         // A legacy-mode group uses its own space, any other the handle or the device's
         // default; no space is INVALID_STATE.
-        let space = if group.legacy {
-            match group.space {
-                Some(handle) => resolver.space(request.client, handle),
-                None => Err(status::INVALID_STATE),
-            }
+        let handle = if group.legacy {
+            let Some(handle) = group.space else {
+                return status::INVALID_STATE;
+            };
+            handle
         } else {
-            resolver.space(request.client, space_handle)
+            space_handle
         };
-        let space = match space {
+        let space = match resolver.share_space(request.client, handle) {
             Ok(space) => space,
             Err(status) => return status,
         };
-        // kctxshareInitCommon: an externally owned space must have its page directory.
-        if space.space.externally_owned && space.directory.is_none() {
-            return status::INVALID_STATE;
-        }
         if flags > SHARE_ASYNC_PREFER_LOWER {
             return status::INVALID_ARGUMENT;
         }
@@ -2656,10 +2754,14 @@ impl<A: RmAlloc> Table<A> {
     /// The error notifier of a new channel: `hObjectError` or the group's, looked up as
     /// a Memory object. A handle that names no usable memory leaves the channel without
     /// a notifier (the original only asserts), except non-contiguous scattered video memory
-    /// which is explicitly rejected so notifications are never silently dropped.
-    fn notifier(
+    /// which is explicitly rejected so notifications are never silently dropped. Video memory
+    /// is written through the channel GPU's PRAMIN window one 32-bit word at a time, so it has
+    /// to be that GPU's memory, and the notifier array 4-byte aligned (every word a record
+    /// touches is then the record's own); anything else is refused the same way.
+    pub(crate) fn notifier(
         resolver: &dyn Resolver,
         client: u32,
+        gpu: u32,
         handle: u32,
     ) -> Result<Option<Notifier>, NvStatus> {
         if handle == 0 {
@@ -2668,6 +2770,21 @@ impl<A: RmAlloc> Table<A> {
         let Some(memory) = resolver.memory(client, handle) else {
             return Ok(None);
         };
+        // Scattered video memory is refused whatever window a context DMA names in it.
+        if matches!(memory.backing, Backing::Video { scatter_id, .. } if scatter_id != 0) {
+            return Err(status::NOT_SUPPORTED);
+        }
+        // A context DMA names a window of its memory: the notifier array starts there.
+        let (base, window) = memory.window;
+        if base >= memory.size {
+            return Ok(None);
+        }
+        let size = window.min(memory.size - base);
+        if let Backing::Video { offset, .. } = memory.backing {
+            if memory.gpu != gpu || (offset + base) % 4 != 0 {
+                return Err(status::NOT_SUPPORTED);
+            }
+        }
         match memory.backing {
             Backing::System {
                 pages,
@@ -2677,8 +2794,9 @@ impl<A: RmAlloc> Table<A> {
                 memory: handle,
                 pages,
                 video: None,
-                size: memory.size,
+                size,
                 kernel_mapped,
+                base,
             })),
             Backing::Video {
                 offset,
@@ -2687,9 +2805,10 @@ impl<A: RmAlloc> Table<A> {
             } => Ok(Some(Notifier {
                 memory: handle,
                 pages: 0,
-                video: Some(offset),
-                size: memory.size,
+                video: Some(offset + base),
+                size,
                 kernel_mapped: false,
+                base: 0,
             })),
             Backing::Video { .. } => Err(status::NOT_SUPPORTED),
             // Virtual memory with a kernel-mapped DMA mapping is not established here.
@@ -2790,6 +2909,7 @@ impl<A: RmAlloc> Table<A> {
         let notifier = match Self::notifier(
             resolver,
             request.client,
+            request.gpu,
             if error != 0 {
                 error
             } else {
@@ -2976,21 +3096,37 @@ impl<A: RmAlloc> Table<A> {
                     cleanup_rm_group(self, engine);
                     return status::OBJECT_NOT_FOUND;
                 };
-                let slot_offset = userd_offset & !0x1ff;
-                let in_bounds = userd_offset
-                    .checked_add(fifo::USERD_BYTES as u64)
-                    .is_some_and(|end| end <= memory.size);
+                // A context DMA alias names a window of its memory: `userd_offset` counts from the
+                // window's start, and the USERD record has to fit both the window and the memory.
+                // (For a memory handle the window is the whole object.)
+                let (window_start, window_len) = memory.window;
+                let Some(memory_offset) = window_start.checked_add(userd_offset) else {
+                    cleanup_rm_group(self, engine);
+                    return status::INVALID_ADDRESS;
+                };
+                let slot_offset = memory_offset & !0x1ff;
+                // The 512-byte slot USERD is cleared and programmed through is the rounded-down
+                // one: it has to start inside the window too, or setup would clear bytes before it.
+                let in_bounds = slot_offset >= window_start
+                    && userd_offset
+                        .checked_add(fifo::USERD_BYTES as u64)
+                        .is_some_and(|end| end <= window_len)
+                    && memory_offset
+                        .checked_add(fifo::USERD_BYTES as u64)
+                        .is_some_and(|end| end <= memory.size);
                 match memory.backing {
                     Backing::Video {
                         offset: base,
                         scatter_id: 0,
                         ..
                     } => {
-                        let Some(addr) = base.checked_add(userd_offset) else {
+                        let Some(addr) = base.checked_add(memory_offset) else {
                             cleanup_rm_group(self, engine);
                             return status::INVALID_ADDRESS;
                         };
-                        if !in_bounds {
+                        // The slot is rounded in addresses: also for a backing not 512-aligned
+                        // it has to start inside the window.
+                        if !in_bounds || (addr & !0x1ff) < base.saturating_add(window_start) {
                             cleanup_rm_group(self, engine);
                             return status::INVALID_ARGUMENT;
                         }
@@ -4698,7 +4834,7 @@ impl<A: RmAlloc> Table<A> {
         let temp_map = !notifier.kernel_mapped;
         if temp_map
             && os
-                .kernel_map(channel.gpu, notifier.pages, notifier.size)
+                .kernel_map(channel.gpu, notifier.pages, notifier.base + notifier.size)
                 .is_err()
         {
             return status::INVALID_STATE;
@@ -4709,6 +4845,7 @@ impl<A: RmAlloc> Table<A> {
             image::notification(index * NOTIFICATION_BYTES, time, token, 0, 0xffff)
         {
             let value = value.to_le_bytes();
+            let offset = notifier.base + offset;
             if os.kernel_write(channel.gpu, notifier.pages, offset, &value[..bytes]) != status::OK {
                 result = status::INVALID_STATE;
                 break;
@@ -4824,9 +4961,14 @@ impl<A: RmAlloc> Table<A> {
         // 2. Confirm TSG preemption before touching the runlist or unbinding channels.
         let mut preempt_confirmed = engine.preempt_group(gpu, group_id, true, None) == status::OK;
         if !preempt_confirmed {
+            let recovered = engine.rc_recover_preempt_timeout_for_context(
+                gpu,
+                runlist,
+                allow_shared_gr_reset,
+                &|inst| self.group_owns_instance(gpu, client, group_handle, instance_address, inst),
+            );
             preempt_confirmed =
-                engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
-                    && engine.preempt_group(gpu, group_id, true, None) == status::OK;
+                recovered && engine.preempt_group(gpu, group_id, true, None) == status::OK;
         }
         engine.bus_flush(gpu);
 
@@ -5440,8 +5582,12 @@ impl<A: RmAlloc> Table<A> {
                 });
                 if let Some(group_id) = group_id {
                     if engine.preempt_group(gpu, group_id, true, None) != status::OK {
-                        let _ =
-                            engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset);
+                        let _ = engine.rc_recover_preempt_timeout_for_context(
+                            gpu,
+                            runlist,
+                            allow_shared_gr_reset,
+                            &|inst| self.group_owns_instance(gpu, client, group_handle, 0, inst),
+                        );
                     }
                     engine.bus_flush(gpu);
                 }
@@ -5458,9 +5604,14 @@ impl<A: RmAlloc> Table<A> {
             let mut preempt_confirmed = true;
             if let Some(group_id) = group_id {
                 if engine.preempt_group(gpu, group_id, true, None) != status::OK {
+                    let recovered = engine.rc_recover_preempt_timeout_for_context(
+                        gpu,
+                        runlist,
+                        allow_shared_gr_reset,
+                        &|inst| self.group_owns_instance(gpu, client, group_handle, 0, inst),
+                    );
                     preempt_confirmed =
-                        engine.rc_recover_preempt_timeout(gpu, runlist, allow_shared_gr_reset)
-                            && engine.preempt_group(gpu, group_id, true, None) == status::OK;
+                        recovered && engine.preempt_group(gpu, group_id, true, None) == status::OK;
                 }
                 engine.bus_flush(gpu);
             }
@@ -6506,6 +6657,7 @@ mod unit_tests {
             video: None,
             size: NOTIFICATION_BYTES,
             kernel_mapped: false,
+            base: 0,
         });
         let mut engine = ScheduleRetryEngine::new(None);
         os.busy_write = true;
