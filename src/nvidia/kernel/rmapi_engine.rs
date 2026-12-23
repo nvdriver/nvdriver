@@ -51,6 +51,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
     fn nv_rs_test_pb_variant() -> u32;
+    fn nv_rs_test_compute_first() -> u32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pascal_tlb_ack() -> u32;
     fn nv_rs_os_schedule_tick();
@@ -4867,9 +4868,14 @@ impl LiveEngine {
         // Report offset 0x800 keeps the compute run's ERR/FAIL/MARK block separate
         // from the graphics run's (both write NOTE+0x14+idx).
         let pb_variant = unsafe { nv_rs_test_pb_variant() };
-        let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden, pb_variant);
-        self.flush_bus();
-        TEST_REPORT_OFFSET.store(0x800, Ordering::Relaxed);
+        let compute_first = unsafe { nv_rs_test_compute_first() } != 0;
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                NOTE_TEST_CHANNEL + 0x1300,
+                pb_variant | (u32::from(compute_first) << 8),
+            );
+        }
         let alias_len = ALIAS_LEN.load(Ordering::Relaxed) as usize;
         let alias_slice = if alias_len > 0 && alias_len <= 0x2b00 {
             // SAFETY: stashed at golden creation, single writer, read here.
@@ -4882,16 +4888,44 @@ impl LiveEngine {
         } else {
             &[][..]
         };
-        let compute = nv_rs_core::gpu::test_channel_gm200::run_class(
-            self,
-            chid,
-            golden,
-            0xb1c0,
-            alias_slice,
-            pb_variant,
-        );
-        self.flush_bus();
-        TEST_REPORT_OFFSET.store(0, Ordering::Relaxed);
+        // Probe23b: test_compute_first runs the compute class on the virgin FE
+        // (report offset 0; graphics second at offset 0x800) — the second run
+        // historically dies step-0/0x56 before executing its PB. Outcome word
+        // bases are unchanged (compute NOTE+0x1000, graphics NOTE+0); only the
+        // Report blocks move (first run at offset 0, second at 0x800).
+        let (out, compute) = if compute_first {
+            TEST_REPORT_OFFSET.store(0, Ordering::Relaxed);
+            let compute = nv_rs_core::gpu::test_channel_gm200::run_class(
+                self,
+                chid,
+                golden,
+                0xb1c0,
+                alias_slice,
+                pb_variant,
+            );
+            self.flush_bus();
+            TEST_REPORT_OFFSET.store(0x800, Ordering::Relaxed);
+            let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden, pb_variant);
+            self.flush_bus();
+            TEST_REPORT_OFFSET.store(0, Ordering::Relaxed);
+            (out, compute)
+        } else {
+            TEST_REPORT_OFFSET.store(0, Ordering::Relaxed);
+            let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden, pb_variant);
+            self.flush_bus();
+            TEST_REPORT_OFFSET.store(0x800, Ordering::Relaxed);
+            let compute = nv_rs_core::gpu::test_channel_gm200::run_class(
+                self,
+                chid,
+                golden,
+                0xb1c0,
+                alias_slice,
+                pb_variant,
+            );
+            self.flush_bus();
+            TEST_REPORT_OFFSET.store(0, Ordering::Relaxed);
+            (out, compute)
+        };
         let compute_words = [
             compute.status.0,
             compute.step,

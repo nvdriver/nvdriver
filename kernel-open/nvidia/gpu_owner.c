@@ -503,6 +503,10 @@ static unsigned int test_pb_variant = 0;
 module_param(test_pb_variant, uint, 0444);
 MODULE_PARM_DESC(test_pb_variant, "Probe23: GM200 test-channel pushbuffer countdown selector (0=stock 71-write countdown, 1=64 writes no repeats, 2=64 writes + 6 same-VALUE VEID repeats)");
 u32 nv_rs_test_pb_variant(void) { return READ_ONCE(test_pb_variant); }
+static unsigned int test_compute_first = 0;
+module_param(test_compute_first, uint, 0444);
+MODULE_PARM_DESC(test_compute_first, "Probe23b: run the GM200 test channel compute class first (1) instead of graphics first (0)");
+u32 nv_rs_test_compute_first(void) { return READ_ONCE(test_compute_first); }
 static unsigned int maxwell_wpr = 0;
 module_param(maxwell_wpr, uint, 0444);
 MODULE_PARM_DESC(maxwell_wpr, "Opt-in GM200 WPR for the PMU ACR: compose FECS/GPCCS LS images from gm20x.fw, write them near the top of VRAM and patch the ACR descriptor (0=off default, 1=on: ACR bootstraps FECS/GPCCS, 2=580 image with the PMU LS RTOS, which then bootstraps FECS/GPCCS)");
