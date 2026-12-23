@@ -1116,6 +1116,15 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         if pb_variant != 8 {
             replay_alias_list(e, alias_list);
         }
+        // Probe55: mid-run fetch-state dump (post-load, pre-doorbell) for a
+        // fair-timing compare vs libcuda's GPCCS-written inst words
+        // (+0x50..+0x74). Reports at REPORT_PROBE+10..19 (+20 = load poll).
+        let loaded = poll(e, 0x40_9b00, 0x8000_0000, 0x8000_0000);
+        e.report(REPORT_PROBE + 20, u32::from(loaded));
+        for i in 0..10u32 {
+            let v = Vram::read32(e, inst + 0x50 + 4 * u64::from(i));
+            e.report(REPORT_PROBE + 10 + i as usize, v);
+        }
         // Probe44 (2026-12-23): variant10 idles the loaded ctx 5s before the
         // doorbell (libcuda's channel loads at bind, kicks seconds later).
         // If idle preempt/save corrupts FE state, this now traps at SET_OBJECT.
