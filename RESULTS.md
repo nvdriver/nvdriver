@@ -1094,3 +1094,9 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   builder, sysmem vs VRAM buffers.
 - Probe45: dump PDE960 big PTE[0] before/after promote mapping and
   populate big PTEs in uvm_map_range (big-half preference suspect).
+
+### Probe45 (f56f61af, module 2026-12-23-1512) — big PTE dump wrong index
+- PDE960 big PTE[0] reads 1/0 before and after (index 0, not main_va's index
+  32), and the populate loop skipped the first chunk (round-up bug), so the
+  theory was neither confirmed nor refuted. Smoke rc=124 unchanged.
+- Probe46: chunk loop includes first chunk; dumps read big PTE[32].

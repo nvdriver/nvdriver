@@ -1663,7 +1663,7 @@ impl LiveEngine {
             // half reads phys 0. Write per-64K big PTEs for the same span.
             {
                 let end_va = va_base + bytes;
-                let mut chunk_va = (va_base + 0xffff) & !0xffffu64;
+                let mut chunk_va = va_base & !0xffffu64; // Probe46: include first chunk
                 while chunk_va < end_va {
                     let Ok(walk) = mmu_v1::walk_va(chunk_va, 16) else {
                         break;
@@ -7676,8 +7676,9 @@ impl Engine for LiveEngine {
                             let raw = (u64::from(pde_hi) << 32) | u64::from(pde_lo);
                             let big_tab = ((raw >> 4) & 0x01ff_ffff) << 12;
                             self.note(0x4d58_0ca0, (big_tab >> 12) as u32);
-                            self.note(0x4d58_0ca1, self.pramin_read32(big_tab));
-                            self.note(0x4d58_0ca2, self.pramin_read32(big_tab + 4));
+                            let bidx = ((main_va >> 16) & 0x3ff) * 8;
+                            self.note(0x4d58_0ca1, self.pramin_read32(big_tab + bidx));
+                            self.note(0x4d58_0ca2, self.pramin_read32(big_tab + bidx + 4));
                         }
                         let res = self.uvm_map_range(pdb_phys, pdb_phys, main_va, phys, size, true);
                         self.note(0x4d58_0017, u32::from(res.is_some()));
@@ -7687,8 +7688,9 @@ impl Engine for LiveEngine {
                             let raw = (u64::from(pde_hi) << 32) | u64::from(pde_lo);
                             let big_tab = ((raw >> 4) & 0x01ff_ffff) << 12;
                             self.note(0x4d58_0ca3, (big_tab >> 12) as u32);
-                            self.note(0x4d58_0ca4, self.pramin_read32(big_tab));
-                            self.note(0x4d58_0ca5, self.pramin_read32(big_tab + 4));
+                            let bidx = ((main_va >> 16) & 0x3ff) * 8;
+                            self.note(0x4d58_0ca4, self.pramin_read32(big_tab + bidx));
+                            self.note(0x4d58_0ca5, self.pramin_read32(big_tab + bidx + 4));
                         }
                         self.note(0x4d58_001b, self.pramin_read32(slot60));
                         self.note(0x4d58_001c, self.pramin_read32(slot60 + 4));
