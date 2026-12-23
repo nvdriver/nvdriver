@@ -4,7 +4,7 @@ use core::{
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
-    pmu_events,
+    gv100_pmu_tables, pmu_events,
     pmu_fbq::{
         self, COMMAND_ELEMENT, ELEMENTS, FixedSurface, HPQ_HEAD, Io, LPQ_HEAD, LPQ_OFFSET,
         MESSAGE_ELEMENT, MSGQ_HEAD, MSGQ_OFFSET, MSGQ_TAIL, Queue, REQUEST_OFFSET, Transport,
@@ -36,6 +36,7 @@ struct State {
     budget: RefCell<Option<u64>>,
     volt_pacing: RefCell<pmu_volt::VoltAskPacing>,
     status_shape: RefCell<Option<(u32, u16)>>,
+    power_req_buf: RefCell<Vec<u8>>,
 }
 
 struct Reg {
@@ -176,6 +177,7 @@ struct PmuIo<'a, 'b> {
     fail_on_func: Option<u8>,
     fw_on_func: Option<(u8, u8)>,
     number: u16,
+    copy_out_read_fails: bool,
 }
 
 // Standalone host fixture linked against non-test `libnv_rs_core.rlib`, which
@@ -254,6 +256,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             fail_on_func: None,
             fw_on_func: None,
             number: 1,
+            copy_out_read_fails: false,
         };
         let init = init_message(0x0400);
         io.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize].copy_from_slice(&init);
@@ -302,6 +305,9 @@ impl<'a, 'b> PmuIo<'a, 'b> {
     }
 
     fn bar2_read_bytes(&mut self, off: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        if self.copy_out_read_fails && off == gv100_pmu_tables::COPY_OUT.surface + 0x1c {
+            return Err(NvStatus(0xffff));
+        }
         if off >= BASE && off < BASE + SIZE {
             self.rail_reads.push((off, out.len()));
         }
@@ -735,6 +741,51 @@ fn pacing_and_halt_margins_preserved_across_pre_and_post_retirement_errors() {
     let (_, answered2) = runtime_pmu_volt_ask(&mut io2, 0, Some(800_000), 850_000);
     assert!(answered2);
     assert!(!io2.held());
+}
+
+#[test]
+fn pmgr_startup_requires_readable_copy_out_sample() {
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    state
+        .power_req_buf
+        .borrow_mut()
+        .resize(gv100_pmu_tables::REQUEST_MAX, 0);
+    let sets = gv100_pmu_tables::GROUPS.len() as u32;
+    *state.budget.borrow_mut() = Some(17);
+    *state.status_shape.borrow_mut() = None;
+    reset_logs();
+
+    // The model answers the COPY_OUT and leaves the zero-filled record readable.
+    runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
+    assert_eq!(*state.status_shape.borrow(), Some((1, 1)));
+    assert_eq!(io.posts.len(), 3);
+    assert_eq!(*state.budget.borrow(), Some(17));
+    POWER_LOGS.with(|logs| {
+        let logs = logs.borrow();
+        assert!(logs.contains(&(5, sets + 1, 0, 0)));
+        assert_eq!(logs.last(), Some(&(7, sets + 3, 0, 0)));
+    });
+
+    *state.status_shape.borrow_mut() = None;
+    io.copy_out_read_fails = true;
+    reset_logs();
+    runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
+
+    assert_eq!(*state.status_shape.borrow(), None);
+    assert_eq!(*state.budget.borrow(), Some(17));
+    assert_eq!(io.posts.len(), 4);
+    assert_eq!(io.regs[&MSGQ_HEAD], io.regs[&MSGQ_TAIL]);
+    assert!(!state.transport.borrow().has_failed());
+    assert_eq!(pmu_power_read(&mut io), None);
+    assert_eq!(io.posts.len(), 4);
+    POWER_LOGS.with(|logs| {
+        assert_eq!(
+            logs.borrow().as_slice(),
+            &[(4, sets + 1, 0, 0), (8, 0xffff, 0, 0), (7, sets, 0, 0)]
+        );
+    });
 }
 
 #[test]

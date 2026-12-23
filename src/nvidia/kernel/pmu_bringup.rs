@@ -6476,12 +6476,11 @@ fn pmu_send_built(io: &mut PmuIo<'_, '_>, cmd: usize) -> (u32, u32) {
 /// Device 0's (mW, mA) from the copy-out record the PMU fills (+0x1c mW, +0x20 mA,
 /// +0x24 uV).
 #[cfg(not(nv_rs_edu_guest))]
-fn pmu_status_record(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
+fn pmu_status_record(io: &mut PmuIo<'_, '_>) -> Result<(u32, u32), NvStatus> {
     let mut rec = [0u8; 8];
     io.surface_at(gv100_pmu_tables::COPY_OUT.surface + 0x1c, 8)
-        .and_then(|at| io.bar2_read_bytes(at, &mut rec))
-        .ok()?;
-    Some((
+        .and_then(|at| io.bar2_read_bytes(at, &mut rec))?;
+    Ok((
         u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]),
         u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]),
     ))
@@ -6510,7 +6509,7 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
         (0x8000_00c0, 0)
     };
     let record = if st == 0 && cpuctl & 0x10 == 0 {
-        pmu_status_record(io)
+        pmu_status_record(io).ok()
     } else {
         None
     };
@@ -6626,32 +6625,35 @@ fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, 
     *field!(io, budget) = None;
     let target = k.saturating_add(3);
     let mut mw = 0u32;
-    let mut completed_all = true;
     while k < target {
         if pmu_write_copy_out(io, mask, count).is_err() {
             log(3, k + 1, 0xc0, 0);
-            completed_all = false;
             break;
         }
         let (st, cpuctl) = pmu_send_built(io, gv100_pmu_tables::COPY_OUT_CMD);
         log(4, k + 1, st, cpuctl);
         let halted = pmu_handle_halted_cpuctl(io, gpu_id, cpuctl);
         if st != 0 || halted {
-            completed_all = false;
             break;
         }
-        k += 1;
         // Stock reads the record about 1 s after each copy-out.
         let mut t = 0;
         while t < 1000 {
             unsafe { nv_rs_os_busy_us(1_000) };
             t += 1;
         }
-        let (p, a) = pmu_status_record(io).unwrap_or((0, 0));
+        let (p, a) = match pmu_status_record(io) {
+            Ok(sample) => sample,
+            Err(status) => {
+                log(8, status.0, cpuctl, 0);
+                break;
+            }
+        };
+        k += 1;
         mw = p;
         log(5, k, p, a);
     }
-    if completed_all {
+    if k == target {
         *field!(io, status_shape) = Some((mask, count));
     }
     *field!(io, budget) = saved;
