@@ -152,6 +152,7 @@ enum Mode {
     Ack,
     Fw(u8),
     AutoReply,
+    ReplyWithClass(u8),
 }
 
 struct PmuIo<'a, 'b> {
@@ -428,6 +429,11 @@ impl Io for PmuIo<'_, '_> {
             self.surface[entry + 32..entry + 36]
                 .copy_from_slice(&self.max_limit_uv.to_le_bytes());
         }
+        if let Mode::ReplyWithClass(reply_class) = self.mode {
+            assert_ne!(reply_class, class_id);
+            // The LPQ post is visible. Change the echoed class before queuing the reply.
+            self.surface[at + 0x10] = reply_class;
+        }
         let seq = *self.posts.last().unwrap();
         self.enqueue_reply(seq);
         Ok(true)
@@ -463,7 +469,7 @@ fn perf_set_diagnostic_requires_a_full_clean_acknowledgment() {
     for (mode, command, reply, expected_status, expected_class) in [
         (Mode::AutoReply, 0, None, 0, Some(0x1c)),
         (Mode::AutoReply, 1, None, 0, Some(0x1b)),
-        (Mode::AutoReply, 2, None, 0, Some(0x19)),
+        (Mode::ReplyWithClass(0x1a), 2, None, 0, Some(0x19)),
         (Mode::AutoReply, 3, None, 0, Some(0x1a)),
         (Mode::Silent, 2, Some((2, 0)), 0, None),
         (Mode::Silent, 2, Some((0, 1)), 0, None),
@@ -498,6 +504,9 @@ fn perf_set_diagnostic_requires_a_full_clean_acknowledgment() {
             (expected_status, 0),
             "{mode:?}"
         );
+        if let Mode::ReplyWithClass(reply_class) = mode {
+            assert_eq!(state.power_req_buf.borrow()[0x10], reply_class);
+        }
         POWER_LOGS.with(|logs| {
             let expected: Vec<_> = expected_class
                 .into_iter()
