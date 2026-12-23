@@ -1817,6 +1817,9 @@ pub(crate) unsafe fn free_object(h_client: u32, h_object: u32) -> EvoFreeResult 
                     }
                     b += 1;
                 }
+                if slot.rt.has_ctxdma_refs_for_mem(h_client, h_object) {
+                    failed = true;
+                }
                 if slot.rt.release_object_handles_if_unreferenced(h_client, h_object) {
                     owned = true;
                 }
