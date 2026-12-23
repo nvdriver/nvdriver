@@ -663,6 +663,18 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PerfGroupTable::fan_coolers_built`).
 - **Status**: Open.
 
+## VBIOS thermal channel admission
+
+### SD-91 — Thermal ROM selection requires disjoint, complete table rows
+
+- **Stock**: 580.178.04 `_nv013051rm` normalizes short device strides to three bytes during the iteration. The extended channel and adjustment readers (`_nv000263rm`, `_nv000261rm`) advance by the declared stride and read their fixed formats individually.
+- **nvdriver**: Checks the complete declared extent against the owned ROM and rejects strides smaller than the fixed row formats.
+- **Why**: The slot selector must establish each row's byte span before using it as a source of GPU bounds and calibration.
+- **Stock's likely reason**: The existing firmware reader checks individual format reads as objects are constructed.
+- **Suspect it when**: A truncated or overlapping thermal table makes checked device-0 slot selection unavailable.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::thermal_rows`).
+- **Status**: Open.
+
 ## PMGR power policy
 
 ### SD-75 — GV100 class 0x29 SET uses initial host policy state
