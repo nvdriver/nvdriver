@@ -1264,3 +1264,11 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - RAMFC+0xac bit16 always set (was gated !mmu_v1) + sema resource removed:
   libcuda trap unchanged 0x80070000. Probe63 strips promote extras
   (CB reprogram + image rewrite disabled; main_va map kept).
+
+### Probe63 (03415b95, module 2026-12-23-1922) — promote extras innocent
+- CB reprogram (probe3) + image rewrite (probe61) disabled in promote:
+  trap unchanged 0x80070000/data0, PUT=GET=1, rc=124. WFI lo intact
+  0x200004. First launch produced no run (log missing); rerun negative.
+### Probe64 — subcontext_words unconditional (on1493 alignment)
+- channel.rs build_channel: removed `&& !maxwell` gate (fc96aeee skip);
+  on1493 writes subcontext table words on Maxwell too.

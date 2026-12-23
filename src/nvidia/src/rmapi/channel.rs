@@ -2444,9 +2444,11 @@ impl<A: RmAlloc> Table<A> {
         };
         let mut result =
             image::directory_words(base, limit, &mut |op| apply(engine, gpu, instance, op));
-        // Maxwell MMU v1 has no subcontext table (`_nv040836rm` writes only the directory);
-        // writing PDB words at +0x2a0 corrupts fields the FE reads there (pr1623 approach, MIT).
-        if result == status::OK && !maxwell {
+        // Probe64 (2026-12-23): write subcontext words unconditionally, matching
+        // on1493 (pr1623-on-#1493) which passes cuCtxCreate on GM204. The fc96aeee
+        // Maxwell skip came from pr1623-wt (GM200) and was A/B no-cure on the old
+        // baseline; retest on current baseline.
+        if result == status::OK {
             result = image::subcontext_words(&space_of, &mut |op| apply(engine, gpu, instance, op));
         }
         engine.instance_end(gpu, instance, Phase::Directory);
