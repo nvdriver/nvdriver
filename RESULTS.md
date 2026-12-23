@@ -1064,3 +1064,8 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - Poll service gated method==0x248 never fired for libcuda: first trap is at
   SET_OBJECT (0x80070000/data0). Probe41 widens gate to any new trap
   ((addr,data) changed), notes moved to 0x4d58_0c10-12.
+
+### Probe41 (cc126e6a, module 2026-12-23-1450) — change-gate blocks re-service
+- Poll service on any NEW trap: fired once (SET_OBJECT trap), then the
+  (addr,data)-change gate blocked repeats and the FE never resumed.
+  Probe42 removes the change-gate: service every poll while trapped.

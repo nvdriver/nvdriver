@@ -5830,26 +5830,21 @@ impl LiveEngine {
                     // write-back-clear intr. Service at most 4 traps per poll
                     // (libcuda spins in RM_CONTROL, polls are frequent).
                     // Notes: 0x4d58_0c10 = services, 0c11 = last trap addr,
-                    // 0c12 = last trap data. Probe41: gate widened from
-                    // method==0x248 to ANY new trap ((addr,data) changed
-                    // since last service) — libcuda's first trap is at
-                    // SET_OBJECT (method 0, 0x80070000), probe40 never fired.
+                    // 0c12 = last trap data. Probe41 widened the gate to any
+                    // new trap but serviced only once: the change-gate then
+                    // blocked re-service of the same (addr,data) and the FE
+                    // never resumed. Probe42: NO change-gate — service on
+                    // every poll while a trap is latched (≤4 per poll),
+                    // mirroring the probe39 test-channel loop that passed.
                     {
                         use core::sync::atomic::{AtomicU32, Ordering};
                         static TRAP_SERVICES: AtomicU32 = AtomicU32::new(0);
-                        static LAST_TA: AtomicU32 = AtomicU32::new(0);
-                        static LAST_TD: AtomicU32 = AtomicU32::new(0);
                         for _ in 0..4 {
                             let ta = self.rd32(0x40_0704);
                             if ta == 0 {
                                 break;
                             }
                             let td = self.rd32(0x40_0708);
-                            if ta == LAST_TA.load(Ordering::Relaxed)
-                                && td == LAST_TD.load(Ordering::Relaxed)
-                            {
-                                break;
-                            }
                             let cur = self.rd32(0x40_0500);
                             self.wr32(0x40_0500, cur & !0x10001);
                             let intr = self.rd32(0x40_0100);
@@ -5857,8 +5852,6 @@ impl LiveEngine {
                                 self.wr32(0x40_0100, intr);
                             }
                             self.wr32(0x40_0500, cur | 0x10001);
-                            LAST_TA.store(ta, Ordering::Relaxed);
-                            LAST_TD.store(td, Ordering::Relaxed);
                             self.note(
                                 0x4d58_0c10,
                                 TRAP_SERVICES.fetch_add(1, Ordering::Relaxed) + 1,
