@@ -220,6 +220,7 @@ struct nv_rs_drm_device {
     unsigned int semsurf_cancels;
     wait_queue_head_t semsurf_cancels_wq;
     bool evo_resume_committing;
+    struct task_struct *evo_suspend_task;
     bool evo_rebuild_pending;
     u32 user_commit_gen;
     u32 evo_resume_retries;

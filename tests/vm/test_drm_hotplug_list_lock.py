@@ -31,6 +31,7 @@ struct nv_rs_drm_device {
     int evo_resume_work, evo_hotplug_work;
     u32 evo_resume_retries, evo_rebuild_retries;
     u64 user_commit_gen;
+    void *evo_suspend_task;
     nv_rs_drm_atomic_state_t *suspend_state;
     struct drm_device *dev;
     struct nv_rs_drm_crtc crtcs[2];
@@ -42,6 +43,7 @@ struct nv_rs_drm_device {
 #define WRITE_ONCE(x, v) ((x) = (v))
 #define READ_ONCE(x) (x)
 #define IS_ERR(p) ((p) == NULL)
+#define current ((void *)1)
 static bool nv_rs_drm_exiting;
 static bool drm_dev_is_unplugged(struct drm_device *d) { return d->unplugged; }
 static void nv_rs_crtc_cancel_recovery(struct nv_rs_drm_crtc *c) { (void)c; }

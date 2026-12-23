@@ -521,6 +521,7 @@ struct nv_rs_drm_device {
 	u64 user_commit_gen;
 	bool evo_resume_committing;
 	bool evo_resume_hw_failed;
+	struct task_struct *evo_suspend_task;
 	struct mutex evo_poll_lock;
 	struct nv_rs_kms_connector_info evo_poll_conns[NV_RS_KMS_MAX_CONNECTORS];
 	u32 evo_poll_count;
@@ -4112,7 +4113,8 @@ static int nv_rs_drm_atomic_commit(struct drm_device *dev,
 		int commit_ret = drm_atomic_helper_commit(dev, state, nonblock);
 
 		if (commit_ret == 0 && nv_dev &&
-		    !READ_ONCE(nv_dev->evo_resume_committing)) {
+		    !READ_ONCE(nv_dev->evo_resume_committing) &&
+		    READ_ONCE(nv_dev->evo_suspend_task) != current) {
 			nv_rs_drm_atomic_state_t *stale = NULL;
 			bool keep_rebuild_work = false;
 
@@ -4740,6 +4742,7 @@ static void nv_rs_crtc_set_active_fb(struct nv_rs_drm_crtc *nv_crtc,
 	}
 	old_fb = nv_crtc->active_fb;
 	if (old_fb == new_fb) {
+		nv_crtc->active_fb_gen++;
 		if (new_fb)
 			drop_fbs[drop_n++] = new_fb;
 		if (!defer_release)
@@ -6928,7 +6931,11 @@ static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 			suspend_gen = nv_dev->user_commit_gen;
 			mutex_unlock(&nv_dev->suspend_lock);
 			if (need_snap) {
-				nv_rs_drm_atomic_state_t *st = drm_atomic_helper_suspend(devs[idx]);
+				nv_rs_drm_atomic_state_t *st;
+
+				WRITE_ONCE(nv_dev->evo_suspend_task, current);
+				st = drm_atomic_helper_suspend(devs[idx]);
+				WRITE_ONCE(nv_dev->evo_suspend_task, NULL);
 
 				if (!IS_ERR(st)) {
 					mutex_lock(&nv_dev->suspend_lock);
