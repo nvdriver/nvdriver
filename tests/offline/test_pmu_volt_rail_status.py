@@ -15,6 +15,8 @@ FUNCTIONS = [
     "pmu_handle_if_halted",
     "pmu_stage_volt_group",
     "pmu_encode_rpc_status",
+    "pmu_finish_rpc_status",
+    "pmu_acquire_fixed_surface",
     "pmu_exec_boardobjgrp_rpc",
     "pmu_exec_unit_grp_rpc",
     "pmu_exec_volt_grp_rpc",

@@ -6846,6 +6846,34 @@ fn pmu_encode_rpc_status(result: Result<NvStatus, NvStatus>) -> u32 {
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
+fn pmu_finish_rpc_status(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+    result: Result<NvStatus, NvStatus>,
+) -> u32 {
+    let st = pmu_encode_rpc_status(result);
+    if st != 0 {
+        pmu_handle_if_halted(io, gpu_id);
+    }
+    st
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_acquire_fixed_surface(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+    surface: pmu_fbq::FixedSurface,
+) -> u32 {
+    let acquire = {
+        let transport = field!(io, transport);
+        transport.try_acquire_fixed_surface(io, surface)
+    };
+    pmu_finish_rpc_status(io, gpu_id, acquire)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
 fn pmu_exec_boardobjgrp_rpc(
     io: &mut PmuIo<'_, '_>,
     gpu_id: u32,
@@ -6866,11 +6894,7 @@ fn pmu_exec_boardobjgrp_rpc(
             None => transport.execute_with_scratch(io, pmu_fbq::Queue::Low, rpc, scratch_bytes),
         }
     };
-    let st = pmu_encode_rpc_status(result);
-    if st != 0 {
-        pmu_handle_if_halted(io, gpu_id);
-    }
-    st
+    pmu_finish_rpc_status(io, gpu_id, result)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -6883,8 +6907,11 @@ fn pmu_exec_unit_grp_rpc(
     copy_out: bool,
     scratch_bytes: usize,
 ) -> u32 {
+    let fixed_surface =
+        (unit_id == pmu_volt::UNIT_VOLT && class_id == pmu_volt::CLASS_VOLT_RAIL && !copy_out)
+            .then_some(pmu_fbq::FixedSurface::VoltRailSet);
     let mut rpc = pmu_volt::build_unit_boardobjgrp_rpc(unit_id, class_id, copy_out);
-    pmu_exec_boardobjgrp_rpc(io, gpu_id, &mut rpc, scratch_bytes, None)
+    pmu_exec_boardobjgrp_rpc(io, gpu_id, &mut rpc, scratch_bytes, fixed_surface)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -6993,13 +7020,8 @@ fn runtime_pmu_volt_rail_status(
     // cancelled `VOLT_RAIL` `GET_STATUS` request has not retired. Run at most
     // one bounded interrupt service pass when held so a queued late reply can
     // retire it before staging; bail out with zero BAR2 writes otherwise.
-    let acquire = {
-        let transport = field!(io, transport);
-        transport.try_acquire_fixed_surface(io, pmu_fbq::FixedSurface::VoltRailStatus)
-    };
-    let acquire_st = pmu_encode_rpc_status(acquire);
+    let acquire_st = pmu_acquire_fixed_surface(io, gpu_id, pmu_fbq::FixedSurface::VoltRailStatus);
     if acquire_st != 0 {
-        pmu_handle_if_halted(io, gpu_id);
         // SAFETY: `nv_rs_pmu_power_log` only logs scalar diagnostic values.
         unsafe { nv_rs_pmu_power_log(gpu_id, 9, acquire_st, 0, 0) };
         return (acquire_st, None);
@@ -7243,6 +7265,19 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
         None => measured_uv,
     };
 
+    let first_rail_err = |st: u32| (st != 0).then_some((st, (st & 0xff) << 8));
+    // stock divergence SD-46: refuse retries before THERM/VOLT_DEVICE staging
+    // or RPCs while an unretired `CLASS_VOLT_RAIL` `CMD_SET` still owns the
+    // fixed `0x1e5770` super-surface region. Run at most one bounded service
+    // pass when held so an already-queued late reply can retire it cleanly.
+    if let Some(err) = first_rail_err(pmu_acquire_fixed_surface(
+        io,
+        gpu_id,
+        pmu_fbq::FixedSurface::VoltRailSet,
+    )) {
+        return err;
+    }
+
     // Upload THERM_DEVICE[0] (GPU TSENSE) + THERM_CHANNEL[0..16] before VOLT_LOAD so
     // PMGR's BA14HW / PWR_EQUATION_LEAKAGE evaluator (`0x19b72`) never halts after a
     // live voltage change.
@@ -7288,15 +7323,14 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     ) {
         return (0x82, 0x82 << 8);
     }
-    let rail_st = pmu_exec_volt_grp_rpc(
+    if let Some(err) = first_rail_err(pmu_exec_volt_grp_rpc(
         io,
         gpu_id,
         pmu_volt::CLASS_VOLT_RAIL,
         false,
         pmu_volt::VOLT_RAIL_ENTRY_BYTES,
-    );
-    if rail_st != 0 {
-        return (rail_st, (rail_st & 0xff) << 8);
+    )) {
+        return err;
     }
     // Second `CLASS_VOLT_RAIL` SET updates rail 0 in-place with `objSlots == 1 != 0`,
     // causing PMU `voltRailBoardObjGrpSet` (`0x25d43..0x25d47`) to invoke
@@ -7343,10 +7377,7 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
         let transport = field!(io, transport);
         transport.execute(io, &mut load_rpc)
     };
-    let load_st = pmu_encode_rpc_status(load_res);
-    if load_st != 0 {
-        pmu_handle_if_halted(io, gpu_id);
-    }
+    let load_st = pmu_finish_rpc_status(io, gpu_id, load_res);
     (load_st, load_st)
 }
 
