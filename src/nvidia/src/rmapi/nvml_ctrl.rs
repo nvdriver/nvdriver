@@ -114,44 +114,33 @@ fn prom_u8(rd32: &mut impl FnMut(u64) -> u32, off: u32) -> u8 {
     ((w >> ((off & 3) * 8)) & 0xff) as u8
 }
 
-/// Scans the first 4 KiB of the PROM for a usable BIT header
-/// (`ff b8 "BIT" 00`) and returns `(bit_offset, header_bytes, token_bytes, token_count)`.
-///
-/// `verify` selects the callers' contract: the unchecked path stops at the first
-/// signature whose sizes are unusable, while the checksummed path skips it and keeps
-/// scanning until it finds a header whose `hdr_sz` bytes sum to zero.
+#[inline(always)]
+fn prom_byte_opt(rd32: &mut impl FnMut(u64) -> u32, off: usize) -> Option<u8> {
+    (off < PROM_BYTES as usize).then(|| prom_u8(rd32, off as u32))
+}
+
+/// Scans the first 4 KiB for a BIT header. Unchecked readers stop at the first signature
+/// and require 1–64 tokens. Checked readers require a bounded directory and valid checksum.
 fn prom_bit_scan(rd32: &mut impl FnMut(u64) -> u32, verify: bool) -> Option<(u32, u32, u32, u32)> {
-    let mut off = 0u32;
-    while off + 12 <= 0x1000 {
-        if prom_u8(rd32, off) == 0xff
-            && prom_u8(rd32, off + 1) == 0xb8
-            && prom_u8(rd32, off + 2) == b'B'
-            && prom_u8(rd32, off + 3) == b'I'
-            && prom_u8(rd32, off + 4) == b'T'
-            && prom_u8(rd32, off + 5) == 0x00
-        {
-            let hdr_sz = u32::from(prom_u8(rd32, off + 8));
-            let tok_sz = u32::from(prom_u8(rd32, off + 9));
-            let tok_cnt = u32::from(prom_u8(rd32, off + 10));
-            if hdr_sz < 12 || tok_sz < 6 || tok_cnt == 0 || tok_cnt > 64 {
-                if !verify {
-                    return None;
-                }
-            } else if !verify {
-                return Some((off, hdr_sz, tok_sz, tok_cnt));
-            } else if off.saturating_add(hdr_sz) <= PROM_BYTES {
-                let mut sum = 0u8;
-                let mut k = 0u32;
-                while k < hdr_sz {
-                    sum = sum.wrapping_add(prom_u8(rd32, off + k));
-                    k += 1;
-                }
-                if sum == 0 {
-                    return Some((off, hdr_sz, tok_sz, tok_cnt));
-                }
+    let len = PROM_BYTES as usize;
+    let mut read = |at| prom_byte_opt(rd32, at);
+    for off in 0..=0x1000 - 12 {
+        let Some(header) = crate::gpu::rom_bit::BitDirHeader::read_with(&mut read, off, len) else {
+            continue;
+        };
+        if verify {
+            if header.validate(&mut read, len).is_none() {
+                continue;
             }
+        } else if !header.has_valid_sizes() || !(1..=64).contains(&header.token_count) {
+            return None;
         }
-        off += 1;
+        return Some((
+            header.offset as u32,
+            header.header_size as u32,
+            header.token_size as u32,
+            header.token_count as u32,
+        ));
     }
     None
 }
@@ -5394,6 +5383,26 @@ mod tests {
         assert_eq!(prom_bit_header(&mut rd), Some((0x1b0, 16, 8, 64)));
         let mut rd = prom_reader(&prom);
         assert_eq!(prom_bit_header_checked(&mut rd), Some((0x1b0, 16, 8, 64)));
+    }
+
+    #[test]
+    fn checked_bit_header_uses_the_image_extent_and_full_count_byte() {
+        let mut rom = [0u8; 12 + 65 * 6];
+        bit_header_at(&mut rom, 0, 12, 6, 65, true);
+        assert_eq!(prom_bit_header(&mut prom_reader(&rom)), None);
+        assert_eq!(
+            prom_bit_header_checked(&mut prom_reader(&rom)),
+            Some((0, 12, 6, 65))
+        );
+        assert!(crate::gpu::rom_bit::is_valid_bit_header_at(&rom, 0));
+        assert!(!crate::gpu::rom_bit::is_valid_bit_header_at(
+            &rom[..rom.len() - 1],
+            0
+        ));
+        assert!(!crate::gpu::rom_bit::is_valid_bit_header_at(
+            &rom,
+            usize::MAX
+        ));
     }
 
     /// `_nv037435rm`: `'i'` v2 with more than 0x43 data bytes sets the gate from byte 0x43;
