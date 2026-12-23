@@ -165,6 +165,25 @@ def check_generation(version: str):
     if bad:
         die(f"{version}: {', '.join(bad)} are not the generation facts.json records (an interrupted or "
             f"overlapping `add`, or one by an earlier nvdriver that did not write them); run `add` for it again")
+    missing = missing_profile_fields(load(version, "facts.json"))
+    if missing:
+        die(f"{version}: facts.json has no {', '.join(missing)} (extracted by an nvdriver that did not read them "
+            f"yet); run `add` for it again from the release's source tree")
+
+
+def profile_fields() -> set:
+    """Every profile field `add` extracts (`tools/gmc_facts.py`), which the Rust profile renders."""
+    return (set(gmc_facts.PROFILE_FACTS) | set(gmc_facts.PROFILE_SOURCE_FACTS)
+            | set(gmc_facts.PROFILE_SOURCE_FACTS_IF_USED) | set(gmc_facts.PROFILE_SOURCE_CHOICE)
+            | set(gmc_facts.PROFILE_SOURCE_EXPR))
+
+
+def missing_profile_fields(facts: dict) -> list:
+    """The profile fields a release's facts lack, sorted: a release extracted before a field existed (the digests
+    still match, as nothing it wrote changed) would otherwise stop the renderer at that field before any profile is
+    written."""
+    have = facts.get("profile", {})
+    return sorted(f for f in profile_fields() if f not in have)
 
 
 def generation_signature(version: str) -> dict:
