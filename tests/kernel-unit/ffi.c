@@ -14,6 +14,19 @@ struct nv_rs_irq_ops;
 struct nv_rs_extent;
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t live_fan_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void nv_rs_live_fan_lock_acquire(void)
+{
+    if (pthread_mutex_lock(&live_fan_lock))
+        abort();
+}
+
+void nv_rs_live_fan_lock_release(void)
+{
+    if (pthread_mutex_unlock(&live_fan_lock))
+        abort();
+}
 
 size_t nv_rs_gpu_registry_lock(void)
 {

@@ -510,6 +510,10 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_lock();
     fn nv_rs_rmapi_node_unlock();
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_live_fan_lock_acquire();
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_live_fan_lock_release();
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rm_api_lock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rm_api_unlock();
@@ -686,6 +690,324 @@ static LIVE_PSTATE_LOW_POWER_VALUES: [core::sync::atomic::AtomicBool; 32] =
 #[cfg(not(nv_rs_edu_guest))]
 static LIVE_PSTATE_LOW_POWER_DIRTY: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(not(nv_rs_edu_guest))]
+use live_fan::{activate_live_fan_slot_locked, clear_live_fan_slot, sync_live_fan_state};
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) mod live_fan {
+    use super::{nv_rs_live_fan_lock_acquire, nv_rs_live_fan_lock_release, GpuFacts, Node};
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use nv_rs_core::gpu::{
+        fan_cooler::{LiveFanCoolerIdentity, LivePmuFanStatus},
+        telemetry_validity::{find_gpu_slot, find_or_claim_gpu_slot, GpuSlotKey},
+    };
+
+    const LIVE_FAN_SLOT_COUNT: usize = 32;
+
+    struct LiveFanSlot {
+        generation: u32,
+        identity: Option<LiveFanCoolerIdentity>,
+        pwm_fxp16: Option<u32>,
+        status: Option<LivePmuFanStatus>,
+        info_pending: bool,
+        status_pending: bool,
+    }
+
+    impl LiveFanSlot {
+        const fn empty_with(generation: u32) -> Self {
+            Self {
+                generation,
+                identity: None,
+                pwm_fxp16: None,
+                status: None,
+                info_pending: false,
+                status_pending: false,
+            }
+        }
+
+        fn sync(&mut self, facts: &mut GpuFacts) {
+            if self.generation != facts.live_fan_gen {
+                return;
+            }
+            // The RM fan controls reconcile the independently published fields.
+            if self.info_pending {
+                facts.live_fan_cooler_identity = self.identity;
+                self.info_pending = false;
+            }
+            if self.status_pending {
+                facts.live_fan_pwm_fxp16 = self.pwm_fxp16;
+                facts.live_fan_pmu_status = self.status;
+                self.status_pending = false;
+            }
+        }
+    }
+
+    struct LiveFanSlots(core::cell::UnsafeCell<[LiveFanSlot; LIVE_FAN_SLOT_COUNT]>);
+
+    // SAFETY: The payload can only be accessed through a LiveFanLockGuard.
+    unsafe impl Sync for LiveFanSlots {}
+
+    static LIVE_FAN_SLOTS: LiveFanSlots = LiveFanSlots(core::cell::UnsafeCell::new(
+        [const { LiveFanSlot::empty_with(0) }; LIVE_FAN_SLOT_COUNT],
+    ));
+    static LIVE_FAN_KEYS: [GpuSlotKey; LIVE_FAN_SLOT_COUNT] =
+        [const { GpuSlotKey::empty() }; LIVE_FAN_SLOT_COUNT];
+    static NEXT_LIVE_FAN_GEN: AtomicU32 = AtomicU32::new(1);
+    static LIVE_FAN_DIRTY: AtomicBool = AtomicBool::new(false);
+
+    /// Leaf guard. The node mutex, when needed, is already held by the caller.
+    struct LiveFanLockGuard(core::marker::PhantomData<*mut ()>);
+
+    impl LiveFanLockGuard {
+        fn acquire() -> Self {
+            // SAFETY: Call sites take the leaf lock once and perform only bounded data access.
+            unsafe { nv_rs_live_fan_lock_acquire() };
+            Self(core::marker::PhantomData)
+        }
+
+        fn slot_mut(&mut self, index: usize) -> &mut LiveFanSlot {
+            // SAFETY: The guard owns the lock and its mutable borrow limits the slot borrow.
+            unsafe { &mut (*LIVE_FAN_SLOTS.0.get())[index] }
+        }
+
+        fn publication_slot(&mut self, gpu_id: u32, generation: u32) -> Option<&mut LiveFanSlot> {
+            let slot = self.slot_mut(find_gpu_slot(&LIVE_FAN_KEYS, gpu_id)?);
+            if generation == 0 || slot.generation != generation {
+                return None;
+            }
+            // Readers take the leaf lock before inspecting the pending payload.
+            LIVE_FAN_DIRTY.store(true, Ordering::Release);
+            Some(slot)
+        }
+    }
+
+    impl Drop for LiveFanLockGuard {
+        fn drop(&mut self) {
+            // SAFETY: This non-Send guard was created by acquiring the lock on this task.
+            unsafe { nv_rs_live_fan_lock_release() };
+        }
+    }
+
+    fn reset_live_fan_facts(facts: &mut GpuFacts, generation: u32) {
+        facts.live_fan_gen = generation;
+        facts.live_fan_pwm_fxp16 = None;
+        facts.live_fan_cooler_identity = None;
+        facts.live_fan_pmu_status = None;
+    }
+
+    /// Starts a fresh publication epoch under the node mutex, after runtime startup succeeds.
+    #[inline(never)]
+    pub(super) fn activate_live_fan_slot_locked(facts: &mut GpuFacts, gpu_id: u32) {
+        let generation = {
+            let mut guard = LiveFanLockGuard::acquire();
+            if let Some(index) = find_or_claim_gpu_slot(&LIVE_FAN_KEYS, gpu_id) {
+                let mut generation = NEXT_LIVE_FAN_GEN.fetch_add(1, Ordering::Relaxed);
+                if generation == 0 {
+                    generation = NEXT_LIVE_FAN_GEN.fetch_add(1, Ordering::Relaxed);
+                }
+                *guard.slot_mut(index) = LiveFanSlot::empty_with(generation);
+                generation
+            } else {
+                0
+            }
+        };
+        reset_live_fan_facts(facts, generation);
+    }
+
+    /// Invalidates the generation and reclaims its slot under the caller's node mutex.
+    /// Pass `None` if the node or its GPU facts have already been removed.
+    #[inline(never)]
+    pub(crate) fn clear_live_fan_slot(facts: Option<&mut GpuFacts>, gpu_id: u32) {
+        if let Some(facts) = facts {
+            reset_live_fan_facts(facts, 0);
+        }
+        let mut guard = LiveFanLockGuard::acquire();
+        if let Some(index) = find_gpu_slot(&LIVE_FAN_KEYS, gpu_id) {
+            *guard.slot_mut(index) = LiveFanSlot::empty_with(0);
+            LIVE_FAN_KEYS[index].clear();
+        }
+    }
+
+    /// Captures a publication generation before the runtime worker samples the GPU.
+    #[allow(dead_code, reason = "the runtime fan producer is wired separately")]
+    pub(crate) fn live_fan_generation(gpu_id: u32) -> Option<u32> {
+        let mut guard = LiveFanLockGuard::acquire();
+        let index = find_gpu_slot(&LIVE_FAN_KEYS, gpu_id)?;
+        Some(guard.slot_mut(index).generation)
+    }
+
+    /// Sets or clears cooler identity for the captured generation. Returns false for a retired epoch.
+    #[allow(dead_code, reason = "the runtime fan producer is wired separately")]
+    pub(crate) fn publish_live_fan_info(
+        gpu_id: u32,
+        generation: u32,
+        identity: Option<LiveFanCoolerIdentity>,
+    ) -> bool {
+        let mut guard = LiveFanLockGuard::acquire();
+        let Some(slot) = guard.publication_slot(gpu_id, generation) else {
+            return false;
+        };
+        slot.identity = identity;
+        slot.info_pending = true;
+        true
+    }
+
+    /// Publishes PWM and PMU status together. A fallback sample can clear status and retain identity.
+    #[allow(dead_code, reason = "the runtime fan producer is wired separately")]
+    pub(crate) fn publish_live_fan_status(
+        gpu_id: u32,
+        generation: u32,
+        pwm_fxp16: Option<u32>,
+        status: Option<LivePmuFanStatus>,
+    ) -> bool {
+        let mut guard = LiveFanLockGuard::acquire();
+        let Some(slot) = guard.publication_slot(gpu_id, generation) else {
+            return false;
+        };
+        slot.pwm_fxp16 = pwm_fxp16;
+        slot.status = status;
+        slot.status_pending = true;
+        true
+    }
+
+    /// Applies pending data under the node mutex. The node mutex also serializes key changes.
+    #[inline(never)]
+    pub(super) fn sync_live_fan_state(node: &mut Node) {
+        if !LIVE_FAN_DIRTY.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        for (index, key) in LIVE_FAN_KEYS.iter().enumerate() {
+            let gpu_id = key.load();
+            if gpu_id != u32::MAX
+                && let Some(facts) = node.gpus.facts_mut(gpu_id)
+            {
+                LiveFanLockGuard::acquire().slot_mut(index).sync(facts);
+            }
+        }
+    }
+
+    #[cfg(all(test, feature = "host"))]
+    mod tests {
+        use super::*;
+        use crate::rmapi_node::{add_test_gpu, test_rmapi_node};
+        use nv_rs_core::gpu::fan_cooler::LiveFanCoolerInfo;
+
+        #[test]
+        fn retired_slots_can_be_reused_for_more_than_32_gpu_ids() {
+            let mut facts = GpuFacts::new(0x1400_00a1, 0x1dba_10de, 0, 0);
+            for gpu_id in 0x10000..0x1001f {
+                activate_live_fan_slot_locked(&mut facts, gpu_id);
+                assert_ne!(facts.live_fan_gen, 0);
+            }
+            for gpu_id in 0x1001f..0x10047 {
+                activate_live_fan_slot_locked(&mut facts, gpu_id);
+                let generation = facts.live_fan_gen;
+                assert_eq!(live_fan_generation(gpu_id), Some(generation));
+                clear_live_fan_slot(Some(&mut facts), gpu_id);
+                assert_eq!(live_fan_generation(gpu_id), None);
+                assert!(!publish_live_fan_status(gpu_id, generation, Some(1), None));
+            }
+            for gpu_id in 0x10000..0x1001f {
+                assert!(live_fan_generation(gpu_id).is_some());
+                clear_live_fan_slot(None, gpu_id);
+            }
+        }
+
+        #[test]
+        fn sync_checks_generation_and_preserves_typed_fan_data_until_retirement() {
+            let fixture = test_rmapi_node();
+            let gpu_id = add_test_gpu(fixture.node, 91, 0x1dba, 0x1400_00a1);
+            // SAFETY: The serial kernel-unit test owns this node exclusively.
+            let node = unsafe { &mut *fixture.node };
+            assert_eq!(live_fan_generation(gpu_id), None);
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            activate_live_fan_slot_locked(facts, gpu_id);
+            let stale = facts.live_fan_gen;
+            let identity = LiveFanCoolerIdentity {
+                cooler_slot: 4,
+                cooler_type: 2,
+                info: LiveFanCoolerInfo {
+                    cooler_idx: [4, 7, 0xff, 0xff],
+                    flags: 0x47,
+                    tach_rate: 2,
+                    tach_supported: true,
+                    control_unit: 2,
+                    tach_pin: 13,
+                    pwm_source: 10,
+                    pwm_freq_hz: 27_000,
+                    max_fan_min_time_ms: 5_000,
+                    ..LiveFanCoolerInfo::DEFAULT
+                },
+            };
+            let status = LivePmuFanStatus {
+                cooler_slot: 4,
+                cooler_type: 2,
+                fw_cooler_type: 7,
+                control_unit: 2,
+                rpm_curr: 1200,
+                pwm_requested_fxp16: 0x6000,
+                max_fan_active: true,
+                pwm_actual_fxp16: 0x4e00,
+                rpm_target: 1500,
+                rpm_last: 1180,
+                rpm_min: 1100,
+                rpm_max: 3770,
+                pwm_min_fxp16: 0x3333,
+                pwm_max_fxp16: 0x1_0000,
+                bounded_level_scale: true,
+            };
+            let pwm = Some(status.pwm_actual_fxp16);
+            let sample = Some(status);
+            assert!(publish_live_fan_info(gpu_id, stale, Some(identity)));
+            assert!(publish_live_fan_status(gpu_id, stale, pwm, sample));
+            activate_live_fan_slot_locked(facts, gpu_id);
+            let active = facts.live_fan_gen;
+            assert_ne!(active, stale);
+            assert!(!publish_live_fan_info(gpu_id, stale, Some(identity)));
+            assert!(!publish_live_fan_status(gpu_id, stale, pwm, sample));
+            sync_live_fan_state(node);
+            let facts = node.gpus.facts(gpu_id).unwrap();
+            assert_eq!(facts.live_fan_cooler_identity, None);
+            assert_eq!(facts.live_fan_pmu_status, None);
+            let unknown = LivePmuFanStatus {
+                control_unit: 0,
+                ..status
+            };
+            let conflict = LivePmuFanStatus {
+                cooler_slot: 5,
+                cooler_type: 1,
+                control_unit: 1,
+                ..status
+            };
+            assert!(publish_live_fan_info(gpu_id, active, Some(identity)));
+            for sample in [Some(unknown), Some(conflict), None, Some(status)] {
+                assert!(publish_live_fan_status(gpu_id, active, pwm, sample));
+                sync_live_fan_state(node);
+                let facts = node.gpus.facts(gpu_id).unwrap();
+                assert_eq!(facts.live_fan_cooler_identity, Some(identity));
+                assert_eq!(facts.live_fan_pmu_status, sample);
+                assert_eq!(facts.live_fan_pwm_fxp16, pwm);
+            }
+            assert!(publish_live_fan_info(gpu_id, active, None));
+            sync_live_fan_state(node);
+            let facts = node.gpus.facts(gpu_id).unwrap();
+            assert_eq!(facts.live_fan_cooler_identity, None);
+            assert_eq!(facts.live_fan_pmu_status, sample);
+            assert_eq!(facts.live_fan_pwm_fxp16, pwm);
+            assert!(publish_live_fan_info(gpu_id, active, Some(identity)));
+            sync_live_fan_state(node);
+            let facts = node.gpus.facts_mut(gpu_id).unwrap();
+            assert_eq!(facts.live_fan_pmu_status, Some(status));
+            clear_live_fan_slot(Some(facts), gpu_id);
+            assert_eq!(facts.live_fan_gen, 0);
+            assert_eq!(facts.live_fan_cooler_identity, None);
+            assert_eq!(facts.live_fan_pmu_status, None);
+            assert_eq!(facts.live_fan_pwm_fxp16, None);
+            assert!(!publish_live_fan_info(gpu_id, active, Some(identity)));
+        }
+    }
+}
 
 /// Publishes whether the GPU's idle P-state governor is currently holding a P8 low-power state
 /// without blocking on `nv_rs_rmapi_node_lock` (which `RM_FREE` may hold while waiting on the
@@ -3591,6 +3913,11 @@ unsafe fn finish_runtime_activation(
                 Ok((uuid, pci_device_id, fault_ring_cpu, fault_ring_size))
             })
             .transpose();
+        if registration.is_ok()
+            && let Some(facts) = node.gpus.facts_mut(gpu_id)
+        {
+            activate_live_fan_slot_locked(facts, gpu_id);
+        }
         drop(node_guard);
         let registration = match registration {
             Ok(registration) => registration,
@@ -4320,6 +4647,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let has_pascal_userd_bar1 = (&*ptr::addr_of!(LIVE_ENGINES))
             .by_gpu(gpu_id)
             .is_some_and(|engine| engine.has_pascal_userd_bar1());
+        if retired_pages.is_ok()
+            && let Some(facts) = node.gpus.facts_mut(gpu_id)
+        {
+            activate_live_fan_slot_locked(facts, gpu_id);
+        }
         drop(node_guard);
         if let Some((limits, arch, pci_device_id)) = power_limits {
             if let Some(limits) = limits {
@@ -4456,14 +4788,15 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             }
             nv_rs_rmapi_purge_pgraph_rc_gpu(gpu_id);
         }
-            if !node_ptr.is_null() {
-                let node = &mut *node_ptr;
-                if let Some(facts) = node.gpus.facts_mut(gpu_id) {
-                    facts.gv100_gr_static_info_loaded = false;
-                    facts.video = None;
-                    facts.gp104_topology = None;
-                }
+            let mut facts = node_ptr
+                .as_mut()
+                .and_then(|node| node.gpus.facts_mut(gpu_id));
+            if let Some(facts) = &mut facts {
+                facts.gv100_gr_static_info_loaded = false;
+                facts.video = None;
+                facts.gp104_topology = None;
             }
+            clear_live_fan_slot(facts, gpu_id);
             nv_rs_rmapi_node_unlock();
             nv_rs_rm_api_lock();
             if !retired {
@@ -7111,6 +7444,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
     bus: u8,
     slot: u8,
 ) -> i32 {
+    // SAFETY: The caller holds the node mutex and valid() checks the node before use.
     unsafe {
         if !valid(node) {
             return EINVAL;
@@ -7178,7 +7512,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => {
                 #[cfg(not(nv_rs_edu_guest))]
-                reset_vbios_thermal_device_slot_locked(gpu_id);
+                {
+                    clear_live_fan_slot(None, gpu_id);
+                    reset_vbios_thermal_device_slot_locked(gpu_id);
+                }
                 0
             }
             Err(error) => error,
@@ -9093,6 +9430,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
     os_desc: *mut OsDescPin,
     build_major: *mut u32,
 ) -> i32 {
+    // SAFETY: The caller holds the node mutex and supplies live kernel buffers as documented.
     unsafe {
         if !valid(node)
             || (top.is_null() && top_length != 0)
@@ -9116,6 +9454,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_execute(
         }
         #[cfg(not(nv_rs_edu_guest))]
         sync_live_pstate_low_power(&mut *node);
+        #[cfg(not(nv_rs_edu_guest))]
+        sync_live_fan_state(&mut *node);
         ptr::write(build_major, 0);
         let top = block(top, top_length);
         #[cfg(not(nv_rs_edu_guest))]
