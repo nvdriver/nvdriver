@@ -929,3 +929,8 @@ slot fill: a VALUE-changing ref-counter update to an unconsumed VEID stalls
 the FE permanently in our bring-up (same-value rewrites drain, variant2).
 Probe26 tests GR_CLK_GATE_CTRL (0x400088=0xe007bfe7 pre-submit) as the drain
 enable.
+
+### Probe26 (c04f9464, 2026-12-23) — GR_CLK_GATE_CTRL negative
+Writing region-6 value 0xe007bfe7 to 0x400088 pre-submit (readback exact)
+does not unblock variant=0: identical trap (0x10248/0x33fff). Clock-gate
+bits are not the CWD drain enable.

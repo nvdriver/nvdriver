@@ -65,7 +65,7 @@ use nv_rs_abi::NvStatus;
 
 pub const BIG_PAGE_SHIFT: u8 = super::golden_run_gm200::BIG_PAGE_SHIFT;
 pub const MAXWELL_B: u32 = 0xb197;
-pub const WORK_BYTES: u64 = 0x3000;
+pub const WORK_BYTES: u64 = 0x4000;
 pub const GPFIFO_OFFSET: u64 = 0;
 pub const GPFIFO_ENTRIES: u32 = 0x200;
 pub const PUSH_OFFSET: u64 = 0x1000;
@@ -439,6 +439,46 @@ pub fn build_push_words<F: FnMut(u32)>(
     // 0x20012000 decode subch=1); mirror that for the compute class so the test
     // channel isolates class handling from subchannel choice.
     let subch = if class == 0xb1c0 { 1 } else { 0 };
+    // Probe27 (2026-12-23): temporal split across two GPFIFO entries.
+    // Variant 6 (entry0): everything up to and including CWD write #1
+    // (VEID63 VALUE 832), terminated by a host release. Variant 7 (entry1):
+    // the VALUE-changing write #2 (VEID63 VALUE 831), the remaining fresh
+    // VEIDs, mark1, GR release, mark2. The driver waits for entry0's host
+    // release, delays, then rings PUT=2 — seconds between the two writes
+    // to the same VEID. Pass => drain is merely slow; hang => never drains.
+    if pb_variant == 6 {
+        put(&host(host_sem_va, HOST_PAYLOAD, HOST_RELEASE));
+        put(&mark(0));
+        put(&[method(subch, 0, 1), class]);
+        if class == 0xb1c0 {
+            for &(hdr, data) in &[
+                (0x2001_2040u32, 0x0000_0000u32),
+                (0x2001_2085, 0x0100_0000),
+                (0x2001_20c4, 0x0000_0502),
+            ] {
+                put(&[hdr, data]);
+            }
+        }
+        put(&[method(subch, 0x248, 1), 0x0003_403f]);
+        put(&host(host_sem_va, HOST_PAYLOAD, HOST_RELEASE));
+        return at;
+    }
+    if pb_variant == 7 {
+        put(&[method(subch, 0x248, 1), 0x0003_3fff]);
+        for veid in (0..63u32).rev() {
+            put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
+        }
+        put(&mark(1));
+        put(&[
+            method(subch, 0x1b00, 4),
+            (gr_sem_va >> 32) as u32 & 0xff,
+            gr_sem_va as u32,
+            GR_PAYLOAD,
+            0x1000_0000,
+        ]);
+        put(&mark(2));
+        return at;
+    }
     put(&host(host_sem_va, HOST_PAYLOAD, HOST_RELEASE));
     put(&mark(0));
     put(&[method(subch, 0, 1), class]);
@@ -877,6 +917,19 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
     let entry = gpfifo_entry(work_va + PUSH_OFFSET, push_len as u32);
     Vram::write32(e, work + GPFIFO_OFFSET, entry[0]);
     Vram::write32(e, work + GPFIFO_OFFSET + 4, entry[1]);
+    if pb_variant == 6 {
+        let push_len1 = write_push_words(
+            e,
+            work + PUSH_OFFSET + 0x2000,
+            work_va + GR_SEM_OFFSET,
+            work_va + HOST_SEM_OFFSET,
+            class,
+            7,
+        );
+        let entry1 = gpfifo_entry(work_va + PUSH_OFFSET + 0x2000, push_len1 as u32);
+        Vram::write32(e, work + GPFIFO_OFFSET + 8, entry1[0]);
+        Vram::write32(e, work + GPFIFO_OFFSET + 12, entry1[1]);
+    }
     let tsg = const { tsg_header(TSG_ID, 1) };
     let rl = lfifo::encode_runlist_channel_v1([0, 0, (inst as u32) | chid, (inst >> 32) as u32]);
     for (i, w) in [tsg[0], tsg[1], rl[0], rl[1]].into_iter().enumerate() {
@@ -1006,6 +1059,15 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
             let fecs = Io::read32(e, 0x40_9c18);
             e.report(REPORT_AT_HOST + 1, fecs);
             out.step = 3;
+            if pb_variant == 6 {
+                // Probe27: let the FE drain entry0's CWD update for a full
+                // second before exposing entry1's VALUE-changing write.
+                for _ in 0..100 {
+                    e.delay_us(10_000);
+                }
+                let _ = e.bar1_write32(gp_put, 2);
+                e.flush();
+            }
             let (ok, v) = poll_vram(e, work + GR_SEM_OFFSET, GR_PAYLOAD);
             out.gr_sem = v;
             if ok {
