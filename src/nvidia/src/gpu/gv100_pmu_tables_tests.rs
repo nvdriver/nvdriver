@@ -674,6 +674,43 @@ fn pwr_device_header_count_is_derived_from_the_table() {
     assert_eq!(hdr[8..12], 0x8081u32.to_le_bytes());
 }
 
+#[test]
+fn pwr_channel_poll_mask_includes_quadro_channel_ten() {
+    let mut types = [0; 16];
+    types[..=10].fill(1);
+    types[15] = 1;
+    let mut channels = rom_with_pwr_devices(&types, &[]);
+    let ch10 = 0x106 + 10 * 22;
+    channels[ch10 + 6..ch10 + 8].copy_from_slice(&0x1800u16.to_le_bytes());
+
+    // The PMGR fixture has a flagged 0x11 sensor referencing I2C device 0x4e.
+    let mut rom = pmgr_rom();
+    let table = rom.len() as u32;
+    rom.extend_from_slice(&channels[0x100..]);
+    rom[0x7c..0x80].copy_from_slice(&table.to_le_bytes());
+    let emit_channels = |rom: &[u8]| pmgr_group(rom, 0x28, None);
+    let (status, payload) = emit_channels(&rom);
+    assert_eq!(status, Some(()));
+    use crate::le::idx;
+    assert_eq!(idx::u32(&payload, 0x1c), 0x0000_87ff);
+    let entry = 0x30 + 10 * 0x150;
+    assert_eq!(idx::u32(&payload, entry + 0x0c), 0x1000);
+    assert_eq!(idx::u32(&payload, entry + 0x18), 0x1800);
+    rom[PMGR_SENSOR_ROW] = 1;
+    assert_eq!(emit_channels(&rom), (Some(()), payload));
+
+    for offset in [PMGR_DCB + 6, PMGR_I2C] {
+        let mut invalid = rom.clone();
+        invalid[offset] = 0;
+        assert_eq!(emit_channels(&invalid).0, None);
+    }
+    rom[0x68..0x6c].fill(0);
+    rom[0x36..0x38].fill(0);
+    let (status, payload) = emit_channels(&rom);
+    assert_eq!(status, Some(()));
+    assert_eq!(idx::u32(&payload, 0x1c), 0xff);
+}
+
 /// The #136 PCIe board without a trailing `PWR_CHRELATIONSHIP` table: four type-2 devices
 /// sharing inputs 1 and 2. Because the fallback sub-group is input-keyed and would collide,
 /// we build the device-keyed slots and emit an empty sub-group header (count=0, mask=0)

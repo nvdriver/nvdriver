@@ -77,6 +77,16 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/pmu_pmgr.rs` (`IDLE_MASK_FB`).
 - **Status:** open.
 
+### SD-74 — GV100 class 0x28 polling membership comes from the ROM
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv051697rm` builds the mask by calling each installed channel's polling callback. For physical channels, `_nv015452rm` delegates to the installed device.
+- **nvdriver**: Derives the mask from the ROM channel, sensor and DCB I²C tables, including physical INA3221 channels and the admitted aggregate channels. Without a sensor table, it retains the low-eight-slot topology fallback.
+- **Why**: Initial SET encoding runs before live RM device state exists.
+- **Stock's likely reason**: Guess: callbacks let each installed device declare how it is sampled.
+- **Suspect it when**: Class 0x28's sampling mask differs on a board with different sensor routing.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_channel_poll_mask`).
+- **Status**: Open. The full class 0x28 payload matches all three ROM-matched stock captures.
+
 ## GSP-RM events and RC
 
 ### SD-32 — A busy error notifier holds the GPU's later RC records
