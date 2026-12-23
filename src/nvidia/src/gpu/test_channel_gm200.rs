@@ -219,6 +219,26 @@ pub const REPORT_MMU: usize = REPORT_DUMP + 2 * HEADER_DUMP_SLOTS;
 pub const REPORT_FIFO_ACCESS: usize = REPORT_MMU + MMU_REGS.len();
 pub const GR_FIFO_ACCESS: u32 = 0x40_0500;
 pub const REPORT_COUNT: usize = REPORT_FIFO_ACCESS + 1;
+/// Probe23: FE/ctxsw state sweep at the end of every run (pass AND wedge), so
+/// the hanging state can be diffed against the passing one. FE range + FECS
+/// ctxsw mailboxes/current-ctx + object table + MME/memfmt ESRs.
+pub const WEDGE_REGS: [u32; 65] = [
+    0x40_4154, 0x40_4170, 0x40_4194, 0x40_41c0, 0x40_41c4, 0x40_41d0, 0x40_41d4, 0x40_41d8,
+    0x40_41ec, 0x40_41f0, 0x40_4200, 0x40_4204, 0x40_4208, 0x40_420c, 0x40_4210, 0x40_4214,
+    0x40_4218, 0x40_421c, 0x40_4220, 0x40_4224, 0x40_4228, 0x40_422c, 0x40_4230, 0x40_4234,
+    0x40_4238, 0x40_423c, 0x40_4240, 0x40_4490, 0x40_4600, 0x40_64c8, 0x40_9800, 0x40_9808,
+    0x40_980c, 0x40_9810, 0x40_9814, 0x40_9818, 0x40_981c, 0x40_9b04, 0x40_9b08, 0x40_9b0c,
+    0x40_9c18, 0x40_9c1c, 0x40_9c20, 0x41_a018,
+    0x40_5b60, 0x40_5b64, 0x40_5b68, 0x40_5b6c, 0x40_5b70, 0x40_5b74, 0x40_5b78, 0x40_5b7c,
+    0x40_5b80, 0x40_5b84, 0x40_5b88, 0x40_5b8c, 0x40_5b90, 0x40_5b94, 0x40_5b98, 0x40_5b9c,
+    0x40_5ba0, 0x40_5ba4, 0x40_5ba8, 0x40_5bac, 0x40_5bb0,
+];
+/// Probe23: ctx-image register-shadow words (region-8 save list mirrors
+/// 0x405b00/10/20/60 at image offsets 0x244/0x248/0x24c/0x250), template then
+/// slot copy.
+pub const SHADOW_OFFSETS: [u64; 4] = [0x244, 0x248, 0x24c, 0x250];
+pub const REPORT_WEDGE: usize = REPORT_COUNT + 1;
+pub const REPORT_SHADOW: usize = REPORT_WEDGE + WEDGE_REGS.len();
 /// The TSG holding the test channel. 580 schedules every channel inside a TSG
 /// (runlist TSG header, then the channel entries; preempt by TSG).
 pub const TSG_ID: u32 = 0;
@@ -375,7 +395,7 @@ pub fn push_words_class_into(
     class: u32,
 ) -> usize {
     let mut at = 0usize;
-    build_push_words(gr_sem_va, host_sem_va, class, |w| {
+    build_push_words(gr_sem_va, host_sem_va, class, 0, |w| {
         words[at] = w;
         at += 1;
     });
@@ -389,6 +409,7 @@ pub fn build_push_words<F: FnMut(u32)>(
     gr_sem_va: u64,
     host_sem_va: u64,
     class: u32,
+    pb_variant: u32,
     mut emit: F,
 ) -> usize {
     let host = |va: u64, payload: u32, release: u32| {
@@ -448,17 +469,30 @@ pub fn build_push_words<F: FnMut(u32)>(
             0,
         ]);
     }
-    // Probe22b (2026-12-23): CWD_REF_COUNTER field decode — word = (VALUE<<8)|VEID
-    // (VALUE bits[19:8], init 832 = 0x340; VEID bits[5:0], init 63). Libcuda's 71
-    // writes = VEIDs 63..0 ONCE (VALUE 832) + VEIDs 63..57 REPEATED (VALUE 831);
-    // the FE wedge sits at the first repeat AND the first VALUE!=832. Variant A
-    // disambiguates: 64 fresh VEID writes (VALUE 832) + 6 REPEATS with the SAME
-    // VALUE 832. Hang => VEID-repeat hazard; pass => VALUE-change trigger.
-    for veid in (0..64u32).rev() {
-        put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
-    }
-    for veid in (58..64u32).rev() {
-        put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
+    // Probe23: PB-variant countdown (module param test_pb_variant):
+    // 0 = stock 71 descending (VEID 63..0 VALUE 832 + repeats VEID 63..57
+    // VALUE 831); 1 = 64 fresh VEIDs only (VALUE 832, passes); 2 = 64 fresh +
+    // 6 repeats VEID 63..58 SAME VALUE 832 (variant A, hangs). Word =
+    // (VALUE<<8)|VEID.
+    match pb_variant {
+        1 => {
+            for veid in (0..64u32).rev() {
+                put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
+            }
+        }
+        2 => {
+            for veid in (0..64u32).rev() {
+                put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
+            }
+            for veid in (58..64u32).rev() {
+                put(&[method(subch, 0x248, 1), 0x0003_4000 | veid]);
+            }
+        }
+        _ => {
+            for k in 0..71u32 {
+                put(&[method(subch, 0x248, 1), 0x0003_403f - k]);
+            }
+        }
     }
     put(&mark(1));
     put(&[
@@ -481,9 +515,10 @@ pub fn write_push_words<E: Vram>(
     gr_sem_va: u64,
     host_sem_va: u64,
     class: u32,
+    pb_variant: u32,
 ) -> usize {
     let mut off = 0u64;
-    build_push_words(gr_sem_va, host_sem_va, class, |w| {
+    build_push_words(gr_sem_va, host_sem_va, class, pb_variant, |w| {
         Vram::write32(e, base + off, w);
         off += 4;
     });
@@ -597,8 +632,13 @@ fn replay_alias_list<E: Io>(e: &mut E, list: &[u8]) {
     }
 }
 
-pub fn run<E: Io + Vram + Bar1 + Report>(e: &mut E, chid: u32, golden: &Backings) -> Outcome {
-    run_class(e, chid, golden, MAXWELL_B, &[])
+pub fn run<E: Io + Vram + Bar1 + Report>(
+    e: &mut E,
+    chid: u32,
+    golden: &Backings,
+    pb_variant: u32,
+) -> Outcome {
+    run_class(e, chid, golden, MAXWELL_B, &[], pb_variant)
 }
 
 /// [`run`] binding an arbitrary class (bring-up probe: compute 0xb1c0).
@@ -608,6 +648,7 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
     golden: &Backings,
     class: u32,
     alias_list: &[u8],
+    pb_variant: u32,
 ) -> Outcome {
     let mut out = Outcome {
         status: NvStatus::OK,
@@ -806,6 +847,7 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         work_va + GR_SEM_OFFSET,
         work_va + HOST_SEM_OFFSET,
         class,
+        pb_variant,
     );
     let entry = gpfifo_entry(work_va + PUSH_OFFSET, push_len as u32);
     Vram::write32(e, work + GPFIFO_OFFSET, entry[0]);
@@ -901,22 +943,6 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
         Io::write32(e, reg, prev | 0x10);
         let _ = Io::read32(e, reg);
     }
-    // Probe22c (2026-12-23): variant A (64 CWD writes + 6 same-VALUE repeats)
-    // hangs (ce8b44d0) — per-VEID pending-slot hazard; the consumer never
-    // drains. Stock's creation clear-block programs CWD-cluster regs we never
-    // write; on GM204, 0x405b10 reads 0x1000 where stock-GV100 writes
-    // 0xff001800 (0x405b04/08/0c/… read as PRI-error here, so only 0x405b10
-    // is touched). Set it before submit and see if the repeats now drain.
-    {
-        const CWD_Q: u32 = 0x40_5b10;
-        let prev = Io::read32(e, CWD_Q);
-        e.report(REPORT_PROBE, prev);
-        if (prev & 0xfff0_0000) != 0xbad0_0000 && prev != u32::MAX {
-            Io::write32(e, CWD_Q, 0xff00_1800);
-            let after = Io::read32(e, CWD_Q);
-            e.report(REPORT_PROBE + 1, after);
-        }
-    }
     let mut submitted = true;
     for op in lfifo::encode_runlist_submit_mmio((runlist >> 12) as u32, 0, 2, RUNLIST) {
         submitted &= exec(e, op);
@@ -964,6 +990,17 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
     for (i, &reg) in FAIL_REGS.iter().enumerate() {
         let value = Io::read32(e, reg);
         e.report(REPORT_FAIL + i, value);
+    }
+    // Probe23: wedge/pass state sweep (live regs + ctx-image shadow words).
+    for (i, &reg) in WEDGE_REGS.iter().enumerate() {
+        let value = Io::read32(e, reg);
+        e.report(REPORT_WEDGE + i, value);
+    }
+    for (i, &off) in SHADOW_OFFSETS.iter().enumerate() {
+        let value = Vram::read32(e, golden.ctx + off);
+        e.report(REPORT_SHADOW + i, value);
+        let value = Vram::read32(e, ctx + off);
+        e.report(REPORT_SHADOW + SHADOW_OFFSETS.len() + i, value);
     }
     for i in 0..MARK_PAYLOADS.len() {
         let value = Vram::read32(e, work + HOST_SEM_OFFSET + (i as u64 + 1) * MARK_STRIDE);

@@ -499,6 +499,10 @@ static unsigned int maxwell_devinit = 0;
 module_param(maxwell_devinit, uint, 0444);
 MODULE_PARM_DESC(maxwell_devinit, "Opt-in GM20x cold POST at first open, nouveau-derived (0=off default, 1=dry run: parse PROM and log, 2=run VBIOS DEVINIT on PMU if not posted, 3=also start PRE_OS)");
 u32 nv_rs_maxwell_devinit(void) { return maxwell_devinit; }
+static unsigned int test_pb_variant = 0;
+module_param(test_pb_variant, uint, 0444);
+MODULE_PARM_DESC(test_pb_variant, "Probe23: GM200 test-channel pushbuffer countdown selector (0=stock 71-write countdown, 1=64 writes no repeats, 2=64 writes + 6 same-VALUE VEID repeats)");
+u32 nv_rs_test_pb_variant(void) { return READ_ONCE(test_pb_variant); }
 static unsigned int maxwell_wpr = 0;
 module_param(maxwell_wpr, uint, 0444);
 MODULE_PARM_DESC(maxwell_wpr, "Opt-in GM200 WPR for the PMU ACR: compose FECS/GPCCS LS images from gm20x.fw, write them near the top of VRAM and patch the ACR descriptor (0=off default, 1=on: ACR bootstraps FECS/GPCCS, 2=580 image with the PMU LS RTOS, which then bootstraps FECS/GPCCS)");

@@ -50,6 +50,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_userd_block_available(gpu_id: u32, block: u32, owner: u64) -> bool;
     fn nv_rs_pci_bar1_bytes(pci: *mut c_void, bytes: *mut u64) -> i32;
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    fn nv_rs_test_pb_variant() -> u32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_pascal_tlb_ack() -> u32;
     fn nv_rs_os_schedule_tick();
@@ -4865,7 +4866,8 @@ impl LiveEngine {
         // so discriminate on a virgin FE: graphics+countdown71 vs compute.
         // Report offset 0x800 keeps the compute run's ERR/FAIL/MARK block separate
         // from the graphics run's (both write NOTE+0x14+idx).
-        let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden);
+        let pb_variant = unsafe { nv_rs_test_pb_variant() };
+        let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden, pb_variant);
         self.flush_bus();
         TEST_REPORT_OFFSET.store(0x800, Ordering::Relaxed);
         let alias_len = ALIAS_LEN.load(Ordering::Relaxed) as usize;
@@ -4880,8 +4882,14 @@ impl LiveEngine {
         } else {
             &[][..]
         };
-        let compute =
-            nv_rs_core::gpu::test_channel_gm200::run_class(self, chid, golden, 0xb1c0, alias_slice);
+        let compute = nv_rs_core::gpu::test_channel_gm200::run_class(
+            self,
+            chid,
+            golden,
+            0xb1c0,
+            alias_slice,
+            pb_variant,
+        );
         self.flush_bus();
         TEST_REPORT_OFFSET.store(0, Ordering::Relaxed);
         let compute_words = [
@@ -5752,6 +5760,36 @@ impl LiveEngine {
                             && crate::uvm_node::debug_truncate_pb0(self.gpu_id)
                         {
                             TRUNCATED.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    // Probe23: one-shot live sweep at the libcuda stall (same
+                    // WEDGE_REGS as the test channel + ctx shadow words).
+                    // Notes 0x4d58_0e40+i live regs, +65..68 template shadow,
+                    // +69..72 active slot shadow.
+                    {
+                        use core::sync::atomic::{AtomicBool, Ordering};
+                        static SWEEP_DONE: AtomicBool = AtomicBool::new(false);
+                        if !SWEEP_DONE.swap(true, Ordering::Relaxed) {
+                            use nv_rs_core::gpu::test_channel_gm200::{
+                                SHADOW_OFFSETS, WEDGE_REGS,
+                            };
+                            for (i, &reg) in WEDGE_REGS.iter().enumerate() {
+                                let v = self.rd32(u64::from(reg));
+                                self.note(0x4d58_0e40 + i as u32, v);
+                            }
+                            let base = 0x4d58_0e40 + WEDGE_REGS.len() as u32;
+                            for (i, &off) in SHADOW_OFFSETS.iter().enumerate() {
+                                let v = self.pramin_read32(self.gr_ctx_vram + off);
+                                self.note(base + i as u32, v);
+                            }
+                            if let Some(slot) =
+                                self.tsg_gr_ctxs.iter().find(|s| s.active).map(|s| s.vram)
+                            {
+                                for (i, &off) in SHADOW_OFFSETS.iter().enumerate() {
+                                    let v = self.pramin_read32(slot + off);
+                                    self.note(base + SHADOW_OFFSETS.len() as u32 + i as u32, v);
+                                }
+                            }
                         }
                     }
                     // Bring-up probe: one-shot live replay of the aliased compute
@@ -7540,11 +7578,6 @@ impl Engine for LiveEngine {
                     nv_rs_core::gpu::gr_golden::FE_METHOD_ADDR,
                 );
                 self.note(0x4d58_0bd6, after);
-            }
-            // Probe21: truncate PB0's CWD countdown before the doorbell (no-op
-            // if libcuda has not written it yet; the poll retries).
-            if crate::uvm_node::debug_truncate_pb0(self.gpu_id) {
-                self.flush_bus();
             }
         }
         status::OK
