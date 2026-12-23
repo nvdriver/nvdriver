@@ -1175,3 +1175,11 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
   Variant9 (privileged test) inst+0x84 = 0x20400000 (bit30 clear, passes):
   privilege innocent; bit30 tracks sysmem GP_BASE only.
 - Probe54: clear bit30 in poll trap-service path; watch libcuda SET_OBJECT.
+
+### Probe54 (a8dc024b, module 2026-12-23-1623) — PB_HEADER bit30 innocent
+- GPCCS sets RAMFC PB_HEADER bit30 at load for sysmem-backed GPFIFO
+  (0x60400000 read at first service). Clearing it in the poll trap
+  service does not resume the FE: trap stays 0x80070000 (SET_OBJECT).
+  Stock sets bit30 too (sysmem PB is stock), so it is a bystander.
+- GPCCS-written fetch-state words (inst+0x50..0x60, +0x74, nonzero only
+  in libcuda instance) are the next unsampled suspect area.
