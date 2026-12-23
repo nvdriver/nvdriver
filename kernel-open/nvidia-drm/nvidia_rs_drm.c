@@ -4686,14 +4686,18 @@ static void nv_rs_crtc_set_active_fb(struct nv_rs_drm_crtc *nv_crtc,
 
 static void nv_rs_drm_release_indirect_detached_fbs(struct nv_rs_drm_device *nv_dev)
 {
+	struct nv_rs_kms_device *kms;
 	u64 detached_seqs[NV_RS_KMS_MAX_HEADS] = { 0 };
-	u32 mask, h;
+	u32 mask = 0, h;
+	int idx;
 
-	if (!nv_dev || !nv_dev->kms_dev || !nv_dev->dev ||
-	    !nv_kms.take_indirect_detached_heads)
+	if (!nv_dev || !nv_dev->dev || !nv_kms.take_indirect_detached_heads)
 		return;
-	mask = nv_kms.take_indirect_detached_heads(nv_dev->kms_dev, detached_seqs,
-						   NV_RS_KMS_MAX_HEADS);
+	kms = nv_rs_kms_enter(nv_dev, &idx);
+	if (kms)
+		mask = nv_kms.take_indirect_detached_heads(kms, detached_seqs,
+							   NV_RS_KMS_MAX_HEADS);
+	nv_rs_kms_exit(idx);
 	for (h = 0; h < nv_dev->num_heads && mask; h++) {
 		if (mask & BIT(h)) {
 			struct nv_rs_drm_crtc *other = &nv_dev->crtcs[h];
@@ -6574,14 +6578,23 @@ static void nv_rs_drm_try_restore_suspend_state(struct nv_rs_drm_device *nv_dev)
 	/* Retry EVO KMS channel reconstruction independently of whether a saved
 	 * DRM snapshot exists (suspend may have failed to allocate one, or a newer
 	 * userspace commit may have superseded it while channels still need rebuild). */
-	if (nv_dev->kms_dev && nv_kms.retry_evo_resume) {
+	if (nv_kms.retry_evo_resume) {
 		bool need_rebuild;
 
 		mutex_lock(&nv_dev->suspend_lock);
 		need_rebuild = nv_dev->evo_rebuild_pending;
 		mutex_unlock(&nv_dev->suspend_lock);
 		if (need_rebuild) {
-			ret = nv_kms.retry_evo_resume(nv_dev->kms_dev);
+			struct nv_rs_kms_device *kms;
+			int idx;
+
+			kms = nv_rs_kms_enter(nv_dev, &idx);
+			if (!kms) {
+				nv_rs_kms_exit(idx);
+				return;
+			}
+			ret = nv_kms.retry_evo_resume(kms);
+			nv_rs_kms_exit(idx);
 			/* Drain any sequence-tagged detach notifications published when
 			 * suspend or rebuild quiesced EVO channels, even if Core rebuild
 			 * failed or no DRM suspend snapshot exists. */
