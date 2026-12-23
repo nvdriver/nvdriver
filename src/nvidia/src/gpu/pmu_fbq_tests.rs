@@ -3395,6 +3395,8 @@ fn gv100_vf_status_post_uses_stock_scratch_and_checks_reply_framing() {
 
     for checksum_error in [0, 1] {
         let (mut model, mut transport) = ready();
+        let lpq = LPQ_OFFSET as usize;
+        model.surface[lpq..lpq + COMMAND_ELEMENT as usize].fill(0xa5);
         let heap_before = command_free(&transport);
         model.inspect_lpq_post = Some(|element| {
             // Slot 0, reservation 0x138 (request 0x14 + scratch 0x110 + FBQ
