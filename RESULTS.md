@@ -1150,3 +1150,9 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - Full-image compare at promote: 0 mismatches (header words excluded).
   CE slot copy clean; image innocent. Probe51: verified preempt+resubmit
   cycle in test channel (probe49 cycle engagement was unconfirmed).
+
+### Probe51 (838bc403, module 2026-12-23-1601) — preempt pre-PUT is vacuous
+- Variant18 passes, but the preempt/resubmit cycle ran before any PB
+  execution (nothing saved) and resubmit status extraction was
+  misaligned. Probe52 (variant19): execute entry0 fully, then verified
+  preempt+resubmit, then entry1 minimal PB.
