@@ -3554,6 +3554,10 @@ pub struct SystemProps {
     pub cpu_info_valid: bool,
     /// Host CPU facts reported by `NV0000_CTRL_CMD_SYSTEM_GET_CPU_INFO` (0x102).
     pub cpu_info: crate::rmapi::client::HostCpuInfo,
+    /// `v100_cilp` module parameter: keep the 0x20801210 compute preemption mode
+    /// per channel group and write it to the group's GR MAIN image under stock's
+    /// preemption bracket. Off by default; only GV100 routes the control here.
+    pub v100_cilp: bool,
 }
 
 impl SystemProps {
@@ -3566,6 +3570,7 @@ impl SystemProps {
             chipset: Chipset::new(),
             cpu_info_valid: false,
             cpu_info: crate::rmapi::client::HostCpuInfo::new(),
+            v100_cilp: false,
         }
     }
 }
@@ -11111,6 +11116,9 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         .channels
                         .evict_ctx(&mut *self.engine, client, params)
                 }
+                (Kind::Subdevice, CMD_GR_SET_CTXSW_PREEMPTION_MODE) => classes
+                    .channels
+                    .set_ctxsw_preemption_mode(&mut *self.engine, client, entry.gpu_id, params),
                 _ => status::NOT_SUPPORTED,
             };
         classes
@@ -12924,6 +12932,20 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             return status::NOT_SUPPORTED;
         };
         let system = self.gpus.props;
+        // Opt-in GV100 CILP (`v100_cilp`): stock `_nv033514rm` keeps the requested
+        // preemption modes on the channel's context and writes them into the MAIN
+        // image under a preemption bracket. Every other chip and the parameter off
+        // keep the reply below.
+        if method.id == CMD_GR_SET_CTXSW_PREEMPTION_MODE
+            && system.v100_cilp
+            && entry.kind == Kind::Subdevice
+            && self
+                .gpus
+                .facts(entry.gpu_id)
+                .is_some_and(|gpu| gpu.is_gv100())
+        {
+            return self.channel_control(object, &entry, method.id, params);
+        }
         if method.id == CMD_CC_CAPABILITIES {
             return cc_capabilities(&system, params);
         }

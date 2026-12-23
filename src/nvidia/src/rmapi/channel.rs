@@ -115,6 +115,17 @@ pub const CMD_CTX_BUFFER_SIZE: u32 = 0x2080_1218;
 pub const CMD_PROMOTE_CTX: u32 = 0x2080_012b;
 pub const CMD_EVICT_CTX: u32 = 0x2080_012c;
 
+/// `NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE` parameter fields
+/// (`NV2080_CTRL_GR_SET_CTXSW_PREEMPTION_MODE_PARAMS`, 32 bytes).
+pub const CTXSW_PREEMPT_PARAMS: usize = 32;
+pub const CTXSW_PREEMPT_FLAGS_COMPUTE: u32 = 1;
+pub const CTXSW_PREEMPT_FLAGS_GFX: u32 = 2;
+/// Offsets in the GR MAIN context image, from nvgpu's
+/// `ctxsw_prog_main_image_*` and confirmed against stock `_nv033715rm`, which
+/// stores the graphics mode at +0x80 and the compute mode at +0x84.
+pub const MAIN_GFX_PREEMPT_OFFSET: u32 = 0x80;
+pub const MAIN_COMPUTE_PREEMPT_OFFSET: u32 = 0x84;
+
 /// `NV2080_CTRL_GPU_PROMOTE_CONTEXT_MAX_ENTRIES`.
 pub const PROMOTE_MAX_ENTRIES: usize = 16;
 
@@ -670,6 +681,14 @@ pub trait Engine {
         _channel: u32,
         _instance: Instance,
     ) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// Writes a compute preemption mode (`NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_COMPUTE_*`)
+    /// to MAIN+0x84 of `group`'s GR context image (`_nv033715rm`). The caller writes only
+    /// while the group is preempted (not resident) or before its first schedule.
+    /// `NOT_SUPPORTED` means the group has no context image.
+    fn set_compute_preempt_mode(&mut self, _gpu: u32, _group: u32, _mode: u32) -> NvStatus {
         status::NOT_SUPPORTED
     }
 
@@ -1857,6 +1876,10 @@ pub struct Group {
     /// True when a prior `schedule` submitted a runlist command whose hardware wait failed or
     /// timed out, so channel bindings remain live until a retry runlist submission succeeds.
     pub schedule_pending: bool,
+    /// Compute preemption mode last requested through 0x20801210
+    /// (`NV2080_CTRL_SET_CTXSW_PREEMPTION_MODE_COMPUTE_*`; 0 = WFI, the context default),
+    /// stock's context +0x24.
+    pub compute_preempt_mode: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2610,6 +2633,7 @@ impl<A: RmAlloc> Table<A> {
             legacy_shares: [0; 2],
             in_use: false,
             schedule_pending: false,
+            compute_preempt_mode: 0,
         });
         status::OK
     }
@@ -4676,6 +4700,24 @@ impl<A: RmAlloc> Table<A> {
         if !wait {
             return engine.preempt_group(group.gpu, group.id, false, manual.then_some(timeout));
         }
+        let count = self.disable_group_members(engine, client, handle);
+        let result = engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout));
+        self.enable_group_members(engine, client, handle, count);
+        result
+    }
+
+    /// Disables every member of the group before a preemption (`_nv027698rm`,
+    /// OBJFIFO+0x650) and returns how many members were visited, for
+    /// [`Self::enable_group_members`].
+    fn disable_group_members(
+        &mut self,
+        engine: &mut dyn Engine,
+        client: u32,
+        handle: u32,
+    ) -> usize {
+        let Some(group) = self.group(client, handle) else {
+            return 0;
+        };
         let count = self
             .members(client, handle)
             .take(MAX_GROUP_CHANNELS)
@@ -4683,13 +4725,112 @@ impl<A: RmAlloc> Table<A> {
         for member in self.members(client, handle).take(count) {
             let _ = engine.disable(group.gpu, member.id);
         }
-        let result = engine.preempt_group(group.gpu, group.id, true, manual.then_some(timeout));
+        count
+    }
+
+    /// Re-enables the members disabled by [`Self::disable_group_members`]
+    /// (`_nv027702rm`, OBJFIFO+0x648). A member that was not enabled is left alone.
+    fn enable_group_members(
+        &mut self,
+        engine: &mut dyn Engine,
+        client: u32,
+        handle: u32,
+        count: usize,
+    ) {
+        let Some(group) = self.group(client, handle) else {
+            return;
+        };
         for member in self.members(client, handle).take(count) {
             if member.enabled {
                 let _ = engine.enable(group.gpu, member.id);
             }
         }
-        result
+    }
+
+    /// 0x20801210 `NV2080_CTRL_CMD_GR_SET_CTXSW_PREEMPTION_MODE` on a Subdevice, reached
+    /// only with the `v100_cilp` parameter on and a GV100 (`_nv033514rm`): resolves
+    /// hChannel (the capture sends the compute group's TSG handle; stock accepts a
+    /// channel or a group, `_nv000103rm`), validates the modes and stores them at
+    /// context +0x20/+0x24. When the group's MAIN image exists, stock then disables the
+    /// group, triggers a preemption and waits, writes MAIN+0x80 (graphics mode) and
+    /// MAIN+0x84 (compute mode) through a BAR2 mapping, and re-enables the group. A
+    /// preemption that fails writes nothing, re-enables the group and returns the wait's
+    /// error. GFXP needs preemption buffers nvdriver does not allocate, so a non-WFI
+    /// graphics request is refused.
+    /// stock divergence SD-68: GFXP is refused, and a group that is not scheduled is
+    /// written without the bracket (nothing of it is resident).
+    pub fn set_ctxsw_preemption_mode(
+        &mut self,
+        engine: &mut dyn Engine,
+        client: u32,
+        subdevice_gpu: u32,
+        params: &[u8],
+    ) -> NvStatus {
+        if params.len() < 16 {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let flags = word(params, 0);
+        let object_handle = word(params, 4);
+        let gfxp = word(params, 8);
+        let cilp = word(params, 12);
+        // `_nv000103rm`: hChannel is an object of the caller's client. The TSG handle
+        // names the group; a channel handle names its group. The stock reply for a
+        // handle that is neither is OBJECT_NOT_FOUND (0x57) [E, GV100 world].
+        let Some(group) = self.group(client, object_handle).or_else(|| {
+            self.channel(client, object_handle)
+                .and_then(|channel| self.group(client, channel.group))
+        }) else {
+            return status::OBJECT_NOT_FOUND;
+        };
+        // Stock routes the control by hChannel and writes the context of the channel's
+        // GPU, not of the Subdevice it was sent on. On a mixed system keep the previous
+        // range-check-only reply for a group of another GPU.
+        if group.gpu != subdevice_gpu {
+            return if cilp > 2 {
+                status::INVALID_ARGUMENT
+            } else {
+                status::OK
+            };
+        }
+        // A live group on runlist 0 is fenced during a GR reset, as `schedule`
+        // is: do not disable or preempt it. An unscheduled group needs neither,
+        // so its mode is still stored and its image written (memory only).
+        if group.in_use && group.runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
+            return status::BUSY_RETRY;
+        }
+        if flags & CTXSW_PREEMPT_FLAGS_COMPUTE != 0 && cilp > 2 {
+            return status::INVALID_ARGUMENT;
+        }
+        if flags & CTXSW_PREEMPT_FLAGS_GFX != 0 {
+            if gfxp > 1 {
+                return status::INVALID_ARGUMENT;
+            }
+            if gfxp != 0 {
+                return status::NOT_SUPPORTED;
+            }
+        }
+        let mode = if flags & CTXSW_PREEMPT_FLAGS_COMPUTE != 0 {
+            cilp as u8
+        } else {
+            group.compute_preempt_mode
+        };
+        if let Some(slot) = self.group_mut(client, group.handle) {
+            slot.compute_preempt_mode = mode;
+        }
+        if group.in_use {
+            // Stock's bracket on a live group: disable, preempt and wait, write, re-enable.
+            let count = self.disable_group_members(engine, client, group.handle);
+            let preempt = engine.preempt_group(group.gpu, group.id, true, None);
+            if preempt == status::OK {
+                // Stock does not check the header write's own status either.
+                let _ = engine.set_compute_preempt_mode(group.gpu, group.id, u32::from(mode));
+            }
+            self.enable_group_members(engine, client, group.handle, count);
+            return preempt;
+        }
+        // Before the first schedule of the group nothing of it is resident.
+        let _ = engine.set_compute_preempt_mode(group.gpu, group.id, u32::from(mode));
+        status::OK
     }
 
     /// 0xa06f0103 `NVA06F_CTRL_CMD_GPFIFO_SCHEDULE` (`_nv039940rm`, 3 bytes) on a channel.
@@ -6283,6 +6424,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: false,
                 schedule_pending: false,
+                compute_preempt_mode: 0,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -6589,6 +6731,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: false,
             schedule_pending: false,
+            compute_preempt_mode: 0,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -7044,6 +7187,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: true,
                 schedule_pending: false,
+                compute_preempt_mode: 0,
             });
             let c_slot = table.channels.alloc_slot().unwrap();
             table.channels[c_slot] = Some(Channel {
@@ -7290,6 +7434,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: true,
             schedule_pending: false,
+            compute_preempt_mode: 0,
         });
         let c_slot = table.channels.alloc_slot().unwrap();
         table.channels[c_slot] = Some(Channel {
@@ -7663,6 +7808,7 @@ mod unit_tests {
             legacy_shares: [0; 2],
             in_use: true,
             schedule_pending: false,
+            compute_preempt_mode: 0,
         });
 
         // Orphaned sysmem and video USERD records retained by memory::Table (handle == 0).
@@ -7864,6 +8010,7 @@ mod unit_tests {
                 legacy_shares: [0; 2],
                 in_use: true,
                 schedule_pending: false,
+                compute_preempt_mode: 0,
             });
             for (handle, id) in [(0xc56f_0001u32, 7u32), (0xc56f_0002, 8)] {
                 let slot = table.channels.alloc_slot().unwrap();
@@ -8023,6 +8170,39 @@ mod unit_tests {
             table.schedule(&mut eng, &resolver, client, group, &enable_params),
             status::OK
         );
+    }
+
+    #[test]
+    fn gr0_ctxsw_preemption_mode_is_fenced_only_for_a_live_group_while_gr_reset_in_flight() {
+        let (client, group, ch) = (0xc1d0_0001u32, 0xa06c_0001u32, 0xc56f_0001u32);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, ch);
+        let mut eng = ScheduleRetryEngine::new(None);
+        let mut params = [0u8; 16];
+        params[0] = 1; // flags: compute mode valid
+        params[4..8].copy_from_slice(&group.to_le_bytes());
+        params[12] = 2; // CILP
+        eng.gr_reset_busy = true;
+        // An unscheduled group needs no disable or preempt: the mode is stored.
+        assert_eq!(
+            table.set_ctxsw_preemption_mode(&mut eng, client, 0, &params),
+            status::OK
+        );
+        assert_eq!(table.group(client, group).unwrap().compute_preempt_mode, 2);
+        assert_eq!(eng.preempt_calls, 0);
+        // A live group on runlist 0 is fenced before it is disabled or preempted.
+        table.group_mut(client, group).unwrap().in_use = true;
+        assert_eq!(
+            table.set_ctxsw_preemption_mode(&mut eng, client, 0, &params),
+            status::BUSY_RETRY
+        );
+        assert_eq!(eng.preempt_calls, 0);
+        eng.gr_reset_busy = false;
+        assert_eq!(
+            table.set_ctxsw_preemption_mode(&mut eng, client, 0, &params),
+            status::OK
+        );
+        assert_eq!(eng.preempt_calls, 1);
     }
 
     #[test]

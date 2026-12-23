@@ -70,6 +70,8 @@ pub(super) struct RecordingEngine {
     instances: u64,
     /// Method buffers the core handed back for reuse.
     pub reused: Vec<u64>,
+    /// `(group id, mode)` of every MAIN compute-preemption write.
+    pub preempt_modes: Vec<(u32, u32)>,
 }
 
 impl Default for RecordingEngine {
@@ -100,6 +102,7 @@ impl Default for RecordingEngine {
             ce2_runlist: None,
             unavailable_userd_block: None,
             reused: Vec::new(),
+            preempt_modes: Vec::new(),
             pinned_userd_block_owner: None,
             instances: 0,
         }
@@ -366,6 +369,15 @@ impl Engine for RecordingEngine {
             u8::from(wait)
         ));
         self.result("preempt")
+    }
+    fn set_compute_preempt_mode(&mut self, _: u32, group: u32, mode: u32) -> NvStatus {
+        let result = self.result("compute-preempt");
+        if result == status::OK {
+            self.log
+                .push(format!("compute-preempt group={group:x} mode={mode}"));
+            self.preempt_modes.push((group, mode));
+        }
+        result
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.log.push(format!(
@@ -8016,4 +8028,453 @@ fn pascal_userd_block_availability_uses_caller_file_owner() {
         .map(|c| c.id)
         .collect();
     assert_eq!(ids, vec![0, 1]);
+}
+
+/// One 0x20801210 parameter block: flags, hChannel, gfxp mode, cilp mode.
+fn preempt_params(flags: u32, channel: u32, gfxp: u32, cilp: u32) -> Vec<u8> {
+    let mut params = vec![0u8; channel::CTXSW_PREEMPT_PARAMS];
+    put(&mut params, 0, flags);
+    put(&mut params, 4, channel);
+    put(&mut params, 8, gfxp);
+    put(&mut params, 12, cilp);
+    params
+}
+
+/// `v100_cilp` off: 0x20801210 keeps its range-check-only reply and writes nothing.
+#[test]
+fn ctxsw_preemption_mode_default_off_changes_nothing() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH0, 0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH0, 0, 3))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(world.engine.preempt_modes.is_empty());
+}
+
+/// `v100_cilp` on: the requested compute mode reaches MAIN+0x84 of the requesting
+/// group only, once, and the group's next schedule does not write it again.
+#[test]
+fn ctxsw_preemption_mode_reaches_the_requesting_group_only() {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    const TSG2: u32 = 0x5c00_0030;
+    const SHARE2: u32 = 0x5c00_0031;
+    world.compute_group(TSG2, SHARE2);
+    assert_eq!(
+        world
+            .channel(TSG2, CH0 + 1, &ChannelParams::workload(1, 0, SHARE2))
+            .0,
+        0
+    );
+    let first = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG)
+        .unwrap()
+        .id;
+    let second = world
+        .node
+        .classes
+        .channels
+        .group(world.client, TSG2)
+        .unwrap()
+        .id;
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH0, 0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.engine.preempt_modes, vec![(first, 2)]);
+    // The other group keeps the default: its schedule writes nothing.
+    let client = world.client;
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0 + 1, true);
+    assert_eq!(world.control(TSG2, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert_eq!(world.engine.preempt_modes, vec![(first, 2)]);
+    assert_ne!(first, second);
+}
+
+/// `v100_cilp` on: stock's refusals of an invalid mode, an invalid graphics mode, an
+/// unsupported GFXP request, and a handle that is no channel.
+#[test]
+fn ctxsw_preemption_mode_refuses_invalid_requests() {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH0, 0, 3))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(3, CH0, 2, 0))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    // GFXP needs preemption buffers that nvdriver does not allocate.
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(3, CH0, 1, 0))
+            .0,
+        status::NOT_SUPPORTED.0
+    );
+    // Stock's channel lookup answers OBJECT_NOT_FOUND for a handle that is no channel [E].
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, 0x9999, 0, 2))
+            .0,
+        status::OBJECT_NOT_FOUND.0
+    );
+    assert!(world.engine.preempt_modes.is_empty());
+}
+
+/// `v100_cilp` on but another chip: the range-check-only reply is unchanged.
+#[test]
+fn ctxsw_preemption_mode_other_chip_keeps_range_check_only() {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.node.gpus.facts_mut(GPU).unwrap().boot0 = 0x1340_00a1; // GP104
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH0, 0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH0, 0, 3))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(world.engine.preempt_modes.is_empty());
+}
+
+/// A group freed and created again with the same handles starts at the default.
+#[test]
+fn ctxsw_preemption_mode_is_not_inherited_by_a_new_group() {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH0, 0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.engine.preempt_modes.len(), 1);
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let client = world.client;
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert_eq!(world.engine.preempt_modes.len(), 1);
+}
+
+/// The captured CUDA order (rmapi-channel-slice-requirements.md 2.8): the group is
+/// scheduled first and hChannel is its TSG handle. The control brackets the live
+/// group - disable, preempt and wait, write MAIN+0x84, re-enable - and succeeds.
+#[test]
+fn ctxsw_preemption_mode_after_schedule_uses_the_tsg_handle() {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let client = world.client;
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let group = world.node.classes.channels.group(client, TSG).unwrap().id;
+    let chid = world.id(CH0);
+    world.engine.take();
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, TSG, 0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.engine.preempt_modes, vec![(group, 2)]);
+    let log = world.engine.take();
+    let at = |needle: &str| {
+        log.iter()
+            .position(|line| line.starts_with(needle))
+            .unwrap_or_else(|| panic!("no {needle:?} in {log:?}"))
+    };
+    let disable = at(&format!("disable ch={chid:x}"));
+    let preempt = at("preempt group=");
+    let write = at("compute-preempt group=");
+    let enable = at(&format!("enable ch={chid:x}"));
+    assert!(
+        disable < preempt && preempt < write && write < enable,
+        "{log:?}"
+    );
+}
+
+/// A preemption that times out writes nothing, returns the wait's error and leaves
+/// the group re-enabled, as `_nv027707rm` does.
+#[test]
+fn ctxsw_preemption_mode_preempt_timeout_writes_nothing() {
+    let mut world = World::new();
+    world.node.gpus.props.v100_cilp = true;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let client = world.client;
+    world
+        .node
+        .classes
+        .channels
+        .set_context_bound(client, CH0, true);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let chid = world.id(CH0);
+    world.engine.take();
+    world.engine.fail = Some(("preempt", status::TIMEOUT));
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, TSG, 0, 2))
+            .0,
+        status::TIMEOUT.0
+    );
+    world.engine.fail = None;
+    assert!(world.engine.preempt_modes.is_empty());
+    let log = world.engine.take();
+    assert!(
+        log.iter()
+            .any(|line| line == &format!("disable ch={chid:x}")),
+        "{log:?}"
+    );
+    assert!(
+        log.iter()
+            .any(|line| line == &format!("enable ch={chid:x}")),
+        "{log:?}"
+    );
+    // Stock stores the requested modes on the context before the bracket.
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .group(world.client, TSG)
+            .unwrap()
+            .compute_preempt_mode,
+        2
+    );
+}
+
+/// `v100_cilp` on and a GV100 Subdevice, but the group belongs to a second GPU of
+/// another chip: stock routes the control by hChannel, so nothing GV100-specific is
+/// written there and the previous range-check-only reply is kept.
+#[test]
+fn ctxsw_preemption_mode_does_not_write_a_group_of_another_gpu() {
+    let mut gpu0 = v100();
+    gpu0.card.minor_number = 0;
+    let mut gpu1 = gv11b();
+    gpu1.card.gpu_id = GPU + 1;
+    gpu1.card.pci_info.bus = 0xb4;
+    gpu1.card.minor_number = 1;
+    gpu1.card.fb_size = 0;
+    gpu1.facts.as_mut().unwrap().video = None;
+    let mut node = Box::new(Node::new());
+    node.gpus.add(gpu0).unwrap();
+    node.gpus.add(gpu1).unwrap();
+    node.gpu_open(0).unwrap();
+    node.gpu_open(1).unwrap();
+    let mut world = World {
+        node,
+        engine: RecordingEngine::default(),
+        os: TestOs::default(),
+        who: Caller {
+            owner: 0x1000,
+            pid: 0,
+            admin: false,
+            gpu_access: 0b11,
+            pinned: false,
+        },
+        client: 0,
+    };
+    world.client = world.root(0x1000);
+    let client = world.client;
+    world.node.gpus.props.v100_cilp = true;
+
+    // GPU 0 (V100): device, subdevice, address space and a compute group.
+    world.populate(client);
+    world.compute_group(TSG, SHARE);
+
+    // GPU 1 (GV11B): its own device, subdevice, space and compute group.
+    const DEVICE_B: u32 = 0x5c00_0101;
+    const SUBDEVICE_B: u32 = 0x5c00_0102;
+    const SPACE_B: u32 = 0x5c00_0103;
+    const TSG_B: u32 = 0x5c00_0110;
+    const SHARE_B: u32 = 0x5c00_0111;
+    let mut device1 = [0u8; 56];
+    put(&mut device1, 0, 1);
+    put(&mut device1, 4, client);
+    device1[48] = 2;
+    assert_eq!(
+        world.alloc_in(client, client, DEVICE_B, 0x80, &device1).0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE_B, SUBDEVICE_B, 0x2080, &[0; 4])
+            .0,
+        0
+    );
+    let space = hex("0000000048000000000000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000");
+    assert_eq!(
+        world
+            .alloc_in(client, DEVICE_B, SPACE_B, vaspace::CLASS_VASPACE, &space)
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .set_page_directory(client, SPACE_B, Some(DIRECTORY)),
+        status::OK
+    );
+    let group = group_params(0, SPACE_B, channel::ENGINE_GR0);
+    assert_eq!(
+        world.alloc(DEVICE_B, TSG_B, channel::CLASS_GROUP, &group).0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(
+                TSG_B,
+                SHARE_B,
+                channel::CLASS_SHARE,
+                &share_params(SPACE_B, 0, 0)
+            )
+            .0,
+        0
+    );
+    // A channel of GPU 1, so the GPU gate is tested without the handle question.
+    const CH_B: u32 = 0x5c00_0120;
+    let ch_params = ChannelParams {
+        error: 0,
+        gpfifo: 0x1_0000_0000,
+        flags: 0,
+        share: SHARE_B,
+        space: 0,
+        userd: USERD,
+        userd_offset: 0x2000,
+    }
+    .bytes();
+    assert_eq!(
+        world
+            .alloc(TSG_B, CH_B, channel::CLASS_CHANNEL, &ch_params)
+            .0,
+        0
+    );
+    let group_a = world.node.classes.channels.group(client, TSG).unwrap().id;
+    let cmd = gpu::CMD_GR_SET_CTXSW_PREEMPTION_MODE;
+    // The other GPU's channel and group through the GV100 Subdevice: the old reply,
+    // no write.
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, CH_B, 0, 2))
+            .0,
+        0
+    );
+    assert!(world.engine.preempt_modes.is_empty());
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, TSG_B, 0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, TSG_B, 0, 3))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert!(world.engine.preempt_modes.is_empty());
+    // The GV100 group still gets the write.
+    assert_eq!(
+        world
+            .control(SUBDEVICE, cmd, &preempt_params(1, TSG, 0, 2))
+            .0,
+        0
+    );
+    assert_eq!(world.engine.preempt_modes, vec![(group_a, 2)]);
 }

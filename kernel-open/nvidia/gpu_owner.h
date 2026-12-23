@@ -91,6 +91,7 @@ void nv_rs_laptop_tgp_on_power_transition(bool reset_budget, bool queue_immediat
                                           bool force_rollback);
 void nv_rs_laptop_tgp_exit(void);
 u32 nv_rs_v100_hbm_ndiv(void);
+u32 nv_rs_v100_cilp(void);
 size_t nv_rs_v100_hbm_ndiv_map_copy(u8 *out, size_t cap);
 void nv_rs_hbm_clock_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv, u32 lock_us);
 void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to_ndiv,

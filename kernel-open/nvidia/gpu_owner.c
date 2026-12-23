@@ -250,6 +250,16 @@ static const struct kernel_param_ops v100_hbm_ndiv_ops = {
 module_param_cb(v100_hbm_ndiv, &v100_hbm_ndiv_ops, &v100_hbm_ndiv, 0644);
 MODULE_PARM_DESC(v100_hbm_ndiv, "Live GV100/V100 HBM2 PLL NDIV target (runtime-writable via sysfs; default 0=stock 877.5MHz safe across all silicon bins; opt-in 82=1107MHz V100S +26%, 80=1080MHz +23%, 78=1053MHz +20%, 67=905MHz)");
 u32 nv_rs_v100_hbm_ndiv(void) { return READ_ONCE(v100_hbm_ndiv); }
+
+/* Opt-in compute instruction-level preemption (CILP) on GV100. 0 (default): the
+ * 0x20801210 control keeps its range-check-only reply and no context image word is
+ * written. Nonzero: the requested compute preemption mode is kept per channel group
+ * and written to MAIN+0x84 of its GR context image; a live group is stopped, written
+ * and started again. */
+static unsigned int v100_cilp;
+module_param(v100_cilp, uint, 0444);
+MODULE_PARM_DESC(v100_cilp, "Opt-in GV100 compute instruction-level preemption: keep the 0x20801210 requested compute mode per channel group and write it to the GR MAIN context image; a live group is stopped, written and started again (default 0: unchanged range-check-only reply; read when the RM API node is initialized)");
+u32 nv_rs_v100_cilp(void) { return READ_ONCE(v100_cilp); }
 u32 nv_rs_v100_hbm_ndiv_gen(void)
 {
     u32 gen = (u32)atomic_read(&v100_hbm_ndiv_gen);
