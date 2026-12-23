@@ -16126,8 +16126,8 @@ impl LiveEngine {
         }
         let blocked = exclude_sched_mask | self.non_gr_rollback_blocked_mask();
         let ready = self.pending_non_gr_sched_restore_mask & !blocked;
-        if ready != 0 {
-            let _ = self.restore_non_gr_sched_mask(ready);
+        if ready != 0 && self.restore_non_gr_sched_mask(ready).is_err() {
+            self.request_non_gr_recovery_poll_if_needed();
         }
     }
 
