@@ -4727,6 +4727,19 @@ impl LiveEngine {
                     unsafe {
                         nv_rs_bringup_note(pci, 0x4d58_0bd2, n as u32);
                     }
+                    {
+                        let ndst = unsafe { &mut *ptr::addr_of_mut!(NATIVE_LIST) };
+                        let take = (lists.sw_method_init.len().min(ndst.len())) & !3;
+                        let mut off = 0usize;
+                        while off < take {
+                            let w = u32::from_le_bytes(
+                                lists.sw_method_init[off..off + 4].try_into().unwrap(),
+                            );
+                            ndst[off..off + 4].copy_from_slice(&w.to_le_bytes());
+                            off += 4;
+                        }
+                        NATIVE_LEN.store(take as u32, Ordering::Relaxed);
+                    }
                 } else {
                     unsafe {
                         nv_rs_bringup_note(pci, 0x4d58_0bd3, out.status.0);
@@ -4888,6 +4901,18 @@ impl LiveEngine {
         } else {
             &[][..]
         };
+        let native_len = NATIVE_LEN.load(Ordering::Relaxed) as usize;
+        let native_slice = if native_len > 0 && native_len <= 0x2b00 {
+            // SAFETY: module-lifetime static, single-writer at creation.
+            unsafe {
+                core::slice::from_raw_parts(
+                    core::ptr::addr_of!(NATIVE_LIST).cast::<u8>(),
+                    native_len,
+                )
+            }
+        } else {
+            &[][..]
+        };
         // Probe23b: test_compute_first runs the compute class on the virgin FE
         // (report offset 0; graphics second at offset 0x800) — the second run
         // historically dies step-0/0x56 before executing its PB. Outcome word
@@ -4905,13 +4930,13 @@ impl LiveEngine {
             );
             self.flush_bus();
             TEST_REPORT_OFFSET.store(0x800, Ordering::Relaxed);
-            let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden, pb_variant);
+            let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden, pb_variant, native_slice);
             self.flush_bus();
             TEST_REPORT_OFFSET.store(0, Ordering::Relaxed);
             (out, compute)
         } else {
             TEST_REPORT_OFFSET.store(0, Ordering::Relaxed);
-            let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden, pb_variant);
+            let out = nv_rs_core::gpu::test_channel_gm200::run(self, chid, golden, pb_variant, native_slice);
             self.flush_bus();
             TEST_REPORT_OFFSET.store(0x800, Ordering::Relaxed);
             let compute = nv_rs_core::gpu::test_channel_gm200::run_class(
@@ -6206,6 +6231,10 @@ static TEST_REPORT_OFFSET: AtomicU32 = AtomicU32::new(0);
 /// live replay from the poll path while the compute ctx is current.
 static mut ALIAS_LIST: [u8; 0x2b00] = [0; 0x2b00];
 static ALIAS_LEN: AtomicU32 = AtomicU32::new(0);
+/// Probe29: native (unmodified) region-7 method-init list, stashed at
+/// creation for the graphics test channel's pre-doorbell replay.
+static mut NATIVE_LIST: [u8; 0x2b00] = [0; 0x2b00];
+static NATIVE_LEN: AtomicU32 = AtomicU32::new(0);
 
 /// One-shot live replay of the aliased compute method-init list via the FE
 /// METHOD trigger, called from the poll block while the compute channel is

@@ -702,8 +702,9 @@ pub fn run<E: Io + Vram + Bar1 + Report>(
     chid: u32,
     golden: &Backings,
     pb_variant: u32,
+    alias_list: &[u8],
 ) -> Outcome {
-    run_class(e, chid, golden, MAXWELL_B, &[], pb_variant)
+    run_class(e, chid, golden, MAXWELL_B, alias_list, pb_variant)
 }
 
 /// [`run`] binding an arbitrary class (bring-up probe: compute 0xb1c0).
@@ -1029,29 +1030,6 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
     Io::write32(e, 0x40_4170, 0x12);
     let pwr = Io::read32(e, 0x40_4170);
     e.report(REPORT_COUNT, pwr);
-    // Probe28 (2026-12-23): the temporal split is negative (probe27: 1 s
-    // between VALUE writes still wedges) — the CWD ref-counter consumer never
-    // runs in our bring-up. Two state candidates, applied together (bisect
-    // after if it passes): (a) explicit FECS bind of this channel's instance
-    // via the FECS method path, as creation does — the runlist schedule loads
-    // the ctx through GPCCS but FECS ctxsw loop engagement is unproven;
-    // (b) PMC GR enable + region-6 clock word 0x400080 = 0x30003e2.
-    // Statuses reported at REPORT_PROBE+2 (fecs_bind), +3 (0x400080), +4 (PMC).
-    {
-        let st = super::gr_golden::fecs_bind(e, inst);
-        e.report(REPORT_PROBE + 2, st.0);
-        let pmc = Io::read32(e, super::gr_golden::PMC_ENABLE);
-        Io::write32(
-            e,
-            super::gr_golden::PMC_ENABLE,
-            pmc | super::gr_golden::PMC_ENABLE_GR,
-        );
-        Io::write32(e, 0x40_0080, 0x3000_3e2);
-        let after80 = Io::read32(e, 0x40_0080);
-        e.report(REPORT_PROBE + 3, after80);
-        let after_pmc = Io::read32(e, super::gr_golden::PMC_ENABLE);
-        e.report(REPORT_PROBE + 4, after_pmc);
-    }
     let mut submitted = true;
     for op in lfifo::encode_runlist_submit_mmio((runlist >> 12) as u32, 0, 2, RUNLIST) {
         submitted &= exec(e, op);

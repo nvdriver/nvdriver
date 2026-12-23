@@ -940,3 +940,14 @@ after CWD write #1, 1 s delay, entry1 starts with the VALUE-changing write #2.
 Still wedges (trap 0x33fff). The drain never happens (state), it is not merely
 slow. Probe 28: explicit fecs_bind of the test instance pre-doorbell plus
 PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
+
+### Probe28 (d09200dd, module 2026-12-23-1320) — fecs_bind+enables negative
+- Pre-submit: explicit fecs_bind(test inst) + PMC_ENABLE|GR + 0x400080=0x30003e2.
+  Compute variant0 still hangs (0x65/step3); trap signature changed
+  (addr 0x80070000, data 0) — FE state perturbed, not cured. Region-8 save
+  list does not shadow 0x400088/0x404170/0x400080/PMC.
+- Region-7 parse: NO 0xb197 entry for method 0x248 (index 0x92 maps only to
+  2D 0x902d). Unified theory: FE MME shadow store is per-ctx and our loaded
+  copies start empty; test compute passes only via pre-doorbell alias replay,
+  graphics gets none, libcuda promote replay is pre-load (clobbered) and poll
+  replay post-wedge. Probe29: native region-7 replay for graphics too.
