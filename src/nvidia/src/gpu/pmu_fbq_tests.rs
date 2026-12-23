@@ -681,6 +681,7 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
         done: false,
         reply_copy: ReplyCopy::None,
         fixed_surface: None,
+        live_voltage_set: false,
     });
     let tail = model.registers[&MSGQ_TAIL];
     let message = (MSGQ_OFFSET + tail * MESSAGE_ELEMENT) as usize;
@@ -1665,6 +1666,7 @@ fn arm_active_lpq_pending(io: &mut EventModel, transport: &mut Transport, fw_sta
         done: false,
         reply_copy: ReplyCopy::None,
         fixed_surface: None,
+        live_voltage_set: false,
     });
 }
 
@@ -2166,6 +2168,115 @@ fn detach_wait_drains_corrupt_late_rail_set_at_expiry() {
     assert_eq!(transport.cancelled_offset(1), None);
     assert!(transport.sequence_in_use(1));
     assert_eq!(transport.fixed_surface_owner(rail), Some(1));
+}
+
+fn live_voltage_request() -> [u8; crate::gpu::pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE] {
+    use crate::gpu::pmu_volt as volt;
+    let mut rpc = [0; volt::RPC_SIZE_VOLT_SET_VOLTAGE];
+    volt::init_volt_set_voltage_rpc(&mut rpc, volt::VOLT_CLIENT_PERF_CORE_VF_SEQ, 0, 800_000);
+    rpc
+}
+
+fn timeout_live_voltage(io: &mut Model, transport: &mut Transport) {
+    io.checks = vec![TIMEOUT.0];
+    assert_eq!(
+        transport.execute_with_scratch_outcome(
+            io,
+            Queue::Low,
+            &mut live_voltage_request(),
+            0,
+            None
+        ),
+        outcome_of(Ok(TIMEOUT), true, ReplyCopy::None, false)
+    );
+}
+
+#[test]
+fn live_voltage_refuses_checksum_only_corruption_across_message_number_wrap() {
+    let (mut io, mut transport) = ready();
+    transport.next_number = u16::MAX;
+    transport.irregular_messages = u32::MAX;
+    let before = command_free(&transport);
+    let mut request = live_voltage_request();
+    let mut published = request;
+    published[4] = STATUS_PRESET;
+    io.replies = vec![(1, 1, u16::MAX, 0, 0, 1, 4)];
+    assert_eq!(
+        transport.execute_with_scratch_outcome(&mut io, Queue::Low, &mut request, 0, None),
+        outcome_of(Err(INVALID_STATE), true, ReplyCopy::None, true)
+    );
+    assert_eq!(request, published);
+    let held = command_free(&transport);
+    assert!(held < before);
+    enqueue_raw(&mut io, &reply_message(1, (0, 0, 0, 0, 0, 1, 4)));
+    assert_eq!(transport.receive(&mut io, &mut []), Err(INVALID_STATE));
+    assert_eq!(transport.cancelled_mask, 1 << 1);
+    assert!(transport.has_unretired_voltage_set());
+    assert_eq!(command_free(&transport), held);
+    inject_reply(&mut io, 1, 1);
+    assert_eq!(transport.receive(&mut io, &mut []), Ok(()));
+    assert!(!transport.has_unretired_voltage_set());
+    assert_eq!(command_free(&transport), before);
+}
+
+#[test]
+fn live_voltage_late_retirement_releases_only_the_cleanly_retired_sequence() {
+    let (mut io, mut transport) = roomy_transport();
+    let rail = FixedSurface::VoltRailSet;
+    let before = command_free(&transport);
+    transport.last_sequence = 62;
+    timeout_live_voltage(&mut io, &mut transport);
+    timeout_rail_set(&mut io, &mut transport);
+    timeout_live_voltage(&mut io, &mut transport);
+    assert_eq!(transport.cancelled_volt_set_mask, (1 << 63) | (1 << 1));
+    assert_eq!(transport.fixed_surface_owner(rail), Some(0));
+    inject_reply(&mut io, 1, 1);
+    assert_eq!(transport.receive(&mut io, &mut []), Ok(()));
+    assert_eq!(transport.cancelled_volt_set_mask, 1 << 63);
+    assert_eq!(transport.fixed_surface_owner(rail), Some(0));
+
+    io.fail_head_after_successful_copy = true;
+    io.reply_copy_succeeded = true;
+    for (seq, number) in [(63, 2), (0, 3)] {
+        inject_reply(&mut io, seq, number);
+        assert_eq!(transport.receive(&mut io, &mut []), Err(NvStatus(0x999)));
+        assert_eq!(transport.cancelled_offset(seq), None);
+        assert!(transport.sequence_in_use(seq));
+    }
+    io.fail_head_after_successful_copy = false;
+    inject_reply(&mut io, 0, 4);
+    assert_eq!(transport.receive(&mut io, &mut []), Err(NOT_SUPPORTED));
+    assert_eq!(command_free(&transport), before);
+    transport.last_sequence = 62;
+    assert_eq!(transport.next_sequence(), Some(1));
+    assert!(transport.has_unretired_voltage_set() && transport.is_fixed_surface_held(rail));
+    transport.shut_down();
+    assert!(!transport.has_unretired_voltage_set() && !transport.is_fixed_surface_held(rail));
+}
+
+#[test]
+fn execute_drains_corrupt_late_live_voltage_with_irregular_evidence() {
+    let (mut io, mut transport) = EventModel::gated();
+    timeout_live_voltage(&mut io.inner, &mut transport);
+    let held = command_free(&transport);
+    enqueue_raw(&mut io.inner, &reply_message(1, (0, 0, 9, 0, 0, 1, 4)));
+    enqueue_raw(
+        &mut io.inner,
+        &message_element(0x03, 24, 20, 0x03, 0, 0, 0, 2, 0),
+    );
+    enqueue_raw(&mut io.inner, &reply_message(2, (0, 0, 3, 0, 0, 0, 4)));
+    io.irqstat = pmu_irq_service::BIT_MESSAGE;
+    assert_eq!(
+        run_checked(&mut transport, &mut io, &mut live_voltage_request()),
+        (
+            outcome_of(Ok(NvStatus::OK), true, ReplyCopy::CallerFull, true),
+            PmuFanLoadReply::Uncertain(0x8000_0000),
+        )
+    );
+    assert_eq!(transport.irregular_messages, 1);
+    assert_eq!(transport.cancelled_mask, 1 << 1);
+    assert!(transport.has_unretired_voltage_set());
+    assert_eq!(command_free(&transport), held);
 }
 
 /// Fixed-surface ownership attaches strictly at `cancel_published`: answered
