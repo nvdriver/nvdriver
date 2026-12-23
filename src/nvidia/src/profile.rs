@@ -52,9 +52,9 @@ pub struct DriverProfile {
     pub rusd: Rusd,
     pub defaults: Defaults,
     pub uvm_faults: UvmFaults,
-    /// Open items not yet ported or reviewed, inherited ones included (`tools/driver_profile.py report <release>`
-    /// lists a first profile's, and writes `reports/driver-profiles/<release>.md` for a later one); logged at
-    /// selection.
+    /// Open items not yet ported or reviewed, inherited ones included; logged at selection. A later profile's are in
+    /// `reports/driver-profiles/<release>.md` and its base's report; the first profile has no report
+    /// (`python3 tools/driver_profile.py report <release>` prints its items and writes nothing).
     pub open_items: u32,
 }
 
