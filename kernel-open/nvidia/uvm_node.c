@@ -85,12 +85,39 @@ void nv_rs_rmapi_node_unlock(void);
 bool nv_rs_uvm_drain_deferred_work(void);
 extern void nv_rs_uvm_queue_backing_reclaim(bool retry);
 
+/* Both locks, in the order above. A managed mmap can hold nv_rs_uvm_lock for seconds, so wait for it without
+ * the RM node lock: holding that one meanwhile would stop every RM ioctl of every process. After a few lost
+ * races, wait with it held so that the caller always gets through. */
+static int nv_rs_uvm_lock_with_node(bool interruptible)
+{
+    u32 tries;
+
+    for (tries = 0; tries < 8; tries++) {
+        nv_rs_rmapi_node_lock();
+        if (mutex_trylock(&nv_rs_uvm_lock))
+            return 0;
+        nv_rs_rmapi_node_unlock();
+        if (!interruptible)
+            mutex_lock(&nv_rs_uvm_lock);
+        else if (mutex_lock_interruptible(&nv_rs_uvm_lock))
+            return -ERESTARTSYS;
+        mutex_unlock(&nv_rs_uvm_lock);
+    }
+    nv_rs_rmapi_node_lock();
+    if (!interruptible) {
+        mutex_lock(&nv_rs_uvm_lock);
+    } else if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
+        nv_rs_rmapi_node_unlock();
+        return -ERESTARTSYS;
+    }
+    return 0;
+}
+
 bool nv_rs_uvm_drain_deferred_work(void)
 {
     bool pending;
 
-    nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_with_node(false);
     pending = nv_rs_uvm_drain_deferred_frees();
     mutex_unlock(&nv_rs_uvm_lock);
     nv_rs_rmapi_node_unlock();
@@ -847,11 +874,9 @@ int nv_rs_uvm_alloc_insert_pages(void *vma_ptr, u64 addr, void **cpu_out, u32 co
  */
 struct nv_rs_uvm_handle {
     void *state;
-    /* VA-space file: the mm UVM_INITIALIZE grabbed; NULL once its mm file released it */
+    /* VA-space file: the mm the UVM_INITIALIZE that created the VA space grabbed; NULL once its mm file released
+     * it, as uvm_release_mm clears va_space_mm.mm (uvm.c:245) */
     struct mm_struct *mm;
-    /* VA-space file: which mm that was, kept after the reference goes, as stock keeps va_space_mm.mm for
-     * uvm_mmap's check; only compared, never dereferenced */
-    const struct mm_struct *mm_id;
     /* mm file: the VA-space file it holds */
     struct file *mm_uvm_file;
 };
@@ -892,8 +917,7 @@ static int nv_rs_uvm_release(struct inode *inode, struct file *file)
     (void)inode;
     if (!handle)
         return 0;
-    nv_rs_rmapi_node_lock();
-    mutex_lock(&nv_rs_uvm_lock);
+    nv_rs_uvm_lock_with_node(false);
     if (handle->mm_uvm_file) {
         /* uvm_release_mm: the VA space is shut down before its mm goes */
         struct nv_rs_uvm_handle *va = handle->mm_uvm_file->private_data;
@@ -1078,11 +1102,8 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         }
     }
     need_rm_lock = nv_rs_uvm_cmd_needs_rm_lock(cmd);
-    if (need_rm_lock)
-        nv_rs_rmapi_node_lock();
-    if (mutex_lock_interruptible(&nv_rs_uvm_lock)) {
-        if (need_rm_lock)
-            nv_rs_rmapi_node_unlock();
+    rc = need_rm_lock ? nv_rs_uvm_lock_with_node(true) : mutex_lock_interruptible(&nv_rs_uvm_lock);
+    if (rc) {
         if (target_file)
             fput(target_file);
         if (buf != stack_buf)
@@ -1097,6 +1118,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     }
     {
         bool was_mm = nv_rs_uvm_file_is_mm(handle->state);
+        bool had_mm_association = nv_rs_uvm_file_mm_enabled(handle->state);
 
         rc = nv_rs_uvm_file_ioctl(handle->state, cmd, buf, size, mm_same, mm_other, mm_live,
                                   &diagnostic, need_rm_lock);
@@ -1106,13 +1128,13 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
             target_file = NULL;
             put_mm = NULL;
         }
-    }
-    /* uvm_va_space_mm_register: the VA space keeps its creating mm */
-    if (cmd == NV_RS_UVM_INITIALIZE && !handle->mm && current->mm &&
-        nv_rs_uvm_file_mm_enabled(handle->state)) {
-        mmgrab(current->mm);
-        handle->mm = current->mm;
-        handle->mm_id = current->mm;
+        /* uvm_va_space_mm_register, once, by the UVM_INITIALIZE that created the VA space: a repeated one on the
+         * same file answers from the existing VA space and registers nothing (uvm_api_initialize) */
+        if (cmd == NV_RS_UVM_INITIALIZE && !had_mm_association && current->mm &&
+            nv_rs_uvm_file_mm_enabled(handle->state)) {
+            mmgrab(current->mm);
+            handle->mm = current->mm;
+        }
     }
     /* Resolve the per-file layout under the lock, then read the final status after tools copy. */
     log_runtime = nv_rs_runtime_engines();
@@ -1211,11 +1233,13 @@ static int nv_rs_uvm_mmap(struct file *file, struct vm_area_struct *vma)
     if (mutex_lock_interruptible(&nv_rs_uvm_lock))
         return -ERESTARTSYS;
     /* uvm_mmap: with an mm association every vma must come from the VA space's mm (va_space_mm.mm != current->mm
-     * -> -EOPNOTSUPP); without one the Rust side ignores this, and an mm file is refused there first (-EBADFD) */
+     * -> -EOPNOTSUPP, uvm.c:782-788). handle->mm is NULL once the mm file released it, as stock's va_space_mm.mm
+     * (uvm.c:245), so every mapping is refused from then on, and a freed mm's address is never compared. Without an
+     * association the Rust side ignores this, and an mm file is refused there first (-EBADFD). */
     rc = nv_rs_uvm_file_mmap(handle->state, vma, (u64)vma->vm_start,
                              (u64)vma->vm_end,
                              (u64)vma->vm_pgoff << PAGE_SHIFT,
-                             shared_rw, handle->mm_id == current->mm);
+                             shared_rw, handle->mm && handle->mm == current->mm);
     mutex_unlock(&nv_rs_uvm_lock);
     if (nv_rs_runtime_engines() && rc != 0)
         pr_info("nvidia_rs: rt UVM mmap [0x%lx, 0x%lx) off=0x%lx rc=%d\n",

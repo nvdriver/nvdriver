@@ -6199,7 +6199,9 @@ impl Drop for TestRmapiNode {
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 pub(crate) fn lock_test_engine_pool() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    LOCK.lock().unwrap()
+    // A failed test poisons the lock; the tests after it must still run their own checks.
+    LOCK.lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
@@ -7063,6 +7065,248 @@ fn add_test_gpu(node: *mut Node, bus: u8, device: u16, boot0: u32) -> u32 {
     };
     assert!(unsafe { nv_rs_rmapi_gpu_add(node, &gpu) } >= 0);
     u32::from(bus) << 8
+}
+
+/// `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` (`0x20801816`) through the real control
+/// path (`nv_rs_rmapi_execute`): a subdevice of a native pre-GSP GPU with a live engine
+/// answers from BAR0, while a GSP GPU, a GPU without an engine, and every request the
+/// server refuses first keep the answer they had before the engine could answer at all.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn pex_lane_counters_are_answered_behind_the_server() {
+    use core::ffi::c_void;
+    use nv_rs_core::rmapi::escape;
+
+    const OWNER: u64 = 0xdead_0001;
+    const CLIENT: u32 = 0xc100_0001;
+    const DEV: u32 = 0x0080_0001;
+    const SUB: u32 = 0x2080_0001;
+    const CLIENT_GSP: u32 = 0xc100_0002;
+    const DEV_GSP: u32 = 0x0080_0002;
+    const SUB_GSP: u32 = 0x2080_0002;
+    const CLIENT_KEPLER: u32 = 0xc100_0003;
+    const DEV_KEPLER: u32 = 0x0080_0003;
+    const SUB_KEPLER: u32 = 0x2080_0003;
+    const CMD: u32 = 0x2080_1816;
+    const UNTOUCHED: u32 = 0xeeee_eeee;
+
+    unsafe extern "C" {
+        fn nv_rs_test_set_current_task(
+            active: bool,
+            tgid: u32,
+            start_time: u64,
+            uid: u32,
+            nice: i32,
+            has_desktop_cap: bool,
+        );
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+        fn fixture_mmio_set(offset: u64, value: u32);
+    }
+
+    /// Resets the engine slot, the MMIO table and the PCI handle, also when an assertion
+    /// fails. Declared after the pool lock, so it runs while the lock is still held.
+    struct Fixture(*mut c_void);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            // SAFETY: the test holds `lock_test_engine_pool`; this drops the engine's test
+            // state, then the fixture MMIO table, then the only reference to the handle.
+            unsafe {
+                (*test_engine_pool()).clear_test_engine();
+                fixture_mmio_disable();
+                let _ = fixture_pci_close(self.0);
+            }
+        }
+    }
+
+    let _lock = lock_test_engine_pool();
+    // SAFETY: the test thread becomes the current task for the current-task stubs.
+    unsafe { nv_rs_test_set_current_task(true, 4243, 1, 1000, 0, false) };
+    // A fixture PCI handle whose BAR0 words the DMA-mock MMIO table answers.
+    // SAFETY: fixture allocation; `Fixture` closes the handle.
+    let pci = unsafe { fixture_pci_create() };
+    assert!(!pci.is_null());
+    let _fixture = Fixture(pci);
+    // SAFETY: the MMIO table is test-only and no hardware is reached; `Fixture` resets it.
+    unsafe { fixture_mmio_enable() };
+    let test_node = test_rmapi_node();
+    // GV100 (native pre-GSP), TU104 (GSP-RM) and GK104 (pre-GSP, not established).
+    let gpu = add_test_gpu(test_node.node, 7, 0x1db4, 0x1400_00a1);
+    let gsp_gpu = add_test_gpu(test_node.node, 8, 0x1eb1, 0x1640_00a1);
+    let kepler_gpu = add_test_gpu(test_node.node, 9, 0x1184, 0x0e40_00a2);
+    let node = unsafe { &mut *test_node.node };
+    node.gpu_open(0).unwrap();
+    node.gpu_open(1).unwrap();
+    node.gpu_open(2).unwrap();
+    {
+        let mut writes = UserWrites::default();
+        let call = Call {
+            caller: Caller {
+                owner: OWNER,
+                pid: 4243,
+                admin: false,
+                gpu_access: u32::MAX,
+                pinned: false,
+            },
+            escape: escape::RM_ALLOC,
+            control_node: true,
+        };
+        let mut alloc = |client: u32, parent: u32, new: u32, class: u32, params: &mut [u8]| {
+            let mut top = [0u8; 48];
+            top[0..4].copy_from_slice(&client.to_le_bytes());
+            top[4..8].copy_from_slice(&parent.to_le_bytes());
+            top[8..12].copy_from_slice(&new.to_le_bytes());
+            top[12..16].copy_from_slice(&class.to_le_bytes());
+            if !params.is_empty() {
+                top[16..24].copy_from_slice(&0x7000_0100u64.to_le_bytes());
+            }
+            assert_eq!(
+                node.execute_full(
+                    &mut nv_rs_core::rmapi::memory::NoOs,
+                    &mut nv_rs_core::rmapi::channel::NoEngine,
+                    &call,
+                    &mut top,
+                    params,
+                    &mut [],
+                    &mut writes,
+                ),
+                0
+            );
+            assert_eq!(u32::from_le_bytes(top[40..44].try_into().unwrap()), 0);
+        };
+        // The device instances follow the order in which the GPUs were attached.
+        for (client, dev, sub, instance) in [
+            (CLIENT, DEV, SUB, 0u32),
+            (CLIENT_GSP, DEV_GSP, SUB_GSP, 1u32),
+            (CLIENT_KEPLER, DEV_KEPLER, SUB_KEPLER, 2u32),
+        ] {
+            alloc(client, 0, client, 0x41, &mut []);
+            let mut dp = [0u8; 56];
+            dp[0..4].copy_from_slice(&instance.to_le_bytes());
+            dp[4..8].copy_from_slice(&client.to_le_bytes());
+            dp[48] = 2;
+            alloc(client, client, dev, 0x80, &mut dp);
+            alloc(client, dev, sub, 0x2080, &mut [0u8; 4]);
+        }
+    }
+
+    // SAFETY: fixture-only MMIO table; no hardware is touched.
+    unsafe {
+        fixture_mmio_set(0x8d400, 0xabcd_1234);
+        fixture_mmio_set(0x8d40c, 0x11);
+        fixture_mmio_set(0x8d410, 0x22);
+        fixture_mmio_set(0x8d414, 0x33);
+        fixture_mmio_set(0x8d418, 0x44);
+    }
+    let set_engine = |gpu_id: u32| {
+        // SAFETY: the test holds `lock_test_engine_pool`, and slot 0 is not used elsewhere.
+        let engine = unsafe { (*test_engine_pool()).test_engine() };
+        engine.gpu_id = gpu_id;
+        engine.active = true;
+        engine.pci = pci;
+    };
+    set_engine(gpu);
+
+    let run = |client: u32,
+               control_node: bool,
+               object: u32,
+               flags: u32,
+               size: u32,
+               plen: usize,
+               owner: u64|
+     -> (i32, u32, [u8; 64]) {
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&object.to_le_bytes());
+        top[8..12].copy_from_slice(&CMD.to_le_bytes());
+        top[12..16].copy_from_slice(&flags.to_le_bytes());
+        top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&size.to_le_bytes());
+        top[28..32].copy_from_slice(&UNTOUCHED.to_le_bytes());
+        let mut params = [0u8; 64];
+        // SAFETY: RmapiWrite is plain old data; all-zero is a valid value.
+        let mut w: [RmapiWrite; 3] = unsafe { core::mem::zeroed() };
+        let mut wc = 0u32;
+        let mut bm = 0u32;
+        // SAFETY: every pointer is a live local of the stated length.
+        let rc = unsafe {
+            nv_rs_rmapi_execute(
+                test_node.node,
+                owner,
+                owner,
+                false,
+                control_node,
+                u32::MAX,
+                escape::RM_CONTROL,
+                top.as_mut_ptr(),
+                top.len(),
+                params.as_mut_ptr(),
+                plen,
+                core::ptr::null_mut(),
+                0,
+                w.as_mut_ptr(),
+                &mut wc,
+                core::ptr::null_mut(),
+                &mut bm,
+            )
+        };
+        (
+            rc,
+            u32::from_le_bytes(top[28..32].try_into().unwrap()),
+            params,
+        )
+    };
+    // The answer without the parameter block, for the refusals.
+    let answer = |client: u32,
+                  control_node: bool,
+                  object: u32,
+                  flags: u32,
+                  size: u32,
+                  plen: usize,
+                  owner: u64| {
+        let (rc, st, _) = run(client, control_node, object, flags, size, plen, owner);
+        (rc, st)
+    };
+
+    // The subdevice answers from BAR0: the u16 is the low half of 0x8d400.
+    let (rc, st, params) = run(CLIENT, true, SUB, 0, 18, 18, OWNER);
+    assert_eq!((rc, st), (0, 0));
+    assert_eq!(nv_rs_core::le::idx::u16(&params, 0), 0x1234);
+    assert_eq!(nv_rs_core::le::idx::u32(&params, 2), 0x11);
+    assert_eq!(nv_rs_core::le::idx::u32(&params, 6), 0x22);
+    assert_eq!(nv_rs_core::le::idx::u32(&params, 10), 0x33);
+    assert_eq!(nv_rs_core::le::idx::u32(&params, 14), 0x44);
+    // The device handle is not a subdevice.
+    assert_eq!(answer(CLIENT, true, DEV, 0, 18, 18, OWNER), (0, 0x56));
+    // Serialized requests never reach a native body.
+    assert_eq!(answer(CLIENT, true, SUB, 4, 18, 18, OWNER), (0, 0x6a));
+    // A rejected flag and a wrong parameter size fail in the plan.
+    assert_eq!(answer(CLIENT, true, SUB, 1, 18, 0, OWNER), (1, 0x1f));
+    assert_eq!(answer(CLIENT, true, SUB, 0, 20, 20, OWNER), (1, 0x1f));
+    // Another file's client, and the client object itself.
+    assert_eq!(answer(CLIENT, true, SUB, 0, 18, 18, OWNER + 1), (1, 0x23));
+    assert_eq!(answer(CLIENT, true, CLIENT, 0, 18, 18, OWNER), (0, 0x56));
+    // A device node refuses the control escape before the server.
+    assert_eq!(answer(CLIENT, false, SUB, 0, 18, 18, OWNER), (-22, UNTOUCHED));
+
+    // The GSP-RM GPU of the same engine keeps NOT_SUPPORTED.
+    set_engine(gsp_gpu);
+    assert_eq!(answer(CLIENT_GSP, true, SUB_GSP, 0, 18, 18, OWNER), (0, 0x56));
+
+    // A Kepler GPU has no established reader: it keeps NOT_SUPPORTED with a live engine.
+    set_engine(kepler_gpu);
+    assert_eq!(
+        answer(CLIENT_KEPLER, true, SUB_KEPLER, 0, 18, 18, OWNER),
+        (0, 0x56)
+    );
+    set_engine(gpu);
+
+    // No engine for the GPU: the dispatcher keeps NOT_SUPPORTED.
+    // SAFETY: the test holds `lock_test_engine_pool`, and slot 0 is not used elsewhere.
+    unsafe { (*test_engine_pool()).test_engine().active = false };
+    assert_eq!(answer(CLIENT, true, SUB, 0, 18, 18, OWNER), (0, 0x56));
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]

@@ -10301,9 +10301,10 @@ impl Engine for LiveEngine {
             {
                 return status::INVALID_STATE;
             }
-        } else {
-            self.pramin_zero(address, u64::from(bytes));
-            self.flush_bus();
+        } else if self.pramin_zero_checked(address, u64::from(bytes)).is_err()
+            || self.flush_bus_checked().is_err()
+        {
+            return status::INVALID_STATE;
         }
         status::OK
     }
@@ -11416,6 +11417,13 @@ impl LiveEnginePool {
     pub(crate) fn clear_test_engine(&mut self) {
         self.engines[0].clear_and_free();
         self.engines[0] = LiveEngine::new();
+    }
+
+    /// The first engine slot, for kernel-node tests that drive a control through
+    /// `nv_rs_rmapi_execute` and need a live engine (with a fixture PCI handle).
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    pub(crate) fn test_engine(&mut self) -> &mut LiveEngine {
+        &mut self.engines[0]
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -12816,6 +12824,16 @@ impl Engine for LiveEnginePool {
 
     fn dummy_page(&mut self, gpu: u32) -> Option<u64> {
         self.by_gpu_mut(gpu)?.dummy_page(gpu)
+    }
+
+    fn pex_lane_counters(&mut self, gpu: u32, params: &mut [u8]) -> NvStatus {
+        let Some(pci) = self.by_gpu_mut(gpu).map(|e| e.pci) else {
+            return status::NOT_SUPPORTED;
+        };
+        nv_rs_core::rmapi::providers::bif::pex_lane_counters(
+            |offset| pci_read32_checked(pci, u64::from(offset)),
+            params,
+        )
     }
 
     fn services_replayable_faults(&mut self, gpu: u32) -> bool {
@@ -25427,5 +25445,29 @@ mod tests {
         assert_eq!(reported.len(), total);
         assert!(reported.contains(&(0, retired_va)));
         assert!(!reported.iter().any(|&(inst, _)| inst == retired_inst));
+    }
+
+    #[test]
+    fn userd_clear_non_internal_returns_invalid_state_on_pramin_write_error() {
+        let mock = MockPraminGuard::install();
+        let mut eng = LiveEngine::new();
+        eng.pci = mock.pci();
+        eng.active = true;
+        let userd_addr = 0x0010_0000u64;
+        mock.with(|m| m.fail_write_phys = Some(userd_addr));
+        assert_eq!(
+            eng.userd_clear(0, userd_addr, 512),
+            status::INVALID_STATE
+        );
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            m.fail_bus_flush_after = Some(m.bus_flushes);
+        });
+        assert_eq!(
+            eng.userd_clear(0, userd_addr, 512),
+            status::INVALID_STATE
+        );
+        mock.with(|m| m.fail_bus_flush_after = None);
+        assert_eq!(eng.userd_clear(0, userd_addr, 512), status::OK);
     }
 }

@@ -3764,6 +3764,9 @@ pub(crate) fn pre(
     } else {
         0
     };
+    if cmd == nv_rs_core::rmapi::gpu::CMD_THERMAL_SYSTEM_EXECUTE_V2 && m.class == 0x2080 {
+        nv_rs_core::rmapi::nvml_ctrl::thermal_system_execute_v2_clear_executed(params);
+    }
     let mut r = g.rm_control_with_copyback_staged(client, object, wire_cmd, params);
     let mut remapped_policy_idx = None;
     if matches!(r, Ok((ST_NOT_SUPPORTED, _))) {

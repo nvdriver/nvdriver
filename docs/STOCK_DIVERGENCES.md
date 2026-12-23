@@ -106,6 +106,31 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/mmu/vram.rs` (`GV100_INTERNAL_RESERVE_MB_BASE`, `GV100_INTERNAL_RESERVE_MB_DEFAULT`, `default_gv100_internal_reserve_mb`, `gv100_vram_window_with_reserve`, comment `stock divergence SD-31`).
 - **Status**: Open.
 
+### SD-50: a CE scrub push is cut into other pieces than stock's
+- **Stock:** 580.178.04 `ceutilsMemset_IMPL` (`kernel/gpu/mem_mgr/ce_utils.c:557-681`, `_nv019134rm` in
+  `nv-kernel.o_binary`) launches up to `0xffffffff` bytes at a time with 1-byte remap elements. Each launch has
+  its own GPFIFO entry, which ends in a host semaphore release (`channelAddHostSema`, `RELEASE_WFI_DIS`) that
+  only frees the entry. The finish payload is released once, by the last launch of the memset. On Hopper and
+  later, a fast-scrubber channel uses `MEMORY_SCRUB_ENABLE` launches instead (`channelFillPbFastScrub`).
+- **nvdriver:** one GPFIFO entry holds a push of up to 1 GiB: launches of up to 512 MiB with 16-byte elements or
+  256 MiB with 8-byte or 1-byte ones, and a 1-byte tail. Every push releases its own payload on its last launch.
+  There is no host semaphore; a push slot is reused once its payload has been seen. The fast scrubber is not used.
+- **Not a divergence:** the completion rule. Launches before the last are `PIPELINED` without flush or semaphore
+  (`LAUNCH_DMA` `0x04002581`), the last one adds the SYS flush and the one-word release (`0x0400258d`), and a
+  payload counts as completion of everything before it. The words are the same bits as stock's
+  (`tools/generate_ce_scrub_oracle.py`). Stock's UVM also puts several pipelined memsets in one push behind one
+  final SYS-flushed release (`uvm_va_block.c:2865-2888`).
+- **Why:** the cut is the one nvdriver's CE scrubber already used; the change to pipelined launches kept it. Capping
+  a launch at 256 or 512 MiB and a push at 1 GiB keeps each submission short.
+- **Stock's likely reason:** guess: byte elements need no alignment or tail handling, and one launch per entry lets
+  one push-buffer block size fit every CeUtils operation.
+- **Suspect it when:** VRAM handed out after a scrub is not zero, above all at a 256 or 512 MiB boundary, in the
+  last 1 to 15 bytes, or in a range that does not start on 16 bytes; or a scrub times out on Hopper or later.
+- **Code:** `src/nvidia/src/gpu/gv100_ce_scrub.rs` (`encode_phys_memset_zero_push_pipelined`, comment
+  `stock divergence SD-50`), `src/nvidia/kernel/ga10x_scrub.rs` (`encode_scrub_push`).
+- **Status:** open. A readback right after the payload was observed found no uncleared word on TU106 (GSP-RM 580.178.04)
+  and AD102 (GSP-RM 620.85.02), 2026-12-22, PR #2165. It sampled `submit_range` pushes; other chips were not tested.
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read
@@ -130,6 +155,26 @@ a new entry starts at SD-26.
   stock driver: Booter fails once with `0x15` and the next boot after a reboot works.
 - **Code:** `kernel-open/nvidia/dma_adapter.c` (`dma_alloc_outside_pri_error`).
 - **Status:** open.
+
+## PCIe
+
+### SD-63 — a failed PEX lane-counter read returns its error instead of OK
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv057450rm` (`0x6272d10`) returns `0x56` without `OBJBIF`, and
+  otherwise `_nv017526rm` (`0x6278700`, bound at `OBJBIF+0x418` on all 12 tags GM107..GV100) reads `0x8d400`,
+  `0x8d40c`, `0x8d410`, `0x8d414` and `0x8d418` through `_nv053907rm` and returns 0 whatever those reads did.
+  `_nv053907rm` hands back a value, not a status: a missing register object gives the value `0xd0d0d0d0`
+  (`_nv015884rm`), and a failed access leaves the value word it returns.
+- **nvdriver**: `pex_lane_counters` stops at the first failed checked BAR0 read (`nv_rs_pci_read32` answers
+  `-ENODEV` for a removed GPU) and returns that status; the parameter block keeps the caller's bytes.
+- **Why**: the checked read tells "the GPU is gone" apart from a counter value, and the value stock's helper
+  stores for the same failure is not established. Returning OK would report a reading that was never taken.
+- **Stock's likely reason**: Guess: stock's register accessor reports a failure by logging and returning a
+  value, so the control has no error to pass on.
+- **Suspect it when**: `nvidia-smi pci --getErrorCounters` reports an error for the lane error field (RM
+  `0x40` INVALID_STATE) on a GPU being removed, where stock would print counters.
+- **Code**: `src/nvidia/src/rmapi/providers/bif.rs` (`pex_lane_counters`, comment `stock divergence SD-63`).
+- **Status**: Open.
 
 ## DisplayPort link training
 

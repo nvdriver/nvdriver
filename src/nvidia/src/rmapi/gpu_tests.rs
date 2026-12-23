@@ -6996,11 +6996,12 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         (0x2080_012fu32, 1_664u32),
         (0x2080_019f, 400),
         (0x2080_3002, 13_864),
+        (0x2080_852e, 596),
+        (0x2080_a618, 8_632),
+        (0x2080_a61a, 6_356),
     ] {
         assert!(control_size_matches(cmd, r595_sz));
     }
-    assert!(!control_size_matches(0x2080_852e, 596));
-    assert!(!control_size_matches(0x2080_a618, 8_632));
     assert!(!control_size_matches(0x2080_1362, 48));
 
     // Multi-gen GSP-RM bootloader & booter firmware names cover Turing through Blackwell.
@@ -8259,7 +8260,7 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
         word(&top, 28)
     };
 
-    // Every R610-only size stays admitted by the plan (so the GSP route can translate it),
+    // Every R610-only size (and the 595 fan and power policy ones) stays admitted by the plan (so the GSP route can translate it),
     // but a native 580 body must not answer it with the 580 layout.
     for (cmd, size) in [
         (0x2080_0102u32, 580usize),
@@ -8270,6 +8271,9 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
         (0x2080_a613, 79_936),
         (0x2080_a618, 20_000),
         (0x2080_a61a, 13_840),
+        (0x2080_852e, 596),
+        (0x2080_a618, 8_632),
+        (0x2080_a61a, 6_356),
         (0x2080_8536, 25_552),
         (0x2080_853a, 15_352),
     ] {
@@ -8281,7 +8285,7 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
         assert_eq!(
             run_ctrl(&mut node, subdev, cmd, &mut params),
             status::NOT_SUPPORTED.0,
-            "R610 size {size} of {cmd:#x} must be refused on the native path"
+            "size {size} of {cmd:#x} must be refused on the native path"
         );
     }
 
@@ -26953,6 +26957,7 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
         root: 0x0041_2083,             // Host Max Gen 3 x8
         gpu_ctrl_status: 0x1081_0040,  // Current Gen 1 x8
         root_ctrl_status: 0x1081_0040, // Root Current Gen 1 x8
+        irq: 37,
     };
     let mut sub = Gp100Subdevice::with_chip(0x1200_80a1, 0x17c8_10de);
     sub.facts().pcie_link_caps = Some(caps);

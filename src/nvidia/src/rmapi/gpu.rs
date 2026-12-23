@@ -4102,7 +4102,9 @@ fn bus_info_lookup(
     let bus = (gpu_id >> 8) & 0xff;
     let slot = gpu_id & 0xff;
     if let Some(caps) = link_caps {
-        if cpu_rm_info::bus_info_needs_link_caps(idx) {
+        // `caps.irq` may predate the MSI vector here (read at attach), so INTLINE stays unanswered.
+        if idx != cpu_rm_info::BUS_INFO_INDEX_INTLINE && cpu_rm_info::bus_info_needs_link_caps(idx)
+        {
             return cpu_rm_info::bus_info(idx, caps);
         }
     }
@@ -12927,6 +12929,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     gpu.is_tesla_brand(),
                     params,
                 )
+            }
+            // `_nv057450rm` (`0x20801816`, 18 B, subdevice): the PEX lane error status and
+            // the four lane error counters. The register reader is established for the
+            // GM107..GV100 bindings only, so Kepler and unknown chips keep NOT_SUPPORTED.
+            // With a GSP session, `gsp_route` sends the control to GSP-RM before it gets
+            // here; a GSP GPU that does get here, and a GPU without a live engine (no BAR0
+            // to read), keep NOT_SUPPORTED too.
+            ctrl_ext6::CMD_BUS_1816
+                if entry.kind == Kind::Subdevice
+                    && !gpu.uses_gsp_rm()
+                    && matches!(
+                        ArchFamily::from_boot42_arch(gpu.arch()[0] >> 4),
+                        Some(
+                            ArchFamily::Maxwell1
+                                | ArchFamily::Maxwell2
+                                | ArchFamily::Pascal
+                                | ArchFamily::Volta
+                        )
+                    ) =>
+            {
+                self.engine.pex_lane_counters(entry.gpu_id, params)
             }
             CMD_BUS_INFO | CMD_BUS_INFO_V2 => {
                 let family = ArchFamily::from_boot42_arch(gpu.arch()[0] >> 4);

@@ -11876,6 +11876,7 @@ struct nv_rs_dyn_bar1_map {
     unsigned long pgoff;
     u32 protection;
     bool revoked;
+    bool wc_registered; /* every segment of sc is registered as write-combined */
     struct nv_rs_io_scatter *sc;
 };
 
@@ -11990,10 +11991,34 @@ void nv_rs_rmapi_bar1_static_clear(u32 gpu_id)
     mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
 }
 
+/* On x86 a page that a fault handler inserts gets the memory type registered for its address, not the one in
+ * vm_page_prot, and uncached when none is registered. Stock maps in mmap() (620.85.02 nv-mmap.c:548), where
+ * remap_pfn_range() registers a range that fills the VMA; nv_rs_dyn_bar1_fault inserts pages later, so register here.
+ * Returns false with nothing registered when the kernel refuses a range: the mapping works, but writes are slow. The
+ * kernel also accepts a range that overlaps an uncached one and keeps it uncached, without telling us. */
+static bool nv_rs_dyn_bar1_register_wc(const struct nv_rs_io_scatter *sc)
+{
+    u32 i;
+
+    for (i = 0; i < sc->count; i++) {
+        if (arch_io_reserve_memtype_wc(sc->segs[i].io_phys, sc->segs[i].io_bytes)) {
+            while (i--)
+                arch_io_free_memtype_wc(sc->segs[i].io_phys, sc->segs[i].io_bytes);
+            pr_warn_ratelimited("nvidia_rs: BAR1 mapping not registered as write-combined; CPU writes will be slow\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 static void nv_rs_dyn_bar1_free(struct kref *kref)
 {
     struct nv_rs_dyn_bar1_map *map = container_of(kref, struct nv_rs_dyn_bar1_map, refcount);
+    u32 i;
 
+    if (map->wc_registered)
+        for (i = 0; i < map->sc->count; i++)
+            arch_io_free_memtype_wc(map->sc->segs[i].io_phys, map->sc->segs[i].io_bytes);
     kvfree(map->sc);
     kfree(map);
 }
@@ -12122,6 +12147,7 @@ u32 nv_rs_rmapi_os_map_video_dyn(u32 gpu_id, const struct nv_rs_extent *extents,
         nv_rs_dyn_bar1_next_pgoff += pages;
         map->protection = read_only ? 1 : 3;
         map->sc = sc;
+        map->wc_registered = nv_rs_dyn_bar1_register_wc(sc);
         list_add_tail(&map->link, &nv_rs_dyn_bar1_maps);
         context->dyn_bar1_map = map;
         *address = first_user_addr;

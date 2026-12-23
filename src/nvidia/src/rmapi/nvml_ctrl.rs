@@ -1662,6 +1662,18 @@ pub fn fb_ecc_get_errors_with_dram(
     status::OK
 }
 
+/// Clears `executed` in every instruction of a `NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2` request, as stock's
+/// `subdeviceCtrlCmdThermalSystemExecuteV2_IMPL` does before it sends one to GSP-RM. NVML reuses the buffer of its
+/// previous call, and GSP-RM skips an instruction that arrives marked as executed (Quadro RTX 6000, 580.178.04).
+pub fn thermal_system_execute_v2_clear_executed(params: &mut [u8]) {
+    if params.len() < 1432 {
+        return;
+    }
+    for i in 0..(get(params, 20) as usize).min(32) {
+        put(params, 24 + 44 * i + 4, 0);
+    }
+}
+
 /// 0x20800513 `_nv058657rm` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`, 1432 bytes).
 #[inline(never)]
 pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
@@ -7615,5 +7627,31 @@ mod tests {
         facts.clear_vbios_pwr_limits();
         assert_eq!(facts.pwr_limits(), GP102_GTX_1080_TI_PWR_LIMITS);
         assert_eq!(facts.power_limit_mw, 250_000);
+    }
+
+    /// The second request NVML sends for `nvmlDeviceGetThermalSettings`: four instructions, the first still marked
+    /// as executed by the call before.
+    #[test]
+    fn thermal_execute_v2_request_loses_stale_executed_marks() {
+        let mut request = [0u8; 1432];
+        put(&mut request, 0, 1);
+        put(&mut request, 8, 0x2c);
+        put(&mut request, 16, 1);
+        put(&mut request, 20, 4);
+        for (i, opcode) in [0x540, 0x1500, 0x510, 0x520].into_iter().enumerate() {
+            put(&mut request, 24 + 44 * i + 8, opcode);
+        }
+        let clean = request;
+        put(&mut request, 24 + 4, 1);
+        // Past the listed instructions nothing is touched.
+        put(&mut request, 24 + 44 * 4 + 4, 1);
+        thermal_system_execute_v2_clear_executed(&mut request);
+        assert_eq!(get(&request, 24 + 44 * 4 + 4), 1);
+        put(&mut request, 24 + 44 * 4 + 4, 0);
+        assert_eq!(request, clean);
+        // An impossible count and a short buffer stay in bounds.
+        put(&mut request, 20, u32::MAX);
+        thermal_system_execute_v2_clear_executed(&mut request);
+        thermal_system_execute_v2_clear_executed(&mut [0xff; 24]);
     }
 }
