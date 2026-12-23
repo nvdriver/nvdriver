@@ -7657,9 +7657,16 @@ impl Engine for LiveEngine {
                     }
                 }
             }
-            // Probe35: disabled (never A/B'd since probe9; suspect for libcuda
-            // SET_OBJECT trap). None => dump+rewrite skipped.
-            if let Some(ctx) = None::<u64> {
+            // Probe61: re-enable probe7 rewrite (disabled since probe35; only
+            // ever tested while main_va was unmapped). GPCCS load may fetch
+            // CBs via image descriptors (golden VAs, unmapped in libcuda PDB)
+            // before patch application => load error (WFI lo rewritten 0xd).
+            if let Some(ctx) = self
+                .tsg_gr_ctxs
+                .iter()
+                .find(|s| s.active && s.group_id == group)
+                .map(|s| s.vram)
+            {
                 for i in 0..32u32 {
                     let w = self.pramin_read32(ctx + 0x8f0 + 4 * u64::from(i));
                     self.note(0x4d58_0d00 + i, w);
