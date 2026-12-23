@@ -77,6 +77,18 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/gpu/pmu_pmgr.rs` (`IDLE_MASK_FB`).
 - **Status:** open.
 
+### SD-74 — GV100 PMGR SET uses the initial host state of the matched capture cohort
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary`. The class-0x28 poll mask is assembled by per-object callbacks in `_nv051697rm`. The class-0x29 export reads installed policies and their client counters (`_nv053486rm`, `_nv053533rm`), resolved GPIO/PWM state (`_nv051580rm`, `_nv051643rm`), and active arbitration inputs. `_nv053694rm` visits violation objects and `_nv015719rm` increments each referenced policy's client counter.
+- **nvdriver**: The VBIOS-only encoder combines the admitted ROM rows, static DCB PWM selectors and initial state witnessed in the three ROM-matched stock captures. This includes the initial workload client counts and the PMGR PWM crystal clock. It computes the additional violation references from the ROM tails. The encoder refuses unsupported parameters in the type-0 TGP layout. Other layouts use the existing V100 encoder.
+- **Why**: This path builds one initial PMU SET from the ROM and has no stock host object graph from which to read live state.
+- **Stock's likely reason**: Guess: The callbacks allow the same serializer to send updated policy state and to support boards with different device and PWM routing.
+- **Suspect it when**: The PMU reports different policy counts, sampling or PWM behavior after a reconfiguration, or a GV100 board has a different host policy or polling configuration.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs`, `pwr_policy` and `pwr_channel_poll_mask`.
+- **Status**: Open for broader host-state emulation. The initial SET slices are byte-verified on the three ROM-matched 580.178.04 captures.
+
+---
+
 ## GSP-RM events and RC
 
 ### SD-32 — A busy error notifier holds the GPU's later RC records

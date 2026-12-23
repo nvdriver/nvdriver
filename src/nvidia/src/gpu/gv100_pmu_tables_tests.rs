@@ -931,6 +931,145 @@ fn pwr_policy_raw_type_0x2a_uses_class_0x0a() {
     assert_eq!(stock_object_flag, 1);
 }
 
+#[test]
+fn pwr_channel_and_tgp_set_keep_sparse_slots_and_tail_links() {
+    let mut channel_types = [0; 11];
+    channel_types[0] = 1;
+    channel_types[10] = 1;
+    let mut rom = rom_with_pwr_devices(&channel_types, &[]);
+    rom.resize(0x800, 0);
+
+    rom[0x36..0x38].copy_from_slice(&0x600u16.to_le_bytes());
+    rom[0x600..0x602].copy_from_slice(&[0x41, 35]);
+    rom[0x606..0x60a].copy_from_slice(&rom_dcb::DCB_SIGNATURE.to_le_bytes());
+    rom[0x60a..0x60c].copy_from_slice(&0x630u16.to_le_bytes());
+    rom[0x612..0x614].copy_from_slice(&0x6a0u16.to_le_bytes());
+    rom[0x630..0x634].copy_from_slice(&[0x41, 6, 1, 5]);
+    rom[0x636..0x63b].copy_from_slice(&[9, 0x7e, 0x5c, 0, 0]);
+    rom[0x40 + 0x28..0x40 + 0x2c].copy_from_slice(&0x680u32.to_le_bytes());
+    rom[0x680..0x686].copy_from_slice(&[0x20, 4, 2, 1, 1, 0]);
+    rom[0x6a0..0x6a8].copy_from_slice(&[0x40, 4, 1, 4, 0x4e, 0, 0, 0]);
+    let ch10 = 0x106 + 10 * 22;
+    rom[ch10 + 6..ch10 + 8].copy_from_slice(&0x1800u16.to_le_bytes());
+
+    let table = 0x300;
+    let first = table + 39;
+    let tgp = first + 2 * 54;
+    let rel = first + 3 * 54;
+    let viol = rel + 4 * 10;
+    rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&(table as u32).to_le_bytes());
+    rom[table..table + 4].copy_from_slice(&[0x30, 39, 54, 3]);
+    rom[table + 8..table + 11].copy_from_slice(&[10, 4, 2]);
+    rom[table + 0x1f..table + 0x24].copy_from_slice(&[0xff, 0xff, 0xff, 13, 1]);
+    rom[first] = 0x0a;
+    rom[first + 21] = 0x35;
+    rom[first + 54] = 4;
+    rom[tgp] = 1;
+    rom[tgp + 2..tgp + 6].copy_from_slice(&100_000u32.to_le_bytes());
+    rom[tgp + 6..tgp + 10].copy_from_slice(&230_000u32.to_le_bytes());
+    rom[tgp + 10..tgp + 14].copy_from_slice(&260_000u32.to_le_bytes());
+    rom[tgp + 14] = 1;
+    rom[rel..rel + 4].copy_from_slice(&[1, 0, 0, 0x10]);
+    rom[rel + 10..rel + 14].copy_from_slice(&[1, 1, 0, 0x10]);
+    let balance = rel + 30;
+    rom[balance..balance + 6].copy_from_slice(&[2, 0, 1, 0x7e, 40, 5]);
+    rom[balance + 6..balance + 10].copy_from_slice(&50_000u32.to_le_bytes());
+    rom[balance + 9] = 0xff;
+    rom[viol..viol + 5].copy_from_slice(&[1, 1, 3, 0x22, 4]);
+    rom[viol + 5..viol + 9].copy_from_slice(&0x0102_0304u32.to_le_bytes());
+
+    let emit_group = |rom: &[u8], class| {
+        let vb = Vbios::new(rom, 0, rom.len() as u32, 0).unwrap();
+        let index = GROUPS
+            .iter()
+            .position(|group| group.class == class)
+            .unwrap();
+        let mut buf = vec![0; GROUPS[index].region as usize];
+        emit(&vb, index, &mut |at, byte| buf[at as usize] = byte)?;
+        Some(buf)
+    };
+    let channels = emit_group(&rom, 0x28).unwrap();
+    use crate::le::idx;
+    assert_eq!(idx::u32(&channels, 0x1c), (1 << 10) | 1);
+    assert_eq!(idx::u32(&channels, 0x30 + 10 * 0x150 + 0x18), 0x1800);
+    let mut topology_only = rom.clone();
+    topology_only[0x40 + 0x28..0x40 + 0x2c].fill(0);
+    topology_only[0x36..0x38].fill(0);
+    let channels = emit_group(&topology_only, 0x28).unwrap();
+    assert_eq!(idx::u32(&channels, 0x1c), 1);
+    for (offset, class) in [(0x606, 0x28), (0x606, 0x29), (0x6a0, 0x28), (0x630, 0x29)] {
+        let mut invalid = rom.clone();
+        invalid[offset] = 0;
+        assert!(emit_group(&invalid, class).is_none());
+    }
+    let policy = emit_group(&rom, 0x29).unwrap();
+    assert_eq!(idx::u32(&policy, 8), 7);
+    assert_eq!(idx::u32(&policy, 0x34), 6);
+    assert_eq!(policy[PWR_POLICY_HEADER + 0xc8], 0);
+    assert_eq!(policy[PWR_POLICY_HEADER + 0xd2], 0xff);
+    let slot = PWR_POLICY_HEADER + 2 * PWR_POLICY_STRIDE;
+    assert_eq!(idx::u32(&policy, slot + 0x0c), 260_000);
+    assert_eq!(idx::u32(&policy, slot + 0x10), 230_000);
+    assert_eq!(&policy[slot + 0xf1..slot + 0xf3], &[1, 0]);
+    assert_eq!(idx::u32(&policy, PWR_POLICY_REL_HEADER + 8), 0xb);
+    let balance_row = PWR_POLICY_REL_HEADER + 0x10 + 3 * PWR_POLICY_REL_STRIDE;
+    assert_eq!(idx::u32(&policy, balance_row + 8), 270);
+    assert_eq!(policy[balance_row + 0x18], 1);
+    assert_eq!(idx::u32(&policy, PWR_POLICY_VIOL_HEADER + 8), 1);
+    let violation_row = PWR_POLICY_VIOL_HEADER + 0x10;
+    assert_eq!(idx::u16(&policy, violation_row + 8), 0x422);
+    assert_eq!(idx::u32(&policy, violation_row + 0x0c), 0x0102_0304);
+
+    rom[viol + 9..viol + 11].copy_from_slice(&[1, 1]);
+    let policy = emit_group(&rom, 0x29).unwrap();
+    assert_eq!(policy[PWR_POLICY_HEADER + 5], 5);
+    assert_eq!(policy[PWR_POLICY_HEADER + PWR_POLICY_STRIDE + 5], 2);
+
+    for (at, value) in [
+        (first + 34, 2),
+        (first + 54 + 34, 4),
+        (tgp + 46, 1),
+        (tgp + 50, 1),
+        (tgp + 14, 2),
+    ] {
+        let old = rom[at];
+        rom[at] = value;
+        assert!(
+            emit_group(&rom, 0x29).is_none(),
+            "accepted ROM offset {at:#x}"
+        );
+        rom[at] = old;
+    }
+
+    for (stride, supported) in [(0x41, true), (0x42, false)] {
+        let new_rel = first + 3 * stride;
+        let mut wide = rom.clone();
+        wide[first..new_rel].fill(0);
+        wide[table + 2] = stride as u8;
+        for i in 0..3 {
+            let from = first + i * 54;
+            let to = first + i * stride;
+            wide[to..to + 54].copy_from_slice(&rom[from..from + 54]);
+        }
+        let tails = &rom[rel..viol + 13];
+        wide[new_rel..new_rel + tails.len()].copy_from_slice(tails);
+        assert_eq!(emit_group(&wide, 0x29).is_some(), supported);
+    }
+
+    let mut wide_rel = rom.clone();
+    wide_rel[table + 8] = 14;
+    wide_rel[rel..rel + 4 * 14].fill(0);
+    for i in 0..4 {
+        let from = rel + i * 10;
+        let to = rel + i * 14;
+        wide_rel[to..to + 10].copy_from_slice(&rom[from..from + 10]);
+    }
+    wide_rel[rel + 3 * 14 + 10] = 3;
+    wide_rel[rel + 4 * 14..rel + 4 * 14 + 13].copy_from_slice(&rom[viol..viol + 13]);
+    let policy = emit_group(&wide_rel, 0x29).unwrap();
+    assert_eq!(policy[balance_row + 0x1b], 3);
+}
+
 fn vf_profile_rom(boost_mhz: u32, base_mhz: u32, vmin_uv: u32, vmax_uv: u32) -> Vec<u8> {
     let mut rom = vec![0u8; 0x1000];
     rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
