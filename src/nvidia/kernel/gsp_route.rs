@@ -23631,7 +23631,7 @@ mod tests {
         node.classes.memory.insert(make_video(mem_b, gpu_b, false)).unwrap();
         node.classes
             .memory
-            .insert(make_video(dup_under_a, gpu_a, false))
+            .insert(make_video(dup_under_a, gpu_b, false))
             .unwrap();
         node.classes.memory.insert(make_video(ro_a, gpu_a, true)).unwrap();
         node.classes.memory.insert(make_video(mem_a, gpu_a, false)).unwrap();
@@ -23641,8 +23641,17 @@ mod tests {
             resolve_userd_pa(&node, gpu_a, false, 0x1000, client, mem_b, mem_b, 0),
             Err(ST_INVALID_ARGUMENT)
         );
-        // Cross-device dup carrying gpu_a memory metadata under dev_a is rejected if tree gpu mismatches,
-        // and ro_a (device_read_only) is also rejected.
+        // Cross-device dup carrying gpu_b memory metadata under dev_a must be rejected on both
+        // gpu_b (tree ownership mismatch via userd_owned_by_gpu) and gpu_a (mem_gpu mismatch).
+        assert_eq!(
+            resolve_userd_pa(&node, gpu_b, false, 0x1000, client, dup_under_a, dup_under_a, 0),
+            Err(ST_INVALID_ARGUMENT)
+        );
+        assert_eq!(
+            resolve_userd_pa(&node, gpu_a, false, 0x1000, client, dup_under_a, dup_under_a, 0),
+            Err(ST_INVALID_ARGUMENT)
+        );
+        // Read-only memory ro_a (device_read_only) is also rejected.
         assert_eq!(
             resolve_userd_pa(&node, gpu_a, false, 0x1000, client, ro_a, ro_a, 0),
             Err(ST_INVALID_ARGUMENT)
