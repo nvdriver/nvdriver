@@ -245,6 +245,11 @@ pub const REPORT_SHADOW: usize = REPORT_WEDGE + WEDGE_REGS.len();
 /// Probe53: full test instance block dump (0x0..0x230 step 4) at run end,
 /// for word-level diff against the libcuda channel instance.
 pub const REPORT_INST: usize = REPORT_SHADOW + 2 * SHADOW_OFFSETS.len();
+/// Probe56: FE MME store readbacks (class, method>>2) at end of run:
+/// (0xb1c0,0x92) (0xb197,0x92) (0xb1c0,0x80) (0xb197,0x80) (0xb1c0,0x6c0)
+/// (0xb197,0x6c0) (0xb1c0,0) (0xb197,0). Index written without trigger bit31;
+/// data reg read back. Lives past the 140-word REPORT_INST dump.
+pub const REPORT_STORE: usize = REPORT_INST + 140;
 pub const INST_DUMP_WORDS: usize = 0x230 / 4;
 /// The TSG holding the test channel. 580 schedules every channel inside a TSG
 /// (runlist TSG header, then the channel entries; preempt by TSG).
@@ -1285,6 +1290,28 @@ pub fn run_class<E: Io + Vram + Bar1 + Report>(
     for i in 0..INST_DUMP_WORDS {
         let value = Vram::read32(e, inst + 4 * i as u64);
         e.report(REPORT_INST + i, value);
+    }
+    // Probe56: FE MME store readbacks (select index without trigger, read data).
+    for (i, &(cls, idx)) in [
+        (0xb1c0u32, 0x92u32),
+        (0xb197, 0x92),
+        (0xb1c0, 0x80),
+        (0xb197, 0x80),
+        (0xb1c0, 0x6c0),
+        (0xb197, 0x6c0),
+        (0xb1c0, 0x0),
+        (0xb197, 0x0),
+    ]
+    .iter()
+    .enumerate()
+    {
+        Io::write32(
+            e,
+            super::gr_golden::FE_METHOD_ADDR,
+            (idx << 16) | cls,
+        );
+        let v = Io::read32(e, super::gr_golden::FE_METHOD_DATA);
+        e.report(REPORT_STORE + i, v);
     }
     for i in 0..MARK_PAYLOADS.len() {
         let value = Vram::read32(e, work + HOST_SEM_OFFSET + (i as u64 + 1) * MARK_STRIDE);

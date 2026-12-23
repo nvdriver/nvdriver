@@ -5960,6 +5960,25 @@ impl LiveEngine {
                                 let v = self.rd32(u64::from(reg));
                                 self.note(0x4d58_0e40 + i as u32, v);
                             }
+                            
+                            // Probe56: FE MME store readbacks at the libcuda stall.
+                            for (i, &(cls, idx)) in [
+                                (0xb1c0u32, 0x92u32),
+                                (0xb197, 0x92),
+                                (0xb1c0, 0x80),
+                                (0xb197, 0x80),
+                                (0xb1c0, 0x6c0),
+                                (0xb197, 0x6c0),
+                                (0xb1c0, 0x0),
+                                (0xb197, 0x0),
+                            ]
+                            .iter()
+                            .enumerate()
+                            {
+                                self.wr32(0x40_4488, (idx << 16) | cls);
+                                let v = self.rd32(0x40_448c);
+                                self.note(0x4d58_0e20 + i as u32, v);
+                            }
                             let base = 0x4d58_0e40 + WEDGE_REGS.len() as u32;
                             for (i, &off) in SHADOW_OFFSETS.iter().enumerate() {
                                 let v = self.pramin_read32(self.gr_ctx_vram + off);
