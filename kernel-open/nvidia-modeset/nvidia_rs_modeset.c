@@ -12861,6 +12861,23 @@ static long nv_rs_modeset_flip(struct nv_rs_modeset_file *f,
 	return 0;
 }
 
+/* Caller must hold nv_rs_modeset_owner_lock and f->lock in that order. */
+static bool nv_rs_modeset_perm_has_dpy_locked(struct nv_rs_modeset_file *f,
+					      const struct nv_rs_kms_device_slot *dev,
+					      u32 disp_handle, u32 dpy_id)
+{
+	u32 h;
+
+	if (!dev || disp_handle < 1u || disp_handle > dev->num_disps || dpy_id == 0u)
+		return false;
+	for (h = 0u; h < NV_RS_KMS_MAX_HEADS; h++) {
+		if (nv_rs_nvkms_perm_has_head((u64)(uintptr_t)f, dev->rm_device_id,
+					      disp_handle - 1u, h, dpy_id, 0u) != 0)
+			return true;
+	}
+	return false;
+}
+
 static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 					    const struct nv_rs_kms_ioctl_params *p)
 {
@@ -12911,8 +12928,8 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 		dev_slot = nv_rs_modeset_find_device_locked(f, req.device_handle);
 		if (dev_slot &&
 		    (nv_rs_modeset_is_owner_locked(f, dev_slot) ||
-		     nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev_slot->rm_device_id, 2u) ||
-		     nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev_slot->rm_device_id, 3u))) {
+		     nv_rs_modeset_perm_has_dpy_locked(f, dev_slot, req.disp_handle,
+						       req.dpy_id))) {
 			authorized = true;
 			kms_dev = dev_slot->kms_dev;
 		}

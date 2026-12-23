@@ -3429,4 +3429,45 @@ mod tests {
         assert!(p.has_head_layer_permission(2, 0, 0, 0, 0x01, 0));
         assert!(!p.has_head_layer_permission(3, 0, 0, 0, 0x01, 0));
     }
+
+    #[test]
+    fn partial_sub_owner_wildcard_revoke_blocks_dpy_scope_check_for_revoked_dpy() {
+        let mut p = PermissionTable::new();
+        let zero_pay = [0u8; PERM_PAYLOAD_BYTES];
+        let mut out = [0u8; PERM_PAYLOAD_BYTES];
+
+        // Owner grants an all-zero wildcard SUB_OWNERSHIP row, then partially revokes display 0x01.
+        p.grant_with_authority(1, 10, 0, 820, PERM_TYPE_SUB_OWNERSHIP, &zero_pay, false)
+            .unwrap();
+        let (_, tok) = p.acquire(2, 20, 0, 820, &mut out).unwrap();
+        assert!(p.commit_acquire(820, tok));
+        p.revoke(1, 0, 1 << PERM_TYPE_SUB_OWNERSHIP, 0x01).unwrap();
+
+        // Display-scoped authorization (required_layers == 0, as used by DPMS) must reject
+        // revoked display 0x01 on every head while keeping unrevoked display 0x02 authorized.
+        for head in 0..4 {
+            assert!(!p.has_head_layer_permission(2, 0, 0, head, 0x01, 0));
+        }
+        assert!(p.has_head_layer_permission(2, 0, 0, 0, 0x02, 0));
+
+        // MODESET granted on (disp=0, head=2) authorizes display 0x04 on head 2 only.
+        let mut ms_pay = [0u8; PERM_PAYLOAD_BYTES];
+        ms_pay[8] = 0x04;
+        p.grant_with_authority(1, 10, 0, 821, PERM_TYPE_MODESET, &ms_pay, false)
+            .unwrap();
+        let (_, tok_ms) = p.acquire(3, 30, 0, 821, &mut out).unwrap();
+        assert!(p.commit_acquire(821, tok_ms));
+        assert!(!p.has_head_layer_permission(3, 0, 0, 0, 0x04, 0));
+        assert!(p.has_head_layer_permission(3, 0, 0, 2, 0x04, 0));
+        assert!(!p.has_head_layer_permission(3, 0, 0, 2, 0x01, 0));
+
+        // FLIPPING-only grants never satisfy display-only (required_layers == 0) checks.
+        let mut flip_pay = [0u8; PERM_PAYLOAD_BYTES];
+        flip_pay[0] = 0x01;
+        p.grant_with_authority(1, 10, 0, 822, PERM_TYPE_FLIPPING, &flip_pay, false)
+            .unwrap();
+        let (_, tok_fl) = p.acquire(4, 40, 0, 822, &mut out).unwrap();
+        assert!(p.commit_acquire(822, tok_fl));
+        assert!(!p.has_head_layer_permission(4, 0, 0, 0, 0x02, 0));
+    }
 }

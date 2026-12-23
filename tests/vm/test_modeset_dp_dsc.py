@@ -3428,6 +3428,7 @@ int main(void) {{
         has_closing_fn = extract_function(source, "static bool kms_has_closing_device(")
         open_fn = extract_function(source, "static int kms_open_device(")
         close_fn = close_device(source)
+        perm_has_dpy_fn = extract_function(source, "static bool nv_rs_modeset_perm_has_dpy_locked(")
         set_dpy_attr_fn = extract_function(source, "static long nv_rs_modeset_set_dpy_attribute(")
         # the removal table and the in-creation mark kms_open_device consults (nv_rs_ms_cb_remove sets them), up to
         # kms_gpu_removing_locked: kms_dev_removing_locked after it has no caller here (-Wunused-function)
@@ -3681,16 +3682,21 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool o
 static mutex_t nv_rs_modeset_owner_lock = PTHREAD_MUTEX_INITIALIZER;
 struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; }};
 struct nv_rs_nvkms_attr_valid_values {{ u32 flags; s64 min_or_mask; s64 max_val; }};
-struct nv_rs_kms_device_slot {{ u32 gpu_id, rm_device_id; struct nv_rs_kms_device *kms_dev; }};
-struct nv_rs_modeset_file {{ mutex_t lock; struct nv_rs_kms_device_slot slot; }};
+struct nv_rs_kms_device_slot {{ u32 gpu_id, rm_device_id, num_disps; struct nv_rs_kms_device *kms_dev; }};
+struct nv_rs_modeset_file {{ mutex_t lock; bool is_owner; u32 perm_dpy_mask; struct nv_rs_kms_device_slot slot; }};
 static unsigned long copy_from_user(void *dst, const void *src, unsigned long n) {{ memcpy(dst, src, n); return 0UL; }}
 static unsigned long copy_to_user(void *dst, const void *src, unsigned long n) {{ memcpy(dst, src, n); return 0UL; }}
 static int nv_rs_nvkms_validate_set_dpy_attribute(u64 a, u32 s, u32 d, u32 h, u32 dpy) {{ (void)a;(void)s;(void)d;(void)h;(void)dpy; return 0; }}
 static bool nv_rs_modeset_find_conn_type(struct nv_rs_modeset_file *f, u32 d, u32 h, u32 dpy, u32 *rm, u32 *ct) {{ (void)f;(void)d;(void)h;(void)dpy; if (rm) *rm = 0U; if (ct) *ct = 1U; return true; }}
 static int nv_rs_nvkms_dpy_attr_valid(u32 attr, struct nv_rs_nvkms_attr_valid_values *vv) {{ (void)attr; vv->flags = 2U; vv->min_or_mask = 0; vv->max_val = 3; return 0; }}
 static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_rs_modeset_file *f, u32 h) {{ (void)h; return &f->slot; }}
-static bool nv_rs_modeset_is_owner_locked(struct nv_rs_modeset_file *f, struct nv_rs_kms_device_slot *s) {{ (void)f;(void)s; return true; }}
-static bool nv_rs_nvkms_perm_has(u64 f, u32 r, u32 p) {{ (void)f;(void)r;(void)p; return false; }}
+static bool nv_rs_modeset_is_owner_locked(struct nv_rs_modeset_file *f, struct nv_rs_kms_device_slot *s) {{ (void)s; return f->is_owner; }}
+static u8 nv_rs_nvkms_perm_has_head(u64 file_id, u32 r, u32 disp_idx, u32 head, u32 dpy_mask, u8 req_layers) {{
+    const struct nv_rs_modeset_file *mf = (const struct nv_rs_modeset_file *)(uintptr_t)file_id;
+    (void)r;
+    if (disp_idx != 0U || head >= NV_RS_KMS_MAX_HEADS || req_layers != 0U) return 0U;
+    return (dpy_mask != 0U && (mf->perm_dpy_mask & dpy_mask) != 0U) ? 1U : 0U;
+}}
 static int nv_rs_nvkms_dpy_attr_set(u32 r, u32 dpy, u32 attr, s64 val) {{ (void)r;(void)dpy;(void)attr;(void)val; return 0; }}
 static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *d) {{ return d->dsc_teardown_sink_mask; }}
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ return kms_dp_pending_dsc_mask_locked(d); }}
@@ -3783,6 +3789,7 @@ static u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu, u32 client, u32 cls, u32 he
 }}
 {close_fn}
 {open_fn}
+{perm_has_dpy_fn}
 {set_dpy_attr_fn}
 
 static void *closer_thread(void *arg) {{
@@ -4017,7 +4024,9 @@ int main(void) {{
 
             memset(&mf, 0, sizeof(mf));
             pthread_mutex_init(&mf.lock, NULL);
+            mf.is_owner = true;
             mf.slot.rm_device_id = 0U;
+            mf.slot.num_disps = 1U;
             mf.slot.kms_dev = live30;
             memset(&dpms_req, 0, sizeof(dpms_req));
             dpms_req.dev_h = 1U;
@@ -4058,6 +4067,18 @@ int main(void) {{
             assert(pwr_set_calls == 0U);
             assert(live30->heads[0].hw_pending_cleanup_dpy_mask == 0x0800U);
             live30->dp_dpy_mask = 0U;
+
+            /* Delegated DPMS checks display scope: revoked display 0x0800 returns -EPERM,
+             * while unrevoked display 0x0400 in perm_dpy_mask succeeds. */
+            mf.is_owner = false;
+            mf.perm_dpy_mask = 0x0400U;
+            dpms_req.dpy_id = 0x0800U;
+            pwr_set_calls = 0U;
+            assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == -EPERM);
+            assert(pwr_set_calls == 0U);
+            dpms_req.dpy_id = 0x0400U;
+            assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == 0);
+            assert(pwr_set_calls == 1U && pwr_set_last_dpy == 0x0400U && pwr_set_last_on);
         }}
 
         mock_pause_free_client = 0U;
@@ -5879,6 +5900,11 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u
 #define BIT(n) (1U << (n))
 #define msleep(ms) ((void)(ms))
 static bool ca_multi, ca_rgb8;
+{extract_block(source, "#define NVDISP_WIN_COMMIT_BYTES", "\n")}
+{extract_function(source, "static bool kms_hw_window_usable(")}
+{extract_function(source, "static void kms_hw_push_window_off(")}
+{extract_function(source, "static void kms_hw_kick_window_update(")}
+{extract_function(source, "static bool ca_firmware_head(")}
 {extract_function(source, "static inline bool nvdisp_core_is_c9_plus(")}
 {extract_function(source, "static bool ca_dp_route_matches(")}
 {extract_function(source, "static u32 ca_possible_heads(")}
