@@ -198,16 +198,13 @@ impl<'a> Vbios<'a> {
     }
 
     fn perf_token(&self, min_size: usize) -> Option<usize> {
-        self.perf_token_extent(min_size).map(|(ptr, _)| ptr)
-    }
-
-    fn perf_token_extent(&self, min_size: usize) -> Option<(usize, usize)> {
-        self.directory.find_token(
+        let (ptr, _) = self.directory.find_token(
             &mut |at| self.rom.get(at).copied(),
             self.rom.len(),
             (BitTokenId::Perf, 2),
             min_size,
-        )
+        )?;
+        Some(ptr)
     }
 
     fn b(&self, at: usize) -> Option<u8> {
@@ -242,11 +239,13 @@ impl<'a> Vbios<'a> {
     /// Requires the checked BIT directory and the 1.x device and extended
     /// channel tables. The adjustment table is optional.
     pub fn gv100_gpu_thermal_channels(&self) -> Option<Gv100GpuThermalChannels<'a>> {
-        self.directory
-            .validate(&mut |at| self.rom.get(at).copied(), self.rom.len())?;
-        // _nv037435rm replaces all three pointers from the last P v2 token.
-        // Its 18-dword format omits both channel and adjustment pointers.
-        let (token, size) = self.perf_token_extent(0)?;
+        let mut read = |at| self.rom.get(at).copied();
+        let directory = self.directory.validate(&mut read, self.rom.len())?;
+        // _nv037435rm only stores thermal pointers after a successful unpack.
+        // Refuse an inadmissible final entry here (SD-86/87). The 18-dword
+        // layout omits both channel and adjustment pointers.
+        let (token, size) =
+            directory.find_last_token(&mut read, self.rom.len(), (BitTokenId::Perf, 2))?;
         if size < 0x50 {
             return None;
         }

@@ -654,6 +654,15 @@ fn gpu_thermal_rom_preserves_group_slots_and_last_adjustment() {
     );
 
     rom[20] = 0x50;
+    for pointer in [0, rom.len() - 0x4f, rom.len()] {
+        rom[22..24].copy_from_slice(&(pointer as u16).to_le_bytes());
+        let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
+        assert!(
+            vb.gv100_gpu_thermal_channels().is_none(),
+            "inadmissible thermal token at {pointer:#x}"
+        );
+    }
+    rom[22..24].copy_from_slice(&0x90u16.to_le_bytes());
     rom[ADJUSTMENTS] = 0xff;
     let vb = Vbios::new(&rom, 0, BASE, EXPANSION).unwrap();
     let channels = vb.gv100_gpu_thermal_channels().unwrap();
