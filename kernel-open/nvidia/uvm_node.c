@@ -1181,18 +1181,23 @@ static bool nv_rs_sysfs_nvidia_uvm_linked;
 
 /*
  * The stock open module's switches for the VA space's mm and HMM (OGKM 615.71.09 uvm_va_space_mm.c:159,
- * uvm_hmm.c:29), same names, types and defaults, so a modprobe.d line written for stock loads unchanged. They count
- * only with a 6xx driver profile, and only for what the kernel side implements (uvm_node.rs: HMM_SUPPORT); while
- * that is nothing, a non-default value is accepted and reported as having no effect (nv_rs_uvm_node_init).
+ * uvm_hmm.c:29), same names, types and defaults, but parameters of nvidia_rs, whose integrated UVM replaces
+ * nvidia_uvm: a setting is written `options nvidia_rs <name>=<value>`, and an `options nvidia_uvm ...` line does not
+ * reach it (the module it names is not loaded). /sys/module/nvidia_rs/parameters/<name> shows the value in effect.
+ * They count only with a 6xx driver profile, and only for what the kernel side implements (uvm_node.rs:
+ * HMM_SUPPORT); while that is nothing, a non-default value is accepted and reported as having no effect
+ * (nv_rs_uvm_node_init).
  */
 static int uvm_enable_va_space_mm = 1;
 module_param(uvm_enable_va_space_mm, int, 0444);
 MODULE_PARM_DESC(uvm_enable_va_space_mm,
                  "Set to 0 to disable UVM from using mmu_notifiers to create an association between a UVM VA space "
-                 "and a process. This will also disable pageable memory access via either ATS or HMM.");
+                 "and a process. This will also disable pageable memory access via either ATS or HMM. "
+                 "(nvidia_rs: set as options nvidia_rs; an options nvidia_uvm line does not reach it)");
 static bool uvm_disable_hmm;
 module_param(uvm_disable_hmm, bool, 0444);
-MODULE_PARM_DESC(uvm_disable_hmm, "Force-disable HMM functionality in the UVM driver. Default: false.");
+MODULE_PARM_DESC(uvm_disable_hmm, "Force-disable HMM functionality in the UVM driver. Default: false. "
+                 "(nvidia_rs: set as options nvidia_rs; an options nvidia_uvm line does not reach it)");
 
 /* ModuleConfig bits (nv_rs_core::uvm::va_space). */
 #define NV_RS_UVM_CFG_MMU_NOTIFIERS      0x1u

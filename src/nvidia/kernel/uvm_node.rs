@@ -5486,8 +5486,9 @@ static MODULE_CONFIG: core::sync::atomic::AtomicU32 = core::sync::atomic::Atomic
 /// space's mm) nor H3 (GPU faults on pageable addresses) is here yet, so every VA space keeps the
 /// 580.178.04 behaviour (`UVM_PAGEABLE_MEM_ACCESS` 0, `UVM_MM_INITIALIZE` `NV_WARN_NOTHING_TO_DO`)
 /// whatever the profile and kernel would give stock; each step switches its half on here. Until then the stock
-/// switches `uvm_enable_va_space_mm` and `uvm_disable_hmm` are accepted (a modprobe.d line written for stock loads)
-/// and have no effect, which `uvm_node.c` reports for a non-default value.
+/// switches `uvm_enable_va_space_mm` and `uvm_disable_hmm` (parameters of nvidia_rs, set as `options nvidia_rs`;
+/// an `options nvidia_uvm` line does not reach them) are accepted and have no effect, which `uvm_node.c` reports for a
+/// non-default value.
 const HMM_SUPPORT: HmmSupport = HmmSupport::NONE;
 
 /// Called once by `nv_rs_uvm_node_init` before the device node exists: the `ModuleConfig` bits.
