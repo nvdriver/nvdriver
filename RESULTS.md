@@ -842,3 +842,62 @@ word); disable countdown rewrite to isolate the class-swap variable.
   /health ok, /dev/vfio 755). Next: FE/GR resident-state dump at the stall vs the working
   test channel (bundle address/state regs), and remove the probe-18 class swap (proven not
   the blocker; keep the pushbuffer stock).
+
+### Probe 20 (c5e3baa6, module 2026-12-22-1954) — promote-time alias replay; no cure
+- Replayed the aliased compute method-init list (1333 entries, note bd5) inside
+  promote_ctx, before libcuda can ring the doorbell; also removed the probe-18
+  class swap (PB0 stock again) and disabled the late poll replay. CU SMOKE rc=124
+  unchanged, PUT=1/GET=1 frozen, sema zero. Interpretation: replay lands before
+  GPCCS ctx load-in, which plausibly overwrites FE method-shadow state; or the
+  wedge is not shadow-content at all.
+
+### Probes 21/22 (f2581c89 / 7e1c0e21, modules 2026-12-23-0342 / -0432) — libcuda never kicks
+- Added debug_truncate_pb0 (zero PB0 countdown words 8..167) called at promote +
+  poll retry. Truncate fired only at first poll (PB0 not written at promote).
+  **GP_PUT=GP_GET=0 at every poll — libcuda never submitted.** Kernel-side state
+  (8 promotes with replay, runlist submits, bindings, USERD) identical to kicking
+  runs; no RM_CONTROL failures. CU SMOKE rc=124 both runs.
+- Probe21 also dumped the CWD cluster: most 0x405b04-3c read PRI-error
+  0xbadf5040 on GM204; 0x405b10=0x1000; 0x405b20=0x4000000. Removing that dump
+  (probe22) did not restore the kick, so the dump was not the cause.
+- Probe23 (below) removed the promote-time truncate call; PUT=1 returned in the
+  very next run, so the promote truncate call is the prime suspect for no-kick
+  (mechanism unproven: it returned false without writing at promote, so possibly
+  the SITE0 lookup side effects, or an environment difference).
+
+### Probe 22b/c (ce8b44d0 / 798b870f) — variant A hangs; 0x405b10 write inert
+- Variant A (64 fresh + 6 same-VALUE repeats) in the GRAPHICS test channel hangs
+  (0x65/step3). Writing stock-GV100 0xff001800 to 0x405b10 pre-submit: readback
+  0x1000 (only bit12 implements on GM204), still hangs. Both runs were
+  graphics-class; see probe23b for why that confounds the conclusion.
+
+### Probe 23 (e24e08af, module 2026-12-23-1226) — variant selector + wedge sweeps
+- New module params test_pb_variant (0=stock71 countdown, 1=64 fresh VALUE832,
+  2=64 fresh + 6 same-VALUE repeats) and test_compute_first. Wedge sweep
+  (FE/FECS regs + live CWD tables 0x405b60-0x405bb4 + object table +
+  ctx-image shadow) dumped at end of every test run, plus a one-shot sweep in
+  the libcuda poll (notes 0x4d58_0e40+).
+- Libcuda stall sweep: live CWD tables POPULATED post-load (0x405b60=0x21100130,
+  SM_ID populated) — load does not zero them. Object table slots 0-3 =
+  {0xb197,0xb1c0,0xa140,0x902d} (compute present). Template==slot shadow
+  (0x244=0xaf, 0x248=0xfc0, 0x24c=0xbf, 0x250=0x104c). ESRs 0x404490/0x404600 =
+  0x80000000. **Load-corruption of CWD tables: dead.** PUT=1 restored (see above).
+- Graphics-first variant=1 (clean reload verified): hangs, sweep identical to
+  variant=2. Trap regs 0x400704=0x248 / 0x400708=0x3403f in both = first write
+  data in both variants (ambiguous), OR first-repeat data in variant 2.
+
+### Probe 23b (c0b17b85, modules 2026-12-23-1236 / -1236c) — compute-first: variants 1 AND 2 pass
+- test_compute_first=1, variant=1: compute status 0/step5, gr_sem+host_sem landed
+  (PASS, replicating Dec 22). Graphics (second): 0x65/step3.
+- test_compute_first=1, variant=2: compute status 0/step5, both semaphores
+  (PASS). Graphics: 0x65/step3.
+- Conclusions: (1) Same-VALUE VEID repeats do NOT wedge the compute class — the
+  Dec 22 stock-countdown wedge trigger is the VALUE change 832->831 on the
+  repeat (test-resident ctx). (2) Graphics-class 0x248 wedges regardless of
+  variant/order — likely an invalid/trapping method for class 0xb197 (0x248 is
+  SET_CWD_REF_COUNTER in clb1c0.h, the compute class header); graphics test
+  results do not transfer to the libcuda compute channel. (3) Libcuda channel
+  still wedges before the word-8 semaphore release in all runs (rc=124), i.e.
+  earlier than the test channel's write-65 point — load/restore state remains
+  the open differentiator for the libcuda path. Host restored golden after each
+  run (llama active, bindings golden, /health ok, /dev/vfio 755).
