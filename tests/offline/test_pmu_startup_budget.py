@@ -1,18 +1,17 @@
 """Run the actual level-9 caller and NVDEC sequence with scripted time and IO."""
 
-import os
 from pathlib import Path
-import subprocess
-import sys
-import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
+if __package__:
+    from ._pmu_bringup_harness import BRINGUP_RS, compile_and_run
+else:
+    from _pmu_bringup_harness import BRINGUP_RS, compile_and_run
 
 
 class StartupBudgetTests(unittest.TestCase):
     def test_startup(self):
-        source = (ROOT / "src/nvidia/kernel/pmu_bringup.rs").read_text()
+        source = BRINGUP_RS.read_text(encoding="utf-8")
 
         # Like test_rmapi_gr_interrupt.py, link only the kernel code under test.
         # Omit unrelated engine setup between the NVDEC and shared video passes.
@@ -48,19 +47,10 @@ class StartupBudgetTests(unittest.TestCase):
             between("*field!(reset_io, budget) = Some", "// Clear PFIFO TRIGGER"),
             "    fecs_ok }",
         ])
-        libs = subprocess.check_output(
-            [sys.executable, "tools/ensure_host_rlibs.py"], cwd=ROOT, text=True
-        ).strip()
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "startup.rs"
-            path.write_text(production + Path(__file__).with_suffix(".rs").read_text())
-            runner = path.with_suffix("")
-            subprocess.run([
-                os.environ.get("RUSTC", "rustc"), "--edition=2024", "--test", "-Dwarnings",
-                "-L", f"dependency={libs}", "--extern", f"nv_rs_abi={libs}/libnv_rs_abi.rlib",
-                "--extern", f"nv_rs_core={libs}/libnv_rs_core.rlib", path, "-o", runner,
-            ], cwd=ROOT, check=True)
-            subprocess.run([runner], check=True)
+        compile_and_run(
+            production + Path(__file__).with_suffix(".rs").read_text(encoding="utf-8"),
+            "startup",
+        )
 
 
 if __name__ == "__main__":
