@@ -1296,3 +1296,11 @@ PMC GR enable and 0x400080 = 0x30003e2, variant=0 compute-first.
 - on1493 uses NETLIST_DESCRIPTOR (0x11482b8, GM200 record) unconditionally,
   incl. GM204 (its Dec 15 GM204 cuCtxCreate worked). Ours selected the
   GM204 record 0x1147fd0. A/B: Gm204 => NETLIST_DESCRIPTOR.
+
+### Probe66 (8e0e0374, module 2026-12-23-1953) — netlist descriptor innocent
+- GM204 creation with GM200 record (0x11482b8, on1493-style): trap
+  unchanged 0x80070000/data0, PUT=1, WFI intact, rc=124. Revert to
+  GM204 descriptor candidates.
+- Remaining backwards-diff areas: adapter_start activation (Gen2 gates,
+  PRAMIN canary, FB sizing), service_interrupts trap handling,
+  channel_alloc tail, uvm tree creation.
