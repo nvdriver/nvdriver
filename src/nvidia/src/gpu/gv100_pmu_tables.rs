@@ -400,8 +400,9 @@ impl Gv100GpuThermalChannels<'_> {
         }
 
         let mut mask = 0;
-        for (slot, row) in rows.chunks_exact_mut(THERM_CHANNEL_ENTRY_BYTES).enumerate() {
-            if self.write_group_slot(slot as u8, row.try_into().ok()?)? {
+        let (rows, _) = rows.as_chunks_mut::<THERM_CHANNEL_ENTRY_BYTES>();
+        for (slot, row) in rows.iter_mut().enumerate() {
+            if self.write_group_slot(slot as u8, row)? {
                 mask |= 1 << slot;
             }
         }

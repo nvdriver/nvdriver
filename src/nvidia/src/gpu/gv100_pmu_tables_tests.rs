@@ -712,11 +712,12 @@ fn gpu_thermal_device0_projection_checks_sparse_slots_and_publishes_header_last(
     let mut expected = [0; THERM_CHANNEL_HDR_BYTES];
     expected[..12].copy_from_slice(&[2, 1, 0x23, 0, 32, 0, 0, 0, 0, 0, 4, 0x80]);
     assert_eq!(header, expected);
-    for (slot, row) in rows.chunks_exact(THERM_CHANNEL_ENTRY_BYTES).enumerate() {
+    let (rows, _) = rows.as_chunks::<THERM_CHANNEL_ENTRY_BYTES>();
+    for (slot, row) in rows.iter().enumerate() {
         match slot {
             18 => assert_eq!((row[0], row[0x1c], row[0x25]), (1, 1, 2)),
             31 => assert_eq!((row[0], row[0x1c], row[0x25]), (1, 4, 9)),
-            _ => assert_eq!(row, [0; THERM_CHANNEL_ENTRY_BYTES], "hole at {slot}"),
+            _ => assert_eq!(row, &[0; THERM_CHANNEL_ENTRY_BYTES], "hole at {slot}"),
         }
     }
 
