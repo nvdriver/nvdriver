@@ -1088,8 +1088,32 @@ pub fn write_therm_device_grp_hdr(buf: &mut [u8; THERM_DEVICE_HDR_BYTES], obj_ma
 /// Serializes GV100 `RM_PMU_THERM_THERM_DEVICE_GPU_BOARDOBJ_SET` (`0x20` bytes,
 /// PMU `0x08cee` -> `0x08dcb` -> `0x08dc5` -> `0x08d7a`: internal GPU TSENSE, type `0x01`).
 pub fn write_therm_device_gpu_entry(buf: &mut [u8; THERM_DEVICE_ENTRY_BYTES]) {
+    write_therm_device_entry(buf, 0x01, 0);
+}
+
+fn write_therm_device_entry(buf: &mut [u8; THERM_DEVICE_ENTRY_BYTES], class: u8, selector: u8) {
     le::idx::zero(buf);
-    buf[0x00] = 0x01; // NV2080_CTRL_THERMAL_THERM_DEVICE_CLASS_GPU
+    buf[0x00] = class;
+    buf[0x06] = selector;
+}
+
+/// Encodes a default GV100 THERM_DEVICE descriptor for a caller-admitted device.
+/// `class` is the RM THERM_DEVICE class, and the selector is the admitted
+/// MAX6649 device selector or GPC SCI site selector. Combined GPC and combined HBM2
+/// have no selector. An unsupported class or mismatched selector leaves `buf` untouched.
+pub fn write_gv100_therm_device_default_entry(
+    buf: &mut [u8; THERM_DEVICE_ENTRY_BYTES],
+    class: u8,
+    selector: Option<u8>,
+) -> Option<()> {
+    // _nv018080rm writes the class; _nv016187rm and _nv016191rm add the selector.
+    let selector = match (class, selector) {
+        (0x02 | 0x10, Some(value)) => value,
+        (0x03 | 0x11, None) => 0,
+        _ => return None,
+    };
+    write_therm_device_entry(buf, class, selector);
+    Some(())
 }
 
 /// Serializes the GV100 `THERM_CHANNEL` BOARDOBJGRP header (`0x30` bytes, PMU `0x08e5a`).
@@ -2547,6 +2571,26 @@ mod tests {
         assert_eq!(tc_rpc[1], UNIT_THERM);
         assert_eq!(tc_rpc[0x10], CLASS_THERM_CHANNEL);
         assert_eq!(tc_rpc[0x11], 0x00);
+    }
+
+    #[test]
+    fn default_therm_device_entry_checks_class_and_selector_before_writing() {
+        let mut buf = [0xa5; THERM_DEVICE_ENTRY_BYTES];
+        for (class, selector) in [
+            (0x02, None),
+            (0x10, None),
+            (0x03, Some(0)),
+            (0x11, Some(0)),
+            (0x01, None),
+            (0x12, Some(0)),
+            (0x70, Some(0)),
+        ] {
+            assert_eq!(
+                write_gv100_therm_device_default_entry(&mut buf, class, selector),
+                None
+            );
+            assert_eq!(buf, [0xa5; THERM_DEVICE_ENTRY_BYTES]);
+        }
     }
 
     #[test]
