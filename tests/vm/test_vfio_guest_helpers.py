@@ -3355,6 +3355,19 @@ class RunDirectoryDesignTests(unittest.TestCase):
         (sysfs / "bus/pci/drivers/vfio-pci/bind").write_text("")
         return sysfs, dev
 
+    def _unbind_recording_sh(self, dev: Path, calls: list):
+        """One `vfio.sh` stand-in shared by the three unbind-recheck tests: it
+        records every command and emulates the kernel dropping the `driver` link
+        when an unbind lands, so each test can assert the unbind never happened.
+        Carries no per-test behaviour - the tests differ only in what their
+        `check_no_active_gpu_clients` stub does."""
+        def fake_sh(cmd, **_k):
+            calls.append(cmd)
+            if cmd.endswith("/unbind"):
+                (dev / "driver").unlink()
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return fake_sh
+
     def test_a_client_appearing_after_validation_blocks_the_unbind(self) -> None:
         # #1691: validate_vfio_targets scans stock clients once, before the loop. A client that
         # opens the target GPU nodes after that (and after `modprobe vfio-pci`) must still be
@@ -3364,11 +3377,7 @@ class RunDirectoryDesignTests(unittest.TestCase):
             sysfs, dev = self._sysfs_with_driver(td, bdf, "nvidia")
             calls: list = []
 
-            def fake_sh(cmd, **_k):
-                calls.append(cmd)
-                if cmd.endswith("/unbind"):
-                    (dev / "driver").unlink()
-                return subprocess.CompletedProcess(cmd, 0, "", "")
+            fake_sh = self._unbind_recording_sh(dev, calls)
 
             # validation is stubbed out, so the only possible scan is the unbind-time recheck
             scan = mock.MagicMock(side_effect=RuntimeError("refusing to unbind: processes hold GPU nodes"))
@@ -3413,11 +3422,7 @@ class RunDirectoryDesignTests(unittest.TestCase):
             calls: list = []
             flag = vfio.SignalFlag()
 
-            def fake_sh(cmd, **_k):
-                calls.append(cmd)
-                if cmd.endswith("/unbind"):
-                    (dev / "driver").unlink()
-                return subprocess.CompletedProcess(cmd, 0, "", "")
+            fake_sh = self._unbind_recording_sh(dev, calls)
 
             def scan(_bdf, **_k):  # the operator cancels while the scan is walking /proc
                 flag.signum = signal.SIGINT
@@ -3440,11 +3445,7 @@ class RunDirectoryDesignTests(unittest.TestCase):
             taint.write_text("0\n")
             calls: list = []
 
-            def fake_sh(cmd, **_k):
-                calls.append(cmd)
-                if cmd.endswith("/unbind"):
-                    (dev / "driver").unlink()
-                return subprocess.CompletedProcess(cmd, 0, "", "")
+            fake_sh = self._unbind_recording_sh(dev, calls)
 
             def scan(_bdf, **_k):  # another host operation oopses during the scan
                 taint.write_text("128\n")
