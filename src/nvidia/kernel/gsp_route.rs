@@ -354,12 +354,10 @@ fn set_notification_is_host_nonstall(node: &Node, client: u32, object: u32, ev_i
 /// CPU-RM's notification action of `client`'s object `object` on `gpu` for `ev_idx` (`Subdevice::notifyActions`,
 /// `DisplayApi::pNotifyActions`); DISABLE when none was set.
 fn notify_action(gpu: u32, client: u32, object: u32, ev_idx: u32) -> u32 {
-    // SAFETY: `NONSTALL_ACTIONS` changes only under the RM API node lock, which the callers hold; the shared borrow
-    // ends before this returns.
-    let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
-    table
+    // SAFETY: the callers hold the RM API node lock, and the slice is dropped before this returns.
+    unsafe { nonstall_actions() }
         .iter()
-        .find(|e| e.used && e.gpu == gpu && e.client == client && e.source == object && e.ev_idx == ev_idx)
+        .find(|e| e.is(gpu, client, object, ev_idx))
         .map_or(NOTIFY_ACTION_DISABLE, |e| e.action)
 }
 
@@ -374,24 +372,23 @@ fn record_notify_action(gpu: u32, client: u32, object: u32, ev_idx: u32, action:
         1 | 2 if !bound => ST_INVALID_STATE,
         1 | 2 if !nonstall_action_fits(gpu, client, object, ev_idx) => ST_INSUFFICIENT_RESOURCES,
         // DISABLE frees the record, if there is one ([`set_nonstall_action`])
+        // the record has room (above): it is kept
         0..=2 => {
-            set_nonstall_action(client, gpu, object, ev_idx, action);
+            let _ = set_nonstall_action(client, gpu, object, ev_idx, action);
             0
         }
         _ => ST_INVALID_ARGUMENT,
     }
 }
 
-/// `NONSTALL_ACTIONS` can keep an action for `client`'s `source` index `ev_idx` on `gpu`: it has its record, or a free
-/// one. Stock keeps a subdevice's actions in an array of its own (`Subdevice::notifyActions`), which never runs full;
-/// the shared table here can, with SINGLE and REPEAT actions only (DISABLE holds no record).
+/// `NONSTALL_ACTIONS` can keep an action for `client`'s `source` index `ev_idx` on `gpu`: it has its record, or room
+/// for one (grown here when it has none). Stock keeps an object's actions in an array of its own
+/// (`Subdevice::notifyActions`, `DisplayApi::pNotifyActions`), which never runs full; the shared table here grows with
+/// the SINGLE and REPEAT actions (DISABLE holds no record), and only a failed allocation leaves it without room.
 fn nonstall_action_fits(gpu: u32, client: u32, source: u32, ev_idx: u32) -> bool {
-    // SAFETY: `NONSTALL_ACTIONS` changes only under the RM API node lock, which the controls calling this hold; the
-    // shared borrow ends before any write.
-    let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
-    table
-        .iter()
-        .any(|e| !e.used || (e.gpu == gpu && e.client == client && e.source == source && e.ev_idx == ev_idx))
+    // SAFETY: the controls calling this hold the RM API node lock; the borrow ends before this returns.
+    let table = unsafe { nonstall_actions_mut() };
+    table.iter().any(|e| e.is(gpu, client, source, ev_idx)) || table.reserve_one()
 }
 
 /// One `EVENT_POST_EVENT` as `_kgspRpcPostEvent` sends it (kernel_gsp.c 580.178.04:519-573, 615.71.09:632-708):
@@ -563,13 +560,12 @@ fn notify_by_actions<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
     kcb_ring_full: &mut bool,
     is_target: impl Fn(u32, u32) -> bool,
 ) -> u32 {
-    // SAFETY: `NONSTALL_ACTIONS` changes only under the RM API node lock, which the event pass calling this holds
-    // (`nv_rs_gpu_events` runs under it); nothing inside the loop touches the table, so the exclusive borrow is the
-    // only one while it lives.
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
+    // SAFETY: the event pass calling this holds the RM API node lock (`nv_rs_gpu_events` runs under it); nothing inside
+    // the loop touches the table, so the exclusive borrow is the only one while it lives.
+    let table = unsafe { nonstall_actions_mut() };
     let (mut changed, mut st) = (false, 0u32);
     for a in table.iter_mut() {
-        if !a.used || a.gpu != gpu || a.ev_idx != index || a.action == NOTIFY_ACTION_DISABLE {
+        if a.gpu != gpu || a.ev_idx != index || a.action == NOTIFY_ACTION_DISABLE {
             continue;
         }
         if !is_target(a.client, a.source) {
@@ -583,13 +579,13 @@ fn notify_by_actions<const N: usize, A: nv_rs_core::rmapi::slab::RmAlloc>(
             st = r;
         }
         if a.action == NOTIFY_ACTION_SINGLE {
-            // back to DISABLE, which holds no record
-            *a = EMPTY_NONSTALL_ACTION;
+            // back to DISABLE, which holds no record: dropped below
+            a.action = NOTIFY_ACTION_DISABLE;
             changed = true;
         }
     }
     if changed {
-        NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        clear_nonstall_actions(|a| a.action == NOTIFY_ACTION_DISABLE);
     }
     st
 }
@@ -766,14 +762,14 @@ fn is_gsp_2d_i2m_class(class: u32) -> bool {
     matches!(class, 0x902d | 0x9072 | 0xa040 | 0xa140)
 }
 
-/// Display RM classes (DispCommon `0x0073`, NvDisplay `*70`, DispSfUser `*71`,
-/// DispCapabilities `*73`, Core/Window/WindowImm/CursorImm channels, DispSw, AnyChannel).
-#[inline]
 /// The NvDispApi classes (`NVC370_DISPLAY` and its successors).
 fn is_nvdisp_api_class(class: u32) -> bool {
     matches!(class, 0xc370 | 0xc570 | 0xc670 | 0xc770 | 0xc970 | 0xca70 | 0xcb70)
 }
 
+/// Display RM classes (DispCommon `0x0073`, NvDisplay `*70`, DispSfUser `*71`,
+/// DispCapabilities `*73`, Core/Window/WindowImm/CursorImm channels, DispSw, AnyChannel).
+#[inline]
 fn is_gsp_display_class(class: u32) -> bool {
     nv_rs_core::gpu::display::DisplayProfile::is_display_rm_class(class)
 }
@@ -3563,12 +3559,16 @@ pub(crate) fn pre(
             if set_notification_is_host_nonstall(node, client, object, ev_idx) {
                 let st = if action <= 2 {
                     invalidate_fast_nonstall_table();
-                    set_nonstall_action(client, g.gpu_id, object, ev_idx, action);
+                    let kept = set_nonstall_action(client, g.gpu_id, object, ev_idx, action);
                     sync_fast_nonstall_table(node);
-                    if action != 0 {
-                        crate::ga10x_events::arm(g);
+                    if !kept {
+                        ST_INSUFFICIENT_RESOURCES
+                    } else {
+                        if action != 0 {
+                            crate::ga10x_events::arm(g);
+                        }
+                        0
                     }
-                    0
                 } else {
                     ST_INVALID_ARGUMENT
                 };
@@ -3579,7 +3579,7 @@ pub(crate) fn pre(
             // applies it, so the two do not disagree ([`record_notify_action`])
             if matches!(action, 1 | 2) && !nonstall_action_fits(m.gpu, client, object, ev_idx) {
                 trace(
-                    b"EVENT_SET_NOTIFICATION: action table full (client, subdevice, index)\0",
+                    b"EVENT_SET_NOTIFICATION: action table could not grow (client, subdevice, index)\0",
                     client,
                     object,
                     ev_idx,
@@ -8364,14 +8364,10 @@ fn is_disp_dma_channel_class(class: u32) -> bool {
     )
 }
 
-/// Sends `NV2080_CTRL_CMD_INTERNAL_DISPLAY_CHANNEL_PUSHBUFFER` (`0x2080_0a58`, 56 B) matching
-/// 580.178.04 `kdispSetPushBufferParamsToPhysical_IMPL` (`0x1a5d10`) and
-/// `kdispGetPBTargetAperture_v03_00` (`0x1a2d10`).
-const MAX_NONSTALL_ACTIONS: usize = 128;
-
+/// One SINGLE or REPEAT notification action CPU-RM keeps for an object's notifier index (`Subdevice::notifyActions`,
+/// `DisplayApi::pNotifyActions`, and the host non-stall notifiers): DISABLE is the absence of a record.
 #[derive(Clone, Copy)]
 struct NonstallAction {
-    used: bool,
     /// GPU the client was authorized on. A client handle is a per-file name, so the same number can
     /// belong to another session on another GPU; the record must carry the instance it was made for.
     gpu: u32,
@@ -8381,17 +8377,35 @@ struct NonstallAction {
     action: u32,
 }
 
-const EMPTY_NONSTALL_ACTION: NonstallAction = NonstallAction {
-    used: false,
-    gpu: 0,
-    client: 0,
-    source: 0,
-    ev_idx: 0,
-    action: 0,
-};
+impl NonstallAction {
+    /// The record of `client`'s object `source` index `ev_idx` on `gpu`.
+    fn is(&self, gpu: u32, client: u32, source: u32, ev_idx: u32) -> bool {
+        self.gpu == gpu && self.client == client && self.source == source && self.ev_idx == ev_idx
+    }
+}
 
-static mut NONSTALL_ACTIONS: [NonstallAction; MAX_NONSTALL_ACTIONS] =
-    [EMPTY_NONSTALL_ACTION; MAX_NONSTALL_ACTIONS];
+/// The actions that are not DISABLE, one record each, in the order they were set. It grows with them, as stock's
+/// per-object arrays never run full, and gives its memory back when the last one goes. Changed only under the RM API
+/// node lock.
+static mut NONSTALL_ACTIONS: crate::kernel_vec::KernelVec<NonstallAction> = crate::kernel_vec::KernelVec::new();
+
+/// `NONSTALL_ACTIONS` to read.
+///
+/// # Safety
+/// The caller holds the RM API node lock and drops the slice before anything changes the table.
+unsafe fn nonstall_actions() -> &'static [NonstallAction] {
+    // SAFETY: the caller holds the RM API node lock, under which alone the table changes.
+    unsafe { (*core::ptr::addr_of!(NONSTALL_ACTIONS)).as_slice() }
+}
+
+/// `NONSTALL_ACTIONS` to change.
+///
+/// # Safety
+/// The caller holds the RM API node lock, and no other borrow of the table lives while this one does.
+unsafe fn nonstall_actions_mut() -> &'static mut crate::kernel_vec::KernelVec<NonstallAction> {
+    // SAFETY: as the caller guarantees, this is the only borrow of the table.
+    unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) }
+}
 
 static NONSTALL_ACTION_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static LAST_FAST_EV_GEN: core::sync::atomic::AtomicU64 =
@@ -8430,57 +8444,32 @@ static mut FAST_NONSTALL_GPUS: [FastNonstallGpu; FAST_NONSTALL_MAX_GPUS] = [Fast
 }; FAST_NONSTALL_MAX_GPUS];
 
 /// Sets `client`'s action for `source` index `ev_idx` on `gpu`. DISABLE is the absence of a record (stock's
-/// `notifyActions[]` starts DISABLE): it frees the record, so DISABLE never holds one of the shared slots.
-fn set_nonstall_action(client: u32, gpu: u32, source: u32, ev_idx: u32, action: u32) {
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
-    if let Some(slot) = table
-        .iter_mut()
-        .find(|e| {
-            e.used
-                && e.gpu == gpu
-                && e.client == client
-                && e.source == source
-                && e.ev_idx == ev_idx
-        })
-    {
-        if action == NOTIFY_ACTION_DISABLE {
-            *slot = EMPTY_NONSTALL_ACTION;
-            NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        } else if slot.action != action {
+/// `notifyActions[]` starts DISABLE): it drops the record. False when a new record could not be stored (the table could
+/// not grow); [`nonstall_action_fits`] beforehand rules that out. The caller holds the RM API node lock.
+fn set_nonstall_action(client: u32, gpu: u32, source: u32, ev_idx: u32, action: u32) -> bool {
+    if action == NOTIFY_ACTION_DISABLE {
+        clear_nonstall_actions(|e| e.is(gpu, client, source, ev_idx));
+        return true;
+    }
+    // SAFETY: the caller holds the RM API node lock; the borrow ends before this returns.
+    let table = unsafe { nonstall_actions_mut() };
+    if let Some(slot) = table.iter_mut().find(|e| e.is(gpu, client, source, ev_idx)) {
+        if slot.action != action {
             slot.action = action;
             NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
-        return;
+        return true;
     }
-    if action == NOTIFY_ACTION_DISABLE {
-        return;
+    if table.push(NonstallAction { gpu, client, source, ev_idx, action }).is_none() {
+        return false;
     }
-    if let Some(slot) = table.iter_mut().find(|e| !e.used) {
-        *slot = NonstallAction {
-            used: true,
-            gpu,
-            client,
-            source,
-            ev_idx,
-            action,
-        };
-        NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-    }
+    NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    true
 }
 
 #[cfg(test)]
 fn nonstall_action(gpu: u32, client: u32, source: u32, ev_idx: u32) -> u32 {
-    let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
-    table
-        .iter()
-        .find(|e| {
-            e.used
-                && e.gpu == gpu
-                && e.client == client
-                && e.source == source
-                && e.ev_idx == ev_idx
-        })
-        .map_or(NOTIFY_ACTION_DISABLE, |e| e.action)
+    notify_action(gpu, client, source, ev_idx)
 }
 
 /// `NV2080_NOTIFIERS_NVPCF_EVENTS`: CPU-RM posts it when the ACPI NVPCF device notifies (`rm_acpi_nvpcf_notify`).
@@ -8507,18 +8496,18 @@ fn clear_nonstall_actions_client(client: u32, authorized: &[u32]) {
     clear_nonstall_actions(|e| e.client == client && authorized.contains(&e.gpu));
 }
 
-/// Drops the action records `gone` selects, as their subdevice's `notifyActions` go with it.
+/// Drops the action records `gone` selects, as their subdevice's `notifyActions` go with it, and the table's memory
+/// with the last one. The caller holds the RM API node lock.
 fn clear_nonstall_actions(gone: impl Fn(&NonstallAction) -> bool) {
-    let table = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
-    let mut changed = false;
-    for e in table.iter_mut() {
-        if e.used && gone(e) {
-            *e = EMPTY_NONSTALL_ACTION;
-            changed = true;
-        }
-    }
-    if changed {
+    // SAFETY: the caller holds the RM API node lock; the borrow ends before this returns.
+    let table = unsafe { nonstall_actions_mut() };
+    let before = table.len();
+    table.retain(|e| !gone(e));
+    if table.len() != before {
         NONSTALL_ACTION_GEN.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    if table.is_empty() {
+        table.clear_and_free();
     }
 }
 
@@ -10343,18 +10332,16 @@ pub(crate) fn test_seed_client_root_and_action(
 
 #[cfg(test)]
 pub(crate) fn test_has_nonstall_action(client: u32, source: u32, ev_idx: u32) -> bool {
-    let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
-    table
+    // SAFETY: test only, under the tests' serialization of the shared tables.
+    unsafe { nonstall_actions() }
         .iter()
-        .any(|e| e.used && e.client == client && e.source == source && e.ev_idx == ev_idx)
+        .any(|e| e.client == client && e.source == source && e.ev_idx == ev_idx)
 }
 
 #[cfg(test)]
 pub(crate) fn test_clear_fast_nonstall_state() {
-    let actions = unsafe { &mut *core::ptr::addr_of_mut!(NONSTALL_ACTIONS) };
-    for e in actions.iter_mut() {
-        *e = EMPTY_NONSTALL_ACTION;
-    }
+    // SAFETY: test only, under the tests' serialization of the shared tables.
+    unsafe { nonstall_actions_mut() }.clear_and_free();
     LAST_FAST_EV_GEN.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
     LAST_FAST_ACT_GEN.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
     LAST_FAST_ASYNC.store(u32::MAX, core::sync::atomic::Ordering::Relaxed);
@@ -12810,7 +12797,7 @@ unsafe fn gpu_events(
                     if refused != 0 {
                         crate::ga10x_gsp::error(
                             g.pci,
-                            b"display semaphore posts refused, event queue full (gpu, posts, win_sem)\0",
+                            b"display semaphore notifications with a refused post (gpu, notifications, win_sem)\0",
                             u64::from(gpu),
                             u64::from(refused),
                             u64::from(win_sem),
@@ -17020,6 +17007,32 @@ mod tests {
         clear_nonstall_actions(|a| a.gpu == gpu + 1 && a.client == client && a.source == sub);
     }
 
+    /// The action table grows with the actions, as stock's per-object arrays never run full: a client arming more
+    /// subdevice indices than the old fixed table's 128 records keeps every one, and the last DISABLE gives the
+    /// table's memory back.
+    #[test]
+    fn subdevice_actions_beyond_the_old_fixed_table_are_kept() {
+        // a GPU id no other test uses: the action table is shared by the tests
+        let (gpu, client) = (0x00de_ad39u32, 0xc1d0_0039u32);
+        let rc = NV2080_NOTIFIERS_RC_ERROR;
+        let subs = 0x5d00_0000..0x5d00_0000 + 300u32;
+        for (n, sub) in subs.clone().enumerate() {
+            let action = if n % 2 == 0 { NOTIFY_ACTION_SINGLE } else { 2 };
+            assert_eq!(record_notify_action(gpu, client, sub, rc, action, true), 0, "subdevice {sub:x}");
+        }
+        for (n, sub) in subs.clone().enumerate() {
+            let action = if n % 2 == 0 { NOTIFY_ACTION_SINGLE } else { 2 };
+            assert_eq!(nonstall_action(gpu, client, sub, rc), action);
+        }
+        // SAFETY: test only; the records of this GPU id are this test's own
+        let held = || unsafe { nonstall_actions() }.iter().filter(|e| e.gpu == gpu).count();
+        assert_eq!(held(), 300);
+        for sub in subs {
+            assert_eq!(record_notify_action(gpu, client, sub, rc, 0, true), 0);
+        }
+        assert_eq!(held(), 0);
+    }
+
     /// DISABLE holds none of the shared slots: a DISABLE without a record adds none, and one that ends a SINGLE or
     /// REPEAT action frees its record, so the table holds enabled actions only.
     #[test]
@@ -17029,10 +17042,9 @@ mod tests {
         let rc = NV2080_NOTIFIERS_RC_ERROR;
         let held = |sub: u32| {
             // SAFETY: test only; the records of this GPU id are this test's own
-            let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
-            table.iter().any(|e| e.used && e.gpu == gpu && e.client == client && e.source == sub)
+            unsafe { nonstall_actions() }.iter().any(|e| e.gpu == gpu && e.client == client && e.source == sub)
         };
-        for sub in 0x5c00_0000..0x5c00_0000 + 2 * MAX_NONSTALL_ACTIONS as u32 {
+        for sub in 0x5c00_0000..0x5c00_0000 + 256 {
             assert_eq!(record_notify_action(gpu, client, sub, rc, 0, true), 0);
             assert!(!held(sub));
         }
@@ -19563,8 +19575,9 @@ mod tests {
                 assert!(take_posted_event_data().is_empty());
                 // The disarmed SINGLE frees its record: DISABLE holds none.
                 // SAFETY: the test thread is the only user of `NONSTALL_ACTIONS` here.
-                let table = unsafe { &*core::ptr::addr_of!(NONSTALL_ACTIONS) };
-                assert!(!table.iter().any(|e| e.used && e.gpu == gpu && e.client == client && e.source == sub));
+                assert!(!unsafe { nonstall_actions() }
+                    .iter()
+                    .any(|e| e.gpu == gpu && e.client == client && e.source == sub));
                 // REPEAT stays armed across notifies.
                 arm(client, sub, 2);
                 post_nvpcf_events(&node);
