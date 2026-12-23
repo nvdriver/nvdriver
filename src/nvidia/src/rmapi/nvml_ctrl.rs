@@ -119,8 +119,8 @@ fn prom_byte_opt(rd32: &mut impl FnMut(u64) -> u32, off: usize) -> Option<u8> {
     (off < PROM_BYTES as usize).then(|| prom_u8(rd32, off as u32))
 }
 
-/// Scans the first 4 KiB for a BIT header. Unchecked readers stop at the first signature
-/// and require 1–64 tokens. Checked readers require a bounded directory and valid checksum.
+/// Scans the first 4 KiB for a BIT header with 1–64 tokens. Unchecked readers stop
+/// at the first signature. Checked readers require a bounded directory and valid checksum.
 fn prom_bit_scan(rd32: &mut impl FnMut(u64) -> u32, verify: bool) -> Option<(u32, u32, u32, u32)> {
     let len = PROM_BYTES as usize;
     let mut read = |at| prom_byte_opt(rd32, at);
@@ -128,11 +128,13 @@ fn prom_bit_scan(rd32: &mut impl FnMut(u64) -> u32, verify: bool) -> Option<(u32
         let Some(header) = crate::gpu::rom_bit::BitDirHeader::read_with(&mut read, off, len) else {
             continue;
         };
+        let count_ok = (1..=64).contains(&header.token_count);
         if verify {
-            if header.validate(&mut read, len).is_none() {
+            // Reject unsupported counts before checksum reads can fetch another page.
+            if !count_ok || header.validate(&mut read, len).is_none() {
                 continue;
             }
-        } else if !header.has_valid_sizes() || !(1..=64).contains(&header.token_count) {
+        } else if !count_ok || !header.has_valid_sizes() {
             return None;
         }
         return Some((
@@ -5399,18 +5401,29 @@ mod tests {
     }
 
     #[test]
-    fn checked_bit_header_uses_the_image_extent_and_full_count_byte() {
-        let mut rom = [0u8; 12 + 65 * 6];
-        bit_header_at(&mut rom, 0, 12, 6, 65, true);
+    fn checked_prom_skips_unsupported_counts_before_checksum() {
+        const LARGE_HEADER: usize = 0xf80;
+        let mut rom = [0u8; LARGE_HEADER + 0x90 + 65 * 6];
+        bit_header_at(&mut rom, 0xf40, 12, 6, 0, true);
+        // The usable header sits inside the larger header's cross-page checksum span.
+        bit_header_at(&mut rom, 0xfc0, 12, 6, 1, true);
+        bit_header_at(&mut rom, LARGE_HEADER, 0x90, 6, 65, true);
         assert_eq!(prom_bit_header(&mut prom_reader(&rom)), None);
+        let mut read = prom_reader(&rom);
         assert_eq!(
-            prom_bit_header_checked(&mut prom_reader(&rom)),
-            Some((0, 12, 6, 65))
+            prom_bit_header_checked(&mut |addr| {
+                assert!(addr < PROM_BASE + 0x1000);
+                read(addr)
+            }),
+            Some((0xfc0, 12, 6, 1))
         );
-        assert!(crate::gpu::rom_bit::is_valid_bit_header_at(&rom, 0));
+        assert!(crate::gpu::rom_bit::is_valid_bit_header_at(
+            &rom,
+            LARGE_HEADER
+        ));
         assert!(!crate::gpu::rom_bit::is_valid_bit_header_at(
             &rom[..rom.len() - 1],
-            0
+            LARGE_HEADER
         ));
         assert!(!crate::gpu::rom_bit::is_valid_bit_header_at(
             &rom,
