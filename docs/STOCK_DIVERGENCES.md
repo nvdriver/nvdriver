@@ -903,20 +903,23 @@ a new entry starts at SD-26.
   (`.text+0x6366f..0x63699`).
 - **nvdriver:** when `NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2` (`0x00000205`) answers for at least one enumerated GPU, or
   when more than one GPU is enumerated, `kms_open_for_rm_device` matches strictly by RM's `deviceInstance` and fails
-  closed (`-ENODATA` when no GPU answers on a multi-GPU host; `-ENODEV` if the opened device has no live RM client or
-  its pinned instance does not match). Likewise, `kms_resolve_rm_device_instance` and `kms_device_perm_rm_inst` on any
-  device with a non-zero `h_client` require `0x00000205` to succeed. Only two clientless/offline paths fall back to the
-  enumeration index: `kms_open_for_rm_device` for `rm_device_id == 0` when a single GPU is enumerated and `0x00000205`
-  answers for none, and `kms_device_perm_rm_inst` on a software/degraded KMS device with `h_client == 0`.
+  closed (`-ENOENT` when no answering GPU matches `rm_device_id`; `-ENODATA` when no GPU answers on a multi-GPU host;
+  `-ENODEV` if the opened device has no live RM client or its pinned instance does not match). Likewise,
+  `kms_resolve_rm_device_instance` and `kms_device_perm_rm_inst` on any RM-attached device (`rm_open` or `h_client != 0`)
+  require `0x00000205` to succeed. Only pure clientless software/offline paths (`!rm_open && h_client == 0`) fall back to
+  the enumeration index: `kms_open_for_rm_device` for `rm_device_id == 0` when a single GPU is enumerated and `0x00000205`
+  answers for none (still verifying `deviceInstance == 0` if `kms_open_device` attaches to RM), and
+  `kms_device_perm_rm_inst` on a clientless software KMS device that never attached to RM.
 - **Why:** headless, virtual-display, and offline unit-test fixtures exercise `NVKMS_IOCTL_ALLOC_DEVICE` and DRM
-  permission grants without a full attached RM session answering `0x00000205`, while multi-GPU systems and RM-backed
-  display sessions still fail closed rather than risking cross-GPU binding.
-- **Stock's likely reason:** stock NVKMS never runs against offline C unit-test harnesses or degraded clientless DRM
+  permission grants without an attached RM session answering `0x00000205`, while multi-GPU systems and all RM-attached
+  KMS devices fail closed rather than risking cross-GPU binding or cross-GPU grant revocation.
+- **Stock's likely reason:** stock NVKMS never runs against offline C unit-test harnesses or clientless synthetic
   placeholders (`nv_drm_dev_load` refuses `-ENODEV` if `nvKms->allocateDevice` fails, SD-62).
-- **Suspect it when:** on a single-GPU host where the GPU is unattached in RM (`device_instance` not assigned yet or
-  non-zero after hotplug), `ALLOC_DEVICE(0)` opens the sole enumerated GPU without an RM client verification step, or a
-  degraded `h_client == 0` KMS device keys DRM permission grants by PCI enumeration index instead of refusing them.
-- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_device_perm_rm_inst`, `kms_open_for_rm_device`).
+- **Suspect it when:** on a single-GPU host where the GPU never attaches to RM (`!rm_open && h_client == 0`),
+  `ALLOC_DEVICE(0)` or DRM permission operations key that clientless device by PCI enumeration index `0` instead of
+  refusing them.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_device_perm_rm_inst`, `kms_open_verified_rm_device`,
+  `kms_open_for_rm_device`).
 - **Status:** open.
 
 ### SD-53: a window-off is confirmed from the armed window state, and a stuck window is not forced idle

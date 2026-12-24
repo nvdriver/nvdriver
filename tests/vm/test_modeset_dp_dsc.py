@@ -5390,9 +5390,23 @@ int main(void) {{
         init_disp_fn = extract_block(
             src, "static void kms_init_rm_display_session(", "#undef KMS_MARK\n}"
         )
-        self.assertIn("kms_resolve_rm_device_instance(h_client, dev->gpu_id,", init_disp_fn)
-        self.assertIn("kms_rm_free(h_client, 0, h_client);", init_disp_fn)
-        self.assertIn("goto done;", init_disp_fn[init_disp_fn.index("kms_resolve_rm_device_instance"):init_disp_fn.index("0x0080U")])
+        self.assertIn("\tu32 dev_inst = 0;\n", init_disp_fn)
+        pre_0080 = init_disp_fn[
+            init_disp_fn.index("\t\tint inst_rc = kms_resolve_rm_device_instance"):init_disp_fn.index("0x0080U")
+        ]
+        self.assertIn(
+            "\t\tint inst_rc = kms_resolve_rm_device_instance(h_client, dev->gpu_id,\n"
+            "\t\t\t\t\t\t\t     &dev_inst, &sub_params);\n\n"
+            "\t\tif (inst_rc != 0) {\n"
+            "\t\t\tpr_warn(\"nvidia_rs_modeset: gpu_id=%u RM deviceInstance query failed (%d)\\n\",\n"
+            "\t\t\t\tdev->gpu_id, inst_rc);\n"
+            "\t\t\tif (kms_rm_free_confirmed(h_client, 0, h_client))\n"
+            "\t\t\t\tdev->h_client = 0;\n"
+            "\t\t\tst = 0x1fU;\n"
+            "\t\t\tgoto done;\n"
+            "\t\t}",
+            pre_0080,
+        )
         reply_failed = extract_function(src, "static void kms_alloc_reply_failed_locked(")
         broadcast = extract_function(src, "static void nv_rs_modeset_broadcast_hotplug_event(")
         alloc_dev = extract_function(src, "static long nv_rs_modeset_alloc_device(")
@@ -5546,6 +5560,12 @@ static bool mock_rm_query_device_instance_check_client(u32 h_client) {{
 static void churn_rm_inst_during_open(void) {{
     mock_rm_inst[0] = 0U;
     mock_rm_inst[1] = 1U;
+}}
+static void attach_sole_gpu_as_inst1_during_open(void) {{
+    mock_dev_phys.rm_open = true;
+    mock_dev_phys.h_client = 0xc1d00099U;
+    mock_rm_answer_mask = 0x1U;
+    mock_rm_inst[0] = 1U;
 }}
 static u32 mock_alloc_root_rc = 0U;
 static bool mock_alloc_root_zero_handle = false;
@@ -5782,16 +5802,34 @@ int main(void) {{
 
     memset(buf, 0, sizeof(buf));
     req->rm_device_id = 0U;
-    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
-    assert(f.devices[1].in_use && f.devices[1].kms_dev == &mock_dev_virt);
-    assert(mock_root_live == 0);
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENOENT);
+    assert(!f.devices[1].in_use && mock_root_live == 0);
 
     virtual_display = false;
     memset(buf, 0, sizeof(buf));
     req->rm_device_id = 0U;
-    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
-    assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL);
-    assert(mock_root_live == 0);
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENOENT);
+    assert(!f.devices[1].in_use && mock_root_live == 0);
+
+    /* Sole-GPU -ENODATA fallback that attaches to RM during open and discovers
+     * RM actually assigned deviceInstance = 1 (not 0) fails closed (-ENODEV)
+     * rather than publishing an ownership key 0 that disagrees with the live session. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    mock_gpu_count = 1U;
+    mock_gpu_ids[0] = 0x10U;
+    mock_rm_answer_mask = 0U;
+    mock_dev_phys.rm_open = false;
+    mock_dev_phys.h_client = 0U;
+    mock_closed_count = 0;
+    on_kms_open_device = attach_sole_gpu_as_inst1_during_open;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV);
+    on_kms_open_device = NULL;
+    assert(!f.devices[0].in_use && mock_closed_count == 1 && mock_root_live == 0);
+    mock_dev_phys.rm_open = false;
+    mock_dev_phys.h_client = 0xc1d00099U;
 
     /* Root-client allocation failures (both non-zero status and rc == 0 with
      * zero handle) fail ALLOC_DEVICE with -EIO rather than falling back to
@@ -5816,16 +5854,15 @@ int main(void) {{
     mock_alloc_root_zero_handle = false;
 
     /* Mixed-answer state: GPU 0 answers (inst = 3) while GPU 1 fails 0x205.
-     * Requesting rm_device_id = 1 must NOT open GPU 1 by position, and must
-     * release the temporary root client cleanly. */
+     * Requesting rm_device_id = 1 must NOT open GPU 1 by position or publish a
+     * nonphysical ownership handle; it fails closed (-ENOENT) and frees the root client. */
     mock_rm_answer_mask = 0x1U;
     mock_rm_inst[0] = 3U;
     virtual_display = false;
     memset(buf, 0, sizeof(buf));
     req->rm_device_id = 1U;
-    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
-    assert(f.devices[0].in_use && f.devices[0].kms_dev == NULL);
-    assert(mock_root_live == 0);
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENOENT);
+    assert(!f.devices[0].in_use && mock_root_live == 0);
 
     /* No GPU answers and there are two: every requested id (both < count and
      * >= count, even with virtual_display enabled) fails closed with -ENODATA. */
@@ -6034,6 +6071,7 @@ struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; u32 cmd; }};
 struct nv_rs_kms_device {{
     u32 gpu_id;
     u32 h_client;
+    bool rm_open;
     bool perm_rm_inst_latched;
     u32 perm_rm_inst;
 }};
@@ -6146,16 +6184,20 @@ int main(void) {{
     mock_files[1].f_op = &nv_rs_modeset_fops;
     mock_files[1].private_data = &grant_file;
 
-    /* 0. A query that fails on a client refuses the grant and latches nothing;
-     * a device without a client keeps the enumeration index. */
+    /* 0. A query that fails on a client (or on a device that attached to RM and
+     * lost its client: rm_open && h_client == 0) refuses the operation and latches
+     * nothing; only a pure clientless software device (!rm_open) keeps the enumeration index. */
     mock_rm_answers = false;
     assert(kms_grant_permissions(&dev_a, 0x99ULL, gfd, 1U, 2U) == -ENODATA);
     assert(!dev_a.perm_rm_inst_latched && last_grant_rm_dev == 0xffffffffU);
     assert(atomic_read(&grant_file.fd_role) == NV_RS_FD_ROLE_FRESH);
     {{
-        struct nv_rs_kms_device no_client = {{ .gpu_id = 0x20U }};
+        struct nv_rs_kms_device lost_client = {{ .gpu_id = 0x20U, .rm_open = true }};
+        struct nv_rs_kms_device no_client = {{ .gpu_id = 0x20U, .rm_open = false }};
 
         mock_enum_fallback = 1U;
+        assert(kms_revoke_permissions(&lost_client, 0x99ULL, 1U, 2U) == -ENODATA);
+        assert(!lost_client.perm_rm_inst_latched && last_revoke_rm_dev == 0xffffffffU);
         assert(kms_revoke_permissions(&no_client, 0x99ULL, 1U, 2U) == 0);
         assert(no_client.perm_rm_inst_latched && last_revoke_rm_dev == 1U);
     }}

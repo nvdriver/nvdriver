@@ -2207,8 +2207,8 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 		if (inst_rc != 0) {
 			pr_warn("nvidia_rs_modeset: gpu_id=%u RM deviceInstance query failed (%d)\n",
 				dev->gpu_id, inst_rc);
-			kms_rm_free(h_client, 0, h_client);
-			dev->h_client = 0;
+			if (kms_rm_free_confirmed(h_client, 0, h_client))
+				dev->h_client = 0;
 			st = 0x1fU;
 			goto done;
 		}
@@ -9362,8 +9362,9 @@ EXPORT_SYMBOL(nv_rs_kms_semsurf_cancel_advances);
 /* Resolve and latch a KMS device's permission-table RM device key once so
  * kms_grant_permissions and kms_revoke_permissions always address the exact
  * same key across the lifetime of `dev`. The enumeration index is the key only
- * of a device without an RM client, for which RM never answers (stock
- * divergence SD-172); a query that failed on a client is refused, not latched. */
+ * of a clientless software device that never attached to RM (`!rm_open &&
+ * h_client == 0`, stock divergence SD-172); any failed query on an RM-attached
+ * device is refused, not latched. */
 static int kms_device_perm_rm_inst(struct nv_rs_kms_device *dev, u32 *out_inst)
 {
 	u32 resolved = 0;
@@ -9376,10 +9377,10 @@ static int kms_device_perm_rm_inst(struct nv_rs_kms_device *dev, u32 *out_inst)
 		return 0;
 	}
 	if (!kms_rm_query_device_instance(dev->h_client, dev->gpu_id, &resolved, NULL)) {
-		if (dev->h_client != 0)
+		if (dev->h_client != 0 || dev->rm_open)
 			return -ENODATA;
-		/* stock divergence SD-172: clientless software/degraded KMS devices have
-		 * no RM client to query 0x00000205, so key permissions by enumeration index. */
+		/* stock divergence SD-172: clientless software KMS devices (!dev->rm_open)
+		 * never attach to RM, so key permissions by enumeration index. */
 		rc = kms_find_device_instance_strict(dev->gpu_id, &resolved);
 		if (rc != 0)
 			return rc;
@@ -9419,11 +9420,14 @@ static bool kms_live_gpu_id_for_rm_instance(u32 rm_device_id, u32 *out_gpu_id)
 	return found;
 }
 
-/* Open `gpu_id` on an RM-matched path and require a live RM client whose
- * pinned `deviceInstance` matches `rm_device_id` while `dev->rm_open` holds
- * the attachment, failing closed if attachment churned or root-client creation
- * failed during a reopen. */
+/* Open `gpu_id` and require a live RM client whose pinned `deviceInstance`
+ * matches `rm_device_id` while `dev->rm_open` holds the attachment, failing
+ * closed if attachment churned or root-client creation failed. On the SD-172
+ * sole-GPU fallback (`allow_offline_mock`), a pure clientless offline device
+ * (`!rm_open && h_client == 0`) is permitted, while any device that attached
+ * to RM (`rm_open || h_client != 0`) must still verify `rm_device_id`. */
 static int kms_open_verified_rm_device(u32 gpu_id, u32 rm_device_id,
+				       bool allow_offline_mock,
 				       struct nv_rs_kms_device **out_dev)
 {
 	u32 pinned_inst = 0;
@@ -9431,6 +9435,8 @@ static int kms_open_verified_rm_device(u32 gpu_id, u32 rm_device_id,
 
 	if (rc != 0 || !*out_dev)
 		return rc;
+	if (allow_offline_mock && !(*out_dev)->rm_open && (*out_dev)->h_client == 0U)
+		return 0;
 	if ((*out_dev)->h_client == 0U ||
 	    kms_device_perm_rm_inst(*out_dev, &pinned_inst) != 0 ||
 	    pinned_inst != rm_device_id) {
@@ -9490,30 +9496,28 @@ static int kms_open_for_rm_device(u32 rm_device_id,
 	*out_dev = NULL;
 
 	if (kms_live_gpu_id_for_rm_instance(rm_device_id, &gpu_id))
-		return kms_open_verified_rm_device(gpu_id, rm_device_id, out_dev);
+		return kms_open_verified_rm_device(gpu_id, rm_device_id, false, out_dev);
 
 	count = kms_enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
 	/* A client names its device by RM's deviceInstance (stock 580.178.04
 	 * _nv003166kms .text+0x62e47..0x62fd3; 620.85.02 nvRmAllocDeviceEvo), the
 	 * number the grant paths key by (kms_grant_permissions) and the display
 	 * session binds its 0x0080 device to. Where RM answers for at least one
-	 * GPU that number decides, and the opened device re-verifies its pinned
-	 * instance. When RM answers for none, index 0 stands in only for a sole
-	 * enumerated GPU (stock divergence SD-172); with several GPUs unanswered
-	 * identity fails closed (-ENODATA) regardless of the requested instance
-	 * number. Root-client allocation failure propagates. */
+	 * GPU that number decides (-ENOENT if unmatched), and the opened device
+	 * re-verifies its pinned instance. When RM answers for none, index 0
+	 * stands in only for a sole enumerated clientless offline GPU (stock
+	 * divergence SD-172; any RM session created by the open still verifies
+	 * instance 0), while multi-GPU -ENODATA and root-client errors fail closed. */
 	match_rc = kms_gpu_id_for_rm_instance(gpu_ids, count, rm_device_id, &gpu_id);
 	if (match_rc == 0)
-		return kms_open_verified_rm_device(gpu_id, rm_device_id, out_dev);
-	if (match_rc != -ENOENT && match_rc != -ENODATA)
+		return kms_open_verified_rm_device(gpu_id, rm_device_id, false, out_dev);
+	if (match_rc != -ENODATA)
 		return match_rc;
-	if (match_rc == -ENODATA) {
-		if (count > 1)
-			return -ENODATA;
-		/* stock divergence SD-172 */
-		if (count == 1 && rm_device_id == 0)
-			return kms_open_device(gpu_ids[0], out_dev);
-	}
+	if (count > 1)
+		return -ENODATA;
+	/* stock divergence SD-172 */
+	if (count == 1 && rm_device_id == 0)
+		return kms_open_verified_rm_device(gpu_ids[0], 0U, true, out_dev);
 	if (!virtual_display)
 		return 0;
 
