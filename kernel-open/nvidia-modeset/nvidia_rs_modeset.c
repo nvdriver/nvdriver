@@ -14724,6 +14724,15 @@ static void kms_teardown_gpu_display(u32 gpu_id)
 	for (;;) {
 		struct nv_rs_kms_device *dev, *target = NULL;
 
+		/* The global open/close mutex is held only for the list moves below: a
+		 * first open or a close of a device on ANOTHER GPU must not wait behind
+		 * this GPU's commit-lock wait and RM teardown.  Nothing here needs it
+		 * across the teardown: the removing table (set by nv_rs_ms_cb_remove)
+		 * refuses new opens of THIS GPU, the reference taken with the target
+		 * keeps a concurrent final close of a surviving GEM/semsurf holder to a
+		 * refcount drop (its teardown then runs from this loop's closing
+		 * kms_close_device below), and the closing-link del + wake use the
+		 * closing lock alone. */
 		mutex_lock(&nv_rs_kms_open_lock);
 		mutex_lock(&nv_rs_kms_lock);
 		list_for_each_entry(dev, &nv_rs_kms_devices, link) {
@@ -14744,11 +14753,10 @@ static void kms_teardown_gpu_display(u32 gpu_id)
 			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 		}
 		mutex_unlock(&nv_rs_kms_lock);
+		mutex_unlock(&nv_rs_kms_open_lock);
 
-		if (!target) {
-			mutex_unlock(&nv_rs_kms_open_lock);
+		if (!target)
 			break;
-		}
 		mutex_lock(&target->commit_lock);
 		kms_teardown_display_hw_locked(target, false);
 		mutex_unlock(&target->commit_lock);
@@ -14760,7 +14768,6 @@ static void kms_teardown_gpu_display(u32 gpu_id)
 			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
 		}
 		wake_up_all(&nv_rs_kms_close_wq);
-		mutex_unlock(&nv_rs_kms_open_lock);
 		kms_close_device(target);
 	}
 }
