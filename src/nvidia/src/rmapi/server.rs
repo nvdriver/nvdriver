@@ -1447,9 +1447,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if len + usize::from(appended) > MAX_SHARE_POLICIES {
             return status::INSUFFICIENT_RESOURCES;
         }
+        // a plain share clears the resource's own list (`listClear`) before it inserts, so the slots that list
+        // holds take the new policy and only what goes beyond them is allocated
+        let cleared = if compose {
+            0
+        } else {
+            self.resource_share_policies(slot).count()
+        };
         if !self
             .share_policies
-            .reserve_extra(copied + usize::from(appended))
+            .reserve_extra((copied + usize::from(appended)).saturating_sub(cleared))
         {
             return status::NO_MEMORY;
         }

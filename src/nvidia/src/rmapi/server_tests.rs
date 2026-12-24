@@ -2825,6 +2825,27 @@ fn a_share_list_stops_at_sixteen_policies_and_a_refusal_changes_nothing() {
     assert!(!server.may_dup_from(&stranger, clients[1], root, 0x200));
 }
 
+/// A plain share clears the resource's own list before it inserts (`clientShareResource_IMPL`: `listClear`, then
+/// `rsShareListInsert`), so replacing a policy reuses its slot and allocates nothing more.
+#[test]
+fn a_replacing_share_reuses_the_slot_of_the_list_it_clears() {
+    let (mut server, _objects, owner, root, b, c, stranger) = share_fixture();
+    assert_eq!(
+        server.share_resource(&owner, root, 0x101, b, 3, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    let slots = server.share_policies.len();
+    for dst in [c, b, c] {
+        assert_eq!(
+            server.share_resource(&owner, root, 0x101, dst, 3, 0, ACCESS_DUP_OBJECT),
+            status::OK
+        );
+        assert_eq!(server.share_policies.len(), slots);
+        assert!(server.may_dup_from(&stranger, dst, root, 0x101));
+        assert!(!server.may_dup_from(&stranger, if dst == b { c } else { b }, root, 0x101));
+    }
+}
+
 /// The share list of a freed resource goes with it: an object that later takes its handle (and slot) is not shared.
 #[test]
 fn a_freed_resource_takes_its_share_list_along() {
