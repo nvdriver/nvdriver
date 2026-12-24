@@ -4064,6 +4064,49 @@ fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
     }
 }
 
+/// `0x20800133` from the state of a card to the reply: bit 0 of `0x9a050c` (`ecc_enabled`), which is set on three GV100
+/// with ECC off [O], and in flash word 0 of `EEN` with the default and gate bytes of the BIT `'i'` token. The first row
+/// is ECC off. Stock's `nvidia-smi -e 1` clears one bit of that word and leaves the block checksum stale [O].
+#[test]
+fn ecc_configuration_follows_the_flash_and_not_the_stored_bit() {
+    use crate::{gpu::gp100_inforom, rmapi::nvml_ctrl::read_ecc_modes};
+    let mut prom = std::vec![0u8; 0x1800];
+    prom[0x1b0..0x1c2].copy_from_slice(b"\xff\xb8BIT\0\0\0\x0c\x06\x01\0i\x02\x60\0\0\x04");
+    prom[0x1000..0x100c].copy_from_slice(b"JFFS\x02\0\0\0\0\x08\0\0");
+    prom[0x1080..0x1089].copy_from_slice(b"\x0eEEN\0\0\x70\x01\x64");
+    prom[0x1090..0x109c].copy_from_slice(b"EEN\x01\0\x70\0\0\xff\xff\xff\xff");
+    // Byte 0x25 as on two GV100 boards (0x10 and 0x1a), then bit 3 alone and all the others.
+    for (word0, default, gate, want) in [
+        (0xff, 0x10, 1, (0, [0, 0])),
+        (0xff, 0x1a, 1, (0, [0, 1])),
+        (0xff, 0x08, 1, (0, [0, 1])),
+        (0xff, 0xf7, 1, (0, [0, 0])),
+        (0xfe, 0x10, 1, (0, [1, 0])),
+        (0xfe, 0x1a, 1, (0, [1, 1])),
+        (0xfe, 0x08, 1, (0, [1, 1])),
+        (0xfe, 0xf7, 1, (0, [1, 0])),
+        (0xfe, 0x08, 0, (0x56, [0, 0])),
+    ] {
+        (prom[0x1098], prom[0x425], prom[0x443]) = (word0, default, gate);
+        let sum = prom[0x1080..0x1100]
+            .iter()
+            .fold(0u8, |a, &b| a.wrapping_add(b));
+        assert_eq!(sum == 0, word0 == 0xff, "checksum");
+        let rd = |at: u64| Some(crate::le::u32(&prom, (at - 0x30_0000) as usize));
+        let mut inforom = gp100_inforom::Gp100InfoRom::EMPTY;
+        assert!(gp100_inforom::read_into(rd, &mut inforom));
+        let read = Some(read_ecc_modes(Some(&inforom), rd));
+        for bit0 in [true, false] {
+            for (modes, want) in [(read, want), (None, (0, [u32::from(bit0); 2]))] {
+                let set = |f: &mut GpuFacts| (f.ecc_enabled, f.ecc_modes) = (bit0, modes);
+                let (cmd, params) = (CMD_GPU_QUERY_ECC_CONFIGURATION, std::vec![0; 8]);
+                let (st, reply) = subdevice_control_with(0x1400_00a1, 0x1db5, set, cmd, params);
+                assert_eq!((st, [word(&reply, 0), word(&reply, 4)]), want, "{modes:?}");
+            }
+        }
+    }
+}
+
 /// GV100 with ECC off and an intact `EEN` object: stock `_nv031075rm` answers OK, no unit enabled and
 /// units 3 to 6 supported [D]. With ECC on for all units the reply is the recorded one. Bit 0 of
 /// `0x9a050c` (`ecc_enabled`) decides neither, only the rest.

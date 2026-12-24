@@ -125,6 +125,7 @@ fn copy_gp100_inforom(
         obd,
         obd_valid,
         een_valid,
+        een_on,
         versions,
         version_count,
     } = source;
@@ -144,6 +145,7 @@ fn copy_gp100_inforom(
     }
     destination.obd_valid = core::hint::black_box(*obd_valid);
     destination.een_valid = core::hint::black_box(*een_valid);
+    destination.een_on = *een_on;
     index = 0;
     while index < MAX_OBJECTS {
         let ObjectVersion {

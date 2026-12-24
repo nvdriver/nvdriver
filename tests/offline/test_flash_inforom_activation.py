@@ -22,7 +22,7 @@ class FlashInfoRomActivationTests(unittest.TestCase):
             r"|activate_tesla_clocks|activate_gp100_inforom|run_without_node_lock"
             r"|apply_live_inforom_retired_pages|apply_gv100_retired_pages|engines\.activate|read_gv100_ecc_units)(?=\()"
             r"|classes\.memory\.retired_pages\(|f\.ecc_enabled(?= =)|facts\.video(?= =)"
-            r"|(?:if [^{}]* \{ )?f\.gv100_ecc_units = [^;]*; \}?)",
+            r"|(?:if [^{}]* \{ )?f\.gv100_ecc_units = [^;]*; \}?|refresh_ecc_modes\([^;]*;)",
             " ".join(code.split()),
         )
 
@@ -39,7 +39,7 @@ class FlashInfoRomActivationTests(unittest.TestCase):
     def test_gv100_reads_the_flash_and_the_ecc_units_after_it(self):
         self.assertEqual(
             self.calls("finish_runtime_activation"),
-            ["refresh_flash_inforom",
+            ["refresh_flash_inforom", "refresh_ecc_modes(f, ecc_report_disabled(), try_rd);",
              "if f.is_gv100() { f.gv100_ecc_units = nv_rs_core::rmapi::nvml_ctrl::"
              "read_gv100_ecc_units( ecc_report_disabled(), try_rd, ); }"],
         )
@@ -51,6 +51,7 @@ class FlashInfoRomActivationTests(unittest.TestCase):
                 "facts.video",
                 "seed_legacy_inforom",
                 "read_legacy_inforom",
+                "refresh_ecc_modes(facts, ecc_report_disabled(), try_rd);",
                 "populate_live_inforom",
                 "apply_live_inforom_retired_pages",
             ],

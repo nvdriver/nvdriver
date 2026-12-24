@@ -1153,7 +1153,8 @@ a new entry starts at SD-26.
   or with its override byte, which `_nv044618rm` sets for all four once bit 15 or 16 is set and the checks pass: a VBIOS
   gate that is missing or open and, with bit 16 set, bit 4 of `0x9a050c` (`_nv044317rm`). `0x20800133` answers from the
   `EEN` object and a VBIOS bit (`_nv057868rm`). UVM is told ECC is on only if `0x2080012f` shows a supported unit and
-  all of those enabled (`_nv046795rm`). No stock test of bit 0 of `0x9a050c` was found.
+  all of those enabled (`_nv046795rm`). No stock test of bit 0 of `0x9a050c` was found. `0x20800133` is NOT_SUPPORTED
+  without `EEN`. On a virtual GPU (`_nv057869rm`) it is NOT_SUPPORTED, or the ECC state set for the guest and 1.
 - **nvdriver:** only `0x2080012f` uses `0x409660`: all six units on if all six bits are set and those checks pass, or
   all off if none is set, the gate is open and `EEN` is valid. `EEN` is put together from its blocks like `IMG` and
   `OBD` (SD-104), so with overlapping blocks the answer can be OK with ECC off where stock says NOT_SUPPORTED, or the
@@ -1161,18 +1162,26 @@ a new entry starts at SD-26.
   with `disable_ecc=1` (which skips these register and gate reads, but not that of `EEN`), the stored bit 0 of
   `0x9a050c` decides for all six together: on, or NOT_SUPPORTED. Stock then shows, with some bits set, a state for each
   unit; with all set but bit 4 clear, units 3 to 6 on and 0 and 1 zero; with a unit on but the gate closed,
-  NOT_SUPPORTED, as with none on and no open gate or valid `EEN`. The retired pages, `0x20800133` and the ECC counters
+  NOT_SUPPORTED, as with none on and no open gate or valid `EEN`. The retired pages and the ECC counters
   always use bit 0. UVM is always told that ECC is on, except with `disable_ecc=1`. The parameter also clears the stored
   bit 0 at the first open, after activation. A later activation (system resume, runtime resume with `rtd3_enable`, open
   after a PCIe error) stores it as read; then only UVM is told off.
+  `0x20800133` answers as stock on GV100 and on a Pascal board with a mounted InfoROM (Pascal: static reading only).
+  Overlapping `EEN` blocks can change this answer too. A failed read, all ones or `0xbadxxxxx` in the word of either
+  VBIOS byte, and on GV100 a full InfoROM slot table also give NOT_SUPPORTED. Both of its words are bit 0 before
+  activation (`runtime_engines=0`), with `disable_ecc=1`, on a virtual GPU, on a Pascal board without a mounted InfoROM
+  (no free slot, or a state that the mount refuses and stock may accept, SD-97) and on every other chip.
 - **Why:** the scrub-done byte of a mixed state depends on the hardware scrub, which is not modelled, and no mixed state
-  and no GV100 with ECC off was ever recorded.
+  was ever recorded. On 2026-12-24 three GV100 had ECC off, every unit off and bit 0 set. With two switched to ECC on,
+  bit 0 stayed set, and stock's `0x20800133` gave 1, 0 on one and 1, 1 on the other, where the VBIOS bit is set. No
+  registry key in stock's handler for physical GPUs stands for `disable_ecc=1`.
 - **Stock's likely reason:** not known.
-- **Suspect it when:** `nvidia-smi` shows another ECC mode than stock on a GV100, or ECC counters while the mode is
-  Disabled, or UVM checks for ECC errors on a GV100 with ECC off.
+- **Suspect it when:** `nvidia-smi` shows another ECC mode than stock on a GV100 or Pascal board, or N/A for the current
+  and the pending mode (NVML fails the whole call when `0x20800133` fails), or ECC counters while the mode is Disabled,
+  or UVM checks for ECC errors on a GV100 with ECC off.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_GPU_ECC_STATUS`, `CMD_GPU_QUERY_ECC_CONFIGURATION`),
-  `src/nvidia/src/rmapi/nvml_ctrl.rs` (`read_gv100_ecc_units`), `src/nvidia/kernel/rmapi_node.rs`
-  (`finish_runtime_activation`), `src/nvidia/kernel/uvm_interface_ffi.rs` (`register_live_gv100`).
+  `src/nvidia/src/rmapi/nvml_ctrl.rs` (`read_gv100_ecc_units`, `read_ecc_modes`), `src/nvidia/kernel/rmapi_node.rs`
+  (`finish_runtime_activation`, `refresh_ecc_modes`), `src/nvidia/kernel/uvm_interface_ffi.rs` (`register_live_gv100`).
 - **Status:** open.
 
 ### SD-66: a copied context DMA binds to the memory its handle names in the copy's client

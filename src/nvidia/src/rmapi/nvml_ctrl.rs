@@ -248,11 +248,16 @@ pub fn read_prom_bios_version(mut rd32: impl FnMut(u64) -> u32) -> Option<(u32, 
 /// stack buffer (kernel frames are capped at 1 KiB), like `read_prom_bios_version`.
 #[inline(never)]
 pub fn read_prom_vbios_ecc_capable(rd32: impl FnMut(u64) -> u32) -> Option<bool> {
-    read_prom_vbios_ecc_gate(rd32, &mut 0)
+    read_prom_vbios_ecc_gate(rd32, &mut 0, &mut 0)
 }
 
-/// [`read_prom_vbios_ecc_capable`], with the word that holds the gate byte in `word`.
-fn read_prom_vbios_ecc_gate(mut rd32: impl FnMut(u64) -> u32, word: &mut u32) -> Option<bool> {
+/// [`read_prom_vbios_ecc_capable`], with the word that holds the gate byte in `word` and the PROM offset of that
+/// token's data in `data`.
+fn read_prom_vbios_ecc_gate(
+    mut rd32: impl FnMut(u64) -> u32,
+    word: &mut u32,
+    data: &mut u32,
+) -> Option<bool> {
     const TOKEN_INFO: u8 = 0x69;
     const ECC_FLAGS_BYTE: u32 = 0x43;
     let (bit_off, hdr_sz, tok_sz, tok_cnt) = prom_bit_header(&mut rd32)?;
@@ -279,6 +284,7 @@ fn read_prom_vbios_ecc_gate(mut rd32: impl FnMut(u64) -> u32, word: &mut u32) ->
         }
         if version == 2 && size > ECC_FLAGS_BYTE {
             gate_set = true;
+            *data = dptr;
             let at = dptr + ECC_FLAGS_BYTE;
             *word = rd32(PROM_BASE + u64::from(at & !3));
             gate_bit = prom_u8(&mut |_| *word, at) & 1 != 0;
@@ -317,7 +323,7 @@ pub fn read_gv100_ecc_units(
     let known = |word: &u32| !crate::gpu::bar0_poll::is_pri_fault_word(*word);
     let readout = rd32(FECS_ECC_READOUT).filter(known)?;
     let (mut status, mut gate_word) = (PromReadStatus::default(), 0);
-    let gate = read_prom_vbios_ecc_gate(status.reader(&mut rd32), &mut gate_word);
+    let gate = read_prom_vbios_ecc_gate(status.reader(&mut rd32), &mut gate_word, &mut 0);
     let gate = status.finish(Some(gate))?;
     match readout & UNITS {
         // Flash may hold all ones (`prom_read32_checked`) or the pattern of a PRI error, but a lost GPU or a failed read
@@ -330,6 +336,34 @@ pub fn read_gv100_ecc_units(
         }
         0 => (gate == Some(true)).then_some(false),
         _ => None,
+    }
+}
+
+/// What `0x20800133` answers: the configured ECC mode (pending in NVML) and the default mode, or the status.
+pub type EccModes = Result<(bool, bool), NvStatus>;
+
+/// Reads the [`EccModes`] from flash. Stock `_nv057868rm` takes the first word from `EEN` (`_nv037256rm`), the second
+/// from bit 3 of OBJVBIOS+0x534, which `_nv037435rm` fills at `0x26347b` from slot 20 of the BIT `'i'` token: data byte
+/// `0x25` in every format that has it. Without a valid `EEN` the answer is NOT_SUPPORTED, and `_nv037353rm` loads `EEN`
+/// only with the gate set and its bit set. The last token handled has more than `0x43` bytes, so it also filled +0x534
+/// [D]. Also NOT_SUPPORTED: a failed read, all ones or a PRI error at either byte (stock divergence SD-113).
+#[inline(never)]
+pub fn read_ecc_modes(
+    inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
+    mut rd32: impl FnMut(u64) -> Option<u32>,
+) -> EccModes {
+    const DEFAULT_BYTE: u32 = 0x25;
+    let inforom = inforom.filter(|ir| ir.een_valid);
+    let een_on = inforom.ok_or(status::NOT_SUPPORTED)?.een_on;
+    let (mut prom, mut gate_word, mut data) = (PromReadStatus::default(), 0, 0);
+    let gate = read_prom_vbios_ecc_gate(prom.reader(&mut rd32), &mut gate_word, &mut data);
+    let at = data + DEFAULT_BYTE;
+    let word = prom.reader(&mut rd32)(PROM_BASE + u64::from(at & !3));
+    let default_on = prom_u8(&mut |_| word, at) & 8 != 0;
+    let known = |word| !crate::gpu::bar0_poll::is_pri_fault_word(word);
+    match prom.finish(gate) {
+        Some(true) if known(gate_word) && known(word) => Ok((een_on, default_on)),
+        _ => Err(status::NOT_SUPPORTED),
     }
 }
 
@@ -1559,15 +1593,18 @@ pub fn gp100_inforom_object_version(
     }
 }
 
-/// 0x20800133 (`NV2080_CTRL_CMD_GPU_QUERY_ECC_CONFIGURATION`, 8 bytes).
+/// 0x20800133 (`NV2080_CTRL_CMD_GPU_QUERY_ECC_CONFIGURATION`, 8 bytes) from what [`read_ecc_modes`] found.
 #[inline(never)]
-pub fn gpu_query_ecc_configuration(ecc_enabled: bool, params: &mut [u8]) -> NvStatus {
+pub fn gpu_query_ecc_configuration(modes: EccModes, params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let val = u32::from(ecc_enabled);
-    put(params, 0, val);
-    put(params, 4, val);
+    let (configured, default_on) = match modes {
+        Ok(modes) => modes,
+        Err(st) => return st,
+    };
+    put(params, 0, u32::from(configured));
+    put(params, 4, u32::from(default_on));
     status::OK
 }
 
@@ -6493,6 +6530,54 @@ mod tests {
         for readout in mixed.chain([u32::MAX, 0xbad0_0000, 0xbadf_0100]) {
             let units = read(Some(readout), CONTROL, &open, None);
             assert_eq!(units, None, "{readout:#x}");
+        }
+    }
+
+    /// `0x20800133` as in stock `_nv057868rm`: the configured mode from `EEN`, the default from bit 3 of byte 0x25 of
+    /// the `'i'` token that opened the ECC gate, NOT_SUPPORTED without a valid `EEN`, an open gate or a clean read.
+    #[test]
+    fn ecc_modes_come_from_een_and_the_vbios_default_bit() {
+        use crate::gpu::gp100_inforom::Gp100InfoRom;
+        const NONE: EccModes = Err(status::NOT_SUPPORTED);
+        let [mut on, mut invalid] = [Gp100InfoRom::EMPTY; 2];
+        (on.een_valid, on.een_on, invalid.een_on) = (true, true, true);
+        let modes = |ir, prom: &[u8]| read_ecc_modes(ir, |a| Some(prom_reader(prom)(a)));
+        // The data at 0x400 has an open gate, that at 0x500 a closed one.
+        let prom = |tokens: &[_], default: u8| {
+            let mut prom = prom_with_tokens(6, tokens);
+            prom[0x425] = default;
+            prom
+        };
+        const OPEN: (u8, u8, u16, u32) = (b'i', 2, 0x60, 0x400);
+        assert_eq!(modes(Some(&invalid), &prom(&[OPEN], 8)), NONE);
+        assert_eq!(modes(None, &prom(&[OPEN], 8)), NONE);
+        // The shortest token with a gate, a closed gate, no gate, and tokens before and after the open one.
+        let closed = (b'i', 2, 0x60, 0x500);
+        let (least, short) = ((b'i', 2, 0x44, 0x400), |v, size| (b'i', v, size, 0x500));
+        for (tokens, want) in [
+            (&[short(2, 0x43), least][..], Ok((true, true))),
+            (&[closed, OPEN], Ok((true, true))),
+            (&[OPEN, short(3, 0x60)], Ok((true, true))),
+            (&[OPEN, closed], NONE),
+            (&[OPEN, short(2, 0x25)], NONE),
+            (&[(b'i', 2, 0x43, 0x400)], NONE),
+            (&[(b'i', 1, 0x60, 0x400)], NONE),
+            (&[], NONE),
+        ] {
+            assert_eq!(modes(Some(&on), &prom(tokens, 8)), want, "{tokens:x?}");
+        }
+        // A failed read, all ones or a PRI error word where one of the two bytes is, here 0x427 and 0x445.
+        let mut good = prom(&[(b'i', 2, 0x60, 0x402)], 0);
+        (good[0x427], good[0x445]) = (8, 1);
+        assert_eq!(modes(Some(&on), &good), Ok((true, true)));
+        for at in [0x424, 0x444] {
+            for word in [u32::MAX, 0xbadf_1100] {
+                let mut bad = good;
+                bad[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                assert_eq!(modes(Some(&on), &bad), NONE, "{at:#x} {word:#x}");
+            }
+            let failing = |a| (a != PROM_BASE + at as u64).then(|| prom_reader(&good)(a));
+            assert_eq!(read_ecc_modes(Some(&on), failing), NONE);
         }
     }
 

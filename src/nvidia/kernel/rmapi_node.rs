@@ -3694,6 +3694,7 @@ unsafe fn refresh_flash_inforom(
         return;
     }
     facts.gp100_inforom = None;
+    facts.ecc_modes = None;
     let Some(function) = function else {
         return;
     };
@@ -3710,6 +3711,21 @@ unsafe fn refresh_flash_inforom(
         // SAFETY: the caller's node lock protects the slot, and no facts row refers to it.
         unsafe { gp100_inforom_release_slot(gpu_id, slot) };
     }
+}
+
+/// Stores the answer to `0x20800133` once the InfoROM of this activation is published. GV100 always answers from it, a
+/// Pascal board only if it is mounted: a refused mount can be this driver's own rule (stock divergence SD-97).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn refresh_ecc_modes(
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    disabled: bool,
+    try_rd: impl Fn(u64) -> Option<u32>,
+) {
+    let inforom = facts.flash_inforom();
+    let unread = inforom.is_none() && !facts.is_gv100();
+    let skip = unread || disabled || facts.props.is_virtual;
+    facts.ecc_modes = (!skip).then(|| nv_rs_core::rmapi::nvml_ctrl::read_ecc_modes(inforom, try_rd));
 }
 
 /// Kernel-mutex-synchronized static slot pool for `rmapi_node` per-GPU VBIOS tables,
@@ -4137,6 +4153,48 @@ fn flash_inforom_is_published_only_for_a_file_system_that_was_read() {
         nv_rs_rmapi_gpu_inforom_remove(v100, 0);
     }
     assert!(!owns_slot(v100));
+}
+
+/// The answer to `0x20800133` follows the InfoROM of the activation: OK with a valid `EEN` and an open VBIOS gate, else
+/// NOT_SUPPORTED. A Pascal board without a mounted InfoROM and a virtual GPU store none.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn an_activation_stores_the_ecc_modes_of_its_inforom() {
+    use nv_rs_core::{gpu::gp100_inforom::read_into, le::idx::copy};
+    let _pool = lock_test_engine_pool();
+    let test = test_rmapi_node();
+    // `EEN` asks for ECC. BIT token `'i'`: version 2, 0x60 bytes at 0x400, default off, gate open.
+    let mut prom = flash_image_with_pbl(&[0; 0x70]);
+    copy(&mut prom[0x1080..], b"\x0eEEN");
+    copy(&mut prom[0x1090..], b"EEN\x01\0\x70\0\0\x01");
+    copy(&mut prom[0x1b0..], b"\xff\xb8BIT\0\0\0\x0c\x06\x01\0i\x02\x60\0\0\x04");
+    prom[0x443] = 1;
+    let read = |off: u64| Some(nv_rs_core::le::idx::u32(&prom, (off - 0x30_0000) as usize));
+    let no_flash = |_: u64| Some(u32::MAX);
+    let (on, refused) = (Some(Ok((true, false))), Some(Err(NvStatus::NOT_SUPPORTED)));
+    for (bus, device, boot0, virtual_gpu, disabled, want) in [
+        (0x6a, 0x1db5, 0x1400_00a1, false, false, [refused, on, refused]),
+        (0x6e, 0x1db5, 0x1400_00a1, false, true, [None; 3]),
+        (0x6b, 0x15f8, 0x1300_00a1, false, false, [None, on, refused]),
+        (0x6c, 0x1b38, 0x1320_00a1, false, false, [None, on, refused]),
+        (0x6d, 0x1b38, 0x1320_00a1, true, false, [None; 3]),
+    ] {
+        let gpu_id = add_test_gpu(test.node, bus, device, boot0);
+        // SAFETY: the test owns the node and, with the engine pool lock, the InfoROM slots; the last call ends that.
+        unsafe {
+            let activate = |rd: &dyn Fn(u64) -> Option<u32>| {
+                inforom::activate_gp100_inforom(test.node, gpu_id, 0, false, || true, |_| false, |i| read_into(rd, i));
+                let facts = (*test.node).gpus.facts_mut(gpu_id).unwrap();
+                facts.props.is_virtual = virtual_gpu;
+                refresh_flash_inforom(facts, gpu_id, Some(0), rd);
+                assert!(!facts.is_gv100() || facts.ecc_modes.is_none(), "kept without its InfoROM");
+                refresh_ecc_modes(facts, disabled, rd);
+                facts.ecc_modes
+            };
+            assert_eq!([activate(&no_flash), activate(&read), activate(&no_flash)], want, "{device:#x}");
+            inforom::nv_rs_rmapi_gpu_inforom_remove(gpu_id, 0);
+        }
+    }
 }
 
 /// A PROM image whose flash file system, with its area at 0x1000, holds `list` as its `PBL` object
@@ -5053,6 +5111,7 @@ unsafe fn finish_runtime_activation(
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
             refresh_live_pcie_link_caps(f, pci);
             refresh_flash_inforom(f, gpu_id, function, try_rd);
+            refresh_ecc_modes(f, ecc_report_disabled(), try_rd);
             // GR is loaded by now, so its FECS register can be read (plain read, no retry).
             // `disable_ecc=1` leaves the units unknown: stored bit 0 of `0x9a050c` decides (stock divergence SD-113).
             if f.is_gv100() {
@@ -5772,6 +5831,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         // before the publications that take it themselves (`publish_bios_version`,
         // `publish_vbios_thermal_device`, `flush_gpu_cache`).
         if let Some(facts) = (&mut *node).gpus.facts_mut(gpu_id) {
+            refresh_ecc_modes(facts, ecc_report_disabled(), try_rd);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // for both Maxwell and Pascal so UVM receives the live ECC state at registration.
             let ecc_ctl = rd(0x9a_050c);
