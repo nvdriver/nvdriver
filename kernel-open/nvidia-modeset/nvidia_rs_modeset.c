@@ -2827,6 +2827,52 @@ static bool kms_has_retiring_session(u32 gpu_id)
 	return found;
 }
 
+/*
+ * Settles the retained-session record of a client whose destruction the caller directly
+ * confirmed (the final-close re-check).  No FREE is issued: a second root FREE on the
+ * just-destroyed client answers INVALID_OBJECT_HANDLE / INVALID_CLIENT, never 0 /
+ * NV_ERR_OBJECT_NOT_FOUND, so no retry path can retire the record — only this
+ * confirmation can.  An in-flight retry on the same record (a concurrent reopen or the
+ * stop-verdict path issues those) is waited out first: its FREE fails against the
+ * destroyed client and hands the record back un-retired, and this then settles it.
+ */
+static void kms_settle_retained_session(u32 gpu_id, u32 confirmed_client)
+{
+	for (;;) {
+		struct nv_rs_kms_retained_session *s, *target = NULL;
+		bool busy = false;
+
+		mutex_lock(&nv_rs_kms_lock);
+		list_for_each_entry(s, &nv_rs_retained_session_list, link) {
+			if (s->gpu_id != gpu_id || s->h_client != confirmed_client)
+				continue;
+			if (s->retiring) {
+				busy = true;
+				break;
+			}
+			target = s;
+			break;
+		}
+		if (target) {
+			unsigned long flags;
+
+			target->retiring = true;
+			spin_lock_irqsave(&nv_rs_kms_closing_lock, flags);
+			list_add_tail(&target->retiring_link, &nv_rs_kms_retiring_sessions);
+			spin_unlock_irqrestore(&nv_rs_kms_closing_lock, flags);
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+		if (target) {
+			kms_retained_session_release(target);
+			wake_up_all(&nv_rs_kms_close_wq);
+			return;
+		}
+		if (!busy)
+			return;
+		wait_event(nv_rs_kms_close_wq, !kms_has_retiring_session(gpu_id));
+	}
+}
+
 static bool kms_has_unquiesced_retained_session_locked(u32 gpu_id)
 {
 	struct nv_rs_kms_retained_session *s;
@@ -3653,6 +3699,9 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 		u32 h_client = dev->h_client;
 		bool root_freed = (dev->unconfirmed_client_on_remove == 0U);
 		u32 effective_client = h_client ? h_client : dev->unconfirmed_client_on_remove;
+		/* Set when the final-close re-check below itself confirmed the recorded
+		 * client's destruction. */
+		bool direct_confirmed = false;
 
 		if (h_client != 0U) {
 			u32 pending_mask;
@@ -3825,8 +3874,10 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 
 				root_freed = (st == 0U ||
 					      st == 0x57U /* NV_ERR_OBJECT_NOT_FOUND */);
-				if (root_freed)
+				if (root_freed) {
 					dev->unconfirmed_client_on_remove = 0U;
+					direct_confirmed = true;
+				}
 			}
 		}
 		/* Already-quiesced displays remain eligible for successor adoption; any
@@ -3844,6 +3895,16 @@ static void kms_teardown_display_hw_locked(struct nv_rs_kms_device *dev,
 								  effective_client);
 			if (root_freed)
 				dev->unconfirmed_client_on_remove = 0U;
+		} else if (direct_confirmed) {
+			/* The direct re-check destroyed (or found destroyed) the
+			 * recorded client: settle its removal-time retained record
+			 * from THIS confirmation.  A second root FREE on the
+			 * destroyed client answers INVALID_OBJECT_HANDLE /
+			 * INVALID_CLIENT, never 0 / NV_ERR_OBJECT_NOT_FOUND, so
+			 * the retry path can never retire the record and its
+			 * unquiesced masks would gate reopens with -EBUSY until a
+			 * firmware-stop verdict. */
+			kms_settle_retained_session(dev->gpu_id, effective_client);
 		} else {
 			kms_retire_retained_sessions(dev->gpu_id, true, 0U);
 		}

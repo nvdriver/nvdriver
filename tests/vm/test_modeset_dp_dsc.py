@@ -2306,6 +2306,7 @@ static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
         extract_function(source, "static void kms_dma_release("),
         extract_function(source, "static void kms_retained_session_release("),
         extract_function(source, "static bool kms_retire_retained_sessions("),
+        extract_function(source, "static void kms_settle_retained_session("),
     ))
 
 
@@ -2881,6 +2882,12 @@ static bool mock_idle_ok = true;
 static u32 mock_free_nvdisp_st = 0U;
 static u32 mock_free_root_st = 0U;
 static u32 mock_free_root_fail_first = 0U;
+/* Scripted statuses for frees of the harness's fixed root-client handle
+ * (make_dev's h_client == 0xc1d00000U), consumed before fail_first/st;
+ * channel frees never touch it. */
+static u32 mock_free_root_script[4];
+static u32 mock_free_root_script_n = 0U;
+static u32 mock_free_root_script_i = 0U;
 static bool mock_teardown_ok = true;
 static u32 dma_free_calls = 0U;
 
@@ -2909,6 +2916,9 @@ static void ida_destroy(int *i) {{ (void)i; }}
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
 #define spin_unlock_irqrestore(l, f) do {{ (void)(l); (void)(f); }} while (0)
 static void wake_up_all(int *wq) {{ (void)wq; }}
+/* The settle's concurrent-retry wait never fires in these single-threaded cases;
+ * if it ever does, the harness must fail loudly instead of blocking. */
+#define wait_event(wq, cond) do {{ if (!(cond)) abort(); }} while (0)
 static void atomic_set(int *v, int val) {{ *v = val; }}
 static void nv_rs_modeset_unregister_irq_callback(u32 slot) {{ (void)slot; }}
 static void cancel_delayed_work_sync(int *w) {{ (void)w; }}
@@ -2948,6 +2958,8 @@ static u32 kms_rm_free_status(u32 root, u32 parent, u32 old) {{
         return mock_free_nvdisp_st;
     }}
     log_ev_push(EV_RM_FREE_CLIENT, old);
+    if (old == 0xc1d00000U && mock_free_root_script_i < mock_free_root_script_n)
+        return mock_free_root_script[mock_free_root_script_i++];
     if (mock_free_root_fail_first) {{
         mock_free_root_fail_first--;
         return 0x56U;
@@ -2971,6 +2983,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {retain_block}
 {retain_masks_fn}
 {retain_fn}
+{extract_function(source, "static bool kms_has_retiring_session(")}
 {close_dependencies(source)}
 {close_fn}
 
@@ -3132,6 +3145,46 @@ int main(void) {{
     assert(d4b->unconfirmed_client_on_remove == 0U);
     mock_free_root_fail_first = 0U;
     mock_free_root_st = 0U;
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+
+    /* Case 4c (Minor, direct-confirmation settle): removal parked the record; final close's
+     * direct re-check SUCCEEDS (0: the free destroys the client now). The matching record
+     * must settle from that confirmation alone: a second root FREE on the destroyed client
+     * answers INVALID_OBJECT_HANDLE (0x33) and can never retire it, which would leave the
+     * record's unquiesced masks gating reopens with -EBUSY until a stop verdict. */
+    ev_n = 0;
+    dma_free_calls = 0U;
+    released_client = 0U;
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+    mock_idle_ok = false;
+    mock_free_nvdisp_st = 0x1fU;
+    struct nv_rs_kms_device *d4c = make_dev(bar0, &pb);
+    d4c->heads[0].hw_active = true;
+    d4c->heads[0].hw_detach_pending = true;
+    d4c->heads[0].hw_dsc_enabled = true;
+    d4c->heads[0].hw_dpy_id = 0x2000U;
+    d4c->core_pb.os_handle = (void *)0xdead0004ULL;
+    /* Removal: the root free fails (0x56) and parks the record. */
+    mock_free_root_script[0] = 0x56U;
+    mock_free_root_script[1] = 0U;    /* final close's direct re-check destroys the client */
+    mock_free_root_script[2] = 0x33U; /* any further free: INVALID_OBJECT_HANDLE */
+    mock_free_root_script[3] = 0x33U;
+    mock_free_root_script_n = 4U;
+    mock_free_root_script_i = 0U;
+    kms_teardown_display_hw_locked(d4c, false);
+    assert(d4c->unconfirmed_client_on_remove == 0xc1d00000U);
+    assert(!list_empty(&nv_rs_retained_session_list));
+    kms_teardown_display_hw_locked(d4c, true);
+    /* The record settled from the direct confirmation: exactly two root frees ran
+     * (the failed removal free + the confirming re-check), never a third on the
+     * destroyed client. */
+    assert(mock_free_root_script_i == 2U);
+    assert(released_client == 0xc1d00000U);
+    assert(dma_free_calls == 1U);
+    assert(list_empty(&nv_rs_retained_session_list));
+    assert(d4c->unconfirmed_client_on_remove == 0U);
+    mock_free_root_script_n = 0U;
+    mock_free_root_script_i = 0U;
     memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
 
     return 0;
@@ -3848,9 +3901,9 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {retain_block}
 {retain_masks_fn}
 {retain_fn}
-{close_dependencies(source)}
 {has_retiring_locked_fn}
 {has_retiring_fn}
+{close_dependencies(source)}
 {has_unquiesced_fn}
 {adopt_fn}
 {has_closing_fn}
