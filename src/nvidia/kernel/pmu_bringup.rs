@@ -5030,11 +5030,11 @@ fn runtime_hshub_update(
     // Reject failed or sentinel LTCS/LTCS2 reads before writing any HSHUB/FBHUB state;
     // a failed read must not become a sequencer operand (opcodes 0x41/0x42).
     let cur_ltcs = match regs.read32(0x0010_0800) {
-        Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => v,
+        Ok(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) => v,
         _ => return false,
     };
     let cur_ltcs2 = match regs.read32(0x0010_0804) {
-        Ok(v) if v != u32::MAX && (v >> 20) != 0xbad => v,
+        Ok(v) if !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(v) => v,
         _ => return false,
     };
     // 0) Program `NV_PFB_FBHUB_PCIE_FLUSH_SYSMEM_ADDR (0x100c10)`
