@@ -8,6 +8,7 @@ Verifies:
 2. nv_rs_drm_cb_gpu_remove() clears the DRM master record before unplugging.
 3. nv_rs_drm_atomic_commit() refuses to record a DRM master while removing == true.
 4. nv_rs_drm_master_drop() clears the DRM master record and is wired on nv_rs_drm_driver.
+5. nv_rs_drm_atomic_commit() makes later commits wait for the flip of a legacy cursor update that takes a full commit.
 """
 
 from pathlib import Path
@@ -93,6 +94,10 @@ struct list_head {
     struct list_head *next, *prev;
 };
 static inline void INIT_LIST_HEAD(struct list_head *l) { l->next = l; l->prev = l; }
+struct completion { bool done; };
+static inline void init_completion(struct completion *c) { c->done = false; }
+typedef struct { bool inited; } wait_queue_head_t;
+static inline void init_waitqueue_head(wait_queue_head_t *wq) { wq->inited = true; }
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
     struct list_head *p = h->prev;
     n->next = h;
@@ -171,7 +176,7 @@ struct drm_device {
     int refcount;
     bool unplugged;
 };
-typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
+typedef struct drm_atomic_state { bool async_update, legacy_cursor_update; } nv_rs_drm_atomic_state_t;
 
 struct nv_rs_kms_gpu_caps {
     u64 os_device_ptr;
@@ -191,6 +196,11 @@ struct nv_rs_drm_device {
     bool is_placeholder;
     bool removing;
     bool mode_config_inited;
+    struct mutex gem_lock;
+    struct list_head gem_list;
+    struct completion kms_detached;
+    unsigned int semsurf_cancels;
+    wait_queue_head_t semsurf_cancels_wq;
     struct mutex master_lock;
     struct drm_file *active_master_file;
     struct file *active_master_filp;
@@ -256,6 +266,17 @@ static struct nv_kms_ops nv_kms = {
     .release_issuer_permissions = NULL,
 };
 
+/* The removal's KMS detach (nv_rs_drm_detach_kms) without GEM objects: the device goes at the unplug. */
+static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev) {
+    void *kms = nv_dev->kms_dev;
+
+    if (!kms)
+        return;
+    nv_dev->kms_dev = NULL;
+    nv_dev->kms_detached.done = true;
+    nv_kms.close_device(kms);
+}
+
 static bool modeset = false;
 static bool fbdev = false;
 static bool nv_rs_drm_exiting = false;
@@ -294,13 +315,19 @@ static void drm_dev_unplug(struct drm_device *d) {
     g_events[g_event_count++] = (struct ev){ .kind = EV_UNPLUG, .dev = d };
 }
 static void drm_atomic_helper_shutdown(struct drm_device *d) { (void)d; }
-static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
+static int nv_rs_wait_boot_commit(struct nv_rs_drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
     (void)d; (void)s; (void)nb; return 0;
+}
+static struct drm_atomic_state commit_state;
+static bool unsynced; /* DRM would count the last commit's flip as done at once */
+static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state_t *s, bool nb) {
+    (void)d; (void)nb; unsynced = s->legacy_cursor_update; return 0;
 }
 static void drm_kms_helper_poll_fini(struct drm_device *d) { (void)d; }
 static void drm_mode_config_cleanup(struct drm_device *d) { (void)d; }
-static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev) { (void)nv_dev; return 0; }
-static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; }
+static u32 g_connectors = 1, g_firmware_fb_removed;
+static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev) { nv_dev->num_connectors = g_connectors; return 0; }
+static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; g_firmware_fb_removed++; }
 static void nv_rs_drm_setup_fbdev(struct drm_device *dev) { (void)dev; }
 """
 
@@ -340,7 +367,13 @@ static void test_placeholder_replacement_clears_master(void) {
     /* Simulate an open compositor fd holding a ref to the placeholder drm_device. */
     drm_dev_get(ph_dev);
     nv_rs_drm_master_set(ph_dev, &old_fp, false);
-    assert(nv_rs_drm_atomic_commit(ph_dev, NULL, false) == 0);
+    /* Later commits wait for the flip of a legacy cursor update, unless it only moves the cursor. */
+    commit_state = (struct drm_atomic_state){ .legacy_cursor_update = true };
+    assert(nv_rs_drm_atomic_commit(ph_dev, &commit_state, false) == 0 && !unsynced);
+    commit_state = (struct drm_atomic_state){ .legacy_cursor_update = true, .async_update = true };
+    assert(nv_rs_drm_atomic_commit(ph_dev, &commit_state, false) == 0 && unsynced);
+    commit_state = (struct drm_atomic_state){ 0 };
+    assert(nv_rs_drm_atomic_commit(ph_dev, &commit_state, false) == 0);
     assert(g_event_count == 1);
     assert(g_events[0].kind == EV_SET_MASTER && g_events[0].pid == 4242);
 
@@ -359,7 +392,7 @@ static void test_placeholder_replacement_clears_master(void) {
     assert(live != NULL && !live->is_placeholder && live != ph);
     reset_events();
     nv_rs_drm_master_set(live->dev, &new_fp, false);
-    assert(nv_rs_drm_atomic_commit(live->dev, NULL, false) == 0);
+    assert(nv_rs_drm_atomic_commit(live->dev, &commit_state, false) == 0);
     assert(g_event_count == 1);
     assert(g_events[0].kind == EV_SET_MASTER && g_events[0].pid == 4242);
 
@@ -375,6 +408,22 @@ static void test_placeholder_replacement_clears_master(void) {
     assert(g_event_count == 2);
     assert(g_events[0].kind == EV_SET_MASTER && g_events[0].pid == 0);
     assert(g_events[1].kind == EV_UNPLUG);
+}
+
+/* A GPU that offers no connector (#2301) must not take the console away from the firmware framebuffer. */
+static void test_firmware_framebuffer_stays_without_connectors(void) {
+    const u32 GPU_ID = 0x10de0003;
+
+    g_next_open_is_live = true;
+    modeset = true;
+    for (g_connectors = 0; g_connectors < 2; g_connectors++) {
+        g_firmware_fb_removed = 0;
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0);
+        assert(g_firmware_fb_removed == g_connectors);
+        nv_rs_drm_cb_gpu_remove(GPU_ID);
+    }
+    g_connectors = 1;
+    modeset = false;
 }
 
 static void test_removing_blocks_commit_master_and_master_drop_clears(void) {
@@ -397,7 +446,7 @@ static void test_removing_blocks_commit_master_and_master_drop_clears(void) {
 
     /* Set master, commit -> records master; master_drop -> clears master. */
     nv_rs_drm_master_set(live->dev, &fp, false);
-    assert(nv_rs_drm_atomic_commit(live->dev, NULL, false) == 0);
+    assert(nv_rs_drm_atomic_commit(live->dev, &commit_state, false) == 0);
     assert(g_event_count == 1 && g_events[0].pid == 5150);
 
     reset_events();
@@ -408,7 +457,7 @@ static void test_removing_blocks_commit_master_and_master_drop_clears(void) {
     reset_events();
     nv_rs_drm_master_set(live->dev, &fp, false);
     live->removing = true;
-    assert(nv_rs_drm_atomic_commit(live->dev, NULL, false) == 0);
+    assert(nv_rs_drm_atomic_commit(live->dev, &commit_state, false) == 0);
     assert(g_event_count == 0);
 
     /* Restore removing=false so cb_gpu_remove can clean up cleanly. */
@@ -419,6 +468,7 @@ static void test_removing_blocks_commit_master_and_master_drop_clears(void) {
 int main(void) {
     test_placeholder_replacement_clears_master();
     test_removing_blocks_commit_master_and_master_drop_clears();
+    test_firmware_framebuffer_stays_without_connectors();
     return 0;
 }
 """
