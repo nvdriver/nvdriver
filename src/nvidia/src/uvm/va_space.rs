@@ -804,6 +804,11 @@ pub trait Backend {
     ) -> Result<NvStatus, Unavailable> {
         Ok(status::OK)
     }
+    /// `UVM_MIGRATE` over pageable memory (`uvm_api_migrate`'s `UVM_API_RANGE_TYPE_CDMM`, [OGKM 615]
+    /// `uvm_migrate.c:991-1006`): the checks the VA space makes passed, and the kernel side finishes the call
+    /// without the ioctl's locks (the VMA half of the type check, the migration, the semaphore), to a GPU when
+    /// `to_gpu`, else to the CPU.
+    fn defer_pageable_migrate(&mut self, _to_gpu: bool) {}
     /// Release a 32-bit UVM semaphore in a semaphore pool (`uvm_migrate.c:semaphore_release`).
     fn semaphore_pool_release(
         &mut self,
@@ -1462,9 +1467,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     /// context's `mm`, from `uvm_va_space_mm_or_current_retain_lock`), and HMM is enabled for it
     /// (`uvm_hmm_is_enabled`, checked first by `hmm_va_block_find_create`, uvm_hmm.c): pageable memory access.
     fn pageable_fault(&self, environment: &Environment, address: u64) -> bool {
-        self.pageable_access(environment)
-            && self.mm_state == MmState::Alive
-            && self.find(address).is_none()
+        self.pageable_mm(environment) && self.find(address).is_none()
+    }
+
+    /// HMM is enabled for the VA space (pageable memory access) and it has its mm: what
+    /// `uvm_va_space_mm_or_current_retain_lock` gives the pageable paths when the mm is the VA space's.
+    fn pageable_mm(&self, environment: &Environment) -> bool {
+        self.pageable_access(environment) && self.mm_state == MmState::Alive
     }
 
     pub fn ranges(&self) -> impl Iterator<Item = &Range> {
@@ -3687,18 +3696,21 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if self.is_managed_byte_range(base, length) {
             return ApiRangeType::Managed;
         }
-        let Some(last) = base.checked_add(length - 1) else {
-            return ApiRangeType::Invalid;
-        };
-        let has_overlap = self.ranges[..self.range_count]
-            .iter()
-            .flatten()
-            .any(|r| r.overlaps(base, last));
-        if !has_overlap && ats_enabled {
+        if self.range_empty(base, length) && ats_enabled {
             ApiRangeType::Ats
         } else {
             ApiRangeType::Invalid
         }
+    }
+
+    /// `uvm_va_space_range_empty`: no VA range overlaps `[base, base + length - 1]`, which does not wrap.
+    fn range_empty(&self, base: u64, length: u64) -> bool {
+        base.checked_add(length - 1).is_some_and(|last| {
+            !self.ranges[..self.range_count]
+                .iter()
+                .flatten()
+                .any(|r| r.overlaps(base, last))
+        })
     }
 
     /// True iff `[base, base + length - 1]` is valid, page-aligned, and completely covered
@@ -4338,7 +4350,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         if length > 0 {
             if !self.is_managed_range(base, length) {
-                return Ok(status::INVALID_ADDRESS);
+                // `uvm_api_range_type_check` ([OGKM 615] `uvm_policy.c:60-104`): no VA range in the span, pageable
+                // access and an mm make it `UVM_API_RANGE_TYPE_CDMM` (`pageable.cdmm_enabled` holds for every GPU
+                // without a NUMA node, `uvm_va_space.c:318` and `:845`) once the kernel side has found VMAs over it.
+                // That side migrates it after the ioctl's locks and releases the semaphore then.
+                if !self.range_empty(base, length) || !self.pageable_mm(environment) {
+                    return Ok(status::INVALID_ADDRESS);
+                }
+                backend.defer_pageable_migrate(dest_gpu.is_some());
+                return Ok(status::OK);
             }
             let end = base + length - 1;
             let dest_proc = match dest_gpu {

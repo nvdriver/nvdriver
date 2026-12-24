@@ -172,6 +172,10 @@ static EMPTY: UvmFile = UvmFile::new();
 const EINVAL: i32 = -22;
 const ENOSYS: i32 = -38;
 const EOPNOTSUPP: i32 = -95;
+/// [`nv_rs_uvm_file_ioctl`]'s return for a `UVM_MIGRATE` over pageable memory that the C side finishes after the
+/// ioctl's locks (`nv_rs_uvm_hmm_migrate_api`, `NV_RS_UVM_PAGEABLE_MIGRATE_CPU` / `_GPU`), to the CPU or to a GPU.
+const PAGEABLE_MIGRATE_CPU: i32 = 2;
+const PAGEABLE_MIGRATE_GPU: i32 = 3;
 
 #[derive(Clone, Copy)]
 struct PtPage {
@@ -4869,6 +4873,8 @@ pub unsafe extern "C" fn nv_rs_uvm_procfs_format_info(
 struct KernelUvmBackend {
     diagnostic: ExternalMapDiagnostic,
     releasing_file: bool,
+    /// [`Backend::defer_pageable_migrate`]: whether the migration goes to a GPU.
+    pageable_migrate: Option<bool>,
 }
 
 impl KernelUvmBackend {
@@ -6204,6 +6210,10 @@ impl Backend for KernelUvmBackend {
         // SAFETY: `CURRENT_UVM_FILE` and `MANAGED_RANGES` are synchronized by `nv_rs_uvm_lock`.
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         Ok(close_eager_range(owner, start, end))
+    }
+
+    fn defer_pageable_migrate(&mut self, to_gpu: bool) {
+        self.pageable_migrate = Some(to_gpu);
     }
 
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
@@ -8425,7 +8435,34 @@ pub unsafe extern "C" fn nv_rs_uvm_file_ioctl(
         };
         ptr::write(diagnostic, backend.diagnostic);
         *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
-        rc
+        match backend.pageable_migrate {
+            Some(true) if rc == 0 => PAGEABLE_MIGRATE_GPU,
+            Some(false) if rc == 0 => PAGEABLE_MIGRATE_CPU,
+            _ => rc,
+        }
+    }
+}
+
+/// The `semaphore_release` of a `UVM_MIGRATE` over pageable memory ([OGKM 615] `uvm_migrate.c:1024-1031`), which the
+/// C side runs after the migration (`nv_rs_uvm_hmm_migrate_api`): `payload` written to the semaphore at `addr` in one
+/// of `file`'s semaphore pools. The NV status: `NV_ERR_INVALID_ADDRESS` once no pool of the file holds `addr`.
+///
+/// # Safety
+/// `file` was initialized and stays open; the caller holds `nv_rs_uvm_lock`, which guards the pools.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_file_semaphore_release(file: *mut UvmFile, addr: u64, payload: u32) -> u32 {
+    if !valid(file) {
+        return status::INVALID_ARGUMENT.0;
+    }
+    // SAFETY: the caller holds `nv_rs_uvm_lock` (`# Safety`), which guards `CURRENT_UVM_FILE` and the pools that
+    // `semaphore_pool_release` reads; `file` stays open, so the owner it names is live for the call.
+    unsafe {
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = file as usize;
+        let st = KernelUvmBackend::default()
+            .semaphore_pool_release(addr, payload)
+            .unwrap_or(status::NOT_SUPPORTED);
+        *ptr::addr_of_mut!(CURRENT_UVM_FILE) = 0;
+        st.0
     }
 }
 

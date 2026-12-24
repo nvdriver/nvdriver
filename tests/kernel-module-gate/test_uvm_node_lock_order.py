@@ -3185,7 +3185,8 @@ int main(void) {
         macro_defs = "\n".join(
             m.group(0)
             for m in re.finditer(
-                r"^#define\s+NV_RS_UVM_(?:INITIALIZE|MM_INITIALIZE|REGISTER_GPU|MIGRATE|MAP_EXTERNAL_ALLOCATION|EXPORT_DMABUF)\b[^\n]*",
+                r"^#define\s+NV_RS_UVM_(?:INITIALIZE|MM_INITIALIZE|REGISTER_GPU|MIGRATE|MAP_EXTERNAL_ALLOCATION"
+                r"|EXPORT_DMABUF|PAGEABLE_MIGRATE_(?:CPU|GPU))\b[^\n]*",
                 raw_uvm_c,
                 flags=re.M,
             )
@@ -3431,6 +3432,11 @@ static int nv_rs_uvm_file_route_status_offset(void *st, u32 cmd, size_t *off) {{
 }}
 static int nv_rs_uvm_file_tools_copy(void *st, u32 cmd, u8 *buf, size_t sz) {{
     (void)st; (void)cmd; (void)buf; (void)sz; return 0;
+}}
+/* only for a pageable UVM_MIGRATE, which the mock ioctl never defers */
+static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *h, u8 *buf, size_t sz, bool to_gpu) {{
+    (void)h; (void)buf; (void)sz; (void)to_gpu;
+    abort();
 }}
 static bool nv_rs_uvm_file_is_mm(void *st) {{ return ((struct mock_state *)st)->kind == 2; }}
 static bool nv_rs_uvm_file_mm_enabled(void *st) {{ return ((struct mock_state *)st)->kind == 1; }}

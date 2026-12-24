@@ -713,6 +713,9 @@ impl Backend for Mock {
         }
         Ok(status::OK)
     }
+    fn defer_pageable_migrate(&mut self, to_gpu: bool) {
+        self.log.push(format!("defer_pageable_migrate {to_gpu}"));
+    }
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
         Ok(self.step(
             "semaphore_pool_release",
@@ -1354,6 +1357,117 @@ fn a_pageable_fault_needs_the_mm_pageable_access_and_no_range() {
     // the mm released: no HMM any more
     target.mm_shutdown(&mut mock).unwrap();
     assert!(!target.pageable_fault(&MM_ENV, OUT));
+}
+
+fn pageable_migrate(
+    file: &mut KernelFile<16, 4>,
+    mock: &mut Mock,
+    env: &Environment,
+    block: &mut [u8],
+) -> u32 {
+    assert_eq!(
+        file.ioctl(
+            env,
+            mock,
+            ioctl::UVM_MIGRATE,
+            block,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    ioctl::get32(block, 0x48)
+}
+
+/// HMM H4f-1: `UVM_MIGRATE` over memory no VA range covers is `UVM_API_RANGE_TYPE_CDMM` with pageable access and the
+/// VA space's mm ([OGKM 615] `uvm_policy.c:60-104`), and goes to the kernel side, which finishes it after the locks;
+/// otherwise `NV_ERR_INVALID_ADDRESS`, as before. The semaphore is left to the kernel side.
+#[test]
+fn a_pageable_migrate_needs_the_mm_pageable_access_and_no_range() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    const OUT: u64 = 0x5500_0000_0000;
+    let mut mig = [0u8; 0x50];
+    put64(&mut mig, 0, OUT);
+    put64(&mut mig, 8, 0x20_0000);
+    mig[16..32].copy_from_slice(&CPU_UUID);
+    // no mm bound yet
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
+        status::INVALID_ADDRESS.0
+    );
+    let mut caller = KernelFile::<16, 4>::new();
+    let mut block = [9u8, 0, 0, 0, 0xee, 0xee, 0xee, 0xee];
+    assert_eq!(
+        caller.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_MM_INITIALIZE,
+            &mut block,
+            false,
+            Some(&mut target),
+            Some(&MM_ENV),
+            true
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&block, 4), 0);
+    mock.taken();
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
+        0
+    );
+    assert_eq!(mock.taken(), ["defer_pageable_migrate false"]);
+    // without pageable access (the 580 environment)
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &ENV, &mut mig),
+        status::INVALID_ADDRESS.0
+    );
+    assert!(mock.taken().is_empty());
+    // a span that a VA range overlaps without being managed
+    let mut range = [0u8; 0x18];
+    range[..8].copy_from_slice(&0x20_0000u64.to_le_bytes());
+    range[8..16].copy_from_slice(&0x40_0000u64.to_le_bytes());
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &mut range,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&range, 16), 0);
+    mock.taken();
+    put64(&mut mig, 0, 0x40_0000);
+    put64(&mut mig, 8, 0x40_0000);
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
+        status::INVALID_ADDRESS.0
+    );
+    // just past it, asynchronously and without a semaphore: the kernel side again
+    put64(&mut mig, 0, 0x60_0000);
+    put32(&mut mig, 32, 1);
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
+        0
+    );
+    assert_eq!(mock.taken(), ["defer_pageable_migrate false"]);
+    // the mm released: no HMM any more
+    target.mm_shutdown(&mut mock).unwrap();
+    mock.taken();
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
+        status::INVALID_ADDRESS.0
+    );
+    assert!(mock.taken().is_empty());
 }
 
 /// nvidia_rs (HMM H3): a page deferred to the pageable-fault service, then covered by a 2 MiB external range before the
