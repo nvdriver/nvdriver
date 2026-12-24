@@ -119,7 +119,7 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_channel_poll_mask`).
 - **Status**: Open. The full class 0x28 payload matches all three ROM-matched stock captures.
 
-### SD-95 — GV100 VF status copy requires clean command retirement
+### SD-107 — GV100 VF status copy requires clean command retirement
 
 - **Stock.** `_nv052433rm` reports a bad checksum or unexpected message number
   and can still finish the matched command. `_nv020035rm` describes the
@@ -128,12 +128,16 @@ a new entry starts at SD-26.
   clean full caller reply before copying the window. An irregular matching
   reply leaves the window reserved for a clean late retirement. A failed
   retirement leaves it reserved until software teardown.
-- **Why and symptom.** The host declines the copy and can refuse another
-  request with `STATE_IN_USE` while firmware ownership is unresolved. Stock
-  preserves the transport's report-and-continue behavior on these frames.
+- **Why.** The host declines the copy while firmware ownership is unresolved.
+- **Stock's likely reason.** Guess: one damaged frame should not stop the queue.
+  `_nv013403rm` logs a wrong number or checksum, takes the next expected number
+  from the received frame and reads on.
+- **Suspect it when.** After an irregular VF status reply, another request is
+  refused with `STATE_IN_USE`.
 - **Status.** Offline transport primitive with no runtime caller. The caller
   still needs VFE admission and a stable mapping with a fresh firmware queue.
-- **Code.** `src/nvidia/src/gpu/pmu_fbq.rs`.
+- **Code.** `src/nvidia/src/gpu/pmu_fbq.rs` (`Transport::receive`, comment
+  `Stock divergences SD-36 and SD-107`).
 
 ## GSP-RM events and RC
 
@@ -1157,20 +1161,21 @@ a new entry starts at SD-26.
 - **Stock**: 580.178.04 `_nv037435rm` updates the Fan Policy pointer after successful token unpack. `_nv013030rm` walks v1 rows individually, skipping types other than 1.
 - **nvdriver**: The host view requires an admissible final BIT P v2 entry and the full declared table extent before inspecting a policy. Candidates are limited to E32 slots and references. The normal stock construction and controller checks are outside this view.
 - **Why**: A malformed final token or truncated declaration cannot supply an authoritative policy candidate. Keeping raw references bounded lets callers check them independently.
+- **Stock's likely reason**: Guess: stock needs no check up front because it handles each item as it reads it. `_nv037435rm` goes on to the next token when one fails to unpack. `_nv013030rm` builds an object for each type-1 row and returns an error at the first row it cannot read.
 - **Suspect it when**: The checked host view refuses a malformed token or table whose earlier bytes contain a type-1 policy.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::gv100_fan_policy_candidates`).
 - **Status**: Open.
 
 ## VBIOS thermal channel admission
 
-### SD-91 — Thermal ROM selection requires disjoint, complete table rows
+### SD-106 — Thermal ROM selection requires disjoint, complete table rows
 
 - **Stock**: 580.178.04 `_nv013051rm` normalizes short device strides to three bytes during the iteration. The extended channel and adjustment readers (`_nv000263rm`, `_nv000261rm`) advance by the declared stride and read their fixed formats individually.
 - **nvdriver**: Checks the complete declared extent against the owned ROM and rejects strides smaller than the fixed row formats.
 - **Why**: The slot selector must establish each row's byte span before using it as a source of GPU bounds and calibration.
 - **Stock's likely reason**: The existing firmware reader checks individual format reads as objects are constructed.
 - **Suspect it when**: A truncated or overlapping thermal table makes checked device-0 slot selection unavailable.
-- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::p_v1_rows`).
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::p_v1_rows`, comment `Stock divergences SD-106 and SD-94`).
 - **Status**: Open.
 
 ### SD-105 — GV100 class 0x23 SET image uses host admission and ROM device kinds

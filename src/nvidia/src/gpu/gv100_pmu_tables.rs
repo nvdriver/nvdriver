@@ -477,7 +477,7 @@ impl<'a> Vbios<'a> {
         if table[0] & 0xf0 != 0x10 {
             return None;
         }
-        // Stock divergences SD-91 and SD-94: require complete declared rows.
+        // Stock divergences SD-106 and SD-94: require complete declared rows.
         RomRows::new(table, 3, 2, min_header, min_stride).map(Some)
     }
 

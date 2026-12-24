@@ -3529,7 +3529,7 @@ fn gv100_vf_output_timeout_waits_for_clean_matching_late_retirement() {
     assert_eq!(command_free(&transport), heap_before);
 
     // A clean late reply whose retirement fails ends the cancelled sequence,
-    // but the window stays held until teardown (SD-95), also when the reply
+    // but the window stays held until teardown (SD-107), also when the reply
     // is repeated.
     model.checks = vec![0x65];
     assert_eq!(
