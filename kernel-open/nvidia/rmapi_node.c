@@ -15444,6 +15444,8 @@ struct nv_rs_pgraph_rc_gpu_queue {
     bool diag_valid;
     u32 dropped_count;
     struct nv_rs_pgraph_rc_req dropped_sample;
+    u32 diag_dropped_count;
+    struct nv_rs_pgraph_rc_req diag_dropped_sample;
 };
 
 static DEFINE_SPINLOCK(nv_rs_pgraph_rc_lock);
@@ -15532,6 +15534,7 @@ static void nv_rs_pgraph_rc_clear_gpu_locked(struct nv_rs_pgraph_rc_gpu_queue *q
     q->poll_retry_needed = false;
     q->diag_valid = false;
     q->dropped_count = 0;
+    q->diag_dropped_count = 0;
 }
 
 static void nv_rs_pgraph_rc_reset_all_locked(void)
@@ -15569,7 +15572,7 @@ static struct nv_rs_pgraph_rc_gpu_queue *nv_rs_pgraph_rc_find_or_alloc_gpu_locke
 static bool nv_rs_pgraph_rc_gpu_idle_locked(const struct nv_rs_pgraph_rc_gpu_queue *q)
 {
     return q->count == 0 && q->reserved == 0 && !q->diag_valid &&
-           q->dropped_count == 0 && !q->poll_retry_needed;
+           q->dropped_count == 0 && q->diag_dropped_count == 0 && !q->poll_retry_needed;
 }
 
 u64 nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry)
@@ -15720,6 +15723,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         struct nv_rs_pgraph_rc_req req;
         struct nv_rs_pgraph_rc_req diag_req;
         struct nv_rs_pgraph_rc_req drop_sample;
+        struct nv_rs_pgraph_rc_req diag_drop_sample;
         unsigned long flags;
         bool have_req = false;
         bool have_diag = false;
@@ -15727,6 +15731,7 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         u64 req_epoch = 0;
         u32 poll_gpu_id = 0;
         u32 dropped = 0;
+        u32 diag_dropped = 0;
         u32 i;
 
         spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
@@ -15741,7 +15746,8 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                     continue;
                 can_poll = q->poll_retry_needed &&
                            (q->count + q->reserved) < NV_RS_PGRAPH_RC_GPU_RING_CAP;
-                if (q->count > 0 || q->diag_valid || q->dropped_count > 0 || can_poll) {
+                if (q->count > 0 || q->diag_valid || q->dropped_count > 0 ||
+                    q->diag_dropped_count > 0 || can_poll) {
                     if (q->count > 0) {
                         req = q->ring[q->head];
                         q->head = (q->head + 1u) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
@@ -15762,6 +15768,11 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                         dropped = q->dropped_count;
                         drop_sample = q->dropped_sample;
                         q->dropped_count = 0;
+                    }
+                    if (q->diag_dropped_count > 0) {
+                        diag_dropped = q->diag_dropped_count;
+                        diag_drop_sample = q->diag_dropped_sample;
+                        q->diag_dropped_count = 0;
                     }
                     if (q->poll_retry_needed &&
                         (q->count + q->reserved) < NV_RS_PGRAPH_RC_GPU_RING_CAP) {
@@ -15818,8 +15829,15 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                 (unsigned long long)drop_sample.inst_ptr, drop_sample.ex_mask,
                 drop_sample.detail, drop_sample.warp_esr);
         }
+        if (diag_dropped > 0) {
+            pr_err_ratelimited(
+                "NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, RC diagnostic slot overflowed (%u dropped; latest ex=0x%x detail=0x%x warp_esr=0x%x)\n",
+                (diag_drop_sample.gpu_id >> 16) & 0xffffu, (diag_drop_sample.gpu_id >> 8) & 0xffu,
+                diag_drop_sample.gpu_id & 0xffu, diag_drop_sample.xid_code, diag_dropped,
+                diag_drop_sample.ex_mask, diag_drop_sample.detail, diag_drop_sample.warp_esr);
+        }
         if (!have_req && poll_gpu_id == 0) {
-            if (!have_diag && dropped == 0)
+            if (!have_diag && dropped == 0 && diag_dropped == 0)
                 break;
             continue;
         }
@@ -15965,9 +15983,10 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
             } else if (q->diag_valid && q->diag_req.runtime_gen == runtime_gen) {
                 /* A distinct unattributable fault (same or different Xid class) arrived while
                  * the single diagnostic slot still holds an unlogged record for this runtime:
-                 * keep the earlier record and count the overflow explicitly in dropped_sample. */
-                q->dropped_count++;
-                nv_rs_pgraph_rc_fill_req(&q->dropped_sample, gpu_id, runtime_gen, 0, xid_code,
+                 * keep the earlier record and count the overflow separately from actionable
+                 * ring saturation. */
+                q->diag_dropped_count++;
+                nv_rs_pgraph_rc_fill_req(&q->diag_dropped_sample, gpu_id, runtime_gen, 0, xid_code,
                                          ex_mask, detail, warp_esr, 0);
             } else {
                 nv_rs_pgraph_rc_fill_req(&q->diag_req, gpu_id, runtime_gen, 0, xid_code,
