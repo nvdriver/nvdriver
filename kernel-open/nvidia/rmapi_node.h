@@ -81,7 +81,7 @@ void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci);
 bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci);
 #endif
 bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
-void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
+bool nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
 bool nv_rs_rmapi_dyn_bar1_is_live(u32 gpu_id);
 bool nv_rs_rmapi_pdev_bar1_static_limit(struct pci_dev *pdev, u64 *limit_out);

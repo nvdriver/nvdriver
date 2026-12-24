@@ -1741,6 +1741,10 @@ pub struct LiveEngine {
     bar1_ext_pdb: u64,
     bar1_ext_pde1: u64,
     bar1_ext_dir_end: u32,
+    /// Set when a runtime stop retained the BAR1 window because a dma-buf importer stayed
+    /// active past the drain bound: teardown must not write `SPARSE_PTE` over that window's
+    /// translation while the export and its pins are still in place.
+    bar1_retire_incomplete: bool,
     /// VRAM bytes the extended BAR1 identity window maps from 0 (0: only bar1_bringup's window).
     pub bar1_ext_bytes: u64,
     /// Dynamic BAR1 VA allocator & cached MMU v2 PDE0/PT64K/PT4K state (256 MiB BAR1 SKUs).
@@ -1986,6 +1990,7 @@ impl LiveEngine {
             bar1_ext_pdb: 0,
             bar1_ext_pde1: 0,
             bar1_ext_dir_end: 0,
+            bar1_retire_incomplete: false,
             bar1_ext_bytes: 0,
             dyn_bar1: DynamicBar1Hw::new(),
             fault_ring: ReplayableFaultRing::new(),
@@ -6781,6 +6786,8 @@ impl LiveEngine {
         self.bar1_ext_pde1 = 0;
         self.bar1_ext_dir_end = 0;
         self.bar1_ext_bytes = 0;
+        // A fresh activation rebuilds the window, so a later deactivation restores it again.
+        self.bar1_retire_incomplete = false;
         if !self.active
             || self.pci.is_null()
             || !matches!(self.arch_mode, EngineArchMode::VoltaGv100)
@@ -7767,8 +7774,11 @@ impl LiveEngine {
         self.scrub_ce.retire_pending = false;
         self.scrub_ce.init_retry_pending = false;
         self.scrub_ce.timeout_reported = false;
-        let dyn_bar1_clean = self.restore_dynamic_bar1().is_ok();
-        let ext_bar1_clean = self.restore_bar1_extended_pde1().is_ok();
+        // A retained BAR1 window (incomplete dma-buf retirement) keeps its translation:
+        // writing SPARSE entries here would remove it while an importer may still use it.
+        let dyn_bar1_clean = self.bar1_retire_incomplete || self.restore_dynamic_bar1().is_ok();
+        let ext_bar1_clean =
+            self.bar1_retire_incomplete || self.restore_bar1_extended_pde1().is_ok();
         let gv100_bar1_clean = dyn_bar1_clean && ext_bar1_clean;
         self.disable_replayable_fault_buffer();
         self.disarm_pgraph_irq();
@@ -11992,6 +12002,18 @@ impl LiveEnginePool {
                 Some(NvStatus::OK)
             }
             _ => None,
+        }
+    }
+
+    /// Marks every engine of `gpu_id` so its next `deactivate()` keeps the BAR1 window's
+    /// translation: a runtime stop retained that window because a dma-buf importer stayed
+    /// active past the drain bound, and the export and its pins are still in place.
+    #[inline(never)]
+    pub fn mark_bar1_retire_incomplete(&mut self, gpu_id: u32) {
+        for eng in self.engines.iter_mut() {
+            if eng.gpu_id == gpu_id {
+                eng.bar1_retire_incomplete = true;
+            }
         }
     }
 
