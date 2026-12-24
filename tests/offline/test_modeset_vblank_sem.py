@@ -110,6 +110,7 @@ int main(void)
 typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
+#define kms_fail(rc, ...) (rc)
 #define __user
 
 #define GFP_KERNEL 0
