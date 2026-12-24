@@ -1389,7 +1389,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             return status::INVALID_ARGUMENT;
         }
         let revoke = action & u16::from(client::SHARE_ACTION_REVOKE) != 0;
-        let compose = action & u16::from(client::SHARE_ACTION_COMPOSE) != 0;
         if share_type == client::SHARE_TYPE_CLIENT && !revoke {
             if target == 0 {
                 return status::INVALID_ARGUMENT;
