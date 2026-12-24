@@ -1934,6 +1934,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_state = 0;
     owner->runtime_hshub_seq++;
+    owner->runtime_hshub_token++;
     owner->runtime_hshub_rc = 0;
     spin_unlock(&owner->runtime_hshub_spin);
     owner->runtime_error = 0;
