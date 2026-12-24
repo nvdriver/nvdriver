@@ -555,8 +555,11 @@ const CODE_VA: u64 = 0x10000;
 const GRAPHICS_VA: u64 = 0x400000;
 const CONTEXT_PREFIX: usize = 0x80000;
 /// Header fields for a GP107 FECS clone that keeps the golden global buffer VAs.
-/// Matches the context used by the inline GR DMA verification.
-pub(crate) const CLONED_CONTEXT_HEADER: [(usize, u32); 9] = [
+/// Matches the context used by the inline GR DMA verification. The second VA pair
+/// (+0xa4/+0xa8, the KernelGraphicsContext slot `+0x170` target that the original
+/// `_nv031604rm` rewrites on every promote) must not be inherited from the golden
+/// image: a clone has no such buffer mapped at that stale VA.
+pub(crate) const CLONED_CONTEXT_HEADER: [(usize, u32); 11] = [
     (0x10, 0),
     (0x14, 0),
     (0x18, 0),
@@ -564,6 +567,8 @@ pub(crate) const CLONED_CONTEXT_HEADER: [(usize, u32); 9] = [
     (0x20, 0),
     (0x28, 0),
     (0x2c, 0),
+    (0xa4, 0),
+    (0xa8, 0),
     (0xf4, 0),
     (0xf8, 0),
 ];
@@ -3343,6 +3348,24 @@ impl Gp107RuntimeResources {
                 self.global_bytes - bundle - pagepool,
             ),
         ]
+    }
+
+    /// Test-only resources with the saved golden template and global GR buffer area in VRAM.
+    #[cfg(test)]
+    pub(crate) fn test_with_globals(
+        template: u64,
+        template_bytes: u64,
+        globals: u64,
+        global_bytes: u64,
+    ) -> Self {
+        Self {
+            vram_limit: template + template_bytes + global_bytes,
+            template,
+            template_bytes,
+            globals,
+            global_bytes,
+            ..Self::retirement_fixture()
+        }
     }
 }
 
