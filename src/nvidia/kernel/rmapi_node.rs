@@ -5792,7 +5792,7 @@ fn refresh_live_pcie_link_caps(
 pub(crate) unsafe fn update_live_telemetry(
     pci: *mut core::ffi::c_void,
     mclk_khz: u32,
-    hw_util: Option<(u32, u32)>,
+    hw_util: Option<nv_rs_core::gpu::pmu_pmgr::HwUtil>,
     hw_power_mw: Option<u32>,
     hw_volt_uv: Option<u32>,
     blocking_node_lock: bool,
@@ -5976,9 +5976,10 @@ pub(crate) unsafe fn update_live_telemetry(
         f.mclk_state =
             nv_rs_core::gpu::telemetry_validity::sampled_state(f.mclk_state, mclk_khz, mclk_state);
         let invalidate_hwmon_volt = f.update_live_volt_uv(hw_volt_uv, &rd);
-        let _util = if let Some((gpu_pct, mem_pct)) = hw_util {
-            f.live_gpu_util_pct = gpu_pct.min(100);
-            f.live_mem_util_pct = mem_pct.min(100);
+        f.live_video_util = hw_util.map(|util| util.video).unwrap_or_default();
+        let _util = if let Some(util) = hw_util {
+            f.live_gpu_util_pct = util.gpu_pct.min(100);
+            f.live_mem_util_pct = util.mem_pct.min(100);
             f.live_gpu_util_pct
         } else {
             let busy = nv_rs_core::gpu::thermal_power::gr_fallback_busy(

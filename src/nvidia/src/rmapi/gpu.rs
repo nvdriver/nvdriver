@@ -2837,6 +2837,8 @@ pub struct GpuFacts {
     pub vbios_ina3221: Option<crate::rmapi::nvml_ctrl::VbiosIna3221>,
     pub live_gpu_util_pct: u32,
     pub live_mem_util_pct: u32,
+    /// Encoder and decoder utilisation of the GV100 idle counters.
+    pub live_video_util: crate::gpu::pmu_pmgr::VideoUtil,
     /// Core voltage in uV for hwmon; 0 = no reading.
     pub live_volt_uv: u32,
     /// VBIOS Voltage Device Table 5.0 PWM regulator parameters (`BIT 'P'` slot `0x0c`),
@@ -3205,6 +3207,7 @@ impl GpuFacts {
             vbios_ina3221: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
+            live_video_util: Default::default(),
             // 0.83 V is GV100's VBIOS boot voltage. GP100 has no voltage reading on this path, so
             // it starts at 0 = unknown and hwmon offers no `in0_input` (`with_volt_uv`).
             live_volt_uv: if (arch, imp) == (0x130, 0) {
@@ -3445,6 +3448,12 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
+    /// Does this driver hold the GPU to the power limit of `nvidia-smi -pl`? Only the runtime
+    /// engine of GV100 does (`PowerCapGovernor`), so not with `runtime_engines=0`. A chip that
+    /// gets a governor is added here. GPUs with GSP-RM do not come here.
+    pub fn has_power_governor(&self) -> bool {
+        self.is_gv100() && self.gv100_gr_static_info_loaded
+    }
     /// The framebuffer region that `0x20801320` reports: the client heap, whose size `HEAP_SIZE` of
     /// `0x20801303` also gives, and the number of L2 partitions. `None` while no engine runs, or if
     /// the framebuffer registers were not readable. Also `None` on GM108 and GM200 to GP100: their
@@ -3605,6 +3614,42 @@ impl GpuFacts {
     /// Whether `0x2080012f` shows units 0 (FBPA) and 1 (L2) enabled, for a physical GV100 only.
     fn gv100_fb_ecc_on(&self) -> Option<bool> {
         (self.is_physical() && self.is_gv100()).then(|| self.ecc_units_enabled() == Some(true))
+    }
+    /// What stock answers to `0x2080b402` on a GV100 for a unit, a location and a sublocation [D], for units 0 to 31 also
+    /// [O]. `_nv057610rm` picks the handler by the unit. The two ECC tests come before the test of the place.
+    fn gv100_ecc_place(&self, fb_ecc_on: bool, unit: u32, loc: u32, subloc: u32) -> NvStatus {
+        let exists = match unit {
+            // `_nv044862rm`: the L2 slices of each LTC, and the two halves of each enabled FBPA. Past the last FBPA
+            // stock answers OK without a count and does not look at the sublocation.
+            8 | 9 if !fb_ecc_on => return status::NOT_SUPPORTED,
+            8 | 9 => fb_topology_for_gpu(self, self.fb_geo).is_some_and(|fb| match unit {
+                8 => loc < fb.ltc_count && subloc < fb.lts_count / fb.ltc_count,
+                _ => loc >= fb.partition_mask.count_ones() || subloc < 2,
+            }),
+            // `_nv031952rm`: the location is a logical GPC, and the sublocation a TPC (`_nv033002rm`), or for unit 0xb
+            // one unit in each GPC (`_nv033568rm`). For three units stock ignores it. Without the GPC table both of
+            // stock's counts are 0, so no place exists.
+            0 | 1 | 3 | 4 | 7 | 0xa | 0xb | 0xf | 0x10 | 0x12 => self.gr_fs.is_some_and(|fs| {
+                loc < fs.gpc_mask.count_ones()
+                    && match unit {
+                        0xa | 0xf | 0x10 => true,
+                        0xb => subloc == 0,
+                        _ => fs
+                            .tpc_masks
+                            .get(loc as usize)
+                            .is_some_and(|tpcs| subloc < tpcs.count_ones()),
+                    }
+            }),
+            2 | 5 | 6 | 0x1c | 0x1d | 0x24.. => false,
+            // The GV100 handlers of the other units only return this status, and `_nv044862rm` finds 0x19 and 0x1a off [O].
+            // The handler of 0x11 was not found; its answer is [O] only.
+            _ => return status::NOT_SUPPORTED,
+        };
+        if exists {
+            status::OK
+        } else {
+            status::INVALID_ARGUMENT
+        }
     }
     /// Whether the board's product name is a Tesla-branded SKU. `0x20800102` index `0x11`
     /// (`TESLA_GRID_VWS_CAPABILITY`) is non-zero only on those boards, which is what lets
@@ -14053,21 +14098,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 )
             }
             CMD_ECC_GET_DETAILED_ERROR_COUNTS => {
-                // Stock `_nv044862rm` refuses L2 (unit 8) while unit 1 of `0x2080012f` is not enabled, and DRAM
-                // (unit 9) while unit 0 is not, before it checks the location [D][O]. The graphics units have no
-                // such test (`_nv031952rm`). Other chips keep the stored bit (stock divergence SD-113).
-                let gv100_fb_on = gpu.gv100_fb_ecc_on();
-                let refused = gv100_fb_on == Some(false) && matches!(get(params, 0), 8 | 9);
+                // On a physical GV100 the places are stock's (`gv100_ecc_place`), and L2 and DRAM follow units 1 and 0 of
+                // `0x2080012f`. Other chips keep the stored bit (stock divergence SD-113).
+                let gv100 = gpu.gv100_fb_ecc_on();
+                let place = gv100.map_or(status::OK, |fb_on| {
+                    gpu.gv100_ecc_place(fb_on, get(params, 0), get(params, 4), get(params, 8))
+                });
+                let partitions = match gv100.and(fb_topology_for_gpu(gpu, gpu.fb_geo)) {
+                    Some(fb) => fb.partition_mask,
+                    None => 0xffff,
+                };
                 let st = crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram(
-                    !refused && (gpu.ecc_enabled || gv100_fb_on.is_some()),
+                    place == status::OK && (gpu.ecc_enabled || gv100.is_some()),
+                    partitions,
                     &gpu.live_ecc_per_fbpa_sbe,
                     &gpu.live_ecc_per_fbpa_dbe,
                     params,
                 );
-                if refused {
-                    status::NOT_SUPPORTED
-                } else {
+                if place == status::OK {
                     st
+                } else {
+                    place
                 }
             }
             // GP100: no thermal policy (the GV100 table gives "GPU/Memory Max Operating Temp"
@@ -14190,9 +14241,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::NOT_SUPPORTED
             }
             // `nvidia-smi -pl` sets policy index 1. `_nv058597rm` refuses it when the VBIOS has
-            // no such policy (Pmgr+0xff8+1 is 0xff).
+            // no such policy (Pmgr+0xff8+1 is 0xff). A limit that nothing would enforce is refused
+            // too (stock divergence SD-155).
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET
-                if gpu.vbios_pwr_limits_not_tgp && params.len() >= 12 && params[0] == 1 =>
+                if params.len() >= 12
+                    && (!gpu.has_power_governor()
+                        || (gpu.vbios_pwr_limits_not_tgp && params[0] == 1)) =>
             {
                 status::NOT_SUPPORTED
             }
@@ -14859,7 +14913,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
-            // 0x20802087 `_nv058428rm` [A]: NV2080_CTRL_CMD_PERF_GET_ENGINE_UTILIZATION (12 bytes).
+            // 0x20802087 `_nv058428rm` [A]: NV2080_CTRL_CMD_PERF_GET_VID_ENG_PERFMON_SAMPLE (12 bytes).
+            CMD_PERF_GET_ENGINE_UTILIZATION if !gpu.uses_gsp_rm() => {
+                crate::rmapi::nvml_ctrl::perf_video_engine_sample(gpu, params)
+            }
             CMD_PERF_GET_ENGINE_UTILIZATION => {
                 if params.len() < 12 {
                     return status::INVALID_PARAM_STRUCT;
