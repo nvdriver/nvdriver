@@ -1695,6 +1695,95 @@ fn a_replaced_share_list_hides_the_inherited_one() {
     assert!(!server.may_dup_from(&stranger, dst, root, 0x101));
 }
 
+/// An owner tree plus two destination clients B and C, and a caller of another owner and process.
+fn share_fixture() -> (Server<4, 64>, AnyClass, Caller, u32, u32, u32, Caller) {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let owner = Caller { owner: 8, ..CALLER };
+    let root = subdevice_tree(&mut server, &mut objects, &owner);
+    let b = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let c = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let stranger = Caller {
+        owner: 9,
+        pid: 99,
+        ..CALLER
+    };
+    (server, objects, owner, root, b, c, stranger)
+}
+
+// A compose on an object starts from a copy of the active list (`clientShareResource_IMPL`), so an inherited REQUIRE
+// also withholds the rights the object composes on top.
+#[test]
+fn a_composed_grant_keeps_an_inherited_require() {
+    let (mut server, _objects, owner, root, b, c, stranger) = share_fixture();
+    // on the client handle: ALL may dup, as long as the destination is B
+    assert_eq!(
+        server.share_resource(&owner, root, root, 0, 1, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert_eq!(
+        server.share_resource(&owner, root, root, b, 3, 6, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, b, root, 0x101));
+    assert!(!server.may_dup_from(&stranger, c, root, 0x101));
+    // an ALL grant composed onto the subdevice does not admit C
+    assert_eq!(
+        server.share_resource(&owner, root, 0x101, 0, 1, 4, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, b, root, 0x101));
+    assert!(!server.may_dup_from(&stranger, c, root, 0x101));
+}
+
+// An object without a list of its own uses the nearest modified list on the way up (`rsAccessGetActiveShareList`),
+// a CLIENT grant included.
+#[test]
+fn an_unmodified_child_uses_the_list_of_its_parent() {
+    let (mut server, _objects, owner, root, b, c, stranger) = share_fixture();
+    assert_eq!(
+        server.share_resource(&owner, root, 0x100, b, 3, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, b, root, 0x100));
+    assert!(server.may_dup_from(&stranger, b, root, 0x101));
+    assert!(!server.may_dup_from(&stranger, c, root, 0x100));
+    assert!(!server.may_dup_from(&stranger, c, root, 0x101));
+}
+
+// The first compose revoke on an object copies the active list and then takes only the revoked rights away
+// (`rsShareListRemove`), so the inherited rights it does not name stay.
+#[test]
+fn a_compose_revoke_keeps_the_inherited_rights_it_does_not_name() {
+    let (mut server, _objects, owner, root, b, _c, stranger) = share_fixture();
+    assert_eq!(
+        server.share_resource(
+            &owner,
+            root,
+            root,
+            0,
+            1,
+            0,
+            ACCESS_DUP_OBJECT | ACCESS_DEBUG
+        ),
+        status::OK
+    );
+    assert_eq!(
+        server.share_resource(&owner, root, 0x101, 0, 1, 5, ACCESS_DEBUG),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, b, root, 0x101));
+    // revoking the dup right too leaves no right: the subdevice is no longer shared, the device still is
+    assert_eq!(
+        server.share_resource(&owner, root, 0x101, 0, 1, 5, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, b, root, 0x101));
+    assert!(server.may_dup_from(&stranger, b, root, 0x100));
+}
+
 // A REQUIRE policy of the source client's inherited list withholds its rights from that list's grants when the
 // caller does not meet it (`_rsAccessGetSharedRights`, rs_access_map.c): an inherited allow is not enough alone.
 #[test]
