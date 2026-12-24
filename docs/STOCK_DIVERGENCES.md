@@ -371,6 +371,35 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_topology_allowed`).
 - **Status:** open.
 
+### SD-108: GA10x page tables of a client VA space are freed only when a free covers their whole 512 MiB region
+- **Stock:** the MMU walker (`libraries/mmu/mmu_walk.c`) counts the valid, sparse, reserved and hybrid entries of each
+  page-table instance. After an unmap, sparsify or unsparsify it calls `_mmuWalkPdeRelease` on the entries it changed,
+  and that frees every sub-level whose counts reached zero and writes the parent entry invalid (or sparse). A table
+  that holds nothing does not outlive the operation that emptied it.
+- **nvdriver:** keeps no counts (it reads the tables back instead). `unsparsify_range`, which frees a sparse reservation,
+  frees tables only in a 512 MiB region the range covers whole, under a PD0 table in the VA space's list:
+  - Each slot whose Big and Small page tables are in the list is cleared and those tables are freed. A slot that points
+    to a table outside the list keeps it and is unmapped as before.
+  - When every slot was freed that way, the PD0 table is freed too and the 512 MiB entry cleared. One kept slot keeps
+    the PD0 table and the entry.
+
+  The freed tables stay allocated until the caller has flushed FB and invalidated the TLB
+  (`retire_detached_tables`); when that fails they stay allocated until a later sparse free or unmap of the same VA
+  space flushes and invalidates successfully and calls `retire_detached_tables`, or until the VA space is freed.
+  Other paths that flush and invalidate (DMA map and unmap through `sync_dma_vas`) do not retire them, so after a
+  failed invalidation the detached tables count as retained video memory until one of those. Every other table stays until the
+  VA space is destroyed: one emptied by an unmap, one under a region the free only partly covers, and one that is not
+  in the list.
+- **Why:** freeing a table any other time needs to know it is empty. Without counts that means reading all its
+  entries back through BAR1, which costs more than the table saves.
+- **Stock's likely reason:** guess: it keeps video memory free and lets a later reservation over the region be a single entry.
+- **Suspect it when:** kernel-side video memory (`kernel-side video memory: peak, in use at teardown` at unload)
+  grows with a workload that maps and unmaps without freeing its reservations, or a sparse reservation or free over
+  a region that was mapped before is much slower than over a fresh one.
+- **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`unsparsify_range`, `release_slot`, `detach_vas_page`,
+  `retire_detached_tables`), `src/nvidia/kernel/gsp_route.rs` (the callers of `unsparsify_range`).
+- **Status:** open.
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
@@ -1322,12 +1351,15 @@ a new entry starts at SD-26.
   version byte is always 0. The bytes of `0x2080013f` past `board699PartNumber`, which stock leaves alone, are zeroed.
   It compares two current blocks for the same part in every object, whatever state bit 2 says. Of overlapping blocks at
   different offsets, `PBL` takes the good one with the higher sequence byte at each point where the block before it
-  ended; `IMG` and `OBD` take the one whose offset comes up later in flash.
+  ended; `IMG` and `OBD` take the one whose offset had its first good block later in flash. A newer block for the same
+  offset replaces that block, but keeps its place in this order.
   `0x2080014b` takes the version from the object's first block alone: it answers when only a later block is damaged or
-  missing, and answers `OBJECT_NOT_FOUND` when the first one is. Of two current blocks for the same part it checks only
-  the checksums, compares sequence bytes modulo 256, and skips both when neither is good.
-  `0x20801322` on GV100 reports what the last activation read. Stock (`_nv037253rm`) also keeps a list that it loaded,
-  but after a failed read every call tries again, unless the object was found missing. Without an activation the
+  missing, and answers `OBJECT_NOT_FOUND` when the first one is. Of two current blocks for the same part it checks that
+  header bytes 9 to 15 are zero and the checksum (waived by state bit 3), but not every header field that stock checks.
+  It compares sequence bytes modulo 256, and skips both when neither is good.
+  `0x20801322` on GV100 reports the list in force (SD-111), or why the last activation read none. Stock
+  (`_nv037253rm`) also keeps a list that it loaded, but after a failed read every call tries again, unless the object
+  was found missing. Without an activation the
   answer is 0x56: with `runtime_engines=0` a device node opens all the same, where stock starts the GPU or fails the
   open. It is 0x56 too when the page allocator refuses the list, which fails the activation; stock's control asks only
   the InfoROM. For a list whose size word is too small, nvdriver answers 0x25 also when the flash lacks the rest of
@@ -1353,6 +1385,27 @@ a new entry starts at SD-26.
   `pick_chunk_covering`, `read_pbl_into`),
   `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`),
   `src/nvidia/src/rmapi/nvml_ctrl.rs` (`gp100_inforom_image_version`, `gp100_oem_board_info`).
+- **Status:** open.
+
+### SD-111: the first list of retired pages that has any stays in force until the GPU is removed
+- **Stock:** reads the list again at the first open after a last close, when it builds a new heap (`_nv044120rm`,
+  `_nv043851rm`). In persistence mode a last close keeps both. A system resume only unloads and loads the GPU
+  (`_nv000817rm`), so the heap and its list stay. There is no PCIe error handler (`nv-pci.c`), and no start while a file
+  is open (`nv.c`).
+- **nvdriver:** the runtime keeps running after the last close, so only an activation reads the list: at the first open,
+  at a resume, and at the open after a PCIe error. The last two can find clients that still hold memory. The first list
+  with pages then stays, whether a later read fails, finds no pages or finds others. Each page has one address for ECC
+  on and one for ECC off. Which of the two is kept back is chosen when the list is applied, and stays with it even if a
+  later activation reads another ECC state. A list without pages stays against a failed read, but a later list with
+  pages replaces it, also after a resume, where stock keeps its empty one: this only takes more pages out of use.
+  `0x20801322` always describes the list in force. A GPU that is added again after a removal starts without a list. The
+  Tesla P100 and older GPUs use the same code.
+- **Why:** dropping a page from the list lets the allocator hand out memory that is known to be bad.
+- **Stock's likely reason:** guess: its list lives as long as the heap that was built from it.
+- **Suspect it when:** a page added to the flash while the GPU is bound is still used, or missing from
+  `nvidia-smi -q -d PAGE_RETIREMENT`, after all files were closed, or old pages are listed after the flash changed. Or
+  a retired page is handed out, or the wrong one kept back, after a later activation read the ECC state differently.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`, `nv_rs_rmapi_gpu_add`).
 - **Status:** open.
 
 ## RM control translation

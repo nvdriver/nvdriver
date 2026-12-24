@@ -2248,21 +2248,60 @@ pub struct OsDescPin {
     pub status: u32,
     pub writable: bool,
     pub taken: bool,
+    /// Unique instance of the completed NVOS32 allocation, for failed copyout.
+    pub created_id: u64,
 }
 
 const _: () = {
     use core::mem::{offset_of, size_of};
-    assert!(size_of::<OsDescPin>() == 32);
+    assert!(size_of::<OsDescPin>() == 40);
     assert!(offset_of!(OsDescPin, address) == 0);
     assert!(offset_of!(OsDescPin, pages) == 8);
     assert!(offset_of!(OsDescPin, token) == 16);
     assert!(offset_of!(OsDescPin, status) == 24);
     assert!(offset_of!(OsDescPin, writable) == 28);
     assert!(offset_of!(OsDescPin, taken) == 29);
+    assert!(offset_of!(OsDescPin, created_id) == 32);
 };
 
 /// Decodes the user range from the copied ioctl packet before the node mutex is acquired.
 pub fn os_desc_prepin(escape: u32, top: &[u8]) -> Option<OsDescriptor> {
+    // NVOS32 AllocOsDesc carries an application VA, not an OS page token.
+    // Only accept a complete virtual-address request for cached PCI memory.
+    if escape == super::escape::RM_VID_HEAP_CONTROL {
+        if top.len() != 0xb8 || word(top, 8) != 27 || word(top, 0x50) != 0 {
+            return None;
+        }
+        let attr = word(top, 0x34);
+        let attr2 = word(top, 0x38);
+        let address = quad(top, 0x40);
+        let limit = quad(top, 0x48);
+        if address == 0
+            || address & (PAGE_4K - 1) != 0
+            || limit == 0
+            || (attr >> 25) & 3 != 1
+            || !matches!(attr >> 29, 1 | 5)
+            || (attr >> 27) & 3 == 2
+        {
+            return None;
+        }
+        let pages = 1 + limit / PAGE_4K;
+        address.checked_add(pages.checked_mul(PAGE_4K)?)?;
+        // Pin for writing unless both CPU and GPU access are read-only.
+        let protection = (attr2 >> 22) & 3;
+        if protection == 1 {
+            return None;
+        }
+        return Some(OsDescriptor {
+            address,
+            pages,
+            writable: protection & 1 == 0,
+            gpu_cacheable: (attr2 >> 2) & 3 == 1,
+            unprotected: (attr2 >> 25) & 3 == 2,
+            pages_accepted: true,
+            empty: false,
+        });
+    }
     if escape != super::escape::RM_ALLOC_MEMORY
         || top.len() < 40
         || word(top, 12) != CLASS_OS_DESCRIPTOR
@@ -11066,6 +11105,50 @@ mod tests {
         // Unrelated GPU 8 sees no retired pages from GPU 7.
         table.ensure_video_cache(8).unwrap();
         assert_eq!(table.video_cache_len, 0);
+    }
+
+    /// Pages that a client holds when a list names them stay with that client. After the free they
+    /// are not handed out again.
+    #[test]
+    fn held_pages_that_become_retired_are_not_handed_out_after_the_free() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x3f_ffff,
+        };
+        let whole = Extent {
+            base: 0,
+            last: region.last,
+        };
+        // The retired page is all of the client's memory, its first page, one inside or its last.
+        for (bytes, retired) in [
+            (0x1000, 0),
+            (0x20_0000, 0),
+            (0x20_0000, 0x1_2000),
+            (0x20_0000, 0x1f_f000),
+        ] {
+            let mut table: Table = Table::new();
+            table.set_retired_pfns(7, &[]).unwrap();
+            let object = video_object(7, 1, 0, bytes, 0);
+            table.insert(object).unwrap();
+            assert_eq!(table.video_heap_stats(7, whole).unwrap().0, bytes);
+            table
+                .set_retired_pfns(7, &[(retired >> 12) as u32])
+                .unwrap();
+            assert_eq!(table.video_heap_stats(7, whole).unwrap().0, bytes);
+            assert_eq!(table.remove(1, 1), Some(object));
+            assert_eq!(table.video_heap_stats(7, whole).unwrap().0, 0x1000);
+            // Take everything that is left, in the 64 KiB blocks that a small request gets.
+            let mut handle = 2;
+            while let Ok(granted) =
+                table.video_alloc(7, &mut make_video_block(0x1000, 0, 0, 0), &region)
+            {
+                assert_ne!(granted.offset >> 16, retired >> 16);
+                let object = video_object(7, handle, granted.offset, granted.size, 0);
+                table.insert(object).unwrap();
+                handle += 1;
+            }
+            assert_eq!(handle, 2 + 63);
+        }
     }
 
     #[test]

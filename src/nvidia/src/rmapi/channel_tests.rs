@@ -59,6 +59,7 @@ pub(super) struct RecordingEngine {
     pub buffers: Vec<ContextBuffer>,
     /// The call with this name fails with the status.
     pub fail: Option<(&'static str, NvStatus)>,
+    pub gr_reset: bool,
     pub scrub_rebuild_runlist: Option<u32>,
     pub runlist_prefix: usize,
     pub timeslice: Option<(u8, u8)>,
@@ -94,6 +95,7 @@ impl Default for RecordingEngine {
             words: BTreeMap::new(),
             buffers: Vec::new(),
             fail: None,
+            gr_reset: false,
             scrub_rebuild_runlist: None,
             runlist_prefix: 0,
             timeslice: None,
@@ -375,6 +377,9 @@ impl Engine for RecordingEngine {
             u8::from(wait)
         ));
         self.result("preempt")
+    }
+    fn gr_reset_in_flight(&self, _: u32) -> bool {
+        self.gr_reset
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.log.push(format!(
@@ -3680,6 +3685,35 @@ fn rc_retry_delivers_the_latest_recovery_record() {
     assert_eq!(world.os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
 }
 
+/// A channel whose disable failed can be loaded again after the preempt. The recovery does not
+/// confirm the stop of its group: nothing is unbound, and a later recovery completes it.
+#[test]
+fn rc_recovery_keeps_a_channel_whose_disable_failed() {
+    let mut world = f17_world();
+    let channel = world.id(CH0);
+    let unbind = format!("unbind ch={channel:x}");
+    let recover = |world: &mut World| {
+        let channels = &mut world.node.classes.channels;
+        let faulted = channels.channel(world.client, CH0).unwrap();
+        world.engine.take();
+        let recovered = channels.rc_recover_by_instance(
+            &mut world.engine,
+            &mut world.os,
+            faulted.gpu,
+            faulted.instance.address,
+            31,
+            1,
+        );
+        assert!(recovered.is_some());
+        let in_use = channels.group(world.client, TSG).unwrap().in_use;
+        (world.engine.take().contains(&unbind), in_use)
+    };
+    world.engine.fail = Some(("disable", NvStatus(0x65)));
+    assert_eq!(recover(&mut world), (false, true));
+    world.engine.fail = None;
+    assert_eq!(recover(&mut world), (true, false));
+}
+
 #[test]
 fn schedule_pending_submission_timeout_keeps_bindings_until_recovery() {
     let mut world = World::new();
@@ -3766,6 +3800,42 @@ fn schedule_pending_submission_timeout_keeps_bindings_until_recovery() {
     assert!(log_recover.iter().any(|l| l.starts_with("runlist-submit")));
     // Retry did not re-bind or re-enable already bound channel.
     assert!(!log_recover.iter().any(|l| l.starts_with("bind")));
+}
+
+/// The fence of a GR reset is for the runlist that the group gets. An emptied group still has its
+/// old copy runlist in the record, and the schedule of its next channel moves it to runlist 0.
+#[test]
+fn an_emptied_copy_group_waits_for_the_gr_reset_before_runlist_0() {
+    let mut world = World::new();
+    let params = group_params(0, SPACE, 0xb);
+    assert_eq!(
+        world
+            .alloc(DEVICE, COPY_TSG, channel::CLASS_GROUP, &params)
+            .0,
+        0
+    );
+    let first = ChannelParams::workload(0, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH0, &first).0, 0);
+    let copy = 0xbu32.to_le_bytes();
+    let bound = world.control(CH0, channel::CMD_CHANNEL_BIND, &copy);
+    assert_eq!(bound.0, 0);
+    assert_eq!(world.free(CH0), 0);
+    let next = ChannelParams::workload(1, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH1, &next).0, 0);
+    let client = world.client;
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(client, CH1, true));
+
+    world.engine.take();
+    world.engine.gr_reset = true;
+    let schedule = |world: &mut World| world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0;
+    let result = schedule(&mut world);
+    let log = world.engine.take();
+    assert_eq!(result, status::BUSY_RETRY.0, "{log:?}");
+    assert!(log.is_empty(), "{log:?}");
+    world.engine.gr_reset = false;
+    assert_eq!(schedule(&mut world), 0);
+    assert_eq!(world.engine.take().last().unwrap(), "runlist-submit rl=0");
 }
 
 #[test]

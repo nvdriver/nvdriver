@@ -128,7 +128,9 @@ struct nv_rs_os_desc_pin {
     u32 status;
     bool writable;
     bool taken;
+    u64 created_id;
 };
+extern void nv_rs_rmapi_rollback_os_desc(void *node, u32 client, u32 handle, u64 created_id);
 extern size_t nv_rs_rmapi_state_size(void);
 extern size_t nv_rs_rmapi_state_align(void);
 extern int nv_rs_rmapi_init(void *node);
@@ -12335,6 +12337,62 @@ static noinline int nv_rs_rmapi_hint_for_build_version(u64 file_owner, u32 comma
     }
 }
 
+/* Secure the output before RM can allocate a new handle. A fixed NVOS32
+ * reply can straddle two pages. Keep GUP and copyout outside the node lock.
+ */
+struct nv_rs_desc_reply {
+    struct page *pages[2];
+    unsigned int count;
+    size_t offset;
+};
+
+static int nv_rs_desc_reply_pin(struct nv_rs_desc_reply *reply, void __user *user, size_t size)
+{
+    unsigned long start = (unsigned long)user;
+    unsigned int count;
+    long got;
+
+    if (!size || size > PAGE_SIZE || !access_ok(user, size))
+        return -EFAULT;
+    reply->offset = offset_in_page(start);
+    count = DIV_ROUND_UP(reply->offset + size, PAGE_SIZE);
+    mmap_read_lock(current->mm);
+    got = nv_rs_pin_user_pages(start & PAGE_MASK, count, FOLL_WRITE, reply->pages);
+    mmap_read_unlock(current->mm);
+    if (got != count) {
+        if (got > 0)
+            unpin_user_pages(reply->pages, got);
+        return -EFAULT;
+    }
+    reply->count = count;
+    return 0;
+}
+
+static bool nv_rs_desc_reply_copy(struct nv_rs_desc_reply *reply, void __user *user,
+                                  const u8 *top, size_t size)
+{
+    struct page *mapped[2];
+    long got;
+    bool same;
+
+    /* Pins preserve pages, not their VA. Do not copy even the first part
+     * of the reply if a concurrent remap replaced either page. */
+    mmap_read_lock(current->mm);
+    got = nv_rs_pin_user_pages((unsigned long)user & PAGE_MASK, reply->count, FOLL_WRITE, mapped);
+    same = got == reply->count && mapped[0] == reply->pages[0] &&
+           (got == 1 || mapped[1] == reply->pages[1]);
+    /* MADV_DONTNEED may discard a PTE under the shared mmap lock.
+     * Write through the VA without faulting a missing page back in. */
+    if (same && copy_to_user_nofault(user, top, size))
+        same = false;
+    mmap_read_unlock(current->mm);
+    if (got > 0)
+        unpin_user_pages(mapped, got);
+    unpin_user_pages(reply->pages, reply->count);
+    reply->count = 0;
+    return same;
+}
+
 /* RM_ALLOC (0x2b) and RM_CONTROL (0x2a): the class or control command a request block names and
  * the RM status it carries; false for other requests and short blocks. */
 static bool nv_rs_rmapi_rm_op_status(u32 command, const u8 *top, u32 size, u32 *id, u32 *st)
@@ -12361,6 +12419,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     struct nv_rs_xfer xfer;
     struct nv_rs_rmapi_write writes[3];
     struct nv_rs_os_desc_pin pp = {0};
+    struct nv_rs_desc_reply desc_reply = {0};
     size_t build_reservation = SIZE_MAX;
     void __user *user;
     u8 top_buf[96];
@@ -12378,13 +12437,14 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     u32 gpu_access;
     int result, step = 0;
 
-    BUILD_BUG_ON(sizeof(struct nv_rs_os_desc_pin) != 32);
+    BUILD_BUG_ON(sizeof(struct nv_rs_os_desc_pin) != 40);
     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, address) != 0);
     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, pages) != 8);
     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, token) != 16);
     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, status) != 24);
     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, writable) != 28);
     BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, taken) != 29);
+    BUILD_BUG_ON(offsetof(struct nv_rs_os_desc_pin, created_id) != 32);
 
     result = nv_rs_plan(command, argument, NULL, &request);
     if (result == 1) {
@@ -12610,8 +12670,14 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             }
         }
     }
-    if (nv_rs_rmapi_os_desc_request(request.command, top, request.size, &pp))
+    if (nv_rs_rmapi_os_desc_request(request.command, top, request.size, &pp)) {
         pp.status = nv_rs_rmapi_os_lock_user_pages(pp.address, pp.pages, pp.writable, &pp.token);
+        /* Rejections need only ordinary copyout, including to writable I/O mappings.
+         * Successful imports must secure the reply before RM can take the token. */
+        if (request.command == 0x4a && !pp.status &&
+            nv_rs_desc_reply_pin(&desc_reply, user, request.size))
+            pp.status = NV_RS_STATUS_INVALID_ADDRESS;
+    }
     result = nv_rs_rmapi_hint_for_build_version(file_owner, request.command, top, request.size);
     if (result)
         goto out;
@@ -12750,9 +12816,16 @@ copy_top:
     }
     /* As nvidia_ioctl: the block goes back whatever the result is. A dma-buf fd it carries is
      * installed only if it arrived. */
-    if (copy_to_user(user, top, request.size)) {
+    if (desc_reply.count ? !nv_rs_desc_reply_copy(&desc_reply, user, top, request.size) :
+                           copy_to_user(user, top, request.size)) {
         result = -EFAULT;
         reply_copied = false;
+        if (pp.created_id) {
+            nv_rs_rmapi_lock_acquire();
+            nv_rs_rmapi_rollback_os_desc(nv_rs_rmapi_state, *(u32 *)top,
+                                         *(u32 *)(top + 0x28), pp.created_id);
+            mutex_unlock(&nv_rs_rmapi_lock);
+        }
         nv_rs_dmabuf_publish_fd(&dmabuf_pending, false);
     } else {
         nv_rs_dmabuf_publish_fd(&dmabuf_pending, true);
@@ -12763,6 +12836,8 @@ out:
         nv_rs_rmapi_finish_build_version(build_reservation, reply_copied ? build_major : 0);
         mutex_unlock(&nv_rs_rmapi_lock);
     }
+    if (desc_reply.count)
+        unpin_user_pages(desc_reply.pages, desc_reply.count);
     if (pp.token && !pp.taken)
         nv_rs_rmapi_os_unlock_user_pages(pp.token);
     kvfree(nested);
