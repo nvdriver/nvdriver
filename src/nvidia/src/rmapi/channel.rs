@@ -3441,7 +3441,7 @@ impl<A: RmAlloc> Table<A> {
             gpu: request.gpu,
             id,
             cid,
-            runlist: if inherit_runlist { group.runlist } else { 0 },
+            runlist: group.runlist,
             runlist_set: inherit_runlist,
             runqueue,
             veid,
@@ -3530,11 +3530,16 @@ impl<A: RmAlloc> Table<A> {
         if result != status::OK {
             return result;
         }
-        if let Some(channel) = self.channel_mut(client, handle) {
-            channel.bound = true;
-            channel.set_enabled(true);
-            channel.on_runlist = true;
-            channel.enable_staged = true;
+        if let Some(ch) = self.channel_mut(client, handle) {
+            ch.bound = true;
+            ch.set_enabled(true);
+            ch.on_runlist = true;
+            ch.enable_staged = true;
+            ch.runlist_set = true;
+        }
+        if let Some(group) = self.group_mut(client, channel.group) {
+            group.runlist = channel.runlist;
+            group.runlist_assigned = true;
         }
         self.submit_runlist(engine, channel.gpu, channel.runlist)
     }

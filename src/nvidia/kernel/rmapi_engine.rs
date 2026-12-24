@@ -16200,7 +16200,16 @@ impl LiveEngine {
         let mut i = 0usize;
         while i < self.pending_promote_rollbacks.len() {
             let rec = self.pending_promote_rollbacks.as_slice()[i];
-            let can_replay = if rec.runlist != 0 && rec.runlist < 32 {
+            let can_replay = if rec.runlist == 0 {
+                if (preempted_mask & 1) != 0 {
+                    true
+                } else if self.disable_and_preempt_gr0_raw().is_ok() {
+                    preempted_mask |= 1;
+                    true
+                } else {
+                    false
+                }
+            } else if rec.runlist < 32 {
                 let rl_bit = 1u32 << rec.runlist;
                 if (preempted_mask & rl_bit) != 0 {
                     true
@@ -16211,7 +16220,7 @@ impl LiveEngine {
                     false
                 }
             } else {
-                true
+                false
             };
             if can_replay && self.try_apply_promote_rollback(rec) {
                 let last = self.pending_promote_rollbacks.len() - 1;
@@ -16219,6 +16228,20 @@ impl LiveEngine {
                 let _ = self.pending_promote_rollbacks.pop();
             } else {
                 i += 1;
+            }
+        }
+        if (preempted_mask & 1) != 0
+            && (exclude_sched_mask & 1) == 0
+            && !self.has_pending_gr0_promote_rollback()
+            && self.pending_zcull_rollback.is_none()
+        {
+            if let Some(was_disabled) = self.pending_gr0_sched_restore {
+                if self.write_gr0_sched_bit_direct(was_disabled).is_err() && request_poll_on_err {
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if self.gpu_id != 0 {
+                        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+                    }
+                }
             }
         }
         let _ = self.restore_unblocked_non_gr_sched(exclude_sched_mask, request_poll_on_err);
