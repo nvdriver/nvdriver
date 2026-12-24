@@ -6048,6 +6048,10 @@ static void kms_dp_clear_disconnected(struct nv_rs_kms_device *d, u32 dpy) {{ (v
 static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 skip) {{
     (void)d; (void)hs; (void)skip; return true;
 }}
+static bool kms_is_evo(const struct nv_rs_kms_device *d) {{ (void)d; return false; }}
+static int kms_hw_commit_head_evo(struct nv_rs_kms_device *d, const struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)c; return 0;
+}}
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d; (void)hs; (void)dpy; }}
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return true; }}
 static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy) {{ (void)d; (void)h; (void)dpy; return true; }}
