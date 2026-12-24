@@ -5775,18 +5775,28 @@ int main(void) {{
     assert(f.devices[0].in_use && f.devices[0].kms_dev == NULL);
     assert(mock_root_live == 0);
 
-    /* Same-file cross-GPU conflict: if a slot for rm_device_id = 1 was bound
-     * to GPU 0x20 during offline positional fallback, a second ALLOC_DEVICE
-     * for rm_device_id = 1 on the same file once RM answers (mapping 1 -> 0x10)
-     * is rejected with -EINVAL so one file never aliases two GPUs under one id. */
+    /* No GPU answers and there are two: neither is opened by position. */
     memset(&f, 0, sizeof(f));
     f.next_handle = 1U;
     mock_rm_answer_mask = 0U;
+    for (u32 id = 0U; id < 2U; id++) {{
+        memset(buf, 0, sizeof(buf));
+        req->rm_device_id = id;
+        assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODATA);
+        assert(!f.devices[0].in_use && mock_root_live == 0);
+    }}
+
+    /* Same-file cross-GPU conflict: if a slot for rm_device_id = 1 was bound
+     * to GPU 0x20, a second ALLOC_DEVICE for rm_device_id = 1 on the same file
+     * after RM renumbered (mapping 1 -> 0x10) is rejected with -EINVAL so one
+     * file never aliases two GPUs under one id. */
+    mock_rm_answer_mask = 0x3U;
+    mock_rm_inst[0] = 0U;
+    mock_rm_inst[1] = 1U;
     memset(buf, 0, sizeof(buf));
     req->rm_device_id = 1U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
     assert(f.devices[0].in_use && f.devices[0].gpu_id == 0x20U);
-    mock_rm_answer_mask = 0x3U;
     mock_rm_inst[0] = 1U;
     mock_rm_inst[1] = 0U;
     memset(buf, 0, sizeof(buf));
@@ -5811,7 +5821,11 @@ int main(void) {{
         perm_rm_inst_fn = extract_function(src, "static int kms_device_perm_rm_inst(")
         grant_fn = extract_function(src, "static int kms_grant_permissions(")
         revoke_fn = extract_function(src, "static int kms_revoke_permissions(")
-        publish_fn = extract_function(src, "static int kms_publish_perm_grant_fd(")
+        publish_fn = (
+            extract_function(src, "static void kms_settle_grant_fd(")
+            + "\n"
+            + extract_function(src, "static int kms_publish_perm_grant_fd(")
+        )
         acquire_fn = extract_function(src, "static long nv_rs_modeset_acquire_permissions(")
 
         harness = f"""
@@ -5891,10 +5905,16 @@ static void fput(struct file *filp) {{ (void)filp; }}
 static bool mock_rm_answers = true;
 static u32 mock_rm_resolved = 3U;
 static u32 mock_enum_fallback = 0U;
-static int kms_resolve_rm_device_instance(u32 h_client, u32 gpu_id, u32 *out_inst, u32 *out_sub) {{
-    (void)h_client; (void)gpu_id;
-    if (out_sub) *out_sub = 0U;
-    *out_inst = mock_rm_answers ? mock_rm_resolved : mock_enum_fallback;
+static bool kms_rm_query_device_instance(u32 h_client, u32 gpu_id, u32 *out_inst, u32 *out_sub) {{
+    (void)gpu_id; (void)out_sub;
+    if (h_client == 0U || !mock_rm_answers)
+        return false;
+    *out_inst = mock_rm_resolved;
+    return true;
+}}
+static int kms_find_device_instance_strict(u32 gpu_id, u32 *out_inst) {{
+    (void)gpu_id;
+    *out_inst = mock_enum_fallback;
     return 0;
 }}
 
@@ -5962,6 +5982,20 @@ int main(void) {{
 
     mock_files[1].f_op = &nv_rs_modeset_fops;
     mock_files[1].private_data = &grant_file;
+
+    /* 0. A query that fails on a client refuses the grant and latches nothing;
+     * a device without a client keeps the enumeration index. */
+    mock_rm_answers = false;
+    assert(kms_grant_permissions(&dev_a, 0x99ULL, gfd, 1U, 2U) == -ENODATA);
+    assert(!dev_a.perm_rm_inst_latched && last_grant_rm_dev == 0xffffffffU);
+    assert(atomic_read(&grant_file.fd_role) == NV_RS_FD_ROLE_FRESH);
+    {{
+        struct nv_rs_kms_device no_client = {{ .gpu_id = 0x20U }};
+
+        mock_enum_fallback = 1U;
+        assert(kms_revoke_permissions(&no_client, 0x99ULL, 1U, 2U) == 0);
+        assert(no_client.perm_rm_inst_latched && last_revoke_rm_dev == 1U);
+    }}
 
     /* 1. Grant on GPU 0x10 while RM reports deviceInstance = 3 latches key 3
      * and binds grant_file->grant_gpu_id = 0x10. */

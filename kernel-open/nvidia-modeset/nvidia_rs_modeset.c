@@ -9398,17 +9398,18 @@ static int kms_open_for_rm_device(u32 rm_device_id,
 	/* A client names its device by RM's deviceInstance, the number the grant
 	 * paths key by (kms_grant_permissions) and the display session binds its
 	 * 0x0080 device to. Where RM answers for at least one GPU that number
-	 * decides; the enumeration index stands in only when RM does not answer
-	 * for any attached GPU (offline unit-test mocks). Root-client allocation
-	 * failure propagates rather than degrading into positional fallback. */
+	 * decides. When RM answers for none, the enumeration index stands in only
+	 * for a sole GPU: with several it could open another one. Root-client
+	 * allocation failure propagates. */
 	match_rc = kms_gpu_id_for_rm_instance(gpu_ids, count, rm_device_id, &gpu_id);
 	if (match_rc == 0)
 		return kms_open_device(gpu_id, out_dev);
 	if (match_rc != -ENOENT && match_rc != -ENODATA)
 		return match_rc;
 	if (match_rc == -ENODATA && rm_device_id < count) {
-		gpu_id = gpu_ids[rm_device_id];
-		return kms_open_device(gpu_id, out_dev);
+		if (count > 1)
+			return match_rc;
+		return kms_open_device(gpu_ids[0], out_dev);
 	}
 	if (!virtual_display)
 		return 0;
@@ -9424,7 +9425,9 @@ static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
 
 /* Resolve and latch a KMS device's permission-table RM device key once so
  * kms_grant_permissions and kms_revoke_permissions always address the exact
- * same key across the lifetime of `dev`. */
+ * same key across the lifetime of `dev`. The enumeration index is the key only
+ * of a device without an RM client, for which RM never answers; a query that
+ * failed on a client is refused, not latched. */
 static int kms_device_perm_rm_inst(struct nv_rs_kms_device *dev, u32 *out_inst)
 {
 	u32 resolved = 0;
@@ -9436,10 +9439,13 @@ static int kms_device_perm_rm_inst(struct nv_rs_kms_device *dev, u32 *out_inst)
 		*out_inst = READ_ONCE(dev->perm_rm_inst);
 		return 0;
 	}
-	rc = kms_resolve_rm_device_instance(dev->h_client, dev->gpu_id,
-					    &resolved, NULL);
-	if (rc != 0)
-		return rc;
+	if (!kms_rm_query_device_instance(dev->h_client, dev->gpu_id, &resolved, NULL)) {
+		if (dev->h_client != 0)
+			return -ENODATA;
+		rc = kms_find_device_instance_strict(dev->gpu_id, &resolved);
+		if (rc != 0)
+			return rc;
+	}
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	if (!dev->perm_rm_inst_latched) {
 		WRITE_ONCE(dev->perm_rm_inst, resolved);
@@ -10058,6 +10064,13 @@ static void nv_rs_modeset_signal_unicast_file(struct file *ev_filp)
 	mutex_unlock(&ev_f->lock);
 }
 
+/* Settles the role of a grant fd reserved for a grant on `gpu_id` that ended with `rc`. */
+static void kms_settle_grant_fd(struct nv_rs_modeset_file *grant_f, u32 gpu_id, int rc)
+{
+	grant_f->grant_gpu_id = rc == 0 ? gpu_id : 0U;
+	atomic_set(&grant_f->fd_role, rc == 0 ? NV_RS_FD_ROLE_GRANT_PERM : NV_RS_FD_ROLE_FRESH);
+}
+
 static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
 				     u32 rm_dev_id, u32 gpu_id, u32 perm_type,
 				     const u8 *payload)
@@ -10084,13 +10097,7 @@ static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	rc = nv_rs_nvkms_perm_grant(owner_id, owner_dev_handle, rm_dev_id,
 				    (u64)(uintptr_t)grant_f, perm_type, payload, 0u);
-	if (rc == 0) {
-		grant_f->grant_gpu_id = gpu_id;
-		atomic_set(&grant_f->fd_role, NV_RS_FD_ROLE_GRANT_PERM);
-	} else {
-		grant_f->grant_gpu_id = 0U;
-		atomic_set(&grant_f->fd_role, NV_RS_FD_ROLE_FRESH);
-	}
+	kms_settle_grant_fd(grant_f, gpu_id, rc);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	fput(filp);
 	return rc;
@@ -11724,13 +11731,7 @@ static long nv_rs_modeset_grant_permissions(struct nv_rs_modeset_file *f,
 					    (u64)(uintptr_t)grant_f, perm_type, req_buf + 0x0c,
 					    via_sub_owner ? 1u : 0u);
 	}
-	if (rc == 0) {
-		grant_f->grant_gpu_id = dev->gpu_id;
-		atomic_set(&grant_f->fd_role, NV_RS_FD_ROLE_GRANT_PERM);
-	} else {
-		grant_f->grant_gpu_id = 0U;
-		atomic_set(&grant_f->fd_role, NV_RS_FD_ROLE_FRESH);
-	}
+	kms_settle_grant_fd(grant_f, dev ? dev->gpu_id : 0U, rc);
 	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	fput(filp);
