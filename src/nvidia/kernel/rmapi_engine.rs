@@ -2564,7 +2564,9 @@ impl LiveEngine {
         pci_write32_checked(self.pci, offset, value)
     }
 
-    /// Evicts system-memory lines of this GPU's L2 before the pages behind them go away. In
+    /// Evicts system-memory lines of this GPU's L2 before the pages behind them go away
+    /// (stock `_memdescFreeInternal` / `memdescFree`) or before mapping GPU-cacheable external
+    /// system memory into UVM (stock `_nv046777rm` -> `_nv041642rm` -> `kmemsysCacheOp`). In
     /// stock (OGKM 580.178.04 [D]) `_memdescFreeInternal` (`mem_desc.c`, reached from
     /// `memdescFree`) runs `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_INVALIDATE)` for a
     /// GPU-cached system-memory descriptor, and `kmemsysCacheOp_GM200` promotes it to an evict:
@@ -2574,9 +2576,8 @@ impl LiveEngine {
     /// `0x2080130e` with flags `0x1d` reaches the three registers in that order.
     ///
     /// Stock goes on to the next register after one times out; so does this, and it returns the
-    /// first failure. Stock waits up to `GPU_TIMEOUT_DEFAULT` and frees the pages whatever the
-    /// status; here each register gets 10,000 reads (stock divergence SD-70). A failure is
-    /// logged here, on the engine that owns `pci`, and the caller frees the pages anyway.
+    /// first failure. Stock waits up to `GPU_TIMEOUT_DEFAULT`; here each register gets 10,000
+    /// reads (stock divergence SD-70). A failure is logged here, on the engine that owns `pci`.
     ///
     /// Ok when this engine does not own `gpu` (a GSP GPU has no live engine, a retired one has
     /// no register lease): there is nothing to evict through.
@@ -2592,7 +2593,7 @@ impl LiveEngine {
         if let Err(st) = first {
             crate::ga10x_gsp::error(
                 self.pci,
-                b"sysmem release: GPU L2 eviction failed\0",
+                b"sysmem: GPU L2 eviction failed\0",
                 u64::from(st.0),
                 0,
                 0,
@@ -6557,6 +6558,7 @@ impl LiveEngine {
         }
         self.active = true;
         self.arm_pgraph_irq();
+        self.start_pex_util_counters();
         self.enable_replayable_fault_buffer();
         self.init_scrub_ce(runlists);
         if !use_dynamic_bar1 {
@@ -8888,7 +8890,19 @@ impl LiveEngine {
             self.gr_ctx_vram = ctx_vram;
         }
         self.active = true;
+        self.start_pex_util_counters();
         Ok(())
+    }
+
+    /// Lets the PCIe throughput counters run. A failure does not stop the activation: `0x20801819` then answers
+    /// NOT_SUPPORTED.
+    fn start_pex_util_counters(&self) {
+        nv_rs_core::rmapi::providers::bif::start_pex_util_counters(
+            |register| self.pci_read32_checked(u64::from(register)),
+            |register, value| {
+                let _ = self.pci_write32_checked(u64::from(register), value);
+            },
+        );
     }
 
     /// Configures MIG hardware capability based on GPU architecture family:
@@ -16166,6 +16180,34 @@ mod tests {
         );
     }
 
+    /// The PMU firmware of stock sets bit 0 of `0x88a44` on GM107 to GV100; the activation does it here.
+    #[test]
+    fn the_activation_starts_the_pcie_throughput_counters() {
+        const CONTROL: u64 = 0x88a44;
+        let writes = |chip: Option<ChipId>, word: u32| {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.plain_regs.insert(CONTROL, word));
+            let mut pool = LiveEnginePool::new();
+            if let Some(chip) = chip {
+                let profile = legacy_hal::chip::profile_for_chip(chip);
+                let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
+                assert_eq!(active, Ok(()));
+            } else {
+                activate_gv100(&mut pool, &mock, &RmTable::new_in());
+            }
+            pool.clear_and_free();
+            mock.with(|m| m.reg_writes.iter().filter(|w| w.0 == CONTROL).map(|w| w.1).collect::<Vec<_>>())
+        };
+        for chip in [Some(ChipId::Gm107), Some(ChipId::Gm204), Some(ChipId::Gp100), Some(ChipId::Gp104), None] {
+            assert_eq!(writes(chip, 0), [1], "{chip:?}");
+            assert_eq!(writes(chip, 0x100), [0x101], "{chip:?}");
+            // running already, or the read gives a fault word
+            for word in [1, u32::MAX, 0xbadf_5040] {
+                assert_eq!(writes(chip, word), [], "{chip:?} {word:#x}");
+            }
+        }
+    }
+
     /// [`open_tsg_on`] for NV2080_ENGINE_TYPE_GR0, on runlist 0.
     fn open_tsg(
         table: &mut RmTable,
@@ -22193,7 +22235,9 @@ mod tests {
             objects: &[(u32, u32, u32)],
         ) -> nv_rs_core::uvm::interface_dispatch::BridgeOwner {
             use nv_rs_core::rmapi::server::{Alloc, Caller, NoObjects};
-            let caller = Caller { owner: 1, pid: 0, admin: true, gpu_access: 1, pinned: false };
+            // The process the kernel-unit `nv_rs_os_tgid` names, so a bridge call made here may use the client.
+            let pid = std::process::id();
+            let caller = Caller { owner: 1, pid, admin: true, gpu_access: 1, pinned: false };
             let mut root = Alloc { root: client, parent: 0, new: client, class: 0x41, flags: 0 };
             assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects), status::OK);
             for &(parent, handle, class) in objects {
@@ -22201,9 +22245,9 @@ mod tests {
                 node.server.alloc_internal_resource(client, parent, &mut handle, class).unwrap();
             }
             nv_rs_core::uvm::interface_dispatch::BridgeOwner {
-                pid: 0,
+                pid,
                 admin: true,
-                client_pid: 0,
+                client_pid: pid,
                 object_id: 0,
             }
         }
@@ -23891,7 +23935,11 @@ mod tests {
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
     #[test]
     fn uvm_bind_channel_resources_ffi_rejects_system_root_before_context_binding() {
-        use crate::uvm_interface_ffi::{nv_rs_uvm_iface_bind_channel_resources, test_iface_registry};
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_bind_channel_resources, nv_rs_uvm_iface_retain_channel_instance,
+            test_iface_registry,
+        };
+        use core::ptr::null_mut;
         use nv_rs_core::uvm::interface_dispatch::NV_ERR_NOT_SUPPORTED;
 
         use nv_rs_core::rmapi::{
@@ -23928,10 +23976,23 @@ mod tests {
             unsafe { nv_rs_uvm_iface_bind_channel_resources(channel, &1, &0x4000, 1) },
             NV_ERR_NOT_SUPPORTED.0
         );
+        // Neither channel table holds this handle, so there is nothing to submit through. Only the
+        // 620 layouts tell stock UVM otherwise; there the retain fails and leaves no handle.
+        let (mut retained, mut token) = (0, null_mut());
+        let st = unsafe {
+            nv_rs_uvm_iface_retain_channel_instance(
+                vas, client, dev, &mut retained, null_mut(), null_mut(), null_mut(), null_mut(), null_mut(), null_mut(), null_mut(),
+                null_mut(), null_mut(), &mut token, null_mut(), null_mut(), null_mut(), null_mut(), null_mut(),
+            )
+        };
+        let refused = cfg!(nv_rs_uvm_abi_620);
+        assert_eq!(st, if refused { status::INVALID_CHANNEL.0 } else { status::OK.0 });
+        assert_eq!(retained == 0, refused);
+        assert!(token.is_null());
         // A handle stored by a caller the server does not let share the object is refused first.
         let stranger = unsafe {
             test_iface_registry()
-                .retain_channel(vas, client, dev, nv_rs_core::uvm::interface_dispatch::BridgeOwner::default())
+                .retain_channel(vas, client, dev, nv_rs_core::uvm::interface_dispatch::BridgeOwner { pid: 0, admin: false, ..owner })
                 .unwrap()
         };
         assert_eq!(

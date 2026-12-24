@@ -319,7 +319,7 @@ pub const CMD_GPU_GET_ENCODER_STATS: u32 = 0x2080_016d;
 pub const CMD_GPU_GET_FBC_STATS: u32 = 0x2080_017b;
 pub const CMD_THERMAL_SYSTEM_EXECUTE_V2: u32 = 0x2080_0513;
 pub const CMD_BUS_GET_PCIE_ERROR_COUNTERS: u32 = 0x2080_1813;
-pub const CMD_BUS_GET_PCIE_THROUGHPUT: u32 = 0x2080_1819;
+pub const CMD_BUS_GET_PEX_UTIL_COUNTERS: u32 = 0x2080_1819;
 pub const CMD_PERF_GET_ENGINE_UTILIZATION: u32 = 0x2080_2087;
 pub const CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS: u32 = 0x2080_a080;
 pub const CMD_PERF_GET_UTILIZATION_V2: u32 = 0x2080_a097;
@@ -514,7 +514,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     CMD_GPU_GET_FBC_STATS,
     CMD_THERMAL_SYSTEM_EXECUTE_V2,
     CMD_BUS_GET_PCIE_ERROR_COUNTERS,
-    CMD_BUS_GET_PCIE_THROUGHPUT,
+    CMD_BUS_GET_PEX_UTIL_COUNTERS,
     CMD_PERF_GET_ENGINE_UTILIZATION,
     CMD_PERF_GET_CURRENT_CLOCKS_THROTTLE_REASONS,
     CMD_PERF_GET_UTILIZATION_V2,
@@ -2736,7 +2736,7 @@ pub struct GpuFacts {
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
     /// GV100: ECC on or off for all units, read at activation (`nvml_ctrl::read_gv100_ecc_units`);
-    /// `None` when unknown, mixed or with `disable_ecc=1`. Only `0x2080012f` uses it.
+    /// `None` when unknown, mixed or with `disable_ecc=1`. Only `ecc_units_enabled` uses it.
     pub gv100_ecc_units: Option<bool>,
     /// The answer to `0x20800133` from `nvml_ctrl::read_ecc_modes`; `None` when not read, then `ecc_enabled` answers.
     pub ecc_modes: Option<crate::rmapi::nvml_ctrl::EccModes>,
@@ -2827,6 +2827,9 @@ pub struct GpuFacts {
     /// (BIT `'P'` slot `0x2c`, `tgpPolicyIdx`), when available; overrides the static
     /// PCI-ID fallback in `nvml_ctrl::pwr_limits_for_board`.
     pub vbios_pwr_limits: Option<crate::rmapi::nvml_ctrl::PwrLimits>,
+    /// The VBIOS has no total GPU power policy (its index is 0xff) and `vbios_pwr_limits` comes
+    /// from the next one that NVML reads.
+    pub vbios_pwr_limits_not_tgp: bool,
     /// VBIOS-discovered TI INA3221 board power monitor coordinates (`BIT 'P'` `+0x28` + DCB),
     /// used for live pre-GSP board power telemetry.
     pub vbios_ina3221: Option<crate::rmapi::nvml_ctrl::VbiosIna3221>,
@@ -2851,8 +2854,9 @@ pub struct GpuFacts {
     pub vbios_fan_cooler_built: Option<bool>,
     /// Primary active cooler PWM polarity from VBIOS DCB 4.1 GPIO (`true` = active-low).
     pub vbios_fan_pwm_inverted: bool,
-    /// Live fan PWM duty (`NV_PGC6_SCI_FAN` / PMU `FAN_COOLER` / `NV_THERM_PWM0`/`PWM1`)
-    /// encoded as `UFXP16_16` in `0..=0x10000`, or `None` when inactive/headless.
+    /// Live fan PWM duty, encoded as `UFXP16_16` in `0..=0x10000`, or `None` when inactive/headless.
+    /// Polled from the `NV_THERM_PWM0`/`PWM1` pair, but not on GV100: there only the runtime worker may
+    /// publish it (`NV_PGC6_SCI_FAN` / PMU `FAN_COOLER`).
     pub live_fan_pwm_fxp16: Option<u32>,
     /// Active GV100 cooler slot and host type, retained across transient PMU `GET_STATUS`
     /// fallbacks (`None` on legacy Maxwell/Pascal BAR0 path).
@@ -3194,6 +3198,7 @@ impl GpuFacts {
             power_limit_request_mw: 0,
             locked_gpc_range: crate::gpu::gv100_p0_boost::LockedGpcRange::UNLOCKED,
             vbios_pwr_limits: None,
+            vbios_pwr_limits_not_tgp: false,
             vbios_ina3221: None,
             live_gpu_util_pct: 0,
             live_mem_util_pct: 0,
@@ -3449,6 +3454,22 @@ impl GpuFacts {
             _ => None,
         }
     }
+    /// Whether the ECC units are on: `None` where `0x2080012f` answers NOT_SUPPORTED.
+    fn ecc_units_enabled(&self) -> Option<bool> {
+        let physical = self.is_physical();
+        // On GV100 `ecc_enabled` only decides when the unit states are unknown or mixed, or
+        // off without a valid `EEN` (stock divergence SD-113).
+        let units = self.gv100_ecc_units.filter(|_| physical && self.is_gv100());
+        if units == Some(false) && self.flash_inforom().is_some_and(|ir| ir.een_valid) {
+            return Some(false);
+        }
+        let on = self.ecc_enabled || units == Some(true);
+        (!physical || (on && self.vbios_ecc_capable != Some(false))).then_some(on)
+    }
+    /// Neither a virtual nor a simulated GPU.
+    fn is_physical(&self) -> bool {
+        !self.props.is_virtual && !self.props.simulation[3] && !self.props.simulation[4]
+    }
     /// 0x20801109 `NV2080_CTRL_CMD_FIFO_GET_INFO` (`_nv057711rm`) on a chip without GSP-RM.
     /// `channels` is the number of channel ids of the GPU. The indices without a proven
     /// value (0, 4, 6 to 9) give 0, as before.
@@ -3577,6 +3598,10 @@ impl GpuFacts {
     pub fn flash_inforom(&self) -> Option<&'static crate::gpu::gp100_inforom::Gp100InfoRom> {
         self.gp100_inforom
             .filter(|ir| ir.found && (self.arch()[0] == 0x130 || self.is_gv100()))
+    }
+    /// Whether `0x2080012f` shows units 0 (FBPA) and 1 (L2) enabled, for a physical GV100 only.
+    fn gv100_fb_ecc_on(&self) -> Option<bool> {
+        (self.is_physical() && self.is_gv100()).then(|| self.ecc_units_enabled() == Some(true))
     }
     /// Whether the board's product name is a Tesla-branded SKU. `0x20800102` index `0x11`
     /// (`TESLA_GRID_VWS_CAPABILITY`) is non-zero only on those boards, which is what lets
@@ -3879,8 +3904,9 @@ fn physical_chip_index_between(gpu: &GpuFacts, first: u32, last: u32) -> bool {
 /// The PEX counter register reader is established only for the subdevice method on
 /// Maxwell1, Maxwell2, Pascal and Volta (GM107..GV100), without GSP-RM. Kepler and
 /// unknown chips have no established register layout, and a GSP-RM GPU gets GSP-RM's
-/// reply. Shared by `NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS` (`0x20801813`) and
-/// `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` (`0x20801816`).
+/// reply. Shared by `NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS` (`0x20801813`),
+/// `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` (`0x20801816`) and
+/// `NV2080_CTRL_CMD_BUS_GET_PEX_UTIL_COUNTERS` (`0x20801819`).
 fn pex_counter_reader_established(kind: Kind, gpu: &GpuFacts) -> bool {
     kind == Kind::Subdevice
         && !gpu.uses_gsp_rm()
@@ -13893,12 +13919,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 )
             }
             CMD_ECC_GET_DETAILED_ERROR_COUNTS => {
-                crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram(
-                    gpu.ecc_enabled,
+                // Stock `_nv044862rm` refuses L2 (unit 8) while unit 1 of `0x2080012f` is not enabled, and DRAM
+                // (unit 9) while unit 0 is not, before it checks the location [D][O]. The graphics units have no
+                // such test (`_nv031952rm`). Other chips keep the stored bit (stock divergence SD-113).
+                let gv100_fb_on = gpu.gv100_fb_ecc_on();
+                let refused = gv100_fb_on == Some(false) && matches!(get(params, 0), 8 | 9);
+                let st = crate::rmapi::nvml_ctrl::ecc_detailed_error_counts_with_dram(
+                    !refused && (gpu.ecc_enabled || gv100_fb_on.is_some()),
                     &gpu.live_ecc_per_fbpa_sbe,
                     &gpu.live_ecc_per_fbpa_dbe,
                     params,
-                )
+                );
+                if refused {
+                    status::NOT_SUPPORTED
+                } else {
+                    st
+                }
             }
             // GP100: no thermal policy (the GV100 table gives "GPU/Memory Max Operating Temp"
             // 83/85 C; stock 580.178.04 shows N/A for both on a Tesla P100 [O]) and only the two
@@ -14017,6 +14053,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // stores the limit in the kernel. When the route is not taken here, refuse it rather
             // than accept it against the local (pre-GSP) bounds.
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET if gpu.uses_gsp_rm() => {
+                status::NOT_SUPPORTED
+            }
+            // `nvidia-smi -pl` sets policy index 1. `_nv058597rm` refuses it when the VBIOS has
+            // no such policy (Pmgr+0xff8+1 is 0xff).
+            CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET
+                if gpu.vbios_pwr_limits_not_tgp && params.len() >= 12 && params[0] == 1 =>
+            {
                 status::NOT_SUPPORTED
             }
             CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET => {
@@ -14152,25 +14195,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // `ecc_enabled` here is the pre-GSP/fallback signal, not a
                 // default for a live GSP reply. A GSP reply carrying enabled
                 // units never reaches this branch.
-                let physical =
-                    !gpu.props.is_virtual && !gpu.props.simulation[3] && !gpu.props.simulation[4];
-                // On GV100 `ecc_enabled` only decides when the unit states are unknown or mixed, or
-                // off without a valid `EEN` (stock divergence SD-113).
-                let ecc_off = physical
-                    && gpu.is_gv100()
-                    && gpu.gv100_ecc_units == Some(false)
-                    && gpu.flash_inforom().is_some_and(|ir| ir.een_valid);
-                let ecc_on = gpu.ecc_enabled
-                    || (physical && gpu.is_gv100() && gpu.gv100_ecc_units == Some(true));
-                if physical && !ecc_off && (gpu.vbios_ecc_capable == Some(false) || !ecc_on) {
+                let Some(ecc_on) = gpu.ecc_units_enabled() else {
                     // No ECC unit record is enabled (or the VBIOS gate says the
                     // board is not ECC-capable): stock answers NOT_SUPPORTED
                     // before filling any unit status. This is the GA10x consumer
                     // reply too, not just the pre-GSP path.
                     return status::NOT_SUPPORTED;
-                }
+                };
                 let p100_pcie_16gb = gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8;
-                if ecc_off {
+                if !ecc_on && gpu.is_physical() {
                     // Units 3 to 6 are supported whatever the state (`_nv005783rm`, stored by
                     // `_nv031926rm`, `_nv031920rm`, `_nv031922rm`, `_nv031915rm`). Units 0 and 1
                     // get their supported byte only with ECC on (`_nv044610rm`) [D]; it is taken
@@ -14675,8 +14708,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
-            // 0x20801819 `_nv057451rm` [A]: NV2080_CTRL_CMD_BUS_GET_PCIE_THROUGHPUT (32 bytes).
-            CMD_BUS_GET_PCIE_THROUGHPUT => {
+            // 0x20801819 `_nv057451rm`: the counters behind nvmlDeviceGetPcieThroughput.
+            CMD_BUS_GET_PEX_UTIL_COUNTERS if pex_counter_reader_established(entry.kind, gpu) => {
+                crate::rmapi::providers::bif::pex_util_counters(
+                    |register| self.engine.read_bar0(entry.gpu_id, register),
+                    params,
+                )
+            }
+            // 0x20801819 where the reader is not established: the zero reply, unchanged.
+            CMD_BUS_GET_PEX_UTIL_COUNTERS => {
                 if params.len() < 32 {
                     return status::INVALID_PARAM_STRUCT;
                 }

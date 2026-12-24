@@ -678,10 +678,8 @@ pub const TESLA_M60_PCI_DEVICE: u16 = 0x13f2;
 /// PCI device ID of the Tesla P40 (GP102GL, 24576 MiB raw; [O] stock `memory.total` 23040 MiB with ECC on).
 pub const TESLA_P40_PCI_DEVICE: u16 = 0x1b38;
 
-/// Boards whose physical framebuffer differs from the synthetic 16 GiB fallback and therefore must
-/// never be admitted on that fallback: GP100 (cold CSTATUS), Tesla M60 (8 GiB: the fallback would
-/// publish 2x the physical DRAM, so the allocator would hand out addresses with nothing behind them)
-/// and Tesla P40 (24 GiB: the fallback would silently drop a third of the board).
+/// Boards that are refused without a measured size in the diagnostic mode (`runtime_engines=0`)
+/// too. The runtime refuses every legacy board without one ([`legacy_runtime_capacity`]).
 pub const fn legacy_requires_physical_probe(
     chip: crate::gpu::legacy_hal::chip::ChipId,
     pci_device: u16,
@@ -693,154 +691,155 @@ pub const fn legacy_requires_physical_probe(
         || (matches!(chip, ChipId::Gp102) && pci_device == TESLA_P40_PCI_DEVICE)
 }
 
-/// Admit a measured legacy capacity before applying an administrative limit.
+/// The framebuffer size a legacy board starts with, or `-EIO` when no usable size was measured.
 ///
-/// A cold GP100 (CSTATUS not yet established by DEVINIT) must never have the
-/// synthetic 16 GiB fallback published as its framebuffer size, so GP100 is
-/// admitted only with a physical probe of at least 256 MiB. The same gate applies
-/// to the Tesla M60 and Tesla P40 ([`legacy_requires_physical_probe`]). The configured
-/// `vram_limit_mb`/`vram_limit_map` clamp is applied after admission, so a
-/// probed 16 GiB board with a small administrative limit stays admitted and
-/// is clamped, never rejected. Other chips keep the historical fallback.
+/// A board that nothing POSTed has no size to read (Pascal `0x100ce0` is 0). The runtime then does
+/// not start (stock divergence SD-130: stock initializes the board itself), because any size chosen
+/// here would hand out memory that does not exist (#1139). No supported legacy board has less than
+/// 256 MiB, so a smaller reading is not a size either. The `vram_limit_mb`/`vram_limit_map` clamp
+/// comes after this check: it never refuses a board.
+///
+/// `Ok(None)` comes only with `runtime` false: the diagnostic stages use no size, and a cold board
+/// may go through them, except the boards of [`legacy_requires_physical_probe`].
 pub fn legacy_runtime_capacity(
     chip: crate::gpu::legacy_hal::chip::ChipId,
     pci_device: u16,
-    probed: bool,
-    bytes: u64,
+    measured: Option<u64>,
     limit_mb: u32,
-) -> Option<u64> {
-    if legacy_requires_physical_probe(chip, pci_device) && (!probed || bytes < 256 << 20) {
-        return None;
+    runtime: bool,
+) -> Result<Option<u64>, i32> {
+    match measured.filter(|&bytes| bytes >= 256 << 20) {
+        Some(bytes) => Ok(Some(clamp_vram_bytes(bytes, limit_mb))),
+        None if runtime || legacy_requires_physical_probe(chip, pci_device) => Err(-5),
+        None => Ok(None),
     }
-    let raw = if bytes < 256 << 20 { 16 << 30 } else { bytes };
-    Some(clamp_vram_bytes(raw, limit_mb))
 }
 
+/// NUL-terminated `dev_err` text for a board that [`legacy_runtime_capacity`] refuses.
+/// `cold_post_option` is the state of `pascal_cold_post_unverified`: the text names the option
+/// only where it can help.
+pub const fn no_vram_size_log(
+    chip: crate::gpu::legacy_hal::chip::ChipId,
+    pci_device: u16,
+    cold_post_option: bool,
+) -> &'static [u8] {
+    use crate::gpu::legacy_hal::chip::ChipId;
+    if matches!(
+        chip,
+        ChipId::Gp104 | ChipId::Gp106 | ChipId::Gp107 | ChipId::Gp108
+    ) && !cold_post_option
+        && !crate::gpu::vbios_devinit::is_gtx_1080(pci_device)
+    {
+        b"GPU not started: its memory size cannot be measured; if the system firmware did not initialize this card, see pascal_cold_post_unverified in docs/MODULE_PARAMETERS.md\0"
+    } else {
+        b"GPU not started: its memory size cannot be measured; the system firmware may not have initialized this card\0"
+    }
+}
+
+/// Register values read on hardware: a GTX 1050 with `0x100ce0` = 0 (#1833) and a cold GP106M
+/// (#1139) are the boards that `nvidia-smi` showed with 16384 MiB.
 #[test]
-fn legacy_runtime_requires_physical_gp100_capacity_before_clamping() {
+fn a_legacy_board_without_a_measured_size_does_not_start() {
+    use crate::gpu::chip_arch::ArchFamily::{Maxwell1, Maxwell2, Pascal};
     use crate::gpu::legacy_hal::chip::ChipId::*;
-    assert_eq!(
-        legacy_runtime_capacity(Gp100, 0x15f8, false, 16 << 30, 0),
-        None
-    );
-    assert_eq!(legacy_runtime_capacity(Gp100, 0x15f8, true, 0, 0), None);
-    assert_eq!(
-        legacy_runtime_capacity(Gp100, 0x15f8, true, 128 << 20, 0),
-        None
-    );
-    assert_eq!(
-        legacy_runtime_capacity(Gp100, 0x15f8, true, 16 << 30, 128),
-        Some(128 << 20)
-    );
-    for chip in [Gm200, Gp102, Gp106] {
-        assert_eq!(
-            legacy_runtime_capacity(chip, 0, false, 0, 0),
-            Some(16 << 30)
-        );
-        assert_eq!(
-            legacy_runtime_capacity(chip, 0, true, 8 << 30, 0),
-            Some(8 << 30)
-        );
+    let start = |chip, family, limit_mb, raw: u32| {
+        let read = |reg| (reg == LOCAL_MEMORY_RANGE).then_some(raw);
+        let measured = read_vram_bytes_for_family(family, read);
+        legacy_runtime_capacity(chip, 0, measured, limit_mb, true)
+    };
+    for raw in [0, 0xbadf_1201, u32::MAX] {
+        for chip in [Gm107, Gm108] {
+            assert_eq!(start(chip, Maxwell1, 0, raw), Err(-5), "{raw:#x}");
+        }
+        for chip in [Gm200, Gm204, Gm206] {
+            assert_eq!(start(chip, Maxwell2, 0, raw), Err(-5), "{raw:#x}");
+        }
+        for chip in [Gp100, Gp102, Gp104, Gp106, Gp107, Gp108] {
+            assert_eq!(start(chip, Pascal, 4096, raw), Err(-5), "{raw:#x}");
+        }
+    }
+    for small in [0, 128 << 20] {
+        let started = legacy_runtime_capacity(Gp107, 0x1c81, Some(small), 0, true);
+        assert_eq!(started, Err(-5));
+    }
+    // Initialized boards: the raw register and the size of the board in MiB.
+    for (chip, raw, mib) in [
+        (Gp100, 0x209, 16384),       // Tesla P100
+        (Gp102, 0x2c8, 11264),       // GTX 1080 Ti
+        (Gp102, 0x288, 10240),       // P102-100
+        (Gp102, 0x4000_0309, 23040), // Tesla P40, ECC on
+        (Gp104, 0x208, 8192),        // GTX 1080
+        (Gp106, 0x306, 3072),        // GTX 1060 3GB
+        (Gp107, 0x206, 2048),        // GTX 1050, after its cold POST
+        (Gp107, 0x207, 4096),        // GTX 1050 Ti Mobile
+    ] {
+        let size = |limit_mb| start(chip, Pascal, limit_mb, raw);
+        assert_eq!(size(0), Ok(Some(mib << 20)), "{chip:?} {raw:#x}");
+        // An administrative limit clamps a measured board and never refuses it.
+        assert_eq!(size(128), Ok(Some(128 << 20)), "{chip:?} {raw:#x}");
     }
 }
 
 #[test]
-fn legacy_runtime_never_admits_unprobed_tesla_m60_or_p40_on_the_16_gib_fallback() {
+fn the_diagnostic_mode_goes_on_without_a_size_except_on_the_gated_boards() {
     use crate::gpu::legacy_hal::chip::ChipId::*;
     let (m60, p40) = (TESLA_M60_PCI_DEVICE, TESLA_P40_PCI_DEVICE);
-    // Unprobed or implausibly small probe: refused (the 16 GiB fallback is 2x an M60, 2/3 of a P40).
-    for (chip, dev) in [(Gm204, m60), (Gp102, p40)] {
-        assert_eq!(
-            legacy_runtime_capacity(chip, dev, false, 0, 0),
-            None,
-            "{dev:#x}"
-        );
-        assert_eq!(
-            legacy_runtime_capacity(chip, dev, false, 16 << 30, 0),
-            None,
-            "{dev:#x}"
-        );
-        assert_eq!(
-            legacy_runtime_capacity(chip, dev, true, 0, 0),
-            None,
-            "{dev:#x}"
-        );
-        assert_eq!(
-            legacy_runtime_capacity(chip, dev, true, 128 << 20, 0),
-            None,
-            "{dev:#x}"
-        );
-        assert!(legacy_requires_physical_probe(chip, dev));
+    for measured in [None, Some(0), Some(128 << 20)] {
+        let stages = |chip, dev| legacy_runtime_capacity(chip, dev, measured, 0, false);
+        for (chip, dev) in [(Gk107, 0x0ffd), (Gp100, 0x15f8), (Gm204, m60), (Gp102, p40)] {
+            assert_eq!(stages(chip, dev), Err(-5), "{chip:?}");
+        }
+        for (chip, dev) in [(Gm204, 0x13c2), (Gp102, 0x1b06), (Gp107, 0x1c81)] {
+            assert_eq!(stages(chip, dev), Ok(None), "{chip:?}");
+        }
     }
-    // Probed: admitted at the measured size ([O] stock memory.total), limit clamps after admission.
-    assert_eq!(
-        legacy_runtime_capacity(Gm204, m60, true, 8192 << 20, 0),
-        Some(8192 << 20)
-    );
-    assert_eq!(
-        legacy_runtime_capacity(Gp102, p40, true, 23040 << 20, 0),
-        Some(23040 << 20)
-    );
-    assert_eq!(
-        legacy_runtime_capacity(Gp102, p40, true, 23040 << 20, 4096),
-        Some(4096 << 20)
-    );
-    // Same chips with other device IDs (GTX 970/980, TITAN X Pascal / 1080 Ti) keep the historical fallback.
-    assert_eq!(
-        legacy_runtime_capacity(Gm204, 0x13c2, false, 0, 0),
-        Some(16 << 30)
-    );
-    assert_eq!(
-        legacy_runtime_capacity(Gp102, 0x1b06, false, 0, 0),
-        Some(16 << 30)
-    );
-    // The device match is tied to the chip: a mismatched pair is not gated.
-    assert!(!legacy_requires_physical_probe(Gp104, m60));
-    assert!(!legacy_requires_physical_probe(Gm200, p40));
+    let measured = legacy_runtime_capacity(Gp102, p40, Some(23040 << 20), 4096, false);
+    assert_eq!(measured, Ok(Some(4096 << 20)));
 }
 
-/// Select the raw framebuffer size published to the RM node and UVM.
-///
-/// GP100 sizes arrive already admitted and clamped by the caller and are
-/// passed through unchanged - the synthetic 16 GiB fallback must never
-/// re-promote them. Every other legacy chip keeps the historical fallback
-/// for sizes below 256 MiB.
-pub fn legacy_raw_vram(chip: crate::gpu::legacy_hal::chip::ChipId, bytes: u64) -> u64 {
-    use crate::gpu::legacy_hal::chip::ChipId;
-    if chip == ChipId::Gp100 || chip.is_kepler() || bytes >= 256 << 20 {
-        bytes
-    } else {
-        16 << 30
+/// `adapter_start.rs` is not built for host tests: check in its source that a refused start first
+/// restores the memory clock and the timings that an earlier session changed.
+#[test]
+fn a_refused_start_restores_the_retained_memory_settings() {
+    let code = include_str!("../../kernel/adapter_start.rs");
+    let part = |from: &str, to: &str| {
+        let rest = &code[code.find(from).unwrap()..];
+        &rest[..rest.find(to).unwrap()]
+    };
+    let refusal = part("vram::legacy_runtime_capacity(", "return Err(errno);");
+    assert!(refusal
+        .contains("            restore_retained_memory_baselines(lease, pci, &mut guard);\n"));
+    let restore = part("\nfn restore_retained_memory_baselines(", "\n}\n");
+    for kind in ["gp100_hbm_baseline()", "load_retained_gddr5x_baseline(pci)"] {
+        assert!(restore.contains(kind), "{kind}");
     }
+}
+
+#[test]
+fn the_refusal_names_the_cold_post_option_only_where_it_can_help() {
+    use crate::gpu::legacy_hal::chip::ChipId::*;
+    let names = |chip, device, option| {
+        let text = no_vram_size_log(chip, device, option);
+        assert_eq!(text.iter().position(|&b| b == 0), Some(text.len() - 1));
+        let option = b"pascal_cold_post_unverified";
+        text.windows(option.len()).any(|part| part == option)
+    };
+    assert!(names(Gp107, 0x1c81, false));
+    assert!(names(Gp106, 0x1c20, false));
+    assert!(!names(Gp107, 0x1c81, true)); // already on
+    assert!(!names(Gp104, 0x1b80, false)); // GTX 1080: refused with the option too
+    assert!(!names(Gp102, 0x1b06, false));
+    assert!(!names(Gp100, 0x15f8, false));
+    assert!(!names(Gm204, 0x13c2, false));
 }
 
 /// Legacy USERD-BAR1 initialization eligibility (base semantics).
 ///
 /// The Pascal USERD array is placed in BAR1 only when the size was
-/// physically probed and the clamped size is at least 256 MiB. GP100
-/// capacity admission is a separate gate (see legacy_runtime_capacity);
-/// this predicate is unchanged from the base driver for every legacy chip.
+/// physically probed and the clamped size is at least 256 MiB. Capacity
+/// admission is a separate gate (see legacy_runtime_capacity).
 pub const fn legacy_userd_eligible(probed: bool, clamped_bytes: u64) -> bool {
     probed && clamped_bytes >= 256 << 20
-}
-
-#[test]
-fn legacy_raw_vram_never_re_promotes_an_admitted_gp100_size() {
-    use crate::gpu::legacy_hal::chip::ChipId::*;
-    assert_eq!(legacy_raw_vram(Gp100, 128 << 20), 128 << 20);
-    assert_eq!(legacy_raw_vram(Gp100, 16 << 30), 16 << 30);
-    assert_eq!(legacy_raw_vram(Gp104, 128 << 20), 16 << 30);
-    assert_eq!(legacy_raw_vram(Gp104, 8 << 30), 8 << 30);
-    assert_eq!(legacy_raw_vram(Gm200, 0), 16 << 30);
-    // Kepler is admitted only from a real probe and is never re-promoted.
-    assert_eq!(legacy_raw_vram(Gk107, 128 << 20), 128 << 20);
-    assert_eq!(legacy_raw_vram(Gk107, 0), 0);
-    assert!(legacy_requires_physical_probe(Gk107, 0x0ffd));
-    assert_eq!(legacy_runtime_capacity(Gk107, 0x0ffd, false, 0, 0), None);
-    assert_eq!(
-        legacy_runtime_capacity(Gk107, 0x0ffd, true, 2048 << 20, 0),
-        Some(2048 << 20)
-    );
 }
 
 #[test]

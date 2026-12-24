@@ -3006,7 +3006,9 @@ pub fn thermal_policy_info_for_gpu(
     gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
-    let has_pwr_policy = gpu.vbios_pwr_limits.is_some();
+    // Stock tests header byte 0x20 (Pmgr+0xffd), which is not read here: a total GPU power
+    // policy stands for it, and limits of another policy do not.
+    let has_pwr_policy = gpu.vbios_pwr_limits.is_some() && !gpu.vbios_pwr_limits_not_tgp;
     match gpu.vbios_thermal_policy {
         Some(handle) => {
             handle.with_table(|tp| thermal_policy_info_with_vbios(tp, has_pwr_policy, params))
@@ -6003,14 +6005,33 @@ impl PerfGroupTable {
     }
 }
 
-/// Reads the Total GPU Power (TGP) policy envelope `(min_mw, default_mw, max_mw)` from
-/// PROM VBIOS Power Policy Table 3.x (`BIT 'P'` slot `0x2c`, header `+0x0a` = `tgpPolicyIdx`,
-/// entry `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW — matching
+/// The board power limits of the VBIOS and the policy that they come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VbiosPwrPolicy {
+    pub limits: PwrLimits,
+    /// The total GPU power policy. Without it stock refuses to set a limit for policy index 1.
+    pub tgp: bool,
+}
+
+/// The limits of the TGP policy only, see [`read_prom_vbios_pwr_policy`].
+pub fn read_prom_vbios_pwr_limits(rd32: impl FnMut(u64) -> u32) -> Option<PwrLimits> {
+    read_prom_vbios_pwr_policy(rd32)
+        .filter(|policy| policy.tgp)
+        .map(|policy| policy.limits)
+}
+
+/// Reads the board power policy envelope `(min_mw, default_mw, max_mw)` from PROM VBIOS
+/// Power Policy Table 3.x (`BIT 'P'` slot `0x2c`, header `+0x0a` = `tgpPolicyIdx`, entry
+/// `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW — matching
 /// `gpu::gv100_pmu_tables::pwr_policy_tgp_limits`) or 2.x (`_nv000255rm` 0x20 arm:
 /// header `+0x09` = `tgpPolicyIdx`, same entry fields; a class 0 or 7 entry builds no
 /// policy and a class above 9 rejects the table).
+///
+/// Many laptop boards have no TGP policy (index 0xff). Stock copies the header indices into
+/// the table that `0x2080a618` returns at `+0x44`, and NVML takes the first one that is not
+/// 0xff: TGP (`+0x28`), table entry 8 (`+0x2a`), then table entry 3 (`+0x47`).
 #[inline(never)]
-pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<PwrLimits> {
+pub fn read_prom_vbios_pwr_policy(mut rd32: impl FnMut(u64) -> u32) -> Option<VbiosPwrPolicy> {
     const PWR_POLICY_SLOT: u32 = 0x2c;
     let (dptr, image0_end, expansion_delta) =
         prom_bit_perf_v2_token(&mut rd32, PWR_POLICY_SLOT + 4)?;
@@ -6024,9 +6045,11 @@ pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<Pw
     // 3.x is `_nv013040rm`; 2.x is `_nv000255rm`'s 0x20 arm. 0x1x builds no policy and 0x4x
     // has its own parser (`_nv013041rm`), which is not modelled here.
     let family = ver & 0xf0;
-    let (idx_off, min_ent_sz) = match family {
-        0x30 => (0x0a, 14),
-        0x20 => (0x09, 22),
+    // Header offsets of the policy indices in NVML's order, each with the smallest header
+    // from which stock reads it.
+    let (idx_offs, min_ent_sz): (&[(u32, u32)], u32) = match family {
+        0x30 => (&[(0x0a, 0x0b), (0x26, 0x27), (0x0d, 0x0e)], 14),
+        0x20 => (&[(0x09, 0x0b), (0x0e, 0x1f)], 22),
         _ => return None,
     };
     let hdr_sz = u32::from(prom_u8(&mut rd32, ptr + 1));
@@ -6040,20 +6063,33 @@ pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<Pw
     {
         return None;
     }
-    let tgp_idx = u32::from(prom_u8(&mut rd32, ptr + idx_off));
-    if tgp_idx >= ent_cnt {
+    // The first index that is not 0xff decides, even when its entry is unusable.
+    let (nth, idx) = idx_offs
+        .iter()
+        .filter(|&&(_, min_hdr)| hdr_sz >= min_hdr)
+        .map(|&(off, _)| u32::from(prom_u8(&mut rd32, ptr + off)))
+        .enumerate()
+        .find(|&(_, idx)| idx != 0xff)?;
+    if idx >= ent_cnt {
         return None;
     }
     let entry = ptr
         .checked_add(hdr_sz)?
-        .checked_add(tgp_idx.checked_mul(ent_sz)?)?;
+        .checked_add(idx.checked_mul(ent_sz)?)?;
     if entry.checked_add(14)? > PROM_BYTES {
+        return None;
+    }
+    let tgp = nth == 0;
+    let first = prom_u8(&mut rd32, entry);
+    if !tgp && first & 0x10 != 0 {
+        // Bit 4 is the unit (entry `+6` of the `0x2080a618` reply). NVML reports an error, not
+        // limits, when it is set. No known TGP entry has it.
         return None;
     }
     if family == 0x20 {
         // `_nv000255rm` builds no policy for a class 0 or 7 entry and rejects the table for
-        // any other class above 9, so the TGP index must name a built policy.
-        let class = prom_u8(&mut rd32, entry) & 0x0f;
+        // any other class above 9, so the index must name a built policy.
+        let class = first & 0x0f;
         if class == 0 || class == 7 || class > 9 {
             return None;
         }
@@ -6063,7 +6099,8 @@ pub fn read_prom_vbios_pwr_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<Pw
         default_mw: prom_u32(&mut rd32, entry + 6),
         max_mw: prom_u32(&mut rd32, entry + 10),
     };
-    (limits.is_ordered() && limits.max_mw <= 1_000_000).then_some(limits)
+    // Laptop GP107 and GP108 images hold 5001 W as "no limit", and stock reports it.
+    (limits.is_ordered() && limits.max_mw <= 10_000_000).then_some(VbiosPwrPolicy { limits, tgp })
 }
 
 /// VBIOS-discovered TI INA3221 board power monitor coordinates (`BIT 'P'` slot `0x28`
@@ -6780,7 +6817,7 @@ mod tests {
                 max_mw: 60_000,
             })
         );
-        // 0xff names no entry; class 0 and 7 build no policy; class 10 rejects the table.
+        // 0xff leaves the index at +0x0e, here the empty entry 0; class 0 and 7 build no policy; class 10 rejects the table.
         for (idx, class) in [(0xff, 0x11), (2, 0x00), (2, 0x07), (2, 0x1a)] {
             let mut b = prom2;
             b[0x309] = idx;
@@ -6805,6 +6842,87 @@ mod tests {
         let mut short = prom;
         short[0x10e] = 0x2c;
         assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&short)), None);
+    }
+
+    /// Laptop boards without a TGP policy (index 0xff). The headers and entries are the bytes
+    /// of the VBIOS images, and the limits are the entries that stock 580.178.04 `0x2080a618`
+    /// returns for them offline [E]. GTX 850M `82.07.47.00.05` also prints 7.98 / 32.20 /
+    /// 100.00 W under stock `nvidia-smi -q` [O].
+    #[test]
+    fn read_prom_vbios_pwr_policy_follows_nvml_past_a_missing_tgp_index() {
+        const GTX_850M: (&[u8], u8, u32) = (
+            &[
+                0x20, 0x1f, 0x29, 0x09, 0x21, 0x00, 0x03, 0x0a, 0x06, 0xff, 0xff, 0xf4, 0x01, 0xff,
+                0x00,
+            ],
+            0xc6,
+            0,
+        );
+        const GTX_960M: (&[u8], u8, u32) = (
+            &[
+                0x30, 0x1e, 0x2e, 0x0f, 0x64, 0x00, 0x64, 0x00, 0x0a, 0x06, 0xff, 0xff, 0xff, 0x02,
+            ],
+            0x02,
+            2,
+        );
+        const GTX_1050_TI_MAX_Q: (&[u8], u8, u32) = (
+            &[
+                0x30, 0x27, 0x36, 0x14, 0x14, 0x00, 0x14, 0x00, 0x0a, 0x0f, 0xff, 0xff, 0xff, 0x00,
+            ],
+            0x0a,
+            0,
+        );
+        // Builds one table with one filled entry. `at` sets header bytes after the image bytes.
+        let read = |(head, class, idx): (&[u8], u8, u32), lim: [u32; 3], at: &[(usize, u8)]| {
+            let mut prom = [0u8; 0x1000];
+            bit_header_at(&mut prom, 0x100, 12, 6, 2, true);
+            prom[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x9c, 0x00, 0x00, 0x02]);
+            prom[0x112..0x118].copy_from_slice(&[b'P', 2, 4, 0, 0x60, 0x02]);
+            prom[0x22c..0x230].copy_from_slice(&0x300u32.to_le_bytes());
+            prom[0x300..0x300 + head.len()].copy_from_slice(head);
+            if head[1] >= 0x27 {
+                prom[0x326] = 0xff;
+            }
+            for &(off, value) in at {
+                prom[0x300 + off] = value;
+            }
+            let entry = 0x300 + usize::from(prom[0x301]) + idx as usize * usize::from(prom[0x302]);
+            prom[entry] = class;
+            for (i, mw) in lim.iter().enumerate() {
+                prom[entry + 2 + 4 * i..entry + 6 + 4 * i].copy_from_slice(&mw.to_le_bytes());
+            }
+            let policy = read_prom_vbios_pwr_policy(prom_reader(&prom));
+            // Without a TGP policy the TGP-only reader gives nothing.
+            assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
+            policy.map(|p| {
+                assert!(!p.tgp);
+                [p.limits.min_mw, p.limits.default_mw, p.limits.max_mw]
+            })
+        };
+        let gm107 = [7_980, 32_200, 100_000];
+        let gm107_3x = [1, 200_000, 200_000];
+        let gp107 = [1, 5_001_000, 5_001_000];
+        assert_eq!(read(GTX_850M, gm107, &[]), Some(gm107));
+        assert_eq!(read(GTX_960M, gm107_3x, &[]), Some(gm107_3x));
+        assert_eq!(read(GTX_1050_TI_MAX_Q, gp107, &[]), Some(gp107));
+
+        // Bit 4 of the entry is another unit: NVML gives an error (GTX 1050 86.07.3C.00.D4).
+        let other_unit = (GTX_1050_TI_MAX_Q.0, 0x1a, 0);
+        assert_eq!(read(other_unit, [1_000, 30_600, 30_600], &[]), None);
+        // Every index 0xff, and a next index past the table: no limits.
+        for idx in [0xff, 0x14] {
+            assert_eq!(read(GTX_850M, gm107, &[(0x0e, idx)]), None);
+            assert_eq!(read(GTX_1050_TI_MAX_Q, gp107, &[(0x0d, idx)]), None);
+        }
+        // A 2.x header below 0x1f bytes has no index at +0x0e.
+        assert_eq!(read(GTX_850M, gm107, &[(1, 0x1e)]), None);
+        // The index at +0x26 comes before +0x0d and decides alone, but only in a header that
+        // holds it.
+        let (head, class, _) = GTX_1050_TI_MAX_Q;
+        let third = (head, class, 3);
+        assert_eq!(read(third, gp107, &[(0x26, 3)]), Some(gp107));
+        assert_eq!(read(GTX_1050_TI_MAX_Q, gp107, &[(0x26, 3)]), None);
+        assert_eq!(read(GTX_1050_TI_MAX_Q, gp107, &[(1, 0x26)]), Some(gp107));
     }
 
     #[test]
@@ -10012,7 +10130,7 @@ mod tests {
             })
         );
 
-        // Out-of-range tgpPolicyIdx (0xff) yields None.
+        // No TGP policy, and the next index (+0x0d) names the empty entry 0.
         prom[0x38a] = 0xff;
         assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
 
