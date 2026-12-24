@@ -3103,23 +3103,35 @@ int run_fbdev_ttm_tests(void) {
      *    then unmaps iomem once and blocks all future vmaps with -ENODEV. */
     memset(&rarg, 0, sizeof(rarg));
     rarg.gem = fb_gem;
-    if (pthread_create(&th, NULL, revoke_worker, &rarg) != 0) return 18;
     {
         struct timespec ts;
         int wait_rc = 0;
+        bool still_blocked;
 
-        if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 18;
+        if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+            nv_rs_gem_vunmap(&fb_gem->base, &map1);
+            drm_gem_object_put(&fb_gem->base);
+            return 18;
+        }
+        if (pthread_create(&th, NULL, revoke_worker, &rarg) != 0) {
+            nv_rs_gem_vunmap(&fb_gem->base, &map1);
+            drm_gem_object_put(&fb_gem->base);
+            return 18;
+        }
         ts.tv_sec += 5;
         pthread_mutex_lock(&nv_rs_fbdev_vmap_wq.m);
         while (nv_rs_fbdev_vmap_wq.waiters == 0U && wait_rc == 0)
             wait_rc = pthread_cond_timedwait(&nv_rs_fbdev_vmap_wq.waiting_c,
                                              &nv_rs_fbdev_vmap_wq.m, &ts);
         pthread_mutex_unlock(&nv_rs_fbdev_vmap_wq.m);
-        if (wait_rc != 0) return 19;
+        still_blocked = !rarg.revoke_finished && iounmap_calls == 0;
+        nv_rs_gem_vunmap(&fb_gem->base, &map1);
+        pthread_join(th, NULL);
+        if (wait_rc != 0 || !still_blocked) {
+            drm_gem_object_put(&fb_gem->base);
+            return 19;
+        }
     }
-    if (rarg.revoke_finished || iounmap_calls != 0) return 19;
-    nv_rs_gem_vunmap(&fb_gem->base, &map1);
-    pthread_join(th, NULL);
     if (!rarg.revoke_finished || iounmap_calls != 1 || zap_calls != 1) return 20;
     if (fb_gem->fbdev_bar1_io != NULL || fb_gem->fbdev_vmap_active != 0U) return 21;
     if (nv_rs_gem_vmap_locked(fb_gem, &map1) != -ENODEV) return 22;
