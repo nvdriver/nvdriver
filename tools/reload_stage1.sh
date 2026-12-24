@@ -97,14 +97,17 @@ if [ -d /sys/module/nvidia_rs ] && [ -d /sys/module/nvidia_rs_modeset_bridge ] &
     exit 1
 fi
 # A pair an earlier publication left apart (its putting back failed, or it was stopped between the two renames) would
-# not load at the next Stage 1 boot. This reload replaces both files, which repairs it, so it is only reported.
+# not load at the next Stage 1 boot. A reload of a repository build replaces both files with a matching pair, which
+# repairs it, so it is only reported here; without one this reload installs the installed files again, and the pair
+# check below refuses them before any change.
 if [ -f "${MOD_DIR}/nvidia_rs.ko" ] && [ -f "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" ] &&
     command -v python3 >/dev/null 2>&1 && command -v readelf >/dev/null 2>&1 &&
     ! python3 -I "${REPO_ROOT}/tools/check_module_pair.py" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" \
         "${MOD_DIR}/nvidia_rs.ko" >&2; then
     echo "warning: the installed ${MOD_DIR}/nvidia_rs_modeset_bridge.ko does not load against the installed" \
-        "${MOD_DIR}/nvidia_rs.ko (above), so the Stage 1 entry would not load either; this reload installs a matching" \
-        "pair" >&2
+        "${MOD_DIR}/nvidia_rs.ko (above), so the Stage 1 entry would not load either. Only a reload of a matching" \
+        "repository build (kernel-open/nvidia_rs.ko and its bridge) repairs it; without one this reload stops at the" \
+        "pair check, and tools/install_desktop_boot.sh installs a matching pair" >&2
     if [ -e "$(nv_rs_pair_keep "${MOD_DIR}/nvidia_rs.ko")" ]; then
         echo "         the nvidia_rs.ko that goes with the installed bridge is kept at" \
             "$(nv_rs_pair_keep "${MOD_DIR}/nvidia_rs.ko")" >&2
@@ -452,14 +455,16 @@ install -d -m 0755 "${MOD_DIR}"
 install -m 0644 "${RS_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs.ko")"
 install -m 0644 "${BRIDGE_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bridge.ko")"
 PUBLISHED=0
-nv_rs_publish_pair "${MOD_DIR}/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" 0644 || PUBLISHED=$?
+nv_rs_publish_pair "${MOD_DIR}/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" 0644 nv_rs_core_goes_with ||
+    PUBLISHED=$?
 if [ "${PUBLISHED}" -eq 1 ]; then
     echo "error: cannot rename the new modules into ${MOD_DIR}; the installed nvidia_rs.ko and bridge are a pair" \
         "and nothing was torn down" >&2
     exit 1
 elif [ "${PUBLISHED}" -ne 0 ]; then
-    echo "error: cannot rename the new modules into ${MOD_DIR}, and the previous nvidia_rs.ko could not be put back:" \
-        "${MOD_DIR} holds an nvidia_rs.ko with a bridge it does not go with, which the Stage 1 entry need not load." \
+    echo "error: cannot rename the new modules into ${MOD_DIR}, and no nvidia_rs.ko that goes with the installed" \
+        "bridge could be put back: ${MOD_DIR} holds an nvidia_rs.ko with a bridge it does not go with, which the" \
+        "Stage 1 entry need not load." \
         "Nothing was torn down; run the reload again, or tools/install_desktop_boot.sh, before rebooting" >&2
     if [ -e "$(nv_rs_pair_keep "${MOD_DIR}/nvidia_rs.ko")" ]; then
         echo "       the nvidia_rs.ko that goes with the installed bridge is kept at" \
