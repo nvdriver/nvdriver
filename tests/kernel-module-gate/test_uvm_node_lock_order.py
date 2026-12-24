@@ -2298,11 +2298,74 @@ void nv_rs_uvm_file_refuse_pageable(void *file) { (void)file; }
 bool nv_rs_uvm_hmm_next(void **state, u32 *gpu_id, u64 *va_space, u64 *address, bool *write) {
     (void)state; (void)gpu_id; (void)va_space; (void)address; (void)write; return false;
 }
-u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool write, u64 dma,
+u32 nv_rs_uvm_hmm_resolved(u32 gpu_id, u64 va_space, u64 address, bool write, u64 dma, bool video,
                            bool writable, bool requeue, struct nv_rs_hmm_pte_slot *slot) {
-    (void)gpu_id; (void)va_space; (void)address; (void)write; (void)dma;
+    (void)gpu_id; (void)va_space; (void)address; (void)write; (void)dma; (void)video;
     (void)writable; (void)requeue; (void)slot; return 0;
 }
+/* HMM H4 (migration to video memory): off in the harness (uvm_hmm_migration defaults to false), so no device memory
+ * is ever set up; the stubs only let the slice compile */
+#define DEFINE_MUTEX(name) struct mutex name
+#define module_param_named(name, var, type, perm)
+#define MODULE_PARM_DESC(name, desc)
+#define pr_warn(...) do { } while (0)
+static bool list_empty(const struct list_head *head) { return head->next == head; }
+#define NV_RS_HMM_MIGRATE_NONE 0
+#define NV_RS_HMM_MIGRATE_COPY 1
+#define NV_RS_HMM_MIGRATE_SAME 2
+struct nv_rs_hmm_devmem;
+struct nv_rs_hmm_migration;
+static int nv_rs_hmm_devmem_get(u32 gpu_id, u64 size, struct nv_rs_hmm_devmem **out) {
+    (void)gpu_id; (void)size; (void)out; return -EFAULT;
+}
+static void nv_rs_hmm_devmem_put(struct nv_rs_hmm_devmem *devmem) { (void)devmem; }
+static int nv_rs_hmm_devmem_add_root(struct nv_rs_hmm_devmem *devmem, u64 offset, u32 handle) {
+    (void)devmem; (void)offset; (void)handle; return -EFAULT;
+}
+static int nv_rs_hmm_devmem_alloc_page(struct nv_rs_hmm_devmem *devmem, u64 *offset) {
+    (void)devmem; (void)offset; return -EFAULT;
+}
+static void nv_rs_hmm_devmem_free_page(struct nv_rs_hmm_devmem *devmem, u64 offset) { (void)devmem; (void)offset; }
+static bool nv_rs_hmm_devmem_take_empty_root(struct nv_rs_hmm_devmem *devmem, u64 *offset, u32 *handle) {
+    (void)devmem; (void)offset; (void)handle; return false;
+}
+static bool nv_rs_hmm_must_use_sysmem(struct mm_struct *mm, u64 addr) { (void)mm; (void)addr; return true; }
+static struct nv_rs_hmm_migration *nv_rs_hmm_migration_alloc(void) { return NULL; }
+static void nv_rs_hmm_migration_free(struct nv_rs_hmm_migration *m) { (void)m; }
+static int nv_rs_hmm_migrate_setup(struct nv_rs_hmm_migration *m, const struct nv_rs_hmm_devmem *devmem,
+                                   struct mm_struct *mm, u64 addr) {
+    (void)m; (void)devmem; (void)mm; (void)addr; return -EFAULT;
+}
+static u64 nv_rs_hmm_migrate_src_dma(const struct nv_rs_hmm_migration *m, u32 gpu_id, void **dev_out) {
+    (void)m; (void)gpu_id; (void)dev_out; return 0;
+}
+static void nv_rs_hmm_migrate_dst(struct nv_rs_hmm_migration *m, struct nv_rs_hmm_devmem *devmem, u64 offset) {
+    (void)m; (void)devmem; (void)offset;
+}
+static bool nv_rs_hmm_migrate_commit(struct nv_rs_hmm_migration *m) { (void)m; return false; }
+static void nv_rs_hmm_migrate_finalize(struct nv_rs_hmm_migration *m) { (void)m; }
+static u64 nv_rs_hmm_migrate_same_offset(const struct nv_rs_hmm_migration *m, const struct nv_rs_hmm_devmem *devmem) {
+    (void)m; (void)devmem; return 0;
+}
+static u64 nv_rs_hmm_devmem_hmm_pfn(const struct nv_rs_hmm_devmem *devmem, u64 offset) {
+    (void)devmem; (void)offset; return 0;
+}
+static void nv_rs_hmm_devmem_set_block(struct nv_rs_hmm_devmem *devmem, u64 offset, void *block) {
+    (void)devmem; (void)offset; (void)block;
+}
+static void nv_rs_hmm_pfn_unlink(u64 hmm_pfn, void *block) { (void)hmm_pfn; (void)block; }
+static void nv_rs_hmm_migrate_drop_dst(struct nv_rs_hmm_migration *m) { (void)m; }
+static u32 nv_rs_hmm_devmem_evict(struct nv_rs_hmm_devmem *devmem, bool (*owned)(void *block, void *ctx), void *ctx) {
+    (void)devmem; (void)owned; (void)ctx; return 0;
+}
+static int nv_rs_uvm_hmm_vram_root_alloc(u32 gpu_id, u64 *offset, u32 *handle) {
+    (void)gpu_id; (void)offset; (void)handle; return -EFAULT;
+}
+static void nv_rs_uvm_hmm_vram_root_free(u32 gpu_id, u32 handle) { (void)gpu_id; (void)handle; }
+static int nv_rs_uvm_hmm_copy(u32 gpu_id, u64 dst, bool dst_video, u64 src, bool src_video, u64 size) {
+    (void)gpu_id; (void)dst; (void)dst_video; (void)src; (void)src_video; (void)size; return -EFAULT;
+}
+u64 nv_rs_uvm_hmm_vram_bytes(u32 gpu_id) { (void)gpu_id; return 0; }
 void nv_rs_uvm_hmm_requeue_resolving(void) { }
 bool nv_rs_uvm_hmm_pending(void) { return false; }
 static int vm_insert_page(struct vm_area_struct *vma, unsigned long addr, struct page *page);
