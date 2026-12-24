@@ -1648,8 +1648,8 @@ pub fn ecc_detailed_error_counts(ecc_enabled: bool, params: &mut [u8]) -> NvStat
 #[inline(never)]
 pub fn ecc_detailed_error_counts_with_dram(
     ecc_enabled: bool,
-    per_fbpa_sbe: &[u16; 16],
-    per_fbpa_dbe: &[u16; 16],
+    per_fbpa_sbe: &[u64; 16],
+    per_fbpa_dbe: &[u64; 16],
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 56 {
@@ -1666,10 +1666,8 @@ pub fn ecc_detailed_error_counts_with_dram(
         let flags = if unit == 8 || unit == 9 { 0x1 } else { 0x3 };
         put(params, 0x10, flags);
         if unit == 9 && subloc == 0 && (loc as usize) < per_fbpa_sbe.len() {
-            let sbe = u32::from(per_fbpa_sbe[loc as usize]);
-            let dbe = u32::from(per_fbpa_dbe[loc as usize]);
-            put(params, 0x18, sbe);
-            put(params, 0x28, dbe);
+            crate::le::idx::put_u64(params, 0x18, per_fbpa_sbe[loc as usize]);
+            crate::le::idx::put_u64(params, 0x28, per_fbpa_dbe[loc as usize]);
         }
     }
     status::OK
@@ -1683,8 +1681,8 @@ pub fn ecc_detailed_error_counts_with_dram(
 #[inline(never)]
 pub fn fb_ecc_get_errors_with_dram(
     ecc_enabled: bool,
-    per_fbpa_sbe: &[u16; 16],
-    per_fbpa_dbe: &[u16; 16],
+    per_fbpa_sbe: &[u64; 16],
+    per_fbpa_dbe: &[u64; 16],
     params: &mut [u8],
 ) -> NvStatus {
     if params.len() < 0x610 {
@@ -1701,8 +1699,8 @@ pub fn fb_ecc_get_errors_with_dram(
             let off = (5 + part * 6) * 16;
             if off + 16 <= params.len() {
                 // +0x00 = uncorrected (DBE), +0x08 = corrected (SBE).
-                put(params, off, u32::from(per_fbpa_dbe[part]));
-                put(params, off + 8, u32::from(per_fbpa_sbe[part]));
+                crate::le::idx::put_u64(params, off, per_fbpa_dbe[part]);
+                crate::le::idx::put_u64(params, off + 8, per_fbpa_sbe[part]);
             }
             part += 1;
         }

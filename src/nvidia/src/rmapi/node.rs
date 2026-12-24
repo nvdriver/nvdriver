@@ -562,13 +562,37 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         match escape {
             0x2a => !(top.len() >= 12 && server::gsp_forwarder_keeps_host_side(word(top, 8))),
             0x34 => {
-                top.len() >= 20
-                    && self
-                        .server
-                        .may_dup_from(caller, word(top, 0), word(top, 12), word(top, 16))
+                top.len() >= 20 && {
+                    let (dst, parent) = (word(top, 0), word(top, 4));
+                    let (src, object) = (word(top, 12), word(top, 16));
+                    let same_device = self.dup_same_device(dst, parent, src, object);
+                    self.server
+                        .may_dup_from_device(caller, dst, src, object, same_device)
+                }
             }
             _ => true,
         }
+    }
+
+    /// The RS_SHARE_TYPE_GPU test of a dup (`gpuresShareCallback_IMPL`, gpu_resource.c:285-321): the destination
+    /// parent is a device or under one, the source is under a device (the source itself is not its own ancestor,
+    /// `refFindAncestorOfType`), and both are the same device instance, which is one GPU here.
+    fn dup_same_device(
+        &self,
+        dst_client: u32,
+        dst_parent: u32,
+        src_client: u32,
+        src_handle: u32,
+    ) -> bool {
+        let Some(parent_device) = self.classes.ancestor_device(dst_client, dst_parent) else {
+            return false;
+        };
+        let Some(src) = self.classes.find(src_client, src_handle) else {
+            return false;
+        };
+        self.classes
+            .ancestor_device(src_client, src.parent)
+            .is_some_and(|device| device.gpu_id != 0 && device.gpu_id == parent_device.gpu_id)
     }
 
     /// The UVM bridge for stock `nvidia-uvm.ko` names an RM object by handle only: stock passes no control file
@@ -1471,11 +1495,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // failures preserve stock `serverCopyResource` status ordering even when tables
         // are full (`rs_server.c:1701-1729`).
         let dst_parent_in_classes = self.classes.find(dst_client, dst_parent).is_some();
+        let same_device = self.dup_same_device(dst_client, dst_parent, src_client, src_handle);
         let validated = match self.server.validate_dup(
             caller,
             dst_client,
             dst_parent,
             dst_parent_in_classes,
+            same_device,
             src_client,
             src_handle,
         ) {

@@ -10525,6 +10525,26 @@ impl Engine for LiveEngine {
         status::OK
     }
 
+    /// The readback comes after the flush, so it does not only show the write on its way. On a GPU
+    /// that is gone the first access fails, and nothing is written.
+    fn instance_write_checked(
+        &mut self,
+        _gpu: u32,
+        instance: Instance,
+        offset: u32,
+        value: u32,
+    ) -> NvStatus {
+        let address = instance.address + u64::from(offset);
+        let written = self
+            .pramin_write32_checked(address, value)
+            .and_then(|()| self.flush_bus_checked());
+        match written {
+            Ok(()) if self.pramin_read32_checked(address) == Some(value) => status::OK,
+            Ok(()) => status::INVALID_STATE,
+            Err(error) => error,
+        }
+    }
+
     fn instance_write64(
         &mut self,
         _gpu: u32,
@@ -13262,6 +13282,19 @@ impl Engine for LiveEnginePool {
     fn instance_write(&mut self, gpu: u32, instance: Instance, words: &[(u32, u32)]) -> NvStatus {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.instance_write(gpu, instance, words),
+            None => status::INVALID_STATE,
+        }
+    }
+
+    fn instance_write_checked(
+        &mut self,
+        gpu: u32,
+        instance: Instance,
+        offset: u32,
+        value: u32,
+    ) -> NvStatus {
+        match self.by_gpu_mut(gpu) {
+            Some(e) => e.instance_write_checked(gpu, instance, offset, value),
             None => status::INVALID_STATE,
         }
     }
@@ -16273,6 +16306,53 @@ mod tests {
             }
         }
         assert!(!pool.confirms_preempt(TSG_GPU + 1, 0), "no engine");
+        pool.clear_and_free();
+    }
+
+    /// 0x0080170f answers OK only when the timeslice word is in the instance block. On a GPU that is
+    /// gone the wait for the preempt reads 0, which looks complete; the write then fails.
+    #[test]
+    fn channel_timeslice_needs_a_write_that_arrives() {
+        const TIMESLICE: u64 = 0xf8;
+        let mock = MockPraminGuard::install();
+        let mut pool = LiveEnginePool::new();
+        let mut table = RmTable::new_in();
+        activate_gv100(&mut pool, &mock, &table);
+        pool.engines[0].arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
+        open_tsg(&mut table, &mut pool, 0x100, 1);
+        let address = table.channel(1, 0x101).unwrap().instance.address + TIMESLICE;
+        let word = || mock.with(|m| m.vram.get(&address).copied());
+        let set = |table: &mut RmTable, pool: &mut LiveEnginePool, microseconds: u16| {
+            let mut params = [0u8; 16];
+            params[..4].copy_from_slice(&0x101u32.to_le_bytes());
+            params[8..10].copy_from_slice(&microseconds.to_le_bytes());
+            table.set_channel_properties(pool, 1, 0, &params)
+        };
+        assert_eq!(word(), Some(0x1000_3080));
+        assert_eq!(set(&mut table, &mut pool, 2000), status::OK);
+        assert_eq!(word(), Some(0x1000_30fa));
+
+        // The write fails.
+        mock.with(|m| m.fail_write_phys = Some(address));
+        assert_eq!(set(&mut table, &mut pool, 60), status::INVALID_STATE);
+        assert_eq!(word(), Some(0x1000_30fa));
+        // The readback fails, or it shows another word.
+        mock.with(|m| {
+            m.fail_write_phys = None;
+            (m.fail_read_phys, m.fail_read_remaining) = (Some(address), 1);
+        });
+        assert_eq!(set(&mut table, &mut pool, 60), status::INVALID_STATE);
+        mock.with(|m| (m.ones_read_phys, m.ones_read_remaining) = (Some(address), 1));
+        assert_eq!(set(&mut table, &mut pool, 60), status::INVALID_STATE);
+        assert_eq!(set(&mut table, &mut pool, 60), status::OK);
+        assert_eq!(word(), Some(0x1000_003c));
+
+        // Every access fails.
+        let pci = core::mem::replace(&mut pool.engines[0].pci, core::ptr::null_mut());
+        assert_eq!(set(&mut table, &mut pool, 2000), status::INVALID_STATE);
+        pool.engines[0].pci = pci;
+        assert_eq!(word(), Some(0x1000_003c));
+        assert_eq!(set(&mut table, &mut pool, 2000), status::OK);
         pool.clear_and_free();
     }
 

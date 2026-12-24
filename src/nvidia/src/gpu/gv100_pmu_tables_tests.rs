@@ -1,5 +1,6 @@
 use super::*;
 extern crate std;
+use nv_rs_abi::NvStatus;
 use std::vec;
 use std::vec::Vec;
 
@@ -898,6 +899,157 @@ fn fan_policy_group_image_preserves_sparse_slots_and_publishes_only_on_success()
     rom[last] = 0;
     assert_eq!(write(&rom, RestoreRomV1, &mut out), None);
     assert_eq!(out, expected);
+}
+
+struct FanCoolerRegisters {
+    config: Result<u32, NvStatus>,
+    events: Result<u32, NvStatus>,
+    reads: Vec<u32>,
+}
+
+impl RegisterIo for FanCoolerRegisters {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.reads.push(offset);
+        match offset {
+            0x118f10 => self.config,
+            0x204b0 => self.events,
+            _ => panic!("read of {offset:#x}"),
+        }
+    }
+
+    fn write32(&mut self, offset: u32, _: u32) -> Result<(), NvStatus> {
+        panic!("write of {offset:#x}")
+    }
+}
+
+#[test]
+fn fan_cooler_set_row_reads_platform_fields_and_refuses_without_writing() {
+    const TABLE: usize = 0x900;
+    const ROW: usize = TABLE + 4 + 2 * 26;
+    const DCB: usize = 0xd00;
+    const GPIO: usize = 0xd40;
+    const PWM: usize = GPIO + 6 + 5;
+    const CONFIG: u32 = 0x0800_0000;
+    const EVENTS: u32 = 0x1234_5678;
+    const BOTH: &[u32] = &[0x118f10, 0x204b0];
+    const LOST: Result<u32, NvStatus> = Err(NvStatus(0x0f));
+
+    let (mut rom, _) = fan_policy_reference_rom();
+    rom.resize(0xe00, 0);
+    rom[0x98..0x9c].copy_from_slice(&(TABLE as u32).to_le_bytes());
+    rom[TABLE..TABLE + 4].copy_from_slice(&[0x10, 4, 26, 3]);
+    rom[ROW..ROW + 26].copy_from_slice(&[
+        2, 1, 10, 90, 0x3d, 3, 0, 0x10, 0, 0, 0x09, 0xa8, 0x61, 0, 0xa0, 0x0b, 0xa0, 0x0f, 0, 0x12,
+        0xb8, 0x0b, 0, 80, 0xa5, 0xa5,
+    ]);
+    rom[0x36..0x38].copy_from_slice(&(DCB as u16).to_le_bytes());
+    rom[DCB..DCB + 2].copy_from_slice(&[0x41, 35]);
+    rom[DCB + 6..DCB + 10].copy_from_slice(&rom_dcb::DCB_SIGNATURE.to_le_bytes());
+    rom[DCB + 10..DCB + 12].copy_from_slice(&(GPIO as u16).to_le_bytes());
+    rom[GPIO..GPIO + 4].copy_from_slice(&[0x41, 6, 2, 5]);
+    // The PWM row uses the alias 0x7b of function 0x09.
+    rom[GPIO + 6..GPIO + 16].copy_from_slice(&[21, 0x3d, 0, 0, 0, 16, 0x7b, 0, 0, 0xa0]);
+
+    let encode = |rom: &[u8], slot, config, events, out: &mut _| {
+        let mut io = FanCoolerRegisters {
+            config,
+            events,
+            reads: Vec::new(),
+        };
+        let vbios = Vbios::new(rom, 0, 0x900, 0).unwrap();
+        let done = vbios.write_gv100_fan_cooler_set_row(slot, &mut io, out);
+        (done, io.reads)
+    };
+    let mut expected = [0; GV100_FAN_COOLER_SET_ROW_BYTES];
+    expected[0] = 2;
+    expected[6..9].copy_from_slice(&[1, 3, 21]);
+    expected[0x34] = 1;
+    for (at, value) in [
+        (0x0c, 2976u32),
+        (0x10, 4000),
+        (0x14, 6554),
+        (0x18, 58982),
+        (0x1c, 1080),
+        (0x20, EVENTS),
+        (0x24, 52429),
+        (0x28, 2_929_687),
+        (0x30, 10),
+        (0x38, 0x1200),
+    ] {
+        expected[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut out = [0xa5; GV100_FAN_COOLER_SET_ROW_BYTES];
+    let all = encode(&rom, 2, Ok(CONFIG), Ok(EVENTS), &mut out);
+    assert_eq!(all, (Some(()), BOTH.to_vec()));
+    assert_eq!(out, expected);
+
+    // An active-high pin, a maximum of 100 %, and no hold or MAXFAN duty: the
+    // mask register is not touched.
+    let mut other = rom.clone();
+    other[PWM + 4] = 0xe0;
+    other[ROW + 3] = 100;
+    other[ROW + 20..ROW + 24].fill(0);
+    expected[0x34] = 0;
+    expected[0x18..0x1c].copy_from_slice(&[0, 0, 1, 0]);
+    expected[0x20..0x2c].fill(0);
+    let no_hold = encode(&other, 2, Ok(CONFIG), LOST, &mut out);
+    assert_eq!(no_hold, (Some(()), BOTH[..1].to_vec()));
+    assert_eq!(out, expected);
+
+    let mut refuse = |rom: &[u8], slot, config, events, reads: usize, what: &str| {
+        let refused = encode(rom, slot, config, events, &mut out);
+        assert_eq!(refused, (None, BOTH[..reads].to_vec()), "{what}");
+        assert_eq!(out, expected, "{what}");
+    };
+    for (config, events, reads, what) in [
+        (Ok(!CONFIG & 0x7fff_ffff), Ok(EVENTS), 1, "bit 27 clear"),
+        (LOST, Ok(EVENTS), 1, "failed source read"),
+        (Ok(0xbadf_1100), Ok(EVENTS), 1, "source fault word"),
+        (Ok(CONFIG), LOST, 2, "failed mask read"),
+        (Ok(CONFIG), Ok(0xbadf_1100), 2, "mask fault word"),
+        (Ok(CONFIG), Ok(0), 2, "zero mask with a hold"),
+    ] {
+        refuse(&rom, 2, config, events, reads, what);
+    }
+    for (field, bad, reads, what) in [
+        (ROW, 1, 0, "type 1"),
+        (ROW + 2, 90, 0, "equal duty bounds"),
+        (ROW + 3, 101, 0, "maximum duty over 100 %"),
+        (ROW + 5, 0, 0, "tach rate"),
+        (ROW + 7, 0x20, 0, "scale"),
+        (ROW + 8, 1, 0, "scale offset"),
+        (ROW + 15, 0x0f, 0, "equal RPM bounds"),
+        (ROW + 19, 0, 0, "tach gain"),
+        (ROW + 22, 1, 0, "floor duty"),
+        (ROW + 23, 0, 0, "no MAXFAN duty"),
+        (ROW + 23, 91, 0, "MAXFAN duty over the maximum"),
+        (ROW + 4, 0x3e, 0, "no tach pin"),
+        (ROW + 10, 0x0a, 0, "no PWM pin"),
+        (PWM + 2, 0x5e, 0, "THERM_PWM source"),
+        (PWM, 17, 1, "other pin"),
+        (PWM + 4, 0x80, 1, "output not enabled when off"),
+        (ROW + 12, 0x01, 1, "period over 13 bits"),
+        (GPIO, 0x40, 0, "GPIO table version"),
+    ] {
+        let mut bad_rom = rom.clone();
+        bad_rom[field] = bad;
+        refuse(&bad_rom, 2, Ok(CONFIG), Ok(EVENTS), reads, what);
+    }
+    for stride in [25, 27] {
+        let mut bad_rom = rom.clone();
+        bad_rom[TABLE + 2] = stride;
+        bad_rom.copy_within(ROW..ROW + 26, TABLE + 4 + 2 * usize::from(stride));
+        refuse(&bad_rom, 2, Ok(CONFIG), Ok(EVENTS), 0, "row length");
+    }
+    rom[TABLE + 3] = 33;
+    rom.copy_within(ROW..ROW + 26, TABLE + 4 + 32 * 26);
+    refuse(&rom, 0, Ok(CONFIG), Ok(EVENTS), 0, "hole");
+    refuse(&rom, 32, Ok(CONFIG), Ok(EVENTS), 0, "slot 32");
+    // The last slot, with the MAXFAN duty equal to the maximum.
+    rom[ROW + 23] = 90;
+    rom.copy_within(ROW..ROW + 26, TABLE + 4 + 31 * 26);
+    let last = encode(&rom, 31, Ok(CONFIG), Ok(EVENTS), &mut out);
+    assert_eq!((last.0, &out[0x24..0x28]), (Some(()), &out[0x18..0x1c]));
 }
 
 #[test]

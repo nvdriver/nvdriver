@@ -6688,9 +6688,29 @@ fn publish_heap_locked(
             g.mem.has_display
                 && GspFirmwareChipFamily::from_boot_id(&g.boot_id()) == GspFirmwareChipFamily::Gb20y
         });
+        // The static 1:1 BAR1 window covers `[0, bar1_mapped)`; when it is smaller than the
+        // framebuffer, client allocations below it are CPU-mappable through BAR1 and those
+        // above it are not. With dynamic BAR1 active the whole heap is remappable, so no
+        // placement limit is published (see `Table::set_bar1_mappable_end`).
+        let bar1_mappable_end = if !g.dyn_bar1.is_active()
+            && g.mem.bar1_mapped != 0
+            && g.mem.bar1_mapped < g.mem.info.fb_length
+        {
+            g.mem.bar1_mapped
+        } else {
+            0
+        };
         unsafe {
             crate::rmapi_node::ga10x_facts(
-                gpu_id, base, last, uuid, mobile, display, gcx, vbios,
+                gpu_id,
+                base,
+                last,
+                uuid,
+                mobile,
+                display,
+                gcx,
+                vbios,
+                bar1_mappable_end,
             )
         };
         start_client_heap_scrub(gpu_id, g, base, last);

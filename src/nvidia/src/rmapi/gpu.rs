@@ -1569,7 +1569,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     ctrl_ext7::CMD_DEV_1104,
     ctrl_ext7::CMD_DEV_1304,
     ctrl_ext7::CMD_DEV_1306,
-    ctrl_ext7::CMD_DEV_170F,
+    channel::CMD_SET_CHANNEL_PROPERTIES,
     ctrl_ext7::CMD_DEV_1711,
     ctrl_ext7::CMD_DEV_1712,
     ctrl_ext7::CMD_DEV_1801,
@@ -2729,6 +2729,8 @@ pub struct GpuFacts {
     pub gv100_gr_static_info_loaded: bool,
     /// Pre-GSP framebuffer, L2 cache, and DRAM bus geometry read from BAR0 (`0x20801301`/`0x20801303`).
     pub fb_geo: Option<FbGeometry>,
+    /// L2 layout of each partition, read at activation (`0x20801328`).
+    pub l2_layout: Option<super::l2_layout::L2Layout>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
     /// GV100: ECC on or off for all units, read at activation (`nvml_ctrl::read_gv100_ecc_units`);
@@ -2856,12 +2858,12 @@ pub struct GpuFacts {
     /// module load, baselined on first snapshot so sticky hardware latches clear on reload).
     pub live_ecc_dram_sbe: u64,
     pub live_ecc_dram_dbe: u64,
-    pub live_ecc_per_fbpa_sbe: [u16; 16],
-    pub live_ecc_per_fbpa_dbe: [u16; 16],
+    pub live_ecc_per_fbpa_sbe: [u64; 16],
+    pub live_ecc_per_fbpa_dbe: [u64; 16],
     /// Subpartitions in the start value of their partition (bits as in `FbpaEccSnapshot::valid_subp_mask`).
     pub live_ecc_base_subps: u32,
-    pub live_ecc_base_sbe: [u16; 16],
-    pub live_ecc_base_dbe: [u16; 16],
+    pub live_ecc_base_sbe: [u64; 16],
+    pub live_ecc_base_dbe: [u64; 16],
     /// Live PCIe Link Capabilities & Link Control/Status read from PCIe config space
     /// for pre-GSP GPUs (`0x2080_1802` / `0x2080_1823`). `None` falls back to static defaults.
     pub pcie_link_caps: Option<crate::gpu::cpu_rm_info::LinkCaps>,
@@ -3131,6 +3133,7 @@ impl GpuFacts {
             gr_pes: None,
             gv100_gr_static_info_loaded: false,
             fb_geo: None,
+            l2_layout: None,
             ecc_enabled: false,
             gv100_ecc_units: None,
             active_nvlink_mask: 0,
@@ -3206,7 +3209,7 @@ impl GpuFacts {
     /// keeps its last counts and nothing is stored. When the other subpartition is added later, the sum of that poll
     /// gives the new start value: errors of either one since the last stored poll are left out.
     pub fn update_live_ecc_snapshot(&mut self, snap: &crate::gpu::hbm_clock::FbpaEccSnapshot) {
-        let update = |raw: u16, base: &mut u16, since: &mut u16, more: bool| {
+        let update = |raw: u64, base: &mut u64, since: &mut u64, more: bool| {
             // `base + since` is the sum of the last stored poll. When it falls, one subpartition alone may have been
             // cleared while the other still holds errors from before the start, so a fall never raises the count.
             if more || raw < *base + *since {
@@ -3227,16 +3230,9 @@ impl GpuFacts {
                 self.live_ecc_base_subps |= read;
             }
         }
-        self.live_ecc_dram_sbe = self
-            .live_ecc_per_fbpa_sbe
-            .iter()
-            .map(|&n| u64::from(n))
-            .sum();
-        self.live_ecc_dram_dbe = self
-            .live_ecc_per_fbpa_dbe
-            .iter()
-            .map(|&n| u64::from(n))
-            .sum();
+        // Cannot overflow: 32 counts below 2^33 each.
+        self.live_ecc_dram_sbe = self.live_ecc_per_fbpa_sbe.iter().sum();
+        self.live_ecc_dram_dbe = self.live_ecc_per_fbpa_dbe.iter().sum();
     }
     /// State of the class database, when its inputs are known. After the sweep the display
     /// fuse decides which records are left; without a read of it the list is unavailable.
@@ -3382,6 +3378,18 @@ impl GpuFacts {
     pub fn is_gv100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
+    }
+    /// The framebuffer region that `0x20801320` reports: the client heap, whose size `HEAP_SIZE` of
+    /// `0x20801303` also gives, and the number of L2 partitions. `None` while no engine runs, or if
+    /// the framebuffer registers were not readable. Also `None` on GM108 and GM200 to GP100: their
+    /// answer in stock was not executed.
+    fn fb_region(&self) -> Option<(VideoRegion, u32)> {
+        match self.arch() {
+            [0x110, 7, _] | [0x130, 2 | 4 | 6 | 7 | 8, _] | [0x140, 0, _] => {
+                Some((self.video?, self.fb_geo?.ltc_count))
+            }
+            _ => None,
+        }
     }
     /// 0x20801109 `NV2080_CTRL_CMD_FIFO_GET_INFO` (`_nv057711rm`) on a chip without GSP-RM.
     /// `channels` is the number of channel ids of the GPU. The indices without a proven
@@ -3823,8 +3831,9 @@ fn is_gp100_pcie_16gb(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8
 }
 
-/// `0x2080a097` on GP100: the two words stock 580.178.04 puts after a domain's percentage on a
-/// Tesla P100 (recorded under a compute load, the same on two boards). No public header names them.
+/// `0x2080a097` on GP100 and GP102: the two words stock puts after a domain's percentage on a
+/// Tesla P100 (580.178.04, recorded under a compute load, the same on two boards) and on a GeForce
+/// GTX 1080 Ti (580.196.07, idle). No public header names them.
 const fn gp100_utilization_v2_extra(domain: u32) -> Option<(u32, u32)> {
     match domain {
         0x1000 => Some((40, 20)),
@@ -11481,6 +11490,29 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 (Kind::Device, channel::CMD_CHANNEL_LIST) => {
                     classes.channels.channel_list(client, params, self.nested)
                 }
+                (Kind::Device, channel::CMD_SET_CHANNEL_PROPERTIES) => {
+                    let facts = self.gpus.facts(entry.gpu_id);
+                    match facts.filter(|facts| facts.is_pre_gsp() && !facts.is_gv11b()) {
+                        Some(facts) if params.len() >= 16 => {
+                            // Like stock, only a channel of this client below this device.
+                            let channel = get(params, 0);
+                            let owner = classes.ancestor_device(client, channel);
+                            if owner.is_some_and(|owner| owner.handle == handle) {
+                                let minimum = facts.min_timeslice_us();
+                                classes.channels.set_channel_properties(
+                                    &mut *self.engine,
+                                    client,
+                                    minimum,
+                                    params,
+                                )
+                            } else {
+                                status::INVALID_CHANNEL
+                            }
+                        }
+                        Some(_) => status::INVALID_PARAM_STRUCT,
+                        None => status::NOT_SUPPORTED,
+                    }
+                }
                 (Kind::Subdevice, channel::CMD_CTX_BUFFER_SIZE) => classes
                     .channels
                     .context_buffer_size(&mut *self.engine, &view, client, params),
@@ -13256,6 +13288,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             })
     }
 
+    fn caller_euid(&self) -> u32 {
+        self.os.current_euid()
+    }
     fn keeps_internal_child(&self, child: &ObjectRef) -> bool {
         // `kchangrpapiSetLegacyMode`'s shares: the group keeps them when the channel that made it legacy fails later
         child.class == channel::CLASS_SHARE
@@ -13318,6 +13353,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         ) || matches!(
             method.id,
             channel::CMD_CHANNEL_LIST
+                | channel::CMD_SET_CHANNEL_PROPERTIES
                 | channel::CMD_CTX_BUFFER_SIZE
                 | channel::CMD_PROMOTE_CTX
                 | channel::CMD_EVICT_CTX
@@ -14511,27 +14547,29 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if num_domains == 0 || num_domains > 32 || num_clk_samples > 32 {
                     return status::INVALID_ARGUMENT;
                 }
-                // GP100: nvidia-smi 580.178.04 asks a Tesla P100 for utilization.gpu as domain
-                // 0x1000 (and utilization.memory as 0x10). Stock answers it with the GPU
-                // utilization, two more words per domain and its own tail [O].
-                let gp100 = gpu.is_gp100();
+                // nvidia-smi 580.178.04 asks for utilization.gpu as the graphics domain of our
+                // `0x20809064` reply (and for utilization.memory as 0x10): 0x1000 where the public
+                // map is stock's. Stock answers it with the GPU utilization, two more words per
+                // domain and its own tail [O].
+                let doubled = uses_2x_clock_domains(gpu);
                 for i in 0..num_domains {
                     let dom = get(params, 4 + 16 * i);
                     let pct = match dom {
                         0x1 => gpu.live_gpu_util_pct.min(100),
                         0x10 => gpu.live_mem_util_pct.min(100),
-                        0x1000 if gp100 => gpu.live_gpu_util_pct.min(100),
+                        0x1000 if doubled => gpu.live_gpu_util_pct.min(100),
                         0x20 | 0x1000 | 0x10_0000 => 0,
                         _ => return status::INVALID_ARGUMENT,
                     };
                     put(params, 8 + 16 * i, pct);
-                    if let Some((first, second)) = gp100_utilization_v2_extra(dom).filter(|_| gp100)
+                    if let Some((first, second)) =
+                        gp100_utilization_v2_extra(dom).filter(|_| doubled)
                     {
                         put(params, 12 + 16 * i, first);
                         put(params, 16 + 16 * i, second);
                     }
                 }
-                if gp100 {
+                if doubled {
                     put(params, 0x488, 167_000); // samplingPeriodUs
                     put(params, 0x48c, 0); // bValid
                 } else {
@@ -14874,12 +14912,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
                 }
-                if method.id == ctrl_ext3::CMD_GPU_0123 {
-                    let refused = kernel_ce::engines_v1_request(params);
-                    if refused != status::OK {
-                        return refused;
-                    }
-                }
                 match stage {
                     Some(stage) if method.id == CMD_ENGINES => {
                         kernel_ce::engines_for_arch(arch, stage, params)
@@ -14893,12 +14925,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     None => status::NOT_SUPPORTED,
                 }
             }
+            // `_nv057670rm`: LTC mask and count, slice mask and count of partition `params[0]`.
+            ctrl_ext6::CMD_FB_1328
+                if params.len() >= 20 && matches!(gpu.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) =>
+            {
+                let [ltcs, slices] = match (gpu.arch()[0], gpu.l2_layout) {
+                    // GM107 and GM108: constants for every index (`_nv044755rm`, `_nv044746rm`).
+                    (0x110, _) => [1, 0],
+                    (_, Some(layout)) => layout.partition(params[0]),
+                    // Registers not read: stock divergence SD-122.
+                    (_, None) => return status::NOT_SUPPORTED,
+                };
+                put(params, 4, ltcs);
+                put(params, 8, ltcs.count_ones());
+                put(params, 12, slices);
+                put(params, 16, slices.count_ones());
+                status::OK
+            }
             // `_nv057795rm`. On later chips GSP-RM owns the engine list, not `class_db`.
             ctrl_ext3::CMD_GPU_0124 if gpu.arch()[0] < 0x160 => {
+                // A kernel caller can send a count without a list here: the reply is the count.
                 let (capacity, list) = (get(params, 4), quad(params, 8));
-                if crate::rmapi::abi::embedded_words_refused(capacity, list) {
-                    return status::INVALID_ARGUMENT;
-                }
                 let Some(descriptor) = kernel_ce::engine_descriptor(get(params, 0)) else {
                     return status::INVALID_ARGUMENT;
                 };
@@ -15266,6 +15313,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 put(params, 4, in_use);
                 status::OK
             }
+            // `_nv057663rm`: without a region the fixed answer stays, no region and NOT_SUPPORTED.
+            ctrl_ext3::CMD_FB_1320 => match gpu.fb_region() {
+                Some((heap, ltcs)) => ctrl_ext3::one_fb_region(params, heap.base, heap.last, ltcs),
+                None => {
+                    super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED)
+                }
+            },
             // `_nv058407rm` (`0x2080a034`, 20 bytes): the VBIOS PERF TEST SPEC record.
             ctrl_ext::CMD_PERF_GET_INFO_A034 => {
                 ctrl_ext::perf_get_info_a034(params, gpu.perf_test_spec.as_ref())

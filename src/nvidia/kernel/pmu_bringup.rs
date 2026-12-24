@@ -4880,8 +4880,6 @@ fn runtime_init_tick_aux(
     live_volt_uv: Option<u32>,
 ) {
     let (hbm_session, hbm_write_tracker) = runtime_hbm_startup(io.registers);
-    let mut known_subp_dbe = nv_rs_core::gpu::hbm_clock::SubpDbe::default();
-    let (init_ecc_sbe, init_ecc_dbe, _) = poll_and_publish_ecc(io.registers, 0, &mut known_subp_dbe);
     let init_power_mw = ina3221_loc
         .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
         .or_else(|| pmu_power_read(io));
@@ -4902,7 +4900,7 @@ fn runtime_init_tick_aux(
     let live_mclk_khz = hbm_session.current_khz;
     let last_req_gpc = effective_v100_p0_gpc_ndiv(io.registers.pci_token(), vbios_vf);
     let saved_idle_pcie_gen = io.registers.retained_gv100_idle_pcie_gen();
-    field!(io, tick_aux).write(TickAux {
+    let aux = field!(io, tick_aux).write(TickAux {
         slow_tick_div: 0,
         wake_pending: false,
         wake_fallback_cap: u16::MAX,
@@ -4915,9 +4913,9 @@ fn runtime_init_tick_aux(
         last_activity_epoch: crate::rmapi_node::gpu_activity_epoch(init_gpu_id),
         last_hbm_activity_epoch: crate::rmapi_node::gpu_activity_epoch(init_gpu_id),
         last_clock_lock_epoch: crate::rmapi_node::gpu_locked_gpc_clocks(init_gpu_id).1,
-        prev_ecc_sbe: init_ecc_sbe,
-        prev_ecc_dbe: init_ecc_dbe,
-        known_subp_dbe,
+        prev_ecc_sbe: 0,
+        prev_ecc_dbe: 0,
+        known_subp_dbe: [[core::hint::black_box(0); 2]; 16],
         last_hw_util: None,
         hbm_deferred: nv_rs_core::gpu::hbm_clock::HbmDeferredStep::new(),
         saved_idle_pcie_gen,
@@ -4933,6 +4931,8 @@ fn runtime_init_tick_aux(
         applied_gpc_ndiv,
         pending_volt_drop_uv: None,
     });
+    // In place: a local of this size would be moved with a `memcpy` call, which the module gate refuses.
+    (aux.prev_ecc_sbe, aux.prev_ecc_dbe, _) = poll_and_publish_ecc(io.registers, 0, &mut aux.known_subp_dbe);
 }
 
 #[cfg(not(nv_rs_edu_guest))]

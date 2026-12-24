@@ -11245,6 +11245,16 @@ u32 nv_rs_current_uid(void)
     return uid;
 }
 
+/*
+ * The effective uid of the calling task as os_get_euid() takes it (NV_CURRENT_EUID, nv-linux.h:156) for the
+ * OS security token of a new RM client (osGetSecurityToken, os.c:3850-3870).
+ */
+u32 nv_rs_current_euid(void);
+u32 nv_rs_current_euid(void)
+{
+    return __kuid_val(current_euid());
+}
+
 void nv_rs_current_comm(u8 *out, size_t len);
 void nv_rs_current_comm(u8 *out, size_t len)
 {
