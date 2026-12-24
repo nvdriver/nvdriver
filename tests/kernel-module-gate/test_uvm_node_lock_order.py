@@ -2350,7 +2350,7 @@ static int nv_rs_hmm_migrate_setup(struct nv_rs_hmm_migration *m, const struct n
                                    struct mm_struct *mm, u64 addr, const void *block) {
     (void)m; (void)devmem; (void)mm; (void)addr; (void)block; return -EFAULT;
 }
-static void nv_rs_hmm_migrate_keep_src(const struct nv_rs_hmm_migration *m, u32 gpu_id, void *dev, u64 dma) {
+static void nv_rs_hmm_migrate_keep(struct nv_rs_hmm_migration *m, u32 gpu_id, void *dev, u64 dma) {
     (void)m; (void)gpu_id; (void)dev; (void)dma;
 }
 static u64 nv_rs_hmm_migrate_src_dma(const struct nv_rs_hmm_migration *m, u32 gpu_id, void **dev_out) {

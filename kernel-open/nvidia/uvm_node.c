@@ -2079,7 +2079,7 @@ static void nv_rs_uvm_hmm_roots_release(void)
 
 /* Tries of an eviction before the device pages left are given up. Stock retries until done (uvm_hmm.c:340-368): its
  * pages always move in the end, while here a page whose address a GPU may still translate is skipped, and the RM API
- * node lock or a page lock can be busy for a while (stock divergence SD-108). */
+ * node lock or a page lock can be busy for a while (stock divergence SD-114). */
 #define NV_RS_UVM_HMM_EVICT_TRIES 1000
 
 /* uvm_hmm_unregister_gpu at the VA space's end (uvm_hmm.c:322-375): its GPU PTEs retired first (a device page then
@@ -2273,8 +2273,8 @@ static void nv_rs_uvm_hmm_retire_others(const struct nv_rs_hmm_block *block, u64
  * (uvm_hmm_gpu_fault_finalize_and_map), so no GPU maps a released page. The RM API and UVM locks come before
  * mmap_lock, so they are only tried here (reports/hmm-rea §13.2): busy, the page is queued again. Nothing isolated, a
  * GPU that went (nv_rs_hmm_devmem_dead) or a failed copy leaves the page to H3's system mapping; a copy the GPU may
- * still complete keeps its source page (nv_rs_hmm_migrate_keep_src). Sets d->migrated when the page was answered
- * here. */
+ * still complete keeps its source page and its destination's video memory (nv_rs_hmm_migrate_keep). Sets d->migrated
+ * when the page was answered here. */
 static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
 {
     struct nv_rs_hmm_block *block = d->block;
@@ -2340,13 +2340,14 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
     nv_rs_hmm_unlock();
     err = what == NV_RS_HMM_MIGRATE_COPY ? nv_rs_uvm_hmm_copy(d->gpu_id, vid, true, src, false, PAGE_SIZE) : 0;
     if (err) {
-        mutex_unlock(&nv_rs_uvm_lock);
-        nv_rs_rmapi_node_unlock();
         if (err == -ETIMEDOUT) {
-            /* the GPU may still read the source: it stays referenced and mapped */
-            nv_rs_hmm_migrate_keep_src(d->mig, d->gpu_id, dev, src);
+            /* the GPU may still read the source and write the destination: both are kept, before the RM API lock goes
+             * so that a teardown taking it next releases them */
+            nv_rs_hmm_migrate_keep(d->mig, d->gpu_id, dev, src);
             src = 0;
         }
+        mutex_unlock(&nv_rs_uvm_lock);
+        nv_rs_rmapi_node_unlock();
         goto drop;
     }
     /* the kernel may still decline the move: then finalize gives the destination back itself */

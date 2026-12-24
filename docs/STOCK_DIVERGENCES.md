@@ -591,7 +591,7 @@ a new entry starts at SD-26.
   comment `stock divergence SD-84`; `Pde0Batch2m`).
 - **Status**: Open.
 
-### SD-108: a device page whose address a GPU may still translate is not waited for when it is evicted
+### SD-114: a device page whose address a GPU may still translate is not waited for when it is evicted
 - **Stock:** at a VA space's end and at GPU removal, `uvm_hmm_unregister_gpu` (`uvm_hmm.c:322-375`,
   open-gpu-kernel-modules 615.71.09) migrates every device page of the GPU back to system memory and retries until
   each one has moved (`uvm_hmm_pmm_gpu_evict_pfn`: `migrate_device_range`, the copy, a zeroed page if the copy
@@ -612,7 +612,7 @@ a new entry starts at SD-26.
   process reads zeros where its data was, or the log has "device pages could not go back to system memory" or "goes
   with ... device pages not moved back".
 - **Code:** `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_hmm_evict`, `nv_rs_uvm_hmm_gpu_evict`,
-  `nv_rs_uvm_hmm_page_busy`, `NV_RS_UVM_HMM_EVICT_TRIES`, comment `stock divergence SD-108`);
+  `nv_rs_uvm_hmm_page_busy`, `NV_RS_UVM_HMM_EVICT_TRIES`, comment `stock divergence SD-114`);
   `kernel-open/nvidia/hmm_adapter.c` (`nv_rs_hmm_devmem_migrate_to_ram`).
 - **Status:** open.
 

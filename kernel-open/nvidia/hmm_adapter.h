@@ -100,9 +100,10 @@ u64 nv_rs_hmm_devmem_hmm_pfn(const struct nv_rs_hmm_devmem *devmem, u64 offset);
 void nv_rs_hmm_devmem_set_block(struct nv_rs_hmm_devmem *devmem, u64 offset, void *block);
 void nv_rs_hmm_pfn_unlink(u64 hmm_pfn, void *block);
 void nv_rs_hmm_migrate_drop_dst(struct nv_rs_hmm_migration *m);
-/* a copy nv_rs_uvm_hmm_copy could not see complete (-ETIMEDOUT): its system pages stay referenced and DMA-mapped until
- * the GPU's DMA is confirmed stopped (nv_rs_hmm_kept_release) */
-void nv_rs_hmm_migrate_keep_src(const struct nv_rs_hmm_migration *m, u32 gpu_id, void *dev, u64 dma);
+/* a copy nv_rs_uvm_hmm_copy could not see complete (-ETIMEDOUT): its system page stays referenced and DMA-mapped, and
+ * its destination device page allocated, until the GPU's DMA is confirmed stopped (nv_rs_hmm_kept_release); under the
+ * RM API node lock */
+void nv_rs_hmm_migrate_keep(struct nv_rs_hmm_migration *m, u32 gpu_id, void *dev, u64 dma);
 void nv_rs_hmm_kept_release(u32 gpu_id);
 /* HMM H4e: every used device page that `evictable` takes (with nv_rs_hmm_lock held) goes back to system memory; how
  * many could not now. `rm_locked`: the caller holds the RM API node lock */
