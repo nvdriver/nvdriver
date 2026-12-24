@@ -1683,3 +1683,27 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/server.rs` (`control_with_version`), `src/nvidia/src/rmapi/node.rs`
   (`nested_plan`), `src/nvidia/kernel/gsp_route.rs` (`gpu_get_engines_v1_gsp`).
 - **Status:** open.
+
+### SD-132: only the fan policy's thermal channel comes from the ROM
+
+- **Stock:** 580.178.04 sends the group (unit `0x14`, class `0x23`) once per open with every ROM channel. On two
+  Quadro GV100 that is 24 rows, mask `0x1f7c3fff`, tag byte 1 (`_nv000263rm` `0x2a4272`); a Tesla V100 ROM holds the
+  same 24 rows. `_nv000263rm` parses the rows, `_nv000261rm` applies the adjustment table, `_nv016161rm`
+  (`0xa779a7..0xa77a25`) sets the valid range, `_nv058885rm` (`0xa74148..0xa7419c`) and `_nv016153rm`
+  (`0xa77b49..0xa77b5c`) write them.
+- **nvdriver:** the group has 16 rows, mask `0xffff`, tag byte `0xff`. The row of the channel that the type-1 fan
+  policies name is stock's. The other 15 are a startup row: device 0, provider 0, no valid range, 125 C maximum. All
+  16 are startup rows if no policy names a channel, two policies name different ones, the channel is above 15 or not
+  on device 0, or the VBIOS is not available or not valid.
+- **Why:** channel 0 has to exist: the PMU's leakage equation names it (entry byte `+0x1d`, PMU `0x11cc4`, `0x19b6b`)
+  and halts if it is missing (`0x19b80`). Most other ROM rows belong to thermal devices that the driver does not send
+  yet. Slots 14 and 15, which stock leaves empty, stay filled as before.
+- **Leakage input:** with a type-1 fan policy on channel 0, the leakage equation reads stock's row: provider 5, clamped
+  to -40..150 C. Without one (Tesla V100) it still reads the startup row, provider 0 without a clamp, where stock reads
+  provider 5.
+- **Stock's likely reason:** not applicable: it sends all devices first.
+- **Suspect it when:** a fan does not follow the GPU temperature, PMU leakage power differs from stock, or it differs
+  between a card with a fan policy and one without.
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_therm_load`), `src/nvidia/src/gpu/gv100_pmu_tables.rs`
+  (`gv100_fan_policy_channel_row`), comments `stock divergence SD-132`.
+- **Status:** open.

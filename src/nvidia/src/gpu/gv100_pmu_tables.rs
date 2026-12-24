@@ -276,8 +276,7 @@ impl<'a> Vbios<'a> {
     }
 
     /// Opens the v1 Fan Policy ROM table through the checked last BIT P v2
-    /// token. The returned view describes candidates for host inspection.
-    #[cfg(not(target_os = "none"))]
+    /// token. The returned view describes candidates, not admitted policies.
     pub fn gv100_fan_policy_candidates(&self) -> Option<Gv100FanPolicyCandidates<'a>> {
         // _nv037435rm: the 24-dword layout first includes slot 0x5c.
         // Stock divergence SD-94: require the full admitted token and table.
@@ -285,10 +284,28 @@ impl<'a> Vbios<'a> {
         self.fan_policy_candidates(token)
     }
 
-    #[cfg(not(target_os = "none"))]
     fn fan_policy_candidates(&self, token: usize) -> Option<Gv100FanPolicyCandidates<'a>> {
         let rows = self.p_v1_rows(token, 0x5c, 4, 33)??;
         Some(Gv100FanPolicyCandidates { rows })
+    }
+
+    /// The channel that the type-1 fan policies name (`_nv013030rm` reads it at
+    /// `0x2b4968`) and its class-0x23 SET row, if GPU device 0 provides it.
+    /// `None` when no policy names a channel, two policies name different ones,
+    /// the channel is outside the driver's group, or a table is not valid
+    /// (stock divergence SD-132).
+    pub fn gv100_fan_policy_channel_row(&self) -> Option<(u8, [u8; THERM_CHANNEL_ENTRY_BYTES])> {
+        let policies = self.gv100_fan_policy_candidates()?;
+        let mut named = (0..u32::BITS as u8)
+            .filter_map(|slot| policies.candidate_at(slot)?.thermal_channel_slot);
+        let channel = named.next()?;
+        if usize::from(channel) >= pmu_volt::THERM_CHANNEL_SLOTS || named.any(|n| n != channel) {
+            return None;
+        }
+        let mut row = [0; THERM_CHANNEL_ENTRY_BYTES];
+        self.gv100_gpu_thermal_channels()?
+            .write_group_slot(channel, &mut row)?
+            .then_some((channel, row))
     }
 
     /// Resolves the cooler and any explicit thermal channel at their original
@@ -611,7 +628,6 @@ impl<'a> Vbios<'a> {
 }
 
 /// Initial fields of a GV100 fan policy at its original ROM ordinal.
-#[cfg(not(target_os = "none"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gv100FanPolicyCandidate {
     pub cooler_slot: u8,
@@ -661,12 +677,10 @@ pub enum Gv100FanPolicyGroupMode {
     RestoreRomV1,
 }
 
-#[cfg(not(target_os = "none"))]
 pub struct Gv100FanPolicyCandidates<'a> {
     rows: RomRows<'a>,
 }
 
-#[cfg(not(target_os = "none"))]
 impl<'a> Gv100FanPolicyCandidates<'a> {
     /// Returns a type-1 policy candidate in the E32 window. The referenced
     /// cooler and channel need independent resolution before use.

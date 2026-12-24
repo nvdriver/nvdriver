@@ -772,6 +772,58 @@ fn fan_policy_references_check_cooler_mode_and_explicit_channel() {
     );
 }
 
+#[test]
+fn fan_policy_channel_row_needs_one_named_gpu_channel() {
+    let (mut rom, [_, channel, policy]) = fan_policy_reference_rom();
+    let named = |rom: &[u8]| {
+        Vbios::new(rom, 0, 0x900, 0)
+            .unwrap()
+            .gv100_fan_policy_channel_row()
+    };
+    rom[channel + 2..channel + 4].copy_from_slice(&[5, 1]);
+    // Provider 5, type 1, -40 to 150 C, unity scaling without an adjustment row.
+    let mut row = [0; THERM_CHANNEL_ENTRY_BYTES];
+    row[..0x14].copy_from_slice(&[
+        1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0xd8, 0xff, 0xff, 0, 0x96, 0, 0,
+    ]);
+    (row[0x1c], row[0x25]) = (1, 5);
+    assert_eq!(named(&rom), Some((3, row)));
+
+    // A second policy may name the same channel, or none, but not another valid one.
+    rom.copy_within(channel..channel + 5, 0x189);
+    let second = policy - 54;
+    rom.copy_within(policy..policy + 54, second);
+    for (value, want) in [(3, Some((3, row))), (0xff, Some((3, row))), (0, None)] {
+        rom[second + 53] = value;
+        assert_eq!(named(&rom), want, "second policy names {value}");
+    }
+    rom[second] = 0;
+
+    for (field, bad) in [
+        (policy, 0),         // no type-1 policy
+        (policy + 53, 0xff), // no explicit channel
+        (policy + 53, 2),    // channel hole
+        (channel + 1, 1),    // a device other than the GPU
+        (0x164, 2),          // device 0 is not the GPU
+        (channel + 2, 10),   // invalid GPU provider
+        (0x9c + 1, 0xff),    // policy table outside the ROM
+        (0x88, 0),           // no valid channel table
+    ] {
+        let saved = core::mem::replace(&mut rom[field], bad);
+        assert_eq!(named(&rom), None, "ROM byte {field:#x}");
+        rom[field] = saved;
+    }
+
+    // Slot 16 has a valid ROM row, but the driver's group ends at slot 15.
+    rom.copy_within(channel..channel + 5, 0x189 + 15 * 5);
+    rom.copy_within(channel..channel + 5, 0x189 + 16 * 5);
+    rom[0x183] = 17;
+    for (value, want) in [(15, Some((15, row))), (16, None)] {
+        rom[policy + 53] = value;
+        assert_eq!(named(&rom), want, "channel {value}");
+    }
+}
+
 fn fan_policy_set_row_rom() -> (Vec<u8>, [usize; 3]) {
     let (mut rom, offsets @ [_, _, policy]) = fan_policy_reference_rom();
     let row = &mut rom[policy..policy + 54];

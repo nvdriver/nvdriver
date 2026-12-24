@@ -613,6 +613,9 @@ struct Persist {
     /// `runtime_pmu_power_bringup`, and dropped by `cleanup` if that never ran.
     #[cfg(not(nv_rs_edu_guest))]
     pmu_vbios: Option<PmuVbios>,
+    /// The fan policy's THERM_CHANNEL slot and its ROM row, for every send of the group.
+    #[cfg(not(nv_rs_edu_guest))]
+    fan_channel_row: Option<(u8, [u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES])>,
     /// Heap-backed runtime tick state so `run_runtime_engines` stays strictly <= 1,024 bytes.
     #[cfg(not(nv_rs_edu_guest))]
     tick_aux: core::mem::MaybeUninit<TickAux>,
@@ -658,6 +661,7 @@ impl Persist {
                 (&raw mut (*place).volt_pacing).write(pmu_volt::VoltAskPacing::new());
                 (&raw mut (*place).status_shape).write(None);
                 (&raw mut (*place).pmu_vbios).write(None);
+                (&raw mut (*place).fan_channel_row).write(None);
             }
             Self::initialise_rpc_scratch(place);
         }
@@ -5320,7 +5324,7 @@ fn publish_vbios_limits_and_vf(
     let (vbios_limits, parsed_vf) = field!(io, pmu_vbios)
         .as_ref()
         .and_then(|cap| {
-            let vb = gv100_pmu_tables::Vbios::new(cap.bytes(), cap.bit, cap.base, cap.expansion)?;
+            let vb = cap.tables()?;
             Some((
                 gv100_pmu_tables::pwr_policy_tgp_limits(&vb),
                 gv100_pmu_tables::extract_vbios_vf_profile(&vb),
@@ -6312,6 +6316,7 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // halted; 7 (commands completed, mW) summary; 8 (status, CPUCTL) a live power read
 // failed and polling stopped for this session. Stage 10 (PERF class, CPUCTL)
 // records a clean SET acknowledgment. VFE evaluation requires a later LOAD.
+// Stage 11 (channel, provider): the THERM_CHANNEL group with the fan policy's ROM row.
 // ---------------------------------------------------------------------------------------
 
 /// Size of `Persist::power_req_buf`: the largest built request
@@ -6342,6 +6347,10 @@ impl PmuVbios {
         unsafe {
             core::slice::from_raw_parts(self.image.pointer.cast::<u8>().as_ptr(), self.captured)
         }
+    }
+
+    fn tables(&self) -> Option<gv100_pmu_tables::Vbios<'_>> {
+        gv100_pmu_tables::Vbios::new(self.bytes(), self.bit, self.base, self.expansion)
     }
 }
 
@@ -6615,12 +6624,7 @@ fn runtime_pmu_power_upload_groups(io: &mut PmuIo<'_, '_>) -> Option<(u32, u16, 
         unsafe { nv_rs_pmu_power_log(gpu_id, 1, 8, 0, 0) };
         return None;
     };
-    let Some(vb) = gv100_pmu_tables::Vbios::new(
-        captured.bytes(),
-        captured.bit,
-        captured.base,
-        captured.expansion,
-    ) else {
+    let Some(vb) = captured.tables() else {
         // Diagnostics: non-overlapping BIT header fields (header_size, token_size,
         // token_count, 'P' token version) in `a`; PDE image-list len + base flag in `b`.
         let img = captured.bytes();
@@ -7006,6 +7010,10 @@ fn pmu_exec_volt_grp_rpc(
 /// are active (`v100_pmu_power=1`): after `VOLT_SET_VOLTAGE` updates the rail, PMGR
 /// invokes `voltRailGetLeakage` (`0x258bf`) -> `pwrEquationLeakageEvaluate` (`0x19b1a`),
 /// which halts at `0x19b80` if `Therm.thermChannels[thermChannelIdx]` is absent.
+///
+/// The channel that the fan policy names gets its ROM row, as in stock. The other
+/// slots keep the startup row (stock divergence SD-132). Stock sends each group
+/// once per open, so the fan setup has to use this send and not repeat it.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
@@ -7046,13 +7054,22 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
     ) {
         return 0x87;
     }
-    let mut tc_ent = [0u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES];
-    pmu_volt::write_therm_channel_device_entry(&mut tc_ent, 0);
+    let mut startup_row = [0u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES];
+    pmu_volt::write_therm_channel_device_entry(&mut startup_row, 0);
+    // The image is gone when teardown loads the groups again, so the row is kept.
+    if let Some(vb) = field!(io, pmu_vbios).as_ref().and_then(PmuVbios::tables) {
+        *field!(io, fan_channel_row) = vb.gv100_fan_policy_channel_row();
+    }
+    let fan_row = *field!(io, fan_channel_row);
     let mut slot = 0usize;
     while slot < pmu_volt::THERM_CHANNEL_SLOTS {
         let off = pmu_volt::SS_OFF_THERM_CHANNEL_SET
             + (pmu_volt::THERM_CHANNEL_HDR_BYTES + slot * pmu_volt::THERM_CHANNEL_ENTRY_BYTES)
                 as u32;
+        let tc_ent = match &fan_row {
+            Some((channel, row)) if usize::from(*channel) == slot => row,
+            _ => &startup_row,
+        };
         let ok = io
             .surface_at(off, tc_ent.len())
             .and_then(|at| io.bar2_bytes(at, tc_ent.len(), |i| black_box(tc_ent[i])))
@@ -7062,14 +7079,21 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
         }
         slot += 1;
     }
-    pmu_exec_unit_grp_rpc(
+    let tc_st = pmu_exec_unit_grp_rpc(
         io,
         gpu_id,
         pmu_volt::UNIT_THERM,
         pmu_volt::CLASS_THERM_CHANNEL,
         false,
         pmu_volt::THERM_CHANNEL_ENTRY_BYTES,
-    )
+    );
+    if let Some((channel, row)) = fan_row
+        && tc_st == 0
+    {
+        // SAFETY: the logger consumes only scalar values.
+        unsafe { nv_rs_pmu_power_log(gpu_id, 11, u32::from(channel), u32::from(row[0x25]), 0) };
+    }
+    tc_st
 }
 
 fn pmu_surface_at(base: u32, extent: u64, offset: u32, bytes: usize) -> Result<u32, NvStatus> {
