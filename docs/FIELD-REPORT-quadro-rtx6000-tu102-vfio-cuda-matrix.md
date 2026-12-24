@@ -2,9 +2,9 @@
 
 Status: **observed on physical silicon, 2026-12-17.** This follow-up records the pass/fail production CUDA
 matrix for the Quadro RTX 6000 (TU102GL, `10de:1e30`) in the Debian 13 `6.12.122` VFIO guest on matched
-580.178.04 userspace, with root causes for the two nvdriver-vs-stock gaps. The preceding VFIO and
-matched-580 reports are added by PR #1861 and PR #1878 and are not yet in the reviewed tree; this PR
-depends on both. `[O]` = observed on this hardware, `[T]` =
+580.178.04 userspace, with root causes for the two nvdriver-vs-stock gaps. It follows the
+[VFIO report](FIELD-REPORT-quadro-rtx6000-tu102-vfio.md) and the
+[matched-580 report](FIELD-REPORT-quadro-rtx6000-tu102-vfio-matched-580.md). `[O]` = observed on this hardware, `[T]` =
 stock driver observed on the same hardware, `[A]` = derived from source or arithmetic.
 
 ## Production CUDA matrix (follow-up, 2026-12-17) `[O]` `[T]`
@@ -56,8 +56,10 @@ the lazy managed mode (`uvm_managed=2` / stage S4b) was not wired in `c25c91a1`.
 the square of the size. With a driver API test that writes the range on the CPU, sets it on the GPU and checks
 it on the CPU, 64 MiB to 1 GiB passed, 2 GiB took 11.3 s to allocate, and 4 GiB did not finish in 25 s, with or
 without 20 GiB of device memory held. Stock allocated the 4 GiB in under 1 ms and passed. The cause is the
-fixed 1,024 buckets of `UvmCpuDmaLedger`, which holds one record per 4 KiB page `[A]`. With PR #2251 every size
-passes, and 4 GiB allocates in 1.9 s, also with the 20 GiB held `[O]`.
+fixed 1,024 buckets of `UvmCpuDmaLedger`, which holds one record per 4 KiB page `[A]`. With the growing
+bucket table of PR #2251 every size passed, and 4 GiB allocated in 1.9 s, also with the 20 GiB held `[O]`.
+#2251 was closed; `master` got the growing table with #2257 (`7f9e4bd6`) `[A]`. This test was not repeated on
+that commit.
 
 ### Finding 2: second `cuCtxCreate` in one process fails with `RM_MAP_MEMORY` status `0x1f` on a 256 MiB BAR1 `[O]` `[A]`
 
@@ -81,7 +83,7 @@ cuBLASLt, cuFFT, cuRAND, NVRTC, cuSPARSE and cuSOLVER libraries were not install
 
 ## Suggested support-matrix update (for the maintainers to decide)
 
-The `Quadro RTX / TITAN RTX / T-Series (RTX 8000–3000, T1200–T400)` row of the README support matrix still
+The `Quadro RTX / TITAN RTX / T-Series (RTX 8000–3000, T1200–T400)` row of `docs/GPU_SUPPORT_MATRIX.md` still
 rates Core 50 % and CUDA 25 %, based on historical Quadro RTX 6000 items `#39`/`#544` and no current
 master TU102 Quadro live verification. The base report (PR #1861) provides live TU102 (Quadro RTX 6000,
 `10de:1e30`) VFIO evidence on bare `master` `c25c91a1`: default GSP-RM `580.178.04` boot, `nvidia-smi`/`-q`
@@ -110,7 +112,7 @@ nvdriver open followed a stock-module unload in the same boot) or 580.196.07.
   error injection, multi-GPU, or 580.196.07.
 - The matrix found two nvdriver-vs-stock gaps on this card with the tested build: managed allocations above
   256 MiB failed (Finding 1), and a second CUDA context in one process failed with a 256 MiB-BAR1 map
-  refusal (Finding 2). On `b2e8705d` the second is fixed, and the first needs PR #2251. Only those two cases
+  refusal (Finding 2). On `b2e8705d` the second is fixed; the fix for the first reached `master` later, with #2257. Only those two cases
   were re-run there.
   Single-context CUDA, cuBLAS/cuBLASLt GEMMs (FP16/BF16/INT8), 3-process concurrency, 20 GiB allocation,
   pinned async copies, graphs/streams/events, a 31 s kernel and Xid reporting all matched stock on the tested
