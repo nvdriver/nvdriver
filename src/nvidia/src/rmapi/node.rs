@@ -35,6 +35,15 @@ pub struct MemMapperMapPin {
     phys_size: u64,
 }
 
+/// `NVOS46_PARAMETERS` (580.178.04 `nvos.h:2167`, the same in 620) after `flags`. The RPC's
+/// `NVOS46_PARAMETERS_v03_00` has `dmaOffset` at 0x28 instead (`gsp_rpc::MapMemoryDmaPayload`).
+pub mod nvos46 {
+    pub const FLAGS2: usize = 0x24;
+    pub const KIND_OVERRIDE: usize = 0x28;
+    pub const DMA_OFFSET: usize = 0x30;
+    pub const STATUS: usize = 0x38;
+}
+
 /// Result for an escape that the dispatcher accepts but that has no body in this slice.
 pub const EOPNOTSUPP: i32 = -95;
 /// Largest parameter block the adapter is asked to copy. Every command with a table entry
@@ -556,7 +565,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 top.len() >= 20
                     && self
                         .server
-                        .may_dup_from(caller, word(top, 12), word(top, 16))
+                        .may_dup_from(caller, word(top, 0), word(top, 12), word(top, 16))
             }
             _ => true,
         }
@@ -1519,6 +1528,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INSUFFICIENT_RESOURCES;
             }
         }
+        self.classes
+            .rebind_copied_context_dma(obj.client, obj.handle);
         if src_entry.kind == Kind::VaSpace {
             let st = self
                 .classes
@@ -1562,11 +1573,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // RS_SHARE_POLICY at offset +8: target (u32 @ +8), accessMask (u32 @ +12),
         // type (u16 @ +16), action (u8 @ +18; +19 is padding).
         let target = word(top, 8);
+        let access_mask = word(top, 12);
         let type_action = word(top, 16);
         let share_type = (type_action & 0xffff) as u16;
         let action = ((type_action >> 16) & 0xff) as u16;
-        self.server
-            .share_resource(caller, client, handle, target, share_type, action)
+        self.server.share_resource(
+            caller,
+            client,
+            handle,
+            target,
+            share_type,
+            action,
+            access_mask,
+        )
     }
 
     /// `NV_ESC_RM_MAP_MEMORY` (NVOS33 and a descriptor): `_nv000661rm`, then
@@ -2039,9 +2058,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
-    /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes).
-    /// `flags` is at `+0x20`, `flags2` at `+0x24`, `kindOverride` at `+0x28`,
-    /// `dmaOffset` at `+0x30`, `status` at `+0x38`.
+    /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes, [`nvos46`]).
     fn map_memory_dma(
         &mut self,
         os: &mut dyn OsMemory,
@@ -2061,9 +2078,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mem_offset = quad(top, 0x10);
         let req_len = quad(top, 0x18);
         let flags = word(top, 0x20);
-        let _flags2 = word(top, 0x24);
-        let kind_override = word(top, 0x28);
-        let in_va = quad(top, 0x30);
+        let _flags2 = word(top, nvos46::FLAGS2);
+        let kind_override = word(top, nvos46::KIND_OVERRIDE);
+        let in_va = quad(top, nvos46::DMA_OFFSET);
         // Verified against 580.196.07 `dmaAllocMap_IMPL` (`0x242177`, `0x242192`) and
         // `virtmemMapTo_IMPL` (`0x2ffd1c`):
         // - bit 15 (`0x0000_8000`): NVOS46_FLAGS_DMA_OFFSET_FIXED (bit 29 is REUSE_ALLOC)
@@ -3425,7 +3442,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let backing = plan.mem.backing;
         if st == status::OK {
-            top[0x30..0x38].copy_from_slice(&plan.out_va.to_le_bytes());
+            set_quad(top, nvos46::DMA_OFFSET, plan.out_va);
             if plan.map_len_aligned != 0 {
                 let record = crate::rmapi::gpu::DmaMapRecord {
                     client: plan.client,
@@ -4464,14 +4481,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(bars) = gpu.bars else {
             return status::NOT_SUPPORTED;
         };
-        let usable_vram = gpu.usable_vram_bytes();
+        // The reported heap follows the published video region (`[base, last]`, already
+        // PMA-adjusted when the window is on), so the LOCAL_USER limit agrees with
+        // `FB_GET_INFO_V2` instead of a fixed `0x4_4780` KiB deduction.
+        let (usable_vram, explicit_heap) = crate::rmapi::gpu::fb_info_usable_and_heap(gpu);
         let mut fb_params = [0u8; 12];
         set_word(&mut fb_params, 0, 1);
         set_word(&mut fb_params, 4, 0x09); // heap size in KiB
-        let st = crate::rmapi::gpu::fb_info_v2_for_gpu(
+        let st = crate::rmapi::gpu::fb_info_v2_for_gpu_with_explicit_heap(
             gpu,
             &bars,
             usable_vram,
+            explicit_heap,
             alloc_bytes,
             &mut fb_params,
         );
@@ -4820,27 +4841,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let result: NvStatus = match escape {
             escape::RM_ALLOC => {
                 let legacy = top.len() == 0x20;
-                // A memory class allocated through NV_ESC_RM_ALLOC carries
-                // NV_MEMORY_ALLOCATION_PARAMS. Its constructor derives the attribute words
-                // from the request's flags (`_nv015907rm` -> `_nv000741rm`) instead of
-                // trusting the caller's `attr`/`attr2`. A kernel client (nvidia-modeset)
-                // leaves display-engine values there, so translate them the way the
-                // constructor does before `system_memory`/`video_memory` read the block.
-                let derived = if kernel
-                    && !legacy
-                    && matches!(class, memory::CLASS_SYSTEM | memory::CLASS_VIDEO)
-                {
-                    // The kernel adapter may hand an empty/undersized block when
-                    // the caller's parameter pointer is null. Never index it
-                    // before the constructor's own size validation.
-                    if params.len() < memory::PARAMS {
-                        Err(status::INVALID_PARAM_STRUCT)
-                    } else {
-                        memory::derive_attrs(params, class, word(params, 8))
-                    }
-                } else {
-                    Ok(())
-                };
                 let mut request = Alloc {
                     root: word(top, 0),
                     parent: word(top, 4),
@@ -4855,16 +4855,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         descriptor.internal_class == event::EVENT_CLASS_ID
                     })
                 };
-                let fixed = match derived {
-                    Err(st) => st,
-                    Ok(()) if is_event(class) => event::fixup(
+                let fixed = if is_event(class) {
+                    event::fixup(
                         request.root,
                         &mut request.parent,
                         &mut request.class,
                         params,
                         &is_event,
-                    ),
-                    Ok(()) => status::OK,
+                    )
+                } else {
+                    status::OK
                 };
                 // a shadow RUSD buffer's 620 layout is offered to R620 userspace only (`rusd::Table::r620_caller`)
                 let r620_rusd = class == rusd::CLASS
@@ -5484,6 +5484,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         };
         if self.classes.insert_entry(sem_entry).is_err() {
@@ -5540,6 +5541,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             };
             if self.classes.insert_entry(max_entry).is_err() {
@@ -6078,6 +6080,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .is_err()
@@ -6211,6 +6214,32 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         status::OK
     }
 
+    /// Imports export slot 0 of `fd_owner` into `(client, h_parent, h_object)`, the body of
+    /// `0x00003d06` after the export fd has been resolved. Kernel callers that already hold
+    /// the export `struct file *` use this instead of installing a temporary userspace fd.
+    pub fn import_object_from_export_owner(
+        &mut self,
+        caller: &Caller,
+        fd_owner: u64,
+        client: u32,
+        h_parent: u32,
+        h_object: &mut u32,
+    ) -> NvStatus {
+        if self.server.client_owner(client) != Some(caller.owner) {
+            return status::INVALID_CLIENT;
+        }
+        let Some(fd_idx) = self.exports.find_fd(fd_owner) else {
+            return status::INVALID_PARAMETER;
+        };
+        if self.exports.fds[fd_idx].is_none_or(|f| f.max_objects == 0) {
+            return status::INVALID_PARAMETER;
+        }
+        match self.import_slot(caller, fd_owner, 0, client, h_parent, h_object) {
+            Ok(_) => status::OK,
+            Err(st) => st,
+        }
+    }
+
     /// Imports exported slot `(fd_owner, index)` into `(client, h_parent, h_object)` (`_nv000783rm`).
     #[inline(never)]
     fn import_slot(
@@ -6302,6 +6331,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
+        self.classes
+            .rebind_copied_context_dma(obj.client, obj.handle);
         // an imported 0xde object is another reference to the exported one, as a `NV_ESC_RM_DUP_OBJECT` copy is,
         // reached through the export's own reference (the exported handle may be gone or reused by now)
         let st = match exp.rusd_ref {
@@ -6391,20 +6422,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let Some(fd_owner) = os.ctl_fd_owner(fd) else {
                     return status::INVALID_PARAMETER;
                 };
-                let Some(fd_idx) = self.exports.find_fd(fd_owner) else {
-                    return status::INVALID_PARAMETER;
-                };
-                if self.exports.fds[fd_idx].is_none_or(|f| f.max_objects == 0) {
-                    return status::INVALID_PARAMETER;
+                let st = self.import_object_from_export_owner(
+                    caller,
+                    fd_owner,
+                    request.client,
+                    h_parent,
+                    &mut h_object,
+                );
+                if st == status::OK {
+                    set_word(params, 16, h_object);
                 }
-                match self.import_slot(caller, fd_owner, 0, request.client, h_parent, &mut h_object)
-                {
-                    Ok(_) => {
-                        set_word(params, 16, h_object);
-                        status::OK
-                    }
-                    Err(st) => st,
-                }
+                st
             }
             CMD_OS_UNIX_GET_EXPORT_OBJECT_INFO => {
                 if params.len() != 80 {
@@ -6588,6 +6616,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     check_i += 1;
                 }
                 let mut i = 0u16;
+                let mut result = status::OK;
                 while i < num_objects {
                     let slot_idx = index + i;
                     if self.exports.find_slot(fd_owner, slot_idx).is_none() {
@@ -6606,12 +6635,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 set_word(params, 8 + 4 * usize::from(i), h_obj);
                                 params[0x208 + usize::from(i)] = obj_type;
                             }
-                            Err(st) => return st,
+                            Err(st) => {
+                                result = st;
+                                break;
+                            }
                         }
                     }
                     i += 1;
                 }
-                status::OK
+                // A context DMA imported before its memory in this batch binds only once that
+                // memory is in (`import_slot` bound it to none): every object imported so far.
+                for k in 0..usize::from(i) {
+                    if params[0x208 + k] != 0 {
+                        self.classes
+                            .rebind_copied_context_dma(request.client, word(params, 8 + 4 * k));
+                    }
+                }
+                result
             }
             _ => status::NOT_SUPPORTED,
         }
@@ -8339,6 +8379,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -8980,6 +9021,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -9038,6 +9080,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -9062,6 +9105,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -9234,6 +9278,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -9313,6 +9358,7 @@ mod version_negotiation_tests {
                     ctxdma_flags: 0,
                     ctxdma_offset: 0,
                     ctxdma_limit: 0,
+                    ctxdma_memory_id: 0,
                     is_notifier: false,
                 })
                 .unwrap();
@@ -9337,6 +9383,7 @@ mod version_negotiation_tests {
                     ctxdma_flags: 0,
                     ctxdma_offset: 0,
                     ctxdma_limit: 0,
+                    ctxdma_memory_id: 0,
                     is_notifier: false,
                 })
                 .unwrap();

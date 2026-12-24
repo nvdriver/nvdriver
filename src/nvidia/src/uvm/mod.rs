@@ -24,6 +24,7 @@ pub mod fault_packet;
 pub mod gpu_ops;
 pub mod gpu_slots;
 pub mod hmm;
+pub mod hmm_faults;
 pub mod interface_abi;
 pub mod interface_dispatch;
 pub mod ioctl;
@@ -44,6 +45,7 @@ pub mod r620_service;
 pub mod range_cursor;
 pub mod replayable_faults;
 pub mod status;
+mod table;
 pub mod tools;
 pub mod va_space;
 
@@ -51,6 +53,8 @@ pub mod va_space;
 mod gpu_ops2_tests;
 #[cfg(test)]
 mod gpu_ops_tests;
+#[cfg(test)]
+mod hmm_faults_tests;
 #[cfg(test)]
 mod lock_order_tests;
 #[cfg(test)]

@@ -84,9 +84,11 @@ check:
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_uvm_node_lock_order.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_dma_direction.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_pin_flags.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_map_video_owner.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
 	cd $(ROOT) && python3 tests/offline/test_ensure_host_rlibs.py
+	cd $(ROOT) && python3 tests/offline/test_vbios_clock_offset_range.py
 	cd $(ROOT) && python3 tests/vm/test_ga10x_core_parity_cleanup.py
 	cd $(ROOT) && python3 tests/vm/test_vfio_parity_diff.py
 	cd $(ROOT) && python3 tests/vm/test_vfio_guest_helpers.py
@@ -199,6 +201,7 @@ check-maintainer:
 	cd $(ROOT) && python3 tools/gpu_generate_clock_inputs_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_host_time_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_therm_sensor_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_ce_scrub_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_host_time_bindings.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_thread_registration_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_timer_init_binary.py --check
