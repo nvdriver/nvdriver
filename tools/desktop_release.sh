@@ -196,6 +196,18 @@ nv_rs_check_module_pair() { # nv_rs_check_module_pair CONSUMER PROVIDER WHAT
     fi
 }
 
+# Whether the loaded MODULE is the build in KO: the GNU build ID the kernel shows for it (the note section as loaded,
+# /sys/module/MODULE/notes/.note.gnu.build-id) equals KO's (readelf -n). Kbuild links every module with one; a module
+# or kernel that shows none counts as not confirmed. NV_RS_SYS_MODULE replaces /sys/module (tests).
+nv_rs_module_runs_file() { # nv_rs_module_runs_file MODULE KO
+    local note="${NV_RS_SYS_MODULE:-/sys/module}/$1/notes/.note.gnu.build-id" running file
+    [ -r "${note}" ] || return 1
+    # an ELF note: namesz, descsz and type (4 bytes each) and the name "GNU\0", then the ID
+    running="$(od -An -v -tx1 -j 16 -- "${note}" | tr -d ' \n')" || return 1
+    file="$(readelf -n -- "$2" 2>/dev/null | sed -n 's/.*Build ID: \([0-9a-f]*\).*/\1/p' | head -n 1)" || return 1
+    [ -n "${running}" ] && [ "${running}" = "${file}" ]
+}
+
 nv_rs_check_release() { # nv_rs_check_release KO RELEASE
     local v
     v="$(modinfo -F version "$1" 2>/dev/null)" || v=""

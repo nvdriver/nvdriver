@@ -81,6 +81,15 @@ if [ -f "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" ]; then
         exit 1
     fi
 fi
+# The installed Stage 2 modules (580): a failed teardown puts a running Stage 2 back from them.
+STAGE2_MODESET_KO=""
+STAGE2_DRM_KO=""
+if [ -f "${MOD_DIR}/nvidia_rs_modeset.ko" ]; then
+    STAGE2_MODESET_KO="$(stage_module "${MOD_DIR}/nvidia_rs_modeset.ko")" || exit 1
+fi
+if [ -f "${MOD_DIR}/nvidia_rs_drm.ko" ]; then
+    STAGE2_DRM_KO="$(stage_module "${MOD_DIR}/nvidia_rs_drm.ko")" || exit 1
+fi
 STOCK_MODESET="$(stage_module "${STOCK_MODESET}")" || exit 1
 STOCK_DRM="$(stage_module "${STOCK_DRM}")" || exit 1
 # the stock modules' dependencies are read from the copies this reload loads
@@ -126,13 +135,25 @@ fi
 # the same release. Refuse before anything is replaced when it is not (a driver update since the stack was loaded):
 # boot the Stage 1 entry instead. A running Stage 2 (nvidia_rs_modeset, 580 only) has no stock nvidia_modeset
 # version to compare: it needs a 580 reload and its own modules still installed, which a driver profile's install
-# withdraws.
+# withdraws, and they must be the builds that run: an install since this boot may have put another generation in
+# their place, whose DRM module the resident modeset refuses, or whose modeset needs exports the running core lacks.
 if [ -d /sys/module/nvidia_rs_modeset ] || [ -d /sys/module/nvidia_rs_drm ]; then
-    if [ "${NV_RS_FORM}" != 580 ] || [ ! -f "${MOD_DIR}/nvidia_rs_modeset.ko" ] || [ ! -f "${MOD_DIR}/nvidia_rs_drm.ko" ]; then
+    if [ "${NV_RS_FORM}" != 580 ] || [ -z "${STAGE2_MODESET_KO}" ] || [ -z "${STAGE2_DRM_KO}" ]; then
         echo "error: Stage 2 (nvidia_rs_modeset) is running and this reload (${DRIVER_VER}) could not restore it" \
             "after a failed teardown. Boot the Stage 1 entry instead." >&2
         exit 1
     fi
+    for mod in nvidia_rs_modeset nvidia_rs_drm; do
+        ko="${STAGE2_MODESET_KO}"
+        if [ "${mod}" = nvidia_rs_drm ]; then
+            ko="${STAGE2_DRM_KO}"
+        fi
+        if [ -d "/sys/module/${mod}" ] && ! nv_rs_module_runs_file "${mod}" "${ko}"; then
+            echo "error: the running ${mod} is not the installed ${MOD_DIR}/${mod}.ko (their build IDs differ or are" \
+                "unknown), so a failed teardown could not restore it. Boot the Stage 1 entry instead." >&2
+            exit 1
+        fi
+    done
 fi
 if [ -r /sys/module/nvidia_modeset/version ]; then
     RUNNING_VER="$(cat /sys/module/nvidia_modeset/version)"
@@ -321,6 +342,16 @@ fi
 # repository build when present, else the installed one): the copies this reload installs and loads must load
 # together, or a new bridge beside an older core would be installed, and refused at the load after the teardown.
 nv_rs_check_module_pair "${BRIDGE_KO}" "${RS_KO}" "the modeset bridge and nvidia_rs.ko this reload installs" || exit 1
+# The 580 Stage 2 entry loads the installed nvidia_rs_modeset.ko on the core this reload installs, and a load that
+# fails after the teardown puts a running Stage 2 back on it: a core that lacks what that module imports (a base
+# artifact installed over a newer Stage 2) is refused too.
+if [ "${NV_RS_FORM}" = 580 ] && [ -n "${STAGE2_MODESET_KO}" ]; then
+    if ! nv_rs_check_module_pair "${STAGE2_MODESET_KO}" "${RS_KO}" \
+        "the installed Stage 2 nvidia_rs_modeset.ko and the nvidia_rs.ko this reload installs"; then
+        echo "       install a matching set with tools/install_desktop_boot.sh" >&2
+        exit 1
+    fi
+fi
 
 # Install freshly built & signed modules from repo if present, and ensure
 # required Stage 1 modules verify against the selected MOK before teardown.
@@ -426,7 +457,7 @@ restore_module() { # 0: loaded; 1: not loaded; 2: loaded, but its device node co
             insmod "${STOCK_DRM}" modeset=1 || return 1
             ;;
         nvidia_rs_modeset)
-            insmod "${MOD_DIR}/nvidia_rs_modeset.ko" "${SAVED_MODESET_ARGS[@]}" || return 1
+            insmod "${STAGE2_MODESET_KO}" "${SAVED_MODESET_ARGS[@]}" || return 1
             if command -v udevadm >/dev/null 2>&1; then
                 udevadm settle --timeout=10 || true
             fi
@@ -435,7 +466,7 @@ restore_module() { # 0: loaded; 1: not loaded; 2: loaded, but its device node co
             fi
             ;;
         nvidia_rs_drm)
-            insmod "${MOD_DIR}/nvidia_rs_drm.ko" modeset=1 compat_drm_name=1 || return 1
+            insmod "${STAGE2_DRM_KO}" modeset=1 compat_drm_name=1 || return 1
             ;;
     esac
 }

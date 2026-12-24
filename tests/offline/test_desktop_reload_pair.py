@@ -1,6 +1,7 @@
 """reload_stage1.sh installs and loads nvidia_rs.ko and the modeset bridge as a pair: a bridge that does not load
 against the core is refused before anything is replaced or torn down, both files are written before either replaces
-the installed one, and a failed teardown restores the bridge the surviving old core ran with."""
+the installed one, and a failed teardown restores the bridge the surviving old core ran with. A running Stage 2 is
+restored only from installed modules that are the running builds (nv_rs_module_runs_file)."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -52,6 +53,40 @@ class ReloadPairTests(unittest.TestCase):
         self.assertFalse(any(op.startswith(("rmmod", "insmod")) for op in ops), ops)
 
 
+@unittest.skipUnless(shutil.which("as") and shutil.which("ld") and shutil.which("objcopy") and shutil.which("readelf"),
+                     "requires GNU as, ld, objcopy and readelf")
+class ModuleRunsFileTests(unittest.TestCase):
+    """The loaded module's build ID, as /sys/module/<name>/notes shows it, against the file's."""
+
+    def runs(self, module, ko_build_id, loaded_build_id="sha1"):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            (work / "a.s").write_text(".text\nentry:\nret\n")
+            subprocess.run(["as", "-o", work / "a.o", work / "a.s"], check=True)
+            for name, build_id in (("loaded.ko", loaded_build_id), ("file.ko", ko_build_id)):
+                flags = [f"--build-id={build_id}"] if build_id else []
+                subprocess.run(["ld", "-r", *flags, "-o", work / name, work / "a.o"], check=True)
+            notes = work / "sys/nvidia_rs_modeset/notes"
+            notes.mkdir(parents=True)
+            subprocess.run(["objcopy", f"--dump-section=.note.gnu.build-id={notes / '.note.gnu.build-id'}",
+                            work / "loaded.ko", work / "scratch.o"], check=True)
+            script = (f"source {ROOT / 'tools/desktop_release.sh'}\n"
+                      f"nv_rs_module_runs_file {module} {work / 'file.ko'}\n")
+            return subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin",
+                                  "NV_RS_SYS_MODULE": str(work / "sys")},
+                                  capture_output=True, text=True, timeout=10).returncode
+
+    def test_the_same_build_runs(self):
+        self.assertEqual(self.runs("nvidia_rs_modeset", "sha1"), 0)
+
+    def test_another_build_does_not(self):
+        self.assertEqual(self.runs("nvidia_rs_modeset", "md5"), 1)
+
+    def test_without_a_build_id_on_either_side_nothing_is_confirmed(self):
+        self.assertEqual(self.runs("nvidia_rs_modeset", None), 1)
+        self.assertEqual(self.runs("nvidia_rs_drm", "sha1"), 1)
+
+
 class RestoreBridgeTests(unittest.TestCase):
     """restore_module puts the bridge back on whichever core is loaded."""
 
@@ -78,6 +113,14 @@ class RestoreBridgeTests(unittest.TestCase):
 
     def test_without_an_installed_bridge_the_old_core_gets_the_new_one(self):
         self.assertEqual(self.restore(1, old_bridge='""'), ["insmod /stage/bridge.ko", "rc=0"])
+
+    def test_a_running_stage2_is_restored_from_its_checked_copies(self):
+        source = (ROOT / "tools/reload_stage1.sh").read_text()
+        start = source.index("restore_module() {")
+        restore_fn = source[start:source.index("\nbind_nvidia_rs()", start)]
+        self.assertIn('insmod "${STAGE2_MODESET_KO}"', restore_fn)
+        self.assertIn('insmod "${STAGE2_DRM_KO}"', restore_fn)
+        self.assertNotIn("${MOD_DIR}", restore_fn)
 
     def test_the_new_core_gets_the_bridge_checked_against_it(self):
         self.assertEqual(self.restore(0), ["insmod /stage/bridge.ko", "rc=0"])
