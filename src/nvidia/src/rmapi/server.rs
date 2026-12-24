@@ -1402,6 +1402,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             access_mask,
             kind: share_type,
             action: action as u8,
+            retired: false,
         };
         let Some(slot) = slot else {
             let Some(cs) = self.client_slot(client) else {
@@ -1482,7 +1483,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         match found {
             Some(idx) => {
                 if let Some(e) = self.share_policies[idx].as_mut() {
-                    e.policy.access_mask |= policy.access_mask;
+                    e.policy.merge(policy);
                 }
             }
             None => {

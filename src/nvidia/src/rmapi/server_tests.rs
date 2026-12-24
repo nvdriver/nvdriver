@@ -1857,6 +1857,12 @@ fn an_inherited_require_withholds_the_rights_of_the_inherited_grants() {
         status::OK
     );
     assert!(!server.may_dup_from(&stranger, allowed, root, 0x101));
+    // a revoke naming the freed client's handle still lifts the requirement
+    assert_eq!(
+        inherit(&mut server, &mut objects, allowed, 3, 7),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, other, root, 0x101));
 }
 
 #[test]
