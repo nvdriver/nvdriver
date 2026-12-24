@@ -731,6 +731,11 @@ pub enum HardwareActivity {
         fifo_tag: u8,
         status: u32,
     },
+    /// A PBDMA has a loaded channel or is changing channel context.
+    PbdmaBusy {
+        pbdma: u8,
+        status: u32,
+    },
 }
 
 impl HardwareActivity {
@@ -756,6 +761,7 @@ pub fn observe_hardware_activity<B: RegisterIo>(
     variant: RuntimeVariant,
 ) -> Result<HardwareActivity, Error> {
     const PBDMA_STATUS: u32 = 0x3080;
+    const PBDMA_CHAN_STATUS_MASK: u32 = 0x0000_e000;
     const ENGINE_STATUS: u32 = 0x2640;
     const GR_STATUS_REFRESH: u32 = 0x40_0700;
     const PMC_ENABLE: u32 = 0x200;
@@ -792,6 +798,9 @@ pub fn observe_hardware_activity<B: RegisterIo>(
     }
 
     let cfg = io.read32(0x2004).map_err(Error::Backend)?;
+    if crate::gpu::bar0_poll::is_pri_fault_word(cfg) {
+        return Err(Error::RegisterFault);
+    }
     let pbdma_count = cfg & 0xff;
     if pbdma_count > 16 {
         return Err(Error::PbdmaCount);
@@ -800,9 +809,19 @@ pub fn observe_hardware_activity<B: RegisterIo>(
     // only the prefix below pbdma_count is read or consumed.
     let mut runlist_masks = core::array::from_fn(|index| index as u32);
     for (i, mask) in runlist_masks[..pbdma_count as usize].iter_mut().enumerate() {
-        *mask = io.read32(0x2390 + i as u32 * 4).map_err(Error::Backend)?;
+        let raw = io
+            .read32(0x2390 + i as u32 * 4)
+            .map_err(Error::Backend)?;
+        if crate::gpu::bar0_poll::is_pri_fault_word(raw) {
+            return Err(Error::RegisterFault);
+        }
+        *mask = raw;
     }
-    let fault_id_base = ((io.read32(0x2004).map_err(Error::Backend)? >> 16) & 0xff) as u8;
+    let fault_cfg = io.read32(0x2004).map_err(Error::Backend)?;
+    if crate::gpu::bar0_poll::is_pri_fault_word(fault_cfg) {
+        return Err(Error::RegisterFault);
+    }
+    let fault_id_base = ((fault_cfg >> 16) & 0xff) as u8;
     let topology = ActivityTopology {
         pbdma_count: pbdma_count as u8,
         fault_id_base,
@@ -856,18 +875,38 @@ pub fn observe_hardware_activity<B: RegisterIo>(
         return Err(Error::UnknownEngine);
     }
 
-    // Validate the first PBDMA on every active runlist before examining FIFO
-    // status. A fault readback is never interpreted as an idle device.
+    // Collect every PBDMA routed to an active runlist. Some runlists are
+    // served by two PBDMAs; checking only ids[0] could incorrectly report idle
+    // while the second PBDMA still has a channel loaded or is switching it.
+    let mut active_pbdmas = 0u16;
     for runlist in 0..16u8 {
         if active_runlists & (1u16 << runlist) == 0 {
             continue;
         }
         let pbdmas = topology.pbdmas_for_runlist(runlist)?;
-        let pbdma = io
-            .read32(PBDMA_STATUS.wrapping_add(pbdmas.ids[0].wrapping_mul(4)))
+        for slot in 0..usize::from(pbdmas.count) {
+            let pbdma = pbdmas.ids[slot];
+            if pbdma >= 16 {
+                return Err(Error::PbdmaCount);
+            }
+            active_pbdmas |= 1u16 << pbdma;
+        }
+    }
+    for pbdma in 0..16u8 {
+        if active_pbdmas & (1u16 << pbdma) == 0 {
+            continue;
+        }
+        let status = io
+            .read32(PBDMA_STATUS.wrapping_add(u32::from(pbdma).wrapping_mul(4)))
             .map_err(Error::Backend)?;
-        if crate::gpu::bar0_poll::is_pri_fault_word(pbdma) {
+        if crate::gpu::bar0_poll::is_pri_fault_word(status) {
             return Err(Error::RegisterFault);
+        }
+        // NV_PFIFO_PBDMA_STATUS.CHAN_STATUS: INVALID is the only idle
+        // state; VALID and CHSW_{LOAD,SAVE,SWITCH} mean the PBDMA still owns
+        // or is transitioning a channel, so the observer must fail busy.
+        if status & PBDMA_CHAN_STATUS_MASK != 0 {
+            return Ok(HardwareActivity::PbdmaBusy { pbdma, status });
         }
     }
 
@@ -1005,11 +1044,23 @@ mod tests {
         busy_status: u32,
         gr_active: bool,
         fail: Option<u32>,
+        pri_fault_on: Option<(u32, u8)>,
+        reads_2004: u8,
+        pbdma_status: [u32; 16],
     }
     impl RegisterIo for ActivityIo {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             if self.fail == Some(offset) {
                 return Err(NvStatus(0x51));
+            }
+            let occurrence = if offset == 0x2004 {
+                self.reads_2004 = self.reads_2004.saturating_add(1);
+                self.reads_2004
+            } else {
+                1
+            };
+            if self.pri_fault_on == Some((offset, occurrence)) {
+                return Ok(0xbadf_0002);
             }
             if offset == 0x2004 {
                 return Ok((u32::from(self.topology.fault_id_base) << 16)
@@ -1030,8 +1081,11 @@ mod tests {
             if offset == 0x40_060c {
                 return Ok(u32::from(self.gr_active));
             }
-            if offset == 0x40_0700 || (0x3080..0x30c0).contains(&offset) {
+            if offset == 0x40_0700 {
                 return Ok(0);
+            }
+            if (0x3080..0x30c0).contains(&offset) && (offset - 0x3080).is_multiple_of(4) {
+                return Ok(self.pbdma_status[((offset - 0x3080) / 4) as usize]);
             }
             if (0x2640..0x2800).contains(&offset) && (offset - 0x2640).is_multiple_of(8) {
                 let tag = (offset - 0x2640) / 8;
@@ -1057,6 +1111,9 @@ mod tests {
             busy_status: 1 << 15,
             gr_active: false,
             fail: None,
+            pri_fault_on: None,
+            reads_2004: 0,
+            pbdma_status: [0; 16],
         };
         assert_eq!(
             observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
@@ -1117,6 +1174,9 @@ mod tests {
             busy_status: 1 << 15,
             gr_active: false,
             fail: None,
+            pri_fault_on: None,
+            reads_2004: 0,
+            pbdma_status: [0; 16],
         };
         assert_eq!(
             observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
@@ -1144,6 +1204,9 @@ mod tests {
             busy_status: 1 << 15,
             gr_active: false,
             fail: None,
+            pri_fault_on: None,
+            reads_2004: 0,
+            pbdma_status: [0; 16],
         };
         assert_eq!(
             observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
@@ -1160,6 +1223,9 @@ mod tests {
             busy_status: 1 << 15,
             gr_active: false,
             fail: None,
+            pri_fault_on: None,
+            reads_2004: 0,
+            pbdma_status: [0; 16],
         };
         assert_eq!(
             observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
@@ -1175,6 +1241,9 @@ mod tests {
             busy_status: 1 << 15,
             gr_active: false,
             fail: None,
+            pri_fault_on: None,
+            reads_2004: 0,
+            pbdma_status: [0; 16],
         };
         assert!(matches!(
             observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
@@ -1186,6 +1255,66 @@ mod tests {
     }
 
     #[test]
+    fn physical_activity_fails_closed_on_fifo_topology_pri_faults() {
+        for fault in [
+            (0x2004, 1),
+            (0x2390, 1),
+            (0x2394, 1),
+            (0x2004, 2),
+        ] {
+            let mut io = ActivityIo {
+                topology: topology(),
+                busy_tag: None,
+                busy_status: 0,
+                gr_active: false,
+                fail: None,
+                pri_fault_on: Some(fault),
+                reads_2004: 0,
+                pbdma_status: [0; 16],
+            };
+            assert_eq!(
+                observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
+                Err(Error::RegisterFault),
+                "PRI fault at {:#x} read {}",
+                fault.0,
+                fault.1
+            );
+        }
+    }
+
+    #[test]
+    fn physical_activity_checks_every_pbdma_on_two_pbdma_runlist() {
+        let mut io = ActivityIo {
+            topology: topology(),
+            busy_tag: None,
+            busy_status: 0,
+            gr_active: false,
+            fail: None,
+            pri_fault_on: None,
+            reads_2004: 0,
+            pbdma_status: [0; 16],
+        };
+        // PBDMA 1 is the second member of runlist 3's PBDMA mapping.
+        // A valid channel or channel-switch state must not be reported idle.
+        io.pbdma_status[1] = 1 << 13;
+        assert_eq!(
+            observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
+            Ok(HardwareActivity::PbdmaBusy {
+                pbdma: 1,
+                status: 1 << 13,
+            })
+        );
+
+        // A PRI fault on that second PBDMA is just as fail-closed as one on
+        // the first and must never be decoded as an idle channel state.
+        io.pbdma_status[1] = 0xbadf_0002;
+        assert_eq!(
+            observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
+            Err(Error::RegisterFault)
+        );
+    }
+
+    #[test]
     fn physical_activity_fails_closed_on_pri_faults_and_mmio_errors() {
         let mut io = ActivityIo {
             topology: topology(),
@@ -1193,6 +1322,9 @@ mod tests {
             busy_status: 0,
             gr_active: false,
             fail: None,
+            pri_fault_on: None,
+            reads_2004: 0,
+            pbdma_status: [0; 16],
         };
         io.fail = Some(0x2650);
         assert_eq!(
