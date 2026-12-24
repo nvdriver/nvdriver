@@ -4494,6 +4494,12 @@ impl Ga10xGpu {
                 nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE;
         } else if has_pma {
             self.mem.access_map = self.user_register_access_map(&info)?;
+            self.mem.pma_extra_context =
+                if arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2) {
+                    nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE
+                } else {
+                    0
+                };
         }
         // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
         self.mem.ce_class_db = ga100
