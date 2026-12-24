@@ -6647,7 +6647,7 @@ fn live_ecc_counts_are_stored_under_the_node_lock() {
     }
     let _lock = lock_test_engine_pool();
     let node = test_rmapi_node();
-    let poll = |sbe: u16, busy: bool| {
+    let poll = |sbe: u64, busy: bool| {
         let mut snap = nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot::zero();
         snap.valid_subp_mask = 3;
         snap.per_fbpa_sbe[0] = sbe;

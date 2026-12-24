@@ -6102,10 +6102,10 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     assert_eq!(word(&agg, 0x188), 0); // DRAM uncorrectedUniqueCounts
 
     // 2. 0x2080b402 detailed per-partition DRAM SBE/DBE counts (unit 9 = DRAM, subloc 0 only)
-    let mut per_sbe = [0u16; 16];
-    let mut per_dbe = [0u16; 16];
-    per_sbe[3] = 7;
-    per_dbe[3] = 1;
+    let mut per_sbe = [0u64; 16];
+    let mut per_dbe = [0u64; 16];
+    per_sbe[3] = 0x1_0001_0007;
+    per_dbe[3] = 0x2_0002_0001;
     let mut det = [0u8; 56];
     det[0..4].copy_from_slice(&9u32.to_le_bytes()); // unit = DRAM (9)
     det[4..8].copy_from_slice(&3u32.to_le_bytes()); // location = partition 3
@@ -6115,9 +6115,10 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
         status::OK
     );
     assert_eq!(word(&det, 0x10), 0x1);
-    assert_eq!(word(&det, 0x18), 7); // correctedTotalCounts (SBE)
+    assert_eq!(word(&det, 0x18), 0x0001_0007); // correctedTotalCounts (SBE)
+    assert_eq!((word(&det, 0x1c), word(&det, 0x2c)), (1, 2)); // upper halves
     assert_eq!(word(&det, 0x20), 0); // correctedUniqueCounts
-    assert_eq!(word(&det, 0x28), 1); // uncorrectedTotalCounts (DBE)
+    assert_eq!(word(&det, 0x28), 0x0002_0001); // uncorrectedTotalCounts (DBE)
     assert_eq!(word(&det, 0x30), 0); // uncorrectedUniqueCounts
 
     // Sublocation 1 must return 0 so NVML summing sublocations 0+1 does not double-count,
@@ -6151,14 +6152,17 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
     assert_eq!(word(&fb, 0x08), 16);
     assert_eq!(word(&fb, 0x0c), 0);
     let part3_off = (5 + 3 * 6) * 16;
-    assert_eq!(word(&fb, part3_off), 1); // +0x00 = uncorrected (DBE)
-    assert_eq!(word(&fb, part3_off + 8), 7); // +0x08 = corrected (SBE)
+    assert_eq!(word(&fb, part3_off), 0x0002_0001); // +0x00 = uncorrected (DBE)
+    assert_eq!(word(&fb, part3_off + 8), 0x0001_0007); // +0x08 = corrected (SBE)
+    assert_eq!(word(&fb, part3_off + 4), 2); // upper halves
+    assert_eq!(word(&fb, part3_off + 12), 1);
     assert_eq!(word(&fb, 16), 0); // L2 slot zeroed, not 0xAAAAAAAA
 
     // 3b. Session-volatile baseline: sticky FBPA latches from prior loads start at 0,
     //     only new errors increment volatile counts, and external hardware clears reset baseline.
     //     Each row is one poll of partition 9: subpartitions read, raw sums, and the counts published afterwards.
-    let both_read_at_start: &[(u32, [u16; 2], (u64, u64))] = &[
+    const WRAP: u64 = 1 << 32;
+    let both_read_at_start: &[(u32, [u64; 2], (u64, u64))] = &[
         (3, [2305, 1830], (0, 0)),
         (3, [2308, 1831], (3, 1)),
         // A poll that cannot read the partition, or one subpartition of it, changes nothing.
@@ -6168,7 +6172,26 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
         // Hardware latch cleared externally -> subsequent counts report directly from 0.
         (3, [2, 0], (2, 0)),
     ];
-    let unread_at_start: &[(u32, [u16; 2], (u64, u64))] = &[
+    // Single-bit: 100 old errors and no overflow bit. Double-bit: one subpartition starts with its overflow bit set and
+    // the word 0xffff_fff0, the other one with 500,000 old errors.
+    let overflow: &[(u32, [u64; 2], (u64, u64))] = &[
+        (3, [100, 2 * WRAP - 16 + 500_000], (0, 0)),
+        (3, [100 + 0x1_0002, 2 * WRAP - 6 + 500_000], (0x1_0002, 10)),
+        // First overflow of the single-bit count: exact, also around a failed read.
+        (3, [WRAP + 3, 2 * WRAP - 6 + 500_000], (WRAP - 97, 10)),
+        (0, [0, 0], (WRAP - 97, 10)),
+        (
+            3,
+            [2 * WRAP - 2, 2 * WRAP - 6 + 500_000],
+            (2 * WRAP - 102, 10),
+        ),
+        // Second overflow of both: too low from here on, but no old error is published.
+        (3, [WRAP + 3, WRAP + 4 + 500_000], (WRAP + 3, 10)),
+        (3, [WRAP + 4, WRAP + 5 + 500_000], (WRAP + 4, 11)),
+        // The largest sum a poll can give.
+        (3, [4 * WRAP - 4; 2], (4 * WRAP - 4, 3 * WRAP - 499_998)),
+    ];
+    let unread_at_start: &[(u32, [u64; 2], (u64, u64))] = &[
         (0, [0, 0], (0, 0)),
         (1, [500, 60], (0, 0)),
         (1, [501, 62], (1, 2)),
@@ -6178,7 +6201,7 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
         (3, [900, 100], (1, 2)),
         (3, [901, 101], (2, 3)),
     ];
-    let fall_at_first_read: &[(u32, [u16; 2], (u64, u64))] = &[
+    let fall_at_first_read: &[(u32, [u64; 2], (u64, u64))] = &[
         (1, [500, 60], (0, 0)),
         // A poll without a new error changes nothing.
         (1, [500, 60], (0, 0)),
@@ -6188,7 +6211,7 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
         (3, [4, 5], (4, 2)),
         (3, [6, 5], (6, 2)),
     ];
-    let falls: &[(u32, [u16; 2], (u64, u64))] = &[
+    let falls: &[(u32, [u64; 2], (u64, u64))] = &[
         (3, [900, 100], (0, 0)),
         (3, [910, 104], (10, 4)),
         // A fall that stays above the start value.
@@ -6202,6 +6225,7 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
         unread_at_start,
         fall_at_first_read,
         falls,
+        overflow,
     ] {
         let mut facts = GpuFacts::new(0x1400_00a1, 0x1db1_10de, 0x1249_10de, 0xa1);
         for &(subps, [sbe, dbe], published) in polls {
@@ -6211,8 +6235,8 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
             facts.update_live_ecc_snapshot(&snap);
             let total = (facts.live_ecc_dram_sbe, facts.live_ecc_dram_dbe);
             assert_eq!(total, published, "{subps} {sbe} {dbe}");
-            assert_eq!(u64::from(facts.live_ecc_per_fbpa_sbe[9]), published.0);
-            assert_eq!(u64::from(facts.live_ecc_per_fbpa_dbe[9]), published.1);
+            assert_eq!(facts.live_ecc_per_fbpa_sbe[9], published.0);
+            assert_eq!(facts.live_ecc_per_fbpa_dbe[9], published.1);
         }
     }
 

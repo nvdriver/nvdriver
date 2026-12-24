@@ -451,6 +451,20 @@ a new entry starts at SD-26.
   (`nv_rs_ecc_dbe_xid_log`), called from `src/nvidia/kernel/pmu_bringup.rs`.
 - **Status:** open.
 
+### SD-120: the memory error counts of a GV100 are read, but never cleared
+- **Stock:** `_nv044644rm` reads each count as a 32-bit word. When its overflow bit is set in the status word (bit 17
+  single-bit, 18 double-bit), it adds 2^32 (`4787b4`, `478639`) and writes the status word back. `_nv044537rm` writes
+  `0x60006` to the status words and 0 to the counts; the recorded first open of stock does the same.
+- **nvdriver:** writes none of them. A count is the word, plus 2^32 while its overflow bit is set. That bit stays set,
+  so a second overflow makes the count fall by 2^32: no Xid 48 line or lower memory clock until the total passes its old
+  maximum. The NVML counts stay, or fall to the new sum if that is smaller, and go on from there: too low, never too
+  high. Counts from before the start are only in the Xid 48 totals.
+- **Why:** the poll only reads, and what a write to the status word does has not been tested on a card.
+- **Stock's likely reason:** guess: it clears the interrupt with the same write, and starts each session at 0.
+- **Suspect it when:** the first Xid 48 total is larger than its `delta`, a total is above 4.29 billion, or NVML counts fall.
+- **Code:** `fbpa_ecc_count` in `src/nvidia/src/gpu/hbm_clock.rs`, `update_live_ecc_snapshot` in `rmapi/gpu.rs`.
+- **Status:** open.
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables

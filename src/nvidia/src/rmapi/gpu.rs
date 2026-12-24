@@ -2855,12 +2855,12 @@ pub struct GpuFacts {
     /// module load, baselined on first snapshot so sticky hardware latches clear on reload).
     pub live_ecc_dram_sbe: u64,
     pub live_ecc_dram_dbe: u64,
-    pub live_ecc_per_fbpa_sbe: [u16; 16],
-    pub live_ecc_per_fbpa_dbe: [u16; 16],
+    pub live_ecc_per_fbpa_sbe: [u64; 16],
+    pub live_ecc_per_fbpa_dbe: [u64; 16],
     /// Subpartitions in the start value of their partition (bits as in `FbpaEccSnapshot::valid_subp_mask`).
     pub live_ecc_base_subps: u32,
-    pub live_ecc_base_sbe: [u16; 16],
-    pub live_ecc_base_dbe: [u16; 16],
+    pub live_ecc_base_sbe: [u64; 16],
+    pub live_ecc_base_dbe: [u64; 16],
     /// Live PCIe Link Capabilities & Link Control/Status read from PCIe config space
     /// for pre-GSP GPUs (`0x2080_1802` / `0x2080_1823`). `None` falls back to static defaults.
     pub pcie_link_caps: Option<crate::gpu::cpu_rm_info::LinkCaps>,
@@ -3205,7 +3205,7 @@ impl GpuFacts {
     /// keeps its last counts and nothing is stored. When the other subpartition is added later, the sum of that poll
     /// gives the new start value: errors of either one since the last stored poll are left out.
     pub fn update_live_ecc_snapshot(&mut self, snap: &crate::gpu::hbm_clock::FbpaEccSnapshot) {
-        let update = |raw: u16, base: &mut u16, since: &mut u16, more: bool| {
+        let update = |raw: u64, base: &mut u64, since: &mut u64, more: bool| {
             // `base + since` is the sum of the last stored poll. When it falls, one subpartition alone may have been
             // cleared while the other still holds errors from before the start, so a fall never raises the count.
             if more || raw < *base + *since {
@@ -3226,16 +3226,9 @@ impl GpuFacts {
                 self.live_ecc_base_subps |= read;
             }
         }
-        self.live_ecc_dram_sbe = self
-            .live_ecc_per_fbpa_sbe
-            .iter()
-            .map(|&n| u64::from(n))
-            .sum();
-        self.live_ecc_dram_dbe = self
-            .live_ecc_per_fbpa_dbe
-            .iter()
-            .map(|&n| u64::from(n))
-            .sum();
+        // Cannot overflow: 32 counts below 2^33 each.
+        self.live_ecc_dram_sbe = self.live_ecc_per_fbpa_sbe.iter().sum();
+        self.live_ecc_dram_dbe = self.live_ecc_per_fbpa_dbe.iter().sum();
     }
     /// State of the class database, when its inputs are known. After the sweep the display
     /// fuse decides which records are left; without a read of it the list is unavailable.
