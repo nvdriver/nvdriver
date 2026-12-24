@@ -1923,7 +1923,6 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     init_completion(&owner->runtime_stop);
     reinit_completion(&owner->runtime_stopped);
     init_completion(&owner->runtime_gr_reset_done);
-    init_completion(&owner->runtime_hshub_done);
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
     owner->runtime_stop_req = false;
@@ -1931,6 +1930,11 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     atomic_set(&owner->runtime_gr_reset_state, 0);
     owner->runtime_gr_reset_rc = 0;
     spin_lock(&owner->runtime_hshub_spin);
+    /* Reinit, never init_completion(): a requester may still be sleeping on this
+     * completion after its queued update was dropped by a stop, and init_completion()
+     * would reset the wait queue and lose that waiter. Its token now differs, so it
+     * wakes on the next complete() (or timeout) and returns -EBUSY. */
+    reinit_completion(&owner->runtime_hshub_done);
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_state = 0;
     owner->runtime_hshub_seq++;
@@ -2285,6 +2289,7 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     spin_lock_init(&owner->runtime_hshub_spin);
     atomic_set(&owner->runtime_gr_reset_state, 0);
     init_completion(&owner->runtime_stopped);
+    init_completion(&owner->runtime_hshub_done);
     atomic_set(&owner->operation_waiters,0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
     owner->gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);
