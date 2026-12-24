@@ -3200,9 +3200,10 @@ impl GpuFacts {
             props: GpuProps::new(),
         }
     }
-    /// Updates the FBPA DRAM ECC counts since the driver start. The first read of a subpartition is its start value, so
-    /// counts from before the start are left out. While a subpartition that already has one cannot be read, its
-    /// partition keeps the last counts.
+    /// Updates the FBPA DRAM ECC counts since the driver start. The first stored sum of a partition is its start value,
+    /// so counts from before the start are left out. While a subpartition that is in it cannot be read, the partition
+    /// keeps its last counts and nothing is stored. When the other subpartition is added later, the sum of that poll
+    /// gives the new start value: errors of either one since the last stored poll are left out.
     pub fn update_live_ecc_snapshot(&mut self, snap: &crate::gpu::hbm_clock::FbpaEccSnapshot) {
         let update = |raw: u16, base: &mut u16, since: &mut u16, more: bool| {
             // `base + since` is the sum of the last stored poll. When it falls, one subpartition alone may have been
