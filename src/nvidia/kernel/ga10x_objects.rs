@@ -3720,6 +3720,7 @@ pub(crate) fn pin_retained_channel(
         false,
     ));
     entry.runlist = runlist;
+    // SAFETY: the caller holds the RM API node's lock, which serializes every access to the pins.
     unsafe {
         let pins = &mut *core::ptr::addr_of_mut!(GSP_PINS);
         if pins.iter().any(|e| e.0 == retained) {
@@ -3748,6 +3749,7 @@ fn unpin_retained_channel(g: &mut Ga10xGpu, i: usize) {
 /// Drops the GSP pin recorded for `retained`, if any, completing a
 /// deferred channel release when it was the last retain.
 pub(crate) fn unpin_gsp_retained(retained: u64) {
+    // SAFETY: the caller holds the RM API node's lock, which serializes every access to the pins.
     let found = unsafe {
         let pins = &mut *core::ptr::addr_of_mut!(GSP_PINS);
         pins.iter_mut()
