@@ -1081,9 +1081,9 @@ pub fn inforom_first_nonzero_parity(words: &[u32]) -> bool {
 }
 
 /// Parses an 8-byte InfoROM object header, optionally verifying the inner object
-/// checksum byte. Flat-ROM callers must pass `verify_checksum = true`; GP100
-/// block-FS callers already verify per-block checksums and pass `false` because
-/// the block-FS format does not maintain the inner object checksum byte.
+/// checksum byte. Flat-ROM callers must pass `verify_checksum = true`; GP100/GV100
+/// block-FS callers pass `false` because that format does not maintain the byte. It has
+/// a checksum per block instead, which is not checked with state bit 3 set.
 fn parse_inforom_header_with_checksum(
     raw: &[u8],
     verify_checksum: bool,
@@ -1092,6 +1092,7 @@ fn parse_inforom_header_with_checksum(
         return Err(NvStatus(0x25));
     }
     let size = crate::le::idx::u16(raw, 5);
+    // For `PBL` stock looks at the version before the size (stock divergence SD-104).
     if (size as usize) < 8 || (size as usize) > raw.len() {
         return Err(NvStatus(0x25));
     }
@@ -1270,6 +1271,9 @@ pub const INFOROM_PBL_MAX_ENTRIES: usize = 64;
 /// `_nv057676rm` serializes them into `NV2080_CTRL_FB_GET_OFFLINED_PAGES_PARAMS.offlined[]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PblEntries {
+    /// `OK` once a list was read, also one without pages. Otherwise what stock's
+    /// `FB_GET_OFFLINED_PAGES` returns for the reason that there is none.
+    pub status: NvStatus,
     /// Number of valid entries in each array (stock's `validEntries`).
     pub count: usize,
     /// 28-bit 4 KiB page frame numbers with ECC on (reply `+0`).
@@ -1285,7 +1289,10 @@ pub struct PblEntries {
 }
 
 impl PblEntries {
+    /// No list was read: 0x56, what `_nv037253rm` makes of every failed version lookup.
+    pub const NOT_READ: NvStatus = NvStatus::NOT_SUPPORTED;
     pub const EMPTY: Self = Self {
+        status: Self::NOT_READ,
         count: 0,
         ecc_on: [0; INFOROM_PBL_MAX_ENTRIES],
         ecc_off: [0; INFOROM_PBL_MAX_ENTRIES],
@@ -1296,6 +1303,11 @@ impl PblEntries {
 
     pub const fn new() -> Self {
         Self::EMPTY
+    }
+    /// Forgets the list; the arrays past `count` are never read.
+    pub fn clear(&mut self) {
+        self.status = Self::NOT_READ;
+        self.count = 0;
     }
 }
 
@@ -1339,9 +1351,9 @@ pub fn parse_inforom_pbl_entries(
     parse_inforom_pbl_entries_with_checksum(raw, true, out)
 }
 
-/// Like [`parse_inforom_pbl_entries`], but allows callers that already validated
-/// per-block checksums (GP100/GV100 block-FS InfoROM) to skip the inner object
-/// checksum byte, which the block-FS format does not maintain.
+/// Like [`parse_inforom_pbl_entries`], but allows callers that read the object from the
+/// GP100/GV100 block-FS InfoROM to skip the inner object checksum byte, which that format
+/// does not maintain. See [`parse_inforom_header_with_checksum`].
 pub fn parse_inforom_pbl_entries_with_checksum(
     raw: &[u8],
     verify_checksum: bool,
@@ -1389,6 +1401,7 @@ pub fn parse_inforom_pbl_entries_with_checksum(
         i += 1;
     }
     out.count = valid;
+    out.status = NvStatus::OK;
     Ok((header, valid))
 }
 

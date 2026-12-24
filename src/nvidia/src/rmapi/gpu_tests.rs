@@ -8142,16 +8142,56 @@ fn fb_get_offlined_pages_answers_the_p40_pbl_capture() {
     assert_eq!(&reply[0x804..0x808], &[0u8; 4]);
 }
 
-/// Without PBL entries the control keeps the zero reply master gave, and a GSP-RM GPU
-/// keeps its route even if the local store holds entries.
+/// A GV100 without a list answers why, as stock does, and only a list that was read and is empty
+/// gives `OK` with no pages. Each activation replaces the answer of the one before it.
+#[test]
+fn fb_get_offlined_pages_on_gv100_tells_an_empty_list_from_none() {
+    use crate::gpu::vbios_devinit::PblEntries;
+
+    let reply_after = |statuses: &[u32]| {
+        let (st, reply) = subdevice_control_after(
+            0x1400_00a1,
+            0x1db5,
+            |node, gpu_id| {
+                for &status in statuses {
+                    let mut entries = PblEntries::new();
+                    entries.status = nv_rs_abi::NvStatus(status);
+                    node.gpus.set_pbl_entries(gpu_id, &entries);
+                }
+            },
+            0x2080_1322,
+            std::vec![0xcc; 0x808],
+        );
+        assert!(reply.iter().all(|&b| b == 0));
+        st
+    };
+    assert_eq!(reply_after(&[]), 0x56);
+    for status in [0, 0x25, 0x56] {
+        assert_eq!(reply_after(&[status]), status);
+        assert_eq!(reply_after(&[0, status]), status);
+        assert_eq!(reply_after(&[0x25, status]), status);
+    }
+}
+
+/// Without PBL entries every other GPU, and a virtual GV100, keeps the zero reply, and a GSP-RM
+/// GPU keeps its route even if the local store holds entries.
 #[test]
 fn fb_get_offlined_pages_keeps_the_zero_reply_without_a_pbl_or_on_gsp() {
     use crate::gpu::vbios_devinit::PblEntries;
 
-    let (st, reply) =
-        subdevice_control_on(0x1400_00a1, 0x1db5, 0x2080_1322, std::vec![0xcc; 0x808]);
-    assert_eq!(st, status::OK.0);
-    assert!(reply.iter().all(|&b| b == 0));
+    // GP100, GP102, GM107 and a virtual GV100.
+    for (boot0, device_id, is_virtual) in [
+        (0x1300_00a1, 0x15f7, false),
+        (0x1320_00a1, 0x1b38, false),
+        (0x1170_00a2, 0x1380, false),
+        (0x1400_00a1, 0x1db5, true),
+    ] {
+        let params = std::vec![0xcc; 0x808];
+        let (st, reply) =
+            subdevice_control_on_gpu(boot0, device_id, is_virtual, 0x2080_1322, params);
+        assert_eq!(st, status::OK.0, "{boot0:#x}");
+        assert!(reply.iter().all(|&b| b == 0));
+    }
 
     let mut entries = PblEntries::new();
     entries.count = 1;
@@ -8204,13 +8244,19 @@ fn fb_get_offlined_pages_entries_are_dropped_with_the_gpu() {
     node.gpus.add(v100(0)).unwrap();
     let mut entries = PblEntries::new();
     entries.count = 1;
+    entries.status = nv_rs_abi::NvStatus::OK;
     entries.ecc_on[0] = 0x0027_a4dd;
     node.gpus.set_pbl_entries(0xb300, &entries);
     assert!(node.gpus.pbl_entries(0xb300).is_some());
+    assert_eq!(node.gpus.pbl_status(0xb300), nv_rs_abi::NvStatus::OK);
     node.gpus.remove(0xb300).unwrap();
     assert!(node.gpus.pbl_entries(0xb300).is_none());
     node.gpus.add(v100(0)).unwrap();
     assert!(node.gpus.pbl_entries(0xb300).is_none());
+    assert_eq!(
+        node.gpus.pbl_status(0xb300),
+        nv_rs_abi::NvStatus::NOT_SUPPORTED
+    );
     // An empty parse clears entries an earlier activation stored.
     node.gpus.set_pbl_entries(0xb300, &entries);
     node.gpus.set_pbl_entries(0xb300, &PblEntries::new());
@@ -15923,6 +15969,85 @@ fn gp100_thermal_has_no_policy_and_no_memory_channel_gv100_unchanged() {
     assert_eq!(word(&dev_params, 0x014), 1);
     assert_eq!(word(&dev_params, 0x018), 0x100);
     assert!(dev_params[0x01c..].iter().all(|&b| b == 0));
+}
+
+#[test]
+fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unchanged() {
+    static P4_TP: crate::rmapi::nvml_ctrl::VbiosThermalPolicy = {
+        let mut entries = [crate::rmapi::nvml_ctrl::VbiosThermalPolicyEntry::ZERO;
+            crate::rmapi::nvml_ctrl::MAX_VBIOS_THERMAL_POLICIES];
+        entries[0] = crate::rmapi::nvml_ctrl::VbiosThermalPolicyEntry {
+            policy_type: 4,
+            ch_idx: 0,
+            limit_min_raw: 0x0b20,
+            limit_rated_raw: 0x0b20,
+            limit_max_raw: 0x0b20,
+            sampling_period_ms: 200,
+            pwr_flags: 1,
+            pwr_policy_type: 0,
+            pwr_threshold: 0x1388,
+            dtc_deltas_raw: [32, 0, -32, -96],
+        };
+        crate::rmapi::nvml_ctrl::VbiosThermalPolicy {
+            policy_mask: 1,
+            therm_channel_mask: 1,
+            indices: [0xff; 4],
+            entries,
+        }
+    };
+
+    let mut gp104 = Gp100Subdevice::with_chip(0x1340_00a1, 0x1bb3_10de);
+    gp104
+        .node
+        .gpus
+        .facts_mut(Gp100Subdevice::GPU_ID)
+        .unwrap()
+        .vbios_thermal_policy = Some(crate::rmapi::nvml_ctrl::VbiosTableRef::Static(&P4_TP));
+
+    let mut info = std::vec![0u8; 1784];
+    assert_eq!(gp104.control(0x2080_852a, &mut info), status::OK.0);
+    assert_eq!(word(&info, 0x04), 1);
+    assert_eq!(word(&info, 0x10), 0xffff_ffff);
+    assert_eq!(word(&info, 0x40), 0x5900);
+    assert_eq!(word(&info, 0x8c), 0);
+    assert_eq!(
+        crate::gpu::hwmon_telemetry::parse_thermal_policy_info(&info),
+        None
+    );
+    gp104
+        .node
+        .gpus
+        .facts_mut(Gp100Subdevice::GPU_ID)
+        .unwrap()
+        .set_vbios_pwr_limits(crate::rmapi::nvml_ctrl::PwrLimits {
+            min_mw: 35_000,
+            default_mw: 75_000,
+            max_mw: 75_000,
+        });
+    assert_eq!(gp104.control(0x2080_852a, &mut info), status::OK.0);
+    assert_eq!(word(&info, 0x8c), 1);
+
+    let mut ctrl = std::vec![0u8; 1440];
+    assert_eq!(gp104.control(0x2080_852c, &mut ctrl), status::OK.0);
+    assert_eq!(word(&ctrl, 0x04), 0);
+    assert!(ctrl[0x20..].iter().all(|&b| b == 0));
+
+    let mut v100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let mut vinfo = std::vec![0u8; 1784];
+    assert_eq!(v100.control(0x2080_852a, &mut vinfo), status::OK.0);
+    assert_eq!(word(&vinfo, 0x10), 0x1ffff);
+    assert_eq!(word(&vinfo, 0x40), 0x5300);
+    assert_eq!(word(&vinfo, 0xac), 0x5500);
+    assert_eq!(
+        crate::gpu::hwmon_telemetry::parse_thermal_policy_info(&vinfo),
+        Some((0x3, 0))
+    );
+
+    let mut gp100 = Gp100Subdevice::new();
+    assert_eq!(
+        gp100.control(0x2080_852a, &mut vinfo),
+        status::NOT_SUPPORTED.0
+    );
 }
 
 mod pr10_tests {

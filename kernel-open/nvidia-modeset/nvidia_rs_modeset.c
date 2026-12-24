@@ -53,12 +53,7 @@
 #include "nv_rs_trace_emit.h"
 
 /* A display path that fails says why, named by the failing function. */
-#define kms_fail(rc, fmt, ...)                                                          \
-	({                                                                              \
-		pr_warn_ratelimited("nvidia_rs_modeset: %s: " fmt "\n", __func__,       \
-				    ##__VA_ARGS__);                                     \
-		(rc);                                                                   \
-	})
+#define kms_fail(rc, fmt, ...) NV_RS_FAIL("nvidia_rs_modeset", rc, fmt, ##__VA_ARGS__)
 
 /* Exported by nvidia_rs.ko (modeset_iface_exports.c). */
 extern u32 nv_rs_modeset_get_rm_ops(void *rm_ops);
@@ -1386,17 +1381,23 @@ static void kms_dma_release(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id,
 		nv_rs_modeset_dma_park(buf, gpu_id, client_h);
 }
 
+/* 0 = NV_OK, 0x57 = NV_ERR_OBJECT_NOT_FOUND (object already absent). */
+static bool kms_rm_free_done(u32 st)
+{
+	return st == 0U || st == 0x57U;
+}
+
 static bool kms_rm_free_confirmed(u32 h_root, u32 h_parent, u32 h_old)
 {
-	u32 st = kms_rm_free_status(h_root, h_parent, h_old);
-
-	/* 0 = NV_OK, 0x57 = NV_ERR_OBJECT_NOT_FOUND (object already absent). */
-	return st == 0U || st == 0x57U;
+	return kms_rm_free_done(kms_rm_free_status(h_root, h_parent, h_old));
 }
 
 static void kms_rm_free(u32 h_root, u32 h_parent, u32 h_old)
 {
-	(void)kms_rm_free_status(h_root, h_parent, h_old);
+	u32 st = kms_rm_free_status(h_root, h_parent, h_old);
+
+	if (!kms_rm_free_done(st))
+		kms_fail(st, "RM free of 0x%x under 0x%x: RM status 0x%x", h_old, h_parent, st);
 }
 
 static u32 kms_rm_dup(u32 h_client, u32 h_parent, u32 h_object,
@@ -2229,12 +2230,20 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 	/* Arch NvDisplay object (e.g. 0xc570/0xc670/0xc770/0xc970/0xca70/0xcb70; 0-byte params). */
 	if (dev->caps.disp_class != 0) {
 		(void)disp_params;
-		(void)kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_NVDISPLAY,
-				   dev->caps.disp_class, NULL);
+		u32 ast = kms_rm_alloc(h_client, NV_KMS_H_DEVICE, NV_KMS_H_NVDISPLAY,
+				       dev->caps.disp_class, NULL);
+
+		if (ast != 0U)
+			kms_fail(ast, "NvDisplay class 0x%x alloc: RM status 0x%x",
+				 dev->caps.disp_class, ast);
 	}
 	if (dev->caps.sf_user_class != 0) {
-		(void)kms_rm_alloc(h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_SF_USER,
-				   dev->caps.sf_user_class, NULL);
+		u32 ast = kms_rm_alloc(h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_SF_USER,
+				       dev->caps.sf_user_class, NULL);
+
+		if (ast != 0U)
+			kms_fail(ast, "SF user class 0x%x alloc: RM status 0x%x",
+				 dev->caps.sf_user_class, ast);
 	}
 	KMS_MARK("display-class-objects");
 
@@ -3861,6 +3870,29 @@ static int kms_get_gpu_caps(struct nv_rs_kms_device *dev,
 	return 0;
 }
 
+/* NV0073_CTRL_CMD_SPECIFIC_OR_GET_INFO (0x0073028b, 56 bytes): type +0x0c, protocol +0x10,
+ * location +0x1c. Stock nvkms reads it once per display ID when it allocates the connector
+ * (nvRmGetConnectorORInfo) and derives signalFormat, isDP, isLvds and locationOnChip from it.
+ * A display ID on a DP++ port has its own OR protocol: DP_A/B for the DP one, SINGLE_TMDS
+ * for the TMDS one, under the same connector type. */
+static void kms_query_connector_or_info(struct nv_rs_kms_device *dev,
+					struct nv_rs_kms_connector_info *c)
+{
+	u8 params[56];
+
+	c->or_type = 0;
+	c->or_protocol = U32_MAX;
+	c->or_location = 0;
+	memset(params, 0, sizeof(params));
+	memcpy(params + 0x04, &c->dpy_id, sizeof(c->dpy_id));
+	if (kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			   NV0073_CMD_SPECIFIC_OR_GET_INFO, params, sizeof(params)) != 0)
+		return;
+	memcpy(&c->or_type, params + 0x0c, sizeof(c->or_type));
+	memcpy(&c->or_protocol, params + 0x10, sizeof(c->or_protocol));
+	memcpy(&c->or_location, params + 0x1c, sizeof(c->or_location));
+}
+
 static u32 kms_map_nv0073_connector_type(u32 nv0073_type, u32 disp_type,
 					 u8 *out_internal)
 {
@@ -4037,6 +4069,7 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		memset(c, 0, sizeof(*c));
 		c->dpy_id = dpy_id;
 		c->physical_index = U32_MAX; /* GET_CONNECTOR may not supply an index. */
+		c->physical_location = U32_MAX;
 		c->sor_index = count % (dev->caps.max_sors ? dev->caps.max_sors : 4);
 		/* The encoder mask is immutable after registration. Atomic
 		 * validation applies the current firmware-route restrictions. */
@@ -4056,10 +4089,12 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				   &cd, sizeof(cd)) == 0 && cd.count > 0) {
 			nv_conn_type = cd.data[0].type;
 			c->physical_index = cd.data[0].index;
+			c->physical_location = cd.data[0].location;
 		}
 		c->type = kms_map_nv0073_connector_type(nv_conn_type,
 							tp.display_type,
 							&c->internal);
+		kms_query_connector_or_info(dev, c);
 		if (c->type == NV_RS_KMS_CONN_DP || c->type == NV_RS_KMS_CONN_EDP)
 			dp_mask |= dpy_id;
 		count++;
@@ -5376,6 +5411,7 @@ static u32 kms_assign_sor_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 fall
 static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool enable)
 {
 	u8 params[12];
+	u32 st;
 
 	if (!dev || !dev->h_client || dpy_id == 0)
 		return;
@@ -5383,8 +5419,11 @@ static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool e
 	/* +0x00 u8 subDeviceInstance = 0, +0x04 u32 displayId, +0x08 u8 enable */
 	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
 	params[8] = enable ? 1U : 0U;
-	(void)kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
-			     NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE, params, sizeof(params));
+	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			    NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE, params, sizeof(params));
+	if (st != 0U)
+		kms_fail(st, "HDMI %s of display 0x%x: RM status 0x%x",
+			 enable ? "enable" : "disable", dpy_id, st);
 }
 
 /* Waits for RM to report the Core channel idle, as stock nvEvoIsChannelIdleC3. Until then the
@@ -6673,7 +6712,7 @@ static u32 kms_dp_ctrl_train(struct nv_rs_kms_device *dev, u32 dpy_id,
 			msleep(retry_ms);
 		}
 		if (st != 0U || fec_bad) {
-			kms_fail(0, "dpy 0x%x: DP_CTRL bw=0x%x lanes=%u refused st=0x%x err=0x%x; retrying with fallback",
+			kms_fail(st, "dpy 0x%x: DP_CTRL bw=0x%x lanes=%u refused st=0x%x err=0x%x; retrying with fallback",
 				 dpy_id, bw, lanes, st, err ? *err : 0U);
 			try_cmd |= NV0073_DP_CMD_FALLBACK_CONFIG;
 			st = kms_dp_ctrl_gsp(dev, dpy_id, try_cmd, data, out_data, err, NULL);
@@ -8045,6 +8084,14 @@ static int nvdisp_win_resolve_src_rect(const struct nv_rs_kms_head_commit *commi
 	return 0;
 }
 
+/* is_vidmem of an import starts as what userspace asked for: only a video memory address that RM or the allocator
+ * returned may be scanned out. Offset 0 is such an address, fbdev's buffer gets it on GB203 and GB206. */
+static bool kms_scanout_vram_unresolved(const struct nv_rs_kms_memory *mem)
+{
+	return mem && mem->is_vidmem &&
+	       !container_of(mem, struct nv_rs_kms_mem_entry, mem)->scanout_vram_valid;
+}
+
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      const struct nv_rs_kms_head_commit *commit,
 			      void __iomem **out_wait_win_ctrl,
@@ -8170,6 +8217,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				    head, dev->win_ready[head] ?
 				    "window channel push buffer missing" :
 				    "window channel not allocated");
+		return -EIO;
+	}
+
+	if (have_surface && dev->caps.window_channel_class >= 0xc97eU &&
+	    kms_scanout_vram_unresolved(commit->primary_mem)) {
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u flip not programmed: no video memory address\n",
+				    head);
 		return -EIO;
 	}
 
@@ -8573,8 +8627,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		u64 addr = is_vid ? (commit->primary_mem->vram_offset + commit->fb_offset)
 				  : (commit->primary_dma_addr + commit->fb_offset);
 
-		/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0. */
-		if (dev->caps.window_channel_class >= 0xc97eU && addr == 0ULL)
+		/* Never emit a Blackwell C9/CA VALID=1 surface descriptor pointing at DMA 0x0.
+		 * Video memory offset 0 is a valid address. */
+		if (dev->caps.window_channel_class >= 0xc97eU && !is_vid && addr == 0ULL)
 			goto out_cursor_imm;
 
 		if (is_bl) {
@@ -8714,7 +8769,8 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 		return ret;
 	if (!nvdisp_pb_wait_idle(wait_win_ctrl, wait_win_put) ||
 	    (win_off && !nvdisp_win_wait_off(dev, wait_win_ctrl)))
-		return -ETIMEDOUT;
+		return kms_fail(-ETIMEDOUT, "head %u: window channel did not go idle%s", commit->head,
+				win_off ? " or did not let go of its surface" : "");
 	if (win_off) {
 		mutex_lock(&dev->commit_lock);
 		if (dev->win_put[commit->head] == wait_win_put) /* nothing newer was sent while we waited unlocked */
@@ -12251,31 +12307,47 @@ static u32 nv_rs_connector_group(u32 type, bool legacy)
 	return legacy ? (connector_type == 1) : connector_type;
 }
 
+/* Stock nvkms (AllocConnector in nvkms-rm.c) makes one connector per display ID and numbers
+ * them in display-ID order: typeIndex per NvKmsConnectorType, legacyTypeIndex per CRT/DFP.
+ * The two display IDs of a DP++ port are two connectors with consecutive DP indices. */
 static u32 nv_rs_connector_index(const struct nv_rs_kms_device_slot *dev, u32 index, bool legacy)
 {
-	const struct nv_rs_kms_connector_info *target = &dev->conns[index];
-	u32 group = nv_rs_connector_group(target->type, legacy);
-	u32 i, j, ordinal = 0;
+	u32 group = nv_rs_connector_group(dev->conns[index].type, legacy);
+	u32 i, ordinal = 0;
 
-	for (i = 0; i < index; i++) {
-		const struct nv_rs_kms_connector_info *ci = &dev->conns[i];
-
-		if (nv_rs_connector_group(ci->type, legacy) != group)
-			continue;
-		if (ci->physical_index != U32_MAX) {
-			if (ci->physical_index == target->physical_index)
-				break;
-			/* Count only the first display ID on this port within the group. */
-			for (j = 0; j < i; j++)
-				if (dev->conns[j].physical_index == ci->physical_index &&
-				    nv_rs_connector_group(dev->conns[j].type, legacy) == group)
-					break;
-			if (j != i)
-				continue;
-		}
-		ordinal++;
-	}
+	for (i = 0; i < index; i++)
+		if (nv_rs_connector_group(dev->conns[i].type, legacy) == group)
+			ordinal++;
 	return ordinal;
+}
+
+#define NV_RS_OR_TYPE_DAC 1u
+#define NV_RS_OR_TYPE_SOR 2u
+#define NV_RS_OR_TYPE_PIOR 3u
+#define NV_RS_OR_TYPE_DSI 5u
+#define NV_RS_OR_PROTO_SOR_LVDS_CUSTOM 0u
+
+/* GetSignalFormat (nvkms-rm.c): the OR type and protocol, not the connector type, so the
+ * TMDS display ID of a DP++ port reports TMDS. Without OR info, the connector's class. */
+static u32 nv_rs_connector_signal(const struct nv_rs_kms_connector_info *ci)
+{
+	switch (ci->or_type) {
+	case NV_RS_OR_TYPE_DAC:
+		return 0u; /* VGA */
+	case NV_RS_OR_TYPE_SOR:
+		if (ci->or_protocol == NV_RS_OR_PROTO_SOR_LVDS_CUSTOM)
+			return 1u; /* LVDS */
+		if (ci->or_protocol == NVDISP_SOR_PROTO_DP_A ||
+		    ci->or_protocol == NVDISP_SOR_PROTO_DP_B)
+			return 3u; /* DP */
+		return 2u; /* TMDS */
+	case NV_RS_OR_TYPE_PIOR:
+		return 2u; /* TMDS */
+	case NV_RS_OR_TYPE_DSI:
+		return 4u; /* DSI */
+	default:
+		return nv_rs_connector_class(ci->type).signal;
+	}
 }
 
 static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file *f,
@@ -12287,7 +12359,7 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	bool found = false;
 	u8 reply[32];
 	struct nv_rs_connector_class cls;
-	u32 type_index = 0, legacy_index = 0;
+	u32 type_index = 0, legacy_index = 0, signal;
 	int rc;
 
 	if (!p->address || p->size != 44u)
@@ -12308,6 +12380,8 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 		legacy_index = nv_rs_connector_index(dev, req[2] - 1u, true);
 		if (ci.physical_index == U32_MAX)
 			ci.physical_index = req[2] - 1u; /* Public fallback for this handle. */
+		if (ci.physical_location == U32_MAX)
+			ci.physical_location = 0u;
 		found = true;
 	}
 	mutex_unlock(&f->lock);
@@ -12315,6 +12389,7 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 		return -EINVAL;
 
 	cls = nv_rs_connector_class(ci.type);
+	signal = nv_rs_connector_signal(&ci);
 
 	/* Exact 580 NvKmsQueryConnectorStaticDataReply at +0x0c (32 bytes):
 	 * dpyId(+0), isDP(+4), isLvds(+5), locationOnChip(+6), legacyTypeIndex(+8),
@@ -12322,14 +12397,19 @@ static long nv_rs_modeset_query_connector_static_data(struct nv_rs_modeset_file 
 	 * physicalLocation(+28). Internal eDP is DP (isDP=1, isLvds=0). */
 	memset(reply, 0, sizeof(reply));
 	memcpy(reply + 0u, &ci.dpy_id, 4);
-	reply[4] = (ci.type == NV_RS_KMS_CONN_DP || ci.type == NV_RS_KMS_CONN_EDP) ? 1u : 0u;
-	reply[5] = 0u; /* isLvds: false for DP/eDP/HDMI/DVI/VGA */
-	reply[6] = 1u; /* locationOnChip */
+	/* QueryConnectorStaticData (nvkms.c): isDP when the connector uses the DP library, which
+	 * stock binds only to a display ID whose OR protocol is DP; isLvds and locationOnChip
+	 * from the OR too. */
+	reply[4] = (signal == 3u &&
+		    (ci.type == NV_RS_KMS_CONN_DP || ci.type == NV_RS_KMS_CONN_EDP)) ? 1u : 0u;
+	reply[5] = signal == 1u ? 1u : 0u; /* isLvds */
+	reply[6] = ci.or_location == 0u ? 1u : 0u; /* locationOnChip */
 	memcpy(reply + 8u, &legacy_index, 4);        /* legacyTypeIndex */
 	memcpy(reply + 12u, &cls.type, 4);         /* type */
 	memcpy(reply + 16u, &type_index, 4);         /* typeIndex */
-	memcpy(reply + 20u, &cls.signal, 4);        /* signalFormat */
+	memcpy(reply + 20u, &signal, 4);            /* signalFormat */
 	memcpy(reply + 24u, &ci.physical_index, 4); /* physicalIndex */
+	memcpy(reply + 28u, &ci.physical_location, 4); /* physicalLocation */
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 12u, reply, sizeof(reply)))
 		return -EFAULT;
 	return 0;
