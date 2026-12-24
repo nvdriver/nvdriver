@@ -6582,19 +6582,6 @@ pub(crate) fn sync_fast_nonstall_table(node: &Node) {
     }
 }
 
-#[inline]
-fn merge_unposted_os_mask(
-    unposted_from_fast: u32,
-    engine_nonstall_mask: u32,
-    thread_only_os_delivery: bool,
-) -> u32 {
-    if thread_only_os_delivery {
-        unposted_from_fast | engine_nonstall_mask
-    } else {
-        unposted_from_fast
-    }
-}
-
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 fn take_unposted_nonstall_os_mask(gpu: u32, engine_nonstall_mask: u32) -> u32 {
@@ -10230,15 +10217,7 @@ unsafe fn gpu_events(
         }
         let engine_nonstall_mask = mask
             & !((1u32 << crate::ga10x_events::SLOT_GSP) | (1u32 << crate::ga10x_events::SLOT_DISP));
-        #[cfg(not(nv_rs_edu_guest))]
-        let thread_only_os_delivery = crate::gp102_events::owns_gpu(gpu);
-        #[cfg(nv_rs_edu_guest)]
-        let thread_only_os_delivery = false;
-        let unposted_os_mask = merge_unposted_os_mask(
-            take_unposted_nonstall_os_mask(gpu, engine_nonstall_mask),
-            engine_nonstall_mask,
-            thread_only_os_delivery,
-        );
+        let unposted_os_mask = take_unposted_nonstall_os_mask(gpu, engine_nonstall_mask);
         let mut registered = 0u32;
         for e in events.events.iter().flatten() {
             if e.gpu_id != gpu {
@@ -15084,16 +15063,5 @@ mod tests {
         assert!(node.classes.remove_semsurf_waiter(client, rec.id, 0, 40, 0));
         assert!(has_async_waiters(&node)); // fast surface still published
         assert!(!FAST_SEMSURF_WAITERS_OVERFLOWED.load(Ordering::Acquire));
-    }
-
-    #[test]
-    fn merge_unposted_os_mask_wakes_thread_only_producers_without_duplicating_fast_post() {
-        let gr0_ce0 = 0b0011u32;
-        // Fast-post producer (e.g. GA10x/GV100): preserves only slots not already posted in hardirq.
-        assert_eq!(merge_unposted_os_mask(0, gr0_ce0, false), 0);
-        assert_eq!(merge_unposted_os_mask(0b0010, gr0_ce0, false), 0b0010);
-        // Thread-only producer (GP102): merges all fired non-stall engine slots so OS-event files wake.
-        assert_eq!(merge_unposted_os_mask(0, gr0_ce0, true), gr0_ce0);
-        assert_eq!(merge_unposted_os_mask(0b0100, gr0_ce0, true), 0b0111);
     }
 }

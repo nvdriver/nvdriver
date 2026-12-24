@@ -5,13 +5,14 @@
 //! - allocates one MSI vector (`nv_rs_irq_prepare`);
 //! - enables PMC non-stall bits for GR and CE0..3 (`0x164`) and, with `gp102_events` bit 1,
 //!   GR's PMC stall bit (`0x160`);
-//! - top half clears non-stall sources, masks GR's stall bit and foreign enabled stall bits,
+//! - top half clears non-stall sources, fast-posts OS-event waiters locklessly via
+//!   `ga10x_events::fast_post_nonstall`, masks GR's stall bit and foreign enabled stall bits,
 //!   and re-arms MSI (`0x88704 = 0`);
 //! - `stop` closes the vector; the slot itself is freed by `release_stopped`, which
 //!   `deactivate_runtime_checked` calls under the node lock the deferred worker runs under;
 //! - IRQ thread runs `rmapi_node::service_gpu_interrupts` under a tried RM API node lock,
-//!   re-enables GR's stall bit once clear, and posts non-stall slots via
-//!   `nv_rs_rmapi_engine_events`.
+//!   re-enables GR's stall bit once clear, and posts any non-stall fallback slots (table unready/
+//!   overflowed, async waiters, or KCBs) via `nv_rs_rmapi_engine_events`.
 
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
@@ -483,16 +484,28 @@ unsafe extern "C" fn gp102_top(ctx: *mut c_void, _vector: u32) -> u32 {
             e.foreign.fetch_or(t.foreign, Ordering::Relaxed);
         }
         if t.slots != 0 {
-            e.pending.fetch_or(t.slots, Ordering::AcqRel);
             e.seen.fetch_or(t.slots, Ordering::Relaxed);
+            let rem = crate::ga10x_events::fast_post_nonstall(
+                e.gpu.load(Ordering::Acquire),
+                t.slots,
+            );
+            if rem != t.slots {
+                e.posts.fetch_add(1, Ordering::Relaxed);
+            }
+            if rem != 0 {
+                e.pending.fetch_or(rem, Ordering::AcqRel);
+            }
         }
         if t.stall {
             e.stall_pending.store(true, Ordering::Release);
         }
-        match action {
-            ns::IrqResult::WakeThread => WAKE_THREAD,
-            ns::IrqResult::Handled => HANDLED,
-            ns::IrqResult::None => NONE,
+        if e.pending.load(Ordering::Acquire) != 0 || t.stall || log_trip {
+            WAKE_THREAD
+        } else if t.claimed || matches!(action, ns::IrqResult::Handled | ns::IrqResult::WakeThread)
+        {
+            HANDLED
+        } else {
+            NONE
         }
     }
 }
@@ -771,22 +784,6 @@ fn stopped(pci: *mut c_void) -> Option<&'static Entry> {
 /// Whether `release_stopped` has a slot to free for this GPU.
 pub(crate) fn awaits_release(pci: *mut c_void) -> bool {
     stopped(pci).is_some()
-}
-
-/// True when `gpu` has an active GP102 event slot. GP102 delivers non-stall slots solely
-/// from `gp102_thread` / `retry` via `nv_rs_rmapi_engine_events` (never via hard-IRQ
-/// `nv_rs_rmapi_nonstall_fast_post`), so `gpu_events` must treat its non-stall mask as
-/// unposted for OS-event file wakeups.
-pub(crate) fn owns_gpu(gpu: u32) -> bool {
-    if gpu == 0 {
-        return false;
-    }
-    GP102.0.iter().any(|cell| {
-        let e = unsafe { &*cell.get() };
-        !e.pci.load(Ordering::Acquire).is_null()
-            && !e.closed.load(Ordering::Acquire)
-            && e.gpu.load(Ordering::Acquire) == gpu
-    })
 }
 
 /// Rate-limited recheck of a parked GR stall source, called from the runtime kthread wake loop
