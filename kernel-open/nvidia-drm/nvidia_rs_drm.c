@@ -6,8 +6,8 @@
  * Pairs directly with standalone `nvidia_rs_modeset.ko` (zero stock companion
  * modules required) and implements the complete NVIDIA 580.178.04
  * `nvidia-drm-ioctl.h` UAPI (all 24 DRM_IOCTL_NVIDIA_* ioctls, exact command
- * numbers 0x00..0x18 and exact struct layouts), multi-GPU PCI binding, Mesa GBM
- * auto-discovery (`compat_drm_name=1` -> `"nvidia-drm"`), Atomic KMS (CRTCs,
+ * numbers 0x00..0x18 and exact struct layouts) plus the 620.73.04 explicit-sync
+ * ioctls 0x1d and 0x1e, multi-GPU PCI binding, Mesa GBM auto-discovery (`compat_drm_name=1` -> `"nvidia-drm"`), Atomic KMS (CRTCs,
  * Planes with NVIDIA BlockLinear 2D modifiers, Encoders, Connectors + live EDID,
  * Framebuffers, Dumb Buffers, Vblank), PRIME DMA-BUF import/export, SEMSURF
  * `dma_fence`/`sync_file` explicit sync, and boot `simpledrm`/`efifb` handoff.
@@ -18,6 +18,7 @@
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
+#include <linux/dma-fence-chain.h>
 #include <linux/dma-resv.h>
 #include <linux/fdtable.h>
 #include <linux/file.h>
@@ -70,6 +71,7 @@
 #include <drm/drm_plane.h>
 #include <drm/drm_prime.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_syncobj.h>
 #include <drm/drm_vblank.h>
 
 #ifdef NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H
@@ -106,7 +108,7 @@ MODULE_PARM_DESC(compat_drm_name,
 		 "Report DRM driver name \"nvidia-drm\" for Mesa GBM/EGL auto-discovery (default 1; 0=\"nvidia-rs-drm\")");
 
 /* =========================================================================
- * Exact 580.178.04 nvidia-drm-ioctl.h UAPI definitions (ALL 24 ioctls)
+ * Exact 580.178.04 nvidia-drm-ioctl.h UAPI definitions (ALL 24 ioctls), plus two of 620.73.04
  * ========================================================================= */
 
 #define DRM_NVIDIA_GET_CRTC_CRC32                   0x00
@@ -133,6 +135,9 @@ MODULE_PARM_DESC(compat_drm_name,
 #define DRM_NVIDIA_SEMSURF_FENCE_WAIT               0x16
 #define DRM_NVIDIA_SEMSURF_FENCE_ATTACH             0x17
 #define DRM_NVIDIA_GET_DRM_FILE_UNIQUE_ID           0x18
+/* 620.73.04 nv_drm_common_ioctl.h; its 0x19..0x1c (ROI CRCs) are not implemented. */
+#define DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT  0x1d
+#define DRM_NVIDIA_SYNCOBJ_GET_SYNCFD               0x1e
 
 #define NV_GEM_ALLOC_NO_SCANOUT                     (1U << 0)
 
@@ -305,6 +310,19 @@ struct drm_nvidia_get_drm_file_unique_id_params {
 	u64 id;
 };
 
+struct drm_nvidia_semsurf_export_to_syncobj_point_params {
+	u32 fence_context_handle;
+	u32 syncobj_handle;
+	u64 wait_value;
+	u64 syncobj_point;
+};
+
+struct drm_nvidia_syncobj_get_syncfd_params {
+	u32 syncobj_handle;
+	s32 fd;
+	u64 syncobj_point;
+};
+
 #define DRM_IOCTL_NVIDIA_GET_CRTC_CRC32 \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_GET_CRTC_CRC32, \
 		 struct drm_nvidia_get_crtc_crc32_params)
@@ -375,6 +393,12 @@ struct drm_nvidia_get_drm_file_unique_id_params {
 #define DRM_IOCTL_NVIDIA_GET_DRM_FILE_UNIQUE_ID \
 	DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_GET_DRM_FILE_UNIQUE_ID, \
 		 struct drm_nvidia_get_drm_file_unique_id_params)
+#define DRM_IOCTL_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT \
+	DRM_IOW(DRM_COMMAND_BASE + DRM_NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT, \
+		struct drm_nvidia_semsurf_export_to_syncobj_point_params)
+#define DRM_IOCTL_NVIDIA_SYNCOBJ_GET_SYNCFD \
+	DRM_IOWR(DRM_COMMAND_BASE + DRM_NVIDIA_SYNCOBJ_GET_SYNCFD, \
+		 struct drm_nvidia_syncobj_get_syncfd_params)
 
 /* =========================================================================
  * Internal Driver Data Structures
@@ -463,6 +487,8 @@ struct nv_rs_gem_object {
 	struct nv_rs_kms_bar1_revoker bar1_revoker;
 	bool bar1_revoker_attached;
 	void __iomem *prime_bar1_io;
+	/* Never read or written: registers the BAR1 range as write-combined (nv_rs_gem_mmap). */
+	void __iomem *bar1_wc;
 	/* Userptr backing */
 	struct page **user_pages;
 	unsigned long user_pages_count;
@@ -475,7 +501,6 @@ struct nv_rs_gem_object {
 	struct nv_rs_kms_semsurf *semsurf;
 	u64 fence_ctx_id;
 	u64 fence_sem_index;
-	atomic64_t fence_seqno;
 	spinlock_t fence_signal_lock;
 	struct list_head fence_signal_list;
 	struct mutex fence_signal_mutex;
@@ -651,12 +676,29 @@ static void nv_rs_gem_zap_mappings(struct drm_gem_object *obj)
 			    obj->size, 1);
 }
 
+/* Ends the write-combined registration of the object's BAR1 range (nv_rs_gem_mmap). */
+static void nv_rs_gem_unmap_bar1_wc(struct nv_rs_gem_object *nv_gem)
+{
+	struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
+	void __iomem *io;
+
+	if (!mem)
+		return;
+	mutex_lock(&mem->bar1_lock);
+	io = nv_gem->bar1_wc;
+	nv_gem->bar1_wc = NULL;
+	mutex_unlock(&mem->bar1_lock);
+	if (io)
+		iounmap(io);
+}
+
 static void nv_rs_gem_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev)
 {
 	struct nv_rs_gem_object *nv_gem =
 		container_of(rev, struct nv_rs_gem_object, bar1_revoker);
 
 	nv_rs_gem_zap_mappings(&nv_gem->base);
+	nv_rs_gem_unmap_bar1_wc(nv_gem);
 }
 
 static void nv_rs_prime_fence_unmap_bar1(struct nv_rs_gem_object *nv_gem)
@@ -721,6 +763,7 @@ static void nv_rs_gem_release_kms(struct nv_rs_gem_object *nv_gem, struct nv_rs_
 	nv_rs_gem_detach_bar1_revoker(nv_gem);
 	if (nv_gem->kind == NV_RS_GEM_PRIME_FENCE_CTX)
 		nv_rs_prime_fence_unmap_bar1(nv_gem);
+	nv_rs_gem_unmap_bar1_wc(nv_gem);
 	nv_kms.free_memory(kms, nv_gem->kms_mem);
 	nv_gem->kms_mem = NULL;
 }
@@ -1039,6 +1082,17 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 			vma->vm_flags |= VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
 #endif
 			vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
+			/* On x86 vmf_insert_pfn() takes the memory type registered for the range, not
+			 * vm_page_prot, and an unregistered range is mapped uncached. As stock 580
+			 * (nvidia-drm-gem-nvkms-memory.c, pWriteCombinedIORemapAddress), keep a
+			 * write-combined ioremap until the memory is released; without it writes are only slow. */
+			mutex_lock(&mem->bar1_lock);
+			if (!nv_gem->bar1_wc && !mem->bar1_revoked && mem->bar1_phys) {
+				nv_gem->bar1_wc = ioremap_wc(mem->bar1_phys, mem->size);
+				if (!nv_gem->bar1_wc)
+					pr_warn_ratelimited("nvidia_rs_drm: no write-combined BAR1 mapping, framebuffer writes will be slow\n");
+			}
+			mutex_unlock(&mem->bar1_lock);
 			/* Keep `vma->vm_pgoff` rooted at `obj->vma_node` for both static and
 			 * dynamic BAR1 so `unmap_mapping_range` zaps every VMA on GPU removal,
 			 * matching stock 580 `__nv_drm_gem_nvkms_handle_vma_fault` (#1525). */
@@ -1348,7 +1402,26 @@ static const struct dma_fence_ops nv_rs_semsurf_fence_ops = {
 	.get_driver_name   = nv_rs_fence_driver_name,
 	.get_timeline_name = nv_rs_fence_timeline_name,
 	.release           = nv_rs_fence_release,
+#ifndef NV_RS_HAVE_DMA_FENCE_INIT64
+	.use_64bit_seqno   = true,
+#endif
 };
+
+/*
+ * The sequence number is the semaphore value the fence waits for, compared in 64 bits, as in stock (580.178.04
+ * nvidia-drm-fence.c:1376, :1460): when the kernel merges fences of one context it keeps only the latest, which has to
+ * be the one that completes last. PRIME fences also use their value (:370-372), and stock compares those in 32 bits.
+ */
+static void nv_rs_semsurf_fence_init(struct nv_rs_semsurf_fence *nf, u64 wait_value)
+{
+#ifdef NV_RS_HAVE_DMA_FENCE_INIT64
+	dma_fence_init64(&nf->base, &nv_rs_semsurf_fence_ops, &nf->lock,
+			 nf->ctx_gem->fence_ctx_id, wait_value);
+#else
+	dma_fence_init(&nf->base, &nv_rs_semsurf_fence_ops, &nf->lock,
+		       nf->ctx_gem->fence_ctx_id, wait_value);
+#endif
+}
 
 static void nv_rs_semsurf_waiter_fired(void *ctx)
 {
@@ -1690,9 +1763,7 @@ static struct dma_fence *nv_rs_create_prime_fence(struct nv_rs_gem_object *ctx_g
 	nf->ctx_gen = ctx_gen;
 	nf->prime_thresh = sem_thresh;
 	nf->prime_deadline = jiffies + msecs_to_jiffies(NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS);
-	dma_fence_init(&nf->base, &nv_rs_semsurf_fence_ops, &nf->lock,
-		       ctx_gem->fence_ctx_id,
-		       (u64)atomic64_inc_return(&ctx_gem->fence_seqno));
+	nv_rs_semsurf_fence_init(nf, sem_thresh);
 
 	if (sem_val >= sem_thresh) {
 		nf->done = true;
@@ -1754,9 +1825,7 @@ static struct dma_fence *nv_rs_create_semsurf_fence(struct nv_rs_gem_object *ctx
 	nf->ctx_gem = ctx_gem;
 	nf->ctx_gen = ctx_gen;
 	nf->semsurf = ctx_gem->semsurf;
-	dma_fence_init(&nf->base, &nv_rs_semsurf_fence_ops, &nf->lock,
-		       ctx_gem->fence_ctx_id,
-		       (u64)atomic64_inc_return(&ctx_gem->fence_seqno));
+	nv_rs_semsurf_fence_init(nf, wait_value);
 
 	dma_fence_get(&nf->base); /* Ref held by waiter until fired or canceled. */
 	dma_fence_get(&nf->base); /* Ref held by timeout_work until fired or canceled. */
@@ -2069,7 +2138,7 @@ static void nv_rs_semsurf_wait_cb_fn(struct dma_fence *fence,
 }
 
 /* =========================================================================
- * All 24 DRM_IOCTL_NVIDIA_* Handlers (Exact 580.178.04 ABI)
+ * All 24 DRM_IOCTL_NVIDIA_* Handlers (Exact 580.178.04 ABI), plus 0x1d and 0x1e of 620.73.04
  * ========================================================================= */
 
 static int nv_rs_ioctl_get_dev_info(struct drm_device *dev, void *data,
@@ -2178,6 +2247,9 @@ extern int nv_rs_drm_validate_gem_import_userspace(u64 address, u64 size, u64 pa
 						   u64 *out_pages_count);
 extern int nv_rs_drm_validate_gem_export_dmabuf(u8 modeset_enabled, u32 pad, u32 obj_type,
 						u64 nvkms_params_ptr, u64 nvkms_params_size);
+extern int nv_rs_drm_validate_semsurf_export_to_syncobj_point(u8 modeset_enabled, u32 ctx_type,
+							      u8 syncobj_found);
+extern int nv_rs_drm_validate_syncobj_get_syncfd(u8 modeset_enabled, u8 syncobj_found);
 
 static int nv_rs_ioctl_gem_alloc_nvkms_memory(struct drm_device *dev, void *data,
 					      struct drm_file *file_priv)
@@ -2813,7 +2885,6 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 
 	nv_gem->fence_ctx_id = dma_fence_context_alloc(1);
 	nv_gem->fence_sem_index = p->index;
-	atomic64_set(&nv_gem->fence_seqno, 0);
 	spin_lock_init(&nv_gem->fence_signal_lock);
 	INIT_LIST_HEAD(&nv_gem->fence_signal_list);
 	mutex_init(&nv_gem->fence_signal_mutex);
@@ -2928,7 +2999,6 @@ static int nv_rs_ioctl_semsurf_fence_ctx_create(struct drm_device *dev,
 	nv_gem->semsurf = ss;
 	nv_gem->fence_ctx_id = dma_fence_context_alloc(1);
 	nv_gem->fence_sem_index = p->index;
-	atomic64_set(&nv_gem->fence_seqno, 0);
 	spin_lock_init(&nv_gem->fence_signal_lock);
 	INIT_LIST_HEAD(&nv_gem->fence_signal_list);
 	mutex_init(&nv_gem->fence_signal_mutex);
@@ -2953,13 +3023,32 @@ out_exit:
 	return ret;
 }
 
+/* Returns an fd whose sync_file has its own reference to @fence, or a negative errno. */
+static int nv_rs_create_sync_file_fd(struct dma_fence *fence)
+{
+	struct sync_file *sync_file;
+	int fd;
+
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0)
+		return fd;
+
+	sync_file = sync_file_create(fence);
+	if (!sync_file) {
+		put_unused_fd(fd);
+		return -ENOMEM;
+	}
+
+	fd_install(fd, sync_file->file);
+	return fd;
+}
+
 static int nv_rs_ioctl_semsurf_fence_create(struct drm_device *dev, void *data,
 					    struct drm_file *file_priv)
 {
 	struct drm_nvidia_semsurf_fence_create_params *p = data;
 	struct drm_gem_object *ctx_obj;
 	struct dma_fence *fence;
-	struct sync_file *sync_file;
 	int idx, fd, ret = 0;
 
 	if (!drm_dev_enter(dev, &idx))
@@ -2977,22 +3066,13 @@ static int nv_rs_ioctl_semsurf_fence_create(struct drm_device *dev, void *data,
 		goto out_put_ctx;
 	}
 
-	fd = get_unused_fd_flags(O_CLOEXEC);
+	fd = nv_rs_create_sync_file_fd(fence);
+	dma_fence_put(fence);
 	if (fd < 0) {
 		ret = fd;
-		dma_fence_put(fence);
 		goto out_put_ctx;
 	}
 
-	sync_file = sync_file_create(fence);
-	dma_fence_put(fence);
-	if (!sync_file) {
-		put_unused_fd(fd);
-		ret = -ENOMEM;
-		goto out_put_ctx;
-	}
-
-	fd_install(fd, sync_file->file);
 	p->fd = fd;
 out_put_ctx:
 	drm_gem_object_put(ctx_obj);
@@ -3156,6 +3236,97 @@ static int nv_rs_ioctl_semsurf_fence_attach(struct drm_device *dev, void *data,
 out:
 	drm_gem_object_put(ctx_obj);
 	drm_gem_object_put(buf_obj);
+	drm_dev_exit(idx);
+	return ret;
+}
+
+/* Adds a fence for wait_value to the syncobj as its timeline point; point 0 is not special, as in stock. */
+static int nv_rs_ioctl_semsurf_export_to_syncobj_point(struct drm_device *dev, void *data,
+						       struct drm_file *file_priv)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	struct drm_nvidia_semsurf_export_to_syncobj_point_params *p = data;
+	struct drm_gem_object *ctx_obj;
+	struct drm_syncobj *syncobj;
+	struct dma_fence_chain *chain;
+	struct dma_fence *fence;
+	int idx, ret;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
+
+	ctx_obj = drm_gem_object_lookup(file_priv, p->fence_context_handle);
+	syncobj = drm_syncobj_find(file_priv, p->syncobj_handle);
+	/* enum nv_rs_gem_kind has the values of the Rust GemObjectType. */
+	ret = nv_rs_drm_validate_semsurf_export_to_syncobj_point(
+		modeset && nv_dev->kms_dev,
+		ctx_obj ? (u32)to_nv_gem(ctx_obj)->kind : (u32)NV_GEM_OBJECT_UNKNOWN,
+		syncobj != NULL);
+	if (ret)
+		goto out_put;
+
+	chain = dma_fence_chain_alloc();
+	if (!chain) {
+		ret = -ENOMEM;
+		goto out_put;
+	}
+
+	fence = nv_rs_create_semsurf_fence(to_nv_gem(ctx_obj), p->wait_value,
+					   NV_RS_SEMSURF_FENCE_MAX_TIMEOUT_MS);
+	if (IS_ERR(fence)) {
+		/* Stock leaks the chain and puts the error pointer here (stock divergence SD-14). */
+		dma_fence_chain_free(chain);
+		ret = PTR_ERR(fence);
+		goto out_put;
+	}
+
+	drm_syncobj_add_point(syncobj, chain, fence, p->syncobj_point);
+	dma_fence_put(fence);
+out_put:
+	if (syncobj)
+		drm_syncobj_put(syncobj);
+	if (ctx_obj)
+		drm_gem_object_put(ctx_obj);
+	drm_dev_exit(idx);
+	return ret;
+}
+
+static int nv_rs_ioctl_syncobj_get_syncfd(struct drm_device *dev, void *data,
+					  struct drm_file *file_priv)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	struct drm_nvidia_syncobj_get_syncfd_params *p = data;
+	struct drm_syncobj *syncobj;
+	struct dma_fence *fence = NULL;
+	int idx, fd, ret;
+
+	if (!drm_dev_enter(dev, &idx))
+		return -ENODEV;
+
+	syncobj = drm_syncobj_find(file_priv, p->syncobj_handle);
+	ret = nv_rs_drm_validate_syncobj_get_syncfd(modeset && nv_dev->kms_dev, syncobj != NULL);
+	if (ret)
+		goto out_put;
+
+	ret = drm_syncobj_find_fence(file_priv, p->syncobj_handle, p->syncobj_point, 0, &fence);
+	if (ret)
+		goto out_put;
+	/*
+	 * Kernels without b19926d4f3a6 (5.15.0, for example) return 0 and no fence
+	 * for a point that is already signaled. Stock does not check (stock divergence SD-14).
+	 */
+	if (!fence)
+		fence = dma_fence_get_stub();
+
+	fd = nv_rs_create_sync_file_fd(fence);
+	dma_fence_put(fence);
+	if (fd < 0)
+		ret = fd;
+	else
+		p->fd = fd;
+out_put:
+	if (syncobj)
+		drm_syncobj_put(syncobj);
 	drm_dev_exit(idx);
 	return ret;
 }
@@ -3391,6 +3562,10 @@ static const struct drm_ioctl_desc nv_rs_drm_ioctls[] = {
 			  nv_rs_ioctl_semsurf_fence_attach, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(NVIDIA_GET_DRM_FILE_UNIQUE_ID,
 			  nv_rs_ioctl_get_drm_file_unique_id, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT,
+			  nv_rs_ioctl_semsurf_export_to_syncobj_point, DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(NVIDIA_SYNCOBJ_GET_SYNCFD,
+			  nv_rs_ioctl_syncobj_get_syncfd, DRM_RENDER_ALLOW),
 };
 
 /* =========================================================================

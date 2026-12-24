@@ -190,10 +190,6 @@ struct nv_rs_dmabuf_resolved {
     u32 num_ranges;
     u32 reserved;
 };
-struct nv_rs_dmabuf_range {
-    u64 bar1_offset;
-    u64 size;
-};
 extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_owner,
                                              bool admin, u32 h_client,
                                              u32 h_memory, u64 offset, u64 size,
@@ -3786,6 +3782,7 @@ u32 nv_rs_rmapi_os_mem_check_atomic(u32 gpu_id, u64 token, u64 offset, u64 lengt
 u32 nv_rs_rmapi_os_mem_pin_atomic(u32 gpu_id, u64 token, u64 offset, u64 length);
 void nv_rs_rmapi_os_mem_unpin_atomic(u64 token);
 u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys);
+u32 nv_rs_rmapi_os_page_structs(u64 token, struct page **out, u32 *count);
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out);
 u32 nv_rs_rmapi_os_pages_dma(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dma_out);
 u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu_id, u64 token, u64 start_page, u64 count, u64 *dmas_out);
@@ -8851,6 +8848,26 @@ u32 nv_rs_rmapi_os_page_phys(u64 token, u64 page_index, u64 *phys)
     return rc;
 }
 
+/* Lowers *count to the pages of the allocation and stores that many in out unless it is NULL. No page reference is
+ * taken: the list is valid while the caller keeps the memory object (nv_get_phys_pages). */
+u32 nv_rs_rmapi_os_page_structs(u64 token, struct page **out, u32 *count)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    u32 rc = 0, i;
+
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc || alloc->external_dma) {
+        rc = NV_RS_STATUS_INVALID_STATE;
+    } else {
+        *count = min_t(u64, *count, alloc->count);
+        for (i = 0; out && i < *count; i++)
+            out[i] = alloc->pages[i];
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return rc;
+}
+
 /* Resolves one 4 KiB page of a system-memory allocation for `gpu_id`. The first request for a GPU DMA-maps the whole
  * allocation (nv_rs_rmapi_dma_map_whole); when that fails, each page is mapped as it is first asked for. */
 u32 nv_rs_rmapi_os_page_dma(u32 gpu_id, u64 token, u64 page_index, u64 *dma_out)
@@ -11403,14 +11420,21 @@ static u32 nv_rs_dmabuf_resolve_one(u64 owner, u64 control_owner, bool admin, u3
     for (i = 0; i < res->num_ranges; i++) {
         const struct nv_rs_dmabuf_range *r = &e->scratch[i];
 
-        if (r->bar1_offset >= (u64)bar1_len || r->size > (u64)bar1_len - r->bar1_offset)
+        if (r->size == 0 || ((r->bar1_offset | r->size) & (PAGE_SIZE - 1)))
+            goto unpin;
+        /* Deferred hybrid exports carry VRAM offsets; BAR1 placement happens at map time. */
+        if (res->reserved == 0 &&
+            (r->bar1_offset >= (u64)bar1_len || r->size > (u64)bar1_len - r->bar1_offset))
             goto unpin;
     }
     st = 0x00000051u; /* NV_ERR_NO_MEMORY */
     if (nv_rs_dmabuf_extents_reserve(e, res->num_ranges))
         goto unpin;
     for (i = 0; i < res->num_ranges; i++) {
-        e->ext[e->count].bar1_phys = bar1_start + (resource_size_t)e->scratch[i].bar1_offset;
+        if (res->reserved)
+            e->ext[e->count].bar1_phys = (resource_size_t)e->scratch[i].bar1_offset;
+        else
+            e->ext[e->count].bar1_phys = bar1_start + (resource_size_t)e->scratch[i].bar1_offset;
         e->ext[e->count].size = e->scratch[i].size;
         e->count++;
     }

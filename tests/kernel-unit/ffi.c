@@ -172,7 +172,29 @@ void nv_rs_rmapi_kvfree(void *ptr) { free(ptr); }
 
 void nv_rs_acpi_invalidate_gpu(u32) {}
 void nv_rs_uvm_vid_area_ending(u32) {}
-void nv_rs_ga10x_error(void *, const uint8_t *, u64, u64, u64, u64) {}
+/* Errors reported through nv_rs_ga10x_error, counted for the release tests. */
+static unsigned long ga10x_errors;
+static u64 ga10x_error_code;
+void nv_rs_ga10x_error(void *pci, const uint8_t *what, u64 a, u64 b, u64 c, u64 d)
+{
+    (void)pci;
+    (void)what;
+    (void)b;
+    (void)c;
+    (void)d;
+    ga10x_errors++;
+    ga10x_error_code = a;
+}
+unsigned long fixture_ga10x_errors(void);
+unsigned long fixture_ga10x_errors(void)
+{
+    return ga10x_errors;
+}
+u64 fixture_ga10x_error_code(void);
+u64 fixture_ga10x_error_code(void)
+{
+    return ga10x_error_code;
+}
 bool nv_rs_ga10x_gsp_enabled(void) { return true; }
 bool nv_rs_ga10x_events_enabled(void) { return false; }
 bool nv_rs_uvm_kchan_enabled(void) { return false; }
@@ -370,6 +392,21 @@ int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *destination, u32
         }
     }
     return 0;
+}
+void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
+{
+    (void)gpu_id; (void)power_cap_mw; (void)temp_max_c; (void)temp_crit_c;
+}
+static u32 last_power_cap_mw;
+void nv_rs_rmapi_set_power_cap_mw(u32 gpu_id, u32 power_cap_mw)
+{
+    (void)gpu_id;
+    last_power_cap_mw = power_cap_mw;
+}
+u32 nv_rs_test_last_power_cap_mw(void) { return last_power_cap_mw; }
+void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff)
+{
+    (void)gpu_id; (void)gc6; (void)gcoff;
 }
 
 struct nv_rs_fast_nonstall_entry {
@@ -800,8 +837,19 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_engine_events_now, void)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_rusd, u32, u64, u64 *, u64 *)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_flush_gpu_cache, void)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_free_pages, u64)
+void nv_rs_rmapi_os_flush_gpu_cache(void) {}
+/* Pages given back through nv_rs_rmapi_os_free_pages, counted for the release tests. */
+static unsigned long freed_page_calls;
+void nv_rs_rmapi_os_free_pages(u64 pages)
+{
+    (void)pages;
+    freed_page_calls++;
+}
+unsigned long fixture_freed_pages(void);
+unsigned long fixture_freed_pages(void)
+{
+    return freed_page_calls;
+}
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_rmapi_os_kernel_address, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_cmpxchg_u32, u32, u64, u64, u32, u32, u32 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_kernel_cmpxchg_u64, u32, u64, u64, u64, u64, u64 *)
@@ -848,14 +896,13 @@ u32 nv_rs_rmapi_os_dma_single_seg(u32 gpu, u64 token, u64 start, u64 count, u64 
     return nv_rs_rmapi_os_page_dma_batch(gpu, token, start, 1, base);
 }
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_peek_batch, u32, u64, u64, u64, u64 *)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_structs, u64, void **, u32 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_match_offset, u64, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_mem_check_atomic, u32, u64, u64, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_mem_pin_atomic, u32, u64, u64, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_mem_unpin_atomic, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_release_cap, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_release_retained, u64)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_set_power_cap_mw, u32, u32)
-UNEXPECTED_KERNEL_CALL(void, nv_rs_hwmon_set_limits, u32, u32, u32, u32)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_retain_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unlock_user_pages, u64)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_unmap_pascal_userd, u64)
