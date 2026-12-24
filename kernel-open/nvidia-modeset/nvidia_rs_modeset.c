@@ -4213,6 +4213,10 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 			if (had_phys) {
 				/* Preserve physical-display classification on transient RM probe failure
 				 * so DRM hardware commits are never silently disabled. */
+				if (READ_ONCE(dev->gpu_removed)) {
+					*out_count = 0;
+					return -ENODEV;
+				}
 				*out_count = 0;
 				return -EIO;
 			}
@@ -4304,6 +4308,11 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				msleep(conn.retry_time_ms ? min_t(u32, conn.retry_time_ms, 100U) : 20U);
 			}
 			if (!conn_state_ok) {
+				/* A removal that began mid-probe reports itself, not a probe error. */
+				if (READ_ONCE(dev->gpu_removed)) {
+					*out_count = 0;
+					return -ENODEV;
+				}
 				*out_count = 0;
 				return -EIO;
 			}
@@ -4364,6 +4373,11 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 	}
 
 	if (dev->rm_disp_ready && !probe_ok) {
+		/* A removal that began mid-probe reports itself, not a probe error. */
+		if (READ_ONCE(dev->gpu_removed)) {
+			*out_count = 0;
+			return -ENODEV;
+		}
 		*out_count = 0;
 		return -EIO;
 	}
