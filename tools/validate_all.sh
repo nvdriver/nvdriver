@@ -109,6 +109,8 @@ step test_ioctl_capture python3 tests/offline/test_ioctl_capture.py
 step test_capture_verdict_tools python3 tests/offline/test_capture_hello_and_verdict_tools.py
 step desktop_output_route python3 tests/vm/test_desktop_output_route.py
 step connector_edid python3 tests/vm/test_connector_edid.py
+step drm_imported_framebuffer python3 tests/vm/test_drm_imported_framebuffer.py
+step nvkms_boot_displays python3 tests/vm/test_nvkms_boot_displays.py
 step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
 step gl_vk_probe_egl_device python3 tests/vm/test_gl_vk_probe_egl_device.py
 step desktop_smoke_args python3 tests/vm/test_desktop_smoke_args.py
@@ -134,6 +136,7 @@ step evidence_json python3 tests/offline/test_evidence_json.py
 for t in gpu_firmware_owner lsf_image_owner; do step test_$t bash tools/test_$t.sh; done
 step ctrl_ext_commands python3 tools/check_ctrl_ext_commands.py
 step test_nvkms_idle_base_channel python3 tests/vm/test_nvkms_idle_base_channel.py
+step test_drm_bar1_wc python3 tests/modeset/test_drm_bar1_wc.py
 step modules make modules
 step audit make -C src/nvidia audit-codegen
 step native_codegen python3 tools/check_native_codegen.py
