@@ -400,6 +400,23 @@ a new entry starts at SD-26.
   `retire_detached_tables`), `src/nvidia/kernel/gsp_route.rs` (the callers of `unsparsify_range`).
 - **Status:** open.
 
+### SD-112: a double-bit memory error on GV100 is reported once a second, without its address
+- **Stock:** the FBPA ECC interrupt service `_nv044644rm` prints Xid 48 and Xid 171 with physical address, partition and
+  subpartition (`0x478588`, `0x4785cb`), if the address differs from the last one printed for the GPU (`0x478553`).
+- **nvdriver:** the 1 Hz runtime tick prints one Xid 48 line per poll, without an address and without Xid 171. It lists
+  each `partition/subpartition` whose count is above its last known value (physical partition numbers, as in stock), or
+  `unknown` if there is none. Known values are those at the start and at each line. A new error at the last address is
+  reported again; errors from before the runtime started are not, unless the partition could not be read then.
+- **Why:** there is no FBPA interrupt service here, and the address words are not read. `nvdriver-tune` lowers the memory
+  clock once per Xid 48 line, so one poll must not print several.
+- **Stock's likely reason:** guess: the address is needed to retire the page.
+- **Suspect it when:** a script finds no `physAddr` or no Xid 171, a line comes late or lists several places, the place
+  reads `unknown` (the total rose only because a partition with known counts could be read again), or a place is missing
+  (its count fell after the last line and rose again, but not above its known value).
+- **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`take_risen_dbe`), `kernel-open/nvidia/gpu_owner.c`
+  (`nv_rs_ecc_dbe_xid_log`), called from `src/nvidia/kernel/pmu_bringup.rs`.
+- **Status:** open.
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
