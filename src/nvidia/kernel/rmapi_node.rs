@@ -3835,7 +3835,8 @@ fn flash_inforom_is_published_only_for_a_file_system_that_was_read() {
 }
 
 /// The retired-page list of the flash file system reaches the GPU also when flash words look like
-/// register errors. A failed PCI read gives no list.
+/// register errors. A failed PCI read gives no list, and neither does a size word that is not the
+/// size of the list's version, whether the block checksum covers it or state bit 3 waives the check.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
@@ -3867,8 +3868,14 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
         block[16..].copy_from_slice(chunk);
         block[8] = block.iter().fold(0u8, |sum, &b| sum.wrapping_sub(b));
     }
-    // SAFETY: the test owns the node and, with the engine pool lock, the scan scratch; `prom`
-    // outlives its use by the fixture.
+    // The size word of the list says 335 bytes instead of 336.
+    let mut short = prom.clone();
+    short[0x1095] -= 1;
+    let mut unchecked = short.clone();
+    short[0x1088] += 1;
+    unchecked[0x1080] |= 8;
+    // SAFETY: the test owns the node and, with the engine pool lock, the scan scratch; the images
+    // outlive their use by the fixture.
     unsafe {
         let pci = fixture_pci_create();
         fixture_mmio_enable();
@@ -3883,12 +3890,18 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
                 .map(|list| (list.count, list.ecc_on[0], list.ecc_off[0]))
         };
         let read = apply();
+        let wrong_size = [&short, &unchecked].map(|image| {
+            fixture_prom_set(image.as_ptr(), image.len());
+            apply()
+        });
+        fixture_prom_set(prom.as_ptr(), prom.len());
         fixture_mmio_fail_read(0x30_0000);
         let failed = apply();
         fixture_prom_set(ptr::null(), 0);
         fixture_mmio_disable();
         fixture_pci_close(pci);
         assert_eq!(read, Some((1, 0x1_2345, 0x2_3456)));
+        assert_eq!(wrong_size, [None, None]);
         assert_eq!(failed, None);
     }
 }
