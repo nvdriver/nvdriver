@@ -191,6 +191,13 @@ fn state<'l>(_l: &'l FaultService, slot: &'static Slot) -> &'l mut SlotState {
     unsafe { &mut *slot.st.get() }
 }
 
+/// The GPU's pageable-fault service on ([`HMM_SERVICERS`]); idempotent.
+fn hmm_on(slot: &Slot) {
+    if !slot.hmm.swap(true, Ordering::AcqRel) {
+        HMM_SERVICERS.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 /// The GPU's pageable-fault service off ([`HMM_SERVICERS`]); idempotent.
 fn hmm_off(slot: &Slot) {
     if slot.hmm.swap(false, Ordering::AcqRel) {
@@ -636,8 +643,8 @@ pub(crate) fn link(g: &mut Ga10xGpu) {
             userd_vram,
             closed: false,
         };
-        if hmm && !slot.hmm.swap(true, Ordering::AcqRel) {
-            HMM_SERVICERS.fetch_add(1, Ordering::AcqRel);
+        if hmm {
+            hmm_on(slot);
         }
         rs::start(
             &mut Hw::new(st, g.gpu_id, Some(&g.mem)),
@@ -728,15 +735,17 @@ fn takes_pass(st: &SlotState, vram: bool) -> bool {
     !st.svc.is_null() && !st.closed && st.userd_vram == vram
 }
 
-/// First of the GPU's teardown (`Ga10xGpu::teardown`, `quarantine_skipped_teardown`), with the GPU already `ENDING`
-/// and before its channels fail or its firmware clients go: a pass in progress ends before, none starts after, and
-/// the pageable-fault service is off. Before this split a pass ran only on an `ACTIVE` GPU under the RM API node lock,
-/// which the teardown holds; a pass without that lock needs the same cut. The buffer stays published and registered:
+/// The GPU `gpu_id` leaves the fault service: a pass in progress ends before, none starts after, and the pageable-fault
+/// service is off. Called as soon as a retirement marks the GPU `ENDING` (`ga10x::end`,
+/// `mark_suspend_teardown_skipped`), before its HMM device pages are evicted and its page trees retired, and again
+/// first in `Ga10xGpu::teardown` and `quarantine_skipped_teardown` for the boot's own failure paths (idempotent).
+/// Before this split a pass ran only on an `ACTIVE` GPU under the RM API node lock, which the retirement holds from
+/// the `ENDING` mark on; a pass without that lock needs the same cut. The buffer stays published and registered:
 /// [`unlink`] stops and unregisters it, [`abandon`] keeps a leaked one's pages.
 #[inline(never)]
-pub(crate) fn close(g: &Ga10xGpu) {
+pub(crate) fn close(gpu_id: u32) {
     let lock = FaultService::lock();
-    if let Some(slot) = slot_of(g.gpu_id) {
+    if let Some(slot) = slot_of(gpu_id) {
         hmm_off(slot);
         state(&lock, slot).closed = true;
     }
@@ -1069,8 +1078,9 @@ mod tests {
         });
     }
 
-    /// A GPU whose teardown has begun gets no further pass, with or without the RM API node lock, while its buffer stays
-    /// published for `unlink`.
+    /// A GPU whose teardown has begun gets no further pass, with or without the RM API node lock, and no longer serves
+    /// pageable faults, while its buffer stays published for `unlink`. The pageable-fault service is counted in
+    /// [`HMM_SERVICERS`] only between `hmm_on` and `close` here.
     #[test]
     fn a_closed_slot_takes_no_pass() {
         crate::ga10x_objects::tests::with_ram_backed_test_gpu(0x0007_0095, 0x8a0_0000, 64, false, |g| {
@@ -1082,7 +1092,9 @@ mod tests {
                 assert!(takes_pass(state(&lock, slot), false));
                 assert!(!takes_pass(state(&lock, slot), true));
             }
-            close(g);
+            hmm_on(slot);
+            assert!(gpu_hmm(g.gpu_id));
+            close(g.gpu_id);
             {
                 let lock = FaultService::lock();
                 assert!(!takes_pass(state(&lock, slot), false));
