@@ -1608,6 +1608,93 @@ fn a_direct_share_grants_only_the_rights_of_its_mask() {
     assert!(!server.may_dup_from(&stranger, dst, root, 0x101));
 }
 
+// `rsAccessGetActiveShareList` takes the nearest modified list on the way up: the first change to an
+// object's list hides the client's inherited list from it and its children; a compose starts from a copy of it.
+#[test]
+fn a_replaced_share_list_hides_the_inherited_one() {
+    let mut server = Server::<4, 64>::new();
+    let mut objects = AnyClass {
+        destroyed: Vec::new(),
+    };
+    let owner = Caller { owner: 8, ..CALLER };
+    let root = subdevice_tree(&mut server, &mut objects, &owner);
+    let dst = subdevice_tree(&mut server, &mut objects, &CALLER);
+    let stranger = Caller {
+        owner: 9,
+        pid: 99,
+        ..CALLER
+    };
+    let mut all = [0u8; 12];
+    all[4..8].copy_from_slice(&ACCESS_DUP_OBJECT.to_le_bytes());
+    all[8..10].copy_from_slice(&1u16.to_le_bytes());
+    assert_eq!(
+        server.control(
+            &owner,
+            &Control {
+                client: root,
+                object: root,
+                cmd: 0xd04,
+                flags: 0,
+                params_size: 12,
+                pointer_nonnull: true,
+            },
+            &mut all,
+            &EMPTY,
+            &mut objects,
+            &mut UserWrites::default(),
+        ),
+        status::OK
+    );
+    let may =
+        |server: &Server<4, 64>, object: u32| server.may_dup_from(&stranger, dst, root, object);
+    assert!(may(&server, 0x100) && may(&server, 0x101));
+    // a compose grant keeps what is inherited
+    assert_eq!(
+        server.share_resource(&owner, root, 0x101, 0, 4, 4, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(may(&server, 0x101));
+    // a refused call changes nothing
+    assert_eq!(
+        server.share_resource(&owner, root, 0x101, 0, 99, 4, ACCESS_DUP_OBJECT),
+        status::INVALID_ARGUMENT
+    );
+    assert!(may(&server, 0x101));
+    // a compose revoke on the subdevice withdraws the inherited grant there only
+    assert_eq!(
+        server.share_resource(&owner, root, 0x101, 0, 1, 5, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(!may(&server, 0x101) && may(&server, 0x100));
+    // a list replaced on the device holds for its children too
+    let root = subdevice_tree(&mut server, &mut objects, &owner);
+    assert_eq!(
+        server.control(
+            &owner,
+            &Control {
+                client: root,
+                object: root,
+                cmd: 0xd04,
+                flags: 0,
+                params_size: 12,
+                pointer_nonnull: true,
+            },
+            &mut all,
+            &EMPTY,
+            &mut objects,
+            &mut UserWrites::default(),
+        ),
+        status::OK
+    );
+    assert!(server.may_dup_from(&stranger, dst, root, 0x101));
+    assert_eq!(
+        server.share_resource(&owner, root, 0x100, 0, 4, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, dst, root, 0x100));
+    assert!(!server.may_dup_from(&stranger, dst, root, 0x101));
+}
+
 // A REQUIRE policy of the source client's inherited list withholds its rights from that list's grants when the
 // caller does not meet it (`_rsAccessGetSharedRights`, rs_access_map.c): an inherited allow is not enough alone.
 #[test]
@@ -1665,9 +1752,22 @@ fn an_inherited_require_withholds_the_rights_of_the_inherited_grants() {
     );
     assert!(server.may_dup_from(&stranger, allowed, root, 0x101));
     assert!(!server.may_dup_from(&stranger, other, root, 0x101));
-    // the named client going away removes its grants, not the requirement (`clientFreeAccessBackRefs_IMPL`)
+    // the named client going away removes its grants, not the requirement (`clientFreeAccessBackRefs_IMPL`), and a
+    // client that takes the handle afterwards does not meet it
     assert!(server.free_client_by_handle(allowed, &mut objects));
     assert!(!server.may_dup_from(&stranger, other, root, 0x101));
+    let mut again = Alloc {
+        root: allowed,
+        parent: 0,
+        new: 0,
+        class: 0x41,
+        flags: 0,
+    };
+    assert_eq!(
+        server.alloc(&stranger, &mut again, false, &mut [], &mut objects),
+        status::OK
+    );
+    assert!(!server.may_dup_from(&stranger, allowed, root, 0x101));
 }
 
 #[test]

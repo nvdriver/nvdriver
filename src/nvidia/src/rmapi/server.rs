@@ -2561,14 +2561,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             internal_class: CLIENT_CLASS_ID,
         });
         self.clients[client_slot] = None;
-        // `clientFreeAccessBackRefs_IMPL` (rs_client.c): the CLIENT grants naming the client are revoked with a plain
-        // REVOKE policy, which `rsSharePolicyEquals` never finds equal to a REQUIRE policy, so a requirement stays
+        // `clientFreeAccessBackRefs_IMPL` on every object's list and every client's ([`SharePolicy::forget_client`])
         for idx in 0..self.share_policies.len() {
-            if self.share_policies[idx].is_some_and(|e| {
-                e.policy.kind == client::SHARE_TYPE_CLIENT
-                    && e.policy.target == client.handle
-                    && e.policy.action & client::SHARE_ACTION_REQUIRE == 0
-            }) {
+            if self.share_policies[idx]
+                .as_mut()
+                .is_some_and(|e| e.policy.forget_client(client.handle))
+            {
                 self.share_policies.clear_slot(idx);
             }
         }

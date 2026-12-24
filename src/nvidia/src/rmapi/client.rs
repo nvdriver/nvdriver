@@ -1640,6 +1640,21 @@ impl SharePolicy {
     }
     /// `rsSharePolicyEquals` (rs_access_map.c): the same type and REQUIRE flag; the target counts only for
     /// RS_SHARE_TYPE_CLIENT.
+    /// `clientFreeAccessBackRefs_IMPL` (rs_client.c) for a client that goes away: whether the policy goes with it.
+    /// Its CLIENT grants are revoked with a plain REVOKE policy, which `rsSharePolicyEquals` never finds equal to a
+    /// REQUIRE policy, so a requirement naming the client stays and keeps withholding its rights. Its target becomes
+    /// 0, which names no client, so a client that later takes the handle does not meet it either (stock keeps the
+    /// handle).
+    pub(crate) fn forget_client(&mut self, client: u32) -> bool {
+        if self.kind != SHARE_TYPE_CLIENT || self.target != client {
+            return false;
+        }
+        if self.action & SHARE_ACTION_REQUIRE != 0 {
+            self.target = 0;
+            return false;
+        }
+        true
+    }
     pub(crate) fn same_key(&self, other: &Self) -> bool {
         self.kind == other.kind
             && (self.kind != SHARE_TYPE_CLIENT || self.target == other.target)
@@ -1682,16 +1697,10 @@ impl ShareList {
     pub fn shared_rights(&self, matches: impl Fn(&SharePolicy) -> bool) -> u32 {
         shared_rights(self.active(), matches)
     }
-    /// `clientFreeAccessBackRefs_IMPL` (rs_client.c) for a client that goes away: its CLIENT grants are revoked
-    /// with a plain REVOKE policy, which `rsSharePolicyEquals` never finds equal to a REQUIRE policy, so a
-    /// requirement naming the client stays and keeps withholding its rights from every other client.
+    /// The client `client` goes away ([`SharePolicy::forget_client`]).
     pub fn remove_client(&mut self, client: u32) {
         for slot in &mut self.entries {
-            if slot.is_some_and(|p| {
-                p.kind == SHARE_TYPE_CLIENT
-                    && p.target == client
-                    && p.action & SHARE_ACTION_REQUIRE == 0
-            }) {
+            if slot.as_mut().is_some_and(|p| p.forget_client(client)) {
                 *slot = None;
             }
         }
