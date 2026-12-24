@@ -24,7 +24,10 @@ use super::gsp_rpc::{
     MCTP_HEADER_VERSION_1, MCTP_MAGIC, MCTP_MSG_HEADER_VENDOR_ID_NV, MSG_ELEM_HDR_620_NO_ENC,
     NVDM_TYPE_RM_RPC,
 };
-use crate::gpu::gsp_boot::{GspFirmwareChipFamily, GspFwWprMeta};
+use crate::gpu::gr_golden::is_pri_error;
+use crate::gpu::gsp_boot::{riscv_reg, GspFirmwareChipFamily, GspFwWprMeta};
+use crate::gpu::gsp_hs_falcon::{flcn_off, FalconRegs};
+use crate::gpu::msix::{GFW_BOOT, GFW_BOOT_PLM};
 
 pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
     matches!(
@@ -38,6 +41,72 @@ pub const fn is_turing(family: GspFirmwareChipFamily) -> bool {
 /// carveout (`gsp_tu10x.bin`), and its VBIOS carries a `FALCON_UCODE_DESC_V2` FWSEC.
 pub const fn uses_tu_falcons(family: GspFirmwareChipFamily) -> bool {
     is_turing(family) || matches!(family, GspFirmwareChipFamily::Ga100)
+}
+
+/// `kflcnIsRiscvActive_HAL`: the register, from the RISC-V base of a falcon, and its ACTIVE_STAT bit.
+/// `NV_PRISCV_RISCV_CORE_SWITCH_RISCV_STATUS` bit 0 (`_TU102`), `NV_PRISCV_RISCV_CPUCTL` bit 7 (`_GA102`).
+pub const fn riscv_active_stat(family: GspFirmwareChipFamily) -> (u32, u32) {
+    if uses_tu_falcons(family) {
+        (0x240, 1)
+    } else {
+        (flcn_off::RISCV_CPUCTL, flcn_off::RISCV_CPUCTL_ACTIVE_STAT)
+    }
+}
+
+/// What a GPU shows about its GSP-RM after a function-level reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GspAfterReset {
+    /// The GPU's own boot has not completed, or the GSP falcon that ran it has not halted: the other registers mean
+    /// nothing yet.
+    Booting,
+    /// WPR2 is still set, the GSP RISC-V core is active, or one of them cannot be read.
+    NotStopped,
+    /// WPR2 is clear and the core is not active. Proof of the reset only if WPR2 was set before it.
+    Stopped,
+}
+
+/// The registers `gsp_after_reset` judges, to be read in this order: `NV_PFALCON_FALCON_CPUCTL` of the GSP, then GFW
+/// boot mask and progress (stock waits after an FLR for the falcon to halt, then checks the progress,
+/// `gpuWaitForGfwBootComplete_TU102`; the progress alone may still be the one from before the reset), WPR2 end (`kgspIsWpr2Up_TU102`), GSP RISC-V status. `None` for a
+/// family without a known rule: before Turing, and Hopper and later, which boot GSP-RM through the FSP.
+pub const fn gsp_after_reset_regs(family: GspFirmwareChipFamily) -> Option<[u32; 5]> {
+    if !uses_tu_falcons(family)
+        && !matches!(
+            family,
+            GspFirmwareChipFamily::Ga10x | GspFirmwareChipFamily::Ad10x
+        )
+    {
+        return None;
+    }
+    Some([
+        FalconRegs::GA102_GSP.reg_base + flcn_off::CPUCTL,
+        GFW_BOOT_PLM,
+        GFW_BOOT,
+        riscv_reg::NV_PFB_PRI_MMU_WPR2_ADDR_HI,
+        FalconRegs::GA102_GSP.reg_base2 + riscv_active_stat(family).0,
+    ])
+}
+
+/// Judges the values of [`gsp_after_reset_regs`]. An unreadable register never counts as stopped.
+pub const fn gsp_after_reset(family: GspFirmwareChipFamily, v: [u32; 5]) -> GspAfterReset {
+    let [cpuctl, plm, progress, wpr2_hi, riscv] = v;
+    if is_pri_error(cpuctl)
+        || cpuctl & flcn_off::CPUCTL_HALTED == 0
+        || is_pri_error(plm)
+        || plm & 1 == 0
+        || is_pri_error(progress)
+        || progress & 0xff != 0xff
+    {
+        GspAfterReset::Booting
+    } else if is_pri_error(wpr2_hi)
+        || wpr2_hi >> 4 != 0
+        || is_pri_error(riscv)
+        || riscv & riscv_active_stat(family).1 != 0
+    {
+        GspAfterReset::NotStopped
+    } else {
+        GspAfterReset::Stopped
+    }
 }
 
 /// `kgspIsDebugModeEnabled_HAL`: `NV_FUSE_OPT_SECURE_GSP_DEBUG_DIS` bit 0 clear means GSP debug mode,
@@ -652,8 +721,10 @@ pub const fn bar1_probe_va(client_base: u64, client_last: u64, mapped_len: u64) 
 /// - `[0, static_end)` remains permanently 1:1 identity-mapped in 2 MiB `PD0` entries for
 ///   GSP-RM reserved low VRAM, `Ga10xMem`'s internal `pt_wc` pool `[int_floor, int_top)`,
 ///   boot `bar1_check`, and static-BAR1 modeset allocations (such as display head LUTs).
-/// - `[dynamic_va_start, dynamic_va_end)` (`dynamic_va_start == static_end`) is managed by
-///   `DynamicBar1Hw`, remapping arbitrary physical VRAM addresses across the full VRAM heap.
+/// - `[static_end, dynamic_va_start)` is empty, or [`BAR1_PT_WINDOW`] over the top of an internal
+///   pool that lies above BAR1, so its page tables are CPU-writable there (`pt_wc`).
+/// - `[dynamic_va_start, dynamic_va_end)` is managed by `DynamicBar1Hw`, remapping arbitrary
+///   physical VRAM addresses across the full VRAM heap.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GspDynamicBar1Plan {
     pub static_end: u64,
@@ -661,6 +732,9 @@ pub struct GspDynamicBar1Plan {
     pub dynamic_va_end: u64,
     pub force_64k: bool,
 }
+
+/// BAR1 space for page tables when the internal pool is not in the 1:1 prefix: 4096 tables.
+pub const BAR1_PT_WINDOW: u64 = 16 << 20;
 
 /// Plans a hybrid static-low + dynamic-high BAR1 layout for a GSP-RM GPU when its PCI BAR1
 /// aperture is smaller than usable client VRAM (`bar1_usable < client_last + 1`).
@@ -762,9 +836,16 @@ pub const fn plan_gsp_dynamic_bar1(
     {
         return None;
     }
+    let pt_window = if int_top > bar1_usable
+        && dynamic_va_end - static_end >= MIN_DYNAMIC_WITH_PREFIX + BAR1_PT_WINDOW
+    {
+        BAR1_PT_WINDOW
+    } else {
+        0
+    };
     Some(GspDynamicBar1Plan {
         static_end,
-        dynamic_va_start: static_end,
+        dynamic_va_start: static_end + pt_window,
         dynamic_va_end,
         force_64k: force_64k_for_aperture(bar1_usable),
     })
@@ -953,14 +1034,23 @@ pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
 #[derive(Clone, Copy)]
 pub enum VfTlbInvalidate {
-    AllPdbs,
-    VideoPdb(u64),
+    /// Every PDB; `true` adds the Turing membar WAR (see [`Self::MEMBAR_WAR`]).
+    AllPdbs(bool),
+    /// One VRAM PDB; `true` adds the Turing membar WAR.
+    VideoPdb(u64, bool),
+    /// One sysmem PDB (zero-FB families).
     SysmemPdb(u64),
     TuringBar1(u64),
     AmpereBar1(u64),
 }
 
 impl VfTlbInvalidate {
+    /// `SYS_MEMBAR_TRUE` (bit 6) and `ACK_GLOBALLY` (bits 8:7 = 1). Stock adds them to every non-BAR2 PTE
+    /// downgrade on Turing (`kgmmuInvalidateTlb_GM107` -> `kgmmuSetTlbInvalidateMembarWarParameters_TU102`),
+    /// so engine writes already translated through a dropped entry land before the pages are freed.
+    /// We set them on every client invalidate, upgrades too: stock divergence SD-24.
+    pub const MEMBAR_WAR: u32 = (1 << 6) | (1 << 7);
+
     /// BAR1 invalidates select the VRAM PDB and HUBTLB. Turing additionally sets
     /// SYSMEMBAR and global ACK for downgrades; Ampere's barrier callback is a no-op.
     /// The normal BAR1 VAS selects NON_LINK_TLBS via gvaspaceInvalidateTlb_IMPL.
@@ -979,8 +1069,8 @@ impl VfTlbInvalidate {
         const NON_LINK_TLBS: u32 = 2 << 15;
 
         let (pdb, aperture_bit, command) = match self {
-            Self::AllPdbs => (None, 0, TRIGGER_ALL_VA | ALL_PDBS),
-            Self::VideoPdb(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA),
+            Self::AllPdbs(war) => (None, 0, TRIGGER_ALL_VA | ALL_PDBS | Self::war(war)),
+            Self::VideoPdb(pdb, war) => (Some(pdb), 0, TRIGGER_ALL_VA | Self::war(war)),
             Self::SysmemPdb(pdb) => (Some(pdb), PDB_APERTURE_SYS_MEM, TRIGGER_ALL_VA),
             Self::TuringBar1(pdb) => (Some(pdb), 0, crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
             Self::AmpereBar1(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
@@ -993,6 +1083,14 @@ impl VfTlbInvalidate {
         }
         write(VF_MMU_INVALIDATE, command);
         wait()
+    }
+
+    const fn war(on: bool) -> u32 {
+        if on {
+            Self::MEMBAR_WAR
+        } else {
+            0
+        }
     }
 }
 
@@ -1020,6 +1118,47 @@ pub fn gb20x_evict_sysmem(
     }
 }
 
+/// The L2 operations of `kmemsysCacheOp_GM200` for a GPU-cacheable system-memory free (`FB_CACHE_EVICT`),
+/// which stock runs on Turing, Ampere and Ada after `kbusSendSysmembar` (the caller's FB flush):
+/// `NV_UFLUSH_L2_FLUSH_DIRTY` (0x70010), then `NV_VIRTUAL_FUNCTION_PRIV_L2_SYSMEM_INVALIDATE` (VF 0xf00,
+/// `kmemsysWriteL2SysmemInvalidateReg_TU102`). Each is written `PENDING_BUSY` and polled until `PENDING`
+/// and `OUTSTANDING` (bits 1:0) clear (`kmemsysDoCacheOp_GM107`). Both share the one `GPU_TIMEOUT_DEFAULT`
+/// that `kmemsysCacheOp_GM200` sets before the first, and a register is given up only on a busy read after
+/// the timeout was seen expired, so the second still gets a read after its write when the first used the
+/// budget up. A timed-out register does not stop the sequence: stock's `kmemsysDoCacheOp_GM107` logs it and
+/// returns `NV_ERR_TIMEOUT`, and `kmemsysCacheOp_GM200` still writes the sysmem invalidate after a timed-out
+/// dirty flush (`kern_mem_sys_gm107.c:117-128`, `kern_mem_sys_gm200.c:91-110`, 620.85.02). A read of all ones
+/// (GPU lost) ends it. Returns the first register that did not complete.
+pub fn pre_hopper_evict_sysmem(
+    mut read: impl FnMut(u32) -> u32,
+    mut write: impl FnMut(u32, u32),
+    mut expired: impl FnMut() -> bool,
+) -> Option<u32> {
+    const L2_FLUSH_DIRTY: u32 = 0x7_0010;
+    const VF_L2_SYSMEM_INVALIDATE: u32 = 0xb8_0f00;
+    const PENDING_OR_OUTSTANDING: u32 = 0b11;
+    let mut stuck = None;
+    for reg in [L2_FLUSH_DIRTY, VF_L2_SYSMEM_INVALIDATE] {
+        write(reg, 1);
+        let mut timed_out = false;
+        loop {
+            match read(reg) {
+                u32::MAX => return stuck.or(Some(reg)),
+                v if v & PENDING_OR_OUTSTANDING == 0 => break,
+                _ if timed_out => {
+                    stuck = stuck.or(Some(reg));
+                    break;
+                }
+                _ => {
+                    timed_out = expired();
+                    core::hint::spin_loop();
+                }
+            }
+        }
+    }
+    stuck
+}
+
 /// `NV_UFLUSH_FB_FLUSH`: writing 1 starts an FB flush, which is busy while bits 1:0 are set.
 pub const UFLUSH_FB_FLUSH: u32 = 0x7_0000;
 const FB_FLUSH_BUSY: u32 = 0b11;
@@ -1030,24 +1169,32 @@ const FB_FLUSH_TIMEOUT_US: u64 = 100_000;
 
 /// Waits for an FB flush started by writing 1 to [`UFLUSH_FB_FLUSH`]: [`FB_FLUSH_FAST_READS`] reads without the
 /// clock, then up to [`FB_FLUSH_TIMEOUT_US`] with `pause` between reads. The second loop is the kernel's
-/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy.
+/// `poll_busy`, taken here so host tests can drive the clock. Returns `false` if the flush is still busy, or at once
+/// when the register reads all ones: the GPU is off the bus, where stock's poll stops too (`kern_mem_sys_gm107.c:130-137`,
+/// 620.85.02).
 pub fn fb_flush_wait(
     mut read: impl FnMut() -> u32,
     mut now_ns: impl FnMut() -> u64,
     mut pause: impl FnMut(),
 ) -> bool {
+    // The wait's result once a read settles it, `None` while busy.
+    let mut settled = || match read() {
+        u32::MAX => Some(false),
+        v if v & FB_FLUSH_BUSY == 0 => Some(true),
+        _ => None,
+    };
     for _ in 0..FB_FLUSH_FAST_READS {
-        if read() & FB_FLUSH_BUSY == 0 {
-            return true;
+        if let Some(done) = settled() {
+            return done;
         }
     }
     let end = now_ns() + FB_FLUSH_TIMEOUT_US * 1000;
     loop {
-        if read() & FB_FLUSH_BUSY == 0 {
-            return true;
+        if let Some(done) = settled() {
+            return done;
         }
         if now_ns() > end {
-            return read() & FB_FLUSH_BUSY == 0;
+            return settled() == Some(true);
         }
         pause();
     }
@@ -1183,12 +1330,18 @@ impl Bar1Invalidate {
         }
     }
 
+    /// Whether client invalidates on this chip need [`VfTlbInvalidate::MEMBAR_WAR`] (Turing only; the
+    /// Ampere callback is a no-op).
+    pub const fn membar_war(self) -> bool {
+        matches!(self, Self::Turing)
+    }
+
     /// Invalidates BAR1 translations without rebinding the instance block.
     pub fn issue(self, io: &impl Bar1RootIo, pdb: u64) -> Bar1Result {
         let command = match self {
             Self::Turing => VfTlbInvalidate::TuringBar1(pdb),
             Self::Ampere => VfTlbInvalidate::AmpereBar1(pdb),
-            Self::AllPdbs => VfTlbInvalidate::AllPdbs,
+            Self::AllPdbs => VfTlbInvalidate::AllPdbs(false),
         };
         command.issue(
             || io.invalidate_wait(),
@@ -2185,7 +2338,11 @@ impl FbLayout {
         boot_manifest: u64,
         sig: u64,
         sig_len: u64,
+        boost_clocks: bool,
     ) {
+        if boost_clocks {
+            m.flags |= crate::gpu::gsp_boot::GSP_FW_WPR_META_FLAG_BOOST_CLOCKS;
+        }
         m.magic = crate::gpu::gsp_boot::GSP_FW_WPR_META_MAGIC;
         m.revision = crate::gpu::gsp_boot::GSP_FW_WPR_META_REVISION;
         m.sysmem_addr_of_radix3_elf = radix3;
@@ -3896,6 +4053,9 @@ pub mod static_info {
     pub const GC6_RTD3: usize = 0x675;
     pub const GCOFF_RTD3: usize = 0x677;
     pub const GCOFF_LEGACY: usize = 0x678;
+    /// `bIsMigSupported`, the next field of the 580.178.04 header (its compiled `offsetof` is 0x679, with `bIsMobile`
+    /// 0x674 and `bSplitVasBetweenServerClientRm` 0x69d as above).
+    pub const MIG_SUPPORTED: usize = 0x679;
     pub const SPLIT_VAS: usize = 0x69d;
     pub const INTERNAL_CLIENT: usize = 0x6c0;
     pub const INTERNAL_DEVICE: usize = 0x6c4;
@@ -3927,6 +4087,9 @@ pub struct StaticInfo {
     pub is_mobile: bool,
     /// The GC6 / GC-OFF properties of the static config (`_kgspInitGpuProperties`).
     pub gcx: GcxSupport,
+    /// `bIsMigSupported` of the static config: what `gpuValidateMIGSupport_KERNEL` (580.178.04 and 620.73.04 `gpu.c`)
+    /// returns for a chip that has MIG ([`crate::gpu::chip_arch::BootId::may_have_mig`]).
+    pub mig_supported: bool,
 }
 
 /// `PDB_PROP_GPU_RTD3_GC6_SUPPORTED`, `_RTD3_GCOFF_SUPPORTED` and `_LEGACY_GCOFF_SUPPORTED`, as GSP-RM reports them
@@ -4024,6 +4187,7 @@ pub fn parse_static_info_for_zero_fb(b: &[u8], zero_fb_allowed: bool) -> Result<
             gcoff_rtd3: rd8(b, GCOFF_RTD3)? != 0,
             gcoff_legacy: rd8(b, GCOFF_LEGACY)? != 0,
         },
+        mig_supported: rd8(b, MIG_SUPPORTED)? != 0,
         client: rd32(b, INTERNAL_CLIENT)?,
         device: rd32(b, INTERNAL_DEVICE)?,
         subdevice: rd32(b, INTERNAL_SUBDEVICE)?,
@@ -4495,6 +4659,26 @@ mod tests {
     }
 
     #[test]
+    fn fb_flush_wait_stops_at_once_on_bus_loss() {
+        assert_eq!(run_fb_flush_wait(u64::MAX, u32::MAX), (false, 1, 0));
+        // Lost while the timed wait was already running.
+        let mut reads = 0;
+        assert!(!fb_flush_wait(
+            || {
+                reads += 1;
+                if reads <= FB_FLUSH_FAST_READS {
+                    1
+                } else {
+                    u32::MAX
+                }
+            },
+            || 0,
+            || panic!("paused after bus loss"),
+        ));
+        assert_eq!(reads, FB_FLUSH_FAST_READS + 1);
+    }
+
+    #[test]
     fn xal_fb_flush_wait_matches_gh100_token_and_bus_loss_rules() {
         // Bit 31 clear = idle -> immediate completion.
         assert!(xal_uflush_completed(500, 490));
@@ -4739,7 +4923,7 @@ mod tests {
         assert_eq!(sys_writes[0].0, 0xb8_30a0);
         assert_eq!(sys_writes[0].1 & 0x2, 0x2);
         let mut vid_writes = Vec::new();
-        VfTlbInvalidate::VideoPdb(0x1_2345_6000)
+        VfTlbInvalidate::VideoPdb(0x1_2345_6000, false)
             .issue(|| Ok::<(), ()>(()), |r, v| vid_writes.push((r, v)))
             .unwrap();
         assert_eq!(vid_writes[0].0, 0xb8_30a0);
@@ -5144,7 +5328,11 @@ mod tests {
         // 0 + 8 + 4 + 96 MiB, not cut by the scrubbed 256 MiB
         assert_eq!(l.heap_size, 108 << 20);
         let mut m = GspFwWprMeta::zeroed();
-        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0, true);
+        assert_eq!(
+            m.flags,
+            crate::gpu::gsp_boot::GSP_FW_WPR_META_FLAG_BOOST_CLOCKS
+        );
         assert_eq!(m.gsp_fw_wpr_end, 0x9_fec0_0000);
         assert_eq!(l.wpr2_end(), m.gsp_fw_wpr_end);
         assert_eq!(m.vga_workspace_offset, 0x9_fff0_0000);
@@ -5161,7 +5349,8 @@ mod tests {
         assert_eq!(l, before);
         // with no cap (Turing, GA10x) the WPR2 end is the old value, align_down(vga_addr, 128 KiB)
         let mut m = GspFwWprMeta::zeroed();
-        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+        l.fill_wpr_meta(&mut m, 0, 0, 0, 0, 0, 0, 0, 0, 0, false);
+        assert_eq!(m.flags, 0);
         assert_eq!(m.gsp_fw_wpr_end, align_down(l.vga_addr, 0x2_0000));
     }
 
@@ -5969,6 +6158,46 @@ mod tests {
     }
 
     #[test]
+    fn a_gsp_counts_as_stopped_after_a_reset_only_when_wpr2_and_the_core_say_so() {
+        use GspAfterReset::{Booting, NotStopped, Stopped};
+        use GspFirmwareChipFamily as F;
+        for (family, status, active) in [
+            (F::Tu10x, 0x11_1240, 1),
+            (F::Tu11x, 0x11_1240, 1),
+            (F::Ga100, 0x11_1240, 1),
+            (F::Ga10x, 0x11_1388, 0x80),
+            (F::Ad10x, 0x11_1388, 0x80),
+        ] {
+            assert_eq!(
+                gsp_after_reset_regs(family),
+                Some([0x11_0100, 0x11_8128, 0x11_8234, 0x1f_a828, status])
+            );
+            let judge = |v| gsp_after_reset(family, v);
+            assert_eq!(judge([0x10, 1, 0x3ff, 0, 0]), Stopped);
+            // the bits below the WPR2 address and the other family's ACTIVE_STAT say nothing
+            assert_eq!(judge([0x10, 1, 0x3ff, 0xf, 0x81 ^ active]), Stopped);
+            // the RTX 2080 of 2026-12-22 after its failed Booter Unload
+            assert_eq!(judge([0x10, 1, 0x3ff, 0x1ff_ee00, 0]), NotStopped);
+            assert_eq!(judge([0x10, 1, 0x3ff, 0, active]), NotStopped);
+            for unreadable in [u32::MAX, 0xbadf_1100] {
+                assert_eq!(judge([0x10, 1, 0x3ff, unreadable, 0]), NotStopped);
+                assert_eq!(judge([0x10, 1, 0x3ff, 0, unreadable]), NotStopped);
+                assert_eq!(judge([unreadable; 5]), Booting);
+                assert_eq!(judge([unreadable, 1, 0x3ff, 0, 0]), Booting);
+                assert_eq!(judge([0x10, unreadable, 0x3ff, 0, 0]), Booting);
+                assert_eq!(judge([0x10, 1, unreadable, 0, 0]), Booting);
+            }
+            assert_eq!(judge([0x10, 0, 0x3ff, 0, 0]), Booting);
+            assert_eq!(judge([0x10, 1, 0x355, 0, 0]), Booting);
+            // the progress still reads as before the reset while the falcon runs
+            assert_eq!(judge([0x2, 1, 0x3ff, 0, 0]), Booting);
+        }
+        for family in [F::Null, F::Gh100, F::Gb10x, F::Gb20x, F::Gb10y, F::Gb20y] {
+            assert_eq!(gsp_after_reset_regs(family), None);
+        }
+    }
+
+    #[test]
     fn classify_booter_unload_detects_mailbox_and_wpr2_failures() {
         assert_eq!(classify_booter_unload(0, 0, 0), BooterUnloadOutcome::Clean);
         // Low 4 bits of WPR2_ADDR_HI are not part of the address field (shifted >> 4).
@@ -6178,19 +6407,81 @@ mod tests {
     }
 
     #[test]
+    fn pre_hopper_evict_sysmem_order_and_timeout() {
+        let log = core::cell::RefCell::new(std::vec::Vec::new());
+        let mut reads = [1u32, 2, 0, 0].into_iter();
+        let r = pre_hopper_evict_sysmem(
+            |reg| {
+                log.borrow_mut().push((reg, 0));
+                reads.next().unwrap()
+            },
+            |reg, v| log.borrow_mut().push((reg, v)),
+            || false,
+        );
+        assert_eq!(r, None);
+        assert_eq!(
+            *log.borrow(),
+            [
+                (0x7_0010, 1),
+                (0x7_0010, 0),
+                (0x7_0010, 0),
+                (0x7_0010, 0),
+                (0xb8_0f00, 1),
+                (0xb8_0f00, 0)
+            ]
+        );
+        // A timed-out dirty flush still gets the sysmem invalidate written and polled.
+        let writes = core::cell::RefCell::new(std::vec::Vec::new());
+        assert_eq!(
+            pre_hopper_evict_sysmem(|_| 1, |reg, _| writes.borrow_mut().push(reg), || true),
+            Some(0x7_0010)
+        );
+        assert_eq!(*writes.borrow(), [0x7_0010, 0xb8_0f00]);
+        let mut reads = [1u32, 1, 1, 0].into_iter();
+        assert_eq!(
+            pre_hopper_evict_sysmem(|_| reads.next().unwrap(), |_, _| {}, || true),
+            Some(0x7_0010)
+        );
+        // The first used the shared budget up: the second still gets one read after the expiry is seen.
+        let mut reads = [0u32, 1, 0].into_iter();
+        assert_eq!(
+            pre_hopper_evict_sysmem(|_| reads.next().unwrap(), |_, _| {}, || true),
+            None
+        );
+        assert_eq!(
+            pre_hopper_evict_sysmem(|_| u32::MAX, |_, _| {}, || panic!("polled after bus loss")),
+            Some(0x7_0010)
+        );
+    }
+
+    #[test]
     fn vf_tlb_invalidate_preserves_normal_commands_and_wait_errors() {
         use core::cell::Cell;
 
         let mut writes = std::vec::Vec::new();
-        VfTlbInvalidate::AllPdbs
+        VfTlbInvalidate::AllPdbs(false)
             .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
             .unwrap();
         assert_eq!(writes, [(0xb8_30b0, 0x8000_0003)]);
         writes.clear();
+        // Turing: the same commands with SYS_MEMBAR and ACK_GLOBALLY, as in the recorded BAR1 0x8000_00c5.
+        VfTlbInvalidate::AllPdbs(true)
+            .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
+            .unwrap();
+        VfTlbInvalidate::VideoPdb(0x1000, true)
+            .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
+            .unwrap();
+        assert_eq!(writes[0], (0xb8_30b0, 0x8000_00c3));
+        assert_eq!(writes[3], (0xb8_30b0, 0x8000_00c1));
+        assert_eq!(
+            crate::mmu::bar1_setup::INVALIDATE_ENTRIES & VfTlbInvalidate::MEMBAR_WAR,
+            VfTlbInvalidate::MEMBAR_WAR
+        );
+        writes.clear();
 
         let waits = Cell::new(0);
         assert_eq!(
-            VfTlbInvalidate::VideoPdb(0x1234_5678_9000).issue(
+            VfTlbInvalidate::VideoPdb(0x1234_5678_9000, false).issue(
                 || {
                     waits.set(waits.get() + 1);
                     if waits.get() == 1 {
@@ -6408,14 +6699,23 @@ mod tests {
 
         // 2. Non-ReBAR AD102 / GA102 (24 GiB VRAM, 256 MiB BAR1, top-placed int_top > 256 MiB):
         //    preserves [0, 40 MiB) (client_base 31.5 MiB + 8 MiB prefix aligned to 2 MiB) and
-        //    gives ~216 MiB to dynamic BAR1.
+        //    gives ~200 MiB to dynamic BAR1, above 16 MiB for the page tables of the top-placed pool.
         let non_rebar_24g =
             plan_gsp_dynamic_bar1(256 * MIB, 23 * GIB, 0x01f8_0000, 22 * GIB - 1, false)
                 .expect("non-ReBAR 24 GiB GPU must enable dynamic BAR1");
         assert_eq!(non_rebar_24g.static_end, 40 * MIB);
-        assert_eq!(non_rebar_24g.dynamic_va_start, 40 * MIB);
+        assert_eq!(non_rebar_24g.dynamic_va_start, 40 * MIB + BAR1_PT_WINDOW);
         assert_eq!(non_rebar_24g.dynamic_va_end, 0x0fff_0000);
         assert!(non_rebar_24g.force_64k);
+
+        //    Quadro RTX 6000 (TU102, 24 GiB): GSP-RM's heap starts at 143.25 MiB, so the pool cannot
+        //    be below 256 MiB either; 87.9375 MiB stay dynamic.
+        let quadro =
+            plan_gsp_dynamic_bar1(256 * MIB, 0x5_f3a0_0000, 0x8f4_0000, 0x5_e64f_ffff, false)
+                .expect("Quadro RTX 6000 must enable dynamic BAR1");
+        assert_eq!(quadro.static_end, 152 * MIB);
+        assert_eq!(quadro.dynamic_va_start, 168 * MIB);
+        assert_eq!(quadro.dynamic_va_end, 0x0fff_0000);
 
         // 3. ReBAR AD102 RTX 4090 (24 GiB VRAM, 32 GiB BAR1 clamped to 24 GiB) -> static 1:1.
         assert_eq!(
@@ -8818,6 +9118,45 @@ mod tests {
         body.split_once("\n}\n").unwrap().0
     }
 
+    /// The C code `src` without its comments, so what is found in it runs. String and character
+    /// literals stay as they are.
+    fn c_code(src: &str) -> std::string::String {
+        let mut code = std::string::String::with_capacity(src.len());
+        let mut rest = src;
+        while let Some(at) = rest.find(['"', '\'', '/']) {
+            code.push_str(&rest[..at]);
+            rest = &rest[at..];
+            let bytes = rest.as_bytes();
+            let end = match (bytes[0], bytes.get(1)) {
+                (b'/', Some(b'/')) => rest.find('\n').unwrap_or(rest.len()),
+                (b'/', Some(b'*')) => rest[2..].find("*/").map_or(rest.len(), |end| end + 4),
+                (b'/', _) => {
+                    code.push('/');
+                    1
+                }
+                (quote, _) => {
+                    let mut end = 1;
+                    while bytes.get(end).is_some_and(|&byte| byte != quote) {
+                        end += if bytes[end] == b'\\' { 2 } else { 1 };
+                    }
+                    let end = (end + 1).min(rest.len());
+                    code.push_str(&rest[..end]);
+                    end
+                }
+            };
+            rest = &rest[end..];
+        }
+        code + rest
+    }
+
+    #[test]
+    fn c_code_drops_comments_and_keeps_literals() {
+        assert_eq!(
+            c_code("a(\"//\\\"/*\"); /* b(); */ c('\"') / 2; // d();\ne();"),
+            "a(\"//\\\"/*\");  c('\"') / 2; \ne();"
+        );
+    }
+
     /// The needles appear in order and the one at `live` is not commented out.
     fn assert_glue_order<const N: usize>(body: &str, needles: [&str; N], live: usize) {
         let at = glue_offsets(body, needles);
@@ -8924,18 +9263,18 @@ mod tests {
 
     #[test]
     fn gsp_dynamic_bar1_teardown_avoids_lost_gpu_mmio_and_releases_on_all_pm_paths() {
-        let hw_live = glue_fn(
-            include_str!("../../kernel/ga10x_mem.rs"),
-            "pub fn bar1_hw_live(",
-        );
+        let mem = include_str!("../../kernel/ga10x_mem.rs");
+        let gone = glue_fn(mem, "unsafe fn pci_gone(");
         assert_glue_order(
-            hw_live,
+            gone,
             [
-                "nv_rs_pci_is_removed(self.regs.0)",
-                "nv_rs_pci_is_suspend_dma_revoked(self.regs.0)",
+                "nv_rs_pci_is_removed(pci)",
+                "nv_rs_pci_is_suspend_dma_revoked(pci)",
             ],
             1,
         );
+        let hw_live = glue_fn(mem, "pub fn bar1_hw_live(");
+        assert_glue_order(hw_live, ["!self.hw_gone()", "pci_gone(self.regs.0)"], 1);
         let open_body = glue_fn(include_str!("../../kernel/ga10x.rs"), "pub(crate) fn open(");
         let (lost_arm, live_arm) = open_body
             .split_once("} else {")
@@ -9085,11 +9424,91 @@ mod tests {
             "pm_runtime_mark_last_busy(",
             "pm_runtime_put_noidle(",
         ];
-        const ALLOWED: [(&str, &str, usize); 3] = [
+        // Verify opt-in RTD3 remains disabled by default so unopted GPUs (e.g. GB202)
+        // never re-zero the client heap on idle runtime suspend.
+        let pci_driver_src = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../kernel-open/nvidia/pci_driver.c"),
+        )
+        .unwrap();
+        assert!(
+            pci_driver_src.contains("static bool rtd3_enable = false;"),
+            "rtd3_enable must remain opt-in (default false) while runtime suspend forgets heap zero"
+        );
+        // The guard needs the opt-in, and probe lets the GPU suspend only behind the guard.
+        let guard = c_code(glue_fn(
+            &pci_driver_src,
+            "static inline bool nv_rs_rtd3_active(",
+        ));
+        assert!(
+            guard.contains("return rtd3_enable && rtd3_delay_ms <= (unsigned int)INT_MAX;"),
+            "nv_rs_rtd3_active() must require rtd3_enable"
+        );
+        let probe = c_code(glue_fn(&pci_driver_src, "static int nv_rs_probe("));
+        let (before, rest) = probe
+            .split_once("\n    if (nv_rs_rtd3_active()) {\n")
+            .unwrap();
+        let (enabled, after) = rest.split_once("\n    }").unwrap();
+        for call in [
+            "pm_runtime_set_autosuspend_delay(",
+            "pm_runtime_use_autosuspend(",
+            "pm_runtime_allow(",
+            "pm_runtime_put_autosuspend(",
+            "nv_rs_rmapi_set_rtd3_enabled(",
+        ] {
+            assert!(
+                enabled.contains(call),
+                "probe does not call {call} with RTD3 on"
+            );
+            assert!(
+                !before.contains(call) && !after.contains(call),
+                "probe calls {call} with RTD3 off"
+            );
+        }
+        const ALLOWED: [(&str, &str, usize); 11] = [
+            (
+                // `release_retained_store`, balancing its own pm_runtime_resume_and_get on a GPU without a driver.
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_put_noidle(",
+                1,
+            ),
             (
                 "kernel-open/nvidia/pci_adapter.c",
                 "pm_runtime_put_noidle(",
                 2,
+            ),
+            (
+                // Opt-in RTD3 helper; probe only drops its initial usage ref when rtd3_enable=1.
+                "kernel-open/nvidia/pci_adapter.c",
+                "pm_runtime_mark_last_busy(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_adapter.c",
+                "pm_runtime_put_autosuspend(",
+                1,
+            ),
+            (
+                // Guarded by `nv_rs_rtd3_active()` (default false) in nv_rs_probe.
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_set_autosuspend_delay(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_use_autosuspend(",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_mark_last_busy(",
+                1,
+            ),
+            ("kernel-open/nvidia/pci_driver.c", "pm_runtime_allow(", 1),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_put_autosuspend(",
+                1,
             ),
             (
                 "kernel-open/nvidia/platform_driver.c",
@@ -9157,6 +9576,167 @@ mod tests {
         let eld = glue_fn(modeset, "static u32 kms_set_eld_audio_caps_gsp(");
         assert!(eld.contains("pm_runtime_resume_and_get(&hda_pdev->dev)"));
         assert!(eld.contains("pm_runtime_put_autosuspend(&hda_pdev->dev)"));
+    }
+
+    /// The raw BAR1 export wakes the GPU through the owner it admitted under the node lock, which
+    /// the unbind waits for, so it cannot wake a GPU bound later on the same PCI function.
+    #[test]
+    fn raw_bar1_export_wakes_only_the_binding_it_admitted() {
+        let rmapi = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
+        let export = c_code(glue_fn(
+            rmapi,
+            "static noinline int nv_rs_rmapi_export_dmabuf(",
+        ));
+        let raw = export
+            .split_once("num_objects == 0) {\n")
+            .unwrap()
+            .1
+            .split_once("goto reply;")
+            .unwrap()
+            .0;
+        assert_glue_order(
+            raw,
+            [
+                "nv_rs_gpu_slot_is_live_gen((u32)gpu, context->generation)",
+                "atomic_inc(&nv_rs_rmapi_gpu_nodes[gpu].runtime_start_users);",
+                "mutex_unlock(&nv_rs_rmapi_lock);",
+                "nv_rs_rmapi_owner_pm_hold(owner, &wake)",
+                "nv_rs_dmabuf_export_bar1(",
+                "nv_rs_rmapi_start_done(",
+            ],
+            0,
+        );
+        let p2p = include_str!("../../../../kernel-open/nvidia/dmabuf_p2p.c");
+        let hold = c_code(glue_fn(p2p, "static int nv_rs_dmabuf_pm_hold("));
+        assert!(hold.contains("nv_rs_pci_dev_power_get_if_active(priv->pdev)"));
+    }
+
+    /// The unbind takes these locks before the device can be bound again, so a release gives its
+    /// runtime-PM reference back under them: a late one would act on the next binding.
+    #[test]
+    fn runtime_pm_references_go_back_before_the_unbind_ends() {
+        let pci = include_str!("../../../../kernel-open/nvidia/pci_adapter.c");
+        for (release, put) in [
+            (
+                "void nv_rs_pci_pm_hold_release(",
+                "nv_rs_pci_power_put_autosuspend(hold->pci);",
+            ),
+            (
+                "void nv_rs_pci_pm_holds_retire_all(",
+                "nv_rs_pci_power_put(p);",
+            ),
+        ] {
+            let body = c_code(glue_fn(pci, release));
+            assert_glue_order(
+                &body,
+                [
+                    "spin_lock_irqsave(&nv_rs_pci_pm_hold_lock, flags);",
+                    put,
+                    "spin_unlock_irqrestore(&nv_rs_pci_pm_hold_lock, flags);",
+                ],
+                1,
+            );
+            // A hold has no adapter reference that could outlive the unbind.
+            assert!(!body.contains("nv_rs_pci_put("), "{release}");
+        }
+        let acquire = c_code(glue_fn(pci, "int nv_rs_pci_pm_hold_acquire("));
+        assert!(!acquire.contains("nv_rs_pci_get("));
+        let p2p = include_str!("../../../../kernel-open/nvidia/dmabuf_p2p.c");
+        assert_glue_order(
+            &c_code(glue_fn(p2p, "static void nv_rs_dmabuf_release(")),
+            [
+                "mutex_lock(&nv_rs_dmabuf_list_lock);",
+                "schedule_work(&nv_rs_dmabuf_unpin_work);",
+                "nv_rs_dmabuf_pm_drop(priv);",
+                "atomic_dec(&nv_rs_dmabuf_live_count);",
+                "mutex_unlock(&nv_rs_dmabuf_list_lock);",
+            ],
+            2,
+        );
+        let create = c_code(glue_fn(
+            p2p,
+            "static struct dma_buf *nv_rs_dmabuf_create_internal(",
+        ));
+        let export = create
+            .split_once("nv_rs_dmabuf_removing_locked(pdev)")
+            .unwrap()
+            .1;
+        assert_glue_order(
+            export,
+            [
+                "error = nv_rs_dmabuf_pm_hold(priv);",
+                "dmabuf = dma_buf_export(&exp_info);",
+                "nv_rs_dmabuf_pm_drop(priv);",
+                "list_add_tail(&priv->list, &nv_rs_dmabuf_list);",
+            ],
+            0,
+        );
+    }
+
+    /// A kernel open and close take the PCI reference of the GPU under the node lock, and the
+    /// open goes ahead only if the slot still has the GPU it powered and started.
+    #[test]
+    fn kernel_open_and_close_stay_on_one_binding() {
+        let rmapi = include_str!("../../../../kernel-open/nvidia/rmapi_node.c");
+        let open = c_code(glue_fn(rmapi, "int nv_rs_rmapi_kernel_open_gpu("));
+        assert_glue_order(
+            &open,
+            [
+                "pci = nv_rs_gpu_owner_pci_get(owner);",
+                "mutex_unlock(&nv_rs_rmapi_lock);",
+                "nv_rs_pci_power_get(pci)",
+                "nv_rs_rmapi_node_is_same(node, owner, generation)",
+                "nv_rs_rmapi_gpu_open(",
+            ],
+            0,
+        );
+        let close = c_code(glue_fn(rmapi, "void nv_rs_rmapi_kernel_close_gpu("));
+        assert_glue_order(
+            &close,
+            [
+                "pci = nv_rs_gpu_owner_pci_get(",
+                "mutex_unlock(&nv_rs_rmapi_lock);",
+                "nv_rs_pci_power_put_autosuspend(pci);",
+            ],
+            0,
+        );
+    }
+
+    /// The runtime suspend discounts only the lease of a parked worker, and leaves the power
+    /// state to the PCI core, which saves the configuration when it is not marked saved.
+    #[test]
+    fn runtime_suspend_leaves_the_power_state_to_the_pci_core() {
+        let pci_driver = include_str!("../../../../kernel-open/nvidia/pci_driver.c");
+        assert!(!pci_driver.contains("PCI_D3cold"));
+        let enter = c_code(glue_fn(pci_driver, "static int nv_rs_pm_enter_d3hot("));
+        assert_glue_order(
+            &enter,
+            [
+                "if (runtime) {",
+                "pdev->state_saved = false;",
+                "return 0;",
+                "pci_set_power_state(pdev, PCI_D3hot);",
+            ],
+            1,
+        );
+        let suspend = c_code(glue_fn(
+            pci_driver,
+            "static int nv_rs_pmops_runtime_suspend(",
+        ));
+        assert!(suspend.contains("nv_rs_gpu_owner_runtime_pm_parked(owner)"));
+        // The parked flag is read after the references, so a worker that retires in between
+        // cannot have an external lease discounted in its place.
+        let gpu = include_str!("../../kernel/gpu.rs");
+        let decide = c_code(glue_fn(gpu, "fn nv_rs_gpu_pm_runtime_suspend("));
+        assert_glue_order(
+            &decide,
+            [
+                "(*storage).lifetime",
+                "(*worker_parked).load(",
+                "effective_runtime_suspend_refs(",
+            ],
+            1,
+        );
     }
 
     /// The poll itself drains. A drain only above `poll_sleep` does not count.
