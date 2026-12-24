@@ -3215,18 +3215,23 @@ int run_fbdev_ttm_tests(void) {
     mock_first_alloc_enomem = false;
     return 0;
 }
+
+int main(void)
+{
+    return run_fbdev_ttm_tests();
+}
 """
         )
-        compilers = [c for c in ("gcc", "clang") if shutil.which(c)]
+        import shutil as _shutil
+
+        compilers = [[c] for c in ("gcc", "clang") if _shutil.which(c)]
         self.assertTrue(compilers)
         for idx, compiler in enumerate(compilers):
             with tempfile.TemporaryDirectory() as tmp:
-                lib_path = Path(tmp) / f"fbdev_ttm_{idx}.so"
+                exe_path = Path(tmp) / f"fbdev_ttm_{idx}"
                 subprocess.run(
                     [
-                        compiler,
-                        "-shared",
-                        "-fPIC",
+                        *compiler,
                         "-pthread",
                         "-Wall",
                         "-Wextra",
@@ -3235,15 +3240,14 @@ int run_fbdev_ttm_tests(void) {
                         "c",
                         "-",
                         "-o",
-                        str(lib_path),
+                        str(exe_path),
                     ],
                     input=harness,
                     text=True,
                     check=True,
                 )
-                lib = ctypes.CDLL(str(lib_path))
-                lib.run_fbdev_ttm_tests.restype = ctypes.c_int
-                self.assertEqual(lib.run_fbdev_ttm_tests(), 0, f"failed with {compiler}")
+                proc = subprocess.run([str(exe_path)], timeout=15)
+                self.assertEqual(proc.returncode, 0, f"failed with {compiler} (rc={proc.returncode})")
 
 
 if __name__ == "__main__":
