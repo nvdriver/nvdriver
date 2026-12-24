@@ -27883,6 +27883,7 @@ mod tests {
             remote_peer_id: 5,
             refcount: 1,
             is_nvlink: false,
+            mailbox_valid: true,
             generation: 1,
         };
         mock.with(|m| m.reg_writes.clear());
