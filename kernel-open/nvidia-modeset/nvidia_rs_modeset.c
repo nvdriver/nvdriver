@@ -3034,6 +3034,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	if (!dev->remove_retention) {
 		kfree(dev->session_retention);
 		kfree(dev);
+		kms_creating_drop();
 		mutex_unlock(&nv_rs_kms_open_lock);
 		return -ENOMEM;
 	}
