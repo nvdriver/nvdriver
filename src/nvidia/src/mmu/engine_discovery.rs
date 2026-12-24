@@ -809,9 +809,7 @@ pub fn observe_hardware_activity<B: RegisterIo>(
     // only the prefix below pbdma_count is read or consumed.
     let mut runlist_masks = core::array::from_fn(|index| index as u32);
     for (i, mask) in runlist_masks[..pbdma_count as usize].iter_mut().enumerate() {
-        let raw = io
-            .read32(0x2390 + i as u32 * 4)
-            .map_err(Error::Backend)?;
+        let raw = io.read32(0x2390 + i as u32 * 4).map_err(Error::Backend)?;
         if crate::gpu::bar0_poll::is_pri_fault_word(raw) {
             return Err(Error::RegisterFault);
         }
@@ -1256,12 +1254,7 @@ mod tests {
 
     #[test]
     fn physical_activity_fails_closed_on_fifo_topology_pri_faults() {
-        for fault in [
-            (0x2004, 1),
-            (0x2390, 1),
-            (0x2394, 1),
-            (0x2004, 2),
-        ] {
+        for fault in [(0x2004, 1), (0x2390, 1), (0x2394, 1), (0x2004, 2)] {
             let mut io = ActivityIo {
                 topology: topology(),
                 busy_tag: None,
