@@ -4555,6 +4555,33 @@ static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
 	return agem->kms_mem != NULL && agem->kms_mem->rm_ctxdma_handle != 0;
 }
 
+static bool nv_rs_crtc_retiring_slots_full(struct nv_rs_drm_crtc *nv_crtc,
+					   struct drm_framebuffer *new_fb)
+{
+	struct drm_crtc *crtc = &nv_crtc->base;
+	unsigned long flags;
+	bool full = true;
+	unsigned int i;
+	u64 now;
+
+	spin_lock_irqsave(&crtc->dev->event_lock, flags);
+	now = drm_crtc_vblank_count(crtc);
+	if (!nv_crtc->active_fb || nv_crtc->active_fb == new_fb) {
+		full = false;
+	} else {
+		for (i = 0; i < NV_RS_CRTC_MAX_RETIRING_FBS; i++) {
+			if (!nv_crtc->retiring_fbs[i].fb ||
+			    nv_crtc->retiring_fbs[i].fb == nv_crtc->active_fb ||
+			    nv_crtc->retiring_fbs[i].vblank_seq <= now) {
+				full = false;
+				break;
+			}
+		}
+	}
+	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
+	return full;
+}
+
 static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 				       nv_rs_drm_atomic_state_t *state,
 				       struct nv_rs_kms_device *kms)
@@ -4651,10 +4678,26 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 static int nv_rs_crtc_atomic_check(struct drm_crtc *crtc,
 				   nv_rs_drm_atomic_state_t *state)
 {
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
+	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	bool is_phys_evo = nv_dev->has_physical_connectors &&
+			   nv_dev->caps.disp_class != 0U &&
+			   nv_dev->caps.disp_class < 0xc370U;
 	int ret;
 	int idx;
 
-	ret = nv_rs_crtc_atomic_check_kms(crtc, state, nv_rs_kms_enter(to_nv_drm_dev(crtc->dev), &idx));
+	if (is_phys_evo && crtc_state && crtc_state->enable && crtc_state->active) {
+		struct drm_plane_state *eps = crtc->primary ?
+			drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
+		struct drm_framebuffer *new_fb;
+
+		if (!eps && crtc->primary)
+			eps = crtc->primary->state;
+		new_fb = (eps && eps->fb) ? eps->fb : NULL;
+		if (nv_rs_crtc_retiring_slots_full(to_nv_crtc(crtc), new_fb))
+			return -EBUSY;
+	}
+	ret = nv_rs_crtc_atomic_check_kms(crtc, state, nv_rs_kms_enter(nv_dev, &idx));
 	nv_rs_kms_exit(idx);
 	return ret;
 }
@@ -4775,7 +4818,8 @@ static unsigned int nv_rs_crtc_set_active_fb_collect(
 		nv_rs_crtc_drain_retiring_fbs_locked(nv_crtc, drop_fbs, &drop_n,
 						     max_drops);
 	} else if (old_fb) {
-		int existing = -1, free_slot = -1, oldest = 0;
+		u64 now = drm_crtc_vblank_count(crtc);
+		int existing = -1, free_slot = -1, expired = -1;
 
 		for (i = 0; i < NV_RS_CRTC_MAX_RETIRING_FBS; i++) {
 			if (nv_crtc->retiring_fbs[i].fb == old_fb) {
@@ -4784,12 +4828,13 @@ static unsigned int nv_rs_crtc_set_active_fb_collect(
 			}
 			if (!nv_crtc->retiring_fbs[i].fb && free_slot < 0)
 				free_slot = (int)i;
-			if (nv_crtc->retiring_fbs[i].vblank_seq <
-			    nv_crtc->retiring_fbs[oldest].vblank_seq)
-				oldest = (int)i;
+			else if (nv_crtc->retiring_fbs[i].fb &&
+				 nv_crtc->retiring_fbs[i].vblank_seq <= now &&
+				 expired < 0)
+				expired = (int)i;
 		}
 		if (existing >= 0) {
-			u64 target = drm_crtc_vblank_count(crtc) + 1ULL;
+			u64 target = now + 1ULL;
 
 			if (target > nv_crtc->retiring_fbs[existing].vblank_seq)
 				nv_crtc->retiring_fbs[existing].vblank_seq = target;
@@ -4798,19 +4843,23 @@ static unsigned int nv_rs_crtc_set_active_fb_collect(
 		} else if (free_slot >= 0) {
 			if (drm_crtc_vblank_get(crtc) == 0) {
 				nv_crtc->retiring_fbs[free_slot].fb = old_fb;
-				nv_crtc->retiring_fbs[free_slot].vblank_seq =
-					drm_crtc_vblank_count(crtc) + 1ULL;
+				nv_crtc->retiring_fbs[free_slot].vblank_seq = now + 1ULL;
 			} else if (drop_n < max_drops) {
 				drop_fbs[drop_n++] = old_fb;
 			}
-		} else {
-			/* All slots busy: reuse the oldest slot's vblank ref and drop
-			 * its FB outside event_lock. */
+		} else if (expired >= 0) {
+			/* Reclaim an already-expired slot's vblank ref and drop its
+			 * retired FB outside event_lock; never evict an unexpired FB. */
 			if (drop_n < max_drops)
-				drop_fbs[drop_n++] = nv_crtc->retiring_fbs[oldest].fb;
-			nv_crtc->retiring_fbs[oldest].fb = old_fb;
-			nv_crtc->retiring_fbs[oldest].vblank_seq =
-				drm_crtc_vblank_count(crtc) + 1ULL;
+				drop_fbs[drop_n++] = nv_crtc->retiring_fbs[expired].fb;
+			nv_crtc->retiring_fbs[expired].fb = old_fb;
+			nv_crtc->retiring_fbs[expired].vblank_seq = now + 1ULL;
+		} else {
+			/* Pre-commit gates ensure a free/expired slot; never evict an
+			 * unexpired retiring framebuffer. */
+			WARN_ON_ONCE(1);
+			if (drop_n < max_drops)
+				drop_fbs[drop_n++] = old_fb;
 		}
 	}
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
@@ -4920,9 +4969,14 @@ static void nv_rs_crtc_recovery_work(struct work_struct *work)
 	attempt = ++nv_crtc->recovery_attempts;
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 
-	rc = nv_kms.commit_head(kms, &commit);
-	nv_rs_kms_exit(idx);
-	nv_rs_drm_release_indirect_detached_fbs(nv_dev);
+	if (commit.enable && nv_rs_crtc_retiring_slots_full(nv_crtc, held_fb)) {
+		rc = -EBUSY;
+		nv_rs_kms_exit(idx);
+	} else {
+		rc = nv_kms.commit_head(kms, &commit);
+		nv_rs_kms_exit(idx);
+		nv_rs_drm_release_indirect_detached_fbs(nv_dev);
+	}
 	if (!commit.enable) {
 		struct drm_framebuffer *drop_fbs[NV_RS_CRTC_MAX_RETIRING_FBS + 1];
 		unsigned int drop_n = 0, i;
@@ -5285,6 +5339,17 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		if (stale_fb)
 			drm_framebuffer_put(stale_fb);
+		if (crtc_state && crtc_state->active) {
+			struct drm_plane_state *eps = crtc->primary ? crtc->primary->state : NULL;
+			struct drm_framebuffer *new_fb =
+				(eps && eps->fb && eps->visible) ? eps->fb : NULL;
+
+			if (nv_rs_crtc_retiring_slots_full(nv_crtc, new_fb)) {
+				drm_crtc_wait_one_vblank(crtc);
+				if (nv_rs_crtc_retiring_slots_full(nv_crtc, new_fb))
+					commit_rc = -EBUSY;
+			}
+		}
 	}
 
 	kms = nv_rs_kms_enter(nv_dev, &idx);
@@ -5386,11 +5451,13 @@ static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 		{
 			int tries;
 
-			for (tries = 0; tries < 3; tries++) {
-				commit_rc = nv_kms.commit_head(kms, &commit);
-				if (commit_rc != -EBUSY)
-					break;
-				usleep_range(1000, 2000);
+			if (commit_rc == 0) {
+				for (tries = 0; tries < 3; tries++) {
+					commit_rc = nv_kms.commit_head(kms, &commit);
+					if (commit_rc != -EBUSY)
+						break;
+					usleep_range(1000, 2000);
+				}
 			}
 			/* Flip-done delivery is traced by drm:drm_vblank_event_delivered. */
 			nv_rs_trace_kms_flip(commit_rc ? NV_RS_FLIP_FAIL : NV_RS_FLIP_COMMIT, commit.head,

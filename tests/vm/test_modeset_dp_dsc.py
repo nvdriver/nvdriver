@@ -1913,6 +1913,13 @@ static void nv_rs_kms_exit(int idx) { (void)idx; }
 static struct nv_rs_drm_connector *to_nv_conn(struct drm_connector *c) {
     return (struct nv_rs_drm_connector *)((char *)c - offsetof(struct nv_rs_drm_connector, base));
 }
+struct nv_rs_drm_crtc;
+static struct nv_rs_drm_crtc *to_nv_crtc(struct drm_crtc *c) { return (struct nv_rs_drm_crtc *)c; }
+static bool nv_rs_crtc_retiring_slots_full(struct nv_rs_drm_crtc *c, struct drm_framebuffer *fb) {
+    (void)c;
+    (void)fb;
+    return false;
+}
 static struct drm_crtc_state *drm_atomic_get_new_crtc_state(nv_rs_drm_atomic_state_t *s,
                                                             struct drm_crtc *c) {
     (void)c;
