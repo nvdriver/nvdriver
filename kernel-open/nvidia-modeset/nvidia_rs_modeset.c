@@ -8012,6 +8012,8 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 		u32 pending_sor = (hs->hw_pending_dpy_id != 0U && hs->hw_pending_sor < 4U) ?
 				  hs->hw_pending_sor : 4U;
 		u32 sv_sor = (pending_sor < 4U) ? pending_sor : ((sor < 4U) ? sor : 0U);
+		u32 sv_dpy = (pending_sor < 4U) ? hs->hw_pending_dpy_id :
+			     ((sor < 4U) ? hs->hw_dpy_id : 0U);
 		int sv_rc;
 
 		if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 56U))
@@ -8028,7 +8030,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, evo_hbase + 0x52cU, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put, 0x0080U, 0U);
 		nvdisp_pb_kickoff(core_ctrl, dev->core_put);
-		sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sv_sor, 0U, 0U, 2U);
+		sv_rc = nv_rs_modeset_evo_service_sv(dev->gpu_id, head, sv_sor, sv_dpy, 0U, 2U);
 		if (sv_rc >= 0 && nvdisp_pb_wait_idle(core_ctrl, dev->core_put)) {
 			if (sv_sor < 32U) {
 				if (sv_rc > 0)

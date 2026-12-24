@@ -95,6 +95,7 @@ pub struct PreGspDisplayTopology {
     pub pending_detach_mask: u32,
     pub hdmi_enabled_mask: u32,
     pub sor_assign: [u32; 4],
+    pub sor_last_dpy: [u32; 4],
     edids: [CachedEdidSlot; MAX_BOARD_OUTPUTS],
     probe_buf: [u8; MAX_CACHED_EDID_BYTES],
 }
@@ -115,6 +116,7 @@ impl PreGspDisplayTopology {
             pending_detach_mask: 0,
             hdmi_enabled_mask: 0,
             sor_assign: [0; 4],
+            sor_last_dpy: [0; 4],
             edids: [CachedEdidSlot::empty(); MAX_BOARD_OUTPUTS],
             probe_buf: [0; MAX_CACHED_EDID_BYTES],
         }
@@ -142,6 +144,7 @@ impl PreGspDisplayTopology {
         let mut s = 0usize;
         while s < self.sor_assign.len() {
             self.sor_assign[s] = 0;
+            self.sor_last_dpy[s] = 0;
             s += 1;
         }
         let mut i = 0usize;
@@ -172,6 +175,7 @@ impl PreGspDisplayTopology {
         let mut s = 0usize;
         while s < 4 {
             self.sor_assign[s] = 0;
+            self.sor_last_dpy[s] = 0;
             s += 1;
         }
         self.initialized = true;
@@ -223,9 +227,38 @@ impl PreGspDisplayTopology {
         let prev_pending = self.head_pending_detach_dpy[h];
         self.head_dpy[h] = if active { dpy_id } else { 0 };
         self.head_pending_detach_dpy[h] = 0;
+        if active && dpy_id != 0 && !self.has_sor_crossbar() {
+            if let Some((_, out)) = self.board.output_for_dpy_id(dpy_id) {
+                if !out.is_crt() && !out.is_wfd() && out.entry.or_mask != 0 {
+                    let s = out.entry.or_mask.trailing_zeros() as usize;
+                    if s < self.sor_last_dpy.len() {
+                        self.sor_last_dpy[s] = dpy_id;
+                    }
+                }
+            }
+        }
         self.recompute_head_masks();
         self.release_unowned_sor(prev_dpy);
         self.release_unowned_sor(prev_pending);
+    }
+
+    /// Returns `true` when `sor` is an eligible Maxwell2 TMDS SOR (using `dpy_hint` when
+    /// provided, else the SOR's last-assigned display ID) so non-TMDS outputs (e.g. DP)
+    /// are never powered down by supervisor detach/retry paths.
+    pub fn is_tmds_powerdown_eligible(&self, sor: u32, dpy_hint: u32) -> bool {
+        if (sor as usize) >= self.sor_last_dpy.len() || self.family != ArchFamily::Maxwell2 {
+            return false;
+        }
+        let dpy = if dpy_hint != 0 {
+            dpy_hint
+        } else {
+            self.sor_last_dpy[sor as usize]
+        };
+        dpy != 0
+            && self
+                .board
+                .output_for_dpy_id(dpy)
+                .is_some_and(|(_, out)| out.is_tmds())
     }
 
     /// Marks `head` inactive in `active_head_mask` / `active_mask` while retaining both any
@@ -244,11 +277,11 @@ impl PreGspDisplayTopology {
         if pending != 0 {
             self.head_pending_detach_dpy[h] |= pending;
         }
-        if (sor as usize) < self.sor_assign.len()
-            && self.sor_assign[sor as usize] == 0
-            && submitted_dpy != 0
-        {
-            self.sor_assign[sor as usize] = submitted_dpy;
+        if (sor as usize) < self.sor_assign.len() && submitted_dpy != 0 {
+            self.sor_last_dpy[sor as usize] = submitted_dpy;
+            if self.sor_assign[sor as usize] == 0 {
+                self.sor_assign[sor as usize] = submitted_dpy;
+            }
         }
         self.recompute_head_masks();
     }
@@ -925,6 +958,7 @@ impl PreGspDisplayTopology {
                     s += 1;
                 }
                 self.sor_assign[sor] = display_id;
+                self.sor_last_dpy[sor] = display_id;
                 s = 0;
                 while s < 4 {
                     let dpy = self.sor_assign[s];
@@ -3392,5 +3426,19 @@ mod tests {
             Some(NV_ERR_NOT_SUPPORTED)
         );
         assert!(dp_io.writes.is_empty());
+
+        // 10. Detached supervisor power-down eligibility matches the Maxwell2-TMDS-only boundary
+        //     and retains protocol identity across detach once `sor_assign` is cleared.
+        topo.sor_last_dpy[1] = 0x0000_0001; // TMDS
+        topo.sor_last_dpy[2] = dp_dpy_id; // DP
+        topo.sor_assign[1] = 0;
+        topo.sor_assign[2] = 0;
+        assert!(topo.is_tmds_powerdown_eligible(1, 0x0000_0001));
+        assert!(topo.is_tmds_powerdown_eligible(1, 0));
+        assert!(!topo.is_tmds_powerdown_eligible(2, dp_dpy_id));
+        assert!(!topo.is_tmds_powerdown_eligible(2, 0));
+        assert!(!topo.is_tmds_powerdown_eligible(3, 0));
+        pascal_topo.sor_last_dpy[1] = 0x0000_0001;
+        assert!(!pascal_topo.is_tmds_powerdown_eligible(1, 0x0000_0001));
     }
 }
