@@ -5974,10 +5974,14 @@ fn the_shared_pwm_pair_is_a_fan_speed_on_every_chip_but_gv100() {
         fn fixture_mmio_enable();
         fn fixture_mmio_disable();
         fn fixture_mmio_set(offset: u64, value: u32);
+        fn fixture_mmio_get(offset: u64) -> u32;
         fn fixture_mmio_after_reads(offset: u64, reads: u32, value: u32);
-        fn fixture_mmio_after_reads_seen_count() -> u32;
+        fn fixture_mmio_after_reads_second(offset: u64, reads: u32, value: u32);
+        fn nv_rs_test_link_caps_arm(armed: bool);
     }
     const GV100: u32 = 0x1400_00a1;
+    /// Stands in both registers of the pair until they are read.
+    const UNREAD: u32 = 0xffff_ffff;
     /// An empty cooler mask and NOT_SUPPORTED, as stock answers for a board without a fan.
     const NO_FAN: (u32, u32) = (0, 0x56);
     let test_node = test_rmapi_node();
@@ -6005,6 +6009,7 @@ fn the_shared_pwm_pair_is_a_fan_speed_on_every_chip_but_gv100() {
     // is held across a call that borrows it.
     unsafe {
         let pci = fixture_pci_create();
+        nv_rs_test_link_caps_arm(true);
         for (bus, (device, boot0, sci_period, sci_duty)) in (4..).zip(boards) {
             let gpu_id = add_test_gpu(node, bus, device, boot0);
             nv_rs_test_pci_gpu_id_set(gpu_id);
@@ -6018,24 +6023,31 @@ fn the_shared_pwm_pair_is_a_fan_speed_on_every_chip_but_gv100() {
                     fixture_mmio_enable();
                     fixture_mmio_set(0x11_8f10, sci_period);
                     fixture_mmio_set(0x11_8f14, sci_duty);
-                    fixture_mmio_set(0x2_00dc, duty);
+                    fixture_mmio_set(0x2_00d8, UNREAD);
+                    fixture_mmio_set(0x2_00dc, UNREAD);
                     fixture_mmio_after_reads(0x2_00d8, 1, 0x0100_00d8);
+                    fixture_mmio_after_reads_second(0x2_00dc, 1, duty);
                     update_live_telemetry(pci, 0, None, None, None, true);
                     let polled = boot0 != GV100 && built != Some(false);
                     let case = std::format!("{device:#x} {built:?} {duty:#x}");
                     assert_eq!(facts().live_fan_pwm_fxp16, polled.then_some(level), "{case}");
-                    assert_eq!(fixture_mmio_after_reads_seen_count(), u32::from(polled), "{case}");
+                    let pair = (fixture_mmio_get(0x2_00d8), fixture_mmio_get(0x2_00dc));
+                    let expected = if polled { (0x0100_00d8, duty) } else { (UNREAD, UNREAD) };
+                    assert_eq!(pair, expected, "{case}");
                     assert_eq!(controls(facts()), if polled { (1, 0) } else { NO_FAN }, "{case}");
                 }
             }
             if boot0 == GV100 {
                 // A speed that the runtime worker published outlives the tick.
-                facts().live_fan_pwm_fxp16 = Some(0x4000);
+                let generation = facts().live_fan_gen;
+                assert!(live_fan::publish_live_fan_status(gpu_id, generation, Some(0x4000), None));
+                sync_live_fan_state(&mut *test_node.node);
                 update_live_telemetry(pci, 0, None, None, None, true);
                 assert_eq!(facts().live_fan_pwm_fxp16, Some(0x4000));
             }
             clear_live_fan_slot(Some(facts()), gpu_id);
         }
+        nv_rs_test_link_caps_arm(false);
         nv_rs_test_pci_gpu_id_set(u32::MAX);
         fixture_mmio_disable();
         fixture_pci_close(pci);

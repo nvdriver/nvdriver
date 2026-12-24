@@ -849,10 +849,16 @@ int nv_rs_runtime_request_gr_reset(void *pci)
 }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
-/* A port without PCIe link registers: every word reads 0, which the callers take as "not known". */
+/* Armed: a port without PCIe link registers. Every word reads 0, which the callers take as "not known". */
+static bool test_link_caps_armed = false;
+void nv_rs_test_link_caps_arm(bool armed) { test_link_caps_armed = armed; }
 void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status, u32 *root_ctrl_status, u32 *irq)
 {
     (void)pci;
+    if (!test_link_caps_armed) {
+        fputs("unexpected kernel call: nv_rs_ga10x_link_caps\n", stderr);
+        abort();
+    }
     *gpu = *root = *gpu_ctrl_status = *root_ctrl_status = *irq = 0;
 }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
