@@ -7,7 +7,7 @@
     "pci_id": "10de:1b07",
     "subsystem_id": "19da:3474",
     "vbios": "86.02.46.00.0A",
-    "chip": "GP102 (NVIDIA P102-100, GDDR5X, strap 0, 5 active FBPs 0..5 / 10 active subpartitions / fbp_count=6, fuse_subp0=0x20, active_subp0=0x1f)",
+    "chip": "GP102 (NVIDIA P102-100, GDDR5X, GC6_SCI_STRAP 0x10ebb0=0xc0200002 strap 2, 5 active FBPs 0..5 / 10 active subpartitions / fbp_count=6, fuse_subp0=0x20, active_subp0=0x1f)",
     "original_driver": "NVIDIA UNIX x86_64 Kernel Module 580.196.07",
     "kernel": "7.0.0-44-generic"
   },

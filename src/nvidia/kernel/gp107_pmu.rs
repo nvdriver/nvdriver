@@ -4558,12 +4558,13 @@ impl ClockHardware {
         let probe = gp10x_mclk_p0::ScopeProbe {
             boot0: io.register(0x0000_0000)?,
             pci_id: io.register(gp10x_mclk_p0::PCI_CONFIG_MIRROR)?,
-            strap: io.register(0x0010_1000)?,
+            strap: io.register(gp10x_mclk_p0::GC6_SCI_STRAP)?,
             fbp_count: io.register(0x0002_2438)?,
             fuse_subp0: io.register(0x0002_1c00)?,
             fuse_fbpa: io.register(gp10x_mclk_p0::FUSE_OPT_FBPA)?,
             fuse_fbp: io.register(gp10x_mclk_p0::FUSE_OPT_FBP)?,
         };
+        io.note(0x4c47_02ea, probe.strap);
         match gp10x_mclk_p0::mclk_probe_board(&probe) {
             Err(_) => {
                 // Not a refusal of the board: the caller propagates it and asks again later.
@@ -4575,7 +4576,7 @@ impl ClockHardware {
             Ok(None) => {
                 // The refused identity, so a log shows which term of the guard said no.
                 io.note(0x4c47_01eb, probe.pci_id);
-                io.note(0x4c47_01ec, (probe.boot0 >> 20) | ((probe.strap & 0x3c) << 14));
+                io.note(0x4c47_01ec, (probe.boot0 >> 20) | ((probe.strap & 0x1f) << 16));
                 // The full fuse words (matching PR #476 408533716).
                 io.note(0x4c47_01ed, probe.fuse_subp0);
                 io.note(0x4c47_02a1, probe.fuse_fbpa);
