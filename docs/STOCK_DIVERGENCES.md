@@ -1037,6 +1037,32 @@ a new entry starts at SD-26.
 
 ## RM API objects
 
+### SD-113: the ECC state of a GV100 can come from bit 0 of `0x9a050c`, and UVM is told that ECC is on
+- **Stock:** takes the ECC state from FECS register `0x409660`: bit 16 for the FBPA and 15 for L2 (`_nv031834rm`). A
+  graphics unit is on with its own bit (12, 13, 14 and 17: `_nv033918rm`, `_nv033911rm`, `_nv033914rm`, `_nv033905rm`)
+  or with its override byte, which `_nv044618rm` sets for all four once bit 15 or 16 is set and the checks pass: a VBIOS
+  gate that is missing or open and, with bit 16 set, bit 4 of `0x9a050c` (`_nv044317rm`). `0x20800133` answers from the
+  `EEN` object and a VBIOS bit (`_nv057868rm`). UVM is told ECC is on only if `0x2080012f` shows a supported unit and
+  all of those enabled (`_nv046795rm`). No stock test of bit 0 of `0x9a050c` was found.
+- **nvdriver:** only `0x2080012f` uses `0x409660`: all six units on if all six bits are set and those checks pass, or
+  all off if none is set, the gate is open and `EEN` is valid. In every other state, after a failed read, with all ones
+  in the word that holds the gate, and with `disable_ecc=1` (none of these reads happens then), the stored bit 0 of
+  `0x9a050c` decides for all six together: on, or NOT_SUPPORTED. Stock then shows, with some bits set, a state for each
+  unit; with all set but bit 4 clear, units 3 to 6 on and 0 and 1 zero; with a unit on but the gate closed,
+  NOT_SUPPORTED, as with none on and no open gate or valid `EEN`. The retired pages, `0x20800133` and the ECC counters
+  always use bit 0. UVM is always told that ECC is on, except with `disable_ecc=1`. The parameter also clears the stored
+  bit 0 at the first open, after activation. A later activation (system resume, runtime resume with `rtd3_enable`, open
+  after a PCIe error) stores it as read; then only UVM is told off.
+- **Why:** the scrub-done byte of a mixed state depends on the hardware scrub, which is not modelled, and no mixed state
+  and no GV100 with ECC off was ever recorded.
+- **Stock's likely reason:** not known.
+- **Suspect it when:** `nvidia-smi` shows another ECC mode than stock on a GV100, or ECC counters while the mode is
+  Disabled, or UVM checks for ECC errors on a GV100 with ECC off.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_GPU_ECC_STATUS`, `CMD_GPU_QUERY_ECC_CONFIGURATION`),
+  `src/nvidia/src/rmapi/nvml_ctrl.rs` (`read_gv100_ecc_units`), `src/nvidia/kernel/rmapi_node.rs`
+  (`finish_runtime_activation`), `src/nvidia/kernel/uvm_interface_ffi.rs` (`register_live_gv100`).
+- **Status:** open.
+
 ### SD-66: a copied context DMA binds to the memory its handle names in the copy's client
 - **Stock:** a context DMA can be copied (`ctxdmaCanCopy`), and the copy constructor of `ctxdmaConstruct`
   (`src/nvidia/src/kernel/mem_mgr/context_dma.c`, `RS_IS_COPY_CTOR`) takes the source's Memory object and its

@@ -4863,6 +4863,15 @@ pub(crate) unsafe fn activate_runtime(
     }
 }
 
+/// Whether the module was loaded with `disable_ecc=1`.
+fn ecc_report_disabled() -> bool {
+    unsafe extern "C" {
+        fn nv_rs_disable_ecc() -> bool;
+    }
+    // SAFETY: it takes no argument and only reads a module parameter that is fixed at load.
+    unsafe { nv_rs_disable_ecc() }
+}
+
 /// Caller holds the RM API lock and passes the live node and PCI handle.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
@@ -4947,6 +4956,10 @@ unsafe fn finish_runtime_activation(
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
             refresh_flash_inforom(f, gpu_id, try_rd);
+            // GR is loaded by now, so its FECS register can be read (plain read, no retry).
+            // `disable_ecc=1` leaves the units unknown: stored bit 0 of `0x9a050c` decides (stock divergence SD-113).
+            f.gv100_ecc_units =
+                nv_rs_core::rmapi::nvml_ctrl::read_gv100_ecc_units(ecc_report_disabled(), try_rd);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
             let ecc_ctl = rd(0x9a_050c);
@@ -11991,6 +12004,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
     values: *const u32,
     count: u32,
 ) -> i32 {
+    // SAFETY: the only caller, `nv_rs_rmapi_read_attach_registers`, holds `nv_rs_rmapi_lock` and passes the published
+    // node and its own array, all `count` words written. The check covers null, the node's alignment and `count`.
+    // Not met: `configure_live_display` asks for `nv_rs_rm_api_lock`, which neither open path holds.
     unsafe {
         if !valid(node) || values.is_null() || count as usize != ATTACH_REGISTERS.len() {
             return EINVAL;
@@ -12004,10 +12020,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
         #[cfg(not(test))]
         let words = {
             let mut words = words;
-            unsafe extern "C" {
-                fn nv_rs_disable_ecc() -> bool;
-            }
-            if nv_rs_disable_ecc() {
+            if ecc_report_disabled() {
                 // Dynamic zero-reboot ECC disable: clear the ECC-enabled status bit
                 // without flashing InfoROM so RMAPI / NVML reports ECC off.
                 words[22] &= !1;

@@ -2731,6 +2731,9 @@ pub struct GpuFacts {
     pub fb_geo: Option<FbGeometry>,
     /// Hardware FBPA/L2 ECC enabled state from `0x9a050c` bit 0 (`NV_PFB_FBPA_ECC_CONTROL`).
     pub ecc_enabled: bool,
+    /// GV100: ECC on or off for all units, read at activation (`nvml_ctrl::read_gv100_ecc_units`);
+    /// `None` when unknown, mixed or with `disable_ecc=1`. Only `0x2080012f` uses it.
+    pub gv100_ecc_units: Option<bool>,
     /// Active GV100 NVLink link bitmask from `NV_PNVL_LINK_STATE` (`0xa10000 + 0x8000 * i`,
     /// bits `[7:0] == 3` ACTIVE). 0 on single-GPU VFIO / PCIe; 0x3f on 8-GPU SXM2 NVLink.
     pub active_nvlink_mask: u32,
@@ -3127,6 +3130,7 @@ impl GpuFacts {
             gv100_gr_static_info_loaded: false,
             fb_geo: None,
             ecc_enabled: false,
+            gv100_ecc_units: None,
             active_nvlink_mask: 0,
             nvlink_links: [crate::gpu::nvlink::NvlinkLiveLinkInfo {
                 active: false,
@@ -13534,6 +13538,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .then_some((gpu.bios_version, gpu.bios_oem_version)),
                 params,
             ),
+            // Stock answers from the InfoROM and a VBIOS bit (stock divergence SD-113).
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(gpu.ecc_enabled, params)
             }
@@ -13922,18 +13927,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 //   (`jne +0x7ac`) [D];
                 // - before that (+0x767), when no unit record is enabled it returns
                 //   NV_ERR_NOT_SUPPORTED if GPU+0x22e0 is null or the InfoROM object 0xf
-                //   lookup (`_nv037256rm`) fails [D]. That path is not modelled here: a board
-                //   with ECC off and no gate still gets the all-zero OK reply below.
+                //   lookup (`_nv037256rm`) fails [D], and OK otherwise. Only GV100 has that OK
+                //   here; every other physical board with ECC off gets NOT_SUPPORTED.
                 // GSP-RM is asked first (gsp_route::pre). This local fallback
                 // runs only when GSP-RM itself returned NOT_SUPPORTED, so
                 // `ecc_enabled` here is the pre-GSP/fallback signal, not a
                 // default for a live GSP reply. A GSP reply carrying enabled
                 // units never reaches this branch.
-                if !gpu.props.is_virtual
-                    && !gpu.props.simulation[3]
-                    && !gpu.props.simulation[4]
-                    && (gpu.vbios_ecc_capable == Some(false) || !gpu.ecc_enabled)
-                {
+                let physical =
+                    !gpu.props.is_virtual && !gpu.props.simulation[3] && !gpu.props.simulation[4];
+                // On GV100 `ecc_enabled` only decides when the unit states are unknown or mixed, or
+                // off without a valid `EEN` (stock divergence SD-113).
+                let ecc_off = physical
+                    && gpu.is_gv100()
+                    && gpu.gv100_ecc_units == Some(false)
+                    && gpu.flash_inforom().is_some_and(|ir| ir.een_valid);
+                let ecc_on = gpu.ecc_enabled
+                    || (physical && gpu.is_gv100() && gpu.gv100_ecc_units == Some(true));
+                if physical && !ecc_off && (gpu.vbios_ecc_capable == Some(false) || !ecc_on) {
                     // No ECC unit record is enabled (or the VBIOS gate says the
                     // board is not ECC-capable): stock answers NOT_SUPPORTED
                     // before filling any unit status. This is the GA10x consumer
@@ -13941,7 +13952,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     return status::NOT_SUPPORTED;
                 }
                 let p100_pcie_16gb = gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8;
-                if gpu.ecc_enabled && p100_pcie_16gb && params.len() >= 0x144 {
+                if ecc_off {
+                    // Units 3 to 6 are supported whatever the state (`_nv005783rm`, stored by
+                    // `_nv031926rm`, `_nv031920rm`, `_nv031922rm`, `_nv031915rm`). Units 0 and 1
+                    // get their supported byte only with ECC on (`_nv044610rm`) [D]; it is taken
+                    // to be 0 before that, as the object is assumed to start zeroed.
+                    for &off in &[0x78usize, 0xa0, 0xc8, 0xf0] {
+                        crate::le::set::u32(params, off, 0x0001_0000);
+                    }
+                } else if gpu.ecc_enabled && p100_pcie_16gb && params.len() >= 0x144 {
                     // Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 flags the unit
                     // records 0, 1, 3, 7 and 8 (offsets 0x00, 0x28, 0x78, 0x118, 0x140) and
                     // leaves every other record and all counts 0 [O]. Other GP100 boards
@@ -13949,7 +13968,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     for &off in &[0x00usize, 0x28, 0x78, 0x118, 0x140] {
                         put(params, off, 0x0001_0101);
                     }
-                } else if gpu.ecc_enabled && params.len() >= 0xf4 {
+                } else if ecc_on && params.len() >= 0xf4 {
                     // NV2080_CTRL_GPU_QUERY_ECC_UNIT_STATUS: enabled(1), scrubComplete(1), supported(1)
                     // for units 0 (FBPA), 1 (L2), 3 (L1), 4 (RF), 5 (CBU), 6 (TEX), matching 580.178.04.
                     for &off in &[0x00usize, 0x28, 0x78, 0xa0, 0xc8, 0xf0] {
