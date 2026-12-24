@@ -92,7 +92,7 @@ class PublishPairTests(unittest.TestCase):
     """nv_rs_publish_pair: both staged copies renamed over their targets, or the previous pair left in place."""
 
     def publish(self, first_old=b"old core", stage_first=True, stage_second=True, kept=None, restore_fails=False,
-                second_old=b"old bridge", pairs=False):
+                second_old=b"old bridge", pairs=False, link_fails=False):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             first, second = work / "nvidia_rs.ko", work / "nvidia_rs_modeset_bridge.ko"
@@ -108,10 +108,11 @@ class PublishPairTests(unittest.TestCase):
             # a putting back that fails: the kept file cannot be renamed over FIRST
             refuse = ('mv() { case "$*" in *.nvidia_rs.ko.old*) return 1 ;; esac; command mv "$@"; }\n'
                       if restore_fails else "")
-            # PAIRS: "X core" goes with "X bridge"
-            check = ('pairs() { b="$(cat -- "$1")"; c="$(cat -- "$2")"; [ "${b% bridge}" = "${c% core}" ]; }\n'
-                     if pairs else "")
-            script = (f"source {ROOT / 'tools/desktop_release.sh'}\n{refuse}{check}"
+            # PAIRS: "X core" goes with "X bridge"; a file that holds "unreadable" cannot be checked (exit 2)
+            check = ('pairs() { b="$(cat -- "$1")"; c="$(cat -- "$2")"; case "$b$c" in *unreadable*) return 2 ;; esac\n'
+                     '  [ "${b% bridge}" = "${c% core}" ]; }\n' if pairs else "")
+            link = 'ln() { return 1; }\n' if link_fails else ""
+            script = (f"source {ROOT / 'tools/desktop_release.sh'}\n{refuse}{check}{link}"
                       f"rc=0; nv_rs_publish_pair {first} {second} 0644 {'pairs' if pairs else ''} || rc=$?; echo $rc\n")
             result = subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin"},
                                     capture_output=True, text=True, timeout=10)
@@ -198,10 +199,56 @@ class PublishPairTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(files, {"nvidia_rs.ko": b"x core", "nvidia_rs_modeset_bridge.ko": b"old bridge"})
 
-    def test_the_reload_asks_which_core_goes_with_the_installed_bridge(self):
+    def test_a_check_that_cannot_be_made_changes_nothing_and_keeps_the_kept_first(self):
+        rc, files = self.publish(first_old=b"unreadable core", kept=b"old core", pairs=True)
+        self.assertEqual(rc, 3)
+        self.assertEqual(files, {"nvidia_rs.ko": b"unreadable core", "nvidia_rs_modeset_bridge.ko": b"old bridge",
+                                 ".nvidia_rs.ko.old": b"old core", ".nvidia_rs.ko.new": b"new core",
+                                 ".nvidia_rs_modeset_bridge.ko.new": b"new bridge"})
+
+    def test_a_kept_first_that_cannot_be_checked_is_not_removed(self):
+        rc, files = self.publish(first_old=b"x core", kept=b"unreadable core", pairs=True)
+        self.assertEqual(rc, 3)
+        self.assertEqual(files[".nvidia_rs.ko.old"], b"unreadable core")
+
+    def test_a_link_that_fails_beside_a_pair_apart_reports_it_apart(self):
+        rc, files = self.publish(first_old=b"x core", pairs=True, link_fails=True)
+        self.assertEqual(rc, 2)
+        self.assertEqual(files["nvidia_rs.ko"], b"x core")
+
+    def test_the_reload_asks_which_core_goes_with_the_installed_files(self):
         source = (ROOT / "tools/reload_stage1.sh").read_text()
         call = source[source.index('nv_rs_publish_pair "${MOD_DIR}/nvidia_rs.ko"'):]
-        self.assertIn("0644 nv_rs_core_goes_with", call[:call.index("PUBLISHED=$?")])
+        self.assertIn("0644 core_goes_with_installed", call[:call.index("PUBLISHED=$?")])
+        check = source[source.index("core_goes_with_installed() {"):]
+        check = check[:check.index("\n}\n")]
+        self.assertIn('nv_rs_core_goes_with "$1" "$2"', check)
+        self.assertIn('nv_rs_core_goes_with "${STAGE2_MODESET_KO}" "$2"', check)
+        self.assertIn('"${PUBLISHED}" -eq 3', source)
+
+    def test_a_reload_without_a_repository_core_takes_the_kept_one_that_goes_with_the_bridge(self):
+        source = (ROOT / "tools/reload_stage1.sh").read_text()
+        choice = source[source.index("RS_FROM_KEPT=0"):source.index("# A teardown that fails while the old")]
+        self.assertIn('[ ! -f "${REPO_ROOT}/kernel-open/nvidia_rs.ko" ]', choice)
+        self.assertIn('nv_rs_core_goes_with "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" "${KEPT_RS_KO}"', choice)
+        self.assertIn('stage_module "${KEPT_RS_KO}" nvidia_rs.ko', choice)
+        # chosen before the pair check that would refuse the installed files
+        self.assertLess(source.index("RS_FROM_KEPT=1"), source.index('nv_rs_check_module_pair "${BRIDGE_KO}"'))
+
+    def test_the_warning_names_a_kept_core_only_when_it_goes_with_the_bridge(self):
+        source = (ROOT / "tools/reload_stage1.sh").read_text()
+        name = source.index("the nvidia_rs.ko that goes with the installed bridge is kept at ${KEPT_RS_KO}")
+        guard = source[source.rindex("if ", 0, name):name]
+        self.assertIn('nv_rs_core_goes_with "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" "${KEPT_RS_KO}"', guard)
+
+    def test_a_restored_old_bridge_is_kept_in_run_for_the_next_reload(self):
+        source = (ROOT / "tools/reload_stage1.sh").read_text()
+        restore = source[source.index("restore_module() {"):]
+        restore = restore[:restore.index("        nvidia_modeset)")]
+        self.assertIn('cp -- "${OLD_BRIDGE_KO}" "${NV_RS_RUNNING_BRIDGE}.new"', restore)
+        start = source[source.index("NV_RS_RUNNING_BRIDGE=/run/"):source.index("# That copy is only a recovery")]
+        self.assertIn('nv_rs_module_runs_file nvidia_rs_modeset_bridge "${NV_RS_RUNNING_BRIDGE}"', start)
+        self.assertLess(source.index('rm -f -- "${NV_RS_RUNNING_BRIDGE}"\n'), source.index("=== Reload complete ==="))
 
     def test_the_reload_cleans_the_copies_beside_the_targets_on_exit_but_not_the_kept_core(self):
         source = (ROOT / "tools/reload_stage1.sh").read_text()

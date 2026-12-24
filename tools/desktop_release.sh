@@ -569,20 +569,32 @@ nv_rs_pair_keep() { # nv_rs_pair_keep FILE: where nv_rs_publish_pair keeps the F
 # rename fails, that FIRST is put back, or FIRST removed when there was none. The kept file is removed only once FIRST
 # and SECOND are a pair again (published, or put back): a call whose putting back failed leaves it, and the next call
 # takes that file as the FIRST that goes with SECOND instead of linking the FIRST it finds, which is the failed call's
-# new one. PAIRS, a command run as PAIRS SECOND CANDIDATE that succeeds when CANDIDATE goes with SECOND, is asked
-# which file that is: a kept file is taken only when it goes with the installed SECOND and the installed FIRST does
-# not (a kept file a later install outdated, or one that goes with neither, is removed first), and a putting back that
-# restores a FIRST PAIRS refuses reports that the pair is not whole. Without PAIRS a kept file counts as the one.
+# new one. PAIRS, a command run as PAIRS SECOND CANDIDATE that exits 0 when CANDIDATE goes with SECOND and 1 when it
+# does not, is asked which file that is: a kept file is taken only when it goes with the installed SECOND and the
+# installed FIRST does not (a kept file a later install outdated, or one that goes with neither, is removed first), and
+# a putting back that restores a FIRST PAIRS refused reports that the pair is not whole. Any other exit of PAIRS is a
+# check that could not be made, not a mismatch: nothing is changed then, the kept file included. Without PAIRS a kept
+# file counts as the one.
 # 0: both replaced; 1: neither new file is installed, and FIRST goes with SECOND (the previous pair, or the one a
 # failed call left apart, put back together); 2: FIRST does not go with SECOND, and the FIRST that does is kept at
-# nv_rs_pair_keep FIRST (when there was one).
+# nv_rs_pair_keep FIRST (when there was one); 3: nothing changed, PAIRS could not check a file.
 nv_rs_publish_pair() {
-    local keep had=0 left=0 back=1
+    local keep had=0 left=0 back=1 checked=0 first_goes=1 kept_goes=0
     keep="$(nv_rs_pair_keep "$1")"
-    if [ -e "${keep}" ] && [ -n "${4:-}" ]; then
-        if [ -e "$1" ] && "$4" "$2" "$1"; then
+    if [ -n "${4:-}" ] && [ -e "$2" ]; then
+        checked=1
+        if [ -e "$1" ]; then
+            "$4" "$2" "$1" && first_goes=0 || first_goes=$?
+        fi
+        if [ -e "${keep}" ]; then
+            "$4" "$2" "${keep}" && kept_goes=0 || kept_goes=$?
+        fi
+        if [ "${first_goes}" -gt 1 ] || [ "${kept_goes}" -gt 1 ]; then
+            return 3
+        fi
+        if [ -e "${keep}" ] && [ "${first_goes}" -eq 0 ]; then
             rm -f -- "${keep}" || return 1
-        elif ! "$4" "$2" "${keep}"; then
+        elif [ -e "${keep}" ] && [ "${kept_goes}" -ne 0 ]; then
             rm -f -- "${keep}" || return 2
         fi
     fi
@@ -590,12 +602,12 @@ nv_rs_publish_pair() {
         had=1
         left=1
     elif [ -e "$1" ]; then
-        ln -- "$1" "${keep}" || return 1
-        had=1
         # the installed pair was apart already: putting it back does not make it whole
-        if [ -n "${4:-}" ] && [ -e "$2" ] && ! "$4" "$2" "$1"; then
+        if [ "${checked}" -eq 1 ] && [ "${first_goes}" -ne 0 ]; then
             back=2
         fi
+        ln -- "$1" "${keep}" || return "${back}"
+        had=1
     fi
     if ! nv_rs_publish "$1" "$3"; then
         if [ "${left}" -eq 0 ]; then
@@ -618,7 +630,8 @@ nv_rs_publish_pair() {
 }
 
 # PAIRS for nv_rs_publish_pair: whether the module CORE provides what BRIDGE imports (tools/check_module_pair.py),
-# quietly. Needs python3 and readelf (nv_rs_check_module_pair refuses without them).
+# quietly: 0 yes, 1 no, 2 (or 127 without python3) when the modules could not be read. Needs python3 and readelf
+# (nv_rs_check_module_pair refuses without them).
 nv_rs_core_goes_with() { # nv_rs_core_goes_with BRIDGE CORE
     python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/check_module_pair.py" "$1" "$2" >/dev/null 2>&1
 }

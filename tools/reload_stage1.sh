@@ -62,17 +62,33 @@ STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
 # desktop lock is held until the trap has run.
 trap 'rm -f -- "$(nv_rs_staged "${MOD_DIR}/nvidia_rs.ko")" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bridge.ko")"
     rm -rf -- "${STAGE}"; nv_rs_show_log' EXIT
-stage_module() { # stage_module SRC: prints the private copy's path; fails when SRC is missing or cannot be copied
-    if [ -z "$1" ] || [ ! -f "$1" ] || ! cp -- "$1" "${STAGE}/$(basename -- "$1")"; then
+stage_module() { # stage_module SRC [NAME]: prints the private copy's path (NAME, else SRC's); fails when SRC is
+    # missing or cannot be copied
+    local name="${2:-$(basename -- "$1")}"
+    if [ -z "$1" ] || [ ! -f "$1" ] || ! cp -- "$1" "${STAGE}/${name}"; then
         echo "error: cannot copy ${1:-a required module}; nothing was replaced or torn down" >&2
         return 1
     fi
-    printf '%s\n' "${STAGE}/$(basename -- "$1")"
+    printf '%s\n' "${STAGE}/${name}"
 }
 repo_or_installed() { # repo_or_installed REPO_PATH NAME
     if [ -f "$1" ]; then printf '%s\n' "$1"; else printf '%s\n' "${MOD_DIR}/$2"; fi
 }
-RS_KO="$(stage_module "$(repo_or_installed "${REPO_ROOT}/kernel-open/nvidia_rs.ko" nvidia_rs.ko)")" || exit 1
+# The installed nvidia_rs.ko, or, when an earlier publication left the installed pair apart (its putting back failed,
+# or it was stopped between the two renames), the nvidia_rs.ko nv_rs_publish_pair kept beside it when that one goes
+# with the installed bridge: a reload without a repository build then installs that pair whole again rather than
+# refusing the installed files at the pair check below.
+KEPT_RS_KO="$(nv_rs_pair_keep "${MOD_DIR}/nvidia_rs.ko")"
+RS_FROM_KEPT=0
+if [ ! -f "${REPO_ROOT}/kernel-open/nvidia_rs.ko" ] && [ -f "${KEPT_RS_KO}" ] &&
+    [ -f "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" ] &&
+    ! nv_rs_core_goes_with "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" "${MOD_DIR}/nvidia_rs.ko" &&
+    nv_rs_core_goes_with "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" "${KEPT_RS_KO}"; then
+    RS_FROM_KEPT=1
+    RS_KO="$(stage_module "${KEPT_RS_KO}" nvidia_rs.ko)" || exit 1
+else
+    RS_KO="$(stage_module "$(repo_or_installed "${REPO_ROOT}/kernel-open/nvidia_rs.ko" nvidia_rs.ko)")" || exit 1
+fi
 BRIDGE_KO="$(stage_module "$(repo_or_installed "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" \
     nvidia_rs_modeset_bridge.ko)")" || exit 1
 # A teardown that fails while the old nvidia_rs.ko is still loaded restores the removed bridge on that old core, which
@@ -86,14 +102,27 @@ if [ -f "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" ]; then
         exit 1
     fi
 fi
+# A teardown that failed after the pair was replaced and then put the old core's own bridge back left that bridge
+# running beside a newer installed one: its copy is kept in /run (NV_RS_RUNNING_BRIDGE, gone at the next boot, as the
+# running modules are), so the next reload still holds the bridge it would restore.
+NV_RS_RUNNING_BRIDGE=/run/nvidia-rs-running-bridge.ko
+if [ -d /sys/module/nvidia_rs_modeset_bridge ] && [ -f "${NV_RS_RUNNING_BRIDGE}" ] &&
+    { [ -z "${OLD_BRIDGE_KO}" ] || ! nv_rs_module_runs_file nvidia_rs_modeset_bridge "${OLD_BRIDGE_KO}"; } &&
+    nv_rs_module_runs_file nvidia_rs_modeset_bridge "${NV_RS_RUNNING_BRIDGE}"; then
+    OLD_BRIDGE_KO="${STAGE}/running/nvidia_rs_modeset_bridge.ko"
+    if ! mkdir -p -- "${STAGE}/running" || ! cp -- "${NV_RS_RUNNING_BRIDGE}" "${OLD_BRIDGE_KO}"; then
+        echo "error: cannot copy ${NV_RS_RUNNING_BRIDGE}; nothing was replaced or torn down" >&2
+        exit 1
+    fi
+fi
 # That copy is only a recovery source when it is the bridge running now: after a reload whose teardown failed once the
 # pair was replaced, the installed bridge is the new one while the old core and bridge still run. Refused then, before
 # any change, rather than torn down without a bridge the old core is known to take back.
 if [ -d /sys/module/nvidia_rs ] && [ -d /sys/module/nvidia_rs_modeset_bridge ] &&
     { [ -z "${OLD_BRIDGE_KO}" ] || ! nv_rs_module_runs_file nvidia_rs_modeset_bridge "${OLD_BRIDGE_KO}"; }; then
-    echo "error: the running nvidia_rs_modeset_bridge is not the installed" \
-        "${MOD_DIR}/nvidia_rs_modeset_bridge.ko (their build IDs differ or are unknown), so a failed teardown could not" \
-        "restore it. Boot the Stage 1 entry instead." >&2
+    echo "error: the running nvidia_rs_modeset_bridge is neither the installed" \
+        "${MOD_DIR}/nvidia_rs_modeset_bridge.ko nor ${NV_RS_RUNNING_BRIDGE} (their build IDs differ or are unknown)," \
+        "so a failed teardown could not restore it. Boot the Stage 1 entry instead." >&2
     exit 1
 fi
 # A pair an earlier publication left apart (its putting back failed, or it was stopped between the two renames) would
@@ -104,13 +133,19 @@ if [ -f "${MOD_DIR}/nvidia_rs.ko" ] && [ -f "${MOD_DIR}/nvidia_rs_modeset_bridge
     command -v python3 >/dev/null 2>&1 && command -v readelf >/dev/null 2>&1 &&
     ! python3 -I "${REPO_ROOT}/tools/check_module_pair.py" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" \
         "${MOD_DIR}/nvidia_rs.ko" >&2; then
-    echo "warning: the installed ${MOD_DIR}/nvidia_rs_modeset_bridge.ko does not load against the installed" \
-        "${MOD_DIR}/nvidia_rs.ko (above), so the Stage 1 entry would not load either. Only a reload of a matching" \
-        "repository build (kernel-open/nvidia_rs.ko and its bridge) repairs it; without one this reload stops at the" \
-        "pair check, and tools/install_desktop_boot.sh installs a matching pair" >&2
-    if [ -e "$(nv_rs_pair_keep "${MOD_DIR}/nvidia_rs.ko")" ]; then
-        echo "         the nvidia_rs.ko that goes with the installed bridge is kept at" \
-            "$(nv_rs_pair_keep "${MOD_DIR}/nvidia_rs.ko")" >&2
+    if [ "${RS_FROM_KEPT}" -eq 1 ]; then
+        echo "warning: the installed ${MOD_DIR}/nvidia_rs_modeset_bridge.ko does not load against the installed" \
+            "${MOD_DIR}/nvidia_rs.ko (above), so the Stage 1 entry would not load either; this reload installs the" \
+            "nvidia_rs.ko kept at ${KEPT_RS_KO}, which goes with it" >&2
+    else
+        echo "warning: the installed ${MOD_DIR}/nvidia_rs_modeset_bridge.ko does not load against the installed" \
+            "${MOD_DIR}/nvidia_rs.ko (above), so the Stage 1 entry would not load either. Only a reload of a" \
+            "matching repository build (kernel-open/nvidia_rs.ko and its bridge) repairs it; without one this reload" \
+            "stops at the pair check, and tools/install_desktop_boot.sh installs a matching pair" >&2
+        if [ -e "${KEPT_RS_KO}" ] &&
+            nv_rs_core_goes_with "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" "${KEPT_RS_KO}"; then
+            echo "         the nvidia_rs.ko that goes with the installed bridge is kept at ${KEPT_RS_KO}" >&2
+        fi
     fi
 fi
 # The installed Stage 2 modules (580): a failed teardown puts a running Stage 2 back from them.
@@ -454,12 +489,25 @@ nv_rs_finish_uninterrupted /run/nvidia-rs-reload.log || exit 1
 install -d -m 0755 "${MOD_DIR}"
 install -m 0644 "${RS_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs.ko")"
 install -m 0644 "${BRIDGE_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bridge.ko")"
+# A core goes with the installed files when the installed bridge loads against it and, on the 580 form, the installed
+# Stage 2 nvidia_rs_modeset.ko (its checked copy) too, which that entry loads on it: a putting back never restores a
+# core either would refuse, and reports the pair apart instead.
+core_goes_with_installed() { # core_goes_with_installed BRIDGE CORE: PAIRS for nv_rs_publish_pair
+    nv_rs_core_goes_with "$1" "$2" || return $?
+    if [ "${NV_RS_FORM}" = 580 ] && [ -n "${STAGE2_MODESET_KO}" ]; then
+        nv_rs_core_goes_with "${STAGE2_MODESET_KO}" "$2" || return $?
+    fi
+}
 PUBLISHED=0
-nv_rs_publish_pair "${MOD_DIR}/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" 0644 nv_rs_core_goes_with ||
+nv_rs_publish_pair "${MOD_DIR}/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" 0644 core_goes_with_installed ||
     PUBLISHED=$?
 if [ "${PUBLISHED}" -eq 1 ]; then
     echo "error: cannot rename the new modules into ${MOD_DIR}; the installed nvidia_rs.ko and bridge are a pair" \
         "and nothing was torn down" >&2
+    exit 1
+elif [ "${PUBLISHED}" -eq 3 ]; then
+    echo "error: cannot check which nvidia_rs.ko in ${MOD_DIR} goes with the installed bridge (above); nothing was" \
+        "replaced or torn down" >&2
     exit 1
 elif [ "${PUBLISHED}" -ne 0 ]; then
     echo "error: cannot rename the new modules into ${MOD_DIR}, and no nvidia_rs.ko that goes with the installed" \
@@ -486,6 +534,13 @@ restore_module() { # 0: loaded; 1: not loaded; 2: loaded, but its device node co
             # this reload loaded, the bridge checked against it. The kernel refuses a bridge that does not load
             # against the core, which changes nothing, so the old core still gets the new bridge when its own fails.
             if [ "${OLD_CORE:-0}" -eq 1 ] && [ -n "${OLD_BRIDGE_KO:-}" ] && insmod "${OLD_BRIDGE_KO}"; then
+                # the installed bridge is the new one now: the next reload restores this one from its /run copy
+                if ! cp -- "${OLD_BRIDGE_KO}" "${NV_RS_RUNNING_BRIDGE}.new" ||
+                    ! mv -fT -- "${NV_RS_RUNNING_BRIDGE}.new" "${NV_RS_RUNNING_BRIDGE}"; then
+                    rm -f -- "${NV_RS_RUNNING_BRIDGE}.new"
+                    echo "warning: cannot keep a copy of the running bridge at ${NV_RS_RUNNING_BRIDGE}; the next" \
+                        "reload refuses until the Stage 1 entry is booted" >&2
+                fi
                 return 0
             fi
             insmod "${BRIDGE_KO}" || return 1
@@ -728,6 +783,8 @@ if ! nv_rs_dm "${INIT_SYSTEM}" start "${DM_SERVICE}"; then
     exit 3
 fi
 
+# the bridge running now is the installed one
+rm -f -- "${NV_RS_RUNNING_BRIDGE}"
 echo "=== Loaded modules ==="
 lsmod | grep -iE 'nvidia|drm'
 echo "=== Reload complete ==="
