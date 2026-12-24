@@ -6,9 +6,9 @@
 # - Adds GRUB entries for Stage 1 and (580 only) Stage 2: one-shot via `sudo grub-reboot` on Ubuntu, picked in the
 #   GRUB menu elsewhere (GRUB_DEFAULT stays as it is and nothing writes grubenv)
 # - Starts its boot hook from a systemd unit (systemd) or from a core service of its own, before the services (runit)
-# - The installed driver release (tools/desktop_release.sh: 580.x or 615.71.09, NV_RS_DRIVER_VERSION overrides)
-#   selects what Stage 1 loads; for 615.71.09 build the bridge with
-#   `make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09` first. Stage 2 is 580-only: on a host whose installed
+# - The installed driver release (tools/desktop_release.sh: 580.x or a compiled-in driver profile's release such as
+#   615.71.09, NV_RS_DRIVER_VERSION overrides) selects what Stage 1 loads; for a driver profile build the bridge with
+#   `make modeset-bridge NV_RS_MODESET_RELEASE=<release>` first. Stage 2 is 580-only: on a host whose installed
 #   release is not 580.x, NV_RS_DRIVER_VERSION=580.178.04 installs the 580 stack (its Stage 2 entry needs no stock
 #   module; its Stage 1 entry needs the 580 stock modules)
 # - The modules must be signed with a MOK key (MOK_KEY/MOK_CERT or the usual locations, tools/sign_modules.sh). On a
@@ -85,7 +85,7 @@ done
 # desktop lock keeps the other desktop scripts out, not a build, and a module rebuilt after this point must change
 # neither what was checked (the bridge's release) nor what is signed and installed.
 STAGE="$(mktemp -d /run/nvidia-rs-install.XXXXXX)"
-trap 'rm -rf -- "${STAGE}"' EXIT
+trap 'rm -rf -- "${STAGE}"; nv_rs_show_log' EXIT
 staged_modules=()
 for module in "${desktop_modules[@]}"; do
     if ! cp -- "$module" "${STAGE}/$(basename -- "$module")"; then
@@ -98,7 +98,7 @@ desktop_modules=("${staged_modules[@]}")
 BRIDGE_KO="${STAGE}/$(basename -- "${BRIDGE_KO}")"
 
 STOCK_DESC="kernel/nvidia-580-open"
-if [ "${NV_RS_FORM}" = 615 ]; then
+if [ "${NV_RS_FORM}" != 580 ]; then
     # Stage 1 loads these files by path (insmod; modprobe would pull in the stock nvidia.ko through
     # `depends: video,nvidia`). Refuse before changing anything unless they and the bridge are this release.
     STOCK_MODESET="$(nv_rs_stock_ko "${KVER}" nvidia-modeset)" || STOCK_MODESET=""
@@ -114,7 +114,9 @@ if [ "${NV_RS_FORM}" = 615 ]; then
         echo "       rebuild the bridge: make modeset-bridge NV_RS_MODESET_RELEASE=${NV_RS_RELEASE}" >&2
         exit 1
     fi
-    # Stage 1 is the only 615 entry, and its hook reads the stock modules' dependencies from these files and loads
+    # the checkout compiles the release in (nv_rs_desktop_release); the staged core must have been built with it too
+    nv_rs_check_core_profile "${STAGE}/nvidia_rs.ko" "${NV_RS_RELEASE}" || exit 1
+    # Stage 1 is a driver profile's only entry, and its hook reads the stock modules' dependencies from these files and loads
     # them for this kernel: each must be in its module tree (or built in) before the earlier entries are withdrawn.
     for module in "${STOCK_MODESET}" "${STOCK_DRM}"; do
         nv_rs_stock_deps_installed "${KVER}" "${module}" || exit 1
@@ -130,7 +132,7 @@ if [ "${NV_RS_FORM}" = 615 ]; then
     STOCK_DESC="$(dirname "${STOCK_MODESET}")"
 else
     # The bridge Stage 1 loads must be of the 580 form (NV_RS_MODESET_RELEASE 580.x, its MODULE_VERSION): a bridge built
-    # for a driver profile (make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09) shares the output path and refuses
+    # for a driver profile (make modeset-bridge NV_RS_MODESET_RELEASE=<release>) shares the output path and refuses
     # the 580 nvidia_rs at boot. Checked on the staged copy, the bytes installed, before anything is changed, as
     # reload_stage1.sh does; the boot hook still checks it against the stock release at each boot.
     BRIDGE_RELEASE="$(modinfo -F version "${BRIDGE_KO}" 2>/dev/null || true)"
@@ -204,23 +206,26 @@ nv_rs_sign_modules "${REPO_ROOT}" "${desktop_modules[@]}"
 # menu (written to a non-executable temporary file first, which grub-mkconfig skips).
 withdraw_entries() { # withdraw_entries AWK_TITLE_PATTERN
     awk "/^menuentry '$1/ { skip = 1 } !skip { print } skip && /^}/ { skip = 0 }" \
-        /etc/grub.d/42_nvidia_rs > /etc/grub.d/.42_nvidia_rs.new
-    chmod 0755 /etc/grub.d/.42_nvidia_rs.new
-    mv -f /etc/grub.d/.42_nvidia_rs.new /etc/grub.d/42_nvidia_rs
+        /etc/grub.d/42_nvidia_rs > "$(nv_rs_staged /etc/grub.d/42_nvidia_rs)"
+    nv_rs_publish /etc/grub.d/42_nvidia_rs 0755
     nv_rs_grub_update
 }
+# Nothing above changed boot state. From the withdrawal below to the published entries (step 5) the menu offers no
+# nvidia_rs entry, and an interruption there would leave it so (the stock entry 0 still boots): the install runs to its
+# end from here.
+nv_rs_finish_uninterrupted /run/nvidia-rs-install.log || exit 1
 # Signing above changes no boot state, so a missing signing key stops the install before this point.
 # Entries an earlier install published keep running its boot hook until this install replaces it, and that hook
-# refuses what this install puts in place of a module it shares (it checks the bridge's release; a 615 hook refuses
-# Stage 2). They are withdrawn from the menu first, before any module, hook or rule changes: if this fails or is
+# refuses what this install puts in place of a module it shares (it checks the bridge's release; a driver profile's
+# hook refuses Stage 2). They are withdrawn from the menu first, before any module, hook or rule changes: if this fails or is
 # interrupted the earlier install stays complete, and once it succeeded no menu offers an entry its hook would refuse.
 # The published menu is checked too: an interrupted run (or uninstall) may have changed or removed the source without
 # regenerating the menu, which then still offers entries the hook installed below would refuse.
 published_has() { # published_has PATTERN: the generated menu boots an entry matching PATTERN
     [ -f "${NV_RS_GRUB_CFG}" ] && grep -q "$1" "${NV_RS_GRUB_CFG}"
 }
-# The hook is global and the 615 hook pins the stock modules of the kernel it was written for: for 615 a hook for
-# another kernel is replaced like one for another release (a 580 hook loads the booted kernel's modules, so a 580
+# The hook is global and a driver profile's hook pins the stock modules of the kernel it was written for: for a driver
+# profile a hook for another kernel is replaced like one for another release (a 580 hook loads the booted kernel's modules, so a 580
 # install for a newer kernel leaves the older kernel's entries published). Without a hook (an interrupted uninstall
 # removes it before the menu source and regenerates the menu last) the entries still offered have no known owner:
 # they may select another kernel, which the hook installed below refuses, so they are withdrawn the same way
@@ -512,21 +517,21 @@ fi
 udevadm trigger --subsystem-match=drm --action=add || true
 udevadm settle --timeout=10 || true
 EOF
-} > /usr/local/sbin/nvidia-rs-boot.sh
-chmod 0755 /usr/local/sbin/nvidia-rs-boot.sh
+} > "$(nv_rs_staged /usr/local/sbin/nvidia-rs-boot.sh)"
+nv_rs_publish /usr/local/sbin/nvidia-rs-boot.sh 0755
 
 if [ "${INIT_SYSTEM}" = runit ]; then
     # A core service of its own (tools/desktop_release.sh, NV_RS_RUNIT_HOOK), sourced by runit stage 1 before stage 2
     # starts the display manager. The hook does nothing without nv_rs_desktop= on the kernel command line; a refusal
     # is reported on the console, and this boot then has no NVIDIA driver (the stock modules are blacklisted).
-    cat > "${NV_RS_RUNIT_HOOK}" <<'EOF'
+    cat > "$(nv_rs_staged "${NV_RS_RUNIT_HOOK}")" <<'EOF'
 # nvidia-rs-boot (tools/install_desktop_boot.sh): sourced by runit stage 1 (/etc/runit/1).
 if [ -x /usr/local/sbin/nvidia-rs-boot.sh ]; then
     /usr/local/sbin/nvidia-rs-boot.sh ||
         echo "nvidia-rs-boot: failed (status $?); no NVIDIA driver in this boot, start the stock entry" >&2
 fi
 EOF
-    chmod 0644 "${NV_RS_RUNIT_HOOK}"
+    nv_rs_publish "${NV_RS_RUNIT_HOOK}" 0644
 else
 cat > /etc/systemd/system/nvidia-rs-boot.service <<'EOF'
 [Unit]
@@ -624,8 +629,8 @@ EOF
         echo ""
         grub_entry 2
     fi
-} > /etc/grub.d/42_nvidia_rs
-chmod 0755 /etc/grub.d/42_nvidia_rs
+} > "$(nv_rs_staged /etc/grub.d/42_nvidia_rs)"
+nv_rs_publish /etc/grub.d/42_nvidia_rs 0755
 
 nv_rs_grub_update
 if [ "${GRUB_STYLE}" = debian ]; then

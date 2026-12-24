@@ -372,8 +372,18 @@ pub extern "C" fn nv_rs_pci_admitted(
     device: u16,
     subvendor: u16,
     subdevice: u16,
+    named: bool,
 ) -> bool {
-    nv_rs_core::hardware::pci_admitted(class, subclass, vendor, device, subvendor, subdevice)
+    if !nv_rs_core::hardware::pci_admitted(class, subclass, vendor, device, subvendor, subdevice) {
+        return false;
+    }
+    unsafe extern "C" {
+        fn nv_rs_hardware_inventory() -> bool;
+    }
+    // SAFETY: gpu_owner.c defines this with the same signature; it takes no arguments and
+    // only returns a module parameter that is fixed at load.
+    let inventory = unsafe { nv_rs_hardware_inventory() };
+    nv_rs_core::hardware::claim_allowed(device, inventory, named)
 }
 
 /// CPU manager startup precedes PCI registration; shutdown follows all owner
@@ -455,6 +465,16 @@ pub extern "C" fn nv_rs_ga10x_hwmon_session(gpu_id: u32) -> u32 {
     {
         let _ = gpu_id;
         0
+    }
+}
+
+/// ACPI NVPCF power-mode notify (`0xc0`): posts `NV2080_NOTIFIERS_NVPCF_EVENTS`.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_nvpcf_event() {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        rmapi_node::ga10x_nvpcf_event();
     }
 }
 

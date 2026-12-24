@@ -354,13 +354,32 @@ fn the_instance_table_keys_by_token_and_instance() {
     assert!(!t.has_pdb(0xb000));
     assert_eq!(t.remove(3), None);
     assert_eq!(t.remove(4), Some((entry(0x12_0000, 0xc000), true)));
-    assert_eq!(t.remove_pdb(0xa000), 2);
+    assert_eq!(t.remove_pdb(0xa000).0, 2);
     assert!(t.entries().is_empty());
     for i in 0..INSTANCE_TABLE_ENTRIES as u64 {
         assert!(t.insert(i + 1, entry(0x100_0000 + (i << 12), 0xd000), false));
     }
     assert!(!t.insert(0xffff, entry(0x1, 0xd000), false), "full");
     t.clear();
+    assert!(t.entries().is_empty());
+}
+
+/// A UVM detach removes its own registration's entry only: after RM freed the channel and a registration in
+/// another GPU VA space entered the reused token (replacing the old entry), the old registration's removal leaves
+/// the newer entry, and the newer registration's own removal takes it.
+#[test]
+fn a_registration_removes_only_its_own_entry() {
+    let mut t = Box::<InstanceTable>::default();
+    assert!(t.insert(1, entry(0x10_0000, 0xa000), true));
+    // the reused token registered in the GPU VA space 0xb000
+    assert!(t.insert(1, entry(0x11_0000, 0xb000), false));
+    assert_eq!(t.remove_registration(1, 0xa000), None);
+    assert_eq!(t.entries(), [entry(0x11_0000, 0xb000)]);
+    assert_eq!(t.remove_registration(2, 0xb000), None);
+    assert_eq!(
+        t.remove_registration(1, 0xb000),
+        Some((entry(0x11_0000, 0xb000), false))
+    );
     assert!(t.entries().is_empty());
 }
 
@@ -488,6 +507,8 @@ struct Gpu {
     held: Vec<Lock>,
     taken: BTreeSet<u8>,
     fail_pushes: bool,
+    /// Only the cancels by VA fail (-110).
+    fail_cancel_va: bool,
     // ---- mode 3 (managed plan S4a): the driver's block service ----
     /// The live managed blocks (2 MiB windows) of each tree's owner, by the tree's PDB; a tree not here is gone.
     managed: Vec<(u64, BTreeSet<u64>)>,
@@ -551,6 +572,7 @@ impl Gpu {
             held: Vec::new(),
             taken: BTreeSet::new(),
             fail_pushes: false,
+            fail_cancel_va: false,
             managed: Vec::new(),
             ptes_written: BTreeSet::new(),
             mapped: BTreeSet::new(),
@@ -872,7 +894,7 @@ impl ServiceIo for Gpu {
         self.producer(|g| {
             g.pushes
                 .push(Push::Va(pdb, fault_address, mmu_engine_id, mode));
-            if g.fail_pushes {
+            if g.fail_pushes || g.fail_cancel_va {
                 return Err(-110);
             }
             assert_eq!(pdb.aperture, PhysAperture::Sys);
@@ -1060,6 +1082,28 @@ fn a_known_instance_is_cancelled_by_va_with_its_pdb() {
     );
     assert!(h.gpu.pending.is_empty());
     assert_eq!(h.gpu.cancelled.len(), 1);
+    // `Pass::replays` counts all three STARTs, the precise cancel's two among them, as `Stats::replays` does
+    assert_eq!((p.replays, h.st.stats.replays), (3, 3));
+}
+
+/// A precise cancel whose cancel by VA fails ends the pass with the error; the STARTs pushed before it (the cancel's
+/// first flush) and the closing one stay counted in `Pass::replays`.
+#[test]
+fn a_failed_precise_cancel_keeps_its_replays_counted() {
+    let mut h = Harness::new(64, vec![entry(KNOWN, PDB)]);
+    h.gpu.fault(pending(1, KNOWN, 0x7f00_0000_1000, WRITE), 0);
+    h.gpu.fail_cancel_va = true;
+    let p = h.pass();
+    assert_eq!(p.result, Err(ServiceError::Push(-110)));
+    let starts = h
+        .gpu
+        .pushes
+        .iter()
+        .filter(|p| **p == Push::Replay(Replay::Start))
+        .count();
+    assert_eq!(starts, 2);
+    assert_eq!(p.replays as usize, starts);
+    assert_eq!(h.st.stats.replays, 2);
 }
 
 /// A fault whose PTE became valid before the cancel (a stale one) is replayed, not cancelled: only what comes back
@@ -1336,6 +1380,62 @@ fn a_buffer_flush_skips_every_entry_and_replays() {
     );
     assert_eq!(h.gpu.pushes, [Push::Replay(Replay::Start)]);
     assert!(h.gpu.mem.iter().all(|e| e[7] >> 31 == 0));
+}
+
+/// A release flush that failed or could not run stays owed: the next pass flushes before it reads an entry, so no
+/// packet of the released instance block reaches a channel that reuses it, and while the flush fails the pass reads
+/// nothing and the flush stays owed.
+#[test]
+fn an_owed_release_flush_runs_before_the_pass_reads_an_entry() {
+    // the released channel's instance block, already registered again by a new channel
+    let mut h = Harness::new(16, vec![entry(KNOWN, PDB)]);
+    for i in 0..3 {
+        h.gpu
+            .report(pending(i, KNOWN, 0x1000 * u64::from(i + 1), WRITE), 0);
+    }
+    // the release could not flush (no channel to push the replay)
+    h.gpu.locked(|_, l| owe_flush(l, &mut h.st));
+    // the owed flush fails: the pass ends there, reads no entry, and the flush stays owed
+    h.gpu.fail_pushes = true;
+    let p = h.pass();
+    assert_eq!(p.result, Err(ServiceError::Push(-110)));
+    assert_eq!((p.fetched, p.batches), (0, 0));
+    assert!(h.st.flush_owed);
+    assert_eq!(h.st.stats.errors, 1);
+    // the flush succeeds on the next pass: every stale entry skipped, one replay START, nothing cancelled
+    h.gpu.fail_pushes = false;
+    h.gpu.pushes.clear();
+    let p = h.pass();
+    assert_eq!(p.result, Ok(()));
+    assert!(!h.st.flush_owed);
+    assert_eq!((p.fetched, p.replays), (0, 1));
+    assert_eq!(h.gpu.get, 3);
+    assert_eq!(h.gpu.pushes, [Push::Replay(Replay::Start)]);
+    assert!(h.gpu.cancelled.is_empty());
+    // with faults left after it, the owed flush's replay is counted beside the pass's own
+    h.gpu.locked(|_, l| owe_flush(l, &mut h.st));
+    h.gpu.fault(pending(9, UNKNOWN, 0x9000, WRITE), 0);
+    h.gpu.pushes.clear();
+    let p = h.pass();
+    assert_eq!(p.result, Ok(()));
+    assert!(!h.st.flush_owed);
+    let starts = h
+        .gpu
+        .pushes
+        .iter()
+        .filter(|p| **p == Push::Replay(Replay::Start))
+        .count();
+    assert_eq!(p.replays as usize, starts);
+    assert!(p.replays >= 2);
+    // a failed release flush is owed too; a completed one clears it
+    h.gpu.fail_pushes = true;
+    let (st, w) = (&mut h.st, &mut *h.w);
+    assert!(h.gpu.locked(|g, l| buffer_flush(g, l, st, w)).is_err());
+    assert!(h.st.flush_owed);
+    h.gpu.fail_pushes = false;
+    let (st, w) = (&mut h.st, &mut *h.w);
+    h.gpu.locked(|g, l| buffer_flush(g, l, st, w)).unwrap();
+    assert!(!h.st.flush_owed);
 }
 
 /// A full buffer drops faults and sets OVERFLOW; the uTLBs keep them; the servicer's GET writes clear OVERFLOW and its
@@ -2116,4 +2216,26 @@ fn poller_safe_accepts_only_poller_locks() {
     ] {
         assert!(!poller_safe(&[l]), "{l:?}");
     }
+}
+
+#[test]
+fn a_va_space_key_names_its_pdb_with_the_aperture() {
+    for aperture in [PhysAperture::Vid, PhysAperture::Sys] {
+        let pdb = Phys {
+            address: 0x5_e95a_d000,
+            aperture,
+        };
+        let key = va_space_key(pdb);
+        assert_eq!(va_space_pdb(key), pdb);
+    }
+    // the same address in the two apertures is two VA spaces
+    let at = |aperture| {
+        va_space_key(Phys {
+            address: 0x1000,
+            aperture,
+        })
+    };
+    assert_ne!(at(PhysAperture::Vid), at(PhysAperture::Sys));
+    // a system-memory root keeps its address as its name, as the table's callers had it
+    assert_eq!(at(PhysAperture::Sys), 0x1000);
 }
