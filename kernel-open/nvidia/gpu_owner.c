@@ -23,6 +23,7 @@
 #include <linux/firmware.h>
 #include <crypto/hash.h>
 #include "firmware_store.h"
+#include "nv_rs_trace_emit.h"
 #include "clock_store_adapter.h"
 #include "nv_rs_wq.h"
 #include "pci_adapter.h"
@@ -1754,6 +1755,7 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
         owner->runtime_hshub_state = 0;
         WRITE_ONCE(owner->runtime_hshub_req, false);
         spin_unlock(&owner->runtime_hshub_spin);
+        (void)NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000, "HSHUB reprogram by the runtime thread");
         return -ETIMEDOUT;
     }
     spin_unlock(&owner->runtime_hshub_spin);
@@ -1814,17 +1816,18 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     spin_unlock(&owner->runtime_gr_reset_spin);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(5000));
-    if (left == 0) {
+    if (NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000, "GR reset by the runtime thread")) {
         /* Cancel unstarted work so the worker never executes a stale GR reset
          * after recovery has timed out. If the worker already claimed the
          * request (state == 2), drain it before returning. */
         if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 0) == 1) {
             mutex_unlock(&owner->runtime_gr_reset_lock);
-            return -ETIMEDOUT;
+            return -ETIMEDOUT; /* silent-ok: the enclosing NV_RS_WAIT_TIMEOUT reported it */
         }
         left = wait_for_completion_timeout(&owner->runtime_gr_reset_done,
                                            msecs_to_jiffies(5000));
-        if (left == 0) {
+        if (NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000,
+                               "end of the GR reset the runtime thread already started")) {
             /* The runtime worker already claimed this reset (`state == 2`) and
              * still owns GR0 hardware; report -EINPROGRESS so callers distinguish
              * an in-flight runtime reset from an unstarted/cancelled -ETIMEDOUT. */
@@ -2336,9 +2339,11 @@ void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner)
 
 bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
 {
-    if (!wait_event_timeout(owner->diagnostic_wait,
-                            nv_rs_gpu_owner_trylock_diagnostic_open(owner),
-                            msecs_to_jiffies(timeout_ms)))
+    if (NV_RS_WAIT_TIMEOUT("nvidia_rs",
+                           !wait_event_timeout(owner->diagnostic_wait,
+                                               nv_rs_gpu_owner_trylock_diagnostic_open(owner),
+                                               msecs_to_jiffies(timeout_ms)),
+                           timeout_ms, "release of the diagnostic open lock"))
         return false;
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
     return true;

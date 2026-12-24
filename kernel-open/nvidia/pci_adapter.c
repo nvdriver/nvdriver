@@ -29,6 +29,7 @@
 #endif
 #endif
 #include "pci_adapter.h"
+#include "nv_rs_trace_emit.h"
 
 /* Linux resource index of GPU BAR `bar`: 0 is BAR0 (registers), 1 is BAR1 (the video memory
  * aperture), 2 is BAR3 (the instance memory window). A 64-bit BAR takes two resource slots, so the
@@ -1807,7 +1808,7 @@ static int nv_rs_pci_quiesce_function(struct pci_dev *pdev)
         command == U16_MAX || (command & PCI_COMMAND_MASTER))
         return -EIO;
     if (!pci_wait_for_pending_transaction(pdev))
-        return -ETIMEDOUT;
+        return NV_RS_FAIL("nvidia_rs", -ETIMEDOUT, "DMA transactions still pending after bus mastering was cleared");
     if (pcie_capability_read_word(pdev, PCI_EXP_DEVSTA, &status) ||
         status == U16_MAX || (status & PCI_EXP_DEVSTA_TRPND))
         return -EIO;

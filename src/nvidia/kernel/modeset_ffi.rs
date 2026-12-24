@@ -1271,10 +1271,18 @@ pub unsafe extern "C" fn nv_rs_modeset_op(
     sp: *mut core::ffi::c_void,
     ops_cmd: *mut core::ffi::c_void,
 ) {
+    if ops_cmd.is_null() {
+        return;
+    }
     unsafe {
-        if ops_cmd.is_null() {
-            return;
-        }
+        modeset_op(sp, ops_cmd);
+        // After the locks: every path, including the display ops answered here, has its status.
+        crate::rmapi_node::note_kernel_op_status(ops_cmd);
+    }
+}
+
+unsafe fn modeset_op(sp: *mut core::ffi::c_void, ops_cmd: *mut core::ffi::c_void) {
+    unsafe {
         // Lock-decoupled `0x00da` SemaphoreSurface fast path (stock OGKM 620.73.04
         // `RMCTRL_FLAGS_NO_API_LOCK | RMCTRL_FLAGS_NO_GPUS_LOCK`): handle
         // `REGISTER_WAITER` (`0x00da0003`), `SET_VALUE` (`0x00da0004`), and

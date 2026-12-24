@@ -4543,9 +4543,7 @@ impl Ga10xGpu {
                 0,
             );
         } else {
-            let boot = self.boot_id();
-            self.mem
-                .bar1_identity(boot, self.gpu_id, &mut self.dyn_bar1)?;
+            crate::ga10x_mem::bar1_identity(self)?;
         }
         self.alloc_gr_global_buffers()?;
         self.device_info()?;

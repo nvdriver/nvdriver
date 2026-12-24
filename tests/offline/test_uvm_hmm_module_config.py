@@ -50,6 +50,12 @@ static int nv_rs_rmapi_owns_standard_nodes(void) { return 0; }
 static u16 nv_rs_device_file_initial_mode(void) { return 0600; }
 static void nv_rs_uvm_set_module_config(u32 bits) { fixture_bits = bits; }
 #define pr_notice(...) (fixture_notices++)
+struct notifier_block { int unused; };
+static struct notifier_block nv_rs_uvm_proc_module_nb;
+static bool nv_rs_uvm_proc_module_nb_registered;
+static int register_module_notifier(struct notifier_block *nb) { (void)nb; return 0; }
+static int unregister_module_notifier(struct notifier_block *nb) { (void)nb; return 0; }
+#define pr_warn(...) ((void)0)
 static int misc_register(struct miscdevice *dev) { (void)dev; return 0; }
 static int sysfs_create_link_nowarn(struct kobject *parent, struct kobject *target, const char *name)
 {
