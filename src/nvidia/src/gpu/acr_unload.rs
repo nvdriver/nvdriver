@@ -741,11 +741,9 @@ where
     Ok(if posted? { status } else { acr_load::GENERIC })
 }
 
-/// The register work of PMU PostUnload `_nv052515rm` (PMU+3a8) on a GV100: it
-/// starts the ROM's PreOS image, which then runs the fan, and leaves it running.
-/// `None`: a GPU flag makes stock leave the PMU alone (a1ab84-a1abdd). GPU+90e and
-/// the high byte of the word GPU+4de4 are not in `Inputs`; the caller has to refuse them.
-///
+/// The register work of PMU PostUnload `_nv052515rm` (PMU+3a8) on a GV100: it starts the ROM's PreOS image, which then
+/// runs the fan, and leaves it running. `None`: a GPU flag makes stock leave the PMU alone (a1ab84-a1abdd). The caller
+/// must refuse other chips, GPU+90e and GPU+4de4's high byte, and wait for bit 8 of `MAILBOX0`: `OK` is only the start.
 /// `descriptor`: `build_preos_desc`. The image may read both buffers after the return.
 #[allow(clippy::too_many_arguments)]
 pub fn gv100_start_preos<S: Services>(

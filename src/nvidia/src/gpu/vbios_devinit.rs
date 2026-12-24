@@ -316,9 +316,8 @@ pub fn parse_devinit_from_acpi_rom(rom: &[u8]) -> Result<DevinitImage, Error> {
     parse_devinit_from_rom_impl(rom, true)
 }
 
-/// Parses the ROM's PreOS image, which runs the board while no driver does:
-/// application 1, target 1 (`_nv037435rm` 263903-26394d, `_nv060132rm`). It has
-/// no tables and no scripts (`_nv060141rm`). `None`: the ROM lists none.
+/// Parses the ROM's PreOS image, which runs the board while no driver does: application 1, target 1 (`_nv037435rm`
+/// 263903-26394d, `_nv060132rm`). It has no tables and no scripts (`_nv060141rm`). `None`: the ROM lists none.
 pub fn parse_preos_from_rom(rom: &[u8]) -> Result<Option<DevinitImage>, Error> {
     Ok(find_pmu_ucode(rom, false, 1)?.map(|(image, ..)| image))
 }
@@ -370,8 +369,8 @@ fn find_pmu_ucode(
     if tbl_ver != 1 || tbl_hs < 6 || tbl_es < 6 || tbl_ec == 0 {
         return Err(Error::NoPmuLookupTable);
     }
-    let mut desc_off = None;
-    // As in stock, rows that cannot be read (the tail) are skipped (2622ae) and the last match counts (263946, 263ada).
+    let mut found = None;
+    // As in stock: a row past the ROM's end is skipped (2622ae), an unreadable image fails (263958), the last counts.
     let rows = (rom.len() + tbl_es).saturating_sub(tbl_off + tbl_hs + 6) / tbl_es;
     for i in 0..tbl_ec.min(rows) {
         let eoff = i
@@ -384,12 +383,17 @@ fn find_pmu_ucode(
             .ok_or(Error::Truncated)?;
         let data_off = rd32(rom, eoff.checked_add(2).ok_or(Error::Truncated)?)? as usize;
         if app_id == app && tgt_id == 1 {
-            desc_off = Some(logical_to_rom(data_off, img0_len, uefi_skip));
+            found = Some(read_pmu_ucode(
+                rom,
+                logical_to_rom(data_off, img0_len, uefi_skip),
+            )?);
         }
     }
-    let Some(desc_off) = desc_off else {
-        return Ok(None);
-    };
+    Ok(found.map(|(image, interface_off)| (image, interface_off, img0_len, uefi_skip)))
+}
+
+/// The image behind one row of the PMU table, and its interface offset.
+fn read_pmu_ucode(rom: &[u8], desc_off: usize) -> Result<(DevinitImage, u32), Error> {
     let stored_sz = rd32(rom, desc_off)?;
     if stored_sz == 0 || (stored_sz & 1) != 0 {
         return Err(Error::BadUcodeDesc);
@@ -418,7 +422,7 @@ fn find_pmu_ucode(
     if ucode_end > rom.len() || imem_rom_end > rom.len() || dmem_rom_end > rom.len() {
         return Err(Error::Truncated);
     }
-    Ok(Some((
+    Ok((
         DevinitImage {
             ucode_rom_offset,
             entry,
@@ -439,9 +443,7 @@ fn find_pmu_ucode(
             scripts_size: 0,
         },
         interface_off,
-        img0_len,
-        uefi_skip,
-    )))
+    ))
 }
 
 fn parse_devinit_from_rom_impl(rom: &[u8], honor_npde: bool) -> Result<DevinitImage, Error> {
@@ -1847,7 +1849,6 @@ mod tests {
         let rom = rom_with_pmu_table(&[(1, 0, 0x5f0), (4, 1, 0x5f0), (1, 1, 0x200)]);
         let preos = parse_preos_from_rom(&rom).unwrap().unwrap();
         assert_eq!((preos.ucode_rom_offset, preos.entry), (0x230, 0x1234));
-
         // `_nv060141rm`: both buffers zeroed to 256 bytes, code and data only.
         let (mut code, mut data) = (vec![0xa5; 0x400], vec![0xa5; 0x400]);
         let packed = pack_devinit_buffers(&rom, &preos, &mut code, &mut data).unwrap();
@@ -1856,7 +1857,6 @@ mod tests {
             b[..at] == vec![byte; at] && b[at..] == vec![0; b.len() - at]
         };
         assert!(split(&code[..0x300], 0x2f0, 0xc0) && split(&data[..0x100], 0xc0, 0xda));
-
         // `_nv060122rm`: words +20 to +48 of the descriptor.
         let desc = build_preos_desc(&packed, preos.entry, 0x1_2345_6000, 0x2_3456_7000);
         let mut expected = build_pmu_bl_desc(&packed, 0x1_2345_6000, 0x2_3456_7000);
@@ -1875,10 +1875,14 @@ mod tests {
         assert_eq!(parse_devinit_from_rom(&rom), Err(Error::NoDevinitEntry));
         assert_eq!(parse_preos_from_rom(&rom[..0x5df]), Err(Error::Truncated));
         assert_eq!(parse_preos_from_rom(&[0; 0x40]), Err(Error::NoBitHeader));
-        // The last of several entries counts, and rows past the end of the ROM are skipped.
-        let mut rom = rom_with_pmu_table(&[(1, 1, 0x5f0), (1, 1, 0x200)]);
+        // Rows past the end of the ROM are skipped. Of several entries the last counts, but all must be readable.
+        let mut rom = rom_with_pmu_table(&[(1, 1, 0x1d0), (1, 1, 0x200)]);
+        rom.copy_within(0x200..0x230, 0x1d0);
         rom[0x103] = 255;
-        assert_eq!(parse_preos_from_rom(&rom).unwrap().unwrap().entry, 0x1234);
+        let preos = parse_preos_from_rom(&rom).unwrap().unwrap();
+        assert_eq!(preos.ucode_rom_offset, 0x230);
+        rom[0x10a] = 1; // The first entry's offset, now 0x1_01d0.
+        assert_eq!(parse_preos_from_rom(&rom), Err(Error::Truncated));
     }
 
     #[test]

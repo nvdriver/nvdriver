@@ -308,7 +308,6 @@ fn gv100_preos_image_starts_like_devinit_but_is_left_running() {
         assert!(falcon.byte_3a7 && falcon.byte_3aa);
         status
     };
-
     let mut io = gp104_cold_pmu();
     io.reads.insert(0x13_7650, vec![0x8000_0001]);
     let mut pmu = PmuState {
@@ -325,14 +324,12 @@ fn gv100_preos_image_starts_like_devinit_but_is_left_running() {
     assert_eq!(io.trace.last().unwrap(), "w:10a100:22");
     assert_eq!((pmu.saved_mailbox, pmu.word_f60), (Some(0x300), 0xc));
     assert!(pmu.byte_42f && pmu.dma_addresses_published && !pmu.stop_confirmed);
-
     // A waiting launch does the same up to the start, then waits and clears.
     let mut waiting = gp104_cold_pmu();
     run(&mut waiting, &mut PmuState::default(), false).unwrap();
     let (start, end) = waiting.trace.split_at(io.trace.len() - 5);
     assert_eq!(start, &io.trace[5..]);
     assert_eq!(end.join(" "), "ts:0:0 r:10a100:32 w:10a004:10");
-
     for (key, value) in [("g69e4", "1"), ("g4de4", "1"), ("g915", "0"), ("g918", "1")] {
         let mut io = gp104_cold_pmu();
         io.inputs.insert(key.into(), value.into());
