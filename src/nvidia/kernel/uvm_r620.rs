@@ -126,6 +126,9 @@ struct SlotState {
     v3: bool,
     /// The UVM kernel channel's USERD is in video memory (`uvm_kchan::userd_in_video`): pushes need the GPU's memory.
     userd_vram: bool,
+    /// The GPU's teardown has begun ([`close`]): no pass takes it any more, though the buffer stays published until
+    /// [`unlink`] or [`abandon`] withdraws it.
+    closed: bool,
 }
 
 impl SlotState {
@@ -137,6 +140,7 @@ impl SlotState {
         svc: ptr::null_mut(),
         v3: false,
         userd_vram: false,
+        closed: false,
     };
 }
 
@@ -673,7 +677,7 @@ fn poll(vram: bool, uvm_held: bool) -> u32 {
     for slot in SLOTS.iter().filter(|s| s.used.load(Ordering::Acquire)) {
         let gpu_id = slot.gpu_id.load(Ordering::Relaxed);
         let st = state(&lock, slot);
-        if st.svc.is_null() || st.userd_vram != vram {
+        if !takes_pass(st, vram) {
             continue;
         }
         // defensive: `push_on` revokes at once when it breaks the channel; a GPU disabled another way must not keep
@@ -715,6 +719,26 @@ fn poll(vram: bool, uvm_held: bool) -> u32 {
         }
     }
     fetched
+}
+
+/// Whether [`poll`] with `vram` passes the GPU of `st`: a servicer, not yet closed for teardown, and USERD where
+/// `vram` says.
+fn takes_pass(st: &SlotState, vram: bool) -> bool {
+    !st.svc.is_null() && !st.closed && st.userd_vram == vram
+}
+
+/// First of the GPU's teardown (`Ga10xGpu::teardown`, `quarantine_skipped_teardown`), with the GPU already `ENDING`
+/// and before its channels fail or its firmware clients go: a pass in progress ends before, none starts after, and
+/// the pageable-fault service is off. Before this split a pass ran only on an `ACTIVE` GPU under the RM API node lock,
+/// which the teardown holds; a pass without that lock needs the same cut. The buffer stays published and registered:
+/// [`unlink`] stops and unregisters it, [`abandon`] keeps a leaked one's pages.
+#[inline(never)]
+pub(crate) fn close(g: &Ga10xGpu) {
+    let lock = FaultService::lock();
+    if let Some(slot) = slot_of(g.gpu_id) {
+        hmm_off(slot);
+        state(&lock, slot).closed = true;
+    }
 }
 
 /// [`poll`] of the GPUs whose pushes need the GPU's memory: the fault poll worker calls it under the RM API node lock
@@ -1041,6 +1065,31 @@ mod tests {
             withdraw(slot);
             assert!(slot_of(g.gpu_id).is_none());
             assert!(channel_retained(g, 1, 3, 0xb000), "no buffer: the registration goes on without a table");
+        });
+    }
+
+    /// A GPU whose teardown has begun gets no further pass, with or without the RM API node lock, while its buffer stays
+    /// published for `unlink`.
+    #[test]
+    fn a_closed_slot_takes_no_pass() {
+        crate::ga10x_objects::tests::with_ram_backed_test_gpu(0x0007_0095, 0x8a0_0000, 64, false, |g| {
+            // SAFETY: as in `a_reused_gr_token_owes_the_old_channels_flush`.
+            let svc = Heap::into_raw(unsafe { Heap::<Service>::zeroed() }.unwrap());
+            let slot = publish(g, svc);
+            {
+                let lock = FaultService::lock();
+                assert!(takes_pass(state(&lock, slot), false));
+                assert!(!takes_pass(state(&lock, slot), true));
+            }
+            close(g);
+            {
+                let lock = FaultService::lock();
+                assert!(!takes_pass(state(&lock, slot), false));
+            }
+            assert!(!gpu_hmm(g.gpu_id));
+            assert!(slot_of(g.gpu_id).is_some(), "still published for unlink");
+            withdraw(slot);
+            assert!(slot_of(g.gpu_id).is_none());
         });
     }
 }
