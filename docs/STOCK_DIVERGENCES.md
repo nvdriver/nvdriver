@@ -465,6 +465,22 @@ a new entry starts at SD-26.
 - **Code:** `fbpa_ecc_count` in `src/nvidia/src/gpu/hbm_clock.rs`, `update_live_ecc_snapshot` in `rmapi/gpu.rs`.
 - **Status:** open.
 
+### SD-125: some of the GV100 driver's own memory can lie on a retired page
+- **Stock:** `_nv043851rm` loads the list while it builds the heap (`4d060c`), gives it to the page allocator (`4d0720`)
+  and allocates each other listed page inside the heap at its address (`4d07b8`, `_nv035539rm`; not if `_nv031447rm`
+  counts several GPUs, probably linked ones). A page that cannot be allocated is logged and left out (`72de20`).
+- **nvdriver:** the client heap and the runtime window (`alloc_vram`, `alloc_vram_pt_tracked`, `alloc_pt_page`) go around
+  the pages. Two places do not: the top 48 MiB, laid out at the first open before the list is read (`compute_placement`:
+  WPR, PMU, BAR1 and BAR2 memory; `nvenc_ucode_vram`: the NVENC image at a fixed address), and the UVM bridge window
+  (`uvm_pma_window=1`), handed out without a look at the list. On Maxwell and Pascal only the client heap has the list.
+- **Why:** the first-open layout has few free ranges and needs consecutive BAR1 pages; the bridge window is off by default.
+- **Stock's likely reason:** guess: one heap serves clients and driver, so one reservation covers both.
+- **Suspect it when:** a board with retired pages fails its first open, or has BAR1, BAR2 or PMU faults or double-bit
+  errors in the top 48 MiB, or a UVM bridge client gets a retired page.
+- **Code:** `src/nvidia/src/mmu/vram.rs` (`RetiredPages`, `uvm_pma_layout`), `src/nvidia/src/mmu/placement.rs`
+  (`InternalHeap`), `apply_gv100_retired_pages` in `src/nvidia/kernel/rmapi_node.rs`, `nvenc_ucode_vram` in `pmu_bringup.rs`.
+- **Status:** open.
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
