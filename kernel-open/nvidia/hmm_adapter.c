@@ -233,7 +233,8 @@ static int nv_rs_hmm_populate_vma(struct vm_area_struct *vma, u64 start, u64 end
     return 0;
 }
 
-int nv_rs_hmm_make_resident_cpu(struct mm_struct *mm, u64 start, u64 length)
+/* [start, start + length) a VMA at a time: each checked as uvm_hmm_vma_is_valid does, and populated when populate */
+static int nv_rs_hmm_vma_walk(struct mm_struct *mm, u64 start, u64 length, bool populate)
 {
     const u64 end = start + length;
     u64 addr = start;
@@ -250,12 +251,22 @@ int nv_rs_hmm_make_resident_cpu(struct mm_struct *mm, u64 start, u64 length)
         vma = find_vma(mm, (unsigned long)addr);
         stop = min(end, vm_end);
         /* hmm_make_resident_cpu: write access on a VM_WRITE VMA; a VM_IO or VM_PFNMAP one is populated for write */
-        err = nv_rs_hmm_populate_vma(vma, addr, stop, writable || special, special);
+        err = populate ? nv_rs_hmm_populate_vma(vma, addr, stop, writable || special, special) : 0;
         if (err)
             return err;
         addr = stop;
     }
     return 0;
+}
+
+int nv_rs_hmm_make_resident_cpu(struct mm_struct *mm, u64 start, u64 length)
+{
+    return nv_rs_hmm_vma_walk(mm, start, length, true);
+}
+
+int nv_rs_hmm_vma_eligible_range(struct mm_struct *mm, u64 start, u64 length)
+{
+    return nv_rs_hmm_vma_walk(mm, start, length, false);
 }
 
 int nv_rs_hmm_range_fault(struct nv_rs_hmm_notifier *notifier, u64 start, u64 npages, bool write, u64 *pfns,
@@ -380,6 +391,11 @@ int nv_rs_hmm_vma_check(struct mm_struct *mm, u64 addr, u64 *vm_start, u64 *vm_e
 }
 
 int nv_rs_hmm_make_resident_cpu(struct mm_struct *mm, u64 start, u64 length)
+{
+    return -EOPNOTSUPP;
+}
+
+int nv_rs_hmm_vma_eligible_range(struct mm_struct *mm, u64 start, u64 length)
 {
     return -EOPNOTSUPP;
 }

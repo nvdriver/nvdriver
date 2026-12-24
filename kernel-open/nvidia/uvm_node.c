@@ -78,7 +78,8 @@ extern int nv_rs_uvm_file_ioctl(void *file, u32 command, u8 *block, size_t lengt
                                 bool mm_same, void *mm_other, bool mm_live,
                                 struct nv_rs_external_map_diagnostic *diagnostic, bool rm_lock_held);
 extern int nv_rs_uvm_file_tools_copy(void *file, u32 command, u8 *block, size_t length);
-extern u32 nv_rs_uvm_file_semaphore_release(void *file, u64 addr, u32 payload);
+extern u64 nv_rs_uvm_file_semaphore_serial(void *file, u64 addr);
+extern u32 nv_rs_uvm_file_semaphore_release(void *file, u64 addr, u32 payload, u64 serial);
 extern bool nv_rs_uvm_file_mm_enabled(void *file);
 extern bool nv_rs_uvm_file_pageable_access(void *file);
 extern bool nv_rs_uvm_file_is_mm(void *file);
@@ -2939,12 +2940,15 @@ static u32 nv_rs_uvm_errno_status(int err)
  * uvm_va_space_mm_or_current_retain_lock does it; then the type check's VMA half (uvm_is_valid_vma_range), and the
  * migration (uvm_migrate's single HMM pass, uvm_hmm_migrate_ranges): to the CPU when the destination is the CPU or
  * pageable migrations are off (uvm_migrate.c:992-995; nvidia_rs's pageable.migrations_enabled is uvm_hmm_migration).
- * A GPU destination with migration on is not moved here yet: its pages move at their first GPU fault until H4f-2
- * (stock divergence SD-172, which also lists what may change between the checks and this). HMM migration is
- * synchronous (uvm_hmm.c:3316-3318), so the semaphore of an asynchronous one is released after it, if it went well
- * (uvm_migrate.c:1024-1031); its pool was checked under the locks, and one freed since gives NV_ERR_INVALID_ADDRESS.
- * The status replaces the one the ioctl wrote. */
-static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, size_t size, bool to_gpu)
+ * A GPU destination with migration on is not moved here yet: its VMAs get the same checks, without a page populated
+ * (a page already in the GPU's memory stays there), and its pages move at their first GPU fault until H4f-2 (stock
+ * divergence SD-172, which also lists what may change between the checks and this, and that the semaphore then
+ * signals the accepted request, not GPU residency). HMM migration is synchronous (uvm_hmm.c:3316-3318), so the
+ * semaphore of an asynchronous one is released after it, if it went well (uvm_migrate.c:1024-1031), and only in the
+ * pool allocation the ioctl checked (sema_serial, read before its locks went): a pool freed since gives
+ * NV_ERR_INVALID_ADDRESS, also when another one took its place. The status replaces the one the ioctl wrote. */
+static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, size_t size, bool to_gpu,
+                                     u64 sema_serial)
 {
     struct mm_struct *mm;
     u64 base, length, sema;
@@ -2968,7 +2972,7 @@ static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, s
         else if (!to_gpu || !nv_rs_uvm_hmm_migration)
             err = nv_rs_hmm_make_resident_cpu(mm, base, length);
         else
-            err = 0;
+            err = nv_rs_hmm_vma_eligible_range(mm, base, length);
         mmap_read_unlock(mm);
         nv_rs_uvm_mm_release(handle);
     }
@@ -2976,7 +2980,7 @@ static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, s
     /* UVM_MIGRATE_FLAG_ASYNC is bit 0 */
     if (st == 0 && (flags & 1) && sema) {
         mutex_lock(&nv_rs_uvm_lock);
-        st = nv_rs_uvm_file_semaphore_release(handle->state, sema, payload);
+        st = nv_rs_uvm_file_semaphore_release(handle->state, sema, payload, sema_serial);
         mutex_unlock(&nv_rs_uvm_lock);
     }
     memcpy(buf + NV_RS_UVM_MIGRATE_STATUS, &st, sizeof(st));
@@ -3087,6 +3091,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
     u8 stack_buf[128];
     u8 *buf = NULL;
     int route, rc = 0;
+    u64 sema_serial = 0;
     struct nv_rs_external_map_diagnostic diagnostic = { 0 };
 
     if (!handle)
@@ -3172,6 +3177,15 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         handle->mm = current->mm;
         register_mm = nv_rs_uvm_file_pageable_access(handle->state) ? current->mm : NULL;
     }
+    /* the pool allocation a deferred pageable UVM_MIGRATE checked its semaphore in (semaphoreAddress at 0x28) */
+    if ((rc == NV_RS_UVM_PAGEABLE_MIGRATE_CPU || rc == NV_RS_UVM_PAGEABLE_MIGRATE_GPU) &&
+        size >= NV_RS_UVM_MIGRATE_PARAMS_SIZE) {
+        u64 sema;
+
+        memcpy(&sema, buf + 40, sizeof(sema));
+        if (sema)
+            sema_serial = nv_rs_uvm_file_semaphore_serial(handle->state, sema);
+    }
     /* Resolve the per-file layout under the lock, then read the final status after tools copy. */
     log_runtime = nv_rs_runtime_engines();
     if (log_runtime)
@@ -3202,7 +3216,7 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         rc = nv_rs_uvm_file_tools_copy(handle->state, cmd, buf, size);
     /* and a UVM_MIGRATE over pageable memory, which takes the mmap_lock */
     if (rc == NV_RS_UVM_PAGEABLE_MIGRATE_CPU || rc == NV_RS_UVM_PAGEABLE_MIGRATE_GPU)
-        rc = nv_rs_uvm_hmm_migrate_api(handle, buf, size, rc == NV_RS_UVM_PAGEABLE_MIGRATE_GPU);
+        rc = nv_rs_uvm_hmm_migrate_api(handle, buf, size, rc == NV_RS_UVM_PAGEABLE_MIGRATE_GPU, sema_serial);
     if (log_runtime) {
         u32 rm_st = 0;
         if (have_status)

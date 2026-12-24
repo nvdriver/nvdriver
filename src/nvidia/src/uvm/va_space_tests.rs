@@ -1460,6 +1460,33 @@ fn a_pageable_migrate_needs_the_mm_pageable_access_and_no_range() {
         0
     );
     assert_eq!(mock.taken(), ["defer_pageable_migrate false"]);
+    // to a GPU with a VA space: the kernel side again, told that the destination is a GPU
+    let mut reg_gpu = [0u8; 0x28];
+    reg_gpu[0..16].copy_from_slice(&UUID_A);
+    put32(&mut reg_gpu, 0x18, 0xffff_ffff);
+    let mut reg_vas = [0u8; 0x20];
+    reg_vas[0..16].copy_from_slice(&UUID_A);
+    put32(&mut reg_vas, 0x10, 3);
+    put32(&mut reg_vas, 0x14, 0x10);
+    put32(&mut reg_vas, 0x18, 0x20);
+    for (command, block, status_at) in [
+        (ioctl::UVM_REGISTER_GPU, &mut reg_gpu[..], 0x24),
+        (ioctl::UVM_REGISTER_GPU_VASPACE, &mut reg_vas[..], 0x1c),
+    ] {
+        assert_eq!(
+            target.ioctl(&MM_ENV, &mut mock, command, block, false, None, None, false),
+            Ok(0)
+        );
+        assert_eq!(ioctl::get32(block, status_at), 0);
+    }
+    mock.taken();
+    mig[16..32].copy_from_slice(&UUID_A);
+    assert_eq!(
+        pageable_migrate(&mut target, &mut mock, &MM_ENV, &mut mig),
+        0
+    );
+    assert_eq!(mock.taken(), ["defer_pageable_migrate true"]);
+    mig[16..32].copy_from_slice(&CPU_UUID);
     // the mm released: no HMM any more
     target.mm_shutdown(&mut mock).unwrap();
     mock.taken();
