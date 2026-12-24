@@ -82,6 +82,11 @@ impl Gp104Topology {
         let selected = config & 7 == instance || (config >> 8) & 7 == instance;
         0x03e0 | u16::from(graphics) | (u16::from(shared || selected) << 1)
     }
+
+    /// The same copy engines as a map, with those on the graphics run list as the graphics ones.
+    pub(crate) fn mapping(self) -> CeMapping {
+        CeMapping::from_present_mask(self.present.into(), self.graphics.into())
+    }
 }
 
 impl Gp104Topology {
