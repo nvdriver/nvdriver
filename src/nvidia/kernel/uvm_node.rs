@@ -7441,6 +7441,15 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_tlb_invalidate(gpu_id: u32) -> bool {
     crate::ga10x::get(gpu_id).is_some_and(|g| g.mem.fb_flush().is_ok() & g.mem.tlb_invalidate(0).is_ok())
 }
 
+/// HMM: the end of `gpu_id` has begun (or it is gone), so no later [`nv_rs_uvm_hmm_tlb_invalidate`] of it can be
+/// confirmed: the CPU invalidation callback stops waiting and leaves the pages held (`nv_rs_uvm_hmm_invalidate`).
+/// Takes no lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_hmm_gpu_ending(gpu_id: u32) -> bool {
+    !crate::ga10x::published(gpu_id)
+}
+
 /// HMM H3c: before the fault worker takes `nv_rs_hmm_lock`, the 4 KiB table that will hold the PTE of `address`
 /// exists (an invalid PTE written there), so mapping the page under that lock allocates nothing: an allocation could
 /// reclaim into the HMM invalidation callback, which takes the lock.

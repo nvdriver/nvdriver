@@ -6030,6 +6030,17 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     None
 }
 
+/// Whether `gpu_id` is published, as [`get`] finds it: false from the moment its end begins (`ENDING`, before its
+/// video memory and its record go), so a caller learns that without taking a reference to the record.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn published(gpu_id: u32) -> bool {
+    SLOTS.iter().any(|s| {
+        s.state.load(Ordering::Acquire) == ACTIVE
+            && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+            && !s.gpu.load(Ordering::Relaxed).is_null()
+    })
+}
+
 /// A new RUSD session for `gpu_id`: its buffer was just linked to a GSP-RM, whose values replace any earlier ones.
 /// Called under the RM API node's lock, as the hwmon poll that reads the buffer.
 pub(crate) fn rusd_session_begin(gpu_id: u32) {
