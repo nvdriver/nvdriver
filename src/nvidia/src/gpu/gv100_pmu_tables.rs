@@ -261,8 +261,8 @@ impl<'a> Vbios<'a> {
 
     fn thermal_channel_tables(&self, token: usize) -> Option<ThermChannelTables<'a>> {
         Some(ThermChannelTables {
-            channels: self.thermal_rows(token, 0x48, 9, 5)??,
-            adjustments: self.thermal_rows(token, 0x4c, 4, 5)?,
+            channels: self.p_v1_rows(token, 0x48, 9, 5)??,
+            adjustments: self.p_v1_rows(token, 0x4c, 4, 5)?,
         })
     }
 
@@ -275,21 +275,34 @@ impl<'a> Vbios<'a> {
         Some(Gv100ThermalDeviceCandidates { devices })
     }
 
-    fn thermal_device_table(&self) -> Option<(usize, RomRows<'a>)> {
-        let mut read = |at| self.rom.get(at).copied();
-        let directory = self.directory.validate(&mut read, self.rom.len())?;
-        // _nv037435rm only stores thermal pointers after a successful unpack.
-        // Refuse an inadmissible final entry here (SD-86/87). The 18-dword
-        // layout omits both channel and adjustment pointers.
-        let (token, size) =
-            directory.find_last_token(&mut read, self.rom.len(), (BitTokenId::Perf, 2))?;
-        if size < 0x50 {
-            return None;
-        }
-        Some((token, self.thermal_rows(token, 0x14, 4, 3)??))
+    /// Opens the v1 Fan Policy ROM table through the checked last BIT P v2
+    /// token. The returned view describes candidates for host inspection.
+    #[cfg(not(target_os = "none"))]
+    pub fn gv100_fan_policy_candidates(&self) -> Option<Gv100FanPolicyCandidates<'a>> {
+        // _nv037435rm: the 24-dword layout first includes slot 0x5c.
+        // Stock divergence SD-94: require the full admitted token and table.
+        let token = self.checked_last_perf_token(0x60)?;
+        let rows = self.p_v1_rows(token, 0x5c, 4, 33)??;
+        Some(Gv100FanPolicyCandidates { rows })
     }
 
-    fn thermal_rows(
+    fn thermal_device_table(&self) -> Option<(usize, RomRows<'a>)> {
+        // The 18-dword layout omits both channel and adjustment pointers.
+        let token = self.checked_last_perf_token(0x50)?;
+        Some((token, self.p_v1_rows(token, 0x14, 4, 3)??))
+    }
+
+    fn checked_last_perf_token(&self, min_size: usize) -> Option<usize> {
+        let mut read = |at| self.rom.get(at).copied();
+        let directory = self.directory.validate(&mut read, self.rom.len())?;
+        // _nv037435rm stores table pointers only after a successful unpack.
+        // Refuse an inadmissible final entry (SD-86/87).
+        let (token, size) =
+            directory.find_last_token(&mut read, self.rom.len(), (BitTokenId::Perf, 2))?;
+        (size >= min_size).then_some(token)
+    }
+
+    fn p_v1_rows(
         &self,
         token: usize,
         slot: usize,
@@ -304,7 +317,7 @@ impl<'a> Vbios<'a> {
         if table[0] & 0xf0 != 0x10 {
             return None;
         }
-        // Stock divergence SD-91: require complete, non-overlapping declared rows.
+        // Stock divergences SD-91 and SD-94: require complete declared rows.
         RomRows::new(table, 3, 2, min_header, min_stride).map(Some)
     }
 
@@ -342,6 +355,52 @@ impl<'a> Vbios<'a> {
             return None;
         }
         self.rom.get(offset..)
+    }
+}
+
+/// Initial fields of a GV100 fan policy at its original ROM ordinal.
+#[cfg(not(target_os = "none"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Gv100FanPolicyCandidate {
+    pub cooler_slot: u8,
+    /// An explicit thermal channel. The short formats and 0xff leave it open.
+    pub thermal_channel_slot: Option<u8>,
+    pub sampling_period_ms: u16,
+    pub use_pwm: bool,
+}
+
+#[cfg(not(target_os = "none"))]
+pub struct Gv100FanPolicyCandidates<'a> {
+    rows: RomRows<'a>,
+}
+
+#[cfg(not(target_os = "none"))]
+impl Gv100FanPolicyCandidates<'_> {
+    /// Returns a type-1 policy candidate in the E32 window. The referenced
+    /// cooler and channel need independent resolution before use.
+    pub fn candidate_at(&self, slot: u8) -> Option<Gv100FanPolicyCandidate> {
+        if u32::from(slot) >= u32::BITS {
+            return None;
+        }
+        let row = self.rows.at(usize::from(slot))?;
+        let &[kind, flags, cooler_slot] = row.first_chunk()?;
+        // _nv013030rm keeps type 1 and reads the channel byte only beyond 53.
+        let sampling_period_ms = le::idx::u16(row, 3);
+        let thermal_channel_slot = match row.get(53).copied() {
+            None | Some(0xff) => None,
+            Some(channel) if u32::from(channel) < u32::BITS => Some(channel),
+            Some(_) => return None,
+        };
+        // _nv027115rm checks the cooler reference and nonzero sample period.
+        if kind != 1 || u32::from(cooler_slot) >= u32::BITS || sampling_period_ms == 0 {
+            return None;
+        }
+        Some(Gv100FanPolicyCandidate {
+            cooler_slot,
+            thermal_channel_slot,
+            sampling_period_ms,
+            use_pwm: flags & 1 == 0,
+        })
     }
 }
 

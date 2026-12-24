@@ -841,6 +841,15 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PerfGroupTable::fan_coolers_built`).
 - **Status**: Open.
 
+### SD-94 — Fan Policy ROM inspection preflights the last token and entire table
+
+- **Stock**: 580.178.04 `_nv037435rm` updates the Fan Policy pointer after successful token unpack. `_nv013030rm` walks v1 rows individually, skipping types other than 1.
+- **nvdriver**: The host view requires an admissible final BIT P v2 entry and the full declared table extent before inspecting a policy. Candidates are limited to E32 slots and references. The normal stock construction and controller checks are outside this view.
+- **Why**: A malformed final token or truncated declaration cannot supply an authoritative policy candidate. Keeping raw references bounded lets callers check them independently.
+- **Suspect it when**: The checked host view refuses a malformed token or table whose earlier bytes contain a type-1 policy.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::gv100_fan_policy_candidates`).
+- **Status**: Open.
+
 ## VBIOS thermal channel admission
 
 ### SD-91 — Thermal ROM selection requires disjoint, complete table rows
@@ -850,7 +859,7 @@ a new entry starts at SD-26.
 - **Why**: The slot selector must establish each row's byte span before using it as a source of GPU bounds and calibration.
 - **Stock's likely reason**: The existing firmware reader checks individual format reads as objects are constructed.
 - **Suspect it when**: A truncated or overlapping thermal table makes checked device-0 slot selection unavailable.
-- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::thermal_rows`).
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::p_v1_rows`).
 - **Status**: Open.
 
 ## PMGR power policy

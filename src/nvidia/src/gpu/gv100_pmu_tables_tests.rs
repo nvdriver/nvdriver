@@ -586,6 +586,82 @@ fn rom_with_p(p_size: u16) -> Vec<u8> {
 }
 
 #[test]
+fn fan_policy_candidates_keep_declared_slots_and_explicit_channels() {
+    const TABLE: usize = 0x180;
+    let mut rom = rom_with_p(0x60);
+    rom.resize(0x900, 0);
+    rom[11] = rom[..11].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
+    rom[0x9c..0xa0].copy_from_slice(&(TABLE as u32).to_le_bytes());
+    let expected = Gv100FanPolicyCandidate {
+        cooler_slot: 3,
+        thermal_channel_slot: None,
+        sampling_period_ms: 200,
+        use_pwm: true,
+    };
+    for (stride, header) in [(33, 4), (53, 5), (54, 6)] {
+        rom[TABLE..].fill(0);
+        rom[TABLE..TABLE + 4].copy_from_slice(&[0x10, header, stride, 2]);
+        let row = TABLE + usize::from(header) + usize::from(stride);
+        rom[row..row + 5].copy_from_slice(&[1, 0, 3, 0xc8, 0]);
+        if stride == 54 {
+            rom[row + 53] = 0xff;
+        }
+        let vbios = Vbios::new(&rom, 0, 0x900, 0).unwrap();
+        let view = vbios.gv100_fan_policy_candidates().unwrap();
+        assert_eq!(view.candidate_at(0), None);
+        assert_eq!(view.candidate_at(1), Some(expected));
+        assert_eq!(view.candidate_at(2), None);
+    }
+
+    rom[TABLE + 3] = 33;
+    let last = TABLE + 6 + 31 * 54;
+    rom[last..last + 5].copy_from_slice(&[1, 1, 3, 0xc8, 0]);
+    rom[last + 53] = 31;
+    let overflow = last + 54;
+    rom.copy_within(last..last + 54, overflow);
+    let vbios = Vbios::new(&rom, 0, 0x900, 0).unwrap();
+    let view = vbios.gv100_fan_policy_candidates().unwrap();
+    assert_eq!(
+        view.candidate_at(31),
+        Some(Gv100FanPolicyCandidate {
+            thermal_channel_slot: Some(31),
+            use_pwm: false,
+            ..expected
+        })
+    );
+    assert_eq!(view.candidate_at(32), None);
+
+    for (field, invalid) in [(0, 2), (2, 32), (3, 0), (53, 32)] {
+        let saved = rom[last + field];
+        rom[last + field] = invalid;
+        let vbios = Vbios::new(&rom, 0, 0x900, 0).unwrap();
+        assert_eq!(
+            vbios
+                .gv100_fan_policy_candidates()
+                .unwrap()
+                .candidate_at(31),
+            None
+        );
+        rom[last + field] = saved;
+    }
+    for (field, invalid) in [(0, 0x20), (1, 3), (2, 32), (3, 255)] {
+        let saved = rom[TABLE + field];
+        rom[TABLE + field] = invalid;
+        let vbios = Vbios::new(&rom, 0, 0x900, 0).unwrap();
+        assert!(vbios.gv100_fan_policy_candidates().is_none());
+        rom[TABLE + field] = saved;
+    }
+
+    // The later short token has a valid table pointer within its payload.
+    rom[10] = 2;
+    rom[11] = rom[11].wrapping_sub(1);
+    rom[18..24].copy_from_slice(&[b'P', 2, 0x5f, 0, 0xc0, 0]);
+    rom[0x11c..0x120].copy_from_slice(&(TABLE as u32).to_le_bytes());
+    let vbios = Vbios::new(&rom, 0, 0x900, 0).unwrap();
+    assert!(vbios.gv100_fan_policy_candidates().is_none());
+}
+
+#[test]
 fn gpu_thermal_rom_preserves_group_slots_and_last_adjustment() {
     const BASE: u32 = 0x100;
     const EXPANSION: u32 = 0x20;
