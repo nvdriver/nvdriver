@@ -4354,6 +4354,11 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 		}
 	}
 
+	/* The removal may have begun after the check above and made the probe look headless. */
+	if (READ_ONCE(dev->gpu_removed)) {
+		*out_count = 0;
+		return -ENODEV;
+	}
 	*out_count = count;
 	return 0;
 }
@@ -13283,21 +13288,31 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 			return -EPERM;
 		if (!kms_dev)
 			return -ENODEV;
-		/* Serialize DPMS ON/OFF + cancellation + attribute-store update under
-		 * commit_lock so GET_DPY_ATTRIBUTE(29) always reflects the last
-		 * successful hardware command (lock order: commit_lock -> owner_lock / kms_lock). */
+		/* Serialize DPMS with kms_hw_commit_head() and with other DPMS writes, so GET_DPY_ATTRIBUTE(29)
+		 * reflects the last successful hardware command.  The grant may have been revoked while this
+		 * waited: check it again, and keep owner_lock, which a revocation takes, until the command and the
+		 * store are done.  Lock order: commit_lock -> owner_lock -> f->lock; f->lock is not held across the
+		 * command, because the vblank work takes it. */
 		mutex_lock(&kms_dev->commit_lock);
+		mutex_lock(&nv_rs_modeset_owner_lock);
+		mutex_lock(&f->lock);
+		dev_slot = nv_rs_modeset_find_device_locked(f, req.device_handle);
+		authorized = dev_slot && dev_slot->kms_dev == kms_dev &&
+			     (nv_rs_modeset_is_owner_locked(f, dev_slot) ||
+			      nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev_slot->rm_device_id, 2u) ||
+			      nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev_slot->rm_device_id, 3u));
+		mutex_unlock(&f->lock);
 		/* Explicit DPMS on a DP sink is not SET_MONITOR_POWER and this
 		 * driver does not yet apply DPLib D0/D3. Leave the attribute unchanged. */
-		if (kms_dev->dp_dpy_mask & req.dpy_id)
+		if (!authorized)
+			rc = -EPERM;
+		else if (kms_dev->dp_dpy_mask & req.dpy_id)
 			rc = -EOPNOTSUPP;
 		else
 			rc = kms_set_monitor_power_gsp(kms_dev, req.dpy_id, req.value == 0);
-		if (rc == 0) {
-			mutex_lock(&nv_rs_modeset_owner_lock);
+		if (rc == 0)
 			(void)nv_rs_nvkms_dpy_attr_set(rm_dev_id, req.dpy_id, 29u, req.value);
-			mutex_unlock(&nv_rs_modeset_owner_lock);
-		}
+		mutex_unlock(&nv_rs_modeset_owner_lock);
 		mutex_unlock(&kms_dev->commit_lock);
 		kms_close_device(kms_dev);
 		if (rc)
