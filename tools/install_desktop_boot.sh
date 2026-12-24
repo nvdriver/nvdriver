@@ -248,16 +248,16 @@ if [ "${PUBLISH_STAGE1}" = 0 ] && [ -e "${DEST_DIR}/nvidia_rs_modeset_bridge.ko"
     SET_CHANGES=1
 fi
 
-# Withdraws the menu entries whose titles match the awk pattern from /etc/grub.d/42_nvidia_rs and regenerates the
-# menu (written to a non-executable temporary file first, which grub-mkconfig skips).
-withdraw_entries() { # withdraw_entries AWK_TITLE_PATTERN
-    awk "/^menuentry '$1/ { skip = 1 } !skip { print } skip && /^}/ { skip = 0 }" \
-        /etc/grub.d/42_nvidia_rs > "$(nv_rs_staged /etc/grub.d/42_nvidia_rs)"
-    nv_rs_publish /etc/grub.d/42_nvidia_rs 0755
+# Write to a non-executable temporary file first, which grub-mkconfig skips.
+withdraw_entries() { # withdraw_entries all|modules|stage2
+    local menu=/etc/grub.d/42_nvidia_rs staged
+    staged="$(nv_rs_staged "${menu}")"
+    nv_rs_filter_entries "$1" "${NV_RS_FORM}" "${KVER}" < "${menu}" > "${staged}"
+    nv_rs_publish "${menu}" 0755
     nv_rs_grub_update
 }
 # Nothing above changed boot state. From the withdrawal below to the published entries (step 5) the menu offers no
-# nvidia_rs entry, and an interruption there would leave it so (the stock entry 0 still boots): the install runs to its
+# affected entry, and an interruption there would leave it so (the stock entry 0 still boots): the install runs to its
 # end from here.
 nv_rs_finish_uninterrupted /run/nvidia-rs-install.log || exit 1
 # Signing above changes no boot state, so a missing signing key stops the install before this point.
@@ -284,7 +284,7 @@ if nv_rs_entries_withdrawn "${NV_RS_FORM}" "${NV_RS_RELEASE}" "${KVER}" "${PCI_B
     fi
     if [ -f /etc/grub.d/42_nvidia_rs ]; then
         echo "=== 1b. Withdrawing the nvidia_rs entries from the GRUB menu (${HOOK_DESC}) ==="
-        withdraw_entries ".*"
+        withdraw_entries all
     elif published_has "nv_rs_desktop="; then
         echo "=== 1b. Regenerating the GRUB menu without the nvidia_rs entries (${HOOK_DESC}) ==="
         nv_rs_grub_update
@@ -296,7 +296,7 @@ elif [ "${SET_CHANGES}" = 1 ] ||
     # (a new core with the earlier bridge, or a Stage 2 pair of two generations, which the KMS handshake refuses).
     if [ -f /etc/grub.d/42_nvidia_rs ]; then
         echo "=== 1b. Withdrawing the nvidia_rs entries from the GRUB menu (their modules change) ==="
-        withdraw_entries ".*"
+        withdraw_entries modules
     elif published_has "nv_rs_desktop="; then
         echo "=== 1b. Regenerating the GRUB menu without the nvidia_rs entries (their modules change) ==="
         nv_rs_grub_update
@@ -304,7 +304,7 @@ elif [ "${SET_CHANGES}" = 1 ] ||
 elif [ "${NV_RS_FORM}" != 580 ]; then
     if [ -f /etc/grub.d/42_nvidia_rs ] && grep -q "^menuentry '.* (Stage 2)'" /etc/grub.d/42_nvidia_rs; then
         echo "=== 1b. Withdrawing the 580 Stage 2 entry from the GRUB menu ==="
-        withdraw_entries ".* \\(Stage 2\\)'"
+        withdraw_entries stage2
     elif published_has "nv_rs_desktop=stage2"; then
         # The source no longer offers Stage 2 (withdrawn or removed by an interrupted run) but the menu still does.
         echo "=== 1b. Regenerating the GRUB menu without the stale Stage 2 entry ==="
