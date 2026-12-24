@@ -17062,6 +17062,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::OK
             }
+            // OpenGL and Vulkan ask for the highest level (flags 2, without the CUDA bit) for two
+            // seconds. The provider below only serves CUDA's requests (stock divergence SD-281).
+            CMD_PERF_BOOST
+                if entry.kind == Kind::Subdevice
+                    && gpu.is_gp10x()
+                    && params.len() == 8
+                    && get(params, 0) == 2 =>
+            {
+                status::OK
+            }
             CMD_PERF_BOOST
                 if entry.kind == Kind::Subdevice
                     && self.engine.has_cuda_boost_provider(entry.gpu_id) =>

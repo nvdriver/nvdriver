@@ -5422,15 +5422,8 @@ impl<A: RmAlloc> Table<A> {
         }) else {
             return status::OBJECT_NOT_FOUND;
         };
-        if group.gpu != gpu
-            || !self.objects.iter().flatten().any(|object| {
-                object.client == client
-                    && object.class == CLASS_COMPUTE_PASCAL_B
-                    && self
-                        .channel(client, object.channel)
-                        .is_some_and(|channel| channel.group == group.handle)
-            })
-        {
+        // The group needs no compute object: it keeps the mode for the context it gets later.
+        if group.gpu != gpu {
             return status::INVALID_OBJECT;
         }
         if flags & 2 != 0 {
@@ -9395,6 +9388,51 @@ mod unit_tests {
         let state = table.group(client, group).unwrap();
         assert!(!state.compute_preemption_restore_pending);
         assert!(state.compute_preemption_unverified);
+    }
+
+    #[test]
+    fn gp107_preemption_accepts_group_and_channel_without_compute_object() {
+        let (client, group, channel) = (0xc1d0_0001, 0xa06c_0001, 0xc06f_0001);
+        let mut table = Table::new();
+        seed_group_and_channel(&mut table, client, group, channel);
+        let mut engine = ScheduleRetryEngine::new(None);
+        engine.preemption_owner_available = true;
+        let mut params = [0u8; 32];
+        put(&mut params, 0, 1);
+        put(&mut params, 12, 1);
+        // OpenGL and Vulkan send this on the handles of a TSG and of a channel that never get a
+        // compute object (stock 580.196.11 and 580.178.04 captures).
+        for handle in [group, channel] {
+            put(&mut params, 4, handle);
+            assert_eq!(
+                table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+                status::OK,
+                "handle {handle:#x}"
+            );
+        }
+        assert!(engine.preemption_ops.is_empty());
+        assert_eq!(
+            table.gp107_compute_preemption(0, 1),
+            Some(ComputePreemptMode::Cta)
+        );
+        // Unknown handle and malformed mode are still refused.
+        put(&mut params, 4, 0xdead_beef);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::OBJECT_NOT_FOUND
+        );
+        put(&mut params, 4, group);
+        put(&mut params, 12, 3);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::INVALID_ARGUMENT
+        );
+        put(&mut params, 0, 3);
+        put(&mut params, 12, 1);
+        assert_eq!(
+            table.set_gp107_compute_preemption(&mut engine, 0, client, &params),
+            status::NOT_SUPPORTED
+        );
     }
 
     #[test]

@@ -6263,6 +6263,22 @@ fn perf_boost_reaches_the_clock_provider_only_where_one_exists() {
     );
 }
 
+/// OpenGL and Vulkan ask for the highest level for two seconds without the CUDA bit. Stock accepts
+/// it on a GTX 1070, and it must not reach the provider, which refuses flags it does not know.
+#[test]
+fn a_graphics_boost_request_does_not_reach_the_cuda_clock_provider() {
+    let mut world = World::new();
+    world.node.gpus.facts_mut(GPU).unwrap().boot0 = 0x1340_00a1;
+    world.engine.cuda_boost_provider = true;
+    world.engine.take();
+    let params = [2, 0, 0, 0, 2, 0, 0, 0];
+    assert_eq!(
+        world.control(SUBDEVICE, gpu::CMD_PERF_BOOST, &params),
+        (0, params.to_vec())
+    );
+    assert!(world.engine.take().is_empty());
+}
+
 /// Every chip on the GP107 retire path keeps a caller's USERD buffer reserved while a channel
 /// still points into it: GP107, and GP102, GP104 and GP106 since they joined that path.
 #[test]
