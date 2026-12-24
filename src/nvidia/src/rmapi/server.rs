@@ -1402,7 +1402,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             access_mask,
             kind: share_type,
             action: action as u8,
-            retired: false,
+            retired: 0,
         };
         let Some(slot) = slot else {
             let Some(cs) = self.client_slot(client) else {
@@ -1470,11 +1470,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             .position(|e| e.is_some_and(|e| e.slot == slot && e.policy.same_key(policy)));
         if revoke {
             if let Some(idx) = found {
-                let left = self.share_policies[idx].as_mut().map(|e| {
-                    e.policy.access_mask &= !policy.access_mask;
-                    e.policy.access_mask
-                });
-                if left == Some(0) {
+                if self.share_policies[idx]
+                    .as_mut()
+                    .is_some_and(|e| e.policy.revoke(policy.access_mask))
+                {
                     self.share_policies.clear_slot(idx);
                 }
             }

@@ -1597,12 +1597,13 @@ pub const DEFAULT_SHARE_POLICY: SharePolicy = SharePolicy {
     access_mask: ACCESS_DUP_OBJECT,
     kind: SHARE_TYPE_PID,
     action: 0,
-    retired: false,
+    retired: 0,
 };
 
 /// The rights a share list gives a caller, as `_rsAccessGetSharedRights` (rs_access_map.c) computes them: an allow
 /// policy that `matches` selects grants its rights, and a REQUIRE policy that it does not select withholds its rights
-/// from every grant of the list.
+/// from every grant of the list. The rights of a requirement whose client went away ([`SharePolicy::retired`]) are
+/// withheld from every caller.
 pub fn shared_rights(
     policies: impl IntoIterator<Item = SharePolicy>,
     matches: impl Fn(&SharePolicy) -> bool,
@@ -1610,13 +1611,17 @@ pub fn shared_rights(
     let mut granted = 0;
     let mut denied = 0;
     for policy in policies {
-        let hit = !policy.retired && matches(&policy);
+        let hit = matches(&policy);
         if policy.action & SHARE_ACTION_REQUIRE == 0 {
             if hit {
                 granted |= policy.access_mask;
             }
-        } else if !hit {
-            denied |= policy.access_mask;
+        } else {
+            denied |= if hit {
+                policy.retired
+            } else {
+                policy.access_mask
+            };
         }
     }
     granted & !denied
@@ -1628,9 +1633,10 @@ pub struct SharePolicy {
     pub access_mask: u32,
     pub kind: u16,
     pub action: u8,
-    /// A CLIENT REQUIRE whose client went away ([`SharePolicy::forget_client`]): no caller meets it, whoever takes
-    /// the handle later. It keeps its target, so a revoke naming that client still finds it.
-    pub retired: bool,
+    /// Of a CLIENT REQUIRE, the rights it held when its client went away ([`SharePolicy::forget_client`]): no caller
+    /// meets the requirement for them, whoever takes the handle later. The policy keeps its target, so a revoke
+    /// naming that client still finds it; only the rights the owner names again apply to a client with the handle.
+    pub retired: u32,
 }
 
 impl SharePolicy {
@@ -1640,7 +1646,7 @@ impl SharePolicy {
             access_mask: get(params, 4),
             kind: u16::from_le_bytes([params[8], params[9]]),
             action: params[10],
-            retired: false,
+            retired: 0,
         }
     }
     /// `rsSharePolicyEquals` (rs_access_map.c): the same type and REQUIRE flag; the target counts only for
@@ -1655,16 +1661,23 @@ impl SharePolicy {
             return false;
         }
         if self.action & SHARE_ACTION_REQUIRE != 0 {
-            self.retired = true;
+            self.retired = self.access_mask;
             return false;
         }
         true
     }
-    /// `rsShareListInsert` merging `other` into this equal policy: the rights add up, and a retired requirement that
-    /// the owner names again (its target is a live client by then) applies to that client.
+    /// `rsShareListInsert` merging `other` into this equal policy: the rights add up. The retired rights the owner
+    /// names again (the target is a live client by then) apply to that client; those it does not stay withheld from
+    /// every caller.
     pub(crate) fn merge(&mut self, other: &Self) {
         self.access_mask |= other.access_mask;
-        self.retired = false;
+        self.retired &= !other.access_mask;
+    }
+    /// `rsShareListRemove` taking `mask` away: whether the policy is left with no right (it is erased then).
+    pub(crate) fn revoke(&mut self, mask: u32) -> bool {
+        self.access_mask &= !mask;
+        self.retired &= !mask;
+        self.access_mask == 0
     }
     pub(crate) fn same_key(&self, other: &Self) -> bool {
         self.kind == other.kind
@@ -1738,11 +1751,11 @@ impl ShareList {
         if policy.action & SHARE_ACTION_REVOKE != 0 {
             // `rsShareListRemove`: a policy left with no right is erased from the list
             if let Some(slot) = found {
-                if let Some(entry) = slot.as_mut() {
-                    entry.access_mask &= !policy.access_mask;
-                    if entry.access_mask == 0 {
-                        *slot = None;
-                    }
+                if slot
+                    .as_mut()
+                    .is_some_and(|entry| entry.revoke(policy.access_mask))
+                {
+                    *slot = None;
                 }
             }
             return status::OK;
@@ -2054,6 +2067,32 @@ pub(crate) mod tests {
         );
         assert_eq!(list.entries().count(), 1);
         assert_eq!(to(&list, 101), 5);
+    }
+    // The owner names a retired requirement's handle again for some of its rights: those apply to the client that has
+    // the handle now, the others stay withheld from every caller until they are named or revoked.
+    #[test]
+    fn a_retired_requirement_named_again_applies_only_the_named_rights() {
+        let mut list = ShareList::new();
+        let own = 0xc1d0_0000;
+        let set = |list: &mut ShareList, target: u32, mask: u32, kind: u16, action: u8| {
+            list.set_inherited(own, &share_block(target, mask, kind, action), |_| true)
+        };
+        let to = |list: &ShareList, dst: u32| {
+            list.shared_rights(|p| p.kind == 1 || (p.kind == SHARE_TYPE_CLIENT && p.target == dst))
+        };
+        assert_eq!(set(&mut list, 0, 7, 1, 0), status::OK);
+        assert_eq!(set(&mut list, 100, 6, SHARE_TYPE_CLIENT, 6), status::OK);
+        list.remove_client(100);
+        assert_eq!(to(&list, 100), 1);
+        // a new client 100 meets the requirement for the right named again (4), not for the other one (2)
+        assert_eq!(set(&mut list, 100, 4, SHARE_TYPE_CLIENT, 6), status::OK);
+        assert_eq!(to(&list, 100), 5);
+        assert_eq!(to(&list, 101), 1);
+        // revoking the retired right leaves the named one required
+        assert_eq!(set(&mut list, 100, 2, SHARE_TYPE_CLIENT, 7), status::OK);
+        assert_eq!(list.entries().count(), 2);
+        assert_eq!(to(&list, 100), 7);
+        assert_eq!(to(&list, 101), 3);
     }
     // Two requirements of clients that both went away keep their own keys: revoking one leaves the other withholding.
     #[test]

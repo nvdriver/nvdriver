@@ -1454,6 +1454,28 @@ fn debugger_alloc_keeps_own_client_not_admin() {
     assert_eq!(st, status::INSUFFICIENT_PERMISSIONS);
 }
 
+/// A debugger session (0x83de) under client `attacker`'s device 0x100, named `handle`, on the victim's 0x101: the
+/// status of its alloc (`ksmdbgssnConstruct_IMPL` checks RS_ACCESS_DEBUG on the victim's object).
+fn debugger(
+    server: &mut Server<4, 64>,
+    objects: &mut AnyClass,
+    attacker: u32,
+    handle: u32,
+    victim: u32,
+) -> NvStatus {
+    let mut params = [0u8; 12];
+    params[4..8].copy_from_slice(&victim.to_le_bytes());
+    params[8..12].copy_from_slice(&0x101u32.to_le_bytes());
+    alloc_as(
+        server,
+        objects,
+        &CALLER,
+        (attacker, 0x100, handle, 0x83de),
+        &mut params,
+    )
+    .0
+}
+
 // `ksmdbgssnConstruct_IMPL` checks RS_ACCESS_DEBUG: a share that grants only RS_ACCESS_DUP_OBJECT, direct
 // (`NV_ESC_RM_SHARE`) or inherited (0xd04), admits no debugger; one that includes the debug right does.
 #[test]
@@ -1465,21 +1487,6 @@ fn debugger_alloc_needs_the_debug_right_of_a_share() {
     let victim_caller = Caller { owner: 8, ..CALLER };
     let victim = subdevice_tree(&mut server, &mut objects, &victim_caller);
     let attacker = subdevice_tree(&mut server, &mut objects, &CALLER);
-    // a debugger of the victim's 0x101
-    let debugger =
-        |server: &mut Server<4, 64>, objects: &mut AnyClass, handle: u32, victim: u32| {
-            let mut params = [0u8; 12];
-            params[4..8].copy_from_slice(&victim.to_le_bytes());
-            params[8..12].copy_from_slice(&0x101u32.to_le_bytes());
-            alloc_as(
-                server,
-                objects,
-                &CALLER,
-                (attacker, 0x100, handle, 0x83de),
-                &mut params,
-            )
-            .0
-        };
     // direct CLIENT share with the dup right only, then the debug right composed onto it
     assert_eq!(
         server.share_resource(
@@ -1494,7 +1501,7 @@ fn debugger_alloc_needs_the_debug_right_of_a_share() {
         status::OK
     );
     assert_eq!(
-        debugger(&mut server, &mut objects, 0x200, victim),
+        debugger(&mut server, &mut objects, attacker, 0x200, victim),
         status::INSUFFICIENT_PERMISSIONS
     );
     assert_eq!(
@@ -1502,7 +1509,7 @@ fn debugger_alloc_needs_the_debug_right_of_a_share() {
         status::OK
     );
     assert_eq!(
-        debugger(&mut server, &mut objects, 0x201, victim),
+        debugger(&mut server, &mut objects, attacker, 0x201, victim),
         status::OK
     );
     // revoking the debug right leaves the dup right
@@ -1511,7 +1518,7 @@ fn debugger_alloc_needs_the_debug_right_of_a_share() {
         status::OK
     );
     assert_eq!(
-        debugger(&mut server, &mut objects, 0x202, victim),
+        debugger(&mut server, &mut objects, attacker, 0x202, victim),
         status::INSUFFICIENT_PERMISSIONS
     );
     assert!(server.may_dup_from(&CALLER, attacker, victim, 0x101));
@@ -1545,12 +1552,12 @@ fn debugger_alloc_needs_the_debug_right_of_a_share() {
         status::OK
     );
     assert_eq!(
-        debugger(&mut server, &mut objects, 0x203, victim),
+        debugger(&mut server, &mut objects, attacker, 0x203, victim),
         status::INSUFFICIENT_PERMISSIONS
     );
     assert_eq!(inherit(&mut server, &mut objects, ACCESS_DEBUG), status::OK);
     assert_eq!(
-        debugger(&mut server, &mut objects, 0x204, victim),
+        debugger(&mut server, &mut objects, attacker, 0x204, victim),
         status::OK
     );
 }
@@ -1757,7 +1764,7 @@ fn an_unmodified_child_uses_the_list_of_its_parent() {
 // (`rsShareListRemove`), so the inherited rights it does not name stay.
 #[test]
 fn a_compose_revoke_keeps_the_inherited_rights_it_does_not_name() {
-    let (mut server, _objects, owner, root, b, _c, stranger) = share_fixture();
+    let (mut server, mut objects, owner, root, b, _c, stranger) = share_fixture();
     assert_eq!(
         server.share_resource(
             &owner,
@@ -1770,11 +1777,20 @@ fn a_compose_revoke_keeps_the_inherited_rights_it_does_not_name() {
         ),
         status::OK
     );
+    // the inherited debug right admits a debugger before the revoke, not after it; the dup right stays
+    assert_eq!(
+        debugger(&mut server, &mut objects, b, 0x1ff, root),
+        status::OK
+    );
     assert_eq!(
         server.share_resource(&owner, root, 0x101, 0, 1, 5, ACCESS_DEBUG),
         status::OK
     );
     assert!(server.may_dup_from(&stranger, b, root, 0x101));
+    assert_eq!(
+        debugger(&mut server, &mut objects, b, 0x200, root),
+        status::INSUFFICIENT_PERMISSIONS
+    );
     // revoking the dup right too leaves no right: the subdevice is no longer shared, the device still is
     assert_eq!(
         server.share_resource(&owner, root, 0x101, 0, 1, 5, ACCESS_DUP_OBJECT),
