@@ -70,6 +70,17 @@ repo_or_installed() { # repo_or_installed REPO_PATH NAME
 RS_KO="$(stage_module "$(repo_or_installed "${REPO_ROOT}/kernel-open/nvidia_rs.ko" nvidia_rs.ko)")" || exit 1
 BRIDGE_KO="$(stage_module "$(repo_or_installed "${REPO_ROOT}/kernel-open/modeset_bridge/nvidia_rs_modeset_bridge.ko" \
     nvidia_rs_modeset_bridge.ko)")" || exit 1
+# A teardown that fails while the old nvidia_rs.ko is still loaded restores the removed bridge on that old core, which
+# the bridge this reload installs need not load against: the installed bridge, the one the running core was loaded
+# with (by the boot hook or the previous reload), is kept for that case.
+OLD_BRIDGE_KO=""
+if [ -f "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" ]; then
+    OLD_BRIDGE_KO="${STAGE}/running/nvidia_rs_modeset_bridge.ko"
+    if ! mkdir -- "${STAGE}/running" || ! cp -- "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" "${OLD_BRIDGE_KO}"; then
+        echo "error: cannot copy ${MOD_DIR}/nvidia_rs_modeset_bridge.ko; nothing was replaced or torn down" >&2
+        exit 1
+    fi
+fi
 STOCK_MODESET="$(stage_module "${STOCK_MODESET}")" || exit 1
 STOCK_DRM="$(stage_module "${STOCK_DRM}")" || exit 1
 # the stock modules' dependencies are read from the copies this reload loads
@@ -306,6 +317,11 @@ if [ "${NV_RS_FORM}" = 580 ]; then
     esac
 fi
 
+# The bridge imports its nv_rs_modeset_* calls from nvidia_rs.ko, and the two are chosen apart above (each from the
+# repository build when present, else the installed one): the copies this reload installs and loads must load
+# together, or a new bridge beside an older core would be installed, and refused at the load after the teardown.
+nv_rs_check_module_pair "${BRIDGE_KO}" "${RS_KO}" "the modeset bridge and nvidia_rs.ko this reload installs" || exit 1
+
 # Install freshly built & signed modules from repo if present, and ensure
 # required Stage 1 modules verify against the selected MOK before teardown.
 SIGN_TARGETS=()
@@ -368,10 +384,18 @@ MASK
 # the stack down. It runs to its end, where a failure restores the removed modules and restarts the display manager
 # (finish_recovery): an interruption between the stop and that point would leave the display manager stopped.
 nv_rs_finish_uninterrupted /run/nvidia-rs-reload.log || exit 1
-# The installed files are the verified copies, which are also the ones loaded below.
+# The installed files are the verified copies, which are also the ones loaded below. They are a pair (checked above),
+# which the published Stage 1 entry loads at its next boot: both are written beside their targets first and only then
+# renamed over them, one right after the other, so a failed write leaves the old pair in place and no copy runs
+# between the two replacements.
 install -d -m 0755 "${MOD_DIR}"
-install -m 0644 "${RS_KO}" "${MOD_DIR}/nvidia_rs.ko"
-install -m 0644 "${BRIDGE_KO}" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"
+install -m 0644 "${RS_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs.ko")"
+install -m 0644 "${BRIDGE_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bridge.ko")"
+if ! nv_rs_publish "${MOD_DIR}/nvidia_rs.ko" 0644 || ! nv_rs_publish "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" 0644; then
+    echo "error: cannot rename the new modules into ${MOD_DIR}; nothing was torn down, but the installed pair may be" \
+        "incomplete: run the reload again" >&2
+    exit 1
+fi
 
 GDM_WAS_ACTIVE=0
 if nv_rs_dm "${INIT_SYSTEM}" is-active "${DM_SERVICE}"; then
@@ -382,6 +406,12 @@ restore_module() { # 0: loaded; 1: not loaded; 2: loaded, but its device node co
     local mod="$1"
     case "${mod}" in
         nvidia_rs_modeset_bridge)
+            # On the old core a failed teardown left loaded, the bridge it ran with first (OLD_BRIDGE_KO); on the core
+            # this reload loaded, the bridge checked against it. The kernel refuses a bridge that does not load
+            # against the core, which changes nothing, so the old core still gets the new bridge when its own fails.
+            if [ "${OLD_CORE:-0}" -eq 1 ] && [ -n "${OLD_BRIDGE_KO:-}" ] && insmod "${OLD_BRIDGE_KO}"; then
+                return 0
+            fi
             insmod "${BRIDGE_KO}" || return 1
             ;;
         nvidia_modeset)
@@ -527,6 +557,11 @@ done
 
 REMOVED_MODS=()
 UNBOUND_NVIDIA_RS=0
+# 1 while the nvidia_rs.ko the reload found loaded is still in (restore_module: which bridge goes back on it)
+OLD_CORE=0
+if [ -e /sys/module/nvidia_rs ]; then
+    OLD_CORE=1
+fi
 SAVED_MODESET_ARGS=()
 if [ -r /sys/module/nvidia_rs_modeset/parameters/modeset_sysfs_compat ]; then
     case "$(cat /sys/module/nvidia_rs_modeset/parameters/modeset_sysfs_compat 2>/dev/null || true)" in
@@ -559,6 +594,7 @@ if [ -e /sys/module/nvidia_rs ]; then
         rollback_teardown "teardown failed (rmmod nvidia_rs)"
     fi
 fi
+OLD_CORE=0
 
 echo "=== 3. Loading Stage 1 modules ==="
 # Put in place after the teardown, so a reload refused before it leaves no mask behind (the staged copy goes with

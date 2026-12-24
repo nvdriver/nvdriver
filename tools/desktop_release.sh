@@ -182,6 +182,20 @@ nv_rs_release_args() { # nv_rs_release_args FORM DRIVER_VERSION
 # RM refuses a different one (615 nv-modeset-interface.c:162; the bridge follows it), and nvidia-drm.ko is
 # refused by an nvidia-modeset.ko of another version (615 nvkms-kapi.c:4139). Both carry
 # MODULE_VERSION(NV_VERSION_STRING) (615 nvidia-modeset-linux.c:2299, nvidia-drm-linux.c:78).
+# Whether CONSUMER (the modeset bridge) loads against PROVIDER (nvidia_rs.ko): every nv_rs_* symbol it imports is
+# exported there, with the same CRC where both record one (tools/check_module_pair.py). Run on the files a script is
+# about to install or load, before anything is changed; WHAT names the pair in the refusal.
+nv_rs_check_module_pair() { # nv_rs_check_module_pair CONSUMER PROVIDER WHAT
+    if ! command -v python3 >/dev/null 2>&1 || ! command -v readelf >/dev/null 2>&1; then
+        echo "error: python3 and readelf are needed to check that $3 load together; nothing was changed" >&2
+        return 1
+    fi
+    if ! python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/check_module_pair.py" "$1" "$2"; then
+        echo "error: $3 do not load together (above); nothing was changed" >&2
+        return 1
+    fi
+}
+
 nv_rs_check_release() { # nv_rs_check_release KO RELEASE
     local v
     v="$(modinfo -F version "$1" 2>/dev/null)" || v=""
