@@ -4212,7 +4212,8 @@ fn gv100_ecc_detailed_counts_follow_the_unit_states() {
                 .map(|at| prom.get(at..at + 4).map_or(0, |b| word(b, 0))),
         })
     };
-    // Status and word 0x10 of a reply. Nothing else but the request may be set.
+    // Status and word 0x10 of a reply. Nothing else but the request and the counts of `COUNTED` may be set.
+    const COUNTED: [u32; 3] = [9, 15, 0];
     let ask = |chip: (u32, u16), at: [u32; 3], set: &dyn Fn(&mut GpuFacts)| {
         let mut params: Vec<u8> = at.iter().flat_map(|word| word.to_le_bytes()).collect();
         params.resize(56, 0);
@@ -4220,6 +4221,9 @@ fn gv100_ecc_detailed_counts_follow_the_unit_states() {
         let cmd = CMD_ECC_GET_DETAILED_ERROR_COUNTS;
         let (st, reply) = subdevice_control_with(chip.0, chip.1, set, cmd, params);
         want[0x10] = reply[0x10];
+        if at == COUNTED && st == 0 {
+            (want[0x18], want[0x28]) = (7, 3);
+        }
         assert_eq!(reply, want, "{at:?}");
         (st, word(&reply, 0x10))
     };
@@ -4247,9 +4251,20 @@ fn gv100_ecc_detailed_counts_follow_the_unit_states() {
             f.gp100_inforom = een.then_some(&EEN);
             f.ecc_enabled = bit0;
             f.vbios_ecc_capable = Some(gate);
+            f.live_ecc_per_fbpa_sbe[15] = 7;
+            f.live_ecc_per_fbpa_dbe[15] = 3;
         };
-        let (_, status) = ecc_status_reply(GV100.0, GV100.1, set);
-        assert_eq!([status[0], status[0x28]], [u8::from(fb_on); 2]);
+        // Units off with an `EEN` are an answer too. Every other row without ECC gets NOT_SUPPORTED.
+        let want = if fb_on || (state == off && een) {
+            0
+        } else {
+            0x56
+        };
+        let (st, status) = ecc_status_reply(GV100.0, GV100.1, set);
+        assert_eq!(
+            (st, status[0], status[0x28]),
+            (want, u8::from(fb_on), u8::from(fb_on))
+        );
         for at in FB {
             let want = if fb_on { (0, 1) } else { (0x56, 0) };
             assert_eq!(ask(GV100, at, &set), want, "{state:?} {een} {bit0}");
