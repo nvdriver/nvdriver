@@ -3150,6 +3150,7 @@ typedef uint64_t u64;
 
 {nv0073_macros}
 #define NV_RS_KMS_CONN_DP                   1U
+#define NV_RS_KMS_CONN_HDMI                 2U
 #define NV_RS_KMS_CONN_EDP                  3U
 
 struct nv0073_get_supported_params {{ u32 sub_device_instance, display_mask, display_mask_ddc; }};
@@ -3178,6 +3179,7 @@ struct nv_rs_kms_device {{
     u32 dsc_teardown_fec_ready_mask;
     u32 dsc_disconnected_mask;
     u32 dp_dpy_mask;
+    u32 hdmi_dpy_mask;
     u64 dsc_teardown_gen;
     u32 dp_sink_gen[32];
     pthread_mutex_t conn_probe_lock;
@@ -3238,6 +3240,14 @@ static bool kms_enable_dp_manual_mode_gsp(struct nv_rs_kms_device *dev)
 }}
 static void kms_dp_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 					 bool connected, u32 gen)
+{{
+    (void)dev;
+    (void)dpy_id;
+    (void)connected;
+    (void)gen;
+}}
+static void kms_hdmi_refresh_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+					   bool connected, u32 gen)
 {{
     (void)dev;
     (void)dpy_id;
@@ -4999,6 +5009,7 @@ int main(void) {{
             extract_function(source, "static u32 kms_dp_sink_begin_obs("),
             extract_function(source, "static void kms_dp_sink_store("),
             extract_function(source, "static void kms_dp_sink_load("),
+            extract_function(source, "static void kms_hdmi_sink_load("),
             extract_function(source, "static bool kms_dp_aux_transfer_gsp("),
             extract_function(source, "static int kms_dp_read_rx_uhbr_mask_gsp("),
             extract_function(source, "static void kms_dp_refresh_sink_caps_locked("),
@@ -5036,11 +5047,13 @@ static void mutex_unlock(struct mutex *m) {{ assert(m->held); m->held = false; }
 #define __ffs(x) ((u32)__builtin_ctz(x))
 static struct mutex nv_rs_dp_sink_lock;
 #define GFP_KERNEL 0
-/* Production KAPI connector values from nv_rs_kms_abi.h (DP=1, eDP=3). */
+/* Production KAPI connector values from nv_rs_kms_abi.h (DP=1, HDMI=2, eDP=3). */
 #define NV_RS_KMS_CONN_DP    1U
+#define NV_RS_KMS_CONN_HDMI  2U
 #define NV_RS_KMS_CONN_EDP   3U
 #define msleep(ms) ((void)(ms))
 #include "dp_sink_caps.h"
+#include "hdmi_sink_caps.h"
 static inline u64 div_u64(u64 n, u32 d) {{ return n / d; }}
 static inline void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
 static inline void kfree(void *p) {{ free(p); }}
@@ -5057,6 +5070,7 @@ struct nv_rs_kms_device {{
     bool rm_disp_ready, has_physical_connectors, dp_manual_enabled, dp_uhbr_capable;
     struct {{ u32 core_channel_class, max_sors; }} caps;
     struct nv_rs_kms_dp_sink dp_sink[32];
+    struct nv_rs_kms_hdmi_sink hdmi_sink[32];
     u32 dp_sink_gen[32];
     struct mutex conn_probe_lock, dp_aux_lock[32];
 }};
