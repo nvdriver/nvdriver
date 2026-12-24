@@ -729,12 +729,13 @@ impl LiveIrqContext {
         let mut outcome = ServiceOutcome::default();
         let mut succeeded = false;
         let base_servicer = self.load_servicer();
+        let mut retry_servicer = base_servicer;
         let mut final_servicer = base_servicer;
         for attempt in 0..4u32 {
             if attempt > 0 {
                 unsafe { nv_rs_os_busy_us(50) };
             }
-            let mut servicer = base_servicer;
+            let mut servicer = retry_servicer;
             match servicer.thread_service_into_with_sink(&mut io, &mut outcome, batch) {
                 Ok(()) => {
                     final_servicer = servicer;
@@ -743,6 +744,24 @@ impl LiveIrqContext {
                 }
                 Err(err) => {
                     last_err = err;
+                    // Carry forward any HUB capacity pause or bit quarantine whose hardware
+                    // disable (`PFB_NISO_INTR_EN_CLEAR` / `PMC_INTR_EN_CLEAR_0`) may already
+                    // have landed before a later I/O error (`XVE_EOI` / PMC rearm), so a
+                    // retry never commits an unpaused/active state while hardware notifications
+                    // stay masked.
+                    if servicer.stuck_mask != 0 {
+                        retry_servicer.stuck_mask |= servicer.stuck_mask;
+                        retry_servicer.active_mask &= !servicer.stuck_mask;
+                        if (retry_servicer.stuck_mask & PMC_BIT_HUB) != 0 {
+                            retry_servicer.hub_paused_for_capacity = false;
+                        }
+                    }
+                    if servicer.hub_paused_for_capacity
+                        && (retry_servicer.stuck_mask & PMC_BIT_HUB) == 0
+                    {
+                        retry_servicer.hub_paused_for_capacity = true;
+                        retry_servicer.active_mask &= !PMC_BIT_HUB;
+                    }
                 }
             }
         }
@@ -15463,6 +15482,9 @@ mod tests {
         /// What the allocation of a fault ring returns.
         static RING_ALLOC_ERROR: Cell<i32> = const { Cell::new(-19) };
         static RINGS_HELD: Cell<u32> = const { Cell::new(0) };
+        /// Clears `RC_RING_FULL` on the next `nv_rs_os_busy_us` call to simulate a concurrent
+        /// worker releasing ring capacity between IRQ-service retry attempts.
+        static CLEAR_RC_RING_FULL_ON_BUSY_US: Cell<bool> = const { Cell::new(false) };
         /// Enables `nv_rs_live_pci_irq()` inside tests that exercise live IRQ refresh paths.
         static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
         /// Counts `nv_rs_rmapi_pgraph_rc_request_poll` calls from `schedule_pgraph_rc_batch`.
@@ -15580,6 +15602,9 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_os_busy_us(microseconds: u32) {
+        if CLEAR_RC_RING_FULL_ON_BUSY_US.with(|f| f.replace(false)) {
+            RC_RING_FULL.with(|f| f.set(false));
+        }
         // SAFETY: host-test clock in `tests/kernel-unit/ffi.c`; the tests run on one thread.
         unsafe { fixture_clock_advance(u64::from(microseconds) * 1_000) };
     }
@@ -29975,6 +30000,80 @@ mod tests {
         // SAFETY: host unit test stub increments `POLL_RETRY_REQUESTS`.
         unsafe { schedule_pgraph_rc_batch(eng.gpu_id, eng.runtime_gen, &mut paused_batch) };
         assert_eq!(POLL_RETRY_REQUESTS.with(Cell::get), 1);
+
+        // 10c. `LiveIrqContext::thread_service` preserves `hub_paused_for_capacity` across an
+        //      I/O retry even if a worker releases RC ring capacity before the retry runs, so
+        //      hardware NISO disable cannot be left behind an active/unpaused software state.
+        eng.irq_servicer = StormGuardedServicer::new(GV100_LIVE_IRQ_MASK);
+        LIVE_IRQ_CONTEXTS[0].sync_from_engine(
+            eng.pci,
+            eng.gpu_id,
+            eng.runtime_gen,
+            eng.irq_servicer,
+        );
+        LIVE_IRQ_CONTEXTS[0].armed.store(true, Ordering::Release);
+        RC_RING_FULL.with(|f| f.set(true));
+        CLEAR_RC_RING_FULL_ON_BUSY_US.with(|f| f.set(true));
+        SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+        POLL_RETRY_REQUESTS.with(|c| c.set(0));
+        mock.with(|m| {
+            m.plain_regs.insert(u64::from(PMC_INTR_0), PMC_BIT_HUB);
+            m.plain_regs.insert(
+                u64::from(PFB_NISO_INTR),
+                nv_rs_core::gpu::gv100_irq_service::PFB_NISO_INTR_MMU_OTHER_FAULT_NOTIFY,
+            );
+            m.plain_regs.insert(0x10_0e60, 0x8000_0002);
+            m.plain_regs.insert(0x10_0e4c, 0x1234_5001);
+            m.plain_regs.insert(0x10_0e50, 0x0000_007f);
+            m.plain_regs.insert(0x10_0e54, 0xabcd_0000);
+            m.plain_regs.insert(0x10_0e58, 0x0000_0003);
+            m.plain_regs.insert(0x10_0e5c, 0xdead_beef);
+            m.fail_ccsr_write = Some(u64::from(XVE_EOI));
+            m.reg_writes.clear();
+        });
+        let mut retry_batch = FatalFaultBatch::new(eng.gpu_id);
+        LIVE_IRQ_CONTEXTS[0].thread_service(&mut retry_batch);
+        assert!(!RC_RING_FULL.with(Cell::get));
+        assert!(LIVE_IRQ_CONTEXTS[0].hub_paused_for_capacity.load(Ordering::Acquire));
+        assert_eq!(
+            LIVE_IRQ_CONTEXTS[0].active_mask.load(Ordering::Acquire),
+            PMC_BIT_PFIFO | PMC_BIT_PGRAPH
+        );
+        assert_eq!(LIVE_IRQ_CONTEXTS[0].stuck_mask.load(Ordering::Acquire), 0);
+        assert!(retry_batch.has_pending_work());
+        assert!(mock_writes_to(0x10_0e60).is_empty());
+        // SAFETY: host unit test stub increments `POLL_RETRY_REQUESTS`.
+        unsafe { schedule_pgraph_rc_batch(eng.gpu_id, eng.runtime_gen, &mut retry_batch) };
+        assert_eq!(POLL_RETRY_REQUESTS.with(Cell::get), 1);
+        // Explicit resume now drains the latched fault and re-enables HUB NISO notifications.
+        mock.with(|m| {
+            m.reg_writes.clear();
+            m.read_seq.insert(
+                0x10_0e60,
+                std::collections::VecDeque::from([0x8000_0002, 0]),
+            );
+        });
+        assert!(eng.resume_gv100_hub_irq_if_paused());
+        mock.with(|m| {
+            m.read_seq.remove(&0x10_0e60);
+            m.plain_regs.remove(&u64::from(PFB_NISO_INTR));
+        });
+        assert!(!eng.irq_servicer.hub_paused_for_capacity);
+        assert_eq!(eng.irq_servicer.active_mask, GV100_LIVE_IRQ_MASK);
+        assert!(
+            mock_writes_to(u64::from(PFB_NISO_INTR_EN_SET))
+                .contains(&GV100_HUB_NON_REPLAYABLE_INTR_MASK)
+        );
+        assert_eq!(
+            SCHEDULED_RC.with(|v| v.borrow().clone()),
+            vec![(
+                0x0000_0003_abcd_0000,
+                XID_MMU_FAULT,
+                0x0000_007f,
+                0x1234_5000,
+                0xdead_beef,
+            )]
+        );
         LIVE_PCI_IRQ.with(|f| f.set(false));
         eng.irq_ctx_slot = u8::MAX;
         eng.irq_armed = false;

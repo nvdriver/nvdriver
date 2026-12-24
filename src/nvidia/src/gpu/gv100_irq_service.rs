@@ -1754,14 +1754,18 @@ impl StormGuardedServicer {
             }
             io.write32(PMC_INTR_EN_CLEAR_0, remaining)?;
         }
-        if hub_paused_for_capacity && (remaining & PMC_BIT_HUB) == 0 {
+        if (hub_paused_for_capacity && (remaining & PMC_BIT_HUB) == 0)
+            || self.hub_paused_for_capacity
+        {
             // Suspend ONLY PMC_BIT_HUB while the deferred RC ring has no capacity so the
             // preserved VALID latch cannot cause a level-triggered IRQ spin storm; PFIFO
             // and PGRAPH remain enabled, and HUB is not quarantined in `stuck_mask`.
+            // Re-issuing both mask clears whenever `self.hub_paused_for_capacity` is active
+            // also ensures a retry after a partial hardware write finishes disabling HUB.
             self.active_mask &= !PMC_BIT_HUB;
             self.hub_paused_for_capacity = true;
             outcome.hub_paused_for_capacity = true;
-            let _ = io.write32(PFB_NISO_INTR_EN_CLEAR, GV100_HUB_NON_REPLAYABLE_INTR_MASK);
+            io.write32(PFB_NISO_INTR_EN_CLEAR, GV100_HUB_NON_REPLAYABLE_INTR_MASK)?;
             io.write32(PMC_INTR_EN_CLEAR_0, PMC_BIT_HUB)?;
         }
         outcome.stuck_mask = self.stuck_mask;
@@ -4676,6 +4680,77 @@ mod tests {
             std::vec![(f1, XID_MMU_FAULT), (f2, XID_MMU_FAULT)]
         );
         assert!(gpu.queue.is_empty());
+
+        // 2a. If XVE_EOI fails right after HUB enters capacity pause (disabling NISO in HW),
+        //     a retry using the carried-over paused servicer preserves `hub_paused_for_capacity`
+        //     even if sink capacity reopens before the retry, so HUB is never reported active
+        //     while NISO notifications stay disabled in hardware.
+        struct FailOnceEoiGpu {
+            inner: QueuedPriFaultGpu,
+            fail_eoi: bool,
+            niso_en: u32,
+        }
+        impl RegisterIo for FailOnceEoiGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    PFB_NISO_INTR_EN_CLEAR => {
+                        self.niso_en &= !value;
+                        Ok(())
+                    }
+                    PFB_NISO_INTR_EN_SET => {
+                        self.niso_en |= value;
+                        Ok(())
+                    }
+                    XVE_EOI if self.fail_eoi => {
+                        self.fail_eoi = false;
+                        Err(NvStatus(0x28))
+                    }
+                    _ => self.inner.write32(offset, value),
+                }
+            }
+        }
+        let mut retry_gpu = FailOnceEoiGpu {
+            inner: QueuedPriFaultGpu {
+                queue: std::collections::VecDeque::from([f2]),
+                extra_niso_bits: 0,
+                pmc_en: 0,
+                bus_err_inst_lo: false,
+            },
+            fail_eoi: true,
+            niso_en: GV100_HUB_NON_REPLAYABLE_INTR_MASK,
+        };
+        let mut retry_svc = StormGuardedServicer::new(GV100_LIVE_IRQ_MASK);
+        let mut retry_sink = CappedSink {
+            cap: 0,
+            faults: std::vec::Vec::new(),
+        };
+        let mut retry_out = ServiceOutcome::default();
+        assert!(retry_svc
+            .thread_service_into_with_sink(&mut retry_gpu, &mut retry_out, &mut retry_sink)
+            .is_err());
+        assert!(retry_svc.hub_paused_for_capacity);
+        assert_eq!(retry_gpu.niso_en, 0);
+        // Even if capacity reopens before the retry, retrying with the carried-over paused
+        // servicer commits a recoverable pause rather than an active servicer with NISO=0.
+        retry_sink.cap = 1;
+        retry_svc
+            .thread_service_into_with_sink(&mut retry_gpu, &mut retry_out, &mut retry_sink)
+            .unwrap();
+        assert!(retry_svc.hub_paused_for_capacity);
+        assert!(retry_out.hub_paused_for_capacity);
+        assert_eq!(retry_out.rearmed_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        assert_eq!(retry_gpu.inner.queue.len(), 1);
+        assert!(retry_svc.resume_hub_after_capacity(&mut retry_gpu).unwrap());
+        assert_eq!(retry_gpu.niso_en, GV100_HUB_NON_REPLAYABLE_INTR_MASK);
+        retry_svc
+            .thread_service_into_with_sink(&mut retry_gpu, &mut retry_out, &mut retry_sink)
+            .unwrap();
+        assert!(!retry_svc.hub_paused_for_capacity);
+        assert_eq!(retry_sink.faults, std::vec![(f2, XID_MMU_FAULT)]);
+        assert!(retry_gpu.inner.queue.is_empty());
 
         // 2b. All-ones PFB_NISO_INTR read (`Ok(u32::MAX)`) is treated consistently with a HUB
         //     read failure: quarantines ONLY PMC_BIT_HUB while PFIFO and PGRAPH stay armed.
