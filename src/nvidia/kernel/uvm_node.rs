@@ -497,6 +497,9 @@ struct SysmemPageTree {
     rm_space_id: u64,
     owner: usize,
     gpu_id: u32,
+    /// Unique id assigned in [`Self::init`]; never reused. Identifies this tree in
+    /// [`PendingManagedUnmap`] records (token and gpu_id are not unique/stable enough).
+    tree_id: u64,
     /// The GPU is run by GSP-RM ([`crate::gsp_route::ga10x_gpu`] when the tree was made): its leaf PTEs take
     /// [`crate::gsp_route::ga10x_kind`].
     ga10x_leaf: bool,
@@ -578,6 +581,7 @@ impl SysmemPageTree {
             rm_space_id: 0,
             owner: 0,
             gpu_id: 0,
+            tree_id: 0,
             ga10x_leaf: false,
             vid: None,
             vid_lost: false,
@@ -947,6 +951,7 @@ impl SysmemPageTree {
         self.tlb_flush_needed = false;
         self.channel_tlb_dirty = false;
         if let Some(root) = self.alloc_page(0) {
+            self.tree_id = NEXT_TREE_ID.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             self.token = token;
             self.rm_space_id = rm_space_id;
             self.gsp_backed = crate::ga10x::is_ga10x(gpu_id);
@@ -3506,6 +3511,7 @@ static mut PENDING_TREE_RETRY_CURSOR: usize = 0;
 /// Pages per `nv_rs_uvm_alloc_insert_pages` call (`NV_RS_UVM_INSERT_BATCH` in uvm_node.c).
 const MANAGED_INSERT_BATCH: usize = 64;
 const PENDING_TREE_RETRY_BATCH: usize = 8;
+static NEXT_TREE_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 /// Owner of a kept page tree or semaphore pool once its file is gone (`nv_rs_uvm_file_release`): no file has this
 /// address, so nothing a later file does finds or reuses them.
@@ -3608,6 +3614,8 @@ fn rollback_managed_map_cpu_gpu(
             pending_free: false,
             unmap_pending: false,
             unheld_unmap_pending: false,
+            unmap_pending_fallback: false,
+            unmap_record_open: false,
             removed_from: BlockPageMask::empty(),
             vid_losses: vid_losses(),
             owner,
@@ -3616,7 +3624,7 @@ fn rollback_managed_map_cpu_gpu(
             pages: allocated as u32,
             cpu_pages: ptr_array,
         };
-        free_managed_range_slot(&mut table.as_mut_slice()[slot_idx], false);
+        free_managed_range_slot(&mut table.as_mut_slice()[slot_idx], slot_idx, false);
     } else {
         free_managed_backing_pages(allocated, ptr_array);
     }
@@ -3652,6 +3660,39 @@ fn has_pending_unmap_overlap(owner: usize, base: u64, length: u64) -> bool {
     table.iter().any(|e| {
         e.pending_free
             && e.unmap_pending
+            && e.closed_owner == 0
+            && (owner == 0 || e.owner == 0 || e.owner == owner)
+            && e.base < end
+            && base < e.end()
+    })
+}
+
+/// Per-tree version of [`has_pending_unmap_overlap`]: true only when a `PendingManagedUnmap`
+/// record for this exact tree overlaps, or when a slot could not be split per-tree
+/// (`unmap_pending_fallback`) and the owner-wide rule matches. A held tree therefore
+/// does not block a mapping in another tree of the same file.
+fn has_pending_unmap_overlap_for_tree(
+    tree_id: u64,
+    owner: usize,
+    base: u64,
+    length: u64,
+) -> bool {
+    if tree_id == 0 {
+        return has_pending_unmap_overlap(owner, base, length);
+    }
+    let end = base.saturating_add(length);
+    // SAFETY: caller holds `nv_rs_uvm_lock`, serializing all accesses below.
+    let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) }.as_slice();
+    let pending = unsafe { &*ptr::addr_of!(PENDING_MANAGED_UNMAPS) }.as_slice();
+    pending.iter().any(|rec| {
+        rec.tree_id == tree_id
+            && table
+                .get(rec.slot)
+                .is_some_and(|e| e.pending_free && e.unmap_pending && e.closed_owner == 0 && e.base < end && base < e.end())
+    }) || table.iter().any(|e| {
+        e.pending_free
+            && e.unmap_pending
+            && e.unmap_pending_fallback
             && e.closed_owner == 0
             && (owner == 0 || e.owner == 0 || e.owner == owner)
             && e.base < end
@@ -5298,7 +5339,7 @@ impl Backend for KernelUvmBackend {
         if let Err(st) = tree.ensure_ready() {
             return Ok(st);
         }
-        if has_pending_unmap_overlap(tree.owner, base, length) {
+        if has_pending_unmap_overlap_for_tree(tree.tree_id, tree.owner, base, length) {
             return Ok(status::BUSY_RETRY);
         }
         let is_peer_vram = is_video && tree.gpu_id != 0 && mem_gpu_id != tree.gpu_id;
@@ -5760,7 +5801,7 @@ impl Backend for KernelUvmBackend {
         if resource.descriptor == 0 || resource.size == 0 {
             return Ok(status::OK);
         }
-        if has_pending_unmap_overlap(tree.owner, va, resource.size) {
+        if has_pending_unmap_overlap_for_tree(tree.tree_id, tree.owner, va, resource.size) {
             return Ok(status::BUSY_RETRY);
         }
         // Bit 63 marks system memory (FECS events and all ZERO_FB GR buffers).
@@ -5921,7 +5962,7 @@ impl Backend for KernelUvmBackend {
             return Ok(st);
         }
         let pool_len = (table.pools.as_slice()[pool_idx].pages.len() as u64) * PAGE_4K;
-        if has_pending_unmap_overlap(tree.owner, base, pool_len) {
+        if has_pending_unmap_overlap_for_tree(tree.tree_id, tree.owner, base, pool_len) {
             return Ok(status::BUSY_RETRY);
         }
         let Some(mapping_slot) = tree.semaphore_pool_slot(pool_idx) else {
@@ -6016,7 +6057,7 @@ impl Backend for KernelUvmBackend {
         if let Err(st) = tree.ensure_ready() {
             return Ok(st);
         }
-        if has_pending_unmap_overlap(tree.owner, base, length) {
+        if has_pending_unmap_overlap_for_tree(tree.tree_id, tree.owner, base, length) {
             return Ok(status::BUSY_RETRY);
         }
         let pages = length / PAGE_4K;
@@ -6172,6 +6213,8 @@ impl Backend for KernelUvmBackend {
             pending_free: false,
             unmap_pending: false,
             unheld_unmap_pending: false,
+            unmap_pending_fallback: false,
+            unmap_record_open: false,
             removed_from: BlockPageMask::empty(),
             vid_losses: vid_losses(),
             owner,
@@ -6190,11 +6233,11 @@ impl Backend for KernelUvmBackend {
     fn managed_unmap(&mut self, base: u64) -> Result<(), Unavailable> {
         let owner = unsafe { *ptr::addr_of!(CURRENT_UVM_FILE) };
         let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-        if let Some(slot) = table
-            .iter_mut()
-            .find(|e| e.active && e.owner == owner && e.base == base)
+        if let Some(idx) = table
+            .iter()
+            .position(|e| e.active && e.owner == owner && e.base == base)
         {
-            free_managed_range_slot(slot, false);
+            free_managed_range_slot(&mut table.as_mut_slice()[idx], idx, false);
         }
         Ok(())
     }
@@ -6241,7 +6284,8 @@ impl Backend for KernelUvmBackend {
         }
         let table = unsafe { &*ptr::addr_of!(MANAGED_RANGES) };
         let tree_owner = tree.owner;
-        if has_pending_unmap_overlap(tree_owner, base, length) {
+        let tree_id = tree.tree_id;
+        if has_pending_unmap_overlap_for_tree(tree_id, tree_owner, base, length) {
             return Ok(status::BUSY_RETRY);
         }
         if !length.is_multiple_of(PAGE_4K) {
@@ -6441,6 +6485,14 @@ struct ManagedRange {
     /// [`VID_LOSSES`] when the range was made. A tree that lost its tables later ([`SysmemPageTree::vid_loss`]) can
     /// still name its pages; in one that had lost them before, it was never mapped.
     vid_losses: u64,
+    /// Set when `unmap_pending` could not be split into per-tree records (record
+    /// allocation failed). Per-tree checks then fall back to the owner-wide rule.
+    unmap_pending_fallback: bool,
+    /// Drain scratch: the ledger pass in [`drain_deferred_tlb_and_frees`] sets this for every
+    /// slot a record that survives the pass names, so the aggregate recompute there tests the
+    /// mark instead of rescanning the ledger per slot. Cleared at the start of that pass;
+    /// meaningful nowhere else.
+    unmap_record_open: bool,
     owner: usize,
     closed_owner: u16,
     base: u64,
@@ -6455,6 +6507,8 @@ impl ManagedRange {
             pending_free: false,
             unmap_pending: false,
             unheld_unmap_pending: false,
+            unmap_pending_fallback: false,
+            unmap_record_open: false,
             removed_from: BlockPageMask::empty(),
             vid_losses: 0,
             owner: 0,
@@ -6490,31 +6544,51 @@ impl ManagedRange {
     }
 
     /// Removes the range's PTEs from each of its trees that still has them ([`Self::left_in_tree`]) and that no hold
-    /// blocks ([`managed_teardown_blocked`]), and notes the skipped removal on the blocked ones
-    /// ([`SysmemPageTree::managed_unmap_skipped`]). False: a removal failed. `trees` is all of [`PAGE_TREES`].
+    /// blocks ([`managed_teardown_blocked`]), notes the skipped removal on the blocked ones
+    /// ([`SysmemPageTree::managed_unmap_skipped`]), and records every tree that still owes the unmap after the pass
+    /// (a blocked one or a failed one) in [`PENDING_MANAGED_UNMAPS`]. `(removed, record_incomplete)`: `removed` false:
+    /// a removal failed; `record_incomplete` false: an owed tree took no record, so the slot needs the owner-wide
+    /// fallback. `trees` is all of [`PAGE_TREES`]; `slot_idx` is this range's index in [`MANAGED_RANGES`].
     ///
     /// It flushes nothing. Each tree it tried owes an invalidate from here on, also after a failed removal, which can
     /// have cleared part of the range. A tree the range was removed from before owes nothing new: what it still owes is
     /// on the tree. The caller decides when to flush, before the backing goes.
-    fn unmap_from_unheld_trees(&mut self, trees: &mut [SysmemPageTree], tlb: SplitTlb) -> bool {
+    fn unmap_from_unheld_trees(
+        &mut self,
+        trees: &mut [SysmemPageTree],
+        tlb: SplitTlb,
+        slot_idx: usize,
+    ) -> (bool, bool) {
         let length = u64::from(self.pages).saturating_mul(PAGE_4K);
         let mut removed = true;
+        let mut record_incomplete = false;
         for (index, tree) in trees.iter_mut().enumerate() {
             if !self.left_in_tree(index, tree) {
                 continue;
             }
             if managed_teardown_blocked(tree) {
                 tree.managed_unmap_skipped = true;
+                // SAFETY: the caller holds `nv_rs_uvm_lock`; `PENDING_MANAGED_UNMAPS` is disjoint
+                // from `PAGE_TREES` and from `self`.
+                let pending = unsafe { &mut *ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS) };
+                if !record_owed_unmap(pending, slot_idx, tree.tree_id) {
+                    record_incomplete = true;
+                }
                 continue;
             }
             if tree.unmap_range_for_free(self.base, length, tlb) {
                 self.removed_from.set(index);
             } else {
                 removed = false;
+                // SAFETY: as above.
+                let pending = unsafe { &mut *ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS) };
+                if !record_owed_unmap(pending, slot_idx, tree.tree_id) {
+                    record_incomplete = true;
+                }
             }
             tree.tlb_flush_needed = true;
         }
-        removed
+        (removed, record_incomplete)
     }
 }
 
@@ -6546,6 +6620,42 @@ fn next_closed_owner() -> u16 {
 }
 
 static mut MANAGED_RANGES: KernelVec<ManagedRange> = KernelVec::new();
+
+/// One tree's still-owed deferred managed unmap: `slot` is an index into
+/// `MANAGED_RANGES` and `tree_id` is the tree's [`SysmemPageTree::tree_id`].
+#[derive(Clone, Copy)]
+struct PendingManagedUnmap {
+    slot: usize,
+    tree_id: u64,
+}
+
+static mut PENDING_MANAGED_UNMAPS: KernelVec<PendingManagedUnmap> = KernelVec::new();
+
+/// Records that tree `tree_id` still owes the deferred unmap of slot `slot`; duplicates for
+/// the same `(slot, tree)` are never added. A tree without an identity (never `init()`ed,
+/// id 0) cannot be recorded, and returns `false` to put the slot on the owner-wide fallback
+/// path. Caller holds `nv_rs_uvm_lock`, serializing all `PENDING_MANAGED_UNMAPS` access.
+fn record_owed_unmap(
+    pending: &mut KernelVec<PendingManagedUnmap>,
+    slot: usize,
+    tree_id: u64,
+) -> bool {
+    if tree_id == 0 {
+        return false;
+    }
+    if pending.iter().any(|rec| rec.slot == slot && rec.tree_id == tree_id) {
+        return true;
+    }
+    pending.push(PendingManagedUnmap { slot, tree_id }).is_some()
+}
+
+/// Drops every record naming `slot`: the slot's identity is gone (freed or emptied), so a
+/// later occupant of the same index must not inherit its debts. Caller holds
+/// `nv_rs_uvm_lock`, serializing all `PENDING_MANAGED_UNMAPS` access.
+fn drop_pending_unmap_records(slot: usize) {
+    let pending = unsafe { &mut *ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS) };
+    pending.retain_unordered(|rec| rec.slot != slot);
+}
 
 /// Semaphore pools and managed ranges allocate all their kernel pages at once. Admit
 /// `request` bytes under the host-RAM budget, counting the live pools and ranges (pending
@@ -6670,7 +6780,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     // SAFETY: caller holds `nv_rs_uvm_lock`, serializing all `MANAGED_RANGES` access, and keeps no reference to it.
     let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
     let has_pending_free = ranges.iter().any(|s| s.pending_free);
-    let tlb_pending = TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire);
+    let mut tlb_pending = TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire);
     // A clear flag alone does not end the pass: a range that waits only for a held tree
     // (`managed_slot_held`) leaves it clear, and whichever drain runs next has to notice that
     // the hold is gone.
@@ -6702,8 +6812,16 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
                 }
             }
         }
-        for slot in ranges.iter_mut() {
-            if !slot.pending_free || !slot.unmap_pending {
+        // The owner-wide sweep governs only fallback slots: their record set is incomplete
+        // by definition, so a tree that never got a record would otherwise never be retried,
+        // and a new mapping cannot enter on an address whose slot is in fallback (the
+        // per-tree lookup covers those too). Slots whose debts are all recorded are governed
+        // by the per-tree passes below: an owner-wide sweep here would reach trees that
+        // mapped the address only after the free and never owed the unmap. #2107's rule
+        // holds inside: a held slot only retries removals that failed in a non-blocked tree
+        // (`unheld_unmap_pending`).
+        for (idx, slot) in ranges.iter_mut().enumerate() {
+            if !slot.pending_free || !slot.unmap_pending || !slot.unmap_pending_fallback {
                 continue;
             }
             // A hold keeps the backing and the PTEs in the held tree. PTEs still to be removed from the other trees
@@ -6713,7 +6831,9 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
                 continue;
             }
             // The trees are flushed below, once for all ranges.
-            let unheld_failed = !slot.unmap_from_unheld_trees(trees.as_mut_slice(), split_tlb);
+            let (removed, record_incomplete) =
+                slot.unmap_from_unheld_trees(trees.as_mut_slice(), split_tlb, idx);
+            let unheld_failed = !removed;
             // The first failed removal of this range, whether or not a tree has noted that it was skipped.
             new_work |= unheld_failed && !slot.unheld_unmap_pending;
             // Kept also without a hold: one that appears before the next pass must not postpone the retry.
@@ -6721,7 +6841,118 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             unheld_left |= unheld_failed;
             if !held && !unheld_failed {
                 slot.unmap_pending = false;
+                slot.unmap_pending_fallback = false;
                 slot.base = 0;
+            } else {
+                // Stay in the owner-wide path only while some owed unmap is unrecorded;
+                // once every failure is recorded, the per-tree passes govern.
+                slot.unmap_pending_fallback = record_incomplete;
+            }
+        }
+        // Pass (per-tree records): try each recorded unmap once; drop records that
+        // succeeded or whose tree is gone. A teardown-blocked tree keeps its mappings and
+        // its record until it unblocks or retires (#2107's protection, now tracked per
+        // tree), so it never blocks lookups for the other trees of the file. A failure in
+        // a non-blocked tree asks for another retry pass (`unheld_left`); a successful
+        // removal asks for the invalidate (`tlb_pending`), as the owner-wide branch does.
+        let mut record_removed = false;
+        let mut record_unheld_failed = false;
+        {
+            // Raw access instead of a slice borrow: a confirmed removal records itself in the
+            // slot's `removed_from` bitmap, and the slot's read-only fields are all copied out
+            // before that write. Nothing changes `MANAGED_RANGES` length or reallocates it while
+            // the pointer is live (the caller holds `nv_rs_uvm_lock` for this whole pass).
+            let ranges_n = ranges.len();
+            // Start from no presence marks: the ledger pass below marks every slot a
+            // surviving record names, so the aggregate recompute tests a mark per slot
+            // instead of rescanning the ledger per slot.
+            for slot in ranges.iter_mut() {
+                slot.unmap_record_open = false;
+            }
+            // Derive the raw pointer only after the reset loop's borrow is done: a
+            // pointer taken before it is invalidated by the loop's writes under
+            // Stacked/Tree Borrows.
+            let ranges_rw = ranges.as_mut_slice().as_mut_ptr();
+            let pending = unsafe { &mut *ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS) };
+            pending.retain_unordered(|rec| {
+                // Match form, not `let ... else` / early `return`s: master's gate test
+                // (`test_deferred_drain_ends_early_only_with_no_flush_and_no_range_pending`)
+                // pins the drain body to a single `return` — the early guard — so this
+                // closure must express its keeps/drops as one value.
+                match if rec.slot < ranges_n {
+                    unsafe { Some(&*ranges_rw.add(rec.slot)) }
+                } else {
+                    None
+                } {
+                    None => false,
+                    Some(range) if !range.pending_free || !range.unmap_pending => false,
+                    Some(range) => {
+                        let total_len = (range.pages as u64).saturating_mul(PAGE_4K);
+                        let base = range.base;
+                        let tree_id = rec.tree_id;
+                        let mut failed = false;
+                        for (index, tree) in trees.iter_mut().enumerate() {
+                            if tree.active && tree.tree_id == tree_id {
+                                if managed_teardown_blocked(tree) {
+                                    failed = true;
+                                } else {
+                                    failed = !tree.unmap_range_for_free(base, total_len, split_tlb);
+                                    // Set after the attempt, as in `ManagedRange::unmap_from_unheld_trees`
+                                    // (every tree tried here owes an invalidate): a boundary split inside
+                                    // the unmap confirms an invalidate and clears `tlb_flush_needed`, so
+                                    // setting it before the attempt can lose the debt for the PTE stores
+                                    // that split removed.
+                                    tree.tlb_flush_needed = true;
+                                    if failed {
+                                        record_unheld_failed = true;
+                                    } else {
+                                        record_removed = true;
+                                        // This tree is done with the range: record it, as in
+                                        // `unmap_from_unheld_trees`, so `left_in_tree` checks that
+                                        // survive on another tree's record stop counting it as owed.
+                                        unsafe {
+                                            (*ranges_rw.add(rec.slot)).removed_from.set(index);
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        if failed {
+                            // The record survives this drain: mark the slot present for the
+                            // aggregate recompute below.
+                            unsafe {
+                                (*ranges_rw.add(rec.slot)).unmap_record_open = true;
+                            }
+                        }
+                        failed
+                    }
+                }
+            });
+        }
+        if record_unheld_failed {
+            unheld_left = true;
+        }
+        if record_removed {
+            tlb_pending = true;
+        }
+        // Recompute the aggregate flag from the surviving records: the ledger pass marked
+        // each slot that a surviving record names, so this tests that mark per slot in one
+        // pass instead of rescanning the ledger per slot.
+        for slot in ranges.iter_mut() {
+            if !slot.pending_free || slot.unmap_pending_fallback {
+                continue;
+            }
+            let still_pending = slot.unmap_record_open;
+            if !still_pending && slot.unmap_pending {
+                // No surviving record (and no fallback, excluded above): every owed
+                // unmap is done, whatever holds remain. Backing still waits for a
+                // held tree in the release loop.
+                slot.unmap_pending = false;
+                slot.unheld_unmap_pending = false;
+                slot.base = 0;
+            } else if still_pending {
+                slot.unmap_pending = true;
             }
         }
     }
@@ -6747,7 +6978,7 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
     }
     let mut any_pending_failed = false;
     if has_pending_free {
-        for slot in ranges.iter_mut() {
+        for (idx, slot) in ranges.iter_mut().enumerate() {
             if !slot.pending_free || managed_slot_held(slot, trees.as_slice()) {
                 continue;
             }
@@ -6757,6 +6988,8 @@ fn drain_deferred_tlb_and_frees(rmapi_lock_held: bool) {
             if !slot.unmap_pending && owner_flushed {
                 free_managed_backing_pages(slot.pages as usize, slot.cpu_pages);
                 *slot = ManagedRange::empty();
+                // SAFETY: caller holds `nv_rs_uvm_lock`; `trees` is not borrowed here.
+                drop_pending_unmap_records(idx);
             } else {
                 any_pending_failed = true;
             }
@@ -6791,7 +7024,7 @@ fn managed_slot_held(slot: &ManagedRange, trees: &[SysmemPageTree]) -> bool {
         .any(|tree| tree.active && slot.matches_tree(tree) && managed_teardown_blocked(tree))
 }
 
-fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
+fn free_managed_range_slot(slot: &mut ManagedRange, slot_idx: usize, rmapi_lock_held: bool) {
     if !slot.active {
         return;
     }
@@ -6806,7 +7039,9 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         SplitTlb::TryLock
     };
     let held = managed_slot_held(slot, trees.as_slice());
-    let unheld_failed = !slot.unmap_from_unheld_trees(trees.as_mut_slice(), split_tlb);
+    let (removed, record_incomplete) =
+        slot.unmap_from_unheld_trees(trees.as_mut_slice(), split_tlb, slot_idx);
+    let unheld_failed = !removed;
     let all_unmapped = !held && !unheld_failed;
     // 2. Flush GPU TLBs before returning backing host pages to Linux. A range held for a tree
     //    keeps its pages until the hold is gone, but every tree whose PTEs were removed above is
@@ -6832,6 +7067,8 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
     if (all_unmapped && all_flushed) || ptr_array.is_null() {
         free_managed_backing_pages(pages, ptr_array);
         *slot = ManagedRange::empty();
+        // SAFETY: caller holds `nv_rs_uvm_lock`.
+        unsafe { drop_pending_unmap_records(slot_idx) };
     } else {
         slot.active = false;
         slot.pending_free = true;
@@ -6839,6 +7076,7 @@ fn free_managed_range_slot(slot: &mut ManagedRange, rmapi_lock_held: bool) {
         // A failed removal from a non-blocked tree is remembered also without a hold: a hold that
         // appears later sends the drain to the held branch, which retries it only by this flag.
         slot.unheld_unmap_pending = unheld_failed;
+        slot.unmap_pending_fallback = record_incomplete && !all_unmapped;
         if all_unmapped {
             slot.base = 0;
         }
@@ -7211,7 +7449,7 @@ fn close_eager_range(owner: usize, start: u64, end: u64) -> NvStatus {
         };
         if close {
             let slot = &mut table.as_mut_slice()[idx];
-            free_managed_range_slot(slot, false);
+            free_managed_range_slot(slot, idx, false);
         }
     }
     status::OK
@@ -7219,9 +7457,9 @@ fn close_eager_range(owner: usize, start: u64, end: u64) -> NvStatus {
 
 fn free_managed_ranges_for_owner(owner: usize, rmapi_lock_held: bool) {
     let table = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-    for slot in table.iter_mut() {
+    for (idx, slot) in table.iter_mut().enumerate() {
         if slot.active && slot.owner == owner {
-            free_managed_range_slot(slot, rmapi_lock_held);
+            free_managed_range_slot(slot, idx, rmapi_lock_held);
         }
     }
 }
@@ -9147,8 +9385,8 @@ unsafe fn cleanup() {
             }
         }
         // No reference to the table is held across the drain, which changes it.
-        for slot in (&mut *ptr::addr_of_mut!(MANAGED_RANGES)).iter_mut() {
-            free_managed_range_slot(slot, true);
+        for (idx, slot) in (&mut *ptr::addr_of_mut!(MANAGED_RANGES)).iter_mut().enumerate() {
+            free_managed_range_slot(slot, idx, true);
         }
         drain_deferred_tlb_and_frees(true);
 
@@ -9180,6 +9418,8 @@ fn free_ranges_left_at_unload(ranges: &mut KernelVec<ManagedRange>) -> usize {
         }
     }
     ranges.clear_and_free();
+    // SAFETY: caller holds `nv_rs_uvm_lock` through `cleanup`.
+    unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).clear_and_free() };
     freed
 }
 
@@ -9199,6 +9439,8 @@ fn retire_page_trees(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod managed_coverage;
 
     /// HMM end to end: whatever `uvm_node.c` reports (every ModuleConfig bit, `nv_rs_uvm_set_module_config`) and
     /// whether a driver profile is active, [`environment`] is the stock mapping limited to the implemented steps: since
@@ -11305,7 +11547,7 @@ mod tests {
             assert_eq!(tree.alloc_page(0), Some(0));
             assert_eq!(trees.push(tree), Some(0));
             let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
-            free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+            free_managed_range_slot(&mut ranges.as_mut_slice()[slot], slot, true);
             let kept = ranges.as_slice()[slot];
             assert!(kept.pending_free && kept.unmap_pending, "{hold:?}");
             assert_eq!(kept.cpu_pages, pages);
@@ -11346,7 +11588,7 @@ mod tests {
         let flushed = || TLB_FLUSHES.with(|f| f.borrow().iter().map(|&(gpu, _)| gpu).collect::<std::vec::Vec<_>>());
         // The healthy tree's flush is confirmed right away: no flush work is left.
         let (slot, pages) = push_managed_page(ranges, 1, 0x2_0000_0000);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[slot], slot, true);
         assert_eq!(flushed(), [4]);
         assert!(ranges.as_slice()[slot].pending_free);
         assert_eq!(ranges.as_slice()[slot].cpu_pages, pages);
@@ -11355,7 +11597,7 @@ mod tests {
         TLB_FLUSHES.with(|f| f.borrow_mut().clear());
         TLB_FLUSH_OK.with(|ok| ok.set(false));
         let (second, _) = push_managed_page(ranges, 1, 0x2_0020_0000);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[second], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[second], second, true);
         assert_eq!(flushed(), [4]);
         assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
         TLB_FLUSH_OK.with(|ok| ok.set(true));
@@ -11391,6 +11633,8 @@ mod tests {
             range.pending_free = true;
             range.unmap_pending = true;
             range.unheld_unmap_pending = true;
+            // Staged without records: the owner-wide path must govern it.
+            range.unmap_pending_fallback = true;
         }
         // No other flush work: the drain runs for the pending range, and flushes GPU 4 only
         // because the retry removed its PTEs.
@@ -11429,6 +11673,8 @@ mod tests {
             range.pending_free = true;
             range.unmap_pending = true;
             range.unheld_unmap_pending = true;
+            // Staged without records: the owner-wide path must govern it.
+            range.unmap_pending_fallback = true;
         }
         TLB_FLUSH_OK.with(|ok| ok.set(false));
         let _ = unsafe { with_rmapi_lock(|| nv_rs_uvm_drain_deferred_frees()) };
@@ -11483,6 +11729,8 @@ mod tests {
         range.active = false;
         range.pending_free = true;
         range.unmap_pending = true;
+        // Staged without records: the owner-wide path must govern it.
+        range.unmap_pending_fallback = true;
         slot
     }
 
@@ -11491,7 +11739,7 @@ mod tests {
         // SAFETY: as in `push_tree`, for `MANAGED_RANGES`.
         let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
         let pushed = push_managed_page(ranges, owner, base);
-        free_managed_range_slot(&mut ranges.as_mut_slice()[pushed.0], true);
+        free_managed_range_slot(&mut ranges.as_mut_slice()[pushed.0], pushed.0, true);
         pushed
     }
 
@@ -11559,7 +11807,7 @@ mod tests {
             // SAFETY: as above.
             let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.as_mut_slice();
             for slot in [before, between, after] {
-                free_managed_range_slot(&mut ranges[slot], true);
+                free_managed_range_slot(&mut ranges[slot], slot, true);
             }
             let pending = || [before, between, after].map(|slot| managed_range(slot).pending_free);
             assert_eq!(pending(), [true, true, false]);
@@ -12414,7 +12662,7 @@ mod tests {
         {
             // SAFETY: as above, for this block.
             let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-            free_managed_range_slot(&mut ranges.as_mut_slice()[before], false);
+            free_managed_range_slot(&mut ranges.as_mut_slice()[before], before, false);
         }
         // Beside the first one, so the lost tree has directories, but no PTE, for it.
         let since = push_unmapped_page(owner, 0x2_0020_0000);
@@ -12604,6 +12852,7 @@ mod tests {
         let (trees, ranges) =
             unsafe { (&mut *ptr::addr_of_mut!(PAGE_TREES), &mut *ptr::addr_of_mut!(MANAGED_RANGES)) };
         ranges.clear_and_free();
+        unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).clear_and_free() };
         let mut pools = SemaphorePoolTable::new();
         trees.as_mut_slice()[0].destroy(&mut pools);
         trees.clear_and_free();
@@ -12958,7 +13207,7 @@ mod tests {
             // SAFETY: Single-threaded test; `free_managed_range_slot` accesses `PAGE_TREES`
             // (not `MANAGED_RANGES`), and the `ranges` borrow ends at the closing brace.
             let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
-            free_managed_range_slot(&mut ranges.as_mut_slice()[slot], false);
+            free_managed_range_slot(&mut ranges.as_mut_slice()[slot], slot, false);
             assert!(ranges.as_slice()[slot].pending_free);
         }
         assert!(TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
@@ -13285,6 +13534,219 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pending_unmap_is_tracked_per_tree() {
+        let _guard = PageTreesTestGuard::lock();
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        ranges.clear_and_free();
+        unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).clear_and_free() };
+        let mut held = SysmemPageTree::new();
+        held.active = true;
+        held.owner = 1;
+        held.gpu_id = 1;
+        held.tree_id = 101;
+        assert_eq!(held.alloc_page(0), Some(0));
+        assert_eq!(trees.push(held), Some(0));
+        let mut other = SysmemPageTree::new();
+        other.active = true;
+        other.owner = 1;
+        other.gpu_id = 2;
+        other.tree_id = 102;
+        assert_eq!(other.alloc_page(0), Some(0));
+        assert_eq!(trees.push(other), Some(1));
+        let cpu_pages =
+            unsafe { nv_rs_uvm_kvzalloc(mem::size_of::<*mut c_void>()) }.cast::<*mut c_void>();
+        let (mut phys, mut cpu) = (0, ptr::null_mut());
+        assert_eq!(unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) }, 0);
+        unsafe { cpu_pages.write(cpu) };
+        let slot = ranges
+            .push(ManagedRange {
+                active: false,
+                pending_free: true,
+                unmap_pending: true,
+                unmap_pending_fallback: false,
+                unmap_record_open: false,
+                unheld_unmap_pending: false,
+                removed_from: BlockPageMask::empty(),
+                vid_losses: vid_losses(),
+                owner: 1,
+                closed_owner: 0,
+                base: 0x2_0000_0000,
+                pages: 1,
+                cpu_pages,
+            })
+            .unwrap();
+        unsafe {
+            (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS))
+                .push(PendingManagedUnmap {
+                    slot,
+                    tree_id: 101,
+                })
+                .unwrap();
+        }
+        // Owner-wide check still blocks, but the unrecorded tree does not.
+        assert!(has_pending_unmap_overlap(1, 0x2_0000_0000, PAGE_4K));
+        assert!(has_pending_unmap_overlap_for_tree(101, 1, 0x2_0000_0000, PAGE_4K));
+        assert!(!has_pending_unmap_overlap_for_tree(102, 1, 0x2_0000_0000, PAGE_4K));
+        assert!(!has_pending_unmap_overlap_for_tree(101, 1, 0x2_0000_1000, PAGE_4K));
+        free_managed_backing_pages(1, cpu_pages);
+        ranges.clear_and_free();
+        unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).clear_and_free() };
+        let mut pools = SemaphorePoolTable::new();
+        for tree in trees.as_mut_slice() {
+            if tree.active {
+                tree.destroy(&mut pools);
+            }
+        }
+        trees.clear_and_free();
+    }
+
+    /// #2258 review: a slot whose per-tree record allocation failed at free time stays in
+    /// the owner-wide path. The drain must retry its unmaps and clear the slot once they
+    /// succeed, or `unmap_pending` never clears and its backing is pinned forever.
+    #[test]
+    fn fallback_pending_slot_recovers_via_owner_wide_retry() {
+        let _guard = PageTreesTestGuard::lock();
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        ranges.clear_and_free();
+        unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).clear_and_free() };
+        let mut tree = SysmemPageTree::new();
+        tree.active = true;
+        tree.owner = 1;
+        tree.gpu_id = 1;
+        tree.tree_id = 111;
+        assert_eq!(tree.alloc_page(0), Some(0));
+        assert_eq!(trees.push(tree), Some(0));
+        let cpu_pages =
+            unsafe { nv_rs_uvm_kvzalloc(mem::size_of::<*mut c_void>()) }.cast::<*mut c_void>();
+        let (mut phys, mut cpu) = (0, ptr::null_mut());
+        assert_eq!(unsafe { nv_rs_uvm_alloc_pt_page(&mut phys, &mut cpu) }, 0);
+        unsafe { cpu_pages.write(cpu) };
+        let slot = ranges
+            .push(ManagedRange {
+                active: false,
+                pending_free: true,
+                unmap_pending: true,
+                unmap_pending_fallback: true,
+                unmap_record_open: false,
+                unheld_unmap_pending: false,
+                removed_from: BlockPageMask::empty(),
+                vid_losses: vid_losses(),
+                owner: 1,
+                closed_owner: 0,
+                base: 0x2_0000_0000,
+                pages: 1,
+                cpu_pages,
+            })
+            .unwrap();
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        unsafe { nv_rs_uvm_drain_deferred_frees() };
+        // The owner-wide retry unmapped the tree, cleared both pending flags, and the
+        // backing was freed in the same drain.
+        let done = ranges.as_slice()[slot];
+        assert!(!done.pending_free);
+        assert!(!done.unmap_pending);
+        assert!(!done.unmap_pending_fallback);
+        unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).clear_and_free() };
+        ranges.clear_and_free();
+        let mut pools = SemaphorePoolTable::new();
+        for tree in trees.as_mut_slice() {
+            if tree.active {
+                tree.destroy(&mut pools);
+            }
+        }
+        trees.clear_and_free();
+    }
+
+    /// #2258 review: a pending unmap owed by a kept tree of a closed file must be retried,
+    /// not dropped when the slot takes its `closed_owner` identity. Dropping it cleared
+    /// `unmap_pending` and freed the backing while the tree still mapped it.
+    #[test]
+    fn closed_owner_pending_unmap_is_retried_not_dropped() {
+        let _guard = PageTreesTestGuard::lock();
+        let _tlb = TlbInvalidateGuard::completes();
+        const GPU: u32 = 9;
+        let _vid = fake_vid_mem::install(GPU, 1, 16);
+        let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
+        let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
+        ranges.clear_and_free();
+        unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).clear_and_free() };
+        // A kept tree of a closed file holding a live 2 MiB leaf over the range: the
+        // deferred unmap must clear it before the backing can go.
+        let (mut kept, mut pools) = tree_with_vid_2m(GPU, 0x2_0000_0000, pte_2m(0x20_0000));
+        kept.owner = KEPT_OWNER;
+        kept.closed_owner = 7;
+        kept.tree_id = 207;
+        kept.hold = TreeHold::Kept;
+        assert_eq!(trees.push(kept), Some(0));
+        let cpu_pages = unsafe {
+            nv_rs_uvm_kvzalloc(mem::size_of::<*mut c_void>() * 512)
+        }
+        .cast::<*mut c_void>();
+        let slot = ranges
+            .push(ManagedRange {
+                active: false,
+                pending_free: true,
+                unmap_pending: true,
+                unmap_pending_fallback: false,
+                unmap_record_open: false,
+                unheld_unmap_pending: false,
+                removed_from: BlockPageMask::empty(),
+                vid_losses: vid_losses(),
+                owner: KEPT_OWNER,
+                closed_owner: 7,
+                base: 0x2_0000_0000,
+                pages: 512,
+                cpu_pages,
+            })
+            .unwrap();
+        unsafe {
+            (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS))
+                .push(PendingManagedUnmap {
+                    slot,
+                    tree_id: 207,
+                })
+                .unwrap();
+        }
+        TLB_FLUSH_OK.with(|ok| ok.set(true));
+        // A Kept tree keeps its mappings while the GPU may still walk it, so the drain
+        // must not unmap it: the record and both pending flags stay until it retires.
+        fake_vid_mem::with(|fake| fake.fail_writes = false);
+        unsafe { nv_rs_uvm_drain_deferred_frees() };
+        {
+            let t = unsafe { &(*ptr::addr_of!(PAGE_TREES)).as_slice()[0] };
+            let (p0, i0) = t.pde0_of(0x2_0000_0000).expect("directories");
+            assert_ne!(
+                t.pde0_low(p0, i0).unwrap() & mmu_v2::PTE_VALID_TRUE,
+                0,
+                "the drain cleared the kept tree's 2 MiB mapping"
+            );
+        }
+        assert!(ranges.as_slice()[slot].pending_free);
+        assert!(ranges.as_slice()[slot].unmap_pending);
+        assert!(unsafe {
+            (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS))
+                .iter()
+                .any(|rec| rec.slot == slot && rec.tree_id == 207)
+        });
+        // Once the kept tree retires, the next drain drops the record and frees backing.
+        unsafe { with_rmapi_lock(|| trees.as_mut_slice()[0].destroy(&mut pools)) };
+        unsafe { nv_rs_uvm_drain_deferred_frees() };
+        assert!(!ranges.as_slice()[slot].pending_free);
+        assert!(unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).is_empty() });
+        assert!(!TLB_FLUSH_PENDING.load(core::sync::atomic::Ordering::Acquire));
+        unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).clear_and_free() };
+        ranges.clear_and_free();
+        for tree in trees.as_mut_slice() {
+            if tree.active {
+                unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+            }
+        }
+        trees.clear_and_free();
+    }
+
     fn push_managed_page(
         ranges: &mut KernelVec<ManagedRange>,
         owner: usize,
@@ -13303,6 +13765,8 @@ mod tests {
             pending_free: false,
             unmap_pending: false,
             unheld_unmap_pending: false,
+            unmap_pending_fallback: false,
+            unmap_record_open: false,
             removed_from: BlockPageMask::empty(),
             vid_losses: vid_losses(),
             owner,
@@ -13332,9 +13796,8 @@ mod tests {
                 tree.hold = TreeHold::Normal;
             }
         }
-        // SAFETY: as above; `free_managed_range_slot` itself borrows only `PAGE_TREES`.
-        for slot in unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.iter_mut() {
-            free_managed_range_slot(slot, true);
+        for (idx, slot) in unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) }.iter_mut().enumerate() {
+            free_managed_range_slot(slot, idx, true);
         }
         REAL_GPU_TLB_FLUSH.with(|flag| flag.set(false));
         TLB_FLUSH_OK.with(|ok| ok.set(true));
@@ -13347,6 +13810,7 @@ mod tests {
         // SAFETY: as above.
         let ranges = unsafe { &mut *ptr::addr_of_mut!(MANAGED_RANGES) };
         ranges.clear_and_free();
+        unsafe { (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).clear_and_free() };
         // SAFETY: as above.
         let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
         let mut pools = SemaphorePoolTable::new();
@@ -14322,6 +14786,8 @@ mod tests {
                 }
                 trees.clear_and_free();
                 pools.pools.clear_and_free();
+                // Records name table indexes, which the next test may reuse.
+                (*ptr::addr_of_mut!(PENDING_MANAGED_UNMAPS)).clear_and_free();
             }
             Self(guard)
         }
@@ -16085,6 +16551,8 @@ mod tests {
                     pending_free: true,
                     unmap_pending: true,
                     unheld_unmap_pending: false,
+                    unmap_pending_fallback: false,
+                    unmap_record_open: false,
                     removed_from: BlockPageMask::empty(),
                     vid_losses: vid_losses(),
                     owner: OWNER,
