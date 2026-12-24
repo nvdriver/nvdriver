@@ -18,14 +18,16 @@ class FlashInfoRomActivationTests(unittest.TestCase):
         self.assertEqual(len(functions), 1, name)
         code = re.sub(r"//[^\n]*|/\*.*?\*/", "", functions[0], flags=re.S)
         return re.findall(
-            r"\b(populate_live_inforom|refresh_flash_inforom|apply_live_inforom_retired_pages)\(",
-            code,
+            r"\b((?:populate_live_inforom|refresh_flash_inforom|apply_live_inforom_retired_pages)(?=\()"
+            r"|read_gv100_ecc_units\([^;]*;)",
+            " ".join(code.split()),
         )
 
     def test_gv100_reads_it_between_the_flat_scan_and_the_retired_pages(self):
         self.assertEqual(
             self.calls("finish_runtime_activation"),
-            ["populate_live_inforom", "refresh_flash_inforom", "apply_live_inforom_retired_pages"],
+            ["populate_live_inforom", "refresh_flash_inforom",
+             "read_gv100_ecc_units( ecc_report_disabled(), try_rd, );", "apply_live_inforom_retired_pages"],
         )
 
     def test_the_legacy_path_reads_it_once(self):

@@ -2559,7 +2559,7 @@ fn answer_cpu_rm_entries(g: &Ga10xGpu, cmd: u32, v2: &mut [u8]) {
         0x2080_1823 => {
             cpu_rm_info::patch_bus_info_list(v2, 4, n, g.boot_id().arch_family(), || g.link_caps())
         }
-        0x2080_0102 => cpu_rm_info::patch_gpu_info_list(v2, 4, n),
+        0x2080_0102 => cpu_rm_info::patch_gpu_info_list(v2, 4, n, g.boot_id().arch_family()),
         _ => {}
     }
 }
@@ -2582,9 +2582,11 @@ fn try_get_info_cached(g: &mut Ga10xGpu, class: u32, cmd: u32, params: &mut [u8]
                     .or_else(|| cpu_rm_info::bus_gart_info(idx, family))
             })
         }
-        0x2080_0102 => g
-            .rm_ctrl_cache
-            .try_get_info(class, cmd, params, cpu_rm_info::gpu_info),
+        0x2080_0102 => {
+            let family = g.boot_id().arch_family();
+            g.rm_ctrl_cache
+                .try_get_info(class, cmd, params, |idx| cpu_rm_info::gpu_info(idx, family))
+        }
         0x2080_1303 => g.rm_ctrl_cache.try_get_info(class, cmd, params, |idx| {
             matches!(idx, 0x09 | 0x12 | 0x16).then_some(0)
         }),
@@ -7490,9 +7492,10 @@ fn post_alloc_virtual_sparse(
         // Only allow the caller to drop the VA reservation when every partial sparse
         // entry has been cleared, flushed, and TLB-invalidated; otherwise keep the VA
         // range reserved so it cannot be reused while stale sparse PTEs remain live.
-        let safe_to_drop = g.mem.unsparsify_range(root, range.base, len).is_ok()
-            && g.fb_flush().is_ok()
-            && g.mem.tlb_invalidate(root).is_ok();
+        let unsparsified = g.mem.unsparsify_range(root, range.base, len).is_ok();
+        let invalidated = g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok();
+        g.mem.retire_detached_tables(root, invalidated);
+        let safe_to_drop = unsparsified && invalidated;
         return Some((st, safe_to_drop));
     }
     trace(
@@ -7582,6 +7585,8 @@ fn pre_free_virtual_sparse(
     let res = g.mem.unsparsify_range(root, range.base, len);
     let flush_ok = g.fb_flush().is_ok();
     let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
+    // tables the free detached are reused only once the GPU's TLB has dropped them
+    g.mem.retire_detached_tables(root, flush_ok && tlb_ok);
     if res.is_err() || !flush_ok || !tlb_ok {
         // Restore sparse PDE/PTE entries on the retained `FLAG_SPARSE` object so subsequent
         // GPU accesses continue to receive sparse zero-fill rather than faulting while the
@@ -13316,11 +13321,15 @@ pub(crate) fn ga10x_unmap_root(
             g.mem.unsparsify_range(root, va, size).is_err()
         };
         if failed {
-            let _ = g.fb_flush();
-            let _ = g.mem.tlb_invalidate(root);
+            let flush_ok = g.fb_flush().is_ok();
+            let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
+            g.mem.retire_detached_tables(root, flush_ok && tlb_ok);
             return Some(nv_rs_core::rmapi::status::NO_MEMORY);
         }
-        if g.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
+        let invalidated = g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok();
+        // tables the unsparsify detached are reused only once the GPU's TLB has dropped them
+        g.mem.retire_detached_tables(root, invalidated);
+        if !invalidated {
             return Some(nv_rs_core::rmapi::status::TIMEOUT);
         }
         return Some(nv_rs_core::rmapi::status::OK);
@@ -13368,17 +13377,19 @@ pub(crate) fn ga10x_unmap_default_root(
     None
 }
 
-/// A leaf PTE for a GA10x GPU: the Volta kinds UVM uses mapped to Ampere's (GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06,
-/// SMSKED_MESSAGE 0xca -> 0x0f; NVIDIA's Ampere `dev_mmu.h`), and from Hopper on (`v3`, [`mmu_v3`]) in MMU format
-/// version 3. It reads no GPU state: the UVM page tree, also under `.mmap` without the RM API lock, passes what it
-/// learned of the GPU ([`ga10x_gpu`]) when it was made. Stock leaves the 0xfe of a Volta's memory object as it is
-/// (stock divergence SD-52).
+/// A leaf PTE for a GPU run by GSP-RM (Turing and later): the Volta kinds UVM uses mapped to Turing's (PITCH 0x00 and
+/// GENERIC_16BX2 0xfe -> GENERIC_MEMORY 0x06, SMSKED_MESSAGE 0xca -> 0x0f; `make_pte_turing`, 580.178.04
+/// uvm_turing_mmu.c:106, :116; `make_pte_hopper`, uvm_hopper_mmu.c:200, :230), and from Hopper on (`v3`, [`mmu_v3`]) in
+/// MMU format version 3. An entry without the valid bit (unmapped, sparse) has no kind and stays as it is.
+/// It reads no GPU state: the UVM page tree, also under `.mmap` without the RM API lock, passes what it learned of the
+/// GPU ([`ga10x_gpu`]) when it was made. Stock leaves the 0xfe of a Volta's memory object as it is (stock divergence
+/// SD-52).
 pub(crate) fn ga10x_kind(pte: u64, v3: bool) -> u64 {
     if pte & 1 == 0 {
         return pte;
     }
     let kind = match (pte >> 56) & 0xff {
-        0xfe => 0x06,
+        0x00 | 0xfe => 0x06,
         0xca => 0x0f,
         k => k,
     };
@@ -16681,6 +16692,24 @@ mod tests {
                 // Subdevice class (0x2080) resolves index 0x3d on the host without RPC.
                 assert_eq!(info_v2(g, 0x2080, 1, 2, 0x2080_0102, &mut v2), Ok(0));
                 assert_eq!(rd(&v2, 8), 1);
+            })
+        });
+        let _ = result;
+    }
+
+    #[test]
+    fn info_v2_answers_compr_bit_backing_copy_type_on_the_host_for_ga102() {
+        // GSP-RM 580.178.04 answers VIRTUAL (1); stock 620.85.02's CPU-RM PHYSICAL (0) on an RTX 3090 [O].
+        let mut v2 = [0u8; 12];
+        wr(&mut v2, 0, 1);
+        wr(&mut v2, 4, 0x45);
+        wr(&mut v2, 8, 1);
+        let result = crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, 0x1720_00a1); // GA102
+            ga10x::with_test_control_gpu(1, gsp, || {
+                let g = ga10x::get(1).expect("test gpu");
+                assert_eq!(info_v2(g, 0x2080, 1, 2, 0x2080_0102, &mut v2), Ok(0));
+                assert_eq!(rd(&v2, 8), 0);
             })
         });
         let _ = result;

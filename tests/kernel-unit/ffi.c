@@ -23,6 +23,7 @@ size_t nv_rs_force_pcie_gen_map_copy(uint8_t *out, size_t cap) { (void)out; (voi
 bool nv_rs_bringup_bar1(void) { return false; }
 bool nv_rs_runtime_engines(void) { return false; }
 bool nv_rs_nvlink_enabled(void) { return false; }
+bool nv_rs_disable_ecc(void) { return false; }
 void nv_rs_hardware_inventory_log(void *pci, u32 off, u32 value)
 { (void)pci; (void)off; (void)value; }
 void nv_rs_hardware_inventory_firmware(void *pci, int error, u32 records, u32 bytes)
@@ -938,8 +939,9 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_os_abandon_pages, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_acquire_cap, u32, int, u64 *)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_engine_events_now, void)
-UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64 *)
+UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_gtt, u32, u64, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_rusd, u32, u64, u64 *, u64 *)
 /* Pages given back through nv_rs_rmapi_os_free_pages, counted for the release tests. */
 static unsigned long freed_page_calls;

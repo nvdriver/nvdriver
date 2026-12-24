@@ -83,6 +83,9 @@ pub struct Gp100InfoRom {
     pub obd: [u8; OBD_SIZE],
     /// The OBD object was complete, with a matching header.
     pub obd_valid: bool,
+    /// The `EEN` (ECC enable, id 0xf) object was complete: all 112 bytes (`3s2bwb26d`), with the right size and tag, any
+    /// version, as stock `_nv037353rm` asks. With overlapping blocks stock can decide otherwise (stock divergence SD-113).
+    pub een_valid: bool,
     pub versions: [ObjectVersion; MAX_OBJECTS],
     pub version_count: u8,
 }
@@ -96,6 +99,7 @@ impl Gp100InfoRom {
         img_valid: false,
         obd: [0; OBD_SIZE],
         obd_valid: false,
+        een_valid: false,
         versions: [ObjectVersion {
             tag: [0; 3],
             version: 0,
@@ -154,6 +158,7 @@ impl Gp100InfoRom {
         self.img_valid = false;
         zero(&mut self.obd);
         self.obd_valid = false;
+        self.een_valid = false;
         for v in self.versions.iter_mut() {
             v.tag = [core::hint::black_box(0); 3];
             v.version = 0;
@@ -173,6 +178,7 @@ impl PartialEq for Gp100InfoRom {
             && self.area_size == other.area_size
             && self.img_valid == other.img_valid
             && self.obd_valid == other.obd_valid
+            && self.een_valid == other.een_valid
             && self.version_count == other.version_count
             && self
                 .versions
@@ -542,7 +548,8 @@ pub fn read_pbl_into(rd32: impl FnMut(u64) -> Option<u32>, buf: &mut [u8; 1536])
 /// `rd32` reads one BAR0 dword at an absolute BAR0 offset. Returns whether the
 /// file system was found; `out` then holds what could be read intact. A read
 /// that fails (`None`) stops the read at once: no further dword is read, `out` is left
-/// cleared and the result is false.
+/// cleared and the result is false. Only in the last step, which reads `EEN`, a failed read
+/// leaves `een_valid` false and keeps the rest.
 pub fn read_into(rd32: impl FnMut(u64) -> Option<u32>, out: &mut Gp100InfoRom) -> bool {
     out.clear();
     let mut prom = Prom::new(rd32);
@@ -554,7 +561,7 @@ pub fn read_into(rd32: impl FnMut(u64) -> Option<u32>, out: &mut Gp100InfoRom) -
 }
 
 /// [`read_into`] without the final clear: `None` when the area is not found or a
-/// read fails. `Some(false)` from `assemble` is a complete but invalid object, and
+/// read before the last step fails. `Some(false)` from `assemble` is a complete but invalid object, and
 /// the read goes on after it.
 fn read_area<F: FnMut(u64) -> Option<u32>>(
     prom: &mut Prom<F>,
@@ -572,7 +579,9 @@ fn read_area<F: FnMut(u64) -> Option<u32>>(
     if !out.obd_valid {
         zero(&mut out.obd);
     }
-    collect_versions(prom, base, size, out)
+    collect_versions(prom, base, size, out)?;
+    out.een_valid = assemble(prom, base, size, b"EEN", &mut [0; 112]).unwrap_or(false);
+    Some(())
 }
 
 #[cfg(test)]
@@ -756,6 +765,40 @@ mod tests {
             let list = read_pbl_into(|addr| im.dword(addr), &mut [0; 1536]);
             assert_eq!(list.is_some(), read);
         }
+    }
+
+    /// `EEN` without overlapping blocks is valid as in stock `_nv037353rm`: all 112 bytes, right size and tag, any
+    /// version, and a wrong block checksum only with state bit 3.
+    #[test]
+    fn een_is_valid_only_when_complete() {
+        let valid = |state: u8, len: usize, size: u8, sum: u8| {
+            let mut im = Image::new(0x2_0000);
+            let mut een = object(b"EEN", 7, 3, 0x70);
+            een[5] = size;
+            let at = im.block(state, b"EEN", 0, 1, &een[..len]);
+            im.bytes[at + 8] ^= sum;
+            im.read().een_valid
+        };
+        assert!(valid(0x06, 0x70, 0x70, 0) && valid(0x0e, 0x70, 0x70, 1));
+        assert!(!valid(0x06, 0x70, 0x70, 1), "checksum");
+        assert!(!valid(0x06, 0x40, 0x70, 0), "part missing");
+        assert!(!valid(0x06, 0x70, 0x60, 0), "size");
+        assert!(!Image::new(0x2_0000).read().een_valid);
+        // `EEN` is read last: a failed read there also ends the read, but the rest is kept.
+        let (mut im, een) = (standard(0x2_0000), object(b"EEN", 1, 0, 0x70));
+        im.next -= 1;
+        im.block(0x06, b"EEN", 0, 3, &een[..0x40]);
+        let bad = PROM_BASE + im.block(0x06, b"EEN", 0x40, 3, &een[0x40..]) as u64 + 0x20;
+        let (mut want, mut out, mut from_failure) = (im.read(), im.read(), 0);
+        assert!(want.een_valid && want.img().is_some() && want.obd().is_some());
+        assert!(!read_into(|_| None, &mut out) && out == Gp100InfoRom::EMPTY);
+        let failing = |addr| {
+            from_failure += u32::from(from_failure > 0 || addr == bad);
+            im.dword(addr).filter(|_| from_failure == 0)
+        };
+        assert!(read_into(failing, &mut out));
+        want.een_valid = false;
+        assert_eq!((from_failure, out), (1, want));
     }
 
     #[test]

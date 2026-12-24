@@ -2808,6 +2808,78 @@ fn nv50_p2p_alloc_and_free_matches_nv049876rm() {
         alloc(&mut node, client, client, 0x5004, CLASS_P2P, &mut rev).0,
         status::NOT_SUPPORTED.0
     );
+
+    // A peer whose chip has no P2P mailbox is refused the same way; a GM200 has one.
+    node.gpus.force_p2p = crate::rmapi::client::FORCE_P2P_DEFAULT;
+    for (boot0, expected) in [
+        (0x1170_00a2, status::NOT_SUPPORTED.0), // GM107
+        (0x1200_00a1, 0),                       // GM200
+    ] {
+        node.gpus.facts_mut(gpu1_id).unwrap().boot0 = boot0;
+        assert_eq!(
+            alloc(&mut node, client, client, 0x5005, CLASS_P2P, &mut rev).0,
+            expected,
+            "boot0={boot0:#x}"
+        );
+    }
+}
+
+#[test]
+fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
+    use crate::rmapi::client::{p2p_caps_matrix, p2p_get_caps_v2, INVALID_ID};
+    const IDS: [u32; 2] = [0x0500, 0x0600];
+    const GM107: u32 = 0x1170_00a2;
+    const GM108: u32 = 0x1180_00a2;
+    const GM200: u32 = 0x1200_00a1;
+    const GP104: u32 = 0x1340_00a1;
+    const GP107: u32 = 0x1370_00a1;
+    const GP108: u32 = 0x1380_00a1;
+    const GV100: u32 = 0x1400_00a1;
+    // (caps, first peer id) from 0x127, and the pair's caps from the matrix control.
+    let answers = |boots: [u32; 2], nvlink: bool| {
+        let mut node = Box::new(Node::new());
+        for (i, boot0) in boots.into_iter().enumerate() {
+            let mut gpu = v100(i as u32);
+            gpu.card.gpu_id = IDS[i];
+            let mut facts = GpuFacts::new(boot0, 0x13bd_10de, 0x10de, 0xa2);
+            facts.nvlink_links[0].active = nvlink;
+            facts.nvlink_links[0].remote_gpu_id = IDS[1 - i];
+            gpu.facts = Some(facts);
+            node.gpus.add(gpu).unwrap();
+            node.gpu_open(i as u32).unwrap();
+        }
+        let mut caps = [0u8; 8348];
+        caps[0..4].copy_from_slice(&IDS[0].to_le_bytes());
+        caps[4..8].copy_from_slice(&IDS[1].to_le_bytes());
+        caps[0x80..0x84].copy_from_slice(&2u32.to_le_bytes());
+        assert_eq!(p2p_get_caps_v2(&node.gpus, &mut caps), status::OK);
+        let mut matrix = [0u8; 1352];
+        matrix[0..4].copy_from_slice(&2u32.to_le_bytes());
+        matrix[8..12].copy_from_slice(&IDS[0].to_le_bytes());
+        matrix[12..16].copy_from_slice(&IDS[1].to_le_bytes());
+        assert_eq!(p2p_caps_matrix(&node.gpus, &mut matrix), status::OK);
+        (
+            word(&caps, 0x84),
+            word(&caps, 0x9c + 4),
+            word(&matrix, 72 + 4),
+        )
+    };
+    // One chip without a mailbox is enough to refuse the pair, on either side.
+    for chip in [GM107, GM108, GP107, GP108] {
+        for boots in [[chip, chip], [chip, GV100], [GV100, chip], [chip, GM200]] {
+            assert_eq!(answers(boots, false), (0, INVALID_ID, 0), "{boots:x?}");
+        }
+    }
+    // Chips that have one are answered as before, and so is an NVLink pair.
+    for boots in [
+        [GM200, GM200],
+        [GP104, GP104],
+        [GV100, GV100],
+        [GM200, GP104],
+    ] {
+        assert_eq!(answers(boots, false), (0x47, 0, 0x47), "{boots:x?}");
+    }
+    assert_eq!(answers([GV100, GV100], true), (0x1b, 0, 0x1b));
 }
 
 #[test]
@@ -3527,6 +3599,62 @@ fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
         });
         assert_eq!(st, 0, "simulation[{idx}]");
         assert_eq!(word(&reply, 0), 0x0001_0101, "simulation[{idx}]");
+    }
+}
+
+/// GV100 with ECC off and an intact `EEN` object: stock `_nv031075rm` answers OK, no unit enabled and
+/// units 3 to 6 supported [D]. With ECC on for all units the reply is the recorded one. Bit 0 of
+/// `0x9a050c` (`ecc_enabled`) decides neither, only the rest.
+#[test]
+fn gv100_ecc_status_follows_the_unit_states() {
+    use crate::gpu::gp100_inforom::Gp100InfoRom;
+    static EEN: Gp100InfoRom = Gp100InfoRom {
+        een_valid: true,
+        ..Gp100InfoRom::EMPTY
+    };
+    const GV100: (u32, u16) = (0x1400_00a1, 0x1db5);
+    const GP100: (u32, u16) = (0x1300_00a1, 0x1db5);
+    // `special`: 0 for a virtual GPU, 3 and 4 for a simulated one, 9 for none of them.
+    let ask = |special, (boot0, device), state, ir, ecc_enabled| {
+        let (st, reply) = ecc_status_reply(boot0, device, |f| {
+            f.props.is_virtual = special == 0;
+            f.props.simulation[3] = special == 3;
+            f.props.simulation[4] = special == 4;
+            f.gv100_ecc_units = state;
+            f.gp100_inforom = ir;
+            f.ecc_enabled = ecc_enabled;
+        });
+        let units = (0..reply.len())
+            .step_by(4)
+            .map(|off| (off, word(&reply, off)));
+        (st, units.filter(|unit| unit.1 != 0).collect::<Vec<_>>())
+    };
+    let on = [0x00, 0x28, 0x78, 0xa0, 0xc8, 0xf0].map(|off| (off, 0x0001_0101));
+    let off = [0x78, 0xa0, 0xc8, 0xf0].map(|off| (off, 0x0001_0000));
+    for bit0 in [false, true] {
+        let reply = ask(9, GV100, Some(false), Some(&EEN), bit0);
+        assert_eq!(reply, (0, off.to_vec()));
+        assert_eq!(ask(9, GV100, Some(true), None, bit0), (0, on.to_vec()));
+    }
+    for (chip, state, ir) in [
+        (GV100, Some(false), Some(&Gp100InfoRom::EMPTY)),
+        (GV100, Some(false), None),
+        (GV100, None, Some(&EEN)),
+        (GP100, Some(false), Some(&EEN)),
+        (GP100, Some(true), Some(&EEN)),
+    ] {
+        assert_eq!(ask(9, chip, state, ir, false), (0x56, Vec::new()));
+        assert_eq!(ask(9, chip, state, ir, true), (0, on.to_vec()));
+    }
+    // The one P100 with this InfoROM has no ECC-off reply yet.
+    let p100 = ask(9, (GP100.0, 0x15f8), Some(false), Some(&EEN), false);
+    assert_eq!(p100.0, 0x56);
+    // Virtual and simulated GPUs keep the answer of `ecc_enabled`, whatever the unit states.
+    for special in [0, 3, 4] {
+        for (state, bit0, want) in [(false, true, &on[..]), (true, false, &[])] {
+            let reply = ask(special, GV100, Some(state), Some(&EEN), bit0);
+            assert_eq!(reply, (0, want.to_vec()), "{special} {state}");
+        }
     }
 }
 
@@ -10495,6 +10623,42 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
         other => panic!("expected Video backing for 0x205, got {other:?}"),
     };
     assert_eq!(phys, 0x60_0000_0000 + vid_off);
+    // Spilled to host memory there is no BAR1 address to return.
+    let resident = node.classes.memory.find(kclient, 0x205).unwrap().backing;
+    node.classes
+        .memory
+        .find_mut(kclient, 0x205)
+        .unwrap()
+        .backing = memory::Backing::System {
+        pages: 1,
+        contiguous: false,
+        cache: 0,
+        gpu_cacheable: false,
+        kernel_mapped: false,
+        shared: false,
+        pte_kind: 0,
+        spilled: true,
+    };
+    let mut spilled_top = map_top;
+    exec(
+        &mut node,
+        &mut os,
+        &mut engine,
+        kern,
+        escape::RM_MAP_MEMORY,
+        &mut spilled_top,
+        &mut [],
+        &mut writes,
+    );
+    assert_eq!(
+        u32::from_le_bytes(spilled_top[40..44].try_into().unwrap()),
+        status::NOT_SUPPORTED.0
+    );
+    node.classes
+        .memory
+        .find_mut(kclient, 0x205)
+        .unwrap()
+        .backing = resident;
 
     let mut unmap_top = [0u8; 32];
     unmap_top[0..4].copy_from_slice(&kclient.to_le_bytes());
@@ -16117,6 +16281,7 @@ mod pr10_tests {
 
     #[derive(Default)]
     struct TestOs {
+        gtt: bool,
         dma_cleanup_log: Option<DmaCleanupLog>,
         next_token: u64,
         freed_pages: Vec<OsToken>,
@@ -16136,6 +16301,18 @@ mod pr10_tests {
     }
 
     impl OsMemory for TestOs {
+        fn alloc_gtt_pages(
+            &mut self,
+            gpu: u32,
+            count: u64,
+        ) -> Result<OsToken, nv_rs_abi::NvStatus> {
+            if !self.gtt {
+                return Err(status::NO_MEMORY);
+            }
+            assert_eq!(count, 32);
+            self.alloc_pages(gpu, count, 4096, false, 0, -1)
+        }
+
         fn alloc_pages(
             &mut self,
             _: u32,
@@ -18606,6 +18783,235 @@ mod pr10_tests {
             &mut node, &mut os, &mut eng, who1, cl1, dev1, 0x7001, 0x4003,
         );
         assert_eq!(va3, va1);
+    }
+
+    #[test]
+    fn gtt_spills_only_relocatable_local_memory_after_exhaustion() {
+        let ampere = ga106(0, 0x1073);
+        check_gtt_spill(ampere);
+        let mut gb203 = v100(0);
+        gb203.card.gpu_id = 0x1073;
+        gb203.facts = Some(GpuFacts::new(0x1b30_00a1, 0x2c05_10de, 0x5310_1462, 0xa1));
+        check_gtt_spill(gb203);
+    }
+
+    fn check_gtt_spill(mut g: Gpu) {
+        let mut node = Box::new(Node::new());
+        g.facts.as_mut().unwrap().video = Some(VideoRegion {
+            base: 0x1000_0000,
+            last: 0x1000_ffff,
+        });
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(74, false, 1);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        for (enabled, kind, flags, attr, attr2, expected) in [
+            (false, 0, 0, 0, 0, status::NO_MEMORY),
+            (true, 8, 0, 0, 0, status::NO_MEMORY),
+            (true, 0, memory::FLAG_FIXED, 0, 0, status::INVALID_STATE),
+            (true, 0, 0, 2 << 27, 0, status::NO_MEMORY),
+            (true, 0, 0, 1 << 12, 0, status::NO_MEMORY),
+            (true, 0, 0, 0, 1 << 16, status::NO_MEMORY),
+            (true, 0, 0, 0, 1 << 18, status::NO_MEMORY),
+            (true, 0, 0, 0, 0, status::OK),
+        ] {
+            os.gtt = enabled;
+            let mut p = [0u8; memory::PARAMS];
+            p[0..4].copy_from_slice(&1u32.to_le_bytes());
+            p[4..8].copy_from_slice(&u32::to_le_bytes(kind));
+            p[8..12].copy_from_slice(&flags.to_le_bytes());
+            p[24..28].copy_from_slice(&u32::to_le_bytes(attr));
+            p[28..32].copy_from_slice(&u32::to_le_bytes(attr2));
+            p[64..72].copy_from_slice(&0x2_0000u64.to_le_bytes());
+            p[80..88].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+            let original = p;
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    0x4101,
+                    memory::CLASS_VIDEO,
+                    &mut p
+                ),
+                expected.0
+            );
+            if expected != status::OK {
+                assert_eq!(p, original);
+                assert!(node.classes.memory.find(cl, 0x4101).is_none());
+            } else {
+                // Uncached backing: the reply says GPU_CACHEABLE = NO.
+                assert_eq!(
+                    u32::from_le_bytes(p[28..32].try_into().unwrap()) >> 2 & 3,
+                    2
+                );
+            }
+        }
+        let obj = node.classes.memory.find(cl, 0x4101).unwrap();
+        assert!(matches!(
+            obj.backing,
+            Backing::System {
+                pages: 0x1000_0001,
+                contiguous: false,
+                ..
+            }
+        ));
+        assert_eq!(obj.size, 0x2_0000);
+        // The client sees video memory, so it registers with a ThirdPartyP2P object like
+        // video memory (0x503c0104) and unregisters again (0x503c0105).
+        let mut sub = [0u8; 4];
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x4201, 0x2080, &mut sub),
+            0
+        );
+        let mut p2p = [0u8; 4];
+        p2p[0] = 1;
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, 0x4201, 0x4202, 0x503c, &mut p2p),
+            0
+        );
+        let mut p2p_control = |node: &mut Node, cmd: u32, params: &mut [u8]| {
+            let mut top = [0u8; 0x20];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&0x4202u32.to_le_bytes());
+            top[8..12].copy_from_slice(&cmd.to_le_bytes());
+            top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+            run_escape(
+                node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_CONTROL,
+                &mut top,
+                params,
+            )
+        };
+        let mut register = [0u8; 32];
+        register[0..4].copy_from_slice(&0x4101u32.to_le_bytes());
+        register[16..24].copy_from_slice(&0x2_0000u64.to_le_bytes());
+        assert_eq!(
+            p2p_control(&mut node, memory::CMD_P2P_REGISTER_VIDMEM, &mut register),
+            0
+        );
+        assert_eq!(node.classes.memory.find(cl, 0x4101).unwrap().p2p, 0x4202);
+        let mut unregister = [0u8; 4];
+        unregister.copy_from_slice(&0x4101u32.to_le_bytes());
+        assert_eq!(
+            p2p_control(
+                &mut node,
+                memory::CMD_P2P_UNREGISTER_VIDMEM,
+                &mut unregister
+            ),
+            0
+        );
+        assert_eq!(node.classes.memory.find(cl, 0x4101).unwrap().p2p, 0);
+        // Real system memory is not video memory: stock refuses it (`ADDR_FBMEM` check).
+        let spilled = node.classes.memory.find(cl, 0x4101).unwrap().backing;
+        let Backing::System { pages, .. } = spilled else {
+            unreachable!()
+        };
+        node.classes.memory.find_mut(cl, 0x4101).unwrap().backing = Backing::System {
+            pages,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable: false,
+            kernel_mapped: false,
+            shared: false,
+            pte_kind: 0,
+            spilled: false,
+        };
+        assert_eq!(
+            p2p_control(&mut node, memory::CMD_P2P_REGISTER_VIDMEM, &mut register),
+            status::NOT_SUPPORTED.0
+        );
+        node.classes.memory.find_mut(cl, 0x4101).unwrap().backing = spilled;
+        let obj = node.classes.memory.find(cl, 0x4101).unwrap();
+        let mut cpu = [0u8; 0x38];
+        cpu[..4].copy_from_slice(&cl.to_le_bytes());
+        cpu[4..8].copy_from_slice(&dev.to_le_bytes());
+        cpu[8..12].copy_from_slice(&0x4101u32.to_le_bytes());
+        cpu[24..32].copy_from_slice(&obj.size.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_MAP_MEMORY,
+                &mut cpu,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(os.user_maps[0].0, 0x1000_0001);
+        // Video memory accepts a REFLECTED mapping (16:15 = 2), so a spilled object does too.
+        let mut reflected = cpu;
+        reflected[32..40].fill(0);
+        reflected[44..48].copy_from_slice(&(2u32 << 15).to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_MAP_MEMORY,
+                &mut reflected,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(os.user_maps[1].0, 0x1000_0001);
+
+        let mut va = [0u8; 24];
+        va[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f2, 0x70, &mut va),
+            0
+        );
+        let mut dma = [0u8; 0x40];
+        dma[..8].copy_from_slice(&cpu[..8]);
+        dma[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+        dma[12..16].copy_from_slice(&0x4101u32.to_le_bytes());
+        dma[24..32].copy_from_slice(&0x2_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
+            0
+        );
+        let &(_, _, _, token, kind, read_only, volatile) = eng.sysmem_maps.last().unwrap();
+        assert_eq!(
+            (token, kind, read_only, volatile),
+            (0x1000_0001, 6, false, true)
+        );
+        // Blackwell: coherent system aperture, uncached RW, generic kind, full DMA address.
+        assert_eq!(
+            crate::gpu::ga10x_gsp::v3_range_pte(0x1_2345_6000, true, kind, read_only, volatile),
+            0x1_2345_668d
+        );
+        let mut f = [0u8; 16];
+        f[..4].copy_from_slice(&cl.to_le_bytes());
+        f[4..8].copy_from_slice(&dev.to_le_bytes());
+        f[8..12].copy_from_slice(&0x4101u32.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_FREE,
+                &mut f,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(os.freed_pages, [0x1000_0001]);
     }
 
     #[test]
@@ -23303,6 +23709,7 @@ mod pr10_tests {
                 status: 0,
                 writable: true,
                 taken: false,
+                created_id: 0,
             };
             let call = Call {
                 caller: who,
@@ -23404,6 +23811,7 @@ mod pr10_tests {
                 status: 0,
                 writable: true,
                 taken: false,
+                created_id: 0,
             };
             let call = Call {
                 caller: who,
