@@ -81,6 +81,10 @@ typedef u64 dma_addr_t;
 #define TEST_KERNEL_MINOR 12
 #endif
 #define LINUX_VERSION_CODE KERNEL_VERSION(TEST_KERNEL_MAJOR, TEST_KERNEL_MINOR, 0)
+/* Mirrors rmapi_node.c: RHEL_RELEASE_CODE/RHEL_RELEASE_VERSION exist only on RHEL kernels. */
+#ifndef NV_RS_RHEL_RELEASE_GE
+#define NV_RS_RHEL_RELEASE_GE(major, minor) 0
+#endif
 #define NV_RS_SYSTEM_DFL_WQ ((void *)1)
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define struct_size(p, member, n) (sizeof(*(p)) + (size_t)(n) * sizeof((p)->member[0]))
