@@ -1613,6 +1613,16 @@ pub(crate) fn keep_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) {
 }
 
 // ---- channel groups, context shares, channels ----
+/// An instance block's aperture as `channel_alloc` placed it (system memory on a ZERO_FB GPU): a fault packet names it
+/// with its address (`uvm_parent_gpu_fault_entry_to_va_space` matches both).
+fn inst_aperture(g: &Ga10xGpu) -> nv_rs_core::uvm::r620_faults::Aperture {
+    if g.mem.zero_fb {
+        nv_rs_core::uvm::r620_faults::Aperture::Sys
+    } else {
+        nv_rs_core::uvm::r620_faults::Aperture::Vid
+    }
+}
+
 #[inline(never)]
 fn chan_release(g: &mut Ga10xGpu, i: usize) {
     if g.objs.chan[i].uvm_retain_count > 0 {
@@ -1630,11 +1640,7 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     // Out of UVM's instance table before the instance block can be another channel's, by this slot's
     // own registration identity: a deferred release can complete after a newer channel reused these
     // handles, and token-only removal would delete the newer channel's entry instead.
-    let aperture = if g.mem.zero_fb {
-        nv_rs_core::uvm::r620_faults::Aperture::Sys
-    } else {
-        nv_rs_core::uvm::r620_faults::Aperture::Vid
-    };
+    let aperture = inst_aperture(g);
     crate::uvm_r620::channel_gone_registration(
         g,
         (u64::from(c.client) << 32) | u64::from(c.handle),
@@ -3682,8 +3688,10 @@ fn chan_submit_token(g: &mut Ga10xGpu, c: usize) -> Option<(u32, u32)> {
 static mut GSP_PINS: [(u64, u32, u32); nv_rs_core::uvm::interface_dispatch::MAX_UVM_RETAINED_CHANNELS] =
     [(0, 0, 0); nv_rs_core::uvm::interface_dispatch::MAX_UVM_RETAINED_CHANNELS];
 
-/// Pins a retained GSP-hosted channel and returns its submission values:
-/// `(token, runlist, chid, instance)`. The token is the value the
+/// Pins a retained GSP-hosted channel and returns its work-submit token,
+/// its identity as UVM's instance table keys it ([`uvm_instance`], with the
+/// runlist the token names) and whether it runs on GR. A channel without a
+/// group has group 0 and no subcontext. The token is the value the
 /// `GET_WORK_SUBMIT_TOKEN` ctrl returns for the channel; unlike the ctrl
 /// path this does not write the error-notifier record. Pinning defers the
 /// instance/ChID recycling in `chan_release` until the matching
@@ -3695,23 +3703,33 @@ pub(crate) fn pin_retained_channel(
     gpu_id: u32,
     client: u32,
     object: u32,
-) -> Option<(u32, u32, u32, u64)> {
+) -> Option<(u32, nv_rs_core::uvm::r620_faults::InstanceEntry, bool)> {
     let c = g.objs.live_chan(client, object)?;
     let (token, runlist) = chan_submit_token(g, c)?;
     if retained == 0 {
         return None;
     }
     let ch = g.objs.chan[c];
+    let (mut entry, gr) = uvm_instance(g, client, object).unwrap_or((
+        nv_rs_core::uvm::r620_faults::InstanceEntry {
+            aperture: inst_aperture(g),
+            inst_ptr: ch.inst,
+            chid: ch.chid,
+            ..Default::default()
+        },
+        false,
+    ));
+    entry.runlist = runlist;
     unsafe {
         let pins = &mut *core::ptr::addr_of_mut!(GSP_PINS);
         if pins.iter().any(|e| e.0 == retained) {
-            return Some((token, runlist, ch.chid, ch.inst));
+            return Some((token, entry, gr));
         }
         let slot = pins.iter_mut().find(|e| e.0 == 0)?;
         *slot = (retained, gpu_id, c as u32);
     }
     g.objs.chan[c].uvm_retain_count = g.objs.chan[c].uvm_retain_count.saturating_add(1);
-    Some((token, runlist, ch.chid, ch.inst))
+    Some((token, entry, gr))
 }
 
 /// Drops one retain pin on chan slot `i`; when the last pin goes and a
@@ -4167,15 +4185,8 @@ pub(crate) fn uvm_instance(
     let runlist = g.engine_topology().uvm_runlist(if tsg.engine != 0 { tsg.engine } else { 1 });
     let ch = g.objs.chan[c];
     let in_subctx = gr && ch.in_subctx;
-    // the instance block's aperture as `channel_alloc` placed it (system memory on a ZERO_FB GPU): a fault packet
-    // names it with its address (`uvm_parent_gpu_fault_entry_to_va_space` matches both)
-    let aperture = if g.mem.zero_fb {
-        nv_rs_core::uvm::r620_faults::Aperture::Sys
-    } else {
-        nv_rs_core::uvm::r620_faults::Aperture::Vid
-    };
     let entry = nv_rs_core::uvm::r620_faults::InstanceEntry {
-        aperture,
+        aperture: inst_aperture(g),
         inst_ptr: ch.inst,
         runlist,
         tsg_id: t as u32,
@@ -4522,6 +4533,18 @@ pub(crate) fn seed_test_channel(
     g.objs.chan[0].err_size = 64;
     g.objs.chan[0].alloc_seq = 1;
     g.objs.note_chan_used(0);
+}
+
+/// [`seed_test_channel`] in a GR channel group (TSG slot 3) with its instance block at `inst`.
+#[cfg(test)]
+pub(crate) fn seed_test_group_channel(g: &mut Ga10xGpu, client: u32, handle: u32, inst: u64) {
+    seed_test_channel(g, client, handle, 0, 0);
+    g.objs.chan[0].tsg = 9;
+    g.objs.chan[0].inst = inst;
+    g.objs.tsg[3].client = client;
+    g.objs.tsg[3].handle = 9;
+    g.objs.tsg[3].engine = 1;
+    g.objs.note_tsg_used(3);
 }
 
 #[cfg(test)]
@@ -7278,6 +7301,39 @@ pub(crate) mod tests {
                 assert!(g.mem.test_pool_bitmap().iter().all(|&w| w == 0));
             });
         }
+    }
+
+    /// UVM gets a retained channel's own group, subcontext and instance aperture: stock keys channel resources by
+    /// runlist and TSG id (`find_va_range`, uvm_user_channel.c:243-263), subcontexts by the same pair (uvm_gpu.c:3547)
+    /// and faults by instance address and aperture.
+    #[test]
+    fn a_retained_channel_carries_its_group_and_instance_aperture() {
+        use nv_rs_core::uvm::r620_faults::Aperture;
+        const RETAINED: u64 = 0x7711_0002;
+        with_ram_backed_test_gpu(0x0007_0092, 0x890_0000, 64, false, |g| {
+            let gpu_id = g.gpu_id;
+            g.test_report_engine(1);
+            g.gr_max_subctx = 64;
+            seed_test_group_channel(g, 1, 2, 0x12_3000);
+            g.objs.chan[0].chid = 7;
+            g.objs.chan[0].in_subctx = true;
+            g.objs.chan[0].subctx = 5;
+            for (zero_fb, aperture) in [(false, Aperture::Vid), (true, Aperture::Sys)] {
+                g.mem.zero_fb = zero_fb;
+                let (_, e, gr) = pin_retained_channel(g, RETAINED, gpu_id, 1, 2).unwrap();
+                assert!(gr);
+                assert_eq!((e.aperture, e.inst_ptr, e.chid), (aperture, 0x12_3000, 7));
+                assert_eq!((e.tsg_id, e.in_subctx, e.subctx_id, e.tsg_max_subctx), (3, true, 5, 64));
+                unpin_gsp_retained(RETAINED);
+            }
+            // a channel without a group keeps its instance
+            g.objs.chan[0].tsg = 0;
+            g.objs.chan[0].engine = 1;
+            let (_, e, gr) = pin_retained_channel(g, RETAINED, gpu_id, 1, 2).unwrap();
+            assert_eq!((e.aperture, e.inst_ptr, e.tsg_id, e.in_subctx, gr), (Aperture::Sys, 0x12_3000, 0, false, false));
+            unpin_gsp_retained(RETAINED);
+            g.mem.zero_fb = false;
+        });
     }
 
     /// The GPU's session ends while UVM still retains a freed channel: the slot and the pin go with it, and UVM's

@@ -474,6 +474,18 @@ impl InstanceTable {
         }
     }
 
+    /// Whether [`Self::insert`] of `token` with `entry` replaces live entry `i`.
+    fn replaces(&self, i: usize, token: u64, entry: &InstanceEntry) -> bool {
+        let e = &self.entries[i];
+        self.tokens[i] == token || (e.aperture == entry.aperture && e.inst_ptr == entry.inst_ptr)
+    }
+
+    /// Whether [`Self::insert`] of `token` with `entry` replaces a GR channel's entry: that channel's own release finds
+    /// no entry any more, so the replayable buffer is flushed at the replacement instead.
+    pub fn replaces_gr(&self, token: u64, entry: &InstanceEntry) -> bool {
+        (0..self.entries().len()).any(|i| self.gr[i] && self.replaces(i, token, entry))
+    }
+
     /// `uvm_parent_gpu_add_user_channel` (uvm_gpu.c:3736, called at uvm_user_channel.c:684): the channel `token`
     /// enters with `entry`. An entry with the same token, or with the same instance pointer (a channel that went
     /// without its release, its instance block reused), is replaced: the newest channel owns an instance pointer.
@@ -481,10 +493,7 @@ impl InstanceTable {
     pub fn insert(&mut self, token: u64, entry: InstanceEntry, gr: bool) -> bool {
         let mut i = 0;
         while i < self.len as usize {
-            let e = &self.entries[i];
-            if self.tokens[i] == token
-                || (e.aperture == entry.aperture && e.inst_ptr == entry.inst_ptr)
-            {
+            if self.replaces(i, token, &entry) {
                 self.swap_remove(i);
             } else {
                 i += 1;

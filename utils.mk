@@ -148,9 +148,11 @@ $(error Cannot resolve Rust build-product configuration)
 endif
 RUST_KERNEL_FLAGS += $(RUST_BUILD_PRODUCT_FLAGS)
 # Single 620 derivation for every consumer (bridge C define, kernel Rust cfg,
-# cargo env), validated by the same parser the conformance check uses.
+# cargo env), validated by the same parser the conformance checks use. A release
+# only the modeset bridge supports (a driver profile's, e.g. 615.71.09) has no UVM
+# layouts: the word is then `none`, which kernel-open/uvm_bridge/Kbuild refuses.
 NV_RS_ABI_WORD := $(or $(TARGET_STOCK_ABI),$(NV_RS_TARGET_STOCK_ABI))
-NV_RS_UVM_ABI_620 := $(shell python3 -c 'import sys; sys.path.insert(0, "$(ROOT)/tools"); import stock_abi; t = stock_abi.target_abi(sys.argv[1]); print(1 if t and t.split(".")[0] == "620" else 0)' '$(NV_RS_ABI_WORD)' 2>/dev/null)
+NV_RS_UVM_ABI_620 := $(shell python3 -c 'import sys; sys.path.insert(0, "$(ROOT)/tools"); import pathlib, stock_abi; t = stock_abi.target_abi(sys.argv[1], stock_abi.modeset_majors(pathlib.Path("$(ROOT)/src/nvidia/src/profile"))); m = (t or "580").split(".")[0]; print("none" if m not in stock_abi.UVM_SYMBOL_COUNT else int(m == "620"))' '$(NV_RS_ABI_WORD)' 2>/dev/null)
 ifneq ($(NV_RS_ABI_WORD),)
 ifeq ($(NV_RS_UVM_ABI_620),)
 $(error unsupported target stock ABI '$(NV_RS_ABI_WORD)' (see tools/stock_abi.py))

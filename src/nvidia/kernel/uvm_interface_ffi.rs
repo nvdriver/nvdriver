@@ -2693,6 +2693,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
     bar0_out: *mut u64,
     work_token_out: *mut *mut u32,
     doorbell_offset_out: *mut u32,
+    sysmem_out: *mut u32,
+    in_subctx_out: *mut u32,
+    subctx_id_out: *mut u32,
+    tsg_max_subctx_out: *mut u32,
 ) -> u32 {
     unsafe {
         if retained_out.is_null() {
@@ -2755,8 +2759,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     crate::rmapi_node::gsp_channel_submission(gpu_id, h, user_client, user_channel)
                 };
                 #[cfg(nv_rs_edu_guest)]
-                let gsp_submission: Option<(u32, u32, u32, u64)> = None;
-                let gsp_token = gsp_submission.map(|(token, _, _, _)| token);
+                let gsp_submission: Option<(
+                    u32,
+                    nv_rs_core::uvm::r620_faults::InstanceEntry,
+                    bool,
+                )> = None;
+                let gsp_token = gsp_submission.map(|(token, _, _)| token);
                 // The GSP fallback pins the channel (see
                 // `gsp_channel_submission`), so its instance stays valid
                 // and uniquely matchable by fault lookups until the
@@ -2764,12 +2772,31 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                 let (runlist_id, group_id, chid, inst_addr, ctx_vram, ctx_size) =
                     if let Some(v) = ch_lookup {
                         v
-                    } else if let Some((_, runlist, chid, inst)) = gsp_submission {
-                        (runlist, 0, chid, inst, 0, 0)
+                    } else if let Some((_, e, _)) = gsp_submission {
+                        (e.runlist, e.tsg_id, e.chid, e.inst_ptr, 0, 0)
                     } else {
                         (0, 0, 0, 0, 0, 0)
                     };
-                let engine_type = if runlist_id == 0 { 1u32 } else { 2u32 };
+                let gr = gsp_submission.map_or(runlist_id == 0, |(_, _, gr)| gr);
+                let engine_type = if gr { 1u32 } else { 2u32 };
+                // The rest of a GSP-hosted channel's identity. An RMAPI channel leaves these outputs
+                // untouched, so the caller's defaults stand.
+                if let Some((_, e, _)) = gsp_submission {
+                    if !sysmem_out.is_null() {
+                        *sysmem_out = u32::from(
+                            e.aperture == nv_rs_core::uvm::r620_faults::Aperture::Sys,
+                        );
+                    }
+                    if !in_subctx_out.is_null() {
+                        *in_subctx_out = u32::from(e.in_subctx);
+                    }
+                    if !subctx_id_out.is_null() {
+                        *subctx_id_out = e.subctx_id;
+                    }
+                    if !tsg_max_subctx_out.is_null() && e.tsg_max_subctx != 0 {
+                        *tsg_max_subctx_out = e.tsg_max_subctx;
+                    }
+                }
                 if !inst_base_out.is_null() {
                     *inst_base_out = inst_addr;
                 }
@@ -2828,7 +2855,13 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
                     // No BAR0 mapping means there is no doorbell register to publish. Fail closed (releasing
                     // the just-retained channel) instead of handing the bridge a host token cell to pose as
                     // the doorbell; the EDU guest cfg has no BAR0 by design and keeps cell-only publication.
-                    if bar0 == 0 && !token.is_null() && !cfg!(nv_rs_edu_guest) {
+                    // Only the 620 layouts carry a doorbell: a 580 consumer never sees one, so its retain
+                    // does not depend on BAR0.
+                    if cfg!(nv_rs_uvm_abi_620)
+                        && bar0 == 0
+                        && !token.is_null()
+                        && !cfg!(nv_rs_edu_guest)
+                    {
                         let _ = iface.release_channel(h);
                         // The channel was pinned above; releasing only the
                         // registry slot would leak that pin, which stock UVM

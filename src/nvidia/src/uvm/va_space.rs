@@ -3323,6 +3323,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
 
     /// `create_va_range`: the range of a group's buffer is shared by its channels;
     /// otherwise the first hole of the caller's window that fits (`find_va_in_range`).
+    /// Out of line: inlined, it takes `register_channel` past the 1,024-byte frame limit with the 620 layouts.
+    #[inline(never)]
     fn channel_range(
         &mut self,
         backend: &mut impl Backend,

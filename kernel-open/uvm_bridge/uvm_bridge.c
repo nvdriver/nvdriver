@@ -69,7 +69,7 @@ extern u32 nv_rs_uvm_iface_dup_memory(u64 device, u32 user_client, u32 user_memo
 extern u32 nv_rs_uvm_iface_free_duped_handle(u64 device, u32 duped_handle);
 extern u32 nv_rs_uvm_iface_memory_cpu_map(u64 va_space, u64 gpu_va, u64 length, u64 *cpu_ptr_out);
 extern u32 nv_rs_uvm_iface_memory_cpu_unmap(u64 va_space, u64 cpu_ptr);
-extern u32 nv_rs_uvm_iface_retain_channel(u64 va_space, u32 user_client, u32 user_channel, u64 *retained_out, u64 *inst_base_out, u32 *runlist_out, u32 *chid_out, u32 *tsg_id_out, u32 *engine_type_out, u64 *ctx_vram_out, u64 *ctx_size_out, u8 *uuid_out, u64 *bar0_out, volatile u32 **work_token_out, u32 *doorbell_offset_out);
+extern u32 nv_rs_uvm_iface_retain_channel(u64 va_space, u32 user_client, u32 user_channel, u64 *retained_out, u64 *inst_base_out, u32 *runlist_out, u32 *chid_out, u32 *tsg_id_out, u32 *engine_type_out, u64 *ctx_vram_out, u64 *ctx_size_out, u8 *uuid_out, u64 *bar0_out, volatile u32 **work_token_out, u32 *doorbell_offset_out, u32 *sysmem_out, u32 *in_subctx_out, u32 *subctx_id_out, u32 *tsg_max_subctx_out);
 extern u32 nv_rs_uvm_iface_bind_channel_resources(u64 retained_channel, const u32 *resource_ids, const u64 *resource_vas, u32 count);
 extern u32 nv_rs_uvm_iface_stop_channel(u64 retained_channel, bool immediate);
 extern u32 nv_rs_uvm_iface_release_channel(u64 retained_channel);
@@ -1541,6 +1541,7 @@ NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
 	u64 h = 0, inst_base = 0, ctx_vram = 0, ctx_size = 0, bar0_vaddr = 0;
 	volatile u32 *work_token = NULL;
 	u32 runlist = 0, chid = 0, tsg_id = 0, engine_type = 1, doorbell_offset = 0;
+	u32 sysmem = 0, in_subctx = 0, subctx_id = 0, tsg_max_subctx = 64;
 	u8 uuid[16] = { 0 };
 	NV_STATUS st;
 
@@ -1551,19 +1552,20 @@ NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
 	st = nv_rs_uvm_iface_retain_channel(h2u(vaSpace), hClient, hChannel, &h,
 					    &inst_base, &runlist, &chid, &tsg_id,
 					    &engine_type, &ctx_vram, &ctx_size, uuid,
-					    &bar0_vaddr, &work_token, &doorbell_offset);
+					    &bar0_vaddr, &work_token, &doorbell_offset,
+					    &sysmem, &in_subctx, &subctx_id, &tsg_max_subctx);
 	if (st == NV_OK) {
 		*retainedChannel = u2h(h);
 		memset(channelInstanceInfo, 0, sizeof(*channelInstanceInfo));
 		channelInstanceInfo->base = inst_base;
-		channelInstanceInfo->sysmem = 0;
+		channelInstanceInfo->sysmem = sysmem;
 		channelInstanceInfo->runlistId = runlist;
 		channelInstanceInfo->chId = chid;
-		channelInstanceInfo->bInSubctx = 0;
-		channelInstanceInfo->subctxId = 0;
+		channelInstanceInfo->bInSubctx = in_subctx;
+		channelInstanceInfo->subctxId = subctx_id;
 		channelInstanceInfo->bTsgChannel = 1;
 		channelInstanceInfo->tsgId = tsg_id;
-		channelInstanceInfo->tsgMaxSubctxCount = 64;
+		channelInstanceInfo->tsgMaxSubctxCount = tsg_max_subctx;
 		channelInstanceInfo->channelEngineType = engine_type;
 #ifdef NV_RS_UVM_ABI_620
 		if (work_token) {

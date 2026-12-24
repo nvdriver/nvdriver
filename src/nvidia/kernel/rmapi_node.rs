@@ -3438,8 +3438,8 @@ pub(crate) unsafe fn channel_doorbell_offset(client: u32, handle: u32) -> Option
 }
 
 /// Submission values for a GSP-hosted (`0xc96f`) channel, which has no
-/// RMAPI channel-table record: `(token, runlist, chid, inst)` from the
-/// GSP object table, with the token encoded exactly as the
+/// RMAPI channel-table record: its token, identity and whether it runs on
+/// GR from the GSP object table, with the token encoded exactly as the
 /// `GET_WORK_SUBMIT_TOKEN` ctrl computes it. Pinning `retained` defers
 /// the channel's instance/ChID recycling until the matching unpin, so
 /// the returned instance stays valid while retained. The caller holds
@@ -3450,7 +3450,7 @@ pub(crate) unsafe fn gsp_channel_submission(
     retained: u64,
     client: u32,
     handle: u32,
-) -> Option<(u32, u32, u32, u64)> {
+) -> Option<(u32, nv_rs_core::uvm::r620_faults::InstanceEntry, bool)> {
     let g = crate::ga10x::get(gpu_id)?;
     crate::ga10x_objects::pin_retained_channel(g, retained, gpu_id, client, handle)
 }
