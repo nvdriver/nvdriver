@@ -511,6 +511,26 @@ a new entry starts at SD-26.
   comment `stock divergence SD-84`; `Pde0Batch2m`).
 - **Status**: Open.
 
+### SD-108: device pages are not moved back to system memory when their GPU goes
+- **Stock:** removing a GPU unregisters it from every VA space that has it (`uvm_va_space_unregister_gpu`,
+  `remove_gpu`), and `uvm_hmm_unregister_gpu` (`uvm_hmm.c`, open-gpu-kernel-modules) first unmaps the GPU from the VA
+  space's HMM blocks, then migrates every device page of that GPU back to system memory (`migrate_device_range`, the
+  copy, a zeroed page if the copy fails) before the GPU's device memory goes.
+- **nvidia_rs:** device pages go back to system memory at the VA space's end (`nv_rs_uvm_hmm_evict`, HMM H4e), not at
+  GA10x end. When a GPU is unbound or removed while a process still has device pages of it (`uvm_hmm_migration=1`),
+  those pages stay device-private in the process; a later CPU access migrates them back (`migrate_to_ram`) with a
+  copy that fails, so the process reads a zeroed page.
+- **Why:** the eviction has to run while the GPU can still copy, at the start of GA10x end, where the caller already
+  holds the RM API node lock. The eviction takes `nv_rs_uvm_devmem_mutex` before the node lock
+  (`nv_rs_uvm_hmm_roots_release`) and copies under the node lock it takes itself; run under the held lock it would
+  invert that order. The eviction needs a hook before the node lock at every entry to GA10x end (HMM H4 part 2).
+- **Stock's likely reason:** the data in a device page exists only in that GPU's memory.
+- **Suspect it when:** after an unbind or hot removal of a GPU with HMM migration on, a process that was using
+  pageable memory on it reads zeros where its data was. Not on a normal process exit: the VA space's end evicts.
+- **Code:** `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_vid_area_ending`, comment `stock divergence SD-108`;
+  `nv_rs_uvm_hmm_evict`).
+- **Status:** open (HMM H4 part 2).
+
 ## GSP
 
 ### SD-55: DMA buffers never start at an address that looks like a failed register read

@@ -8594,6 +8594,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // and the client-heap chunks lent to its kernel-side area (#2489)
         #[cfg(not(nv_rs_edu_guest))]
         spill_return_all(&mut *node, gpu_id);
+        // and the HMM device-page roots of that GPU (HMM H4b); every device page was migrated back first (H4e)
+        #[cfg(not(nv_rs_edu_guest))]
+        (&mut *node)
+            .classes
+            .memory
+            .remove_client_gpu(&mut KernelOs, HMM_VRAM_CLIENT, gpu_id);
         // then the GPU's RUSD buffer, unless GSP-RM was not confirmed stopped and may still write it
         #[cfg(not(nv_rs_edu_guest))]
         (&mut *node).rusd_release(
@@ -9695,7 +9701,7 @@ const MODESET_VRAM_CLIENT: u32 = nv_rs_core::rmapi::server::INTERNAL_CLIENT_MODE
 #[cfg(not(nv_rs_edu_guest))]
 static MODESET_VRAM_NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
 /// 128-byte `NV_MEMORY_ALLOCATION_PARAMS` scratch in `.bss` (guarded by `nv_rs_rmapi_lock`)
-/// to keep `modeset_vram_alloc` stack frames small and avoid `memset`.
+/// to keep [`kernel_vram_alloc`] stack frames small and avoid `memset`.
 #[cfg(not(nv_rs_edu_guest))]
 static mut MODESET_VRAM_BLOCK: [u8; nv_rs_core::rmapi::memory::PARAMS] =
     [0; nv_rs_core::rmapi::memory::PARAMS];
@@ -9825,14 +9831,6 @@ pub(crate) unsafe fn modeset_vram_alloc(
             base: heap_base,
             last: region_last,
         };
-        let block = &mut *ptr::addr_of_mut!(MODESET_VRAM_BLOCK);
-        let eff_align = align.max(nv_rs_core::rmapi::memory::FRAME);
-        contiguous_vram_params(block, MODESET_VRAM_CLIENT, size, eff_align);
-
-        // Same fault latch and scrub wait as a client 0x40 alloc. `video_alloc` alone
-        // neither skips a live SCRUBBING span nor sees an unclean CE retire.
-        // `Fallback` is not a finished scrub: zero it before scanout can map it,
-        // the way a client 0x40 alloc does.
         let pte_kind = if (flags & 2) != 0 {
             if is_turing_plus {
                 0x06
@@ -9842,6 +9840,73 @@ pub(crate) unsafe fn modeset_vram_alloc(
         } else {
             0x00
         };
+        let (granted, handle, gpu_gen) = match kernel_vram_alloc(
+            node,
+            gpu_id,
+            MODESET_VRAM_CLIENT,
+            &MODESET_VRAM_NEXT_HANDLE,
+            size,
+            align,
+            &region,
+            pte_kind,
+            is_turing_plus,
+            page_geom,
+        ) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+
+        let (is_bar1, out_bar1_phys) = if static_prefix {
+            static_bar1_mappable(bar1_phys_base, bar1_mapped, granted.offset, granted.size)
+        } else {
+            (false, 0)
+        };
+        *out = crate::modeset_ffi::NvRsModesetVramAlloc {
+            vram_offset: granted.offset,
+            bar1_phys: out_bar1_phys,
+            size: granted.size,
+            token: nv_rs_core::rmapi::system::GpuTable::encode_modeset_vram_token(gpu_gen, handle),
+            pte_kind,
+            bar1_mappable: u8::from(is_bar1),
+            pad: [0; 6],
+        };
+        0
+    }
+}
+
+/// The allocation [`modeset_vram_alloc`] and [`hmm_vram_root_alloc`] share: `size` contiguous bytes of video memory
+/// aligned to `align` in `region` for the kernel-internal RM client `client`, out of `ControlNode.classes.memory`,
+/// the allocator every client shares (so `FB_GET_INFO_V2` counts it), scrubbed or zeroed as a client 0x40 alloc, and
+/// recorded as memory object `client:handle` with `pte_kind`. Returns the grant, the handle and the GPU's instance
+/// generation, or a negative errno: `-EINVAL` for a request the allocator refuses as invalid, `-ENODEV` for a GPU
+/// gone meanwhile, else `-ENOMEM`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn kernel_vram_alloc(
+    node: &mut Node,
+    gpu_id: u32,
+    client: u32,
+    next_handle: &AtomicU32,
+    size: u64,
+    align: u64,
+    region: &nv_rs_core::rmapi::memory::VideoRegion,
+    pte_kind: u8,
+    is_turing_plus: bool,
+    page_geom: nv_rs_core::rmapi::memory::PageGeometry,
+) -> Result<(nv_rs_core::rmapi::memory::Video, u32, u32), i32> {
+    unsafe {
+        let block = &mut *ptr::addr_of_mut!(MODESET_VRAM_BLOCK);
+        let eff_align = align.max(nv_rs_core::rmapi::memory::FRAME);
+        contiguous_vram_params(block, client, size, eff_align);
+
+        // Same fault latch and scrub wait as a client 0x40 alloc. `video_alloc` alone
+        // neither skips a live SCRUBBING span nor sees an unclean CE retire.
+        // `Fallback` is not a finished scrub: zero it before scanout can map it,
+        // the way a client 0x40 alloc does.
         let granted = {
             let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             match gpu::grant_client_video_for_geom(
@@ -9849,7 +9914,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
                 engine,
                 gpu_id,
                 block,
-                &region,
+                region,
                 is_turing_plus,
                 page_geom,
             ) {
@@ -9866,23 +9931,23 @@ pub(crate) unsafe fn modeset_vram_alloc(
                     .is_err()
                     {
                         node.classes.memory.free_scatter_id(video.scatter_id);
-                        return -12; // -ENOMEM
+                        return Err(-12); // -ENOMEM
                     }
                     video
                 }
-                Err(st) if st == nv_rs_core::rmapi::status::INVALID_ARGUMENT => return EINVAL,
-                Err(_) => return -12, // -ENOMEM
+                Err(st) if st == nv_rs_core::rmapi::status::INVALID_ARGUMENT => return Err(EINVAL),
+                Err(_) => return Err(-12), // -ENOMEM
             }
         };
 
         let mut handle = 0u32;
         for _ in 0..64 {
-            let cand = MODESET_VRAM_NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
+            let cand = next_handle.fetch_add(1, Ordering::Relaxed);
             if cand != 0
                 && node
                     .classes
                     .memory
-                    .find(MODESET_VRAM_CLIENT, cand)
+                    .find(client, cand)
                     .is_none()
             {
                 handle = cand;
@@ -9891,17 +9956,17 @@ pub(crate) unsafe fn modeset_vram_alloc(
         }
         if handle == 0 {
             node.classes.memory.free_scatter_id(granted.scatter_id);
-            return -12; // -ENOMEM
+            return Err(-12); // -ENOMEM
         }
         let Some(gpu_gen) = node.gpus.instance_gen(gpu_id) else {
             node.classes.memory.free_scatter_id(granted.scatter_id);
-            return -19; // -ENODEV
+            return Err(-19); // -ENODEV
         };
         if node
             .classes
             .memory
             .insert(nv_rs_core::rmapi::memory::Object {
-                client: MODESET_VRAM_CLIENT,
+                client,
                 handle,
                 gpu: gpu_id,
                 size: granted.size,
@@ -9919,24 +9984,9 @@ pub(crate) unsafe fn modeset_vram_alloc(
             .is_err()
         {
             node.classes.memory.free_scatter_id(granted.scatter_id);
-            return -12; // -ENOMEM
+            return Err(-12); // -ENOMEM
         }
-
-        let (is_bar1, out_bar1_phys) = if static_prefix {
-            static_bar1_mappable(bar1_phys_base, bar1_mapped, granted.offset, granted.size)
-        } else {
-            (false, 0)
-        };
-        *out = crate::modeset_ffi::NvRsModesetVramAlloc {
-            vram_offset: granted.offset,
-            bar1_phys: out_bar1_phys,
-            size: granted.size,
-            token: nv_rs_core::rmapi::system::GpuTable::encode_modeset_vram_token(gpu_gen, handle),
-            pte_kind,
-            bar1_mappable: u8::from(is_bar1),
-            pad: [0; 6],
-        };
-        0
+        Ok((granted, handle, gpu_gen))
     }
 }
 
@@ -10177,39 +10227,127 @@ pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
                 .modeset_vram_token_matches(gpu_id, obj_gpu, token)
                 .is_some()
             {
-                let gpu = obj_gpu;
-                // BAR1 first: a kernel `ioremap` and a dynamic BAR1 cookie go before the
-                // frames are scrubbed or handed back (#1272).
-                node.classes
-                    .memory
-                    .drop_mappings(MODESET_VRAM_CLIENT, handle, |mapping| {
-                        nv_rs_core::rmapi::memory::release_video_mapping(
-                            &mut KernelOs,
-                            gpu,
-                            mapping,
-                        );
-                    });
-                if node
-                    .classes
-                    .memory
-                    .remove(MODESET_VRAM_CLIENT, handle)
-                    .is_some()
-                {
-                    // A Wayland client may still hold the scanout through an
-                    // imported duplicate or an export pin.
-                    #[cfg(not(nv_rs_edu_guest))]
-                    nv_rs_core::rmapi::channel::release_video_if_unreferenced(
-                        &mut node.classes.memory,
-                        &mut *ptr::addr_of_mut!(LIVE_ENGINES),
-                        gpu,
-                        backing,
-                    );
-                    #[cfg(nv_rs_edu_guest)]
-                    {
-                        let _ = (gpu, backing);
-                    }
-                }
+                // A Wayland client may still hold the scanout through an imported duplicate or
+                // an export pin: kernel_vram_free hands the frames back only once nothing does.
+                kernel_vram_free(node, MODESET_VRAM_CLIENT, handle, obj_gpu, backing);
             }
+        }
+    }
+}
+
+/// Frees the kernel-internal video memory object `client:handle` of [`kernel_vram_alloc`] on `gpu`: its BAR1
+/// mappings first (a kernel `ioremap` and a dynamic BAR1 cookie go before the frames are scrubbed or handed back,
+/// #1272), then the object, then the frames once no duplicate or export still references `backing`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn kernel_vram_free(
+    node: &mut Node,
+    client: u32,
+    handle: u32,
+    gpu: u32,
+    backing: nv_rs_core::rmapi::memory::Backing,
+) {
+    unsafe {
+        node.classes.memory.drop_mappings(client, handle, |mapping| {
+            nv_rs_core::rmapi::memory::release_video_mapping(&mut KernelOs, gpu, mapping);
+        });
+        if node.classes.memory.remove(client, handle).is_some() {
+            nv_rs_core::rmapi::channel::release_video_if_unreferenced(
+                &mut node.classes.memory,
+                &mut *ptr::addr_of_mut!(LIVE_ENGINES),
+                gpu,
+                backing,
+            );
+        }
+    }
+}
+
+/// Internal RM client owning the 2 MiB video memory roots HMM migration hands out as device pages (stock UVM's PMM
+/// takes its root chunks from the PMA every RM client shares, `uvm_pmm_gpu.c`).
+#[cfg(not(nv_rs_edu_guest))]
+const HMM_VRAM_CLIENT: u32 = nv_rs_core::rmapi::server::INTERNAL_CLIENT_HMM_VRAM;
+#[cfg(not(nv_rs_edu_guest))]
+static HMM_VRAM_NEXT_HANDLE: AtomicU32 = AtomicU32::new(1);
+/// `UVM_CHUNK_SIZE_MAX`: the size and alignment of one HMM root.
+#[cfg(not(nv_rs_edu_guest))]
+const HMM_VRAM_ROOT_BYTES: u64 = 2 << 20;
+
+/// One 2 MiB root of video memory for HMM device pages on `gpu_id`, anywhere in the GPU's client heap: its offset
+/// and the handle [`hmm_vram_root_free`] takes, or a negative errno (`-ENODEV` without an RM API node or GPU,
+/// `-ENOMEM` when the heap has no room).
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn hmm_vram_root_alloc(gpu_id: u32) -> Result<(u64, u32), i32> {
+    unsafe {
+        let Some(node) = live_rmapi_node_mut() else {
+            return Err(-19); // -ENODEV
+        };
+        let Some((heap_base, client_last, _, _, is_turing_plus, page_geom)) = modeset_vram_window(node, gpu_id)
+        else {
+            return Err(-19); // -ENODEV
+        };
+        if heap_base > client_last {
+            return Err(-12); // -ENOMEM
+        }
+        let region = nv_rs_core::rmapi::memory::VideoRegion {
+            base: heap_base,
+            last: client_last,
+        };
+        let (granted, handle, _) = kernel_vram_alloc(
+            node,
+            gpu_id,
+            HMM_VRAM_CLIENT,
+            &HMM_VRAM_NEXT_HANDLE,
+            HMM_VRAM_ROOT_BYTES,
+            HMM_VRAM_ROOT_BYTES,
+            &region,
+            0,
+            is_turing_plus,
+            page_geom,
+        )?;
+        Ok((granted.offset, handle))
+    }
+}
+
+/// The end of `gpu_id`'s client heap (its last byte + 1, page aligned): HMM device pages cover video memory up to
+/// there. 0 without an RM API node or GPU.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn hmm_vram_bytes(gpu_id: u32) -> u64 {
+    unsafe {
+        let Some(node) = live_rmapi_node_mut() else {
+            return 0;
+        };
+        modeset_vram_window(node, gpu_id).map_or(0, |(_, client_last, ..)| client_last.saturating_add(1) & !0xfff)
+    }
+}
+
+/// Gives a root of [`hmm_vram_root_alloc`] back.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn hmm_vram_root_free(gpu_id: u32, handle: u32) {
+    unsafe {
+        let Some(node) = live_rmapi_node_mut() else {
+            return;
+        };
+        let Some(obj) = node.classes.memory.find(HMM_VRAM_CLIENT, handle) else {
+            return;
+        };
+        if obj.gpu == gpu_id {
+            let backing = obj.backing;
+            kernel_vram_free(node, HMM_VRAM_CLIENT, handle, gpu_id, backing);
         }
     }
 }
