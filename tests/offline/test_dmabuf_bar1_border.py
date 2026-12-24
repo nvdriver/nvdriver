@@ -20,6 +20,7 @@ NVIDIA = Path(__file__).resolve().parents[2] / "kernel-open/nvidia"
 STUBS = r"""
 #include <assert.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -42,10 +43,16 @@ struct pci_dev { u64 bar1; };
 #define GFP_KERNEL 0
 #define U32_MAX UINT32_MAX
 #define HZ 1
-#define MAX_SCHEDULE_TIMEOUT 0
+#define MAX_SCHEDULE_TIMEOUT LONG_MAX
 #define READ_ONCE(x) (x)
 #define WARN_ON_ONCE(x) (assert(!(x)), false)
 #define pr_warn(...) abort()
+#define pr_err(...) abort()
+#define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+#define max_t(t, a, b) ((t)(a) > (t)(b) ? (t)(a) : (t)(b))
+/* The bounded drain of a dynamic-BAR1 revoke (dmabuf_p2p.c); the fixture never waits. */
+#define NV_RS_DMABUF_REVOKE_DRAIN_JIFFIES (30 * HZ)
+static unsigned long jiffies = 1000;
 #define kvmalloc_array(n, size, gfp) malloc((n) * (size))
 #define kvfree(p) free(p)
 #define DEFINE_MUTEX(m) struct mutex m
@@ -55,7 +62,7 @@ struct pci_dev { u64 bar1; };
 #define ATOMIC_INIT(n) { n }
 #define wait_event(wq, cond) assert(cond)
 #define wait_event_timeout(wq, cond, t) (assert(cond), 1)
-#define dma_resv_wait_timeout(resv, a, b, t) ((void)(resv))
+#define dma_resv_wait_timeout(resv, a, b, t) ((void)(resv), (long)(t))
 #define dma_resv_lock(r, ctx) mutex_lock(r)
 #define dma_resv_trylock(r) ((r)->held ? 0 : ((r)->held = 1))
 #define dma_resv_unlock(r) mutex_unlock(r)
@@ -156,10 +163,10 @@ FUNCTIONS = [
     "static void nv_rs_dmabuf_bar1_put_locked(",
     "static bool nv_rs_dmabuf_bar1_above_locked(",
     "static bool nv_rs_dmabuf_matches_revoke(",
-    "static void nv_rs_dmabuf_wait_idle(",
+    "static bool nv_rs_dmabuf_wait_idle(",
     "static bool nv_rs_dmabuf_pdev_listed(",
-    "static void nv_rs_dmabuf_revoke_all(",
-    "void nv_rs_dmabuf_revoke_dyn_bar1(",
+    "static bool nv_rs_dmabuf_revoke_all(",
+    "bool nv_rs_dmabuf_revoke_dyn_bar1(",
     "void nv_rs_dmabuf_revoke_bar1_above(",
     "void nv_rs_dmabuf_drop_pdev_pins(",
 ]
