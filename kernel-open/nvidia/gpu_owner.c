@@ -1941,9 +1941,11 @@ int nv_rs_gpu_owner_prepare_remove(struct nv_rs_gpu_owner *owner)
     }
     /* Start and diagnostic open stay closed until a new driver bind.
      * Firmware and DMA ownership stay in place if the caller is interrupted
-     * or the worker misses the deadline. A later preflight can retry. */
+     * or the worker misses the deadline. A later preflight can retry.
+     * Allow 30 s for ACR check_image readback over slow Gen1 x4 / Thunderbolt
+     * links and multi-GPU teardowns (previously 10 s caused transient -EIO). */
     smp_store_release(&owner->runtime_draining, true);
-    status = stop_runtime_locked(owner, jiffies + msecs_to_jiffies(10000), false, true);
+    status = stop_runtime_locked(owner, jiffies + msecs_to_jiffies(30000), false, true);
     {
         int quarantine_error = 0;
 
