@@ -33,77 +33,77 @@ authorizes raw BAR0/register writes, VBIOS edits, or fan/voltage experiments.
 ### Module parameters `[A]`
 
 Current master exposes the GSP-RM clock controls as runtime-writable (`0644`) sysfs parameters in
-`kernel-open/nvidia/gpu_owner.c:1134-1145` (defaults 0):
-- `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` (`gpu_owner.c:775-776`): GPCCLK VF offset in MHz and the
+`kernel-open/nvidia/gpu_owner.c` (defaults 0):
+- `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` (`gpu_owner.c`): GPCCLK VF offset in MHz and the
   NVML-effective memory VF offset (`1000 = +500 MHz` real GDDR6), clamped to VBIOS bounds;
 - `gpc_clk_offset_map` / `mem_clk_offset_map` / `gpc_clk_max_map`: optional per-PCI-BDF overrides;
-- `gpc_clk_max_mhz` (`gpu_owner.c:777`): GPCCLK frequency ceiling in MHz (`0` = unlocked, `210..5000`
+- `gpc_clk_max_mhz` (`gpu_owner.c`): GPCCLK frequency ceiling in MHz (`0` = unlocked, `210..5000`
   MHz) via `0x2080_e0af`.
 
 The accessors are `nv_rs_gpc_clk_offset_mhz` / `nv_rs_mem_clk_offset_mhz` / `nv_rs_gpc_clk_max_mhz`
-(`gpu_owner.h:69-71`, `gpu_owner.c:1162-1164`) plus the atomic snapshot
-`nv_rs_gsp_clk_override_snapshot` (`gpu_owner.c:1169-1186`) consumed by
-`read_clock_override_targets` (`src/nvidia/kernel/ga10x.rs:238-317`). Sysfs writes bump a generation
-counter and queue a delayed sync work item (`gpu_owner.c:846-861`, `:795-844`). The approved live probe
+(`gpu_owner.h`, `gpu_owner.c`) plus the atomic snapshot
+`nv_rs_gsp_clk_override_snapshot` (`gpu_owner.c`) consumed by
+`read_clock_override_targets` (`src/nvidia/kernel/ga10x.rs`). Sysfs writes bump a generation
+counter and queue a delayed sync work item (`gpu_owner.c`). The approved live probe
 below ran on an earlier tree where the two offset parameters were load-time `0444` module parameters, so
 it loaded one module build per arm.
 
-`disable_cuda_p2` is `gpu_owner.c:767-770` (bool, default 0): it intercepts
+`disable_cuda_p2` is in `gpu_owner.c` (bool, default 0): it intercepts
 `NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL` (`0x0080_1909`) in `gsp_route::pre`
-(`src/nvidia/kernel/gsp_route.rs:2252-2253`) and returns NV_OK without forwarding to GSP-RM; the native
-fallback reconcile path is `gsp_route.rs:4274`. There is no chip gate.
+(`src/nvidia/kernel/gsp_route.rs`) and returns NV_OK without forwarding to GSP-RM; the native
+fallback reconcile path is `gsp_route.rs`. There is no chip gate.
 
 ### Where the offsets are applied `[A]`
 
-`Ga10xGpu::apply_clock_offsets_locked()` (`src/nvidia/kernel/ga10x.rs:1327-1485`) is called from
-`sync_clock_overrides_locked()` (`ga10x.rs:1944-1987`), which runs at boot from `publish_facts()`
-(`ga10x.rs:6257-6298`) and again on live sysfs generation changes (the queued work in `gpu_owner.c`), on
+`Ga10xGpu::apply_clock_offsets_locked()` (`src/nvidia/kernel/ga10x.rs`) is called from
+`sync_clock_overrides_locked()` (`ga10x.rs`), which runs at boot from `publish_facts()`
+(`ga10x.rs`) and again on live sysfs generation changes (the queued work in `gpu_owner.c`), on
 the `ga10x*.rs` path that TU102 uses with default `ga10x_gsp=1`
-(`kernel-open/nvidia/ga10x_adapter.c:37-39`). There is **no chip-family or GSP-release gate**; the
+(`kernel-open/nvidia/ga10x_adapter.c`). There is **no chip-family or GSP-release gate**; the
 conditions are:
-- no pending domain sync for either offset → skip before any RPC (`ga10x.rs:1336-1340`), so the default
+- no pending domain sync for either offset → skip before any RPC (`ga10x.rs`), so the default
   path sends nothing (per-domain applied/uncertain state lives in `ClkDomainTracker`,
-  `src/nvidia/src/gpu/gsp_clk_offset.rs:418-574`);
+  `src/nvidia/src/gpu/gsp_clk_offset.rs`);
 - the three control IDs must have the expected parameter size in the active ABI's table
-  (`ctrl_size_matches`, `ga10x.rs:1313-1321`, `:1341-1346`): on the 580 path `0x2080_9029` (904 bytes),
+  (`ctrl_size_matches`, `ga10x.rs`): on the 580 path `0x2080_9029` (904 bytes),
   `0x2080_9030` (1544) and `0x2080_d031` (1544) are all present at those sizes; in GMCAPI/615 mode an
   absent table entry is tolerated;
-- a live client/subdevice (`ga10x.rs:1347-1350`).
+- a live client/subdevice (`ga10x.rs`).
 
 The sequence is pure GSP-RM RPCs (no BAR0 writes):
-1. `0x2080_9029` GET_INFO (`904 B`) → `parse_prog_domains` (`gsp_clk_offset.rs:88-122`) takes
+1. `0x2080_9029` GET_INFO (`904 B`) → `parse_prog_domains` (`gsp_clk_offset.rs`) takes
    `progMask = reply.progMask & objMask` (`+0x00`/`+0x04`) and parses only selected domain descriptors
    (`+0x08 + i*28`), recording per-domain VBIOS `[min_khz, max_khz]` (`+0x10` maximum, `+0x14` minimum)
    for GPCCLK (`0x1`) and MCLK (`0x10`);
-2. `0x2080_9030` GET_CONTROL (`1544 B`) → `prepare_get_control` (`gsp_clk_offset.rs:127-130`) writes
+2. `0x2080_9030` GET_CONTROL (`1544 B`) → `prepare_get_control` (`gsp_clk_offset.rs`) writes
    `progMask` at `+0x04` in the zeroed request; `patch_control_offsets_with_reset`
-   (`gsp_clk_offset.rs:195-253`, wrapper `patch_control_offsets` `:258-272`) patches the `delta_khz`
+   (`gsp_clk_offset.rs`, wrapper `patch_control_offsets`) patches the `delta_khz`
    field at `+0x08` of the 48-byte domain records for domains selected by `GET_CONTROL`'s masked
-   `progMask`, clamped by `DomainRange::clamp_khz` (`gsp_clk_offset.rs:59-66`; GPC is MHz × 1000 kHz,
+   `progMask`, clamped by `DomainRange::clamp_khz` (`gsp_clk_offset.rs`; GPC is MHz × 1000 kHz,
    MCLK is offset × 500 kHz per the NVML effective-offset semantics);
-3. `0x2080_d031` SET_CONTROL (`ga10x.rs:1437-1480`), only when `patched_mask != 0`.
+3. `0x2080_d031` SET_CONTROL (`ga10x.rs`), only when `patched_mask != 0`.
 
 The failure and partial-domain paths differ and are logged separately:
 - If the `0x2080_9029` RPC itself fails (non-zero status or no copyback), or its reply does not parse
   (`domains` is `None`), the block is skipped: no bounds log is emitted, no GET_CONTROL/SET_CONTROL is
   sent, and `completed` stays `false` so `sync_clock_overrides_locked` reports failure, leaves
-  `clk_overrides_initialized` unset, and schedules a bounded delayed retry (`ga10x.rs:1353-1362`,
-  `:1944-1987`; retry work `gpu_owner.c:795-844`).
-- If `0x2080_9029` succeeds, `ga10x.rs:1364-1387` records the discovered domain slots and, on the first
+  `clk_overrides_initialized` unset, and schedules a bounded delayed retry (`ga10x.rs`;
+  retry work in `gpu_owner.c`).
+- If `0x2080_9029` succeeds, `ga10x.rs` records the discovered domain slots and, on the first
   successful sync (`!clk_overrides_initialized`), logs `GSP clock VBIOS bounds gpc (min_khz, max_khz,
   index)` or `... mclk ...` for each domain present with valid bounds (`min_khz <= max_khz`). A missing
   domain or an empty `progMask` leaves only that domain unpatched while a present domain can still be
-  patched (`gsp_clk_offset.rs:195-253`).
+  patched (`gsp_clk_offset.rs`).
 - `0x2080_9030` GET_CONTROL then runs; `patch_control_offsets` patches only domains that are present,
   programmable (bit set in `GET_CONTROL`'s masked `progMask`) and have a non-zero clamped value, or an
   explicit clear-to-zero when sysfs owns a settled offset (`force_*_zero` in
   `patch_control_offsets_with_reset`). `patched_mask == 0` completes without `0x2080_d031` SET_CONTROL
   and emits no offsets log (if an owned clear-to-zero could not be satisfied, `completed` stays `false`
   and the sync retries); a non-zero mask sends SET_CONTROL, updates the tracker, and logs `GSP clock
-  offsets (gpc_khz, mclk_khz, mask, status)` (`ga10x.rs:1472-1479`). A missing offsets log alone does
+  offsets (gpc_khz, mclk_khz, mask, status)` (`ga10x.rs`). A missing offsets log alone does
   not prove domain absence and does not distinguish a zero clamp from an RPC or GET_CONTROL failure:
   diagnose each domain from its bounds log and the GET_INFO/GET_CONTROL status.
-- `gpc_clk_max_mhz` is separate: `apply_gpc_clk_max_locked` (`ga10x.rs:1491-1606`) sends `0x2080_e0af`
+- `gpc_clk_max_mhz` is separate: `apply_gpc_clk_max_locked` (`ga10x.rs`) sends `0x2080_e0af`
   (`PERF_LIMITS_SET_STATUS_V2`) and, when clearing to `0`, tracks the companion `0x2080_206f`
   locked-clock reset, logging `GSP clock ceiling (max_mhz, freq_khz, status, reset_status)`.
 
@@ -112,8 +112,8 @@ The failure and partial-domain paths differ and are logged separately:
 - NVML `nvmlDeviceSetGpcClkVfOffset` / `SetMemClkVfOffset` route as ordinary device controls to GSP-RM; the
   615-mode report notes they "work on master as they are" (`docs/FIELD-REPORT-rtx-4050-laptop-ad107-615.md:44-47`).
   No `RmEnableDynamicPstate` or `0x2080_029c` implementation exists in the tree (grep finds none).
-- `unlock_ada_tensor` / `unlock_tensor_fp32_acc` (`gpu_owner.c:752-757`) is the Turing/Ampere/Ada SM
-  speed-select FP32-accumulate Tensor Core unlock, run on the GSP paths (`ga10x_gsp.rs:4607-4624`, with
+- `unlock_ada_tensor` / `unlock_tensor_fp32_acc` (`gpu_owner.c`) is the Turing/Ampere/Ada SM
+  speed-select FP32-accumulate Tensor Core unlock, run on the GSP paths (`ga10x_gsp.rs`, with
   a read-only `pre-GSP tensor speed-select probe` log). A Quadro workstation die is expected to report
   `AlreadyUnlocked` or `PlmLocked`; it is not a clock/V-F control.
 - No partition/dynamic-pstate registry keys are wired beyond the clock-domain offset and ceiling controls
@@ -171,7 +171,7 @@ P-state, memory/gfx/SM clocks, power, temperature, throttle reasons, and dmesg e
 The first live step was **Probe 1 — does TU102 expose the clock domains at all?** (arm 2 below; executed by
 the approved probe): dmesg was expected to show `GSP clock VBIOS bounds gpc ...` and `... mclk ...`
 and `GSP clock offsets (gpc_khz, mclk_khz, mask, status)` with status 0 and the mask bits set (current
-master logs these at `ga10x.rs:1364-1387` and `:1472-1479`). The probe observed both bounds logs with
+master logs these in `ga10x.rs`). The probe observed both bounds logs with
 `[0, 0]` kHz bounds and no offsets log, so no SET_CONTROL was sent; whether GET_CONTROL succeeded and the
 offsets were clamped to zero was not recorded. A missing offsets log alone does
 not prove domain absence (zero bounds clamp to the same outcome, and a failed RPC or GET_CONTROL also emits
@@ -191,7 +191,7 @@ no further negative experiments are needed.
 
 When changing offsets without a reload, use this procedure for every arm. Reading a parameter back shows
 the requested value, not what the GPU has applied: sysfs writes are synced by an asynchronous work item
-(`gpu_owner.c:846-861`) that can run between two writes, and the sync can fail. Keep the GPU open
+(`gpu_owner.c`) that can run between two writes, and the sync can fail. Keep the GPU open
 throughout (persistence mode on), and apply one change at a time `[A]`:
 
 Write only the per-GPU maps, `mem_clk_offset_map` and `gpc_clk_offset_map` under
@@ -199,9 +199,9 @@ Write only the per-GPU maps, `mem_clk_offset_map` and `gpc_clk_offset_map` under
 global write changes the target of every GPU that has no matching map entry. To set a value for the tested
 GPU, read the map, remove any full entry for this GPU (`0000:01:00.0`), and write the map back with
 `0000:01:00.0=<MHz>` at the end. Keep all other entries, including a short one (`01:00.0`), which also matches
-the same bus and device in other PCI domains. The last match wins (`hbm_clock.rs:2100-2126`), and a map entry
+the same bus and device in other PCI domains. The last match wins (`hbm_clock.rs`), and a map entry
 overrides the global value. The map is one shared value: make sure that nobody else, person or service, writes it
-between your read and your write, or their change is lost.
+from your read until the measurement is finished. Otherwise their change is lost, or yours is while you measure.
 
 1. **Clear the memory offset:** set `0` in `mem_clk_offset_map` and confirm the clear (below).
 2. **Then clear the GPC offset** the same way in `gpc_clk_offset_map`, and confirm it. Memory goes first
@@ -212,11 +212,16 @@ between your read and your write, or their change is lost.
 4. **Read back** both maps, then measure.
 
 To confirm a write, look for a new dmesg line `GSP clock offsets (gpc_khz, mclk_khz, mask, status)` logged
-after it (`ga10x.rs:1472-1479`) with the tested GPU's PCI address in its prefix: a write syncs every active
+after it (`ga10x.rs`) with the tested GPU's PCI address in its prefix: a write syncs every active
 GPU, and each GPU that sends a change logs its own line. Its fields are hexadecimal. The mask must include the domain written (`1`
 GPC, `2` memory), the status must be `0`, and that domain's kHz value must be `0` for a clear or the
 expected clamped value otherwise (GPC `+100` MHz is `186a0`; memory `500` is `3d090`). A domain not in
 the mask was not written by that sync, whatever its kHz field shows.
+
+Since #2340 (`4fe2d137`), `master` also logs `GSP clock offset gpc|mclk limited by the VBIOS (asked, clamped,
+min, max kHz)` after a successful GET_CONTROL when the VBIOS range cuts a request short. For a request on a
+`[0, 0]` domain, that line with `clamped` = 0 confirms the clamp. The rest of this section applies to older
+builds, like the one used for the probe below, and to a run where that line is missing.
 
 Two cases log no offsets line: clearing a domain that sysfs holds no offset on (none applied earlier, or
 only a zero-clamped request), and requesting a value on a domain whose bounds are `[0, 0]`. That domain's
@@ -234,10 +239,9 @@ The VBIOS clamp itself is exercised by offline host unit tests for `clamp_khz` a
 Caveats from other Turing/Ada reports: the VBIOS clamp is not a safety guarantee — on AD106 the bounds
 read `[-1000000,+1000000]` kHz GPC / `[-1000000,+3000000]` kHz MCLK and `+400` MHz GPC alone caused an MMU
 fault + RC (`docs/FIELD-REPORT-rtx-4070-mobile-ad106.md:51-57`). Start with one small memory step, never
-combine a large GPC and memory step, and watch dmesg after each arm. Known pre-existing nvdriver gaps
-(managed allocation >256 MiB error 999; second context in one process `RM_MAP_MEMORY 0x1f`; 620 GSP-RM
-not wired on Turing) are documented in the TU102 field report (PR #1861 and follow-ups) and are out of
-scope for this clock note.
+combine a large GPC and memory step, and watch dmesg after each arm. The gap that
+620 GSP-RM is not wired on Turing is documented in the TU102 field report (PR #1861 and follow-ups) and is out
+of scope for this clock note.
 
 ## Live probe result (approved live probe, VFIO guest, 2026-12-17) `[O]`
 
