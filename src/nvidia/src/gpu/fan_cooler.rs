@@ -8,6 +8,11 @@ use crate::gpu::hbm_clock::is_bus_error;
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
+mod ownership;
+#[cfg(not(target_os = "none"))]
+pub mod policy_curve;
+pub use ownership::PmuFanOwnership;
+
 /// `NV_THERM_PWM0` shared/active thermal fan PWM period register (`0x200d8`;
 /// verified in 580.178.04 `_nv059252rm` / `_nv059264rm`: `[12:0]` = period,
 /// bit `24` = active/shared).
@@ -33,12 +38,195 @@ pub fn read_live_pwm_fxp16(pwm0: u32, pwm1: u32) -> Option<u32> {
         return None;
     }
     let period = pwm0 & PWM_SHARED_MASK;
+    pwm_ratio_to_fxp16(pwm1 & PWM_SHARED_MASK, period)
+}
+
+/// Extended PMU `FAN_COOLER` `GET_STATUS` fields (`_nv027021rm` / `_nv027022rm` /
+/// `_nv013269rm`) plus VBIOS cooler bounds used to compute stock `levelMin`/`levelCurrent`/
+/// `levelTarget` (`0x465b70..0x465bb2`, `0x46619e..0x4662a0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LivePmuFanStatus {
+    /// Zero-based `BOARDOBJGRP` cooler slot index (`0..16`, `mask = 1 << cooler_slot`).
+    pub cooler_slot: u8,
+    /// Host `NV2080_CTRL_FAN_COOLER_TYPE_*` (`1` = `ACTIVE_PWM`, `2` = `ACTIVE_PWM_TACH_CORR`),
+    /// copied to RM status entry byte `+0` (`_nv018075rm` `0x940200`) and `GET_INFO` `type`.
+    pub cooler_type: u8,
+    /// Firmware `RM_PMU_FAN_COOLER_TYPE_*` from PMU `GET_STATUS` entry byte `+0` (Falcon
+    /// `0x62a3 -> 0x17b40`), copied to RM status entry byte `+1` (`_nv027023rm` `0x464a0f`).
+    pub fw_cooler_type: u8,
+    /// `NV2080_CTRL_FAN_COOLER_ACTIVE_CONTROL_UNIT_*` (`1` = PWM, `2` = RPM).
+    pub control_unit: u8,
+    /// Measured fan tachometer RPM (`+0x0c` PMU / `+0x0c` R580 / `+0x14` R620).
+    pub rpm_curr: u32,
+    /// Requested PWM duty in `UFXP16_16` (`+0x14` PMU / `+0x24` R580 / `+0x2c` R620).
+    pub pwm_requested_fxp16: u32,
+    /// Thermal max-fan override active flag (`+0x18` PMU / `+0x28` R580 / `+0x30` R620).
+    pub max_fan_active: bool,
+    /// Type-2 tach-corrected actual PWM in `UFXP16_16` (`+0x1c` PMU / `+0x2c` R580 / `+0x34` R620).
+    pub pwm_actual_fxp16: u32,
+    /// Type-2 target RPM (`+0x20` PMU / `+0x30` R580 / `+0x38` R620).
+    pub rpm_target: u32,
+    /// Type-2 last measured RPM (`+0x24` PMU / `+0x34` R580 / `+0x3c` R620).
+    pub rpm_last: u32,
+    /// VBIOS cooler minimum RPM (`0x88(%r15)` in `_nv013269rm`).
+    pub rpm_min: u32,
+    /// VBIOS cooler maximum RPM (`0x8c(%r15)` in `_nv013269rm`).
+    pub rpm_max: u32,
+    /// VBIOS cooler minimum PWM in `UFXP16_16` (`0x98(%r15)` in `_nv027022rm`).
+    pub pwm_min_fxp16: u32,
+    /// VBIOS cooler maximum PWM in `UFXP16_16` (`0x9c(%r15)` in `_nv027022rm`).
+    pub pwm_max_fxp16: u32,
+    /// Alternate board fan-level scaling mode (`OBJPMU+0x91a` set by `_nv019486rm` at `0x87108`):
+    /// when `true`, non-zero active samples in `[min, max]` map onto `[0x4ccd, 0x10000]`
+    /// (30%..100%) instead of dividing directly by `max` (`_nv027022rm` `0x465b2f..0x465b6d`,
+    /// `_nv013269rm` `0x4661df..0x46622f`).
+    pub bounded_level_scale: bool,
+}
+
+/// Static `0x2080852e` (`NV2080_CTRL_FAN_COOLER_INFO`) metadata for an active cooler
+/// (`_nv057638rm` `0x4637b4..0x4637df`, `_nv027026rm`, `_nv027027rm`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveFanCoolerInfo {
+    /// Group-level cooler index map (`OBJFAN+0x1130..0x1133`, `[0xff; 4]` when unassigned).
+    pub cooler_idx: [u8; 4],
+    /// `NV2080_CTRL_FAN_COOLER_INFO_ACTIVE::flags` (`0x80(%r12)` in `_nv027026rm`).
+    pub flags: u32,
+    /// Tachometer pulses per revolution (`0x84(%r12)` in `_nv027026rm`).
+    pub tach_rate: u8,
+    /// Whether tachometer monitoring is supported (`0x90(%r12)` in `_nv027026rm`).
+    pub tach_supported: bool,
+    /// `NV2080_CTRL_FAN_COOLER_ACTIVE_CONTROL_UNIT_*` (`1` = PWM, `2` = RPM; `0x92(%r12)`).
+    pub control_unit: u8,
+    /// Tachometer DCB GPIO pin (`0x91(%r12)` in `_nv027026rm`, `0xff` when absent).
+    pub tach_pin: u8,
+    /// PWM scaling slope in `SFXP4_12` (`0xa0(%r12)` in `_nv027027rm`, `0x1000` = 1.0).
+    pub pwm_scale_slope: u16,
+    /// PWM scaling offset in `SFXP4_12` (`0xa2(%r12)` in `_nv027027rm`).
+    pub pwm_scale_offset: u16,
+    /// `RM_PMU_PMGR_PWM_SOURCE_*` (`0xa4(%r12)` in `_nv027027rm`, e.g. `10` = `SCI_FAN`).
+    pub pwm_source: u32,
+    /// Hardware PWM frequency in Hz (`0xa8(%r12)` in `_nv027027rm`, e.g. `27_000`).
+    pub pwm_freq_hz: u32,
+    /// Thermal event mask that triggers max-fan (`0xc0(%r12)` in `_nv027027rm`, e.g. `0x60`).
+    pub max_fan_events: u32,
+    /// Minimum hold time in ms for thermal max-fan (`0xb0(%r12)` in `_nv027027rm`, e.g. `5_000`).
+    pub max_fan_min_time_ms: u16,
+}
+
+impl LiveFanCoolerInfo {
+    /// Default static metadata with unassigned group index bytes (`[0xff; 4]`), absent
+    /// tachometer pin (`0xff`), and unity PWM scaling slope (`0x1000` in `SFXP4_12`).
+    pub const DEFAULT: Self = Self {
+        cooler_idx: [0xff; 4],
+        flags: 0,
+        tach_rate: 0,
+        tach_supported: false,
+        control_unit: 0,
+        tach_pin: 0xff,
+        pwm_scale_slope: 0x1000,
+        pwm_scale_offset: 0,
+        pwm_source: 0,
+        pwm_freq_hz: 0,
+        max_fan_events: 0,
+        max_fan_min_time_ms: 0,
+    };
+}
+
+impl Default for LiveFanCoolerInfo {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Immutable per-activation GV100 cooler identity (`BOARDOBJGRP` slot + host type + static
+/// `0x2080852e` cooler info), retained across transient PMU `GET_STATUS` copy-out fallbacks so
+/// `GET_INFO` / `GET_STATUS` never downgrade a Quadro cooler to legacy slot-0 type-3.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveFanCoolerIdentity {
+    /// Zero-based `BOARDOBJGRP` cooler slot index (`0..16`, `mask = 1 << cooler_slot`).
+    pub cooler_slot: u8,
+    /// Host `NV2080_CTRL_FAN_COOLER_TYPE_*` (`1` = `ACTIVE_PWM`, `2` = `ACTIVE_PWM_TACH_CORR`).
+    pub cooler_type: u8,
+    /// Static `0x2080852e` cooler metadata serialized by `_nv057638rm` / `_nv027026rm` / `_nv027027rm`.
+    pub info: LiveFanCoolerInfo,
+}
+
+/// Live fan speed telemetry snapshot (from PMU `FAN_COOLER` `GET_STATUS` or BAR0 fallback).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveFanTelemetry {
+    /// Logical fan duty in `UFXP16_16` (`0..=0x10000`).
+    pub pwm_fxp16: u32,
+    /// Active GV100 cooler slot + host type (`None` on legacy Maxwell/Pascal BAR0 path).
+    pub cooler_identity: Option<LiveFanCoolerIdentity>,
+    /// PMU-reported tachometer RPM, requested PWM, max-fan, and type-2 tach-corr state
+    /// (`None` on legacy Maxwell/Pascal or transient GV100 SCI_FAN BAR0 fallback).
+    pub pmu_status: Option<LivePmuFanStatus>,
+}
+
+/// Per-tick fan telemetry update passed from runtime workers into `rmapi_node::publish_runtime_fan_telemetry`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveFanState {
+    /// No PMU fan classification; probe BAR0 (`SCI_FAN` on GV100 / `NV_THERM_PWM` on legacy).
+    ProbeBar0,
+    /// Producer stopped; invalidate live PWM/RPM telemetry without overwriting VBIOS flags.
+    Stopped,
+    /// GV100 VBIOS Fan Cooler/Policy tables explicitly confirmed passive (zero active coolers).
+    ConfirmedPassive,
+    /// Active GV100 `SCI_FAN` board whose PMU status poll was unavailable this tick; probe BAR0
+    /// `NV_PGC6_SCI_FAN` with VBIOS-decoded polarity while retaining cooler slot/type identity.
+    ProbeSciFan {
+        inverted: bool,
+        identity: LiveFanCoolerIdentity,
+    },
+    /// Live active fan reading from PMU `FAN_COOLER` `GET_STATUS`.
+    Active(LiveFanTelemetry),
+}
+
+/// Converts a `UFXP16_16` PWM duty fraction (`0..=0x10000`) into standard Linux `hwmon`
+/// `pwm1` scale (`0..=255`, rounded to nearest).
+#[must_use]
+pub const fn fxp16_to_hwmon_pwm(fxp16: u32) -> u32 {
+    let clamped = if fxp16 > 0x1_0000 { 0x1_0000 } else { fxp16 };
+    ((clamped as u64 * 255 + 0x8000) >> 16) as u32
+}
+
+/// Shared period/duty fraction-to-`UFXP16_16` encoder (`0..=0x10000`, rounded to nearest).
+fn pwm_ratio_to_fxp16(duty: u32, period: u32) -> Option<u32> {
     if period == 0 {
         return None;
     }
-    let duty = (pwm1 & PWM_SHARED_MASK).min(period);
-    let fxp = ((u64::from(duty) << 16) + u64::from(period) / 2) / u64::from(period);
+    let clamped_duty = duty.min(period);
+    let fxp = ((u64::from(clamped_duty) << 16) + u64::from(period) / 2) / u64::from(period);
     Some((fxp as u32).min(0x1_0000))
+}
+
+/// `NV_PGC6_SCI_FAN_CFG1` (`0x0011_8f14`; verified in stock `580.178.04` `_nv051329rm`:
+/// `[12:0]` = raw duty ticks, bit 31 = pending update).
+pub const NV_PGC6_SCI_FAN_CFG1: u32 = 0x0011_8f14;
+/// Bit 24 of `NV_PGC6_SCI_FAN_CFG0`: SCI fan PWM sharing enabled (`_nv051339rm`).
+pub const SCI_FAN_CFG0_SHARING_ENABLE: u32 = 1 << 24;
+
+/// Decodes live fan PWM duty cycle from Volta `NV_PGC6_SCI_FAN_CFG0` (`0x118f10`) and
+/// `NV_PGC6_SCI_FAN_CFG1` (`0x118f14`) as a `UFXP16_16` fraction in `0..=0x10000`
+/// (matching stock `580.178.04` `_nv051586rm` / `_nv051329rm` / `_nv030016rm`).
+///
+/// When `inverted` is `true` (active-low DCB GPIO `on_data == 0`), hardware high-time
+/// is subtracted from `period` (`period - raw_duty`) to yield logical fan duty.
+pub fn read_live_sci_fan_pwm_fxp16(cfg0: u32, cfg1: u32, inverted: bool) -> Option<u32> {
+    if is_bus_error(cfg0) || is_bus_error(cfg1) {
+        return None;
+    }
+    if (cfg0 & SCI_FAN_CFG0_ENABLE) == 0 {
+        return None;
+    }
+    let period = cfg0 & PWM_SHARED_MASK;
+    let raw_duty = (cfg1 & PWM_SHARED_MASK).min(period);
+    let duty = if inverted {
+        period - raw_duty
+    } else {
+        raw_duty
+    };
+    pwm_ratio_to_fxp16(duty, period)
 }
 
 /// `NV_THERM_PWM0` (PWM period in clock ticks).
@@ -297,6 +485,338 @@ impl PwmSource {
     }
 }
 
+/// Verification state of the VBIOS `BIT 'P'` v2 Fan Cooler (`0x58`) and Fan Policy (`0x5c`)
+/// tables prior to GV100 cooling classification (`_nv027163rm` / `_nv013029rm` / `_nv013030rm`).
+///
+/// Defaults to [`Self::MissingOrInvalid`] so absent, skipped, or failed VBIOS evidence never
+/// defaults to passive cooling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VbiosFanTableEvidence {
+    /// Capture skipped/failed, `BIT 'P'` v2 absent/corrupt, structural parsing failed, or upstream
+    /// table/policy validation failed (including unsupported or unrepresentable modes).
+    #[default]
+    MissingOrInvalid,
+    /// Complete VBIOS image with a valid `BIT 'P'` v2 token whose slots `0x58` and `0x5c` passed
+    /// structural parsing and upstream validation (explicitly absent/zero or valid v1.x tables).
+    Verified,
+}
+
+/// Post-validation summary of decoded VBIOS `BIT 'P'` Fan Cooler (`0x58`) and Fan Policy (`0x5c`)
+/// tables plus resolved Volta `SCI_FAN` status (`_nv027163rm` / `_nv013029rm` / `_nv013030rm`).
+///
+/// Policy slots (`active_policy_mask`) and cooler indices (`active_cooler_mask`,
+/// `policy_target_cooler_mask`, `active_sci_fan_cooler_mask`) are distinct index spaces; callers
+/// must mark unsupported/unrepresentable modes unrecognized or leave `evidence` unverified rather
+/// than treating them as empty or fabricating target bits.
+///
+/// `Copy + Eq` lets session callers detect same-class mask changes directly; aggregate masks
+/// cannot distinguish per-row swaps or parameter updates that preserve all four masks (such as two
+/// policies swapping targets with an identical union), which require independent invalidation or a
+/// fresh PMU generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct VbiosFanTableSummary {
+    /// Must be [`VbiosFanTableEvidence::Verified`] before accepting passive or active status.
+    pub evidence: VbiosFanTableEvidence,
+    /// Cooler-index mask of active Fan Cooler entries (types `1`/`2` in `_nv013029rm`, table `0x58`).
+    pub active_cooler_mask: u32,
+    /// `true` if any unrecognized or unrepresentable cooler entry appeared in table `0x58`.
+    pub unrecognized_cooler_present: bool,
+    /// Policy-slot mask of active Fan Policy entries (type `1` in `_nv013030rm`, table `0x5c`).
+    pub active_policy_mask: u32,
+    /// Cooler-index mask targeted by active Fan Policy entries in `active_policy_mask`.
+    pub policy_target_cooler_mask: u32,
+    /// `true` if any unrecognized, unrepresentable, or orphaned policy entry appeared in `0x5c`.
+    pub unrecognized_policy_present: bool,
+    /// Cooler-index mask of active coolers resolved to [`PwmSource::SciFan`].
+    pub active_sci_fan_cooler_mask: u32,
+}
+
+/// VBIOS cooling classification derived from [`VbiosFanTableSummary`].
+///
+/// Defaults to [`Self::Unknown`] (fail-closed). Describes VBIOS table structure only; presence
+/// alone never implies runtime cooling authority or PMU `FAN_LOAD` ownership (in stock 580.178.04
+/// `_nv027163rm` sets `OBJFAN+0x139` during setup without implying a `FAN_LOAD` acknowledgement).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VbiosCoolingConfig {
+    /// Missing, unvalidated, malformed, unrecognized, or mismatched fan tables.
+    #[default]
+    Unknown,
+    /// Validated VBIOS explicitly declaring zero active coolers and zero active policies.
+    ConfirmedPassive,
+    /// Validated VBIOS with active coolers and policies; `sci_fan` is `true` only when an active
+    /// [`PwmSource::SciFan`] cooler is directly targeted by an active Fan Policy.
+    Active { sci_fan: bool },
+}
+
+impl VbiosCoolingConfig {
+    /// Derives [`VbiosCoolingConfig`] fail-closed from a post-validation summary.
+    ///
+    /// Multi-policy masks are accepted here; stock `_nv013030rm`'s conditional single-policy count
+    /// gate depends on board/RM flags outside this summary and belongs upstream before setting
+    /// [`VbiosFanTableEvidence::Verified`].
+    #[must_use]
+    pub const fn from_summary(summary: VbiosFanTableSummary) -> Self {
+        if !matches!(summary.evidence, VbiosFanTableEvidence::Verified)
+            || summary.unrecognized_cooler_present
+            || summary.unrecognized_policy_present
+            || (summary.policy_target_cooler_mask & !summary.active_cooler_mask) != 0
+            || (summary.active_sci_fan_cooler_mask & !summary.active_cooler_mask) != 0
+            || (summary.active_policy_mask != 0) != (summary.policy_target_cooler_mask != 0)
+            || summary.policy_target_cooler_mask.count_ones()
+                > summary.active_policy_mask.count_ones()
+        {
+            return Self::Unknown;
+        }
+        match (
+            summary.active_cooler_mask != 0,
+            summary.active_policy_mask != 0,
+        ) {
+            (false, false) => Self::ConfirmedPassive,
+            (true, true) => Self::Active {
+                sci_fan: (summary.active_cooler_mask
+                    & summary.policy_target_cooler_mask
+                    & summary.active_sci_fan_cooler_mask)
+                    != 0,
+            },
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Stable identity of one GPU and one lifetime of its PMU queues.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PmuFanIdentity {
+    pub gpu_id: u32,
+    /// Must strictly increase on PMU reinitialization or device replacement when
+    /// [`crate::gpu::pmu_fbq::Transport`] storage is reused across a
+    /// [`crate::gpu::pmu_fbq::Transport::shut_down`] boundary.
+    pub generation: u64,
+}
+
+/// Trusted device-binding provider for `RM_PMU_RPC_ID_FAN_LOAD`.
+///
+/// Callers supply a trusted provider that verifies `transport` belongs to its own live PMU
+/// instance before returning `Some(identity)`, returning `None` for foreign or unverifiable
+/// transports. Lookup must be side-effect free and remain stable throughout any call. Reusing the
+/// same [`crate::gpu::pmu_fbq::Transport`] storage for a newer PMU lifetime or replacement GPU
+/// requires both a [`crate::gpu::pmu_fbq::Transport::shut_down`] boundary (before
+/// [`crate::gpu::pmu_fbq::Transport::receive_init`] reactivates the queue) and a strictly greater
+/// [`PmuFanIdentity::generation`]; replacing the storage with [`crate::gpu::pmu_fbq::Transport::default`]
+/// always mints a distinct transport instance ID.
+pub trait PmuFanIo: crate::gpu::pmu_fbq::Io {
+    fn pmu_fan_identity(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+    ) -> Option<PmuFanIdentity>;
+}
+
+/// GV100 cooling eligibility and autonomous PMU fan ownership handle (stock divergence SD-29).
+///
+/// Expresses host policy only: [`Self::cooling_confirmed`] passes only for
+/// [`VbiosCoolingConfig::ConfirmedPassive`] (with no held PMU fan ownership) or
+/// [`VbiosCoolingConfig::Active`] (`sci_fan: true`) with acknowledged autonomous
+/// [`PmuFanOwnership::Loaded`] on a ready, non-failed [`crate::gpu::pmu_fbq::Transport`]. Missing
+/// or unparsed fan tables stay fail-closed (`Unknown`), and teardown must issue `FAN_LOAD(false)`
+/// whenever [`Self::requires_unload`] holds.
+///
+/// The handle stores only the verified transport instance ID and [`PmuFanIdentity`] and retains no
+/// borrow of the transport or I/O provider, so other PMU clients (such as VOLT, scratch, and fixed
+/// super-surface RPCs) share the transport freely between fan calls while peer handles for the
+/// same GPU and generation share one authoritative private cooling record on
+/// [`crate::gpu::pmu_fbq::Transport`]. Dropping the handle does not unload PMU fan ownership.
+///
+/// Limits:
+/// - Aggregate [`VbiosFanTableSummary`] bitmasks cannot distinguish per-row swaps that preserve
+///   all four masks; real topology replacement outside the summary requires independent
+///   invalidation or a fresh PMU generation.
+/// - [`Self::cooling_confirmed`], [`Self::requires_unload`], and [`Self::bars_direct_override`]
+///   express host policy only. A later [`crate::gpu::pmu_fbq::PmuFanLoadReply::AckOk`] in either
+///   direction does not retire an earlier timed-out/cancelled command and cannot establish
+///   firmware execution order or physical cooling while an earlier opposite-direction request
+///   remains unresolved; sequence cancellation evidence stays separate on
+///   [`crate::gpu::pmu_fbq::Transport`].
+///
+/// ```compile_fail,E0599
+/// use nv_rs_core::gpu::fan_cooler::Gv100CoolingSession;
+/// use nv_rs_core::gpu::pmu_fbq::PmuFanLoadReply;
+/// fn replay(session: &mut Gv100CoolingSession) {
+///     session.record_load(PmuFanLoadReply::AckOk);
+/// }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use nv_rs_core::gpu::fan_cooler::{Gv100CoolingSession, PmuFanIo, VbiosCoolingConfig};
+/// use nv_rs_core::gpu::pmu_fbq::Transport;
+/// fn inject(session: &mut Gv100CoolingSession, transport: &mut Transport, io: &impl PmuFanIo) {
+///     let _ = session.set_vbios(transport, io, VbiosCoolingConfig::Active { sci_fan: true });
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use nv_rs_core::gpu::pmu_fbq;
+/// fn raw_builder() {
+///     let _ = pmu_fbq::build_pmu_fan_load_rpc(true);
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use nv_rs_core::gpu::fan_cooler::{PmuFanIdentity, PmuFanIo};
+/// use nv_rs_core::gpu::pmu_fbq::Transport;
+/// fn bypass(transport: &mut Transport, io: &mut impl PmuFanIo) {
+///     let id = PmuFanIdentity { gpu_id: 1, generation: 1 };
+///     let _ = transport.execute_bound_fan_load(1, id, io, true);
+/// }
+/// ```
+#[derive(Debug, PartialEq, Eq)]
+pub struct Gv100CoolingSession {
+    transport_id: u64,
+    device: PmuFanIdentity,
+}
+
+impl Gv100CoolingSession {
+    /// Bind a handle to a verified GPU, PMU generation, and transport instance without retaining
+    /// either borrow. Commits the identity on `transport` immediately so stale providers cannot
+    /// act before the first setter or RPC.
+    pub fn new(transport: &mut crate::gpu::pmu_fbq::Transport, io: &impl PmuFanIo) -> Option<Self> {
+        transport
+            .bind_fan_session(io)
+            .map(|(transport_id, device)| Self {
+                transport_id,
+                device,
+            })
+    }
+
+    fn bound_state(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> Option<(VbiosCoolingConfig, PmuFanOwnership)> {
+        transport.fan_cooling_snapshot(self.transport_id, self.device, io)
+    }
+
+    fn ownership_held_or_unbound(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> bool {
+        self.ownership(transport, io)
+            .is_none_or(PmuFanOwnership::is_held)
+    }
+
+    /// Executes `RM_PMU_RPC_ID_FAN_LOAD(true)` on the bound transport, atomically recording the
+    /// ownership transition before returning the full diagnostic reply.
+    pub fn load_pmu_fan(
+        &mut self,
+        transport: &mut crate::gpu::pmu_fbq::Transport,
+        io: &mut impl PmuFanIo,
+    ) -> crate::gpu::pmu_fbq::PmuFanLoadReply {
+        transport.execute_bound_fan_load(self.transport_id, self.device, io, true)
+    }
+
+    /// Executes `RM_PMU_RPC_ID_FAN_LOAD(false)` on the bound transport and atomically records the
+    /// ownership transition before returning. Only a confirmed `AckOk` releases ownership; any
+    /// ambiguous published unload retains held ownership until acknowledged.
+    pub fn unload_pmu_fan(
+        &mut self,
+        transport: &mut crate::gpu::pmu_fbq::Transport,
+        io: &mut impl PmuFanIo,
+    ) -> Result<(), u32> {
+        match transport.execute_bound_fan_load(self.transport_id, self.device, io, false) {
+            crate::gpu::pmu_fbq::PmuFanLoadReply::AckOk => Ok(()),
+            crate::gpu::pmu_fbq::PmuFanLoadReply::Rejected(st)
+            | crate::gpu::pmu_fbq::PmuFanLoadReply::Uncertain(st) => Err(st),
+        }
+    }
+
+    pub fn vbios(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> VbiosCoolingConfig {
+        self.bound_state(transport, io)
+            .map_or(VbiosCoolingConfig::Unknown, |(vbios, _)| vbios)
+    }
+
+    pub fn ownership(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> Option<PmuFanOwnership> {
+        self.bound_state(transport, io)
+            .map(|(_, ownership)| ownership)
+    }
+
+    /// Updates the bound VBIOS fan summary and derives its classification through
+    /// [`VbiosCoolingConfig::from_summary`] without clearing held PMU fan ownership.
+    ///
+    /// Any change in the represented [`VbiosFanTableSummary`] (including same-class SCI cooler
+    /// retargets or policy/target mask changes) downgrades [`PmuFanOwnership::Loaded`] to
+    /// [`PmuFanOwnership::LoadUncertain`] while preserving [`Self::requires_unload`] and
+    /// [`Self::bars_direct_override`]. Repeating an identical summary on the same bound transport
+    /// and generation is a no-op; switching back never resurrects an invalidated acknowledgement.
+    ///
+    /// Returns `Err(pmu_fbq::INVALID_STATE.0)` without mutating state if this handle is not
+    /// currently bound to `(transport, io)`.
+    pub fn set_vbios(
+        &mut self,
+        transport: &mut crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+        summary: VbiosFanTableSummary,
+    ) -> Result<(), u32> {
+        transport.set_bound_fan_vbios(self.transport_id, self.device, io, summary)
+    }
+
+    /// Host policy gate for GV100 cooling eligibility; does not establish firmware execution order
+    /// or physical cooling while an earlier opposite-direction request remains unresolved.
+    ///
+    /// Confirmed passive boards pass whenever no PMU fan ownership is held, regardless of
+    /// transport readiness or failure. Active SCI boards require `Loaded` ownership on a ready,
+    /// non-failed transport (`transport.is_ready() && !transport.has_failed()`).
+    pub fn cooling_confirmed(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> bool {
+        let Some((vbios, ownership)) = self.bound_state(transport, io) else {
+            return false;
+        };
+        match vbios {
+            VbiosCoolingConfig::ConfirmedPassive => !ownership.is_held(),
+            VbiosCoolingConfig::Active { sci_fan: true } => {
+                matches!(ownership, PmuFanOwnership::Loaded)
+                    && transport.is_ready()
+                    && !transport.has_failed()
+            }
+            VbiosCoolingConfig::Unknown | VbiosCoolingConfig::Active { sci_fan: false } => false,
+        }
+    }
+
+    /// Whether teardown must issue `RM_PMU_RPC_ID_FAN_LOAD(false)` (`_nv027074rm`).
+    ///
+    /// Fails closed (`true`) when this handle is not currently bound to `(transport, io)`.
+    pub fn requires_unload(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> bool {
+        self.ownership_held_or_unbound(transport, io)
+    }
+
+    /// Host policy gate for barring direct CPU BAR0 fan overrides while PMU fan ownership is
+    /// active or uncertain (until `FAN_LOAD(false)` returns confirmed `AckOk`).
+    ///
+    /// Fails closed (`true`) when this handle is not currently bound to `(transport, io)`. Does
+    /// not establish firmware execution order while an earlier cancelled request remains
+    /// unresolved.
+    pub fn bars_direct_override(
+        &self,
+        transport: &crate::gpu::pmu_fbq::Transport,
+        io: &impl PmuFanIo,
+    ) -> bool {
+        self.ownership_held_or_unbound(transport, io)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -375,6 +895,42 @@ mod tests {
         assert_eq!(read_live_pwm_fxp16(0x0100_0000, 0x0000_0000), None);
         assert_eq!(read_live_pwm_fxp16(0xbadf_5040, 0x0000_0000), None);
         assert_eq!(read_live_pwm_fxp16(0x0100_00d8, u32::MAX), None);
+    }
+
+    #[test]
+    fn sci_fan_pwm_decodes_inverted_non_inverted_and_gates() {
+        // Quadro GV100 SCI_FAN active-low: period=1000 (0x3e8), raw duty=794 (0x31a)
+        // -> logical duty = (1000 - 794) / 1000 = 20.6% -> ~0x34bc (rounds to 21%).
+        let cfg0 = SCI_FAN_CFG0_ENABLE | SCI_FAN_CFG0_SHARING_ENABLE | 1000;
+        let inv = read_live_sci_fan_pwm_fxp16(cfg0, 794, true).unwrap();
+        assert_eq!(inv, 0x34bc);
+        assert_eq!((inv * 100 + 0x8000) >> 16, 21);
+        assert_eq!(fxp16_to_hwmon_pwm(inv), 53);
+
+        // Non-inverted: raw duty 500 / 1000 = 50% (0x8000 -> hwmon pwm 128).
+        let non_inv = read_live_sci_fan_pwm_fxp16(cfg0, 500, false).unwrap();
+        assert_eq!(non_inv, 0x8000);
+        assert_eq!(fxp16_to_hwmon_pwm(non_inv), 128);
+        assert_eq!(fxp16_to_hwmon_pwm(0), 0);
+        assert_eq!(fxp16_to_hwmon_pwm(0x1_0000), 255);
+        assert_eq!(fxp16_to_hwmon_pwm(0x2_0000), 255);
+
+        // Inverted 0 raw duty -> 100%; inverted >= period -> 0%.
+        assert_eq!(read_live_sci_fan_pwm_fxp16(cfg0, 0, true), Some(0x1_0000));
+        assert_eq!(read_live_sci_fan_pwm_fxp16(cfg0, 1000, true), Some(0));
+        assert_eq!(read_live_sci_fan_pwm_fxp16(cfg0, 1500, true), Some(0));
+
+        // Disabled (bit 27 clear), zero period, or bus errors yield None.
+        assert_eq!(
+            read_live_sci_fan_pwm_fxp16(SCI_FAN_CFG0_SHARING_ENABLE | 1000, 500, true),
+            None
+        );
+        assert_eq!(
+            read_live_sci_fan_pwm_fxp16(SCI_FAN_CFG0_ENABLE, 500, true),
+            None
+        );
+        assert_eq!(read_live_sci_fan_pwm_fxp16(0xbadf_5040, 500, true), None);
+        assert_eq!(read_live_sci_fan_pwm_fxp16(cfg0, u32::MAX, true), None);
     }
 }
 
@@ -653,5 +1209,185 @@ mod gv100_pwm_source_tests {
             Some(PwmSource::SciFan)
         );
         assert_eq!((io.sci_reads, io.other_reads, io.writes), (1, 0, 0));
+    }
+}
+
+#[cfg(test)]
+pub(super) const fn verified_summary(
+    active_cooler_mask: u32,
+    active_policy_mask: u32,
+    policy_target_cooler_mask: u32,
+    active_sci_fan_cooler_mask: u32,
+) -> VbiosFanTableSummary {
+    VbiosFanTableSummary {
+        evidence: VbiosFanTableEvidence::Verified,
+        active_cooler_mask,
+        unrecognized_cooler_present: false,
+        active_policy_mask,
+        policy_target_cooler_mask,
+        unrecognized_policy_present: false,
+        active_sci_fan_cooler_mask,
+    }
+}
+
+#[cfg(test)]
+mod gv100_vbios_cooling_tests {
+    use super::gv100_pwm_source_tests::RoSciBar0Io;
+    use super::*;
+
+    #[test]
+    fn vbios_cooling_defaults_resolved_sci_and_boundaries() {
+        // Unverified default fails closed to Unknown; verified explicit empty is ConfirmedPassive.
+        let missing = VbiosFanTableSummary::default();
+        let empty = verified_summary(0, 0, 0, 0);
+        assert_eq!(missing.evidence, VbiosFanTableEvidence::MissingOrInvalid);
+        assert_eq!(VbiosCoolingConfig::default(), VbiosCoolingConfig::Unknown);
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(missing),
+            VbiosCoolingConfig::Unknown
+        );
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(empty),
+            VbiosCoolingConfig::ConfirmedPassive
+        );
+        assert_ne!(missing, empty);
+
+        // Single resolved SCI_FAN example reusing existing cached-GPIO helper and RoSciBar0Io.
+        let mut bar0 = RoSciBar0Io::new(Ok(SCI_FAN_CFG0_ENABLE | 0x438), Ok(0x59));
+        let sci = PwmSource::resolve_from_cached_gpio(
+            &mut bar0,
+            Some(CachedGpioPwmInput {
+                pin: SCI_FAN_GPIO_PIN,
+                out_hw_enum: 0,
+                pin_enables: Some((1, 1)),
+            }),
+        );
+        let sci_mask = u32::from(sci.is_some_and(PwmSource::is_sci_fan)) << 1;
+        assert_eq!(sci_mask, 0b10);
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(verified_summary(0b11, 1 << 2, 0b10, sci_mask)),
+            VbiosCoolingConfig::Active { sci_fan: true }
+        );
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(verified_summary(0b11, 1 << 2, 0b01, sci_mask)),
+            VbiosCoolingConfig::Active { sci_fan: false }
+        );
+
+        // Sparse/high-bit masks (slot/cooler 31 and full u32::MAX) across distinct index spaces.
+        for high in [
+            verified_summary(1, 1 << 31, 1, 1),
+            verified_summary(1 << 31, 1, 1 << 31, 1 << 31),
+            verified_summary(u32::MAX, u32::MAX, u32::MAX, u32::MAX),
+        ] {
+            assert_eq!(
+                VbiosCoolingConfig::from_summary(high),
+                VbiosCoolingConfig::Active { sci_fan: true }
+            );
+        }
+
+        // Beyond the 2-cooler sweep: 3-cooler policy count overflow and out-of-mask bit 2 target.
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(verified_summary(0b111, 0b101, 0b111, 0b001)),
+            VbiosCoolingConfig::Unknown
+        );
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(verified_summary(0b11, 0b001, 0b100, 0b10)),
+            VbiosCoolingConfig::Unknown
+        );
+
+        // Same-class SCI retarget 0 -> 1 shares VbiosCoolingConfig but differs by summary Eq.
+        let slot0 = verified_summary(0b01, 0b01, 0b01, 0b01);
+        let slot1 = verified_summary(0b10, 0b01, 0b10, 0b10);
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(slot0),
+            VbiosCoolingConfig::Active { sci_fan: true }
+        );
+        assert_eq!(
+            VbiosCoolingConfig::from_summary(slot1),
+            VbiosCoolingConfig::Active { sci_fan: true }
+        );
+        assert_ne!(slot0, slot1);
+    }
+
+    #[test]
+    fn vbios_cooling_exhaustive_2048_combinations_and_counts() {
+        // Independent set-membership oracle over cooler slots {0, 1} and policy slots {0, 2}
+        // (2 * 4 * 2 * 4 * 4 * 2 * 4 = 2,048 combinations) with exact variant counts.
+        let expected_2x2 = |s: VbiosFanTableSummary| -> VbiosCoolingConfig {
+            let has = |mask: u32, idx: u32| (mask >> idx) & 1 != 0;
+            let coolers = [has(s.active_cooler_mask, 0), has(s.active_cooler_mask, 1)];
+            let targets = [
+                has(s.policy_target_cooler_mask, 0),
+                has(s.policy_target_cooler_mask, 1),
+            ];
+            let sci = [
+                has(s.active_sci_fan_cooler_mask, 0),
+                has(s.active_sci_fan_cooler_mask, 1),
+            ];
+            let c_n = u8::from(coolers[0]) + u8::from(coolers[1]);
+            let t_n = u8::from(targets[0]) + u8::from(targets[1]);
+            let p_n =
+                u8::from(has(s.active_policy_mask, 0)) + u8::from(has(s.active_policy_mask, 2));
+            let valid = s.evidence == VbiosFanTableEvidence::Verified
+                && !s.unrecognized_cooler_present
+                && !s.unrecognized_policy_present
+                && !(0..2).any(|i| (targets[i] || sci[i]) && !coolers[i])
+                && (p_n == 0) == (t_n == 0)
+                && t_n <= p_n;
+            match (valid, c_n, p_n) {
+                (true, 0, 0) => VbiosCoolingConfig::ConfirmedPassive,
+                (true, 1.., 1..) => VbiosCoolingConfig::Active {
+                    sci_fan: (0..2).any(|i| coolers[i] && targets[i] && sci[i]),
+                },
+                _ => VbiosCoolingConfig::Unknown,
+            }
+        };
+
+        let mut counts = (0u32, 0u32, 0u32, 0u32);
+        for verified in [false, true] {
+            for active_cooler_mask in 0u32..4 {
+                for unrecognized_cooler_present in [false, true] {
+                    for active_policy_mask in [0u32, 0b001, 0b100, 0b101] {
+                        for policy_target_cooler_mask in 0u32..4 {
+                            for unrecognized_policy_present in [false, true] {
+                                for active_sci_fan_cooler_mask in 0u32..4 {
+                                    let summary = VbiosFanTableSummary {
+                                        evidence: if verified {
+                                            VbiosFanTableEvidence::Verified
+                                        } else {
+                                            VbiosFanTableEvidence::MissingOrInvalid
+                                        },
+                                        active_cooler_mask,
+                                        unrecognized_cooler_present,
+                                        active_policy_mask,
+                                        policy_target_cooler_mask,
+                                        unrecognized_policy_present,
+                                        active_sci_fan_cooler_mask,
+                                    };
+                                    let actual = VbiosCoolingConfig::from_summary(summary);
+                                    assert_eq!(
+                                        actual,
+                                        expected_2x2(summary),
+                                        "summary={summary:?}"
+                                    );
+                                    match actual {
+                                        VbiosCoolingConfig::ConfirmedPassive => counts.0 += 1,
+                                        VbiosCoolingConfig::Active { sci_fan: true } => {
+                                            counts.1 += 1;
+                                        }
+                                        VbiosCoolingConfig::Active { sci_fan: false } => {
+                                            counts.2 += 1;
+                                        }
+                                        VbiosCoolingConfig::Unknown => counts.3 += 1,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(counts.0 + counts.1 + counts.2 + counts.3, 2048);
+        assert_eq!(counts, (1, 21, 19, 2007));
     }
 }

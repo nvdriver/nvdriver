@@ -42,8 +42,8 @@ def extract_function(source: str, signature_prefix: str) -> str:
 
 class TestModeset0x40Nvos02Flags(unittest.TestCase):
     def test_modeset_0x0040_nvos02_flags_and_dyn_bar1_lifecycle(self) -> None:
-        """kms_alloc_memory must pass valid NVOS02 flags accepted by memory::derive_attrs
-        (CLASS_VIDEO, flags) so 0x0040 + nv_rs_modeset_bar1_map handles >= 1080p dumb FBs on
+        """kms_alloc_memory must ask the CLASS_VIDEO constructor for contiguous VIDMEM
+        in `attr` so 0x0040 + nv_rs_modeset_bar1_map handles >= 1080p dumb FBs on
         non-ReBAR hybrid dynamic BAR1, preserves static 1:1 BAR1 on ReBAR GPUs, enforces
         #1272 bar1_unmap-before-RM_FREE ordering on all rollback and free paths, skips freeing
         h_mem while an unconfirmed h_ctx still references it, defensively unmaps zero-phys
@@ -68,6 +68,7 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
 
         funcs = "\n".join(
             [
+                extract_function(source, "static bool kms_rm_free_done("),
                 extract_function(source, "static bool kms_rm_free_confirmed("),
                 extract_function(source, "static void kms_rm_free("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
@@ -112,6 +113,16 @@ typedef int64_t atomic64_t;
 #define NV_KMS_H_FB_MEM_BASE 0x80080U
 #define NV_KMS_H_FB_CTX_BASE 0x80090U
 #define READ_ONCE(x) (x)
+static int kms_fail_calls;
+static u32 kms_fail_rc;
+static int nv_rs_test_kms_fail(int rc, const char *fmt, ...)
+{
+    (void)fmt;
+    kms_fail_calls++;
+    kms_fail_rc = (u32)rc;
+    return rc;
+}
+#define kms_fail(rc, ...) nv_rs_test_kms_fail((rc), __VA_ARGS__)
 #define kzalloc(sz, fl) calloc(1, (sz))
 #define kvcalloc(n, sz, fl) calloc((n), (sz))
 #define kfree free
@@ -276,28 +287,26 @@ static unsigned int get_order(unsigned long size) {
     return order;
 }
 
-/* Faithful model of node.rs -> memory::derive_attrs(CLASS_VIDEO, word(mp, 8))
+/* Faithful model of node.rs -> CLASS_VIDEO, which takes mp's attr as sent,
  * + memory::video_request() (PAGE_2M for >= 2 MiB, PAGE_64K otherwise). */
 static u32 kms_rm_alloc_sized(u32 h_root, u32 h_parent, u32 h_new, u32 h_class,
                               void *params, u32 params_size) {
     u8 *mp = (u8 *)params;
-    u32 owner = 0, flags = 0;
+    u32 owner = 0, flags = 0, attr = 0;
     u64 req_size = 0, page = 65536ULL, granted_size = 0;
     (void)h_root; (void)h_parent; (void)h_new;
     if (h_class != 0x0040U || !mp || params_size < 128U)
         return 0x3aU; /* NV_ERR_INVALID_PARAM_STRUCT */
     memcpy(&owner, mp + 0x00, 4);
     memcpy(&flags, mp + 0x08, 4);
+    memcpy(&attr, mp + 0x18, 4);
     memcpy(&req_size, mp + 0x40, 8);
     last_alloc_owner = owner;
     last_alloc_flags = flags;
     if (owner == 0U || owner == 0xffffffffU)
         return 0x39U; /* NV_ERR_INVALID_OWNER */
-    /* memory::derive_attrs: (flags >> 12) & 0xf must be 0..=5 (NVOS02_FLAGS_COHERENCY). */
-    if (((flags >> 12) & 0xfU) > 5U)
-        return 0x29U; /* NV_ERR_INVALID_FLAGS */
-    /* Must request contiguous VIDMEM: (flags >> 4) & 0xf == 0. */
-    if (((flags >> 4) & 0xfU) != 0U)
+    /* Must request contiguous VIDMEM: LOCATION 0, PHYSICALITY 2. */
+    if (((attr >> 25) & 0xfU) != 8U)
         return 0x29U;
     if (req_size == 0ULL)
         return 0x1fU;
@@ -568,6 +577,16 @@ int run_tests(void) {
         return 36;
     if (!list_empty(&dev.mem_list) || !list_empty(&dev.retained_mem_list))
         return 37;
+
+    /* 8. A refused free reports its RM status; an object that is already absent is no failure. */
+    kms_fail_calls = 0;
+    mock_rm_free_mem_rc = 0x57U;
+    kms_rm_free(1U, NV_KMS_H_DEVICE, NV_KMS_H_FB_MEM_BASE);
+    if (kms_fail_calls != 0) return 38;
+    mock_rm_free_mem_rc = 0x40U;
+    kms_rm_free(1U, NV_KMS_H_DEVICE, NV_KMS_H_FB_MEM_BASE);
+    mock_rm_free_mem_rc = 0U;
+    if (kms_fail_calls != 1 || kms_fail_rc != 0x40U) return 39;
 
     return 0;
 }

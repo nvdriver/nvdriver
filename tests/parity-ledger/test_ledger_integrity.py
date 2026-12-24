@@ -260,7 +260,11 @@ class ParityLedgerIntegrityTest(unittest.TestCase):
             "NVIDIA_GRANT_PERMISSIONS": "nv_drm_grant_permission_ioctl",
             "NVIDIA_REVOKE_PERMISSIONS": "nv_drm_revoke_permission_ioctl",
         }
+        # The ledger maps 580 handlers; these two ioctls exist only since 620.
+        only_620 = {"NVIDIA_SEMSURF_EXPORT_TO_SYNCOBJ_POINT", "NVIDIA_SYNCOBJ_GET_SYNCFD"}
         for macro in re.findall(r"DRM_IOCTL_DEF_DRV\((NVIDIA_[A-Z0-9_]+)\s*,", drm_c):
+            if macro in only_620:
+                continue
             sym = aliases.get(macro, f"nv_drm_{macro[len('NVIDIA_'):].lower()}_ioctl")
             self.assertIn(
                 sym,
@@ -633,6 +637,36 @@ fn copy(&self, out: &mut [u32; 64]) -> Result<(), NvStatus> {
         for name, guarded, _exits, source in self.INHERITED_POLLS:
             with self.subTest(name):
                 self.assertEqual(self.scan(_poll_fixture(source)), [guarded])
+
+    def test_shared_pri_fault_helper_is_a_guard_only_on_the_word_read_in_the_loop(self):
+        helper = "nv_rs_core::gpu::bar0_poll::is_pri_fault_word"
+        read = "let Ok(st) = regs.read32(REG) else { break; }; "
+        cases = (
+            (read + f"if {helper}(\n st,\n) {{ failed = true; break; }}", True),
+            (f"let st = rd32(REG); if {helper}(st) {{ return Err(EIO); }}", True),
+            (read + f"if {helper}(other) {{ break; }}", False),
+            (read + f"if {helper}(st) && flag {{ break; }}", False),
+            (read + f"if !{helper}(st) {{ break; }}", False),
+            (read + f"if {helper}(st) {{ failed = true; }}", False),
+            (read + "if is_pri_fault_word(st) { break; }", False),
+            (f"if {helper}(st) {{ break; }} " + read, False),
+            (read + f"last = st; if {helper}(st) {{ failed = true; break; }}", True),
+            (read + f"if {helper}(st) {{ return continue; }}", False),
+            (read + "if other::bar0_poll::is_pri_fault_word(st) { break; }", False),
+            (read + f"let st = st & 1; if {helper}(st) {{ break; }}", False),
+            (f"let st = rd32(REG) & 1; if {helper}(st) {{ break; }}", False),
+            (read + f"if {helper}(st) {{ loop {{ break; }} }}", False),
+            (read + f"if {helper}(st) {{ if flag {{ break; }} }}", False),
+            (f"if flag {{ let st = rd32(REG); if {helper}(st) {{ break; }} }}", False),
+            (f'let st = rd32(REG); let _m = "let st = rd32(REG); if {helper}(st) {{ break; }}";', False),
+        )
+        for body, guarded in cases:
+            with self.subTest(body=body):
+                source = "fn poll() {\n    for _ in 0..10_000 {\n" + body + "\n    }\n}\n"
+                self.assertEqual(self.scan(source), [guarded])
+        source = "fn poll() {\n    for _ in 0..10_000 {\n" + cases[0][0] + "\n    }\n}\n"
+        with mock.patch.object(self.module, "_shared_pri_fault_helper_ok", return_value=False):
+            self.assertEqual(self.scan(source), [False])
 
     def test_loops_outside_the_inventory_stay_outside(self):
         for name, source in self.NOT_INVENTORIED.items():

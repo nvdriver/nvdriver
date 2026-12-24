@@ -23,6 +23,7 @@
 #include <linux/firmware.h>
 #include <crypto/hash.h>
 #include "firmware_store.h"
+#include "nv_rs_trace_emit.h"
 #include "clock_store_adapter.h"
 #include "nv_rs_wq.h"
 #include "pci_adapter.h"
@@ -57,6 +58,7 @@ struct nv_rs_gpu_owner {
     struct task_struct *runtime_task;
     bool runtime_started;
     bool runtime_parked;
+    bool runtime_pm_parked;
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
@@ -387,11 +389,21 @@ void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us, reasons);
 }
+/* One line per poll, whatever the number of subpartitions: nvdriver-tune lowers the memory clock once per line.
+ * Bit 2 * partition + subpartition of risen_subps is set where the count is above its last known value. The total can
+ * rise without such a count, when a partition can be read again. If it could not be read at the start either, its old
+ * counts are named without a new error. There is no address to print (stock divergence SD-112). */
 void nv_rs_ecc_dbe_xid_log(u32 gpu_id, u64 delta_dbe, u64 total_dbe, u64 total_sbe,
-                           u32 active_ndiv)
+                           u32 active_ndiv, u32 risen_subps)
 {
-    pr_err("NVRM: Xid (GPU:0x%08x): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer (delta=%llu total_dbe=%llu total_sbe=%llu hbm_ndiv=%u)\n",
-           gpu_id, (unsigned long long)delta_dbe, (unsigned long long)total_dbe,
+    char where[32 * sizeof("15/1,")] = "unknown";
+    u32 i, pos = 0;
+
+    for (i = 0; i < 32; i++)
+        if (risen_subps & (1u << i))
+            pos += scnprintf(where + pos, sizeof(where) - pos, "%s%u/%u", pos ? "," : "", i / 2, i % 2);
+    pr_err("NVRM: Xid (GPU:0x%08x): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer at partition/subpartition %s (delta=%llu total_dbe=%llu total_sbe=%llu hbm_ndiv=%u)\n",
+           gpu_id, where, (unsigned long long)delta_dbe, (unsigned long long)total_dbe,
            (unsigned long long)total_sbe, active_ndiv);
 }
 /*
@@ -672,9 +684,9 @@ static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);
 MODULE_PARM_DESC(vram_limit_mb, "Opt-in downward VRAM ceiling in MiB (0=full detected hardware VRAM; clamps unlocked CMP/bad-upper-HBM boards safely, #174)");
 u32 nv_rs_vram_limit_mb(void) { return vram_limit_mb; }
-static unsigned int v100_internal_vram_mb = 512;
+static unsigned int v100_internal_vram_mb = 0;
 module_param(v100_internal_vram_mb, uint, 0444);
-MODULE_PARM_DESC(v100_internal_vram_mb, "GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 512 = historical layout; clamped to 192..1024, rounded up to an even MiB, 0=default; read at GPU bring-up, requires a module reload; ignored when vram_limit_mb clamps below 1 GiB)");
+MODULE_PARM_DESC(v100_internal_vram_mb, "GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 0 = auto FB-scaled 212 MiB + FB/512: 276 MiB on 32 GiB, 244 MiB on 16 GiB; explicit values clamped to 192..1024 and rounded up to an even MiB; read at GPU bring-up, requires a module reload; ignored when vram_limit_mb clamps below 1 GiB)");
 u32 nv_rs_v100_internal_vram_mb(void) { return v100_internal_vram_mb; }
 static char vram_limit_mb_map[256] = "";
 module_param_string(vram_limit_mb_map, vram_limit_mb_map, sizeof(vram_limit_mb_map), 0444);
@@ -1546,6 +1558,10 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         /* Release the global RM API lock while parked so additional GPUs can initialize
          * and run concurrently; re-acquire before teardown so ApiGuard stays balanced. */
         nv_rs_rm_api_unlock();
+        /* Release with_open_power()'s runtime-PM reference while parked so closing the last
+         * client fd allows RTD3 autosuspend into D3cold; balanced on exit via get_noresume. */
+        smp_store_release(&owner->runtime_pm_parked, true);
+        nv_rs_pci_power_put_autosuspend(pci);
     }
     /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) so
      * live power-cap enforcement (#853) converges within <= 2 s while idle
@@ -1565,6 +1581,10 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     }
     if (!READ_ONCE(owner->runtime_stop_req))
         return 2;
+    if (owner->runtime_pm_parked) {
+        nv_rs_pci_power_get_noresume(pci);
+        smp_store_release(&owner->runtime_pm_parked, false);
+    }
     nv_rs_rm_api_lock();
     return 0;
 }
@@ -1663,7 +1683,7 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     WRITE_ONCE(owner->runtime_hshub_req, true);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_hshub_done, msecs_to_jiffies(5000));
-    if (left == 0)
+    if (NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000, "HSHUB reprogram by the runtime thread"))
         return -ETIMEDOUT;
     return owner->runtime_hshub_rc;
 }
@@ -1717,17 +1737,18 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     spin_unlock(&owner->runtime_gr_reset_spin);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(5000));
-    if (left == 0) {
+    if (NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000, "GR reset by the runtime thread")) {
         /* Cancel unstarted work so the worker never executes a stale GR reset
          * after recovery has timed out. If the worker already claimed the
          * request (state == 2), drain it before returning. */
         if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 0) == 1) {
             mutex_unlock(&owner->runtime_gr_reset_lock);
-            return -ETIMEDOUT;
+            return -ETIMEDOUT; /* silent-ok: the enclosing NV_RS_WAIT_TIMEOUT reported it */
         }
         left = wait_for_completion_timeout(&owner->runtime_gr_reset_done,
                                            msecs_to_jiffies(5000));
-        if (left == 0) {
+        if (NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000,
+                               "end of the GR reset the runtime thread already started")) {
             /* The runtime worker already claimed this reset (`state == 2`) and
              * still owns GR0 hardware; report -EINPROGRESS so callers distinguish
              * an in-flight runtime reset from an unstarted/cancelled -ETIMEDOUT. */
@@ -1772,6 +1793,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     int err, slot = -1, i;
     if (!owner || !runtime_engines)
         return 0;
+    if (smp_load_acquire(&owner->aer_recovering))
+        return -EAGAIN;
     /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
      * concurrent runtime suspend finishes first and no new runtime suspend can
      * start while startup waits on runtime_ready (breaks the AB-BA deadlock
@@ -1787,6 +1810,12 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         return err;
     }
     mutex_lock(&owner->runtime_lock);
+    if (smp_load_acquire(&owner->aer_recovering)) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EAGAIN;
+    }
     if (READ_ONCE(owner->runtime_started)) {
         err = owner->runtime_error;
         mutex_unlock(&owner->runtime_lock);
@@ -1896,6 +1925,11 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
     return smp_load_acquire(&owner->runtime_started) ||
            atomic_read(&owner->runtime_starting) > 0 ||
            smp_load_acquire(&owner->runtime_stopping);
+}
+
+const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner)
+{
+    return &owner->runtime_pm_parked;
 }
 
 static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
@@ -2215,9 +2249,11 @@ void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner)
 
 bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
 {
-    if (!wait_event_timeout(owner->diagnostic_wait,
-                            nv_rs_gpu_owner_trylock_diagnostic_open(owner),
-                            msecs_to_jiffies(timeout_ms)))
+    if (NV_RS_WAIT_TIMEOUT("nvidia_rs",
+                           !wait_event_timeout(owner->diagnostic_wait,
+                                               nv_rs_gpu_owner_trylock_diagnostic_open(owner),
+                                               msecs_to_jiffies(timeout_ms)),
+                           timeout_ms, "release of the diagnostic open lock"))
         return false;
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
     return true;
@@ -2262,25 +2298,67 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
     return nv_rs_gpu_first_open(&owner->key);
 }
 
+struct nv_rs_gpu_open_file {
+    struct nv_rs_pci_pm_hold pm_hold;
+};
+
 static int open_gpu(struct inode *inode, struct file *file)
 {
     struct miscdevice *device = file->private_data;
     struct nv_rs_gpu_owner *owner;
+    struct nv_rs_pci *pci;
+    struct nv_rs_gpu_open_file *open_file;
     int error;
 
     if (!device)
         return -ENODEV;
     owner = container_of(device, struct nv_rs_gpu_owner, open_device);
-    if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner))
+    pci = nv_rs_gpu_owner_pci_get(owner);
+    if (!pci)
+        return -ENODEV;
+    open_file = kzalloc(sizeof(*open_file), GFP_KERNEL);
+    if (!open_file) {
+        nv_rs_pci_put(pci);
+        return -ENOMEM;
+    }
+    error = nv_rs_pci_pm_hold_acquire(pci, &open_file->pm_hold);
+    nv_rs_pci_put(pci);
+    if (error) {
+        kfree(open_file);
+        return error;
+    }
+    if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
+        nv_rs_pci_pm_hold_release(&open_file->pm_hold);
+        kfree(open_file);
         return -EBUSY;
+    }
     error = open_gpu_locked(owner);
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
-    return error;
+    if (error) {
+        nv_rs_pci_pm_hold_release(&open_file->pm_hold);
+        kfree(open_file);
+        return error;
+    }
+    file->private_data = open_file;
+    return 0;
+}
+
+static int release_gpu(struct inode *inode, struct file *file)
+{
+    struct nv_rs_gpu_open_file *open_file = file->private_data;
+
+    if (open_file) {
+        file->private_data = NULL;
+        nv_rs_pci_pm_hold_release(&open_file->pm_hold);
+        kfree(open_file);
+    }
+    return 0;
 }
 
 static const struct file_operations gpu_open_operations = {
     .owner = THIS_MODULE,
     .open = open_gpu,
+    .release = release_gpu,
     /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 

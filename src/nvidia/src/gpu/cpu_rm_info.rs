@@ -26,6 +26,11 @@
 //! `NV2080_CTRL_CMD_GPU_GET_INFO_V2` (subdevice_ctrl_gpu_kernel.c `getGpuInfos`): `DMABUF_CAPABILITY` (0x3d) is YES
 //! when `osDmabufIsSupported()` (`CONFIG_DMA_SHARED_BUFFER`; nvidia_rs always builds its dma-buf exporter, so the
 //! kernel has it) and the CPU is not ppc64le; `GPU_CXL_DEVICE` (0x48, added in 620) is NO (0) on PCIe GPUs.
+//! `COMPR_BIT_BACKING_COPY_TYPE` (0x45) is PHYSICAL (0) unless the GPU is virtual or the kernel-side memory manager
+//! has `bUseVirtualCopyOnSuspend`, which its HAL init (`g_mem_mgr_nvoc.c`, PF_KERNEL_ONLY branch, the same in 580.178.04
+//! and 620.85.02) clears for TU10x, GA100, GA10x and AD10x. GSP-RM's own answer is VIRTUAL (1) on GA102 (stock
+//! 620.85.02 answered 0 on an RTX 3090 [O]), so the CPU-RM's answer wins on those families; other families keep
+//! GSP-RM's.
 
 use super::chip_arch::{ArchFamily, MmuFormat};
 
@@ -41,8 +46,11 @@ pub struct LinkCaps {
     pub gpu_ctrl_status: u32,
     /// The root port's PCIe Link Control/Status (0 without one).
     pub root_ctrl_status: u32,
+    /// The GPU's Linux interrupt number (`pci_dev.irq`), not a register.
+    pub irq: u32,
 }
 
+pub const BUS_INFO_INDEX_INTLINE: u32 = 0x01;
 pub const BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS: u32 = 0x03;
 pub const BUS_INFO_INDEX_PCIE_ROOT_LINK_CAPS: u32 = 0x04;
 pub const BUS_INFO_INDEX_PCIE_UPSTREAM_LINK_CAPS: u32 = 0x05;
@@ -58,16 +66,18 @@ pub const BUS_INFO_INDEX_GPU_GART_SIZE_HI: u32 = 0x32;
 pub const BUS_INFO_INDEX_PCIE_BOARD_LINK_CAPS: u32 = 0x16;
 pub const BUS_INFO_INDEX_PCIE_BOARD_LINK_CTRL_STATUS: u32 = 0x17;
 pub const GPU_INFO_INDEX_DMABUF_CAPABILITY: u32 = 0x3d;
+pub const GPU_INFO_INDEX_COMPR_BIT_BACKING_COPY_TYPE: u32 = 0x45;
 pub const GPU_INFO_INDEX_GPU_CXL_DEVICE: u32 = 0x48;
 
 /// CTXDMA (0:0) | GPUGART (2:2)
 const DMA_FLAGS_CTXDMA_GPUGART: u32 = 0x5;
 
-/// Whether a bus-info index needs the config-space registers.
+/// Whether a bus-info index needs [`LinkCaps`].
 pub const fn bus_info_needs_link_caps(index: u32) -> bool {
     matches!(
         index,
-        BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS
+        BUS_INFO_INDEX_INTLINE
+            | BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS
             | BUS_INFO_INDEX_PCIE_ROOT_LINK_CAPS
             | BUS_INFO_INDEX_PCIE_UPSTREAM_LINK_CAPS
             | BUS_INFO_INDEX_PCIE_DOWNSTREAM_LINK_CAPS
@@ -84,6 +94,8 @@ pub const fn bus_info_needs_link_caps(index: u32) -> bool {
 /// (non-Tegra) host; `None` for an index whose answer is GSP-RM's.
 pub const fn bus_info(index: u32, caps: LinkCaps) -> Option<u32> {
     match index {
+        // `pGpu->busInfo.IntLine` (kern_bus_ctrl.c `getBusInfos`); GSP-RM does not know the host's number.
+        BUS_INFO_INDEX_INTLINE => Some(caps.irq),
         BUS_INFO_INDEX_PCIE_GPU_LINK_CAPS
         | BUS_INFO_INDEX_PCIE_UPSTREAM_LINK_CAPS
         | BUS_INFO_INDEX_PCIE_BOARD_LINK_CAPS => Some(caps.gpu),
@@ -123,10 +135,15 @@ pub const fn bus_gart_info(index: u32, family: Option<ArchFamily>) -> Option<u32
 }
 
 /// The CPU-RM's own answer for a GPU-info index; `None` for one whose answer is GSP-RM's.
-pub const fn gpu_info(index: u32) -> Option<u32> {
+pub const fn gpu_info(index: u32, family: Option<ArchFamily>) -> Option<u32> {
     match index {
         GPU_INFO_INDEX_DMABUF_CAPABILITY => Some(1),
         GPU_INFO_INDEX_GPU_CXL_DEVICE => Some(0),
+        // `getGpuInfos`: `!IS_VIRTUAL && !bUseVirtualCopyOnSuspend` -> COMP_BIT_BACKING_COPY_TYPE_PHYSICAL (0).
+        GPU_INFO_INDEX_COMPR_BIT_BACKING_COPY_TYPE => match family {
+            Some(ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada) => Some(0),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -170,7 +187,7 @@ pub fn patch_bus_info_list(
 }
 
 /// As [`patch_bus_info_list`] for `NV2080_CTRL_CMD_GPU_GET_INFO_V2`.
-pub fn patch_gpu_info_list(list: &mut [u8], at: usize, count: usize) {
+pub fn patch_gpu_info_list(list: &mut [u8], at: usize, count: usize, family: Option<ArchFamily>) {
     for i in 0..count {
         let Some(off) = i.checked_mul(8).and_then(|o| o.checked_add(at)) else {
             return;
@@ -182,7 +199,7 @@ pub fn patch_gpu_info_list(list: &mut [u8], at: usize, count: usize) {
             return;
         }
         let index = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-        if let Some(v) = gpu_info(index) {
+        if let Some(v) = gpu_info(index, family) {
             put(entry, v);
         }
     }

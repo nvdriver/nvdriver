@@ -2,6 +2,7 @@
 #ifndef NV_RS_PCI_ADAPTER_H
 #define NV_RS_PCI_ADAPTER_H
 #ifndef NV_RS_PCI_HOST_FIXTURE
+#include <linux/list.h>
 #include <linux/types.h>
 #endif
 struct pci_dev;
@@ -36,6 +37,21 @@ int nv_rs_pci_bar0_info(struct nv_rs_pci *,u64 *mapped,u64 *physical,u64 *bytes)
 void nv_rs_pci_mark_removed(struct nv_rs_pci *pci);
 int nv_rs_pci_power_get(struct nv_rs_pci *pci);
 void nv_rs_pci_power_put(struct nv_rs_pci *pci);
+void nv_rs_pci_power_put_autosuspend(struct nv_rs_pci *pci);
+void nv_rs_pci_power_get_noresume(struct nv_rs_pci *pci);
+int nv_rs_pci_dev_power_get_if_active(struct pci_dev *pdev);
+bool nv_rs_pci_dev_pm_may_need_wake(struct pci_dev *pdev);
+void nv_rs_pci_dev_power_put_autosuspend(struct pci_dev *pdev);
+#ifndef NV_RS_PCI_HOST_FIXTURE
+struct nv_rs_pci_pm_hold {
+    struct list_head node;
+    struct nv_rs_pci *pci;
+    bool active;
+};
+int nv_rs_pci_pm_hold_acquire(struct nv_rs_pci *pci, struct nv_rs_pci_pm_hold *hold);
+void nv_rs_pci_pm_hold_release(struct nv_rs_pci_pm_hold *hold);
+void nv_rs_pci_pm_holds_retire_all(struct nv_rs_pci *pci);
+#endif
 void nv_rs_pci_pm_resume_enter(struct nv_rs_pci *pci);
 void nv_rs_pci_pm_resume_leave(struct nv_rs_pci *pci);
 bool nv_rs_pci_is_pm_resuming_current(struct nv_rs_pci *pci);
@@ -65,6 +81,7 @@ void nv_rs_pci_advance_suspend_dma_gen(struct nv_rs_pci *pci);
 int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_quiesce_retained_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev);
+int nv_rs_pci_flr_unbound(struct pci_dev *pdev);
 void nv_rs_pci_retain_devinit_dma(struct nv_rs_pci *pci);
 int nv_rs_pci_drain_removed_dma(struct nv_rs_pci *pci);
 /* Takes a PCI reference for the deferred LiveEngine DMA handoff. */
@@ -89,7 +106,11 @@ int nv_rs_pci_bar1_zero(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 int nv_rs_pci_bar1_wc_map(struct nv_rs_pci *pci, u64 offset, u64 bytes);
 void nv_rs_pci_bar1_wc_unmap(struct nv_rs_pci *pci);
 int nv_rs_pci_bar1_wc_read64(struct nv_rs_pci *pci, u64 rel_off, u64 *value);
+int nv_rs_pci_bar1_wc_read_block(struct nv_rs_pci *pci, u64 rel_off, u64 *vals, u32 count);
 int nv_rs_pci_bar1_wc_write64(struct nv_rs_pci *pci, u64 rel_off, u64 value);
+int nv_rs_pci_bar1_wc_write64_batch(struct nv_rs_pci *pci, u64 rel_off,
+                                    const u64 *vals, u32 count);
+int nv_rs_pci_bar1_wc_zero64_batch(struct nv_rs_pci *pci, u64 rel_off, u32 count);
 int nv_rs_pci_bar1_wc_write_words(struct nv_rs_pci *pci, u64 rel_off, const u32 *words, u32 count);
 int nv_rs_pci_bar1_wc_fill32(struct nv_rs_pci *pci, u64 rel_off, u32 value, u32 count);
 int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *pci, u64 rel_off, u64 phys_start,
@@ -137,5 +158,7 @@ unsigned long nv_rs_pci_pmu_mutex_lock(struct nv_rs_pci *pci);
 void nv_rs_pci_pmu_mutex_unlock(struct nv_rs_pci *pci, unsigned long flags);
 unsigned long nv_rs_pci_pmu_dmem_lock(struct nv_rs_pci *pci);
 void nv_rs_pci_pmu_dmem_unlock(struct nv_rs_pci *pci, unsigned long flags);
+void nv_rs_pci_mmu_invalidate_lock(struct nv_rs_pci *pci);
+void nv_rs_pci_mmu_invalidate_unlock(struct nv_rs_pci *pci);
 int nv_rs_pci_flush32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 #endif

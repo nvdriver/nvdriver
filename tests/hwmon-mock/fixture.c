@@ -27,6 +27,8 @@ static int mock_poll_publishes_power;  /* power-only mirror inside the poll */
 static int mock_fail_with_data;        /* failed poll still fills the sample */
 static void (*mock_on_unregister)(void);
 static void (*mock_on_poll)(void);
+static int mock_register_err;
+static const struct hwmon_chip_info *mock_registered_chip;
 
 static int mock_rmapi_lock_calls;
 static int mock_rmapi_lock_depth;
@@ -78,7 +80,13 @@ struct device *hwmon_device_register_with_info(struct device *dev, const char *n
         const void *drvdata, const struct hwmon_chip_info *chip,
         const struct attribute_group *const *groups)
 {
-    (void)name; (void)chip; (void)groups;
+    (void)name; (void)groups;
+    if (mock_register_err) {
+        int err = mock_register_err;
+        mock_register_err = 0;
+        return ERR_PTR(err);
+    }
+    mock_registered_chip = chip;
     mock_hwmon.registered = 1;
     dev_set_drvdata(dev, (void *)drvdata);
     return (struct device *)&mock_hwmon;
@@ -153,6 +161,13 @@ static void reset_slot(void)
     mock_fail_with_data = 0;
     mock_on_unregister = NULL;
     mock_on_poll = NULL;
+    mock_register_err = 0;
+    mock_registered_chip = NULL;
+    mock_before_spin_lock = NULL;
+    mock_on_smp_rmb = NULL;
+    mock_smp_rmb_skip = 0;
+    mock_on_jiffies = NULL;
+    mock_spin_lock_inits = 0;
     mock_rmapi_lock_calls = 0;
     mock_rmapi_lock_depth = 0;
     mock_set_hwmon_poll_ms(500);
@@ -1386,6 +1401,398 @@ static void test_12vhpwr_pin_and_pmgr_rail_channels(void)
     mock_set_hwmon_12vhpwr_pins(0);
 }
 
+static struct device mock_dev_other;
+static u32 preempt_target_gpu;
+static u32 preempt_reassigned_gpu;
+static int preempt_seed_temp_mc;
+static int preempt_seed_mem_mhz;
+static u8 preempt_seed_pin_src;
+static bool preempt_rehome_target;
+static u32 preempt_seed_fan_mask;
+static u32 preempt_seed_fan_pwm;
+static u32 preempt_seed_fan_rpm;
+
+static void preempt_reassign_slot(void)
+{
+    struct nv_rs_hwmon_sample seed;
+    u32 seed_gpu;
+
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    if (preempt_rehome_target) {
+        assert(nv_rs_hwmon_register_dev(&mock_dev_other, preempt_reassigned_gpu) == 0);
+        assert(nv_rs_hwmon_register_dev(&mock_dev, preempt_target_gpu) == 0);
+        seed_gpu = preempt_target_gpu;
+    } else {
+        assert(nv_rs_hwmon_register_dev(&mock_dev, preempt_reassigned_gpu) == 0);
+        seed_gpu = preempt_reassigned_gpu;
+    }
+    memset(&seed, 0, sizeof(seed));
+    if (preempt_seed_temp_mc > 0) {
+        seed.temp_mc = preempt_seed_temp_mc;
+        seed.valid_mask |= NV_RS_HWMON_VALID_TEMP;
+    }
+    if (!preempt_rehome_target && preempt_seed_mem_mhz > 0) {
+        seed.mem_mhz = preempt_seed_mem_mhz;
+        seed.valid_mask |= NV_RS_HWMON_VALID_MEM_CLK;
+    }
+    if (!preempt_rehome_target && preempt_seed_pin_src != NV_RS_HWMON_PIN_SRC_NONE) {
+        seed.pin_source = preempt_seed_pin_src;
+        seed.pin_valid_mask = 0x1;
+        seed.curr_pin_ma[0] = 1500;
+        seed.in_pin_mv[0] = 12100;
+        seed.valid_mask |= NV_RS_HWMON_VALID_PIN_TELEMETRY;
+    }
+    if (seed.valid_mask)
+        nv_rs_hwmon_update_sample(seed_gpu, &seed);
+    if (preempt_seed_fan_mask)
+        nv_rs_hwmon_update_fan(seed_gpu, preempt_seed_fan_mask,
+                               preempt_seed_fan_pwm, preempt_seed_fan_rpm);
+}
+
+static void preempt_mark_removing(void)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(&mock_dev);
+    WRITE_ONCE(slot->removing, true);
+}
+
+static void test_reregister_does_not_reinit_sample_lock(void)
+{
+    struct nv_rs_hwmon_sample s;
+
+    reset_slot();
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_slots[0].sample_lock.initialized == 1 &&
+          nv_rs_hwmon_slots[NV_RS_HWMON_MAX_GPUS - 1].sample_lock.initialized == 1,
+          "all slots carry statically initialized sample_lock");
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 41) == 0, "register initial slot");
+    CHECK(mock_spin_lock_inits == 0, "register uses statically initialized sample_lock");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* Failed hwmon_device_register_with_info() rolls back slot ownership cleanly. */
+    mock_register_err = -ENOMEM;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 42) == -ENOMEM,
+          "register_dev propagates hwmon_device_register_with_info failure");
+    memset(&s, 0, sizeof(s));
+    s.temp_mc = 66000;
+    s.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    nv_rs_hwmon_update_sample(42, &s);
+    CHECK(!READ_ONCE(nv_rs_hwmon_slots[0].in_use) &&
+          READ_ONCE(nv_rs_hwmon_slots[0].reg_seq) == 0 &&
+          atomic_read(&nv_rs_hwmon_slots[0].valid_mask) == 0 &&
+          nv_rs_hwmon_slots[0].mirror_seq == 0,
+          "rolled-back slot is unowned and ignores direct update_sample");
+
+    /* Reusing the rolled-back slot succeeds without lock re-init and with clean telemetry. */
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 42) == 0, "re-register rolled-back slot");
+    CHECK(mock_spin_lock_inits == 0, "re-register never calls spin_lock_init on sample_lock");
+    CHECK(read_temp() == -ENODATA, "reused rolled-back slot starts with cleared telemetry");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+}
+
+static void test_preempted_direct_publishers_recheck_slot_under_lock(void)
+{
+    struct nv_rs_hwmon_sample s;
+    struct nv_rs_hwmon_slot *slot;
+    long val = 0;
+
+    reset_slot();
+    mock_set_hwmon_poll_ms(0);
+    memset(&mock_dev_other, 0, sizeof(mock_dev_other));
+
+    /* 1. update_sample preempted across unregister + reuse for another GPU. */
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 51) == 0, "register gpu 51");
+    preempt_rehome_target = false;
+    preempt_reassigned_gpu = 52;
+    preempt_seed_temp_mc = 44000;
+    preempt_seed_mem_mhz = 5505;
+    preempt_seed_pin_src = NV_RS_HWMON_PIN_SRC_NONE;
+    memset(&s, 0, sizeof(s));
+    s.temp_mc = 99000;
+    s.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    mock_before_spin_lock = preempt_reassign_slot;
+    nv_rs_hwmon_update_sample(51, &s);
+    CHECK(read_temp() == 44000, "preempted update_sample does not overwrite reassigned GPU");
+
+    /* 2a. Same-ID, same-slot ABA re-registration before spin_lock_irqsave. */
+    preempt_reassigned_gpu = 52;
+    preempt_seed_temp_mc = 46000;
+    preempt_seed_mem_mhz = 5505;
+    preempt_seed_pin_src = NV_RS_HWMON_PIN_SRC_NONE;
+    s.temp_mc = 98000;
+    mock_before_spin_lock = preempt_reassign_slot;
+    nv_rs_hwmon_update_sample(52, &s);
+    CHECK(read_temp() == 46000,
+          "same-ID same-slot ABA before lock drops stale publisher and keeps newer reading");
+
+    /* 2b. Same-ID, same-slot ABA during unlocked lookup (between reg_seq read and gpu_id check):
+     * reg_seq was captured first, so matching the new registration's gpu_id still fails
+     * the under-lock reg_seq check and drops the stale sample. */
+    preempt_reassigned_gpu = 52;
+    preempt_seed_temp_mc = 47000;
+    preempt_seed_mem_mhz = 5505;
+    preempt_seed_pin_src = NV_RS_HWMON_PIN_SRC_NONE;
+    s.temp_mc = 96000;
+    /* Skip pass-0 entry smp_rmb(); fire inside slot 0's nv_rs_hwmon_slot_serves()
+     * right after reading old reg_seq and before checking in_use/removing/gpu_id. */
+    mock_smp_rmb_skip = 1;
+    mock_on_smp_rmb = preempt_reassign_slot;
+    nv_rs_hwmon_update_sample(52, &s);
+    CHECK(mock_on_smp_rmb == NULL, "unlocked-lookup ABA preemption hook fired");
+    CHECK(read_temp() == 47000,
+          "same-ID same-slot ABA during unlocked lookup drops stale publisher and keeps newer reading");
+
+    /* 2c. Same-ID, same-slot ABA during sample preparation (at now = jiffies, before
+     * nv_rs_hwmon_lock_slot_at() is even entered): max_reg_seq was captured at function
+     * entry, so re-registering GPU 52 during sample prep still rejects the stale sample. */
+    preempt_reassigned_gpu = 52;
+    preempt_seed_temp_mc = 48000;
+    preempt_seed_mem_mhz = 5505;
+    preempt_seed_pin_src = NV_RS_HWMON_PIN_SRC_NONE;
+    s.temp_mc = 94000;
+    mock_on_jiffies = preempt_reassign_slot;
+    nv_rs_hwmon_update_sample(52, &s);
+    CHECK(mock_on_jiffies == NULL, "sample-prep ABA preemption hook fired at jiffies read");
+    CHECK(read_temp() == 48000,
+          "same-ID same-slot ABA during sample prep drops stale publisher and keeps newer reading");
+
+    /* 3. invalidate_mem_clk preempted across unregister + reuse for another GPU. */
+    preempt_reassigned_gpu = 53;
+    preempt_seed_temp_mc = 0;
+    preempt_seed_mem_mhz = 5505;
+    preempt_seed_pin_src = NV_RS_HWMON_PIN_SRC_NONE;
+    mock_before_spin_lock = preempt_reassign_slot;
+    nv_rs_hwmon_invalidate_mem_clk(52);
+    slot = dev_get_drvdata(&mock_dev);
+    CHECK((atomic_read(&slot->valid_mask) & NV_RS_HWMON_VALID_MEM_CLK) != 0 &&
+          atomic_read(&slot->mem_mhz) == 5505,
+          "preempted invalidate_mem_clk does not clear reassigned GPU clock");
+
+    /* 4. mark_polled preempted across unregister + reuse for another GPU. */
+    preempt_reassigned_gpu = 54;
+    preempt_seed_temp_mc = 0;
+    preempt_seed_mem_mhz = 0;
+    preempt_seed_pin_src = NV_RS_HWMON_PIN_SRC_NONE;
+    mock_before_spin_lock = preempt_reassign_slot;
+    nv_rs_hwmon_mark_polled(53);
+    slot = dev_get_drvdata(&mock_dev);
+    CHECK(READ_ONCE(slot->gpu_id) == 54 && !READ_ONCE(slot->attempted),
+          "preempted mark_polled does not stamp reassigned GPU 54");
+    mock_jiffies += 25;
+    nv_rs_hwmon_mark_polled(54);
+    CHECK(READ_ONCE(slot->attempted) && READ_ONCE(slot->last_poll_jiffies) == mock_jiffies,
+          "uncontended mark_polled stamps active GPU 54 and updates last_poll_jiffies");
+
+    /* 5. bound_pin_source preempted across unregister + reuse for another GPU. */
+    preempt_reassigned_gpu = 55;
+    preempt_seed_temp_mc = 0;
+    preempt_seed_mem_mhz = 0;
+    preempt_seed_pin_src = NV_RS_HWMON_PIN_SRC_PMGR_RAIL;
+    mock_before_spin_lock = preempt_reassign_slot;
+    CHECK(nv_rs_hwmon_bound_pin_source(54) == NV_RS_HWMON_PIN_SRC_NONE,
+          "preempted bound_pin_source does not read reassigned GPU pin source");
+    CHECK(nv_rs_hwmon_bound_pin_source(55) == NV_RS_HWMON_PIN_SRC_PMGR_RAIL,
+          "undisturbed bound_pin_source returns active GPU pin source");
+
+    /* 6. Slot marked removing while preempted before sample_lock. */
+    mock_before_spin_lock = preempt_mark_removing;
+    nv_rs_hwmon_update_sample(55, &s);
+    CHECK(nv_rs_hwmon_bound_pin_source(55) == NV_RS_HWMON_PIN_SRC_NONE,
+          "bound_pin_source ignores slot marked removing");
+    slot = dev_get_drvdata(&mock_dev);
+    WRITE_ONCE(slot->removing, false);
+    CHECK(read_temp() == -ENODATA,
+          "preempted update_sample during removal stores nothing");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+
+    /* 7. Same-ID re-registration into another slot while preempted before lock:
+     * earlier registration ended, so stale sample is dropped and neither slot is overwritten. */
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 60) == 0, "register gpu 60 in slot 0");
+    preempt_rehome_target = true;
+    preempt_target_gpu = 60;
+    preempt_reassigned_gpu = 61;
+    preempt_seed_temp_mc = 55000;
+    memset(&s, 0, sizeof(s));
+    s.temp_mc = 97000;
+    s.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    mock_before_spin_lock = preempt_reassign_slot;
+    nv_rs_hwmon_update_sample(60, &s);
+    CHECK(nv_rs_hwmon_read(&mock_dev_other, hwmon_temp, hwmon_temp_input, 0, &val) == -ENODATA,
+          "replacement gpu 61 in slot 0 stays untouched");
+    CHECK(read_temp() == 55000,
+          "cross-slot re-registration drops stale publisher and preserves new registration reading");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    nv_rs_hwmon_unregister_dev(&mock_dev_other);
+
+    /* 8. Cross-slot ABA during the unlocked scan itself: GPU 60 starts in slot 0.
+     * Preemption fires at slot 0's smp_rmb() inside nv_rs_hwmon_slot_serves()
+     * (after reading slot 0's old reg_seq and before reading gpu_id), unregisters
+     * GPU 60, assigns slot 0 to GPU 61, and re-registers GPU 60 in slot 1 with
+     * fresh 56 C telemetry. Resumed lookup rejects slot 0 (gpu_id == 61) and also
+     * rejects slot 1 (new reg_seq > entry max_reg_seq), preserving 56 C. */
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 60) == 0, "register gpu 60 in slot 0 (unlocked cross-slot ABA)");
+    preempt_rehome_target = true;
+    preempt_target_gpu = 60;
+    preempt_reassigned_gpu = 61;
+    preempt_seed_temp_mc = 56000;
+    memset(&s, 0, sizeof(s));
+    s.temp_mc = 95000;
+    s.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    /* Skip entry smp_rmb(); fire inside slot 0's nv_rs_hwmon_slot_serves(). */
+    mock_smp_rmb_skip = 1;
+    mock_on_smp_rmb = preempt_reassign_slot;
+    nv_rs_hwmon_update_sample(60, &s);
+    CHECK(mock_on_smp_rmb == NULL, "unlocked-scan cross-slot ABA hook fired deterministically");
+    CHECK(nv_rs_hwmon_read(&mock_dev_other, hwmon_temp, hwmon_temp_input, 0, &val) == -ENODATA,
+          "unlocked-scan cross-slot ABA leaves replacement gpu 61 in slot 0 untouched");
+    CHECK(read_temp() == 56000,
+          "unlocked-scan cross-slot ABA drops stale publisher and keeps slot 1 fresh reading");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    nv_rs_hwmon_unregister_dev(&mock_dev_other);
+    mock_set_hwmon_poll_ms(500);
+}
+
+static void test_fan_pwm_and_rpm_channels(void)
+{
+    long val = -1;
+    u32 pwm_cfg = 0;
+    u32 fan_cfg = 0;
+    size_t i;
+
+    reset_slot();
+    preempt_seed_fan_mask = 0;
+    preempt_seed_fan_pwm = 0;
+    preempt_seed_fan_rpm = 0;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 65) == 0, "register fan test slot");
+    CHECK(mock_registered_chip != NULL && mock_registered_chip->info != NULL,
+          "hwmon chip info registered");
+    for (i = 0; mock_registered_chip && mock_registered_chip->info[i] != NULL; i++) {
+        if (mock_registered_chip->info[i]->type == hwmon_pwm)
+            pwm_cfg = mock_registered_chip->info[i]->config[0];
+        else if (mock_registered_chip->info[i]->type == hwmon_fan)
+            fan_cfg = mock_registered_chip->info[i]->config[0];
+    }
+    CHECK(pwm_cfg == HWMON_PWM_INPUT && (pwm_cfg & BIT(hwmon_pwm_input)) != 0 &&
+          hwmon_pwm_input == 0,
+          "registered pwm channel table exposes HWMON_PWM_INPUT at bit 0");
+    CHECK(fan_cfg == HWMON_F_INPUT && (fan_cfg & BIT(hwmon_fan_input)) != 0 &&
+          hwmon_fan_input == 1,
+          "registered fan channel table exposes HWMON_F_INPUT at bit 1");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_pwm, hwmon_pwm_input, 0) == 0444,
+          "pwm1 visible");
+    CHECK(nv_rs_hwmon_is_visible(NULL, hwmon_fan, hwmon_fan_input, 0) == 0444,
+          "fan1_input visible");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &val) == -ENODATA,
+          "pwm1 starts -ENODATA");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &val) == -ENODATA,
+          "fan1_input starts -ENODATA");
+
+    /* Fan samples use the 2000 ms mirror TTL even when hwmon_poll_ms is short (100 ms ->
+     * 1200 ms active-poll TTL): both inputs stay fresh at MIRROR_MAX_AGE_MS - 1 and expire
+     * at MIRROR_MAX_AGE_MS. */
+    mock_set_hwmon_poll_ms(100);
+    nv_rs_hwmon_update_fan(65, NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM, 76, 1320);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &val) == 0 && val == 76,
+          "pwm1 serves live value");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &val) == 0 && val == 1320,
+          "fan1_input serves live RPM");
+
+    mock_jiffies += msecs_to_jiffies(NV_RS_HWMON_MIRROR_MAX_AGE_MS - 1);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &val) == 0 && val == 76,
+          "pwm1 stays valid at MIRROR_MAX_AGE_MS - 1 under short hwmon_poll_ms=100");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &val) == 0 && val == 1320,
+          "fan1_input stays valid at MIRROR_MAX_AGE_MS - 1 under short hwmon_poll_ms=100");
+
+    mock_jiffies += msecs_to_jiffies(1);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &val) == -ENODATA,
+          "stale pwm1 returns -ENODATA at MIRROR_MAX_AGE_MS");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &val) == -ENODATA,
+          "stale fan1_input returns -ENODATA at MIRROR_MAX_AGE_MS");
+
+    /* Clamping and partial clear */
+    nv_rs_hwmon_update_fan(65, NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM, 76, 1320);
+    nv_rs_hwmon_update_fan(65, NV_RS_HWMON_FAN_VALID_PWM, 300, 0);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &val) == 0 && val == 255,
+          "pwm1 clamps to 255");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &val) == -ENODATA,
+          "omitted RPM bit clears fan1_input");
+
+    /* Symmetric partial clear: RPM only clears pwm1 while keeping fan1_input readable */
+    nv_rs_hwmon_update_fan(65, NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM, 76, 1320);
+    nv_rs_hwmon_update_fan(65, NV_RS_HWMON_FAN_VALID_RPM, 0, 1480);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &val) == -ENODATA,
+          "omitted PWM bit clears pwm1");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &val) == 0 && val == 1480,
+          "fan1_input stays readable on RPM-only update");
+
+    /* Passive card clear */
+    nv_rs_hwmon_update_fan(65, NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM, 53, 1100);
+    nv_rs_hwmon_update_fan(65, 0, 0, 0);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &val) == -ENODATA,
+          "cleared pwm1 returns -ENODATA");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &val) == -ENODATA,
+          "cleared fan1_input returns -ENODATA");
+
+    /* Preempted fan update across unregister + same-ID re-registration must not overwrite
+     * either the replacement GPU or the freshly seeded rehomed GPU 65. */
+    nv_rs_hwmon_update_fan(65, NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM, 80, 1400);
+    preempt_rehome_target = true;
+    preempt_target_gpu = 65;
+    preempt_reassigned_gpu = 66;
+    preempt_seed_temp_mc = 0;
+    preempt_seed_mem_mhz = 0;
+    preempt_seed_pin_src = NV_RS_HWMON_PIN_SRC_NONE;
+    preempt_seed_fan_mask = NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM;
+    preempt_seed_fan_pwm = 88;
+    preempt_seed_fan_rpm = 1450;
+    mock_before_spin_lock = preempt_reassign_slot;
+    nv_rs_hwmon_update_fan(65, NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM, 200, 3000);
+    CHECK(nv_rs_hwmon_read(&mock_dev_other, hwmon_pwm, hwmon_pwm_input, 0, &val) == -ENODATA,
+          "preempted update_fan leaves replacement gpu 66 pwm1 untouched");
+    CHECK(nv_rs_hwmon_read(&mock_dev_other, hwmon_fan, hwmon_fan_input, 0, &val) == -ENODATA,
+          "preempted update_fan leaves replacement gpu 66 fan1_input untouched");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &val) == 0 && val == 88,
+          "preempted update_fan drops stale write and preserves rehomed gpu 65 pwm1");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &val) == 0 && val == 1450,
+          "preempted update_fan drops stale write and preserves rehomed gpu 65 fan1_input");
+
+    /* Preempted stale clear (fan_mask=0) during unlocked scan: seed live PWM and RPM on the
+     * replacement registration of gpu 65 inside the hook AFTER re-registration, then assert
+     * both seeded readings survive immediately after the stale clear returns. */
+    nv_rs_hwmon_unregister_dev(&mock_dev_other);
+    preempt_rehome_target = true;
+    preempt_target_gpu = 65;
+    preempt_reassigned_gpu = 67;
+    preempt_seed_fan_mask = NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM;
+    preempt_seed_fan_pwm = 92;
+    preempt_seed_fan_rpm = 1550;
+    mock_smp_rmb_skip = 1;
+    mock_on_smp_rmb = preempt_reassign_slot;
+    nv_rs_hwmon_update_fan(65, 0, 0, 0);
+    CHECK(mock_on_smp_rmb == NULL, "update_fan ABA hook fired deterministically");
+    CHECK(nv_rs_hwmon_read(&mock_dev_other, hwmon_pwm, hwmon_pwm_input, 0, &val) == -ENODATA,
+          "preempted clear update_fan leaves replacement gpu 67 pwm1 untouched");
+    CHECK(nv_rs_hwmon_read(&mock_dev_other, hwmon_fan, hwmon_fan_input, 0, &val) == -ENODATA,
+          "preempted clear update_fan leaves replacement gpu 67 fan1_input untouched");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &val) == 0 && val == 92,
+          "preempted clear update_fan preserves post-reregistration rehomed gpu 65 pwm1");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &val) == 0 && val == 1550,
+          "preempted clear update_fan preserves post-reregistration rehomed gpu 65 fan1_input");
+
+    nv_rs_hwmon_update_fan(65, NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM, 95, 1600);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_pwm, hwmon_pwm_input, 0, &val) == 0 && val == 95,
+          "fresh update_fan still serves rehomed gpu 65 pwm1");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_fan, hwmon_fan_input, 0, &val) == 0 && val == 1600,
+          "fresh update_fan still serves rehomed gpu 65 fan1_input");
+
+    preempt_seed_fan_mask = 0;
+    preempt_seed_fan_pwm = 0;
+    preempt_seed_fan_rpm = 0;
+    mock_set_hwmon_poll_ms(500);
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    nv_rs_hwmon_unregister_dev(&mock_dev_other);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -1411,6 +1818,7 @@ static void test_disabled_hwmon_stubs(void)
     CHECK(nv_rs_hwmon_register_dev_poll(&mock_dev, 77, NULL, NULL) == 0,
           "disabled register_dev_poll succeeds as no-op");
     nv_rs_hwmon_update(77, 50, 10000, 900000, 1200, 1600, 50, 20);
+    nv_rs_hwmon_update_fan(77, NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM, 64, 1200);
     nv_rs_hwmon_update_sample(77, &m);
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
@@ -1461,6 +1869,9 @@ int main(void)
     test_temp1_label_selection();
     test_hotspot_and_vram_temp_channels();
     test_12vhpwr_pin_and_pmgr_rail_channels();
+    test_reregister_does_not_reinit_sample_lock();
+    test_preempted_direct_publishers_recheck_slot_under_lock();
+    test_fan_pwm_and_rpm_channels();
 #else
     test_disabled_hwmon_stubs();
 #endif

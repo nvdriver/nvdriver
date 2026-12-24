@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Safely reload Stage 1 live desktop stack:
 #   nvidia_rs.ko + nvidia_rs_modeset_bridge.ko + stock nvidia-modeset.ko + stock nvidia-drm.ko
-# for the installed driver release (tools/desktop_release.sh: 580.x or 615.71.09; NV_RS_DRIVER_VERSION
-# overrides). For 615.71.09 build the bridge with `make modeset-bridge NV_RS_MODESET_RELEASE=615.71.09`.
+# for the installed driver release (tools/desktop_release.sh: 580.x or a compiled-in driver profile's release such as
+# 615.71.09; NV_RS_DRIVER_VERSION overrides). For a driver profile build the bridge with
+# `make modeset-bridge NV_RS_MODESET_RELEASE=<release>`.
 # Run from an SSH session (stopping the display manager ends any active graphical session): gdm3 under systemd,
 # the enabled display manager service under runit (tools/desktop_release.sh, nv_rs_dm_service).
 # The replacements must be signed with a MOK key (MOK_KEY/MOK_CERT or the usual locations, tools/sign_modules.sh).
@@ -55,7 +56,7 @@ fi
 # this point must change neither what was checked nor what is installed, loaded or restored. nvidia_rs.ko and the
 # bridge come from the repository build when present (they replace the installed ones), else from the installed ones.
 STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
-trap 'rm -rf -- "${STAGE}"' EXIT
+trap 'rm -rf -- "${STAGE}"; nv_rs_show_log' EXIT
 stage_module() { # stage_module SRC: prints the private copy's path; fails when SRC is missing or cannot be copied
     if [ -z "$1" ] || [ ! -f "$1" ] || ! cp -- "$1" "${STAGE}/$(basename -- "$1")"; then
         echo "error: cannot copy ${1:-a required module}; nothing was replaced or torn down" >&2
@@ -97,7 +98,7 @@ if [ "${NV_RS_FORM}" = 580 ]; then
         exit 1
     fi
 fi
-if [ "${NV_RS_FORM}" = 615 ]; then
+if [ "${NV_RS_FORM}" != 580 ]; then
     # The stock modules and the bridge (its NV_RS_MODESET_RELEASE as MODULE_VERSION) must be this release; checked on
     # the copies, which are the bytes installed and loaded below.
     for ko in "${STOCK_MODESET}" "${STOCK_DRM}"; do
@@ -107,11 +108,14 @@ if [ "${NV_RS_FORM}" = 615 ]; then
         echo "       rebuild the bridge: make modeset-bridge NV_RS_MODESET_RELEASE=${DRIVER_VER}" >&2
         exit 1
     fi
+    # the checkout compiles the release in (nv_rs_desktop_release); the core this reload loads must have it too
+    nv_rs_check_core_profile "${RS_KO}" "${DRIVER_VER}" || exit 1
 fi
 # A failed teardown restores the removed modules from the files this reload installs, so the running stack must be
 # the same release. Refuse before anything is replaced when it is not (a driver update since the stack was loaded):
 # boot the Stage 1 entry instead. A running Stage 2 (nvidia_rs_modeset, 580 only) has no stock nvidia_modeset
-# version to compare: it needs a 580 reload and its own modules still installed, which a 615 install withdraws.
+# version to compare: it needs a 580 reload and its own modules still installed, which a driver profile's install
+# withdraws.
 if [ -d /sys/module/nvidia_rs_modeset ] || [ -d /sys/module/nvidia_rs_drm ]; then
     if [ "${NV_RS_FORM}" != 580 ] || [ ! -f "${MOD_DIR}/nvidia_rs_modeset.ko" ] || [ ! -f "${MOD_DIR}/nvidia_rs_drm.ko" ]; then
         echo "error: Stage 2 (nvidia_rs_modeset) is running and this reload (${DRIVER_VER}) could not restore it" \
@@ -287,9 +291,9 @@ module_matches_mok() {
 
 # On the 580.178.04 path (NV_RS_FORM 580: no ga10x_gsp_rm) the modeset bridge loads only when it is built for that
 # interface (NV_RS_MODESET_RELEASE 580.x, its MODULE_VERSION). A bridge built for a driver profile (make modeset-bridge
-# NV_RS_MODESET_RELEASE=615.71.09) shares the output path, so the bridge this run installs and loads, its staged copy
-# (BRIDGE_KO), is checked here, before any module is replaced or the desktop is stopped. The 615 form checks the same
-# copy against the release above.
+# NV_RS_MODESET_RELEASE=<release>) shares the output path, so the bridge this run installs and loads, its staged copy
+# (BRIDGE_KO), is checked here, before any module is replaced or the desktop is stopped. A driver profile's form
+# checks the same copy against the release above.
 if [ "${NV_RS_FORM}" = 580 ]; then
     BRIDGE_RELEASE="$(modinfo -F version "${BRIDGE_KO}" 2>/dev/null || true)"
     case "${BRIDGE_RELEASE}" in
@@ -352,6 +356,18 @@ for ko in "${RS_KO}" "${BRIDGE_KO}"; do
         exit 1
     fi
 done
+# The modprobe mask the teardown needs (step 3) is written now, while nothing is changed yet, beside the staged modules
+# in /run, and after the teardown only renamed into /run/modprobe.d: a rename within /run needs no space, so neither
+# this run's log nor anything else that fills /run in between can make it fail.
+mkdir -p /run/modprobe.d
+cat > "${STAGE}/nvidia-rs-mask.conf" <<'MASK'
+install nvidia /bin/true
+install nvidia_uvm /bin/true
+MASK
+# Everything was checked; from here on the reload replaces the installed modules, stops the display manager and tears
+# the stack down. It runs to its end, where a failure restores the removed modules and restarts the display manager
+# (finish_recovery): an interruption between the stop and that point would leave the display manager stopped.
+nv_rs_finish_uninterrupted /run/nvidia-rs-reload.log || exit 1
 # The installed files are the verified copies, which are also the ones loaded below.
 install -d -m 0755 "${MOD_DIR}"
 install -m 0644 "${RS_KO}" "${MOD_DIR}/nvidia_rs.ko"
@@ -545,13 +561,9 @@ if [ -e /sys/module/nvidia_rs ]; then
 fi
 
 echo "=== 3. Loading Stage 1 modules ==="
-# Written after the teardown, so a reload refused before it leaves no mask behind. nvidia_rs is gone at this point:
-# a failure here leaves an incomplete stack.
-if ! { mkdir -p /run/modprobe.d && cat > /run/modprobe.d/nvidia-rs-mask.conf <<'MASK'
-install nvidia /bin/true
-install nvidia_uvm /bin/true
-MASK
-}; then
+# Put in place after the teardown, so a reload refused before it leaves no mask behind (the staged copy goes with
+# ${STAGE}). nvidia_rs is gone at this point: a failure here leaves an incomplete stack.
+if ! mv -fT -- "${STAGE}/nvidia-rs-mask.conf" /run/modprobe.d/nvidia-rs-mask.conf; then
     echo "error: cannot write the modprobe mask; the stack is incomplete" >&2
     finish_recovery 1
 fi
@@ -577,6 +589,18 @@ if command -v udevadm >/dev/null 2>&1; then
 fi
 if [ -e /dev/nvidia-rs-uvm ] && [ ! -e /dev/nvidia-uvm ]; then
     ln -sf nvidia-rs-uvm /dev/nvidia-uvm || post_load_failed "creating the /dev/nvidia-uvm link failed"
+fi
+# The nvidia-caps nodes: libcuda stats and opens /dev/nvidia-caps/nvidia-cap2 (the mig/monitor capability) for the
+# AMPERE_SMC_MONITOR_SESSION it allocates at start and skips that allocation without the node. Stock's nodes leave
+# with stock's nvidia-caps major, and nvidia_rs reports DeviceFileModify 0, so nvidia-modprobe does not create them
+# either. bind_dev_nodes.sh makes them for nvidia_rs's major (and keeps /dev/nvidiactl, which is nvidia_rs's 195:255);
+# it refuses while stock nvidia-drm is loaded, so this runs before the Stage 1 modules below.
+# The outcome is checked on the nodes themselves: the helper skips the caps without an error when nvidia_rs did not
+# register nvidia-caps (/proc/driver/nvidia-caps already present, or alloc_chrdev_region failed), and set -e can stop
+# it after the first node.
+bash "${REPO_ROOT}/tools/bind_dev_nodes.sh" --bind --only nvidiactl || true
+if [ ! -c /dev/nvidia-caps/nvidia-cap1 ] || [ ! -c /dev/nvidia-caps/nvidia-cap2 ]; then
+    echo "warning: the /dev/nvidia-caps nodes are missing or incomplete; CUDA may start without its MIG monitor session" >&2
 fi
 
 for mod in nvidia_rs_modeset_bridge nvidia_modeset nvidia_drm; do

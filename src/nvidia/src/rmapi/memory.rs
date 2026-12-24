@@ -29,6 +29,7 @@
 //! or depth attributes.
 use super::mem_mapper::ObjectIdentities;
 use crate::gpu::gv100_ce_scrub::scrub_seq_reached;
+use crate::rmapi::channel::Engine;
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
@@ -99,7 +100,44 @@ const VIRTUAL_ONLY: u32 =
 
 pub const PAGE_4K: u64 = 0x1000;
 pub const PAGE_64K: u64 = 0x1_0000;
+pub const PAGE_128K: u64 = 0x2_0000;
 pub const PAGE_2M: u64 = 0x20_0000;
+
+/// Per-GPU MMU page geometry for RM memory allocations (`memmgrDeterminePageSize_IMPL`,
+/// `memmgrAllocDetermineAlignment_GM107`, `kgmmuIsHugePageSupported`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageGeometry {
+    /// Big page size in bytes (`PAGE_128K` on GM10x, `PAGE_64K` on GM20x and Pascal+).
+    pub big_page: u64,
+    /// Whether 2 MiB huge pages are supported (`false` on MMU v1 / Maxwell, `true` on MMU v2/v3).
+    pub huge_page: bool,
+}
+
+impl PageGeometry {
+    /// MMU v2/v3 default (Pascal+): 64 KiB big pages and 2 MiB huge pages.
+    pub const V2_DEFAULT: Self = Self {
+        big_page: PAGE_64K,
+        huge_page: true,
+    };
+    /// GM10x (Maxwell 1) default: 128 KiB big pages, no 2 MiB huge pages.
+    pub const MAXWELL_128K: Self = Self {
+        big_page: PAGE_128K,
+        huge_page: false,
+    };
+    /// GM20x (Maxwell 2) default: 64 KiB big pages, no 2 MiB huge pages.
+    pub const MAXWELL_64K: Self = Self {
+        big_page: PAGE_64K,
+        huge_page: false,
+    };
+
+    pub fn big_page_bytes(self) -> u64 {
+        if self.big_page == 0 {
+            PAGE_64K
+        } else {
+            self.big_page
+        }
+    }
+}
 const GIB4: u64 = 1 << 32;
 /// Frame size of the physical memory allocator.
 pub const FRAME: u64 = PAGE_64K;
@@ -243,27 +281,40 @@ pub enum Space {
     Virtual,
 }
 
-/// `memmgrDeterminePageSize` for an RM API client on a GV100 (2 MiB pages supported, big
-/// page 64 KiB), with its write-back into the attributes. 0 means no usable page size.
-pub fn page_size(space: Space, size: u64, format: u32, attr: &mut u32, attr2: &mut u32) -> u64 {
+/// `memmgrDeterminePageSize` for an RM API client using the chip's [`PageGeometry`], with
+/// its write-back into the attributes. 0 means no usable page size.
+pub fn page_size_for(
+    geom: PageGeometry,
+    space: Space,
+    size: u64,
+    format: u32,
+    attr: &mut u32,
+    attr2: &mut u32,
+) -> u64 {
     let _ = format;
+    let big = geom.big_page_bytes();
     let page = match *attr >> 23 & 3 {
         1 => PAGE_4K,
-        2 => PAGE_64K,
-        3 => match *attr2 >> 20 & 3 {
-            0 | 1 => PAGE_2M,
-            _ => return 0,
-        },
+        2 => big,
+        3 => {
+            if !geom.huge_page {
+                return 0;
+            }
+            match *attr2 >> 20 & 3 {
+                0 | 1 => PAGE_2M,
+                _ => return 0,
+            }
+        }
         _ => match space {
             Space::System => PAGE_4K,
-            _ if size >= PAGE_2M => PAGE_2M,
-            _ => PAGE_64K,
+            _ if geom.huge_page && size >= PAGE_2M => PAGE_2M,
+            _ => big,
         },
     };
     let field = match page {
         PAGE_4K => 1,
-        PAGE_64K => 2,
-        _ => 3,
+        PAGE_2M => 3,
+        _ => 2,
     };
     *attr = *attr & !(3 << 23) | field << 23;
     if page == PAGE_2M {
@@ -272,14 +323,28 @@ pub fn page_size(space: Space, size: u64, format: u32, attr: &mut u32, attr2: &m
     page
 }
 
-/// `memmgrAllocDetermineAlignment_GM107`: rounds `size` up to the page of the attributes
-/// and returns the alignment of the request (`requested` is 0x1000 unless the request has
-/// one of the two alignment flags). Compression is not modelled (COMPR is NONE here).
-pub fn alignment(size: &mut u64, requested: u64, flags: u32, attr: u32) -> Result<u64, NvStatus> {
+/// `memmgrDeterminePageSize` for an RM API client on a GV100 (2 MiB pages supported, big
+/// page 64 KiB), with its write-back into the attributes. 0 means no usable page size.
+pub fn page_size(space: Space, size: u64, format: u32, attr: &mut u32, attr2: &mut u32) -> u64 {
+    page_size_for(PageGeometry::V2_DEFAULT, space, size, format, attr, attr2)
+}
+
+/// `memmgrAllocDetermineAlignment_GM107` with explicit [`PageGeometry`]: rounds `size` up
+/// to the page of the attributes and returns the alignment of the request (`requested` is
+/// 0x1000 unless the request has one of the two alignment flags). Compression is not
+/// modelled (COMPR is NONE here).
+pub fn alignment_for(
+    geom: PageGeometry,
+    size: &mut u64,
+    requested: u64,
+    flags: u32,
+    attr: u32,
+) -> Result<u64, NvStatus> {
+    let big = geom.big_page_bytes();
     let page = match attr >> 23 & 3 {
         1 => PAGE_4K,
-        2 => PAGE_64K,
-        3 => PAGE_2M,
+        2 => big,
+        3 if geom.huge_page => PAGE_2M,
         _ => return Err(status::INVALID_ARGUMENT),
     };
     // A request with compression (COMPR, attr 13:12) is aligned to the compression page
@@ -302,6 +367,11 @@ pub fn alignment(size: &mut u64, requested: u64, flags: u32, attr: u32) -> Resul
     }
     *size = rounded(*size);
     Ok(page)
+}
+
+/// `memmgrAllocDetermineAlignment_GM107` with [`PageGeometry::V2_DEFAULT`].
+pub fn alignment(size: &mut u64, requested: u64, flags: u32, attr: u32) -> Result<u64, NvStatus> {
+    alignment_for(PageGeometry::V2_DEFAULT, size, requested, flags, attr)
 }
 
 fn requested_alignment(params: &Params) -> u64 {
@@ -354,12 +424,14 @@ fn resources_for_arch(
     params: &mut Params,
     space: Space,
     turing_plus: bool,
+    geom: PageGeometry,
     backing_is_system: bool,
 ) -> Result<(u64, u64), NvStatus> {
     // On pre-Turing (GV100), a depth surface (type 1) needs a valid depth bit-width
     // (`NVOS32_ATTR_DEPTH` in 1..=6, rejecting UNKNOWN=0 and invalid encoding 7; Z24S8 is 4).
     // On Turing+ (`memmgrChooseKindZ_TU102`), depth (1) and stencil (16) select a Turing Z/S PTE
-    // kind from `NVOS32_ATTR_{DEPTH,Z_TYPE,ZS_PACKING}`.
+    // kind from `NVOS32_ATTR_{DEPTH,Z_TYPE,ZS_PACKING}`. No depth is refused there, UNKNOWN included:
+    // `memmgrVerifyDepthSurfaceAttrs_88bc07` is always true (580.178.04 g_mem_mgr_nvoc.h:2584).
     if params.kind > 17 || (!turing_plus && params.kind == 1 && !matches!(params.attr & 0x7, 1..=6))
     {
         return Err(status::INVALID_ARGUMENT);
@@ -372,7 +444,8 @@ fn resources_for_arch(
         Space::Framebuffer if matches!(params.location(), 1 | 3) => params.set_location(0),
         _ => {}
     }
-    let page = page_size(
+    let page = page_size_for(
+        geom,
         space,
         params.size,
         params.format,
@@ -383,7 +456,8 @@ fn resources_for_arch(
         return Err(status::INVALID_STATE);
     }
     let mut size = params.size;
-    let align = alignment(
+    let align = alignment_for(
+        geom,
         &mut size,
         requested_alignment(params),
         params.flags,
@@ -408,21 +482,28 @@ fn resources_for_arch(
     if (space == Space::System || backing_is_system) && compr_req == 1 {
         return Err(status::NOT_SUPPORTED);
     }
+    // `memmgrChooseKind_TU102` has no kind for FONT (4), INSTANCE (7) and ZCULL (9): it leaves
+    // NV_MMU_PTE_KIND_INVALID, logs that and succeeds. Not compressible, so COMPR becomes NONE.
+    let no_kind = turing_plus && matches!(params.kind, 4 | 7 | 9);
     // Turing+ (`memmgrAllocHal_GM107` + `memmgrChooseKind_TU102` + `kmemsysAllocComprResources_KERNEL`):
     // 1:1 physical-address CBC compression is backed by GSP-RM for non-4 KiB FB/Virtual surfaces.
-    let effective_compr =
-        if turing_plus && !backing_is_system && space != Space::System && compr_req != 0 {
-            if page == PAGE_4K {
-                if compr_req == 1 {
-                    return Err(status::NOT_SUPPORTED);
-                }
-                0
-            } else {
-                compr_req
+    let effective_compr = if turing_plus
+        && !no_kind
+        && !backing_is_system
+        && space != Space::System
+        && compr_req != 0
+    {
+        if page == PAGE_4K {
+            if compr_req == 1 {
+                return Err(status::NOT_SUPPORTED);
             }
-        } else {
             0
-        };
+        } else {
+            compr_req
+        }
+    } else {
+        0
+    };
     // Pre-Turing (`580.196.07` `_nv043849rm` -> `_nv043847rm` -> `_nv043846rm`):
     // BLOCK_LINEAR (`(attr >> 16) & 3 == 2`) DEPTH (1) / STENCIL (16) selects a Fermi–Volta
     // Z/S PTE kind (`S8` 0x2a, `Z16` 0x01, `S8Z24` 0x11, `Z24S8` 0x46, `ZF32` 0x7b,
@@ -431,11 +512,10 @@ fn resources_for_arch(
     // Turing+ (`memmgrChooseKind_TU102` / `memmgrChooseKindZ_TU102` / `memmgrChooseKindCompressZ_TU102`)
     // selects uncompressed or compressible Z/S kinds for DEPTH (1) / STENCIL (16) and
     // GENERIC_MEMORY (0x06) / GENERIC_MEMORY_COMPRESSIBLE (0x08) / DISABLE_PLC (0x09) otherwise.
-    params.format = if turing_plus && matches!(params.kind, 1 | 16) {
+    params.format = if no_kind {
+        0x07 // NV_MMU_PTE_KIND_INVALID
+    } else if turing_plus && matches!(params.kind, 1 | 16) {
         let depth = params.attr & 7;
-        if params.kind == 1 && depth == 0 {
-            return Err(status::INVALID_ARGUMENT);
-        }
         let zformat = (params.attr >> 18) & 1;
         let zspacking = (params.attr >> 19) & 7;
         if effective_compr != 0 {
@@ -473,7 +553,7 @@ fn resources_for_arch(
         }
     } else if !turing_plus && matches!(params.kind, 1 | 16) && ((params.attr >> 16) & 3) == 2 {
         choose_legacy_z_kind(params.attr).ok_or(status::INVALID_ARGUMENT)?
-    } else if turing_plus && space != Space::System && !backing_is_system {
+    } else if turing_plus {
         match effective_compr {
             0 => 0x06, // NV_MMU_PTE_KIND_GENERIC_MEMORY
             3 => 0x09, // NV_MMU_PTE_KIND_GENERIC_MEMORY_COMPRESSIBLE_DISABLE_PLC
@@ -487,11 +567,6 @@ fn resources_for_arch(
     if effective_compr != 0 && space == Space::Framebuffer {
         // kmemsysAllocComprResources_KERNEL: granted compression returns COMPR_REQUIRED (1).
         params.attr = (params.attr & !(3 << 12)) | (1 << 12);
-    } else if effective_compr == 1 && space == Space::Virtual {
-        // Virtual allocations reserve VA space without physical backing or CBC comptags;
-        // actual compression at map time is conditional on the mapped backing
-        // (`virtual_mem.c:1264-1299`), so report COMPR_ANY (2) instead of COMPR_REQUIRED (1).
-        params.attr = (params.attr & !(3 << 12)) | (2 << 12);
     } else if effective_compr == 0 {
         params.attr &= !(3 << 12);
     }
@@ -1337,8 +1412,16 @@ pub fn video(
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Result<Video, NvStatus> {
     let mut params = Params::read(block);
-    let result =
-        video_request::<DefaultAlloc>(&mut params, region, None, Some(used), None, false, 0);
+    let result = video_request::<DefaultAlloc>(
+        &mut params,
+        region,
+        None,
+        Some(used),
+        None,
+        false,
+        PageGeometry::V2_DEFAULT,
+        0,
+    );
     if result.is_ok() {
         params.write(block);
     }
@@ -1362,6 +1445,23 @@ pub fn video_sorted_for_arch(
     sorted_used: &[Extent],
     turing_plus: bool,
 ) -> Result<Video, NvStatus> {
+    video_sorted_for_geom(
+        block,
+        region,
+        sorted_used,
+        turing_plus,
+        PageGeometry::V2_DEFAULT,
+    )
+}
+
+/// Architecture- and page-geometry-aware [`video_sorted`].
+pub fn video_sorted_for_geom(
+    block: &mut [u8],
+    region: &VideoRegion,
+    sorted_used: &[Extent],
+    turing_plus: bool,
+    geom: PageGeometry,
+) -> Result<Video, NvStatus> {
     let mut params = Params::read(block);
     let result = video_request::<DefaultAlloc>(
         &mut params,
@@ -1370,12 +1470,50 @@ pub fn video_sorted_for_arch(
         None,
         None,
         turing_plus,
+        geom,
         0,
     );
     if result.is_ok() {
         params.write(block);
     }
     result
+}
+
+/// Retry an exhausted local allocation without a VRAM extent source. Keep the
+/// framebuffer reply ABI, but use the system-backed compression policy.
+pub fn gtt_request(
+    block: &mut [u8],
+    region: &VideoRegion,
+    turing_plus: bool,
+    geom: PageGeometry,
+) -> Result<Video, NvStatus> {
+    let mut params = Params::read(block);
+    if params.flags
+        & (FLAG_FIXED
+            | FLAG_USE_BEGIN_END
+            | FLAG_PROTECTED
+            | FLAG_WPR1
+            | FLAG_WPR2
+            | FLAG_VIRTUAL
+            | FLAG_EXTERNALLY_MANAGED
+            | FLAG_KERNEL_PRIVILEGED)
+        != 0
+        || params.physicality() == 2
+        // Only ordinary images, textures, fonts and shader programs.
+        || !matches!(params.kind, 0 | 2 | 4 | 11)
+        // Pre-Turing default sysmem mappings force pitch, losing the block-linear kind.
+        || (!turing_plus && params.attr & 0x2_0000 != 0)
+        || params.attr2 & 0x5_0000 != 0 // ISO or NISO_DISPLAY
+        || (params.attr >> 12) & 3 == 1
+    {
+        return Err(status::NO_MEMORY);
+    }
+    let grant =
+        video_request::<DefaultAlloc>(&mut params, region, None, None, None, turing_plus, geom, 0)?;
+    // The spilled pages are mapped GPU-uncached: GPU_CACHEABLE (attr2 3:2) answers NO.
+    params.attr2 = params.attr2 & !(3 << 2) | 2 << 2;
+    params.write(block);
+    Ok(grant)
 }
 
 /// Largest user VRAM allocation that is kept inside the static BAR1 identity window when one
@@ -1462,6 +1600,7 @@ fn video_request<A: RmAlloc>(
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
     mut scatters: Option<&mut Slab<ScatterSegment, 0, A>>,
     turing_plus: bool,
+    geom: PageGeometry,
     mappable_end: u64,
 ) -> Result<Video, NvStatus> {
     validate(params)?;
@@ -1489,7 +1628,8 @@ fn video_request<A: RmAlloc>(
     // first; NONCONTIGUOUS(1) goes directly to discontiguous allocation.
     let req_physicality = params.physicality();
     let (mut attr, mut attr2) = (params.attr, params.attr2);
-    let page = page_size(
+    let page = page_size_for(
+        geom,
         Space::Framebuffer,
         params.size,
         params.format,
@@ -1501,7 +1641,13 @@ fn video_request<A: RmAlloc>(
     }
     let frame_page = page.max(FRAME);
     let mut size = params.size;
-    let size_align = alignment(&mut size, requested_alignment(params), params.flags, attr)?;
+    let size_align = alignment_for(
+        geom,
+        &mut size,
+        requested_alignment(params),
+        params.flags,
+        attr,
+    )?;
     let (mut first, mut last) = (region.base, region.last);
     let mut bytes = size;
     if fixed {
@@ -1574,7 +1720,13 @@ fn video_request<A: RmAlloc>(
             .or_else(|| place_contig(first, last, bytes, align, reverse, sorted_used, used))
     };
 
-    let (offset, scatter_id, granted_physicality) = if let Some(offset) = placed {
+    let spill = sorted_used.is_none() && used.is_none();
+    let (offset, scatter_id, granted_physicality) = if spill {
+        if align > frame_page {
+            return Err(status::NO_MEMORY);
+        }
+        (0, 0, 1)
+    } else if let Some(offset) = placed {
         (offset, 0u32, 2u32)
     } else {
         // Contiguous failed or caller explicitly requested NONCONTIGUOUS(1).
@@ -1707,7 +1859,7 @@ fn video_request<A: RmAlloc>(
     params.set_physicality(granted_physicality);
     // memmgrAllocResources and vidmemAllocResources; release scatter segments on any failure.
     let finalize = (|| -> Result<u64, NvStatus> {
-        let (page, _) = resources_for_arch(params, Space::Framebuffer, turing_plus, false)?;
+        let (page, _) = resources_for_arch(params, Space::Framebuffer, turing_plus, geom, spill)?;
         if params.flags & VIRTUAL_ONLY != 0 || params.attr2 & 0x40 != 0 || params.space != 0 {
             return Err(status::INVALID_ARGUMENT);
         }
@@ -1773,71 +1925,21 @@ pub struct System {
     pub smmu_refused: bool,
 }
 
-/// The attribute words a memory-class constructor derives from the request flags
-/// (`_nv015907rm` calls `_nv000741rm` with the `NV_MEMORY_ALLOCATION_PARAMS` of the
-/// request): LOCATION from the class (`NV01_MEMORY_SYSTEM` is system, everything else is
-/// framebuffer), physicality from LOCATION_HINT (flags 4:7; 0 means contiguous; REA
-/// of `_nv000741rm` in the stock 580.196.07 object reads `shr 4; and 0xf`), and
-/// coherency from CACHE_TYPE (flags 12:15). `attr` (+0x18) and `attr2` (+0x1c) are
-/// replaced, and the request flags (+0x08) are rewritten as the constructor does.
-///
-/// User clients reach this through `NV_ESC_RM_ALLOC_MEMORY`, whose handler already builds
-/// the attribute words; a memory class allocated through `NV_ESC_RM_ALLOC` carries the
-/// block untouched, so the constructor rule has to run before the class sees it.
-pub fn derive_attrs(block: &mut [u8], class: u32, flags: u32) -> Result<(), NvStatus> {
-    let location = if class == CLASS_SYSTEM { 1u32 << 25 } else { 0 };
-    let physicality = if (flags >> 4) & 0xf == 0 {
-        2u32 << 27
-    } else {
-        1u32 << 27
-    };
-    let coherency = match (flags >> 12) & 0xf {
-        0 => 0u32,
-        1 => 1u32 << 29,
-        2 => 2u32 << 29,
-        3 => 3u32 << 29,
-        4 => 4u32 << 29,
-        5 => 5u32 << 29,
-        _ => return Err(status::INVALID_FLAGS),
-    };
-    put(block, 24, location | physicality | coherency);
-    let mut attr2 = if (flags & 0x4_0000) == 0 { 8u32 } else { 4u32 };
-    if (flags & 0x10_0000) != 0 {
-        attr2 |= 0x1_0000;
-    }
-    if (flags & 0x20_0000) != 0 {
-        attr2 |= 0x40_0000;
-    }
-    if (flags & 0x40_0000) != 0 {
-        attr2 |= 0x80_0000;
-    }
-    if (flags & 0x800_0000) != 0 {
-        attr2 |= 0x8000_0000;
-    }
-    match (flags >> 25) & 3 {
-        1 => attr2 |= 0x200_0000,
-        2 => attr2 |= 0x400_0000,
-        _ => {}
-    }
-    put(block, 28, attr2);
-    put(
-        block,
-        8,
-        if (flags & 0x8_0000) != 0 {
-            0x200_0000
-        } else {
-            0
-        },
-    );
-    Ok(())
-}
-
 /// `sysmemConstruct` up to the page allocation. On success the block holds the reply.
 pub fn system(block: &mut [u8]) -> Result<System, NvStatus> {
     system_for_arch(block, false)
 }
 
 pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, NvStatus> {
+    system_for_geom(block, turing_plus, PageGeometry::V2_DEFAULT)
+}
+
+/// Architecture- and page-geometry-aware [`system`].
+pub fn system_for_geom(
+    block: &mut [u8],
+    turing_plus: bool,
+    geom: PageGeometry,
+) -> Result<System, NvStatus> {
     let mut params = Params::read(block);
     validate(&mut params)?;
     if params.location() == 0 || params.flags & FLAG_VIRTUAL != 0 {
@@ -1851,7 +1953,7 @@ pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, Nv
     } else {
         Space::System
     };
-    let (page, _) = resources_for_arch(&mut params, space, turing_plus, true)?;
+    let (page, _) = resources_for_arch(&mut params, space, turing_plus, geom, true)?;
     if params.flags & (VIRTUAL_ONLY | FLAG_FIXED) != 0
         || params.attr2 & 0x40 != 0
         || params.space != 0
@@ -1872,7 +1974,7 @@ pub fn system_for_arch(block: &mut [u8], turing_plus: bool) -> Result<System, Nv
         page,
         contiguous,
         cache,
-        gpu_cacheable: params.attr2 >> 2 & 3 == 1,
+        gpu_cacheable: attr2_gpu_cacheable(params.attr2),
         kernel_mapping: params.kind == 13,
         node: if params.attr2 & 0x80 != 0 {
             word(block, 120) as i32
@@ -1909,7 +2011,15 @@ pub fn virtual_memory(
     used: &dyn Fn(usize) -> Option<Extent>,
 ) -> Result<Option<Extent>, NvStatus> {
     let mut params = Params::read(block);
-    let result = virtual_request(&mut params, heap, None, Some(used), None, false);
+    let result = virtual_request(
+        &mut params,
+        heap,
+        None,
+        Some(used),
+        None,
+        false,
+        PageGeometry::V2_DEFAULT,
+    );
     if result.is_ok() {
         params.write(block);
     }
@@ -1933,6 +2043,25 @@ pub fn virtual_memory_sorted_for_arch(
     server_reserved: Option<Extent>,
     turing_plus: bool,
 ) -> Result<Option<Extent>, NvStatus> {
+    virtual_memory_sorted_for_geom(
+        block,
+        heap,
+        sorted_used,
+        server_reserved,
+        turing_plus,
+        PageGeometry::V2_DEFAULT,
+    )
+}
+
+/// Architecture-, SplitVAS-, and page-geometry-aware [`virtual_memory_sorted`].
+pub fn virtual_memory_sorted_for_geom(
+    block: &mut [u8],
+    heap: &Heap,
+    sorted_used: &[Extent],
+    server_reserved: Option<Extent>,
+    turing_plus: bool,
+    geom: PageGeometry,
+) -> Result<Option<Extent>, NvStatus> {
     let mut params = Params::read(block);
     let result = virtual_request(
         &mut params,
@@ -1941,6 +2070,7 @@ pub fn virtual_memory_sorted_for_arch(
         None,
         server_reserved,
         turing_plus,
+        geom,
     );
     if result.is_ok() {
         params.write(block);
@@ -1975,6 +2105,7 @@ fn virtual_request(
     used: Option<&dyn Fn(usize) -> Option<Extent>>,
     server_reserved: Option<Extent>,
     turing_plus: bool,
+    geom: PageGeometry,
 ) -> Result<Option<Extent>, NvStatus> {
     validate(params)?;
     if params.flags & FLAG_VIRTUAL == 0 {
@@ -1982,7 +2113,7 @@ fn virtual_request(
     }
     let default_page = params.page_attr() == 0;
     let request_page = params.page_attr();
-    let (page, align) = resources_for_arch(params, Space::Virtual, turing_plus, false)?;
+    let (page, align) = resources_for_arch(params, Space::Virtual, turing_plus, geom, false)?;
     if params.flags & FLAG_KERNEL_PRIVILEGED != 0 {
         return Err(status::INSUFFICIENT_PERMISSIONS);
     }
@@ -2001,16 +2132,17 @@ fn virtual_request(
         }
     }
     // gvaspaceApplyDefaultAlignment: the largest page the range may be mapped with.
+    let big = geom.big_page_bytes();
     let largest = match request_page {
         1 => PAGE_4K,
-        2 => PAGE_64K,
+        2 => big,
         3 => PAGE_2M,
         _ if page == PAGE_2M => PAGE_2M,
-        _ => PAGE_64K,
+        _ => big,
     };
     let size = size.wrapping_add(largest - 1) & !(largest - 1);
     let align = if params.flags & FLAG_ALIGNMENT_FORCE == 0 {
-        align.max(largest).max(PAGE_64K)
+        align.max(largest).max(big)
     } else {
         align
     };
@@ -2199,21 +2331,60 @@ pub struct OsDescPin {
     pub status: u32,
     pub writable: bool,
     pub taken: bool,
+    /// Unique instance of the completed NVOS32 allocation, for failed copyout.
+    pub created_id: u64,
 }
 
 const _: () = {
     use core::mem::{offset_of, size_of};
-    assert!(size_of::<OsDescPin>() == 32);
+    assert!(size_of::<OsDescPin>() == 40);
     assert!(offset_of!(OsDescPin, address) == 0);
     assert!(offset_of!(OsDescPin, pages) == 8);
     assert!(offset_of!(OsDescPin, token) == 16);
     assert!(offset_of!(OsDescPin, status) == 24);
     assert!(offset_of!(OsDescPin, writable) == 28);
     assert!(offset_of!(OsDescPin, taken) == 29);
+    assert!(offset_of!(OsDescPin, created_id) == 32);
 };
 
 /// Decodes the user range from the copied ioctl packet before the node mutex is acquired.
 pub fn os_desc_prepin(escape: u32, top: &[u8]) -> Option<OsDescriptor> {
+    // NVOS32 AllocOsDesc carries an application VA, not an OS page token.
+    // Only accept a complete virtual-address request for cached PCI memory.
+    if escape == super::escape::RM_VID_HEAP_CONTROL {
+        if top.len() != 0xb8 || word(top, 8) != 27 || word(top, 0x50) != 0 {
+            return None;
+        }
+        let attr = word(top, 0x34);
+        let attr2 = word(top, 0x38);
+        let address = quad(top, 0x40);
+        let limit = quad(top, 0x48);
+        if address == 0
+            || address & (PAGE_4K - 1) != 0
+            || limit == 0
+            || (attr >> 25) & 3 != 1
+            || !matches!(attr >> 29, 1 | 5)
+            || (attr >> 27) & 3 == 2
+        {
+            return None;
+        }
+        let pages = 1 + limit / PAGE_4K;
+        address.checked_add(pages.checked_mul(PAGE_4K)?)?;
+        // Pin for writing unless both CPU and GPU access are read-only.
+        let protection = (attr2 >> 22) & 3;
+        if protection == 1 {
+            return None;
+        }
+        return Some(OsDescriptor {
+            address,
+            pages,
+            writable: protection & 1 == 0,
+            gpu_cacheable: (attr2 >> 2) & 3 == 1,
+            unprotected: (attr2 >> 25) & 3 == 2,
+            pages_accepted: true,
+            empty: false,
+        });
+    }
     if escape != super::escape::RM_ALLOC_MEMORY
         || top.len() < 40
         || word(top, 12) != CLASS_OS_DESCRIPTOR
@@ -2269,6 +2440,11 @@ pub const CAP_MINOR_MIG_MONITOR: u32 = 2;
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
+    /// Reserve the shared spill budget and DMA-map all pages before publication.
+    fn alloc_gtt_pages(&mut self, _gpu: u32, _count: u64) -> Result<OsToken, NvStatus> {
+        Err(status::NO_MEMORY)
+    }
+
     /// Current P4 CE shim configuration, via the retained device-node BAR0 reader.
     fn gp104_ce_config(&mut self, _gpu: u32) -> Option<u32> {
         None
@@ -2676,6 +2852,11 @@ pub trait OsMemory {
     fn page_dma(&mut self, _gpu: u32, _pages: OsToken, _page_index: u64) -> Result<u64, NvStatus> {
         Err(status::NOT_SUPPORTED)
     }
+    /// Number of 4 KiB pages of a system-memory allocation, at most `max`; stores their `struct page *` at the
+    /// kernel address `out` unless it is 0.
+    fn page_structs(&mut self, _pages: OsToken, _out: u64, _max: u32) -> Result<u32, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
     /// Signals an OS/RM notification handle associated with a deferred semaphore waiter.
     fn signal_event(&mut self, _notif_handle: u64) {}
     /// Posts a dataless OS event to the `nv_rs_rmapi_file*` token from `OsEvent::file`.
@@ -2776,6 +2957,9 @@ pub enum Backing {
         /// PTE kind the allocation chose (`memdescSetPteKind`); 0 or `0xfe` without a depth or
         /// stencil kind.
         pte_kind: u8,
+        /// A class 0x40 allocation that spilled to host memory (`gtt`): the client still sees
+        /// video memory, so it registers like video memory (0x503c0104).
+        spilled: bool,
     },
     /// A range of an address space (the 0x90f1 object `space`); no range when the
     /// original made the object without one. `pte_kind` records the virtual surface's
@@ -2802,6 +2986,7 @@ pub enum Backing {
         lock: OsToken,
         pages: OsToken,
         writable: bool,
+        gpu_cacheable: bool,
     },
 }
 
@@ -2953,6 +3138,12 @@ fn sparse_ext_key(gpu: u32, ext: Extent) -> (u32, u32) {
 }
 
 pub const ATTR2_PROTECTION_DEVICE_READ_ONLY: u32 = 1 << 23;
+
+/// `NVOS32_ATTR2_GPU_CACHEABLE` (bits 3:2): `1` is `_YES`, `0` (`_DEFAULT`) and `2` (`_NO`) are
+/// non-cacheable (`os_desc_mem.c:94` -> `rmapi_deprecated_utils.c:269-281`, `osmemdesc.c:234-250`).
+pub const fn attr2_gpu_cacheable(attr2: u32) -> bool {
+    attr2 >> 2 & 3 == 1
+}
 
 /// One memory object (the resource server holds its handle).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -3650,14 +3841,14 @@ impl<A: RmAlloc> Table<A> {
 
     /// nvidia_rs: drops a pin [`Table::pin_object`] gave and releases the memory when no
     /// object or pin holds it any more (as the free of its last handle would have).
-    pub fn unpin_object(&mut self, pin: u32, os: &mut dyn OsMemory) {
+    pub fn unpin_object(&mut self, pin: u32, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
         if pin & 0xf000_0000 != PIN_HANDLES {
             return;
         }
         if let Some(object) = self.remove(0, pin) {
             if !self.has_backing_ref(object.gpu, object.backing) {
                 self.release_video_scatter(object.backing);
-                release(&object, os);
+                release(&object, os, engine);
             }
         }
     }
@@ -3855,6 +4046,8 @@ impl<A: RmAlloc> Table<A> {
     /// Registers InfoROM `PBL` retired 4 KiB physical VRAM page frame numbers for `gpu`
     /// (`phys_byte_addr = u64::from(pfn) << 12`), excluding `[phys, phys + 0xfff]` from
     /// all future contiguous and scatter video allocations on `gpu` (#1683).
+    /// Page 0 is a page like the others: stock's list builder `_nv043894rm` and its heap
+    /// (`_nv035534rm`, `_nv035539rm`) skip no zero, only the count limits the list.
     ///
     /// Reserves storage before mutating the ledger so an OOM error leaves both the
     /// existing retired-page list and `video_cache` coherent.
@@ -3868,9 +4061,6 @@ impl<A: RmAlloc> Table<A> {
         let mut add_count = 0usize;
         for (idx, &raw_pfn) in pfns.iter().enumerate() {
             let pfn = raw_pfn & 0x0fff_ffff;
-            if pfn == 0 {
-                continue;
-            }
             let mut dup = false;
             for &prev in &pfns[..idx] {
                 if (prev & 0x0fff_ffff) == pfn {
@@ -3905,9 +4095,6 @@ impl<A: RmAlloc> Table<A> {
         }
         for (idx, &raw_pfn) in pfns.iter().enumerate() {
             let pfn = raw_pfn & 0x0fff_ffff;
-            if pfn == 0 {
-                continue;
-            }
             let mut dup = false;
             for &prev in &pfns[..idx] {
                 if (prev & 0x0fff_ffff) == pfn {
@@ -4114,6 +4301,17 @@ impl<A: RmAlloc> Table<A> {
         region: &VideoRegion,
         turing_plus: bool,
     ) -> Result<Video, NvStatus> {
+        self.video_alloc_for_geom(gpu, block, region, turing_plus, PageGeometry::V2_DEFAULT)
+    }
+    /// Allocates a video-memory extent or scatter chain using the GPU's PTE kinds and [`PageGeometry`].
+    pub fn video_alloc_for_geom(
+        &mut self,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+        turing_plus: bool,
+        geom: PageGeometry,
+    ) -> Result<Video, NvStatus> {
         if self.video_held(gpu) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
@@ -4129,6 +4327,7 @@ impl<A: RmAlloc> Table<A> {
                 None,
                 Some(&mut self.scatter_segments),
                 turing_plus,
+                geom,
                 mappable_end,
             )
         } else {
@@ -4139,6 +4338,7 @@ impl<A: RmAlloc> Table<A> {
                 None,
                 Some(&mut self.scatter_segments),
                 turing_plus,
+                geom,
                 mappable_end,
             )
         };
@@ -4615,32 +4815,53 @@ impl<A: RmAlloc> Table<A> {
         turing_plus: bool,
         fence: &mut dyn FnMut(Option<u32>) -> Option<u32>,
     ) -> Result<ScrubGrant, NvStatus> {
+        self.alloc_video_scrubbed_for_geom(
+            gpu,
+            block,
+            region,
+            turing_plus,
+            PageGeometry::V2_DEFAULT,
+            fence,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn alloc_video_scrubbed_for_geom(
+        &mut self,
+        gpu: u32,
+        block: &mut [u8],
+        region: &VideoRegion,
+        turing_plus: bool,
+        geom: PageGeometry,
+        fence: &mut dyn FnMut(Option<u32>) -> Option<u32>,
+    ) -> Result<ScrubGrant, NvStatus> {
         self.scrub_hide = None;
         if self.video_held(gpu) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
         // Before the heap zero is queued, a free frame may hold another load's data.
         if !self.scrub_armed(gpu) || !self.heap_zeroed(gpu) {
-            let video = self.video_alloc_for_arch(gpu, block, region, turing_plus)?;
+            let video = self.video_alloc_for_geom(gpu, block, region, turing_plus, geom)?;
             return Ok(ScrubGrant::Fallback(video));
         }
         let Some(done) = fence(None) else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         self.collect_scrubbed(gpu, done);
-        let first_err = match self.video_alloc_for_arch(gpu, block, region, turing_plus) {
+        let first_err = match self.video_alloc_for_geom(gpu, block, region, turing_plus, geom) {
             Ok(video) => return Ok(ScrubGrant::Clean(video)),
             Err(st) if self.no_fit_yet(gpu, st) => st,
             Err(st) => return Err(st),
         };
-        let Some(seq) = self.earliest_unblock(gpu, block, region, turing_plus)? else {
+        let Some(seq) = self.earliest_unblock(gpu, block, region, turing_plus, geom)? else {
             return Err(first_err);
         };
         let Some(done) = fence(Some(seq)) else {
             return Err(status::INSUFFICIENT_RESOURCES);
         };
         self.collect_scrubbed(gpu, done);
-        match self.video_alloc_for_arch(gpu, block, region, turing_plus) {
+        match self.video_alloc_for_geom(gpu, block, region, turing_plus, geom) {
             Ok(video) => Ok(ScrubGrant::Clean(video)),
             Err(st) => Err(st),
         }
@@ -4750,6 +4971,7 @@ impl<A: RmAlloc> Table<A> {
         block: &[u8],
         region: &VideoRegion,
         turing_plus: bool,
+        geom: PageGeometry,
     ) -> Result<Option<u32>, NvStatus> {
         let mut after: Option<u32> = None;
         let mut spins = self.scrub_spans.len().saturating_add(1);
@@ -4759,7 +4981,7 @@ impl<A: RmAlloc> Table<A> {
                 return Ok(None);
             };
             self.scrub_hide = Some(seq);
-            let fits = self.probe_fits(gpu, block, region, turing_plus);
+            let fits = self.probe_fits(gpu, block, region, turing_plus, geom);
             self.scrub_hide = None;
             if fits? {
                 return Ok(Some(seq));
@@ -4795,12 +5017,13 @@ impl<A: RmAlloc> Table<A> {
         block: &[u8],
         region: &VideoRegion,
         turing_plus: bool,
+        geom: PageGeometry,
     ) -> Result<bool, NvStatus> {
         let mut scratch = [0u8; PARAMS];
         let n = block.len().min(PARAMS);
         // le::idx::copy stores through black_box. A plain loop of 128 bytes became memcpy.
         crate::le::idx::copy(&mut scratch[..n], &block[..n]);
-        match self.video_alloc_for_arch(gpu, &mut scratch, region, turing_plus) {
+        match self.video_alloc_for_geom(gpu, &mut scratch, region, turing_plus, geom) {
             Ok(video) => {
                 self.free_scatter_id(video.scatter_id);
                 Ok(true)
@@ -6006,6 +6229,32 @@ impl<A: RmAlloc> Table<A> {
         turing_plus: bool,
         hw_space: Option<(u32, u64, u64)>,
         same_space: impl Fn(u32, u32, u32, u32) -> bool,
+        push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Result<Option<Extent>, NvStatus> {
+        self.virtual_alloc_reserved_matching_with_pending_for_geom(
+            block,
+            heap,
+            reserved,
+            extra_reserved,
+            turing_plus,
+            PageGeometry::V2_DEFAULT,
+            hw_space,
+            same_space,
+            push_pending,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn virtual_alloc_reserved_matching_with_pending_for_geom(
+        &mut self,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+        extra_reserved: Option<Extent>,
+        turing_plus: bool,
+        geom: PageGeometry,
+        hw_space: Option<(u32, u64, u64)>,
+        same_space: impl Fn(u32, u32, u32, u32) -> bool,
         mut push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
     ) -> Result<Option<Extent>, NvStatus> {
         self.scratch.clear();
@@ -6064,12 +6313,13 @@ impl<A: RmAlloc> Table<A> {
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
-        virtual_memory_sorted_for_arch(
+        virtual_memory_sorted_for_geom(
             block,
             heap,
             &self.scratch.as_slice()[..merged_len],
             reserved,
             turing_plus,
+            geom,
         )
     }
 
@@ -6085,6 +6335,37 @@ impl<A: RmAlloc> Table<A> {
         reserved: Option<Extent>,
         extra_reserved: Option<Extent>,
         turing_plus: bool,
+        gpu: u32,
+        explicit_new: bool,
+        space_pdb: u64,
+        space_id: u64,
+        push_pending: impl FnMut(&mut dyn FnMut(Extent) -> bool) -> bool,
+    ) -> Result<Option<Extent>, NvStatus> {
+        self.virtual_alloc_reserved_indexed_for_geom(
+            block,
+            heap,
+            reserved,
+            extra_reserved,
+            turing_plus,
+            PageGeometry::V2_DEFAULT,
+            gpu,
+            explicit_new,
+            space_pdb,
+            space_id,
+            push_pending,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub fn virtual_alloc_reserved_indexed_for_geom(
+        &mut self,
+        block: &mut [u8],
+        heap: &Heap,
+        reserved: Option<Extent>,
+        extra_reserved: Option<Extent>,
+        turing_plus: bool,
+        geom: PageGeometry,
         gpu: u32,
         explicit_new: bool,
         space_pdb: u64,
@@ -6120,12 +6401,13 @@ impl<A: RmAlloc> Table<A> {
         }
         sort_extents_by_base(self.scratch.as_mut_slice());
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
-        virtual_memory_sorted_for_arch(
+        virtual_memory_sorted_for_geom(
             block,
             heap,
             &self.scratch.as_slice()[..merged_len],
             reserved,
             turing_plus,
+            geom,
         )
     }
     /// Allocates a guaranteed non-overlapping GPU VA range for `NV_ESC_RM_MAP_MEMORY_DMA`
@@ -7415,7 +7697,9 @@ impl<A: RmAlloc> Table<A> {
 }
 
 /// Releases what an object holds, in the order the original calls the operating system.
-pub fn release(object: &Object, os: &mut dyn OsMemory) {
+/// `engine` is the caller's engine for the object's GPU: the L2 eviction of GPU-cacheable
+/// system memory runs through it, never through a second borrow of the live-engine pool.
+pub fn release(object: &Object, os: &mut dyn OsMemory, engine: &mut dyn Engine) {
     match object.backing {
         Backing::Video { .. }
         | Backing::Virtual { .. }
@@ -7434,6 +7718,9 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
                 os.kernel_unmap(object.gpu, pages);
             }
             if gpu_cacheable {
+                // The hardware side evicts the GPU's L2 lines; a provider reports its own
+                // failure, and the pages are freed anyway (stock `memdescFree`).
+                let _ = engine.evict_sysmem_from_l2(object.gpu);
                 os.flush_gpu_cache(object.gpu);
             }
             if shared {
@@ -7446,6 +7733,7 @@ pub fn release(object: &Object, os: &mut dyn OsMemory) {
             lock,
             pages,
             writable,
+            ..
         } => {
             os.unregister_user_pages(object.gpu, pages, object.size / PAGE_4K);
             os.unlock_user_pages(lock, object.size / PAGE_4K, writable);
@@ -7540,18 +7828,29 @@ pub fn map_protection(flags: u32) -> u32 {
 /// (`gvaspaceApplyDefaultAlignment`), preserving explicit 4K/64K/2M requests and
 /// default-page selections whose reply clears `NVOS32_ATTR_PAGE_SIZE`.
 pub fn virtual_selected_page_size(block: &[u8], turing_plus: bool) -> u64 {
+    virtual_selected_page_size_for_geom(block, turing_plus, PageGeometry::V2_DEFAULT)
+}
+
+/// Page-geometry-aware [`virtual_selected_page_size`].
+pub fn virtual_selected_page_size_for_geom(
+    block: &[u8],
+    turing_plus: bool,
+    geom: PageGeometry,
+) -> u64 {
+    let big = geom.big_page_bytes();
     if block.len() < PARAMS {
-        return PAGE_64K;
+        return big;
     }
     let mut params = Params::read(block);
     let request_page = params.page_attr();
     match request_page {
         1 => PAGE_4K,
-        2 => PAGE_64K,
-        3 => PAGE_2M,
-        _ => match resources_for_arch(&mut params, Space::Virtual, turing_plus, false) {
+        2 => big,
+        3 if geom.huge_page => PAGE_2M,
+        3 => big,
+        _ => match resources_for_arch(&mut params, Space::Virtual, turing_plus, geom, false) {
             Ok((PAGE_2M, _)) => PAGE_2M,
-            _ => PAGE_64K,
+            _ => big,
         },
     }
 }
@@ -7790,6 +8089,7 @@ pub fn mem_mapper_owner_may_take(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rmapi::channel::NoEngine;
     extern crate std;
 
     #[test]
@@ -7894,6 +8194,7 @@ mod tests {
             lock: 0x1234,
             pages: 0x5678,
             writable: true,
+            gpu_cacheable: false,
         };
         let object = |handle| Object {
             client: 1,
@@ -7917,6 +8218,7 @@ mod tests {
                 lock: 0x9abc,
                 pages: 0x5678,
                 writable: true,
+                gpu_cacheable: false,
             }
         ));
         assert!(!table.has_backing_ref(
@@ -7929,6 +8231,7 @@ mod tests {
                 kernel_mapped: false,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             }
         ));
     }
@@ -9339,14 +9642,20 @@ mod tests {
             Err(status::INVALID_ARGUMENT)
         );
 
-        // Turing+ Virtual allocation with COMPR_REQUIRED (1) downgrades the returned attr
-        // field to COMPR_ANY (2) because compression is conditional on the mapped backing,
-        // while keeping the compressible virtual PTE kind (0x08).
+        // A Turing+ virtual allocation keeps COMPR_REQUIRED (1) as sent: memmgrAllocHal_GM107
+        // skips the compression resources, and with them the attr update, for FLAG_VIRTUAL.
         let mut virt_req = make_video_block(PAGE_64K, 1, FLAG_VIRTUAL, 0);
         let mut virt_params = Params::read(&virt_req);
         virt_params.attr = (2 << 23) | (1 << 12); // PAGE_64K + COMPR_REQUIRED (1)
-        let _ = resources_for_arch(&mut virt_params, Space::Virtual, true, false).unwrap();
-        assert_eq!((virt_params.attr >> 12) & 3, 2);
+        let _ = resources_for_arch(
+            &mut virt_params,
+            Space::Virtual,
+            true,
+            PageGeometry::V2_DEFAULT,
+            false,
+        )
+        .unwrap();
+        assert_eq!((virt_params.attr >> 12) & 3, 1);
         assert_eq!(virt_params.format, 0x08);
         virt_params.write(&mut virt_req);
     }
@@ -10187,6 +10496,7 @@ mod tests {
                 kernel_mapped: false,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             },
             p2p: 0,
             device_read_only: false,
@@ -10201,17 +10511,17 @@ mod tests {
         // The user frees its handle: the pins keep the pages.
         let freed = table.remove(1, 2).unwrap();
         assert!(table.has_backing_ref(freed.gpu, freed.backing));
-        table.unpin_object(first, &mut os);
+        table.unpin_object(first, &mut os, &mut NoEngine);
         assert!(table.has_backing_ref(freed.gpu, freed.backing));
         assert_eq!(os.0, 0);
-        table.unpin_object(second, &mut os);
+        table.unpin_object(second, &mut os, &mut NoEngine);
         assert!(!table.has_backing_ref(freed.gpu, freed.backing));
         assert_eq!(os.0, 1);
         // A pin is dropped once; a handle outside the pin range is not a pin.
-        table.unpin_object(second, &mut os);
+        table.unpin_object(second, &mut os, &mut NoEngine);
         assert_eq!(os.0, 1);
         table.insert(system).unwrap();
-        table.unpin_object(2, &mut os);
+        table.unpin_object(2, &mut os, &mut NoEngine);
         assert!(table.find(1, 2).is_some());
         // A missing object or a kind that holds no pages gives no pin.
         assert_eq!(table.pin_object(1, 9), Err(status::OBJECT_NOT_FOUND));
@@ -10238,6 +10548,7 @@ mod tests {
                 lock: 1,
                 pages: 2,
                 writable: true,
+                gpu_cacheable: false,
             },
             p2p: 0,
             device_read_only: false,
@@ -10261,7 +10572,7 @@ mod tests {
         let object = user_pages_object(0, 2);
         table.insert(object).unwrap();
         let mut os = CountFree(0);
-        table.unpin_object(object.handle, &mut os);
+        table.unpin_object(object.handle, &mut os, &mut NoEngine);
         assert_eq!(table.find(0, object.handle), Some(object));
         assert_eq!(os.0, 0);
     }
@@ -10277,6 +10588,7 @@ mod tests {
                 lock,
                 pages: 0x5678,
                 writable: true,
+                gpu_cacheable: false,
             },
             p2p: 0,
             device_read_only: false,
@@ -10334,8 +10646,61 @@ mod tests {
         let pin = table.pin_object(1, 2).unwrap();
         let _ = table.remove(1, 2).unwrap();
         assert_eq!(table.video_allocated_bytes(5), Ok(granted.size));
-        table.unpin_object(pin, &mut NoOs);
+        table.unpin_object(pin, &mut NoOs, &mut NoEngine);
         assert_eq!(table.video_allocated_bytes(5), Ok(0));
+    }
+
+    /// `memmgrChooseKindZ_TU102` / `memmgrChooseKindCompressZ_TU102` (580.178.04
+    /// mem_mgr_tu102.c:46-181) look at the depth only to tell S8 from Z24S8.
+    #[test]
+    fn turing_depth_surface_accepts_every_depth() {
+        let resolve = |attr: u32, space, turing_plus| {
+            let mut params = Params::read(&[0u8; PARAMS]);
+            params.size = 0x0040_0000;
+            params.kind = 1; // NVOS32_TYPE_DEPTH
+            params.attr = attr;
+            resources_for_arch(
+                &mut params,
+                space,
+                turing_plus,
+                PageGeometry::V2_DEFAULT,
+                space == Space::System,
+            )
+            .map(|_| (params.format, params.attr & 0x007f_ffff))
+        };
+        // (ZS_PACKING and Z_TYPE bits, plain kind, compressible kind)
+        let layouts = [
+            (0u32, 0x05u32, 0x0eu32),        // Z24S8
+            (1 << 19, 0x03, 0x0c),           // S8Z24
+            (3 << 19, 0x05, 0x0e),           // Z24X8
+            (4 << 19, 0x03, 0x0c),           // X8Z24
+            (7 << 19, 0x01, 0x0b),           // Z16
+            (2 << 19 | 1 << 18, 0x06, 0x09), // Z32
+            (5 << 19 | 1 << 18, 0x04, 0x0d), // Z32_X24S8
+        ];
+        for (layout, plain, compressible) in layouts {
+            for depth in 0..=7 {
+                let (plain, compressible) = match (layout, depth) {
+                    (0, 1) => (0x02, 0x0a), // S8
+                    _ => (plain, compressible),
+                };
+                let attr = layout | depth;
+                for space in [Space::Framebuffer, Space::Virtual, Space::System] {
+                    assert_eq!(resolve(attr, space, true), Ok((plain, attr)), "{attr:#x}");
+                }
+                // COMPR_ANY comes back as COMPR_REQUIRED
+                assert_eq!(
+                    resolve(attr | 2 << 12, Space::Framebuffer, true),
+                    Ok((compressible, attr | 1 << 12)),
+                    "{attr:#x}"
+                );
+            }
+        }
+        // Before Turing the plain request stays refused, as recorded on GV100.
+        assert_eq!(
+            resolve(0, Space::Framebuffer, false),
+            Err(status::INVALID_ARGUMENT)
+        );
     }
 
     #[test]
@@ -10365,21 +10730,42 @@ mod tests {
         depth_bl.size = 0x0040_0000;
         depth_bl.kind = 1;
         depth_bl.attr = 0x0022_2004;
-        assert!(resources_for_arch(&mut depth_bl, Space::Framebuffer, false, false).is_ok());
+        assert!(resources_for_arch(
+            &mut depth_bl,
+            Space::Framebuffer,
+            false,
+            PageGeometry::V2_DEFAULT,
+            false
+        )
+        .is_ok());
         assert_eq!(depth_bl.format, 0x11);
 
         let mut depth_pitch = Params::read(&[0u8; 0x90]);
         depth_pitch.size = 0x0040_0000;
         depth_pitch.kind = 1;
         depth_pitch.attr = 0x0020_2004;
-        assert!(resources_for_arch(&mut depth_pitch, Space::Framebuffer, false, false).is_ok());
+        assert!(resources_for_arch(
+            &mut depth_pitch,
+            Space::Framebuffer,
+            false,
+            PageGeometry::V2_DEFAULT,
+            false
+        )
+        .is_ok());
         assert_eq!(depth_pitch.format, 0);
 
         let mut color_bl = Params::read(&[0u8; 0x90]);
         color_bl.size = 0x0040_0000;
         color_bl.kind = 0;
         color_bl.attr = 0x0002_0004;
-        assert!(resources_for_arch(&mut color_bl, Space::Framebuffer, false, false).is_ok());
+        assert!(resources_for_arch(
+            &mut color_bl,
+            Space::Framebuffer,
+            false,
+            PageGeometry::V2_DEFAULT,
+            false
+        )
+        .is_ok());
         assert_eq!(color_bl.format, 0xfe);
 
         let mut depth_bad = Params::read(&[0u8; 0x90]);
@@ -10387,7 +10773,13 @@ mod tests {
         depth_bad.kind = 1;
         depth_bad.attr = 0x0012_0004;
         assert_eq!(
-            resources_for_arch(&mut depth_bad, Space::Framebuffer, false, false),
+            resources_for_arch(
+                &mut depth_bad,
+                Space::Framebuffer,
+                false,
+                PageGeometry::V2_DEFAULT,
+                false
+            ),
             Err(status::INVALID_ARGUMENT)
         );
     }
@@ -10405,6 +10797,7 @@ mod tests {
         };
         let sys_a = Backing::System {
             pages: 0xdead_beef,
+            spilled: false,
             contiguous: false,
             cache: 0,
             gpu_cacheable: false,
@@ -10416,6 +10809,7 @@ mod tests {
             lock: 0xcafe_0001,
             pages: 16,
             writable: true,
+            gpu_cacheable: false,
         };
         let empty_vid = Backing::Video {
             offset: 0,
@@ -10998,19 +11392,355 @@ mod tests {
     fn retired_pfns_are_excluded_from_video_extents() {
         let mut table: Table = Table::new();
         // Retire physical 4 KiB page at 0x0010_0000 (pfn = 0x100) on GPU 7.
-        table.set_retired_pfns(7, &[0x100, 0x100, 0]).unwrap();
+        table.set_retired_pfns(7, &[0x100, 0x100]).unwrap();
         table.ensure_video_cache(7).unwrap();
         let cached = &table.video_cache.as_slice()[..table.video_cache_len];
-        assert_eq!(cached.len(), 1);
-        assert_eq!(
-            cached[0],
-            Extent {
-                base: 0x0010_0000,
-                last: 0x0010_0fff,
-            }
-        );
+        let retired = Extent {
+            base: 0x0010_0000,
+            last: 0x0010_0fff,
+        };
+        assert_eq!(cached, &[retired]);
+        // Page 0 is a retired page too, not padding: the count of the list says what is valid.
+        table.set_retired_pfns(7, &[0x100, 0]).unwrap();
+        table.ensure_video_cache(7).unwrap();
+        let cached = &table.video_cache.as_slice()[..table.video_cache_len];
+        let page_zero = Extent {
+            base: 0,
+            last: 0xfff,
+        };
+        assert_eq!(cached, &[page_zero, retired]);
         // Unrelated GPU 8 sees no retired pages from GPU 7.
         table.ensure_video_cache(8).unwrap();
         assert_eq!(table.video_cache_len, 0);
+    }
+
+    /// Pages that a client holds when a list names them stay with that client. After the free they
+    /// are not handed out again.
+    #[test]
+    fn held_pages_that_become_retired_are_not_handed_out_after_the_free() {
+        let region = VideoRegion {
+            base: 0,
+            last: 0x3f_ffff,
+        };
+        let whole = Extent {
+            base: 0,
+            last: region.last,
+        };
+        // The retired page is all of the client's memory, its first page, one inside or its last.
+        for (bytes, retired) in [
+            (0x1000, 0),
+            (0x20_0000, 0),
+            (0x20_0000, 0x1_2000),
+            (0x20_0000, 0x1f_f000),
+        ] {
+            let mut table: Table = Table::new();
+            table.set_retired_pfns(7, &[]).unwrap();
+            let object = video_object(7, 1, 0, bytes, 0);
+            table.insert(object).unwrap();
+            assert_eq!(table.video_heap_stats(7, whole).unwrap().0, bytes);
+            table
+                .set_retired_pfns(7, &[(retired >> 12) as u32])
+                .unwrap();
+            assert_eq!(table.video_heap_stats(7, whole).unwrap().0, bytes);
+            assert_eq!(table.remove(1, 1), Some(object));
+            assert_eq!(table.video_heap_stats(7, whole).unwrap().0, 0x1000);
+            // Take everything that is left, in the 64 KiB blocks that a small request gets.
+            let mut handle = 2;
+            while let Ok(granted) =
+                table.video_alloc(7, &mut make_video_block(0x1000, 0, 0, 0), &region)
+            {
+                assert_ne!(granted.offset >> 16, retired >> 16);
+                let object = video_object(7, handle, granted.offset, granted.size, 0);
+                table.insert(object).unwrap();
+                handle += 1;
+            }
+            assert_eq!(handle, 2 + 63);
+        }
+    }
+
+    #[test]
+    fn maxwell_page_geometry_selects_chip_big_page_and_rejects_huge() {
+        // GM10x (128 KiB big page, no 2 MiB huge pages): a default 64 MiB VRAM request
+        // (what libcuda sends on cuMemAlloc) gets BIG (2), attr2 huge cleared, 128 KiB align.
+        let mut attr = 0u32;
+        let mut attr2 = 0u32;
+        assert_eq!(
+            page_size_for(
+                PageGeometry::MAXWELL_128K,
+                Space::Framebuffer,
+                0x400_0000,
+                0,
+                &mut attr,
+                &mut attr2,
+            ),
+            PAGE_128K
+        );
+        assert_eq!((attr >> 23) & 3, 2);
+        assert_eq!((attr2 >> 20) & 3, 0);
+        let mut sz = 0x10_0000u64;
+        assert_eq!(
+            alignment_for(PageGeometry::MAXWELL_128K, &mut sz, PAGE_4K, 0, attr),
+            Ok(PAGE_128K)
+        );
+        assert_eq!(sz, 0x10_0000);
+        let mut odd = 0x1_0000u64;
+        assert_eq!(
+            alignment_for(PageGeometry::MAXWELL_128K, &mut odd, PAGE_4K, 0, attr),
+            Ok(PAGE_128K)
+        );
+        assert_eq!(odd, PAGE_128K);
+
+        // GM20x (64 KiB big page, no 2 MiB huge pages): default 64 MiB gets BIG (64 KiB), no HUGE.
+        let (mut attr_gm20, mut attr2_gm20) = (0u32, 0u32);
+        assert_eq!(
+            page_size_for(
+                PageGeometry::MAXWELL_64K,
+                Space::Framebuffer,
+                0x400_0000,
+                0,
+                &mut attr_gm20,
+                &mut attr2_gm20,
+            ),
+            PAGE_64K
+        );
+        assert_eq!((attr_gm20 >> 23) & 3, 2);
+        assert_eq!((attr2_gm20 >> 20) & 3, 0);
+
+        // Explicit HUGE (3) is rejected on MMU v1 (kgmmuIsHugePageSupported == false).
+        let (mut huge_attr, mut huge_attr2) = (3u32 << 23, 1u32 << 20);
+        assert_eq!(
+            page_size_for(
+                PageGeometry::MAXWELL_128K,
+                Space::Framebuffer,
+                0x20_0000,
+                0,
+                &mut huge_attr,
+                &mut huge_attr2,
+            ),
+            0
+        );
+        let mut huge_sz = 0x20_0000u64;
+        assert_eq!(
+            alignment_for(
+                PageGeometry::MAXWELL_128K,
+                &mut huge_sz,
+                PAGE_4K,
+                0,
+                3u32 << 23,
+            ),
+            Err(status::INVALID_ARGUMENT)
+        );
+
+        // System memory default stays 4 KiB; explicit 4 KiB VRAM stays 4 KiB.
+        let (mut sa, mut sa2) = (0u32, 0u32);
+        assert_eq!(
+            page_size_for(
+                PageGeometry::MAXWELL_128K,
+                Space::System,
+                0x400_0000,
+                0,
+                &mut sa,
+                &mut sa2,
+            ),
+            PAGE_4K
+        );
+        let (mut va4, mut va42) = (1u32 << 23, 0u32);
+        assert_eq!(
+            page_size_for(
+                PageGeometry::MAXWELL_128K,
+                Space::Framebuffer,
+                0x400_0000,
+                0,
+                &mut va4,
+                &mut va42,
+            ),
+            PAGE_4K
+        );
+
+        // Video and virtual allocations on GM10x write BIG + 128 KiB alignment into the reply.
+        let region = VideoRegion {
+            base: 0x0010_0000,
+            last: 0x0fff_ffff,
+        };
+        let mut blk = make_video_block(0x400_0000, 0, 0, 0);
+        let granted =
+            video_sorted_for_geom(&mut blk, &region, &[], false, PageGeometry::MAXWELL_128K)
+                .expect("GM10x 64 MiB default video alloc");
+        assert_eq!(granted.page, PAGE_128K);
+        assert_eq!(granted.offset % PAGE_128K, 0);
+        let rep = Params::read(&blk);
+        assert_eq!((rep.attr >> 23) & 3, 2);
+        assert_eq!((rep.attr2 >> 20) & 3, 0);
+        assert_eq!(rep.alignment, PAGE_128K);
+
+        let mut huge_blk = make_video_block(0x20_0000, 2, 0, 0);
+        put(&mut huge_blk, 24, (2u32 << 27) | (3u32 << 23));
+        put(&mut huge_blk, 28, 1u32 << 20);
+        assert_eq!(
+            video_sorted_for_geom(
+                &mut huge_blk,
+                &region,
+                &[],
+                false,
+                PageGeometry::MAXWELL_128K,
+            ),
+            Err(status::INVALID_STATE)
+        );
+
+        let heap = Heap {
+            start: 0x10_0000,
+            limit: 0xff_ffff_ffff,
+            externally_owned: false,
+        };
+        let mut vblk = make_video_block(0x400_0000, 0, FLAG_VIRTUAL, 0);
+        assert_eq!(
+            virtual_selected_page_size_for_geom(&vblk, false, PageGeometry::MAXWELL_128K),
+            PAGE_128K
+        );
+        let ext = virtual_memory_sorted_for_geom(
+            &mut vblk,
+            &heap,
+            &[],
+            None,
+            false,
+            PageGeometry::MAXWELL_128K,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(ext.base % PAGE_128K, 0);
+        assert_eq!(Params::read(&vblk).alignment, PAGE_128K);
+    }
+
+    #[test]
+    fn virt_root_indexed_for_geom_gm107_aligns_128k_and_refuses_huge() {
+        assert_eq!(
+            PageGeometry {
+                big_page: 0,
+                huge_page: false,
+            }
+            .big_page_bytes(),
+            PAGE_64K
+        );
+        let mut table: Table = Table::new();
+        let heap = Heap {
+            start: 0x1_0000_0000,
+            limit: 0x0000_00ff_ffff_ffff,
+            externally_owned: false,
+        };
+        // Seed one stamped 64 KiB ranged virtual object at [0x1_0000_0000, 0x1_0000_ffff].
+        let seed_ext = Extent {
+            base: 0x1_0000_0000,
+            last: 0x1_0000_ffff,
+        };
+        table
+            .insert_stamped(
+                Object {
+                    client: 1,
+                    handle: 0x200,
+                    gpu: 1,
+                    size: PAGE_64K,
+                    backing: Backing::Virtual {
+                        space: 0,
+                        range: Some(seed_ext),
+                        pte_kind: 0,
+                        page_size: PAGE_4K,
+                        sparse: false,
+                    },
+                    p2p: 0,
+                    device_read_only: false,
+                    duped: false,
+                },
+                VirtRootStamp::resolved(1, false, 0x1_0000_0000, 10),
+            )
+            .unwrap();
+        assert!(table.can_use_virt_root_index());
+
+        let mut req = [0u8; PARAMS];
+        put(&mut req, 0, 1);
+        put(&mut req, 8, FLAG_VIRTUAL | FLAG_USE_BEGIN_END);
+        put(&mut req, 24, 2u32 << 23); // PAGE_SIZE_BIG
+        put_quad(&mut req, 48, 0x1_0000_0000);
+        put_quad(&mut req, 56, 0x1_0005_ffff);
+        put_quad(&mut req, 64, PAGE_64K);
+
+        // GM107 (128 KiB big page): must skip 0x1_0001_0000 and align at 0x1_0002_0000.
+        let mut gm107 = req;
+        let r_gm107 = table
+            .virtual_alloc_reserved_indexed_for_geom(
+                &mut gm107,
+                &heap,
+                None,
+                None,
+                false,
+                PageGeometry::MAXWELL_128K,
+                1,
+                false,
+                0x1_0000_0000,
+                10,
+                |_| true,
+            )
+            .unwrap()
+            .expect("GM107 indexed range");
+        assert_eq!(
+            r_gm107,
+            Extent {
+                base: 0x1_0002_0000,
+                last: 0x1_0003_ffff,
+            }
+        );
+        assert_eq!(quad(&gm107, 64), PAGE_128K);
+        assert_eq!(quad(&gm107, 72), PAGE_128K);
+
+        // Pascal+ default (64 KiB big page): places immediately at 0x1_0001_0000.
+        let mut v2 = req;
+        let r_v2 = table
+            .virtual_alloc_reserved_indexed_for_geom(
+                &mut v2,
+                &heap,
+                None,
+                None,
+                false,
+                PageGeometry::V2_DEFAULT,
+                1,
+                false,
+                0x1_0000_0000,
+                10,
+                |_| true,
+            )
+            .unwrap()
+            .expect("V2 indexed range");
+        assert_eq!(
+            r_v2,
+            Extent {
+                base: 0x1_0001_0000,
+                last: 0x1_0001_ffff,
+            }
+        );
+
+        // GM107 refuses PAGE_SIZE_HUGE via the indexed path.
+        let mut huge = [0u8; PARAMS];
+        put(&mut huge, 0, 1);
+        put(&mut huge, 8, FLAG_VIRTUAL | FLAG_USE_BEGIN_END);
+        put(&mut huge, 24, 3u32 << 23);
+        put(&mut huge, 28, 1u32 << 20);
+        put_quad(&mut huge, 48, 0x1_0000_0000);
+        put_quad(&mut huge, 56, 0x1_0fff_ffff);
+        put_quad(&mut huge, 64, PAGE_2M);
+        assert_eq!(
+            table.virtual_alloc_reserved_indexed_for_geom(
+                &mut huge,
+                &heap,
+                None,
+                None,
+                false,
+                PageGeometry::MAXWELL_128K,
+                1,
+                false,
+                0x1_0000_0000,
+                10,
+                |_| true,
+            ),
+            Err(status::INVALID_STATE)
+        );
     }
 }

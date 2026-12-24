@@ -11,7 +11,8 @@
 //! stored as 0).
 use super::channel::{
     self, ContextBuffer, Engine, GrObject, Instance, KernelIds, MemoryInfo, PageDir, Phase,
-    RamfcPolicy, Resolver, RunlistOwner, SpaceInfo, Table, CONTEXT_BUFFERS, RUNQUEUES,
+    RamfcPolicy, Resolver, RunlistOwner, SchedulePending, SpaceInfo, Table, CONTEXT_BUFFERS,
+    RUNQUEUES,
 };
 use super::channel_image as image;
 use super::client::UserWrites;
@@ -32,6 +33,9 @@ use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
 extern crate std;
 use std::{boxed::Box, collections::BTreeMap, format, string::String, vec, vec::Vec};
 
+#[path = "channel_model_tests.rs"]
+mod channel_model_tests;
+
 type Node = ControlNode<8, 256>;
 
 const GPU: u32 = 0xb300;
@@ -51,12 +55,19 @@ pub(super) struct RecordingEngine {
     pub kernel: KernelIds,
     pub policy: RamfcPolicy,
     pub time: u64,
+    /// When set, [`Engine::read_ptimer_checked`] fails with it instead of returning `time`.
+    pub ptimer_error: Option<NvStatus>,
     pub log: Vec<String>,
     /// Words of each instance block, by (address, offset).
     pub words: BTreeMap<(u64, u32), u32>,
     pub buffers: Vec<ContextBuffer>,
     /// The call with this name fails with the status.
     pub fail: Option<(&'static str, NvStatus)>,
+    /// The unbind of this channel fails.
+    fail_unbind: Option<u32>,
+    /// A preempt on this runlist confirms nothing.
+    unconfirmed_runlist: Option<u32>,
+    pub gr_reset: bool,
     pub scrub_rebuild_runlist: Option<u32>,
     pub runlist_prefix: usize,
     pub timeslice: Option<(u8, u8)>,
@@ -87,10 +98,14 @@ impl Default for RecordingEngine {
                 subdevice: 0,
             },
             time: 0x1122_3344_5566_7788,
+            ptimer_error: None,
             log: Vec::new(),
             words: BTreeMap::new(),
             buffers: Vec::new(),
             fail: None,
+            fail_unbind: None,
+            unconfirmed_runlist: None,
+            gr_reset: false,
             scrub_rebuild_runlist: None,
             runlist_prefix: 0,
             timeslice: None,
@@ -109,7 +124,7 @@ impl Default for RecordingEngine {
 impl RecordingEngine {
     fn result(&self, name: &str) -> NvStatus {
         match self.fail {
-            Some((failing, status)) if failing == name => status,
+            Some((failing, status)) if failing.split('|').any(|step| step == name) => status,
             _ => status::OK,
         }
     }
@@ -138,6 +153,12 @@ impl Engine for RecordingEngine {
     }
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
+    }
+    fn read_ptimer_checked(&mut self, _: u32) -> Result<u64, NvStatus> {
+        match self.ptimer_error {
+            Some(st) => Err(st),
+            None => Ok(self.time),
+        }
     }
     fn map_default_sysmem(
         &mut self,
@@ -307,7 +328,15 @@ impl Engine for RecordingEngine {
         self.log.push(format!("idle ch={channel:x}"));
     }
     fn unbind(&mut self, _: u32, channel: u32) -> NvStatus {
-        self.log.push(format!("unbind ch={channel:x}"));
+        let step = format!("unbind ch={channel:x}");
+        let result = self.result(&step);
+        self.log.push(step);
+        if self.fail_unbind == Some(channel) {
+            return status::INVALID_STATE;
+        }
+        if result != status::OK {
+            return result;
+        }
         self.result("unbind")
     }
     fn channel_status(&mut self, _: u32, channel: u32) -> u32 {
@@ -366,6 +395,25 @@ impl Engine for RecordingEngine {
             u8::from(wait)
         ));
         self.result("preempt")
+    }
+    fn promote_ctx(
+        &mut self,
+        _: u32,
+        _: u32,
+        _: u32,
+        _: Instance,
+        _: &[super::channel::PromoteEntry],
+    ) -> NvStatus {
+        self.result("promote-ctx")
+    }
+    fn evict_ctx(&mut self, _: u32, _: u32, _: u32, _: Instance) -> NvStatus {
+        self.result("evict-ctx")
+    }
+    fn confirms_preempt(&mut self, _: u32, runlist: u32) -> bool {
+        self.unconfirmed_runlist != Some(runlist)
+    }
+    fn gr_reset_in_flight(&self, _: u32) -> bool {
+        self.gr_reset
     }
     fn gr_object_alloc(&mut self, _: u32, object: &GrObject) -> NvStatus {
         self.log.push(format!(
@@ -1361,7 +1409,9 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
         },
         memory: MemoryInfo {
             handle: 9,
+            gpu: GPU,
             size: 0x20_0000,
+            window: (0, 0x20_0000),
             backing: Backing::Video {
                 offset: 0x7_eee0_0000,
                 bytes: 0x20_0000,
@@ -1853,6 +1903,85 @@ fn a_channel_refused_after_the_legacy_transition_leaves_the_shares_recorded() {
     }
 }
 
+/// A client may free one of a legacy group's shares on its own (`kctxshareapiDestruct_IMPL` leaves
+/// `hLegacykCtxShareSync/Async` and the legacy mode in place). A later channel on that thread then fails as stock's
+/// `clientGetResourceRefByType` of the freed handle does, and no channel is published without its share; the other
+/// thread's share still serves.
+#[test]
+fn a_channel_on_a_freed_legacy_share_is_refused() {
+    let mut world = World::new();
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    let shares = world
+        .node
+        .classes
+        .channels
+        .group(world.client, COPY_TSG)
+        .unwrap()
+        .legacy_shares;
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(shares[0]), 0);
+    assert!(world.node.server.object(world.client, shares[0]).is_none());
+    let group = world
+        .node
+        .classes
+        .channels
+        .group(world.client, COPY_TSG)
+        .unwrap();
+    assert!(group.legacy);
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        status::OBJECT_NOT_FOUND.0
+    );
+    assert!(world
+        .node
+        .classes
+        .channels
+        .channel(world.client, CH0)
+        .is_none());
+    assert!(world.node.server.object(world.client, CH0).is_none());
+    // the ASYNC share is still there for thread 1
+    assert_eq!(
+        world
+            .channel(
+                COPY_TSG,
+                CH1,
+                &ChannelParams {
+                    flags: (1 << 28) | (1 << 4),
+                    ..ChannelParams::workload(1, 0, 0)
+                }
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH1)
+            .map(|channel| (channel.veid, channel.share)),
+        Some((1, shares[1]))
+    );
+}
+
 #[test]
 fn legacy_and_subcontext_modes_do_not_mix() {
     let mut world = World::new();
@@ -2314,6 +2443,375 @@ fn schedule_needs_bound_graphics_channels() {
     );
 }
 
+/// The 580 Vulkan driver names a context DMA (class 0x0002) at 0x50 into a system-memory page
+/// as its channels' `hObjectError`. Notifications go into the context DMA's window, not to the
+/// start of the page, where the driver never looks (a faulted Vulkan channel then waited forever
+/// instead of reporting VK_ERROR_DEVICE_LOST).
+#[test]
+fn a_context_dma_error_notifier_is_written_at_its_offset() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(world.notifier(world.client, PAGE, 0x1000), 0);
+    // NV_CONTEXT_DMA_ALLOCATION_PARAMS: flags +4, hMemory +8, offset +16, limit +24.
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x50u64.to_le_bytes());
+    ctxdma[24..32].copy_from_slice(&0xfafu64.to_le_bytes());
+    let client = world.client;
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .notifier
+        .unwrap();
+    assert_eq!((notifier.base, notifier.size), (0x50, 0xfb0));
+    let (result, _) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!(result, 0);
+    // Record 1 of the window: info32 = token at 0x50 + 0x18, status at 0x50 + 0x1e.
+    assert_eq!(
+        world.os.stored[&(notifier.pages, 0x68)],
+        0x10u32.to_le_bytes()
+    );
+    assert_eq!(
+        world.os.stored[&(notifier.pages, 0x6e)],
+        0xffffu16.to_le_bytes()
+    );
+    assert!(!world.os.stored.contains_key(&(notifier.pages, 0x18)));
+}
+
+/// A context DMA's limit is inclusive also when it is 0 (`ctxdmaConstruct` covers `limit + 1`
+/// bytes): a one-byte window holds no record, so nothing is written past it. Freeing the memory
+/// frees the context DMA that depends on it and the channel that names that as its notifier, so
+/// no notification can land in memory that has been given back.
+#[test]
+fn a_context_dma_notifier_keeps_its_limit_and_dies_with_its_memory() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(world.notifier(world.client, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x50u64.to_le_bytes());
+    let client = world.client;
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(client, CH0)
+        .unwrap()
+        .notifier
+        .unwrap();
+    assert_eq!((notifier.base, notifier.size), (0x50, 1));
+    let (result, _) = world.control(CH0, channel::CMD_WORK_SUBMIT_TOKEN, &[0; 4]);
+    assert_eq!(result, 0);
+    assert!(world.os.stored.is_empty(), "{:x?}", world.os.stored);
+    // A context DMA naming another context DMA depends on nothing: freeing that one leaves it.
+    const ALIAS: u32 = 0x5c00_000d;
+    put(&mut ctxdma, 8, CTXDMA);
+    assert_eq!(world.alloc_in(client, client, ALIAS, 0x2, &ctxdma).0, 0);
+    world.free(PAGE);
+    assert!(world.node.classes.find(client, CTXDMA).is_none());
+    assert!(world.node.classes.channels.channel(client, CH0).is_none());
+    assert!(world.node.classes.find(client, ALIAS).is_some());
+}
+
+/// USERD in video memory through a context DMA alias: the offset counts from the window's start,
+/// and the 512-byte slot USERD is cleared through has to lie in the window, also when the window
+/// starts inside a slot.
+#[test]
+fn video_userd_through_a_context_dma_lies_in_its_window() {
+    const CTX_WIN: u32 = 0x5c00_0078;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    let client = world.client;
+    let Backing::Video { offset: base, .. } = world
+        .node
+        .classes
+        .memory
+        .find(client, USERD)
+        .unwrap()
+        .backing
+    else {
+        panic!("video memory");
+    };
+    let mut win = [0u8; 32];
+    put(&mut win, 8, USERD);
+    win[16..24].copy_from_slice(&0x1001u64.to_le_bytes());
+    win[24..32].copy_from_slice(&0x3ffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(client, client, CTX_WIN, 0x2, &win).0, 0);
+    let params = |userd_offset| ChannelParams {
+        userd: CTX_WIN,
+        userd_offset,
+        ..ChannelParams::workload(0, NOTIFIER, SHARE)
+    };
+    // Offset 0 is at 0x1001, inside the window, but its slot starts at 0x1000.
+    assert_eq!(
+        world.channel(TSG, CH0, &params(0)).0,
+        status::INVALID_ARGUMENT.0
+    );
+    // 0x200 past the window's end.
+    assert_eq!(
+        world.channel(TSG, CH0, &params(0x300)).0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(world.channel(TSG, CH0, &params(0x1ff)).0, 0);
+    let channel = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert_eq!(channel.userd, base + 0x1200);
+}
+
+/// A copy of an unbound context DMA stays unbound: one created before its memory existed doesn't
+/// pick up the memory its handle names in the copy's client either.
+#[test]
+fn a_copy_of_an_unbound_context_dma_stays_unbound() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let a = world.client;
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(a, a, CTXDMA, 0x2, &ctxdma).0, 0);
+    assert_eq!(world.notifier(a, PAGE, 0x1000), 0);
+    assert_eq!(world.node.classes.context_dma_memory(a, CTXDMA), None);
+
+    let b = world.root(world.who.owner);
+    world.populate(b);
+    let who = world.who;
+    for (parent, handle) in [(DEVICE, PAGE), (b, CTXDMA)] {
+        let mut top = [0u8; 28];
+        put(&mut top, 0, b);
+        put(&mut top, 4, parent);
+        put(&mut top, 8, handle);
+        put(&mut top, 12, a);
+        put(&mut top, 16, handle);
+        let (rc, reply, _) = world.call(&who, escape::RM_DUP_OBJECT, true, &top, &[], &mut []);
+        assert_eq!((rc, word(&reply, 24)), (0, 0), "dup {handle:#x}");
+    }
+    assert_eq!(world.node.classes.context_dma_memory(b, CTXDMA), None);
+}
+
+/// An import batch (`NV0000_CTRL_CMD_OS_UNIX_IMPORT_OBJECTS_FROM_FD`) that brings a context DMA
+/// before its memory binds the context DMA to that memory once the batch has it: a channel of the
+/// importing client gets its notifier through the context DMA.
+#[test]
+fn a_context_dma_imported_before_its_memory_binds_to_it() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let a = world.client;
+    assert_eq!(world.notifier(a, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x40u64.to_le_bytes());
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(a, a, CTXDMA, 0x2, &ctxdma).0, 0);
+    // Export the context DMA in slot 0 and its memory in slot 1.
+    let mut export = vec![0u8; 2128];
+    put(&mut export, 0, 7);
+    put(&mut export, 4, DEVICE);
+    export[8] = 4;
+    put(&mut export, 0x4c, CTXDMA);
+    put(&mut export, 0x50, PAGE);
+    export[0x84c] = 2;
+    assert_eq!(world.control(a, 0x0000_3d0b, &export).0, 0);
+
+    let b = world.root(world.who.owner);
+    world.populate(b);
+    let mut import = vec![0u8; 652];
+    put(&mut import, 0, 7);
+    put(&mut import, 4, DEVICE);
+    put(&mut import, 8, CTXDMA);
+    put(&mut import, 12, PAGE);
+    import[0x288] = 2;
+    world.client = b;
+    let (st, import) = world.control(b, 0x0000_3d0c, &import);
+    assert_eq!(st, 0);
+    assert!(import[0x208] != 0 && import[0x209] != 0);
+    assert_eq!(world.node.classes.context_dma_memory(b, CTXDMA), Some(PAGE));
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(b, CH0)
+        .unwrap()
+        .notifier;
+    assert_eq!(notifier.map(|n| n.base), Some(0x40));
+}
+
+/// Freeing a memory object frees the context DMA naming it and, through it, every channel naming
+/// that context DMA as notifier. Channels allocated straight under the device each have a group the
+/// RM allocated for them outside the memory's subtree: every one of those groups goes too, not just
+/// the last channel's.
+#[test]
+fn a_memory_free_frees_the_rm_groups_of_every_channel_it_takes() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let client = world.client;
+    assert_eq!(world.notifier(client, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    let groups = |world: &World| world.node.classes.channels.groups.iter().flatten().count();
+    let before = groups(&world);
+    let mut rm_groups = [0u32; 2];
+    for (i, ch) in [CH0, CH1].into_iter().enumerate() {
+        let params = ChannelParams {
+            space: SPACE,
+            ..ChannelParams::workload(i as u64, CTXDMA, 0)
+        };
+        let (result, _) = world.channel(DEVICE, ch, &params);
+        assert_eq!(result, 0, "channel {ch:#x}");
+        let channel = world.node.classes.channels.channel(client, ch).unwrap();
+        assert!(channel.notifier.is_some());
+        assert_ne!(channel.rm_group, 0);
+        rm_groups[i] = channel.rm_group;
+    }
+    assert_ne!(rm_groups[0], rm_groups[1]);
+    assert_eq!(groups(&world), before + 2);
+    world.free(PAGE);
+    assert!(world.node.classes.channels.channel(client, CH0).is_none());
+    assert!(world.node.classes.channels.channel(client, CH1).is_none());
+    for group in rm_groups {
+        assert!(
+            world.node.classes.find(client, group).is_none(),
+            "group {group:#x}"
+        );
+    }
+    assert_eq!(groups(&world), before);
+    assert!(world.node.classes.find(client, CTXDMA).is_none());
+}
+
+/// A context DMA copied into another client (`NV_ESC_RM_DUP_OBJECT`) binds to the memory object its
+/// handle names there, a duplicate of the source's memory: a channel of that client naming the copy
+/// gets its notifier at the context DMA's offset, and freeing that memory takes the copy and the
+/// channel with it, leaving the source client alone.
+#[test]
+fn a_copied_context_dma_binds_to_the_memory_its_handle_names_in_the_copy_client() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    let a = world.client;
+    assert_eq!(world.notifier(a, PAGE, 0x1000), 0);
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[16..24].copy_from_slice(&0x50u64.to_le_bytes());
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(a, a, CTXDMA, 0x2, &ctxdma).0, 0);
+
+    let b = world.root(world.who.owner);
+    world.populate(b);
+    let who = world.who;
+    let dup = |world: &mut World, parent: u32, handle: u32| {
+        let mut top = [0u8; 28];
+        put(&mut top, 0, b);
+        put(&mut top, 4, parent);
+        put(&mut top, 8, handle);
+        put(&mut top, 12, a);
+        put(&mut top, 16, handle);
+        let (rc, reply, _) = world.call(&who, escape::RM_DUP_OBJECT, true, &top, &[], &mut []);
+        assert_eq!((rc, word(&reply, 24)), (0, 0), "dup {handle:#x}");
+    };
+    dup(&mut world, DEVICE, PAGE);
+    dup(&mut world, b, CTXDMA);
+
+    world.client = b;
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let notifier = world
+        .node
+        .classes
+        .channels
+        .channel(b, CH0)
+        .unwrap()
+        .notifier;
+    assert_eq!(
+        notifier.map(|n| (n.base, n.size)),
+        Some((0x50, 0x1000 - 0x50))
+    );
+    world.free(PAGE);
+    assert!(world.node.classes.find(b, CTXDMA).is_none());
+    assert!(world.node.classes.channels.channel(b, CH0).is_none());
+    assert!(world.node.classes.find(a, CTXDMA).is_some());
+    assert!(world.node.classes.memory.find(a, PAGE).is_some());
+}
+
+/// A context DMA is bound to the memory object it named when it was constructed. One created while
+/// its handle named nothing doesn't pick up a memory object later allocated under that handle:
+/// a channel naming it gets no notifier (its writes would land in an unrelated object), and
+/// freeing that object doesn't take the context DMA with it.
+#[test]
+fn a_context_dma_is_bound_to_the_memory_it_named_at_construction() {
+    const PAGE: u32 = 0x5c00_0007;
+    const CTXDMA: u32 = 0x5c00_000c;
+    let mut world = World::new();
+    world.engine.kernel.channel_blocks = 0b11;
+    world.compute_group(TSG, SHARE);
+    let client = world.client;
+    let mut ctxdma = [0u8; 32];
+    put(&mut ctxdma, 4, 0x2010_0002);
+    put(&mut ctxdma, 8, PAGE);
+    ctxdma[24..32].copy_from_slice(&0xfffu64.to_le_bytes());
+    assert_eq!(world.alloc_in(client, client, CTXDMA, 0x2, &ctxdma).0, 0);
+    // Only now does PAGE become a memory object.
+    assert_eq!(world.notifier(client, PAGE, 0x1000), 0);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, CTXDMA, SHARE))
+            .0,
+        0
+    );
+    let channel = world.node.classes.channels.channel(client, CH0).unwrap();
+    assert_eq!(channel.notifier, None);
+    world.free(PAGE);
+    assert!(world.node.classes.find(client, CTXDMA).is_some());
+}
+
 #[test]
 fn work_submit_token_writes_the_notifier() {
     let mut world = World::new();
@@ -2375,7 +2873,9 @@ fn work_submit_token_writes_the_notifier() {
         },
         memory: MemoryInfo {
             handle: 9,
+            gpu: GPU,
             size: 0x18,
+            window: (0, 0x18),
             backing: Backing::System {
                 pages: 9,
                 contiguous: false,
@@ -2384,6 +2884,7 @@ fn work_submit_token_writes_the_notifier() {
                 kernel_mapped: true,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             },
         },
     };
@@ -2439,6 +2940,62 @@ fn work_submit_token_writes_the_notifier() {
             (0x14, 2, 4),
             (0x1e, 5, 2)
         ]
+    );
+}
+
+/// Scattered video memory stays refused as an error notifier also when a context DMA names a
+/// window past its end (which, in plain memory, only leaves the channel without a notifier), and
+/// so is video memory of another GPU or a window that is not 4-byte aligned.
+#[test]
+fn a_scattered_video_notifier_is_refused_whatever_its_window() {
+    type Lookup = Table<super::slab::DefaultAlloc>;
+    let resolver = |window: (u64, u64), scatter_id: u32| Fixed {
+        space: SpaceInfo {
+            handle: 7,
+            space: VaSpace::DEVICE_DEFAULT,
+            directory: Some(DIRECTORY),
+        },
+        memory: MemoryInfo {
+            handle: 9,
+            gpu: GPU,
+            size: 0x800,
+            window,
+            backing: Backing::Video {
+                offset: 0x7_eee0_0000,
+                bytes: 0x800,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id,
+            },
+        },
+    };
+    for window in [(0, 0x800), (0x1000, 0x100)] {
+        assert_eq!(
+            Lookup::notifier(&resolver(window, 1), 1, GPU, 5),
+            Err(status::NOT_SUPPORTED),
+            "{window:x?}"
+        );
+    }
+    assert_eq!(
+        Lookup::notifier(&resolver((0x1000, 0x100), 0), 1, GPU, 5),
+        Ok(None)
+    );
+    let contiguous = Lookup::notifier(&resolver((0x50, 0x100), 0), 1, GPU, 5)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (contiguous.video, contiguous.size),
+        (Some(0x7_eee0_0050), 0x100)
+    );
+    // Video memory of another GPU, or an array that is not 4-byte aligned (its first and last
+    // words would be shared with bytes outside the window), is refused too.
+    assert_eq!(
+        Lookup::notifier(&resolver((0x50, 0x100), 0), 1, GPU + 0x100, 5),
+        Err(status::NOT_SUPPORTED)
+    );
+    assert_eq!(
+        Lookup::notifier(&resolver((0x52, 0x100), 0), 1, GPU, 5),
+        Err(status::NOT_SUPPORTED)
     );
 }
 
@@ -3162,6 +3719,35 @@ fn rc_retry_delivers_the_latest_recovery_record() {
     assert_eq!(world.os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
 }
 
+/// A channel whose disable failed can be loaded again after the preempt. The recovery does not
+/// confirm the stop of its group: nothing is unbound, and a later recovery completes it.
+#[test]
+fn rc_recovery_keeps_a_channel_whose_disable_failed() {
+    let mut world = f17_world();
+    let channel = world.id(CH0);
+    let unbind = format!("unbind ch={channel:x}");
+    let recover = |world: &mut World| {
+        let channels = &mut world.node.classes.channels;
+        let faulted = channels.channel(world.client, CH0).unwrap();
+        world.engine.take();
+        let recovered = channels.rc_recover_by_instance(
+            &mut world.engine,
+            &mut world.os,
+            faulted.gpu,
+            faulted.instance.address,
+            31,
+            1,
+        );
+        assert!(recovered.is_some());
+        let in_use = channels.group(world.client, TSG).unwrap().in_use;
+        (world.engine.take().contains(&unbind), in_use)
+    };
+    world.engine.fail = Some(("disable", NvStatus(0x65)));
+    assert_eq!(recover(&mut world), (false, true));
+    world.engine.fail = None;
+    assert_eq!(recover(&mut world), (true, false));
+}
+
 #[test]
 fn schedule_pending_submission_timeout_keeps_bindings_until_recovery() {
     let mut world = World::new();
@@ -3203,7 +3789,7 @@ fn schedule_pending_submission_timeout_keeps_bindings_until_recovery() {
     assert!(ch.on_runlist);
     let grp = world.node.classes.channels.group(client, TSG).unwrap();
     assert!(grp.in_use);
-    assert!(grp.schedule_pending);
+    assert_eq!(grp.schedule_pending, SchedulePending::Stage);
 
     // Retry while hardware is still pending (runlist-begin returns 0x65) must NOT return OK or unbind.
     world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
@@ -3222,32 +3808,54 @@ fn schedule_pending_submission_timeout_keeps_bindings_until_recovery() {
             .unwrap()
             .bound
     );
-    assert!(
-        world
-            .node
-            .classes
-            .channels
-            .group(client, TSG)
-            .unwrap()
-            .schedule_pending
-    );
+    let grp = world.node.classes.channels.group(client, TSG).unwrap();
+    assert_eq!(grp.schedule_pending, SchedulePending::Stage);
 
     // Once hardware retires/replaces the image, retry succeeds and clears schedule_pending.
     world.engine.fail = None;
     assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
-    assert!(
-        !world
-            .node
-            .classes
-            .channels
-            .group(client, TSG)
-            .unwrap()
-            .schedule_pending
-    );
+    let grp = world.node.classes.channels.group(client, TSG).unwrap();
+    assert_eq!(grp.schedule_pending, SchedulePending::None);
     let log_recover = world.engine.take();
     assert!(log_recover.iter().any(|l| l.starts_with("runlist-submit")));
     // Retry did not re-bind or re-enable already bound channel.
     assert!(!log_recover.iter().any(|l| l.starts_with("bind")));
+}
+
+/// The fence of a GR reset is for the runlist that the group gets. An emptied group still has its
+/// old copy runlist in the record, and the schedule of its next channel moves it to runlist 0.
+#[test]
+fn an_emptied_copy_group_waits_for_the_gr_reset_before_runlist_0() {
+    let mut world = World::new();
+    let params = group_params(0, SPACE, 0xb);
+    assert_eq!(
+        world
+            .alloc(DEVICE, COPY_TSG, channel::CLASS_GROUP, &params)
+            .0,
+        0
+    );
+    let first = ChannelParams::workload(0, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH0, &first).0, 0);
+    let copy = 0xbu32.to_le_bytes();
+    let bound = world.control(CH0, channel::CMD_CHANNEL_BIND, &copy);
+    assert_eq!(bound.0, 0);
+    assert_eq!(world.free(CH0), 0);
+    let next = ChannelParams::workload(1, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH1, &next).0, 0);
+    let client = world.client;
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(client, CH1, true));
+
+    world.engine.take();
+    world.engine.gr_reset = true;
+    let schedule = |world: &mut World| world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0;
+    let result = schedule(&mut world);
+    let log = world.engine.take();
+    assert_eq!(result, status::BUSY_RETRY.0, "{log:?}");
+    assert!(log.is_empty(), "{log:?}");
+    world.engine.gr_reset = false;
+    assert_eq!(schedule(&mut world), 0);
+    assert_eq!(world.engine.take().last().unwrap(), "runlist-submit rl=0");
 }
 
 #[test]
@@ -3630,11 +4238,13 @@ fn dma_map_read_only_decision() {
         lock: 1,
         pages: 1,
         writable: false,
+        gpu_cacheable: false,
     };
     let rw = Backing::UserPages {
         lock: 1,
         pages: 1,
         writable: true,
+        gpu_cacheable: false,
     };
     for flags in [0u32, 2, 3, 0x8_0000] {
         assert_eq!(
@@ -3673,13 +4283,22 @@ fn ga10x_dma_map_requires_local_video_and_uses_target_gpu_for_system_pages() {
     for arm in [system, user_pages] {
         assert!(arm.contains("nv_rs_rmapi_os_page_dma_batch(g.gpu_id,"));
     }
+    assert!(user_pages.contains("gpu_cacheable,"));
+    let rmapi = include_str!("../../kernel/rmapi_node.rs");
+    let lookup = fn_body(rmapi, "lookup_memory");
+    let (_, lookup_user) = lookup.split_once("Backing::UserPages {").unwrap();
+    let lookup_user = lookup_user.split_once("Backing::Video").unwrap().0;
+    assert!(lookup_user.contains("gpu_cacheable"));
+    assert!(lookup_user.contains("(false, pages, 0, !writable, gpu_cacheable)"));
 }
 
 #[test]
 fn modeset_video_uses_pre_turing_allocation_settings() {
     let node = include_str!("../../kernel/rmapi_node.rs");
+    let window = fn_body(node, "modeset_vram_window");
+    assert!(window.contains("f.page_geometry()"));
     let alloc = fn_body(node, "modeset_vram_alloc");
-    assert!(alloc.contains("gpu::grant_client_video("));
+    assert!(alloc.contains("gpu::grant_client_video_for_geom("));
     assert!(alloc.contains("zero_granted_video("));
 }
 
@@ -4473,6 +5092,43 @@ fn rules_of_the_physical_side() {
             .0,
         status::NO_FREE_FIFOS.0
     );
+}
+
+/// An emptied group is still in use, but has no runlist assigned. A channel that joins it starts on
+/// the group's old runlist, and its free takes it off that one before the instance is freed.
+#[test]
+fn a_channel_that_joins_an_emptied_group_is_freed_from_its_runlist() {
+    let mut world = World::new();
+    let params = group_params(0, SPACE, 0xb);
+    assert_eq!(
+        world
+            .alloc(DEVICE, COPY_TSG, channel::CLASS_GROUP, &params)
+            .0,
+        0
+    );
+    let first = ChannelParams::workload(0, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH0, &first).0, 0);
+    let copy = 0xbu32.to_le_bytes();
+    let bound = world.control(CH0, channel::CMD_CHANNEL_BIND, &copy);
+    assert_eq!(bound.0, 0);
+    let schedule = |world: &mut World| world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0;
+    assert_eq!(schedule(&mut world), 0);
+    assert_eq!(world.free(CH0), 0);
+    world.engine.take();
+    let joined = ChannelParams::workload(1, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
+    assert_eq!(world.engine.take().last().unwrap(), "runlist-submit rl=2");
+
+    let client = world.client;
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(client, CH1, true));
+    assert_eq!(schedule(&mut world), 0);
+    world.engine.take();
+    assert_eq!(world.free(CH1), 0);
+    let mut log = world.engine.take();
+    log.retain(|line| line.starts_with("runlist-submit") || line.starts_with("instance-free"));
+    assert_eq!(log[0], "runlist-submit rl=2", "{log:?}");
+    assert!(log[1].starts_with("instance-free"), "{log:?}");
 }
 
 /// The sequence of the guest test (`tests/vm/rmapi_user_test.c`, slice 6 block): what the
@@ -6097,7 +6753,9 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
         },
         memory: MemoryInfo {
             handle: USERD,
+            gpu: GPU,
             size: 0x4000,
+            window: (0, 0x4000),
             backing: Backing::System {
                 pages: 7,
                 contiguous: false,
@@ -6106,6 +6764,7 @@ fn gv11b_sysmem_userd_fails_when_page_dma_is_unsupported() {
                 kernel_mapped: false,
                 shared: false,
                 pte_kind: 0,
+                spilled: false,
             },
         },
     };
@@ -6216,10 +6875,12 @@ fn gv11b_sysmem_userd_context_dma_alias_retains_pages_until_channel_free() {
     assert_eq!(world.notifier(client, USERD, 0x4000), 0); // token 1
     assert_eq!(world.notifier(client, NOTIFIER, 0x1000), 0); // token 2
 
-    // Bind a ContextDma (class 0x2) alias pointing to USERD and pass the alias to the channel.
+    // Bind a ContextDma (class 0x2) alias covering all of USERD (offset 0, limit 0x3fff) and pass
+    // the alias to the channel.
     const CTX_DMA: u32 = 0x5c00_0077;
-    let mut ctx_params = [0u8; 16];
+    let mut ctx_params = [0u8; 32];
     put(&mut ctx_params, 8, USERD);
+    ctx_params[24..32].copy_from_slice(&0x3fffu64.to_le_bytes());
     assert_eq!(world.alloc(DEVICE, CTX_DMA, 0x2, &ctx_params).0, 0);
 
     world.compute_group(TSG, SHARE);
@@ -6240,6 +6901,74 @@ fn gv11b_sysmem_userd_context_dma_alias_retains_pages_until_channel_free() {
     let ch = world.node.classes.channels.channel(client, CH0).unwrap();
     assert_eq!(ch.userd_memory, USERD);
     assert_eq!(ch.userd, 0x8100_2000);
+
+    // An alias of a window of USERD (offset 0x1000, limit 0x1fff): the USERD offset counts from the
+    // window's start, and the record has to fit the window.
+    const CTX_WIN: u32 = 0x5c00_0078;
+    let mut win_params = [0u8; 32];
+    put(&mut win_params, 8, USERD);
+    win_params[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    win_params[24..32].copy_from_slice(&0x1fffu64.to_le_bytes());
+    assert_eq!(world.alloc(DEVICE, CTX_WIN, 0x2, &win_params).0, 0);
+    let in_window = |userd_offset| {
+        ChannelParams {
+            error: 0,
+            gpfifo: 0x1_0000_0000,
+            flags: 0,
+            share: SHARE,
+            space: 0,
+            userd: CTX_WIN,
+            userd_offset,
+        }
+        .bytes()
+    };
+    // 0x1f00 + 512 bytes passes the window's end (and would fit USERD itself).
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0x1f00))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0x1200))
+            .0,
+        0
+    );
+    let ch = world.node.classes.channels.channel(client, CH1).unwrap();
+    assert_eq!(ch.userd_memory, USERD);
+    assert_eq!(ch.userd, 0x8100_2200);
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(CTX_WIN), 0);
+    // A window that starts inside a 512-byte slot: offset 0 lies in the window, but the slot
+    // USERD is cleared through (0x1000) starts before it, so the channel is refused.
+    put(&mut win_params, 8, USERD);
+    win_params[16..24].copy_from_slice(&0x1100u64.to_le_bytes());
+    assert_eq!(world.alloc(DEVICE, CTX_WIN, 0x2, &win_params).0, 0);
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0))
+            .0,
+        status::INVALID_ARGUMENT.0
+    );
+    assert_eq!(
+        world
+            .alloc(TSG, CH1, channel::CLASS_CHANNEL, &in_window(0x100))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .node
+            .classes
+            .channels
+            .channel(client, CH1)
+            .unwrap()
+            .userd,
+        0x8100_1200
+    );
+    assert_eq!(world.free(CH1), 0);
+    assert_eq!(world.free(CTX_WIN), 0);
 
     // Freeing the underlying USERD object directly (while CTX_DMA and CH0 exist) must retain token 1.
     assert_eq!(world.free(USERD), 0);
@@ -6631,6 +7360,260 @@ fn group_free_keeps_method_buffers_while_a_retired_channel_may_reach_them() {
         .any(|c| c.retire_pending));
     assert_eq!(world.free(TSG), 0);
     assert!(world.engine.reused.is_empty());
+}
+
+/// A free whose preempt timed out keeps the instance. A later runlist without the channel does not
+/// show that the group left the GPU: the instance is freed only after a confirmed preempt.
+#[test]
+fn a_retired_channel_keeps_its_instance_until_a_preempt_is_confirmed() {
+    let mut world = f17_world();
+    world.compute_group(OTHER_TSG, 0x5c00_0041);
+    let schedule = |world: &mut World| {
+        let result = world.control(OTHER_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]);
+        assert_eq!(result.0, 0);
+        let mut log = world.engine.take();
+        log.retain(|line| {
+            ["runlist-submit", "preempt", "unbind", "instance-free"]
+                .iter()
+                .any(|step| line.starts_with(step))
+        });
+        log
+    };
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    world.engine.take();
+    let log = schedule(&mut world);
+    assert_eq!(log.len(), 2, "{log:?}");
+    assert_eq!(log[0], "runlist-submit rl=0");
+    assert!(log[1].starts_with("preempt"), "{log:?}");
+
+    world.engine.fail = None;
+    let log = schedule(&mut world);
+    assert_eq!(log.len(), 4, "{log:?}");
+    assert_eq!(log[0], "runlist-submit rl=0");
+    assert!(log[1].starts_with("preempt"), "{log:?}");
+    assert!(log[2].starts_with("unbind"), "{log:?}");
+    assert!(log[3].starts_with("instance-free"), "{log:?}");
+}
+
+const OTHER_TSG: u32 = 0x5c00_0040;
+
+/// Allocates a channel of a group that can be scheduled, and gives its hardware id.
+fn ready_member(world: &mut World, group: u32, share: u32, handle: u32, slot: u64) -> u32 {
+    let params = ChannelParams::workload(slot, 0, share);
+    assert_eq!(world.channel(group, handle, &params).0, 0);
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(world.client, handle, true));
+    channels.channel(world.client, handle).unwrap().id
+}
+
+/// Retired channels are unbound while the members that still run are off. A failed disable, or
+/// unbinds that all fail, keep both of them.
+#[test]
+fn retired_channels_are_unbound_before_their_group_runs_again() {
+    let mut world = World::new();
+    let ids = two_retired_and_a_live_member(&mut world);
+    let live = ids[2];
+    let schedule = |world: &mut World, fail: Option<(&'static str, NvStatus)>| {
+        world.engine.fail = fail;
+        world.control(OTHER_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]);
+        let log = world.engine.take();
+        let submit = log
+            .iter()
+            .position(|line| line.starts_with("runlist-submit"));
+        log[submit.expect("a submission")..].to_vec()
+    };
+    for step in ["preempt", "disable", "unbind"] {
+        let log = schedule(&mut world, Some((step, NvStatus(0x65))));
+        assert!(
+            !log.iter().any(|line| line.starts_with("instance-free")),
+            "{step}: {log:?}"
+        );
+        assert_eq!(
+            log.iter().any(|line| line.starts_with("unbind")),
+            step == "unbind",
+            "{step}: {log:?}"
+        );
+    }
+    let log = schedule(&mut world, None);
+    let at = |prefix: &str| {
+        let line = log.iter().position(|line| line.starts_with(prefix));
+        line.unwrap_or_else(|| panic!("no {prefix}: {log:?}"))
+    };
+    let (off, on) = (
+        format!("disable ch={live:x}"),
+        format!("enable ch={live:x}"),
+    );
+    assert!(at(&off) < at("preempt"), "{log:?}");
+    assert!(at("preempt") < at("unbind"), "{log:?}");
+    assert!(at(&format!("unbind ch={:x}", ids[0])) < at(&on), "{log:?}");
+    assert!(at(&format!("unbind ch={:x}", ids[1])) < at(&on), "{log:?}");
+    let count = |prefix: &str| log.iter().filter(|line| line.starts_with(prefix)).count();
+    assert_eq!(count("instance-free"), 2, "{log:?}");
+}
+
+/// Two channels of `TSG` that are retired, one that still runs, and `OTHER_TSG` with no channel. Gives
+/// the hardware ids of the three.
+fn two_retired_and_a_live_member(world: &mut World) -> [u32; 3] {
+    world.compute_group(TSG, SHARE);
+    world.compute_group(OTHER_TSG, 0x5c00_0041);
+    let mut slot = 0;
+    let ids = [CH0, CH1, 0x5c00_0028].map(|handle| {
+        slot += 1;
+        ready_member(world, TSG, SHARE, handle, slot - 1)
+    });
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(CH1), 0);
+    world.engine.fail = None;
+    ids
+}
+
+/// A schedule of `OTHER_TSG`, and what it does to the channels after the runlist submission.
+fn cleanup_steps(world: &mut World) -> Vec<String> {
+    world.engine.take();
+    world.control(OTHER_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]);
+    let mut log = world.engine.take();
+    let submit = log
+        .iter()
+        .position(|line| line.starts_with("runlist-submit"));
+    log.drain(..=submit.expect("a submission"));
+    log.retain(|line| {
+        ["disable", "preempt", "unbind", "enable", "instance-free"]
+            .iter()
+            .any(|step| line.starts_with(step))
+    });
+    // The step and its channel or group, without the address and the wait.
+    log.iter()
+        .map(|line| line.split(' ').take(2).collect::<Vec<_>>().join(" "))
+        .collect()
+}
+
+/// A retired channel whose unbind fails does not keep the others of its group. It waits for the
+/// next submission, and the group is stopped one time in each pass.
+#[test]
+fn a_failed_unbind_keeps_only_its_own_retired_channel() {
+    for failing in [0, 1] {
+        let mut world = World::new();
+        let ids = two_retired_and_a_live_member(&mut world);
+        let (kept, freed, live) = (ids[failing], ids[1 - failing], ids[2]);
+        world.engine.fail_unbind = Some(kept);
+        assert_eq!(
+            cleanup_steps(&mut world),
+            [
+                format!("disable ch={live:x}"),
+                "preempt group=0".into(),
+                format!("unbind ch={:x}", ids[0]),
+                format!("unbind ch={:x}", ids[1]),
+                format!("enable ch={live:x}"),
+                format!("instance-free ch={freed:x}"),
+            ]
+        );
+        world.engine.fail_unbind = None;
+        assert_eq!(
+            cleanup_steps(&mut world),
+            [
+                format!("disable ch={live:x}"),
+                "preempt group=0".into(),
+                format!("unbind ch={kept:x}"),
+                format!("enable ch={live:x}"),
+                format!("instance-free ch={kept:x}"),
+            ]
+        );
+    }
+}
+
+/// Where a preempt confirms nothing, the cleanup leaves the group alone: the retired channels are
+/// unbound and released after the submission, and one whose unbind fails stays.
+#[test]
+fn a_runlist_without_a_confirmed_preempt_only_unbinds_its_retired_channels() {
+    let mut world = World::new();
+    let ids = two_retired_and_a_live_member(&mut world);
+    world.engine.unconfirmed_runlist = Some(0);
+    world.engine.fail_unbind = Some(ids[0]);
+    assert_eq!(
+        cleanup_steps(&mut world),
+        [
+            format!("unbind ch={:x}", ids[0]),
+            format!("unbind ch={:x}", ids[1]),
+            format!("instance-free ch={:x}", ids[1]),
+        ]
+    );
+    world.engine.fail_unbind = None;
+    assert_eq!(
+        cleanup_steps(&mut world),
+        [
+            format!("unbind ch={:x}", ids[0]),
+            format!("instance-free ch={:x}", ids[0]),
+        ]
+    );
+}
+
+/// The free of a channel also releases a retired channel of its group. The member that still runs
+/// is enabled only after both are unbound.
+#[test]
+fn a_free_that_releases_a_retired_channel_keeps_its_group_off() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    const CH2: u32 = 0x5c00_0028;
+    let ids: Vec<u32> = [CH0, CH1, CH2]
+        .iter()
+        .zip(0..)
+        .map(|(&handle, slot)| ready_member(&mut world, TSG, SHARE, handle, slot))
+        .collect();
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    world.engine.fail = None;
+    world.engine.take();
+
+    assert_eq!(world.free(CH1), 0);
+    let log = world.engine.take();
+    let at = |line: String| {
+        let found = log.iter().position(|entry| *entry == line);
+        found.unwrap_or_else(|| panic!("no {line}: {log:?}"))
+    };
+    let on = at(format!("enable ch={:x}", ids[2]));
+    assert!(at(format!("unbind ch={:x}", ids[0])) < on, "{log:?}");
+    assert!(at(format!("unbind ch={:x}", ids[1])) < on, "{log:?}");
+}
+
+/// The retired channels of two groups alternate in the table. Each submission preempts each of the
+/// groups one time, also when the preempt fails.
+#[test]
+fn retired_channels_of_alternating_groups_need_one_preempt_for_each_group() {
+    let mut world = World::new();
+    const GROUPS: [(u32, u32); 3] = [
+        (TSG, SHARE),
+        (0x5c00_0040, 0x5c00_0041),
+        (0x5c00_0050, 0x5c00_0051),
+    ];
+    for (group, share) in GROUPS {
+        world.compute_group(group, share);
+    }
+    let handles = [CH0, CH1, 0x5c00_0028, 0x5c00_0029];
+    for (slot, handle) in (0..).zip(handles) {
+        let (group, share) = GROUPS[slot as usize % 2];
+        ready_member(&mut world, group, share, handle, slot);
+    }
+    for (group, _) in &GROUPS[..2] {
+        let scheduled = world.control(*group, channel::CMD_SCHEDULE, &[1, 0, 0]);
+        assert_eq!(scheduled.0, 0);
+    }
+    world.engine.fail = Some(("preempt", NvStatus(0x65)));
+    for handle in handles {
+        assert_eq!(world.free(handle), 0);
+    }
+    for (fail, freed) in [(world.engine.fail, 0), (None, 4)] {
+        world.engine.fail = fail;
+        world.engine.take();
+        world.control(GROUPS[2].0, channel::CMD_SCHEDULE, &[1, 0, 0]);
+        let log = world.engine.take();
+        let count = |prefix: &str| log.iter().filter(|line| line.starts_with(prefix)).count();
+        assert_eq!(count("preempt"), 2, "{log:?}");
+        assert_eq!(count("instance-free"), freed, "{log:?}");
+    }
 }
 
 // The engine takes a freed block back only if the arena handed it out and it is
@@ -7506,4 +8489,1029 @@ fn pascal_userd_block_availability_uses_caller_file_owner() {
         .map(|c| c.id)
         .collect();
     assert_eq!(ids, vec![0, 1]);
+}
+
+fn delayed_params(index: u64, share: u32) -> ChannelParams {
+    ChannelParams {
+        flags: 1 << 6,
+        ..ChannelParams::workload(index, 0, share)
+    }
+}
+
+/// A scheduled copy group with `CH0` in it.
+fn running_copy_group(world: &mut World) {
+    assert_eq!(
+        world
+            .alloc(
+                DEVICE,
+                COPY_TSG,
+                channel::CLASS_GROUP,
+                &group_params(0, SPACE, 0xb)
+            )
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH0, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0060, channel::CLASS_COPY, &copy_params(0, 2))
+            .0,
+        0
+    );
+    assert_eq!(
+        world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0
+    );
+}
+
+/// `CH0` runs in a scheduled copy group; `CH1` joined it with delayed scheduling.
+fn delayed_copy_channel_in_a_running_group() -> World {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    assert_eq!(world.channel(COPY_TSG, CH1, &delayed_params(1, 0)).0, 0);
+    world.engine.take();
+    world
+}
+
+fn channel_schedule(world: &mut World, handle: u32, params: [u8; 3]) -> u32 {
+    world
+        .control(handle, channel::CMD_CHANNEL_SCHEDULE, &params)
+        .0
+}
+
+fn bind_context(world: &mut World, handle: u32) {
+    let client = world.client;
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(client, handle, true));
+}
+
+fn record(world: &World, handle: u32) -> super::channel::Channel {
+    let channels = &world.node.classes.channels;
+    channels.channel(world.client, handle).unwrap()
+}
+
+/// EVICT_CTX for the group of `CH0`. Only a kernel client may send this control and the next.
+fn evict_context(world: &mut World) {
+    let mut params = [0u8; 20];
+    params[16..20].copy_from_slice(&CH0.to_le_bytes());
+    let channels = &mut world.node.classes.channels;
+    let result = channels.evict_ctx(&mut world.engine, world.client, &params);
+    assert_eq!(result, status::OK);
+}
+
+/// PROMOTE_CTX with a main context buffer for the group of `CH0`.
+fn promote_context(world: &mut World) {
+    let mut params = [0u8; 560];
+    params[16..20].copy_from_slice(&CH0.to_le_bytes());
+    params[40] = 1;
+    let channels = &mut world.node.classes.channels;
+    let result = channels.promote_ctx(&mut world.engine, world.client, &params);
+    assert_eq!(result, status::OK);
+}
+
+/// Fault recovery of the group of `CH0`.
+fn recover(world: &mut World) {
+    let faulted = record(world, CH0);
+    let recovered = world.node.classes.channels.rc_recover_by_instance(
+        &mut world.engine,
+        &mut world.os,
+        faulted.gpu,
+        faulted.instance.address,
+        31,
+        1,
+    );
+    assert!(recovered.is_some());
+}
+
+/// The logged engine steps that start or stop a channel, without the runlist image.
+fn steps(world: &mut World) -> Vec<String> {
+    let mut log = world.engine.take();
+    log.retain(|line| {
+        ["bind", "enable", "disable", "unbind", "preempt"]
+            .iter()
+            .any(|step| line.starts_with(step))
+            || line.starts_with("runlist-submit")
+    });
+    for line in log.iter_mut().filter(|line| line.starts_with("bind")) {
+        line.truncate(line.rfind(' ').unwrap());
+    }
+    log
+}
+
+/// What stock's one-channel schedule does (`_nv019339rm`, `_nv028267rm`).
+fn start_of(world: &World, handle: u32) -> [String; 3] {
+    let (id, runlist) = (world.id(handle), record(world, handle).runlist);
+    [
+        format!("bind ch={id:x}"),
+        format!("enable ch={id:x}"),
+        format!("runlist-submit rl={runlist:x}"),
+    ]
+}
+
+/// A delayed channel that its own schedule started is stopped (disable, preempt, unbind) before
+/// its instance, the group's method buffers and the USERD frames are released.
+#[test]
+fn a_delayed_channels_free_stops_it_before_releasing_its_memory() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &delayed_params(0, SHARE)).0, 0);
+    bind_context(&mut world, CH0);
+    assert_eq!(channel_schedule(&mut world, CH0, [1, 0, 0]), 0);
+    world.engine.take();
+    assert_eq!(world.free(CH0), 0);
+    assert_eq!(world.free(TSG), 0);
+    let log = world.engine.take();
+    let positions = [
+        "disable ch=",
+        "preempt",
+        "unbind ch=",
+        "instance-free",
+        "method-buffers-free",
+    ]
+    .map(|step| {
+        log.iter()
+            .position(|line| line.starts_with(step))
+            .unwrap_or_else(|| panic!("no {step} in {log:?}"))
+    });
+    assert!(positions.is_sorted(), "{log:?}");
+}
+
+/// `_nv028267rm` leaves a channel with +0x3b0 set out of a group schedule. The channel's own
+/// schedule starts that channel only; when it is on the runlist, a repeat does nothing.
+#[test]
+fn a_delayed_channel_in_a_running_group_starts_with_its_own_schedule() {
+    // The channel joins before or after the group schedule.
+    for joins_first in [true, false] {
+        let mut world = World::new();
+        world.compute_group(TSG, SHARE);
+        let workload = ChannelParams::workload(0, 0, SHARE);
+        assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+        bind_context(&mut world, CH0);
+        for join in [true, false] {
+            if join == joins_first {
+                assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
+                bind_context(&mut world, CH1);
+            } else {
+                assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+            }
+        }
+        let id = world.id(CH1);
+        let log = steps(&mut world);
+        assert!(!log.contains(&format!("bind ch={id:x}")), "{log:?}");
+        assert!(!log.contains(&format!("enable ch={id:x}")), "{log:?}");
+
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        assert_eq!(steps(&mut world), start_of(&world, CH1));
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        assert!(steps(&mut world).is_empty());
+    }
+}
+
+/// EVICT_CTX and PROMOTE_CTX change `bound` for the started members of the group. They do not
+/// change which channels started: a started one does not start again, a delayed one still can.
+#[test]
+fn a_context_eviction_or_promotion_does_not_change_which_channels_can_start() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    evict_context(&mut world);
+    assert!(!record(&world, CH0).bound);
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH0, [1, 0, 0]), 0);
+    assert!(steps(&mut world).is_empty());
+
+    promote_context(&mut world);
+    assert!(record(&world, CH0).bound && !record(&world, CH1).bound);
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+}
+
+/// `kchannelIsSchedulable` comes first: a graphics channel in an external space that is not
+/// context-bound gets INVALID_STATE. After the binding, the same call starts it.
+#[test]
+fn a_delayed_graphics_channels_schedule_needs_the_context_binding() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let workload = ChannelParams::workload(0, 0, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+    bind_context(&mut world, CH0);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
+    world.engine.take();
+    let refused = status::INVALID_STATE.0;
+    // The check comes before the answer of the other forms (SD-103).
+    for form in [[1, 0, 0], [1, 0, 1], [1, 1, 0], [1, 1, 1], [0, 0, 0]] {
+        assert_eq!(channel_schedule(&mut world, CH1, form), refused, "{form:?}");
+        assert!(steps(&mut world).is_empty(), "{form:?}");
+    }
+    bind_context(&mut world, CH1);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+}
+
+/// A start that fails before the runlist submission leaves the channel out of later runlist
+/// images, and its free still stops it. The next schedule does the whole start.
+#[test]
+fn a_failed_start_of_a_delayed_channel_is_undone_and_can_be_retried() {
+    for step in ["bind", "enable", "runlist-begin"] {
+        for retry in [true, false] {
+            let mut world = delayed_copy_channel_in_a_running_group();
+            world.engine.fail = Some((step, NvStatus(0x66)));
+            assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0x66, "{step}");
+            world.engine.fail = None;
+            world.engine.take();
+            let timeslice = 0x800u64.to_le_bytes();
+            let slice = world.control(COPY_TSG, channel::CMD_SET_TIMESLICE, &timeslice);
+            assert_eq!(slice.0, 0);
+            let log = world.engine.take();
+            let listed = log
+                .iter()
+                .filter(|line| line.starts_with("runlist-channel"));
+            assert_eq!(listed.count(), 1, "{step}: {log:?}");
+            if retry {
+                assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0, "{step}");
+                assert_eq!(steps(&mut world), start_of(&world, CH1), "{step}");
+            } else {
+                let unbind = format!("unbind ch={:x}", world.id(CH1));
+                assert_eq!(world.free(CH1), 0);
+                let log = steps(&mut world);
+                assert!(log.contains(&unbind), "{step}: {log:?}");
+            }
+        }
+    }
+}
+
+/// When the submission itself timed out, the channel can be on the runlist. The next schedule
+/// submits again and does not repeat the bind or the enable.
+#[test]
+fn a_start_whose_submission_timed_out_only_submits_again() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0x65);
+    world.engine.fail = None;
+    let [_, _, submit] = start_of(&world, CH1);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), [submit]);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert!(steps(&mut world).is_empty());
+}
+
+/// The skip and disable forms start nothing in a running group. After one of them, the next plain
+/// schedule starts the channel, and a free without a start leaves the running channel alone.
+#[test]
+fn a_skip_or_disable_form_does_not_start_a_delayed_channel() {
+    for first in [None, Some([1, 0, 1]), Some([1, 1, 0]), Some([0, 0, 0])] {
+        for start in [true, false] {
+            let mut world = delayed_copy_channel_in_a_running_group();
+            if let Some(first) = first {
+                assert_eq!(channel_schedule(&mut world, CH1, first), 0, "{first:?}");
+            }
+            assert!(steps(&mut world).is_empty(), "{first:?}");
+            if start {
+                assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+                assert_eq!(steps(&mut world), start_of(&world, CH1), "{first:?}");
+            } else {
+                assert_eq!(world.free(CH1), 0);
+                let log = world.engine.take();
+                assert!(log.iter().any(|line| line.starts_with("instance-free")));
+                world.engine.log = log;
+                assert!(steps(&mut world).is_empty(), "{first:?}");
+            }
+        }
+    }
+}
+
+/// Recorded behaviour, not stock's: a channel schedule of a group that is not in use schedules
+/// every member. The delayed member that asked for it is one of them.
+#[test]
+fn a_channel_schedule_before_the_group_schedule_schedules_the_group() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let workload = ChannelParams::workload(0, 0, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+    assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
+    bind_context(&mut world, CH0);
+    bind_context(&mut world, CH1);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    for handle in [CH0, CH1] {
+        let channel = record(&world, handle);
+        assert!(channel.bound && channel.enabled && channel.on_runlist);
+    }
+}
+
+/// The schedule of `CH1` in a group that is not in use fails at the first step for `CH0`. The client
+/// asked for the start of `CH1`, so the delay is over and the next group schedule starts it (SD-103).
+#[test]
+fn a_channel_schedule_that_fails_at_a_sibling_ends_the_delay() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    recover(&mut world);
+    failing(&mut world, "bind", |world| {
+        world.engine.take();
+        assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), 0x65);
+        let log = steps(world);
+        assert_eq!(log[0], format!("bind ch={:x}", world.id(CH0)));
+        let own = format!("bind ch={:x}", world.id(CH1));
+        assert!(!log.contains(&own), "{log:?}");
+    });
+    world.engine.take();
+    assert_eq!(group_schedule(&mut world, [1, 0, 0]), 0);
+    let [bind, ..] = start_of(&world, CH1);
+    let log = steps(&mut world);
+    assert!(log.contains(&bind), "{log:?}");
+}
+
+/// A scheduled group whose last channel is freed stays scheduled but has no assigned runlist.
+/// A new channel still joins it, and a delayed one still starts with its own schedule.
+#[test]
+fn a_scheduled_group_that_was_emptied_still_takes_channels() {
+    for flags in [0u32, 1 << 6] {
+        let mut world = World::new();
+        running_copy_group(&mut world);
+        assert_eq!(world.free(CH0), 0);
+        let params = ChannelParams {
+            flags,
+            ..ChannelParams::workload(1, 0, 0)
+        };
+        assert_eq!(world.channel(COPY_TSG, CH1, &params).0, 0, "{flags:x}");
+        if flags != 0 {
+            let object = world.alloc(CH1, 0x5c00_0061, channel::CLASS_COPY, &copy_params(0, 2));
+            assert_eq!(object.0, 0);
+            assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        }
+        let channel = record(&world, CH1);
+        assert!(
+            channel.bound && channel.enabled && channel.on_runlist,
+            "{flags:x}"
+        );
+    }
+}
+
+/// While recovery has not confirmed that the group left the hardware, no channel schedule starts
+/// a member: not one that ran, not a delayed one, and not a delayed one that joins later.
+#[test]
+fn no_channel_schedule_starts_a_member_of_a_group_whose_recovery_is_unconfirmed() {
+    for failing in ["preempt", "runlist-submit", "unbind"] {
+        let mut world = delayed_copy_channel_in_a_running_group();
+        world.engine.fail = Some((failing, NvStatus(0x65)));
+        recover(&mut world);
+        world.engine.fail = None;
+        const LATER: u32 = CH1 + 1;
+        assert_eq!(world.channel(COPY_TSG, LATER, &delayed_params(2, 0)).0, 0);
+        world.engine.take();
+        for handle in [CH0, CH1, LATER] {
+            channel_schedule(&mut world, handle, [1, 0, 0]);
+            assert!(steps(&mut world).is_empty(), "{failing}");
+        }
+        // A later recovery that is confirmed ends this: the group can be scheduled again.
+        recover(&mut world);
+        world.engine.take();
+        assert_eq!(
+            world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+            0
+        );
+        world.engine.take();
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        assert_eq!(steps(&mut world), start_of(&world, CH1), "{failing}");
+    }
+}
+
+/// An ordinary channel can't join a group whose recovery is not confirmed. No engine step was tried
+/// for it, so its free does not stop the group and releases its instance at once.
+#[test]
+fn a_channel_that_is_refused_before_its_start_is_freed_without_engine_work() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    failing(&mut world, "unbind", recover);
+    world.engine.take();
+    // An unconfirmed stop would keep the record.
+    failing(&mut world, "preempt", |world| {
+        let joined = ChannelParams::workload(2, 0, 0);
+        let refused = world.channel(COPY_TSG, CH2, &joined);
+        assert_eq!(refused.0, status::BUSY_RETRY.0);
+    });
+    let log = world.engine.take();
+    assert!(log.iter().any(|line| line.starts_with("instance-free")));
+    world.engine.log = log;
+    assert_eq!(steps(&mut world), [""; 0]);
+}
+
+/// `_nv028267rm` leaves a channel with +0x3b0 set out of its disable direction too, so such a
+/// channel has no disable to undo: its first schedule enables it after any number of recoveries.
+#[test]
+fn completed_recoveries_do_not_disable_a_channel_that_never_started() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    for _ in 0..2 {
+        recover(&mut world);
+        assert_eq!(
+            world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+            0
+        );
+    }
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+}
+
+/// Stock's stop (`_nv019370rm`) changes nothing on a channel with +0x3b0 set except
+/// `bIsContextBound`. So a copy channel can still start, and a graphics channel in an external
+/// space needs a new context binding first.
+#[test]
+fn a_uvm_stop_before_the_start_only_takes_the_context_binding() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    let client = world.client;
+    assert!(world.node.classes.channels.mark_stopped(client, CH1));
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let workload = ChannelParams::workload(0, 0, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+    bind_context(&mut world, CH0);
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
+    bind_context(&mut world, CH1);
+    assert!(world.node.classes.channels.mark_stopped(client, CH1));
+    world.engine.take();
+    let refused = status::INVALID_STATE.0;
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), refused);
+    assert!(steps(&mut world).is_empty());
+}
+
+/// Without its physical channel (stock refuses the schedule then) a channel is not started.
+#[test]
+fn a_delayed_channel_without_its_physical_channel_does_not_start() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    let (client, physical) = (world.client, record(&world, CH1).physical);
+    let channels = &mut world.node.classes.channels;
+    channels.internal_free(&mut world.engine, client, physical);
+    world.engine.take();
+    channel_schedule(&mut world, CH1, [1, 0, 0]);
+    assert!(steps(&mut world).is_empty());
+}
+
+/// The client frees the physical channel only, and the stop is not confirmed. The record keeps
+/// `physical` for the retry at the free, but the channel must not start again.
+#[test]
+fn a_channel_whose_stop_was_not_confirmed_does_not_start_again() {
+    for step in ["preempt", "runlist-submit", "unbind"] {
+        let mut world = delayed_copy_channel_in_a_running_group();
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        let (client, physical) = (world.client, record(&world, CH1).physical);
+        world.engine.fail = Some((step, NvStatus(0x65)));
+        let channels = &mut world.node.classes.channels;
+        channels.internal_free(&mut world.engine, client, physical);
+        world.engine.fail = None;
+        assert_ne!(record(&world, CH1).physical, 0, "{step}");
+        world.engine.take();
+        channel_schedule(&mut world, CH1, [1, 0, 0]);
+        assert!(steps(&mut world).is_empty(), "{step}");
+    }
+}
+
+/// The physical channel of `CH1` is gone, so a group schedule starts the other channel only: in a
+/// group that recovery stopped, and in one whose runlist submission is repeated.
+#[test]
+fn a_group_schedule_leaves_out_a_channel_whose_stop_began() {
+    for recovered in [true, false] {
+        let mut world = delayed_copy_channel_in_a_running_group();
+        if !recovered {
+            world.engine.fail = Some(("runlist-submit", NvStatus(0x65)));
+        }
+        channel_schedule(&mut world, CH1, [1, 0, 0]);
+        world.engine.fail = None;
+        let (client, physical) = (world.client, record(&world, CH1).physical);
+        let channels = &mut world.node.classes.channels;
+        channels.internal_free(&mut world.engine, client, physical);
+        if recovered {
+            recover(&mut world);
+        }
+        world.engine.take();
+        let schedule = world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]);
+        assert_eq!(schedule.0, 0);
+        let id = world.id(CH1);
+        let log = steps(&mut world);
+        assert!(!log.contains(&format!("bind ch={id:x}")), "{log:?}");
+        assert!(!log.contains(&format!("enable ch={id:x}")), "{log:?}");
+        assert!(log.iter().any(|line| line.starts_with("runlist-submit")));
+    }
+}
+
+/// A group schedule whose enable fails gives back the disable count that it took
+/// (`_nv027689rm`), so a channel that was disabled twice still needs two enables.
+#[test]
+fn a_failed_group_enable_gives_the_disable_count_back() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    recover(&mut world);
+    assert_eq!(record(&world, CH0).disables, 1);
+    world.engine.fail = Some(("enable", NvStatus(0x67)));
+    assert_eq!(
+        world.control(COPY_TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0,
+        0x67
+    );
+    assert_eq!(record(&world, CH0).disables, 1);
+}
+
+const CH2: u32 = CH1 + 1;
+
+/// A step of the engine fails with a timeout while `action` runs.
+fn failing(world: &mut World, step: &'static str, action: impl FnOnce(&mut World)) {
+    world.engine.fail = Some((step, NvStatus(0x65)));
+    action(world);
+    world.engine.fail = None;
+}
+
+fn group_schedule(world: &mut World, params: [u8; 3]) -> u32 {
+    world.control(COPY_TSG, channel::CMD_SCHEDULE, &params).0
+}
+
+/// A group schedule with bSkipEnable timed out at the submission, so `CH0` is listed and not
+/// enabled. The next schedule completes it: the own schedule of a delayed member does that in
+/// the same submission, and does not lose the enable of `CH0`.
+#[test]
+fn a_start_completes_a_group_schedule_whose_submission_timed_out() {
+    for start_times_out in [false, true] {
+        let mut world = delayed_copy_channel_in_a_running_group();
+        recover(&mut world);
+        // The recovery left one disable, which this enable takes back.
+        assert_eq!(record(&world, CH0).disables, 1);
+        failing(&mut world, "runlist-submit", |world| {
+            assert_eq!(group_schedule(world, [1, 0, 1]), 0x65);
+        });
+        world.engine.take();
+        let [bind, enable, submit] = start_of(&world, CH1);
+        let sibling = format!("enable ch={:x}", world.id(CH0));
+        let expected = [sibling, bind, enable, submit.clone()];
+        if start_times_out {
+            failing(&mut world, "runlist-submit", |world| {
+                assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), 0x65);
+            });
+            assert_eq!(steps(&mut world), expected);
+            assert_eq!(channel_schedule(&mut world, CH0, [1, 0, 0]), 0);
+            assert_eq!(steps(&mut world), [submit]);
+        } else {
+            assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+            assert_eq!(steps(&mut world), expected);
+        }
+        for handle in [CH0, CH1] {
+            assert!(record(&world, handle).enabled);
+            assert_eq!(channel_schedule(&mut world, handle, [1, 0, 0]), 0);
+        }
+        assert!(steps(&mut world).is_empty());
+    }
+}
+
+/// `_nv019339rm` works on one channel. So the retry of a start whose submission timed out does
+/// not enable a sibling that a group schedule listed with bSkipEnable, and does not bind one
+/// whose context was evicted.
+#[test]
+fn the_retry_of_a_start_leaves_the_other_channels_alone() {
+    for retry in [CH1, CH0, COPY_TSG] {
+        let mut world = delayed_copy_channel_in_a_running_group();
+        recover(&mut world);
+        assert_eq!(group_schedule(&mut world, [1, 0, 1]), 0);
+        world.engine.take();
+        failing(&mut world, "runlist-submit", |world| {
+            assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), 0x65);
+        });
+        assert_eq!(steps(&mut world), start_of(&world, CH1));
+        evict_context(&mut world);
+        world.engine.take();
+        let result = if retry == COPY_TSG {
+            group_schedule(&mut world, [1, 0, 0])
+        } else {
+            channel_schedule(&mut world, retry, [1, 0, 0])
+        };
+        assert_eq!(result, 0);
+        let [_, _, submit] = start_of(&world, CH1);
+        assert_eq!(steps(&mut world), [submit], "{retry:x}");
+        assert!(!record(&world, CH0).enabled);
+    }
+}
+
+/// The block after a recovery that was not confirmed ends with the confirmed teardown of the
+/// members that ran: for a delayed channel that waited, and for one in the emptied group.
+#[test]
+fn a_delayed_channel_starts_after_the_teardown_of_the_unrecovered_members() {
+    for step in ["preempt", "runlist-submit", "unbind"] {
+        for (waited, physical_only) in [(true, false), (true, true), (false, false)] {
+            let mut world = World::new();
+            running_copy_group(&mut world);
+            if waited {
+                assert_eq!(world.channel(COPY_TSG, CH1, &delayed_params(1, 0)).0, 0);
+            }
+            failing(&mut world, step, recover);
+            if physical_only {
+                let (client, physical) = (world.client, record(&world, CH0).physical);
+                let channels = &mut world.node.classes.channels;
+                channels.internal_free(&mut world.engine, client, physical);
+                assert_eq!(record(&world, CH0).physical, 0);
+            } else {
+                assert_eq!(world.free(CH0), 0);
+            }
+            if !waited {
+                assert_eq!(world.channel(COPY_TSG, CH1, &delayed_params(1, 0)).0, 0);
+                let object = world.alloc(CH1, 0x5c00_0061, channel::CLASS_COPY, &copy_params(0, 2));
+                assert_eq!(object.0, 0);
+            }
+            world.engine.take();
+            let context = format!("{step} {waited} {physical_only}");
+            assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0, "{context}");
+            assert_eq!(steps(&mut world), start_of(&world, CH1), "{context}");
+        }
+    }
+}
+
+/// The same teardown, not confirmed: the freed channel is still retiring, so nothing starts.
+/// The schedule that can retire it then starts the delayed channel.
+#[test]
+fn a_delayed_channel_waits_until_the_unrecovered_members_are_retired() {
+    for step in ["runlist-submit", "unbind"] {
+        let mut world = World::new();
+        running_copy_group(&mut world);
+        failing(&mut world, step, |world| {
+            recover(world);
+            assert_eq!(world.free(CH0), 0);
+            assert_eq!(world.channel(COPY_TSG, CH1, &delayed_params(1, 0)).0, 0);
+            let object = world.alloc(CH1, 0x5c00_0061, channel::CLASS_COPY, &copy_params(0, 2));
+            assert_eq!(object.0, 0);
+            world.engine.take();
+            assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), 0);
+        });
+        let id = world.id(CH1);
+        let log = steps(&mut world);
+        assert!(!log.contains(&format!("bind ch={id:x}")), "{step}: {log:?}");
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        let log = steps(&mut world);
+        assert!(log[0].starts_with("runlist-submit"), "{step}: {log:?}");
+        assert!(log[1].starts_with("disable"), "{step}: {log:?}");
+        assert!(log[2].starts_with("preempt"), "{step}: {log:?}");
+        assert!(log[3].starts_with("unbind"), "{step}: {log:?}");
+        assert_eq!(log[4..], start_of(&world, CH1), "{step}");
+    }
+}
+
+/// `kchannelIsSchedulable` judges the runlist that the channel then runs on. A channel allocated
+/// into an emptied copy group has no runlist yet; it gets the one a sibling gave the group, or
+/// the default. Both are the graphics runlist here, so the context binding is needed, and a
+/// reset of the graphics engine has to end first.
+#[test]
+fn a_delayed_channel_is_checked_for_the_runlist_that_it_gets() {
+    for in_use in [true, false] {
+        for sibling in [true, false] {
+            let mut world = World::new();
+            running_copy_group(&mut world);
+            let copy = record(&world, CH0).runlist;
+            if !in_use {
+                recover(&mut world);
+            }
+            assert_eq!(world.free(CH0), 0);
+            assert_eq!(world.channel(COPY_TSG, CH1, &delayed_params(1, 0)).0, 0);
+            assert!(!record(&world, CH1).runlist_set);
+            if sibling {
+                assert_eq!(world.channel(COPY_TSG, CH2, &delayed_params(2, 0)).0, 0);
+                bind_context(&mut world, CH2);
+                let engine = channel::ENGINE_GR0.to_le_bytes();
+                let bound = world.control(CH2, channel::CMD_CHANNEL_BIND, &engine);
+                assert_eq!(bound.0, 0);
+            }
+            world.engine.take();
+            let refused = status::INVALID_STATE.0;
+            let context = format!("in use {in_use}, sibling {sibling}");
+            assert_eq!(
+                channel_schedule(&mut world, CH1, [1, 0, 0]),
+                refused,
+                "{context}"
+            );
+            assert!(steps(&mut world).is_empty(), "{context}");
+            assert!(record(&world, CH1).flag_3b0, "{context}");
+            bind_context(&mut world, CH1);
+            world.engine.gr_reset = true;
+            let busy = status::BUSY_RETRY.0;
+            assert_eq!(
+                channel_schedule(&mut world, CH1, [1, 0, 0]),
+                busy,
+                "{context}"
+            );
+            world.engine.gr_reset = false;
+            assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0, "{context}");
+            assert_ne!(record(&world, CH1).runlist, copy);
+            assert_eq!(steps(&mut world), start_of(&world, CH1), "{context}");
+        }
+    }
+}
+
+/// An ordinary channel that joined an emptied group runs on the group's old runlist. A delayed
+/// member starts on that one too, and can't be bound to another: a group runs on one runlist.
+#[test]
+fn a_delayed_channel_starts_on_the_runlist_of_the_running_members() {
+    for other_engine in [false, true] {
+        let mut world = World::new();
+        running_copy_group(&mut world);
+        assert_eq!(world.free(CH0), 0);
+        let joined = ChannelParams::workload(1, 0, 0);
+        assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
+        assert_eq!(world.channel(COPY_TSG, CH2, &delayed_params(2, 0)).0, 0);
+        bind_context(&mut world, CH2);
+        if other_engine {
+            let engine = channel::ENGINE_GR0.to_le_bytes();
+            let bound = world.control(CH2, channel::CMD_CHANNEL_BIND, &engine);
+            assert_eq!(bound.0, status::INVALID_STATE.0);
+        }
+        world.engine.take();
+        assert_eq!(channel_schedule(&mut world, CH2, [1, 0, 0]), 0);
+        assert_eq!(steps(&mut world), start_of(&world, CH2));
+        assert_eq!(record(&world, CH1).runlist, record(&world, CH2).runlist);
+    }
+}
+
+/// A form that is refused does no work and does not end the delay: a later group schedule still
+/// leaves the channel out, and its own schedule starts it.
+#[test]
+fn a_refused_schedule_does_not_end_the_delay() {
+    for (form, refused) in [
+        ([0, 0, 0], status::NOT_SUPPORTED),
+        ([0, 1, 1], status::NOT_SUPPORTED),
+        ([1, 1, 0], status::NOT_SUPPORTED),
+        ([1, 1, 1], status::INVALID_ARGUMENT),
+    ] {
+        let mut world = delayed_copy_channel_in_a_running_group();
+        recover(&mut world);
+        world.engine.take();
+        assert_eq!(
+            channel_schedule(&mut world, CH1, form),
+            refused.0,
+            "{form:?}"
+        );
+        assert!(steps(&mut world).is_empty(), "{form:?}");
+        assert_eq!(group_schedule(&mut world, [1, 0, 0]), 0);
+        let id = world.id(CH1);
+        let log = steps(&mut world);
+        assert!(
+            !log.contains(&format!("bind ch={id:x}")),
+            "{form:?}: {log:?}"
+        );
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+        assert_eq!(steps(&mut world), start_of(&world, CH1), "{form:?}");
+    }
+}
+
+/// PROMOTE_CTX for the group does not bind a channel that never started, so its free releases
+/// the instance at once and has no engine work.
+#[test]
+fn a_promotion_does_not_give_the_free_of_a_delayed_channel_engine_work() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    promote_context(&mut world);
+    world.engine.take();
+    assert_eq!(world.free(CH1), 0);
+    let log = world.engine.take();
+    assert!(log.iter().any(|line| line.starts_with("instance-free")));
+    world.engine.log = log;
+    assert!(steps(&mut world).is_empty());
+}
+
+/// A schedule retires the channels whose removal was not confirmed before, also when it starts
+/// one delayed channel.
+#[test]
+fn the_start_of_a_delayed_channel_retires_freed_channels() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    let joined = ChannelParams::workload(2, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH2, &joined).0, 0);
+    let freed = world.id(CH2);
+    failing(&mut world, "runlist-submit", |world| {
+        assert_eq!(world.free(CH2), 0);
+    });
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    let log = steps(&mut world);
+    assert!(log.contains(&format!("unbind ch={freed:x}")), "{log:?}");
+    assert_eq!(log[log.len() - 3..], start_of(&world, CH1));
+}
+
+/// The undo of a failed start that can't confirm its unbind leaves the channel in the hardware. A
+/// free that can't confirm it either keeps the instance, until a later schedule retires the channel.
+#[test]
+fn a_failed_start_whose_undo_is_unconfirmed_keeps_the_instance() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    let unbind = format!("unbind ch={:x}", world.id(CH1));
+    world.engine.fail = Some(("enable|unbind", NvStatus(0x66)));
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0x66);
+    world.engine.take();
+    assert_eq!(world.free(CH1), 0);
+    world.engine.fail = None;
+    let freed = |log: &[String]| log.iter().any(|line| line.starts_with("instance-free"));
+    let log = world.engine.take();
+    assert!(log.contains(&unbind) && !freed(&log), "{log:?}");
+    assert_eq!(group_schedule(&mut world, [1, 0, 0]), 0);
+    let log = world.engine.take();
+    assert!(log.contains(&unbind) && freed(&log), "{log:?}");
+}
+
+/// The retry of a start whose submission timed out binds and enables nothing, so a delayed member
+/// that can't be scheduled yet does not stop it.
+#[test]
+fn the_retry_of_a_start_does_not_check_the_other_delayed_channels() {
+    for retry in [CH2, CH0, TSG] {
+        let mut world = World::new();
+        world.compute_group(TSG, SHARE);
+        let workload = ChannelParams::workload(0, 0, SHARE);
+        assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+        bind_context(&mut world, CH0);
+        assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+        assert_eq!(world.channel(TSG, CH1, &delayed_params(1, SHARE)).0, 0);
+        assert_eq!(world.channel(TSG, CH2, &delayed_params(2, SHARE)).0, 0);
+        bind_context(&mut world, CH2);
+        failing(&mut world, "runlist-submit", |world| {
+            assert_eq!(channel_schedule(world, CH2, [1, 0, 0]), 0x65);
+        });
+        world.engine.take();
+        let result = if retry == TSG {
+            world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0
+        } else {
+            channel_schedule(&mut world, retry, [1, 0, 0])
+        };
+        assert_eq!(result, 0, "{retry:x}");
+        let [_, _, submit] = start_of(&world, CH2);
+        assert_eq!(steps(&mut world), [submit], "{retry:x}");
+        let refused = status::INVALID_STATE.0;
+        assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), refused);
+    }
+}
+
+/// A recovery that can't unbind one member confirms the others. The teardown of that member then
+/// ends the block for the delayed channel.
+#[test]
+fn a_recovery_only_blocks_for_the_member_that_it_could_not_unbind() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    let joined = ChannelParams::workload(1, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH2, &delayed_params(2, 0)).0, 0);
+    assert_eq!(world.id(CH0), 0);
+    failing(&mut world, "unbind ch=0", recover);
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH2, [1, 0, 0]), 0);
+    assert!(steps(&mut world).is_empty());
+    assert_eq!(world.free(CH0), 0);
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH2, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH2));
+}
+
+/// The group schedule judges the runlist that it gives to a member, not the one that an emptied
+/// group left in the member's record.
+#[test]
+fn a_group_schedule_checks_the_runlist_that_it_gives() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    let copy = record(&world, CH0).runlist;
+    recover(&mut world);
+    assert_eq!(world.free(CH0), 0);
+    let joined = ChannelParams::workload(1, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
+    assert!(!record(&world, CH1).runlist_set);
+    world.engine.take();
+    assert_eq!(
+        group_schedule(&mut world, [1, 0, 0]),
+        status::INVALID_STATE.0
+    );
+    assert!(steps(&mut world).is_empty());
+    bind_context(&mut world, CH1);
+    assert_eq!(group_schedule(&mut world, [1, 0, 0]), 0);
+    assert_ne!(record(&world, CH1).runlist, copy);
+}
+
+/// While the submission of a start is still to confirm, bSkipEnable alone submits the runlist
+/// again (SD-103). The forms without a submission are refused and change nothing.
+#[test]
+fn a_skip_enable_form_repeats_a_submission_that_timed_out() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    failing(&mut world, "runlist-submit", |world| {
+        assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), 0x65);
+    });
+    let [_, _, submit] = start_of(&world, CH1);
+    world.engine.take();
+    for (form, answer) in [
+        ([1, 1, 1], status::INVALID_ARGUMENT),
+        ([1, 1, 0], status::NOT_SUPPORTED),
+        ([0, 0, 0], status::NOT_SUPPORTED),
+    ] {
+        assert_eq!(channel_schedule(&mut world, CH1, form), answer.0);
+        assert!(steps(&mut world).is_empty(), "{form:?}");
+    }
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 1]), 0);
+    assert_eq!(steps(&mut world), [submit]);
+    // The group runs now.
+    let invalid = status::INVALID_ARGUMENT.0;
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 1, 1]), invalid);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 1]), 0);
+    assert!(steps(&mut world).is_empty());
+}
+
+/// The fence of a GR reset is for the runlist that the group gets. An emptied copy group still has
+/// its old runlist in the record, and its new graphics channel moves it to runlist 0.
+#[test]
+fn a_group_that_moves_to_the_graphics_runlist_waits_for_the_gr_reset() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    recover(&mut world);
+    assert_eq!(world.free(CH0), 0);
+    world.engine.gr_reset = true;
+    let joined = ChannelParams::workload(1, 0, 0);
+    assert_eq!(world.channel(COPY_TSG, CH1, &joined).0, 0);
+    bind_context(&mut world, CH1);
+    world.engine.take();
+    let busy = status::BUSY_RETRY.0;
+    assert_eq!(group_schedule(&mut world, [1, 0, 0]), busy);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), busy);
+    assert!(steps(&mut world).is_empty());
+    world.engine.gr_reset = false;
+    assert_eq!(group_schedule(&mut world, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start_of(&world, CH1));
+    assert_eq!(record(&world, CH1).runlist, 0);
+}
+
+/// The start of `CH1` failed and its undo could not unbind it: no runlist lists it, but it is bound.
+/// A recovery that can't unbind it either keeps `CH2` off until its teardown is confirmed.
+#[test]
+fn a_member_that_is_only_bound_blocks_the_group_after_a_recovery() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    assert_eq!(world.channel(COPY_TSG, CH2, &delayed_params(2, 0)).0, 0);
+    failing(&mut world, "enable|unbind", |world| {
+        assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), 0x65);
+    });
+    let left = record(&world, CH1);
+    assert!(left.bound && !left.on_runlist);
+    failing(&mut world, "unbind", |world| {
+        recover(world);
+        assert_eq!(world.free(CH0), 0);
+    });
+    // The teardown of `CH0` alone does not end the block.
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH2, [1, 0, 0]), 0);
+    let start = start_of(&world, CH2);
+    let log = steps(&mut world);
+    assert!(!log.contains(&start[0]), "{log:?}");
+    assert_eq!(world.free(CH1), 0);
+    world.engine.take();
+    assert_eq!(channel_schedule(&mut world, CH2, [1, 0, 0]), 0);
+    assert_eq!(steps(&mut world), start);
+}
+
+/// A free whose preempt timed out does not release the instance. The schedule of the next channel
+/// submits a runlist without the freed one, but the group can still be on the GPU: the instance
+/// stays until a preempt is confirmed.
+#[test]
+fn a_successors_schedule_keeps_the_instance_of_a_channel_whose_preempt_failed() {
+    let mut world = delayed_copy_channel_in_a_running_group();
+    let freed = format!("instance-free ch={:x}", world.id(CH0));
+    let unbind = format!("unbind ch={:x}", world.id(CH0));
+    failing(&mut world, "preempt", |world| {
+        assert_eq!(world.free(CH0), 0);
+        channel_schedule(world, CH1, [1, 0, 0]);
+        let log = world.engine.take();
+        assert!(log.iter().any(|line| line.starts_with("runlist-submit")));
+        assert!(!log.contains(&unbind), "{log:?}");
+        assert!(!log.iter().any(|line| line.starts_with(&freed)), "{log:?}");
+    });
+    // The next submission on the runlist finds the preempt confirmed.
+    assert_eq!(world.free(CH1), 0);
+    let log = world.engine.take();
+    let at = |step: &str| log.iter().rposition(|line| line.starts_with(step));
+    let preempt = log.iter().position(|line| line.starts_with("preempt"));
+    assert!(preempt.is_some() && preempt < at(&unbind), "{log:?}");
+    assert!(at(&unbind) < at(&freed), "{log:?}");
+}
+
+/// A group is on one runlist. While a freed member can still be on the old one, a delayed channel
+/// does not start on another. The schedule that can retire that member then starts it.
+#[test]
+fn a_delayed_channel_waits_until_the_group_left_its_old_runlist() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    let (copy, freed) = (record(&world, CH0).runlist, world.id(CH0));
+    failing(&mut world, "runlist-submit", |world| {
+        assert_eq!(world.free(CH0), 0);
+        assert_eq!(world.channel(COPY_TSG, CH1, &delayed_params(1, 0)).0, 0);
+        bind_context(world, CH1);
+        world.engine.take();
+        let busy = status::BUSY_RETRY.0;
+        assert_eq!(channel_schedule(world, CH1, [1, 0, 0]), busy);
+    });
+    let retry = [format!("runlist-submit rl={copy:x}")];
+    assert_eq!(steps(&mut world), retry);
+    assert!(record(&world, CH1).flag_3b0);
+    assert_eq!(channel_schedule(&mut world, CH1, [1, 0, 0]), 0);
+    assert_ne!(record(&world, CH1).runlist, copy);
+    let log = steps(&mut world);
+    assert_eq!(log[..1], retry);
+    assert_eq!(log[1], format!("disable ch={:x}", world.id(CH1)));
+    assert!(log[2].starts_with("preempt"), "{log:?}");
+    assert_eq!(log[3], format!("unbind ch={freed:x}"));
+    assert_eq!(log[4..], start_of(&world, CH1));
 }

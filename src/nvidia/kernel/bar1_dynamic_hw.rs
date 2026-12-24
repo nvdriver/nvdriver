@@ -210,7 +210,7 @@ impl DynamicBar1Hw {
         }
         let existing = io.read64_checked(pde1_entry_addr)?;
         if (existing & 0x7) == 2 {
-            // Reuse a pre-allocated MMU v2 `PDE0` (`bar1_setup::Space::init` or `Ga10xMem::bar1_identity`).
+            // Reuse a pre-allocated MMU v2 `PDE0` (`bar1_setup::Space::init` or `ga10x_mem::bar1_identity`).
             let addr = ((existing >> 8) & ((1u64 << 46) - 1)) << 12;
             if addr == 0 {
                 return Err(status::INVALID_STATE);
@@ -717,6 +717,22 @@ impl DynamicBar1Hw {
         allow_discontig: bool,
         out_extents: &mut KernelVec<Extent>,
     ) -> Result<u64, NvStatus> {
+        self.map_with_on_hw_failure(io, extents, read_only, allow_discontig, out_extents, |_| {})
+    }
+
+    /// Same as [`Self::map`], but invokes `on_hw_failure(io)` immediately before
+    /// `rollback_hw` runs on an `install_op` or `invalidate_bar1` error so callers can
+    /// snapshot live hardware registers before rollback overwrites `VF_MMU_INVALIDATE`.
+    #[inline(never)]
+    pub(crate) fn map_with_on_hw_failure<I: DynBar1Io>(
+        &mut self,
+        io: &mut I,
+        extents: &[(u64, u64)],
+        read_only: bool,
+        allow_discontig: bool,
+        out_extents: &mut KernelVec<Extent>,
+        on_hw_failure: impl FnOnce(&I),
+    ) -> Result<u64, NvStatus> {
         out_extents.clear();
         if !self.is_active() || !io.hw_live() {
             return Err(status::NOT_SUPPORTED);
@@ -764,11 +780,13 @@ impl DynamicBar1Hw {
             for i in 0..op_count {
                 let op = self.scratch_ops.as_slice()[i];
                 if let Err(err) = self.install_op(io, op) {
+                    on_hw_failure(io);
                     self.rollback_hw(io, cookie, i + 1, out_extents);
                     return Err(err);
                 }
             }
             if let Err(err) = io.invalidate_bar1(self.pde3) {
+                on_hw_failure(io);
                 self.rollback_hw(io, cookie, op_count, out_extents);
                 return Err(err);
             }
@@ -1144,6 +1162,55 @@ mod tests {
     }
 
     #[test]
+    fn small_bar1_below_client_heap_maps_client_pages_above_the_static_prefix() {
+        const PDE3: u64 = 0x1_fc00_0000;
+        const PDE1: u64 = 0x061f_c000;
+        const PDE0: u64 = 0x061f_e000;
+        const STATIC_END: u64 = 2 << 20; // minimum static prefix only
+        const APERTURE: u64 = 64 << 20; // CMP 50HX 64 MiB PCI BAR1
+
+        let mut io = CellMockBar1Io::new(PDE1, PDE0, STATIC_END >> 21);
+        let mut hw = DynamicBar1Hw::new();
+        hw.init_range(PDE3, PDE1, STATIC_END, APERTURE, true)
+            .expect("init small-BAR1 dynamic BAR1");
+        assert!(hw.is_active());
+        assert_eq!(hw.va_start(), STATIC_END);
+        assert_eq!(hw.va_end(), 0x03ff_0000);
+
+        // First client page of the CMP 50HX heap (0x4a6_0000, above the 64 MiB BAR1): mapped
+        // into dynamic VA space directly above the static prefix.
+        let mut ext = KernelVec::new();
+        let c = hw
+            .map(&mut io, &[(0x4a6_0000, BAR1_PAGE_64K)], false, false, &mut ext)
+            .expect("map client page below BAR1");
+        assert_eq!(ext.len(), 1);
+        assert_eq!(ext.as_slice()[0].base, STATIC_END);
+        assert_eq!(ext.as_slice()[0].last, STATIC_END + BAR1_PAGE_64K - 1);
+
+        // Slot 0 (the single static 2 MiB PD0 entry) stays untouched 1:1; slot 1 holds PT64K.
+        let (want_lo, want_hi) = huge_pde_words(0, false);
+        assert_eq!(io.rd(PDE0), want_lo);
+        assert_eq!(io.rd(PDE0 + 8), want_hi);
+        let slot1 = hw.slots.as_slice()[0];
+        assert_eq!(slot1.slot_key, 1);
+        assert_ne!(slot1.pt64k_phys, 0);
+        assert_eq!(io.rd(slot1.pt64k_phys), leaf_pte(0x4a6_0000, false));
+        assert!(hw.has_pinned_vram());
+
+        hw.unmap(&io, c);
+        assert!(!hw.has_pinned_vram());
+        assert_eq!(io.rd(PDE0 + 16), BAR1_SPARSE_ENTRY);
+        assert_eq!(io.rd(PDE0 + 24), 0);
+        let mut want_freed = io.allocated_pages.clone();
+        want_freed.sort();
+        hw.teardown_and_free(&mut io, true);
+        let mut got_freed = io.freed_pages.clone();
+        got_freed.sort();
+        assert_eq!(got_freed, want_freed);
+        ext.clear_and_free();
+    }
+
+    #[test]
     fn teardown_if_restored_retains_owned_pde0_until_parent_links_removed() {
         const PDE3: u64 = 0x0100_0000;
         const PDE1: u64 = 0x0100_2000;
@@ -1202,6 +1269,170 @@ mod tests {
         let mut got = io.freed_pages.clone();
         got.sort();
         assert_eq!(got, want);
+        ext.clear_and_free();
+    }
+
+    struct SnapshotMockBar1Io {
+        inner: CellMockBar1Io,
+        fail_first_inv: bool,
+        fail_first_write: bool,
+        write_calls: core::cell::Cell<u32>,
+        inv_calls: core::cell::Cell<u32>,
+        inv_reg: core::cell::Cell<u32>,
+        events: core::cell::RefCell<Vec<&'static str>>,
+    }
+
+    impl SnapshotMockBar1Io {
+        fn new(pde1: u64, pde0: u64, static_slots: u64) -> Self {
+            Self {
+                inner: CellMockBar1Io::new(pde1, pde0, static_slots),
+                fail_first_inv: false,
+                fail_first_write: false,
+                write_calls: core::cell::Cell::new(0),
+                inv_calls: core::cell::Cell::new(0),
+                inv_reg: core::cell::Cell::new(0),
+                events: core::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl DynBar1Io for SnapshotMockBar1Io {
+        fn hw_live(&self) -> bool {
+            self.inner.hw_live()
+        }
+
+        fn read64_checked(&self, phys: u64) -> Result<u64, NvStatus> {
+            self.inner.read64_checked(phys)
+        }
+
+        fn write64_checked(&self, phys: u64, value: u64) -> Result<(), (NvStatus, bool)> {
+            let n = self.write_calls.get();
+            self.write_calls.set(n + 1);
+            if self.fail_first_write && n == 0 {
+                self.inv_reg.set(0xDEAD_0002);
+                self.events.borrow_mut().push("write_err");
+                return Err((status::INVALID_STATE, false));
+            }
+            self.inner.write64_checked(phys, value)
+        }
+
+        fn alloc_pt_page(&mut self) -> Option<u64> {
+            self.inner.alloc_pt_page()
+        }
+
+        fn free_pt_page(&mut self, phys: u64) {
+            self.inner.free_pt_page(phys);
+        }
+
+        fn invalidate_bar1(&self, pde3: u64) -> Result<(), NvStatus> {
+            let n = self.inv_calls.get();
+            self.inv_calls.set(n + 1);
+            if self.fail_first_inv && n == 0 {
+                self.inv_reg.set(0xDEAD_0001);
+                self.events.borrow_mut().push("inv_err");
+                return Err(status::TIMEOUT);
+            }
+            self.inv_reg.set(0);
+            self.events.borrow_mut().push("inv_ok");
+            self.inner.invalidate_bar1(pde3)
+        }
+    }
+
+    #[test]
+    fn map_with_on_hw_failure_runs_before_rollback_on_invalidate_error() {
+        const PDE3: u64 = 0x1_fc00_0000;
+        const PDE1: u64 = 0x061f_c000;
+        const PDE0: u64 = 0x061f_e000;
+        const STATIC_END: u64 = 2 << 20;
+        const APERTURE: u64 = 64 << 20;
+        const PROBE_PHYS: u64 = 0x4a6_0000;
+
+        let mut io = SnapshotMockBar1Io::new(PDE1, PDE0, STATIC_END >> 21);
+        io.fail_first_inv = true;
+        let mut hw = DynamicBar1Hw::new();
+        hw.init_range(PDE3, PDE1, STATIC_END, APERTURE, true)
+            .expect("init_range");
+
+        let mut ext = KernelVec::new();
+        let mut seen_inv = None;
+        let mut seen_pte = None;
+        let res = hw.map_with_on_hw_failure(
+            &mut io,
+            &[(PROBE_PHYS, BAR1_PAGE_64K)],
+            false,
+            false,
+            &mut ext,
+            |io| {
+                io.events.borrow_mut().push("on_hw_failure");
+                seen_inv = Some(io.inv_reg.get());
+                seen_pte = io.inner.allocated_pages.iter().find_map(|&p| {
+                    let v = io.inner.rd(p);
+                    (v == leaf_pte(PROBE_PHYS, false)).then_some(v)
+                });
+            },
+        );
+        assert_eq!(res, Err(status::TIMEOUT));
+        assert_eq!(seen_inv, Some(0xDEAD_0001));
+        assert_eq!(seen_pte, Some(leaf_pte(PROBE_PHYS, false)));
+        assert_eq!(*io.events.borrow(), ["inv_err", "on_hw_failure", "inv_ok"]);
+        assert_eq!(io.inv_reg.get(), 0);
+        assert_eq!(io.inner.rd(PDE0 + 16), BAR1_SPARSE_ENTRY);
+        assert!(!hw.has_pinned_vram());
+        hw.teardown_and_free(&mut io, true);
+        ext.clear_and_free();
+    }
+
+    #[test]
+    fn map_with_on_hw_failure_runs_before_rollback_on_install_error_and_skips_on_success() {
+        const PDE3: u64 = 0x1_fc00_0000;
+        const PDE1: u64 = 0x061f_c000;
+        const PDE0: u64 = 0x061f_e000;
+        const STATIC_END: u64 = 2 << 20;
+        const APERTURE: u64 = 64 << 20;
+        const PROBE_PHYS: u64 = 0x4a6_0000;
+
+        let mut io = SnapshotMockBar1Io::new(PDE1, PDE0, STATIC_END >> 21);
+        io.fail_first_write = true;
+        let mut hw = DynamicBar1Hw::new();
+        hw.init_range(PDE3, PDE1, STATIC_END, APERTURE, true)
+            .expect("init_range");
+
+        let mut ext = KernelVec::new();
+        let mut seen_inv = None;
+        let res = hw.map_with_on_hw_failure(
+            &mut io,
+            &[(PROBE_PHYS, BAR1_PAGE_64K)],
+            false,
+            false,
+            &mut ext,
+            |io| {
+                io.events.borrow_mut().push("on_hw_failure");
+                seen_inv = Some(io.inv_reg.get());
+            },
+        );
+        assert_eq!(res, Err(status::INVALID_STATE));
+        assert_eq!(seen_inv, Some(0xDEAD_0002));
+        assert_eq!(
+            *io.events.borrow(),
+            ["write_err", "on_hw_failure", "inv_ok"]
+        );
+        assert_eq!(io.inv_reg.get(), 0);
+        assert!(!hw.has_pinned_vram());
+
+        io.events.borrow_mut().clear();
+        let cookie = hw
+            .map_with_on_hw_failure(
+                &mut io,
+                &[(PROBE_PHYS, BAR1_PAGE_64K)],
+                false,
+                false,
+                &mut ext,
+                |_| panic!("success must not invoke on_hw_failure"),
+            )
+            .expect("map succeeds once writes recover");
+        assert_eq!(*io.events.borrow(), ["inv_ok"]);
+        hw.unmap(&io, cookie);
+        hw.teardown_and_free(&mut io, true);
         ext.clear_and_free();
     }
 }

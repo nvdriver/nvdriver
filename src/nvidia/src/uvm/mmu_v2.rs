@@ -953,12 +953,29 @@ mod tests {
         for f in ["    fn write_pte_2m(", "    fn write_pte_4k("] {
             let write = body(node, f);
             assert!(
-                write.contains("self.vid_lost") && write.contains("ga10x_kind(pte, self.v3)"),
+                write.contains("self.vid_lost") && write.contains("self.convert_leaf_pte(pte)"),
                 "{f}"
             );
             assert!(!write.contains("self.gpu_id"), "{f}");
         }
-        assert!(body(node, "    fn write64(").contains("area.generation == page.vid_gen"));
+        let convert = body(node, "    fn convert_leaf_pte(");
+        assert!(convert.contains("ga10x_kind(raw, self.v3)") && !convert.contains("self.gpu_id"));
+        let vid_area = body(node, "    fn vid_write_area(");
+        assert!(
+            vid_area.contains("area.generation == page.vid_gen")
+                && vid_area.contains(
+                    "!rmapi_lock_held() || vid_generation(self.gpu_id) == Some(page.vid_gen)"
+                )
+        );
+        let with_vid = body(node, "    fn with_vid_write(");
+        assert!(with_vid.contains(".vid_write_area("), "with_vid_write");
+        for f in [
+            "    fn write64(",
+            "    fn write64_batch(",
+            "    fn zero64_batch(",
+        ] {
+            assert!(body(node, f).contains(".with_vid_write("), "{f}");
+        }
 
         // the trees drop their video memory tables before GA10x tears the allocator down
         let ga10x = include_str!("../../kernel/ga10x.rs");
