@@ -1293,11 +1293,24 @@ a new entry starts at SD-26.
   `0x2080014b` takes the version from the object's first block alone: it answers when only a later block is damaged or
   missing, and answers `OBJECT_NOT_FOUND` when the first one is. Of two current blocks for the same part it checks only
   the checksums, compares sequence bytes modulo 256, and skips both when neither is good.
-- **Why:** the scan needs no VBIOS walk and no register write, and the existing P100 answers stay as they are.
+  `0x20801322` on GV100 reports what the last activation read. Stock (`_nv037253rm`) also keeps a list that it loaded,
+  but after a failed read every call tries again, unless the object was found missing. Without an activation the
+  answer is 0x56: with `runtime_engines=0` a device node opens all the same, where stock starts the GPU or fails the
+  open. It is 0x56 too when the page allocator refuses the list, which fails the activation; stock's control asks only
+  the InfoROM. For a list whose size word is too small, nvdriver answers 0x25 also when the flash lacks the rest of
+  the list (stock: the reader's status, which can be 0x1f) or the size is below 8 and the version unknown (stock:
+  0x56). With a known version it answers 0x56, and stock 0x25, for a size word from 1,537 to 32,768 when the flash
+  holds that much, and for one from 1,426 to 1,536 when the last block reaches past byte 1,536. Above 32,768 both
+  answer 0x56. A list with pages in a flat `ROM` directory is used first; stock reads none.
+- **Why:** the scan needs no VBIOS walk and no register write, and the existing P100 answers stay as they are. The
+  retired pages are read when the page allocator needs them, into a buffer larger than any known list (1,292 bytes).
 - **Stock's likely reason:** guess: the record is authoritative when the flash holds more than one image.
 - **Suspect it when:** `nvidia-smi -q` shows no serial number or image version on a board where stock shows them, shows
-  another image's data, or shows N/A for the image version or a version for an object where stock reports an error.
-- **Code:** `src/nvidia/src/gpu/gp100_inforom.rs` (`find_area`, `newer`, `collect_versions`),
+  another image's data, or shows N/A for the image version or a version for an object where stock reports an error, or
+  the retired pages of a GV100 stay unknown until the next activation after one failed read, or with
+  `runtime_engines=0`.
+- **Code:** `src/nvidia/src/gpu/gp100_inforom.rs` (`find_area`, `newer`, `collect_versions`, `read_pbl_into`),
+  `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`),
   `src/nvidia/src/rmapi/nvml_ctrl.rs` (`gp100_inforom_image_version`, `gp100_oem_board_info`).
 - **Status:** open.
 

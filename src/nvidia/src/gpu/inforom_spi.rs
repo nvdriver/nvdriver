@@ -439,7 +439,7 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
     scratch: &mut InfoRomScanScratch,
 ) {
     scratch.info.clear();
-    scratch.pbl.count = 0;
+    scratch.pbl.clear();
     let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut scratch.dir_buf) {
         Some(v) => v,
         None => return,

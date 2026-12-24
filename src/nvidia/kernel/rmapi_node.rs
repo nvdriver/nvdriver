@@ -3765,14 +3765,19 @@ unsafe fn apply_live_inforom_retired_pages(
             use nv_rs_core::gpu::registers::RegisterIo;
             regs.read32(addr as u32).ok()
         };
+        // Stock reads the list only from this file system, so this result is the one to report. It
+        // stays until the next activation (stock divergence SD-104).
+        scratch.pbl.clear();
         if let Some(len) =
             nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, &mut scratch.obj_buf)
+            && let Err(refused) =
+                nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
+                    &scratch.obj_buf[..len],
+                    false,
+                    &mut scratch.pbl,
+                )
         {
-            let _ = nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
-                &scratch.obj_buf[..len],
-                false,
-                &mut scratch.pbl,
-            );
+            scratch.pbl.status = refused;
         }
     }
     let count = scratch
@@ -3793,9 +3798,9 @@ unsafe fn apply_live_inforom_retired_pages(
             .map_err(|_| nv_rs_core::rmapi::system::ENOMEM)
     };
     // The same entries answer FB_GET_OFFLINED_PAGES (0x20801322) for this GPU, but only pages
-    // that the allocator now excludes. Without entries the control keeps its zero reply.
+    // that the allocator now excludes (stock divergence SD-104).
     if excluded.is_err() {
-        scratch.pbl.count = 0;
+        scratch.pbl.clear();
     }
     node.gpus.set_pbl_entries(gpu_id, &scratch.pbl);
     excluded
@@ -3834,9 +3839,25 @@ fn flash_inforom_is_published_only_for_a_file_system_that_was_read() {
     assert_eq!(refresh(p100_sxm2, &area), None);
 }
 
+/// A PROM image whose flash file system, with its area at 0x1000, holds `list` as its `PBL` object
+/// in blocks from 0x1080 on, or no object for an empty slice. The length is a multiple of 0x70.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+fn flash_image_with_pbl(list: &[u8]) -> std::vec::Vec<u8> {
+    let mut prom = std::vec![0u8; 0x1800];
+    prom[0x1000..0x100c].copy_from_slice(b"JFFS\x02\0\0\0\0\x08\0\0");
+    for (index, chunk) in list.chunks(0x70).enumerate() {
+        let block = &mut prom[0x1080 + index * 0x80..][..0x80];
+        block[..8].copy_from_slice(&[6, b'P', b'B', b'L', (index * 0x70) as u8, 0, 0x70, 1]);
+        block[16..].copy_from_slice(chunk);
+        block[8] = block.iter().fold(0u8, |sum, &b| sum.wrapping_sub(b));
+    }
+    prom
+}
+
 /// The retired-page list of the flash file system reaches the GPU also when flash words look like
-/// register errors. A failed PCI read gives no list, and neither does a size word that is not the
-/// size of the list's version, whether the block checksum covers it or state bit 3 waives the check.
+/// register errors. A read that ends without a list gives none and leaves the status that stock
+/// returns for it, whatever the activation before it found. A size word that is not the size of the
+/// list's version counts as such, whether the block checksum covers it or state bit 3 waives it.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
@@ -3859,50 +3880,86 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
     list[171..175].copy_from_slice(&0x2_3456u32.to_le_bytes());
     list[176..180].copy_from_slice(&ERROR_WORD);
     // One such word is in the list, one where the search looks for the area at 0x1000.
-    let mut prom = std::vec![0u8; 0x1800];
-    prom[0x80..0x84].copy_from_slice(&ERROR_WORD);
-    prom[0x1000..0x100c].copy_from_slice(b"JFFS\x02\0\0\0\0\x08\0\0");
-    for (index, chunk) in list.chunks(0x70).enumerate() {
-        let block = &mut prom[0x1080 + index * 0x80..][..0x80];
-        block[..8].copy_from_slice(&[6, b'P', b'B', b'L', (index * 0x70) as u8, 0, 0x70, 1]);
-        block[16..].copy_from_slice(chunk);
-        block[8] = block.iter().fold(0u8, |sum, &b| sum.wrapping_sub(b));
-    }
-    // The size word of the list says 335 bytes instead of 336.
-    let mut short = prom.clone();
-    short[0x1095] -= 1;
-    let mut unchecked = short.clone();
-    short[0x1088] += 1;
+    let flash = |list: &[u8]| {
+        let mut prom = flash_image_with_pbl(list);
+        prom[0x80..0x84].copy_from_slice(&ERROR_WORD);
+        prom
+    };
+    let changed = |bytes: &[(usize, u8)]| {
+        let mut list = list;
+        for &(at, value) in bytes {
+            list[at] = value;
+        }
+        flash(&list)
+    };
+    let prom = flash(&list);
+    let mut unchecked = prom.clone();
+    unchecked[0x1095] -= 1;
     unchecked[0x1080] |= 8;
+    let mut damaged = [prom.clone(), prom.clone()];
+    damaged[0][0x10a0] ^= 1;
+    damaged[1][0x1120] ^= 1;
+    let mut missing_block = prom.clone();
+    missing_block[0x1100..0x1180].fill(0xff);
+    let page = (0, Some((1, 0x1_2345, 0x2_3456)));
+    let (not_read, invalid) = ((0x56, None), (0x25, None));
+    let images = [
+        ("no file system", std::vec![0xff; 0x1800], not_read),
+        ("no list", flash(&[]), not_read),
+        ("damaged first block", damaged[0].clone(), not_read),
+        ("damaged later block", damaged[1].clone(), not_read),
+        ("missing later block", missing_block, not_read),
+        ("unknown version", changed(&[(4, 2)]), not_read),
+        ("size 0", changed(&[(5, 0), (6, 0)]), not_read),
+        ("size past the blocks", changed(&[(6, 2)]), not_read),
+        ("size of 335", changed(&[(5, 0x4f)]), invalid),
+        ("size of 335, unchecked", unchecked, invalid),
+        ("size of 7", changed(&[(5, 7), (6, 0)]), invalid),
+        ("size of 8", changed(&[(5, 8), (6, 0)]), invalid),
+        ("wrong tag", changed(&[(0, b'X')]), invalid),
+        ("empty list", changed(&[(9, 0)]), (0, None)),
+    ];
     // SAFETY: the test owns the node and, with the engine pool lock, the scan scratch; the images
     // outlive their use by the fixture.
     unsafe {
         let pci = fixture_pci_create();
         fixture_mmio_enable();
         fixture_prom_set(prom.as_ptr(), prom.len());
+        // The InfoROM steps of an activation, then the status and the list that it leaves.
         let apply = || {
-            (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).pbl.count = 0;
             let node = &mut *test_node.node;
+            populate_live_inforom(pci, &mut node.gpus.facts_mut(gpu_id).unwrap().props);
             let applied = apply_live_inforom_retired_pages(node, gpu_id, true, pci, true);
             assert_eq!(applied, Ok(()));
-            node.gpus
-                .pbl_entries(gpu_id)
-                .map(|list| (list.count, list.ecc_on[0], list.ecc_off[0]))
+            let list = node.gpus.pbl_entries(gpu_id);
+            (
+                node.gpus.pbl_status(gpu_id).0,
+                list.map(|list| (list.count, list.ecc_on[0], list.ecc_off[0])),
+            )
         };
-        let read = apply();
-        let wrong_size = [&short, &unchecked].map(|image| {
+        // Each image after a good list, and the good list after each image.
+        let mut results = std::vec![apply()];
+        for (_, image, _) in &images {
             fixture_prom_set(image.as_ptr(), image.len());
-            apply()
-        });
-        fixture_prom_set(prom.as_ptr(), prom.len());
+            results.push(apply());
+            fixture_prom_set(prom.as_ptr(), prom.len());
+            results.push(apply());
+        }
         fixture_mmio_fail_read(0x30_0000);
         let failed = apply();
+        // An empty list of the flat scan does not stand in for the list that could not be read.
+        (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).pbl.status = nv_rs_abi::NvStatus::OK;
+        let node = &mut *test_node.node;
+        assert_eq!(apply_live_inforom_retired_pages(node, gpu_id, true, pci, true), Ok(()));
+        let flat_only = node.gpus.pbl_status(gpu_id).0;
         fixture_prom_set(ptr::null(), 0);
         fixture_mmio_disable();
         fixture_pci_close(pci);
-        assert_eq!(read, Some((1, 0x1_2345, 0x2_3456)));
-        assert_eq!(wrong_size, [None, None]);
-        assert_eq!(failed, None);
+        assert_eq!(results[0], page);
+        for (pair, (name, _, expected)) in results[1..].chunks(2).zip(&images) {
+            assert_eq!(pair, [*expected, page], "{name}");
+        }
+        assert_eq!((failed, flat_only), (not_read, 0x56));
     }
 }
 
@@ -3923,6 +3980,7 @@ fn retired_pages_that_the_allocator_refuses_are_not_published() {
         unsafe {
             let scratch = &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH);
             scratch.pbl = nv_rs_core::gpu::vbios_devinit::PblEntries::EMPTY;
+            scratch.pbl.status = nv_rs_abi::NvStatus::OK;
             scratch.pbl.count = count;
             for index in 0..count {
                 scratch.pbl.ecc_on[index] = 0x1000 + index as u32;
@@ -3933,6 +3991,7 @@ fn retired_pages_that_the_allocator_refuses_are_not_published() {
             let result = apply_live_inforom_retired_pages(node, gpu_id, true, ptr::null_mut(), false);
             nv_rs_test_rmapi_alloc_fails(false);
             let listed = node.gpus.pbl_entries(gpu_id).map(|entries| entries.count);
+            assert_eq!(node.gpus.pbl_status(gpu_id).0 == 0, result.is_ok());
             (result, listed)
         }
     };

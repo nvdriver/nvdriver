@@ -516,11 +516,11 @@ pub fn read_pbl_into(rd32: impl FnMut(u64) -> Option<u32>, buf: &mut [u8; 1536])
     };
     let mut pos = 0usize;
     fill_up_to(buf, &mut pos, 8)?;
-    if buf[0] != b'P' || buf[1] != b'B' || buf[2] != b'L' {
-        return None;
-    }
+    // A size of 0 is refused here, as in stock's version lookup (`_nv037095rm`). The upper limit is
+    // that of `buf`; stock's is 32,768 (stock divergence SD-104). A wrong tag or any other wrong size
+    // is for the parser, which gives it another status.
     let obj_len = usize::from(crate::le::idx::u16(buf, 5));
-    if obj_len < 16 || obj_len > buf.len() {
+    if obj_len == 0 || obj_len > buf.len() {
         return None;
     }
     fill_up_to(buf, &mut pos, obj_len)?;
