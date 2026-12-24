@@ -337,7 +337,8 @@ fn gv100_preos_image_starts_like_devinit_but_is_left_running() {
         assert_eq!(run(&mut io, &mut PmuState::default(), true), Ok(None));
         assert!(io.trace.is_empty(), "{key}: {:?}", io.trace);
     }
-    // Whatever access fails, the launch ends there and `run` finds the caller's flags unchanged.
+    // Whatever call fails, `run` finds the caller's flags unchanged and the launch ends there. Only the
+    // section of the halt request is still closed; the one of the scrub wait (it reads 0x10a040 first) is not.
     let slow = |cut_at| {
         let mut io = gp104_cold_pmu();
         io.reads.insert(0x80, vec![0x70]);
@@ -349,14 +350,24 @@ fn gv100_preos_image_starts_like_devinit_but_is_left_running() {
     run(&mut whole, &mut PmuState::default(), false).unwrap();
     // The reset is asserted although the caller's flag says light-secure.
     assert!(whole.trace.contains(&"w:10a3c0:1".to_string()));
-    let mut kinds = std::collections::BTreeSet::new();
+    let (mut kinds, mut closed) = (std::collections::BTreeSet::new(), 0);
     for (at, entry) in whole.trace.iter().enumerate() {
         kinds.insert(entry.split(':').next().unwrap());
         let mut io = slow(Some(at));
         let failed = run(&mut io, &mut PmuState::default(), false);
         assert_eq!(failed, Err(Error::Provider(CUT)), "{at} {entry}");
-        assert_eq!(io.trace, whole.trace[..at]);
+        let mut want = whole.trace[..at].to_vec();
+        let section = want.iter().rposition(|done| done.starts_with("gs:"));
+        let halt = |begin: usize| {
+            want[begin] == "gs:1" && !whole.trace[begin + 1].starts_with("r:10a040:")
+        };
+        if section.is_some_and(halt) && entry != "gs:0" {
+            closed += 1;
+            want.push("gs:0".to_string());
+        }
+        assert_eq!(io.trace, want, "{at} {entry}");
     }
+    assert_ne!(closed, 0);
     assert_eq!(
         Vec::from_iter(kinds),
         ["fs", "gs", "r", "rf", "t", "tc", "ts", "w"]

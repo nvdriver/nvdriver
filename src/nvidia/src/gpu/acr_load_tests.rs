@@ -32,7 +32,7 @@ pub(crate) struct Model {
     pub(crate) checks: Vec<u32>,
     pub(crate) inputs: BTreeMap<String, String>,
     pub(crate) trace: Vec<String>,
-    /// The call that would add this trace entry fails with `CUT` and adds none.
+    /// The call that would add this trace entry fails with `CUT` and adds none. Later calls work again.
     pub(crate) cut_at: Option<usize>,
     pub(crate) allocations: Vec<Allocation>,
     pub(crate) addresses: Vec<u64>,
@@ -52,9 +52,12 @@ pub(crate) struct Model {
 pub(crate) const CUT: NvStatus = NvStatus(0xffff);
 
 impl Model {
-    fn cut(&self) -> Result<(), NvStatus> {
+    fn cut(&mut self) -> Result<(), NvStatus> {
         match self.cut_at {
-            Some(at) if at == self.trace.len() => Err(CUT),
+            Some(at) if at == self.trace.len() => {
+                self.cut_at = None;
+                Err(CUT)
+            }
             _ => Ok(()),
         }
     }
