@@ -1368,8 +1368,8 @@ void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
     block->invalidating++;
     while (!nv_rs_uvm_hmm_retire_pass(block, first, last)) {
         if (nv_rs_uvm_hmm_gpu_ending(block->gpu_id)) {
-            pr_warn_ratelimited("nvidia_rs: UVM: HMM invalidate: GPU %x is ending; its pages stay held until its DMA is confirmed stopped\n",
-                                block->gpu_id);
+            pr_err_ratelimited("nvidia_rs: UVM: HMM invalidate: GPU %x is ending; pages kept until its DMA stop is confirmed\n",
+                               block->gpu_id);
             break;
         }
         nv_rs_hmm_unlock();
