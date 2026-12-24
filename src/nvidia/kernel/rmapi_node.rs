@@ -4074,9 +4074,10 @@ unsafe fn apply_gv100_retired_pages(
         populate_live_inforom(pci, &mut f.props);
         // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
         // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
-        let mut ecc_ctl = 0u32;
-        let _ = nv_rs_pci_read32(pci, 0x9a_050c, &mut ecc_ctl);
-        if (ecc_ctl >> 20) != 0xbad && ecc_ctl != u32::MAX {
+        if let Ok(ecc_ctl) = crate::rmapi_engine::pci_read32_checked(pci, 0x9a_050c)
+            && (ecc_ctl >> 20) != 0xbad
+            && ecc_ctl != u32::MAX
+        {
             f.ecc_enabled = (ecc_ctl & 1) != 0;
         }
         let ecc_enabled = f.ecc_enabled;
@@ -4261,6 +4262,9 @@ fn retired_pages_are_read_from_flash_words_that_look_like_register_errors() {
         let empty = &images.last().unwrap().1;
         let empty_then_unread = [apply(empty), apply(&images[0].1)];
         let first_of_two = [apply(&prom), apply(&other_page)];
+        fixture_mmio_fail_read(0x9a_050c);
+        apply(&prom);
+        assert!((*test_node.node).gpus.facts_mut(gpu_id).unwrap().ecc_enabled);
         fixture_mmio_fail_read(0x30_0000);
         let failed_later = apply(&prom);
         replace_gpu();
