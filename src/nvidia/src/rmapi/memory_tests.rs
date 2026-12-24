@@ -58,6 +58,7 @@ impl<const C: usize, const R: usize> ControlNode<C, R> {
                 status,
                 writable: request.writable,
                 taken: false,
+                created_id: 0,
             }
         });
         let result = self.execute_full_with_file_owner(
@@ -1140,6 +1141,216 @@ fn rusd_shadow_buffer_is_mapped_by_r620_userspace_only() {
         None
     );
     assert!(!node.classes.rusd.r620_caller);
+}
+
+/// `NV_ESC_RM_MAP_MEMORY` returns the 580 caching-type field (`NVOS33_FLAGS_CACHING_TYPE` 25:23, forced to
+/// DEFAULT, `0x300_0000`) to 580 userspace only. 620.85.02 removed the field, so a file that negotiated R620
+/// gets those bits back as it sent them; every other bit (ACCESS, MAPPING) is the same answer. Stock 620.85.02
+/// on a GA102 (ioctl capture of a Vulkan CTS case) returns `0x8000` for a request with flags 0 where nvdriver
+/// returned `0x300_8000`.
+#[test]
+fn map_memory_returns_the_caching_type_to_580_userspace_only() {
+    let (r620, r580) = (0x6200u64, 0x5800u64);
+    let replies = map_memory_replies(
+        b"580.178.04",
+        0,
+        &[(r620, b"620.85.02"), (r580, b"580.178.04")],
+        &[(r620, r620), (r580, r580)],
+    );
+    // system memory maps DIRECT (MAPPING 16:15 = 1) for both; 580 adds the DEFAULT caching type
+    let expected = [
+        (r620, 0, 0x8000),
+        (r620, 1, 0x8001),
+        (r620, 0x380_0000, 0x380_8000),
+        (r620, 0, 0),
+        (r580, 0, 0x300_8000),
+        (r580, 1, 0x300_8001),
+        (r580, 0x380_0000, 0x300_8000),
+        (r580, 0, 0x300_0000),
+    ];
+    assert_eq!(replies, expected);
+}
+
+/// The reply follows the issuing file: a file that negotiated R580 and is registered to an R620 control file
+/// (`NV_ESC_REGISTER_FD`, so the caller is the R620 file's owner) gets the 580 flags, and the reverse gets the
+/// 620 ones.
+#[test]
+fn map_memory_reply_follows_the_issuing_files_negotiation() {
+    let (r620, r580) = (0x6200u64, 0x5800u64);
+    let replies = map_memory_replies(
+        b"580.178.04",
+        0,
+        &[(r620, b"620.85.02"), (r580, b"580.178.04")],
+        &[(r580, r620), (r620, r580)],
+    );
+    assert_eq!(
+        &replies[..2],
+        &[(r580, 0, 0x300_8000), (r580, 1, 0x300_8001)]
+    );
+    assert_eq!(&replies[4..6], &[(r620, 0, 0x8000), (r620, 1, 0x8001)]);
+}
+
+/// A caller that never negotiated keeps the 580 flags even when the driver advertises R620.
+#[test]
+fn map_memory_gives_an_unnegotiated_caller_the_580_flags() {
+    let owner = 0x7000u64;
+    let replies = map_memory_replies(b"620.85.02", 0, &[], &[(owner, owner)]);
+    assert_eq!(
+        &replies[..2],
+        &[(owner, 0, 0x300_8000), (owner, 1, 0x300_8001)]
+    );
+}
+
+/// Another file of the same process that negotiated R620 does not make an unnegotiated issuing file R620.
+#[test]
+fn map_memory_ignores_another_files_negotiation_in_the_same_process() {
+    let (r620, quiet) = (0x6200u64, 0x7000u64);
+    let replies = map_memory_replies(
+        b"580.178.04",
+        4242,
+        &[(r620, b"620.85.02")],
+        &[(quiet, quiet)],
+    );
+    assert_eq!(
+        &replies[..2],
+        &[(quiet, 0, 0x300_8000), (quiet, 1, 0x300_8001)]
+    );
+}
+
+/// Negotiates each `(owner, version)` (every call from process `pid`), then for each `(issuing file, caller)` makes a client, a device and a
+/// system memory object as the caller and maps it four times (flags 0, read-only, every caching-type bit, and a
+/// refused map) from the issuing file. Returns `(issuing file, sent flags, reply flags)` per map.
+fn map_memory_replies(
+    driver_version: &[u8],
+    pid: u32,
+    negotiate: &[(u64, &[u8])],
+    maps: &[(u64, u64)],
+) -> Vec<(u64, u32, u32)> {
+    use nv_rs_abi::{RmApiVersion, Wire};
+    let mut node = Box::new(Node::new());
+    let mut os = Recorder::default();
+    node.configure_version_for_test(false, true, driver_version);
+    node.gpus.add(v100()).unwrap();
+    node.gpu_open(0).unwrap();
+    let word = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let call = |owner: u64, escape| Call {
+        caller: Caller {
+            owner,
+            pid,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        escape,
+        control_node: true,
+    };
+    for &(owner, text) in negotiate {
+        let mut version_string = [0u8; 64];
+        version_string[..text.len()].copy_from_slice(text);
+        let mut buf = [0u8; 72];
+        RmApiVersion {
+            cmd: 0,
+            reply: 0,
+            version_string,
+        }
+        .encode(&mut buf)
+        .unwrap();
+        let (result, _) = run(
+            &mut node,
+            &mut os,
+            &call(owner, super::system::ESC_CHECK_VERSION_STR),
+            &buf,
+            &mut Vec::new(),
+        );
+        assert_eq!(result, 0);
+    }
+    let mut replies = Vec::new();
+    for &(file, owner) in maps {
+        let (result, top) = run(
+            &mut node,
+            &mut os,
+            &call(owner, escape::RM_ALLOC),
+            &[0u8; 0x30],
+            &mut Vec::new(),
+        );
+        assert_eq!((result, word(&top, 40)), (0, 0));
+        let client = word(&top, 8);
+        let mut alloc = |parent: u32, handle: u32, class: u32, params: &[u8]| {
+            let mut request = [0u8; 0x30];
+            request[0..4].copy_from_slice(&client.to_le_bytes());
+            request[4..8].copy_from_slice(&parent.to_le_bytes());
+            request[8..12].copy_from_slice(&handle.to_le_bytes());
+            request[12..16].copy_from_slice(&class.to_le_bytes());
+            request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            let (result, top) = run(
+                &mut node,
+                &mut os,
+                &call(owner, escape::RM_ALLOC),
+                &request,
+                &mut params.to_vec(),
+            );
+            assert_eq!((result, word(&top, 40)), (0, 0));
+            word(&top, 8)
+        };
+        let mut device = [0u8; 56];
+        device[4..8].copy_from_slice(&client.to_le_bytes());
+        device[48] = 2;
+        let device = alloc(client, 0, 0x80, &device);
+        let mut sys = [0u8; crate::rmapi::memory::PARAMS];
+        sys[0..4].copy_from_slice(&client.to_le_bytes());
+        sys[0x08..0x0c].copy_from_slice(&0xc001u32.to_le_bytes());
+        sys[0x18..0x1c].copy_from_slice(&0x3a00_0000u32.to_le_bytes());
+        sys[0x40..0x48].copy_from_slice(&0x5000u64.to_le_bytes());
+        let memory = alloc(
+            device,
+            0x5500_003e,
+            crate::rmapi::memory::CLASS_SYSTEM,
+            &sys,
+        );
+        let mut map = |request: &[u8]| {
+            let mut top = request.to_vec();
+            let call = call(owner, escape::RM_MAP_MEMORY);
+            assert!(matches!(node.prepare(&call, &mut top), Step::Copy { .. }));
+            let result = node.execute_full_with_file_owner(
+                &mut os,
+                &mut NoEngine,
+                &call,
+                file,
+                &mut top,
+                &mut [],
+                &mut [],
+                &mut UserWrites::default(),
+                None,
+            );
+            (result, top)
+        };
+        // flags 0, read-only, and one with every caching-type bit set (580 forces them to DEFAULT)
+        for sent in [0u32, 1, 0x380_0000] {
+            let mut request = [0u8; 0x38];
+            request[0..4].copy_from_slice(&client.to_le_bytes());
+            request[4..8].copy_from_slice(&device.to_le_bytes());
+            request[8..12].copy_from_slice(&memory.to_le_bytes());
+            request[24..32].copy_from_slice(&0x5000u64.to_le_bytes());
+            request[44..48].copy_from_slice(&sent.to_le_bytes());
+            request[48..52].copy_from_slice(&10u32.to_le_bytes());
+            let (result, top) = map(&request);
+            assert_eq!((result, word(&top, 40)), (0, 0));
+            replies.push((file, sent, word(&top, 44)));
+        }
+        // a refused map (offset past the end) returns the flags as well
+        let mut bad = [0u8; 0x38];
+        bad[0..4].copy_from_slice(&client.to_le_bytes());
+        bad[4..8].copy_from_slice(&device.to_le_bytes());
+        bad[8..12].copy_from_slice(&memory.to_le_bytes());
+        bad[16..24].copy_from_slice(&0x6000u64.to_le_bytes());
+        bad[24..32].copy_from_slice(&0x1000u64.to_le_bytes());
+        bad[48..52].copy_from_slice(&10u32.to_le_bytes());
+        let (result, top) = map(&bad);
+        assert_eq!(result, 0);
+        assert_eq!(word(&top, 40), status::INVALID_BASE.0);
+        replies.push((file, 0, word(&top, 44)));
+    }
+    replies
 }
 
 /// `NVOS32_FUNCTION_ALLOC_SIZE` requests of the 620.73.04 GL, Vulkan and GBM libraries and the replies of the stock

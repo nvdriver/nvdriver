@@ -23,6 +23,7 @@
 #include <linux/firmware.h>
 #include <crypto/hash.h>
 #include "firmware_store.h"
+#include "nv_rs_trace_emit.h"
 #include "clock_store_adapter.h"
 #include "nv_rs_wq.h"
 #include "pci_adapter.h"
@@ -388,11 +389,21 @@ void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us, reasons);
 }
+/* One line per poll, whatever the number of subpartitions: nvdriver-tune lowers the memory clock once per line.
+ * Bit 2 * partition + subpartition of risen_subps is set where the count is above its last known value. The total can
+ * rise without such a count, when a partition can be read again. If it could not be read at the start either, its old
+ * counts are named without a new error. There is no address to print (stock divergence SD-112). */
 void nv_rs_ecc_dbe_xid_log(u32 gpu_id, u64 delta_dbe, u64 total_dbe, u64 total_sbe,
-                           u32 active_ndiv)
+                           u32 active_ndiv, u32 risen_subps)
 {
-    pr_err("NVRM: Xid (GPU:0x%08x): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer (delta=%llu total_dbe=%llu total_sbe=%llu hbm_ndiv=%u)\n",
-           gpu_id, (unsigned long long)delta_dbe, (unsigned long long)total_dbe,
+    char where[32 * sizeof("15/1,")] = "unknown";
+    u32 i, pos = 0;
+
+    for (i = 0; i < 32; i++)
+        if (risen_subps & (1u << i))
+            pos += scnprintf(where + pos, sizeof(where) - pos, "%s%u/%u", pos ? "," : "", i / 2, i % 2);
+    pr_err("NVRM: Xid (GPU:0x%08x): 48, An uncorrectable double bit error (DBE) has been detected on GPU in the framebuffer at partition/subpartition %s (delta=%llu total_dbe=%llu total_sbe=%llu hbm_ndiv=%u)\n",
+           gpu_id, where, (unsigned long long)delta_dbe, (unsigned long long)total_dbe,
            (unsigned long long)total_sbe, active_ndiv);
 }
 /*
@@ -548,7 +559,7 @@ size_t nv_rs_v100_p0_gpc_ndiv_map_copy(u8 *out, size_t cap)
 }
 static unsigned int v100_p0_volt_uv = 0;
 module_param(v100_p0_volt_uv, uint, 0444);
-MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV)");
+MODULE_PARM_DESC(v100_p0_volt_uv, "Live GV100/V100 PMU VOLT LOGIC rail target voltage in uV (0=auto V/F curve, clamped to [800000, 1050000] uV and rounded up to a multiple of 6250 uV)");
 u32 nv_rs_v100_p0_volt_uv(void) {
     if (v100_p0_volt_uv == 0)
         return 0;
@@ -669,6 +680,10 @@ static unsigned int pascal_tlb_ack = 1;
 module_param(pascal_tlb_ack, uint, 0400);
 MODULE_PARM_DESC(pascal_tlb_ack, "Pascal only, the GPU TLB invalidate of client address spaces (UVM channel registration and mappings, RM default mappings): 1 = wait for room in the MMU PRI FIFO before the invalidate and for PRI_FIFO_EMPTY set after it, as nouveau does, then the bus flush; 0 = the legacy wait for that bit clear, which an idle MMU never shows, so each invalidate waits out 10000 register reads and is reported failed (default: 1)");
 u32 nv_rs_pascal_tlb_ack(void) { return READ_ONCE(pascal_tlb_ack); }
+static bool ri_inforom = true;
+module_param(ri_inforom, bool, 0444);
+MODULE_PARM_DESC(ri_inforom, "Pascal other than the P100 PCIe 16 GB (10de:15f8): mount the VBIOS RI-located InfoROM (default 1; 0 disables it; read-only 0444). The mount is refused when NV_PMC_BOOT_0 differs from the value read at PCI probe (stock's lost-GPU signal) or NV_PMC_BOOT_1 reads a PRI fault (stricter than stock). SPI initialization is modelled only for normal first open.");
+bool nv_rs_ri_inforom(void) { return ri_inforom; }
 static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);
 MODULE_PARM_DESC(vram_limit_mb, "Opt-in downward VRAM ceiling in MiB (0=full detected hardware VRAM; clamps unlocked CMP/bad-upper-HBM boards safely, #174)");
@@ -1672,7 +1687,7 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     WRITE_ONCE(owner->runtime_hshub_req, true);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_hshub_done, msecs_to_jiffies(5000));
-    if (left == 0)
+    if (NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000, "HSHUB reprogram by the runtime thread"))
         return -ETIMEDOUT;
     return owner->runtime_hshub_rc;
 }
@@ -1726,17 +1741,18 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
     spin_unlock(&owner->runtime_gr_reset_spin);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_gr_reset_done, msecs_to_jiffies(5000));
-    if (left == 0) {
+    if (NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000, "GR reset by the runtime thread")) {
         /* Cancel unstarted work so the worker never executes a stale GR reset
          * after recovery has timed out. If the worker already claimed the
          * request (state == 2), drain it before returning. */
         if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 0) == 1) {
             mutex_unlock(&owner->runtime_gr_reset_lock);
-            return -ETIMEDOUT;
+            return -ETIMEDOUT; /* silent-ok: the enclosing NV_RS_WAIT_TIMEOUT reported it */
         }
         left = wait_for_completion_timeout(&owner->runtime_gr_reset_done,
                                            msecs_to_jiffies(5000));
-        if (left == 0) {
+        if (NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000,
+                               "end of the GR reset the runtime thread already started")) {
             /* The runtime worker already claimed this reset (`state == 2`) and
              * still owns GR0 hardware; report -EINPROGRESS so callers distinguish
              * an in-flight runtime reset from an unstarted/cancelled -ETIMEDOUT. */
@@ -2237,9 +2253,11 @@ void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner)
 
 bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *owner, unsigned int timeout_ms)
 {
-    if (!wait_event_timeout(owner->diagnostic_wait,
-                            nv_rs_gpu_owner_trylock_diagnostic_open(owner),
-                            msecs_to_jiffies(timeout_ms)))
+    if (NV_RS_WAIT_TIMEOUT("nvidia_rs",
+                           !wait_event_timeout(owner->diagnostic_wait,
+                                               nv_rs_gpu_owner_trylock_diagnostic_open(owner),
+                                               msecs_to_jiffies(timeout_ms)),
+                           timeout_ms, "release of the diagnostic open lock"))
         return false;
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
     return true;

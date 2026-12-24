@@ -5,13 +5,14 @@ use core::{
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     gv100_p0_boost::{VID0_PWM_0, VID0_PWM_1},
-    gv100_pmu_tables, pmu_events,
+    gv100_pmu_tables, pmu_bar2, pmu_events,
     pmu_fbq::{
-        self, COMMAND_ELEMENT, ELEMENTS, FixedSurface, HPQ_HEAD, Io, LPQ_HEAD, LPQ_OFFSET,
-        MESSAGE_ELEMENT, MSGQ_HEAD, MSGQ_OFFSET, MSGQ_TAIL, Queue, REQUEST_OFFSET, Transport,
+        self, FixedSurface, Io, Queue, Transport, COMMAND_ELEMENT, ELEMENTS, HPQ_HEAD, LPQ_HEAD,
+        LPQ_OFFSET, MESSAGE_ELEMENT, MSGQ_HEAD, MSGQ_OFFSET, MSGQ_TAIL, REQUEST_OFFSET,
     },
     pmu_irq_service as irq, pmu_volt,
 };
+use nv_rs_core::mmu::bar2_setup::{self, Inputs, Plan, Wait};
 use pmu_volt::{
     SS_OFF_VOLT_RAIL_GET_STATUS as BASE, SS_SIZE_VOLT_RAIL_GET_STATUS as SIZE,
     VOLT_RAIL_STATUS_ENTRY_BYTES as ENTRY, VOLT_RAIL_STATUS_HDR_BYTES as HDR,
@@ -38,6 +39,36 @@ struct State {
     volt_pacing: RefCell<pmu_volt::VoltAskPacing>,
     status_shape: RefCell<Option<(u32, u16)>>,
     power_req_buf: RefCell<Vec<u8>>,
+    pmu_vbios: RefCell<Option<PmuVbios>>,
+    fan_channel_row: RefCell<Option<(u8, [u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES])>>,
+}
+
+struct PmuVbios(Vec<u8>);
+
+impl PmuVbios {
+    fn tables(&self) -> Option<gv100_pmu_tables::Vbios<'_>> {
+        gv100_pmu_tables::Vbios::new(&self.0, 0, 0x400, 0)
+    }
+
+    /// One type-1 fan policy names `channel`, which is provider 5 of GPU device 0.
+    fn with_fan_policy(channel: u8) -> Self {
+        let mut rom = vec![0u8; 0x400];
+        rom[..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+        rom[11] = rom[..11].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
+        rom[12..18].copy_from_slice(&[b'P', 2, 0x60, 0, 0x40, 0]);
+        // Thermal devices, thermal channels, fan policies.
+        rom[0x54..0x56].copy_from_slice(&[0x00, 0x01]);
+        rom[0x88..0x8a].copy_from_slice(&[0x10, 0x01]);
+        rom[0x9c..0x9e].copy_from_slice(&[0x00, 0x02]);
+        rom[0x100..0x105].copy_from_slice(&[0x10, 4, 3, 1, 1]);
+        rom[0x110..0x114].copy_from_slice(&[0x10, 9, 5, 16]);
+        for row in rom[0x119..0x169].chunks_exact_mut(5) {
+            row.copy_from_slice(&[1, 0, 5, 0, 0]);
+        }
+        rom[0x200..0x209].copy_from_slice(&[0x10, 4, 54, 1, 1, 0, 0, 200, 0]);
+        rom[0x204 + 53] = channel;
+        Self(rom)
+    }
 }
 
 struct Reg {
@@ -114,6 +145,93 @@ fn reset_logs() {
     FORBID_SET.set(false);
 }
 
+#[test]
+fn staged_rail_claim_is_refused_at_unload_entry_and_after_remap() {
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let io = &mut PmuIo::started(&state, &rpc);
+    let base = io.space.surface_offset();
+    let claim = io.space.claim_surface().unwrap();
+    let mut entry = [0; ENTRY];
+    let offset = BASE + HDR as u32;
+    assert_eq!(
+        pmu_read_claimed_surface(io, claim, offset, &mut entry),
+        Ok(())
+    );
+    assert_eq!(io.rail_reads, [(offset, ENTRY)]);
+    io.rail_reads.clear();
+    entry.fill(0x5a);
+    let writes = io.bar2_bytes_written;
+
+    unload_entry(io);
+    assert_eq!(io.space.surface_offset(), base);
+    assert_eq!(
+        pmu_read_claimed_surface(io, claim, offset, &mut entry),
+        Err(NvStatus(0x40)),
+        "unload entry must reject the acquired claim"
+    );
+    assert_eq!(runtime_pmu_volt_rail_status(io, 0), (0x84, None));
+    assert!(io.posts.is_empty());
+    assert!(io.rail_reads.is_empty());
+    assert_eq!(io.bar2_bytes_written, writes);
+
+    io.remap_surface();
+    assert_eq!(io.space.surface_offset(), base);
+    let current = io.space.claim_surface().unwrap();
+    assert_ne!(current, claim);
+    assert_eq!(
+        pmu_read_claimed_surface(io, claim, offset, &mut entry),
+        Err(NvStatus(0x40)),
+        "a new mapping at the same extent must reject the old claim"
+    );
+    assert!(io.rail_reads.is_empty());
+    assert_eq!(entry, [0x5a; ENTRY]);
+    assert_eq!(
+        pmu_read_claimed_surface(io, current, offset, &mut entry),
+        Ok(())
+    );
+    assert_eq!(io.rail_reads, [(offset, ENTRY)]);
+}
+
+#[test]
+fn rail_claim_lost_during_the_command_refuses_the_readback() {
+    for loss in [ClaimLoss::Revoked, ClaimLoss::Remapped] {
+        let state = State::default();
+        let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let io = &mut PmuIo::started(&state, &rpc);
+        let base = io.space.surface_offset();
+        let claim = io.space.claim_surface().unwrap();
+        io.claim_loss_on_reply = Some(loss);
+
+        assert_eq!(
+            runtime_pmu_volt_rail_status(io, 0),
+            (0x85, None),
+            "{loss:?}: the readback must use the claim taken before staging"
+        );
+        assert!(io.rail_reads.is_empty(), "{loss:?}");
+        // The command itself completed, and the surface is still mapped at the
+        // same offset, so only the lost claim can have refused the readback.
+        assert_eq!(io.posts.len(), 1, "{loss:?}");
+        assert!(!io.held(), "{loss:?}");
+        assert!(base.is_some());
+        assert_eq!(io.space.surface_offset(), base, "{loss:?}");
+        match loss {
+            ClaimLoss::Revoked => assert_eq!(io.space.claim_surface(), None),
+            ClaimLoss::Remapped => assert_ne!(io.space.claim_surface().unwrap(), claim),
+        }
+    }
+}
+
+#[test]
+fn surface_address_checks_both_relative_and_absolute_end() {
+    let invalid = Err(NvStatus::INVALID_ARGUMENT);
+    assert_eq!(pmu_surface_at(0x1000, 8, 4, 4), Ok(0x1004));
+    assert_eq!(pmu_surface_at(0x1000, 8, 4, 5), invalid);
+    assert_eq!(pmu_surface_at(0, u64::MAX, u32::MAX, 1), invalid);
+    assert_eq!(pmu_surface_at(u32::MAX, 8, 1, 1), invalid);
+    assert_eq!(pmu_surface_at(u32::MAX - 1, 8, 1, 1), invalid);
+}
+
 fn scale_logs() -> Vec<(u32, u32, u32, u32, u32)> {
     SCALE_LOGS.with(|v| v.borrow().clone())
 }
@@ -149,6 +267,9 @@ macro_rules! field {
     ($io:ident, volt_rpc_buf) => {
         &mut *$io.rpc.borrow_mut()
     };
+    ($io:ident, space) => {
+        &mut $io.space
+    };
     ($io:ident, $f:ident) => {
         &mut *$io.state.$f.borrow_mut()
     };
@@ -168,6 +289,13 @@ enum Mode {
     ReplyWithClass(u8),
 }
 
+/// How the claim is lost once the reply is queued.
+#[derive(Clone, Copy, Debug)]
+enum ClaimLoss {
+    Revoked,
+    Remapped,
+}
+
 struct Post {
     seq: u8,
     command: [u8; 4],
@@ -179,6 +307,7 @@ struct PmuIo<'a, 'b> {
     registers: Reg,
     regs: BTreeMap<u32, u32>,
     surface: Vec<u8>,
+    space: pmu_bar2::Space,
     mode: Mode,
     live_uv: u32,
     max_limit_uv: u32,
@@ -190,6 +319,8 @@ struct PmuIo<'a, 'b> {
     posts: Vec<Post>,
     rail_set_posts: Vec<u8>,
     rail_set_mode: Option<(usize, Mode)>,
+    /// The reply mode of one THERM group's SET, by class.
+    therm_set_mode: Option<(u8, Mode)>,
     interrupt_passes: usize,
     pwm_on_message: Option<(u32, u32)>,
     auto_replied: usize,
@@ -198,6 +329,7 @@ struct PmuIo<'a, 'b> {
     fw_on_func: Option<(u8, u8)>,
     number: u16,
     copy_out_read_fails: bool,
+    claim_loss_on_reply: Option<ClaimLoss>,
 }
 
 // Standalone host fixture linked against non-test `libnv_rs_core.rlib`, which
@@ -267,6 +399,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
                 (irq::MAILBOX0, 0),
             ]),
             surface: vec![0xa5; (BASE + SIZE) as usize],
+            space: pmu_bar2::Space::new(0x2000, 2),
             mode: Mode::AutoReply,
             live_uv: 800_000,
             max_limit_uv: 875_000,
@@ -278,6 +411,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             posts: Vec::new(),
             rail_set_posts: Vec::new(),
             rail_set_mode: None,
+            therm_set_mode: None,
             interrupt_passes: 0,
             pwm_on_message: None,
             auto_replied: 0,
@@ -286,7 +420,9 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             fw_on_func: None,
             number: 1,
             copy_out_read_fails: false,
+            claim_loss_on_reply: None,
         };
+        io.map_surface();
         let init = init_message(command_bytes);
         io.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize].copy_from_slice(&init);
         let mut t = state.transport.borrow_mut();
@@ -308,12 +444,40 @@ impl<'a, 'b> PmuIo<'a, 'b> {
         self.rail_writes.iter().map(|(_, n)| *n).sum()
     }
 
+    fn map_surface(&mut self) {
+        let plan = v100_plan();
+        let mut bus = Quiet::new();
+        let space = &mut self.space;
+        space.instance_block_zero(&mut bus, &plan, 0x5000).unwrap();
+        space
+            .surface_zero(&mut bus, &plan, 0x100_0000, self.surface.len() as u64)
+            .unwrap();
+        assert_eq!(space.map_begin(&mut bus, &plan), Ok(Ok(pmu_bar2::VA_START)));
+        assert_eq!(space.map_finish(&mut bus, &plan), Ok(NvStatus::OK));
+        space.surface_cpu_map(&mut bus, &plan).unwrap();
+    }
+
+    fn remap_surface(&mut self) {
+        assert_eq!(
+            self.space
+                .unmap(&mut Quiet::new(), &v100_plan(), pmu_bar2::VA_START),
+            Ok(NvStatus::OK)
+        );
+        self.space.release().unwrap();
+        self.map_surface();
+    }
+
     fn surface_at(&self, off: u32, n: usize) -> Result<u32, NvStatus> {
-        assert!(off as usize + n <= self.surface.len());
-        Ok(off)
+        pmu_surface_at(
+            self.space.surface_offset().unwrap(),
+            self.surface.len() as u64,
+            off,
+            n,
+        )
     }
 
     fn bar2_bytes(&mut self, off: u32, n: usize, f: impl Fn(usize) -> u8) -> Result<(), NvStatus> {
+        let off = off - self.space.surface_offset().unwrap();
         if off >= BASE && off < BASE + SIZE {
             self.rail_writes.push((off, n));
         }
@@ -334,6 +498,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
     }
 
     fn bar2_read_bytes(&mut self, off: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        let off = off - self.space.surface_offset().unwrap();
         if self.copy_out_read_fails && off == gv100_pmu_tables::COPY_OUT.surface + 0x1c {
             return Err(NvStatus(0xffff));
         }
@@ -370,6 +535,11 @@ impl<'a, 'b> PmuIo<'a, 'b> {
     }
 
     fn posted_reply_mode(&self) -> Mode {
+        if let Some((class, mode)) = self.therm_set_mode
+            && self.posts.last().is_some_and(|post| post.command == [0x14, 0, class, 0])
+        {
+            return mode;
+        }
         self.rail_set_mode
             .filter(|(ordinal, _)| {
                 self.rail_set_posts.len() == *ordinal && self.rail_set_posts.last() == self.posts.last().map(|post| &post.seq)
@@ -452,7 +622,7 @@ impl Io for PmuIo<'_, '_> {
     }
 
     fn surface_write(&mut self, o: u32, bytes: &[u8]) -> Result<(), NvStatus> {
-        self.bar2_bytes(o, bytes.len(), |i| bytes[i])
+        self.bar2_bytes(self.surface_at(o, bytes.len())?, bytes.len(), |i| bytes[i])
     }
 
     fn bus_flush(&mut self) -> Result<(), NvStatus> {
@@ -512,6 +682,11 @@ impl Io for PmuIo<'_, '_> {
         }
         let seq = self.posts.last().unwrap().seq;
         self.enqueue_reply(seq);
+        match self.claim_loss_on_reply {
+            Some(ClaimLoss::Revoked) => self.space.revoke_surface_claims(),
+            Some(ClaimLoss::Remapped) => self.remap_surface(),
+            None => {}
+        }
         Ok(true)
     }
 
@@ -784,6 +959,69 @@ fn volt_load_uses_shared_encoder_and_checks_halt_on_error() {
             expected.0 != 0 && cpuctl == 0x10,
             "halt latch case {name}"
         );
+    }
+}
+
+#[test]
+fn therm_channel_group_takes_only_the_fan_policy_row_from_the_rom() {
+    const SIZE: usize = pmu_volt::SS_SIZE_THERM_CHANNEL_SET as usize;
+    // Header and sixteen startup rows: device 0, provider 0, no range, 125 C.
+    let mut startup = [0u8; SIZE];
+    startup[..12].copy_from_slice(&[2, 0xff, 0x23, 0, 16, 0, 0, 0, 0xff, 0xff, 0, 0]);
+    for row in startup[0x30..0x330].chunks_exact_mut(0x30) {
+        (row[0], row[0x11]) = (1, 0x7d);
+    }
+    let with_rom_row = |slot: usize| {
+        let mut group = startup;
+        let row = &mut group[0x30 + slot * 0x30..][..0x30];
+        // Unity scaling, range valid, -40 to 150 C, provider 5.
+        (row[0x07], row[0x0a], row[0x0d], row[0x0e], row[0x0f]) = (1, 1, 0xd8, 0xff, 0xff);
+        (row[0x11], row[0x25]) = (0x96, 5);
+        group
+    };
+    let mut broken = PmuVbios::with_fan_policy(0);
+    broken.0[0x110] = 0x20;
+    for (name, image, rom_slot) in [
+        ("no image", None, None),
+        ("no policy names a channel", Some(PmuVbios::with_fan_policy(0xff)), None),
+        ("bad channel table", Some(broken), None),
+        ("no BIT header", Some(PmuVbios(vec![0; 0x400])), None),
+        ("channel 0", Some(PmuVbios::with_fan_policy(0)), Some(0)),
+        ("channel 15", Some(PmuVbios::with_fan_policy(15)), Some(15)),
+    ] {
+        reset_logs();
+        let want = rom_slot.map_or(startup, with_rom_row);
+        let state = State::default();
+        let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let io = &mut PmuIo::started(&state, &rpc);
+        state.pmu_vbios.replace(image);
+        // The second load is the one at teardown, after the image is dropped.
+        for (sends, load) in [(1, "startup"), (2, "teardown")] {
+            let at = pmu_volt::SS_OFF_THERM_CHANNEL_SET as usize;
+            io.surface[at..at + SIZE].fill(0xa5);
+            assert_eq!(runtime_pmu_volt_load(io, None), (0, 0), "{name}, {load}");
+            assert!(io.surface[at..at + SIZE] == want, "{name}, {load}");
+            let sent = io.posts.iter().filter(|p| p.command == [0x14, 0, 0x23, 0]);
+            assert_eq!(sent.count(), sends, "{name}, {load}");
+            state.pmu_vbios.replace(None);
+        }
+        let logged = POWER_LOGS.with(|v| v.borrow().clone());
+        let line = rom_slot.map(|slot| (11, slot as u32, 5, 0));
+        assert_eq!(logged, line.map_or(vec![], |line| vec![line; 2]), "{name}");
+    }
+}
+
+#[test]
+fn therm_channel_row_is_not_logged_when_the_send_fails() {
+    for (mode, want) in [(Mode::Fw(1), 0x56), (Mode::Silent, 0x65)] {
+        reset_logs();
+        let state = State::default();
+        let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let io = &mut PmuIo::started(&state, &rpc);
+        state.pmu_vbios.replace(Some(PmuVbios::with_fan_policy(0)));
+        io.therm_set_mode = Some((pmu_volt::CLASS_THERM_CHANNEL, mode));
+        assert_eq!(runtime_pmu_volt_load(io, None), (want, 0x0800_0000 | want));
+        assert!(POWER_LOGS.with(|v| v.borrow().is_empty()), "{mode:?}");
     }
 }
 

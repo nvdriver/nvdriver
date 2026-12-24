@@ -89,6 +89,10 @@ unsafe extern "C" {
     fn nv_rs_acpi_invalidate_gpu(gpu_id: u32);
     /// Retires the UVM page tables in the GPU's kernel-side video memory (uvm_node.c); before `mem.fini`.
     fn nv_rs_uvm_vid_area_ending(gpu_id: u32);
+    /// `uvm_node.c`: waits for an HMM invalidation still using the GPU's record, after it left its slot.
+    fn nv_rs_uvm_gpu_unpublished(gpu_id: u32);
+    /// `uvm_node.c`: the GPU's DMA is confirmed stopped; the HMM pages held for its lost page trees go.
+    fn nv_rs_uvm_hmm_gpu_quiesced(gpu_id: u32);
     fn nv_rs_acpi_request_dnotifier(pci: *mut c_void);
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_pci_bdf(
@@ -1113,6 +1117,9 @@ pub(crate) struct Ga10xGpu {
     /// Host-tracked compute-mode rules (`0..=3`) and reservation owner client (`subdevice_ctrl_gpu_kernel.c`).
     pub compute_mode_rules: u32,
     pub compute_mode_res_client: u32,
+    /// GSP-RM's `NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST` (`0x2080_0147`) answer for GR engine `i` (GR0..GR7)
+    /// and runqueue `j`: its one partner copy engine (`NV2080_ENGINE_TYPE`), 0 when not asked yet.
+    pub gr_partner_ce: [[u32; 2]; 8],
     /// Cached default `NV2080_CTRL_CMD_GR_GET_GLOBAL_SM_ORDER` (`0x2080_121b`) reply.
     pub gr_sm_order_cached: bool,
     pub gr_sm_order_len: u16,
@@ -2721,6 +2728,37 @@ impl Ga10xGpu {
         self.mem.fb_flush()
     }
 
+    /// The cache operations of a GPU-cacheable system-memory free on Turing, Ampere and Ada
+    /// (`memdescFlushGpuCaches` -> `kmemsysCacheOp_GM200`): sysmembar, L2 writeback, L2 sysmem invalidate.
+    /// Hopper and later use `kmemsysCacheOp_GH100`, not done here. Failures are logged; stock goes on too.
+    pub fn evict_sysmem_from_l2(&mut self) {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        if !matches!(
+            self.boot_id().arch_family(),
+            Some(ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada)
+        ) {
+            return;
+        }
+        let flush = self.fb_flush();
+        let deadline = ga10x_gsp::now_ns() + ga10x_gsp::GPU_TIMEOUT_US * 1000;
+        let regs = &self.mem.regs;
+        let stuck = fw::pre_hopper_evict_sysmem(
+            |reg| regs.rd(reg),
+            |reg, v| regs.wr(reg, v),
+            || ga10x_gsp::now_ns() >= deadline,
+        );
+        if flush.is_err() || stuck.is_some() {
+            ga10x_gsp::error(
+                self.pci,
+                b"sysmem free: GPU cache evict failed (sysmembar rc, stuck register)\0",
+                flush.err().unwrap_or(0) as u64,
+                u64::from(stuck.unwrap_or(0)),
+                0,
+                0,
+            );
+        }
+    }
+
     // An unconfirmed registration keeps the range reserved until the pool is
     // destroyed. Only confirmed success permits host display operations.
     pub(crate) fn settle_display_instmem(&mut self, pa: u64, reply: Result<u32, (i32, bool)>) {
@@ -3996,8 +4034,19 @@ impl Ga10xGpu {
     }
 
     // ---- facts from GSP-RM at boot ----
-    #[inline(never)]
+    /// GSP-RM's static info. Tells the control cache as well when MIG does not exist on this GPU, as stock decides it:
+    /// `PDB_PROP_GPU_MIG_SUPPORTED` is true only on the chips of `g_gpu_nvoc.c` (`BootId::may_have_mig`), and there
+    /// `gpuStatePreInit` clears it when `gpuValidateMIGSupport_KERNEL` returns a false `bIsMigSupported`. Where MIG
+    /// exists its mode can change, and the cache waits until a client's `GPU_SMC_MODE` query shows it.
     fn static_info(&mut self) -> Result<fw::StaticInfo, i32> {
+        let info = self.read_static_info()?;
+        if !(self.boot_id().may_have_mig() && info.mig_supported) {
+            self.rm_ctrl_cache.note_mig_disabled();
+        }
+        Ok(info)
+    }
+    #[inline(never)]
+    fn read_static_info(&mut self) -> Result<fw::StaticInfo, i32> {
         if self.gmc() {
             // 615: decoded from the GSP_INIT answer at boot (GET_GSP_STATIC_INFO is gone)
             let s = unsafe { (*self.gsp).static_gmc };
@@ -4452,6 +4501,12 @@ impl Ga10xGpu {
                 nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE;
         } else if has_pma {
             self.mem.access_map = self.user_register_access_map(&info)?;
+            self.mem.pma_extra_context =
+                if arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Blackwell2) {
+                    nv_rs_core::gpu::fb_heap_gmc::GB20X_CLIENT_CONTEXT_RESERVE
+                } else {
+                    0
+                };
         }
         // GA100 too: after the PCE-LCE update GSP-RM's stubbed mask decides its copy engines, as on stock
         self.mem.ce_class_db = ga100
@@ -4491,9 +4546,7 @@ impl Ga10xGpu {
                 0,
             );
         } else {
-            let boot = self.boot_id();
-            self.mem
-                .bar1_identity(boot, self.gpu_id, &mut self.dyn_bar1)?;
+            crate::ga10x_mem::bar1_identity(self)?;
         }
         self.alloc_gr_global_buffers()?;
         self.device_info()?;
@@ -5967,6 +6020,47 @@ pub(crate) fn first_gpu_id() -> Option<u32> {
         .min()
 }
 
+/// The GPU whose slot is `ENDING` while `nv_rs_uvm_vid_area_ending` moves its HMM device pages back (bit 32 set,
+/// its `gpu_id` below), else 0. Written under the RM API node lock, by the teardown that holds it.
+static HMM_AREA_ENDING: AtomicU64 = AtomicU64::new(0);
+
+/// `nv_rs_uvm_vid_area_ending(gpu_id)` for a slot just marked `ENDING`, with [`get_hmm`] still returning its GPU, so
+/// the HMM eviction it runs copies the device pages back and invalidates their translations while the GPU can.
+/// Caller holds the RM API node lock, and the slot still holds its `Ga10xGpu`.
+fn vid_area_ending(gpu_id: u32) {
+    HMM_AREA_ENDING.store((1 << 32) | u64::from(gpu_id), Ordering::Release);
+    // SAFETY: under the RM API node lock, as the caller holds.
+    unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
+    HMM_AREA_ENDING.store(0, Ordering::Release);
+}
+
+/// The GA10x GPU `gpu_id` for HMM's copies and TLB invalidates (`hmm_push`, `nv_rs_uvm_hmm_tlb_invalidate`): as
+/// [`get`], and also while its teardown evicts its device pages ([`vid_area_ending`]), as stock's
+/// `uvm_hmm_unregister_gpu` copies them back before the GPU goes. Its `Ga10xGpu` is dropped only after that, and an
+/// invalidation that got it is waited for first (`nv_rs_uvm_gpu_unpublished`). Not a GPU whose hardware is gone
+/// (`hw_gone`: removed, or its DMA revoked by a lost suspend or AER, whose teardown is skipped): no register access or
+/// copy is made on it, and its device pages cannot be copied back.
+pub(crate) fn get_hmm(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
+    if let Some(g) = get(gpu_id) {
+        return Some(g);
+    }
+    if HMM_AREA_ENDING.load(Ordering::Acquire) != (1 << 32) | u64::from(gpu_id) {
+        return None;
+    }
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) == ENDING && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
+            let p = s.gpu.load(Ordering::Relaxed);
+            if !p.is_null() {
+                // SAFETY: the slot's `Ga10xGpu`, which teardown drops only after `vid_area_ending` returned and
+                // `nv_rs_uvm_gpu_unpublished` waited for the invalidations that got it.
+                let g = unsafe { &mut *p };
+                return (!g.mem.hw_gone()).then_some(g);
+            }
+        }
+    }
+    None
+}
+
 /// The GA10x GPU `gpu_id`, once published.
 pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     for s in SLOTS.iter() {
@@ -5978,6 +6072,17 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
         }
     }
     None
+}
+
+/// Whether `gpu_id` is published, as [`get`] finds it: false from the moment its end begins (`ENDING`, before its
+/// video memory and its record go), so a caller learns that without taking a reference to the record.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn published(gpu_id: u32) -> bool {
+    SLOTS.iter().any(|s| {
+        s.state.load(Ordering::Acquire) == ACTIVE
+            && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+            && !s.gpu.load(Ordering::Relaxed).is_null()
+    })
 }
 
 /// A new RUSD session for `gpu_id`: its buffer was just linked to a GSP-RM, whose values replace any earlier ones.
@@ -6638,9 +6743,29 @@ fn publish_heap_locked(
             g.mem.has_display
                 && GspFirmwareChipFamily::from_boot_id(&g.boot_id()) == GspFirmwareChipFamily::Gb20y
         });
+        // The static 1:1 BAR1 window covers `[0, bar1_mapped)`; when it is smaller than the
+        // framebuffer, client allocations below it are CPU-mappable through BAR1 and those
+        // above it are not. With dynamic BAR1 active the whole heap is remappable, so no
+        // placement limit is published (see `Table::set_bar1_mappable_end`).
+        let bar1_mappable_end = if !g.dyn_bar1.is_active()
+            && g.mem.bar1_mapped != 0
+            && g.mem.bar1_mapped < g.mem.info.fb_length
+        {
+            g.mem.bar1_mapped
+        } else {
+            0
+        };
         unsafe {
             crate::rmapi_node::ga10x_facts(
-                gpu_id, base, last, uuid, mobile, display, gcx, vbios,
+                gpu_id,
+                base,
+                last,
+                uuid,
+                mobile,
+                display,
+                gcx,
+                vbios,
+                bar1_mappable_end,
             )
         };
         start_client_heap_scrub(gpu_id, g, base, last);
@@ -6805,8 +6930,10 @@ fn end_with_restore(
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Relaxed)
             .is_ok()
         {
-            unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
+            vid_area_ending(gpu_id);
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+            // an HMM invalidation that got `p` before is done with it before it goes
+            unsafe { nv_rs_uvm_gpu_unpublished(gpu_id) };
             // `ga10x::get(gpu_id)` can no longer return `p`. Drain every in-flight
             // lock-decoupled fast semsurf pin on `gpu_id` BEFORE `Heap::from_raw(p)`
             // tears down or frees `Ga10xGpu`.
@@ -6817,12 +6944,14 @@ fn end_with_restore(
             let mut dsn = 0u64;
             let mut gmc = false;
             let mut stopped = false;
+            let mut poll_on = false;
             if let Some(mut h) = unsafe { Heap::from_raw(p) } {
                 pci_raw = h.get().pci;
                 gmc = h.get().gmc();
                 dsn = unsafe { nv_rs_pci_dsn(pci_raw) };
                 (dma_leaked, pending_hbm) = h.get().teardown();
                 stopped = true;
+                poll_on = crate::uvm_r620::take_fault_poll(h.get());
                 if dma_leaked {
                     s.retire_gpu(h.into_raw());
                 }
@@ -6831,6 +6960,21 @@ fn end_with_restore(
             unsafe { nv_rs_acpi_invalidate_gpu(gpu_id) };
             if stopped && !dma_leaked {
                 unsafe { crate::rmapi_node::on_ga10x_dma_quiesced(gpu_id) };
+                // the pageable pages its blocks still held may go now (HMM H3); without this confirmation they
+                // stay held
+                // SAFETY: under the RM API node lock, as the caller holds; it takes `nv_rs_uvm_lock` itself.
+                unsafe { nv_rs_uvm_hmm_gpu_quiesced(gpu_id) };
+            }
+            // Stop the R620 fault poll worker only after quiescence was reported (or, for a DMA leak, without
+            // waiting for a worker that may still wait on an invalidation callback). Before this point the worker's
+            // cancel waited on a pass that could need the mmap_lock / notifier sequence held by a callback waiting
+            // for this very quiescence.
+            if poll_on {
+                if stopped && !dma_leaked {
+                    crate::uvm_node::fault_poll_r620(false);
+                } else {
+                    crate::uvm_node::fault_poll_r620_abandon();
+                }
             }
             if !dma_leaked && pending_hbm != 0 && !pci_raw.is_null() {
                 // One final direct BAR0 retry before releasing the device; clear quarantine if verified.
@@ -6909,8 +7053,10 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             .compare_exchange(ACTIVE, ENDING, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            unsafe { nv_rs_uvm_vid_area_ending(gpu_id) };
+            vid_area_ending(gpu_id);
             let p = s.gpu.swap(ptr::null_mut(), Ordering::AcqRel);
+            // an HMM invalidation that got `p` before is done with it before it goes
+            unsafe { nv_rs_uvm_gpu_unpublished(gpu_id) };
             // Drain every in-flight lock-decoupled fast semsurf pin on `gpu_id` before
             // quarantining/retiring `Ga10xGpu`.
             crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
@@ -7093,6 +7239,14 @@ pub(crate) fn set_gsp_slot_for_test(gpu_id: u32, clean_stop: bool) {
         .store(if clean_stop { FREE } else { ENDING }, Ordering::Release);
 }
 
+/// A slot whose teardown did not confirm that the GPU's DMA stopped.
+#[cfg(test)]
+pub(crate) fn set_leaked_slot_for_test(gpu_id: u32) {
+    set_gsp_slot_for_test(gpu_id, false);
+    SLOTS[0].dma_leaked.store(true, Ordering::Relaxed);
+    SLOTS[0].state.store(QUARANTINED, Ordering::Release);
+}
+
 #[cfg(test)]
 pub(crate) fn with_test_control_gpu<T>(gpu_id: u32, gsp: &mut Ga10xGsp, run: impl FnOnce() -> T) -> T {
     let _guard = crate::gsp_bringup::test_quarantine_lock();
@@ -7135,6 +7289,46 @@ mod tests {
         nv_rs_gpu_pm_suspend_cleanup, reset_native_quarantine_for_test, test_quarantine_lock,
         PM_QUARANTINE_BOOT_IN_PROGRESS, PM_QUARANTINE_NONE, PM_QUARANTINE_PERMANENT,
     };
+
+    /// The boot step that reads the static info decides whether GR information may be shared between clients: on a
+    /// chip without MIG and on one where GSP-RM says MIG is not supported, not on one that has it.
+    #[test]
+    fn static_info_confirms_a_gpu_without_mig_for_the_control_cache() {
+        use nv_rs_core::gpu::chip_arch::BootId;
+        const GR_INFO: u32 = 0x2080_1228;
+        for (boot42, mig_supported, confirmed) in [
+            (0x1660_00a1u32, 0u8, true), // TU106
+            (0x1720_00a1, 0, true),      // GA102
+            (0x1920_00a1, 0, true),      // AD102
+            (0x1920_00a1, 1, true),      // the chip list wins, as in stock
+            (0x1b20_00a1, 0, true),      // GB202, not supported on this board
+            (0x1b20_00a1, 1, false),     // GB202
+            (0x1700_00a1, 1, false),     // GA100
+        ] {
+            let mut reply = std::vec![0u8; fw::static_info::BYTES];
+            fw::wr32(&mut reply, fw::static_info::FB_REGIONS, 1).unwrap();
+            fw::wr64(&mut reply, fw::static_info::FB_REGIONS + 8 + 8, 0x3_ffff_ffff).unwrap();
+            fw::wr64(&mut reply, fw::static_info::FB_LENGTH, 0x4_0000_0000).unwrap();
+            reply[fw::static_info::MIG_SUPPORTED] = mig_supported;
+            crate::ga10x_gsp::with_test_rm_replies(&[(function::GET_GSP_STATIC_INFO, &reply)], |gsp| {
+                gsp.boot_id = BootId::from_pmc_boot(0, boot42);
+                with_test_control_gpu(0x0007_0a01, gsp, || {
+                    let g = get(0x0007_0a01).unwrap();
+                    let info = g.static_info().unwrap();
+                    assert_eq!(info.mig_supported, mig_supported != 0);
+                    let mut gr = [0u8; 488];
+                    fw::wr32(&mut gr, 0, 1).unwrap();
+                    let key = g.rm_ctrl_cache.pre_key(0x2080, GR_INFO, &gr);
+                    g.rm_ctrl_cache.note_answer(0x2080, GR_INFO, key, 0, Some(&mut gr));
+                    assert_eq!(
+                        g.rm_ctrl_cache.try_get_info(0x2080, GR_INFO, &mut gr, |_| None),
+                        confirmed,
+                        "boot42 {boot42:#x}, bIsMigSupported {mig_supported}"
+                    );
+                });
+            });
+        }
+    }
 
     #[test]
     fn gr_header_probe_keeps_default_for_a_short_success_reply() {
