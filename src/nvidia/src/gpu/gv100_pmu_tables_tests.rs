@@ -991,19 +991,19 @@ impl RegisterIo for FanCoolerRegisters {
     }
 }
 
-#[test]
-fn fan_cooler_set_row_reads_platform_fields_and_refuses_without_writing() {
-    const TABLE: usize = 0x900;
-    const ROW: usize = TABLE + 4 + 2 * 26;
-    const DCB: usize = 0xd00;
-    const GPIO: usize = 0xd40;
-    const PWM: usize = GPIO + 6 + 5;
-    const CONFIG: u32 = 0x0800_0000;
-    const EVENTS: u32 = 0x1234_5678;
-    const BOTH: &[u32] = &[0x118f10, 0x204b0];
-    const LOST: Result<u32, NvStatus> = Err(NvStatus(0x0f));
+const FAN_COOLERS: usize = 0x900;
+const FAN_COOLER_ROW: usize = FAN_COOLERS + 4 + 2 * 26;
+const FAN_GPIO: usize = 0xd40;
+const SCI_FAN_ON: u32 = 0x0800_0000;
 
-    let (mut rom, _) = fan_policy_reference_rom();
+/// Type-2 cooler 2 on the `SCI_FAN` pin and policy 31, which targets it.
+fn fan_cooler_set_row_rom() -> (Vec<u8>, [usize; 3]) {
+    const TABLE: usize = FAN_COOLERS;
+    const ROW: usize = FAN_COOLER_ROW;
+    const DCB: usize = 0xd00;
+    const GPIO: usize = FAN_GPIO;
+
+    let (mut rom, offsets) = fan_policy_set_row_rom();
     rom.resize(0xe00, 0);
     rom[0x98..0x9c].copy_from_slice(&(TABLE as u32).to_le_bytes());
     rom[TABLE..TABLE + 4].copy_from_slice(&[0x10, 4, 26, 3]);
@@ -1018,7 +1018,21 @@ fn fan_cooler_set_row_reads_platform_fields_and_refuses_without_writing() {
     rom[GPIO..GPIO + 4].copy_from_slice(&[0x41, 6, 2, 5]);
     // The PWM row uses the alias 0x7b of function 0x09.
     rom[GPIO + 6..GPIO + 16].copy_from_slice(&[21, 0x3d, 0, 0, 0, 16, 0x7b, 0, 0, 0xa0]);
+    (rom, offsets)
+}
 
+#[test]
+fn fan_cooler_set_row_reads_platform_fields_and_refuses_without_writing() {
+    const TABLE: usize = FAN_COOLERS;
+    const ROW: usize = FAN_COOLER_ROW;
+    const GPIO: usize = FAN_GPIO;
+    const PWM: usize = GPIO + 6 + 5;
+    const CONFIG: u32 = SCI_FAN_ON;
+    const EVENTS: u32 = 0x1234_5678;
+    const BOTH: &[u32] = &[0x118f10, 0x204b0];
+    const LOST: Result<u32, NvStatus> = Err(NvStatus(0x0f));
+
+    let (mut rom, _) = fan_cooler_set_row_rom();
     let encode = |rom: &[u8], slot, config, events, out: &mut _| {
         let mut io = FanCoolerRegisters {
             config,
@@ -1183,6 +1197,130 @@ fn fan_cooler_set_row_reads_platform_fields_and_refuses_without_writing() {
     assert_eq!(stage(&rom, words, 0), untouched, "no cooler");
     rom[0x98..0x9c].fill(0);
     assert_eq!(read(&rom, LOST, LOST), (Some(None), vec![]), "no table");
+}
+
+#[test]
+fn fan_table_summary_is_passive_only_for_tables_it_can_read() {
+    use crate::gpu::fan_cooler::{
+        verified_summary,
+        VbiosCoolingConfig::{self, *},
+    };
+    const ROW: usize = FAN_COOLER_ROW;
+    const COOLERS: usize = FAN_COOLERS;
+    const POLICIES: usize = 0x200;
+    const PWM_PIN: usize = FAN_GPIO + 6 + 5 + 1;
+
+    let classify = |rom: &[u8], config, events| {
+        let mut io = FanCoolerRegisters {
+            config,
+            events,
+            reads: Vec::new(),
+        };
+        let vbios = Vbios::new(rom, 0, 0x900, 0).unwrap();
+        let summary = vbios.gv100_fan_table_summary(&mut io);
+        let class = VbiosCoolingConfig::from_summary(summary);
+        (class, summary, io.reads)
+    };
+    let (rom, [_, channel, policy]) = fan_cooler_set_row_rom();
+    let sci = classify(&rom, Ok(SCI_FAN_ON), Ok(0x60));
+    assert_eq!(sci.0, Active { sci_fan: true });
+    let masks = verified_summary(1 << 2, 1 << 31, 1 << 2, 1 << 2);
+    assert_eq!((sci.1, sci.2), (masks, vec![0x118f10, 0x204b0]));
+
+    // An active cooler whose source is not confirmed is unknown.
+    for (config, events) in [
+        (Ok(!SCI_FAN_ON & 0x7fff_ffff), Ok(0x60)),
+        (Ok(0xbadf_1100), Ok(0x60)),
+        (Err(NvStatus(0x0f)), Ok(0x60)),
+        (Ok(SCI_FAN_ON), Ok(0)),
+    ] {
+        let (class, summary, _) = classify(&rom, config, events);
+        assert!(summary.unrecognized_cooler_present);
+        assert_eq!(class, Unknown, "{config:?} {events:?}");
+    }
+
+    let edit = |base: &[u8], edits: &[(usize, u8)]| {
+        let mut rom = base.to_vec();
+        for &(at, value) in edits {
+            rom[at] = value;
+        }
+        rom
+    };
+    // Rows of type 0, no rows, and zero pointers are passive without a
+    // register read. 0x98 and 0x9c hold the two table pointers.
+    let holes = edit(&rom, &[(ROW, 0), (policy, 0), (PWM_PIN, 0xff)]);
+    let no_tables = edit(&holes, &[(0x98, 0), (0x99, 0), (0x9c, 0), (0x9d, 0)]);
+    for passive in [
+        &holes,
+        &no_tables,
+        &edit(&holes, &[(COOLERS + 3, 0), (POLICIES + 3, 0)]),
+        &edit(&holes, &[(COOLERS + 3, 33)]),
+    ] {
+        let expected = (ConfirmedPassive, verified_summary(0, 0, 0, 0), vec![]);
+        assert_eq!(classify(passive, Ok(SCI_FAN_ON), Ok(0x60)), expected);
+    }
+
+    for (base, edits, what) in [
+        (&holes, &[(PWM_PIN, 0x09)][..], "fan pin without tables"),
+        (&no_tables, &[(PWM_PIN, 0x7b)], "fan pin, no table pointers"),
+        // Bit 6 of a row's first byte: stock does not register such a pin.
+        (
+            &holes,
+            &[(PWM_PIN - 1, 0x40), (PWM_PIN, 0x09)],
+            "fan pin with the skip flag",
+        ),
+        (&holes, &[(FAN_GPIO, 0x40)], "GPIO table version"),
+        (&holes, &[(0x37, 0)], "no DCB"),
+        (&holes, &[(COOLERS, 0x20)], "cooler version"),
+        (&holes, &[(COOLERS + 1, 5)], "cooler header of 5 bytes"),
+        (&holes, &[(COOLERS + 1, 3)], "cooler header"),
+        (&holes, &[(COOLERS + 2, 21)], "cooler row length"),
+        (&holes, &[(COOLERS + 3, 255)], "cooler table past the ROM"),
+        (&holes, &[(0x99, 0x0f)], "cooler pointer past the ROM"),
+        (&holes, &[(POLICIES, 0x20)], "policy version"),
+        (&holes, &[(POLICIES + 2, 32)], "policy row length"),
+        (&holes, &[(0x9d, 0x0f)], "policy pointer past the ROM"),
+        (&holes, &[(14, 0x5c)], "short BIT P token"),
+        (&holes, &[(ROW, 1)], "type-1 cooler"),
+        (&holes, &[(ROW, 3)], "unknown cooler type"),
+        (&holes, &[(policy, 2)], "unknown policy type"),
+        (&rom, &[(ROW, 0)], "policy without its cooler"),
+        (&rom, &[(policy, 0)], "cooler without a policy"),
+        (&rom, &[(policy + 2, 1)], "policy on another cooler"),
+        (&rom, &[(policy + 2, 32)], "policy on cooler 32"),
+        (&rom, &[(channel, 0)], "policy without its channel"),
+        (&rom, &[(ROW - 26, 3)], "unknown type beside the cooler"),
+    ] {
+        let (class, ..) = classify(&edit(base, edits), Ok(SCI_FAN_ON), Ok(0x60));
+        assert_eq!(class, Unknown, "{what}");
+    }
+
+    // `fan_slots` shifts by the slot: the encoders must refuse a used row 32.
+    let mut far = edit(&rom, &[(COOLERS + 3, 33)]);
+    far.copy_within(ROW..ROW + 26, COOLERS + 4 + 32 * 26);
+    let (class, summary, _) = classify(&far, Ok(SCI_FAN_ON), Ok(0x60));
+    assert_eq!((class, summary.active_cooler_mask), (Unknown, 1 << 2));
+    let mut far = edit(&rom, &[(POLICIES + 3, 33)]);
+    far.copy_within(policy..policy + 54, POLICIES + 4 + 32 * 54);
+    far[policy] = 0;
+    let (class, summary, _) = classify(&far, Ok(SCI_FAN_ON), Ok(0x60));
+    assert_eq!((class, summary.active_policy_mask), (Unknown, 0));
+
+    // The words read once at open give the same summary.
+    let vbios = Vbios::new(&rom, 0, 0x900, 0).unwrap();
+    let mut io = FanCoolerRegisters {
+        config: Ok(SCI_FAN_ON),
+        events: Ok(0x60),
+        reads: Vec::new(),
+    };
+    let mut words = vbios.read_gv100_fan_cooler_words(&mut io).unwrap().unwrap();
+    assert_eq!(vbios.gv100_fan_table_summary(&mut words), sci.1);
+
+    // Two valid policies: stock refuses the table on GV100.
+    let mut two = rom.clone();
+    two.copy_within(policy..policy + 54, POLICIES + 4);
+    let (class, summary, _) = classify(&two, Ok(SCI_FAN_ON), Ok(0x60));
+    assert_eq!((class, summary), (Unknown, Default::default()));
 }
 
 #[test]
