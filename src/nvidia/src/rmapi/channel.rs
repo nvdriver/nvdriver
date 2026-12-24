@@ -3444,7 +3444,12 @@ impl<A: RmAlloc> Table<A> {
             channel.on_runlist = true;
             channel.enable_staged = true;
         }
-        self.submit_runlist(engine, channel.gpu, channel.runlist)
+        let result = self.submit_runlist(engine, channel.gpu, channel.runlist);
+        if result != status::OK {
+            return result;
+        }
+        // A schedule fixes the runlist. An emptied group has none assigned.
+        self.set_runlist(client, handle, channel.runlist)
     }
 
     /// The memory image of a new channel, in the order of `_nv019368rm` (each step
@@ -4356,9 +4361,6 @@ impl<A: RmAlloc> Table<A> {
         let Some(group) = self.group(client, handle) else {
             return status::INVALID_OBJECT;
         };
-        if group.runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
-            return status::BUSY_RETRY;
-        }
         // kchannelIsSchedulable for every member, before anything else is done: a
         // graphics channel in an externally owned space must be context-bound.
         for channel in self.members(client, handle) {
@@ -4386,6 +4388,9 @@ impl<A: RmAlloc> Table<A> {
                 None => return status::INVALID_STATE,
             },
         };
+        if runlist == 0 && engine.gr_reset_in_flight(group.gpu) {
+            return status::BUSY_RETRY;
+        }
         if let Some(group) = self.group_mut(client, handle) {
             group.runlist = runlist;
         }
@@ -5095,6 +5100,7 @@ impl<A: RmAlloc> Table<A> {
         //    disable -> confirm TSG preemption -> confirm runlist removal -> unbind).
         let mut needs_runlist_removal = false;
         let mut had_bound = false;
+        let mut disabled = true;
         for idx in 0..self.channels.len() {
             if let Some(ch) = self.channels[idx].as_mut() {
                 if !ch.retire_pending && ch.client == client && ch.group == group_handle {
@@ -5108,7 +5114,7 @@ impl<A: RmAlloc> Table<A> {
                     if ch.bound {
                         had_bound = true;
                     }
-                    let _ = engine.disable(gpu, chid);
+                    disabled &= engine.disable(gpu, chid) == status::OK;
                 }
             }
         }
@@ -5132,7 +5138,8 @@ impl<A: RmAlloc> Table<A> {
         //    prior `on_runlist` flag if staging fails before submission, and retain
         //    `runlist_removal_state = 1` if submission fails without confirmation so a
         //    subsequent close/recovery must still confirm a replacement runlist image.
-        let mut removal_confirmed = preempt_confirmed;
+        //    A member that is still enabled can be loaded again after the preempt.
+        let mut removal_confirmed = preempt_confirmed && disabled;
         if removal_confirmed && needs_runlist_removal {
             if engine.runlist_wait(gpu, runlist) == status::OK {
                 for idx in 0..self.channels.len() {
@@ -7922,6 +7929,7 @@ mod unit_tests {
                     kernel_mapped: false,
                     shared: false,
                     pte_kind: 0,
+                    spilled: false,
                 },
             })
             .unwrap();

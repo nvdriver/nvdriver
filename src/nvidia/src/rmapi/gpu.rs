@@ -5191,26 +5191,37 @@ pub fn gpu_gid_info(gpu_id: u32, gpu: &GpuFacts, params: &mut [u8]) -> NvStatus 
             params[12 + i] = b;
         }
     } else {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let prefix = b"GPU-";
-        let mut pos = 12usize;
-        for &b in prefix {
-            params[pos] = b;
-            pos += 1;
-        }
-        for (i, &b) in uuid.iter().enumerate() {
-            if matches!(i, 4 | 6 | 8 | 10) {
-                params[pos] = b'-';
-                pos += 1;
-            }
-            params[pos] = HEX[(b >> 4) as usize];
-            params[pos + 1] = HEX[(b & 0xf) as usize];
-            pos += 2;
-        }
+        let pos = 12 + write_uuid_text(&mut params[12..], b"GPU-", &uuid);
         params[pos] = 0;
         put(params, 8, (pos - 12 + 1) as u32);
     }
     status::OK
+}
+
+/// Writes `prefix` and the 36-character text form of `uuid` to the start of `out`, without
+/// a terminating NUL: lower-case hex digits with a dash before bytes 4, 6, 8 and 10. This is
+/// RM's `GPU-` string of `NV2080_CTRL_CMD_GPU_GET_GID_INFO` and UVM's `uvm_uuid_string`
+/// (`uvm_common.c`). Returns the bytes written; output stops at `out.len()`.
+pub fn write_uuid_text(out: &mut [u8], prefix: &[u8], uuid: &[u8; 16]) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    fn push(out: &mut [u8], pos: &mut usize, b: u8) {
+        if let Some(slot) = out.get_mut(*pos) {
+            *slot = b;
+            *pos += 1;
+        }
+    }
+    let mut pos = 0usize;
+    for &b in prefix {
+        push(out, &mut pos, b);
+    }
+    for (i, &b) in uuid.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            push(out, &mut pos, b'-');
+        }
+        push(out, &mut pos, HEX[(b >> 4) as usize]);
+        push(out, &mut pos, HEX[(b & 0xf) as usize]);
+    }
+    pos
 }
 
 /// 0x20801201 `NV2080_CTRL_CMD_GR_GET_INFO` (`_nv058173rm` [D] -> `_nv013957rm` [D],
@@ -10355,6 +10366,38 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         ) {
             Ok(memory::ScrubGrant::Clean(video)) => (video, true),
             Ok(memory::ScrubGrant::Fallback(video)) => (video, false),
+            Err(status::NO_MEMORY) if !self.classes.memory.video_held(gpu_id) => {
+                copy_block(&mut reply, &params[..memory::PARAMS]);
+                let Ok(grant) = memory::gtt_request(&mut reply, &region, turing_plus, geom) else {
+                    return status::NO_MEMORY;
+                };
+                let pages = match self.os.alloc_gtt_pages(gpu_id, grant.size / 0x1000) {
+                    Ok(pages) => pages,
+                    Err(st) => return st,
+                };
+                let rc = self.publish_system(
+                    object,
+                    gpu_id,
+                    pages,
+                    &reply,
+                    memory::System {
+                        size: grant.size,
+                        page: 0x1000,
+                        contiguous: false,
+                        cache: 0,
+                        gpu_cacheable: false,
+                        kernel_mapping: false,
+                        node: -1,
+                        refused: None,
+                        smmu_refused: false,
+                    },
+                    true,
+                );
+                if rc == status::OK {
+                    copy_block(&mut params[..memory::PARAMS], &reply);
+                }
+                return rc;
+            }
             Err(st) => return st,
         };
         let mut pte_kind = granted.pte_kind;
@@ -10510,12 +10553,24 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
         }
         copy_block(&mut params[..memory::PARAMS], &reply);
+        self.publish_system(object, device.gpu_id, pages, &reply, request, false)
+    }
+
+    fn publish_system(
+        &mut self,
+        object: &ObjectRef,
+        gpu: u32,
+        pages: memory::OsToken,
+        params: &[u8],
+        request: memory::System,
+        spilled: bool,
+    ) -> NvStatus {
         let result = self.memory_entry(
             object,
             memory::Object {
                 client: object.client,
                 handle: object.handle,
-                gpu: device.gpu_id,
+                gpu,
                 size: request.size,
                 backing: Backing::System {
                     pages,
@@ -10524,7 +10579,8 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     gpu_cacheable: request.gpu_cacheable,
                     kernel_mapped: request.kernel_mapping,
                     shared: false,
-                    pte_kind: get(&reply, 32) as u8,
+                    pte_kind: get(params, 32) as u8,
+                    spilled,
                 },
                 p2p: 0,
                 device_read_only: get(params, 28) & memory::ATTR2_PROTECTION_DEVICE_READ_ONLY != 0,
@@ -10534,12 +10590,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         // No table entry owns the pages after a failed insert.
         if result != status::OK {
             if request.kernel_mapping {
-                self.os.kernel_unmap(device.gpu_id, pages);
+                self.os.kernel_unmap(gpu, pages);
             }
             self.os.free_pages(
-                device.gpu_id,
+                gpu,
                 pages,
-                count,
+                request.size / 0x1000,
                 request.contiguous,
                 request.cache,
             );
@@ -10582,6 +10638,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     kernel_mapped: false,
                     shared: false,
                     pte_kind: 0,
+                    spilled: false,
                 },
                 p2p: 0,
                 device_read_only: false,
@@ -10978,7 +11035,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 status::OBJECT_NOT_FOUND
             };
         };
-        if !matches!(entry.backing, Backing::Video { .. }) {
+        // A spilled class 0x40 object is video memory to the client.
+        if !matches!(
+            entry.backing,
+            Backing::Video { .. } | Backing::System { spilled: true, .. }
+        ) {
             return status::NOT_SUPPORTED;
         }
         if register {
@@ -11205,22 +11266,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
             put(params, 0x108, 16);
         } else {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            let prefix = b"GPU-";
-            let mut pos = 8usize;
-            for &b in prefix {
-                params[pos] = b;
-                pos += 1;
-            }
-            for (i, &b) in uuid.iter().enumerate() {
-                if matches!(i, 4 | 6 | 8 | 10) {
-                    params[pos] = b'-';
-                    pos += 1;
-                }
-                params[pos] = HEX[(b >> 4) as usize];
-                params[pos + 1] = HEX[(b & 0xf) as usize];
-                pos += 2;
-            }
+            let pos = 8 + write_uuid_text(&mut params[8..], b"GPU-", &uuid);
             params[pos] = 0;
             put(params, 0x108, (pos - 8 + 1) as u32);
         }
@@ -12389,6 +12435,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                             kernel_mapped: false,
                             shared: true,
                             pte_kind: 0,
+                            spilled: false,
                         };
                         let already_held =
                             self.classes.memory.has_backing_ref(gpu_id, shared_backing);

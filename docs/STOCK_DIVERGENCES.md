@@ -232,35 +232,42 @@ a new entry starts at SD-26.
 
 ### SD-52: some UVM page table entries do not have stock's PTE kind
 - **Stock**: From Turing on UVM writes GENERIC_MEMORY (6) in every entry of its own, for system, video and peer memory
-  (`make_pte_turing`, 580.178.04 `uvm_turing_mmu.c:32-106`; `make_pte_hopper`, `uvm_hopper_mmu.c:174-200`). An external
-  mapping gets the kind of its memory object, also through a peer aperture (`nvGpuOpsBuildExternalAllocPtes`,
+  (`make_pte_turing`, 580.178.04 `uvm_turing_mmu.c:32-106`; `make_pte_hopper`, `uvm_hopper_mmu.c:174-200`). An
+  external mapping gets the kind of its memory object, also through a peer aperture (`nvGpuOpsBuildExternalAllocPtes`,
   `nv_gpu_ops.c:3934-3956`), and only the default kind is translated for the mapping GPU
-  (`memmgrGetHwPteKindFromSwPteKind_TU102`, `mem_mgr_tu102.c:524-536`). Pinned user memory records the kind of its layout
-  (`os_desc_mem.c:257-270`). An MMU version 3 entry (Hopper and later) has four bits for the kind. For a larger one
-  stock writes a valid entry with the low four bits: `nvFieldSet32` does not mask the value (`field_desc.h:275`), and
-  the address written later (`nv_gpu_ops.c:4012`, then `:4227`) replaces the bits above the field. This is read from the
-  source, not observed.
+  (`memmgrGetHwPteKindFromSwPteKind_TU102`, `mem_mgr_tu102.c:524-536`). Pinned user memory records the kind of its
+  layout (`os_desc_mem.c:257-270`). Channel resources (graphics context buffers) get the kind of their memory
+  descriptor, only the default kind translated (`nvGpuOpsGetChannelResourcePtes`, `nv_gpu_ops.c:10818`). Nothing found
+  in the source sets one for these buffers, so stock probably writes 0 there (read, not observed). An MMU version 3
+  entry (Hopper and later) has four bits for the kind. For a larger one stock writes a valid entry with the low four
+  bits: `nvFieldSet32` does not mask the value (`field_desc.h:275`), and the address written later
+  (`nv_gpu_ops.c:4012`, then `:4227`) replaces the bits above the field. This is read from the source, not observed.
 - **nvdriver**:
-  - UVM's own system memory entries (managed memory, semaphore pools) have kind 0 (pitch), also from Turing on.
-  - External mappings of a peer GPU's video memory have kind 0 on every GPU, whatever the object recorded.
+  - External mappings of a peer GPU's video memory ignore the kind of the object. Integrated UVM writes the default of
+    the mapping GPU (0 before Turing, 6 from Turing on); the bridge for the stock `nvidia-uvm.ko` writes 0 on every
+    GPU.
+  - Integrated UVM writes 6 for channel resources from Turing on. The bridge writes 0 on every GPU, as stock probably
+    does.
   - Pinned user memory records no kind: a block linear (before Turing) or depth/stencil layout gets the default kind.
-  - Integrated UVM turns the 0xfe of a block linear object of a GPU before Turing into 6 when a Turing or later GPU maps
-    it. Stock, and the bridge for the stock `nvidia-uvm.ko`, leave 0xfe.
+  - Integrated UVM turns the 0xfe of a block linear object of a GPU before Turing into 6 when a Turing or later GPU
+    maps it. Stock, and the bridge for the stock `nvidia-uvm.ko`, leave 0xfe.
   - Integrated UVM writes an empty entry for a kind above 0xf (most depth/stencil kinds from before Turing, such as
     0x11) when a GPU with MMU version 3 maps the object. The map call still returns OK, and access faults as unmapped.
-- **Why**: the first three are older than the change that made external mappings use the object's kind, which left them
-  alone. The other two come from the leaf writers, which translate Volta's kinds for all entries; `from_v2_pte` drops an
-  entry whose kind does not fit, so that access faults instead of using another kind (0x11 would become 1, Z16).
+- **No longer different**: integrated UVM's own entries (managed memory, semaphore pools) had kind 0 also from Turing
+  on. `ga10x_kind` now writes 6 there, in MMU versions 2 and 3.
+- **Why**: peer mappings and pinned user memory are older than the change that made external mappings use the object's
+  kind, which left them alone. The others come from the leaf writers, which translate kind 0 and Volta's kinds for all
+  entries; `from_v2_pte` drops an entry whose kind does not fit, so that access faults instead of using another kind
+  (0x11 would become 1, Z16).
 - **Stock's likely reason**: "NV_MMU_PTE_KIND_PITCH no longer exists" from Turing on (comment in `uvm_turing_mmu.c`).
-- **Suspect it when**: a kind violation (Xid 13 "2D KIND Violation") or wrong contents show up for block linear or depth
-  access to managed, peer or pinned user memory; integrated UVM and the bridge differ for memory of a Volta that a
-  Turing or later GPU maps; or a Hopper or later GPU faults on depth/stencil memory of a GPU before Turing although the
-  map call succeeded.
-- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_page_4k`, `map_external`, `map_peer_bar1`, `map_semaphore_pool` and the
-  2 MiB managed mappings), `src/nvidia/src/uvm/managed.rs` (`make_sys_pte`),
-  `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_ptes`),
-  `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`), `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`),
-  `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
+- **Suspect it when**: a kind violation (Xid 13 "2D KIND Violation") or wrong contents show up for block linear or
+  depth access to peer or pinned user memory; integrated UVM and the bridge differ for memory of a Volta that a Turing
+  or later GPU maps, for peer memory or for channel resources; or a Hopper or later GPU faults on depth/stencil memory
+  of a GPU before Turing although the map call succeeded.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_external`, `map_peer_bar1`),
+  `src/nvidia/kernel/uvm_interface_ffi.rs` (`nv_rs_uvm_iface_get_external_alloc_ptes`,
+  `nv_rs_uvm_iface_get_channel_resource_ptes`), `src/nvidia/kernel/rmapi_node.rs` (`lookup_memory`),
+  `src/nvidia/kernel/gsp_route.rs` (`ga10x_kind`), `src/nvidia/src/uvm/mmu_v3.rs` (`from_v2_pte`).
 - **Status**: open.
 
 ### SD-82: a GPU VA space with an unconfirmed page table write takes no new mappings
@@ -369,6 +376,35 @@ a new entry starts at SD-26.
   dmesg: `dma-buf: the kernel does not list the PCIe path`. The line is missing on a kernel without
   `CONFIG_PCI_P2PDMA` and for an importer that is not a PCI device.
 - **Code:** `kernel-open/nvidia/dmabuf_p2p.c` (`nv_rs_dmabuf_topology_allowed`).
+- **Status:** open.
+
+### SD-108: GA10x page tables of a client VA space are freed only when a free covers their whole 512 MiB region
+- **Stock:** the MMU walker (`libraries/mmu/mmu_walk.c`) counts the valid, sparse, reserved and hybrid entries of each
+  page-table instance. After an unmap, sparsify or unsparsify it calls `_mmuWalkPdeRelease` on the entries it changed,
+  and that frees every sub-level whose counts reached zero and writes the parent entry invalid (or sparse). A table
+  that holds nothing does not outlive the operation that emptied it.
+- **nvdriver:** keeps no counts (it reads the tables back instead). `unsparsify_range`, which frees a sparse reservation,
+  frees tables only in a 512 MiB region the range covers whole, under a PD0 table in the VA space's list:
+  - Each slot whose Big and Small page tables are in the list is cleared and those tables are freed. A slot that points
+    to a table outside the list keeps it and is unmapped as before.
+  - When every slot was freed that way, the PD0 table is freed too and the 512 MiB entry cleared. One kept slot keeps
+    the PD0 table and the entry.
+
+  The freed tables stay allocated until the caller has flushed FB and invalidated the TLB
+  (`retire_detached_tables`); when that fails they stay allocated until a later sparse free or unmap of the same VA
+  space flushes and invalidates successfully and calls `retire_detached_tables`, or until the VA space is freed.
+  Other paths that flush and invalidate (DMA map and unmap through `sync_dma_vas`) do not retire them, so after a
+  failed invalidation the detached tables count as retained video memory until one of those. Every other table stays until the
+  VA space is destroyed: one emptied by an unmap, one under a region the free only partly covers, and one that is not
+  in the list.
+- **Why:** freeing a table any other time needs to know it is empty. Without counts that means reading all its
+  entries back through BAR1, which costs more than the table saves.
+- **Stock's likely reason:** guess: it keeps video memory free and lets a later reservation over the region be a single entry.
+- **Suspect it when:** kernel-side video memory (`kernel-side video memory: peak, in use at teardown` at unload)
+  grows with a workload that maps and unmaps without freeing its reservations, or a sparse reservation or free over
+  a region that was mapped before is much slower than over a fresh one.
+- **Code:** `src/nvidia/kernel/ga10x_mem.rs` (`unsparsify_range`, `release_slot`, `detach_vas_page`,
+  `retire_detached_tables`), `src/nvidia/kernel/gsp_route.rs` (the callers of `unsparsify_range`).
 - **Status:** open.
 
 ## UVM
@@ -1296,12 +1332,15 @@ a new entry starts at SD-26.
   version byte is always 0. The bytes of `0x2080013f` past `board699PartNumber`, which stock leaves alone, are zeroed.
   It compares two current blocks for the same part in every object, whatever state bit 2 says. Of overlapping blocks at
   different offsets, `PBL` takes the good one with the higher sequence byte at each point where the block before it
-  ended; `IMG` and `OBD` take the one whose offset comes up later in flash.
+  ended; `IMG` and `OBD` take the one whose offset had its first good block later in flash. A newer block for the same
+  offset replaces that block, but keeps its place in this order.
   `0x2080014b` takes the version from the object's first block alone: it answers when only a later block is damaged or
-  missing, and answers `OBJECT_NOT_FOUND` when the first one is. Of two current blocks for the same part it checks only
-  the checksums, compares sequence bytes modulo 256, and skips both when neither is good.
-  `0x20801322` on GV100 reports what the last activation read. Stock (`_nv037253rm`) also keeps a list that it loaded,
-  but after a failed read every call tries again, unless the object was found missing. Without an activation the
+  missing, and answers `OBJECT_NOT_FOUND` when the first one is. Of two current blocks for the same part it checks that
+  header bytes 9 to 15 are zero and the checksum (waived by state bit 3), but not every header field that stock checks.
+  It compares sequence bytes modulo 256, and skips both when neither is good.
+  `0x20801322` on GV100 reports the list in force (SD-111), or why the last activation read none. Stock
+  (`_nv037253rm`) also keeps a list that it loaded, but after a failed read every call tries again, unless the object
+  was found missing. Without an activation the
   answer is 0x56: with `runtime_engines=0` a device node opens all the same, where stock starts the GPU or fails the
   open. It is 0x56 too when the page allocator refuses the list, which fails the activation; stock's control asks only
   the InfoROM. For a list whose size word is too small, nvdriver answers 0x25 also when the flash lacks the rest of
@@ -1327,6 +1366,27 @@ a new entry starts at SD-26.
   `pick_chunk_covering`, `read_pbl_into`),
   `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`),
   `src/nvidia/src/rmapi/nvml_ctrl.rs` (`gp100_inforom_image_version`, `gp100_oem_board_info`).
+- **Status:** open.
+
+### SD-111: the first list of retired pages that has any stays in force until the GPU is removed
+- **Stock:** reads the list again at the first open after a last close, when it builds a new heap (`_nv044120rm`,
+  `_nv043851rm`). In persistence mode a last close keeps both. A system resume only unloads and loads the GPU
+  (`_nv000817rm`), so the heap and its list stay. There is no PCIe error handler (`nv-pci.c`), and no start while a file
+  is open (`nv.c`).
+- **nvdriver:** the runtime keeps running after the last close, so only an activation reads the list: at the first open,
+  at a resume, and at the open after a PCIe error. The last two can find clients that still hold memory. The first list
+  with pages then stays, whether a later read fails, finds no pages or finds others. Each page has one address for ECC
+  on and one for ECC off. Which of the two is kept back is chosen when the list is applied, and stays with it even if a
+  later activation reads another ECC state. A list without pages stays against a failed read, but a later list with
+  pages replaces it, also after a resume, where stock keeps its empty one: this only takes more pages out of use.
+  `0x20801322` always describes the list in force. A GPU that is added again after a removal starts without a list. The
+  Tesla P100 and older GPUs use the same code.
+- **Why:** dropping a page from the list lets the allocator hand out memory that is known to be bad.
+- **Stock's likely reason:** guess: its list lives as long as the heap that was built from it.
+- **Suspect it when:** a page added to the flash while the GPU is bound is still used, or missing from
+  `nvidia-smi -q -d PAGE_RETIREMENT`, after all files were closed, or old pages are listed after the flash changed. Or
+  a retired page is handed out, or the wrong one kept back, after a later activation read the ECC state differently.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`, `nv_rs_rmapi_gpu_add`).
 - **Status:** open.
 
 ## RM control translation

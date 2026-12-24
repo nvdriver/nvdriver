@@ -459,9 +459,9 @@ impl GpuTable {
             .find(|gpu| gpu.card.gpu_id == gpu_id)
             .and_then(|gpu| gpu.facts.as_mut())
     }
-    /// Records the InfoROM `PBL` retired-page entries that the activation parsed for
-    /// `gpu_id`, or why it has none; this replaces what an earlier activation left. The entries are
-    /// copied field by field so the kernel object gets no `memcpy` call.
+    /// Records the InfoROM `PBL` retired-page entries that are now in force for `gpu_id`, or why
+    /// there are none; this replaces what was recorded. The entries are copied field by field so
+    /// the kernel object gets no `memcpy` call.
     pub fn set_pbl_entries(&mut self, gpu_id: u32, entries: &PblEntries) {
         let Some(slot) = self.slot_of_gpu(gpu_id) else {
             return;
@@ -485,7 +485,7 @@ impl GpuTable {
         let slot = self.slot_of_gpu(gpu_id)?;
         (self.pbl_entries[slot].count != 0).then_some(&self.pbl_entries[slot])
     }
-    /// The [`PblEntries::status`] of the list that the last activation of `gpu_id` read.
+    /// The [`PblEntries::status`] of the list in force for `gpu_id`, or of the last failed read.
     pub fn pbl_status(&self, gpu_id: u32) -> NvStatus {
         self.slot_of_gpu(gpu_id)
             .map_or(PblEntries::NOT_READ, |slot| self.pbl_entries[slot].status)

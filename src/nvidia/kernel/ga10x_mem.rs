@@ -19,6 +19,7 @@
 //! Callers hold the RM API node's lock, or are the boot before the GPU is published.
 use core::ffi::c_void;
 
+use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
 use nv_rs_core::uvm::mmu_v3;
@@ -140,11 +141,15 @@ pub(crate) const SPARSE_PTE: u64 = 0x8;
 struct VasPageList {
     root: u64,
     pages: crate::kernel_vec::KernelVec<u64>,
+    /// Tables nothing points to any more, still allocated until the GPU's TLB has dropped them
+    /// ([`Ga10xMem::retire_detached_tables`]).
+    detached: crate::kernel_vec::KernelVec<u64>,
 }
 
 impl VasPageList {
     fn clear_and_deactivate(&mut self) {
         self.pages.clear_and_free();
+        self.detached.clear_and_free();
         self.root = 0;
     }
 }
@@ -463,6 +468,7 @@ impl Ga10xMem {
             if entry.root == 0 {
                 entry.root = root;
                 entry.pages = pages;
+                entry.detached = crate::kernel_vec::KernelVec::new();
                 return Ok(());
             }
         }
@@ -470,7 +476,15 @@ impl Ga10xMem {
             pages.clear_and_free();
             return Err(ENOMEM);
         }
-        if self.vas_pages.push(VasPageList { root, pages }).is_none() {
+        if self
+            .vas_pages
+            .push(VasPageList {
+                root,
+                pages,
+                detached: crate::kernel_vec::KernelVec::new(),
+            })
+            .is_none()
+        {
             return Err(ENOMEM);
         }
         Ok(())
@@ -544,6 +558,14 @@ impl Ga10xMem {
     #[cfg(test)]
     pub(crate) fn test_tracked_vas_count(&self) -> usize {
         self.vas_pages.iter().filter(|e| e.root != 0).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_detached_count(&self, root: u64) -> Option<usize> {
+        self.vas_pages
+            .iter()
+            .find(|e| e.root == root)
+            .map(|e| e.detached.len())
     }
 
     #[cfg(test)]
@@ -907,15 +929,19 @@ impl Ga10xMem {
     /// must call [`crate::ga10x::Ga10x::fb_flush`] and fail closed here with `EOPNOTSUPP`.
     pub fn fb_flush(&self) -> Result<(), i32> {
         self.drain_bar1_wc();
-        let ok = match self.flush_mode {
+        match self.flush_mode {
             fw::SysmembarFlush::XalUflush => {
                 let start = self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH);
-                fw::xal_fb_flush_wait(
+                if fw::xal_fb_flush_wait(
                     start,
                     || self.regs.rd(fw::XAL_UFLUSH_FB_FLUSH_COMPLETED),
                     crate::ga10x_gsp::now_ns,
                     || crate::ga10x_gsp::busy_us(1),
-                )
+                ) {
+                    Ok(())
+                } else {
+                    Err(ETIMEDOUT)
+                }
             }
             fw::SysmembarFlush::LegacyUflush => {
                 self.regs.wr(fw::UFLUSH_FB_FLUSH, 1);
@@ -925,9 +951,8 @@ impl Ga10xMem {
                     || crate::ga10x_gsp::busy_us(1),
                 )
             }
-            fw::SysmembarFlush::GspControl => return Err(-95), // -EOPNOTSUPP
-        };
-        if ok { Ok(()) } else { Err(ETIMEDOUT) }
+            fw::SysmembarFlush::GspControl => Err(-95), // -EOPNOTSUPP
+        }
     }
 
     pub fn rd64(&self, fb: u64) -> u64 {
@@ -1776,191 +1801,218 @@ impl Ga10xMem {
             ([((va >> 47) & 3) * 8, pd2, pd1, pd0, 0], 4)
         }
     }
+}
 
-    // ---- BAR1 ----
+// ---- BAR1 ----
 
-    /// Maps video memory 1:1 into BAR1 under GSP-RM's BAR1 root (2 MiB pages), then checks a word both ways.
-    /// On non-ReBAR MMU v2 GPUs (`fw::plan_gsp_dynamic_bar1`), keeps `[0, static_end)` permanently 1:1
-    /// (covering GSP-RM reserved low VRAM, `pt_wc`, and a static client prefix) and activates `dyn_bar1`
-    /// over `[static_end, vram - 4 KiB)` to map arbitrary physical VRAM addresses across the full VRAM heap.
-    /// When BAR1 stops below the client heap (`client_base >= vram`) the static prefix holds only the
-    /// minimum 2 MiB and there is no static client page: the root switch is then verified by the dynamic
-    /// BAR1 round-trip check (`bar1_dyn_check`) inside `activate_dynamic_bar1`, and a failed activation
-    /// fails this open instead of continuing without a client mapping.
-    /// The extent is published (`bar1_mapped`) only once the invalidate and the check succeeded; on any failure
-    /// the tables go back (and dynamic BAR1 falls back cleanly to static 1:1 if its probe fails).
-    #[inline(never)]
-    pub fn bar1_identity(
-        &mut self,
-        chip: nv_rs_core::gpu::chip_arch::BootId,
-        gpu_id: u32,
-        dyn_bar1: &mut crate::bar1_dynamic_hw::DynamicBar1Hw,
-    ) -> Result<(), i32> {
-        let kind = fw::Bar1Invalidate::from_boot(chip);
-        self.bar1_invalidate = kind;
-        self.membar_war = kind.membar_war();
-        // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
-        let doorbell_bytes = if self.v3 { fw::BAR1_DOORBELL_SLOT } else { 0 };
-        let Some((len, n_pd0, vram)) =
-            fw::bar1_identity_extent(self.bar1_size, self.info.fb_length)
-                .and_then(|(len, n)| Some((len, n, len.checked_sub(doorbell_bytes)?)))
-                .filter(|e| e.2 != 0)
-        else {
-            crate::ga10x_gsp::error(
-                self.regs.0,
-                b"BAR1 window: no usable extent (BAR1 bytes, video memory bytes)\0",
-                self.bar1_size,
-                self.info.fb_length,
-                0,
-                0,
-            );
-            return Err(EINVAL);
-        };
-        let root = self.info.bar1_pde;
-        let old = self.rd64(root);
-        if !kind.root_entry_readable(old) {
-            crate::ga10x_gsp::error(
-                self.regs.0,
-                b"BAR1 root: unreadable entry (root, entry)\0",
-                root,
-                old,
-                0,
-                0,
-            );
-            return Err(EIO);
-        }
-        let dyn_plan = fw::plan_gsp_dynamic_bar1(
-            vram,
-            self.int_top,
-            self.client_base,
-            self.client_last,
-            self.v3,
+/// Maps video memory 1:1 into BAR1 under GSP-RM's BAR1 root (2 MiB pages), then checks a word both ways.
+/// On non-ReBAR MMU v2 GPUs (`fw::plan_gsp_dynamic_bar1`), keeps `[0, static_end)` permanently 1:1
+/// (covering GSP-RM reserved low VRAM, `pt_wc`, and a static client prefix) and activates `dyn_bar1`
+/// over `[static_end, vram - 4 KiB)` to map arbitrary physical VRAM addresses across the full VRAM heap.
+/// When BAR1 stops below the client heap (`client_base >= vram`) the static prefix holds only the
+/// minimum 2 MiB and there is no static client page: the root switch is then verified by the dynamic
+/// BAR1 round-trip check (`bar1_dyn_check`) inside `activate_dynamic_bar1`, and a failed activation
+/// fails this open instead of continuing without a client mapping.
+/// The extent is published (`bar1_mapped`) only once the invalidate and the check succeeded; on any failure
+/// the tables go back (and dynamic BAR1 falls back cleanly to static 1:1 if its probe fails).
+#[inline(never)]
+pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
+    let kind = fw::Bar1Invalidate::from_boot(g.boot_id());
+    g.mem.bar1_invalidate = kind;
+    g.mem.membar_war = kind.membar_war();
+    // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
+    let doorbell_bytes = if g.mem.v3 { fw::BAR1_DOORBELL_SLOT } else { 0 };
+    let Some((len, n_pd0, vram)) =
+        fw::bar1_identity_extent(g.mem.bar1_size, g.mem.info.fb_length)
+            .and_then(|(len, n)| Some((len, n, len.checked_sub(doorbell_bytes)?)))
+            .filter(|e| e.2 != 0)
+    else {
+        crate::ga10x_gsp::error(
+            g.mem.regs.0,
+            b"BAR1 window: no usable extent (BAR1 bytes, video memory bytes)\0",
+            g.mem.bar1_size,
+            g.mem.info.fb_length,
+            0,
+            0,
         );
-        let static_end = dyn_plan.map_or(vram, |p| p.static_end);
-        // `bar1_check(static_end)` needs a client page inside the static prefix. A BAR1 that stops
-        // below the client heap (`client_base >= vram`) has none: the plan is accepted for exactly
-        // that geometry and its root switch is verified by `bar1_dyn_check` in
-        // `activate_dynamic_bar1` instead.
-        let static_verify =
-            fw::bar1_plan_has_static_client_probe(vram, static_end, self.client_base, self.client_last);
-        let dyn_verified = dyn_plan.is_some() && !static_verify;
-        // the top of the kernel-side area in the BAR1 space the plan left for it (2 MiB entries)
-        let pt_slot = dyn_plan.map_or(0, |p| p.dynamic_va_start - p.static_end);
-        let pt_slot_fb = self.int_top.saturating_sub(pt_slot);
-        let pt_slot = if pt_slot_fb >= self.int_floor && pt_slot_fb & ((2 << 20) - 1) == 0 {
-            pt_slot
+        return Err(EINVAL);
+    };
+    let root = g.mem.info.bar1_pde;
+    let old = g.mem.rd64(root);
+    if !kind.root_entry_readable(old) {
+        crate::ga10x_gsp::error(
+            g.mem.regs.0,
+            b"BAR1 root: unreadable entry (root, entry)\0",
+            root,
+            old,
+            0,
+            0,
+        );
+        return Err(EIO);
+    }
+    let dyn_plan = fw::plan_gsp_dynamic_bar1(
+        vram,
+        g.mem.int_top,
+        g.mem.client_base,
+        g.mem.client_last,
+        g.mem.v3,
+    );
+    let static_end = dyn_plan.map_or(vram, |p| p.static_end);
+    // `bar1_check(static_end)` needs a client page inside the static prefix. A BAR1 that stops
+    // below the client heap (`client_base >= vram`) has none: the plan is accepted for exactly
+    // that geometry and its root switch is verified by `bar1_dyn_check` in
+    // `activate_dynamic_bar1` instead.
+    let static_verify = fw::bar1_plan_has_static_client_probe(
+        vram,
+        static_end,
+        g.mem.client_base,
+        g.mem.client_last,
+    );
+    let dyn_verified = dyn_plan.is_some() && !static_verify;
+    // the top of the kernel-side area in the BAR1 space the plan left for it (2 MiB entries)
+    let pt_slot = dyn_plan.map_or(0, |p| p.dynamic_va_start - p.static_end);
+    let pt_slot_fb = g.mem.int_top.saturating_sub(pt_slot);
+    let pt_slot = if pt_slot_fb >= g.mem.int_floor && pt_slot_fb & ((2 << 20) - 1) == 0 {
+        pt_slot
+    } else {
+        0
+    };
+    // the directories between the root and PD0, a page each: PD1, PD2 and, in version 3, PD3.
+    // Place them at the top of the internal pool so `int_floor + 0` stays free for aligned GR globals.
+    let uppers: u64 = if g.mem.v3 { 3 } else { 2 };
+    let Some(pd1) = g.mem.alloc_top(uppers << 12, 0x1000) else {
+        return Err(ENOMEM);
+    };
+    let Some(pd0) = g.mem.alloc_top((n_pd0 as u64) << 12, 0x1000) else {
+        g.mem.free(pd1, uppers << 12);
+        return Err(ENOMEM);
+    };
+    let mut va = 0u64;
+    while va < len {
+        let pte = if va >= static_end && va - static_end < pt_slot {
+            g.mem.pte(pt_slot_fb + (va - static_end), false, 0, false, false)
+        } else if dyn_plan.is_some() && va >= static_end {
+            SPARSE_PDE
         } else {
-            0
+            g.mem.pte(va, false, 0, false, false)
         };
-        // the directories between the root and PD0, a page each: PD1, PD2 and, in version 3, PD3.
-        // Place them at the top of the internal pool so `int_floor + 0` stays free for aligned GR globals.
-        let uppers: u64 = if self.v3 { 3 } else { 2 };
-        let Some(pd1) = self.alloc_top(uppers << 12, 0x1000) else {
+        g.mem.wr64(pd0 + (va >> 21) * 16, pte);
+        va += 2 << 20;
+    }
+    for i in 0..n_pd0 as u64 {
+        let pde = g.mem.pde(pd0 + (i << 12));
+        g.mem.wr64(pd1 + 8 * i, pde);
+    }
+    for i in 1..uppers {
+        let pde = g.mem.pde(pd1 + ((i - 1) << 12));
+        g.mem.wr64(pd1 + (i << 12), pde);
+    }
+    let mut small = None;
+    if g.mem.v3 {
+        let Some(pt) = g.mem.alloc_top(0x1000, 0x1000) else {
+            g.mem.free(pd0, (n_pd0 as u64) << 12);
+            g.mem.free(pd1, uppers << 12);
             return Err(ENOMEM);
         };
-        let Some(pd0) = self.alloc_top((n_pd0 as u64) << 12, 0x1000) else {
-            self.free(pd1, uppers << 12);
-            return Err(ENOMEM);
-        };
-        let mut va = 0u64;
-        while va < len {
-            let entry = if va >= static_end && va - static_end < pt_slot {
-                self.pte(pt_slot_fb + (va - static_end), false, 0, false, false)
-            } else if dyn_plan.is_some() && va >= static_end {
-                SPARSE_PDE
-            } else {
-                self.pte(va, false, 0, false, false)
-            };
-            self.wr64(pd0 + (va >> 21) * 16, entry);
-            va += 2 << 20;
+        for i in 0..BAR1_DOORBELL_BYTES >> 12 {
+            let reg = VF_DOORBELL_PAGE + (i << 12);
+            let pte = g.mem.pte(
+                reg,
+                true,
+                mmu_v3::PTE_KIND_SMSKED_MESSAGE as u8,
+                false,
+                false,
+            );
+            g.mem.wr64(pt + 8 * i, pte);
         }
-        for i in 0..n_pd0 as u64 {
-            self.wr64(pd1 + 8 * i, self.pde(pd0 + (i << 12)));
-        }
-        for i in 1..uppers {
-            self.wr64(pd1 + (i << 12), self.pde(pd1 + ((i - 1) << 12)));
-        }
-        let mut small = None;
-        if self.v3 {
-            let Some(pt) = self.alloc_top(0x1000, 0x1000) else {
-                self.free(pd0, (n_pd0 as u64) << 12);
-                self.free(pd1, uppers << 12);
-                return Err(ENOMEM);
-            };
-            for i in 0..BAR1_DOORBELL_BYTES >> 12 {
-                let reg = VF_DOORBELL_PAGE + (i << 12);
-                self.wr64(
-                    pt + 8 * i,
-                    self.pte(
-                        reg,
-                        true,
-                        mmu_v3::PTE_KIND_SMSKED_MESSAGE as u8,
-                        false,
-                        false,
-                    ),
-                );
-            }
-            let [big, small_pde] = mmu_v3::make_dual_pde(None, Some((pt, true)), false);
-            self.wr64(pd0 + (vram >> 21) * 16, big);
-            self.wr64(pd0 + (vram >> 21) * 16 + 8, small_pde);
-            small = Some(pt);
-        }
-        let entry = self.pde(pd1 + ((uppers - 1) << 12));
-        if dyn_plan.is_some() {
-            // Bound and revoke any pre-activation dma-bufs extending beyond `static_end`
-            // BEFORE switching BAR1 page tables to sparse/dynamic slots (`nv_rs_rmapi_node_lock`
-            // is not held here, and dynamic BAR1 admission remains closed until `publish_facts`).
-            // SAFETY: Caller (`ga10x::open`) does not hold `nv_rs_rmapi_node_lock`.
-            unsafe { crate::rmapi_node::mark_bar1_static_ready(gpu_id, static_end) };
-        }
-        let r = kind.replace_bar1_root(self, root, old, entry, self.info.fb_length, || {
+        let [big, small_pde] = mmu_v3::make_dual_pde(None, Some((pt, true)), false);
+        g.mem.wr64(pd0 + (vram >> 21) * 16, big);
+        g.mem.wr64(pd0 + (vram >> 21) * 16 + 8, small_pde);
+        small = Some(pt);
+    }
+    let top_pd_pa = pd1 + ((uppers - 1) << 12);
+    let entry = g.mem.pde(top_pd_pa);
+    let fb_len = g.mem.info.fb_length;
+    if dyn_plan.is_some() {
+        // Bound and revoke any pre-activation dma-bufs extending beyond `static_end`
+        // BEFORE switching BAR1 page tables to sparse/dynamic slots (`nv_rs_rmapi_node_lock`
+        // is not held here, and dynamic BAR1 admission remains closed until `publish_facts`).
+        // SAFETY: Caller (`ga10x::open`) does not hold `nv_rs_rmapi_node_lock`.
+        unsafe { crate::rmapi_node::mark_bar1_static_ready(g.gpu_id, static_end) };
+    }
+    let r = kind.replace_bar1_root(
+        g,
+        root,
+        old,
+        entry,
+        fb_len,
+        |g| {
             if static_verify {
-                self.bar1_check(static_end)
+                bar1_check(g, static_end)
             } else if dyn_verified {
                 Ok(())
             } else {
                 Err(EINVAL)
             }
-        });
-        if let Err((e, rollback)) = r {
-            // without the invalidate the GPU may still walk these tables: then they stay allocated
-            if rollback.is_ok() {
-                self.free(pd0, (n_pd0 as u64) << 12);
-                self.free(pd1, uppers << 12);
-                if let Some(pt) = small {
-                    self.free(pt, 0x1000);
-                }
-                if dyn_plan.is_some() {
-                    // `old` is back in the root and BAR1 was invalidated: withdraw the static
-                    // ceiling published before the root switch so a failed open leaves no
-                    // stale limit behind. If the rollback failed the ceiling stays (fail closed).
-                    // SAFETY: Caller (`ga10x::open`) does not hold `nv_rs_rmapi_node_lock`.
-                    unsafe { crate::rmapi_node::clear_bar1_static_state(gpu_id) };
-                }
+        },
+        |g| log_bar1_failure_diag(g, kind, top_pd_pa, root),
+    );
+    if let Err((e, rollback)) = r {
+        // without the invalidate the GPU may still walk these tables: then they stay allocated
+        if rollback.is_ok() {
+            g.mem.free(pd0, (n_pd0 as u64) << 12);
+            g.mem.free(pd1, uppers << 12);
+            if let Some(pt) = small {
+                g.mem.free(pt, 0x1000);
             }
-            crate::ga10x_gsp::error(
-                self.regs.0,
-                b"BAR1 window: setup failed (error, rollback error)\0",
-                e as u64,
-                rollback.err().unwrap_or(0) as u64,
-                0,
-                0,
-            );
-            return Err(e);
+            if dyn_plan.is_some() {
+                // `old` is back in the root and BAR1 was invalidated: withdraw the static
+                // ceiling published before the root switch so a failed open leaves no
+                // stale limit behind. If the rollback failed the ceiling stays (fail closed).
+                // SAFETY: Caller (`ga10x::open`) does not hold `nv_rs_rmapi_node_lock`.
+                unsafe { crate::rmapi_node::clear_bar1_static_state(g.gpu_id) };
+            }
         }
-        self.bar1_mapped = static_end;
-        self.bar1_doorbell = if self.v3 { vram } else { 0 };
-        if self.int_top <= static_end {
-            self.map_pt_wc(self.int_floor, self.int_floor);
-        }
-        if let Some(plan) = dyn_plan {
-            if let Err(e) = self.activate_dynamic_bar1(dyn_bar1, root, pd1, vram, plan) {
-                let dyn_torn = dyn_bar1.teardown_if_restored(self);
+        crate::ga10x_gsp::error(
+            g.mem.regs.0,
+            b"BAR1 window: setup failed (error, rollback error)\0",
+            e as u64,
+            rollback.err().unwrap_or(0) as u64,
+            0,
+            0,
+        );
+        return Err(e);
+    }
+    g.mem.bar1_mapped = static_end;
+    g.mem.bar1_doorbell = if g.mem.v3 { vram } else { 0 };
+    if g.mem.int_top <= static_end {
+        let floor = g.mem.int_floor;
+        g.mem.map_pt_wc(floor, floor);
+    }
+    if let Some(plan) = dyn_plan {
+        fw::activate_with_failure_diag(
+            g,
+            |g| {
+                activate_dynamic_bar1(g, kind, top_pd_pa, root, pd1, vram, plan)?;
+                if pt_slot != 0 {
+                    map_pt_slot(g, pt_slot_fb, static_end);
+                }
+                Ok(())
+            },
+            |g, snap| {
+                if let Some(snap) =
+                    snap.or_else(|| capture_bar1_failure_diag(&g.mem, kind, top_pd_pa, root))
+                {
+                    emit_bar1_failure_diag(g.mem.regs.0, snap);
+                }
+            },
+            |g, e| {
+                let dyn_torn = g.dyn_bar1.teardown_if_restored(&mut g.mem);
                 if !dyn_torn {
                     // Owned PDE0 / PT pages may still be linked from PD1/PDE0 until
                     // `restore_hw_tables` succeeds; mark dynamic BAR1 inactive while keeping
                     // page ownership tracked so GPU teardown can retry unlinking and reclaim.
-                    dyn_bar1.deactivate_retaining_pt_pages();
+                    g.dyn_bar1.deactivate_retaining_pt_pages();
                 }
                 if !static_verify {
                     // No static client page exists to carry the boot round-trip probe: fail the
@@ -1971,21 +2023,21 @@ impl Ga10xMem {
                     // the tables stay allocated and the ceiling stays published (fail closed),
                     // since the GPU may still walk the replacement root.
                     if kind
-                        .restore_bar1_root(self, root, old, self.info.fb_length)
+                        .restore_bar1_root(g, root, old, g.mem.info.fb_length)
                         .is_ok()
                     {
                         if dyn_torn {
-                            self.free(pd0, (n_pd0 as u64) << 12);
-                            self.free(pd1, uppers << 12);
+                            g.mem.free(pd0, (n_pd0 as u64) << 12);
+                            g.mem.free(pd1, uppers << 12);
                             if let Some(pt) = small {
-                                self.free(pt, 0x1000);
+                                g.mem.free(pt, 0x1000);
                             }
                         }
                         // SAFETY: Caller (`ga10x::open`) does not hold `nv_rs_rmapi_node_lock`;
                         // the previous static 1:1 root is active and BAR1 was invalidated.
-                        unsafe { crate::rmapi_node::clear_bar1_static_state(gpu_id) };
+                        unsafe { crate::rmapi_node::clear_bar1_static_state(g.gpu_id) };
                         crate::ga10x_gsp::error(
-                            self.regs.0,
+                            g.mem.regs.0,
                             b"BAR1 dynamic init failed below the client heap; restored previous root (err, dyn_torn)\0",
                             e as u64,
                             dyn_torn as u64,
@@ -1994,22 +2046,33 @@ impl Ga10xMem {
                         );
                     } else {
                         crate::ga10x_gsp::error(
-                            self.regs.0,
+                            g.mem.regs.0,
                             b"BAR1 dynamic init failed below the client heap; root restore failed, keeping tables and static limit (err, static_mapped)\0",
                             e as u64,
-                            self.bar1_mapped,
+                            g.mem.bar1_mapped,
                             0,
                             0,
                         );
                     }
                     return Err(EINVAL);
                 }
+                if !dyn_torn {
+                    crate::ga10x_gsp::error(
+                        g.mem.regs.0,
+                        b"BAR1 dynamic init failed; teardown incomplete, keeping verified prefix (err, static_mapped)\0",
+                        e as u64,
+                        g.mem.bar1_mapped,
+                        0,
+                        0,
+                    );
+                    return Ok(());
+                }
                 let mut writes_ok = true;
                 let mut fb = static_end;
                 while fb < vram {
-                    let pte = self.pte(fb, false, 0, false, false);
-                    if self.try_wr64(pd0 + (fb >> 21) * 16, pte).is_err()
-                        || self.try_wr64(pd0 + (fb >> 21) * 16 + 8, 0).is_err()
+                    let pte = g.mem.pte(fb, false, 0, false, false);
+                    if g.mem.try_wr64(pd0 + (fb >> 21) * 16, pte).is_err()
+                        || g.mem.try_wr64(pd0 + (fb >> 21) * 16 + 8, 0).is_err()
                     {
                         writes_ok = false;
                         break;
@@ -2017,63 +2080,280 @@ impl Ga10xMem {
                     fb += 2 << 20;
                 }
                 let restored_hw =
-                    writes_ok && self.fb_flush().is_ok() && self.invalidate_locked(|| kind.issue(self, root)).is_ok();
+                    writes_ok && g.fb_flush().is_ok() && g.mem.invalidate_locked(|| kind.issue(g, root)).is_ok();
                 if restored_hw {
-                    let upper_probe_ok = fw::bar1_static_fallback_probe_va(
-                        self.client_base,
-                        self.client_last,
+                    let upper_probe = fw::bar1_static_fallback_probe_va(
+                        g.mem.client_base,
+                        g.mem.client_last,
                         static_end,
                         vram,
                     )
-                    .is_some_and(|va| {
-                        self.bar1_roundtrip_probe(va, va)
-                            .is_ok_and(|(got, back)| got == 0x6a10_2b1a && back == 0x51de_0ba1)
+                    .ok_or(EINVAL)
+                    .and_then(|va| {
+                        let (got, back) = bar1_roundtrip_probe(g, va, va)?;
+                        if got == 0x6a10_2b1a && back == 0x51de_0ba1 {
+                            Ok(())
+                        } else {
+                            Err(EIO)
+                        }
                     });
-                    if upper_probe_ok {
-                        self.bar1_mapped = vram;
-                        crate::ga10x_gsp::error(
-                            self.regs.0,
-                            b"BAR1 dynamic init failed; restored static 1:1 (err, static_mapped)\0",
-                            e as u64,
-                            self.bar1_mapped,
-                            0,
-                            0,
-                        );
-                    } else {
-                        crate::ga10x_gsp::error(
-                            self.regs.0,
-                            b"BAR1 dynamic init failed; static restore check failed, keeping verified prefix (err, static_mapped)\0",
-                            e as u64,
-                            self.bar1_mapped,
-                            0,
-                            0,
-                        );
+                    match upper_probe {
+                        Ok(()) => {
+                            g.mem.bar1_mapped = vram;
+                            crate::ga10x_gsp::error(
+                                g.mem.regs.0,
+                                b"BAR1 dynamic init failed; restored static 1:1 (err, static_mapped)\0",
+                                e as u64,
+                                g.mem.bar1_mapped,
+                                0,
+                                0,
+                            );
+                        }
+                        Err(probe_err) => {
+                            crate::ga10x_gsp::error(
+                                g.mem.regs.0,
+                                b"BAR1 dynamic init failed; static restore check failed, keeping verified prefix (err, probe_err, static_mapped)\0",
+                                e as u64,
+                                probe_err as u64,
+                                g.mem.bar1_mapped,
+                                0,
+                            );
+                        }
                     }
                 } else {
                     crate::ga10x_gsp::error(
-                        self.regs.0,
+                        g.mem.regs.0,
                         b"BAR1 dynamic init failed; static restore failed, keeping verified prefix (err, static_mapped)\0",
                         e as u64,
-                        self.bar1_mapped,
+                        g.mem.bar1_mapped,
                         0,
                         0,
                     );
                 }
-            } else if pt_slot != 0 {
-                self.map_pt_slot(pt_slot_fb, static_end);
-            }
-        }
-        crate::ga10x_gsp::note(
-            self.regs.0,
-            b"BAR1 window: VRAM 1:1 (bytes, PD1, PD0, root)\0",
-            self.bar1_mapped,
-            pd1,
-            pd0,
-            root,
-        );
-        Ok(())
+                Ok(())
+            },
+        )?;
     }
+    crate::ga10x_gsp::note(
+        g.mem.regs.0,
+        b"BAR1 window: VRAM 1:1 (bytes, PD1, PD0, root)\0",
+        g.mem.bar1_mapped,
+        pd1,
+        pd0,
+        root,
+    );
+    Ok(())
+}
 
+/// Logs Turing / GA10x bind and VF PRI MMU fault registers only when BAR1 setup fails.
+#[derive(Clone, Copy)]
+struct Bar1FailureSnapshot {
+    diag: fw::Bar1FailureDiag,
+    top_pd: u64,
+    root: u64,
+    invalidate: u32,
+}
+
+#[inline(never)]
+fn capture_bar1_failure_diag(
+    mem: &Ga10xMem,
+    kind: fw::Bar1Invalidate,
+    top_pd_pa: u64,
+    root: u64,
+) -> Option<Bar1FailureSnapshot> {
+    let diag = kind.read_failure_diag(mem)?;
+    Some(Bar1FailureSnapshot {
+        diag,
+        top_pd: mem.rd64(top_pd_pa),
+        root: mem.rd64(root),
+        invalidate: mem.regs.rd(fw::VF_MMU_INVALIDATE),
+    })
+}
+
+#[inline(never)]
+fn emit_bar1_failure_diag(pci: *mut core::ffi::c_void, snap: Bar1FailureSnapshot) {
+    let d = snap.diag;
+    crate::ga10x_gsp::error(
+        pci,
+        b"BAR1 bind state (VF block, VF status, PBUS block, PBUS status)\0",
+        u64::from(d.vf_bar1_block),
+        u64::from(d.vf_bind_status),
+        u64::from(d.pbus_bar1_block),
+        u64::from(d.pbus_bind_status),
+    );
+    crate::ga10x_gsp::error(
+        pci,
+        b"BAR1 MMU fault (addr, inst, info, status)\0",
+        d.fault_addr,
+        d.fault_inst,
+        u64::from(d.fault_info),
+        u64::from(d.fault_status),
+    );
+    crate::ga10x_gsp::error(
+        pci,
+        b"BAR1 state (top PD, root, invalidate)\0",
+        snap.top_pd,
+        snap.root,
+        u64::from(snap.invalidate),
+        0,
+    );
+}
+
+#[inline(never)]
+fn log_bar1_failure_diag(g: &Ga10xGpu, kind: fw::Bar1Invalidate, top_pd_pa: u64, root: u64) {
+    if let Some(snap) = capture_bar1_failure_diag(&g.mem, kind, top_pd_pa, root) {
+        emit_bar1_failure_diag(g.mem.regs.0, snap);
+    }
+}
+
+/// [`Ga10xMem::map_pt_wc`] for the top of an area above BAR1, after a word went both ways through the
+/// slot. Without the window page tables stay in system memory.
+#[inline(never)]
+fn map_pt_slot(g: &mut Ga10xGpu, floor: u64, bar1_va: u64) {
+    let Some(page) = g.mem.alloc_top(0x1000, 0x1000) else {
+        return;
+    };
+    let probe = if page >= floor {
+        bar1_roundtrip_probe(g, page, bar1_va + (page - floor))
+    } else {
+        Err(ENOMEM)
+    };
+    g.mem.free(page, 0x1000);
+    match probe {
+        Ok((0x6a10_2b1a, 0x51de_0ba1)) => g.mem.map_pt_wc(floor, bar1_va),
+        other => {
+            let (got, back) = other.unwrap_or((0, 0));
+            crate::ga10x_gsp::error(
+                g.mem.regs.0,
+                b"BAR1 page-table window: check failed (floor, BAR1 offset, words read)\0",
+                floor,
+                bar1_va,
+                u64::from(got),
+                u64::from(back),
+            );
+        }
+    }
+}
+
+/// Writes `0x6a10_2b1a` via BAR0 at `phys` and clears `phys + 4`, drains and flushes FB,
+/// reads back through `bar1_va`, writes `0x51de_0ba1` through `bar1_va + 4`, reads back via BAR0
+/// at `phys + 4` when all BAR1 ops succeed, always unmaps BAR1, and zeroes both words.
+#[inline(never)]
+fn bar1_roundtrip_probe(g: &mut Ga10xGpu, phys: u64, bar1_va: u64) -> Result<(u32, u32), i32> {
+    fw::bar1_roundtrip_probe_with(g, phys, bar1_va)
+}
+
+/// A word written through the BAR0 window reads back through BAR1, and the other way round.
+#[inline(never)]
+fn bar1_check(g: &mut Ga10xGpu, mapped_len: u64) -> Result<(), i32> {
+    let va = fw::bar1_probe_va(g.mem.client_base, g.mem.client_last, mapped_len).ok_or(EINVAL)?;
+    let (got, back) = bar1_roundtrip_probe(g, va, va)?;
+    crate::ga10x_gsp::note(
+        g.mem.regs.0,
+        b"BAR1 check: window->BAR1, BAR1->window (want 6a102b1a, 51de0ba1)\0",
+        u64::from(got),
+        u64::from(back),
+        0,
+        0,
+    );
+    if got == 0x6a10_2b1a && back == 0x51de_0ba1 {
+        Ok(())
+    } else {
+        Err(EIO)
+    }
+}
+
+#[inline(never)]
+fn activate_dynamic_bar1(
+    g: &mut Ga10xGpu,
+    kind: fw::Bar1Invalidate,
+    top_pd_pa: u64,
+    root: u64,
+    pd1: u64,
+    vram: u64,
+    plan: fw::GspDynamicBar1Plan,
+) -> Result<(), (i32, Option<Bar1FailureSnapshot>)> {
+    let probe_phys =
+        fw::bar1_dyn_probe_phys(g.mem.client_base, g.mem.client_last, plan.static_end, vram)
+            .ok_or((EINVAL, None))?;
+    g.dyn_bar1
+        .init_range(root, pd1, plan.dynamic_va_start, vram, plan.force_64k)
+        .map_err(|_| (ENOMEM, None))?;
+    bar1_dyn_check(g, kind, top_pd_pa, root, probe_phys)?;
+    crate::ga10x_gsp::note(
+        g.mem.regs.0,
+        b"BAR1 dynamic window: active (static_end, dyn_start, dyn_end, probe_phys)\0",
+        plan.static_end,
+        g.dyn_bar1.va_start(),
+        g.dyn_bar1.va_end(),
+        probe_phys,
+    );
+    Ok(())
+}
+
+/// Boot-time dynamic BAR1 roundtrip self-check: maps 64 KiB of high VRAM at `probe_phys`
+/// into `[dyn_bar1.va_start(), dyn_bar1.va_end())`, verifies BAR0 <-> BAR1 read/write, and
+/// unmaps cleanly with zero residual pinned spans.
+#[inline(never)]
+fn bar1_dyn_check(
+    g: &mut Ga10xGpu,
+    kind: fw::Bar1Invalidate,
+    top_pd_pa: u64,
+    root: u64,
+    probe_phys: u64,
+) -> Result<(), (i32, Option<Bar1FailureSnapshot>)> {
+    let mut chunks = crate::kernel_vec::AutoKernelVec::new();
+    let mut map_snap = None;
+    let cookie = g
+        .dyn_bar1
+        .map_with_on_hw_failure(
+            &mut g.mem,
+            &[(probe_phys, nv_rs_core::mmu::bar1_dynamic::BAR1_PAGE_64K)],
+            false,
+            false,
+            &mut chunks.0,
+            |mem| map_snap = capture_bar1_failure_diag(mem, kind, top_pd_pa, root),
+        )
+        .map_err(|_| (EIO, map_snap))?;
+    let bar1_va = if chunks.0.len() == 1 {
+        chunks.0.as_slice()[0].base
+    } else {
+        let snap = capture_bar1_failure_diag(&g.mem, kind, top_pd_pa, root);
+        g.dyn_bar1.unmap(&mut g.mem, cookie);
+        return Err((EIO, snap));
+    };
+    let probe = if bar1_va >= g.dyn_bar1.va_start()
+        && bar1_va
+            .checked_add(nv_rs_core::mmu::bar1_dynamic::BAR1_PAGE_64K)
+            .is_some_and(|end| end <= g.dyn_bar1.va_end())
+    {
+        bar1_roundtrip_probe(g, probe_phys, bar1_va)
+    } else {
+        Err(EIO)
+    };
+    let snap = if !matches!(probe, Ok((0x6a10_2b1a, 0x51de_0ba1))) {
+        capture_bar1_failure_diag(&g.mem, kind, top_pd_pa, root)
+    } else {
+        None
+    };
+    g.dyn_bar1.unmap(&mut g.mem, cookie);
+    let (got, back) = probe.map_err(|e| (e, snap))?;
+    crate::ga10x_gsp::note(
+        g.mem.regs.0,
+        b"BAR1 dynamic check: window->BAR1, BAR1->window (phys, bar1_va)\0",
+        u64::from(got),
+        u64::from(back),
+        probe_phys,
+        bar1_va,
+    );
+    if got == 0x6a10_2b1a && back == 0x51de_0ba1 && !g.dyn_bar1.has_pinned_vram() {
+        Ok(())
+    } else {
+        Err((EIO, snap))
+    }
+}
+
+impl Ga10xMem {
     /// Maps `[floor, int_top)`, which is at BAR1 `bar1_va`, write-combined for [`Self::pt_window`].
     #[inline(never)]
     fn map_pt_wc(&mut self, floor: u64, bar1_va: u64) {
@@ -2094,62 +2374,6 @@ impl Ga10xMem {
         );
     }
 
-    /// [`Self::map_pt_wc`] for the top of an area above BAR1, after a word went both ways through the
-    /// slot. Without the window UVM page tables stay in system memory, and a VA space's tables in the rest of the area.
-    #[inline(never)]
-    fn map_pt_slot(&mut self, floor: u64, bar1_va: u64) {
-        let Some(page) = self.alloc_top(0x1000, 0x1000) else {
-            return;
-        };
-        let probe = if page >= floor {
-            self.bar1_roundtrip_probe(page, bar1_va + (page - floor))
-        } else {
-            Err(ENOMEM)
-        };
-        self.free(page, 0x1000);
-        match probe {
-            Ok((0x6a10_2b1a, 0x51de_0ba1)) => self.map_pt_wc(floor, bar1_va),
-            other => {
-                let (got, back) = other.unwrap_or((0, 0));
-                crate::ga10x_gsp::error(
-                    self.regs.0,
-                    b"BAR1 page-table window: check failed (floor, BAR1 offset, words read)\0",
-                    floor,
-                    bar1_va,
-                    u64::from(got),
-                    u64::from(back),
-                );
-            }
-        }
-    }
-
-    #[inline(never)]
-    fn activate_dynamic_bar1(
-        &mut self,
-        dyn_bar1: &mut crate::bar1_dynamic_hw::DynamicBar1Hw,
-        root: u64,
-        pd1: u64,
-        vram: u64,
-        plan: fw::GspDynamicBar1Plan,
-    ) -> Result<(), i32> {
-        let probe_phys =
-            fw::bar1_dyn_probe_phys(self.client_base, self.client_last, plan.static_end, vram)
-                .ok_or(EINVAL)?;
-        dyn_bar1
-            .init_range(root, pd1, plan.dynamic_va_start, vram, plan.force_64k)
-            .map_err(|_| ENOMEM)?;
-        self.bar1_dyn_check(dyn_bar1, probe_phys)?;
-        crate::ga10x_gsp::note(
-            self.regs.0,
-            b"BAR1 dynamic window: active (static_end, dyn_start, dyn_end, probe_phys)\0",
-            plan.static_end,
-            dyn_bar1.va_start(),
-            dyn_bar1.va_end(),
-            probe_phys,
-        );
-        Ok(())
-    }
-
     /// Zeroes newly allocated video memory (4-byte aligned, typically 4 KiB granular): it may hold
     /// what another process left there, and programs rely on it being zero. Uses the fast 1:1 BAR1
     /// window for the prefix below `bar1_mapped` and falls back to the verified BAR0/PRAMIN window
@@ -2165,101 +2389,6 @@ impl Ga10xMem {
             |at, len| self.fill(at, 0, len),
         )
     }
-
-    /// Writes `0x6a10_2b1a` via BAR0 at `phys`, reads back through `bar1_va`, writes `0x51de_0ba1`
-    /// through `bar1_va + 4`, reads back via BAR0 at `phys + 4`, and zeroes both words.
-    #[inline(never)]
-    fn bar1_roundtrip_probe(&self, phys: u64, bar1_va: u64) -> Result<(u32, u32), i32> {
-        let pci = self.regs.0;
-        // SAFETY: `pci` is the live PCI adapter handle and `bar1_va` is a page-aligned 4 KiB BAR1 window.
-        if unsafe { nv_rs_pci_bar1_map(pci, bar1_va, 0x1000) } != 0 {
-            return Err(EIO);
-        }
-        self.wr32(phys, 0x6a10_2b1a);
-        let (mut got, mut flush) = (0u32, 0u32);
-        unsafe {
-            nv_rs_pci_bar1_read32(pci, 0, &mut got);
-            nv_rs_pci_bar1_write32(pci, 4, 0x51de_0ba1);
-            nv_rs_pci_bar1_read32(pci, 4, &mut flush);
-            nv_rs_pci_bar1_unmap(pci);
-        }
-        let back = self.rd32(phys + 4);
-        self.wr32(phys, 0);
-        self.wr32(phys + 4, 0);
-        Ok((got, back))
-    }
-
-    /// A word written through the BAR0 window reads back through BAR1, and the other way round.
-    #[inline(never)]
-    fn bar1_check(&self, mapped_len: u64) -> Result<(), i32> {
-        let va = fw::bar1_probe_va(self.client_base, self.client_last, mapped_len).ok_or(EINVAL)?;
-        let (got, back) = self.bar1_roundtrip_probe(va, va)?;
-        crate::ga10x_gsp::note(
-            self.regs.0,
-            b"BAR1 check: window->BAR1, BAR1->window (want 6a102b1a, 51de0ba1)\0",
-            u64::from(got),
-            u64::from(back),
-            0,
-            0,
-        );
-        if got == 0x6a10_2b1a && back == 0x51de_0ba1 {
-            Ok(())
-        } else {
-            Err(EIO)
-        }
-    }
-
-    /// Boot-time dynamic BAR1 roundtrip self-check: maps 64 KiB of high VRAM at `probe_phys`
-    /// into `[dyn_bar1.va_start(), dyn_bar1.va_end())`, verifies BAR0 <-> BAR1 read/write, and
-    /// unmaps cleanly with zero residual pinned spans.
-    #[inline(never)]
-    fn bar1_dyn_check(
-        &mut self,
-        dyn_bar1: &mut crate::bar1_dynamic_hw::DynamicBar1Hw,
-        probe_phys: u64,
-    ) -> Result<(), i32> {
-        let mut chunks = crate::kernel_vec::AutoKernelVec::new();
-        let cookie = dyn_bar1
-            .map(
-                self,
-                &[(probe_phys, nv_rs_core::mmu::bar1_dynamic::BAR1_PAGE_64K)],
-                false,
-                false,
-                &mut chunks.0,
-            )
-            .map_err(|_| EIO)?;
-        let bar1_va = if chunks.0.len() == 1 {
-            chunks.0.as_slice()[0].base
-        } else {
-            dyn_bar1.unmap(self, cookie);
-            return Err(EIO);
-        };
-        let probe = if bar1_va >= dyn_bar1.va_start()
-            && bar1_va
-                .checked_add(nv_rs_core::mmu::bar1_dynamic::BAR1_PAGE_64K)
-                .is_some_and(|end| end <= dyn_bar1.va_end())
-        {
-            self.bar1_roundtrip_probe(probe_phys, bar1_va)
-        } else {
-            Err(EIO)
-        };
-        dyn_bar1.unmap(self, cookie);
-        let (got, back) = probe?;
-        crate::ga10x_gsp::note(
-            self.regs.0,
-            b"BAR1 dynamic check: window->BAR1, BAR1->window (phys, bar1_va)\0",
-            u64::from(got),
-            u64::from(back),
-            probe_phys,
-            bar1_va,
-        );
-        if got == 0x6a10_2b1a && back == 0x51de_0ba1 && !dyn_bar1.has_pinned_vram() {
-            Ok(())
-        } else {
-            Err(EIO)
-        }
-    }
-
     // ---- VA spaces the kernel side manages ----
 
     /// The page directories of a new kernel-managed VA space down to the PD0 that covers GSP-RM's reserved range,
@@ -2352,6 +2481,61 @@ impl Ga10xMem {
         Ok(page)
     }
 
+    /// Whether `page` is one of the tables in `root`'s list.
+    fn vas_page_tracked(&self, root: u64, page: u64) -> bool {
+        self.vas_pages
+            .iter()
+            .any(|e| root != 0 && e.root == root && e.pages.iter().any(|&p| p == page))
+    }
+
+    /// Room in `root`'s detached tables for `n` more, so that [`Self::detach_vas_page`] cannot fail. `false` when
+    /// `root` has no list or the room cannot be had.
+    fn reserve_detached(&mut self, root: u64, n: usize) -> bool {
+        self.vas_pages
+            .iter_mut()
+            .find(|e| root != 0 && e.root == root)
+            .is_some_and(|e| e.detached.reserve(n))
+    }
+
+    /// Moves the table `page`, which nothing points to any more, from `root`'s list to its detached tables: it stays
+    /// allocated until [`Self::retire_detached_tables`]. `false`, with nothing changed, when it is not in that list or
+    /// there is no room (see [`Self::reserve_detached`]).
+    #[inline(never)]
+    fn detach_vas_page(&mut self, root: u64, page: u64) -> bool {
+        let Some(entry) = self.vas_pages.iter_mut().find(|e| root != 0 && e.root == root) else {
+            return false;
+        };
+        let Some(i) = entry.pages.iter().rposition(|&p| p == page) else {
+            return false;
+        };
+        if !entry.detached.reserve(1) {
+            return false;
+        }
+        let pages = entry.pages.as_mut_slice();
+        pages[i] = pages[pages.len() - 1];
+        entry.pages.pop();
+        let _ = entry.detached.push(page);
+        true
+    }
+
+    /// Settles the tables [`Self::unsparsify_range`] detached from `root`, after its caller flushed FB and invalidated
+    /// the TLB (`invalidated`: both succeeded). Then every detached table of `root` is freed: the invalidation also drops
+    /// any reference an earlier failed one left. Otherwise the GPU may still hold their addresses, so they stay detached
+    /// until a later call here that follows a successful invalidation (a sparse free or unmap; DMA map and unmap
+    /// through `sync_dma_vas` invalidate without calling this), or until the VA space is freed (`vas_release`).
+    #[inline(never)]
+    pub fn retire_detached_tables(&mut self, root: u64, invalidated: bool) {
+        if !invalidated {
+            return;
+        }
+        let Some(idx) = self.vas_pages.iter().position(|e| root != 0 && e.root == root) else {
+            return;
+        };
+        while let Some(page) = self.vas_pages.as_mut_slice()[idx].detached.pop() {
+            self.free(page, 0x1000);
+        }
+    }
+
     /// A zeroed table for `root`, recorded in its list. It comes from [`Self::pt_window`] while that has a free page,
     /// else from the rest of the area: on a card whose BAR1 does not reach the area, a table outside the window is
     /// read and written through the BAR0 window, which costs several register accesses for each entry.
@@ -2378,18 +2562,23 @@ impl Ga10xMem {
         let Some(idx) = self.vas_pages.iter().position(|e| e.root == root) else {
             return false;
         };
-        let mut pages = {
+        let (mut pages, mut detached) = {
             let slot = &mut self.vas_pages.as_mut_slice()[idx];
             slot.root = 0;
-            core::mem::replace(&mut slot.pages, crate::kernel_vec::KernelVec::new())
+            (
+                core::mem::replace(&mut slot.pages, crate::kernel_vec::KernelVec::new()),
+                core::mem::replace(&mut slot.detached, crate::kernel_vec::KernelVec::new()),
+            )
         };
-        for i in (0..pages.len()).rev() {
-            let pa = pages.as_slice()[i];
-            if pa >= self.int_floor && pa < self.int_top {
-                self.free(pa, 0x1000);
+        for list in [&mut pages, &mut detached] {
+            for i in (0..list.len()).rev() {
+                let pa = list.as_slice()[i];
+                if pa >= self.int_floor && pa < self.int_top {
+                    self.free(pa, 0x1000);
+                }
             }
+            list.clear_and_free();
         }
-        pages.clear_and_free();
         if self.vas_pages.iter().all(|e| e.root == 0) {
             self.vas_pages.clear();
         }
@@ -3138,6 +3327,15 @@ impl Ga10xMem {
             } else {
                 self.pde_target(pd1_e)
             };
+            // A whole region under a PD0 table of `root`'s is left with nothing in it: its tables are detached (freed
+            // once the caller has invalidated the TLB, `retire_detached_tables`) and the 512 MiB entry cleared, so the next
+            // reservation over it is one write (stock releases a table that holds nothing, `_mmuWalkPdeRelease`; stock
+            // divergence SD-108).
+            let release = region == 0x2000_0000
+                && pd1_e != SPARSE_PDE
+                && pd0.is_some_and(|t| self.vas_page_tracked(root, t));
+            let mut all_released = true;
+            let region_start = cur_va;
             let region_end = cur_va + region;
             while cur_va < region_end {
                 let step = (region_end - cur_va).min(0x20_0000 - (cur_va & 0x1f_ffff));
@@ -3147,12 +3345,48 @@ impl Ga10xMem {
                     let (low, high) = slots.get(self, pd0, idx, ahead);
                     (pd0 + idx * 16, low, high)
                 });
-                self.unsparsify_slot(root, slot, cur_va, step)?;
+                let released = release && slot.is_some_and(|(entry, low, high)| self.release_slot(root, entry, low, high));
+                if !released {
+                    all_released = false;
+                    self.unsparsify_slot(root, slot, cur_va, step)?;
+                }
                 cur_va += step;
                 rem -= step;
             }
+            if release && all_released && let Some(table) = pd0 && self.reserve_detached(root, 1) {
+                self.wr64(pd1 + pd1_idx * 8, 0);
+                self.invalidate_pd0_cache_va(root, region_start);
+                self.detach_vas_page(root, table);
+            }
         }
         Ok(())
+    }
+
+    /// Clears the PD0 entry at `entry` (words `low`, `high`) of a whole 2 MiB slot being freed, and detaches the page
+    /// tables it points to ([`Self::detach_vas_page`]). `false`, with nothing changed, when one of them is not a table of
+    /// `root`'s or there is no room to detach them.
+    #[inline(never)]
+    fn release_slot(&mut self, root: u64, entry: u64, low: u64, high: u64) -> bool {
+        // a 2 MiB page or a sparse entry points to no table
+        let big = self.pde_target(low);
+        let small = self.pde_target(high);
+        if big.is_some_and(|t| !self.vas_page_tracked(root, t))
+            || small.is_some_and(|t| !self.vas_page_tracked(root, t))
+            || !self.reserve_detached(root, usize::from(big.is_some()) + usize::from(small.is_some()))
+        {
+            return false;
+        }
+        if low != 0 {
+            self.wr64(entry, 0);
+        }
+        if high != 0 {
+            self.wr64(entry + 8, 0);
+        }
+        // a table is zeroed again when it is next allocated
+        for t in [big, small].into_iter().flatten() {
+            self.detach_vas_page(root, t);
+        }
+        true
     }
 
     /// [`Self::unsparsify_range`] for `[va, va + len)` inside one 2 MiB slot: `slot` is its PD0 entry's address and its
@@ -3444,6 +3678,10 @@ impl fw::Bar1RootIo for Ga10xMem {
         unsafe { nv_rs_pci_context_wc_flush() }
     }
 
+    fn flush_fb(&mut self) -> Result<(), i32> {
+        self.fb_flush()
+    }
+
     fn read_fb32(&self, addr: u64) -> u32 {
         self.rd32(addr)
     }
@@ -3462,6 +3700,79 @@ impl fw::Bar1RootIo for Ga10xMem {
 
     fn invalidate_wait(&self) -> Result<(), i32> {
         Ga10xMem::invalidate_wait(self)
+    }
+}
+
+impl fw::Bar1RootIo for Ga10xGpu {
+    fn read_reg(&self, reg: u32) -> u32 {
+        self.mem.regs.rd(reg)
+    }
+
+    fn write_reg(&self, reg: u32, value: u32) {
+        self.mem.regs.wr(reg, value)
+    }
+
+    fn flush_writes(&self) {
+        // SAFETY: `nv_rs_pci_context_wc_flush` is a stateless CPU write-combining barrier with no pointer arguments or preconditions.
+        unsafe { nv_rs_pci_context_wc_flush() }
+    }
+
+    fn flush_fb(&mut self) -> Result<(), i32> {
+        self.fb_flush()
+    }
+
+    fn read_fb32(&self, addr: u64) -> u32 {
+        self.mem.rd32(addr)
+    }
+
+    fn read_root(&self, addr: u64) -> u64 {
+        self.mem.rd64(addr)
+    }
+
+    fn write_root(&self, addr: u64, entry: u64) {
+        self.mem.wr64(addr, entry)
+    }
+
+    fn poll_bind(&self, done: impl FnMut() -> bool) -> bool {
+        crate::ga10x_gsp::poll_busy(200_000, done)
+    }
+
+    fn invalidate_wait(&self) -> Result<(), i32> {
+        self.mem.invalidate_wait()
+    }
+}
+
+impl fw::Bar1RoundtripIo for Ga10xGpu {
+    fn bar1_map(&mut self, bar1_va: u64, bytes: u64) -> i32 {
+        // SAFETY: `self.mem.regs.0` is the live PCI adapter handle; `nv_rs_pci_bar1_map` validates alignment and BAR1 bounds.
+        unsafe { nv_rs_pci_bar1_map(self.mem.regs.0, bar1_va, bytes) }
+    }
+
+    fn bar1_unmap(&mut self) {
+        // SAFETY: `self.mem.regs.0` is the live PCI adapter handle; `nv_rs_pci_bar1_unmap` unmaps any active BAR1 window.
+        unsafe { nv_rs_pci_bar1_unmap(self.mem.regs.0) }
+    }
+
+    fn bar1_read32(&mut self, offset: u64, value: &mut u32) -> i32 {
+        // SAFETY: `self.mem.regs.0` is the live PCI adapter handle and `value` is a valid mutable `u32`; `nv_rs_pci_bar1_read32` checks `p->bar1` and bounds.
+        unsafe { nv_rs_pci_bar1_read32(self.mem.regs.0, offset, value) }
+    }
+
+    fn bar1_write32(&mut self, offset: u64, value: u32) -> i32 {
+        // SAFETY: `self.mem.regs.0` is the live PCI adapter handle; `nv_rs_pci_bar1_write32` checks `p->bar1` and bounds.
+        unsafe { nv_rs_pci_bar1_write32(self.mem.regs.0, offset, value) }
+    }
+
+    fn bar0_read32(&mut self, phys: u64) -> u32 {
+        self.mem.rd32(phys)
+    }
+
+    fn bar0_write32(&mut self, phys: u64, value: u32) {
+        self.mem.wr32(phys, value);
+    }
+
+    fn flush_fb(&mut self) -> Result<(), i32> {
+        self.fb_flush()
     }
 }
 
@@ -3873,6 +4184,203 @@ mod tests {
         mem.fini();
         mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
         assert!(sys_pool.close());
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn unsparsify_range_frees_the_tables_of_a_whole_region_v2() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[root]).unwrap();
+
+        // A page in slot 0 that was unmapped again and a page still mapped in slot 7 leave a PD0 table and two
+        // Small-PTs, so the reservation over the whole 512 MiB region goes slot by slot.
+        let base = 0x1_0000_0000u64;
+        mem.map4k(root, base + 0x5000, 0x2000_0000, false).unwrap();
+        mem.map4k(root, base + (7 << 21), 0x2000_1000, false).unwrap();
+        mem.unmap4k_range(root, base + 0x5000, 1).unwrap();
+        let pd1 = mem.find_pd1(root, base).unwrap();
+        let pd1_off = ((base >> 29) & 0x1ff) * 8;
+        let pd0 = mem.pde_target(mem.rd64(pd1 + pd1_off)).unwrap();
+        let tables = mem.test_vas_page_count(root).unwrap();
+        mem.sparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.test_vas_page_count(root), Some(tables));
+        let used = mem.int_used;
+
+        // Freeing it detaches the PD0 table and both Small-PTs and clears the 512 MiB entry; the tables stay allocated
+        // until the TLB has dropped them.
+        mem.unsparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.rd64(pd1 + pd1_off), 0);
+        assert_eq!(mem.test_vas_page_count(root), Some(tables - 3));
+        assert_eq!(mem.test_detached_count(root), Some(3));
+        assert_eq!(mem.int_used, used);
+        assert!(!mem.vas_page_tracked(root, pd0));
+        mem.retire_detached_tables(root, true);
+        assert_eq!(mem.test_detached_count(root), Some(0));
+        assert_eq!(mem.int_used, used - 3 * 0x1000);
+        assert_eq!(mem.find_pd0(root, base), None);
+        for va in [base + 0x5000, base + (7 << 21), base + 0x1fff_f000] {
+            assert_eq!(mem.probe4k(root, va).1, 0, "{va:#x}");
+        }
+
+        // The next reservation over the region is the 512 MiB entry alone.
+        test_reset_pt_counters();
+        mem.sparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.rd64(pd1 + pd1_off), SPARSE_PDE);
+        assert_eq!(mem.test_vas_page_count(root), Some(tables - 3));
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn retire_detached_tables_waits_for_an_invalidation_that_succeeds_v2() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[root]).unwrap();
+
+        let base = 0x1_0000_0000u64;
+        mem.map4k(root, base + 0x5000, 0x2000_0000, false).unwrap();
+        mem.unmap4k_range(root, base + 0x5000, 1).unwrap();
+        mem.sparsify_range(root, base, 0x2000_0000).unwrap();
+        let tables = mem.test_vas_page_count(root).unwrap();
+        let used = mem.int_used;
+        mem.unsparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.test_detached_count(root), Some(2));
+
+        // A failed invalidation keeps them detached and allocated; a later one that succeeds frees them.
+        mem.retire_detached_tables(root, false);
+        assert_eq!(mem.test_detached_count(root), Some(2));
+        assert_eq!(mem.test_vas_page_count(root), Some(tables - 2));
+        assert_eq!(mem.int_used, used);
+        mem.retire_detached_tables(root, true);
+        assert_eq!(mem.test_detached_count(root), Some(0));
+        assert_eq!(mem.int_used, used - 2 * 0x1000);
+
+        // Tables still detached when the VA space goes are freed with it: the next region's PD0 table and Small-PT.
+        let next = base + 0x2000_0000;
+        mem.map4k(root, next + 0x5000, 0x2000_0000, false).unwrap();
+        mem.unmap4k_range(root, next + 0x5000, 1).unwrap();
+        mem.sparsify_range(root, next, 0x2000_0000).unwrap();
+        mem.unsparsify_range(root, next, 0x2000_0000).unwrap();
+        assert_eq!(mem.test_detached_count(root), Some(2));
+        let before = mem.int_used;
+        let all = mem.test_vas_page_count(root).unwrap() + 2;
+        assert!(mem.free_tracked_vas_pages(root));
+        assert_eq!(mem.int_used, before - all as u64 * 0x1000);
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn unsparsify_range_keeps_a_table_it_does_not_track_v2() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[root]).unwrap();
+
+        // The PD1 table exists (a page in the next region), and the region's PD0 table is a page outside `root`'s list.
+        let base = 0x1_0000_0000u64;
+        mem.map4k(root, base + 0x2000_0000, 0x2000_0000, false).unwrap();
+        let pd1 = mem.find_pd1(root, base).unwrap();
+        let pd1_off = ((base >> 29) & 0x1ff) * 8;
+        let foreign = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.wr64(pd1 + pd1_off, pde_vid(foreign));
+        mem.sparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.rd64(foreign), SPARSE_PDE);
+        let tables = mem.test_vas_page_count(root).unwrap();
+
+        // Its slots are cleared, and the table and the entry pointing to it stay.
+        mem.unsparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.rd64(pd1 + pd1_off), pde_vid(foreign));
+        for i in 0..256u64 {
+            assert_eq!((mem.rd64(foreign + i * 16), mem.rd64(foreign + i * 16 + 8)), (0, 0), "slot {i}");
+        }
+        assert_eq!(mem.test_vas_page_count(root), Some(tables));
+        mem.free(foreign, 0x1000);
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    #[test]
+    fn unsparsify_range_keeps_a_region_with_a_foreign_page_table_v2() {
+        // SAFETY: `fixture_pci_create` returns a freshly allocated host test PCI handle (or null, checked below)
+        // paired with `fixture_pci_close` at the end of this test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        // SAFETY: all-zeros is a closed empty `SysPool` before `SysPool::open`.
+        let mut sys_pool = unsafe { core::mem::zeroed::<crate::ga10x_objects::SysPool>() };
+        sys_pool.open(pci, 0x10000).expect("open test syspool");
+        // SAFETY: all-zeros is a valid uninitialized `Ga10xMem`, initialized by `init_zero_fb_sized` below.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        mem.init_zero_fb_sized(pci, fw::StaticInfo::default(), false, false, &mut sys_pool, 1 << 20)
+            .expect("init_zero_fb");
+        let root = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.register_vas_pages(root, &[root]).unwrap();
+
+        // Slot 0 has a Small-PT of `root`'s; slot 3 points to a page table outside `root`'s list.
+        let base = 0x1_0000_0000u64;
+        mem.map4k(root, base + 0x5000, 0x2000_0000, false).unwrap();
+        let pd1 = mem.find_pd1(root, base).unwrap();
+        let pd1_off = ((base >> 29) & 0x1ff) * 8;
+        let pd0_e = mem.rd64(pd1 + pd1_off);
+        let pd0 = mem.pde_target(pd0_e).unwrap();
+        let foreign = mem.alloc(0x1000, 0x1000).unwrap();
+        mem.wr64(pd0 + 3 * 16 + 8, pde_vid(foreign));
+        mem.sparsify_range(root, base, 0x2000_0000).unwrap();
+        let tables = mem.test_vas_page_count(root).unwrap();
+
+        // Slot 0's Small-PT is freed; slot 3 keeps its table, so the PD0 table and the 512 MiB entry stay.
+        mem.unsparsify_range(root, base, 0x2000_0000).unwrap();
+        assert_eq!(mem.rd64(pd1 + pd1_off), pd0_e);
+        assert_eq!(mem.test_vas_page_count(root), Some(tables - 1));
+        assert_eq!((mem.rd64(pd0), mem.rd64(pd0 + 8)), (0, 0), "slot 0");
+        assert_eq!(mem.rd64(pd0 + 3 * 16 + 8), pde_vid(foreign), "slot 3");
+        for va in [base + 0x5000, base + (3 << 21) + 0x1000, base + (9 << 21)] {
+            assert_eq!(mem.probe4k(root, va).1, 0, "{va:#x}");
+        }
+        mem.free(foreign, 0x1000);
+        mem.fini();
+        mem.free_sys_pool_after_gsp_stop(&mut sys_pool);
+        assert!(sys_pool.close());
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
