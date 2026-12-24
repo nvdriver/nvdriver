@@ -1168,7 +1168,8 @@ a new entry starts at SD-26.
   after a PCIe error) stores it as read; then only UVM is told off.
   `0x20800133` answers as stock on GV100 and on a Pascal board with a mounted InfoROM (Pascal: static reading only).
   Overlapping `EEN` blocks can change this answer too. A failed read, all ones or `0xbadxxxxx` in the word of either
-  VBIOS byte, and on GV100 a full InfoROM slot table also give NOT_SUPPORTED. Both of its words are bit 0 before
+  VBIOS byte, and on GV100 a full InfoROM slot table also give NOT_SUPPORTED. A successful GSP-RM reply goes
+  directly to the caller. Only the local fallback uses bit 0 for both words before
   activation (`runtime_engines=0`), with `disable_ecc=1`, on a virtual GPU, on a Pascal board without a mounted InfoROM
   (no free slot, or a state that the mount refuses and stock may accept, SD-97) and on every other chip.
 - **Why:** the scrub-done byte of a mixed state depends on the hardware scrub, which is not modelled, and no mixed state
