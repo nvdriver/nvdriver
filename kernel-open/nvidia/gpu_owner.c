@@ -57,6 +57,7 @@ struct nv_rs_gpu_owner {
     struct task_struct *runtime_task;
     bool runtime_started;
     bool runtime_parked;
+    bool runtime_pm_parked;
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
@@ -213,6 +214,10 @@ static bool runtime_engines = true;
 module_param(runtime_engines, bool, 0400);
 MODULE_PARM_DESC(runtime_engines, "Run faithful first-open stages through Level 9 + BAR1 and keep engines live across RM API / UVM sessions (default: 1); tears down on remove");
 bool nv_rs_runtime_engines(void) { return runtime_engines; }
+static bool pascal_cold_post_unverified;
+module_param(pascal_cold_post_unverified, bool, 0400);
+MODULE_PARM_DESC(pascal_cold_post_unverified, "Opt in to Pascal cold POST on GP104 (except GTX 1080), GP106, GP107, and GP108 boards beyond the verified GTX 1070, Tesla P4, and Quadro P400 (default: 0)");
+bool nv_rs_pascal_cold_post_unverified(void) { return pascal_cold_post_unverified; }
 static bool live_pci_irq = true;
 module_param(live_pci_irq, bool, 0444);
 MODULE_PARM_DESC(live_pci_irq, "Storm-guarded PCI IRQ arming in LiveEngine (default on; pass 0 to disable)");
@@ -481,6 +486,46 @@ void nv_rs_hbm_clock_outcome_log(u32 outcome, u32 requested_ndiv, u32 current_kh
         break;
     }
 }
+void nv_rs_hbm_clock_quiesce_abort_log(u32 gpu_id, u32 reason, u32 active_ndiv,
+                                       u32 detail, u32 dbe_urgent, u32 streak)
+{
+    const char *why;
+
+    switch (reason) {
+    case 1:
+        why = "previous PFIFO scheduler hold still pending";
+        break;
+    case 2:
+        why = "instability tracking slot busy";
+        break;
+    case 3:
+        why = "RMAPI lock contended";
+        break;
+    case 4:
+        why = "NV_PFIFO_SCHED_DISABLE pause failed";
+        break;
+    case 5:
+        why = dbe_urgent ? "NV_PGRAPH_STATUS did not drain within 250 ms"
+                         : "NV_PGRAPH_STATUS did not drain within 50 ms";
+        break;
+    case 6:
+        why = "pre-write quiescence check busy (counters/activity/epoch changed)";
+        break;
+    case 7:
+        why = "NV_PGRAPH_STATUS read failed (MMIO error, PRI fault, or bus loss)";
+        break;
+    default:
+        why = "unknown abort reason";
+        break;
+    }
+
+    /* Per-GPU rate limiting (first abort, reason change, every 10th repeat) is enforced by
+     * HbmDeferredStep::record_quiesce_abort; avoid a shared call-site ratelimit that could
+     * suppress first-abort or reason-change warnings across multi-GPU nodes. */
+    pr_warn(
+        "nvidia_rs: GV100 HBM2 active-quiesce backoff deferred (gpu=0x%08x active_ndiv=%u dbe=%u attempt=%u detail=0x%08x: %s)\n",
+        gpu_id, active_ndiv, dbe_urgent ? 1u : 0u, streak, detail, why);
+}
 static unsigned int v100_p0_gpc_ndiv = 511;
 module_param(v100_p0_gpc_ndiv, uint, 0644);
 MODULE_PARM_DESC(v100_p0_gpc_ndiv, "Live GV100/V100 dynamic P0 NAFLL GPC NDIV target (runtime-writable via sysfs; default 511=auto from VBIOS VPSTATE, capped at 172=1290MHz while NAFLL runs rigid open-loop SW_OVERRIDE_NDIV; explicit override e.g. 190=1425MHz or 204=1530MHz w/ PMU VOLT V/F scaling; 0=boot 555MHz)");
@@ -628,9 +673,9 @@ static unsigned int vram_limit_mb = 0;
 module_param(vram_limit_mb, uint, 0444);
 MODULE_PARM_DESC(vram_limit_mb, "Opt-in downward VRAM ceiling in MiB (0=full detected hardware VRAM; clamps unlocked CMP/bad-upper-HBM boards safely, #174)");
 u32 nv_rs_vram_limit_mb(void) { return vram_limit_mb; }
-static unsigned int v100_internal_vram_mb = 512;
+static unsigned int v100_internal_vram_mb = 0;
 module_param(v100_internal_vram_mb, uint, 0444);
-MODULE_PARM_DESC(v100_internal_vram_mb, "GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 512 = historical layout; clamped to 192..1024, rounded up to an even MiB, 0=default; read at GPU bring-up, requires a module reload; ignored when vram_limit_mb clamps below 1 GiB)");
+MODULE_PARM_DESC(v100_internal_vram_mb, "GV100/V100 top-of-VRAM region kept for the driver's own page tables, instance blocks and GR contexts, in MiB (default 0 = auto FB-scaled 212 MiB + FB/512: 276 MiB on 32 GiB, 244 MiB on 16 GiB; explicit values clamped to 192..1024 and rounded up to an even MiB; read at GPU bring-up, requires a module reload; ignored when vram_limit_mb clamps below 1 GiB)");
 u32 nv_rs_v100_internal_vram_mb(void) { return v100_internal_vram_mb; }
 static char vram_limit_mb_map[256] = "";
 module_param_string(vram_limit_mb_map, vram_limit_mb_map, sizeof(vram_limit_mb_map), 0444);
@@ -1502,6 +1547,10 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         /* Release the global RM API lock while parked so additional GPUs can initialize
          * and run concurrently; re-acquire before teardown so ApiGuard stays balanced. */
         nv_rs_rm_api_unlock();
+        /* Release with_open_power()'s runtime-PM reference while parked so closing the last
+         * client fd allows RTD3 autosuspend into D3cold; balanced on exit via get_noresume. */
+        smp_store_release(&owner->runtime_pm_parked, true);
+        nv_rs_pci_power_put_autosuspend(pci);
     }
     /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) so
      * live power-cap enforcement (#853) converges within <= 2 s while idle
@@ -1521,6 +1570,10 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     }
     if (!READ_ONCE(owner->runtime_stop_req))
         return 2;
+    if (owner->runtime_pm_parked) {
+        nv_rs_pci_power_get_noresume(pci);
+        smp_store_release(&owner->runtime_pm_parked, false);
+    }
     nv_rs_rm_api_lock();
     return 0;
 }
@@ -1728,6 +1781,8 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     int err, slot = -1, i;
     if (!owner || !runtime_engines)
         return 0;
+    if (smp_load_acquire(&owner->aer_recovering))
+        return -EAGAIN;
     /* Acquire a runtime-PM power reference BEFORE taking runtime_lock so any
      * concurrent runtime suspend finishes first and no new runtime suspend can
      * start while startup waits on runtime_ready (breaks the AB-BA deadlock
@@ -1743,6 +1798,12 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
         return err;
     }
     mutex_lock(&owner->runtime_lock);
+    if (smp_load_acquire(&owner->aer_recovering)) {
+        mutex_unlock(&owner->runtime_lock);
+        nv_rs_pci_power_put(pci);
+        nv_rs_pci_put(pci);
+        return -EAGAIN;
+    }
     if (READ_ONCE(owner->runtime_started)) {
         err = owner->runtime_error;
         mutex_unlock(&owner->runtime_lock);
@@ -1852,6 +1913,11 @@ bool nv_rs_gpu_owner_runtime_active(struct nv_rs_gpu_owner *owner)
     return smp_load_acquire(&owner->runtime_started) ||
            atomic_read(&owner->runtime_starting) > 0 ||
            smp_load_acquire(&owner->runtime_stopping);
+}
+
+const bool *nv_rs_gpu_owner_runtime_pm_parked(struct nv_rs_gpu_owner *owner)
+{
+    return &owner->runtime_pm_parked;
 }
 
 static bool nv_rs_gpu_owner_runtime_stop_impl(struct nv_rs_gpu_owner *owner,
@@ -2218,25 +2284,67 @@ static int open_gpu_locked(struct nv_rs_gpu_owner *owner)
     return nv_rs_gpu_first_open(&owner->key);
 }
 
+struct nv_rs_gpu_open_file {
+    struct nv_rs_pci_pm_hold pm_hold;
+};
+
 static int open_gpu(struct inode *inode, struct file *file)
 {
     struct miscdevice *device = file->private_data;
     struct nv_rs_gpu_owner *owner;
+    struct nv_rs_pci *pci;
+    struct nv_rs_gpu_open_file *open_file;
     int error;
 
     if (!device)
         return -ENODEV;
     owner = container_of(device, struct nv_rs_gpu_owner, open_device);
-    if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner))
+    pci = nv_rs_gpu_owner_pci_get(owner);
+    if (!pci)
+        return -ENODEV;
+    open_file = kzalloc(sizeof(*open_file), GFP_KERNEL);
+    if (!open_file) {
+        nv_rs_pci_put(pci);
+        return -ENOMEM;
+    }
+    error = nv_rs_pci_pm_hold_acquire(pci, &open_file->pm_hold);
+    nv_rs_pci_put(pci);
+    if (error) {
+        kfree(open_file);
+        return error;
+    }
+    if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
+        nv_rs_pci_pm_hold_release(&open_file->pm_hold);
+        kfree(open_file);
         return -EBUSY;
+    }
     error = open_gpu_locked(owner);
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
-    return error;
+    if (error) {
+        nv_rs_pci_pm_hold_release(&open_file->pm_hold);
+        kfree(open_file);
+        return error;
+    }
+    file->private_data = open_file;
+    return 0;
+}
+
+static int release_gpu(struct inode *inode, struct file *file)
+{
+    struct nv_rs_gpu_open_file *open_file = file->private_data;
+
+    if (open_file) {
+        file->private_data = NULL;
+        nv_rs_pci_pm_hold_release(&open_file->pm_hold);
+        kfree(open_file);
+    }
+    return 0;
 }
 
 static const struct file_operations gpu_open_operations = {
     .owner = THIS_MODULE,
     .open = open_gpu,
+    .release = release_gpu,
     /* Match stock 580.178.04 nvidia_fops: omit .llseek (NULL -> -ESPIPE on all kernels). */
 };
 

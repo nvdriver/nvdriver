@@ -18,8 +18,7 @@ use crate::ga10x_gsp::{
 use crate::ga10x_mem::Ga10xMem;
 use crate::ga10x_objects::{GoldenTemps, Objects, SysPool};
 use crate::pci::{
-    boot_dma_invalidated_for, nv_rs_pci_is_suspend_dma_revoked,
-    nv_rs_pci_store_u32_release_for_gen, nv_rs_pci_suspend_dma_gen,
+    boot_dma_invalidated_for, nv_rs_pci_store_u32_release_for_gen, nv_rs_pci_suspend_dma_gen,
 };
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
 use nv_rs_core::gpu::gsp_xid::ChannelProcess;
@@ -79,6 +78,7 @@ unsafe extern "C" {
         root: *mut u32,
         gpu_ctrl_status: *mut u32,
         root_ctrl_status: *mut u32,
+        irq: *mut u32,
     );
     fn nv_rs_runtime_park(pci: *mut c_void) -> i32;
     fn nv_rs_rm_api_lock();
@@ -335,6 +335,9 @@ struct Slot {
     dsn: AtomicU64,
     dma_leaked: AtomicBool,
     pending_hbm_baseline: AtomicU32,
+    /// The GPU's RUSD session ([`rusd_session_begin`]): 0 without a linked buffer. Read without the RM API lock by
+    /// the hwmon adapter, so it lives in the slot, which is never freed.
+    rusd_session: AtomicU32,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -346,8 +349,11 @@ const EMPTY: Slot = Slot {
     dsn: AtomicU64::new(0),
     dma_leaked: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
+    rusd_session: AtomicU32::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
+/// The last RUSD session handed out: unique across links and GPUs, so a value read in one never matches another.
+static RUSD_SESSIONS: AtomicU32 = AtomicU32::new(0);
 
 /// Permanent physical GPU identity for opt-in laptop TGP rollback records.
 /// Prefers the 128-bit silicon GPU UUID from `GET_GSP_STATIC_INFO` (present even on DSN-less
@@ -370,8 +376,11 @@ struct PendingTgpEntry {
     module_pinned: bool,
     ext_ambiguous: bool,
     ext_policy: u8,
+    teardown_pending: bool,
     uuid: [u8; 16],
     dsn: u64,
+    probe_dsn: u64,
+    last_status: u32,
     restore_mw: u32,
     ext_gen: u32,
     ext_mw: u32,
@@ -384,8 +393,11 @@ const EMPTY_PENDING_TGP_ENTRY: PendingTgpEntry = PendingTgpEntry {
     module_pinned: false,
     ext_ambiguous: false,
     ext_policy: 0,
+    teardown_pending: false,
     uuid: [0u8; 16],
     dsn: 0,
+    probe_dsn: 0,
+    last_status: 0,
     restore_mw: 0,
     ext_gen: 0,
     ext_mw: 0,
@@ -409,12 +421,18 @@ impl PendingTgpEntry {
         }
     }
 
+    #[inline]
+    fn matches_probe(&self, dsn: u64) -> bool {
+        self.is_occupied() && self.teardown_pending && self.probe_dsn != 0 && self.probe_dsn == dsn
+    }
+
     fn set(
         &mut self,
         key: PendingTgpKey,
         eff_policy_plus_1: u8,
         restore_mw: u32,
         guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
+        probe_dsn: u64,
         pinned: bool,
     ) {
         match key {
@@ -422,21 +440,68 @@ impl PendingTgpEntry {
                 self.key_kind = PENDING_TGP_KEY_UUID;
                 nv_rs_core::le::idx::copy(&mut self.uuid, &u);
                 self.dsn = 0;
+                self.probe_dsn = probe_dsn;
             }
             PendingTgpKey::Dsn(d) => {
                 self.key_kind = PENDING_TGP_KEY_DSN;
                 nv_rs_core::le::idx::zero(&mut self.uuid);
                 self.dsn = d;
+                self.probe_dsn = if probe_dsn != 0 { probe_dsn } else { d };
             }
         }
         self.eff_policy_plus_1 = eff_policy_plus_1;
         self.restore_mw = restore_mw;
         self.guard_snapshot = guard_snapshot;
+        self.last_status = 0;
+        self.teardown_pending = false;
         self.ext_ambiguous = false;
         self.ext_policy = 0;
         self.ext_gen = 0;
         self.ext_mw = 0;
         self.module_pinned = pinned;
+    }
+
+    fn update_reserved(
+        &mut self,
+        eff_policy_plus_1: u8,
+        guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
+        probe_dsn: u64,
+    ) {
+        if self.eff_policy_plus_1 == 0 {
+            self.eff_policy_plus_1 = eff_policy_plus_1;
+        }
+        if probe_dsn != 0 {
+            self.probe_dsn = probe_dsn;
+        }
+        self.guard_snapshot = guard_snapshot;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_sync(
+        &mut self,
+        guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
+        ext_ambiguous: bool,
+        ext_policy: u8,
+        ext_gen: u32,
+        ext_mw: u32,
+        probe_dsn: u64,
+        last_status: u32,
+        teardown_pending: bool,
+    ) {
+        self.guard_snapshot = guard_snapshot;
+        self.ext_ambiguous = ext_ambiguous;
+        self.ext_policy = ext_policy;
+        self.ext_gen = ext_gen;
+        self.ext_mw = ext_mw;
+        if probe_dsn != 0 {
+            self.probe_dsn = probe_dsn;
+        }
+        if teardown_pending {
+            self.teardown_pending = true;
+            self.last_status = last_status;
+        } else if last_status != 0 {
+            self.last_status = last_status;
+        }
     }
 
     fn clear(&mut self) -> bool {
@@ -446,8 +511,11 @@ impl PendingTgpEntry {
         self.module_pinned = false;
         self.ext_ambiguous = false;
         self.ext_policy = 0;
+        self.teardown_pending = false;
         nv_rs_core::le::idx::zero(&mut self.uuid);
         self.dsn = 0;
+        self.probe_dsn = 0;
+        self.last_status = 0;
         self.restore_mw = 0;
         self.ext_gen = 0;
         self.ext_mw = 0;
@@ -513,6 +581,7 @@ fn reserve_pending_tgp_restore(
     eff_policy_plus_1: u8,
     restore_mw: u32,
     guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
+    probe_dsn: u64,
 ) -> bool {
     if restore_mw == 0 {
         return false;
@@ -523,10 +592,7 @@ fn reserve_pending_tgp_restore(
     for (idx, s) in slots.iter_mut().enumerate() {
         if s.is_occupied() {
             if s.matches(key) {
-                if s.eff_policy_plus_1 == 0 {
-                    s.eff_policy_plus_1 = eff_policy_plus_1;
-                }
-                s.guard_snapshot = guard_snapshot;
+                s.update_reserved(eff_policy_plus_1, guard_snapshot, probe_dsn);
                 return true;
             }
         } else if free_idx.is_none() {
@@ -539,10 +605,8 @@ fn reserve_pending_tgp_restore(
         // every node on the list came from `Heap::<PendingTgpOverflowNode>::zeroed()`.
         let node = unsafe { node_ptr.as_mut() };
         if node.entry.is_occupied() && node.entry.matches(key) {
-            if node.entry.eff_policy_plus_1 == 0 {
-                node.entry.eff_policy_plus_1 = eff_policy_plus_1;
-            }
-            node.entry.guard_snapshot = guard_snapshot;
+            node.entry
+                .update_reserved(eff_policy_plus_1, guard_snapshot, probe_dsn);
             return true;
         }
         cur = node.next;
@@ -551,7 +615,14 @@ fn reserve_pending_tgp_restore(
         if !tgp_module_get() {
             return false;
         }
-        slots[idx].set(key, eff_policy_plus_1, restore_mw, guard_snapshot, true);
+        slots[idx].set(
+            key,
+            eff_policy_plus_1,
+            restore_mw,
+            guard_snapshot,
+            probe_dsn,
+            true,
+        );
         return true;
     }
     // Allocate overflow storage BEFORE acquiring `THIS_MODULE` pin so OOM never leaks a pin
@@ -567,14 +638,21 @@ fn reserve_pending_tgp_restore(
     let head = NonNull::new(PENDING_TGP_OVERFLOW.load(Ordering::Acquire));
     let n = node.get();
     n.next = head;
-    n.entry
-        .set(key, eff_policy_plus_1, restore_mw, guard_snapshot, true);
+    n.entry.set(
+        key,
+        eff_policy_plus_1,
+        restore_mw,
+        guard_snapshot,
+        probe_dsn,
+        true,
+    );
     PENDING_TGP_OVERFLOW.store(node.into_raw(), Ordering::Release);
     true
 }
 
 /// Updates the pinned recovery record's guard snapshot and unresolved external-write metadata
 /// so a subsequent restart preserves exact driver candidates and external reconciliation state.
+#[allow(clippy::too_many_arguments)]
 fn sync_pending_tgp_state(
     key: PendingTgpKey,
     guard_snapshot: nv_rs_core::gpu::nvpcf::LaptopTgpGuard,
@@ -582,16 +660,24 @@ fn sync_pending_tgp_state(
     ext_policy: u8,
     ext_gen: u32,
     ext_mw: u32,
+    probe_dsn: u64,
+    last_status: u32,
+    teardown_pending: bool,
 ) {
     // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_RESTORE`.
     let slots = unsafe { &mut *PENDING_TGP_RESTORE.0.get() };
     for s in slots.iter_mut() {
         if s.is_occupied() && s.matches(key) {
-            s.guard_snapshot = guard_snapshot;
-            s.ext_ambiguous = ext_ambiguous;
-            s.ext_policy = ext_policy;
-            s.ext_gen = ext_gen;
-            s.ext_mw = ext_mw;
+            s.update_sync(
+                guard_snapshot,
+                ext_ambiguous,
+                ext_policy,
+                ext_gen,
+                ext_mw,
+                probe_dsn,
+                last_status,
+                teardown_pending,
+            );
             return;
         }
     }
@@ -600,15 +686,48 @@ fn sync_pending_tgp_state(
         // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_OVERFLOW`.
         let node = unsafe { node_ptr.as_mut() };
         if node.entry.is_occupied() && node.entry.matches(key) {
-            node.entry.guard_snapshot = guard_snapshot;
-            node.entry.ext_ambiguous = ext_ambiguous;
-            node.entry.ext_policy = ext_policy;
-            node.entry.ext_gen = ext_gen;
-            node.entry.ext_mw = ext_mw;
+            node.entry.update_sync(
+                guard_snapshot,
+                ext_ambiguous,
+                ext_policy,
+                ext_gen,
+                ext_mw,
+                probe_dsn,
+                last_status,
+                teardown_pending,
+            );
             return;
         }
         cur = node.next;
     }
+}
+
+/// Checks at PCI probe time whether a GPU with non-zero PCIe DSN `dsn` already has an
+/// unconfirmed teardown TGP restore record surviving across unbind/rebind, returning its
+/// recorded failure status. Requires an exact non-zero DSN match so a different DSN-less GPU
+/// placed at the same BDF never inherits a predecessor's report.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+pub(crate) fn pending_tgp_restore_for_probe(dsn: u64) -> Option<u32> {
+    if dsn == 0 {
+        return None;
+    }
+    // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_RESTORE`.
+    let slots = unsafe { &*PENDING_TGP_RESTORE.0.get() };
+    for s in slots.iter() {
+        if s.matches_probe(dsn) {
+            return Some(s.last_status);
+        }
+    }
+    let mut cur = NonNull::new(PENDING_TGP_OVERFLOW.load(Ordering::Acquire));
+    while let Some(node_ptr) = cur {
+        // SAFETY: `nv_rs_rmapi_node_lock` serializes all accesses to `PENDING_TGP_OVERFLOW`.
+        let node = unsafe { node_ptr.as_ref() };
+        if node.entry.matches_probe(dsn) {
+            return Some(node.entry.last_status);
+        }
+        cur = node.next;
+    }
+    None
 }
 
 /// Returns the persisted recovery entry for `key` WITHOUT removing the entry or releasing
@@ -870,6 +989,8 @@ pub(crate) struct NvencOverflowSlot {
 /// One GA10x GPU. Valid all-zero.
 pub(crate) struct Ga10xGpu {
     pub gpu_id: u32,
+    /// Linux PAGE_SIZE used by nv_rs_rmapi_os_page_dma, independent of GPU pages.
+    pub host_page_size: u64,
     pub pci: *mut c_void,
     gsp: *mut Ga10xGsp,
     pub mem: Ga10xMem,
@@ -877,8 +998,15 @@ pub(crate) struct Ga10xGpu {
     pub sys: SysPool,
     pub objs: Objects,
     pub scrub: crate::ga10x_scrub::CeScrubber,
+    /// The UVM kernel channel (`uvm_kchan`): replays and cancels of the replayable fault servicer.
+    pub uvm_kchan: crate::uvm_kchan::UvmKchan,
+    /// The replayable fault buffer serviced on that channel (`uvm_r620`).
+    pub uvm_r620: crate::uvm_r620::UvmR620,
     pub ev: Events,
     pub mem_mapper_next_slot: usize,
+    /// `ga10x_gsp::now_ns()` when the boot made this GPU: the counterpart of stock's `gpuInitUptimeValueUs`, set in
+    /// `gpuStatePreInit` (620.85.02 `gpu.c` 2190), from which CPU-RM's `GPU_UPTIME` counts.
+    init_ns: u64,
     /// One RPC's parameters and reply (`fw::MAX_RPC_PAYLOAD` + header room).
     scratch: *mut u8,
     pub gr_size: [u32; GR_ENGINE_IDS],
@@ -891,10 +1019,14 @@ pub(crate) struct Ga10xGpu {
     /// memory), FECS_EVENT 9 (system memory), PRIV_ACCESS_MAP 10, UNRESTRICTED_PRIV_ACCESS_MAP 11 (video memory).
     pub gr_global_pa: [u64; 12],
     pub gr_global_size: [u64; 12],
+    /// Coherent sysmem backings for the 6 `GR_GLOBAL_VRAM_SLOTS` on `ZERO_FB` Blackwell SoCs.
+    gr_global_dma: [crate::ga10x_gsp::DmaBuf; 6],
     pub gr_global_init: bool,
     pub golden_done: bool,
     /// A golden attempt whose client free failed: its temporaries, kept until a later free of that client succeeds.
     pub golden_held: GoldenTemps,
+    /// The TU10x GR scrubber channel is up in GSP-RM (`ga10x_objects::gr_scrubber_start`).
+    pub gr_scrubber: bool,
     /// Runlist of each RM engine type (`NV2080_ENGINE_TYPE`: GR0 1, COPY0.. 9..), from GSP-RM's device info.
     pub runlist: [u8; 0x40],
     pub runlist_valid: [bool; 0x40],
@@ -973,6 +1105,9 @@ pub(crate) struct Ga10xGpu {
     /// Records the unchanged per-GPU `gpc_clk_max_mhz` target superseded by an external `0x2080_e0af`.
     clk_max_yielded_valid: bool,
     clk_max_yielded_target_mhz: u32,
+    /// When each RUSD section the hwmon sample reads last changed (`hwmon_telemetry::RusdFreshness`); reset whenever
+    /// the buffer is linked to a GSP-RM.
+    pub rusd_fresh: nv_rs_core::gpu::hwmon_telemetry::RusdFreshness,
     /// Cached `NV2080_CTRL_CMD_CE_GET_FAULT_METHOD_BUFFER_SIZE` (`0x2080_2a08`), constant per GPU.
     ce_mthd_buf_size: u32,
     /// Host-tracked compute-mode rules (`0..=3`) and reservation owner client (`subdevice_ctrl_gpu_kernel.c`).
@@ -984,6 +1119,9 @@ pub(crate) struct Ga10xGpu {
     pub gr_sm_order_buf: [u8; 10_264],
     /// True once any ZBC table write (`0x9096_0101/0102/0104/0105`) ran on this GPU session.
     pub zbc_mutated: bool,
+    /// Unsent `NV0080_CTRL_CMD_INTERNAL_PERF_CUDA_LIMIT_DISABLE` (`0x0080_2004`) decrements
+    /// carried over from retired `Device` mirrors whose disable attempt failed before execution.
+    pub cuda_limit_pending_disables: u32,
     /// Per-GPU cache of immutable RM controls and `GET_INFO` indices (`rmapi_cache.c`).
     pub rm_ctrl_cache: nv_rs_core::gpu::rm_ctrl_cache::RmCtrlCache,
     /// Opt-in laptop OEM TGP override safety guard and discovered VBIOS envelope (all-zero valid).
@@ -996,7 +1134,17 @@ pub(crate) struct Ga10xGpu {
     laptop_tgp_acked_failclosed_epoch: u32,
     laptop_tgp_apply_retry_gen: u32,
     laptop_tgp_apply_retries: u8,
+    /// Last non-zero RM status (or negative errno cast to `u32`) from a laptop TGP probe/apply failure.
+    laptop_tgp_last_status: u32,
+    /// Last non-zero RM status (or negative errno cast to `u32`) from an actual laptop TGP restore RPC failure.
+    laptop_tgp_restore_status: u32,
     laptop_tgp_initialized: bool,
+    /// Set once this instance has adopted any carried pending-restore record before `ACTIVE`.
+    laptop_tgp_adopted: bool,
+    /// Display-only flag: readback after an ambiguous external write showed firmware diverged
+    /// from `applied_mw` without proving external ownership transfer (keeps guard/enforcement
+    /// untouched while preventing procfs from claiming the stale applied value is still live).
+    laptop_tgp_readback_diverged: bool,
     /// Disables further TGP override applications after permanent SET/GET rejection without blocking rollback.
     laptop_tgp_apply_blocked: bool,
     /// Records an external admin `0x2080_e61e` takeover `(valid, sysfs_gen, policy_idx)` (all-zero valid).
@@ -1008,6 +1156,15 @@ pub(crate) struct Ga10xGpu {
     laptop_tgp_ext_ambiguous_policy: u8,
     laptop_tgp_ext_ambiguous_gen: u32,
     laptop_tgp_ext_ambiguous_mw: u32,
+    /// Cached MIG GPU instance memory sizes (`[FULL, HALF, QUARTER, EIGHTH]`) for patching
+    /// `NV2080_CTRL_CMD_GPU_DESCRIBE_PARTITIONS` (`0x2080_0185`) replies where GSP-RM leaves
+    /// `memorySize == 0`. All-zero valid for `Heap::zeroed()`.
+    mig_mem_sizes_probed: bool,
+    mig_partitionable_set: bool,
+    mig_partitionable_range_valid: bool,
+    mig_partitionable_start: u64,
+    mig_partitionable_end: u64,
+    mig_mem_sizes: nv_rs_core::gpu::mig_partitions::MigPartitionMemSizes,
     /// Test-only slot for `ga10x_kchan` unit tests (no runtime consumers bound yet on this branch).
     #[cfg(test)]
     pub(crate) test_kchan: crate::ga10x_kchan::KernelCeChannel,
@@ -1092,6 +1249,12 @@ fn rm_staged_write_ambiguous(res: Result<u32, (i32, bool)>) -> bool {
 pub(crate) const SCRATCH_BYTES: usize = 2 * fw::MAX_ELEMENT_BYTES;
 
 impl Ga10xGpu {
+    /// Whole seconds since the boot made this GPU (`NV2080_CTRL_GPU_INFO_INDEX_GPU_UPTIME`, which 620's CPU-RM
+    /// answers as `(uptime - gpuInitUptimeValueUs) / 1e6`).
+    pub(crate) fn uptime_s(&self) -> u32 {
+        (ga10x_gsp::now_ns().saturating_sub(self.init_ns) / 1_000_000_000) as u32
+    }
+
     /// Returns the cached CE fault method buffer size (`0x2080_2a08`), querying GSP-RM at most once.
     #[inline(never)]
     pub(crate) fn ce_mthd_buf_size_status(&mut self) -> Result<Result<u32, u32>, i32> {
@@ -1182,6 +1345,141 @@ impl Ga10xGpu {
         }
     }
 
+    /// Queries and caches MIG GPU instance memory sizes (`[FULL, HALF, QUARTER, EIGHTH]`)
+    /// matching stock 580.178.04 `memmgrSetPartitionableMem_IMPL` (`0x2080_0a51`) +
+    /// `kmigmgrLoadStaticInfo_KERNEL` (`0x2080_0a66`) + `gpuGetVmmuSegmentSize` (`0x2080_017e`)
+    /// + `kmemsysPopulateMIGGPUInstanceMemConfig_KERNEL`.
+    ///
+    /// Caches only on definite outcomes (`NV_OK` or `NV_ERR_NOT_SUPPORTED`); transient RM or
+    /// transport failures return `None` without caching so a subsequent `0x2080_0185` can retry.
+    #[inline(never)]
+    pub(crate) fn mig_partition_mem_sizes(
+        &mut self,
+    ) -> Option<nv_rs_core::gpu::mig_partitions::MigPartitionMemSizes> {
+        use nv_rs_core::gpu::mig_partitions as mp;
+        const ST_NOT_SUPPORTED: u32 = 0x56;
+
+        if self.mem.zero_fb {
+            return None;
+        }
+        if self.mig_mem_sizes_probed {
+            return Some(self.mig_mem_sizes);
+        }
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        if c == 0 || s == 0 {
+            return None;
+        }
+        if !self.ctrl_size_matches(mp::CMD_GPU_GET_VMMU_SEGMENT_SIZE, mp::VMMU_SEGMENT_SIZE_BYTES)
+        {
+            self.mig_mem_sizes = mp::MigPartitionMemSizes::ZERO;
+            self.mig_mem_sizes_probed = true;
+            return Some(self.mig_mem_sizes);
+        }
+        let mut scratch = crate::ga10x_mem::params(mp::SWIZZ_ID_RANGE_BYTES).ok()?;
+
+        let seg_buf = &mut scratch.get()[..mp::VMMU_SEGMENT_SIZE_BYTES];
+        let vmmu_seg = match self.rm_control_with_copyback(
+            c,
+            s,
+            mp::CMD_GPU_GET_VMMU_SEGMENT_SIZE,
+            seg_buf,
+        ) {
+            Ok((0, true)) => {
+                let seg = fw::rd64(seg_buf, 0).unwrap_or(0);
+                if seg == 0 {
+                    self.mig_mem_sizes = mp::MigPartitionMemSizes::ZERO;
+                    self.mig_mem_sizes_probed = true;
+                    return Some(self.mig_mem_sizes);
+                }
+                seg
+            }
+            Ok((ST_NOT_SUPPORTED, _)) => {
+                self.mig_mem_sizes = mp::MigPartitionMemSizes::ZERO;
+                self.mig_mem_sizes_probed = true;
+                return Some(self.mig_mem_sizes);
+            }
+            Ok(_) | Err(_) => return None,
+        };
+
+        // Inform Physical RM of the CPU-RM FB partitionable bounds before querying swizzId
+        // page ranges (`memmgrSetPartitionableMem_IMPL` -> `0x2080_0a51`) so GSP-RM's
+        // AMAPLIB context is initialized and aligned bounds are available for Ampere fallback.
+        // Any transient error, missing copyback, or malformed bounds returns `None` so the
+        // next describe request retries setup rather than finalizing a stale cache.
+        if !self.mig_partitionable_set {
+            if !self.ctrl_size_matches(
+                mp::CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM,
+                mp::SET_PARTITIONABLE_MEM_BYTES,
+            ) {
+                self.mig_partitionable_set = true;
+            } else {
+                let (part_size, bot_rsvd, top_rsvd) = mp::compute_partitionable_mem_inputs(
+                    self.mem.info.fb_length,
+                    self.mem.client_base,
+                    self.mem.client_last,
+                    self.mem.pma_total(),
+                )?;
+                let part_buf = &mut scratch.get()[..mp::SET_PARTITIONABLE_MEM_BYTES];
+                mp::encode_set_partitionable_mem(part_buf, part_size, bot_rsvd, top_rsvd);
+                match self.rm_control_with_copyback(
+                    c,
+                    s,
+                    mp::CMD_INTERNAL_MEMSYS_SET_PARTITIONABLE_MEM,
+                    part_buf,
+                ) {
+                    Ok((0, true)) => {
+                        let (lo, hi) = mp::decode_set_partitionable_mem_reply(part_buf)?;
+                        self.mig_partitionable_start = lo;
+                        self.mig_partitionable_end = hi;
+                        self.mig_partitionable_range_valid = true;
+                        self.mig_partitionable_set = true;
+                    }
+                    Ok((ST_NOT_SUPPORTED, _)) => {
+                        self.mig_partitionable_set = true;
+                    }
+                    Ok(_) | Err(_) => return None,
+                }
+            }
+        }
+
+        let range_supported = self.ctrl_size_matches(
+            mp::CMD_INTERNAL_STATIC_KMIGMGR_GET_SWIZZ_ID_FB_MEM_PAGE_RANGES,
+            mp::SWIZZ_ID_RANGE_BYTES,
+        );
+        if range_supported {
+            let range_buf = scratch.get();
+            fw::zero(range_buf);
+            match self.rm_control_with_copyback(
+                c,
+                s,
+                mp::CMD_INTERNAL_STATIC_KMIGMGR_GET_SWIZZ_ID_FB_MEM_PAGE_RANGES,
+                range_buf,
+            ) {
+                Ok((0, true)) => {
+                    let sizes = mp::MigPartitionMemSizes::from_swizz_id_ranges(vmmu_seg, range_buf)?;
+                    self.mig_mem_sizes = sizes;
+                    self.mig_mem_sizes_probed = true;
+                    return Some(sizes);
+                }
+                Ok((ST_NOT_SUPPORTED, _)) => {}
+                Ok(_) | Err(_) => return None,
+            }
+        }
+
+        // Ampere (GA100) fallback when 0x2080_0a66 returns NV_ERR_NOT_SUPPORTED.
+        let (lo, hi) = if self.mig_partitionable_range_valid {
+            (self.mig_partitionable_start, self.mig_partitionable_end)
+        } else if self.mem.client_base <= self.mem.client_last {
+            (self.mem.client_base, self.mem.client_last)
+        } else {
+            return None;
+        };
+        let sizes = mp::MigPartitionMemSizes::from_partitionable_range_ga100(vmmu_seg, lo, hi)?;
+        self.mig_mem_sizes = sizes;
+        self.mig_mem_sizes_probed = true;
+        Some(sizes)
+    }
+
     /// Applies changed `gpc_clk_offset_mhz` / `mem_clk_offset_mhz` via GSP-RM's
     /// `0x2080_9029` -> `0x2080_9030` -> `0x2080_d031` sequence, clamped to VBIOS bounds.
     /// Returns `true` if no retry is needed (succeeded, clamped no-op, or permanently unsupported).
@@ -1269,6 +1567,31 @@ impl Ga10xGpu {
                     force_gpc_zero,
                     force_mem_zero,
                 );
+                for (tag, range, asked_khz, applied_khz) in [
+                    (
+                        &b"GSP clock offset gpc limited by the VBIOS (asked, clamped, min, max kHz)\0"[..],
+                        domains.gpc,
+                        i64::from(req_gpc) * 1000,
+                        applied.gpc_khz,
+                    ),
+                    (
+                        &b"GSP clock offset mclk limited by the VBIOS (asked, clamped, min, max kHz)\0"[..],
+                        domains.mclk,
+                        i64::from(req_mem) * 500,
+                        applied.mclk_khz,
+                    ),
+                ] {
+                    if let Some((min_khz, max_khz)) = co::limited_by(range, asked_khz, applied_khz) {
+                        ga10x_gsp::note(
+                            self.pci,
+                            tag,
+                            asked_khz as u64,
+                            i64::from(applied_khz) as u64,
+                            i64::from(min_khz) as u64,
+                            i64::from(max_khz) as u64,
+                        );
+                    }
+                }
                 if domains.gpc.is_none() {
                     self.clk_gpc_tracker.yield_ownership();
                 }
@@ -1876,6 +2199,13 @@ impl Ga10xGpu {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_scrub_rc_for_test(&mut self) {
+        if !self.gsp.is_null() {
+            unsafe { (*self.gsp).scrub_rc = true };
+        }
+    }
+
     /// Drains unsolicited async events from GSP-RM's message queue into `posted_events`.
     pub(crate) fn drain_gsp_msgq(&mut self) -> usize {
         if self.gsp.is_null() {
@@ -1936,6 +2266,128 @@ impl Ga10xGpu {
         !self.gsp.is_null() && unsafe { (*self.gsp).has_posted_events() }
     }
 
+    /// The oldest `RC_TRIGGERED` whose channel's error notifier CPU-RM writes (`Ga10xGsp::peek_rc_notify`); it
+    /// stays queued until [`Self::pop_rc_notify`].
+    pub(crate) fn peek_rc_notify(&self) -> Option<crate::ga10x_gsp::RcNotify> {
+        if self.gsp.is_null() {
+            None
+        } else {
+            // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, a heap allocation of its own that teardown
+            // (`fini`, `abandon_dma`) frees only after it set the pointer to null; this shared read holds it only for
+            // the call.
+            unsafe { (*self.gsp).peek_rc_notify() }
+        }
+    }
+
+    /// A pass found the head of the RC queue busy at `now_ns`: whether the GPU's Xid lines still wait for it
+    /// (`Ga10xGsp::rc_busy_holds_xids`); `false` without GSP-RM state.
+    pub(crate) fn rc_busy_holds_xids(&mut self, now_ns: u64) -> bool {
+        if self.gsp.is_null() {
+            return false;
+        }
+        // SAFETY: as in `pop_rc_notify`.
+        unsafe { (*self.gsp).rc_busy_holds_xids(now_ns) }
+    }
+
+    /// A pass wrote every queued RC without a busy write (`Ga10xGsp::rc_not_busy`).
+    pub(crate) fn rc_not_busy(&mut self) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).rc_not_busy() };
+        }
+    }
+
+    /// Keeps the record [`Self::peek_rc_notify`] returned queued with its progress (`Ga10xGsp::keep_rc_notify`).
+    pub(crate) fn keep_rc_notify(&mut self, rc: crate::ga10x_gsp::RcNotify) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).keep_rc_notify(rc) };
+        }
+    }
+
+    /// A channel was allocated with `alloc_seq` `last + 1`: the queued RCs reach no TSG member allocated from now on
+    /// (`Ga10xGsp::limit_rc_notify_members`).
+    pub(crate) fn limit_rc_notify_members(&mut self, last: u64) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).limit_rc_notify_members(last) };
+        }
+    }
+
+    /// Drops the record [`Self::peek_rc_notify`] returned.
+    pub(crate) fn pop_rc_notify(&mut self) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `peek_rc_notify`; `&mut self` holds the GPU exclusively for the call.
+            unsafe { (*self.gsp).pop_rc_notify() };
+        }
+    }
+
+    /// The channel with `chid` and instance block `inst` is freed or retired on the host: the RCs still queued for it
+    /// keep what their handler needs of it and name no channel any more
+    /// ([`crate::ga10x_gsp::Ga10xGsp::release_rc_notify`]).
+    pub(crate) fn release_rc_notify(&mut self, chid: u32, inst: u64, gone: crate::ga10x_gsp::GoneChannel) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).release_rc_notify(chid, inst, gone) };
+        }
+    }
+
+    /// A member of `client`'s TSG `tsg` with `alloc_seq` `seq` and no notifier backing is freed or retired on the
+    /// host: the waiting RCs that reach that TSG ([`crate::ga10x_objects::rc_reaches_tsg`]) stop there
+    /// (`Ga10xGsp::gate_rc_notify`).
+    pub(crate) fn gate_rc_notify(&mut self, client: u32, tsg: u32, seq: u64) {
+        let gsp = self.gsp;
+        if gsp.is_null() {
+            return;
+        }
+        let objs = &self.objs;
+        // SAFETY: as in `pop_rc_notify`. The `Ga10xGsp` is a heap allocation of its own, not part of `self`, so the
+        // shared borrow of `self.objs` the matcher holds does not alias it.
+        unsafe { (*gsp).gate_rc_notify(seq, |rc| crate::ga10x_objects::rc_reaches_tsg(objs, rc, client, tsg)) };
+    }
+
+    /// A new channel takes `chid` and instance block `inst`: the RCs still queued for them are dropped
+    /// ([`crate::ga10x_gsp::Ga10xGsp::purge_rc_notify`]).
+    pub(crate) fn purge_rc_notify(&mut self, chid: u32, inst: u64) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).purge_rc_notify(chid, inst) };
+        }
+    }
+
+    /// True while RC records wait for [`Self::peek_rc_notify`].
+    pub(crate) fn has_rc_notify(&self) -> bool {
+        // SAFETY: as in `peek_rc_notify`.
+        !self.gsp.is_null() && unsafe { (*self.gsp).has_rc_notify() }
+    }
+
+    /// An `ECC_NOTIFIER_WRITE_ACK` is still owed to GSP-RM (`Ga10xGsp::ecc_ack_owed`): a deferred pass sends it.
+    pub(crate) fn ecc_ack_owed(&self) -> bool {
+        // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, a heap allocation of its own that teardown (`fini`,
+        // `abandon_dma`) frees only after it set the pointer to null; this shared read holds it only for the call.
+        !self.gsp.is_null() && unsafe { (*self.gsp).ecc_ack_owed() }
+    }
+
+    /// Sends the owed `ECC_NOTIFIER_WRITE_ACK`s now (`Ga10xGsp::flush_async`, with its retry limit and fatal guard): the
+    /// deferred pass of a GPU whose events are off, where no GSP slot is posted to send them.
+    pub(crate) fn flush_ecc_ack(&self) {
+        if !self.gsp.is_null() {
+            // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer
+            // to null. It is a separate allocation, not borrowed through `&self`, and the one caller
+            // (`ga10x_events::retry`, under `nv_rs_rmapi_node_lock`) holds no other reference to it, so the unique
+            // borrow `flush_async` takes lasts only for the call.
+            unsafe { (*self.gsp).flush_async() };
+        }
+    }
+
+    /// Sends the acks whose RCs were just handled (`Ga10xGsp::flush_new_ecc_acks`).
+    pub(crate) fn flush_new_ecc_acks(&mut self) {
+        if !self.gsp.is_null() {
+            // SAFETY: as in `pop_rc_notify`.
+            unsafe { (*self.gsp).flush_new_ecc_acks() };
+        }
+    }
+
     /// True if GSP-RM's message queue currently has unread pages.
     pub(crate) fn has_pending_gsp_msgq(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).has_pending_msgq() }
@@ -1945,6 +2397,12 @@ impl Ga10xGpu {
         nv_rs_core::gpu::gsp_engine_topology::EngineTopology::new(
             &self.runlist, &self.runlist_valid, &self.mem.info.engine_caps,
         )
+    }
+
+    /// Reports a runlist for `NV2080_ENGINE_TYPE_*` `engine`.
+    #[cfg(test)]
+    pub(crate) fn test_report_engine(&mut self, engine: usize) {
+        self.runlist_valid[engine] = true;
     }
 
     pub fn boot_id(&self) -> nv_rs_core::gpu::chip_arch::BootId {
@@ -1957,6 +2415,15 @@ impl Ga10xGpu {
     /// True if `NV_FUSE_STATUS_OPT_DISPLAY` reported display fused off during GSP boot.
     pub fn display_fused_off(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).display_fused_off }
+    }
+
+    /// True for integrated `ZERO_FB` Blackwell SoC GPUs (`GB10B`/`GB20B`/`GB20C`) operating
+    /// without dedicated VRAM (`fb_length == 0`).
+    pub fn is_zero_fb(&self) -> bool {
+        self.mem.zero_fb
+            || (!self.gsp.is_null()
+                && fw::is_zero_fb_family(unsafe { (*self.gsp).fw_family })
+                && self.mem.info.fb_length == 0)
     }
 
     /// Exact per-GPU `(main, pm, patch)` GR context buffer sizes matching 580.178.04
@@ -2033,6 +2500,7 @@ impl Ga10xGpu {
     /// read now (`cpu_rm_info`).
     pub(crate) fn link_caps_for_pci(pci: *mut c_void) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
         let (mut gpu, mut root, mut gpu_ctrl_status, mut root_ctrl_status) = (0u32, 0u32, 0u32, 0u32);
+        let mut irq = 0u32;
         unsafe {
             nv_rs_ga10x_link_caps(
                 pci,
@@ -2040,6 +2508,7 @@ impl Ga10xGpu {
                 &mut root,
                 &mut gpu_ctrl_status,
                 &mut root_ctrl_status,
+                &mut irq,
             )
         };
         nv_rs_core::gpu::cpu_rm_info::LinkCaps {
@@ -2047,12 +2516,17 @@ impl Ga10xGpu {
             root,
             gpu_ctrl_status,
             root_ctrl_status,
+            irq,
         }
     }
 
-    /// The GSP-RM transport still runs (a reply it cannot skip stops it: `drop_message`).
+    /// The GSP-RM transport still runs (a reply it cannot skip stops it: `drop_message`) and no fatal event stopped
+    /// RPCs to it (`Ga10xGsp::fatal`: PMU halted, forced driver shutdown; every later RPC gives `ENODEV`): the readiness
+    /// of bring-up. Teardown reads `running` itself.
     fn transport_running(&self) -> bool {
-        !self.gsp.is_null() && unsafe { (*self.gsp).running }
+        // SAFETY: a non-null `self.gsp` is this GPU's `Ga10xGsp`, freed by teardown only after it set the pointer to
+        // null; two plain `bool` fields are read through it, no reference outlives the expression.
+        !self.gsp.is_null() && unsafe { (*self.gsp).running && !(*self.gsp).fatal }
     }
 
     pub(crate) fn link_caps(&self) -> nv_rs_core::gpu::cpu_rm_info::LinkCaps {
@@ -2099,7 +2573,7 @@ impl Ga10xGpu {
         params: &mut [u8],
     ) -> Result<u32, (i32, bool)> {
         if object != 0 {
-            crate::ga10x_objects::reconcile_retained_vas(self, client, object)
+            crate::ga10x_objects::reconcile_retained_handle(self, client, object)
                 .map_err(|e| (e, false))?;
         }
         let h = RM_ALLOC_HEADER_BYTES;
@@ -2247,6 +2721,16 @@ impl Ga10xGpu {
         self.mem.fb_flush()
     }
 
+    // An unconfirmed registration keeps the range reserved until the pool is
+    // destroyed. Only confirmed success permits host display operations.
+    pub(crate) fn settle_display_instmem(&mut self, pa: u64, reply: Result<u32, (i32, bool)>) {
+        if reply == Ok(0) {
+            self.disp_instmem_pa = pa;
+        } else if !is_ga10x_ambiguous_staged(reply) {
+            self.mem.free(pa, 0x1_0000);
+        }
+    }
+
     pub fn rm_control(
         &mut self,
         client: u32,
@@ -2301,9 +2785,10 @@ impl Ga10xGpu {
         phys_addr: u64,
     ) -> Result<u32, i32> {
         if hdr.memory != 0 {
-            crate::ga10x_objects::reconcile_retained_vas(self, hdr.client, hdr.memory)?;
+            crate::ga10x_objects::reconcile_retained_handle(self, hdr.client, hdr.memory)?;
         }
-        let len = nv_rs_core::gpu::gsp_rpc::ALLOC_MEMORY_HEADER_BYTES + 8;
+        let hdr_bytes = nv_rs_core::gpu::gsp_rpc::AllocMemoryHeader::wire_header_bytes();
+        let len = hdr_bytes + 8;
         let b = self.scratch(len)?;
         hdr.encode(&[phys_addr], b).map_err(|_| EINVAL)?;
         let (res, _) = self.rpc_scratch(nv_rs_core::gpu::gsp_rpc::func::ALLOC_MEMORY, len)?;
@@ -2342,7 +2827,7 @@ impl Ga10xGpu {
         flags: u32,
     ) -> Result<u32, i32> {
         if dst_object != 0 {
-            crate::ga10x_objects::reconcile_retained_vas(self, dst_client, dst_object)?;
+            crate::ga10x_objects::reconcile_retained_handle(self, dst_client, dst_object)?;
         }
         let b = self.scratch(DUP_OBJECT_PAYLOAD_BYTES)?;
         for (o, v) in [
@@ -2356,13 +2841,15 @@ impl Ga10xGpu {
         ] {
             fw::wr32(b, o, v).map_err(|_| EINVAL)?;
         }
-        let (res, _) = self.rpc_scratch(function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
+        let (res, n) = self.rpc_scratch(function::DUP_OBJECT, DUP_OBJECT_PAYLOAD_BYTES)?;
+        if res != 0 {
+            return Ok(res);
+        }
+        if n < DUP_OBJECT_PAYLOAD_BYTES {
+            return Err(EIO);
+        }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        Ok(if res != 0 {
-            res
-        } else {
-            fw::rd32(b, 24).unwrap_or(0x40)
-        })
+        Ok(fw::rd32(b, 24).unwrap_or(0x40))
     }
 
     /// A control on GSP-RM's internal subdevice that keeps the RM status: a teardown log built from this
@@ -2372,6 +2859,21 @@ impl Ga10xGpu {
     pub(crate) fn internal_control_status(&mut self, cmd: u32, params: &mut [u8]) -> Result<u32, i32> {
         let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
         self.rm_control(c, s, cmd, params)
+    }
+
+    /// A control on GSP-RM's internal subdevice whose `Ok` status is GSP-RM's own answer: a reply without the control
+    /// header and `NV_ERR_TIMEOUT` are errors (`ETIMEDOUT`, as [`is_ga10x_ambiguous_staged`] classifies them), as is
+    /// any transport failure, so a caller that frees memory on a refusal never frees it on a reply that may not be
+    /// one. [`Self::internal_control_status`] gives such a reply as a status (0x40) instead.
+    #[inline(never)]
+    pub(crate) fn internal_control_answered(
+        &mut self,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Result<u32, i32> {
+        let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
+        self.rm_page_directory_control(c, s, cmd, params)
+            .map_err(|(e, _)| e)
     }
 
     /// A control on GSP-RM's internal subdevice (the kernel side's own queries); RM errors as `EREMOTEIO`.
@@ -2461,6 +2963,46 @@ impl Ga10xGpu {
         self.scratch_control_status_with_flags(client, object, cmd, 0, len, fill)
     }
 
+    fn scratch_control_status_raw(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        flags: u32,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) -> Result<&[u8], (SubdevCtrlErr, u32)> {
+        let h = RM_CONTROL_HEADER_BYTES;
+        let b = self
+            .scratch(h + len)
+            .map_err(|e| (SubdevCtrlErr::Transport, e as u32))?;
+        fw::wr32(b, 0, client).map_err(|_| (SubdevCtrlErr::Transport, 0))?;
+        fw::wr32(b, 4, object).map_err(|_| (SubdevCtrlErr::Transport, 0))?;
+        fw::wr32(b, 8, cmd).map_err(|_| (SubdevCtrlErr::Transport, 0))?;
+        fw::wr32(b, 16, len as u32).map_err(|_| (SubdevCtrlErr::Transport, 0))?;
+        fw::wr32(b, 20, flags).map_err(|_| (SubdevCtrlErr::Transport, 0))?;
+        fill(&mut b[h..h + len]);
+        let (res, n) = self
+            .rpc_scratch(function::GSP_RM_CONTROL, h + len)
+            .map_err(|e| (SubdevCtrlErr::Transport, e as u32))?;
+        // SAFETY: `self.scratch` points to `SCRATCH_BYTES` readable bytes for `self`'s lifetime.
+        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
+        let st = if res != 0 {
+            res
+        } else if n >= h {
+            fw::rd32(b, 12).unwrap_or(0x40)
+        } else {
+            0x40
+        };
+        if st == 0 && n >= h + len {
+            Ok(&b[h..h + len])
+        } else if nv_rs_core::gpu::hwmon_telemetry::is_permanent_unsupported_rm_status(st) {
+            Err((SubdevCtrlErr::RmPermanent, st))
+        } else {
+            Err((SubdevCtrlErr::RmTransient, st))
+        }
+    }
+
     fn scratch_control_status_with_flags(
         &mut self,
         client: u32,
@@ -2470,35 +3012,8 @@ impl Ga10xGpu {
         len: usize,
         fill: impl FnOnce(&mut [u8]),
     ) -> Result<&[u8], SubdevCtrlErr> {
-        let h = RM_CONTROL_HEADER_BYTES;
-        let b = self
-            .scratch(h + len)
-            .map_err(|_| SubdevCtrlErr::Transport)?;
-        fw::wr32(b, 0, client).map_err(|_| SubdevCtrlErr::Transport)?;
-        fw::wr32(b, 4, object).map_err(|_| SubdevCtrlErr::Transport)?;
-        fw::wr32(b, 8, cmd).map_err(|_| SubdevCtrlErr::Transport)?;
-        fw::wr32(b, 16, len as u32).map_err(|_| SubdevCtrlErr::Transport)?;
-        fw::wr32(b, 20, flags).map_err(|_| SubdevCtrlErr::Transport)?;
-        fill(&mut b[h..h + len]);
-        let (res, n) = self
-            .rpc_scratch(function::GSP_RM_CONTROL, h + len)
-            .map_err(|_| SubdevCtrlErr::Transport)?;
-        // SAFETY: `self.scratch` points to `SCRATCH_BYTES` readable bytes for `self`'s lifetime.
-        let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let st = if res != 0 {
-            res
-        } else if n >= h + len {
-            fw::rd32(b, 12).unwrap_or(0x40)
-        } else {
-            0x40
-        };
-        if st == 0 && n >= h + len {
-            Ok(&b[h..h + len])
-        } else if nv_rs_core::gpu::hwmon_telemetry::is_permanent_unsupported_rm_status(st) {
-            Err(SubdevCtrlErr::RmPermanent)
-        } else {
-            Err(SubdevCtrlErr::RmTransient)
-        }
+        self.scratch_control_status_raw(client, object, cmd, flags, len, fill)
+            .map_err(|(err, _)| err)
     }
 
     /// Probes any still-pending static thermal/power channel indices and thermal limits from
@@ -2852,6 +3367,33 @@ impl Ga10xGpu {
                 .then_some(self.hwmon_therm_hotspot_ch),
             vram_junc: ((self.hwmon_therm_valid_bits & (1 << 2)) != 0)
                 .then_some(self.hwmon_therm_mem_ch),
+        }
+    }
+
+    /// Shutdown temperature in millidegrees Celsius from the cached thermal limits, running the
+    /// lazy hwmon probe when the limits are still pending. On R580 GSP-RM
+    /// `0x2080_8546` answers the shutdown event with `NOT_SUPPORTED`; the
+    /// `0x2080_852a`/`0x2080_852c` policy fallback supplies the threshold (94 C on a
+    /// CMP 50HX). The probe honours the shared `HwmonDiscovery::should_probe()` retry
+    /// schedule so a transient failure backs off instead of repeating discovery RPCs on
+    /// every query; the first request (no backoff yet) probes immediately. Callers encoding
+    /// the `0x2080_8546` event reply (whole degrees) divide by 1000; the hwmon sample keeps
+    /// the cached millidegrees so it matches what ordinary polling publishes (`94500` mC is
+    /// not truncated to `94000` mC).
+    pub(crate) fn thermal_shutdown_mc(&mut self) -> Option<i32> {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        let pending = self.hwmon_disc.temp_crit_state == ht::PROBE_PENDING
+            || (self.hwmon_disc.temp_crit_state != ht::PROBE_READY
+                && self.hwmon_disc.therm_pol_state == ht::PROBE_PENDING);
+        if pending && self.hwmon_disc.should_probe() {
+            self.probe_hwmon_static();
+        }
+        if self.hwmon_disc.temp_crit_state == ht::PROBE_READY
+            && (30_000..=150_000).contains(&self.hwmon_temp_crit_mc)
+        {
+            Some(self.hwmon_temp_crit_mc)
+        } else {
+            None
         }
     }
 
@@ -3242,10 +3784,10 @@ impl Ga10xGpu {
     #[inline(never)]
     pub(crate) fn poll_hwmon(&mut self) -> nv_rs_core::gpu::hwmon_telemetry::HwmonSample {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
-        // as at bring-up: the PMGR/CLK/PERF/thermal controls are not sent to a GMCAPI-release GSP-RM (their layouts
-        // there are not verified); the sample stays empty, so no hwmon value is valid
+        // a GMCAPI-release GSP-RM is not sent the PMGR/CLK/PERF/thermal controls (their layouts there are not
+        // verified): its sample comes from the RUSD sections GSP-RM writes (`gsp_route::rusd_hwmon_sample`)
         if self.gmc() {
-            return ht::HwmonSample::default();
+            return unsafe { crate::rmapi_node::ga10x_rusd_hwmon_sample(self) };
         }
         let transport_ok = if self.hwmon_disc.should_probe() {
             self.probe_hwmon_static()
@@ -3492,7 +4034,11 @@ impl Ga10xGpu {
             return Err(EIO);
         }
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
-        let mut s = fw::parse_static_info(&b[..fw::static_info::BYTES]).map_err(|_| EIO)?;
+        let zero_fb_allowed =
+            !self.gsp.is_null() && fw::is_zero_fb_family(unsafe { (*self.gsp).fw_family });
+        let mut s =
+            fw::parse_static_info_for_zero_fb(&b[..fw::static_info::BYTES], zero_fb_allowed)
+                .map_err(|_| EIO)?;
         if !self.is_gb20x() {
             s.pma = Default::default();
         }
@@ -3597,10 +4143,17 @@ impl Ga10xGpu {
     /// zero alignment waste, plus the sysmem FECS event buffer (`kgraphicsAllocGrGlobalCtxBuffers`).
     #[inline(never)]
     fn alloc_gr_global_buffers(&mut self) -> Result<(), i32> {
-        for (id, sz, align) in fw::gr_global_alloc_order(&self.gr_size, &self.gr_align) {
+        let order = fw::gr_global_alloc_order(&self.gr_size, &self.gr_align);
+        for (slot_idx, &(id, sz, align)) in order.iter().enumerate() {
             self.gr_global_size[id] = sz;
             if sz != 0 {
-                self.gr_global_pa[id] = self.mem.alloc(sz, align).ok_or(ENOMEM)?;
+                if self.mem.zero_fb {
+                    self.sys
+                        .alloc_dma_buf_aligned(&mut self.gr_global_dma[slot_idx], sz, align)?;
+                    self.gr_global_pa[id] = self.gr_global_dma[slot_idx].addr();
+                } else {
+                    self.gr_global_pa[id] = self.mem.alloc(sz, align).ok_or(ENOMEM)?;
+                }
             }
         }
         let fecs = fw::align_up(u64::from(self.gr_size[0x17]), 0x1000);
@@ -3846,6 +4399,7 @@ impl Ga10xGpu {
         if unsafe { nv_rs_ga10x_pci_info(self.pci, &mut pci) } != 0 {
             return Err(ENODEV);
         }
+        self.host_page_size = pci.page_size;
         // GSP boot succeeded and the existing owner has obtained these facts.
         unsafe { (*self.gsp).observe_startup(&pci, &info) };
         let ga100 = self.boot_id().profile().is_some_and(|p| {
@@ -3873,14 +4427,23 @@ impl Ga10xGpu {
             gr_ctx_bytes,
             has_display: !self.display_fused_off(),
         };
-        self.mem
-            .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
-        // The 580 GSP-RM path does not decode a region table (`pma` all zero); Turing's stock CPU-RM total memory
-        // still follows from its heap range and `turing_total_from_usable`.
-        self.mem.turing_580_total = self.mem.info.pma == Default::default()
-            && arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
-        if self.mem.turing_580_total {
-            self.mem.cap_client_to_stock_total();
+        self.sys.open(self.pci, self.host_page_size)?;
+        let zero_fb = !self.gsp.is_null()
+            && fw::is_zero_fb_family(unsafe { (*self.gsp).fw_family })
+            && info.fb_length == 0;
+        if zero_fb {
+            self.mem
+                .init_zero_fb(self.pci, info, v3, pool.has_display, &mut self.sys)?;
+        } else {
+            self.mem
+                .init(self.pci, info, pci.bar[1], pci.bar_len[1], v3, &pool)?;
+            // The 580 GSP-RM path does not decode a region table (`pma` all zero); Turing's stock CPU-RM total memory
+            // still follows from its heap range and `turing_total_from_usable`.
+            self.mem.turing_580_total = self.mem.info.pma == Default::default()
+                && arch == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing);
+            if self.mem.turing_580_total {
+                self.mem.cap_client_to_stock_total();
+            }
         }
         self.mem.flush_mode = fw::SysmembarFlush::for_boot(self.boot_id());
         if r580_pma {
@@ -3918,10 +4481,20 @@ impl Ga10xGpu {
                 0,
             );
         }
-        let boot = self.boot_id();
-        self.mem
-            .bar1_identity(boot, self.gpu_id, &mut self.dyn_bar1)?;
-        self.sys.open(self.pci)?;
+        if zero_fb {
+            ga10x_gsp::note(
+                self.pci,
+                b"ZERO_FB: BAR1 VRAM identity window disabled; using coherent sysmem pool\0",
+                self.mem.int_floor,
+                self.mem.int_top.saturating_sub(self.mem.int_floor),
+                0,
+                0,
+            );
+        } else {
+            let boot = self.boot_id();
+            self.mem
+                .bar1_identity(boot, self.gpu_id, &mut self.dyn_bar1)?;
+        }
         self.alloc_gr_global_buffers()?;
         self.device_info()?;
         self.pci_device_id = pci.device;
@@ -3940,7 +4513,7 @@ impl Ga10xGpu {
                 let mut p = [0u8; 24];
                 let _ = fw::wr64(&mut p, 0x00, pa);
                 let _ = fw::wr64(&mut p, 0x08, 0x1_0000);
-                let _ = fw::wr32(&mut p, 0x10, 2); // ADDR_FBMEM
+                let _ = fw::wr32(&mut p, 0x10, if self.mem.zero_fb { 1 } else { 2 }); // ADDR_SYSMEM (1) / ADDR_FBMEM (2)
                 let _ = fw::wr32(&mut p, 0x14, 1); // NV_MEMORY_UNCACHED
                 let (c, s) = (self.mem.info.client, self.mem.info.subdevice);
                 let rc = self.rm_control_staged(c, s, 0x2080_0a49, &mut p);
@@ -3957,20 +4530,7 @@ impl Ga10xGpu {
                     note_rc,
                     0,
                 );
-                match rc {
-                    Ok(0) => {
-                        self.disp_instmem_pa = pa;
-                    }
-                    Ok(_) | Err((_, false)) => {
-                        // Confirmed rejection by GSP-RM or transport error before publication.
-                        self.mem.free(pa, 0x1_0000);
-                    }
-                    Err((_, true)) => {
-                        // Published to GSP-RM with unconfirmed outcome: keep backing allocated
-                        // (without exposing `disp_instmem_pa`) until teardown when firmware can no
-                        // longer access the region.
-                    }
-                }
+                self.settle_display_instmem(pa, rc);
             }
         }
         if self.gmc() {
@@ -4011,6 +4571,8 @@ impl Ga10xGpu {
         if let Err(e) = crate::ga10x_events::setup(self) {
             ga10x_gsp::error(self.pci, b"events off (error)\0", e as u64, 0, 0, 0);
         }
+        // optional (`uvm_kchan=1`): a failure only leaves the GPU without the UVM kernel channel
+        crate::uvm_kchan::bring_up(self);
         // the best-effort steps above swallow RPC errors; a transport any of them stopped must not be published
         nv_rs_core::gpu::class_list_gmc::boot_transport_check(self.transport_running()).map_err(|_| {
             ga10x_gsp::error(
@@ -4327,24 +4889,33 @@ impl Ga10xGpu {
             self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
             return Ok(false);
         }
-        let (envs, count) = match self.scratch_subdev_control_status(
+        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
+        let (envs, count) = match self.scratch_control_status_raw(
+            client,
+            subdev,
             nvpcf::CMD_PMGR_PWR_POLICY_GET_INFO,
+            0,
             nvpcf::LEN_PMGR_PWR_POLICY_GET_INFO,
             |_| {},
         ) {
             Ok(rsp) => nvpcf::parse_tgp_policy_envelopes(rsp),
-            Err(SubdevCtrlErr::RmPermanent) => {
+            Err((SubdevCtrlErr::RmPermanent, st)) => {
+                if st != 0 {
+                    self.laptop_tgp_last_status = st;
+                }
                 self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
                 return Ok(false);
             }
-            Err(SubdevCtrlErr::RmTransient | SubdevCtrlErr::Transport) => return Err(()),
+            Err((SubdevCtrlErr::RmTransient | SubdevCtrlErr::Transport, st)) => {
+                if st != 0 {
+                    self.laptop_tgp_last_status = st;
+                }
+                return Err(());
+            }
         };
-        let (client, subdev) = (self.mem.info.client, self.mem.info.subdevice);
-        let mut i = 0usize;
-        while i < count {
-            let env = envs[i];
+        match nvpcf::select_tgp_policy_envelope(&envs[..count], |arb_idx| {
             let mut get_buf = [0u8; nvpcf::LEN_PMGR_PWR_POLICY_LIMIT_ARB_INPUT];
-            let _ = nvpcf::encode_arb_input_get_req(&mut get_buf, env.arb_policy_idx);
+            let _ = nvpcf::encode_arb_input_get_req(&mut get_buf, arb_idx);
             match self.rm_control_with_copyback_staged(
                 client,
                 subdev,
@@ -4353,19 +4924,36 @@ impl Ga10xGpu {
             ) {
                 Ok((0, true)) => {
                     if nvpcf::decode_arb_input_mw(&get_buf).is_some() {
-                        self.laptop_tgp_env = env;
-                        self.laptop_tgp_eff_policy_idx = env.arb_policy_idx.saturating_add(1);
-                        self.laptop_tgp_env_state = ht::PROBE_READY;
-                        return Ok(true);
+                        Ok(())
+                    } else {
+                        Err((0, true))
                     }
                 }
-                Ok((st, _)) if ht::is_permanent_unsupported_rm_status(st) => {}
-                _ => return Err(()),
+                Ok((0, false)) => Err((0, false)),
+                Ok((st, _)) => Err((st, ht::is_permanent_unsupported_rm_status(st))),
+                Err((e, _)) => Err((e as u32, false)),
             }
-            i += 1;
+        }) {
+            nvpcf::TgpProbeOutcome::Ready(env) => {
+                self.laptop_tgp_env = env;
+                self.laptop_tgp_eff_policy_idx = env.arb_policy_idx.saturating_add(1);
+                self.laptop_tgp_env_state = ht::PROBE_READY;
+                Ok(true)
+            }
+            nvpcf::TgpProbeOutcome::Unsupported { last_status } => {
+                if last_status != 0 {
+                    self.laptop_tgp_last_status = last_status;
+                }
+                self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
+                Ok(false)
+            }
+            nvpcf::TgpProbeOutcome::TransientError { last_status } => {
+                if last_status != 0 {
+                    self.laptop_tgp_last_status = last_status;
+                }
+                Err(())
+            }
         }
-        self.laptop_tgp_env_state = ht::PROBE_UNSUPPORTED;
-        Ok(false)
     }
 
     /// Sends a 12-byte PMGR arbiter control (`0x2080_a61d` or `0x2080_e61e`) strictly to the
@@ -4396,6 +4984,16 @@ impl Ga10xGpu {
         }
     }
 
+    #[inline]
+    fn pci_dsn(&self) -> u64 {
+        if self.pci.is_null() {
+            0
+        } else {
+            // SAFETY: `self.pci` is a live `struct nv_rs_pci *` for the lifetime of `Ga10xGpu`.
+            unsafe { nv_rs_pci_dsn(self.pci) }
+        }
+    }
+
     /// Returns a permanent hardware key for this GPU (128-bit silicon UUID from GSP-RM static
     /// info, falling back to PCIe DSN). Returns `None` if neither permanent identity exists.
     fn tgp_device_key(&self) -> Option<PendingTgpKey> {
@@ -4404,12 +5002,7 @@ impl Ga10xGpu {
                 return Some(PendingTgpKey::Uuid(uuid));
             }
         }
-        let dsn = if self.pci.is_null() {
-            0
-        } else {
-            // SAFETY: `self.pci` is a live `struct nv_rs_pci *` for the lifetime of `Ga10xGpu`.
-            unsafe { nv_rs_pci_dsn(self.pci) }
-        };
+        let dsn = self.pci_dsn();
         if dsn != 0 {
             Some(PendingTgpKey::Dsn(dsn))
         } else {
@@ -4429,6 +5022,7 @@ impl Ga10xGpu {
     /// physical GPU without releasing its `THIS_MODULE` pin until restoration is confirmed.
     /// Called before publishing the slot `ACTIVE` so no worker can race ahead of it.
     fn adopt_pending_tgp_restore_locked(&mut self) {
+        self.laptop_tgp_adopted = true;
         if let Some(key) = self.tgp_device_key() {
             if let Some(entry) = peek_pending_tgp_restore(key) {
                 self.laptop_tgp_guard = entry.guard_snapshot;
@@ -4436,6 +5030,9 @@ impl Ga10xGpu {
                     .restore_carried_baseline(entry.restore_mw);
                 if entry.eff_policy_plus_1 > 0 {
                     self.laptop_tgp_eff_policy_idx = entry.eff_policy_plus_1;
+                }
+                if entry.last_status != 0 {
+                    self.laptop_tgp_restore_status = entry.last_status;
                 }
                 self.laptop_tgp_ext_ambiguous = entry.ext_ambiguous;
                 self.laptop_tgp_ext_ambiguous_policy = entry.ext_policy;
@@ -4445,7 +5042,7 @@ impl Ga10xGpu {
         }
     }
 
-    fn sync_pending_tgp_record_locked(&self) {
+    fn sync_pending_tgp_record_locked(&self, teardown_pending: bool) {
         if let Some(key) = self.tgp_device_key() {
             sync_pending_tgp_state(
                 key,
@@ -4454,6 +5051,9 @@ impl Ga10xGpu {
                 self.laptop_tgp_ext_ambiguous_policy,
                 self.laptop_tgp_ext_ambiguous_gen,
                 self.laptop_tgp_ext_ambiguous_mw,
+                self.pci_dsn(),
+                self.laptop_tgp_restore_status,
+                teardown_pending,
             );
         }
     }
@@ -4497,6 +5097,8 @@ impl Ga10xGpu {
                     self.laptop_tgp_env.limit_rated_mw,
                 ) {
                     self.laptop_tgp_guard.on_restore_ok();
+                    self.laptop_tgp_readback_diverged = false;
+                    self.laptop_tgp_restore_status = 0;
                     if let Some(key) = self.tgp_device_key() {
                         release_pending_tgp_restore(key);
                     }
@@ -4505,7 +5107,12 @@ impl Ga10xGpu {
                     self.laptop_tgp_yielded_policy = self.laptop_tgp_ext_ambiguous_policy;
                     Ok(true)
                 } else {
-                    self.sync_pending_tgp_record_locked();
+                    // Display-only divergence tracking: keep `laptop_tgp_guard` untouched so
+                    // enforcement does not issue an unsolicited SET on later shared-worker ticks
+                    // while procfs stops claiming the stale applied limit is still live.
+                    self.laptop_tgp_readback_diverged =
+                        cur_mw != self.laptop_tgp_guard.applied_mw();
+                    self.sync_pending_tgp_record_locked(false);
                     Ok(false)
                 }
             }
@@ -4516,12 +5123,102 @@ impl Ga10xGpu {
     fn bump_laptop_tgp_apply_retry(&mut self, fresh: bool) -> LaptopTgpSyncOutcome {
         self.laptop_tgp_apply_retries = self.laptop_tgp_apply_retries.saturating_add(1);
         if self.laptop_tgp_apply_retries >= LAPTOP_TGP_APPLY_RETRY_MAX {
+            if self.laptop_tgp_apply_retries == LAPTOP_TGP_APPLY_RETRY_MAX {
+                // Log each time the retry count runs out, so an abandoned override shows in dmesg.
+                // A successful apply or restore resets the count and can lead to another note.
+                ga10x_gsp::note(
+                    self.pci,
+                    b"laptop TGP override not confirmed, retry budget exhausted (attempts, last_status, policy_idx)\0",
+                    u64::from(self.laptop_tgp_apply_retries),
+                    u64::from(self.laptop_tgp_last_status),
+                    self.effective_laptop_tgp_policy_idx()
+                        .map_or(u64::from(u8::MAX), u64::from),
+                    0,
+                );
+            }
             LaptopTgpSyncOutcome::Settled
         } else if fresh {
             LaptopTgpSyncOutcome::RetryApplyFresh
         } else {
             LaptopTgpSyncOutcome::RetryApply
         }
+    }
+
+    #[inline(never)]
+    fn publish_laptop_tgp_procfs_locked(
+        &self,
+        outcome: LaptopTgpSyncOutcome,
+        gen_id: u32,
+        allow_override: bool,
+        raw_target_mw: u32,
+        ac_online: bool,
+    ) {
+        use nv_rs_core::gpu::hwmon_telemetry as ht;
+        use nv_rs_core::gpu::nvpcf;
+
+        let eff_policy = self
+            .effective_laptop_tgp_policy_idx()
+            .unwrap_or(self.laptop_tgp_env.arb_policy_idx);
+        let yielded_to_external = self.laptop_tgp_yielded_valid
+            && self.laptop_tgp_yielded_gen == gen_id
+            && self.laptop_tgp_yielded_policy == eff_policy;
+        let unsupported =
+            self.laptop_tgp_env_state == ht::PROBE_UNSUPPORTED || self.laptop_tgp_apply_blocked;
+        let pending_retry = !matches!(outcome, LaptopTgpSyncOutcome::Settled);
+        let retries_exhausted = self.laptop_tgp_apply_retries >= LAPTOP_TGP_APPLY_RETRY_MAX;
+        let restore_pending = matches!(outcome, LaptopTgpSyncOutcome::RetryRestore)
+            || (self.laptop_tgp_guard.is_active()
+                && (!allow_override
+                    || !ac_online
+                    || raw_target_mw == 0
+                    || self.laptop_tgp_guard.has_carried_restore()));
+        let (state, applied_mw, last_status) =
+            nvpcf::classify_laptop_tgp_status(nvpcf::LaptopTgpStatusInput {
+                allow_override,
+                is_mobile: self.mem.info.is_mobile,
+                ac_online,
+                raw_target_mw,
+                applied_mw: self.laptop_tgp_guard.applied_mw(),
+                uncertain: self.laptop_tgp_guard.is_uncertain()
+                    || self.laptop_tgp_readback_diverged,
+                restore_pending,
+                ext_reconcile_pending: self.laptop_tgp_ext_ambiguous,
+                yielded_to_external,
+                unsupported,
+                retries_exhausted,
+                pending_retry,
+                last_status: if restore_pending {
+                    self.laptop_tgp_restore_status
+                } else {
+                    self.laptop_tgp_last_status
+                },
+            });
+        crate::rmapi_node::publish_laptop_tgp_status(
+            self.gpu_id,
+            state,
+            applied_mw,
+            last_status,
+            gen_id,
+            raw_target_mw,
+            self.laptop_tgp_acked_failclosed_epoch,
+            self.laptop_tgp_guard.is_active(),
+        );
+    }
+
+    fn publish_laptop_tgp_for_gen_locked(&self, outcome: LaptopTgpSyncOutcome, gen_id: u32) {
+        let (_, allow_override, raw_target_mw, failclosed_epoch, _) = read_laptop_tgp_snapshot();
+        let ac_online = if self.laptop_tgp_acked_failclosed_epoch != failclosed_epoch {
+            false
+        } else {
+            acpi_is_ac_online()
+        };
+        self.publish_laptop_tgp_procfs_locked(
+            outcome,
+            gen_id,
+            allow_override,
+            raw_target_mw,
+            ac_online,
+        );
     }
 
     /// Enforces the opt-in AC-only VBIOS-clamped laptop TGP override (or restores the original
@@ -4533,6 +5230,31 @@ impl Ga10xGpu {
     pub(crate) fn sync_laptop_tgp_override_locked(
         &mut self,
         ac_online_override: Option<bool>,
+    ) -> LaptopTgpSyncOutcome {
+        let (gen_id, allow_override, raw_target_mw, failclosed_epoch, _) =
+            read_laptop_tgp_snapshot();
+        let init_ac = if self.laptop_tgp_acked_failclosed_epoch != failclosed_epoch {
+            false
+        } else {
+            ac_online_override.unwrap_or_else(acpi_is_ac_online)
+        };
+        let mut eval_snap = (gen_id, allow_override, raw_target_mw, init_ac);
+        let outcome = self.sync_laptop_tgp_override_inner(ac_online_override, &mut eval_snap);
+        self.publish_laptop_tgp_procfs_locked(
+            outcome,
+            eval_snap.0,
+            eval_snap.1,
+            eval_snap.2,
+            eval_snap.3,
+        );
+        outcome
+    }
+
+    #[inline(never)]
+    fn sync_laptop_tgp_override_inner(
+        &mut self,
+        ac_online_override: Option<bool>,
+        eval_snap: &mut (u32, bool, u32, bool),
     ) -> LaptopTgpSyncOutcome {
         use nv_rs_core::gpu::hwmon_telemetry as ht;
         use nv_rs_core::gpu::nvpcf::{self, LaptopTgpAction};
@@ -4553,8 +5275,15 @@ impl Ga10xGpu {
             if self.laptop_tgp_apply_retry_gen != budget_gen {
                 self.laptop_tgp_apply_retry_gen = budget_gen;
                 self.laptop_tgp_apply_retries = 0;
+                self.laptop_tgp_last_status = 0;
             }
             let epoch_unacked = self.laptop_tgp_acked_failclosed_epoch != failclosed_epoch;
+            let ac_online = if epoch_unacked {
+                false
+            } else {
+                ac_online_override.unwrap_or_else(acpi_is_ac_online)
+            };
+            *eval_snap = (gen_id, allow_override, raw_target_mw, ac_online);
             if self.laptop_tgp_yielded_valid && self.laptop_tgp_yielded_gen != gen_id {
                 self.laptop_tgp_yielded_valid = false;
             }
@@ -4575,11 +5304,6 @@ impl Ga10xGpu {
             if client == 0 || subdev == 0 {
                 return LaptopTgpSyncOutcome::Settled;
             }
-            let ac_online = if epoch_unacked {
-                false
-            } else {
-                ac_online_override.unwrap_or_else(acpi_is_ac_online)
-            };
             let restore_needed = self.laptop_tgp_guard.is_active()
                 && (self.laptop_tgp_guard.has_carried_restore()
                     || !allow_override
@@ -4693,12 +5417,24 @@ impl Ga10xGpu {
                             }
                             Ok((st, _)) if ht::is_permanent_unsupported_rm_status(st) => {
                                 // Cannot read the original arbiter baseline: refuse override application.
+                                self.laptop_tgp_last_status = st;
                                 self.laptop_tgp_apply_blocked = true;
                                 self.laptop_tgp_initialized = true;
                                 self.laptop_tgp_gen_synced = gen_id;
                                 return LaptopTgpSyncOutcome::Settled;
                             }
-                            _ => return self.bump_laptop_tgp_apply_retry(restored_this_call),
+                            Ok((st, _)) => {
+                                if st != 0 {
+                                    self.laptop_tgp_last_status = st;
+                                }
+                                return self.bump_laptop_tgp_apply_retry(restored_this_call);
+                            }
+                            Err((e, _)) => {
+                                if e != 0 {
+                                    self.laptop_tgp_last_status = e as u32;
+                                }
+                                return self.bump_laptop_tgp_apply_retry(restored_this_call);
+                            }
                         }
                     }
                     // Pre-reserve recovery storage and a `THIS_MODULE` pin BEFORE the final
@@ -4711,6 +5447,7 @@ impl Ga10xGpu {
                         eff_policy.saturating_add(1),
                         restore_mw,
                         self.laptop_tgp_guard,
+                        self.pci_dsn(),
                     ) {
                         self.laptop_tgp_guard.clear_unused_orig();
                         return self.bump_laptop_tgp_apply_retry(restored_this_call);
@@ -4725,6 +5462,7 @@ impl Ga10xGpu {
                     let epoch_changed = epoch_now != self.laptop_tgp_acked_failclosed_epoch;
                     if !ac_now || epoch_changed || !allow_now || target_now == 0 || gen_now != gen_id
                     {
+                        *eval_snap = (gen_now, allow_now, target_now, ac_now && !epoch_changed);
                         self.laptop_tgp_guard.clear_unused_orig();
                         if reserved_fresh && !self.laptop_tgp_guard.is_active() {
                             release_pending_tgp_restore(device_key);
@@ -4750,8 +5488,10 @@ impl Ga10xGpu {
                     let st = match res {
                         Ok((0, _)) => {
                             self.laptop_tgp_guard.on_apply_ok(clamped);
-                            self.sync_pending_tgp_record_locked();
+                            self.laptop_tgp_readback_diverged = false;
+                            self.sync_pending_tgp_record_locked(false);
                             self.laptop_tgp_apply_retries = 0;
+                            self.laptop_tgp_last_status = 0;
                             self.laptop_tgp_initialized = true;
                             self.laptop_tgp_gen_synced = gen_id;
                             self.poll_telemetry_locked(false);
@@ -4766,12 +5506,17 @@ impl Ga10xGpu {
                             return LaptopTgpSyncOutcome::Settled;
                         }
                         Ok((0x65, _)) | Err((_, true)) => {
+                            self.laptop_tgp_last_status = match res {
+                                Ok((s, _)) => s,
+                                Err((e, _)) => e as u32,
+                            };
                             self.laptop_tgp_guard.on_ambiguous_apply(clamped);
-                            self.sync_pending_tgp_record_locked();
+                            self.sync_pending_tgp_record_locked(false);
                             return self.bump_laptop_tgp_apply_retry(restored_this_call);
                         }
                         Ok((s, _)) if ht::is_permanent_unsupported_rm_status(s) => {
                             // Disable further applications without making rollback of an active override unreachable.
+                            self.laptop_tgp_last_status = s;
                             self.laptop_tgp_apply_blocked = true;
                             self.laptop_tgp_guard.clear_unused_orig();
                             if reserved_fresh && !self.laptop_tgp_guard.is_active() {
@@ -4787,6 +5532,9 @@ impl Ga10xGpu {
                         Ok((s, _)) => u64::from(s),
                         Err((e, _)) => e as u64,
                     };
+                    if st != 0 {
+                        self.laptop_tgp_last_status = st as u32;
+                    }
                     self.laptop_tgp_guard.clear_unused_orig();
                     if reserved_fresh && !self.laptop_tgp_guard.is_active() {
                         release_pending_tgp_restore(device_key);
@@ -4812,8 +5560,11 @@ impl Ga10xGpu {
                     match res {
                         Ok((0, _)) => {
                             self.laptop_tgp_guard.on_restore_ok();
+                            self.laptop_tgp_readback_diverged = false;
+                            self.laptop_tgp_restore_status = 0;
                             self.laptop_tgp_acked_failclosed_epoch = failclosed_epoch;
                             self.laptop_tgp_apply_retries = 0;
+                            self.laptop_tgp_last_status = 0;
                             restored_this_call = true;
                             if let Some(key) = self.tgp_device_key() {
                                 release_pending_tgp_restore(key);
@@ -4839,10 +5590,20 @@ impl Ga10xGpu {
                             return LaptopTgpSyncOutcome::Settled;
                         }
                         Ok((0x65, _)) | Err((_, true)) => {
+                            let st = match res {
+                                Ok((s, _)) => s,
+                                Err((e, _)) => e as u32,
+                            };
+                            if st != 0 {
+                                self.laptop_tgp_restore_status = st;
+                            }
                             self.laptop_tgp_guard.on_ambiguous_write();
                             return LaptopTgpSyncOutcome::RetryRestore;
                         }
                         Ok((s, _)) => {
+                            if s != 0 {
+                                self.laptop_tgp_restore_status = s;
+                            }
                             // Never discard the saved baseline on a rejected restore (including 0x56).
                             ga10x_gsp::note(
                                 self.pci,
@@ -4854,7 +5615,12 @@ impl Ga10xGpu {
                             );
                             return LaptopTgpSyncOutcome::RetryRestore;
                         }
-                        Err(_) => return LaptopTgpSyncOutcome::RetryRestore,
+                        Err((e, _)) => {
+                            if e != 0 {
+                                self.laptop_tgp_restore_status = e as u32;
+                            }
+                            return LaptopTgpSyncOutcome::RetryRestore;
+                        }
                     }
                 }
             }
@@ -4889,6 +5655,8 @@ impl Ga10xGpu {
             self.laptop_tgp_ext_ambiguous = false;
             if self.effective_laptop_tgp_policy_idx().is_some() {
                 self.laptop_tgp_guard.on_restore_ok();
+                self.laptop_tgp_readback_diverged = false;
+                self.laptop_tgp_restore_status = 0;
                 if let Some(key) = self.tgp_device_key() {
                     release_pending_tgp_restore(key);
                 }
@@ -4896,19 +5664,39 @@ impl Ga10xGpu {
             self.laptop_tgp_yielded_valid = true;
             self.laptop_tgp_yielded_gen = gen_before;
             self.laptop_tgp_yielded_policy = eff_policy_idx;
+            self.publish_laptop_tgp_for_gen_locked(LaptopTgpSyncOutcome::Settled, gen_before);
         } else if self.laptop_tgp_guard.is_active() {
             self.laptop_tgp_ext_ambiguous = true;
             self.laptop_tgp_ext_ambiguous_policy = eff_policy_idx;
             self.laptop_tgp_ext_ambiguous_gen = gen_before;
             self.laptop_tgp_ext_ambiguous_mw = requested_mw;
-            if self.reconcile_external_power_limit_locked().is_err() {
-                self.sync_pending_tgp_record_locked();
-                #[cfg(not(any(test, feature = "host")))]
-                {
-                    // SAFETY: `nv_rs_laptop_tgp_schedule_retry` takes only
-                    // `kernel_param_lock(THIS_MODULE)` (leaf lock below `rmapi_node_lock`) to
-                    // schedule delayed reconciliation without altering the external RM status.
-                    unsafe { nv_rs_laptop_tgp_schedule_retry(false) };
+            match self.reconcile_external_power_limit_locked() {
+                Ok(true) => self
+                    .publish_laptop_tgp_for_gen_locked(LaptopTgpSyncOutcome::Settled, gen_before),
+                Ok(false) => {
+                    let outcome = if gen_before != self.laptop_tgp_gen_synced
+                        || (self.laptop_tgp_apply_retries > 0
+                            && self.laptop_tgp_apply_retries < LAPTOP_TGP_APPLY_RETRY_MAX)
+                    {
+                        LaptopTgpSyncOutcome::RetryApply
+                    } else {
+                        LaptopTgpSyncOutcome::Settled
+                    };
+                    self.publish_laptop_tgp_for_gen_locked(outcome, gen_before);
+                }
+                Err(()) => {
+                    self.sync_pending_tgp_record_locked(false);
+                    self.publish_laptop_tgp_for_gen_locked(
+                        LaptopTgpSyncOutcome::RetryApply,
+                        gen_before,
+                    );
+                    #[cfg(not(any(test, feature = "host")))]
+                    {
+                        // SAFETY: `nv_rs_laptop_tgp_schedule_retry` takes only
+                        // `kernel_param_lock(THIS_MODULE)` (leaf lock below `rmapi_node_lock`) to
+                        // schedule delayed reconciliation without altering the external RM status.
+                        unsafe { nv_rs_laptop_tgp_schedule_retry(false) };
+                    }
                 }
             }
         }
@@ -4929,9 +5717,7 @@ impl Ga10xGpu {
             .effective_laptop_tgp_policy_idx()
             .unwrap_or(self.laptop_tgp_env.arb_policy_idx);
         // SAFETY: `self.pci` is a live `struct nv_rs_pci *` or null; both helpers accept null.
-        let transport_dead = unsafe {
-            nv_rs_pci_is_suspend_dma_revoked(self.pci) || nv_rs_pci_is_removed(self.pci)
-        };
+        let transport_dead = unsafe { crate::ga10x_mem::pci_gone(self.pci) };
         if self.mem.info.client == 0
             || self.mem.info.subdevice == 0
             || self.gsp.is_null()
@@ -4939,7 +5725,7 @@ impl Ga10xGpu {
         {
             // Persist latest guard candidates and any unresolved external write with the
             // pre-reserved UUID/DSN recovery entry and `THIS_MODULE` pin.
-            self.sync_pending_tgp_record_locked();
+            self.sync_pending_tgp_record_locked(true);
             return;
         }
         if self.laptop_tgp_ext_ambiguous {
@@ -4949,7 +5735,7 @@ impl Ga10xGpu {
                 Err(()) => {
                     // Could not confirm whether admin's write landed; carry unresolved external
                     // reconciliation state across restart with the pre-reserved pin armed.
-                    self.sync_pending_tgp_record_locked();
+                    self.sync_pending_tgp_record_locked(true);
                     return;
                 }
             }
@@ -4962,11 +5748,21 @@ impl Ga10xGpu {
         );
         if matches!(res, Ok((0, _))) {
             self.laptop_tgp_guard.on_restore_ok();
+            self.laptop_tgp_readback_diverged = false;
+            self.laptop_tgp_restore_status = 0;
+            self.laptop_tgp_last_status = 0;
             if let Some(key) = self.tgp_device_key() {
                 release_pending_tgp_restore(key);
             }
         } else {
-            self.sync_pending_tgp_record_locked();
+            let st_u32 = match res {
+                Ok((s, _)) => s,
+                Err((e, _)) => e as u32,
+            };
+            if st_u32 != 0 {
+                self.laptop_tgp_restore_status = st_u32;
+            }
+            self.sync_pending_tgp_record_locked(true);
         }
         let st = match res {
             Ok((s, _)) => u64::from(s),
@@ -4982,12 +5778,44 @@ impl Ga10xGpu {
         );
     }
 
+    #[inline(never)]
+    fn publish_laptop_tgp_teardown_status_locked(&self) {
+        if !self.laptop_tgp_adopted {
+            // Never erase a predecessor's pending-restore report on an early bring-up failure
+            // that tore down before adopting any carried recovery record.
+            return;
+        }
+        let (state, last_st) = if self.laptop_tgp_guard.is_active()
+            || self
+                .tgp_device_key()
+                .is_some_and(|key| peek_pending_tgp_restore(key).is_some())
+        {
+            (
+                nv_rs_core::gpu::nvpcf::LAPTOP_TGP_STATUS_RESTORE_PENDING,
+                self.laptop_tgp_restore_status,
+            )
+        } else {
+            (nv_rs_core::gpu::nvpcf::LAPTOP_TGP_STATUS_UNSET, 0)
+        };
+        crate::rmapi_node::publish_laptop_tgp_status(
+            self.gpu_id,
+            state,
+            0,
+            last_st,
+            0,
+            0,
+            0,
+            state == nv_rs_core::gpu::nvpcf::LAPTOP_TGP_STATUS_RESTORE_PENDING,
+        );
+    }
+
     /// Everything goes: the kernel-side objects, the events, the memory, then GSP-RM itself.
     /// Returns `(dma_leaked, pending_hbm_baseline)` so callers distinguish unstopped DMA from
     /// recoverable HBM baseline restore failures.
     #[inline(never)]
     fn teardown(&mut self) -> (bool, u32) {
         self.restore_laptop_tgp_override_locked();
+        self.publish_laptop_tgp_teardown_status_locked();
         // `gpuDestroyRusdMemory_IMPL` -> `_gpushareddataDestroyGsp`: GSP-RM lets go of the buffer first (errors are
         // only logged); the buffer itself is the RM API node's, released when the GPU goes
         if self.rusd_linked {
@@ -4995,7 +5823,13 @@ impl Ga10xGpu {
             let _ =
                 self.internal_control(nv_rs_core::rmapi::rusd::cmd_init_user_shared_data(), &mut p);
             self.rusd_linked = false;
+            rusd_session_end(self.gpu_id);
         }
+        // before anything below takes memory or services from them; the error first, so that it is there when a
+        // program can see its channel end (stock divergence SD-48: stock saves the state for a system sleep)
+        // SAFETY: a teardown runs under `nv_rs_rmapi_node_lock`, without a reference to the node
+        unsafe { crate::rmapi_node::fail_channels_locked(self, crate::gsp_route::ChannelsEnd::Teardown) };
+        crate::gsp_route::free_firmware_clients(self);
         // GSP-RM teardown (`gsp.fini()`) tears down the entire internal client; reset only local
         // tracking state here to avoid adding a blocking synchronous `rm_free` wait on suspend.
         self.hwmon_i2c_handle = 0;
@@ -5004,13 +5838,18 @@ impl Ga10xGpu {
         self.hwmon_i2c_skip = 0;
         self.hwmon_i2c_free_pending = false;
         self.hwmon_i2c_alloc_uncertain = false;
+        crate::uvm_r620::unlink(self);
+        crate::uvm_kchan::tear_down(self);
+        crate::ga10x_objects::gr_scrubber_stop(self);
         crate::ga10x_events::stop(self, true);
         let down = crate::ga10x_scrub::teardown(self);
         self.apply_scrub_release(down);
         crate::ga10x_objects::release_all(self);
-        for i in [3usize, 4, 5, 6, 10, 11] {
-            let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
-            self.mem.free(pa, sz);
+        if !self.mem.zero_fb {
+            for i in [3usize, 4, 5, 6, 10, 11] {
+                let (pa, sz) = (self.gr_global_pa[i], self.gr_global_size[i]);
+                self.mem.free(pa, sz);
+            }
         }
         if self.disp_instmem_pa != 0 {
             self.mem.free(self.disp_instmem_pa, 0x1_0000);
@@ -5026,7 +5865,13 @@ impl Ga10xGpu {
             let fini = unsafe { &mut *gsp_ptr }.fini();
             if fini.dma_closed {
                 // GSP-RM and the falcons are stopped: the system memory of the GPU's objects can go too
+                crate::uvm_r620::after_gsp_stop(self);
                 self.scrub.free_ring_after_gsp_stop(&mut self.sys);
+                crate::uvm_kchan::free_after_gsp_stop(self);
+                for buf in &mut self.gr_global_dma {
+                    self.sys.free_dma_buf(buf);
+                }
+                self.mem.free_sys_pool_after_gsp_stop(&mut self.sys);
                 dma_leaked = !self.sys.close();
                 self.gsp = ptr::null_mut();
                 drop(unsafe { Heap::from_raw(gsp_ptr) });
@@ -5078,6 +5923,9 @@ impl Ga10xGpu {
     #[inline(never)]
     fn quarantine_skipped_teardown(&mut self) {
         self.restore_laptop_tgp_override_locked();
+        self.publish_laptop_tgp_teardown_status_locked();
+        // SAFETY: as in `teardown`
+        unsafe { crate::rmapi_node::fail_channels_locked(self, crate::gsp_route::ChannelsEnd::Lost) };
         crate::ga10x_events::stop(self, false);
         let gpu_id = self.gpu_id;
         unsafe {
@@ -5095,6 +5943,10 @@ impl Ga10xGpu {
     }
 
     fn abandon_dma(&mut self) -> bool {
+        // the R620 replayable fault buffer: OS pages GSP-RM may still write, like the channel buffer below
+        crate::uvm_r620::abandon(self);
+        // the UVM kernel channel's buffer is OS pages of its own, owned by neither GSP-RM's memory nor `SysPool`
+        crate::uvm_kchan::abandon(self);
         let gsp_ptr = self.gsp;
         if !gsp_ptr.is_null() && unsafe { &mut *gsp_ptr }.abandon_dma_pci() {
             self.gsp = ptr::null_mut();
@@ -5105,6 +5957,15 @@ impl Ga10xGpu {
 }
 
 // ---- the slot table ----
+
+/// The published GA10x GPU with the lowest PCI address: stock's `gpumgrGetGpu(0)` when one GPU is attached.
+pub(crate) fn first_gpu_id() -> Option<u32> {
+    SLOTS
+        .iter()
+        .filter(|s| s.state.load(Ordering::Acquire) == ACTIVE)
+        .map(|s| s.gpu_id.load(Ordering::Relaxed))
+        .min()
+}
 
 /// The GA10x GPU `gpu_id`, once published.
 pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
@@ -5117,6 +5978,39 @@ pub(crate) fn get(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
         }
     }
     None
+}
+
+/// A new RUSD session for `gpu_id`: its buffer was just linked to a GSP-RM, whose values replace any earlier ones.
+/// Called under the RM API node's lock, as the hwmon poll that reads the buffer.
+pub(crate) fn rusd_session_begin(gpu_id: u32) {
+    let session = loop {
+        let n = RUSD_SESSIONS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        if n != 0 {
+            break n;
+        }
+    };
+    set_rusd_session(gpu_id, session);
+}
+
+/// `gpu_id`'s buffer is no longer linked: no session.
+pub(crate) fn rusd_session_end(gpu_id: u32) {
+    set_rusd_session(gpu_id, 0);
+}
+
+fn set_rusd_session(gpu_id: u32, session: u32) {
+    for s in SLOTS.iter() {
+        if s.state.load(Ordering::Acquire) != FREE && s.gpu_id.load(Ordering::Relaxed) == gpu_id {
+            s.rusd_session.store(session, Ordering::Release);
+        }
+    }
+}
+
+/// `gpu_id`'s RUSD session, 0 when it has none or is not published. Needs no lock (the hwmon adapter's reads).
+pub(crate) fn rusd_session(gpu_id: u32) -> u32 {
+    SLOTS
+        .iter()
+        .find(|s| s.state.load(Ordering::Acquire) == ACTIVE && s.gpu_id.load(Ordering::Relaxed) == gpu_id)
+        .map_or(0, |s| s.rusd_session.load(Ordering::Acquire))
 }
 
 /// Whether `gpu_id` is an active GSP-RM GPU with dynamic BAR1 VA management enabled.
@@ -5229,7 +6123,7 @@ pub(crate) fn hwmon_poll(
     let Some(g) = get(gpu_id) else {
         return -19; // -ENODEV
     };
-    // a GMCAPI-release GPU gets an empty sample (`poll_hwmon`)
+    // a GMCAPI-release GPU: from its RUSD buffer (`poll_hwmon`)
     let sample = g.poll_hwmon();
     unsafe { core::ptr::write(out, sample) };
     0
@@ -5387,7 +6281,10 @@ pub(crate) fn is_ga10x(gpu_id: u32) -> bool {
     get(gpu_id).is_some()
 }
 #[inline(never)]
-fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
+fn boot(
+    pci: *mut c_void,
+    gpu_id: u32,
+) -> Result<crate::rmapi_node::Ga10xVbiosFacts, i32> {
     let suspend_gen = unsafe { nv_rs_pci_suspend_dma_gen(pci) };
     if crate::gsp_bringup::native_dma_quarantined(gpu_id) {
         ga10x_gsp::error(
@@ -5479,6 +6376,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         let g = h.get();
         g.gpu_id = gpu_id;
         g.pci = pci;
+        g.init_ns = ga10x_gsp::now_ns();
         g.scratch = ga10x_gsp::alloc_zeroed(SCRATCH_BYTES);
         if g.scratch.is_null() {
             return Err((ENOMEM, false, 0));
@@ -5517,6 +6415,13 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
         }
         Ok((h, rm))
     })();
+    let vbios = if matches!(&r, Ok((_, Ok(())))) {
+        // GSP-RM is up ahead of the facts publication; read board PROM facts before taking
+        // the RM node lock.
+        unsafe { crate::rmapi_node::ga10x_read_vbios_facts(pci) }
+    } else {
+        Default::default()
+    };
     #[cfg(not(test))]
     let publish_guard = crate::gsp_bringup::NodeLockGuard::acquire();
     match r {
@@ -5579,10 +6484,10 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
             // client alloc cannot run against a heap whose scrubber is still down.
             #[cfg(not(test))]
             {
-                publish_heap_locked(gpu_id);
+                publish_heap_locked(gpu_id, &vbios);
                 drop(publish_guard);
             }
-            Ok(())
+            Ok(vbios)
         }
         Err((e, dma_leaked, pending_hbm)) => {
             if !firmware_started && !dma_leaked {
@@ -5595,7 +6500,7 @@ fn boot(pci: *mut c_void, gpu_id: u32) -> Result<(), i32> {
 }
 
 fn hold_if_unclean(gpu_id: u32, g: &Ga10xGpu) {
-    if crate::ga10x_scrub::unclean(g) {
+    if crate::ga10x_scrub::client_may_write(g) {
         let _ = unsafe { crate::rmapi_node::ga10x_hold_video(gpu_id) };
     }
 }
@@ -5719,12 +6624,25 @@ fn start_client_heap_scrub(gpu_id: u32, g: &mut Ga10xGpu, base: u64, last: u64) 
 /// Facts and the armed scrubber. The caller holds the RM node lock.
 /// Returns `(dyn_bar1_active, bar1_static_end)` so `publish_facts` publishes BAR1 state after
 /// releasing `nv_rs_rmapi_node_lock`.
-fn publish_heap_locked(gpu_id: u32) -> Option<(bool, u64)> {
+fn publish_heap_locked(
+    gpu_id: u32,
+    vbios: &crate::rmapi_node::Ga10xVbiosFacts,
+) -> Option<(bool, u64)> {
     if let Some(g) = get(gpu_id) {
         let (base, last, uuid) = (g.mem.client_base, g.mem.client_last, g.mem.info.uuid);
         let (mobile, gcx) = (g.mem.info.is_mobile, g.mem.info.gcx);
         let bar1_state = (g.dyn_bar1.is_active(), g.mem.bar1_mapped);
-        unsafe { crate::rmapi_node::ga10x_facts(gpu_id, base, last, uuid, mobile, gcx) };
+        // R580 g_gpu_nvoc.c: GB20B/C have SDM, GB10B is iGPU only.
+        use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
+        let display = g.mem.zero_fb.then(|| {
+            g.mem.has_display
+                && GspFirmwareChipFamily::from_boot_id(&g.boot_id()) == GspFirmwareChipFamily::Gb20y
+        });
+        unsafe {
+            crate::rmapi_node::ga10x_facts(
+                gpu_id, base, last, uuid, mobile, display, gcx, vbios,
+            )
+        };
         start_client_heap_scrub(gpu_id, g, base, last);
         Some(bar1_state)
     } else {
@@ -5734,14 +6652,15 @@ fn publish_heap_locked(gpu_id: u32) -> Option<(bool, u64)> {
 
 /// The facts nvdriver's RM API node needs about the GPU: the user video-memory range and the UUID.
 #[inline(never)]
-fn publish_facts(gpu_id: u32) {
+fn publish_facts(gpu_id: u32, vbios: &crate::rmapi_node::Ga10xVbiosFacts) {
     // the GPU is looked up and read under the lock: its removal (`end`) frees it under the same lock
     unsafe { nv_rs_rmapi_node_lock() };
-    let bar1_state = publish_heap_locked(gpu_id);
+    let bar1_state = publish_heap_locked(gpu_id, vbios);
     let mut clk_sync_ok = true;
     let mut tgp_outcome = LaptopTgpSyncOutcome::Settled;
     if let Some(g) = get(gpu_id) {
         unsafe { crate::rmapi_node::ga10x_rusd_link(g) };
+        crate::uvm_r620::link(g);
         clk_sync_ok = g.sync_clock_overrides_locked();
         tgp_outcome = g.sync_laptop_tgp_override_locked(None);
         g.poll_telemetry_locked(true);
@@ -5790,12 +6709,35 @@ fn sync_acpi_power_initial(pci: *mut c_void) {
 /// suspend, RTD3 runtime suspend, PCI shutdown, PCIe AER, or device removal), GSP-RM is cleanly unloaded and slot +
 /// route state cleared before returning so D3hot / PM resume cold-boots a clean GSP-RM instance.
 #[inline(never)]
+fn open_vbios(pci: *mut c_void, gpu_id: u32) -> Result<crate::rmapi_node::Ga10xVbiosFacts, i32> {
+    if get(gpu_id).is_none() {
+        return boot(pci, gpu_id);
+    }
+    let mut vbios = unsafe { crate::rmapi_node::ga10x_read_vbios_facts(pci) };
+    vbios.reopened = true;
+    Ok(vbios)
+}
+
 pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    if get(gpu_id).is_none() {
-        boot(pci, gpu_id)?;
-    }
-    publish_facts(gpu_id);
+    let vbios = open_vbios(pci, gpu_id)?;
+    ga10x_gsp::note(
+        pci,
+        b"VBIOS facts: version|OEM<<32, power min|default<<32 mW, max mW|ECC gate<<32 (0 none 1 no 2 yes), P0 MCLK kHz|SKU<<32\0",
+        u64::from(vbios.bios.map_or(0, |(v, _)| v))
+            | (u64::from(vbios.bios.map_or(0, |(_, o)| o)) << 32),
+        u64::from(vbios.pwr_limits.map_or(0, |l| l.min_mw))
+            | (u64::from(vbios.pwr_limits.map_or(0, |l| l.default_mw)) << 32),
+        u64::from(vbios.pwr_limits.map_or(0, |l| l.max_mw))
+            | (u64::from(match vbios.ecc_capable {
+                None => 0u32,
+                Some(false) => 1,
+                Some(true) => 2,
+            }) << 32),
+        u64::from(vbios.clocks.map_or(0, |c| c.p0_mclk_khz))
+            | (u64::from(u32::from_le_bytes(vbios.chip_sku)) << 32),
+    );
+    publish_facts(gpu_id, &vbios);
     sync_acpi_power_initial(pci);
     if level >= 9 {
         let park_err = unsafe {
@@ -5810,7 +6752,7 @@ pub(crate) fn open(pci: *mut c_void, level: u32) -> Result<(), i32> {
         // BAR1 mapping records under `nv_rs_rmapi_node_lock` before tearing down GSP-RM.
         // SAFETY: `pci` is a live PCI adapter handle owned by this runtime-open call.
         let pm_lost = matches!(park_err, EIO | ENODEV)
-            || unsafe { nv_rs_pci_is_removed(pci) || nv_rs_pci_is_suspend_dma_revoked(pci) };
+            || unsafe { crate::ga10x_mem::pci_gone(pci) };
         // SAFETY: Called with `nv_rs_rmapi_node_lock` and `nv_rs_rm_api_lock` unlocked, matching C lock order.
         unsafe { crate::rmapi_node::revoke_runtime_bar1(gpu_id, pm_lost) };
         unsafe { nv_rs_rmapi_node_lock() };
@@ -6030,6 +6972,13 @@ pub(crate) fn quarantine_state(gpu_id: u32) -> u32 {
             }
         })
         .unwrap_or(PM_QUARANTINE_NONE)
+}
+
+pub(crate) fn any_quarantined_gpu(matches: impl Fn(u32) -> bool) -> bool {
+    SLOTS.iter().any(|s| {
+        let gpu = s.gpu_id.load(Ordering::Relaxed);
+        dma_quarantined(gpu) && matches(gpu)
+    })
 }
 
 /// Every GA10x GPU ends (module unload).
@@ -6480,6 +7429,7 @@ mod tests {
                 (i as u8) + 1,
                 100_000 + (i as u32) * 1000,
                 empty_guard,
+                0x1000_0000 + (i as u64),
             ));
         }
         let mut overflow_uuid = [0u8; 16];
@@ -6489,14 +7439,20 @@ mod tests {
             5,
             135_000,
             empty_guard,
+            0x2000_0099,
         ));
         assert!(reserve_pending_tgp_restore(
             PendingTgpKey::Dsn(0x3000_0001),
             6,
             140_000,
             empty_guard,
+            0x3000_0001,
         ));
         assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS + 2);
+
+        // Non-teardown records do not claim Restore Pending on probe; once marked teardown_pending,
+        // probe lookup requires an exact non-zero PCIe DSN match.
+        assert_eq!(pending_tgp_restore_for_probe(0x2000_0099), None);
 
         // Persist unresolved external write metadata and verify restart peek retains it.
         let mut active_guard = nv_rs_core::gpu::nvpcf::LaptopTgpGuard::empty();
@@ -6509,7 +7465,13 @@ mod tests {
             4,
             7,
             150_000,
+            0,
+            0x65,
+            true,
         );
+        assert_eq!(pending_tgp_restore_for_probe(0x2000_0099), Some(0x65));
+        assert_eq!(pending_tgp_restore_for_probe(0xdead_beef), None);
+        assert_eq!(pending_tgp_restore_for_probe(0), None);
 
         // Re-reserving an existing key is idempotent (preserves baseline and pin count).
         assert!(reserve_pending_tgp_restore(
@@ -6517,6 +7479,7 @@ mod tests {
             9,
             199_000,
             active_guard,
+            0x2000_0099,
         ));
         assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS + 2);
 
@@ -6530,9 +7493,36 @@ mod tests {
 
         release_pending_tgp_restore(PendingTgpKey::Uuid(overflow_uuid));
         assert!(peek_pending_tgp_restore(PendingTgpKey::Uuid(overflow_uuid)).is_none());
+        assert_eq!(pending_tgp_restore_for_probe(0x2000_0099), None);
         assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS + 1);
         release_pending_tgp_restore(PendingTgpKey::Dsn(0x3000_0001));
         assert_eq!(TEST_TGP_MODULE_PINS.load(Ordering::Acquire), MAX_GPUS);
+
+        // DSN-less UUID entry never matches a zero-DSN probe (prevents false attribution on a
+        // different DSN-less replacement GPU at the same BDF).
+        let mut dsnless_uuid = [0u8; 16];
+        dsnless_uuid[0] = 0xaa;
+        assert!(reserve_pending_tgp_restore(
+            PendingTgpKey::Uuid(dsnless_uuid),
+            3,
+            120_000,
+            empty_guard,
+            0,
+        ));
+        sync_pending_tgp_state(
+            PendingTgpKey::Uuid(dsnless_uuid),
+            empty_guard,
+            false,
+            0,
+            0,
+            0,
+            0,
+            0x40,
+            true,
+        );
+        assert_eq!(pending_tgp_restore_for_probe(0), None);
+        assert_eq!(pending_tgp_restore_for_probe(0x1234), None);
+        release_pending_tgp_restore(PendingTgpKey::Uuid(dsnless_uuid));
 
         // Every one of the MAX_GPUS static slots survived without eviction.
         for i in 0..MAX_GPUS {
@@ -6552,4 +7542,42 @@ mod tests {
 
         reset_slots_for_test();
     }
+
+    #[test]
+    fn rm_dup_object_rejects_short_success_reply() {
+        let gpu_id = 0x0007_0101u32;
+        let client = 0xc1e0_0101u32;
+        // rpc_result = 0 with fewer payload bytes than the 28-byte DUP_OBJECT reply: the RM
+        // status field would otherwise be read from the zeroed request scratch and look like Ok(0).
+        let short = [0u8; 12];
+        let dup_res = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::DUP_OBJECT, &short)],
+            |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    g.rm_dup_object(client, client, 0, client, 0x1234, 0)
+                })
+            },
+        );
+        assert_eq!(dup_res, Err(EIO));
+    }
+
+    #[test]
+    fn rm_dup_object_reads_status_from_complete_reply() {
+        let gpu_id = 0x0007_0102u32;
+        let client = 0xc1e0_0102u32;
+        let mut dup_reply = [0u8; DUP_OBJECT_PAYLOAD_BYTES];
+        fw::wr32(&mut dup_reply, 24, 0x57).unwrap();
+        let dup_res = crate::ga10x_gsp::with_test_rm_replies(
+            &[(fw::function::DUP_OBJECT, &dup_reply)],
+            |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    g.rm_dup_object(client, client, 0, client, 0x1234, 0)
+                })
+            },
+        );
+        assert_eq!(dup_res, Ok(0x57));
+    }
+
 }
