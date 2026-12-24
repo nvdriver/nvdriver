@@ -5318,6 +5318,8 @@ pub(crate) unsafe fn update_live_telemetry(
             if let Some(uv) = vp.live_volt_uv(&rd) {
                 f.live_volt_uv = uv;
             }
+        } else if let Some(uv) = f.gv100_rail_pwm_uv(&rd) {
+            f.live_volt_uv = uv;
         }
         let _util = if let Some((gpu_pct, mem_pct)) = hw_util {
             f.live_gpu_util_pct = gpu_pct.min(100);

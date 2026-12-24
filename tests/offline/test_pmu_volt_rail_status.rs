@@ -1429,10 +1429,10 @@ fn strict_get_rejects_irregular_full_copy() {
 
 #[test]
 fn startup_requires_clean_set_replies_and_retains_only_published_debt() {
-    for (fault, expected_upper, expected_posts) in [
-        (SetFault::Reject, 825_000, &[825_000][..]),
-        (SetFault::Short, 850_000, &[825_000, 850_000][..]),
-        (SetFault::Irregular, 850_000, &[825_000, 850_000][..]),
+    for (fault, expected_upper, expected_verified, expected_posts) in [
+        (SetFault::Reject, 825_000, Some(825_000), &[825_000][..]),
+        (SetFault::Short, 850_000, None, &[825_000, 850_000][..]),
+        (SetFault::Irregular, 850_000, None, &[825_000, 850_000][..]),
     ] {
         reset_logs();
         let state = State::default();
@@ -1442,12 +1442,13 @@ fn startup_requires_clean_set_replies_and_retains_only_published_debt() {
 
         // A mistaken success would post a third SET even though the fixture's PWM stays flat.
         let startup = runtime_pmu_volt_init_and_scale(&mut io, 875_000);
-        assert_ne!(scale_logs().last().unwrap().2, 0, "{fault:?}");
+        assert_eq!(scale_logs().last().unwrap().2, 0x40, "{fault:?}");
         assert!(startup.loaded, "{fault:?}");
         assert!(!startup.raised, "{fault:?}");
         assert!(startup.volt_ambig_or_changed, "{fault:?}");
         assert_eq!(startup.orig_uv, 800_000, "{fault:?}");
         assert_eq!(startup.rollback_uv, expected_upper, "{fault:?}");
+        assert_eq!(startup.verified_uv, expected_verified, "{fault:?}");
         assert_eq!(io.set_rpcs, expected_posts, "{fault:?}");
         assert_eq!(io.voltage_gets, 1, "{fault:?}");
     }
