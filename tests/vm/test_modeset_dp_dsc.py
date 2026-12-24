@@ -5373,7 +5373,11 @@ int main(void) {{
         self.assertIn("nv_rs_kms_closing_lock", has_retiring)
 
         open_for_rm = (
-            extract_function(src, "static int kms_device_perm_rm_inst(")
+            extract_function(src, "static bool kms_rm_query_device_instance(")
+            + "\n"
+            + extract_function(src, "static int kms_resolve_rm_device_instance(")
+            + "\n"
+            + extract_function(src, "static int kms_device_perm_rm_inst(")
             + "\n"
             + extract_function(src, "static bool kms_live_gpu_id_for_rm_instance(")
             + "\n"
@@ -5383,6 +5387,12 @@ int main(void) {{
             + "\n"
             + extract_function(src, "static int kms_open_for_rm_device(")
         )
+        init_disp_fn = extract_block(
+            src, "static void kms_init_rm_display_session(", "#undef KMS_MARK\n}"
+        )
+        self.assertIn("kms_resolve_rm_device_instance(h_client, dev->gpu_id,", init_disp_fn)
+        self.assertIn("kms_rm_free(h_client, 0, h_client);", init_disp_fn)
+        self.assertIn("goto done;", init_disp_fn[init_disp_fn.index("kms_resolve_rm_device_instance"):init_disp_fn.index("0x0080U")])
         reply_failed = extract_function(src, "static void kms_alloc_reply_failed_locked(")
         broadcast = extract_function(src, "static void nv_rs_modeset_broadcast_hotplug_event(")
         alloc_dev = extract_function(src, "static long nv_rs_modeset_alloc_device(")
@@ -5499,11 +5509,15 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev) {{
         on_kms_open_device();
     if (gpu_id == 0x10U) {{
         if (mock_open_rc != 0) return mock_open_rc;
+        if (mock_dev_phys.refcount == 0U)
+            mock_dev_phys.perm_rm_inst_latched = false;
         *out_dev = &mock_dev_phys;
         return 0;
     }}
     if (gpu_id == 0x20U) {{
         if (mock_open_rc != 0) return mock_open_rc;
+        if (mock_dev_phys2.refcount == 0U)
+            mock_dev_phys2.perm_rm_inst_latched = false;
         *out_dev = &mock_dev_phys2;
         return 0;
     }}
@@ -5520,10 +5534,12 @@ static int kms_find_device_instance_strict(u32 gpu_id, u32 *out_inst) {{
     }}
     return -ENODEV;
 }}
-/* RM's deviceInstance per enumerated GPU; bit `i` in mock_rm_answer_mask selects
- * whether GPU `i` answers NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 (0x00000205). */
+/* RM's deviceInstance/subDeviceInstance per enumerated GPU; bit `i` in
+ * mock_rm_answer_mask selects whether GPU `i` answers
+ * NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 (0x00000205, 32-byte payload). */
 static u32 mock_rm_answer_mask = 0U;
 static u32 mock_rm_inst[4] = {{ 0, 0, 0, 0 }};
+static u32 mock_rm_sub_inst[4] = {{ 0, 0, 0, 0 }};
 static bool mock_rm_query_device_instance_check_client(u32 h_client) {{
     return h_client == 0xc1d00001U || h_client == 0xc1d00099U;
 }}
@@ -5551,19 +5567,21 @@ static void kms_rm_free(u32 r, u32 p, u32 o) {{
     assert(r == 0xc1d00001U && p == 0U && o == r);
     mock_root_live--;
 }}
-static bool kms_rm_query_device_instance(u32 h_client, u32 gpu_id, u32 *out_inst, u32 *out_sub) {{
-    u32 i;
-    (void)out_sub;
+static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32 params_size) {{
+    u32 *words = (u32 *)params;
     assert(mock_rm_query_device_instance_check_client(h_client));
-    for (i = 0; i < mock_gpu_count; i++) {{
-        if (mock_gpu_ids[i] == gpu_id) {{
+    assert(h_object == h_client && cmd == 0x00000205U && params_size == 32U);
+    for (u32 i = 0; i < mock_gpu_count; i++) {{
+        if (mock_gpu_ids[i] == words[0]) {{
             if (!(mock_rm_answer_mask & (1U << i)))
-                return false;
-            *out_inst = mock_rm_inst[i];
-            return true;
+                return 0x57U;
+            words[1] = 0x1U;
+            words[2] = mock_rm_inst[i];
+            words[3] = mock_rm_sub_inst[i];
+            return 0U;
         }}
     }}
-    return false;
+    return 0x57U;
 }}
 static bool mock_removing = false;
 static bool kms_dev_removing_locked(const struct nv_rs_kms_device *d) {{ (void)d; return mock_removing; }}
@@ -5751,6 +5769,8 @@ int main(void) {{
     memset(&f, 0, sizeof(f));
     f.next_handle = 1U;
     virtual_display = true;
+    mock_dev_phys.h_client = 0xc1d00099U;
+    mock_dev_phys2.h_client = 0xc1d00099U;
     mock_rm_answer_mask = 0x1U;
     mock_rm_inst[0] = 3U;
     memset(buf, 0, sizeof(buf));
@@ -5837,10 +5857,73 @@ int main(void) {{
     assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV);
     on_kms_open_device = NULL;
     assert(!f.devices[0].in_use && mock_closed_count == 1 && mock_root_live == 0);
-    mock_dev_phys.h_client = 0U;
-    mock_dev_phys.perm_rm_inst_latched = false;
 
-    /* Already-live KMS device with pinned rm_open + latched perm_rm_inst:
+    /* Reopen without an RM client on an RM-matched GPU fails closed (-ENODEV)
+     * rather than returning an unverified clientless device. */
+    mock_dev_phys.h_client = 0U;
+    mock_rm_answer_mask = 0x3U;
+    mock_rm_inst[0] = 1U;
+    mock_rm_inst[1] = 0U;
+    mock_closed_count = 0;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 1U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODEV);
+    assert(!f.devices[0].in_use && mock_closed_count == 1 && mock_root_live == 0);
+    mock_dev_phys.h_client = 0xc1d00099U;
+
+    /* Real 0x00000205 response decoding + kms_resolve_rm_device_instance:
+     * reversed 2-GPU instances ([1, 0]) and non-zero subDeviceInstance decode
+     * accurately, out-of-range deviceInstance (>= 32) is rejected, and a failed
+     * second query during display-session init fails with -ENODATA rather than
+     * falling back to PCI enumeration order (which would bind GPU 0x20!). */
+    {{
+        u32 resolved_inst = 0xdeadU, resolved_sub = 0xdeadU;
+
+        mock_rm_answer_mask = 0x3U;
+        mock_rm_inst[0] = 1U;
+        mock_rm_sub_inst[0] = 2U;
+        mock_rm_inst[1] = 0U;
+        mock_rm_sub_inst[1] = 0U;
+        assert(kms_resolve_rm_device_instance(0xc1d00099U, 0x10U,
+                                              &resolved_inst, &resolved_sub) == 0);
+        assert(resolved_inst == 1U && resolved_sub == 2U);
+        mock_rm_inst[0] = NV_RS_KMS_MAX_GPUS;
+        assert(kms_resolve_rm_device_instance(0xc1d00099U, 0x10U,
+                                              &resolved_inst, &resolved_sub) == -ENODATA);
+        mock_rm_inst[0] = 1U;
+        mock_rm_sub_inst[0] = 0U;
+        mock_rm_answer_mask = 0x2U; /* GPU 0x10 fails its second 0x205 query */
+        resolved_inst = 99U;
+        assert(kms_resolve_rm_device_instance(0xc1d00099U, 0x10U,
+                                              &resolved_inst, &resolved_sub) == -ENODATA);
+        assert(resolved_inst == 99U);
+    }}
+
+    /* Degraded live KMS device with rm_open == true && h_client == 0U whose
+     * perm_rm_inst was latched from enumeration index 0 on GPU 0x10 (true RM
+     * instance 1) must be ignored by kms_live_gpu_id_for_rm_instance so
+     * ALLOC_DEVICE(0) asks RM and opens GPU 0x20 (true RM instance 0). */
+    mock_dev_phys.refcount = 1U;
+    mock_dev_phys.rm_open = true;
+    mock_dev_phys.h_client = 0U;
+    mock_dev_phys.perm_rm_inst_latched = true;
+    mock_dev_phys.perm_rm_inst = 0U;
+    nv_rs_kms_devices = &mock_dev_phys;
+    mock_rm_answer_mask = 0x3U;
+    mock_rm_inst[0] = 1U;
+    mock_rm_inst[1] = 0U;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[0].in_use && f.devices[0].kms_dev == &mock_dev_phys2);
+    assert(f.devices[0].gpu_id == 0x20U && mock_root_live == 0);
+    nv_rs_kms_devices = NULL;
+    mock_dev_phys.refcount = 0U;
+    mock_dev_phys.rm_open = false;
+
+    /* Already-live KMS device with pinned rm_open + h_client + latched perm_rm_inst:
      * opening a handle reuses it without needing a temporary RM root client. */
     mock_dev_phys.refcount = 1U;
     mock_dev_phys.rm_open = true;
@@ -5859,8 +5942,10 @@ int main(void) {{
     nv_rs_kms_devices = NULL;
     mock_dev_phys.refcount = 0U;
     mock_dev_phys.rm_open = false;
-    mock_dev_phys.h_client = 0U;
+    mock_dev_phys.h_client = 0xc1d00099U;
+    mock_dev_phys2.h_client = 0xc1d00099U;
     mock_dev_phys.perm_rm_inst_latched = false;
+    mock_dev_phys2.perm_rm_inst_latched = false;
     memset(&f, 0, sizeof(f));
     f.next_handle = 1U;
 

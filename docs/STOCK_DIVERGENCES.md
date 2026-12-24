@@ -893,6 +893,32 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_kick_window_update`).
 - **Status:** open.
 
+### SD-172: sole-GPU `ALLOC_DEVICE` and clientless permission keys fall back to enumeration index when RM `0x00000205` cannot answer
+- **Stock:** in 580.178.04 `nv-modeset-kernel.o_binary` `_nv003166kms` (`nvkms-rm.c` `nvRmAllocDeviceEvo`,
+  `.text+0x62e47..0x62fd3`, `0x63280..0x636bb`) and 620.85.02 `nvRmAllocDeviceEvo` (`.text+0x89567..0x89874`,
+  `0x89f38..0x89f99`), an explicit `rmDeviceId != 0xffff` queries `NV0000_CTRL_CMD_GPU_GET_ATTACHED_IDS` (`0x00000201`)
+  and `NV0000_CTRL_CMD_GPU_GET_ID_INFO` (`0x00000202`) on RM's client, opening only attached GPUs whose
+  `deviceInstance == rmDeviceId` and failing `0x0080` (`NV01_DEVICE_0`) allocation if none matches. Even the
+  `rmDeviceId == 0xffff` sole-GPU path opens the single enumerated GPU and then requires `0x00000202` to succeed
+  (`.text+0x6366f..0x63699`).
+- **nvdriver:** when `NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2` (`0x00000205`) answers for at least one enumerated GPU, or
+  when more than one GPU is enumerated, `kms_open_for_rm_device` matches strictly by RM's `deviceInstance` and fails
+  closed (`-ENODATA` when no GPU answers on a multi-GPU host; `-ENODEV` if the opened device has no live RM client or
+  its pinned instance does not match). Likewise, `kms_resolve_rm_device_instance` and `kms_device_perm_rm_inst` on any
+  device with a non-zero `h_client` require `0x00000205` to succeed. Only two clientless/offline paths fall back to the
+  enumeration index: `kms_open_for_rm_device` for `rm_device_id == 0` when a single GPU is enumerated and `0x00000205`
+  answers for none, and `kms_device_perm_rm_inst` on a software/degraded KMS device with `h_client == 0`.
+- **Why:** headless, virtual-display, and offline unit-test fixtures exercise `NVKMS_IOCTL_ALLOC_DEVICE` and DRM
+  permission grants without a full attached RM session answering `0x00000205`, while multi-GPU systems and RM-backed
+  display sessions still fail closed rather than risking cross-GPU binding.
+- **Stock's likely reason:** stock NVKMS never runs against offline C unit-test harnesses or degraded clientless DRM
+  placeholders (`nv_drm_dev_load` refuses `-ENODEV` if `nvKms->allocateDevice` fails, SD-62).
+- **Suspect it when:** on a single-GPU host where the GPU is unattached in RM (`device_instance` not assigned yet or
+  non-zero after hotplug), `ALLOC_DEVICE(0)` opens the sole enumerated GPU without an RM client verification step, or a
+  degraded `h_client == 0` KMS device keys DRM permission grants by PCI enumeration index instead of refusing them.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_device_perm_rm_inst`, `kms_open_for_rm_device`).
+- **Status:** open.
+
 ### SD-53: a window-off is confirmed from the armed window state, and a stuck window is not forced idle
 - **Stock:** before it frees a surface, `nvEvoClearSurfaceUsage` (620.85.02 `nvkms-flip.c:1187-1215`) syncs the core
   channel and every window channel with `nvRMSyncEvoChannel`, up to 2 s each. To idle layers, `nvIdleLayerChannels`
