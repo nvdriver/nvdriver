@@ -119,6 +119,22 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_channel_poll_mask`).
 - **Status**: Open. The full class 0x28 payload matches all three ROM-matched stock captures.
 
+### SD-95 — GV100 VF status copy requires clean command retirement
+
+- **Stock.** `_nv052433rm` reports a bad checksum or unexpected message number
+  and can still finish the matched command. `_nv020035rm` describes the
+  `0x50110`-byte VF status window, separate from `0x110` bytes of command scratch.
+- **Ours.** The scoped VF status read requires successful retirement and a
+  clean full caller reply before copying the window. An irregular matching
+  reply leaves the window reserved for a clean late retirement. A failed
+  retirement leaves it reserved until software teardown.
+- **Why and symptom.** The host declines the copy and can refuse another
+  request with `STATE_IN_USE` while firmware ownership is unresolved. Stock
+  preserves the transport's report-and-continue behavior on these frames.
+- **Status.** Offline transport primitive with no runtime caller. The caller
+  still needs VFE admission and a stable mapping with a fresh firmware queue.
+- **Code.** `src/nvidia/src/gpu/pmu_fbq.rs`.
+
 ## GSP-RM events and RC
 
 ### SD-32 — A busy error notifier holds the GPU's later RC records
