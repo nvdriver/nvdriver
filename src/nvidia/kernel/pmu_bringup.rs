@@ -137,6 +137,7 @@ unsafe extern "C" {
     fn nv_rs_v100_pmu_volt() -> bool;
     fn nv_rs_v100_fan_control() -> bool;
     fn nv_rs_fan_start_log(gpu_id: u32, step: u32, status: u32, open_fails: bool);
+    fn nv_rs_hwmon_update_fan(gpu_id: u32, fan_mask: u32, pwm_0_255: u32, rpm: u32);
     fn nv_rs_idle_pstate() -> bool;
     fn nv_rs_idle_pstate_delay_s() -> u32;
     fn nv_rs_idle_pstate_gpc_khz() -> u32;
@@ -8073,9 +8074,23 @@ fn pmu_fan_group_set(
     reply
 }
 
-/// Asks the PMU for the state of the cooler and keeps the answer in the fan session.
-/// Without a session there is nothing to ask. Runs once a second, where stock asks when a
-/// client does; its timer poller is off on a GV100 (stock divergence SD-187).
+/// Shows the state of the fan in hwmon, as `fan1_input` and `pwm1`. `None` clears both.
+#[cfg(not(nv_rs_edu_guest))]
+fn show_fan_in_hwmon(gpu_id: u32, cooler: Option<gv100_pmu_tables::Gv100FanCoolerStatus>) {
+    // NV_RS_HWMON_FAN_VALID_PWM and _RPM of hwmon_adapter.h.
+    const PWM_AND_RPM: u32 = 1 << 0 | 1 << 1;
+    // The current duty. Stock's fan level is another number on a board whose policy sets a speed:
+    // rpm / maximum rpm (`_nv013269rm` `0x466238`).
+    let (mask, pwm, rpm) = cooler.map_or((0, 0, 0), |cooler| {
+        (PWM_AND_RPM, fan_cooler::fxp16_to_hwmon_pwm(cooler.pwm_current), cooler.rpm)
+    });
+    // SAFETY: the C side takes scalars, finds the sensor by the ID and holds only its own spinlocks.
+    unsafe { nv_rs_hwmon_update_fan(gpu_id, mask, pwm, rpm) };
+}
+
+/// Asks the PMU for the state of the cooler, keeps the answer in the fan session and shows it
+/// in hwmon. Without a session there is nothing to ask. Runs once a second, where stock asks
+/// when a client does; its timer poller is off on a GV100 (stock divergence SD-187).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_fan_status(io: &mut PmuIo<'_, '_>) {
@@ -8085,6 +8100,7 @@ fn runtime_pmu_fan_status(io: &mut PmuIo<'_, '_>) {
     // SAFETY: the locked GPU registers provide the live PCI token.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let status = pmu_fan_cooler_status(io, gpu_id, &fan);
+    show_fan_in_hwmon(gpu_id, status.ok());
     if fan.status.map(Result::err) != Some(status.err()) {
         let (rpm, pwm) = status.map_or((0, 0), |cooler| (cooler.rpm, cooler.pwm_requested));
         // SAFETY: the logger consumes only scalar values.
@@ -8152,10 +8168,12 @@ fn teardown_gv100_pmu_fan(io: &mut PmuIo<'_, '_>) {
     let Some(mut fan) = field!(io, fan).take() else {
         return;
     };
+    // SAFETY: the locked GPU registers provide the live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    // No query follows, so the last speed must not stay.
+    show_fan_in_hwmon(gpu_id, None);
     // stock divergence SD-135: also after a GPU open that failed later than the fan session's.
     if fan.posted || fan.cooling.requires_unload(field!(io, transport), io) {
-        // SAFETY: the locked GPU registers provide the live PCI token.
-        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
         let mut sets = [u32::MAX; 2];
         let unloaded = {
             let transport = field!(io, transport);
