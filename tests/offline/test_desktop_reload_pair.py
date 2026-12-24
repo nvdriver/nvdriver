@@ -91,18 +91,23 @@ class ModuleRunsFileTests(unittest.TestCase):
 class PublishPairTests(unittest.TestCase):
     """nv_rs_publish_pair: both staged copies renamed over their targets, or the previous pair left in place."""
 
-    def publish(self, first_old=b"old core", stage_first=True, stage_second=True):
+    def publish(self, first_old=b"old core", stage_first=True, stage_second=True, kept=None, restore_fails=False):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             first, second = work / "nvidia_rs.ko", work / "nvidia_rs_modeset_bridge.ko"
             if first_old is not None:
                 first.write_bytes(first_old)
             second.write_bytes(b"old bridge")
+            if kept is not None:
+                (work / ".nvidia_rs.ko.old").write_bytes(kept)
             if stage_first:
                 (work / ".nvidia_rs.ko.new").write_bytes(b"new core")
             if stage_second:
                 (work / ".nvidia_rs_modeset_bridge.ko.new").write_bytes(b"new bridge")
-            script = (f"source {ROOT / 'tools/desktop_release.sh'}\n"
+            # a putting back that fails: the kept file cannot be renamed over FIRST
+            refuse = ('mv() { case "$*" in *.nvidia_rs.ko.old*) return 1 ;; esac; command mv "$@"; }\n'
+                      if restore_fails else "")
+            script = (f"source {ROOT / 'tools/desktop_release.sh'}\n{refuse}"
                       f"rc=0; nv_rs_publish_pair {first} {second} 0644 || rc=$?; echo $rc\n")
             result = subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin"},
                                     capture_output=True, text=True, timeout=10)
@@ -131,13 +136,51 @@ class PublishPairTests(unittest.TestCase):
         self.assertEqual(files, {"nvidia_rs.ko": b"old core", "nvidia_rs_modeset_bridge.ko": b"old bridge",
                                  ".nvidia_rs_modeset_bridge.ko.new": b"new bridge"})
 
-    def test_the_reload_cleans_the_copies_beside_the_targets_on_exit(self):
+    def test_a_failed_putting_back_keeps_the_previous_first(self):
+        rc, files = self.publish(stage_second=False, restore_fails=True)
+        self.assertEqual(rc, 2)
+        self.assertEqual(files, {"nvidia_rs.ko": b"new core", "nvidia_rs_modeset_bridge.ko": b"old bridge",
+                                 ".nvidia_rs.ko.old": b"old core"})
+
+    def test_a_kept_first_is_the_one_put_back_not_the_unmatched_one(self):
+        # an earlier call left the new core beside the old bridge and kept the old core
+        rc, files = self.publish(first_old=b"unmatched core", kept=b"old core", stage_second=False)
+        self.assertEqual(rc, 1)
+        self.assertEqual(files, {"nvidia_rs.ko": b"old core", "nvidia_rs_modeset_bridge.ko": b"old bridge"})
+
+    def test_a_kept_first_goes_once_the_pair_is_published(self):
+        rc, files = self.publish(first_old=b"unmatched core", kept=b"old core")
+        self.assertEqual(rc, 0)
+        self.assertEqual(files, {"nvidia_rs.ko": b"new core", "nvidia_rs_modeset_bridge.ko": b"new bridge"})
+
+    def test_a_kept_first_survives_a_first_rename_that_fails_and_is_put_back(self):
+        rc, files = self.publish(first_old=b"unmatched core", kept=b"old core", stage_first=False)
+        self.assertEqual(rc, 1)
+        self.assertEqual(files, {"nvidia_rs.ko": b"old core", "nvidia_rs_modeset_bridge.ko": b"old bridge",
+                                 ".nvidia_rs_modeset_bridge.ko.new": b"new bridge"})
+
+    def test_a_kept_first_stays_when_it_cannot_be_put_back(self):
+        rc, files = self.publish(first_old=b"unmatched core", kept=b"old core", stage_first=False,
+                                 restore_fails=True)
+        self.assertEqual(rc, 2)
+        self.assertEqual(files, {"nvidia_rs.ko": b"unmatched core", "nvidia_rs_modeset_bridge.ko": b"old bridge",
+                                 ".nvidia_rs.ko.old": b"old core",
+                                 ".nvidia_rs_modeset_bridge.ko.new": b"new bridge"})
+
+    def test_the_reload_cleans_the_copies_beside_the_targets_on_exit_but_not_the_kept_core(self):
         source = (ROOT / "tools/reload_stage1.sh").read_text()
         trap = source[source.index("trap 'rm -f -- "):]
         trap = trap[:trap.index("EXIT")]
-        for path in ('nv_rs_staged "${MOD_DIR}/nvidia_rs.ko"', 'nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"',
-                     'nv_rs_pair_keep "${MOD_DIR}/nvidia_rs.ko"'):
+        for path in ('nv_rs_staged "${MOD_DIR}/nvidia_rs.ko"', 'nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"'):
             self.assertIn(path, trap)
+        # the kept core goes only through nv_rs_publish_pair, once the installed pair is whole again
+        self.assertNotIn("nv_rs_pair_keep", trap)
+
+    def test_the_reload_warns_about_an_installed_pair_left_apart_before_any_change(self):
+        source = (ROOT / "tools/reload_stage1.sh").read_text()
+        warning = source.index("does not load against the installed")
+        self.assertLess(warning, source.index("nv_rs_finish_uninterrupted"))
+        self.assertNotIn("exit 1", source[source.rindex("\nif ", 0, warning):source.index("\nfi\n", warning)])
 
     def test_the_reload_refuses_a_running_bridge_it_holds_no_copy_of(self):
         source = (ROOT / "tools/reload_stage1.sh").read_text()

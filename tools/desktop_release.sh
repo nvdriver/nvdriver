@@ -561,24 +561,34 @@ nv_rs_publish() { # nv_rs_publish FILE MODE
     staged="$(nv_rs_staged "$1")"
     chmod "$2" "${staged}" && mv -fT -- "${staged}" "$1"
 }
-nv_rs_pair_keep() { # nv_rs_pair_keep FILE: where nv_rs_publish_pair keeps FILE's previous version
+nv_rs_pair_keep() { # nv_rs_pair_keep FILE: where nv_rs_publish_pair keeps the FILE that goes with the installed SECOND
     printf '%s/.%s.old\n' "$(dirname -- "$1")" "$(basename -- "$1")"
 }
-# nv_rs_publish_pair FIRST SECOND MODE: nv_rs_publish of both, as a pair. FIRST's previous file is kept as a hard link
-# beside it (no copy, no space) until SECOND is in place; when SECOND cannot be renamed, FIRST's previous file is put
-# back, or FIRST removed when it had none. 0: both replaced; 1: neither was (the previous pair stays); 2: FIRST is the
-# new file but SECOND the previous one.
+# nv_rs_publish_pair FIRST SECOND MODE: nv_rs_publish of both, as a pair. The FIRST that goes with the installed SECOND
+# is kept beside it (nv_rs_pair_keep, a hard link: no copy, no space) until SECOND is in place; when a rename fails,
+# that FIRST is put back, or FIRST removed when there was none. The kept file is removed only once FIRST and SECOND
+# are a pair again (published, or put back): a call whose putting back failed leaves it, and the next call takes that
+# file as the FIRST that goes with SECOND instead of linking the FIRST it finds, which is the failed call's new one.
+# 0: both replaced; 1: neither new file is installed, and FIRST goes with SECOND (the previous pair, or the one a
+# failed call left apart, put back together); 2: FIRST does not go with SECOND, and the FIRST that does is kept at
+# nv_rs_pair_keep FIRST (when there was one).
 nv_rs_publish_pair() {
-    local keep had=0
+    local keep had=0 left=0
     keep="$(nv_rs_pair_keep "$1")"
-    rm -f -- "${keep}" || return 1
-    if [ -e "$1" ]; then
+    if [ -e "${keep}" ]; then
+        had=1
+        left=1
+    elif [ -e "$1" ]; then
         ln -- "$1" "${keep}" || return 1
         had=1
     fi
     if ! nv_rs_publish "$1" "$3"; then
-        rm -f -- "${keep}"
-        return 1
+        if [ "${left}" -eq 0 ]; then
+            rm -f -- "${keep}"
+            return 1
+        fi
+        mv -fT -- "${keep}" "$1" && return 1
+        return 2
     fi
     if nv_rs_publish "$2" "$3"; then
         rm -f -- "${keep}"
