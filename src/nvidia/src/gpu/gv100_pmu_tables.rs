@@ -799,6 +799,14 @@ pub struct Gv100FanCoolerWords {
     events: u32,
 }
 
+impl Gv100FanCoolerWords {
+    /// Words that every row we can encode accepts, to check the tables alone.
+    pub const ASSUMED: Self = Self {
+        source: 1 << 27,
+        events: 1,
+    };
+}
+
 impl RegisterIo for Gv100FanCoolerWords {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
         match offset {
@@ -821,6 +829,12 @@ pub struct Gv100StagedFanGroup(Group);
 impl Gv100StagedFanGroup {
     pub fn group(&self) -> Group {
         self.0
+    }
+
+    /// Size of one row, which stock asks for as scratch memory with the SET
+    /// (`_nv027043rm` `0x4631d4`, `_nv012207rm` `0x941d40`).
+    pub fn row_bytes(&self) -> usize {
+        (self.0.region as usize - FAN_SET_HEADER_BYTES) / u32::BITS as usize
     }
 }
 

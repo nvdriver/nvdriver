@@ -1582,7 +1582,7 @@ a new entry starts at SD-26.
 - **Stock's likely reason**: Guess: stock trusts register reads after devinit, and one parser serves all boards.
 - **Suspect it when**: A GV100 board with a fan gets no class 0x16 row although stock drives its fan.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::write_gv100_fan_cooler_set_row`), `src/nvidia/src/gpu/fan_cooler.rs` (`read_max_fan_event_mask`).
-- **Status**: Open. The group writer and the fan table summary (SD-144) have no caller in the module.
+- **Status**: Open. In the module only the fan session code of `pmu_bringup.rs` uses the group writer, and nothing starts a fan session yet.
 
 ### SD-144: a GV100 fan table with a row we cannot use is unknown, not passive
 
@@ -1592,7 +1592,7 @@ a new entry starts at SD-26.
 - **Stock's likely reason**: Guess: skipping unknown types lets one parser read tables with newer row types.
 - **Suspect it when**: A GV100 board is reported with an unknown cooling class although stock runs it without the PMU fan loop.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::gv100_fan_table_summary`, `RomRows::fan_slots`).
-- **Status**: Open. The summary has no caller.
+- **Status**: Open. Its caller `pmu_fan_session_open` is not called yet.
 
 ## VBIOS thermal channel admission
 
@@ -2026,3 +2026,19 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/pmu_bringup.rs` (`pmu_exec_unit_grp_rpc`, `runtime_pmu_therm_load`), comments `stock divergence
   SD-142`.
 - **Status:** open.
+
+### SD-135: the fan of a GV100 belongs to one PMU session, which ends with the confirmed PMU stop
+
+- **Stock:** 580.178.04 builds its cooler and policy objects once from the ROM (`_nv027043rm`, `_nv027079rm`) and
+  makes the closing groups from them, so it needs no ROM image at close. It keeps no record of posted fan commands or
+  missing answers. The fan client runs if the PMU is in mode 0 (`_nv052305rm`, PMU+0xd8c) and the setup flag
+  `OBJFAN+0x139` is set (`_nv027063rm` `0x45e7fb`, `0x45e804`).
+- **nvdriver:** a fan session holds the two register words read at open and whether a fan group was posted. It keeps
+  the VBIOS image (1 MiB) in memory until `cleanup`, not only during start-up. `cleanup` forgets the session only if
+  the ACR unload confirmed the PMU stop. A board whose ROM tables rule out a fan that we can drive gets no session
+  and no register read.
+- **Why:** both groups are staged from the ROM rows each time. A PMU that did not stop may still drive the fan.
+- **Stock's likely reason:** guess: its objects also serve fan queries and settings while the driver runs.
+- **Suspect it when:** a GV100 with a fan uses 1 MiB more kernel memory than one without.
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`FanSession`, `cleanup`), comments `stock divergence SD-135`.
+- **Status:** open. Nothing starts a fan session yet.

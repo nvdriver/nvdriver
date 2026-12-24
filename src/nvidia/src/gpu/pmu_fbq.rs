@@ -60,7 +60,7 @@ use nv_rs_abi::NvStatus;
 static NEXT_TRANSPORT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// `RM_PMU_UNIT_FAN` (`0x12`; stock `580.178.04` `_nv013281rm`).
-const PMU_UNIT_FAN: u8 = 0x12;
+pub const PMU_UNIT_FAN: u8 = 0x12;
 /// Board object classes of `RM_PMU_UNIT_FAN` (`_nv027043rm`, `_nv027079rm`).
 const PMU_CLASS_FAN_COOLER: u8 = 0x16;
 const PMU_CLASS_FAN_POLICY: u8 = 0x17;
