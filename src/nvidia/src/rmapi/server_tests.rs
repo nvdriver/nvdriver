@@ -3085,6 +3085,22 @@ fn an_os_security_token_policy_matches_the_uid_or_the_process_of_the_token() {
         server.may_share(&stranger, src, 0x101),
         Err(status::INSUFFICIENT_PERMISSIONS)
     );
+    // the creator's process, from another file: matched by the process, for a kernel destination too
+    let same_process = Caller {
+        owner: 9,
+        pid: 200,
+        ..CALLER
+    };
+    assert!(server.may_share(&same_process, src, 0x101).is_ok());
+    // and with another known euid
+    let mut server = Server::<4, 64>::new();
+    let src = subdevice_tree(&mut server, &mut with_euid(1000), &creator);
+    assert_eq!(
+        server.share_resource(&creator, src, 0x101, 0, 2, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    let same_process_client = client_of(&mut server, &mut with_euid(1001), &same_process);
+    assert!(server.may_dup_from(&stranger, same_process_client, src, 0x101));
 }
 
 // SMC_PARTITION and GPU policies follow the class of the shared object: a REQUIRE is met by one that is no
@@ -3126,4 +3142,33 @@ fn gpu_and_smc_partition_policies_follow_the_class_of_the_object() {
         assert!(!dup(&server, 0x101, false), "{kind}");
         assert!(dup(&server, 0x101, true), "{kind}");
     }
+}
+
+// The NVOC id of an object is stored from the R580 descriptors under every interface, so its class is read from the
+// R580 ancestry with a driver profile active too: 0x85b6 (0x11fe08), a GpuResource the profile's table does not name.
+#[test]
+fn a_gpu_policy_reads_the_class_of_the_object_from_the_stored_descriptor_under_a_profile() {
+    use crate::rmapi::abi;
+    let (mut server, mut objects, owner, root, b, _c, stranger) = share_fixture();
+    assert_eq!(
+        alloc_as(
+            &mut server,
+            &mut objects,
+            &owner,
+            (root, 0x101, 0x300, 0x85b6),
+            &mut []
+        )
+        .0,
+        status::OK
+    );
+    assert_eq!(
+        server.share_resource(&owner, root, root, 0, 6, 0, ACCESS_DUP_OBJECT),
+        status::OK
+    );
+    abi::set_thread_override(Some(abi::Abi::Gmc));
+    let same = server.may_dup_from_device(&stranger, b, root, 0x300, true);
+    let other = server.may_dup_from_device(&stranger, b, root, 0x300, false);
+    abi::set_thread_override(None);
+    assert!(same);
+    assert!(!other);
 }

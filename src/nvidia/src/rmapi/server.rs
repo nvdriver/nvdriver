@@ -1055,7 +1055,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         if class == CLIENT_CLASS_ID {
             return ShareSource::Client;
         }
-        let ancestors = abi::tables(abi::current()).ancestors;
+        // the NVOC id was stored from the R580 descriptors (`resources::lookup`) under every interface, so its
+        // ancestry is R580's too: a profile's table names some classes by other ids, or not at all
+        let ancestors = abi::tables(abi::Abi::R580).ancestors;
         let gpu = class == GPU_RESOURCE_CLASS_ID
             || ancestors
                 .binary_search_by(|entry| entry.0.cmp(&class))
