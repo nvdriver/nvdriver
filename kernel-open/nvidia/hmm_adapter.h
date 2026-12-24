@@ -104,6 +104,8 @@ void nv_rs_hmm_migrate_drop_dst(struct nv_rs_hmm_migration *m);
  * its destination device page allocated, until the GPU's DMA is confirmed stopped (nv_rs_hmm_kept_release); under the
  * RM API node lock */
 void nv_rs_hmm_migrate_keep(struct nv_rs_hmm_migration *m, u32 gpu_id, void *dev, u64 dma);
+/* the records nv_rs_hmm_migrate_keep takes, reserved before the copy is submitted (false: not submitted) */
+bool nv_rs_hmm_migrate_reserve_keep(struct nv_rs_hmm_migration *m);
 void nv_rs_hmm_kept_release(u32 gpu_id);
 /* HMM H4e: every used device page that `evictable` takes (with nv_rs_hmm_lock held) goes back to system memory; how
  * many could not now. `rm_locked`: the caller holds the RM API node lock */

@@ -2304,7 +2304,8 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
         nv_rs_hmm_migrate_dst(d->mig, d->devmem, vid);
         d->vid_held = false;
         src = nv_rs_hmm_migrate_src_dma(d->mig, d->gpu_id, &dev);
-        if (!src)
+        /* the copy is not submitted without the records that keep both pages if it is not confirmed */
+        if (!src || !nv_rs_hmm_migrate_reserve_keep(d->mig))
             goto drop;
     }
     if (!nv_rs_rmapi_node_trylock()) {

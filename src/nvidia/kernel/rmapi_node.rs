@@ -8662,12 +8662,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         #[cfg(not(nv_rs_edu_guest))]
         spill_return_all(&mut *node, gpu_id);
         // and the HMM device-page roots of that GPU (HMM H4b): GA10x end moved its device pages back to system
-        // memory and retired its range first (`nv_rs_uvm_hmm_gpu_evict`), so no page left reaches these objects
+        // memory and retired its range first (`nv_rs_uvm_hmm_gpu_evict`), so no page left reaches these objects. A
+        // page it could not move, a PTE whose retirement or a copy that was not confirmed, can still be reached by
+        // the GPU until its stop is confirmed: while its DMA is quarantined (`ga10x::end` did not confirm it), the
+        // roots stay reserved, as the GSP clients and the video hold above, so no allocation of a GPU added later at
+        // this address is placed in them.
         #[cfg(not(nv_rs_edu_guest))]
-        (&mut *node)
-            .classes
-            .memory
-            .remove_client_gpu(&mut KernelOs, HMM_VRAM_CLIENT, gpu_id);
+        if !crate::ga10x::dma_quarantined(gpu_id) {
+            (&mut *node)
+                .classes
+                .memory
+                .remove_client_gpu(&mut KernelOs, HMM_VRAM_CLIENT, gpu_id);
+        }
         // then the GPU's RUSD buffer, unless GSP-RM was not confirmed stopped and may still write it
         #[cfg(not(nv_rs_edu_guest))]
         (&mut *node).rusd_release(

@@ -6034,7 +6034,9 @@ fn vid_area_ending(gpu_id: u32) {
 /// The GA10x GPU `gpu_id` for HMM's copies and TLB invalidates (`hmm_push`, `nv_rs_uvm_hmm_tlb_invalidate`): as
 /// [`get`], and also while its teardown evicts its device pages ([`vid_area_ending`]), as stock's
 /// `uvm_hmm_unregister_gpu` copies them back before the GPU goes. Its `Ga10xGpu` is dropped only after that, and an
-/// invalidation that got it is waited for first (`nv_rs_uvm_gpu_unpublished`).
+/// invalidation that got it is waited for first (`nv_rs_uvm_gpu_unpublished`). Not a GPU whose hardware is gone
+/// (`hw_gone`: removed, or its DMA revoked by a lost suspend or AER, whose teardown is skipped): no register access or
+/// copy is made on it, and its device pages cannot be copied back.
 pub(crate) fn get_hmm(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
     if let Some(g) = get(gpu_id) {
         return Some(g);
@@ -6048,7 +6050,8 @@ pub(crate) fn get_hmm(gpu_id: u32) -> Option<&'static mut Ga10xGpu> {
             if !p.is_null() {
                 // SAFETY: the slot's `Ga10xGpu`, which teardown drops only after `vid_area_ending` returned and
                 // `nv_rs_uvm_gpu_unpublished` waited for the invalidations that got it.
-                return Some(unsafe { &mut *p });
+                let g = unsafe { &mut *p };
+                return (!g.mem.hw_gone()).then_some(g);
             }
         }
     }
