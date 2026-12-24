@@ -2764,6 +2764,15 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
                     nv_rs_core::uvm::r620_faults::InstanceEntry,
                     bool,
                 )> = None;
+                // The 620 layouts carry the submission values, so a channel without them would
+                // look usable to stock UVM and could never submit. The 580 layouts have no such field.
+                #[cfg(not(nv_rs_edu_guest))]
+                if cfg!(nv_rs_uvm_abi_620) && !has_lookup && gsp_submission.is_none() {
+                    let _ = iface.release_channel(h);
+                    crate::rmapi_node::uvm_unpin_channel(h);
+                    *retained_out = 0;
+                    return nv_rs_core::rmapi::status::INVALID_CHANNEL.0;
+                }
                 let gsp_token = gsp_submission.map(|(token, _, _)| token);
                 // The GSP fallback pins the channel (see
                 // `gsp_channel_submission`), so its instance stays valid
@@ -2819,11 +2828,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
                     *ctx_size_out = if runlist_id == 0 { ctx_size } else { 0 };
                 }
                 // Publish the submission fields only on a successful RMAPI
-                // lookup or a GSP-hosted fallback: a failed lookup with no
-                // GSP record leaves the outputs untouched (the token pointer
-                // stays NULL), so the bridge keeps the 620 fields zeroed for
-                // a channel that was not found. The EDU guest cfg skips the
-                // lookup by design and still publishes.
+                // lookup or a GSP-hosted fallback. A 580 retain that found
+                // neither leaves the outputs untouched; a 620 one failed
+                // above. The EDU guest cfg skips the lookup by design and
+                // still publishes.
                 let publish_submission =
                     cfg!(nv_rs_edu_guest) || has_lookup || gsp_submission.is_some();
                 // Seed the cell with the token RM returns for the channel,
