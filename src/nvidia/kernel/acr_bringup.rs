@@ -1968,8 +1968,7 @@ fn preos_up(io: &mut AcrIo<'_>) -> bool {
     let deadline = io.timeout(PREOS_WAIT_US);
     loop {
         let expired = AcrIo::expired(deadline) != NvStatus::OK;
-        let [mailbox, scratch] =
-            [PMU_MAILBOX0, SCRATCH6].map(|at| io.register_read(at).unwrap_or(u32::MAX));
+        let [mailbox, scratch] = [PMU_MAILBOX0, SCRATCH6].map(|at| io.register_read(at).unwrap_or(u32::MAX));
         let up = ![mailbox, scratch].into_iter().any(nv_rs_core::gpu::bar0_poll::is_pri_fault_word)
             && mailbox & 0x100 != 0
             && scratch >> 12 & 0xf == acr_load::PMU_STATE_RUNNING;
