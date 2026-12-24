@@ -3429,7 +3429,11 @@ impl<A: RmAlloc> Table<A> {
                 return error;
             }
         };
-        // A group that already has its runlist passes it on (kfifoRunlistSetId).
+        // A group that already has its runlist passes it on (kfifoRunlistSetId),
+        // unless its assignment is only a temporary reservation held by a retired
+        // channel whose hardware/Falcon preemption has not been confirmed yet.
+        let inherit_runlist =
+            self.group_inherits_runlist(request.gpu, group.id, group.runlist_assigned);
         self.channels[slot_idx] = Some(Channel {
             client: request.client,
             handle: request.handle,
@@ -3437,8 +3441,8 @@ impl<A: RmAlloc> Table<A> {
             gpu: request.gpu,
             id,
             cid,
-            runlist: group.runlist,
-            runlist_set: group.runlist_assigned,
+            runlist: if inherit_runlist { group.runlist } else { 0 },
+            runlist_set: inherit_runlist,
             runqueue,
             veid,
             share: share_handle,
@@ -3713,6 +3717,28 @@ impl<A: RmAlloc> Table<A> {
         engine
             .engine_runlist(channel.gpu, ENGINE_GR0)
             .map(|runlist| runlist == channel.runlist)
+    }
+
+    /// Whether a newly allocated channel joining `(gpu, group_id)` should inherit
+    /// `group_runlist_assigned` as its own permanent `runlist_set`. Returns `false`
+    /// when the group's assignment is only a temporary reservation held by a retired
+    /// channel awaiting confirmed preemption with no live `runlist_set` members.
+    fn group_inherits_runlist(
+        &self,
+        gpu: u32,
+        group_id: u32,
+        group_runlist_assigned: bool,
+    ) -> bool {
+        if !group_runlist_assigned {
+            return false;
+        }
+        let has_live_runlist_member = self.channels.iter().flatten().any(|ch| {
+            ch.gpu == gpu && !ch.retire_pending && ch.group_id == group_id && ch.runlist_set
+        });
+        let has_retired_preempt = self.channels.iter().flatten().any(|ch| {
+            ch.gpu == gpu && ch.retire_pending && ch.preempt_pending && ch.group_id == group_id
+        });
+        has_live_runlist_member || !has_retired_preempt
     }
 
     /// `kfifoRunlistSetId_GM107`: fixes the runlist of a channel and, for the first
@@ -5712,12 +5738,13 @@ impl<A: RmAlloc> Table<A> {
                 if !group_still_owned {
                     engine.method_buffers_free(ch.gpu, gid);
                 } else {
-                    let any_live_or_preempt = self.channels.iter().flatten().any(|other| {
+                    let any_assigned_or_preempt = self.channels.iter().flatten().any(|other| {
                         other.gpu == ch.gpu
                             && other.group_id == gid
-                            && (!other.retire_pending || other.preempt_pending)
+                            && ((!other.retire_pending && other.runlist_set)
+                                || (other.retire_pending && other.preempt_pending))
                     });
-                    if !any_live_or_preempt {
+                    if !any_assigned_or_preempt {
                         for g in self.groups.iter_mut().flatten() {
                             if g.gpu == ch.gpu && g.id == gid {
                                 g.runlist_assigned = false;
@@ -8108,9 +8135,13 @@ mod unit_tests {
         assert!(table.groups[gslot].is_some_and(|g| g.runlist_assigned && g.runlist == 1));
 
         // While the retired channel still has `preempt_pending` on runlist 1, a new channel
-        // joining the same group must NOT be allowed to remap the group to runlist 2.
+        // joining the same group must NOT inherit the temporary reservation as a permanent
+        // `runlist_set`, and must NOT be allowed to remap the group to runlist 2 yet.
+        assert!(!table.group_inherits_runlist(0, 21, true));
         let chan_b = 0x5500_0003;
         let cslot_b = table.channels.alloc_slot().unwrap();
+        let inherit_b =
+            table.group_inherits_runlist(0, 21, table.groups[gslot].unwrap().runlist_assigned);
         table.channels[cslot_b] = Some(Channel {
             client,
             handle: chan_b,
@@ -8123,8 +8154,8 @@ mod unit_tests {
             veid: 0,
             id: 8,
             cid: 8,
-            runlist: 0,
-            runlist_set: false,
+            runlist: if inherit_b { 1 } else { 0 },
+            runlist_set: inherit_b,
             runqueue: 0,
             flag_3b0: false,
             instance: Instance {
@@ -8170,12 +8201,14 @@ mod unit_tests {
         assert!(table.channels[cslot].is_some_and(|ch| ch.retire_pending && ch.preempt_pending));
 
         // Once preemption succeeds, reaping confirms preemption, unbinds, and frees the instance;
-        // the new channel B can then assign the group to runlist 2.
+        // the temporary group reservation clears even with unscheduled live channel B present,
+        // so channel B can then assign the group to runlist 2.
         eng.fail_preempt = false;
         table.reap_retired_channels(&mut eng, 0, 1);
         assert_eq!(eng.unbinds, 1);
         assert_eq!(eng.instance_frees, 1);
         assert!(table.channels[cslot].is_none());
+        assert!(table.groups[gslot].is_some_and(|g| !g.runlist_assigned));
         assert_eq!(table.set_runlist(client, chan_b, 2), status::OK);
         assert!(table.groups[gslot].is_some_and(|g| g.runlist_assigned && g.runlist == 2));
     }
