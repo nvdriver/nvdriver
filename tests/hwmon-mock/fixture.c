@@ -417,13 +417,15 @@ static void test_temp1_label_selection(void)
 static void test_temperature_age_is_independent_of_other_telemetry(void)
 {
     struct nv_rs_hwmon_sample m;
+    long volt = 0;
 
     reset_slot();
     mock_set_hwmon_poll_ms(0);
     CHECK(nv_rs_hwmon_register_dev(&mock_dev, 10) == 0, "register");
     memset(&m, 0, sizeof(m));
     m.temp_mc = 40000;
-    m.valid_mask = NV_RS_HWMON_VALID_TEMP;
+    m.volt_mv = 825;
+    m.valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_VOLT;
     nv_rs_hwmon_update_sample(10, &m);
     mock_jiffies += 1000;
     memset(&m, 0, sizeof(m));
@@ -431,8 +433,12 @@ static void test_temperature_age_is_independent_of_other_telemetry(void)
     m.valid_mask = NV_RS_HWMON_VALID_POWER_CAP;
     nv_rs_hwmon_update_sample(10, &m);
     CHECK(read_temp() == 40000, "limits-only publication leaves temperature readable");
+    CHECK(read_volt(&volt) == 0 && volt == 825,
+          "limits-only publication leaves the voltage readable");
     mock_jiffies += 1600;
     CHECK(read_temp() == -ENODATA, "temperature expired by its own age, bit still set");
+    CHECK(read_volt(&volt) == -ENODATA,
+          "a voltage that later samples leave out expires too");
     CHECK(read_power_cap() == 250000000, "limits publication unaffected");
     nv_rs_hwmon_unregister_dev(&mock_dev);
     mock_set_hwmon_poll_ms(500);

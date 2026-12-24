@@ -5816,7 +5816,6 @@ pub(crate) unsafe fn update_live_telemetry(
         }
         let mut mclk_state = nv_rs_core::gpu::telemetry_validity::State::Unread;
         let mut invalidate_hwmon_mem_clk = false;
-        let mut invalidate_hwmon_volt = false;
         if mclk_khz >= 400_000 {
             f.live_mclk_khz = mclk_khz;
             f.live_mclk_observed = true;
@@ -5884,18 +5883,7 @@ pub(crate) unsafe fn update_live_telemetry(
         }
         f.mclk_state =
             nv_rs_core::gpu::telemetry_validity::sampled_state(f.mclk_state, mclk_khz, mclk_state);
-        if let Some(uv) = hw_volt_uv {
-            if (500_000..=1_500_000).contains(&uv) {
-                f.live_volt_uv = uv;
-            }
-        } else if let Some(vp) = f.vbios_volt_pwm {
-            // 0 leaves the voltage out of the sample; the older reading goes at once.
-            let uv = vp.live_volt_uv(&rd);
-            invalidate_hwmon_volt = uv.is_none();
-            f.live_volt_uv = uv.unwrap_or(0);
-        } else if let Some(uv) = f.gv100_rail_pwm_uv(&rd) {
-            f.live_volt_uv = uv;
-        }
+        let invalidate_hwmon_volt = f.update_live_volt_uv(hw_volt_uv, &rd);
         let _util = if let Some((gpu_pct, mem_pct)) = hw_util {
             f.live_gpu_util_pct = gpu_pct.min(100);
             f.live_mem_util_pct = mem_pct.min(100);
