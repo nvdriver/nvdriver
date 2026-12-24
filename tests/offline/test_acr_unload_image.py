@@ -25,7 +25,7 @@ class AcrUnloadImageTests(unittest.TestCase):
     def test_fan_is_handed_back_whatever_the_level_returned(self):
         source = BRINGUP_RS.with_name("acr_bringup.rs").read_text(encoding="utf-8")
         execute = source[source.index("\nfn execute("):]
-        # After the PMU mappings are gone, before the cleanup, and under no condition.
+        # After the PMU mappings (released or kept), before the cleanup, and under no condition.
         order = [execute.index(call) for call in (
             "level.after_unload(&mut io, prepared, pmu_stopped)",
             "\n    let preos = hand_back_fan(&mut io, prepared, unload, &mut falcon, pmu_stopped);",

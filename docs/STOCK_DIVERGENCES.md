@@ -1640,16 +1640,16 @@ a new entry starts at SD-26.
   - It does not run when the runtime ends for a system suspend, a hibernate or a runtime suspend (`suspending()`). The
     PMU then stays halted until the resume, as before this change. A resume that fails after the ACR load does not hand
     back either, because the suspend flag is cleared only when the resume has finished. Not tried on a card.
-  - It runs only after a PMU stop SD-116 accepts, also after a first open that failed once the ACR image was loaded.
+  - It runs after a PMU stop SD-116 accepts, even with PMU mappings kept, also when a first open failed after ACR load.
   - It always waits up to 200 ms for `0x1598` bits 15:12 = 1 and `MAILBOX0` bit 8. If they do not come, or the start
-    fails after the PMU got the addresses, the two image buffers, the flush page and bus mastering are kept.
+    fails after the PMU got the addresses, both image buffers, the flush page (in `0x100c10`) and bus mastering stay.
 - **Why:** the image must not lose memory it may still read. Its code makes no external transfer after it sets the `0x1598`
   field, and it sets bit 8 later still (disassembly of two ROMs). Bit 8 is cleared before the start, so it is not old.
   Memory kept after a failed start should not go into a suspend, which is untried with the image running.
 - **Unknown:** what `0x137650` bit 24, which stock sets first, does; and whether stock has `PMU+ee1` set on these boards.
 - **What it costs:** in the kept case the same as SD-116: `-EBUSY` at the rebind, and no `rmmod` until a reboot.
 - **Stock's likely reason:** guess: a card without a driver must cool itself, and a failed open is not seen as an end.
-- **Suspect it when:** the fan stands still in a suspend or after an unbind (no `41430060`, or not 0), `41430074` is 6, or the duty stays as it is after the last close, where stock's moves to the ROM's curve.
+- **Suspect it when:** the fan stands still in a suspend or after an unbind (no `41430060`, or not 0), `41430074` has bit 3, or the duty stays as it is after the last close, where stock's moves to the ROM's curve.
 - **Note:** section 12.2 (b) of `analysis/closed-driver-580/acr-load-implementation-notes.md` does not apply to GV100.
 - **Code:** `acr_bringup.rs` (`hand_back_fan`, `cleanup`). **Status:** open. To do: follow stock at a system suspend.
 

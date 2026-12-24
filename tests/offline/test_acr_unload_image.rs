@@ -283,14 +283,14 @@ fn preos_image_runs_the_fan_after_a_confirmed_stop_and_keeps_what_it_may_read() 
             let before = Host { after_start: 0x10, fail_read: NONE, ..Host::default() };
             let done = unloaded(before, false, byte_3aa, |io, prepared, unload, falcon, _, stopped| {
                 assert!(stopped, "{case}");
-                io.flush = io.system_memory(0x1000);
+                (io.flush, io.flush_saved) = (io.system_memory(0x1000), Some(0));
                 unload.gpu.byte_915 = case != "GPU+915";
                 (prepared.software.gpu_4de4, prepared.extra.gpu_90e) = (gpu_4de4, case == "GPU+90e");
                 let registers = host(|host| {
                     (host.preos, host.after_start) = (Some(preos), if case == "halted, not up" { 0x10 } else { 0x20 });
                     (host.fail_read, host.rom_error) = (fail_read, rom_error);
                     (host.clock, host.suspending) = (0, case == "suspend");
-                    host.registers.insert(PMU_MAILBOX0, 0x300);
+                    host.registers.extend([(PMU_MAILBOX0, 0x300), (0x10_0c10, 0x4cf60)]);
                     host.registers.clone()
                 });
                 let stopped = case != "stop not confirmed";
@@ -306,10 +306,10 @@ fn preos_image_runs_the_fan_after_a_confirmed_stop_and_keeps_what_it_may_read() 
                     (_, Some(found)) if start == NONE => assert!(found >> 31 != 0, "{case}: {found:#x}"),
                     (_, found) => assert_eq!(found, Some(start), "{case}"),
                 }
-                // Never a failed teardown; bus mastering and the page stay with a kept image.
-                let keeps = expected == kept;
-                assert_eq!((done, note(NOTE_LEAKED)), (7, keeps.then_some(6)), "{case}");
-                assert_eq!((host.mastering, host.clock < 220_000_000), (keeps || command != 0, true), "{case}");
+                // Never a failed teardown; bus mastering, the page and its address stay with a kept image.
+                let (leaked, page) = if expected == kept { (Some(14), 0x4cf60) } else { (None, 0) };
+                assert_eq!((done, note(NOTE_LEAKED), host.registers[&0x10_0c10]), (7, leaked, page), "{case}");
+                assert_eq!((host.mastering, host.clock < 220_000_000), (page != 0 || command != 0, true), "{case}");
                 if case.starts_with("up") {
                     assert_eq!((note(NOTE_PREOS_MAILBOX0), note(NOTE_PREOS_SCRATCH6)), (Some(preos.0), Some(preos.1)));
                 }

@@ -164,7 +164,7 @@ const NOTE_SET_AT_END: u32 = 0x4143_0073;
 const NOTE_SET_AFTER_RESTORE: u32 = 0x4143_0076;
 /// System memory deliberately not freed because the device could still reach
 /// it: bit 0 the unload image, bit 1 the flush page, bit 2 the DMA context
-/// (with its PCI reference).
+/// (with its PCI reference), bit 3 the PreOS image (SD-141).
 const NOTE_LEAKED: u32 = 0x4143_0074;
 /// The DMA context still held allocations at close and was closed by force
 /// after bus mastering was confirmed off: how many were freed then.
@@ -1907,9 +1907,8 @@ enum Preos {
     Unconfirmed,
 }
 
-/// Gives the fan back to the card: PMU PostUnload `_nv052515rm`, which starts the ROM's PreOS
-/// image whatever the board's cooling is. Only after a confirmed PMU stop. A failure is noted
-/// and nothing else, as in stock (a1acb9). When it runs, the wait and the kept memory: SD-141.
+/// Gives the fan back to the card: PMU PostUnload `_nv052515rm`, which starts the ROM's PreOS image
+/// on any board. Only after a confirmed PMU stop. A failure is only noted (a1acb9). See SD-141.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn hand_back_fan(
@@ -1922,8 +1921,7 @@ fn hand_back_fan(
     if !pmu_stopped {
         return Preos::Off;
     }
-    // The flags `gv100_start_preos` leaves to its caller (a1ab90, a1abb0), and our own suspend, which
-    // stock does not skip (SD-141).
+    // What `gv100_start_preos` leaves to its caller (a1ab90, a1abb0), and our suspend (SD-141).
     if io.registers.suspending() || prepared.extra.gpu_90e || prepared.software.gpu_4de4 != 0 {
         io.notes.note(NOTE_PREOS_START, PREOS_SKIPPED);
         return Preos::Off;
@@ -1937,10 +1935,9 @@ fn hand_back_fan(
     };
     // SAFETY: exclusively owned storage, as in `compose`; the unload is done with it.
     let (workspace, scratch) = unsafe { unload_buffers(prepared) };
-    let (pack, descriptor) = (prepared.pack, &staged.descriptor);
     let mut state = acr_unload::PmuState::default();
     let result = acr_unload::gv100_start_preos(
-        io, pack, workspace, scratch, falcon, &mut state, inputs, descriptor,
+        io, prepared.pack, workspace, scratch, falcon, &mut state, inputs, &staged.descriptor,
     );
     let status = match &result {
         Ok(None) => PREOS_SKIPPED,
@@ -1955,7 +1952,9 @@ fn hand_back_fan(
     } else {
         Preos::Unconfirmed
     };
-    if preos != Preos::Unconfirmed {
+    if preos == Preos::Unconfirmed {
+        io.flush_saved = None; // A late image may flush: `0x100c10` stays on the kept page.
+    } else {
         // SAFETY: the PMU never got the addresses, or runs the image from its own memory.
         unsafe { staged.release() };
     }
@@ -1966,14 +1965,12 @@ fn hand_back_fan(
 /// bit 8, which the start cleared, is set again. The image does both after its last transfer.
 #[cfg(not(nv_rs_edu_guest))]
 fn preos_up(io: &mut AcrIo<'_>) -> bool {
-    use nv_rs_core::gpu::bar0_poll;
     let deadline = io.timeout(PREOS_WAIT_US);
     loop {
         let expired = AcrIo::expired(deadline) != NvStatus::OK;
         let [mailbox, scratch] =
             [PMU_MAILBOX0, SCRATCH6].map(|at| io.register_read(at).unwrap_or(u32::MAX));
-        let up = !bar0_poll::is_pri_fault_word(mailbox)
-            && !bar0_poll::is_pri_fault_word(scratch)
+        let up = ![mailbox, scratch].into_iter().any(nv_rs_core::gpu::bar0_poll::is_pri_fault_word)
             && mailbox & 0x100 != 0
             && scratch >> 12 & 0xf == acr_load::PMU_STATE_RUNNING;
         if up || expired {
@@ -2000,8 +1997,8 @@ fn preos_up(io: &mut AcrIo<'_>) -> bool {
 /// the next open turns it on before it resets the PMU. A DMA context that
 /// holds either is never closed by force.
 ///
-/// Stock divergence SD-141: a PreOS image that was not seen up keeps bus mastering and the flush
-/// page. Its context then stays open on purpose, which counts as done.
+/// Stock divergence SD-141: a PreOS image that was not seen up keeps bus mastering, the flush page
+/// and its address in the register. The context then stays open on purpose, which counts as done.
 #[inline(never)]
 fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool, preos: Preos) -> u32 {
     let pci = io.registers.pci_token();
@@ -2067,6 +2064,7 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool, preos:
     }
     if preos == Preos::Unconfirmed {
         done |= 4;
+        leaked |= 8;
     }
     if leaked != 0 {
         io.notes.note(NOTE_LEAKED, leaked);
