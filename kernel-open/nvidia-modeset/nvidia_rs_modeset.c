@@ -13382,8 +13382,8 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 		dev_slot = nv_rs_modeset_find_device_locked(f, req.device_handle);
 		authorized = dev_slot && dev_slot->kms_dev == kms_dev &&
 			     (nv_rs_modeset_is_owner_locked(f, dev_slot) ||
-			      nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev_slot->rm_device_id, 2u) ||
-			      nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev_slot->rm_device_id, 3u));
+			      nv_rs_modeset_perm_has_dpy_locked(f, dev_slot, req.disp_handle,
+						       req.dpy_id));
 		mutex_unlock(&f->lock);
 		/* Explicit DPMS on a DP sink is not SET_MONITOR_POWER and this
 		 * driver does not yet apply DPLib D0/D3. Leave the attribute unchanged. */
