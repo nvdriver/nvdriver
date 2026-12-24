@@ -2981,7 +2981,10 @@ fn run_runtime_engines(
                                         pwm0, pwm1,
                                     )
                                 };
-                                let override_uv = unsafe { nv_rs_v100_p0_volt_uv() };
+                                // SAFETY: `nv_rs_v100_p0_volt_uv` takes no argument and only reads a
+                                // load-time module parameter.
+                                let override_uv =
+                                    pmu_volt::override_volt_uv(unsafe { nv_rs_v100_p0_volt_uv() });
                                 let auto_volt_enabled = unsafe { nv_rs_v100_pmu_volt() };
                                 let (req_gpc, startup_volt_uv) = compute_startup_gpc_and_volt(
                                     io.registers.pci_token(),
