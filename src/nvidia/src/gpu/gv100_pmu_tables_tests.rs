@@ -661,8 +661,7 @@ fn fan_policy_candidates_keep_declared_slots_and_explicit_channels() {
     assert!(vbios.gv100_fan_policy_candidates().is_none());
 }
 
-#[test]
-fn fan_policy_references_check_cooler_mode_and_explicit_channel() {
+fn fan_policy_reference_rom() -> (Vec<u8>, [usize; 3]) {
     const COOLERS: usize = 0x100;
     const DEVICES: usize = 0x160;
     const CHANNELS: usize = 0x180;
@@ -690,7 +689,12 @@ fn fan_policy_references_check_cooler_mode_and_explicit_channel() {
     let policy = POLICIES + 4 + 31 * 54;
     rom[policy..policy + 5].copy_from_slice(&[1, 1, 2, 200, 0]);
     rom[policy + 53] = 3;
+    (rom, [cooler, channel, policy])
+}
 
+#[test]
+fn fan_policy_references_check_cooler_mode_and_explicit_channel() {
+    let (mut rom, [cooler, channel, policy]) = fan_policy_reference_rom();
     let reference = |rom: &[u8], slot| {
         Vbios::new(rom, 0, 0x900, 0)
             .unwrap()
@@ -765,6 +769,76 @@ fn fan_policy_references_check_cooler_mode_and_explicit_channel() {
             ..pwm
         })
     );
+}
+
+#[test]
+fn fan_policy_set_row_serializes_nonzero_fan_stop() {
+    let (mut rom, [_, channel, policy]) = fan_policy_reference_rom();
+    let row = &mut rom[policy..policy + 54];
+    row[1] = 0b111; // RPM mode with both fan-stop bits set.
+    row[5..13].copy_from_slice(&[0x42, 0, 0xbe, 0xff, 0x23, 0x2b, 10, 1]);
+    row[13..20].copy_from_slice(&[0, 2, 0x80, 0, 50, 50, 50]);
+    for (point, temperature) in [1u16, 2, 3].into_iter().enumerate() {
+        let start = 21 + 4 * point;
+        row[start..start + 2].copy_from_slice(&temperature.to_le_bytes());
+        row[start + 2..start + 4].copy_from_slice(&1100u16.to_le_bytes());
+    }
+    row[33..50].copy_from_slice(&[
+        0x23, 1, 0x34, 2, 0x78, 0x56, 0x34, 0x12, 0x21, 0x43, 0x65, 0x87, 0x65, 0x04, 3, 0, 0xff,
+    ]);
+    let write = |rom: &[u8], slot, out: &mut [u8; GV100_FAN_POLICY_SET_ROW_BYTES]| {
+        Vbios::new(rom, 0, 0x900, 0)
+            .unwrap()
+            .write_gv100_fan_policy_set_row(slot, out)
+    };
+
+    let mut out = [0xa5; GV100_FAN_POLICY_SET_ROW_BYTES];
+    let mut expected = [0u8; GV100_FAN_POLICY_SET_ROW_BYTES];
+    expected[0] = 1;
+    expected[5..7].copy_from_slice(&[3, 2]);
+    expected[8] = 200;
+    expected[0x1c..0x1e].copy_from_slice(&[10, 1]);
+    expected[0x44..0x46].copy_from_slice(&[1, 1]);
+    expected[0x60] = 0xff;
+    for (offset, value) in [
+        (0x10, 0x42u32),
+        (0x14, 0xffbe),
+        (0x18, 0x2b23),
+        (0x20, 1024),
+        (0x24, 4096),
+        (0x28, 16),
+        (0x2c, 32768),
+        (0x30, 1100),
+        (0x48, 2328),
+        (0x4c, 4512),
+        (0x50, 0x12345678),
+        (0x54, 0x87654321),
+        (0x58, 0x465),
+        (0x5c, 2929),
+    ] {
+        expected[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    assert_eq!(write(&rom, 31, &mut out), Some(()));
+    assert_eq!(out, expected);
+    rom[policy + 1] = 0b011;
+    expected[0x45] = 0;
+    assert_eq!(write(&rom, 31, &mut out), Some(()));
+    assert_eq!(out, expected);
+
+    for (field, bad) in [
+        (policy + 2, 1),    // cooler hole
+        (channel, 0),       // channel hole
+        (policy + 53, 255), // missing thermal reference
+        (policy + 49, 1),   // unresolved power topology reference
+        (policy + 25, 0),   // invalid second temperature
+    ] {
+        let saved = core::mem::replace(&mut rom[field], bad);
+        assert_eq!(write(&rom, 31, &mut out), None, "ROM byte {field:#x}");
+        assert_eq!(out, expected);
+        rom[field] = saved;
+    }
+    assert_eq!(write(&rom, 0, &mut out), None);
+    assert_eq!(out, expected);
 }
 
 #[test]
