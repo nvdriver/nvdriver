@@ -11445,6 +11445,15 @@ fn hshub_route_confirmed(
     if got_mask != expected_mask {
         return false;
     }
+    /* The runtime worker's peer-mask write is best-effort (its result is discarded), so a
+     * failed write must not confirm the route: when the peer-mask word is readable, this
+     * peer's bit must say NVLink exactly when the route does. An unreadable or sentinel
+     * word stays optional, as on the boards that do not implement it. */
+    if let Some(ec0) = snapshot.ec0 {
+        if ((ec0 & bit) != 0) != use_nvlink {
+            return false;
+        }
+    }
     let Some(hshub_ltcs) = hshub_read32_checked(eng, nvl::HSHUB_NUM_ACTIVE_LTCS) else {
         return false;
     };
