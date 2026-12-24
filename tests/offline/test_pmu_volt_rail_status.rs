@@ -145,14 +145,7 @@ fn staged_rail_claim_is_refused_at_unload_entry_and_after_remap() {
     assert!(io.rail_reads.is_empty());
     assert_eq!(io.bar2_bytes_written, writes);
 
-    let plan = v100_plan();
-    let mut bus = Quiet::new();
-    assert_eq!(
-        io.space.unmap(&mut bus, &plan, pmu_bar2::VA_START),
-        Ok(NvStatus::OK)
-    );
-    io.space.release().unwrap();
-    io.map_surface();
+    io.remap_surface();
     assert_eq!(io.space.surface_offset(), base);
     let current = io.space.claim_surface().unwrap();
     assert_ne!(current, claim);
@@ -168,6 +161,35 @@ fn staged_rail_claim_is_refused_at_unload_entry_and_after_remap() {
         Ok(())
     );
     assert_eq!(io.rail_reads, [(offset, ENTRY)]);
+}
+
+#[test]
+fn rail_claim_lost_during_the_command_refuses_the_readback() {
+    for loss in [ClaimLoss::Revoked, ClaimLoss::Remapped] {
+        let state = State::default();
+        let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let io = &mut PmuIo::started(&state, &rpc);
+        let base = io.space.surface_offset();
+        let claim = io.space.claim_surface().unwrap();
+        io.claim_loss_on_reply = Some(loss);
+
+        assert_eq!(
+            runtime_pmu_volt_rail_status(io, 0),
+            (0x85, None),
+            "{loss:?}: the readback must use the claim taken before staging"
+        );
+        assert!(io.rail_reads.is_empty(), "{loss:?}");
+        // The command itself completed, and the surface is still mapped at the
+        // same offset, so only the lost claim can have refused the readback.
+        assert_eq!(io.posts.len(), 1, "{loss:?}");
+        assert!(!io.held(), "{loss:?}");
+        assert!(base.is_some());
+        assert_eq!(io.space.surface_offset(), base, "{loss:?}");
+        match loss {
+            ClaimLoss::Revoked => assert_eq!(io.space.claim_surface(), None),
+            ClaimLoss::Remapped => assert_ne!(io.space.claim_surface().unwrap(), claim),
+        }
+    }
 }
 
 #[test]
@@ -237,6 +259,13 @@ enum Mode {
     ReplyWithClass(u8),
 }
 
+/// How the claim is lost once the reply is queued.
+#[derive(Clone, Copy, Debug)]
+enum ClaimLoss {
+    Revoked,
+    Remapped,
+}
+
 struct Post {
     seq: u8,
     command: [u8; 4],
@@ -268,6 +297,7 @@ struct PmuIo<'a, 'b> {
     fw_on_func: Option<(u8, u8)>,
     number: u16,
     copy_out_read_fails: bool,
+    claim_loss_on_reply: Option<ClaimLoss>,
 }
 
 // Standalone host fixture linked against non-test `libnv_rs_core.rlib`, which
@@ -357,6 +387,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             fw_on_func: None,
             number: 1,
             copy_out_read_fails: false,
+            claim_loss_on_reply: None,
         };
         io.map_surface();
         let init = init_message(command_bytes);
@@ -391,6 +422,16 @@ impl<'a, 'b> PmuIo<'a, 'b> {
         assert_eq!(space.map_begin(&mut bus, &plan), Ok(Ok(pmu_bar2::VA_START)));
         assert_eq!(space.map_finish(&mut bus, &plan), Ok(NvStatus::OK));
         space.surface_cpu_map(&mut bus, &plan).unwrap();
+    }
+
+    fn remap_surface(&mut self) {
+        assert_eq!(
+            self.space
+                .unmap(&mut Quiet::new(), &v100_plan(), pmu_bar2::VA_START),
+            Ok(NvStatus::OK)
+        );
+        self.space.release().unwrap();
+        self.map_surface();
     }
 
     fn surface_at(&self, off: u32, n: usize) -> Result<u32, NvStatus> {
@@ -603,6 +644,11 @@ impl Io for PmuIo<'_, '_> {
         }
         let seq = self.posts.last().unwrap().seq;
         self.enqueue_reply(seq);
+        match self.claim_loss_on_reply {
+            Some(ClaimLoss::Revoked) => self.space.revoke_surface_claims(),
+            Some(ClaimLoss::Remapped) => self.remap_surface(),
+            None => {}
+        }
         Ok(true)
     }
 
