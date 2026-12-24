@@ -990,6 +990,8 @@ struct nv_rs_kms_device {
 	u32 refcount;
 	u32 gpu_id;
 	u32 h_client;
+	bool perm_rm_inst_latched;
+	u32 perm_rm_inst;
 	bool rm_open;
 	/* The removal of the GPU instance this device was opened on has begun: set by kms_set_gpu_removing for a listed
 	 * device, or when the device is listed after a removal that began during its creation (kms_open_device,
@@ -9291,20 +9293,23 @@ EXPORT_SYMBOL(nv_rs_kms_semsurf_cancel_advances);
 
 /* The enumerated GPU whose RM deviceInstance is `rm_device_id`, asked through a
  * root client of its own because no device session exists before the open.
- * Matches stock 620.85.02 nvRmAllocDeviceEvo (.text+0x89567..0x8969a). */
-static bool kms_gpu_id_for_rm_instance(const u32 *gpu_ids, u32 count,
-				       u32 rm_device_id, u32 *out_gpu_id,
-				       bool *out_any_answered)
+ * Matches stock 620.85.02 nvRmAllocDeviceEvo (.text+0x89567..0x8969a).
+ *
+ * Returns 0 on match (`*out_gpu_id` set), -ENOENT when RM answered 0x00000205
+ * for at least one attached GPU without matching `rm_device_id`, -ENODATA when
+ * no GPU answered 0x00000205 (or 0 GPUs enumerated), and -EIO if allocating the
+ * temporary root client failed. */
+static int kms_gpu_id_for_rm_instance(const u32 *gpu_ids, u32 count,
+				      u32 rm_device_id, u32 *out_gpu_id)
 {
 	u32 h_client = 0;
 	u32 i;
 	bool any = false;
-	bool found = false;
 
-	if (out_any_answered)
-		*out_any_answered = false;
-	if (count == 0 || kms_rm_alloc_root(&h_client) != 0 || h_client == 0)
-		return false;
+	if (count == 0)
+		return -ENODATA;
+	if (kms_rm_alloc_root(&h_client) != 0 || h_client == 0)
+		return -EIO;
 	for (i = 0; i < count; i++) {
 		u32 inst = 0;
 
@@ -9312,15 +9317,13 @@ static bool kms_gpu_id_for_rm_instance(const u32 *gpu_ids, u32 count,
 			any = true;
 			if (inst == rm_device_id) {
 				*out_gpu_id = gpu_ids[i];
-				found = true;
-				break;
+				kms_rm_free(h_client, 0, h_client);
+				return 0;
 			}
 		}
 	}
 	kms_rm_free(h_client, 0, h_client);
-	if (out_any_answered)
-		*out_any_answered = any;
-	return found;
+	return any ? -ENOENT : -ENODATA;
 }
 
 static int kms_open_for_rm_device(u32 rm_device_id,
@@ -9329,7 +9332,7 @@ static int kms_open_for_rm_device(u32 rm_device_id,
 	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
 	u32 count;
 	u32 gpu_id = 0;
-	bool rm_answered = false;
+	int match_rc;
 
 	if (!out_dev)
 		return -EINVAL;
@@ -9340,11 +9343,14 @@ static int kms_open_for_rm_device(u32 rm_device_id,
 	 * paths key by (kms_grant_permissions) and the display session binds its
 	 * 0x0080 device to. Where RM answers for at least one GPU that number
 	 * decides; the enumeration index stands in only when RM does not answer
-	 * for any attached GPU (offline unit-test mocks). */
-	if (kms_gpu_id_for_rm_instance(gpu_ids, count, rm_device_id, &gpu_id,
-				       &rm_answered))
+	 * for any attached GPU (offline unit-test mocks). Root-client allocation
+	 * failure propagates rather than degrading into positional fallback. */
+	match_rc = kms_gpu_id_for_rm_instance(gpu_ids, count, rm_device_id, &gpu_id);
+	if (match_rc == 0)
 		return kms_open_device(gpu_id, out_dev);
-	if (!rm_answered && rm_device_id < count) {
+	if (match_rc != -ENOENT && match_rc != -ENODATA)
+		return match_rc;
+	if (match_rc == -ENODATA && rm_device_id < count) {
 		gpu_id = gpu_ids[rm_device_id];
 		return kms_open_device(gpu_id, out_dev);
 	}
@@ -9357,8 +9363,36 @@ static int kms_open_for_rm_device(u32 rm_device_id,
 }
 
 static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
-				     u32 rm_dev_id, u32 perm_type,
+				     u32 rm_dev_id, u32 gpu_id, u32 perm_type,
 				     const u8 *payload);
+
+/* Resolve and latch a KMS device's permission-table RM device key once so
+ * kms_grant_permissions and kms_revoke_permissions always address the exact
+ * same key across the lifetime of `dev`. */
+static int kms_device_perm_rm_inst(struct nv_rs_kms_device *dev, u32 *out_inst)
+{
+	u32 resolved = 0;
+	int rc;
+
+	if (!dev || !out_inst)
+		return -EINVAL;
+	if (smp_load_acquire(&dev->perm_rm_inst_latched)) {
+		*out_inst = READ_ONCE(dev->perm_rm_inst);
+		return 0;
+	}
+	rc = kms_resolve_rm_device_instance(dev->h_client, dev->gpu_id,
+					    &resolved, NULL);
+	if (rc != 0)
+		return rc;
+	mutex_lock(&nv_rs_modeset_owner_lock);
+	if (!dev->perm_rm_inst_latched) {
+		WRITE_ONCE(dev->perm_rm_inst, resolved);
+		smp_store_release(&dev->perm_rm_inst_latched, true);
+	}
+	*out_inst = dev->perm_rm_inst;
+	mutex_unlock(&nv_rs_modeset_owner_lock);
+	return 0;
+}
 
 static int kms_grant_permissions(struct nv_rs_kms_device *dev, u64 issuer_id,
 				 s32 fd, u32 dpy_id, u32 type)
@@ -9372,7 +9406,7 @@ static int kms_grant_permissions(struct nv_rs_kms_device *dev, u64 issuer_id,
 	 * on DRM_IOCTL_NVIDIA_GRANT_PERMISSIONS (NV_DRM_PERMISSIONS_TYPE_MODESET/SUB_OWNER). */
 	if (!dev || issuer_id == 0 || fd < 0 || (type != 2U && type != 3U))
 		return -EINVAL;
-	rc = kms_resolve_rm_device_instance(dev->h_client, dev->gpu_id, &rm_inst, NULL);
+	rc = kms_device_perm_rm_inst(dev, &rm_inst);
 	if (rc != 0)
 		return rc;
 	memset(payload, 0, sizeof(payload));
@@ -9384,7 +9418,8 @@ static int kms_grant_permissions(struct nv_rs_kms_device *dev, u64 issuer_id,
 	} else {
 		memcpy(payload, &eff_dpy, sizeof(eff_dpy));
 	}
-	return kms_publish_perm_grant_fd(fd, issuer_id, 1u, rm_inst, type, payload);
+	return kms_publish_perm_grant_fd(fd, issuer_id, 1u, rm_inst,
+					 dev->gpu_id, type, payload);
 }
 
 static int kms_revoke_permissions(struct nv_rs_kms_device *dev, u64 issuer_id,
@@ -9395,7 +9430,7 @@ static int kms_revoke_permissions(struct nv_rs_kms_device *dev, u64 issuer_id,
 
 	if (!dev || issuer_id == 0 || (type != 2U && type != 3U))
 		return -EINVAL;
-	rc = kms_resolve_rm_device_instance(dev->h_client, dev->gpu_id, &rm_inst, NULL);
+	rc = kms_device_perm_rm_inst(dev, &rm_inst);
 	if (rc != 0)
 		return rc;
 	mutex_lock(&nv_rs_modeset_owner_lock);
@@ -9645,6 +9680,7 @@ struct nv_rs_modeset_file {
 	struct mutex lock;
 	wait_queue_head_t event_wq;
 	atomic_t fd_role;
+	u32 grant_gpu_id;
 	u32 next_handle;
 	/* Client speaks the 620.73.04 NVKMS ABI; fixed by its first successful ALLOC_DEVICE
 	 * and kept until fd close, even after the last FREE_DEVICE. abi_committed is set
@@ -9967,7 +10003,7 @@ static void nv_rs_modeset_signal_unicast_file(struct file *ev_filp)
 }
 
 static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
-				     u32 rm_dev_id, u32 perm_type,
+				     u32 rm_dev_id, u32 gpu_id, u32 perm_type,
 				     const u8 *payload)
 {
 	struct file *filp;
@@ -9984,17 +10020,22 @@ static int kms_publish_perm_grant_fd(s32 fd, u64 owner_id, u32 owner_dev_handle,
 		return -EINVAL;
 	}
 	grant_f = filp->private_data;
-	if (atomic_cmpxchg(&grant_f->fd_role, NV_RS_FD_ROLE_FRESH, NV_RS_FD_ROLE_GRANT_PERM) !=
-	    NV_RS_FD_ROLE_FRESH) {
+	if (atomic_cmpxchg(&grant_f->fd_role, NV_RS_FD_ROLE_FRESH,
+			   NV_RS_FD_ROLE_RESERVING) != NV_RS_FD_ROLE_FRESH) {
 		fput(filp);
 		return -EINVAL;
 	}
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	rc = nv_rs_nvkms_perm_grant(owner_id, owner_dev_handle, rm_dev_id,
 				    (u64)(uintptr_t)grant_f, perm_type, payload, 0u);
-	mutex_unlock(&nv_rs_modeset_owner_lock);
-	if (rc)
+	if (rc == 0) {
+		grant_f->grant_gpu_id = gpu_id;
+		atomic_set(&grant_f->fd_role, NV_RS_FD_ROLE_GRANT_PERM);
+	} else {
+		grant_f->grant_gpu_id = 0U;
 		atomic_set(&grant_f->fd_role, NV_RS_FD_ROLE_FRESH);
+	}
+	mutex_unlock(&nv_rs_modeset_owner_lock);
 	fput(filp);
 	return rc;
 }
@@ -10021,6 +10062,8 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	u32 num_disps = 0;
 	bool abi_620;
 	bool mixed_abi;
+	bool gpu_conflict = false;
+	u32 new_gpu_id;
 	size_t reply_len;
 	u8 *zeros;
 	u32 i;
@@ -10064,20 +10107,27 @@ static long nv_rs_modeset_alloc_device(struct nv_rs_modeset_file *f,
 	}
 
 	abi_620 = strncmp(req.version_string, "620.", 4) == 0;
+	new_gpu_id = kms_dev ? kms_dev->gpu_id : 0U;
 	mutex_lock(&f->lock);
 	for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
 		if (!f->devices[i].in_use) {
-			slot = &f->devices[i];
+			if (!slot)
+				slot = &f->devices[i];
+			continue;
+		}
+		if (f->devices[i].rm_device_id == req.rm_device_id &&
+		    f->devices[i].gpu_id != new_gpu_id) {
+			gpu_conflict = true;
 			break;
 		}
 	}
 	mixed_abi = (f->abi_committed || f->abi_replies) && f->abi_620 != abi_620;
-	if (!slot || mixed_abi) {
+	if (!slot || mixed_abi || gpu_conflict) {
 		mutex_unlock(&f->lock);
 		kfree(conns);
 		if (kms_dev)
 			kms_close_device(kms_dev);
-		return mixed_abi ? -EINVAL : -ENOSPC;
+		return (mixed_abi || gpu_conflict) ? -EINVAL : -ENOSPC;
 	}
 	/* The GPU's removal may have begun since the open: it marks the GPU before it walks the files under their
 	 * locks, so either it finds this slot below or this sees the mark and does not publish the device. */
@@ -11618,10 +11668,13 @@ static long nv_rs_modeset_grant_permissions(struct nv_rs_modeset_file *f,
 					    (u64)(uintptr_t)grant_f, perm_type, req_buf + 0x0c,
 					    via_sub_owner ? 1u : 0u);
 	}
-	if (rc == 0)
+	if (rc == 0) {
+		grant_f->grant_gpu_id = dev->gpu_id;
 		atomic_set(&grant_f->fd_role, NV_RS_FD_ROLE_GRANT_PERM);
-	else
+	} else {
+		grant_f->grant_gpu_id = 0U;
 		atomic_set(&grant_f->fd_role, NV_RS_FD_ROLE_FRESH);
+	}
 	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
 	fput(filp);
@@ -11635,6 +11688,7 @@ static long nv_rs_modeset_acquire_permissions(struct nv_rs_modeset_file *f,
 	struct file *filp;
 	struct nv_rs_modeset_file *grant_f;
 	u32 rm_device_id = 0;
+	u32 grant_gpu_id = 0;
 	u32 dev_handle = 0;
 	u32 perm_type = 0;
 	u64 pending_token = 0;
@@ -11664,6 +11718,7 @@ static long nv_rs_modeset_acquire_permissions(struct nv_rs_modeset_file *f,
 
 	memset(reply, 0, sizeof(reply));
 	mutex_lock(&nv_rs_modeset_owner_lock);
+	grant_gpu_id = grant_f->grant_gpu_id;
 	rc = nv_rs_nvkms_perm_grant_rm_dev((u64)(uintptr_t)grant_f, &rm_device_id);
 	if (rc) {
 		mutex_unlock(&nv_rs_modeset_owner_lock);
@@ -11672,7 +11727,9 @@ static long nv_rs_modeset_acquire_permissions(struct nv_rs_modeset_file *f,
 	}
 	mutex_lock(&f->lock);
 	for (i = 0; i < NV_RS_KMS_MAX_DEVICES_PER_FILE; i++) {
-		if (f->devices[i].in_use && f->devices[i].rm_device_id == rm_device_id) {
+		if (f->devices[i].in_use &&
+		    f->devices[i].rm_device_id == rm_device_id &&
+		    f->devices[i].gpu_id == grant_gpu_id) {
 			dev_handle = f->devices[i].handle;
 			break;
 		}
