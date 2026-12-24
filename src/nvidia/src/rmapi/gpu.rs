@@ -3371,10 +3371,10 @@ impl GpuFacts {
         )?;
         (!profile.id.is_kepler()).then_some(profile)
     }
-    /// The voltage a GV100's rail PWM is set to. Its images have no table for `vbios_volt_pwm`.
+    /// The voltage a GV100's rail PWM is set to, 0 (hwmon shows none) if it cannot be read.
     pub fn gv100_rail_pwm_uv(&self, rd: impl Fn(u64) -> u32) -> Option<u32> {
         let uv = || crate::gpu::gv100_p0_boost::vid_pwm_to_rail_uv(rd(0x2_0340), rd(0x2_0344));
-        self.is_gv100().then(uv).flatten()
+        self.is_gv100().then(|| uv().unwrap_or(0))
     }
     /// The chip the commands of this module were established for (`GV100`, `0x140:0`).
     pub fn is_gv100(&self) -> bool {
