@@ -1283,6 +1283,10 @@ static bool nv_rs_dmabuf_wait_idle(struct dma_buf *dmabuf, struct nv_rs_dmabuf_p
 #else
     left = dma_resv_wait_timeout(dmabuf->resv, true, false, timeout);
 #endif
+    /* An expired fence wait is an incomplete drain even when no mapping is left: the
+     * caller must not treat the export as retired and wait again without a bound. */
+    if (left == 0)
+        return false;
     while (READ_ONCE(priv->mapped) != 0) {
         long slice = min_t(long, left, 10 * HZ);
 
@@ -1348,6 +1352,7 @@ static bool nv_rs_dmabuf_revoke_all(struct pci_dev *pdev,
     resource_size_t bar1_start = 0;
     LIST_HEAD(revoking);
     bool complete = true;
+    unsigned long drain_deadline;
     int seq;
 
     if (scope == NV_RS_DMABUF_REVOKE_BAR1_ABOVE)
@@ -1405,12 +1410,16 @@ static bool nv_rs_dmabuf_revoke_all(struct pci_dev *pdev,
         priv->revoke_invalidated = true;
     }
 
-    /* The references held keep release away from priv->list until the dma_buf_put below. */
+    /* The references held keep release away from priv->list until the dma_buf_put below.
+     * One drain budget covers every export of a dynamic-BAR1 revoke, so several stalled
+     * importers cannot multiply the runtime stop's wait. */
+    drain_deadline = jiffies + NV_RS_DMABUF_REVOKE_DRAIN_JIFFIES;
     list_for_each_entry_safe(priv, tmp, &revoking, list) {
         struct dma_buf *dmabuf = priv->dmabuf;
 
         if (scope == NV_RS_DMABUF_REVOKE_DYN_BAR1 &&
-            !nv_rs_dmabuf_wait_idle(dmabuf, priv, NV_RS_DMABUF_REVOKE_DRAIN_JIFFIES)) {
+            !nv_rs_dmabuf_wait_idle(dmabuf, priv,
+                                    max_t(long, (long)(drain_deadline - jiffies), 0))) {
             /* Incomplete retirement: an importer may still reach the memory through the BAR1
              * window. Keep the export, its pins and its placement on the live list (a later
              * revoke or the importer's release completes it), release the reference taken
