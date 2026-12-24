@@ -2444,6 +2444,10 @@ pub fn thermal_event_temp_for_gpu(
     gpu: &crate::rmapi::gpu::GpuFacts,
     params: &mut [u8],
 ) -> NvStatus {
+    if matches!(gpu.arch()[0], 0x110 | 0x120) {
+        let limits = gpu.maxwell_thermal_limits.as_ref();
+        return super::maxwell_therm::event_temperature(limits, params);
+    }
     if params.len() < 24 {
         return status::INVALID_PARAM_STRUCT;
     }

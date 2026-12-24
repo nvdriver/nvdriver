@@ -670,17 +670,20 @@ pub(crate) unsafe fn ga10x_rusd_hwmon_sample(
 
 // SAFETY: These signatures match the kernel C adapters. Each call must satisfy the adapter's contract.
 unsafe extern "C" {
+    #[cfg(not(test))]
     fn nv_rs_hwmon_update_sample(
         gpu_id: u32,
         sample: *const nv_rs_core::gpu::hwmon_telemetry::HwmonSample,
     );
     fn nv_rs_hwmon_set_limits(gpu_id: u32, power_cap_mw: u32, temp_max_c: u32, temp_crit_c: u32);
+    #[cfg(not(test))]
     fn nv_rs_hwmon_mark_polled(gpu_id: u32);
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_mem_clk(gpu_id: u32);
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_volt(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
+    #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_rmapi_set_laptop_tgp_status(
         gpu_id: u32,
         state: u8,
@@ -5857,13 +5860,11 @@ pub(crate) unsafe fn update_live_telemetry(
                 None
             };
         }
-        let mut cur_gpc_khz = None;
-        if matches!(f.arch()[0], 0x110 | 0x120) {
+        let cur_gpc_khz = if matches!(f.arch()[0], 0x110 | 0x120) {
             let clocks = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|off| {
                 let mut v = 0;
                 (nv_rs_pci_read32(pci, u64::from(off), &mut v) == 0).then_some(v)
             });
-            cur_gpc_khz = clocks.gpc_khz;
             if let Some(khz) = clocks.gpc_khz {
                 f.live_gpc_khz = khz;
             }
@@ -5876,12 +5877,13 @@ pub(crate) unsafe fn update_live_telemetry(
             if let Some(khz) = clocks.nvd_khz {
                 f.live_nvd_khz = khz;
             }
+            clocks.gpc_khz
         } else {
             let read_nafll_khz = |reg: u64| -> Option<u32> {
                 nv_rs_core::gpu::nafll_clock::decode_nafll_khz(f.boot0, rd(reg))
             };
-            cur_gpc_khz = read_nafll_khz(0x13_2a58);
-            if let Some(khz) = cur_gpc_khz {
+            let gpc_khz = read_nafll_khz(0x13_2a58);
+            if let Some(khz) = gpc_khz {
                 f.live_gpc_khz = khz;
             }
             if let Some(khz) = read_nafll_khz(0x13_6458) {
@@ -5902,7 +5904,8 @@ pub(crate) unsafe fn update_live_telemetry(
                     f.live_nvd_khz = khz;
                 }
             }
-        }
+            gpc_khz
+        };
         let mut mclk_state = nv_rs_core::gpu::telemetry_validity::State::Unread;
         let mut invalidate_hwmon_mem_clk = false;
         if mclk_khz >= 400_000 {
@@ -5995,7 +5998,7 @@ pub(crate) unsafe fn update_live_telemetry(
             f.live_power_mw = 0;
         }
         #[cfg(test)]
-        let _ = (invalidate_hwmon_mem_clk, invalidate_hwmon_volt);
+        let _ = (invalidate_hwmon_mem_clk, invalidate_hwmon_volt, bar0_ok, cur_gpc_khz);
         #[cfg(not(test))]
         let sample = {
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
@@ -6319,6 +6322,11 @@ pub(crate) unsafe fn activate_legacy_runtime(
             } else {
                 None
             };
+            facts.maxwell_thermal_limits =
+                nv_rs_core::rmapi::maxwell_therm::MaxwellThermalLimits::read(
+                    facts.arch()[0],
+                    try_rd,
+                );
             refresh_live_pcie_link_caps(facts, pci);
             populate_live_inforom(pci, &mut facts.props);
             legacy_uuid = facts.uuid;
@@ -6499,6 +6507,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                 facts.gv100_gr_static_info_loaded = false;
                 facts.video = None;
                 facts.gp104_topology = None;
+                facts.maxwell_thermal_limits = None;
             }
             clear_live_fan_slot(facts, gpu_id);
             nv_rs_rmapi_node_unlock();

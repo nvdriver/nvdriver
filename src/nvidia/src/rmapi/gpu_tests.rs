@@ -17390,6 +17390,78 @@ fn p106_090_thermal_thresholds_match_stock_and_gv100_is_unchanged() {
     }
 }
 
+/// Expected replies: stock 580.178.04 (`_nv016237rm`) executed offline for GM107 with the register
+/// words of a stock trace of a GTX 750 Ti. Its `nvidia-smi` shows 101 C (shutdown, event 3) and
+/// 96 C (slowdown, the lowest of events 5 and 6).
+#[test]
+fn maxwell_thermal_limits_match_stock() {
+    use crate::rmapi::{gpu::CMD_THERMAL_EVENT_TEMP, maxwell_therm::MaxwellThermalLimits};
+    const WORDS: [u32; 6] = [0x1e65, 0xf7, 0x0e63, 0x0260, 0x5d, 0x58]; // 0x2070c to 0x20720
+    let read = |architecture, enabled: u32, words: [u32; 6]| {
+        MaxwellThermalLimits::read(architecture, |offset| match offset {
+            0x2_0798 => Some(enabled),
+            0x2_070c..=0x2_0720 => Some(words[(offset as usize - 0x2_070c) / 4]),
+            _ => panic!("{offset:#x}"),
+        })
+    };
+    // The request is all 0xaa, except the event and the two words that ask for a sensor offset.
+    let ask = |sub: &mut Gp100Subdevice, event: u8, offset: u8, state: u8| {
+        let mut params = std::vec![0xaau8; 24];
+        (params[0], params[8], params[0x14]) = (event, offset, state);
+        let sent = params.clone();
+        let rc = sub.control(CMD_THERMAL_EVENT_TEMP, &mut params);
+        if rc != 0 {
+            assert_eq!(
+                (rc, &params),
+                (status::NOT_SUPPORTED.0, &sent),
+                "{event:#x}"
+            );
+            return None;
+        }
+        for kept in [0..4, 8..12, 20..24] {
+            assert_eq!(params[kept.clone()], sent[kept], "{event:#x}");
+        }
+        Some([4, 0xc, 0x10].map(|at| word(&params, at)))
+    };
+    // GTX 750 Ti (GM107), Tesla M60 (GM204): the same stock functions.
+    for (boot0, pci) in [(0x1170_00a2, 0x1380_10de), (0x1240_00a1, 0x13f2_10de)] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let architecture = sub.facts().arch()[0];
+        for event in 0..=u8::MAX {
+            assert_eq!(ask(&mut sub, event, 0, 0), None, "not read: {event:#x}");
+        }
+        sub.facts().maxwell_thermal_limits = read(architecture, 0x268, WORDS);
+        for event in 0..=u8::MAX {
+            let want = match event {
+                3 => Some([0x6500, 0x10, 0x100]),
+                5 => Some([0x6300, 0x20, 0x100]),
+                6 => Some([0x6000, 0x80, 0x100]),
+                _ => None, // Events 4, 7 and 8 have a word, but are not enabled
+            };
+            assert_eq!(ask(&mut sub, event, 0, 0), want, "{pci:#x} {event:#x}");
+        }
+        // With a sensor offset (SD-147).
+        assert_eq!(ask(&mut sub, 6, 1, 0), None);
+        assert_eq!(ask(&mut sub, 6, 0, 1), None);
+        // The enable word decides. Set by hand, also for stock: 7 is enabled and 5 is not.
+        sub.facts().maxwell_thermal_limits = read(architecture, 0x1d8, WORDS);
+        assert_eq!(ask(&mut sub, 5, 0, 0), None);
+        assert_eq!(ask(&mut sub, 7, 0, 0), Some([0x5d00, 0x100, 0x100]));
+        // A fault word, a lost GPU and an empty register are not a temperature.
+        let words = [0xbadf_1100, 0xf7, u32::MAX, 0, 0x5d, 0x58];
+        sub.facts().maxwell_thermal_limits = read(architecture, 0x268, words);
+        for event in [3, 5, 6] {
+            assert_eq!(ask(&mut sub, event, 0, 0), None, "{event}");
+        }
+        assert_eq!(read(architecture, 0xbadf_1100, WORDS), None);
+        assert_eq!(read(architecture, u32::MAX, WORDS), None);
+        assert_eq!(MaxwellThermalLimits::read(architecture, |_| None), None);
+    }
+    for architecture in [0x130, 0x140, 0x160] {
+        assert_eq!(read(architecture, 0x268, WORDS), None);
+    }
+}
+
 /// `0x20808546` decodes live `NV_THERM` hardware registers (`0x20054`, `0x204a0`, `0x2070c`,
 /// `0x20714`, `0x20718`) on Pascal/Volta matching `_nv016237rm` + `_nv058936rm`/`_nv059341rm`
 /// + `_nv059331rm`/`_nv059081rm` + `_nv059358rm`/`_nv059359rm`.
