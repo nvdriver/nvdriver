@@ -2861,8 +2861,8 @@ pub fn route_control_copyback(
 }
 
 /// Returns `true` when a reply's parameters are copied back although the control failed. Stock does so for the
-/// controls exported with `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (0x800), whatever the status (`rpcRmApiControl_GSP`,
-/// 580.178.04 `rpc.c:11064`; `control.c:315`). Of those, 580.178.04 and 620.85.02 `g_disp_objs_nvoc.c` list:
+/// controls exported with `RMCTRL_FLAGS_COPYOUT_ON_ERROR` (0x800), whatever the status (580.178.04 `rpc.c:11064`;
+/// `control.c:315`). Of those, 580.178.04 and 620.85.02 `g_disp_objs_nvoc.c` list:
 /// - `NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE` (`0x0073_0108`, flags 0x848): `retryTimeMs`;
 /// - `NV0073_CTRL_CMD_DP_AUXCH_CTRL` (`0x0073_1341`, 0x844): `retryTimeMs`, `replyType`, `size`;
 /// - `NV0073_CTRL_CMD_DP_CTRL` (`0x0073_1343`, 0x844) and `NV0073_CTRL_CMD_DP2X_LINK_TRAINING_CTRL`

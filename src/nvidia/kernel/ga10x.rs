@@ -7266,7 +7266,7 @@ mod tests {
             (dp_ctrl, generic, reply.len(), true),
             (dp_ctrl, generic, reply.len() - 1, false),
             (dp_ctrl, unsupported, reply.len(), false),
-            (0x2080_0102, generic, reply.len(), false),
+            (0x0073_1365, generic, reply.len(), false),
         ] {
             reply[12..16].copy_from_slice(&st.to_le_bytes());
             let mut params = [0x11u8; 28];
