@@ -55,15 +55,15 @@ fi
 # lock keeps the other desktop scripts out, not the package manager or a build, and a file replaced or removed after
 # this point must change neither what was checked nor what is installed, loaded or restored. nvidia_rs.ko and the
 # bridge come from the repository build when present (they replace the installed ones), else from the installed ones.
+NV_RS_RUNNING_BRIDGE=/run/nvidia-rs-running-bridge.ko
 STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
 # The copies written beside the installed modules (nv_rs_staged) go on every exit too: a failed write must not leave a
 # finished copy filling the modules' filesystem. The previous nvidia_rs.ko nv_rs_publish_pair keeps (nv_rs_pair_keep)
 # is not one of them: it goes only once the installed pair is whole again, which nv_rs_publish_pair sees to. The
 # desktop lock is held until the trap has run.
-# So does the copy of the running bridge being written to /run (its .new file, once NV_RS_RUNNING_BRIDGE is set),
-# not the finished one.
+# Set the path before installing the trap: even early failures must ignore an inherited cleanup path.
 trap 'rm -f -- "$(nv_rs_staged "${MOD_DIR}/nvidia_rs.ko")" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bridge.ko")" \
-    ${NV_RS_RUNNING_BRIDGE:+"${NV_RS_RUNNING_BRIDGE}.new"}
+    "${NV_RS_RUNNING_BRIDGE}.new"
     rm -rf -- "${STAGE}"; nv_rs_show_log' EXIT
 stage_module() { # stage_module SRC [NAME]: prints the private copy's path (NAME, else SRC's); fails when SRC is
     # missing or cannot be copied
@@ -112,7 +112,6 @@ fi
 # A teardown that failed after the pair was replaced and then put the old core's own bridge back left that bridge
 # running beside a newer installed one: its copy is kept in /run (NV_RS_RUNNING_BRIDGE, gone at the next boot, as the
 # running modules are), so the next reload still holds the bridge it would restore.
-NV_RS_RUNNING_BRIDGE=/run/nvidia-rs-running-bridge.ko
 if [ -d /sys/module/nvidia_rs_modeset_bridge ] && [ -f "${NV_RS_RUNNING_BRIDGE}" ] &&
     { [ -z "${OLD_BRIDGE_KO}" ] || ! nv_rs_module_runs_file nvidia_rs_modeset_bridge "${OLD_BRIDGE_KO}"; } &&
     nv_rs_module_runs_file nvidia_rs_modeset_bridge "${NV_RS_RUNNING_BRIDGE}"; then

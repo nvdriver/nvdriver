@@ -72,9 +72,9 @@ class ModuleRunsFileTests(unittest.TestCase):
             subprocess.run(["objcopy", f"--dump-section=.note.gnu.build-id={notes / '.note.gnu.build-id'}",
                             work / "loaded.ko", work / "scratch.o"], check=True)
             script = (f"source {ROOT / 'tools/desktop_release.sh'}\n"
-                      f"nv_rs_module_runs_file {module} {work / 'file.ko'}\n")
+                      f"nv_rs_module_runs_file {module} {work / 'file.ko'} {work / 'sys'}\n")
             return subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin",
-                                  "NV_RS_SYS_MODULE": str(work / "sys")},
+                                  "NV_RS_SYS_MODULE": str(work / "absent")},
                                   capture_output=True, text=True, timeout=10).returncode
 
     def test_the_same_build_runs(self):
@@ -278,8 +278,9 @@ class PublishPairTests(unittest.TestCase):
             self.assertIn(path, trap)
         # the kept core goes only through nv_rs_publish_pair, once the installed pair is whole again
         self.assertNotIn("nv_rs_pair_keep", trap)
-        # the /run copy being written goes too, also before its path is set; the finished copy stays
-        self.assertIn('${NV_RS_RUNNING_BRIDGE:+"${NV_RS_RUNNING_BRIDGE}.new"}', trap)
+        # An inherited path must never become a root cleanup target, even on an early exit.
+        self.assertLess(source.index("NV_RS_RUNNING_BRIDGE=/run/"), source.index("trap 'rm -f -- "))
+        self.assertIn('"${NV_RS_RUNNING_BRIDGE}.new"', trap)
         self.assertNotIn('"${NV_RS_RUNNING_BRIDGE}" ', trap)
 
     def test_the_reload_warns_about_an_installed_pair_left_apart_before_any_change(self):
