@@ -2837,13 +2837,13 @@ fn a_replacing_share_reuses_the_slot_of_the_list_it_clears() {
         server.share_resource(&owner, root, 0x101, b, 3, 0, ACCESS_DUP_OBJECT),
         status::OK
     );
-    let slots = server.share_policies.len();
+    let slots = server.share_policy_slots();
     for dst in [c, b, c] {
         assert_eq!(
             server.share_resource(&owner, root, 0x101, dst, 3, 0, ACCESS_DUP_OBJECT),
             status::OK
         );
-        assert_eq!(server.share_policies.len(), slots);
+        assert_eq!(server.share_policy_slots(), slots);
         assert!(server.may_dup_from(&stranger, dst, root, 0x101));
         assert!(!server.may_dup_from(&stranger, if dst == b { c } else { b }, root, 0x101));
     }

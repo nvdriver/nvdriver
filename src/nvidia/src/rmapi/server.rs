@@ -1263,6 +1263,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         (!resource.invalidated).then_some(resource.instance_id)
     }
 
+    /// The slots of the resources' share-policy slab, live or free (tests: what a share allocates).
+    #[cfg(test)]
+    pub(crate) fn share_policy_slots(&self) -> usize {
+        self.share_policies.len()
+    }
     /// The share policies recorded for a client by 0xd04.
     pub fn share_list(&self, client: u32) -> Option<&ShareList> {
         let slot = self.client_slot(client)?;
