@@ -128,7 +128,7 @@ const _: () = assert!(core::mem::size_of::<PendingModeset>() == 48);
 /// Deferred `NV01_EVENT_KERNEL_CALLBACK` (`0x78`) / `EX` (`0x7e`) invocation decoded from
 /// GSP `EVENT_POST_EVENT` (`0x1003`) or GA10x display `AWAKEN`/`WIN_SEM`/`RG_SEM` interrupts
 /// under `nv_rs_rmapi_lock` and invoked after lock release.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) struct PendingKernelCb {
     pub gpu: u32,
     pub client: u32,
@@ -277,6 +277,8 @@ const MSI_REARM: u32 = 0x0008_8704;
 const GSP_IRQSCLR: u32 = 0x11_0004;
 const GSP_IRQSTAT: u32 = 0x11_0008;
 const GSP_INTR_RETRIGGER: u32 = 0x11_03e8;
+/// The `NV_PFALCON_FALCON_IRQSTAT` bits of the GSP that the host services: SWGEN0 (0x40) | HALT (0x10).
+const GSP_IRQ_HOST_BITS: u32 = 0x50;
 /// NVDisplay v04_01..v05_04 low-latency interrupt registers (verified in `ogkm-620.85.02`
 /// `v03_00`/`v04_01`/`v05_01`/`v05_02` `dev_disp.h` and `kern_disp*.c`/`kernel_head*.c`):
 /// - `0x611800 + 4*head`: `NV_PDISP_FE_EVT_STAT_HEAD_TIMING(head)` (W1C clear; `kheadResetPendingLastData_v03_00`,
@@ -430,8 +432,20 @@ impl<const N: usize> VblankEdgeTable<N> {
     ///
     /// The number is taken once the entry has no count in flight: a count of the entry's previous GPU that found it
     /// before that GPU gave it back has then written its number, which is not above the one returned. The wait is
-    /// for hard-IRQ code a few atomic operations long; a count on this CPU cannot be in flight here, since it would
-    /// have finished before this code resumed.
+    /// for interrupt code a few atomic operations long. Without PREEMPT_RT the count runs in hard-IRQ context, so a
+    /// count on this CPU cannot be in flight here: it finished before this code resumed.
+    ///
+    /// PREEMPT_RT: the top half (`nv_rs_irq_top`, requested without `IRQF_NO_THREAD`) runs as a forced IRQ thread,
+    /// and its `spin_lock_irqsave` does not disable preemption there. A registration caller that preempts that
+    /// thread on the same CPU between `begin_count` and `finish_count` spins here until the thread runs again. What
+    /// decides is the caller's effective priority: its own policy, or a priority inherited while it holds the RM API
+    /// node lock (`nv_rs_rmapi_lock`, a `struct mutex`, which inherits priority on PREEMPT_RT) and a higher-priority
+    /// task waits for that lock. With the default policies and no real-time task using the RM API, the caller is
+    /// `SCHED_OTHER` and the IRQ thread `SCHED_FIFO`, so the thread is scheduled ahead of it and the wait ends. A
+    /// caller whose effective priority is above the IRQ thread's, by its own policy or inherited from a real-time
+    /// waiter on the node lock, keeps the thread off this CPU and spins. A setup that runs RM API clients at a
+    /// real-time priority above the IRQ thread's needs this wait in a form that lets the counting thread finish
+    /// (e.g. sleeping until the count drops) without giving up the stale-edge exclusion above.
     fn arm(&self, gpu_id: u32, head: u32) -> Option<u64> {
         if head >= MAX_DISP_HEADS {
             return None;
@@ -812,23 +826,11 @@ impl Events {
         self.win_sem_pending.swap(0, Ordering::AcqRel)
     }
 
-    pub(crate) fn requeue_win_sem(&self, bits: u32) {
-        if bits != 0 {
-            self.win_sem_pending.fetch_or(bits, Ordering::AcqRel);
-        }
-    }
-
     pub(crate) fn take_rg_sem(&self, head: usize) -> u32 {
         if head < self.rg_sem_pending.len() {
             self.rg_sem_pending[head].swap(0, Ordering::AcqRel)
         } else {
             0
-        }
-    }
-
-    pub(crate) fn requeue_rg_sem(&self, head: usize, bits: u32) {
-        if head < self.rg_sem_pending.len() && bits != 0 {
-            self.rg_sem_pending[head].fetch_or(bits, Ordering::AcqRel);
         }
     }
 
@@ -1020,9 +1022,32 @@ impl<const N: usize> KcbQueue<N> {
         self.queue_with_reserve(cb, 0)
     }
 
+    /// Like [`Self::queue`], but an identical callback that still waits in the ring is enough:
+    /// it runs after this call, so its listener sees the new event too. A caller that userspace
+    /// can repeat without limit thus holds one slot per listener.
+    pub(crate) fn queue_once(&self, cb: PendingKernelCb) -> bool {
+        // One lock hold for the search and the push: two callers cannot both miss.
+        let guard = self.lock_kcb();
+        let tail = self.tail.load(Ordering::Relaxed);
+        let mut idx = self.head.load(Ordering::Relaxed);
+        while idx != tail {
+            // SAFETY: every access to a slot between `head` and `tail` holds `lock_kcb`.
+            if unsafe { *self.ring[(idx as usize) % N].get() } == cb {
+                return true;
+            }
+            idx = idx.wrapping_add(1);
+        }
+        self.push_unreserved(&guard, cb, 0)
+    }
+
     /// Queues `cb` into unreserved capacity while leaving at least `reserve` unreserved slots.
     pub(crate) fn queue_with_reserve(&self, cb: PendingKernelCb, reserve: usize) -> bool {
-        let _guard = self.lock_kcb();
+        let guard = self.lock_kcb();
+        self.push_unreserved(&guard, cb, reserve)
+    }
+
+    /// [`Self::queue_with_reserve`] for a caller that holds `lock_kcb` (`_guard`).
+    fn push_unreserved(&self, _guard: &KcbLockGuard<'_>, cb: PendingKernelCb, reserve: usize) -> bool {
         if self.stopped.load(Ordering::Acquire) {
             return false;
         }
@@ -1137,7 +1162,11 @@ impl<const N: usize> KcbQueue<N> {
                     } else if cb.class == nv_rs_core::rmapi::event::CLASS_KERNEL_CALLBACK_EX {
                         let f: extern "C" fn(*mut c_void, *mut c_void, u32, u32, u32) =
                             core::mem::transmute(cb.callback_fn as usize);
-                        let mut ev_buf = cb.ev_data;
+                        // NULL only where stock passes none (`osNotifyEvent`, a list notification without event
+                        // data); a GSP-RM list post always has words (see `deliver_gsp_post`). The words past
+                        // `ev_data_words` are zero, and the buffer holds an `NvNotification` (16 bytes, read by
+                        // `FrameLockEvent`) so no callback read leaves it.
+                        let mut ev_buf = [cb.ev_data[0], cb.ev_data[1], 0, 0];
                         let ev_ptr = if cb.ev_data_words != 0 {
                             ev_buf.as_mut_ptr().cast::<c_void>()
                         } else {
@@ -1338,7 +1367,7 @@ impl Ga10xTopBus for EventsTopBus<'_> {
         // `kflcnIntrRetrigger_GA100` on Ampere+, no-op on Turing per `g_kernel_falcon_nvoc.c:645-649`).
         let stat = rd(self.e.pci, GSP_IRQSTAT);
         if stat != u32::MAX {
-            let ack = stat & 0x50; // SWGEN0 (0x40) | HALT (0x10)
+            let ack = stat & GSP_IRQ_HOST_BITS;
             if ack != 0 {
                 self.e.unhandled_gsp.store(0, Ordering::Relaxed);
                 wr(self.e.pci, GSP_IRQSCLR, ack);
@@ -1672,6 +1701,19 @@ pub(crate) fn arm(g: &mut Ga10xGpu) -> bool {
     let rc = unsafe { nv_rs_irq_arm(irq) };
     if rc == 0 {
         e.armed.store(true, Ordering::Release);
+        // The interrupts go on at the first event, long after GSP-RM booted, and by then the Falcon's SWGEN0
+        // is already set (seen as IRQSTAT 0x40 on GA106). The source is edge triggered
+        // (`kgspService_TU102`: "Clear edge triggered interrupt BEFORE ... servicing it"), so a bit that is
+        // already set sends nothing more: no GSP interrupt arrives, and what GSP-RM posts waits in its
+        // queue for the next RPC. Have the engine send it again, as the service routine does after an
+        // acknowledge (`kflcnIntrRetrigger_GA100`); the handler then acknowledges and drains.
+        let stat = rd(g.pci, GSP_IRQSTAT);
+        if e.vec[SLOT_GSP] != u32::MAX
+            && stat != u32::MAX
+            && e.msi_policy.should_retrigger_gsp(stat & GSP_IRQ_HOST_BITS)
+        {
+            wr(g.pci, GSP_INTR_RETRIGGER, 1);
+        }
     } else {
         e.on.store(false, Ordering::Release);
     }
@@ -2743,5 +2785,53 @@ mod tests {
             order.borrow().as_slice(),
             &["modeset", "post_try_ebusy", "modeset", "post_ok", "modeset"]
         );
+    }
+
+    /// Callers that hold no common lock still take one slot for one listener: in every round all
+    /// of them succeed and the ring holds exactly one callback, the one they queued.
+    #[test]
+    fn queue_once_takes_one_slot_for_concurrent_callers() {
+        static RING: KcbQueue<8> = KcbQueue::new();
+        const CALLERS: u32 = 4;
+        const ROUNDS: u32 = 5_000;
+        let barrier = std::sync::Barrier::new(CALLERS as usize);
+        // Asserted after the threads end: a panic between two barrier waits would block the rest.
+        let accepted = AtomicU32::new(0);
+        let exactly_one = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..CALLERS {
+                scope.spawn(|| {
+                    for round in 0..ROUNDS {
+                        // New data each round: a callback left from an earlier one cannot count.
+                        let cb = PendingKernelCb {
+                            gpu: 1,
+                            client: 2,
+                            class: 0x78,
+                            h_event: 3,
+                            data: round,
+                            status: 0,
+                            callback_fn: 4,
+                            callback_arg: 5,
+                            ev_data: [0; 2],
+                            ev_data_words: 0,
+                        };
+                        barrier.wait();
+                        accepted.fetch_add(RING.queue_once(cb).into(), Ordering::Relaxed);
+                        if barrier.wait().is_leader() {
+                            let head = RING.head.load(Ordering::Relaxed);
+                            let tail = RING.tail.load(Ordering::Relaxed);
+                            // SAFETY: the other callers wait at the next barrier, so no other
+                            // thread accesses the ring.
+                            let queued = unsafe { *RING.ring[head as usize % 8].get() };
+                            let one = tail.wrapping_sub(head) == 1 && queued == cb;
+                            exactly_one.fetch_add(one.into(), Ordering::Relaxed);
+                            RING.head.store(tail, Ordering::Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+        assert_eq!(accepted.into_inner(), CALLERS * ROUNDS);
+        assert_eq!(exactly_one.into_inner(), ROUNDS);
     }
 }

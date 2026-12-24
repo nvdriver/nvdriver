@@ -1514,8 +1514,17 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_address_space_create(
             Ok((handle, info)) => {
                 if let Some((gpu_id, _bar0)) = iface.device_hw_ids(device) {
                     if gpu_id != 0 {
-                        if let Some((pde3, pde0, lifetime)) = crate::rmapi_node::uvm_hw_create_vas(gpu_id) {
-                            iface.set_vas_hw_pdb(handle, pde3, pde0, lifetime);
+                        match crate::rmapi_node::uvm_hw_create_vas(gpu_id) {
+                            Ok(Some((pde3, pde0, lifetime))) => {
+                                iface.set_vas_hw_pdb(handle, pde3, pde0, lifetime);
+                            }
+                            Ok(None) => {}
+                            // An address space without its page directory would only fail later,
+                            // at the first channel bind, with no sign of the reason.
+                            Err(st) => {
+                                let _ = iface.address_space_destroy(handle);
+                                return st.0;
+                            }
                         }
                     }
                 }
@@ -2509,7 +2518,9 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_dup_memory(
                         #[cfg(nv_rs_edu_guest)]
                         let contig = u8::from(is_video);
                         (
-                            u32::from(backing.pte_kind),
+                            u32::from(
+                                backing.pte_kind_on(iface.device_hw_ids(device).map_or(0, |(id, _)| id)),
+                            ),
                             u8::from(!is_video),
                             1u8,
                             contig,
@@ -3189,7 +3200,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                     let is_video = backing.is_video;
                     let mem_gpu_id = backing.gpu;
                     let token_or_vram = backing.address;
-                    let obj_kind = backing.pte_kind;
                     let is_peer_vram =
                         is_video && vas_gpu_id != 0 && mem_gpu_id != 0 && vas_gpu_id != mem_gpu_id;
                     let (mut prot, mut cached) = match mmu_v2::external_mapping_attributes(
@@ -3223,11 +3233,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                         prot = mmu_v2::peer_protection(prot, has_nvlink);
                     }
                     let kind = if is_peer_vram {
+                        // whatever the object recorded (stock divergence SD-52)
                         mmu_v2::PTE_KIND_PITCH
                     } else if format_type == 1 {
                         mmu_v2::PTE_KIND_GENERIC_16BX2
                     } else {
-                        u64::from(obj_kind)
+                        u64::from(backing.pte_kind_on(vas_gpu_id))
                     };
                     if let Err(st) = write_external_pages(
                         pin,
