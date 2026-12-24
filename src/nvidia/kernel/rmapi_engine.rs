@@ -64,6 +64,8 @@ unsafe extern "C" {
     fn nv_rs_v100_internal_vram_mb() -> u32;
     fn nv_rs_gv100_irq_diag_log(gpu_id: u32, kind: u32, a: u32, b: u32, c: u32, d: u32);
     fn nv_rs_os_busy_us(microseconds: u32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_os_cpu_clock(which: u32) -> u64;
     fn nv_rs_pascal_tlb_ack() -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
@@ -13194,6 +13196,14 @@ impl Engine for LiveEnginePool {
         }
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    fn cpu_clock(&mut self, clock: u8) -> Option<u64> {
+        // SAFETY: reads a clock of the kernel. No arguments but the clock, no memory, no sleep.
+        let time = unsafe { nv_rs_os_cpu_clock(u32::from(clock)) };
+        // 0: this architecture has no such clock.
+        (time != 0).then_some(time)
+    }
+
     fn evict_sysmem_from_l2(&mut self, gpu: u32) -> Result<(), NvStatus> {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.evict_sysmem_from_l2(gpu),
@@ -13223,6 +13233,11 @@ impl Engine for LiveEnginePool {
             |offset| pci_read32_checked(pci, u64::from(offset)),
             params,
         )
+    }
+
+    fn read_bar0(&mut self, gpu: u32, register: u32) -> Result<u32, NvStatus> {
+        let engine = self.by_gpu_mut(gpu).ok_or(status::NOT_SUPPORTED)?;
+        pci_read32_checked(engine.pci, u64::from(register))
     }
 
     fn services_replayable_faults(&mut self, gpu: u32) -> bool {

@@ -31,7 +31,14 @@ use crate::fifo::{self, RamfcParameters, RamfcServices, RunlistChannel};
 use crate::mmu::{ramin::Aperture, vram};
 use nv_rs_abi::{CardInfo, NvStatus, PciInfo};
 extern crate std;
-use std::{boxed::Box, collections::BTreeMap, format, string::String, vec, vec::Vec};
+use std::{
+    boxed::Box,
+    collections::{BTreeMap, VecDeque},
+    format,
+    string::String,
+    vec,
+    vec::Vec,
+};
 
 #[path = "channel_model_tests.rs"]
 mod channel_model_tests;
@@ -57,6 +64,10 @@ pub(super) struct RecordingEngine {
     pub time: u64,
     /// When set, [`Engine::read_ptimer_checked`] fails with it instead of returning `time`.
     pub ptimer_error: Option<NvStatus>,
+    /// The PTIMER read of this GPU fails with `GPU_IS_LOST`.
+    pub lost_gpu: Option<u32>,
+    /// The next clock reads, in order: 0 and the PTIMER, or a CPU clock and its time.
+    pub clocks: VecDeque<(u8, u64)>,
     pub log: Vec<String>,
     /// Words of each instance block, by (address, offset).
     pub words: BTreeMap<(u64, u32), u32>,
@@ -83,6 +94,8 @@ pub(super) struct RecordingEngine {
     instances: u64,
     /// Method buffers the core handed back for reuse.
     pub reused: Vec<u64>,
+    /// The BAR0 registers a control can read; every other one is refused.
+    pub bar0: BTreeMap<u32, u32>,
 }
 
 impl Default for RecordingEngine {
@@ -101,6 +114,8 @@ impl Default for RecordingEngine {
             },
             time: 0x1122_3344_5566_7788,
             ptimer_error: None,
+            lost_gpu: None,
+            clocks: VecDeque::new(),
             log: Vec::new(),
             words: BTreeMap::new(),
             buffers: Vec::new(),
@@ -120,6 +135,7 @@ impl Default for RecordingEngine {
             reused: Vec::new(),
             pinned_userd_block_owner: None,
             instances: 0,
+            bar0: BTreeMap::new(),
         }
     }
 }
@@ -143,6 +159,12 @@ impl Engine for RecordingEngine {
     fn present(&self, _: u32) -> bool {
         self.present
     }
+    fn read_bar0(&mut self, _: u32, register: u32) -> Result<u32, NvStatus> {
+        self.bar0
+            .get(&register)
+            .copied()
+            .ok_or(status::NOT_SUPPORTED)
+    }
     fn kernel_ids(&mut self, _: u32) -> KernelIds {
         self.kernel
     }
@@ -157,11 +179,20 @@ impl Engine for RecordingEngine {
     fn timestamp(&mut self, _: u32) -> [u32; 2] {
         [(self.time >> 32) as u32, self.time as u32]
     }
-    fn read_ptimer_checked(&mut self, _: u32) -> Result<u64, NvStatus> {
+    fn read_ptimer_checked(&mut self, gpu: u32) -> Result<u64, NvStatus> {
         match self.ptimer_error {
+            _ if self.lost_gpu == Some(gpu) => Err(crate::gpu::stage::GPU_IS_LOST),
             Some(st) => Err(st),
-            None => Ok(self.time),
+            None => Ok(self.clocks.pop_front().map_or(self.time, |(clock, time)| {
+                assert_eq!(clock, 0, "a CPU clock is next");
+                time
+            })),
         }
+    }
+    fn cpu_clock(&mut self, clock: u8) -> Option<u64> {
+        let (next, time) = self.clocks.pop_front()?;
+        assert_eq!(clock, next);
+        Some(time)
     }
     fn map_default_sysmem(
         &mut self,
@@ -4393,7 +4424,7 @@ fn vid_heap_free_requires_the_whole_parameter_block() {
 #[test]
 fn ga10x_vid_heap_free_runs_the_route_free_hooks() {
     let route = include_str!("../../kernel/gsp_route.rs");
-    let pre = fn_body(route, "pre");
+    let pre = fn_body(route, "pre_for_file");
     let post = fn_body(route, "post");
     let pre_free = fn_body(route, "pre_free");
     let rm_free_object = fn_body(route, "rm_free_object");

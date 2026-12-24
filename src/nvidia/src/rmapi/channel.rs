@@ -352,6 +352,12 @@ pub trait Engine {
         Err(status::NOT_SUPPORTED)
     }
 
+    /// A clock of the CPU by its `NV2080_TIMER_GPU_CPU_TIME_CPU_CLK_ID_*`: 1 = OS time (us since the
+    /// epoch), 2 = TSC, 3 = monotonic raw time (ns). `None` when there is no such clock.
+    fn cpu_clock(&mut self, _clock: u8) -> Option<u64> {
+        None
+    }
+
     /// The dummy page of the zombie-subcontext workaround (`kfifoGetDummyPageMemDesc`,
     /// KernelFifo+0x470; one zeroed 4 KiB page of video memory made by KernelFifo
     /// PostLoad `_nv040427rm`): its physical address. Subcontext 0 of a channel in a
@@ -1153,6 +1159,12 @@ pub trait Engine {
     /// is active for `gpu` (stock answers `0x56` without a bus-interface object).
     fn pex_counters(&mut self, _gpu: u32, _params: &mut [u8]) -> NvStatus {
         status::NOT_SUPPORTED
+    }
+
+    /// A BAR0 register of `gpu` for a control that answers from it. Defaults to `NOT_SUPPORTED`, the answer when no
+    /// engine is active for `gpu`.
+    fn read_bar0(&mut self, _gpu: u32, _register: u32) -> Result<u32, NvStatus> {
+        Err(status::NOT_SUPPORTED)
     }
 
     /// Returns `true` if `gpu` may still have an active hardware/GSP address space whose PTEs are

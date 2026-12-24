@@ -76,6 +76,7 @@ use crate::rmapi::providers::class_db::{self, DisplayFuse, Stage};
 use crate::rmapi::providers::kernel_bus::{self, Chipset};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
 use crate::rmapi::providers::kernel_rc::{self, Requests, Watchdog};
+use crate::rmapi::providers::tmr;
 use crate::rmapi::rusd;
 use crate::rmapi::server::{ObjectRef, Objects, Scope};
 use crate::rmapi::slab::{DefaultAlloc, DynVec, HandleIndex, RmAlloc, Slab};
@@ -215,7 +216,8 @@ pub const CMD_CLASS_LIST: u32 = 0x80_0292;
 pub const CMD_HOST_CAPS: u32 = 0x80_1402;
 pub const CMD_PCIE_GPU_ATOMICS: u32 = 0x2080_182a;
 pub const CMD_RC_GET_WATCHDOG_INFO: u32 = 0x2080_2209;
-pub const CMD_RC_GET_WATCHDOG_TIMEOUT: u32 = 0x2080_2205;
+pub const CMD_RC_GET_ERROR_COUNT: u32 = 0x2080_2205;
+pub const CMD_RC_GET_ERROR_V2: u32 = 0x2080_2213;
 pub const CMD_RC_RESET_COUNTER: u32 = 0x2080_2207;
 pub const CMD_RC_DISABLE_WATCHDOG: u32 = 0x2080_220a;
 pub const CMD_RC_ENABLE_WATCHDOG: u32 = 0x2080_220b;
@@ -229,7 +231,7 @@ pub const CMD_GPU_SET_COMPUTE_PROHIBITED: u32 = 0x2080_0143;
 pub const CMD_GPU_GET_COMPUTE_PROHIBITED: u32 = 0x2080_0144;
 pub const CMD_GPU_MODIFY_SW_STATE_PERSISTENCE: u32 = 0x80_0287;
 pub const CMD_GPU_QUERY_SW_STATE_PERSISTENCE: u32 = 0x80_0288;
-pub const CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS_INFO: u32 = 0x2080_3404;
+pub const CMD_ECC_GET_REPAIR_STATUS: u32 = 0x2080_3404;
 pub const CMD_RC_RELEASE_WATCHDOG_REQUESTS: u32 = 0x2080_220c;
 pub const CMD_RC_SOFT_DISABLE_WATCHDOG: u32 = 0x2080_2210;
 pub const CMD_RC_SET_CLEAN_ERROR_HISTORY: u32 = 0x2080_2211;
@@ -430,7 +432,8 @@ pub const IMPLEMENTED: [u32; 2075] = [
     CMD_HOST_CAPS,
     CMD_PCIE_GPU_ATOMICS,
     CMD_RC_GET_WATCHDOG_INFO,
-    CMD_RC_GET_WATCHDOG_TIMEOUT,
+    CMD_RC_GET_ERROR_COUNT,
+    CMD_RC_GET_ERROR_V2,
     CMD_RC_RESET_COUNTER,
     CMD_RC_DISABLE_WATCHDOG,
     CMD_RC_ENABLE_WATCHDOG,
@@ -439,7 +442,7 @@ pub const IMPLEMENTED: [u32; 2075] = [
     CMD_GPU_GET_ID,
     CMD_GPU_MODIFY_SW_STATE_PERSISTENCE,
     CMD_GPU_QUERY_SW_STATE_PERSISTENCE,
-    CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS_INFO,
+    CMD_ECC_GET_REPAIR_STATUS,
     CMD_RC_RELEASE_WATCHDOG_REQUESTS,
     CMD_RC_SOFT_DISABLE_WATCHDOG,
     CMD_RC_SET_CLEAN_ERROR_HISTORY,
@@ -681,7 +684,6 @@ pub const IMPLEMENTED: [u32; 2075] = [
     ctrl_ext2::CMD_INTERNAL_B_0B01,
     ctrl_ext2::CMD_INTERNAL_B_0B08,
     ctrl_ext2::CMD_FB_1353,
-    ctrl_ext2::CMD_RC_2213,
     ctrl_ext2::CMD_FLA_270E,
     ctrl_ext2::CMD_LPWR_2802,
     ctrl_ext2::CMD_CE_2A06,
@@ -3275,6 +3277,17 @@ impl GpuFacts {
         let revision = (boot0 >> 4 & 0xf) << 4 | boot0 & 0xf;
         [architecture, implementation, revision]
     }
+    /// Revision in the GPU part number (`0x208001a4`): major in bits 7:4, minor in bits 3:0.
+    /// Stock 580.178.04 `_nv030823rm` takes it from PMC_BOOT_42 (bits 19:16 and 15:12) when the
+    /// adapter is initialised; here it is PMC_BOOT_0 bits 7:0 (stock divergence SD-133). A GSP-RM GPU
+    /// keeps A1.
+    pub fn part_revision(&self) -> u32 {
+        if self.uses_gsp_rm() {
+            0xa1
+        } else {
+            self.arch()[2]
+        }
+    }
     /// GMMU format of the chip's architecture; an architecture `chip_arch` does not list
     /// answers as version 2, which is what this module assumed for every chip before.
     pub fn mmu_format(&self) -> MmuFormat {
@@ -3485,6 +3498,12 @@ impl GpuFacts {
         .then_some(tables)
     }
 
+    /// Whether an activation reads the list of retired pages from the flash file system: Pascal and
+    /// GV100 (whose own activation path always does). Stock's reader `_nv037253rm` has no chip test
+    /// (stock divergence SD-128).
+    pub fn has_flash_page_list(&self) -> bool {
+        self.arch()[0] == 0x130 || self.is_gv100()
+    }
     /// Tesla P100 (`GP100`, `0x130:0`).
     pub fn is_gp100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
@@ -4083,13 +4102,14 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
 /// Tesla M60 (`10de:13f2`, GM204GL): "GM204GL-A", as stock 580.178.04 answers [O].
 /// Tesla P100 PCIe 16 GB (`10de:15f8`): "GP100GL-A", as stock 580.178.04 answers [O]. Other
 /// GP100 boards keep "GP100" (not observed).
-/// GTX 850M (`10de:1391`, GM107): "GM107-A", as stock 580.196.11 answers [O]. Other GM107
-/// boards keep "GM10x" (not observed).
+/// GTX 850M (`10de:1391`, GM107): "GM107-A", as stock 580.196.11 answers [O]. GTX 750 Ti
+/// (`10de:1380`, GM107): the same, stock 580.178.04 [O]. Other GM107 boards keep "GM10x"
+/// (not observed).
 pub fn gpu_short_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     clear(params);
     let arch = (gpu.boot0 >> 20) & 0x1ff;
     let short: &[u8] = match arch {
-        0x117 if gpu.pci_device_id >> 16 == 0x1391 => b"GM107-A",
+        0x117 if matches!(gpu.pci_device_id >> 16, 0x1380 | 0x1391) => b"GM107-A",
         0x110..=0x11f => b"GM10x",
         0x124 if gpu.pci_device_id >> 16 == 0x13f2 => b"GM204GL-A",
         0x120..=0x12f => b"GM20x",
@@ -13703,13 +13723,14 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::rmapi::nvml_ctrl::gpu_part_number_with_sku(
                     dev_id,
                     gpu.vbios_chip_sku,
+                    gpu.part_revision(),
                     params,
                 )
             }
             CMD_GPU_GET_PART_NUMBER => {
                 let dev_id = (gpu.pci_device_id >> 16) as u16;
                 let dev_id = if dev_id != 0 { dev_id } else { 0x1db5 };
-                crate::rmapi::nvml_ctrl::gpu_part_number(dev_id, params)
+                crate::rmapi::nvml_ctrl::gpu_part_number(dev_id, gpu.part_revision(), params)
             }
             CMD_FB_GET_OFFLINED_PAGES => {
                 // Stock answers this from the GPU's PBL list (`_nv057676rm`, reached through
@@ -14449,6 +14470,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // 0x20800406 `_nv058659rm` [A]: NV2080_CTRL_CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO
             // (264 bytes). `source` at +0 (u8), `count` at +1 (u8 <= 16), pairs `(cpu, gpu)` at
             // +0x08 + 16*i and +0x10 + 16*i.
+            CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO if gpu.is_pre_gsp() => {
+                tmr::time_correlation(&mut *self.engine, entry.gpu_id, params)
+            }
             CMD_TIMER_GET_GPU_CPU_TIME_CORRELATION_INFO => {
                 if params.len() < 264 {
                     return status::INVALID_PARAM_STRUCT;
@@ -14849,18 +14873,27 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 status::OK
             }
             0x80_1c01 => {
+                use crate::rmapi::providers::nvdec_caps;
                 // `_nv012973rm` (`NV0080_CTRL_CMD_NVDEC_GET_CAPS`, 24 B): requires
                 // `capsTblSize == NV0080_CTRL_NVDEC_CAPS_TBL_SIZE (8)` and non-null `capsTbl`,
                 // then forwards to `0x80_1c02` (`NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2`).
                 if params.len() < 24 || get(params, 0) != 8 || quad(params, 8) == 0 {
                     return status::INVALID_ARGUMENT;
                 }
-                clear(self.nested);
-                if self.nested.len() >= 8 {
-                    self.nested[0] = 0x01;
-                    self.nested[4] = 0x16;
+                let read = |register| self.engine.read_bar0(entry.gpu_id, register);
+                match nvdec_caps::table(gpu, get(params, 16), read) {
+                    Ok(table) => {
+                        clear(self.nested);
+                        if self.nested.len() >= nvdec_caps::TABLE_BYTES {
+                            crate::le::idx::copy(
+                                &mut self.nested[..nvdec_caps::TABLE_BYTES],
+                                &table,
+                            );
+                        }
+                        status::OK
+                    }
+                    Err(status) => status,
                 }
-                status::OK
             }
             0x2080_2002 => {
                 // `_nv012984rm` (`NV2080_CTRL_CMD_PERF_GET_LEVEL_INFO`, 24 B): deprecated v1
@@ -14877,13 +14910,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status::NOT_SUPPORTED
             }
+            // `_nv022147rm` (`NV0080_CTRL_CMD_NVDEC_GET_CAPS_V2`, 12 B): capsTbl[8], instanceId. The answer is for
+            // decoder 0, so instanceId goes back as 0; a refusal writes nothing.
             0x80_1c02 => {
-                clear(params);
-                if params.len() >= 8 {
-                    params[0] = 0x01;
-                    params[4] = 0x16;
+                use crate::rmapi::providers::nvdec_caps;
+                if params.len() < 12 {
+                    return status::INVALID_PARAM_STRUCT;
                 }
-                status::OK
+                let read = |register| self.engine.read_bar0(entry.gpu_id, register);
+                match nvdec_caps::table(gpu, get(params, 8), read) {
+                    Ok(table) => {
+                        clear(params);
+                        crate::le::idx::copy(&mut params[..nvdec_caps::TABLE_BYTES], &table);
+                        status::OK
+                    }
+                    Err(status) => status,
+                }
             }
             0x80_1b01 => {
                 clear(self.nested);
@@ -14941,6 +14983,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 12, slices);
                 put(params, 16, slices.count_ones());
                 status::OK
+            }
+            ctrl_ext6::CMD_FB_1346
+                if params.len() >= 8 && matches!(gpu.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) =>
+            {
+                // A count that stock refuses gets its own answer from `fs_info`.
+                let queries = matches!(get(params, 0) as u16, 1..=0x78);
+                if queries && gpu.arch()[0] != 0x110 && gpu.l2_layout.is_none() {
+                    return status::NOT_SUPPORTED;
+                }
+                super::l2_layout::fs_info(gpu.is_gv100(), gpu.l2_layout.as_ref(), params)
             }
             // `_nv057795rm`. On later chips GSP-RM owns the engine list, not `class_db`.
             ctrl_ext3::CMD_GPU_0124 if gpu.arch()[0] < 0x160 => {
@@ -15027,12 +15079,29 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
-            // `_nv058613rm` (`0x20802205`, 4 bytes): returns RC recovery enabled flag (1 on Linux RM).
-            CMD_RC_GET_WATCHDOG_TIMEOUT => {
+            // On a GPU with GSP-RM the list is GSP-RM's. A read that gets here was not sent to it, so the list is
+            // not known: an error, never an empty list.
+            CMD_RC_GET_ERROR_COUNT | CMD_RC_GET_ERROR_V2 if gpu.uses_gsp_rm() => {
+                status::INVALID_STATE
+            }
+            // `_nv058613rm` (4 bytes): `errorCount`, the number of RC errors RM has in its error list.
+            // nvdriver prints an Xid and keeps no such list, so it answers 0, as stock does before the
+            // first error (stock divergence SD-118).
+            CMD_RC_GET_ERROR_COUNT => {
                 if params.len() < 4 {
                     return NvStatus(0x3a);
                 }
-                put(params, 0, 1);
+                crate::le::idx::put_u32(params, 0, 0);
+                status::OK
+            }
+            // `_nv058614rm` -> `_nv042157rm` (0x2008 bytes: `whichBuffer`, `outputRecordSize`,
+            // `recordBuffer`): no record behind `whichBuffer` is OK with `outputRecordSize` 0, and
+            // `recordBuffer` is not written.
+            CMD_RC_GET_ERROR_V2 => {
+                if params.len() < 8 {
+                    return NvStatus(0x3a);
+                }
+                crate::le::idx::put_u32(params, 4, 0);
                 status::OK
             }
             // `_nv022214rm` (`0x00800287`, 4 bytes): validates 0 (enable) or 1 (disable), else 0x1f.
@@ -15060,14 +15129,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 0, u32::from(!gpu.props.sw_state_persistence));
                 status::OK
             }
-            // `_nv057612rm` (`0x20803404`, 2 bytes): clears 2 bytes and returns
-            // `[bEccEnabled, bEccScrubbing]` from ECC object (+0x1f81, +0x1f82).
-            CMD_ECC_GET_CLIENT_EXPOSED_COUNTERS_INFO => {
+            // `_nv057612rm` (2 bytes: `bTpcRepairPending`, `bChannelRepairPending`): NOT_SUPPORTED on a
+            // GPU without an InfoROM. With one, both are FALSE on GM107 to GV100: the InfoROM start
+            // (`_nv037147rm`) clears them, and the methods that find or mark a repair do nothing on
+            // these chips. On a GSP-RM GPU only GSP-RM knows the answer.
+            CMD_ECC_GET_REPAIR_STATUS => {
                 if params.len() < 2 {
                     return NvStatus(0x3a);
                 }
-                params[0] = 1; // V100 HBM2 ECC enabled
-                params[1] = 0; // ECC scrubbing inactive
+                let has_inforom = gpu.flash_inforom().is_some() || gpu.props.inforom_valid;
+                if gpu.uses_gsp_rm() || !has_inforom {
+                    return status::NOT_SUPPORTED;
+                }
+                clear(params);
                 status::OK
             }
             // `_nv057812rm` (`0x20800189`, 4 bytes): reads global `_nv029075rm+0x15c` (0 on non-fabric GV100).

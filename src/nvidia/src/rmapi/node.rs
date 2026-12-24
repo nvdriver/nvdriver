@@ -560,7 +560,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return false;
         }
         match escape {
-            0x2a => !(top.len() >= 12 && server::gsp_forwarder_keeps_host_side(word(top, 8))),
+            0x2a => {
+                top.len() < 12
+                    || !(server::gsp_forwarder_keeps_host_side(word(top, 8))
+                        || self.refuses_rc_error_info(
+                            caller.admin || caller.is_kernel(),
+                            word(top, 0),
+                            word(top, 8),
+                            // not known on this route
+                            || false,
+                        ))
+            }
             0x34 => {
                 top.len() >= 20 && {
                     let (dst, parent) = (word(top, 0), word(top, 4));
@@ -572,6 +582,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             _ => true,
         }
+    }
+
+    /// Whether stock refuses `cmd` to this caller before it asks GSP-RM: a read of the RC error list
+    /// (`kernel_rc::is_error_info_control`) by neither an administrator nor, with MIG on, a client with the MIG
+    /// monitor capability. `mig_on` is asked only for such a client.
+    pub fn refuses_rc_error_info(
+        &self,
+        admin: bool,
+        client: u32,
+        cmd: u32,
+        mig_on: impl FnOnce() -> bool,
+    ) -> bool {
+        crate::rmapi::providers::kernel_rc::is_error_info_control(cmd)
+            && !admin
+            && !(self.classes.client_has_smc_monitor(client) && mig_on())
     }
 
     /// The RS_SHARE_TYPE_GPU test of a dup (`gpuresShareCallback_IMPL`, gpu_resource.c:285-321): the destination
@@ -5276,7 +5301,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         if request.object != request.client
             && (server::gsp_host_side_control(request.cmd)
-                || crate::rmapi::providers::kernel_rc::is_host_watchdog_control(request.cmd))
+                || crate::rmapi::providers::kernel_rc::is_host_watchdog_control(request.cmd)
+                || crate::rmapi::providers::kernel_rc::is_error_info_control(request.cmd))
             && matches!(
                 self.server.control_plan(caller, request),
                 ControlPlan::Copy(size) if params.len() == size
@@ -7495,6 +7521,32 @@ mod version_negotiation_tests {
         assert!(!node.userspace_from_r620_for_caller(fd3, fd3, 4242, None));
     }
 
+    /// The selection the R620 reply translations rely on (`gsp_route::r620_reply_on_580`, `map_memory`): the issuing
+    /// file's own negotiation decides across a registration to a file of the other version, and a file that never
+    /// negotiated is not R620 even though the driver advertises R620 (`negotiated_major` would say 620).
+    #[test]
+    fn userspace_from_r620_follows_the_issuing_file_never_the_advertised_version() {
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"620.85.02");
+        let (r620_fd, r580_fd, quiet_fd) = (0x9201u64, 0x9202u64, 0x9203u64);
+        assert_eq!(
+            run_version_ioctl(&mut node, r620_fd, true, 0, b"620.85.02").0,
+            0
+        );
+        assert_eq!(
+            run_version_ioctl(&mut node, r580_fd, true, 0, b"580.178.04").0,
+            0
+        );
+        assert!(node.userspace_from_r620_for(r620_fd, r580_fd));
+        assert!(!node.userspace_from_r620_for(r580_fd, r620_fd));
+        // an issuing fd that never negotiated takes its registered target's version
+        assert!(node.userspace_from_r620_for(quiet_fd, r620_fd));
+        assert!(!node.userspace_from_r620_for(quiet_fd, r580_fd));
+        // and with no negotiation anywhere it is not R620, while the advertised version is
+        assert_eq!(node.negotiated_major(quiet_fd), Some(620));
+        assert!(!node.userspace_from_r620_for(quiet_fd, quiet_fd));
+    }
+
     #[test]
     fn build_version_0x101_reply_selects_r620_after_probe_fd_close() {
         let mut node: ControlNode<0, 0> = ControlNode::new();
@@ -9178,8 +9230,8 @@ mod version_negotiation_tests {
     #[test]
     fn legacy_gsp_subdevice_watchdog_controls_mirror_into_server_and_release_on_free() {
         use crate::rmapi::gpu::{
-            CMD_RC_DISABLE_WATCHDOG, CMD_RC_ENABLE_WATCHDOG, CMD_RC_GET_WATCHDOG_INFO,
-            CMD_RC_GET_WATCHDOG_TIMEOUT, CMD_RC_RELEASE_WATCHDOG_REQUESTS,
+            CMD_RC_DISABLE_WATCHDOG, CMD_RC_ENABLE_WATCHDOG, CMD_RC_GET_ERROR_COUNT,
+            CMD_RC_GET_ERROR_V2, CMD_RC_GET_WATCHDOG_INFO, CMD_RC_RELEASE_WATCHDOG_REQUESTS,
             CMD_RC_SOFT_DISABLE_WATCHDOG,
         };
 
@@ -9347,18 +9399,34 @@ mod version_negotiation_tests {
         assert!(node.server.resource_meta(client, dev).is_some());
         assert!(node.server.resource_meta(client, sub).is_some());
 
-        let mut timeout = [0u8; 4];
+        // The RC error list is for administrators, also on an object known only from the GSP-RM session. When the
+        // request did not get to GSP-RM, nobody read the list: an administrator gets an error, not an empty list.
+        let mut count = [0xaau8; 4];
         assert_eq!(
-            run_wd_ctrl(
-                &mut node,
-                caller,
-                sub,
-                CMD_RC_GET_WATCHDOG_TIMEOUT,
-                &mut timeout
-            ),
-            status::OK.0
+            run_wd_ctrl(&mut node, caller, sub, CMD_RC_GET_ERROR_COUNT, &mut count),
+            status::INSUFFICIENT_PERMISSIONS.0
         );
-        assert_eq!(word(&timeout, 0), 1);
+        assert_eq!(count, [0xaa; 4]);
+        let mut record = [0xaau8; 0x2008];
+        assert_eq!(
+            run_wd_ctrl(&mut node, caller, sub, CMD_RC_GET_ERROR_V2, &mut record),
+            status::INSUFFICIENT_PERMISSIONS.0
+        );
+        assert!(record.iter().all(|b| *b == 0xaa));
+        let admin = Caller {
+            admin: true,
+            ..caller
+        };
+        assert_eq!(
+            run_wd_ctrl(&mut node, admin, sub, CMD_RC_GET_ERROR_COUNT, &mut count),
+            status::INVALID_STATE.0
+        );
+        assert_eq!(count, [0xaa; 4]);
+        assert_eq!(
+            run_wd_ctrl(&mut node, admin, sub, CMD_RC_GET_ERROR_V2, &mut record),
+            status::INVALID_STATE.0
+        );
+        assert!(record.iter().all(|b| *b == 0xaa));
 
         assert_eq!(
             run_wd_ctrl(&mut node, caller, sub, CMD_RC_DISABLE_WATCHDOG, &mut []),
