@@ -4115,6 +4115,11 @@ impl<A: RmAlloc> Table<A> {
         Ok(())
     }
 
+    /// The retired pages of all GPUs as `(gpu, byte address)`.
+    pub fn retired_pages(&self) -> &[(u32, u64)] {
+        self.retired_pages.as_slice()
+    }
+
     /// Collects all occupied video extents on `gpu` into `self.scratch`, walking each distinct
     /// `scatter_id` chain at most once across both `self.objects` and `self.export_pins`.
     /// Returns `Ok(true)` if any `scatter_id` was referenced more than once (aliased scatter).
