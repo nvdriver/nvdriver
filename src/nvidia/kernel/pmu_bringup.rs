@@ -4479,7 +4479,9 @@ fn run_runtime_engines(
                                         })
                                         .or_else(|| {
                                             // #136: the PMU's PWR_DEVICE copy-out, once
-                                            // `runtime_pmu_power_bringup` succeeded.
+                                            // `runtime_pmu_power_bringup` succeeded. The input
+                                            // limits are checked only here, not when an INA3221
+                                            // gave the total.
                                             #[cfg(not(nv_rs_edu_guest))]
                                             {
                                                 let mut pio = PmuIo {
@@ -6394,7 +6396,8 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // failed and polling stopped for this session. Stage 10 (PERF class, CPUCTL)
 // records a clean SET acknowledgment. VFE evaluation requires a later LOAD.
 // Stage 22 (channel, mW): the VBIOS limits one power input. Stage 23 (channel, its mW,
-// total mW): the first reading of this session above such a limit.
+// total mW): the first reading of this session above such a limit, in a tick that gets the
+// total from the PMU. When the CPU reads the total from an INA3221, no input is checked.
 // Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
 // THERM_CHANNEL group had the fan policy's ROM row. Stage 12 (FAN_LOAD(0), SET 0x16,
 // SET 0x17): the fan close; 0 = accepted, all ones = not tried, else the status. Not sent, for example: 0x40 (no
@@ -6645,7 +6648,8 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
 /// Compares the power inputs that have a VBIOS limit with it, and logs the first one above it. Call
 /// it right after the `pmu_power_read` that gave `total_mw`: it reads the other rows of the same
 /// copy-out and sends nothing. A row that the PMU was not asked for, or that cannot be read, is
-/// skipped.
+/// skipped. While `runtime_ina3221_poll` gives the total, the tick has no copy-out, and the inputs
+/// are not checked.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_check_input_limits(io: &mut PmuIo<'_, '_>, total_mw: u32) {
