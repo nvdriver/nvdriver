@@ -760,6 +760,11 @@ pub fn observe_hardware_activity<B: RegisterIo>(
     io: &mut B,
     variant: RuntimeVariant,
 ) -> Result<HardwareActivity, Error> {
+    // These register reads are for a PF-monolithic runtime only. Reject VF/GSP
+    // variants before touching PF-only GR/PFIFO registers.
+    if variant != RuntimeVariant::PfMonolithic {
+        return Err(Error::Runtime);
+    }
     const PBDMA_STATUS: u32 = 0x3080;
     const PBDMA_CHAN_STATUS_MASK: u32 = 0x0000_e000;
     const ENGINE_STATUS: u32 = 0x2640;
@@ -793,10 +798,6 @@ pub fn observe_hardware_activity<B: RegisterIo>(
             status_refresh,
         });
     }
-    if variant != RuntimeVariant::PfMonolithic {
-        return Err(Error::Runtime);
-    }
-
     let cfg = io.read32(0x2004).map_err(Error::Backend)?;
     if crate::gpu::bar0_poll::is_pri_fault_word(cfg) {
         return Err(Error::RegisterFault);
@@ -1098,6 +1099,25 @@ mod tests {
         fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
             panic!("activity observer must be read-only");
         }
+    }
+
+    #[test]
+    fn physical_activity_rejects_non_pf_runtime_before_mmio() {
+        struct NoRead;
+        impl RegisterIo for NoRead {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                panic!("unexpected MMIO read for non-PF runtime at {offset:#x}");
+            }
+
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                panic!("unexpected MMIO write for non-PF runtime at {offset:#x}: {value:#x}");
+            }
+        }
+
+        assert_eq!(
+            observe_hardware_activity(&mut NoRead, RuntimeVariant::Vf),
+            Err(Error::Runtime)
+        );
     }
 
     #[test]
