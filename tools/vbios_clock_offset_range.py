@@ -126,7 +126,9 @@ def widen(rom, new):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p = argparse.ArgumentParser(
+        description=__doc__.split("\n")[0], epilog="Do not flash the output to a card."
+    )
     p.add_argument("rom", type=Path)
     p.add_argument("out", type=Path, nargs="?")
     for name in ROWS:

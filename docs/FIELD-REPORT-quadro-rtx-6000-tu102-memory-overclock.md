@@ -54,6 +54,9 @@ The output is the first image chain (326,144 bytes here; GSP-RM accepts up to 51
 
 Power limits are not touched.
 
+**Do not flash the copy.** It is meant only to be passed at driver load; a flashed image that the card rejects can
+leave it unusable.
+
 ### 3. Build the modules
 
 1. Source: NVIDIA/open-gpu-kernel-modules, tag `620.73.04`.
@@ -107,7 +110,7 @@ bandwidth is from the comparing reads. It found an error planted on purpose in e
 - With the core capped at 1440 MHz (`-lgc 300,1440`) the bandwidth at 2800 was the same, 726 GB/s.
 - With an unmodified copy, or one with other fields changed, the range stayed 0..0, so the range edit is what opens it.
 
-After the failure the card did not start again until its function was reset. With all NVIDIA modules unloaded:
+The project's safety rules forbid this reset on the shared host `geodd03`. After the failure the card did not start again until its function was reset. With all NVIDIA modules unloaded:
 `echo 1 > /sys/bus/pci/devices/0000:01:00.0/reset`.
 
 ## Core clock `[O]`
