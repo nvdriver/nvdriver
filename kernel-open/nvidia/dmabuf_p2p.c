@@ -1263,23 +1263,45 @@ out_unlock:
     return ret;
 }
 
-/* dma_buf_invalidate_mappings() returning does not mean the importers stopped (see its
- * kernel-doc): wait until the fences on the reservation object retire, then until every
- * mapping has been unmapped. Only revocable importers can attach, and they unmap in bounded
- * time after the invalidation; the NVMe dma-buf I/O path has already drained its I/O and
- * unmapped when the invalidation returns. Map refuses a revoked buffer, so the count only
- * falls. */
-static void nv_rs_dmabuf_wait_idle(struct dma_buf *dmabuf, struct nv_rs_dmabuf_priv *priv)
+/* Wait until the importers cannot reach the memory any more: first the fences on the
+ * reservation object retire, then every mapping is unmapped. Only revocable importers can
+ * attach, and they unmap in bounded time after the invalidation; the NVMe dma-buf I/O path
+ * has already drained its I/O and unmapped when the invalidation returns. Map refuses a
+ * revoked buffer, so the count only falls.
+ *
+ * `timeout` bounds the whole wait; MAX_SCHEDULE_TIMEOUT keeps the unbounded behaviour of the
+ * device-removal path. Returns false when the bound expired with an importer still holding a
+ * fence or a mapping: the caller must then retain the BAR1 window, because that importer may
+ * still reach the memory through it. */
+static bool nv_rs_dmabuf_wait_idle(struct dma_buf *dmabuf, struct nv_rs_dmabuf_priv *priv,
+                                   long timeout)
 {
+    long left = timeout;
+
 #ifdef NV_RS_HAVE_DMA_RESV_USAGE
-    dma_resv_wait_timeout(dmabuf->resv, DMA_RESV_USAGE_BOOKKEEP, false, MAX_SCHEDULE_TIMEOUT);
+    left = dma_resv_wait_timeout(dmabuf->resv, DMA_RESV_USAGE_BOOKKEEP, false, timeout);
 #else
-    dma_resv_wait_timeout(dmabuf->resv, true, false, MAX_SCHEDULE_TIMEOUT);
+    left = dma_resv_wait_timeout(dmabuf->resv, true, false, timeout);
 #endif
-    while (!wait_event_timeout(priv->unmap_wq, READ_ONCE(priv->mapped) == 0, 10 * HZ))
+    while (READ_ONCE(priv->mapped) != 0) {
+        long slice = min_t(long, left, 10 * HZ);
+
+        if (slice <= 0)
+            return false;
+        left -= slice - wait_event_timeout(priv->unmap_wq, READ_ONCE(priv->mapped) == 0, slice);
+        if (READ_ONCE(priv->mapped) == 0)
+            return true;
         pr_warn("nvidia_rs: dma-buf revoke: still waiting for %u importer mapping(s) to be unmapped\n",
                 READ_ONCE(priv->mapped));
+    }
+    return true;
 }
+
+/* Bound on draining importers when a runtime stop revokes the BAR1 window. Three of the
+ * 10 s "still waiting" intervals above: past it the importer is treated as stalled, the
+ * export keeps its BAR1 placement and the revoke reports incomplete retirement, so the
+ * runtime worker (and PM suspend, which waits for that worker) cannot be blocked forever. */
+#define NV_RS_DMABUF_REVOKE_DRAIN_JIFFIES (30 * HZ)
 
 /* Dma-bufs revoked by nv_rs_dmabuf_revoke_all() that still hold pins, each with a reference,
  * until nv_rs_dmabuf_drop_pdev_pins() drops the pins under nv_rs_rmapi_lock. */
@@ -1318,13 +1340,14 @@ static bool nv_rs_dmabuf_pdev_listed(struct pci_dev *pdev,
  * needs a started GPU to resolve it, whose window ends where it was published), so a single scan
  * finds them all; one already being released is waited for until its release has queued its pins, which the
  * caller flushes. */
-static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev,
+static bool nv_rs_dmabuf_revoke_all(struct pci_dev *pdev,
                                     enum nv_rs_dmabuf_revoke_scope scope,
                                     u64 static_end)
 {
     struct nv_rs_dmabuf_priv *priv, *tmp;
     resource_size_t bar1_start = 0;
     LIST_HEAD(revoking);
+    bool complete = true;
     int seq;
 
     if (scope == NV_RS_DMABUF_REVOKE_BAR1_ABOVE)
@@ -1338,7 +1361,7 @@ static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev,
     if (!atomic_read(&nv_rs_dmabuf_live_count)) {
         mutex_unlock(&nv_rs_dmabuf_list_lock);
         mutex_unlock(&nv_rs_dmabuf_revoke_lock);
-        return;
+        return true;
     }
     list_for_each_entry_safe(priv, tmp, &nv_rs_dmabuf_list, list) {
         if (!nv_rs_dmabuf_matches_revoke(priv, pdev, scope, bar1_start, static_end))
@@ -1386,7 +1409,23 @@ static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev,
     list_for_each_entry_safe(priv, tmp, &revoking, list) {
         struct dma_buf *dmabuf = priv->dmabuf;
 
-        nv_rs_dmabuf_wait_idle(dmabuf, priv);
+        if (scope == NV_RS_DMABUF_REVOKE_DYN_BAR1 &&
+            !nv_rs_dmabuf_wait_idle(dmabuf, priv, NV_RS_DMABUF_REVOKE_DRAIN_JIFFIES)) {
+            /* Incomplete retirement: an importer may still reach the memory through the BAR1
+             * window. Keep the export, its pins and its placement on the live list (a later
+             * revoke or the importer's release completes it), release the reference taken
+             * above and report the incomplete retirement instead of blocking the runtime
+             * worker, and with it PM suspend, indefinitely. */
+            pr_err("nvidia_rs: dma-buf revoke: gpu %u importer still active; BAR1 window retained, retirement incomplete\n",
+                   priv->gpu_id);
+            mutex_lock(&nv_rs_dmabuf_list_lock);
+            list_move_tail(&priv->list, &nv_rs_dmabuf_list);
+            mutex_unlock(&nv_rs_dmabuf_list_lock);
+            dma_buf_put(dmabuf);
+            complete = false;
+            continue;
+        }
+        nv_rs_dmabuf_wait_idle(dmabuf, priv, MAX_SCHEDULE_TIMEOUT);
         /* Importers are drained and mappings revoked; retire the runtime-PM hold now so a
          * lingering revoked dma-buf fd from an old binding cannot block RTD3 after rebind. */
         mutex_lock(&priv->lock);
@@ -1404,9 +1443,13 @@ static void nv_rs_dmabuf_revoke_all(struct pci_dev *pdev,
         dma_buf_put(dmabuf);
     }
 
-    while (nv_rs_dmabuf_pdev_listed(pdev, scope, bar1_start, static_end, &seq))
-        wait_event(nv_rs_dmabuf_release_wq, atomic_read(&nv_rs_dmabuf_release_seq) != seq);
+    /* A retained export stays listed, so only wait for the releases of the others. */
+    if (complete)
+        while (nv_rs_dmabuf_pdev_listed(pdev, scope, bar1_start, static_end, &seq))
+            wait_event(nv_rs_dmabuf_release_wq,
+                       atomic_read(&nv_rs_dmabuf_release_seq) != seq);
     mutex_unlock(&nv_rs_dmabuf_revoke_lock);
+    return complete;
 }
 
 void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal *removal)
@@ -1419,11 +1462,11 @@ void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal 
     nv_rs_dmabuf_revoke_all(pdev, NV_RS_DMABUF_REVOKE_ALL, 0);
 }
 
-void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev)
+bool nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev)
 {
     if (!pdev)
-        return;
-    nv_rs_dmabuf_revoke_all(pdev, NV_RS_DMABUF_REVOKE_DYN_BAR1, 0);
+        return true;
+    return nv_rs_dmabuf_revoke_all(pdev, NV_RS_DMABUF_REVOKE_DYN_BAR1, 0);
 }
 
 void nv_rs_dmabuf_revoke_bar1_above(struct pci_dev *pdev, u64 static_end)
