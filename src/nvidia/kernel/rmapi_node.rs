@@ -3515,7 +3515,7 @@ pub(crate) fn pci_dma_retained_on_exit(gpu_id: u32) -> bool {
 static mut INFOROM_SCAN_SCRATCH: nv_rs_core::gpu::inforom_spi::InfoRomScanScratch =
     nv_rs_core::gpu::inforom_spi::InfoRomScanScratch::new();
 
-/// GP100 InfoROM per GPU (`gp100_inforom`), referenced from `GpuFacts`. A slot belongs to
+/// GP100 or GV100 InfoROM per GPU (`gp100_inforom`), referenced from `GpuFacts`. A slot belongs to
 /// the GPU id in `GP100_INFOROM_OWNER` (0 = free). Keyed by GPU id because the GPU instance
 /// is not assigned yet when the runtime is activated. Kept out of `GpuFacts` itself, which
 /// only holds a reference, so the 300-byte object is not copied with the facts.
@@ -3646,6 +3646,36 @@ unsafe fn gp100_inforom_slot(gpu_id: u32) -> Option<usize> {
     Some(slot)
 }
 
+/// Reads the InfoROM flash file system of a board that answers from it into the GPU's slot and
+/// publishes it in `facts`; without a file system `facts` holds none and the older answers stay.
+///
+/// # Safety
+/// The caller holds the RM API lock and the node lock, as every reader of the slot does.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn refresh_flash_inforom(
+    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
+    gpu_id: u32,
+    try_rd: impl Fn(u64) -> Option<u32>,
+) {
+    if !facts.has_flash_inforom() {
+        return;
+    }
+    facts.gp100_inforom = None;
+    // SAFETY: the locks of the caller serialize the owner table.
+    let Some(slot) = (unsafe { gp100_inforom_slot(gpu_id) }) else {
+        return;
+    };
+    // SAFETY: a slot belongs to one GPU id and is written only here; the one reference to it, in
+    // that GPU's facts, was dropped above under the caller's locks.
+    let ir = unsafe { &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot] };
+    // A failed PCI read gives a priv error word, which stops the reader, instead of a zero.
+    let rd32 = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
+    if nv_rs_core::gpu::gp100_inforom::read_into(rd32, ir) {
+        facts.gp100_inforom = Some(&*ir);
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 struct PciPromRegs {
     pci: *mut core::ffi::c_void,
@@ -3750,6 +3780,39 @@ unsafe fn apply_live_inforom_retired_pages(
     }
     node.gpus.set_pbl_entries(gpu_id, &scratch.pbl);
     excluded
+}
+
+/// A V100 publishes its InfoROM only while the flash holds the file system and can be read; a board
+/// that does not answer from it is left alone.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn flash_inforom_is_published_only_for_a_file_system_that_was_read() {
+    let _pool = lock_test_engine_pool();
+    let test_node = test_rmapi_node();
+    let v100 = add_test_gpu(test_node.node, 0x5e, 0x1db5, 0x1400_00a1);
+    let p100_sxm2 = add_test_gpu(test_node.node, 0x5f, 0x15f9, 0x1300_00a1);
+    // An area without objects at a window offset seen on GV100; the rest of the flash is erased.
+    let area = |off: u64| match off {
+        0x34_0600 => Some(u32::from_le_bytes(*b"JFFS")),
+        0x34_0604 => Some(2),
+        0x34_0608 => Some(0xb000),
+        _ => Some(u32::MAX),
+    };
+    let failing = |off: u64| area(off).filter(|_| off < 0x34_1000);
+    let refresh = |gpu_id: u32, rd: &dyn Fn(u64) -> Option<u32>| {
+        // SAFETY: the test owns the node and, with the engine pool lock, the InfoROM slots.
+        unsafe {
+            let facts = (*test_node.node).gpus.facts_mut(gpu_id).unwrap();
+            refresh_flash_inforom(facts, gpu_id, rd);
+            facts.gp100_inforom.map(|ir| (ir.area, ir.area_size))
+        }
+    };
+    assert_eq!(refresh(v100, &area), Some((0x4_0600, 0xb000)));
+    // A later activation that finds no file system, or fails to read it, withdraws the first one.
+    assert_eq!(refresh(v100, &|_| Some(u32::MAX)), None);
+    assert_eq!(refresh(v100, &area), Some((0x4_0600, 0xb000)));
+    assert_eq!(refresh(v100, &failing), None);
+    assert_eq!(refresh(p100_sxm2, &area), None);
 }
 
 /// The pages that `FB_GET_OFFLINED_PAGES` lists are the pages that the allocator excludes: a list
@@ -4187,6 +4250,7 @@ unsafe fn finish_runtime_activation(
                 nv_rs_core::rmapi::nvml_ctrl::try_read_prom_vbios_fan_cooler_built(try_rd);
             refresh_live_pcie_link_caps(f, pci);
             populate_live_inforom(pci, &mut f.props);
+            refresh_flash_inforom(f, gpu_id, try_rd);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // before selecting ECC-on vs ECC-off InfoROM PBL retired PFNs (#1683).
             let ecc_ctl = rd(0x9a_050c);
@@ -4885,27 +4949,14 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 nv_rs_core::rmapi::nvml_ctrl::read_prom_chip_sku(&rd).unwrap_or([0; 4]);
             facts.vbios_tesla_clocks = None;
             if facts.is_tesla_p40() {
-                // SAFETY: as for `GP100_INFOROM` below; the slot owner table is shared, one
+                // SAFETY: as in `refresh_flash_inforom`; the slot owner table is shared, one
                 // GPU id per index.
                 if let Some(slot) = gp100_inforom_slot(gpu_id) {
                     let tables = &mut (*ptr::addr_of_mut!(TESLA_CLOCKS))[slot];
                     facts.refresh_tesla_clocks(try_rd, tables);
                 }
             }
-            if facts.is_gp100() && facts.pci_device_id >> 16 == 0x15f8 {
-                facts.gp100_inforom = None;
-                // SAFETY: activation runs under the RM API lock; a slot belongs to one GPU id
-                // and is only written here.
-                if let Some(slot) = gp100_inforom_slot(gpu_id) {
-                    let ir = &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot];
-                    // A failed PCI read gives a priv error word, which stops the reader,
-                    // instead of the zero `rd` would give.
-                    let inforom_rd = |off: u64| try_rd(off).unwrap_or(0xbad0_0000);
-                    if nv_rs_core::gpu::gp100_inforom::read_into(inforom_rd, ir) {
-                        facts.gp100_inforom = Some(&*ir);
-                    }
-                }
-            }
+            refresh_flash_inforom(facts, gpu_id, try_rd);
             // Read NV_PFB_FBPA_ECC_CONTROL (0x9a_050c, same register as attach slot 22)
             // for both Maxwell and Pascal so UVM receives the live ECC state at registration.
             let ecc_ctl = rd(0x9a_050c);

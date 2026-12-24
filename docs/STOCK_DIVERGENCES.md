@@ -1248,6 +1248,31 @@ a new entry starts at SD-26.
   `src/nvidia/src/rmapi/memory.rs` (`release`, the eviction's only caller, through the engine the
   caller holds).
 
+## InfoROM
+
+### SD-104: the InfoROM flash file system is found by its magic, and a damaged image version reads as absent
+- **Stock:** `_nv037083rm` takes the area's flash offset and size from an `RI` record in the VBIOS and clears bit 0 of
+  `0xe208` around its reads. `_nv037086rm` (`0x20800156`) turns only a missing `IMG` object (0x57) into `NOT_SUPPORTED`
+  and returns the reader's status for a damaged one (0x25, or 0x1f when it is too short). It copies all 16 version bytes.
+  `_nv037095rm` (`0x2080014b`) reads the whole object unless it is already loaded, and returns the same statuses: 0x25
+  for a failed block checksum or a missing first block, 0x1f when a later block is missing. When two current blocks
+  hold the same part of an object, `_nv013795rm` checks the header fields and checksum of both. It keeps the good one,
+  or the one with the higher sequence byte; if neither is good, nothing is mounted and all queries say `NOT_SUPPORTED`.
+- **nvdriver:** on the Tesla P100 PCIe 16 GB and GV100 it scans the PROM window for the `JFFS` block and writes no
+  register. A missing and a damaged `IMG` both answer `NOT_SUPPORTED`, and so does an empty version string; the 16th
+  version byte is always 0. The bytes of `0x2080013f` past `board699PartNumber`, which stock leaves alone, are zeroed.
+  `0x2080014b` takes the version from the object's first block alone: it answers when only a later block is damaged or
+  missing, and answers `OBJECT_NOT_FOUND` when the first one is. Of two current blocks for the same part it checks only
+  the checksums, compares sequence bytes modulo 256, and skips both when neither is good. A flash dword that reads
+  `0xbadXXXXX` counts as a failed read and ends the whole read; the board then answers as if it had no file system.
+- **Why:** the scan needs no VBIOS walk and no register write, and the existing P100 answers stay as they are.
+- **Stock's likely reason:** guess: the record is authoritative when the flash holds more than one image.
+- **Suspect it when:** `nvidia-smi -q` shows no serial number or image version on a board where stock shows them, shows
+  another image's data, or shows N/A for the image version or a version for an object where stock reports an error.
+- **Code:** `src/nvidia/src/gpu/gp100_inforom.rs` (`find_area`, `word`, `newer`, `collect_versions`),
+  `src/nvidia/src/rmapi/nvml_ctrl.rs` (`gp100_inforom_image_version`, `gp100_oem_board_info`).
+- **Status:** open.
+
 ## RM control translation
 
 ### SD-100: the 595/610 clock and power replies are rebuilt from the 580 ones

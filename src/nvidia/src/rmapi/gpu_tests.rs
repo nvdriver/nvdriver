@@ -15220,7 +15220,8 @@ fn gp100_test_inforom() -> &'static crate::gpu::gp100_inforom::Gp100InfoRom {
 /// prints the board part number, serial number, InfoROM image version and "ECC Object 4.1"
 /// from the InfoROM, which sits in a flash file system on these cards [O]; master printed
 /// N/A, N/A, N/A and 5.0. Answered from `GpuFacts::gp100_inforom` when it was read. A P100
-/// without it, the 12 GB board, GV100 and GP102 answer byte-identically to before.
+/// without it, the 12 GB board and GP102 answer byte-identically to before. GV100 runs the same
+/// stock handlers: it answers like the P100 with a file system and as before without one.
 #[test]
 fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged() {
     let answers = |sub: &mut Gp100Subdevice| {
@@ -15294,12 +15295,38 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
         (status::OK.0, 4, 1)
     );
 
-    // The 12 GB P100, GV100 and GP102 answer the same bytes with an InfoROM in their facts.
-    for (boot0, pci) in [
-        (0x1300_00a1, 0x15f7_10de),
-        (0x1400_00a1, 0x1db5_10de),
-        (0x1320_00a1, 0x1b06_10de),
-    ] {
+    let v100 = |inforom| {
+        let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+        sub.facts().gp100_inforom = inforom;
+        answers(&mut sub)
+    };
+    for inforom in [gp100_test_inforom(), partial] {
+        assert_eq!(v100(Some(inforom)), answers(&mut with(Some(inforom))));
+    }
+    // A V100 whose flash holds no file system keeps the answers it had.
+    let (rc, board, rc_image, image, objects) = v100(None);
+    assert_eq!(
+        (rc, rc_image),
+        (status::NOT_SUPPORTED.0, status::NOT_SUPPORTED.0)
+    );
+    assert!(board.iter().chain(image.iter()).all(|&b| b == 0));
+    let ok = |tag: &[u8; 3], major, minor| {
+        let reply = std::vec![tag[0], tag[1], tag[2], major, minor];
+        (status::OK.0, reply)
+    };
+    assert_eq!(
+        objects,
+        [
+            ok(b"OBD", 1, 1),
+            ok(b"ECC", 5, 0),
+            ok(b"EEN", 1, 0),
+            ok(b"PBL", 3, 0),
+            (status::OBJECT_NOT_FOUND.0, b"PWR\0\0".to_vec()),
+        ]
+    );
+
+    // The 12 GB P100 and GP102 answer the same bytes with an InfoROM in their facts.
+    for (boot0, pci) in [(0x1300_00a1, 0x15f7_10de), (0x1320_00a1, 0x1b06_10de)] {
         let before = answers(&mut Gp100Subdevice::with_chip(boot0, pci));
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         other.facts().gp100_inforom = Some(gp100_test_inforom());

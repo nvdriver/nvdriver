@@ -1,4 +1,4 @@
-//! GP100 InfoROM reader: the flash file system behind the PROM window.
+//! GP100 and GV100 InfoROM reader: the flash file system behind the PROM window.
 //!
 //! On the Tesla P100 PCIe 16 GB the InfoROM objects are not stored as flat objects, as
 //! the `inforom_spi` scanner expects, but in a small block file system that NVIDIA's
@@ -16,7 +16,8 @@
 //!   - bytes 4..6: the offset of the payload in the object (little endian);
 //!   - byte 6: the payload length; byte 7: a sequence number (a newer copy of
 //!     the same chunk has a higher one, modulo 256);
-//!   - byte 8: a checksum. The 128 bytes of a current block sum to 0 modulo 256.
+//!   - byte 8: a checksum. The 128 bytes of a current block sum to 0 modulo 256, but
+//!     with state bit 3 set the checksum may be stale and stock does not check it.
 //! - Joining the current chunks of a tag gives the object as open-gpu-kernel-modules
 //!   `ifrstruct.h` describes it (`INFOROM_IMG_OBJECT_V1_00`,
 //!   `INFOROM_OBD_OBJECT_V1_XX`), starting with the 8-byte object header (tag,
@@ -26,7 +27,12 @@
 //! NVIDIA's driver toggles bit 0 of BAR0 `0xe208` around its reads, which moves the
 //! window by 0xa00 bytes; the content is the same, so this reader uses the default
 //! view and touches no register. The area sits at a different window offset on each
-//! of the two cards, so the reader looks for the magic instead of a fixed offset.
+//! of the two cards, so the reader looks for the magic instead of a fixed offset
+//! (stock divergence SD-104).
+//!
+//! GV100 boards hold the same file system in an area of 0xb000 bytes, again at an offset that
+//! varies. Window offsets seen: 0x40600 (a Tesla V100 SXM2 32 GB in a stock trace, a Quadro
+//! GV100), 0x3f600 (five Quadro GV100) and 0x3e600 (two Tesla V100 PCIe 16 GB).
 
 /// BAR0 offset of the PROM window (`NV_PROM_DATA`).
 pub const PROM_BASE: u64 = 0x30_0000;
@@ -252,12 +258,17 @@ impl<F: FnMut(u64) -> u32> Prom<F> {
         Some(Header::from_words(self.word(block)?, self.word(block + 4)?))
     }
 
-    /// The 128 bytes of the block sum to 0 modulo 256.
+    /// The 128 bytes of the block sum to 0 modulo 256, or state bit 3 exempts it from the
+    /// checksum, as in stock (`_nv013819rm`).
     fn block_sum_ok(&mut self, block: u32) -> Option<bool> {
         let mut sum = 0u8;
         let mut i = 0;
         while i < BLOCK {
-            for b in self.word(block + i)?.to_le_bytes() {
+            let word = self.word(block + i)?;
+            if i == 0 && word & 0x08 != 0 {
+                return Some(true);
+            }
+            for b in word.to_le_bytes() {
                 sum = sum.wrapping_add(b);
             }
             i += 4;
@@ -678,6 +689,21 @@ mod tests {
         assert!(!none.read().found);
     }
 
+    /// The V100 area: 0xb000 bytes, at the window offsets seen on GV100 boards.
+    #[test]
+    fn reads_the_v100_area_up_to_its_last_block() {
+        for base in [0x3_e600, 0x3_f600, 0x4_0600] {
+            let mut im = standard(base);
+            im.bytes[base + 8..base + 12].copy_from_slice(&0xb000u32.to_le_bytes());
+            im.next = 0xb000 / 0x80 - 1;
+            im.block(0x06, b"PBL", 0, 1, &object(b"PBL", 3, 0, 0x70));
+            let ir = im.read();
+            assert_eq!((ir.area, ir.area_size), (base as u32, 0xb000));
+            assert!(ir.img().is_some() && ir.obd().is_some());
+            assert_eq!(ir.object_version(b"PBL"), Some((3, 0)));
+        }
+    }
+
     #[test]
     fn superseded_and_corrupt_blocks_are_ignored_newest_copy_wins() {
         let mut im = standard(0x2_0000);
@@ -691,6 +717,26 @@ mod tests {
         wrap.block(0x06, b"PBL", 0, 0xff, &object(b"PBL", 3, 0, 0x70)[..0x70]);
         wrap.block(0x06, b"PBL", 0, 0x00, &object(b"PBL", 3, 1, 0x70)[..0x70]);
         assert_eq!(wrap.read().object_version(b"PBL"), Some((3, 1)));
+    }
+
+    /// Every reader takes a block with state bit 3 set without its checksum, and no other block.
+    #[test]
+    fn a_wrong_checksum_counts_unless_state_bit_3_is_set() {
+        for (state, read) in [(0x0e, true), (0x06, false), (0x02, false)] {
+            let mut im = standard(0x2_0000);
+            let mut image = img();
+            image[8] = b'X';
+            let (een, list) = (object(b"EEN", 7, 0, 0x70), object(b"PBL", 2, 1, 0x70));
+            for object in [&image, &een, &list] {
+                let at = im.block(state, object[..3].try_into().unwrap(), 0, 4, object);
+                im.bytes[at + 8] ^= 0xff;
+            }
+            let ir = im.read();
+            assert_eq!(ir.img().unwrap()[8] == b'X', read, "{state:#x}");
+            assert_eq!(ir.object_version(b"EEN").unwrap().0 == 7, read);
+            let rd = |addr| crate::le::u32(&im.bytes, (addr - PROM_BASE) as usize);
+            assert_eq!(read_pbl_into(rd, &mut [0; 1536]).is_some(), read);
+        }
     }
 
     #[test]

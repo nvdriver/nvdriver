@@ -1410,7 +1410,7 @@ pub fn gpu_inforom_object_version(params: &mut [u8], pci_device_id: u32) -> NvSt
     status::OK
 }
 
-/// 0x2080013f `NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO` on a Tesla P100 PCIe 16 GB, from the
+/// 0x2080013f `NV2080_CTRL_CMD_GPU_GET_OEM_BOARD_INFO` on a Tesla P100 PCIe 16 GB or GV100, from the
 /// InfoROM OBD object of its flash file system (`gpu::gp100_inforom`). The fields of
 /// `NV2080_CTRL_GPU_GET_OEM_BOARD_INFO_PARAMS` (`ctrl2080gpu.h`) up to `board699PartNumber`
 /// are, in order and size, the fields of `INFOROM_OBD_OBJECT_V1_XX` after its 8-byte header
@@ -1439,8 +1439,9 @@ pub fn gp100_oem_board_info(
     status::OK
 }
 
-/// 0x20800156 `NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION` on a Tesla P100 PCIe 16 GB: the
-/// IMG version string of the flash file system; `NOT_SUPPORTED` without an intact IMG.
+/// 0x20800156 `NV2080_CTRL_CMD_GPU_GET_INFOROM_IMAGE_VERSION` on a Tesla P100 PCIe 16 GB or GV100:
+/// the IMG version string of the flash file system; `NOT_SUPPORTED` without an intact IMG, also
+/// where stock names the damage (stock divergence SD-104).
 #[inline(never)]
 pub fn gp100_inforom_image_version(
     inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
@@ -1462,8 +1463,8 @@ pub fn gp100_inforom_image_version(
     status::OK
 }
 
-/// 0x2080014b `NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION` on a Tesla P100 PCIe 16 GB: the
-/// version in the object header in the flash file system. nvidia-smi's "OEM Object" is the
+/// 0x2080014b `NV2080_CTRL_CMD_GPU_GET_INFOROM_OBJECT_VERSION` on a Tesla P100 PCIe 16 GB or GV100:
+/// the version in the object header in the flash file system. nvidia-smi's "OEM Object" is the
 /// OBD answer, "ECC Object" the ECC one. An object the InfoROM does not hold (stock prints
 /// "Power Management Object" N/A on these cards) answers `OBJECT_NOT_FOUND`, which
 /// nvidia-smi shows as N/A.
