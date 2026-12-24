@@ -5127,7 +5127,8 @@ fn dev_gr_get_info_v1_gsp(
 }
 
 /// Translates v1 `NV2080_CTRL_CMD_GPU_GET_ENGINES` (`0x2080_0123`, 16 B + optional `u32[n]`)
-/// through GSP-RM `0x2080_0170` (`GPU_GET_ENGINES_V2`, 340 B) + `objs::kernel_view`.
+/// through GSP-RM `0x2080_0170` (`GPU_GET_ENGINES_V2`, 340 B) + `objs::kernel_view`. The reply
+/// follows the same rules as without GSP-RM ([`nv_rs_core::rmapi::providers::kernel_ce::engines_v1`]).
 #[inline(never)]
 fn gpu_get_engines_v1_gsp(
     g: &mut Ga10xGpu,
@@ -5137,6 +5138,11 @@ fn gpu_get_engines_v1_gsp(
     params: &mut [u8],
     nested: &mut [u8],
 ) -> Option<i32> {
+    let refused = nv_rs_core::rmapi::providers::kernel_ce::engines_v1_request(params);
+    if refused != nv_rs_core::rmapi::status::OK {
+        wr(top, 28, refused.0);
+        return Some(0);
+    }
     let v2 = scratch(340);
     let r = gpu_engines_v2_cached(g, client, object, v2);
     if r != Ok(0) {
@@ -5144,25 +5150,14 @@ fn gpu_get_engines_v1_gsp(
         return Some(0);
     }
     let total = (rd(v2, 0) as usize).min(84);
-    let ptr = u64::from(rd(params, 8)) | (u64::from(rd(params, 12)) << 32);
-    if ptr == 0 {
-        wr(params, 0, total as u32);
-        wr(top, 28, 0);
-    } else {
-        let cap = rd(params, 0) as usize;
-        let max_n = cap.min(nested.len() / 4);
-        let copy_n = total.min(max_n);
-        for i in 0..copy_n {
-            wr(nested, i * 4, rd(v2, 4 + i * 4));
-        }
-        wr(params, 0, copy_n as u32);
-        wr(top, 28, if total > max_n { 0x3a } else { 0 });
-    }
+    let types = (0..total).map(|i| rd(v2, 4 + i * 4));
+    let st = nv_rs_core::rmapi::providers::kernel_ce::engines_v1(types, params, nested);
+    wr(top, 28, st.0);
     trace(
-        b"control GPU_GET_ENGINES v1->v2 (object, count, has_list)\0",
+        b"control GPU_GET_ENGINES v1->v2 (object, count, status)\0",
         object,
         total as u32,
-        u32::from(ptr != 0),
+        st.0,
         0,
     );
     Some(0)
@@ -17173,6 +17168,56 @@ mod tests {
 
         drop_client(gpu, client);
         assert_eq!(res, Some(ST_NO_MEMORY));
+    }
+
+    /// With GSP-RM, GET_ENGINES v1 answers by the rules of stock `_nv057801rm` as well.
+    #[test]
+    fn get_engines_v1_refuses_a_list_without_room_for_every_engine() {
+        const ENGINES: [u32; 4] = [0x1, 0x9, 0x13, 0x26];
+        const GPU: u32 = 1;
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            ga10x::with_test_control_gpu(GPU, gsp, || {
+                let g = ga10x::get(GPU).unwrap();
+                // A bad request is refused without asking GSP-RM: the engines are not cached yet,
+                // and this test has no kernel call to ask for them.
+                for (count, list) in [(5, 0), (0, 0x1000), (0x4_0001, 0x1000)] {
+                    let (mut top, mut params) = ([0u8; 32], [0u8; 16]);
+                    wr(&mut params, 0, count);
+                    wr(&mut params, 8, list);
+                    let sent = gpu_get_engines_v1_gsp(g, 2, 3, &mut top, &mut params, &mut []);
+                    assert_eq!((sent, rd(&top, 28), rd(&params, 0)), (Some(0), 0x1f, count));
+                }
+                let mut v2 = [0u8; 340];
+                wr(&mut v2, 0, ENGINES.len() as u32);
+                for (i, engine) in ENGINES.into_iter().enumerate() {
+                    wr(&mut v2, 4 + 4 * i, engine);
+                }
+                let cache = &mut g.rm_ctrl_cache;
+                cache.note_answer(0x2080, 0x2080_0170, None, 0, Some(&mut v2));
+                // (count, list pointer) -> (status, count)
+                for (count, list, expected) in [
+                    (0, 0, (0, 4)),
+                    (5, 0, (0x1f, 5)),
+                    (0, 0x1000, (0x1f, 0)),
+                    (3, 0x1000, (0x2, 3)),
+                    (4, 0x1000, (0, 4)),
+                    (6, 0x1000, (0, 4)),
+                ] {
+                    let (mut top, mut params) = ([0u8; 32], [0u8; 16]);
+                    let mut nested = std::vec![0xa5u8; if list == 0 { 0 } else { 4 * count as usize }];
+                    wr(&mut params, 0, count);
+                    wr(&mut params, 8, list);
+                    let sent = gpu_get_engines_v1_gsp(g, 2, 3, &mut top, &mut params, &mut nested);
+                    assert_eq!(sent, Some(0));
+                    assert_eq!((rd(&top, 28), rd(&params, 0)), expected, "{count} {list:#x}");
+                    for i in 0..nested.len() / 4 {
+                        let written = expected.0 == 0 && i < ENGINES.len();
+                        let word = if written { ENGINES[i] } else { 0xa5a5_a5a5 };
+                        assert_eq!(rd(&nested, 4 * i), word, "{count} word {i}");
+                    }
+                }
+            })
+        });
     }
 
     #[test]

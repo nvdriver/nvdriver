@@ -407,6 +407,50 @@ a new entry starts at SD-26.
   `retire_detached_tables`), `src/nvidia/kernel/gsp_route.rs` (the callers of `unsparsify_range`).
 - **Status:** open.
 
+### SD-109: GA10x-route video memory asked for optional compression is allocated uncompressed
+- **Stock:** on Turing and later the CPU-RM grants a vidmem request with `NVOS32_ATTR_COMPR_ANY` a compressible PTE kind
+  (`memmgrAllocHal_GM107`, `memmgrChooseKind_TU102`, `kmemsysAllocComprResources_KERNEL`: `GENERIC_MEMORY_COMPRESSIBLE`
+  0x08, `COMPR_REQUIRED` and `ZBC_PREFER_ZBC` written back) and scrubs it with a compressible kind
+  (`memmgrGetPteKindForScrubber_TU102`, kind 0x09), through CeUtils in virtual mode when comptags are 1:1
+  (`memmgrInitCeUtils_IMPL`), so the CE memset also clears the compression bits. Observed [O]: stock
+  620.85.02 on an RTX 3090 answers the Vulkan video images' `NVOS32_FUNCTION_ALLOC_SIZE` (flags 0xc10d, attr
+  0x01002000, attr2 0x4) with attr 0x11001000, attr2 0x6, format 0x08.
+- **nvdriver:** with `ga10x_gsp=1` the asynchronous scrubber (`ga10x_scrub`) is up, so client video allocations
+  (class 0x40) come back as clean grants (`ScrubGrant::Clean`). `Bound::video_memory`'s clean branch
+  (`clean_grant_compr`, `downgrade_compressible`) rewrites a compressible kind to the uncompressed one, because that
+  scrubber zeroes through the physical aperture and leaves the compression bits alone: attr 0x11000000
+  (`COMPR_NONE`), attr2 0x5 (`ZBC_PREFER_NO_ZBC`), format 0x06. `COMPR_REQUIRED` fails with NOT_SUPPORTED. When the
+  scrubber is down, the synchronous path does the same: `scrub_video_memory_for_kind` refuses the compressible kind
+  and `video_memory` downgrades. The GSP-RM sessions of `gsp_bringup` keep compression when their scrubber has a BAR1
+  scratch window.
+- **Why:** there is no compression-aware scrub on that route; a compressible surface zeroed with an uncompressed kind
+  could read back stale compressed data.
+- **Stock's likely reason:** guess: memory bandwidth, and ZBC fast clears, which need a compressible surface.
+- **Suspect it when:** a graphics or video workload passes on stock and fails or runs slower here, and the capture
+  shows `COMPR_ANY` allocations answered with format 0x06 instead of 0x08 (for example #2518, Vulkan encode QP
+  feedback, where this is the only allocation-level difference before the first failing query; not confirmed as the
+  cause).
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`Bound::video_memory`, `clean_grant_compr`, `downgrade_compressible`),
+  `src/nvidia/kernel/rmapi_engine.rs` (`scrub_video_memory_for_kind`).
+- **Status:** open.
+
+### SD-112: a double-bit memory error on GV100 is reported once a second, without its address
+- **Stock:** the FBPA ECC interrupt service `_nv044644rm` prints Xid 48 and Xid 171 with physical address, partition and
+  subpartition (`0x478588`, `0x4785cb`), if the address differs from the last one printed for the GPU (`0x478553`).
+- **nvdriver:** the 1 Hz runtime tick prints one Xid 48 line per poll, without an address and without Xid 171. It lists
+  each `partition/subpartition` whose count is above its last known value (physical partition numbers, as in stock), or
+  `unknown` if there is none. Known values are those at the start and at each line. A new error at the last address is
+  reported again; errors from before the runtime started are not, unless the partition could not be read then.
+- **Why:** there is no FBPA interrupt service here, and the address words are not read. `nvdriver-tune` lowers the memory
+  clock once per Xid 48 line, so one poll must not print several.
+- **Stock's likely reason:** guess: the address is needed to retire the page.
+- **Suspect it when:** a script finds no `physAddr` or no Xid 171, a line comes late or lists several places, the place
+  reads `unknown` (the total rose only because a partition with known counts could be read again), or a place is missing
+  (its count fell after the last line and rose again, but not above its known value).
+- **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`take_risen_dbe`), `kernel-open/nvidia/gpu_owner.c`
+  (`nv_rs_ecc_dbe_xid_log`), called from `src/nvidia/kernel/pmu_bringup.rs`.
+- **Status:** open.
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
@@ -1073,6 +1117,34 @@ a new entry starts at SD-26.
 
 ## RM API objects
 
+### SD-113: the ECC state of a GV100 can come from bit 0 of `0x9a050c`, and UVM is told that ECC is on
+- **Stock:** takes the ECC state from FECS register `0x409660`: bit 16 for the FBPA and 15 for L2 (`_nv031834rm`). A
+  graphics unit is on with its own bit (12, 13, 14 and 17: `_nv033918rm`, `_nv033911rm`, `_nv033914rm`, `_nv033905rm`)
+  or with its override byte, which `_nv044618rm` sets for all four once bit 15 or 16 is set and the checks pass: a VBIOS
+  gate that is missing or open and, with bit 16 set, bit 4 of `0x9a050c` (`_nv044317rm`). `0x20800133` answers from the
+  `EEN` object and a VBIOS bit (`_nv057868rm`). UVM is told ECC is on only if `0x2080012f` shows a supported unit and
+  all of those enabled (`_nv046795rm`). No stock test of bit 0 of `0x9a050c` was found.
+- **nvdriver:** only `0x2080012f` uses `0x409660`: all six units on if all six bits are set and those checks pass, or
+  all off if none is set, the gate is open and `EEN` is valid. `EEN` is put together from its blocks like `IMG` and
+  `OBD` (SD-104), so with overlapping blocks the answer can be OK with ECC off where stock says NOT_SUPPORTED, or the
+  reverse. In every other state, after a failed read, with all ones or `0xbadxxxxx` in the word that holds the gate, and
+  with `disable_ecc=1` (which skips these register and gate reads, but not that of `EEN`), the stored bit 0 of
+  `0x9a050c` decides for all six together: on, or NOT_SUPPORTED. Stock then shows, with some bits set, a state for each
+  unit; with all set but bit 4 clear, units 3 to 6 on and 0 and 1 zero; with a unit on but the gate closed,
+  NOT_SUPPORTED, as with none on and no open gate or valid `EEN`. The retired pages, `0x20800133` and the ECC counters
+  always use bit 0. UVM is always told that ECC is on, except with `disable_ecc=1`. The parameter also clears the stored
+  bit 0 at the first open, after activation. A later activation (system resume, runtime resume with `rtd3_enable`, open
+  after a PCIe error) stores it as read; then only UVM is told off.
+- **Why:** the scrub-done byte of a mixed state depends on the hardware scrub, which is not modelled, and no mixed state
+  and no GV100 with ECC off was ever recorded.
+- **Stock's likely reason:** not known.
+- **Suspect it when:** `nvidia-smi` shows another ECC mode than stock on a GV100, or ECC counters while the mode is
+  Disabled, or UVM checks for ECC errors on a GV100 with ECC off.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_GPU_ECC_STATUS`, `CMD_GPU_QUERY_ECC_CONFIGURATION`),
+  `src/nvidia/src/rmapi/nvml_ctrl.rs` (`read_gv100_ecc_units`), `src/nvidia/kernel/rmapi_node.rs`
+  (`finish_runtime_activation`), `src/nvidia/kernel/uvm_interface_ffi.rs` (`register_live_gv100`).
+- **Status:** open.
+
 ### SD-66: a copied context DMA binds to the memory its handle names in the copy's client
 - **Stock:** a context DMA can be copied (`ctxdmaCanCopy`), and the copy constructor of `ctxdmaConstruct`
   (`src/nvidia/src/kernel/mem_mgr/context_dma.c`, `RS_IS_COPY_CTOR`) takes the source's Memory object and its
@@ -1090,6 +1162,52 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/gpu.rs` (`GpuClasses::rebind_copied_context_dma`), `src/nvidia/src/rmapi/node.rs`
   (`dup_object`, `import_slot`, the import batch).
 - **Status:** open.
+
+### SD-103: a channel's own GPFIFO schedule does part of what stock does
+- **Stock:** `_nv019339rm` (internal control of 0xa06f0103) clears physical +0x3b0 (the delayed scheduling flag) for
+  each parameter set except [1, 1, 1], and passes a list of one channel to `_nv028267rm`, with the skip and disable
+  forms included. The disable forms do nothing to a channel that is not on the runlist, and answer OK.
+- **nvdriver:** in a group that runs, the plain form [1, 0, 0] starts the one delayed channel. In a group that is not
+  in use, the call schedules this channel and each member that is not delayed. Another delayed member stays out until
+  its own schedule. The call also does this when the submission of a group schedule was not confirmed:
+  that schedule is completed in the same submission, with the enable that a sibling still misses. The other forms start
+  nothing in a group that is in use, and get the answer of the group schedule. Its checks come first: BUSY_RETRY for a
+  group on runlist 0 while a GR reset is in flight, and INVALID_STATE when a member, also a delayed one, is a graphics
+  channel in an external address space without its context binding. Then the answer is INVALID_ARGUMENT for [1, 1, 1],
+  also for a group that runs, and OK for the rest. While a submission of the group is still to confirm, [1, 0, 1]
+  submits the group's runlist again, and the forms that submit nothing get NOT_SUPPORTED. While a fault recovery of the
+  group is not confirmed, no channel starts in it: the plain form and a group schedule answer OK and start nothing, and
+  the allocation of a channel that would start at once answers BUSY_RETRY. A call that is refused or starts nothing
+  before the first engine step keeps the flag, because the flag also records that the channel's free has no engine work
+  to undo. A start that was tried clears it, also when the start fails, and the free then does the full stop. This
+  includes a start that failed at a step for another member: the client asked for this channel's start, so the next
+  group schedule can start it, as in stock after the call.
+- **Why:** the partial work of the skip forms was not traced. One group schedule at a time keeps one retry state.
+- **Stock's likely reason:** guess: bSkipSubmit and bSkipEnable let a client split one start into steps.
+- **Suspect it when:** a client that sets NVOS04 flags bit 6 uses a skip form and its channel does not run, a disable
+  form does not end the delay, a sibling runs before its own schedule, or a schedule after a fault answers OK and the
+  channel does not run.
+- **Code:** `src/nvidia/src/rmapi/channel.rs` (`Table::channel_schedule`, comment `stock divergence SD-103`).
+- **Status:** open.
+
+### SD-117: GM107, GP102, GP106, GP107 and GP108 list some classes that their stock list does not have
+- **Stock:** lists `0xa0e0` and `0xa0e1` on these chips, and `0xc0e1` on GP102 too (`_nv030504rm`, `_nv030505rm`,
+  `_nv030506rm`). `0xc3e0` and `0xc3e1` are only in the tables of later chips. GM107 has none of these five
+  (`_nv030499rm`). It lists the channel classes `0xa06f` and `0xa16f`, and with a display `0x9470`, `0x9471`, `0x947d`,
+  `0x917a`, `0x917b`, `0x917e` and `0x927c`.
+- **nvdriver:** the four Pascal chips list `0xc3e0` and `0xc3e1` in the places of `0xa0e0` and `0xa0e1`, and leave out
+  `0xc0e1`. All other classes in the list are those of stock. GP104 has the stock list, also for these classes. GM107
+  lists `0xc3e0` and `0xc3e1` too, `0xb06f` as the only channel class, and of the display classes only `0x73`.
+- **Why:** NVML picks its ECC code from the class list and takes the first of `0xc3e0`/`0xc3e1`, `0xc0e0`/`0xc0e1` and
+  `0xa0e0`/`0xa0e1` that it finds (580.178.04 `libnvidia-ml.so`, disassembly). Our allocator accepts only the first pair.
+  After these NVML takes `0x90e0`/`0x90e1`, which stock GM107 has; ours accepts them, but not their counter controls.
+  CUDA takes the channel class from the list, and our allocator has no `0xa06f` or `0xa16f`. The display classes would
+  be accepted without display hardware behind them.
+- **Stock's likely reason:** not applicable: its allocator has the classes that it lists.
+- **Suspect it when:** a client that knows only the Pascal ECC classes finds none on these chips, ECC counters on GP104
+  are missing where another GP10x shows them, or a client finds no display or no known channel class on a GM107.
+- **Code:** `src/nvidia/src/rmapi/providers/class_db.rs` (`listed_ecc_class`, `map_class_for_arch`).
+- **Status:** open, until the allocator has the stock classes.
 
 ## Failed teardown
 
@@ -1204,6 +1322,28 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/rmapi_node.rs` (`spill_top_up`, `spill_lend`, `spill_after_free`), comments `stock divergence SD-102`.
 - **Status:** open.
 
+### SD-116: ACR unload image and PMU mappings kept after an unconfirmed PMU stop on GV100
+- **Stock:** logs a failed ACR unload and frees the memory anyway. `_nv016972rm` frees the unload image on every path
+  (the failure branch `0xa3fad2` joins the normal one at `0xa3f831`), and the shutdown `_nv000842rm` frees the PMU
+  buffers (`_nv051856rm`) whatever the unload pass returned (580.178.04 `nv-kernel.o_binary`).
+- **nvdriver:** differs on purpose. It frees the unload image only if its address was never given to the PMU, or if the
+  unload succeeded and the PMU was seen reset and halted. The PMU mappings and their buffers follow the same stop rule.
+  What is kept stays with its DMA context, even with bus mastering confirmed off.
+- **Why:** a PMU that did not stop may still use this memory, and the next open turns bus mastering on before it resets
+  the PMU. No PMU hang was seen on hardware; a PMU read of the freed image is not ruled out, a write neither found nor
+  excluded. A halted PMU whose unload status is an error (GV100: SEC2 `MAILBOX0`) is kept too, with no known hazard.
+- **Why there is no recovery owner:** it would release only BAR0. GV100 has no verified reset rule (SD-49), so the memory
+  and its DMA token would stay, and the GPU would still need a successful unload. It would also let a rebind turn bus
+  mastering on while the old PMU may still run.
+- **What it costs:** the bring-up or session teardown fails. The next open on the same binding is allowed; if a protected
+  region is still set, it only tries the unload again. Unbinding frees nothing: BAR0 stays claimed, so a rebind gets
+  `-EBUSY`, and `rmmod` fails because the context holds the PCI lease that pins the module. Only a reboot clears this.
+  Each case uses one of 160 module-wide DMA tokens; with none left, no new PCI DMA context can be created.
+- **Stock's likely reason:** guess: it expects the unload to succeed and has no path that keeps the memory.
+- **Suspect it when:** dmesg has `a DMA context was dropped open` and bring-up note `41430074` (bit 0: the image), then a
+  rebind fails with `-EBUSY` or the module cannot be unloaded.
+- **Code:** `src/nvidia/kernel/acr_bringup.rs` (`unload_step`, `cleanup`). **Status:** open.
+
 ## VBIOS Fan 2.x admission
 
 ### SD-85 — Fan Cooler Table extent is checked before classification
@@ -1314,6 +1454,40 @@ a new entry starts at SD-26.
   caller holds).
 
 ## InfoROM
+
+### SD-97: the `RI` InfoROM locator and the Pascal mount refuse some states that stock may accept, and the mount has no SPI object
+- **Stock:** 580.178.04 `_nv037083rm` finds the InfoROM of GM107 to GV100 through an `RI` record in the VBIOS. A `0xbad`
+  read of `NV_PMC_BOOT_1` is only logged. When bits 17:16 of that register are 1, `_nv031028rm` reads a VF register
+  (`0x8f020` or `0xf020`) to decide if this path is open. `_nv051772rm` masks the `0xe208` word for the image offset and
+  does not check it for a fault. `_nv000059rm` sets up the SPI path for DCB version 0x40 or higher, and reads the
+  version from stock's own copy of the VBIOS. What it does with a DCB pointer that is absent or too low is not
+  established. `_nv037083rm` answers `NOT_SUPPORTED` (0x56) and mounts nothing when `inforom+0x670` is clear or the Spi
+  object (`+0x200`) gives no device. `_nv037150rm` sets the flag and `_nv051519rm` constructs the device at adapter
+  bring-up; an allocation or a construction can fail there. `_nv051772rm` refuses while a reset-in-progress flag is set
+  (`gpu+0x917`, `+0x918`, `+0x926`). The PROM reads toggle bit 0 of `0xe208`.
+- **nvdriver:** the locator refuses when `NV_PMC_BOOT_1` is a PRI-fault or all-ones word, and when its bits 17:16 are 1
+  (the VF register is not read). It refuses a PRI-fault or all-ones `0xe208` word with status 0x40, the status of an
+  unaligned offset. The DCB check gives no version when the word with the DCB pointer or the word with the version is a
+  PRI-fault or all-ones word, or when the pointer is below 0x40. The Pascal mount applies all these
+  checks. It also refuses a VBIOS image that does not start at PROM offset 0 (an image with an NVGI prefix), before it
+  looks for the `RI` record. It reads the PROM window without an SPI object, so the flag and the device count as present
+  (`Gates { spi_flag: true, spi_device: true }`) and their allocation or construction can't fail. The reset flags have
+  no counterpart, and `0xe208` is only read. After a refusal the three InfoROM controls answer as on a board without an
+  `RI` record.
+- **Why:** these words are the only input for each decision, and the reader takes them from the card and not from a
+  checked copy. A fault word can look like an aligned offset or a valid version. Where stock's answer is not known or
+  needs a register that is not modelled, "no InfoROM" is the safe answer. Only the zero-based view has evidence (a Tesla
+  P40 dump and the trace of #1454): the offsets are not translated for another base, and stock's answer for such an
+  image is not established. This driver has no SPI object and does no
+  such reset.
+- **Stock's likely reason:** guess: a card that returns fault words this early fails elsewhere in stock's bring-up, so
+  this path does not check again. Also a guess: stock shares one SPI device object with the firmware update path, which
+  also writes.
+- **Suspect it when:** nvdriver reports no InfoROM on a Pascal board where stock reports one, most of all when bits 17:16
+  of `NV_PMC_BOOT_1` are 1 or the VBIOS image has an NVGI prefix; or stock reports none and nvdriver reports one.
+- **Code:** `src/nvidia/src/gpu/inforom_locate.rs` (`boot1_admits_vbios_path`, `admits_mount`, `flash_offset_on_card`),
+  `src/nvidia/src/gpu/rom_dcb.rs` (`inforom_version`), `src/nvidia/kernel/rmapi_inforom.rs` (`mount_ri_block_fs`).
+- **Status:** open.
 
 ### SD-104: the InfoROM flash file system is found by its magic, and a damaged image version reads as absent
 - **Stock:** `_nv037083rm` takes the area's flash offset and size from an `RI` record in the VBIOS and clears bit 0 of
