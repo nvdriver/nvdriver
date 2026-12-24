@@ -7,9 +7,9 @@ import tempfile
 import unittest
 
 if __package__:
-    from .cc_helper import cc_cmd
+    from .cc_helper import cc_cmd, run_probe
 else:
-    from cc_helper import cc_cmd
+    from cc_helper import cc_cmd, run_probe
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -97,7 +97,10 @@ class DesktopCrcTests(unittest.TestCase):
             for name, gpu, valid_errors, missing_errors, expected in cases:
                 with self.subTest(name=name):
                     args = (gpu, *valid_errors, *missing_errors)
-                    result = subprocess.run([binary, *map(str, args)])
+                    try:
+                        result = subprocess.run([str(binary), *map(str, args)], cwd=tmp, timeout=15)
+                    except subprocess.TimeoutExpired as exc:
+                        raise AssertionError(f"desktop_crc[{name}] probe timed out after 15s") from exc
                     self.assertEqual(result.returncode, expected)
 
     def test_c_contract_fixtures(self):
@@ -110,7 +113,7 @@ class DesktopCrcTests(unittest.TestCase):
                         [*cc_cmd(), "-Wall", "-Wextra", "-Werror", str(ROOT / rel), "-o", str(exe)],
                         cwd=ROOT, check=True,
                     )
-                    subprocess.run([str(exe)], check=True)
+                    run_probe(exe, Path(rel).stem, cwd=tmp)
 
     def test_non_drm_device_refused_and_smoke_evaluate(self):
         """Non-DRM char/regular files are refused before open() with JSON output, and smoke_evaluate() handles all outcomes."""
@@ -122,7 +125,13 @@ class DesktopCrcTests(unittest.TestCase):
                 cwd=ROOT, check=True,
             )
             # /dev/null is char major 1, not DRM major 226 -> refused before open() with JSON
-            cp = subprocess.run([str(smoke_exe), "--card", "/dev/null"], capture_output=True, text=True)
+            try:
+                cp = subprocess.run(
+                    [str(smoke_exe), "--card", "/dev/null"],
+                    cwd=tmp, capture_output=True, text=True, timeout=15,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise AssertionError("desktop_drm_smoke[/dev/null] probe timed out after 15s") from exc
             self.assertEqual(cp.returncode, 1)
             self.assertIn("not a DRM character device", cp.stderr)
             self.assertIn('"nvkms_skipped": false', cp.stdout)
@@ -162,7 +171,7 @@ int main(void) {
 """
             eval_exe = Path(tmp) / "eval-test"
             subprocess.run([*cc_cmd(), "-x", "c", "-", "-o", str(eval_exe)], cwd=ROOT, input=eval_src, text=True, check=True)
-            subprocess.run([str(eval_exe)], check=True)
+            run_probe(eval_exe, "smoke_evaluate", cwd=tmp)
 
 
 if __name__ == "__main__":
