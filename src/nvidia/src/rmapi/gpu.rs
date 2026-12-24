@@ -5191,26 +5191,37 @@ pub fn gpu_gid_info(gpu_id: u32, gpu: &GpuFacts, params: &mut [u8]) -> NvStatus 
             params[12 + i] = b;
         }
     } else {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let prefix = b"GPU-";
-        let mut pos = 12usize;
-        for &b in prefix {
-            params[pos] = b;
-            pos += 1;
-        }
-        for (i, &b) in uuid.iter().enumerate() {
-            if matches!(i, 4 | 6 | 8 | 10) {
-                params[pos] = b'-';
-                pos += 1;
-            }
-            params[pos] = HEX[(b >> 4) as usize];
-            params[pos + 1] = HEX[(b & 0xf) as usize];
-            pos += 2;
-        }
+        let pos = 12 + write_uuid_text(&mut params[12..], b"GPU-", &uuid);
         params[pos] = 0;
         put(params, 8, (pos - 12 + 1) as u32);
     }
     status::OK
+}
+
+/// Writes `prefix` and the 36-character text form of `uuid` to the start of `out`, without
+/// a terminating NUL: lower-case hex digits with a dash before bytes 4, 6, 8 and 10. This is
+/// RM's `GPU-` string of `NV2080_CTRL_CMD_GPU_GET_GID_INFO` and UVM's `uvm_uuid_string`
+/// (`uvm_common.c`). Returns the bytes written; output stops at `out.len()`.
+pub fn write_uuid_text(out: &mut [u8], prefix: &[u8], uuid: &[u8; 16]) -> usize {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    fn push(out: &mut [u8], pos: &mut usize, b: u8) {
+        if let Some(slot) = out.get_mut(*pos) {
+            *slot = b;
+            *pos += 1;
+        }
+    }
+    let mut pos = 0usize;
+    for &b in prefix {
+        push(out, &mut pos, b);
+    }
+    for (i, &b) in uuid.iter().enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            push(out, &mut pos, b'-');
+        }
+        push(out, &mut pos, HEX[(b >> 4) as usize]);
+        push(out, &mut pos, HEX[(b & 0xf) as usize]);
+    }
+    pos
 }
 
 /// 0x20801201 `NV2080_CTRL_CMD_GR_GET_INFO` (`_nv058173rm` [D] -> `_nv013957rm` [D],
@@ -11205,22 +11216,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             }
             put(params, 0x108, 16);
         } else {
-            const HEX: &[u8; 16] = b"0123456789abcdef";
-            let prefix = b"GPU-";
-            let mut pos = 8usize;
-            for &b in prefix {
-                params[pos] = b;
-                pos += 1;
-            }
-            for (i, &b) in uuid.iter().enumerate() {
-                if matches!(i, 4 | 6 | 8 | 10) {
-                    params[pos] = b'-';
-                    pos += 1;
-                }
-                params[pos] = HEX[(b >> 4) as usize];
-                params[pos + 1] = HEX[(b & 0xf) as usize];
-                pos += 2;
-            }
+            let pos = 8 + write_uuid_text(&mut params[8..], b"GPU-", &uuid);
             params[pos] = 0;
             put(params, 0x108, (pos - 8 + 1) as u32);
         }

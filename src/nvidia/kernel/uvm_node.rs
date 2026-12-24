@@ -13,6 +13,7 @@ use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::gpu_slots::GpuSlots;
 use nv_rs_core::uvm::ioctl::{self, MappingAttributes};
 use nv_rs_core::uvm::pde0_split::{self, Pde0Entry, Split2m, Unmap4k, Write2m, Write4k};
+use nv_rs_core::uvm::procfs::{self, EntryNames, GpuInfo};
 use nv_rs_core::uvm::range_cursor::RangeCursor;
 use nv_rs_core::uvm::replayable_faults::{CoalescedFault, FaultMapResult, FaultPageMapper};
 use nv_rs_core::uvm::status;
@@ -129,6 +130,16 @@ unsafe extern "C" {
     ) -> u32;
     fn nv_rs_rmapi_node_trylock() -> i32;
     fn nv_rs_rmapi_node_unlock();
+    fn nv_rs_uvm_procfs_add_gpu(
+        slot: u32,
+        id_value: u32,
+        gpu_id: u32,
+        uuid: *const u8,
+        retained: u64,
+        names: *const EntryNames,
+    ) -> i32;
+    fn nv_rs_uvm_procfs_set_retained(slot: u32, count: u64);
+    fn nv_rs_uvm_procfs_remove_gpu(slot: u32);
     fn nv_rs_uvm_tools_lock();
     fn nv_rs_uvm_tools_unlock();
     fn nv_rs_uvm_copy_to_user(user: u64, src: *const c_void, len: usize) -> usize;
@@ -4376,7 +4387,8 @@ fn invalidate_semaphore_tlb(gpu_id: u32, root_phys: u64) -> Result<(), NvStatus>
 static mut SEM_POOLS: SemaphorePoolTable = SemaphorePoolTable::new();
 static mut CURRENT_MMAP_VMA: *mut c_void = ptr::null_mut();
 static mut CURRENT_UVM_FILE: usize = 0;
-/// Global UVM parent indices, protected by `nv_rs_uvm_lock`.
+/// Global UVM parent indices and which of their GPUs have `/proc/driver/nvidia-uvm` entries,
+/// protected by `nv_rs_uvm_lock`. Changed by [`retain_parent_slot`] and [`release_parent_slot`].
 static mut PARENT_GPU_SLOTS: GpuSlots = GpuSlots::new();
 
 /// Writes up to `count` contiguous 4 KiB VRAM (local or peer) PTEs within a single 2 MiB PDE0
@@ -4569,6 +4581,168 @@ fn external_object_bounds(
         return Err(status::INVALID_ARGUMENT);
     }
     Ok(backing)
+}
+
+/// Names handed to `nv_rs_uvm_procfs_add_gpu`, written in place under `nv_rs_uvm_lock`.
+static mut PROCFS_NAMES: EntryNames = EntryNames::EMPTY;
+
+/// Creates the entries of the retained GPU in `slot` (`add_gpu` -> `init_parent_procfs_dir`,
+/// `init_procfs_dirs`, `init_procfs_files`), with its current `retained_count`, which the info
+/// file shows from the moment it exists. False when they were not created: a foreign tree
+/// owns the path, removed entries are still being removed, or an entry could not be made
+/// (`uvm_node.c` logs it). The GPU stays retained without entries, and
+/// [`procfs_publish_pending`] tries again: at the next retain, or, after a removal, from
+/// [`nv_rs_uvm_procfs_publish_pending`].
+///
+/// # Safety
+/// Called with `nv_rs_uvm_lock` held.
+unsafe fn procfs_publish(slots: &mut GpuSlots, slot: usize, gpu_id: u32, uuid: &[u8; 16]) -> bool {
+    let names = unsafe { &mut *ptr::addr_of_mut!(PROCFS_NAMES) };
+    // `slot` < `gpu_slots::PARENT_SLOTS` (32).
+    let index = slot as u8;
+    names.write(index, uuid);
+    let id_value = procfs::gpu_id_value(index);
+    let retained = slots.retains(slot);
+    let rc = unsafe {
+        nv_rs_uvm_procfs_add_gpu(slot as u32, id_value, gpu_id, uuid.as_ptr(), retained, names)
+    };
+    if rc != 0 {
+        return false;
+    }
+    slots.set_published(slot);
+    true
+}
+
+/// Publishes every retained GPU that has no entries yet, from parent slot `from` on.
+/// `uvm_node.c` has just looked for a foreign tree when none of ours is live, so this is where
+/// a GPU skipped under one becomes visible once the path is free.
+///
+/// The device is looked up again by UUID (`gpu_id_of`) under the locks this runs under, not
+/// taken from the registration: the GPU may have been removed since and another GPU may have
+/// its PCI location and `gpu_id`, whose NUMA node `uvm_node.c` would then report under this
+/// UUID. A GPU that no device has any more is not published; it stays pending until its last
+/// release or until it is back.
+///
+/// # Safety
+/// Called with `nv_rs_uvm_lock` held.
+unsafe fn procfs_publish_pending(
+    slots: &mut GpuSlots,
+    mut from: usize,
+    gpu_id_of: impl Fn(&[u8; 16]) -> Option<u32>,
+) {
+    while let Some(gpu) = slots.pending(from) {
+        from = gpu.slot + 1;
+        let Some(gpu_id) = gpu_id_of(&gpu.uuid) else {
+            continue;
+        };
+        unsafe { procfs_publish(slots, gpu.slot, gpu_id, &gpu.uuid) };
+    }
+}
+
+/// The `gpu_id` of the device that has `uuid` now. Under the RM node lock, which RM API GPU
+/// add and remove hold: the UUID's device and the device `uvm_node.c` resolves from its
+/// `gpu_id` stay the same GPU.
+fn gpu_id_of_uuid(uuid: &[u8; 16]) -> Option<u32> {
+    unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }.map(|(_, id)| id)
+}
+
+/// `uvm_node.c` has removed the entries that kept GPUs registered meanwhile from being
+/// published: publishes the pending GPUs from parent slot `from` (the first one it put off)
+/// on, as the next retain would.
+///
+/// # Safety
+/// Called with the RM node lock and `nv_rs_uvm_lock` held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_procfs_publish_pending(from: u32) {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) };
+    unsafe { procfs_publish_pending(slots, from as usize, gpu_id_of_uuid) };
+}
+
+/// `uvm_gpu_retain_by_uuid` on the parent slots ([`PARENT_GPU_SLOTS`]): a GPU already present
+/// gains a retain, a new one takes the lowest free slot. `None` when every slot is taken (the
+/// caller fails the retain with `NV_ERR_INSUFFICIENT_RESOURCES`). The first retain of a GPU
+/// creates its `/proc/driver/nvidia-uvm` entries, later ones raise `retained_count`.
+/// Diagnostics never fail a registration: a GPU whose entries cannot be made is retained
+/// without them. `gpu_id` is the device the caller just found for `uuid`; `gpu_id_of` finds
+/// the device of a pending GPU's UUID now.
+///
+/// # Safety
+/// Called with `nv_rs_uvm_lock` held.
+unsafe fn retain_parent_slot(
+    gpu_id: u32,
+    uuid: &[u8; 16],
+    gpu_id_of: impl Fn(&[u8; 16]) -> Option<u32>,
+) -> Option<usize> {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) };
+    unsafe { procfs_publish_pending(slots, 0, gpu_id_of) };
+    let slot = slots.retain(uuid)?;
+    match slots.retains(slot) {
+        1 => {
+            unsafe { procfs_publish(slots, slot, gpu_id, uuid) };
+        }
+        count if slots.is_published(slot) => unsafe {
+            nv_rs_uvm_procfs_set_retained(slot as u32, count)
+        },
+        _ => {}
+    }
+    Some(slot)
+}
+
+/// `uvm_gpu_release_locked` on the parent slots: the last release frees the slot and removes
+/// the GPU's entries.
+///
+/// # Safety
+/// Called with `nv_rs_uvm_lock` held.
+unsafe fn release_parent_slot(uuid: &[u8; 16]) {
+    let slots = unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) };
+    let Some(slot) = slots.slot(uuid) else {
+        return;
+    };
+    let published = slots.is_published(slot);
+    slots.release(uuid);
+    if !published {
+        return;
+    }
+    match slots.retains(slot) {
+        0 => unsafe { nv_rs_uvm_procfs_remove_gpu(slot as u32) },
+        count => unsafe { nv_rs_uvm_procfs_set_retained(slot as u32, count) },
+    }
+}
+
+/// `uvm_node.c` removed the whole built-in tree so a stock nvidia_uvm can create its own:
+/// the retained GPUs stay retained and become pending.
+///
+/// # Safety
+/// Called with `nv_rs_uvm_lock` held.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_procfs_unpublish_all() {
+    unsafe { (*ptr::addr_of_mut!(PARENT_GPU_SLOTS)).unpublish_all() };
+}
+
+/// Formats `/proc/driver/nvidia-uvm/gpus/<id>/info` for `uvm_node.c`
+/// (`uvm::procfs::format_gpu_info`). Returns the bytes written to `out`.
+///
+/// # Safety
+/// `uuid` points to 16 readable bytes and `out` to `cap` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_procfs_format_info(
+    id_value: u32,
+    uuid: *const [u8; 16],
+    retained_count: u64,
+    closest_cpu_numa_node: i32,
+    out: *mut u8,
+    cap: usize,
+) -> usize {
+    if uuid.is_null() || out.is_null() {
+        return 0;
+    }
+    let info = GpuInfo {
+        id_value,
+        uuid: unsafe { *uuid },
+        retained_count,
+        closest_cpu_numa_node,
+    };
+    procfs::format_gpu_info(&info, unsafe { slice::from_raw_parts_mut(out, cap) })
 }
 
 /// Kernel UVM backend bridging `va_space::KernelFile` to the 5-level GV100 sysmem page tree
@@ -4784,13 +4958,12 @@ impl Backend for KernelUvmBackend {
                 return Ok(Err(st));
             }
         }
-        let Some((minor, _)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
+        let Some((minor, gpu_id)) = (unsafe { rmapi_node::lookup_gpu_by_uuid(uuid) }) else {
             return Ok(Err(NvStatus(0x12))); // NV_ERR_GPU_UUID_NOT_FOUND
         };
         let arch = unsafe { rmapi_node::gpu_arch_of_minor(minor) };
         let implementation = unsafe { rmapi_node::gpu_impl_of_minor(minor) };
-        let slots = unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) };
-        if slots.retain(uuid).is_none() {
+        if unsafe { retain_parent_slot(gpu_id, uuid, gpu_id_of_uuid) }.is_none() {
             return Ok(Err(status::INSUFFICIENT_RESOURCES));
         }
         let mut properties = GpuProperties::for_arch_impl(minor, *uuid, arch, implementation);
@@ -4799,7 +4972,7 @@ impl Backend for KernelUvmBackend {
     }
 
     fn release_gpu(&mut self, _gpu: u8, uuid: &[u8; 16]) -> Result<(), Unavailable> {
-        unsafe { &mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS) }.release(uuid);
+        unsafe { release_parent_slot(uuid) };
         Ok(())
     }
 
@@ -8589,6 +8762,169 @@ mod tests {
             assert_eq!(environment(&file).va_space_mm, open, "major {major:?}");
         }
         nv_rs_uvm_set_module_config(0);
+    }
+
+    unsafe extern "C" {
+        fn nv_rs_test_fail_next_uvm_procfs_add();
+        fn nv_rs_test_skip_uvm_procfs_add(skip: bool);
+        fn nv_rs_test_uvm_procfs_calls(add: *mut u32, remove: *mut u32);
+        fn nv_rs_test_uvm_procfs_last_gpu_id() -> u32;
+        fn nv_rs_test_uvm_procfs_added_retained(slot: u32) -> u64;
+    }
+
+    /// Every UUID is on a device (`gpu_id` 0).
+    fn present(_: &[u8; 16]) -> Option<u32> {
+        Some(0)
+    }
+
+    /// `(add_gpu, remove_gpu)` calls so far, which the stub counts per test thread.
+    fn procfs_calls() -> (u32, u32) {
+        let (mut add, mut remove) = (0, 0);
+        unsafe { nv_rs_test_uvm_procfs_calls(&mut add, &mut remove) };
+        (add, remove)
+    }
+
+    #[test]
+    fn failed_procfs_add_does_not_fail_the_registration() {
+        let uuid = [0x36; 16];
+        // The kernel-unit runner serializes tests that access UVM globals.
+        unsafe {
+            let (add0, remove0) = procfs_calls();
+            nv_rs_test_fail_next_uvm_procfs_add();
+            let slot = retain_parent_slot(0, &uuid, present);
+            assert!(slot.is_some());
+            assert_eq!(procfs_calls(), (add0 + 1, remove0));
+            // The next retain publishes it (add_gpu again), then raises its count.
+            assert_eq!(retain_parent_slot(0, &uuid, present), slot);
+            assert_eq!(procfs_calls(), (add0 + 2, remove0));
+            release_parent_slot(&uuid);
+            assert_eq!(procfs_calls(), (add0 + 2, remove0));
+            release_parent_slot(&uuid);
+            assert_eq!(procfs_calls(), (add0 + 2, remove0 + 1));
+        }
+    }
+
+    #[test]
+    fn skipped_retains_are_published_after_the_foreign_tree_is_gone() {
+        let (uuid_a, uuid_b, uuid_c) = ([0x41; 16], [0x42; 16], [0x43; 16]);
+        unsafe {
+            let (add0, remove0) = procfs_calls();
+            nv_rs_test_skip_uvm_procfs_add(true);
+            assert!(retain_parent_slot(0, &uuid_a, present).is_some());
+            assert!(retain_parent_slot(1, &uuid_b, present).is_some());
+            // Each retain retries the one before it; nothing is live, so nothing is removed.
+            assert_eq!(procfs_calls(), (add0 + 3, remove0));
+            release_parent_slot(&uuid_b);
+            assert_eq!(procfs_calls(), (add0 + 3, remove0));
+            nv_rs_test_skip_uvm_procfs_add(false);
+            // The path is free again: A is published first, then the new GPU.
+            assert!(retain_parent_slot(2, &uuid_c, present).is_some());
+            assert_eq!(procfs_calls(), (add0 + 5, remove0));
+            release_parent_slot(&uuid_a);
+            release_parent_slot(&uuid_c);
+            assert_eq!(procfs_calls(), (add0 + 5, remove0 + 2));
+        }
+    }
+
+    /// A deferred publication is for the device that has the GPU's UUID when it runs. A GPU
+    /// that was removed and replaced at its location (same `gpu_id`) is not published with the
+    /// replacement's device; once it is back elsewhere it is published with its own device.
+    #[test]
+    fn deferred_publication_revalidates_the_device_by_uuid() {
+        let (old, new) = ([0x51; 16], [0x52; 16]);
+        unsafe {
+            let (add0, remove0) = procfs_calls();
+            nv_rs_test_skip_uvm_procfs_add(true);
+            let a = retain_parent_slot(3, &old, present);
+            assert!(a.is_some());
+            assert_eq!(procfs_calls(), (add0 + 1, remove0));
+            nv_rs_test_skip_uvm_procfs_add(false);
+            // `old` is gone and `new` took gpu_id 3: only `new` is published.
+            assert!(retain_parent_slot(3, &new, |uuid| (*uuid == new).then_some(3)).is_some());
+            assert_eq!(procfs_calls(), (add0 + 2, remove0));
+            assert_eq!(nv_rs_test_uvm_procfs_last_gpu_id(), 3);
+            // `old` is back at gpu_id 9: published for that device, then retained again.
+            let back = |uuid: &[u8; 16]| Some(if *uuid == old { 9 } else { 3 });
+            assert_eq!(retain_parent_slot(9, &old, back), a);
+            assert_eq!(procfs_calls(), (add0 + 3, remove0));
+            assert_eq!(nv_rs_test_uvm_procfs_last_gpu_id(), 9);
+            for uuid in [&old, &old, &new] {
+                release_parent_slot(uuid);
+            }
+            assert_eq!(procfs_calls(), (add0 + 3, remove0 + 2));
+        }
+    }
+
+    /// A GPU published after it gained retains is created with its current `retained_count`,
+    /// so its info file never shows a count it does not have (1 for a GPU retained twice).
+    #[test]
+    fn deferred_publication_carries_the_retained_count() {
+        let (a, b) = ([0x61; 16], [0x62; 16]);
+        unsafe {
+            nv_rs_test_skip_uvm_procfs_add(true);
+            let slot_a = retain_parent_slot(0, &a, present).unwrap();
+            assert_eq!(retain_parent_slot(0, &a, present), Some(slot_a));
+            nv_rs_test_skip_uvm_procfs_add(false);
+            let slot_b = retain_parent_slot(1, &b, present).unwrap();
+            assert_eq!(nv_rs_test_uvm_procfs_added_retained(slot_a as u32), 2);
+            assert_eq!(nv_rs_test_uvm_procfs_added_retained(slot_b as u32), 1);
+            for uuid in [&a, &a, &b] {
+                release_parent_slot(uuid);
+            }
+        }
+    }
+
+    /// The publication after a procfs removal starts at the first GPU `uvm_node.c` put off:
+    /// a pending GPU before it (one whose publication failed in the run that queued the
+    /// removal) is left to the next retain.
+    #[test]
+    fn deferred_publication_resumes_at_the_first_gpu_put_off() {
+        let (a, b) = ([0x71; 16], [0x72; 16]);
+        unsafe {
+            nv_rs_test_skip_uvm_procfs_add(true);
+            let slot_a = retain_parent_slot(0, &a, present).unwrap();
+            let slot_b = retain_parent_slot(1, &b, present).unwrap();
+            nv_rs_test_skip_uvm_procfs_add(false);
+            let published = |slot| (*ptr::addr_of!(PARENT_GPU_SLOTS)).is_published(slot);
+            let (add0, remove0) = procfs_calls();
+            procfs_publish_pending(&mut *ptr::addr_of_mut!(PARENT_GPU_SLOTS), slot_b, present);
+            assert_eq!(procfs_calls(), (add0 + 1, remove0));
+            assert!(!published(slot_a) && published(slot_b));
+            // The next retain publishes A.
+            assert_eq!(retain_parent_slot(1, &b, present), Some(slot_b));
+            assert_eq!(procfs_calls(), (add0 + 2, remove0));
+            assert!(published(slot_a));
+            for uuid in [&a, &b, &b] {
+                release_parent_slot(uuid);
+            }
+            assert_eq!(procfs_calls(), (add0 + 2, remove0 + 2));
+        }
+    }
+
+    /// A full parent slot table fails the retain of a new GPU (`retain_gpu` returns
+    /// `NV_ERR_INSUFFICIENT_RESOURCES`) without touching procfs; a retained GPU still gains
+    /// retains, and releasing the refused UUID touches no tracked GPU.
+    #[test]
+    fn full_parent_slot_table_refuses_a_new_gpu() {
+        const FULL: usize = nv_rs_core::uvm::gpu_slots::PARENT_SLOTS;
+        unsafe {
+            let (add0, remove0) = procfs_calls();
+            for i in 0..FULL {
+                assert_eq!(retain_parent_slot(i as u32, &[0x80 + i as u8; 16], present), Some(i));
+            }
+            let full = FULL as u32;
+            assert_eq!(procfs_calls(), (add0 + full, remove0));
+            assert_eq!(retain_parent_slot(full, &[0x7f; 16], present), None);
+            assert_eq!(procfs_calls(), (add0 + full, remove0));
+            assert_eq!(retain_parent_slot(0, &[0x80; 16], present), Some(0));
+            release_parent_slot(&[0x7f; 16]);
+            release_parent_slot(&[0x80; 16]);
+            assert_eq!(procfs_calls(), (add0 + full, remove0));
+            for i in 0..FULL {
+                release_parent_slot(&[0x80 + i as u8; 16]);
+            }
+            assert_eq!(procfs_calls(), (add0 + full, remove0 + full));
+        }
     }
 
     std::thread_local! {
