@@ -4973,11 +4973,29 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 					    h_mem, 0x0040U, va.vram_offset, va.size,
 					    va.pte_kind, 0) == 0) {
 					entry->mem.rm_mem_handle = h_mem;
-					if (entry->mem.no_scanout)
-						ctx_ok = true;
-					else
+					if (entry->mem.no_scanout) {
+						struct nv_rs_modeset_vram_alloc qinfo;
+
+						/* Offscreen allocations require host RMAPI publication
+						 * for RM-FD export (`0x00003d05`); roll back the
+						 * GSP/EVO handle and fall back to sysmem if publication
+						 * did not succeed. */
+						memset(&qinfo, 0, sizeof(qinfo));
+						if (nv_rs_modeset_query_rm_mem(
+							    dev->h_client, h_mem, &qinfo) == 0) {
+							ctx_ok = true;
+						} else {
+							reg_mem_freed = kms_rm_free_confirmed(
+								dev->h_client, NV_KMS_H_DEVICE,
+								h_mem);
+							if (reg_mem_freed)
+								entry->mem.rm_mem_handle = 0;
+							ctx_ok = false;
+						}
+					} else {
 						ctx_ok = kms_bind_fb_ctxdma(dev, entry, h_mem, h_ctx,
 									    &ctx_freed);
+					}
 				} else {
 					/* Confirm any fresh GSP/EVO handle was rolled back before
 					 * reusing the IDA slot or releasing raw VRAM. */

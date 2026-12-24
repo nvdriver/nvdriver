@@ -1997,27 +1997,22 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
     unsafe {
         let _guard = LockGuard::acquire();
         let _node_guard = RmapiNodeLockGuard::acquire();
-        let mut evo_prev = None;
-        let mut gsp_fresh = false;
-        let mut rc = if let Some((evo_rc, prev)) = crate::evo_display::register_mem(
+        let rc = if let Some((evo_rc, _prev)) = crate::evo_display::register_mem(
             gpu_id, h_client, h_memory, h_class, phys_addr, size, pte_kind,
         ) {
-            if evo_rc == 0 {
-                evo_prev = Some(prev);
-            }
             evo_rc
         } else {
-            let (gsp_rc, fresh) = crate::gsp_route::modeset_gsp_register_mem(
+            crate::gsp_route::modeset_gsp_register_mem(
                 gpu_id, h_client, h_device, h_memory, h_class, phys_addr, size, pte_kind, flags,
-            );
-            gsp_fresh = fresh;
-            gsp_rc
+            )
         };
         if rc == 0
             && (h_class == 0 || h_class == 0x0040)
             && !crate::rmapi_node::has_modeset_video_mem(h_client, h_memory, gpu_id, phys_addr, size)
         {
-            let reg_rc = crate::rmapi_node::register_modeset_video_mem(
+            // Best-effort host RMAPI publication for cross-FD export (`0x00003d05`).
+            // Local scanout and notifier ContextDMA readiness depend only on GSP/EVO registration.
+            let _ = crate::rmapi_node::register_modeset_video_mem(
                 h_client,
                 h_device,
                 h_memory,
@@ -2026,16 +2021,6 @@ pub unsafe extern "C" fn nv_rs_modeset_gsp_register_mem(
                 size,
                 pte_kind as u8,
             );
-            if reg_rc != 0 {
-                if let Some(prev) = evo_prev {
-                    crate::evo_display::restore_mem(gpu_id, h_client, h_memory, prev);
-                } else if gsp_fresh {
-                    let _ = crate::gsp_route::modeset_gsp_rollback_mem(
-                        gpu_id, h_client, h_device, h_memory,
-                    );
-                }
-                rc = reg_rc;
-            }
         }
         rc
     }

@@ -1455,22 +1455,6 @@ pub(crate) unsafe fn register_mem(
     }
 }
 
-/// Restores a prior EVO memory record or removes a newly inserted record if paired generic RM
-/// registration fails.
-#[inline(never)]
-pub(crate) unsafe fn restore_mem(
-    gpu_id: u32,
-    h_client: u32,
-    h_memory: u32,
-    prev: Option<EvoMemEntry>,
-) {
-    unsafe {
-        if let Some(slot) = slot_for_gpu_mut(gpu_id) {
-            slot.rt.restore_mem(h_client, h_memory, prev);
-        }
-    }
-}
-
 /// Allocates an EVO ContextDMA descriptor in Display Instance Memory via PRAMIN.
 #[inline(never)]
 pub(crate) unsafe fn alloc_ctxdma(
