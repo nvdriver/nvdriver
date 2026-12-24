@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Whether CONSUMER loads against PROVIDER: every `nv_rs_*` symbol CONSUMER imports is exported by PROVIDER, and where
-both carry a CONFIG_MODVERSIONS CRC for it, the two are equal.
+both carry a CONFIG_MODVERSIONS CRC for it, the two are equal. More providers can follow: a symbol then counts as
+exported by the first of them that exports it (the Stage 2 nvidia_rs_drm.ko imports from nvidia_rs.ko and from
+nvidia_rs_modeset.ko).
 
 The kernel refuses a module that imports a symbol nothing exports ("Unknown symbol") or whose recorded CRC differs
 from the exporter's ("disagrees about version of symbol"). It accepts a CRC missing on either side (the module is
-tainted instead), so that is not a refusal here either. Only the `nv_rs_` names are checked: they come from
-nvidia_rs.ko alone, the rest from the kernel or other modules.
+tainted instead), so that is not a refusal here either. Only the `nv_rs_` names are checked: they come from the
+nvidia_rs modules, the rest from the kernel or other modules.
 
 PROVIDER's exports are its `__ksymtab_<symbol>` entries; the CRC of each is `__crc_<symbol>`, an absolute value on
 older kernels and a 32-bit word in the CRC table section on newer ones.
@@ -74,15 +76,19 @@ def consumer_versions(path: Path) -> dict[str, str]:
     return parse_versions_section(section) if section else {}
 
 
-def pair_problems(consumer: Path, provider: Path, prefix: str = "nv_rs_") -> list[str]:
+def pair_problems(consumer: Path, provider: Path | list[Path], prefix: str = "nv_rs_") -> list[str]:
+    providers = [provider] if isinstance(provider, Path) else list(provider)
     _, undefined = parse_elf_symbols(consumer)
     imports = sorted(symbol for symbol in undefined if symbol.startswith(prefix))
     versions = consumer_versions(consumer)
-    exports = provider_exports(provider)
+    exports: dict[str, int | None] = {}
+    for path in providers:
+        for symbol, crc in provider_exports(path).items():
+            exports.setdefault(symbol, crc)
     problems = []
     for symbol in imports:
         if symbol not in exports:
-            problems.append(f"{symbol}: imported, but not exported by {provider}")
+            problems.append(f"{symbol}: imported, but not exported by {' or '.join(str(p) for p in providers)}")
             continue
         wanted, exported = versions.get(symbol), exports[symbol]
         if wanted is not None and exported is not None and int(wanted, 16) != exported:
@@ -93,7 +99,7 @@ def pair_problems(consumer: Path, provider: Path, prefix: str = "nv_rs_") -> lis
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("consumer", type=Path)
-    parser.add_argument("provider", type=Path)
+    parser.add_argument("provider", type=Path, nargs="+")
     args = parser.parse_args()
     try:
         problems = pair_problems(args.consumer, args.provider)

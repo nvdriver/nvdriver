@@ -77,12 +77,13 @@ repo_or_installed() { # repo_or_installed REPO_PATH NAME
 # The installed nvidia_rs.ko, or, when an earlier publication left the installed pair apart (its putting back failed,
 # or it was stopped between the two renames), the nvidia_rs.ko nv_rs_publish_pair kept beside it when that one goes
 # with the installed bridge: a reload without a repository build then installs that pair whole again rather than
-# refusing the installed files at the pair check below.
+# refusing the installed files at the pair check below. Only a mismatch (checker exit 1) selects it: an installed core
+# that cannot be read (exit 2) is no evidence the pair is apart, and publication refuses it anyway.
 KEPT_RS_KO="$(nv_rs_pair_keep "${MOD_DIR}/nvidia_rs.ko")"
 RS_FROM_KEPT=0
 if [ ! -f "${REPO_ROOT}/kernel-open/nvidia_rs.ko" ] && [ -f "${KEPT_RS_KO}" ] &&
     [ -f "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" ] &&
-    ! nv_rs_core_goes_with "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" "${MOD_DIR}/nvidia_rs.ko" &&
+    { nv_rs_core_goes_with "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" "${MOD_DIR}/nvidia_rs.ko"; [ "$?" -eq 1 ]; } &&
     nv_rs_core_goes_with "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" "${KEPT_RS_KO}"; then
     RS_FROM_KEPT=1
     RS_KO="$(stage_module "${KEPT_RS_KO}" nvidia_rs.ko)" || exit 1
@@ -418,6 +419,13 @@ if [ "${NV_RS_FORM}" = 580 ] && [ -n "${STAGE2_MODESET_KO}" ]; then
         echo "       install a matching set with tools/install_desktop_boot.sh" >&2
         exit 1
     fi
+    # nvidia_rs_drm.ko imports from the core as well as from nvidia_rs_modeset.ko, and the entry loads it separately
+    DRM_PAIR="the installed Stage 2 nvidia_rs_drm.ko and the nvidia_rs.ko this reload installs (with nvidia_rs_modeset.ko)"
+    if [ -n "${STAGE2_DRM_KO}" ] &&
+        ! nv_rs_check_module_pair "${STAGE2_DRM_KO}" "${RS_KO}" "${DRM_PAIR}" "${STAGE2_MODESET_KO}"; then
+        echo "       install a matching set with tools/install_desktop_boot.sh" >&2
+        exit 1
+    fi
 fi
 
 # Install freshly built & signed modules from repo if present, and ensure
@@ -478,6 +486,19 @@ cat > "${STAGE}/nvidia-rs-mask.conf" <<'MASK'
 install nvidia /bin/true
 install nvidia_uvm /bin/true
 MASK
+# The installed bridge is replaced below while the running one stays loaded until the teardown removes it, and a
+# teardown that fails before that point leaves it running without the restore that would copy it to /run: the next
+# reload then finds neither file it could restore it from. Its copy goes to /run first, before any change.
+if [ -n "${OLD_BRIDGE_KO}" ] && [ -d /sys/module/nvidia_rs_modeset_bridge ] &&
+    nv_rs_module_runs_file nvidia_rs_modeset_bridge "${OLD_BRIDGE_KO}"; then
+    if ! cp -- "${OLD_BRIDGE_KO}" "${NV_RS_RUNNING_BRIDGE}.new" ||
+        ! mv -fT -- "${NV_RS_RUNNING_BRIDGE}.new" "${NV_RS_RUNNING_BRIDGE}"; then
+        rm -f -- "${NV_RS_RUNNING_BRIDGE}.new"
+        echo "error: cannot keep a copy of the running bridge at ${NV_RS_RUNNING_BRIDGE}; nothing was replaced or" \
+            "torn down" >&2
+        exit 1
+    fi
+fi
 # Everything was checked; from here on the reload replaces the installed modules, stops the display manager and tears
 # the stack down. It runs to its end, where a failure restores the removed modules and restarts the display manager
 # (finish_recovery): an interruption between the stop and that point would leave the display manager stopped.
@@ -494,8 +515,13 @@ install -m 0644 "${BRIDGE_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bri
 # core either would refuse, and reports the pair apart instead.
 core_goes_with_installed() { # core_goes_with_installed BRIDGE CORE: PAIRS for nv_rs_publish_pair
     nv_rs_core_goes_with "$1" "$2" || return $?
+    # the 580 Stage 2 entry also loads the installed nvidia_rs_modeset.ko and nvidia_rs_drm.ko on the core, and DRM
+    # imports from both
     if [ "${NV_RS_FORM}" = 580 ] && [ -n "${STAGE2_MODESET_KO}" ]; then
         nv_rs_core_goes_with "${STAGE2_MODESET_KO}" "$2" || return $?
+        if [ -n "${STAGE2_DRM_KO}" ]; then
+            nv_rs_core_goes_with "${STAGE2_DRM_KO}" "$2" "${STAGE2_MODESET_KO}" || return $?
+        fi
     fi
 }
 PUBLISHED=0

@@ -42,10 +42,12 @@ def provider(*exports, absolute=False):
 
 @unittest.skipUnless(shutil.which("as") and shutil.which("readelf"), "requires GNU as and readelf")
 class ModulePairTests(unittest.TestCase):
-    def check(self, consumer_src, provider_src):
+    def check(self, consumer_src, provider_src, *more_providers):
         with tempfile.TemporaryDirectory() as tmp:
             objects = []
-            for name, src in (("consumer", consumer_src), ("provider", provider_src)):
+            sources = [("consumer", consumer_src), ("provider", provider_src)]
+            sources += [(f"provider{i}", src) for i, src in enumerate(more_providers, 2)]
+            for name, src in sources:
                 (Path(tmp) / f"{name}.s").write_text(src)
                 subprocess.run(["as", "-o", f"{tmp}/{name}.o", f"{tmp}/{name}.s"], check=True)
                 objects.append(f"{tmp}/{name}.o")
@@ -94,6 +96,21 @@ class ModulePairTests(unittest.TestCase):
             with self.subTest(consumer=consumer_src):
                 result = self.check(consumer_src, provider_src)
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_imports_from_two_providers_pair_against_both(self):
+        # the Stage 2 nvidia_rs_drm.ko imports from nvidia_rs.ko and from nvidia_rs_modeset.ko
+        drm = consumer("nv_rs_modeset_op", "nv_rs_kms_get_ops_v2",
+                       crcs=[("nv_rs_modeset_op", 0x1234abcd), ("nv_rs_kms_get_ops_v2", 0x0badf00d)])
+        core = provider(("nv_rs_modeset_op", 0x1234abcd))
+        modeset = provider(("nv_rs_kms_get_ops_v2", 0x0badf00d))
+        self.assertEqual(self.check(drm, core, modeset).returncode, 0)
+        alone = self.check(drm, core)
+        self.assertEqual(alone.returncode, 1)
+        self.assertIn("nv_rs_kms_get_ops_v2: imported, but not exported", alone.stderr)
+        # a CRC is compared with the provider that exports the symbol
+        stale = self.check(drm, core, provider(("nv_rs_kms_get_ops_v2", 0x1234abcd)))
+        self.assertEqual(stale.returncode, 1)
+        self.assertIn("nv_rs_kms_get_ops_v2: imported with CRC 0x0badf00d, exported with 0x1234abcd", stale.stderr)
 
     def test_a_module_that_cannot_be_read_is_reported(self):
         with tempfile.TemporaryDirectory() as tmp:

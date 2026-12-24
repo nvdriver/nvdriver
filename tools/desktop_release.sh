@@ -185,13 +185,15 @@ nv_rs_release_args() { # nv_rs_release_args FORM DRIVER_VERSION
 # Whether CONSUMER (the modeset bridge) loads against PROVIDER (nvidia_rs.ko): every nv_rs_* symbol it imports is
 # exported there, with the same CRC where both record one (tools/check_module_pair.py). Run on the files a script is
 # about to install or load, before anything is changed; WHAT names the pair in the refusal.
-nv_rs_check_module_pair() { # nv_rs_check_module_pair CONSUMER PROVIDER WHAT
+nv_rs_check_module_pair() { # nv_rs_check_module_pair CONSUMER PROVIDER WHAT [PROVIDER...]
+    local consumer="$1" provider="$2" what="$3"
+    shift 3
     if ! command -v python3 >/dev/null 2>&1 || ! command -v readelf >/dev/null 2>&1; then
-        echo "error: python3 and readelf are needed to check that $3 load together; nothing was changed" >&2
+        echo "error: python3 and readelf are needed to check that ${what} load together; nothing was changed" >&2
         return 1
     fi
-    if ! python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/check_module_pair.py" "$1" "$2"; then
-        echo "error: $3 do not load together (above); nothing was changed" >&2
+    if ! python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/check_module_pair.py" "${consumer}" "${provider}" "$@"; then
+        echo "error: ${what} do not load together (above); nothing was changed" >&2
         return 1
     fi
 }
@@ -632,8 +634,8 @@ nv_rs_publish_pair() {
 # PAIRS for nv_rs_publish_pair: whether the module CORE provides what BRIDGE imports (tools/check_module_pair.py),
 # quietly: 0 yes, 1 no, 2 (or 127 without python3) when the modules could not be read. Needs python3 and readelf
 # (nv_rs_check_module_pair refuses without them).
-nv_rs_core_goes_with() { # nv_rs_core_goes_with BRIDGE CORE
-    python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/check_module_pair.py" "$1" "$2" >/dev/null 2>&1
+nv_rs_core_goes_with() { # nv_rs_core_goes_with BRIDGE CORE [PROVIDER...]
+    python3 -I "$(dirname -- "${BASH_SOURCE[0]}")/check_module_pair.py" "$@" >/dev/null 2>&1
 }
 
 NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
