@@ -2987,6 +2987,18 @@ static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, s
     return 0;
 }
 
+/* Under nv_rs_uvm_lock, before the ioctl drops it: which pool allocation holds the semaphore (semaphoreAddress at 0x28)
+ * of a deferred pageable UVM_MIGRATE, for nv_rs_uvm_hmm_migrate_api's release; 0 without one. */
+static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *handle, const u8 *buf, size_t size)
+{
+    u64 sema;
+
+    if (size < NV_RS_UVM_MIGRATE_PARAMS_SIZE)
+        return 0;
+    memcpy(&sema, buf + 40, sizeof(sema));
+    return sema ? nv_rs_uvm_file_semaphore_serial(handle->state, sema) : 0;
+}
+
 static bool nv_rs_uvm_cmd_needs_rm_lock(unsigned int cmd, const u8 *buf, size_t size)
 {
     switch (cmd) {
@@ -3177,15 +3189,9 @@ static long nv_rs_uvm_ioctl(struct file *file, unsigned int cmd, unsigned long a
         handle->mm = current->mm;
         register_mm = nv_rs_uvm_file_pageable_access(handle->state) ? current->mm : NULL;
     }
-    /* the pool allocation a deferred pageable UVM_MIGRATE checked its semaphore in (semaphoreAddress at 0x28) */
-    if ((rc == NV_RS_UVM_PAGEABLE_MIGRATE_CPU || rc == NV_RS_UVM_PAGEABLE_MIGRATE_GPU) &&
-        size >= NV_RS_UVM_MIGRATE_PARAMS_SIZE) {
-        u64 sema;
-
-        memcpy(&sema, buf + 40, sizeof(sema));
-        if (sema)
-            sema_serial = nv_rs_uvm_file_semaphore_serial(handle->state, sema);
-    }
+    /* the pool allocation a deferred pageable UVM_MIGRATE checked its semaphore in */
+    if (rc == NV_RS_UVM_PAGEABLE_MIGRATE_CPU || rc == NV_RS_UVM_PAGEABLE_MIGRATE_GPU)
+        sema_serial = nv_rs_uvm_hmm_migrate_serial(handle, buf, size);
     /* Resolve the per-file layout under the lock, then read the final status after tools copy. */
     log_runtime = nv_rs_runtime_engines();
     if (log_runtime)
