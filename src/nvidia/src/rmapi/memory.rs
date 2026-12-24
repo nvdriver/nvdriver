@@ -649,6 +649,101 @@ fn sort_extents_by_base(extents: &mut [Extent]) {
     heapsort_by_key(extents, |extent| extent.base);
 }
 
+/// Sorts `extents` by `base` for [`merge_sorted_extents`], whose result does not depend on the order of extents with
+/// the same base (any sort gives it the same extents). A natural merge sort through `buf`: O(n) when the extents come
+/// in a few ascending or descending runs, as the extents of one VA space do (each index yields its own in insertion
+/// order), and O(n log n) at worst. [`sort_extents_by_base`]'s heapsort is O(n log n) on every input, and running it
+/// on each allocation of an address space made every allocation cost O(n log n) in the live ones. When `buf` cannot
+/// grow to `extents.len()` the heapsort runs instead, with the same merged result.
+fn sort_extents_for_merge<A: RmAlloc>(extents: &mut [Extent], buf: &mut DynVec<Extent, A>) {
+    let n = extents.len();
+    // Descending runs become ascending ones; one run left is sorted.
+    let mut runs = 0usize;
+    let mut i = 0usize;
+    while i < n {
+        let start = i;
+        i += 1;
+        if i < n && extents[i].base < extents[i - 1].base {
+            while i < n && extents[i].base < extents[i - 1].base {
+                i += 1;
+            }
+            extents[start..i].reverse();
+        } else {
+            while i < n && extents[i].base >= extents[i - 1].base {
+                i += 1;
+            }
+        }
+        runs += 1;
+    }
+    if runs <= 1 {
+        return;
+    }
+    if !buf.reserve_total(n) {
+        sort_extents_by_base(extents);
+        return;
+    }
+    while buf.len() < n {
+        if !buf.try_push(Extent { base: 0, last: 0 }) {
+            sort_extents_by_base(extents);
+            return;
+        }
+    }
+    let buf = &mut buf.as_mut_slice()[..n];
+    let mut in_extents = true;
+    loop {
+        runs = if in_extents {
+            merge_extent_runs(extents, buf)
+        } else {
+            merge_extent_runs(buf, extents)
+        };
+        in_extents = !in_extents;
+        if runs <= 1 {
+            break;
+        }
+    }
+    if !in_extents {
+        // Per-element copy so LLVM does not emit memcpy (same as the video-cache fill).
+        for k in 0..n {
+            extents[k] = core::hint::black_box(buf[k]);
+        }
+    }
+}
+
+/// One pass of [`sort_extents_for_merge`]: merges each pair of adjacent ascending runs of `src` into `dst` (same
+/// length) and returns how many runs `dst` holds.
+fn merge_extent_runs(src: &[Extent], dst: &mut [Extent]) -> usize {
+    let n = src.len();
+    let mut runs = 0usize;
+    let mut a = 0usize;
+    while a < n {
+        let mut mid = a + 1;
+        while mid < n && src[mid].base >= src[mid - 1].base {
+            mid += 1;
+        }
+        let mut end = mid;
+        if end < n {
+            end += 1;
+            while end < n && src[end].base >= src[end - 1].base {
+                end += 1;
+            }
+        }
+        let (mut x, mut y) = (a, mid);
+        for out in &mut dst[a..end] {
+            // One loop with the choice in it (no tail copies) so LLVM does not emit memcpy.
+            if y >= end || (x < mid && src[x].base <= src[y].base) {
+                *out = src[x];
+                x += 1;
+            } else {
+                *out = src[y];
+                y += 1;
+            }
+        }
+        runs += 1;
+        a = end;
+    }
+    runs
+}
+
 /// In-place O(N) merge of adjacent, overlapping, or duplicate sorted `Extent`s.
 /// Guarantees the returned prefix is strictly disjoint and monotonically ordered by both
 /// `base` and `last`, which is required by descending (`FLAG_REVERSE`) walks in `free_blocks_sorted`.
@@ -3375,6 +3470,8 @@ pub struct Table<A: RmAlloc = DefaultAlloc> {
     /// Physical segment chains for non-contiguous video allocations (`scatter_id != 0`).
     scatter_segments: Slab<ScatterSegment, 0, A>,
     scratch: DynVec<Extent, A>,
+    /// Merge buffer of [`sort_extents_for_merge`] (as long as the longest `scratch` it sorted).
+    sort_buf: DynVec<Extent, A>,
     scatter_id_scratch: DynVec<u32, A>,
     /// Per-GPU retired 4 KiB physical VRAM page byte addresses (from InfoROM `PBL`, #1683).
     retired_pages: DynVec<(u32, u64), A>,
@@ -3554,6 +3651,7 @@ impl<A: RmAlloc> Table<A> {
             export_pins_live: 0,
             scatter_segments: Slab::new(),
             scratch: DynVec::new(),
+            sort_buf: DynVec::new(),
             scatter_id_scratch: DynVec::new(),
             retired_pages: DynVec::new(),
             video_cache_gpu: 0,
@@ -4261,7 +4359,7 @@ impl<A: RmAlloc> Table<A> {
         }) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         Ok(merge_sorted_extents(self.scratch.as_mut_slice()))
     }
 
@@ -5100,7 +5198,7 @@ impl<A: RmAlloc> Table<A> {
             }
             i += 1;
         }
-        sort_extents_by_base(self.scrub_block.as_mut_slice());
+        sort_extents_for_merge(self.scrub_block.as_mut_slice(), &mut self.sort_buf);
         self.scrub_block_len = merge_sorted_extents(self.scrub_block.as_mut_slice());
         Ok(true)
     }
@@ -5797,7 +5895,8 @@ impl<A: RmAlloc> Table<A> {
         } = self;
 
         let push_obj = |slot: usize, scratch: &mut DynVec<Extent, A>| -> bool {
-            let Some(obj) = objects[slot] else {
+            // By reference, not a copy of the whole object for each extent of the space.
+            let Some(obj) = &objects[slot] else {
                 return true;
             };
             let ext = match obj.backing {
@@ -6321,7 +6420,7 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         virtual_memory_sorted_for_geom(
             block,
@@ -6409,7 +6508,7 @@ impl<A: RmAlloc> Table<A> {
         ) {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         virtual_memory_sorted_for_geom(
             block,
@@ -6532,7 +6631,7 @@ impl<A: RmAlloc> Table<A> {
                 return None;
             }
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let base = free_blocks_sorted(
             DYN_VA_BASE,
@@ -6614,7 +6713,7 @@ impl<A: RmAlloc> Table<A> {
                 return None;
             }
         }
-        sort_extents_by_base(self.scratch.as_mut_slice());
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
         let merged_len = merge_sorted_extents(self.scratch.as_mut_slice());
         let base = free_blocks_sorted(
             DYN_VA_BASE,
@@ -8118,6 +8217,87 @@ mod tests {
     use super::*;
     use crate::rmapi::channel::NoEngine;
     extern crate std;
+
+    /// Extents of `n` 64 KiB ranges in the orders the VA-space indexes yield them, and some others.
+    fn extent_orders(n: u64) -> std::vec::Vec<(&'static str, std::vec::Vec<Extent>)> {
+        let at = |i: u64| Extent {
+            base: 0x400_0000 + i * 0x1_0000,
+            last: 0x400_0000 + i * 0x1_0000 + 0xffff,
+        };
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut random = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut orders = std::vec::Vec::new();
+        orders.push(("ascending", (0..n).map(at).collect()));
+        orders.push(("descending", (0..n).rev().map(at).collect()));
+        // two reserved ranges, then one index's extents newest first, then another's oldest first
+        let mut runs = std::vec![at(n * 4), at(n * 4 + 7)];
+        runs.extend((0..n).rev().map(|i| at(2 * i)));
+        runs.extend((0..n).map(|i| at(2 * i + 1)));
+        orders.push(("runs", runs));
+        orders.push(("random", (0..n).map(|_| at(random() % (n + 1))).collect()));
+        // equal bases with different ends, overlaps and duplicates
+        orders.push((
+            "overlapping",
+            (0..n)
+                .map(|_| {
+                    let base = 0x1000 * (random() % 64);
+                    Extent {
+                        base,
+                        last: base + 0xfff + 0x1000 * (random() % 8),
+                    }
+                })
+                .collect(),
+        ));
+        orders
+    }
+
+    fn merged_by(extents: &[Extent], sort: impl FnOnce(&mut [Extent])) -> std::vec::Vec<Extent> {
+        let mut v = extents.to_vec();
+        sort(&mut v);
+        let len = merge_sorted_extents(&mut v);
+        v.truncate(len);
+        v
+    }
+
+    #[test]
+    fn the_run_merge_sort_merges_to_what_the_heapsort_does() {
+        for n in [0u64, 1, 2, 3, 7, 64, 1000] {
+            for (name, extents) in extent_orders(n) {
+                let expected = merged_by(&extents, sort_extents_by_base);
+                let mut buf: DynVec<Extent> = DynVec::new();
+                let got = merged_by(&extents, |v| sort_extents_for_merge(v, &mut buf));
+                assert_eq!(got, expected, "{name}, {n} extents");
+                let mut v = extents.clone();
+                sort_extents_for_merge(&mut v, &mut buf);
+                assert!(
+                    v.windows(2).all(|w| w[0].base <= w[1].base),
+                    "{name}, {n}: sorted"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_run_merge_sort_falls_back_to_the_heapsort_without_a_buffer() {
+        for (name, extents) in extent_orders(300) {
+            let expected = merged_by(&extents, sort_extents_by_base);
+            let mut buf: DynVec<Extent> = DynVec::new();
+            crate::rmapi::slab::fail::set(Some("Extent"));
+            let got = merged_by(&extents, |v| sort_extents_for_merge(v, &mut buf));
+            let refused = crate::rmapi::slab::fail::hits();
+            crate::rmapi::slab::fail::set(None);
+            assert_eq!(got, expected, "{name}");
+            if name != "ascending" && name != "descending" {
+                assert!(refused > 0, "{name}: the buffer was asked for");
+            }
+            assert_eq!(buf.len(), 0, "{name}");
+        }
+    }
 
     #[test]
     fn sysmem_mapping_takes_the_kind_a_depth_or_stencil_surface_resolves_to() {

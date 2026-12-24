@@ -315,8 +315,8 @@ fn v100() -> Gpu {
     }
 }
 
-fn run(
-    node: &mut Node,
+fn run<const R: usize>(
+    node: &mut ControlNode<8, R>,
     os: &mut Recorder,
     call: &Call,
     request: &[u8],
@@ -1475,7 +1475,12 @@ fn types_without_a_kind_reply_the_invalid_kind_uncompressed() {
 
 /// A TU104 with 7.5 GiB of client video memory, a client of it and its device, handle 0x101.
 fn tu104_node() -> (Box<Node>, Caller, u32) {
-    let mut node = Box::new(Node::new());
+    tu104_node_with()
+}
+
+/// [`tu104_node`] with room for `R` resources (0: no limit, as the kernel's node).
+fn tu104_node_with<const R: usize>() -> (Box<ControlNode<8, R>>, Caller, u32) {
+    let mut node = Box::new(ControlNode::<8, R>::new());
     let mut gpu = v100();
     let mut facts = GpuFacts::new(0x1640_00a1, 0x1e87_10de, 0x1e87_10de, 0xa1);
     facts.video = Some(VideoRegion {
@@ -1519,7 +1524,12 @@ fn tu104_node() -> (Box<Node>, Caller, u32) {
 }
 
 /// The reply to an `NVOS32_PARAMETERS` block, sent by `client` for its device 0x101.
-fn vid_heap(node: &mut Node, who: Caller, client: u32, request: &[u8]) -> Vec<u8> {
+fn vid_heap<const R: usize>(
+    node: &mut ControlNode<8, R>,
+    who: Caller,
+    client: u32,
+    request: &[u8],
+) -> Vec<u8> {
     let mut top = request.to_vec();
     top[0..4].copy_from_slice(&client.to_le_bytes());
     top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
@@ -1535,4 +1545,137 @@ fn vid_heap(node: &mut Node, who: Caller, client: u32, request: &[u8]) -> Vec<u8
     let (rc, reply) = run(node, &mut os, &call, &top, &mut Vec::new());
     assert_eq!(rc, 0);
     reply
+}
+
+/// What a Vulkan heap allocation costs with `n` of them live (`dEQP-VK.memory.allocation.basic.size_8KiB.forward.count_4000`
+/// sends, per allocation, the `NVOS32_FUNCTION_ALLOC_SIZE` of its video memory and of a ranged virtual range, and a
+/// `NV_ESC_RM_MAP_MEMORY_DMA` of one into the other; then the unmap and both frees). Prints the mean per call in blocks
+/// of 500 as the count of live allocations grows to 4000 and shrinks back, twice. A cost that climbs with the block is
+/// a term linear (or worse) in the live allocations. Timing, so not run by default:
+/// `cargo test --release -p nv-rs-core vulkan_heap_allocation_cost_by_live_count -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn vulkan_heap_allocation_cost_by_live_count() {
+    const LIVE: usize = 4000;
+    const BLOCK: usize = 500;
+    let (mut node, who, client) = tu104_node_with::<0>();
+    let mut os = Recorder {
+        page_tables: true,
+        ..Default::default()
+    };
+    let mut escape = |node: &mut ControlNode<8, 0>, escape: u32, top: &[u8], status_at: usize| {
+        let call = Call {
+            caller: who,
+            escape,
+            control_node: true,
+        };
+        let (rc, reply) = run(node, &mut os, &call, top, &mut Vec::new());
+        assert_eq!((rc, word(&reply, status_at)), (0, 0), "escape {escape:#x}");
+        reply
+    };
+    // the video memory and the virtual range of one allocation (the flags, attributes and range as the CTS sends)
+    let alloc = |node: &mut ControlNode<8, 0>, virt: bool| {
+        let (flags, attr, attr2, size, align, range) = if virt {
+            (
+                0xa_0100u32,
+                0x1100_1000u32,
+                0x6u32,
+                0x1_0000u64,
+                0x1_0000u64,
+                (0x400_0000u64, 0xdf_ffff_ffffu64),
+            )
+        } else {
+            (0x8100, 0x000a_0004, 0x4_0004, 0x2000, 0x1000, (0, 0))
+        };
+        let mut request = [0u8; 0xb8];
+        for (at, value) in [
+            (8, 2u32),
+            (0x28, 0x474c_0000),
+            (0x34, flags),
+            (0x38, attr),
+            (0x90, attr2),
+        ] {
+            request[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (at, value) in [
+            (0x58, size),
+            (0x60, align),
+            (0x80, range.0),
+            (0x88, range.1),
+        ] {
+            request[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let reply = vid_heap(node, who, client, &request);
+        assert_eq!(word(&reply, 0x14), 0, "alloc virtual {virt}");
+        word(&reply, 0x2c)
+    };
+    // NVOS46 / NVOS47 / NVOS00: hClient, hDevice, hDma, hMemory, ...
+    let handles = |dma: u32, memory: u32| {
+        let mut top = [0u8; 0x40];
+        for (at, value) in [(0, client), (4, 0x101), (8, dma), (12, memory)] {
+            top[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+        }
+        top
+    };
+    let names = [
+        "alloc video",
+        "alloc virtual",
+        "map",
+        "unmap",
+        "free video",
+        "free virtual",
+    ];
+    for pass in 0..2 {
+        let mut lines: [String; 6] = Default::default();
+        let mut spent = [std::time::Duration::ZERO; 6];
+        let block_done = |spent: &mut [std::time::Duration; 6],
+                          lines: &mut [String; 6],
+                          ops: core::ops::Range<usize>| {
+            for k in ops {
+                lines[k] += &format!(" {:6.1}", spent[k].as_secs_f64() * 1e6 / BLOCK as f64);
+                spent[k] = std::time::Duration::ZERO;
+            }
+        };
+        let mut live = Vec::new();
+        for i in 0..LIVE {
+            let t = std::time::Instant::now();
+            let video = alloc(&mut node, false);
+            spent[0] += t.elapsed();
+            let t = std::time::Instant::now();
+            let virt = alloc(&mut node, true);
+            spent[1] += t.elapsed();
+            let mut top = handles(virt, video);
+            top[0x18..0x20].copy_from_slice(&0x2000u64.to_le_bytes());
+            let t = std::time::Instant::now();
+            let reply = escape(&mut node, 0x57, &top, 0x38); // NV_ESC_RM_MAP_MEMORY_DMA
+            spent[2] += t.elapsed();
+            live.push((
+                video,
+                virt,
+                u64::from_le_bytes(reply[0x30..0x38].try_into().unwrap()),
+            ));
+            if i % BLOCK == BLOCK - 1 {
+                block_done(&mut spent, &mut lines, 0..3);
+            }
+        }
+        for (i, &(video, virt, va)) in live.iter().enumerate() {
+            let mut top = handles(virt, video);
+            top[0x18..0x20].copy_from_slice(&va.to_le_bytes());
+            let t = std::time::Instant::now();
+            escape(&mut node, 0x58, &top[..0x30], 0x28); // NV_ESC_RM_UNMAP_MEMORY_DMA
+            spent[3] += t.elapsed();
+            for (k, handle) in [(4, video), (5, virt)] {
+                let top = handles(handle, 0); // hRoot, hObjectParent, hObjectOld
+                let t = std::time::Instant::now();
+                escape(&mut node, escape::RM_FREE, &top[..0x10], 12);
+                spent[k] += t.elapsed();
+            }
+            if i % BLOCK == BLOCK - 1 {
+                block_done(&mut spent, &mut lines, 3..6);
+            }
+        }
+        for (name, line) in names.iter().zip(&lines) {
+            std::println!("pass {pass} {name:>13}, us per call by {BLOCK}:{line}");
+        }
+    }
 }
