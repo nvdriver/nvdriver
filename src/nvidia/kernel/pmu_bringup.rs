@@ -613,6 +613,9 @@ struct Persist {
     /// `runtime_pmu_power_bringup`, and dropped by `cleanup` if that never ran.
     #[cfg(not(nv_rs_edu_guest))]
     pmu_vbios: Option<PmuVbios>,
+    /// The fan policy's THERM_CHANNEL slot and its ROM row, for every send of the group.
+    #[cfg(not(nv_rs_edu_guest))]
+    fan_channel_row: Option<(u8, [u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES])>,
     /// Heap-backed runtime tick state so `run_runtime_engines` stays strictly <= 1,024 bytes.
     #[cfg(not(nv_rs_edu_guest))]
     tick_aux: core::mem::MaybeUninit<TickAux>,
@@ -658,6 +661,7 @@ impl Persist {
                 (&raw mut (*place).volt_pacing).write(pmu_volt::VoltAskPacing::new());
                 (&raw mut (*place).status_shape).write(None);
                 (&raw mut (*place).pmu_vbios).write(None);
+                (&raw mut (*place).fan_channel_row).write(None);
             }
             Self::initialise_rpc_scratch(place);
         }
@@ -2981,7 +2985,10 @@ fn run_runtime_engines(
                                         pwm0, pwm1,
                                     )
                                 };
-                                let override_uv = unsafe { nv_rs_v100_p0_volt_uv() };
+                                // SAFETY: `nv_rs_v100_p0_volt_uv` takes no argument and only reads a
+                                // load-time module parameter.
+                                let override_uv =
+                                    pmu_volt::override_volt_uv(unsafe { nv_rs_v100_p0_volt_uv() });
                                 let auto_volt_enabled = unsafe { nv_rs_v100_pmu_volt() };
                                 let (req_gpc, startup_volt_uv) = compute_startup_gpc_and_volt(
                                     io.registers.pci_token(),
@@ -4450,6 +4457,17 @@ fn run_runtime_engines(
                                     // enforcement (#136): closed-loop GPC NAFLL stepping with
                                     // INA3221/PMU power, or proportional open-loop GPC cap when
                                     // no sensor is present and `-pl` is below `max_tdp_mw`.
+                                    let clock_active =
+                                        tick_aux.idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active;
+                                    let power_capping = effective_pl_mw != 0 && clock_active;
+                                    let thermal_cap = p0_state.restore
+                                        .as_ref()
+                                        .map_or(u16::MAX, |st| st.tier.max_gpc_ndiv());
+                                    let power_cap = if power_capping {
+                                        tick_aux.power_cap_gov.tick(effective_pl_mw, new_gpc, hw_power_mw)
+                                    } else {
+                                        u16::MAX
+                                    };
                                     #[cfg(not(nv_rs_edu_guest))]
                                     {
                                         let is_p8_low_power = tick_aux.idle_gov.mode()
@@ -4458,9 +4476,17 @@ fn run_runtime_engines(
                                                 st.cur_gpc_ndiv
                                                     <= nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV
                                             });
-                                        crate::rmapi_node::set_live_pstate_low_power(
+                                        // An idle clock is not a limited one.
+                                        let reasons = if clock_active {
+                                            tick_aux.power_cap_gov
+                                                .clock_reasons(new_gpc, power_cap, thermal_cap)
+                                        } else {
+                                            0
+                                        };
+                                        crate::rmapi_node::set_live_clock_state(
                                             this_gpu_id,
                                             is_p8_low_power,
+                                            reasons,
                                         );
                                     }
                                     unsafe {
@@ -4475,15 +4501,8 @@ fn run_runtime_engines(
                                             reported_pl_mw,
                                         );
                                     }
-                                    if effective_pl_mw != 0
-                                        && tick_aux.idle_gov.mode() == pmu_pmgr::IdlePstateMode::Active
-                                    {
-                                        let thermal_cap = p0_state.restore
-                                            .as_ref()
-                                            .map_or(u16::MAX, |st| st.tier.max_gpc_ndiv());
-                                        let pl_gpc = tick_aux.power_cap_gov
-                                            .tick(effective_pl_mw, new_gpc, hw_power_mw)
-                                            .min(thermal_cap);
+                                    if power_capping {
+                                        let pl_gpc = power_cap.min(thermal_cap);
                                         if hw_power_mw.is_some() {
                                             tick_aux.power_cap_gov.clamp_closed_loop_cap(pl_gpc);
                                         }
@@ -4819,9 +4838,10 @@ fn run_runtime_engines(
                                 }
                                 runtime_hbm_teardown(io.registers, &mut tick_aux.hbm_session);
                                 #[cfg(not(nv_rs_edu_guest))]
-                                crate::rmapi_node::set_live_pstate_low_power(
+                                crate::rmapi_node::set_live_clock_state(
                                     unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) },
                                     false,
+                                    0,
                                 );
                                 #[cfg(not(nv_rs_edu_guest))]
                                 teardown_idle_pcie_gen(
@@ -5320,7 +5340,7 @@ fn publish_vbios_limits_and_vf(
     let (vbios_limits, parsed_vf) = field!(io, pmu_vbios)
         .as_ref()
         .and_then(|cap| {
-            let vb = gv100_pmu_tables::Vbios::new(cap.bytes(), cap.bit, cap.base, cap.expansion)?;
+            let vb = cap.tables()?;
             Some((
                 gv100_pmu_tables::pwr_policy_tgp_limits(&vb),
                 gv100_pmu_tables::extract_vbios_vf_profile(&vb),
@@ -6312,6 +6332,8 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // halted; 7 (commands completed, mW) summary; 8 (status, CPUCTL) a live power read
 // failed and polling stopped for this session. Stage 10 (PERF class, CPUCTL)
 // records a clean SET acknowledgment. VFE evaluation requires a later LOAD.
+// Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
+// THERM_CHANNEL group had the fan policy's ROM row.
 // ---------------------------------------------------------------------------------------
 
 /// Size of `Persist::power_req_buf`: the largest built request
@@ -6342,6 +6364,10 @@ impl PmuVbios {
         unsafe {
             core::slice::from_raw_parts(self.image.pointer.cast::<u8>().as_ptr(), self.captured)
         }
+    }
+
+    fn tables(&self) -> Option<gv100_pmu_tables::Vbios<'_>> {
+        gv100_pmu_tables::Vbios::new(self.bytes(), self.bit, self.base, self.expansion)
     }
 }
 
@@ -6615,12 +6641,7 @@ fn runtime_pmu_power_upload_groups(io: &mut PmuIo<'_, '_>) -> Option<(u32, u16, 
         unsafe { nv_rs_pmu_power_log(gpu_id, 1, 8, 0, 0) };
         return None;
     };
-    let Some(vb) = gv100_pmu_tables::Vbios::new(
-        captured.bytes(),
-        captured.bit,
-        captured.base,
-        captured.expansion,
-    ) else {
+    let Some(vb) = captured.tables() else {
         // Diagnostics: non-overlapping BIT header fields (header_size, token_size,
         // token_count, 'P' token version) in `a`; PDE image-list len + base flag in `b`.
         let img = captured.bytes();
@@ -6946,23 +6967,24 @@ fn pmu_exec_boardobjgrp_rpc(
     rpc: &mut [u8; pmu_volt::RPC_SIZE_BOARDOBJGRP_CMD],
     scratch_bytes: usize,
     fixed_surface: Option<pmu_fbq::FixedSurface>,
-) -> u32 {
-    let result = {
+) -> (u32, pmu_fbq::PmuFanLoadReply) {
+    let (result, reply) = {
         let transport = field!(io, transport);
-        match fixed_surface {
-            Some(surface) => transport.execute_with_scratch_for_fixed_surface(
-                io,
-                pmu_fbq::Queue::Low,
-                rpc,
-                scratch_bytes,
-                surface,
-            ),
-            None => transport.execute_with_scratch(io, pmu_fbq::Queue::Low, rpc, scratch_bytes),
-        }
+        let outcome = transport.execute_with_scratch_outcome(
+            io,
+            pmu_fbq::Queue::Low,
+            rpc,
+            scratch_bytes,
+            fixed_surface,
+        );
+        let reply = pmu_fbq::classify_pmu_fan_load_reply(outcome, transport.has_failed());
+        (outcome.status, reply)
     };
-    pmu_finish_rpc_status(io, gpu_id, result)
+    (pmu_finish_rpc_status(io, gpu_id, result), reply)
 }
 
+/// Sends one board object group RPC. Returns the status, and whether the reply
+/// was complete and clean, which the status does not say (stock divergence SD-142).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_exec_unit_grp_rpc(
@@ -6972,10 +6994,12 @@ fn pmu_exec_unit_grp_rpc(
     class_id: u8,
     copy_out: bool,
     scratch_bytes: usize,
-) -> u32 {
-    let fixed_surface =
-        (unit_id == pmu_volt::UNIT_VOLT && class_id == pmu_volt::CLASS_VOLT_RAIL && !copy_out)
-            .then_some(pmu_fbq::FixedSurface::VoltRailSet);
+) -> (u32, pmu_fbq::PmuFanLoadReply) {
+    let fixed_surface = if copy_out {
+        None
+    } else {
+        pmu_fbq::FixedSurface::of_group_set(unit_id, class_id)
+    };
     let mut rpc = pmu_volt::build_unit_boardobjgrp_rpc(unit_id, class_id, copy_out);
     pmu_exec_boardobjgrp_rpc(io, gpu_id, &mut rpc, scratch_bytes, fixed_surface)
 }
@@ -6997,6 +7021,7 @@ fn pmu_exec_volt_grp_rpc(
         copy_out,
         scratch_bytes,
     )
+    .0
 }
 
 /// Uploads `THERM_DEVICE[0]` (internal GPU TSENSE, `0x22`) and `THERM_CHANNEL[0..16]`
@@ -7006,9 +7031,24 @@ fn pmu_exec_volt_grp_rpc(
 /// are active (`v100_pmu_power=1`): after `VOLT_SET_VOLTAGE` updates the rail, PMGR
 /// invokes `voltRailGetLeakage` (`0x258bf`) -> `pwrEquationLeakageEvaluate` (`0x19b1a`),
 /// which halts at `0x19b80` if `Therm.thermChannels[thermChannelIdx]` is absent.
+///
+/// The channel that the fan policy names gets its ROM row, as in stock. The other
+/// slots keep the startup row (stock divergence SD-132). Stock sends each group
+/// once per open, so the fan setup has to use this send and not repeat it.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
+    // stock divergence SD-142: write neither group while the PMU may still read
+    // one of them for an earlier SET that has no answer.
+    for surface in [
+        pmu_fbq::FixedSurface::ThermDeviceSet,
+        pmu_fbq::FixedSurface::ThermChannelSet,
+    ] {
+        let acquire_st = pmu_acquire_fixed_surface(io, gpu_id, surface);
+        if acquire_st != 0 {
+            return acquire_st;
+        }
+    }
     let mut td_hdr = [0u8; pmu_volt::THERM_DEVICE_HDR_BYTES];
     pmu_volt::write_therm_device_grp_hdr(&mut td_hdr, 0x01);
     let mut td_ent = [0u8; pmu_volt::THERM_DEVICE_ENTRY_BYTES];
@@ -7022,7 +7062,7 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
     ) {
         return 0x86;
     }
-    let td_st = pmu_exec_unit_grp_rpc(
+    let (td_st, td_reply) = pmu_exec_unit_grp_rpc(
         io,
         gpu_id,
         pmu_volt::UNIT_THERM,
@@ -7046,13 +7086,22 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
     ) {
         return 0x87;
     }
-    let mut tc_ent = [0u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES];
-    pmu_volt::write_therm_channel_device_entry(&mut tc_ent, 0);
+    let mut startup_row = [0u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES];
+    pmu_volt::write_therm_channel_device_entry(&mut startup_row, 0);
+    // The image is gone when teardown loads the groups again, so the row is kept.
+    if let Some(vb) = field!(io, pmu_vbios).as_ref().and_then(PmuVbios::tables) {
+        *field!(io, fan_channel_row) = vb.gv100_fan_policy_channel_row();
+    }
+    let fan_row = *field!(io, fan_channel_row);
     let mut slot = 0usize;
     while slot < pmu_volt::THERM_CHANNEL_SLOTS {
         let off = pmu_volt::SS_OFF_THERM_CHANNEL_SET
             + (pmu_volt::THERM_CHANNEL_HDR_BYTES + slot * pmu_volt::THERM_CHANNEL_ENTRY_BYTES)
                 as u32;
+        let tc_ent = match &fan_row {
+            Some((channel, row)) if usize::from(*channel) == slot => row,
+            _ => &startup_row,
+        };
         let ok = io
             .surface_at(off, tc_ent.len())
             .and_then(|at| io.bar2_bytes(at, tc_ent.len(), |i| black_box(tc_ent[i])))
@@ -7062,14 +7111,23 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
         }
         slot += 1;
     }
-    pmu_exec_unit_grp_rpc(
+    let (tc_st, tc_reply) = pmu_exec_unit_grp_rpc(
         io,
         gpu_id,
         pmu_volt::UNIT_THERM,
         pmu_volt::CLASS_THERM_CHANNEL,
         false,
         pmu_volt::THERM_CHANNEL_ENTRY_BYTES,
-    )
+    );
+    let accepted = pmu_fbq::PmuFanLoadReply::AckOk;
+    if let Some((channel, row)) = fan_row
+        && td_reply == accepted
+        && tc_reply == accepted
+    {
+        // SAFETY: the logger consumes only scalar values.
+        unsafe { nv_rs_pmu_power_log(gpu_id, 11, u32::from(channel), u32::from(row[0x25]), 0) };
+    }
+    tc_st
 }
 
 fn pmu_surface_at(base: u32, extent: u64, offset: u32, bytes: usize) -> Result<u32, NvStatus> {
@@ -7135,7 +7193,7 @@ fn runtime_pmu_volt_rail_status(
         return (0x84, None);
     }
     let mut rpc = pmu_volt::build_volt_boardobjgrp_get_status_rpc(pmu_volt::CLASS_VOLT_RAIL);
-    let st = pmu_exec_boardobjgrp_rpc(
+    let (st, _) = pmu_exec_boardobjgrp_rpc(
         io,
         gpu_id,
         &mut rpc,

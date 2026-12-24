@@ -1453,7 +1453,12 @@ pub fn parse_inforom_pwr(raw: &[u8]) -> Result<InfoRomPwr, NvStatus> {
 
 /// Parses an InfoROM `SEN` / `EEN` / `DEN` object (`"3s2bwb26d"`, 112 bytes, `_nv037353rm`).
 pub fn parse_inforom_sen(raw: &[u8]) -> Result<InfoRomSen, NvStatus> {
-    let header = parse_inforom_header(raw)?;
+    parse_inforom_sen_with_checksum(raw, true)
+}
+
+/// [`parse_inforom_sen`] with the checksum check optional, as in [`parse_inforom_header_with_checksum`].
+pub fn parse_inforom_sen_with_checksum(raw: &[u8], verify: bool) -> Result<InfoRomSen, NvStatus> {
+    let header = parse_inforom_header_with_checksum(raw, verify)?;
     if (&header.object_type != b"SEN"
         && &header.object_type != b"EEN"
         && &header.object_type != b"DEN")

@@ -350,6 +350,7 @@ static _Thread_local struct {
     u32 last_offset;
     u32 last_bytes;
     void *last_pci;
+    u32 fail_once; /* the next read at this offset fails; 0: none */
 } test_rom_acpi = {
     .status = 0x56, /* NV_ERR_NOT_SUPPORTED */
 };
@@ -365,6 +366,12 @@ void nv_rs_test_rom_acpi_set(int rc, u32 status, uint8_t fill)
     test_rom_acpi.last_offset = 0;
     test_rom_acpi.last_bytes = 0;
     test_rom_acpi.last_pci = NULL;
+    test_rom_acpi.fail_once = 0;
+}
+
+void nv_rs_test_rom_acpi_fail_once(u32 offset)
+{
+    test_rom_acpi.fail_once = offset;
 }
 
 void nv_rs_test_rom_acpi_set_image(const uint8_t *image, size_t image_len)
@@ -377,6 +384,15 @@ void nv_rs_test_rom_acpi_set_image(const uint8_t *image, size_t image_len)
 void nv_rs_test_rom_acpi_reset(void)
 {
     nv_rs_test_rom_acpi_set(0, 0x56, 0);
+}
+
+/* Campaign shim: one full-page `_ROM` image, or none (unsupported status). */
+void nv_rs_test_rom_acpi_image_set(const uint8_t *img)
+{
+    if (img)
+        nv_rs_test_rom_acpi_set_image(img, 4096);
+    else
+        nv_rs_test_rom_acpi_reset();
 }
 
 void nv_rs_test_rom_acpi_stats(u32 *calls, u32 *last_offset, u32 *last_bytes, void **last_pci)
@@ -402,6 +418,11 @@ int nv_rs_rom_acpi_read(void *pci, u32 offset, u32 bytes, void *destination, u32
     *nv_status = test_rom_acpi.status;
     if (test_rom_acpi.rc != 0)
         return test_rom_acpi.rc;
+    if (offset && offset == test_rom_acpi.fail_once) {
+        test_rom_acpi.fail_once = 0;
+        *nv_status = 0xffff; /* NV_ERR_GENERIC */
+        return 0;
+    }
     if (test_rom_acpi.status == 0 && destination) {
         unsigned char *out = (unsigned char *)destination;
         if (test_rom_acpi.image) {
@@ -782,6 +803,8 @@ CURRENT_TASK_STUB(u32, nv_rs_current_tgid, tgid)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_bug_check, void *, u32, const uint8_t *, u32)
 CURRENT_TASK_STUB(u64, nv_rs_current_start_time, start_time)
 CURRENT_TASK_STUB(u32, nv_rs_current_uid, uid)
+/* no task set up: a client gets no OS security token (NO_EUID) */
+u32 nv_rs_current_euid(void) { return test_current_task.active ? test_current_task.uid : (u32)-1; }
 CURRENT_TASK_STUB(int, nv_rs_current_nice, nice)
 CURRENT_TASK_STUB(bool, nv_rs_current_has_desktop_cap, has_desktop_cap)
 void nv_rs_current_comm(uint8_t *out, size_t len) { if (len) out[0] = 0; }

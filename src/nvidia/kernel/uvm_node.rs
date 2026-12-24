@@ -1230,6 +1230,12 @@ impl SysmemPageTree {
         Ok(())
     }
 
+    /// The tree lost its video memory ([`lose_vid_area`]) and the GPU was confirmed stopped: nothing walks its tables
+    /// any more, and the GSP-RM that knew its VA space is gone, so no UNSET or invalidate for it can be confirmed.
+    fn lost_and_stopped(&self) -> bool {
+        self.vid_lost && !gpu_dma_retained(self.gpu_id) && !gpu_dma_quarantined(self.gpu_id)
+    }
+
     fn finish_va_space_removal(
         &mut self,
         st: NvStatus,
@@ -1238,6 +1244,10 @@ impl SysmemPageTree {
         invalidate: impl FnOnce(u32, u64) -> Result<(), NvStatus>,
     ) {
         self.quarantine_unset_pending = false;
+        if self.lost_and_stopped() {
+            self.destroy(pools);
+            return;
+        }
         if st != status::OK {
             self.hold = TreeHold::PendingUnset;
             return;
@@ -1262,6 +1272,10 @@ impl SysmemPageTree {
         root_in_use: impl FnOnce(u64, u32, u64, bool) -> bool,
         invalidate: impl FnOnce(u32, u64) -> Result<(), NvStatus>,
     ) -> Result<(), NvStatus> {
+        if self.lost_and_stopped() {
+            self.destroy(pools);
+            return Ok(());
+        }
         if self.hold == TreeHold::PendingUnset {
             if gpu_dma_retained(self.gpu_id) {
                 return Err(status::BUSY_RETRY);
@@ -2391,9 +2405,23 @@ impl SysmemPageTree {
         cached: bool,
         tlb: SplitTlb,
     ) -> bool {
+        self.map_page_4k_at(va, phys, false, prot, cached, tlb)
+    }
+
+    /// [`Self::map_page_4k_in`] for a page in system memory (`phys` a DMA address) or, with `is_video`, in video
+    /// memory (`phys` an offset): an HMM page migrated to the GPU (H4c).
+    fn map_page_4k_at(
+        &mut self,
+        va: u64,
+        phys: u64,
+        is_video: bool,
+        prot: Protection,
+        cached: bool,
+        tlb: SplitTlb,
+    ) -> bool {
         let pte = self.convert_leaf_pte(mmu_v2::make_pte_4k_kind(
             phys,
-            false,
+            is_video,
             prot,
             cached,
             mmu_v2::PTE_KIND_PITCH,
@@ -3432,6 +3460,16 @@ const KEPT_OWNER: usize = usize::MAX;
 
 #[cfg(nv_rs_edu_guest)]
 fn gpu_dma_retained(_gpu_id: u32) -> bool {
+    false
+}
+
+/// Whether GSP-RM ended on `gpu_id` without a confirmed stop of the GPU's DMA.
+#[cfg(not(nv_rs_edu_guest))]
+fn gpu_dma_quarantined(gpu_id: u32) -> bool {
+    crate::ga10x::dma_quarantined(gpu_id)
+}
+#[cfg(nv_rs_edu_guest)]
+fn gpu_dma_quarantined(_gpu_id: u32) -> bool {
     false
 }
 
@@ -5031,7 +5069,9 @@ impl Backend for KernelUvmBackend {
         let client = (gpu_va_space >> 32) as u32;
         let handle = gpu_va_space as u32;
         let tree = find_tree_mut(gpu_va_space);
-        let gsp_backed = tree.as_ref().is_some_and(|tree| tree.gsp_backed);
+        let gsp_backed = tree
+            .as_ref()
+            .is_some_and(|tree| tree.gsp_backed && !tree.lost_and_stopped());
         let st =
             unsafe { rmapi_node::set_vaspace_page_directory(client, handle, None, gsp_backed) };
         if let Some(tree) = tree {
@@ -5498,7 +5538,7 @@ impl Backend for KernelUvmBackend {
         base: u64,
         length: u64,
     ) -> Result<UnmapOutcome, Unavailable> {
-        if let Some(tree) = find_tree_mut(gpu_va_space) {
+        if let Some(tree) = find_tree_mut(gpu_va_space).filter(|tree| !tree.lost_and_stopped()) {
             // Split a 2 MiB or 64 KiB PTE that the range covers only in part before anything is
             // unmapped, so a split OOM or intermediate-invalidate timeout returns PreUnmapFailed
             // with every translation of the range still in place.
@@ -7438,7 +7478,184 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_clear_pte(slot: *const HmmPteSlot) -> boo
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_uvm_hmm_tlb_invalidate(gpu_id: u32) -> bool {
-    crate::ga10x::get(gpu_id).is_some_and(|g| g.mem.fb_flush().is_ok() & g.mem.tlb_invalidate(0).is_ok())
+    crate::ga10x::get_hmm(gpu_id).is_some_and(|g| g.mem.fb_flush().is_ok() & g.mem.tlb_invalidate(0).is_ok())
+}
+
+/// A 2 MiB root of video memory for HMM device pages on `gpu_id` out of the RM video allocator (stock UVM's PMM
+/// takes its root chunks from the PMA): 0 with its offset and handle, or a negative errno (`-ENODEV` without an
+/// RM API node or GPU, `-ENOMEM` when the heap has no room).
+///
+/// # Safety
+/// Caller holds the RM API node lock; `offset` and `handle` are writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_hmm_vram_root_alloc(
+    gpu_id: u32,
+    offset: *mut u64,
+    handle: *mut u32,
+) -> i32 {
+    if offset.is_null() || handle.is_null() {
+        return -22; // -EINVAL
+    }
+    #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: the caller holds the RM API node lock, as hmm_vram_root_alloc requires.
+    let root = unsafe { crate::rmapi_node::hmm_vram_root_alloc(gpu_id) };
+    #[cfg(nv_rs_edu_guest)]
+    let root: Result<(u64, u32), i32> = {
+        let _ = gpu_id;
+        Err(-19) // -ENODEV
+    };
+    match root {
+        Ok((at, h)) => {
+            // SAFETY: both pointers were checked non-null and the caller made them writable.
+            unsafe {
+                *offset = at;
+                *handle = h;
+            }
+            0
+        }
+        Err(e) => e,
+    }
+}
+
+/// The bytes of video memory HMM may place pages in on `gpu_id` (the client heap ends there): the size of its
+/// device-private range (H4a). 0 without an RM API node or GPU.
+///
+/// # Safety
+/// Caller holds the RM API node lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_hmm_vram_bytes(gpu_id: u32) -> u64 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        // SAFETY: the caller holds the RM API node lock, as hmm_vram_bytes requires.
+        unsafe { crate::rmapi_node::hmm_vram_bytes(gpu_id) }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        0
+    }
+}
+
+/// One push on `gpu_id`'s UVM kernel channel for HMM migration (`uvm_kchan`, the channel the replayable fault
+/// servicer already pushes on): `f` writes the copy or the fill, and the call waits for it. 0 or a negative errno
+/// (`-ENODEV` without the GPU, else [`crate::uvm_kchan::push_wait`]'s). Only `-ETIMEDOUT` comes after the push was
+/// submitted: the GPU may then still access the copy's pages, so the caller keeps them until its DMA is confirmed
+/// stopped (`nv_rs_hmm_kept_release`); every other error comes before anything reached the GPU.
+///
+/// # Safety
+/// Caller holds the RM API node lock, as every `uvm_kchan` push does.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn hmm_push(
+    gpu_id: u32,
+    f: impl FnOnce(&mut nv_rs_core::gpu::uvm_push::Push<crate::uvm_kchan::Slot<'_>>) -> nv_rs_core::gpu::uvm_push::Result<()>,
+) -> i32 {
+    let Some(g) = crate::ga10x::get_hmm(gpu_id) else {
+        return -19; // -ENODEV
+    };
+    // `Push::memcopy` and `memset_*` encode Ampere's and Ada's CE ops (DISABLE_PLC); Turing's
+    // (`uvm_hal_turing_ce_plc_mode`, uvm_turing_ce.c:217, no such bit) are not encoded yet
+    if g.boot_id().arch_family() == Some(nv_rs_core::gpu::chip_arch::ArchFamily::Turing) {
+        return -95; // -EOPNOTSUPP
+    }
+    match crate::uvm_kchan::push_wait(g, f) {
+        Ok(()) => 0,
+        Err(e) => e,
+    }
+}
+
+/// `size` bytes (a page) copied for HMM migration on `gpu_id` and waited for: from `src` to `dst`, each video memory
+/// by offset when its `_video` flag is set, else system memory by DMA address (`uvm_hal_*_ce_memcopy` with physical
+/// addresses, as stock's `uvm_va_block_service_copy` for an HMM page). 0 or a negative errno.
+///
+/// # Safety
+/// Caller holds the RM API node lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_hmm_copy(
+    gpu_id: u32,
+    dst: u64,
+    dst_video: bool,
+    src: u64,
+    src_video: bool,
+    size: u64,
+) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        use nv_rs_core::gpu::uvm_push::{Address, Aperture};
+        let at = |address, video: bool| {
+            Address::Physical(if video { Aperture::Vid } else { Aperture::Sys }, address)
+        };
+        // SAFETY: the caller holds the RM API node lock.
+        unsafe { hmm_push(gpu_id, |p| p.memcopy(at(dst, dst_video), at(src, src_video), size)) }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, dst, dst_video, src, src_video, size);
+        -19 // -ENODEV
+    }
+}
+
+/// `size` bytes (a page, a multiple of 8) of video memory at `offset` on `gpu_id` zeroed and waited for: the device
+/// page of an HMM page that had no source (an untouched anonymous page, which stock also starts zeroed). 0 or a
+/// negative errno.
+///
+/// # Safety
+/// Caller holds the RM API node lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_hmm_zero(gpu_id: u32, offset: u64, size: u64) -> i32 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        use nv_rs_core::gpu::uvm_push::{Address, Aperture};
+        // SAFETY: the caller holds the RM API node lock.
+        unsafe { hmm_push(gpu_id, |p| p.memset_8(Address::Physical(Aperture::Vid, offset), 0, size)) }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, offset, size);
+        -19 // -ENODEV
+    }
+}
+
+/// Whether the HMM roots of `gpu_id` stay reserved: its DMA is quarantined (`ga10x::end` or a suspend did not confirm
+/// its stop), so the GPU may still reach a page of them, and GPU removal kept their RM objects
+/// (`nv_rs_rmapi_gpu_remove`). Their records stay until it is confirmed.
+///
+/// # Safety
+/// Caller holds the RM API node lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_hmm_vram_roots_held(gpu_id: u32) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::ga10x::dma_quarantined(gpu_id)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        false
+    }
+}
+
+/// Gives a root of [`nv_rs_uvm_hmm_vram_root_alloc`] back.
+///
+/// # Safety
+/// Caller holds the RM API node lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_hmm_vram_root_free(gpu_id: u32, handle: u32) {
+    #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: the caller holds the RM API node lock, as hmm_vram_root_free requires.
+    unsafe {
+        crate::rmapi_node::hmm_vram_root_free(gpu_id, handle)
+    };
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (gpu_id, handle);
+}
+
+/// HMM: the end of `gpu_id` has begun (or it is gone), so no later [`nv_rs_uvm_hmm_tlb_invalidate`] of it can be
+/// confirmed: the CPU invalidation callback stops waiting and leaves the pages held (`nv_rs_uvm_hmm_invalidate`).
+/// Takes no lock.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_uvm_hmm_gpu_ending(gpu_id: u32) -> bool {
+    !crate::ga10x::published(gpu_id)
 }
 
 /// HMM H3c: before the fault worker takes `nv_rs_hmm_lock`, the 4 KiB table that will hold the PTE of `address`
@@ -7547,7 +7764,8 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_next(
 
 /// HMM H3b-3: the fault worker's outcome for a page [`nv_rs_uvm_hmm_next`] gave it. `dma` 0: the page could not be
 /// made resident (no valid VMA, `hmm_range_fault` failed, no DMA mapping), and the GPU's next fault there is
-/// cancelled. Otherwise the page is mapped in the VA space's tree at `address` (read-only unless `writable`), the
+/// cancelled. With `video` (HMM H4c) `dma` is instead the video memory offset of the device page the page migrated to
+/// (0 is a valid offset there), mapped cached as every video memory page. Otherwise the page is mapped in the VA space's tree at `address` (read-only unless `writable`), the
 /// tree's TLB invalidated, and the GPU's next fault there replayed. A write fault on a page that is not writable
 /// fails, as stock's write `hmm_range_fault` would. `requeue`: the worker could not finish the page now (the
 /// notifier's sequence moved): queued again. Returns whether the page is mapped; then `slot` (if not null) holds
@@ -7576,6 +7794,7 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_resolved(
     address: u64,
     write: bool,
     dma: u64,
+    video: bool,
     writable: bool,
     requeue: bool,
     slot: *mut HmmPteSlot,
@@ -7593,7 +7812,7 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_resolved(
             return HMM_NOT_MAPPED;
         }
         let mut written = false;
-        let mapped = dma != 0
+        let mapped = (dma != 0 || video)
             && (writable || !write)
             && crate::uvm_r620::gpu_hmm(gpu_id)
             && hmm_page_tree(gpu_id, va_space, key.page).is_some_and(|tree| {
@@ -7608,7 +7827,7 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_resolved(
                     return false;
                 };
                 with_rmapi_lock(|| {
-                    if !tree.map_page_4k_in(key.page, dma, prot, false, SplitTlb::Unavailable) {
+                    if !tree.map_page_4k_at(key.page, dma, video, prot, video, SplitTlb::Unavailable) {
                         return false;
                     }
                     // the PTE is in the table from here on: its slot goes back even if the flush fails, so the
@@ -10305,7 +10524,7 @@ mod tests {
         // SAFETY: test only, as above.
         assert_eq!(unsafe { (*ptr::addr_of!(HMM_DEFERRED)).state(&old_key) }, None);
         // the old completion: a writable page at another address than the successor mapped
-        let res = unsafe { nv_rs_uvm_hmm_resolved(GPU, key, PAGE, true, 0x1357_9000, true, false, ptr::null_mut()) };
+        let res = unsafe { nv_rs_uvm_hmm_resolved(GPU, key, PAGE, true, 0x1357_9000, false, true, false, ptr::null_mut()) };
         assert_eq!(res, HMM_NOT_MAPPED);
         fake_vid_mem::with(|fake| assert!(fake.words == before, "the successor's tables must be unchanged"));
         unsafe { with_rmapi_lock(|| trees.as_mut_slice()[0].destroy(&mut pools)) };
@@ -15259,6 +15478,65 @@ mod tests {
         assert!(tree.tlb_rollback_pending);
         tree.pages.as_mut_slice()[big_pt].vid_gen = 0;
         assert_eq!(locked(|| tree.ensure_ready()), Err(status::INVALID_STATE), "an invalidate clears no PTE");
+    }
+
+    /// A client that exits after a system sleep: GSP-RM booted anew and does not know its VA space, so no UNSET is
+    /// ever confirmed. Its memory has to be given back all the same.
+    #[test]
+    fn a_tree_lost_in_a_confirmed_stop_gives_its_memory_back_without_an_unset() {
+        let _guard = crate::gsp_bringup::test_quarantine_lock();
+        crate::ga10x::reset_slots_for_test();
+        let page_trees = PageTreesTestGuard::lock();
+        const GPU: u32 = 0x13;
+        const TOKEN: u64 = 0xfeed_1004;
+        let mut pools = SemaphorePoolTable::new();
+        let lost_tree = || {
+            let mut tree = SysmemPageTree::new();
+            tree.active = true;
+            tree.token = TOKEN;
+            tree.gpu_id = GPU;
+            tree.gsp_backed = true;
+            assert_eq!(tree.alloc_page(0), Some(0));
+            tree.pages.as_mut_slice()[0].vid_gen = 99;
+            tree.vid_lost = true;
+            tree
+        };
+
+        page_trees.push(lost_tree());
+        let mut backend = KernelUvmBackend::default();
+        let unmap = |backend: &mut KernelUvmBackend| {
+            backend.unmap_external_checked(TOKEN, 0x2_0000_0000, PAGE_4K).unwrap()
+        };
+        assert_eq!(unmap(&mut backend), UnmapOutcome::Ok, "its pins go at once");
+
+        // the removal itself, and one that was pending when the GPU went to sleep
+        let mut tree = lost_tree();
+        tree.finish_va_space_removal(status::BUSY_RETRY, &mut pools, |_, _, _, _| unreachable!(), |_, _| unreachable!());
+        assert!(!tree.active);
+        let mut tree = lost_tree();
+        tree.hold = TreeHold::PendingUnset;
+        assert_eq!(
+            tree.retry_failed_removal(
+                &mut pools, |_| unreachable!(), |_| unreachable!(), |_, _, _, _| unreachable!(), |_, _| unreachable!(),
+            ),
+            Ok(()),
+        );
+        assert!(!tree.active);
+
+        // without a confirmed stop the GPU may still reach the memory: everything stays held
+        crate::ga10x::set_leaked_slot_for_test(GPU);
+        let mut tree = lost_tree();
+        tree.finish_va_space_removal(status::BUSY_RETRY, &mut pools, |_, _, _, _| unreachable!(), |_, _| unreachable!());
+        assert_eq!((tree.active, tree.hold), (true, TreeHold::PendingUnset));
+        assert_eq!(
+            tree.retry_failed_removal(
+                &mut pools, |_| None, |_| unreachable!(), |_, _, _, _| unreachable!(), |_, _| unreachable!(),
+            ),
+            Err(status::BUSY_RETRY),
+        );
+        assert!(tree.active);
+        crate::ga10x::reset_slots_for_test();
+        tree.destroy(&mut pools);
     }
 
     #[test]

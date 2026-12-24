@@ -36,6 +36,12 @@ unsafe extern "C" {
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_bringup_note(pci: *mut core::ffi::c_void, code: u32, value: u32);
     fn nv_rs_legacy_fw_log(pci: *mut core::ffi::c_void, what: *const u8, err: i32);
+    fn nv_rs_legacy_no_compute_log(
+        pci: *mut core::ffi::c_void,
+        fecs_cpuctl: u32,
+        acr_state: i32,
+        acr_mailbox: u32,
+    );
     fn nv_rs_open_trace_enabled() -> i32;
     fn nv_rs_os_busy_us(microseconds: u32);
     fn nv_rs_vram_limit_mb() -> u32;
@@ -2210,11 +2216,11 @@ fn run_legacy_acr_hs_falcon(
     for _ in 0..200_000 {
         let cpuctl = guard.read(falcon_base + 0x100)?;
         if (cpuctl & 0x10) != 0 {
-            break;
+            return guard.read(falcon_base + 0x040);
         }
         unsafe { nv_rs_os_busy_us(1) };
     }
-    guard.read(falcon_base + 0x040)
+    Err(-110)
 }
 
 /// Executes a slice of `legacy_hal::MmioOp` against a locked BAR0 register guard,
@@ -2914,6 +2920,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
     }
 
+    // What ACR answered, or `None` when it did not run.
+    let mut acr: Option<Result<u32, i32>> = None;
     let init_res: Result<u64, i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
@@ -2946,14 +2954,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
                 if let Ok(loaded) = &legacy_fw {
                     if let Ok(pack) = loaded.pack() {
-                        if let Ok(mb0) = run_legacy_acr_hs_falcon(
+                        let result = run_legacy_acr_hs_falcon(
                             &mut guard,
                             &pack,
                             profile.id,
                             plan.falcon_base,
-                        ) {
+                        );
+                        if let Ok(mb0) = result {
                             unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
                         }
+                        acr = Some(result);
                     }
                 }
             }
@@ -3005,6 +3015,23 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             return Err(err);
         }
     };
+
+    // Nothing after this point starts FECS, so a FECS that does not run now means no CUDA for this
+    // whole runtime. GP100 has its own line below.
+    if runtime && profile.id.no_compute_log().is_none() {
+        let cpuctl = guard
+            .read(pre_gsp_boot::NV_PGRAPH_PRI_FECS_CPUCTL)
+            .unwrap_or(u32::MAX);
+        if pre_gsp_boot::fecs_is_stopped(cpuctl) {
+            let (acr_state, acr_mailbox) = match acr {
+                None => (1, 0),
+                Some(Ok(mailbox)) => (0, mailbox),
+                Some(Err(err)) => (err, 0),
+            };
+            // SAFETY: `pci` is the live token of `lease`; the callee only prints one line.
+            unsafe { nv_rs_legacy_no_compute_log(pci, cpuctl, acr_state, acr_mailbox) };
+        }
+    }
 
     drop(guard);
 
