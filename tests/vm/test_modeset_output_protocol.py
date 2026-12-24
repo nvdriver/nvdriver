@@ -24,6 +24,7 @@ enum { NV_RS_KMS_CONN_DP=1, NV_RS_KMS_CONN_HDMI=2, NV_RS_KMS_CONN_EDP=3, NV_RS_K
 #define NV0073_CMD_SPECIFIC_OR_GET_INFO 0x0073028bU
 struct nv_rs_kms_device { u32 h_client; };
 static bool dp_ok = true;
+static bool hdmi_ok = true;
 static u32 protocol, query_rc, dp_calls, hdmi_calls, frl_calls;
 static u32 kms_rm_control(u32 client, u32 object, u32 cmd, u8 *p, u32 len) {
     u32 sor_type = 2;
@@ -33,7 +34,7 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, u8 *p, u32 len) {
     return query_rc;
 }
 #define kms_train_dp_link_gsp(...) (dp_calls++, dp_ok)
-#define kms_enable_hdmi_gsp(...) ((void)hdmi_calls++)
+#define kms_enable_hdmi_gsp(...) (hdmi_calls++, hdmi_ok)
 #define kms_train_hdmi_frl_gsp(...) (frl_calls++, true)
 '''
 CASES = r'''
@@ -55,6 +56,11 @@ int main(void) {
         assert(setup_link(NV_RS_KMS_CONN_HDMI, hdmi[i].tmds_hz));
         assert(hdmi_calls == 1 && frl_calls == hdmi[i].frl && dp_calls == 0);
     }
+    hdmi_ok = false;
+    dp_calls = hdmi_calls = frl_calls = 0;
+    assert(!setup_link(NV_RS_KMS_CONN_HDMI, 800000000));
+    assert(hdmi_calls == 1 && frl_calls == 0 && dp_calls == 0);
+    hdmi_ok = true;
     assert(setup_link(NV_RS_KMS_CONN_DVI, 148500000) && dp_calls == 0);
     dp_ok = false;
     protocol = 8;

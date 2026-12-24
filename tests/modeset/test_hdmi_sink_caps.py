@@ -59,7 +59,9 @@ typedef uint64_t u64;
 #define is_power_of_2(x) ((x) != 0U && (((x) & ((x) - 1U)) == 0U))
 #define __ffs(x) ((u32)__builtin_ctz(x))
 #define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
-#define kzalloc(sz, gfp) calloc(1, (sz))
+static bool mock_alloc_fail;
+static void *mock_kzalloc(size_t sz) { return mock_alloc_fail ? NULL : calloc(1, sz); }
+#define kzalloc(sz, gfp) mock_kzalloc((sz))
 #define kfree(p) free(p)
 static inline u64 div_u64(u64 n, u32 d) { return n / d; }
 
@@ -127,6 +129,8 @@ static u32 rm_log_n;
 static u8 mock_edid[512];
 static u32 mock_edid_len;
 static u32 mock_edid_rc;
+static u32 mock_caps_rc;
+static u32 mock_enable_rc;
 static u32 mock_frl_rc;
 
 static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 size)
@@ -152,6 +156,10 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 siz
         memcpy(&rm_log[rm_log_n].arg, p + 8, 4);
     rm_log[rm_log_n].size = size;
     rm_log_n++;
+    if (cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS)
+        return mock_caps_rc;
+    if (cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE)
+        return mock_enable_rc;
     if (cmd == NV0073_CMD_SPECIFIC_SET_HDMI_FRL_CFG)
         return mock_frl_rc;
     return 0U;
@@ -187,7 +195,7 @@ static void kms_dp_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id, struct nv
 
 static void kms_hdmi_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id,
                                struct nv_rs_kms_hdmi_sink *out);
-static void kms_set_hdmi_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+static bool kms_set_hdmi_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
                                        const struct nv_rs_kms_hdmi_sink *sink);
 """
 
@@ -246,10 +254,29 @@ static void write_cta_hf_scdb(u8 *ext, u8 max_tmds_5mhz, u8 flags5, u8 flags6)
     memset(ext, 0, 128U);
     ext[0] = 0x02U;
     ext[1] = 0x03U;
-    /* CTA-861-G extended tag 0x79 (HF-SCDB). */
+    /* CTA-861-G extended tag 0x79 (HF-SCDB): ext tag + 2 reserved bytes + SCDS v1. */
+    ext[pos++] = (7U << 5) | 7U;
+    ext[pos++] = 0x79U;
+    ext[pos++] = 0x00U; /* reserved */
+    ext[pos++] = 0x00U; /* reserved */
+    ext[pos++] = 0x01U; /* version 1 */
+    ext[pos++] = max_tmds_5mhz;
+    ext[pos++] = flags5;
+    ext[pos++] = flags6;
+    ext[2] = pos;
+    finalize_edid_block(ext);
+}
+
+static void write_malformed_short_hf_scdb(u8 *ext, u8 max_tmds_5mhz, u8 flags5, u8 flags6)
+{
+    u8 pos = 4U;
+    memset(ext, 0, 128U);
+    ext[0] = 0x02U;
+    ext[1] = 0x03U;
+    /* Invalid 5-byte HF-SCDB omitting the two reserved bytes after 0x79. */
     ext[pos++] = (7U << 5) | 5U;
     ext[pos++] = 0x79U;
-    ext[pos++] = 0x01U; /* version 1 */
+    ext[pos++] = 0x01U;
     ext[pos++] = max_tmds_5mhz;
     ext[pos++] = flags5;
     ext[pos++] = flags6;
@@ -316,10 +343,15 @@ int main(void)
     assert(kms_hdmi_mode_allowed(&sink, 0xc67dU, 1480000000ULL));
     assert(!kms_hdmi_mode_allowed(&sink, 0xc67dU, 1480000001ULL)); /* needs rate 6, sink max is 5 */
 
-    /* 6. CTA-861-G HF-SCDB (extended tag 0x79) decodes identically, and reserved FRL >= 7 clamps to 0. */
+    /* 6. CTA-861-G HF-SCDB (extended tag 0x79 + 2 reserved bytes + SCDS v1) decodes
+     *    identically, malformed 5-byte blocks omitting reserved bytes are ignored, and
+     *    reserved FRL >= 7 clamps to 0. */
     write_cta_hf_scdb(edid + 128, 120U, 0x80U, 0x40U);
     assert(kms_parse_hdmi_sink_caps_from_edid(edid, 256U, &sink));
     assert(sink.scdc_present && sink.max_tmds_mhz == 600U && sink.max_frl_rate == 4U);
+    write_malformed_short_hf_scdb(edid + 128, 120U, 0x80U, 0x40U);
+    assert(kms_parse_hdmi_sink_caps_from_edid(edid, 256U, &sink));
+    assert(sink.edid_valid && !sink.scdc_present && sink.max_tmds_mhz == 0U && sink.max_frl_rate == 0U);
     write_cta_hf_scdb(edid + 128, 120U, 0x80U, 0x70U); /* reserved rate 7 */
     assert(kms_parse_hdmi_sink_caps_from_edid(edid, 256U, &sink));
     assert(sink.max_frl_rate == 0U);
@@ -381,34 +413,79 @@ int main(void)
     assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
                                           &m_4k120, 0x34325241U, &out_10bpc) == -EINVAL);
 
-    /* kms_enable_hdmi_gsp(..., true) re-sends SET_HDMI_SINK_CAPS before SET_HDMI_ENABLE;
-     * kms_enable_hdmi_gsp(..., false) sends only SET_HDMI_ENABLE(0). */
+    /* kms_enable_hdmi_gsp(..., true, tmds_hz) revalidates against the current sink snapshot,
+     * re-sends SET_HDMI_SINK_CAPS before SET_HDMI_ENABLE, and propagates failures cleanly;
+     * kms_enable_hdmi_gsp(..., false, 0) sends only SET_HDMI_ENABLE(0). */
     rm_log_n = 0U;
-    kms_enable_hdmi_gsp(&dev, 0x2000U, true);
+    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL));
     assert(rm_log_n == 2U);
     assert(rm_log[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS && rm_log[0].arg == 0x05U);
     assert(rm_log[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && rm_log[1].arg == 1U);
-    kms_enable_hdmi_gsp(&dev, 0x2000U, false);
+    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, false, 0ULL));
     assert(rm_log_n == 3U);
     assert(rm_log[2].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && rm_log[2].arg == 0U);
 
-    /* Truncated EDID read (req_len=128 when ext_count=1) must not overwrite cached HDMI 2.0 caps. */
+    /* If SET_HDMI_SINK_CAPS fails in RM, kms_enable_hdmi_gsp returns false and skips SET_HDMI_ENABLE. */
+    rm_log_n = 0U;
+    mock_caps_rc = 0x56U;
+    assert(!kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL));
+    assert(rm_log_n == 1U && rm_log[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS);
+    mock_caps_rc = 0U;
+
+    /* If SET_HDMI_ENABLE fails in RM, kms_enable_hdmi_gsp returns false. */
+    rm_log_n = 0U;
+    mock_enable_rc = 0x56U;
+    assert(!kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL));
+    assert(rm_log_n == 2U && rm_log[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE);
+    mock_enable_rc = 0U;
+
+    /* Short-buffer EDID read (req_len=128 < 2048) returns gen=0 without advancing dp_sink_gen,
+     * so it neither overwrites cached caps nor invalidates a pending full refresh. */
+    rm_log_n = 0U;
+    u32 pending_full_gen = kms_dp_sink_begin_obs(&dev, 0x2000U);
+    mutex_lock(kms_dp_aux_mutex(&dev, 0x2000U));
+    u32 short_gen = kms_hdmi_begin_edid_obs_locked(&dev, 0x2000U, 128U);
+    assert(short_gen == 0U);
+    kms_hdmi_note_edid_locked(&dev, 0x2000U, mock_edid, 128U, 128U, short_gen);
+    mutex_unlock(kms_dp_aux_mutex(&dev, 0x2000U));
+    assert(rm_log_n == 0U);
+    /* Pending full refresh started before the short read still matches dp_sink_gen and publishes. */
+    kms_hdmi_refresh_sink_caps_gsp(&dev, 0x2000U, true, pending_full_gen);
+    assert(rm_log_n == 1U && rm_log[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS && rm_log[0].arg == 0x05U);
+
+    /* Full EDID observation sampled before a disconnect is rejected as stale after disconnect bump. */
     rm_log_n = 0U;
     mutex_lock(kms_dp_aux_mutex(&dev, 0x2000U));
-    u32 trunc_gen = kms_hdmi_begin_edid_obs_locked(&dev, 0x2000U);
-    kms_hdmi_note_edid_locked(&dev, 0x2000U, mock_edid, 128U, 128U, trunc_gen);
+    u32 full_gen = kms_hdmi_begin_edid_obs_locked(&dev, 0x2000U, 2048U);
+    assert(full_gen != 0U);
     mutex_unlock(kms_dp_aux_mutex(&dev, 0x2000U));
-    assert(rm_log_n == 0U);
-
-    /* Stale pre-disconnect EDID observation (sampled before gen2) must not overwrite disconnect. */
     gen2 = kms_dp_sink_begin_obs(&dev, 0x2000U);
     mutex_lock(kms_dp_aux_mutex(&dev, 0x2000U));
-    kms_hdmi_note_edid_locked(&dev, 0x2000U, mock_edid, 256U, 2048U, trunc_gen);
+    kms_hdmi_note_edid_locked(&dev, 0x2000U, mock_edid, 256U, 2048U, full_gen);
     mutex_unlock(kms_dp_aux_mutex(&dev, 0x2000U));
     assert(rm_log_n == 0U);
 
-    /* Disconnect clears cached HDMI 2.0 caps and sends SET_HDMI_SINK_CAPS(0). */
-    kms_hdmi_refresh_sink_caps_gsp(&dev, 0x2000U, false, gen2);
+    /* EDID allocation failure during refresh clears previous HDMI 2.0 caps and publishes caps=0. */
+    rm_log_n = 0U;
+    mock_alloc_fail = true;
+    kms_hdmi_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen2);
+    mock_alloc_fail = false;
+    assert(rm_log_n == 1U);
+    assert(rm_log[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS && rm_log[0].arg == 0U);
+    assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
+                                          &m_4k60, 0x34325241U, &out_10bpc) == -EINVAL);
+    /* Enabling a previously accepted 594 MHz mode after caps dropped to 0 is rejected before RM enable. */
+    rm_log_n = 0U;
+    assert(!kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL));
+    assert(rm_log_n == 0U);
+
+    /* Re-probe HDMI 2.0 sink, then disconnect clears cached caps and sends SET_HDMI_SINK_CAPS(0). */
+    u32 gen3 = kms_dp_sink_begin_obs(&dev, 0x2000U);
+    kms_hdmi_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen3);
+    assert(rm_log_n == 1U && rm_log[0].arg == 0x05U);
+    rm_log_n = 0U;
+    u32 gen4 = kms_dp_sink_begin_obs(&dev, 0x2000U);
+    kms_hdmi_refresh_sink_caps_gsp(&dev, 0x2000U, false, gen4);
     assert(rm_log_n == 1U);
     assert(rm_log[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS && rm_log[0].arg == 0U);
     assert(kms_validate_output_bpc_locked(&dev, 0x2000U, NV_RS_KMS_CONN_HDMI, 0U,
@@ -431,7 +508,7 @@ int main(void)
     /* Pre-GSP (is_gsp_rm == false) never emits SET_HDMI_SINK_CAPS. */
     dev.caps.is_gsp_rm = false;
     rm_log_n = 0U;
-    kms_enable_hdmi_gsp(&dev, 0x2000U, true);
+    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 148500000ULL));
     assert(rm_log_n == 1U && rm_log[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE);
 
     return 0;
@@ -449,8 +526,8 @@ class HdmiSinkCapsTests(unittest.TestCase):
                 "static int kms_dp_sink_index(",
                 "static u32 kms_dp_sink_bump_obs_locked(",
                 "static u32 kms_dp_sink_begin_obs(",
-                "static void kms_set_hdmi_sink_caps_gsp(",
-                "static void kms_enable_hdmi_gsp(",
+                "static bool kms_set_hdmi_sink_caps_gsp(",
+                "static bool kms_enable_hdmi_gsp(",
                 "static bool kms_train_hdmi_frl_gsp(",
                 "static bool kms_hdmi_sink_store(",
                 "static void kms_hdmi_sink_load(",

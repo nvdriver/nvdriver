@@ -133,10 +133,11 @@ static inline bool kms_parse_hdmi_sink_caps_from_edid(const uint8_t *edid,
 				kms_decode_hdmi_scds_payload(p + 3U, db_len - 3U, out);
 				return true;
 			}
-			/* CTA-861-G HF-SCDB: extended tag 7, code 0x79, v1. */
-			if (tag == 7U && db_len >= 5U &&
-			    p[0] == 0x79U && p[1] == 0x01U) {
-				kms_decode_hdmi_scds_payload(p + 1U, db_len - 1U, out);
+			/* CTA-861-G HF-SCDB: extended tag 7, code 0x79, 2 reserved bytes, v1
+			 * (stock _nv003302kms checks db_len > 6 and reads SCDS from block+4 = p+3). */
+			if (tag == 7U && db_len >= 7U &&
+			    p[0] == 0x79U && p[3] == 0x01U) {
+				kms_decode_hdmi_scds_payload(p + 3U, db_len - 3U, out);
 				return true;
 			}
 			pos += 1U + db_len;

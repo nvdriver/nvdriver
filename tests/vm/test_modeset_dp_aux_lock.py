@@ -116,8 +116,8 @@ static void kms_hdmi_refresh_sink_caps_gsp(struct nv_rs_kms_device *d, u32 dpy, 
     in_sequence(dpy);
     mutex_unlock(&dev.dp_aux_lock[__ffs(dpy)]);
 }
-static u32 kms_hdmi_begin_edid_obs_locked(struct nv_rs_kms_device *d, u32 dpy) {
-    (void)d;
+static u32 kms_hdmi_begin_edid_obs_locked(struct nv_rs_kms_device *d, u32 dpy, u32 req) {
+    (void)d; (void)req;
     assert(dev.dp_aux_lock[__ffs(dpy)].held);
     return 0U;
 }
