@@ -296,8 +296,10 @@ impl<'a> Vbios<'a> {
     /// (stock divergence SD-132).
     pub fn gv100_fan_policy_channel_row(&self) -> Option<(u8, [u8; THERM_CHANNEL_ENTRY_BYTES])> {
         let policies = self.gv100_fan_policy_candidates()?;
-        let mut named = (0..u32::BITS as u8)
-            .filter_map(|slot| policies.candidate_at(slot)?.thermal_channel_slot);
+        // Every declared type-1 row counts, also one that `candidate_at` refuses or does not reach.
+        let mut named = (policies.rows.iter())
+            .filter(|row| Gv100FanPolicyCandidates::is_type_one(row))
+            .filter_map(|row| row.get(53).copied().filter(|&channel| channel != 0xff));
         let channel = named.next()?;
         if usize::from(channel) >= pmu_volt::THERM_CHANNEL_SLOTS || named.any(|n| n != channel) {
             return None;

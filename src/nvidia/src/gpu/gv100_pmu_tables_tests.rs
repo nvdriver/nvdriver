@@ -793,11 +793,28 @@ fn fan_policy_channel_row_needs_one_named_gpu_channel() {
     rom.copy_within(channel..channel + 5, 0x189);
     let second = policy - 54;
     rom.copy_within(policy..policy + 54, second);
-    for (value, want) in [(3, Some((3, row))), (0xff, Some((3, row))), (0, None)] {
+    let (same, no) = (Some((3, row)), None);
+    for (value, want) in [(3, same), (0xff, same), (0, no), (32, no), (0xfe, no)] {
         rom[second + 53] = value;
         assert_eq!(named(&rom), want, "second policy names {value}");
     }
+    // One that `candidate_at` refuses counts too: a sampling period of 0, cooler 32, or row 32.
+    rom[second + 53] = 0;
+    for (field, bad) in [(second + 3, 0), (second + 2, 32)] {
+        let saved = core::mem::replace(&mut rom[field], bad);
+        assert_eq!(named(&rom), None, "second policy, byte {field:#x}");
+        rom[field] = saved;
+    }
+    rom.copy_within(second..second + 54, policy + 54);
     rom[second] = 0;
+    assert_eq!(named(&rom), same, "32 rows");
+    rom[0x203] = 33;
+    assert_eq!(named(&rom), None, "policy in row 32");
+    rom[0x203] = 32;
+    // A 53-byte row has no channel byte: stock reads it only beyond 0x35 (`0x2b4931`).
+    (rom[0x202], rom[0x204]) = (53, 1);
+    assert_eq!(named(&rom), None, "53-byte rows");
+    (rom[0x202], rom[0x204]) = (54, 0);
 
     for (field, bad) in [
         (policy, 0),         // no type-1 policy
