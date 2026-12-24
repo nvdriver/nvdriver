@@ -68,6 +68,7 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
 
         funcs = "\n".join(
             [
+                extract_function(source, "static bool kms_rm_free_done("),
                 extract_function(source, "static bool kms_rm_free_confirmed("),
                 extract_function(source, "static void kms_rm_free("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
@@ -112,6 +113,16 @@ typedef int64_t atomic64_t;
 #define NV_KMS_H_FB_MEM_BASE 0x80080U
 #define NV_KMS_H_FB_CTX_BASE 0x80090U
 #define READ_ONCE(x) (x)
+static int kms_fail_calls;
+static u32 kms_fail_rc;
+static int nv_rs_test_kms_fail(int rc, const char *fmt, ...)
+{
+    (void)fmt;
+    kms_fail_calls++;
+    kms_fail_rc = (u32)rc;
+    return rc;
+}
+#define kms_fail(rc, ...) nv_rs_test_kms_fail((rc), __VA_ARGS__)
 #define kzalloc(sz, fl) calloc(1, (sz))
 #define kvcalloc(n, sz, fl) calloc((n), (sz))
 #define kfree free
@@ -566,6 +577,16 @@ int run_tests(void) {
         return 36;
     if (!list_empty(&dev.mem_list) || !list_empty(&dev.retained_mem_list))
         return 37;
+
+    /* 8. A refused free reports its RM status; an object that is already absent is no failure. */
+    kms_fail_calls = 0;
+    mock_rm_free_mem_rc = 0x57U;
+    kms_rm_free(1U, NV_KMS_H_DEVICE, NV_KMS_H_FB_MEM_BASE);
+    if (kms_fail_calls != 0) return 38;
+    mock_rm_free_mem_rc = 0x40U;
+    kms_rm_free(1U, NV_KMS_H_DEVICE, NV_KMS_H_FB_MEM_BASE);
+    mock_rm_free_mem_rc = 0U;
+    if (kms_fail_calls != 1 || kms_fail_rc != 0x40U) return 39;
 
     return 0;
 }
