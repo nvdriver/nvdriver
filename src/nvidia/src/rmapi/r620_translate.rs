@@ -311,7 +311,7 @@ const PWR_STATUS_TAIL_580: usize = 0x408c;
 const PWR_STATUS_TAIL_610: usize = 0x1_2c28;
 
 /// Copies the records of a 580 reply to their places in the wider reply. Bytes past `known`
-/// have no known place there and are left zero (stock divergence SD-99).
+/// have no known place there and are left zero (stock divergence SD-100).
 fn widen_records(v580: &[u8], out: &mut [u8], from: Records, to: Records, known: usize) {
     let mut i = 0usize;
     while i < RECORDS_580 {
@@ -1150,7 +1150,7 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                 PWR_CHANNEL_KNOWN,
             );
             // NVML reads the board total at +0x1558, which is channel 9's power. A board without
-            // that channel gets the total from the header there (stock divergence SD-99).
+            // that channel gets the total from the header there (stock divergence SD-100).
             if rd32(r620_out, 0x1558) == 0 {
                 wr32(r620_out, 0x1558, total_mw);
             }
