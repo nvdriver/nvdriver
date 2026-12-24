@@ -4088,10 +4088,8 @@ fn ecc_configuration_follows_the_flash_and_not_the_stored_bit() {
         (0xfe, 0x08, 0, (0x56, [0, 0])),
     ] {
         (prom[0x1098], prom[0x425], prom[0x443]) = (word0, default, gate);
-        let sum = prom[0x1080..0x1100]
-            .iter()
-            .fold(0u8, |a, &b| a.wrapping_add(b));
-        assert_eq!(sum == 0, word0 == 0xff, "checksum");
+        let sum: u32 = prom[0x1080..0x1100].iter().map(|&b| u32::from(b)).sum();
+        assert_eq!(sum.is_multiple_of(256), word0 == 0xff, "checksum");
         let rd = |at: u64| Some(crate::le::u32(&prom, (at - 0x30_0000) as usize));
         let mut inforom = gp100_inforom::Gp100InfoRom::EMPTY;
         assert!(gp100_inforom::read_into(rd, &mut inforom));

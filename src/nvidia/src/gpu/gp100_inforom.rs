@@ -86,8 +86,8 @@ pub struct Gp100InfoRom {
     /// The `EEN` (ECC enable, id 0xf) object was complete: all 112 bytes (`3s2bwb26d`), with the right size and tag, any
     /// version, as stock `_nv037353rm` asks. With overlapping blocks stock can decide otherwise (stock divergence SD-113).
     pub een_valid: bool,
-    /// `EEN` asks for ECC on (`_nv037098rm` over its 26 dwords); false unless `een_valid`.
-    pub een_on: bool,
+    /// `EEN` asks for ECC on (`_nv037098rm` over its 26 dwords); `None` after a failed read of `EEN`.
+    pub een_on: Option<bool>,
     pub versions: [ObjectVersion; MAX_OBJECTS],
     pub version_count: u8,
 }
@@ -102,7 +102,7 @@ impl Gp100InfoRom {
         obd: [0; OBD_SIZE],
         obd_valid: false,
         een_valid: false,
-        een_on: false,
+        een_on: Some(false),
         versions: [ObjectVersion {
             tag: [0; 3],
             version: 0,
@@ -162,7 +162,7 @@ impl Gp100InfoRom {
         zero(&mut self.obd);
         self.obd_valid = false;
         self.een_valid = false;
-        self.een_on = false;
+        self.een_on = Some(false);
         for v in self.versions.iter_mut() {
             v.tag = [core::hint::black_box(0); 3];
             v.version = 0;
@@ -643,9 +643,10 @@ fn read_objects<F: FnMut(u64) -> Option<u32>>(
     }
     collect_versions(prom, base, size, out)?;
     let mut een = [0; 112];
-    out.een_valid = assemble(prom, base, size, b"EEN", &mut een).unwrap_or(false);
+    let valid = assemble(prom, base, size, b"EEN", &mut een);
     let een = parse_inforom_sen_with_checksum(&een, false);
-    out.een_on = out.een_valid && een.is_ok_and(|een| een.parity_enabled);
+    out.een_valid = valid == Some(true);
+    out.een_on = valid.map(|valid| valid && een.is_ok_and(|een| een.parity_enabled));
     Some(())
 }
 
@@ -967,7 +968,7 @@ mod tests {
             im.dword(addr).filter(|_| from_failure == 0)
         };
         assert!(read_into(failing, &mut out));
-        want.een_valid = false;
+        (want.een_valid, want.een_on) = (false, None);
         assert_eq!((from_failure, out), (1, want));
     }
 
@@ -989,14 +990,14 @@ mod tests {
             }
             im.block(0x0e, b"EEN", 0, 1, &een);
             let ir = im.read();
-            assert_eq!((ir.een_valid, ir.een_on), (true, on), "{words:x?}");
+            assert_eq!((ir.een_valid, ir.een_on), (true, Some(on)), "{words:x?}");
         }
         let (mut im, mut een) = (Image::new(0x2_0000), object(b"EEN", 1, 0, 0x70));
         een[8] = 1;
         im.block(0x0e, b"EEN", 0, 1, &een[..0x40]);
         let ir = im.read();
-        assert_eq!((ir.een_valid, ir.een_on), (false, false), "part missing");
-        let mut on = Gp100InfoRom { een_on: true, ..ir };
+        assert!(!ir.een_valid && ir.een_on == Some(false), "part missing");
+        let mut on = Gp100InfoRom { een_on: None, ..ir };
         assert_ne!(on, ir);
         on.clear();
         assert_eq!(on, Gp100InfoRom::EMPTY);

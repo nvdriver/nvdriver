@@ -266,8 +266,9 @@ pub(super) unsafe fn activate_gp100_inforom(
         let cached_slot = if let Some(slot) = unsafe { gp100_inforom_owned_slot(gpu_id, function) }
         {
             // SAFETY: the node lock protects slot bytes from publication and retirement.
-            let slot_found = unsafe { (&*ptr::addr_of!(GP100_INFOROM))[slot].found };
-            slot_found.then_some(slot)
+            let ir = unsafe { &(*ptr::addr_of!(GP100_INFOROM))[slot] };
+            // After a failed read of `EEN` the InfoROM is read again; until then `facts` keep the record.
+            (ir.found && ir.een_on.is_some()).then_some(slot)
         } else {
             None
         };
@@ -321,9 +322,10 @@ pub(super) unsafe fn activate_gp100_inforom(
     let Some(slot) = (unsafe { gp100_inforom_slot(gpu_id, function) }) else {
         return false;
     };
+    facts.gp100_inforom = None;
     // SAFETY: `slot` is now owned by `gpu_id` and the node lock excludes readers during copy.
     let ir = unsafe { &mut (*ptr::addr_of_mut!(GP100_INFOROM))[slot] };
-    if !ir.found {
+    if !ir.found || ir.een_on.is_none() {
         copy_gp100_inforom(ir, private);
     }
     facts.gp100_inforom = Some(&*ir);

@@ -2736,8 +2736,7 @@ pub struct GpuFacts {
     /// GV100: ECC on or off for all units, read at activation (`nvml_ctrl::read_gv100_ecc_units`);
     /// `None` when unknown, mixed or with `disable_ecc=1`. Only `0x2080012f` uses it.
     pub gv100_ecc_units: Option<bool>,
-    /// The answer to `0x20800133`, read at activation (`nvml_ctrl::read_ecc_modes`) on GV100 and on a
-    /// Pascal board with a mounted InfoROM; `None` when not read, and then `ecc_enabled` answers.
+    /// The answer to `0x20800133` from `nvml_ctrl::read_ecc_modes`; `None` when not read, then `ecc_enabled` answers.
     pub ecc_modes: Option<crate::rmapi::nvml_ctrl::EccModes>,
     /// Active GV100 NVLink link bitmask from `NV_PNVL_LINK_STATE` (`0xa10000 + 0x8000 * i`,
     /// bits `[7:0] == 3` ACTIVE). 0 on single-GPU VFIO / PCIe; 0x3f on 8-GPU SXM2 NVLink.
@@ -13610,8 +13609,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             ),
             // Stock answers from the InfoROM and a VBIOS bit (stock divergence SD-113).
             CMD_GPU_QUERY_ECC_CONFIGURATION => {
-                let bit0 = (gpu.ecc_enabled, gpu.ecc_enabled);
-                let modes = gpu.ecc_modes.unwrap_or(Ok(bit0));
+                let modes = (gpu.ecc_modes).unwrap_or(Ok((gpu.ecc_enabled, gpu.ecc_enabled)));
                 crate::rmapi::nvml_ctrl::gpu_query_ecc_configuration(modes, params)
             }
             // Pascal and GV100: board info, InfoROM image and object versions from the InfoROM

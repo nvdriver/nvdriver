@@ -251,8 +251,7 @@ pub fn read_prom_vbios_ecc_capable(rd32: impl FnMut(u64) -> u32) -> Option<bool>
     read_prom_vbios_ecc_gate(rd32, &mut 0, &mut 0)
 }
 
-/// [`read_prom_vbios_ecc_capable`], with the word that holds the gate byte in `word` and the PROM offset of that
-/// token's data in `data`.
+/// [`read_prom_vbios_ecc_capable`], with the gate byte's word in `word` and the token data's PROM offset in `data`.
 fn read_prom_vbios_ecc_gate(
     mut rd32: impl FnMut(u64) -> u32,
     word: &mut u32,
@@ -352,12 +351,11 @@ pub fn read_ecc_modes(
     inforom: Option<&crate::gpu::gp100_inforom::Gp100InfoRom>,
     mut rd32: impl FnMut(u64) -> Option<u32>,
 ) -> EccModes {
-    const DEFAULT_BYTE: u32 = 0x25;
-    let inforom = inforom.filter(|ir| ir.een_valid);
-    let een_on = inforom.ok_or(status::NOT_SUPPORTED)?.een_on;
+    let een_on = inforom.and_then(|ir| ir.een_on.filter(|_| ir.een_valid));
+    let een_on = een_on.ok_or(status::NOT_SUPPORTED)?;
     let (mut prom, mut gate_word, mut data) = (PromReadStatus::default(), 0, 0);
     let gate = read_prom_vbios_ecc_gate(prom.reader(&mut rd32), &mut gate_word, &mut data);
-    let at = data + DEFAULT_BYTE;
+    let at = data + 0x25;
     let word = prom.reader(&mut rd32)(PROM_BASE + u64::from(at & !3));
     let default_on = prom_u8(&mut |_| word, at) & 8 != 0;
     let known = |word| !crate::gpu::bar0_poll::is_pri_fault_word(word);
@@ -6540,9 +6538,8 @@ mod tests {
         use crate::gpu::gp100_inforom::Gp100InfoRom;
         const NONE: EccModes = Err(status::NOT_SUPPORTED);
         let [mut on, mut invalid] = [Gp100InfoRom::EMPTY; 2];
-        (on.een_valid, on.een_on, invalid.een_on) = (true, true, true);
+        (on.een_valid, on.een_on, invalid.een_on) = (true, Some(true), Some(true));
         let modes = |ir, prom: &[u8]| read_ecc_modes(ir, |a| Some(prom_reader(prom)(a)));
-        // The data at 0x400 has an open gate, that at 0x500 a closed one.
         let prom = |tokens: &[_], default: u8| {
             let mut prom = prom_with_tokens(6, tokens);
             prom[0x425] = default;
@@ -6551,8 +6548,7 @@ mod tests {
         const OPEN: (u8, u8, u16, u32) = (b'i', 2, 0x60, 0x400);
         assert_eq!(modes(Some(&invalid), &prom(&[OPEN], 8)), NONE);
         assert_eq!(modes(None, &prom(&[OPEN], 8)), NONE);
-        // The shortest token with a gate, a closed gate, no gate, and tokens before and after the open one.
-        let closed = (b'i', 2, 0x60, 0x500);
+        let closed = (b'i', 2, 0x60, 0x500); // the gate is open at 0x400 and closed at 0x500
         let (least, short) = ((b'i', 2, 0x44, 0x400), |v, size| (b'i', v, size, 0x500));
         for (tokens, want) in [
             (&[short(2, 0x43), least][..], Ok((true, true))),
