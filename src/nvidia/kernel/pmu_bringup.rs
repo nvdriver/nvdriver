@@ -6319,7 +6319,8 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // halted; 7 (commands completed, mW) summary; 8 (status, CPUCTL) a live power read
 // failed and polling stopped for this session. Stage 10 (PERF class, CPUCTL)
 // records a clean SET acknowledgment. VFE evaluation requires a later LOAD.
-// Stage 11 (channel, provider): the THERM_CHANNEL group with the fan policy's ROM row.
+// Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
+// THERM_CHANNEL group had the fan policy's ROM row.
 // ---------------------------------------------------------------------------------------
 
 /// Size of `Persist::power_req_buf`: the largest built request
@@ -6953,23 +6954,24 @@ fn pmu_exec_boardobjgrp_rpc(
     rpc: &mut [u8; pmu_volt::RPC_SIZE_BOARDOBJGRP_CMD],
     scratch_bytes: usize,
     fixed_surface: Option<pmu_fbq::FixedSurface>,
-) -> u32 {
-    let result = {
+) -> (u32, pmu_fbq::PmuFanLoadReply) {
+    let (result, reply) = {
         let transport = field!(io, transport);
-        match fixed_surface {
-            Some(surface) => transport.execute_with_scratch_for_fixed_surface(
-                io,
-                pmu_fbq::Queue::Low,
-                rpc,
-                scratch_bytes,
-                surface,
-            ),
-            None => transport.execute_with_scratch(io, pmu_fbq::Queue::Low, rpc, scratch_bytes),
-        }
+        let outcome = transport.execute_with_scratch_outcome(
+            io,
+            pmu_fbq::Queue::Low,
+            rpc,
+            scratch_bytes,
+            fixed_surface,
+        );
+        let reply = pmu_fbq::classify_pmu_fan_load_reply(outcome, transport.has_failed());
+        (outcome.status, reply)
     };
-    pmu_finish_rpc_status(io, gpu_id, result)
+    (pmu_finish_rpc_status(io, gpu_id, result), reply)
 }
 
+/// Sends one board object group RPC. Returns the status, and whether the reply
+/// was complete and clean, which the status does not say (stock divergence SD-142).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_exec_unit_grp_rpc(
@@ -6979,10 +6981,12 @@ fn pmu_exec_unit_grp_rpc(
     class_id: u8,
     copy_out: bool,
     scratch_bytes: usize,
-) -> u32 {
-    let fixed_surface =
-        (unit_id == pmu_volt::UNIT_VOLT && class_id == pmu_volt::CLASS_VOLT_RAIL && !copy_out)
-            .then_some(pmu_fbq::FixedSurface::VoltRailSet);
+) -> (u32, pmu_fbq::PmuFanLoadReply) {
+    let fixed_surface = if copy_out {
+        None
+    } else {
+        pmu_fbq::FixedSurface::of_group_set(unit_id, class_id)
+    };
     let mut rpc = pmu_volt::build_unit_boardobjgrp_rpc(unit_id, class_id, copy_out);
     pmu_exec_boardobjgrp_rpc(io, gpu_id, &mut rpc, scratch_bytes, fixed_surface)
 }
@@ -7004,6 +7008,7 @@ fn pmu_exec_volt_grp_rpc(
         copy_out,
         scratch_bytes,
     )
+    .0
 }
 
 /// Uploads `THERM_DEVICE[0]` (internal GPU TSENSE, `0x22`) and `THERM_CHANNEL[0..16]`
@@ -7020,6 +7025,17 @@ fn pmu_exec_volt_grp_rpc(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
+    // stock divergence SD-142: write neither group while the PMU may still read
+    // one of them for an earlier SET that has no answer.
+    for surface in [
+        pmu_fbq::FixedSurface::ThermDeviceSet,
+        pmu_fbq::FixedSurface::ThermChannelSet,
+    ] {
+        let acquire_st = pmu_acquire_fixed_surface(io, gpu_id, surface);
+        if acquire_st != 0 {
+            return acquire_st;
+        }
+    }
     let mut td_hdr = [0u8; pmu_volt::THERM_DEVICE_HDR_BYTES];
     pmu_volt::write_therm_device_grp_hdr(&mut td_hdr, 0x01);
     let mut td_ent = [0u8; pmu_volt::THERM_DEVICE_ENTRY_BYTES];
@@ -7033,7 +7049,7 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
     ) {
         return 0x86;
     }
-    let td_st = pmu_exec_unit_grp_rpc(
+    let (td_st, td_reply) = pmu_exec_unit_grp_rpc(
         io,
         gpu_id,
         pmu_volt::UNIT_THERM,
@@ -7082,7 +7098,7 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
         }
         slot += 1;
     }
-    let tc_st = pmu_exec_unit_grp_rpc(
+    let (tc_st, tc_reply) = pmu_exec_unit_grp_rpc(
         io,
         gpu_id,
         pmu_volt::UNIT_THERM,
@@ -7090,8 +7106,10 @@ fn runtime_pmu_therm_load(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> u32 {
         false,
         pmu_volt::THERM_CHANNEL_ENTRY_BYTES,
     );
+    let accepted = pmu_fbq::PmuFanLoadReply::AckOk;
     if let Some((channel, row)) = fan_row
-        && tc_st == 0
+        && td_reply == accepted
+        && tc_reply == accepted
     {
         // SAFETY: the logger consumes only scalar values.
         unsafe { nv_rs_pmu_power_log(gpu_id, 11, u32::from(channel), u32::from(row[0x25]), 0) };
@@ -7162,7 +7180,7 @@ fn runtime_pmu_volt_rail_status(
         return (0x84, None);
     }
     let mut rpc = pmu_volt::build_volt_boardobjgrp_get_status_rpc(pmu_volt::CLASS_VOLT_RAIL);
-    let st = pmu_exec_boardobjgrp_rpc(
+    let (st, _) = pmu_exec_boardobjgrp_rpc(
         io,
         gpu_id,
         &mut rpc,

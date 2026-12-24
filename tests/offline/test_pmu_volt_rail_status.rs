@@ -287,6 +287,8 @@ enum Mode {
     Fw(u8),
     AutoReply,
     ReplyWithClass(u8),
+    /// An OK reply with these flags and this change to its checksum.
+    Unclean(u8, u8),
 }
 
 /// How the claim is lost once the reply is queued.
@@ -681,7 +683,14 @@ impl Io for PmuIo<'_, '_> {
             self.surface[at + 0x10] = reply_class;
         }
         let seq = self.posts.last().unwrap().seq;
-        self.enqueue_reply(seq);
+        if let Mode::Unclean(flags, bad_checksum) = self.posted_reply_mode() {
+            let mut frame = custom_msg(0x0f, 24, 20, 0x0f, 4, seq, flags, self.number);
+            frame[0xe] ^= bad_checksum;
+            self.number += 1;
+            self.enqueue_raw(&frame);
+        } else {
+            self.enqueue_reply(seq);
+        }
         match self.claim_loss_on_reply {
             Some(ClaimLoss::Revoked) => self.space.revoke_surface_claims(),
             Some(ClaimLoss::Remapped) => self.remap_surface(),
@@ -1012,16 +1021,59 @@ fn therm_channel_group_takes_only_the_fan_policy_row_from_the_rom() {
 }
 
 #[test]
-fn therm_channel_row_is_not_logged_when_the_send_fails() {
-    for (mode, want) in [(Mode::Fw(1), 0x56), (Mode::Silent, 0x65)] {
+fn therm_channel_row_is_logged_only_after_two_clean_replies() {
+    let modes = [
+        (Mode::Fw(1), 0x56),
+        (Mode::Silent, 0x65),
+        // The load goes on after these two, as before.
+        (Mode::Unclean(2, 0), 0),
+        (Mode::Unclean(0, 1), 0),
+    ];
+    for (class, (mode, want)) in [pmu_volt::CLASS_THERM_DEVICE, pmu_volt::CLASS_THERM_CHANNEL]
+        .into_iter()
+        .flat_map(|class| modes.map(|case| (class, case)))
+    {
         reset_logs();
         let state = State::default();
         let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
         let io = &mut PmuIo::started(&state, &rpc);
         state.pmu_vbios.replace(Some(PmuVbios::with_fan_policy(0)));
-        io.therm_set_mode = Some((pmu_volt::CLASS_THERM_CHANNEL, mode));
-        assert_eq!(runtime_pmu_volt_load(io, None), (want, 0x0800_0000 | want));
-        assert!(POWER_LOGS.with(|v| v.borrow().is_empty()), "{mode:?}");
+        io.therm_set_mode = Some((class, mode));
+        let diag = if want == 0 { 0 } else { 0x0800_0000 | want };
+        assert_eq!(runtime_pmu_volt_load(io, None), (want, diag), "{class:#x} {mode:?}");
+        assert!(POWER_LOGS.with(|v| v.borrow().is_empty()), "{class:#x} {mode:?}");
+    }
+}
+
+#[test]
+fn silent_therm_set_refuses_the_next_load_before_staging_until_a_clean_late_reply() {
+    for (class, surface, posts) in [
+        (pmu_volt::CLASS_THERM_DEVICE, FixedSurface::ThermDeviceSet, 1),
+        (pmu_volt::CLASS_THERM_CHANNEL, FixedSurface::ThermChannelSet, 2),
+    ] {
+        reset_logs();
+        let state = State::default();
+        let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let io = &mut PmuIo::started(&state, &rpc);
+        let load = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_load(io, None);
+        io.therm_set_mode = Some((class, Mode::Silent));
+        assert_eq!(load(io), (0x65, 0x0800_0065));
+        assert_eq!(io.posts.len(), posts);
+        assert!(io.surface_held(surface));
+        let owner = io.posts[posts - 1].seq;
+        io.therm_set_mode = None;
+
+        assert_without_bar2_or_posts(io, load, (0x63, 0x0800_0063), 1);
+        let mut corrupt = io.reply_frame(owner);
+        corrupt[0xe] ^= 0xff;
+        io.enqueue_raw(&corrupt);
+        assert_without_bar2_or_posts(io, load, (0xc0, 0x0800_00c0), 1);
+        assert!(io.surface_held(surface));
+
+        io.enqueue_reply(owner);
+        assert_eq!(load(io), (0, 0));
+        assert_eq!(io.posts.len(), posts + 7);
+        assert!(!io.surface_held(surface));
     }
 }
 
