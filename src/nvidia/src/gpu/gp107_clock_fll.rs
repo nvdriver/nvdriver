@@ -9,6 +9,47 @@ use nv_rs_abi::NvStatus;
 const HEADER_BYTES: usize = 0x30;
 const RECORD_BYTES: usize = 0x40;
 pub const GROUP_BYTES: usize = HEADER_BYTES + 32 * RECORD_BYTES;
+/// `NV_PTOP_SCAL_NUM_GPCS` (bits 4:0 = architectural GPC count, 6 on GP102).
+pub const PTOP_NUM_GPCS_REG: u32 = 0x0002_2430;
+/// `NV_FUSE_STATUS_OPT_GPC` (set bit `i` = physical GPC `i` floorswept).
+pub const FUSE_OPT_GPC_REG: u32 = 0x0002_1c1c;
+/// Default active GPC mask for GP107 (2 GPCs: GPC0..GPC1, FLL IDs 3..4).
+pub const GP107_ALL_GPCS_MASK: u32 = 0x03;
+/// Maximum GP10x physical GPC count represented by FLL controller IDs 3..=8.
+pub const MAX_GP10X_GPCS: u32 = 6;
+/// First GPC FLL/VIN controller ID (GPC0 = 3 .. GPC5 = 8).
+pub const GPC_FLL_ID_BASE: u8 = 3;
+
+/// Compute the active physical GPC bitmask from `NV_PTOP_SCAL_NUM_GPCS` (`0x22430`)
+/// and `NV_FUSE_STATUS_OPT_GPC` (`0x21c1c`). Rejects PRI error / all-ones words with
+/// `IO_ERROR` (`0xffff`) and zero/out-of-range masks with `NOT_SUPPORTED`.
+pub fn active_gpc_mask_from_regs(ptop_num_gpcs: u32, fuse_opt_gpc: u32) -> Result<u32, NvStatus> {
+    if super::gr_golden::is_pri_error(ptop_num_gpcs) || super::gr_golden::is_pri_error(fuse_opt_gpc)
+    {
+        return Err(NvStatus(0xffff));
+    }
+    let count = ptop_num_gpcs & 0x1f;
+    if count == 0 || count > MAX_GP10X_GPCS {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    let full = (1u32 << count) - 1;
+    let active = full & !fuse_opt_gpc;
+    if active == 0 {
+        return Err(NvStatus::NOT_SUPPORTED);
+    }
+    Ok(active)
+}
+
+/// Whether Pascal FLL or VIN controller `id` belongs to an active physical GPC (or a
+/// non-GPC domain such as SYS=0, XBAR=2, SRAM=10). GPC0..GPC5 map to IDs 3..=8.
+pub const fn gpc_controller_active(id: u8, active_gpc_mask: u32) -> bool {
+    if id >= GPC_FLL_ID_BASE && id < GPC_FLL_ID_BASE + MAX_GP10X_GPCS as u8 {
+        let gpc = (id - GPC_FLL_ID_BASE) as u32;
+        (active_gpc_mask & (1u32 << gpc)) != 0
+    } else {
+        true
+    }
+}
 // GP107 _nv020616rm initializes a 450 mV LUT and uses the chip's 10 mV step.
 pub const LUT_MIN_UV: u32 = 450_000;
 pub const LUT_STEP_UV: u32 = 10_000;
@@ -163,6 +204,17 @@ pub fn serialize_group(
     domains: &ClockDomains<'_>,
     out: &mut [u8],
 ) -> Result<(), NvStatus> {
+    serialize_group_for_gpcs(rom, domains, u32::MAX, out)
+}
+
+/// Serialize the Pascal FLL controller table, omitting floorswept GPC FLL
+/// controllers (`id = 3..=8`) whose bit is clear in `active_gpc_mask`.
+pub fn serialize_group_for_gpcs(
+    rom: &[u8],
+    domains: &ClockDomains<'_>,
+    active_gpc_mask: u32,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
     if out.len() != GROUP_BYTES {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -187,6 +239,9 @@ pub fn serialize_group(
     let mut broadcast = [0u32; 32];
     for (index, record) in records.chunks_exact(stride).enumerate() {
         if record[0] == 0 {
+            continue;
+        }
+        if !gpc_controller_active(record[2], active_gpc_mask) {
             continue;
         }
         if record[0] != 1
@@ -446,5 +501,50 @@ mod tests {
 
         // A later dead poll must not republish the value the valid poll cached.
         assert_eq!(nafll_gpc_publication(None, 607_500), (0, 607_500));
+    }
+
+    #[test]
+    fn active_gpc_mask_decodes_floorswept_gpcs_and_rejects_pri_errors() {
+        // Full 6-GPC GP102 (ZOTAC P102-100 / GTX 1080 Ti).
+        assert_eq!(active_gpc_mask_from_regs(6, 0x00), Ok(0x3f));
+        // Floorswept GPC5 (FLL ID 8 disabled, e.g. P102-100 #1580 Comment #25).
+        assert_eq!(active_gpc_mask_from_regs(6, 0x20), Ok(0x1f));
+        assert!(gpc_controller_active(3, 0x1f));
+        assert!(gpc_controller_active(7, 0x1f));
+        assert!(!gpc_controller_active(8, 0x1f));
+        // Non-GPC domains (SYS=0, XBAR=2, SRAM=10) remain active regardless of GPC mask.
+        assert!(gpc_controller_active(0, 0x1f));
+        assert!(gpc_controller_active(2, 0x1f));
+        assert!(gpc_controller_active(10, 0x1f));
+        // Floorswept GPC0 (FLL ID 3 disabled).
+        assert_eq!(active_gpc_mask_from_regs(6, 0x01), Ok(0x3e));
+        assert!(!gpc_controller_active(3, 0x3e));
+        assert!(gpc_controller_active(4, 0x3e));
+        // PRI errors and all-ones fail closed with IO_ERROR.
+        assert_eq!(
+            active_gpc_mask_from_regs(0xbadf_2025, 0),
+            Err(NvStatus(0xffff))
+        );
+        assert_eq!(
+            active_gpc_mask_from_regs(6, 0xbadf_2025),
+            Err(NvStatus(0xffff))
+        );
+        assert_eq!(
+            active_gpc_mask_from_regs(u32::MAX, 0),
+            Err(NvStatus(0xffff))
+        );
+        // Zero active GPCs or out-of-range PTOP count fail closed.
+        assert_eq!(
+            active_gpc_mask_from_regs(6, 0x3f),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            active_gpc_mask_from_regs(0, 0),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
+        assert_eq!(
+            active_gpc_mask_from_regs(7, 0),
+            Err(NvStatus::NOT_SUPPORTED)
+        );
     }
 }

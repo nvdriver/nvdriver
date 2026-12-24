@@ -72,6 +72,17 @@ fn write_u32(row: &mut [u8], offset: usize, value: u32) {
 /// supported version uses calibrated logic-rail VIN sensors and a
 /// single FLL descriptor table. Unsupported revisions fail before use.
 pub fn serialize_group(rom: &[u8], fuses: &Fuses, out: &mut [u8]) -> Result<(), NvStatus> {
+    serialize_group_for_gpcs(rom, fuses, u32::MAX, out)
+}
+
+/// Serialize the board's VIN sensors and FLL sharing masks, omitting floorswept
+/// GPC VIN/FLL controllers (`id = 3..=8`) whose bit is clear in `active_gpc_mask`.
+pub fn serialize_group_for_gpcs(
+    rom: &[u8],
+    fuses: &Fuses,
+    active_gpc_mask: u32,
+    out: &mut [u8],
+) -> Result<(), NvStatus> {
     if out.len() != GROUP_BYTES || super::gr_golden::is_pri_error(fuses.revision) {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
@@ -92,6 +103,9 @@ pub fn serialize_group(rom: &[u8], fuses: &Fuses, out: &mut [u8]) -> Result<(), 
     let mut shared = [0u32; 32];
     let mut fll_ids = 0u32;
     for record in fll.chunks_exact(fll_stride).filter(|row| row[0] != 0) {
+        if !super::gp107_clock_fll::gpc_controller_active(record[2], active_gpc_mask) {
+            continue;
+        }
         let bit = 1u32
             .checked_shl(u32::from(record[2]))
             .filter(|bit| fll_ids & bit == 0)
@@ -109,6 +123,9 @@ pub fn serialize_group(rom: &[u8], fuses: &Fuses, out: &mut [u8]) -> Result<(), 
     let mut mask = 0u32;
     for (index, record) in vin.chunks_exact(vin_stride).enumerate() {
         if record[0] == 0 {
+            continue;
+        }
+        if !super::gp107_clock_fll::gpc_controller_active(record[2], active_gpc_mask) {
             continue;
         }
         if record[0] != 1 || record[1] != 0 {

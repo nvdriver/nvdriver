@@ -2360,8 +2360,11 @@ impl PreparedFirmware {
         let encoder_bytes = encoder.as_ref().and_then(|fw| fw.image.bytes()).map_or(0, <[u8]>::len);
         let owner = allocation.ptr.cast::<ActiveAcrCycle>().as_ptr();
         let mut guard = unsafe { lease.lock_register_io() }.map_err(Fatal)?;
-        let pmu_baseline = if board.is_some() {
-            Some(pmu::read_clock_state(&mut guard, board.is_some_and(|board| board.0.is_gp102())).map_err(|error| Fallback(pmu::errno(error)))?)
+        let pmu_baseline = if let Some(board) = board {
+            Some(
+                pmu::read_clock_state(&mut guard, board.0.gpc_mask())
+                    .map_err(|error| Fallback(pmu::errno(error)))?,
+            )
         } else {
             None
         };

@@ -36,8 +36,6 @@ const BUILD_MAGIC_OFFSET: u64 = 0x1_0610;
 const BUS_FLUSH: u32 = 0x7_0000;
 const LTC_FLUSH: u32 = 0x7_0010;
 // Controller IDs 3 and 4 (GPC), 2 (XBAR), and 0 (SYS).
-const FLL_BASES: [u32; 4] = [0x1e0200, 0x1e0600, 0x136400, 0x136e00];
-const FLL_READBACK: [(u32, u8); 4] = [(GPC2CLK, 3), (GPC2CLK, 4), (XBAR2CLK, 2), (SYS2CLK, 0)];
 const FLL_LOCK_ENABLED: u32 = 0x0001_0001;
 const LIVE_ROLLBACK_RETRIES: u8 = 2;
 
@@ -73,14 +71,18 @@ const PROM_BYTES: usize = 0x40000;
 
 pub(super) struct ClockState {
     words: [u32; 18],
-    gp102: bool,
+    gpc_mask: u32,
 }
 
 /// Snapshot the voltage command and active clock controllers before loading the
 /// optional firmware policy. Keep the raw requests for comparison even when a
 /// controller has not been initialized by the PMU yet.
+///
+/// Only active physical GPC FLL controllers (`gpc_mask` bits 0..5) plus XBAR and
+/// SYS are read; floorswept GPC controllers (e.g. GPC5 `0x1e1600` on harvested
+/// P102-100 silicon) remain zero in both baseline and teardown snapshots.
 #[inline(never)]
-pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gp102: bool) -> Result<ClockState, NvStatus> {
+pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gpc_mask: u32) -> Result<ClockState, NvStatus> {
     let read = |guard: &mut LockedGpuRegisters, register| {
         let value = guard.read(register).map_err(|_| IO_ERROR)?;
         if value == u32::MAX || value & 0xfff0_0000 == 0xbad0_0000 {
@@ -91,17 +93,28 @@ pub(super) fn read_clock_state(guard: &mut LockedGpuRegisters, gp102: bool) -> R
     let mut state = [0; 18];
     state[0] = read(guard, gp107_voltage::VID_PERIOD_REGISTER)?;
     state[1] = read(guard, gp107_voltage::VID_DUTY_REGISTER)?;
-    for (pair, base) in state[2..].chunks_exact_mut(2).zip(FLL_BASES) {
-        pair[0] = read(guard, base)? & FLL_LOCK_ENABLED;
-        pair[1] = read(guard, base + 0x58)?;
-    }
-    if gp102 {
-        for (pair, &(_, _, base)) in state[10..].chunks_exact_mut(2).zip(&FLL_CONTROLLERS[2..6]) {
-            pair[0] = read(guard, base)? & FLL_LOCK_ENABLED;
-            pair[1] = read(guard, base + 0x58)?;
+    // Preserve exact word indices: [2..4] GPC0, [4..6] GPC1, [6..8] XBAR, [8..10] SYS,
+    // [10..18] GPC2..GPC5 so `clock_snapshot_word_matches` indices stay unchanged.
+    for (gpc, &(_, _, base)) in FLL_CONTROLLERS[..2].iter().enumerate() {
+        if gpc_mask & (1u32 << gpc) != 0 {
+            let slot = 2 + gpc * 2;
+            state[slot] = read(guard, base)? & FLL_LOCK_ENABLED;
+            state[slot + 1] = read(guard, base + 0x58)?;
         }
     }
-    Ok(ClockState { words: state, gp102 })
+    state[6] = read(guard, FLL_CONTROLLERS[6].2)? & FLL_LOCK_ENABLED;
+    state[7] = read(guard, FLL_CONTROLLERS[6].2 + 0x58)?;
+    state[8] = read(guard, FLL_CONTROLLERS[7].2)? & FLL_LOCK_ENABLED;
+    state[9] = read(guard, FLL_CONTROLLERS[7].2 + 0x58)?;
+    for (offset, &(_, _, base)) in FLL_CONTROLLERS[2..6].iter().enumerate() {
+        let gpc = offset + 2;
+        if gpc_mask & (1u32 << gpc) != 0 {
+            let slot = 10 + offset * 2;
+            state[slot] = read(guard, base)? & FLL_LOCK_ENABLED;
+            state[slot + 1] = read(guard, base + 0x58)?;
+        }
+    }
+    Ok(ClockState { words: state, gpc_mask })
 }
 
 #[inline(never)]
@@ -109,7 +122,7 @@ pub(super) fn verify_clock_state(
     guard: &mut LockedGpuRegisters,
     state: &ClockState,
 ) -> Result<(), NvStatus> {
-    let observed = read_clock_state(guard, state.gp102)?;
+    let observed = read_clock_state(guard, state.gpc_mask)?;
     let pci = guard.pci_token();
     for (index, (actual, expected)) in observed.words.iter().zip(&state.words).enumerate() {
         // Compare individual words so LLVM does not emit a kernel GOT memcmp.
@@ -305,6 +318,7 @@ pub(super) fn read_vin_fuses(
 
 pub(super) struct BoardGroups {
     gp102: bool,
+    gpc_mask: u32,
     voltage: ImageBuffer,
     clock: ClockBoard,
 }
@@ -338,6 +352,7 @@ struct BoostOwner {
 
 struct ClockHardware {
     gp102: bool,
+    gpc_mask: u32,
     fll: ImageBuffer,
     rom: Option<ImageBuffer>,
     vid: gp107_voltage::ThermalVid,
@@ -724,14 +739,25 @@ const THERMAL_GROUPS: [ClockGroup; 2] = [
 ];
 
 impl BoardGroups {
-    fn from_image(image: ImageBuffer, fuses: &gp107_clock_vin::Fuses, gp102: bool, boost3_delta_khz: i32) -> Result<Self, i32> {
+    fn from_image(
+        image: ImageBuffer,
+        fuses: &gp107_clock_vin::Fuses,
+        gp102: bool,
+        gpc_mask: u32,
+        boost3_delta_khz: i32,
+    ) -> Result<Self, i32> {
         let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
         gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
-        let clock = ClockBoard { groups: Self::make_clock_groups(image.bytes(), fuses, boost3_delta_khz)?, rom: image };
-        Ok(Self { voltage, clock, gp102 })
+        let clock = ClockBoard {
+            groups: Self::make_clock_groups(image.bytes(), fuses, gpc_mask, boost3_delta_khz)?,
+            rom: image,
+        };
+        Ok(Self { voltage, clock, gp102, gpc_mask })
     }
 
     pub(super) fn is_gp102(&self) -> bool { self.gp102 }
+
+    pub(super) fn gpc_mask(&self) -> u32 { self.gpc_mask }
 
     /// Read the board's own legacy image from ACPI before locking its BAR.
     #[inline(never)]
@@ -741,15 +767,16 @@ impl BoardGroups {
         gp102: bool,
     ) -> Result<Self, i32> {
         unsafe {
+            let gpc_mask = gp107_clock_fll::GP107_ALL_GPCS_MASK;
             let image = Self::acquire_board_rom(pci)?;
             let mut voltage = ImageBuffer::allocate(gp107_voltage::GROUP_BYTES)?;
             gp107_voltage::serialize_groups(image.bytes(), voltage.bytes_mut()).map_err(errno)?;
             gp107_voltage::ThermalVid::from_groups(voltage.bytes()).map_err(errno)?;
             let clock = ClockBoard {
-                groups: Self::make_clock_groups(image.bytes(), fuses, 0)?,
+                groups: Self::make_clock_groups(image.bytes(), fuses, gpc_mask, 0)?,
                 rom: image,
             };
-            Ok(Self { voltage, clock, gp102 })
+            Ok(Self { voltage, clock, gp102, gpc_mask })
         }
     }
 
@@ -759,6 +786,10 @@ impl BoardGroups {
     pub(super) fn from_prom(
         guard: &mut LockedGpuRegisters, fuses: &gp107_clock_vin::Fuses,
     ) -> Result<Self, i32> {
+        let ptop_num_gpcs = guard.read(gp107_clock_fll::PTOP_NUM_GPCS_REG)?;
+        let fuse_opt_gpc = guard.read(gp107_clock_fll::FUSE_OPT_GPC_REG)?;
+        let gpc_mask = gp107_clock_fll::active_gpc_mask_from_regs(ptop_num_gpcs, fuse_opt_gpc)
+            .map_err(errno)?;
         let mut raw = ImageBuffer::allocate(PROM_BYTES)?;
         for (index, chunk) in raw.bytes_mut().chunks_exact_mut(4).enumerate() {
             let word = guard.read(PROM_BASE + (index as u32) * 4)?;
@@ -781,7 +812,7 @@ impl BoardGroups {
         } else {
             0
         };
-        Self::from_image(image, fuses, true, boost3_delta_khz)
+        Self::from_image(image, fuses, true, gpc_mask, boost3_delta_khz)
     }
 
     unsafe fn acquire_board_rom(pci: *mut c_void) -> Result<ImageBuffer, i32> {
@@ -861,7 +892,10 @@ impl BoardGroups {
 
     #[inline(never)]
     fn make_clock_groups(
-        rom: &[u8], fuses: &gp107_clock_vin::Fuses, boost3_delta_khz: i32,
+        rom: &[u8],
+        fuses: &gp107_clock_vin::Fuses,
+        gpc_mask: u32,
+        boost3_delta_khz: i32,
     ) -> Result<ImageBuffer, i32> {
         let domains = gp107_clock_domains::ClockDomains::from_rom(rom).map_err(errno)?;
         let programs = gp107_clock_programs::ClockPrograms::from_rom(rom).map_err(errno)?;
@@ -879,12 +913,18 @@ impl BoardGroups {
             match group.class {
                 1 => domains.serialize_group_with_gpc_delta(payload, boost3_delta_khz),
                 2 => programs.serialize_group(&domains, gp107_clock_fll::LUT_POINTS, payload),
-                3 => gp107_clock_vin::serialize_group(rom, fuses, payload),
+                3 => gp107_clock_vin::serialize_group_for_gpcs(rom, fuses, gpc_mask, payload),
                 4 => {
-                    gp107_clock_fll::serialize_group(rom, &domains, payload).map_err(errno)?;
-                    for (domain, id) in FLL_READBACK {
-                        gp107_clock_fll::frequency_scale(payload, domain, Some(id)).map_err(errno)?;
+                    gp107_clock_fll::serialize_group_for_gpcs(rom, &domains, gpc_mask, payload)
+                        .map_err(errno)?;
+                    for (gpc, &(domain, id, _)) in FLL_CONTROLLERS[..6].iter().enumerate() {
+                        if gpc_mask & (1u32 << gpc) != 0 {
+                            gp107_clock_fll::frequency_scale(payload, domain, Some(id))
+                                .map_err(errno)?;
+                        }
                     }
+                    gp107_clock_fll::frequency_scale(payload, XBAR2CLK, Some(2)).map_err(errno)?;
+                    gp107_clock_fll::frequency_scale(payload, SYS2CLK, Some(0)).map_err(errno)?;
                     Ok(())
                 }
                 5 => gp107_clock_points::serialize_group(&programs, &domains, payload),
@@ -1257,12 +1297,20 @@ impl BoardGroups {
         }
     }
 
-    fn set_fll_requests(io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport, fll: &[u8], point: OperatingPoint, ascending: bool, packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES]) -> Result<(), NvStatus> {
+    fn set_fll_requests(
+        io: &mut PmuIo<'_, '_>,
+        transport: &mut pmu_fbq::Transport,
+        fll: &[u8],
+        point: OperatingPoint,
+        ascending: bool,
+        gpc_mask: u32,
+        packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES],
+    ) -> Result<(), NvStatus> {
         if let Err(status) = Self::request_fll(io, transport, point, ascending, packet) {
             io.note(0x4c47_026c, (1u32 << 24) | (u32::from(packet[5]) << 16) | (status.0 & 0xffff));
             return Err(status);
         }
-        Self::verify_fll(io, fll, point.clocks, true)
+        Self::verify_fll(io, fll, point.clocks, true, gpc_mask)
     }
 
     /// Lowers the GP102 logic rail to the baseline, the last step of a restore. The FLLs are
@@ -1276,9 +1324,10 @@ impl BoardGroups {
         fll: &[u8],
         vid: &gp107_voltage::ThermalVid,
         baseline: OperatingPoint,
+        gpc_mask: u32,
         packet_buf: &mut ImageBuffer,
     ) -> Result<(), NvStatus> {
-        Self::verify_fll(io, fll, baseline.clocks, true)
+        Self::verify_fll(io, fll, baseline.clocks, true, gpc_mask)
             .inspect_err(|status| io.note(0x4c47_01b9, status.0))?;
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
             packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
@@ -1325,10 +1374,16 @@ impl BoardGroups {
     }
 
     #[inline(never)]
-    fn verify_fll(io: &mut PmuIo<'_, '_>, fll: &[u8], expected: FllClocks, gp102: bool) -> Result<(), NvStatus> {
+    fn verify_fll(
+        io: &mut PmuIo<'_, '_>,
+        fll: &[u8],
+        expected: FllClocks,
+        gp102: bool,
+        gpc_mask: u32,
+    ) -> Result<(), NvStatus> {
         let start = io.clock.monotonic_ns();
         loop {
-            let observed = Self::read_fll_requests(io, fll, gp102);
+            let observed = Self::read_fll_requests(io, fll, gp102, gpc_mask);
             if observed == Ok(expected) {
                 return Ok(());
             }
@@ -1352,7 +1407,12 @@ impl BoardGroups {
     }
 
     #[inline(never)]
-    fn read_fll_requests(io: &mut PmuIo<'_, '_>, fll: &[u8], gp102: bool) -> Result<FllClocks, NvStatus> {
+    fn read_fll_requests(
+        io: &mut PmuIo<'_, '_>,
+        fll: &[u8],
+        gp102: bool,
+        gpc_mask: u32,
+    ) -> Result<FllClocks, NvStatus> {
         let read_with_scale = |io: &mut PmuIo<'_, '_>, scale: gp107_clock_fll::FllScale, base| {
             let control = super::read_pri_status(io.aperture.guard, base).map_err(|_| IO_ERROR)?;
             let request = super::read_pri_status(io.aperture.guard, base + 0x58).map_err(|_| IO_ERROR)?;
@@ -1364,8 +1424,10 @@ impl BoardGroups {
             scale.coefficient_mhz(coefficient).checked_mul(1000).ok_or(INVALID_STATE)
         };
         let mut gpc_khz = None;
-        for &(domain, id, base) in &FLL_CONTROLLERS[..6] {
-            if !gp102 && id > 4 { continue; }
+        for (gpc, &(domain, id, base)) in FLL_CONTROLLERS[..6].iter().enumerate() {
+            if (gpc_mask & (1u32 << gpc)) == 0 {
+                continue;
+            }
             let scale = gp107_clock_fll::frequency_scale(fll, domain, Some(id))?;
             let khz = read_with_scale(io, scale, base)?;
             if gpc_khz.is_some_and(|prev| prev != khz) {
@@ -1755,7 +1817,7 @@ impl Session {
             saved_gating: self.gating,
             clock: LinuxClock,
         };
-        let baseline = read_clock_state(io.aperture.guard, board.is_gp102())
+        let baseline = read_clock_state(io.aperture.guard, board.gpc_mask())
             .map_err(|status| StartError::Init(errno(status)))?;
         let mut vfe_touched = false;
         let result = self.configure_runtime_clock(&mut io, board, &mut vfe_touched);
@@ -2213,7 +2275,7 @@ impl Session {
         )?;
         vid.expected_duty(point.rail.target_uv)?;
         let (duty, initial_uv) = BoardGroups::read_vid(io, &vid)?;
-        let initial = BoardGroups::read_fll_requests(io, tables.fll, board.gp102)?;
+        let initial = BoardGroups::read_fll_requests(io, tables.fll, board.gp102, board.gpc_mask)?;
         // GP102 boots in P8 at 0.700 V below the P0 MCLK/video VFE floor (observed on GP102 only).
         if initial_uv != BoardGroups::read_logic_voltage(io, &mut self.transport)?
             || (!board.is_gp102() && initial_uv < point.rail.minimum_uv)
@@ -2250,6 +2312,7 @@ impl Session {
             point,
             levels.highest_target(),
             board.gp102,
+            board.gpc_mask,
             thermal_hard_latched,
             boost3,
         );
@@ -2663,6 +2726,7 @@ impl RuntimeClock {
         peak: OperatingPoint,
         highest_target: u32,
         gp102: bool,
+        gpc_mask: u32,
         thermal_hard_latched: bool,
         boost3: Option<Boost3Box>,
     ) -> Result<Self, NvStatus> {
@@ -2686,6 +2750,7 @@ impl RuntimeClock {
         unsafe {
             let hardware = core::ptr::addr_of_mut!((*data).hardware);
             core::ptr::addr_of_mut!((*hardware).gp102).write(gp102);
+            core::ptr::addr_of_mut!((*hardware).gpc_mask).write(gpc_mask);
             core::ptr::addr_of_mut!((*hardware).fll).write(fll_group);
             core::ptr::addr_of_mut!((*hardware).rom).write(rom_image);
             core::ptr::addr_of_mut!((*hardware).vid).write(vid);
@@ -2820,7 +2885,7 @@ impl ClockHardware {
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
             self.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
         let (duty, actual_uv) = BoardGroups::read_vid(io, &self.vid)?;
-        let clocks = BoardGroups::read_fll_requests(io, self.fll.bytes(), self.gp102)?;
+        let clocks = BoardGroups::read_fll_requests(io, self.fll.bytes(), self.gp102, self.gpc_mask)?;
         if self.vid.expected_duty(actual_uv)? != duty
             || actual_uv != BoardGroups::read_logic_voltage(io, transport)?
             || (!self.gp102 && actual_uv < target.rail.minimum_uv)
@@ -2853,7 +2918,7 @@ impl ClockHardware {
             io.note(0x4c47_01aa, 1);
             self.clock_changed = true;
             BoardGroups::request_fll(io, transport, target, true, packet)?;
-            BoardGroups::verify_fll(io, self.fll.bytes(), target.clocks, self.gp102)?;
+            BoardGroups::verify_fll(io, self.fll.bytes(), target.clocks, self.gp102, self.gpc_mask)?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -3001,7 +3066,7 @@ impl ClockHardware {
                 BoardGroups::request_fll(io, transport, self.baseline, false, packet)?;
                 self.fll_restore_accepted = true;
             }
-            BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks, self.gp102)
+            BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks, self.gp102, self.gpc_mask)
                 .inspect_err(|status| io.note(0x4c47_01b9, status.0))?;
             self.clock_changed = false;
             self.fll_restore_accepted = false;
@@ -3011,7 +3076,7 @@ impl ClockHardware {
             // A previous restore attempt may have reached the FLL baseline
             // before failing to lower the rail. Verify it is still there.
             if !fll_needed_restore {
-                BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks, self.gp102)
+                BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks, self.gp102, self.gpc_mask)
                     .inspect_err(|status| io.note(0x4c47_01b9, status.0))?;
             }
             let target = self.baseline.rail.target_uv;
@@ -3051,6 +3116,7 @@ impl ClockHardware {
         let fll = self.fll.bytes();
         let vid = &self.vid;
         let baseline = self.baseline;
+        let gpc_mask = self.gpc_mask;
         let mclk_board = self.mclk_board;
         let seq_buf = self.seq_buf.as_mut().ok_or(INVALID_STATE)?;
         let packet_buf = &mut self.packet;
@@ -3074,12 +3140,12 @@ impl ClockHardware {
             |(io, transport, _, packet_buf, _)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-                BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet)?;
+                BoardGroups::set_fll_requests(io, transport, fll, baseline, false, gpc_mask, packet)?;
                 io.note(0x4c47_01ae, 1);
                 Ok(())
             },
             |(io, transport, _, packet_buf, _)| {
-                BoardGroups::lower_gp102_rail(io, transport, fll, vid, baseline, packet_buf)
+                BoardGroups::lower_gp102_rail(io, transport, fll, vid, baseline, gpc_mask, packet_buf)
             },
         );
         if res.is_ok() {
@@ -3141,6 +3207,7 @@ impl ClockHardware {
         rail: LogicRail,
         clocks: FllClocks,
         ascending: bool,
+        gpc_mask: u32,
     ) -> Result<(), NvStatus> {
         if transport.has_failed() {
             return Err(INVALID_STATE);
@@ -3148,7 +3215,7 @@ impl ClockHardware {
         let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
             packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
         let point = OperatingPoint { clocks, rail };
-        BoardGroups::set_fll_requests(io, transport, fll, point, ascending, packet)?;
+        BoardGroups::set_fll_requests(io, transport, fll, point, ascending, gpc_mask, packet)?;
         let duty = vid.expected_duty(rail.target_uv)?;
         if BoardGroups::read_vid(io, vid)? != (duty, rail.target_uv) {
             return Err(INVALID_STATE);
@@ -3175,10 +3242,10 @@ impl ClockHardware {
             return Ok(());
         }
         let pci = io.aperture.guard.pci_token();
-        let (fll, vid, baseline) = (self.fll.bytes(), &self.vid, self.baseline);
+        let (fll, vid, baseline, gpc_mask) = (self.fll.bytes(), &self.vid, self.baseline, self.gpc_mask);
         let packet_buf = &mut self.packet;
         let left = self.idle.leave(baseline.clocks, |clocks, ascending| {
-            Self::idle_step(io, transport, fll, vid, packet_buf, baseline.rail, clocks, ascending)
+            Self::idle_step(io, transport, fll, vid, packet_buf, baseline.rail, clocks, ascending, gpc_mask)
         });
         match left {
             Ok(_) => {
@@ -3212,10 +3279,10 @@ impl ClockHardware {
         let delay_ns = u64::from(unsafe { nv_rs_idle_pstate_delay_s() }) * 1_000_000_000;
         let now_ns = io.clock.monotonic_ns();
         let pci = io.aperture.guard.pci_token();
-        let (fll, vid, baseline) = (self.fll.bytes(), &self.vid, self.baseline);
+        let (fll, vid, baseline, gpc_mask) = (self.fll.bytes(), &self.vid, self.baseline, self.gpc_mask);
         let packet_buf = &mut self.packet;
         let event = self.idle.tick(enabled, quiet, now_ns, delay_ns, baseline.clocks, |clocks, ascending| {
-            Self::idle_step(io, transport, fll, vid, packet_buf, baseline.rail, clocks, ascending)
+            Self::idle_step(io, transport, fll, vid, packet_buf, baseline.rail, clocks, ascending, gpc_mask)
         });
         let Some(event) = event else { return };
         match event {
@@ -3303,10 +3370,10 @@ impl ClockHardware {
                 &mut voltage_set,
                 true,
             )?;
-            BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, true, packet)?;
+            BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, true, self.gpc_mask, packet)?;
         } else if target.rail.target_uv < cur.rail.target_uv {
             // Lowering: clocks first (descending), then voltage.
-            BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, false, packet)?;
+            BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, false, self.gpc_mask, packet)?;
             let mut voltage_set = false;
             let _ = BoardGroups::set_verified_voltage(
                 io,
@@ -3319,7 +3386,7 @@ impl ClockHardware {
             )?;
         } else {
             let ascending = target.clocks.gpc_khz >= cur.clocks.gpc_khz;
-            BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, ascending, packet)?;
+            BoardGroups::set_fll_requests(io, transport, self.fll.bytes(), target, ascending, self.gpc_mask, packet)?;
         }
         Ok(())
     }
@@ -3423,7 +3490,7 @@ impl ClockHardware {
             |(hw, io, transport), clocks_at_cur_rail| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     hw.packet.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-                BoardGroups::set_fll_requests(io, transport, hw.fll.bytes(), clocks_at_cur_rail, false, packet)
+                BoardGroups::set_fll_requests(io, transport, hw.fll.bytes(), clocks_at_cur_rail, false, hw.gpc_mask, packet)
             },
             |(hw, io, transport), rated_rail| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
@@ -4294,6 +4361,7 @@ impl ClockHardware {
         let fll = self.fll.bytes();
         let vid = &self.vid;
         let baseline = self.baseline;
+        let gpc_mask = self.gpc_mask;
         let mclk_board = self.mclk_board;
         let Some(seq_buf) = self.seq_buf.as_mut() else { return gp10x_mclk_p0::TeardownOutcome::MclkRestoreFailed(INVALID_STATE); };
         let packet_buf = &mut self.packet;
@@ -4328,12 +4396,12 @@ impl ClockHardware {
             |(io, transport, _, packet_buf, _)| {
                 let packet: &mut [u8; gp107_clock_transition::REQUEST_BYTES] =
                     packet_buf.bytes_mut().try_into().map_err(|_| INVALID_STATE)?;
-                BoardGroups::set_fll_requests(io, transport, fll, baseline, false, packet)?;
+                BoardGroups::set_fll_requests(io, transport, fll, baseline, false, gpc_mask, packet)?;
                 io.note(0x4c47_01ae, 1);
                 Ok(())
             },
             |(io, transport, _, packet_buf, _)| {
-                BoardGroups::lower_gp102_rail(io, transport, fll, vid, baseline, packet_buf)
+                BoardGroups::lower_gp102_rail(io, transport, fll, vid, baseline, gpc_mask, packet_buf)
             },
         )
     }
@@ -4359,10 +4427,10 @@ impl ClockHardware {
     #[inline(never)]
     fn verify_baseline_readback(&self, io: &mut PmuIo<'_, '_>) -> Result<(), NvStatus> {
         let at_baseline =
-            BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks, self.gp102);
+            BoardGroups::verify_fll(io, self.fll.bytes(), self.baseline.clocks, self.gp102, self.gpc_mask);
         match (at_baseline, self.idle.point()) {
             (Err(_), Some(idle)) if self.idle.is_low() => {
-                BoardGroups::verify_fll(io, self.fll.bytes(), idle, self.gp102)?
+                BoardGroups::verify_fll(io, self.fll.bytes(), idle, self.gp102, self.gpc_mask)?
             }
             (result, _) => result?,
         }
