@@ -560,15 +560,64 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return false;
         }
         match escape {
-            0x2a => !(top.len() >= 12 && server::gsp_forwarder_keeps_host_side(word(top, 8))),
+            0x2a => {
+                top.len() < 12
+                    || !(server::gsp_forwarder_keeps_host_side(word(top, 8))
+                        || self.refuses_rc_error_info(
+                            caller.admin || caller.is_kernel(),
+                            word(top, 0),
+                            word(top, 8),
+                            // not known on this route
+                            || false,
+                        ))
+            }
             0x34 => {
-                top.len() >= 20
-                    && self
-                        .server
-                        .may_dup_from(caller, word(top, 0), word(top, 12), word(top, 16))
+                top.len() >= 20 && {
+                    let (dst, parent) = (word(top, 0), word(top, 4));
+                    let (src, object) = (word(top, 12), word(top, 16));
+                    let same_device = self.dup_same_device(dst, parent, src, object);
+                    self.server
+                        .may_dup_from_device(caller, dst, src, object, same_device)
+                }
             }
             _ => true,
         }
+    }
+
+    /// Whether stock refuses `cmd` to this caller before it asks GSP-RM: a read of the RC error list
+    /// (`kernel_rc::is_error_info_control`) by neither an administrator nor, with MIG on, a client with the MIG
+    /// monitor capability. `mig_on` is asked only for such a client.
+    pub fn refuses_rc_error_info(
+        &self,
+        admin: bool,
+        client: u32,
+        cmd: u32,
+        mig_on: impl FnOnce() -> bool,
+    ) -> bool {
+        crate::rmapi::providers::kernel_rc::is_error_info_control(cmd)
+            && !admin
+            && !(self.classes.client_has_smc_monitor(client) && mig_on())
+    }
+
+    /// The RS_SHARE_TYPE_GPU test of a dup (`gpuresShareCallback_IMPL`, gpu_resource.c:285-321): the destination
+    /// parent is a device or under one, the source is under a device (the source itself is not its own ancestor,
+    /// `refFindAncestorOfType`), and both are the same device instance, which is one GPU here.
+    fn dup_same_device(
+        &self,
+        dst_client: u32,
+        dst_parent: u32,
+        src_client: u32,
+        src_handle: u32,
+    ) -> bool {
+        let Some(parent_device) = self.classes.ancestor_device(dst_client, dst_parent) else {
+            return false;
+        };
+        let Some(src) = self.classes.find(src_client, src_handle) else {
+            return false;
+        };
+        self.classes
+            .ancestor_device(src_client, src.parent)
+            .is_some_and(|device| device.gpu_id != 0 && device.gpu_id == parent_device.gpu_id)
     }
 
     /// The UVM bridge for stock `nvidia-uvm.ko` names an RM object by handle only: stock passes no control file
@@ -1471,11 +1520,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // failures preserve stock `serverCopyResource` status ordering even when tables
         // are full (`rs_server.c:1701-1729`).
         let dst_parent_in_classes = self.classes.find(dst_client, dst_parent).is_some();
+        let same_device = self.dup_same_device(dst_client, dst_parent, src_client, src_handle);
         let validated = match self.server.validate_dup(
             caller,
             dst_client,
             dst_parent,
             dst_parent_in_classes,
+            same_device,
             src_client,
             src_handle,
         ) {
@@ -5250,7 +5301,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         if request.object != request.client
             && (server::gsp_host_side_control(request.cmd)
-                || crate::rmapi::providers::kernel_rc::is_host_watchdog_control(request.cmd))
+                || crate::rmapi::providers::kernel_rc::is_host_watchdog_control(request.cmd)
+                || crate::rmapi::providers::kernel_rc::is_error_info_control(request.cmd))
             && matches!(
                 self.server.control_plan(caller, request),
                 ControlPlan::Copy(size) if params.len() == size
@@ -9152,8 +9204,8 @@ mod version_negotiation_tests {
     #[test]
     fn legacy_gsp_subdevice_watchdog_controls_mirror_into_server_and_release_on_free() {
         use crate::rmapi::gpu::{
-            CMD_RC_DISABLE_WATCHDOG, CMD_RC_ENABLE_WATCHDOG, CMD_RC_GET_WATCHDOG_INFO,
-            CMD_RC_GET_WATCHDOG_TIMEOUT, CMD_RC_RELEASE_WATCHDOG_REQUESTS,
+            CMD_RC_DISABLE_WATCHDOG, CMD_RC_ENABLE_WATCHDOG, CMD_RC_GET_ERROR_COUNT,
+            CMD_RC_GET_ERROR_V2, CMD_RC_GET_WATCHDOG_INFO, CMD_RC_RELEASE_WATCHDOG_REQUESTS,
             CMD_RC_SOFT_DISABLE_WATCHDOG,
         };
 
@@ -9321,18 +9373,34 @@ mod version_negotiation_tests {
         assert!(node.server.resource_meta(client, dev).is_some());
         assert!(node.server.resource_meta(client, sub).is_some());
 
-        let mut timeout = [0u8; 4];
+        // The RC error list is for administrators, also on an object known only from the GSP-RM session. When the
+        // request did not get to GSP-RM, nobody read the list: an administrator gets an error, not an empty list.
+        let mut count = [0xaau8; 4];
         assert_eq!(
-            run_wd_ctrl(
-                &mut node,
-                caller,
-                sub,
-                CMD_RC_GET_WATCHDOG_TIMEOUT,
-                &mut timeout
-            ),
-            status::OK.0
+            run_wd_ctrl(&mut node, caller, sub, CMD_RC_GET_ERROR_COUNT, &mut count),
+            status::INSUFFICIENT_PERMISSIONS.0
         );
-        assert_eq!(word(&timeout, 0), 1);
+        assert_eq!(count, [0xaa; 4]);
+        let mut record = [0xaau8; 0x2008];
+        assert_eq!(
+            run_wd_ctrl(&mut node, caller, sub, CMD_RC_GET_ERROR_V2, &mut record),
+            status::INSUFFICIENT_PERMISSIONS.0
+        );
+        assert!(record.iter().all(|b| *b == 0xaa));
+        let admin = Caller {
+            admin: true,
+            ..caller
+        };
+        assert_eq!(
+            run_wd_ctrl(&mut node, admin, sub, CMD_RC_GET_ERROR_COUNT, &mut count),
+            status::INVALID_STATE.0
+        );
+        assert_eq!(count, [0xaa; 4]);
+        assert_eq!(
+            run_wd_ctrl(&mut node, admin, sub, CMD_RC_GET_ERROR_V2, &mut record),
+            status::INVALID_STATE.0
+        );
+        assert!(record.iter().all(|b| *b == 0xaa));
 
         assert_eq!(
             run_wd_ctrl(&mut node, caller, sub, CMD_RC_DISABLE_WATCHDOG, &mut []),

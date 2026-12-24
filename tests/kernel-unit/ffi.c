@@ -379,6 +379,15 @@ void nv_rs_test_rom_acpi_reset(void)
     nv_rs_test_rom_acpi_set(0, 0x56, 0);
 }
 
+/* Campaign shim: one full-page `_ROM` image, or none (unsupported status). */
+void nv_rs_test_rom_acpi_image_set(const uint8_t *img)
+{
+    if (img)
+        nv_rs_test_rom_acpi_set_image(img, 4096);
+    else
+        nv_rs_test_rom_acpi_reset();
+}
+
 void nv_rs_test_rom_acpi_stats(u32 *calls, u32 *last_offset, u32 *last_bytes, void **last_pci)
 {
     if (calls)
@@ -782,6 +791,8 @@ CURRENT_TASK_STUB(u32, nv_rs_current_tgid, tgid)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_ga10x_bug_check, void *, u32, const uint8_t *, u32)
 CURRENT_TASK_STUB(u64, nv_rs_current_start_time, start_time)
 CURRENT_TASK_STUB(u32, nv_rs_current_uid, uid)
+/* no task set up: a client gets no OS security token (NO_EUID) */
+u32 nv_rs_current_euid(void) { return test_current_task.active ? test_current_task.uid : (u32)-1; }
 CURRENT_TASK_STUB(int, nv_rs_current_nice, nice)
 CURRENT_TASK_STUB(bool, nv_rs_current_has_desktop_cap, has_desktop_cap)
 void nv_rs_current_comm(uint8_t *out, size_t len) { if (len) out[0] = 0; }
