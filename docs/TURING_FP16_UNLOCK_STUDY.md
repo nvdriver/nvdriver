@@ -98,11 +98,6 @@ a dedicated test card in a VFIO guest only, with fan 98-100 %, `-pm 1`, `-pl 220
 lower, or on any thermal/HW slowdown event, Xid, CUDA error or hang; 83-89 C is
 logged, and counts as normal only while it is below that abort temperature.
 
-Step 0, before anything else: read the line `pre-GSP tensor speed-select probe (rate, plm, ss0, readout)`
-that `nvdriver` logs at load. It only reads registers. The half-rate limit is known from GeForce boards,
-and the test card is a Quadro, which may already run at full rate. If the line reports full rate, record
-that and stop: there is nothing to unlock.
-
 Before step 1, in this order:
 
 - Record the settings the plan changes, to restore afterwards, before any reboot, driver unload or
@@ -117,6 +112,12 @@ Before step 1, in this order:
   this card, disable both and then physically power-cycle the GPU: reloading with the flag at `0`
   is not known to clear the hardware state. Record the flag value and this check with the
   baseline data.
+- Then check whether there is anything to unlock. The half-rate limit is known from GeForce boards, and the
+  test card is a Quadro, which may already run at full rate. With `unlock_ada_tensor=0`, `nvdriver` logs
+  `pre-GSP tensor speed-select probe (rate, plm, ss0, readout)` when the GPU is first opened, not at module
+  load; the probe only reads registers. Rate `1` is half rate, `2` is full rate. At full rate, record that and
+  stop. A missing line says nothing about the rate: it is not logged when the rate is unknown, nor on the
+  legacy bring-up path.
 
 1. Baseline under stock 580.178.04 (no unlock): raw PTX FP16->FP32 tensor MMA
    throughput and cuBLAS `4096^3` FP16->FP32 (CUDA 13 / `sm_75`), plus temperature,
