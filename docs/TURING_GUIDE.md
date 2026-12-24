@@ -6,8 +6,8 @@ TITAN cards, and the Turing mining parts admitted by the driver. It covers firmw
 options that matter on Turing, verification, power/thermal guidance, and current limitations.
 
 Turing is a **GSP-RM-only** generation here (no pre-GSP path), uses MMU format V2, and loads the
-`gsp_tu10x.bin` firmware family. Turing support is under active development: the [README GPU support
-matrix](../README.md#gpu-support-matrix) and [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md) track the
+`gsp_tu10x.bin` firmware family. Turing support is under active development: the [GPU support
+matrix](GPU_SUPPORT_MATRIX.md) and [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md) track the
 per-card status, and this guide is limited to behaviour verified on real hardware.
 
 ---
@@ -19,9 +19,9 @@ per-card status, and this guide is limited to behaviour verified on real hardwar
 | **TU117** | GeForce GTX 1650, GTX 1630 (also MX450/MX550 laptops) | GTX 1650 (`10de:1f82`, 4 GiB, 256 MiB BAR1) in a VFIO guest on GSP-RM `580.178.04` and `580.196.07`: cold boot, `nvidia-smi`, `hwmon`, 10/10 warm reloads, hard-stop/FLR recovery, 25/25 CUDA parity digests equal to stock on the same VM, H.264/HEVC NVENC/NVDEC bitstream parity, and a 30-minute mixed soak. See [the TU117 field report](FIELD-REPORT-gtx1650-tu117-vfio.md). |
 | **TU116** | GeForce GTX 1660 / 1660 SUPER / 1660 Ti, GTX 1650 SUPER, Turing mining parts | GTX 1660 SUPER (`10de:21c4`) reported GSP-RM boot, native CUDA kernel checks and clean unload in a VFIO guest in [#845](https://github.com/nvdriver/nvdriver/pull/845). |
 | **TU106** | GeForce RTX 2060 / 2070, Quadro RTX 3000 | RTX 2060 reported GSP-RM boot and CUDA parity checks (25/25 equal digests) in [#436](https://github.com/nvdriver/nvdriver/issues/436). Separate RTX 2070 field reports cover compute, media and display on stacked integration branches, not bare `master`: [compute/display](FIELD-REPORT-rtx-2070-tu106-580-display-compute.md), [R13.2 follow-up](FIELD-REPORT-rtx-2070-tu106-580-r13-2.md). |
-| **TU102** | Quadro RTX 6000 / 8000, TITAN RTX, RTX 2080 Ti | Quadro RTX 6000 (`10de:1e30`, 24 GiB, 256 MiB BAR1) in a VFIO guest on bare `master` with GSP-RM `580.178.04`: first open through the Turing FWSEC-FRTS / SEC2 booter / GSP-RM sequence, full 24 GiB and 256 MiB BAR1 visible, `nvidia-smi`/`-q` enumeration, CUDA context and kernel execution, read/copy bandwidth equal to stock `580.178.04` on the same guest, clean unload and stock restore without a reboot. In the matched `580.178.04` userspace arm, `nvidia-smi -q` reported no `Invalid Argument` fields (the earlier 620-userspace arm had 14, alongside rejected optional-query controls). Evidence is in the open TU102 field-report PR [#1861](https://github.com/nvdriver/nvdriver/pull/1861). |
-| **TU104** | GeForce RTX 2080, Tesla T4, Quadro RTX 4000 / 5000 | Bring-up only in this project's current reports (see the README matrix, #3 and #544); no CUDA parity result is claimed in this guide. |
-| **Turing mining** | CMP 50HX / 40HX / 30HX | Admitted in the unlocked product list with the Turing booters; offline coverage only in the README matrix. |
+| **TU102** | Quadro RTX 6000 / 8000, TITAN RTX, RTX 2080 Ti | Quadro RTX 6000 (`10de:1e30`, 24 GiB, 256 MiB BAR1) in a VFIO guest on bare `master` with GSP-RM `580.178.04`: first open through the Turing FWSEC-FRTS / SEC2 booter / GSP-RM sequence, full 24 GiB and 256 MiB BAR1 visible, `nvidia-smi`/`-q` enumeration, CUDA context and kernel execution, read/copy bandwidth equal to stock `580.178.04` on the same guest, clean unload and stock restore without a reboot. In the matched `580.178.04` userspace arm, `nvidia-smi -q` reported no `Invalid Argument` fields (the earlier 620-userspace arm had 14, alongside rejected optional-query controls). Evidence is in the [TU102 field report](FIELD-REPORT-quadro-rtx6000-tu102-vfio.md). |
+| **TU104** | GeForce RTX 2080, Tesla T4, Quadro RTX 4000 / 5000 | Bring-up only in this project's current reports (see the [GPU support matrix](GPU_SUPPORT_MATRIX.md), #3 and #544); no CUDA parity result is claimed in this guide. |
+| **Turing mining** | CMP 50HX / 40HX / 30HX | Admitted in the unlocked product list with the Turing booters; the CMP 50HX has live runs, see its [field report](FIELD-REPORT-cmp-50hx-tu102.md); the others have offline coverage only. |
 
 Notes:
 
@@ -31,7 +31,7 @@ Notes:
 - Laptop and MX Turing parts may hit open issue [#1252](https://github.com/nvdriver/nvdriver/issues/1252)
   (cold `booter-load` halting with `mbox0 = 0xb`, reported on TU117M/TU116/TU106M); the desktop GTX 1650 in
   the TU117 report boots cold.
-- Display, graphics and full desktop use are **not** covered by this guide; see the README matrix for the
+- Display, graphics and full desktop use are **not** covered by this guide; see the [GPU support matrix](GPU_SUPPORT_MATRIX.md) for the
   verified graphics/display state of each Turing row.
 
 ---
@@ -271,7 +271,7 @@ Turing-specific notes:
 - On `master` the GMCAPI driver profiles (`ga10x_gsp_rm=615...`/`620...`) apply to AD10x only and are
   refused on Turing (for example `gmc: a GMCAPI driver profile is for AD10x only`); keep the default 580
   release. The unmerged upstream #1818 stack adds a Turing `620.73.04` profile (Section 2).
-- Other options listed in the README (`disable_ecc`, `force_p2p`, `unlock_tensor_fp32_acc`,
+- Other options listed in [docs/MODULE_PARAMETERS.md](MODULE_PARAMETERS.md) (`disable_ecc`, `force_p2p`, `unlock_tensor_fp32_acc`,
   `vram_limit_mb`, etc.) are documented there; this guide only lists the ones exercised on Turing.
 
 ---
@@ -432,7 +432,7 @@ hung-task lines from the run, and that the stock modules load and enumerate the 
 - **Xid reporting and recovery:** stock-format `NVRM: Xid` printing for GSP-RM Xids and MMU-fault recovery are
   on the current tree (for example `Xid 31` on a deliberate bad-address kernel). See the field reports for
   the per-tree evidence; an Xid is always a stop signal for the load.
-- **Display / graphics:** see the README matrix. Turing display and Vulkan/OpenGL work is reported on
+- **Display / graphics:** see the [GPU support matrix](GPU_SUPPORT_MATRIX.md). Turing display and Vulkan/OpenGL work is reported on
   stacked integration branches (RTX 2070 TU106 field reports), not on bare `master`; this guide does not claim
   desktop/display support for Turing.
 - **Laptop/MX parts:** see the open #1252 caveat above.
@@ -462,6 +462,7 @@ hung-task lines from the run, and that the stock modules load and enumerate the 
 - [docs/GPU_BRINGUP_GUIDE.md](GPU_BRINGUP_GUIDE.md) — safe VFIO and bare-metal bring-up, filing reports.
 - [docs/GSP_FIRMWARE.md](GSP_FIRMWARE.md) — GSP image layout, retained firmware store, integrity rules.
 - [docs/PARITY_AND_UNLOCKS.md](PARITY_AND_UNLOCKS.md) — architecture support matrix and verified parity tables.
-- [README.md](../README.md) — GPU support matrix, module parameter list, field reports.
+- [docs/GPU_SUPPORT_MATRIX.md](GPU_SUPPORT_MATRIX.md) — support per GPU and feature.
+- [docs/MODULE_PARAMETERS.md](MODULE_PARAMETERS.md) — module parameter list.
 - [docs/FIELD-REPORT-gtx1650-tu117-vfio.md](FIELD-REPORT-gtx1650-tu117-vfio.md) — Turing TU117 live results.
 - [docs/FIELD-REPORT-rtx-2070-tu106-580-display-compute.md](FIELD-REPORT-rtx-2070-tu106-580-display-compute.md) and [the R13.2 follow-up](FIELD-REPORT-rtx-2070-tu106-580-r13-2.md) — TU106 compute/media/display reports (stacked branches).
