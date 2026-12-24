@@ -31,10 +31,11 @@
 #![forbid(unsafe_code)]
 
 use super::r620_faults::{
-    lookup, Access, Aperture, Batch, DecodeCtx, Fault, FaultHw, FetchEnd, FetchMode, Geometry,
-    InstanceEntry, Lookup, Ring, FAULT_BUFFER_MAX_PAGES, GMMU_REGISTER_FAULT_BUFFER_CMD,
-    GMMU_REGISTER_FAULT_BUFFER_PARAMS, GMMU_UNREGISTER_FAULT_BUFFER_CMD, MAX_BATCH,
-    MAX_BATCHES_PER_SERVICE, PAGE_SIZE, PRF_FILTER_MASK, PRF_FILTER_SEND_ALL, PRF_FILTER_SEND_NONE,
+    lookup, zero_bytes_u64, Access, Aperture, Batch, DecodeCtx, Fault, FaultHw, FetchEnd,
+    FetchMode, Geometry, InstanceEntry, Lookup, Ring, FAULT_BUFFER_MAX_PAGES,
+    GMMU_REGISTER_FAULT_BUFFER_CMD, GMMU_REGISTER_FAULT_BUFFER_PARAMS,
+    GMMU_UNREGISTER_FAULT_BUFFER_CMD, MAX_BATCH, MAX_BATCHES_PER_SERVICE, PAGE_SIZE,
+    PRF_FILTER_MASK, PRF_FILTER_SEND_ALL, PRF_FILTER_SEND_NONE,
 };
 use crate::le;
 
@@ -158,8 +159,9 @@ pub enum RegisterFail {
     Params,
     /// GSP-RM refused the control (its status); freed, as stock frees on a refused control (kern_gmmu.c:1290-1295).
     Status(u32),
-    /// No answer (the transport's errno): GSP-RM may have taken the buffer, so its pages are kept (deviation:
-    /// stock's RPC either answers or fails the GPU).
+    /// No answer (an errno: the transport failed, or the reply carried no control status or `NV_ERR_TIMEOUT`, see
+    /// [`BufferIo::internal_control`]): GSP-RM may have taken the buffer, so its pages are kept (deviation: stock's
+    /// RPC either answers or fails the GPU).
     NoAnswer(i32),
 }
 
@@ -186,7 +188,8 @@ pub enum Unregistered {
 /// What the registration asks of the driver.
 pub trait BufferIo {
     /// `pRmApi->Control(pRmApi, hInternalClient, hInternalSubdevice, cmd, params, len)`: the RM status, or an errno
-    /// when nothing came back.
+    /// when nothing authoritative came back: no reply, a reply without its control status, or `NV_ERR_TIMEOUT` (the
+    /// request may still take effect). A status other than 0 is taken as a refusal and frees the pages.
     fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<u32, i32>;
     /// `kgmmuFaultBufferAlloc` (kern_gmmu.c:1150-1192) for the replayable buffer: `pages` 4 KiB pages of system memory,
     /// CPU-cached, GPU-uncached (`kgmmuFaultBufferGetAddressSpace` ADDR_SYSMEM + NV_MEMORY_CACHED, kern_gmmu.c:
@@ -195,6 +198,15 @@ pub trait BufferIo {
     fn alloc_pages(&mut self, pages: u32) -> Result<(), i32>;
     /// The GPU address of page `index` (`memdescGetPtePhysAddrs(.., AT_GPU, ..)`, kern_gmmu.c:1275-1277).
     fn page_dma(&mut self, index: u32) -> Option<u64>;
+    /// Batched GPU DMA addresses for `out.len()` contiguous pages starting at `start_page`.
+    /// Default falls back to per-page [`Self::page_dma`]; returns `Err(failed_index)` on error.
+    fn page_dma_batch(&mut self, start_page: u32, out: &mut [u64]) -> Result<(), u32> {
+        for (i, slot) in out.iter_mut().enumerate() {
+            let idx = start_page.checked_add(i as u32).ok_or(u32::MAX)?;
+            *slot = self.page_dma(idx).ok_or(idx)?;
+        }
+        Ok(())
+    }
     /// `kgmmuFaultBufferFree` (kern_gmmu.c:1194-1216).
     fn free_pages(&mut self);
 }
@@ -213,7 +225,7 @@ pub fn register_params(
         return None;
     }
     let p = &mut p[..GMMU_REGISTER_FAULT_BUFFER_PARAMS];
-    le::idx::zero(p);
+    zero_bytes_u64(p);
     le::idx::put_u32(p, 0, client);
     le::idx::put_u32(p, 4, object);
     le::idx::put_u32(p, 8, size);
@@ -252,13 +264,9 @@ pub fn register(
         geo.size,
         core::iter::empty(),
     );
-    for i in 0..geo.pages {
-        let Some(dma) = io.page_dma(i) else {
-            io.free_pages();
-            return Err(RegisterFail::Dma(i));
-        };
-        let at = REGISTER_PTE_OFFSET + 8 * i as usize;
-        le::idx::put_u64(params, at, dma);
+    if let Err(failed_idx) = fill_register_ptes(io, params, geo.pages) {
+        io.free_pages();
+        return Err(RegisterFail::Dma(failed_idx));
     }
     match io.internal_control(
         GMMU_REGISTER_FAULT_BUFFER_CMD,
@@ -271,6 +279,23 @@ pub fn register(
         }
         Err(e) => Err(RegisterFail::NoAnswer(e)),
     }
+}
+
+#[inline(never)]
+fn fill_register_ptes(io: &mut impl BufferIo, params: &mut [u8], pages: u32) -> Result<(), u32> {
+    // Avoid lowering stack buffer init to a bulk `memset` libcall in the kernel object.
+    let mut chunk = [core::hint::black_box(0u64); 64];
+    let mut start = 0u32;
+    while start < pages {
+        let n = (pages - start).min(chunk.len() as u32) as usize;
+        io.page_dma_batch(start, &mut chunk[..n])?;
+        for (i, &dma) in chunk[..n].iter().enumerate() {
+            let at = REGISTER_PTE_OFFSET + 8 * (start as usize + i);
+            le::idx::put_u64(params, at, dma);
+        }
+        start += n as u32;
+    }
+    Ok(())
 }
 
 /// Why a UVM_REGISTER_GPU does not register the buffer.
@@ -332,14 +357,17 @@ pub fn unregister(io: &mut impl BufferIo) -> Unregistered {
 
 // ---- the instance table (uvm_gpu.c:3518-3631, 3779-3895; uvm_user_channel.c:684, 797-840) ----
 
-/// How many retained channels the table holds at once (stock's is a radix tree without bound). A channel past them
-/// is not entered ([`InstanceTable::insert`] answers false); its faults find no VA space and are cancelled
-/// globally.
-pub const INSTANCE_TABLE_ENTRIES: usize = 512;
+/// How many retained channels the table holds at once: every channel nvidia_rs can hold on a GA10x GPU (its object
+/// table's `MAX_CHAN`, asserted there to fit). A channel takes one entry (its token, [`InstanceTable::insert`]) and
+/// leaves when RM frees it, so the table does not run full while its channels are live, just as stock's
+/// `instance_ptr_table` (an rb tree) refuses no channel RM could allocate: `uvm_parent_gpu_add_user_channel` fails
+/// only in `parent_gpu_add_user_channel_subctx_info` (uvm_gpu.c:3736-3755, :3518). Past them
+/// [`InstanceTable::insert`] still answers false.
+pub const INSTANCE_TABLE_ENTRIES: usize = 2048;
 
 /// The fault handler's instance table of one GPU (`parent_gpu->instance_ptr_table`): every retained channel's
-/// [`InstanceEntry`] (its `va_space` is the PDB of its GPU VA space's page tree), keyed by the channel's token. Valid
-/// all-zero (empty); large, so it lives on the heap in the kernel.
+/// [`InstanceEntry`] (its `va_space` the [`va_space_key`] of its GPU VA space's page tree), keyed by the channel's
+/// token. Valid all-zero (empty); large, so it lives on the heap in the kernel.
 #[derive(Clone, Copy, Debug)]
 pub struct InstanceTable {
     pub tokens: [u64; INSTANCE_TABLE_ENTRIES],
@@ -490,20 +518,38 @@ impl InstanceTable {
         Some(out)
     }
 
+    /// `uvm_parent_gpu_remove_user_channel` for one registration (uvm_gpu.c:3944-3959 removes that
+    /// `uvm_user_channel_t`): the channel `token` registered in the GPU VA space `va_space` leaves.
+    /// An entry of the same token in another GPU VA space (RM freed the channel, and a newer
+    /// registration entered the reused handles and replaced this one's entry) stays. Its entry
+    /// and whether it ran on GR, `None` when the registration has none.
+    pub fn remove_registration(
+        &mut self,
+        token: u64,
+        va_space: u64,
+    ) -> Option<(InstanceEntry, bool)> {
+        let i = (0..self.len as usize)
+            .find(|&i| self.tokens[i] == token && self.entries[i].va_space == va_space)?;
+        let out = (self.entries[i], self.gr[i]);
+        self.swap_remove(i);
+        Some(out)
+    }
+
     /// Every entry of the GPU VA space whose page tree is rooted at `pdb` leaves (a tree destroyed with channels still
-    /// entered); how many.
-    pub fn remove_pdb(&mut self, pdb: u64) -> u32 {
-        let mut n = 0;
+    /// entered); how many, and whether one of them ran on GR.
+    pub fn remove_pdb(&mut self, pdb: u64) -> (u32, bool) {
+        let (mut n, mut gr) = (0, false);
         let mut i = 0;
         while i < self.len as usize {
             if self.entries[i].va_space == pdb {
+                gr |= self.gr[i];
                 self.swap_remove(i);
                 n += 1;
             } else {
                 i += 1;
             }
         }
-        n
+        (n, gr)
     }
 
     /// Every channel of the RM client `client` leaves (tokens are `client << 32 | object`): RM freed the client, and with
@@ -601,9 +647,27 @@ pub const REENABLE_PREFETCH_FAULTS_LAPSE_MS: u64 = 1000;
 /// failure continues without counting a batch, uvm_gpu_replayable_faults.c:3026-3027). Deviation (bounded): stock's
 /// bottom half loops while such flushes keep finding entries; here the pass ends and the next one continues.
 pub const MAX_FETCHES_PER_PASS: u32 = 4 * MAX_BATCHES_PER_SERVICE;
-/// The aperture of UVM's page directories on the R620 GPU: its page trees are in coherent system memory
-/// (`uvm_channel::invalidate_pdb`), as the cancel's PDB needs it (uvm_turing_host.c:623-628).
-pub const PDB_APERTURE: PhysAperture = PhysAperture::Sys;
+/// The name a GPU VA space has in the instance table and the servicer ([`InstanceEntry::va_space`]): the PDB of its
+/// page tree, address and aperture. A cancel names the PDB with both (`uvm_page_tree_pdb_address`,
+/// uvm_gpu_replayable_faults.c:443; `TLB_INVALIDATE_PDB_APERTURE` VID_MEM or SYS_MEM_COHERENT,
+/// uvm_turing_host.c:620-628), and a tree's root is in video memory or system memory
+/// (`uvm_page_tree_init`, uvm_mmu.c:1064-1125). The PDB is 4 KiB aligned (uvm_turing_host.c:629), so bit 0 holds the
+/// aperture: set for video memory.
+pub const fn va_space_key(pdb: Phys) -> u64 {
+    pdb.address | matches!(pdb.aperture, PhysAperture::Vid) as u64
+}
+
+/// The PDB a [`va_space_key`] names.
+pub const fn va_space_pdb(key: u64) -> Phys {
+    Phys {
+        address: key & !1,
+        aperture: if key & 1 != 0 {
+            PhysAperture::Vid
+        } else {
+            PhysAperture::Sys
+        },
+    }
+}
 
 /// A push the servicer asks of the UVM kernel channel, for the kernel side's notes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -724,6 +788,13 @@ pub trait ServiceIo: FaultHw {
     ) -> BlockServiced {
         BlockServiced::FallbackPerFault
     }
+    /// Called at the end of `service_batch` (and on early error/exit in `service_pass`) to drain any
+    /// pipelined async CE copies and deferred PTE installs queued during the batch. When
+    /// `flush_invalidates` is false, pending per-PDB Upgrade TLB invalidates remain queued to be
+    /// fused into the immediately following [`Self::replay`] push; when true, they are flushed now.
+    fn finish_fault_batch(&mut self, _flush_invalidates: bool) -> Result<(), i32> {
+        Ok(())
+    }
 }
 
 /// Why a pass stopped early.
@@ -771,6 +842,10 @@ pub struct ServiceState {
     /// Mode 3 (managed plan S4a): faults are serviced through [`ServiceIo::service_fault`] before anything is
     /// cancelled; false: cancel-only (S3b).
     pub servicing: bool,
+    /// A channel's release flush ([`buffer_flush`]) failed or could not run: the buffer may still hold packets of its
+    /// instance block, which RM may give to another channel. The next [`service_pass`] does the flush before it reads
+    /// any entry, and reads none while it fails.
+    pub flush_owed: bool,
 }
 
 impl Stats {
@@ -807,6 +882,7 @@ impl ServiceState {
             prefetch_disabled_at_ns: 0,
             stats: Stats::ZERO,
             servicing: false,
+            flush_owed: false,
         }
     }
 
@@ -817,6 +893,7 @@ impl ServiceState {
             utlb_per_gpc: 0,
             utlb_count: 0,
             cpu_va_bits: 48,
+            prefetch_fatal: false,
         },
     );
 }
@@ -842,6 +919,7 @@ pub const fn decode_ctx(max_gpc: u32, max_tpc_per_gpc: u32, cpu_va_bits: u32) ->
         } else {
             cpu_va_bits as u8
         },
+        prefetch_fatal: false,
     }
 }
 
@@ -861,6 +939,9 @@ pub struct Work {
     pub num_invalid_prefetch_faults: u32,
     pub num_duplicate_faults: u32,
     pub num_replays: u32,
+    /// Every replay START pushed since [`service_pass`] began (the release flush's and the precise cancel's included):
+    /// [`Pass::replays`]. Unlike `num_replays` it survives [`Work::reset_counters`].
+    pub starts: u32,
     pub has_fatal: bool,
     /// `fatal_va_space`, when `has_fatal`.
     pub fatal_va_space: u64,
@@ -882,6 +963,7 @@ impl Default for Work {
             num_invalid_prefetch_faults: 0,
             num_duplicate_faults: 0,
             num_replays: 0,
+            starts: 0,
             has_fatal: false,
             fatal_va_space: 0,
         }
@@ -982,6 +1064,8 @@ pub struct Pass {
     pub batches: u32,
     /// Entries fetched in this pass: the poller runs again at once while this is not 0.
     pub fetched: u32,
+    /// Replay STARTs the pass pushed, whichever path pushed them (an owed release flush, a precise cancel, a batch's
+    /// flush, the closing replay), also when the pass ended with an error: as many as `Stats::replays` gained for them.
     pub replays: u32,
     pub result: Result<(), ServiceError>,
 }
@@ -1026,6 +1110,7 @@ pub fn flush(
     st.stats.replays = st.stats.replays.saturating_add(1);
     if replay == Replay::Start {
         w.num_replays = w.num_replays.saturating_add(1);
+        w.starts = w.starts.saturating_add(1);
     }
     Ok(())
 }
@@ -1060,10 +1145,7 @@ fn cancel_va(
     idx: usize,
 ) -> Result<(), ServiceError> {
     let f = &w.batch.faults[idx];
-    let pdb = Phys {
-        address: w.pdb[idx],
-        aperture: PDB_APERTURE,
-    };
+    let pdb = va_space_pdb(w.pdb[idx]);
     let mut offset = 0;
     while offset < super::r620_faults::PAGE_SIZE {
         io.cancel_va(
@@ -1089,6 +1171,53 @@ enum Pre {
     Flushed,
 }
 
+/// Before [`preprocess`] flushes for an instance that finds no VA space (ordered fault `first` on): every instance of
+/// the ordered batch from there on that finds none either is cancelled globally, once, when it has a real fault in
+/// the batch. Non-fatal prefetch faults are never cancelled (plan S3): an instance whose faults are all such prefetches
+/// is only flushed (they are not replayed, so they do not come back); a prefetch the release's rule marks fatal
+/// (`is_fatal`, `DecodeCtx::prefetch_fatal`) is a real fault, and would not come back after the flush either. An
+/// instance with a VA space is left to the next pass, as its faults come back with the flush's replay. The ordered
+/// batch holds each instance's faults together (sorted by instance when it has more than one). The instances are told
+/// apart with their VEID, as the lookup is, but the cancel names only the instance block ([`instance_phys`]): VEIDs
+/// of one instance block are cancelled once, by the first of them with a real fault (sorted by aperture and address
+/// before VEID, they are adjacent). A VEID with prefetch faults only cancels nothing, so a later one of the same
+/// instance block still can.
+fn cancel_unserviceable(
+    io: &mut impl ServiceIo,
+    st: &mut ServiceState,
+    w: &Work,
+    table: &[InstanceEntry],
+    first: usize,
+    n: usize,
+) -> Result<(), ServiceError> {
+    let mut head: Option<Fault> = None;
+    let mut cancelled: Option<Phys> = None;
+    for k in first..n {
+        let f = w.batch.faults[w.at(k)];
+        if head.is_some_and(|h| super::r620_faults::same_instance(&h, &f)) {
+            continue;
+        }
+        head = Some(f);
+        let how = match lookup(table, &f) {
+            Lookup::VaSpace(_) => continue,
+            how => how,
+        };
+        let real = w.order[..n].iter().any(|&j| {
+            let g = &w.batch.faults[j as usize];
+            super::r620_faults::same_instance(g, &f) && (g.access != Access::Prefetch || g.is_fatal)
+        });
+        if real {
+            let phys = instance_phys(&f);
+            if phys.is_some() && phys == cancelled {
+                continue;
+            }
+            cancel_global(io, st, w, k, how)?;
+            cancelled = phys;
+        }
+    }
+    Ok(())
+}
+
 /// `preprocess_fault_batch` (uvm_gpu_replayable_faults.c:1141-1185): the ordered view of the coalesced faults, sorted by
 /// instance pointer (aperture, address, VEID; `cmp_fault_instance_ptr` :679-688) when the batch has more than one,
 /// each translated to its VA space (`translate_instance_ptrs` :1035-1122, `uvm_parent_gpu_fault_entry_to_va_space`
@@ -1099,8 +1228,11 @@ enum Pre {
 /// when no channel has the instance pointer (NV_ERR_INVALID_CHANNEL, a stale entry, :1095-1114); here an unknown
 /// instance pointer is cancelled globally too (plan S3: a channel this table misses, U15, would otherwise replay
 /// forever; the SW method checks that the instance's TSG is still the one running, :1065-1071); and an instance
-/// whose faults in the batch are all prefetches is flushed without a cancel (plan S3: prefetch faults are never
-/// cancelled; they are not replayed, so the flush's replay drops them).
+/// whose faults in the batch are all non-fatal prefetches is flushed without a cancel (plan S3: such faults are never
+/// cancelled; they are not replayed, so the flush's replay drops them). A prefetch the release marks fatal
+/// ([`super::r620_faults::DecodeCtx::prefetch_fatal`], 615.71.09 :900) counts as a real fault and has its instance
+/// cancelled, as the release would cancel it. Every such instance of the batch is cancelled before the flush
+/// ([`cancel_unserviceable`]), not only the first: a fatal prefetch of a later one would not come back after it.
 fn preprocess(
     io: &mut impl ServiceIo,
     st: &mut ServiceState,
@@ -1147,17 +1279,8 @@ fn preprocess(
         }
         match lookup(table, &w.batch.faults[idx]) {
             Lookup::VaSpace(pdb) => w.pdb[idx] = pdb,
-            how => {
-                // prefetch faults are never cancelled (plan S3): an instance whose faults in this batch are all
-                // prefetches is only flushed (they are not replayed, so they do not come back)
-                let f = w.batch.faults[idx];
-                let real = w.order[..n].iter().any(|&j| {
-                    let g = &w.batch.faults[j as usize];
-                    super::r620_faults::same_instance(g, &f) && g.access != Access::Prefetch
-                });
-                if real {
-                    cancel_global(io, st, w, k, how)?;
-                }
+            _ => {
+                cancel_unserviceable(io, st, w, table, k, n)?;
                 flush(io, st, w, FlushMode::UpdatePut, Replay::Start)?;
                 return Ok(Pre::Flushed);
             }
@@ -1259,17 +1382,26 @@ fn service_batch(
                     w.service_invalid_address(j);
                 }
             }
-            BlockServiced::Failed(e) => return Err(ServiceError::Push(e)),
+            BlockServiced::Failed(e) => {
+                let _ = io.finish_fault_batch(true);
+                return Err(ServiceError::Push(e));
+            }
             BlockServiced::FallbackPerFault => {
                 for j in k..end {
-                    if !try_service(io, st, w, j)? {
-                        w.service_invalid_address(j);
+                    match try_service(io, st, w, j) {
+                        Ok(true) => {}
+                        Ok(false) => w.service_invalid_address(j),
+                        Err(e) => {
+                            let _ = io.finish_fault_batch(true);
+                            return Err(e);
+                        }
                     }
                 }
             }
         }
         k = end;
     }
+    io.finish_fault_batch(false).map_err(ServiceError::Push)?;
     Ok(())
 }
 
@@ -1381,14 +1513,24 @@ pub fn stop(io: &mut impl ServiceIo, _lock: &ServiceLock, st: &mut ServiceState)
 
 /// `uvm_gpu_replayable_buffer_flush` (uvm_gpu_replayable_faults.c:660-677) under the service lock: every entry up to
 /// PUT skipped and a replay START, as a channel's release does before RM may reuse its instance pointer
-/// (`uvm_deferred_free_object_channel`, uvm_va_space.c:2043-2066).
+/// (`uvm_deferred_free_object_channel`, uvm_va_space.c:2043-2066). Stock ignores a failure there; here a failed flush
+/// stays owed ([`ServiceState::flush_owed`]), so no packet of the released instance block is read before a flush
+/// completes.
 pub fn buffer_flush(
     io: &mut impl ServiceIo,
     _lock: &ServiceLock,
     st: &mut ServiceState,
     w: &mut Work,
 ) -> Result<(), ServiceError> {
-    flush(io, st, w, FlushMode::WaitUpdatePut, Replay::Start)
+    let r = flush(io, st, w, FlushMode::WaitUpdatePut, Replay::Start);
+    st.flush_owed = r.is_err();
+    r
+}
+
+/// A channel's release could not flush the buffer now (GSP-RM does not hold it, or no channel can push the replay):
+/// the flush stays owed to the next [`service_pass`] ([`ServiceState::flush_owed`]).
+pub fn owe_flush(_lock: &ServiceLock, st: &mut ServiceState) {
+    st.flush_owed = true;
 }
 
 /// `service_fault_batch_for_cancel` (uvm_gpu_replayable_faults.c:2138-2318) for the VA space rooted at `va`: the
@@ -1465,10 +1607,11 @@ fn cancel_precise_body(
 /// cancel-only, the prefetch filter adjusted, then either the precise cancel of the first fatal VA space or the
 /// BATCH_FLUSH policy's flush (CACHED_PUT, or UPDATE_PUT past [`REPLAY_UPDATE_PUT_RATIO`] percent duplicates) with a
 /// replay START; and at least one replay START per pass (:3098-3101). Errors end the pass (stock breaks out of the
-/// loop too); the replay at the end is still pushed.
+/// loop too); the replay at the end is still pushed. An owed release flush ([`ServiceState::flush_owed`]) runs before
+/// anything else; while it fails the pass reads no entry.
 pub fn service_pass(
     io: &mut impl ServiceIo,
-    _lock: &ServiceLock,
+    lock: &ServiceLock,
     st: &mut ServiceState,
     w: &mut Work,
     table: &[InstanceEntry],
@@ -1480,11 +1623,26 @@ pub fn service_pass(
         replays: 0,
         result: Ok(()),
     };
+    // `Pass::replays` counts every START pushed from here on; `num_replays` below is stock's own count, which decides
+    // the closing replay
+    w.starts = 0;
+    if st.flush_owed {
+        // a release flush that failed or could not run first: no entry is read while it still fails
+        if let Err(e) = buffer_flush(io, lock, st, w) {
+            st.stats.errors = st.stats.errors.saturating_add(1);
+            pass.result = Err(e);
+            return pass;
+        }
+    }
     if !st.ring.pending(io) {
+        // an owed release flush's START does not stand in for the pass's at least one (:3098-3101): no fault was pending
+        pass.replays = w.starts;
         return pass;
     }
     pass.pending = true;
     st.stats.passes = st.stats.passes.saturating_add(1);
+    // stock's `num_replays` (:2990-3101): the precise cancel's STARTs are not added to it (:3051-3064), so a pass whose
+    // last batch was cancelled precisely still ends with the closing replay START
     let mut num_replays = 0u32;
     let mut fetches = 0u32;
     let result = loop {
@@ -1554,7 +1712,7 @@ pub fn service_pass(
         match io.replay(Replay::Start) {
             Ok(()) => {
                 st.stats.replays = st.stats.replays.saturating_add(1);
-                num_replays = 1;
+                w.starts = w.starts.saturating_add(1);
             }
             Err(e) => {
                 if result.is_ok() {
@@ -1563,6 +1721,12 @@ pub fn service_pass(
             }
         }
     }
+    if let Err(e) = io.finish_fault_batch(true)
+        && result.is_ok()
+        && pass.result.is_ok()
+    {
+        pass.result = Err(ServiceError::Push(e));
+    }
     if result.is_err() {
         pass.result = result;
     }
@@ -1570,6 +1734,345 @@ pub fn service_pass(
         st.stats.errors = st.stats.errors.saturating_add(1);
     }
     st.stats.batches = st.stats.batches.saturating_add(u64::from(pass.batches));
-    pass.replays = num_replays;
+    pass.replays = w.starts;
     pass
+}
+
+#[cfg(test)]
+mod r13_tests {
+    extern crate alloc;
+    use super::*;
+    use crate::uvm::r620_faults::{Aperture, DecodeCtx, FaultHw, Geometry, InstanceEntry};
+    use alloc::boxed::Box;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    struct BatchBufIo {
+        alloc_pages_called: u32,
+        freed: bool,
+        single_calls: usize,
+        batch_calls: Vec<(u32, usize)>,
+        fail_at_start: Option<u32>,
+        ctl_cmd: u32,
+        ctl_ptes: Vec<u64>,
+    }
+
+    impl BatchBufIo {
+        fn new(fail_at_start: Option<u32>) -> Self {
+            Self {
+                alloc_pages_called: 0,
+                freed: false,
+                single_calls: 0,
+                batch_calls: Vec::new(),
+                fail_at_start,
+                ctl_cmd: 0,
+                ctl_ptes: Vec::new(),
+            }
+        }
+    }
+
+    impl BufferIo for BatchBufIo {
+        fn internal_control(&mut self, cmd: u32, params: &mut [u8]) -> Result<u32, i32> {
+            self.ctl_cmd = cmd;
+            for i in 0..FAULT_BUFFER_MAX_PAGES as usize {
+                let at = REGISTER_PTE_OFFSET + i * 8;
+                self.ctl_ptes
+                    .push(u64::from_le_bytes(params[at..at + 8].try_into().unwrap()));
+            }
+            Ok(0)
+        }
+
+        fn alloc_pages(&mut self, pages: u32) -> Result<(), i32> {
+            self.alloc_pages_called = pages;
+            Ok(())
+        }
+
+        fn page_dma(&mut self, index: u32) -> Option<u64> {
+            self.single_calls += 1;
+            Some(0x1000_0000 + u64::from(index) * 0x1000)
+        }
+
+        fn page_dma_batch(&mut self, start_page: u32, out: &mut [u64]) -> Result<(), u32> {
+            self.batch_calls.push((start_page, out.len()));
+            if self.fail_at_start == Some(start_page) {
+                return Err(start_page + 1);
+            }
+            for (i, slot) in out.iter_mut().enumerate() {
+                *slot = 0x1000_0000 + u64::from(start_page + i as u32) * 0x1000;
+            }
+            Ok(())
+        }
+
+        fn free_pages(&mut self) {
+            self.freed = true;
+        }
+    }
+
+    #[test]
+    fn register_uses_page_dma_batch_in_chunks_and_zeroes_params() {
+        let geo = Geometry {
+            size: 130 * 0x1000,
+            pages: 130,
+            max_faults: (130 * 0x1000) / 32,
+        };
+        let mut params = vec![0x5au8; GMMU_REGISTER_FAULT_BUFFER_PARAMS];
+        let mut io = BatchBufIo::new(None);
+        assert_eq!(register(&mut io, &geo, &mut params), Ok(()));
+        assert_eq!(io.alloc_pages_called, 130);
+        assert_eq!(io.single_calls, 0);
+        assert_eq!(io.batch_calls, vec![(0, 64), (64, 64), (128, 2)]);
+        assert_eq!(io.ctl_cmd, GMMU_REGISTER_FAULT_BUFFER_CMD);
+        for (i, &pte) in io.ctl_ptes.iter().enumerate().take(130) {
+            assert_eq!(pte, 0x1000_0000 + (i as u64) * 0x1000);
+        }
+        for (i, &pte) in io
+            .ctl_ptes
+            .iter()
+            .enumerate()
+            .take(FAULT_BUFFER_MAX_PAGES as usize)
+            .skip(130)
+        {
+            assert_eq!(pte, 0, "tail PTE {i} not zeroed");
+        }
+        assert_eq!(&params[12..16], &[0u8; 4]);
+
+        // Failure in second batch must free pages and return RegisterFail::Dma(failed_idx).
+        let mut io_fail = BatchBufIo::new(Some(64));
+        let mut params2 = vec![0xffu8; GMMU_REGISTER_FAULT_BUFFER_PARAMS];
+        assert_eq!(
+            register(&mut io_fail, &geo, &mut params2),
+            Err(RegisterFail::Dma(65))
+        );
+        assert!(io_fail.freed);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Op {
+        Block(u64),
+        FinishBatch(bool),
+        Replay,
+    }
+
+    struct PipelineIo {
+        entries: Vec<[u32; 8]>,
+        get: u32,
+        put: u32,
+        ops: Vec<Op>,
+        fail_block_window: Option<u64>,
+        fail_finish_flush: Option<bool>,
+    }
+
+    fn encode_fault(inst: u64, addr: u64) -> [u32; 8] {
+        [
+            inst as u32 & !0xfff,
+            (inst >> 32) as u32,
+            addr as u32 & !0xfff,
+            (addr >> 32) as u32,
+            0,
+            0,
+            64,
+            0x2 | (1 << 7) | (1 << 16) | (1 << 30) | (1 << 31),
+        ]
+    }
+
+    impl FaultHw for PipelineIo {
+        fn read_put(&mut self) -> u32 {
+            self.put
+        }
+
+        fn read_get(&mut self) -> u32 {
+            self.get
+        }
+
+        fn write_get(&mut self, raw: u32) {
+            self.get = raw;
+        }
+
+        fn entry_is_valid(&mut self, index: u32) -> bool {
+            (self.entries[index as usize][7] >> 31) != 0
+        }
+
+        fn read_entry(&mut self, index: u32) -> [u32; 8] {
+            self.entries[index as usize]
+        }
+
+        fn clear_valid(&mut self, index: u32) {
+            self.entries[index as usize][7] &= !(1u32 << 31);
+        }
+
+        fn relax(&mut self) -> bool {
+            false
+        }
+    }
+
+    impl ServiceIo for PipelineIo {
+        const TAKES: &'static [Lock] = &[Lock::Producer];
+
+        fn service_fault(&mut self, _pdb: u64, _f: &Fault) -> Serviced {
+            Serviced::NotManaged
+        }
+
+        fn service_fault_block(
+            &mut self,
+            _pdb: u64,
+            window: u64,
+            _faulted: &BlockPageMask,
+            _access_mask: u32,
+        ) -> BlockServiced {
+            self.ops.push(Op::Block(window));
+            if self.fail_block_window == Some(window) {
+                BlockServiced::Failed(-5)
+            } else {
+                BlockServiced::AllMapped
+            }
+        }
+
+        fn finish_fault_batch(&mut self, flush_invalidates: bool) -> Result<(), i32> {
+            self.ops.push(Op::FinishBatch(flush_invalidates));
+            if self.fail_finish_flush == Some(flush_invalidates) {
+                Err(-110)
+            } else {
+                Ok(())
+            }
+        }
+
+        fn cancel_global(&mut self, _instance: Phys) -> Result<(), i32> {
+            Ok(())
+        }
+
+        fn cancel_va(
+            &mut self,
+            _pdb: Phys,
+            _fault_address: u64,
+            _mmu_engine_id: u32,
+            _mode: CancelVaMode,
+        ) -> Result<(), i32> {
+            Ok(())
+        }
+
+        fn replay(&mut self, _replay: Replay) -> Result<(), i32> {
+            self.ops.push(Op::Replay);
+            Ok(())
+        }
+
+        fn read_prefetch_ctrl(&mut self) -> Option<u32> {
+            Some(PRF_FILTER_SEND_ALL)
+        }
+
+        fn write_prefetch_ctrl(&mut self, _value: u32) -> bool {
+            true
+        }
+
+        fn now_ns(&mut self) -> u64 {
+            1_000_000
+        }
+
+        fn event(&mut self, _e: Event<'_>) {}
+    }
+
+    #[test]
+    fn service_pass_calls_finish_fault_batch_before_replay_and_on_error() {
+        let inst = 0x0000_0001_0000_0000u64;
+        let pdb = 0x0000_0002_0000_0000u64;
+        let table = [InstanceEntry {
+            aperture: Aperture::Vid,
+            inst_ptr: inst,
+            runlist: 0,
+            tsg_id: u32::MAX,
+            in_subctx: false,
+            subctx_id: 0,
+            tsg_max_subctx: 0,
+            smc_ve_id_offset: 0,
+            va_space: pdb,
+            chid: 1,
+        }];
+        let ctx = DecodeCtx {
+            utlb_per_gpc: 2,
+            utlb_count: 8,
+            cpu_va_bits: 48,
+            prefetch_fatal: false,
+        };
+
+        // Two distinct 2 MiB windows in one batch: both blocks run in Stage 1, then FinishBatch(false),
+        // then Replay (which coalesces PDB invalidates), then safety FinishBatch(true) at pass end.
+        let mut io = PipelineIo {
+            entries: vec![
+                encode_fault(inst, 0x0040_0000),
+                encode_fault(inst, 0x0060_0000),
+                [0; 8],
+                [0; 8],
+            ],
+            get: 0,
+            put: 2,
+            ops: Vec::new(),
+            fail_block_window: None,
+            fail_finish_flush: None,
+        };
+        let mut st = ServiceState::new(4, ctx);
+        st.servicing = true;
+        let mut work = Box::<Work>::default();
+        let lock = ServiceLock::taken();
+        let pass = service_pass(&mut io, &lock, &mut st, &mut work, &table);
+        assert_eq!(pass.result, Ok(()));
+        assert_eq!(
+            io.ops,
+            vec![
+                Op::Block(0x0040_0000),
+                Op::Block(0x0060_0000),
+                Op::FinishBatch(false),
+                Op::Replay,
+                Op::FinishBatch(true),
+            ]
+        );
+
+        // Mid-batch failure on second window must immediately drain via FinishBatch(true) before returning error.
+        let mut io_err = PipelineIo {
+            entries: vec![
+                encode_fault(inst, 0x0040_0000),
+                encode_fault(inst, 0x0060_0000),
+                [0; 8],
+                [0; 8],
+            ],
+            get: 0,
+            put: 2,
+            ops: Vec::new(),
+            fail_block_window: Some(0x0060_0000),
+            fail_finish_flush: None,
+        };
+        let mut st_err = ServiceState::new(4, ctx);
+        st_err.servicing = true;
+        let pass_err = service_pass(&mut io_err, &lock, &mut st_err, &mut work, &table);
+        assert_eq!(pass_err.result, Err(ServiceError::Push(-5)));
+        assert_eq!(
+            io_err.ops[0..3],
+            [
+                Op::Block(0x0040_0000),
+                Op::Block(0x0060_0000),
+                Op::FinishBatch(true),
+            ]
+        );
+
+        // Pass-end safety FinishBatch(true) error is surfaced when earlier steps succeeded.
+        let mut io_fin = PipelineIo {
+            entries: vec![encode_fault(inst, 0x0040_0000), [0; 8], [0; 8], [0; 8]],
+            get: 0,
+            put: 1,
+            ops: Vec::new(),
+            fail_block_window: None,
+            fail_finish_flush: Some(true),
+        };
+        let mut st_fin = ServiceState::new(4, ctx);
+        st_fin.servicing = true;
+        let pass_fin = service_pass(&mut io_fin, &lock, &mut st_fin, &mut work, &table);
+        assert_eq!(pass_fin.result, Err(ServiceError::Push(-110)));
+        assert_eq!(
+            io_fin.ops,
+            vec![
+                Op::Block(0x0040_0000),
+                Op::FinishBatch(false),
+                Op::Replay,
+                Op::FinishBatch(true),
+            ]
+        );
+    }
 }

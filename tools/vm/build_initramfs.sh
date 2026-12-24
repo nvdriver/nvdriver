@@ -46,6 +46,9 @@ while :; do
     sleep 1
     lock_waited=$((lock_waited + 1))
 done
+# The staging tree is shared between builds, so it is cleared only under the lock:
+# leftovers of an earlier build would otherwise be archived with this one.
+rm -rf "$FS"
 mkdir -p "$FS/bin" "$FS/dev" "$FS/proc" "$FS/sys" "$FS/tmp"
 
 # A static busybox needs nothing else in the initramfs: prefer it when installed (Void: busybox-static installs
@@ -157,6 +160,21 @@ drop_stale_lib_dir_links "$FS"
 cp "$BUSYBOX_BIN" "$FS/bin/busybox"
 stage_elf_deps "$BUSYBOX_BIN" "$FS"
 cp "$ROOT/target/vm-module/nv_rs_edu_test.ko" "$FS/test.ko"
+# Check the staged bytes. A separate module build may replace the source after verification.
+python3 - "$FS/test.ko" "$ROOT/reports/vm-rust-object-validation.json" <<'PYTHON'
+import hashlib, json, sys
+from pathlib import Path
+
+module, report = map(Path, sys.argv[1:])
+try:
+    verdict = json.loads(report.read_text())
+except (OSError, ValueError) as exc:
+    sys.exit(f"error: cannot read guest verification report: {exc}")
+if not isinstance(verdict, dict) or verdict.get("passed") is not True:
+    sys.exit("error: guest module did not pass verification")
+if verdict.get("module_sha256") != hashlib.sha256(module.read_bytes()).hexdigest():
+    sys.exit("error: staged guest module differs from the verified build")
+PYTHON
 cp "$ROOT/target/vm-module/rmapi_user_test" "$FS/rmapi_test"
 stage_elf_deps "$FS/rmapi_test" "$FS"
 
@@ -195,7 +213,10 @@ mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
 # devtmpfs provides the real console even when the host stages an unprivileged archive.
 exec </dev/console >/dev/console 2>&1
-echo NV_RS_VM_START
+# Markers go to the kernel log as one write each (/dev/kmsg), never through the shared tty: a console line
+# written by userspace can be split by a kernel message, a kmsg record cannot (guest boots printk.devkmsg=on).
+mark() { echo "$*" > /dev/kmsg; }
+mark NV_RS_VM_START
 for irq_mode in 2 4; do
     if [ "$irq_mode" -eq 2 ]; then
         set -- NVreg_EnableMSI=0 NVreg_RegistryDwords=EnableMSI=1
@@ -203,12 +224,12 @@ for irq_mode in 2 4; do
         set -- NVreg_EnableMSI=1 'NVreg_RegistryDwordsPerDevice=pci=0000:00:01.0;EnableMSI=0'
     fi
     if insmod /test.ko irq_allowed=$irq_mode "$@"; then
-        echo NV_RS_VM_MODULE_LOADED_$irq_mode
+        mark NV_RS_VM_MODULE_LOADED_$irq_mode
         # RM API control and device nodes from userspace (tests/vm/rmapi_user_test.c).
-        /rmapi_test || echo NV_RS_VM_RMAPI_FAIL exit $?
-        if rmmod nv_rs_edu_test; then echo NV_RS_VM_CLEAN_UNLOAD_$irq_mode; else echo NV_RS_VM_UNLOAD_FAIL_$irq_mode; fi
+        /rmapi_test || mark NV_RS_VM_RMAPI_FAIL exit $?
+        if rmmod nv_rs_edu_test; then mark NV_RS_VM_CLEAN_UNLOAD_$irq_mode; else mark NV_RS_VM_UNLOAD_FAIL_$irq_mode; fi
     else
-        echo NV_RS_VM_MODULE_FAIL_$irq_mode
+        mark NV_RS_VM_MODULE_FAIL_$irq_mode
     fi
 done
 INIT

@@ -314,7 +314,11 @@ pub struct BitPerfPtrs {
     pub memory_clock_table_ptr: u32,
     pub voltage_table_ptr: u32,
     pub thermal_table_ptr: u32,
+    /// Version 2 data dword 10 (token offset `0x28`): stock's object word `+0x3fc`, read by
+    /// `_nv060083rm` for the power sensor table parser `_nv000252rm`. 0 in version 1.
     pub power_sensors_ptr: u32,
+    /// Version 2 data dword 11 (token offset `0x2c`): stock's object word `+0x400`, read by
+    /// `_nv060081rm` for the Pmgr (GPU+`0x22e8`) table parser `_nv000255rm`. 0 in version 1.
     pub power_capping_ptr: u32,
 }
 
@@ -341,6 +345,10 @@ pub enum BitClockPtrs {
         vbe_mode_pclk_ptr: u32,
         clocks_table_ptr: u32,
         clock_programming_ptr: u32,
+        nafll_table_ptr: u32,
+        adc_table_ptr: u32,
+        /// Zero when the token ends before the optional pointer.
+        freq_controller_table_ptr: u32,
     },
 }
 
@@ -436,17 +444,33 @@ pub fn read_bit_token(
     let entry = data
         .get(pos..pos.saturating_add(need))
         .ok_or(NvStatus(0x37))?;
-    let data_ptr = if wide {
-        u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]])
-    } else {
-        u32::from(u16::from_le_bytes([entry[4], entry[5]]))
-    };
+    let data_ptr =
+        read_bit_token_pointer_with(&mut |at| entry.get(at).copied(), 0, hdr.token_size as usize)
+            .ok_or(NvStatus(0x37))?;
     Ok(BitTokenEntry {
         id: entry[0],
         data_version: entry[1],
         data_size: u16::from_le_bytes([entry[2], entry[3]]),
         data_ptr,
     })
+}
+
+/// Reads the raw directory pointer: 16 bits for 6–7-byte entries, 32 bits for longer entries.
+pub(crate) fn read_bit_token_pointer_with(
+    read: &mut impl FnMut(usize) -> Option<u8>,
+    entry: usize,
+    token_size: usize,
+) -> Option<u32> {
+    let lo = u32::from(read_bit_word(read, entry + 4)?);
+    if token_size >= 8 {
+        Some(lo | (u32::from(read_bit_word(read, entry + 6)?) << 16))
+    } else {
+        Some(lo)
+    }
+}
+
+fn read_bit_word(read: &mut impl FnMut(usize) -> Option<u8>, at: usize) -> Option<u16> {
+    Some(u16::from(read(at)?) | (u16::from(read(at + 1)?) << 8))
 }
 
 /// Finds the first BIT token with `token_id` in the BIT directory at `bit_offset`.
@@ -510,6 +534,10 @@ pub fn parse_bit_bios_data(data: &[u8], tok: &BitTokenEntry) -> Result<BitBiosDa
 /// and version 1 dword 4 and version 2 dword 3 in another (`+0x3b8`)
 /// (`reports/bit-perf-token-rea/voltage-thermal-pointers.md`). On a real version 2 ROM
 /// (GTX 750 Ti) dword 3 points at the voltage table and dword 4 at the thermal table.
+///
+/// Stock copies version 2 dwords 10 and 11 together into `+0x3fc`/`+0x400` and loads no
+/// dword 9 (`reports/bit-perf-token-rea/power-pointers.md`), so the two power pointers are
+/// dwords 10 and 11. A pointer whose dword lies past the end of the token reads as 0.
 pub fn parse_bit_perf_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitPerfPtrs, NvStatus> {
     if tok.id != BitTokenId::Perf as u8 {
         return Err(NvStatus(0x40));
@@ -530,8 +558,8 @@ pub fn parse_bit_perf_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitPerfPt
             memory_clock_table_ptr: rd_u32(4),
             voltage_table_ptr: rd_u32(12),
             thermal_table_ptr: rd_u32(16),
-            power_sensors_ptr: rd_u32(36),
-            power_capping_ptr: rd_u32(40),
+            power_sensors_ptr: rd_u32(40),
+            power_capping_ptr: rd_u32(44),
         })
     } else {
         Ok(BitPerfPtrs {
@@ -554,32 +582,26 @@ pub fn parse_bit_perf_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitPerfPt
 /// another data version, a version 1 token of fewer than 14 bytes (this function's own bound:
 /// stock's rule for it is not derived) and a version 2 token of fewer than 24 bytes.
 pub fn parse_bit_clock_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitClockPtrs, NvStatus> {
-    let [d0, d4, d8, d12] = bit_four_ptrs(data, tok, BitTokenId::Clock)?;
+    let rec = bit_token_data(data, tok, BitTokenId::Clock)?;
+    let word = |off| crate::le::get::u32(rec, off).unwrap_or(0);
     match (tok.data_version, tok.data_size) {
         (1, 14..) => Ok(BitClockPtrs::V1 {
-            pll_register_table_ptr: d0,
-            clock_script_ptr: d4,
-            pll_info_ptr: d8 as u16,
-            fifo_table_ptr: (tok.data_size >= 16).then_some((d12 >> 16) as u16),
+            pll_register_table_ptr: word(0),
+            clock_script_ptr: word(4),
+            pll_info_ptr: word(8) as u16,
+            fifo_table_ptr: (tok.data_size >= 16).then_some((word(12) >> 16) as u16),
         }),
         (2, 24..) => Ok(BitClockPtrs::V2 {
-            pll_info_ptr: d0,
-            vbe_mode_pclk_ptr: d4,
-            clocks_table_ptr: d8,
-            clock_programming_ptr: d12,
+            pll_info_ptr: word(0),
+            vbe_mode_pclk_ptr: word(4),
+            clocks_table_ptr: word(8),
+            clock_programming_ptr: word(12),
+            nafll_table_ptr: word(16),
+            adc_table_ptr: word(20),
+            freq_controller_table_ptr: word(24),
         }),
         _ => Err(NvStatus(0x56)),
     }
-}
-
-fn bit_four_ptrs(data: &[u8], tok: &BitTokenEntry, id: BitTokenId) -> Result<[u32; 4], NvStatus> {
-    let rec = bit_token_data(data, tok, id)?;
-    let rd_u32 = |pos: usize| -> u32 {
-        rec.get(pos..pos + 4)
-            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-            .unwrap_or(0)
-    };
-    Ok([rd_u32(0), rd_u32(4), rd_u32(8), rd_u32(12)])
 }
 
 /// The data bytes of `tok`, when the token has the expected id and lies inside `data`.
@@ -712,42 +734,146 @@ pub fn table_entry_offset(
         .checked_add(entry_size.checked_mul(index)?)
 }
 
+/// BIT directory dimensions from the 12-byte prefix (stock `_nv037435rm`, `"1w1d1w4b"`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BitDirHeader {
+    pub offset: usize,
+    pub header_size: usize,
+    pub token_size: usize,
+    pub token_count: usize,
+}
+
+impl BitDirHeader {
+    /// Reads the signature and dimensions, leaving admission to the caller.
+    pub(crate) fn read_with(
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        offset: usize,
+        rom_len: usize,
+    ) -> Option<Self> {
+        if offset.checked_add(12)? > rom_len {
+            return None;
+        }
+        for (i, &byte) in b"\xff\xb8BIT\0".iter().enumerate() {
+            if read(offset + i)? != byte {
+                return None;
+            }
+        }
+        Self::read_dimensions(read, offset)
+    }
+
+    pub(crate) fn read_dimensions(
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        offset: usize,
+    ) -> Option<Self> {
+        Some(Self {
+            offset,
+            header_size: usize::from(read(offset.checked_add(8)?)?),
+            token_size: usize::from(read(offset.checked_add(9)?)?),
+            token_count: usize::from(read(offset.checked_add(10)?)?),
+        })
+    }
+
+    pub(crate) fn has_valid_sizes(self) -> bool {
+        self.header_size >= 12 && self.token_size >= 6
+    }
+
+    /// Finds the last matching token whose full declared payload fits and supplies `min_size`.
+    /// Directory pointers are raw offsets (stock `_nv037435rm`). Consumers remap table pointers.
+    pub(crate) fn find_token(
+        self,
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        rom_len: usize,
+        token: (BitTokenId, u8),
+        min_size: usize,
+    ) -> Option<(usize, usize)> {
+        self.select_token(read, rom_len, token, min_size, false)
+    }
+
+    /// Selects the last matching entry before applying payload admission.
+    pub(crate) fn find_last_token(
+        self,
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        rom_len: usize,
+        token: (BitTokenId, u8),
+    ) -> Option<(usize, usize)> {
+        self.select_token(read, rom_len, token, 0, true)
+    }
+
+    fn select_token(
+        self,
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        rom_len: usize,
+        (id, version): (BitTokenId, u8),
+        min_size: usize,
+        stop_at_match: bool,
+    ) -> Option<(usize, usize)> {
+        if self.token_size < 6 {
+            return None;
+        }
+        table_extent_end(
+            rom_len,
+            self.offset,
+            self.header_size,
+            self.token_size,
+            self.token_count,
+        )?;
+        let dir = self.offset + self.header_size;
+        (0..self.token_count)
+            .rev()
+            .find_map(|i| {
+                let entry = dir + i * self.token_size;
+                if read(entry)? != id as u8 || read(entry + 1)? != version {
+                    return None;
+                }
+                let payload = (|| {
+                    let size = usize::from(read_bit_word(read, entry + 2)?);
+                    if size < min_size {
+                        return None;
+                    }
+                    let ptr = read_bit_token_pointer_with(read, entry, self.token_size)? as usize;
+                    // Stock divergence SD-87 (null pointers) and SD-86 (declared extent).
+                    (ptr != 0 && ptr < rom_len && size <= rom_len - ptr).then_some((ptr, size))
+                })();
+                if stop_at_match || payload.is_some() {
+                    Some(payload)
+                } else {
+                    None
+                }
+            })
+            .flatten()
+    }
+
+    /// Requires the full directory extent and an 8-bit wrapping header sum of zero.
+    pub(crate) fn validate(
+        self,
+        read: &mut impl FnMut(usize) -> Option<u8>,
+        rom_len: usize,
+    ) -> Option<Self> {
+        if !self.has_valid_sizes() {
+            return None;
+        }
+        table_extent_end(
+            rom_len,
+            self.offset,
+            self.header_size,
+            self.token_size,
+            self.token_count,
+        )?;
+        let mut sum = 0u8;
+        for i in 0..self.header_size {
+            sum = sum.wrapping_add(read(self.offset + i)?);
+        }
+        (sum == 0).then_some(self)
+    }
+}
+
 /// Returns `true` iff `rom` contains a structurally valid, checksum-verified BIT header
 /// at `offset`.
-///
-/// Requires:
-/// - signature `0xff, 0xb8, b'B', b'I', b'T', 0x00`;
-/// - `header_size >= 12` and `token_size >= 6`;
-/// - the entire header plus token directory (`header_size + token_size * token_entries`)
-///   fits inside `rom` without overflow;
-/// - the 8-bit wrapping sum of `rom[offset..offset + header_size]` equals `0`.
 pub fn is_valid_bit_header_at(rom: &[u8], offset: usize) -> bool {
-    let Some(end12) = offset.checked_add(12) else {
-        return false;
-    };
-    let Some(hdr) = rom.get(offset..end12) else {
-        return false;
-    };
-    if crate::le::idx::u16(hdr, 0) != 0xb8ff || crate::le::idx::u32(hdr, 2) != 0x0054_4942 {
-        return false;
-    }
-    let header_size = usize::from(hdr[8]);
-    let token_size = usize::from(hdr[9]);
-    let token_entries = usize::from(hdr[10]);
-    if header_size < 12 || token_size < 6 {
-        return false;
-    }
-    let Some(table) = table_slice(rom, offset, header_size, token_size, token_entries) else {
-        return false;
-    };
-    let Some(full_hdr) = table.get(..header_size) else {
-        return false;
-    };
-    let mut sum = 0u8;
-    for &b in full_hdr {
-        sum = sum.wrapping_add(b);
-    }
-    sum == 0
+    let mut read = |at| rom.get(at).copied();
+    BitDirHeader::read_with(&mut read, offset, rom.len())
+        .and_then(|header| header.validate(&mut read, rom.len()))
+        .is_some()
 }
 
 /// Scans `rom` (including offsets beyond 4 KiB) for the first offset satisfying
@@ -920,7 +1046,7 @@ mod tests {
             (0x42, 1, 22, 0x80),
             (0x43, 2, 28, 0xa0),
             (0x4d, 2, 16, 0xc0),
-            (0x50, 2, 44, 0xe0),
+            (0x50, 2, 48, 0xe0),
             (0x55, 1, 8, 0x120),
         ];
         for (i, (id, ver, sz, ptr)) in tokens.iter().enumerate() {
@@ -944,6 +1070,7 @@ mod tests {
         rom[0xe0..0xe4].copy_from_slice(&0x4000u32.to_le_bytes());
         rom[0xf0..0xf4].copy_from_slice(&0x5000u32.to_le_bytes());
         rom[0x108..0x10c].copy_from_slice(&0x6000u32.to_le_bytes());
+        rom[0x10c..0x110].copy_from_slice(&0x6800u32.to_le_bytes());
         // 'U' DISPLAY at 0x120
         rom[0x120..0x122].copy_from_slice(&0x7000u16.to_le_bytes());
 
@@ -984,7 +1111,8 @@ mod tests {
         let p = parse_bit_perf_ptrs(&rom, &tok_p).unwrap();
         assert_eq!(p.perf_table_ptr, 0x4000);
         assert_eq!(p.thermal_table_ptr, 0x5000);
-        assert_eq!(p.power_capping_ptr, 0x6000);
+        assert_eq!(p.power_sensors_ptr, 0x6000);
+        assert_eq!(p.power_capping_ptr, 0x6800);
 
         let tok_u = find_bit_token(&rom, 0x20, BitTokenId::Display)
             .unwrap()
@@ -1255,16 +1383,17 @@ mod tests {
             .unwrap();
         assert_eq!((tok.data_version, tok.data_size), (2, 28));
         let c = parse_bit_clock_ptrs(TU106, &tok).unwrap();
-        assert_eq!(
+        assert_eq!(c.pll_info_ptr(), 0x4fa9);
+        assert!(matches!(
             c,
             BitClockPtrs::V2 {
                 pll_info_ptr: 0x4fa9,
                 vbe_mode_pclk_ptr: 0,
                 clocks_table_ptr: 0x7490,
                 clock_programming_ptr: 0xf12c,
+                ..
             }
-        );
-        assert_eq!(c.pll_info_ptr(), 0x4fa9);
+        ));
     }
 
     /// Invented values: the size limits of each version, and refusal of the rest.
@@ -1299,6 +1428,9 @@ mod tests {
                     vbe_mode_pclk_ptr: 0x1716_1514,
                     clocks_table_ptr: 0x1b1a_1918,
                     clock_programming_ptr: 0x1f1e_1d1c,
+                    nafll_table_ptr: 0x2322_2120,
+                    adc_table_ptr: 0x2726_2524,
+                    freq_controller_table_ptr: if size >= 28 { 0x2b2a_2928 } else { 0 },
                 })
             );
         }
@@ -1516,6 +1648,52 @@ mod tests {
         assert_eq!(p.perf_table_ptr, 0x6d7d);
         assert_eq!(p.voltage_table_ptr, 0x77eb);
         assert_eq!(p.thermal_table_ptr, 0x8c5a);
+        // Dwords 10 and 11: on this ROM both tables are version 0x20.
+        assert_eq!(p.power_sensors_ptr, 0x8429);
+        assert_eq!(p.power_capping_ptr, 0x85fc);
+    }
+
+    /// A version 2 token too short for dword 11 gives 0 for that pointer, not a neighbour.
+    #[test]
+    fn perf_ptrs_v2_power_pointers_past_the_token_read_zero() {
+        let mut data = [0u8; 44];
+        data[36..40].copy_from_slice(&0x1111u32.to_le_bytes());
+        data[40..44].copy_from_slice(&0x2222u32.to_le_bytes());
+        let tok = BitTokenEntry {
+            id: BitTokenId::Perf as u8,
+            data_version: 2,
+            data_size: 44,
+            data_ptr: 0,
+        };
+        let p = parse_bit_perf_ptrs(&data, &tok).unwrap();
+        assert_eq!(p.power_sensors_ptr, 0x2222);
+        assert_eq!(p.power_capping_ptr, 0);
+    }
+
+    /// The token ends at its declared `data_size`, not at the end of the ROM behind it: with
+    /// dwords 10 and 11 present in a longer ROM, each pointer appears only once the declared
+    /// size covers its dword (case from Solarboaters, #1414).
+    #[test]
+    fn perf_ptrs_v2_power_pointers_bounded_by_declared_size_not_rom() {
+        let mut rom = [0u8; 64];
+        rom[47..51].copy_from_slice(&0x2222u32.to_le_bytes());
+        rom[51..55].copy_from_slice(&0x3333u32.to_le_bytes());
+        for data_size in 39..=48u16 {
+            let tok = BitTokenEntry {
+                id: BitTokenId::Perf as u8,
+                data_version: 2,
+                data_size,
+                data_ptr: 7,
+            };
+            let p = parse_bit_perf_ptrs(&rom, &tok).unwrap();
+            let sensors = if data_size >= 44 { 0x2222 } else { 0 };
+            let capping = if data_size >= 48 { 0x3333 } else { 0 };
+            assert_eq!(
+                (p.power_sensors_ptr, p.power_capping_ptr),
+                (sensors, capping),
+                "data_size {data_size}"
+            );
+        }
     }
 
     /// Version 1 has the two pointers the other way round: stock stores dword 3 where it
