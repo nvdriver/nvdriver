@@ -23,6 +23,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import vbios_corpus_check as vcc
 
+# The tool refuses to run the parsers on an older Python, and only they use the staging directories.
+needs_python311 = unittest.skipIf(sys.version_info < (3, 11), "running the parsers needs Python 3.11 or later")
+
 CCB40 = (0x05000080, 0x06000d01)          # I2C port 0 (speed nibble 8); DP AUX port 1
 
 # Holds an exclusive flock on argv[1] until stdin closes.
@@ -538,9 +541,10 @@ class CorpusCheckTests(unittest.TestCase):
             roms, envy = self.corpus(tmp, files)
             (envy / (hashlib.sha256(files["flash.rom"]).hexdigest() + ".txt")).unlink()
             lines = []
+            chain = {"valid": True, "images": 1, "pmu_groups": 0}
             for data in files.values():
                 sha = hashlib.sha256(data).hexdigest()
-                lines.append({"key": sha + ".image", **parsed()})
+                lines.append({"key": sha + ".image", **parsed(), "chain": chain})
                 lines.append({"key": sha + ".prom-rotated", **parsed()})
                 lines.append({"key": sha + ".raw-file", **parsed(base=0x600, ok=False)})
             jl = Path(tmp) / "parser.jsonl"
@@ -563,6 +567,9 @@ class CorpusCheckTests(unittest.TestCase):
         self.assertEqual(s["ccb"]["prom-rotated/synthetic (one GM107 board's layout) CCB 0x40"]["agree"], 1)
         self.assertEqual(s["isbn"], {"ISBN BV": 1, "no 0x70 image": 1})
         self.assertNotIn("paths", r["images"][0])
+        for rec in r["images"]:
+            self.assertEqual([v.get("chain") for v in rec["views"]],
+                             [chain if v["view"] == "image" else None for v in rec["views"]])
         self.assertEqual(s["bit"]["image/as stored"]["agree"], 1)
         self.assertEqual(s["perf"]["image/as stored"]["agree"], 1)
         self.assertEqual(r["images"][0]["envytools_frame"] if "envytools_frame" in r["images"][0]
@@ -895,6 +902,7 @@ class CorpusCheckTests(unittest.TestCase):
                 self.assertEqual(exited(live).si_status, 0)
             self.assertFalse(theirs.exists())
 
+    @needs_python311
     def test_lock_lives_as_long_as_the_processes_cargo_starts(self):
         # (e) The tool is killed (SIGKILL: no cleanup) while "cargo" and a process it started still run.
         # The lock passes to them, so the directory stays until the last of them exits.
@@ -937,6 +945,7 @@ class CorpusCheckTests(unittest.TestCase):
                 left = session_alive(tool.pid)
             return d, marker, status, err.read_text(), left
 
+    @needs_python311
     def test_harness_group_is_stopped_before_staging_is_deleted(self):
         # C1. SIGTERM to the tool alone while cargo and the test process it started run: the tool kills
         # cargo's process group, and removes the run directory only after that; nothing of it is left.
@@ -954,6 +963,7 @@ class CorpusCheckTests(unittest.TestCase):
             self.assertFalse(d.exists())
             self.assertEqual(os.listdir(vcc.staging_root()), [])
 
+    @needs_python311
     def test_later_signals_cannot_interrupt_the_shutdown_of_the_first(self):
         # C4. SIGTERM starts the shutdown; SIGHUP and SIGINT arrive while the group is being killed. The
         # group is still killed and reaped, staging is removed, and the run ends with the first signal.
@@ -966,6 +976,7 @@ class CorpusCheckTests(unittest.TestCase):
             self.assertFalse(d.exists())
             self.assertEqual(os.listdir(vcc.staging_root()), [])
 
+    @needs_python311
     def test_an_inherited_ignored_sigchld_does_not_reap_cargo_for_us(self):
         # C1. Started with SIGCHLD ignored: cargo exits 0 and leaves a process in its group. The tool still
         # waits on cargo, kills the group and removes staging, and exits 0.
@@ -978,6 +989,7 @@ class CorpusCheckTests(unittest.TestCase):
             self.assertEqual((left, err), ([], ""))
             self.assertFalse(d.exists())
 
+    @needs_python311
     def test_a_cancellation_as_cargo_ends_still_kills_its_group(self):
         # C4. cargo exits 0 and leaves a process in its group; SIGTERM arrives right after the wait
         # returns, before the group kill. The group is still killed and staging removed; exit 143.
@@ -988,6 +1000,7 @@ class CorpusCheckTests(unittest.TestCase):
             self.assertEqual((left, err), ([], ""))
             self.assertFalse(d.exists())
 
+    @needs_python311
     def test_a_staging_root_with_a_line_break_is_refused_before_staging(self):
         # C5. The harness reads "key path" lines; a line break in the path would split a record.
         with TemporaryDirectory() as tmp:
@@ -1009,6 +1022,7 @@ class CorpusCheckTests(unittest.TestCase):
                         harness.assert_not_called()
                     self.assertEqual(os.listdir(xdg), [])               # nothing created or staged
 
+    @needs_python311
     def test_staging_is_left_while_a_process_outside_the_group_holds_the_lock(self):
         # C1. A process that left cargo's group keeps the lock: the tool cannot confirm it is gone, so the
         # directory is left for lock-based reclamation and named on stderr; a later run removes it.
@@ -1026,6 +1040,7 @@ class CorpusCheckTests(unittest.TestCase):
             self.assertFalse(d.exists())
 
     @unittest.skipIf(os.geteuid() == 0, "root removes a directory of mode 0500")
+    @needs_python311
     def test_removed_only_when_gone(self):
         # C2. A run directory that cannot be removed (mode 0500) is not counted as removed; it is kept and
         # named with the reason, by the reclaim of a later run and by the run that owns it.

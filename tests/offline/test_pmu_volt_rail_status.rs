@@ -4,13 +4,15 @@ use core::{
 };
 use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
-    pmu_events,
+    gv100_p0_boost::{VID0_PWM_0, VID0_PWM_1},
+    gv100_pmu_tables, pmu_bar2, pmu_events,
     pmu_fbq::{
-        self, COMMAND_ELEMENT, ELEMENTS, FixedSurface, HPQ_HEAD, Io, LPQ_HEAD, LPQ_OFFSET,
-        MESSAGE_ELEMENT, MSGQ_HEAD, MSGQ_OFFSET, MSGQ_TAIL, Queue, REQUEST_OFFSET, Transport,
+        self, FixedSurface, Io, Queue, Transport, COMMAND_ELEMENT, ELEMENTS, HPQ_HEAD, LPQ_HEAD,
+        LPQ_OFFSET, MESSAGE_ELEMENT, MSGQ_HEAD, MSGQ_OFFSET, MSGQ_TAIL, REQUEST_OFFSET,
     },
     pmu_irq_service as irq, pmu_volt,
 };
+use nv_rs_core::mmu::bar2_setup::{self, Inputs, Plan, Wait};
 use pmu_volt::{
     SS_OFF_VOLT_RAIL_GET_STATUS as BASE, SS_SIZE_VOLT_RAIL_GET_STATUS as SIZE,
     VOLT_RAIL_STATUS_ENTRY_BYTES as ENTRY, VOLT_RAIL_STATUS_HDR_BYTES as HDR,
@@ -36,12 +38,15 @@ struct State {
     budget: RefCell<Option<u64>>,
     volt_pacing: RefCell<pmu_volt::VoltAskPacing>,
     status_shape: RefCell<Option<(u32, u16)>>,
+    power_req_buf: RefCell<Vec<u8>>,
 }
 
 struct Reg {
     cpuctl: Cell<u32>,
     pwm0: Cell<u32>,
     pwm1: Cell<u32>,
+    pwm_reads: Vec<u32>,
+    fail_read: Option<u32>,
     icd_sel: Cell<u32>,
     icd_writes: RefCell<Vec<u32>>,
 }
@@ -52,17 +57,27 @@ impl Default for Reg {
             cpuctl: Cell::new(0),
             pwm0: Cell::new(0x00a0),
             pwm1: Cell::new(0x0043),
+            pwm_reads: Vec::new(),
+            fail_read: None,
             icd_sel: Cell::new(0),
             icd_writes: RefCell::new(Vec::new()),
         }
     }
 }
 
+type LockedGpuRegisters = Reg;
+
 impl Reg {
     fn pci_token(&self) -> u32 {
         0
     }
     fn read32(&mut self, off: u32) -> Result<u32, NvStatus> {
+        if matches!(off, VID0_PWM_0 | VID0_PWM_1) {
+            self.pwm_reads.push(off);
+        }
+        if self.fail_read == Some(off) {
+            return Err(pmu_fbq::INVALID_STATE);
+        }
         Ok(match off {
             0x0010_a100 => self.cpuctl.get(),
             0x0010_a20c => match self.icd_sel.get() >> 8 {
@@ -71,8 +86,8 @@ impl Reg {
                 0x0e => 0x0000_0042,
                 _ => 0,
             },
-            0x0002_0340 => self.pwm0.get(),
-            0x0002_0344 => self.pwm1.get(),
+            VID0_PWM_0 => self.pwm0.get(),
+            VID0_PWM_1 => self.pwm1.get(),
             other => panic!("unexpected register read {other:#x}"),
         })
     }
@@ -98,6 +113,93 @@ fn reset_logs() {
     POWER_LOGS.with(|v| v.borrow_mut().clear());
     SCALE_LOGS.with(|v| v.borrow_mut().clear());
     FORBID_SET.set(false);
+}
+
+#[test]
+fn staged_rail_claim_is_refused_at_unload_entry_and_after_remap() {
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let io = &mut PmuIo::started(&state, &rpc);
+    let base = io.space.surface_offset();
+    let claim = io.space.claim_surface().unwrap();
+    let mut entry = [0; ENTRY];
+    let offset = BASE + HDR as u32;
+    assert_eq!(
+        pmu_read_claimed_surface(io, claim, offset, &mut entry),
+        Ok(())
+    );
+    assert_eq!(io.rail_reads, [(offset, ENTRY)]);
+    io.rail_reads.clear();
+    entry.fill(0x5a);
+    let writes = io.bar2_bytes_written;
+
+    unload_entry(io);
+    assert_eq!(io.space.surface_offset(), base);
+    assert_eq!(
+        pmu_read_claimed_surface(io, claim, offset, &mut entry),
+        Err(NvStatus(0x40)),
+        "unload entry must reject the acquired claim"
+    );
+    assert_eq!(runtime_pmu_volt_rail_status(io, 0), (0x84, None));
+    assert!(io.posts.is_empty());
+    assert!(io.rail_reads.is_empty());
+    assert_eq!(io.bar2_bytes_written, writes);
+
+    io.remap_surface();
+    assert_eq!(io.space.surface_offset(), base);
+    let current = io.space.claim_surface().unwrap();
+    assert_ne!(current, claim);
+    assert_eq!(
+        pmu_read_claimed_surface(io, claim, offset, &mut entry),
+        Err(NvStatus(0x40)),
+        "a new mapping at the same extent must reject the old claim"
+    );
+    assert!(io.rail_reads.is_empty());
+    assert_eq!(entry, [0x5a; ENTRY]);
+    assert_eq!(
+        pmu_read_claimed_surface(io, current, offset, &mut entry),
+        Ok(())
+    );
+    assert_eq!(io.rail_reads, [(offset, ENTRY)]);
+}
+
+#[test]
+fn rail_claim_lost_during_the_command_refuses_the_readback() {
+    for loss in [ClaimLoss::Revoked, ClaimLoss::Remapped] {
+        let state = State::default();
+        let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let io = &mut PmuIo::started(&state, &rpc);
+        let base = io.space.surface_offset();
+        let claim = io.space.claim_surface().unwrap();
+        io.claim_loss_on_reply = Some(loss);
+
+        assert_eq!(
+            runtime_pmu_volt_rail_status(io, 0),
+            (0x85, None),
+            "{loss:?}: the readback must use the claim taken before staging"
+        );
+        assert!(io.rail_reads.is_empty(), "{loss:?}");
+        // The command itself completed, and the surface is still mapped at the
+        // same offset, so only the lost claim can have refused the readback.
+        assert_eq!(io.posts.len(), 1, "{loss:?}");
+        assert!(!io.held(), "{loss:?}");
+        assert!(base.is_some());
+        assert_eq!(io.space.surface_offset(), base, "{loss:?}");
+        match loss {
+            ClaimLoss::Revoked => assert_eq!(io.space.claim_surface(), None),
+            ClaimLoss::Remapped => assert_ne!(io.space.claim_surface().unwrap(), claim),
+        }
+    }
+}
+
+#[test]
+fn surface_address_checks_both_relative_and_absolute_end() {
+    let invalid = Err(NvStatus::INVALID_ARGUMENT);
+    assert_eq!(pmu_surface_at(0x1000, 8, 4, 4), Ok(0x1004));
+    assert_eq!(pmu_surface_at(0x1000, 8, 4, 5), invalid);
+    assert_eq!(pmu_surface_at(0, u64::MAX, u32::MAX, 1), invalid);
+    assert_eq!(pmu_surface_at(u32::MAX, 8, 1, 1), invalid);
+    assert_eq!(pmu_surface_at(u32::MAX - 1, 8, 1, 1), invalid);
 }
 
 fn scale_logs() -> Vec<(u32, u32, u32, u32, u32)> {
@@ -135,6 +237,9 @@ macro_rules! field {
     ($io:ident, volt_rpc_buf) => {
         &mut *$io.rpc.borrow_mut()
     };
+    ($io:ident, space) => {
+        &mut $io.space
+    };
     ($io:ident, $f:ident) => {
         &mut *$io.state.$f.borrow_mut()
     };
@@ -151,6 +256,19 @@ enum Mode {
     Ack,
     Fw(u8),
     AutoReply,
+    ReplyWithClass(u8),
+}
+
+/// How the claim is lost once the reply is queued.
+#[derive(Clone, Copy, Debug)]
+enum ClaimLoss {
+    Revoked,
+    Remapped,
+}
+
+struct Post {
+    seq: u8,
+    command: [u8; 4],
 }
 
 struct PmuIo<'a, 'b> {
@@ -159,17 +277,27 @@ struct PmuIo<'a, 'b> {
     registers: Reg,
     regs: BTreeMap<u32, u32>,
     surface: Vec<u8>,
+    space: pmu_bar2::Space,
     mode: Mode,
     live_uv: u32,
     max_limit_uv: u32,
     rail_writes: Vec<(u32, usize)>,
+    bar2_bytes_written: usize,
+    command_bytes_written: usize,
+    rail_set_bytes_written: usize,
     rail_reads: Vec<(u32, usize)>,
-    posts: Vec<u8>,
+    posts: Vec<Post>,
+    rail_set_posts: Vec<u8>,
+    rail_set_mode: Option<(usize, Mode)>,
+    interrupt_passes: usize,
+    pwm_on_message: Option<(u32, u32)>,
     auto_replied: usize,
     set_rpcs: Vec<u32>,
     fail_on_func: Option<u8>,
     fw_on_func: Option<(u8, u8)>,
     number: u16,
+    copy_out_read_fails: bool,
+    claim_loss_on_reply: Option<ClaimLoss>,
 }
 
 // Standalone host fixture linked against non-test `libnv_rs_core.rlib`, which
@@ -216,6 +344,14 @@ fn custom_msg(
 
 impl<'a, 'b> PmuIo<'a, 'b> {
     fn started(state: &'a State, rpc: &'b RefCell<[u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]>) -> Self {
+        Self::started_with_command_bytes(state, rpc, 0x0400)
+    }
+
+    fn started_with_command_bytes(
+        state: &'a State,
+        rpc: &'b RefCell<[u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]>,
+        command_bytes: u16,
+    ) -> Self {
         let mut io = Self {
             state,
             rpc,
@@ -231,19 +367,30 @@ impl<'a, 'b> PmuIo<'a, 'b> {
                 (irq::MAILBOX0, 0),
             ]),
             surface: vec![0xa5; (BASE + SIZE) as usize],
+            space: pmu_bar2::Space::new(0x2000, 2),
             mode: Mode::AutoReply,
             live_uv: 800_000,
             max_limit_uv: 875_000,
             rail_writes: Vec::new(),
+            bar2_bytes_written: 0,
+            command_bytes_written: 0,
+            rail_set_bytes_written: 0,
             rail_reads: Vec::new(),
             posts: Vec::new(),
+            rail_set_posts: Vec::new(),
+            rail_set_mode: None,
+            interrupt_passes: 0,
+            pwm_on_message: None,
             auto_replied: 0,
             set_rpcs: Vec::new(),
             fail_on_func: None,
             fw_on_func: None,
             number: 1,
+            copy_out_read_fails: false,
+            claim_loss_on_reply: None,
         };
-        let init = init_message(0x0400);
+        io.map_surface();
+        let init = init_message(command_bytes);
         io.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize].copy_from_slice(&init);
         let mut t = state.transport.borrow_mut();
         assert_eq!(t.receive_init(&mut io), Ok(NvStatus::OK));
@@ -253,32 +400,75 @@ impl<'a, 'b> PmuIo<'a, 'b> {
     }
 
     fn held(&self) -> bool {
-        self.state
-            .transport
-            .borrow()
-            .is_fixed_surface_held(FixedSurface::VoltRailStatus)
+        self.surface_held(FixedSurface::VoltRailStatus)
+    }
+
+    fn surface_held(&self, surface: FixedSurface) -> bool {
+        self.state.transport.borrow().is_fixed_surface_held(surface)
     }
 
     fn status_bytes_written(&self) -> usize {
         self.rail_writes.iter().map(|(_, n)| *n).sum()
     }
 
+    fn map_surface(&mut self) {
+        let plan = v100_plan();
+        let mut bus = Quiet::new();
+        let space = &mut self.space;
+        space.instance_block_zero(&mut bus, &plan, 0x5000).unwrap();
+        space
+            .surface_zero(&mut bus, &plan, 0x100_0000, self.surface.len() as u64)
+            .unwrap();
+        assert_eq!(space.map_begin(&mut bus, &plan), Ok(Ok(pmu_bar2::VA_START)));
+        assert_eq!(space.map_finish(&mut bus, &plan), Ok(NvStatus::OK));
+        space.surface_cpu_map(&mut bus, &plan).unwrap();
+    }
+
+    fn remap_surface(&mut self) {
+        assert_eq!(
+            self.space
+                .unmap(&mut Quiet::new(), &v100_plan(), pmu_bar2::VA_START),
+            Ok(NvStatus::OK)
+        );
+        self.space.release().unwrap();
+        self.map_surface();
+    }
+
     fn surface_at(&self, off: u32, n: usize) -> Result<u32, NvStatus> {
-        assert!(off as usize + n <= self.surface.len());
-        Ok(off)
+        pmu_surface_at(
+            self.space.surface_offset().unwrap(),
+            self.surface.len() as u64,
+            off,
+            n,
+        )
     }
 
     fn bar2_bytes(&mut self, off: u32, n: usize, f: impl Fn(usize) -> u8) -> Result<(), NvStatus> {
+        let off = off - self.space.surface_offset().unwrap();
         if off >= BASE && off < BASE + SIZE {
             self.rail_writes.push((off, n));
         }
-        for (i, dst) in self.surface[off as usize..][..n].iter_mut().enumerate() {
+        let start = off as usize;
+        let overlap = |base: u32, end: u32| {
+            (start + n)
+                .min(end as usize)
+                .saturating_sub(start.max(base as usize))
+        };
+        self.bar2_bytes_written += n;
+        self.command_bytes_written += overlap(pmu_fbq::HPQ_OFFSET, MSGQ_OFFSET);
+        let rail = pmu_volt::SS_OFF_VOLT_RAIL_SET;
+        self.rail_set_bytes_written += overlap(rail, rail + pmu_volt::SS_SIZE_VOLT_RAIL_SET);
+        for (i, dst) in self.surface[start..][..n].iter_mut().enumerate() {
             *dst = f(i);
         }
         Ok(())
     }
 
     fn bar2_read_bytes(&mut self, off: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        let off = off - self.space.surface_offset().unwrap();
+        if self.copy_out_read_fails && off == gv100_pmu_tables::COPY_OUT.surface + 0x1c {
+            return Err(NvStatus(0xffff));
+        }
         if off >= BASE && off < BASE + SIZE {
             self.rail_reads.push((off, out.len()));
         }
@@ -294,11 +484,29 @@ impl<'a, 'b> PmuIo<'a, 'b> {
         self.regs.insert(irq::IRQSTAT, irq::BIT_MESSAGE);
     }
 
-    fn enqueue_reply(&mut self, seq: u8) {
+    fn reply_frame(&mut self, seq: u8) -> [u8; MESSAGE_ELEMENT as usize] {
         let num = self.number;
         self.number += 1;
-        let msg = custom_msg(0x0f, 24, 20, 0x0f, 4, seq, 0, num);
+        custom_msg(0x0f, 24, 20, 0x0f, 4, seq, 0, num)
+    }
+
+    fn enqueue_reply(&mut self, seq: u8) {
+        let msg = self.reply_frame(seq);
         self.enqueue_raw(&msg);
+    }
+
+    fn is_rail_group(&self, req: usize) -> bool {
+        self.surface[req + 1] == pmu_volt::UNIT_VOLT
+            && self.surface[req + 2] == pmu_volt::FUNC_BOARDOBJ_GRP_CMD
+            && self.surface[req + 0x10] == pmu_volt::CLASS_VOLT_RAIL
+    }
+
+    fn posted_reply_mode(&self) -> Mode {
+        self.rail_set_mode
+            .filter(|(ordinal, _)| {
+                self.rail_set_posts.len() == *ordinal && self.rail_set_posts.last() == self.posts.last().map(|post| &post.seq)
+            })
+            .map_or(self.mode, |(_, mode)| mode)
     }
 
     fn volt_set_target(&self, req: usize) -> Option<u32> {
@@ -333,8 +541,19 @@ impl Io for PmuIo<'_, '_> {
                 return Err(pmu_fbq::INVALID_STATE);
             }
             let seq = self.surface[start as usize + 0xb];
-            self.posts.push(seq);
-            if matches!(self.mode, Mode::Silent | Mode::Before) {
+            self.posts.push(Post {
+                seq,
+                command: [
+                    self.surface[req + 1],
+                    func,
+                    self.surface[req + 0x10],
+                    self.surface[req + 0x11],
+                ],
+            });
+            if self.is_rail_group(req) && self.surface[req + 0x11] == 0 {
+                self.rail_set_posts.push(seq);
+            }
+            if matches!(self.posted_reply_mode(), Mode::Silent | Mode::Before) {
                 self.auto_replied = self.posts.len();
             }
             if let Some(target) = self.volt_set_target(req) {
@@ -365,8 +584,7 @@ impl Io for PmuIo<'_, '_> {
     }
 
     fn surface_write(&mut self, o: u32, bytes: &[u8]) -> Result<(), NvStatus> {
-        self.surface[o as usize..][..bytes.len()].copy_from_slice(bytes);
-        Ok(())
+        self.bar2_bytes(self.surface_at(o, bytes.len())?, bytes.len(), |i| bytes[i])
     }
 
     fn bus_flush(&mut self) -> Result<(), NvStatus> {
@@ -382,7 +600,12 @@ impl Io for PmuIo<'_, '_> {
     }
 
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+        self.interrupt_passes += 1;
         if self.mode == Mode::Before || self.regs[&MSGQ_HEAD] != self.regs[&MSGQ_TAIL] {
+            if let Some((period, duty)) = self.pwm_on_message.take() {
+                self.registers.pwm0.set(period);
+                self.registers.pwm1.set(duty);
+            }
             self.regs.insert(irq::IRQSTAT, irq::BIT_MESSAGE);
             return Ok(true);
         }
@@ -396,11 +619,10 @@ impl Io for PmuIo<'_, '_> {
         let at = (LPQ_OFFSET + idx * COMMAND_ELEMENT + REQUEST_OFFSET) as usize;
         let unit = self.surface[at + 1];
         let func = self.surface[at + 2];
-        let class_id = self.surface[at + 0x10];
         let copy_out = self.surface[at + 0x11];
         self.surface[at + 5] = if let Some((target_func, fw)) = self.fw_on_func {
             if func == target_func { fw } else { 0 }
-        } else if let Mode::Fw(fw) = self.mode {
+        } else if let Mode::Fw(fw) = self.posted_reply_mode() {
             fw
         } else {
             0
@@ -409,18 +631,24 @@ impl Io for PmuIo<'_, '_> {
             self.surface[at + 16..at + 20].copy_from_slice(&self.live_uv.to_le_bytes());
         } else if let Some(target) = self.volt_set_target(at) {
             self.live_uv = target;
-        } else if unit == pmu_volt::UNIT_VOLT
-            && func == pmu_volt::FUNC_BOARDOBJ_GRP_CMD
-            && class_id == pmu_volt::CLASS_VOLT_RAIL
-            && copy_out == 1
-        {
+        } else if self.is_rail_group(at) && copy_out == 1 {
             let entry = BASE as usize + HDR;
             self.surface[entry + 12..entry + 16].copy_from_slice(&self.live_uv.to_le_bytes());
             self.surface[entry + 32..entry + 36]
                 .copy_from_slice(&self.max_limit_uv.to_le_bytes());
         }
-        let seq = *self.posts.last().unwrap();
+        if let Mode::ReplyWithClass(reply_class) = self.mode {
+            assert_ne!(reply_class, self.surface[at + 0x10]);
+            // The LPQ post is visible. Change the echoed class before queuing the reply.
+            self.surface[at + 0x10] = reply_class;
+        }
+        let seq = self.posts.last().unwrap().seq;
         self.enqueue_reply(seq);
+        match self.claim_loss_on_reply {
+            Some(ClaimLoss::Revoked) => self.space.revoke_surface_claims(),
+            Some(ClaimLoss::Remapped) => self.remap_surface(),
+            None => {}
+        }
         Ok(true)
     }
 
@@ -450,6 +678,59 @@ impl Io for PmuIo<'_, '_> {
 }
 
 #[test]
+fn perf_set_diagnostic_requires_a_full_clean_acknowledgment() {
+    for (mode, command, reply, expected_status, expected_class) in [
+        (Mode::AutoReply, 0, None, 0, Some(0x1c)),
+        (Mode::AutoReply, 1, None, 0, Some(0x1b)),
+        (Mode::ReplyWithClass(0x1a), 2, None, 0, Some(0x19)),
+        (Mode::AutoReply, 3, None, 0, Some(0x1a)),
+        (Mode::Silent, 2, Some((2, 0)), 0, None),
+        (Mode::Silent, 2, Some((0, 1)), 0, None),
+        (Mode::Fw(2), 2, None, NvStatus::INVALID_ARGUMENT.0, None),
+        (Mode::Silent, 2, None, pmu_fbq::TIMEOUT.0, None),
+        (
+            Mode::Reject,
+            2,
+            None,
+            0x8000_0000 | pmu_fbq::INVALID_STATE.0,
+            None,
+        ),
+        (Mode::AutoReply, gv100_pmu_tables::COPY_OUT_CMD, None, 0, None),
+    ] {
+        reset_logs();
+        let state = State::default();
+        state
+            .power_req_buf
+            .borrow_mut()
+            .resize(gv100_pmu_tables::REQUEST_MAX, 0);
+        let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let mut io = PmuIo::started_with_command_bytes(&state, &rpc, 0x0600);
+        io.mode = mode;
+        if let Some((flags, bad_checksum)) = reply {
+            // The new transport will publish sequence 1 before it services this response.
+            let mut frame = custom_msg(0x0f, 24, 20, 0x0f, 4, 1, flags, 1);
+            frame[0x0e] ^= bad_checksum;
+            io.enqueue_raw(&frame);
+        }
+        assert_eq!(
+            pmu_send_built(&mut io, command),
+            (expected_status, 0),
+            "{mode:?}"
+        );
+        if let Mode::ReplyWithClass(reply_class) = mode {
+            assert_eq!(state.power_req_buf.borrow()[0x10], reply_class);
+        }
+        POWER_LOGS.with(|logs| {
+            let expected: Vec<_> = expected_class
+                .into_iter()
+                .map(|class| (10, class, 0, 0))
+                .collect();
+            assert_eq!(*logs.borrow(), expected, "{mode:?}");
+        });
+    }
+}
+
+#[test]
 fn silent_timeout_guards_status_surface_and_late_reply_recovers() {
     reset_logs();
     let state = State::default();
@@ -462,15 +743,18 @@ fn silent_timeout_guards_status_surface_and_late_reply_recovers() {
     assert!(rail1.is_none());
     assert!(io.held());
     assert_eq!(io.status_bytes_written(), SIZE as usize + HDR);
+    assert_eq!(io.command_bytes_written, COMMAND_ELEMENT as usize);
 
     // Retry while held: zero BAR2 writes, zero command posts, returns STATE_IN_USE.
     io.rail_writes.clear();
+    let bytes_before = io.bar2_bytes_written;
     let posts_before = io.posts.len();
     io.mode = Mode::Reject;
     let (st2, rail2) = runtime_pmu_volt_rail_status(&mut io, 0);
     assert_eq!(st2, pmu_fbq::STATE_IN_USE.0);
     assert!(rail2.is_none());
     assert_eq!(io.status_bytes_written(), 0);
+    assert_eq!(io.bar2_bytes_written, bytes_before, "BAR2 writes on refusal");
     assert_eq!(io.posts.len(), posts_before);
     assert!(io.held());
 
@@ -673,17 +957,25 @@ fn pacing_and_halt_margins_preserved_across_pre_and_post_retirement_errors() {
     }
 
     // Unconfirmed/PRI-fault CPUCTL does not latch transport failure.
+    reset_logs();
     for cpuctl in [0u32, 0xbad0_0010, u32::MAX] {
         io.registers.cpuctl.set(cpuctl);
-        pmu_handle_if_halted(&mut io, 0);
+        assert!(!pmu_handle_if_halted(&mut io, 0));
         assert!(!io.state.transport.borrow().has_failed());
+        assert!(!io.state.transport.borrow().is_falcon_halted());
     }
     // Confirmed halt (0x10) latches failure and clears cached status shape.
     *io.state.status_shape.borrow_mut() = Some((1, 2));
     io.registers.cpuctl.set(0x10);
-    pmu_handle_if_halted(&mut io, 0);
+    assert!(pmu_handle_if_halted(&mut io, 0));
     assert!(io.state.transport.borrow().has_failed());
+    assert!(io.state.transport.borrow().is_falcon_halted());
     assert!(io.state.status_shape.borrow().is_none());
+    assert!(pmu_handle_if_halted(&mut io, 0));
+    assert_eq!(*io.registers.icd_writes.borrow(), [0x1508, 0x1408, 0x0e08]);
+    POWER_LOGS.with(|logs| {
+        assert_eq!(logs.borrow().as_slice(), &[(6, 0x0002_3695, 0xff00, 0x42)]);
+    });
 
     // Post-retirement Ack error on a fresh transport resets backoff (`answered=true`).
     let state2 = State::default();
@@ -693,6 +985,68 @@ fn pacing_and_halt_margins_preserved_across_pre_and_post_retirement_errors() {
     let (_, answered2) = runtime_pmu_volt_ask(&mut io2, 0, Some(800_000), 850_000);
     assert!(answered2);
     assert!(!io2.held());
+
+    reset_logs();
+    io2.state.transport.borrow_mut().mark_failed();
+    *io2.state.status_shape.borrow_mut() = Some((1, 2));
+    io2.registers.cpuctl.set(0xbad0_0010);
+    assert!(!pmu_handle_if_halted(&mut io2, 0));
+    assert!(io2.state.transport.borrow().has_failed());
+    assert!(!io2.state.transport.borrow().is_falcon_halted());
+    assert_eq!(*io2.state.status_shape.borrow(), Some((1, 2)));
+
+    io2.registers.cpuctl.set(0x10);
+    assert!(pmu_handle_if_halted(&mut io2, 0));
+    assert!(io2.state.transport.borrow().has_failed());
+    assert!(io2.state.transport.borrow().is_falcon_halted());
+    assert!(io2.state.status_shape.borrow().is_none());
+    assert!(io2.registers.icd_writes.borrow().is_empty());
+    POWER_LOGS.with(|logs| assert!(logs.borrow().is_empty()));
+}
+
+#[test]
+fn pmgr_startup_requires_readable_copy_out_sample() {
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    state
+        .power_req_buf
+        .borrow_mut()
+        .resize(gv100_pmu_tables::REQUEST_MAX, 0);
+    let sets = gv100_pmu_tables::GROUPS.len() as u32;
+    *state.budget.borrow_mut() = Some(17);
+    *state.status_shape.borrow_mut() = None;
+    reset_logs();
+
+    // The model answers the COPY_OUT and leaves the zero-filled record readable.
+    runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
+    assert_eq!(*state.status_shape.borrow(), Some((1, 1)));
+    assert_eq!(io.posts.len(), 3);
+    assert_eq!(*state.budget.borrow(), Some(17));
+    POWER_LOGS.with(|logs| {
+        let logs = logs.borrow();
+        assert!(logs.contains(&(5, sets + 1, 0, 0)));
+        assert_eq!(logs.last(), Some(&(7, sets + 3, 0, 0)));
+    });
+
+    *state.status_shape.borrow_mut() = None;
+    io.copy_out_read_fails = true;
+    reset_logs();
+    runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
+
+    assert_eq!(*state.status_shape.borrow(), None);
+    assert_eq!(*state.budget.borrow(), Some(17));
+    assert_eq!(io.posts.len(), 4);
+    assert_eq!(io.regs[&MSGQ_HEAD], io.regs[&MSGQ_TAIL]);
+    assert!(!state.transport.borrow().has_failed());
+    assert_eq!(pmu_power_read(&mut io), None);
+    assert_eq!(io.posts.len(), 4);
+    POWER_LOGS.with(|logs| {
+        assert_eq!(
+            logs.borrow().as_slice(),
+            &[(4, sets + 1, 0, 0), (8, 0xffff, 0, 0), (7, sets, 0, 0)]
+        );
+    });
 }
 
 #[test]
@@ -721,5 +1075,287 @@ fn answered_fw_errors_and_pre_publication_failures_do_not_hold_surface() {
         assert_eq!(st_ok, 0, "mode {mode:?}");
         assert!(rail_ok.is_some(), "mode {mode:?}");
         assert_eq!(io.status_bytes_written(), SIZE as usize + HDR);
+    }
+}
+
+const RAIL_SET: FixedSurface = FixedSurface::VoltRailSet;
+const RAIL_SET_TIMEOUTS: [(usize, u32); 2] = [(1, 0x6500), (2, 0x0400_6500)];
+
+fn with_rail_set_mode(ordinal: usize, mode: Mode, test: impl FnOnce(&mut PmuIo<'_, '_>)) {
+    reset_logs();
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    io.rail_set_mode = Some((ordinal, mode));
+    test(&mut io);
+}
+
+fn assert_without_bar2_or_posts<T: std::fmt::Debug + PartialEq>(
+    io: &mut PmuIo<'_, '_>,
+    call: impl FnOnce(&mut PmuIo<'_, '_>) -> T,
+    expected: T,
+    passes: usize,
+) {
+    let before = (io.bar2_bytes_written, io.posts.len(), io.interrupt_passes);
+    let result = call(io);
+    assert_eq!(io.bar2_bytes_written, before.0, "BAR2 writes on refusal");
+    assert_eq!(io.posts.len(), before.1);
+    assert_eq!(io.interrupt_passes - before.2, passes, "interrupt passes");
+    assert_eq!(result, expected);
+}
+
+#[test]
+fn silent_rail_sets_refuse_before_staging_until_exact_late_reply() {
+    for (ordinal, diag) in RAIL_SET_TIMEOUTS {
+        with_rail_set_mode(ordinal, Mode::Silent, |io| {
+            assert_eq!(runtime_pmu_volt_load(io, None), (0x65, diag));
+            assert_eq!(io.posts.len(), 3 + ordinal);
+            assert_eq!(io.rail_set_posts.len(), ordinal);
+            let owner = io.rail_set_posts[ordinal - 1];
+            assert!(io.surface_held(RAIL_SET), "SET {ordinal}");
+            let retry = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_load(io, Some(725_000));
+
+            assert_without_bar2_or_posts(io, retry, (0x63, 0x6300), 1);
+            assert_without_bar2_or_posts(
+                io,
+                |io| runtime_pmu_volt_restore_to(io, 800_000, 725_000, false),
+                Err(800_000),
+                1,
+            );
+
+            // STATUS is independent, including retirement of its own silent request.
+            let (command_before, rail_before) =
+                (io.command_bytes_written, io.rail_set_bytes_written);
+            let (st, status) = runtime_pmu_volt_rail_status(io, 0);
+            assert_eq!(st, 0);
+            assert_eq!(
+                status.map(|r| (r.cur_uv, r.max_limit_uv)),
+                Some((800_000, 875_000))
+            );
+            assert_eq!(
+                io.command_bytes_written - command_before,
+                COMMAND_ELEMENT as usize
+            );
+            assert_eq!(io.rail_set_bytes_written, rail_before);
+            assert!(io.surface_held(RAIL_SET));
+            io.mode = Mode::Silent;
+            assert_eq!(runtime_pmu_volt_rail_status(io, 0).0, 0x65);
+            assert!(io.held());
+            let foreign = io.posts.last().unwrap().seq;
+            assert_ne!(foreign, owner);
+            io.mode = Mode::AutoReply;
+            io.enqueue_reply(foreign);
+            assert_without_bar2_or_posts(io, retry, (0x63, 0x6300), 1);
+            assert!(!io.held());
+            assert!(io.surface_held(RAIL_SET));
+
+            let mut corrupt = io.reply_frame(owner);
+            corrupt[0xe] ^= 0xff;
+            io.enqueue_raw(&corrupt);
+            assert_without_bar2_or_posts(io, retry, (0xc0, 0xc000), 1);
+            assert_eq!(io.regs[&MSGQ_HEAD], io.regs[&MSGQ_TAIL]);
+            assert!(io.surface_held(RAIL_SET));
+
+            // A queued matching reply makes validation order observable.
+            io.enqueue_reply(owner);
+            let valid_pwm = io.registers.pwm0.replace(0);
+            assert_without_bar2_or_posts(io, retry, (0x80, 0x80), 0);
+            assert!(io.surface_held(RAIL_SET));
+            io.registers.pwm0.set(valid_pwm);
+
+            let posts_before = io.posts.len();
+            assert_eq!(retry(io), (0, 0));
+            assert_eq!(io.posts.len() - posts_before, 7);
+            assert_eq!(io.rail_set_posts.len(), ordinal + 2);
+            assert!(io.rail_set_bytes_written > rail_before);
+            assert!(!io.surface_held(RAIL_SET));
+        });
+    }
+}
+
+#[test]
+fn completed_rail_set_timeout_status_allows_retry_with_status_surface_held() {
+    for (ordinal, diag) in RAIL_SET_TIMEOUTS {
+        with_rail_set_mode(ordinal, Mode::Fw(4), |io| {
+            io.mode = Mode::Silent;
+            assert_eq!(runtime_pmu_volt_rail_status(io, 0).0, 0x65);
+            assert!(io.held());
+            io.mode = Mode::AutoReply;
+
+            assert_eq!(runtime_pmu_volt_load(io, None), (0x65, diag));
+            assert_eq!(io.rail_set_posts.len(), ordinal);
+            assert!(!io.surface_held(RAIL_SET));
+            assert_eq!(runtime_pmu_volt_load(io, None), (0, 0));
+            assert_eq!(io.rail_set_posts.len(), ordinal + 2);
+            assert!(io.held());
+        });
+    }
+}
+
+#[test]
+fn pmgr_timeout_disables_polling_without_retiring_voltage_status() {
+    reset_logs();
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    state
+        .power_req_buf
+        .borrow_mut()
+        .resize(gv100_pmu_tables::REQUEST_MAX, 0);
+    *state.budget.borrow_mut() = Some(17);
+
+    io.mode = Mode::Silent;
+    assert_eq!(
+        runtime_pmu_volt_rail_status(&mut io, 0).0,
+        pmu_fbq::TIMEOUT.0
+    );
+    assert!(io.held());
+    let voltage_seq = io.posts[0].seq;
+
+    *state.status_shape.borrow_mut() = None;
+    io.mode = Mode::AutoReply;
+    runtime_pmu_power_poll_status(&mut io, 1, 1, gv100_pmu_tables::GROUPS.len() as u32);
+    assert_eq!(*state.status_shape.borrow(), Some((1, 1)));
+    assert_eq!(io.posts.len(), 4);
+    assert_eq!(*state.budget.borrow(), Some(17));
+
+    io.mode = Mode::Silent;
+    assert_eq!(pmu_power_read(&mut io), None);
+    assert_eq!(*state.status_shape.borrow(), None);
+    assert_eq!(*state.budget.borrow(), Some(17));
+    assert_eq!(io.posts.len(), 5);
+    let copy_out = [
+        0x18,
+        pmu_volt::FUNC_BOARDOBJ_GRP_CMD,
+        gv100_pmu_tables::COPY_OUT.class,
+        1,
+    ];
+    for post in &io.posts[1..] {
+        assert_eq!(post.command, copy_out, "PMGR sequence {}", post.seq);
+    }
+    let pmgr_seq = io.posts[4].seq;
+    assert_ne!(pmgr_seq, voltage_seq);
+
+    io.mode = Mode::AutoReply;
+    assert_eq!(pmu_power_read(&mut io), None);
+    assert_eq!(io.posts.len(), 5);
+    assert!(!state.transport.borrow().has_failed());
+    POWER_LOGS.with(|logs| {
+        let logs = logs.borrow();
+        let mut failures = logs.iter().filter(|entry| entry.0 == 8);
+        assert_eq!(failures.next(), Some(&(8, pmu_fbq::TIMEOUT.0, 0, 0)));
+        assert_eq!(failures.next(), None);
+    });
+
+    io.rail_writes.clear();
+    for status in [pmu_fbq::STATE_IN_USE.0, 0x80 | pmu_fbq::NOT_SUPPORTED.0] {
+        io.enqueue_reply(pmgr_seq);
+        assert_eq!(runtime_pmu_volt_rail_status(&mut io, 0).0, status);
+        assert_eq!(io.regs[&MSGQ_HEAD], io.regs[&MSGQ_TAIL]);
+        assert!(io.held());
+    }
+    assert_eq!(io.status_bytes_written(), 0);
+    assert_eq!(io.posts.len(), 5);
+
+    io.enqueue_reply(voltage_seq);
+    assert_eq!(runtime_pmu_volt_rail_status(&mut io, 0).0, 0);
+    assert!(!io.held());
+}
+
+#[test]
+fn vid_pair_reads_both_words_in_order_on_error() {
+    let mut regs = Reg {
+        fail_read: Some(VID0_PWM_0),
+        ..Reg::default()
+    };
+    assert_eq!(read_vid0_pwm_pair(&mut regs), (u32::MAX, 0x43));
+    assert_eq!(regs.pwm_reads, [VID0_PWM_0, VID0_PWM_1]);
+}
+
+#[test]
+fn voltage_load_validates_pwm_before_service_and_after_retirement() {
+    let load = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_load(io, None);
+    for live in [false, true] {
+        for duty in [0, 160] {
+            with_rail_set_mode(1, Mode::Silent, |io| {
+                if live {
+                    io.mode = Mode::Silent;
+                    let mut rpc = [0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE];
+                    pmu_volt::init_volt_set_voltage_rpc(
+                        &mut rpc,
+                        pmu_volt::VOLT_CLIENT_PERF_CORE_VF_SEQ,
+                        0,
+                        825_000,
+                    );
+                    let tr = &mut *io.state.transport.borrow_mut();
+                    assert_eq!(tr.execute(io, &mut rpc), Ok(pmu_fbq::TIMEOUT));
+                    assert!(tr.has_unretired_voltage_set());
+                } else {
+                    assert_eq!(load(io), (0x65, 0x6500));
+                    assert!(io.surface_held(RAIL_SET));
+                }
+                io.rail_set_mode = None;
+                io.mode = Mode::AutoReply;
+                assert_without_bar2_or_posts(io, load, (0x63, 0x6300), 1);
+                io.enqueue_reply(io.posts.last().unwrap().seq);
+
+                // This reply must remain queued across all entry paths until PWM is valid.
+                let tail = io.regs[&MSGQ_TAIL];
+                io.registers.pwm0.set(0);
+                assert_without_bar2_or_posts(io, load, (0x80, 0x80), 0);
+                assert_without_bar2_or_posts(
+                    io,
+                    |io| runtime_pmu_volt_init_and_scale(io, 825_000).loaded,
+                    false,
+                    0,
+                );
+                assert_eq!(scale_logs().last().unwrap().0, 0x80);
+                assert_without_bar2_or_posts(
+                    io,
+                    |io| runtime_pmu_volt_restore_to(io, 825_000, 750_000, false),
+                    Err(825_000),
+                    0,
+                );
+                assert_eq!(io.regs[&MSGQ_TAIL], tail);
+                assert_ne!(io.regs[&MSGQ_HEAD], tail);
+
+                io.registers.pwm0.set(160);
+                io.registers.pwm_reads.clear();
+                io.pwm_on_message = Some((320, duty));
+                if duty == 0 {
+                    assert_without_bar2_or_posts(io, load, (0x80, 0x80), 1);
+                } else {
+                    let before = (io.posts.len(), io.interrupt_passes);
+                    assert_eq!(load(io), (0, 0));
+                    assert_eq!(io.posts.len() - before.0, 7);
+                    assert_eq!(io.interrupt_passes - before.1, 8);
+                    // Firmware payload fields for VOLT_DEVICE_PWM.rawPeriod and VOLT_RAIL.bootVoltageuV.
+                    let device =
+                        pmu_volt::SS_OFF_VOLT_DEVICE_SET as usize + pmu_volt::VOLT_DEVICE_HDR_BYTES;
+                    let rail =
+                        pmu_volt::SS_OFF_VOLT_RAIL_SET as usize + pmu_volt::VOLT_RAIL_HDR_BYTES;
+                    assert_eq!(nv_rs_core::le::idx::u32(&io.surface, device + 0x1c), 320);
+                    assert_eq!(nv_rs_core::le::idx::u32(&io.surface, rail + 0x38), 800_000);
+                }
+                assert_eq!(
+                    io.registers.pwm_reads,
+                    [VID0_PWM_0, VID0_PWM_1, VID0_PWM_0, VID0_PWM_1],
+                );
+                assert_eq!(io.regs[&MSGQ_HEAD], io.regs[&MSGQ_TAIL]);
+                assert!(!io
+                    .state
+                    .transport
+                    .borrow()
+                    .has_unretired_voltage_mutation_or_rail_set());
+
+                if duty != 0 {
+                    io.registers.pwm_reads.clear();
+                    let passes = io.interrupt_passes;
+                    assert_eq!(load(io), (0, 0));
+                    assert_eq!(io.interrupt_passes - passes, 7);
+                    assert_eq!(io.registers.pwm_reads, [VID0_PWM_0, VID0_PWM_1]);
+                }
+            });
+        }
     }
 }
