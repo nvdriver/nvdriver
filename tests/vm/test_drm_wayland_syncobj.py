@@ -2771,6 +2771,7 @@ int run_tests(void) {
         )
         harness = (
             r"""
+#define _POSIX_C_SOURCE 200809L
 #include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -2778,7 +2779,7 @@ int run_tests(void) {
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
+#include <time.h>
 
 typedef uint8_t u8;
 typedef uint32_t u32;
@@ -2805,10 +2806,17 @@ static inline void mutex_destroy(struct mutex *l) { pthread_mutex_destroy(&l->m)
 static inline void mutex_lock(struct mutex *l) { pthread_mutex_lock(&l->m); }
 static inline void mutex_unlock(struct mutex *l) { pthread_mutex_unlock(&l->m); }
 
-typedef struct { pthread_mutex_t m; pthread_cond_t c; } wait_queue_head_t;
+typedef struct {
+    pthread_mutex_t m;
+    pthread_cond_t c;
+    pthread_cond_t waiting_c;
+    unsigned int waiters;
+} wait_queue_head_t;
 static wait_queue_head_t nv_rs_fbdev_vmap_wq = {
     .m = PTHREAD_MUTEX_INITIALIZER,
     .c = PTHREAD_COND_INITIALIZER,
+    .waiting_c = PTHREAD_COND_INITIALIZER,
+    .waiters = 0U,
 };
 #define wake_up_all(wq) do { \
     pthread_mutex_lock(&(wq)->m); \
@@ -2817,8 +2825,12 @@ static wait_queue_head_t nv_rs_fbdev_vmap_wq = {
 } while (0)
 #define wait_event(wq, cond) do { \
     pthread_mutex_lock(&(wq).m); \
-    while (!(cond)) \
+    while (!(cond)) { \
+        (wq).waiters++; \
+        pthread_cond_broadcast(&(wq).waiting_c); \
         pthread_cond_wait(&(wq).c, &(wq).m); \
+        (wq).waiters--; \
+    } \
     pthread_mutex_unlock(&(wq).m); \
 } while (0)
 
@@ -2897,6 +2909,9 @@ static int prime_export_calls = 0;
 static struct dma_buf mock_dmabuf = { .dummy = 1 };
 static bool mock_bar1_exhausted_first_try = false;
 static bool mock_dynamic_bar1 = false;
+static bool mock_first_alloc_enomem = false;
+static struct page mock_page_obj;
+static struct page *mock_pages_arr[1] = { &mock_page_obj };
 static u32 create_calls = 0;
 static u32 last_create_flags[4];
 static bool last_create_fbdev[4];
@@ -2949,15 +2964,22 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext(
         last_create_fbdev[create_calls] = is_fbdev_client;
     }
     create_calls++;
+    if (mock_first_alloc_enomem && flags == 0U) {
+        free(m);
+        free(g);
+        return ERR_PTR(-ENOMEM);
+    }
     mutex_init(&m->bar1_lock);
     m->size = size;
     m->page_count = (u32)(size >> 12);
     if (mock_bar1_exhausted_first_try && flags == 0U) {
         /* Simulate BAR1-exhausted fallback to non-contiguous sysmem without ctxdma. */
         m->is_vidmem = 0;
+        m->pages = mock_pages_arr;
         m->rm_ctxdma_handle = 0U;
     } else if (flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) {
         m->is_vidmem = 0;
+        m->pages = mock_pages_arr;
         m->rm_ctxdma_handle = 0x80091U;
     } else {
         m->is_vidmem = 1;
@@ -3082,9 +3104,19 @@ int run_fbdev_ttm_tests(void) {
     memset(&rarg, 0, sizeof(rarg));
     rarg.gem = fb_gem;
     if (pthread_create(&th, NULL, revoke_worker, &rarg) != 0) return 18;
-    while (!rarg.revoke_started)
-        usleep(1000);
-    usleep(10000);
+    {
+        struct timespec ts;
+        int wait_rc = 0;
+
+        if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 18;
+        ts.tv_sec += 5;
+        pthread_mutex_lock(&nv_rs_fbdev_vmap_wq.m);
+        while (nv_rs_fbdev_vmap_wq.waiters == 0U && wait_rc == 0)
+            wait_rc = pthread_cond_timedwait(&nv_rs_fbdev_vmap_wq.waiting_c,
+                                             &nv_rs_fbdev_vmap_wq.m, &ts);
+        pthread_mutex_unlock(&nv_rs_fbdev_vmap_wq.m);
+        if (wait_rc != 0) return 19;
+    }
     if (rarg.revoke_finished || iounmap_calls != 0) return 19;
     nv_rs_gem_vunmap(&fb_gem->base, &map1);
     pthread_join(th, NULL);
@@ -3094,7 +3126,8 @@ int run_fbdev_ttm_tests(void) {
     drm_gem_object_put(&fb_gem->base);
     if (iounmap_calls != 1) return 23;
 
-    /* 6. Pre-C9 BAR1-exhausted fallback retries with NV_RS_KMS_ALLOC_FORCE_SYSMEM. */
+    /* 6. Pre-C9 BAR1-exhausted fallback retries with NV_RS_KMS_ALLOC_FORCE_SYSMEM
+     *    and preserves the fbdev PRIME export restriction + page-backed vmap. */
     create_calls = 0;
     mock_bar1_exhausted_first_try = true;
     memset(&args, 0, sizeof(args));
@@ -3106,12 +3139,17 @@ int run_fbdev_ttm_tests(void) {
     fb_gem = last_created_gem;
     if (!fb_gem || create_calls != 2) return 25;
     if (last_create_flags[0] != 0U || !last_create_fbdev[0]) return 26;
-    if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || last_create_fbdev[1])
+    if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || !last_create_fbdev[1])
         return 27;
+    if (PTR_ERR(nv_rs_gem_prime_export(&fb_gem->base, 0)) != -EOPNOTSUPP) return 27;
+    memset(&map1, 0, sizeof(map1));
+    if (nv_rs_gem_vmap_locked(fb_gem, &map1) != 0 || map1.is_iomem || !map1.vaddr)
+        return 27;
+    nv_rs_gem_vunmap(&fb_gem->base, &map1);
     drm_gem_object_put(&fb_gem->base);
 
     /* 7. A dynamic BAR1 window goes at suspend and is not mapped again: the
-     *    in-kernel client's buffer is re-made in system memory. */
+     *    in-kernel client's buffer is re-made in system memory and remains non-exportable. */
     create_calls = 0;
     mock_dynamic_bar1 = true;
     memset(&args, 0, sizeof(args));
@@ -3121,9 +3159,10 @@ int run_fbdev_ttm_tests(void) {
     if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 28;
     fb_gem = last_created_gem;
     if (!fb_gem || create_calls != 2) return 29;
-    if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || last_create_fbdev[1])
+    if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || !last_create_fbdev[1])
         return 30;
     if (fb_gem->kms_mem->is_vidmem) return 31;
+    if (PTR_ERR(nv_rs_gem_prime_export(&fb_gem->base, 0)) != -EOPNOTSUPP) return 31;
     drm_gem_object_put(&fb_gem->base);
     /*    A userspace dumb buffer keeps its video memory. */
     create_calls = 0;
@@ -3135,6 +3174,33 @@ int run_fbdev_ttm_tests(void) {
     mock_dynamic_bar1 = false;
     if (create_calls != 1 || !last_created_gem->kms_mem->is_vidmem) return 33;
     drm_gem_object_put(&last_created_gem->base);
+
+    /* 8. An initial -ENOMEM (e.g. VRAM-specific setup returning NULL) retries with
+     *    NV_RS_KMS_ALLOC_FORCE_SYSMEM for kernel clients, while userspace returns -ENOMEM. */
+    create_calls = 0;
+    mock_first_alloc_enomem = true;
+    memset(&args, 0, sizeof(args));
+    args.width = 1024;
+    args.height = 768;
+    args.bpp = 32;
+    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 34;
+    fb_gem = last_created_gem;
+    if (!fb_gem || create_calls != 2) return 35;
+    if (last_create_flags[0] != 0U || !last_create_fbdev[0]) return 36;
+    if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || !last_create_fbdev[1])
+        return 37;
+    if (fb_gem->kms_mem->is_vidmem) return 38;
+    if (PTR_ERR(nv_rs_gem_prime_export(&fb_gem->base, 0)) != -EOPNOTSUPP) return 39;
+    drm_gem_object_put(&fb_gem->base);
+
+    create_calls = 0;
+    memset(&args, 0, sizeof(args));
+    args.width = 1024;
+    args.height = 768;
+    args.bpp = 32;
+    if (nv_rs_dumb_create(&user_fp, &dev, &args) != -ENOMEM || create_calls != 1)
+        return 40;
+    mock_first_alloc_enomem = false;
     return 0;
 }
 """

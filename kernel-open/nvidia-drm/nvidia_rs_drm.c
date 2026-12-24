@@ -4025,22 +4025,26 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 		 * with synchronous drain on BAR1 revocation / GPU removal (#1525). */
 		nv_gem = nv_rs_gem_create_nvkms_ext(nv_dev, size, 0, 0, 0U,
 						    is_kernel_client);
-		if (is_kernel_client && !IS_ERR(nv_gem)) {
-			struct nv_rs_kms_device *kms;
-			bool needs_sysmem = false;
-			int idx;
+		if (is_kernel_client) {
+			bool retry_sysmem =
+				(IS_ERR(nv_gem) && PTR_ERR(nv_gem) == -ENOMEM);
 
-			kms = nv_rs_kms_enter(nv_dev, &idx);
-			if (kms && nv_gem->kms_mem)
-				needs_sysmem = nv_rs_fbdev_mem_needs_sysmem(
-					nv_dev, nv_gem->kms_mem);
-			nv_rs_kms_exit(idx);
-			if (needs_sysmem) {
-				drm_gem_object_put(&nv_gem->base);
+			if (!IS_ERR(nv_gem)) {
+				struct nv_rs_kms_device *kms;
+				int idx;
+
+				kms = nv_rs_kms_enter(nv_dev, &idx);
+				if (kms && nv_gem->kms_mem)
+					retry_sysmem = nv_rs_fbdev_mem_needs_sysmem(
+						nv_dev, nv_gem->kms_mem);
+				nv_rs_kms_exit(idx);
+				if (retry_sysmem)
+					drm_gem_object_put(&nv_gem->base);
+			}
+			if (retry_sysmem)
 				nv_gem = nv_rs_gem_create_nvkms_ext(
 					nv_dev, size, 0, 0,
-					NV_RS_KMS_ALLOC_FORCE_SYSMEM, false);
-			}
+					NV_RS_KMS_ALLOC_FORCE_SYSMEM, true);
 		}
 #else
 		/* Pre-drm_fbdev_ttm generic helpers keep a persistent vmap pointer;
@@ -4048,7 +4052,7 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 		nv_gem = nv_rs_gem_create_nvkms_ext(
 			nv_dev, size, 0, 0,
 			is_kernel_client ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U,
-			false);
+			is_kernel_client);
 #endif
 	}
 	if (IS_ERR(nv_gem))
