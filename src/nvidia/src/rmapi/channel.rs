@@ -2612,7 +2612,13 @@ impl<A: RmAlloc> Table<A> {
 
     /// The group ids that [`Self::allocate_group_id`] does not give out now. Stock counts the
     /// same bitmap for 0x20801108 (`_nv057760rm`); a channel without a group has its own there.
+    ///
+    /// The ids are those below `kernel.channels`. Without a running engine there are none, and 0 are
+    /// in use, whatever the table still holds; the engine that starts again finds them in use.
     pub fn group_ids_in_use(&self, gpu: u32, kernel: &KernelIds) -> u32 {
+        if kernel.channels == 0 {
+            return 0;
+        }
         let live = |id: u32| {
             let mut groups = self.groups.iter().flatten();
             groups.any(|group| group.gpu == gpu && group.id == id)
@@ -3860,7 +3866,7 @@ impl<A: RmAlloc> Table<A> {
         if !(request.class_on)(request.class, descriptor) {
             return status::INVALID_CLASS;
         }
-        // GM107 and GP104 advertise these classes, but have no supported video constructor.
+        // GM107 and GP10x advertise these classes, but have no supported video constructor.
         if matches!(
             request.class,
             CLASS_NVDEC_GM107 | CLASS_NVENC_GM107 | CLASS_NVDEC_GP104 | CLASS_NVENC_GP104

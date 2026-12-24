@@ -304,23 +304,49 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
         &self.block[BLOCK_HEADER as usize..]
     }
 
+    /// Reads and validates one area header. `None` means a PROM read failed; `Some(None)` means
+    /// this candidate is malformed. A scan must stop on read failure but continue past invalid
+    /// headers, while a caller-located area rejects either result.
+    fn area_header_size(&mut self, base: u32, expected_size: Option<u32>) -> Option<Option<u32>> {
+        if expected_size.is_some_and(|size| !area_bounds_valid(base, size)) {
+            return Some(None);
+        }
+        if self.word(base)? != MAGIC || self.word(base + 4)? != 2 {
+            return Some(None);
+        }
+        let size = self.word(base + 8)?;
+        if !area_bounds_valid(base, size) || expected_size.is_some_and(|expected| expected != size)
+        {
+            return Some(None);
+        }
+        Some(Some(size))
+    }
+
     /// Looks for the area header on a block boundary.
     fn find_area(&mut self) -> Option<(u32, u32)> {
         let mut off = 0u32;
         while off + BLOCK <= PROM_WINDOW {
-            if self.word(off)? == MAGIC && self.word(off + 4)? == 2 {
-                let size = self.word(off + 8)?;
-                if size % BLOCK == 0
-                    && (2 * BLOCK..=MAX_AREA).contains(&size)
-                    && off + size <= PROM_WINDOW
-                {
-                    return Some((off, size));
-                }
+            if let Some(size) = self.area_header_size(off, None)? {
+                return Some((off, size));
             }
             off += BLOCK;
         }
         None
     }
+
+    /// Validates a caller located area without scanning the PROM window.
+    fn validate_area(&mut self, base: u32, expected_size: u32) -> Option<(u32, u32)> {
+        self.area_header_size(base, Some(expected_size))??;
+        Some((base, expected_size))
+    }
+}
+
+/// The shared geometry rule for scanned and caller-located areas.
+fn area_bounds_valid(base: u32, size: u32) -> bool {
+    base.is_multiple_of(BLOCK)
+        && size.is_multiple_of(BLOCK)
+        && (2 * BLOCK..=MAX_AREA).contains(&size)
+        && base.checked_add(size).is_some_and(|end| end <= PROM_WINDOW)
 }
 
 /// Picks the newest current chunk per offset for `tag`, keeping only blocks that
@@ -560,6 +586,26 @@ pub fn read_into(rd32: impl FnMut(u64) -> Option<u32>, out: &mut Gp100InfoRom) -
     true
 }
 
+/// Reads a caller-located GP100/GV100 InfoROM area after checking its JFFS header.
+/// The supplied offset and size are PROM-window relative. No other area is scanned.
+pub fn read_at_into(
+    rd32: impl FnMut(u64) -> Option<u32>,
+    area: u32,
+    size: u32,
+    out: &mut Gp100InfoRom,
+) -> bool {
+    out.clear();
+    let mut prom = Prom::new(rd32);
+    let read = prom
+        .validate_area(area, size)
+        .and_then(|(base, size)| read_objects(&mut prom, base, size, out));
+    if read.is_none() {
+        out.clear();
+        return false;
+    }
+    true
+}
+
 /// [`read_into`] without the final clear: `None` when the area is not found or a
 /// read before the last step fails. `Some(false)` from `assemble` is a complete but invalid object, and
 /// the read goes on after it.
@@ -568,6 +614,16 @@ fn read_area<F: FnMut(u64) -> Option<u32>>(
     out: &mut Gp100InfoRom,
 ) -> Option<()> {
     let (base, size) = prom.find_area()?;
+    read_objects(prom, base, size, out)
+}
+
+/// Reads the objects of an area whose header the caller has validated. The header is not read again.
+fn read_objects<F: FnMut(u64) -> Option<u32>>(
+    prom: &mut Prom<F>,
+    base: u32,
+    size: u32,
+    out: &mut Gp100InfoRom,
+) -> Option<()> {
     out.found = true;
     out.area = base;
     out.area_size = size;
@@ -588,7 +644,27 @@ fn read_area<F: FnMut(u64) -> Option<u32>>(
 mod tests {
     extern crate std;
     use super::*;
+    use crate::gpu::registers::RegisterIo;
+    use nv_rs_abi::NvStatus;
     use std::vec::Vec;
+
+    struct ReadOnlyImage<'a> {
+        bytes: &'a [u8],
+        writes: usize,
+    }
+
+    impl RegisterIo for ReadOnlyImage<'_> {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            let at = offset.checked_sub(PROM_BASE as u32).ok_or(NvStatus(0x25))? as usize;
+            let bytes = self.bytes.get(at..at + 4).ok_or(NvStatus(0x25))?;
+            Ok(crate::le::u32(bytes, 0))
+        }
+
+        fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), NvStatus> {
+            self.writes += 1;
+            Err(NvStatus(0x56))
+        }
+    }
 
     /// A synthetic PROM window with an area at `base` (no real card data).
     struct Image {
@@ -653,6 +729,22 @@ mod tests {
             );
             out
         }
+
+        fn read_at(&self, base: usize, size: u32) -> Gp100InfoRom {
+            let mut out = Gp100InfoRom::EMPTY;
+            let mut io = ReadOnlyImage {
+                bytes: &self.bytes,
+                writes: 0,
+            };
+            read_at_into(
+                |addr| io.read32(addr as u32).ok(),
+                base as u32,
+                size,
+                &mut out,
+            );
+            assert_eq!(io.writes, 0);
+            out
+        }
     }
 
     fn object(tag: &[u8; 3], version: u8, sub: u8, size: usize) -> Vec<u8> {
@@ -707,6 +799,74 @@ mod tests {
         assert_eq!(ir.object_version(b"EEN"), Some((1, 0)));
         assert_eq!(ir.object_version(b"IMG"), Some((1, 0)));
         assert_eq!(ir.object_version(b"PWR"), None);
+    }
+
+    #[test]
+    fn reads_a_located_area_and_rejects_bad_headers_without_scanning() {
+        let im = standard(0x3_9600);
+        let ir = im.read_at(0x3_9600, 0x8000);
+        assert!(ir.found);
+        assert_eq!((ir.area, ir.area_size), (0x3_9600, 0x8000));
+        assert_eq!(ir.object_version(b"ECC"), Some((4, 1)));
+        let mut image_version = [0; 16];
+        assert!(ir.image_version_into(&mut image_version));
+        assert_eq!(&image_version, b"T000.0000.00.01\0");
+        assert_eq!(&ir.obd().unwrap()[79..86], b"900-TST");
+
+        let mut bad_magic = standard(0x3_9600);
+        bad_magic.bytes[0x3_9600] = 0;
+        assert!(!bad_magic.read_at(0x3_9600, 0x8000).found);
+
+        let wrong_size = standard(0x3_9600).read_at(0x3_9600, 0x4000);
+        assert!(!wrong_size.found);
+
+        let truncated = standard(0x3_9600);
+        let mut out = Gp100InfoRom::EMPTY;
+        let end = 0x3_9600 + 0x7f84;
+        assert!(!read_at_into(
+            |addr| {
+                let at = (addr - PROM_BASE) as usize;
+                truncated
+                    .bytes
+                    .get(at..at + 4)
+                    .filter(|_| at + 4 <= end)
+                    .map(|bytes| crate::le::u32(bytes, 0))
+            },
+            0x3_9600,
+            0x8000,
+            &mut out,
+        ));
+        assert_eq!(out, Gp100InfoRom::EMPTY);
+    }
+
+    /// A scan uses the header that it validated: a second sample of it, which could fail alone, is
+    /// not a condition for the board data.
+    #[test]
+    fn a_scan_does_not_need_a_second_header_read() {
+        const AREA: usize = 0x2_0000;
+        let im = standard(AREA);
+        let expected = im.read();
+        assert!(expected.obd().is_some());
+        for word in [0, 4, 8] {
+            for second in [None, Some(0xbadf_5040)] {
+                let header = PROM_BASE + AREA as u64 + word;
+                let mut samples = 0;
+                let mut out = Gp100InfoRom::EMPTY;
+                let found = read_into(
+                    |addr| {
+                        samples += u32::from(addr == header);
+                        if addr == header && samples > 1 {
+                            second
+                        } else {
+                            im.dword(addr)
+                        }
+                    },
+                    &mut out,
+                );
+                assert!(found, "header word {word}, second sample {second:x?}");
+                assert_eq!(out, expected);
+            }
+        }
     }
 
     #[test]
