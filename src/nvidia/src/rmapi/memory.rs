@@ -2357,6 +2357,11 @@ pub const CAP_MINOR_MIG_MONITOR: u32 = 2;
 /// The operating-system side of memory objects: the functions of the open kernel interface
 /// layer the original calls on these paths, plus the two hardware operations of this slice.
 pub trait OsMemory {
+    /// The effective uid of the calling process (`os_get_euid`), [`crate::rmapi::server::NO_EUID`] when not known.
+    fn current_euid(&self) -> u32 {
+        crate::rmapi::server::NO_EUID
+    }
+
     /// Reserve the shared spill budget and DMA-map all pages before publication.
     fn alloc_gtt_pages(&mut self, _gpu: u32, _count: u64) -> Result<OsToken, NvStatus> {
         Err(status::NO_MEMORY)

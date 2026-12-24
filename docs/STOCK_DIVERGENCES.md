@@ -1190,6 +1190,25 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/channel.rs` (`Table::channel_schedule`, comment `stock divergence SD-103`).
 - **Status:** open.
 
+### SD-115: share policies are evaluated as if MIG were off, and a kernel destination's token by its process alone
+- **Stock:** the share callback of a GpuResource (`gpuresShareCallback_IMPL`, gpu_resource.c:182-283) checks a
+  RS_SHARE_TYPE_SMC_PARTITION policy with MIG in use against the GPU instances of the source's and the destination's
+  devices. This includes the REQUIRE in the server's internal list (sharing.c:355-363), which then keeps a dup across
+  instances from every user client. An RS_SHARE_TYPE_OS_SECURITY_TOKEN policy with a kernel destination compares the
+  source token with the current task's (`cliresShareCallback_IMPL`, client_resource.c:187-216): its effective uid or its
+  process.
+- **nvdriver:** the resource server does not know whether MIG is in use. It evaluates SMC_PARTITION as stock does with
+  MIG off: a REQUIRE is met and any other SMC_PARTITION policy is a GPU one. A kernel destination (the UVM bridge, the
+  DRM fence import, modeset's requester check) is matched by the calling process only, because the check has no
+  effective uid of the caller.
+- **Why:** MIG partitions are managed in GSP-RM, and the share check runs without a view of them. The euid is taken
+  once, when a client is created (`OsMemory::current_euid`), not at each check.
+- **Stock's likely reason:** not applicable (the behaviour is stock's; nvdriver lacks the state).
+- **Suspect it when:** with MIG enabled, a dup between clients of different GPU instances succeeds. Or a kernel-side
+  user of an object shared by token, from another process of the same user, is refused.
+- **Code:** `src/nvidia/src/rmapi/server.rs` (`Server::share_callback`, comment `stock divergence SD-115`).
+- **Status:** open.
+
 ## Failed teardown
 
 ### SD-49: memory kept after an unconfirmed GSP-RM stop, freed only by a requested reset

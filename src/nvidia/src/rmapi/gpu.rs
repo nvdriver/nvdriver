@@ -13258,6 +13258,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             })
     }
 
+    fn caller_euid(&self) -> u32 {
+        self.os.current_euid()
+    }
     fn keeps_internal_child(&self, child: &ObjectRef) -> bool {
         // `kchangrpapiSetLegacyMode`'s shares: the group keeps them when the channel that made it legacy fails later
         child.class == channel::CLASS_SHARE
