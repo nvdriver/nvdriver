@@ -126,8 +126,11 @@ and `tools/vm/run_vfio_guest.py`). Find the GPU's PCI address and stop every pro
 
 ```sh
 lspci -nnD | grep -i nvidia
-fuser -v /dev/nvidia* /dev/dri/card* /dev/dri/renderD* 2>/dev/null
+sudo fuser -v /dev/nvidia* /dev/dri/card* /dev/dri/renderD*
 ```
+
+Without `sudo`, `fuser` misses the processes of other users. If it fails for any reason other than "no holders", do
+not unload.
 
 ---
 
@@ -146,8 +149,9 @@ signing, firmware copy, `MODPROBE_ARGS` persistence and `AUTOLOAD` behaviour are
 [docs/INSTALL.md](INSTALL.md) Step 4.
 
 - By default `./install.sh` runs in **trial mode**: it loads `nvidia_rs` for the current boot and does not
-  blacklist the stock driver, so a reboot returns to the stock `nvidia` driver. Use `AUTOLOAD=1 ./install.sh`
-  only on a dedicated machine whose bring-up you have verified; then rebuild the initramfs per INSTALL.md
+  blacklist the stock driver, so a reboot returns to the stock `nvidia` driver. Use `AUTOLOAD=1`
+  only on a dedicated machine whose bring-up you have verified, and repeat the same `MODPROBE_ARGS="..."` in that
+  command: each run rewrites the saved options, and without them `pci_target` is `*` and `driver_version` is `auto`; then rebuild the initramfs per INSTALL.md
   Step 5.
 - `uvm_sysfs_compat` (default `1`) exposes `/sys/module/nvidia_uvm` as a link to `/sys/module/nvidia_rs`
   when `nvidia_rs` owns the major-195 device nodes. CUDA userspace probes `/sys/module/nvidia_uvm/initstate`;
@@ -161,15 +165,22 @@ signing, firmware copy, `MODPROBE_ARGS` persistence and `AUTOLOAD` behaviour are
 
 First build `kernel-open/nvidia_rs.ko` with the build-only steps in
 [docs/INSTALL.md](INSTALL.md#option-b-build-only--safe-offline-verification-does-not-touch-your-running-gpu)
-(`cargo test --workspace --lib` and `make modules`); the manual load below needs that file. Then stop
-GPU users and unload the stock modules (`sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia`):
+(`cargo test --workspace --lib` and `make modules`); the manual load below needs that file. With Secure Boot
+on, sign the module with an enrolled key first ([docs/INSTALL.md](INSTALL.md) Step 3): the build-only steps do not,
+and the kernel refuses an unsigned module. Then stop the GPU users, pause udev so that it does not load the stock
+driver again, and swap the modules:
 
 ```sh
+sudo udevadm settle --timeout=10 && sudo udevadm control --stop-exec-queue
+sudo rmmod nvidia_uvm nvidia_drm nvidia_modeset nvidia
 sudo insmod kernel-open/nvidia_rs.ko \
   pci_target=0000:01:00.0 runtime_engines=1 ga10x_gsp=1 \
   driver_version=580.178.04 uvm_sysfs_compat=1
 sudo bash tools/bind_dev_nodes.sh --bind
+sudo udevadm control --start-exec-queue
 ```
+
+Run the last command after a failed step too: the queue is system-wide, and other devices wait for it.
 
 The bind step exposes nvdriver's device nodes under the standard `/dev/nvidia*` names that unmodified
 CUDA/NVML userspace opens, including `/dev/nvidia-uvm`; the `uvm_sysfs_compat` link alone only covers
@@ -212,7 +223,8 @@ find /dev -maxdepth 1 -type l \( -name nvidiactl -o -name nvidia-uvm -o -name nv
 The third check also covers `/dev/nvidia-caps`: `--unbind` removes the cap nodes inside it and then the
 directory itself, and both follow a symlink.
 Otherwise remove the device aliases, then the companion modules (`./install.sh` may have loaded DRM,
-modeset, peermem or bridge modules), then unbind and unload `nvidia_rs`:
+modeset, peermem or bridge modules), then unbind and unload `nvidia_rs`. Replace `0000:01:00.0` with the address the
+first check printed, and stop if the unbind fails:
 
 ```sh
 sudo bash tools/bind_dev_nodes.sh --unbind
