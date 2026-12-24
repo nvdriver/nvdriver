@@ -1,7 +1,8 @@
 """reload_stage1.sh installs and loads nvidia_rs.ko and the modeset bridge as a pair: a bridge that does not load
 against the core is refused before anything is replaced or torn down, both files are written before either replaces
-the installed one, and a failed teardown restores the bridge the surviving old core ran with. A running Stage 2 is
-restored only from installed modules that are the running builds (nv_rs_module_runs_file)."""
+the installed one and both are renamed into place as a pair (nv_rs_publish_pair), and a failed teardown restores the
+bridge the surviving old core ran with, which must be the running build. A running Stage 2 is restored only from
+installed modules that are the running builds (nv_rs_module_runs_file)."""
 from pathlib import Path
 import shutil
 import subprocess
@@ -85,6 +86,64 @@ class ModuleRunsFileTests(unittest.TestCase):
     def test_without_a_build_id_on_either_side_nothing_is_confirmed(self):
         self.assertEqual(self.runs("nvidia_rs_modeset", None), 1)
         self.assertEqual(self.runs("nvidia_rs_drm", "sha1"), 1)
+
+
+class PublishPairTests(unittest.TestCase):
+    """nv_rs_publish_pair: both staged copies renamed over their targets, or the previous pair left in place."""
+
+    def publish(self, first_old=b"old core", stage_first=True, stage_second=True):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            first, second = work / "nvidia_rs.ko", work / "nvidia_rs_modeset_bridge.ko"
+            if first_old is not None:
+                first.write_bytes(first_old)
+            second.write_bytes(b"old bridge")
+            if stage_first:
+                (work / ".nvidia_rs.ko.new").write_bytes(b"new core")
+            if stage_second:
+                (work / ".nvidia_rs_modeset_bridge.ko.new").write_bytes(b"new bridge")
+            script = (f"source {ROOT / 'tools/desktop_release.sh'}\n"
+                      f"rc=0; nv_rs_publish_pair {first} {second} 0644 || rc=$?; echo $rc\n")
+            result = subprocess.run(["bash", "-c", script], env={"PATH": "/usr/bin:/bin"},
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            files = {p.name: p.read_bytes() for p in work.iterdir()}
+            return int(result.stdout.split()[-1]), files
+
+    def test_both_files_are_replaced(self):
+        rc, files = self.publish()
+        self.assertEqual(rc, 0)
+        self.assertEqual(files, {"nvidia_rs.ko": b"new core", "nvidia_rs_modeset_bridge.ko": b"new bridge"})
+
+    def test_a_second_rename_that_fails_puts_the_previous_first_back(self):
+        rc, files = self.publish(stage_second=False)
+        self.assertEqual(rc, 1)
+        self.assertEqual(files, {"nvidia_rs.ko": b"old core", "nvidia_rs_modeset_bridge.ko": b"old bridge"})
+
+    def test_a_first_file_that_was_not_installed_goes_again(self):
+        rc, files = self.publish(first_old=None, stage_second=False)
+        self.assertEqual(rc, 1)
+        self.assertEqual(files, {"nvidia_rs_modeset_bridge.ko": b"old bridge"})
+
+    def test_a_first_rename_that_fails_changes_nothing(self):
+        rc, files = self.publish(stage_first=False)
+        self.assertEqual(rc, 1)
+        self.assertEqual(files, {"nvidia_rs.ko": b"old core", "nvidia_rs_modeset_bridge.ko": b"old bridge",
+                                 ".nvidia_rs_modeset_bridge.ko.new": b"new bridge"})
+
+    def test_the_reload_cleans_the_copies_beside_the_targets_on_exit(self):
+        source = (ROOT / "tools/reload_stage1.sh").read_text()
+        trap = source[source.index("trap 'rm -f -- "):]
+        trap = trap[:trap.index("EXIT")]
+        for path in ('nv_rs_staged "${MOD_DIR}/nvidia_rs.ko"', 'nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bridge.ko"',
+                     'nv_rs_pair_keep "${MOD_DIR}/nvidia_rs.ko"'):
+            self.assertIn(path, trap)
+
+    def test_the_reload_refuses_a_running_bridge_it_holds_no_copy_of(self):
+        source = (ROOT / "tools/reload_stage1.sh").read_text()
+        check = source.index('nv_rs_module_runs_file nvidia_rs_modeset_bridge "${OLD_BRIDGE_KO}"')
+        self.assertLess(check, source.index("nv_rs_finish_uninterrupted"))
+        self.assertGreater(check, source.index('OLD_BRIDGE_KO="${STAGE}/running/nvidia_rs_modeset_bridge.ko"'))
 
 
 class RestoreBridgeTests(unittest.TestCase):

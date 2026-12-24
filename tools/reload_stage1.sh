@@ -56,7 +56,11 @@ fi
 # this point must change neither what was checked nor what is installed, loaded or restored. nvidia_rs.ko and the
 # bridge come from the repository build when present (they replace the installed ones), else from the installed ones.
 STAGE="$(mktemp -d /run/nvidia-rs-reload.XXXXXX)"
-trap 'rm -rf -- "${STAGE}"; nv_rs_show_log' EXIT
+# The copies written beside the installed modules (nv_rs_staged, nv_rs_publish_pair's hard link) go on every exit too:
+# a failed write must not leave a finished copy filling the modules' filesystem. The desktop lock is held until the
+# trap has run.
+trap 'rm -f -- "$(nv_rs_staged "${MOD_DIR}/nvidia_rs.ko")" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bridge.ko")" \
+    "$(nv_rs_pair_keep "${MOD_DIR}/nvidia_rs.ko")"; rm -rf -- "${STAGE}"; nv_rs_show_log' EXIT
 stage_module() { # stage_module SRC: prints the private copy's path; fails when SRC is missing or cannot be copied
     if [ -z "$1" ] || [ ! -f "$1" ] || ! cp -- "$1" "${STAGE}/$(basename -- "$1")"; then
         echo "error: cannot copy ${1:-a required module}; nothing was replaced or torn down" >&2
@@ -80,6 +84,16 @@ if [ -f "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" ]; then
         echo "error: cannot copy ${MOD_DIR}/nvidia_rs_modeset_bridge.ko; nothing was replaced or torn down" >&2
         exit 1
     fi
+fi
+# That copy is only a recovery source when it is the bridge running now: after a reload whose teardown failed once the
+# pair was replaced, the installed bridge is the new one while the old core and bridge still run. Refused then, before
+# any change, rather than torn down without a bridge the old core is known to take back.
+if [ -d /sys/module/nvidia_rs ] && [ -d /sys/module/nvidia_rs_modeset_bridge ] &&
+    { [ -z "${OLD_BRIDGE_KO}" ] || ! nv_rs_module_runs_file nvidia_rs_modeset_bridge "${OLD_BRIDGE_KO}"; }; then
+    echo "error: the running nvidia_rs_modeset_bridge is not the installed" \
+        "${MOD_DIR}/nvidia_rs_modeset_bridge.ko (their build IDs differ or are unknown), so a failed teardown could not" \
+        "restore it. Boot the Stage 1 entry instead." >&2
+    exit 1
 fi
 # The installed Stage 2 modules (580): a failed teardown puts a running Stage 2 back from them.
 STAGE2_MODESET_KO=""
@@ -417,14 +431,20 @@ MASK
 nv_rs_finish_uninterrupted /run/nvidia-rs-reload.log || exit 1
 # The installed files are the verified copies, which are also the ones loaded below. They are a pair (checked above),
 # which the published Stage 1 entry loads at its next boot: both are written beside their targets first and only then
-# renamed over them, one right after the other, so a failed write leaves the old pair in place and no copy runs
-# between the two replacements.
+# renamed over them as a pair (nv_rs_publish_pair), so a failed write or rename leaves the old pair in place.
 install -d -m 0755 "${MOD_DIR}"
 install -m 0644 "${RS_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs.ko")"
 install -m 0644 "${BRIDGE_KO}" "$(nv_rs_staged "${MOD_DIR}/nvidia_rs_modeset_bridge.ko")"
-if ! nv_rs_publish "${MOD_DIR}/nvidia_rs.ko" 0644 || ! nv_rs_publish "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" 0644; then
-    echo "error: cannot rename the new modules into ${MOD_DIR}; nothing was torn down, but the installed pair may be" \
-        "incomplete: run the reload again" >&2
+PUBLISHED=0
+nv_rs_publish_pair "${MOD_DIR}/nvidia_rs.ko" "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" 0644 || PUBLISHED=$?
+if [ "${PUBLISHED}" -eq 1 ]; then
+    echo "error: cannot rename the new modules into ${MOD_DIR}; the installed pair is unchanged and nothing was torn" \
+        "down" >&2
+    exit 1
+elif [ "${PUBLISHED}" -ne 0 ]; then
+    echo "error: cannot rename the new modules into ${MOD_DIR}, and the previous nvidia_rs.ko could not be put back:" \
+        "${MOD_DIR} holds the new nvidia_rs.ko with the previous bridge, which the Stage 1 entry need not load." \
+        "Nothing was torn down; run the reload again, or tools/install_desktop_boot.sh, before rebooting" >&2
     exit 1
 fi
 

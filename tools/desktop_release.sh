@@ -561,6 +561,36 @@ nv_rs_publish() { # nv_rs_publish FILE MODE
     staged="$(nv_rs_staged "$1")"
     chmod "$2" "${staged}" && mv -fT -- "${staged}" "$1"
 }
+nv_rs_pair_keep() { # nv_rs_pair_keep FILE: where nv_rs_publish_pair keeps FILE's previous version
+    printf '%s/.%s.old\n' "$(dirname -- "$1")" "$(basename -- "$1")"
+}
+# nv_rs_publish_pair FIRST SECOND MODE: nv_rs_publish of both, as a pair. FIRST's previous file is kept as a hard link
+# beside it (no copy, no space) until SECOND is in place; when SECOND cannot be renamed, FIRST's previous file is put
+# back, or FIRST removed when it had none. 0: both replaced; 1: neither was (the previous pair stays); 2: FIRST is the
+# new file but SECOND the previous one.
+nv_rs_publish_pair() {
+    local keep had=0
+    keep="$(nv_rs_pair_keep "$1")"
+    rm -f -- "${keep}" || return 1
+    if [ -e "$1" ]; then
+        ln -- "$1" "${keep}" || return 1
+        had=1
+    fi
+    if ! nv_rs_publish "$1" "$3"; then
+        rm -f -- "${keep}"
+        return 1
+    fi
+    if nv_rs_publish "$2" "$3"; then
+        rm -f -- "${keep}"
+        return 0
+    fi
+    if [ "${had}" -eq 1 ]; then
+        mv -fT -- "${keep}" "$1" && return 1
+    else
+        rm -f -- "$1" && return 1
+    fi
+    return 2
+}
 
 NV_RS_BOOT_HOOK=/usr/local/sbin/nvidia-rs-boot.sh
 # Prints the form the installed boot hook loads and, for a driver profile's form, its release ("580 " or

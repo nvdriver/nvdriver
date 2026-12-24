@@ -20,8 +20,10 @@ def versions(*records):
 
 
 def consumer(*imports, crcs=None):
-    calls = "\n".join(f"call {name}" for name in imports)
-    return f".text\n.globl entry\nentry:\n{calls}\nret\n" + (versions(*crcs) if crcs else "")
+    """References the imports from data (an undefined symbol each), so the native assembler of any architecture takes
+    it."""
+    refs = "\n".join(f".quad {name}" for name in imports)
+    return f".text\n.globl entry\nentry:\nret\n.data\n{refs}\n" + (versions(*crcs) if crcs else "")
 
 
 def provider(*exports, absolute=False):
