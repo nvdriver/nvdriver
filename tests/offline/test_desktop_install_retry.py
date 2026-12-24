@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
+from desktop_profile_sandbox import profile_registry_binds
 from test_uninstall_unbind_order import sandbox_works
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -25,6 +26,7 @@ systemctl() { :; }
 grub-set-default() { :; }
 modinfo() {
     case "$*" in
+        *"-F nv_rs_profiles"*) echo 615.71.09 620.85.02 621.73.03 ;;
         *"-F version"*) echo 615.71.09 ;;
         *"-F depends"*) echo "${STOCK_DEPENDS:-}" ;;
         *nvidia-modeset*) echo /work/stock/nvidia-modeset.ko ;;
@@ -140,6 +142,9 @@ class DesktopInstallRetryTests(unittest.TestCase):
             for dep in filter(None, stock_depends.split(",")):
                 if dep != deleted_dep:
                     (work / "kmod" / f"{dep}.ko").touch()
+            # A 615 install removes leftover Stage 2 modules from a private module tree, so a host
+            # that already has nvidia_rs_modeset.ko under /usr/lib/modules is left alone.
+            (work / "modules").mkdir()
             (work / "boot/grub/grub.cfg").write_text(
                 "menuentry Ubuntu {}\n" + stage1(published_arguments) + "\n" + STAGE2)
             (work / "lockdown").write_text("[none] integrity confidentiality\n")
@@ -153,9 +158,10 @@ class DesktopInstallRetryTests(unittest.TestCase):
                  "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
                  "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
                  "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-                 "--bind", tmp, "/work", "--bind", str(work / "etc"), "/etc",
+                 "--bind", tmp, "/work", *profile_registry_binds(), "--bind", str(work / "etc"), "/etc",
                  "--ro-bind-try", "/etc/alternatives", "/etc/alternatives",
                  "--bind", str(work / "sbin"), "/usr/local/sbin",
+                 "--bind", str(work / "modules"), "/usr/lib/modules",
                  "--bind", str(work / "boot"), "/boot", "--dir", "/run/systemd/system",
                  "--ro-bind", str(work / "lockdown"), "/sys/kernel/security/lockdown",
                  "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",

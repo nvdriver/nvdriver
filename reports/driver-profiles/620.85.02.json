@@ -397,7 +397,7 @@
   {
    "section": "functions",
    "id": "function:nvGpuOpsRetainChannel",
-   "text": "`nvGpuOpsRetainChannel` body changed (src/nvidia/src/kernel/rmapi/nv_gpu_ops.c); cited in src/nvidia/src/rmapi/channel.rs",
+   "text": "`nvGpuOpsRetainChannel` body changed (src/nvidia/src/kernel/rmapi/nv_gpu_ops.c); cited in src/nvidia/kernel/ga10x_objects.rs, src/nvidia/src/rmapi/channel.rs",
    "blocking": true,
    "detail": "",
    "evidence": "4185a9dc1a0b6879"
