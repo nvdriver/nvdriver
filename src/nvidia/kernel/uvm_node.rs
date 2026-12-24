@@ -7513,7 +7513,9 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_vram_bytes(gpu_id: u32) -> u64 {
 
 /// One push on `gpu_id`'s UVM kernel channel for HMM migration (`uvm_kchan`, the channel the replayable fault
 /// servicer already pushes on): `f` writes the copy or the fill, and the call waits for it. 0 or a negative errno
-/// (`-ENODEV` without the GPU, else [`crate::uvm_kchan::push_wait`]'s).
+/// (`-ENODEV` without the GPU, else [`crate::uvm_kchan::push_wait`]'s). Only `-ETIMEDOUT` comes after the push was
+/// submitted: the GPU may then still access the copy's pages, so the caller keeps them until its DMA is confirmed
+/// stopped (`nv_rs_hmm_kept_release`); every other error comes before anything reached the GPU.
 ///
 /// # Safety
 /// Caller holds the RM API node lock, as every `uvm_kchan` push does.

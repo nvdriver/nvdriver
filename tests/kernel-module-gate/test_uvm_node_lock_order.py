@@ -2313,14 +2313,28 @@ static bool list_empty(const struct list_head *head) { return head->next == head
 #define NV_RS_HMM_MIGRATE_NONE 0
 #define NV_RS_HMM_MIGRATE_COPY 1
 #define NV_RS_HMM_MIGRATE_SAME 2
+#ifndef ENODEV
+#define ENODEV 19
+#endif
+#ifndef ETIMEDOUT
+#define ETIMEDOUT 110
+#endif
 struct nv_rs_hmm_devmem;
 struct nv_rs_hmm_migration;
+struct nv_rs_hmm_root;
+static void nv_rs_hmm_devmem_set_dead(struct nv_rs_hmm_devmem *devmem) { (void)devmem; }
+static bool nv_rs_hmm_devmem_dead(const struct nv_rs_hmm_devmem *devmem) { (void)devmem; return true; }
+static bool nv_rs_hmm_devmem_has_roots(struct nv_rs_hmm_devmem *devmem) { (void)devmem; return false; }
+static struct nv_rs_hmm_root *nv_rs_hmm_root_alloc(void) { return NULL; }
+static void nv_rs_hmm_root_free(struct nv_rs_hmm_root *root) { (void)root; }
+static void nv_rs_hmm_kept_release(u32 gpu_id) { (void)gpu_id; }
 static int nv_rs_hmm_devmem_get(u32 gpu_id, u64 size, struct nv_rs_hmm_devmem **out) {
     (void)gpu_id; (void)size; (void)out; return -EFAULT;
 }
 static void nv_rs_hmm_devmem_put(struct nv_rs_hmm_devmem *devmem) { (void)devmem; }
-static int nv_rs_hmm_devmem_add_root(struct nv_rs_hmm_devmem *devmem, u64 offset, u32 handle) {
-    (void)devmem; (void)offset; (void)handle; return -EFAULT;
+static int nv_rs_hmm_devmem_add_root(struct nv_rs_hmm_devmem *devmem, struct nv_rs_hmm_root *root, u64 offset,
+                                     u32 handle) {
+    (void)devmem; (void)root; (void)offset; (void)handle; return -EFAULT;
 }
 static int nv_rs_hmm_devmem_alloc_page(struct nv_rs_hmm_devmem *devmem, u64 *offset) {
     (void)devmem; (void)offset; return -EFAULT;
@@ -2333,8 +2347,11 @@ static bool nv_rs_hmm_must_use_sysmem(struct mm_struct *mm, u64 addr) { (void)mm
 static struct nv_rs_hmm_migration *nv_rs_hmm_migration_alloc(void) { return NULL; }
 static void nv_rs_hmm_migration_free(struct nv_rs_hmm_migration *m) { (void)m; }
 static int nv_rs_hmm_migrate_setup(struct nv_rs_hmm_migration *m, const struct nv_rs_hmm_devmem *devmem,
-                                   struct mm_struct *mm, u64 addr) {
-    (void)m; (void)devmem; (void)mm; (void)addr; return -EFAULT;
+                                   struct mm_struct *mm, u64 addr, const void *block) {
+    (void)m; (void)devmem; (void)mm; (void)addr; (void)block; return -EFAULT;
+}
+static void nv_rs_hmm_migrate_keep_src(const struct nv_rs_hmm_migration *m, u32 gpu_id, void *dev, u64 dma) {
+    (void)m; (void)gpu_id; (void)dev; (void)dma;
 }
 static u64 nv_rs_hmm_migrate_src_dma(const struct nv_rs_hmm_migration *m, u32 gpu_id, void **dev_out) {
     (void)m; (void)gpu_id; (void)dev_out; return 0;
@@ -2355,8 +2372,9 @@ static void nv_rs_hmm_devmem_set_block(struct nv_rs_hmm_devmem *devmem, u64 offs
 }
 static void nv_rs_hmm_pfn_unlink(u64 hmm_pfn, void *block) { (void)hmm_pfn; (void)block; }
 static void nv_rs_hmm_migrate_drop_dst(struct nv_rs_hmm_migration *m) { (void)m; }
-static u32 nv_rs_hmm_devmem_evict(struct nv_rs_hmm_devmem *devmem, bool (*owned)(void *block, void *ctx), void *ctx) {
-    (void)devmem; (void)owned; (void)ctx; return 0;
+static u32 nv_rs_hmm_devmem_evict(struct nv_rs_hmm_devmem *devmem,
+                                  bool (*evictable)(void *block, u64 hmm_pfn, void *ctx), void *ctx, bool rm_locked) {
+    (void)devmem; (void)evictable; (void)ctx; (void)rm_locked; return 0;
 }
 static int nv_rs_uvm_hmm_vram_root_alloc(u32 gpu_id, u64 *offset, u32 *handle) {
     (void)gpu_id; (void)offset; (void)handle; return -EFAULT;

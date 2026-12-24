@@ -8596,7 +8596,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         // and the client-heap chunks lent to its kernel-side area (#2489)
         #[cfg(not(nv_rs_edu_guest))]
         spill_return_all(&mut *node, gpu_id);
-        // and the HMM device-page roots of that GPU (HMM H4b); every device page was migrated back first (H4e)
+        // and the HMM device-page roots of that GPU (HMM H4b): GA10x end moved its device pages back to system
+        // memory and retired its range first (`nv_rs_uvm_hmm_gpu_evict`), so no page left reaches these objects
         #[cfg(not(nv_rs_edu_guest))]
         (&mut *node)
             .classes

@@ -65,8 +65,16 @@ void nv_rs_hmm_devmem_put(struct nv_rs_hmm_devmem *devmem);
 u64 nv_rs_hmm_devmem_pfn(const struct nv_rs_hmm_devmem *devmem, u64 offset);
 const void *nv_rs_hmm_devmem_owner_id(void);
 void nv_rs_hmm_devmem_exit(void);
-/* HMM H4b: the device's video memory in 2 MiB roots, handed out a page at a time */
-int nv_rs_hmm_devmem_add_root(struct nv_rs_hmm_devmem *devmem, u64 offset, u32 handle);
+/* the device's GPU went: its video memory is not used again (set under the RM API node lock) */
+void nv_rs_hmm_devmem_set_dead(struct nv_rs_hmm_devmem *devmem);
+bool nv_rs_hmm_devmem_dead(const struct nv_rs_hmm_devmem *devmem);
+bool nv_rs_hmm_devmem_has_roots(struct nv_rs_hmm_devmem *devmem);
+/* HMM H4b: the device's video memory in 2 MiB roots, handed out a page at a time; a root's record comes first, so
+ * that adding the root cannot fail for want of memory once its video memory is allocated */
+struct nv_rs_hmm_root;
+struct nv_rs_hmm_root *nv_rs_hmm_root_alloc(void);
+void nv_rs_hmm_root_free(struct nv_rs_hmm_root *root);
+int nv_rs_hmm_devmem_add_root(struct nv_rs_hmm_devmem *devmem, struct nv_rs_hmm_root *root, u64 offset, u32 handle);
 int nv_rs_hmm_devmem_alloc_page(struct nv_rs_hmm_devmem *devmem, u64 *offset);
 void nv_rs_hmm_devmem_free_page(struct nv_rs_hmm_devmem *devmem, u64 offset);
 bool nv_rs_hmm_devmem_take_empty_root(struct nv_rs_hmm_devmem *devmem, u64 *offset, u32 *handle);
@@ -80,7 +88,7 @@ bool nv_rs_hmm_must_use_sysmem(struct mm_struct *mm, u64 addr);
 struct nv_rs_hmm_migration *nv_rs_hmm_migration_alloc(void);
 void nv_rs_hmm_migration_free(struct nv_rs_hmm_migration *m);
 int nv_rs_hmm_migrate_setup(struct nv_rs_hmm_migration *m, const struct nv_rs_hmm_devmem *devmem, struct mm_struct *mm,
-                            u64 addr);
+                            u64 addr, const void *block);
 u64 nv_rs_hmm_migrate_src_dma(const struct nv_rs_hmm_migration *m, u32 gpu_id, void **dev_out);
 void nv_rs_hmm_migrate_dst(struct nv_rs_hmm_migration *m, struct nv_rs_hmm_devmem *devmem, u64 offset);
 bool nv_rs_hmm_migrate_commit(struct nv_rs_hmm_migration *m);
@@ -92,13 +100,20 @@ u64 nv_rs_hmm_devmem_hmm_pfn(const struct nv_rs_hmm_devmem *devmem, u64 offset);
 void nv_rs_hmm_devmem_set_block(struct nv_rs_hmm_devmem *devmem, u64 offset, void *block);
 void nv_rs_hmm_pfn_unlink(u64 hmm_pfn, void *block);
 void nv_rs_hmm_migrate_drop_dst(struct nv_rs_hmm_migration *m);
-/* HMM H4e: every used device page whose block `owned` claims goes back to system memory; how many could not now */
-u32 nv_rs_hmm_devmem_evict(struct nv_rs_hmm_devmem *devmem, bool (*owned)(void *block, void *ctx), void *ctx);
+/* a copy nv_rs_uvm_hmm_copy could not see complete (-ETIMEDOUT): its system pages stay referenced and DMA-mapped until
+ * the GPU's DMA is confirmed stopped (nv_rs_hmm_kept_release) */
+void nv_rs_hmm_migrate_keep_src(const struct nv_rs_hmm_migration *m, u32 gpu_id, void *dev, u64 dma);
+void nv_rs_hmm_kept_release(u32 gpu_id);
+/* HMM H4e: every used device page that `evictable` takes (with nv_rs_hmm_lock held) goes back to system memory; how
+ * many could not now. `rm_locked`: the caller holds the RM API node lock */
+u32 nv_rs_hmm_devmem_evict(struct nv_rs_hmm_devmem *devmem, bool (*evictable)(void *block, u64 hmm_pfn, void *ctx),
+                           void *ctx, bool rm_locked);
 /* Rust (uvm_node.rs): a 2 MiB root out of the RM video allocator, and its release; caller holds the RM API node lock */
 int nv_rs_uvm_hmm_vram_root_alloc(u32 gpu_id, u64 *offset, u32 *handle);
 void nv_rs_uvm_hmm_vram_root_free(u32 gpu_id, u32 handle);
 /* Rust (uvm_node.rs): one page copy, or a zero fill of a video page, on the GPU's UVM kernel channel, waited for;
- * video memory by offset when the flag is set, else system memory by DMA address; caller holds the RM API node lock */
+ * video memory by offset when the flag is set, else system memory by DMA address; caller holds the RM API node lock.
+ * -ETIMEDOUT: the push was submitted but not seen to complete, so the GPU may still access both pages */
 int nv_rs_uvm_hmm_copy(u32 gpu_id, u64 dst, bool dst_video, u64 src, bool src_video, u64 size);
 int nv_rs_uvm_hmm_zero(u32 gpu_id, u64 offset, u64 size);
 
