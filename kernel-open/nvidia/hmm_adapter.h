@@ -114,6 +114,8 @@ u32 nv_rs_hmm_devmem_evict(struct nv_rs_hmm_devmem *devmem, bool (*evictable)(vo
 /* Rust (uvm_node.rs): a 2 MiB root out of the RM video allocator, and its release; caller holds the RM API node lock */
 int nv_rs_uvm_hmm_vram_root_alloc(u32 gpu_id, u64 *offset, u32 *handle);
 void nv_rs_uvm_hmm_vram_root_free(u32 gpu_id, u32 handle);
+/* the roots of gpu_id stay reserved: its DMA is quarantined (under the RM API node lock) */
+bool nv_rs_uvm_hmm_vram_roots_held(u32 gpu_id);
 /* Rust (uvm_node.rs): one page copy, or a zero fill of a video page, on the GPU's UVM kernel channel, waited for;
  * video memory by offset when the flag is set, else system memory by DMA address; caller holds the RM API node lock.
  * -ETIMEDOUT: the push was submitted but not seen to complete, so the GPU may still access both pages */

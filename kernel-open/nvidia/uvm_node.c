@@ -1382,20 +1382,22 @@ void nv_rs_uvm_hmm_invalidate(u64 cookie, u64 start, u64 end)
     block->invalidating--;
 }
 
-/* The GPU side of a CPU fault that moves the device page at `address` of block back to system memory (H4d,
- * hmm_block_cpu_fault_locked's unmap before finalize), under nv_rs_hmm_lock: one attempt, which holds the device page
- * when its PTE clear is not confirmed (nv_rs_uvm_hmm_retire), so finalize does not free video memory the GPU may still
- * translate to. Unlike nv_rs_uvm_hmm_invalidate it never drops nv_rs_hmm_lock: the fault does not run on the block's
- * notifier, so a release (nv_rs_uvm_hmm_blocks_free) could free the block while the lock is dropped. */
-void nv_rs_uvm_hmm_cpu_fault_retire(void *cookie, u64 address)
+/* The GPU side of a CPU fault that moves the device page at `address` of block back to system memory (H4d, the unmap of
+ * every mapped processor uvm_va_block_make_resident_copy does before it copies), under nv_rs_hmm_lock: one attempt,
+ * as a CPU invalidation's (nv_rs_uvm_hmm_retire_pass: the PTE cleared also for a kept tree, whose held page would not
+ * stop a GPU write). True when no GPU PTE of the page is left and its TLB invalidate is confirmed: only then may the
+ * caller copy the page. Otherwise the page is held and the caller leaves it where it is. Unlike
+ * nv_rs_uvm_hmm_invalidate it never drops nv_rs_hmm_lock: the fault does not run on the block's notifier, so a release
+ * (nv_rs_uvm_hmm_blocks_free) could free the block while the lock is dropped. */
+bool nv_rs_uvm_hmm_cpu_fault_retire(void *cookie, u64 address)
 {
     struct nv_rs_hmm_block *block = cookie;
     u64 page;
 
     if (address < block->start || address >= block->end)
-        return;
+        return true;
     page = (address - (block->start & ~(NV_RS_HMM_BLOCK_SIZE - 1))) >> PAGE_SHIFT;
-    nv_rs_uvm_hmm_retire(block, page, page);
+    return nv_rs_uvm_hmm_retire_pass(block, page, page);
 }
 
 /* No lock that the notifier's invalidate takes may be held: mmu_interval_notifier_remove waits for it. */
@@ -2045,8 +2047,10 @@ static bool nv_rs_uvm_hmm_gpu_evictable(void *block, u64 hmm_pfn, void *ctx)
     return block && !nv_rs_uvm_hmm_page_busy(block, hmm_pfn);
 }
 
-/* Empty roots go back to the RM video allocator; a retired device's empty roots are dropped without that (their video
- * memory went with its GPU's client objects), and a retired device without roots goes back to the ranges kept for
+/* Empty roots go back to the RM video allocator, a retired device's too: after a suspend its GPU and their RM objects
+ * are still there, and after a removal the objects went with the GPU, so giving them back finds nothing. A retired
+ * device of a GPU whose DMA is quarantined keeps its roots (nv_rs_uvm_hmm_vram_roots_held): their RM objects were kept
+ * reserved, and go once its stop is confirmed. A retired device without roots goes back to the ranges kept for
  * reuse. The RM API node lock comes before the device mutex, so the device mutex is never held while waiting for the
  * node lock: a GPU teardown holding that lock can wait for the fault worker, which may wait for the device mutex in
  * nv_rs_uvm_devmem_get. Called with no lock held. */
@@ -2064,10 +2068,10 @@ static void nv_rs_uvm_hmm_roots_release(void)
         if (!devmem)
             continue;
         dead = nv_rs_hmm_devmem_dead(devmem);
-        while (nv_rs_hmm_devmem_take_empty_root(devmem, &offset, &handle)) {
-            if (!dead)
-                nv_rs_uvm_hmm_vram_root_free(nv_rs_uvm_devmem[i].gpu_id, handle);
-        }
+        if (dead && nv_rs_uvm_hmm_vram_roots_held(nv_rs_uvm_devmem[i].gpu_id))
+            continue;
+        while (nv_rs_hmm_devmem_take_empty_root(devmem, &offset, &handle))
+            nv_rs_uvm_hmm_vram_root_free(nv_rs_uvm_devmem[i].gpu_id, handle);
         if (dead && !nv_rs_hmm_devmem_has_roots(devmem)) {
             nv_rs_hmm_devmem_put(devmem);
             nv_rs_uvm_devmem[i].devmem = NULL;

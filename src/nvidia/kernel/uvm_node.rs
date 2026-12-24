@@ -7589,6 +7589,25 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_zero(gpu_id: u32, offset: u64, size: u64)
     }
 }
 
+/// Whether the HMM roots of `gpu_id` stay reserved: its DMA is quarantined (`ga10x::end` or a suspend did not confirm
+/// its stop), so the GPU may still reach a page of them, and GPU removal kept their RM objects
+/// (`nv_rs_rmapi_gpu_remove`). Their records stay until it is confirmed.
+///
+/// # Safety
+/// Caller holds the RM API node lock.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_uvm_hmm_vram_roots_held(gpu_id: u32) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::ga10x::dma_quarantined(gpu_id)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        false
+    }
+}
+
 /// Gives a root of [`nv_rs_uvm_hmm_vram_root_alloc`] back.
 ///
 /// # Safety

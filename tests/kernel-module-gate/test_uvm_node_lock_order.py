@@ -2381,6 +2381,7 @@ static int nv_rs_uvm_hmm_vram_root_alloc(u32 gpu_id, u64 *offset, u32 *handle) {
     (void)gpu_id; (void)offset; (void)handle; return -EFAULT;
 }
 static void nv_rs_uvm_hmm_vram_root_free(u32 gpu_id, u32 handle) { (void)gpu_id; (void)handle; }
+static bool nv_rs_uvm_hmm_vram_roots_held(u32 gpu_id) { (void)gpu_id; return false; }
 static int nv_rs_uvm_hmm_copy(u32 gpu_id, u64 dst, bool dst_video, u64 src, bool src_video, u64 size) {
     (void)gpu_id; (void)dst; (void)dst_video; (void)src; (void)src_video; (void)size; return -EFAULT;
 }
