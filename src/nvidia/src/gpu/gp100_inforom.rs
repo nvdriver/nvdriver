@@ -83,9 +83,8 @@ pub struct Gp100InfoRom {
     pub obd: [u8; OBD_SIZE],
     /// The OBD object was complete, with a matching header.
     pub obd_valid: bool,
-    /// The `EEN` (ECC enable, id 0xf) object was complete, with a matching header. This is the
-    /// object part of the valid flag that stock `_nv037353rm` stores and `_nv037256rm` tests: all
-    /// 112 bytes (`3s2bwb26d`) read, then size and tag compared, any version.
+    /// The `EEN` (ECC enable, id 0xf) object was complete: all 112 bytes (`3s2bwb26d`), with the right size and tag, any
+    /// version, as stock `_nv037353rm` asks. With overlapping blocks stock can decide otherwise (stock divergence SD-113).
     pub een_valid: bool,
     pub versions: [ObjectVersion; MAX_OBJECTS],
     pub version_count: u8,
@@ -768,8 +767,8 @@ mod tests {
         }
     }
 
-    /// `EEN` is valid as in stock `_nv037353rm`: all 112 bytes, right size and tag, any version, and a
-    /// wrong block checksum only with state bit 3.
+    /// `EEN` without overlapping blocks is valid as in stock `_nv037353rm`: all 112 bytes, right size and tag, any
+    /// version, and a wrong block checksum only with state bit 3.
     #[test]
     fn een_is_valid_only_when_complete() {
         let valid = |state: u8, len: usize, size: u8, sum: u8| {

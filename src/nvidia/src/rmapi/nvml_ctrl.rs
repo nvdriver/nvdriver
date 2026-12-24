@@ -295,7 +295,7 @@ fn read_prom_vbios_ecc_gate(mut rd32: impl FnMut(u64) -> u32, word: &mut u32) ->
 
 /// GV100: `Some(true)` with ECC on for all six units, `Some(false)` with ECC off for all of them and the VBIOS gate
 /// open, `None` for anything else, also after a failed read (`rd32` gives `None`) or a PRI error word. With
-/// `report_disabled` (`disable_ecc=1`) nothing is read and the answer is `None`.
+/// `report_disabled` (`disable_ecc=1`) this function reads nothing and the answer is `None`.
 ///
 /// Stock 580.178.04 takes the ECC state of the `0x2080012f` units from FECS register `0x409660` [D]: bit 16 for unit 0
 /// (FBPA) and bit 15 for unit 1 (L2) in `_nv031834rm`. Units 3 to 6 are on with bit 12, 13, 14 or 17 (`_nv033918rm`,
