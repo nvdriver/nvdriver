@@ -55,11 +55,17 @@ unsafe fn nv_rs_pci_write32(pci: *mut Pci, reg: u64, value: u32) -> i32 {
     0
 }
 
+#[derive(Clone, Copy)]
+enum EngineArchMode {
+    VoltaGv100,
+}
+
 struct LiveEngine {
     active: bool,
     pci: *mut Pci,
     gpu_id: u32,
     runtime_gen: u64,
+    arch_mode: EngineArchMode,
 }
 
 #[derive(Default)]
@@ -101,12 +107,21 @@ impl LiveEngine {
         panic!("fixture has no PFIFO interrupt");
     }
 
+    fn queue_gv100_non_replayable_mmu_fault(&self) {}
+
     /* ENGINE_METHODS */
 }
 
 fn service(status: Option<u32>) -> Vec<(char, u64, u32)> {
     let mut pci = Pci { status: [status, Some(0)].into(), accesses: Vec::new() };
-    LiveEngine { active: true, pci: &mut pci, gpu_id: 0, runtime_gen: 1 }.service_interrupts();
+    LiveEngine {
+        active: true,
+        pci: &mut pci,
+        gpu_id: 0,
+        runtime_gen: 1,
+        arch_mode: EngineArchMode::VoltaGv100,
+    }
+    .service_interrupts();
     pci.accesses
 }
 
