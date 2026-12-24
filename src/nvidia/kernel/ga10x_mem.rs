@@ -25,6 +25,8 @@ use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
+    fn nv_rs_pci_mmu_invalidate_lock(pci: *mut c_void);
+    fn nv_rs_pci_mmu_invalidate_unlock(pci: *mut c_void);
     fn nv_rs_pci_context_wc_flush();
     fn nv_rs_ga10x_bar0_fill32(pci: *mut c_void, offset: u64, value: u32, count: u32) -> i32;
     fn nv_rs_ga10x_bar0_write_vram_ptes(
@@ -1694,6 +1696,21 @@ impl Ga10xMem {
         }
     }
 
+    /// `f`, one command sequence on the VF invalidate registers, with no other issuer on the host interleaving it
+    /// (`nv_rs_pci_mmu_invalidate_lock`): CPU-RM serializes `kgmmuCommitTlbInvalidate` under its GPU lock, and
+    /// nvidia_rs's HMM invalidation callback issues one without the RM API lock. The host lock is a mutex (not an
+    /// IRQ-saving spinlock) so the up-to-200-ms busy poll does not keep local interrupts masked; every caller is in
+    /// process context.
+    fn invalidate_locked<T>(&self, f: impl FnOnce() -> T) -> T {
+        // SAFETY: `self.regs.0` is this GPU's PCI adapter (or null in a host fixture, where the stub takes nothing);
+        // the lock sleeps if contended, which the callers' process context allows.
+        unsafe { nv_rs_pci_mmu_invalidate_lock(self.regs.0) };
+        let result = f();
+        // SAFETY: the same adapter the lock was taken on.
+        unsafe { nv_rs_pci_mmu_invalidate_unlock(self.regs.0) };
+        result
+    }
+
     /// TLB invalidate of `pdb` (0 = every PDB), with the Turing membar WAR (stock divergence SD-24).
     #[inline(never)]
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
@@ -1705,10 +1722,12 @@ impl Ga10xMem {
         } else {
             VfTlbInvalidate::VideoPdb(pdb, war)
         };
-        command.issue(
-            || self.invalidate_wait(),
-            |reg, value| self.regs.wr(reg, value),
-        )
+        self.invalidate_locked(|| {
+            command.issue(
+                || self.invalidate_wait(),
+                |reg, value| self.regs.wr(reg, value),
+            )
+        })
     }
 
     // ---- page-table entries ----
@@ -1998,7 +2017,7 @@ impl Ga10xMem {
                     fb += 2 << 20;
                 }
                 let restored_hw =
-                    writes_ok && self.fb_flush().is_ok() && kind.issue(self, root).is_ok();
+                    writes_ok && self.fb_flush().is_ok() && self.invalidate_locked(|| kind.issue(self, root)).is_ok();
                 if restored_hw {
                     let upper_probe_ok = fw::bar1_static_fallback_probe_va(
                         self.client_base,
@@ -3480,7 +3499,7 @@ impl crate::bar1_dynamic_hw::DynBar1Io for Ga10xMem {
             }
         };
         self.fb_flush().map_err(map_err)?;
-        self.bar1_invalidate.issue(self, pde3).map_err(map_err)?;
+        self.invalidate_locked(|| self.bar1_invalidate.issue(self, pde3)).map_err(map_err)?;
         self.fb_flush().map_err(map_err)?;
         Ok(())
     }
