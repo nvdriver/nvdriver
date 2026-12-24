@@ -2,6 +2,7 @@
 //! escapes the original's open kernel interface layer answers itself
 //! (`kernel-open/nvidia/nv.c` of the matching public source, which is the code the original
 //! module is built from).
+use crate::gpu::vbios_devinit::{PblEntries, INFOROM_PBL_MAX_ENTRIES};
 use crate::inventory::{CardInventory, InventoryCard};
 use crate::rmapi::client::{
     AttachedGpu, HostCpuInfo, IdFlags, ProbedGpu, SystemView, INVALID_ID, MAX_GPUS,
@@ -61,6 +62,17 @@ pub struct GpuTable {
     /// Per-GPU flag set when the device sits behind a translating IOMMU (non-identity domain),
     /// where raw physical BAR0/BAR1 PCIe P2P DMA would trigger IOMMU faults.
     translating_iommu: [bool; MAX_GPUS],
+    /// Monotonic non-zero GPU instance generation assigned on each [`add`], so deferred
+    /// releases (e.g. modeset VRAM tokens) cannot act on a reprobed GPU instance that
+    /// reused the same `gpu_id`.
+    instance_gens: [u32; MAX_GPUS],
+    next_instance_gen: u32,
+    /// Per-GPU `externalKernelClientCount` (see [`GpuTable::set_external_kernel_client`]).
+    kernel_clients: [u32; MAX_GPUS],
+    /// Per-GPU retired-page entries parsed from the InfoROM `PBL`
+    /// (`apply_live_inforom_retired_pages`), which `0x2080_1322` serializes. Kept outside
+    /// `GpuFacts` (as `short_names` is) and dropped when the GPU is removed.
+    pbl_entries: [PblEntries; MAX_GPUS],
     /// `NVreg_ImexChannelCount` where IMEX channels exist; 0 otherwise.
     pub imex_channels: u32,
     /// Configurable PCIe P2P override (`force_p2p`, default `0x11`; `0x211` opts into Atomics).
@@ -83,6 +95,10 @@ impl GpuTable {
             short_names: [[0; 64]; MAX_GPUS],
             rusd_poll_dirty: [false; MAX_GPUS],
             translating_iommu: [false; MAX_GPUS],
+            instance_gens: [0; MAX_GPUS],
+            next_instance_gen: 1,
+            kernel_clients: [0; MAX_GPUS],
+            pbl_entries: [PblEntries::EMPTY; MAX_GPUS],
             imex_channels: 0,
             force_p2p: crate::rmapi::client::FORCE_P2P_DEFAULT,
             props: SystemProps::new(),
@@ -106,6 +122,16 @@ impl GpuTable {
         }
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
+        let instance_gen = if self.next_instance_gen == 0 {
+            1
+        } else {
+            self.next_instance_gen
+        };
+        let next = instance_gen.wrapping_add(1);
+        self.next_instance_gen = if next == 0 { 1 } else { next };
+        self.instance_gens[slot] = instance_gen;
+        self.kernel_clients[slot] = 0;
+        self.pbl_entries[slot].count = 0;
         Ok(position)
     }
     /// The GPU at `index` in probe order.
@@ -128,6 +154,10 @@ impl GpuTable {
         }
         self.rusd_poll_dirty[slot] = false;
         self.translating_iommu[slot] = false;
+        self.instance_gens[slot] = 0;
+        self.kernel_clients[slot] = 0;
+        // The GPU is gone: its PBL entries must not answer for a GPU later reusing the slot.
+        self.pbl_entries[slot].count = 0;
         let position = self
             .order
             .iter()
@@ -144,6 +174,31 @@ impl GpuTable {
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// `gpuSetExternalKernelClientCount_IMPL` ([OGKM 615] `gpu_rmapi.c:43-56`, the same in 580) on the GPU behind
+    /// device node `minor`: an external kernel client (`nvidia_dev_get` without `reset_aware`, `nvidia_dev_get_uuid`)
+    /// took (`incr`) or released the GPU. Stock refuses to take the count below zero (`NV_ERR_INVALID_OPERATION`,
+    /// here `EINVAL`); its increment has no bound, here the count stops at `u32::MAX` (`EBUSY`) instead of wrapping.
+    pub fn set_external_kernel_client(&mut self, minor: u32, incr: bool) -> Result<(), i32> {
+        let slot = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.minor_number == minor))
+            .ok_or(ENOENT)?;
+        let count = self.kernel_clients[slot];
+        self.kernel_clients[slot] = if incr {
+            count.checked_add(1).ok_or(EBUSY)?
+        } else {
+            count.checked_sub(1).ok_or(EINVAL)?
+        };
+        Ok(())
+    }
+    /// `pGpu->externalKernelClientCount` of `gpu_id`; 0 for a GPU that is not in the table.
+    pub fn external_kernel_clients(&self, gpu_id: u32) -> u32 {
+        self.gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+            .map_or(0, |slot| self.kernel_clients[slot])
     }
     pub fn set_attached(&mut self, gpu_id: u32, attached: Option<AttachedGpu>) -> Result<(), i32> {
         let gpu = self
@@ -163,6 +218,39 @@ impl GpuTable {
         {
             self.translating_iommu[slot] = flag;
         }
+    }
+    /// Returns the non-zero instance generation of the live GPU `gpu_id`, if present.
+    pub fn instance_gen(&self, gpu_id: u32) -> Option<u32> {
+        let slot = self
+            .gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))?;
+        let instance_gen = self.instance_gens[slot];
+        (instance_gen != 0).then_some(instance_gen)
+    }
+    /// Encodes a modeset VRAM allocation token bound to a specific GPU instance generation.
+    pub const fn encode_modeset_vram_token(gpu_gen: u32, handle: u32) -> u64 {
+        ((gpu_gen as u64) << 32) | (handle as u64)
+    }
+    /// Decodes a modeset VRAM allocation token into `(gpu_gen, handle)`.
+    pub const fn decode_modeset_vram_token(token: u64) -> (u32, u32) {
+        ((token >> 32) as u32, token as u32)
+    }
+    /// Checks whether a deferred modeset VRAM free `(gpu_id, token)` matches the live GPU
+    /// instance owning `obj_gpu`. Returns `Some(handle)` iff the live GPU's instance
+    /// generation matches the token's generation.
+    pub fn modeset_vram_token_matches(&self, gpu_id: u32, obj_gpu: u32, token: u64) -> Option<u32> {
+        let (token_gen, handle) = Self::decode_modeset_vram_token(token);
+        if token_gen == 0 || handle == 0 {
+            return None;
+        }
+        if gpu_id != 0 && obj_gpu != gpu_id {
+            return None;
+        }
+        if self.instance_gen(obj_gpu) != Some(token_gen) {
+            return None;
+        }
+        Some(handle)
     }
     pub fn has_translating_iommu(&self, gpu_id: u32) -> bool {
         self.gpus
@@ -251,11 +339,12 @@ impl GpuTable {
             } else {
                 0
             };
-            let flags = IdFlags {
+            let mut flags = IdFlags {
                 primary: gsp && gpu.facts.as_ref().is_some_and(|f| f.primary_device),
                 mobile: gsp && gpu.facts.as_ref().is_some_and(|f| f.mobile),
                 ..IdFlags::default()
             };
+            flags.set_zero_fb(gpu.facts.as_ref().and_then(|f| f.zero_fb_display));
             gpu.attached = Some(AttachedGpu {
                 gpu_id: gpu.card.gpu_id,
                 gpu_instance: free_instance.ok_or(ENOSPC)?,
@@ -278,6 +367,20 @@ impl GpuTable {
             if let Some(attached) = gpu.attached.as_mut() {
                 if attached.gpu_id == gpu_id {
                     attached.flags.in_use = in_use;
+                }
+            }
+        }
+    }
+    /// GSP can publish the memory topology after attach. Keep the live flags
+    /// and the facts for the next open in sync without disturbing IN_USE.
+    pub fn set_zero_fb(&mut self, gpu_id: u32, display: Option<bool>) {
+        for gpu in self.gpus.iter_mut().flatten() {
+            if gpu.card.gpu_id == gpu_id {
+                if let Some(facts) = gpu.facts.as_mut() {
+                    facts.zero_fb_display = display;
+                }
+                if let Some(attached) = gpu.attached.as_mut() {
+                    attached.flags.set_zero_fb(display);
                 }
             }
         }
@@ -356,6 +459,36 @@ impl GpuTable {
             .find(|gpu| gpu.card.gpu_id == gpu_id)
             .and_then(|gpu| gpu.facts.as_mut())
     }
+    /// Records the InfoROM `PBL` retired-page entries that the activation parsed for
+    /// `gpu_id`; an empty list clears what an earlier activation left. The entries are
+    /// copied field by field so the kernel object gets no `memcpy` call.
+    pub fn set_pbl_entries(&mut self, gpu_id: u32, entries: &PblEntries) {
+        let Some(slot) = self.slot_of_gpu(gpu_id) else {
+            return;
+        };
+        let dst = &mut self.pbl_entries[slot];
+        dst.count = entries.count;
+        let mut i = 0usize;
+        while i < INFOROM_PBL_MAX_ENTRIES {
+            dst.ecc_on[i] = core::hint::black_box(entries.ecc_on[i]);
+            dst.ecc_off[i] = core::hint::black_box(entries.ecc_off[i]);
+            dst.sources[i] = core::hint::black_box(entries.sources[i]);
+            dst.rbc[i] = core::hint::black_box(entries.rbc[i]);
+            dst.timestamps[i] = core::hint::black_box(entries.timestamps[i]);
+            i += 1;
+        }
+    }
+    /// The PBL retired-page entries of `gpu_id`, or `None` when it holds none (no PBL read,
+    /// or an empty one); the control then keeps its zero reply.
+    pub fn pbl_entries(&self, gpu_id: u32) -> Option<&PblEntries> {
+        let slot = self.slot_of_gpu(gpu_id)?;
+        (self.pbl_entries[slot].count != 0).then_some(&self.pbl_entries[slot])
+    }
+    fn slot_of_gpu(&self, gpu_id: u32) -> Option<usize> {
+        self.gpus
+            .iter()
+            .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
+    }
     pub fn set_facts(&mut self, gpu_id: u32, facts: GpuFacts) -> Result<(), i32> {
         let gpu = self
             .gpus
@@ -400,6 +533,23 @@ impl GpuTable {
         if let Some(facts) = self.facts_mut(gpu_id) {
             facts.ce = super::gpu::CeState::Invalidated;
         }
+    }
+    /// At a runtime start of `gpu_id` without NVLink training: a GV100's published CE map
+    /// belongs to the runtime that read it, and this start's bring-up may have installed a
+    /// different one (record 0, or the 1:1 fallback when MINION is not ready). A `Loaded` map
+    /// is marked `Invalidated` so the caller's [`Self::refresh_invalidated_ce`] re-reads it
+    /// from the live registers; if that read fails it stays `Invalidated`, which blocks the CE
+    /// queries and copy-class admission instead of serving the earlier runtime's map. Other
+    /// chips keep their board map, and a map not loaded yet is left to the attach read.
+    /// Returns whether the GPU's CE map now needs that refresh.
+    pub fn invalidate_gv100_ce_from_earlier_runtime(&mut self, gpu_id: u32) -> bool {
+        let Some(facts) = self.facts_mut(gpu_id) else {
+            return false;
+        };
+        if facts.arch()[0] == 0x140 && matches!(facts.ce, super::gpu::CeState::Loaded(_)) {
+            facts.ce = super::gpu::CeState::Invalidated;
+        }
+        facts.ce == super::gpu::CeState::Invalidated
     }
     /// Returns `true` if any registered GPU (active or parked) currently has
     /// `CeState::Invalidated`.
@@ -680,6 +830,49 @@ pub fn numa_info(memblock_size: u64, bytes: &mut [u8]) -> i32 {
 mod tests {
     use super::*;
     use nv_rs_abi::PciInfo;
+    #[test]
+    fn gb20b_id_info_reports_integrated_memory_across_open() {
+        use crate::rmapi::client::{id_info, id_info_v2};
+        use crate::rmapi::gpu::GpuFacts;
+        use crate::rmapi::status;
+        let mut table = GpuTable::new();
+        let mut card = card(1, 0);
+        card.fb_size = 0;
+        card.fb_address = 0;
+        card.pci_info.device_id = 0x2e12;
+        table
+            .add(Gpu {
+                card,
+                extra: 0,
+                excluded: false,
+                attached: None,
+                opens: 0,
+                facts: Some(GpuFacts::new(0x1bb0_00a1, 0x2e12_10de, 0x10de, 0xa1)),
+            })
+            .unwrap();
+        let check = |table: &GpuTable, expected: u32| {
+            let mut legacy = [0u8; 40];
+            let mut v2 = [0u8; 32];
+            legacy[..4].copy_from_slice(&0x100u32.to_le_bytes());
+            v2[..4].copy_from_slice(&legacy[..4]);
+            assert_eq!(id_info(table, &mut legacy), status::OK);
+            assert_eq!(id_info_v2(table, &mut v2), status::OK);
+            assert_eq!(legacy[4..8], expected.to_le_bytes());
+            assert_eq!(v2[4..8], expected.to_le_bytes());
+        };
+        table.open(0).unwrap();
+        table.set_in_use(0x100, true);
+        check(&table, 1);
+        table.set_zero_fb(0x100, Some(true));
+        check(&table, 0x1a1);
+        table.release(0);
+        table.open(0).unwrap();
+        check(&table, 0x1a0);
+        table.set_zero_fb(0x100, Some(false));
+        check(&table, 0x120);
+        table.set_zero_fb(0x100, None);
+        check(&table, 0);
+    }
     pub fn card(bus: u8, minor: u32) -> CardInfo {
         CardInfo {
             valid: 0,
@@ -700,6 +893,36 @@ mod tests {
             minor_number: minor,
             dev_name: [0; 10],
         }
+    }
+    /// [OGKM 615] `gpuSetExternalKernelClientCount_IMPL` (`gpu_rmapi.c:43-56`): the count follows each take and
+    /// release, never goes below zero, and starts again at zero for a GPU added in a freed slot.
+    #[test]
+    fn external_kernel_clients_follow_takes_and_releases() {
+        let mut table = GpuTable::new();
+        let gpu = |bus, minor| Gpu {
+            card: card(bus, minor),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: None,
+            opens: 0,
+        };
+        assert_eq!(table.add(gpu(0x01, 0)), Ok(0));
+        assert_eq!(table.add(gpu(0x02, 1)), Ok(1));
+        assert_eq!(table.set_external_kernel_client(0, true), Ok(()));
+        assert_eq!(table.set_external_kernel_client(0, true), Ok(()));
+        assert_eq!(table.external_kernel_clients(0x100), 2);
+        assert_eq!(table.external_kernel_clients(0x200), 0);
+        assert_eq!(table.set_external_kernel_client(0, false), Ok(()));
+        assert_eq!(table.set_external_kernel_client(0, false), Ok(()));
+        assert_eq!(table.set_external_kernel_client(0, false), Err(EINVAL));
+        assert_eq!(table.external_kernel_clients(0x100), 0);
+        assert_eq!(table.set_external_kernel_client(7, true), Err(ENOENT));
+        assert_eq!(table.external_kernel_clients(0xdead), 0);
+        assert_eq!(table.set_external_kernel_client(1, true), Ok(()));
+        assert_eq!(table.remove(0x200), Ok(()));
+        assert_eq!(table.add(gpu(0x03, 2)), Ok(1));
+        assert_eq!(table.external_kernel_clients(0x300), 0);
     }
     #[test]
     fn table_keeps_probe_order() {
@@ -864,5 +1087,175 @@ mod tests {
             table.facts(0x0600).unwrap().ce,
             CeState::Loaded(_)
         ));
+    }
+
+    /// A GV100 restarted without NVLink training does not keep the CE map an earlier runtime
+    /// published: it is re-read from the live registers, or stays `Invalidated` if that read
+    /// fails (#500). Other chips and a map not loaded yet are left alone.
+    #[test]
+    fn gv100_ce_map_from_an_earlier_runtime_is_reread_on_start() {
+        use super::super::gpu::CeState;
+        use super::super::providers::kernel_ce::CeMapping;
+        let mut table = GpuTable::new();
+        let record0 =
+            CeMapping::from_registers(&[0xf, 2, 3, 0, 1, 0xf, 0xf, 0xf, 0xf, 0, 0]).unwrap();
+        for (minor, bus, boot0) in [(0u32, 0x04u8, 0x1400_00a1u32), (1, 0x06, 0x1300_00a1)] {
+            let mut facts = GpuFacts::new(boot0, 0x1db5_10de, 0x1249_10de, 0xa1);
+            facts.ce = CeState::Loaded(record0);
+            let gpu = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: Some(facts),
+                opens: 0,
+            };
+            assert_eq!(table.add(gpu), Ok(minor as usize));
+        }
+        // The earlier runtime published record 0; this start's bring-up wrote the 1:1 map.
+        let one_to_one = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 0, 0];
+        assert!(table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
+        assert!(!table.refresh_invalidated_ce(|_| Some(one_to_one)));
+        let CeState::Loaded(now) = table.facts(0x0400).unwrap().ce else {
+            panic!("GV100 map not re-read");
+        };
+        assert_eq!(now.pce_mask_for_lce(2), 0x4);
+        assert_eq!(record0.pce_mask_for_lce(2), 0x2);
+
+        // A failed read keeps it `Invalidated`, never the earlier map.
+        assert!(table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
+        assert!(table.refresh_invalidated_ce(|_| None));
+        assert_eq!(table.facts(0x0400).unwrap().ce, CeState::Invalidated);
+
+        // Another chip keeps its map; a map not loaded yet is left to the attach read.
+        assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x0600));
+        assert_eq!(table.facts(0x0600).unwrap().ce, CeState::Loaded(record0));
+        table.facts_mut(0x0400).unwrap().ce = CeState::NotLoaded;
+        assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x0400));
+        assert_eq!(table.facts(0x0400).unwrap().ce, CeState::NotLoaded);
+        assert!(!table.invalidate_gv100_ce_from_earlier_runtime(0x9900));
+    }
+
+    /// Deferred modeset VRAM frees from a removed GPU instance must never match or free
+    /// an allocation belonging to a reprobed GPU instance that reused the same `gpu_id`,
+    /// even if the 32-bit handle value is reused (#1525).
+    #[test]
+    fn modeset_vram_token_rejects_deferred_free_after_reprobe() {
+        let mut table = GpuTable::new();
+        let make_gpu = |bus: u8, minor: u32| Gpu {
+            card: card(bus, minor),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: None,
+            opens: 0,
+        };
+        let gpu_id = 0x0400u32;
+        assert_eq!(table.add(make_gpu(0x04, 0)), Ok(0));
+        let gen1 = table.instance_gen(gpu_id).expect("gen1 assigned");
+        assert_ne!(gen1, 0);
+
+        let handle = 42u32;
+        let token1 = GpuTable::encode_modeset_vram_token(gen1, handle);
+        assert_eq!(
+            table.modeset_vram_token_matches(gpu_id, gpu_id, token1),
+            Some(handle)
+        );
+        // Wildcard gpu_id=0 still matches while instance 1 is live.
+        assert_eq!(
+            table.modeset_vram_token_matches(0, gpu_id, token1),
+            Some(handle)
+        );
+
+        // Remove GPU: retire MODESET_VRAM_CLIENT objects, clear instance_gen, and verify
+        // VRAM occupancy returns to 0 while deferred frees are rejected.
+        let mut mem: super::super::memory::Table = super::super::memory::Table::new();
+        let modeset_client = 0xc1d0_f000u32;
+        mem.insert(super::super::memory::Object {
+            client: modeset_client,
+            handle,
+            gpu: gpu_id,
+            size: 0x10_0000,
+            backing: super::super::memory::Backing::Video {
+                offset: 0x10_0000,
+                bytes: 0x10_0000,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        })
+        .expect("insert gen1 modeset vram");
+        assert_eq!(mem.video_allocated_bytes(gpu_id), Ok(0x10_0000));
+        mem.remove_client_gpu(&mut super::super::memory::NoOs, modeset_client, gpu_id);
+        assert_eq!(mem.video_allocated_bytes(gpu_id), Ok(0));
+        assert!(mem.find(modeset_client, handle).is_none());
+
+        assert_eq!(table.remove(gpu_id), Ok(()));
+        assert_eq!(table.instance_gen(gpu_id), None);
+        assert_eq!(
+            table.modeset_vram_token_matches(gpu_id, gpu_id, token1),
+            None
+        );
+
+        // Reprobe GPU at the exact same gpu_id (BDF) and minor.
+        assert_eq!(table.add(make_gpu(0x04, 0)), Ok(0));
+        let gen2 = table.instance_gen(gpu_id).expect("gen2 assigned");
+        assert_ne!(gen2, gen1);
+
+        // Reprobed GPU allocates a new modeset VRAM object reusing the same 32-bit handle.
+        mem.insert(super::super::memory::Object {
+            client: modeset_client,
+            handle,
+            gpu: gpu_id,
+            size: 0x20_0000,
+            backing: super::super::memory::Backing::Video {
+                offset: 0x20_0000,
+                bytes: 0x20_0000,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        })
+        .expect("insert gen2 modeset vram");
+        assert_eq!(mem.video_allocated_bytes(gpu_id), Ok(0x20_0000));
+
+        // Even with the same handle, the stale token from gen1 must NOT match (neither with
+        // explicit gpu_id nor with wildcard gpu_id=0), leaving gen2's allocation intact.
+        assert_eq!(
+            table.modeset_vram_token_matches(gpu_id, gpu_id, token1),
+            None
+        );
+        assert_eq!(table.modeset_vram_token_matches(0, gpu_id, token1), None);
+        assert!(mem.find(modeset_client, handle).is_some());
+
+        // A token issued for gen2 matches normally.
+        let token2 = GpuTable::encode_modeset_vram_token(gen2, handle);
+        assert_eq!(
+            table.modeset_vram_token_matches(gpu_id, gpu_id, token2),
+            Some(handle)
+        );
+        // Zero generation or zero handle tokens are always rejected.
+        assert_eq!(
+            table.modeset_vram_token_matches(
+                gpu_id,
+                gpu_id,
+                GpuTable::encode_modeset_vram_token(0, handle)
+            ),
+            None
+        );
+        assert_eq!(
+            table.modeset_vram_token_matches(
+                gpu_id,
+                gpu_id,
+                GpuTable::encode_modeset_vram_token(gen2, 0)
+            ),
+            None
+        );
     }
 }

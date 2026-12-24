@@ -17,7 +17,7 @@ use crate::rmapi::control_table::ControlMethod;
 use crate::rmapi::escape::{self, Route};
 use crate::rmapi::event;
 use crate::rmapi::gpu::{Bound, CeState, DmaMapRecord, GpuClasses, Kind};
-use crate::rmapi::memory::{self, Backing, MappingContext, NoOs, OsMemory};
+use crate::rmapi::memory::{self, Backing, MappingContext, NoOs, OsDescPin, OsMemory};
 use crate::rmapi::providers::class_db::{self, DisplayFuse};
 use crate::rmapi::providers::kernel_ce::{self, CeMapping};
 use crate::rmapi::r620_translate;
@@ -35,6 +35,15 @@ pub struct MemMapperMapPin {
     phys_size: u64,
 }
 
+/// `NVOS46_PARAMETERS` (580.178.04 `nvos.h:2167`, the same in 620) after `flags`. The RPC's
+/// `NVOS46_PARAMETERS_v03_00` has `dmaOffset` at 0x28 instead (`gsp_rpc::MapMemoryDmaPayload`).
+pub mod nvos46 {
+    pub const FLAGS2: usize = 0x24;
+    pub const KIND_OVERRIDE: usize = 0x28;
+    pub const DMA_OFFSET: usize = 0x30;
+    pub const STATUS: usize = 0x38;
+}
+
 /// Result for an escape that the dispatcher accepts but that has no body in this slice.
 pub const EOPNOTSUPP: i32 = -95;
 /// Largest parameter block the adapter is asked to copy. Every command with a table entry
@@ -50,9 +59,11 @@ pub const MAX_PARAMS: usize = 0x4_0000;
 /// (`0x22430`, `0x22434`, `0x21c1c`, `0x21c38..=0x21c4c`), the FBPA ECC control register
 /// (`0x9a050c`), the six GV100 NVLink DLPL `NV_PNVL_LINK_STATE` registers
 /// (`0xa10000 + 0x8000 * i`, `i = 0..6`), and the thermal sensor `NV_THERM_I2CS_SENSOR_00`
-/// (`0x20400`), and the 11 pre-GSP FB/L2/bus-width geometry registers
-/// (`FbGeometry::REGISTERS`).
-pub const ATTACH_REGISTERS: [u32; 41] = [
+/// (`0x20400`), the 11 pre-GSP FB/L2/bus-width geometry registers
+/// (`FbGeometry::REGISTERS`), and the optional Maxwell/Pascal VGX branding fuse (BAR0 0x21510).
+/// The adapter reads them through [`ControlNode::gpu_attach_register`], which puts the
+/// chip's temperature sensor in place of `0x20400` ([`ATTACH_TEMPERATURE`]).
+pub const ATTACH_REGISTERS: [u32; 42] = [
     class_db::REGISTERS[0],
     class_db::REGISTERS[1],
     kernel_ce::REGISTERS[0],
@@ -94,7 +105,21 @@ pub const ATTACH_REGISTERS: [u32; 41] = [
     super::gpu::FbGeometry::REGISTERS[8],
     super::gpu::FbGeometry::REGISTERS[9],
     super::gpu::FbGeometry::REGISTERS[10],
+    0x2_1510, // fuse id 0xff000021 (`bIsVgx`) on Maxwell/Pascal
 ];
+
+/// The temperature sensor's index in [`ATTACH_REGISTERS`]. Each chip reads one register
+/// there, the sensor stock reads for it (`thermal_power::temperature_register`).
+pub const ATTACH_TEMPERATURE: usize = 29;
+/// Optional VGX branding fuse read; ignored on non-Maxwell/Pascal GPUs.
+pub const ATTACH_VGX_FUSE: usize = 41;
+
+/// Whether a failed read of attach register `index` leaves the snapshot publishable with the
+/// word passed on as all ones. This applies to temperature and the VGX fuse; other failed reads
+/// publish nothing.
+pub const fn attach_register_optional(index: usize) -> bool {
+    index == ATTACH_TEMPERATURE || index == ATTACH_VGX_FUSE
+}
 
 /// One ioctl: who issued it, the escape number and the kind of node it arrived on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,6 +286,7 @@ struct NegotiatedVersion {
     owner: u64,
     pid: u32,
     len: u8,
+    hinted: bool,
     version: [u8; 64],
 }
 
@@ -314,6 +340,21 @@ pub struct ControlNode<const C: usize, const R: usize, A: RmAlloc = DefaultAlloc
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+
+/// The handle an `NVOS32_PARAMETERS` block (`NV_ESC_RM_VID_HEAP_CONTROL`) frees: FREE (3) with
+/// FREE_HANDLE_PROVIDED names `hMemory` (+0x2c), HW_FREE (20) names `hResourceHandle` (+0x28).
+/// Stock (`rmapi_deprecated_vidheapctrl.c` `_nvos32FunctionFree`, `_nvos32FunctionHwFree`)
+/// frees it with RmFree, like NV_ESC_RM_FREE; the GA10x route runs its free hooks on it.
+pub fn vid_heap_free_handle(top: &[u8]) -> Option<u32> {
+    if top.len() < 0xb8 {
+        return None;
+    }
+    match word(top, 0x08) {
+        3 if word(top, 0x30) & 1 != 0 => Some(word(top, 0x2c)),
+        20 => Some(word(top, 0x28)),
+        _ => None,
+    }
 }
 fn quad(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
@@ -519,11 +560,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return false;
         }
         match escape {
-            0x2a => {
-                !(top.len() >= 12
-                    && server::gsp_host_side_control(word(top, 8))
-                    && !super::abi::gss_legacy(super::abi::current(), word(top, 8)))
-            }
+            0x2a => !(top.len() >= 12 && server::gsp_forwarder_keeps_host_side(word(top, 8))),
             0x34 => {
                 top.len() >= 20
                     && self
@@ -532,6 +569,108 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             _ => true,
         }
+    }
+
+    /// The UVM bridge for stock `nvidia-uvm.ko` names an RM object by handle only: stock passes no control file
+    /// (its "Bug 1624521" TODO). The object gets the RM dup share policy of `Server::may_share` with no control
+    /// file, and it must be on the UVM device's GPU `gpu_id` (0: not known) as `nvGpuOpsDupAddressSpace` and
+    /// `nvGpuOpsVerifyChannel` require (`OTHER_DEVICE_FOUND`).
+    #[inline(never)]
+    pub fn uvm_bridge_may_use(
+        &self,
+        caller: &Caller,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+    ) -> NvStatus {
+        if let Err(st) = self.server.may_share(caller, client, handle) {
+            return st;
+        }
+        self.uvm_bridge_on_gpu(client, handle, gpu_id)
+    }
+
+    fn uvm_bridge_on_gpu(&self, client: u32, handle: u32, gpu_id: u32) -> NvStatus {
+        match self.classes.find(client, handle) {
+            Some(entry) if gpu_id == 0 || entry.gpu_id == gpu_id => status::OK,
+            Some(_) => crate::uvm::status::OTHER_DEVICE_FOUND,
+            None => status::OBJECT_NOT_FOUND,
+        }
+    }
+
+    /// `uvm_bridge_may_use` at dup time, and the identity the bridge stores with the handle: the caller and
+    /// the creator pid of `client`.
+    #[inline(never)]
+    pub fn uvm_bridge_owner(
+        &self,
+        caller: &Caller,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+    ) -> Result<crate::uvm::interface_dispatch::BridgeOwner, NvStatus> {
+        let st = self.uvm_bridge_may_use(caller, client, handle, gpu_id);
+        if st != status::OK {
+            return Err(st);
+        }
+        Ok(crate::uvm::interface_dispatch::BridgeOwner {
+            pid: caller.pid,
+            admin: caller.admin,
+            client_pid: self.server.client_pid(client).unwrap_or(0),
+            object_id: self
+                .server
+                .resource_instance_id(client, handle)
+                .unwrap_or(0),
+        })
+    }
+
+    /// The re-check at each later use of a stored bridge handle. The client may have been freed and
+    /// its handles re-created by another user, so the client must still have the dup-time creator pid, and
+    /// the dup-time caller must still pass `uvm_bridge_may_use`.
+    #[inline(never)]
+    pub fn uvm_bridge_recheck(
+        &self,
+        owner: crate::uvm::interface_dispatch::BridgeOwner,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+    ) -> NvStatus {
+        if self.server.client_pid(client) != Some(owner.client_pid) {
+            return status::OBJECT_NOT_FOUND;
+        }
+        if owner.object_id != 0
+            && self.server.resource_instance_id(client, handle) != Some(owner.object_id)
+        {
+            return status::OBJECT_NOT_FOUND;
+        }
+        let caller = Caller {
+            owner: u64::MAX,
+            pid: owner.pid,
+            admin: owner.admin,
+            gpu_access: 0,
+            pinned: false,
+        };
+        self.uvm_bridge_may_use(&caller, client, handle, gpu_id)
+    }
+
+    /// Teardown (unset page directory, stop channel): the stored handle must still name the same
+    /// object (dup-time creator pid of the client, object on `gpu_id`). The share policy is not checked: a
+    /// revoked share must not stop UVM from undoing what it did to that object.
+    #[inline(never)]
+    pub fn uvm_bridge_same_object(
+        &self,
+        owner: crate::uvm::interface_dispatch::BridgeOwner,
+        client: u32,
+        handle: u32,
+        gpu_id: u32,
+    ) -> NvStatus {
+        if self.server.client_pid(client) != Some(owner.client_pid) {
+            return status::OBJECT_NOT_FOUND;
+        }
+        if owner.object_id != 0
+            && self.server.resource_instance_id(client, handle) != Some(owner.object_id)
+        {
+            return status::OBJECT_NOT_FOUND;
+        }
+        self.uvm_bridge_on_gpu(client, handle, gpu_id)
     }
 
     /// The driver's active version store: the isolated one of a unit test, else the global one.
@@ -576,27 +715,45 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// Use the process's delivered build-version reply if its open control files have no
-    /// explicit negotiation. Conflicting explicit versions leave the ABI ambiguous.
+    /// explicit negotiation or caller hint. Explicit `0xd2` records take precedence over
+    /// inferred hints; conflicting explicit records leave the ABI ambiguous.
     #[inline(never)]
     pub fn negotiated_major_for_pid(&self, pid: u32, build_major: Option<u32>) -> Option<u32> {
         if pid == 0 {
             return None;
         }
-        let mut matched: Option<u32> = None;
+        let mut explicit: Option<u32> = None;
+        let mut explicit_conflict = false;
+        let mut hinted: Option<u32> = None;
+        let mut hinted_conflict = false;
         for entry in self.negotiated_versions.iter().flatten() {
             if entry.pid == pid {
                 let len = usize::from(entry.len).min(63);
                 let Some(major) = parse_version_major(&entry.version[..len]) else {
                     continue;
                 };
-                match matched {
-                    None => matched = Some(major),
-                    Some(prev) if prev == major => {}
-                    Some(_) => return None,
+                if entry.hinted {
+                    match hinted {
+                        None => hinted = Some(major),
+                        Some(prev) if prev == major => {}
+                        Some(_) => hinted_conflict = true,
+                    }
+                } else {
+                    match explicit {
+                        None => explicit = Some(major),
+                        Some(prev) if prev == major => {}
+                        Some(_) => explicit_conflict = true,
+                    }
                 }
             }
         }
-        matched.or(build_major)
+        if explicit.is_some() {
+            return (!explicit_conflict).then_some(explicit).flatten();
+        }
+        if hinted.is_some() {
+            return (!hinted_conflict).then_some(hinted).flatten();
+        }
+        build_major
     }
 
     #[inline(never)]
@@ -605,6 +762,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         owner: u64,
         pid: u32,
         version: &[u8],
+        hinted: bool,
     ) -> bool {
         let len = version.len().min(63);
         if len == 0 {
@@ -616,6 +774,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     entry.pid = pid;
                 }
                 entry.len = len as u8;
+                entry.hinted = hinted;
                 let mut i = 0usize;
                 while i < len {
                     entry.version[i] = core::hint::black_box(version[i]);
@@ -630,6 +789,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 owner,
                 pid,
                 len: len as u8,
+                hinted,
                 version: [0; 64],
             };
             let mut i = 0usize;
@@ -720,7 +880,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let store = client::global_version_store();
         let slots = &mut self.negotiated_versions;
         store.perform_version_check(bytes, cur_slice, |negotiated| {
-            Self::set_negotiated_version_in(slots, owner, pid, negotiated)
+            Self::set_negotiated_version_in(slots, owner, pid, negotiated, false)
         })
     }
 
@@ -729,19 +889,59 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.check_version_str_for_pid(owner, 0, bytes)
     }
 
+    /// Records the calling process's own library build version (for example from a
+    /// mapped `libcuda.so.<ver>`) on `file_owner` when `driver_version=auto` and
+    /// `strict_version_check=0`, provided `file_owner` has not already negotiated a
+    /// version explicitly via `NV_ESC_CHECK_VERSION_STR` (`0xd2`).
+    ///
+    /// Returns `0` when the hint is recorded or safely ignored (non-auto, strict,
+    /// unsupported version, or `file_owner` already has a record), and `-12`
+    /// (`-ENOMEM`) when an eligible hint cannot be stored.
+    ///
+    /// Per-file only: never mutates the global driver version, so mixed-release
+    /// non-negotiating clients (e.g. R580 and R620 `libcuda`) each receive a
+    /// `0x101`/`0x13e` build-version reply and per-PID layout matching their own
+    /// build without affecting any other process (#1592, keeping #1581 fixed).
+    #[inline(never)]
+    pub fn hint_caller_build_version(&mut self, file_owner: u64, pid: u32, version: &[u8]) -> i32 {
+        if file_owner == 0 || version.is_empty() || version.len() > 63 {
+            return 0;
+        }
+        let store = self.version_store();
+        if !store.is_auto_mode() || store.is_strict_check() {
+            return 0;
+        }
+        if !client::driver_version_major_supported(version) {
+            return 0;
+        }
+        let mut cur_buf = [0u8; 64];
+        if self.copy_negotiated_version(file_owner, &mut cur_buf) != 0 {
+            return 0;
+        }
+        if Self::set_negotiated_version_in(
+            &mut self.negotiated_versions,
+            file_owner,
+            pid,
+            version,
+            true,
+        ) {
+            0
+        } else {
+            -12 // ENOMEM
+        }
+    }
+
     /// The cache key of a request the cache may answer or keep: the command is cacheable
     /// in the current mode and the request passed what `_nv015942rm` checks before the
     /// lookup (not a NULL command, `flags & 3` clear, an existing client, the table's size
-    /// and a pointer). `None` in the key means the object has no GPU attribute.
-    fn cache_request(
-        &self,
-        caller: &Caller,
-        request: &Control,
-    ) -> Option<(&'static ControlMethod, Option<u8>)> {
+    /// and a pointer). The client need not belong to the calling file: the original answers from the
+    /// cache before any ownership check (oracle case `gpu-control-cache`). `None` in the key means the
+    /// object has no GPU attribute.
+    fn cache_request(&self, request: &Control) -> Option<(&'static ControlMethod, Option<u8>)> {
         if request.cmd & 0x3fff == 0
             || request.flags & 3 != 0
             || request.cmd == client::CMD_BUILD_VERSION
-            || self.server.client_owner(request.client) != Some(caller.owner)
+            || self.server.client_owner(request.client).is_none()
         {
             return None;
         }
@@ -856,7 +1056,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             escape::RM_CONTROL
                 if self
-                    .cache_request(&caller, &control_request(top))
+                    .cache_request(&control_request(top))
                     .is_some_and(|(method, key)| {
                         method.param_size as usize <= MAX_PARAMS
                             && key.is_some_and(|key| self.cache.may_hit(key, method, caller.admin))
@@ -900,6 +1100,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         0
     }
 
+    /// Whether the adapter copies the nested buffer back out: only after an OK status,
+    /// as `serverControlApiCopyOut` skips the embedded copy-out of a failed control.
+    pub fn nested_copy_out(top: &[u8]) -> bool {
+        status_offset(escape::RM_CONTROL, top.len()).is_some_and(|offset| word(top, offset) == 0)
+    }
+
     /// The nested buffers of a control request, when the command has some: 0x80170d
     /// `NV0080_CTRL_CMD_FIFO_GET_CHANNELLIST` carries `numChannels` handles at
     /// `pChannelHandleList` and receives as many channel ids at `pChannelList`
@@ -933,20 +1139,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if cmd == crate::rmapi::gpu::CMD_FB_INFO_V1 && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 128 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 8 * count as usize,
-            });
+            return (count != 0
+                && count <= crate::rmapi::gpu::FB_INFO_MAX_LIST_SIZE as u32
+                && list_ptr != 0)
+                .then(|| Nested {
+                    input: list_ptr,
+                    output: list_ptr,
+                    len: 8 * count as usize,
+                });
         }
         if cmd == crate::rmapi::gpu::CMD_BUS_INFO && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 0x33 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 8 * count as usize,
-            });
+            return (count != 0
+                && count <= crate::rmapi::gpu::BUS_INFO_MAX_LIST_SIZE as u32
+                && list_ptr != 0)
+                .then(|| Nested {
+                    input: list_ptr,
+                    output: list_ptr,
+                    len: 8 * count as usize,
+                });
         }
         if cmd == 0x80_1104 && params.len() == 16 {
             // NV0080_CTRL_CMD_GR_GET_INFO: { u32 grInfoListSize; u32 pad; NvP64 grInfoList; }, up to the interface's
@@ -1007,11 +1219,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if cmd == crate::rmapi::gpu::CMD_BIOS_INFO && params.len() == 16 {
             let count = word(params, 0);
             let list_ptr = quad(params, 8);
-            return (count != 0 && count <= 32 && list_ptr != 0).then(|| Nested {
-                input: list_ptr,
-                output: list_ptr,
-                len: 8 * count as usize,
-            });
+            return (count != 0
+                && count <= crate::rmapi::gpu::BIOS_INFO_MAX_SIZE as u32
+                && list_ptr != 0)
+                .then(|| Nested {
+                    input: list_ptr,
+                    output: list_ptr,
+                    len: 8 * count as usize,
+                });
         }
         if cmd == memory::CMD_MEM_SURFACE_INFO && params.len() == 16 {
             let count = word(params, 0);
@@ -1051,6 +1266,21 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: len as usize,
             });
         }
+        // NVA0BC_CTRL_CMD_NVENC_SW_SESSION_UPDATE_INFO: the timestamp entries are copied whole, except
+        // for serialized requests, which stock's `embeddedParamCopyIn` skips.
+        if cmd == crate::rmapi::ctrl_ext10::CMD_CLS_A0BC_0101
+            && params.len() == 32
+            && word(top, 12) & crate::rmapi::server::CONTROL_FLAG_SERIALIZED == 0
+        {
+            let ptr = quad(params, 24);
+            return crate::rmapi::ctrl_ext10::nvenc_update_info_entries(params)
+                .filter(|&count| count != 0)
+                .map(|count| Nested {
+                    input: ptr,
+                    output: ptr,
+                    len: 16 * count as usize,
+                });
+        }
         None
     }
 
@@ -1081,6 +1311,88 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             nested: &mut [],
         };
         let _ = self.server.free(&caller, client, object, &mut bound);
+    }
+
+    /// Frees `(client, object)` from `Server` and `GpuClasses` only, for an object that has no
+    /// GSP-RM or hardware side (a `mirror_gsp_placeholder` reservation), and returns the status.
+    /// A CPU-only reservation (`reserve_cpu_object`) takes no children (`server::is_childless_class`), so this is a
+    /// leaf free: no operating-system or engine side and no event cancellation are needed.
+    pub fn free_placeholder(&mut self, owner: u64, client: u32, object: u32) -> NvStatus {
+        let caller = Caller {
+            owner,
+            admin: true,
+            gpu_access: !0u32,
+            pid: 0,
+            pinned: false,
+        };
+        let mut os = NoOs;
+        let mut engine = NoEngine;
+        let mut bound = Bound {
+            classes: &mut self.classes,
+            gpus: &mut self.gpus,
+            os: &mut os,
+            engine: &mut engine,
+            nested: &mut [],
+        };
+        let st = self.server.free(&caller, client, object, &mut bound).status;
+        // The pending-free list has room for every resource (`Server::alloc_resource_slot`); a reservation still in
+        // the table after an OK free is reported, never left behind silently.
+        if st == status::OK && self.server.object(client, object).is_some() {
+            return status::NO_MEMORY;
+        }
+        st
+    }
+
+    /// Reserves `(client, handle)` for a CPU-only object such as `NV9010_VBLANK_CALLBACK` (a placeholder in `Server`
+    /// and `GpuClasses`, see [`Self::mirror_gsp_placeholder`]). A handle already in `GpuClasses` is refused with
+    /// `NV_ERR_INSERT_DUPLICATE_NAME` even when `Server` does not have it: an object a gsp_bringup GPU allocated in
+    /// GSP-RM is recorded only there. Its release (a leaf: nothing is allocated, duplicated or mirrored beneath NV9010,
+    /// `server::is_childless_class`, and it cannot be duplicated) needs no allocation: `Server` takes the room every
+    /// free needs in the pending-free list when a resource is inserted.
+    pub fn reserve_cpu_object(
+        &mut self,
+        caller: &Caller,
+        client: u32,
+        parent: u32,
+        handle: u32,
+        class: u32,
+    ) -> NvStatus {
+        if self.classes.find(client, handle).is_some() {
+            return status::INSERT_DUPLICATE_NAME;
+        }
+        self.mirror_gsp_placeholder(caller, client, parent, handle, class)
+    }
+
+    /// Whether `(client, handle)` is a [`Self::reserve_cpu_object`] reservation of `class`.
+    pub fn is_cpu_reservation(&self, client: u32, handle: u32, class: u32) -> bool {
+        self.classes
+            .find(client, handle)
+            .is_some_and(|e| e.kind == Kind::BinaryApi && e.instance == class)
+    }
+
+    /// For an `NV_ESC_RM_ALLOC` or `NV_ESC_RM_DUP_OBJECT` that is forwarded to GSP-RM without the local duplicate
+    /// check (gsp_bringup): when its new handle is a [`Self::reserve_cpu_object`] reservation of `class` of the same
+    /// client, writes `NV_ERR_INSERT_DUPLICATE_NAME` as the escape status and returns true. GSP-RM does not see
+    /// CPU-only objects, so the handle would otherwise name two objects. When its parent is such a reservation, writes
+    /// `NV_ERR_INVALID_OBJECT_PARENT` and returns true: the reservation takes no children
+    /// (`server::is_childless_class`).
+    pub fn refuse_forward_onto_reservation(&self, esc: u32, top: &mut [u8], class: u32) -> bool {
+        if !matches!(esc, escape::RM_ALLOC | escape::RM_DUP_OBJECT) || top.len() < 12 {
+            return false;
+        }
+        let client = word(top, 0);
+        let st = if self.is_cpu_reservation(client, word(top, 8), class) {
+            status::INSERT_DUPLICATE_NAME
+        } else if self.is_cpu_reservation(client, word(top, 4), class) {
+            status::INVALID_OBJECT_PARENT
+        } else {
+            return false;
+        };
+        let Some(off) = status_offset(esc, top.len()) else {
+            return false;
+        };
+        set_word(top, off, st.0);
+        true
     }
 
     /// Mirrors a GSP-RM-allocated channel hierarchy object (`0xa06c`, `0x9067`, `0xc36f..=0xcb6f`)
@@ -1216,6 +1528,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INSUFFICIENT_RESOURCES;
             }
         }
+        self.classes
+            .rebind_copied_context_dma(obj.client, obj.handle);
         if src_entry.kind == Kind::VaSpace {
             let st = self
                 .classes
@@ -1324,7 +1638,28 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     if channel.internal_userd {
                         crate::fifo::USERD_BYTES as u64
                     } else {
-                        0x1000
+                        // Bound the map to the client's USERD memory object. A freed
+                        // object has no extent to bound it to.
+                        let bytes = match self.classes.memory.find(client, channel.userd_memory) {
+                            Some(memory::Object {
+                                gpu,
+                                size,
+                                backing:
+                                    Backing::Video {
+                                        offset: base,
+                                        scatter_id: 0,
+                                        ..
+                                    },
+                                ..
+                            }) if channel.userd_memory != 0 && gpu == channel.gpu => {
+                                memory::userd_map_bytes(channel.userd & !0x1ff, base, size)
+                            }
+                            _ => 0,
+                        };
+                        if bytes == 0 {
+                            return status::NOT_SUPPORTED;
+                        }
+                        bytes
                     }
                 };
                 memory::Object {
@@ -1340,6 +1675,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         scatter_id: 0,
                     },
                     p2p: 0,
+                    device_read_only: false,
                     duped: false,
                 }
             }
@@ -1410,6 +1746,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         kernel_io: false,
                         userd_cookie: 0,
                         bar1_cookie: 0,
+                        runtime_bar1: false,
                     });
                     return status::OK;
                 }
@@ -1475,6 +1812,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     kernel_io: false,
                     userd_cookie: 0,
                     bar1_cookie: 0,
+                    runtime_bar1: false,
                 });
                 status::OK
             }
@@ -1485,7 +1823,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 };
                 let phys_only = is_kernel && (sent & 0x4000) != 0;
                 let read_only = (flags & 3) == 1;
-                let (address, userd_cookie, bar1_cookie) = if seg_avail < length {
+                // A user BAR1 map leaves a record on the device file that outlives the unmap
+                // and the free; its pin slot is taken before the OS makes it.
+                let pin = if is_kernel || userd_block.is_some() {
+                    None
+                } else {
+                    match self.classes.memory.reserve_cpu_map_pin() {
+                        Some(slot) => Some(slot),
+                        None => return status::INSUFFICIENT_RESOURCES,
+                    }
+                };
+                let (address, userd_cookie, bar1_cookie, runtime_bar1) = if seg_avail < length {
                     if is_kernel || userd_block.is_some() {
                         return status::NOT_SUPPORTED;
                     }
@@ -1500,7 +1848,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     match os
                         .map_video_scatter_with_cookie(object.gpu, extents, read_only, descriptor)
                     {
-                        Ok((address, cookie)) => (address, 0, cookie),
+                        Ok((address, cookie, owner)) => {
+                            if let (Some(slot), true) = (pin, owner != 0) {
+                                self.classes.memory.commit_cpu_map_pin(
+                                    slot,
+                                    owner,
+                                    object.gpu,
+                                    object.backing,
+                                );
+                            }
+                            (address, 0, cookie, cookie != 0)
+                        }
                         Err(status) => return status,
                     }
                 } else if let Some(block) = userd_block {
@@ -1512,23 +1870,33 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         caller.owner,
                         block,
                     ) {
-                        Ok((address, cookie)) => (address, cookie, 0),
+                        Ok((address, cookie)) => (address, cookie, 0, false),
                         Err(status) => return status,
                     }
                 } else if phys_only {
                     match os.kernel_video_phys_with_cookie(object.gpu, phys, length, read_only) {
-                        Ok((address, cookie)) => (address, 0, cookie),
+                        Ok((address, cookie, rt)) => (address, 0, cookie, rt),
                         Err(status) => return status,
                     }
                 } else if is_kernel {
                     match os.kernel_map_video_with_cookie(object.gpu, phys, length, read_only) {
-                        Ok((address, cookie)) => (address, 0, cookie),
+                        Ok((address, cookie, rt)) => (address, 0, cookie, rt),
                         Err(status) => return status,
                     }
                 } else {
+                    let Some(window) = memory::cpu_map_window(phys, length) else {
+                        return status::INVALID_LIMIT;
+                    };
                     match os.map_video_with_cookie(object.gpu, phys, length, read_only, descriptor)
                     {
-                        Ok((address, cookie)) => (address, 0, cookie),
+                        Ok((address, cookie, owner)) => {
+                            if let (Some(slot), true) = (pin, owner != 0) {
+                                self.classes
+                                    .memory
+                                    .commit_cpu_map_pin(slot, owner, object.gpu, window);
+                            }
+                            (address, 0, cookie, cookie != 0)
+                        }
                         Err(status) => return status,
                     }
                 };
@@ -1551,6 +1919,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     kernel_io: is_kernel && !phys_only && userd_cookie == 0,
                     userd_cookie,
                     bar1_cookie,
+                    runtime_bar1,
                 };
                 if let Err(error) = self.classes.memory.add_mapping(mapping) {
                     memory::release_video_mapping(os, object.gpu, &mapping);
@@ -1565,16 +1934,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 compat_window,
                 ..
             } => {
-                // A non-admin class-0x3f client may allocate the register object for
-                // GL compatibility, but may only map the 64 KiB compatibility window;
-                // anything else would hand it the whole BAR0 read aperture.
+                // A non-admin class-0x3f client may allocate the register object (class flags
+                // 0x8103), but stock 580.178.04 (`_nv043676rm`) refuses all non-admin CPU
+                // mappings of a 0x3f BAR0 register window with `NV_ERR_PROTECTION_FAULT` (0x5f).
                 if compat_window && !caller.admin {
-                    let Some(end) = offset.checked_add(length) else {
-                        return status::INVALID_BASE;
-                    };
-                    if end > memory::LOCAL_PRIVILEGED_COMPAT_BYTES {
-                        return status::INSUFFICIENT_PERMISSIONS;
-                    }
+                    return status::PROTECTION_FAULT;
                 }
                 let address = if is_kernel {
                     match os.kernel_map_register(object.gpu, base + offset, length) {
@@ -1609,6 +1973,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     kernel_io: false,
                     userd_cookie: 0,
                     bar1_cookie: 0,
+                    runtime_bar1: false,
                 });
                 status::OK
             }
@@ -1685,9 +2050,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
-    /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes).
-    /// `flags` is at `+0x20`, `flags2` at `+0x24`, `kindOverride` at `+0x28`,
-    /// `dmaOffset` at `+0x30`, `status` at `+0x38`.
+    /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes, [`nvos46`]).
     fn map_memory_dma(
         &mut self,
         os: &mut dyn OsMemory,
@@ -1707,9 +2070,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let mem_offset = quad(top, 0x10);
         let req_len = quad(top, 0x18);
         let flags = word(top, 0x20);
-        let _flags2 = word(top, 0x24);
-        let kind_override = word(top, 0x28);
-        let in_va = quad(top, 0x30);
+        let _flags2 = word(top, nvos46::FLAGS2);
+        let kind_override = word(top, nvos46::KIND_OVERRIDE);
+        let in_va = quad(top, nvos46::DMA_OFFSET);
         // Verified against 580.196.07 `dmaAllocMap_IMPL` (`0x242177`, `0x242192`) and
         // `virtmemMapTo_IMPL` (`0x2ffd1c`):
         // - bit 15 (`0x0000_8000`): NVOS46_FLAGS_DMA_OFFSET_FIXED (bit 29 is REUSE_ALLOC)
@@ -1822,6 +2185,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INVALID_ARGUMENT;
             }
         }
+        if let Err(st) = memory::dma_map_read_only(&backing, flags) {
+            return st;
+        }
         let req_map = if let Some(range) = virt_range {
             let va_base = fixed_va.unwrap_or(range.base) & !0xfff;
             let Some(va_adj) = va_base.checked_add(pte_adjust) else {
@@ -1859,6 +2225,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         {
             return status::INVALID_ARGUMENT;
         }
+        // Without GSP-RM, scope cross-client overlap checks to the target hardware page
+        // directory: `(gpu, 0)` is the shared default directory, while `(gpu, space_pdb)`
+        // isolates independent externally-owned UVM page directories.
+        let shared_gpu = match self.gpus.facts_mut(gpu) {
+            Some(f) if f.uses_gsp_rm() => None,
+            _ => Some((gpu, space_pdb)),
+        };
         let map_len_for_va = map_len_aligned.max(0x1000);
         let (va_aligned, dma_va_slot) = if let Some(va_raw) = fixed_va {
             let aligned = va_raw & !0xfff;
@@ -1871,6 +2244,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 map_len_for_va,
                 map_len_aligned,
                 virt_range.is_none(),
+                shared_gpu,
             ) else {
                 return status::NO_MEMORY;
             };
@@ -1889,6 +2263,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 space_id,
                 map_len_for_va,
                 map_len_aligned,
+                shared_gpu,
             ) {
                 (alloc_va, Some((slot, None)))
             } else {
@@ -2049,11 +2424,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// The stand-in memory object that lets `NV_ESC_RM_MAP_MEMORY_DMA` map a compute object
-    /// (`*_COMPUTE_A/B`, class `0x??c0` from Volta on), as `kgrobjSetComputeMmio` and
-    /// `kgrobjGetMemInterMapParams` (580.178.04 `kernel_graphics_object.c`) allow: one 4 KiB
-    /// page of kind SMSKED_MESSAGE whose address the GPU ignores. The object owns no video
-    /// memory, so its backing has zero bytes and nothing is pinned, scrubbed or released for
-    /// it. `None` for every other handle, which keeps `INVALID_OBJECT_HANDLE`.
+    /// (`*_COMPUTE_A/B`, class `0xc0c0`/`0xc1c0` and `0xc3c0..=0xcfc0`), as stock 580.196.07
+    /// `_nv041217rm` (`kgrobjSetComputeMmio`) -> `_nv041180rm` and `_nv041209rm`
+    /// (`kgrobjGetMemInterMapParams`) allow on MMU-v2 GPUs: one 4 KiB page of kind
+    /// SMSKED_MESSAGE whose address the GPU ignores. The object owns no video memory, so its
+    /// backing has zero bytes and nothing is pinned, scrubbed or released for it. `None` for
+    /// every other handle, which keeps `INVALID_OBJECT_HANDLE`.
     pub fn compute_mmio_object(
         &self,
         client: u32,
@@ -2086,6 +2462,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 scatter_id: 0,
             },
             p2p: 0,
+            device_read_only: false,
             duped: true,
         })
     }
@@ -2584,13 +2961,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     status::INVALID_ARGUMENT
                 }
             }
-            Backing::UserPages { pages, .. } => {
+            Backing::UserPages {
+                pages,
+                gpu_cacheable,
+                ..
+            } => {
                 if let Ok((pte_kind, read_only, volatile)) = memory::resolve_mapping_pte_attrs(
                     plan.turing_plus,
                     plan.flags,
                     plan.kind_override,
                     true,
-                    false,
+                    gpu_cacheable,
                     0,
                     plan.virt_kind,
                 ) {
@@ -2815,8 +3196,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Err(st) => {
                 let failed_unconfirmed = engine.take_last_map_unconfirmed(plan.gpu);
                 let failed_touched = engine.take_last_map_touched_ptes(plan.gpu);
-                let pending_client = if plan.dma_sparse { plan.client } else { 0 };
-                let pending_dma = if plan.dma_sparse { plan.dma } else { 0 };
                 if let Some(old) = existing_live {
                     if mapped_bytes == 0 && !failed_unconfirmed && !failed_touched {
                         return Ok(st);
@@ -2873,24 +3252,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         );
                         return Err(st);
                     }
-                    let pending_rec = crate::rmapi::gpu::DmaMapRecord {
-                        client: pending_client,
-                        dma: pending_dma,
-                        memory: 0,
-                        resolved_mem: 0,
-                        gpu: plan.gpu,
-                        space_pdb: plan.space_pdb,
-                        space_id: plan.space_id,
-                        va: plan.va_aligned,
-                        size: full_span,
-                        phys_gpu: plan.phys_gpu,
-                        phys_size: plan.size,
-                        phys_backing: Some(plan.mem.backing),
-                        pending_cleanup: true,
-                        hw_mapped: engine.has_engine(),
-                        mem_mapper_cleanup: false,
-                        dma_sparse: plan.dma_sparse,
-                    };
+                    let pending_rec =
+                        Self::pending_dma_record(plan, engine, plan.va_aligned, full_span);
                     match self.classes.record_dma_map(pending_rec) {
                         Ok(Some(superseded)) => {
                             self.rollback_dma_va_table_after_pending(
@@ -2944,26 +3307,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         });
                         self.classes
                             .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-                        let _ = self
-                            .classes
-                            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                                client: pending_client,
-                                dma: pending_dma,
-                                memory: 0,
-                                resolved_mem: 0,
-                                gpu: plan.gpu,
-                                space_pdb: plan.space_pdb,
-                                space_id: plan.space_id,
-                                va: plan.va_aligned,
-                                size: pending_len,
-                                phys_gpu: plan.phys_gpu,
-                                phys_size: plan.size,
-                                phys_backing: Some(plan.mem.backing),
-                                pending_cleanup: true,
-                                hw_mapped: engine.has_engine(),
-                                mem_mapper_cleanup: false,
-                                dma_sparse: plan.dma_sparse,
-                            });
+                        let _ = self.classes.record_dma_map(Self::pending_dma_record(
+                            plan,
+                            engine,
+                            plan.va_aligned,
+                            pending_len,
+                        ));
                         if let Some((slot, prev)) = plan.dma_va_slot {
                             self.classes.memory.rollback_dma_va(slot, prev);
                         }
@@ -2980,26 +3329,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     if unconfirmed_len != 0 {
                         self.classes
                             .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-                        let _ = self
-                            .classes
-                            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                                client: pending_client,
-                                dma: pending_dma,
-                                memory: 0,
-                                resolved_mem: 0,
-                                gpu: plan.gpu,
-                                space_pdb: plan.space_pdb,
-                                space_id: plan.space_id,
-                                va: unconfirmed_va,
-                                size: unconfirmed_len,
-                                phys_gpu: plan.phys_gpu,
-                                phys_size: plan.size,
-                                phys_backing: Some(plan.mem.backing),
-                                pending_cleanup: true,
-                                hw_mapped: engine.has_engine(),
-                                mem_mapper_cleanup: false,
-                                dma_sparse: plan.dma_sparse,
-                            });
+                        let _ = self.classes.record_dma_map(Self::pending_dma_record(
+                            plan,
+                            engine,
+                            unconfirmed_va,
+                            unconfirmed_len,
+                        ));
                         if let Some((slot, prev)) = plan.dma_va_slot {
                             self.classes.memory.rollback_dma_va(slot, prev);
                         }
@@ -3011,6 +3346,36 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// The pending-cleanup record left when a DMA map must stay visible to a
+    /// deferred scrub after the engine mapping was rolled back. `va`/`size`
+    /// describe the range that still needs cleaning; sparse maps retain their
+    /// client/dma so the scrub can find the object.
+    fn pending_dma_record(
+        plan: &DmaMapExecPlan,
+        engine: &dyn Engine,
+        va: u64,
+        size: u64,
+    ) -> crate::rmapi::gpu::DmaMapRecord {
+        crate::rmapi::gpu::DmaMapRecord {
+            client: if plan.dma_sparse { plan.client } else { 0 },
+            dma: if plan.dma_sparse { plan.dma } else { 0 },
+            memory: 0,
+            resolved_mem: 0,
+            gpu: plan.gpu,
+            space_pdb: plan.space_pdb,
+            space_id: plan.space_id,
+            va,
+            size,
+            phys_gpu: plan.phys_gpu,
+            phys_size: plan.size,
+            phys_backing: Some(plan.mem.backing),
+            pending_cleanup: true,
+            hw_mapped: engine.has_engine(),
+            mem_mapper_cleanup: false,
+            dma_sparse: plan.dma_sparse,
+        }
+    }
+
     #[inline(never)]
     fn record_pending_dma_cleanup(
         &mut self,
@@ -3018,33 +3383,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         plan: &DmaMapExecPlan,
     ) {
-        let pending_client = if plan.dma_sparse { plan.client } else { 0 };
-        let pending_dma = if plan.dma_sparse { plan.dma } else { 0 };
         let existing_live =
             self.classes
                 .find_dma_map(plan.client, plan.dma, plan.handle, plan.va_aligned);
         self.classes
             .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
-        match self
-            .classes
-            .record_dma_map(crate::rmapi::gpu::DmaMapRecord {
-                client: pending_client,
-                dma: pending_dma,
-                memory: 0,
-                resolved_mem: 0,
-                gpu: plan.gpu,
-                space_pdb: plan.space_pdb,
-                space_id: plan.space_id,
-                va: plan.va_aligned,
-                size: plan.map_len_aligned,
-                phys_gpu: plan.phys_gpu,
-                phys_size: plan.size,
-                phys_backing: Some(plan.mem.backing),
-                pending_cleanup: true,
-                hw_mapped: engine.has_engine(),
-                mem_mapper_cleanup: false,
-                dma_sparse: plan.dma_sparse,
-            }) {
+        match self.classes.record_dma_map(Self::pending_dma_record(
+            plan,
+            engine,
+            plan.va_aligned,
+            plan.map_len_aligned,
+        )) {
             Ok(Some(old)) => {
                 self.rollback_dma_va_table_after_pending(plan.dma_va_slot, Some(&old));
                 if let Some(old_backing) = old.phys_backing {
@@ -3085,7 +3434,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let backing = plan.mem.backing;
         if st == status::OK {
-            top[0x30..0x38].copy_from_slice(&plan.out_va.to_le_bytes());
+            set_quad(top, nvos46::DMA_OFFSET, plan.out_va);
             if plan.map_len_aligned != 0 {
                 let record = crate::rmapi::gpu::DmaMapRecord {
                     client: plan.client,
@@ -3351,7 +3700,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         const FLAG_HANDLE_PROVIDED: u32 = 0x0000_4000;
         const FLAG_USE_BEGIN_END: u32 = 0x0002_0000;
         const FLAG_VIRTUAL: u32 = 0x0008_0000;
-        const FREE_HANDLE_PROVIDED: u32 = 0x0000_0001;
 
         match func {
             // NVOS32_FUNCTION_ALLOC_SIZE (2), ALLOC_TILED_PITCH_HEIGHT (6), ALLOC_SIZE_RANGE (14)
@@ -3518,11 +3866,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 st
             }
             // NVOS32_FUNCTION_FREE (3): data.Free { owner(+0x28), hMemory(+0x2c), flags(+0x30) }.
-            3 => {
-                if (word(top, 0x30) & FREE_HANDLE_PROVIDED) == 0 {
-                    return status::INVALID_ARGUMENT;
-                }
-                let h_mem = word(top, 0x2c);
+            // NVOS32_FUNCTION_HW_FREE (20): data.HwFree { hResourceHandle(+0x28), flags(+0x2c) }.
+            3 | 20 => {
+                let Some(h_mem) = vid_heap_free_handle(top) else {
+                    return status::INVALID_ARGUMENT; // FREE without FREE_HANDLE_PROVIDED
+                };
                 let mut bound = Bound {
                     classes: &mut self.classes,
                     gpus: &mut self.gpus,
@@ -3609,18 +3957,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 set_quad(top, 0x38, largest_sz_b);
                 set_quad(top, 0x40, base_b);
                 status::OK
-            }
-            // NVOS32_FUNCTION_HW_FREE (20): data.HwFree { hResourceHandle(+0x28), flags(+0x2c) }.
-            20 => {
-                let h_mem = word(top, 0x28);
-                let mut bound = Bound {
-                    classes: &mut self.classes,
-                    gpus: &mut self.gpus,
-                    os,
-                    engine,
-                    nested: &mut [],
-                };
-                self.server.free(caller, h_root, h_mem, &mut bound).status
             }
             // NVOS32_FUNCTION_ALLOC_OS_DESCRIPTOR (27): translates to NV01_MEMORY_SYSTEM_OS_DESCRIPTOR (0x71).
             27 => {
@@ -3878,6 +4214,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 kernel_io: false,
                 userd_cookie: 0,
                 bar1_cookie: 0,
+                runtime_bar1: false,
             });
             return status::OK;
         }
@@ -3947,6 +4284,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             kernel_io: false,
             userd_cookie: 0,
             bar1_cookie: 0,
+            runtime_bar1: false,
         });
         status::OK
     }
@@ -4135,19 +4473,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(bars) = gpu.bars else {
             return status::NOT_SUPPORTED;
         };
-        let usable_vram = if gpu.vram_total_bytes != 0 {
-            gpu.vram_total_bytes
-        } else {
-            gpu.video
-                .map_or(0, |v| v.last.saturating_add(1).saturating_add(0x2000_0000))
-        };
+        // The reported heap follows the published video region (`[base, last]`, already
+        // PMA-adjusted when the window is on), so the LOCAL_USER limit agrees with
+        // `FB_GET_INFO_V2` instead of a fixed `0x4_4780` KiB deduction.
+        let (usable_vram, explicit_heap) = crate::rmapi::gpu::fb_info_usable_and_heap(gpu);
         let mut fb_params = [0u8; 12];
         set_word(&mut fb_params, 0, 1);
         set_word(&mut fb_params, 4, 0x09); // heap size in KiB
-        let st = crate::rmapi::gpu::fb_info_v2_for_gpu(
+        let st = crate::rmapi::gpu::fb_info_v2_for_gpu_with_explicit_heap(
             gpu,
             &bars,
             usable_vram,
+            explicit_heap,
             alloc_bytes,
             &mut fb_params,
         );
@@ -4190,6 +4527,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         engine: &mut dyn Engine,
         caller: &Caller,
         top: &[u8],
+        kernel: bool,
+        os_desc: Option<&mut OsDescPin>,
     ) -> NvStatus {
         let (root, parent, new, flags) = (word(top, 0), word(top, 4), word(top, 8), word(top, 16));
         let (address, limit) = (quad(top, 24), quad(top, 32));
@@ -4197,7 +4536,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             Ok(request) => request,
             Err(status) => return status,
         };
-        let lock = match os.lock_user_pages(address, request.pages, request.writable) {
+        if kernel {
+            return status::NOT_SUPPORTED;
+        }
+        // The ioctl is the only user entry and must supply the slot. Only the modeset
+        // kernel entry omits it, and that entry returns above.
+        let pinned = match os_desc {
+            Some(pin) => pin.take(address, request.pages, request.writable),
+            None => Err(status::INVALID_STATE),
+        };
+        // A successful take transfers the token to core. The object keeps it on success
+        // and core unpins it on failure. In both cases the ioctl sees taken and skips its unpin.
+        let lock = match pinned {
             Ok(lock) => lock,
             Err(status::INVALID_ADDRESS) => {
                 // Not pageable memory: an I/O mapping of the process, which this driver
@@ -4294,6 +4644,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             params,
             &mut [],
             writes,
+            None,
         )
     }
 
@@ -4319,6 +4670,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             params,
             nested,
             writes,
+            None,
         )
     }
 
@@ -4336,9 +4688,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         params: &mut [u8],
         nested: &mut [u8],
         writes: &mut UserWrites,
+        os_desc: Option<&mut OsDescPin>,
     ) -> i32 {
         self.execute_full_impl(
-            os, engine, call, file_owner, top, params, nested, writes, false,
+            os, engine, call, file_owner, top, params, nested, writes, false, os_desc,
         )
     }
 
@@ -4368,6 +4721,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             nested,
             writes,
             true,
+            None,
         )
     }
 
@@ -4383,6 +4737,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         nested: &mut [u8],
         writes: &mut UserWrites,
         kernel: bool,
+        os_desc: Option<&mut OsDescPin>,
     ) -> i32 {
         let Call {
             caller,
@@ -4478,27 +4833,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let result: NvStatus = match escape {
             escape::RM_ALLOC => {
                 let legacy = top.len() == 0x20;
-                // A memory class allocated through NV_ESC_RM_ALLOC carries
-                // NV_MEMORY_ALLOCATION_PARAMS. Its constructor derives the attribute words
-                // from the request's flags (`_nv015907rm` -> `_nv000741rm`) instead of
-                // trusting the caller's `attr`/`attr2`. A kernel client (nvidia-modeset)
-                // leaves display-engine values there, so translate them the way the
-                // constructor does before `system_memory`/`video_memory` read the block.
-                let derived = if kernel
-                    && !legacy
-                    && matches!(class, memory::CLASS_SYSTEM | memory::CLASS_VIDEO)
-                {
-                    // The kernel adapter may hand an empty/undersized block when
-                    // the caller's parameter pointer is null. Never index it
-                    // before the constructor's own size validation.
-                    if params.len() < memory::PARAMS {
-                        Err(status::INVALID_PARAM_STRUCT)
-                    } else {
-                        memory::derive_attrs(params, class, word(params, 8))
-                    }
-                } else {
-                    Ok(())
-                };
                 let mut request = Alloc {
                     root: word(top, 0),
                     parent: word(top, 4),
@@ -4513,16 +4847,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         descriptor.internal_class == event::EVENT_CLASS_ID
                     })
                 };
-                let fixed = match derived {
-                    Err(st) => st,
-                    Ok(()) if is_event(class) => event::fixup(
+                let fixed = if is_event(class) {
+                    event::fixup(
                         request.root,
                         &mut request.parent,
                         &mut request.class,
                         params,
                         &is_event,
-                    ),
-                    Ok(()) => status::OK,
+                    )
+                } else {
+                    status::OK
                 };
                 // a shadow RUSD buffer's 620 layout is offered to R620 userspace only (`rusd::Table::r620_caller`)
                 let r620_rusd = class == rusd::CLASS
@@ -4591,7 +4925,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             escape::RM_CONTROL
                 if self
-                    .cache_request(caller, &control_request(top))
+                    .cache_request(&control_request(top))
                     .is_some_and(|(method, key)| {
                         params.len() == method.param_size as usize
                             && key.is_some_and(|key| {
@@ -4609,7 +4943,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if result == status::OK {
                     // The key is taken after the handler, as the original stores at
                     // copy-out; an object without a GPU attribute stores nothing.
-                    if let Some((method, Some(key))) = self.cache_request(caller, &request) {
+                    if let Some((method, Some(key))) = self.cache_request(&request) {
                         self.cache.set(key, method, params);
                     }
                 }
@@ -4641,7 +4975,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             0x58 => self.unmap_memory_dma(os, engine, caller, top),
             escape::RM_UPDATE_DEVICE_MAPPING_INFO => self.update_mapping(caller, top),
             escape::RM_ALLOC_MEMORY if word(top, 12) == memory::CLASS_OS_DESCRIPTOR => {
-                self.alloc_os_descriptor(os, engine, caller, top)
+                self.alloc_os_descriptor(os, engine, caller, top, kernel, os_desc)
             }
             escape::RM_ALLOC_MEMORY if word(top, 12) == memory::CLASS_LOCAL_PRIVILEGED => {
                 let st = self.alloc_local_privileged(os, engine, caller, top);
@@ -4911,7 +5245,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // Commands of the client object read the GPU table and no object state; the id info's IN_USE bit
             // (`gpuIsInUse`, the same in 580 and 615) of the GPU asked for (`gpuId`, +0 in both) comes from the
             // node: a device of a client that is not the kernel's (`_gpuGetUserClientCount` skips
-            // `CLIENT_TYPE_KERNEL`) or a file with the GPU attached (`externalKernelClientCount`).
+            // `CLIENT_TYPE_KERNEL`), a file with the GPU attached, or an external kernel client
+            // (`externalKernelClientCount`: `nvidia-modeset` opens without `reset_aware`).
             if matches!(request.cmd, client::CMD_ID_INFO | client::CMD_ID_INFO_V2)
                 && params.len() >= 4
             {
@@ -4924,7 +5259,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .attached_owners
                     .iter()
                     .flatten()
-                    .any(|a| a.has(gpu_id));
+                    .any(|a| a.has(gpu_id))
+                    || self.gpus.external_kernel_clients(gpu_id) > 0;
                 self.gpus.set_in_use(gpu_id, in_use);
             }
             self.server.control_with_version(
@@ -4945,7 +5281,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             request.cmd,
             crate::rmapi::pid_info::CMD_GET_PIDS | crate::rmapi::pid_info::CMD_GET_PID_INFO
         ) {
-            self.handle_pid_control(caller, request, params)
+            self.handle_pid_control(os, caller, request, params)
         } else {
             let mut bound = Bound {
                 classes: &mut self.classes,
@@ -4966,6 +5302,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     #[inline(never)]
     fn handle_pid_control(
         &mut self,
+        os: &dyn OsMemory,
         caller: &Caller,
         request: &Control,
         params: &mut [u8],
@@ -5004,10 +5341,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                     .object(entry.client, entry.handle)
                                     .is_some_and(|obj| obj.class == class)
                         }
+                        pi::PidQuery::MpsCompute => {
+                            entry.kind == Kind::Subdevice
+                                && self
+                                    .classes
+                                    .entries()
+                                    .any(|e| e.client == entry.client && e.kind == Kind::MpsCompute)
+                        }
                         pi::PidQuery::Nothing => false,
                     };
                     if holds {
-                        let pid = self.server.client_pid(entry.client).unwrap_or(0);
+                        // Stock lists a process in the caller's PID namespace only, by
+                        // its PID there (`_gpuConvertPid`); 0 (not visible) is skipped.
+                        let pid =
+                            os.caller_ns_pid(self.server.client_pid(entry.client).unwrap_or(0));
                         count = pi::pids_add(params, count, pid);
                         if count == pi::GET_PIDS_MAX {
                             break;
@@ -5027,7 +5374,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     .classes
                     .memory
                     .video_usage(gpu, |client, bytes, share| {
-                        let pid = server.client_pid(client).unwrap_or(0);
+                        let pid = os.caller_ns_pid(server.client_pid(client).unwrap_or(0));
                         pi::pid_info_add(params, count, pid, bytes, share);
                     }) {
                     Ok(()) => status::OK,
@@ -5129,6 +5476,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             ctxdma_flags: 0,
             ctxdma_offset: 0,
             ctxdma_limit: 0,
+            ctxdma_memory_id: 0,
             is_notifier: false,
         };
         if self.classes.insert_entry(sem_entry).is_err() {
@@ -5185,6 +5533,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             };
             if self.classes.insert_entry(max_entry).is_err() {
@@ -5474,6 +5823,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// (`server::gsp_host_side_control` and `KernelWatchdog` `0x2080_22xx`) resolve through
     /// `Server::control_plan` and `Server::control_with_version` without reconstructing hardware
     /// objects.
+    ///
+    /// Liveness: a confirmed forwarded free removes the `classes` entry (`on_gsp_object_free`), so the
+    /// control then fails. After an ambiguous free (timeout / 0x65) the entry stays, so a host-side
+    /// control still answers for that handle; it is not a liveness proof. The `gsp_host_side_control`
+    /// replies are constant for this GPU and host, but `KernelWatchdog` still changes the GPU's watchdog
+    /// state through such a handle.
     fn ensure_server_host_target(&mut self, caller: &Caller, client: u32, object: u32) -> NvStatus {
         if self.server.resource_meta(client, object).is_some() {
             return status::OK;
@@ -5619,6 +5974,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             lock: token,
             pages: token,
             writable: true,
+            gpu_cacheable: false,
         };
         self.register_external(
             client,
@@ -5686,6 +6042,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 size: bytes,
                 backing,
                 p2p: 0,
+                device_read_only: false,
                 duped,
             })
             .is_err()
@@ -5715,6 +6072,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .is_err()
@@ -5922,6 +6280,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 size: mem_ref.size,
                 backing: mem_ref.backing,
                 p2p: mem_ref.p2p,
+                device_read_only: mem_ref.device_read_only,
                 duped: true,
             };
             if self.classes.memory.insert(mem).is_err() {
@@ -5938,6 +6297,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return Err(status::INSUFFICIENT_RESOURCES);
             }
         }
+        self.classes
+            .rebind_copied_context_dma(obj.client, obj.handle);
         // an imported 0xde object is another reference to the exported one, as a `NV_ESC_RM_DUP_OBJECT` copy is,
         // reached through the export's own reference (the exported handle may be gone or reused by now)
         let st = match exp.rusd_ref {
@@ -6224,6 +6585,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     check_i += 1;
                 }
                 let mut i = 0u16;
+                let mut result = status::OK;
                 while i < num_objects {
                     let slot_idx = index + i;
                     if self.exports.find_slot(fd_owner, slot_idx).is_none() {
@@ -6242,12 +6604,23 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 set_word(params, 8 + 4 * usize::from(i), h_obj);
                                 params[0x208 + usize::from(i)] = obj_type;
                             }
-                            Err(st) => return st,
+                            Err(st) => {
+                                result = st;
+                                break;
+                            }
                         }
                     }
                     i += 1;
                 }
-                status::OK
+                // A context DMA imported before its memory in this batch binds only once that
+                // memory is in (`import_slot` bound it to none): every object imported so far.
+                for k in 0..usize::from(i) {
+                    if params[0x208 + k] != 0 {
+                        self.classes
+                            .rebind_copied_context_dma(request.client, word(params, 8 + 4 * k));
+                    }
+                }
+                result
             }
             _ => status::NOT_SUPPORTED,
         }
@@ -6300,6 +6673,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
         }
         self.exports.purge_owner(owner);
+        // The file's mmap record and its last VMA are gone: its BAR1 map frames are free.
+        self.classes.memory.release_cpu_map_pins(owner);
         for slot in self.negotiated_versions.iter_mut() {
             if slot.is_some_and(|entry| entry.owner == owner) {
                 *slot = None;
@@ -6501,6 +6876,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             jtag: values[0],
             fuse: values[1],
         });
+        let vgx_fuse = values[ATTACH_VGX_FUSE];
+        facts.is_vgx = facts.maxwell_pascal_chip().is_some()
+            && !matches!(facts.pci_device_id, 0x15f0_10de | 0x15c1_10de)
+            && !crate::gpu::bar0_poll::is_pri_fault_word(vgx_fuse)
+            && vgx_fuse & 1 != 0;
         let mut words = [0u32; kernel_ce::REGISTERS.len()];
         words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
         let mut fs_words = [0u32; 9];
@@ -6533,13 +6913,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             None => CeState::Unknown,
         };
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
-        let tsense = values[29];
-        if (tsense >> 20) != 0xbad && tsense != u32::MAX {
-            let c = (tsense & 0x1ff) as i32;
-            if (1..=125).contains(&c) {
-                facts.temp_celsius = c;
-            }
-        }
+        // `gpu_attach_register` reads the chip's die sensor there instead when it is modelled
+        // (`DieSensor`). No reading is unknown (0), never a stale or low value.
+        let sensor = crate::gpu::thermal_power::DieSensor::for_pmc_boot0(facts.boot0);
+        facts.temp_celsius = crate::gpu::thermal_power::die_temperature_celsius(sensor, |_| {
+            values[ATTACH_TEMPERATURE]
+        })
+        .unwrap_or(0);
         // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS.
         let mut fb_words = [0u32; super::gpu::FbGeometry::REGISTERS.len()];
         fb_words.copy_from_slice(&values[30..30 + super::gpu::FbGeometry::REGISTERS.len()]);
@@ -6549,6 +6929,27 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         facts.gpu_initialized = true;
         Ok(())
+    }
+
+    /// The BAR0 offset the adapter reads for attach register `index` of the GPU behind
+    /// `minor`: [`ATTACH_REGISTERS`]`[index]`, except at [`ATTACH_TEMPERATURE`], where it is
+    /// the temperature sensor of the chip. `None` for an unknown GPU or index.
+    pub fn gpu_attach_register(&self, minor: u32, index: usize) -> Option<u32> {
+        let facts = self
+            .gpus
+            .gpu_id_of_minor(minor)
+            .and_then(|gpu_id| self.gpus.facts(gpu_id))?;
+        let register = *ATTACH_REGISTERS.get(index)?;
+        if index == ATTACH_VGX_FUSE && facts.maxwell_pascal_chip().is_none() {
+            return None;
+        }
+        Some(if index == ATTACH_TEMPERATURE {
+            crate::gpu::thermal_power::temperature_register(
+                crate::gpu::thermal_power::DieSensor::for_pmc_boot0(facts.boot0),
+            )
+        } else {
+            register
+        })
     }
 
     /// A file of the device node was released. With the last one the GPU is detached and
@@ -6991,12 +7392,14 @@ mod version_negotiation_tests {
     #[test]
     fn build_version_0x101_reply_selects_r620_after_probe_fd_close() {
         let mut node: ControlNode<0, 0> = ControlNode::new();
-        node.configure_version_for_test(false, true, b"580.178.04");
+        node.configure_version_for_test(false, true, b"620.73.04");
         let (smi_fd, probe_fd, main_fd, explicit_580_fd) =
             (0x8201u64, 0x8202u64, 0x8203u64, 0x8204u64);
         let cuda_pid = 4242u32;
 
-        // 1. nvidia-smi negotiates 620.73.04 in auto mode and exits.
+        // 1. nvidia-smi negotiates 620.73.04 in auto mode and exits. Per #1581
+        // this no longer changes what later processes see; the preset fallback
+        // above (the booted default) is what carries R620 to the probe below.
         assert_eq!(
             run_version_ioctl(&mut node, smi_fd, true, 0, b"620.73.04").0,
             0
@@ -7120,6 +7523,196 @@ mod version_negotiation_tests {
             cuda_pid,
             build_major
         ));
+    }
+
+    #[test]
+    fn caller_build_version_hint_serves_mixed_580_and_620_libcuda_without_0xd2() {
+        // Issue #1592: with R580 booted fallback in driver_version=auto (strict=0),
+        // non-negotiating R620 and R580 libcuda processes probing 0x101 against the
+        // same loaded driver each receive their own build version and channel layout
+        // (376 vs 368 bytes), without mutating the global fallback or breaking #1581.
+        let mut node: ControlNode<0, 0> = ControlNode::new();
+        node.configure_version_for_test(false, true, b"580.178.04");
+        let mut ga102 = ga102_gpu();
+        ga102.facts = Some(crate::rmapi::gpu::GpuFacts::new(
+            0x1720_00a1,
+            0x2204_10de,
+            0x2204_10de,
+            0xa1,
+        ));
+        node.gpus.add(ga102).unwrap();
+        node.gpu_open(0).unwrap();
+
+        // 1. A 620 nvidia-smi negotiates via 0xd2 and closes (#1581 sequence).
+        let smi_fd = 0x9101u64;
+        assert_eq!(
+            run_version_ioctl(&mut node, smi_fd, true, 0, b"620.73.04").0,
+            0
+        );
+        node.close(smi_fd);
+
+        let probe_0x101 = |node: &mut ControlNode<0, 0>, fd: u64, pid: u32, client_h: u32| -> u32 {
+            alloc_root(node, fd, client_h);
+            let mut top = [0u8; 32];
+            set_word(&mut top, 0, client_h);
+            set_word(&mut top, 4, client_h);
+            set_word(&mut top, 8, client::CMD_BUILD_VERSION);
+            top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            set_word(&mut top, 24, 40);
+            let call = Call {
+                caller: Caller {
+                    owner: fd,
+                    pid,
+                    admin: false,
+                    gpu_access: 1,
+                    pinned: false,
+                },
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let mut params = [0u8; 40];
+            set_word(&mut params, 0, 80);
+            for i in 0..3usize {
+                params[8 + 8 * i..16 + 8 * i]
+                    .copy_from_slice(&(0x2000u64 * (i as u64 + 1)).to_le_bytes());
+            }
+            let mut writes = UserWrites::default();
+            assert_eq!(node.execute(&call, &mut top, &mut params, &mut writes), 0);
+            assert_eq!(word(&top, 28), status::OK.0);
+            build_version_reply_major(client::CMD_BUILD_VERSION, &params, &writes)
+                .expect("0x101 must return build major")
+        };
+
+        let channel_alloc_size = |node: &mut ControlNode<0, 0>,
+                                  fd: u64,
+                                  pid: u32,
+                                  client_h: u32,
+                                  build_major: Option<u32>|
+         -> usize {
+            alloc_root(node, fd, client_h);
+            let device = alloc_device(node, fd, client_h);
+            let mut alloc_top = [0u8; 48];
+            set_word(&mut alloc_top, 0, client_h);
+            set_word(&mut alloc_top, 4, device);
+            set_word(&mut alloc_top, 8, 0xc96f_0001);
+            set_word(&mut alloc_top, 12, 0xc96f);
+            alloc_top[16..24].copy_from_slice(&0x7000_0000u64.to_le_bytes());
+            let call = Call {
+                caller: Caller {
+                    owner: fd,
+                    pid,
+                    admin: false,
+                    gpu_access: 1,
+                    pinned: false,
+                },
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            };
+            match node.prepare_with_file_owner(&call, fd, build_major, &mut alloc_top) {
+                Step::Copy { len, .. } => len,
+                Step::Finish(rc) => panic!("RM_ALLOC refused: {rc}"),
+            }
+        };
+
+        // 2. Non-negotiating R620 libcuda process hints 620.73.04 on its probe fd.
+        let (pid_620, probe_620, main_620) = (6201u32, 0x9201u64, 0x9202u64);
+        assert_eq!(
+            node.hint_caller_build_version(probe_620, pid_620, b"620.73.04"),
+            0
+        );
+        let major_620 = probe_0x101(&mut node, probe_620, pid_620, 0xc100_0620);
+        assert_eq!(major_620, 620);
+        node.close(probe_620);
+
+        // 3. Non-negotiating R580 libcuda process hints 580.178.04 on its probe fd.
+        let (pid_580, probe_580, main_580) = (5801u32, 0x9301u64, 0x9302u64);
+        assert_eq!(
+            node.hint_caller_build_version(probe_580, pid_580, b"580.178.04"),
+            0
+        );
+        let major_580 = probe_0x101(&mut node, probe_580, pid_580, 0xc100_0580);
+        assert_eq!(major_580, 580);
+        node.close(probe_580);
+
+        // 4. Unhinted process still sees the untouched R580 booted fallback.
+        let (pid_fallback, probe_fb) = (5802u32, 0x9401u64);
+        assert_eq!(
+            probe_0x101(&mut node, probe_fb, pid_fallback, 0xc100_0582),
+            580
+        );
+        node.close(probe_fb);
+
+        // 5. After probe fds close, each PID keeps its own major & channel layout (376 vs 368).
+        assert_eq!(
+            node.negotiated_major_for_pid(pid_620, Some(major_620)),
+            Some(620)
+        );
+        assert_eq!(
+            node.negotiated_major_for_pid(pid_580, Some(major_580)),
+            Some(580)
+        );
+        assert_eq!(
+            channel_alloc_size(&mut node, main_620, pid_620, 0xc100_0621, Some(major_620)),
+            376
+        );
+        assert_eq!(
+            channel_alloc_size(&mut node, main_580, pid_580, 0xc100_0581, Some(major_580)),
+            368
+        );
+
+        // 6. Explicit 0xd2 on an owner is never overwritten by a hint, and unsupported versions are ignored.
+        let explicit_fd = 0x9501u64;
+        assert_eq!(
+            run_version_ioctl(&mut node, explicit_fd, true, 0, b"580.178.04").0,
+            0
+        );
+        assert_eq!(
+            node.hint_caller_build_version(explicit_fd, 5803, b"620.73.04"),
+            0
+        );
+        assert_eq!(node.negotiated_major(explicit_fd), Some(580));
+        assert_eq!(
+            node.hint_caller_build_version(0x9502, 5804, b"999.00.00"),
+            0
+        );
+        assert_eq!(node.negotiated_major(0x9502), Some(580));
+        assert_eq!(node.hint_caller_build_version(0, 5804, b"620.73.04"), 0);
+
+        // 7. An inferred hint on one fd never conflicts with an explicit 0xd2 negotiation
+        //    on another fd in the same PID; explicit 0xd2 records take precedence.
+        let mixed_pid = 7701u32;
+        let (hinted_580_fd, explicit_620_fd) = (0x9510u64, 0x9511u64);
+        assert_eq!(
+            node.hint_caller_build_version(hinted_580_fd, mixed_pid, b"580.178.04"),
+            0
+        );
+        let mut req620 = [0u8; 72];
+        req620[8..17].copy_from_slice(b"620.73.04");
+        assert_eq!(
+            node.check_version_str_for_pid(explicit_620_fd, mixed_pid, &mut req620),
+            0
+        );
+        assert_eq!(node.negotiated_major_for_pid(mixed_pid, None), Some(620));
+        assert!(node.userspace_from_r620_for_caller(0x9512, 0x9512, mixed_pid, None));
+        node.close(hinted_580_fd);
+        node.close(explicit_620_fd);
+
+        // 8. Pinned driver_version (non-auto) and strict_version_check=1 both ignore caller hints.
+        let mut pinned: ControlNode<0, 0> = ControlNode::new();
+        pinned.configure_version_for_test(false, false, b"580.178.04");
+        assert_eq!(
+            pinned.hint_caller_build_version(0x9601, 6202, b"620.73.04"),
+            0
+        );
+        assert_eq!(pinned.negotiated_major(0x9601), Some(580));
+
+        let mut strict: ControlNode<0, 0> = ControlNode::new();
+        strict.configure_version_for_test(true, true, b"580.178.04");
+        assert_eq!(
+            strict.hint_caller_build_version(0x9602, 6203, b"620.73.04"),
+            0
+        );
+        assert_eq!(strict.negotiated_major(0x9602), Some(580));
     }
 
     fn ga102_gpu() -> system::Gpu {
@@ -7270,10 +7863,10 @@ mod version_negotiation_tests {
         assert_eq!(dec.reply, 1);
         assert_eq!(read_cstr(&dec.version_string), b"570.124.06");
 
-        // Auto fallback tracks the most recently negotiated valid version.
+        // #1581: negotiations are per-file; the global fallback stays the preset.
         let mut global_ver = [0u8; 64];
         let global_len = node.active_version_for_test(&mut global_ver);
-        assert_eq!(&global_ver[..global_len], b"570.124.06");
+        assert_eq!(&global_ver[..global_len], b"620.73.04");
 
         // Each concurrent client still sees its own negotiated version across 0xd2 cmd='2', 0x13e, and 0x101.
         alloc_root(&mut node, owner_580, 0xc100_0001);
@@ -7301,11 +7894,12 @@ mod version_negotiation_tests {
         let (rc, _) = run_version_ioctl(&mut node, owner_580, false, 0, b"580.178.04");
         assert_eq!(rc, EINVAL);
 
-        // Closing one file removes only its per-file state.
+        // Closing one file removes only its per-file state; the closed owner now
+        // reads the global preset fallback (#1581), not another file's negotiation.
         node.close(owner_580);
         let (rc, qdec) = run_version_ioctl(&mut node, owner_580, true, u32::from(b'2'), b"");
         assert_eq!(rc, 0);
-        assert_eq!(read_cstr(&qdec.version_string), b"570.124.06");
+        assert_eq!(read_cstr(&qdec.version_string), b"620.73.04");
         let v2_620 = query_build_version_v2(&mut node, owner_620, 0xc200_0001);
         assert_eq!(read_cstr(&v2_620[..256]), b"620.73.04");
     }
@@ -7440,15 +8034,17 @@ mod version_negotiation_tests {
         assert_eq!(node.check_version_str(0x4003, &mut req3), -12);
         assert_eq!(req3, req3_before);
 
-        // Unnegotiated owner still observes the previous auto fallback (`570.124.06`), not `550.54.14`.
+        // Unnegotiated owner observes the preset fallback (`620.73.04`): a failed
+        // negotiation publishes nothing (#1581), and successful ones are per-file.
         let mut q_unneg = make_req(u32::from(b'2'), b"");
         assert_eq!(node.check_version_str(0x4099, &mut q_unneg), 0);
         assert_eq!(
             read_cstr(&RmApiVersion::decode(&q_unneg).unwrap().version_string),
-            b"570.124.06"
+            b"620.73.04"
         );
 
-        // Freeing one owner allows the retry to succeed and publish `550.54.14` to the auto fallback.
+        // Freeing one owner allows the retry to succeed; `550.54.14` is recorded
+        // per-file (#1581), so the unnegotiated owner still reads the preset.
         node.close(0x4002);
         let mut req3_retry = make_req(0, b"550.54.14");
         assert_eq!(node.check_version_str(0x4003, &mut req3_retry), 0);
@@ -7456,6 +8052,12 @@ mod version_negotiation_tests {
         assert_eq!(node.check_version_str(0x4099, &mut q_after), 0);
         assert_eq!(
             read_cstr(&RmApiVersion::decode(&q_after).unwrap().version_string),
+            b"620.73.04"
+        );
+        let mut q3 = make_req(u32::from(b'2'), b"");
+        assert_eq!(node.check_version_str(0x4003, &mut q3), 0);
+        assert_eq!(
+            read_cstr(&RmApiVersion::decode(&q3).unwrap().version_string),
             b"550.54.14"
         );
 
@@ -7469,7 +8071,7 @@ mod version_negotiation_tests {
     }
 
     #[test]
-    fn build_version_0x101_size_query_survives_auto_version_growth() {
+    fn build_version_0x101_size_query_survives_other_file_negotiation() {
         let mut node: ControlNode<0, 0> = ControlNode::new();
         node.configure_version_for_test(false, true, b"580.178.04");
         let owner_a = 0x5001u64;
@@ -7505,7 +8107,8 @@ mod version_negotiation_tests {
         let (rc, _) = run_version_ioctl(&mut node, owner_b, true, 0, long_ver);
         assert_eq!(rc, 0);
 
-        // owner_a's write call using `reported_size` succeeds with the new 63-byte auto fallback.
+        // owner_a's write call using `reported_size` succeeds; another file's
+        // negotiation does not change owner_a's reported version (#1581).
         let mut write_params = [0u8; 40];
         set_word(&mut write_params, 0, reported_size);
         for index in 0..3 {
@@ -7517,7 +8120,11 @@ mod version_negotiation_tests {
             0
         );
         assert_eq!(word(&top, 28), status::OK.0);
-        assert_eq!(read_cstr(writes.text(0)), long_ver);
+        assert_eq!(read_cstr(writes.text(0)), b"580.178.04");
+        // The negotiating file reads its own long version back.
+        let (rc, dec_b) = run_version_ioctl(&mut node, owner_b, true, u32::from(b'2'), b"");
+        assert_eq!(rc, 0);
+        assert_eq!(read_cstr(&dec_b.version_string), long_ver);
     }
 
     #[test]
@@ -7741,6 +8348,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -7819,117 +8427,363 @@ mod version_negotiation_tests {
         );
     }
 
+    use crate::rmapi::memory::OsToken;
+
+    #[derive(Default)]
+    struct TrackOs {
+        pin_calls: usize,
+        io_lookups: usize,
+        export_fd: i32,
+        export_owner: u64,
+        unlocked: [u64; 4],
+        unlocked_len: usize,
+    }
+    impl OsMemory for TrackOs {
+        fn alloc_pages(
+            &mut self,
+            gpu: u32,
+            count: u64,
+            page: u64,
+            contiguous: bool,
+            cache: u32,
+            node: i32,
+        ) -> Result<OsToken, NvStatus> {
+            NoOs.alloc_pages(gpu, count, page, contiguous, cache, node)
+        }
+        fn free_pages(
+            &mut self,
+            gpu: u32,
+            pages: OsToken,
+            count: u64,
+            contiguous: bool,
+            cache: u32,
+        ) {
+            NoOs.free_pages(gpu, pages, count, contiguous, cache)
+        }
+        fn kernel_map(&mut self, gpu: u32, pages: OsToken, size: u64) -> Result<(), NvStatus> {
+            NoOs.kernel_map(gpu, pages, size)
+        }
+        fn kernel_unmap(&mut self, gpu: u32, pages: OsToken) {
+            NoOs.kernel_unmap(gpu, pages)
+        }
+        fn user_map(
+            &mut self,
+            pages: OsToken,
+            page_index: u64,
+            page_offset: u32,
+            size: u64,
+            protection: u32,
+        ) -> Result<u64, NvStatus> {
+            NoOs.user_map(pages, page_index, page_offset, size, protection)
+        }
+        fn user_unmap(&mut self, pages: OsToken, address: u64) {
+            NoOs.user_unmap(pages, address)
+        }
+        fn match_offset(&mut self, pages: OsToken, address: u64) -> Option<u64> {
+            NoOs.match_offset(pages, address)
+        }
+        fn add_context(&mut self, context: &MappingContext) -> NvStatus {
+            NoOs.add_context(context)
+        }
+        fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
+            self.pin_calls += 1;
+            Ok(MOCK_PIN_TOKEN)
+        }
+        fn unlock_user_pages(&mut self, lock: OsToken, _: u64, _: bool) {
+            if self.unlocked_len < self.unlocked.len() {
+                self.unlocked[self.unlocked_len] = lock;
+                self.unlocked_len += 1;
+            }
+        }
+        fn lookup_user_io(&mut self, address: u64, count: u64) -> NvStatus {
+            self.io_lookups += 1;
+            assert_eq!((address, count), (DESCRIPTOR_ADDRESS, DESCRIPTOR_PAGES));
+            status::INVALID_ADDRESS
+        }
+        fn register_user_pages(
+            &mut self,
+            _: u32,
+            lock: OsToken,
+            _: u64,
+            _: bool,
+        ) -> Result<OsToken, NvStatus> {
+            Ok(lock)
+        }
+        fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
+        fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
+            NoOs.reserve_page_tables(gpu, base, size)
+        }
+        fn flush_gpu_cache(&mut self, gpu: u32) {
+            NoOs.flush_gpu_cache(gpu)
+        }
+        fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
+            if fd == self.export_fd {
+                Some(self.export_owner)
+            } else {
+                None
+            }
+        }
+        fn map_video(
+            &mut self,
+            gpu: u32,
+            offset: u64,
+            length: u64,
+            descriptor: i32,
+        ) -> Result<u64, NvStatus> {
+            NoOs.map_video(gpu, offset, length, descriptor)
+        }
+        fn unmap_video(&mut self, gpu: u32, address: u64) {
+            NoOs.unmap_video(gpu, address)
+        }
+    }
+
+    const DESCRIPTOR_ADDRESS: u64 = 0x7f00_0020_0000;
+    const DESCRIPTOR_PAGES: u64 = 3;
+    const DESCRIPTOR_TOKEN: u64 = 0xabcd;
+    const MOCK_PIN_TOKEN: u64 = 0x1234;
+
+    fn descriptor_top() -> [u8; 0x38] {
+        let mut top = [0; 0x38];
+        set_word(&mut top, 12, memory::CLASS_OS_DESCRIPTOR);
+        set_word(&mut top, 16, 0x4000_1010);
+        set_quad(&mut top, 24, DESCRIPTOR_ADDRESS);
+        set_quad(&mut top, 32, DESCRIPTOR_PAGES * memory::PAGE_4K - 1);
+        set_word(&mut top, 48, u32::MAX);
+        top
+    }
+
+    fn pre_pin() -> OsDescPin {
+        OsDescPin {
+            address: DESCRIPTOR_ADDRESS,
+            pages: DESCRIPTOR_PAGES,
+            writable: true,
+            status: 0,
+            token: DESCRIPTOR_TOKEN,
+            taken: false,
+        }
+    }
+
+    fn descriptor_allocation(node: &mut ControlNode<0, 0>, owner: u64) -> (Call, [u8; 0x38]) {
+        node.gpus.add(ga102_gpu()).unwrap();
+        node.gpu_open(0).unwrap();
+        let client = 0xc1d0_0001;
+        let memory = 0x5c00_0071;
+        alloc_root(node, owner, client);
+        let device = alloc_device(node, owner, client);
+        let mut top = descriptor_top();
+        set_word(&mut top, 0, client);
+        set_word(&mut top, 4, device);
+        set_word(&mut top, 8, memory);
+        let call = Call {
+            caller: Caller {
+                gpu_access: 1,
+                ..caller_for(owner)
+            },
+            escape: escape::RM_ALLOC_MEMORY,
+            control_node: false,
+        };
+        (call, top)
+    }
+
+    fn execute_descriptor(
+        os: &mut TrackOs,
+        slot: &mut OsDescPin,
+        parent: Option<u32>,
+    ) -> (NvStatus, Option<Backing>) {
+        let mut node = ControlNode::<0, 0>::new();
+        let (call, mut top) = descriptor_allocation(&mut node, 0x1001);
+        if let Some(parent) = parent {
+            set_word(&mut top, 4, parent);
+        }
+        assert_eq!(
+            node.execute_full_with_file_owner(
+                os,
+                &mut NoEngine,
+                &call,
+                call.caller.owner,
+                &mut top,
+                &mut [],
+                &mut [],
+                &mut UserWrites::default(),
+                Some(slot),
+            ),
+            0
+        );
+        let (client, handle) = (word(&top, 0), word(&top, 8));
+        let backing = node
+            .classes
+            .memory
+            .find(client, handle)
+            .map(|obj| obj.backing);
+        assert_eq!(
+            node.server.object(client, handle).is_some(),
+            backing.is_some()
+        );
+        (NvStatus(word(&top, 40)), backing)
+    }
+
+    #[test]
+    fn kernel_descriptor_checks_flags_then_refuses_without_pinning() {
+        let mut node = ControlNode::<0, 0>::new();
+        let (call, mut top) = descriptor_allocation(&mut node, server::KERNEL_MODESET_OWNER);
+        let mut os = TrackOs::default();
+        for (flags, expected) in [
+            (0x1010, status::INVALID_FLAGS),
+            (0x4000_1010, status::NOT_SUPPORTED),
+        ] {
+            set_word(&mut top, 16, flags);
+            assert_eq!(
+                node.execute_full_kernel(
+                    &mut os,
+                    &mut NoEngine,
+                    &call,
+                    &mut top,
+                    &mut [],
+                    &mut [],
+                    &mut UserWrites::default(),
+                ),
+                0
+            );
+            assert_eq!(NvStatus(word(&top, 40)), expected);
+            assert_eq!((os.pin_calls, os.io_lookups), (0, 0));
+        }
+    }
+
+    #[test]
+    fn pre_pin_token_becomes_descriptor_backing() {
+        let mut os = TrackOs::default();
+        let mut slot = pre_pin();
+        assert_eq!(
+            execute_descriptor(&mut os, &mut slot, None),
+            (
+                status::OK,
+                Some(Backing::UserPages {
+                    lock: DESCRIPTOR_TOKEN,
+                    pages: DESCRIPTOR_TOKEN,
+                    writable: true,
+                    gpu_cacheable: false,
+                })
+            )
+        );
+        assert!(slot.taken);
+        assert_eq!(os.unlocked_len, 0);
+        assert_eq!(os.pin_calls, 0);
+    }
+
+    #[test]
+    fn failed_descriptor_allocation_releases_the_taken_pin() {
+        let mut os = TrackOs::default();
+        let mut slot = pre_pin();
+        assert_eq!(
+            execute_descriptor(&mut os, &mut slot, Some(0xdead)),
+            (status::OBJECT_NOT_FOUND, None)
+        );
+        assert_eq!(&os.unlocked[..os.unlocked_len], &[DESCRIPTOR_TOKEN]);
+        assert!(slot.taken);
+        assert_eq!(os.pin_calls, 0);
+    }
+
+    #[test]
+    fn pre_pin_mismatch_returns_invalid_state_without_pinning() {
+        for mut slot in [
+            OsDescPin {
+                address: DESCRIPTOR_ADDRESS + memory::PAGE_4K,
+                ..pre_pin()
+            },
+            OsDescPin {
+                pages: DESCRIPTOR_PAGES + 1,
+                ..pre_pin()
+            },
+            OsDescPin {
+                writable: false,
+                ..pre_pin()
+            },
+        ] {
+            let mut os = TrackOs::default();
+            assert_eq!(
+                execute_descriptor(&mut os, &mut slot, None),
+                (status::INVALID_STATE, None)
+            );
+            assert!(!slot.taken);
+            assert_eq!(os.pin_calls, 0);
+            assert_eq!(os.unlocked_len, 0);
+            assert_eq!(os.io_lookups, 0);
+        }
+    }
+
+    #[test]
+    fn pre_pin_lookup_runs_only_for_invalid_address() {
+        for (error, lookups) in [
+            (status::INVALID_ADDRESS, 1),
+            (status::INSUFFICIENT_RESOURCES, 0),
+        ] {
+            let mut os = TrackOs::default();
+            let mut slot = OsDescPin {
+                status: error.0,
+                token: 0,
+                ..pre_pin()
+            };
+            let result = execute_descriptor(&mut os, &mut slot, None);
+            assert_eq!(os.io_lookups, lookups);
+            assert_eq!(result, (error, None));
+            assert!(!slot.taken);
+            assert_eq!(os.pin_calls, 0);
+            assert_eq!(os.unlocked_len, 0);
+        }
+    }
+
+    #[test]
+    fn pre_pin_cannot_be_taken_twice() {
+        let mut os = TrackOs::default();
+        let mut slot = pre_pin();
+        assert_eq!(execute_descriptor(&mut os, &mut slot, None).0, status::OK);
+        assert!(slot.taken);
+        assert_eq!(
+            slot.take(DESCRIPTOR_ADDRESS, DESCRIPTOR_PAGES, true),
+            Err(status::INVALID_STATE)
+        );
+        assert_eq!(os.pin_calls, 0);
+    }
+
+    #[test]
+    fn pre_pin_request_requires_valid_os_descriptor_allocation() {
+        let mut top = descriptor_top();
+        for packet in [&top[..], &top[..40]] {
+            assert_eq!(
+                memory::os_desc_prepin(escape::RM_ALLOC_MEMORY, packet).map(|request| (
+                    request.address,
+                    request.pages,
+                    request.writable
+                )),
+                Some((DESCRIPTOR_ADDRESS, DESCRIPTOR_PAGES, true))
+            );
+        }
+        assert!(memory::os_desc_prepin(escape::RM_ALLOC, &top).is_none());
+        assert!(memory::os_desc_prepin(escape::RM_ALLOC_MEMORY, &top[..39]).is_none());
+        set_word(&mut top, 12, 0x70);
+        assert!(memory::os_desc_prepin(escape::RM_ALLOC_MEMORY, &top).is_none());
+        set_word(&mut top, 12, memory::CLASS_OS_DESCRIPTOR);
+        set_word(&mut top, 16, 0x1010);
+        assert!(memory::os_desc_prepin(escape::RM_ALLOC_MEMORY, &top).is_none());
+        set_word(&mut top, 16, 0x4000_1010);
+        set_quad(&mut top, 24, DESCRIPTOR_ADDRESS + 1);
+        assert!(memory::os_desc_prepin(escape::RM_ALLOC_MEMORY, &top).is_none());
+    }
+
+    #[test]
+    fn pre_pin_layout_matches_ioctl_slot() {
+        use core::mem::{offset_of, size_of};
+        assert_eq!(size_of::<OsDescPin>(), 32);
+        assert_eq!(offset_of!(OsDescPin, address), 0);
+        assert_eq!(offset_of!(OsDescPin, pages), 8);
+        assert_eq!(offset_of!(OsDescPin, token), 16);
+        assert_eq!(offset_of!(OsDescPin, status), 24);
+        assert_eq!(offset_of!(OsDescPin, writable), 28);
+        assert_eq!(offset_of!(OsDescPin, taken), 29);
+    }
+
     #[test]
     fn external_user_pages_export_import_lifetime() {
-        use crate::rmapi::memory::{MappingContext, NoOs, OsToken};
-
-        struct TrackOs {
-            export_fd: i32,
-            export_owner: u64,
-            unlocked: [u64; 4],
-            unlocked_len: usize,
-        }
-        impl OsMemory for TrackOs {
-            fn alloc_pages(
-                &mut self,
-                gpu: u32,
-                count: u64,
-                page: u64,
-                contiguous: bool,
-                cache: u32,
-                node: i32,
-            ) -> Result<OsToken, NvStatus> {
-                NoOs.alloc_pages(gpu, count, page, contiguous, cache, node)
-            }
-            fn free_pages(
-                &mut self,
-                gpu: u32,
-                pages: OsToken,
-                count: u64,
-                contiguous: bool,
-                cache: u32,
-            ) {
-                NoOs.free_pages(gpu, pages, count, contiguous, cache)
-            }
-            fn kernel_map(&mut self, gpu: u32, pages: OsToken, size: u64) -> Result<(), NvStatus> {
-                NoOs.kernel_map(gpu, pages, size)
-            }
-            fn kernel_unmap(&mut self, gpu: u32, pages: OsToken) {
-                NoOs.kernel_unmap(gpu, pages)
-            }
-            fn user_map(
-                &mut self,
-                pages: OsToken,
-                page_index: u64,
-                page_offset: u32,
-                size: u64,
-                protection: u32,
-            ) -> Result<u64, NvStatus> {
-                NoOs.user_map(pages, page_index, page_offset, size, protection)
-            }
-            fn user_unmap(&mut self, pages: OsToken, address: u64) {
-                NoOs.user_unmap(pages, address)
-            }
-            fn match_offset(&mut self, pages: OsToken, address: u64) -> Option<u64> {
-                NoOs.match_offset(pages, address)
-            }
-            fn add_context(&mut self, context: &MappingContext) -> NvStatus {
-                NoOs.add_context(context)
-            }
-            fn lock_user_pages(
-                &mut self,
-                address: u64,
-                count: u64,
-                writable: bool,
-            ) -> Result<OsToken, NvStatus> {
-                NoOs.lock_user_pages(address, count, writable)
-            }
-            fn unlock_user_pages(&mut self, lock: OsToken, _: u64, _: bool) {
-                if self.unlocked_len < self.unlocked.len() {
-                    self.unlocked[self.unlocked_len] = lock;
-                    self.unlocked_len += 1;
-                }
-            }
-            fn lookup_user_io(&mut self, address: u64, count: u64) -> NvStatus {
-                NoOs.lookup_user_io(address, count)
-            }
-            fn register_user_pages(
-                &mut self,
-                _: u32,
-                lock: OsToken,
-                _: u64,
-                _: bool,
-            ) -> Result<OsToken, NvStatus> {
-                Ok(lock)
-            }
-            fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
-            fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
-                NoOs.reserve_page_tables(gpu, base, size)
-            }
-            fn flush_gpu_cache(&mut self, gpu: u32) {
-                NoOs.flush_gpu_cache(gpu)
-            }
-            fn ctl_fd_owner(&self, fd: i32) -> Option<u64> {
-                if fd == self.export_fd {
-                    Some(self.export_owner)
-                } else {
-                    None
-                }
-            }
-            fn map_video(
-                &mut self,
-                gpu: u32,
-                offset: u64,
-                length: u64,
-                descriptor: i32,
-            ) -> Result<u64, NvStatus> {
-                NoOs.map_video(gpu, offset, length, descriptor)
-            }
-            fn unmap_video(&mut self, gpu: u32, address: u64) {
-                NoOs.unmap_video(gpu, address)
-            }
-        }
-
         let mut node = ControlNode::<0, 0>::new();
         node.gpus.add(ga102_gpu()).unwrap();
         node.gpu_open(0).unwrap();
@@ -7938,6 +8792,7 @@ mod version_negotiation_tests {
             export_owner: 0xFD42,
             unlocked: [0; 4],
             unlocked_len: 0,
+            ..Default::default()
         };
         let mut eng = NoEngine;
         let mut writes = UserWrites::default();
@@ -8135,6 +8990,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -8193,6 +9049,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -8217,6 +9074,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -8389,6 +9247,7 @@ mod version_negotiation_tests {
                 ctxdma_flags: 0,
                 ctxdma_offset: 0,
                 ctxdma_limit: 0,
+                ctxdma_memory_id: 0,
                 is_notifier: false,
             })
             .unwrap();
@@ -8468,6 +9327,7 @@ mod version_negotiation_tests {
                     ctxdma_flags: 0,
                     ctxdma_offset: 0,
                     ctxdma_limit: 0,
+                    ctxdma_memory_id: 0,
                     is_notifier: false,
                 })
                 .unwrap();
@@ -8492,6 +9352,7 @@ mod version_negotiation_tests {
                     ctxdma_flags: 0,
                     ctxdma_offset: 0,
                     ctxdma_limit: 0,
+                    ctxdma_memory_id: 0,
                     is_notifier: false,
                 })
                 .unwrap();

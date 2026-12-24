@@ -560,31 +560,10 @@ pub fn probe_with_irq_tree(
         Answer::Ok(Some(e)) => LeafBit::of(e.vector_stall),
         _ => None,
     };
-    let mut regs = RegSnapshot {
-        get: io.read32(VF_FAULT_BUFFER_GET),
-        put: io.read32(VF_FAULT_BUFFER_PUT),
-        page_fault_ctrl: io.read32(VF_PAGE_FAULT_CTRL),
-        leaf: None,
-        leaf_en_set: None,
-        top: None,
-        top_en_set: None,
-        all_leaves: [None; CPU_INTR_LEAVES as usize],
-        all_leaf_en: [None; CPU_INTR_LEAVES as usize],
-    };
-    if let Some(lb) = leaf {
-        regs.leaf = io.read32(lb.leaf_reg());
-        regs.leaf_en_set = io.read32(lb.leaf_en_set_reg());
-    }
-    if full_irq_tree {
-        regs.top = io.read32(VF_CPU_INTR_TOP);
-        regs.top_en_set = io.read32(VF_CPU_INTR_TOP_EN_SET);
-        for i in 0..CPU_INTR_LEAVES as usize {
-            let off = 4 * i as u32;
-            regs.all_leaves[i] = io.read32(VF_CPU_INTR_LEAF + off);
-            regs.all_leaf_en[i] = io.read32(VF_CPU_INTR_LEAF_EN_SET + off);
-        }
-    }
-    ProbeReport {
+    // Construct `ProbeReport` directly with `regs` initialized in place (avoiding a separate
+    // 184-byte `RegSnapshot` local whose move into `ProbeReport.regs` triggers an LTO `memcpy`
+    // call under kernel codegen checks; `black_box(None)` avoids lowering array init to `memset`).
+    let mut report = ProbeReport {
         static_info,
         geometry,
         intr,
@@ -592,7 +571,45 @@ pub fn probe_with_irq_tree(
         uvm_subtree_mask,
         subtree_map,
         gsp_entry,
-        regs,
+        regs: RegSnapshot {
+            get: io.read32(VF_FAULT_BUFFER_GET),
+            put: io.read32(VF_FAULT_BUFFER_PUT),
+            page_fault_ctrl: io.read32(VF_PAGE_FAULT_CTRL),
+            leaf: None,
+            leaf_en_set: None,
+            top: None,
+            top_en_set: None,
+            all_leaves: [core::hint::black_box(None); CPU_INTR_LEAVES as usize],
+            all_leaf_en: [core::hint::black_box(None); CPU_INTR_LEAVES as usize],
+        },
+    };
+    if let Some(lb) = leaf {
+        report.regs.leaf = io.read32(lb.leaf_reg());
+        report.regs.leaf_en_set = io.read32(lb.leaf_en_set_reg());
+    }
+    if full_irq_tree {
+        report.regs.top = io.read32(VF_CPU_INTR_TOP);
+        report.regs.top_en_set = io.read32(VF_CPU_INTR_TOP_EN_SET);
+        for i in 0..CPU_INTR_LEAVES as usize {
+            let off = 4 * i as u32;
+            report.regs.all_leaves[i] = io.read32(VF_CPU_INTR_LEAF + off);
+            report.regs.all_leaf_en[i] = io.read32(VF_CPU_INTR_LEAF_EN_SET + off);
+        }
+    }
+    report
+}
+
+/// Zeroes `p` 8 bytes at a time using an opaque `black_box(0u64)` word so LLVM emits a tight
+/// 64-bit store loop instead of a `memset` libcall (`check_kernel_module.py`) or 24 KiB of
+/// byte-by-byte barriers (8x fewer opaque stores than `le::idx::zero` on fault register buffers).
+pub(crate) fn zero_bytes_u64(p: &mut [u8]) {
+    let zero_word = core::hint::black_box(0u64).to_ne_bytes();
+    let (chunks, rem) = p.as_chunks_mut::<8>();
+    for chunk in chunks {
+        *chunk = zero_word;
+    }
+    for b in rem {
+        *b = core::hint::black_box(0u8);
     }
 }
 
@@ -753,7 +770,8 @@ pub struct Fault {
     pub is_virtual: bool,
     pub in_protected_mode: bool,
     pub replayable_fault_en: bool,
-    /// `is_fatal` (uvm_gpu_replayable_faults.c:905-906): a fatal type that is not a prefetch.
+    /// `is_fatal`: a fatal type that is not a prefetch (620.85.02 uvm_gpu_replayable_faults.c:905-906), or any fatal type
+    /// with [`DecodeCtx::prefetch_fatal`] (615.71.09, :900).
     pub is_fatal: bool,
     // ---- the fetch's coalescing (uvm_gpu_replayable_faults.c:737-804) ----
     pub filtered: bool,
@@ -771,6 +789,10 @@ pub struct DecodeCtx {
     pub utlb_count: u16,
     /// `uvm_cpu_num_va_bits()`: `fls64(TASK_SIZE - 1) + 1` (uvm_common.h:360-363): 48 with 4-level paging, 57 with 5.
     pub cpu_va_bits: u8,
+    /// The release's `is_fatal` rule (`profile::UvmFaults::prefetch_fatal`): true where a prefetch fault of a fatal
+    /// type is fatal too (615.71.09, uvm_gpu_replayable_faults.c:900), false where a prefetch is never fatal (620.85.02
+    /// and later, :905-906). [`super::r620_service::decode_ctx`] gives false; the kernel side sets it from the profile.
+    pub prefetch_fatal: bool,
 }
 
 /// `num_va_bits_turing` (uvm_turing_mmu.c:201-204), Ada's through the Ampere MMU mode (uvm_ampere_mmu.c:63-76).
@@ -900,7 +922,7 @@ pub fn decode(w: &[u32; 8], ctx: &DecodeCtx) -> Fault {
         }
         ClientType::Hub => 0,
     };
-    let is_fatal = fault_type.is_fatal_type() && access != Access::Prefetch;
+    let is_fatal = fault_type.is_fatal_type() && (ctx.prefetch_fatal || access != Access::Prefetch);
     Fault {
         inst_aperture,
         inst_ptr: pkt.inst_ptr,

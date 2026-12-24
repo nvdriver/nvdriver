@@ -19,6 +19,7 @@ pub mod cache;
 pub mod channel;
 pub mod channel_image;
 pub mod client;
+pub mod control_access;
 mod control_lookup;
 pub mod control_table;
 mod ctrl_common;
@@ -35,6 +36,7 @@ pub mod ctrl_ext9;
 pub mod escape;
 pub mod event;
 pub mod gpu;
+mod hdmi_frl;
 pub mod mem_mapper;
 pub mod memory;
 pub mod node;
@@ -68,6 +70,11 @@ pub(crate) fn dispatch_extended(cmd: u32, params: &mut [u8]) -> Option<nv_rs_abi
 }
 
 #[cfg(test)]
+mod bios_info_v2_tests;
+#[cfg(test)]
+#[rustfmt::skip]
+mod bios_info_v2_vectors;
+#[cfg(test)]
 mod channel_oracle_tests;
 #[cfg(test)]
 mod channel_tests;
@@ -83,5 +90,7 @@ mod memory_tests;
 mod oracle_tests;
 #[cfg(test)]
 mod replay_tests;
+#[cfg(test)]
+mod scrub_glue_tests;
 #[cfg(test)]
 mod server_tests;

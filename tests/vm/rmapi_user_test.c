@@ -5,8 +5,10 @@
  * gives it the PMC_BOOT_0 of a GV100). Expected values come from the original driver's
  * behaviour as recorded by tools/check_rmapi_binary.py (status codes, handle values,
  * reply layouts). */
+#include <cpuid.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -14,13 +16,41 @@
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <time.h>
+#include <termios.h>
 #include <unistd.h>
 
 #define NODE "/dev/nvidia-rs-rmapi-ctl"
 #define GPU_NODE "/dev/nvidia-rs-rmapi-gpu0"
 #define ESC(nr, size) _IOC(_IOC_READ | _IOC_WRITE, 'F', (nr), (size))
 static unsigned checks;
-#define CHECK(x) do { if (!(x)) { printf("NV_RS_VM_RMAPI_FAIL line %d errno %d\n", __LINE__, errno); return 1; } checks++; } while (0)
+/* Result markers go to the kernel log as ONE write() per line. The serial console is shared with kernel
+ * messages, and a userspace line written through the tty can be split by a kernel line (the gate then lost or
+ * mangled a result); a /dev/kmsg record is atomic, so a marker can neither be split nor split another line.
+ * The guest boots with printk.devkmsg=on (no rate limit). A marker that cannot be written ends the test
+ * loudly instead of being dropped. */
+static void emit(const char *fmt, ...)
+{
+    static int kmsg = -1;
+    char line[512];
+    va_list ap;
+    int n;
+    ssize_t w;
+
+    va_start(ap, fmt);
+    n = vsnprintf(line, sizeof line - 1, fmt, ap);
+    if (n > 0 && n < (int)sizeof line - 1)
+        line[n++] = '\n'; /* a complete record: the console must not hold an unterminated one back */
+    va_end(ap);
+    if (kmsg < 0)
+        kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
+    w = n > 0 && n < (int)sizeof line && kmsg >= 0 ? write(kmsg, line, (size_t)n) : -1;
+    if (w != n) {
+        fprintf(stderr, "NV_RS_VM_RMAPI_FAIL cannot write marker to /dev/kmsg (errno %d)\n", errno);
+        _exit(1);
+    }
+}
+#define CHECK(x) do { if (!(x)) { emit("NV_RS_VM_RMAPI_FAIL line %d errno %d", __LINE__, errno); return 1; } checks++; } while (0)
 
 struct nvos64 { uint32_t root, parent, object, klass; uint64_t params, rights; uint32_t size, flags, status, pad; };
 struct nvos21 { uint32_t root, parent, object, klass; uint64_t params; uint32_t size, status; };
@@ -73,6 +103,108 @@ static uint32_t sysmem(int fd, uint32_t client, uint32_t device, uint32_t handle
     return make(fd, client, device, handle, 0x3e, m);
 }
 static uint8_t pattern(unsigned page) { return (uint8_t)(page * 7 + 1); }
+/* Compare the same native mapping context and pages within the same guest.
+ * Module parameter writes, contents checks and munmap are not timed. */
+static int batch_mode(int mode)
+{
+    int fd = open("/sys/module/nv_rs_edu_test/parameters/rmapi_guest_batch_pages",
+                  O_WRONLY | O_CLOEXEC);
+    if (fd < 0)
+        return -1;
+    ssize_t written = write(fd, mode ? "1\n" : "0\n", 2);
+    int closed = close(fd);
+    return written == 2 && !closed ? 0 : -1;
+}
+static uint64_t batch_ns(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts))
+        return 0;
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static int batch_sample(int fd, unsigned pages, int mode, uint64_t *total)
+{
+    if (batch_mode(mode))
+        return -1;
+    *total = 0;
+    for (unsigned rep = 0; rep < 8; ++rep) {
+        uint64_t start = batch_ns();
+        volatile uint8_t *alias = mmap(NULL, (size_t)pages * 4096,
+                                       PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        uint64_t end = batch_ns();
+        if (alias == MAP_FAILED)
+            return -1;
+        int bad = !start || end <= start;
+        for (unsigned page = 0; page < pages; ++page)
+            if (alias[page * 4096 + page] != pattern(page))
+                bad = 1;
+        if (munmap((void *)alias, (size_t)pages * 4096) || bad)
+            return -1;
+        *total += end - start;
+    }
+    return 0;
+}
+static int page_batch_benchmark(int fd)
+{
+    static const unsigned sizes[] = {16, 512};
+    /* Finish serial output before unload can write kernel markers into
+     * a partially transmitted timing record. No console I/O is timed. */
+    emit("NV_RS_VM_PAGE_BATCH_BEGIN");
+    for (unsigned size = 0; size < sizeof sizes / sizeof sizes[0]; ++size) {
+        for (unsigned pair = 0; pair < 16; ++pair) {
+            uint64_t scalar = 0, batch = 0;
+            int first = pair & 1;
+            if (batch_sample(fd, sizes[size], first, first ? &batch : &scalar) ||
+                batch_sample(fd, sizes[size], !first, first ? &scalar : &batch)) {
+                (void)batch_mode(0);
+                return -1;
+            }
+            emit("NV_RS_VM_PAGE_BATCH_PAIR {\"pages\":%u,\"pair\":%u,\"maps\":8,"
+                 "\"scalar_ns\":%llu,\"batch_ns\":%llu}", sizes[size], pair,
+                   (unsigned long long)scalar, (unsigned long long)batch);
+        }
+    }
+    if (batch_mode(1))
+        return -1;
+    emit("NV_RS_VM_PAGE_BATCH_END");
+    if (fflush(stdout) || tcdrain(STDOUT_FILENO))
+        return -1;
+    return 0;
+}
+
+
+static int batch_partial_failure(int fd)
+{
+    int control = open("/sys/module/nv_rs_edu_test/parameters/rmapi_guest_batch_fail",
+                       O_WRONLY | O_CLOEXEC);
+    if (control < 0)
+        return -1;
+    ssize_t written = write(control, "1\n", 2);
+    int closed = close(control);
+    if (written != 2 || closed)
+        return -1;
+    void *failed = mmap(NULL, 16 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (failed != MAP_FAILED) {
+        munmap(failed, 16 * 4096);
+        return -1;
+    }
+    if (errno != EAGAIN)
+        return -1;
+    /* Same context can map the entire range after the failed attempt. */
+    volatile uint8_t *alias = mmap(NULL, 16 * 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (alias == MAP_FAILED)
+        return -1;
+    int bad = 0;
+    for (unsigned page = 0; page < 16; ++page)
+        if (alias[page * 4096 + page] != pattern(page))
+            bad = 1;
+    if (munmap((void *)alias, 16 * 4096) || bad)
+        return -1;
+    emit("NV_RS_VM_BATCH_RETRY_PASS");
+    return fflush(stdout) || tcdrain(STDOUT_FILENO) ? -1 : 0;
+}
+
+
 /* Compare the complete public tables through the same guest device and subdevice. */
 static int graphics_caps_match(int fd, uint32_t client, uint32_t device, uint32_t subdevice)
 {
@@ -141,6 +273,26 @@ int main(void)
     volatile uint8_t *big, *part, *note, *last;
     int fd, fd2, gfd, gfd2, mfd, mfd2, mfd3, i, child;
     pid_t pid;
+    uint32_t virt_mode = UINT32_MAX;
+
+    /* The EDU runner uses plain KVM or TCG. Hyper-V leaves require a separate
+     * capability check, so reject those CPU models before opening the nodes. */
+    for (uint32_t leaf = 0x40000000; leaf < 0x40001000; leaf += 0x100) {
+        uint32_t hv[4];
+        __cpuid_count(leaf, 0, hv[0], hv[1], hv[2], hv[3]);
+        if (!memcmp(hv + 1, "Microsoft Hv", 12)) {
+            emit("NV_RS_VM_RMAPI_FAIL EDU requires a CPU without Hyper-V leaves");
+            return 1;
+        }
+        if (!memcmp(hv + 1, "KVMKVMKVM\0\0", 12))
+            virt_mode = 1;
+        else if (leaf == 0x40000000 && !memcmp(hv + 1, "TCGTCGTCGTCG", 12))
+            virt_mode = 0;
+    }
+    if (virt_mode == UINT32_MAX) {
+        emit("NV_RS_VM_RMAPI_FAIL expected a KVM or TCG CPU");
+        return 1;
+    }
 
     CHECK(sizeof(struct nvos64) == 48 && sizeof(struct nvos21) == 32 && sizeof(struct nvos54) == 32);
     CHECK(sizeof(struct card) == 72 && sizeof(struct version) == 72 && sizeof build == 40);
@@ -394,9 +546,11 @@ int main(void)
         CHECK(make(fd, client, hdev, htsg + 3, 0xc3b5, engine) == 0x36);
         /* Controls that read channel state: no channel can exist. */
         CHECK(control(fd, client, hdev, 0x80170d, &listing, 24, &status) == 0 && status == 0x1f);
-        words[0] = 0x1234;
-        listing.count = 1; listing.handles = (uintptr_t)words;
-        CHECK(control(fd, client, hdev, 0x80170d, &listing, 24, &status) == 0 && status == 0 && words[0] == 0xffffffff);
+        words[0] = 0x1234; words[1] = 0x5678;
+        listing.count = 1; listing.handles = (uintptr_t)words; listing.ids = (uintptr_t)&words[1];
+        /* A failed control (no such hObject) copies nothing out to pChannelList. */
+        CHECK(control(fd, client, 0xbad, 0x80170d, &listing, 24, &status) == 0 && status == 0x57 && words[1] == 0x5678 &&
+              control(fd, client, hdev, 0x80170d, &listing, 24, &status) == 0 && status == 0 && words[1] == 0xffffffff);
         words[0] = 0x1234; words[1] = 0; words[2] = 0; words[3] = 0;
         CHECK(control(fd, client, hsub, 0x20801218, words, 16, &status) == 0 && status == 0x57);
         CHECK(control(fd, client, hdev, 0xa06c0101, words, 3, &status) == 0 && status == 0x56);
@@ -437,7 +591,8 @@ int main(void)
     words[0] = 0xa5a5a5a5;
     CHECK(control(fd, client, hdev, 0x800280, words, 4, &status) == 0 && status == 0 && words[0] == 1);
     memset(words, 0xa5, 8);
-    CHECK(control(fd, client, hdev, 0x800289, words, 8, &status) == 0 && status == 0 && words[0] == 0 && words[1] == 0xa5a5a500);
+    CHECK(control(fd, client, hdev, 0x800289, words, 8, &status) == 0 && status == 0 &&
+          words[0] == virt_mode && words[1] == 0xa5a5a500);
     memset(words, 0xa5, 16);
     CHECK(control(fd, client, hsub, 0x20801701, words, 16, &status) == 0 && status == 0);
     CHECK(words[0] == 0x140 && words[1] == 0 && words[2] == 0xa1 && words[3] == 0);
@@ -535,8 +690,11 @@ int main(void)
     CHECK(control(fd, client, hbin, 0x20801701, words, 16, &status) == 0 && status == 0x56 && words[0] == 0xa5a5a5a5);
     CHECK(control(fd, client, hsub, 0x20801701, words, 12, &status) == 0 && status == 0x1f);
     /* Priority 2B information controls. */
+    /* TESLA_GRID_VWS_CAPABILITY is false for the unbranded EDU fixture. */
     memset(block, 0, 564); block[0] = 1; block[4] = 0x11;
-    CHECK(control(fd, client, hsub, 0x20800102, block, 564, &status) == 0 && status == 0 && block[8] == 1);
+    memset(block + 8, 0xa5, 4);
+    CHECK(control(fd, client, hsub, 0x20800102, block, 564, &status) == 0 && status == 0 &&
+          block[8] == 0 && block[9] == 0 && block[10] == 0 && block[11] == 0);
     memset(block, 0, 420); block[0] = 1; block[4] = 0;
     CHECK(control(fd, client, hsub, 0x20801823, block, 420, &status) == 0 && status == 0 && block[8] == 3);
     CHECK(graphics_caps_match(fd, client, hdev, hsub));
@@ -604,6 +762,24 @@ int main(void)
     for (i = 0, status = 0; i < 0x200000; i += 0x400) status |= big[i];
     CHECK(status == 0);
     for (i = 0; i < 512; i++) big[i * 4096 + i] = pattern(i);
+    /* Absence is allowed only on scalar-only guest builds. Any other
+     * open failure is an error. Kernel capability evidence is independently
+     * compared with the userspace result by the host gate. */
+    {
+        int control = open("/sys/module/nv_rs_edu_test/parameters/rmapi_guest_batch_pages",
+                           O_RDONLY | O_CLOEXEC);
+        int capable = control >= 0;
+        CHECK(capable || errno == ENOENT);
+        CHECK(!capable || close(control) == 0);
+        if (capable) {
+            CHECK(page_batch_benchmark(mfd) == 0);
+            CHECK(batch_partial_failure(mfd) == 0);
+            emit("NV_RS_VM_PAGE_BATCH_USER_MODE 1");
+        } else {
+            emit("NV_RS_VM_PAGE_BATCH_USER_MODE 0");
+        }
+        CHECK(fflush(stdout) == 0 && tcdrain(STDOUT_FILENO) == 0);
+    }
     /* A second mapping of the same object, from its fourth page, with an offset in the page;
      * the address comes back with that offset. */
     CHECK(map(fd, client, hdev, hbig, 0x3234, 0x2000, mfd2, &m2) == 0);
@@ -719,6 +895,8 @@ int main(void)
     big[0] = 0x33;
     CHECK(close(mfd) == 0 && close(fd) == 0 && close(gfd) == 0);
     CHECK(big[0] == 0x33 && part[4096 + 4] == pattern(4) && note[5] == 0x5a);
-    printf("NV_RS_VM_RMAPI_PASS {\"checks\":%u,\"gpus\":1,\"gpu_id\":%u}\n", checks, gpu);
+    emit("NV_RS_VM_RMAPI_PASS {\"checks\":%u,\"gpus\":1,\"gpu_id\":%u}", checks, gpu);
+    if (fflush(stdout) || tcdrain(STDOUT_FILENO))
+        return 1;
     return 0;
 }
