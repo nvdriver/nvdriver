@@ -23,6 +23,8 @@ use super::pmu_volt::Gv100ThermDeviceClass;
 use super::pmu_volt::{self, ThermChannelCalibration, THERM_CHANNEL_ENTRY_BYTES};
 use super::rom_bit::{BitDirHeader, BitTokenId};
 use super::rom_dcb::{self, DcbGpioEntry, DcbI2cEntry};
+#[cfg(not(target_os = "none"))]
+use crate::gpu::registers::RegisterIo;
 use crate::le;
 
 /// One group as stock sends it: board-object class, super-surface offset of the group,
@@ -384,8 +386,7 @@ impl<'a> Vbios<'a> {
         encoded[0x45] = (row[1] >> 2) & 1;
         idx::put_u32(&mut encoded, 0x50, idx::u32(row, 37));
         idx::put_u32(&mut encoded, 0x54, idx::u32(row, 41));
-        let hold = ((u64::from(idx::u16(row, 47)) * 1_000_000) >> 10) as u32;
-        idx::put_u32(&mut encoded, 0x5c, hold);
+        idx::put_u32(&mut encoded, 0x5c, fan_hold_ticks(idx::u16(row, 47)));
         encoded[0x60] = row[49];
         idx::copy(out, &encoded);
         Some(())
@@ -421,6 +422,97 @@ impl<'a> Vbios<'a> {
         // the generic serializer and leaves this byte zero after staging clear.
         header[0x0c] = u8::from(mode == Gv100FanPolicyGroupMode::InitialRomV1);
         le::idx::copy(out, &image);
+        Some(())
+    }
+
+    /// Encodes the class-0x16 type-2 row for the 26-byte v1 ROM layout, in the
+    /// state stock sends before any simulation is set. `io` supplies the PWM
+    /// source (`0x118f10`) and the `MAXFAN` event mask (`0x204b0`), so call it
+    /// after devinit and once per open: stock caches both at cooler init.
+    ///
+    /// Hardware basis: both words were read under stock on cards 04, 06 and
+    /// 0c, and on 07, 08, 0d, 0e and 0f under this driver only. The ROMs of 0c
+    /// and 0e have no type-2 row.
+    ///
+    /// A refusal leaves `out` untouched (stock divergence SD-119).
+    #[cfg(not(target_os = "none"))]
+    pub fn write_gv100_fan_cooler_set_row(
+        &self,
+        slot: u8,
+        io: &mut impl RegisterIo,
+        out: &mut [u8; GV100_FAN_COOLER_SET_ROW_BYTES],
+    ) -> Option<()> {
+        use crate::gpu::dcb_gpio::{find_dcb41_gpio_by_func_with, find_dcb41_gpio_table_with};
+        use crate::gpu::fan_cooler::{
+            read_max_fan_event_mask, rom_percent_q16, CachedGpioPwmInput, PwmSource,
+        };
+        use crate::le::idx;
+
+        if u32::from(slot) >= u32::BITS {
+            return None;
+        }
+        let token = self.checked_last_perf_token(0x60)?;
+        let coolers = self.p_v1_rows(token, 0x58, 4, 22)??;
+        let row = coolers.at(usize::from(slot))?;
+        let rpm = [idx::u16(row, 14), idx::u16(row, 16)];
+        let hold_ms = idx::u16(row, 20);
+        // The ROM checks of _nv027030rm, _nv027031rm and _nv013272rm: tach
+        // rate, scale and gain, RPM and duty bounds, and a MAXFAN duty when
+        // there is a hold. Length, equal bounds and floor duty (+22): SD-119.
+        if row.len() != 26
+            || row[0] != 2
+            || row[5] == 0
+            || idx::u32(row, 6) != 0x1000
+            || idx::u16(row, 18) == 0
+            || rpm[0] >= rpm[1]
+            || row[2] >= row[3]
+            || row[3] > 100
+            || (hold_ms != 0 && !(1..=row[3]).contains(&row[23]))
+            || row[22] != 0
+        {
+            return None;
+        }
+
+        let mut read = |at| self.b(at);
+        let table = find_dcb41_gpio_table_with(self.rom.len(), &mut read)??;
+        let mut gpio =
+            |function| find_dcb41_gpio_by_func_with(table, self.rom.len(), function, &mut read);
+        let tach = gpio(row[4])?;
+        let pwm = gpio(row[10])?;
+        let cached = CachedGpioPwmInput {
+            pin: pwm.pin,
+            out_hw_enum: pwm.out_hw_enum,
+            pin_enables: Some((pwm.off_enable, pwm.on_enable)),
+        };
+        // _nv027035rm: the source, the period, then the mask.
+        let source =
+            PwmSource::resolve_from_cached_gpio(io, Some(cached)).filter(|s| s.is_sci_fan())?;
+        let period = source.pmu_raw_period(idx::u32(row, 10) >> 8)?;
+        let events = read_max_fan_event_mask(io, hold_ms)?;
+
+        // _nv027017rm, _nv027018rm and _nv013266rm copy the cached fields into
+        // a cleared row. The simulation fields 2c, 35, 40 and 44 stay zero.
+        let mut encoded = [0; GV100_FAN_COOLER_SET_ROW_BYTES];
+        encoded[0] = row[0];
+        encoded[0x06] = 1; // The tach pin was found.
+        encoded[0x07] = row[5];
+        encoded[0x08] = tach.pin;
+        encoded[0x34] = u8::from(pwm.active_low);
+        for (wire, value) in [
+            (0x0c, u32::from(rpm[0])),
+            (0x10, u32::from(rpm[1])),
+            (0x14, rom_percent_q16(row[2])),
+            (0x18, rom_percent_q16(row[3])),
+            (0x1c, period),
+            (0x20, events),
+            (0x24, rom_percent_q16(row[23])),
+            (0x28, fan_hold_ticks(hold_ms)),
+            (0x30, source as u32),
+            (0x38, u32::from(idx::u16(row, 18))),
+        ] {
+            idx::put_u32(&mut encoded, wire, value);
+        }
+        idx::copy(out, &encoded);
         Some(())
     }
 
@@ -537,6 +629,17 @@ pub struct Gv100FanPolicyReference {
     pub cooler_class: u8,
     pub rpm_bounds: (u16, u16),
 }
+
+/// Converts a ROM hold time in ms to the PMU's 1,024 ns ticks
+/// (`_nv027018rm`, `_nv027098rm`).
+#[cfg(not(target_os = "none"))]
+fn fan_hold_ticks(hold_ms: u16) -> u32 {
+    ((u64::from(hold_ms) * 1_000_000) >> 10) as u32
+}
+
+/// Size of one class-0x16 SET row.
+#[cfg(not(target_os = "none"))]
+pub const GV100_FAN_COOLER_SET_ROW_BYTES: usize = 0x50;
 
 /// Size of one class-0x17 SET row.
 #[cfg(not(target_os = "none"))]
@@ -2355,7 +2458,7 @@ fn pwr_policy_balance<S: FnMut(u32, u8)>(
         return None;
     }
     // _nv013040rm scales the percent duty fields to 16.16 and rounds ties down.
-    let duty = |value: u8| (u32::from(value) * 0x10000 + 49) / 100;
+    let duty = crate::gpu::fan_cooler::rom_percent_q16;
     o.u8(at, 1)?;
     o.u32(at + 0x08, period)?;
     o.u32(at + 0x0c, duty(row[4]))?;
