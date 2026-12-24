@@ -111,6 +111,7 @@ struct nv_rs_kms_device {
     struct nv_rs_kms_dp_sink dp_sink[32];
     struct nv_rs_kms_hdmi_sink hdmi_sink[32];
     u32 dp_sink_gen[32];
+    u32 hdmi_sink_gen[32];
     struct mutex conn_probe_lock, dp_aux_lock[32];
 };
 
@@ -132,6 +133,9 @@ static u32 mock_edid_rc;
 static u32 mock_caps_rc;
 static u32 mock_enable_rc;
 static u32 mock_frl_rc;
+static struct nv_rs_kms_device *mock_bump_dev_on_enable;
+static u32 mock_bump_dpy_on_enable;
+static u32 kms_dp_sink_begin_obs(struct nv_rs_kms_device *dev, u32 dpy_id);
 
 static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 size)
 {
@@ -158,8 +162,13 @@ static u32 kms_rm_control(u32 client, u32 object, u32 cmd, void *params, u32 siz
     rm_log_n++;
     if (cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS)
         return mock_caps_rc;
-    if (cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE)
+    if (cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE) {
+        if (mock_bump_dev_on_enable) {
+            (void)kms_dp_sink_begin_obs(mock_bump_dev_on_enable, mock_bump_dpy_on_enable);
+            mock_bump_dev_on_enable = NULL;
+        }
         return mock_enable_rc;
+    }
     if (cmd == NV0073_CMD_SPECIFIC_SET_HDMI_FRL_CFG)
         return mock_frl_rc;
     return 0U;
@@ -195,6 +204,10 @@ static void kms_dp_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id, struct nv
 
 static void kms_hdmi_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id,
                                struct nv_rs_kms_hdmi_sink *out);
+static bool kms_hdmi_sink_load_current(struct nv_rs_kms_device *dev, u32 dpy_id,
+                                       struct nv_rs_kms_hdmi_sink *out, u32 *out_gen);
+static bool kms_hdmi_obs_gen_matches(struct nv_rs_kms_device *dev, u32 dpy_id,
+                                     u32 expected_gen);
 static bool kms_set_hdmi_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
                                        const struct nv_rs_kms_hdmi_sink *sink);
 """
@@ -398,6 +411,16 @@ int main(void)
     kms_hdmi_refresh_sink_caps_gsp(&dev, 0x2000U, false, gen1);
     assert(rm_log_n == 1U);
 
+    /* While gen2 is still pending (dp_sink_gen != hdmi_sink_gen), precheck returns -EBUSY
+     * (so DRM retries without muting audio) and kms_enable_hdmi_gsp rejects before RM calls. */
+    rm_log_n = 0U;
+    assert(kms_hdmi_precheck_gsp(&dev, 0x2000U, 594000000ULL) == -EBUSY);
+    assert(!kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL));
+    assert(rm_log_n == 0U);
+    /* Complete gen2 refresh so hdmi_sink_gen catches up to dp_sink_gen. */
+    kms_hdmi_refresh_sink_caps_gsp(&dev, 0x2000U, true, gen2);
+    assert(rm_log_n == 1U && rm_log[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS && rm_log[0].arg == 0x05U);
+
     /* Validate modes against the HDMI 2.0 sink:
      * - 4K60 8bpc (594 MHz) passes.
      * - 4K60 10bpc (AR30 -> 742.5 MHz > 600 MHz, no FRL) downgrades cleanly to 8bpc!
@@ -425,12 +448,32 @@ int main(void)
     assert(rm_log_n == 3U);
     assert(rm_log[2].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE && rm_log[2].arg == 0U);
 
-    /* If SET_HDMI_SINK_CAPS fails in RM, kms_enable_hdmi_gsp returns false and skips SET_HDMI_ENABLE. */
+    /* If SET_HDMI_SINK_CAPS fails in RM for >340 MHz scrambling/FRL, precheck returns -EIO
+     * before audio teardown and kms_enable_hdmi_gsp returns false without SET_HDMI_ENABLE.
+     * For <=340 MHz HDMI 1.4 modes (no scrambling needed), refusal logs and does not veto. */
     rm_log_n = 0U;
     mock_caps_rc = 0x56U;
+    assert(kms_hdmi_precheck_gsp(&dev, 0x2000U, 594000000ULL) == -EIO);
+    assert(rm_log_n == 1U && rm_log[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS);
+    rm_log_n = 0U;
     assert(!kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL));
     assert(rm_log_n == 1U && rm_log[0].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_SINK_CAPS);
+    rm_log_n = 0U;
+    assert(kms_hdmi_precheck_gsp(&dev, 0x2000U, 148500000ULL) == 0);
+    assert(kms_enable_hdmi_gsp(&dev, 0x2000U, true, 148500000ULL));
+    assert(rm_log_n == 3U && rm_log[2].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE);
     mock_caps_rc = 0U;
+
+    /* If a hotplug bumps dp_sink_gen DURING SET_HDMI_ENABLE, kms_enable_hdmi_gsp aborts so
+     * Core modeset is never programmed with a stale sink observation. */
+    rm_log_n = 0U;
+    mock_bump_dev_on_enable = &dev;
+    mock_bump_dpy_on_enable = 0x2000U;
+    assert(!kms_enable_hdmi_gsp(&dev, 0x2000U, true, 594000000ULL));
+    assert(rm_log_n == 2U && rm_log[1].cmd == NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE);
+    /* Complete the hotplug refresh that arrived during enable so subsequent tests have a settled gen. */
+    u32 settled_gen = kms_dp_sink_begin_obs(&dev, 0x2000U);
+    kms_hdmi_refresh_sink_caps_gsp(&dev, 0x2000U, true, settled_gen);
 
     /* If SET_HDMI_ENABLE fails in RM, kms_enable_hdmi_gsp returns false. */
     rm_log_n = 0U;
@@ -527,10 +570,14 @@ class HdmiSinkCapsTests(unittest.TestCase):
                 "static u32 kms_dp_sink_bump_obs_locked(",
                 "static u32 kms_dp_sink_begin_obs(",
                 "static bool kms_set_hdmi_sink_caps_gsp(",
+                "static int kms_hdmi_validate_and_publish_locked(",
+                "static int kms_hdmi_precheck_gsp(",
                 "static bool kms_enable_hdmi_gsp(",
                 "static bool kms_train_hdmi_frl_gsp(",
                 "static bool kms_hdmi_sink_store(",
                 "static void kms_hdmi_sink_load(",
+                "static bool kms_hdmi_sink_load_current(",
+                "static bool kms_hdmi_obs_gen_matches(",
                 "static void kms_hdmi_refresh_sink_caps_locked(",
                 "static void kms_hdmi_refresh_sink_caps_gsp(",
                 "static u32 kms_hdmi_begin_edid_obs_locked(",

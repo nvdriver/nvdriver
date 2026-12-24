@@ -1015,8 +1015,10 @@ struct nv_rs_kms_device {
 	struct nv_rs_kms_dp_sink dp_sink[32];
 	struct nv_rs_kms_hdmi_sink hdmi_sink[32];
 	/* Observation generation from the connection sample. A later sample
-	 * bumps this under conn_probe_lock; a store with an older gen is dropped. */
+	 * bumps this under conn_probe_lock; a store with an older gen is dropped.
+	 * hdmi_sink_gen records the generation stored into hdmi_sink[idx]. */
 	u32 dp_sink_gen[32];
+	u32 hdmi_sink_gen[32];
 	struct nv_rs_kms_gpu_caps caps;
 	bool notify_ready;
 	void __iomem *disp_bar0;
@@ -1779,6 +1781,10 @@ static void kms_hdmi_note_edid_locked(struct nv_rs_kms_device *dev, u32 dpy_id,
 				      u32 gen);
 static void kms_hdmi_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id,
 			       struct nv_rs_kms_hdmi_sink *out);
+static bool kms_hdmi_sink_load_current(struct nv_rs_kms_device *dev, u32 dpy_id,
+				       struct nv_rs_kms_hdmi_sink *out, u32 *out_gen);
+static bool kms_hdmi_obs_gen_matches(struct nv_rs_kms_device *dev, u32 dpy_id,
+				     u32 expected_gen);
 static bool kms_set_hdmi_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 				       const struct nv_rs_kms_hdmi_sink *sink);
 static u32 kms_dp_sink_bump_obs_locked(struct nv_rs_kms_device *dev, u32 bit);
@@ -5519,12 +5525,76 @@ static bool kms_set_hdmi_sink_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return true;
 }
 
+/* Validates the current (non-pending) HDMI sink snapshot against `tmds_hz` and
+ * publishes SET_HDMI_SINK_CAPS to GSP-RM while holding `kms_dp_aux_mutex`.
+ * Returns 0 on success, -EBUSY when a newer hotplug/connector observation is
+ * pending or arrives during publication, -EINVAL when sink caps disallow
+ * `tmds_hz`, and -EIO when RM refuses SET_HDMI_SINK_CAPS for a mode requiring
+ * >340 MHz scrambling or FRL. */
+static int kms_hdmi_validate_and_publish_locked(struct nv_rs_kms_device *dev,
+						u32 dpy_id, u64 tmds_hz,
+						u32 *out_gen)
+{
+	struct nv_rs_kms_hdmi_sink hdmi_sink;
+	u32 obs_gen = 0U;
+
+	lockdep_assert_held(kms_dp_aux_mutex(dev, dpy_id));
+	if (!kms_hdmi_sink_load_current(dev, dpy_id, &hdmi_sink, &obs_gen)) {
+		kms_fail(0, "HDMI display 0x%x: sink observation pending, retry commit",
+			 dpy_id);
+		return -EBUSY;
+	}
+	if (tmds_hz != 0ULL &&
+	    !kms_hdmi_mode_allowed(&hdmi_sink, dev->caps.core_channel_class,
+				   tmds_hz)) {
+		kms_fail(0, "HDMI display 0x%x rejected: sink caps disallow tmds %llu Hz (scdc=%u max_tmds=%u MHz frl=%u)",
+			 dpy_id, (unsigned long long)tmds_hz,
+			 hdmi_sink.scdc_present ? 1U : 0U,
+			 hdmi_sink.max_tmds_mhz,
+			 hdmi_sink.max_frl_rate);
+		return -EINVAL;
+	}
+	if (hdmi_sink.probed) {
+		bool caps_ok = kms_set_hdmi_sink_caps_gsp(dev, dpy_id, &hdmi_sink);
+
+		/* Only modes > 340 MHz depend on RM accepting SCDC/scrambling/FRL caps;
+		 * standard HDMI 1.4 modes (<= 340 MHz) log the refusal and continue. */
+		if (!caps_ok && (tmds_hz == 0ULL || tmds_hz > KMS_HDMI_14_MAX_TMDS_HZ))
+			return -EIO;
+	}
+	if (!kms_hdmi_obs_gen_matches(dev, dpy_id, obs_gen)) {
+		kms_fail(0, "HDMI display 0x%x: sink observation changed during caps publish, retry commit",
+			 dpy_id);
+		return -EBUSY;
+	}
+	if (out_gen)
+		*out_gen = obs_gen;
+	return 0;
+}
+
+/* Pre-commit HDMI sink-caps gate run before head quiesce or audio teardown so
+ * a pending hotplug observation (-EBUSY), downgraded sink (-EINVAL), or RM
+ * refusal of required >340 MHz caps (-EIO) never mutes active outgoing audio. */
+static int kms_hdmi_precheck_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
+				 u64 tmds_hz)
+{
+	int rc;
+
+	if (!dev || !dev->caps.is_gsp_rm || !dev->h_client ||
+	    !is_power_of_2(dpy_id))
+		return 0;
+	mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
+	rc = kms_hdmi_validate_and_publish_locked(dev, dpy_id, tmds_hz, NULL);
+	mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
+	return rc;
+}
+
 /* Issues NV0073_CTRL_CMD_SPECIFIC_SET_HDMI_ENABLE (0x00730273, 12 bytes, REA
  * nvDpyUpdateHdmiPreModesetEvo) before Core modeset kickoff on HDMI connectors.
- * On GSP-RM, holds the per-display AUX mutex across snapshot load, revalidation
- * against `tmds_hz`, SET_HDMI_SINK_CAPS publication, and SET_HDMI_ENABLE so a
- * concurrent hotplug downgrade cannot slip between mode acceptance and enable,
- * and returns false if revalidation or either RM control fails. */
+ * On GSP-RM, holds the per-display AUX mutex across snapshot/generation check,
+ * revalidation against `tmds_hz`, SET_HDMI_SINK_CAPS publication,
+ * SET_HDMI_ENABLE, and a post-enable observation-generation recheck so a
+ * concurrent hotplug downgrade cannot slip into Core modeset programming. */
 static bool kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 				bool enable, u64 tmds_hz)
 {
@@ -5539,29 +5609,23 @@ static bool kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 	params[8] = enable ? 1U : 0U;
 
 	if (enable && dev->caps.is_gsp_rm && is_power_of_2(dpy_id)) {
-		struct nv_rs_kms_hdmi_sink hdmi_sink;
+		u32 obs_gen = 0U;
 
 		mutex_lock(kms_dp_aux_mutex(dev, dpy_id));
-		kms_hdmi_sink_load(dev, dpy_id, &hdmi_sink);
-		if (tmds_hz != 0ULL &&
-		    !kms_hdmi_mode_allowed(&hdmi_sink, dev->caps.core_channel_class,
-					   tmds_hz)) {
-			mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
-			kms_fail(0, "HDMI enable for display 0x%x rejected: sink caps disallow tmds %llu Hz (scdc=%u max_tmds=%u MHz frl=%u)",
-				 dpy_id, (unsigned long long)tmds_hz,
-				 hdmi_sink.scdc_present ? 1U : 0U,
-				 hdmi_sink.max_tmds_mhz,
-				 hdmi_sink.max_frl_rate);
-			return false;
-		}
-		if (hdmi_sink.probed &&
-		    !kms_set_hdmi_sink_caps_gsp(dev, dpy_id, &hdmi_sink)) {
+		if (kms_hdmi_validate_and_publish_locked(dev, dpy_id, tmds_hz,
+							 &obs_gen) != 0) {
 			mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
 			return false;
 		}
 		st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 				    NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE,
 				    params, sizeof(params));
+		if (st == 0U && !kms_hdmi_obs_gen_matches(dev, dpy_id, obs_gen)) {
+			mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
+			kms_fail(0, "HDMI enable for display 0x%x aborted: sink observation changed during enable",
+				 dpy_id);
+			return false;
+		}
 		mutex_unlock(kms_dp_aux_mutex(dev, dpy_id));
 	} else {
 		st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
@@ -6369,6 +6433,7 @@ static bool kms_hdmi_sink_store(struct nv_rs_kms_device *dev, u32 dpy_id,
 	}
 	mutex_lock(&nv_rs_dp_sink_lock);
 	dev->hdmi_sink[idx] = *slot;
+	dev->hdmi_sink_gen[idx] = gen;
 	mutex_unlock(&nv_rs_dp_sink_lock);
 	mutex_unlock(&dev->conn_probe_lock);
 	return true;
@@ -6387,6 +6452,46 @@ static void kms_hdmi_sink_load(struct nv_rs_kms_device *dev, u32 dpy_id,
 	mutex_lock(&nv_rs_dp_sink_lock);
 	*out = dev->hdmi_sink[idx];
 	mutex_unlock(&nv_rs_dp_sink_lock);
+}
+
+static bool kms_hdmi_sink_load_current(struct nv_rs_kms_device *dev, u32 dpy_id,
+				       struct nv_rs_kms_hdmi_sink *out, u32 *out_gen)
+{
+	int idx = kms_dp_sink_index(dpy_id);
+	u32 cur_gen, stored_gen;
+
+	if (out)
+		memset(out, 0, sizeof(*out));
+	if (out_gen)
+		*out_gen = 0U;
+	if (!dev || !out || idx < 0)
+		return false;
+	mutex_lock(&dev->conn_probe_lock);
+	cur_gen = dev->dp_sink_gen[idx];
+	mutex_lock(&nv_rs_dp_sink_lock);
+	*out = dev->hdmi_sink[idx];
+	stored_gen = dev->hdmi_sink_gen[idx];
+	mutex_unlock(&nv_rs_dp_sink_lock);
+	mutex_unlock(&dev->conn_probe_lock);
+	if (cur_gen != 0U && stored_gen != cur_gen)
+		return false;
+	if (out_gen)
+		*out_gen = cur_gen;
+	return true;
+}
+
+static bool kms_hdmi_obs_gen_matches(struct nv_rs_kms_device *dev, u32 dpy_id,
+				     u32 expected_gen)
+{
+	int idx = kms_dp_sink_index(dpy_id);
+	bool match;
+
+	if (!dev || idx < 0)
+		return false;
+	mutex_lock(&dev->conn_probe_lock);
+	match = (dev->dp_sink_gen[idx] == expected_gen);
+	mutex_unlock(&dev->conn_probe_lock);
+	return match;
 }
 
 static void kms_hdmi_refresh_sink_caps_locked(struct nv_rs_kms_device *dev,
@@ -8590,6 +8695,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			  ((dev->caps.core_channel_class >= 0xc57dU) ? (0x3fU << 26) : 0U);
 		if (ca_check_route(dev, commit->dpy_id, head))
 			return -EINVAL;
+		if (commit->connector_type == NV_RS_KMS_CONN_HDMI) {
+			int pre_rc = kms_hdmi_precheck_gsp(dev, commit->dpy_id, tmds_hz);
+
+			if (pre_rc != 0)
+				return pre_rc;
+		}
 		if (ca_firmware_head(dev, head) && commit->connector_type == NV_RS_KMS_CONN_DP &&
 		    commit->dpy_id == dev->ca_boot_dpy && !hs->hw_dpy_id &&
 		    !hs->hw_detach_pending && dev->ca_boot_sor < max_sors) {
