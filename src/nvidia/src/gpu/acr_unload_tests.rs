@@ -1,7 +1,7 @@
 extern crate std;
 use super::*;
 use crate::gpu::{
-    acr_load::tests::{firmware, model, numbers, status_of, Model},
+    acr_load::tests::{firmware, model, numbers, status_of, Model, CUT},
     vbios_devinit,
     wpr_blob::tests::sha256,
 };
@@ -296,16 +296,17 @@ fn gv100_preos_image_starts_like_devinit_but_is_left_running() {
         let (w, s, inputs, desc) = (&mut workspace, &mut scratch, inputs_of(io), [0x11; 0x54]);
         let mut falcon = PmuFalcon {
             byte_3a7: true,
-            byte_3aa: true,
+            byte_3aa: !preos,
             byte_3b6: true,
             ..PmuFalcon::default()
         };
+        let before = falcon;
         let status = if preos {
             gv100_start_preos(io, &pack, w, s, &mut falcon, pmu, &inputs, &desc)
         } else {
             launch(io, &pack, w, s, &mut falcon, pmu, &inputs, &desc, 0xb, true).map(Some)
         };
-        assert!(falcon.byte_3a7 && falcon.byte_3aa);
+        assert_eq!(falcon, before);
         status
     };
     let mut io = gp104_cold_pmu();
@@ -336,6 +337,30 @@ fn gv100_preos_image_starts_like_devinit_but_is_left_running() {
         assert_eq!(run(&mut io, &mut PmuState::default(), true), Ok(None));
         assert!(io.trace.is_empty(), "{key}: {:?}", io.trace);
     }
+    // Whatever access fails, the launch ends there and `run` finds the caller's flags unchanged.
+    let slow = |cut_at| {
+        let mut io = gp104_cold_pmu();
+        io.reads.insert(0x80, vec![0x70]);
+        io.reads.insert(0x10a100, vec![0x20, 0, 0x32]);
+        io.cut_at = cut_at;
+        io
+    };
+    let mut whole = slow(None);
+    run(&mut whole, &mut PmuState::default(), false).unwrap();
+    // The reset is asserted although the caller's flag says light-secure.
+    assert!(whole.trace.contains(&"w:10a3c0:1".to_string()));
+    let mut kinds = std::collections::BTreeSet::new();
+    for (at, entry) in whole.trace.iter().enumerate() {
+        kinds.insert(entry.split(':').next().unwrap());
+        let mut io = slow(Some(at));
+        let failed = run(&mut io, &mut PmuState::default(), false);
+        assert_eq!(failed, Err(Error::Provider(CUT)), "{at} {entry}");
+        assert_eq!(io.trace, whole.trace[..at]);
+    }
+    assert_eq!(
+        Vec::from_iter(kinds),
+        ["fs", "gs", "r", "rf", "t", "tc", "ts", "w"]
+    );
 }
 
 #[test]
