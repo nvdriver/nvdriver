@@ -269,6 +269,30 @@ static void test_invalidated_voltage_is_gone_at_once(void)
     mock_set_hwmon_poll_ms(500);
 }
 
+static void test_invalidated_memory_clock_is_gone_at_once(void)
+{
+    struct nv_rs_hwmon_sample m = {
+        .mem_mhz = 5505,
+        .volt_mv = 825,
+        .valid_mask = NV_RS_HWMON_VALID_MEM_CLK | NV_RS_HWMON_VALID_VOLT,
+    };
+    char buf[32];
+    long volt = 0;
+
+    reset_slot();
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 6) == 0, "register");
+    nv_rs_hwmon_update_sample(6, &m);
+    CHECK(mem_clock_mhz_show(&mock_dev, &dev_attr_mem_clock_mhz, buf) > 0 &&
+          strcmp(buf, "5505\n") == 0, "published memory clock");
+    nv_rs_hwmon_invalidate_mem_clk(6);
+    CHECK(mem_clock_mhz_show(&mock_dev, &dev_attr_mem_clock_mhz, buf) == -ENODATA,
+          "invalidated memory clock is gone without waiting");
+    CHECK(read_volt(&volt) == 0 && volt == 825, "the voltage stays");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+}
+
 static void invalidate_volt_during_poll(void)
 {
     nv_rs_hwmon_invalidate_volt(7);
@@ -1899,6 +1923,7 @@ int main(void)
     test_repeated_read_errors();
     test_partial_sample_without_temperature();
     test_invalidated_voltage_is_gone_at_once();
+    test_invalidated_memory_clock_is_gone_at_once();
     test_poll_does_not_restore_an_invalidated_voltage();
     test_passive_mirror_expiry();
     test_cold_retry_throttling();
