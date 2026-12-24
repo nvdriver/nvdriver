@@ -2868,8 +2868,8 @@ pub fn route_control_copyback(
 /// - `NV0073_CTRL_CMD_DP_CTRL` (`0x0073_1343`, 0x844) and `NV0073_CTRL_CMD_DP2X_LINK_TRAINING_CTRL`
 ///   (`0x0073_1383`, 0x844): `data`, `err`, `retryTimeMs`.
 ///
-/// `NOT_SUPPORTED` is left out: [`route_control_reply`] then lets a native handler answer, which reads `params` as
-/// the request.
+/// `NOT_SUPPORTED` is left out (stock divergence SD-171): [`route_control_reply`] then lets a native handler answer,
+/// which reads `params` as the request.
 pub const fn control_copies_params_on_error(cmd: u32, st: u32) -> bool {
     matches!(cmd, 0x0073_0108 | 0x0073_1341 | 0x0073_1343 | 0x0073_1383)
         && st != 0
