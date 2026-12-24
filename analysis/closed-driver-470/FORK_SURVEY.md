@@ -1,19 +1,74 @@
 # Complementary work in other forks
 
-Date: 2026-12-11
+Date: 2026-12-11 census; rechecked against upstream on 2026-12-17
 Scope: all **1,010** forks of `nvdriver/nvdriver` (GitHub API, `repos/*/forks`,
 pages 1..11) and their **2,524** branches, plus every upstream PR and issue.
 
 ## The short version
 
-**Nobody else is working on Kepler.** Across 1,010 forks and 2,524 branches, the
-only branches naming Kepler, `GK10x`, Fermi or `GF10x` are this repository's own
-(`superbudvar/nvdriver`: `feature/kepler-470-oracle`, `docs/kepler-470-oracle`,
-`feature/kepler-analysis-notes`).
+**No landed upstream Kepler admission or runtime path exists.**  In the dated
+2026-12-11 census, no other complete Kepler runtime implementation was found
+in the surveyed forks: the only branches naming Kepler, `GK10x`, Fermi or
+`GF10x` were this repository's own (`superbudvar/nvdriver`:
+`feature/kepler-470-oracle`, `docs/kepler-470-oracle`,
+`feature/kepler-analysis-notes`).  Current open upstream PR #659 contains
+partial, unmerged GK208M-specific work; it is an implementation reference, not
+landed support.
 
 What *does* exist is a lot of **pre-Maxwell and pre-GSP bring-up work on the
 generation immediately above Kepler**, and one independent Kepler REA that
-cross-checks this repository's findings.  Both are directly reusable.
+cross-checks this repository's findings.  Both are directly reusable.  New
+issue #1716 adds a hardware-specific Tesla K80/GK210 request, but no
+implementation or runtime-support claim.
+
+### 2026-12-17 upstream recheck
+
+PR #1608 was merged as `d2ecb399d1739a434004a1e55a8fd9b8edc3b58b`, and
+PR #1719 was merged as `d4ef35097b564f43fe910bef0520f979ee56fde8`.
+Upstream `master` is now
+`87e819b49c762e90ddd1fc5c3b2c140c7fa489cb`, 151 commits after the
+`ac1dd0bb` snapshot above and 34 commits after `03826fc6`. Four of the 22
+commits since `9dae9383` add legacy precedents: #1521 exposes stock
+`Model`/`Video BIOS` and `BIOS_GET_INFO_V2` on the native Maxwell/Pascal/GV100
+path; #1679 adds P106-090 VBIOS power-limit, SKU/brand, and thermal telemetry;
+#1787 adds GP106 live memory-clock readback; and #1791 adds GM200 BLCG/SLCG
+tables and a stock oracle, test-only. #1773 is the documentation merge. The
+remaining 17 commits cover ARM64/Blackwell behavior, desktop/VM/CI/tooling,
+and contributor policy; the eight commits after `297b1eea` are #1835 (GB20
+sysmem-cache eviction), #1840 (VM tree identity), #1841/#1843/#1844/#1845
+(CI and PR tooling), and #1846/#1847 (contributor policy). None adds Kepler
+admission, a Kepler HAL, or a Kepler runtime path.
+
+The independent #972 Kepler branch remains open and conflicting with current
+`master`; it is still an implementation reference rather than landed work.
+Open PR #659 likewise contains partial, unmerged GK208M-specific work: product
+recognition, graphics classes, component VRAM sizing, and offline gates.  It
+is not an upstream admission or runtime path.  The #1716 K80/GK210 request
+supplies hardware and a validation lead, not an implementation.  Separately,
+upstream PR #648 (Fermi GF106) was closed unmerged because Fermi is outside
+the 580.x parity scope.  **No pre-Maxwell runtime generation has landed
+upstream.**
+
+### 2026-12-14 recheck
+
+The previously identified Kepler-specific branches were checked again and
+were unchanged: `s-b-repo`'s two branches still date from 2026-12-08, while
+the reusable GP107, GP104, GF106, and Pascal branches still date from
+2026-12-06 through 2026-12-10.  No new complementary Kepler implementation
+was found in that targeted recheck.
+
+`s-b-repo`'s independent work is now upstream PR #972, still open and still
+conflicting with the advanced `master`; it contains the same class/boot REA
+already cross-checked above.  Two later upstream PRs are adjacent rather
+than competing: #643 carries the Maxwell V1 page-table/FIFO work reused by
+Kepler, and #1441 carries Kepler-vGPU interoperability for class
+`0xa080`.  PR #1238 was merged as `0c00a7f9`; upstream `master` is now
+`ac1dd0bbb00263890f507cda1f340e8ddedc342b` (module version `0.3.2`).
+Thirty-nine commits followed the merge, including the display-profile tuple
+fix, the `TickAux` heap move in #1560, the v0.3.1/v0.3.2 security hardening
+in #1610/#1614, and the R620 UVM fault-batch pipeline work in #1556; the merge
+itself landed on top of 60 earlier upstream commits covering display, RM, UVM,
+and validation.
 
 | Fork / branch | What it is | Relevance to Kepler |
 |---|---|---|
@@ -24,7 +79,7 @@ cross-checks this repository's findings.  Both are directly reusable.
 | `boondocklabs/nvdriver@pure-rust`, `@loom-gp107-on-pure-rust` | The native-Rust migration: the `kernel-open/` C shim ported to Rust. | Answers upstream principle 4 ("keep C minimal & stateless") for the whole driver. |
 | `darkmaniac7/nvdriver-ga100-cmp@ga100-ampere` | A **whole-generation** bring-up (GA100 / CMP 170HX), upstream PR #378 (closed). | The precedent for bringing up an entire new generation in one PR series. |
 | `LIghtJUNction/nvdriver` | Tooling and CI fixes (mostly merged upstream: #1300, #1304, #1322-#1324, and an `fix/r580-firmware-auto-fallback` branch). | Small, mergeable improvements. |
-| `gdevenyi/nvdriver@fermi-gf106-bringup` | 8 commits ahead. **Opt-in GF106 (Fermi) bring-up** with per-FBPA VRAM sizing and thermal telemetry, through four rounds of CodeRabbit review. | The **closest precedent to Kepler by architecture**: a pre-Maxwell, legacy-RM generation, landed *opt-in*. |
+| `gdevenyi/nvdriver@fermi-gf106-bringup` | 8 commits ahead. **Opt-in GF106 (Fermi) bring-up** with per-FBPA VRAM sizing and thermal telemetry, through four rounds of CodeRabbit review. Upstream PR #648 closed it unmerged because Fermi is outside the 580.x parity scope. | The **closest implementation precedent to Kepler by architecture**: a pre-Maxwell, legacy-RM generation, but not landed upstream and therefore not evidence of an accepted opt-in shape. |
 
 ## The one genuinely Kepler-specific artefact
 
@@ -81,10 +136,12 @@ corrected per-chip class mapping.
 
 ## What this changes for the plan
 
-1. **The admission path is not a new mechanism.**  It is the existing
-   `(architecture, implementation, soc)` gate with the 470's 82-row table, and
-   `ArchFamily::from_boot42_arch` needs a `0x10 => Kepler` arm alongside the
-   boot0 `0x100..=0x10f => Kepler` arm.
+1. **The admission mechanism is not new, but runtime admission remains
+   closed.**  It is the existing `(architecture, implementation, soc)` gate
+   with the 470's 82-row table.  The merged metadata recovery now includes
+   the `0x10 => Kepler` classification and per-chip primary-role class sets, but those
+   classifiers do not admit a Kepler GPU until the complete HAL and remaining
+   runtime gates exist.
 2. **The boot path has a template.**  `volh`'s `gp107_acr.rs` / `gp107_pmu.rs` /
    `gp107_firmware.rs` and `boondocklabs`'s ACR/SEC2/WPR helpers are the
    Maxwell1 and Rust-port equivalents of what Kepler needs.
@@ -93,7 +150,9 @@ corrected per-chip class mapping.
 4. **The oracle method for board data is `boondocklabs`'s**: byte-exact
    comparison against a stock `mmiotrace` per board-object group upload, with
    the ROM and firmware kept out of the repository.
-5. **A pre-Maxwell generation has already been landed once** — gdevenyi's
-   opt-in Fermi GF106 bring-up, after four rounds of CodeRabbit review.  That
-   is the closest precedent for Kepler by architecture, and it shows the
-   opt-in shape upstream accepts.
+5. **No pre-Maxwell runtime generation has landed upstream.**  gdevenyi's
+   opt-in Fermi GF106 bring-up is the closest implementation precedent by
+   architecture, but upstream PR #648 closed it unmerged because Fermi is
+   outside the 580.x parity scope.  A Kepler proposal therefore needs a new
+   maintainer scope decision; it cannot claim an existing upstream acceptance
+   path.
