@@ -1295,15 +1295,17 @@ mod tests {
             pbdma_status: [0; 16],
         };
         // PBDMA 1 is the second member of runlist 3's PBDMA mapping.
-        // A valid channel or channel-switch state must not be reported idle.
-        io.pbdma_status[1] = 1 << 13;
-        assert_eq!(
-            observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
-            Ok(HardwareActivity::PbdmaBusy {
-                pbdma: 1,
-                status: 1 << 13,
-            })
-        );
+        // Every non-INVALID channel state (VALID and channel-switch
+        // LOAD/SAVE/SWITCH) must be reported as busy.
+        for channel_state in [1u32, 5, 6, 7] {
+            let status = channel_state << 13;
+            io.pbdma_status[1] = status;
+            assert_eq!(
+                observe_hardware_activity(&mut io, RuntimeVariant::PfMonolithic),
+                Ok(HardwareActivity::PbdmaBusy { pbdma: 1, status }),
+                "second PBDMA channel state {channel_state}"
+            );
+        }
 
         // A PRI fault on that second PBDMA is just as fail-closed as one on
         // the first and must never be decoded as an idle channel state.
