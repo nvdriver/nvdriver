@@ -5383,6 +5383,8 @@ int main(void) {{
             + "\n"
             + extract_function(src, "static int kms_open_verified_rm_device(")
             + "\n"
+            + extract_function(src, "static void kms_free_or_retain_temp_root(")
+            + "\n"
             + extract_function(src, "static int kms_gpu_id_for_rm_instance(")
             + "\n"
             + extract_function(src, "static int kms_open_for_rm_device(")
@@ -5497,6 +5499,17 @@ struct nv_rs_modeset_file {{
 }};
 static struct nv_rs_modeset_file *nv_rs_modeset_open_files;
 static struct nv_rs_kms_device *nv_rs_kms_devices;
+struct nv_rs_kms_retained_session {{
+    struct nv_rs_kms_retained_session *link, *retiring_link, *retained_mem_list;
+    u64 seq; u32 gpu_id, h_client;
+}};
+static struct nv_rs_kms_retained_session *nv_rs_retained_session_list;
+static u64 nv_rs_retire_seq_gen;
+#define INIT_LIST_HEAD(h) do {{ *(h) = NULL; }} while (0)
+#define list_add_tail(n, h) do {{ *(n) = *(h); *(h) = (struct nv_rs_kms_retained_session *)(n); }} while (0)
+#define atomic64_inc_return(p) (++(*(p)))
+#define usleep_range(a, b) do {{ (void)(a); (void)(b); }} while (0)
+#define pr_warn(...) ((void)0)
 #define READ_ONCE(x) (x)
 #define smp_load_acquire(p) (*(p))
 #define smp_store_release(p, v) (*(p) = (v))
@@ -5569,7 +5582,12 @@ static void attach_sole_gpu_as_inst1_during_open(void) {{
 }}
 static u32 mock_alloc_root_rc = 0U;
 static bool mock_alloc_root_zero_handle = false;
+static bool mock_fail_root_free = false;
+static int mock_root_free_attempts;
 static int mock_root_live;
+static void kms_retire_retained_sessions(u32 gpu_id, bool filter_gpu) {{
+    (void)gpu_id; (void)filter_gpu;
+}}
 static u32 kms_rm_alloc_root(u32 *out) {{
     if (mock_alloc_root_rc != 0U) {{
         *out = 0U;
@@ -5583,9 +5601,13 @@ static u32 kms_rm_alloc_root(u32 *out) {{
     *out = 0xc1d00001U;
     return 0U;
 }}
-static void kms_rm_free(u32 r, u32 p, u32 o) {{
+static bool kms_rm_free_confirmed(u32 r, u32 p, u32 o) {{
     assert(r == 0xc1d00001U && p == 0U && o == r);
+    mock_root_free_attempts++;
+    if (mock_fail_root_free)
+        return false;
     mock_root_live--;
+    return true;
 }}
 static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32 params_size) {{
     u32 *words = (u32 *)params;
@@ -5685,7 +5707,14 @@ int main(void) {{
     assert(f.devices[0].in_use && f.devices[0].kms_dev == &mock_dev_phys);
     assert(rep->status == NV_RS_KMS_ALLOC_DEVICE_STATUS_SUCCESS && rep->num_disps == 1U);
 
-    /* 3. Out-of-range rm_device_id >= count keeps virtual_display fallback intact! */
+    /* 3. Nonzero rm_device_id on an unanswered sole GPU fails closed (-ENODATA),
+     * while count == 0 (headless/QEMU) keeps virtual_display fallback intact! */
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 1U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == -ENODATA);
+    assert(!f.devices[1].in_use);
+
+    mock_gpu_count = 0U;
     memset(buf, 0, sizeof(buf));
     req->rm_device_id = 1U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
@@ -5697,6 +5726,7 @@ int main(void) {{
     req->rm_device_id = 2U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
     assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL && rep->num_disps == 0U);
+    mock_gpu_count = 1U;
 
     /* Failed first 620 allocation unlatches; a later 580 allocation may proceed. */
     memset(&f, 0, sizeof(f));
@@ -6003,6 +6033,23 @@ int main(void) {{
     req->rm_device_id = 1U;
     assert(nv_rs_modeset_alloc_device(&f, &p) == -EINVAL);
     assert(!f.devices[1].in_use && mock_root_live == 0);
+
+    /* Unconfirmed temporary root-client FREE retries 8 times and retains the
+     * handle on nv_rs_retained_session_list rather than leaking it untracked. */
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    mock_fail_root_free = true;
+    mock_root_free_attempts = 0;
+    nv_rs_retained_session_list = NULL;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 1U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(mock_root_free_attempts == 8);
+    assert(nv_rs_retained_session_list != NULL && nv_rs_retained_session_list->h_client == 0xc1d00001U);
+    free(nv_rs_retained_session_list);
+    nv_rs_retained_session_list = NULL;
+    mock_fail_root_free = false;
+    mock_root_live = 0;
     return 0;
 }}
 """

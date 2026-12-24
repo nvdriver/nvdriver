@@ -9447,6 +9447,31 @@ static int kms_open_verified_rm_device(u32 gpu_id, u32 rm_device_id,
 	return 0;
 }
 
+static void kms_free_or_retain_temp_root(u32 h_client,
+					 struct nv_rs_kms_retained_session *ret)
+{
+	u32 tries;
+
+	for (tries = 0; tries < 8U; tries++) {
+		if (kms_rm_free_confirmed(h_client, 0, h_client)) {
+			kfree(ret);
+			return;
+		}
+		usleep_range(1000, 2000);
+	}
+	pr_warn("nvidia_rs_modeset: temporary root RM FREE unconfirmed for client 0x%x; retaining for later teardown\n",
+		h_client);
+	INIT_LIST_HEAD(&ret->link);
+	INIT_LIST_HEAD(&ret->retiring_link);
+	INIT_LIST_HEAD(&ret->retained_mem_list);
+	ret->seq = (u64)atomic64_inc_return(&nv_rs_retire_seq_gen);
+	ret->gpu_id = 0U;
+	ret->h_client = h_client;
+	mutex_lock(&nv_rs_kms_lock);
+	list_add_tail(&ret->link, &nv_rs_retained_session_list);
+	mutex_unlock(&nv_rs_kms_lock);
+}
+
 /* The enumerated GPU whose RM deviceInstance is `rm_device_id`, asked through a
  * root client of its own because no device session exists before the open.
  * Matches stock 580.178.04 nv-modeset-kernel.o_binary _nv003166kms
@@ -9454,33 +9479,41 @@ static int kms_open_verified_rm_device(u32 gpu_id, u32 rm_device_id,
  *
  * Returns 0 on match (`*out_gpu_id` set), -ENOENT when RM answered 0x00000205
  * for at least one attached GPU without matching `rm_device_id`, -ENODATA when
- * no GPU answered 0x00000205 (or 0 GPUs enumerated), and -EIO if allocating the
- * temporary root client failed. */
+ * no GPU answered 0x00000205 (or 0 GPUs enumerated), -ENOMEM if preallocating
+ * the fallback retention record failed, and -EIO if allocating the temporary
+ * root client failed. */
 static int kms_gpu_id_for_rm_instance(const u32 *gpu_ids, u32 count,
 				      u32 rm_device_id, u32 *out_gpu_id)
 {
+	struct nv_rs_kms_retained_session *ret;
 	u32 h_client = 0;
 	u32 i;
-	bool any = false;
+	int rc = -ENODATA;
 
 	if (count == 0)
 		return -ENODATA;
-	if (kms_rm_alloc_root(&h_client) != 0 || h_client == 0)
+	kms_retire_retained_sessions(0U, true);
+	ret = kzalloc(sizeof(*ret), GFP_KERNEL);
+	if (!ret)
+		return -ENOMEM;
+	if (kms_rm_alloc_root(&h_client) != 0 || h_client == 0) {
+		kfree(ret);
 		return -EIO;
+	}
 	for (i = 0; i < count; i++) {
 		u32 inst = 0;
 
 		if (kms_rm_query_device_instance(h_client, gpu_ids[i], &inst, NULL)) {
-			any = true;
+			rc = -ENOENT;
 			if (inst == rm_device_id) {
 				*out_gpu_id = gpu_ids[i];
-				kms_rm_free(h_client, 0, h_client);
-				return 0;
+				rc = 0;
+				break;
 			}
 		}
 	}
-	kms_rm_free(h_client, 0, h_client);
-	return any ? -ENOENT : -ENODATA;
+	kms_free_or_retain_temp_root(h_client, ret);
+	return rc;
 }
 
 static int kms_open_for_rm_device(u32 rm_device_id,
@@ -9507,17 +9540,18 @@ static int kms_open_for_rm_device(u32 rm_device_id,
 	 * re-verifies its pinned instance. When RM answers for none, index 0
 	 * stands in only for a sole enumerated clientless offline GPU (stock
 	 * divergence SD-172; any RM session created by the open still verifies
-	 * instance 0), while multi-GPU -ENODATA and root-client errors fail closed. */
+	 * instance 0), while any nonzero sole-GPU request, multi-GPU -ENODATA, or
+	 * root-client error fails closed; only count == 0 reaches virtual_display. */
 	match_rc = kms_gpu_id_for_rm_instance(gpu_ids, count, rm_device_id, &gpu_id);
 	if (match_rc == 0)
 		return kms_open_verified_rm_device(gpu_id, rm_device_id, false, out_dev);
 	if (match_rc != -ENODATA)
 		return match_rc;
-	if (count > 1)
-		return -ENODATA;
 	/* stock divergence SD-172 */
 	if (count == 1 && rm_device_id == 0)
 		return kms_open_verified_rm_device(gpu_ids[0], 0U, true, out_dev);
+	if (count != 0)
+		return -ENODATA;
 	if (!virtual_display)
 		return 0;
 
