@@ -2275,8 +2275,9 @@ static bool nv_rs_uvm_hmm_retire_others(const struct nv_rs_hmm_block *block, u64
 
 /* uvm_hmm_va_block_service_locked for the page, under mmap_lock: a page this block's GPU maps already stays in system
  * memory and H3 answers it; otherwise every other block's translation of it retired and confirmed
- * (nv_rs_uvm_hmm_retire_others; one that is not keeps the page in system memory, held there), the copy to the pre-allocated device page, migrate_vma_pages, the device page linked
- * to the block whether or not the GPU maps it, the video page mapped on the GPU (nv_rs_uvm_hmm_resolved, which also
+ * (nv_rs_uvm_hmm_retire_others; one that is not keeps the page in system memory, held there), the copy to the
+ * pre-allocated device page, migrate_vma_pages, the device page linked to the block whether or not the GPU maps it,
+ * the video page mapped on the GPU (nv_rs_uvm_hmm_resolved, which also
  * invalidates the TLB, so a system page H3 had mapped is no longer reached), and only then migrate_vma_finalize
  * (uvm_hmm_gpu_fault_finalize_and_map), so no GPU maps a released page. The RM API and UVM locks come before
  * mmap_lock, so they are only tried here (reports/hmm-rea §13.2): busy, the page is queued again. Nothing isolated, a
