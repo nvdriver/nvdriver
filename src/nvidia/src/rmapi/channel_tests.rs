@@ -5560,47 +5560,67 @@ fn pascal_channel_reports_framebuffer_userd_address_space() {
 }
 
 #[test]
-fn gp104_video_classes_are_reported_but_allocation_is_unsupported() {
-    let mut world = World::bare();
-    let mut facts = GpuFacts::new(0x1340_00a1, 0x1bb3_10de, 0, 0xa1);
-    facts.video = v100().facts.unwrap().video;
-    world.node.gpus.set_facts(GPU, facts).unwrap();
-    world.populate(world.client);
-    assert_eq!(
-        world
-            .alloc(
-                DEVICE,
-                TSG,
-                channel::CLASS_GROUP,
-                &group_params(0, SPACE, 1)
-            )
-            .0,
-        0
-    );
-    let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
-    assert_eq!(
-        world
-            .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
-            .0,
-        0
-    );
-    world.engine.take();
-    let handle = 0x5c00_0050;
-    for (class, instance, expected) in [
-        (channel::CLASS_NVDEC_GP104, 0, status::NOT_SUPPORTED),
-        (channel::CLASS_NVENC_GP104, 0, status::NOT_SUPPORTED),
-        (channel::CLASS_NVENC_GP104, 1, status::NOT_SUPPORTED),
-        (channel::CLASS_NVDEC_GP104, 1, status::INVALID_CLASS),
-        (channel::CLASS_NVENC_GP104, 2, status::INVALID_CLASS),
+fn gp10x_video_classes_are_reported_but_allocation_is_unsupported() {
+    // Chip, PCI device and number of encoders.
+    for (boot0, pci, encoders) in [
+        (0x1320_00a1, 0x1b06_10de, 2),
+        (0x1340_00a1, 0x1bb3_10de, 2),
+        (0x1360_00a1, 0x1c03_10de, 1),
+        (0x1370_00a1, 0x1c82_10de, 1),
+        (0x1380_00a1, 0x1d01_10de, 0),
     ] {
-        let mut params = [0u8; 12];
-        put(&mut params, 8, instance);
-        assert_eq!(world.alloc(CH0, handle, class, &params).0, expected.0);
-        let table = &world.node.classes.channels;
-        assert!(table.object(world.client, handle).is_none());
-        assert!(!table.channel(world.client, CH0).unwrap().runlist_set);
-        assert!(!table.group(world.client, TSG).unwrap().runlist_assigned);
-        assert!(world.engine.take().is_empty());
+        let mut world = World::bare();
+        let mut facts = GpuFacts::new(boot0, pci, 0, 0xa1);
+        facts.video = v100().facts.unwrap().video;
+        world.node.gpus.set_facts(GPU, facts).unwrap();
+        world.populate(world.client);
+        assert_eq!(
+            world
+                .alloc(
+                    DEVICE,
+                    TSG,
+                    channel::CLASS_GROUP,
+                    &group_params(0, SPACE, 1)
+                )
+                .0,
+            0
+        );
+        let channel = ChannelParams::workload(0, NOTIFIER, 0).bytes();
+        assert_eq!(
+            world
+                .alloc(TSG, CH0, channel::CLASS_CHANNEL_PASCAL, &channel)
+                .0,
+            0
+        );
+        world.engine.take();
+        let handle = 0x5c00_0050;
+        for (class, instances) in [
+            (channel::CLASS_NVDEC_GP104, 1),
+            (channel::CLASS_NVENC_GP104, encoders),
+            // The Volta classes belong to GV100 only.
+            (channel::CLASS_NVDEC, 0),
+            (channel::CLASS_NVENC, 0),
+        ] {
+            for instance in 0..3 {
+                let expected = if instance < instances {
+                    status::NOT_SUPPORTED
+                } else {
+                    status::INVALID_CLASS
+                };
+                let mut params = [0u8; 12];
+                put(&mut params, 8, instance);
+                assert_eq!(
+                    world.alloc(CH0, handle, class, &params).0,
+                    expected.0,
+                    "{boot0:#x} {class:#x} {instance}"
+                );
+                let table = &world.node.classes.channels;
+                assert!(table.object(world.client, handle).is_none());
+                assert!(!table.channel(world.client, CH0).unwrap().runlist_set);
+                assert!(!table.group(world.client, TSG).unwrap().runlist_assigned);
+                assert!(world.engine.take().is_empty());
+            }
+        }
     }
 }
 
@@ -9585,4 +9605,128 @@ fn a_delayed_channel_waits_until_the_group_left_its_old_runlist() {
     assert!(log[2].starts_with("preempt"), "{log:?}");
     assert_eq!(log[3], format!("unbind ch={freed:x}"));
     assert_eq!(log[4..], start_of(&world, CH1));
+}
+
+/// The world of `World::bare` on another chip, with its device and subdevice.
+fn chip_world(boot: u32, pci: u32, channels: u32) -> World {
+    let mut world = World::bare();
+    *world.node.gpus.facts_mut(GPU).unwrap() =
+        GpuFacts::new(boot, pci << 16 | 0x10de, 0x10de, boot as u8);
+    world.engine.kernel.channels = channels;
+    let mut device = [0u8; 56];
+    put(&mut device, 4, world.client);
+    device[48] = 2;
+    assert_eq!(world.alloc(world.client, DEVICE, 0x80, &device).0, 0);
+    assert_eq!(world.alloc(DEVICE, SUBDEVICE, 0x2080, &[0; 4]).0, 0);
+    world
+}
+
+/// NV2080_CTRL_CMD_FIFO_GET_INFO of stock 580.178.04. GP102: `_nv057711rm` executed offline with a
+/// Tesla P40 trace. GM107 and GV100: read from the functions it calls; the GV100 channel and
+/// subcontext counts are registers 0x2008 and 0x404030 of the traced V100.
+#[test]
+fn fifo_info_gives_the_capacities_of_stock() {
+    const FIFO_GET_INFO: u32 = 0x2080_1109;
+    const INDICES: [u32; 5] = [1, 2, 3, 5, 10];
+    for (boot, pci, stock) in [
+        (0x1170_00a2, 0x1380, [0x800, 32, 1, 1024, 1]),
+        (0x1320_00a1, 0x1b38, [0x1000, 32, 2, 1024, 2]),
+        (0x1400_00a1, 0x1db5, [0x1000, 128, 64, 1024, 64]),
+    ] {
+        let mut world = chip_world(boot, pci, stock[0]);
+        let mut params = [0u8; 2056];
+        put(&mut params, 0, INDICES.len() as u32);
+        for (entry, index) in INDICES.into_iter().enumerate() {
+            put(&mut params, 4 + 8 * entry, index);
+            put(&mut params, 8 + 8 * entry, 0xa5a5_a5a5);
+        }
+        let (status, reply) = world.control(SUBDEVICE, FIFO_GET_INFO, &params);
+        let values = [0, 1, 2, 3, 4].map(|entry| word(&reply, 8 + 8 * entry));
+        assert_eq!((status, values), (0, stock), "{boot:#x}");
+
+        // An unknown index stops the list, a count above 0x100 the request.
+        put(&mut params, 4 + 8 * 2, 11);
+        let (status, reply) = world.control(SUBDEVICE, FIFO_GET_INFO, &params);
+        let values = [0, 1, 2].map(|entry| word(&reply, 8 + 8 * entry));
+        assert_eq!(status, 0x1f);
+        assert_eq!(values, [stock[0], stock[1], 0xa5a5_a5a5], "{boot:#x}");
+        put(&mut params, 0, 0x101);
+        assert_eq!(world.control(SUBDEVICE, FIFO_GET_INFO, &params).0, 0x3a);
+    }
+}
+
+/// NV2080_CTRL_CMD_FIFO_GET_PHYSICAL_CHANNEL_COUNT: stock `_nv057760rm` gives the channel ids of
+/// the GPU and the group ids in use, the ids that `_nv040225rm` took and `_nv040229rm` did not free.
+#[test]
+fn physical_channel_count_follows_the_channel_table() {
+    let count = |world: &mut World| {
+        let (status, reply) = world.control(SUBDEVICE, 0x2080_1108, &[0xa5; 8]);
+        assert_eq!(status, 0);
+        (word(&reply, 0), word(&reply, 4))
+    };
+    for (boot, pci, channels) in [
+        (0x1170_00a2, 0x1380, 0x800),
+        (0x1320_00a1, 0x1b38, 0x1000),
+        (0x1400_00a1, 0x1db5, 0x1000),
+    ] {
+        let mut world = chip_world(boot, pci, channels);
+        assert_eq!(count(&mut world), (channels, 0), "{boot:#x}");
+    }
+
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    world.compute_group(COPY_TSG, 0x5c00_0031);
+    assert_eq!(count(&mut world), (0x1000, 2));
+    // Two channels of one group take no further group id. A channel without a group takes one.
+    for (n, handle) in [CH0, CH1].into_iter().enumerate() {
+        let params = ChannelParams::workload(n as u64, NOTIFIER, SHARE);
+        assert_eq!(world.channel(TSG, handle, &params).0, 0);
+    }
+    assert_eq!(count(&mut world), (0x1000, 2));
+    let alone = ChannelParams {
+        space: SPACE,
+        ..ChannelParams::workload(2, NOTIFIER, 0)
+    };
+    assert_eq!(world.channel(DEVICE, 0x5c00_0022, &alone).0, 0);
+    assert_eq!(count(&mut world), (0x1000, 3));
+    assert_eq!(world.free(0x5c00_0022), 0);
+    assert_eq!(world.free(COPY_TSG), 0);
+    assert_eq!(count(&mut world), (0x1000, 1));
+    // Kernel groups count too.
+    world.engine.kernel.groups = 0b110;
+    assert_eq!(count(&mut world), (0x1000, 3));
+    world.engine.kernel.groups = 0;
+    assert_eq!(world.free(TSG), 0);
+    assert_eq!(count(&mut world), (0x1000, 0));
+
+    // The id of a freed group stays in use while a channel of it can still be on the GPU.
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    let client = world.client;
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    assert_eq!(world.free(CH0), 0);
+    let channels = &world.node.classes.channels.channels;
+    assert!(channels.iter().flatten().any(|ch| ch.retire_pending));
+    assert_eq!(count(&mut world).1, 1);
+    assert_eq!(world.free(TSG), 0);
+    assert_eq!(count(&mut world).1, 1);
+
+    // Without a running engine there are no ids. Stock without its id lists gives 0xffffffff and 0
+    // here, and 0 for index 1 of FIFO_GET_INFO. The id of the freed group is in use again when the
+    // engine is back.
+    let engine = std::mem::replace(&mut world.engine.kernel.channels, 0);
+    assert_eq!(count(&mut world), (u32::MAX, 0));
+    let mut params = [0u8; 2056];
+    put(&mut params, 0, 1);
+    put(&mut params, 4, 1);
+    put(&mut params, 8, 0xa5a5_a5a5);
+    let (status, reply) = world.control(SUBDEVICE, 0x2080_1109, &params);
+    assert_eq!((status, word(&reply, 8)), (0, 0));
+    world.engine.kernel.channels = engine;
+    assert_eq!(count(&mut world), (0x1000, 1));
 }

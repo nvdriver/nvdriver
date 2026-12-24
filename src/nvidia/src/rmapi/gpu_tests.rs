@@ -1764,6 +1764,101 @@ fn gp104_class_and_engine_controls_match_stock_attach() {
 }
 
 #[test]
+fn gp10x_class_lists_match_stock_attach() {
+    use super::{channel::NoEngine, ctrl_ext3::CMD_GPU_0124};
+    const LIST: u64 = 0x2000;
+    let fixture = include_str!("../../../../tests/oracles/gp10x-class-lists.txt");
+    let mut lines = 0;
+    for line in fixture.lines().filter(|line| !line.starts_with('#')) {
+        lines += 1;
+        let words: Vec<u32> = line
+            .split_whitespace()
+            .map(|word| number(word) as u32)
+            .collect();
+        let [boot, device_id, cmd, selector] = words[..4] else {
+            panic!("{line}");
+        };
+        // The ECC counter classes are not the stock ones: see `class_db::listed_ecc_class`.
+        let expected: Vec<u32> = words[4..]
+            .iter()
+            .filter_map(|&class| match class {
+                0xa0e0 => Some(0xc3e0),
+                0xa0e1 => Some(0xc3e1),
+                0xc0e1 => None,
+                other => Some(other),
+            })
+            .collect();
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = device_id as u16;
+        let pci = device_id << 16 | 0x10de;
+        gpu.facts = Some(GpuFacts::new(boot, pci, 0x10de, boot as u8));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        // The state of the stock lists: after attach, before the engine sweep.
+        node.gpus.facts_mut(0xb300).unwrap().swept = false;
+        let who = caller(0, false, 1);
+        let client = root(&mut node, &who);
+        let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (handle, mut params, mut nested) = match cmd {
+            CMD_CLASS_LIST => (device, std::vec![0xa5; 804], Vec::new()),
+            CMD_GPU_0124 => {
+                let mut params = std::vec![0; 16];
+                params[..4].copy_from_slice(&selector.to_le_bytes());
+                params[4..8].copy_from_slice(&8u32.to_le_bytes());
+                params[8..].copy_from_slice(&LIST.to_le_bytes());
+                (subdevice, params, std::vec![0xa5; 32])
+            }
+            _ => panic!("unknown control {cmd:#x}"),
+        };
+        let status = capability_control(
+            &mut node,
+            &mut NoEngine,
+            &call,
+            [client, handle],
+            cmd,
+            &mut params,
+            &mut nested,
+        );
+        assert_eq!(status, 0, "{boot:#x} {cmd:#x} {selector:#x}");
+        let (count, list) = if cmd == CMD_CLASS_LIST {
+            assert_eq!(selector as usize, words[4..].len());
+            (word(&params, 0), &params[4..])
+        } else {
+            (word(&params, 4), &nested[..])
+        };
+        let list: Vec<u32> = (0..count as usize)
+            .map(|index| word(list, 4 * index))
+            .collect();
+        assert_eq!(list, expected, "{boot:#x} {cmd:#x} {selector:#x}");
+        if cmd == CMD_CLASS_LIST {
+            // NVML allocates the first pair it finds of 0xc3e0/1, 0xc0e0/1 and 0xa0e0/1.
+            let ecc: Vec<u32> = list
+                .iter()
+                .copied()
+                .filter(|class| {
+                    matches!(class, 0xc3e0 | 0xc3e1 | 0xc0e0 | 0xc0e1 | 0xa0e0 | 0xa0e1)
+                })
+                .collect();
+            assert_eq!(ecc.len(), 2, "{boot:#x}");
+            for class in ecc {
+                let status = alloc(&mut node, &who, subdevice, class, &[]).0;
+                assert_eq!(status, 0, "{boot:#x} {class:#x}");
+            }
+        }
+    }
+    assert_eq!(lines, 4 * 21);
+}
+
+#[test]
 fn rm_control_watchdog_perf_util_and_gpu_cache_info() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
@@ -3014,6 +3109,202 @@ fn p100_pcie_gr_topology_uses_fuse_status() {
     assert_eq!(topology.tpc_masks, [0x1e, 0x1d, 0x1b, 0x17, 0x0f, 0, 0, 0]);
 }
 
+/// 0x20800123 GET_ENGINES (v1) through the RM control entry, with the list in a user buffer.
+/// Stock `_nv057801rm` asks the V2 handler for the engines and copies as many as there are.
+#[test]
+fn get_engines_v1_copies_the_engine_list_of_v2() {
+    use super::{channel::NoEngine, ctrl_ext3::CMD_GPU_0123};
+
+    const BAD: u32 = 0xbadf_1000;
+    const LIST: u64 = 0x7000_0000;
+    const SHARED: u32 = 1 << 30;
+    let boards: [(u32, u32, [u32; 13], &[u32]); 3] = [
+        // GM107. The list is the one stock 580.178.04 gave on a GTX 850M.
+        (
+            0x1170_00a2,
+            0x1391_10de,
+            [2, 1, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD, BAD],
+            &[0x1, 0x9, 0xb, 0x13, 0x1b, 0x22, 0x26],
+        ),
+        // GP102 (Tesla P40).
+        (
+            0x1320_00a1,
+            0x1b38_10de,
+            [
+                8,
+                1,
+                2,
+                3,
+                0xf,
+                0xf,
+                BAD,
+                BAD,
+                BAD,
+                BAD,
+                BAD,
+                SHARED | 2,
+                SHARED | 3,
+            ],
+            &[0x1, 0x9, 0xa, 0xb, 0xc, 0x13, 0x1b, 0x1c, 0x22, 0x26],
+        ),
+        // GV100 with the copy-engine map of the traced board.
+        (
+            0x1400_00a1,
+            0x1db1_10de,
+            [0xa, 1, 2, 3, 4, 4, 5, 5, 6, 7, 0xf, SHARED | 4, SHARED | 5],
+            &[
+                0x1, 0x9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf, 0x10, 0x13, 0x1b, 0x1c, 0x1d, 0x22, 0x26,
+            ],
+        ),
+    ];
+    for (boot0, device, registers, engines) in boards {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = (device >> 16) as u16;
+        gpu.facts = Some(GpuFacts::new(boot0, device, 0x10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut values = [BAD; super::node::ATTACH_REGISTERS.len()];
+        values[..registers.len()].copy_from_slice(&registers);
+        node.gpu_attach_registers(0, &values).unwrap();
+        let who = caller(0, false, 1);
+        let client = root(&mut node, &who);
+        let (rc, parent) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, object) = alloc(&mut node, &who, parent, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut control = |cmd, params: &mut [u8], nested: &mut [u8]| {
+            let handles = [client, object];
+            capability_control(
+                &mut node,
+                &mut NoEngine,
+                &call,
+                handles,
+                cmd,
+                params,
+                nested,
+            )
+        };
+
+        let mut v2 = std::vec![0; kernel_ce::ENGINES_BYTES];
+        assert_eq!(control(CMD_ENGINES, &mut v2, &mut []), 0);
+        let real = engines.len() as u32;
+        let words = |bytes: &[u8]| -> Vec<u32> {
+            (0..bytes.len() / 4).map(|i| word(bytes, 4 * i)).collect()
+        };
+        assert_eq!(word(&v2, 0), real, "{boot0:#x}");
+        assert_eq!(words(&v2[4..4 + 4 * engines.len()]), engines, "{boot0:#x}");
+
+        // What a program sees: status, count and its own list of `count` words.
+        let mut v1 = |count: u32, list: u64| {
+            let mut top = [0; 32];
+            top[8..12].copy_from_slice(&CMD_GPU_0123.to_le_bytes());
+            let mut params = [0; 16];
+            params[..4].copy_from_slice(&count.to_le_bytes());
+            params[8..].copy_from_slice(&list.to_le_bytes());
+            let plan = Node::nested_plan(&top, &params);
+            let mut user = std::vec![0xa5; 4 * count.min(0x4_0000) as usize];
+            let mut nested = Vec::new();
+            if let Some(plan) = plan {
+                assert_eq!((plan.input, plan.output), (list, list));
+                // Stock copies all of it, so it refuses a list whose end is not mapped.
+                assert_eq!(plan.len, user.len(), "{boot0:#x} list of {count}");
+                nested.extend_from_slice(&user[..plan.len]);
+            }
+            let status = control(CMD_GPU_0123, &mut params, &mut nested);
+            if status == 0 {
+                user[..nested.len()].copy_from_slice(&nested);
+            }
+            assert_eq!(params[8..], list.to_le_bytes());
+            (status, word(&params, 0), words(&user))
+        };
+        assert_eq!(v1(0, 0), (0, real, std::vec![]), "{boot0:#x}");
+        let refused = status::INVALID_ARGUMENT.0;
+        for (count, list) in [(5, 0), (0, LIST), (0x4_0001, LIST), (0x4000_0000, LIST)] {
+            let (st, left, user) = v1(count, list);
+            assert_eq!((st, left), (refused, count), "{boot0:#x} {list:#x}");
+            assert!(user.iter().all(|&engine| engine == 0xa5a5_a5a5));
+        }
+        for count in [1, real - 1] {
+            let (st, left, user) = v1(count, LIST);
+            assert_eq!(
+                (st, left),
+                (status::BUFFER_TOO_SMALL.0, count),
+                "{boot0:#x}"
+            );
+            assert!(user.iter().all(|&engine| engine == 0xa5a5_a5a5));
+        }
+        for count in [real, real + 1, 64, 65, 85, 257, 0x4_0000] {
+            let (st, copied, user) = v1(count, LIST);
+            assert_eq!((st, copied), (0, real), "{boot0:#x} list of {count}");
+            assert_eq!(
+                user[..engines.len()],
+                *engines,
+                "{boot0:#x} list of {count}"
+            );
+            let rest = &user[engines.len()..];
+            assert!(rest.iter().all(|&engine| engine == 0xa5a5_a5a5));
+        }
+    }
+}
+
+/// A GV100 whose copy-engine registers were not read has no engine list. GET_ENGINES v1 still
+/// refuses a bad request as stock does: there the parameter copy comes before the handler.
+#[test]
+fn get_engines_v1_refuses_a_bad_request_when_the_engines_are_not_known() {
+    use super::{channel::NoEngine, ctrl_ext3::CMD_GPU_0123};
+
+    let mut node = Box::new(Node::new());
+    let gpu = v100(0);
+    let gpu_id = gpu.card.gpu_id;
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let facts = node.gpus.facts_mut(gpu_id).unwrap();
+    facts.swept = true;
+    facts.ce = CeState::Invalidated;
+    assert_eq!(facts.engine_stage(), None);
+    let who = caller(0, false, 1);
+    let client = root(&mut node, &who);
+    let (rc, parent) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+    assert_eq!(rc, 0);
+    let (rc, object) = alloc(&mut node, &who, parent, CLASS_SUBDEVICE, &[0; 4]);
+    assert_eq!(rc, 0);
+    let call = Call {
+        caller: who,
+        escape: escape::RM_CONTROL,
+        control_node: true,
+    };
+    let mut control = |cmd, params: &mut [u8], nested: &mut [u8]| {
+        let handles = [client, object];
+        let engine = &mut NoEngine;
+        capability_control(&mut node, engine, &call, handles, cmd, params, nested)
+    };
+    let (unknown, refused) = (status::NOT_SUPPORTED.0, status::INVALID_ARGUMENT.0);
+    let mut v2 = std::vec![0; kernel_ce::ENGINES_BYTES];
+    assert_eq!(control(CMD_ENGINES, &mut v2, &mut []), unknown);
+    for (count, list, expected) in [
+        (0u32, 0u64, unknown),
+        (64, 0x1000, unknown),
+        (5, 0, refused),
+        (0, 0x1000, refused),
+        (0x4_0001, 0x1000, refused),
+    ] {
+        let mut params = [0; 16];
+        params[..4].copy_from_slice(&count.to_le_bytes());
+        params[8..].copy_from_slice(&list.to_le_bytes());
+        let before = params;
+        let mut nested = std::vec![0xa5; 4 * 64];
+        let st = control(CMD_GPU_0123, &mut params, &mut nested);
+        assert_eq!((st, params), (expected, before), "{count} {list:#x}");
+        assert!(nested.iter().all(|&byte| byte == 0xa5));
+    }
+}
+
 #[test]
 fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
     const BAD: u32 = 0xbadf_5040;
@@ -3107,6 +3398,177 @@ fn p100_pcie_unreadable_pce_fallback_keeps_caps_and_engine_list_in_sync() {
             "PCI {pci:#x}, PCE {pce:x?}"
         );
         assert_eq!(facts.active_nvlink_mask, u32::from(link == 3));
+    }
+}
+
+/// Stock 580.178.04 `_nv057795rm`, its list functions executed offline on a GM107 and a GP102
+/// GPU object after the load stage. Types 0x40 and up name the copy engines a second time.
+#[test]
+fn engine_class_list_matches_stock_on_gm107_and_gp102() {
+    use super::{channel::NoEngine, ctrl_ext3::CMD_GPU_0124};
+    const BAD: u32 = 0xbadf_1000;
+    const LIST: u64 = 0x2000;
+
+    type Lists = &'static [(u32, &'static [u32])];
+    // Type 0x27 of GM107 is left out: `class_db` has another channel class there (SD-117).
+    let gm107: Lists = &[
+        (0x1, &[0x902d, 0xa140, 0xb097, 0xb0c0]),
+        (0x2, &[]),
+        (0x9, &[0xb0b5]),
+        (0xa, &[]),
+        (0xb, &[0xb0b5]),
+        (0x13, &[0xa0b0]),
+        (0x1b, &[0xc0b7]),
+        (0x1c, &[]),
+        (0x22, &[0x9072, 0x9074, 0x40, 0x7d, 0x5080]),
+        (0x26, &[0x95a1]),
+        (0x29, &[0x85b6]),
+        (0x40, &[0xb0b5]),
+        (0x41, &[]),
+        (0x42, &[0xb0b5]),
+    ];
+    let gp102: Lists = &[
+        (0x1, &[0x902d, 0xa140, 0xb069, 0xc197, 0xc1c0]),
+        (0x2, &[]),
+        (0x9, &[0xc0b5, 0xc1b5]),
+        (0xa, &[0xc0b5, 0xc1b5]),
+        (0xb, &[0xc0b5, 0xc1b5]),
+        (0xc, &[0xc0b5, 0xc1b5]),
+        (0xd, &[]),
+        (0x13, &[0xc2b0]),
+        (0x1b, &[0xc2b7]),
+        (0x1c, &[0xc2b7]),
+        (0x1d, &[]),
+        (0x22, &[0x9072, 0x9074, 0xc076, 0x40, 0x7d, 0x5080]),
+        (0x26, &[0xb6b9, 0x95a1]),
+        (0x27, &[0x9067, 0xa06c, 0xc06f]),
+        (0x29, &[0x85b6]),
+        (0x40, &[0xc0b5, 0xc1b5]),
+        (0x41, &[0xc0b5, 0xc1b5]),
+        (0x42, &[0xc0b5, 0xc1b5]),
+        (0x43, &[0xc0b5, 0xc1b5]),
+        (0x44, &[]),
+    ];
+    let p40_ce = [2, 3, 0xf, 0xf, BAD, BAD, BAD, BAD, BAD];
+    for (boot, pci, pce, grce, stock) in [
+        (0x1170_00a2, 0x1391, [BAD; 9], [BAD; 2], gm107),
+        (
+            0x1320_00a1,
+            0x1b38,
+            p40_ce,
+            [(1 << 30) | 2, (1 << 30) | 3],
+            gp102,
+        ),
+    ] {
+        let mut node = Box::new(Node::new());
+        let mut gpu = v100(0);
+        gpu.card.pci_info.device_id = pci;
+        gpu.facts = Some(GpuFacts::new(
+            boot,
+            u32::from(pci) << 16 | 0x10de,
+            0x10de,
+            boot as u8,
+        ));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(0).unwrap();
+        let mut values = [BAD; super::node::ATTACH_REGISTERS.len()];
+        values[0] = 0xa;
+        values[1] = 1;
+        values[2..11].copy_from_slice(&pce);
+        values[11..13].copy_from_slice(&grce);
+        node.gpu_attach_registers(0, &values).unwrap();
+        let who = caller(0, false, 1);
+        let client = root(&mut node, &who);
+        let (rc, device) = alloc(&mut node, &who, client, CLASS_DEVICE, &device_block(client));
+        assert_eq!(rc, 0);
+        let (rc, subdevice) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        let call = Call {
+            caller: who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let mut control = |cmd, params: &mut [u8], nested: &mut [u8]| {
+            let handles = [client, subdevice];
+            capability_control(
+                &mut node,
+                &mut NoEngine,
+                &call,
+                handles,
+                cmd,
+                params,
+                nested,
+            )
+        };
+        // Status, count word and list for one engine type, capacity and list pointer. The list
+        // buffer is the one the adapter would plan for these parameters.
+        let mut query = |engine: u32, capacity: u32, pointer: u64| {
+            let mut params = [0u8; 16];
+            params[..4].copy_from_slice(&engine.to_le_bytes());
+            params[4..8].copy_from_slice(&capacity.to_le_bytes());
+            params[8..].copy_from_slice(&pointer.to_le_bytes());
+            let mut top = [0u8; 32];
+            top[8..12].copy_from_slice(&CMD_GPU_0124.to_le_bytes());
+            let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+            let mut nested = std::vec![0xa5u8; len];
+            let status = control(CMD_GPU_0124, &mut params, &mut nested);
+            let list: Vec<u32> = (0..len / 4).map(|index| word(&nested, 4 * index)).collect();
+            (status, word(&params, 4), list)
+        };
+
+        // The parameter copy refuses a count without a list, a list without a count and a list above
+        // 1 MiB. Stock on a Tesla P40 answers the first two like this (#2565).
+        let refused = [(64, 0), (0, LIST), (0x4_0001, LIST)].map(|(capacity, pointer)| {
+            let (status, count, list) = query(1, capacity, pointer);
+            (status, count, list.len())
+        });
+        assert_eq!(
+            refused,
+            [(0x1f, 64, 0), (0x1f, 0, 0), (0x1f, 0x4_0001, 0)],
+            "{boot:#x}"
+        );
+
+        let mut present = Vec::new();
+        for &(engine, classes) in stock {
+            let at = std::format!("{boot:#x} engine type {engine:#x}");
+            let (status, count, mut list) = query(engine, 64, LIST);
+            assert_eq!(status, 0, "{at}");
+            assert!(list[count as usize..]
+                .iter()
+                .all(|&word| word == 0xa5a5_a5a5));
+            list.truncate(count as usize);
+            assert_eq!(query(engine, 0, 0), (0, count, Vec::new()), "{at}");
+            if count != 0 {
+                assert_eq!(query(engine, count, LIST), (0, count, list.clone()), "{at}");
+            }
+            // The longest list that the parameter copy takes.
+            let (status, words, longest) = query(engine, 0x4_0000, LIST);
+            assert_eq!((status, words, longest.len()), (0, count, 0x4_0000), "{at}");
+            assert_eq!(longest[..count as usize], list, "{at}");
+            if count > 1 {
+                // 0x3a: the count word stays, the list holds what fits.
+                let short = query(engine, 1, LIST);
+                assert_eq!(short, (0x3a, 1, std::vec![list[0]]), "{at}");
+            }
+            assert_eq!(list, classes, "{at}");
+            if count != 0 && engine < 0x27 {
+                present.push(engine);
+            }
+        }
+        // Reserved type numbers and numbers past the last one.
+        for engine in [0, 0x1e, 0x21, 0x24, 0x25, 0x54, u32::MAX] {
+            assert_eq!(query(engine, 0, 0), (0x1f, 0, Vec::new()), "{engine:#x}");
+            let untouched = std::vec![0xa5a5_a5a5; 8];
+            assert_eq!(query(engine, 8, LIST), (0x1f, 8, untouched), "{engine:#x}");
+        }
+        // The engine list of the same GPU names the same engines.
+        let mut engines = [0u8; kernel_ce::ENGINES_BYTES];
+        assert_eq!(control(CMD_ENGINES, &mut engines, &mut []), 0);
+        let listed: Vec<u32> = (1..=word(&engines, 0) as usize)
+            .map(|index| word(&engines, 4 * index))
+            .filter(|engine| stock.iter().any(|(tested, _)| tested == engine))
+            .collect();
+        assert_eq!(present, listed, "{boot:#x}");
     }
 }
 
@@ -3609,6 +4071,7 @@ fn ecc_status_keeps_prior_reply_without_a_clear_vbios_ecc_gate() {
 fn gv100_ecc_status_follows_the_unit_states() {
     use crate::gpu::gp100_inforom::Gp100InfoRom;
     static EEN: Gp100InfoRom = Gp100InfoRom {
+        found: true,
         een_valid: true,
         ..Gp100InfoRom::EMPTY
     };
@@ -6008,36 +6471,64 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
 
     // 3b. Session-volatile baseline: sticky FBPA latches from prior loads start at 0,
     //     only new errors increment volatile counts, and external hardware clears reset baseline.
-    let mut facts = GpuFacts::new(0x1400_00a1, 0x1db1_10de, 0x1249_10de, 0xa1);
-    let mut raw_sbe = [0u16; 16];
-    let mut raw_dbe = [0u16; 16];
-    raw_sbe[9] = 2305;
-    raw_dbe[9] = 1830;
-    facts.update_live_ecc_snapshot(&raw_sbe, &raw_dbe);
-    assert_eq!((facts.live_ecc_dram_sbe, facts.live_ecc_dram_dbe), (0, 0));
-    assert_eq!(
-        (
-            facts.live_ecc_per_fbpa_sbe[9],
-            facts.live_ecc_per_fbpa_dbe[9]
-        ),
-        (0, 0)
-    );
-    raw_sbe[9] = 2308;
-    raw_dbe[9] = 1831;
-    facts.update_live_ecc_snapshot(&raw_sbe, &raw_dbe);
-    assert_eq!((facts.live_ecc_dram_sbe, facts.live_ecc_dram_dbe), (3, 1));
-    assert_eq!(
-        (
-            facts.live_ecc_per_fbpa_sbe[9],
-            facts.live_ecc_per_fbpa_dbe[9]
-        ),
-        (3, 1)
-    );
-    // Hardware latch cleared externally -> subsequent counts report directly from 0.
-    raw_sbe[9] = 2;
-    raw_dbe[9] = 0;
-    facts.update_live_ecc_snapshot(&raw_sbe, &raw_dbe);
-    assert_eq!((facts.live_ecc_dram_sbe, facts.live_ecc_dram_dbe), (2, 0));
+    //     Each row is one poll of partition 9: subpartitions read, raw sums, and the counts published afterwards.
+    let both_read_at_start: &[(u32, [u16; 2], (u64, u64))] = &[
+        (3, [2305, 1830], (0, 0)),
+        (3, [2308, 1831], (3, 1)),
+        // A poll that cannot read the partition, or one subpartition of it, changes nothing.
+        (0, [0, 0], (3, 1)),
+        (1, [2304, 3], (3, 1)),
+        (3, [2309, 1831], (4, 1)),
+        // Hardware latch cleared externally -> subsequent counts report directly from 0.
+        (3, [2, 0], (2, 0)),
+    ];
+    let unread_at_start: &[(u32, [u16; 2], (u64, u64))] = &[
+        (0, [0, 0], (0, 0)),
+        (1, [500, 60], (0, 0)),
+        (1, [501, 62], (1, 2)),
+        // The other subpartition is read for the first time: alone it changes nothing, and with both read its old
+        // counts are left out and the counts of the first one stay.
+        (2, [300, 30], (1, 2)),
+        (3, [900, 100], (1, 2)),
+        (3, [901, 101], (2, 3)),
+    ];
+    let fall_at_first_read: &[(u32, [u16; 2], (u64, u64))] = &[
+        (1, [500, 60], (0, 0)),
+        // A poll without a new error changes nothing.
+        (1, [500, 60], (0, 0)),
+        (1, [510, 62], (10, 2)),
+        // Cleared, and the other subpartition is first read in the same poll: a sum below the published count starts
+        // again from the sum, a sum above it keeps the published count.
+        (3, [4, 5], (4, 2)),
+        (3, [6, 5], (6, 2)),
+    ];
+    let falls: &[(u32, [u16; 2], (u64, u64))] = &[
+        (3, [900, 100], (0, 0)),
+        (3, [910, 104], (10, 4)),
+        // A fall that stays above the start value.
+        (3, [905, 101], (10, 4)),
+        // One subpartition cleared alone: the old errors of the other one are not published.
+        (3, [400, 40], (10, 4)),
+        (3, [401, 42], (11, 6)),
+    ];
+    for polls in [
+        both_read_at_start,
+        unread_at_start,
+        fall_at_first_read,
+        falls,
+    ] {
+        let mut facts = GpuFacts::new(0x1400_00a1, 0x1db1_10de, 0x1249_10de, 0xa1);
+        for &(subps, [sbe, dbe], published) in polls {
+            let mut snap = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+            snap.valid_subp_mask = !(3 << 18) | subps << 18;
+            (snap.per_fbpa_sbe[9], snap.per_fbpa_dbe[9]) = (sbe, dbe);
+            facts.update_live_ecc_snapshot(&snap);
+            let total = (facts.live_ecc_dram_sbe, facts.live_ecc_dram_dbe);
+            assert_eq!(total, published, "{subps} {sbe} {dbe}");
+            assert_eq!(u64::from(facts.live_ecc_per_fbpa_sbe[9]), published.0);
+            assert_eq!(u64::from(facts.live_ecc_per_fbpa_dbe[9]), published.1);
+        }
+    }
 
     // 4. Truthful telemetry: live_power_mw == 0 -> NOT_SUPPORTED; absent InfoROM -> NOT_SUPPORTED
     let mut pwr = std::vec![0u8; 16916];
@@ -15429,9 +15920,9 @@ fn gp100_test_inforom() -> &'static crate::gpu::gp100_inforom::Gp100InfoRom {
 /// `0x2080013f`, `0x20800156` and `0x2080014b` on a Tesla P100 PCIe 16 GB: stock 580.178.04
 /// prints the board part number, serial number, InfoROM image version and "ECC Object 4.1"
 /// from the InfoROM, which sits in a flash file system on these cards [O]; master printed
-/// N/A, N/A, N/A and 5.0. Answered from `GpuFacts::gp100_inforom` when it was read. A P100
-/// without it, the 12 GB board and GP102 answer byte-identically to before. GV100 runs the same
-/// stock handlers: it answers like the P100 with a file system and as before without one.
+/// N/A, N/A, N/A and 5.0. Answered from `GpuFacts::gp100_inforom` when it was read. GV100 and the
+/// other Pascal boards run the same stock handlers: they answer like the P100 with a file system
+/// and as before without one.
 #[test]
 fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged() {
     let answers = |sub: &mut Gp100Subdevice| {
@@ -15535,12 +16026,23 @@ fn gp100_inforom_controls_come_from_the_flash_file_system_other_chips_unchanged(
         ]
     );
 
-    // The 12 GB P100 and GP102 answer the same bytes with an InfoROM in their facts.
-    for (boot0, pci) in [(0x1300_00a1, 0x15f7_10de), (0x1320_00a1, 0x1b06_10de)] {
+    // Every Pascal board answers from a file system that its `RI` record located, and as before
+    // without one. Maxwell keeps its answers even with one in its facts.
+    for (boot0, pci, answers_from_it) in [
+        (0x1300_00a1, 0x15f7_10de, true),
+        (0x1320_00a1, 0x1b06_10de, true),
+        (0x1240_00a1, 0x13c2_10de, false),
+    ] {
         let before = answers(&mut Gp100Subdevice::with_chip(boot0, pci));
+        assert_eq!(before.0, status::NOT_SUPPORTED.0, "{pci:#x}");
         let mut other = Gp100Subdevice::with_chip(boot0, pci);
         other.facts().gp100_inforom = Some(gp100_test_inforom());
-        assert_eq!(answers(&mut other), before, "{pci:#x}");
+        let expected = if answers_from_it {
+            answers(&mut with(Some(gp100_test_inforom())))
+        } else {
+            before
+        };
+        assert_eq!(answers(&mut other), expected, "{pci:#x}");
     }
 }
 

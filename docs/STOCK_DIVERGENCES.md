@@ -1218,6 +1218,25 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/channel.rs` (`Table::channel_schedule`, comment `stock divergence SD-103`).
 - **Status:** open.
 
+### SD-117: GM107, GP102, GP106, GP107 and GP108 list some classes that their stock list does not have
+- **Stock:** lists `0xa0e0` and `0xa0e1` on these chips, and `0xc0e1` on GP102 too (`_nv030504rm`, `_nv030505rm`,
+  `_nv030506rm`). `0xc3e0` and `0xc3e1` are only in the tables of later chips. GM107 has none of these five
+  (`_nv030499rm`). It lists the channel classes `0xa06f` and `0xa16f`, and with a display `0x9470`, `0x9471`, `0x947d`,
+  `0x917a`, `0x917b`, `0x917e` and `0x927c`.
+- **nvdriver:** the four Pascal chips list `0xc3e0` and `0xc3e1` in the places of `0xa0e0` and `0xa0e1`, and leave out
+  `0xc0e1`. All other classes in the list are those of stock. GP104 has the stock list, also for these classes. GM107
+  lists `0xc3e0` and `0xc3e1` too, `0xb06f` as the only channel class, and of the display classes only `0x73`.
+- **Why:** NVML picks its ECC code from the class list and takes the first of `0xc3e0`/`0xc3e1`, `0xc0e0`/`0xc0e1` and
+  `0xa0e0`/`0xa0e1` that it finds (580.178.04 `libnvidia-ml.so`, disassembly). Our allocator accepts only the first pair.
+  After these NVML takes `0x90e0`/`0x90e1`, which stock GM107 has; ours accepts them, but not their counter controls.
+  CUDA takes the channel class from the list, and our allocator has no `0xa06f` or `0xa16f`. The display classes would
+  be accepted without display hardware behind them.
+- **Stock's likely reason:** not applicable: its allocator has the classes that it lists.
+- **Suspect it when:** a client that knows only the Pascal ECC classes finds none on these chips, ECC counters on GP104
+  are missing where another GP10x shows them, or a client finds no display or no known channel class on a GM107.
+- **Code:** `src/nvidia/src/rmapi/providers/class_db.rs` (`listed_ecc_class`, `map_class_for_arch`).
+- **Status:** open, until the allocator has the stock classes.
+
 ## Failed teardown
 
 ### SD-49: memory kept after an unconfirmed GSP-RM stop, freed only by a requested reset
@@ -1331,6 +1350,28 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/rmapi_node.rs` (`spill_top_up`, `spill_lend`, `spill_after_free`), comments `stock divergence SD-102`.
 - **Status:** open.
 
+### SD-116: ACR unload image and PMU mappings kept after an unconfirmed PMU stop on GV100
+- **Stock:** logs a failed ACR unload and frees the memory anyway. `_nv016972rm` frees the unload image on every path
+  (the failure branch `0xa3fad2` joins the normal one at `0xa3f831`), and the shutdown `_nv000842rm` frees the PMU
+  buffers (`_nv051856rm`) whatever the unload pass returned (580.178.04 `nv-kernel.o_binary`).
+- **nvdriver:** differs on purpose. It frees the unload image only if its address was never given to the PMU, or if the
+  unload succeeded and the PMU was seen reset and halted. The PMU mappings and their buffers follow the same stop rule.
+  What is kept stays with its DMA context, even with bus mastering confirmed off.
+- **Why:** a PMU that did not stop may still use this memory, and the next open turns bus mastering on before it resets
+  the PMU. No PMU hang was seen on hardware; a PMU read of the freed image is not ruled out, a write neither found nor
+  excluded. A halted PMU whose unload status is an error (GV100: SEC2 `MAILBOX0`) is kept too, with no known hazard.
+- **Why there is no recovery owner:** it would release only BAR0. GV100 has no verified reset rule (SD-49), so the memory
+  and its DMA token would stay, and the GPU would still need a successful unload. It would also let a rebind turn bus
+  mastering on while the old PMU may still run.
+- **What it costs:** the bring-up or session teardown fails. The next open on the same binding is allowed; if a protected
+  region is still set, it only tries the unload again. Unbinding frees nothing: BAR0 stays claimed, so a rebind gets
+  `-EBUSY`, and `rmmod` fails because the context holds the PCI lease that pins the module. Only a reboot clears this.
+  Each case uses one of 160 module-wide DMA tokens; with none left, no new PCI DMA context can be created.
+- **Stock's likely reason:** guess: it expects the unload to succeed and has no path that keeps the memory.
+- **Suspect it when:** dmesg has `a DMA context was dropped open` and bring-up note `41430074` (bit 0: the image), then a
+  rebind fails with `-EBUSY` or the module cannot be unloaded.
+- **Code:** `src/nvidia/kernel/acr_bringup.rs` (`unload_step`, `cleanup`). **Status:** open.
+
 ## VBIOS Fan 2.x admission
 
 ### SD-85 — Fan Cooler Table extent is checked before classification
@@ -1442,26 +1483,38 @@ a new entry starts at SD-26.
 
 ## InfoROM
 
-### SD-97: the `RI` InfoROM locator refuses some states that stock may accept
+### SD-97: the `RI` InfoROM locator and the Pascal mount refuse some states that stock may accept, and the mount has no SPI object
 - **Stock:** 580.178.04 `_nv037083rm` finds the InfoROM of GM107 to GV100 through an `RI` record in the VBIOS. A `0xbad`
   read of `NV_PMC_BOOT_1` is only logged. When bits 17:16 of that register are 1, `_nv031028rm` reads a VF register
   (`0x8f020` or `0xf020`) to decide if this path is open. `_nv051772rm` masks the `0xe208` word for the image offset and
   does not check it for a fault. `_nv000059rm` sets up the SPI path for DCB version 0x40 or higher, and reads the
   version from stock's own copy of the VBIOS. What it does with a DCB pointer that is absent or too low is not
-  established.
+  established. `_nv037083rm` answers `NOT_SUPPORTED` (0x56) and mounts nothing when `inforom+0x670` is clear or the Spi
+  object (`+0x200`) gives no device. `_nv037150rm` sets the flag and `_nv051519rm` constructs the device at adapter
+  bring-up; an allocation or a construction can fail there. `_nv051772rm` refuses while a reset-in-progress flag is set
+  (`gpu+0x917`, `+0x918`, `+0x926`). The PROM reads toggle bit 0 of `0xe208`.
 - **nvdriver:** the locator refuses when `NV_PMC_BOOT_1` is a PRI-fault or all-ones word, and when its bits 17:16 are 1
   (the VF register is not read). It refuses a PRI-fault or all-ones `0xe208` word with status 0x40, the status of an
   unaligned offset. The DCB check gives no version when the word with the DCB pointer or the word with the version is a
-  PRI-fault or all-ones word, or when the pointer is below 0x40. Nothing in the driver calls this code yet.
+  PRI-fault or all-ones word, or when the pointer is below 0x40. The Pascal mount applies all these
+  checks. It also refuses a VBIOS image that does not start at PROM offset 0 (an image with an NVGI prefix), before it
+  looks for the `RI` record. It reads the PROM window without an SPI object, so the flag and the device count as present
+  (`Gates { spi_flag: true, spi_device: true }`) and their allocation or construction can't fail. The reset flags have
+  no counterpart, and `0xe208` is only read. After a refusal the three InfoROM controls answer as on a board without an
+  `RI` record.
 - **Why:** these words are the only input for each decision, and the reader takes them from the card and not from a
   checked copy. A fault word can look like an aligned offset or a valid version. Where stock's answer is not known or
-  needs a register that is not modelled, "no InfoROM" is the safe answer.
+  needs a register that is not modelled, "no InfoROM" is the safe answer. Only the zero-based view has evidence (a Tesla
+  P40 dump and the trace of #1454): the offsets are not translated for another base, and stock's answer for such an
+  image is not established. This driver has no SPI object and does no
+  such reset.
 - **Stock's likely reason:** guess: a card that returns fault words this early fails elsewhere in stock's bring-up, so
-  this path does not check again.
-- **Suspect it when:** a caller of the locator finds no InfoROM on a GM107 to GV100 board where stock reports one, most
-  of all when bits 17:16 of `NV_PMC_BOOT_1` are 1.
+  this path does not check again. Also a guess: stock shares one SPI device object with the firmware update path, which
+  also writes.
+- **Suspect it when:** nvdriver reports no InfoROM on a Pascal board where stock reports one, most of all when bits 17:16
+  of `NV_PMC_BOOT_1` are 1 or the VBIOS image has an NVGI prefix; or stock reports none and nvdriver reports one.
 - **Code:** `src/nvidia/src/gpu/inforom_locate.rs` (`boot1_admits_vbios_path`, `admits_mount`, `flash_offset_on_card`),
-  `src/nvidia/src/gpu/rom_dcb.rs` (`inforom_version`).
+  `src/nvidia/src/gpu/rom_dcb.rs` (`inforom_version`), `src/nvidia/kernel/rmapi_inforom.rs` (`mount_ri_block_fs`).
 - **Status:** open.
 
 ### SD-104: the InfoROM flash file system is found by its magic, and a damaged image version reads as absent

@@ -137,8 +137,8 @@ pub const fn boot1_admits_vbios_path(boot1: u32) -> bool {
 ///   (stock divergence SD-97).
 /// - The DCB-version branch into stock SPI setup is a separate check
 ///   ([`crate::gpu::rom_dcb::inforom_version`]). Later SPI flag/device construction
-///   failures are not modelled; stock locates once in OBJINFOROM PreInitLocked
-///   (`_nv037356rm`) and caches the result until StateDestroy.
+///   failures are not modelled (stock divergence SD-97); stock locates once in
+///   OBJINFOROM PreInitLocked (`_nv037356rm`) and caches the result until StateDestroy.
 pub const fn admits_mount(boot0_now: u32, boot0_attach: u32, boot1: u32, gates: &Gates) -> bool {
     !gpu_lost(boot0_now, boot0_attach)
         && !crate::gpu::bar0_poll::is_pri_fault_word(boot1)
