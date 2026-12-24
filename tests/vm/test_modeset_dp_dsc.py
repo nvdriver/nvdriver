@@ -5342,7 +5342,11 @@ int main(void) {{
         self.assertNotIn("mutex_lock", has_retiring)
         self.assertIn("nv_rs_kms_closing_lock", has_retiring)
 
-        open_for_rm = extract_function(src, "static int kms_open_for_rm_device(")
+        open_for_rm = (
+            extract_function(src, "static bool kms_gpu_id_for_rm_instance(")
+            + "\n"
+            + extract_function(src, "static int kms_open_for_rm_device(")
+        )
         reply_failed = extract_function(src, "static void kms_alloc_reply_failed_locked(")
         broadcast = extract_function(src, "static void nv_rs_modeset_broadcast_hotplug_event(")
         alloc_dev = extract_function(src, "static long nv_rs_modeset_alloc_device(")
@@ -5455,6 +5459,25 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev) {{
     return 0;
 }}
 static void kms_close_device(struct nv_rs_kms_device *d) {{ (void)d; }}
+/* RM's deviceInstance per enumerated GPU; RM answers only while mock_rm_answers. */
+static bool mock_rm_answers = false;
+static u32 mock_rm_inst[4] = {{ 0, 0, 0, 0 }};
+static int mock_root_live;
+static u32 kms_rm_alloc_root(u32 *out) {{ mock_root_live++; *out = 0xc1d00001U; return 0; }}
+static void kms_rm_free(u32 r, u32 p, u32 o) {{
+    assert(r == 0xc1d00001U && p == 0U && o == r);
+    mock_root_live--;
+}}
+static bool kms_rm_query_device_instance(u32 h_client, u32 gpu_id, u32 *out_inst, u32 *out_sub) {{
+    u32 i;
+    (void)out_sub;
+    assert(h_client == 0xc1d00001U);
+    if (!mock_rm_answers) return false;
+    for (i = 0; i < mock_gpu_count; i++) {{
+        if (mock_gpu_ids[i] == gpu_id) {{ *out_inst = mock_rm_inst[i]; return true; }}
+    }}
+    return false;
+}}
 static bool mock_removing = false;
 static bool kms_dev_removing_locked(const struct nv_rs_kms_device *d) {{ (void)d; return mock_removing; }}
 static int kms_query_connectors(struct nv_rs_kms_device *d, struct nv_rs_kms_connector_info *c, u32 max, u32 *out_n) {{
@@ -5634,6 +5657,34 @@ int main(void) {{
     f.devices[0].dynamic_dpy_interest_mask = 1U;
     nv_rs_modeset_broadcast_hotplug_event(0x10U, 1U);
     assert(f.ev_head == f.ev_tail);
+
+    /* RM's deviceInstance decides where it answers: instance 3 is the GPU at
+     * enumeration index 0, and index 0 no longer names it by position. */
+    during_copy_to_user = NULL;
+    memset(&f, 0, sizeof(f));
+    f.next_handle = 1U;
+    virtual_display = true;
+    mock_rm_answers = true;
+    mock_rm_inst[0] = 3U;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 3U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[0].in_use && f.devices[0].kms_dev == &mock_dev_phys);
+    assert(f.devices[0].rm_device_id == 3U);
+    assert(mock_root_live == 0);
+
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[1].in_use && f.devices[1].kms_dev == &mock_dev_virt);
+    assert(mock_root_live == 0);
+
+    virtual_display = false;
+    memset(buf, 0, sizeof(buf));
+    req->rm_device_id = 0U;
+    assert(nv_rs_modeset_alloc_device(&f, &p) == 0);
+    assert(f.devices[2].in_use && f.devices[2].kms_dev == NULL);
+    assert(mock_root_live == 0);
     return 0;
 }}
 """

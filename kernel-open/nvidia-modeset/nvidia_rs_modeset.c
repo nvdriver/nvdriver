@@ -2002,6 +2002,40 @@ static u32 kms_find_device_instance(u32 gpu_id)
 	return inst;
 }
 
+/* RM's own deviceInstance/subDeviceInstance for `gpu_id`, from
+ * NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 (0x00000205, 32 bytes). False when RM does
+ * not answer: no client, or the GPU is not attached yet. */
+static bool kms_rm_query_device_instance(u32 h_client, u32 gpu_id,
+					 u32 *out_inst, u32 *out_sub_inst)
+{
+	u32 id_info[8];
+
+	if (h_client == 0)
+		return false;
+	memset(id_info, 0, sizeof(id_info));
+	id_info[0] = gpu_id;
+	if (kms_rm_control(h_client, h_client, 0x00000205U,
+			   id_info, sizeof(id_info)) != 0 ||
+	    id_info[2] >= NV_RS_KMS_MAX_GPUS)
+		return false;
+	*out_inst = id_info[2];
+	if (out_sub_inst)
+		*out_sub_inst = id_info[3];
+	return true;
+}
+
+static int kms_resolve_rm_device_instance(u32 h_client, u32 gpu_id,
+					  u32 *out_inst, u32 *out_sub_inst)
+{
+	if (!out_inst)
+		return -EINVAL;
+	if (kms_rm_query_device_instance(h_client, gpu_id, out_inst, out_sub_inst))
+		return 0;
+	if (out_sub_inst)
+		*out_sub_inst = 0;
+	return kms_find_device_instance_strict(gpu_id, out_inst);
+}
+
 static u32 kms_get_boot_displays(u32 h_client)
 {
 	struct {
@@ -2152,6 +2186,21 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 		goto done;
 	dev->h_client = h_client;
 	KMS_MARK("root-client");
+
+	/* Resolve RM's authoritative deviceInstance/subDeviceInstance for dev->gpu_id
+	 * via NV0000_CTRL_CMD_GPU_GET_ID_INFO_V2 (0x00000205, 32 bytes), falling back
+	 * to PCI enumeration order only when a minimal unit-test mock omits 0x205. */
+	{
+		u32 resolved_inst = dev_inst;
+
+		if (kms_resolve_rm_device_instance(h_client, dev->gpu_id,
+						   &resolved_inst, &sub_params) == 0) {
+			if (resolved_inst != dev_inst)
+				pr_info("nvidia_rs_modeset: gpu_id=%u RM deviceInstance=%u (enum index=%u)\n",
+					dev->gpu_id, resolved_inst, dev_inst);
+			dev_inst = resolved_inst;
+		}
+	}
 
 	/* Device (0x0080): bind to the exact device instance matching dev->gpu_id. */
 	memset(dev_params, 0, sizeof(dev_params));
@@ -9240,19 +9289,62 @@ bool nv_rs_kms_semsurf_cancel_advances(struct nv_rs_kms_semsurf *ss)
 }
 EXPORT_SYMBOL(nv_rs_kms_semsurf_cancel_advances);
 
+/* The enumerated GPU whose RM deviceInstance is `rm_device_id`, asked through a
+ * root client of its own because no device session exists before the open.
+ * Matches stock 620.85.02 nvRmAllocDeviceEvo (.text+0x89567..0x8969a). */
+static bool kms_gpu_id_for_rm_instance(const u32 *gpu_ids, u32 count,
+				       u32 rm_device_id, u32 *out_gpu_id,
+				       bool *out_any_answered)
+{
+	u32 h_client = 0;
+	u32 i;
+	bool any = false;
+	bool found = false;
+
+	if (out_any_answered)
+		*out_any_answered = false;
+	if (count == 0 || kms_rm_alloc_root(&h_client) != 0 || h_client == 0)
+		return false;
+	for (i = 0; i < count; i++) {
+		u32 inst = 0;
+
+		if (kms_rm_query_device_instance(h_client, gpu_ids[i], &inst, NULL)) {
+			any = true;
+			if (inst == rm_device_id) {
+				*out_gpu_id = gpu_ids[i];
+				found = true;
+				break;
+			}
+		}
+	}
+	kms_rm_free(h_client, 0, h_client);
+	if (out_any_answered)
+		*out_any_answered = any;
+	return found;
+}
+
 static int kms_open_for_rm_device(u32 rm_device_id,
 				  struct nv_rs_kms_device **out_dev)
 {
 	u32 gpu_ids[NV_RS_KMS_MAX_GPUS];
 	u32 count;
 	u32 gpu_id = 0;
+	bool rm_answered = false;
 
 	if (!out_dev)
 		return -EINVAL;
 	*out_dev = NULL;
 
 	count = kms_enumerate_gpus(gpu_ids, NV_RS_KMS_MAX_GPUS);
-	if (rm_device_id < count) {
+	/* A client names its device by RM's deviceInstance, the number the grant
+	 * paths key by (kms_grant_permissions) and the display session binds its
+	 * 0x0080 device to. Where RM answers for at least one GPU that number
+	 * decides; the enumeration index stands in only when RM does not answer
+	 * for any attached GPU (offline unit-test mocks). */
+	if (kms_gpu_id_for_rm_instance(gpu_ids, count, rm_device_id, &gpu_id,
+				       &rm_answered))
+		return kms_open_device(gpu_id, out_dev);
+	if (!rm_answered && rm_device_id < count) {
 		gpu_id = gpu_ids[rm_device_id];
 		return kms_open_device(gpu_id, out_dev);
 	}
@@ -9280,7 +9372,7 @@ static int kms_grant_permissions(struct nv_rs_kms_device *dev, u64 issuer_id,
 	 * on DRM_IOCTL_NVIDIA_GRANT_PERMISSIONS (NV_DRM_PERMISSIONS_TYPE_MODESET/SUB_OWNER). */
 	if (!dev || issuer_id == 0 || fd < 0 || (type != 2U && type != 3U))
 		return -EINVAL;
-	rc = kms_find_device_instance_strict(dev->gpu_id, &rm_inst);
+	rc = kms_resolve_rm_device_instance(dev->h_client, dev->gpu_id, &rm_inst, NULL);
 	if (rc != 0)
 		return rc;
 	memset(payload, 0, sizeof(payload));
@@ -9303,7 +9395,7 @@ static int kms_revoke_permissions(struct nv_rs_kms_device *dev, u64 issuer_id,
 
 	if (!dev || issuer_id == 0 || (type != 2U && type != 3U))
 		return -EINVAL;
-	rc = kms_find_device_instance_strict(dev->gpu_id, &rm_inst);
+	rc = kms_resolve_rm_device_instance(dev->h_client, dev->gpu_id, &rm_inst, NULL);
 	if (rc != 0)
 		return rc;
 	mutex_lock(&nv_rs_modeset_owner_lock);
