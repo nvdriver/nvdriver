@@ -631,8 +631,8 @@ impl Gv100ThermalDeviceCandidates<'_> {
 
     fn rom_device_missing(&self, slot: u8) -> bool {
         // _nv013051rm leaves holes for out-of-table ordinals and kinds with
-        // no mapped class (.rodata+0x4c4bd40). The mapped drop kinds still
-        // require platform evidence, so this ROM view treats them as present.
+        // no mapped class (.rodata+0x4c4bd40). Mapped drop kinds need platform
+        // evidence and count as present here (stock divergence SD-105).
         self.devices.at(usize::from(slot)).is_none_or(
             |row| !matches!(row[0], 1..=5 | 0x20..=0x21 | 0x40..=0x46 | 0x60 | 0x70..=0x73),
         )
@@ -750,6 +750,7 @@ impl Gv100ThermalChannelReferences<'_> {
     /// `skip_missing_devices` is the caller's stock THERM +0x351 policy.
     /// Admission is required for each resolved non-device-0 channel. Mapped
     /// but unsupported devices cannot be skipped. A refusal leaves `out` intact.
+    /// Admission is a host gate with no stock equivalent (stock divergence SD-105).
     pub fn write_therm_channel_group_image(
         &self,
         skip_missing_devices: bool,

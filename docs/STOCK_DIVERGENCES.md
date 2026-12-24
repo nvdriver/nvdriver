@@ -983,6 +983,16 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::p_v1_rows`).
 - **Status**: Open.
 
+### SD-105 — GV100 class 0x23 SET image uses host admission and ROM device kinds
+
+- **Stock**: 580.178.04 `nv-kernel.o_binary` `_nv000263rm` tests whether `_nv013051rm` left an object for the row's device at THERM `+0x7188` (`0x2a4978..0x2a49cb`). Without one, a class-1 row becomes a hole if THERM `+0x351` is set (`0x2a498f`, `0x2a4996`), otherwise the group fails. `_nv013051rm` sets that flag when it drops a device of kind 0x41 or 0x43..0x46 (`0x2a2bf4`). It returns 0x40 on a device row of kind 0x20, 0x21, 0x40, 0x42 or 0x60 (`0x2a2af4`). What stock does after that status was not traced beyond `_nv000264rm` passing it up.
+- **nvdriver**: Three differences. (1) Admission: the caller's `admit` callback, a host-side gate with no stock counterpart, must accept every row on a device other than device 0. Device-0 rows are emitted without it. (2) Refusals where stock can send an image: a class-1 row on a drop kind is refused with the flag set or clear, while stock leaves a hole if it dropped that device and goes on to parse the row if it kept it (`0x2a49cd`). Class-1 rows on device 0 of kind 2, 3, 0x70 or 0x71, on kind 1 at a non-zero ordinal, and on kinds 4, 5, 0x72 and 0x73 are refused too. (3) An image where stock's device parser fails: only devices that a class-1 row references are checked, so an unreferenced device of one of the five kinds that return 0x40 does not stop the image.
+- **Why**: The ROM gives device kinds, not the platform state that decides which devices stock keeps, and the encoder supports only five device classes.
+- **Stock's likely reason**: Guess: stock constructs the device objects first, so a null test is enough and needs no separate gate.
+- **Suspect it when**: The encoder refuses a ROM for which stock sends a class 0x23 SET, or returns an image for a ROM whose device table stock rejects with 0x40.
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`rom_device_missing`, `write_therm_channel_group_image`, `require_thermal_gpu_device0`).
+- **Status**: Open. Host-only encoder. Its image matches the stock captures of boots 04, 06 and 0c.
+
 ## PMGR power policy
 
 ### SD-75 — GV100 class 0x29 SET uses initial host policy state

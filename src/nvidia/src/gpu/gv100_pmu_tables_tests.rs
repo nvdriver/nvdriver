@@ -1266,7 +1266,8 @@ fn thermal_channel_group_image_requires_admission_and_publishes_atomically() {
     for (device, (slot, _)) in selected.into_iter().enumerate() {
         channels[slot] = [1, device as u8, 0, 2, 0];
     }
-    let write = |channels: &[[u8; 5]],
+    let build = |devices: &[[u8; 3]],
+                 channels: &[[u8; 5]],
                  skip_missing,
                  decline,
                  out: &mut [u8; GV100_THERM_CHANNEL_GROUP_BYTES]| {
@@ -1301,6 +1302,7 @@ fn thermal_channel_group_image_requires_admission_and_publishes_atomically() {
         );
         (result, admitted)
     };
+    let write = |rows: &[_], skip, decline, out: &mut _| build(&devices, rows, skip, decline, out);
     let mut expected = [0; GV100_THERM_CHANNEL_GROUP_BYTES];
     expected[..12].copy_from_slice(&[2, 1, 0x23, 0, 32, 0, 0, 0, 0x85, 0, 8, 0x80]);
     let (rows, _) =
@@ -1376,6 +1378,33 @@ fn thermal_channel_group_image_requires_admission_and_publishes_atomically() {
     }
     assert_eq!(write(&[[0; 5]], true, None, &mut out), (None, 0));
     assert_eq!(out, expected);
+
+    let (gpu, missing0) = ([[1, 0, 0]], [[0, 0, 0], [3, 0, 0]]);
+    let both = [[1, 0, 0, 0, 0], [1, 1, 0, 0, 0]];
+    for (devices, channels, skip, mask) in [
+        (&[[2, 0, 0]][..], &both[..1], false, None), // Device 0 is not kind 1.
+        (&missing0, &both, true, Some(2)),
+        (&missing0, &both, false, None),
+        (&gpu, &[[0; 5], [1, 0, 9, 4, 0]], false, Some(2)), // Under 32 rows.
+    ] {
+        let mut out = [0xa5; GV100_THERM_CHANNEL_GROUP_BYTES];
+        assert_eq!(build(devices, channels, skip, None, &mut out).0, mask);
+        assert_eq!(out.iter().all(|&byte| byte == 0xa5), mask.is_none());
+    }
+}
+
+#[test]
+fn rom_device_missing_matches_the_stock_class_map() {
+    // _nv013051rm's map (.rodata+0x4c4bd40, by kind - 1): 01..05 to the same class,
+    // 20..21 to 06..07, 40..46 to 08..0e, 60 to 0f, 70..73 to 10..13, the rest to 0.
+    let mapped = [1..=5, 0x20..=0x21, 0x40..=0x46, 0x60..=0x60, 0x70..=0x73];
+    for kind in 0..=255 {
+        let (bytes, stride) = (&[kind, 0, 0][..], 3);
+        let devices = RomRows { bytes, stride };
+        let missing = Gv100ThermalDeviceCandidates { devices }.rom_device_missing(0);
+        let has_class = mapped.iter().any(|kinds| kinds.contains(&kind));
+        assert_eq!(missing, !has_class, "{kind:#x}");
+    }
 }
 
 #[test]
