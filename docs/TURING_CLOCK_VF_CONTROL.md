@@ -201,7 +201,11 @@ GPU, read the map, remove any full entry for this GPU (`0000:01:00.0`), and writ
 `0000:01:00.0=<MHz>` at the end. Keep all other entries, including a short one (`01:00.0`), which also matches
 the same bus and device in other PCI domains. The last match wins (`hbm_clock.rs`), and a map entry
 overrides the global value. The map is one shared value: make sure that nobody else, person or service, writes it
-from your read until the measurement is finished. Otherwise their change is lost, or yours is while you measure.
+or sets an offset through NVML, from before the first step until the measurement is finished. Otherwise their change
+is lost, or yours is while you measure.
+
+If an offset was set through NVML before, clear it through NVML first and read it back: writing `0` to a map does not
+clear an offset that sysfs did not set.
 
 1. **Clear the memory offset:** set `0` in `mem_clk_offset_map` and confirm the clear (below).
 2. **Then clear the GPC offset** the same way in `gpc_clk_offset_map`, and confirm it. Memory goes first
