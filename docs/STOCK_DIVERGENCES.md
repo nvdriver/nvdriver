@@ -1530,6 +1530,21 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/rmapi/nvml_ctrl.rs` (`PerfGroupTable::fan_coolers_built`).
 - **Status**: Open.
 
+### SD-145: a GV100 with a fan is reported without one
+
+- **Stock:** 580.178.04 answers `0x2080852e` with the cooler mask and `0x2080852f` with the speed that it asks the PMU
+  for (`_nv057639rm` `0x463880`). On two Quadro GV100 NVML shows one fan at 27 to 45 %, 1,010 to 1,699 rpm.
+- **nvdriver:** answers `0x2080852e` with an empty mask and `0x2080852f` with NOT_SUPPORTED, as stock does for a board
+  without a fan. NVML and `nvidia-smi` show no fan. The register pair `0x200d8`/`0x200dc`, which gives the fan speed of
+  other chips here, is not read on GV100.
+- **Why:** the pair is not the GV100 fan's. On both boards it stayed at `0x010000d8`/0, "active, 0 %", while stock
+  turned the fan; a passive Tesla V100 holds the same words. No answer is better than a wrong speed, and the speed
+  from the PMU is not wired yet.
+- **Stock's likely reason:** not applicable: it has the PMU's answer.
+- **Suspect it when:** `nvidia-smi` shows `N/A` as the fan speed of a Quadro GV100.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`), comment `stock divergence SD-145`.
+- **Status:** open until the PMU's cooler status is published.
+
 ### SD-94 — Fan Policy ROM inspection preflights the last token and entire table
 
 - **Stock**: 580.178.04 `_nv037435rm` updates the Fan Policy pointer after successful token unpack. `_nv013030rm` walks v1 rows individually, skipping types other than 1.
