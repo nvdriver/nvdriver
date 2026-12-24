@@ -215,6 +215,8 @@ struct nv_rs_kms_head_commit { u32 head, dpy_id; u8 enable; int mode; };
 struct nv_rs_kms_device {
     u32 win_put[NV_RS_KMS_MAX_HEADS];
     struct list_head vblank_sem_list;
+    struct list_head pending_free_mem_list;
+    u64 detach_clear_gen;
     atomic_t vblank_sem_count;
     struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
     u32 num_heads, h_client;
@@ -269,6 +271,8 @@ static void kms_start_vblank_locked(struct nv_rs_kms_head_state *hs)
     hs->vblank_work = 1;
 }
 static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) { (void)hs; }
+static bool kms_dev_has_pending_detach(const struct nv_rs_kms_device *dev) { (void)dev; return false; }
+static void kms_retry_pending_free_mem(struct nv_rs_kms_device *dev) { (void)dev; }
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *dev) { (void)dev; }
 #define __iomem
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev, const struct nv_rs_kms_head_commit *commit,
