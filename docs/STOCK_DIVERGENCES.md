@@ -1296,12 +1296,15 @@ a new entry starts at SD-26.
   version byte is always 0. The bytes of `0x2080013f` past `board699PartNumber`, which stock leaves alone, are zeroed.
   It compares two current blocks for the same part in every object, whatever state bit 2 says. Of overlapping blocks at
   different offsets, `PBL` takes the good one with the higher sequence byte at each point where the block before it
-  ended; `IMG` and `OBD` take the one whose offset comes up later in flash.
+  ended; `IMG` and `OBD` take the one whose offset had its first good block later in flash. A newer block for the same
+  offset replaces that block, but keeps its place in this order.
   `0x2080014b` takes the version from the object's first block alone: it answers when only a later block is damaged or
-  missing, and answers `OBJECT_NOT_FOUND` when the first one is. Of two current blocks for the same part it checks only
-  the checksums, compares sequence bytes modulo 256, and skips both when neither is good.
-  `0x20801322` on GV100 reports what the last activation read. Stock (`_nv037253rm`) also keeps a list that it loaded,
-  but after a failed read every call tries again, unless the object was found missing. Without an activation the
+  missing, and answers `OBJECT_NOT_FOUND` when the first one is. Of two current blocks for the same part it checks that
+  header bytes 9 to 15 are zero and the checksum (waived by state bit 3), but not every header field that stock checks.
+  It compares sequence bytes modulo 256, and skips both when neither is good.
+  `0x20801322` on GV100 reports the list in force (SD-111), or why the last activation read none. Stock
+  (`_nv037253rm`) also keeps a list that it loaded, but after a failed read every call tries again, unless the object
+  was found missing. Without an activation the
   answer is 0x56: with `runtime_engines=0` a device node opens all the same, where stock starts the GPU or fails the
   open. It is 0x56 too when the page allocator refuses the list, which fails the activation; stock's control asks only
   the InfoROM. For a list whose size word is too small, nvdriver answers 0x25 also when the flash lacks the rest of
@@ -1327,6 +1330,27 @@ a new entry starts at SD-26.
   `pick_chunk_covering`, `read_pbl_into`),
   `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`),
   `src/nvidia/src/rmapi/nvml_ctrl.rs` (`gp100_inforom_image_version`, `gp100_oem_board_info`).
+- **Status:** open.
+
+### SD-111: the first list of retired pages that has any stays in force until the GPU is removed
+- **Stock:** reads the list again at the first open after a last close, when it builds a new heap (`_nv044120rm`,
+  `_nv043851rm`). In persistence mode a last close keeps both. A system resume only unloads and loads the GPU
+  (`_nv000817rm`), so the heap and its list stay. There is no PCIe error handler (`nv-pci.c`), and no start while a file
+  is open (`nv.c`).
+- **nvdriver:** the runtime keeps running after the last close, so only an activation reads the list: at the first open,
+  at a resume, and at the open after a PCIe error. The last two can find clients that still hold memory. The first list
+  with pages then stays, whether a later read fails, finds no pages or finds others. Each page has one address for ECC
+  on and one for ECC off. Which of the two is kept back is chosen when the list is applied, and stays with it even if a
+  later activation reads another ECC state. A list without pages stays against a failed read, but a later list with
+  pages replaces it, also after a resume, where stock keeps its empty one: this only takes more pages out of use.
+  `0x20801322` always describes the list in force. A GPU that is added again after a removal starts without a list. The
+  Tesla P100 and older GPUs use the same code.
+- **Why:** dropping a page from the list lets the allocator hand out memory that is known to be bad.
+- **Stock's likely reason:** guess: its list lives as long as the heap that was built from it.
+- **Suspect it when:** a page added to the flash while the GPU is bound is still used, or missing from
+  `nvidia-smi -q -d PAGE_RETIREMENT`, after all files were closed, or old pages are listed after the flash changed. Or
+  a retired page is handed out, or the wrong one kept back, after a later activation read the ECC state differently.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`, `nv_rs_rmapi_gpu_add`).
 - **Status:** open.
 
 ## RM control translation
