@@ -37,7 +37,8 @@ class KernelMakeFlagsTests(unittest.TestCase):
         self.env = dict(os.environ, LC_ALL="C", RUSTC=str(self.compiler),
                         COMPILER_LOG=str(self.log), NV_RS_ARCH="x86_64",
                         KERNEL_OUTPUT=str(root / "headers"))
-        for name in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"):
+        for name in ("MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES", "TARGET_STOCK_ABI",
+                     "NV_RS_TARGET_STOCK_ABI"):
             self.env.pop(name, None)
 
     def make(self, *args, check=True):

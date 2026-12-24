@@ -67,6 +67,12 @@ R620_ACCESS_BITS_SYMBOLS = frozenset({
     "nvUvmInterfaceAccessBitsBufFree",
     "nvUvmInterfaceAccessBitsDump",
 })
+# Only 580 stock UVM imports these. A 620 bridge leaves them out, so the module loader refuses a 580
+# stock UVM there, which would read and write the smaller 580 structures.
+R580_ONLY_SYMBOLS = frozenset({
+    "nvUvmInterfaceDeRegisterUvmOps",
+    "nvUvmInterfaceRegisterUvmCallbacks",
+})
 R620_ACCESS_BITS_HANDLERS = (
     "nv_rs_uvm_iface_access_bits_buf_alloc",
     "nv_rs_uvm_iface_access_bits_buf_free",
@@ -185,6 +191,8 @@ def evaluate_conformance(
         "all_stock_uvm_symbols_exported_by_bridge": len(missing_bridge_exports) == 0,
         "all_stock_uvm_modversions_crcs_match": (not modversions_mismatch) and not unexpected_crc_mismatches,
     }
+    if expected_symbol_count >= 79:
+        exact_checks["r580_only_symbols_not_exported"] = not R580_ONLY_SYMBOLS.intersection(bridge_symvers)
     internal_checks = {
         "all_expected_rust_ffi_handlers_linked_and_exported": (
             len(bridge_nv_rs_imports) == expected_backing_count

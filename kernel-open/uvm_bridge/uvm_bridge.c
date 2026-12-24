@@ -69,7 +69,7 @@ extern u32 nv_rs_uvm_iface_dup_memory(u64 device, u32 user_client, u32 user_memo
 extern u32 nv_rs_uvm_iface_free_duped_handle(u64 device, u32 duped_handle);
 extern u32 nv_rs_uvm_iface_memory_cpu_map(u64 va_space, u64 gpu_va, u64 length, u64 *cpu_ptr_out);
 extern u32 nv_rs_uvm_iface_memory_cpu_unmap(u64 va_space, u64 cpu_ptr);
-extern u32 nv_rs_uvm_iface_retain_channel(u64 va_space, u32 user_client, u32 user_channel, u64 *retained_out, u64 *inst_base_out, u32 *runlist_out, u32 *chid_out, u32 *tsg_id_out, u32 *engine_type_out, u64 *ctx_vram_out, u64 *ctx_size_out, u8 *uuid_out, u64 *bar0_out, volatile u32 **work_token_out, u32 *doorbell_offset_out, u32 *sysmem_out, u32 *in_subctx_out, u32 *subctx_id_out, u32 *tsg_max_subctx_out);
+extern u32 nv_rs_uvm_iface_retain_channel_instance(u64 va_space, u32 user_client, u32 user_channel, u64 *retained_out, u64 *inst_base_out, u32 *runlist_out, u32 *chid_out, u32 *tsg_id_out, u32 *engine_type_out, u64 *ctx_vram_out, u64 *ctx_size_out, u8 *uuid_out, u64 *bar0_out, volatile u32 **work_token_out, u32 *doorbell_offset_out, u32 *sysmem_out, u32 *in_subctx_out, u32 *subctx_id_out, u32 *tsg_max_subctx_out);
 extern u32 nv_rs_uvm_iface_bind_channel_resources(u64 retained_channel, const u32 *resource_ids, const u64 *resource_vas, u32 count);
 extern u32 nv_rs_uvm_iface_stop_channel(u64 retained_channel, bool immediate);
 extern u32 nv_rs_uvm_iface_release_channel(u64 retained_channel);
@@ -173,6 +173,8 @@ static atomic_t g_pbdma_poll_active = ATOMIC_INIT(0);
 static struct UvmOpsUvmEvents g_uvm_ops;
 static atomic_t g_uvm_ops_valid = ATOMIC_INIT(0);
 /* Stock UVM ABI learned at registration: -1 unseen, 0 = 580, 1 = 620.
+ * A 620 bridge does not export the two registration functions that only R580
+ * stock imports, so the module loader refuses a 580 consumer there.
  * RegisterUvmEvents exists only in R620 stock, so seeing it is conclusive
  * (sticky 1); a direct RegisterUvmCallbacks fills 580 only while unseen.
  * Entry points that write this build's ABI-sized structs into caller
@@ -562,11 +564,13 @@ static NV_STATUS bridge_register_uvm_callbacks(struct UvmOpsUvmEvents *importedU
 	return st;
 }
 
+#ifndef NV_RS_UVM_ABI_620
 NV_STATUS nvUvmInterfaceRegisterUvmCallbacks(struct UvmOpsUvmEvents *importedUvmOps)
 {
 	return bridge_register_uvm_callbacks(importedUvmOps, 0);
 }
 EXPORT_SYMBOL(nvUvmInterfaceRegisterUvmCallbacks);
+#endif
 
 void nvUvmInterfaceDeRegisterUvmOps(void)
 {
@@ -577,7 +581,9 @@ void nvUvmInterfaceDeRegisterUvmOps(void)
 	memset(&g_uvm_ops, 0, sizeof(g_uvm_ops));
 	nv_rs_uvm_iface_deregister_uvm_ops();
 }
+#ifndef NV_RS_UVM_ABI_620
 EXPORT_SYMBOL(nvUvmInterfaceDeRegisterUvmOps);
+#endif
 
 NV_STATUS nvUvmInterfaceRegisterGpu(const NvProcessorUuid *gpuUuid, UvmGpuPlatformInfo *gpuInfo)
 {
@@ -1549,7 +1555,7 @@ NV_STATUS nvUvmInterfaceRetainChannel(uvmGpuAddressSpaceHandle vaSpace,
 		return NV_ERR_INVALID_ARGUMENT;
 	if (!bridge_consumer_abi_ok("RetainChannel"))
 		return NV_ERR_INVALID_STATE;
-	st = nv_rs_uvm_iface_retain_channel(h2u(vaSpace), hClient, hChannel, &h,
+	st = nv_rs_uvm_iface_retain_channel_instance(h2u(vaSpace), hClient, hChannel, &h,
 					    &inst_base, &runlist, &chid, &tsg_id,
 					    &engine_type, &ctx_vram, &ctx_size, uuid,
 					    &bar0_vaddr, &work_token, &doorbell_offset,

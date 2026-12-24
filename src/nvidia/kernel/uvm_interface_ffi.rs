@@ -2677,7 +2677,7 @@ fn duped_handle_checked(
 
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel(
+pub unsafe extern "C" fn nv_rs_uvm_iface_retain_channel_instance(
     va_space: u64,
     user_client: u32,
     user_channel: u32,
