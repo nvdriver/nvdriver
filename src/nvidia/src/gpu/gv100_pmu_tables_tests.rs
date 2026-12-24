@@ -662,6 +662,112 @@ fn fan_policy_candidates_keep_declared_slots_and_explicit_channels() {
 }
 
 #[test]
+fn fan_policy_references_check_cooler_mode_and_explicit_channel() {
+    const COOLERS: usize = 0x100;
+    const DEVICES: usize = 0x160;
+    const CHANNELS: usize = 0x180;
+    const POLICIES: usize = 0x200;
+    let mut rom = rom_with_p(0x60);
+    rom.resize(0x900, 0);
+    rom[11] = rom[..11].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b));
+    for (field, table) in [
+        (0x14, DEVICES),
+        (0x48, CHANNELS),
+        (0x58, COOLERS),
+        (0x5c, POLICIES),
+    ] {
+        rom[0x40 + field..0x44 + field].copy_from_slice(&(table as u32).to_le_bytes());
+    }
+    rom[COOLERS..COOLERS + 4].copy_from_slice(&[0x10, 4, 22, 3]);
+    let cooler = COOLERS + 4 + 2 * 22;
+    rom[cooler] = 2;
+    rom[cooler + 14..cooler + 18].copy_from_slice(&[0x4c, 0x04, 0xba, 0x0e]);
+    rom[DEVICES..DEVICES + 10].copy_from_slice(&[0x10, 4, 3, 2, 1, 0, 0, 0x70, 2, 0]);
+    rom[CHANNELS..CHANNELS + 4].copy_from_slice(&[0x10, 9, 5, 4]);
+    let channel = CHANNELS + 9 + 3 * 5;
+    rom[channel..channel + 4].copy_from_slice(&[1, 0, 0, 0]);
+    rom[POLICIES..POLICIES + 4].copy_from_slice(&[0x10, 4, 54, 32]);
+    let policy = POLICIES + 4 + 31 * 54;
+    rom[policy..policy + 5].copy_from_slice(&[1, 1, 2, 200, 0]);
+    rom[policy + 53] = 3;
+
+    let reference = |rom: &[u8], slot| {
+        Vbios::new(rom, 0, 0x900, 0)
+            .unwrap()
+            .gv100_fan_policy_reference_at(slot)
+    };
+    let want = Gv100FanPolicyReference {
+        policy: Gv100FanPolicyCandidate {
+            cooler_slot: 2,
+            thermal_channel_slot: Some(3),
+            sampling_period_ms: 200,
+            use_pwm: false,
+        },
+        cooler_class: 2,
+        rpm_bounds: (1100, 3770),
+    };
+    assert_eq!(reference(&rom, 31), Some(want));
+    assert_eq!(reference(&rom, 0), None);
+    assert_eq!(reference(&rom, 32), None);
+    for (field, bad) in [
+        (policy + 2, 1),     // cooler hole
+        (policy + 2, 3),     // absent cooler ordinal
+        (cooler, 1),         // PWM-only cooler for an RPM policy
+        (cooler, 3),         // unsupported cooler
+        (cooler + 15, 0xff), // reversed RPM bounds
+        (policy + 53, 2),    // channel hole
+        (policy + 53, 4),    // absent channel ordinal
+        (channel + 1, 2),    // absent thermal device
+        (channel + 2, 10),   // invalid GPU provider
+        (channel + 3, 0x80), // unsupported channel target
+    ] {
+        let saved = core::mem::replace(&mut rom[field], bad);
+        assert_eq!(reference(&rom, 31), None, "ROM byte {field:#x}");
+        rom[field] = saved;
+    }
+
+    rom[channel + 1] = 1;
+    assert_eq!(reference(&rom, 31), Some(want));
+    rom[channel + 2] = 1; // GPC SCI has only provider 0.
+    assert_eq!(reference(&rom, 31), None);
+    rom[channel + 2] = 0;
+    rom[cooler] = 1;
+    rom[policy + 1] = 0;
+    let pwm = Gv100FanPolicyReference {
+        policy: Gv100FanPolicyCandidate {
+            use_pwm: true,
+            ..want.policy
+        },
+        cooler_class: 1,
+        ..want
+    };
+    assert_eq!(reference(&rom, 31), Some(pwm));
+    rom[cooler] = 2;
+    assert_eq!(
+        reference(&rom, 31),
+        Some(Gv100FanPolicyReference {
+            cooler_class: 2,
+            ..pwm
+        })
+    );
+
+    // An unspecified channel stays unspecified even with no channel table.
+    rom[policy + 53] = 0xff;
+    rom[0x88..0x8c].fill(0);
+    assert_eq!(
+        reference(&rom, 31),
+        Some(Gv100FanPolicyReference {
+            policy: Gv100FanPolicyCandidate {
+                thermal_channel_slot: None,
+                ..pwm.policy
+            },
+            cooler_class: 2,
+            ..pwm
+        })
+    );
+}
+
+#[test]
 fn gpu_thermal_rom_preserves_group_slots_and_last_adjustment() {
     const BASE: u32 = 0x100;
     const EXPANSION: u32 = 0x20;
