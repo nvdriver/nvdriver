@@ -605,9 +605,9 @@ a new entry starts at SD-26.
   retired range (`nv_rs_hmm_devmem_dead`), and its next CPU access gets a zeroed page without a copy. The video memory
   roots under such pages stay reserved in the RM allocator while the GPU's stop is not confirmed (its DMA quarantined
   after `ga10x::end`), so no later allocation is placed where the GPU may still write; once it is confirmed they go
-  back with the next release of empty roots. A device page that such a copy still reads pins
-  the module until the stop is confirmed (`rmmod` reports it in use), and a CPU access to it fails with SIGBUS
-  meanwhile rather than faulting again.
+  back with the next release of empty roots. Every device page pins the module while it exists
+  (`rmmod` reports it in use), so a page an eviction left or such a copy still reads never reaches unloaded code; a CPU
+  access to a page such a copy still reads fails with SIGBUS until the stop is confirmed, rather than faulting again.
 - **Why:** moving such a page makes the kernel invalidate its CPU mapping, and that invalidation waits until the GPU's
   TLB invalidate is confirmed or its DMA is confirmed stopped (`nv_rs_uvm_hmm_invalidate`). The eviction holds
   `nv_rs_uvm_lock`, and at GPU removal the RM API node lock, which that confirmation (`nv_rs_uvm_hmm_gpu_quiesced`)

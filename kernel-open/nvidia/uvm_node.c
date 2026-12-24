@@ -1136,7 +1136,7 @@ struct nv_rs_hmm_block {
     u32 gpu_id;
     /* the GPU VA space (its tree's key in the fault buffer's instance table) the pages are mapped in */
     u64 va_space;
-    /* the mm the block serves, only compared (nv_rs_uvm_hmm_addr_busy, nv_rs_uvm_hmm_retire_all) */
+    /* the mm the block serves, only compared (nv_rs_uvm_hmm_addr_busy, nv_rs_uvm_hmm_retire_others) */
     const void *mm;
     struct nv_rs_hmm_notifier *notifier;
     /* the device every dma below is mapped for, NULL until the first */
@@ -2250,31 +2250,32 @@ static void nv_rs_uvm_hmm_link(struct nv_rs_hmm_block *block, u64 page, struct n
     nv_rs_hmm_devmem_set_block(devmem, vid, block);
 }
 
-/* Before the page at `addr` of `block` moves: every block over it in the mm, this one (a system page H3 mapped), of
- * another GPU or of another file on the mm, stops translating it, as stock's uvm_va_block_make_resident_copy unmaps
- * every mapped processor before the copy (uvm_va_block.c:4792-4804), the destination GPU's own mapping of the system
- * page included. The notifier skips the driver's own migration (hmm_invalidate's owner filter, uvm_hmm.c:447-449), so
- * nothing else retires them. True when every retirement is confirmed; a page whose retirement is not is held
- * (nv_rs_uvm_hmm_retire) and the caller does not copy it. Under nv_rs_uvm_lock, which keeps the handle list, and
- * nv_rs_hmm_lock. */
-static bool nv_rs_uvm_hmm_retire_all(struct nv_rs_hmm_block *block, u64 addr)
+/* Before the page at `addr` of `block` moves: every other block over it in the mm, of another GPU or of another file
+ * on the mm, stops translating it, as stock's uvm_va_block_make_resident_copy unmaps every mapped processor before the
+ * copy (uvm_va_block.c:4792-4804). The notifier skips the driver's own migration (hmm_invalidate's owner filter,
+ * uvm_hmm.c:447-449), so nothing else retires them. True when every retirement is confirmed; a page whose retirement
+ * is not is held (nv_rs_uvm_hmm_retire) and the caller does not copy it. The faulting block's own mapping of the page
+ * is the caller's (nv_rs_uvm_hmm_migrate). Under nv_rs_uvm_lock, which keeps the handle list, and nv_rs_hmm_lock. */
+static bool nv_rs_uvm_hmm_retire_others(const struct nv_rs_hmm_block *block, u64 addr)
 {
     struct nv_rs_uvm_handle *handle;
     struct nv_rs_hmm_block *b;
     u64 i = (addr >> PAGE_SHIFT) & (NV_RS_HMM_BLOCK_PAGES - 1);
-    bool confirmed = nv_rs_uvm_hmm_retire(block, i, i);
+    bool confirmed = true;
 
     list_for_each_entry(handle, &nv_rs_uvm_handles, link) {
         list_for_each_entry(b, &handle->hmm_blocks, link) {
-            if (b != block && b->mm == block->mm && addr >= b->start && addr < b->end && !nv_rs_uvm_hmm_retire(b, i, i))
+            if (b != block && b->mm == block->mm && addr >= b->start && addr < b->end &&
+                !nv_rs_uvm_hmm_retire(b, i, i))
                 confirmed = false;
         }
     }
     return confirmed;
 }
 
-/* uvm_hmm_va_block_service_locked for the page, under mmap_lock: every block's translation of it retired and confirmed
- * (nv_rs_uvm_hmm_retire_all; otherwise it stays to H3's system mapping, held), the copy to the pre-allocated device page, migrate_vma_pages, the device page linked
+/* uvm_hmm_va_block_service_locked for the page, under mmap_lock: a page this block's GPU maps already stays in system
+ * memory and H3 answers it; otherwise every other block's translation of it retired and confirmed
+ * (nv_rs_uvm_hmm_retire_others; one that is not keeps the page in system memory, held there), the copy to the pre-allocated device page, migrate_vma_pages, the device page linked
  * to the block whether or not the GPU maps it, the video page mapped on the GPU (nv_rs_uvm_hmm_resolved, which also
  * invalidates the TLB, so a system page H3 had mapped is no longer reached), and only then migrate_vma_finalize
  * (uvm_hmm_gpu_fault_finalize_and_map), so no GPU maps a released page. The RM API and UVM locks come before
@@ -2334,9 +2335,12 @@ static void nv_rs_uvm_hmm_migrate(struct nv_rs_uvm_deferred *d, bool writable)
     /* as nv_rs_uvm_hmm_map: a page whose earlier replacement is still unconfirmed is not replaced again before a TLB
      * invalidate retires that one; while it fails the page stays where it is and its fault waits for the next pass */
     nv_rs_hmm_lock();
-    /* a translation that is not confirmed gone may still take a GPU write the copy would miss: the page stays where it
-     * is, held, and H3 maps it (not -EBUSY: a kept tree's never confirms) */
-    if (!nv_rs_uvm_hmm_retire_all(block, d->addr)) {
+    /* A translation that is not confirmed gone may still take a GPU write the copy would miss: the page stays in system
+     * memory. This block's own GPU mapping of the system page (H3, perhaps with an invalidate still unconfirmed) is
+     * not retired here: an unconfirmed retire would hold the page, and H3 does not map a held page, so the fault
+     * would fail; H3 answers it instead, mapping the page where it is. Another block's that is not confirmed is held
+     * (not -EBUSY: a kept tree's never confirms). */
+    if (test_bit(page, block->mapped) || !nv_rs_uvm_hmm_retire_others(block, d->addr)) {
         nv_rs_hmm_unlock();
         mutex_unlock(&nv_rs_uvm_lock);
         nv_rs_rmapi_node_unlock();

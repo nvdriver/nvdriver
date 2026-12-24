@@ -56,7 +56,7 @@ static bool nv_rs_hmm_invalidate(struct mmu_interval_notifier *mni, const struct
     if (range->event == MMU_NOTIFY_SOFT_DIRTY || range->event == MMU_NOTIFY_RELEASE)
         return true;
     /* The driver's own migrations do not invalidate its mappings (stock hmm_invalidate, uvm_hmm.c:447-449, 615.71.09):
-     * the migration updates them itself (nv_rs_uvm_hmm_retire_all). Stock relies on the one va_block lock every
+     * the migration updates them itself (nv_rs_uvm_hmm_retire_others). Stock relies on the one va_block lock every
      * GPU's fault on the address takes; here each GPU has its own block, so the sequence still advances: a
      * nv_rs_hmm_range_fault result another block got before the page moved is retried rather than mapped (its system
      * page is released once the move completes). Never called with nv_rs_hmm_mutex held: the migrations start
@@ -378,13 +378,15 @@ static DEFINE_MUTEX(nv_rs_hmm_devmem_mutex);
 static LIST_HEAD(nv_rs_hmm_devmem_unused);
 
 /* devmem_page_free: the page's video memory goes back to its root (the root itself only through
- * nv_rs_hmm_devmem_take_empty_root, under the RM API lock). */
+ * nv_rs_hmm_devmem_take_empty_root, under the RM API lock), and the page's pin of the module goes
+ * (nv_rs_hmm_migrate_dst). */
 static void nv_rs_hmm_devmem_free(struct page *page)
 {
     struct nv_rs_hmm_devmem *devmem = container_of(page_pgmap(page), struct nv_rs_hmm_devmem, pagemap);
 
     page->zone_device_data = NULL;
     nv_rs_hmm_devmem_free_page(devmem, PFN_PHYS(page_to_pfn(page)) - devmem->pagemap.range.start);
+    module_put(THIS_MODULE);
 }
 
 #if defined(NV_RS_PAGEMAP_OPS_HAS_FOLIO_FREE)
@@ -414,8 +416,6 @@ struct nv_rs_hmm_kept {
     struct page *page;
     void *dev;
     u64 dma;
-    /* a device page: the module is pinned while it is kept (nv_rs_hmm_keep_record) */
-    bool pinned;
 };
 static LIST_HEAD(nv_rs_hmm_kept_list);
 static DEFINE_SPINLOCK(nv_rs_hmm_kept_lock);
@@ -430,18 +430,13 @@ static struct nv_rs_hmm_kept *nv_rs_hmm_keep_reserve(void)
 
 /* `page`'s reference (the caller's), and `dma` on `dev`, pass to the reserved record `k`. Called under the RM API node
  * lock, which GPU teardown holds while it confirms the GPU stopped (nv_rs_uvm_hmm_gpu_quiesced): the record is in the
- * list before that release can run. A kept device page stays in the CPU page tables (its copy back was not confirmed)
- * and its pagemap's ops are this module's: the module is pinned until the record goes, so a later CPU fault on it, or
- * its page_free, never runs unloaded code. */
+ * list before that release can run. */
 static void nv_rs_hmm_keep_record(struct nv_rs_hmm_kept *k, u32 gpu_id, struct page *page, void *dev, u64 dma)
 {
     k->gpu_id = gpu_id;
     k->page = page;
     k->dev = dev;
     k->dma = dma;
-    k->pinned = page && is_device_private_page(page);
-    if (k->pinned)
-        __module_get(THIS_MODULE);
     spin_lock(&nv_rs_hmm_kept_lock);
     list_add_tail(&k->link, &nv_rs_hmm_kept_list);
     spin_unlock(&nv_rs_hmm_kept_lock);
@@ -471,8 +466,6 @@ void nv_rs_hmm_kept_release(u32 gpu_id)
             nv_rs_hmm_dma_unmap(k->dev, k->dma);
         if (k->page)
             put_page(k->page);
-        if (k->pinned)
-            module_put(THIS_MODULE);
         kfree(k);
     }
 }
@@ -842,8 +835,8 @@ bool nv_rs_hmm_devmem_take_empty_root(struct nv_rs_hmm_devmem *devmem, u64 *offs
     return true;
 }
 
-/* uvm_devmem_exit, at module unload: every GPU has given its range back. No record keeps a device page here: each one
- * pins the module (nv_rs_hmm_keep_record), so memunmap_pages does not wait for a reference that never goes. */
+/* uvm_devmem_exit, at module unload: every GPU has given its range back. No device page exists here: each one pins
+ * the module (nv_rs_hmm_migrate_dst), so memunmap_pages does not wait for a reference that never goes. */
 void nv_rs_hmm_devmem_exit(void)
 {
     struct nv_rs_hmm_devmem *devmem, *next;
@@ -996,7 +989,10 @@ bool nv_rs_hmm_migrate_reserve_keep(struct nv_rs_hmm_migration *m)
 }
 
 /* fill_dst_pfn (uvm_hmm.c:2121-2176): the destination is the device page at video memory `offset` of `devmem`, from
- * nv_rs_hmm_devmem_alloc_page. If the kernel does not migrate it, migrate_vma_finalize frees it (page_free). */
+ * nv_rs_hmm_devmem_alloc_page. If the kernel does not migrate it, migrate_vma_finalize frees it (page_free). Each
+ * device page pins the module from here until its page_free: its pagemap's ops (migrate_to_ram, page_free) are this
+ * module's, and a page a CPU page table or a kept record still holds (an eviction that did not finish, a copy never
+ * confirmed) must never reach unloaded code; rmmod reports the module in use meanwhile. */
 void nv_rs_hmm_migrate_dst(struct nv_rs_hmm_migration *m, struct nv_rs_hmm_devmem *devmem, u64 offset)
 {
     struct page *dpage = pfn_to_page(nv_rs_hmm_devmem_pfn(devmem, offset));
@@ -1006,6 +1002,7 @@ void nv_rs_hmm_migrate_dst(struct nv_rs_hmm_migration *m, struct nv_rs_hmm_devme
 #else
     zone_device_page_init(dpage);
 #endif
+    __module_get(THIS_MODULE);
     m->dst = migrate_pfn(page_to_pfn(dpage));
 }
 
