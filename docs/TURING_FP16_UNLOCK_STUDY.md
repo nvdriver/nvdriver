@@ -15,8 +15,9 @@ accumulation (FP16->FP32) on Turing?
 Not through the normal RM-control driver interface. The community unlock is a
 **pre-driver** hardware-state change performed before the GPU driver binds: it runs
 NVIDIA-signed firmware through the falcon/booter flow and writes protected speed
-selectors (and releases an ACR mutex). `nvdriver`'s clean-room surface (GSP-RM and
-public RM controls) exposes no such control, and bundling a third-party signed
+selectors (and releases an ACR mutex). The RM controls (GSP-RM and
+public) expose no such control. The only related path in `nvdriver` is the default-off
+`unlock_ada_tensor` parameter described below, and bundling a third-party signed
 payload mechanism inside the driver would conflict with the project's clean-room and
 no-bundled-payload rules. Any new opt-in path would need separate design review and
 explicit user approval.
@@ -96,6 +97,11 @@ a dedicated test card in a VFIO guest only, with fan 98-100 %, `-pm 1`, `-pl 220
 (220 W on the test card), abort at >= 90 C or `(GPU Slowdown Temp - 2 C)` if
 lower, or on any thermal/HW slowdown event, Xid, CUDA error or hang; 83-89 C is
 logged, and counts as normal only while it is below that abort temperature.
+
+Step 0, before anything else: read the line `pre-GSP tensor speed-select probe (rate, plm, ss0, readout)`
+that `nvdriver` logs at load. It only reads registers. The half-rate limit is known from GeForce boards,
+and the test card is a Quadro, which may already run at full rate. If the line reports full rate, record
+that and stop: there is nothing to unlock.
 
 Before step 1, in this order:
 
