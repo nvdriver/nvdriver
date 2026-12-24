@@ -2041,8 +2041,8 @@ impl WhileLoaded for Inner<'_> {
         if unloaded.ran || unloaded.fallback {
             *falcon = acr_unload::PmuFalcon::default();
         }
-        // Whether the PMU is known stopped: its Unload detached it, or the
-        // reset sequence below returns 0.
+        // This path still treats normal detach as stopped. For the reset
+        // fallback, the reset sequence must have observed completion.
         let mut pmu_stopped = unloaded.ran && unloaded.detached && !unloaded.reset;
         if unloaded.reset {
             // `_nv052253rm` with the ACR level's services, then the
@@ -2051,12 +2051,12 @@ impl WhileLoaded for Inner<'_> {
             acr_bringup::unload_inputs(prepared, &mut unload);
             // Written completely by `unload_inputs`.
             let unload = unsafe { unload.assume_init_ref() };
-            let status = acr_unload::pmu_reset_sequence(io, falcon, unload);
-            pmu_stopped = status == Ok(NvStatus::OK);
+            let result = acr_unload::pmu_reset_sequence(io, falcon, unload);
+            pmu_stopped = result.as_ref().is_ok_and(|reset| reset.reset_confirmed);
             notes.note(
                 NOTE_RESET,
-                match status {
-                    Ok(status) => status.0,
+                match result {
+                    Ok(reset) => reset.status.0,
                     Err(_) => 0x8000_0000,
                 },
             );
@@ -5937,7 +5937,7 @@ fn pmu_unload_step(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) ->
 ///
 /// (Review finding F2.) The two allocations are mapped in the PMU's address
 /// space. They are freed here only when the PMU is known stopped
-/// (`pmu_stopped`: detached by its Unload, or the reset sequence returned 0)
+/// (`pmu_stopped`: detached by its Unload, or its fallback reset was confirmed)
 /// and every unmapping and the release of the space completed. Otherwise
 /// they stay allocated in the ACR level's DMA context, whose cleanup frees
 /// them once bus mastering is confirmed off, or reports the leak.
