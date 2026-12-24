@@ -135,6 +135,11 @@ static long read_power_cap(void)
     return rc ? rc : val;
 }
 
+static int read_volt(long *mv)
+{
+    return nv_rs_hwmon_read(&mock_dev, hwmon_in, hwmon_in_input, 0, mv);
+}
+
 static void sample_temp(int mc)
 {
     memset(&mock_sample, 0, sizeof(mock_sample));
@@ -237,6 +242,55 @@ static void test_partial_sample_without_temperature(void)
     mock_jiffies += 1000;
     sample_temp(41000);
     CHECK(read_temp() == 41000, "temperature recovers");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
+static void test_invalidated_voltage_is_gone_at_once(void)
+{
+    struct nv_rs_hwmon_sample m;
+    long volt = 0;
+
+    reset_slot();
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 6) == 0, "register");
+    memset(&m, 0, sizeof(m));
+    m.temp_mc = 40000;
+    m.volt_mv = 825;
+    m.valid_mask = NV_RS_HWMON_VALID_TEMP | NV_RS_HWMON_VALID_VOLT;
+    nv_rs_hwmon_update_sample(6, &m);
+    CHECK(read_volt(&volt) == 0 && volt == 825, "published voltage");
+    nv_rs_hwmon_invalidate_volt(6);
+    CHECK(read_volt(&volt) == -ENODATA, "invalidated voltage is gone without waiting");
+    CHECK(read_temp() == 40000, "other channels stay");
+    m.volt_mv = 718;
+    nv_rs_hwmon_update_sample(6, &m);
+    CHECK(read_volt(&volt) == 0 && volt == 718, "a voltage published later shows");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+}
+
+static void invalidate_volt_during_poll(void)
+{
+    nv_rs_hwmon_invalidate_volt(7);
+}
+
+static void test_poll_does_not_restore_an_invalidated_voltage(void)
+{
+    long volt = 0;
+
+    reset_slot();
+    mock_sample.volt_mv = 825;
+    mock_sample.valid_mask |= NV_RS_HWMON_VALID_VOLT;
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 7) == 0, "register");
+    mock_on_poll = invalidate_volt_during_poll;
+    mock_jiffies += 1000;
+    CHECK(read_volt(&volt) == -ENODATA, "a poll in flight does not bring the voltage back");
+    mock_on_poll = NULL;
+    mock_jiffies += 1000;
+    CHECK(read_volt(&volt) == 0 && volt == 825, "the next poll does");
+    mock_jiffies += 1000;
+    sample_temp(41000);
+    CHECK(read_volt(&volt) == -ENODATA, "a poll without a voltage clears it");
     nv_rs_hwmon_unregister_dev(&mock_dev);
 }
 
@@ -1821,6 +1875,7 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_update_fan(77, NV_RS_HWMON_FAN_VALID_PWM | NV_RS_HWMON_FAN_VALID_RPM, 64, 1200);
     nv_rs_hwmon_update_sample(77, &m);
     nv_rs_hwmon_mark_polled(77);
+    nv_rs_hwmon_invalidate_volt(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
     nv_rs_hwmon_unregister_dev(&mock_dev);
     CHECK(nv_rs_hwmon_register(NULL) == 0, "disabled pci register succeeds as no-op");
@@ -1837,6 +1892,8 @@ int main(void)
     test_first_read_error_and_recovery();
     test_repeated_read_errors();
     test_partial_sample_without_temperature();
+    test_invalidated_voltage_is_gone_at_once();
+    test_poll_does_not_restore_an_invalidated_voltage();
     test_passive_mirror_expiry();
     test_cold_retry_throttling();
     test_concurrent_mirror_beats_failed_poll();
