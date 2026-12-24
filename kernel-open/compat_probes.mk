@@ -50,7 +50,7 @@ ccflags-y += -DNV_RS_PIN_USER_PAGES_HAS_VMAS
 endif
 
 # get_user_pages_remote() lost its `vmas` argument in 6.5 (stock conftest: get_user_pages_remote)
-ifeq ($(shell grep -A3 'long get_user_pages_remote(struct mm_struct .mm' $(srctree)/include/linux/mm.h 2>/dev/null | grep -q 'vm_area_struct' && echo y),y)
+ifeq ($(shell grep -A3 'long get_user_pages_remote.struct mm_struct .mm' $(srctree)/include/linux/mm.h 2>/dev/null | grep -q 'vm_area_struct' && echo y),y)
 ccflags-y += -DNV_RS_GUP_REMOTE_HAS_VMAS
 endif
 
