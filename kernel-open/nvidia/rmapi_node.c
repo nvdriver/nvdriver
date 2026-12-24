@@ -13257,6 +13257,7 @@ static void nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost)
 {
     struct pci_dev *pdev = NULL;
     unsigned long flags;
+    bool complete = true;
     int i;
 
     mutex_lock(&nv_rs_dyn_bar1_revoke_lock);
@@ -13275,14 +13276,28 @@ static void nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost)
     }
     spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
     mutex_unlock(&nv_rs_dyn_bar1_lock);
-    nv_rs_rmapi_revoke_dyn_bar1_matching_locked(false, gpu_id, 0, false, -1, 0);
     mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
-    nv_rs_notify_modeset_bar1_revoke(gpu_id);
-    if (pdev) {
-        nv_rs_dmabuf_revoke_dyn_bar1(pdev);
-        nv_rs_dmabuf_flush_unpins();
-        pci_dev_put(pdev);
+    /* Drain the dma-buf importers before the window's own mappings go away. Admission is
+     * already closed above, so one scan still finds every export; an importer that stays
+     * active past the drain bound keeps the window (its export keeps the BAR1 placement
+     * and pins) and the retirement is reported incomplete instead of blocking the runtime
+     * worker, and with it PM suspend, indefinitely. A later revoke or the importer's
+     * release completes it. */
+    if (pdev)
+        complete = nv_rs_dmabuf_revoke_dyn_bar1(pdev);
+    if (complete) {
+        mutex_lock(&nv_rs_dyn_bar1_revoke_lock);
+        nv_rs_rmapi_revoke_dyn_bar1_matching_locked(false, gpu_id, 0, false, -1, 0);
+        mutex_unlock(&nv_rs_dyn_bar1_revoke_lock);
+        if (pdev)
+            nv_rs_dmabuf_flush_unpins();
+    } else {
+        pr_err("nvidia_rs: gpu %u: dynamic BAR1 window retained: dma-buf retirement incomplete at runtime stop\n",
+               gpu_id);
     }
+    nv_rs_notify_modeset_bar1_revoke(gpu_id);
+    if (pdev)
+        pci_dev_put(pdev);
 }
 
 static void nv_rs_rmapi_revoke_gpu_dyn_bar1(int minor, unsigned int generation, u32 gpu_id)
