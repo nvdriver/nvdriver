@@ -9,6 +9,15 @@ along the way. Host identifiers redacted.
 
 Both GA102s on bare metal, stock `nvidia` blacklisted at boot (`module_blacklist`), NV4 bridge attached, explicit `pci_target=0000:0b:00.0,0000:0c:00.0` override (module default `*`), all other module parameters default. Both GPUs bring up GSP-RM 580 (`GSP-RM up` 0b / 0c), `nvidia-smi` lists both (`580.178.04`, 24576 MiB, BDF `0B` / `0C`), and the in-tree CUDA smoke suite passes (`GA10X_CUDA_SMOKE_PASS`: vec-add, atomics, pinned host async, UVM managed, CUDA graph, CUDA VMM, two-process). Peer path: despite the attached NV4 bridge, `can_access_peer` is 0 both ways (all P2P attributes 0) and peer copies run at 6.27–6.34 GB/s — about half the same run's 13.47/13.56 GB/s H2D/D2H controls, i.e. host-staged — against the same pair's stock NV4 baseline of 52.8 / 44–48 GB/s; D2D control 396.7/418.8 GB/s, every row `VERIFY_OK`. No NVIDIA Xid/Oops; PyTorch/NCCL, display and suspend not tested. Capability-off cause split (translating IOMMU vs NVLink training) is open; `iommu=pt` is the next test.
 
+## GeForce RTX 3060 12 GB (GA104, `10de:2487`), VFIO guest, CachyOS kernel 7.3.8 with clang and IBT (`580.196.07` GSP-RM, bare `master` `a7f991b7`) — [full report](FIELD-REPORT-rtx-3060-ga104-vfio.md)
+
+nvdriver and the stock open modules 580.196.07 ran one after the other in the same VM. GSP-RM boots through the bundled
+Ga10x booters, `ga10x_cuda_smoke.py` passes 7 of 7 on both drivers and `rmmod` is clean. The aligned ioctl statuses match
+stock for `nvidia-smi -L` (38 of 38), `nvidia-smi` (94 of 96) and `cuda_basic.py` (576 of 576); that rate does not cover
+the RM statuses embedded in UVM calls. The report lists the payloads that differ, among them the boot-master flag, the
+InfoROM ECC answers and the GR context buffer size, without a root cause. There is no HMM, and CUDA sees 9 MiB less VRAM.
+Display and graphics were not tested.
+
 ## NVIDIA CMP 50HX (TU102-100, 10 GiB, 64 MiB BAR1), CachyOS kernel 7.3.9 (`580.178.04` GSP-RM; bare `master` and #1858) — [full report](FIELD-REPORT-cmp-50hx-tu102.md)
 
 On bare `master` `f0d31766` the R580 firmware boots GSP-RM in 1.19 s and `bar1_identity()` then fails with EINVAL (-22),
@@ -20,6 +29,12 @@ loopback check passes (`6a102b1a` / `51de0ba1`); session open,
 (`cuInit` 0, `cuCtxCreate_v2` 0) and the in-tree CUDA Parity Suite (`passed: true`, 37/37 checks; all 25 digests equal to stock `620.85.02`, three identical repeats), the in-tree multi-thread stress/leak test (JSON identical to stock) and `nvidia-smi`/`nvidia-smi -q` (telemetry gaps noted: temperature/power-draw/max-clocks `Invalid Argument`, hwmon `nvdriver`) all pass,
 teardown is clean (`rmmod` rc=0, no Xid) and stock `620.85.02` restores.
 The card's compute speed-select lock was released before boot by a community EFI unlock (outside nvdriver).
+
+## GeForce RTX 3070 LHR (GA104, `10de:2488`, 8 GiB), VFIO guest, Ubuntu kernel 7.0.0-48 (`580.196.07` GSP-RM) — [full report](../reports/rtx-3070-lhr-vfio-cuda-smoke-2026-12-14.md)
+
+Stock 580.196.07 and nvdriver ran in separate guests on the same card. Both pass `ga10x_cuda_smoke.py` and unload cleanly.
+A 9B model in Ollama gives identical output bytes on both, with a median warm generation of 71.18 tokens/s on stock and
+70.83 on nvdriver (three short runs each). Graphics, display, video engines, long runs and cold POST were not tested.
 
 ## Tesla V100-SXM2-32GB, stock driver baseline (575.57.08), kernel 6.12.113 — [full report](FIELD-REPORT-v100-sxm2-stock-baseline.md)
 
