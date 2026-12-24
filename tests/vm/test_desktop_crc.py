@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 if __package__:
     from .cc_helper import cc_cmd, run_probe
@@ -75,7 +76,36 @@ int main(int argc, char **argv)
 """
 
 
+def _run_probe_unchecked(
+    probe: Path,
+    args: tuple[str, ...],
+    case_name: str,
+    *,
+    cwd: str,
+    timeout: float = 15,
+    capture_output: bool = False,
+    text: bool = False,
+) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            [str(probe), *args],
+            cwd=cwd,
+            timeout=timeout,
+            capture_output=capture_output,
+            text=text,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(f"{case_name} probe timed out after {timeout}s") from exc
+
+
 class DesktopCrcTests(unittest.TestCase):
+    def test_unchecked_probe_timeout_names_case_and_budget(self):
+        with mock.patch.object(
+            subprocess, "run", side_effect=subprocess.TimeoutExpired(["probe"], 15)
+        ):
+            with self.assertRaisesRegex(AssertionError, r"desktop_crc\[demo\] probe timed out after 15s"):
+                _run_probe_unchecked(Path("probe"), ("1",), "desktop_crc[demo]", cwd=".")
+
     def test_crc_results(self):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "crc-test"
@@ -96,11 +126,8 @@ class DesktopCrcTests(unittest.TestCase):
             ]
             for name, gpu, valid_errors, missing_errors, expected in cases:
                 with self.subTest(name=name):
-                    args = (gpu, *valid_errors, *missing_errors)
-                    try:
-                        result = subprocess.run([str(binary), *map(str, args)], cwd=tmp, timeout=15)
-                    except subprocess.TimeoutExpired as exc:
-                        raise AssertionError(f"desktop_crc[{name}] probe timed out after 15s") from exc
+                    args = tuple(map(str, (gpu, *valid_errors, *missing_errors)))
+                    result = _run_probe_unchecked(binary, args, f"desktop_crc[{name}]", cwd=tmp)
                     self.assertEqual(result.returncode, expected)
 
     def test_c_contract_fixtures(self):
@@ -125,13 +152,14 @@ class DesktopCrcTests(unittest.TestCase):
                 cwd=ROOT, check=True,
             )
             # /dev/null is char major 1, not DRM major 226 -> refused before open() with JSON
-            try:
-                cp = subprocess.run(
-                    [str(smoke_exe), "--card", "/dev/null"],
-                    cwd=tmp, capture_output=True, text=True, timeout=15,
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise AssertionError("desktop_drm_smoke[/dev/null] probe timed out after 15s") from exc
+            cp = _run_probe_unchecked(
+                smoke_exe,
+                ("--card", "/dev/null"),
+                "desktop_drm_smoke[/dev/null]",
+                cwd=tmp,
+                capture_output=True,
+                text=True,
+            )
             self.assertEqual(cp.returncode, 1)
             self.assertIn("not a DRM character device", cp.stderr)
             self.assertIn('"nvkms_skipped": false', cp.stdout)
