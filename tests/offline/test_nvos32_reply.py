@@ -26,7 +26,7 @@ class DescriptorReply(unittest.TestCase):
     def test_copy_across_pages_and_partial_pin(self):
         text = SOURCE.read_text()
         begin = text.index("struct nv_rs_desc_reply {")
-        end = text.index("static long nv_rs_rmapi_ioctl(", begin)
+        end = text.index("\n}\n", text.index("static bool nv_rs_desc_reply_copy(", begin)) + 3
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "reply"
             subprocess.run(
