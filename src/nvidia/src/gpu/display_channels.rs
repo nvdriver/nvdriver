@@ -121,9 +121,14 @@ impl DispChannelClass {
                 Ok(Self::CursorImm)
             }
             0x917b => Ok(Self::OverlayImm),
-            0x927c => Ok(Self::Base),
-            0x947d | 0x957d | 0x977d | 0x987d | 0xc37d | 0xc57d | 0xc67d | 0xc77d | 0xc97d
-            | 0xca7d | 0xcb7d | 0xcc7d => Ok(Self::Core),
+            // 0x917c is Kepler's Base/Window class (470.256.02 `_nv028833rm`
+            // maps it to the same enum value as 0x927c).
+            0x917c | 0x927c => Ok(Self::Base),
+            // 0x917d is Kepler's Core class (470.256.02 `_nv028833rm`). 580's
+            // `_nv040104rm` never sees it because 580 drops Kepler, so adding
+            // it does not change any 580-supported mapping.
+            0x917d | 0x947d | 0x957d | 0x977d | 0x987d | 0xc37d | 0xc57d | 0xc67d | 0xc77d
+            | 0xc97d | 0xca7d | 0xcb7d | 0xcc7d => Ok(Self::Core),
             0x917e => Ok(Self::Overlay),
             0xc37b | 0xc57b | 0xc67b | 0xc97b | 0xca7b | 0xcb7b | 0xcc7b => Ok(Self::WindowImm),
             0xc37e | 0xc57e | 0xc67e | 0xc97e | 0xca7e | 0xcb7e | 0xcc7e => Ok(Self::Window),
@@ -254,12 +259,10 @@ pub const fn nvdisp_user_area(class: DispChannelClass, channel_num: u32) -> Disp
 /// at `0x6f0000`.
 pub const fn disp_sf_user_area(family: ArchFamily) -> DispUserArea {
     let offset = match family {
-        ArchFamily::Kepler => {
-            // Kepler's class is metadata only.  No local allocation path
-            // accepts it yet, so fail closed if this helper is reached.
-            return DispUserArea { offset: 0, size: 0 };
-        }
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+        // Kepler GK10x shares the EVO (`dispAllocChannel_v02_01`) display path
+        // with Maxwell/Pascal; 470.256.02 `.text` contains only the EVO variant
+        // for these parts (not `dispAllocChannel_v03_00` NVDisplay).
+        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
             regs::NV_UDISP_EVO_SFUSER_BASE
         }
         ArchFamily::Volta
@@ -1754,7 +1757,8 @@ pub const fn disp_channel_mem_size(rm_class: u32) -> u32 {
         rm_class,
         // DispSfUser and DispCapabilities NvDisplay classes: NVKMS maps one page of
         // each to read the capability/ARM bits (`_nv003154kms+0x330` maps 0xc373/0xc673).
-        0x9471
+        0x9171
+            | 0x9471
             | 0x9571
             | 0xc371
             | 0xc671
@@ -2333,15 +2337,25 @@ impl DisplayEngineState {
         }
 
         let (ch_num, area) = if let Ok(cls) = DispChannelClass::from_rm_class(rm_class) {
+            // Kepler is pre-NVDisplay: 470.256.02 installs the EVO numbering
+            // (`_nv028822rm`, vtable +0x1a8) for every family word that is not
+            // an NVDisplay part, and its `.text` has only
+            // `dispAllocChannel_v02_01`, never `v03_00`. Treating Kepler as
+            // NVDisplay would route 0x917c/0x917d through
+            // `nvdisp_v0300_channel_num`, which rejects Base/Overlay and puts
+            // Core at an NvDisplay user-area offset instead of 0x640000.
             let is_nvdisp = !matches!(
                 self.family,
-                ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal
+                ArchFamily::Kepler
+                    | ArchFamily::Maxwell1
+                    | ArchFamily::Maxwell2
+                    | ArchFamily::Pascal
             );
             // The legacy EVO channel classes keep EVO numbering on every family: NVKMS
             // allocates 0x927c base channels per head even on NvDisplay
             // (`_nv003145kms+0x6e` loops `dev+0x25c` heads), while the NvDisplay
             // numbering rule (`_nv025217rm`) rejects that class.
-            let is_evo_class = matches!(rm_class, 0x917a | 0x917b | 0x917e | 0x927c);
+            let is_evo_class = matches!(rm_class, 0x917a | 0x917b | 0x917c | 0x917e | 0x927c);
             if is_nvdisp && !is_evo_class {
                 let hmask = if self.active_head_mask != 0 {
                     self.active_head_mask
@@ -2364,7 +2378,10 @@ impl DisplayEngineState {
             }
         } else if matches!(
             rm_class,
-            0x9471 | 0x9571 | 0xc371 | 0xc671 | 0xc771 | 0xc971 | 0xca71 | 0xcb71
+            // 0x9171 = Kepler (GK107) DispSfUser, 470.256.02 registration table
+            // (`{class=0x9171, paramSize=0, flag=0}`); shares the EVO SFUSER
+            // window at 0x690000 (see `disp_sf_user_area`).
+            0x9171 | 0x9471 | 0x9571 | 0xc371 | 0xc671 | 0xc771 | 0xc971 | 0xca71 | 0xcb71
         ) {
             (0, disp_sf_user_area(self.family))
         } else {
@@ -3779,6 +3796,10 @@ mod tests {
             Ok(DispChannelClass::OverlayImm)
         );
         assert_eq!(
+            DispChannelClass::from_rm_class(0x917c),
+            Ok(DispChannelClass::Base)
+        );
+        assert_eq!(
             DispChannelClass::from_rm_class(0x927c),
             Ok(DispChannelClass::Base)
         );
@@ -3868,6 +3889,35 @@ mod tests {
                 size: 0x1000
             }
         );
+
+        // GK107 (Kepler) is pre-NVDisplay: its Core/Base/WindowImm/Cursor/Overlay
+        // channels must take EVO v02_05 numbering and the EVO user areas, not
+        // the NvDisplay ones (`_nv028822rm` + `_nv028825rm`/`_nv028831rm`).
+        let mut kepler = DisplayEngineState::new_headless();
+        kepler.configure_display(ArchFamily::Kepler, 4, 0xff, 0, &[]);
+        let core = kepler.alloc_object_for(1, 0x3001, 0x917d, 0, 0).unwrap();
+        assert_eq!(core.channel_num, 0);
+        assert_eq!(
+            (core.user_area_offset, core.user_area_size),
+            (0x640000, 0x1000)
+        );
+        let base = kepler.alloc_object_for(1, 0x3002, 0x917c, 0, 0).unwrap();
+        assert_eq!(base.channel_num, 1);
+        let win_imm = kepler.alloc_object_for(1, 0x3003, 0x917b, 0, 0).unwrap();
+        assert_eq!(win_imm.channel_num, 0x0d);
+        let cursor = kepler.alloc_object_for(1, 0x3004, 0x917a, 0, 0).unwrap();
+        assert_eq!(cursor.channel_num, 0x11);
+        let overlay = kepler.alloc_object_for(1, 0x3005, 0x917e, 0, 0).unwrap();
+        assert_eq!(overlay.channel_num, 5);
+        let sf_user = kepler.alloc_object_for(1, 0x3006, 0x9171, 0, 0).unwrap();
+        assert_eq!(
+            (sf_user.user_area_offset, sf_user.user_area_size),
+            (0x690000, 0x1000)
+        );
+        // DispCommon has no channel and no user area, but must be allocatable.
+        let common = kepler.alloc_object_for(1, 0x3007, 0x9170, 0, 0).unwrap();
+        assert_eq!(common.channel_num, 0);
+        assert_eq!((common.user_area_offset, common.user_area_size), (0, 0));
 
         assert_eq!(
             nvdisp_v0300_channel_num(DispChannelClass::Core, 0, 0xf, 0xff),
@@ -4695,6 +4745,7 @@ mod tests {
         assert_eq!(disp_channel_mem_size(0xc67d), DISP_CHANNEL_MEM_SIZE);
         assert_eq!(disp_channel_mem_size(0x917a), DISP_CHANNEL_MEM_SIZE);
         assert_eq!(disp_channel_mem_size(0xc77f), DISP_CHANNEL_MEM_SIZE);
+        assert_eq!(disp_channel_mem_size(0x9171), DISP_CAPS_PAGE_SIZE);
         assert_eq!(disp_channel_mem_size(NV04_DISPLAY_COMMON), 0);
         assert_eq!(disp_channel_mem_size(NVC372_DISPLAY_SW), 0);
         assert_eq!(disp_channel_mem_size(0xc670), 0);

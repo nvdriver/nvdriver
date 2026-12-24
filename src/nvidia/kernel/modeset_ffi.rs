@@ -159,8 +159,34 @@ pub(crate) unsafe fn configure_live_display(boot0: u32, opt_display_fuse: u32) {
             return;
         }
         let family = arch_family_from_boot0(boot0);
-        // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
-        disp_mut().configure_display(family, 4, 0xff, 0x0f, &[]);
+        // Kepler connector discovery (VBIOS DCB + DDC/AUX EDID) is not ported
+        // yet, so report no connected displays. `nvidia_rs_modeset.ko`'s
+        // `kms_query_connectors` then takes its `virtual_display` fallback
+        // (default on): one DP connector backed by `nv_rs_virtual_edid`, which
+        // is what gives the DRM device a mode so `fbdev=1` can create
+        // `/dev/fb0`. Replace the zero mask with the DCB/EDID read when the
+        // Kepler display-engine write path lands; until then claiming the
+        // standard 0x0f mask would expose four connectors that can never
+        // produce a mode.
+        let kepler = matches!(family, nv_rs_core::gpu::chip_arch::ArchFamily::Kepler);
+        let disp = disp_mut();
+        // `DISP_ENGINE` is shared across GPUs; a Kepler GPU's zero connected mask
+        // is only for a Kepler-only host. On a mixed host, skip the zero write
+        // when another display-capable GPU is already configured so that GPU's
+        // connected displays are not reported as absent.
+        if kepler
+            && disp.num_heads != 0
+            && !matches!(disp.family, nv_rs_core::gpu::chip_arch::ArchFamily::Kepler)
+        {
+            return;
+        }
+        let connected = if kepler {
+            0
+        } else {
+            // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
+            0x0f
+        };
+        disp.configure_display(family, 4, 0xff, connected, &[]);
     }
 }
 
@@ -1172,6 +1198,40 @@ pub struct NvRsKmsGpuCaps {
     pub bar1_phys: u64,
     pub bar1_size: u64,
     pub os_device_ptr: usize,
+    /// Inclusive last usable VRAM byte (`nvkm` `ram_user - 1` equivalent) for
+    /// the whole-VRAM display ctxdma the pre-GSP Kepler path builds.
+    pub vram_user_last: u64,
+}
+
+/// Legacy 88-byte prefix of `NvRsKmsGpuCaps` exposed by the unversioned
+/// `nv_rs_modeset_query_gpu_caps` export. Older `nvidia_rs_modeset.ko`
+/// modules built before `vram_user_last` was appended must keep receiving
+/// exactly this layout so the query cannot write past their stack object.
+#[repr(C)]
+struct NvRsKmsGpuCapsLegacy {
+    gpu_id: u32,
+    boot0: u32,
+    arch_family: u32,
+    display_present: u8,
+    is_gsp_rm: u8,
+    max_heads: u8,
+    max_sors: u8,
+    max_windows: u8,
+    generic_page_kind: u8,
+    page_kind_generation: u8,
+    sector_layout: u8,
+    disp_class: u32,
+    sf_user_class: u32,
+    core_channel_class: u32,
+    window_channel_class: u32,
+    window_imm_channel_class: u32,
+    cursor_channel_class: u32,
+    rm_abi_flags: u32,
+    bar0_phys: u64,
+    bar0_size: u64,
+    bar1_phys: u64,
+    bar1_size: u64,
+    os_device_ptr: usize,
 }
 
 #[inline(always)]
@@ -1186,84 +1246,217 @@ fn has_live_gsp_display() -> bool {
     }
 }
 
-/// Queries live display, class, BAR, and tiling capabilities for `gpu_id`.
-/// Returns `0` on success, `-19` (`-ENODEV`) if `gpu_id` is unknown, or `-22` (`-EINVAL`).
-#[unsafe(no_mangle)]
-#[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
-    gpu_id: u32,
-    out: *mut NvRsKmsGpuCaps,
-) -> i32 {
-    unsafe {
-        if out.is_null() {
-            return -22;
-        }
+fn query_gpu_caps(gpu_id: u32) -> Option<NvRsKmsGpuCaps> {
+    // SAFETY: the lock guards serialize the GPU registry and RM API node
+    // facts; both reads are bounded by those guards and return owned copies.
+    let (info, hw_facts) = unsafe {
         let _guard = LockGuard::acquire();
-        let Some(info) = reg_mut().gpu_info(gpu_id) else {
-            return -19;
-        };
+        let info = reg_mut().gpu_info(gpu_id)?;
         let hw_facts = {
             let _node_guard = RmapiNodeLockGuard::acquire();
             crate::rmapi_node::query_gpu_hw_facts(gpu_id)
         };
-        let Some((boot0, opt_display_fuse, bar0, bar0_size, bar1, bar1_size, uses_gsp)) = hw_facts
-        else {
+        (info, hw_facts)
+    };
+    let (
+        boot0,
+        opt_display_fuse,
+        bar0,
+        bar0_size,
+        bar1,
+        bar1_size,
+        uses_gsp,
+        vram_user_last,
+    ) = hw_facts?;
+    use nv_rs_core::gpu::chip_arch::ArchFamily;
+    let arch_id = (boot0 >> 20) & 0x1ff;
+    let boot42_arch = (arch_id & 0x1f0) >> 4;
+    let boot42_impl = arch_id & 0xf;
+    let family = arch_family_from_boot0(boot0);
+    let prof = DisplayProfile::for_chip(family, boot42_arch, boot42_impl);
+    let is_turing_plus = matches!(
+        family,
+        ArchFamily::Turing
+            | ArchFamily::Ampere
+            | ArchFamily::Hopper
+            | ArchFamily::Ada
+            | ArchFamily::Blackwell1
+            | ArchFamily::Blackwell2
+            | ArchFamily::Rubin
+    );
+    // Turing+ desktop GOB page kind is 0x06 (gen 2, sector_layout 1); Maxwell–Volta is 0xfe (gen 0).
+    let (generic_page_kind, page_kind_generation) = if is_turing_plus {
+        (0x06u8, 2u8)
+    } else {
+        (0xfeu8, 0u8)
+    };
+    let display_present = u8::from((opt_display_fuse & 1) == 0);
+    Some(NvRsKmsGpuCaps {
+        gpu_id,
+        boot0,
+        arch_family: arch_id,
+        display_present,
+        is_gsp_rm: u8::from(uses_gsp || is_turing_plus),
+        max_heads: prof.max_heads,
+        max_sors: prof.max_sors,
+        max_windows: prof.max_windows,
+        generic_page_kind,
+        page_kind_generation,
+        sector_layout: 1,
+        disp_class: prof.disp_class,
+        sf_user_class: prof.sf_user_class,
+        core_channel_class: prof.core_channel_class,
+        window_channel_class: prof.window_channel_class,
+        window_imm_channel_class: prof.window_imm_channel_class,
+        cursor_channel_class: prof.cursor_channel_class,
+        rm_abi_flags: if nv_rs_core::rmapi::abi::current() == nv_rs_core::rmapi::abi::Abi::Gmc {
+            NV_RS_KMS_ABI_FLAG_GMC
+        } else {
+            0
+        },
+        bar0_phys: bar0,
+        bar0_size,
+        bar1_phys: bar1,
+        bar1_size,
+        os_device_ptr: info.os_device_ptr,
+        vram_user_last,
+    })
+}
+
+/// Legacy capability query: fills only the 88-byte record older
+/// `nvidia_rs_modeset.ko` modules compile. Returns `0` on success, `-19`
+/// (`-ENODEV`) if `gpu_id` is unknown, or `-22` (`-EINVAL`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
+    gpu_id: u32,
+    out: *mut core::ffi::c_void,
+) -> i32 {
+    // SAFETY: the C caller passes a non-null writable buffer of the legacy
+    // 88-byte `NvRsKmsGpuCapsLegacy` layout; `ptr::write` initializes it.
+    unsafe {
+        if out.is_null() {
+            return -22;
+        }
+        let Some(caps) = query_gpu_caps(gpu_id) else {
             return -19;
         };
-        use nv_rs_core::gpu::chip_arch::ArchFamily;
-        let arch_id = (boot0 >> 20) & 0x1ff;
-        let boot42_arch = (arch_id & 0x1f0) >> 4;
-        let boot42_impl = arch_id & 0xf;
-        let family = arch_family_from_boot0(boot0);
-        let prof = DisplayProfile::for_chip(family, boot42_arch, boot42_impl);
-        let is_turing_plus = matches!(
-            family,
-            ArchFamily::Turing
-                | ArchFamily::Ampere
-                | ArchFamily::Hopper
-                | ArchFamily::Ada
-                | ArchFamily::Blackwell1
-                | ArchFamily::Blackwell2
-                | ArchFamily::Rubin
-        );
-        // Turing+ desktop GOB page kind is 0x06 (gen 2, sector_layout 1); Maxwell–Volta is 0xfe (gen 0).
-        let (generic_page_kind, page_kind_generation) = if is_turing_plus {
-            (0x06u8, 2u8)
-        } else {
-            (0xfeu8, 0u8)
-        };
-        let display_present = u8::from((opt_display_fuse & 1) == 0);
-        *out = NvRsKmsGpuCaps {
-            gpu_id,
-            boot0,
-            arch_family: arch_id,
-            display_present,
-            is_gsp_rm: u8::from(uses_gsp || is_turing_plus),
-            max_heads: prof.max_heads,
-            max_sors: prof.max_sors,
-            max_windows: prof.max_windows,
-            generic_page_kind,
-            page_kind_generation,
-            sector_layout: 1,
-            disp_class: prof.disp_class,
-            sf_user_class: prof.sf_user_class,
-            core_channel_class: prof.core_channel_class,
-            window_channel_class: prof.window_channel_class,
-            window_imm_channel_class: prof.window_imm_channel_class,
-            cursor_channel_class: prof.cursor_channel_class,
-            rm_abi_flags: if nv_rs_core::rmapi::abi::current() == nv_rs_core::rmapi::abi::Abi::Gmc {
-                NV_RS_KMS_ABI_FLAG_GMC
-            } else {
-                0
+        ptr::write(
+            out as *mut NvRsKmsGpuCapsLegacy,
+            NvRsKmsGpuCapsLegacy {
+                gpu_id: caps.gpu_id,
+                boot0: caps.boot0,
+                arch_family: caps.arch_family,
+                display_present: caps.display_present,
+                is_gsp_rm: caps.is_gsp_rm,
+                max_heads: caps.max_heads,
+                max_sors: caps.max_sors,
+                max_windows: caps.max_windows,
+                generic_page_kind: caps.generic_page_kind,
+                page_kind_generation: caps.page_kind_generation,
+                sector_layout: caps.sector_layout,
+                disp_class: caps.disp_class,
+                sf_user_class: caps.sf_user_class,
+                core_channel_class: caps.core_channel_class,
+                window_channel_class: caps.window_channel_class,
+                window_imm_channel_class: caps.window_imm_channel_class,
+                cursor_channel_class: caps.cursor_channel_class,
+                rm_abi_flags: caps.rm_abi_flags,
+                bar0_phys: caps.bar0_phys,
+                bar0_size: caps.bar0_size,
+                bar1_phys: caps.bar1_phys,
+                bar1_size: caps.bar1_size,
+                os_device_ptr: caps.os_device_ptr,
             },
-            bar0_phys: bar0,
-            bar0_size,
-            bar1_phys: bar1,
-            bar1_size,
-            os_device_ptr: info.os_device_ptr,
-        };
+        );
         0
     }
+}
+
+/// Current capability query including `vram_user_last`, negotiated alongside
+/// `NV_RS_KMS_ABI_VERSION == 5`. Returns `0` on success, `-19` (`-ENODEV`) if
+/// `gpu_id` is unknown, or `-22` (`-EINVAL`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps_v2(
+    gpu_id: u32,
+    out: *mut NvRsKmsGpuCaps,
+) -> i32 {
+    // SAFETY: the C caller passes a non-null writable `NvRsKmsGpuCaps` buffer;
+    // `ptr::write` initializes it with the current layout.
+    unsafe {
+        if out.is_null() {
+            return -22;
+        }
+        let Some(caps) = query_gpu_caps(gpu_id) else {
+            return -19;
+        };
+        ptr::write(out, caps);
+        0
+    }
+}
+
+/// Measures the pre-GSP Kepler FB size from BAR0 and publishes the GPU's user VRAM
+/// region, so the display path can allocate scanout memory and bound its ctxdma.
+///
+/// Kepler is refused before `activate_legacy_runtime`, so nothing else fills
+/// `facts.video`; `nvidia_rs_modeset.ko` calls this once per open, before its B1
+/// restore, with a read-only BAR0 mapping. `read32(cookie, offset, &value)` reads one
+/// BAR0 word and returns 0 on success. The decode is the 470.256.02 sizing arm
+/// (`read_kepler_fb_bytes`, the same one `read_vram_bytes_for_family` uses) and the
+/// region is the same `legacy_vram_window` Maxwell/Pascal get at activation; this
+/// returns its inclusive last byte in `vram_user_last`.
+#[cfg(not(nv_rs_edu_guest))]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_kepler_publish_vram(
+    gpu_id: u32,
+    read32: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u32, *mut u32) -> i32>,
+    cookie: *mut core::ffi::c_void,
+    vram_user_last: *mut u64,
+) -> i32 {
+    // SAFETY: the caller passes a valid `read32` callback and `cookie`, and a
+    // writable `vram_user_last`; the lock guards serialize RM API and node access.
+    unsafe {
+        let Some(read32) = read32 else {
+            return -22;
+        };
+        if vram_user_last.is_null() {
+            return -22;
+        }
+        let _guard = LockGuard::acquire();
+        let Some(bytes) = nv_rs_core::mmu::vram::read_kepler_fb_bytes(|offset| {
+            let mut value = 0u32;
+            if read32(cookie, offset, &mut value) == 0 {
+                Some(value)
+            } else {
+                None
+            }
+        }) else {
+            return -19; // -ENODEV
+        };
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        match crate::rmapi_node::publish_legacy_video(gpu_id, bytes) {
+            Ok(last) => {
+                *vram_user_last = last;
+                0
+            }
+            Err(rc) => rc,
+        }
+    }
+}
+
+/// Guest build: the QEMU EDU fixture has no Kepler framing, so there is nothing to publish.
+#[cfg(nv_rs_edu_guest)]
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_kepler_publish_vram(
+    _gpu_id: u32,
+    _read32: Option<unsafe extern "C" fn(*mut core::ffi::c_void, u32, *mut u32) -> i32>,
+    _cookie: *mut core::ffi::c_void,
+    _vram_user_last: *mut u64,
+) -> i32 {
+    -19 // -ENODEV
 }
 
 #[unsafe(no_mangle)]
@@ -1558,19 +1751,27 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_alloc(
 }
 
 /// Frees a VRAM scanout buffer previously allocated via [`nv_rs_modeset_vram_alloc`].
+/// Returns `0` only when the modeset VRAM token was handed back to the RM node.
 ///
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_vram_free(gpu_id: u32, token: u64) {
+pub unsafe extern "C" fn nv_rs_modeset_vram_free(gpu_id: u32, token: u64) -> i32 {
     #[cfg(not(nv_rs_edu_guest))]
-    unsafe {
-        let _guard = LockGuard::acquire();
-        let _node_guard = RmapiNodeLockGuard::acquire();
-        crate::rmapi_node::modeset_vram_free(gpu_id, token);
+    {
+        // SAFETY: the two guards below acquire the documented strict lock order
+        // before `modeset_vram_free` touches the live RM node.
+        unsafe {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            i32::from(crate::rmapi_node::modeset_vram_free(gpu_id, token))
+        }
     }
     #[cfg(nv_rs_edu_guest)]
-    let _ = (gpu_id, token);
+    {
+        let _ = (gpu_id, token);
+        0
+    }
 }
 
 /// Resolves the BAR1 physical address for `[vram_offset, vram_offset + size)` on `gpu_id`.

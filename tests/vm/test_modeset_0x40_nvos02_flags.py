@@ -118,12 +118,15 @@ typedef int64_t atomic64_t;
 #define kvfree free
 #define atomic64_inc_return(p) (++(*(p)))
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define pr_warn(...) do { } while (0)
+#define pr_info(...) do { } while (0)
 
 struct mutex { int dummy; };
 static inline void mutex_init(struct mutex *m) { m->dummy = 0; }
 static inline void mutex_destroy(struct mutex *m) { (void)m; }
 static inline void mutex_lock(struct mutex *m) { (void)m; }
 static inline void mutex_unlock(struct mutex *m) { (void)m; }
+static inline void init_waitqueue_head(int *q) { (void)q; }
 
 typedef struct { int dummy; } spinlock_t;
 #define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
@@ -174,6 +177,8 @@ struct nv_rs_kms_memory {
     u8 block_linear; u8 compressible; u8 is_vidmem; u8 no_scanout;
     u64 vram_offset; u64 vram_token; u64 bar1_phys; u64 bar1_cookie;
     bool bar1_revoked; bool bar1_zap_done;
+    u32 bar1_vmap_count;
+    int bar1_vmap_wq;
     struct mutex bar1_lock; struct mutex bar1_revoke_lock;
     struct list_head bar1_revokers;
     u32 rm_mem_handle; u32 rm_ctxdma_handle;
@@ -192,12 +197,14 @@ struct nv_rs_kms_mem_entry {
     bool dma_unconfirmed;
     bool rm_pending;
     bool consumer_held;
+    bool vram_retained;
+    u32 retained_gpu;
 };
 static spinlock_t nv_rs_kms_disowned_lock;
-struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; };
+struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; u32 disp_class; u8 is_gsp_rm; };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
-    bool rm_open; bool rm_disp_ready; bool hw_channels_ready;
+    bool rm_open; bool rm_disp_ready; bool hw_channels_ready; bool kep_quiesce_confirmed;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
@@ -259,6 +266,7 @@ static u32 mock_rm_free_ctx_rc = 0U;
 static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { m->bar1_revoked = true; }
 static void kms_release_sysmem_dma(struct nv_rs_kms_mem_entry *e) { (void)e; }
 static void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) { (void)e; }
+static void kms_retain_vidmem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) { (void)d; (void)e; }
 static void iounmap(void __iomem *p) { (void)p; }
 static void vunmap(void *p) { (void)p; }
 static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {
@@ -412,10 +420,12 @@ static int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 sz, u64 al, u32 fl,
     return 0;
 }
 
-static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) {
+static int nv_rs_modeset_vram_free(u32 gpu_id, u64 token) {
     (void)gpu_id;
-    if (token != 0ULL)
-        live_vram_tokens--;
+    if (token == 0ULL)
+        return 0;
+    live_vram_tokens--;
+    return 1;
 }
 """
             + "\n"
@@ -440,6 +450,7 @@ int run_tests(void) {
     dev.caps.bar1_phys = mock_bar1_base;
     dev.caps.generic_page_kind = 6U;
     dev.caps.window_channel_class = 0xc57eU; /* TU106 */
+    dev.caps.is_gsp_rm = 1;
     mock_active_dev = &dev;
 
     /* 1. Non-ReBAR hybrid dynamic BAR1 (TU106) 2560x1440 dumb FB (> 7.69 MiB static prefix):

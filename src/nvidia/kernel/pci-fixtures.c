@@ -163,7 +163,7 @@ int main(void){
  CHECK(nv_rs_pci_bus_master(lease, true) == -EIO && !p.master);
  p.ignore_set_master = false;
  p.command_read_error = -EIO;
- CHECK(nv_rs_pci_bus_master(lease, true) == -EIO && p.master);
+ CHECK(nv_rs_pci_bus_master(lease, true) == -EIO && !p.master);
  CHECK(nv_rs_pci_bus_master(lease, false) == -EIO && !p.master);
  p.command_read_error = 0;
  CHECK(!nv_rs_pci_bus_master(lease, false) && !p.master);

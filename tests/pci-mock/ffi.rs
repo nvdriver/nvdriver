@@ -104,7 +104,9 @@ fn actual_pci_and_fifo_owners_preserve_reference_and_irq_boundaries() {
         let generation = pci::nv_rs_pci_suspend_dma_gen(owner.token());
         nv_rs_fixture_command_read_error(-5);
         assert_eq!(boot_bus_master.enable(owner.token()), Err(-5));
-        assert!(nv_rs_fixture_bus_master_enabled());
+        /* The rollback clear runs even when its readback fails, so this
+         * fixture must not leave mastering enabled after the failed enable. */
+        assert!(!nv_rs_fixture_bus_master_enabled());
         assert_eq!(boot_bus_master.confirm_disabled_for_gen(owner.token(), generation), Err(-5));
         assert!(!nv_rs_fixture_bus_master_enabled());
         assert!(boot_bus_master.may_be_enabled());

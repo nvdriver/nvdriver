@@ -12,12 +12,19 @@ MOCK = r'''
 #include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdlib.h>
 typedef uint32_t u32;
 typedef uint64_t u64;
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+#define INIT_LIST_HEAD(list) do { (list)->next = (list); (list)->prev = (list); } while (0)
 #define NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO 1
 #define DRM_MODE_FB_MODIFIERS 2
 #define DRM_FORMAT_MOD_INVALID UINT64_MAX
+#define DRM_FORMAT_MOD_LINEAR 0ULL
+#define DRM_FORMAT_MAX_PLANES 4
+#define pr_info_ratelimited(...) ((void)0)
+#define pr_debug(...) ((void)0)
 #define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 #define ERR_PTR(error) ((void *)(intptr_t)(error))
 #define check_mul_overflow __builtin_mul_overflow
@@ -31,18 +38,19 @@ typedef uint64_t u64;
 #define NV_RS_GEM_DMABUF 1
 #define NV_RS_GEM_USERMEMORY 2
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
-struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
+struct drm_mode_fb_cmd2 { u32 width, height, pixel_format, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
 struct drm_framebuffer { struct drm_gem_object *obj[4]; };
+struct list_head { struct list_head *next, *prev; };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 struct nv_rs_kms_device { int dummy; };
-struct nv_rs_kms_memory { int prepared; };
-struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct nv_rs_kms_memory *kms_mem; struct sg_table *import_sgt; };
+struct nv_rs_kms_memory { int prepared; unsigned int block_linear, is_vidmem, no_scanout; };
+struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct nv_rs_kms_memory *kms_mem; struct sg_table *import_sgt; bool kms_disowned; };
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
     u64 modifiers[8];
-    struct { uint8_t display_present; u32 window_channel_class; } caps;
+    struct { uint8_t display_present; u32 window_channel_class; unsigned int disp_class; } caps;
 };
 struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
@@ -94,8 +102,9 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
     struct drm_format_info format = { .num_planes = planes, .hsub = 1, .vsub = 1 };
     struct scatterlist sg = {.len = first_len};
     struct sg_table sgt = {.nents = segments, .sgl = &sg};
-    struct nv_rs_gem_object native = {.base.size = 8192};
-    struct nv_rs_gem_object buf = {.base.size = size, .kind = imported ? NV_RS_GEM_DMABUF : NV_RS_GEM_NVKMS, .import_sgt = &sgt};
+    struct nv_rs_kms_memory kmem = { .prepared = 0 };
+    struct nv_rs_gem_object native = {.base.size = 8192, .kind = NV_RS_GEM_NVKMS, .kms_mem = &kmem};
+    struct nv_rs_gem_object buf = {.base.size = size, .kind = imported ? NV_RS_GEM_DMABUF : NV_RS_GEM_NVKMS, .import_sgt = &sgt, .kms_mem = imported ? NULL : &kmem};
     struct drm_file file = { .objects = {&native, &buf} };
     struct drm_mode_fb_cmd2 cmd = {.width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
                                    .handles = {planes == 1 ? 2 : 1, 2}, .pitches = {256, 256}};
@@ -118,13 +127,16 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
 }
 static void check_window(int kind, unsigned int segments, uint8_t display_present, u32 window_class,
                          int primary_error, int cursor_error) {
-    struct drm_device dev = { .nv = { .modifiers = {0, DRM_FORMAT_MOD_INVALID},
+    struct nv_rs_kms_device kms_dev = { 0 };
+    struct nv_rs_kms_memory kmem = { .prepared = 0 };
+    struct drm_device dev = { .nv = { .kms_dev = &kms_dev, .modifiers = {0, DRM_FORMAT_MOD_INVALID},
                                       .caps = {display_present, window_class} } };
     struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
     struct scatterlist sg = {.len = 8192};
     struct sg_table sgt = {.nents = segments, .sgl = &sg};
     struct nv_rs_gem_object buf = {.base.size = 8192, .kind = kind,
-                                   .import_sgt = kind == NV_RS_GEM_DMABUF ? &sgt : NULL};
+                                   .import_sgt = kind == NV_RS_GEM_DMABUF ? &sgt : NULL,
+                                   .kms_mem = kind == NV_RS_GEM_NVKMS ? &kmem : NULL};
     struct drm_file file = { .objects = {&buf} };
     struct drm_mode_fb_cmd2 cmd = {.width = 64, .height = 32, .handles = {1}, .pitches = {256}};
     struct drm_framebuffer *fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
@@ -190,6 +202,43 @@ int main(void) {
         free(fb);
         assert(nvkms.base.refs == 0);
     }
+    {
+        struct nv_rs_kms_device kms_dev = { 0 };
+        struct drm_device dev = { .nv = { .kms_dev = &kms_dev, .modifiers = {0, DRM_FORMAT_MOD_INVALID} } };
+        struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
+        struct nv_rs_kms_memory kmem = { .prepared = 0 };
+        struct nv_rs_gem_object detached = { .base.size = 8192, .kind = NV_RS_GEM_NVKMS, .kms_mem = &kmem, .kms_disowned = true };
+        struct nv_rs_gem_object missing = { .base.size = 8192, .kind = NV_RS_GEM_NVKMS };
+        struct drm_file file = { .objects = {&detached, &missing} };
+        struct drm_mode_fb_cmd2 cmd = {.width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
+                                       .handles = {1}, .pitches = {256}};
+        struct drm_framebuffer *fb;
+
+        fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+        assert(fb == ERR_PTR(-ENODEV) && !detached.base.refs);
+        cmd.handles[0] = 2;
+        fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+        assert(fb == ERR_PTR(-ENODEV) && !missing.base.refs);
+        /* No KMS device at all: rejected before touching the backing. */
+        dev.nv.kms_dev = NULL;
+        cmd.handles[0] = 1;
+        fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+        assert(fb == ERR_PTR(-ENODEV) && !detached.base.refs);
+    }
+    {
+        /* All-plane modifier validation: a good plane 0 must not hide an invalid plane 1. */
+        struct nv_rs_kms_device kms_dev = { 0 };
+        struct drm_device dev = { .nv = { .kms_dev = &kms_dev, .modifiers = {0, DRM_FORMAT_MOD_INVALID} } };
+        struct drm_format_info format = { .num_planes = 2, .hsub = 1, .vsub = 1 };
+        struct nv_rs_kms_memory kmem = { .prepared = 0 };
+        struct nv_rs_gem_object native = { .base.size = 8192, .kind = NV_RS_GEM_NVKMS, .kms_mem = &kmem };
+        struct drm_file file = { .objects = {&native, &native} };
+        struct drm_mode_fb_cmd2 cmd = {.width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
+                                       .handles = {1, 1}, .pitches = {256, 256},
+                                       .modifier = {DRM_FORMAT_MOD_LINEAR, 0x0300000000000004ULL}};
+        struct drm_framebuffer *fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+        assert(fb == ERR_PTR(-EINVAL) && !native.base.refs);
+    }
 }
 '''
 
@@ -205,12 +254,135 @@ class ImportedFramebufferTest(unittest.TestCase):
         callbacks = [definition(source, "struct nv_rs_drm_fb {", "\n};"),
                      definition(source, "static bool nv_rs_has_window(", "\n}"),
                      definition(source, "static bool nv_rs_import_scannable(", "\n}"),
+                     definition(source, "static int nv_rs_fb_validate_gem_kms(", "\n}"),
+                     definition(source, "static int nv_rs_fb_plane_size(", "\n}"),
                      definition(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
                      definition(source, "static int nv_rs_plane_atomic_check(", "\n}")]
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"
             subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input="\n".join([MOCK, *callbacks, CASES]), text=True, check=True)
+            subprocess.run([probe], cwd=directory, check=True)
+
+PLANE_SIZE_MOCK = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+#define INIT_LIST_HEAD(list) do { (list)->next = (list); (list)->prev = (list); } while (0)
+#define DRM_MODE_FB_MODIFIERS 2
+#define DRM_FORMAT_MOD_INVALID UINT64_MAX
+#define DRM_FORMAT_MOD_LINEAR 0ULL
+#define DRM_FORMAT_MAX_PLANES 4
+#define check_mul_overflow __builtin_mul_overflow
+#define check_add_overflow __builtin_add_overflow
+#define NV_RS_GEM_NVKMS 0
+struct drm_mode_fb_cmd2 { u32 width, height, pixel_format, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
+struct nv_rs_kms_memory { unsigned int block_linear, is_vidmem, no_scanout; };
+struct nv_rs_gem_object { int kind; struct nv_rs_kms_memory *kms_mem; bool kms_disowned; };
+struct nv_rs_drm_device { void *kms_dev; struct { unsigned int disp_class; } caps; };
+struct nv_rs_kms_device { int dummy; };
+static struct nv_rs_kms_device *mock_kms;
+static int mock_kms_enter_calls;
+static int mock_kms_exit_calls;
+static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
+    (void)nv_dev;
+    mock_kms_enter_calls++;
+    *idx = 0;
+    return mock_kms;
+}
+static void nv_rs_kms_exit(int idx) { (void)idx; mock_kms_exit_calls++; }
+'''
+PLANE_SIZE_CASES = r'''
+static void expect_size(const struct drm_mode_fb_cmd2 *cmd, unsigned int plane,
+                        const struct nv_rs_gem_object *gem, unsigned int height,
+                        u64 min_pitch, int want_rc, u64 want_size) {
+    struct nv_rs_drm_device nv_dev = { .kms_dev = mock_kms };
+    u64 size = 0;
+    int enters = mock_kms_enter_calls, exits = mock_kms_exit_calls;
+    int rc = nv_rs_fb_plane_size(&nv_dev, cmd, plane, gem, height, min_pitch, &size);
+    assert(rc == want_rc);
+    assert(mock_kms_enter_calls - enters == mock_kms_exit_calls - exits);
+    if (!rc)
+        assert(size == want_size);
+}
+int main(void) {
+    struct nv_rs_kms_device kms = { 0 };
+    struct nv_rs_kms_memory linear_mem = { .block_linear = 0 };
+    struct nv_rs_kms_memory tiled_mem = { .block_linear = 1 };
+    struct nv_rs_gem_object linear_gem = { .kind = NV_RS_GEM_NVKMS, .kms_mem = &linear_mem };
+    struct nv_rs_gem_object tiled_gem = { .kind = NV_RS_GEM_NVKMS, .kms_mem = &tiled_mem };
+    struct drm_mode_fb_cmd2 cmd = { .height = 32, .pitches = {256}, .offsets = {0} };
+
+    mock_kms = &kms;
+    cmd.flags = 0;
+    expect_size(&cmd, 0, &linear_gem, 32, 256, 0, 8192);
+
+    cmd.offsets[0] = 1024;
+    expect_size(&cmd, 0, &linear_gem, 32, 256, 0, 9216);
+    cmd.offsets[0] = 0;
+
+    /* Explicit linear modifier overrides a block-linear GEM allocation. */
+    cmd.flags = DRM_MODE_FB_MODIFIERS;
+    cmd.modifier[0] = DRM_FORMAT_MOD_LINEAR;
+    expect_size(&cmd, 0, &tiled_gem, 32, 256, 0, 8192);
+
+    /* No modifier flag: follow the GEM allocation, h=4 (128 rows/block). */
+    cmd.flags = 0;
+    expect_size(&cmd, 0, &tiled_gem, 32, 256, 0, 32768);
+    expect_size(&cmd, 0, &tiled_gem, 129, 256, 0, 65536);
+
+    /* Explicit block-linear modifier selects tiled layout and blockh. */
+    cmd.flags = DRM_MODE_FB_MODIFIERS;
+    cmd.modifier[0] = 0x0300000000000004ULL;
+    cmd.offsets[0] = 512;
+    expect_size(&cmd, 0, &linear_gem, 32, 256, 0, 33280);
+    cmd.offsets[0] = 0;
+
+    /* blockh=0: 8 rows/block, so 129 rows needs 17 blocks of 4 columns. */
+    cmd.modifier[0] = 0x0300000000000000ULL;
+    expect_size(&cmd, 0, &linear_gem, 129, 256, 0, 34816);
+
+    /* Pitch is rounded up to whole 64-byte GOB columns. */
+    cmd.pitches[0] = 257;
+    expect_size(&cmd, 0, &linear_gem, 1, 257, 0, 2560);
+    cmd.modifier[0] = 0x0300000000000004ULL;
+    expect_size(&cmd, 0, &linear_gem, 1, 257, 0, 40960);
+
+    /* No-modifier metadata read is protected by KMS SRCU and rejects detached
+     * or missing backing instead of dereferencing stale KMS memory. */
+    cmd.flags = 0;
+    cmd.pitches[0] = 256;
+    {
+        int before = mock_kms_enter_calls;
+        expect_size(&cmd, 0, &linear_gem, 32, 256, 0, 8192);
+        assert(mock_kms_enter_calls == before + 1);
+    }
+    mock_kms = NULL;
+    expect_size(&cmd, 0, &linear_gem, 32, 256, -ENODEV, 0);
+    mock_kms = &kms;
+    struct nv_rs_gem_object detached = { .kind = NV_RS_GEM_NVKMS, .kms_mem = &linear_mem, .kms_disowned = true };
+    expect_size(&cmd, 0, &detached, 32, 256, -ENODEV, 0);
+    struct nv_rs_gem_object missing = { .kind = NV_RS_GEM_NVKMS };
+    expect_size(&cmd, 0, &missing, 32, 256, -ENODEV, 0);
+    return 0;
+}
+'''
+
+
+class FramebufferPlaneSizeTest(unittest.TestCase):
+    def test_tiled_and_linear_footprints_with_offsets(self):
+        source = DRIVER.read_text()
+        plane_size = definition(source, "static int nv_rs_fb_plane_size(", "\n}")
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory) / "probe"
+            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+                           input="\n".join([PLANE_SIZE_MOCK, plane_size, PLANE_SIZE_CASES]),
+                           text=True, check=True)
             subprocess.run([probe], cwd=directory, check=True)
 
 

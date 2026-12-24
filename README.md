@@ -47,6 +47,7 @@ userspace**: `libcuda.so`, `nvidia-smi`/NVML, NVENC/NVDEC, Vulkan/OpenGL, PyTorc
 | **Blackwell 2** (GB202–GB207: RTX 50, RTX PRO Blackwell) | GSP-RM | Partial hardware coverage |
 | **Pascal** (GP100–GP108) | pre-GSP, native | Partial hardware coverage |
 | **Maxwell 1 / 2** (GM107/GM108, GM200–GM206) | pre-GSP, native | Partial hardware bring-up |
+| **Kepler** (GK104/GK106/GK107, GK107M) | pre-GSP display only | Recognition, VRAM sizing, display/KMS/fbdev scanout on GK107M (GT 750M Mac Edition); pre-GSP compute/RM HAL not ported (engine startup refuses `-EOPNOTSUPP`; the RM char device with `runtime_engines=0` attaches without engine init and is the path for display, the owner device refuses) |
 | **Hopper, Blackwell 1, Rubin** | GSP-RM | Wired and verified offline; no silicon yet |
 | **Tegra** (Jetson AGX Xavier) | SoC | Offline HALs; silicon bring-up pending |
 
@@ -79,6 +80,7 @@ rollback) is [docs/INSTALL.md](docs/INSTALL.md). This section shows which pieces
 | Your GPU | Driver path | Firmware | Desktop |
 |---|---|---|---|
 | Maxwell, Pascal | pre-GSP (native Rust) | pre-GSP firmware packs, extracted by `./install.sh` from the installed stock `580.178.04` package | see the [matrix](docs/GPU_SUPPORT_MATRIX.md) |
+| Kepler (GK104/GK106/GK107) | pre-GSP display only (native Rust) | none for display; pre-GSP compute firmware not ported | see the [matrix](docs/GPU_SUPPORT_MATRIX.md); display requires the RM-node path with `runtime_engines=0` |
 | Volta (GV100) | pre-GSP (native Rust) | `gv100.fw`, extracted by hand (below) | Tesla V100: datacenter card, no display; Quadro GV100 / TITAN V: display scaffolding, scanout pending ([matrix](docs/GPU_SUPPORT_MATRIX.md)) |
 | Turing, Ampere, Ada, Hopper, Blackwell | GSP-RM | stock `580.178.04` `gsp_*.bin`, copied by `./install.sh` from the installed stock package. **Ada** also needs the four R580 boot files under `nvidia/ad102/` (`bootloader-580.bin`, `booter_load-580.bin`, `booter_unload-580.bin`, `scrubber-580.bin`): when they are missing, `./install.sh` extracts them from the `580.178.04` kernel object and stops if it finds none (set `GSP_RM_OBJECT`, [docs/MODULE_PARAMETERS.md](docs/MODULE_PARAMETERS.md#install--module-options)). A driver profile such as `615.71.09` boots **AD10x only**, but sets the RM interface of the whole module, and needs its own release's firmware ([docs/DRIVER_PROFILES.md](docs/DRIVER_PROFILES.md)) | Stage 1 (modeset bridge) or Stage 2 (standalone) |
 

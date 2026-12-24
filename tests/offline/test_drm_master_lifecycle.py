@@ -195,9 +195,12 @@ struct nv_rs_drm_device {
     struct nv_rs_kms_gpu_caps caps;
     bool is_placeholder;
     bool removing;
+    bool kms_close_unconfirmed;
     bool mode_config_inited;
     struct mutex gem_lock;
     struct list_head gem_list;
+    struct mutex retained_lock;
+    struct list_head retained_fbs;
     struct completion kms_detached;
     unsigned int semsurf_cancels;
     wait_queue_head_t semsurf_cancels_wq;
@@ -212,6 +215,8 @@ static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
     return d ? (struct nv_rs_drm_device *)d->dev_private : NULL;
 }
 static inline u64 nv_rs_drm_issuer_id(struct drm_file *fp) { (void)fp; return 0; }
+static void nv_rs_drm_retained_clear(struct nv_rs_drm_device *d) { (void)d; }
+static void nv_rs_drm_retain_unconfirmed(struct nv_rs_drm_device *d) { d->kms_close_unconfirmed = true; }
 
 /* Event log to verify exact ordering of set_drm_master and unplug calls. */
 enum ev_kind { EV_SET_MASTER = 1, EV_UNPLUG = 2 };
@@ -240,7 +245,7 @@ static int stub_open_device(u32 gpu_id, void **out_kms) {
     *out_kms = malloc(8);
     return *out_kms ? 0 : -ENOMEM;
 }
-static void stub_close_device(void *kms) { free(kms); }
+static int stub_close_device(void *kms) { free(kms); return 0; }
 static int stub_get_gpu_caps(void *kms, struct nv_rs_kms_gpu_caps *caps) {
     (void)kms;
     memset(caps, 0, sizeof(*caps));
@@ -253,7 +258,7 @@ static int stub_get_gpu_caps(void *kms, struct nv_rs_kms_gpu_caps *caps) {
 
 struct nv_kms_ops {
     int (*open_device)(u32 gpu_id, void **out);
-    void (*close_device)(void *kms);
+    int (*close_device)(void *kms);
     int (*get_gpu_caps)(void *kms, struct nv_rs_kms_gpu_caps *caps);
     void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
     void (*release_issuer_permissions)(u64 issuer_id);

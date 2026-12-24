@@ -82,6 +82,14 @@
 
 #ifdef NV_RS_HAVE_DRM_FBDEV_TTM_H
 #include <drm/drm_fbdev_ttm.h>
+#include <drm/drm_fb_helper.h>
+#if defined(CONFIG_DRM_FBDEV_EMULATION) && \
+    defined(NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H) && \
+    defined(NV_RS_HAVE_DRM_IOSYS_MAP) && \
+    defined(NV_RS_HAVE_LINUX_IOSYS_MAP_H)
+#include <drm/drm_client.h>
+#define NV_RS_DRM_FBDEV_FULL_DIRTY 1
+#endif
 #elif defined(NV_RS_HAVE_DRM_FBDEV_GENERIC_H)
 #include <drm/drm_fbdev_generic.h>
 #endif
@@ -458,9 +466,16 @@ struct nv_rs_drm_device {
 	bool mode_config_inited;
 	bool is_placeholder;
 	bool removing;
+	/* Set when close_device refused to confirm the display stopped. The device
+	 * and its retained framebuffers are then kept rather than reused. */
+	bool kms_close_unconfirmed;
 	/* GEM objects of this device (nv_rs_gem_track), so the GPU's removal can take each off its KMS memory. */
 	struct mutex gem_lock;
 	struct list_head gem_list;
+	/* Primary/cursor framebuffers retained across failed or ambiguous commits (nv_rs_drm_retained_slot),
+	 * one list entry and reference per FB with a per-head/plane slot mask. */
+	struct mutex retained_lock;
+	struct list_head retained_fbs;
 	/* Completed once the removal has taken every GEM object off its KMS memory (nv_rs_drm_detach_kms). */
 	struct completion kms_detached;
 	/* Semaphore-surface fences of this device taken off nv_rs_active_fences whose RM waiter is still being cancelled
@@ -572,8 +587,12 @@ struct nv_rs_semsurf_wait_cb {
 struct nv_rs_drm_fb {
 	struct drm_framebuffer base;
 	struct nv_rs_gem_object *nv_gem;
+	u64 plane_modifiers[DRM_FORMAT_MAX_PLANES];
 	bool has_modifier;
 	bool has_unscannable_import;
+	bool retained;
+	u32 retained_mask;
+	struct list_head retained_link;
 };
 
 static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *dev)
@@ -634,6 +653,111 @@ static inline struct nv_rs_drm_connector *to_nv_conn(struct drm_connector *conn)
 static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb)
 {
 	return container_of(fb, struct nv_rs_drm_fb, base);
+}
+
+/* Retained framebuffer slots: two slots per head (primary and cursor). */
+#define NV_RS_RETAINED_SLOT(head, cursor) \
+	(1U << ((head) * 2U + ((cursor) ? 1U : 0U)))
+
+/* Retain `fb` in `slot_bit` while its primary/cursor hardware state is active or
+ * an enable/disable commit may still have reached the hardware.  With `replace`
+ * the slot is taken over from any previous framebuffer (NULL clears it); without
+ * it the retained set is the union of the old and new framebuffers.  The new
+ * reference is acquired before any old one is dropped so the same FB can replace
+ * itself. */
+static void nv_rs_drm_retained_slot(struct nv_rs_drm_device *nv_dev,
+				    u32 slot_bit, struct drm_framebuffer *fb,
+				    bool replace)
+{
+	LIST_HEAD(release);
+	struct nv_rs_drm_fb *nv_fb = NULL, *cur, *tmp;
+	bool extra = false;
+
+	if (!slot_bit || (!fb && !replace))
+		return;
+	if (fb) {
+		nv_fb = to_nv_fb(fb);
+		drm_framebuffer_get(fb);
+	}
+	mutex_lock(&nv_dev->retained_lock);
+	if (nv_fb) {
+		if (nv_fb->retained) {
+			extra = true;
+			nv_fb->retained_mask |= slot_bit;
+		} else {
+			nv_fb->retained = true;
+			nv_fb->retained_mask = slot_bit;
+			list_add_tail(&nv_fb->retained_link,
+				      &nv_dev->retained_fbs);
+		}
+	}
+	if (replace) {
+		list_for_each_entry_safe(cur, tmp, &nv_dev->retained_fbs,
+					 retained_link) {
+			if (&cur->base == fb || !(cur->retained_mask & slot_bit))
+				continue;
+			cur->retained_mask &= ~slot_bit;
+			if (!cur->retained_mask) {
+				list_move_tail(&cur->retained_link, &release);
+				cur->retained = false;
+			}
+		}
+	}
+	mutex_unlock(&nv_dev->retained_lock);
+	if (extra)
+		drm_framebuffer_put(fb);
+	list_for_each_entry_safe(cur, tmp, &release, retained_link) {
+		list_del_init(&cur->retained_link);
+		drm_framebuffer_put(&cur->base);
+	}
+}
+
+static void nv_rs_drm_retained_planes(struct nv_rs_drm_device *nv_dev,
+				      struct nv_rs_drm_crtc *nv_crtc,
+				      struct drm_plane_state *ps,
+				      struct drm_plane_state *cs,
+				      bool replace)
+{
+	u32 head = nv_crtc->head;
+
+	nv_rs_drm_retained_slot(nv_dev, NV_RS_RETAINED_SLOT(head, false),
+				(ps && ps->fb) ? ps->fb : NULL, replace);
+	nv_rs_drm_retained_slot(nv_dev, NV_RS_RETAINED_SLOT(head, true),
+				(cs && cs->fb && cs->visible) ? cs->fb : NULL,
+				replace);
+}
+
+static void nv_rs_drm_retained_clear(struct nv_rs_drm_device *nv_dev)
+{
+	LIST_HEAD(release);
+	struct nv_rs_drm_fb *cur, *tmp;
+
+	mutex_lock(&nv_dev->retained_lock);
+	list_for_each_entry_safe(cur, tmp, &nv_dev->retained_fbs,
+				 retained_link) {
+		list_del_init(&cur->retained_link);
+		cur->retained = false;
+		cur->retained_mask = 0;
+		list_add_tail(&cur->retained_link, &release);
+	}
+	mutex_unlock(&nv_dev->retained_lock);
+	list_for_each_entry_safe(cur, tmp, &release, retained_link) {
+		list_del_init(&cur->retained_link);
+		drm_framebuffer_put(&cur->base);
+	}
+}
+
+/* A KMS close whose display stop was not confirmed must not drop the retained
+ * framebuffer references that can still be selected by hardware. The DRM device
+ * is intentionally kept (and never reused) rather than freeing a structure the
+ * retained framebuffers still point to; the modeset module retains the VRAM.
+ * The flag is the ownership record: `link` still belongs to the driver's device
+ * list until the normal DRM teardown removes it. */
+static void nv_rs_drm_retain_unconfirmed(struct nv_rs_drm_device *nv_dev)
+{
+	if (!nv_dev || nv_dev->kms_close_unconfirmed)
+		return;
+	nv_dev->kms_close_unconfirmed = true;
 }
 
 /* =========================================================================
@@ -938,7 +1062,9 @@ static int nv_rs_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
 }
 
 /* Inside a section that returned a device. A system-memory mapping stays cached with the memory and goes with it:
- * at the object's final release, also when the GPU's removal disowned the memory (nv_rs_drm_detach_kms). */
+ * at the object's final release, also when the GPU's removal disowned the memory (nv_rs_drm_detach_kms). Video
+ * memory with a BAR1 aperture is refused here: fbdev has its own scoped BAR1 map/unmap path (nv_kms.fbdev_vmap)
+ * that serializes against synchronous revocation, so a shared GEM vmap cannot pin BAR1 past the aperture. */
 static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_map *map)
 {
 	void *vaddr;
@@ -946,13 +1072,8 @@ static int nv_rs_gem_vmap_locked(struct nv_rs_gem_object *nv_gem, struct iosys_m
 	if (nv_gem->kind == NV_RS_GEM_NVKMS && nv_gem->kms_mem) {
 		struct nv_rs_kms_memory *mem = nv_gem->kms_mem;
 
-		if (mem->is_vidmem && mem->bar1_phys) {
-			/* Linux dma_buf_vmap() has no kernel-level revocation callback, so
-			 * disallow direct BAR1 kernel vmaps for both static and dynamic BAR1
-			 * to prevent unrevocable ioremap pointers from outliving GPU removal
-			 * (#1525). Userspace mmap remains supported via nv_rs_gem_bar1_vm_ops. */
+		if (mem->is_vidmem && mem->bar1_phys)
 			return -EOPNOTSUPP;
-		}
 		if (mem->pages) {
 			if (!mem->kmap_addr) {
 				vaddr = vmap(mem->pages,
@@ -1328,9 +1449,14 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms(struct nv_rs_drm_device *
 
 	mem = nv_kms.alloc_memory(kms, size, block_linear, compressible, flags);
 	if (!mem) {
+		pr_info_ratelimited("nvidia_rs_drm: alloc_memory(%llu, bl=%u, comp=%u, flags=%#x) returned NULL\n",
+				    size, block_linear, compressible, flags);
 		nv_gem = ERR_PTR(-ENOMEM);
 		goto out;
 	}
+	pr_debug("nvidia_rs_drm: alloc_memory(%llu) -> size %llu vidmem %u bar1 %#llx\n",
+		 size, mem->size, mem->is_vidmem,
+		 (unsigned long long)mem->bar1_phys);
 
 	nv_gem = kzalloc(sizeof(*nv_gem), GFP_KERNEL);
 	if (!nv_gem) {
@@ -1346,6 +1472,8 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms(struct nv_rs_drm_device *
 
 	ret = drm_gem_object_init(nv_dev->dev, &nv_gem->base, mem->size);
 	if (ret) {
+		pr_info_ratelimited("nvidia_rs_drm: drm_gem_object_init(%llu) failed %d\n",
+				    mem->size, ret);
 		nv_kms.free_memory(kms, mem);
 		kfree(nv_gem);
 		nv_gem = ERR_PTR(ret);
@@ -2367,10 +2495,21 @@ static int nv_rs_ioctl_gem_alloc_nvkms_memory(struct drm_device *dev, void *data
 					p->flags);
 	if (IS_ERR(nv_gem)) {
 		ret = PTR_ERR(nv_gem);
+		pr_info_ratelimited("nvidia_rs_drm: gem_alloc_nvkms size %llu block_linear %u compressible %u flags %#x failed %d\n",
+				    aligned_size, p->block_linear, p->compressible,
+				    p->flags, ret);
 		goto out_exit;
 	}
 
 	ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);
+	if (ret) {
+		pr_info_ratelimited("nvidia_rs_drm: gem_alloc_nvkms handle_create size %llu failed %d\n",
+				    aligned_size, ret);
+		drm_gem_object_put(&nv_gem->base);
+		goto out_exit;
+	}
+	pr_debug("nvidia_rs_drm: gem_alloc_nvkms size %llu block_linear %u compressible %u handle %u\n",
+		 aligned_size, p->block_linear, p->compressible, p->handle);
 	drm_gem_object_put(&nv_gem->base);
 out_exit:
 	drm_dev_exit(idx);
@@ -3726,6 +3865,116 @@ static bool nv_rs_import_scannable(const struct nv_rs_drm_device *nv_dev,
 	return !nv_rs_has_window(nv_dev);
 }
 
+/* Validate the KMS backing of one framebuffer plane inside a section that
+ * returned `kms` (or NULL): reject detached/disowned/non-scannable backing and
+ * only lazily bind a ContextDma on object creation. */
+static int nv_rs_fb_validate_gem_kms(struct nv_rs_drm_device *nv_dev,
+				     struct nv_rs_kms_device *kms,
+				     struct nv_rs_gem_object *gem,
+				     bool prepare_scanout)
+{
+	struct nv_rs_kms_memory *mem;
+	bool kepler = nv_dev->caps.disp_class == 0x9170U;
+
+	if (!gem)
+		return -EINVAL;
+	if (gem->kind != NV_RS_GEM_NVKMS) {
+		if (kepler)
+			return -EOPNOTSUPP;
+		return (gem->kind == NV_RS_GEM_DMABUF ||
+			gem->kind == NV_RS_GEM_USERMEMORY) ? 0 : -EINVAL;
+	}
+	if (!kms || gem->kms_disowned)
+		return -ENODEV;
+	mem = READ_ONCE(gem->kms_mem);
+	if (!mem)
+		return -ENODEV;
+	if (mem->no_scanout)
+		return -EOPNOTSUPP;
+	if (kepler && !mem->is_vidmem)
+		return -EOPNOTSUPP;
+	if (prepare_scanout && nv_kms.prepare_scanout)
+		return nv_kms.prepare_scanout(kms, mem);
+	return 0;
+}
+
+static int nv_rs_fb_plane_size(struct nv_rs_drm_device *nv_dev,
+				const struct drm_mode_fb_cmd2 *mode_cmd,
+				unsigned int plane,
+				const struct nv_rs_gem_object *gem,
+				unsigned int height, u64 min_pitch, u64 *out_size)
+{
+	u64 pitch = mode_cmd->pitches[plane];
+	u64 offset = mode_cmd->offsets[plane];
+	u64 mod = DRM_FORMAT_MOD_INVALID;
+	bool block_linear = false;
+	u32 blockh = 0;
+	u64 footprint;
+
+	/* Match the layout selected by the Kepler commit path: an explicit
+	 * block-linear modifier selects tiled fetch with blockh from the modifier;
+	 * an explicit linear modifier forces pitch fetch; without an explicit
+	 * modifier, follow the GEM allocation (blockh 4 for block-linear client
+	 * allocations).  Validate the backing footprint for that programmed layout,
+	 * not just the linear pitch-and-height extent. */
+	if (mode_cmd->flags & DRM_MODE_FB_MODIFIERS)
+		mod = mode_cmd->modifier[plane];
+	if ((mod >> 56) == 0x03ULL) {
+		block_linear = true;
+		blockh = (u32)(mod & 0xfU);
+		if (blockh > 5U)
+			return -EINVAL;
+	} else if (mod == 0ULL) {
+		block_linear = false;
+	} else if (gem && gem->kind == NV_RS_GEM_NVKMS) {
+		struct nv_rs_kms_memory *mem;
+		struct nv_rs_kms_device *kms;
+		int idx, ret = 0;
+
+		kms = nv_rs_kms_enter(nv_dev, &idx);
+		mem = (kms && !gem->kms_disowned) ? READ_ONCE(gem->kms_mem) : NULL;
+		if (!kms || !mem) {
+			ret = -ENODEV;
+		} else if (mem->no_scanout) {
+			ret = -EOPNOTSUPP;
+		} else if (nv_dev->caps.disp_class == 0x9170U && !mem->is_vidmem) {
+			ret = -EOPNOTSUPP;
+		} else {
+			block_linear = mem->block_linear != 0;
+			blockh = block_linear ? 4U : 0U;
+		}
+		nv_rs_kms_exit(idx);
+		if (ret)
+			return ret;
+	}
+
+	if (block_linear) {
+		u64 rows_per_block = 8ULL << blockh;
+		u64 cols = (pitch + 63ULL) / 64ULL;
+		u64 rows = ((u64)height + rows_per_block - 1ULL) / rows_per_block;
+		u64 blocks;
+
+		if (nv_dev->caps.disp_class == 0x9170U &&
+		    ((pitch & 63ULL) || (pitch >> 6) > 0x1fffU))
+			return -EINVAL;
+		if (check_mul_overflow(cols, rows, &blocks) ||
+		    check_mul_overflow(blocks, (u64)1ULL << blockh, &blocks) ||
+		    check_mul_overflow(blocks, 512ULL, &footprint))
+			return -EINVAL;
+	} else {
+		if (nv_dev->caps.disp_class == 0x9170U &&
+		    ((pitch & 0xffULL) || (pitch >> 8) > 0x1fffU))
+			return -EINVAL;
+		if (check_mul_overflow((u64)(height - 1U), pitch, &footprint) ||
+		    check_add_overflow(footprint, min_pitch, &footprint))
+			return -EINVAL;
+	}
+	if (check_add_overflow(footprint, offset, &footprint))
+		return -EINVAL;
+	*out_size = footprint;
+	return 0;
+}
+
 static struct drm_framebuffer *nv_rs_fb_create(
 	struct drm_device *dev, struct drm_file *file_priv,
 #ifdef NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO
@@ -3750,27 +3999,33 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	    !mode_cmd->width || !mode_cmd->height)
 		return ERR_PTR(-EINVAL);
 
-	/* Validate explicit FB format modifiers against our advertised modifier list
-	 * and reject compressible NVIDIA block-linear modifiers (stock nvidia-drm-fb.c). */
-	if (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) {
-		u64 mod = mode_cmd->modifier[0];
-		bool mod_ok = false;
+	num_planes = fmt_info->num_planes;
 
-		if ((mod >> 56) == 0x03ULL && ((mod >> 23) & 0x7ULL) != 0ULL)
-			return ERR_PTR(-EINVAL);
-		for (i = 0; i < ARRAY_SIZE(nv_dev->modifiers); i++) {
-			if (nv_dev->modifiers[i] == DRM_FORMAT_MOD_INVALID)
-				break;
-			if (nv_dev->modifiers[i] == mod) {
-				mod_ok = true;
-				break;
+	/* Validate explicit FB format modifiers for every plane against our
+	 * advertised modifier list and reject compressible NVIDIA block-linear
+	 * modifiers (stock nvidia-drm-fb.c). */
+	if (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) {
+
+		for (i = 0; i < num_planes; i++) {
+			u64 mod = mode_cmd->modifier[i];
+			bool mod_ok = false;
+			unsigned int m;
+
+			if ((mod >> 56) == 0x03ULL && ((mod >> 23) & 0x7ULL) != 0ULL)
+				return ERR_PTR(-EINVAL);
+			for (m = 0; m < ARRAY_SIZE(nv_dev->modifiers); m++) {
+				if (nv_dev->modifiers[m] == DRM_FORMAT_MOD_INVALID)
+					break;
+				if (nv_dev->modifiers[m] == mod) {
+					mod_ok = true;
+					break;
+				}
 			}
+			if (!mod_ok)
+				return ERR_PTR(-EINVAL);
 		}
-		if (!mod_ok)
-			return ERR_PTR(-EINVAL);
 	}
 
-	num_planes = fmt_info->num_planes;
 	for (i = 0; i < num_planes; i++) {
 		unsigned int width = mode_cmd->width / (i ? fmt_info->hsub : 1U);
 		unsigned int height = mode_cmd->height / (i ? fmt_info->vsub : 1U);
@@ -3790,11 +4045,9 @@ static struct drm_framebuffer *nv_rs_fb_create(
 			ret = -ENOENT;
 			goto err_put_objs;
 		}
-		if (check_mul_overflow((u64)(height - 1U),
-				       (u64)mode_cmd->pitches[i], &min_size) ||
-		    check_add_overflow(min_size, min_pitch, &min_size) ||
-		    check_add_overflow(min_size, (u64)mode_cmd->offsets[i], &min_size) ||
-		    min_size > objs[i]->size) {
+		ret = nv_rs_fb_plane_size(to_nv_drm_dev(dev), mode_cmd, i,
+					  to_nv_gem(objs[i]), height, min_pitch, &min_size);
+		if (ret || min_size > objs[i]->size) {
 			ret = -EINVAL;
 			goto err_put_objs;
 		}
@@ -3818,20 +4071,30 @@ static struct drm_framebuffer *nv_rs_fb_create(
 		ret = -ENOMEM;
 		goto err_put_objs;
 	}
+	INIT_LIST_HEAD(&nv_fb->retained_link);
 
 	nv_fb->nv_gem = to_nv_gem(objs[0]);
 	nv_fb->has_modifier = (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) != 0;
 	nv_fb->has_unscannable_import = has_unscannable_import;
-	if (nv_fb->nv_gem->kind == NV_RS_GEM_NVKMS) {
+	for (i = 0; i < num_planes; i++)
+		nv_fb->plane_modifiers[i] = nv_fb->has_modifier ?
+			mode_cmd->modifier[i] : DRM_FORMAT_MOD_INVALID;
+	{
 		struct nv_rs_kms_device *kms;
 		int idx;
 
-		/* ADDFB runs outside an nv_rs ioctl's drm_dev_enter(): the device and the object's KMS memory are
-		 * read inside a section */
-		ret = 0;
+		/* ADDFB runs outside an nv_rs ioctl's drm_dev_enter(): the device and every
+		 * plane's KMS memory are read inside one section, and a detached backing
+		 * (no device or no KMS memory) is rejected. Lazy scanout binding runs for
+		 * every NVKMS plane, not only plane 0. */
 		kms = nv_rs_kms_enter(nv_dev, &idx);
-		if (kms && nv_fb->nv_gem->kms_mem && nv_kms.prepare_scanout)
-			ret = nv_kms.prepare_scanout(kms, nv_fb->nv_gem->kms_mem);
+		ret = 0;
+		for (i = 0; i < num_planes; i++) {
+			ret = nv_rs_fb_validate_gem_kms(nv_dev, kms,
+							to_nv_gem(objs[i]), true);
+			if (ret)
+				break;
+		}
 		nv_rs_kms_exit(idx);
 		if (ret) {
 			kfree(nv_fb);
@@ -3853,6 +4116,9 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	return &nv_fb->base;
 
 err_put_objs:
+	pr_info_ratelimited("nvidia_rs_drm: fb_create %ux%u fmt %#x pitch %u failed %d\n",
+			    mode_cmd->width, mode_cmd->height, mode_cmd->pixel_format,
+			    mode_cmd->pitches[0], ret);
 	for (i = 0; i < num_planes; i++) {
 		if (objs[i])
 			drm_gem_object_put(objs[i]);
@@ -3874,19 +4140,47 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	pitch = ALIGN((u64)args->width * DIV_ROUND_UP(args->bpp, 8), 256);
 	size = PAGE_ALIGN(pitch * args->height);
 
-	/* In-kernel DRM clients (e.g. fbdev=1 via drm_client_open, which has
-	 * file_priv->filp == NULL) require kernel vmap(); back them with scannable
-	 * page-backed sysmem since direct BAR1 kernel vmaps return -EOPNOTSUPP (#1525). */
+	/* Stock nouveau dumb buffers are plain pitch-linear VRAM (tile_flags=0
+	 * -> page kind 0): DRM_IOCTL_MODE_CREATE_DUMB has no modifier, so the
+	 * client expects a linear surface, and the fbdev console built from it
+	 * scans out with MEMORY_LAYOUT_PITCH and the kind-0 ctxdma (0xfb000000).
+	 * Clients that want block-linear memory allocate it through the nvkms
+	 * GEM allocation ioctl with block_linear=1 and create their FB with the
+	 * matching block-linear modifier.
+	 *
+	 * In-kernel DRM clients (e.g. fbdev=1 via drm_client_open, which has
+	 * file_priv->filp == NULL) require kernel vmap(). GSP-RM-backed devices
+	 * back them with scannable page-backed sysmem since direct BAR1 kernel
+	 * vmaps return -EOPNOTSUPP (#1525). Pre-GSP devices (Kepler etc.) keep
+	 * the stock static BAR1 VRAM scanout path: their display engine does not
+	 * have the GSP sysmem ctxdma registration path, and their static BAR1
+	 * kernel vmap is revoked synchronously on GPU removal (#1525). */
 	nv_gem = nv_rs_gem_create_nvkms(
 		nv_dev, size, 0, 0,
-		(!file_priv || !file_priv->filp) ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U);
-	if (IS_ERR(nv_gem))
+		((!file_priv || !file_priv->filp) &&
+		 nv_dev->caps.is_gsp_rm) ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U);
+	if (IS_ERR(nv_gem)) {
+		pr_info_ratelimited("nvidia_rs_drm: dumb_create %ux%u bpp %u (%llu bytes) failed %ld\n",
+				    args->width, args->height, args->bpp, size,
+				    PTR_ERR(nv_gem));
 		return PTR_ERR(nv_gem);
+	}
+	if (!nv_dev->caps.is_gsp_rm && (!file_priv || !file_priv->filp) &&
+	    nv_gem->kms_mem && !nv_gem->kms_mem->is_vidmem) {
+		pr_info_ratelimited("nvidia_rs_drm: dumb_create %ux%u bpp %u: Kepler fbdev requires VRAM scanout backing\n",
+				    args->width, args->height, args->bpp);
+		drm_gem_object_put(&nv_gem->base);
+		return -EOPNOTSUPP;
+	}
+	pr_debug("nvidia_rs_drm: dumb_create %ux%u bpp %u pitch %llu size %llu gem %zu\n",
+		 args->width, args->height, args->bpp, pitch, size, nv_gem->base.size);
 
 	ret = drm_gem_handle_create(file_priv, &nv_gem->base, &args->handle);
 	drm_gem_object_put(&nv_gem->base);
-	if (ret)
+	if (ret) {
+		pr_info_ratelimited("nvidia_rs_drm: dumb_create handle_create failed %d\n", ret);
 		return ret;
+	}
 
 	args->pitch = (u32)pitch;
 	args->size = size;
@@ -4372,29 +4666,130 @@ static bool nv_rs_drm_pclk_exceeds_31bit_limit(const struct nv_rs_drm_device *nv
 	       (u64)clock_khz * 1000ULL > 0x7fffffffULL;
 }
 
+static bool nv_rs_kepler_scanout_format(u32 format)
+{
+	switch (format) {
+	case DRM_FORMAT_XRGB8888:
+	case DRM_FORMAT_ARGB8888:
+	case DRM_FORMAT_XBGR8888:
+	case DRM_FORMAT_ABGR8888:
+	case DRM_FORMAT_XBGR2101010:
+	case DRM_FORMAT_ABGR2101010:
+	case DRM_FORMAT_RGB565:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/* Validate a framebuffer for scanout inside an SRCU section that returned
+ * `kms`: every plane must have a safe backing, a legal programmed pitch/layout
+ * for its modifier, and a footprint covered by the GEM object. Kepler also
+ * requires VRAM backing whose 256-byte encoded address stays inside the
+ * allocation. */
+static int nv_rs_fb_validate_scanout(struct nv_rs_drm_device *nv_dev,
+				     struct nv_rs_kms_device *kms,
+				     struct drm_framebuffer *fb)
+{
+	struct nv_rs_drm_fb *nv_fb;
+	struct drm_mode_fb_cmd2 cmd;
+	unsigned int i, planes;
+	bool kepler = nv_dev->caps.disp_class == 0x9170U;
+
+	if (!fb || !fb->format || fb->width == 0 || fb->height == 0)
+		return -EINVAL;
+	planes = fb->format->num_planes;
+	if (planes == 0 || planes > DRM_FORMAT_MAX_PLANES)
+		return -EINVAL;
+	nv_fb = to_nv_fb(fb);
+	memset(&cmd, 0, sizeof(cmd));
+	cmd.width = fb->width;
+	cmd.height = fb->height;
+	cmd.pixel_format = fb->format->format;
+	if (nv_fb->has_modifier)
+		cmd.flags |= DRM_MODE_FB_MODIFIERS;
+
+	for (i = 0; i < planes; i++) {
+		struct nv_rs_gem_object *gem;
+		struct nv_rs_kms_memory *mem;
+		unsigned int width, height;
+		u64 min_pitch, min_size;
+		int ret;
+
+		if (!fb->obj[i])
+			return -EINVAL;
+		gem = to_nv_gem(fb->obj[i]);
+		cmd.pitches[i] = fb->pitches[i];
+		cmd.offsets[i] = fb->offsets[i];
+		cmd.modifier[i] = nv_fb->plane_modifiers[i];
+		width = fb->width / (i ? fb->format->hsub : 1U);
+		height = fb->height / (i ? fb->format->vsub : 1U);
+		if (!width || !height)
+			return -EINVAL;
+		min_pitch = drm_format_info_min_pitch(fb->format, i, width);
+		if (!min_pitch || (u64)cmd.pitches[i] < min_pitch)
+			return -EINVAL;
+		ret = nv_rs_fb_validate_gem_kms(nv_dev, kms, gem, false);
+		if (ret)
+			return ret;
+		ret = nv_rs_fb_plane_size(nv_dev, &cmd, i, gem, height,
+					  min_pitch, &min_size);
+		if (ret)
+			return ret;
+		if (min_size > fb->obj[i]->size)
+			return -EINVAL;
+		if (!kepler)
+			continue;
+		mem = READ_ONCE(gem->kms_mem);
+		if (!mem || !mem->is_vidmem || mem->no_scanout)
+			return -EOPNOTSUPP;
+		if ((mem->vram_offset & 0xffULL) ||
+		    ((u64)cmd.offsets[i] & 0xffULL))
+			return -EINVAL;
+		if (((mem->vram_offset + (u64)cmd.offsets[i]) >> 8) >
+		    0xffffffffULL)
+			return -EINVAL;
+		if (min_size > mem->size)
+			return -EINVAL;
+	}
+	if (kepler && !nv_rs_kepler_scanout_format(fb->format->format))
+		return -EOPNOTSUPP;
+	return 0;
+}
+
 static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
+					     struct nv_rs_kms_device *kms,
 					     struct drm_plane_state *ps)
 {
 	struct nv_rs_drm_fb *afb;
 	struct nv_rs_gem_object *agem;
+	struct nv_rs_kms_memory *mem;
 
 	if (!ps || !ps->fb || ps->fb->width == 0 || ps->fb->height == 0)
+		return false;
+	if (nv_rs_fb_validate_scanout(nv_dev, kms, ps->fb) != 0)
 		return false;
 	afb = to_nv_fb(ps->fb);
 	agem = afb->nv_gem;
 	if (!agem)
 		return false;
-	if (nv_dev->caps.window_channel_class >= 0xc97eU) {
-		if (agem->kind == NV_RS_GEM_DMABUF &&
-		    agem->import_sgt &&
-		    agem->import_sgt->nents == 1 &&
+	if (agem->kind == NV_RS_GEM_DMABUF) {
+		if (nv_dev->caps.window_channel_class >= 0xc97eU &&
+		    agem->import_sgt && agem->import_sgt->nents == 1 &&
 		    agem->import_sgt->sgl)
-			return (sg_dma_address(agem->import_sgt->sgl) + ps->fb->offsets[0]) != 0;
-		return agem->kms_mem != NULL &&
-		       agem->kms_mem->is_vidmem != 0 &&
-		       (agem->kms_mem->vram_offset + ps->fb->offsets[0]) != 0;
+			return (sg_dma_address(agem->import_sgt->sgl) +
+				ps->fb->offsets[0]) != 0;
+		return false;
 	}
-	return agem->kms_mem != NULL && agem->kms_mem->rm_ctxdma_handle != 0;
+	if (!kms || agem->kms_disowned)
+		return false;
+	mem = READ_ONCE(agem->kms_mem);
+	if (!mem || mem->no_scanout)
+		return false;
+	if (nv_dev->caps.window_channel_class >= 0xc97eU)
+		return mem->is_vidmem != 0 &&
+		       (mem->vram_offset + ps->fb->offsets[0]) != 0;
+	return mem->rm_ctxdma_handle != 0;
 }
 
 static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
@@ -4409,6 +4804,16 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 		return -EINVAL;
 	if (!crtc_state->enable)
 		return 0;
+	if (!kms)
+		return -ENODEV;
+	if (!nv_kms.prepare_head)
+		return -EOPNOTSUPP;
+	{
+		int ret = nv_kms.prepare_head(kms, to_nv_crtc(crtc)->head, true);
+
+		if (ret)
+			return ret;
+	}
 	if (crtc_state->active &&
 	    (crtc_state->adjusted_mode.hdisplay == 0 ||
 	     crtc_state->adjusted_mode.vdisplay == 0 ||
@@ -4420,17 +4825,36 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 		if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev,
 						       crtc_state->adjusted_mode.clock))
 			return -EINVAL;
+		{
+			struct drm_plane *planes[2] = { crtc->primary, crtc->cursor };
+			unsigned int pi;
+
+			for (pi = 0; pi < ARRAY_SIZE(planes); pi++) {
+				struct drm_plane *plane = planes[pi];
+				struct drm_plane_state *ps;
+				int vret;
+
+				if (!plane)
+					continue;
+				ps = drm_atomic_get_new_plane_state(state, plane);
+				if (!ps)
+					ps = plane->state;
+				if (!ps || !ps->fb || ps->crtc != crtc)
+					continue;
+				if (pi == 1 && !ps->visible)
+					continue;
+				vret = nv_rs_fb_validate_scanout(nv_dev, kms, ps->fb);
+				if (vret)
+					return vret;
+			}
+		}
 		if (crtc_state->async_flip) {
 			struct drm_plane_state *aps = crtc->primary ?
 				drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
 
-			/* without `kms` the removal may be giving the backing's KMS memory back: nothing to look at
-			 * and nothing to flip to */
-			if (!kms)
-				return -ENODEV;
 			if (!aps && crtc->primary)
 				aps = crtc->primary->state;
-			if (!nv_rs_async_flip_fb_programmable(nv_dev, aps))
+			if (!nv_rs_async_flip_fb_programmable(nv_dev, kms, aps))
 				return -EINVAL;
 		}
 		if (kms && nv_kms.validate_mode) {
@@ -4508,14 +4932,17 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 					  struct nv_rs_kms_device *kms)
 {
 	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 	struct nv_rs_kms_head_commit commit;
+	int rc;
 
 	(void)state;
 	/* Detach scanout window and wait for Core UPDATE completion before
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
 	mutex_lock(&nv_crtc->cursor_lock);
+	rc = kms ? 0 : -ENODEV;
 	if (kms) {
-		int rc = 0, tries;
+		int tries;
 
 		memset(&commit, 0, sizeof(commit));
 		commit.head = nv_crtc->head;
@@ -4530,8 +4957,19 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 			pr_warn_ratelimited("nvidia_rs_drm: head %u disable commit failed (%d)\n",
 					    commit.head, rc);
 	}
-	WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
+	if (rc == 0)
+		WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 	mutex_unlock(&nv_crtc->cursor_lock);
+	if (rc != 0) {
+		/* Disable not confirmed: keep cursor/event state and retained
+		 * framebuffers, and retain the active/ambiguous plane FBs. */
+		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
+		struct drm_plane_state *cs = crtc->cursor ? crtc->cursor->state : NULL;
+
+		nv_rs_drm_retained_planes(nv_dev, nv_crtc, ps, cs, false);
+		return;
+	}
+	nv_rs_drm_retained_planes(nv_dev, nv_crtc, NULL, NULL, true);
 	drm_crtc_vblank_off(crtc);
 	if (crtc->state && !crtc->state->active && crtc->state->event) {
 		unsigned long flags;
@@ -4654,7 +5092,15 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 	if (kms && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
 		struct drm_plane_state *cs = crtc->cursor ? crtc->cursor->state : NULL;
+		int pre_rc = 0;
 		u32 ci;
+
+		if (ps && ps->fb)
+			pre_rc = nv_rs_fb_validate_scanout(nv_dev, kms, ps->fb);
+		if (!pre_rc && cs && cs->fb && cs->visible)
+			pre_rc = nv_rs_fb_validate_scanout(nv_dev, kms, cs->fb);
+		if (pre_rc)
+			goto retain_fail;
 
 		memset(&commit, 0, sizeof(commit));
 		commit.head = to_nv_crtc(crtc)->head;
@@ -4705,9 +5151,16 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 				    nv_fb->nv_gem->import_sgt->sgl)
 					commit.primary_dma_addr =
 						sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
-				else if (nv_fb->nv_gem->kms_mem) {
-					commit.primary_mem = nv_fb->nv_gem->kms_mem;
-					if (!nv_fb->nv_gem->kms_mem->is_vidmem &&
+				else if (nv_fb->nv_gem->kind == NV_RS_GEM_NVKMS) {
+					struct nv_rs_kms_memory *mem =
+						READ_ONCE(nv_fb->nv_gem->kms_mem);
+
+					if (!mem) {
+						pre_rc = -ENODEV;
+						goto retain_fail;
+					}
+					commit.primary_mem = mem;
+					if (!mem->is_vidmem &&
 					    nv_fb->nv_gem->fbdev_sgt &&
 					    nv_fb->nv_gem->fbdev_sgt->sgl) {
 						if (nv_dev->pdev)
@@ -4732,8 +5185,8 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 			commit.cursor_y = cs->crtc_y;
 			commit.cursor_w = cs->crtc_w;
 			commit.cursor_h = cs->crtc_h;
-			if (cur_fb->nv_gem && cur_fb->nv_gem->kms_mem)
-				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
+			if (cur_fb->nv_gem && cur_fb->nv_gem->kind == NV_RS_GEM_NVKMS)
+				commit.cursor_mem = READ_ONCE(cur_fb->nv_gem->kms_mem);
 		}
 		{
 			int tries;
@@ -4752,20 +5205,34 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
 					   (commit.cursor_mem && cs && cs->fb) ?
 					   cs->fb->base.id : 0);
+				nv_rs_drm_retained_planes(nv_dev, nv_crtc, ps, cs, true);
 			} else {
-				/* Force subsequent cursor moves through a full commit
-				 * until hardware programming succeeds again. */
-				WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
+				/* Failed commit: keep cursor/event state and retain
+				 * both the previous and the unconfirmed new FBs. */
+				nv_rs_drm_retained_planes(nv_dev, nv_crtc, ps, cs, false);
 				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
 						    commit.head, commit_rc);
 			}
 		}
 		mutex_unlock(&nv_crtc->cursor_lock);
+		goto flush_done;
+
+retain_fail:
+		commit_rc = pre_rc;
+		nv_rs_drm_retained_planes(nv_dev, nv_crtc, ps, cs, false);
+		pr_warn_ratelimited("nvidia_rs_drm: head %u flip validation failed (%d)\n",
+				    to_nv_crtc(crtc)->head, pre_rc);
+flush_done:
+		;
 	}
 
-	if (crtc_state && crtc_state->event) {
+	/* Only a confirmed enabled commit may signal completion. A failed commit
+	 * or an inactive/missing KMS path leaves the event and cursor state for the
+	 * next retry (or the disable path's explicit completion). */
+	if (kms && crtc_state && crtc_state->active && crtc_state->event &&
+	    commit_rc == 0) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (crtc_state->async_flip && commit_rc == 0)
+		if (crtc_state->async_flip)
 			drm_crtc_send_vblank_event(crtc, crtc_state->event);
 		else if (drm_crtc_vblank_get(crtc) == 0)
 			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
@@ -5316,6 +5783,7 @@ static void nv_rs_drm_master_drop(struct drm_device *dev,
 static void nv_rs_drm_release(struct drm_device *dev)
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	int close_rc = 0;
 
 	if (!nv_dev)
 		return;
@@ -5331,13 +5799,110 @@ static void nv_rs_drm_release(struct drm_device *dev)
 	if (nv_dev->pdev)
 		pci_dev_put(nv_dev->pdev);
 	/* a device that never went through nv_rs_drm_detach_kms() (a registration that failed after its DRM
-	 * device was allocated) still holds its KMS device here */
-	if (nv_dev->kms_dev)
-		nv_kms.close_device(nv_dev->kms_dev);
+	 * device was allocated) still holds its KMS device here. Close and quiesce it before dropping the
+	 * retained framebuffer references that may keep its scanout memory alive. */
+	if (nv_dev->kms_dev) {
+		close_rc = nv_kms.close_device(nv_dev->kms_dev);
+		nv_dev->kms_dev = NULL;
+	}
+	if (close_rc || nv_dev->kms_close_unconfirmed) {
+		nv_rs_drm_retain_unconfirmed(nv_dev);
+		return;
+	}
+	nv_rs_drm_retained_clear(nv_dev);
 	kfree(nv_dev);
 }
 
 DEFINE_DRM_GEM_FOPS(nv_rs_drm_fops);
+
+#ifdef NV_RS_DRM_FBDEV_FULL_DIRTY
+/* The generic drm_fbdev_ttm blitter copies only xres*cpp bytes per row and
+ * clamps to fb height, while the fbdev shadow is sized to the whole GEM
+ * object.  Its pitch tail and trailing bytes stay stale in GEM that way; flush
+ * the whole shadow byte-for-byte instead so the scanned-out surface is exactly
+ * the linear image applications draw into the fbdev console (Kepler's base
+ * surface is fetched MEMORY_LAYOUT_PITCH with the kind-0 ctxdma and page SP). */
+static int nv_rs_drm_fbdev_fb_dirty(struct drm_fb_helper *helper,
+				    struct drm_clip_rect *clip)
+{
+	struct drm_client_buffer *buffer = helper->buffer;
+	struct fb_info *info = helper->info;
+	struct iosys_map dst;
+	size_t size;
+	int ret;
+
+	if (!(clip->x1 < clip->x2 && clip->y1 < clip->y2))
+		return 0;
+	if (!buffer || !info || !info->screen_buffer)
+		return 0;
+
+	size = buffer->gem->size;
+	if (size > info->fix.smem_len)
+		size = info->fix.smem_len;
+
+	mutex_lock(&helper->lock);
+	if (to_nv_gem(buffer->gem)->kind == NV_RS_GEM_NVKMS) {
+		struct nv_rs_gem_object *nv_gem = to_nv_gem(buffer->gem);
+		struct nv_rs_drm_device *nv_dev = nv_gem->nv_dev;
+		struct nv_rs_kms_memory *mem;
+		struct nv_rs_kms_device *kms;
+		int idx;
+
+		kms = nv_rs_kms_enter(nv_dev, &idx);
+		mem = (kms && !nv_gem->kms_disowned) ?
+		      READ_ONCE(nv_gem->kms_mem) : NULL;
+		if (!kms || !mem) {
+			ret = -ENODEV;
+		} else if (mem->is_vidmem && mem->bar1_phys) {
+			void *addr = NULL;
+
+			if (!nv_kms.fbdev_vmap || !nv_kms.fbdev_vunmap) {
+				ret = -EOPNOTSUPP;
+			} else {
+				ret = nv_kms.fbdev_vmap(kms, mem, &addr);
+				if (!ret) {
+					iosys_map_set_vaddr_iomem(&dst,
+						(void __iomem __force *)addr);
+					iosys_map_memcpy_to(&dst, 0,
+							    info->screen_buffer, size);
+					nv_kms.fbdev_vunmap(kms, mem, addr);
+				}
+			}
+		} else {
+			ret = drm_client_buffer_vmap_local(buffer, &dst);
+			if (!ret) {
+				iosys_map_memcpy_to(&dst, 0,
+						    info->screen_buffer, size);
+				drm_client_buffer_vunmap_local(buffer);
+			}
+		}
+		nv_rs_kms_exit(idx);
+	} else {
+		ret = drm_client_buffer_vmap_local(buffer, &dst);
+		if (!ret) {
+			iosys_map_memcpy_to(&dst, 0, info->screen_buffer, size);
+			drm_client_buffer_vunmap_local(buffer);
+		}
+	}
+	mutex_unlock(&helper->lock);
+	return ret;
+}
+
+static const struct drm_fb_helper_funcs nv_rs_drm_fbdev_helper_funcs = {
+	.fb_dirty = nv_rs_drm_fbdev_fb_dirty,
+};
+
+static int nv_rs_drm_fbdev_probe(struct drm_fb_helper *fb_helper,
+				 struct drm_fb_helper_surface_size *sizes)
+{
+	int ret = drm_fbdev_ttm_driver_fbdev_probe(fb_helper, sizes);
+
+	if (ret)
+		return ret;
+	fb_helper->funcs = &nv_rs_drm_fbdev_helper_funcs;
+	return 0;
+}
+#endif
 
 static struct drm_driver nv_rs_drm_driver = {
 	.driver_features           = DRIVER_GEM | DRIVER_RENDER |
@@ -5362,7 +5927,9 @@ static struct drm_driver nv_rs_drm_driver = {
 	.major                     = 1,
 	.minor                     = 0,
 	.patchlevel                = 0,
-#if defined(DRM_FBDEV_TTM_DRIVER_OPS)
+#if defined(NV_RS_DRM_FBDEV_FULL_DIRTY)
+	.fbdev_probe                = nv_rs_drm_fbdev_probe,
+#elif defined(DRM_FBDEV_TTM_DRIVER_OPS)
 	DRM_FBDEV_TTM_DRIVER_OPS,
 #endif
 };
@@ -5410,11 +5977,15 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
  */
 static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 {
+	LIST_HEAD(release_video);
 	struct nv_rs_kms_device *kms = nv_dev->kms_dev;
 	struct nv_rs_gem_object *nv_gem, *next;
+	int close_rc;
 
-	if (!kms)
+	if (!kms) {
+		nv_rs_drm_retained_clear(nv_dev);
 		return;
+	}
 	WRITE_ONCE(nv_dev->kms_dev, NULL);
 	synchronize_srcu(&nv_rs_kms_srcu);
 	/* no ioctl arms another fence now; the armed ones give their RM waiters back before the client goes, those a last
@@ -5427,7 +5998,16 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 		 * finds no device and gets SIGBUS */
 		if (nv_gem->kms_mem)
 			nv_rs_gem_zap_mappings(&nv_gem->base);
-		if (nv_gem->kms_mem && !nv_gem->kms_mem->is_vidmem && nv_gem->kms_mem->pages) {
+		if (nv_gem->kms_mem && nv_gem->kms_mem->is_vidmem) {
+			/* Do not return video memory before the KMS close has
+			 * confirmed the display stopped. Keep the object off the
+			 * tracked list but hold its KMS memory reference until
+			 * close reports success (or retain it on failure). */
+			list_move_tail(&nv_gem->dev_link, &release_video);
+			nv_gem->tracked = false;
+			continue;
+		}
+		if (nv_gem->kms_mem && nv_gem->kms_mem->pages) {
 			/* an exported DMA-BUF's importer or a kernel vmap may still use these pages: they stay with
 			 * the object until its final release; the device-bound parts go now */
 			nv_kms.disown_memory(kms, nv_gem->kms_mem);
@@ -5441,7 +6021,25 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 	mutex_unlock(&nv_dev->gem_lock);
 	/* a GEM object freed meanwhile waited for this before it looked at its KMS memory */
 	complete_all(&nv_dev->kms_detached);
-	nv_kms.close_device(kms);
+	/* The KMS close quiesces the display and quarantines any VRAM it cannot
+	 * confirm stopped; only then may DRM drop the retained reference that can
+	 * free a framebuffer still selected by hardware. */
+	close_rc = nv_kms.close_device(kms);
+	if (close_rc) {
+		nv_rs_drm_retain_unconfirmed(nv_dev);
+		list_for_each_entry_safe(nv_gem, next, &release_video, dev_link)
+			list_del_init(&nv_gem->dev_link);
+		return;
+	}
+	list_for_each_entry_safe(nv_gem, next, &release_video, dev_link) {
+		list_del_init(&nv_gem->dev_link);
+		/* A confirmed close freed every mem_list entry, including the KMS
+		 * device itself. Only drop the DRM-side reference; calling
+		 * free_memory(kms, ...) now would use the freed device. */
+		nv_rs_gem_detach_bar1_revoker(nv_gem);
+		nv_gem->kms_mem = NULL;
+	}
+	nv_rs_drm_retained_clear(nv_dev);
 }
 
 static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,
@@ -5517,6 +6115,8 @@ static int nv_rs_drm_register_gpu(u32 gpu_id, struct pci_dev *fallback_pdev)
 	INIT_LIST_HEAD(&nv_dev->link);
 	mutex_init(&nv_dev->gem_lock);
 	INIT_LIST_HEAD(&nv_dev->gem_list);
+	mutex_init(&nv_dev->retained_lock);
+	INIT_LIST_HEAD(&nv_dev->retained_fbs);
 	init_completion(&nv_dev->kms_detached);
 	init_waitqueue_head(&nv_dev->semsurf_cancels_wq);
 	mutex_init(&nv_dev->master_lock);
@@ -5609,7 +6209,11 @@ err_parent:
 	if (nv_dev->pdev)
 		pci_dev_put(nv_dev->pdev);
 err_close_kms:
-	nv_kms.close_device(nv_dev->kms_dev);
+	if (nv_kms.close_device(nv_dev->kms_dev)) {
+		nv_rs_drm_retain_unconfirmed(nv_dev);
+		mutex_unlock(&nv_rs_drm_reg_lock);
+		return ret;
+	}
 err_free:
 	kfree(nv_dev);
 	mutex_unlock(&nv_rs_drm_reg_lock);
@@ -5635,8 +6239,12 @@ static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev)
 		platform_device_unregister(nv_dev->plat_dev);
 	if (nv_dev->pdev)
 		pci_dev_put(nv_dev->pdev);
-	if (nv_dev->kms_dev)
-		nv_kms.close_device(nv_dev->kms_dev);
+	if (nv_dev->kms_dev) {
+		if (nv_kms.close_device(nv_dev->kms_dev)) {
+			nv_rs_drm_retain_unconfirmed(nv_dev);
+			return;
+		}
+	}
 	kfree(nv_dev);
 }
 

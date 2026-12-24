@@ -3532,9 +3532,14 @@ impl GpuFacts {
             fallback.default_mw
         };
     }
-    /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
+    /// Any pre-GSP GPU (Kepler GK10x, Maxwell GM10x/GM20x, Pascal GP100..GP108,
+    /// Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
-        matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
+        // `arch()[0]` is `(arch << 4)`; Kepler is `0x0e0`. The device node's
+        // attach handshake reads and stores 42 GPU registers, including
+        // `0x21c04` (display fuse) and the PCE-LCE words, to populate GPU
+        // facts; it does not configure the live display engine.
+        matches!(self.arch()[0], 0x0e0 | 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
     }
     /// An Ampere GA10x GPU (GA102..GA107), driven through GSP-RM.
     pub fn is_ga10x(&self) -> bool {
@@ -14521,8 +14526,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     gr_caps_v2_pre_gsp(&caps, params)
                 }
             }
-            // Any other GPU keeps the GV100 table it answered before.
-            CMD_GR_CAPS_V2 => match &gpu.gr_fs {
+            // Any other GPU keeps the GV100 table it answered before. Kepler
+            // has no GR caps table here: its `gr_fs` is populated by the attach
+            // register read, but the GV100 fallback holds GV100 bits, so Kepler
+            // must reach the catch-all `NOT_SUPPORTED` arm instead.
+            CMD_GR_CAPS_V2 if gpu.arch()[0] != 0x0e0 => match &gpu.gr_fs {
                 Some(_) => gr_caps_v2(&pre_gsp_gr_caps(None, false), params),
                 None => status::NOT_SUPPORTED,
             },

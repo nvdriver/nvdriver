@@ -7064,8 +7064,9 @@ fn wave8_wpr_info_three_tier_vram_pascal_uvm_and_ptop_discovery() {
         Some((0x0003_f000_0000, 0x0003_f0f1_ffff))
     );
 
-    // 2. 3-tier VRAM sizing: Maxwell (sum of per-FBPA CSTATUS 0x11020c + i * 0x1000, NOT the
-    //    broadcast 0x10f20c), Pascal/Volta/Turing (0x100ce0), Ampere+ (0x1183a4).
+    // 2. Tiered VRAM sizing: Kepler (sum of per-FBPA CSTATUS 0x11020c + i * 0x1000 over the
+    //    PTOP NUM_FBPAS partitions), Maxwell (same sum, NOT the broadcast 0x10f20c),
+    //    Pascal/Volta/Turing (0x100ce0), Ampere+ (0x1183a4).
     assert_eq!(
         read_vram_bytes_for_family(ArchFamily::Maxwell2, |r| {
             Some(match r {
@@ -29948,4 +29949,21 @@ fn tesla_clock_scope_leaves_every_other_board_unchanged() {
     let mut sub = tesla_subdevice(P40_IDS.0, P40_IDS.1, &rom);
     sub.facts().refresh_tesla_clocks(|_| Some(0), tesla_slot());
     assert!(sub.facts().tesla_clocks().is_none());
+}
+
+#[test]
+fn kepler_is_a_pre_gsp_physical_device() {
+    // GK107 silicon: PMC_BOOT_0 = 0x0e7290a2 (arch 0x0e, impl 7).
+    let gk107 = GpuFacts::new(0x0e72_90a2, 0x0fe9_10de, 0, 0xa2);
+    assert_eq!(gk107.arch()[0], 0x0e0);
+    assert!(gk107.is_pre_gsp());
+    // GK104/GK106 share arch 0x0e. They are refused by the boot path, but
+    // the RM API facts must still classify them as pre-GSP so the attach
+    // handshake reads the display fuse exactly as it does for Volta.
+    let gk104 = GpuFacts::new(0x0e40_00a1, 0x1180_10de, 0, 0xa1);
+    assert_eq!(gk104.arch()[0], 0x0e0);
+    assert!(gk104.is_pre_gsp());
+    // Turing is driven through GSP-RM and must not take the pre-GSP path.
+    let tu102 = GpuFacts::new(0x1620_00a1, 0x1e04_10de, 0, 0xa1);
+    assert!(!tu102.is_pre_gsp());
 }

@@ -1188,7 +1188,13 @@ impl KernelGpu {
             let implementation = (info.boot42 >> 20) & 15;
             // Tuple admission does not establish a live HAL factory or hardware
             // state. Never fabricate factory slots/readiness from this match.
-            if !hardware::runtime_chip_admitted(info.boot0, info.boot42) {
+            // Kepler is absent from the 580.178.04 chip table (580 dropped the
+            // 470 branch), so its tuple comes from the 470.256.02 table. Both
+            // the explicit PCI ID and the arch/impl tuple must agree before
+            // probe admits the part; neither source alone is enough.
+            let kepler_known = hardware::is_kepler_device(info.device)
+                && (architecture, implementation) == (0x0e, 0x07);
+            if !hardware::runtime_chip_admitted(info.boot0, info.boot42) && !kepler_known {
                 return Err(-95);
             }
             // Original PCI probe begins with a conservative 32-bit DMA mask. A

@@ -210,7 +210,17 @@ pub const KEPLER_FBPA_CSTATUS_MB_MASK: u32 = MAXWELL_FBPA_CSTATUS_MB_MASK;
 /// silicon, where probe #2 measured two 1024 MiB FBPAs = 2 GiB. Recheck it before
 /// admitting GK208.
 /// Returns `None` on an unreadable/`0xbadf....` register, zero or absurd
-/// topology counts, or an empty sum; no synthetic fallback.
+/// topology counts, an empty sum, or a total outside [`VRAM_BYTES_PLAUSIBLE`];
+/// no synthetic fallback.
+///
+/// Known limitation (FBPA-disabled GK107M): `NV_PTOP_SCAL_NUM_FBPAS` (`0x2243c`) is treated
+/// as the sole enable source and every counted partition's `NV_PFBPA_CSTATUS`
+/// (`0x11020c`/`0x11120c` + stride) is summed. There is no field hardware/register evidence
+/// for a GK107M with one FBPA disabled (the relevant `0x2243c`, `0x22554`, `0x11020c`,
+/// `0x11120c` values were never captured in that configuration), so whether a disabled
+/// partition remains counted in `NUM_FBPAS` or still reports a nonzero CSTATUS is unknown.
+/// On such a board this routine could therefore over-report VRAM; no speculative fuse-mask
+/// assumption is applied, and the caller still refuses implausible totals.
 pub fn read_kepler_fb_bytes(mut read32: impl FnMut(u32) -> Option<u32>) -> Option<u64> {
     let mut rd = |reg: u32| read32(reg).filter(|&v| v != 0xffff_ffff && (v >> 20) != 0xbad);
     let num_fbps = rd(KEPLER_NUM_FBPS)?;
@@ -227,7 +237,8 @@ pub fn read_kepler_fb_bytes(mut read32: impl FnMut(u32) -> Option<u32>) -> Optio
         let reg = KEPLER_FBPA_CSTATUS.checked_add(fbpa.checked_mul(KEPLER_FBPA_STRIDE)?)?;
         total_mb += u64::from(rd(reg)? & KEPLER_FBPA_CSTATUS_MB_MASK);
     }
-    (total_mb != 0).then_some(total_mb << 20)
+    let bytes = total_mb << 20;
+    VRAM_BYTES_PLAUSIBLE.contains(&bytes).then_some(bytes)
 }
 
 /// Lower + upper range of `0x100ce0` as GM10x/GM20x RM programs it (`_nv046003rm`): lower
@@ -2026,6 +2037,28 @@ mod tests {
                 0x0002_2554 => Some(0xffff_fffe),
                 0x0011_020c => Some(0x400),
                 _ => None,
+            }),
+            None
+        );
+        // Totals outside VRAM_BYTES_PLAUSIBLE reject (below 64 MiB / above 4 TiB).
+        assert_eq!(
+            read_vram_bytes(VramSizing::Kepler, |reg| match reg {
+                0x0002_2438 => Some(1),
+                0x0002_243c => Some(2),
+                0x0002_2554 => Some(0),
+                0x0011_020c => Some(8),
+                0x0011_120c => Some(8),
+                _ => None,
+            }),
+            None
+        );
+        assert_eq!(
+            read_vram_bytes(VramSizing::Kepler, |reg| match reg {
+                0x0002_2438 => Some(1),
+                0x0002_243c => Some(33),
+                0x0002_2554 => Some(0),
+                0x0011_020c => Some(KEPLER_FBPA_CSTATUS_MB_MASK),
+                _ => Some(KEPLER_FBPA_CSTATUS_MB_MASK),
             }),
             None
         );

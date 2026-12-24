@@ -109,6 +109,14 @@ u64 nv_rs_clock_monotonic_ns(void)
 /* Host stand-in for clock_adapter.c: one 4 ms tick (HZ=250), the same order as a kernel jiffy. */
 u64 nv_rs_clock_tick_resolution_ns(void) { return 4000000; }
 
+/* No live GPU node in the kernel-unit host harness: the Kepler PRAMIN scrub
+ * provider fails closed with INVALID_STATE. */
+struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get(u32 gpu_id)
+{
+    (void)gpu_id;
+    return NULL;
+}
+
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
 {
     *cpu = calloc(1, 4096);

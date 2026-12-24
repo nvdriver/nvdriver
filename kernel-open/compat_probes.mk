@@ -7,6 +7,11 @@ ifeq ($(shell grep -A2 -E 'pci_resize_resource' $(NV_RS_PCI_H) 2>/dev/null | gre
 ccflags-y += -DNV_RS_PCI_RESIZE_EXCLUDE_BARS
 endif
 
+NV_RS_HEX_H := $(srctree)/include/linux/hex.h
+ifeq ($(shell test -f $(NV_RS_HEX_H) && echo y),y)
+ccflags-y += -DNV_RS_HAVE_LINUX_HEX_H
+endif
+
 NV_RS_TIMER_H := $(srctree)/include/linux/timer.h
 ifeq ($(shell grep -q 'timer_delete_sync' $(NV_RS_TIMER_H) 2>/dev/null && echo y),y)
 ccflags-y += -DNV_RS_HAVE_TIMER_DELETE_SYNC

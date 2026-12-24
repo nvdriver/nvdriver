@@ -396,14 +396,15 @@ impl DisplayProfile {
 
     /// Returns true if `rm_class` has a complete local display-allocation path.
     ///
-    /// The Kepler `0x9170`/`0x9171` and `0x9270`/`0x9271` object classes are
-    /// metadata only.  They stay out of this classifier until Kepler admission,
-    /// display qualification, and the complete local allocation path exist; a
-    /// class table by itself is not runtime support.
+    /// Kepler's GK107M EVO display and SFUSER classes (`0x9170`/`0x9171`) are
+    /// admitted for the local pre-NVDisplay KMS path.  The later Kepler
+    /// `0x9270`/`0x9271` object classes remain metadata only.
     pub const fn is_display_rm_class(rm_class: u32) -> bool {
         if matches!(
             rm_class,
             0x0073
+                | 0x9170
+                | 0x9171
                 | 0xc372
                 | 0x9470
                 | 0x9471
@@ -1127,11 +1128,25 @@ mod tests {
         assert_eq!(gk208.core_channel_class, 0x927d);
         assert_eq!(gk208.window_channel_class, 0x927c);
 
-        // The recovered classes are metadata, not an admitted runtime path.
-        assert!(!DisplayProfile::is_display_rm_class(0x9170));
-        assert!(!DisplayProfile::is_display_rm_class(0x9171));
+        // Admission: GK107M's DISP021X display/SFUSER objects (`0x9170`/`0x9171`)
+        // are allocatable by the local pre-NVDisplay path; the later Kepler
+        // layout's `0x9270`/`0x9271` remain out of the admitted set.
+        assert!(DisplayProfile::is_display_rm_class(0x9170));
+        assert!(DisplayProfile::is_display_rm_class(0x9171));
         assert!(!DisplayProfile::is_display_rm_class(0x9270));
         assert!(!DisplayProfile::is_display_rm_class(0x9271));
+
+        let gk107 = DisplayProfile::for_chip(ArchFamily::Kepler, 0x0e, 7);
+        assert_eq!(gk107.disp_class, 0x9170);
+        assert_eq!(gk107.sf_user_class, 0x9171);
+        assert_eq!(gk107.core_channel_class, 0x917d);
+        assert_eq!(gk107.window_channel_class, 0x917c);
+        assert_eq!(gk107.overlay_channel_class, 0x917e);
+        assert_eq!(
+            (gk107.max_heads, gk107.max_sors, gk107.max_windows),
+            (4, 4, 0)
+        );
+        assert!(!gk107.is_nvdisplay);
     }
 
     #[test]
