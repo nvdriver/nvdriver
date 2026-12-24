@@ -882,8 +882,7 @@ pub fn observe_hardware_activity<B: RegisterIo>(
             continue;
         }
         let pbdmas = topology.pbdmas_for_runlist(runlist)?;
-        for slot in 0..usize::from(pbdmas.count) {
-            let pbdma = pbdmas.ids[slot];
+        for &pbdma in pbdmas.ids.iter().take(usize::from(pbdmas.count)) {
             if pbdma >= 16 {
                 return Err(Error::PbdmaCount);
             }
