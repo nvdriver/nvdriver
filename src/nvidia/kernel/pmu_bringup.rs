@@ -6363,8 +6363,8 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // records a clean SET acknowledgment. VFE evaluation requires a later LOAD.
 // Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
 // THERM_CHANNEL group had the fan policy's ROM row. Stage 12 (FAN_LOAD(0), SET 0x16,
-// SET 0x17): the fan close; 0 = accepted, all ones = not tried, else the status. A SET
-// was not sent with 0x40 (no coolers accepted), 0x63 (area held) or 0x84 (not staged).
+// SET 0x17): the fan close; 0 = accepted, all ones = not tried, else the status. Not sent, for example: 0x40 (no
+// coolers accepted; also the PMU's 0x35), 0x63 (area held), 0x84 (not staged), 0xc0 (transport failed, pass refused).
 // ---------------------------------------------------------------------------------------
 
 /// Size of `Persist::power_req_buf`: the largest built request
@@ -7261,7 +7261,7 @@ fn teardown_gv100_pmu_fan(io: &mut PmuIo<'_, '_>) {
     let Some(mut fan) = field!(io, fan).take() else {
         return;
     };
-    // stock divergence SD-135: also after an open that failed.
+    // stock divergence SD-135: also after a GPU open that failed later than the fan session's.
     if fan.posted || fan.cooling.requires_unload(field!(io, transport), io) {
         // SAFETY: the locked GPU registers provide the live PCI token.
         let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };

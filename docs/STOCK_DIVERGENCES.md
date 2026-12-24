@@ -2037,15 +2037,15 @@ a new entry starts at SD-26.
   SETs (`0x45dcc3`). A failed cooler SET (`0x45df8a`) does not stop the policy SET (`0x45dfea`), and no failure stops
   the unload. A third group (class 0x18, `0x45debe`) needs `OBJPMU+0x91b`, which GV100's `_nv052503rm` does not set.
   After a first open that failed, stock skips the unload pass. Whether its object cleanup still reaches the fan close
-  is not known. Its open stops at the first failed SET (`0x45d9a3`), so its PMU never gets policies without coolers.
+  is not known. Its open stops at the first failed SET (`0x45d9a3`), so it sends no policies after refused coolers.
 - **nvdriver:** a fan session holds the two register words read at open and whether a fan group was posted. It keeps
   the VBIOS image (1 MiB) in memory until `cleanup`, not only during start-up. `cleanup` forgets the session only if
   the ACR unload confirmed the PMU stop. A board whose ROM tables rule out a fan that we can drive gets no session
   and no register read.
-  `teardown_gv100_pmu_fan` sends stock's three commands before the PMU detach if a fan command was posted, also after
-  a failed open. An unclean reply to FAN_LOAD(0) counts as a failure (SD-28) and skips both SETs. A closing SET whose
-  area the PMU may still read (SD-142) is not sent. The policy SET is sent only if the PMU accepted a cooler SET in
-  this session. Only our close after a failed open can meet that case. No failure stops the detach or the PMU stop.
+  `teardown_gv100_pmu_fan` sends stock's three commands before the PMU detach if a fan group was sent or the fan load
+  may be on, also after a GPU open that failed later. An unclean reply to FAN_LOAD(0) is a failure (SD-28): no SET
+  follows. A closing SET whose area the PMU may still read (SD-142) is not sent, nor is the policy SET if the PMU
+  accepted no cooler SET; stock's close has no such check. No failure stops the detach or the PMU stop.
   The record ends with the bring-up in any case. A later open with a region still set only runs the ACR unload (SD-116).
 - **A failed FAN_LOAD(0) keeps no memory:** the PMU mappings go by the confirmed stop alone (SD-116). That stop means
   that the engine reset was seen on both edges and that the ACR image, loaded after it, halted (`wait_acr_stop`). The
