@@ -722,7 +722,7 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_drop_revoked_dmabuf_pins(gpu_id: u32);
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool);
+    fn nv_rs_rmapi_revoke_runtime_userd(gpu_id: u32, pm_lost: bool) -> bool;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_acquire_kms_pages(
         token: u64,
@@ -1334,9 +1334,9 @@ pub(crate) unsafe fn clear_bar1_static_state(gpu_id: u32) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn revoke_runtime_bar1(gpu_id: u32, pm_lost: bool) {
+pub(crate) unsafe fn revoke_runtime_bar1(gpu_id: u32, pm_lost: bool) -> bool {
     // SAFETY: Caller does not hold `nv_rs_rmapi_node_lock`, matching `rmapi_node.c` revocation lock order.
-    unsafe { nv_rs_rmapi_revoke_runtime_userd(gpu_id, pm_lost) };
+    unsafe { nv_rs_rmapi_revoke_runtime_userd(gpu_id, pm_lost) }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5856,7 +5856,7 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
         let gpu_id = nv_rs_pci_gpu_id(pci);
         if gpu_id != u32::MAX {
             nv_rs_rm_api_unlock();
-            nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
+            let bar1_retired = nv_rs_rmapi_revoke_runtime_userd(gpu_id, false);
             nv_rs_rmapi_node_lock();
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
@@ -5868,6 +5868,12 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
                     gpu_id,
                     false,
                 );
+                // An importer that stayed active past the drain bound kept the BAR1 window
+                // and its export: teardown must not write SPARSE entries over that window's
+                // translation while the export and its pins are still in place.
+                if !bar1_retired {
+                    (*ptr::addr_of_mut!(LIVE_ENGINES)).mark_bar1_retire_incomplete(gpu_id);
+                }
                 // Drop revoked dma-buf pins and release kernel `ioremap_wc` dynamic BAR1
                 // mappings before hardware teardown reclaims the BAR1 aperture, so a later
                 // re-activation can neither alias a stale kernel `ioremap` nor collide with

@@ -675,7 +675,10 @@ static int nv_rs_pm_do_suspend(struct device *dev, u32 action)
 
     nv_rs_modeset_notify_suspend(gpu_id);
     lost = !diagnostic_locked || nv_rs_gpu_pm_verify_alive(gpu) != 0;
-    nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost);
+    if (!nv_rs_rmapi_revoke_runtime_userd(gpu_id, lost))
+        dev_err(&pdev->dev,
+                "nvidia_rs: gpu %u: BAR1 window retained: dma-buf retirement incomplete at suspend\n",
+                gpu_id);
     error = lost ? nv_rs_pm_suspend_lost(pdev, owner, gpu_id, false)
                  : nv_rs_pm_suspend_alive(pdev, owner, gpu_id, false);
 
@@ -954,7 +957,10 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
                                             nv_rs_gpu_owner_runtime_pm_parked(owner));
     if (decision == 1) {
         if (nv_rs_gpu_pm_verify_alive(gpu)) {
-            nv_rs_rmapi_revoke_runtime_userd(gpu_id, true);
+            if (!nv_rs_rmapi_revoke_runtime_userd(gpu_id, true))
+                dev_err(&pdev->dev,
+                        "nvidia_rs: gpu %u: BAR1 window retained: dma-buf retirement incomplete on the lost-PM path\n",
+                        gpu_id);
             error = nv_rs_pm_suspend_lost(pdev, owner, gpu_id, true);
         } else {
             error = nv_rs_pm_suspend_alive(pdev, owner, gpu_id, true);

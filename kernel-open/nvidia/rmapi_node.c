@@ -3822,7 +3822,7 @@ void nv_rs_rmapi_bar1_static_ready(u32 gpu_id, u64 static_end);
 void nv_rs_rmapi_bar1_static_clear(u32 gpu_id);
 void nv_rs_rmapi_note_kernel_status(u32 escape, u32 id, u32 status);
 void nv_rs_modeset_register_bar1_revoke(void (*fn)(u32 gpu_id));
-static void nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost);
+static bool nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost);
 static void nv_rs_rmapi_revoke_gpu_dyn_bar1(int minor, unsigned int generation, u32 gpu_id);
 static void nv_rs_rmapi_dyn_bar1_release_file(struct nv_rs_rmapi_file *context);
 static bool nv_rs_dyn_bar1_file_busy(struct nv_rs_rmapi_file *context);
@@ -11006,8 +11006,11 @@ static void nv_rs_rmapi_revoke_gpu_userd(int minor, u32 generation)
 }
 
 /* Runtime stop can leave the PCI node registered. Close admission before
- * dropping the fault lock for any zaps, including on the lost PM path. */
-void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost)
+ * dropping the fault lock for any zaps, including on the lost PM path.
+ * Returns false when a dma-buf importer stayed active past the BAR1 drain bound: the
+ * BAR1 window and its export are retained, so the caller must not tear that window's
+ * translation down. */
+bool nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost)
 {
     struct nv_rs_rmapi_file *context, *next;
     unsigned long flags;
@@ -11031,7 +11034,7 @@ void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost)
     }
     mutex_unlock(&nv_rs_rmapi_userd_lock);
     mutex_unlock(&nv_rs_rmapi_userd_revoke_lock);
-    nv_rs_rmapi_revoke_dyn_bar1_runtime(gpu_id, pm_lost);
+    return nv_rs_rmapi_revoke_dyn_bar1_runtime(gpu_id, pm_lost);
 }
 
 /* Only a successful runtime activation opens admission. PM resume clears the
@@ -13253,7 +13256,7 @@ void nv_rs_rmapi_drop_revoked_dmabuf_pins(u32 gpu_id)
     }
 }
 
-static void nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost)
+static bool nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost)
 {
     struct pci_dev *pdev = NULL;
     unsigned long flags;
@@ -13298,6 +13301,7 @@ static void nv_rs_rmapi_revoke_dyn_bar1_runtime(u32 gpu_id, bool pm_lost)
     nv_rs_notify_modeset_bar1_revoke(gpu_id);
     if (pdev)
         pci_dev_put(pdev);
+    return complete;
 }
 
 static void nv_rs_rmapi_revoke_gpu_dyn_bar1(int minor, unsigned int generation, u32 gpu_id)
