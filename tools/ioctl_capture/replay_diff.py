@@ -134,6 +134,9 @@ def cmd_golden(a):
     workloads = {}
     for p in a.raw:
         name = p.rsplit("/", 1)[-1].removesuffix(".jsonl")
+        if name in workloads:
+            print(f"error: duplicate workload {name!r} from {p}", file=sys.stderr)
+            return 2
         workloads[name] = load_raw(p, keep_payload=a.keep_payload)
     with open(a.output, "w") as fh:
         json.dump({"driver": a.driver, "workloads": workloads}, fh, indent=0)
@@ -415,12 +418,13 @@ def cmd_diff(a):
 
     if a.baseline and not a.update_baseline and os.path.exists(a.baseline):
         with open(a.baseline) as fh:
-            baseline = {i.split(": payload mismatch at +", 1)[0] + ": payload mismatch"
-                        if ": payload mismatch at +" in i else i for i in json.load(fh)}
+            baseline = Counter(i.split(": payload mismatch at +", 1)[0] + ": payload mismatch"
+                               if ": payload mismatch at +" in i else i for i in json.load(fh))
     else:
-        baseline = set()
-    new = [i for i in issues if i not in baseline]
-    fixed = baseline - set(issues)
+        baseline = Counter()
+    observed = Counter(issues)
+    new = list((observed - baseline).elements())
+    fixed = list((baseline - observed).elements())
     payload_info = ""
     if metrics["payload_checked_steps"]:
         payload_info = (

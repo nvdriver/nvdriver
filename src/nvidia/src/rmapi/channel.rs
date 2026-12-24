@@ -309,6 +309,14 @@ pub trait Engine {
     /// after the first-open spine).
     fn timestamp(&mut self, gpu: u32) -> [u32; 2];
 
+    /// The GPU's PTIMER in nanoseconds for an RM control that returns it
+    /// (`tmrGetCurrentTime`), or the status to return instead of a time. A provider
+    /// that cannot read PTIMER refuses (the default). Unlike [`Self::timestamp`], a
+    /// failed or implausible read is an error, never a zero time.
+    fn read_ptimer_checked(&mut self, _gpu: u32) -> Result<u64, NvStatus> {
+        Err(status::NOT_SUPPORTED)
+    }
+
     /// The dummy page of the zombie-subcontext workaround (`kfifoGetDummyPageMemDesc`,
     /// KernelFifo+0x470; one zeroed 4 KiB page of video memory made by KernelFifo
     /// PostLoad `_nv040427rm`): its physical address. Subcontext 0 of a channel in a
@@ -1010,6 +1018,16 @@ pub trait Engine {
         self.unmap_space(gpu, pdb_phys, va, size)
     }
 
+    /// Evicts the GPU's L2 lines that cache system-memory pages of `gpu` before the pages
+    /// behind them are freed (stock `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY,
+    /// FB_CACHE_INVALIDATE)` at `memdescFree`). `memory::release` calls it with the engine the
+    /// caller already holds, so the eviction never borrows the live-engine pool again.
+    /// A provider without a hardware side does nothing; a failed eviction is reported by the
+    /// provider, and the pages are freed regardless, as stock does.
+    fn evict_sysmem_from_l2(&mut self, _gpu: u32) -> Result<(), NvStatus> {
+        Ok(())
+    }
+
     /// Returns `true` if the specific address space `(gpu, pdb_phys, space_id)` may still have
     /// active hardware/GSP PTEs or cached TLB entries.
     fn space_active(&self, gpu: u32, _pdb_phys: u64, _space_id: u64) -> bool {
@@ -1056,6 +1074,22 @@ pub trait Engine {
     /// (`0x00de`) telemetry buffer on `gpu`, if a live GSP session owns one.
     fn user_shared_data_backing(&self, _gpu: u32) -> Option<u64> {
         None
+    }
+
+    /// `0x20801816` `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` on `gpu`: the PEX lane error
+    /// status and the four lane error counters, read from BAR0 into `params`.
+    /// Defaults to `NOT_SUPPORTED`, the answer the control dispatch keeps when no engine is
+    /// active for `gpu` (stock answers `0x56` without a bus-interface object).
+    fn pex_lane_counters(&mut self, _gpu: u32, _params: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
+    }
+
+    /// `0x20801813` `NV2080_CTRL_CMD_BUS_GET_PEX_COUNTERS` on `gpu`: the PEX error
+    /// counters selected by the mask in `params`, read from BAR0 into `params`.
+    /// Defaults to `NOT_SUPPORTED`, the answer the control dispatch keeps when no engine
+    /// is active for `gpu` (stock answers `0x56` without a bus-interface object).
+    fn pex_counters(&mut self, _gpu: u32, _params: &mut [u8]) -> NvStatus {
+        status::NOT_SUPPORTED
     }
 
     /// Returns `true` if `gpu` may still have an active hardware/GSP address space whose PTEs are
@@ -1768,6 +1802,11 @@ pub struct MemoryInfo {
     pub handle: u32,
     pub size: u64,
     pub backing: Backing,
+    /// The GPU the memory was allocated on.
+    pub gpu: u32,
+    /// Where a `ContextDma` alias starts in that memory, and how many bytes it covers
+    /// (`limit + 1`); 0 and `size` for a memory handle.
+    pub window: (u64, u64),
 }
 
 /// The other objects of the client a constructor has to look at (the class table of
@@ -1853,9 +1892,14 @@ pub struct Share {
 pub struct Notifier {
     pub memory: u32,
     pub pages: OsToken,
+    /// Video address of the notifier array (already past `base`).
     pub video: Option<u64>,
+    /// Bytes of the notifier array.
     pub size: u64,
     pub kernel_mapped: bool,
+    /// Byte offset of the notifier array in `pages` (a context DMA's offset into its memory;
+    /// the 580 Vulkan driver's error notifier is a context DMA at 0x50).
+    pub base: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1871,14 +1915,22 @@ impl XidNotification {
     }
 
     fn write(self, os: &mut dyn OsMemory, gpu: u32, notifier: Notifier) -> NvStatus {
+        // The record has to fit the notifier's window (its callers check this too).
+        if NOTIFICATION_BYTES > notifier.size {
+            return status::INVALID_LIMIT;
+        }
+        let Some(mapped) = notifier.base.checked_add(notifier.size) else {
+            return status::INVALID_LIMIT;
+        };
         let temp_map = !notifier.kernel_mapped;
         if temp_map {
-            if let Err(st) = os.kernel_map(gpu, notifier.pages, notifier.size) {
+            if let Err(st) = os.kernel_map(gpu, notifier.pages, mapped) {
                 return st;
             }
         }
         let mut result = status::OK;
         for (offset, value, bytes) in self.writes() {
+            let offset = notifier.base + offset;
             result = os.kernel_write(gpu, notifier.pages, offset, &value.to_le_bytes()[..bytes]);
             if result != status::OK {
                 break;
@@ -2046,11 +2098,23 @@ struct UserdReleaseTarget<'a, A: RmAlloc> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct RetiredUserd {
+pub struct RetiredUserd {
     gpu: u32,
     aperture: Aperture,
     base: u64,
     pages: OsToken,
+}
+
+impl RetiredUserd {
+    /// The USERD backing that `channel` held.
+    pub fn of(channel: &Channel) -> Self {
+        Self {
+            gpu: channel.gpu,
+            aperture: channel.userd_aperture,
+            base: channel.userd_base,
+            pages: channel.userd_pages,
+        }
+    }
 }
 
 /// Releases an orphaned USERD backing (video or system-coherent) when no live or retired
@@ -2059,21 +2123,19 @@ pub fn release_userd_orphan<A: RmAlloc>(
     channels: &Table<A>,
     memory: &mut memory::Table<A>,
     os: &mut dyn OsMemory,
-    gpu: u32,
-    userd_aperture: Aperture,
-    userd_base: u64,
-    userd_pages: OsToken,
+    engine: &mut dyn Engine,
+    userd: &RetiredUserd,
 ) {
-    match userd_aperture {
+    match userd.aperture {
         Aperture::Video => {
-            if !channels.userd_orphan(gpu, userd_base) {
-                memory.drop_video_orphan(gpu, userd_base);
+            if !channels.userd_orphan(userd.gpu, userd.base) {
+                memory.drop_video_orphan(userd.gpu, userd.base);
             }
         }
-        Aperture::SystemCoherent if !channels.has_sysmem_userd(userd_pages) => {
-            if let Some(orphan) = memory.take_system_orphan(userd_pages) {
+        Aperture::SystemCoherent if !channels.has_sysmem_userd(userd.pages) => {
+            if let Some(orphan) = memory.take_system_orphan(userd.pages) {
                 if !memory.has_backing_ref(orphan.gpu, orphan.backing) {
-                    memory::release(&orphan, os);
+                    memory::release(&orphan, os, engine);
                 }
             }
         }
@@ -2712,10 +2774,14 @@ impl<A: RmAlloc> Table<A> {
     /// The error notifier of a new channel: `hObjectError` or the group's, looked up as
     /// a Memory object. A handle that names no usable memory leaves the channel without
     /// a notifier (the original only asserts), except non-contiguous scattered video memory
-    /// which is explicitly rejected so notifications are never silently dropped.
-    fn notifier(
+    /// which is explicitly rejected so notifications are never silently dropped. Video memory
+    /// is written through the channel GPU's PRAMIN window one 32-bit word at a time, so it has
+    /// to be that GPU's memory, and the notifier array 4-byte aligned (every word a record
+    /// touches is then the record's own); anything else is refused the same way.
+    pub(crate) fn notifier(
         resolver: &dyn Resolver,
         client: u32,
+        gpu: u32,
         handle: u32,
     ) -> Result<Option<Notifier>, NvStatus> {
         if handle == 0 {
@@ -2724,6 +2790,21 @@ impl<A: RmAlloc> Table<A> {
         let Some(memory) = resolver.memory(client, handle) else {
             return Ok(None);
         };
+        // Scattered video memory is refused whatever window a context DMA names in it.
+        if matches!(memory.backing, Backing::Video { scatter_id, .. } if scatter_id != 0) {
+            return Err(status::NOT_SUPPORTED);
+        }
+        // A context DMA names a window of its memory: the notifier array starts there.
+        let (base, window) = memory.window;
+        if base >= memory.size {
+            return Ok(None);
+        }
+        let size = window.min(memory.size - base);
+        if let Backing::Video { offset, .. } = memory.backing {
+            if memory.gpu != gpu || (offset + base) % 4 != 0 {
+                return Err(status::NOT_SUPPORTED);
+            }
+        }
         match memory.backing {
             Backing::System {
                 pages,
@@ -2733,8 +2814,9 @@ impl<A: RmAlloc> Table<A> {
                 memory: handle,
                 pages,
                 video: None,
-                size: memory.size,
+                size,
                 kernel_mapped,
+                base,
             })),
             Backing::Video {
                 offset,
@@ -2743,9 +2825,10 @@ impl<A: RmAlloc> Table<A> {
             } => Ok(Some(Notifier {
                 memory: handle,
                 pages: 0,
-                video: Some(offset),
-                size: memory.size,
+                video: Some(offset + base),
+                size,
                 kernel_mapped: false,
+                base: 0,
             })),
             Backing::Video { .. } => Err(status::NOT_SUPPORTED),
             // Virtual memory with a kernel-mapped DMA mapping is not established here.
@@ -2846,6 +2929,7 @@ impl<A: RmAlloc> Table<A> {
         let notifier = match Self::notifier(
             resolver,
             request.client,
+            request.gpu,
             if error != 0 {
                 error
             } else {
@@ -3032,21 +3116,37 @@ impl<A: RmAlloc> Table<A> {
                     cleanup_rm_group(self, engine);
                     return status::OBJECT_NOT_FOUND;
                 };
-                let slot_offset = userd_offset & !0x1ff;
-                let in_bounds = userd_offset
-                    .checked_add(fifo::USERD_BYTES as u64)
-                    .is_some_and(|end| end <= memory.size);
+                // A context DMA alias names a window of its memory: `userd_offset` counts from the
+                // window's start, and the USERD record has to fit both the window and the memory.
+                // (For a memory handle the window is the whole object.)
+                let (window_start, window_len) = memory.window;
+                let Some(memory_offset) = window_start.checked_add(userd_offset) else {
+                    cleanup_rm_group(self, engine);
+                    return status::INVALID_ADDRESS;
+                };
+                let slot_offset = memory_offset & !0x1ff;
+                // The 512-byte slot USERD is cleared and programmed through is the rounded-down
+                // one: it has to start inside the window too, or setup would clear bytes before it.
+                let in_bounds = slot_offset >= window_start
+                    && userd_offset
+                        .checked_add(fifo::USERD_BYTES as u64)
+                        .is_some_and(|end| end <= window_len)
+                    && memory_offset
+                        .checked_add(fifo::USERD_BYTES as u64)
+                        .is_some_and(|end| end <= memory.size);
                 match memory.backing {
                     Backing::Video {
                         offset: base,
                         scatter_id: 0,
                         ..
                     } => {
-                        let Some(addr) = base.checked_add(userd_offset) else {
+                        let Some(addr) = base.checked_add(memory_offset) else {
                             cleanup_rm_group(self, engine);
                             return status::INVALID_ADDRESS;
                         };
-                        if !in_bounds {
+                        // The slot is rounded in addresses: also for a backing not 512-aligned
+                        // it has to start inside the window.
+                        if !in_bounds || (addr & !0x1ff) < base.saturating_add(window_start) {
                             cleanup_rm_group(self, engine);
                             return status::INVALID_ARGUMENT;
                         }
@@ -4439,7 +4539,7 @@ impl<A: RmAlloc> Table<A> {
             let mut target = UserdReleaseTarget { memory, os };
             self.set_timeslice_internal(engine, Some(&mut target), client, handle, params)
         };
-        self.drain_retired_userds(memory, os);
+        self.drain_retired_userds(memory, os, engine);
         st
     }
 
@@ -4522,7 +4622,7 @@ impl<A: RmAlloc> Table<A> {
                 interleave_level,
             )
         };
-        self.drain_retired_userds(memory, os);
+        self.drain_retired_userds(memory, os, engine);
         res
     }
 
@@ -4754,7 +4854,7 @@ impl<A: RmAlloc> Table<A> {
         let temp_map = !notifier.kernel_mapped;
         if temp_map
             && os
-                .kernel_map(channel.gpu, notifier.pages, notifier.size)
+                .kernel_map(channel.gpu, notifier.pages, notifier.base + notifier.size)
                 .is_err()
         {
             return status::INVALID_STATE;
@@ -4765,6 +4865,7 @@ impl<A: RmAlloc> Table<A> {
             image::notification(index * NOTIFICATION_BYTES, time, token, 0, 0xffff)
         {
             let value = value.to_le_bytes();
+            let offset = notifier.base + offset;
             if os.kernel_write(channel.gpu, notifier.pages, offset, &value[..bytes]) != status::OK {
                 result = status::INVALID_STATE;
                 break;
@@ -4810,9 +4911,15 @@ impl<A: RmAlloc> Table<A> {
     /// Returns `true` if a live (non-retiring) channel on `gpu` currently owns
     /// `instance_address` and resolves to an active TSG.
     pub fn has_live_instance(&self, gpu: u32, instance_address: u64) -> bool {
-        self.channels.iter().flatten().any(|ch| {
+        self.live_instance_tsg(gpu, instance_address).is_some()
+    }
+
+    /// Hardware id of the TSG that [`Self::has_live_instance`] found.
+    pub fn live_instance_tsg(&self, gpu: u32, instance_address: u64) -> Option<u32> {
+        self.channels.iter().flatten().find_map(|ch| {
             Self::is_live_rc_channel(ch, gpu, instance_address)
-                && self.group(ch.client, ch.group).is_some()
+                .then(|| self.group(ch.client, ch.group))?
+                .map(|group| group.id)
         })
     }
 
@@ -5272,18 +5379,15 @@ impl<A: RmAlloc> Table<A> {
 
     /// Releases any orphaned USERD backings queued by retired-channel finalization when the
     /// caller had no `&mut memory::Table` / `&mut dyn OsMemory` in scope (for instance, `schedule`).
-    pub fn drain_retired_userds(&mut self, memory: &mut memory::Table<A>, os: &mut dyn OsMemory) {
+    pub fn drain_retired_userds(
+        &mut self,
+        memory: &mut memory::Table<A>,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+    ) {
         for i in 0..self.retired_userds.len() {
             let retired = self.retired_userds[i];
-            release_userd_orphan(
-                self,
-                memory,
-                os,
-                retired.gpu,
-                retired.aperture,
-                retired.base,
-                retired.pages,
-            );
+            release_userd_orphan(self, memory, os, engine, &retired);
         }
         self.retired_userds.clear();
     }
@@ -5328,23 +5432,11 @@ impl<A: RmAlloc> Table<A> {
                 if ch.userd_aperture == Aperture::Video
                     || (ch.userd_aperture == Aperture::SystemCoherent && ch.userd_pages != 0)
                 {
+                    let userd = RetiredUserd::of(&ch);
                     if let Some(target) = memory_os.as_deref_mut() {
-                        release_userd_orphan(
-                            self,
-                            target.memory,
-                            target.os,
-                            ch.gpu,
-                            ch.userd_aperture,
-                            ch.userd_base,
-                            ch.userd_pages,
-                        );
+                        release_userd_orphan(self, target.memory, target.os, engine, &userd);
                     } else {
-                        let _ = self.retired_userds.try_push(RetiredUserd {
-                            gpu: ch.gpu,
-                            aperture: ch.userd_aperture,
-                            base: ch.userd_base,
-                            pages: ch.userd_pages,
-                        });
+                        let _ = self.retired_userds.try_push(userd);
                     }
                 }
             }
@@ -5393,7 +5485,7 @@ impl<A: RmAlloc> Table<A> {
     ) {
         let mut target = UserdReleaseTarget { memory, os };
         self.recover_retired_channels_internal(engine, Some(&mut target), gpu);
-        self.drain_retired_userds(target.memory, target.os);
+        self.drain_retired_userds(target.memory, target.os, engine);
     }
 
     fn recover_retired_channels_internal(
@@ -5637,7 +5729,7 @@ impl<A: RmAlloc> Table<A> {
             let mut target = UserdReleaseTarget { memory, os };
             self.internal_free_internal(engine, Some(&mut target), client, handle);
         }
-        self.drain_retired_userds(memory, os);
+        self.drain_retired_userds(memory, os, engine);
     }
 
     fn internal_free_internal(
@@ -5737,7 +5829,7 @@ impl<A: RmAlloc> Table<A> {
             let mut target = UserdReleaseTarget { memory, os };
             self.channel_free_internal(engine, Some(&mut target), client, handle);
         }
-        self.drain_retired_userds(memory, os);
+        self.drain_retired_userds(memory, os, engine);
     }
 
     fn channel_free_internal(
@@ -6576,6 +6668,7 @@ mod unit_tests {
             video: None,
             size: NOTIFICATION_BYTES,
             kernel_mapped: false,
+            base: 0,
         });
         let mut engine = ScheduleRetryEngine::new(None);
         os.busy_write = true;
