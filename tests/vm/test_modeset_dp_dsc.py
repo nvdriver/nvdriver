@@ -3682,8 +3682,8 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *d, u32 dpy, bool o
 static mutex_t nv_rs_modeset_owner_lock = PTHREAD_MUTEX_INITIALIZER;
 struct nv_rs_kms_ioctl_params {{ u64 address; u32 size; }};
 struct nv_rs_nvkms_attr_valid_values {{ u32 flags; s64 min_or_mask; s64 max_val; }};
-struct nv_rs_kms_device_slot {{ u32 gpu_id, rm_device_id, num_disps; struct nv_rs_kms_device *kms_dev; }};
-struct nv_rs_modeset_file {{ mutex_t lock; bool is_owner; u32 perm_dpy_mask; struct nv_rs_kms_device_slot slot; }};
+struct nv_rs_kms_device_slot {{ u32 gpu_id, rm_device_id, num_disps, num_heads; struct nv_rs_kms_device *kms_dev; }};
+struct nv_rs_modeset_file {{ mutex_t lock; bool is_owner; u32 perm_head_mask; u32 perm_dpy_mask; struct nv_rs_kms_device_slot slot; }};
 static unsigned long copy_from_user(void *dst, const void *src, unsigned long n) {{ memcpy(dst, src, n); return 0UL; }}
 static unsigned long copy_to_user(void *dst, const void *src, unsigned long n) {{ memcpy(dst, src, n); return 0UL; }}
 static int nv_rs_nvkms_validate_set_dpy_attribute(u64 a, u32 s, u32 d, u32 h, u32 dpy) {{ (void)a;(void)s;(void)d;(void)h;(void)dpy; return 0; }}
@@ -3694,7 +3694,9 @@ static bool nv_rs_modeset_is_owner_locked(struct nv_rs_modeset_file *f, struct n
 static u8 nv_rs_nvkms_perm_has_head(u64 file_id, u32 r, u32 disp_idx, u32 head, u32 dpy_mask, u8 req_layers) {{
     const struct nv_rs_modeset_file *mf = (const struct nv_rs_modeset_file *)(uintptr_t)file_id;
     (void)r;
-    if (disp_idx != 0U || head >= NV_RS_KMS_MAX_HEADS || req_layers != 0U) return 0U;
+    assert(head < NV_RS_KMS_MAX_HEADS);
+    if (disp_idx != 0U || req_layers != 0U) return 0U;
+    if ((mf->perm_head_mask & (1U << head)) == 0U) return 0U;
     return (dpy_mask != 0U && (mf->perm_dpy_mask & dpy_mask) != 0U) ? 1U : 0U;
 }}
 static int nv_rs_nvkms_dpy_attr_set(u32 r, u32 dpy, u32 attr, s64 val) {{ (void)r;(void)dpy;(void)attr;(void)val; return 0; }}
@@ -4027,6 +4029,7 @@ int main(void) {{
             mf.is_owner = true;
             mf.slot.rm_device_id = 0U;
             mf.slot.num_disps = 1U;
+            mf.slot.num_heads = 2U;
             mf.slot.kms_dev = live30;
             memset(&dpms_req, 0, sizeof(dpms_req));
             dpms_req.dev_h = 1U;
@@ -4068,17 +4071,32 @@ int main(void) {{
             assert(live30->heads[0].hw_pending_cleanup_dpy_mask == 0x0800U);
             live30->dp_dpy_mask = 0U;
 
-            /* Delegated DPMS checks display scope: revoked display 0x0800 returns -EPERM,
-             * while unrevoked display 0x0400 in perm_dpy_mask succeeds. */
+            /* Delegated DPMS checks display scope and bounds heads to min(num_heads, MAX_HEADS):
+             * on a 2-head device, a MODESET grant for nonexistent head 3 cannot authorize DPMS,
+             * revoked display 0x0800 returns -EPERM, and an existing head with display 0x0400 succeeds. */
             mf.is_owner = false;
+            mf.slot.num_heads = 2U;
+            mf.perm_head_mask = 1U << 3;
             mf.perm_dpy_mask = 0x0400U;
-            dpms_req.dpy_id = 0x0800U;
+            dpms_req.dpy_id = 0x0400U;
             pwr_set_calls = 0U;
+            assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == -EPERM);
+            assert(pwr_set_calls == 0U);
+
+            mf.perm_head_mask = 1U << 1;
+            dpms_req.dpy_id = 0x0800U;
             assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == -EPERM);
             assert(pwr_set_calls == 0U);
             dpms_req.dpy_id = 0x0400U;
             assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == 0);
             assert(pwr_set_calls == 1U && pwr_set_last_dpy == 0x0400U && pwr_set_last_on);
+
+            /* num_heads above NV_RS_KMS_MAX_HEADS clamps cleanly (stub asserts head < MAX_HEADS). */
+            mf.slot.num_heads = NV_RS_KMS_MAX_HEADS + 2U;
+            mf.perm_head_mask = 0U;
+            pwr_set_calls = 0U;
+            assert(nv_rs_modeset_set_dpy_attribute(&mf, &ip) == -EPERM);
+            assert(pwr_set_calls == 0U);
         }}
 
         mock_pause_free_client = 0U;
@@ -5799,17 +5817,21 @@ static bool kms_dev_removing_locked(const struct nv_rs_kms_device *d) {{
 static bool nv_rs_modeset_is_owner_locked(const struct nv_rs_modeset_file *f,
                                           const struct nv_rs_kms_device_slot *d) {{
     (void)d;
+    assert(nv_rs_modeset_owner_lock == 1);
+    assert(f->lock == 1);
     return f->is_owner;
 }}
 static u8 nv_rs_nvkms_perm_has_head(u64 file_id, u32 rm_id, u32 disp_idx, u32 head,
                                     u32 head_dpy_mask, u8 required_layers) {{
     const struct nv_rs_modeset_file *f = (const struct nv_rs_modeset_file *)(uintptr_t)file_id;
     (void)rm_id;
+    assert(nv_rs_modeset_owner_lock == 1);
+    assert(f->lock == 1);
     if (disp_idx != 0U || head >= NV_RS_KMS_MAX_HEADS)
         return 0U;
     if ((f->perm_head_mask & (1U << head)) == 0U)
         return 0U;
-    if (head_dpy_mask != 0U && (f->perm_dpy_mask & head_dpy_mask) == 0U)
+    if (head_dpy_mask == 0U || (f->perm_dpy_mask & head_dpy_mask) == 0U)
         return 0U;
     if (required_layers != 0U && (f->perm_layer_mask & required_layers) != required_layers)
         return 0U;
@@ -6068,6 +6090,11 @@ int main(void) {{
     assert(call_set_lut(&f_perm, &dev, &lut_head1_p) == -EPERM);
     assert(commit_lock_acquires == commit_locks_before);
     assert(dev.heads[1].lut_seq == 0U);
+
+    dev.heads[0].hw_dpy_id = 0U;
+    dev.heads[0].dpy_id = 0U;
+    assert(call_set_lut(&f_perm, &dev, &lut_p) == -EPERM);
+    assert(dev.heads[0].lut_seq == 2U);
 
     dev.heads[0].hw_dpy_id = 2U;
     assert(call_set_lut(&f_perm, &dev, &lut_p) == -EPERM);

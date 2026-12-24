@@ -422,6 +422,9 @@ impl PermissionTable {
         a.dpy_scope_mask = g.dpy_scope_mask;
         copy_payload(&mut a.payload, &g.payload);
         copy_payload(out_payload, &g.payload);
+        if g.perm_type == PERM_TYPE_SUB_OWNERSHIP && g.dpy_scope_mask != u32::MAX {
+            crate::le::idx::put_u32(out_payload, 0, sub_scope(&g.payload, g.dpy_scope_mask));
+        }
         // Reserve the grant slot until reply copyout commits or rolls back.
         g.pending_commit = true;
         g.pending_token = tok;
@@ -778,6 +781,17 @@ impl PermissionTable {
         false
     }
 
+    fn effective_acquire_dpy_scope(&self, a: &PermAcquireEntry, rm_device_id: u32) -> u32 {
+        if a.from_sub_owner {
+            a.dpy_scope_mask
+                & self
+                    .sub_owner_dpy_scope(a.owner_file_id, rm_device_id)
+                    .unwrap_or(0)
+        } else {
+            a.dpy_scope_mask
+        }
+    }
+
     /// Checks whether `file_id` holds layer/head-scoped permissions on `(disp_idx, head)` for
     /// `rm_device_id`, honoring `SUB_OWNERSHIP` (device-wide or matching `head_dpy_mask`),
     /// `MODESET` (`disp[disp_idx].head[head].dpyIdList` matching `head_dpy_mask`), and
@@ -821,27 +835,14 @@ impl PermissionTable {
                     }
                 }
                 PERM_TYPE_MODESET => {
-                    let mut dpy_bits = crate::le::idx::u32(&a.payload, slot * 4);
-                    if a.from_sub_owner {
-                        let allowed_dpy = a.dpy_scope_mask
-                            & self
-                                .sub_owner_dpy_scope(a.owner_file_id, rm_device_id)
-                                .unwrap_or(0);
-                        dpy_bits &= allowed_dpy;
-                    }
+                    let dpy_bits = crate::le::idx::u32(&a.payload, slot * 4)
+                        & self.effective_acquire_dpy_scope(a, rm_device_id);
                     if head_dpy_mask != 0 && (dpy_bits & head_dpy_mask) != 0 {
                         return true;
                     }
                 }
                 PERM_TYPE_FLIPPING => {
-                    let allowed_dpy = if a.from_sub_owner {
-                        a.dpy_scope_mask
-                            & self
-                                .sub_owner_dpy_scope(a.owner_file_id, rm_device_id)
-                                .unwrap_or(0)
-                    } else {
-                        a.dpy_scope_mask
-                    };
+                    let allowed_dpy = self.effective_acquire_dpy_scope(a, rm_device_id);
                     if allowed_dpy == 0
                         || (allowed_dpy != u32::MAX && (allowed_dpy & head_dpy_mask) == 0)
                     {
@@ -3330,11 +3331,44 @@ mod tests {
         p.grant_with_authority(1, 1, 0, 101, kind, &out, false)
             .unwrap();
         let (_, token) = p.acquire(2, 1, 0, 101, &mut out).unwrap();
+        assert_eq!(crate::le::idx::u32(&out, 0), 0);
         p.revoke(1, 0, 1 << kind, 1).unwrap();
         assert!(!p.commit_acquire(101, token));
         let (_, retry) = p.acquire(2, 1, 0, 101, &mut out).unwrap();
+        assert_eq!(crate::le::idx::u32(&out, 0), !1);
         assert!(p.commit_acquire(101, retry));
         assert_eq!(p.sub_owner_dpy_scope(2, 0), Some(!1));
+    }
+
+    #[test]
+    fn effective_acquire_dpy_scope_intersects_live_parent_for_modeset_and_flipping() {
+        let mut p = PermissionTable::new();
+        let mut out = [0u8; PERM_PAYLOAD_BYTES];
+        let mut sub_pay = [0u8; PERM_PAYLOAD_BYTES];
+        let mut ms_pay = [0u8; PERM_PAYLOAD_BYTES];
+        let mut fl_pay = [0u8; PERM_PAYLOAD_BYTES];
+        sub_pay[0] = 0x03;
+        ms_pay[0] = 0x03;
+        fl_pay[0] = 0x01;
+        p.grant_with_authority(1, 10, 0, 900, PERM_TYPE_SUB_OWNERSHIP, &sub_pay, false)
+            .unwrap();
+        let (_, tok_sub) = p.acquire(2, 20, 0, 900, &mut out).unwrap();
+        assert!(p.commit_acquire(900, tok_sub));
+        p.grant_with_authority(2, 20, 0, 901, PERM_TYPE_MODESET, &ms_pay, true)
+            .unwrap();
+        let (_, tok_ms) = p.acquire(3, 30, 0, 901, &mut out).unwrap();
+        assert!(p.commit_acquire(901, tok_ms));
+        p.grant_with_authority(2, 20, 0, 902, PERM_TYPE_FLIPPING, &fl_pay, true)
+            .unwrap();
+        let (_, tok_fl) = p.acquire(4, 40, 0, 902, &mut out).unwrap();
+        assert!(p.commit_acquire(902, tok_fl));
+
+        // Narrow parent sub-owner scope directly to exercise query-time defense-in-depth.
+        p.acquires[0].dpy_scope_mask = 0x02;
+        assert!(!p.has_head_layer_permission(3, 0, 0, 0, 0x01, 0));
+        assert!(p.has_head_layer_permission(3, 0, 0, 0, 0x02, 0));
+        assert!(!p.has_head_layer_permission(4, 0, 0, 0, 0x01, 0x01));
+        assert!(p.has_head_layer_permission(4, 0, 0, 0, 0x02, 0x01));
     }
 
     #[test]

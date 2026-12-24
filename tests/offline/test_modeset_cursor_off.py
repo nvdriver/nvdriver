@@ -147,7 +147,9 @@ static int nv_rs_nvkms_validate_set_cursor_image(u64 addr, u32 size, u32 dev, u3
 static int nv_rs_modeset_authorize_disp_head_locked(struct nv_rs_modeset_file *f, u32 dev_h,
                                                     u32 disp_h, u32 head, bool allow_layer_perms,
                                                     struct nv_rs_kms_device **out_dev) {
-    (void)f; (void)dev_h; (void)disp_h; (void)allow_layer_perms;
+    (void)dev_h; (void)disp_h; (void)allow_layer_perms;
+    assert(nv_rs_modeset_owner_lock.held == 1);
+    assert(f->lock.held == 1);
     if (head >= g_dev.num_heads)
         return -EINVAL;
     *out_dev = &g_dev;

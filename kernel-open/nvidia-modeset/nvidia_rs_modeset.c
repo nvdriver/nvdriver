@@ -12866,11 +12866,12 @@ static bool nv_rs_modeset_perm_has_dpy_locked(struct nv_rs_modeset_file *f,
 					      const struct nv_rs_kms_device_slot *dev,
 					      u32 disp_handle, u32 dpy_id)
 {
-	u32 h;
+	u32 h, max_heads;
 
 	if (!dev || disp_handle < 1u || disp_handle > dev->num_disps || dpy_id == 0u)
 		return false;
-	for (h = 0u; h < NV_RS_KMS_MAX_HEADS; h++) {
+	max_heads = dev->num_heads < NV_RS_KMS_MAX_HEADS ? dev->num_heads : NV_RS_KMS_MAX_HEADS;
+	for (h = 0u; h < max_heads; h++) {
 		if (nv_rs_nvkms_perm_has_head((u64)(uintptr_t)f, dev->rm_device_id,
 					      disp_handle - 1u, h, dpy_id, 0u) != 0)
 			return true;
