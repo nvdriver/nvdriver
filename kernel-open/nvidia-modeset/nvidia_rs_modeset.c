@@ -4163,6 +4163,13 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 			dev->has_physical_connectors = true;
 			dev->connector_probe_ok = true;
 			mutex_unlock(&dev->conn_probe_lock);
+			/* A removal that began after the probe above cleared the
+			 * channel-ready flag; report the removal, not an empty
+			 * inventory, so the caller discards the device handle. */
+			if (READ_ONCE(dev->gpu_removed)) {
+				*out_count = 0;
+				return -ENODEV;
+			}
 			pr_warn("nvidia_rs_modeset: no display channels, so displays 0x%x are not offered\n",
 				supported_mask);
 			*out_count = 0;

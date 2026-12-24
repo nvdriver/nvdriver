@@ -3293,6 +3293,7 @@ static struct nv_rs_kms_device *active_dev;
 static u32 mock_supported_mask = 0x2000U;
 static u32 mock_connected_mask = 0x0000U;
 static bool mock_interleave_arm_cleanup = false;
+static bool mock_probe_removal = false;
 
 /* Pthread barriers for both reversed completion order and reversed sample order (C3Z5C). */
 static int bar_mode = 0; /* 1 = pause first GET_CONNECT_STATE, 2 = pause first GET_SUPPORTED */
@@ -3307,6 +3308,13 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
     /* Independently verify production wire opcodes (0x00730107 GET_SUPPORTED, 0x00730108 GET_CONNECT_STATE). */
     if (cmd == 0x00730107U) {{
         ((struct nv0073_get_supported_params *)params)->display_mask = mock_supported_mask;
+        /* A GPU removal landing between the query's entry check and this probe:
+         * the teardown clears the channels and marks the device removed. */
+        if (mock_probe_removal && active_dev) {{
+            mock_probe_removal = false;
+            active_dev->hw_channels_ready = false;
+            active_dev->gpu_removed = true;
+        }}
         pthread_mutex_lock(&bar_mtx);
         if (bar_mode == 2 && !first_paused) {{
             first_paused = true;
@@ -3404,6 +3412,16 @@ int main(void) {{
     mock_supported_mask = 0U; /* a GPU without displays keeps its virtual connector */
     assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U && conns[0].connected);
     assert(!dev.has_physical_connectors);
+
+    /* 3c. Removal began after the probe that cleared the channels: the early no-channels
+     * branch reports the removal (-ENODEV), not an empty inventory. */
+    mock_supported_mask = 0x2000U;
+    dev.hw_channels_ready = true;
+    dev.gpu_removed = false;
+    mock_probe_removal = true;
+    count = 9U;
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == -ENODEV && count == 0U);
+    dev.gpu_removed = false;
     mock_supported_mask = 0x2000U;
     mock_connected_mask = 0U;
     dev.hw_channels_ready = true;
