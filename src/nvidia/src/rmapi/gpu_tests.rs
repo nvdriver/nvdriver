@@ -25634,3 +25634,73 @@ fn p102_100_generic_engine_list_evaluation() {
         );
     }
 }
+
+#[test]
+fn object_device_default_space_id_distinguishes_two_devices_on_same_gpu() {
+    let mut node: crate::rmapi::node::ControlNode<4, 32> = crate::rmapi::node::ControlNode::new();
+    let client = 0xc1d0_0001u32;
+    let gpu_id = 0x0000_8200u32;
+    let make_entry = |handle, parent, kind, default_space_id| Entry {
+        client,
+        handle,
+        parent,
+        kind,
+        gpu_id,
+        instance: 0,
+        cache_instance: Some(0),
+        watchdog: crate::rmapi::providers::kernel_rc::Requests::default(),
+        resource_locks: [0; 3],
+        va_mode: 0,
+        va_plain: false,
+        default_va_geometry: false,
+        dma_offset: 0,
+        dma_limit: 0,
+        default_pdb: None,
+        default_space_id,
+        ctxdma_flags: 0,
+        ctxdma_offset: 0,
+        ctxdma_limit: 0,
+        is_notifier: false,
+    };
+    // Two Devices opened by the same client on the same GPU with distinct default VA spaces.
+    node.classes
+        .insert_entry(make_entry(0x1001, client, Kind::Device, 7))
+        .unwrap();
+    node.classes
+        .insert_entry(make_entry(0x1002, client, Kind::Device, 11))
+        .unwrap();
+    // Channel 0x3001 under Device 1's ChannelGroup 0x2001; Channel 0x3002 under Device 2's 0x2002.
+    node.classes
+        .insert_entry(make_entry(0x2001, 0x1001, Kind::ChannelGroup, 0))
+        .unwrap();
+    node.classes
+        .insert_entry(make_entry(0x3001, 0x2001, Kind::Channel, 0))
+        .unwrap();
+    node.classes
+        .insert_entry(make_entry(0x2002, 0x1002, Kind::ChannelGroup, 0))
+        .unwrap();
+    node.classes
+        .insert_entry(make_entry(0x3002, 0x2002, Kind::Channel, 0))
+        .unwrap();
+
+    assert_eq!(
+        node.classes
+            .object_device_default_space_id(client, 0x3001, gpu_id),
+        Some(7)
+    );
+    assert_eq!(
+        node.classes
+            .object_device_default_space_id(client, 0x3002, gpu_id),
+        Some(11)
+    );
+    assert_eq!(
+        node.classes
+            .object_device_default_space_id(client, 0x3002, gpu_id + 1),
+        None
+    );
+    assert_eq!(
+        node.classes
+            .object_device_default_space_id(client, 0x9999, gpu_id),
+        None
+    );
+}

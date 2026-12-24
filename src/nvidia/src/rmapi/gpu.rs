@@ -7848,16 +7848,20 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             .map_or(0, |e| e.default_space_id)
     }
 
-    /// Returns the monotonic default VA-space identity (`Entry::default_space_id`) for
-    /// `(client, gpu_id)`, if the client holds a `0x80` Device on `gpu_id` with an active
-    /// default VA space.
-    pub fn client_gpu_default_space_id(&self, client: u32, gpu_id: u32) -> Option<u64> {
-        self.entries
-            .iter()
-            .flatten()
-            .find(|e| e.client == client && e.kind == Kind::Device && e.gpu_id == gpu_id)
+    /// Returns the monotonic default VA-space identity (`Entry::default_space_id`) of the
+    /// `0x80` Device that owns `object_handle` (walking `parent` links via
+    /// [`Self::ancestor_device`]), verifying the owning device matches `gpu_id` and has an
+    /// active default VA space. This avoids aliasing when a client opens multiple `Device`
+    /// handles on the same GPU with different default VA spaces.
+    pub fn object_device_default_space_id(
+        &self,
+        client: u32,
+        object_handle: u32,
+        gpu_id: u32,
+    ) -> Option<u64> {
+        self.ancestor_device(client, object_handle)
+            .filter(|e| e.gpu_id == gpu_id && e.default_space_id != 0)
             .map(|e| e.default_space_id)
-            .filter(|&id| id != 0)
     }
 
     /// Resolves the monotonic VA-space identity (`space_id`) for `(client, va_space_handle, device_handle, virt_or_dma_handle)`.

@@ -2373,7 +2373,7 @@ pub(crate) unsafe fn lookup_channel(
         });
         let device_default_id = node
             .classes
-            .client_gpu_default_space_id(client, info.gpu);
+            .object_device_default_space_id(client, handle, info.gpu);
         if !va_space_identity_matches(expected_id, info.va_space_identity, device_default_id) {
             return Err(nv_rs_core::rmapi::status::INVALID_ARGUMENT);
         }
@@ -2480,7 +2480,7 @@ pub(crate) unsafe fn channel_gpu_id(
                     .va_space_identity((va_space >> 32) as u32, va_space as u32);
                 let device_default_id = node
                     .classes
-                    .client_gpu_default_space_id(client, info.gpu);
+                    .object_device_default_space_id(client, handle, info.gpu);
                 !va_space_identity_matches(expected_id, info.va_space_identity, device_default_id)
             })
         {
