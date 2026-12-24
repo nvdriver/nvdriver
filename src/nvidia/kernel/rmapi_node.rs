@@ -3564,7 +3564,7 @@ static mut INFOROM_SCAN_SCRATCH: nv_rs_core::gpu::inforom_spi::InfoRomScanScratc
 /// The function distinguishes admitted functions whose PCI-derived GPU ids alias. Kept out
 /// of `GpuFacts` itself, which only holds a reference, so the 300-byte object is not copied
 /// with the facts. A failed first mount keeps no slot. A published Pascal mount stays cached across
-/// activations unless its `EEN` read failed; a GV100 one is read again by each. GPU removal releases the slot after it
+/// runtime activations; a GV100 one is read again by each. GPU removal releases the slot after it
 /// has stopped the runtime worker.
 #[cfg(not(nv_rs_edu_guest))]
 const GP100_INFOROM_SLOTS: usize = nv_rs_core::rmapi::client::MAX_GPUS;
@@ -3717,14 +3717,10 @@ unsafe fn refresh_flash_inforom(
 /// Pascal board only if it is mounted: a refused mount can be this driver's own rule (stock divergence SD-97).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn refresh_ecc_modes(
-    facts: &mut nv_rs_core::rmapi::gpu::GpuFacts,
-    disabled: bool,
-    try_rd: impl Fn(u64) -> Option<u32>,
-) {
+fn refresh_ecc_modes(facts: &mut nv_rs_core::rmapi::gpu::GpuFacts, disabled: bool, rd: impl Fn(u64) -> Option<u32>) {
     let inforom = facts.flash_inforom();
     let skip = disabled || facts.props.is_virtual || (inforom.is_none() && !facts.is_gv100());
-    facts.ecc_modes = (!skip).then(|| nv_rs_core::rmapi::nvml_ctrl::read_ecc_modes(inforom, try_rd));
+    facts.ecc_modes = (!skip).then(|| nv_rs_core::rmapi::nvml_ctrl::read_ecc_modes(inforom, rd));
 }
 
 /// Kernel-mutex-synchronized static slot pool for `rmapi_node` per-GPU VBIOS tables,
@@ -4167,18 +4163,20 @@ fn an_activation_stores_the_ecc_modes_of_its_inforom() {
     copy(&mut prom[0x1090..], b"EEN\x01\0\x70\0\0\x01");
     copy(&mut prom[0x1b0..], b"\xff\xb8BIT\0\0\0\x0c\x06\x01\0i\x02\x60\0\0\x04");
     prom[0x443] = 1;
-    let read = |off: u64| Some(nv_rs_core::le::idx::u32(&prom, (off - 0x30_0000) as usize));
     let blank = &(|_: u64| Some(u32::MAX)) as &dyn Fn(u64) -> _;
     let (on, refused) = (Some(Ok((true, false))), Some(Err(NvStatus::NOT_SUPPORTED)));
     for (bus, device, boot0, virtual_gpu, disabled, want) in [
-        (0x6a, 0x1db5, 0x1400_00a1, false, false, [refused, refused, refused, on, refused]),
-        (0x6e, 0x1db5, 0x1400_00a1, false, true, [None; 5]),
-        (0x6b, 0x15f8, 0x1300_00a1, false, false, [None, refused, refused, on, refused]),
-        (0x6c, 0x1b38, 0x1320_00a1, false, false, [None, refused, refused, on, refused]),
-        (0x6d, 0x1b38, 0x1320_00a1, true, false, [None; 5]),
+        (0x6a, 0x1db5, 0x1400_00a1, false, false, [refused, refused, refused, refused, on, refused]),
+        (0x6e, 0x1db5, 0x1400_00a1, false, true, [None; 6]),
+        (0x6b, 0x15f8, 0x1300_00a1, false, false, [None, refused, refused, refused, on, refused]),
+        (0x6c, 0x1b38, 0x1320_00a1, false, false, [None, refused, refused, refused, on, refused]),
+        (0x6d, 0x1b38, 0x1320_00a1, true, false, [None; 6]),
     ] {
         let gpu_id = add_test_gpu(test.node, bus, device, boot0);
-        let seen = core::cell::Cell::new(false); // the versions are read first, then `EEN` from the same block
+        // The versions are read first, then `EEN` from the same block. After a failure its subversion (0x1094) is 1.
+        let (seen, failed) = (core::cell::Cell::new(false), core::cell::Cell::new(false));
+        let word = |off: u64| nv_rs_core::le::idx::u32(&prom, (off - 0x30_0000) as usize);
+        let read = |off: u64| Some(word(off) | u32::from(failed.get() && off == 0x30_1094));
         let fails = |off: u64| read(off).filter(|_| off != 0x30_1090 || !seen.replace(true));
         // SAFETY: the test owns the node and, with the engine pool lock, the InfoROM slots; the last call ends that.
         unsafe {
@@ -4188,10 +4186,13 @@ fn an_activation_stores_the_ecc_modes_of_its_inforom() {
                 facts.props.is_virtual = virtual_gpu;
                 refresh_flash_inforom(facts, gpu_id, Some(0), rd);
                 assert!(!facts.is_gv100() || facts.ecc_modes.is_none(), "kept without its InfoROM");
+                let version = facts.gp100_inforom.and_then(|ir| ir.object_version(b"EEN"));
+                assert!(facts.is_gv100() || version.is_none_or(|it| it == (1, 0)), "only `EEN` is taken again");
+                failed.set(failed.get() || seen.replace(false));
                 refresh_ecc_modes(facts, disabled, rd);
                 facts.ecc_modes
             };
-            assert_eq!([blank, &fails, blank, &read, blank].map(activate), want, "{device:#x}");
+            assert_eq!([blank, &fails, blank, &fails, &read, blank].map(activate), want, "{device:#x}");
             inforom::nv_rs_rmapi_gpu_inforom_remove(gpu_id, 0);
         }
     }
