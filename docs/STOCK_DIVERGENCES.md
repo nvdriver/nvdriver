@@ -1287,17 +1287,45 @@ a new entry starts at SD-26.
   for a failed block checksum or a missing first block, 0x1f when a later block is missing. When two current blocks
   hold the same part of an object, `_nv013795rm` checks the header fields and checksum of both. It keeps the good one,
   or the one with the higher sequence byte; if neither is good, nothing is mounted and all queries say `NOT_SUPPORTED`.
+  It compares only for an object whose first current block has state bit 2 set (`7708f4`). For the others (`IMG`,
+  `OBD`, `OEM`, `ROM` on the boards seen) the first of the two in flash is read, good or not. The same goes for current
+  blocks at different offsets that overlap, in every object: `_nv013754rm` (`76ec48` to `76ec64`) takes the first one
+  in flash that covers the wanted byte, whatever the sequence bytes say, and a bad checksum there is the answer 0x25.
 - **nvdriver:** on the Tesla P100 PCIe 16 GB and GV100 it scans the PROM window for the `JFFS` block and writes no
   register. A missing and a damaged `IMG` both answer `NOT_SUPPORTED`, and so does an empty version string; the 16th
   version byte is always 0. The bytes of `0x2080013f` past `board699PartNumber`, which stock leaves alone, are zeroed.
+  It compares two current blocks for the same part in every object, whatever state bit 2 says. Of overlapping blocks at
+  different offsets, `PBL` takes the good one with the higher sequence byte at each point where the block before it
+  ended; `IMG` and `OBD` take the one whose offset comes up later in flash.
   `0x2080014b` takes the version from the object's first block alone: it answers when only a later block is damaged or
   missing, and answers `OBJECT_NOT_FOUND` when the first one is. Of two current blocks for the same part it checks only
   the checksums, compares sequence bytes modulo 256, and skips both when neither is good.
-- **Why:** the scan needs no VBIOS walk and no register write, and the existing P100 answers stay as they are.
-- **Stock's likely reason:** guess: the record is authoritative when the flash holds more than one image.
+  `0x20801322` on GV100 reports what the last activation read. Stock (`_nv037253rm`) also keeps a list that it loaded,
+  but after a failed read every call tries again, unless the object was found missing. Without an activation the
+  answer is 0x56: with `runtime_engines=0` a device node opens all the same, where stock starts the GPU or fails the
+  open. It is 0x56 too when the page allocator refuses the list, which fails the activation; stock's control asks only
+  the InfoROM. For a list whose size word is too small, nvdriver answers 0x25 also when the flash lacks the rest of
+  the list (stock: the reader's status, which can be 0x1f) or the size is below 8 and the version unknown (stock:
+  0x56). With a known version it answers 0x56, and stock 0x25, for a size word from 1,537 to 32,768 when the flash
+  holds that much, and for one from 1,426 to 1,536 when the last block reaches past byte 1,536. Above 32,768 both
+  answer 0x56. A list with pages in a flat `ROM` directory is used first; stock reads none.
+- **Why:** the scan needs no VBIOS walk and no register write, and the existing P100 answers stay as they are. The
+  retired pages are read when the page allocator needs them, into a buffer larger than any known list (1,292 bytes).
+  The rules for two copies and for overlapping blocks were written with the scan, not taken from stock. No flash image
+  seen has either, so nothing has needed stock's rules yet.
+- **Stock's likely reason:** guess: the record is authoritative when the flash holds more than one image. For the
+  objects without a comparison: stock's own code makes no second copy of them. Its update refuses them (`_nv013803rm`,
+  `770dbf`, 0x56). Its sweep takes only sectors without a block of state bit 2 clear (`76eef0`, `770bdd`) and moves only
+  blocks with that bit set (`76f29f`, `770c04`). The update goes by object and the sweep by block; no object seen mixes
+  current blocks with and without the bit.
 - **Suspect it when:** `nvidia-smi -q` shows no serial number or image version on a board where stock shows them, shows
-  another image's data, or shows N/A for the image version or a version for an object where stock reports an error.
-- **Code:** `src/nvidia/src/gpu/gp100_inforom.rs` (`find_area`, `newer`, `collect_versions`),
+  another image's data, or shows N/A for the image version or a version for an object where stock reports an error, or
+  the retired pages of a GV100 stay unknown until the next activation after one failed read, or with
+  `runtime_engines=0`, or the retired pages differ from stock's on a flash where two current `PBL` blocks overlap
+  (likewise image version and board data with two current `IMG` or `OBD` blocks).
+- **Code:** `src/nvidia/src/gpu/gp100_inforom.rs` (`find_area`, `newer`, `pick_chunks_in_range`, `collect_versions`,
+  `pick_chunk_covering`, `read_pbl_into`),
+  `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`),
   `src/nvidia/src/rmapi/nvml_ctrl.rs` (`gp100_inforom_image_version`, `gp100_oem_board_info`).
 - **Status:** open.
 
