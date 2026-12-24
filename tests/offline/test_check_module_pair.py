@@ -111,6 +111,12 @@ class ModulePairTests(unittest.TestCase):
         stale = self.check(drm, core, provider(("nv_rs_kms_get_ops_v2", 0x1234abcd)))
         self.assertEqual(stale.returncode, 1)
         self.assertIn("nv_rs_kms_get_ops_v2: imported with CRC 0x0badf00d, exported with 0x1234abcd", stale.stderr)
+        # a symbol two providers export takes the first one's CRC: a later export does not replace it
+        other = provider(("nv_rs_modeset_op", 0x0badf00d))
+        self.assertEqual(self.check(drm, core, modeset, other).returncode, 0)
+        first = self.check(drm, other, core, modeset)
+        self.assertEqual(first.returncode, 1)
+        self.assertIn("nv_rs_modeset_op: imported with CRC 0x1234abcd, exported with 0x0badf00d", first.stderr)
 
     def test_a_module_that_cannot_be_read_is_reported(self):
         with tempfile.TemporaryDirectory() as tmp:

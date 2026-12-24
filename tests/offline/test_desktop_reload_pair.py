@@ -232,11 +232,13 @@ class PublishPairTests(unittest.TestCase):
         source = (ROOT / "tools/reload_stage1.sh").read_text()
         choice = source[source.index("RS_FROM_KEPT=0"):source.index("# A teardown that fails while the old")]
         self.assertIn('[ ! -f "${REPO_ROOT}/kernel-open/nvidia_rs.ko" ]', choice)
-        self.assertIn('nv_rs_core_goes_with "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" "${KEPT_RS_KO}"', choice)
+        # both cores are checked against the bridge this reload installs, not the installed one
+        self.assertIn('nv_rs_core_goes_with "${BRIDGE_SRC}" "${KEPT_RS_KO}"', choice)
         self.assertIn('stage_module "${KEPT_RS_KO}" nvidia_rs.ko', choice)
         # only a mismatch (exit 1) of the installed core selects it, not a check that could not be made (exit 2)
-        self.assertIn('nv_rs_core_goes_with "${MOD_DIR}/nvidia_rs_modeset_bridge.ko" "${MOD_DIR}/nvidia_rs.ko"; '
-                      '[ "$?" -eq 1 ]; }', choice)
+        self.assertIn('nv_rs_core_goes_with "${BRIDGE_SRC}" "${MOD_DIR}/nvidia_rs.ko"; [ "$?" -eq 1 ]; }', choice)
+        self.assertLess(source.index("BRIDGE_SRC="), source.index("RS_FROM_KEPT=0"))
+        self.assertIn('BRIDGE_KO="$(stage_module "${BRIDGE_SRC}")"', source)
         # chosen before the pair check that would refuse the installed files
         self.assertLess(source.index("RS_FROM_KEPT=1"), source.index('nv_rs_check_module_pair "${BRIDGE_KO}"'))
 
@@ -276,6 +278,9 @@ class PublishPairTests(unittest.TestCase):
             self.assertIn(path, trap)
         # the kept core goes only through nv_rs_publish_pair, once the installed pair is whole again
         self.assertNotIn("nv_rs_pair_keep", trap)
+        # the /run copy being written goes too, also before its path is set; the finished copy stays
+        self.assertIn('${NV_RS_RUNNING_BRIDGE:+"${NV_RS_RUNNING_BRIDGE}.new"}', trap)
+        self.assertNotIn('"${NV_RS_RUNNING_BRIDGE}" ', trap)
 
     def test_the_reload_warns_about_an_installed_pair_left_apart_before_any_change(self):
         source = (ROOT / "tools/reload_stage1.sh").read_text()
