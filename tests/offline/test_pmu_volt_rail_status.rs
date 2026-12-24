@@ -416,6 +416,12 @@ struct PmuIo<'a, 'b> {
     set_fault: Option<(u32, SetFault)>,
     voltage_gets: usize,
     irregular_voltage_get: bool,
+    /// This GET starts a PWM change, or ends the one that is pending.
+    pwm_pending_on_get: Option<usize>,
+    /// Where the rail ends after a SET, and the PWM period from then on.
+    set_lands: Option<(u32, u32)>,
+    halt_after_get: bool,
+    sync_pwm: bool,
     fail_on_func: Option<u8>,
     fw_on_func: Option<(u8, u8)>,
     number: u16,
@@ -511,6 +517,10 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             set_fault: None,
             voltage_gets: 0,
             irregular_voltage_get: false,
+            pwm_pending_on_get: None,
+            set_lands: None,
+            halt_after_get: false,
+            sync_pwm: false,
             fail_on_func: None,
             fw_on_func: None,
             number: 1,
@@ -644,6 +654,25 @@ impl<'a, 'b> PmuIo<'a, 'b> {
                 self.rail_set_posts.len() == *ordinal && self.rail_set_posts.last() == self.posts.last().map(|post| &post.seq)
             })
             .map_or(self.mode, |(_, mode)| mode)
+    }
+
+    fn set_synced_uv(&mut self, uv: u32) {
+        self.live_uv = uv;
+        let period = self.registers.pwm0.get() & 0x0fff;
+        // The PMU rounds up to the next PWM step.
+        let duty = (u64::from(uv - 300_000) * u64::from(period)).div_ceil(1_000_000);
+        self.registers.pwm1.set(duty as u32);
+    }
+
+    fn record_set_reply(&mut self, target: u32) {
+        if let Some((uv, period)) = self.set_lands {
+            self.registers.pwm0.set(period);
+            self.set_synced_uv(uv);
+        } else if self.sync_pwm {
+            self.set_synced_uv(target);
+        } else {
+            self.live_uv = target;
+        }
     }
 
     fn fault_for_set(&self, target: Option<u32>) -> Option<SetFault> {
@@ -788,8 +817,17 @@ impl Io for PmuIo<'_, '_> {
         let set_target = self.volt_set_target(at);
         if is_voltage_get {
             self.surface[at + 16..at + 20].copy_from_slice(&self.live_uv.to_le_bytes());
+            if self.pwm_pending_on_get == Some(self.voltage_gets) {
+                self.registers
+                    .pwm1
+                    .set(self.registers.pwm1.get() ^ (1 << 31));
+            }
+            if self.halt_after_get {
+                self.fw_on_func = Some((pmu_volt::FUNC_BOARDOBJ_GRP_CMD, 0x41));
+                self.registers.cpuctl.set(0x10);
+            }
         } else if let Some(target) = set_target {
-            self.live_uv = target;
+            self.record_set_reply(target);
         } else if self.is_rail_group(at) && copy_out == 1 {
             let entry = BASE as usize + HDR;
             self.surface[entry + 12..entry + 16].copy_from_slice(&self.live_uv.to_le_bytes());
@@ -1017,7 +1055,8 @@ fn all_three_callers_block_restaging_and_volt_set_while_held() {
     let state = State::default();
     let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
     let mut io = PmuIo::started(&state, &rpc);
-    io.live_uv = 800_000;
+    io.sync_pwm = true;
+    io.set_synced_uv(800_000);
     io.max_limit_uv = 875_000;
 
     // Seed held owner via silent status call.
@@ -1033,6 +1072,7 @@ fn all_three_callers_block_restaging_and_volt_set_while_held() {
     io.mode = Mode::AutoReply;
     let init = runtime_pmu_volt_init_and_scale(&mut io, 850_000);
     assert!(!init.raised);
+    assert_eq!(init.verified_uv, Some(800_000), "no request went out");
     assert_eq!(io.status_bytes_written(), 0);
     assert!(io.set_rpcs.is_empty());
     let logs = scale_logs();
@@ -2029,15 +2069,17 @@ fn strict_get_rejects_irregular_full_copy() {
 
 #[test]
 fn startup_requires_clean_set_replies_and_retains_only_published_debt() {
-    for (fault, expected_upper, expected_verified, expected_posts) in [
-        (SetFault::Reject, 825_000, Some(825_000), &[825_000][..]),
-        (SetFault::Short, 850_000, None, &[825_000, 850_000][..]),
-        (SetFault::Irregular, 850_000, None, &[825_000, 850_000][..]),
+    for (fault, expected_upper, expected_posts) in [
+        (SetFault::Reject, 825_000, &[825_000][..]),
+        (SetFault::Short, 850_000, &[825_000, 850_000][..]),
+        (SetFault::Irregular, 850_000, &[825_000, 850_000][..]),
     ] {
         reset_logs();
         let state = State::default();
         let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
         let mut io = PmuIo::started(&state, &rpc);
+        io.sync_pwm = true;
+        io.set_synced_uv(800_000);
         io.set_fault = Some((850_000, fault));
 
         // A mistaken success would post a third SET even though the fixture's PWM stays flat.
@@ -2048,7 +2090,8 @@ fn startup_requires_clean_set_replies_and_retains_only_published_debt() {
         assert!(startup.volt_ambig_or_changed, "{fault:?}");
         assert_eq!(startup.orig_uv, 800_000, "{fault:?}");
         assert_eq!(startup.rollback_uv, expected_upper, "{fault:?}");
-        assert_eq!(startup.verified_uv, expected_verified, "{fault:?}");
+        // Also with `Reject`: the PMU acknowledged 825,000 uV, but nothing measured it.
+        assert_eq!(startup.verified_uv, None, "{fault:?}");
         assert_eq!(io.set_rpcs, expected_posts, "{fault:?}");
         assert_eq!(io.voltage_gets, 1, "{fault:?}");
     }
@@ -2083,6 +2126,7 @@ fn loaded_restore_holds_its_target_until_live_set_retires() {
     let state = State::default();
     let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
     let mut io = PmuIo::started(&state, &rpc);
+    io.set_synced_uv(800_000);
     io.set_fault = Some((825_000, SetFault::Silent));
 
     let startup = runtime_pmu_volt_init_and_scale(&mut io, 825_000);
@@ -2113,7 +2157,8 @@ fn runtime_case(uv: u32, run: impl FnOnce(&mut PmuIo<'_, '_>)) {
     let mut io = PmuIo::started(&state, &rpc);
     reset_logs();
     clock::NS.set(0);
-    io.live_uv = uv;
+    io.sync_pwm = true;
+    io.set_synced_uv(uv);
     run(&mut io);
 }
 
@@ -2197,4 +2242,83 @@ fn loaded_restore_sends_nothing_to_a_halted_pmu() {
         let restore = |io: &mut PmuIo<'_, '_>| runtime_pmu_volt_restore_to(io, 825_000, 800_000, true);
         assert_without_bar2_or_posts(io, restore, Err(825_000), 0);
     });
+}
+
+#[test]
+fn final_measurement_must_corroborate_startup() {
+    // 808,000 uV lies between two PWM steps: the PWM shows 812,500, only 808,000 is proven.
+    for (target, upper, pending_pwm) in [
+        (825_000, 825_000, false),
+        (825_000, 825_000, true),
+        (808_000, 812_500, false),
+    ] {
+        let state = State::default();
+        let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+        let mut io = PmuIo::started(&state, &rpc);
+        io.sync_pwm = true;
+        io.set_synced_uv(800_000);
+        io.pwm_pending_on_get = pending_pwm.then_some(2);
+
+        let startup = runtime_pmu_volt_init_and_scale(&mut io, target);
+        assert_eq!(io.set_rpcs, [target]);
+        assert_eq!(startup.raised, !pending_pwm);
+        assert_eq!(startup.verified_uv, (!pending_pwm).then_some(target));
+        assert_eq!(startup.orig_uv, 800_000);
+        assert_eq!(startup.rollback_uv, upper);
+    }
+}
+
+#[test]
+fn startup_reports_no_raise_unless_the_rail_reached_the_target() {
+    // Boot voltage, target, (voltage, PWM period) after the SET; confirmed voltage, restore start.
+    for (boot, target, lands, verified, rollback) in [
+        // The rail stops within one PWM step below the target, or goes too far.
+        (800_000, 825_000, Some((820_000, 160)), Some(820_000), 825_000),
+        (800_000, 825_000, Some((850_000, 160)), Some(850_000), 850_000),
+        // The PWM stays where it was, or its period changes.
+        (803_000, 806_250, Some((806_250, 160)), Some(806_250), 806_250),
+        (800_000, 825_000, Some((825_000, 80)), None, 825_000),
+        // No SET: the target lies between the PMU's value and the PWM's, or only the PWM's is in the range.
+        (803_000, 805_000, None, Some(803_000), 803_000),
+        (648_000, 825_000, None, None, pmu_volt::BOOT_VOLT_UV),
+    ] {
+        runtime_case(boot, |io| {
+            io.set_lands = lands;
+            let startup = runtime_pmu_volt_init_and_scale(io, target);
+            assert!(startup.loaded && !startup.raised, "{boot} -> {target}");
+            assert_eq!(io.set_rpcs.len(), usize::from(lands.is_some()), "{boot} -> {target}");
+            assert_eq!((startup.verified_uv, startup.rollback_uv), (verified, rollback), "{boot} -> {target}");
+        });
+    }
+    // The PWM change ends only while the PMU reads the boot voltage.
+    runtime_case(800_000, |io| {
+        io.registers.pwm1.set(io.registers.pwm1.get() | (1 << 31));
+        io.pwm_pending_on_get = Some(1);
+        let startup = runtime_pmu_volt_init_and_scale(io, 825_000);
+        assert_eq!((startup.raised, startup.verified_uv, io.set_rpcs.len()), (false, None, 0));
+    });
+    // The PMU halts after the boot reading, before a SET. The reading still counts.
+    runtime_case(800_000, |io| {
+        io.halt_after_get = true;
+        let startup = runtime_pmu_volt_init_and_scale(io, 825_000);
+        assert!(io.state.transport.borrow().has_failed());
+        assert_eq!((startup.raised, startup.verified_uv, io.set_rpcs.len()), (false, Some(800_000), 0));
+    });
+    // The PMU refuses the boot reading.
+    runtime_case(pmu_volt::BOOT_VOLT_UV, |io| {
+        io.fw_on_func = Some((pmu_volt::FUNC_VOLT_RAIL_GET_VOLTAGE, 0x41));
+        let startup = runtime_pmu_volt_init_and_scale(io, 825_000);
+        assert_eq!((startup.raised, startup.verified_uv, io.set_rpcs.len()), (false, None, 0));
+    });
+}
+
+#[test]
+fn startup_keeps_no_restore_if_a_rail_set_is_unanswered() {
+    for (ordinal, _) in RAIL_SET_TIMEOUTS {
+        with_rail_set_mode(ordinal, Mode::Silent, |io| {
+            let startup = runtime_pmu_volt_init_and_scale(io, 825_000);
+            assert!(io.surface_held(RAIL_SET), "SET {ordinal}");
+            assert!(!startup.loaded && !startup.volt_ambig_or_changed, "SET {ordinal}");
+        });
+    }
 }
