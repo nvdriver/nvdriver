@@ -634,6 +634,7 @@ pub(crate) fn link(g: &mut Ga10xGpu) {
             svc,
             v3: g.mem.v3,
             userd_vram,
+            closed: false,
         };
         if hmm && !slot.hmm.swap(true, Ordering::AcqRel) {
             HMM_SERVICERS.fetch_add(1, Ordering::AcqRel);
