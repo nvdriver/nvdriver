@@ -352,6 +352,19 @@ fn bar1_window_offset(gpu: u32, offset: u64, length: u64) -> Result<u64, NvStatu
             // The doorbell's slot of the window is not video memory.
             return Err(status::INVALID_ADDRESS);
         }
+        // JoshyDo PR #1367 item 2 (first half): the top 512 KiB of a
+        // TU102..AD107 BAR1 identity window is the P2P write-mailbox slice.
+        // It was previously only excluded from *peer* mappings
+        // (`ga10x_peer_bar1`); a CPU `map_video` of that VRAM range would
+        // alias the mailbox. Reserve it here, in the CPU mapping path.
+        if crate::gsp_route::ga10x_p2p_gpu(gpu) {
+            let mapped = crate::ga10x::bar1_mapped_end(gpu);
+            if mapped != 0
+                && nv_rs_core::gpu::ga10x_gsp::p2p_segment_hits_mailbox(mapped, offset, length)
+            {
+                return Err(status::INVALID_ADDRESS);
+            }
+        }
         Ok(bar1_offset)
     }
     #[cfg(nv_rs_edu_guest)]

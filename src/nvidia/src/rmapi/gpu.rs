@@ -6168,6 +6168,12 @@ struct P2pLinkEntry {
     handle: u32,
     gpu_a: u32,
     gpu_b: u32,
+    /// True only when this object's construct-time mailbox setup returned
+    /// peer ids (LiveEngine or the GA10x pair table). The free path releases
+    /// the pair reference only for such objects: an object whose setup
+    /// failed holds no reference, and releasing anyway would consume a
+    /// reference another object acquired for the same pair.
+    mailbox_acquired: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10222,6 +10228,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             handle: object.handle,
             gpu_a,
             gpu_b,
+            mailbox_acquired: false,
         });
         self.classes.p2p_links_live += 1;
         let result = self.child(object, Kind::P2p);
@@ -10242,6 +10249,15 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 {
                     put(params, 8, 1u32 << peer_a);
                     put(params, 12, 1u32 << peer_b);
+                    if let Some(link) = self
+                        .classes
+                        .p2p_links
+                        .iter_mut()
+                        .flatten()
+                        .find(|l| l.client == object.client && l.handle == object.handle)
+                    {
+                        link.mailbox_acquired = true;
+                    }
                 }
             }
         }
@@ -12757,7 +12773,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     .find(|l| l.client == object.client && l.handle == object.handle)
                     .copied()
                 {
-                    if link.gpu_a != link.gpu_b {
+                    if link.gpu_a != link.gpu_b && link.mailbox_acquired {
                         self.engine.p2p_mailbox_teardown(link.gpu_a, link.gpu_b);
                     }
                 }
