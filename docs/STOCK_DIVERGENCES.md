@@ -1719,6 +1719,23 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/rmapi_node.rs`, `CMD_PERF_GET_CAPS` in `src/nvidia/src/rmapi/gpu.rs`.
 - **Status:** open.
 
+### SD-151: the PMU table walk checks only the rows of the application it looks for
+
+- **Stock:** 580.178.04 `_nv037435rm` checks the descriptor header of every row of an application it knows, whatever the
+  target (`0x262178`, `0x2621c8`): the first word must be readable; a header with bit 0 clear needs a descriptor size of
+  0x30 in the table header; one with bit 0 set needs a version from 1 to 6 and a size that fits it. For target 1 it then
+  reads the descriptor, of devinit only in version 1 (`0x26394d`, `0x263ae1`). Any failure ends the walk with an error.
+  It does not check the sizes in the descriptor.
+- **nvdriver:** reads the image behind every row of the application it looks for with target 1 and returns the first
+  error. It does not read other rows or the table's descriptor size. It refuses three things stock lets pass: a stored
+  size of 0, an odd first word (stock's versioned header), and code or data that ends past the ROM.
+- **Why:** each lookup needs one application, and a bad size would read past the ROM. The eight GV100 ROMs we have list
+  each application once, and both images parse in all of them.
+- **Stock's likely reason:** guess: it fills one record for all applications while it walks.
+- **Suspect it when:** a cold start works here with a ROM that stock refuses, or fails here with one that stock takes.
+- **Code:** `src/nvidia/src/gpu/vbios_devinit.rs` (`find_pmu_ucode`), comment `stock divergence SD-151`.
+- **Status:** open.
+
 ## System memory release
 
 ### SD-70: the L2 eviction at system-memory release on Maxwell, Pascal and Volta
