@@ -3912,6 +3912,7 @@ pub(crate) fn apply_gpu_nice_sync(
                                 &action.policy,
                             );
                         gpu_nice.record_channel_preempt_result(
+                            session.gpu_id,
                             action.client,
                             ch.channel_handle,
                             gfx_res,
@@ -4199,6 +4200,7 @@ pub fn forward_escape(
                             );
                         unsafe {
                             crate::rmapi_node::on_gsp_observe_channel_preempt_ioctl(
+                                session.gpu_id,
                                 client,
                                 h_channel,
                                 obs_gfx,
@@ -4212,6 +4214,7 @@ pub fn forward_escape(
                             ((flags & 1) != 0).then_some(ChannelModeWriteResult::Unknown);
                         unsafe {
                             crate::rmapi_node::on_gsp_channel_preempt_result(
+                                session.gpu_id,
                                 client,
                                 h_channel,
                                 gfx_res,
@@ -4462,6 +4465,7 @@ pub fn forward_escape(
                                     );
                                 unsafe {
                                     crate::rmapi_node::on_gsp_channel_preempt_result(
+                                        session.gpu_id,
                                         client,
                                         chan,
                                         gfx_res,
@@ -4870,6 +4874,11 @@ pub fn boot_gsp_rm(lease: &GpuLease, boot_id: BootId, level: u32) -> Result<(), 
             ring_pages: GSP_RING_PAGES,
             max_poll_iters: GSP_BOOT_POLL_ITERS,
             confidential_compute: false,
+            #[cfg(not(nv_rs_edu_guest))]
+            boost_clocks: crate::ga10x_gsp::boost_clocks(pci)?,
+            // the guest build has neither `ga10x_gsp` nor a GPU to look up
+            #[cfg(nv_rs_edu_guest)]
+            boost_clocks: false,
         };
         let state = ws.as_mut();
         let plan =
