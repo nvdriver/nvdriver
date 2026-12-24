@@ -320,9 +320,9 @@ pub fn read_gv100_ecc_units(
     let gate = read_prom_vbios_ecc_gate(status.reader(&mut rd32), &mut gate_word);
     let gate = status.finish(Some(gate))?;
     match readout & UNITS {
-        // Flash may hold all ones (`prom_read32_checked`), but a lost GPU returns them too, and here they would open the
-        // gate. Unknown is safe: bit 0 of `0x9a050c` then decides.
-        _ if gate_word == u32::MAX => None,
+        // Flash may hold all ones (`prom_read32_checked`) or the pattern of a PRI error, but a lost GPU or a failed read
+        // returns them too, and here they could open the gate. Unknown is safe: bit 0 of `0x9a050c` then decides.
+        _ if !known(&gate_word) => None,
         UNITS => {
             let control = rd32(FBPA_ECC_CONTROL).filter(known)?;
             // Otherwise `_nv044618rm` leaves FBPA and L2 off (bit 4: `_nv044317rm`) [D].
@@ -6419,9 +6419,12 @@ mod tests {
         let closed = prom_with_token(b'i', 2, 0x44, 0xfe);
         let missing = prom_with_token(b'i', 1, 0x44, 0x01);
         // All ones up to the BIT header, and as the word that holds the gate byte.
-        let (mut padded, mut blank) = (open, open);
+        let (mut padded, mut blank, mut fault) = (open, open, open);
         padded[..0x1b0].fill(0xff);
         blank[0x440..0x444].fill(0xff);
+        // Data at 0x402: the gate is byte 1 of the word at 0x444, which is odd in this PRI error word.
+        fault[0x1c0] = 0x02;
+        fault[0x444..0x448].copy_from_slice(&0xbadf_1100u32.to_le_bytes());
         let read = |readout: Option<u32>, control: Option<u32>, prom: &[u8], fail: Option<u64>| {
             let mut asked = 0;
             let units = read_gv100_ecc_units(false, |addr| match addr {
@@ -6440,10 +6443,16 @@ mod tests {
         const CONTROL: Option<u32> = Some(0x111);
         // `disable_ecc=1`: no register is read.
         assert_eq!(read_gv100_ecc_units(true, |_| panic!()), None);
-        let proms = [&open, &padded, &missing, &closed, &blank];
+        let proms = [&open, &padded, &missing, &closed, &blank, &fault];
         let each = |readout| proms.map(|prom| read(readout, CONTROL, prom, None));
-        assert_eq!(each(ON), [Some(true), Some(true), Some(true), None, None]);
-        assert_eq!(each(OFF), [Some(false), Some(false), None, None, None]);
+        assert_eq!(
+            each(ON),
+            [Some(true), Some(true), Some(true), None, None, None]
+        );
+        assert_eq!(
+            each(OFF),
+            [Some(false), Some(false), None, None, None, None]
+        );
         assert_eq!(read(Some(0), CONTROL, &open, None), Some(false));
         for readout in [ON, OFF] {
             assert_eq!(read(readout, CONTROL, &open, Some(PROM_BASE)), None);
