@@ -1461,6 +1461,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             && self.flags & ioctl::INIT_FLAGS_DISABLE_PAGEABLE_ACCESS == 0
     }
 
+    /// `va_space->pageable.migrations_enabled` as far as the VA space decides it ([OGKM 615]
+    /// `uvm_va_space_init_pageable_migrations_enabled`, `uvm_va_space.c:205-217`): pageable access and no
+    /// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS`. The module switch (stock's `uvm_disable_sam_migration`,
+    /// nvidia_rs's `uvm_hmm_migration`) is the kernel side's.
+    fn pageable_migrations(&self, environment: &Environment) -> bool {
+        self.pageable_access(environment)
+            && self.flags & ioctl::INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS == 0
+    }
+
     /// Whether a GPU fault at `address` takes `service_fault_batch_dispatch`'s HMM path ([OGKM 615]
     /// uvm_gpu_replayable_faults.c:1961-1974): no GMMU-mappable VA range holds it (every range kind nvidia_rs has is
     /// one; only `UVM_VA_RANGE_TYPE_DEVICE_P2P` is not, uvm_va_range.h:789-792), the VA space has its mm (the block
@@ -4357,7 +4366,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if !self.range_empty(base, length) || !self.pageable_mm(environment) {
                     return Ok(status::INVALID_ADDRESS);
                 }
-                backend.defer_pageable_migrate(dest_gpu.is_some());
+                // a GPU destination with pageable migrations off goes to the CPU (`uvm_migrate.c:984-987` and
+                // `:992-995`: `dest_gpu && !va_space->pageable.migrations_enabled`)
+                backend.defer_pageable_migrate(
+                    dest_gpu.is_some() && self.pageable_migrations(environment),
+                );
                 return Ok(status::OK);
             }
             let end = base + length - 1;
@@ -5018,6 +5031,12 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
     /// the MMU notifiers on its mm (`uvm_va_space_mm_register`, HMM H3a).
     pub fn pageable_access(&self, environment: &Environment) -> bool {
         self.kind == 1 && self.va_space.pageable_access(environment)
+    }
+
+    /// [`VaSpace::pageable_migrations`]: the VA space allows its pageable memory to move (no
+    /// `UVM_INIT_FLAGS_DISABLE_PAGEABLE_MIGRATIONS`).
+    pub fn pageable_migrations(&self, environment: &Environment) -> bool {
+        self.kind == 1 && self.va_space.pageable_migrations(environment)
     }
 
     /// The mm's MMU notifier could not be registered: pageable access is off for this VA space from now on, in what it

@@ -7933,7 +7933,8 @@ unsafe fn hmm_tree(gpu_id: u32, va_space: u64) -> Option<(&'static mut SysmemPag
 }
 
 /// HMM H3b-3: the next deferred page for the fault worker's pass (now being resolved), with the file of its VA
-/// space (`state`, the C handle's `state`), the GPU, the VA space's key, its address and whether a write faulted.
+/// space (`state`, the C handle's `state`), the GPU, the VA space's key, its address, whether a write faulted and
+/// whether the VA space lets its pageable memory move (`migrations`).
 /// A page whose tree or owner went meanwhile fails at once and is skipped. False when none is queued.
 ///
 /// # Safety
@@ -7946,6 +7947,7 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_next(
     va_space: *mut u64,
     address: *mut u64,
     write: *mut bool,
+    migrations: *mut bool,
 ) -> bool {
     unsafe {
         // SAFETY: the caller holds `nv_rs_uvm_lock`.
@@ -7966,6 +7968,8 @@ pub unsafe extern "C" fn nv_rs_uvm_hmm_next(
             ptr::write(va_space, key.va_space);
             ptr::write(address, key.page);
             ptr::write(write, w);
+            // `uvm_hmm_must_use_sysmem` (uvm_hmm.c:4027-4028): a VA space without pageable migrations keeps the page
+            ptr::write(migrations, (&*file).pageable_migrations(&environment(&*file)));
             return true;
         }
         false
