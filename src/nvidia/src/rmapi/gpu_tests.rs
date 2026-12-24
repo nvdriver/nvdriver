@@ -5936,36 +5936,64 @@ fn wave6_live_fbpa_ecc_controls_and_truthful_telemetry() {
 
     // 3b. Session-volatile baseline: sticky FBPA latches from prior loads start at 0,
     //     only new errors increment volatile counts, and external hardware clears reset baseline.
-    let mut facts = GpuFacts::new(0x1400_00a1, 0x1db1_10de, 0x1249_10de, 0xa1);
-    let mut raw_sbe = [0u16; 16];
-    let mut raw_dbe = [0u16; 16];
-    raw_sbe[9] = 2305;
-    raw_dbe[9] = 1830;
-    facts.update_live_ecc_snapshot(&raw_sbe, &raw_dbe);
-    assert_eq!((facts.live_ecc_dram_sbe, facts.live_ecc_dram_dbe), (0, 0));
-    assert_eq!(
-        (
-            facts.live_ecc_per_fbpa_sbe[9],
-            facts.live_ecc_per_fbpa_dbe[9]
-        ),
-        (0, 0)
-    );
-    raw_sbe[9] = 2308;
-    raw_dbe[9] = 1831;
-    facts.update_live_ecc_snapshot(&raw_sbe, &raw_dbe);
-    assert_eq!((facts.live_ecc_dram_sbe, facts.live_ecc_dram_dbe), (3, 1));
-    assert_eq!(
-        (
-            facts.live_ecc_per_fbpa_sbe[9],
-            facts.live_ecc_per_fbpa_dbe[9]
-        ),
-        (3, 1)
-    );
-    // Hardware latch cleared externally -> subsequent counts report directly from 0.
-    raw_sbe[9] = 2;
-    raw_dbe[9] = 0;
-    facts.update_live_ecc_snapshot(&raw_sbe, &raw_dbe);
-    assert_eq!((facts.live_ecc_dram_sbe, facts.live_ecc_dram_dbe), (2, 0));
+    //     Each row is one poll of partition 9: subpartitions read, raw sums, and the counts published afterwards.
+    let both_read_at_start: &[(u32, [u16; 2], (u64, u64))] = &[
+        (3, [2305, 1830], (0, 0)),
+        (3, [2308, 1831], (3, 1)),
+        // A poll that cannot read the partition, or one subpartition of it, changes nothing.
+        (0, [0, 0], (3, 1)),
+        (1, [2304, 3], (3, 1)),
+        (3, [2309, 1831], (4, 1)),
+        // Hardware latch cleared externally -> subsequent counts report directly from 0.
+        (3, [2, 0], (2, 0)),
+    ];
+    let unread_at_start: &[(u32, [u16; 2], (u64, u64))] = &[
+        (0, [0, 0], (0, 0)),
+        (1, [500, 60], (0, 0)),
+        (1, [501, 62], (1, 2)),
+        // The other subpartition is read for the first time: alone it changes nothing, and with both read its old
+        // counts are left out and the counts of the first one stay.
+        (2, [300, 30], (1, 2)),
+        (3, [900, 100], (1, 2)),
+        (3, [901, 101], (2, 3)),
+    ];
+    let fall_at_first_read: &[(u32, [u16; 2], (u64, u64))] = &[
+        (1, [500, 60], (0, 0)),
+        // A poll without a new error changes nothing.
+        (1, [500, 60], (0, 0)),
+        (1, [510, 62], (10, 2)),
+        // Cleared, and the other subpartition is first read in the same poll: a sum below the published count starts
+        // again from the sum, a sum above it keeps the published count.
+        (3, [4, 5], (4, 2)),
+        (3, [6, 5], (6, 2)),
+    ];
+    let falls: &[(u32, [u16; 2], (u64, u64))] = &[
+        (3, [900, 100], (0, 0)),
+        (3, [910, 104], (10, 4)),
+        // A fall that stays above the start value.
+        (3, [905, 101], (10, 4)),
+        // One subpartition cleared alone: the old errors of the other one are not published.
+        (3, [400, 40], (10, 4)),
+        (3, [401, 42], (11, 6)),
+    ];
+    for polls in [
+        both_read_at_start,
+        unread_at_start,
+        fall_at_first_read,
+        falls,
+    ] {
+        let mut facts = GpuFacts::new(0x1400_00a1, 0x1db1_10de, 0x1249_10de, 0xa1);
+        for &(subps, [sbe, dbe], published) in polls {
+            let mut snap = crate::gpu::hbm_clock::FbpaEccSnapshot::zero();
+            snap.valid_subp_mask = !(3 << 18) | subps << 18;
+            (snap.per_fbpa_sbe[9], snap.per_fbpa_dbe[9]) = (sbe, dbe);
+            facts.update_live_ecc_snapshot(&snap);
+            let total = (facts.live_ecc_dram_sbe, facts.live_ecc_dram_dbe);
+            assert_eq!(total, published, "{subps} {sbe} {dbe}");
+            assert_eq!(u64::from(facts.live_ecc_per_fbpa_sbe[9]), published.0);
+            assert_eq!(u64::from(facts.live_ecc_per_fbpa_dbe[9]), published.1);
+        }
+    }
 
     // 4. Truthful telemetry: live_power_mw == 0 -> NOT_SUPPORTED; absent InfoROM -> NOT_SUPPORTED
     let mut pwr = std::vec![0u8; 16916];

@@ -703,6 +703,9 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_trylock() -> i32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_gpu_id(pci: *mut core::ffi::c_void) -> u32;
+    /// The id that the mock of `nv_rs_pci_gpu_id` in `tests/kernel-unit/ffi.c` returns on this thread.
+    #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+    safe fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_pci_read32(pci: *mut core::ffi::c_void, offset: u64, value: *mut u32) -> i32;
     #[cfg(not(nv_rs_edu_guest))]
@@ -6611,7 +6614,10 @@ pub(crate) unsafe fn update_live_ecc(
     pci: *mut core::ffi::c_void,
     snap: &nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot,
 ) {
+    // SAFETY: `pci` is live, and the guard holds the lock of `RMAPI_NODE_PTR`. No caller holds that lock.
     unsafe {
+        // As in `update_live_telemetry`, a runtime tick must not wait. The next poll reads the same running counts.
+        let Some(_node_guard) = RmapiNodeLockGuard::try_acquire() else { return };
         let node_ptr = RMAPI_NODE_PTR;
         if node_ptr.is_null() {
             return;
@@ -6621,9 +6627,49 @@ pub(crate) unsafe fn update_live_ecc(
             return;
         }
         if let Some(f) = (&mut *node_ptr).gpus.facts_mut(gpu_id) {
-            f.update_live_ecc_snapshot(&snap.per_fbpa_sbe, &snap.per_fbpa_dbe);
+            f.update_live_ecc_snapshot(snap);
         }
     }
+}
+
+/// The counts are stored before the node lock is released, and a poll that finds the lock busy stores nothing.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn live_ecc_counts_are_stored_under_the_node_lock() {
+    use core::cell::Cell;
+    std::thread_local! {
+        static GPU: Cell<u32> = const { Cell::new(0) };
+        static AT_UNLOCK: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+    fn count() -> u64 {
+        // SAFETY: the test node is live while the test runs, and nothing else borrows it here.
+        unsafe { (*RMAPI_NODE_PTR).gpus.facts(GPU.get()) }.expect("facts").live_ecc_dram_sbe
+    }
+    let _lock = lock_test_engine_pool();
+    let node = test_rmapi_node();
+    let poll = |sbe: u16, busy: bool| {
+        let mut snap = nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        snap.valid_subp_mask = 3;
+        snap.per_fbpa_sbe[0] = sbe;
+        test_locks::TRYLOCK_BUSY.set(busy);
+        if !busy {
+            test_after_next_node_unlock(|| AT_UNLOCK.set(Some(count())));
+        }
+        // SAFETY: the mock does not read the handle, and this test holds no node lock.
+        unsafe { update_live_ecc(ptr::null_mut(), &snap) };
+        assert_eq!(AT_UNLOCK.take(), (!busy).then(count), "stored before the unlock");
+        count()
+    };
+    GPU.set(add_test_gpu(node.node, 1, 0x1db5, 0x1400_00a1));
+    nv_rs_test_pci_gpu_id_set(GPU.get());
+    // Start value, one error, one error during a skipped poll, and the next poll with both.
+    assert_eq!([poll(5, false), poll(6, false), poll(7, true), poll(7, false)], [0, 1, 1, 2]);
+
+    // Lock busy at the first poll: the start value is taken at the next one, so the error in between is not counted.
+    GPU.set(add_test_gpu(node.node, 2, 0x1db5, 0x1400_00a1));
+    nv_rs_test_pci_gpu_id_set(GPU.get());
+    assert_eq!([poll(5, true), poll(6, false), poll(7, false)], [0, 0, 1]);
+    nv_rs_test_pci_gpu_id_set(u32::MAX);
 }
 
 /// Per-GPU monotonic instability counters incremented on genuine memory-subsystem instability
