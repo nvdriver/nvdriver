@@ -12,7 +12,7 @@ else:
 TRAITS = ("RegisterIo", "clock_gating::Services", "flcn::Io", "acr_wpr_region::Services",
           "acr_load::Services", "inputs::FlushServices", "acr_unload::Services")
 FUNCTIONS = ("error_code", "unsupported_code", "status_code", "log_regions", "run_unload",
-             "unload_step", "hand_back_fan", "preos_up", "cleanup")
+             "unload_step", "hand_back_fan", "preos_up", "cleanup", "setup_flush_page")
 BLOCKS = ("pub(crate) struct AcrIo<'a> {", "impl AcrIo<'_> {", "unsafe fn slice<'a>(",
           "unsafe fn unload_buffers<'a>(",
           "#[derive(Clone, Copy, PartialEq, Eq)]\n#[cfg_attr(nv_rs_edu_guest, allow(dead_code))]\nenum Preos {",

@@ -1638,7 +1638,7 @@ a new entry starts at SD-26.
   - It runs when our runtime ends: at unbind or `rmmod`, because the runtime outlives the last close. Until then the PMU
     firmware we loaded has the fan. The image is read from the PROM at that point, in stock at the first open.
   - It does not run for a system suspend, a hibernate or a runtime suspend (`suspending()`): the PMU stays halted until
-    the resume, as before this change. Nor when a resume fails after the ACR load. Not tried on a card.
+    the resume, as before. Nor when a resume fails after the ACR load, nor without a flush page. Not tried on a card.
   - It runs after a PMU stop SD-116 accepts, even with PMU mappings kept, also when a first open failed after ACR load.
   - It always waits up to 200 ms for `0x1598` bits 15:12 = 1 and `MAILBOX0` bit 8. If they do not come, or the start
     fails after the PMU got the addresses, both image buffers, the flush page (in `0x100c10`) and bus mastering stay.

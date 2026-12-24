@@ -256,7 +256,6 @@ fn image_is_freed_only_unpublished_or_after_a_confirmed_stop() {
 fn preos_image_runs_the_fan_after_a_confirmed_stop_and_keeps_what_it_may_read() {
     let up: &[_] = &["free", "read", "release", "free", "close"];
     let kept: &[_] = &["free", "read", "keep image", "keep"];
-    let not_staged: &[_] = &["free", "read", "free", "close"];
     let untouched: &[_] = &["free", "free", "close"];
     const OK: (u32, u32) = (0x100, 0x1000);
     const HIGH: u16 = 0x100;
@@ -272,31 +271,31 @@ fn preos_image_runs_the_fan_after_a_confirmed_stop_and_keeps_what_it_may_read() 
         ("unreadable state", OK, SCRATCH6, 0, 0, 0, kept),
         ("error after the first word", OK, 0x10_a1c0, 0, 0, NONE, kept),
         ("error before the transfer", OK, 0x10_ae24, 0, 0, NONE, up),
-        ("no memory", OK, NONE, -12, 0, -12i32 as u32, not_staged),
+        ("no memory", OK, NONE, -12, 0, -12i32 as u32, &["free", "read", "free", "close"]),
         ("GPU+4de5", OK, NONE, 0, HIGH, PREOS_SKIPPED, untouched),
         ("GPU+90e", OK, NONE, 0, 0, PREOS_SKIPPED, untouched),
         ("suspend", OK, NONE, 0, 0, PREOS_SKIPPED, untouched),
+        ("no flush page", OK, NONE, 0, 0, PREOS_SKIPPED, &["free", "close"]),
         ("GPU+915", OK, NONE, 0, 0, PREOS_SKIPPED, up),
         ("stop not confirmed", OK, NONE, 0, 0, NONE, untouched),
     ] {
         // The PMU as the ACR level leaves it alone, and as the unload of a PMU level leaves it.
         for (command, byte_3aa) in [(0, true), (0, false), (PCI_BUS_MASTER, true), (PCI_BUS_MASTER, false)] {
-            let before = Host { after_start: 0x10, fail_read: NONE, ..Host::default() };
-            let done = unloaded(before, false, byte_3aa, |io, prepared, unload, falcon, _, stopped| {
+            let was = Host { registers: [(0x10_0c10, 7)].into(), after_start: 0x10, fail_read: NONE, ..<_>::default() };
+            let done = unloaded(was, false, byte_3aa, |io, prepared, unload, falcon, _, stopped| {
                 assert!(stopped, "{case}");
-                (io.flush, io.flush_saved) = (io.system_memory(0x1000), Some(0));
+                if case != "no flush page" { setup_flush_page(io) }
                 unload.gpu.byte_915 = case != "GPU+915";
                 (prepared.software.gpu_4de4, prepared.extra.gpu_90e) = (gpu_4de4, case == "GPU+90e");
                 let registers = host(|host| {
                     (host.preos, host.after_start) = (Some(preos), if case == "halted, not up" { 0x10 } else { 0x20 });
                     (host.fail_read, host.rom_error) = (fail_read, rom_error);
                     (host.clock, host.suspending) = (0, case == "suspend");
-                    host.registers.extend([(PMU_MAILBOX0, 0x300), (0x10_0c10, 0x4cf60)]);
+                    host.registers.insert(PMU_MAILBOX0, 0x300);
                     host.registers.clone()
                 });
-                let stopped = case != "stop not confirmed";
-                let preos = hand_back_fan(io, prepared, unload, falcon, stopped);
-                host(|host| if start == PREOS_SKIPPED || !stopped { assert_eq!(host.registers, registers) });
+                let preos = hand_back_fan(io, prepared, unload, falcon, case != "stop not confirmed");
+                host(|h| if start == PREOS_SKIPPED || expected == untouched { assert_eq!(h.registers, registers) });
                 cleanup(io, command, false, preos)
             });
             host(|host| {
@@ -308,9 +307,9 @@ fn preos_image_runs_the_fan_after_a_confirmed_stop_and_keeps_what_it_may_read() 
                     (_, found) => assert_eq!(found, Some(start), "{case}"),
                 }
                 // Never a failed teardown; bus mastering, the page and its address stay with a kept image.
-                let (leaked, page) = if expected == kept { (Some(14), 0x4cf60) } else { (None, 0) };
+                let (leaked, page) = if expected == kept { (Some(14), IMAGE_BUS >> 8) } else { (None, 7) };
                 assert_eq!((done, note(NOTE_LEAKED), host.registers[&0x10_0c10]), (7, leaked, page), "{case}");
-                assert_eq!((host.mastering, host.clock < 220_000_000), (page != 0 || command != 0, true), "{case}");
+                assert_eq!((host.mastering, host.clock < 220_000_000), (page != 7 || command != 0, true), "{case}");
                 if case.starts_with("up") {
                     assert_eq!((note(NOTE_PREOS_MAILBOX0), note(NOTE_PREOS_SCRATCH6)), (Some(preos.0), Some(preos.1)));
                 }

@@ -1921,8 +1921,9 @@ fn hand_back_fan(
     if !pmu_stopped {
         return Preos::Off;
     }
-    // What `gv100_start_preos` leaves to its caller (a1ab90, a1abb0), and our suspend (SD-141).
-    if io.registers.suspending() || prepared.extra.gpu_90e || prepared.software.gpu_4de4 != 0 {
+    // What `gv100_start_preos` leaves to its caller (a1ab90, a1abb0); our suspend and no flush page (SD-141).
+    let caller_skips = prepared.extra.gpu_90e || prepared.software.gpu_4de4 != 0;
+    if caller_skips || io.registers.suspending() || io.flush_address.is_none() {
         io.notes.note(NOTE_PREOS_START, PREOS_SKIPPED);
         return Preos::Off;
     }
