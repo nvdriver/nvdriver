@@ -1434,12 +1434,15 @@ fn startup_requires_clean_set_replies_and_retains_only_published_debt() {
         (SetFault::Short, 850_000, &[825_000, 850_000][..]),
         (SetFault::Irregular, 850_000, &[825_000, 850_000][..]),
     ] {
+        reset_logs();
         let state = State::default();
         let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
         let mut io = PmuIo::started(&state, &rpc);
         io.set_fault = Some((850_000, fault));
 
-        let startup = runtime_pmu_volt_init_and_scale(&mut io, 850_000);
+        // A mistaken success would post a third SET even though the fixture's PWM stays flat.
+        let startup = runtime_pmu_volt_init_and_scale(&mut io, 875_000);
+        assert_ne!(scale_logs().last().unwrap().2, 0, "{fault:?}");
         assert!(startup.loaded, "{fault:?}");
         assert!(!startup.raised, "{fault:?}");
         assert!(startup.volt_ambig_or_changed, "{fault:?}");
