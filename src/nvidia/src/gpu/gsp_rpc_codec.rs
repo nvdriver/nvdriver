@@ -14,6 +14,8 @@
 //! - `+0x18`: `sequence` (`u32`)
 //! - `+0x1c`: `spare` / `cpuRmGfid` (`u32`)
 
+use crate::le::idx::put_u32;
+
 /// `NV_VGPU_MSG_HEADER_VERSION_MAJOR_3` (`0x03000000`).
 pub const RPC_HEADER_VERSION: u32 = 0x0300_0000;
 /// `NV_VGPU_MSG_SIGNATURE_VALID` (`0x43505256` = ASCII `"VRPC"`).
@@ -82,7 +84,8 @@ pub mod function {
     pub const GET_STATIC_PSTATE_INFO: u32 = 55;
     pub const TRANSLATE_GUEST_GPU_PTES: u32 = 56;
     pub const RESERVED_57: u32 = 57;
-    pub const RESERVED_58: u32 = 58;
+    /// 620.85.02 renames it `RESERVED_58` (`rpc_global_enums.h`).
+    pub const RESET_CURRENT_GR_CONTEXT: u32 = 58;
     pub const SET_SEMA_MEM_VALIDATION_STATE: u32 = 59;
     pub const GET_ENGINE_UTILIZATION: u32 = 60;
     pub const UPDATE_GPU_PDES: u32 = 61;
@@ -260,7 +263,9 @@ pub mod function {
     pub const NUM_FUNCTIONS: u32 = 233;
 }
 
-/// All `NV_VGPU_MSG_EVENT_*` GSP-RM async event IDs (R580 `0x1000..=0x1023` + R620 `0x1024..=0x102e`).
+/// All `NV_VGPU_MSG_EVENT_*` GSP-RM async event IDs (R580 `0x1000..=0x1022` + R6xx `0x1023..=0x102e`). 580.178.04
+/// numbers `NVLINK_ABM_FABRIC_HEALTH_MASK_UPDATE` 0x1023; 615.71.09 and later give 0x1023 to `TRIGGER_BUGCHECK` and move
+/// the NVLink event to 0x102d, which is the numbering kept here (`gpu::gsp_event` has each release's).
 pub mod event {
     pub const FIRST_EVENT: u32 = 0x1000;
     pub const GSP_INIT_DONE: u32 = 0x1001;
@@ -819,8 +824,8 @@ pub const RPC_DESCRIPTORS: &[RpcDescriptor] = &[
         r620_addition: false,
     },
     RpcDescriptor {
-        id: function::RESERVED_58,
-        name: "RESERVED_58",
+        id: function::RESET_CURRENT_GR_CONTEXT,
+        name: "RESET_CURRENT_GR_CONTEXT",
         unit: RpcUnit::Rm,
         deprecated: true,
         r620_addition: false,
@@ -2267,7 +2272,7 @@ pub const EVENT_DESCRIPTORS: &[EventDescriptor] = &[
         id: event::TRIGGER_BUGCHECK,
         name: "TRIGGER_BUGCHECK",
         sentinel: false,
-        r620_addition: false,
+        r620_addition: true,
     },
     EventDescriptor {
         id: event::BIND_BAR2,
@@ -2361,21 +2366,10 @@ pub fn lookup_event(id: u32) -> Option<&'static EventDescriptor> {
     None
 }
 
-#[inline]
-fn wr_u32_le(buf: &mut [u8], off: usize, val: u32) {
-    let b = val.to_le_bytes();
-    buf[off] = b[0];
-    buf[off + 1] = b[1];
-    buf[off + 2] = b[2];
-    buf[off + 3] = b[3];
-}
-
+/// A whole `u32` at `off`, or 0 when it does not lie inside `buf`.
 #[inline]
 fn rd_u32_le(buf: &[u8], off: usize) -> u32 {
-    if off + 4 > buf.len() {
-        return 0;
-    }
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+    crate::le::get::u32(buf, off).unwrap_or(0)
 }
 
 /// Encodes any registered `NV_VGPU_MSG_FUNCTION_*` RPC into `out` using the 32-byte
@@ -2402,14 +2396,14 @@ pub fn encode_rpc_message(
     if total > out.len() || total > u32::MAX as usize {
         return Err(CodecError::BufferTooSmall);
     }
-    wr_u32_le(out, 0x00, RPC_HEADER_VERSION);
-    wr_u32_le(out, 0x04, RPC_SIGNATURE);
-    wr_u32_le(out, 0x08, total as u32);
-    wr_u32_le(out, 0x0c, function_id);
-    wr_u32_le(out, 0x10, rpc_result);
-    wr_u32_le(out, 0x14, rpc_result_private);
-    wr_u32_le(out, 0x18, sequence);
-    wr_u32_le(out, 0x1c, spare);
+    put_u32(out, 0x00, RPC_HEADER_VERSION);
+    put_u32(out, 0x04, RPC_SIGNATURE);
+    put_u32(out, 0x08, total as u32);
+    put_u32(out, 0x0c, function_id);
+    put_u32(out, 0x10, rpc_result);
+    put_u32(out, 0x14, rpc_result_private);
+    put_u32(out, 0x18, sequence);
+    put_u32(out, 0x1c, spare);
     let mut i = 0;
     while i < payload.len() {
         out[RPC_HEADER_BYTES + i] = core::hint::black_box(payload[i]);

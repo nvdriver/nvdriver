@@ -523,6 +523,98 @@ mod tests {
         );
     }
 
+    #[test]
+    fn boot_registry_sends_the_580_keys_and_logon_rc() {
+        use crate::gpu::ga10x_gsp::REGISTRY;
+        for (e, &(name, value)) in BOOT_REGISTRY.iter().zip(REGISTRY.iter()) {
+            assert_eq!((e.name, e.value), (name, RegValue::Dword(value)));
+        }
+        // stock nv-reg.h `__NV_RM_LOGON_RC` default, as the 580 path's SET_REGISTRY sends it
+        assert!(BOOT_REGISTRY
+            .iter()
+            .any(|e| e.name == b"RmLogonRC\0" && e.value == RegValue::Dword(1)));
+        assert_eq!(BOOT_REGISTRY.len(), REGISTRY.len() + 1);
+        let mut buf = [0u8; 4096];
+        let n = encode_system_info(&mut buf, &full_system_info(&[], &[], &BOOT_REGISTRY)).unwrap();
+        assert!(buf[..n as usize * 8]
+            .windows(10)
+            .any(|w| w == b"RmLogonRC\0"));
+
+        let mut ro_buf = [0u8; 4096];
+        let ro_n = encode_system_info(
+            &mut ro_buf,
+            &full_system_info(&[], &[], &BOOT_REGISTRY_RELAXED_ORDERING),
+        )
+        .unwrap();
+        assert!(ro_n > n);
+        assert!(ro_buf[..ro_n as usize * 8]
+            .windows(b"EnablePCIERelaxedOrderingMode\0".len())
+            .any(|w| w == b"EnablePCIERelaxedOrderingMode\0"));
+        assert!(ro_buf[..ro_n as usize * 8]
+            .windows(b"RmSetPCIERelaxedOrdering\0".len())
+            .any(|w| w == b"RmSetPCIERelaxedOrdering\0"));
+    }
+
+    #[test]
+    fn encode_system_info_with_merged_registry_matches_boot_and_forwards_user_dwords() {
+        use crate::gpu::gv100::load::access::PciAddress;
+        use crate::gpu::nvkv::{decode, Value};
+        use crate::gpu::registry_options::MergedDwordTable;
+
+        let si_base = full_system_info(&[], &[], &BOOT_REGISTRY);
+        let mut expected = [0u8; 4096];
+        let expected_words = encode_system_info(&mut expected, &si_base).unwrap();
+
+        let mut table = MergedDwordTable::new();
+        populate_boot_registry(&mut table);
+        let mut actual = [0u8; 4096];
+        let actual_words =
+            encode_system_info_with_registry(&mut actual, &si_base, Some(&table)).unwrap();
+        assert_eq!(actual_words, expected_words);
+        assert_eq!(
+            &actual[..actual_words as usize * 8],
+            &expected[..expected_words as usize * 8]
+        );
+
+        let dev = PciAddress {
+            domain: 0,
+            bus: 1,
+            slot: 0,
+            function: 0,
+        };
+        table.apply_user_options(
+            b"RMPowerFeature=0x4; rmlogonrc=0",
+            b"pci=01:00.0; RMBlcg=0x2; pci=02:00.0; RMElcg=0x2",
+            dev,
+        );
+        let mut merged = [0u8; 4096];
+        let merged_words =
+            encode_system_info_with_registry(&mut merged, &si_base, Some(&table)).unwrap();
+
+        let keys = &crate::profile::keys().si;
+        let mut pairs: std::vec::Vec<(std::vec::Vec<u8>, u32)> = std::vec::Vec::new();
+        let mut pending_name: Option<std::vec::Vec<u8>> = None;
+        decode(&merged[..merged_words as usize * 8], merged_words, |item| {
+            if item.key == keys.regkey_name {
+                if let Value::Array8(b) = item.value {
+                    pending_name = Some(b.to_vec());
+                }
+            } else if item.key == keys.regkey_value_u32 {
+                if let (Some(name), Value::U32(val)) = (pending_name.take(), item.value) {
+                    pairs.push((name, val));
+                }
+            }
+            true
+        })
+        .unwrap();
+
+        assert_eq!(pairs.len(), 6);
+        assert!(pairs.contains(&(b"RmLogonRC\0".to_vec(), 0)));
+        assert!(pairs.contains(&(b"RMPowerFeature\0".to_vec(), 4)));
+        assert!(pairs.contains(&(b"RMBlcg\0".to_vec(), 2)));
+        assert!(!pairs.iter().any(|(n, _)| n == b"RMElcg\0"));
+    }
+
     mod static_vectors {
         include!("../profile/v615_71_09/vectors/static_info.rs");
     }
@@ -743,6 +835,40 @@ pub struct RegEntry<'a> {
     pub value: RegValue<'a>,
 }
 
+const fn reg_dword(e: (&'static [u8], u32)) -> RegEntry<'static> {
+    RegEntry {
+        name: e.0,
+        value: RegValue::Dword(e.1),
+    }
+}
+
+/// The registry the 615 `GSP_INIT` sends in [`SystemInfo::registry`]: the 580 path's base
+/// [`crate::gpu::ga10x_gsp::REGISTRY`] keys and [`crate::gpu::ga10x_gsp::LOGON_RC`], which the 580 path sends in
+/// `SET_REGISTRY` and stock CPU-RM sends with its other `nv-reg.h` defaults.
+pub const BOOT_REGISTRY: [RegEntry<'static>; 4] = {
+    use crate::gpu::ga10x_gsp::{LOGON_RC, REGISTRY};
+    [
+        reg_dword(REGISTRY[0]),
+        reg_dword(REGISTRY[1]),
+        reg_dword(REGISTRY[2]),
+        reg_dword(LOGON_RC),
+    ]
+};
+
+/// [`BOOT_REGISTRY`] plus the two stock `osRmInitRm` PCIe Relaxed Ordering keys sent when
+/// `NVreg_EnablePCIERelaxedOrderingMode != 0`.
+pub const BOOT_REGISTRY_RELAXED_ORDERING: [RegEntry<'static>; 6] = {
+    use crate::gpu::ga10x_gsp::PCIE_RELAXED_ORDERING_REGISTRY;
+    [
+        BOOT_REGISTRY[0],
+        BOOT_REGISTRY[1],
+        BOOT_REGISTRY[2],
+        BOOT_REGISTRY[3],
+        reg_dword(PCIE_RELAXED_ORDERING_REGISTRY[0]),
+        reg_dword(PCIE_RELAXED_ORDERING_REGISTRY[1]),
+    ]
+};
+
 /// Everything `_kgspEncodeSystemInfo` (`kernel_gsp.c:4975`) reads from GPU and RM state, in its terms.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SystemInfo<'a> {
@@ -764,6 +890,7 @@ pub struct SystemInfo<'a> {
     pub bif: Option<Bif>,
     pub sim_access_buf_phys_addr: Option<u64>,
     pub notify_op_shared_surf_phys_addr: Option<u64>,
+    /// `NVGMC_SI_CONSOLE_MEM_SIZE`: `Ram.ReservedConsoleDispMemSize` ([`reserved_console_size`]).
     pub console_mem_size: u64,
     pub max_user_va: u64,
     pub core_logic: Option<CoreLogic>,
@@ -808,6 +935,55 @@ pub struct SystemInfo<'a> {
     pub registry: &'a [RegEntry<'a>],
 }
 
+/// The legacy console case of `RmSetConsolePreservationParams` (615.71.09 osinit.c:1150): the boot VGA device without a
+/// firmware framebuffer console (`fb_console` 0), whose VGA text memory sits at video memory offset 0.
+pub const fn legacy_vga_console(fb_console: u64, primary_vga: bool) -> bool {
+    fb_console == 0 && primary_vga
+}
+
+/// `RmSetConsolePreservationParams` (615.71.09 osinit.c:1084): `Ram.ReservedConsoleDispMemSize`, which
+/// `kernel_gsp.c` sends to GSP-RM as `NVGMC_SI_CONSOLE_MEM_SIZE` and GSP-RM reserves as its console region at the bottom
+/// of video memory. `fb_console` is `nv_get_screen_info`'s size of a firmware framebuffer console mapped on this GPU
+/// (0 when there is none); without one, the boot VGA device (`primary_vga`) gets the 256 KiB of the VGA text modes.
+/// Rounded up to 64 KiB (`NV_ALIGN_UP(fbConsoleSize, 0x10000)`; the Tegra branch does not apply to a PCIe GPU).
+pub const fn reserved_console_size(fb_console: u64, primary_vga: bool) -> u64 {
+    let size = if legacy_vga_console(fb_console, primary_vga) {
+        0x4_0000
+    } else {
+        fb_console
+    };
+    size.div_ceil(0x1_0000).saturating_mul(0x1_0000)
+}
+
+/// [`reserved_console_size`] as the 580 CPU-RM computes it for `GspSystemInfo.consoleMemSize`. The size rule is the
+/// same (580.178.04 osinit.c:1020), but `RmDeterminePrimaryDevice` (osinit.c:968) first clears `nv->primary_vga` and
+/// returns before `RmAssignPrimaryVga` sets it when the GPU is passed through (`IS_PASSTHRU`): in a VM the boot VGA
+/// device gets no VGA text reservation. The closed 580.178.04 binary has both inlined in `_nv000790rm`: `nv+0x28b`
+/// cleared at `0xd6e80a`, the `GPU+0x4de6` (passthrough) exit at `0xd6e811`, the `0x40000` default at `0xd6f4b7`.
+/// A firmware console's size does not depend on passthrough. 595.45.04 has the same source; 615.71.09 and later take
+/// `primary_vga` at PCI probe and never clear it, so the GMCAPI path does not use this.
+pub const fn reserved_console_size_r580(fb_console: u64, primary_vga: bool, passthru: bool) -> u64 {
+    reserved_console_size(fb_console, primary_vga && !passthru)
+}
+
+/// `MemoryManager.bReserveZeroFbAddressAsRegion`, which `_kgspEncodeSystemInfo` sends as
+/// `NVGMC_SI_PLATFORM_FLAGS_RESERVE_ZERO_FB_ADDR_AS_REGION` (615.71.09 kernel_gsp.c:5165) and on which GSP-RM keeps the
+/// first 64 KiB of video memory out of use (the CPU-RM's own reservation, `memmgrReserveZeroFbAddressAsRegion`
+/// mem_mgr.c:633, runs only without GSP-RM, mem_mgr.c:699). Its HAL default (g_mem_mgr_nvoc.c:248-257) is set on TU10x,
+/// TU11x, GA102-GA107 and AD10x; `memmgrConstructEngine` (mem_mgr.c:103-121) clears it on zero-FB and broken-FB GPUs
+/// and with SR-IOV enabled, none of which applies to a discrete GPU this path runs (it sends `VF_TOTAL_VFS` 0).
+/// `RmSetConsolePreservationParams` (osinit.c:1159; 620.85.02 and 621.73.03 osinit.c:1218) also clears it for a
+/// [`legacy_vga_console`]: that console's own reservation already covers offset 0.
+/// GA100 is left out: 620.85.02 and 621.73.03 add it to the HAL list, 615.71.09 does not, and no GMCAPI release boots
+/// a GA100 here (`gsp_ucode::booters_for`); running one makes this profile data.
+pub const fn reserve_zero_fb_addr_as_region(
+    family: crate::gpu::gsp_boot::GspFirmwareChipFamily,
+    legacy_vga_console: bool,
+) -> bool {
+    use crate::gpu::gsp_boot::GspFirmwareChipFamily as F;
+    matches!(family, F::Tu10x | F::Tu11x | F::Ga10x | F::Ad10x) && !legacy_vga_console
+}
+
 /// The driver version (NUL-terminated) and changelist the system info carries (`NVGMC_SI_KERNEL_DRIVER_VERSION_STRING`,
 /// `NVGMC_SI_KERNEL_DRIVER_CHANGELIST`): the active driver profile's.
 pub fn driver_version() -> &'static [u8] {
@@ -831,12 +1007,80 @@ fn flag(field: crate::profile::gmc_keys::Field, on: bool) -> u64 {
     field.num64(u64::from(on))
 }
 
+/// Populates `table` with [`BOOT_REGISTRY`] (plus PCIe Relaxed Ordering keys when enabled)
+/// before merging user `NVreg_RegistryDwords` and `NVreg_RegistryDwordsPerDevice` for
+/// 615/620 GMCAPI `SystemInfo::registry`.
+pub fn populate_boot_registry_with_options(
+    table: &mut crate::gpu::registry_options::MergedDwordTable,
+    enable_pcie_relaxed_ordering: bool,
+) {
+    let entries: &[RegEntry<'static>] = if enable_pcie_relaxed_ordering {
+        &BOOT_REGISTRY_RELAXED_ORDERING
+    } else {
+        &BOOT_REGISTRY
+    };
+    for entry in entries.iter() {
+        if let RegValue::Dword(v) = entry.value {
+            let _ = table.push_builtin(entry.name, v);
+        }
+    }
+}
+
+/// Populates `table` with [`BOOT_REGISTRY`] before merging user `NVreg_RegistryDwords` and
+/// `NVreg_RegistryDwordsPerDevice` for 615/620 GMCAPI `SystemInfo::registry`.
+pub fn populate_boot_registry(table: &mut crate::gpu::registry_options::MergedDwordTable) {
+    populate_boot_registry_with_options(table, false);
+}
+
+fn encode_reg_entry(
+    e: &mut crate::gpu::nvkv::Encoder<'_>,
+    si: &crate::profile::gmc_keys::SiKeys,
+    name: &[u8],
+    value: RegValue<'_>,
+) -> core::result::Result<(), SystemInfoError> {
+    // `pEntry->length == 0` entries are skipped before anything else (a DWORD's length is 4)
+    if matches!(value, RegValue::Binary(b) | RegValue::String(b) if b.is_empty()) {
+        return Ok(());
+    }
+    let name_len = name.iter().position(|&b| b == 0).unwrap_or(name.len()) + 1;
+    if name_len > REGKEY_NAME_MAX_LEN {
+        return Err(SystemInfoError::RegistryNameTooLong);
+    }
+    match value {
+        RegValue::Dword(v) => {
+            e.string8(0, si.regkey_name, name, name_len);
+            e.imm32(0, si.regkey_value_u32, v);
+        }
+        RegValue::Binary(b) => {
+            if b.len() <= 4096 {
+                e.string8(0, si.regkey_name, name, name_len);
+                e.array8(0, si.regkey_value_binary, b);
+            }
+        }
+        RegValue::String(v) => {
+            e.string8(0, si.regkey_name, name, name_len);
+            e.string8(0, si.regkey_value_string, v, v.len());
+        }
+    }
+    Ok(())
+}
+
 /// `_kgspEncodeSystemInfo` with `_kgspEncodePackedRegistryKeys`: the NVKV payload of `GMCAPI_CMD_GSP_INIT`.
 /// Returns the number of NVKV words. Key order, opcodes and grouping follow the reference call by call
 /// (checked by `tools/oracle_sysinfo_615.py`).
 pub fn encode_system_info(
     out: &mut [u8],
     s: &SystemInfo<'_>,
+) -> core::result::Result<u64, SystemInfoError> {
+    encode_system_info_with_registry(out, s, None)
+}
+
+/// Same as [`encode_system_info`], but when `table` is `Some` emits its merged DWORD registry
+/// entries instead of `s.registry` without requiring a stack-allocated `RegEntry` array.
+pub fn encode_system_info_with_registry(
+    out: &mut [u8],
+    s: &SystemInfo<'_>,
+    table: Option<&crate::gpu::registry_options::MergedDwordTable>,
 ) -> core::result::Result<u64, SystemInfoError> {
     let si = &crate::profile::keys().si;
     use crate::gpu::nvkv::Encoder;
@@ -1049,30 +1293,18 @@ pub fn encode_system_info(
         si.unstable_interface_support_rpc.num64(1) | si.unstable_interface_support_events.num64(1);
     e.imm32(0, si.unstable_interface_support, unstable as u32);
 
-    for r in s.registry {
-        // `pEntry->length == 0` entries are skipped before anything else (a DWORD's length is 4)
-        if matches!(r.value, RegValue::Binary(b) | RegValue::String(b) if b.is_empty()) {
-            continue;
+    if let Some(table) = table {
+        for i in 0..table.len() {
+            encode_reg_entry(
+                &mut e,
+                si,
+                table.name_nul(i),
+                RegValue::Dword(table.value(i)),
+            )?;
         }
-        let name_len = r.name.iter().position(|&b| b == 0).unwrap_or(r.name.len()) + 1;
-        if name_len > REGKEY_NAME_MAX_LEN {
-            return Err(SystemInfoError::RegistryNameTooLong);
-        }
-        match r.value {
-            RegValue::Dword(v) => {
-                e.string8(0, si.regkey_name, r.name, name_len);
-                e.imm32(0, si.regkey_value_u32, v);
-            }
-            RegValue::Binary(b) => {
-                if b.len() <= 4096 {
-                    e.string8(0, si.regkey_name, r.name, name_len);
-                    e.array8(0, si.regkey_value_binary, b);
-                }
-            }
-            RegValue::String(v) => {
-                e.string8(0, si.regkey_name, r.name, name_len);
-                e.string8(0, si.regkey_value_string, v, v.len());
-            }
+    } else {
+        for r in s.registry {
+            encode_reg_entry(&mut e, si, r.name, r.value)?;
         }
     }
     if !e.fits() {
@@ -1631,9 +1863,19 @@ pub mod gmc {
     }
 }
 
+/// Whether the active profile's `gpuSendGmcRpc_KERNEL` uses the 620+ `GMCAPI_CONTEXT` shape,
+/// which rejects `max_response_size` above `max_rpc_size - sizeof(GMCAPI_HEADER)` before staging.
+/// 615.71.09 takes the caller's buffers directly and does not reject oversized `max_response_size`.
+fn gmc_enforces_max_response_limit() -> bool {
+    crate::profile::current().major() >= 620
+}
+
 /// `gpuSendGmcRpc_KERNEL` up to `kgspSendRpc`: writes the `GMCAPI_HEADER` (command, request size, `sequence`
 /// from the RPC sequence counter, `max_response_size`, reserved words zero) at the start of `payload` (the queue
 /// element's `noEncryption.payload`). The request data must already be at `payload[GMCAPI_HEADER_BYTES..]`.
+/// On 620+ profiles (`gpu.c:8055-8057`), rejects both `request_size` and `max_response_size` above
+/// `max_rpc_size - sizeof(GMCAPI_HEADER)` with `NV_ERR_GMCAPI_REQUEST_SIZE_TOO_LARGE`; on 615.71.09,
+/// only `request_size` is checked against the single-element payload limit.
 /// Returns the NVDM payload size to send (`size + sizeof(GMCAPI_HEADER)`) or an `NV_STATUS`.
 pub fn stage_gmc_request(
     payload: &mut [u8],
@@ -1643,7 +1885,10 @@ pub fn stage_gmc_request(
     max_response_size: u32,
 ) -> core::result::Result<u32, u32> {
     use crate::gpu::gsp_rpc::{GmcApiHeader, GMCAPI_HEADER_BYTES};
-    if request_size > gmc::max_rpc_size() - GMCAPI_HEADER_BYTES as u32 {
+    let max_payload = gmc::max_rpc_size().saturating_sub(GMCAPI_HEADER_BYTES as u32);
+    if request_size > max_payload
+        || (gmc_enforces_max_response_limit() && max_response_size > max_payload)
+    {
         return Err(gmc::err_request_size_too_large());
     }
     GmcApiHeader::request(
@@ -2018,6 +2263,160 @@ pub fn check_gmc_event(command: u32, data: &[u8]) -> core::result::Result<GmcEve
     Ok(GmcEvent::Kernel(e))
 }
 
+/// `gmcapiDispatch` + `gpuSendGmcRpc_KERNEL` validation for an outgoing CPU -> Physical RM GMCAPI
+/// request (`command`, `request_size`, `max_response_size`): checks command validity, fixed input /
+/// output minimums (unless `DYNAMIC`), and the single-element payload limit for remote (`!kernel`)
+/// commands, in the exact order of `gmcapi_impl.c:57-124` and `gpu.c:8054-8057`.
+pub fn check_gmc_request(
+    command: u32,
+    request_size: u32,
+    max_response_size: u32,
+) -> core::result::Result<&'static crate::profile::gmc_keys::gmcapi::Entry, u32> {
+    use crate::gpu::gsp_rpc::GMCAPI_HEADER_BYTES;
+    use crate::profile::gmc_keys::gmcapi::DYNAMIC;
+    if command == 0 {
+        return Err(gmc::err_internal_rm_error());
+    }
+    let table = crate::profile::keys().gmcapi;
+    let Some(e) = table.iter().find(|e| e.id == command) else {
+        return Err(gmc::err_invalid_command_id());
+    };
+    if e.request_size != DYNAMIC && request_size < e.request_size {
+        return Err(gmc::err_request_size_too_small());
+    }
+    if e.response_size != DYNAMIC && max_response_size < e.response_size {
+        return Err(gmc::err_max_response_size_too_small());
+    }
+    if !e.kernel {
+        let max_payload = gmc::max_rpc_size().saturating_sub(GMCAPI_HEADER_BYTES as u32);
+        if request_size > max_payload
+            || (gmc_enforces_max_response_limit() && max_response_size > max_payload)
+        {
+            return Err(gmc::err_request_size_too_large());
+        }
+    }
+    Ok(e)
+}
+
+/// `GmcApiSchedRcDoneParams` / `GmcApiSchedRcRecoverRunlistParams` (`gmcapi_sched.h:278-286`,
+/// 4 bytes): request body for `GMCAPI_CMD_SCHED_RC_DONE` (`0x30002`) and
+/// `GMCAPI_CMD_SCHED_RC_RECOVER_RUNLIST` (`0x30003`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SchedRcParams {
+    pub runlist_id: u32,
+}
+
+impl SchedRcParams {
+    pub const BYTES: usize = 4;
+
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        if out.len() < Self::BYTES {
+            return None;
+        }
+        crate::le::idx::put_u32(out, 0, self.runlist_id);
+        Some(Self::BYTES)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::BYTES {
+            return None;
+        }
+        Some(Self {
+            runlist_id: crate::le::idx::u32(bytes, 0),
+        })
+    }
+}
+
+/// `GmcApiGrGoldenCtxImageInfo` (`gmcapi_gr.h:58-65`, 24 bytes): response body for
+/// `GMCAPI_CMD_GR_GET_GOLDEN_CTX_IMAGE_INFO` (`0x50001`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrGoldenCtxImageInfo {
+    pub image_size: u32,
+    pub page_size: u32,
+    pub flags: u32,
+    pub image_count: u32,
+    pub reserved: [u32; 2],
+}
+
+impl GrGoldenCtxImageInfo {
+    pub const BYTES: usize = 24;
+
+    pub fn encode(&self, out: &mut [u8]) -> Option<usize> {
+        if out.len() < Self::BYTES {
+            return None;
+        }
+        crate::le::idx::put_u32(out, 0, self.image_size);
+        crate::le::idx::put_u32(out, 4, self.page_size);
+        crate::le::idx::put_u32(out, 8, self.flags);
+        crate::le::idx::put_u32(out, 12, self.image_count);
+        crate::le::idx::put_u32(out, 16, self.reserved[0]);
+        crate::le::idx::put_u32(out, 20, self.reserved[1]);
+        Some(Self::BYTES)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < Self::BYTES {
+            return None;
+        }
+        Some(Self {
+            image_size: crate::le::idx::u32(bytes, 0),
+            page_size: crate::le::idx::u32(bytes, 4),
+            flags: crate::le::idx::u32(bytes, 8),
+            image_count: crate::le::idx::u32(bytes, 12),
+            reserved: [
+                crate::le::idx::u32(bytes, 16),
+                crate::le::idx::u32(bytes, 20),
+            ],
+        })
+    }
+}
+
+/// Ephemeral NVKV keys for `GMCAPI_CMD_GR_COPY_GOLDEN_CTX_IMAGE` (`0x50002`, `gmcapi_gr.h:42-56`,
+/// `gmcapi_memory.h:27-28`).
+pub mod gr_copy_keys {
+    pub const DST_APERTURE: u64 = 0x0001;
+    pub const DST_APERTURE_SYSMEM: u32 = 1;
+    pub const DST_APERTURE_FBMEM: u32 = 2;
+    pub const PAGE_SIZE: u64 = 0x0002;
+    pub const FLAGS: u64 = 0x0003;
+    pub const FLAGS_NONE: u32 = 0;
+    pub const IMAGE_INDEX: u64 = 0x0004;
+    pub const PAGE_ADDRESSES: u64 = 0x1001;
+    pub const PAGE_ADDRESSES_MAX_COUNT: usize = 4096;
+}
+
+/// Request parameters for `GMCAPI_CMD_GR_COPY_GOLDEN_CTX_IMAGE` (`0x50002`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GrCopyGoldenCtxParams<'a> {
+    pub dst_aperture: u32,
+    pub page_size: u32,
+    pub flags: u32,
+    pub image_index: u32,
+    pub page_addresses: &'a [u64],
+}
+
+/// Encodes `GMCAPI_CMD_GR_COPY_GOLDEN_CTX_IMAGE` (`0x50002`) NVKV payload into `buf`, returning
+/// the encoded byte length, or `None` if `page_addresses` exceeds `PAGE_ADDRESSES_MAX_COUNT` or
+/// `buf` is too small.
+pub fn encode_gr_copy_golden_ctx_image(
+    params: &GrCopyGoldenCtxParams<'_>,
+    buf: &mut [u8],
+) -> Option<usize> {
+    if params.page_addresses.len() > gr_copy_keys::PAGE_ADDRESSES_MAX_COUNT {
+        return None;
+    }
+    let mut enc = crate::gpu::nvkv::Encoder::new(buf, 0);
+    enc.imm32(0, gr_copy_keys::DST_APERTURE, params.dst_aperture);
+    enc.imm32(0, gr_copy_keys::PAGE_SIZE, params.page_size);
+    enc.imm32(0, gr_copy_keys::FLAGS, params.flags);
+    enc.imm32(0, gr_copy_keys::IMAGE_INDEX, params.image_index);
+    enc.array64(0, gr_copy_keys::PAGE_ADDRESSES, params.page_addresses);
+    if !enc.fits() {
+        return None;
+    }
+    usize::try_from(enc.index().checked_mul(8)?).ok()
+}
+
 #[cfg(test)]
 #[path = "gsp_gmc_tests.rs"]
 mod gmc_tests;
@@ -2139,16 +2538,19 @@ pub mod rm_layout {
         }
     }
 
-    /// `kchannelConstruct_IMPL` of 615 (new there): a nonzero `subDeviceId` must be one-hot within
-    /// `NVA06F_DMA_SUBDEVICE_MASK` (15:4), else INVALID_ARGUMENT.
+    /// `kchannelConstruct_IMPL` of 615 (new there, `kernel_channel.c:180`): a nonzero `subDeviceId` must be
+    /// one-hot and clear outside `DRF_MASK(NVA06F_DMA_SUBDEVICE_MASK)`, else INVALID_ARGUMENT. `DRF_MASK` of
+    /// the 15:4 field is its width unshifted (`nvmisc.h:223`: 0xfff), not `DRF_SHIFTMASK` (0xfff0), so
+    /// stock accepts 0x1..=0x800 (the X driver sends 1).
     pub const fn sub_device_id_valid(id: u32) -> bool {
-        id == 0 || (id & !0xfff0 == 0 && id.count_ones() == 1)
+        id == 0 || (id & !0xfff == 0 && id.count_ones() == 1)
     }
 }
 
 /// What the GA10x kernel side takes from the static info (`parse_static_info` of the 580 path), from the 615
 /// `GSP_INIT` answer: the same fields, the UUID from `gidInfo.data` (16 bytes, `RM_SHA1_GID_SIZE`; all zero = none,
-/// as `gpu_gspclient.c` treats it), split VAS from `MISC_FEATURES` bit 7, and the client heap chosen as the 580 path
+/// as `gpu_gspclient.c` treats it), split VAS and MIG support from `MISC_FEATURES` bits 7 and 0, GC6 / GC-OFF from
+/// `POWER_FEATURES` bits 0, 2 and 3 (`_kgspInitGpuProperties`), and the client heap chosen as the 580 path
 /// chooses it (the largest unprotected region less its reserved part). `None`: no usable region.
 pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::StaticInfo> {
     let mut out = crate::gpu::ga10x_gsp::StaticInfo {
@@ -2161,6 +2563,13 @@ pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::St
         subdevice: s.internal_subdevice,
         engine_caps: s.engine_caps,
         is_tesla: s.branding[4],
+        is_mobile: s.branding[6],
+        gcx: crate::gpu::ga10x_gsp::GcxSupport {
+            gc6_rtd3: s.power[0],
+            gcoff_rtd3: s.power[2],
+            gcoff_legacy: s.power[3],
+        },
+        mig_supported: s.misc[0],
         ..crate::gpu::ga10x_gsp::StaticInfo::default()
     };
     let gid = &s.gid[..16];
@@ -2192,6 +2601,6 @@ pub fn static_info_for_ga10x(s: &StaticInfo) -> Option<crate::gpu::ga10x_gsp::St
         return None;
     }
     let regions = &s.fb_regions[..(s.num_fb_regions as usize).min(FB_REGION_MAX)];
-    out.pma_total = crate::gpu::fb_heap_gmc::pma_total(regions).unwrap_or(0);
+    out.pma = crate::gpu::fb_heap_gmc::PmaRegions::of(regions).unwrap_or_default();
     Some(out)
 }

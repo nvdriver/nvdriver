@@ -9,8 +9,9 @@ use crate::gpu::registers::RegisterIo;
 use crate::gpu::vbios_devinit::{
     inforom_validate_object_header, inforom_verify_checksum, parse_inforom_directory,
     parse_inforom_ecc, parse_inforom_header, parse_inforom_img, parse_inforom_obd,
-    parse_inforom_oem, parse_inforom_pbl, parse_inforom_pwr, parse_inforom_rrl, InfoRomEcc,
-    InfoRomImg, InfoRomObd, InfoRomOem, InfoRomPbl, InfoRomPwr, InfoRomRrl,
+    parse_inforom_oem, parse_inforom_pbl, parse_inforom_pbl_entries, parse_inforom_pwr,
+    parse_inforom_rrl, InfoRomEcc, InfoRomImg, InfoRomObd, InfoRomOem, InfoRomPbl, InfoRomPwr,
+    InfoRomRrl,
 };
 
 /// Base of the BAR0 PROM window (`NV_PROM_DATA`).
@@ -283,13 +284,17 @@ pub fn read_prom_bytes<R: RegisterIo>(regs: &mut R, prom_offset: usize, out: &mu
 }
 
 /// Reusable caller-owned scratch storage for `scan_inforom_from_prom_with_scratch`.
-/// Keeping the 256-byte directory buffer, 512-byte object buffer, and `LiveInfoRom`
-/// output in static/heap scratch eliminates kernel stack usage and avoids compiler
-/// `memset` calls on large stack arrays.
+/// Keeping the 256-byte directory buffer, 1536-byte object buffer (large enough for
+/// 1040B `PBL` v2.00 and 1292B `PBL` v3.00 objects), decoded `PBL` page lists, and
+/// `LiveInfoRom` output in static/heap scratch eliminates kernel stack usage and
+/// avoids compiler `memset` calls on large stack arrays (#1683).
 pub struct InfoRomScanScratch {
     pub info: LiveInfoRom,
     pub dir_buf: [u8; 256],
-    pub obj_buf: [u8; 512],
+    pub obj_buf: [u8; 1536],
+    /// Decoded `PBL` retired-page entries (both ECC page arrays, sources, RBC words and
+    /// v3.00 timestamps) in stock `_nv057676rm` order.
+    pub pbl: crate::gpu::vbios_devinit::PblEntries,
 }
 
 impl InfoRomScanScratch {
@@ -297,7 +302,8 @@ impl InfoRomScanScratch {
         Self {
             info: LiveInfoRom::empty(),
             dir_buf: [0u8; 256],
-            obj_buf: [0u8; 512],
+            obj_buf: [0u8; 1536],
+            pbl: crate::gpu::vbios_devinit::PblEntries::new(),
         }
     }
 }
@@ -333,23 +339,16 @@ fn find_prom_dir_base_with_buf<R: RegisterIo>(
     None
 }
 
-#[inline]
-fn copy_bytes_novecc(dst: &mut [u8], src: &[u8]) {
-    let len = dst.len().min(src.len());
-    let mut i = 0usize;
-    while i < len {
-        dst[i] = core::hint::black_box(src[i]);
-        i += 1;
-    }
-}
+use crate::le::idx::copy as copy_bytes_novecc;
 
 #[inline(never)]
 fn parse_prom_object_with_buf<R: RegisterIo>(
     regs: &mut R,
     obj_off: usize,
     tag: &[u8; 3],
-    obj_buf: &mut [u8; 512],
+    obj_buf: &mut [u8],
     info: &mut LiveInfoRom,
+    mut pbl_out: Option<&mut crate::gpu::vbios_devinit::PblEntries>,
 ) {
     let mut hdr = [0u8; 8];
     if !read_prom_bytes(regs, obj_off, &mut hdr) || &hdr[0..3] != tag {
@@ -406,35 +405,11 @@ fn parse_prom_object_with_buf<R: RegisterIo>(
             }
         }
         b"PBL" => {
-            if let Ok(header) = parse_inforom_header(slice) {
-                if &header.object_type == b"PBL" && header.size >= 16 && slice.len() >= 12 {
-                    let page_size_log2 = slice[8];
-                    let retired_count = slice[9];
-                    let max_entries = u16::from_le_bytes([slice[10], slice[11]]);
-                    let dst = info.pbl.insert(InfoRomPbl {
-                        header,
-                        page_size_log2,
-                        retired_count,
-                        max_entries,
-                        sample_pages: [core::hint::black_box(0u64); 8],
-                    });
-                    let mut i = 0usize;
-                    let mut pos = 12usize;
-                    while i < (retired_count as usize).min(8) && pos + 8 <= slice.len() {
-                        dst.sample_pages[i] = core::hint::black_box(u64::from_le_bytes([
-                            slice[pos],
-                            slice[pos + 1],
-                            slice[pos + 2],
-                            slice[pos + 3],
-                            slice[pos + 4],
-                            slice[pos + 5],
-                            slice[pos + 6],
-                            slice[pos + 7],
-                        ]));
-                        i += 1;
-                        pos += 8;
-                    }
-                }
+            if let Ok(v) = parse_inforom_pbl(slice) {
+                info.pbl = Some(v);
+            }
+            if let Some(out) = pbl_out.take() {
+                let _ = parse_inforom_pbl_entries(slice, out);
             }
         }
         b"RRL" => {
@@ -464,6 +439,7 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
     scratch: &mut InfoRomScanScratch,
 ) {
     scratch.info.clear();
+    scratch.pbl.clear();
     let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut scratch.dir_buf) {
         Some(v) => v,
         None => return,
@@ -492,7 +468,14 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
         }
         let rel_off = u16::from_le_bytes([scratch.dir_buf[pos + 3], scratch.dir_buf[pos + 4]]);
         let obj_off = base.saturating_add(rel_off as usize);
-        parse_prom_object_with_buf(regs, obj_off, &tag, &mut scratch.obj_buf, &mut scratch.info);
+        parse_prom_object_with_buf(
+            regs,
+            obj_off,
+            &tag,
+            &mut scratch.obj_buf,
+            &mut scratch.info,
+            Some(&mut scratch.pbl),
+        );
         count += 1;
         pos += 5;
     }
@@ -528,7 +511,7 @@ pub fn scan_inforom_from_prom_into<R: RegisterIo>(regs: &mut R, info: &mut LiveI
         }
         let rel_off = u16::from_le_bytes([dir_buf[pos + 3], dir_buf[pos + 4]]);
         let obj_off = base.saturating_add(rel_off as usize);
-        parse_prom_object_with_buf(regs, obj_off, &tag, &mut obj_buf, info);
+        parse_prom_object_with_buf(regs, obj_off, &tag, &mut obj_buf, info, None);
         count += 1;
         pos += 5;
     }
@@ -570,7 +553,7 @@ mod tests {
         dir[0x13..0x16].copy_from_slice(b"PBL");
         dir[0x16..0x18].copy_from_slice(&128u16.to_le_bytes());
         dir[0x18..0x1b].copy_from_slice(b"BBX");
-        dir[0x1b..0x1d].copy_from_slice(&192u16.to_le_bytes());
+        dir[0x1b..0x1d].copy_from_slice(&464u16.to_le_bytes());
         finish_obj(&mut dir, b"ROM", 1, 0);
         rom[dir_base..dir_base + dir.len()].copy_from_slice(&dir);
 
@@ -579,15 +562,15 @@ mod tests {
         finish_obj(&mut img, b"IMG", 1, 0);
         rom[dir_base + 64..dir_base + 128].copy_from_slice(&img);
 
-        let mut pbl = [0u8; 64];
+        let mut pbl = [0u8; 336];
         pbl[8] = 16; // page_size_log2 = 16 (64 KiB)
         pbl[9] = 2; // 2 retired pages
         finish_obj(&mut pbl, b"PBL", 2, 1);
-        rom[dir_base + 128..dir_base + 192].copy_from_slice(&pbl);
+        rom[dir_base + 128..dir_base + 464].copy_from_slice(&pbl);
 
         let mut bbx = [0u8; 32];
         finish_obj(&mut bbx, b"BBX", 1, 0);
-        rom[dir_base + 192..dir_base + 224].copy_from_slice(&bbx);
+        rom[dir_base + 464..dir_base + 496].copy_from_slice(&bbx);
 
         let parsed = scan_inforom_from_bytes(&rom);
         assert!(parsed.valid);
@@ -653,5 +636,65 @@ mod tests {
 
         let byte_parsed = scan_inforom_from_bytes(&io.rom);
         assert!(!byte_parsed.bbx_present);
+    }
+
+    #[test]
+    fn scans_full_size_pbl_v3_from_prom_scratch() {
+        struct PromMem {
+            rom: [u8; 4096],
+        }
+        impl RegisterIo for PromMem {
+            fn read32(&mut self, offset: u32) -> Result<u32, nv_rs_abi::NvStatus> {
+                let rel = (offset as usize).saturating_sub(NV_PROM_DATA_BASE);
+                if rel + 4 > self.rom.len() {
+                    return Ok(0);
+                }
+                Ok(u32::from_le_bytes([
+                    self.rom[rel],
+                    self.rom[rel + 1],
+                    self.rom[rel + 2],
+                    self.rom[rel + 3],
+                ]))
+            }
+            fn write32(&mut self, _offset: u32, _value: u32) -> Result<(), nv_rs_abi::NvStatus> {
+                Ok(())
+            }
+        }
+
+        let mut io = PromMem { rom: [0u8; 4096] };
+        let dir_base = 256;
+        let mut dir = [0u8; 0x40];
+        dir[0x0e..0x11].copy_from_slice(b"PBL");
+        dir[0x11..0x13].copy_from_slice(&0x40u16.to_le_bytes());
+        finish_obj(&mut dir, b"ROM", 1, 0);
+        io.rom[dir_base..dir_base + dir.len()].copy_from_slice(&dir);
+
+        // Full 1292-byte PBL v3.00 ("3s2bwb3b128q64d1b"), exceeding the old 512B buffer cap (#1683).
+        let mut pbl = [0u8; 1292];
+        pbl[8] = 12; // 4 KiB
+        pbl[9] = 2; // 2 retired pages (1 SBE + 1 DBE)
+        pbl[10] = 64; // max entries
+                      // ECC-on entries at +11 + 8*i; ECC-off entries at +11 + 512 + 8*i (bits[31:29]=source).
+        let on0: u64 = 0x0012_3456;
+        let on1: u64 = 0x0023_4567;
+        let off0: u64 = (1u64 << 29) | 0x0011_0001; // SBE
+        let off1: u64 = (2u64 << 29) | 0x0022_0002; // DBE
+        pbl[11..19].copy_from_slice(&on0.to_le_bytes());
+        pbl[19..27].copy_from_slice(&on1.to_le_bytes());
+        pbl[523..531].copy_from_slice(&off0.to_le_bytes());
+        pbl[531..539].copy_from_slice(&off1.to_le_bytes());
+        finish_obj(&mut pbl, b"PBL", 3, 0);
+        io.rom[dir_base + 0x40..dir_base + 0x40 + pbl.len()].copy_from_slice(&pbl);
+
+        let mut scratch = InfoRomScanScratch::new();
+        scan_inforom_from_prom_with_scratch(&mut io, &mut scratch);
+        assert!(scratch.info.valid);
+        assert_eq!(scratch.pbl.count, 2);
+        assert_eq!(scratch.pbl.ecc_on[0], 0x0012_3456);
+        assert_eq!(scratch.pbl.ecc_on[1], 0x0023_4567);
+        assert_eq!(scratch.pbl.ecc_off[0], 0x0011_0001);
+        assert_eq!(scratch.pbl.ecc_off[1], 0x0022_0002);
+        assert_eq!(scratch.pbl.sources[0], 1);
+        assert_eq!(scratch.pbl.sources[1], 2);
     }
 }

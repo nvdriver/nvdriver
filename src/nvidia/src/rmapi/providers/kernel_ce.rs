@@ -302,6 +302,49 @@ impl CeMapping {
     pub const fn grce_shared(&self, lce: usize) -> bool {
         lce < GRCE_COUNT && (self.grce[lce] & GRCE_SHARED) != 0
     }
+
+    /// Returns the bitmask of physical copy engines (PCE `0..9`) backing logical copy engine
+    /// `lce`, following GRCE sharing when `lce < GRCE_COUNT` and `GRCE_SHARED` is set.
+    pub fn pce_mask_for_lce(&self, lce: usize) -> u32 {
+        if lce >= LCE_COUNT {
+            return 0;
+        }
+        let target = if self.grce_shared(lce) {
+            (self.grce[lce] & 0xf) as usize
+        } else {
+            lce
+        };
+        if target >= LCE_COUNT {
+            return 0;
+        }
+        let mut mask = 0u32;
+        let mut pce = 0usize;
+        while pce < PCE_COUNT {
+            if (self.pce2lce[pce] & 0xf) as usize == target {
+                mask |= 1u32 << pce;
+            }
+            pce += 1;
+        }
+        mask
+    }
+
+    /// Returns `true` when `lce` shares its physical PCE(s) with another LCE via `GRCE_CONFIG`.
+    pub fn is_lce_shared(&self, lce: usize) -> bool {
+        if lce >= LCE_COUNT {
+            return false;
+        }
+        if self.grce_shared(lce) {
+            return true;
+        }
+        let mut g = 0usize;
+        while g < GRCE_COUNT {
+            if g != lce && self.grce_shared(g) && (self.grce[g] & 0xf) as usize == lce {
+                return true;
+            }
+            g += 1;
+        }
+        false
+    }
 }
 
 /// The class database after KernelCE StateLoad.
@@ -373,6 +416,19 @@ pub static ENGINE_TABLE: [(u32, u32, bool, u32); 57] = [
     (0x32, 0xf3e15500, false, 0x27),
 ];
 
+/// Engine descriptor of an NV2080 engine type: `_nv030692rm` (NV2080 to RM type), then
+/// `_nv031277rm` (search of the table above, whatever the valid byte says). Types 0x40 to
+/// 0x53 name the copy engines 0 to 19 a second time.
+pub fn engine_descriptor(engine_type: u32) -> Option<u32> {
+    if let 0x40..=0x53 = engine_type {
+        return Some(class_db::ENGINE_COPY + (engine_type - 0x40));
+    }
+    ENGINE_TABLE
+        .iter()
+        .find(|(_, _, _, reported)| *reported == engine_type)
+        .map(|(_, descriptor, _, _)| *descriptor)
+}
+
 /// 0x20800170 `NV2080_CTRL_CMD_GPU_GET_ENGINES_V2`: the count, then one NV2080 engine type
 /// for each valid table entry whose engine descriptor still owns a class record. Words
 /// after the list are not written.
@@ -382,13 +438,7 @@ pub fn engines(stage: Stage, params: &mut [u8]) -> NvStatus {
 
 pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvStatus {
     let mut count = 0usize;
-    // By reference: iterating the table by value copies it with a memcpy call, which the
-    // kernel build of this crate does not link.
-    for (_, descriptor, valid, reported) in ENGINE_TABLE.iter() {
-        if !valid || !class_db::stage_records(arch, stage).any(|(_, engine)| engine == *descriptor)
-        {
-            continue;
-        }
+    for reported in engine_types(arch, stage) {
         let offset = 4 + 4 * count;
         if offset + 4 > params.len() {
             return status::INVALID_STATE;
@@ -397,6 +447,56 @@ pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvSt
         count += 1;
     }
     params[..4].copy_from_slice(&(count as u32).to_le_bytes());
+    status::OK
+}
+
+/// The engine types that 0x20800170 answers, in its order.
+pub fn engine_types(arch: [u32; 3], stage: Stage) -> impl Iterator<Item = u32> + Clone {
+    // By reference: iterating the table by value copies it with a memcpy call, which the
+    // kernel build of this crate does not link.
+    ENGINE_TABLE
+        .iter()
+        .filter(move |(_, descriptor, valid, _)| {
+            *valid && class_db::stage_records(arch, stage).any(|(_, engine)| engine == *descriptor)
+        })
+        .map(|(_, _, _, reported)| *reported)
+}
+
+/// The answer to 0x20800123 before its handler: stock refuses some lists in the parameter copy
+/// ([`crate::rmapi::abi::embedded_words_refused`]).
+pub fn engines_v1_request(params: &[u8]) -> NvStatus {
+    use crate::le::idx::{u32 as get_u32, u64 as get_u64};
+
+    if crate::rmapi::abi::embedded_words_refused(get_u32(params, 0), get_u64(params, 8)) {
+        return status::INVALID_ARGUMENT;
+    }
+    status::OK
+}
+
+/// 0x20800123 `NV2080_CTRL_CMD_GPU_GET_ENGINES` (`_nv057801rm`): a count and a pointer to a list.
+/// `types` are the engines of 0x20800170 and `nested` is the list. Without a list it answers the
+/// count. With one it needs room for every engine, and writes no more than those. A refusal changes
+/// nothing. The caller has made the check of [`engines_v1_request`], which stock skips for the kernel.
+pub fn engines_v1(
+    types: impl Iterator<Item = u32> + Clone,
+    params: &mut [u8],
+    nested: &mut [u8],
+) -> NvStatus {
+    use crate::le::idx::{put_u32, u32 as get_u32, u64 as get_u64};
+
+    let total = types.clone().count();
+    if get_u64(params, 8) != 0 {
+        if (get_u32(params, 0) as usize) < total {
+            return status::BUFFER_TOO_SMALL;
+        }
+        if nested.len() < 4 * total {
+            return status::INVALID_POINTER;
+        }
+        for (index, engine) in types.enumerate() {
+            put_u32(nested, 4 * index, engine);
+        }
+    }
+    put_u32(params, 0, total as u32);
     status::OK
 }
 
@@ -415,6 +515,23 @@ mod tests {
         for id in [0x13u32, 0x1b, 0x1c, 0x1d] {
             assert!(ids.as_chunks::<4>().0.contains(&id.to_le_bytes()));
         }
+    }
+
+    #[test]
+    fn gm107_engine_list_matches_stock_gtx_850m() {
+        // NV2080_CTRL_CMD_GPU_GET_ENGINES_V2 under stock 580.178.04, 10de:1391.
+        let arch = [0x110, 7, 0xa2];
+        let fuse = DisplayFuse { jtag: 2, fuse: 1 };
+        let mut block = [0u8; ENGINES_BYTES];
+        let loaded = stage(fuse, &CeMapping::default_for_arch(arch).unwrap());
+        assert_eq!(engines_for_arch(arch, loaded, &mut block), status::OK);
+        let word =
+            |index: usize| u32::from_le_bytes(block[4 * index..4 * index + 4].try_into().unwrap());
+        assert_eq!(word(0), 7);
+        assert_eq!(
+            [1, 2, 3, 4, 5, 6, 7].map(word),
+            [0x1, 0x9, 0xb, 0x13, 0x1b, 0x22, 0x26]
+        );
     }
 
     #[test]

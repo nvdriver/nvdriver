@@ -101,6 +101,18 @@ mod fw {
 
 @FW_ERRNO@
 
+mod le {
+    @LE_GET@
+}
+
+mod firmware_pack {
+    use super::{nv_rs_firmware_release, nv_rs_firmware_request};
+    use core::{ffi::c_void, ptr::NonNull};
+    @REQUESTED@
+    @REQUEST_ALIAS@
+    @REQUEST_CSTR@
+}
+
 mod nv_rs_core {
     pub mod rmapi {
         pub mod client {
@@ -146,6 +158,15 @@ mod nv_rs_core {
             #[derive(Clone, Copy, Debug, PartialEq, Eq)]
             @RELEASE_ENUM@
             @PATH_FUNCTION@
+            @CONTAINER_DECLARATIONS@
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            @REQUEST_ERROR@
+            @REQUEST_ERROR_IMPL@
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            @PROBE_ERROR@
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            @PROBE_POLICY@
+            @PROBE_FUNCTION@
         }
     }
 }
@@ -209,6 +230,7 @@ struct State {
     live_handles: HashSet<usize>,
     events: Vec<Event>,
     copy_result: Result<(), i32>,
+    observations: Vec<usize>,
     booter_failure: Option<(u8, i32)>,
     map_failure: Option<(u8, i32)>,
     write_failure: Option<(u8, i32)>,
@@ -227,7 +249,7 @@ impl Default for State {
         Self {
             auto: true, version_locked: false, replies: VecDeque::new(),
             live_handles: HashSet::new(), events: Vec::new(),
-            copy_result: Ok(()), booter_failure: None,
+            copy_result: Ok(()), observations: Vec::new(), booter_failure: None,
             map_failure: None, write_failure: None, heap_failure: false,
             missing_booters: false, bad_booter: None,
             selected_release: Release::V580_178_04, allocations: 0, live_heaps: 0,
@@ -279,7 +301,9 @@ struct DeviceMapping { address: u64 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 @DMA_BUF@
 impl DmaBuf {
+    @DMA_VALID_ALIGNMENT@
     @DMA_ALLOC@
+    @DMA_ALLOC_ALIGNED@
     @DMA_FREE@
     @DMA_WRITE@
 }
@@ -480,6 +504,18 @@ impl Ga10xGsp {
     @HS_SELECT@
     @HS_AND_DMA@
 
+    fn observe_aux(&self, _: u32, _: u32, _: &[u8]) {}
+    fn observe_staged(&self, role: u32, handle: *mut c_void) {
+        STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            assert_eq!(role, 0);
+            assert!(state.live_handles.contains(&(handle as usize)));
+            assert!(state.copy_result.is_ok());
+            assert!(matches!(state.events.last(), Some(Event::Copy(..))));
+            state.observations.push(handle as usize);
+        });
+    }
+
     fn gsprm_copy(&mut self, file: &[u8]) -> Result<(), i32> {
         STATE.with(|cell| {
             let mut state = cell.borrow_mut();
@@ -524,13 +560,14 @@ const P196: &str = "nvidia/580.196.07/gsp_ga10x.bin";
 mod attach {
     use core::cell::Cell;
     use super::{c_void, fw, nv_rs_core, DmaError, Family as GspFirmwareChipFamily, Heap,
-                EINVAL, EIO, GSP_PAGE};
+                EINVAL, EIO, EOPNOTSUPP, GSP_PAGE};
 
     const EACCES: i32 = -13;
     const EBUSY: i32 = -16;
     const ENOMEM: i32 = -12;
 
-    fn gmc_active() -> bool { false }
+    thread_local! { static GMC: Cell<bool> = const { Cell::new(false) }; }
+    fn gmc_active() -> bool { GMC.with(Cell::get) }
 
     #[derive(Default)]
     struct Device {
@@ -590,6 +627,7 @@ mod attach {
     struct PciRegIo<'a>(*mut c_void, Option<&'a Cell<bool>>);
     mod fsp {
         pub fn boots_through_fsp(_: super::GspFirmwareChipFamily) -> bool { false }
+        pub fn boots_through_cot(_: super::GspFirmwareChipFamily) -> bool { false }
         pub fn program_sysmem_flush(_: &mut super::PciRegIo<'_>, _: u64) -> Result<(), ()> { unreachable!() }
     }
     pub(crate) struct Ga10xGsp {
@@ -598,6 +636,7 @@ mod attach {
         gmc: bool, launch_reached: bool, suspend_gen: u64,
     }
     impl Ga10xGsp {
+        fn begin_provenance(&mut self) {}
         @NEW_INTO@
         @READ_REG@
         @SETUP_SYSMEM_FLUSH@
@@ -617,7 +656,30 @@ mod attach {
     struct FiniStatus { dma_closed: bool, pending_hbm_baseline: u32 }
     @ALLOC_STATE@
     @BOOT_FAILURE@
+    @GMC_FAMILY_CHECK@
     @BOOT_ENTRY@
+
+    #[test]
+    fn gmc_profile_refuses_a_non_ad10x_gpu_before_dma_and_bus_master() {
+        GMC.with(|g| g.set(true));
+        let mut dev = Device::default();
+        let failure = boot(alloc_state().unwrap(), (&raw mut dev).cast(), 0).err().unwrap();
+        GMC.with(|g| g.set(false));
+        assert_eq!(failure.error, EOPNOTSUPP);
+        assert_eq!(dev.dma_opens, 0);
+        assert!(dev.bus_master.is_empty());
+        assert!(dev.flush_writes.is_empty());
+        assert!(!failure.dma_leaked && !failure.launch_reached && failure.retained.is_none());
+        assert_eq!(
+            gmc_family_check(
+                core::ptr::null_mut(),
+                true,
+                GspFirmwareChipFamily::Gb20x,
+                0x1b50_00a1,
+            ),
+            Ok(())
+        );
+    }
 
     #[test]
     fn ga100_inherited_wpr2_refuses_attach_before_shared_dma() {
@@ -687,6 +749,7 @@ fn primary_success_uses_one_request_and_existing_booters() {
             let mut gpu = Ga10xGsp::new(release, Family::Ga10x);
             assert_eq!(gpu.gsprm_load(), Ok(()));
             assert_eq!(events(), vec![Event::Request(path.into()), Event::Copy(release, b"selected-firmware".to_vec()), Event::Release(1)]);
+            STATE.with(|cell| assert_eq!(cell.borrow().observations, [1]));
             assert_eq!(gpu.release, release);
             assert!(gpu.booter_load.patched && gpu.booter_unload.patched);
         }
@@ -703,6 +766,7 @@ fn auto_missing_firmware_selects_other_r580_with_matching_booters() {
         let mut gpu = Ga10xGsp::new(first, Family::Ga10x);
         assert_eq!(gpu.gsprm_load(), Ok(()));
         assert_eq!(gpu.release, other);
+        STATE.with(|cell| assert_eq!(cell.borrow().observations, [2]));
         assert_eq!(events(), vec![
             Event::Request(first_path.into()), Event::Release(1),
             Event::Request(other_path.into()),
@@ -779,6 +843,7 @@ fn copy_errors_do_not_trigger_a_new_firmware_request() {
         STATE.with(|cell| cell.borrow_mut().copy_result = Err(-22));
         let mut gpu = Ga10xGsp::new(Release::V580_178_04, Family::Ga10x);
         assert_eq!(gpu.gsprm_load(), Err(-22));
+        STATE.with(|cell| assert!(cell.borrow().observations.is_empty()));
         assert_eq!(request_paths().len(), if fallback { 2 } else { 1 });
         assert_eq!(events().last(), Some(&Event::Release(if fallback { 2 } else { 1 })));
     }
@@ -933,10 +998,24 @@ fn committed_new_pair_remains_owned_when_firmware_copy_fails() {
 '''
 
 
-def make_harness(source: str, image: str, core: str, pci: str) -> str:
+def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware: str) -> str:
     method = extract_item(source, r"^[ \t]*fn gsprm_load\(")
     release = extract_item(image, r"^pub enum GspFwRelease\b")
     path = extract_item(image, r"^pub const fn firmware_filename_cstr_for_release\(")
+    # The shared path can use the original path table or the independent
+    # container descriptor proposed in #1107. Always extract real production
+    # declarations; never substitute a fake filename/probe implementation.
+    containers = []
+    if re.search(r"^pub enum FirmwareContainer\b", image, re.MULTILINE):
+        for pattern in (r"^pub enum FirmwareContainer\b", r"^impl FirmwareContainer\b",
+                        r"^pub struct FirmwareFiles\b", r"^macro_rules! files\b",
+                        r"^impl FirmwareFiles\b"):
+            containers.append(extract_item(image, pattern))
+    alias = re.search(
+        r"^pub\(crate\) use nv_rs_core::gpu::gsp_image::FirmwareRequestError as RequestError;",
+        firmware, re.MULTILINE)
+    if alias is None:
+        raise ValueError("missing shared production RequestError alias")
     methods = ["booter_build", "booter_build_from_blob"]
     methods += [name for name in ("booter_build_image", "booter_rebuild_for_release")
                 if re.search(rf"fn {name}\(", source)]
@@ -944,6 +1023,7 @@ def make_harness(source: str, image: str, core: str, pci: str) -> str:
         "@ALLOC_STATE@": extract_item(source, r"^pub\(crate\) fn alloc_state\("),
         "@BOOT_FAILURE@": extract_item(source, r"^pub\(crate\) struct BootFailure\b"),
         "@BOOT_ENTRY@": extract_item(source, r"^pub\(crate\) fn boot\("),
+        "@GMC_FAMILY_CHECK@": extract_item(source, r"^fn gmc_family_check\("),
         "@PCI_STATUS@": extract_item(pci, r"^fn status\("),
         "@BOOT_BUS_MASTER_IMPL@": extract_item(pci, r"^impl BootBusMaster\b"),
         "@NEW_INTO@": extract_item(source, r"^[ \t]*fn new_into\("),
@@ -962,8 +1042,20 @@ def make_harness(source: str, image: str, core: str, pci: str) -> str:
         "@FW_SPAN@": extract_item(core, r"^pub fn span\("),
         "@ALIGN_UP@": extract_item(core, r"^pub const fn align_up\("),
         "@FW_ERRNO@": extract_item(source, r"^fn fw_errno\("),
+        "@LE_GET@": extract_item(le, r"^pub\(crate\) mod get\b"),
+        "@REQUESTED@": extract_item(firmware, r"^pub\(crate\) struct Requested\b"),
+        "@REQUEST_ALIAS@": alias.group().replace("use nv_rs_core::", "use crate::nv_rs_core::", 1),
+        "@CONTAINER_DECLARATIONS@": "\n".join(containers),
+        "@REQUEST_ERROR@": extract_item(image, r"^pub enum FirmwareRequestError\b"),
+        "@REQUEST_ERROR_IMPL@": extract_item(image, r"^impl FirmwareRequestError\b"),
+        "@PROBE_ERROR@": extract_item(image, r"^pub enum FirmwareProbeError\b"),
+        "@PROBE_POLICY@": extract_item(image, r"^pub enum FirmwareRetryPolicy\b"),
+        "@PROBE_FUNCTION@": extract_item(image, r"^pub fn probe_firmware\b"),
+        "@REQUEST_CSTR@": extract_item(firmware, r"^pub\(crate\) unsafe fn request_cstr\("),
         "@DMA_BUF@": extract_item(source, r"^pub\(crate\) struct DmaBuf\b"),
+        "@DMA_VALID_ALIGNMENT@": extract_item(source, r"^[ \t]*pub fn valid_dma_alignment\("),
         "@DMA_ALLOC@": extract_item(source, r"^[ \t]*pub fn alloc_into\("),
+        "@DMA_ALLOC_ALIGNED@": extract_item(source, r"^[ \t]*pub fn alloc_into_aligned\("),
         "@DMA_FREE@": extract_item(source, r"^[ \t]*pub fn free\(&mut self, dma:"),
         "@DMA_WRITE@": extract_item(source, r"^[ \t]*pub fn write\(&self, dma:"),
         "@HS_STRUCT@": extract_item(source, r"^struct Hs\b"),
@@ -990,6 +1082,8 @@ def main() -> int:
         harness = make_harness(
             args.source.read_text(), args.image.read_text(), core.read_text(),
             args.source.with_name("pci.rs").read_text(),
+            core.parent.parent.joinpath("le.rs").read_text(),
+            args.source.with_name("firmware_pack.rs").read_text(),
         )
         if args.emit_only:
             args.emit_only.write_text(harness)

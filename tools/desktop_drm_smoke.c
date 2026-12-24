@@ -4,15 +4,28 @@
  * for nvdriver/nvdriver (nvidia_rs_drm.ko + nvidia_rs_modeset.ko).
  *
  * Build (dynamic):
- *   gcc -O2 -Wall -Wextra -o target/desktop-drm-smoke tools/desktop_drm_smoke.c
+ *   mkdir -p target && gcc -O2 -Wall -Wextra -o target/desktop-drm-smoke tools/desktop_drm_smoke.c
  * Build (static, for initramfs / QEMU guest):
- *   gcc -static -O2 -Wall -Wextra -o target/desktop-drm-smoke tools/desktop_drm_smoke.c
+ *   mkdir -p target && gcc -static -O2 -Wall -Wextra -o target/desktop-drm-smoke tools/desktop_drm_smoke.c
  *
  * Usage:
- *   desktop-drm-smoke [drm_card_path] [modeset_dev_path]
+ *   desktop-drm-smoke [--connector <name>] [drm_card_path [modeset_dev_path]]
+ *   desktop-drm-smoke --card <path> [--connector <name>] [modeset_dev_path]
+ * A modeset_dev_path argument is accepted but never opened: any run that names a node, card or connector skips NVKMS.
+ * Checked by every run: the DRM node named (or /dev/dri/card0), if it is the NVIDIA DRM driver (any other driver
+ * stops the run with exit 1 before a private ioctl is sent; one DRM check, the dmabuf re-import, can open
+ * /dev/nvidiactl). The live NVKMS part (modeset, permission grant) runs only for the bare run (no option, no
+ * node): NVKMS device 0 cannot be tied to a DRM node. It needs GET_DEV_INFO to succeed and a complete PCI census
+ * (/sys/bus/pci/devices) of NVIDIA display functions that matches the device: none for the virtual device
+ * (gpu_id 0), exactly one for a real GPU; anything else is refused.
+ * Exit: 0 all checks passed; 3 every DRM check passed and NVKMS was skipped by that gate (always so for --card,
+ * --connector or a positional node: read the per-check JSON); 2 bad arguments; 1 anything else.
  */
 
+#define SMOKE_EXIT_DRM_ONLY 3
+
 #include <drm/drm.h>
+#include <dirent.h>
 #include <drm/drm_mode.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -24,6 +37,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
+#include <time.h>
 #include <unistd.h>
 
 /* =========================================================================
@@ -316,21 +332,31 @@ struct smoke_result {
 	int atomic_modeset_vblank;
 	int drm_permissions;
 	int modeset_ioctl;
+	int nvkms_skipped; /* the gate refused the live NVKMS part (not a failure of an NVKMS check) */
 
 	char driver_name[64];
 	char modeset_path[64];
+	char connector_name[32];
 	uint32_t gpu_id;
 	uint32_t count_crtcs;
 	uint32_t count_connectors;
 	uint32_t count_encoders;
 	uint32_t count_modes;
 	uint32_t first_crtc_id;
+	uint32_t crtc_mask;
 	uint32_t first_connector_id;
 	struct drm_mode_modeinfo first_mode;
 	uint32_t dpy_id;
+	int gpu_id_known; /* GET_DEV_INFO succeeded: gpu_id is the GPU of the DRM node */
 	uint64_t unique_id_1;
 	uint64_t unique_id_2;
 };
+
+/* A real GPU whose GET_DEV_INFO answered gpu_id 0 does not exist: 0 is the virtual device, and only when known */
+static int virtual_device(const struct smoke_result *r)
+{
+	return r->gpu_id_known && r->gpu_id == 0;
+}
 
 static void gem_close(int fd, uint32_t handle)
 {
@@ -424,91 +450,172 @@ static int check_client_caps(int fd)
 	return 1;
 }
 
-static int check_resources_and_connector(int fd, struct smoke_result *r)
+static const char *drm_connector_type_str(uint32_t type)
 {
-	struct drm_mode_card_res res;
-	uint32_t fb_ids[32];
-	uint32_t crtc_ids[32];
-	uint32_t conn_ids[32];
-	uint32_t enc_ids[32];
-	struct drm_mode_get_connector conn;
-	struct drm_mode_modeinfo modes[64];
-	uint32_t conn_props[32];
-	uint64_t conn_prop_vals[32];
-	uint32_t conn_encs[16];
+	switch (type) {
+	case DRM_MODE_CONNECTOR_VGA:         return "VGA";
+	case DRM_MODE_CONNECTOR_DVII:        return "DVI-I";
+	case DRM_MODE_CONNECTOR_DVID:        return "DVI-D";
+	case DRM_MODE_CONNECTOR_DVIA:        return "DVI-A";
+	case DRM_MODE_CONNECTOR_Composite:   return "Composite";
+	case DRM_MODE_CONNECTOR_SVIDEO:      return "SVIDEO";
+	case DRM_MODE_CONNECTOR_LVDS:        return "LVDS";
+	case DRM_MODE_CONNECTOR_Component:   return "Component";
+	case DRM_MODE_CONNECTOR_9PinDIN:     return "DIN";
+	case DRM_MODE_CONNECTOR_DisplayPort: return "DP";
+	case DRM_MODE_CONNECTOR_HDMIA:       return "HDMI-A";
+	case DRM_MODE_CONNECTOR_HDMIB:       return "HDMI-B";
+	case DRM_MODE_CONNECTOR_TV:          return "TV";
+	case DRM_MODE_CONNECTOR_eDP:         return "eDP";
+	case DRM_MODE_CONNECTOR_VIRTUAL:     return "Virtual";
+	case DRM_MODE_CONNECTOR_DSI:         return "DSI";
+	case DRM_MODE_CONNECTOR_DPI:         return "DPI";
+#ifdef DRM_MODE_CONNECTOR_WRITEBACK
+	case DRM_MODE_CONNECTOR_WRITEBACK:   return "Writeback";
+#endif
+#ifdef DRM_MODE_CONNECTOR_SPI
+	case DRM_MODE_CONNECTOR_SPI:         return "SPI";
+#endif
+#ifdef DRM_MODE_CONNECTOR_USB
+	case DRM_MODE_CONNECTOR_USB:         return "USB";
+#endif
+	default:                             return "Unknown";
+	}
+}
 
-	memset(&res, 0, sizeof(res));
+static int pick_encoder_crtc(int fd, uint32_t encoder_id, const uint32_t *crtcs,
+			     uint32_t ncrtcs, struct smoke_result *r)
+{
+	struct drm_mode_get_encoder enc = { .encoder_id = encoder_id };
+	uint32_t i, selected = ncrtcs;
+
+	if (!encoder_id || ioctl(fd, DRM_IOCTL_MODE_GETENCODER, &enc) != 0)
+		return 0;
+	for (i = 0; i < ncrtcs && i < 32; i++) {
+		if (!(enc.possible_crtcs & (1u << i)))
+			continue;
+		if (crtcs[i] == enc.crtc_id) {
+			selected = i;
+			break;
+		}
+		if (selected == ncrtcs)
+			selected = i;
+	}
+	if (selected == ncrtcs)
+		return 0;
+	r->first_crtc_id = crtcs[selected];
+	r->crtc_mask = 1u << selected;
+	return 1;
+}
+
+static int probe_output(int fd, uint32_t id, const uint32_t *crtcs,
+			uint32_t ncrtcs, struct smoke_result *r,
+			const char *want_connector)
+{
+	struct drm_mode_get_connector conn = { .connector_id = id };
+	struct drm_mode_modeinfo *modes;
+	uint32_t *encoders, i, nmodes, nencoders;
+	char cname[32];
+	int found = 0;
+
+	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0 ||
+	    conn.connection != 1 /* DRM_MODE_CONNECTED */ || !conn.count_modes)
+		return 0;
+	snprintf(cname, sizeof(cname), "%s-%u",
+		 drm_connector_type_str(conn.connector_type),
+		 conn.connector_type_id);
+	if (want_connector && want_connector[0] != '\0' &&
+	    strcmp(cname, want_connector) != 0)
+		return 0;
+	nmodes = conn.count_modes;
+	nencoders = conn.count_encoders;
+	modes = calloc(nmodes, sizeof(*modes));
+	encoders = calloc(nencoders, sizeof(*encoders));
+	if (!modes || (nencoders && !encoders))
+		goto out;
+	conn.count_props = 0;
+	conn.modes_ptr = (uintptr_t)modes;
+	conn.encoders_ptr = (uintptr_t)encoders;
+	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0 || conn.connection != 1)
+		goto out;
+	if (conn.count_modes > nmodes || conn.count_encoders > nencoders) {
+		found = -EAGAIN;
+		goto out;
+	}
+	if (!conn.count_modes || !modes[0].hdisplay || !modes[0].vdisplay)
+		goto out;
+	found = pick_encoder_crtc(fd, conn.encoder_id, crtcs, ncrtcs, r);
+	for (i = 0; !found && i < conn.count_encoders; i++) {
+		if (encoders[i] != conn.encoder_id)
+			found = pick_encoder_crtc(fd, encoders[i], crtcs, ncrtcs, r);
+	}
+	if (found) {
+		r->first_connector_id = id;
+		r->first_mode = modes[0];
+		r->count_modes = conn.count_modes;
+		r->connector = 1;
+		snprintf(r->connector_name, sizeof(r->connector_name), "%s", cname);
+	}
+out:
+	free(encoders);
+	free(modes);
+	return found;
+}
+
+static int probe_output_routes(int fd, struct smoke_result *r,
+			       const char *want_connector)
+{
+	struct drm_mode_card_res res = { 0 };
+	uint32_t *crtcs, *conns, i;
+	int found = 0;
+
 	if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0)
 		return 0;
-
 	r->count_crtcs = res.count_crtcs;
 	r->count_connectors = res.count_connectors;
 	r->count_encoders = res.count_encoders;
-
-	if (res.count_crtcs < 1 || res.count_connectors < 1 || res.count_encoders < 1)
+	if (!res.count_crtcs || !res.count_connectors || !res.count_encoders)
 		return 0;
-
-	memset(fb_ids, 0, sizeof(fb_ids));
-	memset(crtc_ids, 0, sizeof(crtc_ids));
-	memset(conn_ids, 0, sizeof(conn_ids));
-	memset(enc_ids, 0, sizeof(enc_ids));
-
-	res.fb_id_ptr = (uint64_t)(uintptr_t)fb_ids;
-	res.crtc_id_ptr = (uint64_t)(uintptr_t)crtc_ids;
-	res.connector_id_ptr = (uint64_t)(uintptr_t)conn_ids;
-	res.encoder_id_ptr = (uint64_t)(uintptr_t)enc_ids;
-	if (res.count_fbs > 32)
-		res.count_fbs = 32;
-	if (res.count_crtcs > 32)
-		res.count_crtcs = 32;
-	if (res.count_connectors > 32)
-		res.count_connectors = 32;
-	if (res.count_encoders > 32)
-		res.count_encoders = 32;
-
-	if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0)
-		return 0;
-	if (crtc_ids[0] == 0 || conn_ids[0] == 0)
-		return 0;
-
-	r->first_crtc_id = crtc_ids[0];
-	r->first_connector_id = conn_ids[0];
+	crtcs = calloc(res.count_crtcs, sizeof(*crtcs));
+	conns = calloc(res.count_connectors, sizeof(*conns));
+	if (!crtcs || !conns)
+		goto out;
+	res.crtc_id_ptr = (uintptr_t)crtcs;
+	res.connector_id_ptr = (uintptr_t)conns;
+	res.count_fbs = res.count_encoders = 0;
+	if (ioctl(fd, DRM_IOCTL_MODE_GETRESOURCES, &res) != 0 ||
+	    !res.count_crtcs || !res.count_connectors)
+		goto out;
+	if (res.count_crtcs > r->count_crtcs || res.count_connectors > r->count_connectors) {
+		found = -EAGAIN;
+		goto out;
+	}
+	r->count_crtcs = res.count_crtcs;
+	r->count_connectors = res.count_connectors;
+	r->count_encoders = res.count_encoders;
 	r->resources = 1;
+	r->first_crtc_id = crtcs[0];
+	r->first_connector_id = conns[0];
+	for (i = 0; !found && i < res.count_connectors; i++)
+		found = probe_output(fd, conns[i], crtcs, res.count_crtcs, r, want_connector);
+out:
+	free(conns);
+	free(crtcs);
+	return found;
+}
 
-	/* Probe connector modes. */
-	memset(&conn, 0, sizeof(conn));
-	conn.connector_id = r->first_connector_id;
-	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0)
-		return 0;
+static int check_resources_and_connector(int fd, struct smoke_result *r,
+					 const char *want_connector)
+{
+	int attempt;
 
-	r->count_modes = conn.count_modes;
-	if (conn.count_modes < 1)
-		return 0;
+	for (attempt = 0; attempt < 3; attempt++) {
+		int result = probe_output_routes(fd, r, want_connector);
 
-	memset(modes, 0, sizeof(modes));
-	memset(conn_props, 0, sizeof(conn_props));
-	memset(conn_prop_vals, 0, sizeof(conn_prop_vals));
-	memset(conn_encs, 0, sizeof(conn_encs));
-
-	conn.modes_ptr = (uint64_t)(uintptr_t)modes;
-	conn.props_ptr = (uint64_t)(uintptr_t)conn_props;
-	conn.prop_values_ptr = (uint64_t)(uintptr_t)conn_prop_vals;
-	conn.encoders_ptr = (uint64_t)(uintptr_t)conn_encs;
-	if (conn.count_modes > 64)
-		conn.count_modes = 64;
-	if (conn.count_props > 32)
-		conn.count_props = 32;
-	if (conn.count_encoders > 16)
-		conn.count_encoders = 16;
-
-	if (ioctl(fd, DRM_IOCTL_MODE_GETCONNECTOR, &conn) != 0)
-		return 0;
-	if (conn.count_modes < 1 || modes[0].hdisplay == 0 || modes[0].vdisplay == 0)
-		return 0;
-
-	r->first_mode = modes[0];
-	r->connector = 1;
-	return 1;
+		if (result != -EAGAIN)
+			return result;
+	}
+	return 0;
 }
 
 static int check_dumb_fb(int fd)
@@ -589,6 +696,7 @@ static int check_dev_info(int fd, struct smoke_result *r)
 		return 0;
 
 	r->gpu_id = info.gpu_id;
+	r->gpu_id_known = 1;
 	return (info.supports_alloc == 1 &&
 		info.supports_sync_fd == 1 &&
 		info.supports_semsurf == 1);
@@ -828,37 +936,24 @@ static int check_crtc_crc32_errno(int fd, uint32_t crtc_id, int expected_errno)
 
 static int check_crtc_crc32(int fd, struct smoke_result *r)
 {
-	struct drm_nvidia_get_crtc_crc32_params v1;
-	struct drm_nvidia_get_crtc_crc32_v2_params v2;
+	struct drm_mode_crtc crtc = { .crtc_id = r->first_crtc_id };
 
 	if (r->first_crtc_id == 0)
 		return 0;
 
-	if (r->dev_info && r->gpu_id == 0) {
+	if (r->dev_info && virtual_device(r)) {
 		/* The virtual CRTC has no hardware CRC notifier. Query ID 0 as
 		 * well so a disconnected DRM device returning ENODEV cannot pass. */
 		return check_crtc_crc32_errno(fd, r->first_crtc_id, ENODEV) &&
 		       check_crtc_crc32_errno(fd, 0, ENOENT);
 	}
 
-	memset(&v1, 0, sizeof(v1));
-	v1.crtc_id = r->first_crtc_id;
-	/* In the unsupported-operation path, v2 reports supported=0. */
-	if (ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32, &v1) == 0 || errno != EOPNOTSUPP)
+	/* Before modeset, stock NVKMS rejects CRC queries on inactive heads. */
+	if (!check_crtc_crc32_errno(fd, r->first_crtc_id, ENODEV))
 		return 0;
 
-	memset(&v2, 0, sizeof(v2));
-	v2.crtc_id = r->first_crtc_id;
-	/* Pre-fill nonzero sentinels to prove the ioctl actively writes supported=0. */
-	v2.crc32.compositorCrc32.supported = 1;
-	v2.crc32.rasterGeneratorCrc32.supported = 1;
-	v2.crc32.outputCrc32.supported = 1;
-	if (ioctl(fd, DRM_IOCTL_NVIDIA_GET_CRTC_CRC32_V2, &v2) != 0)
-		return 0;
-
-	return (v2.crc32.compositorCrc32.supported == 0 &&
-		v2.crc32.rasterGeneratorCrc32.supported == 0 &&
-		v2.crc32.outputCrc32.supported == 0);
+	/* ENODEV alone does not distinguish an inactive head from a lost device. */
+	return ioctl(fd, DRM_IOCTL_MODE_GETCRTC, &crtc) == 0 && !crtc.mode_valid;
 }
 
 static int check_unique_id(int fd, const char *drm_path, struct smoke_result *r)
@@ -1009,103 +1104,128 @@ out:
 	return ok;
 }
 
-static uint32_t find_drm_prop_id(int fd, uint32_t obj_id, uint32_t obj_type,
-				 const char *name)
+static uint32_t drm_object_property(int fd, uint32_t obj_id, uint32_t obj_type,
+				    const char *name, uint64_t *value)
 {
-	struct drm_mode_obj_get_properties props;
-	uint32_t ids[32];
-	uint64_t vals[32];
-	uint32_t i;
+	struct drm_mode_obj_get_properties props = { .obj_id = obj_id, .obj_type = obj_type };
+	uint32_t *ids, capacity, i, found = 0;
+	uint64_t *values;
 
-	memset(&props, 0, sizeof(props));
-	props.obj_id = obj_id;
-	props.obj_type = obj_type;
-	props.props_ptr = (uint64_t)(uintptr_t)ids;
-	props.prop_values_ptr = (uint64_t)(uintptr_t)vals;
-	props.count_props = 32;
-	if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0)
+	if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0 || !props.count_props)
 		return 0;
-	if (props.count_props > 32)
-		props.count_props = 32;
+	capacity = props.count_props;
+	ids = calloc(capacity, sizeof(*ids));
+	values = calloc(capacity, sizeof(*values));
+	if (!ids || !values)
+		goto out;
+	props.props_ptr = (uintptr_t)ids;
+	props.prop_values_ptr = (uintptr_t)values;
+	if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0 || props.count_props > capacity)
+		goto out;
 	for (i = 0; i < props.count_props; i++) {
-		struct drm_mode_get_property gp;
+		struct drm_mode_get_property gp = { .prop_id = ids[i] };
 
-		memset(&gp, 0, sizeof(gp));
-		gp.prop_id = ids[i];
-		if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) == 0 &&
-		    strcmp(gp.name, name) == 0)
-			return ids[i];
-	}
-	return 0;
-}
-
-static uint32_t find_primary_plane_id(int fd)
-{
-	struct drm_mode_get_plane_res pres;
-	uint32_t plane_ids[16];
-	uint32_t i;
-
-	memset(&pres, 0, sizeof(pres));
-	pres.plane_id_ptr = (uint64_t)(uintptr_t)plane_ids;
-	pres.count_planes = 16;
-	if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) != 0 ||
-	    pres.count_planes == 0)
-		return 0;
-	if (pres.count_planes > 16)
-		pres.count_planes = 16;
-	for (i = 0; i < pres.count_planes; i++) {
-		struct drm_mode_obj_get_properties props;
-		uint32_t ids[32];
-		uint64_t vals[32];
-		uint32_t j;
-
-		memset(&props, 0, sizeof(props));
-		props.obj_id = plane_ids[i];
-		props.obj_type = DRM_MODE_OBJECT_PLANE;
-		props.props_ptr = (uint64_t)(uintptr_t)ids;
-		props.prop_values_ptr = (uint64_t)(uintptr_t)vals;
-		props.count_props = 32;
-		if (ioctl(fd, DRM_IOCTL_MODE_OBJ_GETPROPERTIES, &props) != 0)
-			continue;
-		if (props.count_props > 32)
-			props.count_props = 32;
-		for (j = 0; j < props.count_props; j++) {
-			struct drm_mode_get_property gp;
-
-			memset(&gp, 0, sizeof(gp));
-			gp.prop_id = ids[j];
-			if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) == 0 &&
-			    strcmp(gp.name, "type") == 0 &&
-			    vals[j] == DRM_PLANE_TYPE_PRIMARY)
-				return plane_ids[i];
+		if (ioctl(fd, DRM_IOCTL_MODE_GETPROPERTY, &gp) == 0 && strcmp(gp.name, name) == 0) {
+			found = ids[i];
+			if (value)
+				*value = values[i];
+			break;
 		}
 	}
-	return 0;
+out:
+	free(values);
+	free(ids);
+	return found;
+}
+
+static uint32_t find_drm_prop_id(int fd, uint32_t obj_id, uint32_t obj_type, const char *name)
+{
+	return drm_object_property(fd, obj_id, obj_type, name, NULL);
+}
+
+static uint32_t find_primary_plane_id(int fd, uint32_t crtc_mask)
+{
+	struct drm_mode_get_plane_res pres = { 0 };
+	uint32_t *ids, capacity, i, found = 0;
+
+	if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) != 0 || !pres.count_planes)
+		return 0;
+	capacity = pres.count_planes;
+	ids = calloc(capacity, sizeof(*ids));
+	if (!ids)
+		return 0;
+	pres.plane_id_ptr = (uintptr_t)ids;
+	if (ioctl(fd, DRM_IOCTL_MODE_GETPLANERESOURCES, &pres) == 0 && pres.count_planes <= capacity) {
+		for (i = 0; i < pres.count_planes; i++) {
+			struct drm_mode_get_plane plane = { .plane_id = ids[i] };
+			uint64_t type;
+
+			if (ioctl(fd, DRM_IOCTL_MODE_GETPLANE, &plane) == 0 &&
+			    (plane.possible_crtcs & crtc_mask) &&
+			    drm_object_property(fd, ids[i], DRM_MODE_OBJECT_PLANE, "type", &type) &&
+			    type == DRM_PLANE_TYPE_PRIMARY) {
+				found = ids[i];
+				break;
+			}
+		}
+	}
+	free(ids);
+	return found;
+}
+
+static int64_t monotonic_ms(void)
+{
+	struct timespec t;
+
+	if (clock_gettime(CLOCK_MONOTONIC, &t) != 0)
+		return -1;
+	return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
 static int wait_drm_flip_event(int fd, int timeout_ms, uint64_t expected_cookie)
 {
-	struct pollfd pfd;
-	uint8_t evbuf[256];
-	ssize_t n;
-	struct drm_event *ev;
-	struct drm_event_vblank *vbl;
+	struct pollfd pfd = { .fd = fd, .events = POLLIN };
+	uint8_t evbuf[4096]; /* DRM's per-file event space. */
+	int64_t start = monotonic_ms();
+	int64_t deadline = start + timeout_ms;
 
-	pfd.fd = fd;
-	pfd.events = POLLIN;
-	pfd.revents = 0;
-	if (poll(&pfd, 1, timeout_ms) <= 0 || !(pfd.revents & POLLIN))
+	if (start < 0)
 		return 0;
-	n = read(fd, evbuf, sizeof(evbuf));
-	if (n < (ssize_t)sizeof(struct drm_event_vblank))
-		return 0;
-	ev = (struct drm_event *)evbuf;
-	if (ev->type != DRM_EVENT_FLIP_COMPLETE ||
-	    ev->length < sizeof(struct drm_event_vblank) ||
-	    (ssize_t)ev->length > n)
-		return 0;
-	vbl = (struct drm_event_vblank *)evbuf;
-	return (vbl->user_data == expected_cookie);
+	for (;;) {
+		int64_t now = monotonic_ms();
+		size_t offset = 0;
+		ssize_t n;
+		int ready;
+
+		if (now < 0 || now > deadline)
+			return 0;
+		ready = poll(&pfd, 1, (int)(deadline - now));
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (ready <= 0 || !(pfd.revents & POLLIN))
+			return 0;
+		n = read(fd, evbuf, sizeof(evbuf));
+		if (n < 0 && (errno == EINTR || errno == EAGAIN))
+			continue;
+		if (n <= 0)
+			return 0;
+		while (offset + sizeof(struct drm_event) <= (size_t)n) {
+			struct drm_event ev;
+
+			memcpy(&ev, evbuf + offset, sizeof(ev));
+			if (ev.length < sizeof(ev) || ev.length > (size_t)n - offset)
+				return 0;
+			if (ev.type == DRM_EVENT_FLIP_COMPLETE &&
+			    ev.length >= sizeof(struct drm_event_vblank)) {
+				struct drm_event_vblank flip;
+
+				memcpy(&flip, evbuf + offset, sizeof(flip));
+				if (flip.user_data == expected_cookie)
+					return 1;
+			}
+			offset += ev.length;
+		}
+	}
 }
 
 static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
@@ -1129,7 +1249,7 @@ static int check_atomic_modeset_vblank(int fd, const struct smoke_result *r)
 	    r->first_mode.hdisplay == 0 || r->first_mode.vdisplay == 0)
 		return 0;
 
-	plane_id = find_primary_plane_id(fd);
+	plane_id = find_primary_plane_id(fd, r->crtc_mask);
 	if (!plane_id)
 		return 0;
 
@@ -1285,6 +1405,8 @@ static int check_drm_permissions(int drm_fd, const char *ms_path, uint32_t dpy_i
 	uint32_t st = 99, dev_h = 0, acq_dev = 0, acq_pt = 0;
 	int ok = 0;
 
+	if (dpy_id == 0) /* never a guessed display ID: the caller resolves it from DRM or skips this check */
+		return 0;
 	perm_fd = open(ms_path, O_RDWR | O_CLOEXEC);
 	acq_fd = open(ms_path, O_RDWR | O_CLOEXEC);
 	if (perm_fd < 0 || acq_fd < 0)
@@ -1301,7 +1423,7 @@ static int check_drm_permissions(int drm_fd, const char *ms_path, uint32_t dpy_i
 
 	memset(&gp, 0, sizeof(gp));
 	gp.fd = perm_fd;
-	gp.dpyId = dpy_id ? dpy_id : 1u;
+	gp.dpyId = dpy_id;
 	gp.type = 2u; /* MODESET */
 	if (ioctl(drm_fd, DRM_IOCTL_NVIDIA_GRANT_PERMISSIONS, &gp) != 0)
 		goto out;
@@ -1317,7 +1439,7 @@ static int check_drm_permissions(int drm_fd, const char *ms_path, uint32_t dpy_i
 		goto out;
 
 	memset(&rp, 0, sizeof(rp));
-	rp.dpyId = dpy_id ? dpy_id : 1u;
+	rp.dpyId = dpy_id;
 	rp.type = 2u;
 	if (ioctl(drm_fd, DRM_IOCTL_NVIDIA_REVOKE_PERMISSIONS, &rp) != 0)
 		goto out;
@@ -1340,6 +1462,118 @@ static int nvkms_call(int ms_fd, uint32_t cmd, void *buf, uint32_t sz)
 	req.size = sz;
 	req.address = (uint64_t)(uintptr_t)buf;
 	return ioctl(ms_fd, NVKMS_IOCTL_IOWR, &req);
+}
+
+/* Physical GPUs: the first connector is often an unconnected DP/eDP, unlike the always-connected virtual DP of a
+ * headless device. Returns the first connector handle whose dpy reports connected, or 0. */
+static uint32_t nvkms_first_connected_conn(int ms_fd, uint32_t dev_h, uint32_t disp_h, uint32_t nconns)
+{
+	uint8_t sbuf[44], *dbuf = calloc(1, 37160);
+	uint32_t h, found = 0;
+
+	if (!dbuf)
+		return 0;
+	for (h = 1; h <= nconns && !found; h++) {
+		uint32_t dpy = 0;
+
+		memset(sbuf, 0, sizeof(sbuf));
+		memcpy(sbuf + 0, &dev_h, 4);
+		memcpy(sbuf + 4, &disp_h, 4);
+		memcpy(sbuf + 8, &h, 4);
+		if (nvkms_call(ms_fd, 3, sbuf, sizeof(sbuf)) != 0)
+			continue;
+		memcpy(&dpy, sbuf + 12, 4);
+		memset(dbuf, 0, 37160);
+		memcpy(dbuf + 0, &dev_h, 4);
+		memcpy(dbuf + 4, &disp_h, 4);
+		memcpy(dbuf + 8, &dpy, 4);
+		if (nvkms_call(ms_fd, 6, dbuf, 37160) == 0 && dbuf[0x818 + 0x084] == 1)
+			found = h;
+	}
+	free(dbuf);
+	return found;
+}
+
+/* PCI devices root; a variable only so a test can point it at a temporary tree */
+static const char *pci_devices_root = "/sys/bus/pci/devices";
+
+/* NVIDIA display-class PCI functions (vendor 0x10de, class 0x03xxxx); -1 when anything could not be read */
+static int count_nvidia_display_functions(const char *root)
+{
+	DIR *d = opendir(root);
+	struct dirent *e;
+	int n = 0;
+
+	if (!d)
+		return -1;
+	for (;;) {
+		char path[512], vendor[32], cls[32];
+		FILE *f;
+		unsigned long v, c;
+		char *end;
+
+		errno = 0;
+		e = readdir(d);
+		if (!e)
+			break;
+		if (e->d_name[0] == '.')
+			continue;
+		snprintf(path, sizeof(path), "%s/%s/vendor", root, e->d_name);
+		f = fopen(path, "r");
+		if (!f || !fgets(vendor, sizeof(vendor), f)) {
+			if (f)
+				fclose(f);
+			goto bad;
+		}
+		fclose(f);
+		v = strtoul(vendor, &end, 16);
+		if (end == vendor)
+			goto bad;
+		if (v != 0x10de)
+			continue;
+		snprintf(path, sizeof(path), "%s/%s/class", root, e->d_name);
+		f = fopen(path, "r");
+		if (!f || !fgets(cls, sizeof(cls), f)) {
+			if (f)
+				fclose(f);
+			goto bad;
+		}
+		fclose(f);
+		c = strtoul(cls, &end, 16);
+		if (end == cls)
+			goto bad;
+		if ((c >> 16) == 0x03)
+			n++;
+	}
+	if (errno)
+		goto bad;
+	closedir(d);
+	return n;
+bad:
+	closedir(d);
+	return -1;
+}
+
+/*
+ * The gate in front of the live NVKMS part (modeset, permission grant). NVKMS device 0 cannot be tied to a DRM
+ * node, so the part runs only for the bare run (no --card, --connector or node argument) and only for one of two
+ * pairs: the virtual device (GET_DEV_INFO answered gpu_id 0) with no NVIDIA display function on the PCI bus, or a
+ * real GPU (known, nonzero gpu_id) with exactly one. Anything else, including a census that could not be read
+ * completely, is refused.
+ */
+static const char *live_nvkms_refusal(const struct smoke_result *r, int named, int nvidia_gpus)
+{
+	if (named)
+		return "NVKMS is not covered for a named card, connector or node (NVKMS device 0 cannot be tied to it)";
+	if (!r->open_drm)
+		return "the DRM node was not opened";
+	if (!r->gpu_id_known)
+		return "GET_DEV_INFO failed on the DRM node";
+	if (nvidia_gpus < 0)
+		return "the PCI devices could not be read completely";
+	if (virtual_device(r))
+		return nvidia_gpus == 0 ? NULL : "the virtual device, but an NVIDIA display function is on the PCI bus";
+	return nvidia_gpus == 1 ? NULL : "a real GPU, but the NVIDIA display functions on the PCI bus are not exactly one";
 }
 
 static int check_modeset_ioctl(const char *override_path, int drm_fd,
@@ -1433,6 +1667,12 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		memcpy(&conn_h, buf + 28, 4);
 		if (valid_dpys == 0 || nconns < 1 || conn_h == 0)
 			MS_FAIL(7);
+		if (!virtual_device(r)) {
+			uint32_t c = nvkms_first_connected_conn(ms_fd, dev_h, disp_h, nconns);
+
+			if (c)
+				conn_h = c;
+		}
 
 		memset(sbuf, 0, sizeof(sbuf));
 		memcpy(sbuf + 0, &dev_h, 4);
@@ -1449,8 +1689,9 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			/* Stock 580: virtual DP is NVKMS_CONNECTOR_TYPE_DP (0) and
 			 * NVKMS_CONNECTOR_SIGNAL_FORMAT_DP (3), isDP=1, isLvds=0. */
 			if (rep_dpy == 0 || (valid_dpys & rep_dpy) != rep_dpy ||
-			    sbuf[12 + 4] != 1 || sbuf[12 + 5] != 0 ||
-			    ctype != 0u || sigfmt != 3u)
+			    (virtual_device(r) &&
+			     (sbuf[12 + 4] != 1 || sbuf[12 + 5] != 0 ||
+			      ctype != 0u || sigfmt != 3u)))
 				MS_FAIL(9);
 		}
 		dpy_id = rep_dpy;
@@ -1500,8 +1741,11 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			memcpy(&edid_sz, dbuf + 0x818 + 0x0ce, 2);
 			free(dbuf);
 			if (max_pclk_khz < 100000u || conn_b != 1 || edid_valid != 1 ||
-			    edid_sz < 128)
+			    edid_sz < 128) {
+				fprintf(stderr, "stage 15: max_pclk_khz=%u connected=%u edid_valid=%u edid_size=%u\n",
+					max_pclk_khz, conn_b, edid_valid, edid_sz);
 				MS_FAIL(15);
+			}
 			(void)connected;
 		}
 	}
@@ -1523,7 +1767,8 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			MS_FAIL(16);
 		memcpy(&hv0, mbuf + 0xd0 + 8 + 12, 2);
 		memcpy(&vv0, mbuf + 0xd0 + 8 + 22, 2);
-		if (mbuf[0xd0 + 0] != 0 || mbuf[0xd0 + 1] != 1 || hv0 != 1920 || vv0 != 1080)
+		if (mbuf[0xd0 + 0] != 0 || mbuf[0xd0 + 1] != 1 ||
+		    (virtual_device(r) ? (hv0 != 1920 || vv0 != 1080) : (hv0 == 0 || vv0 == 0))) /* real panel: its own mode 0 */
 			MS_FAIL(17);
 
 		/* Verify a second distinct index (1) and end-of-list (99). */
@@ -1744,10 +1989,34 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 
 		memset(idle, 0, sizeof(idle));
 		memcpy(idle + 0, &dev_h, 4);
-		memcpy(idle + 4, &disp_h, 4);
-		memcpy(idle + 8, &hmask, 4);
-		if (nvkms_call(ms_fd, 14, idle, sizeof(idle)) != 0 && errno != ENODEV)
-			MS_FAIL(41);
+		memcpy(idle + 4, &hmask, 4); /* subDevicesPerHead[0]; reply stopSubDevicesPerHead[] at +20 */
+		memset(idle + 20, 0xaa, 16);
+		/* Stock 580 succeeds whether or not the heads idle; the reply (stop bit per head) is at +20. */
+		{
+			struct timespec ts0, ts1;
+			int idle_rc;
+
+			clock_gettime(CLOCK_MONOTONIC, &ts0);
+			idle_rc = nvkms_call(ms_fd, 14, idle, sizeof(idle));
+			clock_gettime(CLOCK_MONOTONIC, &ts1);
+			/* Timestamps share CLOCK_MONOTONIC with tools/vm/window_chan_sampler.c. */
+			fprintf(stderr, "IDLE_BASE_CHANNEL start_ns=%lld end_ns=%lld rc=%d stop=%u,%u,%u,%u\n",
+				(long long)ts0.tv_sec * 1000000000LL + ts0.tv_nsec,
+				(long long)ts1.tv_sec * 1000000000LL + ts1.tv_nsec, idle_rc,
+				((uint32_t *)(idle + 20))[0], ((uint32_t *)(idle + 20))[1],
+				((uint32_t *)(idle + 20))[2], ((uint32_t *)(idle + 20))[3]);
+			if (idle_rc != 0)
+				MS_FAIL(41);
+		}
+		{
+			uint32_t stop[4], i;
+
+			memcpy(stop, idle + 20, sizeof(stop));
+			/* Nothing is queued here, so a head still busy after 2 s is a wedged channel. */
+			for (i = 0; i < 4; i++)
+				if (stop[i] != 0)
+					MS_FAIL(41);
+		}
 
 		memset(ddpy, 0, sizeof(ddpy));
 		memcpy(ddpy + 0, &dev_h, 4);
@@ -1800,7 +2069,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 		if (nvkms_call(ms_fd, 23, gbuf, sizeof(gbuf)) != 0)
 			MS_FAIL(47);
 		memcpy(&got_v, gbuf + 16, 8);
-		if (got_v != 0)
+		if (virtual_device(r) && got_v != 0) /* a real connector may report a live value */
 			MS_FAIL(48);
 
 		memset(vbuf, 0, sizeof(vbuf));
@@ -1834,7 +2103,7 @@ static int check_modeset_ioctl(const char *override_path, int drm_fd,
 			if (nvkms_call(ms_fd, 23, gbuf, sizeof(gbuf)) != 0)
 				MS_FAIL(47);
 			memcpy(&got_v, gbuf + 16, 8);
-			if (got_v != 2)
+			if (virtual_device(r) && got_v != 2) /* HDMI reports TMDS, not DP */
 				MS_FAIL(48);
 		}
 
@@ -2173,72 +2442,79 @@ out:
 	return ok;
 }
 
-int main(int argc, char **argv)
+static void run_live_part(int fd, const char *ms_override, int named, int nvidia_gpus, struct smoke_result *r)
 {
-	const char *drm_path = (argc > 1 && argv[1][0] != '\0')
-				       ? argv[1]
-				       : "/dev/dri/card0";
-	const char *ms_override = (argc > 2 && argv[2][0] != '\0')
-					  ? argv[2]
-					  : NULL;
-	struct smoke_result r;
-	int fd;
-	int passed;
+	const char *refusal = live_nvkms_refusal(r, named, nvidia_gpus);
 
-	memset(&r, 0, sizeof(r));
-
-	fd = open(drm_path, O_RDWR | O_CLOEXEC);
-	if (fd >= 0) {
-		r.open_drm = 1;
-		r.version = check_version(fd, &r);
-		r.client_caps = check_client_caps(fd);
-		(void)check_resources_and_connector(fd, &r);
-		r.dumb_fb = check_dumb_fb(fd);
-		r.dev_info = check_dev_info(fd, &r);
-		r.dmabuf_fence_supported = check_dmabuf_and_fence_supported(fd);
-		(void)check_gem_nvkms_prime_and_semsurf(fd, &r);
-		r.gem_usermem = check_gem_usermem(fd);
-		r.dpy_conn_roundtrip = check_dpy_conn_roundtrip(fd, &r);
-		r.crtc_crc32 = check_crtc_crc32(fd, &r);
-		r.unique_id = check_unique_id(fd, drm_path, &r);
-		r.gem_export_dmabuf = check_gem_export_dmabuf(fd, drm_path);
-		r.atomic_modeset_vblank = check_atomic_modeset_vblank(fd, &r);
-		r.modeset_ioctl = check_modeset_ioctl(ms_override, fd, &r);
-		r.drm_permissions = check_drm_permissions(
-			fd,
-			r.modeset_path[0] ? r.modeset_path : "/dev/nvidia-rs-modeset",
-			r.dpy_id);
-		close(fd);
-	} else {
-		r.modeset_ioctl = check_modeset_ioctl(ms_override, -1, &r);
+	if (refusal) {
+		r->nvkms_skipped = 1;
+		fprintf(stderr, "skipping the NVKMS modeset and permission checks: %s\n", refusal);
+		return;
 	}
+	r->modeset_ioctl = check_modeset_ioctl(ms_override, fd, r);
+	if (!r->modeset_path[0]) {
+		fprintf(stderr, "no NVKMS node could be opened: skipping the permission check\n");
+		return;
+	}
+	if (r->dpy_id)
+		r->drm_permissions = check_drm_permissions(fd, r->modeset_path, r->dpy_id);
+	else
+		fprintf(stderr, "no display ID from DRM: skipping the permission check\n");
+}
 
-	passed = (r.open_drm &&
-		  r.version &&
-		  r.client_caps &&
-		  r.resources &&
-		  r.connector &&
-		  r.dumb_fb &&
-		  r.dev_info &&
-		  r.dmabuf_fence_supported &&
-		  r.gem_nvkms &&
-		  r.prime_dmabuf &&
-		  r.gem_usermem &&
-		  r.semsurf_sync &&
-		  r.dpy_conn_roundtrip &&
-		  r.crtc_crc32 &&
-		  r.unique_id &&
-		  r.gem_export_dmabuf &&
-		  r.atomic_modeset_vblank &&
-		  r.drm_permissions &&
-		  r.modeset_ioctl);
+/* 3: every DRM check passed and the gate skipped NVKMS (a named card, connector or node, or an unsafe host) */
+static int smoke_exit_code(int passed, int drm_passed, int nvkms_skipped)
+{
+	return passed ? 0 : (drm_passed && nvkms_skipped) ? SMOKE_EXIT_DRM_ONLY : 1;
+}
 
-	printf("{\"passed\": %s, \"drm_path\": ", passed ? "true" : "false");
+static int smoke_evaluate(const struct smoke_result *r, int *passed_out, int *drm_passed_out)
+{
+	int drm_passed = (r->open_drm &&
+			  r->version &&
+			  r->client_caps &&
+			  r->resources &&
+			  r->connector &&
+			  r->dumb_fb &&
+			  r->dev_info &&
+			  r->dmabuf_fence_supported &&
+			  r->gem_nvkms &&
+			  r->prime_dmabuf &&
+			  r->gem_usermem &&
+			  r->semsurf_sync &&
+			  r->dpy_conn_roundtrip &&
+			  r->crtc_crc32 &&
+			  r->unique_id &&
+			  r->gem_export_dmabuf &&
+			  r->atomic_modeset_vblank);
+	int passed = drm_passed && r->drm_permissions && r->modeset_ioctl;
+	if (drm_passed_out)
+		*drm_passed_out = drm_passed;
+	if (passed_out)
+		*passed_out = passed;
+	return smoke_exit_code(passed, drm_passed, r->nvkms_skipped);
+}
+
+static int is_drm_char_device(const char *path)
+{
+	struct stat st;
+	if (stat(path, &st) != 0)
+		return 1; /* let open() report ENOENT/EACCES normally */
+	return S_ISCHR(st.st_mode) && major(st.st_rdev) == 226;
+}
+
+static void print_smoke_json(const char *drm_path, const struct smoke_result *r, int passed)
+{
+	printf("{\"passed\": %s, \"nvkms_skipped\": %s, \"drm_path\": ",
+	       passed ? "true" : "false",
+	       r->nvkms_skipped ? "true" : "false");
 	print_json_escaped(drm_path);
 	printf(", \"driver_name\": ");
-	print_json_escaped(r.driver_name);
+	print_json_escaped(r->driver_name[0] ? r->driver_name : "unknown");
 	printf(", \"modeset_path\": ");
-	print_json_escaped(r.modeset_path);
+	print_json_escaped(r->modeset_path);
+	printf(", \"connector_name\": ");
+	print_json_escaped(r->connector_name);
 	printf(", \"gpu_id\": %u"
 	       ", \"counts\": {\"crtcs\": %u, \"connectors\": %u, \"encoders\": %u, \"modes\": %u}"
 	       ", \"dpy_id\": %u"
@@ -2264,33 +2540,162 @@ int main(int argc, char **argv)
 	       "\"drm_permissions\": %s, "
 	       "\"modeset_ioctl\": %s"
 	       "}}\n",
-	       r.gpu_id,
-	       r.count_crtcs,
-	       r.count_connectors,
-	       r.count_encoders,
-	       r.count_modes,
-	       r.dpy_id,
-	       (unsigned long long)r.unique_id_1,
-	       (unsigned long long)r.unique_id_2,
-	       r.open_drm ? "true" : "false",
-	       r.version ? "true" : "false",
-	       r.client_caps ? "true" : "false",
-	       r.resources ? "true" : "false",
-	       r.connector ? "true" : "false",
-	       r.dumb_fb ? "true" : "false",
-	       r.dev_info ? "true" : "false",
-	       r.dmabuf_fence_supported ? "true" : "false",
-	       r.gem_nvkms ? "true" : "false",
-	       r.prime_dmabuf ? "true" : "false",
-	       r.gem_usermem ? "true" : "false",
-	       r.semsurf_sync ? "true" : "false",
-	       r.dpy_conn_roundtrip ? "true" : "false",
-	       r.crtc_crc32 ? "true" : "false",
-	       r.unique_id ? "true" : "false",
-	       r.gem_export_dmabuf ? "true" : "false",
-	       r.atomic_modeset_vblank ? "true" : "false",
-	       r.drm_permissions ? "true" : "false",
-	       r.modeset_ioctl ? "true" : "false");
+	       r->gpu_id,
+	       r->count_crtcs,
+	       r->count_connectors,
+	       r->count_encoders,
+	       r->count_modes,
+	       r->dpy_id,
+	       (unsigned long long)r->unique_id_1,
+	       (unsigned long long)r->unique_id_2,
+	       r->open_drm ? "true" : "false",
+	       r->version ? "true" : "false",
+	       r->client_caps ? "true" : "false",
+	       r->resources ? "true" : "false",
+	       r->connector ? "true" : "false",
+	       r->dumb_fb ? "true" : "false",
+	       r->dev_info ? "true" : "false",
+	       r->dmabuf_fence_supported ? "true" : "false",
+	       r->gem_nvkms ? "true" : "false",
+	       r->prime_dmabuf ? "true" : "false",
+	       r->gem_usermem ? "true" : "false",
+	       r->semsurf_sync ? "true" : "false",
+	       r->dpy_conn_roundtrip ? "true" : "false",
+	       r->crtc_crc32 ? "true" : "false",
+	       r->unique_id ? "true" : "false",
+	       r->gem_export_dmabuf ? "true" : "false",
+	       r->atomic_modeset_vblank ? "true" : "false",
+	       r->drm_permissions ? "true" : "false",
+	       r->modeset_ioctl ? "true" : "false");
+}
 
-	return passed ? 0 : 1;
+int main(int argc, char **argv)
+{
+	const char *drm_path = "/dev/dri/card0";
+	const char *ms_override = NULL;
+	const char *want_connector = NULL;
+	int card_explicit = 0;
+	int connector_seen = 0;
+	int pos = 0;
+	int i;
+	struct smoke_result r;
+	int fd;
+	int passed, drm_passed;
+
+	for (i = 1; i < argc; i++) {
+		if ((strcmp(argv[i], "--card") == 0 || strncmp(argv[i], "--card=", 7) == 0) && pos > 0) {
+			/* a modeset tool must not silently use another node than the one named */
+			fprintf(stderr, "--card must come before positional arguments\n");
+			return 2;
+		}
+		if ((strcmp(argv[i], "--card") == 0 || strncmp(argv[i], "--card=", 7) == 0) && card_explicit) {
+			fprintf(stderr, "--card given twice\n");
+			return 2;
+		}
+		if ((strcmp(argv[i], "--connector") == 0 || strncmp(argv[i], "--connector=", 12) == 0) && connector_seen) {
+			fprintf(stderr, "--connector given twice\n");
+			return 2;
+		}
+		if (strcmp(argv[i], "--connector") == 0 || strncmp(argv[i], "--connector=", 12) == 0)
+			connector_seen = 1;
+		if (strcmp(argv[i], "--card") == 0) {
+			if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+				fprintf(stderr, "missing argument for --card\n");
+				return 2;
+			}
+			drm_path = argv[++i];
+			card_explicit = 1;
+		} else if (strncmp(argv[i], "--card=", 7) == 0) {
+			if (argv[i][7] == '\0') {
+				fprintf(stderr, "missing argument for --card\n");
+				return 2;
+			}
+			drm_path = argv[i] + 7;
+			card_explicit = 1;
+		} else if (strcmp(argv[i], "--connector") == 0) {
+			if (i + 1 >= argc || argv[i + 1][0] == '\0' || argv[i + 1][0] == '-') {
+				fprintf(stderr, "missing argument for --connector\n");
+				return 2;
+			}
+			want_connector = argv[++i];
+		} else if (strncmp(argv[i], "--connector=", 12) == 0) {
+			if (argv[i][12] == '\0') {
+				fprintf(stderr, "missing argument for --connector\n");
+				return 2;
+			}
+			want_connector = argv[i] + 12;
+		} else if (argv[i][0] == '-') {
+			fprintf(stderr, "unknown option: %s\n", argv[i]);
+			return 2;
+		} else if (pos == 0) {
+			if (argv[i][0] != '\0') {
+				if (card_explicit)
+					ms_override = argv[i];
+				else
+					drm_path = argv[i];
+			}
+			pos++;
+		} else if (pos == 1 && !card_explicit) {
+			if (argv[i][0] != '\0')
+				ms_override = argv[i];
+			pos++;
+		} else {
+			fprintf(stderr, "unexpected argument: %s\n", argv[i]);
+			return 2;
+		}
+	}
+
+#ifdef SMOKE_PARSE_ONLY /* argument tests: print the parse result, open nothing */
+	printf("card=%s connector=%s modeset=%s\n", drm_path, want_connector ? want_connector : "", ms_override ? ms_override : "");
+	return 0;
+#endif
+	memset(&r, 0, sizeof(r));
+
+	if (!is_drm_char_device(drm_path)) {
+		fprintf(stderr, "%s: not a DRM character device (expected major 226): refusing to open\n", drm_path);
+		print_smoke_json(drm_path, &r, 0);
+		return 1;
+	}
+
+	fd = open(drm_path, O_RDWR | O_CLOEXEC);
+	if (fd >= 0) {
+		int conn_ok;
+
+		r.open_drm = 1;
+		r.version = check_version(fd, &r);
+		if (!r.version) {
+			/* another driver (an AMD or Intel panel) answers the private ioctls below too: stop here */
+			fprintf(stderr, "%s: the DRM driver is \"%s\", not the NVIDIA one: nothing else is checked\n",
+				drm_path, r.driver_name[0] ? r.driver_name : "unknown");
+			close(fd);
+			print_smoke_json(drm_path, &r, 0);
+			return 1;
+		}
+		r.client_caps = check_client_caps(fd);
+		conn_ok = check_resources_and_connector(fd, &r, want_connector);
+		r.dumb_fb = check_dumb_fb(fd);
+		r.dev_info = check_dev_info(fd, &r);
+		r.dmabuf_fence_supported = check_dmabuf_and_fence_supported(fd);
+		(void)check_gem_nvkms_prime_and_semsurf(fd, &r);
+		r.gem_usermem = check_gem_usermem(fd);
+		/* unfiltered runs keep the merge base's checks even with no connected route; --connector needs one */
+		if (conn_ok || !want_connector || want_connector[0] == '\0') {
+			r.dpy_conn_roundtrip = check_dpy_conn_roundtrip(fd, &r);
+			r.crtc_crc32 = check_crtc_crc32(fd, &r);
+		}
+		r.unique_id = check_unique_id(fd, drm_path, &r);
+		r.gem_export_dmabuf = check_gem_export_dmabuf(fd, drm_path);
+		r.atomic_modeset_vblank = check_atomic_modeset_vblank(fd, &r);
+		run_live_part(fd, ms_override, card_explicit || pos > 0 || want_connector != NULL,
+			      count_nvidia_display_functions(pci_devices_root), &r);
+		close(fd);
+	} else {
+		fprintf(stderr, "cannot open %s: the NVKMS modeset check is not run without a DRM node\n", drm_path);
+	}
+
+	{
+		int rc = smoke_evaluate(&r, &passed, &drm_passed);
+		print_smoke_json(drm_path, &r, passed);
+		return rc;
+	}
 }

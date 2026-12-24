@@ -46,11 +46,36 @@ pub struct DriverProfile {
     pub tables: Tables,
     /// The CPU-RM class database per AD10x chip (`gpuBuildClassDB`).
     pub class_db: &'static [ChipClasses],
+    /// The GSP-RM RPC interface: function/event numbers, `_kgspProcessRpcEvent`'s dispatch, structure layouts.
+    pub rpc: &'static crate::gpu::gsp_event::RpcAbi,
     pub uvm: Uvm,
     pub rusd: Rusd,
     pub defaults: Defaults,
-    /// Report items of `reports/driver-profiles/<release>.md` not yet ported or reviewed; logged at selection.
+    pub uvm_faults: UvmFaults,
+    /// Open items not yet ported or reviewed, inherited ones included; logged at selection. A later profile's are in
+    /// `reports/driver-profiles/<release>.md` and its base's report; the first profile has no report
+    /// (`python3 tools/driver_profile.py report <release>` prints its items and writes nothing).
     pub open_items: u32,
+}
+
+impl DriverProfile {
+    /// Numeric major release (e.g., `615`, `620`, `621`) parsed from [`Self::version`].
+    pub const fn major(&self) -> u32 {
+        let bytes = self.version.as_bytes();
+        let mut i = 0usize;
+        let mut acc = 0u32;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'.' {
+                break;
+            }
+            if b.is_ascii_digit() {
+                acc = acc * 10 + (b - b'0') as u32;
+            }
+            i += 1;
+        }
+        acc
+    }
 }
 
 /// Firmware files under `/lib/firmware/` (NUL-terminated, for `request_firmware`).
@@ -66,6 +91,40 @@ pub struct Layout {
     pub gmc: Gmc,
     pub hs: HsParams,
     pub rm: RmLayout,
+    /// `_kgspCalculateFwHeapSize` inputs from `gsp_fw_heap.h` (carveout / base / reclaim / min-max).
+    pub fw_heap: FwHeap,
+    /// `GSP_OOM_REPORT_BUFFER_SIZE` (`gsp_oom_report.h`); 0 when the header is absent (615).
+    pub oom_report_bytes: u32,
+    /// `GSP_FMC_BOOT_PARAMS` sizeof/offsetof; `bytes == 0` → release has no usable R620-shaped layout.
+    pub fmc: FmcLayout,
+}
+
+/// `GSP_FMC_BOOT_PARAMS` (`gspifpub.h`) — 0-byte means the GMCAPI GB20x writer must not run.
+pub struct FmcLayout {
+    pub bytes: u32,
+    pub boot_gsp_rm_params: u32,
+    pub gsp_rm_params: u32,
+    pub gsp_rm_mem_params: u32,
+    pub gsp_tdisp_params: u32,
+}
+
+/// GSP-RM WPR heap sizing macros of one release (`gsp_fw_heap.h` / `fwHeapParam*`).
+///
+/// Chip HAL picks among these: LibOS2 (TU/GA100) vs LibOS3 carveout and min, TU10x vs GH100 base,
+/// TU10x vs GA10x ucode reclaim (0 when the release has no reclaim term, e.g. 615.71.09).
+pub struct FwHeap {
+    pub os_size_libos2: u32,
+    pub os_size_libos3_baremetal: u32,
+    pub base_rm_size_tu10x: u32,
+    pub base_rm_size_gh100: u32,
+    pub size_per_gb: u32,
+    pub client_alloc_size: u32,
+    pub ucode_reclaim_tu10x: u32,
+    pub ucode_reclaim_ga10x: u32,
+    pub libos2_min_mb: u32,
+    pub libos2_max_mb: u32,
+    pub libos3_baremetal_min_mb: u32,
+    pub libos3_baremetal_max_mb: u32,
 }
 
 /// The GSP message queues (`message_queue_cpu.c` `GspMsgQueuesInit`).
@@ -218,6 +277,36 @@ pub struct Rusd {
     pub poll_interval_default_ms: u32,
     pub poll_interval_tesla_ms: u32,
     pub poll_interval_min_ms: u32,
+    pub telemetry: RusdTelemetry,
+}
+
+/// The polled `NV00DE_SHARED_DATA` sections nvdriver's hwmon reads in GMCAPI mode (`gpu::hwmon_telemetry::
+/// sample_from_rusd`). Each section is `(offset of its lastModifiedTimestamp, sizeof)`; a section starts with its
+/// timestamp (`rusd.ts_first`, an invariant of `tools/gmc_facts.py`). Field offsets are from the buffer's start.
+pub struct RusdTelemetry {
+    /// `NV00DE_RUSD_POLL_CLOCK | _PERF | _POWER | _THERMAL`: what the sections below need GSP-RM to poll
+    pub poll_mask: u32,
+    /// `clkPublicDomainInfos`; `info[GRAPHICS]` / `info[MEMORY]` `.actualClkKHz`
+    pub clk: u32,
+    pub clk_bytes: u32,
+    pub clk_graphics_khz: u32,
+    pub clk_memory_khz: u32,
+    /// `perfCurrentPstate`; `.currentPstate` (the `NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE` value)
+    pub pstate: u32,
+    pub pstate_bytes: u32,
+    pub pstate_current: u32,
+    /// `powerLimitGpu`; `.info.enforcedmW`
+    pub power_limit: u32,
+    pub power_limit_bytes: u32,
+    pub power_limit_enforced_mw: u32,
+    /// `temperatures[RUSD_TEMPERATURE_TYPE_GPU]`; `.temperature` (`NvTemp`, signed 24.8 fixed point)
+    pub temp_gpu: u32,
+    pub temp_gpu_bytes: u32,
+    pub temp_gpu_value: u32,
+    /// `instPowerUsage`; `.info.instGpuPower` (mW)
+    pub inst_power: u32,
+    pub inst_power_bytes: u32,
+    pub inst_power_gpu_mw: u32,
 }
 
 /// Registry defaults of the release's kernel interface layer.
@@ -230,6 +319,32 @@ pub struct Defaults {
     pub timeout_us_graphics_mode: u32,
     pub timeout_us_compute_mode: u32,
 }
+
+/// How the release's nvidia-uvm services replayable faults (`kernel-open/nvidia-uvm`, read by `tools/gmc_facts.py`
+/// from the code's shape).
+pub struct UvmFaults {
+    /// A fetched fault of a fatal type is fatal also when it is a prefetch (615: `is_fatal = fault_type >= FATAL`);
+    /// false where a prefetch is never fatal (620 and later), `uvm_gpu_replayable_faults.c` `fetch_fault_buffer_entries`.
+    pub prefetch_fatal: bool,
+}
+
+// BEGIN r580_fw_heap (generated by tools/driver_profile.py from analysis/r580_fw_heap.json; do not edit)
+/// 580.178.04 `gsp_fw_heap.h` macros — the no-profile / `ga10x_gsp_rm=580` heap inputs.
+pub const R580_FW_HEAP: FwHeap = FwHeap {
+    base_rm_size_gh100: 0xe00000,
+    base_rm_size_tu10x: 0x800000,
+    client_alloc_size: 0x6000000,
+    libos2_max_mb: 0x100,
+    libos2_min_mb: 0x40,
+    libos3_baremetal_max_mb: 0x118,
+    libos3_baremetal_min_mb: 0x58,
+    os_size_libos2: 0x0,
+    os_size_libos3_baremetal: 0x1600000,
+    size_per_gb: 0x18000,
+    ucode_reclaim_ga10x: 0x0,
+    ucode_reclaim_tu10x: 0x0,
+};
+// END r580_fw_heap
 
 // BEGIN profiles (generated by tools/driver_profile.py; do not edit)
 // the compiled-in profiles, oldest first
@@ -359,20 +474,8 @@ pub fn request(value: &[u8]) -> Request {
     Request::Unknown
 }
 
-/// Byte-wise equality without `memcmp` (the kernel object may not call it).
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut i = 0;
-    while i < a.len() {
-        if a[i] != b[i] {
-            return false;
-        }
-        i += 1;
-    }
-    true
-}
+// Byte-wise equality without `memcmp` (the kernel object may not call it).
+use crate::le::idx::eq as bytes_eq;
 
 fn trim(mut s: &[u8]) -> &[u8] {
     while let [b' ' | b'\n' | b'\t' | 0, rest @ ..] = s {

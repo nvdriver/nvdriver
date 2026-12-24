@@ -3,14 +3,16 @@
 from pathlib import Path
 import stat
 import subprocess, json, hashlib, os, sys
+import tempfile
 
 R = Path(__file__).resolve().parent.parent
+SYS = Path('/sys')
 CONTROL_NODE = Path('/dev/nvidia-rsctl')
 
 
 def bindings():
     d = {}
-    pci_root = Path('/sys/bus/pci/devices')
+    pci_root = SYS / 'bus/pci/devices'
     if not pci_root.is_dir():
         raise RuntimeError(f'PCI device inventory unavailable: {pci_root} is not a directory')
     for f in pci_root.iterdir():
@@ -29,7 +31,7 @@ def main():
     if os.geteuid() != 0:
         raise SystemExit('Run with sudo; test node is root-only')
     module = R / 'kernel-open/nvidia_rs.ko'
-    module_sys = Path('/sys/module/nvidia_rs')
+    module_sys = SYS / 'module/nvidia_rs'
     if not module.is_file():
         raise SystemExit(f'Missing built kernel module: {module}')
     if module_sys.exists():
@@ -41,7 +43,7 @@ def main():
     before = bindings()
     runs = []
     loaded = False
-    staged_node = False
+    staging = None
     failure = None
     report = {
         'scope': 'Live isolated control tests with empty pci_target. No GPU binding or DMA activation.',
@@ -57,17 +59,23 @@ def main():
         report['pci_target'] = pci_target
         if pci_target != '':
             raise RuntimeError(f'expected empty pci_target parameter, got {pci_target!r}')
-        # Some hosts lack a device manager to create this dynamically numbered node.
+        device_file = SYS / 'class/misc/nvidia-rsctl/dev'
+        major, minor = map(int, device_file.read_text(encoding='ascii').strip().split(':'))
+        device = os.makedev(major, minor)
         if not CONTROL_NODE.exists():
-            device_file = module_sys.parent / 'class/misc/nvidia-rsctl/dev'
-            major, minor = map(int, device_file.read_text(encoding='utf-8').strip().split(':'))
+            # Keep a private link to the inode so udev cannot recycle it during the probes.
+            staging = tempfile.TemporaryDirectory(dir=CONTROL_NODE.parent)
+            private = Path(staging.name) / CONTROL_NODE.name
+            os.mknod(private, stat.S_IFCHR | 0o600, device)
             try:
-                os.mknod(CONTROL_NODE, stat.S_IFCHR | 0o600, os.makedev(major, minor))
+                os.link(private, CONTROL_NODE)
             except FileExistsError:
-                pass  # udev created it while we read the assigned minor.
+                pass  # udev won the race.
             else:
-                staged_node = True
                 report['staged_node'] = True
+        info = CONTROL_NODE.lstat()
+        if not stat.S_ISCHR(info.st_mode) or info.st_rdev != device:
+            raise RuntimeError(f'{CONTROL_NODE} does not match {device_file}')
         py = sys.executable
         for command in [
             [str(compat_bin)],
@@ -83,6 +91,12 @@ def main():
                 env={**os.environ, 'NV_RS_NODE': '/dev/nvidia-rsctl'},
             )
             runs.append({'command': command, 'exit_code': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr})
+            if command[-1].endswith('live_control_test.py') and r.returncode == 0:
+                indeterminate = json.loads(r.stdout).get('indeterminate', [])
+                if indeterminate:
+                    # a pass that did not certify everything: reported apart from a verified pass
+                    report['indeterminate'] = indeterminate
+                    print(f'warning: live control passed with indeterminate checks: {indeterminate}', file=sys.stderr)
             if command[-1].endswith('probe_original_software_controls_replay.py') and r.returncode == 0:
                 payload = json.loads(r.stdout)
                 out_path = R / 'reports/software-controls-rust-live.json'
@@ -92,9 +106,15 @@ def main():
     except BaseException as e:
         failure = str(e)
     finally:
-        if staged_node:
+        if staging is not None:
             try:
-                CONTROL_NODE.unlink(missing_ok=True)
+                try:
+                    if report.get('staged_node') and os.path.samestat(private.lstat(), CONTROL_NODE.lstat()):
+                        CONTROL_NODE.unlink()
+                except FileNotFoundError:
+                    pass
+                finally:
+                    staging.cleanup()
             except OSError as e:
                 cleanup_failure = f'could not remove staged {CONTROL_NODE}: {e}'
                 failure = f'{failure}; {cleanup_failure}' if failure else cleanup_failure

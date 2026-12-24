@@ -14,11 +14,15 @@
 //!
 //! The provider answers a video memory mapping with NO_MEMORY: that is what the original
 //! answers in the oracle's fixture, which has no BAR1 address space.
+use super::channel::{Engine, NoEngine};
 use super::client::UserWrites;
 use super::escape;
 use super::gpu::GpuFacts;
-use super::memory::{Backing, MappingContext, OsMemory, OsToken, VideoRegion};
+use super::memory::{
+    os_desc_prepin, Backing, MappingContext, OsDescPin, OsMemory, OsToken, VideoRegion,
+};
 use super::node::{Call, ControlNode, Step};
+use super::providers::class_db::DisplayFuse;
 use super::server::Caller;
 use super::status;
 use super::system::Gpu;
@@ -27,6 +31,53 @@ extern crate std;
 use std::{boxed::Box, collections::BTreeMap, format, string::String, vec::Vec};
 
 type Node = ControlNode<8, 256>;
+
+impl<const C: usize, const R: usize> ControlNode<C, R> {
+    /// Models the ioctl's ownership of a descriptor pin around core execution.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn execute_test_ioctl(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        call: &Call,
+        top: &mut [u8],
+        params: &mut [u8],
+        nested: &mut [u8],
+        writes: &mut UserWrites,
+    ) -> i32 {
+        let mut slot = os_desc_prepin(call.escape, top).map(|request| {
+            let (token, status) =
+                match os.lock_user_pages(request.address, request.pages, request.writable) {
+                    Ok(token) => (token, 0),
+                    Err(status) => (0, status.0),
+                };
+            OsDescPin {
+                address: request.address,
+                pages: request.pages,
+                token,
+                status,
+                writable: request.writable,
+                taken: false,
+                created_id: 0,
+            }
+        });
+        let result = self.execute_full_with_file_owner(
+            os,
+            engine,
+            call,
+            call.caller.owner,
+            top,
+            params,
+            nested,
+            writes,
+            slot.as_mut(),
+        );
+        if let Some(pin) = slot.filter(|pin| pin.token != 0 && !pin.taken) {
+            os.unlock_user_pages(pin.token, pin.pages, pin.writable);
+        }
+        result
+    }
+}
 
 fn hex(text: &str) -> Vec<u8> {
     if text == "-" {
@@ -53,6 +104,7 @@ struct Recorder {
     events: Vec<String>,
     flushes: usize,
     context_status: u32,
+    page_tables: bool,
     lock_status: u32,
 }
 
@@ -93,6 +145,11 @@ impl OsMemory for Recorder {
         self.events
             .push(format!("os kernel-map {pages:x} 0 0 {size:x}"));
         Ok(())
+    }
+    fn page_structs(&mut self, pages: OsToken, out: u64, max: u32) -> Result<u32, NvStatus> {
+        self.events
+            .push(format!("os page-structs {pages:x} {out:x} {max:x}"));
+        Ok(max.min((self.bytes[&pages] >> 12) as u32))
     }
     fn kernel_map_va(
         &mut self,
@@ -214,6 +271,9 @@ impl OsMemory for Recorder {
             .push(format!("os unregister-user-pages {pages:x} {count:x}"));
     }
     fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> NvStatus {
+        if self.page_tables {
+            return status::OK;
+        }
         // The oracle's fixture has no page-level pools: the original answers this.
         status::INSUFFICIENT_RESOURCES
     }
@@ -268,7 +328,15 @@ fn run(
         Step::Finish(result) => result,
         Step::Copy { len, .. } => {
             params.resize(params.len().max(len), 0);
-            node.execute_with(os, call, &mut top, &mut params[..len], &mut writes)
+            node.execute_test_ioctl(
+                os,
+                &mut NoEngine,
+                call,
+                &mut top,
+                &mut params[..len],
+                &mut [],
+                &mut writes,
+            )
         }
     };
     (result, top)
@@ -518,8 +586,6 @@ fn original_memory_record() {
 /// must produce a kernel mapping (and its address), never a user mapping plus mmap context.
 #[test]
 fn kernel_client_allocates_and_kernel_maps_system_memory() {
-    use super::channel::NoEngine;
-
     fn run_kernel(
         node: &mut Node,
         os: &mut Recorder,
@@ -550,6 +616,9 @@ fn kernel_client_allocates_and_kernel_maps_system_memory() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100()).unwrap();
     node.gpu_open(0).unwrap();
+    // Display (NISO) memory needs a GPU whose display engine is not fused off.
+    let gpu = v100().card.gpu_id;
+    node.gpus.facts_mut(gpu).unwrap().display_fuse = Some(DisplayFuse { jtag: 8, fuse: 0 });
     let mut os = Recorder::default();
     let who = Caller {
         owner: 0x4d4f_4445_5345_5400,
@@ -614,6 +683,62 @@ fn kernel_client_allocates_and_kernel_maps_system_memory() {
     assert_eq!((rc, word(&top, 0x28)), (0, status::OK.0));
     let memory = word(&top, 8);
     assert_ne!(memory, 0);
+
+    // `nvKmsKapiAllocateSystemMemory` for an offscreen surface: OS32 flags NO_SCANOUT, attr WRITE_COMBINE |
+    // NONCONTIGUOUS | PCI | BLOCK_LINEAR. The attributes stand as sent: the pages are not contiguous.
+    let mut surface = mem_params.to_vec();
+    surface[8..12].copy_from_slice(&0x1000u32.to_le_bytes());
+    surface[0x18..0x1c].copy_from_slice(&0x4a02_0000u32.to_le_bytes());
+    surface[0x1c..0x20].copy_from_slice(&8u32.to_le_bytes());
+    surface[0x40..0x48].copy_from_slice(&0xf0_0000u64.to_le_bytes());
+    let (rc, top) = run_kernel(&mut node, &mut os, &alloc_call, &mem, &mut surface);
+    assert_eq!((rc, word(&top, 0x28)), (0, status::OK.0));
+    assert_eq!(
+        os.events.last().unwrap(),
+        "os alloc-pages f00 1000 0 2 1 0 ffffffff = 1"
+    );
+
+    // `GetMemoryPages` (nvkms-kapi.c) of that surface: the page count, then the page list.
+    let surface = word(&top, 8);
+    let mut control = |caller, cmd: u32, params: &mut Vec<u8>| {
+        let mut top = [0u8; 0x20];
+        top[0..4].copy_from_slice(&client.to_le_bytes());
+        top[4..8].copy_from_slice(&surface.to_le_bytes());
+        top[8..12].copy_from_slice(&cmd.to_le_bytes());
+        top[16..24].copy_from_slice(&1u64.to_le_bytes());
+        top[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
+        let call = Call {
+            caller,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        let (rc, top) = run_kernel(&mut node, &mut os, &call, &top, params);
+        assert_eq!(rc, 0);
+        word(&top, 28)
+    };
+    let mut count = [0u8; 4].to_vec();
+    assert_eq!(control(who, 0x3e_0102, &mut count), status::OK.0);
+    assert_eq!(word(&count, 0), 0xf00);
+    let mut list = [0u8; 16].to_vec();
+    list[8..12].copy_from_slice(&0x1000u32.to_le_bytes());
+    assert_eq!(
+        control(who, 0x3e_0103, &mut list),
+        status::INVALID_ARGUMENT.0
+    );
+    list[0..8].copy_from_slice(&0xffff_8880_0000_0000u64.to_le_bytes());
+    assert_eq!(control(who, 0x3e_0103, &mut list), status::OK.0);
+    assert_eq!(word(&list, 8), 0xf00);
+    assert_eq!(
+        os.events.last().unwrap(),
+        "os page-structs 1 ffff888000000000 1000"
+    );
+    // Both store through or describe kernel memory: not even an administrator's process may call them.
+    for cmd in [0x3e_0102, 0x3e_0103] {
+        let method = crate::rmapi::server::control_info(cmd).unwrap();
+        assert!(method
+            .caller_check(crate::rmapi::control_access::PrivLevel::of_user(true))
+            .is_err());
+    }
 
     // RM_MAP_MEMORY (NVOS33, 0x38) through the kernel entry point: offset 0,
     // length 0x1000, no descriptor (there is no file to attach a context to).
@@ -683,46 +808,6 @@ fn kernel_client_allocates_and_kernel_maps_system_memory() {
     );
 }
 
-/// `_nv015907rm` makes the class-0x3e constructor derive the attribute words from the
-/// request flags (`_nv000741rm`); the kernel display client leaves them as 0xaa000000 /
-/// 0x10008, which the constructor overwrites.
-#[test]
-fn derive_attrs_matches_the_memory_class_constructor() {
-    let mut block = [0u8; 128];
-    block[0x18..0x1c].copy_from_slice(&0xaa00_0000u32.to_le_bytes());
-    block[0x1c..0x20].copy_from_slice(&0x1_0008u32.to_le_bytes());
-    assert_eq!(super::memory::derive_attrs(&mut block, 0x3e, 0), Ok(()));
-    // flags 0: LOCATION system, contiguous (LOCATION_HINT 0), cached coherency,
-    // attr2 = GPU_CACHEABLE bit 3.
-    assert_eq!(word(&block, 24), 0x1200_0000);
-    assert_eq!(word(&block, 28), 8);
-    assert_eq!(word(&block, 8), 0);
-
-    // CACHE_TYPE 1 (bit 12), LOCATION_HINT non-zero (bit 4), bit 27: attr keeps LOCATION
-    // system and turns non-contiguous/uncached; attr2 keeps bit 3 and adds 31.
-    assert_eq!(
-        super::memory::derive_attrs(&mut block, 0x3e, (1 << 12) | (1 << 4) | 0x800_0000),
-        Ok(())
-    );
-    assert_eq!(word(&block, 24), (1 << 25) | (1 << 27) | (1 << 29));
-    assert_eq!(word(&block, 28), 8 | 0x8000_0000);
-
-    // A video class is framebuffer memory (LOCATION 0); MAXIMIZE (0x80000) rewrites the
-    // request flags to 0x2000000, as the constructor does.
-    assert_eq!(
-        super::memory::derive_attrs(&mut block, 0x40, 0x8_0000),
-        Ok(())
-    );
-    assert_eq!(word(&block, 24) & (3 << 25), 0);
-    assert_eq!(word(&block, 8), 0x200_0000);
-
-    // CACHE_TYPE 6 does not exist.
-    assert_eq!(
-        super::memory::derive_attrs(&mut block, 0x3e, 6 << 12),
-        Err(status::INVALID_FLAGS)
-    );
-}
-
 /// RUSD (`rmapi::rusd`): every `0xde` object of a GPU with a buffer maps that one buffer (no pages of its own),
 /// `sizeof(NV00DE_SHARED_DATA)` long and read-only whatever the caller asked; freeing the objects keeps it, the
 /// GPU's release frees it. A GPU without a buffer keeps the per-object zeroed pages.
@@ -787,8 +872,11 @@ fn rusd_objects_share_the_gpus_read_only_buffer() {
     };
     // the GPU's buffer: made once
     os.events.clear();
-    let buffer = node.rusd_buffer(&mut os, 0xb300, false).unwrap();
-    assert_eq!(node.rusd_buffer(&mut os, 0xb300, false).unwrap(), buffer);
+    let buffer = node.rusd_buffer(&mut os, 0xb300, false, false).unwrap();
+    assert_eq!(
+        node.rusd_buffer(&mut os, 0xb300, false, false).unwrap(),
+        buffer
+    );
     assert_eq!(
         os.events,
         [format!(
@@ -840,6 +928,48 @@ fn rusd_objects_share_the_gpus_read_only_buffer() {
         "{}",
         mapped[1]
     );
+    // Regular 0x3e system memory mapped read-only (flags=1) passes 1 to user_map and 3 to add_context
+    // per stock 580.178.04 rm_create_mmap_context (`_nv054155rm`: `MEMDESC_FLAGS_USER_READ_ONLY ? 1 : 3`).
+    let mut sys_params = [0u8; crate::rmapi::memory::PARAMS];
+    sys_params[0..4].copy_from_slice(&client.to_le_bytes());
+    sys_params[0x08..0x0c].copy_from_slice(&0xc001u32.to_le_bytes());
+    sys_params[0x18..0x1c].copy_from_slice(&0x3a00_0000u32.to_le_bytes());
+    sys_params[0x40..0x48].copy_from_slice(&0x5000u64.to_le_bytes());
+    let mut sys_req = [0u8; 48];
+    sys_req[0..4].copy_from_slice(&client.to_le_bytes());
+    sys_req[4..8].copy_from_slice(&device.to_le_bytes());
+    sys_req[8..12].copy_from_slice(&0x5500_003eu32.to_le_bytes());
+    sys_req[12..16].copy_from_slice(&crate::rmapi::memory::CLASS_SYSTEM.to_le_bytes());
+    sys_req[16..24].copy_from_slice(&1u64.to_le_bytes());
+    let (sys_rc, sys_top) = run(
+        &mut node,
+        &mut os,
+        &call(escape::RM_ALLOC),
+        &sys_req,
+        &mut sys_params.to_vec(),
+    );
+    assert_eq!((sys_rc, word(&sys_top, 40)), (0, 0));
+    let mut sys_map = [0u8; 0x38];
+    sys_map[0..4].copy_from_slice(&client.to_le_bytes());
+    sys_map[4..8].copy_from_slice(&device.to_le_bytes());
+    sys_map[8..12].copy_from_slice(&0x5500_003eu32.to_le_bytes());
+    sys_map[24..32].copy_from_slice(&0x5000u64.to_le_bytes());
+    sys_map[44..48].copy_from_slice(&1u32.to_le_bytes()); // NVOS33_FLAGS_ACCESS_READ_ONLY
+    sys_map[48..52].copy_from_slice(&10u32.to_le_bytes());
+    os.events.clear();
+    let (sm_rc, sm_top) = run(
+        &mut node,
+        &mut os,
+        &call(escape::RM_MAP_MEMORY),
+        &sys_map,
+        &mut Vec::new(),
+    );
+    assert_eq!((sm_rc, word(&sm_top, 40)), (0, 0));
+    assert!(os.events.iter().any(|e| e.contains(" 5000 1 =")));
+    assert!(os
+        .events
+        .iter()
+        .any(|e| e.starts_with("os context ctl a 3 ")));
     // the object with pages of its own maps read-only as well (every 0xde object, #702)
     map[8..12].copy_from_slice(&own.to_le_bytes());
     os.events.clear();
@@ -882,7 +1012,7 @@ fn rusd_objects_share_the_gpus_read_only_buffer() {
     node.rusd_release(&mut os, 0xb300, false);
     assert_eq!(node.classes.rusd.buffer(0xb300), None);
     os.events.clear();
-    let again = node.rusd_buffer(&mut os, 0xb300, true).unwrap();
+    let again = node.rusd_buffer(&mut os, 0xb300, true, false).unwrap();
     assert_eq!(
         node.classes
             .rusd
@@ -898,4 +1028,301 @@ fn rusd_objects_share_the_gpus_read_only_buffer() {
         os.events,
         [format!("os free-pages {:x} 1 1 0", again.pages)]
     );
+}
+
+/// RUSD under GSP-RM 580 (`rusd::Buffer::shadow`): the GPU's buffer is two pages (GSP-RM writes the second), and a
+/// `0xde` object maps the first, the 620-layout shadow, `sizeof(NV00DE_SHARED_DATA)` of 620.73.04 long, only for a
+/// file that negotiated R620 userspace. 580 userspace keeps pages of its own (no RUSD data, as before).
+#[test]
+fn rusd_shadow_buffer_is_mapped_by_r620_userspace_only() {
+    use super::rusd;
+    use nv_rs_abi::{RmApiVersion, Wire};
+    let mut node = Box::new(Node::new());
+    let mut os = Recorder::default();
+    node.configure_version_for_test(false, true, b"580.178.04");
+    node.gpus.add(v100()).unwrap();
+    node.gpu_open(0).unwrap();
+    let word = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let call = |owner: u64, escape| Call {
+        caller: Caller {
+            owner,
+            pid: 0,
+            admin: false,
+            gpu_access: 1,
+            pinned: false,
+        },
+        escape,
+        control_node: true,
+    };
+    let (r620, r580) = (0x6200u64, 0x5800u64);
+    for (owner, text) in [(r620, &b"620.73.04"[..]), (r580, &b"580.178.04"[..])] {
+        let mut version_string = [0u8; 64];
+        version_string[..text.len()].copy_from_slice(text);
+        let mut buf = [0u8; 72];
+        RmApiVersion {
+            cmd: 0,
+            reply: 0,
+            version_string,
+        }
+        .encode(&mut buf)
+        .unwrap();
+        let (result, _) = run(
+            &mut node,
+            &mut os,
+            &call(owner, super::system::ESC_CHECK_VERSION_STR),
+            &buf,
+            &mut Vec::new(),
+        );
+        assert_eq!(result, 0);
+    }
+    let buffer = node.rusd_buffer(&mut os, 0xb300, false, true).unwrap();
+    assert!(buffer.shadow);
+    assert!(os.events.iter().any(|e| e.starts_with("os alloc-pages 2 ")));
+    // a buffer of the other kind is not handed out for the GPU
+    assert_eq!(
+        node.rusd_buffer(&mut os, 0xb300, false, false),
+        Err(status::INVALID_STATE)
+    );
+    let mut objects = Vec::new();
+    for owner in [r620, r580] {
+        let (result, top) = run(
+            &mut node,
+            &mut os,
+            &call(owner, escape::RM_ALLOC),
+            &[0u8; 0x30],
+            &mut Vec::new(),
+        );
+        assert_eq!((result, word(&top, 40)), (0, 0));
+        let client = word(&top, 8);
+        let mut alloc = |parent: u32, class: u32, params: &[u8]| {
+            let mut request = [0u8; 0x30];
+            request[0..4].copy_from_slice(&client.to_le_bytes());
+            request[4..8].copy_from_slice(&parent.to_le_bytes());
+            request[12..16].copy_from_slice(&class.to_le_bytes());
+            request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            let (result, top) = run(
+                &mut node,
+                &mut os,
+                &call(owner, escape::RM_ALLOC),
+                &request,
+                &mut params.to_vec(),
+            );
+            assert_eq!((result, word(&top, 40)), (0, 0));
+            word(&top, 8)
+        };
+        let mut device = [0u8; 56];
+        device[4..8].copy_from_slice(&client.to_le_bytes());
+        device[48] = 2;
+        let device = alloc(client, 0x80, &device);
+        let subdevice = alloc(device, 0x2080, &[0; 4]);
+        objects.push((client, alloc(subdevice, rusd::CLASS, &[0; 8])));
+    }
+    let (r620_object, r580_object) = (objects[0], objects[1]);
+    let object = node
+        .classes
+        .memory
+        .find(r620_object.0, r620_object.1)
+        .unwrap();
+    assert_eq!(object.size, 0xc70);
+    assert!(matches!(object.backing, Backing::System { pages, .. } if pages == buffer.pages));
+    assert_eq!(
+        node.classes.rusd.object_gpu(r620_object.0, r620_object.1),
+        Some(0xb300)
+    );
+    assert_eq!(node.classes.rusd.mapped_shadows().count(), 1);
+    let object = node
+        .classes
+        .memory
+        .find(r580_object.0, r580_object.1)
+        .unwrap();
+    assert!(!matches!(object.backing, Backing::System { pages, .. } if pages == buffer.pages));
+    assert_eq!(
+        node.classes.rusd.object_gpu(r580_object.0, r580_object.1),
+        None
+    );
+    assert!(!node.classes.rusd.r620_caller);
+}
+
+/// `NVOS32_FUNCTION_ALLOC_SIZE` requests of the 620.73.04 GL, Vulkan and GBM libraries and the replies of the stock
+/// driver on a TU104 (ioctl captures). The offset of video and virtual memory depends on what else is allocated, so
+/// it is not compared.
+#[test]
+fn vid_heap_replies_match_the_stock_capture() {
+    const VA: (u64, u64) = (0x400_0000, 0xdf_ffff_ffff);
+    const ANY: (u64, u64) = (0, u64::MAX);
+    // type, flags, attr, attr2, size, alignment, range -> attr, format, attr2, size
+    #[rustfmt::skip]
+    let recorded = [
+        // System memory: GENERIC_MEMORY (6), although every request asks for FORMAT_PITCH.
+        (0, 0x8000, 0x0a00_0000, 0, 0x1000u64, 0u64, (0, 0), 0x0a80_0000, 6, 0x9, 0x1000u64),
+        (0, 0xc100, 0x0208_0004, 0x4_0004, 0x1fa_4000, 0x1000, (0, 0), 0x0a88_0004, 6, 0x4_0005, 0x1fa_4000),
+        (0, 0x400d, 0x4200_0000, 0x8, 0x2_0000, 0, ANY, 0x4a80_0000, 6, 0x9, 0x2_0000),
+        (0, 0x400d, 0x2200_0000, 0x8, 0x1_2180, 0, ANY, 0x2a80_0000, 6, 0x9, 0x1_3000),
+        // Video memory: plain, compressed color, compressed and plain depth.
+        (0, 0xc100, 0x000a_0004, 0x4_0004, 0x1fe_0000, 0x1000, (0, 0), 0x118a_0004, 6, 0x14_0005, 0x200_0000),
+        (0, 0xc10d, 0x0100_2000, 0x4, 0x1_0000, 0x1_0000, ANY, 0x1100_1000, 8, 0x6, 0x1_0000),
+        (1, 0xc000, 0x0022_2004, 0x4, 0x7_2000, 0, (0, 0), 0x1122_1004, 0xc, 0x6, 0x8_0000),
+        (1, 0xc000, 0x000a_0004, 0x4, 0x200, 0, (0, 0), 0x110a_0004, 3, 0x5, 0x1_0000),
+        // Virtual memory: COMPR (attr 13:12) stays as sent, ANY (2) and REQUIRED (1).
+        (0, 0xa_0000, 0x4a80_0000, 0x9, 0x2_0000, 0, VA, 0x5680_0000, 6, 0x9, 0x2_0000),
+        (2, 0x40a_c10d, 0x0102_2004, 0x4, 0x1_0000, 0x1_0000, VA, 0x1702_2004, 8, 0x5, 0x1_0000),
+        (0, 0xa_0100, 0x1100_1000, 0x6, 0x1_0000, 0x1_0000, VA, 0x1700_1000, 8, 0x5, 0x1_0000),
+        (0, 0xa_0000, 0x1182_1005, 0x10_0006, 0xa0_0000, 0, VA, 0x1782_1005, 8, 0x10_0005, 0xa0_0000),
+    ];
+    let (mut node, who, client) = tu104_node();
+    for (kind, flags, attr, attr2, size, align, range, out_attr, format, out_attr2, out_size) in
+        recorded
+    {
+        let mut request = [0u8; 0xb8];
+        for (at, value) in [
+            (8, 2u32),
+            (0x28, 0x474c_0000), // owner
+            (0x30, kind),
+            (0x34, flags & !0x4000), // no handle of its own: the server picks one
+            (0x38, attr),
+            (0x90, attr2),
+        ] {
+            request[at..at + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        for (at, value) in [
+            (0x58, size),
+            (0x60, align),
+            (0x80, range.0),
+            (0x88, range.1),
+        ] {
+            request[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut expected = request;
+        for (at, value) in [
+            (0x38, out_attr),
+            (0x3c, format),
+            (0x48, 256), // partitionStride
+            (0x90, out_attr2),
+        ] {
+            expected[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+        }
+        expected[0x58..0x60].copy_from_slice(&out_size.to_le_bytes());
+        expected[0x70..0x78].copy_from_slice(&(out_size - 1).to_le_bytes());
+
+        let mut reply = vid_heap(&mut node, who, client, &request);
+        let system = flags & 0x8_0000 == 0 && attr >> 25 & 3 == 1;
+        if system {
+            assert_eq!(reply[0x68..0x70], [0; 8], "attr {attr:#x}: offset");
+        }
+        reply[0x68..0x70].fill(0);
+        assert_eq!(word(&reply, 0x14), 0, "attr {attr:#x}: status");
+        assert_eq!(
+            reply[0x30..],
+            expected[0x30..],
+            "type {kind} flags {flags:#x} attr {attr:#x}"
+        );
+    }
+}
+
+/// `memmgrChooseKind_TU102` (580.178.04 and 620.73.04, read, not recorded) knows no kind for three memory types.
+#[test]
+fn types_without_a_kind_reply_the_invalid_kind_uncompressed() {
+    let (mut node, who, client) = tu104_node();
+    // system memory; video memory with 64 KiB pages and COMPR_ANY; with 4 KiB pages and COMPR_REQUIRED, which
+    // `memmgrAllocHal_GM107` refuses for a type with a compressible kind; and the status for VIDEO (3)
+    for (attr, video) in [
+        (0x0a00_0000u32, 0),
+        (0x0100_2000, 0),
+        (0x0080_1000, status::NOT_SUPPORTED.0),
+    ] {
+        for (kind, format) in [(4u32, 7), (7, 7), (9, 7), (3, 0)] {
+            let mut request = [0u8; 0xb8];
+            for (at, value) in [
+                (8, 2),
+                (0x28, 0x474c_0000),
+                (0x30, kind),
+                (0x34, 0x8000),
+                (0x38, attr),
+            ] {
+                request[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+            }
+            request[0x58..0x60].copy_from_slice(&0x1_0000u64.to_le_bytes());
+            let reply = vid_heap(&mut node, who, client, &request);
+            let expected = if format != 0 { 0 } else { video };
+            assert_eq!(
+                word(&reply, 0x14),
+                expected,
+                "type {kind} attr {attr:#x}: status"
+            );
+            if format != 0 {
+                assert_eq!(word(&reply, 0x3c), format, "type {kind} attr {attr:#x}");
+                assert_eq!(
+                    word(&reply, 0x38) >> 12 & 3,
+                    0,
+                    "type {kind} attr {attr:#x}: COMPR"
+                );
+            } else {
+                assert_ne!(word(&reply, 0x3c), 7, "VIDEO has a kind, attr {attr:#x}");
+            }
+        }
+    }
+}
+
+/// A TU104 with 7.5 GiB of client video memory, a client of it and its device, handle 0x101.
+fn tu104_node() -> (Box<Node>, Caller, u32) {
+    let mut node = Box::new(Node::new());
+    let mut gpu = v100();
+    let mut facts = GpuFacts::new(0x1640_00a1, 0x1e87_10de, 0x1e87_10de, 0xa1);
+    facts.video = Some(VideoRegion {
+        base: 0x80_0000,
+        last: 0x1_dfff_ffff,
+    });
+    gpu.facts = Some(facts);
+    node.gpus.add(gpu).unwrap();
+    node.gpu_open(0).unwrap();
+    let who = Caller {
+        owner: 0x1001,
+        pid: 0,
+        admin: false,
+        gpu_access: 1,
+        pinned: false,
+    };
+    let call = Call {
+        caller: who,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let mut os = Recorder::default();
+    let (rc, top) = run(&mut node, &mut os, &call, &[0; 0x30], &mut Vec::new());
+    assert_eq!((rc, word(&top, 40)), (0, 0));
+    let client = word(&top, 8);
+    let mut request = [0u8; 0x30];
+    for (at, value) in [
+        (0, client),
+        (4, client),
+        (8, 0x101),
+        (12, 0x80),
+        (16, 0x1000),
+    ] {
+        request[at..at + 4].copy_from_slice(&u32::to_le_bytes(value));
+    }
+    let mut params = std::vec![0u8; 56];
+    params[4..8].copy_from_slice(&client.to_le_bytes());
+    let (rc, top) = run(&mut node, &mut os, &call, &request, &mut params);
+    assert_eq!((rc, word(&top, 40)), (0, 0));
+    (node, who, client)
+}
+
+/// The reply to an `NVOS32_PARAMETERS` block, sent by `client` for its device 0x101.
+fn vid_heap(node: &mut Node, who: Caller, client: u32, request: &[u8]) -> Vec<u8> {
+    let mut top = request.to_vec();
+    top[0..4].copy_from_slice(&client.to_le_bytes());
+    top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+    let call = Call {
+        caller: who,
+        escape: escape::RM_VID_HEAP_CONTROL,
+        control_node: true,
+    };
+    let mut os = Recorder {
+        page_tables: true,
+        ..Default::default()
+    };
+    let (rc, reply) = run(node, &mut os, &call, &top, &mut Vec::new());
+    assert_eq!(rc, 0);
+    reply
 }

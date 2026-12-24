@@ -1,5 +1,7 @@
 use super::*;
-use crate::rmapi::mem_mapper::{classify_mm_map_result, MemMapperNode, MemMapperQueue};
+use crate::rmapi::mem_mapper::{
+    classify_mm_map_result, MemMapperNode, MemMapperPoolState, MemMapperQueue,
+};
 use crate::rmapi::node::MemMapperMapPin;
 use nv_rs_abi::NvStatus;
 
@@ -328,6 +330,7 @@ fn mem_mapper_admission_rejects_orphan_quarantined_ranges() {
                 },
             },
             p2p: 0,
+            device_read_only: false,
             duped: false,
         })
         .unwrap();
@@ -370,7 +373,7 @@ fn mem_mapper_sync_timeout_aborts_fifo_and_transfers_unconfirmed_rollback_pin() 
         let pin = f.admit(f.client, DMA, VA, PHYS).unwrap();
         let mut queue = MemMapperQueue::with_max_size(2);
         let mut pool = [MemMapperNode::EMPTY; 2];
-        let mut pending = 0;
+        let mut pending = MemMapperPoolState::default();
         for op_type in [1, 4] {
             assert!(queue.push(&mut pool, &mut pending, MemMapperNode {
                 op_type,
@@ -393,7 +396,7 @@ fn mem_mapper_sync_timeout_aborts_fifo_and_transfers_unconfirmed_rollback_pin() 
         assert!(!queue.apply_op_outcome(&mut pool, &mut pending, result));
         assert_eq!(queue.failed_status, status::TIMEOUT.0);
         assert!(queue.peek(&pool).is_none());
-        assert_eq!(pending, 0);
+        assert_eq!(pending.pending, 0);
         assert_eq!(f.node.classes.memory.export_pin_count(), usize::from(!rollback_confirmed));
         assert_eq!(f.os.freed_pages.contains(&pages), rollback_confirmed);
         assert!(f.engine.unmap_space_ids.is_empty());
@@ -576,8 +579,14 @@ fn round18_mem_mapper_map_rejects_reused_backing_and_context_dma_handles() {
         f.node.classes.stamp_mem_mapper_op(f.client, 0, op);
         assert_eq!(f.node.classes.verify_mem_mapper_op(f.client, 0, op), Ok(()));
     }
+    // Freeing the memory destroys the context DMA naming it (a dependant, as in
+    // `ctxdmaConstruct`); its handle stays invalidated until freed. Both handles allocated
+    // again are new objects.
     f.free(f.device, PHYS);
+    assert!(f.node.classes.find(f.client, ctx).is_none());
+    f.free(f.client, ctx);
     f.sysmem(PHYS);
+    f.alloc(f.client, ctx, 0x2, &mut ctx_params);
     for op in &mut ops {
         assert_eq!(
             f.node.classes.verify_mem_mapper_op(f.client, 0, op),

@@ -63,7 +63,8 @@
 //! mappings beyond the first 8 MiB of the space, a mapping made after another
 //! one was removed while the space is still in use, more than four mappings,
 //! system memory at or above 2^47.
-use crate::mmu::bar2_setup::{self, Plan};
+use crate::mmu::bar2_setup::{self, entry_offset, status, Plan};
+use core::sync::atomic::{AtomicU64, Ordering};
 use nv_rs_abi::NvStatus;
 
 const PAGE: u64 = 0x1000;
@@ -147,6 +148,28 @@ struct Pending {
     va: u64,
 }
 
+/// Identity of one CPU surface mapping for guarded host access.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SurfaceClaim(u64);
+
+// Claims can outlive reconstruction of a Space at the same address.
+static NEXT_SURFACE_CLAIM: AtomicU64 = AtomicU64::new(1);
+
+impl SurfaceClaim {
+    fn allocate(next: &AtomicU64) -> Option<Self> {
+        next.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+            .ok()
+            .map(Self)
+    }
+}
+
+#[derive(Debug)]
+enum SurfaceAccess {
+    Unclaimed,
+    Claimed(SurfaceClaim),
+    Revoked,
+}
+
 /// The PMU address space and what is mapped through BAR2 for it. About 300
 /// bytes; no part of it is larger than a few words.
 #[derive(Debug)]
@@ -163,21 +186,12 @@ pub struct Space {
     /// The surface: framebuffer address, bytes, and its CPU mapping.
     surface: Option<(u64, u64)>,
     surface_cpu: Option<u32>,
+    surface_access: SurfaceAccess,
     pending: Option<Pending>,
     /// A piece of the surface while it is filled.
     piece: Option<(u32, u32)>,
     removed: bool,
     failed: bool,
-}
-
-fn status(error: bar2_setup::Error) -> NvStatus {
-    match error {
-        bar2_setup::Error::Register(status)
-        | bar2_setup::Error::Wait(_, status)
-        | bar2_setup::Error::Cache(status) => status,
-        bar2_setup::Error::Timeout(_) => bar2_setup::TIMEOUT,
-        _ => NvStatus::INVALID_ARGUMENT,
-    }
 }
 
 fn pages(bytes: u64) -> u64 {
@@ -218,6 +232,7 @@ impl Space {
             ranges: [None; MAPPINGS],
             surface: None,
             surface_cpu: None,
+            surface_access: SurfaceAccess::Unclaimed,
             pending: None,
             piece: None,
             removed: false,
@@ -228,6 +243,36 @@ impl Space {
     /// BAR2 offset of the surface's CPU mapping.
     pub fn surface_offset(&self) -> Option<u32> {
         self.surface_cpu
+    }
+
+    /// Acquire a claim for the current CPU mapping. Repeated acquisition
+    /// returns the same claim. Revocation lasts until descriptor release.
+    pub fn claim_surface(&mut self) -> Option<SurfaceClaim> {
+        self.surface_offset()?;
+        match self.surface_access {
+            SurfaceAccess::Claimed(claim) => Some(claim),
+            SurfaceAccess::Revoked => None,
+            SurfaceAccess::Unclaimed => {
+                let claim = SurfaceClaim::allocate(&NEXT_SURFACE_CLAIM)?;
+                self.surface_access = SurfaceAccess::Claimed(claim);
+                Some(claim)
+            }
+        }
+    }
+
+    /// Resolve a claim while holding the same lock as teardown, through
+    /// the bounded BAR2 access. The claim only identifies the mapping.
+    pub fn claimed_surface_offset(&self, claim: SurfaceClaim) -> Option<u32> {
+        match self.surface_access {
+            SurfaceAccess::Claimed(current) if claim == current => self.surface_offset(),
+            _ => None,
+        }
+    }
+
+    /// Revoke guarded host access before detach. Leave the mapping usable
+    /// through the existing offset lookup for the management command.
+    pub fn revoke_surface_claims(&mut self) {
+        self.surface_access = SurfaceAccess::Revoked;
     }
 
     /// Framebuffer address of the root directory while the space has one.
@@ -380,18 +425,6 @@ impl Space {
         Ok(Ok(Level { address, bar2 }))
     }
 
-    /// Byte offset of the entry of `va` in a level: 0 the root, 1 and 2 the
-    /// directories of 8-byte entries, 3 the dual directory, 4 a page table.
-    fn index(level: usize, va: u64) -> u32 {
-        (match level {
-            0 => (va >> 47 & 3) * 8,
-            1 => (va >> 38 & 0x1ff) * 8,
-            2 => (va >> 29 & 0x1ff) * 8,
-            3 => (va >> 21 & 0xff) * 16,
-            _ => (va >> 12 & 0x1ff) * 8,
-        }) as u32
-    }
-
     fn table(&self, index: usize) -> Result<Table, NvStatus> {
         self.tables
             .get(index)
@@ -515,7 +548,7 @@ impl Space {
             self.upper[index] = Some(level);
             let parent = self.upper[index - 1].ok_or(NvStatus::INVALID_ARGUMENT)?;
             io.bar2_copy_to(
-                parent.bar2 + Self::index(index - 1, va),
+                parent.bar2 + entry_offset(index - 1, va),
                 &bar2_setup::directory_pointer(level.address).to_le_bytes(),
             )?;
             Self::unmap_kept(io, plan)?;
@@ -537,7 +570,7 @@ impl Space {
                 *destination = core::hint::black_box(source);
             }
             let first = VA_START + ((table as u64) << 21);
-            io.bar2_copy_to(directory.bar2 + Self::index(UPPER - 1, first), &entry)?;
+            io.bar2_copy_to(directory.bar2 + entry_offset(UPPER - 1, first), &entry)?;
             Self::unmap_kept(io, plan)?;
         }
         Ok(Ok(()))
@@ -561,7 +594,7 @@ impl Space {
             while page < count && Self::table_of(va + page * PAGE) == index {
                 let entry = page_entry(memory, address + page * PAGE)?;
                 io.bar2_copy_to(
-                    table.level.bar2 + Self::index(UPPER, va + page * PAGE),
+                    table.level.bar2 + entry_offset(UPPER, va + page * PAGE),
                     &entry.to_le_bytes(),
                 )?;
                 table.used += 1;
@@ -686,6 +719,7 @@ impl Space {
         if self.surface_cpu.is_none() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
+        self.revoke_surface_claims();
         io.write_combine_flush();
         Ok(())
     }
@@ -722,6 +756,11 @@ impl Space {
             .position(|range| range.is_some_and(|range| range.va == va))
             .ok_or(NvStatus::INVALID_ARGUMENT)?;
         let range = self.ranges[slot].ok_or(NvStatus::INVALID_ARGUMENT)?;
+        // The surface is the first VA range. Revoke before any removal I/O
+        // so a partially failed unmap cannot leave a usable host claim.
+        if va == VA_START {
+            self.revoke_surface_claims();
+        }
         let (first, last) = (
             Self::table_of(va),
             Self::table_of(va + range.pages * PAGE - 1),
@@ -737,7 +776,7 @@ impl Space {
                 let table = self.table(index)?;
                 let (start, count) = part(index);
                 io.bar2_fill(
-                    table.level.bar2 + Self::index(UPPER, start),
+                    table.level.bar2 + entry_offset(UPPER, start),
                     0,
                     (count * 8) as u32,
                 )?;
@@ -754,7 +793,7 @@ impl Space {
                     io,
                     plan,
                     directory,
-                    Self::index(UPPER - 1, start),
+                    entry_offset(UPPER - 1, start),
                     16,
                     table.level,
                 )?;
@@ -774,7 +813,7 @@ impl Space {
         for index in (1..UPPER).rev() {
             let level = self.upper[index].ok_or(NvStatus::INVALID_ARGUMENT)?;
             let parent = self.upper[index - 1].ok_or(NvStatus::INVALID_ARGUMENT)?;
-            Self::drop_level(io, plan, parent, Self::index(index - 1, va), 8, level)?;
+            Self::drop_level(io, plan, parent, entry_offset(index - 1, va), 8, level)?;
             self.upper[index] = None;
         }
         self.instance_block_init(io, plan)?;
@@ -801,6 +840,7 @@ impl Space {
         }
         self.surface = None;
         self.surface_cpu = None;
+        self.surface_access = SurfaceAccess::Unclaimed;
         self.instance = None;
         Ok(())
     }

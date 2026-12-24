@@ -1,6 +1,8 @@
 ROOT := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 include $(ROOT)/version.mk
 include $(ROOT)/utils.mk
+# TARGET_STOCK_ABI=580|620|<release> (or NV_RS_TARGET_STOCK_ABI) selects the stock release the bridge checks conform to.
+TARGET_STOCK_ABI_ARG := $(if $(TARGET_STOCK_ABI),--target-stock-abi $(TARGET_STOCK_ABI))
 .PHONY: all modules uvm-bridge modeset-bridge modules_install clean help
 all: modules
 modules:
@@ -12,10 +14,19 @@ modules:
 		python3 tools/check_kernel_module.py
 uvm-bridge: modules
 	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/uvm_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
-	cd $(ROOT) && python3 tools/check_uvm_symbol_conformance.py $(UVM_CONFORMANCE_ARGS)
+	cd $(ROOT) && python3 tools/check_uvm_symbol_conformance.py $(TARGET_STOCK_ABI_ARG) $(UVM_CONFORMANCE_ARGS)
+# NV_RS_MODESET_RELEASE: release of the stock nvidia-modeset.ko the bridge serves (580.x or a driver profile's).
+# Unset, the target stock ABI decides: a full release is used as given; the 580 major gives REFERENCE_DRIVER_VERSION,
+# another major the one compiled-in driver profile of that major (src/nvidia/src/profile/v<major>_*.rs; with none or
+# several, name the release). Without a target: REFERENCE_DRIVER_VERSION.
+NV_RS_MODESET_TARGET := $(strip $(or $(TARGET_STOCK_ABI),$(NV_RS_TARGET_STOCK_ABI)))
+NV_RS_MODESET_TARGET_MAJOR := $(firstword $(subst ., ,$(NV_RS_MODESET_TARGET)))
+NV_RS_MODESET_TARGET_PROFILES := $(subst _,.,$(patsubst v%.rs,%,$(notdir $(wildcard $(ROOT)/src/nvidia/src/profile/v$(NV_RS_MODESET_TARGET_MAJOR)_*.rs))))
+NV_RS_MODESET_RELEASE ?= $(strip $(if $(NV_RS_MODESET_TARGET),$(if $(word 3,$(subst ., ,$(NV_RS_MODESET_TARGET))),$(NV_RS_MODESET_TARGET),$(if $(filter 580,$(NV_RS_MODESET_TARGET_MAJOR)),$(REFERENCE_DRIVER_VERSION),$(if $(filter 1,$(words $(NV_RS_MODESET_TARGET_PROFILES))),$(NV_RS_MODESET_TARGET_PROFILES)))),$(REFERENCE_DRIVER_VERSION)))
 modeset-bridge: modules
-	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/modeset_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers modules
-	cd $(ROOT) && python3 tools/check_modeset_symbol_conformance.py $(MODESET_CONFORMANCE_ARGS)
+	@test -n "$(NV_RS_MODESET_RELEASE)" || { echo "modeset-bridge: no single driver profile for target stock ABI $(NV_RS_MODESET_TARGET); set NV_RS_MODESET_RELEASE=<release>"; exit 2; }
+	$(MAKE) -C $(KERNEL_OUTPUT) $(if $(LLVM),LLVM=$(LLVM)) M=$(ROOT)/kernel-open/modeset_bridge KBUILD_EXTRA_SYMBOLS=$(ROOT)/kernel-open/Module.symvers NV_RS_MODESET_RELEASE=$(NV_RS_MODESET_RELEASE) modules
+	cd $(ROOT) && python3 tools/check_modeset_symbol_conformance.py --release $(NV_RS_MODESET_RELEASE) $(TARGET_STOCK_ABI_ARG) $(MODESET_CONFORMANCE_ARGS)
 # Staging is mandatory: this project must never replace the working driver.
 modules_install: modules
 	@stage=$(call nv_rs_shell_quote,$(INSTALL_MOD_PATH)); \
@@ -30,13 +41,12 @@ clean:
 help:
 	@echo "make modules: build the nvidia_rs kernel module"
 	@echo "make uvm-bridge: build nvidia_rs and the nvidia_rs_uvm_bridge module"
-	@echo "make modeset-bridge: build nvidia_rs and the nvidia_rs_modeset_bridge module"
+	@echo "make modeset-bridge [NV_RS_MODESET_RELEASE=615.71.09]: build nvidia_rs and the nvidia_rs_modeset_bridge module"
+	@echo "make uvm-bridge|modeset-bridge TARGET_STOCK_ABI=580|620|<release>: conform to that stock release (default: the installed one); modeset-bridge builds for it unless NV_RS_MODESET_RELEASE is set"
 	@echo "make test: run the Rust workspace tests on the host"
 	@echo "make modules_install INSTALL_MOD_PATH=/absolute/staging: stage only"
 	@echo "make clean; override KERNEL_UNAME/KERNEL_SOURCES/KERNEL_OUTPUT as needed"
 
-# Honor the active toolchain on PATH and retain the rustup fallback.
-CARGO ?= $(or $(shell command -v cargo),$(wildcard $(HOME)/.cargo/bin/cargo),cargo)
 REA_PYTHON ?= $(or $(wildcard $(HOME)/.local/opt/rea-python/bin/python),python3)
 NV_RS_ANALYSIS_ROOT ?= $(HOME)/nvidia-driver/analysis-580.178.04
 # Captured ioctl payloads of the original driver for the RM API replay test.
@@ -65,11 +75,61 @@ check:
 	cd $(ROOT) && $(CARGO) test --workspace --lib
 	cd $(ROOT) && python3 tools/generate_hardware.py --check
 	cd $(ROOT) && python3 tools/driver_profile.py generate --check
+	cd $(ROOT) && CARGO="$(CARGO)" NV_RS_VERIFY_GENERATION=1 python3 tests/offline/test_generation_integration.py
+	cd $(ROOT) && python3 tools/gen_uvm_nr_queue_vectors.py --check
+	cd $(ROOT) && python3 tools/gsp_rpc_profile.py --base --check
+	cd $(ROOT) && python3 tools/gen_uvm_push_vectors.py --check
+	cd $(ROOT) && python3 tools/gen_uvm_prefetch_vectors.py --check
+	cd $(ROOT) && python3 tools/generate_class_db_580.py --check
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_gate_cases.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_uvm_node_lock_order.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_dma_direction.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_pin_flags.py
+	cd $(ROOT) && python3 tests/kernel-module-gate/test_rmapi_map_video_owner.py
 	cd $(ROOT) && python3 tests/kernel-module-gate/test_symbol_conformance.py
+	cd $(ROOT) && python3 tests/offline/test_ensure_host_rlibs.py
+	cd $(ROOT) && python3 tests/offline/test_vbios_clock_offset_range.py
+	cd $(ROOT) && python3 tests/vm/test_cc_helper.py
+	cd $(ROOT) && python3 tests/vm/test_connector_edid.py
+	cd $(ROOT) && python3 tests/vm/test_cuda12_workload_matrix.py
+	cd $(ROOT) && python3 tests/vm/test_desktop_crc.py
+	cd $(ROOT) && python3 tests/vm/test_desktop_guest_shutdown.py
+	cd $(ROOT) && python3 tests/vm/test_desktop_initramfs.py
+	cd $(ROOT) && python3 tests/vm/test_desktop_output_route.py
+	cd $(ROOT) && python3 tests/vm/test_desktop_smoke_args.py
+	cd $(ROOT) && python3 tests/vm/test_desktop_smoke_result.py
+	cd $(ROOT) && python3 tests/vm/test_drm_connector_reprobe.py
+	cd $(ROOT) && python3 tests/vm/test_drm_hotplug_list_lock.py
+	cd $(ROOT) && python3 tests/vm/test_drm_imported_framebuffer.py
+	cd $(ROOT) && python3 tests/vm/test_drm_wayland_syncobj.py
+	cd $(ROOT) && python3 tests/vm/test_ga10x_core_parity_cleanup.py
+	cd $(ROOT) && python3 tests/vm/test_gl_vk_probe_args.py
+	cd $(ROOT) && python3 tests/vm/test_gl_vk_probe_egl_device.py
+	cd $(ROOT) && python3 tests/vm/test_gpu_load_gate.py
+	cd $(ROOT) && python3 tests/vm/test_gsp_620_oracle.py
+	cd $(ROOT) && python3 tests/vm/test_modeset_0x40_nvos02_flags.py
+	cd $(ROOT) && python3 tests/vm/test_modeset_c67d_bounds.py
+	cd $(ROOT) && python3 tests/vm/test_modeset_dp_aux_lock.py
+	cd $(ROOT) && python3 tests/vm/test_modeset_output_protocol.py
+	cd $(ROOT) && python3 tests/vm/test_modeset_unload_retained_backing.py
+	cd $(ROOT) && python3 tests/vm/test_modeset_vblank_period.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_boot_displays.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_connector_names.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_idle_base_channel.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_mode_frequency.py
+	cd $(ROOT) && python3 tests/vm/test_nvkms_static_routing.py
+	cd $(ROOT) && python3 tests/vm/test_run_guest_report.py
+	cd $(ROOT) && python3 tests/vm/test_validate_guest_steps.py
+	cd $(ROOT) && python3 tests/vm/test_vfio_guest_helpers.py
+	cd $(ROOT) && python3 tests/vm/test_vfio_parity_diff.py
+	cd $(ROOT) && python3 tests/vm/test_vram_scatter_granularity.py
+	cd $(ROOT) && python3 tests/vm/test_vulkan_selection.py
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py
 	cd $(ROOT) && python3 tests/test_pytorch_training_perf.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/gpu-bench
+	cd $(ROOT) && python3 tests/p106/p106_inventory.py --self-test
+	cd $(ROOT) && python3 tests/p106/p106_hw_suite.py self-test
+	cd $(ROOT) && python3 tests/p106/p106_cuda_bench.py --self-test
 	@if [ -d "$(NV_RS_ANALYSIS_ROOT)/extracted/kernel" ]; then \
 		$(MAKE) check-maintainer; \
 	else \
@@ -79,6 +139,7 @@ check-maintainer:
 	cd $(ROOT) && python3 tools/generate_gpfifo_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_native_gpfifo_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_native_method_size_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_control_privilege_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_timeout_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_thread_timeout_oracle.py --check
 	cd $(ROOT) && tools/generate_pf_board_ids.py --check
@@ -88,6 +149,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_timer_bindings_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_aspm_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_register_policy_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_dma_caps_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_check_lpwr108.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_clock_pool_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_clock_objects_oracle.py --check
@@ -95,6 +157,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_owned_clock_templates.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_clock_factory_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_clock_registry_binary.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_pcie_power_control_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_vram_size_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_vram_pramin_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_vram_pramin_read_binary.py --check
@@ -108,6 +171,8 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_base_load_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_base_post_load_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_bus_stage_binary.py
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_device_names.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_bios_info_v2_oracle.py --check
 	cd $(ROOT) && python3 tools/gen_engine_set_tables.py --check
 	cd $(ROOT) && python3 tools/bringup_verdict.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_engine_dispatch_binary.py
@@ -162,6 +227,7 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/check_nbsi_prefix_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_acpi_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_acpi_history_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_ccb_entry_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/gpu_generate_clock_level_program.py --check
 	cd $(ROOT) && python3 tools/gpu_generate_clock_owned_oracle.py --check
 	cd $(ROOT) && python3 tools/gpu_generate_clock_factory_oracle.py --check
@@ -169,6 +235,8 @@ check-maintainer:
 	cd $(ROOT) && python3 tools/gpu_generate_clock_cache_oracle.py --check
 	cd $(ROOT) && python3 tools/gpu_generate_clock_inputs_oracle.py --check
 	cd $(ROOT) && python3 tools/generate_host_time_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_therm_sensor_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_ce_scrub_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_host_time_bindings.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_thread_registration_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_timer_init_binary.py --check
@@ -183,9 +251,12 @@ check-maintainer:
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_fwcopy_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_tail_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_source_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_selection_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_supplied_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_cached_source_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/generate_pf_rom_prom_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_vbios_voltage_map_oracle.py --check
+	cd $(ROOT) && $(REA_PYTHON) tools/generate_inforom_locate_oracle.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_pf_rom_linux_leaves_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_fault_backing_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_fault_default_size_binary.py --check
@@ -221,7 +292,7 @@ test-host-adapters:
 	cd $(ROOT) && tools/check_irq_mock.sh
 	cd $(ROOT) && tools/test_pci_bridge.sh
 	cd $(ROOT) && mkdir -p target
-	cd $(ROOT) && $(CC) -std=c11 -Wall -Wextra -Werror -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o target/pci-fixtures
+	cd $(ROOT) && $(CC) -std=c11 -Wall -Wextra -Werror -I kernel-open/common -I src/nvidia/kernel src/nvidia/kernel/pci-fixtures.c -o target/pci-fixtures
 	cd $(ROOT) && target/pci-fixtures
 # Requires QEMU/KVM and sudo access for reading the host kernel and /dev/kvm.
 # No host device is passed through to the guest.

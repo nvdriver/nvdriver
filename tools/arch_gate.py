@@ -33,31 +33,40 @@ def decode(boot42):
             "minor_ext_rev": (boot42 >> 8) & 0xf}
 
 
-def from_inventory(inventory, expect_arch=None, forbid_impl=None):
-    """Decode the inventory's `000a00` and apply the caller's expectations."""
+def _inventory_word(inventory, key, register):
     if not isinstance(inventory, dict):
         return {"passed": False, "reason": "the inventory is not a mapping"}
-    word = inventory.get("000a00")
+    word = inventory.get(key)
     if word is None:
-        return {"passed": False, "reason": "the inventory has no 000a00 (PMC_BOOT_42)"}
+        return {"passed": False, "reason": f"the inventory has no {key} ({register})"}
     if not isinstance(word, str):
-        return {"passed": False, "reason": f"000a00 is not a hex string: {word!r}"}
+        return {"passed": False, "reason": f"{key} is not a hex string: {word!r}"}
     try:
         raw = int(word.strip(), 16)
     except ValueError:
-        return {"passed": False, "reason": f"000a00 is not valid hexadecimal: {word!r}"}
+        return {"passed": False, "reason": f"{key} is not valid hexadecimal: {word!r}"}
     if raw < 0 or raw > 0xffff_ffff:
-        return {"passed": False, "reason": f"000a00 is out of 32-bit range: {word!r}"}
+        return {"passed": False, "reason": f"{key} is out of 32-bit range: {word!r}"}
     if raw == 0 or raw == 0xffff_ffff or (raw >> 20) == 0xbad:
         return {
             "passed": False,
-            "word_000a00": f"{raw:08x}",
-            "reason": f"000a00 is a bus-error/invalid readback ({raw:08x})",
+            f"word_{key}": f"{raw:08x}",
+            "reason": f"{key} is a bus-error/invalid readback ({raw:08x})",
         }
+    return raw
+
+
+def from_inventory(inventory, expect_arch=None, forbid_impl=None, expect_impl=None):
+    """Decode the inventory's `000a00` and apply the caller's expectations."""
+    raw = _inventory_word(inventory, "000a00", "PMC_BOOT_42")
+    if isinstance(raw, dict):
+        return raw
     result = decode(raw)
     reasons = []
     if expect_arch is not None and result["arch"] != expect_arch:
         reasons.append(f"arch {result['arch_hex']} is not the expected {expect_arch:02x}")
+    if expect_impl is not None and result["implementation"] != expect_impl:
+        reasons.append(f"implementation {result['implementation']:x} is not the expected {expect_impl:x}")
     if forbid_impl is not None and result["implementation"] == forbid_impl:
         reasons.append(f"implementation {result['implementation']:x} is the forbidden "
                        f"{forbid_impl:x}")
@@ -69,17 +78,11 @@ def from_inventory(inventory, expect_arch=None, forbid_impl=None):
 
 def from_boot0_inventory(inventory, expect_chip):
     """Check the chipset field used by Nouveau for Kepler and later chips."""
-    if not isinstance(inventory, dict):
-        return {"passed": False, "reason": "the inventory is not a mapping"}
-    word = inventory.get("000000")
-    if not isinstance(word, str):
-        return {"passed": False, "reason": "the inventory has no valid 000000 (PMC_BOOT_0)"}
-    try:
-        boot0 = int(word.strip(), 16)
-    except ValueError:
-        return {"passed": False, "reason": "the inventory has no valid 000000 (PMC_BOOT_0)"}
+    boot0 = _inventory_word(inventory, "000000", "PMC_BOOT_0")
+    if isinstance(boot0, dict):
+        return boot0
     # Nouveau uses this field when at least one of BOOT0 bits 24-28 is set.
-    if not 0 <= boot0 < 0xffffffff or (boot0 & 0x1f000000) == 0:
+    if (boot0 & 0x1f000000) == 0:
         return {"passed": False, "reason": "000000 has no usable PMC_BOOT_0 chipset field"}
     chip = (boot0 >> 20) & 0x1ff
     passed = chip == expect_chip
@@ -101,11 +104,13 @@ def main():
                         help="fail if the implementation is N (0xb = GB20y/Tegra)")
     parser.add_argument("--expect-boot0-chip", type=lambda text: int(text, 0), metavar="N",
                         help="check the 9-bit PMC_BOOT_0 chipset (0x108 = GK208)")
+    parser.add_argument("--expect-impl", type=lambda text: int(text, 0), metavar="N", choices=range(16),
+                        help="require this 4-bit implementation within the architecture")
     arguments = parser.parse_args()
     if arguments.expect_boot0_chip is not None:
         if not 0 <= arguments.expect_boot0_chip <= 0x1ff:
             parser.error("--expect-boot0-chip requires a 9-bit chipset value")
-        if arguments.expect_arch is not None or arguments.forbid_impl is not None:
+        if any(value is not None for value in (arguments.expect_arch, arguments.forbid_impl, arguments.expect_impl)):
             parser.error("--expect-boot0-chip cannot be combined with PMC_BOOT_42 checks")
     try:
         report = json.loads(arguments.report.read_text(encoding="utf-8"))
@@ -117,7 +122,7 @@ def main():
         raise SystemExit(1)
     if arguments.expect_boot0_chip is None:
         result = from_inventory(report.get("inventory") or {},
-                                arguments.expect_arch, arguments.forbid_impl)
+                                arguments.expect_arch, arguments.forbid_impl, expect_impl=arguments.expect_impl)
     else:
         result = from_boot0_inventory(report.get("inventory") or {},
                                       arguments.expect_boot0_chip)

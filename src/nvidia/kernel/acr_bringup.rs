@@ -56,6 +56,7 @@ use nv_rs_core::{
         firmware_unpack::Workspace,
         level_guard::{self, Reach, Regions, Release},
         lsfm_mask as lsfm, nvdec_hs_inputs as constructed, nvdec_hs_run as flcn, pmu_surface_size,
+        pmu_unload,
         registers::RegisterIo,
         wpr_blob,
     },
@@ -64,8 +65,6 @@ use nv_rs_core::{
 
 unsafe extern "C" {
     fn nv_rs_os_busy_us(microseconds: u32);
-    fn nv_rs_pci_bar2_read32(pci: *mut c_void, offset: u64, value: *mut u32) -> i32;
-    fn nv_rs_pci_bar2_write32(pci: *mut c_void, offset: u64, value: u32) -> i32;
     fn nv_rs_pci_bus_master(pci: *mut c_void, enabled: bool) -> i32;
 }
 
@@ -268,6 +267,10 @@ pub(crate) trait WhileLoaded {
         used: &wpr_blob::Gv100Inputs,
         falcon: &mut acr_unload::PmuFalcon,
     );
+    /// Finish the PMU teardown while BAR2 and the DMA context still belong
+    /// to the level. Returns whether PMU mappings were retained.
+    fn after_unload(&mut self, io: &mut AcrIo<'_>, prepared: &Prepared<'_>, pmu_stopped: bool)
+    -> bool;
 }
 
 /// Level 8 was asked for but a lower level did not complete.
@@ -467,21 +470,10 @@ impl AcrIo<'_> {
         RegisterIo::write32(self.registers, offset, value)
     }
     pub(crate) fn bar2_word(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        let mut value = 0;
-        match unsafe {
-            nv_rs_pci_bar2_read32(self.registers.pci_token(), u64::from(offset), &mut value)
-        } {
-            0 => Ok(value),
-            _ => Err(NvStatus(0xffff)),
-        }
+        crate::bar2_io::read32(self.registers.pci_token(), offset)
     }
     pub(crate) fn bar2_store(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        match unsafe {
-            nv_rs_pci_bar2_write32(self.registers.pci_token(), u64::from(offset), value)
-        } {
-            0 => Ok(()),
-            _ => Err(NvStatus(0xffff)),
-        }
+        crate::bar2_io::write32(self.registers.pci_token(), offset, value)
     }
     /// The original stores bytes (`rep movsb`); framebuffer memory holds the
     /// same bytes after whole-word stores, with the bytes outside the range
@@ -490,25 +482,9 @@ impl AcrIo<'_> {
         &mut self,
         offset: u32,
         count: usize,
-        mut byte: impl FnMut(usize) -> u8,
+        byte: impl FnMut(usize) -> u8,
     ) -> Result<(), NvStatus> {
-        let mut done = 0;
-        while done < count {
-            let at = offset + done as u32;
-            let lead = (at & 3) as usize;
-            let take = (4 - lead).min(count - done);
-            let mut word = if take == 4 {
-                [0; 4]
-            } else {
-                self.bar2_word(at & !3)?.to_le_bytes()
-            };
-            for index in 0..take {
-                word[lead + index] = byte(done + index);
-            }
-            self.bar2_store(at & !3, u32::from_le_bytes(word))?;
-            done += take;
-        }
-        Ok(())
+        crate::bar2_io::store_bytes(self.registers.pci_token(), offset, count, byte)
     }
     /// The deadline of a wait. The clock advances in ticks (4 ms on this
     /// kernel), so a deadline computed from it can fall up to one tick early.
@@ -653,18 +629,7 @@ impl acr_load_bar2::Io for AcrIo<'_> {
         self.bar2_bytes(offset, bytes.len(), |index| bytes[index])
     }
     fn bar2_copy_from(&mut self, offset: u32, bytes: &mut [u8]) -> Result<(), NvStatus> {
-        let mut done = 0;
-        while done < bytes.len() {
-            let at = offset + done as u32;
-            let lead = (at & 3) as usize;
-            let take = (4 - lead).min(bytes.len() - done);
-            let word = self.bar2_word(at & !3)?.to_le_bytes();
-            for index in 0..take {
-                bytes[done + index] = word[lead + index];
-            }
-            done += take;
-        }
-        Ok(())
+        crate::bar2_io::load_bytes(self.registers.pci_token(), offset, bytes)
     }
     fn bar2_fill(&mut self, offset: u32, value: u8, bytes: u32) -> Result<(), NvStatus> {
         self.bar2_bytes(offset, bytes as usize, |_| black_box(value))
@@ -919,16 +884,12 @@ impl acr_load::Services for AcrIo<'_> {
             .note(NOTE_IMAGE_BUS, (mapping.address >> 8) as u32);
         Ok(Ok(mapping.address))
     }
+    /// Stock frees the image here even after a failed halt wait. The PMU may
+    /// still fetch it then, so `unload_step` decides (stock divergence SD-116).
     fn descriptor_free(&mut self, _descriptor: usize) -> Result<(), NvStatus> {
-        if let Some(memory) = self.image.take() {
-            self.system_release(memory);
-        }
         Ok(())
     }
     fn descriptor_destroy(&mut self, _descriptor: usize) -> Result<(), NvStatus> {
-        if let Some(memory) = self.image.take() {
-            self.system_release(memory);
-        }
         Ok(())
     }
     fn map(&mut self, _descriptor: usize, _flags: u32) -> Result<bool, NvStatus> {
@@ -1247,12 +1208,12 @@ fn run_unload(
     scratch: &mut [u8],
     unload: &acr_unload::Inputs,
     falcon: &mut acr_unload::PmuFalcon,
+    state: &mut acr_unload::PmuState,
 ) -> Result<NvStatus, acr_load::Error> {
     let (mut image, rest) = match acr_unload::prepare(io, pack, workspace, scratch)? {
         Ok(prepared) => prepared,
         Err(status) => return Ok(status),
     };
-    let mut state = acr_unload::PmuState::default();
     let mut acr_37d = true;
     acr_unload::unload(
         io,
@@ -1261,7 +1222,7 @@ fn run_unload(
         &mut image,
         rest,
         falcon,
-        &mut state,
+        state,
         &mut acr_37d,
         unload,
     )
@@ -1879,7 +1840,7 @@ fn unload_step(
     prepared: &Prepared<'_>,
     unload: &acr_unload::Inputs,
     falcon: &mut acr_unload::PmuFalcon,
-) -> Result<NvStatus, acr_load::Error> {
+) -> (Result<NvStatus, acr_load::Error>, bool) {
     let buffers = prepared.buffers;
     // Exclusively owned storage, as in `compose`.
     let (workspace, scratch) = unsafe {
@@ -1888,7 +1849,8 @@ fn unload_step(
             slice(&buffers.unload_scratch, prepared.sizes.2),
         )
     };
-    let result = run_unload(io, prepared.pack, workspace, scratch, unload, falcon);
+    let mut state = acr_unload::PmuState::default();
+    let result = run_unload(io, prepared.pack, workspace, scratch, unload, falcon, &mut state);
     io.notes.note(NOTE_UNLOAD_STATUS, status_code(&result));
     if let Err(acr_load::Error::Unsupported(variant)) = &result {
         io.notes
@@ -1903,22 +1865,31 @@ fn unload_step(
         }
     }
     log_regions(io, NOTE_AFTER_UNLOAD);
-    result
+    let stopped = state.stop_confirmed && result == Ok(NvStatus::OK);
+    // Stock divergence SD-116: the rule of the PMU mappings. The PMU may
+    // still fetch an image left here, so `cleanup` keeps it.
+    if !state.dma_addresses_published || pmu_unload::cleanup_may_release_mappings(stopped, false) {
+        if let Some(memory) = io.image.take() {
+            io.system_release(memory);
+        }
+    }
+    (result, stopped)
 }
 
-/// The flush register, bus mastering as found, then the image if the unload
-/// left it and the flush page, then the DMA context. Returns the bits of
-/// `NOTE_CLEANUP`.
+/// The flush register, bus mastering as found, then the flush page, then the
+/// DMA context. Returns the bits of `NOTE_CLEANUP`.
 ///
-/// Order and rule (review finding F2): no system memory goes back to the
+/// Order and rule (review finding F2): the flush page does not go back to the
 /// kernel while the device could still write it. Bus mastering is turned off
-/// and read back first; memory is freed when that is confirmed, or when the
-/// PMU (the only Falcon given a bus address at this level) reads as halted.
-/// Otherwise it is kept and `NOTE_LEAKED` says so. A DMA context that still
-/// holds allocations (level 9 keeps its two when its PMU teardown was not
-/// confirmed) is closed by force only with bus mastering confirmed off.
+/// and read back first; the page is freed when that is confirmed, or when the
+/// PMU reads as halted. Otherwise it is kept and `NOTE_LEAKED` says so.
+///
+/// Stock divergence SD-116: an unload image `unload_step` left and retained
+/// PMU mappings stay allocated even with bus mastering confirmed off, because
+/// the next open turns it on before it resets the PMU. A DMA context that
+/// holds either is never closed by force.
 #[inline(never)]
-fn cleanup(io: &mut AcrIo<'_>, command: u32) -> u32 {
+fn cleanup(io: &mut AcrIo<'_>, command: u32, pmu_mappings_retained: bool) -> u32 {
     let pci = io.registers.pci_token();
     let mut done = 0;
     let restored = match io.flush_saved {
@@ -1944,18 +1915,12 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32) -> u32 {
         falcons_stopped: io
             .register_read(PMU_CPUCTL)
             .is_ok_and(|value| value & flcn::CPUCTL_HALTED != 0),
-        // The image is fetched by bus address; no Falcon mapping exists.
+        // No Falcon mapping of the flush page exists.
         unmapped: true,
     };
     let free = level_guard::dma_release(reach) == Release::Free;
-    let mut leaked = 0;
-    if let Some(memory) = io.image.take() {
-        if free {
-            io.system_release(memory);
-        } else {
-            leaked |= 1;
-        }
-    }
+    let image_kept = io.image.take().is_some();
+    let mut leaked = u32::from(image_kept);
     if let Some(memory) = io.flush.take() {
         // The register must no longer hold the page's address, unless
         // nothing can use the address any more.
@@ -1968,9 +1933,9 @@ fn cleanup(io: &mut AcrIo<'_>, command: u32) -> u32 {
     if let Some(mut dma) = io.dma.take() {
         if dma.close_in_place().is_ok() {
             done |= 4;
-        } else if mastering_off {
-            // Allocations are still held (kept above, or by the level
-            // above). With bus mastering off the device cannot reach them.
+        } else if mastering_off && !pmu_mappings_retained && !image_kept {
+            // Allocations are still held, none of them by the PMU. With bus
+            // mastering off the device cannot reach them.
             match unsafe { dma.force_close() } {
                 Ok(freed) => io.notes.note(NOTE_FORCED_CLOSE, freed),
                 Err(_) => leaked |= 4,
@@ -2113,20 +2078,25 @@ fn execute(
     };
     // The level above, only on the state the original has there: the load
     // returned zero and the regions read as set.
-    if let (Some(level), true, true, false) = (while_loaded, loaded, set_after_load, set_at_entry) {
+    let mut level = while_loaded.filter(|_| loaded && set_after_load && !set_at_entry);
+    if let Some(level) = level.as_deref_mut() {
         level.run(&mut io, prepared, composed, &used, &mut falcon);
     }
-    let mut unload_result = if level_guard::unload_due(set_at_entry, loaded, set_after_load) {
+    let mut unload_report = if level_guard::unload_due(set_at_entry, loaded, set_after_load) {
         Some(unload_step(&mut io, prepared, unload, &mut falcon))
     } else {
         None
     };
     let mut still_set = any_region_set(&mut io);
-    if still_set && unload_result.is_none() {
+    if still_set && unload_report.is_none() {
         // A region reads as set although none did after the load.
-        unload_result = Some(unload_step(&mut io, prepared, unload, &mut falcon));
+        unload_report = Some(unload_step(&mut io, prepared, unload, &mut falcon));
         still_set = any_region_set(&mut io);
     }
+    let pmu_stopped = unload_report.as_ref().is_some_and(|report| report.1);
+    let pmu_mappings_retained =
+        level.is_some_and(|level| level.after_unload(&mut io, prepared, pmu_stopped));
+    let unload_result = unload_report.map(|report| report.0);
     let unload_failed = matches!(&unload_result, Some(result) if *result != Ok(NvStatus::OK));
     let mut regions = Regions {
         sec2_unconfirmed,
@@ -2140,7 +2110,7 @@ fn execute(
     if io.service != 0 {
         notes.note(NOTE_SERVICE, io.service);
     }
-    let cleaned = cleanup(&mut io, prepared.command);
+    let cleaned = cleanup(&mut io, prepared.command, pmu_mappings_retained);
     // The last access of the level: the regions once more. Nothing can
     // unlock them from here (the image and bus mastering are gone), so a
     // region that reads as set now is the alarm and a failed level.

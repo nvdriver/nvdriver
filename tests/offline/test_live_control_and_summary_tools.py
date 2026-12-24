@@ -39,6 +39,127 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
         self.assertTrue(callable(runner.main))
         self.assertTrue(callable(runner.bindings))
 
+    def test_live_control_expected_version_follows_gsp_route(self):
+        live = _load("live_control_test", "tools/live_control_test.py")
+        for version, abi, route, expected in (
+            ("auto", "620", "Y", b"580.178.04"),
+            ("auto", "620", "N", b"620.73.04"),
+            ("auto", "580", "Y", b"580.178.04"),
+            ("auto", "580", "N", b"580.178.04"),
+            ("", "620", None, b"580.178.04"),
+            ("580.196.07", "620", "N", b"580.196.07"),
+        ):
+            with self.subTest(version=version, abi=abi, route=route):
+                values = {"driver_version": version, "gsp_abi": abi}
+                if route is not None:
+                    values["ga10x_gsp"] = route
+                # A 580.178.04 GSP-RM image is installed, so the host's firmware does not matter.
+                with mock.patch.object(live, "_read_optional_text",
+                                       side_effect=lambda path, default: values.get(path.name, default)), \
+                        mock.patch.object(live, "_gsp_firmware_installed", return_value=True):
+                    self.assertEqual(live.expected_default_versions(), (expected,))
+
+    def test_live_control_firmware_lookup_uses_the_loaders_view(self):
+        """GSP-RM images are looked up where request_firmware() reads them: inside init's root, absolute symlinks
+        included, and a relative firmware_class.path from init's working directory on 7.3 and later (from its root
+        before)."""
+        live = _load("live_control_test", "tools/live_control_test.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "root")
+            image = "nvidia/580.196.07/gsp_ga10x.bin"
+            (root / "cwd/fw" / image).parent.mkdir(parents=True)
+            (root / "cwd/fw" / image).write_bytes(b"x")
+            (root / "usr/lib/firmware").mkdir(parents=True)
+            # init's /lib is an absolute symlink: it must resolve inside init's root, not this process's
+            os.symlink("/usr/lib", root / "lib")
+
+            def installed(release, custom, init_root=root, cwd="/cwd"):
+                with mock.patch.object(live, "_INIT_ROOT", str(init_root)), \
+                        mock.patch.object(live, "_init_cwd_in_root", return_value=cwd), \
+                        mock.patch.object(live.os, "uname", return_value=mock.Mock(release=release)), \
+                        mock.patch.object(live, "_firmware_suffixes", return_value=([""], [])), \
+                        mock.patch.object(live, "_in_initial_pid_namespace", return_value=True), \
+                        mock.patch.object(live, "_firmware_class_path", return_value=custom):
+                    return live._gsp_firmware_installed("580.196.07")
+
+            self.assertIs(installed("7.3.1", "fw"), True)
+            self.assertIs(installed("7.2.0", "fw"), False)
+            self.assertIs(installed("7.3.1", ""), False)
+            # init's working directory cannot be placed inside its root: unknown, not absent
+            self.assertIsNone(installed("7.3.1", "fw", cwd=None))
+            (root / "usr/lib/firmware" / image).parent.mkdir(parents=True)
+            (root / "usr/lib/firmware" / image).write_bytes(b"x")
+            self.assertIs(installed("7.2.0", ""), True)
+            # an image in a standard directory decides even when the relative custom directory cannot be placed
+            self.assertIs(installed("7.3.1", "fw", cwd=None), True)
+            # init's root cannot be opened: the caller's own view does not decide
+            self.assertIsNone(installed("7.3.1", "", init_root=Path(tmp, "missing")))
+            # firmware_class.path whose source cannot be told: only the custom directory is unknown
+            self.assertIs(installed("7.3.1", None), True)
+            # in a nested PID namespace /proc/1 is not the loader's init: unknown
+            with mock.patch.object(live, "_in_initial_pid_namespace", return_value=False):
+                self.assertIsNone(live._gsp_firmware_installed("580.196.07"))
+            # the check itself: /proc/1 and this process are the loader's view only in the initial PID namespace, as
+            # its nsfs inode (PROC_PID_INIT_INO) says, whatever NSpid the procfs instance reports; a procfs mounted in
+            # a nested namespace shows that namespace's init, whose /proc/1/ns/pid is another inode
+            real_stat = os.stat
+
+            def ns_stat(inos):
+                def fake(path, *args, **kwargs):
+                    for pid, ino in inos.items():
+                        if path == f"/proc/{pid}/ns/pid":
+                            return mock.Mock(st_ino=ino)
+                    return real_stat(path, *args, **kwargs)
+                return fake
+
+            initial, nested = live._PROC_PID_INIT_INO, 0xF0000123
+            for inos, expected in (
+                ({"1": initial, "self": initial}, True),
+                ({"1": nested, "self": nested}, False),  # namespace-local procfs, this process inside it
+                ({"1": nested, "self": initial}, False),  # namespace-local procfs seen from the initial namespace
+                ({"1": initial, "self": nested}, False),
+            ):
+                with mock.patch.object(live.os, "stat", side_effect=ns_stat(inos)):
+                    self.assertIs(live._in_initial_pid_namespace(), expected, inos)
+            # a regular file at the parameter's path in init's root is not sysfs: the adapter takes the path as unset
+            param = root / "sys/module/firmware_class/parameters/path"
+            param.parent.mkdir(parents=True)
+            param.write_text("fw\n")
+            fd = os.open(root, os.O_PATH | os.O_DIRECTORY)
+            try:
+                with mock.patch.object(live, "_INIT_ROOT", str(root)):
+                    self.assertEqual(live._firmware_class_path(fd), "")
+            finally:
+                os.close(fd)
+
+    def test_live_control_expected_version_follows_installed_gsp_firmware(self):
+        live = _load("live_control_test", "tools/live_control_test.py")
+        # (580.178.04 installed, 580.196.07 installed) -> versions driver_version=auto may answer
+        # with ga10x_gsp on; None means only images of unknown loader support are present.
+        for has_178, has_196, expected in (
+            (True, True, (b"580.178.04",)),
+            (True, None, (b"580.178.04",)),
+            (False, True, (b"580.196.07",)),
+            (False, False, (b"580.178.04",)),
+            (False, None, (b"580.196.07", b"580.178.04")),
+            (None, True, (b"580.196.07", b"580.178.04")),
+            (None, False, (b"580.178.04",)),
+            (None, None, (b"580.196.07", b"580.178.04")),
+        ):
+            with self.subTest(has_178=has_178, has_196=has_196):
+                values = {"driver_version": "auto", "gsp_abi": "620", "ga10x_gsp": "Y"}
+                installed = {"580.178.04": has_178, "580.196.07": has_196}
+                with mock.patch.object(live, "_read_optional_text",
+                                       side_effect=lambda path, default: values.get(path.name, default)), \
+                        mock.patch.object(live, "_gsp_firmware_installed", side_effect=installed.get):
+                    self.assertEqual(live.expected_default_versions(), expected)
+        # With the GA10x GSP route off, installed firmware is not consulted.
+        values = {"driver_version": "auto", "gsp_abi": "620", "ga10x_gsp": "N"}
+        with mock.patch.object(live, "_read_optional_text",
+                               side_effect=lambda path, default: values.get(path.name, default)), \
+                mock.patch.object(live, "_gsp_firmware_installed", side_effect=AssertionError):
+            self.assertEqual(live.expected_default_versions(), (b"620.73.04",))
+
     def test_live_control_closes_first_fd_when_second_open_fails(self):
         live = _load("live_control_test", "tools/live_control_test.py")
         closed = []
@@ -57,17 +178,6 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
             with self.assertRaisesRegex(OSError, "second open failed"):
                 live.main()
         self.assertEqual(closed, [42])
-
-    def test_live_control_expects_the_selected_abi_version(self):
-        live = _load("live_control_test", "tools/live_control_test.py")
-        for ga10x_gsp, abi, expected in (
-            ("N", "580", b"580.178.04"),
-            ("N", "620", b"620.73.04"),
-            ("Y", "620", b"580.178.04"),
-        ):
-            with self.subTest(ga10x_gsp=ga10x_gsp, abi=abi):
-                with mock.patch.object(live, "_read_optional_text", side_effect=["auto", ga10x_gsp, abi]):
-                    self.assertEqual(live.expected_default_version(), expected)
 
     def test_run_live_control_emits_failed_report_when_rmmod_raises(self):
         runner = _load("run_live_control", "tools/run_live_control.py")
@@ -92,12 +202,13 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
                     mock.patch.object(runner.os, "geteuid", return_value=0),
                     mock.patch.object(runner, "bindings", return_value={}),
                     mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
-                    mock.patch.object(runner.Path, "exists", return_value=False),
+                    mock.patch.object(runner, "SYS", fake_root / "sys"),
+                    mock.patch.object(runner, "CONTROL_NODE", fake_root / "target/compat32-rust-driver"),
                     mock.patch.object(runner.Path, "read_text",
                                       side_effect=lambda path, **_: "10:42" if path.name == "dev" else "",
                                       autospec=True),
-                    mock.patch.object(runner.os, "mknod"),
-                    mock.patch.object(runner.Path, "unlink"),
+                    mock.patch.object(runner.Path, "lstat", return_value=mock.Mock(
+                        st_mode=stat.S_IFCHR, st_rdev=os.makedev(10, 42))),
                     redirect_stdout(buf),
                 ):
                     rc = runner.main()
@@ -110,12 +221,18 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
 
     def test_run_live_control_cleans_up_only_its_temporary_node(self):
         runner = _load("run_live_control", "tools/run_live_control.py")
-        for existing in (False, True):
-            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as tmp:
+        for case in ("missing", "existing", "replaced", "wrong"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 node = root / "nvidia-rsctl"
+                existing = case in ("existing", "wrong")
                 if existing:
                     node.touch()
+                sysfs = root / "sys"
+                dev = sysfs / "class/misc/nvidia-rsctl/dev"
+                dev.parent.mkdir(parents=True)
+                dev.write_text("10:42\n")
+                params = sysfs / "module/nvidia_rs/parameters"
                 (root / "kernel-open").mkdir()
                 (root / "kernel-open/nvidia_rs.ko").write_bytes(b"fake-ko")
                 (root / "target").mkdir()
@@ -123,32 +240,51 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
 
                 def fake_run(cmd, **_kwargs):
                     if cmd[0] == "rmmod":
-                        self.assertEqual(node.exists(), existing)
+                        self.assertEqual(node.exists(), existing or case == "replaced")
                         return subprocess.CompletedProcess(cmd, 0, "", "")
                     if cmd[0] == "insmod":
+                        params.mkdir(parents=True)
+                        (params / "pci_target").write_text("\n")
                         return subprocess.CompletedProcess(cmd, 0, "", "")
+                    self.assertNotEqual(case, "wrong")
                     self.assertTrue(node.exists())
+                    if case == "replaced":
+                        node.unlink()
+                        node.write_bytes(b"udev")
                     return subprocess.CompletedProcess(cmd, 1, "", "probe failed")
+
+                def node_stat(path):
+                    info = os.lstat(path)
+                    return mock.Mock(st_dev=info.st_dev, st_ino=info.st_ino, st_mode=stat.S_IFCHR,
+                                     st_rdev=os.makedev(10, 43 if case == "wrong" else 42))
 
                 with (
                     mock.patch.object(runner, "R", root),
+                    mock.patch.object(runner, "SYS", sysfs),
                     mock.patch.object(runner, "CONTROL_NODE", node),
                     mock.patch.object(runner.os, "geteuid", return_value=0),
                     mock.patch.object(runner, "bindings", return_value={}),
                     mock.patch.object(runner.subprocess, "run", side_effect=fake_run),
-                    mock.patch.object(runner.Path, "read_text",
-                                      side_effect=lambda path, **_: "10:42" if path.name == "dev" else "",
-                                      autospec=True),
+                    mock.patch.object(runner.Path, "lstat", autospec=True, side_effect=node_stat),
                     mock.patch.object(runner.os, "mknod", side_effect=lambda path, *_: path.touch()) as mknod,
                     redirect_stdout(io.StringIO()) as output,
                 ):
                     self.assertEqual(runner.main(), 1)
-                self.assertEqual(json.loads(output.getvalue()).get("staged_node", False), not existing)
-                self.assertEqual(node.exists(), existing)
+                report = json.loads(output.getvalue())
+                self.assertEqual(report.get("staged_node", False), not existing, report)
+                if case == "wrong":
+                    self.assertIn("does not match", report["error"])
+                else:
+                    self.assertEqual(report["runs"][1]["stderr"], "probe failed")
+                self.assertEqual(report["runs"][-1]["command"], "rmmod")
+                self.assertEqual(node.exists(), existing or case == "replaced")
+                if case == "replaced":
+                    self.assertEqual(node.read_bytes(), b"udev")
                 if existing:
                     mknod.assert_not_called()
                 else:
-                    mknod.assert_called_once_with(node, stat.S_IFCHR | 0o600, os.makedev(10, 42))
+                    mknod.assert_called_once_with(mock.ANY, stat.S_IFCHR | 0o600, os.makedev(10, 42))
+                    self.assertFalse(mknod.call_args.args[0].parent.exists())
 
     def test_summarize_dispatch_skips_malformed_kallsyms_and_creates_parent(self):
         mod = _load("summarize_original_dispatch", "tools/summarize_original_dispatch.py")
@@ -177,6 +313,35 @@ class LiveControlAndSummaryToolsTest(unittest.TestCase):
         with mock.patch.object(runner.Path, "is_dir", return_value=False):
             with self.assertRaisesRegex(RuntimeError, "PCI device inventory unavailable"):
                 runner.bindings()
+
+    def test_perf_reports_normalize_microseconds_and_nanoseconds(self):
+        dispatch = _load("summarize_original_dispatch", "tools/summarize_original_dispatch.py")
+        live = _load("summarize_original_live_init", "tools/summarize_original_live_init.py")
+        times = ("12.345678", "12.345678901")
+        expected = [12_345_678_000, 12_345_678_901]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            syms, sites, regs, out = (root / name for name in ("syms", "sites", "regs", "out"))
+            syms.write_text("00000010 t _nv000001rm\n")
+            sites.write_text(json.dumps({"sites": [{"runtime_ip": "0x1", "stage": "Load"}]}))
+            regs.write_text("".join(
+                f"fixture 1/2 {t}: mem:0x1:x: 1 ABI:2 AX:0x10 DI:0x2 SI:0x8 DX:0x0\n"
+                for t in times
+            ))
+            dispatch.main([str(regs), "--kallsyms", str(syms), "--sites", str(sites), "--output", str(out)])
+            (root / "rea-evidence-bundle.json").write_text(json.dumps({"records": [{
+                "operation": "frida_session_status",
+                "normalized_result": {"messages": [], "messages_truncated": False},
+            }]}))
+            (root / "overflow-aware-init-calls.txt").write_text("".join(
+                f"fixture {t}: call 10 _nv000001rm+0x1 ([kernel]) => 20 callee+0x0\n"
+                for t in times
+            ))
+            live.main([str(root)])
+            for path, field in ((out, "perf_time_ns"),
+                                (root / "live-initialization-timeline.json", "time_perf_ns")):
+                with self.subTest(field=field):
+                    self.assertEqual([e[field] for e in json.loads(path.read_text())["events"]], expected)
 
     def test_summarize_live_init_reports_missing_frida_record_cleanly(self):
         mod = _load("summarize_original_live_init", "tools/summarize_original_live_init.py")
