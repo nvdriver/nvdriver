@@ -101,13 +101,13 @@ a new entry starts at SD-26.
 ### SD-67: the GV100 memory idle counter also counts PCIe activity
 
 - **Stock:** the memory counter has mask `0x80` (FB) in a V100 trace of stock (`0x10a544`).
-- **nvdriver:** the mask is `0x20000080`. Bit 29 is PCIe activity.
+- **nvdriver:** the mask was `0x20000080`. Bit 29 is PCIe activity. It is now `0x80`, as in stock.
 - **Why:** the same counter must be zero before an HBM PLL write. A PCIe transfer can reach the memory, so the wider
   mask is the safer one until a V100 test shows that `0x80` is sufficient.
 - **Stock's likely reason:** guess: stock uses this counter for the memory clock policy only.
 - **Suspect it when:** `utilization.memory` is higher than with stock during PCIe transfers.
 - **Code:** `src/nvidia/src/gpu/pmu_pmgr.rs` (`IDLE_MASK_FB`).
-- **Status:** open.
+- **Status:** **Closed** with 9d993e7fb: every BAR0 read advances bit 29, so the counter could not reach zero.
 
 ### SD-74 — GV100 class 0x28 polling membership comes from the ROM
 

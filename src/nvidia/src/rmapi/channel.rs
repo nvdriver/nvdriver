@@ -889,9 +889,10 @@ pub trait Engine {
     }
 
     /// Programs the GV100 hardware PCIe P2P Mailbox (`NV50_P2P` `_nv049876rm` ->
-    /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` ->
-    /// `_nv018646rm` / `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.
-    /// Returns `Some((peer_id_a, peer_id_b))` when hardware mailbox setup succeeded.
+    /// `kbusCreateP2PMappingForMailbox` `_nv039348rm` -> `_nv039581rm` -> `_nv018646rm` /
+    /// `_nv018649rm` / `_nv039666rm`) between `gpu_a` and `gpu_b`.
+    /// Returns `Some((peer_id_a, peer_id_b, generation))` when hardware mailbox setup
+    /// succeeded; `generation` identifies this pair instance for teardown ownership.
     fn p2p_mailbox_setup(
         &mut self,
         _gpu_a: u32,
@@ -900,14 +901,21 @@ pub trait Engine {
         _gpu_b: u32,
         _bar0_b: u64,
         _bar1_b: u64,
-    ) -> Option<(u8, u8)> {
+    ) -> Option<(u8, u8, u64)> {
         None
+    }
+
+    /// True when a cross-GPU P2P object must fail if [`Self::p2p_mailbox_setup`] returns
+    /// `None` (the hardware route is required for the object to be usable). Pairs using a
+    /// direct BAR1 transport (GA10x) return false.
+    fn p2p_mailbox_required(&self, _gpu_a: u32, _gpu_b: u32) -> bool {
+        false
     }
 
     /// Releases one reference on the GV100 hardware PCIe P2P Mailbox between `gpu_a`
     /// and `gpu_b`, clearing `0x139048..0x13905c`, `0x1392fc..0x139300`, and writing
     /// `0x139064 = 0x7ffff` (`_nv018452rm`) when the refcount reaches 0.
-    fn p2p_mailbox_teardown(&mut self, _gpu_a: u32, _gpu_b: u32) {}
+    fn p2p_mailbox_teardown(&mut self, _gpu_a: u32, _gpu_b: u32, _generation: u64) {}
 
     /// Returns (lazily allocating) the GV100 MMU v2 root page directory (`PDE3`) for the
     /// GPU's RM-managed default VA space. Defaults to `self.dummy_page(gpu)` for offline mocks.

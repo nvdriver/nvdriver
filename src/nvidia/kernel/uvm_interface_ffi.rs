@@ -1086,11 +1086,16 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_session_create(
 
 // The caller holds the bridge lock and the RM node mutex.
 #[inline(never)]
-unsafe fn teardown_p2p_devices(iface: &UvmInterfaceRegistry, dev1: u64, dev2: u64) {
+unsafe fn teardown_p2p_devices(
+    iface: &UvmInterfaceRegistry,
+    dev1: u64,
+    dev2: u64,
+    generation: u64,
+) {
     if let (Some((g1, _)), Some((g2, _))) = (iface.device_hw_ids(dev1), iface.device_hw_ids(dev2)) {
         if g1 != 0 && g2 != 0 && g1 != g2 {
             unsafe {
-                crate::rmapi_node::teardown_p2p_mailbox_pair(g1, g2);
+                crate::rmapi_node::teardown_p2p_mailbox_pair(g1, g2, generation);
             }
         }
     }
@@ -1598,8 +1603,10 @@ fn finish_retiring_parent(
 ) -> (NvStatus, usize) {
     match parent {
         UvmDestroyParent::Device(device) => {
-            while let Some((dev1, dev2)) = iface.take_p2p_object_for_device(device) {
-                unsafe { teardown_p2p_devices(iface, dev1, dev2) };
+            while let Some((dev1, dev2, generation)) =
+                iface.take_p2p_object_for_device_with_generation(device)
+            {
+                unsafe { teardown_p2p_devices(iface, dev1, dev2, generation) };
             }
             let count = iface.collect_access_bits_bufs_for_device(device, ab_bufs);
             iface.device_destroy(device, |_pin| {
@@ -1610,8 +1617,10 @@ fn finish_retiring_parent(
             (NvStatus::OK, count)
         }
         UvmDestroyParent::Session(session) => {
-            while let Some((dev1, dev2)) = iface.take_p2p_object_for_session(session) {
-                unsafe { teardown_p2p_devices(iface, dev1, dev2) };
+            while let Some((dev1, dev2, generation)) =
+                iface.take_p2p_object_for_session_with_generation(session)
+            {
+                unsafe { teardown_p2p_devices(iface, dev1, dev2, generation) };
             }
             let count = iface.collect_access_bits_bufs_for_session(session, ab_bufs);
             let unpin = |_pin: u32| {
@@ -1991,19 +2000,21 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_p2p_object_create(
             (Some((g1, _)), Some((g2, _))) if g1 != 0 && g2 != 0 && g1 != g2 => Some((g1, g2)),
             _ => None,
         };
+        let mut mailbox_generation = 0u64;
         if let Some((g1, g2)) = hw_pair {
-            if crate::rmapi_node::setup_p2p_mailbox_pair(g1, g2).is_none() {
-                return NV_ERR_NOT_SUPPORTED.0;
+            match crate::rmapi_node::setup_p2p_mailbox_pair(g1, g2) {
+                Some((_, _, generation)) => mailbox_generation = generation,
+                None => return NV_ERR_NOT_SUPPORTED.0,
             }
         }
-        match iface.p2p_object_create(dev1, dev2) {
+        match iface.p2p_object_create_with_generation(dev1, dev2, mailbox_generation) {
             Ok(h) => {
                 *p2p_handle_out = h;
                 NvStatus::OK.0
             }
             Err(st) => {
                 if let Some((g1, g2)) = hw_pair {
-                    crate::rmapi_node::teardown_p2p_mailbox_pair(g1, g2);
+                    crate::rmapi_node::teardown_p2p_mailbox_pair(g1, g2, mailbox_generation);
                 }
                 st.0
             }
@@ -2017,8 +2028,10 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_p2p_object_destroy(session: u64, p2p_ha
     unsafe {
         let _guard = LockGuard::acquire();
         let iface = iface_mut();
-        if let Some((dev1, dev2)) = iface.p2p_object_devices(session, p2p_handle) {
-            teardown_p2p_devices(iface, dev1, dev2);
+        if let Some((dev1, dev2, generation)) =
+            iface.p2p_object_devices_with_generation(session, p2p_handle)
+        {
+            teardown_p2p_devices(iface, dev1, dev2, generation);
         }
         iface.p2p_object_destroy(session, p2p_handle).0
     }
@@ -4533,15 +4546,12 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_p2p_caps(
         let (peer_a, peer_b, nvlink_links, pcie_ok) =
             match (iface.device_hw_ids(dev_a), iface.device_hw_ids(dev_b)) {
                 (Some((g_a, _)), Some((g_b, _))) if g_a != 0 && g_b != 0 && g_a != g_b => {
-                    let nvl_ab = crate::rmapi_node::nvlink_link_count(g_a, g_b);
-                    let nvl_ba = crate::rmapi_node::nvlink_link_count(g_b, g_a);
-                    let nvl = if nvl_ab > 0 && nvl_ba > 0 {
-                        nvl_ab.min(nvl_ba)
-                    } else {
-                        0
-                    };
-                    let ok = crate::rmapi_node::pcie_p2p_allowed(g_a, g_b);
-                    match crate::rmapi_node::p2p_peer_ids(g_a, g_b) {
+                    // Serialize the whole capability snapshot with engine-pool mutation and
+                    // deactivation (lock order: rm_api_lock -> node mutex). This blocks for
+                    // the node mutex: stock UVM treats a non-OK status from
+                    // nvUvmInterfaceGetP2PCaps as a setup failure, not a retry.
+                    let (nvl, ok, peer_ids) = crate::rmapi_node::p2p_caps_snapshot(g_a, g_b);
+                    match peer_ids {
                         Some((pa, pb)) => (u32::from(pa), u32::from(pb), nvl, ok),
                         None => (INVALID_PEER_ID, INVALID_PEER_ID, nvl, ok),
                     }

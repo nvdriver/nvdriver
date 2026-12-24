@@ -28,6 +28,8 @@ struct nv_rs_gpu_owner {
     int key, runtime_error, runtime_gr_reset_state;
     bool runtime_parked, runtime_started, runtime_stopping, runtime_stop_req;
     bool runtime_hshub_req, runtime_lock, runtime_pm_parked;
+    bool runtime_hshub_spin;
+    u32 runtime_hshub_state, runtime_hshub_seq;
     int runtime_wq;
     unsigned runtime_ready, runtime_stopped, runtime_stop;
 };
@@ -276,6 +278,7 @@ static void schedule_wait(struct nv_rs_gpu_owner *owner, const int *wq, bool pen
     case 2: // competing requests
         owner->runtime_gr_reset_state = 1;
         owner->runtime_hshub_req = true;
+        owner->runtime_hshub_state = 1;
         break;
     case 3:
         assert(pending && owner->runtime_hshub_req);
@@ -284,6 +287,7 @@ static void schedule_wait(struct nv_rs_gpu_owner *owner, const int *wq, bool pen
     case 4: // model the stop caller while the worker is asleep
         owner->runtime_gr_reset_state = 1;
         owner->runtime_hshub_req = true;
+        owner->runtime_hshub_state = 1;
         assert(owner->runtime_hshub_done == 1);
         stop_worker(owner);
         break;

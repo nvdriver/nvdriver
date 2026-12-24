@@ -1029,6 +1029,61 @@ class TestNodeLockOrder(unittest.TestCase):
         offenders = [name for name, body in self.bodies.items() if blocking.search(body)]
         self.assertFalse(offenders, f"Blocking lock in {', '.join(offenders)}")
 
+    def test_get_p2p_caps_blocks_for_node_mutex(self):
+        # Stock UVM callers treat a non-OK nvUvmInterfaceGetP2PCaps status as a setup
+        # failure, so this bridge entry point must wait for the node mutex rather than
+        # return BUSY_RETRY from a trylock.
+        body = self.bodies["get_p2p_caps"]
+        self.assertNotIn("BUSY_RETRY", body)
+        self.assertNotIn("NodeTryGuard", body)
+        self.assertIn("p2p_caps_snapshot", body)
+
+    def test_p2p_caps_snapshot_holds_node_mutex(self):
+        # The get_p2p_caps bridge only names the helper; the node mutex is acquired
+        # inside the non-guest p2p_caps_snapshot helper and must cover its reads.
+        rmapi = without_comments(
+            (ROOT / "src/nvidia/kernel/rmapi_node.rs").read_text(encoding="utf-8")
+        )
+        guard = re.compile(r"\blet\s+(_\w+)\s*=\s*RmapiNodeLockGuard::acquire\(\)\s*;")
+        reads = re.compile(r"\b(?:nvlink_link_count|pcie_p2p_allowed|p2p_peer_ids)\s*\(")
+        checked = 0
+        for name, body in rust_functions(rmapi):
+            if name != "p2p_caps_snapshot":
+                continue
+            first = reads.search(body)
+            if first is None:
+                continue  # the nv_rs_edu_guest stub
+            checked += 1
+            lock = guard.search(body)
+            self.assertIsNotNone(lock, "p2p_caps_snapshot must hold the node mutex")
+            self.assertLess(
+                lock.end(), first.start(),
+                "p2p_caps_snapshot reads the snapshot before the node guard",
+            )
+            for site in reads.finditer(body):
+                self.assertLess(lock.end(), site.start())
+                self.assertTrue(
+                    guard_covers(body, guard.pattern, site),
+                    "p2p_caps_snapshot read is not covered by a live node guard",
+                )
+            # An explicit drop before the reads, or an acquire in a block that ends
+            # before them, must fail the same check.
+            dropped = body.replace(
+                lock.group(0), lock.group(0) + f" drop({lock.group(1)});", 1
+            )
+            self.assertFalse(
+                all(guard_covers(dropped, guard.pattern, site)
+                    for site in reads.finditer(dropped)),
+                "an explicit guard drop before the reads must not count as covered",
+            )
+            expired = body.replace(lock.group(0), "{" + lock.group(0) + "}", 1)
+            self.assertFalse(
+                all(guard_covers(expired, guard.pattern, site)
+                    for site in reads.finditer(expired)),
+                "a guard whose scope ends before the reads must not count as covered",
+            )
+        self.assertEqual(checked, 1, "Expected one non-guest p2p_caps_snapshot helper")
+
     def test_e_removing_dup_memory_guard_is_detected(self):
         self.assertIn("dup_memory", self.bodies)
         body = self.bodies["dup_memory"]

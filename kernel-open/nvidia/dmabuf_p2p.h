@@ -59,6 +59,9 @@ struct nv_rs_dmabuf_pin {
     u64 bytes;
     u64 dyn_bar1_cookie;
     u32 bar1_deferred; /* enum nv_rs_dmabuf_bar1 */
+    /* Non-zero when the export uses the pre-GSP runtime BAR1 identity window, which
+     * is retired when the runtime stops (revoked with dynamic BAR1 pins). */
+    u32 runtime_bar1;
 };
 
 /* NVreg_GrdmaPciTopoCheckOverride */
@@ -139,7 +142,10 @@ struct nv_rs_dmabuf_removal {
  * (nv_rs_dmabuf_drop_pdev_pins(), which never waits), and once the device is gone end the
  * removal. Freeing exported memory needs no revoke: the export's pin keeps it. */
 void nv_rs_dmabuf_revoke_pdev(struct pci_dev *pdev, struct nv_rs_dmabuf_removal *removal);
-void nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev);
+/* Revokes the dma-bufs that use the dynamic BAR1 window (or the pre-GSP runtime identity
+ * window) of `pdev`. Returns false when an importer stayed active past the drain bound: the
+ * export keeps its BAR1 placement, so the caller must retain the window. */
+bool nv_rs_dmabuf_revoke_dyn_bar1(struct pci_dev *pdev);
 /* The static BAR1 window now ends at static_end: revoke the exports with an address above it. As
  * with a removal, the caller then drops their pins under nv_rs_rmapi_lock. */
 void nv_rs_dmabuf_revoke_bar1_above(struct pci_dev *pdev, u64 static_end);

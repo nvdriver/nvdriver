@@ -76,6 +76,9 @@ struct nv_rs_gpu_owner {
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
     int runtime_hshub_rc;
+    u32 runtime_hshub_state, runtime_hshub_seq;
+    u32 runtime_hshub_token;
+    bool runtime_hshub_spin;
     int runtime_error;
 };
 
@@ -90,6 +93,8 @@ struct nv_rs_gpu_owner {
 #define atomic_set(p, v) (*(p) = (v))
 #define IS_ERR(p) ((p) == NULL)
 #define PTR_ERR(p) (-ENOMEM)
+#define spin_lock(p) ((void)(p))
+#define spin_unlock(p) ((void)(p))
 
 static bool runtime_engines = true;
 static struct mutex runtime_owner_lock;

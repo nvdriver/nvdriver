@@ -757,6 +757,9 @@ struct P2pObjectSlot {
     session_handle: u64,
     dev1: u64,
     dev2: u64,
+    /// Generation token from the hardware mailbox pair that supplied this object's
+    /// reference; 0 when no hardware mailbox was used (GA10x direct BAR1 path).
+    mailbox_generation: u64,
 }
 
 #[allow(dead_code)]
@@ -1815,6 +1818,17 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 
     /// `nvUvmInterfaceP2pObjectCreate` (`nv_uvm_interface.c:1291-1310`).
     pub fn p2p_object_create(&mut self, dev1: u64, dev2: u64) -> Result<u32, NvStatus> {
+        self.p2p_object_create_with_generation(dev1, dev2, 0)
+    }
+
+    /// [`Self::p2p_object_create`] recording the hardware mailbox pair generation for
+    /// teardown ownership.
+    pub fn p2p_object_create_with_generation(
+        &mut self,
+        dev1: u64,
+        dev2: u64,
+        mailbox_generation: u64,
+    ) -> Result<u32, NvStatus> {
         if dev1 == dev2 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
@@ -1842,6 +1856,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     session_handle,
                     dev1,
                     dev2,
+                    mailbox_generation,
                 });
                 return Ok(handle);
             }
@@ -1851,11 +1866,21 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 
     /// Returns `(dev1, dev2)` for a P2P object handle before destruction.
     pub fn p2p_object_devices(&self, session: u64, p2p_handle: u32) -> Option<(u64, u64)> {
+        self.p2p_object_devices_with_generation(session, p2p_handle)
+            .map(|(d1, d2, _)| (d1, d2))
+    }
+
+    /// Returns `(dev1, dev2, mailbox_generation)` for a P2P object handle before destruction.
+    pub fn p2p_object_devices_with_generation(
+        &self,
+        session: u64,
+        p2p_handle: u32,
+    ) -> Option<(u64, u64, u64)> {
         self.p2p_objects
             .iter()
             .flatten()
             .find(|p| p.session_handle == session && p.handle == p2p_handle)
-            .map(|p| (p.dev1, p.dev2))
+            .map(|p| (p.dev1, p.dev2, p.mailbox_generation))
     }
 
     fn device_in_session(&self, device: u64, session: u64) -> bool {
@@ -1869,11 +1894,20 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     /// so callers can release one hardware mailbox reference per object while device IDs
     /// remain live before `device_destroy`.
     pub fn take_p2p_object_for_device(&mut self, device: u64) -> Option<(u64, u64)> {
+        self.take_p2p_object_for_device_with_generation(device)
+            .map(|(d1, d2, _)| (d1, d2))
+    }
+
+    /// [`Self::take_p2p_object_for_device`] including the mailbox pair generation.
+    pub fn take_p2p_object_for_device_with_generation(
+        &mut self,
+        device: u64,
+    ) -> Option<(u64, u64, u64)> {
         for slot in self.p2p_objects.iter_mut() {
             if let Some(p) = *slot {
                 if p.dev1 == device || p.dev2 == device {
                     *slot = None;
-                    return Some((p.dev1, p.dev2));
+                    return Some((p.dev1, p.dev2, p.mailbox_generation));
                 }
             }
         }
@@ -1885,6 +1919,15 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     /// can release one hardware mailbox reference per object while device IDs remain live
     /// before `session_destroy`.
     pub fn take_p2p_object_for_session(&mut self, session: u64) -> Option<(u64, u64)> {
+        self.take_p2p_object_for_session_with_generation(session)
+            .map(|(d1, d2, _)| (d1, d2))
+    }
+
+    /// [`Self::take_p2p_object_for_session`] including the mailbox pair generation.
+    pub fn take_p2p_object_for_session_with_generation(
+        &mut self,
+        session: u64,
+    ) -> Option<(u64, u64, u64)> {
         for idx in 0..MAX_UVM_P2P_OBJECTS {
             if let Some(p) = self.p2p_objects[idx] {
                 if p.session_handle == session
@@ -1892,7 +1935,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     || self.device_in_session(p.dev2, session)
                 {
                     self.p2p_objects[idx] = None;
-                    return Some((p.dev1, p.dev2));
+                    return Some((p.dev1, p.dev2, p.mailbox_generation));
                 }
             }
         }

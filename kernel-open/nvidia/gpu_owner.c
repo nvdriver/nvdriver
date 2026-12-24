@@ -53,6 +53,7 @@ struct nv_rs_gpu_owner {
     struct completion runtime_stopped;
     struct completion runtime_gr_reset_done;
     struct completion runtime_hshub_done;
+    spinlock_t runtime_hshub_spin;
     wait_queue_head_t runtime_wq;
     atomic_t runtime_starting;
     struct task_struct *runtime_task;
@@ -67,6 +68,9 @@ struct nv_rs_gpu_owner {
     atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight, 3=preparing */
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
+    u32 runtime_hshub_state; /* 0=idle, 1=queued, 2=claimed/in_flight */
+    u32 runtime_hshub_seq;   /* bumped on completion/start; rejects stale snapshots */
+    u32 runtime_hshub_token; /* per-request token; guards timeout cancel and drain */
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
     int runtime_error;
@@ -1536,6 +1540,22 @@ static void nv_rs_runtime_publish_ready_cb(void *ctx)
     complete(&owner->runtime_ready);
 }
 
+/* Claim a queued HSHUB update for the runtime worker (state 1 -> 2). Returns false
+ * when the requester cancelled it before the worker observed the request. */
+static bool nv_rs_runtime_hshub_claim(struct nv_rs_gpu_owner *owner)
+{
+    bool claimed = false;
+
+    spin_lock(&owner->runtime_hshub_spin);
+    if (owner->runtime_hshub_state == 1 && READ_ONCE(owner->runtime_hshub_req)) {
+        owner->runtime_hshub_state = 2;
+        WRITE_ONCE(owner->runtime_hshub_req, false);
+        claimed = true;
+    }
+    spin_unlock(&owner->runtime_hshub_spin);
+    return claimed;
+}
+
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -1579,10 +1599,8 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;
     }
-    if (READ_ONCE(owner->runtime_hshub_req) && !READ_ONCE(owner->runtime_stop_req)) {
-        WRITE_ONCE(owner->runtime_hshub_req, false);
+    if (!READ_ONCE(owner->runtime_stop_req) && nv_rs_runtime_hshub_claim(owner))
         return 3;
-    }
     if (!READ_ONCE(owner->runtime_stop_req))
         return 2;
     if (owner->runtime_pm_parked) {
@@ -1643,7 +1661,6 @@ void nv_rs_runtime_wait_stop(struct nv_rs_pci *pci)
             continue;
         }
         if (READ_ONCE(owner->runtime_hshub_req) && !READ_ONCE(owner->runtime_stop_req)) {
-            WRITE_ONCE(owner->runtime_hshub_req, false);
             nv_rs_runtime_hshub_complete(pci, -ENOSYS);
             continue;
         }
@@ -1663,33 +1680,105 @@ void nv_rs_runtime_hshub_get_args(struct nv_rs_pci *pci, u32 *out_cfg4)
     out_cfg4[3] = owner->runtime_hshub_cfg[3];
 }
 
+u32 nv_rs_runtime_hshub_seq(struct nv_rs_pci *pci)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+    u32 seq;
+
+    if (!owner)
+        return 0;
+    spin_lock(&owner->runtime_hshub_spin);
+    seq = owner->runtime_hshub_seq;
+    spin_unlock(&owner->runtime_hshub_spin);
+    return seq;
+}
+
 void nv_rs_runtime_hshub_complete(struct nv_rs_pci *pci, int rc)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     if (!owner)
         return;
-    owner->runtime_hshub_rc = rc;
-    complete(&owner->runtime_hshub_done);
+    spin_lock(&owner->runtime_hshub_spin);
+    if (owner->runtime_hshub_state != 0) {
+        owner->runtime_hshub_rc = rc;
+        owner->runtime_hshub_state = 0;
+        /* A completed worker update may have changed the HSHUB registers; bump the
+         * sequence so snapshots captured before it are rejected and rebuilt. */
+        owner->runtime_hshub_seq++;
+        WRITE_ONCE(owner->runtime_hshub_req, false);
+        complete(&owner->runtime_hshub_done);
+    }
+    spin_unlock(&owner->runtime_hshub_spin);
 }
 
-int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6)
+int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1, u32 cfg2, u32 cfg6,
+                                       u32 seq)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     unsigned long left;
-    if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
+    u32 token;
+    int rc;
+
+    if (!owner)
         return -ENODEV;
+    spin_lock(&owner->runtime_hshub_spin);
+    /* Report an outstanding worker update before checking parked/stop_req: a runtime
+     * stop must not hide an in-flight update from the direct-write fence. */
+    if (owner->runtime_hshub_state != 0) {
+        spin_unlock(&owner->runtime_hshub_spin);
+        return -EINPROGRESS;
+    }
+    /* The payload carries a snapshot of all peer slots; reject it when a completed
+     * update (or a new runtime session) superseded that snapshot. Checked before the
+     * parked/stop status: callers treat -ENODEV as permission for direct writes, which
+     * a stale snapshot would use to overwrite a completed worker update. */
+    if (owner->runtime_hshub_seq != seq) {
+        spin_unlock(&owner->runtime_hshub_spin);
+        return -EAGAIN;
+    }
+    if (!owner->runtime_parked || READ_ONCE(owner->runtime_stop_req)) {
+        spin_unlock(&owner->runtime_hshub_spin);
+        return -ENODEV;
+    }
+    token = ++owner->runtime_hshub_token;
     reinit_completion(&owner->runtime_hshub_done);
     owner->runtime_hshub_cfg[0] = cfg0;
     owner->runtime_hshub_cfg[1] = cfg1;
     owner->runtime_hshub_cfg[2] = cfg2;
     owner->runtime_hshub_cfg[3] = cfg6;
     owner->runtime_hshub_rc = -EIO;
+    owner->runtime_hshub_state = 1;
     WRITE_ONCE(owner->runtime_hshub_req, true);
+    spin_unlock(&owner->runtime_hshub_spin);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_hshub_done, msecs_to_jiffies(5000));
-    if (NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000, "HSHUB reprogram by the runtime thread"))
+    spin_lock(&owner->runtime_hshub_spin);
+    if (owner->runtime_hshub_token == token && owner->runtime_hshub_state == 0) {
+        rc = owner->runtime_hshub_rc;
+        spin_unlock(&owner->runtime_hshub_spin);
+        return rc;
+    }
+    if (owner->runtime_hshub_token != token) {
+        /* A newer request replaced this one before its result was read. */
+        spin_unlock(&owner->runtime_hshub_spin);
+        return -EBUSY;
+    }
+    /* Timeout: cancel before the worker claims it, or drain a claimed update so no
+     * stale routing write can land after the caller returns. */
+    if (owner->runtime_hshub_state == 1) {
+        owner->runtime_hshub_state = 0;
+        WRITE_ONCE(owner->runtime_hshub_req, false);
+        spin_unlock(&owner->runtime_hshub_spin);
+        (void)NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000, "HSHUB reprogram by the runtime thread");
         return -ETIMEDOUT;
-    return owner->runtime_hshub_rc;
+    }
+    spin_unlock(&owner->runtime_hshub_spin);
+    (void)wait_for_completion_timeout(&owner->runtime_hshub_done, msecs_to_jiffies(5000));
+    spin_lock(&owner->runtime_hshub_spin);
+    rc = (owner->runtime_hshub_token == token && owner->runtime_hshub_state == 0)
+        ? owner->runtime_hshub_rc : -EBUSY;
+    spin_unlock(&owner->runtime_hshub_spin);
+    return rc;
 }
 
 bool nv_rs_runtime_gr_reset_in_flight(struct nv_rs_pci *pci)
@@ -1851,15 +1940,24 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     init_completion(&owner->runtime_stop);
     reinit_completion(&owner->runtime_stopped);
     init_completion(&owner->runtime_gr_reset_done);
-    init_completion(&owner->runtime_hshub_done);
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
     owner->runtime_stop_req = false;
     WRITE_ONCE(owner->runtime_stopping, false);
     atomic_set(&owner->runtime_gr_reset_state, 0);
     owner->runtime_gr_reset_rc = 0;
+    spin_lock(&owner->runtime_hshub_spin);
+    /* Reinit, never init_completion(): a requester may still be sleeping on this
+     * completion after its queued update was dropped by a stop, and init_completion()
+     * would reset the wait queue and lose that waiter. Its token now differs, so it
+     * wakes on the next complete() (or timeout) and returns -EBUSY. */
+    reinit_completion(&owner->runtime_hshub_done);
     owner->runtime_hshub_req = false;
+    owner->runtime_hshub_state = 0;
+    owner->runtime_hshub_seq++;
+    owner->runtime_hshub_token++;
     owner->runtime_hshub_rc = 0;
+    spin_unlock(&owner->runtime_hshub_spin);
     owner->runtime_error = 0;
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
@@ -2205,8 +2303,10 @@ int nv_rs_gpu_owner_create(struct nv_rs_pci *pci, const struct nv_rs_probe_info 
     mutex_init(&owner->runtime_lock);
     mutex_init(&owner->runtime_gr_reset_lock);
     spin_lock_init(&owner->runtime_gr_reset_spin);
+    spin_lock_init(&owner->runtime_hshub_spin);
     atomic_set(&owner->runtime_gr_reset_state, 0);
     init_completion(&owner->runtime_stopped);
+    init_completion(&owner->runtime_hshub_done);
     atomic_set(&owner->operation_waiters,0);
     INIT_DELAYED_WORK(&owner->retry, retry_worker);
     owner->gpu = kzalloc(nv_rs_gpu_state_size(), GFP_KERNEL);

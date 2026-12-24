@@ -76,9 +76,11 @@ pub const PMU_IDLE_MASK_2_STRIDE: u32 = 4;
 pub const IDLE_MASK_GR: u32 = 0x0038_0001;
 pub const IDLE_MASK_1_GR: u32 = 0x0070_0000;
 pub const IDLE_MASK_2_GR: u32 = 0x0000_0007;
-/// Bit 7 is FB / LTC memory busy, bit 29 is PCIE. stock divergence SD-67: stock's GV100 memory
-/// counter has bit 7 only. This counter also gates HBM PLL writes, so bit 29 stays.
-pub const IDLE_MASK_FB: u32 = 0x2000_0080;
+/// Bit 7 is FB / LTC memory busy. Bit 29 (PCIE) increments on every BAR0/MMIO read (~32 cycles
+/// per read, observed on g003), so including it makes the strict-zero pre-write quiescence check
+/// (and organic idle while the driver polls ECC) impossible; the quiescence counter uses bit 7
+/// only (SD-67).
+pub const IDLE_MASK_FB: u32 = 0x0000_0080;
 
 /// Parsed summary of a single VBIOS `BIT 'P'` `P[10]` Power Device entry (v2.0).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
