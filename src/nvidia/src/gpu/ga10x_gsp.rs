@@ -2731,12 +2731,35 @@ pub fn route_control_copyback(
 }
 
 /// Returns `true` when GSP-RM populates output fields inside the control parameter struct
-/// even on a non-zero RM status (currently `NV0073_CTRL_CMD_DP_AUXCH_CTRL` `0x0073_1341`,
-/// which returns `retryTimeMs` and `replyType` on `NV_ERR_BUSY_RETRY` / `NV_ERR_TIMEOUT_RETRY`
-/// per `ctrl0073dp.h:140-149`).
+/// even on a non-zero RM status:
+/// - `NV0073_CTRL_CMD_SYSTEM_GET_CONNECT_STATE` (`0x0073_0108`, `ctrl0073system.h`) and
+///   `NV0073_CTRL_CMD_DP_AUXCH_CTRL` (`0x0073_1341`, `ctrl0073dp.h:140-149`) return `retryTimeMs`
+///   (and `replyType` / `size`) on retryable defer/timeout statuses;
+/// - `NV0073_CTRL_CMD_DP_CTRL` (`0x0073_1343`) and `NV0073_CTRL_CMD_DP2X_LINK_TRAINING_CTRL`
+///   (`0x0073_1383`) populate `data`, `err` (e.g. `NV0073_CTRL_DP_ERR_LINK_TRAINING`), and
+///   `retryTimeMs` on link-training failure statuses while leaving `NOT_SUPPORTED` and
+///   dispatcher-rejected buffers untouched.
 pub const fn control_copies_params_on_error(cmd: u32, st: u32) -> bool {
-    use crate::rmapi::status::{BUSY_RETRY, TIMEOUT_RETRY};
-    cmd == 0x0073_1341 && (st == BUSY_RETRY.0 || st == TIMEOUT_RETRY.0)
+    use crate::rmapi::status::{
+        BUFFER_TOO_SMALL, BUSY_RETRY, INVALID_CLIENT, INVALID_OBJECT_HANDLE, INVALID_PARAM_STRUCT,
+        NOT_READY, NOT_SUPPORTED, TIMEOUT, TIMEOUT_RETRY,
+    };
+    if st == 0 {
+        return false;
+    }
+    match cmd {
+        0x0073_0108 | 0x0073_1341 => {
+            st == BUSY_RETRY.0 || st == NOT_READY.0 || st == TIMEOUT.0 || st == TIMEOUT_RETRY.0
+        }
+        0x0073_1343 | 0x0073_1383 => {
+            st != NOT_SUPPORTED.0
+                && st != BUFFER_TOO_SMALL.0
+                && st != INVALID_CLIENT.0
+                && st != INVALID_OBJECT_HANDLE.0
+                && st != INVALID_PARAM_STRUCT.0
+        }
+        _ => false,
+    }
 }
 
 /// The transport a large RPC runs on.
@@ -7921,17 +7944,35 @@ mod tests {
     #[test]
     fn ga10x_control_aux_retry_preserves_error_copyback_only_for_aux_retry() {
         let busy = crate::rmapi::status::BUSY_RETRY.0;
+        let not_ready = crate::rmapi::status::NOT_READY.0;
+        let timeout = crate::rmapi::status::TIMEOUT.0;
         let timeout_retry = crate::rmapi::status::TIMEOUT_RETRY.0;
+        let generic = crate::rmapi::status::GENERIC.0;
         let invalid = crate::rmapi::status::INVALID_ARGUMENT.0;
+        let bad_param_struct = crate::rmapi::status::INVALID_PARAM_STRUCT.0;
         let unsupported = crate::rmapi::status::NOT_SUPPORTED.0;
 
-        assert!(control_copies_params_on_error(0x0073_1341, busy));
-        assert!(control_copies_params_on_error(0x0073_1341, timeout_retry));
-        assert!(!control_copies_params_on_error(0x0073_1341, 0));
-        assert!(!control_copies_params_on_error(0x0073_1341, invalid));
-        assert!(!control_copies_params_on_error(0x0073_1341, unsupported));
-        assert!(!control_copies_params_on_error(0x0073_1343, busy));
+        for cmd in [0x0073_0108, 0x0073_1341] {
+            assert!(control_copies_params_on_error(cmd, busy));
+            assert!(control_copies_params_on_error(cmd, not_ready));
+            assert!(control_copies_params_on_error(cmd, timeout));
+            assert!(control_copies_params_on_error(cmd, timeout_retry));
+            assert!(!control_copies_params_on_error(cmd, 0));
+            assert!(!control_copies_params_on_error(cmd, generic));
+            assert!(!control_copies_params_on_error(cmd, invalid));
+            assert!(!control_copies_params_on_error(cmd, unsupported));
+        }
+        for cmd in [0x0073_1343, 0x0073_1383] {
+            assert!(control_copies_params_on_error(cmd, busy));
+            assert!(control_copies_params_on_error(cmd, timeout));
+            assert!(control_copies_params_on_error(cmd, generic));
+            assert!(control_copies_params_on_error(cmd, invalid));
+            assert!(!control_copies_params_on_error(cmd, 0));
+            assert!(!control_copies_params_on_error(cmd, unsupported));
+            assert!(!control_copies_params_on_error(cmd, bad_param_struct));
+        }
         assert!(!control_copies_params_on_error(0x2080_0102, timeout_retry));
+        assert!(!control_copies_params_on_error(0x2080_0102, generic));
         // Retry statuses must still propagate back to the caller as RM errors (no native fallback).
         assert_eq!(
             route_control_copyback(Ok((busy, false)), 48),
