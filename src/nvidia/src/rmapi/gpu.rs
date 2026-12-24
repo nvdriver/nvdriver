@@ -7059,9 +7059,10 @@ fn put_ce_caps_v2(present: u8, words: &[u16; 8], params: &mut [u8]) -> NvStatus 
 /// `0x20800147` `NV2080_CTRL_CMD_GPU_GET_ENGINE_PARTNERLIST` (144 bytes): in `engineType@0`,
 /// `partnershipClassId@4`, `runqueue@8`; out `numPartners@0xc`, `partnerList[32]@0x10`.
 /// Stock returns the engines sharing the input engine's runlist/PBDMA, excluding the input.
-/// For Pascal GP102..GP108 the GR engine (type 1) shares its runlist with the present shared
-/// GRCEs taken from the `kernel_ce` mapping (GP106 default: present `0x0f`, shared `0x03` ->
-/// COPY0/COPY1 = engine types 9 and 10), and each GRCE names GR back; async CEs have no partner.
+/// For Pascal GP102..GP108 the GR engine (type 1) names only the first shared GRCE partner
+/// (COPY0 = engine type 9): stock 580.196.11 P106-090 capture `0x20800147` with class 0xc06f
+/// returns `numPartners=1, partner[0]=9`, even though GP106 also shares GRCE1 (COPY1/engine 10).
+/// Each shared GRCE names GR back; async CEs have no partner.
 pub fn pascal_engine_partnerlist(
     active_nvlink_mask: u32,
     mapping: &CeMapping,
@@ -7094,11 +7095,11 @@ pub fn pascal_engine_partnerlist(
     let mut count = 0usize;
     match engine {
         1 => {
-            for lce in 0..kernel_ce::GRCE_COUNT {
-                if (grce_mask >> lce) & 1 != 0 {
-                    partners[count] = 9 + lce as u32;
-                    count += 1;
-                }
+            // Stock 580.196.11 P106-090 returns only COPY0 (engine 9) for GR, the first
+            // present shared GRCE, even when GRCE1 (COPY1/engine 10) is shared too.
+            if let Some(lce) = (0..kernel_ce::GRCE_COUNT).find(|&lce| (grce_mask >> lce) & 1 != 0) {
+                partners[0] = 9 + lce as u32;
+                count = 1;
             }
         }
         9..=28 => {
