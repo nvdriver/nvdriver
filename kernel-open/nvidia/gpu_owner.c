@@ -1713,15 +1713,17 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
         spin_unlock(&owner->runtime_hshub_spin);
         return -EINPROGRESS;
     }
-    if (!owner->runtime_parked || READ_ONCE(owner->runtime_stop_req)) {
-        spin_unlock(&owner->runtime_hshub_spin);
-        return -ENODEV;
-    }
     /* The payload carries a snapshot of all peer slots; reject it when a completed
-     * update (or a new runtime session) superseded that snapshot. */
+     * update (or a new runtime session) superseded that snapshot. Checked before the
+     * parked/stop status: callers treat -ENODEV as permission for direct writes, which
+     * a stale snapshot would use to overwrite a completed worker update. */
     if (owner->runtime_hshub_seq != seq) {
         spin_unlock(&owner->runtime_hshub_spin);
         return -EAGAIN;
+    }
+    if (!owner->runtime_parked || READ_ONCE(owner->runtime_stop_req)) {
+        spin_unlock(&owner->runtime_hshub_spin);
+        return -ENODEV;
     }
     token = ++owner->runtime_hshub_token;
     reinit_completion(&owner->runtime_hshub_done);

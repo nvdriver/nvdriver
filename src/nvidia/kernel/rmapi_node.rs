@@ -12340,38 +12340,55 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
         }
         let mut resolved_ranges = crate::kernel_vec::AutoKernelVec::<DmabufRange>::new();
         #[cfg(not(nv_rs_edu_guest))]
-        let (dyn_bar1_cookie, count, bar1_deferred, runtime_bar1) = {
-            // GSP-RM GPUs keep the static 1:1 prefix from BAR1 offset 0 and may map the
-            // rest dynamically. Pre-GSP Volta (GV100) has the native runtime identity
-            // window at `bar1_identity_base` covering `bar1_identity_bytes` of VRAM, or a
-            // dynamic window on small-BAR1 boards. An unestablished window is refused.
-            let (static_base, static_end, dyn_active, runtime_bar1) = match crate::ga10x::get(obj.gpu) {
-                Some(g) => (0u64, g.mem.bar1_mapped, g.dyn_bar1.is_active(), 0u32),
-                None => {
-                    let base = bar1_identity_base(obj.gpu);
-                    let bytes = bar1_identity_bytes(obj.gpu);
-                    let dyn_active = bar1_dynamic_active(obj.gpu);
-                    (base, bytes, dyn_active, u32::from(bytes != 0))
+        let (dyn_bar1_cookie, count, bar1_deferred, runtime_bar1) = match crate::ga10x::get(obj.gpu) {
+            Some(g) => {
+                let static_end = g.mem.bar1_mapped;
+                // What the ranges mean must not change within one export: `is_active` is fixed while the node lock is
+                // held, `is_live` is not (`publish_facts` sets it after dropping that lock).
+                let dyn_active = g.dyn_bar1.is_active();
+                if dyn_active {
+                    let bar1 = dmabuf_deferral(vram_runs.0.as_slice(), static_end);
+                    if bar1 == BAR1_DEFERRED_DYNAMIC && !nv_rs_rmapi_dyn_bar1_is_live(obj.gpu) {
+                        return status::NOT_SUPPORTED.0;
+                    }
+                    match defer_dmabuf_vram_ranges(
+                        vram_runs.0.as_slice(),
+                        static_end,
+                        max_ranges,
+                        &mut resolved_ranges.0,
+                    ) {
+                        Ok(c) => (0u64, c, bar1, 0u32),
+                        Err(e) => return e.0,
+                    }
+                } else {
+                    let mut ops = GpuHybridBar1Ops(obj.gpu);
+                    match resolve_dmabuf_bar1_ranges_with(
+                        vram_runs.0.as_slice(),
+                        0,
+                        static_end,
+                        false,
+                        false,
+                        max_ranges,
+                        &mut ops,
+                        &mut resolved_ranges.0,
+                    ) {
+                        Ok((cookie, c)) => (cookie, c, BAR1_PLACED, 0u32),
+                        Err(e) => return e.0,
+                    }
                 }
-            };
-            if static_end == 0 && !dyn_active {
-                return status::NOT_SUPPORTED.0;
             }
-            if dyn_active && static_base == 0 {
-                let bar1 = dmabuf_deferral(vram_runs.0.as_slice(), static_end);
-                if bar1 == BAR1_DEFERRED_DYNAMIC && !nv_rs_rmapi_dyn_bar1_is_live(obj.gpu) {
+            None => {
+                // Pre-GSP Volta (GV100): native runtime BAR1 identity window at
+                // `bar1_identity_base` covering `bar1_identity_bytes` of VRAM, or a
+                // dynamic window on small-BAR1 boards. The deferred mapper is GSP-RM
+                // only, so pre-GSP exports always resolve eagerly (the dynamic window
+                // through `GpuHybridBar1Ops`). An unestablished window is refused.
+                let static_base = bar1_identity_base(obj.gpu);
+                let static_end = bar1_identity_bytes(obj.gpu);
+                let dyn_active = bar1_dynamic_active(obj.gpu);
+                if static_end == 0 && !dyn_active {
                     return status::NOT_SUPPORTED.0;
                 }
-                match defer_dmabuf_vram_ranges(
-                    vram_runs.0.as_slice(),
-                    static_end,
-                    max_ranges,
-                    &mut resolved_ranges.0,
-                ) {
-                    Ok(c) => (0u64, c, bar1, runtime_bar1),
-                    Err(e) => return e.0,
-                }
-            } else {
                 let dyn_live = dyn_active && nv_rs_rmapi_dyn_bar1_is_live(obj.gpu);
                 let mut ops = GpuHybridBar1Ops(obj.gpu);
                 match resolve_dmabuf_bar1_ranges_with(
@@ -12384,7 +12401,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
                     &mut ops,
                     &mut resolved_ranges.0,
                 ) {
-                    Ok((cookie, c)) => (cookie, c, BAR1_PLACED, runtime_bar1),
+                    Ok((cookie, c)) => (cookie, c, BAR1_PLACED, u32::from(static_end != 0)),
                     Err(e) => return e.0,
                 }
             }
