@@ -113,7 +113,7 @@ enum { NV_RS_SEMSURF_WAITER_REGISTER, NV_RS_SEMSURF_WAITER_FIRE, NV_RS_SEMSURF_S
 static void nv_rs_trace_semsurf(u32 kind, u64 obj, u64 index, u64 a, u64 b, s32 status)
 { (void)kind; (void)obj; (void)index; (void)a; (void)b; (void)status; }
 
-struct nv_rs_kms_device { int dummy; };
+struct nv_rs_kms_device { u32 h_client; bool client_freed_on_remove; u32 unconfirmed_client_on_remove; };
 struct nv_rs_rm_kernel_cb_ex {
     void (*func)(void *arg, void *data, u32 h_event, u32 data_val, u32 status);
     void *arg;
@@ -198,7 +198,7 @@ static void test_cb(void *ctx) { cb_fired++; cb_ctx_seen = ctx; }
 
 int main(void)
 {
-    struct nv_rs_kms_device dev = { 0 };
+    struct nv_rs_kms_device dev = { .h_client = 0xc1d00001U };
     struct nv_rs_kms_semsurf *ss = kzalloc(sizeof(*ss), GFP_KERNEL);
     ss->values = calloc(4, sizeof(u64));
     ss->count = 4;
@@ -346,6 +346,41 @@ int main(void)
     kms_semsurf_destroy(&dev, ss);
     assert(free_count == 3);
     assert(free_order[0] == 0x000b0001U);
+    assert(live_allocs == 0);
+
+    /* 7. Post-GPU-remove destroy: an UNCONFIRMED root RM free keeps issuing the
+     *    per-handle frees (the client can still exist in GSP-RM and deliver waiter
+     *    callbacks registered on the semsurf handle); a CONFIRMED client destroy
+     *    skips them (the client destroy already purged callbacks and freed handles). */
+    free_count = 0;
+    memset(free_order, 0, sizeof(free_order));
+    struct nv_rs_kms_device removed = { .h_client = 0U };
+    struct nv_rs_kms_semsurf *surv = kzalloc(sizeof(*surv), GFP_KERNEL);
+    surv->values = calloc(4, sizeof(u64));
+    surv->count = 4;
+    surv->rm_client = 0xc1d00001U;
+    surv->rm_semsurf_handle = 0x000b0001U;
+    surv->rm_sem_mem_handle = 0x000b0002U;
+    surv->rm_max_mem_handle = 0x000b0003U;
+    INIT_LIST_HEAD(&surv->waiters);
+    removed.unconfirmed_client_on_remove = 0xc1d00001U;
+    kms_semsurf_destroy(&removed, surv);
+    assert(free_count == 3);
+    assert(free_order[0] == 0x000b0001U);
+
+    free_count = 0;
+    struct nv_rs_kms_semsurf *gone = kzalloc(sizeof(*gone), GFP_KERNEL);
+    gone->values = calloc(4, sizeof(u64));
+    gone->count = 4;
+    gone->rm_client = 0xc1d00001U;
+    gone->rm_semsurf_handle = 0x000b0001U;
+    gone->rm_sem_mem_handle = 0x000b0002U;
+    gone->rm_max_mem_handle = 0x000b0003U;
+    INIT_LIST_HEAD(&gone->waiters);
+    removed.client_freed_on_remove = true;
+    removed.unconfirmed_client_on_remove = 0U;
+    kms_semsurf_destroy(&removed, gone);
+    assert(free_count == 0);
     assert(live_allocs == 0);
     return 0;
 }

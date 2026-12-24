@@ -2237,14 +2237,23 @@ CLOSE_CHANNEL_FIELDS = r"""
     void __iomem *disp_bar0, *disp_fe;
     struct nv_rs_modeset_dma_buf core_pb, notify_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
-    bool rm_disp_ready, core_ch_ready;
+    bool rm_disp_ready, core_ch_ready, gpu_removed, client_freed_on_remove;
+    u32 unconfirmed_client_on_remove;
+    struct nv_rs_kms_retained_session *remove_retention;
     bool win_ready[NV_RS_KMS_MAX_HEADS], cursor_ready[NV_RS_KMS_MAX_HEADS];
 """
 
 
 def close_device(source):
+    # The teardown first: `kms_put_device_locked` (and master's `kms_close_device` through it)
+    # call it, and the harnesses that record channel detaches emit their push-buffer mock before
+    # this string so the teardown's detach calls bind to it, not to close_dependencies' abort macro.
     signature = "static void kms_put_device_locked(struct nv_rs_kms_device *dev)\n{"
-    return extract_function(source, signature) + "\n" + extract_function(source, "static void kms_close_device(")
+    return (
+        extract_function(source, "static void kms_teardown_display_hw_locked(")
+        + "\n" + extract_function(source, signature)
+        + "\n" + extract_function(source, "static void kms_close_device(")
+    )
 
 
 def close_dependencies(source):
@@ -2283,6 +2292,12 @@ static void list_splice_init(struct list_head *from, struct list_head *to) {
 static void kms_release_retained_mem_list(struct list_head *list) {
     assert(list_empty(list));
 }
+static void kms_detach_mem_list_gpu_locked(struct nv_rs_kms_device *dev) {
+    (void)dev;
+}
+static void kms_release_detached_sysmem_dma(struct nv_rs_kms_device *dev) {
+    (void)dev;
+}
 static u32 released_client;
 static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
     assert(gpu == 0x10U);
@@ -2291,7 +2306,8 @@ static void nv_rs_modeset_dma_release_client(u32 gpu, u32 client) {
 """ + "\n".join((
         extract_function(source, "static void kms_dma_release("),
         extract_function(source, "static void kms_retained_session_release("),
-        extract_function(source, "static void kms_retire_retained_sessions("),
+        extract_function(source, "static bool kms_retire_retained_sessions("),
+        extract_function(source, "static void kms_settle_retained_session("),
     ))
 
 
@@ -2877,6 +2893,13 @@ static u32 ev_n;
 static bool mock_idle_ok = true;
 static u32 mock_free_nvdisp_st = 0U;
 static u32 mock_free_root_st = 0U;
+static u32 mock_free_root_fail_first = 0U;
+/* Scripted statuses for frees of the harness's fixed root-client handle
+ * (make_dev's h_client == 0xc1d00000U), consumed before fail_first/st;
+ * channel frees never touch it. */
+static u32 mock_free_root_script[4];
+static u32 mock_free_root_script_n = 0U;
+static u32 mock_free_root_script_i = 0U;
 static bool mock_teardown_ok = true;
 static u32 dma_free_calls = 0U;
 
@@ -2905,6 +2928,9 @@ static void ida_destroy(int *i) {{ (void)i; }}
 #define spin_lock_irqsave(l, f) do {{ (void)(l); (f) = 0; }} while (0)
 #define spin_unlock_irqrestore(l, f) do {{ (void)(l); (void)(f); }} while (0)
 static void wake_up_all(int *wq) {{ (void)wq; }}
+/* The settle's concurrent-retry wait never fires in these single-threaded cases;
+ * if it ever does, the harness must fail loudly instead of blocking. */
+#define wait_event(wq, cond) do {{ if (!(cond)) abort(); }} while (0)
 static void atomic_set(int *v, int val) {{ *v = val; }}
 static void nv_rs_modeset_unregister_irq_callback(u32 slot) {{ (void)slot; }}
 static void cancel_delayed_work_sync(int *w) {{ (void)w; }}
@@ -2944,6 +2970,12 @@ static u32 kms_rm_free_status(u32 root, u32 parent, u32 old) {{
         return mock_free_nvdisp_st;
     }}
     log_ev_push(EV_RM_FREE_CLIENT, old);
+    if (old == 0xc1d00000U && mock_free_root_script_i < mock_free_root_script_n)
+        return mock_free_root_script[mock_free_root_script_i++];
+    if (mock_free_root_fail_first) {{
+        mock_free_root_fail_first--;
+        return 0x56U;
+    }}
     return mock_free_root_st;
 }}
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
@@ -2963,6 +2995,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {retain_block}
 {retain_masks_fn}
 {retain_fn}
+{extract_function(source, "static bool kms_has_retiring_session(")}
 {close_dependencies(source)}
 {close_fn}
 
@@ -3081,16 +3114,90 @@ int main(void) {{
            nv_rs_retained_dsc_cleanups[0].sink_mask == 0x0800U); /* 0x2000 NOT published yet! */
 
     /* Retry while root FREE still fails: DMA stays pinned and 0x2000 stays gated. */
-    kms_retire_retained_sessions(0x10U, true);
+    kms_retire_retained_sessions(0x10U, true, 0U);
     assert(dma_free_calls == 0U && released_client == 0U && !list_empty(&nv_rs_retained_session_list));
     assert(nv_rs_retained_dsc_cleanups[0].sink_mask == 0x0800U);
 
     /* Once RM confirms teardown (0x57), core_pb frees and 0x2000 DSC becomes eligible! */
     mock_free_root_st = 0x57U;
-    kms_retire_retained_sessions(0x10U, true);
+    kms_retire_retained_sessions(0x10U, true, 0U);
     assert(dma_free_calls == 1U && list_empty(&nv_rs_retained_session_list));
     assert(released_client == 0xc1d00000U);
     assert(nv_rs_retained_dsc_cleanups[0].sink_mask == (0x0800U | 0x2000U));
+
+    /* Case 4b (Minor, final-close propagation): removal-time root FREE failed and parked the
+     * retained-session record; final close's direct re-check fails once more (0x56 via
+     * fail-first), but the close-time retirement of that record confirms (0x57), so root_freed
+     * propagates: the record's core_pb releases and the unconfirmed client state clears. */
+    ev_n = 0;
+    dma_free_calls = 0U;
+    released_client = 0U;
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+    mock_idle_ok = false;
+    mock_free_nvdisp_st = 0x1fU;
+    mock_free_root_st = 0x56U;
+    mock_free_root_fail_first = 0U;
+    struct nv_rs_kms_device *d4b = make_dev(bar0, &pb);
+    d4b->heads[0].hw_active = true;
+    d4b->heads[0].hw_detach_pending = true;
+    d4b->heads[0].hw_dsc_enabled = true;
+    d4b->heads[0].hw_dpy_id = 0x2000U;
+    d4b->core_pb.os_handle = (void *)0xdead0003ULL;
+    kms_teardown_display_hw_locked(d4b, false);
+    assert(d4b->unconfirmed_client_on_remove == 0xc1d00000U);
+    assert(!list_empty(&nv_rs_retained_session_list));
+    /* Final close: the direct re-check free fails once (fail-first -> 0x56), then the
+     * close-time retirement of the removal-time record confirms 0x57. */
+    mock_free_root_fail_first = 1U;
+    mock_free_root_st = 0x57U;
+    kms_teardown_display_hw_locked(d4b, true);
+    assert(released_client == 0xc1d00000U);
+    assert(dma_free_calls == 1U);
+    assert(list_empty(&nv_rs_retained_session_list));
+    assert(d4b->unconfirmed_client_on_remove == 0U);
+    mock_free_root_fail_first = 0U;
+    mock_free_root_st = 0U;
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+
+    /* Case 4c (Minor, direct-confirmation settle): removal parked the record; final close's
+     * direct re-check SUCCEEDS (0: the free destroys the client now). The matching record
+     * must settle from that confirmation alone: a second root FREE on the destroyed client
+     * answers INVALID_OBJECT_HANDLE (0x33) and can never retire it, which would leave the
+     * record's unquiesced masks gating reopens with -EBUSY until a stop verdict. */
+    ev_n = 0;
+    dma_free_calls = 0U;
+    released_client = 0U;
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
+    mock_idle_ok = false;
+    mock_free_nvdisp_st = 0x1fU;
+    struct nv_rs_kms_device *d4c = make_dev(bar0, &pb);
+    d4c->heads[0].hw_active = true;
+    d4c->heads[0].hw_detach_pending = true;
+    d4c->heads[0].hw_dsc_enabled = true;
+    d4c->heads[0].hw_dpy_id = 0x2000U;
+    d4c->core_pb.os_handle = (void *)0xdead0004ULL;
+    /* Removal: the root free fails (0x56) and parks the record. */
+    mock_free_root_script[0] = 0x56U;
+    mock_free_root_script[1] = 0U;    /* final close's direct re-check destroys the client */
+    mock_free_root_script[2] = 0x33U; /* any further free: INVALID_OBJECT_HANDLE */
+    mock_free_root_script[3] = 0x33U;
+    mock_free_root_script_n = 4U;
+    mock_free_root_script_i = 0U;
+    kms_teardown_display_hw_locked(d4c, false);
+    assert(d4c->unconfirmed_client_on_remove == 0xc1d00000U);
+    assert(!list_empty(&nv_rs_retained_session_list));
+    kms_teardown_display_hw_locked(d4c, true);
+    /* The record settled from the direct confirmation: exactly two root frees ran
+     * (the failed removal free + the confirming re-check), never a third on the
+     * destroyed client. */
+    assert(mock_free_root_script_i == 2U);
+    assert(released_client == 0xc1d00000U);
+    assert(dma_free_calls == 1U);
+    assert(list_empty(&nv_rs_retained_session_list));
+    assert(d4c->unconfirmed_client_on_remove == 0U);
+    mock_free_root_script_n = 0U;
+    mock_free_root_script_i = 0U;
+    memset(nv_rs_retained_dsc_cleanups, 0, sizeof(nv_rs_retained_dsc_cleanups));
 
     return 0;
 }}
@@ -3169,6 +3276,7 @@ struct nv_rs_kms_connector_info {{
 struct nv_rs_kms_device {{
     u32 h_client;
     bool rm_disp_ready, hw_channels_ready;
+    bool gpu_removed;
     bool has_physical_connectors;
     bool connector_probe_ok;
     u32 num_heads;
@@ -3212,6 +3320,7 @@ static void test_mutex_lock(pthread_mutex_t *m) {{
 }}
 #define mutex_lock(m) test_mutex_lock(m)
 #define mutex_unlock(m) pthread_mutex_unlock(m)
+#define READ_ONCE(x) (*(const volatile typeof(x) *)&(x))
 /* as the default virtual_display=1 */
 static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) {{ return dev->has_physical_connectors ? 0U : 1U; }}
 static u32 kms_map_nv0073_connector_type(u32 t, u32 dt, u8 *internal) {{
@@ -3249,6 +3358,7 @@ static struct nv_rs_kms_device *active_dev;
 static u32 mock_supported_mask = 0x2000U;
 static u32 mock_connected_mask = 0x0000U;
 static bool mock_interleave_arm_cleanup = false;
+static bool mock_probe_removal = false;
 
 /* Pthread barriers for both reversed completion order and reversed sample order (C3Z5C). */
 static int bar_mode = 0; /* 1 = pause first GET_CONNECT_STATE, 2 = pause first GET_SUPPORTED */
@@ -3263,6 +3373,13 @@ static u32 kms_rm_control(u32 h_client, u32 h_object, u32 cmd, void *params, u32
     /* Independently verify production wire opcodes (0x00730107 GET_SUPPORTED, 0x00730108 GET_CONNECT_STATE). */
     if (cmd == 0x00730107U) {{
         ((struct nv0073_get_supported_params *)params)->display_mask = mock_supported_mask;
+        /* A GPU removal landing between the query's entry check and this probe:
+         * the teardown clears the channels and marks the device removed. */
+        if (mock_probe_removal && active_dev) {{
+            mock_probe_removal = false;
+            active_dev->hw_channels_ready = false;
+            active_dev->gpu_removed = true;
+        }}
         pthread_mutex_lock(&bar_mtx);
         if (bar_mode == 2 && !first_paused) {{
             first_paused = true;
@@ -3360,6 +3477,16 @@ int main(void) {{
     mock_supported_mask = 0U; /* a GPU without displays keeps its virtual connector */
     assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U && conns[0].connected);
     assert(!dev.has_physical_connectors);
+
+    /* 3c. Removal began after the probe that cleared the channels: the early no-channels
+     * branch reports the removal (-ENODEV), not an empty inventory. */
+    mock_supported_mask = 0x2000U;
+    dev.hw_channels_ready = true;
+    dev.gpu_removed = false;
+    mock_probe_removal = true;
+    count = 9U;
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == -ENODEV && count == 0U);
+    dev.gpu_removed = false;
     mock_supported_mask = 0x2000U;
     mock_connected_mask = 0U;
     dev.hw_channels_ready = true;
@@ -3448,12 +3575,12 @@ int main(void) {{
         perm_has_dpy_fn = extract_function(source, "static bool nv_rs_modeset_perm_has_dpy_locked(")
         set_dpy_attr_fn = extract_function(source, "static long nv_rs_modeset_set_dpy_attribute(")
         # the removal table and the in-creation mark kms_open_device consults (nv_rs_ms_cb_remove sets them), up to
-        # kms_gpu_removing_locked: kms_dev_removing_locked after it has no caller here (-Wunused-function)
+        # kms_set_gpu_removing: the extracted kms_dev_get consults kms_dev_removing_locked, so it stays with the table
         removal_state = extract_block(
             source,
             "static u32 nv_rs_kms_removing_gpus[NV_RS_KMS_MAX_GPUS];",
-            "static bool kms_dev_removing_locked(",
-        ).removesuffix("static bool kms_dev_removing_locked(")
+            "static void kms_set_gpu_removing(",
+        ).removesuffix("static void kms_set_gpu_removing(")
         harness = f"""
 #include <assert.h>
 #include <errno.h>
@@ -3786,9 +3913,9 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 {retain_block}
 {retain_masks_fn}
 {retain_fn}
-{close_dependencies(source)}
 {has_retiring_locked_fn}
 {has_retiring_fn}
+{close_dependencies(source)}
 {has_unquiesced_fn}
 {adopt_fn}
 {has_closing_fn}
@@ -3809,6 +3936,7 @@ static u32 nv_rs_modeset_gsp_detach_pushbuf(u32 gpu, u32 client, u32 cls, u32 he
 {close_fn}
 {open_fn}
 {perm_has_dpy_fn}
+{extract_function(source, "static struct nv_rs_kms_device *kms_dev_get(")}
 {set_dpy_attr_fn}
 
 static void *closer_thread(void *arg) {{
@@ -5876,8 +6004,9 @@ static void assert_nvkms_push_locks_held(const struct nv_rs_kms_device *d) {{
     assert(nv_rs_modeset_owner_lock == 1);
     assert(active_nvkms_dev->commit_lock == 1);
     assert(nv_rs_kms_lock == 0);
-    if (active_nvkms_file)
-        assert(active_nvkms_file->lock == 1);
+    /* f->lock is intentionally NOT part of this contract: under the DPMS lock
+     * order (commit_lock -> owner_lock -> f->lock) the ownership locks are
+     * released before the command, like the DPMS handler itself documents. */
 }}
 
 static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_rs_modeset_file *f, u32 h) {{
@@ -5887,6 +6016,12 @@ static bool kms_dev_removing_locked(const struct nv_rs_kms_device *d) {{
     assert(nv_rs_kms_lock == 1);
     return d->removing;
 }}
+/* The restructured cursor/LUT handlers retain the device across the lock drop;
+ * this harness does not model refcounts, so the reference is the device itself. */
+static struct nv_rs_kms_device *kms_dev_get(struct nv_rs_kms_device *d) {{
+    return d->removing ? NULL : d;
+}}
+static void kms_close_device(struct nv_rs_kms_device *d) {{ (void)d; }}
 static bool nv_rs_modeset_is_owner_locked(const struct nv_rs_modeset_file *f,
                                           const struct nv_rs_kms_device_slot *d) {{
     (void)d;

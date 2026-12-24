@@ -205,7 +205,15 @@ class DpAuxLockTests(unittest.TestCase):
             subprocess.run([probe], check=True, timeout=15)
 
     def test_close_cancels_the_hotplug_work_after_its_callback(self):
-        close = extract_function(MODESET_SOURCE.read_text(), "static void kms_put_device_locked(")
+        # This branch splits the heavy teardown out of kms_put_device_locked
+        # (kms_teardown_display_hw_locked); the hotplug cancellation and the
+        # memory-entry frees live there, not inline in the put.  The signature
+        # spans two lines, so the slice runs from it to the put that follows.
+        source = MODESET_SOURCE.read_text()
+        start = source.find("static void kms_teardown_display_hw_locked(")
+        end = source.find("/* Called with nv_rs_kms_open_lock held throughout close or open rollback. */")
+        close = source[start:end]
+        self.assertGreater(start, 0, "teardown function not found")
         unregister = close.index("nv_rs_modeset_unregister_irq_callback((u32)dev->hotplug_irq_slot)")
         cancel = close.index("cancel_work_sync(&dev->hotplug_work)")
         self.assertLess(unregister, cancel)
