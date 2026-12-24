@@ -11429,8 +11429,11 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 	rc = nv_rs_nvkms_validate_set_cursor_image(p->address, p->size, req[0], req[1], req[2]);
 	if (rc)
 		return rc;
-	/* Hold owner_lock -> f->lock -> commit_lock -> nv_rs_kms_lock continuously across
-	 * authorization, surface lookup, and Core cursor submission to prevent ownership TOCTOU. */
+	/* Lock order matches DPMS (commit_lock -> owner_lock -> f->lock): a DPMS write or
+	 * a removal takes commit_lock first, so waiting for it here under the ownership
+	 * locks would deadlock.  Authorize, take a device reference, and drop the
+	 * ownership locks before waiting for commit_lock; the grant and the surface are
+	 * revalidated after it, before the Core cursor submission. */
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	mutex_lock(&f->lock);
 	rc = nv_rs_modeset_authorize_disp_head_locked(f, req[0], req[1], req[2], false, &kms_dev);
@@ -11444,7 +11447,33 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		return -EINVAL;
 	}
+	kms_dev = kms_dev_get(kms_dev);
+	mutex_unlock(&f->lock);
+	mutex_unlock(&nv_rs_modeset_owner_lock);
+	if (!kms_dev)
+		return -ENODEV;
+
 	mutex_lock(&kms_dev->commit_lock);
+	mutex_lock(&nv_rs_modeset_owner_lock);
+	mutex_lock(&f->lock);
+	{
+		struct nv_rs_kms_device *recheck_dev = NULL;
+
+		rc = nv_rs_modeset_authorize_disp_head_locked(f, req[0], req[1], req[2],
+							      false, &recheck_dev);
+		if (rc == 0 && recheck_dev != kms_dev)
+			rc = -ENODEV;
+		if (rc == 0 && req[3] != 0 &&
+		    !nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], req[3]))
+			rc = -EINVAL;
+	}
+	mutex_unlock(&f->lock);
+	if (rc) {
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+		mutex_unlock(&kms_dev->commit_lock);
+		kms_close_device(kms_dev);
+		return rc;
+	}
 	mutex_lock(&nv_rs_kms_lock);
 	removing = kms_dev_removing_locked(kms_dev);
 	mutex_unlock(&nv_rs_kms_lock);
@@ -11478,9 +11507,9 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 	} else {
 		rc = -ENODEV;
 	}
-	mutex_unlock(&kms_dev->commit_lock);
-	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
+	mutex_unlock(&kms_dev->commit_lock);
+	kms_close_device(kms_dev);
 	if (rc)
 		return rc;
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 48u, &zero, sizeof(zero)))
@@ -11588,8 +11617,11 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 	in_en = req_buf[24u];
 	memcpy(&out_surf, req_buf + 40u, 4u);
 	out_en = req_buf[52u];
-	/* Hold owner_lock -> f->lock -> commit_lock -> nv_rs_kms_lock continuously across
-	 * head/display-scoped authorization, removal check, surface lookup, and Core LUT update. */
+	/* Lock order matches DPMS (commit_lock -> owner_lock -> f->lock): a DPMS write or
+	 * a removal takes commit_lock first, so waiting for it here under the ownership
+	 * locks would deadlock.  Authorize, take a device reference, and drop the
+	 * ownership locks before waiting for commit_lock; the delegated grant is
+	 * revalidated after it, before the Core LUT update. */
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	mutex_lock(&f->lock);
 	dev = nv_rs_modeset_find_disp_head_locked(f, req[0], req[1], req[2]);
@@ -11615,42 +11647,63 @@ static long nv_rs_modeset_set_lut(struct nv_rs_modeset_file *f,
 		mutex_unlock(&nv_rs_modeset_owner_lock);
 		return -EPERM;
 	}
+	kms_dev = kms_dev_get(kms_dev);
+	mutex_unlock(&f->lock);
+	mutex_unlock(&nv_rs_modeset_owner_lock);
+	if (!kms_dev)
+		return -ENODEV;
+
 	/* Serialize with concurrent DRM commits before reading the head's display binding so
 	 * a delegated caller is judged against the post-commit binding and removal state. */
 	mutex_lock(&kms_dev->commit_lock);
-	rc = nv_rs_modeset_authorize_disp_head_locked(f, req[0], req[1], req[2], true, NULL);
-	if (rc == 0) {
-		if ((in_surf != 0 &&
-		     !nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], in_surf)) ||
-		    (out_surf != 0 &&
-		     !nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], out_surf))) {
-			rc = -EINVAL;
-		} else if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
-			   !kms_dev->core_pb.cpu_va) {
-			rc = -ENODEV;
-		} else if (in_en != 0 || out_en != 0 || in_surf != 0 || out_surf != 0) {
-			/* Active LUT surface DMA upload requires LUT ctxdma binding; do not report fake success. */
-			rc = -ENODEV;
-		} else {
-			void __iomem *core_ctrl = kms_dev->disp_bar0 + 0x000U;
+	mutex_lock(&nv_rs_modeset_owner_lock);
+	mutex_lock(&f->lock);
+	{
+		struct nv_rs_kms_device *recheck_dev = NULL;
 
-			if (!nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,
-						 &kms_dev->core_put, 8U)) {
-				rc = -EBUSY;
-			} else {
-				nvdisp_pb_push1(&kms_dev->core_pb, &kms_dev->core_put,
-						NVDISP_CORE_UPDATE, 0x1U);
-				nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
-				mutex_lock(&nv_rs_kms_lock);
-				kms_dev->heads[req[2]].lut_seq++;
-				mutex_unlock(&nv_rs_kms_lock);
-				rc = 0;
-			}
+		rc = nv_rs_modeset_authorize_disp_head_locked(f, req[0], req[1], req[2],
+							      true, &recheck_dev);
+		if (rc == 0 && recheck_dev != kms_dev)
+			rc = -ENODEV;
+		if (rc == 0 &&
+		    ((in_surf != 0 &&
+		      !nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], in_surf)) ||
+		     (out_surf != 0 &&
+		      !nv_rs_nvkms_surface_exists((u64)(uintptr_t)f, req[0], out_surf))))
+			rc = -EINVAL;
+	}
+	mutex_unlock(&f->lock);
+	if (rc) {
+		mutex_unlock(&nv_rs_modeset_owner_lock);
+		mutex_unlock(&kms_dev->commit_lock);
+		kms_close_device(kms_dev);
+		return rc;
+	}
+	if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
+		   !kms_dev->core_pb.cpu_va) {
+		rc = -ENODEV;
+	} else if (in_en != 0 || out_en != 0 || in_surf != 0 || out_surf != 0) {
+		/* Active LUT surface DMA upload requires LUT ctxdma binding; do not report fake success. */
+		rc = -ENODEV;
+	} else {
+		void __iomem *core_ctrl = kms_dev->disp_bar0 + 0x000U;
+
+		if (!nvdisp_pb_make_room(core_ctrl, &kms_dev->core_pb,
+					 &kms_dev->core_put, 8U)) {
+			rc = -EBUSY;
+		} else {
+			nvdisp_pb_push1(&kms_dev->core_pb, &kms_dev->core_put,
+					NVDISP_CORE_UPDATE, 0x1U);
+			nvdisp_pb_kickoff(core_ctrl, kms_dev->core_put);
+			mutex_lock(&nv_rs_kms_lock);
+			kms_dev->heads[req[2]].lut_seq++;
+			mutex_unlock(&nv_rs_kms_lock);
+			rc = 0;
 		}
 	}
-	mutex_unlock(&kms_dev->commit_lock);
-	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
+	mutex_unlock(&kms_dev->commit_lock);
+	kms_close_device(kms_dev);
 	if (rc)
 		return rc;
 	if (copy_to_user((u8 __user *)(uintptr_t)p->address + 68u, &zero, sizeof(zero)))

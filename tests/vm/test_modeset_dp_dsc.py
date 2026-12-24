@@ -5992,8 +5992,9 @@ static void assert_nvkms_push_locks_held(const struct nv_rs_kms_device *d) {{
     assert(nv_rs_modeset_owner_lock == 1);
     assert(active_nvkms_dev->commit_lock == 1);
     assert(nv_rs_kms_lock == 0);
-    if (active_nvkms_file)
-        assert(active_nvkms_file->lock == 1);
+    /* f->lock is intentionally NOT part of this contract: under the DPMS lock
+     * order (commit_lock -> owner_lock -> f->lock) the ownership locks are
+     * released before the command, like the DPMS handler itself documents. */
 }}
 
 static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_rs_modeset_file *f, u32 h) {{
@@ -6003,6 +6004,12 @@ static bool kms_dev_removing_locked(const struct nv_rs_kms_device *d) {{
     assert(nv_rs_kms_lock == 1);
     return d->removing;
 }}
+/* The restructured cursor/LUT handlers retain the device across the lock drop;
+ * this harness does not model refcounts, so the reference is the device itself. */
+static struct nv_rs_kms_device *kms_dev_get(struct nv_rs_kms_device *d) {{
+    return d->removing ? NULL : d;
+}}
+static void kms_close_device(struct nv_rs_kms_device *d) {{ (void)d; }}
 static bool nv_rs_modeset_is_owner_locked(const struct nv_rs_modeset_file *f,
                                           const struct nv_rs_kms_device_slot *d) {{
     (void)d;
