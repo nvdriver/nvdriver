@@ -7939,11 +7939,9 @@ impl LiveEngine {
             for peer_id in 0..8usize {
                 let bit = 1u8 << peer_id;
                 let slot = self.p2p_peers[peer_id];
-                if slot.remote_gpu_id != 0 && !slot.is_nvlink {
-                    let cleared = self.destroy_p2p_mailbox_slot_checked(peer_id as u8);
-                    self.record_p2p_mailbox_cleanup(peer_id as u8, !cleared);
-                }
-                if (self.p2p_mailbox_cleanup_pending & bit) != 0 {
+                if (slot.remote_gpu_id != 0 && !slot.is_nvlink)
+                    || (self.p2p_mailbox_cleanup_pending & bit) != 0
+                {
                     let cleared = self.destroy_p2p_mailbox_slot_checked(peer_id as u8);
                     self.record_p2p_mailbox_cleanup(peer_id as u8, !cleared);
                 }
@@ -7964,8 +7962,12 @@ impl LiveEngine {
         } else {
             for peer_id in 0..8usize {
                 let slot = self.p2p_peers[peer_id];
-                if slot.remote_gpu_id != 0 && slot.is_nvlink {
-                    self.record_p2p_route_cleanup(peer_id as u8, true);
+                if slot.remote_gpu_id != 0 {
+                    if slot.is_nvlink {
+                        self.record_p2p_route_cleanup(peer_id as u8, true);
+                    } else {
+                        self.record_p2p_mailbox_cleanup(peer_id as u8, true);
+                    }
                 }
             }
             p2p_clean = self.p2p_route_cleanup_pending == 0
@@ -11261,7 +11263,7 @@ struct HshubSnapshot {
 /// *all* peers, so submitting a sentinel snapshot would overwrite unrelated peers' routes.
 fn hshub_read32_checked(eng: &LiveEngine, reg: u32) -> Option<u32> {
     let value = eng.pci_read32_checked(u64::from(reg)).ok()?;
-    (value != u32::MAX && (value >> 20) != 0xbad).then_some(value)
+    (!is_pri_fault_word(value)).then_some(value)
 }
 
 fn read_hshub_snapshot(eng: &LiveEngine) -> Option<HshubSnapshot> {
@@ -13729,17 +13731,10 @@ impl LiveEnginePool {
                 self.engines[idx_b].p2p_peers[peer_b].refcount = new_rc;
             }
             if new_rc == 0 {
-                let clear_hshub = |eng: &mut LiveEngine, peer_id: u8| {
-                    if peer_id >= 8 {
-                        return;
-                    }
-                    let cleared = read_hshub_snapshot(eng)
-                        .and_then(|snapshot| program_hshub_route(eng, peer_id, false, 0, snapshot))
-                        .is_some();
-                    eng.record_p2p_route_cleanup(peer_id, !cleared);
-                };
                 if self.engines[idx_a].p2p_peers[peer_a].is_nvlink {
-                    clear_hshub(&mut self.engines[idx_a], peer_a as u8);
+                    let cleared =
+                        self.engines[idx_a].clear_nvlink_peer_route_checked(peer_a as u8);
+                    self.engines[idx_a].record_p2p_route_cleanup(peer_a as u8, !cleared);
                 } else {
                     let cleared =
                         self.engines[idx_a].destroy_p2p_mailbox_slot_checked(peer_a as u8);
@@ -13748,7 +13743,9 @@ impl LiveEnginePool {
                 self.engines[idx_a].p2p_peers[peer_a] = P2pPeerSlot::empty();
                 if b_matches {
                     if self.engines[idx_b].p2p_peers[peer_b].is_nvlink {
-                        clear_hshub(&mut self.engines[idx_b], peer_b as u8);
+                        let cleared =
+                            self.engines[idx_b].clear_nvlink_peer_route_checked(peer_b as u8);
+                        self.engines[idx_b].record_p2p_route_cleanup(peer_b as u8, !cleared);
                     } else {
                         let cleared =
                             self.engines[idx_b].destroy_p2p_mailbox_slot_checked(peer_b as u8);

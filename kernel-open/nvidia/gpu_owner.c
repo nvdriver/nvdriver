@@ -69,6 +69,7 @@ struct nv_rs_gpu_owner {
     bool runtime_hshub_req;
     u32 runtime_hshub_state; /* 0=idle, 1=queued, 2=claimed/in_flight */
     u32 runtime_hshub_seq;   /* bumped on completion/start; rejects stale snapshots */
+    u32 runtime_hshub_token; /* per-request token; guards timeout cancel and drain */
     u32 runtime_hshub_cfg[4];
     int runtime_hshub_rc;
     int runtime_error;
@@ -1700,12 +1701,21 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
     unsigned long left;
-    if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
+    u32 token;
+    int rc;
+
+    if (!owner)
         return -ENODEV;
     spin_lock(&owner->runtime_hshub_spin);
+    /* Report an outstanding worker update before checking parked/stop_req: a runtime
+     * stop must not hide an in-flight update from the direct-write fence. */
     if (owner->runtime_hshub_state != 0) {
         spin_unlock(&owner->runtime_hshub_spin);
         return -EINPROGRESS;
+    }
+    if (!owner->runtime_parked || READ_ONCE(owner->runtime_stop_req)) {
+        spin_unlock(&owner->runtime_hshub_spin);
+        return -ENODEV;
     }
     /* The payload carries a snapshot of all peer slots; reject it when a completed
      * update (or a new runtime session) superseded that snapshot. */
@@ -1713,6 +1723,7 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
         spin_unlock(&owner->runtime_hshub_spin);
         return -EAGAIN;
     }
+    token = ++owner->runtime_hshub_token;
     reinit_completion(&owner->runtime_hshub_done);
     owner->runtime_hshub_cfg[0] = cfg0;
     owner->runtime_hshub_cfg[1] = cfg1;
@@ -1724,11 +1735,19 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     spin_unlock(&owner->runtime_hshub_spin);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_hshub_done, msecs_to_jiffies(5000));
-    if (left != 0)
-        return owner->runtime_hshub_rc;
+    spin_lock(&owner->runtime_hshub_spin);
+    if (owner->runtime_hshub_token == token && owner->runtime_hshub_state == 0) {
+        rc = owner->runtime_hshub_rc;
+        spin_unlock(&owner->runtime_hshub_spin);
+        return rc;
+    }
+    if (owner->runtime_hshub_token != token) {
+        /* A newer request replaced this one before its result was read. */
+        spin_unlock(&owner->runtime_hshub_spin);
+        return -EBUSY;
+    }
     /* Timeout: cancel before the worker claims it, or drain a claimed update so no
      * stale routing write can land after the caller returns. */
-    spin_lock(&owner->runtime_hshub_spin);
     if (owner->runtime_hshub_state == 1) {
         owner->runtime_hshub_state = 0;
         WRITE_ONCE(owner->runtime_hshub_req, false);
@@ -1736,10 +1755,12 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
         return -ETIMEDOUT;
     }
     spin_unlock(&owner->runtime_hshub_spin);
-    left = wait_for_completion_timeout(&owner->runtime_hshub_done, msecs_to_jiffies(5000));
-    if (left != 0)
-        return owner->runtime_hshub_rc;
-    return -EBUSY;
+    (void)wait_for_completion_timeout(&owner->runtime_hshub_done, msecs_to_jiffies(5000));
+    spin_lock(&owner->runtime_hshub_spin);
+    rc = (owner->runtime_hshub_token == token && owner->runtime_hshub_state == 0)
+        ? owner->runtime_hshub_rc : -EBUSY;
+    spin_unlock(&owner->runtime_hshub_spin);
+    return rc;
 }
 
 bool nv_rs_runtime_gr_reset_in_flight(struct nv_rs_pci *pci)
@@ -1907,10 +1928,12 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     WRITE_ONCE(owner->runtime_stopping, false);
     atomic_set(&owner->runtime_gr_reset_state, 0);
     owner->runtime_gr_reset_rc = 0;
+    spin_lock(&owner->runtime_hshub_spin);
     owner->runtime_hshub_req = false;
     owner->runtime_hshub_state = 0;
     owner->runtime_hshub_seq++;
     owner->runtime_hshub_rc = 0;
+    spin_unlock(&owner->runtime_hshub_spin);
     owner->runtime_error = 0;
     mutex_lock(&runtime_owner_lock);
     for (i = 0; i < NV_RS_MAX_RUNTIME_OWNERS; i++) {
