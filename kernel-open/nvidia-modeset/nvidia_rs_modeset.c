@@ -85,11 +85,12 @@ extern void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie);
 extern void nv_rs_modeset_register_bar1_revoke(void (*fn)(u32 gpu_id));
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
 				      struct nv_rs_modeset_vram_alloc *out);
-extern int nv_rs_modeset_acquire_rm_sysmem_pages(u32 h_client, u32 h_memory,
-						 struct page ***out_pages,
-						 u32 *out_page_count,
-						 u64 *out_size,
-						 u64 *out_pin_token);
+extern int nv_rs_modeset_acquire_rm_sysmem_pages_v2(u32 h_client, u32 h_memory,
+						    struct page ***out_pages,
+						    u32 *out_page_count,
+						    u64 *out_size,
+						    u32 *out_cache,
+						    u64 *out_pin_token);
 extern int nv_rs_modeset_read_semsurf(u32 h_client, u32 h_semsurf,
 				      u64 index, u64 *out_value);
 extern int nv_rs_rmapi_register_kms_pages(u32 client, u32 device, u32 handle,
@@ -464,6 +465,11 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV_RM_OP_DUP_OBJECT 0x37U
 
 /* Exact NV0073 control IDs (580.178.04 & 620.73.04 SDK headers). */
+/* Hotplug event of a subdevice, as nvkms-rm.c registers it (nvRmRegisterCallback, AllocDisplays). */
+#define NV01_EVENT_KERNEL_CALLBACK_EX         0x0000007eU
+#define NV2080_NOTIFIERS_HOTPLUG              1U
+#define NV2080_CMD_EVENT_SET_NOTIFICATION     0x20800301U
+#define NV2080_EVENT_SET_NOTIFICATION_REPEAT  2U
 #define NV0073_CMD_SYSTEM_GET_NUM_HEADS       0x00730102U
 #define NV0073_CMD_SYSTEM_GET_SUPPORTED       0x00730107U
 #define NV0073_CMD_SYSTEM_GET_CONNECT_STATE   0x00730108U
@@ -474,6 +480,8 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV0073_CMD_SPECIFIC_GET_CONNECTOR     0x00730250U
 #define NV0073_CMD_DFP_GET_INFO               0x00731140U
 #define NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE   0x00730273U
+#define NV0073_CMD_SPECIFIC_SET_OD_PACKET     0x00730288U
+#define NVC370_CMD_GET_CHANNEL_INFO           0xc3700104U
 #define NV0073_CMD_SPECIFIC_SET_HDMI_AUDIO_MUTESTREAM 0x00730275U
 #define NV0073_CMD_SPECIFIC_OR_GET_INFO       0x0073028bU
 #define NV0073_CMD_SPECIFIC_SET_MONITOR_POWER 0x00730295U
@@ -551,6 +559,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 /* Exact NvDisplay Core / Window / CursorImm method byte offsets (580.178.04 REA). */
 #define NVDISP_CORE_UPDATE             0x0200U
 #define NVDISP_CORE_SOR_SET_CTRL_BASE  0x0300U
+#define NVDISP_SOR_NONE                0xffffffffU
 #define NVDISP_CORE_WIN_SET_CTRL_BASE  0x1000U
 #define NVDISP_CORE_WIN_FMT_BOUNDS_OFF 0x0004U
 #define NVDISP_CORE_WIN_MAX_SCALE_OFF  0x000cU
@@ -617,6 +626,12 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_WIN_PRESENT_CTRL_IMMEDIATE   (1U << 4)
 #define NVDISP_WIN_SET_SURF_HI_ISO0    0x0658U
 #define NVDISP_WIN_SET_SURF_LO_ISO0    0x0670U
+/* A window channel's 4 KiB user area is 2 KiB of assembly state (what was pushed), then 2 KiB of armed
+ * state (what the display uses): 580.178.04 kern_disp_0300.c:233-236. */
+#define NVDISP_WIN_ARMED               0x0800U
+/* Window ring space that a commit reserves. A window-off before a detach reserves the same: a detach in the middle of
+ * a modeset must not use up the space of the flip that follows it. */
+#define NVDISP_WIN_COMMIT_BYTES        128U
 
 /* Standard DRM fourcc codes (inline so nvidia_rs_modeset.ko has zero DRM dependency). */
 #define NV_FOURCC(a, b, c, d) \
@@ -638,6 +653,7 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV_KMS_H_DISP_COMMON     0x00080003U
 #define NV_KMS_H_NVDISPLAY       0x00080004U
 #define NV_KMS_H_SF_USER         0x00080005U
+#define NV_KMS_H_HOTPLUG_EVENT   0x00080006U
 #define NV_KMS_H_CORE_PB_MEM     0x00080008U
 #define NV_KMS_H_CORE_PB_CTX     0x00080009U
 #define NV_KMS_H_WIN_PB_MEM_BASE 0x00080010U
@@ -911,11 +927,15 @@ struct nv_rs_kms_head_state {
 	/* Last programmed hardware display state so page flips skip full modeset/link training. */
 	bool hw_active;
 	u32  hw_dpy_id;
-	u32  hw_sor;
+	u32  hw_sor; /* NVDISP_SOR_NONE: another head has taken the SOR this head had */
 	u32  hw_sor_proto;
 	u64  hw_cursor_handle_id;
 	u32  hw_cursor_w;
 	u32  hw_fb_format;
+	/* The last window update sent turned the window off. False = it may hold a surface, also one from
+	 * before this driver. */
+	bool hw_win_off;
+	bool hw_win_off_unconfirmed; /* sent, but not seen to take effect: the window may still show the old surface */
 	struct nv_rs_kms_mode_timings hw_mode;
 	/* Per-head DP 1.4a DSC state (stored in head_state to keep kernel stack tiny). */
 	bool hw_detach_pending;          /* Core disable timed out; force quiesce + full modeset */
@@ -953,7 +973,6 @@ struct nv_rs_kms_retained_session {
 	u32 unquiesced_sink_mask;
 	u32 unquiesced_fec_mask;
 	u32 unquiesced_fec_ready_mask;
-	u32 unquiesced_power_off_mask;
 	struct nv_rs_modeset_dma_buf core_pb;
 	struct nv_rs_modeset_dma_buf win_pb[NV_RS_KMS_MAX_HEADS];
 	struct nv_rs_modeset_dma_buf crc_notifier_buf[NV_RS_KMS_MAX_HEADS];
@@ -1012,7 +1031,6 @@ struct nv_rs_kms_device {
 	u32 dsc_teardown_fec_mask;       /* displayId bits needing DP_CONFIGURE_FEC(false) */
 	u32 dsc_teardown_fec_ready_mask; /* displayId bits needing DPCD 0x00120 = 0 */
 	u32 dsc_disconnected_mask;       /* displayId bits confirmed disconnected by probe */
-	u32 dsc_pending_power_off_mask;  /* displayId bits needing DPMS off after DSC cleanup */
 	u64 dsc_teardown_gen;            /* bumped under nv_rs_kms_lock on cleanup/reuse */
 	struct mutex conn_probe_lock;    /* serializes RM GET_CONNECT_STATE sample + publish */
 	struct nv_rs_kms_retained_session *session_retention;
@@ -1062,10 +1080,85 @@ struct nv_rs_kms_retained_dsc_cleanup {
 	u32 sink_mask;
 	u32 fec_mask;
 	u32 fec_ready_mask;
-	u32 power_off_mask;
 };
 static struct nv_rs_kms_retained_dsc_cleanup
 	nv_rs_retained_dsc_cleanups[NV_RS_KMS_MAX_RETAINED_DSC];
+
+/* The display engine's instance-memory pointer, FE registers 0x610010 (enable and
+ * aperture) and 0x610014 (address >> 16), as RM left it.  RM programs them once, at
+ * GPU state init, through NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM
+ * (620.85.02 disp_inst_mem.c:362-399 instmemStateInitLocked), and never on a channel
+ * allocation.  Teardown stops the FE by clearing both, so the next display session on
+ * the same GPU writes back what RM had there; without it the new core channel never
+ * reads its push buffer.  Kept per GPU across devices, like the retained DSC cleanups.
+ * stock divergence SD-98. */
+#define NV_RS_KMS_MAX_SAVED_INSTMEM 8
+struct nv_rs_kms_saved_instmem {
+	bool active;
+	u32 gpu_id;
+	u32 cfg;
+	u32 addr;
+};
+static struct nv_rs_kms_saved_instmem nv_rs_saved_instmem[NV_RS_KMS_MAX_SAVED_INSTMEM];
+static DEFINE_SPINLOCK(nv_rs_saved_instmem_lock);
+
+static void kms_save_disp_instmem(u32 gpu_id, u32 cfg, u32 addr)
+{
+	struct nv_rs_kms_saved_instmem *dst = NULL;
+	unsigned long flags;
+	u32 i;
+
+	if (cfg == 0U)
+		return;
+	spin_lock_irqsave(&nv_rs_saved_instmem_lock, flags);
+	for (i = 0; i < NV_RS_KMS_MAX_SAVED_INSTMEM; i++) {
+		if (nv_rs_saved_instmem[i].active && nv_rs_saved_instmem[i].gpu_id == gpu_id) {
+			dst = &nv_rs_saved_instmem[i];
+			break;
+		}
+		if (!nv_rs_saved_instmem[i].active && !dst)
+			dst = &nv_rs_saved_instmem[i];
+	}
+	if (dst) {
+		dst->active = true;
+		dst->gpu_id = gpu_id;
+		dst->cfg = cfg;
+		dst->addr = addr;
+	}
+	spin_unlock_irqrestore(&nv_rs_saved_instmem_lock, flags);
+	if (!dst)
+		pr_warn("nvidia_rs_modeset: no slot to keep the display instance memory pointer of gpu_id=%u\n",
+			gpu_id);
+}
+
+/* Writes back the pointer kms_save_disp_instmem() kept, when both registers still
+ * read 0 (the value teardown left).  Anything else came from RM and is left alone. */
+static void kms_restore_disp_instmem(struct nv_rs_kms_device *dev)
+{
+	struct nv_rs_kms_saved_instmem saved = { 0 };
+	unsigned long flags;
+	u32 i;
+
+	if (!dev->disp_fe)
+		return;
+	spin_lock_irqsave(&nv_rs_saved_instmem_lock, flags);
+	for (i = 0; i < NV_RS_KMS_MAX_SAVED_INSTMEM; i++) {
+		if (nv_rs_saved_instmem[i].active && nv_rs_saved_instmem[i].gpu_id == dev->gpu_id) {
+			saved = nv_rs_saved_instmem[i];
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&nv_rs_saved_instmem_lock, flags);
+	if (!saved.active)
+		return;
+	if (readl(dev->disp_fe + 0x10010U) != 0U || readl(dev->disp_fe + 0x10014U) != 0U)
+		return;
+	/* Address first, so the enable bit never points the engine at address 0. */
+	writel(saved.addr, dev->disp_fe + 0x10014U);
+	writel(saved.cfg, dev->disp_fe + 0x10010U);
+	pr_info("nvidia_rs_modeset: display instance memory pointer restored: cfg 0x%08x addr 0x%08x\n",
+		readl(dev->disp_fe + 0x10010U), readl(dev->disp_fe + 0x10014U));
+}
 static LIST_HEAD(nv_rs_retained_session_list);
 static LIST_HEAD(nv_rs_kms_retiring_sessions);
 static atomic64_t nv_rs_retire_seq_gen = ATOMIC64_INIT(0);
@@ -1176,7 +1269,6 @@ static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *dev, u32 sink_bits,
 static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *dev);
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev);
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id);
-static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool on);
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs);
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head);
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev,
@@ -1573,6 +1665,52 @@ static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
 	up_read(&nv_rs_drm_cbs_rwsem);
 }
 
+/* Kernel callback of the NV2080_NOTIFIERS_HOTPLUG event. It has nothing to do: nvidia_rs.ko reads the plug
+ * and unplug masks from the same GSP-RM post and delivers them through the hotplug IRQ slot, which runs
+ * kms_hotplug_irq_trampoline(). The event exists because GSP-RM posts hotplugs only to a registered one. */
+static void kms_rm_hotplug_event(void *arg, void *data, u32 h_event, u32 data_val, u32 status)
+{
+}
+
+static struct nv_rs_rm_kernel_cb_ex kms_rm_hotplug_kcb = { .func = kms_rm_hotplug_event };
+
+/* NV0005_ALLOC_PARAMETERS (24 bytes). */
+struct nv_rs_kms_event_alloc_params {
+	u32 h_parent_client;
+	u32 h_src_resource;
+	u32 h_class;
+	u32 notify_index;
+	u64 data;
+};
+
+/* Ask GSP-RM for hotplug events of the subdevice: the event object, then EVENT_SET_NOTIFICATION with
+ * ACTION_REPEAT (nvkms-rm.c AllocDisplays). Without both, GSP-RM posts nothing when a monitor is plugged
+ * in or pulled. A failure is logged and the session goes on without hotplug, as stock does. */
+static void kms_register_hotplug_event(u32 h_client)
+{
+	struct nv_rs_kms_event_alloc_params ev = {
+		.h_parent_client = h_client,
+		.h_class = NV01_EVENT_KERNEL_CALLBACK_EX,
+		.notify_index = NV2080_NOTIFIERS_HOTPLUG,
+		.data = (u64)(uintptr_t)&kms_rm_hotplug_kcb,
+	};
+	/* NV2080_CTRL_EVENT_SET_NOTIFICATION_PARAMS (20 bytes): event, action, bNotifyState, info32, info16. */
+	u32 set[5] = { NV2080_NOTIFIERS_HOTPLUG, NV2080_EVENT_SET_NOTIFICATION_REPEAT, 0, 0, 0 };
+	u32 st;
+
+	BUILD_BUG_ON(sizeof(ev) != 24);
+	st = kms_rm_alloc_sized(h_client, NV_KMS_H_SUBDEVICE, NV_KMS_H_HOTPLUG_EVENT,
+				NV01_EVENT_KERNEL_CALLBACK_EX, &ev, sizeof(ev));
+	if (st != 0) {
+		pr_warn("nvidia_rs_modeset: failed to register the display hotplug event: 0x%x\n", st);
+		return;
+	}
+	st = kms_rm_control(h_client, NV_KMS_H_SUBDEVICE, NV2080_CMD_EVENT_SET_NOTIFICATION,
+			    set, sizeof(set));
+	if (st != 0)
+		pr_warn("nvidia_rs_modeset: failed to enable display hotplug notifications: 0x%x\n", st);
+}
+
 /* ---- Callbacks from nvidia_rs.ko ---- */
 
 static void nv_rs_modeset_revoke_gpu_devices(u32 gpu_id);
@@ -1858,6 +1996,7 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 		dev->gpu_id, dev_inst, dev->caps.core_channel_class,
 		dev->caps.window_channel_class, dev->caps.display_present,
 		dev->disp_bar0 ? 1U : 0U);
+	kms_restore_disp_instmem(dev);
 
 	/* Root client (NV01_ROOT_CLIENT = 0x0000): capture RM-assigned client handle. */
 	st = kms_rm_alloc_root(&h_client);
@@ -1885,6 +2024,8 @@ static void kms_init_rm_display_session(struct nv_rs_kms_device *dev)
 			  0x0073U, NULL);
 	if (st != 0)
 		goto done;
+
+	kms_register_hotplug_event(h_client);
 
 	/* Arch NvDisplay object (e.g. 0xc570/0xc670/0xc770/0xc970/0xca70/0xcb70; 0-byte params). */
 	if (dev->caps.disp_class != 0) {
@@ -2235,14 +2376,27 @@ static void kms_map_disp_bar0(struct nv_rs_kms_device *dev)
 		dev->disp_fe = ioremap(dev->caps.bar0_phys + 0x600000ULL, 0x40000UL);
 }
 
+/* Drops both mappings of kms_map_disp_bar0(). */
+static void kms_unmap_disp_bar0(struct nv_rs_kms_device *dev)
+{
+	if (dev->disp_bar0) {
+		iounmap(dev->disp_bar0);
+		dev->disp_bar0 = NULL;
+	}
+	if (dev->disp_fe) {
+		iounmap(dev->disp_fe);
+		dev->disp_fe = NULL;
+	}
+}
+
 static void kms_dp_retain_masks_locked(u32 gpu_id, u32 sink, u32 fec,
-				       u32 fec_ready, u32 power_off)
+				       u32 fec_ready)
 {
 	struct nv_rs_kms_retained_dsc_cleanup *dst = NULL;
 	struct nv_rs_kms_device *live;
 	u32 i;
 
-	if ((sink | fec | fec_ready | power_off) == 0U)
+	if ((sink | fec | fec_ready) == 0U)
 		return;
 	/* If a live device for this GPU already holds an active RM client,
 	 * deliver newly-retired masks directly so it never misses them. */
@@ -2251,9 +2405,7 @@ static void kms_dp_retain_masks_locked(u32 gpu_id, u32 sink, u32 fec,
 			live->dsc_teardown_sink_mask |= sink;
 			live->dsc_teardown_fec_mask |= fec;
 			live->dsc_teardown_fec_ready_mask |= fec_ready;
-			live->dsc_pending_power_off_mask |= power_off;
-			if (power_off != 0U)
-				live->heads[0].hw_pending_cleanup_dpy_mask |= power_off;
+			live->heads[0].hw_pending_cleanup_dpy_mask |= sink | fec | fec_ready;
 			live->dsc_teardown_gen++;
 			return;
 		}
@@ -2273,14 +2425,13 @@ static void kms_dp_retain_masks_locked(u32 gpu_id, u32 sink, u32 fec,
 		dst->sink_mask |= sink;
 		dst->fec_mask |= fec;
 		dst->fec_ready_mask |= fec_ready;
-		dst->power_off_mask |= power_off;
 	}
 }
 
 static void kms_dp_retain_pending_cleanups(struct nv_rs_kms_device *dev,
 					   u32 exclude_mask)
 {
-	u32 sink, fec, fec_ready, power_off;
+	u32 sink, fec, fec_ready;
 
 	if (!dev)
 		return;
@@ -2288,19 +2439,17 @@ static void kms_dp_retain_pending_cleanups(struct nv_rs_kms_device *dev,
 	sink = dev->dsc_teardown_sink_mask & ~exclude_mask;
 	fec = dev->dsc_teardown_fec_mask & ~exclude_mask;
 	fec_ready = dev->dsc_teardown_fec_ready_mask & ~exclude_mask;
-	power_off = dev->dsc_pending_power_off_mask & ~exclude_mask;
-	kms_dp_retain_masks_locked(dev->gpu_id, sink, fec, fec_ready, power_off);
+	kms_dp_retain_masks_locked(dev->gpu_id, sink, fec, fec_ready);
 	dev->dsc_teardown_sink_mask &= exclude_mask;
 	dev->dsc_teardown_fec_mask &= exclude_mask;
 	dev->dsc_teardown_fec_ready_mask &= exclude_mask;
-	dev->dsc_pending_power_off_mask &= exclude_mask;
 	mutex_unlock(&nv_rs_kms_lock);
 }
 
 /* The client is gone: either the firmware confirmed its free or the teardown of its GPU confirmed
  * the firmware stopped.  The record can go, but the sink-side work it still holds cannot: a stopped
- * firmware proves nothing about whether the monitor was told to disable DSC or FEC, or to power
- * off, so those masks move to the retained-DSC table where the next device on this GPU adopts them
+ * firmware proves nothing about whether the monitor was told to disable DSC or FEC,
+ * so those masks move to the retained-DSC table where the next device on this GPU adopts them
  * and retries the link work.  The caller has already marked the record retiring and linked it into
  * the retiring list, so a concurrent open cannot pick the same record. */
 static void kms_release_retained_mem_list(struct list_head *list);
@@ -2317,8 +2466,7 @@ static void kms_retained_session_release(struct nv_rs_kms_retained_session *s)
 	list_del_init(&s->link);
 	kms_dp_retain_masks_locked(s->gpu_id, s->unquiesced_sink_mask,
 				   s->unquiesced_fec_mask,
-				   s->unquiesced_fec_ready_mask,
-				   s->unquiesced_power_off_mask);
+				   s->unquiesced_fec_ready_mask);
 	mutex_unlock(&nv_rs_kms_lock);
 	if (s->core_pb.os_handle)
 		nv_rs_modeset_dma_free(&s->core_pb);
@@ -2504,7 +2652,7 @@ static bool kms_has_unquiesced_retained_session_locked(u32 gpu_id)
 	list_for_each_entry(s, &nv_rs_retained_session_list, link) {
 		if (s->gpu_id == gpu_id &&
 		    (s->unquiesced_sink_mask | s->unquiesced_fec_mask |
-		     s->unquiesced_fec_ready_mask | s->unquiesced_power_off_mask) != 0U)
+		     s->unquiesced_fec_ready_mask) != 0U)
 			return true;
 	}
 	return false;
@@ -2525,26 +2673,11 @@ static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *dev)
 		dev->dsc_teardown_sink_mask |= r->sink_mask;
 		dev->dsc_teardown_fec_mask |= r->fec_mask;
 		dev->dsc_teardown_fec_ready_mask |= r->fec_ready_mask;
-		dev->dsc_pending_power_off_mask |= r->power_off_mask;
-		if (r->power_off_mask != 0U)
-			dev->heads[0].hw_pending_cleanup_dpy_mask |= r->power_off_mask;
-		if ((r->sink_mask | r->fec_mask | r->fec_ready_mask | r->power_off_mask) != 0U)
+		dev->heads[0].hw_pending_cleanup_dpy_mask |=
+			r->sink_mask | r->fec_mask | r->fec_ready_mask;
+		if ((r->sink_mask | r->fec_mask | r->fec_ready_mask) != 0U)
 			dev->dsc_teardown_gen++;
 		memset(r, 0, sizeof(*r));
-	}
-}
-
-static void kms_dp_cancel_pending_power_off_locked(struct nv_rs_kms_device *dev,
-						   u32 dpy_id)
-{
-	u32 hi;
-
-	if (!dev || dpy_id == 0U)
-		return;
-	dev->dsc_pending_power_off_mask &= ~dpy_id;
-	if ((kms_dp_pending_dsc_mask_locked(dev) & dpy_id) == 0U) {
-		for (hi = 0; hi < NV_RS_KMS_MAX_HEADS; hi++)
-			dev->heads[hi].hw_pending_cleanup_dpy_mask &= ~dpy_id;
 	}
 }
 
@@ -2714,10 +2847,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				/* The front-end mapping is separate and may have come
 				 * up while the user area did not; nothing else owns it
 				 * once the device is dropped here. */
-				if (dev->disp_fe) {
-					iounmap(dev->disp_fe);
-					dev->disp_fe = NULL;
-				}
+				kms_unmap_disp_bar0(dev);
 				ida_destroy(&dev->fb_slot_ida);
 				mutex_destroy(&dev->scanout_bind_lock);
 	mutex_destroy(&dev->commit_lock);
@@ -2736,6 +2866,12 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				 * to a live client of ours. */
 				nv_rs_modeset_dma_reclaim(gpu_id);
 				kms_init_rm_display_session(dev);
+			} else {
+				/* The device is published without a display session, so a
+				 * failed RM open costs no DRM node. It holds no power
+				 * reference: the GPU may sleep (rtd3_enable), and the
+				 * teardown reads whatever is still mapped. */
+				kms_unmap_disp_bar0(dev);
 			}
 		} else {
 			/* Fallback defaults for non-registered / synthetic PCI device. */
@@ -3201,6 +3337,8 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 			u32 cfg_before = readl(dev->disp_fe + 0x10010U);
 			u32 addr_before = readl(dev->disp_fe + 0x10014U);
 
+			/* stock divergence SD-98: the next session writes it back. */
+			kms_save_disp_instmem(dev->gpu_id, cfg_before, addr_before);
 			writel(0U, dev->disp_fe + 0x10010U);
 			writel(0U, dev->disp_fe + 0x10014U);
 			/* Read back: the write is posted only once the
@@ -3246,7 +3384,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 		bool root_freed = true;
 
 		if (h_client != 0U) {
-			u32 pending_mask, pwr_off_mask;
+			u32 pending_mask;
 			bool need_quiesce = (kms_dp_pending_dsc_mask(dev) != 0U);
 
 			for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
@@ -3348,18 +3486,6 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 					pending_mask &= ~dpy_bit;
 				}
 			}
-			pwr_off_mask = dev->dsc_pending_power_off_mask &
-				       ~unquiesced_mask &
-				       ~kms_dp_pending_dsc_mask(dev);
-			for (i = 0; i < 32 && pwr_off_mask != 0U; i++) {
-				u32 dpy_bit = 1U << i;
-
-				if (pwr_off_mask & dpy_bit) {
-					if (kms_set_monitor_power_gsp(dev, dpy_bit, false) == 0)
-						dev->dsc_pending_power_off_mask &= ~dpy_bit;
-					pwr_off_mask &= ~dpy_bit;
-				}
-			}
 			{
 				u32 root_st = 0xffffU;
 				u32 tries = 0;
@@ -3452,8 +3578,6 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 						dev->dsc_teardown_fec_mask & unquiesced_mask;
 					ret->unquiesced_fec_ready_mask =
 						dev->dsc_teardown_fec_ready_mask & unquiesced_mask;
-					ret->unquiesced_power_off_mask =
-						dev->dsc_pending_power_off_mask & unquiesced_mask;
 					ret->core_pb = dev->core_pb;
 					memset(&dev->core_pb, 0, sizeof(dev->core_pb));
 					for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++) {
@@ -3473,7 +3597,6 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 			dev->dsc_teardown_sink_mask = 0U;
 			dev->dsc_teardown_fec_mask = 0U;
 			dev->dsc_teardown_fec_ready_mask = 0U;
-			dev->dsc_pending_power_off_mask = 0U;
 		}
 		/* notify_pb is not part of the upstream retained-session set: GSP-RM
 		 * reaches it through a ctxdma of the client that is going away, so it
@@ -3602,6 +3725,19 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 				return -EIO;
 			}
 		}
+		/* Without the Core and Window channels no commit can reach a monitor (kms_hw_commit_head() returns -EIO).
+		 * Report no connector, and no virtual one in place of a real display.
+		 * stock divergence SD-62: stock does not register the DRM device at all. */
+		if (supported_mask != 0 && !dev->hw_channels_ready) {
+			mutex_lock(&dev->conn_probe_lock);
+			dev->has_physical_connectors = true;
+			dev->connector_probe_ok = true;
+			mutex_unlock(&dev->conn_probe_lock);
+			pr_warn("nvidia_rs_modeset: no display channels, so displays 0x%x are not offered\n",
+				supported_mask);
+			*out_count = 0;
+			return 0;
+		}
 		if (supported_mask != 0) {
 			u32 retries;
 			bool conn_state_ok = false;
@@ -3646,7 +3782,6 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 						if (disconnected != 0U) {
 							dev->dsc_teardown_sink_mask &= ~disconnected;
 							dev->dsc_teardown_fec_ready_mask &= ~disconnected;
-							dev->dsc_pending_power_off_mask &= ~disconnected;
 						}
 					}
 					mutex_unlock(&nv_rs_kms_lock);
@@ -4010,13 +4145,9 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			u32 h_ctx = NV_KMS_H_FB_CTX_BASE + slot;
 			u8 mp[128];
 			u32 owner_tag = 0x4b4d5300U; /* "KMS\0" */
-			/* Kernel RM_ALLOC for CLASS_VIDEO (0x0040) runs memory::derive_attrs()
-			 * (_nv015907rm -> _nv000741rm), which decodes mp+0x08 as NVOS02 flags
-			 * (bits 7:4 physicality, bits 15:12 coherency 0..=5; 0 = contiguous +
-			 * uncached VIDMEM). Never pass NVOS32_ALLOC_FLAGS_MAP_NOT_REQUIRED
-			 * (0x8000), whose bits 15:12 == 8 fail with NV_ERR_INVALID_FLAGS. */
 			u32 alloc_flags = 0U;
-			u32 alloc_attr = (2U << 27) | (2U << 23); /* CONTIGUOUS | VIDMEM | PAGE_64K */
+			u32 alloc_attr = 2U << 27; /* CONTIGUOUS | VIDMEM */
+			u32 alloc_attr2 = 2U << 2; /* GPU_CACHEABLE_NO */
 			u32 req_pte_kind = block_linear ? dev->caps.generic_page_kind : 0U;
 			u64 req_align = 65536ULL;
 			u32 st;
@@ -4025,6 +4156,7 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 			memcpy(mp + 0x00, &owner_tag, 4);
 			memcpy(mp + 0x08, &alloc_flags, 4);
 			memcpy(mp + 0x18, &alloc_attr, 4);
+			memcpy(mp + 0x1c, &alloc_attr2, 4);
 			memcpy(mp + 0x20, &req_pte_kind, 4);
 			memcpy(mp + 0x40, &aligned_size, 8);
 			memcpy(mp + 0x48, &req_align, 8);
@@ -4448,10 +4580,11 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 			struct page **sys_pages = NULL;
 			u32 sys_page_count = 0;
 			u64 sys_size = 0;
+			u32 sys_cache = 0;
 			u64 sys_pin_token = 0;
-			int sys_rc = nv_rs_modeset_acquire_rm_sysmem_pages(
+			int sys_rc = nv_rs_modeset_acquire_rm_sysmem_pages_v2(
 				dev->h_client, h_mem, &sys_pages, &sys_page_count,
-				&sys_size, &sys_pin_token);
+				&sys_size, &sys_cache, &sys_pin_token);
 
 			if (sys_rc == 0) {
 				if (sys_size == 0 || aligned_size > sys_size) {
@@ -4473,6 +4606,7 @@ static struct nv_rs_kms_memory *kms_import_memory_fd(struct nv_rs_kms_device *de
 				entry->mem.pages = sys_pages;
 				entry->mem.page_count = sys_page_count;
 				entry->mem.size = sys_size;
+				entry->mem.cpu_cache = sys_cache;
 				entry->mem.sysmem_pin_token = sys_pin_token;
 			} else if (sys_rc == -ENOMEM || sys_rc == -EBUSY) {
 				kms_destroy_mem_entry_sync(entry);
@@ -4876,25 +5010,90 @@ static inline void nvdisp_pb_kickoff(void __iomem *ch_ctrl, u32 put_byte_off)
 	writel(put_byte_off, ch_ctrl);
 }
 
-static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put)
+static bool nvdisp_poll_eq(void __iomem *reg, u32 want, u32 tries)
 {
-	u32 tries;
-
-	if (!ch_ctrl)
-		return true;
-	for (tries = 0; tries < 200U; tries++) {
-		u32 get = readl(ch_ctrl + 4U);
-
-		if (get == target_put)
+	while (tries--) {
+		if (readl(reg) == want)
 			return true;
-		/* GET can be ahead of target only by wrapping to a new lap, which
-		 * happens exactly when a disable batch starts at a low PUT while
-		 * the engine is still finishing the previous lap.  Treating that
-		 * as "already consumed" let the disable return before the batch
-		 * ran, so wait for the counters to meet. */
 		usleep_range(200, 500);
 	}
 	return false;
+}
+
+static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put)
+{
+	if (!ch_ctrl)
+		return true;
+	/* GET can be ahead of target only by wrapping to a new lap, which
+	 * happens exactly when a disable batch starts at a low PUT while
+	 * the engine is still finishing the previous lap.  Treating that
+	 * as "already consumed" let the disable return before the batch
+	 * ran, so wait for the counters to meet. */
+	return nvdisp_poll_eq(ch_ctrl + 4U, target_put, 200U);
+}
+
+/* GET == PUT only says that the channel has read its methods; a non-tearing UPDATE takes effect at the next
+ * frame. The window has let go of its surface when the armed surface is zero. At least 100 ms: two frames at 24 Hz.
+ * stock divergence SD-53: stock asks RM, and forces a stuck channel idle. */
+static bool nvdisp_win_wait_off(struct nv_rs_kms_device *dev, void __iomem *win_ctrl)
+{
+	u32 iso0 = dev->caps.window_channel_class >= 0xc97eU ? NVDISP_WIN_SET_SURF_LO_ISO0 :
+							       NVDISP_WIN_SET_CTX_DMA_ISO0;
+
+	return nvdisp_poll_eq(win_ctrl + NVDISP_WIN_ARMED + iso0, 0U, 500U);
+}
+
+static bool kms_hw_window_usable(const struct nv_rs_kms_device *dev, u32 head)
+{
+	return dev->win_ready[head] && dev->win_pb[head].cpu_va;
+}
+
+static void kms_hw_push_window_off(struct nv_rs_kms_device *dev, u32 head)
+{
+	bool addr = dev->caps.window_channel_class >= 0xc97eU;
+
+	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+			addr ? NVDISP_WIN_SET_SURF_HI_ISO0 : NVDISP_WIN_SET_CTX_DMA_ISO0, 0U);
+	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
+			addr ? NVDISP_WIN_SET_SURF_LO_ISO0 : NVDISP_WIN_SET_OFFSET_ISO0, 0U);
+}
+
+static void kms_hw_kick_window_update(struct nv_rs_kms_device *dev, u32 head, void __iomem *win_ctrl, bool win_off)
+{
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+
+	/* stock divergence SD-51: no SW_SET_MCLK_SWITCH around the UPDATE when a surface comes or goes. */
+	nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_UPDATE, 0x1U);
+	nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+	/* Set when sent, not when latched: after a timed out wait the methods are still in the ring. */
+	hs->hw_win_off = win_off;
+	hs->hw_win_off_unconfirmed = win_off;
+}
+
+/* Turns the window of a head off before the core detaches the head, as stock does (580.178.04 nvkms-evo.c
+ * nvEvoDetachConnector -> BlankHeadEvo). DRM frees the framebuffer after a disable, and the window would keep it armed.
+ * The window keeps its owner: stock writes it only in EvoInitWindowMapping3 (nvkms-evo3.c:1268), because a window must
+ * not change heads while its head is active (nvkms-modeset.c:3471).
+ * stock divergence SD-89: two updates where stock interlocks them. The head is detached even when the window does not
+ * go off in time, because that is what ends its scanout. */
+static void kms_hw_detach_window(struct nv_rs_kms_device *dev, u32 head)
+{
+	void __iomem *win_ctrl = dev->disp_bar0 + 0x10000U + head * NV_UDISP_CHANNEL_STRIDE;
+	struct nv_rs_kms_head_state *hs = &dev->heads[head];
+
+	if (!kms_hw_window_usable(dev, head))
+		return;
+	if (!hs->hw_win_off &&
+	    nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_COMMIT_BYTES)) {
+		kms_hw_push_window_off(dev, head);
+		kms_hw_kick_window_update(dev, head, win_ctrl, true);
+	}
+	if (hs->hw_win_off && hs->hw_win_off_unconfirmed)
+		hs->hw_win_off_unconfirmed = !nvdisp_pb_wait_idle(win_ctrl, dev->win_put[head]) ||
+					     !nvdisp_win_wait_off(dev, win_ctrl);
+	if (!hs->hw_win_off || hs->hw_win_off_unconfirmed)
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u: window not off before the detach (put=%u get=0x%08x)\n",
+				    head, dev->win_put[head], readl(win_ctrl + 0x004U));
 }
 
 static u32 kms_sor_protocol_for_conn(u32 conn_type)
@@ -4953,6 +5152,55 @@ static void kms_enable_hdmi_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool e
 	params[8] = enable ? 1U : 0U;
 	(void)kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
 			     NV0073_CMD_SPECIFIC_SET_HDMI_ENABLE, params, sizeof(params));
+}
+
+/* Waits for RM to report the Core channel idle, as stock nvEvoIsChannelIdleC3. Until then the
+ * new SOR route is not live and RM refuses packet and audio controls for it. */
+static bool kms_wait_core_idle_gsp(struct nv_rs_kms_device *dev)
+{
+	u32 tries;
+
+	for (tries = 0; tries < 250U; tries++) {
+		/* subDevice, channelClass, channelInstance, bIsChannelInDebugMode, channelState */
+		u32 params[5] = { 0, dev->caps.core_channel_class };
+
+		if (kms_rm_control(dev->h_client, NV_KMS_H_NVDISPLAY,
+				   NVC370_CMD_GET_CHANNEL_INFO, params, sizeof(params)) != 0)
+			return false;
+		if (params[4] == 1U) /* STATE_IDLE */
+			return true;
+		usleep_range(1000, 2000);
+	}
+	return false;
+}
+
+/* SET_OD_PACKET (60 bytes): the packet starts at +0x15, after the bUsePsrHead byte. */
+static u32 kms_set_od_packet_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 head,
+				 const u8 *pkt, u32 len)
+{
+	u8 params[60] = { 0 };
+	/* subDevice, displayId, transmitControl = ENABLE (every frame), packetSize, targetHead */
+	u32 hdr[5] = { 0, dpy_id, 1U, len, head };
+
+	memcpy(params, hdr, sizeof(hdr));
+	memcpy(params + 0x15, pkt, len);
+	return kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
+			      NV0073_CMD_SPECIFIC_SET_OD_PACKET, params, sizeof(params));
+}
+
+/* Without an AVI InfoFrame a sink may decode the link as DVI and show the guard band. */
+static void kms_send_hdmi_packets_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, u32 head)
+{
+	/* AVI v2, 13 bytes, checksum 0x6f: RGB, no VIC, default range. */
+	static const u8 avi[17] = { 0x82, 0x02, 0x0d, 0x6f };
+	/* General Control Packet: clear AVMUTE. */
+	static const u8 gcp[10] = { 0x03, 0x00, 0x00, 0x10 };
+	u32 st_avi = kms_set_od_packet_gsp(dev, dpy_id, head, avi, sizeof(avi));
+	u32 st_gcp = kms_set_od_packet_gsp(dev, dpy_id, head, gcp, sizeof(gcp));
+
+	if (st_avi || st_gcp)
+		pr_warn_ratelimited("nvidia_rs_modeset: head %u HDMI packets failed (avi=0x%x gcp=0x%x)\n",
+				    head, st_avi, st_gcp);
 }
 
 /* Locate the GPU's sibling function-1 HDA audio PCI device (if present) so
@@ -5912,6 +6160,14 @@ static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *dev)
 	       dev->dsc_teardown_fec_ready_mask;
 }
 
+/* Commit-side update of the retry mask: a closing device sets bits in it under the same lock. */
+static void kms_dp_update_head_cleanup(struct nv_rs_kms_head_state *hs, u32 set, u32 clear)
+{
+	mutex_lock(&nv_rs_kms_lock);
+	hs->hw_pending_cleanup_dpy_mask = (hs->hw_pending_cleanup_dpy_mask | set) & ~clear;
+	mutex_unlock(&nv_rs_kms_lock);
+}
+
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev)
 {
 	u32 mask;
@@ -5937,35 +6193,6 @@ static void kms_dp_clear_disconnected(struct nv_rs_kms_device *dev, u32 dpy_id)
 	mutex_lock(&nv_rs_kms_lock);
 	dev->dsc_disconnected_mask &= ~dpy_id;
 	dev->dsc_teardown_gen++;
-	mutex_unlock(&nv_rs_kms_lock);
-}
-
-static bool kms_dp_has_pending_power_off(const struct nv_rs_kms_device *dev, u32 dpy_id)
-{
-	bool pending;
-
-	mutex_lock(&nv_rs_kms_lock);
-	pending = (dev->dsc_pending_power_off_mask & dpy_id) != 0U;
-	mutex_unlock(&nv_rs_kms_lock);
-	return pending;
-}
-
-static void kms_dp_set_pending_power_off(struct nv_rs_kms_device *dev, u32 dpy_id,
-					 bool bump_gen)
-{
-	mutex_lock(&nv_rs_kms_lock);
-	if ((dev->dsc_disconnected_mask & dpy_id) == 0U) {
-		dev->dsc_pending_power_off_mask |= dpy_id;
-		if (bump_gen)
-			dev->dsc_teardown_gen++;
-	}
-	mutex_unlock(&nv_rs_kms_lock);
-}
-
-static void kms_dp_clear_pending_power_off(struct nv_rs_kms_device *dev, u32 dpy_id)
-{
-	mutex_lock(&nv_rs_kms_lock);
-	dev->dsc_pending_power_off_mask &= ~dpy_id;
 	mutex_unlock(&nv_rs_kms_lock);
 }
 
@@ -6635,7 +6862,8 @@ rm_sst:
 }
 
 /* Issues NV0073_CTRL_CMD_SPECIFIC_SET_MONITOR_POWER (0x00730295, 20 bytes, REA
- * nvRmSetDpmsEvo) to turn monitor power on/off cleanly on modeset/DPMS transitions. */
+ * nvRmSetDpmsEvo) for the DPMS attribute of a non-DP display. A modeset never sends it: RM
+ * refuses ON before the Core update, so an OFF at detach would leave the SOR dark. */
 static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, bool on)
 {
 	u8 params[20];
@@ -6644,16 +6872,6 @@ static int kms_set_monitor_power_gsp(struct nv_rs_kms_device *dev, u32 dpy_id, b
 
 	if (!dev || !dev->h_client || dpy_id == 0)
 		return -ENODEV;
-	/* Stock nvRmSetDpmsEvo hands DP sinks to DPLib and never sends this control
-	 * for them; GSP-RM refuses it there and a refused head disable stayed -EBUSY.
-	 * shortcut: no DPCD 0x600 D0/D3 (DPLib setPanelPowerParams) and no link
-	 * power-down (powerdownLink): in RM's automatic DP mode GSP-RM refuses the
-	 * 0-lane DP_CTRL of powerdownLink (NV_ERR_GENERIC, tried 2026-12-16). */
-	/* Head detach / pending power-off keep this shortcut so a refused
-	 * SET_MONITOR_POWER cannot leave disable at -EBUSY. Explicit DPMS
-	 * does not call this helper for a DP sink. */
-	if (dev->dp_dpy_mask & dpy_id)
-		return 0;
 	memset(params, 0, sizeof(params));
 	memcpy(params + 4, &dpy_id, sizeof(dpy_id));
 	memcpy(params + 8, &pwr, sizeof(pwr));
@@ -6845,6 +7063,16 @@ static void ca_independent_core_update(struct nv_rs_kms_device *dev, u32 head)
 #endif
 }
 
+/* The boot head of the opt-in takeover (ca_sst) before the takeover: its window shows the firmware's surface. Not a head
+ * this driver has set a mode on (hw_mode stays after a failed link training) or turned off (hw_win_off). */
+static bool ca_firmware_head(const struct nv_rs_kms_device *dev, u32 head)
+{
+	const struct nv_rs_kms_head_state *hs = &dev->heads[head];
+
+	return dev->ca_boot_dpy && head == dev->ca_boot_head && !dev->dp_manual_enabled &&
+	       !hs->hw_active && !hs->hw_mode.hdisplay && !hs->hw_win_off;
+}
+
 /* Submits Core channel head detach (window detach, cursor off, CRC off, DISPLAY_ID0=0,
  * CORE_UPDATE) and waits for Core idle so scanout is confirmed quiesced before touching
  * DP sink DSC / GPU FEC link controls. */
@@ -6853,6 +7081,7 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	u32 head_stride, hbase, win = head;
 	void __iomem *core_ctrl;
 	struct nv_rs_kms_head_state *hs;
+	bool firmware_head;
 
 	if (!dev || head >= NV_RS_KMS_MAX_HEADS || !dev->hw_channels_ready ||
 	    !dev->disp_bar0 || !dev->core_pb.cpu_va)
@@ -6862,6 +7091,12 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	hbase = NVDISP_CORE_HEAD_BASE + head * head_stride;
 	core_ctrl = dev->disp_bar0;
 	hs = &dev->heads[head];
+
+	/* ca_restore_boot() can give the firmware's window its owner back, but not its surface. The window goes off before
+	 * the core is asked for room: DRM frees the old framebuffer after a refused commit too. */
+	firmware_head = ca_firmware_head(dev, head);
+	if (!firmware_head)
+		kms_hw_detach_window(dev, head);
 
 	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 80U))
 		return false;
@@ -6876,13 +7111,14 @@ static bool kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	 * display owns an SOR: an unassigned one still has hw_sor == 0 from its
 	 * initial state, and writing SOR[0] there would detach whatever head
 	 * currently drives it.  hw_dpy_id survives a timed-out disable, so a
-	 * retry still detaches the SOR it was left owning. */
-	if (hs->hw_dpy_id != 0)
+	 * retry still detaches the SOR it was left owning, unless RM has given
+	 * that SOR to another head since (580.178.04 nvkms-evo.c:5614). */
+	if (hs->hw_dpy_id != 0 && hs->hw_sor != NVDISP_SOR_NONE)
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				NVDISP_CORE_SOR_SET_CTRL_BASE + hs->hw_sor * 0x20U, 0U);
-	/* Detach window from head and issue Core UPDATE. */
-	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-			NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, 0x0fU);
+	if (firmware_head)
+		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
+				NVDISP_CORE_WIN_SET_CTRL_BASE + win * 0x80U, 0x0fU);
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			hbase + NVDISP_HEAD_SET_CTRL_CURSOR,
 			nvdisp_cursor_ctrl_disabled(dev));
@@ -6929,19 +7165,10 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *dev,
 			}
 		}
 		if (owned_elsewhere) {
-			hs->hw_pending_cleanup_dpy_mask &= ~dpy;
+			kms_dp_update_head_cleanup(hs, 0U, dpy);
 		} else if ((kms_dp_pending_dsc_mask(dev) & dpy) == 0U ||
 			   kms_dp_teardown_dsc_gsp(dev, dpy)) {
-			if (kms_dp_has_pending_power_off(dev, dpy)) {
-				if (kms_set_monitor_power_gsp(dev, dpy, false) == 0) {
-					kms_dp_clear_pending_power_off(dev, dpy);
-					hs->hw_pending_cleanup_dpy_mask &= ~dpy;
-				} else {
-					all_ok = false;
-				}
-			} else {
-				hs->hw_pending_cleanup_dpy_mask &= ~dpy;
-			}
+			kms_dp_update_head_cleanup(hs, 0U, dpy);
 		} else {
 			all_ok = false;
 		}
@@ -6955,11 +7182,11 @@ static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *dev,
 {
 	if ((kms_dp_pending_dsc_mask(dev) & dpy_id) != 0U) {
 		if (!kms_dp_teardown_dsc_gsp(dev, dpy_id))
-			hs->hw_pending_cleanup_dpy_mask |= dpy_id;
+			kms_dp_update_head_cleanup(hs, dpy_id, 0U);
 		else
-			hs->hw_pending_cleanup_dpy_mask &= ~dpy_id;
+			kms_dp_update_head_cleanup(hs, 0U, dpy_id);
 	} else {
-		hs->hw_pending_cleanup_dpy_mask &= ~dpy_id;
+		kms_dp_update_head_cleanup(hs, 0U, dpy_id);
 	}
 }
 
@@ -6991,10 +7218,8 @@ static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 				kms_dp_mark_dsc_cleanup(dev, oh->hw_dpy_id,
 							oh->hw_dpy_id,
 							oh->hw_dpy_id);
-				if (h != head) {
+				if (h != head)
 					oh->hw_disable_cleanup_pending = true;
-					kms_dp_set_pending_power_off(dev, oh->hw_dpy_id, false);
-				}
 			}
 			oh->hw_dsc_enabled = false;
 			memset(&oh->hw_dsc_plan, 0, sizeof(oh->hw_dsc_plan));
@@ -7563,7 +7788,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	struct nv_rs_kms_head_state *hs;
 	u64 cur_handle_id;
 	u32 crop_xy = 0U, crop_wh = 0U;
-	bool needs_modeset, cursor_changed, will_flip, have_surface;
+	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off, have_surface;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
@@ -7583,7 +7808,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	if (!commit->enable) {
 		u32 prev_dpy = hs->hw_dpy_id;
 		bool prev_dsc = hs->hw_dsc_enabled;
-		bool was_cleanup_only = hs->hw_disable_cleanup_pending;
 
 		if (!hs->hw_active && !hs->hw_detach_pending && prev_dpy == 0U &&
 		    hs->hw_pending_cleanup_dpy_mask != 0U) {
@@ -7601,16 +7825,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				 * re-enabled. Keep compressed link controls armed while Core may
 				 * still be scanning out compressed pixels (`prev_dsc`), but when
 				 * Core never started compressed scanout finish any leftover
-				 * uncommitted DSC cleanup and preserve monitor power-off fallback. */
+				 * uncommitted DSC cleanup. */
 				hs->hw_detach_pending = true;
 				if (prev_dsc && prev_dpy != 0) {
 					kms_dp_mark_dsc_cleanup(dev, prev_dpy, prev_dpy, prev_dpy);
-				} else if (prev_dpy != 0) {
-					if ((kms_dp_pending_dsc_mask(dev) & prev_dpy) != 0U)
-						kms_dp_teardown_dsc_gsp(dev, prev_dpy);
-					if (!kms_dp_is_disconnected(dev, prev_dpy) &&
-					    kms_set_monitor_power_gsp(dev, prev_dpy, false) == 0)
-						kms_dp_clear_pending_power_off(dev, prev_dpy);
+				} else if ((kms_dp_pending_dsc_mask(dev) & prev_dpy) != 0U) {
+					kms_dp_teardown_dsc_gsp(dev, prev_dpy);
 				}
 				return -EBUSY;
 			}
@@ -7630,62 +7850,45 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (prev_dsc)
 				kms_dp_mark_dsc_cleanup(dev, prev_dpy, prev_dpy, prev_dpy);
 			if (!kms_dp_teardown_dsc_gsp(dev, prev_dpy)) {
-				hs->hw_pending_cleanup_dpy_mask |= prev_dpy;
-				if (!was_cleanup_only)
-					kms_dp_set_pending_power_off(dev, prev_dpy, true);
+				kms_dp_update_head_cleanup(hs, prev_dpy, 0U);
 				hs->hw_dsc_enabled = false;
 				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 				return -EBUSY;
 			}
-			hs->hw_pending_cleanup_dpy_mask &= ~prev_dpy;
+			kms_dp_update_head_cleanup(hs, 0U, prev_dpy);
 		}
-		{
-			bool power_off_ok = true;
-			bool drain_ok;
-
-			if (prev_dpy != 0 &&
-			    !kms_dp_is_disconnected(dev, prev_dpy) &&
-			    (!was_cleanup_only || kms_dp_has_pending_power_off(dev, prev_dpy))) {
-				if (kms_set_monitor_power_gsp(dev, prev_dpy, false) == 0) {
-					kms_dp_clear_pending_power_off(dev, prev_dpy);
-				} else {
-					kms_dp_set_pending_power_off(dev, prev_dpy, true);
-					hs->hw_pending_cleanup_dpy_mask |= prev_dpy;
-					power_off_ok = false;
-				}
-			}
-			hs->hw_active = false;
-			hs->hw_detach_pending = false;
-			hs->hw_disable_cleanup_pending = false;
-			hs->hw_dpy_id = 0;
-			hs->hw_dsc_enabled = false;
-			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
-			hs->hw_cursor_handle_id = 0;
-			hs->hw_cursor_w = 0;
-			hs->hw_fb_format = 0;
-			memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
-			drain_ok = kms_dp_drain_head_pending_mask(dev, hs, prev_dpy);
-			if (!power_off_ok || !drain_ok)
-				return -EBUSY;
-			return 0;
-		}
+		hs->hw_active = false;
+		hs->hw_detach_pending = false;
+		hs->hw_disable_cleanup_pending = false;
+		hs->hw_dpy_id = 0;
+		hs->hw_dsc_enabled = false;
+		memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
+		hs->hw_cursor_handle_id = 0;
+		hs->hw_cursor_w = 0;
+		hs->hw_fb_format = 0;
+		memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
+		return kms_dp_drain_head_pending_mask(dev, hs, prev_dpy) ? 0 : -EBUSY;
 	}
 
 	cur_handle_id = commit->cursor_mem ? commit->cursor_mem->handle_id : 0ULL;
+	have_surface = (commit->primary_mem || commit->primary_dma_addr != 0) &&
+		       commit->fb_width > 0 && commit->fb_height > 0;
+	/* Without a surface there is no format, so the OR keeps its depth. */
 	needs_modeset = !hs->hw_active ||
 			hs->hw_detach_pending ||
 			hs->hw_dpy_id != commit->dpy_id ||
 			memcmp(&hs->hw_mode, &commit->mode, sizeof(hs->hw_mode)) != 0 ||
-			(nvdisp_fourcc_is_10bpc(commit->fb_format) !=
+			(have_surface &&
+			 nvdisp_fourcc_is_10bpc(commit->fb_format) !=
 			 nvdisp_fourcc_is_10bpc(hs->hw_fb_format));
 	cursor_changed = (hs->hw_cursor_handle_id != cur_handle_id) ||
 			 (hs->hw_cursor_w != commit->cursor_w);
-	have_surface = (commit->primary_mem || commit->primary_dma_addr != 0) &&
-		       commit->fb_width > 0 && commit->fb_height > 0;
 	if (have_surface && nvdisp_win_resolve_src_rect(commit, &crop_xy, &crop_wh))
 		return -EINVAL;
-	will_flip = dev->win_ready[head] && dev->win_pb[head].cpu_va &&
-		    have_surface;
+	win_usable = kms_hw_window_usable(dev, head);
+	will_flip = win_usable && have_surface;
+	/* Only once: a later commit without a surface, such as a cursor change, does not need the window. */
+	win_off = win_usable && !have_surface && !hs->hw_win_off;
 	/* A commit that carries a scanout surface has to go through the head's
 	 * Window channel.  When that channel is not there nothing below submits
 	 * the surface, and a zero return would have kms_commit_head() report the
@@ -7700,9 +7903,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	}
 
 	/* Reserve Window pushbuffer space up front so Core modeset/cursor submission is never
-	 * split from a Window flip that times out with -EBUSY. */
-	if (will_flip &&
-	    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], 128U))
+	 * split from a Window update that times out with -EBUSY. */
+	if ((will_flip || win_off) &&
+	    !nvdisp_pb_make_room(win_ctrl, &dev->win_pb[head], &dev->win_put[head], NVDISP_WIN_COMMIT_BYTES))
 		return -EBUSY;
 
 	/* 1. Full Core modeset (ONLY on off->on, mode change, connector change, or bpc change).
@@ -7771,9 +7974,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			  ((dev->caps.core_channel_class >= 0xc57dU) ? (0x3fU << 26) : 0U);
 		if (ca_check_route(dev, commit->dpy_id, head))
 			return -EINVAL;
-		if (dev->ca_boot_dpy && commit->connector_type == NV_RS_KMS_CONN_DP &&
-		    commit->dpy_id == dev->ca_boot_dpy && head == dev->ca_boot_head &&
-		    !dev->dp_manual_enabled && !hs->hw_active && !hs->hw_dpy_id &&
+		if (ca_firmware_head(dev, head) && commit->connector_type == NV_RS_KMS_CONN_DP &&
+		    commit->dpy_id == dev->ca_boot_dpy && !hs->hw_dpy_id &&
 		    !hs->hw_detach_pending && dev->ca_boot_sor < max_sors) {
 			u32 boot_id = readl(core_ctrl + hbase + NVDISP_HEAD_SET_DISPLAY_ID0);
 			u32 ctrl = readl(core_ctrl + NVDISP_CORE_SOR_SET_CTRL_BASE +
@@ -7806,6 +8008,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		/* GET catching PUT only confirms consumption of the boot detach. */
 		if (adopted)
 			msleep(40);
+		/* A detach may have turned the window off already. */
+		win_off = win_off && !hs->hw_win_off;
 		if (!adopted && !nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 352U))
 			return -EBUSY;
 		/* Tear down prior audio only after mode validation, Core quiesce, and
@@ -7830,16 +8034,9 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 
 			if ((kms_dp_pending_dsc_mask(dev) & old_dpy) != 0U &&
 			    !kms_dp_teardown_dsc_gsp(dev, old_dpy)) {
-				hs->hw_pending_cleanup_dpy_mask |= old_dpy;
-			} else if (kms_dp_has_pending_power_off(dev, old_dpy)) {
-				if (kms_set_monitor_power_gsp(dev, old_dpy, false) == 0) {
-					kms_dp_clear_pending_power_off(dev, old_dpy);
-					hs->hw_pending_cleanup_dpy_mask &= ~old_dpy;
-				} else {
-					hs->hw_pending_cleanup_dpy_mask |= old_dpy;
-				}
+				kms_dp_update_head_cleanup(hs, old_dpy, 0U);
 			} else {
-				hs->hw_pending_cleanup_dpy_mask &= ~old_dpy;
+				kms_dp_update_head_cleanup(hs, 0U, old_dpy);
 			}
 			hs->hw_dpy_id = 0;
 			hs->hw_disable_cleanup_pending = false;
@@ -7882,13 +8079,13 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		    !(sor_proto == NVDISP_SOR_PROTO_DP_A || sor_proto == NVDISP_SOR_PROTO_DP_B) &&
 		    (kms_dp_pending_dsc_mask(dev) & commit->dpy_id) != 0U) {
 			if (!kms_dp_teardown_dsc_gsp(dev, commit->dpy_id)) {
-				hs->hw_pending_cleanup_dpy_mask |= commit->dpy_id;
+				kms_dp_update_head_cleanup(hs, commit->dpy_id, 0U);
 				hs->hw_active = false;
 				hs->hw_dsc_enabled = false;
 				memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 				return -EIO;
 			}
-			hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
+			kms_dp_update_head_cleanup(hs, 0U, commit->dpy_id);
 		}
 		if (!adopted && !nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put,
 						   hs->pending_dsc_plan.dsc_enabled ? 720U : 400U)) {
@@ -7898,7 +8095,6 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			memset(&hs->hw_dsc_plan, 0, sizeof(hs->hw_dsc_plan));
 			return -EBUSY;
 		}
-		kms_set_monitor_power_gsp(dev, commit->dpy_id, true);
 		if (secondary_tile > 0) {
 			u32 tile = (u32)secondary_tile;
 
@@ -8027,8 +8223,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_detach_pending = false;
 		hs->hw_disable_cleanup_pending = false;
 		hs->hw_dpy_id = commit->dpy_id;
-		hs->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
-		kms_dp_clear_pending_power_off(dev, commit->dpy_id);
+		kms_dp_update_head_cleanup(hs, 0U, commit->dpy_id);
 		{
 			u32 oh_idx;
 
@@ -8036,7 +8231,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				struct nv_rs_kms_head_state *oh = &dev->heads[oh_idx];
 
 				if (oh_idx != head) {
-					oh->hw_pending_cleanup_dpy_mask &= ~commit->dpy_id;
+					kms_dp_update_head_cleanup(oh, 0U, commit->dpy_id);
+					/* SOR_SET_CTRL now names this head alone (stock or.ownerHeadMask). */
+					if (oh->hw_sor == sor)
+						oh->hw_sor = NVDISP_SOR_NONE;
 					if (!oh->hw_active && oh->hw_dpy_id == commit->dpy_id) {
 						oh->hw_disable_cleanup_pending = false;
 						oh->hw_dpy_id = 0;
@@ -8052,6 +8250,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		hs->hw_fb_format = commit->fb_format;
 		hs->hw_cursor_handle_id = cur_handle_id;
 		hs->hw_cursor_w = commit->cursor_w;
+		if (commit->connector_type == NV_RS_KMS_CONN_HDMI && dev->caps.is_gsp_rm) {
+			(void)kms_wait_core_idle_gsp(dev);
+			kms_send_hdmi_packets_gsp(dev, commit->dpy_id, head);
+		}
 		kms_audio_enable_head(dev, head, hs, commit);
 	} else {
 		if (cursor_changed) {
@@ -8154,16 +8356,25 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 				NVDISP_WIN_SET_CONTROL,
 				commit->tearing ? NVDISP_WIN_PRESENT_CTRL_IMMEDIATE
 						: NVDISP_WIN_PRESENT_CTRL_NON_TEARING);
-		nvdisp_pb_push1(&dev->win_pb[head], &dev->win_put[head],
-				NVDISP_WIN_UPDATE, 0x1U);
-		nvdisp_pb_kickoff(win_ctrl, dev->win_put[head]);
+	} else if (win_off) {
+		/* No primary framebuffer: turn the window off (stock EvoFlipC3Common, nvkms-evo3.c).
+		 * DRM frees the previous framebuffer after this commit, so the window must let go of it. */
+		kms_hw_push_window_off(dev, head);
+	}
+	if (will_flip || win_off) {
+		kms_hw_kick_window_update(dev, head, win_ctrl, win_off);
 		/* For immediate tearing flips, defer the window-channel idle wait until
 		 * after dev->commit_lock is released so a slow flip on one head does not
-		 * block commits on other heads (#1650). */
-		if (commit->tearing && out_wait_win_ctrl && out_wait_win_put) {
+		 * block commits on other heads (#1650). A window-off waits there too. */
+		if ((commit->tearing || win_off) && out_wait_win_ctrl && out_wait_win_put) {
 			*out_wait_win_ctrl = win_ctrl;
 			*out_wait_win_put = dev->win_put[head];
 		}
+	} else if (win_usable && hs->hw_win_off_unconfirmed && out_wait_win_ctrl && out_wait_win_put) {
+		/* An earlier wait for the window-off timed out: wait again, or this commit would report success while the
+		 * window may still show the old surface. */
+		*out_wait_win_ctrl = win_ctrl;
+		*out_wait_win_put = dev->win_put[head];
 	}
 
 	/* 3. Update CursorImm PIO hotspot position if a hardware cursor is attached. */
@@ -8200,6 +8411,7 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 	struct nv_rs_kms_head_state *hs;
 	void __iomem *wait_win_ctrl = NULL;
 	u32 wait_win_put = 0;
+	bool win_off;
 	int ret;
 
 	if (!dev || !commit || commit->head >= dev->num_heads)
@@ -8213,6 +8425,7 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 		mutex_unlock(&nv_rs_kms_lock);
 	}
 	ret = kms_hw_commit_head(dev, commit, &wait_win_ctrl, &wait_win_put);
+	win_off = hs->hw_win_off;
 	if (ret == 0) {
 		mutex_lock(&nv_rs_kms_lock);
 		hs->active = commit->enable;
@@ -8225,9 +8438,18 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 		mutex_unlock(&nv_rs_kms_lock);
 	}
 	mutex_unlock(&dev->commit_lock);
-	if (ret == 0 && wait_win_ctrl && !nvdisp_pb_wait_idle(wait_win_ctrl, wait_win_put))
+	if (ret != 0 || !wait_win_ctrl)
+		return ret;
+	if (!nvdisp_pb_wait_idle(wait_win_ctrl, wait_win_put) ||
+	    (win_off && !nvdisp_win_wait_off(dev, wait_win_ctrl)))
 		return -ETIMEDOUT;
-	return ret;
+	if (win_off) {
+		mutex_lock(&dev->commit_lock);
+		if (dev->win_put[commit->head] == wait_win_put) /* nothing newer was sent while we waited unlocked */
+			hs->hw_win_off_unconfirmed = false;
+		mutex_unlock(&dev->commit_lock);
+	}
+	return 0;
 }
 
 static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
@@ -12242,23 +12464,14 @@ static long nv_rs_modeset_set_dpy_attribute(struct nv_rs_modeset_file *f,
 			mutex_unlock(&nv_rs_modeset_owner_lock);
 			return -ENODEV;
 		}
-		/* Serialize DPMS ON/OFF + cancellation with kms_hw_commit_head()
-		 * pending power-off cleanups (lock order: owner -> f->lock -> commit_lock -> kms_lock). */
+		/* Serialize DPMS with kms_hw_commit_head() (lock order: owner -> f->lock -> commit_lock). */
 		mutex_lock(&kms_dev->commit_lock);
 		/* Explicit DPMS on a DP sink is not SET_MONITOR_POWER and this
-		 * driver does not yet apply DPLib D0/D3. Leave the attribute and
-		 * any pending OFF work unchanged. Head detach still uses the
-		 * shortcut inside kms_set_monitor_power_gsp. */
+		 * driver does not yet apply DPLib D0/D3. Leave the attribute unchanged. */
 		if (kms_dev->dp_dpy_mask & req.dpy_id)
 			rc = -EOPNOTSUPP;
-		else {
+		else
 			rc = kms_set_monitor_power_gsp(kms_dev, req.dpy_id, req.value == 0);
-			if (rc == 0 && req.value == 0) {
-				mutex_lock(&nv_rs_kms_lock);
-				kms_dp_cancel_pending_power_off_locked(kms_dev, req.dpy_id);
-				mutex_unlock(&nv_rs_kms_lock);
-			}
-		}
 		mutex_unlock(&kms_dev->commit_lock);
 		mutex_unlock(&f->lock);
 		if (rc) {
