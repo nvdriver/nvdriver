@@ -1647,9 +1647,20 @@ impl ShareList {
         }
         granted & !denied
     }
+    /// Drops what the list grants to `client`, which is being freed. A REQUIRE policy that names it stays, so the
+    /// rights it withholds do not open up; its target becomes 0, which no client has, so a client that later takes
+    /// the handle does not meet it.
     pub fn remove_client(&mut self, client: u32) {
         for slot in &mut self.entries {
-            if slot.is_some_and(|p| p.kind == SHARE_TYPE_CLIENT && p.target == client) {
+            let Some(policy) = slot.as_mut() else {
+                continue;
+            };
+            if policy.kind != SHARE_TYPE_CLIENT || policy.target != client {
+                continue;
+            }
+            if policy.action & SHARE_ACTION_REQUIRE != 0 {
+                policy.target = 0;
+            } else {
                 *slot = None;
             }
         }

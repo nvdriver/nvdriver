@@ -342,6 +342,9 @@ struct Resource {
     shared_pid: u32,
     /// [`Server::share_targets`] may hold entries for this slot.
     share_targets: bool,
+    /// The owner replaced or revoked from this object's share list, so it and its children no longer inherit the
+    /// client's list (`bSharePolicyListModified`, rs_client.c).
+    share_replaced: bool,
     /// Number of live direct child resources (`parent == self.handle`), used to skip
     /// scanning the resource slab in `update_pending` for leaf objects.
     child_count: u32,
@@ -368,6 +371,7 @@ impl Resource {
             shared_all: 0,
             shared_pid: 0,
             share_targets: false,
+            share_replaced: false,
             child_count: 0,
         }
     }
@@ -1018,17 +1022,40 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                             && dst.is_some_and(|dc| self.share_target_mask(slot, dc) & right != 0))
                 })
             })
-            || self.share_list(src_client).is_some_and(|list| {
-                list.shared_rights(|p| match p.kind {
-                    SHARE_TYPE_ALL => true,
-                    client::SHARE_TYPE_CLIENT => dst == Some(p.target),
-                    SHARE_TYPE_PID => same_process,
-                    // OS_SECURITY_TOKEN, SMC_PARTITION, GPU and FM_CLIENT are not evaluated here: a policy of such a
-                    // type grants nothing and, as a REQUIRE, withholds its rights from the list's other grants
-                    _ => false,
-                }) & right
-                    != 0
-            })
+            || (self.inherits_client_shares(src_client, src_slot)
+                && self.share_list(src_client).is_some_and(|list| {
+                    list.shared_rights(|p| match p.kind {
+                        SHARE_TYPE_ALL => true,
+                        client::SHARE_TYPE_CLIENT => dst == Some(p.target),
+                        SHARE_TYPE_PID => same_process,
+                        // OS_SECURITY_TOKEN, SMC_PARTITION, GPU and FM_CLIENT are not evaluated here: a policy of such a
+                        // type grants nothing and, as a REQUIRE, withholds its rights from the list's other grants
+                        _ => false,
+                    }) & right
+                        != 0
+                }))
+    }
+    /// Whether the client's inherited share list still speaks for the resource in `slot`. Stock takes the nearest
+    /// modified list on the way up to the client (`rsAccessGetActiveShareList`, rs_access_map.c), so a list replaced
+    /// or revoked from on the resource or on an ancestor hides the client's. A compose grant only adds to what is
+    /// inherited and hides nothing. After a compose revoke stock keeps the rest of the inherited list; here none of
+    /// it is kept, which only refuses more.
+    fn inherits_client_shares(&self, client: u32, slot: Option<usize>) -> bool {
+        let mut cur = slot;
+        for _ in 0..=MAX_RESOURCE_DEPTH {
+            let Some(res) = cur.and_then(|slot| self.resources[slot].as_ref()) else {
+                // no record of the object, as before: only the client-level rules apply
+                return cur == slot;
+            };
+            if res.share_replaced {
+                return false;
+            }
+            if res.parent == client {
+                return true;
+            }
+            cur = self.resource_slot(client, res.parent);
+        }
+        false
     }
     /// `ksmdbgssnConstruct_IMPL` (CPU-RM) for a `GT200_DEBUGGER` (`0x83de`) of a user: the debugged client
     /// (`hAppClient` at +4, 0 = the caller's) must exist and hold `hClass3dObject` (+8), and the caller needs debug
@@ -1247,6 +1274,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             shared_all: 0,
             shared_pid: 0,
             share_targets: false,
+            share_replaced: false,
             child_count: 0,
         };
         self.insert_resource_at(slot, dup);
@@ -1414,6 +1442,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 mask | access_mask
             }
         };
+        if !compose || revoke {
+            res.share_replaced = true;
+        }
         if !compose {
             res.shared_all = 0;
             res.shared_pid = 0;
@@ -3011,6 +3042,7 @@ mod dependant_order_tests {
                 shared_all: 0,
                 shared_pid: 0,
                 share_targets: false,
+                share_replaced: false,
                 child_count: 0,
             };
             if i % 17 == 0 {
