@@ -168,6 +168,7 @@ pub mod kepler_clk_1371c0;
 pub mod kepler_flag_bits;
 pub mod kepler_gr_bundle;
 pub mod kepler_gr_idle;
+pub mod kepler_hal_slot_map;
 pub mod kepler_pclock_1371c4;
 pub mod kernel_mc;
 pub mod l2_cache;
@@ -720,6 +721,7 @@ mod tests {
 
 pub mod bringup;
 pub mod kepler_clk_137da4;
+pub mod kepler_mmio_rmw_8c;
 
 pub mod register_aperture;
 pub mod registers;
@@ -733,3 +735,4 @@ pub mod gv11b_fb;
 pub mod gv11b_fw;
 pub mod gv11b_gr;
 pub mod kepler_reg_13780c;
+pub mod kepler_reg_writeback;

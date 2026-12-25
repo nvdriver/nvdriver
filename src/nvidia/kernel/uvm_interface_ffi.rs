@@ -893,11 +893,6 @@ mod test_locks {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rm_api_unlock() {}
-
-    #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_rmapi_gpu_dma_bits(_gpu_id: u32) -> u32 {
-        47
-    }
 }
 
 /// Registers a live GPU in the RM↔UVM interface table with its live PCI/BAR0/DMA/PMA metadata.

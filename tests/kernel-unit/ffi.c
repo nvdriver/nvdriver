@@ -371,7 +371,7 @@ void nv_rs_gsp_falcon_stop_error(void *, u32) {}
 void nv_rs_nvlink_hshub_log(u32, u32, u32, u32, u32, u32) {}
 bool nv_rs_os_capable_admin(void) { return false; }
 bool nv_rs_os_capable_nice(void) { return false; }
-void nv_rs_os_sleep_us(u32) {}
+void nv_rs_os_sleep_us(u32 us) { fixture_clock_advance((u64)us * 1000); }
 u32 nv_rs_os_tgid(void) { return (u32)getpid(); }
 static int nv_rs_test_tgid_sentinel;
 void *nv_rs_rmapi_current_tgid(bool retain)
@@ -383,6 +383,7 @@ int nv_rs_rmapi_engine_events(u32, u32) { return 0; }
 void nv_rs_rmapi_engine_events_later(void) {}
 bool nv_rs_rmapi_lock_is_contended(void) { return false; }
 void nv_rs_rusd_schedule(u32 ms) { (void)ms; }
+u64 nv_rs_rmapi_reclaimable_pool_pages(void) { return 0x1230; }
 static _Thread_local struct {
     int rc;
     u32 status;
@@ -1618,3 +1619,52 @@ bool nv_rs_pci_relaxed_ordering_active(void *pci)
 
 void nv_rs_hmm_lock(void) {}
 void nv_rs_hmm_unlock(void) {}
+
+/* Services of the Maxwell/Pascal start. The fixture has no options set and no firmware file. */
+bool nv_rs_ri_inforom(void) { return false; }
+bool nv_rs_pascal_cold_post_unverified(void) { return false; }
+bool nv_rs_gp100_cold_post(void) { return false; }
+u32 nv_rs_gp100_cold_fb(void) { return 0; }
+bool nv_rs_uvm_pma_window_enabled(void) { return false; }
+int nv_rs_open_trace_enabled(void) { return 0; }
+u32 nv_rs_vram_limit_mb(void) { return 0; }
+size_t nv_rs_vram_limit_mb_map_copy(uint8_t *, size_t) { return 0; }
+u32 nv_rs_p100_hbm_ndiv(void) { return 0; }
+size_t nv_rs_p100_hbm_ndiv_map_copy(uint8_t *, size_t) { return 0; }
+u32 nv_rs_gddr5x_timing_profile(void) { return 0; }
+size_t nv_rs_gddr5x_timing_map_copy(uint8_t *, size_t) { return 0; }
+void nv_rs_gddr5x_timing_log(u32, u32, u32, u32, u32) {}
+void nv_rs_hbm_clock_arch_log(u32, u32, u32, u32, u32, u32) {}
+void nv_rs_legacy_fw_log(void *, const uint8_t *, int) {}
+void nv_rs_legacy_no_compute_log(void *, u32, int, u32) {}
+/* Only a start that activates its engines gets to these, and no kernel-unit test does. */
+void *nv_rs_pci_pdev(void *) { abort(); }
+int nv_rs_pci_bar0_info(void *, u64 *, u64 *, u64 *) { abort(); }
+/* Live UVM registration tests query GPU DMA width via nv_rs_rmapi_gpu_dma_bits. */
+u32 nv_rs_rmapi_gpu_dma_bits(u32 gpu_id) { (void)gpu_id; return 47; }
+void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
+int nv_rs_runtime_park_wait(void *) { abort(); }
+void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
+void nv_rs_runtime_hshub_complete(void *, int) { abort(); }
+u32 nv_rs_os_context(void) { return 0; }
+void nv_rs_os_busy_ms(u32 ms) { (void)ms; }
+u32 nv_rs_registry_msi_options(const char **global, const char **per_device) {
+    if (global) *global = NULL;
+    if (per_device) *per_device = NULL;
+    return 0;
+}
+int nv_rs_irq_cold_capabilities(void *pci, bool query_msix, u32 *msix_vectors,
+    bool *msi_capable, bool *legacy_irq_present) {
+    (void)pci; (void)query_msix; (void)msix_vectors; (void)msi_capable;
+    (void)legacy_irq_present;
+    abort();
+}
+int nv_rs_irq_register_cold_pci(void *pci, u32 msi_config, u32 admitted_msix_vectors,
+    bool msi_capable, bool legacy_irq_present, void **out) {
+    (void)pci; (void)msi_config; (void)admitted_msix_vectors;
+    (void)msi_capable; (void)legacy_irq_present; (void)out;
+    abort();
+}
+void nv_rs_irq_msix_boot_timeout(void *pci, uint8_t progress) {
+    (void)pci; (void)progress;
+}
