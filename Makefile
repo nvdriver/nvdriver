@@ -235,6 +235,7 @@ check-maintainer:
 	cd $(ROOT) && NV_RS_ACR_UNLOAD_ORACLE=$(ROOT)/target/gpu-stage/original-acr-unload.txt NV_RS_ACR_UNLOAD_IMAGE=$(ROOT)/target/gpu-stage/original-acr-unload-image-gv100.bin NV_RS_GV100_FIRMWARE=$(ROOT)/target/firmware/nvidia-rs/580.178.04/gv100.fw $(CARGO) test -p nv-rs-core --lib acr_unload -- --include-ignored
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_clock_gating_binary.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_clock_gating_providers_binary.py
+	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_clock_gating_gp102_tables.py
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_graphics_load_binary.py
 	cd $(ROOT) && NV_RS_GRAPHICS_LOAD_ORACLE=$(ROOT)/target/gpu-stage/original-graphics-load.txt NV_RS_GV100_FIRMWARE=$(ROOT)/target/firmware/nvidia-rs/580.178.04/gv100.fw NV_RS_B3_BAR0_TRANSCRIPT=$(ROOT)/target/trace/b3-bar0.txt $(CARGO) test -p nv-rs-core --lib gr_load_sequence -- --include-ignored
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_graphics_init_binary.py

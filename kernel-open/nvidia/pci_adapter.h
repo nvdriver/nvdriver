@@ -117,6 +117,13 @@ int nv_rs_pci_bar1_wc_write_vram_ptes(struct nv_rs_pci *pci, u64 rel_off, u64 ph
                                       u64 step_bytes, u64 flags, u32 count);
 int nv_rs_pci_bar1_wc_write_sysmem_ptes(struct nv_rs_pci *pci, u64 rel_off, const u64 *dmas,
                                         u64 flags, u32 count);
+void nv_rs_pci_set_bar0_frozen(struct nv_rs_pci *pci, bool frozen);
+/* Serialize a BAR0/PROM acquisition that is not a single nv_rs_pci_* access
+ * with the recovery freeze fence. The caller checks nv_rs_pci_bar0_frozen()
+ * while holding the lock and must not call a nv_rs_pci_* access under it. */
+void nv_rs_pci_bar0_access_lock(struct nv_rs_pci *pci);
+void nv_rs_pci_bar0_access_unlock(struct nv_rs_pci *pci);
+bool nv_rs_pci_bar0_frozen(struct nv_rs_pci *pci);
 int nv_rs_pci_read32(struct nv_rs_pci *pci, u64 offset, u32 *value);
 int nv_rs_pci_write32(struct nv_rs_pci *pci, u64 offset, u32 value);
 /* BAR0 32-bit write serialized under p->access against suspend DMA revocation. */

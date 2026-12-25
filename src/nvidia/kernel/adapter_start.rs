@@ -75,6 +75,41 @@ unsafe extern "C" {
     fn nv_rs_pci_upstream_set_target_gen(pci: *mut core::ffi::c_void, target_gen: u32) -> i32;
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
+    fn nv_rs_gp10x_fan_curve_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_gp10x_fan_curve_map_copy(out: *mut u8, cap: usize) -> usize;
+    fn nv_rs_fan_curve_invalid_log(
+        pci: *mut core::ffi::c_void,
+        from_map: bool,
+        reason: u32,
+        raw: *const u8,
+        len: usize,
+    );
+    fn nv_rs_fan_curve_map_warn_log(pci: *mut core::ffi::c_void, raw: *const u8, len: usize);
+    fn nv_rs_gp10x_thermal_target_c() -> u32;
+    fn nv_rs_gp10x_thermal_target_c_map_copy(
+        out: *mut u8,
+        cap: usize,
+        gen_out: *mut u32,
+    ) -> usize;
+    fn nv_rs_gp10x_boost3_max_mv() -> u32;
+    fn nv_rs_gp10x_boost3_sm_offset_mhz() -> u32;
+    fn nv_rs_gp10x_boost3_max_mv_map_copy(
+        out: *mut u8,
+        cap: usize,
+        gen_out: *mut u32,
+    ) -> usize;
+    fn nv_rs_gp10x_boost3_sm_offset_mhz_map_copy(
+        out: *mut u8,
+        cap: usize,
+        gen_out: *mut u32,
+    ) -> usize;
+    fn nv_rs_gp10x_param_map_warn_log(
+        pci: *mut core::ffi::c_void,
+        param_name: *const core::ffi::c_char,
+        raw: *const u8,
+        len: usize,
+        falls_back: bool,
+    );
     fn nv_rs_hardware_inventory_log(pci: *mut core::ffi::c_void, offset: u32, value: u32);
     fn nv_rs_hardware_inventory_firmware(
         pci: *mut core::ffi::c_void,
@@ -171,6 +206,20 @@ fn poll_parked_pmu_power_with<G>(
     Some(poll())
 }
 
+/// Maps a parked legacy INA3221 poll to the telemetry update: `None` when no
+/// sensor is configured (skip the update), `Some(None)` when the poll ran and
+/// the reading is unavailable (clear the previous live value).
+#[cfg(not(nv_rs_edu_guest))]
+fn parked_legacy_power_with<T>(
+    target: Option<T>,
+    poll: impl FnOnce(T) -> LegacyIna3221Poll,
+) -> Option<Option<u32>> {
+    target.map(|target| match poll(target) {
+        LegacyIna3221Poll::Identified(mw) => mw,
+        LegacyIna3221Poll::Unavailable { .. } => None,
+    })
+}
+
 impl Drop for ApiGuard {
     fn drop(&mut self) {
         unsafe { nv_rs_rm_api_unlock() };
@@ -193,6 +242,136 @@ impl Diagnostics for UnavailableDiagnostics {
     fn log_yield(&mut self) -> Result<(), NvStatus> {
         Err(NvStatus::NOT_SUPPORTED)
     }
+}
+
+#[inline(never)]
+pub(crate) fn effective_gp10x_fan_curve(
+    pci: *mut core::ffi::c_void,
+) -> Result<
+    Option<nv_rs_core::gpu::gp10x_fan::FanCurve>,
+    (nv_rs_core::gpu::gp10x_fan::FanCurveError, bool),
+> {
+    use nv_rs_core::gpu::gp10x_fan::{FanCurveResolution, resolve_fan_curve_for_bdf};
+
+    let mut global_buf = [core::mem::MaybeUninit::<u8>::uninit(); 128];
+    let global_n = unsafe { nv_rs_gp10x_fan_curve_copy(global_buf.as_mut_ptr().cast::<u8>(), 128) }
+        .min(128);
+    let global_slice =
+        unsafe { core::slice::from_raw_parts(global_buf.as_ptr().cast::<u8>(), global_n) };
+
+    let mut map_buf = [core::mem::MaybeUninit::<u8>::uninit(); 384];
+    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    let has_bdf = !pci.is_null()
+        && unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) };
+    let map_n = if has_bdf {
+        unsafe { nv_rs_gp10x_fan_curve_map_copy(map_buf.as_mut_ptr().cast::<u8>(), 384) }.min(384)
+    } else {
+        0
+    };
+    let map_slice = unsafe { core::slice::from_raw_parts(map_buf.as_ptr().cast::<u8>(), map_n) };
+
+    let (resolution, bad_map_entry) =
+        resolve_fan_curve_for_bdf(global_slice, map_slice, domain, bus, dev, func);
+    if let Some(bad) = bad_map_entry {
+        unsafe { nv_rs_fan_curve_map_warn_log(pci, bad.as_ptr(), bad.len()) };
+    }
+    match resolution {
+        FanCurveResolution::Vbios => Ok(None),
+        FanCurveResolution::Custom(curve) => Ok(Some(curve)),
+        FanCurveResolution::Invalid { err, from_map, raw } => {
+            unsafe {
+                nv_rs_fan_curve_invalid_log(pci, from_map, err as u32, raw.as_ptr(), raw.len())
+            };
+            Err((err, from_map))
+        }
+    }
+}
+
+#[inline(never)]
+pub(crate) fn resolve_gp10x_bdf_u32_strict(
+    pci: *mut core::ffi::c_void,
+    global: u32,
+    copy_map: unsafe extern "C" fn(*mut u8, usize, *mut u32) -> usize,
+    map_param_name: &'static [u8],
+    last_warned_map_gen: &mut u32,
+) -> Option<(u32, bool)> {
+    use nv_rs_core::gpu::gp10x_boost3::{BdfU32Resolution, resolve_bdf_u32_param};
+
+    if pci.is_null() {
+        return Some((global, false));
+    }
+    let (mut domain, mut bus, mut dev, mut func) = (0u16, 0u8, 0u8, 0u8);
+    if !unsafe { nv_rs_pci_bdf(pci, &mut domain, &mut bus, &mut dev, &mut func) } {
+        return Some((global, false));
+    }
+    let mut buf = [core::mem::MaybeUninit::<u8>::uninit(); 256];
+    let mut map_gen = 0u32;
+    let n = unsafe { copy_map(buf.as_mut_ptr().cast::<u8>(), 256, &mut map_gen) }.min(256);
+    if n == 0 {
+        return Some((global, false));
+    }
+    let slice = unsafe { core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n) };
+    let (res, bad_entry) = resolve_bdf_u32_param(global, slice, domain, bus, dev, func);
+    if let Some((bad, falls_back)) = res.warning(bad_entry)
+        && *last_warned_map_gen != map_gen
+    {
+        *last_warned_map_gen = map_gen;
+        unsafe {
+            nv_rs_gp10x_param_map_warn_log(
+                pci,
+                map_param_name.as_ptr().cast(),
+                bad.as_ptr(),
+                bad.len(),
+                falls_back,
+            );
+        }
+    }
+    match res {
+        BdfU32Resolution::Value { value, from_map } => Some((value, from_map)),
+        BdfU32Resolution::InvalidMapValue(_) => None,
+    }
+}
+
+#[inline(never)]
+pub(crate) fn effective_gp10x_thermal_target_c_raw(
+    pci: *mut core::ffi::c_void,
+    last_warned_map_gen: &mut u32,
+) -> Option<(u32, bool)> {
+    resolve_gp10x_bdf_u32_strict(
+        pci,
+        unsafe { nv_rs_gp10x_thermal_target_c() },
+        nv_rs_gp10x_thermal_target_c_map_copy,
+        b"gp10x_thermal_target_c_map\0",
+        last_warned_map_gen,
+    )
+}
+
+#[inline(never)]
+pub(crate) fn effective_gp10x_boost3_max_mv_raw(
+    pci: *mut core::ffi::c_void,
+    last_warned_map_gen: &mut u32,
+) -> Option<(u32, bool)> {
+    resolve_gp10x_bdf_u32_strict(
+        pci,
+        unsafe { nv_rs_gp10x_boost3_max_mv() },
+        nv_rs_gp10x_boost3_max_mv_map_copy,
+        b"gp10x_boost3_max_mv_map\0",
+        last_warned_map_gen,
+    )
+}
+
+#[inline(never)]
+pub(crate) fn effective_gp10x_boost3_sm_offset_mhz_raw(
+    pci: *mut core::ffi::c_void,
+    last_warned_map_gen: &mut u32,
+) -> Option<(u32, bool)> {
+    resolve_gp10x_bdf_u32_strict(
+        pci,
+        unsafe { nv_rs_gp10x_boost3_sm_offset_mhz() },
+        nv_rs_gp10x_boost3_sm_offset_mhz_map_copy,
+        b"gp10x_boost3_sm_offset_mhz_map\0",
+        last_warned_map_gen,
+    )
 }
 
 fn status_errno(status: NvStatus) -> i32 {
@@ -1993,18 +2172,32 @@ pub(crate) fn effective_force_pcie_gen(pci: *mut core::ffi::c_void) -> u32 {
 
 /// Applies the opt-in `force_pcie_gen` / `force_pcie_gen_map` override (#168), clamping to both
 /// the GPU's `device_max` and the upstream root port / bridge `PCI_EXP_LNKCAP` max speed.
-/// Returns `Some((before, target, after))` if a link speed transition was attempted and succeeded.
+/// Returns `Ok(Some((before, target, after)))` if a link speed transition was attempted and
+/// succeeded, `Ok(None)` when no override was attempted or a failed attempt rolled back cleanly,
+/// and `Err(errno)` when restoring the upstream bridge target, the endpoint target or rollback
+/// strobe, or the XVE link-speed control hold failed, when the bridge target did not read back
+/// restored, when a failed PEX command left the link away from its pre-attempt baseline or its
+/// command register busy/unreadable, or after a retrain error. On Pascal (`pex_fallback`), a
+/// config-mirror retrain that leaves the link below `target` is followed by the PEX
+/// link-training command (`_nv017105`), which is what actually switches the GP102 PHY: the
+/// config-mirror retrain alone leaves this board at its boot Gen1. The core helper owns
+/// rollback across both stages, so a failed PEX attempt restores the original upstream target
+/// and retries the control-word restore instead of returning the pre-PEX speed.
 #[inline(never)]
 pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::RegisterIo>(
     pci: *mut core::ffi::c_void,
     io: &mut R,
     device_max: nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    delay_us: impl FnMut(u32),
-) -> Option<(
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-    nv_rs_core::gpu::pcie_bif::PcieSpeed,
-)> {
+    pex_fallback: bool,
+    mut delay_us: impl FnMut(u32),
+) -> Result<
+    Option<(
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+        nv_rs_core::gpu::pcie_bif::PcieSpeed,
+    )>,
+    i32,
+> {
     let req_gen = effective_force_pcie_gen(pci);
     let upstream_raw = unsafe { nv_rs_pci_upstream_max_gen(pci) };
     nv_rs_core::gpu::pcie_bif::apply_pcie_gen_override_with_upstream(
@@ -2013,9 +2206,28 @@ pub(crate) fn apply_opt_in_pcie_gen_override<R: nv_rs_core::gpu::registers::Regi
         upstream_raw,
         || unsafe { nv_rs_pci_upstream_get_target_gen(pci) },
         |target_gen| unsafe { nv_rs_pci_upstream_set_target_gen(pci, target_gen) },
+        pex_fallback,
         io,
-        delay_us,
+        &mut delay_us,
     )
+    .map_err(|error| match error {
+        nv_rs_core::gpu::pcie_bif::PcieOverrideError::UpstreamTarget(errno) => {
+            if errno < 0 { errno } else { -5 }
+        }
+        nv_rs_core::gpu::pcie_bif::PcieOverrideError::LinkSpeedControl(status) => {
+            status_errno(status)
+        }
+        nv_rs_core::gpu::pcie_bif::PcieOverrideError::EndpointTarget { retrain, .. } => {
+            status_errno(retrain)
+        }
+        nv_rs_core::gpu::pcie_bif::PcieOverrideError::LinkChanged { .. } => -5,
+        nv_rs_core::gpu::pcie_bif::PcieOverrideError::LinkStatusUnreadable(status) => {
+            status_errno(status)
+        }
+        nv_rs_core::gpu::pcie_bif::PcieOverrideError::PexTrainingUnconfirmed(status) => {
+            status_errno(status)
+        }
+    })
 }
 
 #[inline(never)]
@@ -2038,12 +2250,13 @@ fn run_first_open_stages(
         let pci = lease.pci_token();
         if effective_force_pcie_gen(pci) >= 2 {
             let mut guard = unsafe { lease.lock_register_io() }?;
-            let _ = apply_opt_in_pcie_gen_override(
+            apply_opt_in_pcie_gen_override(
                 pci,
                 &mut guard,
                 nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+                false,
                 |us| unsafe { nv_rs_os_busy_us(us) },
-            );
+            )?;
         }
     }
     // Level 4+ needs the firmware container (level 4 can run cold-POST Devinit
@@ -2102,6 +2315,8 @@ const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
 const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
 /// `0x100ce0` on a legacy board that is refused because no memory size was measured.
 const NOTE_LEGACY_NO_VRAM: u32 = 0x4c47_0020;
+/// `before | target << 4 | after << 8` of the opt-in PCIe generation override.
+const NOTE_PCIE_GEN_OVERRIDE: u32 = 0x4c47_028c;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -2990,6 +3205,724 @@ unsafe fn poll_and_publish_legacy_fbpa_ecc(
     unsafe { crate::rmapi_node::update_live_ecc(pci, &ecc) };
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gp107_runtime_quarantined(_pci: *mut core::ffi::c_void) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::gp107_firmware::is_quarantined(_pci)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
+}
+
+/// Quarantine predicate for open and runtime-start admission: an unconfirmed
+/// NVDEC scrub alone is admitted so a later signed-runtime start can retry the
+/// scrub and clear it; retained firmware obligations still refuse.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gp107_runtime_open_quarantined(_pci: *mut core::ffi::c_void) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        crate::gp107_firmware::blocks_runtime_start(_pci)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        false
+    }
+}
+
+
+/// Writes the owner's stored `runtime_error` when a finished stop left the
+/// runtime quarantined. A non-zero stop status is not quarantine.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_gp107_prepare_remove_quarantine_error(
+    stop_status: i32,
+    quarantined: bool,
+    runtime_error: i32,
+    out_error: *mut i32,
+) -> bool {
+    let Some(error) = nv_rs_core::gpu::gp107_wpr::prepare_remove_quarantine_error(
+        stop_status,
+        quarantined,
+        runtime_error,
+    ) else {
+        return false;
+    };
+    if out_error.is_null() {
+        return false;
+    }
+    unsafe { out_error.write(error) };
+    true
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn park_legacy_runtime(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    mut clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
+    power: Option<(&GpuLease, nv_rs_core::rmapi::nvml_ctrl::VbiosIna3221)>,
+    mut pmu_i2c: Option<&mut crate::gp104_pmu_i2c::Session>,
+    pascal: bool,
+    pascal_ecc_mask: u16,
+) -> Result<bool, i32> {
+    unsafe extern "C" {
+        fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
+        fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
+        fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
+        fn nv_rs_rmapi_node_trylock() -> i32;
+        fn nv_rs_rmapi_node_unlock();
+        fn nv_rs_runtime_stop_from_worker(pci: *mut core::ffi::c_void);
+        fn nv_rs_runtime_set_clock_available(pci: *mut core::ffi::c_void, available: bool);
+        fn nv_rs_runtime_clock_tick_due(pci: *mut core::ffi::c_void) -> bool;
+        fn nv_rs_runtime_get_clock_request(pci: *mut core::ffi::c_void, args: *mut u32) -> bool;
+        fn nv_rs_runtime_complete_clock_request(pci: *mut core::ffi::c_void, status: u32);
+    }
+    unsafe {
+        if clock.is_some() {
+            nv_rs_runtime_set_clock_available(pci, true);
+        }
+        if pascal_ecc_mask != 0 {
+            poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
+        }
+        loop {
+            match nv_rs_runtime_park_wait(pci) {
+                1 => {
+                    nv_rs_runtime_gr_reset_complete(pci, -95);
+                    crate::rmapi_engine::notify_gr_reset_complete(pci);
+                }
+                2 => {
+                    // A Level-2 PMU session carries the power sample on the
+                    // signed route for ports the CPU cannot write (GP104/
+                    // GP106); CPU bit-bang covers the accessible ports. The
+                    // PMU poll takes the RM API lock, which `park_wait`
+                    // released while parked, so a busy lock skips this tick
+                    // instead of racing or clearing the last reading, exactly
+                    // as the legacy park loop does.
+                    let telemetry_power = match (pmu_i2c.as_deref_mut(), power) {
+                        (Some(session), Some((_, cfg))) => {
+                            poll_parked_pmu_power_with(
+                                // SAFETY: `nv_rs_runtime_park_wait` released `rm_api`
+                                // while parked; `ApiGuard` releases it on drop.
+                                || ApiGuard::try_acquire(),
+                                || session.poll_power_mw(lease, cfg),
+                            )
+                        }
+                        _ => parked_legacy_power_with(power, |(lease, cfg)| {
+                            poll_legacy_ina3221(lease, cfg, pascal, false)
+                        }),
+                    };
+                    if let Some(hw_power_mw) = telemetry_power {
+                        crate::rmapi_node::update_live_telemetry(
+                            pci, 0, None, hw_power_mw, None, false,
+                        );
+                    }
+                    if pascal_ecc_mask != 0 {
+                        poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
+                    }
+                }
+                3 => nv_rs_runtime_hshub_complete(pci, -95),
+                4 => {
+                    let mut args = [0; 5];
+                    let status = match clock.as_deref_mut() {
+                        Some(clock) if nv_rs_runtime_get_clock_request(pci, args.as_mut_ptr()) => {
+                            let status = clock.service(Some(args));
+                            // The submitting ioctl still owns the node lock
+                            // until completion. A stream of requests must not
+                            // keep an expired tick waiting for an idle ioctl.
+                            if nv_rs_runtime_clock_tick_due(pci) {
+                                let _ = clock.service(None);
+                            }
+                            status
+                        }
+                        _ => 0x56,
+                    };
+                    nv_rs_runtime_complete_clock_request(pci, status);
+                }
+                5 => return Ok(false),
+                rc if rc < 0 => return Err(rc),
+                _ => return Ok(true),
+            }
+            crate::gp102_events::recheck_parked_stall(pci);
+            if let Some(clock) = clock.as_deref_mut() {
+                // The node mutex also protects the PRAMIN window used by RM and UVM.
+                // An ioctl can hold it while waiting for its clock request, so a
+                // periodic tick must leave the deadline pending when the node is busy.
+                if nv_rs_rmapi_node_trylock() != 0 {
+                    if nv_rs_runtime_clock_tick_due(pci) {
+                        let _ = clock.service(None);
+                    }
+                    nv_rs_rmapi_node_unlock();
+                }
+                if clock.service_requires_retirement() {
+                    // Teardown owns any saved selector or operating point
+                    // still waiting for restoration. Cancel queued requests
+                    // before park_wait reacquires the RM lock.
+                    nv_rs_runtime_stop_from_worker(pci);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn serve_gp107_runtime(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    fb_bytes: u64,
+    resources: &crate::gp107_firmware::Gp107RuntimeResources,
+    golden: Option<crate::gp107_firmware::ImageBuffer>,
+    clock: Option<&mut crate::gp107_firmware::RuntimeClockControl<'_, '_>>,
+    restore_gddr5x: &mut bool,
+) -> Result<(), crate::gp107_firmware::Gp107RuntimeError> {
+    use crate::gp107_firmware::Gp107RuntimeError;
+
+    unsafe {
+        let _api = ApiGuard::acquire();
+        if let Err(failure) = crate::rmapi_node::activate_legacy_runtime(
+            pci,
+            profile,
+            resources.template_bytes,
+            fb_bytes,
+            true,
+            Some(resources),
+            golden.as_ref().map(|buf| buf.bytes()),
+        ) {
+            let error = failure.error;
+            return if crate::rmapi_node::legacy_bar1_retained(pci) {
+                Err(Gp107RuntimeError::Uncertain(error))
+            } else {
+                // Clean activation failure leaves no retained BAR1: request the
+                // deferred timing restore, which the caller runs only after the
+                // firmware cycle stops and only while not quarantined.
+                *restore_gddr5x = profile.id.is_pascal()
+                    && load_retained_gddr5x_baseline(pci).is_some();
+                Err(Gp107RuntimeError::Clean(error))
+            };
+        }
+        drop(golden);
+        nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
+        // GP104 and GP106 route engine interrupts like GP102 (PTOP device info, CE0..3 present), and
+        // without the service libcuda polls MC_SERVICE_INTERRUPTS once a second on every open.
+        let events = matches!(
+            profile.id,
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+
+        );
+        if events {
+            crate::gp102_events::start(pci);
+        }
+        let legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
+        let pascal_ecc_mask = if profile.id.is_pascal() {
+            crate::rmapi_node::gpu_ecc_partition_mask(pci)
+        } else {
+            0
+        };
+        // This route bypassed the legacy bring-up that starts the LS PMU
+        // I2C session (`Session::start`/`poll_power_mw`), the only producer
+        // for a privilege-locked INA3221 port on GP104/GP106. Carry a
+        // compatible session into the signed runtime so those boards keep
+        // board-power sampling; accessible ports keep the CPU poll below.
+        // Skipped when the signed PMU clock session already owns the PMU
+        // (its PMU-fw `RM_PMU_UNIT_I2C` producer serves power itself), and
+        // the stop below is checked like the legacy path.
+        let mut pmu_i2c_err: Option<i32> = None;
+        let mut pmu_i2c = if clock.is_none() && pascal_pmu_i2c_chip(profile.id) {
+            match legacy_ina3221 {
+                Some(_) => {
+                    let gp104_runtime_fw = LoadedPack::request_gp104_runtime(pci);
+                    let mut retired_pages =
+                        crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::<u64>::new());
+                    let mut reserved_ranges = crate::kernel_vec::AutoKernelVec(
+                        crate::kernel_vec::KernelVec::<nv_rs_core::gpu::pmu_i2c::ReservedRange>::new(),
+                    );
+                    let constraints_ok = crate::rmapi_node::legacy_pmu_i2c_carve_constraints(
+                        pci,
+                        &mut retired_pages.0,
+                        &mut reserved_ranges.0,
+                    );
+                    match crate::gp104_pmu_i2c::Session::start(
+                        lease,
+                        &gp104_runtime_fw,
+                        Some(fb_bytes),
+                        fb_bytes,
+                        constraints_ok.then_some(retired_pages.0.as_slice()),
+                        reserved_ranges.0.as_slice(),
+                    ) {
+                        Ok(session) => Some((session, gp104_runtime_fw)),
+                        Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
+                        Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
+                            pmu_i2c_err = Some(err);
+                            None
+                        }
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        // Result of an unresolved session start: the firmware cycle must not
+        // report a clean activation while SEC2/PMU/WPR state is unresolved.
+        let pmu_stop_err = if let Some(err) = pmu_i2c_err {
+            Some(crate::gp107_firmware::Gp107RuntimeError::Uncertain(err))
+        } else {
+            None
+        };
+        let (mut pmu_session, pmu_fw) = match pmu_i2c.take() {
+            Some((session, fw)) => (Some(session), Some(fw)),
+            None => (None, None),
+        };
+        // Initial sample before parking, like the legacy route: the session
+        // first, then the CPU poll for accessible ports.
+        if pmu_stop_err.is_none() {
+            let init_power_mw = match (pmu_session.as_mut(), legacy_ina3221) {
+                (Some(session), Some(cfg)) => {
+                    let hdr = (u32::from(cfg.port) << 24) | (u32::from(cfg.addr_7bit) << 16);
+                    let mw = session.poll_power_mw(lease, cfg);
+                    nv_rs_bringup_note(
+                        pci,
+                        NOTE_LEGACY_INA3221,
+                        hdr | if mw.is_some() { 0 } else { 0x0500 },
+                    );
+                    mw
+                }
+                _ => legacy_ina3221
+                    .map(|cfg| (lease, cfg))
+                    .and_then(|(lease, cfg)| match poll_legacy_ina3221(lease, cfg, profile.id.is_pascal(), true) {
+                        LegacyIna3221Poll::Identified(mw) => mw,
+                        LegacyIna3221Poll::Unavailable { .. } => None,
+                    }),
+            };
+            crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
+            if pascal_ecc_mask != 0 {
+                poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
+            }
+        }
+        let stopped = if let Some(crate::gp107_firmware::Gp107RuntimeError::Uncertain(err)) =
+            pmu_stop_err
+        {
+            Err(err)
+        } else {
+            park_legacy_runtime(
+                lease,
+                pci,
+                clock,
+                legacy_ina3221.map(|cfg| (lease, cfg)),
+                pmu_session.as_mut(),
+                profile.id.is_pascal(),
+                pascal_ecc_mask,
+            )
+        };
+        let abandoned = stopped == Ok(false);
+        // Checked teardown of the PMU session, like the legacy path: carry
+        // the pack so the ACR unload can release WPR1, and treat a stop
+        // failure as unresolved firmware state, never a clean deactivation.
+        let pmu_session_stop = match (pmu_session.take(), pmu_fw.as_ref()) {
+            (Some(session), fw) => {
+                let pack_ref = fw
+                    .and_then(|r| r.as_ref().ok())
+                    .and_then(|l| l.pack().ok());
+                session.stop(lease, pack_ref.as_ref()).err()
+            }
+            _ => None,
+        };
+        let irq_close = if events {
+            crate::gp102_events::stop(pci, abandoned)
+        } else {
+            0
+        };
+        // Retire the engines first: while their retirement is unconfirmed, memory
+        // users may still be active and changing the GDDR5X timing registers is not
+        // safe. On an abandoned or unconfirmed retirement the retained baseline
+        // stays for the next open, like the legacy path.
+
+        crate::rmapi_node::deactivate_runtime_checked(pci, abandoned)
+            .map_err(Gp107RuntimeError::Uncertain)?;
+        if pascal_ecc_mask != 0 {
+            crate::rmapi_node::clear_live_ecc(pci);
+        }
+        // Invalidate the power sample when the signed runtime retires: the
+        // next activation may park without a power write before its first
+        // tick (the no-clock route), and a stop must not leave the previous
+        // session's reading readable. The PMU-clock route already samples
+        // before parking, so its producer is unaffected.
+        crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
+        // Restore the GDDR5X baseline only after the firmware cycle stops
+        // (including its PMU MCLK teardown), never from this callback.
+        *restore_gddr5x = !abandoned
+            && profile.id.is_pascal()
+            && load_retained_gddr5x_baseline(pci).is_some();
+        if let Some(error) = pmu_session_stop {
+            return Err(Gp107RuntimeError::Uncertain(error));
+        }
+        if let Err(error) = stopped {
+            return Err(Gp107RuntimeError::Clean(error));
+        }
+        if irq_close != 0 {
+            // The vector handle stayed on the slot for the next start to retry:
+            // do not report clean deactivation while it is still retained.
+            return Err(Gp107RuntimeError::Clean(irq_close));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn note_gp107_firmware(
+    pci: *mut core::ffi::c_void,
+    firmware: &crate::gp107_firmware::PreparedFirmware,
+) -> Result<(), i32> {
+    let (wpr_bytes, load_bytes, unload_bytes) = firmware.sizes()?;
+    unsafe {
+        nv_rs_bringup_note(pci, 0x4c47_0010, wpr_bytes);
+        nv_rs_bringup_note(pci, 0x4c47_0011, load_bytes);
+        nv_rs_bringup_note(pci, 0x4c47_0012, unload_bytes);
+    }
+    Ok(())
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn note_gp107_retirement(pci: *mut core::ffi::c_void) {
+    let retained = crate::gp107_firmware::is_quarantined(pci);
+    unsafe { nv_rs_bringup_note(pci, 0x4c47_0035, u32::from(!retained)) };
+}
+
+/// Whether the deferred GDDR5X timing restore runs once the firmware cycle has
+/// stopped: only when the callback retired the engines and the cycle is not
+/// quarantined (a quarantined cycle may still own the GPU).
+const fn runtime_gddr5x_restore_allowed(pending: bool, quarantined: bool) -> bool {
+    pending && !quarantined
+}
+
+/// Restores the retained GDDR5X baseline after the signed firmware cycle stopped.
+/// A quarantined cycle leaves the baseline retained for the next open.
+fn restore_gddr5x_after_firmware_stop(lease: &GpuLease, pending: bool) -> Option<i32> {
+    #[cfg(not(nv_rs_edu_guest))]
+    let quarantined = crate::gp107_firmware::is_quarantined(lease.pci_token());
+    #[cfg(nv_rs_edu_guest)]
+    let quarantined = false;
+    if !runtime_gddr5x_restore_allowed(pending, quarantined) {
+        return None;
+    }
+    // SAFETY: the lease owns the live GPU reference and the register lock
+    // excludes concurrent BAR0 users; the firmware cycle has already stopped.
+    match unsafe { lease.lock_register_io() } {
+        Ok(mut guard) => restore_retained_gddr5x_baseline(lease.pci_token(), &mut guard).err(),
+        Err(err) => Some(err),
+    }
+}
+
+/// Restores a retained GDDR5X timing baseline after a signed-startup failure
+/// before firmware took ownership. A failed restore leaves the baseline
+/// retained for the next open.
+fn restore_signed_gddr5x_timings(lease: &GpuLease, chip: nv_rs_core::gpu::legacy_hal::chip::ChipId) {
+    if !chip.is_pascal() {
+        return;
+    }
+    let pci = lease.pci_token();
+    if load_retained_gddr5x_baseline(pci).is_none() {
+        return;
+    }
+    if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+        let _ = restore_retained_gddr5x_baseline(pci, &mut guard);
+    }
+}
+
+fn signed_gddr5x_restore_allowed(callback_ran: bool, quarantined: bool) -> bool {
+    !callback_ran && !quarantined
+}
+
+/// Restores the signed-startup GDDR5X baseline when runtime entry failed
+/// before its callback ran and the firmware cycle retired cleanly. A
+/// quarantined cycle means firmware may still own the GPU, so restoration
+/// stays pending for the next open. Once `serve_gp107_runtime` has started the
+/// runtime may own the GPU, so a callback error leaves restoration to the
+/// post-teardown path.
+fn restore_signed_gddr5x_before_ownership(
+    lease: &GpuLease,
+    chip: nv_rs_core::gpu::legacy_hal::chip::ChipId,
+    callback_ran: bool,
+) {
+    #[cfg(not(nv_rs_edu_guest))]
+    let quarantined = crate::gp107_firmware::is_quarantined(lease.pci_token());
+    #[cfg(nv_rs_edu_guest)]
+    let quarantined = false;
+    if signed_gddr5x_restore_allowed(callback_ran, quarantined) {
+        restore_signed_gddr5x_timings(lease, chip);
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn try_gp107_runtime_pmu(
+    lease: &GpuLease,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+    graphics: &crate::gp107_gr::NonContextInit,
+    shadow: u64,
+    fb_bytes: u64,
+) -> Result<bool, i32> {
+    use crate::gp107_firmware::{self, Gp107ClockRunError};
+    unsafe extern "C" {
+        fn nv_rs_gp107_pmu_runtime_clock_control() -> bool;
+    }
+    let clocks = unsafe { nv_rs_gp107_pmu_runtime_clock_control() };
+    // With the parameter off, GP107 boots the PMU without the clock policy (bootstrap-only).
+    // Every other chip routed here (GP102) keeps the no-clock path and its boot clocks, as
+    // before: the bootstrap-only mode has only been run on GP107.
+    if !clocks && profile.id != nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107 {
+        return Ok(false);
+    }
+    let pci = lease.pci_token();
+    let (firmware, board) = match gp107_firmware::prepare_runtime_pmu(lease, shadow, profile.id, clocks) {
+        Ok(prepared) => prepared,
+        Err(error) => {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+            return Ok(false);
+        }
+    };
+    if let Err(error) = note_gp107_firmware(pci, &firmware) {
+        restore_signed_gddr5x_timings(lease, profile.id);
+        return Err(error);
+    }
+    let mut callback_ran = false;
+    let mut restore_gddr5x = false;
+    let result = firmware.run_runtime_inner(
+        lease,
+        shadow,
+        fb_bytes,
+        graphics,
+        board.as_ref(),
+        |resources, golden, clock| {
+            callback_ran = true;
+            serve_gp107_runtime(
+                lease,
+                pci,
+                profile,
+                fb_bytes,
+                resources,
+                golden,
+                clock,
+                &mut restore_gddr5x,
+            )
+        },
+    );
+    note_gp107_retirement(pci);
+    let restore_err = restore_gddr5x_after_firmware_stop(lease, restore_gddr5x);
+    match result {
+        Ok(()) => match restore_err {
+            Some(error) => Err(error),
+            None => Ok(true),
+        },
+        Err(Gp107ClockRunError::Fallback(error)) => {
+            unsafe { nv_rs_bringup_note(pci, 0x4c47_01b5, error as u32) };
+            Ok(false)
+        }
+        Err(Gp107ClockRunError::Fatal(error)) => {
+            restore_signed_gddr5x_before_ownership(lease, profile.id, callback_ran);
+            Err(restore_err.unwrap_or(error))
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn try_gp107_signed_runtime(
+    lease: &GpuLease,
+    profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
+) -> Result<bool, i32> {
+    use crate::gp107_firmware;
+    unsafe extern "C" {
+        fn nv_rs_runtime_is_current(pci: *mut core::ffi::c_void) -> bool;
+    }
+    let pci = lease.pci_token();
+    if !unsafe { nv_rs_runtime_is_current(pci) } {
+        // A diagnostic open outside the runtime worker cannot retry the
+        // NVDEC scrub; keep a quarantine refusal before legacy bring-up can
+        // touch the board.
+        if gddr5x_timings_quarantined(pci) {
+            return Err(-16);
+        }
+        return Ok(false);
+    }
+    let device = lease.device()?;
+    // A Pascal Devinit-on-PMU cold POST board that firmware did not POST is posted
+    // before its framebuffer geometry is read here: a GP102 inside this gate, then
+    // on the signed path (the path verified on posted GP102 boards; a cold GP102
+    // left to the legacy path is zero-filled through PRAMIN for minutes, Runs
+    // 015/016), a GP104 by the legacy path, which runs after this one. Reading a
+    // cold board's geometry would fail the open before that could happen.
+    let signed_post_fw = {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        // SAFETY: nv_rs_pascal_cold_post_unverified (gpu_owner.c) is a read-only 0400 module param.
+        let allow_unverified = unsafe { nv_rs_pascal_cold_post_unverified() };
+        let opt_in_unverified = allow_unverified && profile.id.is_pascal();
+        if (profile.id.takes_pascal_devinit_cold_post(device) || opt_in_unverified)
+            && !crate::devinit_bringup::gp104_devinit_settled(&mut guard, device)
+        {
+            if !profile.id.posts_in_signed_runtime_gate(device) {
+                return Ok(false);
+            }
+            // The pack is a sleepable request: drop the register lock for it, the
+            // same way the legacy path and prepare_runtime_pmu do.
+
+            drop(guard);
+            Some(unsafe { LoadedPack::request_legacy(pci, profile.id) })
+        } else {
+            None
+        }
+    };
+    let (fb_bytes, debug) = {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        if let Some(firmware) = signed_post_fw.as_ref() {
+            // The GP102 cold POST ran; continue on the signed path below.
+            // SAFETY: nv_rs_pascal_cold_post_unverified (gpu_owner.c) is a read-only 0400 module param.
+            let allow_unverified = unsafe { nv_rs_pascal_cold_post_unverified() };
+            crate::devinit_bringup::gp104_runtime_vram(&mut guard, device, allow_unverified, firmware)?;
+        }
+        (
+            nv_rs_core::mmu::vram::read_usable_bytes(|reg| gp107_firmware::read_pri_status(&mut guard, reg))?,
+            gp107_firmware::read_pri_status(&mut guard, 0x8_7408)? & 0x0010_0000 != 0,
+        )
+    };
+    let fb_bytes = nv_rs_core::mmu::vram::clamp_vram_bytes(fb_bytes, effective_vram_limit_mb(pci));
+    let (runtime_cursor, runtime_floor, _) =
+        nv_rs_core::mmu::vram::legacy_vram_window(nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107, fb_bytes);
+    if fb_bytes <= 512 << 20 {
+        const NOTE_GP107_INSUFFICIENT_VRAM_MIB: u32 = 0x4c47_0026;
+        unsafe {
+            nv_rs_bringup_note(pci, NOTE_GP107_INSUFFICIENT_VRAM_MIB, (fb_bytes >> 20) as u32)
+        };
+        // A cap can exclude the signed layout while leaving room for legacy allocations.
+        return if fb_bytes != 0 && runtime_cursor > runtime_floor {
+            Ok(false)
+        } else {
+            Err(-19)
+        };
+    }
+    let Some(shadow) = nv_rs_core::mmu::vram::gp107_signed_shadow(fb_bytes, runtime_floor)? else {
+        return Ok(false);
+    };
+    // This signed runtime returns before the legacy bring-up that applies the opt-in PCIe
+    // link-speed (#168) and Pascal GDDR5X timing (#171) overrides. Apply the PCIe override
+    // before the runtime firmware takes ownership of the GPU.
+    {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        match apply_opt_in_pcie_gen_override(
+            pci,
+            &mut guard,
+            nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+            profile.id.is_pascal(),
+            |us| unsafe { nv_rs_os_busy_us(us) },
+        ) {
+            Ok(Some((before, target, after))) => unsafe {
+                nv_rs_bringup_note(
+                    pci,
+                    NOTE_PCIE_GEN_OVERRIDE,
+                    (before as u32) | ((target as u32) << 4) | ((after as u32) << 8),
+                );
+            },
+            Ok(None) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    // Retry the NVDEC scrub before the timed quarantine gate so a prior
+    // unconfirmed scrub can still retire on a later signed-runtime start.
+    if let Err(error) = unsafe { gp107_firmware::scrub_protected_video(lease, profile.id) } {
+        // Only a confirmed NVDEC retirement proves the scrubber is no longer a
+        // memory user; an unconfirmed one retains the baseline with no timing
+        // writes, like the post-retirement guard below.
+        if error.retirement_confirmed {
+            restore_signed_gddr5x_timings(lease, profile.id);
+        }
+        return Err(error.code);
+    }
+    if profile.id.is_pascal() {
+        let mut guard = unsafe { lease.lock_register_io()? };
+        apply_opt_in_pascal_gddr5x_timings(pci, &mut guard)?;
+    }
+    let protected = match shadow.checked_add(0x40000) {
+        Some(protected) => protected,
+        None => {
+            restore_signed_gddr5x_timings(lease, profile.id);
+            return Err(-19);
+        }
+    };
+    let graphics = match unsafe { crate::gp107_gr::NonContextInit::request(pci, profile.id, true) } {
+        Ok(graphics) => graphics,
+        Err(-2) => {
+            restore_signed_gddr5x_timings(lease, profile.id);
+            return Ok(false);
+        }
+        Err(error) => {
+            restore_signed_gddr5x_timings(lease, profile.id);
+            return Err(error);
+        }
+    };
+    // A session that cold-POSTed the board itself stays at boot clocks: PMU clock control
+    // after our own cold POST has not been run on any card (it is only verified on
+    // firmware-POSTed boards), so it falls through to the no-clock runtime below.
+    const NOTE_GP102_CLOCK_SKIPPED_AFTER_COLD_POST: u32 = 0x4c47_01f6;
+    let cold_posted = signed_post_fw.is_some();
+    if cold_posted {
+        unsafe { nv_rs_bringup_note(pci, NOTE_GP102_CLOCK_SKIPPED_AFTER_COLD_POST, 1) };
+    }
+    if !cold_posted
+        && matches!(profile.id, nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107)
+        && try_gp107_runtime_pmu(lease, profile, &graphics, shadow, fb_bytes)?
+    {
+        return Ok(true);
+    }
+    let firmware = match unsafe { gp107_firmware::prepare(profile.id, pci, shadow, protected, debug) } {
+        Ok(firmware) => firmware,
+        Err(-2) => {
+            restore_signed_gddr5x_timings(lease, profile.id);
+            return Ok(false);
+        }
+        Err(error) => {
+            restore_signed_gddr5x_timings(lease, profile.id);
+            return Err(error);
+        }
+    };
+    if let Err(error) = note_gp107_firmware(pci, &firmware) {
+        restore_signed_gddr5x_timings(lease, profile.id);
+        return Err(error);
+    }
+    let mut callback_ran = false;
+    let mut restore_gddr5x = false;
+    let result = firmware.run_runtime(lease, shadow, fb_bytes, &graphics, |resources, golden| {
+        callback_ran = true;
+        serve_gp107_runtime(
+            lease,
+            pci,
+            profile,
+            fb_bytes,
+            resources,
+            golden,
+            None,
+            &mut restore_gddr5x,
+        )
+    });
+    if result.is_err() {
+        restore_signed_gddr5x_before_ownership(lease, profile.id, callback_ran);
+    }
+    let restore_err = restore_gddr5x_after_firmware_stop(lease, restore_gddr5x);
+    note_gp107_retirement(pci);
+    match (result, restore_err) {
+        (Ok(()), Some(error)) => Err(error),
+        (Ok(()), None) => Ok(true),
+        (Err(_), Some(restore_error)) => Err(restore_error),
+        (Err(error), None) => Err(error),
+    }
+}
+
+
 #[inline(never)]
 fn boot_maxwell_pascal_pre_gsp_inner(
     lease: &GpuLease,
@@ -3040,6 +3973,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         let _api = unsafe { ApiGuard::acquire() };
         unsafe { crate::rmapi_node::check_pci_runtime_recovery(pci) }?;
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    if runtime
+        && matches!(
+            profile.id,
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp104
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
+                | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp107
+        )
+        && try_gp107_signed_runtime(lease, profile)?
+    {
+        return Ok(());
+    }
+
     // Load the Maxwell/Pascal pre-GSP firmware pack (gm20x.fw / gp100.fw / gp10x.fw) in
     // sleepable context before locking BAR0 register I/O.
     let legacy_fw = unsafe { LoadedPack::request_legacy(pci, profile.id) };
@@ -3207,12 +4154,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let userd_eligible =
         nv_rs_core::mmu::vram::legacy_userd_eligible(probed_vram_bytes.is_some(), eligible_bytes);
     // Opt-in PCIe link-speed override (Gen1->Gen2/Gen3 for P104-100/P106-100/CMP 100-100, #168).
-    let _ = apply_opt_in_pcie_gen_override(
+    apply_opt_in_pcie_gen_override(
         pci,
         &mut guard,
         nv_rs_core::gpu::pcie_bif::PcieSpeed::Gen3,
+        profile.id.is_pascal(),
         |us| unsafe { nv_rs_os_busy_us(us) },
-    );
+    )?;
     // Opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (default 0=stock, #1 #170).
     // Any pending baseline from an earlier failed restore or unverified tune lives in `KernelGpu`
     // (outliving this call) and MUST be restored before any new tuning or ACR/FECS bring-up.
@@ -3249,26 +4197,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     // `RETAINED_GDDR5X_BASELINES` (outliving this call) and MUST be restored before any
     // new tuning or ACR/FECS bring-up.
     if profile.id.is_pascal() {
-        if let Some(pending) = load_retained_gddr5x_baseline(pci) {
-            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &pending).is_ok() {
-                clear_retained_gddr5x_baseline(pci);
-            } else {
-                return Err(-5);
-            }
-        }
-        match apply_opt_in_gddr5x_timings(pci, &mut guard) {
-            Gddr5xApplyOutcome::Unchanged => {}
-            Gddr5xApplyOutcome::Applied(snap) => {
-                retain_gddr5x_baseline(pci, snap);
-            }
-            Gddr5xApplyOutcome::RollbackFailed(snap) => {
-                retain_gddr5x_baseline(pci, snap);
-                if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut guard, &snap).is_ok() {
-                    clear_retained_gddr5x_baseline(pci);
-                }
-                return Err(-5);
-            }
-        }
+        apply_opt_in_pascal_gddr5x_timings(pci, &mut guard)?;
     }
 
     // What ACR answered, or `None` when it did not run.
@@ -3371,6 +4300,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             if runtime && fault_intr_on {
                 mask_pascal_fault_intr(&mut guard);
             }
+
+            let _ = restore_retained_gddr5x_baseline(pci, &mut guard);
             return Err(err);
         }
     };
@@ -3404,7 +4335,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             fn nv_rs_pci_is_removed(pci: *mut core::ffi::c_void) -> bool;
         }
         // SAFETY: `lease` keeps `pci` live. ApiGuard holds the RM API lock for activation,
-        // initial telemetry and retirement. Parked ticks use the non-blocking node lock.
+        // initial telemetry, parked ticks and retirement; `park_legacy_runtime` owns the
+        // non-blocking node-lock handling for parked ticks.
         unsafe {
             // `nv_rs_runtime_park_wait` drops the RM API lock while parked and takes it
             // again at stop, so the caller must own it across activate, park and
@@ -3417,6 +4349,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 main_ctx_size,
                 vram_bytes,
                 userd_eligible,
+                None,
+                None,
             ) {
                 // The runtime stop below never runs, so take back here what this start changed,
                 // in the same order.
@@ -3470,6 +4404,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 _ => None,
             };
             let mut park_err: Option<i32> = pmu_i2c_err;
+            let mut park_abandoned = false;
             let pascal_ecc_mask = if profile.id.is_pascal() {
                 crate::rmapi_node::gpu_ecc_partition_mask(pci)
             } else {
@@ -3509,15 +4444,16 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp102 {
-                    crate::gp102_events::start(pci, &mut |op| {
-                        // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
-                        unsafe { crate::rmapi_node::with_rmapi_node_lock_from_api(op) };
-                    });
+                    crate::gp102_events::start(pci);
                     gp102_events_started = true;
                 }
                 loop {
                     match nv_rs_runtime_park_wait(pci) {
                         0 => break,
+                        5 => {
+                            park_abandoned = true;
+                            break;
+                        }
                         1 => {
                             nv_rs_runtime_gr_reset_complete(pci, -95);
                             crate::rmapi_engine::notify_gr_reset_complete(pci);
@@ -3572,11 +4508,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             #[cfg(not(nv_rs_edu_guest))]
             let events_stop_err = if gp102_events_started {
                 let abandoned = nv_rs_pci_is_removed(pci);
-                crate::gp102_events::stop(pci, abandoned, &mut |op| {
-                    // SAFETY: `_api` holds `nv_rs_rm_api_lock` and no other locks are held here.
-                    unsafe { crate::rmapi_node::with_rmapi_node_lock_from_api(op) };
-                })
-                .err()
+                let rc = crate::gp102_events::stop(pci, abandoned);
+                if rc != 0 { Some(rc) } else { None }
             } else {
                 None
             };
@@ -3591,6 +4524,19 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             };
             #[cfg(not(nv_rs_edu_guest))]
             let stop_err = events_stop_err.or(stop_err);
+            // The park loop above already waited for the runtime stop; calling
+            // park_legacy_runtime again would block on the RM API mutex the
+            // park loop holds. A recorded loop error becomes the park result.
+            let park_result: Result<bool, i32> = match park_err {
+                Some(rc) => Err(rc),
+                None => Ok(park_abandoned),
+            };
+            if park_result == Ok(false) {
+                // Same invalidation as the normal stop below: a stopped producer
+                // never leaves a stale reading in RMAPI GPU facts.
+                crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
+                return crate::rmapi_node::deactivate_runtime_checked(pci, true);
+            }
             // Invalidate live power and volatile ECC telemetry on legacy runtime retirement so a
             // stopped producer never leaves stale readings or baselines in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
@@ -3608,13 +4554,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 restore_err = Some(-5);
                             }
                         }
-                        if let Some(snap) = load_retained_gddr5x_baseline(pci) {
-                            if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap)
-                                .is_ok()
-                            {
-                                clear_retained_gddr5x_baseline(pci);
-                            } else if restore_err.is_none() {
-                                restore_err = Some(-5);
+                        if load_retained_gddr5x_baseline(pci).is_some() {
+                            if let Err(err) = restore_retained_gddr5x_baseline(pci, &mut g) {
+                                if restore_err.is_none() {
+                                    restore_err = Some(err);
+                                }
                             }
                         }
                         mask_pascal_fault_intr(&mut g);
@@ -3638,7 +4582,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             {
                 restore_err = restore_err.or(Some(err));
             }
-            return stop_err.or(restore_err).or(park_err).map_or(retired, Err);
+            return stop_err
+                .or(restore_err)
+                .or(park_result.err())
+                .map_or(retired, Err);
         }
     }
 
@@ -3655,11 +4602,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         restore_err = Some(-5);
                     }
                 }
-                if let Some(snap) = load_retained_gddr5x_baseline(pci) {
-                    if nv_rs_core::gpu::gddr5x_timings::restore_baseline(&mut g, &snap).is_ok() {
-                        clear_retained_gddr5x_baseline(pci);
-                    } else if restore_err.is_none() {
-                        restore_err = Some(-5);
+                if load_retained_gddr5x_baseline(pci).is_some() {
+                    if let Err(err) = restore_retained_gddr5x_baseline(pci, &mut g) {
+                        if restore_err.is_none() {
+                            restore_err = Some(err);
+                        }
                     }
                 }
             }
@@ -3974,6 +4921,61 @@ fn apply_opt_in_gddr5x_timings(
         }
         Err(_) => Gddr5xApplyOutcome::Unchanged,
     }
+}
+
+/// Restores any retained GDDR5X timing baseline for `pci` through `guard` and clears the
+/// retained record only on a successful restore. Returns `Err(-5)` on a failed restore so
+/// the baseline stays retained for the next open.
+fn restore_retained_gddr5x_baseline(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    let Some(snap) = load_retained_gddr5x_baseline(pci) else {
+        return Ok(());
+    };
+    if nv_rs_core::gpu::gddr5x_timings::restore_baseline(guard, &snap).is_ok() {
+        clear_retained_gddr5x_baseline(pci);
+        Ok(())
+    } else {
+        Err(-5)
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn gddr5x_timings_quarantined(pci: *mut core::ffi::c_void) -> bool {
+    crate::gp107_firmware::is_quarantined(pci)
+}
+
+#[cfg(nv_rs_edu_guest)]
+fn gddr5x_timings_quarantined(_pci: *mut core::ffi::c_void) -> bool {
+    false
+}
+
+/// Applies the opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (#171) after
+/// restoring any baseline retained from an earlier failed restore or rollback.
+/// Returns `Err(-5)` when a pending or new baseline cannot be restored.
+fn apply_opt_in_pascal_gddr5x_timings(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    // An unconfirmed NVDEC scrub or another retained firmware obligation keeps
+    // the GPU quarantined: do not restore the baseline or rewrite timings.
+    if gddr5x_timings_quarantined(pci) {
+        return Err(-16);
+    }
+    restore_retained_gddr5x_baseline(pci, guard)?;
+    match apply_opt_in_gddr5x_timings(pci, guard) {
+        Gddr5xApplyOutcome::Unchanged => {}
+        Gddr5xApplyOutcome::Applied(snap) => {
+            retain_gddr5x_baseline(pci, snap);
+        }
+        Gddr5xApplyOutcome::RollbackFailed(snap) => {
+            retain_gddr5x_baseline(pci, snap);
+            let _ = restore_retained_gddr5x_baseline(pci, guard);
+            return Err(-5);
+        }
+    }
+    Ok(())
 }
 
 /// Resolves `(runtime_engines, bringup_level)` uniformly across GSP-RM, Maxwell/Pascal,
@@ -4452,6 +5454,9 @@ mod pm_verify_tests {
             [(true, true, -5), (true, false, -19), (false, true, -5)]
         {
             let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1370_0000);
+            // Leave the opt-in PCIe override already at its Gen3 target so the
+            // start reaches the FECS step this test exercises.
+            unsafe { fixture_mmio_set(0x88088, (16 << 20) | (3 << 16)) };
             if fail_ctx_size {
                 // SAFETY: the fixture exclusively owns this test register map.
                 unsafe {
@@ -5253,5 +6258,545 @@ mod pm_verify_tests {
         );
         assert_eq!(failed, Some(None));
         assert!(!held.get());
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn parked_legacy_power_poll_clears_a_stale_reading_when_unavailable() {
+        use super::{parked_legacy_power_with, LegacyIna3221Poll};
+
+        let live = parked_legacy_power_with(Some(1u32), |_| {
+            LegacyIna3221Poll::Identified(Some(27_500))
+        });
+        assert_eq!(live, Some(Some(27_500)));
+
+        // An unavailable poll must publish its own `None` so the previous
+        // successful reading is invalidated instead of staying visible.
+        let unavailable = parked_legacy_power_with(Some(1u32), |_| {
+            LegacyIna3221Poll::Unavailable {
+                code: 4,
+                override_rb: 0,
+                retryable: true,
+            }
+        });
+        assert_eq!(unavailable, Some(None));
+
+        // No configured sensor still skips the telemetry update.
+        assert_eq!(
+            parked_legacy_power_with::<u32>(None, |_| unreachable!()),
+            None
+        );
+    }
+
+    #[test]
+    fn signed_startup_failure_restores_the_gddr5x_baseline_before_firmware() {
+        let source = include_str!("adapter_start.rs");
+        let start = source
+            .find("fn try_gp107_signed_runtime(")
+            .expect("signed runtime entry");
+        let body = &source[start..];
+        let end = body
+            .find("\nfn boot_maxwell_pascal_pre_gsp_inner(")
+            .expect("next function");
+        let body = &body[..end];
+        let run = body
+            .find("firmware.run_runtime(")
+            .expect("firmware ownership");
+        assert_eq!(
+            body[..run]
+                .matches("restore_signed_gddr5x_timings(lease, profile.id)")
+                .count(),
+            7,
+            "every pre-firmware signed-startup error and legacy fallback path reaches the timing baseline restore"
+        );
+        assert!(
+            body.contains(
+                "if error.retirement_confirmed {\n            restore_signed_gddr5x_timings(lease, profile.id);\n        }"
+            ),
+            "the scrub error path restores timings only after confirmed NVDEC retirement"
+        );
+        let after_run = &body[run..];
+        assert!(
+            after_run.contains("callback_ran = true;"),
+            "the runtime callback records that it took ownership"
+        );
+        assert!(
+            after_run.contains(
+                "if result.is_err() {\n        restore_signed_gddr5x_before_ownership(lease, profile.id, callback_ran);\n    }"
+            ),
+            "a run_runtime failure restores only when the callback did not own the GPU"
+        );
+    }
+
+    #[test]
+    fn signed_runtime_retries_scrub_before_the_timing_quarantine_gate() {
+        let source = include_str!("adapter_start.rs");
+        let start = source
+            .find("fn try_gp107_signed_runtime(")
+            .expect("signed runtime entry");
+        let body = &source[start..];
+        let end = body
+            .find("\nfn boot_maxwell_pascal_pre_gsp_inner(")
+            .expect("next function");
+        let body = &body[..end];
+        let scrub = body
+            .find("gp107_firmware::scrub_protected_video(lease, profile.id)")
+            .expect("scrub attempt");
+        let timing = body
+            .find("apply_opt_in_pascal_gddr5x_timings(pci, &mut guard)?")
+            .expect("timing apply");
+        assert!(
+            scrub < timing,
+            "the scrub retry must run before the Pascal timing quarantine gate"
+        );
+        assert!(
+            body.contains(
+                "if gddr5x_timings_quarantined(pci) {\n            return Err(-16);\n        }"
+            ),
+            "a diagnostic open cannot run legacy bring-up while quarantine is unconfirmed"
+        );
+    }
+
+    #[test]
+    fn signed_pmu_runtime_failure_restores_the_gddr5x_baseline_before_callback() {
+        let source = include_str!("adapter_start.rs");
+        let start = source
+            .find("fn try_gp107_runtime_pmu(")
+            .expect("signed PMU runtime entry");
+        let body = &source[start..];
+        let end = body
+            .find("\nfn try_gp107_signed_runtime(")
+            .expect("next function");
+        let body = &body[..end];
+        assert!(
+            body.contains("callback_ran = true;"),
+            "the PMU runtime callback records that it took ownership"
+        );
+        assert!(
+            body.contains(
+                "restore_signed_gddr5x_before_ownership(lease, profile.id, callback_ran);"
+            ),
+            "a Fatal PMU-runtime error restores the baseline only before the callback"
+        );
+    }
+
+    #[test]
+    fn signed_runtime_restores_gddr5x_only_after_confirmed_engine_retirement() {
+        let source = include_str!("adapter_start.rs");
+        let serve_start = source
+            .find("fn serve_gp107_runtime(")
+            .expect("signed runtime callback");
+        let serve = &source[serve_start..];
+        let serve_end = serve
+            .find("\n#[cfg(not(nv_rs_edu_guest))]\nfn note_gp107_firmware(")
+            .expect("next function");
+        let serve = &serve[..serve_end];
+        let retire = serve
+            .find("deactivate_runtime_checked(pci, abandoned)")
+            .expect("engine retirement");
+        let signal = serve
+            .rfind("*restore_gddr5x =")
+            .expect("timing restore signal");
+        assert!(
+            retire < signal,
+            "GDDR5X restore must wait for confirmed engine retirement"
+        );
+        let clean_activation = serve
+            .find("Gp107RuntimeError::Clean(error))")
+            .expect("clean activation failure");
+        let clean_request = serve[..clean_activation]
+            .rfind("*restore_gddr5x =")
+            .expect("clean activation requests deferred restore");
+        assert!(
+            clean_request < retire,
+            "clean activation failure requests restoration before teardown"
+        );
+        let uncertain_activation = serve
+            .find("Gp107RuntimeError::Uncertain(error))")
+            .expect("uncertain activation failure");
+        assert!(
+            !serve[..uncertain_activation].contains("*restore_gddr5x ="),
+            "uncertain retirement must not request a timing restore"
+        );
+        assert!(
+            !serve.contains("restore_retained_gddr5x_baseline"),
+            "the runtime callback must not restore timings before the firmware cycle stops"
+        );
+        let helper_start = source
+            .find("fn restore_gddr5x_after_firmware_stop(")
+            .expect("post-teardown timing restore");
+        let helper = &source[helper_start..];
+        let helper_end = helper
+            .find("\nfn restore_signed_gddr5x_timings(")
+            .expect("next function");
+        let helper = &helper[..helper_end];
+        assert!(helper.contains("is_quarantined(lease.pci_token())"));
+        assert!(helper.contains("restore_retained_gddr5x_baseline"));
+        for (entry, run_call) in [
+            ("fn try_gp107_runtime_pmu(", "firmware.run_runtime_inner("),
+            ("fn try_gp107_signed_runtime(", "firmware.run_runtime("),
+        ] {
+            let start = source.find(entry).expect(entry);
+            let end = source[start..]
+                .find("\nfn ")
+                .map(|offset| start + offset)
+                .unwrap_or(source.len());
+            let body = &source[start..end];
+            let run = body.find(run_call).expect("firmware run call");
+            let restore = body
+                .find("restore_gddr5x_after_firmware_stop(lease, restore_gddr5x)")
+                .expect("post-teardown timing restore");
+            assert!(
+                run < restore,
+                "{entry}: GDDR5X timings must be restored after PMU teardown completes"
+            );
+        }
+    }
+
+    #[test]
+    fn quarantined_scrub_blocks_timing_restore_and_baseline_rewrite() {
+        let source = include_str!("adapter_start.rs");
+        let start = source
+            .find("fn apply_opt_in_pascal_gddr5x_timings(")
+            .expect("timing helper");
+        let body = &source[start..];
+        let end = body.find("\n#[cfg(test)]").unwrap_or(body.len());
+        let body = &body[..end];
+        let gate = body
+            .find("if gddr5x_timings_quarantined(pci)")
+            .expect("quarantine gate");
+        assert!(
+            source.contains(
+                "fn gddr5x_timings_quarantined(pci: *mut core::ffi::c_void) -> bool {\n    crate::gp107_firmware::is_quarantined(pci)\n}"
+            ),
+            "the quarantine helper consults the firmware owner state"
+        );
+        let restore = body
+            .find("restore_retained_gddr5x_baseline(pci, guard)?;")
+            .expect("baseline restore");
+        assert!(
+            gate < restore,
+            "an unconfirmed scrubber or retained firmware must block timing writes"
+        );
+    }
+
+    #[test]
+    fn runtime_stop_propagates_a_retained_irq_close_failure() {
+        let source = include_str!("adapter_start.rs");
+        let start = source
+            .find("fn serve_gp107_runtime(")
+            .expect("signed runtime callback");
+        let serve = &source[start..];
+        let end = serve
+            .find("\n#[cfg(not(nv_rs_edu_guest))]\nfn note_gp107_firmware(")
+            .expect("next function");
+        let serve = &serve[..end];
+        assert!(
+            serve.contains("let irq_close = if events {"),
+            "the events stop result is captured"
+        );
+        assert!(
+            serve.contains(
+                "if irq_close != 0 {\n            // The vector handle stayed on the slot for the next start to retry:\n            // do not report clean deactivation while it is still retained.\n            return Err(Gp107RuntimeError::Clean(irq_close));\n        }"
+            ),
+            "a failed IRQ close is propagated instead of reporting clean deactivation"
+        );
+    }
+
+    #[test]
+    fn runtime_gddr5x_restore_requires_clean_firmware_stop() {
+        assert!(super::runtime_gddr5x_restore_allowed(true, false));
+        assert!(!super::runtime_gddr5x_restore_allowed(true, true));
+        assert!(!super::runtime_gddr5x_restore_allowed(false, false));
+        assert!(!super::runtime_gddr5x_restore_allowed(false, true));
+    }
+
+    #[test]
+    fn signed_gddr5x_restore_requires_confirmed_firmware_quiescence() {
+        assert!(super::signed_gddr5x_restore_allowed(false, false));
+        assert!(!super::signed_gddr5x_restore_allowed(false, true));
+        assert!(!super::signed_gddr5x_restore_allowed(true, false));
+        assert!(!super::signed_gddr5x_restore_allowed(true, true));
+        let source = include_str!("adapter_start.rs");
+        let start = source
+            .find("fn restore_signed_gddr5x_before_ownership(")
+            .expect("restore helper");
+        let end = source[start..]
+            .find("\n#[cfg(not(nv_rs_edu_guest))]\n#[inline(never)]\nfn try_gp107_runtime_pmu(")
+            .expect("next function");
+        let body = &source[start..start + end];
+        assert!(body.contains("crate::gp107_firmware::is_quarantined(lease.pci_token())"));
+        assert!(body.contains("if signed_gddr5x_restore_allowed(callback_ran, quarantined)"));
+    }
+}
+
+#[cfg(test)]
+mod pcie_gen_override_tests {
+    use super::apply_opt_in_pcie_gen_override;
+    use nv_rs_abi::NvStatus;
+    use nv_rs_core::gpu::pcie_bif::{
+        NV_XVE_LINK_CONTROL_STATUS, NV_XVE_LINK_CONTROL_STATUS_2, NV_XVE_LINK_SPEED_CONTROL,
+        NV_XVE_PEX_LINK_CONTROL, PcieSpeed,
+    };
+    use nv_rs_core::gpu::registers::RegisterIo;
+
+    /// Config-mirror retrain leaves the link at Gen1; only the PEX link-training command
+    /// switches it, as on the GP102 board.
+    struct MockRetrainPex {
+        lcs: u32,
+        lcs2: u32,
+        link_control: u32,
+        pex: u32,
+        fail_link_control_read: bool,
+    }
+
+    impl RegisterIo for MockRetrainPex {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if offset == NV_XVE_LINK_SPEED_CONTROL && self.fail_link_control_read {
+                return Err(NvStatus(0x21));
+            }
+            Ok(match offset {
+                NV_XVE_LINK_CONTROL_STATUS => self.lcs,
+                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2,
+                NV_XVE_LINK_SPEED_CONTROL => self.link_control,
+                NV_XVE_PEX_LINK_CONTROL => self.pex,
+                _ => 0,
+            })
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                NV_XVE_PEX_LINK_CONTROL => {
+                    self.pex = value;
+                    if value & 15 == 1 {
+                        let generation = 3 - ((value >> 18) & 0x3);
+                        self.lcs = (self.lcs & !(0xf << 16)) | (generation << 16);
+                        self.pex = value & !31;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    fn mock() -> MockRetrainPex {
+        MockRetrainPex {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            link_control: 0x0064_0003,
+            pex: 0x8008_5800,
+            fail_link_control_read: false,
+        }
+    }
+
+    /// Second `NV_XVE_LINK_SPEED_CONTROL` write (the restore) fails.
+    struct FailingPexRestore {
+        inner: MockRetrainPex,
+        speed_writes: u8,
+    }
+
+    impl RegisterIo for FailingPexRestore {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.inner.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if offset == NV_XVE_LINK_SPEED_CONTROL {
+                self.speed_writes += 1;
+                if self.speed_writes > 1 {
+                    return Err(NvStatus(0x20)); // injected write failure
+                }
+            }
+            self.inner.write32(offset, value)
+        }
+    }
+
+    #[test]
+    fn pex_fallback_failure_does_not_report_the_pre_pex_speed() {
+        let mut io = FailingPexRestore {
+            inner: mock(),
+            speed_writes: 0,
+        };
+        let res = apply_opt_in_pcie_gen_override(
+            core::ptr::null_mut(),
+            &mut io,
+            PcieSpeed::Gen3,
+            true,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Err(-5),
+            "a failed hold restore is surfaced instead of a stale pre-PEX success"
+        );
+    }
+
+    #[test]
+    fn pex_fallback_trains_the_link_when_the_config_mirror_retrain_does_not() {
+        let mut with_pex = mock();
+        let res = apply_opt_in_pcie_gen_override(
+            core::ptr::null_mut(),
+            &mut with_pex,
+            PcieSpeed::Gen3,
+            true,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+        assert_eq!(with_pex.link_control, 0x0064_0003, "hold bit restored");
+
+        let mut without_pex = mock();
+        let res = apply_opt_in_pcie_gen_override(
+            core::ptr::null_mut(),
+            &mut without_pex,
+            PcieSpeed::Gen3,
+            false,
+            |_| {},
+        );
+        assert_eq!(
+            res,
+            Ok(Some((PcieSpeed::Gen1, PcieSpeed::Gen3, PcieSpeed::Gen1))),
+            "non-Pascal paths keep the config-mirror result"
+        );
+    }
+
+    struct PexPollFailAfterTrigger {
+        lcs: u32,
+        lcs2: u32,
+        link_control: u32,
+        pex: u32,
+        fail_pex_read: bool,
+    }
+
+    impl RegisterIo for PexPollFailAfterTrigger {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                NV_XVE_LINK_SPEED_CONTROL => Ok(self.link_control),
+                NV_XVE_PEX_LINK_CONTROL => {
+                    if self.fail_pex_read {
+                        Err(NvStatus(0x65))
+                    } else {
+                        Ok(self.pex)
+                    }
+                }
+                _ => Ok(0),
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                NV_XVE_LINK_CONTROL_STATUS_2 => self.lcs2 = value,
+                NV_XVE_LINK_SPEED_CONTROL => self.link_control = value,
+                NV_XVE_PEX_LINK_CONTROL => {
+                    self.pex = value;
+                    if value & 15 == 1 {
+                        self.lcs = (self.lcs & !(0xf << 16)) | (3 << 16);
+                        self.fail_pex_read = true;
+                        self.pex = value & !31;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_pex_command_that_changed_the_link_fails_startup() {
+        let mut io = PexPollFailAfterTrigger {
+            lcs: (16 << 20) | (1 << 16),
+            lcs2: 1,
+            link_control: 0x0064_0003,
+            pex: 0x8008_5800,
+            fail_pex_read: false,
+        };
+        assert_eq!(
+            apply_opt_in_pcie_gen_override(
+                core::ptr::null_mut(),
+                &mut io,
+                PcieSpeed::Gen3,
+                true,
+                |_| {},
+            ),
+            Err(-5)
+        );
+        assert_eq!(io.link_control, 0x0064_0003, "hold bit restored");
+        assert_eq!((io.lcs >> 16) & 0xf, 3, "PEX trigger moved the link");
+    }
+
+    #[test]
+    fn ga10x_volta_override_at_target_tolerates_an_unreadable_hold_register() {
+        let mut io = mock();
+        io.lcs = (16 << 20) | (3 << 16);
+        io.fail_link_control_read = true;
+        assert_eq!(
+            apply_opt_in_pcie_gen_override(
+                core::ptr::null_mut(),
+                &mut io,
+                PcieSpeed::Gen3,
+                false,
+                |_| {},
+            ),
+            Ok(Some((PcieSpeed::Gen3, PcieSpeed::Gen3, PcieSpeed::Gen3)))
+        );
+    }
+
+    struct EndpointRestoreFailRegs {
+        lcs: u32,
+        lcs2: u32,
+        lcs2_writes: u32,
+    }
+
+    impl RegisterIo for EndpointRestoreFailRegs {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => Ok(self.lcs),
+                NV_XVE_LINK_CONTROL_STATUS_2 => Ok(self.lcs2),
+                _ => Ok(0),
+            }
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            match offset {
+                NV_XVE_LINK_CONTROL_STATUS => self.lcs = value,
+                NV_XVE_LINK_CONTROL_STATUS_2 => {
+                    self.lcs2_writes += 1;
+                    if self.lcs2_writes >= 2 {
+                        return Err(NvStatus(0x51));
+                    }
+                    self.lcs2 = value;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn endpoint_rollback_failure_is_mapped_with_the_original_retrain_error() {
+        let mut io = EndpointRestoreFailRegs {
+            lcs: 1 << 27 | (16 << 20) | (1 << 16),
+            lcs2: 1,
+            lcs2_writes: 0,
+        };
+        // The rollback write fails with 0x51 (-12 through status_errno); the
+        // original retrain timeout (0x65, -5) must be the reported errno.
+        assert_eq!(
+            apply_opt_in_pcie_gen_override(
+                core::ptr::null_mut(),
+                &mut io,
+                PcieSpeed::Gen3,
+                false,
+                |_| {},
+            ),
+            Err(-5)
+        );
+        assert_eq!(io.lcs2_writes, 2);
+        assert_eq!(io.lcs2 & 0xf, 3, "raised target remains");
     }
 }

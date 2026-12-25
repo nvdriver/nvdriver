@@ -218,6 +218,24 @@ pub const fn method_class_kind(class_id: u16) -> u32 {
 
 pub use super::bar0_poll::is_pri_fault_word as is_pri_error;
 
+pub const fn checked_pri_status(value: u32) -> Option<u32> {
+    if is_pri_error(value) {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+/// `true` when a `0x400100` or `0x259c` sample is a bitmap rather than a failed PRI read.
+///
+/// `log_gr_interrupt_state` returns without sampling when `0x400100` fails this, and
+/// skips the per-unit fault loop when `0x259c` fails it. All-ones would otherwise
+/// select every unit and read four words at `0x2800 + unit * 16` (128 reads).
+#[inline]
+pub const fn gr_diag_bitmap(word: u32) -> bool {
+    !is_pri_error(word)
+}
+
 /// Polls GR until idle (`_nv033729rm` core check: `0x400700`, `0x409b00`, `0x200`, `0x40060c`).
 pub fn wait_gr_idle<I: Io>(io: &mut I) -> NvStatus {
     for _ in 0..MAX_POLLS {
@@ -1918,6 +1936,29 @@ mod tests {
     use super::*;
     extern crate std;
     use std::vec::Vec;
+
+    #[test]
+    fn checked_pri_status_rejects_failed_pending_reads() {
+        for value in [u32::MAX, 0xbad0_0000, 0xbad0_ffff] {
+            assert_eq!(checked_pri_status(value), None);
+        }
+    }
+
+    /// [O] A healthy Tesla P40 (10de:1b38) reads `0xbad0_0100` from the interrupt
+    /// status words of PBDMA 4-13. Without the `0xbad` prefix the same low bits
+    /// are an ordinary pending word.
+    #[test]
+    fn checked_pri_status_rejects_the_p40_pbdma_4_to_13_word() {
+        assert_eq!(checked_pri_status(0xbad0_0100), None);
+        assert_eq!(checked_pri_status(0x0000_0100), Some(0x0000_0100));
+    }
+
+    #[test]
+    fn checked_pri_status_preserves_pending_masks() {
+        for value in [0, 1, 0x0008_0000] {
+            assert_eq!(checked_pri_status(value), Some(value));
+        }
+    }
 
     struct FakeGr {
         writes: Vec<(u32, u32)>,
@@ -3644,5 +3685,35 @@ mod tests {
         assert_eq!(out.step, 0);
         assert!(!out.unload_failed);
         assert!(bad_gr.writes.is_empty());
+    }
+
+    /// Fault-record reads the per-unit loop issues for `faults`: four words per set bit,
+    /// or none when the word is not a bitmap.
+    fn fault_record_reads(faults: u32) -> usize {
+        if !gr_diag_bitmap(faults) {
+            return 0;
+        }
+        let mut reads = 0;
+        for unit in 0..32 {
+            if faults & (1 << unit) != 0 {
+                reads += 4;
+            }
+        }
+        reads
+    }
+
+    #[test]
+    fn gr_diag_bitmap_rejects_pri_error_pending_and_faults() {
+        assert!(gr_diag_bitmap(0));
+        assert!(gr_diag_bitmap(0x10));
+        assert!(gr_diag_bitmap(0x11));
+        assert!(!gr_diag_bitmap(u32::MAX));
+        assert!(!gr_diag_bitmap(0xbad0_0000));
+        assert!(!gr_diag_bitmap(0xbad0_ffff));
+        // All-ones selects 32 units. A PRI word must select none.
+        assert_eq!(fault_record_reads(u32::MAX), 0);
+        assert_eq!(fault_record_reads(0xbad0_ffff), 0);
+        assert_eq!(fault_record_reads(0x11), 8);
+        assert_eq!(fault_record_reads(0), 0);
     }
 }

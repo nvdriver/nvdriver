@@ -10,7 +10,7 @@
 //! shortest sequence.
 use super::*;
 use crate::rmapi::channel::{
-    Channel, ChannelRequest, Group, GroupRequest, IsolationId, Share, UserdFileOwner,
+    Channel, ChannelRequest, Eviction, Group, GroupRequest, IsolationId, Share, UserdFileOwner,
 };
 use crate::rmapi::slab::{DynVec, Slab};
 use std::cell::Cell;
@@ -493,13 +493,24 @@ impl Engine for Gpu {
         }
         on
     }
-    /// The live engine answers OK also when the preempt inside timed out.
-    fn evict_ctx(&mut self, _: u32, group: u32, id: u32, _: Instance) -> NvStatus {
+    /// The live engine answers OK also when the preempt inside timed out. A fault
+    /// that stopped the channel disable leaves an enabled channel as it was and
+    /// reports `disabled: false`; once the disable was written, a preempt timeout
+    /// leaves the channel disabled, reports `disabled: true`, and does not confirm
+    /// the group off the GPU.
+    fn evict_ctx(&mut self, _: u32, group: u32, id: u32, _: Instance) -> Eviction {
+        let was_enabled = self.hw.enabled & bit(id) != 0;
+        if was_enabled && self.not_disabled & bit(id) != 0 {
+            return Eviction {
+                status: status::OK,
+                disabled: false,
+            };
+        }
+        self.hw.enabled &= !bit(id);
         if !self.step(Step::Evict(id)) {
-            self.hw.enabled &= !bit(id);
             self.confirm_off(self.members_of(group));
         }
-        status::OK
+        Eviction::disabled(status::OK)
     }
     fn instance_alloc(&mut self, _: u32, id: u32) -> Result<Instance, NvStatus> {
         self.require(
@@ -661,6 +672,7 @@ struct Record {
     removal: u8,
     /// `stop_began`, `recovery_unconfirmed`, `enable_staged`, `enable_owed`, `flag_3b0`.
     flags: [bool; 5],
+    fenced: bool,
     retiring: bool,
 }
 
@@ -687,6 +699,7 @@ fn record_of(ch: &Channel) -> Record {
             ch.enable_owed,
             ch.flag_3b0,
         ],
+        fenced: ch.eviction_fenced,
         retiring: ch.retire_pending,
     }
 }
@@ -777,6 +790,7 @@ impl Model {
             resolver: Fixed {
                 space: SpaceInfo {
                     handle: SPACE_7,
+                    identity: 0,
                     space: VaSpace {
                         externally_owned: true,
                         ..VaSpace::DEVICE_DEFAULT
@@ -1098,7 +1112,7 @@ impl Model {
                     hw.unfinished = 0;
                     hw.open = false;
                     for record in self.table.channels.iter().flatten().map(record_of) {
-                        let owed = record.disables != 0 || record.flags[OWED];
+                        let owed = record.disables != 0 || record.flags[OWED] || record.fenced;
                         if missing & bit(record.id) != 0 && !owed {
                             let detail = format!("channel id {}", record.id);
                             let rule = "a schedule leaves out the enable of an unfinished one";
@@ -1117,12 +1131,18 @@ impl Model {
                 hw.left_on = before.ours & live & self.gpu.not_disabled & !hw.in_use();
             }
             Op::Evict(c) => {
-                hw.on &= !member(c);
-                hw.unfinished &= !member(c);
+                let channel = member(c);
+                // The channel only stops being one a schedule started when the
+                // eviction actually disabled it; a fault before the disable leaves
+                // it enabled and on.
+                if hw.enabled & channel == 0 {
+                    hw.on &= !channel;
+                }
+                hw.unfinished &= !channel;
                 if result == status::OK {
                     hw.evicted |= hw.ours & hw.bound;
                 } else {
-                    hw.refused |= member(c);
+                    hw.refused |= channel;
                 }
             }
             Op::Stop(c) => hw.stopped |= member(c),

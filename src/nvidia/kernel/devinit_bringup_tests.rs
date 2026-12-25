@@ -164,6 +164,17 @@ impl Fixture {
             Self { pci, raw }
         }
     }
+    fn settled(&self, device: u16) -> bool {
+        // SAFETY: the test fixture retains the driver's base reference and this call is serialized.
+        unsafe {
+            let lease = gpu::GpuLease::acquire_pinned(self.raw).unwrap();
+            let mut guard = lease.lock_register_io().unwrap();
+            let settled = gp104_devinit_settled(&mut guard, device);
+            drop(guard);
+            drop(lease);
+            settled
+        }
+    }
     fn run(&self, device: u16, allow: bool) -> Result<Option<u64>, i32> {
         // SAFETY: the test fixture retains the driver's base reference and this call is serialized.
         unsafe {
@@ -1134,4 +1145,20 @@ fn capture_gp104_prom_checks_boot0_only_for_bar0_captures() {
         assert!(rom.from_acpi());
         assert_eq!(rom.as_slice(), acpi_rom.as_slice());
     }
+}
+
+#[test]
+fn fresh_posted_gp104_board_reconciles_bus_windows_when_settling() {
+    let fixture = Fixture::new(0x1bb3, DevinitProgress::Fresh, 2, false);
+    assert!(fixture.settled(0x1bb3));
+    mmio_set(0x122310, 0);
+    let writes = mmio_writes();
+    assert!(
+        fixture.settled(0x1bb3),
+        "reconciling the bus windows settles the fresh posted board"
+    );
+    assert!(mmio_writes() > writes, "the incomplete bus window is rewritten");
+    let writes = mmio_writes();
+    assert!(fixture.run(0x1bb3, true).is_ok());
+    assert_eq!(mmio_writes(), writes, "runtime_vram keeps the settled bus state");
 }

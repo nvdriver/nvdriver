@@ -1,8 +1,12 @@
 {
   "passed": true,
-  "stock_modeset_ko": "/lib/modules/5.15.0-204-generic/updates/dkms/nvidia-modeset.ko",
-  "stock_drm_ko": "/lib/modules/5.15.0-204-generic/updates/dkms/nvidia-drm.ko",
-  "stock_nvidia_ko": "/lib/modules/5.15.0-204-generic/updates/dkms/nvidia.ko",
+  "modversions_enabled": true,
+  "reference_driver_version": "580.178.04",
+  "stock_nvidia_version": "580.95.05",
+  "skipped_exact_gate": true,
+  "stock_modeset_ko": "/lib/modules/6.12.122+deb13-amd64/updates/dkms/nvidia-modeset.ko.xz",
+  "stock_drm_ko": "/lib/modules/6.12.122+deb13-amd64/updates/dkms/nvidia-drm.ko.xz",
+  "stock_nvidia_ko": "/lib/modules/6.12.122+deb13-amd64/updates/dkms/nvidia.ko.xz",
   "required_from_nvidia": [
     "nvidia_get_rm_ops"
   ],
@@ -16,28 +20,48 @@
     "nvKmsKapiGetFunctionsTable",
     "nvKmsKapiUI32ToF32"
   ],
+  "allowed_crc_differences": [],
+  "allowed_crc_mismatches": [],
+  "unexpected_crc_mismatches": [
+    {
+      "symbol": "nvidia_get_rm_ops",
+      "stock_crc": "0xea0ced29",
+      "bridge_crc": "0xfb08ecf0"
+    }
+  ],
+  "stock_drm_modeset_nvkmskapi_checked": false,
+  "stock_drm_modeset_nvkmskapi_crc_mismatches": [],
   "required_symbol_count": 1,
   "bridge_exported_count": 1,
-  "exact_crc_match_count": 1,
-  "rust_ffi_backing_count": 8,
+  "exact_crc_match_count": 0,
+  "rust_ffi_backing_count": 9,
   "symbol_crcs": {
     "nvidia_get_rm_ops": {
-      "stock": "0xfb08ecf0",
+      "stock": "0xea0ced29",
       "bridge": "0xfb08ecf0"
     }
   },
   "checks": {
     "stock_required_nvidia_symbol_count_nonzero": true,
     "all_stock_modeset_drm_nvidia_symbols_exported_by_bridge": true,
-    "all_stock_modeset_drm_modversions_crcs_match": true,
+    "all_stock_modeset_drm_modversions_crcs_match": false,
+    "stock_drm_modeset_nvkmskapi_crcs_match": true,
     "all_bridge_rust_ffi_handlers_linked_and_exported": true,
     "bridge_to_nvidia_rs_modversions_crcs_match": true,
     "no_direct_nvidia_get_rm_ops_collision_in_nvidia_rs": true
   },
   "missing_bridge_exports": [],
-  "crc_mismatches": [],
+  "missing_modversions_inputs": [],
+  "crc_mismatches": [
+    {
+      "symbol": "nvidia_get_rm_ops",
+      "stock_crc": "0xea0ced29",
+      "bridge_crc": "0xfb08ecf0"
+    }
+  ],
   "missing_rust_defs": [],
   "missing_nv_rs_exports": [],
   "bridge_to_nv_rs_crc_mismatches": [],
-  "nv_rs_direct_collisions": []
+  "nv_rs_direct_collisions": [],
+  "stock_symvers": null
 }

@@ -1,21 +1,54 @@
 {
   "passed": true,
-  "stock_uvm_ko": "/lib/modules/5.15.0-204-generic/updates/dkms/nvidia-uvm.ko",
-  "stock_nvidia_ko": "/lib/modules/5.15.0-204-generic/updates/dkms/nvidia.ko",
+  "modversions_enabled": true,
+  "reference_driver_version": "580.178.04",
+  "stock_nvidia_version": "580.95.05",
+  "skipped_exact_gate": true,
+  "stock_uvm_ko": "/lib/modules/6.12.122+deb13-amd64/updates/dkms/nvidia-uvm.ko.xz",
+  "stock_nvidia_ko": "/lib/modules/6.12.122+deb13-amd64/updates/dkms/nvidia.ko.xz",
+  "expected_symbol_count": 76,
+  "allowed_crc_differences": [],
+  "allowed_crc_mismatches": [],
+  "missing_access_bits_handlers": [],
+  "unexpected_crc_mismatches": [
+    {
+      "symbol": "nvUvmInterfaceDeviceCreate",
+      "stock_crc": "0x5b9cab0c",
+      "bridge_crc": "0xd120732d"
+    },
+    {
+      "symbol": "nvUvmInterfaceGetGpuInfo",
+      "stock_crc": "0xfdbe7abd",
+      "bridge_crc": "0x5d1b6957"
+    }
+  ],
   "required_symbol_count": 76,
   "bridge_exported_count": 76,
-  "exact_crc_match_count": 76,
-  "rust_ffi_backing_count": 76,
+  "exact_crc_match_count": 74,
+  "rust_ffi_backing_count": 83,
   "checks": {
-    "stock_uvm_required_symbol_count_76": true,
+    "stock_uvm_required_symbol_count_matches_expectation": true,
     "all_stock_uvm_symbols_exported_by_bridge": true,
-    "all_stock_uvm_modversions_crcs_match": true,
-    "all_76_rust_ffi_handlers_linked_and_exported": true,
+    "all_stock_uvm_modversions_crcs_match": false,
+    "all_expected_rust_ffi_handlers_linked_and_exported": true,
     "bridge_to_nvidia_rs_modversions_crcs_match": true,
-    "no_direct_nvUvmInterface_collision_in_nvidia_rs": true
+    "no_direct_nvUvmInterface_collision_in_nvidia_rs": true,
+    "r620_access_bits_handlers_wired": true
   },
   "missing_bridge_exports": [],
-  "crc_mismatches": [],
+  "crc_mismatches": [
+    {
+      "symbol": "nvUvmInterfaceDeviceCreate",
+      "stock_crc": "0x5b9cab0c",
+      "bridge_crc": "0xd120732d"
+    },
+    {
+      "symbol": "nvUvmInterfaceGetGpuInfo",
+      "stock_crc": "0xfdbe7abd",
+      "bridge_crc": "0x5d1b6957"
+    }
+  ],
+  "missing_bridge_helpers": [],
   "missing_rust_defs": [],
   "missing_nv_rs_exports": [],
   "bridge_to_nv_rs_crc_mismatches": [],

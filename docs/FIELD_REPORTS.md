@@ -96,6 +96,9 @@ parity suite were not tested.
 ## RTX 500 Ada Generation Laptop GPU (AD107GLM, 4 GiB), VFIO guests on Ubuntu 24.04, Debian 12 and 13, Fedora 45 and Arch (`580.196.07` GSP-RM) — [full report](FIELD-REPORT-ad107-multi-distro.md)
 
 The same GPU in five distro guests on bare `master` `db694c11`: the module builds and passes `check_kernel_module.py` with gcc 12.2 to 16.2 and kernels 6.1 to 7.3, loads, and `nvidia-smi`, the CUDA parity suite and the quick benchmark pass on all five. The LLM numbers are the same on the four where that step ran (pp512 about 6200 t/s, tg128 105 t/s). Rough edges: `tools/test_kernel_unit.sh` does not compile at that `master` (duplicate `nv_rs_pci_gpu_id` in `tests/kernel-unit/ffi.c`), the cloud images lack the GSP boot firmware, `tools/dev_reload.sh` exits 4 on a fresh install without the udev rule, and on Fedora 45 the `.run` needs `--extract-decompress`. The prebuilt `llama-bench` does not run on Debian 12 (glibc) and needs `openssl3-libs` on Fedora 45.
+## GeForce GTX 1080 Ti (GP102, `10de:1b06`), VBIOS `86.02.39.00.9E` — [full report](FIELD-REPORT-gtx-1080ti-gp102.md)
+
+Boost 3.0 on the VBIOS factory OC curve with PMGR fn `0x08` board-power sampling, PCIe Gen3 `8.0 GT/s`, opt-in SM VF offset (`+75 MHz` -> `2100 MHz` core), GDDR5X `5508 MHz`, P8 deep idle at `139 MHz` core / `405 MHz` memory / `693.75 mV`, and a paired decode/prefill comparison against stock `580.95.05`.
 
 ## GeForce RTX 3090 (GA102, `10de:2204`, 24 GiB), Thunderbolt eGPU, Omarchy kernel 7.3.10 (`580.178.04` GSP-RM, 620.85.02 userspace, `master` `230258ee`): full Vulkan CTS against stock — [full report](FIELD-REPORT-rtx-3090-ga102-full-vulkan-cts.md)
 

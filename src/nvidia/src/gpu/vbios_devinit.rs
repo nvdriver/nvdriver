@@ -2519,4 +2519,69 @@ mod tests {
         assert_eq!(parts[1], [5, 1, 0, 0, 12, 2, 3, 0]);
         assert_eq!(parts[0], [0; 8]);
     }
+
+    #[test]
+    fn pack_devinit_buffers_rejects_a_secure_range_outside_the_code_buffer() {
+        let img = DevinitImage {
+            ucode_rom_offset: 0x100,
+            entry: 0,
+            imem_phys_base: 0,
+            imem_load_size: 0x200,
+            imem_virt_base: 0,
+            imem_sec_base: 0x100,
+            imem_sec_size: 0x100,
+            dmem_offset: 0x200,
+            dmem_phys_base: 0,
+            dmem_load_size: 0x100,
+            boot_status_dmem_off: None,
+            tables_dmem_off: 0x100,
+            tables_rom_off: 0x400,
+            tables_size: 0x40,
+            scripts_dmem_off: 0x140,
+            scripts_rom_off: 0x440,
+            scripts_size: 0x40,
+        };
+        let rom = [0u8; 0x800];
+        let mut code_buf = [0u8; 0x400];
+        let mut data_buf = [0u8; 0x400];
+        let packed = pack_devinit_buffers(&rom, &img, &mut code_buf, &mut data_buf).unwrap();
+        assert_eq!(
+            (
+                packed.non_sec_code_size,
+                packed.sec_code_off,
+                packed.sec_code_size
+            ),
+            (0x100, 0x100, 0x100)
+        );
+
+        let mut oversized = img;
+        oversized.imem_sec_size = 0x300;
+        assert_eq!(
+            pack_devinit_buffers(&rom, &oversized, &mut code_buf, &mut data_buf),
+            Err(Error::BadUcodeDesc)
+        );
+        let mut below = img;
+        below.imem_virt_base = 0x200;
+        assert_eq!(
+            pack_devinit_buffers(&rom, &below, &mut code_buf, &mut data_buf),
+            Err(Error::BadUcodeDesc)
+        );
+        let mut outside = img;
+        outside.imem_sec_base = 0x1_0000;
+        assert_eq!(
+            pack_devinit_buffers(&rom, &outside, &mut code_buf, &mut data_buf),
+            Err(Error::BadUcodeDesc)
+        );
+
+        // A large staging buffer must not admit a secure range outside the
+        // emitted code image (`code_sz = 0x200` here).
+        let mut large_code = [0u8; 0x1_0000];
+        let mut large_data = [0u8; 0x1_0000];
+        let mut past_image = img;
+        past_image.imem_sec_base = 0x1000;
+        assert_eq!(
+            pack_devinit_buffers(&rom, &past_image, &mut large_code, &mut large_data),
+            Err(Error::BadUcodeDesc)
+        );
+    }
 }

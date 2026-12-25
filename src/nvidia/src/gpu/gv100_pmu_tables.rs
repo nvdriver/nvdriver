@@ -2701,24 +2701,56 @@ fn pwr_device<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<(
 /// entry `+2/+6/+10` = `limitMin` / `limitRated` / `limitMax` in mW).
 ///
 /// Verified against stock 580.178.04 BAR2 super-surface capture on Tesla V100-PCIE-32GB
-/// (`0x1bcf0`: `tgpPolicyIdx = 2`, `100_000 / 250_000 / 250_000` mW). Returns `None` if
-/// the table is absent, `tgpPolicyIdx` is unset/out-of-range, or limits fail sanity bounds.
+/// (`0x1bcf0`: `tgpPolicyIdx = 2`, `100_000 / 250_000 / 250_000` mW). The selected row
+/// (or the sole entry of a single-entry table with an unused selector) must be the TGP
+/// policy (class `raw_type & 0x0f == 1`, channel 0), matching `pwr_policy_class`; the
+/// captured stock row is type `0x21`, and `0x01` is the serializer's synthetic row.
+/// Returns `None` if the table is absent, the selector does not select a TGP policy, or
+/// limits fail sanity bounds.
 pub fn pwr_policy_tgp_limits(vb: &Vbios<'_>) -> Option<(u32, u32, u32)> {
-    let (t, first, es, n) = pwr_policy_rows(vb)?;
-    let tgp_idx = usize::from(vb.b(t + 0x0a)?);
-    if tgp_idx >= n {
-        return None;
-    }
-    validate_tgp_limits(pwr_policy_limits_at(vb, first + tgp_idx * es)?)
+    pwr_policy_tgp_limits_at(vb.rom, vb.table(0x2c)?)
 }
 
 /// Offset of the Power Policy Table, and offset, size and number of its rows.
 fn pwr_policy_rows(vb: &Vbios<'_>) -> Option<(usize, usize, usize, usize)> {
     let t = vb.table(0x2c)?;
+    pwr_policy_rows_from(vb.rom, t)
+}
+
+/// [`pwr_policy_tgp_limits`] over a table located at `t` in an in-memory image, shared
+/// with the GP102 Boost 3.0 VBIOS config reader.
+pub fn pwr_policy_tgp_limits_at(rom: &[u8], t: usize) -> Option<(u32, u32, u32)> {
+    let (t_rows, first, es, n) = pwr_policy_rows_from(rom, t)?;
+    let tgp_idx = usize::from(rom.get(t_rows + 0x0a).copied()?);
+    let idx = if tgp_idx < n {
+        tgp_idx
+    } else if n == 1 && tgp_idx == 0xff {
+        0
+    } else {
+        return None;
+    };
+    let row = first + idx * es;
+    // The row must be the Total GPU policy: class 1 (low nibble; upper flag
+    // bits vary), channel 0.
+    let ty = rom.get(row).copied()?;
+    let chan = rom.get(row + 1).copied()?;
+    if pwr_policy_class(ty) != 1 || chan != 0 {
+        return None;
+    }
+    validate_tgp_limits((
+        crate::le::get::u32(rom, row + 2)?,
+        crate::le::get::u32(rom, row + 6)?,
+        crate::le::get::u32(rom, row + 10)?,
+    ))
+}
+
+/// [`pwr_policy_rows`] over a raw ROM image.
+fn pwr_policy_rows_from(rom: &[u8], t: usize) -> Option<(usize, usize, usize, usize)> {
+    let b = |at: usize| rom.get(at).copied();
     let (hs, es, n) = (
-        usize::from(vb.b(t + 1)?),
-        usize::from(vb.b(t + 2)?),
-        usize::from(vb.b(t + 3)?),
+        usize::from(b(t + 1)?),
+        usize::from(b(t + 2)?),
+        usize::from(b(t + 3)?),
     );
     (hs > 0x0a && es >= 14 && n <= 32).then_some((t, t + hs, es, n))
 }
@@ -3378,7 +3410,7 @@ fn pwr_policy_violation_refs(
 /// class nibble is zero, which holds for every GV100 image in the corpus. Class 0x0a also
 /// maps raw bit 5 to object state at +0x348 (serialized at policy payload +0xc8) and bit 7
 /// to +0x368.
-fn pwr_policy_class(raw_type: u8) -> u8 {
+pub(crate) fn pwr_policy_class(raw_type: u8) -> u8 {
     raw_type & 0x0f
 }
 

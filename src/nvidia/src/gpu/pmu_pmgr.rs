@@ -899,7 +899,26 @@ mod tests {
             0x81
         );
 
-        // Populate channel 7 (TOTAL_BOARD): 245,500 mW, 12,000,000 uV, 20,458 mA.
+        // Populate channels 0, 1 (INA3221 rails) and 7 (TOTAL_BOARD).
+        let ch0 = 0x14;
+        rpc[ch0..ch0 + 4].copy_from_slice(&4_889u32.to_le_bytes());
+        rpc[ch0 + 4..ch0 + 8].copy_from_slice(&11_984_000u32.to_le_bytes());
+        rpc[ch0 + 8..ch0 + 12].copy_from_slice(&408u32.to_le_bytes());
+        let r = parse_pwr_channel_status(&rpc, 0).unwrap();
+        assert_eq!(r.pwr_avg_mw, 4_889);
+        assert_eq!(r.volt_avg_uv, 11_984_000);
+        assert_eq!(r.curr_avg_ma, 408);
+
+        let ch1 = 0x14 + PWR_CHANNEL_STATUS_BYTES;
+        rpc[ch1..ch1 + 4].copy_from_slice(&12_734u32.to_le_bytes());
+        rpc[ch1 + 4..ch1 + 8].copy_from_slice(&11_968_000u32.to_le_bytes());
+        rpc[ch1 + 8..ch1 + 12].copy_from_slice(&1_064u32.to_le_bytes());
+        let r = parse_pwr_channel_status(&rpc, 1).unwrap();
+        assert_eq!(r.pwr_avg_mw, 12_734);
+        assert_eq!(r.volt_avg_uv, 11_968_000);
+        assert_eq!(r.curr_avg_ma, 1_064);
+
+        // Channel 7 (TOTAL_BOARD): 245,500 mW, 12,000,000 uV, 20,458 mA.
         let ch7 = 0x14 + 7 * PWR_CHANNEL_STATUS_BYTES;
         rpc[ch7..ch7 + 4].copy_from_slice(&245_500u32.to_le_bytes());
         rpc[ch7 + 4..ch7 + 8].copy_from_slice(&12_000_000u32.to_le_bytes());
@@ -909,6 +928,24 @@ mod tests {
         assert_eq!(r.pwr_avg_mw, 245_500);
         assert_eq!(r.volt_avg_uv, 12_000_000);
         assert_eq!(r.curr_avg_ma, 20_458);
+
+        // Last entry ends at 0x294; the 0x280 payload copy from `rpc+0x14` is fully covered.
+        assert_eq!(
+            0x14 + PWR_MONITOR_MAX_CHANNELS * PWR_CHANNEL_STATUS_BYTES,
+            rpc.len()
+        );
+        let last = PWR_MONITOR_MAX_CHANNELS - 1;
+        let end = 0x14 + last * PWR_CHANNEL_STATUS_BYTES;
+        assert_eq!(end + 12, 0x28c);
+        rpc[end..end + 4].copy_from_slice(&1_234u32.to_le_bytes());
+        assert_eq!(
+            parse_pwr_channel_status(&rpc, last).unwrap().pwr_avg_mw,
+            1_234
+        );
+        assert_eq!(
+            parse_pwr_channel_status(&rpc, PWR_MONITOR_MAX_CHANNELS),
+            None
+        );
     }
 
     #[test]
