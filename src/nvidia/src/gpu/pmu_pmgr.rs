@@ -1171,8 +1171,11 @@ mod tests {
         // Default 300 MHz (40) and 555 MHz (74) use 650 mV P8 rail.
         assert_eq!(idle_target_volt_uv(40, 625_000, 950_000), 650_000);
         assert_eq!(idle_target_volt_uv(74, 625_000, 950_000), 650_000);
-        // High explicit idle override (1290 MHz / 172) keeps its calibrated 750 mV rail.
-        assert_eq!(idle_target_volt_uv(172, 625_000, 950_000), 750_000);
+        // High explicit idle override (1290 MHz / 172) gets the droop-guarded active-P0 rail.
+        assert_eq!(
+            idle_target_volt_uv(172, 625_000, 950_000),
+            crate::gpu::pmu_volt::STANDARD_ACTIVE_P0_FLOOR_UV
+        );
     }
 
     #[test]

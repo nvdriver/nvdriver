@@ -2322,15 +2322,26 @@ mod tests {
             Some([172; 4])
         );
 
-        // Elevated Standard thresholds.
+        // Elevated Standard thresholds: below the active-P0 droop floor no Standard point is
+        // backed, so the boot-rail cap holds; the floor rail backs the curve's floor NDIV.
         assert_eq!(
-            BoardClockCal::STANDARD.clock_targets(190, Some(756_249)),
+            BoardClockCal::STANDARD.clock_targets(190, Some(756_250)),
             Some([172; 4])
         );
         assert_eq!(
-            BoardClockCal::STANDARD.clock_targets(190, Some(756_250)),
-            Some([173; 4])
+            BoardClockCal::STANDARD
+                .clock_targets(190, Some(pmu_volt::STANDARD_ACTIVE_P0_FLOOR_UV - 1)),
+            Some([172; 4])
         );
+        let floor_targets = BoardClockCal::STANDARD
+            .clock_targets(190, Some(pmu_volt::STANDARD_ACTIVE_P0_FLOOR_UV))
+            .expect("floor rail backs a boost NDIV");
+        assert_eq!(
+            Some(floor_targets[3]),
+            pmu_volt::VfCurveProfile::Standard
+                .max_gpc_ndiv_for_rail_uv(pmu_volt::STANDARD_ACTIVE_P0_FLOOR_UV)
+        );
+        assert!(floor_targets[3] > BOOT_VOLT_MAX_GPC_NDIV);
 
         // Elevated WorkstationStaticNafll thresholds (+/- 1 uV around 173, 180, 188).
         assert_eq!(

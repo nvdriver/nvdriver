@@ -2639,6 +2639,43 @@ fn extract_vbios_vf_profile_parses_sxm2_and_pcie_and_clamps_volt_bounds() {
     assert_eq!(prof_pcie.volt_max_uv, 950_000);
 }
 
+/// Startup rail for a board's own VBIOS (`VPSTATE` boost, `VOLT_DEVICE` envelope) as the
+/// kernel picks it: the automatic open-loop GPC target, then the bounded V/F requirement.
+fn startup_rail_uv(boost_mhz: u32, base_mhz: u32, vmin_uv: u32, vmax_uv: u32) -> Option<u32> {
+    use crate::gpu::{gv100_p0_boost, pmu_volt};
+    let rom = vf_profile_rom(boost_mhz, base_mhz, vmin_uv, vmax_uv);
+    let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    let vf = extract_vbios_vf_profile(&vb).expect("vf profile");
+    let gpc = gv100_p0_boost::resolve_auto_open_loop_gpc_ndiv(Some(vf.boost_gpc_ndiv));
+    assert!(
+        gpc > gv100_p0_boost::MIN_SAFE_GPC_NDIV,
+        "auto target is an active P0 boost"
+    );
+    pmu_volt::required_volt_uv_for_ndiv(gpc, vf.volt_min_uv, vf.volt_max_uv)
+}
+
+#[test]
+fn active_p0_rail_backs_the_boosted_fabric_on_every_board_vbios() {
+    use crate::gpu::pmu_volt::STANDARD_ACTIVE_P0_FLOOR_UV as FLOOR;
+    // V100-SXM2 (1530 MHz), V100S-PCIE (1597 MHz), V100-PCIE (1380 MHz) and a GPC boost below
+    // the fabric clocks all run the fabric at its P0 targets, so each gets the fabric floor.
+    assert_eq!(startup_rail_uv(1530, 1290, 650_000, 1_050_000), Some(FLOOR));
+    assert_eq!(startup_rail_uv(1597, 1245, 650_000, 1_050_000), Some(FLOOR));
+    assert_eq!(startup_rail_uv(1380, 1245, 650_000, 950_000), Some(FLOOR));
+    assert_eq!(startup_rail_uv(1200, 1000, 650_000, 1_050_000), Some(FLOOR));
+    // A VBIOS minimum above the floor (a higher-Vmin board) wins over it.
+    assert_eq!(
+        startup_rail_uv(1627, 1450, 850_000, 1_050_000),
+        Some(850_000)
+    );
+    // A VBIOS ceiling below the floor cannot back any open-loop boost.
+    assert_eq!(startup_rail_uv(1530, 1290, 650_000, FLOOR - 1), None);
+    assert_eq!(
+        crate::gpu::pmu_volt::max_ndiv_for_volt_ceiling(172, FLOOR - 1),
+        None
+    );
+}
+
 #[derive(Clone, Copy)]
 struct VoltDevSpec {
     dev_type: u8,

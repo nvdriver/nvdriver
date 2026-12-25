@@ -98,7 +98,48 @@ pub const MIN_SAFE_VOLT_UV: u32 = 650_000; // 0.65 V
 pub const IDLE_VOLT_UV: u32 = MIN_SAFE_VOLT_UV;
 pub const BOOT_VOLT_UV: u32 = 750_000; // 0.75 V (1290 MHz reference ceiling, +31.25 mV over 0x43 boot rail)
 pub const MAX_SAFE_VOLT_UV: u32 = 1_050_000; // 1.05 V hard compile-time ceiling
+/// Active-P0 LOGIC rail floor for the Tesla V100 [`VfCurveProfile::Standard`] curve while NAFLL
+/// runs open-loop `SW_OVERRIDE_NDIV` (no hardware ADC/LUT `di/dt` droop protection): the
+/// [`active_p0_floor_uv`] of the fabric NDIVs an active-P0 boost programs
+/// ([`P0_XBAR_NDIV`](crate::gpu::gv100_p0_boost::P0_XBAR_NDIV),
+/// [`P0_NVD_NDIV`](crate::gpu::gv100_p0_boost::P0_NVD_NDIV),
+/// [`P0_SYS_NDIV`](crate::gpu::gv100_p0_boost::P0_SYS_NDIV)), which is `825_000 uV` for the
+/// `1410 MHz` SYS clock (NDIV `188`).
+pub const STANDARD_ACTIVE_P0_FLOOR_UV: u32 = active_p0_floor_uv([
+    crate::gpu::gv100_p0_boost::P0_XBAR_NDIV,
+    crate::gpu::gv100_p0_boost::P0_NVD_NDIV,
+    crate::gpu::gv100_p0_boost::P0_SYS_NDIV,
+]);
 pub const MAX_VOLT_STEP_UV: u32 = 25_000; // 25 mV max step per RPC
+
+/// Active-P0 LOGIC rail floor (uV) on the [`VfCurveProfile::Standard`] curve for the given
+/// `[XBAR, NVD, SYS]` fabric NAFLL NDIVs.
+///
+/// All four GV100 NAFLLs (XBAR, NVD, SYS, GPC) run from the one LOGIC rail, and an active-P0
+/// boost programs the fabric at its own targets whatever the GPC target is. The rail must
+/// therefore back the fastest fabric NAFLL on the same open-loop curve, not only the GPC
+/// NDIV; [`target_volt_uv_for_ndiv`] holds every active GPC NDIV at or above this floor.
+///
+/// Evidence (Tesla V100S-PCIE-32GB `10de:1df6`, ECC on, GPC `1290 MHz`, XBAR/NVD/SYS
+/// `1380/1350/1410 MHz`): on the `750 mV` rail the GPC curve picked for NDIV `<= 172`,
+/// same-input FP16 Tensor Core GEMMs differed on every run and pinned host round trips
+/// corrupted, at every GPC NDIV down to `100` while the fabric stayed boosted; with no fabric
+/// boost, or on an `800 mV` or `850 mV` rail, every run was bit-identical to the proprietary
+/// driver. The curve value for SYS NDIV `188` (`825 mV`) sits one `25 mV` step above the
+/// lowest clean point. Boards that run the GPC above the fabric (V100-SXM2 at NDIV `190`)
+/// already get a higher GPC-curve rail and are unchanged.
+#[inline]
+pub const fn active_p0_floor_uv(fabric_ndivs: [u16; 3]) -> u32 {
+    let mut fastest = fabric_ndivs[0];
+    let mut i = 1usize;
+    while i < fabric_ndivs.len() {
+        if fabric_ndivs[i] > fastest {
+            fastest = fabric_ndivs[i];
+        }
+        i += 1;
+    }
+    standard_curve_uv(fastest)
+}
 
 /// `NV2080_CTRL_VOLT_VOLT_POLICY_CLIENT_PERF_CORE_VF_SEQ` (`0x01`).
 pub const VOLT_CLIENT_PERF_CORE_VF_SEQ: u8 = 0x01;
@@ -135,11 +176,24 @@ pub const fn override_volt_uv(uv: u32) -> u32 {
 /// across all 4 V100-SXM2 silicon bins under dense SM70 Tensor Core GEMMs (`ninfer-serve` /
 /// `llama.cpp`), rounded to exact `VOLT_STEP_UV` (`6_250 uV`) PWM quanta:
 ///
-/// - `NDIV <= 172 (1290.0 MHz)` -> `750_000 uV` (0.7500 V, `duty = 0x48`)
+/// - `NDIV <= 188 (1410.0 MHz)` -> [`STANDARD_ACTIVE_P0_FLOOR_UV`] (`825_000 uV`, the fabric floor)
 /// - `NDIV  = 190 (1425.0 MHz)` -> `837_500 uV` (0.8375 V, `duty = 0x56`, +43.75 mV droop margin)
 /// - `NDIV  = 204 (1530.0 MHz)` -> `900_000 uV` (0.9000 V, `duty = 0x60`)
 #[inline]
 pub const fn target_volt_uv_for_ndiv(ndiv: u16) -> u32 {
+    let uv = standard_curve_uv(ndiv);
+    if uv < STANDARD_ACTIVE_P0_FLOOR_UV {
+        STANDARD_ACTIVE_P0_FLOOR_UV
+    } else {
+        uv
+    }
+}
+
+/// Open-loop Standard V/F curve for one NAFLL NDIV, before the active-P0 fabric floor:
+/// `750 mV` up to NDIV `172`, linear to `837.5 mV` at `190` and `900 mV` at `204`, rounded to
+/// whole `VOLT_STEP_UV` PWM quanta.
+#[inline]
+const fn standard_curve_uv(ndiv: u16) -> u32 {
     if ndiv <= 172 {
         return BOOT_VOLT_UV;
     }
@@ -177,8 +231,9 @@ pub const WORKSTATION_MAX_GUARDED_GPC_NDIV: u16 = 188;
 ///
 /// Both variants encode clean-room open-loop `SW_OVERRIDE_NDIV` guardrails rather than stock
 /// 580.178.04 hardware AVFS/NAFLL ADC droop tables:
-/// - [`Self::Standard`]: Tesla V100 curve matching [`target_volt_uv_for_ndiv`] (`750.0 mV` at
-///   `<= 172` -> `837.5 mV` at `190` -> `900.0 mV` at `204`), capped at
+/// - [`Self::Standard`]: Tesla V100 curve matching [`target_volt_uv_for_ndiv`]
+///   ([`STANDARD_ACTIVE_P0_FLOOR_UV`] at `<= 188` -> `837.5 mV` at `190` -> `900.0 mV` at
+///   `204`), capped at
 ///   [`MAX_SAFE_GPC_NDIV`](crate::gpu::gv100_p0_boost::MAX_SAFE_GPC_NDIV) (`204 = 1530.0 MHz`).
 /// - [`Self::WorkstationStaticNafll`]: Quadro GV100 static-NAFLL droop-guardband curve
 ///   (`950.0 mV` at `<= 172`, `+6.25 mV`/NDIV: `1,000.0 mV` at `180`, `1,025.0 mV` at `184`,
@@ -209,10 +264,10 @@ impl VfCurveProfile {
     /// Active-P0 LOGIC rail voltage (uV) required to safely back `ndiv` under this profile,
     /// or `None` when `ndiv` exceeds [`Self::max_guarded_ndiv`].
     ///
-    /// Both profiles model active-P0 clocks (`BOOT_VOLT_UV` / `WORKSTATION_BOOT_GUARD_VOLT_UV`
-    /// floor for `ndiv <= 172`). Callers authorizing low-power P8 idle or boot-floor rail drops
-    /// (`ndiv <= MIN_SAFE_GPC_NDIV`, with P8/boot fabric clocks) must gate active-P0 checks on
-    /// `ndiv > MIN_SAFE_GPC_NDIV`.
+    /// Both profiles model active-P0 clocks ([`STANDARD_ACTIVE_P0_FLOOR_UV`] /
+    /// `WORKSTATION_BOOT_GUARD_VOLT_UV` floor). Callers authorizing low-power P8 idle or
+    /// boot-floor rail drops (`ndiv <= MIN_SAFE_GPC_NDIV`, with P8/boot fabric clocks) must gate
+    /// active-P0 checks on `ndiv > MIN_SAFE_GPC_NDIV`.
     #[inline]
     pub const fn required_volt_uv(self, ndiv: u16) -> Option<u32> {
         if ndiv > self.max_guarded_ndiv() {
@@ -2178,7 +2233,7 @@ mod verified_readback_tests {
         // upper_uv = 750,000 (preserved for rollback accounting).
         let split = VerifiedRail::verify(PwmVoltScale::STANDARD, 746_875, 160, 72).unwrap();
         let req_172 = required_volt_uv_for_ndiv(172, MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV).unwrap();
-        assert_eq!(req_172, 750_000);
+        assert_eq!(req_172, STANDARD_ACTIVE_P0_FLOOR_UV);
         assert!(split.lower_uv() < req_172);
         assert_eq!(split.upper_uv(), 750_000);
     }
@@ -2340,13 +2395,41 @@ mod tests {
     fn voltage_clamps_and_vf_curve_are_safe() {
         assert_eq!(clamp_safe_volt_uv(500_000), MIN_SAFE_VOLT_UV);
         assert_eq!(clamp_safe_volt_uv(1_500_000), MAX_SAFE_VOLT_UV);
-        assert_eq!(target_volt_uv_for_ndiv(172), 750_000);
+        assert_eq!(target_volt_uv_for_ndiv(172), STANDARD_ACTIVE_P0_FLOOR_UV);
         assert_eq!(target_volt_uv_for_ndiv(190), 837_500);
         assert_eq!(target_volt_uv_for_ndiv(204), 900_000);
         for ndiv in 172..=204 {
             assert_eq!(target_volt_uv_for_ndiv(ndiv) % VOLT_STEP_UV, 0);
         }
         assert!(target_volt_uv_for_ndiv(250) <= MAX_SAFE_VOLT_UV);
+    }
+
+    #[test]
+    fn active_p0_floor_follows_the_fastest_fabric_nafll() {
+        use crate::gpu::gv100_p0_boost::{P0_NVD_NDIV, P0_SYS_NDIV, P0_XBAR_NDIV};
+        // The default fabric targets (SYS 1410 MHz is the fastest) give the curve value at 188.
+        let fabric = [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV];
+        assert_eq!(STANDARD_ACTIVE_P0_FLOOR_UV, active_p0_floor_uv(fabric));
+        assert_eq!(STANDARD_ACTIVE_P0_FLOOR_UV, standard_curve_uv(P0_SYS_NDIV));
+        assert_eq!(STANDARD_ACTIVE_P0_FLOOR_UV, 825_000);
+        // Above the 750 mV rail measured corrupt, at or above the 800 mV rail measured clean.
+        const { assert!(STANDARD_ACTIVE_P0_FLOOR_UV > BOOT_VOLT_UV) };
+        const { assert!(STANDARD_ACTIVE_P0_FLOOR_UV >= 800_000) };
+        // Order does not matter; the fastest NAFLL alone sets the floor.
+        assert_eq!(active_p0_floor_uv([188, 184, 180]), 825_000);
+        assert_eq!(active_p0_floor_uv([190, 74, 74]), 837_500);
+        // Fabric at or below the GPC boot-rail cap needs no more than the plain curve.
+        assert_eq!(active_p0_floor_uv([163, 154, 159]), BOOT_VOLT_UV);
+        assert_eq!(active_p0_floor_uv([74, 74, 74]), BOOT_VOLT_UV);
+        // Out-of-range fabric targets still land on a whole PWM quantum inside the safe window.
+        assert_eq!(active_p0_floor_uv([511, 0, 0]), 900_000);
+        // Every active GPC NDIV gets at least the floor; GPC targets above the fabric keep the
+        // GPC curve.
+        for ndiv in 0..=204u16 {
+            let uv = target_volt_uv_for_ndiv(ndiv);
+            assert_eq!(uv, standard_curve_uv(ndiv).max(STANDARD_ACTIVE_P0_FLOOR_UV));
+            assert_eq!(uv % VOLT_STEP_UV, 0);
+        }
     }
 
     #[test]
@@ -2853,12 +2936,17 @@ mod tests {
         assert_eq!(max_ndiv_for_volt_ceiling(0, 650_000), Some(0));
         assert_eq!(max_ndiv_for_volt_ceiling(73, 950_000), None);
         assert_eq!(max_ndiv_for_volt_ceiling(74, 950_000), Some(74));
-        // 800 mV ceiling cannot authorize NDIV 190 (837.5 mV required).
-        assert_eq!(required_volt_uv_for_ndiv(190, 625_000, 800_000), None);
-        let capped = max_ndiv_for_volt_ceiling(190, 800_000).expect("800 mV supports reduced NDIV");
+        // 830 mV ceiling cannot authorize NDIV 190 (837.5 mV required) but backs a reduced NDIV.
+        assert_eq!(required_volt_uv_for_ndiv(190, 625_000, 830_000), None);
+        let capped = max_ndiv_for_volt_ceiling(190, 830_000).expect("830 mV supports reduced NDIV");
         assert!((172..190).contains(&capped));
-        assert!(target_volt_uv_for_ndiv(capped) <= 800_000);
-        assert!(required_volt_uv_for_ndiv(capped, 625_000, 800_000).is_some());
+        assert!(target_volt_uv_for_ndiv(capped) <= 830_000);
+        assert!(required_volt_uv_for_ndiv(capped, 625_000, 830_000).is_some());
+        // A ceiling below the active-P0 droop floor cannot authorize any open-loop boost.
+        assert_eq!(
+            max_ndiv_for_volt_ceiling(190, STANDARD_ACTIVE_P0_FLOOR_UV - 1),
+            None
+        );
         // Ceiling below floor (725 mV < 750 mV required at NDIV 74) returns None.
         assert_eq!(max_ndiv_for_volt_ceiling(190, 725_000), None);
         // Inverted [min, max] envelope is rejected instead of widening to 1.05 V.
@@ -3003,15 +3091,23 @@ mod tests {
         // Measured rail is never clamped upward to MIN_SAFE_VOLT_UV.
         assert!(!std.rail_uv_supports_ndiv(0, 74));
         assert!(!std.rail_uv_supports_ndiv(600_000, 74));
-        assert!(!std.rail_uv_supports_ndiv(749_999, 172));
-        assert!(std.rail_uv_supports_ndiv(750_000, 172));
+        assert!(!std.rail_uv_supports_ndiv(750_000, 172));
+        assert!(!std.rail_uv_supports_ndiv(STANDARD_ACTIVE_P0_FLOOR_UV - 1, 172));
+        assert!(std.rail_uv_supports_ndiv(STANDARD_ACTIVE_P0_FLOOR_UV, 172));
 
         // Exact inverse max_gpc_ndiv_for_rail_uv on 173..=204 (never exceeds 204).
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(0), None);
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(718_750), None);
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(750_000), None);
-        assert_eq!(std.max_gpc_ndiv_for_rail_uv(756_249), None);
-        assert_eq!(std.max_gpc_ndiv_for_rail_uv(756_250), Some(173));
+        assert_eq!(
+            std.max_gpc_ndiv_for_rail_uv(STANDARD_ACTIVE_P0_FLOOR_UV - 1),
+            None
+        );
+        let floor_ndiv = std
+            .max_gpc_ndiv_for_rail_uv(STANDARD_ACTIVE_P0_FLOOR_UV)
+            .expect("floor rail backs a boost NDIV");
+        assert!(target_volt_uv_for_ndiv(floor_ndiv) <= STANDARD_ACTIVE_P0_FLOOR_UV);
+        assert!(target_volt_uv_for_ndiv(floor_ndiv + 1) > STANDARD_ACTIVE_P0_FLOOR_UV);
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(837_500), Some(190));
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(899_999), Some(203));
         assert_eq!(std.max_gpc_ndiv_for_rail_uv(900_000), Some(204));
@@ -3212,13 +3308,14 @@ mod tests {
             Some(204)
         );
         assert_eq!(
-            std.max_ndiv_for_volt_ceiling_capped(190, 749_999, 204),
+            std.max_ndiv_for_volt_ceiling_capped(190, STANDARD_ACTIVE_P0_FLOOR_UV - 1, 204),
             None
         );
-        assert_eq!(
-            std.max_ndiv_for_volt_ceiling_capped(190, 750_000, 204),
-            Some(172)
-        );
+        let at_floor = std
+            .max_ndiv_for_volt_ceiling_capped(190, STANDARD_ACTIVE_P0_FLOOR_UV, 204)
+            .expect("floor rail backs a boost NDIV");
+        assert!(target_volt_uv_for_ndiv(at_floor) <= STANDARD_ACTIVE_P0_FLOOR_UV);
+        assert!(target_volt_uv_for_ndiv(at_floor + 1) > STANDARD_ACTIVE_P0_FLOOR_UV);
         assert_eq!(
             ws.max_ndiv_for_volt_ceiling_capped(189, 1_050_000, 188),
             None

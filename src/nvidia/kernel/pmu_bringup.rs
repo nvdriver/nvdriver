@@ -3054,7 +3054,6 @@ fn run_runtime_engines(
                                     vbios_vf,
                                     override_uv,
                                     auto_volt_enabled,
-                                    boot_volt_cap,
                                 );
                                 // Snapshot hardware P0 baseline (clocks + boot `VID0_PWM_1` 0x43)
                                 // BEFORE PMU VOLT modifies `VID0_PWM_1` so teardown restores the
@@ -5707,16 +5706,15 @@ fn compute_startup_gpc_and_volt(
     vbios_vf: Option<nv_rs_core::gpu::gv100_pmu_tables::Gv100VbiosVfProfile>,
     override_uv: u32,
     auto_volt_enabled: bool,
-    boot_volt_cap: u16,
 ) -> (u16, u32) {
     let raw_req_gpc = effective_v100_p0_gpc_ndiv(pci, vbios_vf);
     // Reduce target NDIV when a validated card-specific VBIOS voltage ceiling is below its
-    // calibrated voltage requirement rather than undervolting; without a validated V/F profile,
-    // stay on the boot rail cap unless an explicit `v100_p0_volt_uv` override is set.
+    // calibrated voltage requirement rather than undervolting. If even the active-P0 droop-guard
+    // floor exceeds the VBIOS ceiling, propagate the rejection as NDIV 0 so startup does not
+    // skip PMU VOLT and boost the fabric on the unguarded boot rail.
     let req_gpc = if override_uv == 0 && auto_volt_enabled {
         if let Some(vf) = vbios_vf {
-            pmu_volt::max_ndiv_for_volt_ceiling(raw_req_gpc, vf.volt_max_uv)
-                .unwrap_or_else(|| raw_req_gpc.min(boot_volt_cap))
+            pmu_volt::max_ndiv_for_volt_ceiling(raw_req_gpc, vf.volt_max_uv).unwrap_or(0)
         } else {
             raw_req_gpc
         }
@@ -5725,7 +5723,11 @@ fn compute_startup_gpc_and_volt(
     };
     let startup_volt_uv = if override_uv != 0 {
         pmu_volt::clamp_safe_volt_uv(override_uv)
-    } else if auto_volt_enabled && req_gpc > boot_volt_cap {
+    } else if auto_volt_enabled
+        && req_gpc > nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV
+    {
+        // Any open-loop P0 boost (GPC and fabric NAFLLs above boot) needs the droop-guarded
+        // rail from the V/F curve, including targets at or below the boot-rail GPC cap.
         vbios_vf
             .and_then(|vf| {
                 pmu_volt::required_volt_uv_for_ndiv(req_gpc, vf.volt_min_uv, vf.volt_max_uv)
