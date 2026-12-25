@@ -397,11 +397,15 @@ pub(crate) fn poll_busy(us: u64, mut cond: impl FnMut() -> bool) -> bool {
     }
 }
 
-/// Uncontended busy-spin ceiling for GSP-RM RPC polling (200 us).
-const RPC_SPIN_NS: u64 = 200_000;
+/// Uncontended busy-spin ceiling for GSP-RM RPC polling (1 ms). Many controls answer 200 us to 1 ms after the
+/// request, and a `sleep_us(20)` takes about 30 us: sleeping earlier rounds them up to such steps. The lock is held
+/// until the reply either way, GSP-RM writes the reply to memory without this CPU, and interrupts and preemption stay
+/// on. Stock spins on and only yields the CPU now and then (stock divergence SD-202).
+const RPC_SPIN_NS: u64 = 1_000_000;
 /// Contended busy-spin ceiling when another thread is waiting on `nv_rs_rmapi_lock` (50 us).
 /// Yielding to `sleep_us(20)` past 50 us under contention stops Linux `mutex_spin_on_owner`
-/// and `osq_lock` from burning multiple cores while the lock owner spins on-CPU.
+/// and `osq_lock` from burning multiple cores while the lock owner spins on-CPU. Threads that wait
+/// for another lock which the owner holds as well are not counted.
 const RPC_CONTENDED_SPIN_NS: u64 = 50_000;
 
 #[inline]
@@ -427,7 +431,7 @@ fn keep_rpc_spinning(now: u64, start: u64) -> bool {
     rpc_spin_should_continue(elapsed, unsafe { nv_rs_rmapi_lock_is_contended() })
 }
 
-/// Sleeping poll for up to `us` microseconds (process context): brief spin for up to 200 us
+/// Sleeping poll for up to `us` microseconds (process context): brief spin for up to 1 ms
 /// (capped at 50 us when `nv_rs_rmapi_lock` is contended) so fast GSP-RM RPCs complete without
 /// scheduler sleep latency while contended stalls fall back to `sleep_us(20)`.
 pub(crate) fn poll_sleep(us: u64, mut cond: impl FnMut() -> bool) -> bool {
@@ -570,6 +574,7 @@ impl Drop for Bytes {
 }
 
 mod sleep;
+pub(crate) use sleep::HeapRequest;
 
 // ---- radix3 tables ----
 
@@ -986,13 +991,7 @@ fn retain_untaken<T: Copy>(
 /// See [`Ga10xGsp::recovery`]. Plain fields: lives in zero-initialised memory.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RecoveryState {
-    pub drain_p2p: bool,
-    /// `PDB_PROP_GPU_BUS_RESET_REQUIRED` (615.71.09+) / the GPU reboot flag (580.178.04).
-    pub gpu_reset: bool,
-    /// `PDB_PROP_SYS_RECOVERY_OS_REBOOT_REQUIRED` (580.178.04: the one SYS_REBOOT flag).
-    pub sys_os_reboot: bool,
-    /// `PDB_PROP_SYS_RECOVERY_SYSTEM_REBOOT_REQUIRED`.
-    pub sys_system_reboot: bool,
+    pub flags: nv_rs_core::gpu::gsp_event::RecoveryFlags,
     pub refreshes: u32,
 }
 
@@ -3195,8 +3194,9 @@ impl Ga10xGsp {
     }
 
     /// `_kgspRpcGspEventRecoveryAction`: the type by the release's member name; an unknown one is
-    /// NV_ERR_INVALID_PARAMETER. `gpuRefreshRecoveryAction` (the action nvidia-smi reports, Xid 154) is not ported:
-    /// the flags are kept.
+    /// NV_ERR_INVALID_PARAMETER. The flags give the action GET_RECOVERY_ACTION reports
+    /// ([`nv_rs_core::gpu::gsp_event::RecoveryFlags::action`]); the Xid 154 and the NVML event stock raises when the
+    /// action changes are not ported (stock divergence SD-195).
     fn recovery_action(&mut self, abi: &nv_rs_core::gpu::gsp_event::RpcAbi, kind: u32, value: bool) {
         let r = &mut self.recovery;
         // names compared with `name_eq`: a string `match` calls `memcmp` through the GOT in the kernel object
@@ -3206,16 +3206,19 @@ impl Ga10xGsp {
             r.refreshes = r.refreshes.wrapping_add(1);
             true
         } else if is("GPU_DRAIN_P2P") {
-            r.drain_p2p = value;
+            r.flags.drain_p2p = value;
             true
-        } else if is("GPU_REBOOT") || is("GPU_BUS_RESET") {
-            r.gpu_reset = value;
+        } else if is("GPU_REBOOT") {
+            r.flags.gpu_reboot = value;
+            true
+        } else if is("GPU_BUS_RESET") {
+            r.flags.bus_reset = value;
             true
         } else if is("SYS_REBOOT") || is("SYS_OS_REBOOT") {
-            r.sys_os_reboot = value;
+            r.flags.os_reboot = value;
             true
         } else if is("SYS_SYSTEM_REBOOT") {
-            r.sys_system_reboot = value;
+            r.flags.system_reboot = value;
             true
         } else {
             false
@@ -4094,7 +4097,7 @@ impl Ga10xGsp {
         end: u64,
     ) -> Result<(u32, usize), i32> {
         use nv_rs_core::gpu::gsp_rpc::RPC_HEADER_BYTES;
-        // Spin-poll briefly (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 200 us
+        // Spin-poll briefly (`kgspRecvPoll_IMPL` spins with `osSpinLoop()`) for up to 1 ms
         // normally, or 50 us when `nv_rs_rmapi_lock` is contended, then fall back to `sleep_us(20)`
         // so waiters sleep instead of burning cores in `osq_lock` / `mutex_spin_on_owner`.
         let start = now_ns();
@@ -7510,45 +7513,51 @@ fn with_test_gmc_pci<T>(records: &[(u8, &[u8])], run: impl FnOnce(&mut Ga10xGsp)
     // SAFETY: a switch of the single-threaded test adapter; nothing reads a register once `pci` is closed below
     unsafe { fixture_gsp_regs_of(pci) };
     gsp.pci = pci;
-    let result = run(gsp);
+    // A failing `run` still gives back the queue memory and the handle: a DMA allocation left live makes every later
+    // `fixture_pci_close` of the test binary fail, and so every later test that closes one.
+    let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| run(gsp)));
     gsp.pci = ptr::null_mut();
     gsp.shm.free(&mut gsp.dma);
-    assert!(gsp.dma.close_in_place().is_ok());
+    let dma_closed = gsp.dma.close_in_place().is_ok();
     drop(state);
-    assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    let pci_closed = unsafe { fixture_pci_close(pci) };
+    let result = result.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    assert!(dma_closed);
+    assert_eq!(pci_closed, 0);
     result
 }
 
-/// While this lives, the DMA of every PCI handle of the test adapter is revoked, at once or from `after_ms` on.
+/// While this lives, the DMA of every PCI handle of the test adapter is revoked, at once or from `after_ms` on. The
+/// time is that of the test clock, which the waits of the code under test advance without sleeping
+/// (tests/kernel-unit/ffi.c).
 #[cfg(test)]
-struct TestDmaRevoked(Option<std::thread::JoinHandle<()>>);
+struct TestDmaRevoked;
+#[cfg(test)]
+unsafe extern "C" {
+    fn fixture_suspend_dma_revoke(revoked: bool);
+    fn fixture_clock_revoke_dma_at(at_ns: u64);
+}
 #[cfg(test)]
 impl TestDmaRevoked {
-    fn set(revoked: bool) {
-        unsafe extern "C" {
-            fn fixture_suspend_dma_revoke(revoked: bool);
-        }
-        // SAFETY: an atomic switch of the test adapter
-        unsafe { fixture_suspend_dma_revoke(revoked) };
-    }
     fn now() -> Self {
-        Self::set(true);
-        Self(None)
+        // SAFETY: an atomic switch of the test adapter
+        unsafe { fixture_suspend_dma_revoke(true) };
+        Self
     }
     fn from(after_ms: u64) -> Self {
-        Self(Some(std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(after_ms));
-            Self::set(true);
-        })))
+        // SAFETY: a store of the single-threaded test clock
+        unsafe { fixture_clock_revoke_dma_at(now_ns() + after_ms * 1_000_000) };
+        Self
     }
 }
 #[cfg(test)]
 impl Drop for TestDmaRevoked {
     fn drop(&mut self) {
-        if let Some(thread) = self.0.take() {
-            thread.join().unwrap();
+        // SAFETY: as in `from` and `now`
+        unsafe {
+            fixture_clock_revoke_dma_at(0);
+            fixture_suspend_dma_revoke(false);
         }
-        Self::set(false);
     }
 }
 
@@ -7981,6 +7990,36 @@ unsafe extern "C" {
     fn nv_rs_test_last_xid_line(out: *mut u8, len: u32) -> u32;
 }
 
+/// `_kgspRpcGspEventRecoveryAction` by release: 580.178.04's GPU_REBOOT (3) and SYS_REBOOT (2), 615.71.09's
+/// GPU_BUS_RESET (4) and SYS_SYSTEM_REBOOT (3) set their own flags, and the action follows them.
+#[cfg(test)]
+#[test]
+fn recovery_events_set_the_flags_of_their_release() {
+    use nv_rs_core::gpu::gsp_event::{RecoveryFlags, base::BASE};
+    let r615 = nv_rs_core::profile::PROFILES
+        .iter()
+        .find(|p| p.version == "615.71.09")
+        .unwrap()
+        .rpc;
+    let mut state = alloc_state().unwrap();
+    let gsp = state.get();
+    gsp.recovery_action(&BASE, 3, true);
+    assert_eq!(gsp.recovery.flags, RecoveryFlags { gpu_reboot: true, ..Default::default() });
+    assert_eq!(gsp.recovery.flags.action(), 2);
+    gsp.recovery_action(&BASE, 3, false);
+    gsp.recovery_action(&BASE, 2, true);
+    assert_eq!(gsp.recovery.flags, RecoveryFlags { os_reboot: true, ..Default::default() });
+    gsp.recovery_action(&BASE, 2, false);
+    assert_eq!(gsp.recovery.flags.action(), 0);
+    gsp.recovery_action(r615, 4, true);
+    assert_eq!(gsp.recovery.flags, RecoveryFlags { bus_reset: true, ..Default::default() });
+    assert_eq!(gsp.recovery.flags.action(), 6);
+    gsp.recovery_action(r615, 3, true);
+    assert_eq!(gsp.recovery.flags.action(), 7);
+    gsp.recovery_action(r615, 0, true);
+    assert_eq!(gsp.recovery.refreshes, 1);
+}
+
 #[cfg(test)]
 #[test]
 fn late_error_log_of_a_printed_rc_keeps_its_text_off_the_xid_lines() {
@@ -8296,7 +8335,7 @@ fn build_system_info_gmc_wires_pcie_corelogic_and_bif_fields() {
 
 #[cfg(test)]
 mod tests {
-    use super::{gsprm_image_note, rpc_spin_should_continue};
+    use super::{gsprm_image_note, keep_rpc_spinning, rpc_spin_should_continue};
     use nv_rs_core::gpu::gsp_boot::GspFirmwareChipFamily;
 
     #[test]
@@ -8328,15 +8367,20 @@ mod tests {
     }
 
     #[test]
-    fn rpc_spin_policy_respects_50us_contended_and_200us_uncontended_ceilings() {
+    fn rpc_spin_policy_respects_50us_contended_and_1ms_uncontended_ceilings() {
         assert!(rpc_spin_should_continue(0, false));
         assert!(rpc_spin_should_continue(0, true));
         assert!(rpc_spin_should_continue(49_999, true));
         assert!(!rpc_spin_should_continue(50_000, true));
         assert!(rpc_spin_should_continue(50_000, false));
-        assert!(rpc_spin_should_continue(199_999, false));
-        assert!(!rpc_spin_should_continue(199_999, true));
-        assert!(!rpc_spin_should_continue(200_000, false));
-        assert!(!rpc_spin_should_continue(200_000, true));
+        assert!(rpc_spin_should_continue(999_999, false));
+        assert!(!rpc_spin_should_continue(999_999, true));
+        assert!(!rpc_spin_should_continue(1_000_000, false));
+        assert!(!rpc_spin_should_continue(1_000_000, true));
+        // the wait loops' own check, with no thread waiting for the lock (tests/kernel-unit/ffi.c): a reply after
+        // 300 us is met spinning
+        let start = 5_000_000;
+        assert!(keep_rpc_spinning(start + 300_000, start));
+        assert!(!keep_rpc_spinning(start + 1_000_000, start));
     }
 }

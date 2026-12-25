@@ -152,6 +152,7 @@ pub mod gv100_irq_service;
 pub mod gv100_p0_boost;
 pub mod gv100_pmu_tables;
 pub mod hbm_clock;
+pub mod hbm_precharge;
 pub mod hdcp;
 pub mod host_time;
 pub mod hwmon_12vhpwr;
@@ -163,7 +164,12 @@ pub mod instances;
 pub mod intr_init;
 pub mod intr_table;
 pub mod kchan;
+pub mod kepler_clk_1371c0;
+pub mod kepler_flag_bits;
+pub mod kepler_gr_bundle;
 pub mod kepler_gr_idle;
+pub mod kepler_hal_slot_map;
+pub mod kepler_pclock_1371c4;
 pub mod kernel_mc;
 pub mod l2_cache;
 pub mod legacy_hal;
@@ -246,6 +252,7 @@ pub mod rom_tail;
 pub mod rom_transform;
 pub mod rom_validate;
 pub mod rtd3_pm;
+pub mod sm_errors;
 pub mod sriov_vgpu;
 pub mod stage;
 pub mod stall_scope;
@@ -713,6 +720,8 @@ mod tests {
 }
 
 pub mod bringup;
+pub mod kepler_clk_137da4;
+pub mod kepler_mmio_rmw_8c;
 
 pub mod register_aperture;
 pub mod registers;
@@ -725,3 +734,5 @@ pub mod gv11b_dvfs;
 pub mod gv11b_fb;
 pub mod gv11b_fw;
 pub mod gv11b_gr;
+pub mod kepler_reg_13780c;
+pub mod kepler_reg_writeback;

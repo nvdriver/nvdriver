@@ -277,7 +277,7 @@ pub fn span_mut(b: &mut [u8], off: usize, len: usize) -> Result<&mut [u8]> {
         .ok_or(Error::Truncated)
 }
 
-// Byte loops instead of `copy_from_slice` / `fill` with run-time lengths: those lower to `memcpy` / `memset` calls,
+// Not `copy_from_slice` / `fill` with run-time lengths: those lower to `memcpy` / `memset` calls,
 // which the kernel-module gate refuses. Re-exported so the GSP/FSP/NVKV callers keep their paths.
 pub use crate::le::idx::{copy, zero};
 
@@ -522,6 +522,10 @@ impl InternalVramPlan {
 ///
 /// Returns `None` if the heap is malformed, overflows, cannot leave at least `internal_bytes`
 /// of physical client VRAM, or `vram_limit_mb` clamps below `client_base`.
+///
+/// On the measured RTX 3090 the pool exceeds the stock CPU-RM's reserved heap (`memmgrCalcReservedFbSpaceHal_GM107`
+/// budgets 39 MiB for contexts). This accounts for part of the observed `HEAP_FREE` and Vulkan budget gap
+/// (stock divergence SD-177).
 pub const fn plan_internal_vram_split(spec: InternalVramSpec) -> Option<InternalVramPlan> {
     const MIB: u64 = 1 << 20;
     const PAGE_2M: u64 = 2 * MIB;
@@ -1045,25 +1049,28 @@ pub const VF_MMU_INVALIDATE: u32 = 0xb8_30b0;
 
 #[derive(Clone, Copy)]
 pub enum VfTlbInvalidate {
-    /// Every PDB; `true` adds the Turing membar WAR (see [`Self::MEMBAR_WAR`]).
+    /// Every PDB; `true` adds [`Self::MEMBAR_WAR`].
     AllPdbs(bool),
-    /// One VRAM PDB; `true` adds the Turing membar WAR.
+    /// One VRAM PDB; `true` adds [`Self::MEMBAR_WAR`].
     VideoPdb(u64, bool),
-    /// One sysmem PDB (zero-FB families).
-    SysmemPdb(u64),
+    /// One sysmem PDB (zero-FB families); `true` adds [`Self::MEMBAR_WAR`].
+    SysmemPdb(u64, bool),
     TuringBar1(u64),
     AmpereBar1(u64),
 }
 
 impl VfTlbInvalidate {
     /// `SYS_MEMBAR_TRUE` (bit 6) and `ACK_GLOBALLY` (bits 8:7 = 1). Stock adds them to every non-BAR2 PTE
-    /// downgrade on Turing (`kgmmuInvalidateTlb_GM107` -> `kgmmuSetTlbInvalidateMembarWarParameters_TU102`),
-    /// so engine writes already translated through a dropped entry land before the pages are freed.
-    /// We set them on every client invalidate, upgrades too: stock divergence SD-24.
+    /// downgrade (`kgmmuInvalidateTlb_GM107` -> `kgmmuSetTlbInvalidateMembarWarParameters_TU102`), so engine
+    /// writes already translated through a dropped entry land before the pages are freed. 620.73.04 does it on
+    /// every GPU driven here (`g_kern_gmmu_nvoc.c:513-521`), 580.178.04 on Turing only (`:577-585`).
+    /// We set them after most upgrades too: stock divergence SD-24.
     pub const MEMBAR_WAR: u32 = (1 << 6) | (1 << 7);
 
     /// BAR1 invalidates select the VRAM PDB and HUBTLB. Turing additionally sets
-    /// SYSMEMBAR and global ACK for downgrades; Ampere's barrier callback is a no-op.
+    /// SYSMEMBAR and global ACK for downgrades. On Ampere and later the barrier callback is a no-op in
+    /// 580.178.04; 620.73.04 sets both bits for BAR1 downgrades there too (`kern_gmmu_gm107.c:231-236`),
+    /// which is not done here (stock divergence SD-24).
     /// The normal BAR1 VAS selects NON_LINK_TLBS via gvaspaceInvalidateTlb_IMPL.
     /// (580.178.04: _nv040843rm, _nv040942rm, _nv040948rm/_nv040944rm, _nv040664rm).
     pub fn issue<E>(
@@ -1082,7 +1089,11 @@ impl VfTlbInvalidate {
         let (pdb, aperture_bit, command) = match self {
             Self::AllPdbs(war) => (None, 0, TRIGGER_ALL_VA | ALL_PDBS | Self::war(war)),
             Self::VideoPdb(pdb, war) => (Some(pdb), 0, TRIGGER_ALL_VA | Self::war(war)),
-            Self::SysmemPdb(pdb) => (Some(pdb), PDB_APERTURE_SYS_MEM, TRIGGER_ALL_VA),
+            Self::SysmemPdb(pdb, war) => (
+                Some(pdb),
+                PDB_APERTURE_SYS_MEM,
+                TRIGGER_ALL_VA | Self::war(war),
+            ),
             Self::TuringBar1(pdb) => (Some(pdb), 0, crate::mmu::bar1_setup::INVALIDATE_ENTRIES),
             Self::AmpereBar1(pdb) => (Some(pdb), 0, TRIGGER_ALL_VA | HUBTLB_ONLY | NON_LINK_TLBS),
         };
@@ -1347,12 +1358,6 @@ impl Bar1Invalidate {
             Some(ArchFamily::Ampere) if chip.implementation != 0 => Self::Ampere,
             _ => Self::AllPdbs,
         }
-    }
-
-    /// Whether client invalidates on this chip need [`VfTlbInvalidate::MEMBAR_WAR`] (Turing only; the
-    /// Ampere callback is a no-op).
-    pub const fn membar_war(self) -> bool {
-        matches!(self, Self::Turing)
     }
 
     /// Invalidates BAR1 translations without rebinding the instance block.
@@ -5127,11 +5132,12 @@ mod tests {
 
         // VfTlbInvalidate::SysmemPdb sets bit 1 (`APERTURE_SYS_MEM`) while VideoPdb leaves it clear.
         let mut sys_writes = Vec::new();
-        VfTlbInvalidate::SysmemPdb(0x1_2345_6000)
+        VfTlbInvalidate::SysmemPdb(0x1_2345_6000, true)
             .issue(|| Ok::<(), ()>(()), |r, v| sys_writes.push((r, v)))
             .unwrap();
         assert_eq!(sys_writes[0].0, 0xb8_30a0);
         assert_eq!(sys_writes[0].1 & 0x2, 0x2);
+        assert_eq!(sys_writes[2], (0xb8_30b0, 0x8000_00c1));
         let mut vid_writes = Vec::new();
         VfTlbInvalidate::VideoPdb(0x1_2345_6000, false)
             .issue(|| Ok::<(), ()>(()), |r, v| vid_writes.push((r, v)))
@@ -6829,7 +6835,7 @@ mod tests {
             .unwrap();
         assert_eq!(writes, [(0xb8_30b0, 0x8000_0003)]);
         writes.clear();
-        // Turing: the same commands with SYS_MEMBAR and ACK_GLOBALLY, as in the recorded BAR1 0x8000_00c5.
+        // The same commands with SYS_MEMBAR and ACK_GLOBALLY, as in the recorded Turing BAR1 0x8000_00c5.
         VfTlbInvalidate::AllPdbs(true)
             .issue(|| Ok::<(), ()>(()), |reg, value| writes.push((reg, value)))
             .unwrap();

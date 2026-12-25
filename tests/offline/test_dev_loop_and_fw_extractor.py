@@ -1031,7 +1031,7 @@ class TestDevLoopScripts(unittest.TestCase):
             root = Path(td)
             tools = root / "tools/ioctl_capture"
             tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c", "rm_alloc_param_sizes.h"):
                 shutil.copyfile(REPO / "tools/ioctl_capture" / name, tools / name)
             fake_sudo = root / "fake-sudo"
             # Model sudo's environment filtering without gaining privileges.
@@ -1074,7 +1074,7 @@ class TestDevLoopScripts(unittest.TestCase):
             root = Path(td)
             tools = root / "tools/ioctl_capture"
             tools.mkdir(parents=True)
-            for name in ("capture_stock.sh", "nv_ioctl_capture.c"):
+            for name in ("capture_stock.sh", "nv_ioctl_capture.c", "rm_alloc_param_sizes.h"):
                 shutil.copyfile(REPO / "tools/ioctl_capture" / name, tools / name)
             fake_sudo = root / "fake-sudo"
             fake_sudo.write_text('#!/bin/sh\nunset LD_LIBRARY_PATH\nexec "$@"\n')
@@ -1751,7 +1751,8 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 struct.pack_into("<I", data, bundle - base + 8 + 16 * index, tag)
                 pointers[bundle + 16 + 16 * index] = descriptor(address)
         for address in (*mod.DIRECT, *mod.LATER_DIRECT, *mod.UNLOAD_DIRECT, *mod.MSENC_DIRECT,
-                        *mod.GP104_WPR_DESCRIPTORS, *mod.GP100_WPR_DESCRIPTORS):
+                        *mod.GP104_WPR_DESCRIPTORS, *mod.GP100_WPR_DESCRIPTORS,
+                        *mod.GM107_GR_DESCRIPTORS):
             descriptor(address)
 
         def table(path):

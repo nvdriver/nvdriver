@@ -1010,6 +1010,13 @@ class TestNodeLockOrder(unittest.TestCase):
             ["mutex_lock", "close", "gpu_release", "mutex_unlock"],
         )
 
+    def test_every_wait_for_the_node_mutex_is_counted(self):
+        # nv_rs_rmapi_lock_is_contended() ends the spin for a GSP-RM reply after 50 us; it sees only the waits of
+        # nv_rs_rmapi_lock_acquire() and nv_rs_rmapi_lock_acquire_interruptible()
+        code = without_comments(RMAPI_C.read_text(encoding="utf-8"), nested_block_comments=False)
+        waits = re.findall(r"\b(mutex_lock\w*)\s*\(\s*&nv_rs_rmapi_lock\s*[,)]", code)
+        self.assertEqual(waits, ["mutex_lock", "mutex_lock_interruptible"])
+
     def test_a_guard_before_rm_read(self):
         checked, offenders = check_read_order(self.source)
         required = set(SETUP) | {
@@ -2348,6 +2355,8 @@ static bool nv_rs_hmm_devmem_has_roots(struct nv_rs_hmm_devmem *devmem) { (void)
 static struct nv_rs_hmm_root *nv_rs_hmm_root_alloc(void) { return NULL; }
 static void nv_rs_hmm_root_free(struct nv_rs_hmm_root *root) { (void)root; }
 static void nv_rs_hmm_kept_release(u32 gpu_id) { (void)gpu_id; }
+static u32 g_stopped_gpu;
+static void nv_rs_uvm_lost_trees_stopped(u32 gpu_id) { assert(nv_rs_uvm_lock.locked); g_stopped_gpu = gpu_id; }
 static int nv_rs_hmm_devmem_get(u32 gpu_id, u64 size, struct nv_rs_hmm_devmem **out) {
     (void)gpu_id; (void)size; (void)out; return -EFAULT;
 }
@@ -3117,6 +3126,10 @@ int main(void) {
         assert(f_fail.private_data == NULL && f_fail.f_mapping == NULL && !g_rmapi_lock);
     }
     g_file_init_rc = 0;
+
+    /* 14. The confirmed stop of a GPU tells its lost page trees, under nv_rs_uvm_lock. */
+    nv_rs_uvm_hmm_gpu_quiesced(7);
+    assert(g_stopped_gpu == 7 && !nv_rs_uvm_lock.locked);
 
     reset_trace();
     assert(nv_rs_uvm_release_entry(&inode, &f1) == 0);
@@ -6956,7 +6969,7 @@ int main(void) {{
         # Mutation 19: optional guard binding (`if cond { Some(VersionLockGuard::acquire()) } else { None }`)
         # as used in production ioctl dispatch must still be tracked as held across a following probe.
         prod_opt_anchor = (
-            "let _ver_guard = if is_build_version_escape(escape, top) {\n"
+            "let _ver_guard = if serves_negotiated_version_escape(escape, top) {\n"
             "            Some(VersionLockGuard::acquire())\n"
             "        } else {\n"
             "            None\n"

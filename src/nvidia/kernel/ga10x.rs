@@ -346,6 +346,8 @@ struct Slot {
     /// The GPU's RUSD session ([`rusd_session_begin`]): 0 without a linked buffer. Read without the RM API lock by
     /// the hwmon adapter, so it lives in the slot, which is never freed.
     rusd_session: AtomicU32,
+    /// See [`vid_pte_clears`].
+    vid_pte_clears: AtomicU64,
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
@@ -358,8 +360,22 @@ const EMPTY: Slot = Slot {
     dma_leaked: AtomicBool::new(false),
     pending_hbm_baseline: AtomicU32::new(0),
     rusd_session: AtomicU32::new(0),
+    vid_pte_clears: AtomicU64::new(0),
 };
 static SLOTS: [Slot; MAX_GPUS] = [EMPTY; MAX_GPUS];
+
+/// Counts the PTEs in video memory of `gpu_id` that `nv_rs_uvm_hmm_clear_pte` clears; odd while a clear is under way.
+/// When it changes between the save and the restore of a sleep, the saved tables may still map a page that the kernel
+/// has taken back. Read without the RM API lock.
+pub(crate) fn vid_pte_clears(gpu_id: u32) -> &'static AtomicU64 {
+    static NO_GPU: AtomicU64 = AtomicU64::new(0);
+    SLOTS
+        .iter()
+        .find(|s| {
+            matches!(s.state.load(Ordering::Acquire), ACTIVE | SLEEPING) && s.gpu_id.load(Ordering::Relaxed) == gpu_id
+        })
+        .map_or(&NO_GPU, |s| &s.vid_pte_clears)
+}
 /// The last RUSD session handed out: unique across links and GPUs, so a value read in one never matches another.
 static RUSD_SESSIONS: AtomicU32 = AtomicU32::new(0);
 
@@ -2214,6 +2230,18 @@ impl Ga10xGpu {
         }
     }
 
+    /// `NV2080_CTRL_GPU_RECOVERY_ACTION` from the recovery flags GSP-RM's events set (`gpuGetRecoveryAction_IMPL`);
+    /// NONE before GSP-RM runs.
+    pub(crate) fn recovery_action(&self) -> u32 {
+        if self.gsp.is_null() {
+            0
+        } else {
+            // SAFETY: a non-null `gsp` points to this GPU's live `Ga10xGsp` (as in the accessors around it); the
+            // flags are plain data read by value.
+            unsafe { (*self.gsp).recovery.flags.action() }
+        }
+    }
+
     pub(crate) fn scrub_rc_pending(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).scrub_rc }
     }
@@ -2443,6 +2471,14 @@ impl Ga10xGpu {
         unsafe { (*self.gsp).boot_id }
     }
 
+    /// Makes a test GPU a GA102.
+    #[cfg(test)]
+    pub(crate) fn test_set_ga102(&mut self) {
+        // SAFETY: a test GPU's `gsp` is null or its fixture's, which outlives it.
+        let gsp = unsafe { self.gsp.as_mut() }.expect("the test GPU has a GSP");
+        gsp.boot_id = nv_rs_core::gpu::chip_arch::BootId::from_pmc_boot(0, 0x1720_00a1);
+    }
+
     /// True if `NV_FUSE_STATUS_OPT_DISPLAY` reported display fused off during GSP boot.
     pub fn display_fused_off(&self) -> bool {
         !self.gsp.is_null() && unsafe { (*self.gsp).display_fused_off }
@@ -2553,6 +2589,7 @@ impl Ga10xGpu {
             gpu_ctrl_status,
             root_ctrl_status,
             irq,
+            gen_regs: None,
         }
     }
 
@@ -2788,12 +2825,39 @@ impl Ga10xGpu {
         if flush.is_err() || stuck.is_some() {
             ga10x_gsp::error(
                 self.pci,
-                b"sysmem free: GPU cache evict failed (sysmembar rc, stuck register)\0",
+                b"sysmem: GPU cache evict failed (sysmembar rc, stuck register)\0",
                 flush.err().unwrap_or(0) as u64,
                 u64::from(stuck.unwrap_or(0)),
                 0,
                 0,
             );
+        }
+    }
+
+    /// Stock's `bNeedL2InvalidateAtUnmap`: system memory that was mapped through the L2 has been unmapped, and its TLB
+    /// invalidate completed. The CPU's later writes to it do not reach the L2, so the next mapping of the pages would
+    /// read old lines. `kmemsysNeedInvalidateGpuCacheOnUnmap_T194` asks for it from Ampere on (580.178.04
+    /// `g_kern_mem_sys_nvoc.c:687-692`), and `kmemsysCacheOp_GM200` turns the invalidate into an evict. Other
+    /// families: stock divergence SD-25.
+    pub fn invalidate_l2_after_unmap(&mut self) {
+        use nv_rs_core::gpu::chip_arch::ArchFamily;
+        if matches!(
+            self.boot_id().arch_family(),
+            Some(ArchFamily::Ampere | ArchFamily::Ada)
+        ) {
+            self.evict_sysmem_from_l2();
+        }
+    }
+
+    /// Settles the unmaps of `root` (0: of every VA space) once the caller has flushed FB and invalidated the TLB
+    /// (`invalidated`: both succeeded). The page tables they detached are freed ([`Ga10xMem::retire_detached_tables`]),
+    /// then the L2 is invalidated if one may have been of system memory cached there, as `dmaFreeMapping_GM107` does
+    /// (620.73.04 `virt_mem_allocator_gm107.c:1569-1575`). Every flush and invalidate after an unmap in a live VA space
+    /// ends here.
+    #[inline(never)]
+    pub(crate) fn settle_unmaps(&mut self, root: u64, invalidated: bool) {
+        if self.mem.retire_detached_tables(root, invalidated) {
+            self.invalidate_l2_after_unmap();
         }
     }
 
@@ -4592,12 +4656,10 @@ impl Ga10xGpu {
         if status? == 0 { Ok(()) } else { Err(EIO) }
     }
 
-    /// Allocates the save area and tells GSP-RM where it is. `ids` are its internal client, device and subdevice,
-    /// `object` a free handle for the time of the call.
+    /// Allocates what GSP-RM saves itself into, and what [`Self::sleep_register`] needs.
     #[inline(never)]
-    fn sleep_register(&mut self, ids: [u32; 3], gcoff: bool, heap_end: u64, object: u32) -> Result<(), i32> {
-        use nv_rs_core::gpu::gsp_sleep;
-        let [client, device, subdevice] = ids;
+    fn sleep_allocate_gsp(&mut self, ids: [u32; 3], gcoff: bool, heap_end: u64) -> Result<ga10x_gsp::HeapRequest, i32> {
+        let [client, device, _] = ids;
         // NV0080_CTRL_CMD_FB_GET_COMPBIT_STORE_INFO, `Size` first; stock saves the store when RTD3 GCOFF is supported
         let mut store = [0u8; 80];
         if gcoff && self.rm_control_with_copyback(client, device, 0x0080_1306, &mut store)? != (0, true) {
@@ -4607,10 +4669,24 @@ impl Ga10xGpu {
         if comptag_bytes >= 1 << 30 {
             return Err(EINVAL);
         }
-        // SAFETY: the GSP lives as long as `self`; no other reference to it is held across these calls.
+        // SAFETY: the GSP lives as long as `self`; no other reference to it is held across the call.
         let gsp = unsafe { &mut *self.gsp };
         gsp.sleep_prepare(heap_end, comptag_bytes)?;
-        let registered = gsp.sleep_register_heap(client, subdevice, object);
+        gsp.sleep_heap_request()
+    }
+
+    /// Tells GSP-RM where the save area is. `client` and `subdevice` are its internal ones, `object` a free handle for
+    /// the time of the call.
+    #[inline(never)]
+    fn sleep_register(
+        &mut self,
+        [client, subdevice, object]: [u32; 3],
+        request: &mut ga10x_gsp::HeapRequest,
+    ) -> Result<(), i32> {
+        use nv_rs_core::gpu::gsp_sleep;
+        // SAFETY: the GSP lives as long as `self`; no other reference to it is held across these calls.
+        let gsp = unsafe { &mut *self.gsp };
+        let registered = gsp.sleep_register_heap(client, subdevice, object, request);
         if registered != Ok(0) {
             // the reply may be what was lost
             let _ = self.rm_free(client, subdevice, object);
@@ -4629,10 +4705,23 @@ impl Ga10xGpu {
     }
 
     /// [`Self::sleep_register`] once the GPU is up.
-    pub(crate) fn sleep_register_now(&mut self) -> Result<(), i32> {
+    pub(crate) fn sleep_register_now(&mut self, request: &mut ga10x_gsp::HeapRequest) -> Result<(), i32> {
+        self.sleep_register([self.mem.info.client, self.mem.info.subdevice, 0xcaf0_0510], request)
+    }
+
+    /// [`Self::sleep_allocate_gsp`] before the freeze.
+    pub(crate) fn sleep_reserve_gsp(&mut self) -> Result<ga10x_gsp::HeapRequest, i32> {
         let i = &self.mem.info;
-        let (ids, gcoff, end) = ([i.client, i.device, i.subdevice], i.gcx.gcoff_rtd3, i.heap_limit + 1);
-        self.sleep_register(ids, gcoff, end, 0xcaf0_0510)
+        self.sleep_allocate_gsp([i.client, i.device, i.subdevice], i.gcx.gcoff_rtd3, i.heap_limit + 1)
+    }
+
+    /// The counterpart of [`Self::sleep_reserve_gsp`] after the sleep. Not after a failed restore, whose GSP-RM may
+    /// still read the memory until the teardown.
+    pub(crate) fn sleep_release_gsp(&mut self) {
+        if !self.user_channels_off && !self.gsp.is_null() {
+            // SAFETY: the GSP lives as long as `self`; no other reference to it is held here.
+            unsafe { (*self.gsp).sleep_release() };
+        }
     }
 
     /// Stops or restarts the scheduling of the channels that still run, those of the kernel side
@@ -4649,6 +4738,12 @@ impl Ga10xGpu {
             0,
         );
         if status? == 0 { Ok(()) } else { Err(EIO) }
+    }
+
+    /// What the next save is for.
+    pub(crate) fn sleep_kind(&mut self, hibernate: bool) {
+        // SAFETY: the GSP lives as long as `self`; no other reference to it is held here.
+        unsafe { (*self.gsp).sleep_kind(hibernate) };
     }
 
     /// GSP-RM saves itself and stops, or boots from there.
@@ -4679,12 +4774,19 @@ impl Ga10xGpu {
         // registered before the save and freed after it: GSP-RM knows it only if it restored its objects
         const KEPT: u32 = MEMORY + 1;
         let ids = [info.client, info.device, info.subdevice];
-        if let Err(e) = self.sleep_register(ids, info.gcx.gcoff_rtd3, info.heap_limit + 1, MEMORY) {
-            ga10x_gsp::error(self.pci, b"sleep self-test: not prepared, skipped (errno)\0", e as u64, 0, 0, 0);
-            return if e == EBUSY { Err(e) } else { Ok(()) };
-        }
+        let prepared = self.sleep_allocate_gsp(ids, info.gcx.gcoff_rtd3, info.heap_limit + 1).and_then(|mut request| {
+            self.sleep_register([info.client, info.subdevice, MEMORY], &mut request)?;
+            Ok(request)
+        });
+        let mut request = match prepared {
+            Ok(request) => request,
+            Err(e) => {
+                ga10x_gsp::error(self.pci, b"sleep self-test: not prepared, skipped (errno)\0", e as u64, 0, 0, 0);
+                return if e == EBUSY { Err(e) } else { Ok(()) };
+            }
+        };
         // SAFETY: `boot_rm` runs with a live GSP; no other reference to it is held across the call.
-        if unsafe { &mut *self.gsp }.sleep_register_heap(info.client, info.subdevice, KEPT) != Ok(0) {
+        if unsafe { &mut *self.gsp }.sleep_register_heap(info.client, info.subdevice, KEPT, &mut request) != Ok(0) {
             // the reply may be what was lost
             let _ = self.rm_free(info.client, info.subdevice, KEPT);
             return Ok(());
@@ -6418,16 +6520,25 @@ pub extern "C" fn nv_rs_ga10x_sleep_quiesce(gpu_id: u32) -> bool {
     }
 }
 
+/// Before the kernel freezes the programs for a sleep: allocates the system memory for [`nv_rs_ga10x_sleep_save`]; after
+/// it: frees what was not used. The caller keeps `gpu_id` bound to the driver.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_reserve(gpu_id: u32, reserve: bool) {
+    use crate::ga10x_scrub::sleep_copy;
+    if reserve { sleep_copy::reserve(gpu_id) } else { sleep_copy::unreserve(gpu_id) }
+}
+
 /// Before a system sleep: saves the video memory of `gpu_id` and GSP-RM's state to system memory. 0: the GPU may lose its
 /// power, and [`nv_rs_ga10x_sleep_restore`] has to follow. Otherwise a negative errno.
 #[cfg(not(test))]
 #[unsafe(no_mangle)]
-pub extern "C" fn nv_rs_ga10x_sleep_save(gpu_id: u32) -> i32 {
+pub extern "C" fn nv_rs_ga10x_sleep_save(gpu_id: u32, hibernate: bool) -> i32 {
     let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
     let Some(g) = get(gpu_id) else {
         return ga10x_gsp::ENODEV;
     };
-    let rc = crate::ga10x_scrub::sleep_copy::sleep(g);
+    let rc = crate::ga10x_scrub::sleep_copy::sleep(g, hibernate);
     if rc == 0 {
         swap_state(gpu_id, ACTIVE, SLEEPING);
     }
@@ -6472,6 +6583,14 @@ pub extern "C" fn nv_rs_ga10x_sleep_end(gpu_id: u32) -> bool {
     true
 }
 
+/// Gives the saved state of a GPU up that does not power on; the GPU stays asleep.
+#[cfg(not(test))]
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_discard(gpu_id: u32) {
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    crate::ga10x_scrub::sleep_copy::discard(gpu_id);
+}
+
 /// Whether `gpu_id` sleeps with its state saved.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_ga10x_asleep(gpu_id: u32) -> bool {
@@ -6499,6 +6618,19 @@ pub extern "C" fn nv_rs_ga10x_gsp_alive(gpu_id: u32) -> bool {
     let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
     // SAFETY: `gsp` is live while the slot is published, which the lock keeps so.
     get(gpu_id).is_some_and(|g| !g.gsp.is_null() && unsafe { (*g.gsp).still_runs() })
+}
+
+/// The clock boosts of the programs on `gpu_id`, which stays on during a system sleep: takes them back (`asleep`), or
+/// asks for them again. A failure is only logged.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_sleep_perf_boosts(gpu_id: u32, asleep: bool) {
+    #[cfg(not(test))]
+    let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
+    match get(gpu_id) {
+        Some(g) if asleep => crate::gsp_route::pause_perf_boosts(g),
+        Some(g) => crate::gsp_route::resume_perf_boosts(g),
+        None => {}
+    }
 }
 
 /// Whether `gpu_id` is published, as [`get`] finds it: false from the moment its end begins (`ENDING`, before its

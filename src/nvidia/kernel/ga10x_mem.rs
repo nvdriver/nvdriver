@@ -22,6 +22,7 @@ use core::ffi::c_void;
 use crate::ga10x::Ga10xGpu;
 use crate::ga10x_gsp::{Bytes, Regs, EINVAL, EIO, ENOMEM, ENOSPC, ETIMEDOUT};
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, VfTlbInvalidate};
+use nv_rs_core::uvm::managed::InvalidateMembar;
 use nv_rs_core::uvm::mmu_v3;
 
 unsafe extern "C" {
@@ -146,12 +147,17 @@ struct VasPageList {
     /// Tables nothing points to any more, still allocated until the GPU's TLB has dropped them
     /// ([`Ga10xMem::retire_detached_tables`]).
     detached: crate::kernel_vec::KernelVec<u64>,
+    /// An unmap cleared a PTE of system memory mapped through the L2 ([`Ga10xMem::unmap4k_range_opt`]), or may have
+    /// ([`Ga10xMem::unsparsify_range`]): the L2 is to be evicted once a TLB invalidate of this VA space completed
+    /// (`Ga10xGpu::settle_unmaps`). One of another VA space does not settle it.
+    l2_stale: bool,
 }
 
 impl VasPageList {
     fn clear_and_deactivate(&mut self) {
         self.pages.clear_and_free();
         self.detached.clear_and_free();
+        self.l2_stale = false;
         self.root = 0;
     }
 }
@@ -293,9 +299,6 @@ pub(crate) struct Ga10xMem {
     pramin_used: core::cell::Cell<bool>,
     /// Where the doorbell page is in BAR1 (MMU format version 3), 0 = nowhere.
     pub bar1_doorbell: u64,
-    /// Turing: client TLB invalidates carry `SYS_MEMBAR` and `ACK_GLOBALLY` (stock divergence SD-24). Set with the
-    /// BAR1 window in [`Self::bar1_identity`]; false (zeroed state) until then.
-    membar_war: bool,
     /// A TU10x / TU11x, GA100, Ada or GB20x GPU: its engines are exposed by NVIDIA's rule (`gsp_split_turing`), not by the
     /// RTX 3090's answers.
     pub ce_class_db: bool,
@@ -310,6 +313,9 @@ pub(crate) struct Ga10xMem {
     pd0_cache: [(u64, u64, u64); 64],
     /// Per-VAS CPU-side table tracking (`root != 0` active slots). Valid all-zero.
     vas_pages: crate::kernel_vec::KernelVec<VasPageList>,
+    /// RM mapped system memory through the L2 (clients have to ask for it), so an MMU v2 unmap looks for such PTEs.
+    /// Never cleared.
+    pub cached_sysmem: bool,
     /// Which `init` of any GPU this allocator is (never 0): a table it handed out goes back only to it.
     pub generation: u32,
     /// Client-heap chunks lent for context buffers ([`SPILL_CHUNK`]). Valid all-zero.
@@ -490,6 +496,7 @@ impl Ga10xMem {
                 root,
                 pages,
                 detached: crate::kernel_vec::KernelVec::new(),
+                l2_stale: false,
             })
             .is_none()
         {
@@ -1826,14 +1833,21 @@ impl Ga10xMem {
         result
     }
 
-    /// TLB invalidate of `pdb` (0 = every PDB), with the Turing membar WAR (stock divergence SD-24).
-    #[inline(never)]
+    /// TLB invalidate of `pdb` (0 = every PDB) that also waits for the accesses in flight: right after any change
+    /// (stock divergence SD-24).
     pub fn tlb_invalidate(&self, pdb: u64) -> Result<(), i32> {
-        let war = self.membar_war;
+        self.tlb_invalidate_with(pdb, InvalidateMembar::Sys)
+    }
+
+    /// [`Self::tlb_invalidate`] with the membar chosen by the caller: `None` only when no translation was removed or
+    /// narrowed since the last invalidate that completed.
+    #[inline(never)]
+    pub fn tlb_invalidate_with(&self, pdb: u64, membar: InvalidateMembar) -> Result<(), i32> {
+        let war = membar == InvalidateMembar::Sys;
         let command = if pdb == 0 {
             VfTlbInvalidate::AllPdbs(war)
         } else if self.zero_fb {
-            VfTlbInvalidate::SysmemPdb(pdb)
+            VfTlbInvalidate::SysmemPdb(pdb, war)
         } else {
             VfTlbInvalidate::VideoPdb(pdb, war)
         };
@@ -1909,7 +1923,6 @@ impl Ga10xMem {
 pub(crate) fn bar1_identity(g: &mut Ga10xGpu) -> Result<(), i32> {
     let kind = fw::Bar1Invalidate::from_boot(g.boot_id());
     g.mem.bar1_invalidate = kind;
-    g.mem.membar_war = kind.membar_war();
     // The last 2 MiB go to the doorbell in version 3 (`kfifoConstructUsermodeMemdescs_GH100`): `vram` is what is left.
     let doorbell_bytes = if g.mem.v3 { fw::BAR1_DOORBELL_SLOT } else { 0 };
     let Some((len, n_pd0, vram)) =
@@ -2615,19 +2628,35 @@ impl Ga10xMem {
     /// Otherwise the GPU may still hold their addresses, so they stay detached until a later call here that follows a
     /// successful invalidation (a sparse reservation or free, an unmap, also of a context buffer, or any DMA map or
     /// unmap through `sync_dma_vas`), or until the VA space is freed (`vas_release`).
+    /// Returns whether an unmap left the L2 to be evicted ([`VasPageList::l2_stale`]), which the caller now does.
     #[inline(never)]
-    pub fn retire_detached_tables(&mut self, root: u64, invalidated: bool) {
+    pub fn retire_detached_tables(&mut self, root: u64, invalidated: bool) -> bool {
         if !invalidated {
-            return;
+            return false;
         }
+        let mut l2_stale = false;
         for idx in 0..self.vas_pages.len() {
             if root != 0 && self.vas_pages.as_slice()[idx].root != root {
                 continue;
             }
+            l2_stale |= core::mem::take(&mut self.vas_pages.as_mut_slice()[idx].l2_stale);
             while let Some(page) = self.vas_pages.as_mut_slice()[idx].detached.pop() {
                 self.free(page, 0x1000);
             }
         }
+        l2_stale
+    }
+
+    /// Marks [`VasPageList::l2_stale`] of `root`.
+    pub fn set_l2_stale(&mut self, root: u64) {
+        if let Some(entry) = self.vas_pages.iter_mut().find(|e| root != 0 && e.root == root) {
+            entry.l2_stale = true;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_l2_stale(&self, root: u64) -> bool {
+        self.vas_pages.iter().any(|e| e.root == root && e.l2_stale)
     }
 
     /// A zeroed table for `root`, recorded in its list. It comes from [`Self::pt_window`] while that has a free page,
@@ -2659,6 +2688,7 @@ impl Ga10xMem {
         let (mut pages, mut detached) = {
             let slot = &mut self.vas_pages.as_mut_slice()[idx];
             slot.root = 0;
+            slot.l2_stale = false;
             (
                 core::mem::replace(&mut slot.pages, crate::kernel_vec::KernelVec::new()),
                 core::mem::replace(&mut slot.detached, crate::kernel_vec::KernelVec::new()),
@@ -3275,6 +3305,8 @@ impl Ga10xMem {
         let mut flags = 1u64 | (2 << 1) | (u64::from(kind) << 56);
         if volatile {
             flags |= 1 << 3;
+        } else {
+            self.cached_sysmem = true;
         }
         if read_only {
             flags |= 1 << 6;
@@ -3450,6 +3482,7 @@ impl Ga10xMem {
         // of these, #2506). The slots of a region are read ahead in blocks: each is visited once and the visit writes
         // only that slot.
         let mut slots = Pd0Slots::new();
+        let mut l2_stale = false;
         while rem > 0 {
             slots.forget();
             let region = rem.min(0x2000_0000 - (cur_va & 0x1fff_ffff));
@@ -3515,6 +3548,13 @@ impl Ga10xMem {
                     let (low, high) = slots.get(self, pd0, idx, ahead);
                     (pd0 + idx * 16, low, high)
                 });
+                // Unlike an unmap, this may clear several mappings, or pages a memory mapper bound anywhere in the range
+                // and left no record of. Reading a whole small page table takes about 384 us (stock divergence SD-108),
+                // so one that is there owes the L2 invalidate unread.
+                if self.cached_sysmem && !l2_stale && slot.is_some_and(|(_, _, high)| self.pde_target(high).is_some()) {
+                    l2_stale = true;
+                    self.set_l2_stale(root);
+                }
                 let released = release && slot.is_some_and(|(entry, low, high)| self.release_slot(root, entry, low, high));
                 if !released {
                     all_released = false;
@@ -3684,6 +3724,8 @@ impl Ga10xMem {
                 .map_err(|_| ENOMEM);
         }
         let (cut_at, end_words) = self.split_unmap_end(root, end, restore_sparse, seen)?;
+        // a caller that has read a slot ([`Self::unsparsify_range`]) has judged it for the L2 too
+        let mut l2_stale = seen.is_some();
         // A cut wrote the end's slot: what the caller read of that slot is stale.
         let seen = seen.filter(|&(at, ..)| cut_at != Some(at));
         let fill_val = if restore_sparse { SPARSE_PTE } else { 0 };
@@ -3780,6 +3822,15 @@ impl Ga10xMem {
                     };
                     if (cur_high >> 1) & 3 != 0 {
                         let small_pt = ((cur_high >> 8) & ((1 << 46) - 1)) << 12;
+                        if self.cached_sysmem && !l2_stale {
+                            // One mapping has one set of attributes, so the first page in each 2 MiB is enough (stock
+                            // divergence SD-25). Valid, a system aperture (2 or 3), not volatile:
+                            // `kmemsysNeedInvalidateGpuCacheOnUnmap_T194`.
+                            l2_stale = self.rd64(small_pt + pt_idx * 8) & 0b1101 == 0b0101;
+                            if l2_stale {
+                                self.set_l2_stale(root);
+                            }
+                        }
                         self.fill_ptes(small_pt, pt_idx, chunk, fill_val);
                     }
                 }
@@ -4189,6 +4240,27 @@ mod tests {
         mem.int_pages = 16;
         assert_eq!(mem.ctx_headroom(), 0x2000);
         mem
+    }
+
+    /// The memory behind a removed translation is freed after the invalidate, so it waits for the accesses in flight on
+    /// every GPU, not on Turing alone (SD-24).
+    #[test]
+    fn tlb_invalidate_waits_for_accesses_in_flight_on_every_gpu() {
+        // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
+        unsafe { fixture_gsp_regs(true) };
+        // SAFETY: an all-zero Ga10xMem is valid.
+        let mut mem = unsafe { core::mem::zeroed::<Ga10xMem>() };
+        for (zero_fb, pdb, command) in [(false, 0, 0xc3), (false, 0x1000, 0xc1), (true, 0x1000, 0xc1)] {
+            mem.zero_fb = zero_fb;
+            mem.tlb_invalidate(pdb).unwrap();
+            // the fixture completes the invalidate: the trigger bit is clear again
+            assert_eq!(mem.regs.rd(fw::VF_MMU_INVALIDATE), command);
+            // after a pure map: neither SYS_MEMBAR nor ACK_GLOBALLY
+            mem.tlb_invalidate_with(pdb, InvalidateMembar::None).unwrap();
+            assert_eq!(mem.regs.rd(fw::VF_MMU_INVALIDATE), command & 0x3f);
+        }
+        // SAFETY: as above.
+        unsafe { fixture_gsp_regs(false) };
     }
 
     #[test]
@@ -5476,12 +5548,12 @@ mod tests {
                     (f, small + block * 16 * 8 - floor, 32),
                     // stock `kbusFlushSingle_GV100`: one read through the window the writes went through
                     (r, 0, first),
-                    // stock `kgmmuInvalidateTlb_GM107`: wait for none pending, PDB, upper PDB, trigger, wait
+                    // stock `kgmmuInvalidateTlb_GM107`: wait for none pending, PDB, upper PDB, trigger with the membar, wait
                     (b'r', invalidate, 0),
                     (b'w', invalidate - 0x10, ((root >> 12) as u32) << 4),
                     (b'w', invalidate - 0xc, 0),
-                    (b'w', invalidate, 0x8000_0001),
-                    (b'r', invalidate, 1),
+                    (b'w', invalidate, 0x8000_00c1),
+                    (b'r', invalidate, 0xc1),
                 ]
             );
             for va in [a, a + 0x1000, a + 0x2000, a + 0xf000] {
