@@ -1238,30 +1238,38 @@ fn read_pbdma_faulting_ctx(io: &mut impl RegisterIo, p: u32) -> Result<u32, NvSt
     }
 }
 
-/// Replaces the method in slot 0 of PBDMA `p` with a NOP when `intr0` says that this method failed.
+/// Returns the `PPBDMA_INTR_0` bits requiring slot 0 of PBDMA `p` to be replaced with a NOP
+/// before acknowledging the interrupt.
 ///
 /// GV100 `dev_pbdma.ref`, `METHOD`: changing the method to a NOP and clearing the interrupt lets the
 /// PBDMA continue. Stock does this before it clears the interrupt: `_nv028254rm` for `METHOD` and
 /// `SEMAPHORE` on GM107 to GV100, only if it finds the channel (`has_channel`), and `_nv028215rm` for
 /// `CLEAR_FAULTED_ERROR` on GV100 only.
-fn drop_failed_pbdma_method(
+fn failed_pbdma_method_mask(
     io: &mut impl RegisterIo,
-    p: u32,
     intr0: u32,
     has_channel: bool,
-) -> Result<(), NvStatus> {
-    if crate::gpu::bar0_poll::is_pri_fault_word(intr0) {
-        return Ok(());
+) -> Result<u32, NvStatus> {
+    if is_pri_fault_word(intr0) {
+        return Ok(0);
     }
-    let failed = (has_channel && (intr0 & PPBDMA_INTR_0_METHOD_OR_SEMAPHORE) != 0)
-        || ((intr0 & PPBDMA_INTR_0_CLEAR_FAULTED_ERROR) != 0
-            && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0)?, 0).boot0_arch
-                == 0x140);
-    if failed {
-        let method = PPBDMA_METHOD0_BASE + p * PPBDMA_STRIDE;
-        io.write32(method, PPBDMA_METHOD_NOP)?;
-        io.write32(method + 4, 0)?;
+    let mut mask = if has_channel {
+        intr0 & PPBDMA_INTR_0_METHOD_OR_SEMAPHORE
+    } else {
+        0
+    };
+    if (intr0 & PPBDMA_INTR_0_CLEAR_FAULTED_ERROR) != 0
+        && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0)?, 0).boot0_arch == 0x140
+    {
+        mask |= PPBDMA_INTR_0_CLEAR_FAULTED_ERROR;
     }
+    Ok(mask)
+}
+
+fn write_pbdma_slot0_nop(io: &mut impl RegisterIo, p: u32) -> Result<(), NvStatus> {
+    let method = PPBDMA_METHOD0_BASE + p * PPBDMA_STRIDE;
+    io.write32(method, PPBDMA_METHOD_NOP)?;
+    io.write32(method + 4, 0)?;
     Ok(())
 }
 
@@ -1269,8 +1277,8 @@ fn drop_failed_pbdma_method(
 /// `StormGuardedServicer` drain and the synchronous active-poll path (`clear_pfifo_pbdma_intrs`):
 /// - When `capture_fatal` is `true` and fatal bits (`i0 & !DEVICE` or `i1`) are pending,
 ///   enforces `sink.can_accept()` backpressure before clearing, captures the frozen channel
-///   context BEFORE W1C, replaces failed slot-0 methods with NOP (`drop_failed_pbdma_method`),
-///   and forwards Xid 32 to `sink` before propagating any clear write error.
+///   context BEFORE W1C, replaces failed slot-0 methods with NOP before acknowledging those
+///   failed-method bits, and forwards Xid 32 to `sink` before propagating any clear write error.
 /// - Benign `PPBDMA_INTR_0_DEVICE` SW-method interrupts always run `service_pbdma_device_methods`
 ///   independently of fatal-record capacity.
 pub fn service_pbdma_intr_with_sink(
@@ -1339,11 +1347,33 @@ pub fn service_pbdma_intr_with_sink(
             }
         }
     }
+    // Keep the summary's fatal `INTR_0` bits even if slot-0 NOP replacement fails
+    // below and holds those bits pending in hardware for a retry.
+    let summary_i0 = i0_clear;
+    let mut w_err: Option<NvStatus> = None;
+    match failed_pbdma_method_mask(io, i0_clear, pbdma_ctx != 0) {
+        Ok(0) => {}
+        Ok(drop_mask) => {
+            if device_incomplete || device_err.is_some() {
+                // `service_pbdma_device_methods` could not finish inspecting slots 0..3:
+                // do not write `PPBDMA_METHOD_NOP` to slot 0 (which would cause a retry's
+                // slot-0 NOP fast-path to skip pending SW methods in slots 1..3), and keep
+                // the failed-method interrupt bits pending until replacement succeeds.
+                i0_clear &= !drop_mask;
+            } else if let Err(e) = write_pbdma_slot0_nop(io, p) {
+                // Keep affected failed-method bits pending until slot 0 replacement succeeds.
+                i0_clear &= !drop_mask;
+                w_err.get_or_insert(e);
+            }
+        }
+        Err(e) => {
+            i0_clear &= !(PPBDMA_INTR_0_METHOD_OR_SEMAPHORE | PPBDMA_INTR_0_CLEAR_FAULTED_ERROR);
+            w_err.get_or_insert(e);
+        }
+    }
     if i0_clear != 0 || valid_i1 != 0 {
         outcome.pbdma_id_mask |= 1u32 << p;
     }
-    let mut w_err: Option<NvStatus> =
-        drop_failed_pbdma_method(io, p, i0_clear, pbdma_ctx != 0).err();
     if i0_clear != 0 {
         outcome.pbdma_intr0 |= i0_clear;
         if let Err(e) = io.write32(reg0, i0_clear) {
@@ -1360,7 +1390,7 @@ pub fn service_pbdma_intr_with_sink(
         // Forward fatal PBDMA fault BEFORE propagating any late clear
         // error so an earlier `INTR_0` W1C cannot lose the Xid 32 record.
         let summary = PgraphExceptionSummary {
-            exception: i0_clear,
+            exception: summary_i0,
             gpc_detail: valid_i1,
             warp_esr: 1u32 << p,
             current_ctx: pbdma_ctx,
@@ -6078,5 +6108,147 @@ mod tests {
             gpu.pfifo_reads, 2,
             "failed PFIFO recheck must not be re-polled on loop retry"
         );
+    }
+
+    struct PbdmaMethodTestSink(std::vec::Vec<(PgraphExceptionSummary, u32)>);
+
+    impl FatalFaultSink for PbdmaMethodTestSink {
+        fn can_accept(&mut self) -> bool {
+            true
+        }
+        fn record(&mut self, summary: PgraphExceptionSummary, xid_code: u32) {
+            self.0.push((summary, xid_code));
+        }
+    }
+
+    #[test]
+    fn failed_device_selection_defers_slot0_nop_so_retry_clears_higher_slots() {
+        const METHOD_BIT: u32 = 0x0020_0000;
+        struct UnreadableSlot2Once {
+            inner: FakeGpu,
+            fail_slot2: bool,
+        }
+        impl RegisterIo for UnreadableSlot2Once {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if self.fail_slot2 && offset == PPBDMA_METHOD0_BASE + 2 * PPBDMA_METHOD_SLOT_STRIDE
+                {
+                    self.fail_slot2 = false;
+                    return Ok(u32::MAX);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut io = UnreadableSlot2Once {
+            inner: FakeGpu::new(),
+            fail_slot2: true,
+        };
+        io.inner.set(PFIFO_PBDMA_STATUS_INST_BASE, 0x8001_2345);
+        // Slot 0 has a valid method; slot 1 has a subch>4 SW method that must not be skipped on retry.
+        io.inner.set(PPBDMA_METHOD0_BASE, 0x8000_0100);
+        io.inner.set(PPBDMA_METHOD0_BASE + 4, 0x1111_2222);
+        io.inner
+            .set(PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE, 0x8005_0100);
+        io.inner.set(
+            PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE + 4,
+            0x3333_4444,
+        );
+        io.inner
+            .set(PPBDMA_INTR_0_BASE, PPBDMA_INTR_0_DEVICE | METHOD_BIT);
+
+        let mut outcome = ServiceOutcome::default();
+        let mut sink = PbdmaMethodTestSink(std::vec::Vec::new());
+        let step = service_pbdma_intr_with_sink(&mut io, 0, &mut outcome, &mut sink, true)
+            .expect("unreadable slot 2 returns DeviceIncomplete, not hard Err");
+        assert_eq!(step, PbdmaServiceStep::DeviceIncomplete);
+        // Slot 0 must NOT have been overwritten with NOP while slot 1 was still pending.
+        assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE), 0x8000_0100);
+        assert_eq!(
+            io.inner
+                .get(PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE),
+            0x8005_0100
+        );
+        // Both DEVICE and METHOD remain pending until retry completes slot inspection & replacement.
+        assert_eq!(
+            io.inner.get(PPBDMA_INTR_0_BASE),
+            PPBDMA_INTR_0_DEVICE | METHOD_BIT
+        );
+        assert_eq!(sink.0.len(), 1);
+        assert_eq!(sink.0[0].0.exception, METHOD_BIT);
+
+        // Retry now reads all 4 slots cleanly: clears slot 1 SW method AND drops slot 0, then acks both.
+        let mut retry_out = ServiceOutcome::default();
+        let step2 = service_pbdma_intr_with_sink(&mut io, 0, &mut retry_out, &mut sink, true)
+            .expect("retry succeeds");
+        assert_eq!(step2, PbdmaServiceStep::Serviced);
+        assert_eq!(
+            io.inner
+                .get(PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE),
+            PPBDMA_METHOD_NOP
+        );
+        assert_eq!(
+            io.inner
+                .get(PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE + 4),
+            0
+        );
+        assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE), PPBDMA_METHOD_NOP);
+        assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE + 4), 0);
+        assert_eq!(io.inner.get(PPBDMA_INTR_0_BASE), 0);
+    }
+
+    #[test]
+    fn failed_slot0_nop_write_keeps_failed_method_interrupt_pending_while_recording_xid32() {
+        const METHOD_BIT: u32 = 0x0020_0000;
+        const INDEPENDENT_BIT: u32 = 0x0000_0008;
+        struct FailSlot0Write {
+            inner: FakeGpu,
+            fail_write: bool,
+        }
+        impl RegisterIo for FailSlot0Write {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if self.fail_write && offset == PPBDMA_METHOD0_BASE {
+                    self.fail_write = false;
+                    return Err(NvStatus(0x40));
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut io = FailSlot0Write {
+            inner: FakeGpu::new(),
+            fail_write: true,
+        };
+        io.inner.set(PFIFO_PBDMA_STATUS_INST_BASE, 0x8002_3456);
+        io.inner.set(PPBDMA_METHOD0_BASE, 0x8000_0200);
+        io.inner
+            .set(PPBDMA_INTR_0_BASE, METHOD_BIT | INDEPENDENT_BIT);
+
+        let mut outcome = ServiceOutcome::default();
+        let mut sink = PbdmaMethodTestSink(std::vec::Vec::new());
+        let err = service_pbdma_intr_with_sink(&mut io, 0, &mut outcome, &mut sink, true)
+            .expect_err("slot-0 NOP write error must propagate");
+        assert_eq!(err, NvStatus(0x40));
+        // Independent bit was acknowledged, but METHOD stayed pending for retry.
+        assert_eq!(io.inner.get(PPBDMA_INTR_0_BASE), METHOD_BIT);
+        assert_eq!(outcome.pbdma_intr0, INDEPENDENT_BIT);
+        // Fatal Xid 32 was still captured with the full fatal INTR_0 mask.
+        assert_eq!(sink.0.len(), 1);
+        assert_eq!(sink.0[0].1, XID_PBDMA_ERROR);
+        assert_eq!(sink.0[0].0.exception, METHOD_BIT | INDEPENDENT_BIT);
+
+        // Retry succeeds: drops slot 0 and clears METHOD.
+        let mut retry_out = ServiceOutcome::default();
+        let step2 = service_pbdma_intr_with_sink(&mut io, 0, &mut retry_out, &mut sink, true)
+            .expect("retry drops slot 0 and clears METHOD");
+        assert_eq!(step2, PbdmaServiceStep::Serviced);
+        assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE), PPBDMA_METHOD_NOP);
+        assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE + 4), 0);
+        assert_eq!(io.inner.get(PPBDMA_INTR_0_BASE), 0);
     }
 }

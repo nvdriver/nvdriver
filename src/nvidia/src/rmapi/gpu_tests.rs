@@ -3027,7 +3027,8 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
             .map(|index| node.gpu_attach_register(0, index))
             .collect();
         for (index, &register) in read.iter().enumerate() {
-            if index == super::node::ATTACH_VGX_FUSE && boot == 0x1400_00a1 {
+            // Only GV100 has the Titan fuse.
+            if index == ATTACH_REGISTERS.len() - 1 && boot != 0x1400_00a1 {
                 assert_eq!(register, None);
                 continue;
             }
@@ -3071,11 +3072,11 @@ fn attach_temperature_comes_from_the_chips_die_sensor() {
     assert_eq!(attach(0x1170_00a2, 0xbadf_5040), 0);
     assert_eq!(attach(0x1170_00a2, 0x0000_1f08), 0);
     assert_eq!(attach(0x1400_00a1, 0), 0);
-    // Only a failed temperature read leaves the rest of the snapshot publishable.
+    // Only a failed read of the temperature or of a branding register leaves the rest of the snapshot publishable.
     for index in 0..ATTACH_REGISTERS.len() {
         assert_eq!(
             attach_register_optional(index),
-            index == ATTACH_TEMPERATURE || index == super::node::ATTACH_VGX_FUSE
+            index == ATTACH_TEMPERATURE || index >= super::node::ATTACH_VGX_FUSE
         );
     }
     assert_eq!(ATTACH_REGISTERS[ATTACH_TEMPERATURE], I2CS_SENSOR);
@@ -14441,6 +14442,107 @@ fn power_limit_is_taken_only_where_a_governor_runs() {
     assert_eq!(ask(&mut v100, 0xfd, u32::MAX), (0x56, 200_000, 200_000));
     v100.facts().vbios_pwr_limits_not_tgp = false;
     assert_eq!(ask(&mut v100, 0xfd, u32::MAX), (0, 300_000, 0));
+}
+
+/// A board whose VBIOS names no power limit: the replies of stock 580.178.04, run offline with
+/// two Fermi VBIOS images: one has no power policy table, one has a version 0x10 table [E].
+#[test]
+fn a_board_without_a_power_limit_reports_none() {
+    const INFO: u32 = CMD_PMGR_PWR_POLICY_GET_INFO;
+    const CONTROL: u32 = CMD_PMGR_PWR_POLICY_GET_CONTROL;
+    for (boot0, pci) in [(0x1170_00a2, 0x139b_10de), (0x1370_00a1, 0x1c82_10de)] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        // Not read, or the read failed: the fallback limits stay.
+        let mut info = std::vec![0u8; 8620];
+        assert_eq!(sub.control(INFO, &mut info), 0);
+        assert_eq!(word(&info, 0x3f4), 300_000);
+
+        let gpus = &mut sub.node.gpus;
+        gpus.facts_mut(Gp100Subdevice::GPU_ID)
+            .unwrap()
+            .vbios_no_pwr_limit = true;
+        let mut info = std::vec![0xa5u8; 8620];
+        assert_eq!(sub.control(INFO, &mut info), 0);
+        let mut expected = std::vec![0u8; 8620];
+        expected[0x28..0x2b].fill(0xff);
+        expected[0x44..0x57].fill(0xff);
+        for off in [0x215c, 0x2164, 0x216c, 0x2174] {
+            expected[off] = 0xff;
+        }
+        expected[0x217c..0x2180].copy_from_slice(&0x7fff_ffffu32.to_le_bytes());
+        assert_eq!(info, expected);
+        let mut control = std::vec![0xa5u8; 4432];
+        assert_eq!(sub.control(CONTROL, &mut control), 0);
+        expected[..4432].fill(0);
+        expected[0x0c] = 0xff;
+        assert_eq!(control, expected[..4432]);
+
+        for (cmd, size) in [
+            (CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET, 8),
+            (CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT, 12),
+            (CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET, 12),
+        ] {
+            for index in [0u8, 1, 3, 0x13, 0xff] {
+                let mut params = std::vec![0xa5u8; size];
+                params[0] = index;
+                let sent = params.clone();
+                assert_eq!(sub.control(cmd, &mut params), status::NOT_SUPPORTED.0);
+                assert_eq!(params, sent);
+            }
+        }
+        assert_eq!(sub.facts().power_limit_request_mw, 0);
+        for (cmd, size) in [(INFO, 8620), (CONTROL, 4432)] {
+            let mut short = std::vec![0xa5u8; size - 1];
+            assert_eq!(
+                crate::rmapi::nvml_ctrl::pmgr_pwr_policy_without_limit(cmd, &mut short),
+                status::INVALID_PARAM_STRUCT
+            );
+            assert!(short.iter().all(|&b| b == 0xa5));
+        }
+    }
+}
+
+/// Both reasons to refuse `nvidia-smi -pl`, no policy in the VBIOS (SD-163) and no governor (SD-155), on a
+/// GTX 1080. Each one is enough. The queries follow the VBIOS only, and a refused request changes nothing.
+#[test]
+fn a_board_without_a_policy_and_a_governor_refuses_a_power_limit() {
+    let ask = |sub: &mut Gp100Subdevice, cmd: u32, mw: u32| {
+        let mut params = std::vec![1, 0xfe, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        params[4..8].copy_from_slice(&mw.to_le_bytes());
+        let sent = params.clone();
+        let status = sub.control(cmd, &mut params);
+        (status, (params != sent).then(|| word(&params, 4)))
+    };
+    let state = |sub: &mut Gp100Subdevice| {
+        let mut info = std::vec![0u8; 8620];
+        assert_eq!(sub.control(CMD_PMGR_PWR_POLICY_GET_INFO, &mut info), 0);
+        let facts = sub.facts();
+        let stored = (facts.power_limit_mw, facts.power_limit_request_mw);
+        let get = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_GET_CLIENT;
+        // NVML has a limit if one of these policy indices is not 0xff.
+        let no_index = [0x28, 0x2a, 0x47].iter().all(|&at| info[at] == 0xff);
+        (no_index, ask(sub, get, 0), stored)
+    };
+    let with_limit = (false, (0, Some(300_000)), (300_000, 0));
+    let without_limit = (true, (0x56, None), (300_000, 0));
+    // The last row does not occur: it stands for a chip with a governor, which must still refuse.
+    for (boot0, pci, no_policy, governor, expected) in [
+        (0x1340_00a1, 0x1b80_10de, false, false, with_limit),
+        (0x1340_00a1, 0x1b80_10de, true, false, without_limit),
+        (0x1400_00a1, 0x1db5_10de, true, true, without_limit),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        sub.facts().vbios_no_pwr_limit = no_policy;
+        sub.facts().gv100_gr_static_info_loaded = governor;
+        assert_eq!(sub.facts().has_power_governor(), governor);
+        assert_eq!(state(&mut sub), expected);
+        // In the range of the fallback, outside it, and the reset.
+        for mw in [200_000, 1, u32::MAX] {
+            let set = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
+            assert_eq!(ask(&mut sub, set, mw), (0x56, None), "{mw}");
+            assert_eq!(state(&mut sub), expected, "{mw}");
+        }
+    }
 }
 
 /// The control prologue's flag checks (`_nv056312rm` -> `_nv054096rm`) on the native path, for
@@ -31294,6 +31396,104 @@ fn gp106_graphics_caps_match_stock_in_all_three_layouts() {
             assert_eq!(populated[0x28], 1);
         }
     }
+}
+
+/// `NV0080_CTRL_CMD_GPU_GET_BRAND_CAPS` (0x00800294). The answers of the first table come from 580.178.04 (`_nv030821rm`,
+/// then the control), run offline in worlds of a GM107, a GP102 and a GV100 with these ids and register words. The words of
+/// the GTX 750 Ti (without 0x22400 and 0x214f8, which stock does not read there) and of the V100 1db5 are recorded; the
+/// others are set. The GM200 row was not run: its answer follows from reading `_nv031104rm`.
+#[test]
+fn brand_caps_follow_the_device_id_and_the_branding_registers() {
+    use super::node::ATTACH_REGISTERS;
+    const GM107: u32 = 0x1170_00a2;
+    const GM200: u32 = 0x1200_00a1;
+    const GP102: u32 = 0x1320_00a1;
+    const GV100: u32 = 0x1400_00a1;
+    const Q: u32 = 0x1_0000;
+    let ask = |boot: u32, device: u32, subsystem: u32, words: [u32; 4]| {
+        let (mut node, call, owner, handle, _) = pre_gsp_caps_node(boot, device << 16 | 0x10de);
+        let facts = node.gpus.facts_mut(0xb300).unwrap();
+        facts.pci_subsystem_id = subsystem << 16 | 0x10de;
+        // By address, so that a register which the attach does not read gives no value.
+        let values = ATTACH_REGISTERS.map(|register| match register {
+            0x2_1510 => words[0],
+            0x2_14f8 => words[1],
+            0x2_2400 => words[2],
+            0x2_1ed4 => words[3],
+            _ => 0,
+        });
+        node.gpu_attach_registers(0, &values).unwrap();
+        let mut params = [0xcc; 4];
+        let mut engine = super::channel::NoEngine;
+        let handles = [owner, handle];
+        let status = capability_control(
+            &mut node,
+            &mut engine,
+            &call,
+            handles,
+            0x80_0294,
+            &mut params,
+            &mut [],
+        );
+        assert_eq!(status, status::OK.0);
+        word(&params, 0)
+    };
+    // Chip, device id, subsystem id, the words of 0x21510, 0x214f8, 0x22400 and 0x21ed4, and the answer.
+    for (name, boot, device, subsystem, words, expected) in [
+        ("GTX 750 Ti", GM107, 0x1380, 0x3751, [0, 0, 0, 0], 0),
+        (
+            "GeForce id, bits set",
+            GM107,
+            0x1380,
+            0x3751,
+            [0, 1, Q, 0],
+            0,
+        ),
+        ("Quadro K2200", GM107, 0x13ba, 0x1097, [0, 0, Q, 0], 1),
+        (
+            "Quadro id, bit clear",
+            GM107,
+            0x13ba,
+            0x1097,
+            [0, 0, 0, 0],
+            0,
+        ),
+        ("NVS 810", GM107, 0x13b9, 0x110b, [0, 1, Q, 0], 2),
+        ("Tesla M10", GM107, 0x13bd, 0x1160, [1, 0, Q, 0], 1),
+        ("GTX TITAN X", GM200, 0x17c2, 0x1132, [0, 0, 0, 0], 0),
+        ("GTX 1080 Ti", GP102, 0x1b06, 0x120f, [0, 0, 0, 0], 0),
+        ("TITAN X", GP102, 0x1b00, 0x119a, [0, 0, 0, 0], 4),
+        ("TITAN Xp", GP102, 0x1b02, 0x11df, [0, 0, 0, 0], 4),
+        ("Quadro P6000", GP102, 0x1b30, 0x11a0, [0, 0, Q, 0], 1),
+        ("Tesla P40", GP102, 0x1b38, 0x11d9, [1, 0, Q, 0], 0),
+        ("TITAN V", GV100, 0x1d81, 0x1218, [0, 0, 0, 1], 4),
+        ("Quadro GV100", GV100, 0x1dba, 0x121a, [0, 0, Q, 0], 1),
+        ("Tesla V100", GV100, 0x1db5, 0x1249, [1, 0, Q, 0], 1),
+        (
+            "Tesla V100, bit clear",
+            GV100,
+            0x1db5,
+            0x1249,
+            [1, 0, 0, 0],
+            0,
+        ),
+        ("Tesla V100S", GV100, 0x1df6, 0x13d6, [1, 0, Q, 0], 1),
+    ] {
+        assert_eq!(ask(boot, device, subsystem, words), expected, "{name}");
+    }
+    // Not from stock: a word that could not be read gives no bit (stock divergence SD-165). A Pascal Titan needs no word.
+    for bad in [u32::MAX, 0xbadf_5040] {
+        assert_eq!(ask(GM107, 0x13ba, 0x1097, [bad, 0, Q, 0]), 0);
+        assert_eq!(ask(GM107, 0x13ba, 0x1097, [0, bad, Q, 0]), 0);
+        assert_eq!(ask(GM107, 0x13ba, 0x1097, [0, 0, bad, 0]), 0);
+        assert_eq!(ask(GV100, 0x1d81, 0x1218, [0, 0, 0, bad]), 0);
+        assert_eq!(ask(GP102, 0x1b02, 0x11df, [bad; 4]), 4);
+        // A listed Tesla does not need the word of 0x21510.
+        assert_eq!(ask(GV100, 0x1db5, 0x1249, [bad, 0, Q, 0]), 1);
+    }
+    // A Kepler (Quadro K5000) and a GPU with GSP-RM (Quadro RTX 6000) get no bit from these words.
+    assert_eq!(ask(0x0e40_40a2, 0x11ba, 0x0965, [0, 0, Q, 0]), 0);
+    assert_eq!(ask(0x1620_00a1, 0x1e30, 0x129e, [0, 0, Q, 0]), 0);
 }
 
 /// Byte 18 bit 7 is bIsVgx in 580.178.04 `_nv032908rm`, populated from BAR0 0x21510 bit 0

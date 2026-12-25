@@ -3709,7 +3709,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 crate::irq::retry_deferred_cold_irq_closes_for_pci(lease.pci_token())?;
-                let (_pci_token, _irq) = {
+                let (pci_token, irq) = {
                     let mut guard = lease.lock_register_io()?;
                     let pci_token = guard.pci_token();
                     device_software::admit_cold_irq(&lease, &mut guard)?;
@@ -3721,9 +3721,9 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     (pci_token, irq)
                 };
                 #[cfg(nv_rs_edu_guest)]
-                let _ = pci_token;
+                let _ = (pci_token, irq);
                 #[cfg(not(nv_rs_edu_guest))]
-                let _irq_pub = PublishedColdIrq::new(_pci_token, _irq);
+                let _irq_pub = PublishedColdIrq::new(pci_token, irq);
                 runtime_threads::with(|registry| {
                     let mut services = ThreadServices::new(UnavailableDiagnostics);
                     let mut current = registry

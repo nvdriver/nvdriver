@@ -19,6 +19,8 @@ use crate::ga10x_objects::{self as objs, SysPool};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gv100_ce_scrub::{self as ce, MAX_PUSH_DWORDS};
 
+pub(crate) mod sleep_copy;
+
 const STATE_UNINIT: u8 = 0;
 const STATE_ACTIVE: u8 = 1;
 const STATE_FAILED: u8 = 2;
@@ -127,6 +129,11 @@ pub(crate) struct CeScrubber {
 }
 
 impl CeScrubber {
+    /// The instance block and USERD.
+    pub(crate) fn sleep_pages(&self) -> (u64, u64) {
+        (self.inst_pa, self.userd_pa)
+    }
+
     /// Releases the coherent ring DMA buffer after `gsp.fini()` confirms GSP-RM and falcons
     /// are stopped (covers the rare case where an earlier `rm_free` failed during runtime).
     #[inline(never)]
@@ -1527,24 +1534,9 @@ mod tests {
         fn fixture_pci_create() -> *mut c_void;
         fn fixture_pci_close(pci: *mut c_void) -> i32;
         fn fixture_gsp_regs(on: bool);
-        fn fixture_access_count() -> u32;
-        fn fixture_access(i: u32, kind: *mut u32, offset: *mut u64, value: *mut u32) -> bool;
     }
 
-    /// The fixture's accesses since it was last switched on: (kind, offset, value), kind `r`/`w` for BAR0, `W`/`R` for
-    /// the BAR1 window at its window offset.
-    fn accesses() -> std::vec::Vec<(u8, u64, u32)> {
-        // SAFETY: a read of the fixture's access count; the kernel-unit tests that use the fixture hold its lock.
-        let n = unsafe { fixture_access_count() };
-        (0..n)
-            .map(|i| {
-                let (mut kind, mut offset, mut value) = (0u32, 0u64, 0u32);
-                // SAFETY: `i` is below the count and the out-pointers are live locals.
-                assert!(unsafe { fixture_access(i, &mut kind, &mut offset, &mut value) }, "access {i} logged");
-                (kind as u8, offset, value)
-            })
-            .collect()
-    }
+    use crate::ga10x_mem::fixture_log::accesses;
 
     /// Each submit's bus accesses after the pushbuffer and GPFIFO entry (system memory, not on the bus): on Ampere with
     /// USERD in the BAR1 window, `GP_PUT` through the window and the doorbell, nothing read (stock
