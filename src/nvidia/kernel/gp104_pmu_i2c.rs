@@ -638,7 +638,7 @@ pub(crate) fn is_wpr_unlocked(region: acr_wpr_region::Region) -> bool {
 
 /// Classification of the WPR1 region observed before a session starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExistingWpr {
+pub(crate) enum ExistingWpr {
     /// No WPR1 loaded: safe to upload our own image.
     Unlocked,
     /// Locked WPR1 that this driver acquired and still owes a release for.
@@ -648,7 +648,7 @@ enum ExistingWpr {
     ForeignLocked,
 }
 
-fn classify_existing_wpr(
+pub(crate) fn classify_existing_wpr(
     region: acr_wpr_region::Region,
     rec: crate::gpu::Gp104PmuI2cRecovery,
 ) -> ExistingWpr {
@@ -706,21 +706,14 @@ pub(crate) fn reconcile_recovery_with_gp106_fw(
         };
         match acr_wpr_region::read_region(&mut acr_io, 1) {
             Ok(Ok(r1)) if is_wpr_unlocked(r1) => {
-                rec.set_wpr_obligation(false);
-                guard.set_gp104_pmu_i2c_recovery(rec);
-                drop(guard);
-                lease.release_gp104_recovery_if_clean();
+                crate::gp106_acr_boot::clear_wpr1_obligation_and_release(guard, lease);
                 return Ok(());
             }
             Ok(Ok(_)) if owned_obligation => {
                 if let Some(fw) = gp106_fw {
                     match crate::gp106_acr_boot::unload_wpr1_with_fw(&mut guard, fw) {
                         Ok(true) => {
-                            let mut rec = guard.gp104_pmu_i2c_recovery();
-                            rec.set_wpr_obligation(false);
-                            guard.set_gp104_pmu_i2c_recovery(rec);
-                            drop(guard);
-                            lease.release_gp104_recovery_if_clean();
+                            crate::gp106_acr_boot::clear_wpr1_obligation_and_release(guard, lease);
                             return Ok(());
                         }
                         Err(err) if guard.gp104_pmu_i2c_recovery().pmu_unresolved() => {
@@ -732,7 +725,7 @@ pub(crate) fn reconcile_recovery_with_gp106_fw(
                         _ => {}
                     }
                 }
-                let fuse = guard.read(flcn::REG_10AC08).unwrap_or(0);
+                let fuse = crate::gp106_acr_boot::read_checked_fuse_word(&mut guard)?;
                 (true, rec.sec2_root, fuse)
             }
             Ok(Ok(_)) => {
@@ -821,6 +814,7 @@ fn reconcile_non_wpr_under_guard(guard: &mut LockedGpuRegisters) -> Result<(), i
         rec.set_pmu_unresolved(false);
         guard.set_gp104_pmu_i2c_recovery(rec);
     }
+    crate::gp106_acr_boot::reconcile_stage1_nvdec_under_guard(guard)?;
     crate::gp106_acr_boot::reconcile_stage1_sec2_under_guard(guard)?;
     Ok(())
 }
@@ -2471,6 +2465,7 @@ mod tests {
             fn fixture_gp104_set_pramin_window(win: u32, fail_write: bool, fail_at: u32);
             fn fixture_gp104_pramin_window() -> u32;
             fn fixture_gp104_set_wpr_words(i0: u32, i1: u32, i2: u32, i3: u32);
+            fn fixture_gp104_set_fuse_word(word: u32, fail: bool);
             fn fixture_gp104_reset_counters();
             fn fixture_gp104_carve_writes_count() -> u32;
             fn fixture_gp104_unmaps_count() -> u32;
@@ -4191,10 +4186,25 @@ mod tests {
                 assert!(lease.gp104_pmu_i2c_recovery().wpr_owned());
                 assert!(lease.gp104_pmu_i2c_recovery().wpr_unresolved());
 
-                // Next start's recovery reconciliation sees the retained Stage 1 WPR1
-                // obligation with WPR1 still locked and fails closed instead of falling back.
+                // Packed-unload recovery fallback must reject PRI-fault words (`0xbadf....`,
+                // `u32::MAX`) and register read errors on `REG_10AC08` with `-EIO` (`-5`)
+                // before reaching the missing-pack `-ENOENT` (`-2`) fallback path.
                 let missing_pack: Result<LoadedPack, crate::firmware_pack::Error> =
                     Err(crate::firmware_pack::Error::Request(-2));
+                for &(fuse_word, fail_read) in &[(0xbadf_0000, false), (u32::MAX, false), (0, true)]
+                {
+                    fixture_gp104_set_fuse_word(fuse_word, fail_read);
+                    assert_eq!(
+                        reconcile_recovery_with_gp106_fw(&lease, Some(&missing_pack), None),
+                        Err(-5)
+                    );
+                    assert!(lease.gp104_pmu_i2c_recovery().wpr_owned());
+                }
+                fixture_gp104_set_fuse_word(0, false);
+
+                // Next start's recovery reconciliation sees the retained Stage 1 WPR1
+                // obligation with WPR1 still locked and a valid fuse word, failing closed
+                // on the missing unload pack instead of falling back.
                 assert_eq!(
                     reconcile_recovery_with_gp106_fw(&lease, Some(&missing_pack), None),
                     Err(-2)

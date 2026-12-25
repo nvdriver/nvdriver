@@ -132,6 +132,10 @@ impl Gp104PmuI2cRecovery {
     /// GP106 Stage 1 started SEC2 HS ACR and has not yet confirmed SEC2 halted
     /// and exited HS mode. Blocks any WPR1 unload until SEC2 stop is confirmed.
     const STAGE1_SEC2_UNRESOLVED: u32 = 1 << 16;
+    /// GP106 Stage 1 started NVDEC HS VPR scrubber and has not yet confirmed
+    /// NVDEC halted and exited HS mode. Blocks retry/unload until NVDEC stop
+    /// is confirmed.
+    const STAGE1_NVDEC_UNRESOLVED: u32 = 1 << 17;
 
     #[inline(always)]
     const fn flag(self, bit: u32) -> bool {
@@ -155,7 +159,8 @@ impl Gp104PmuI2cRecovery {
                 | Self::PRAMIN_VALID
                 | Self::SEC2_PRESENT
                 | Self::DMA_RETAINED
-                | Self::STAGE1_SEC2_UNRESOLVED)
+                | Self::STAGE1_SEC2_UNRESOLVED
+                | Self::STAGE1_NVDEC_UNRESOLVED)
             == 0
     }
 
@@ -217,6 +222,14 @@ impl Gp104PmuI2cRecovery {
 
     pub(crate) fn set_stage1_sec2_unresolved(&mut self, value: bool) {
         self.set_flag(Self::STAGE1_SEC2_UNRESOLVED, value);
+    }
+
+    pub(crate) const fn stage1_nvdec_unresolved(self) -> bool {
+        self.flag(Self::STAGE1_NVDEC_UNRESOLVED)
+    }
+
+    pub(crate) fn set_stage1_nvdec_unresolved(&mut self, value: bool) {
+        self.set_flag(Self::STAGE1_NVDEC_UNRESOLVED, value);
     }
 
     pub(crate) const fn pramin_restore(self) -> Option<u64> {

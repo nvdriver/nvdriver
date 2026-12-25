@@ -143,19 +143,21 @@ impl Gp106Stage1Firmware {
             }
         }
         let mut fw = Self { storage };
+        let mut loaded_any = false;
         for (idx_slot, path) in FW_PATHS.iter().enumerate() {
             // SAFETY: caller upholds `OwnedFirmware::request_cstr` preconditions and `path` is NUL-terminated.
-            match unsafe { OwnedFirmware::request_cstr(pci, path) } {
-                Ok(owned) => {
-                    fw.slots_mut()[idx_slot] = Some(owned);
-                }
-                Err(_) if idx_slot < FW_REQUIRED_COUNT => {
-                    return None;
-                }
-                Err(_) => {}
+            if let Ok(owned) = unsafe { OwnedFirmware::request_cstr(pci, path) } {
+                fw.slots_mut()[idx_slot] = Some(owned);
+                loaded_any = true;
             }
         }
-        Some(fw)
+        loaded_any.then_some(fw)
+    }
+
+    /// True when all required GP106 GR Falcon boot images (`FECS`/`GPCCS`) were loaded.
+    /// Recovery/retirement callers only need `FW_ACR_UNLOAD` and do not require GR files.
+    pub(crate) fn has_boot_gr_fw(&self) -> bool {
+        (0..FW_REQUIRED_COUNT).all(|i| self.slots()[i].is_some())
     }
 
     fn slots(&self) -> &SlotArray {
@@ -578,6 +580,7 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
     has_scrubber: bool,
     has_unload: bool,
     has_pack_unload: bool,
+    recovery: crate::gpu::Gp104PmuI2cRecovery,
     ws: &mut Workspace,
     clients_out: &mut MaybeUninit<Stage1Clients<'a>>,
 ) -> Result<Option<Stage1Preflight>, i32> {
@@ -611,10 +614,20 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
         return Ok(None);
     }
     let pre_wpr1 = read_wpr1_region_checked_io(io)?;
-    let need_unload = !is_wpr_unlocked(pre_wpr1);
-    if need_unload && !has_unload {
-        return Ok(None);
-    }
+    let need_unload = match crate::gp104_pmu_i2c::classify_existing_wpr(pre_wpr1, recovery) {
+        crate::gp104_pmu_i2c::ExistingWpr::Unlocked => false,
+        crate::gp104_pmu_i2c::ExistingWpr::OwnedLocked => {
+            if !has_unload {
+                return Ok(None);
+            }
+            true
+        }
+        crate::gp104_pmu_i2c::ExistingWpr::ForeignLocked => {
+            // Pre-existing/foreign locked WPR1 without `WPR_OWNED`: refuse cleanly
+            // without unloading or overwriting hardware state (`gpu.rs` ownership invariant).
+            return Err(-16);
+        }
+    };
     Ok(Some(Stage1Preflight {
         wpr_primary,
         wpr_shadow,
@@ -1406,6 +1419,13 @@ fn run_nvdec_vpr_scrubber(
     if is_pri_fault_word(pre_ctl) {
         return Err(-5);
     }
+    // Persist unresolved NVDEC state before starting the HS scrubber so any start/poll
+    // error, timeout, or failed HS exit requires confirmed NVDEC quiescence on the next open.
+    {
+        let mut rec = guard.gp104_pmu_i2c_recovery();
+        rec.set_stage1_nvdec_unresolved(true);
+        guard.set_gp104_pmu_i2c_recovery(rec);
+    }
     if (pre_ctl & 0x40) != 0 {
         guard.write(NVDEC_BASE + 0x130, 0x2)?;
     } else {
@@ -1441,6 +1461,11 @@ fn run_nvdec_vpr_scrubber(
             unsafe { nv_rs_os_busy_us(5) };
         })
     };
+    if halted && nvdec_hs_exit.is_ok() {
+        let mut rec = guard.gp104_pmu_i2c_recovery();
+        rec.set_stage1_nvdec_unresolved(false);
+        guard.set_gp104_pmu_i2c_recovery(rec);
+    }
 
     let post_state = {
         let mut io = LockedIo { guard };
@@ -1870,6 +1895,9 @@ pub(crate) fn run_stage1_acr(
     vram_bytes: u64,
     flush_word: Option<u32>,
 ) -> Result<Option<Stage1Result>, Stage1Error> {
+    if !fw.has_boot_gr_fw() {
+        return Ok(None);
+    }
     let legacy_pack = legacy_fw.as_ref().ok().and_then(|loaded| loaded.pack().ok());
     let runtime_pack = gp104_runtime_fw
         .and_then(|res| res.as_ref().ok())
@@ -1909,6 +1937,7 @@ pub(crate) fn run_stage1_acr(
             .as_mut()
     };
 
+    let recovery = guard.gp104_pmu_i2c_recovery();
     let preflight = {
         let mut io = LockedIo { guard };
         stage1_preflight_io(
@@ -1921,6 +1950,7 @@ pub(crate) fn run_stage1_acr(
             has_scrubber,
             has_unload,
             has_pack_unload,
+            recovery,
             ws,
             clients_uninit,
         )
@@ -1943,12 +1973,9 @@ pub(crate) fn run_stage1_acr(
     // Compose the complete WPR1 blob and validate/prepare every required HS image
     // (scrubber, unload, and SEC2 HS ACR loader) BEFORE any hardware register write,
     // NVDEC VPR scrub, PMU ACR unload, or WPR1 upload so missing/corrupt firmware fails
-    // closed without mutating GPU state. Always unload any pre-locked WPR1 and
+    // closed without mutating GPU state. Always unload any owned pre-locked WPR1 and
     // authenticate the newly composed WPR1 image rather than trusting existing bounds.
-    let fuse_word = guard.read(hs::REG_10AC08).map_err(Stage1Error::stopped)?;
-    if is_pri_fault_word(fuse_word) {
-        return Err(Stage1Error::stopped(-5));
-    }
+    let fuse_word = read_checked_fuse_word(guard).map_err(Stage1Error::stopped)?;
     let debug_mode = (fuse_word >> 20) & 1 != 0;
     let (total_bytes, alloc_bytes, attrs, has_pmu, blob_buf) =
         compose_wpr1(fw, clients, ws, wpr_primary, debug_mode).map_err(Stage1Error::stopped)?;
@@ -2069,8 +2096,78 @@ pub(crate) fn run_stage1_acr(
     }
 }
 
+/// Reads `hs::REG_10AC08` (PMU/SEC2 HS signature debug-fuse word) and rejects
+/// register read errors as well as `0xbad*` / `u32::MAX` PRI-fault words.
+pub(crate) fn read_checked_fuse_word(guard: &mut LockedGpuRegisters) -> Result<u32, i32> {
+    let word = guard.read(hs::REG_10AC08)?;
+    if is_pri_fault_word(word) {
+        return Err(-5);
+    }
+    Ok(word)
+}
+
+/// Clears the WPR1 ownership obligation on the active recovery record, drops the
+/// register lock, and releases the pinned recovery slot if no other obligations remain.
+pub(crate) fn clear_wpr1_obligation_and_release(guard: LockedGpuRegisters, lease: &GpuLease) {
+    let mut rec = guard.gp104_pmu_i2c_recovery();
+    rec.set_wpr_obligation(false);
+    guard.set_gp104_pmu_i2c_recovery(rec);
+    drop(guard);
+    lease.release_gp104_recovery_if_clean();
+}
+
+fn falcon_cpuctl_halted(word: u32) -> bool {
+    !is_pri_fault_word(word) && (word & 0x10) != 0 && (word & 0x02) == 0
+}
+
 fn falcon_cpuctl_stopped(word: u32) -> bool {
     !is_pri_fault_word(word) && (word & 0x30) != 0 && (word & 0x02) == 0
+}
+
+#[inline(never)]
+fn reconcile_stage1_falcon_under_guard(
+    guard: &mut LockedGpuRegisters,
+    base: u32,
+    reset_falcon: impl FnOnce(&mut LockedGpuRegisters) -> Result<(), i32>,
+) -> Result<(), i32> {
+    // Only skip a hardware reset when the falcon explicitly reports HALTED (bit 4)
+    // with STARTCPU clear and NS mode; a sleeping/stopped-without-halt state is reset.
+    let already_halted = {
+        let cpuctl = guard.read(base + 0x100);
+        let sctl = guard.read(base + 0x240);
+        cpuctl.is_ok_and(falcon_cpuctl_halted) && verify_falcon_exited_hs(sctl).is_ok()
+    };
+    if !already_halted {
+        reset_falcon(guard).map_err(|_| -16)?;
+        let cpuctl = guard.read(base + 0x100).map_err(|_| -16)?;
+        if !falcon_cpuctl_stopped(cpuctl) {
+            return Err(-16);
+        }
+        verify_falcon_exited_hs(guard.read(base + 0x240)).map_err(|_| -16)?;
+    }
+    Ok(())
+}
+
+/// Confirms a previously unconfirmed Stage 1 NVDEC VPR scrubber falcon has stopped
+/// and exited HS mode before any subsequent start or WPR1 unload may proceed.
+#[inline(never)]
+pub(crate) fn reconcile_stage1_nvdec_under_guard(
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    let mut rec = guard.gp104_pmu_i2c_recovery();
+    if !rec.stage1_nvdec_unresolved() {
+        return Ok(());
+    }
+    reconcile_stage1_falcon_under_guard(guard, NVDEC_BASE, |g| {
+        let mut io = LockedIo { guard: g };
+        pulse_nvdec_pmc_reset_io(&mut io, || {
+            // SAFETY: bounded 5 us post-HS NVDEC PMC reset hold.
+            unsafe { nv_rs_os_busy_us(5) };
+        })
+    })?;
+    rec.set_stage1_nvdec_unresolved(false);
+    guard.set_gp104_pmu_i2c_recovery(rec);
+    Ok(())
 }
 
 /// Confirms a previously unconfirmed Stage 1 SEC2 HS ACR falcon has stopped and exited
@@ -2083,19 +2180,9 @@ pub(crate) fn reconcile_stage1_sec2_under_guard(
     if !rec.stage1_sec2_unresolved() {
         return Ok(());
     }
-    let already_stopped = {
-        let cpuctl = guard.read(SEC2_BASE + 0x100);
-        let sctl = guard.read(SEC2_BASE + 0x240);
-        cpuctl.is_ok_and(falcon_cpuctl_stopped) && verify_falcon_exited_hs(sctl).is_ok()
-    };
-    if !already_stopped {
-        reset_falcon_engctl(guard, SEC2_BASE, 5).map_err(|_| -16)?;
-        let cpuctl = guard.read(SEC2_BASE + 0x100).map_err(|_| -16)?;
-        if !falcon_cpuctl_stopped(cpuctl) {
-            return Err(-16);
-        }
-        verify_falcon_exited_hs(guard.read(SEC2_BASE + 0x240)).map_err(|_| -16)?;
-    }
+    reconcile_stage1_falcon_under_guard(guard, SEC2_BASE, |g| {
+        reset_falcon_engctl(g, SEC2_BASE, 5)
+    })?;
     rec.set_stage1_sec2_unresolved(false);
     guard.set_gp104_pmu_i2c_recovery(rec);
     Ok(())
@@ -2110,7 +2197,7 @@ pub(crate) fn unload_wpr1_with_fw(
     fw: &Gp106Stage1Firmware,
 ) -> Result<bool, i32> {
     let rec = guard.gp104_pmu_i2c_recovery();
-    if rec.pmu_unresolved() || rec.stage1_sec2_unresolved() {
+    if rec.pmu_unresolved() || rec.stage1_sec2_unresolved() || rec.stage1_nvdec_unresolved() {
         return Err(-16);
     }
     let pre_wpr1 = {
@@ -2123,10 +2210,7 @@ pub(crate) fn unload_wpr1_with_fw(
     let Some(blob) = fw.bytes(FW_ACR_UNLOAD) else {
         return Ok(false);
     };
-    let fuse_word = guard.read(hs::REG_10AC08)?;
-    if is_pri_fault_word(fuse_word) {
-        return Err(-5);
-    }
+    let fuse_word = read_checked_fuse_word(guard)?;
     let debug_mode = (fuse_word >> 20) & 1 != 0;
     let (buf, lay) = prepare_hs_bin(blob, debug_mode)?;
     run_pmu_hs_acr_unload(guard, buf.as_slice(), lay)?;
@@ -2176,8 +2260,9 @@ pub(crate) fn retire_stage1_wpr1(
             return Err(err);
         }
     };
-    if guard.gp104_pmu_i2c_recovery().stage1_sec2_unresolved() {
-        let mut rec = guard.gp104_pmu_i2c_recovery();
+    let rec = guard.gp104_pmu_i2c_recovery();
+    if rec.stage1_sec2_unresolved() || rec.stage1_nvdec_unresolved() {
+        let mut rec = rec;
         rec.set_wpr_obligation(true);
         guard.set_gp104_pmu_i2c_recovery(rec);
         drop(guard);
@@ -2210,17 +2295,10 @@ pub(crate) fn retire_stage1_wpr1(
     }
     let mut unloaded = matches!(standalone_res, Ok(true));
     if unloaded {
-        let mut rec = guard.gp104_pmu_i2c_recovery();
-        rec.set_wpr_obligation(false);
-        guard.set_gp104_pmu_i2c_recovery(rec);
-        drop(guard);
-        lease.release_gp104_recovery_if_clean();
+        clear_wpr1_obligation_and_release(guard, lease);
         return Ok(());
     }
-    let fuse_word = guard
-        .read(hs::REG_10AC08)
-        .ok()
-        .filter(|&w| !is_pri_fault_word(w));
+    let fuse_word = read_checked_fuse_word(&mut guard).ok();
     drop(guard);
     if let (Some(fuse), Some(Ok(loaded))) = (fuse_word, gp104_runtime_fw) {
         if let Ok(pack) = loaded.pack() {
@@ -2236,11 +2314,7 @@ pub(crate) fn retire_stage1_wpr1(
                 return Err(err);
             }
         };
-        let mut rec = guard.gp104_pmu_i2c_recovery();
-        rec.set_wpr_obligation(false);
-        guard.set_gp104_pmu_i2c_recovery(rec);
-        drop(guard);
-        lease.release_gp104_recovery_if_clean();
+        clear_wpr1_obligation_and_release(guard, lease);
         Ok(())
     } else {
         retain_wpr1_obligation(lease);
@@ -2755,6 +2829,8 @@ mod tests {
         let sec2_sig = make_lsf_sig(wpr_blob::FALCON_SEC2);
         let sec2_fb = Some((&sec2_desc[..], &sec2_img[..], &sec2_sig[..]));
 
+        let clean_rec = crate::gpu::Gp104PmuI2cRecovery::default();
+
         // No 580 ACR pack and no fallback `ucode_load.bin`: declines with zero MMIO accesses.
         let mut io = MockIo::new(&[]);
         assert_eq!(
@@ -2768,6 +2844,7 @@ mod tests {
                 true,
                 true,
                 false,
+                clean_rec,
                 ws,
                 clients_uninit,
             ),
@@ -2789,6 +2866,7 @@ mod tests {
                 true,
                 false,
                 false,
+                clean_rec,
                 ws,
                 clients_uninit,
             ),
@@ -2819,6 +2897,7 @@ mod tests {
             false,
             false,
             true,
+            clean_rec,
             ws,
             clients_uninit,
         )
@@ -2852,6 +2931,7 @@ mod tests {
                 true,
                 true,
                 false,
+                clean_rec,
                 ws,
                 clients_uninit,
             ),
@@ -2886,6 +2966,7 @@ mod tests {
                 true,
                 true,
                 false,
+                clean_rec,
                 ws,
                 clients_uninit,
             ),
@@ -2913,6 +2994,7 @@ mod tests {
                 false,
                 true,
                 false,
+                clean_rec,
                 ws,
                 clients_uninit,
             ),
@@ -2924,6 +3006,47 @@ mod tests {
                 .iter()
                 .all(|&(reg, _)| reg == VPR_INDEX_REG || reg == WPR_INDEX_REG)
         );
+
+        // Pre-existing/foreign locked WPR1 without `WPR_OWNED` must be refused with `-EBUSY`
+        // (`-16`) even when `ucode_unload.bin` is present, with zero unload/upload MMIO writes.
+        let mut unowned_rec = crate::gpu::Gp104PmuI2cRecovery::default();
+        unowned_rec.set_wpr_unresolved(true);
+        for rec in [clean_rec, unowned_rec] {
+            let mut io_foreign = MockIo::new(&[
+                (PMU_BASE + 0x108, 0x0001_0000),
+                (SEC2_BASE + 0x108, 0x0001_0000),
+                (VPR_INDEX_REG, 0),
+                (WPR_INDEX_REG, 0),
+                (WPR_INDEX_REG, 0),
+                (WPR_INDEX_REG, 0x017f_c000 << 4),
+                (WPR_INDEX_REG, 0x017f_de00 << 4),
+                (WPR_INDEX_REG, 0xf0),
+                (WPR_INDEX_REG, 0xc0),
+            ]);
+            assert_eq!(
+                stage1_preflight_io(
+                    &mut io_foreign,
+                    vram_6g,
+                    None,
+                    None,
+                    sec2_fb,
+                    true,
+                    true,
+                    true,
+                    true,
+                    rec,
+                    ws,
+                    clients_uninit,
+                ),
+                Err(-16)
+            );
+            assert!(
+                io_foreign
+                    .writes
+                    .iter()
+                    .all(|&(reg, _)| reg == VPR_INDEX_REG || reg == WPR_INDEX_REG)
+            );
+        }
     }
 
     #[test]
@@ -2984,6 +3107,7 @@ mod tests {
                     true,
                     true,
                     false,
+                    crate::gpu::Gp104PmuI2cRecovery::default(),
                     ws,
                     clients_uninit,
                 ),
@@ -3349,7 +3473,9 @@ mod tests {
                 .as_mut()
         };
 
-        // Pre-locked WPR1 requires unload (`need_unload == true`) so stale WPR1 is never reused.
+        // Owned pre-locked WPR1 requires unload (`need_unload == true`) so stale owned WPR1 is never reused.
+        let mut owned_rec = crate::gpu::Gp104PmuI2cRecovery::default();
+        owned_rec.set_wpr_obligation(true);
         let mut io = MockIo::new(&[
             (PMU_BASE + 0x108, 0x0001_0000),
             (SEC2_BASE + 0x108, 0x0001_0000),
@@ -3371,6 +3497,7 @@ mod tests {
             false,
             true,
             false,
+            owned_rec,
             ws,
             clients_uninit,
         )

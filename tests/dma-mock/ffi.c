@@ -180,8 +180,8 @@ u32 fixture_tlb_target_high(void){return fixture_tlb_high;}
 u32 fixture_tlb_trigger(void){return fixture_tlb_command;}
 
 static bool fixture_gp104_enabled,fixture_gp104_fail_uuid,fixture_gp104_fail_devinit,fixture_gp104_sec2_halted;
-static bool fixture_gp104_fail_pramin_write;
-static u32 fixture_gp104_boot0,fixture_gp104_devinit_word,fixture_gp104_fuse_seed;
+static bool fixture_gp104_fail_pramin_write,fixture_gp104_fail_fuse;
+static u32 fixture_gp104_boot0,fixture_gp104_devinit_word,fixture_gp104_fuse_seed,fixture_gp104_fuse_word;
 static u32 fixture_gp104_wpr_idx,fixture_gp104_wpr_words[4],fixture_gp104_sec2_irq,fixture_gp104_pramin_win;
 static u32 fixture_gp104_mmu_pdb_lo,fixture_gp104_mmu_pdb_hi,fixture_gp104_unmap_pdb_lo,fixture_gp104_unmap_pdb_hi;
 static unsigned fixture_gp104_carve_writes,fixture_gp104_unmaps,fixture_gp104_fail_pramin_at;
@@ -192,10 +192,12 @@ void fixture_gp104_enable(u32 boot0,u32 devinit_word,u32 fuse_seed,bool sec2_hal
  fixture_gp104_fail_devinit=false;
  fixture_gp104_sec2_halted=sec2_halted;
  fixture_gp104_fail_pramin_write=false;
+ fixture_gp104_fail_fuse=false;
  fixture_gp104_fail_pramin_at=0;
  fixture_gp104_boot0=boot0;
  fixture_gp104_devinit_word=devinit_word;
  fixture_gp104_fuse_seed=fuse_seed;
+ fixture_gp104_fuse_word=0;
  fixture_gp104_wpr_idx=0;
  memset(fixture_gp104_wpr_words,0,sizeof(fixture_gp104_wpr_words));
  fixture_gp104_sec2_irq=0;
@@ -223,6 +225,10 @@ void fixture_gp104_set_wpr_words(u32 i0,u32 i1,u32 i2,u32 i3)
 {
  fixture_gp104_wpr_words[0]=i0;fixture_gp104_wpr_words[1]=i1;
  fixture_gp104_wpr_words[2]=i2;fixture_gp104_wpr_words[3]=i3;
+}
+void fixture_gp104_set_fuse_word(u32 word,bool fail)
+{
+ fixture_gp104_fuse_word=word;fixture_gp104_fail_fuse=fail;
 }
 void fixture_gp104_reset_counters(void)
 {
@@ -252,7 +258,10 @@ static int fixture_gp104_read(u64 offset,u32 *value)
  if(offset==0x100cbc){*value=0;return 0;}
  if(offset==0x100cd4){*value=fixture_gp104_wpr_words[fixture_gp104_wpr_idx&3];return 0;}
  if(offset==0x1700){*value=fixture_gp104_pramin_win;return 0;}
- if(offset==0x10ac08){*value=0;return 0;}
+ if(offset==0x10ac08){
+  if(fixture_gp104_fail_fuse)return -EIO;
+  *value=fixture_gp104_fuse_word;return 0;
+ }
  return -EINVAL;
 }
 static int fixture_gp104_write(u64 offset,u32 value)

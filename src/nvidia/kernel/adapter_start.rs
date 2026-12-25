@@ -3046,12 +3046,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         None
     };
     #[cfg(not(nv_rs_edu_guest))]
-    let gp106_stage1_fw = if runtime && profile.id == ChipId::Gp106 {
-        // SAFETY: called in sleepable first-open context with no register lock held and a valid `pci` token.
-        unsafe { crate::gp106_acr_boot::Gp106Stage1Firmware::request(pci) }
-    } else {
-        None
-    };
+    let gp106_stage1_fw =
+        if (runtime || lease.has_gp104_recovery_or_waiting()) && profile.id == ChipId::Gp106 {
+            // SAFETY: called in sleepable first-open context with no register lock held and a valid `pci` token.
+            unsafe { crate::gp106_acr_boot::Gp106Stage1Firmware::request(pci) }
+        } else {
+            None
+        };
     match &legacy_fw {
         Ok(loaded) => {
             let count = loaded.pack().map(|p| p.len()).unwrap_or(0);
@@ -4591,6 +4592,68 @@ mod pm_verify_tests {
         unsafe {
             fixture_mmio_set(sec2_base + 0x100, 0x10);
             fixture_mmio_set(sec2_base + 0x240, 0x00);
+        }
+        assert_eq!(
+            crate::gp104_pmu_i2c::reconcile_recovery_with_gp106_fw(
+                &lease,
+                Some(&missing_pack),
+                None,
+            ),
+            Ok(())
+        );
+        // SAFETY: test owns `lease` exclusively with no register lock held.
+        let guard = unsafe { lease.lock_register_io() }.expect("register lock");
+        assert!(guard.gp104_pmu_i2c_recovery().is_clean());
+    }
+
+    /// An unconfirmed Stage 1 NVDEC VPR scrubber halt/HS-exit must persist across opens
+    /// and block retirement/reconciliation until NVDEC stop is confirmed.
+    #[test]
+    fn stage1_nvdec_unresolved_blocks_retry_until_nvdec_stop_confirmed() {
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0x1000_0000, 0x1360_0000);
+        let lease = gpu.lease();
+        let nvdec_base = 0x0008_4000u64;
+        // NVDEC still running (`CPUCTL = 0x02`) and in HS mode (`SCTL = 0x02`), with
+        // PMC_ENABLE returning a PRI fault word so PMC reset cannot confirm stop.
+        // SAFETY: `gpu` owns this test register map exclusively.
+        unsafe {
+            fixture_mmio_set(0x0000_0200, 0xbadf_0000);
+            fixture_mmio_set(nvdec_base + 0x100, 0x02);
+            fixture_mmio_set(nvdec_base + 0x240, 0x02);
+        }
+        {
+            // SAFETY: test owns `lease` exclusively with no register lock held.
+            let guard = unsafe { lease.lock_register_io() }.expect("register lock");
+            let mut rec = guard.gp104_pmu_i2c_recovery();
+            rec.set_stage1_nvdec_unresolved(true);
+            guard.set_gp104_pmu_i2c_recovery(rec);
+        }
+        assert_eq!(
+            crate::gp106_acr_boot::retire_stage1_wpr1(&lease, None, None, true),
+            Err(-16)
+        );
+        let missing_pack: Result<crate::firmware_pack::LoadedPack, crate::firmware_pack::Error> =
+            Err(crate::firmware_pack::Error::Request(-2));
+        assert_eq!(
+            crate::gp104_pmu_i2c::reconcile_recovery_with_gp106_fw(
+                &lease,
+                Some(&missing_pack),
+                None,
+            ),
+            Err(-16)
+        );
+        {
+            // SAFETY: test owns `lease` exclusively with no register lock held.
+            let guard = unsafe { lease.lock_register_io() }.expect("register lock");
+            assert!(guard.gp104_pmu_i2c_recovery().stage1_nvdec_unresolved());
+        }
+        // Once NVDEC reports halted (`0x10`) and NS mode (`SCTL = 0`), reconciliation clears
+        // `stage1_nvdec_unresolved` and releases the recovery slot cleanly.
+        // SAFETY: `gpu` owns this test register map exclusively.
+        unsafe {
+            fixture_mmio_set(nvdec_base + 0x100, 0x10);
+            fixture_mmio_set(nvdec_base + 0x240, 0x00);
         }
         assert_eq!(
             crate::gp104_pmu_i2c::reconcile_recovery_with_gp106_fw(
