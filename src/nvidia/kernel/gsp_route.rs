@@ -11088,9 +11088,16 @@ fn free_client(
             kcb_track_remove_gpu(gpu, client, 0);
         }
     }
+    // Keep the same policy for individual channel and bulk client FREE.
+    // A detached tree can outlive the last other GPU in its native pair.
+    let mut native = [false; 8];
     let mut retry = false;
-    for &gpu in authorized {
-        if native_endpoint(gpus, gpu) {
+    for (i, &gpu) in authorized.iter().enumerate() {
+        native[i] = native_endpoint(gpus, gpu)
+            || (peer_session_slot(gpu).is_some() && table()[..mirror_hi()].iter().any(|m| {
+                m.is_device_of(gpu) && m.client == client && m.owner == owner && m.detached_device != 0
+            }));
+        if native[i] {
             if let Some(g) = ga10x::get(gpu) {
                 close_native_channels(gpu_nice, g, client, None);
             }
@@ -11106,7 +11113,7 @@ fn free_client(
     // sit there for the life of the driver.
     let mut cleared = [0u32; 8];
     let mut ncleared = 0;
-    for &gpu in authorized {
+    for (i, &gpu) in authorized.iter().enumerate() {
         if let Some(g) = ga10x::get(gpu) {
             g.clear_nvenc_overflow_client(client);
             if g.compute_mode_res_client == client {
@@ -11122,7 +11129,7 @@ fn free_client(
             purge_modeset_client(gpu, client);
             disable_cuda_limit_for_teardown(g, gpu, client, None);
             let staged = g.rm_free_staged(client, 0, client);
-            retry |= note_bulk_free(g, client, native_endpoint(gpus, gpu), staged);
+            retry |= note_bulk_free(g, client, native[i], staged);
             let r = staged.map_err(|(err, _)| err);
             trace(
                 b"free client (client, gpu, status)\0",
@@ -11537,7 +11544,8 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
             if m.detached_device == 0 && native_endpoint(&node.gpus, gpu) {
                 detach_device_tree(i, m);
             }
-            release_detached_device(node, g, m);
+            // Read back the tag written by detach_device_tree on the first pass.
+            release_detached_device(node, g, table()[i]);
         }
     }
     if !detached_any {
@@ -11551,7 +11559,9 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
 #[inline(never)]
 fn release_detached_device(node: &mut Node, g: &mut Ga10xGpu, m: Mirror) -> bool {
     let gpu = g.gpu_id;
-    let native = native_endpoint(&node.gpus, gpu);
+    // The local firmware tree survives removal of its peer. Its tag,
+    // established at detach, governs every retry until the tree is gone.
+    let native = m.detached_device != 0;
     let ready = !native || close_native_channels(&mut node.gpu_nice, g, m.client, Some(m.object));
     disable_cuda_limit_for_teardown(g, gpu, m.client, Some(m.object));
     if !ready {
@@ -18180,6 +18190,15 @@ mod tests {
 
     #[test]
     fn detached_device_reopen_retries_before_alloc_and_rolls_back_on_refusal() {
+        check_detached_device_reopen(false);
+    }
+
+    #[test]
+    fn detached_device_reopen_keeps_refused_free_after_peer_removal() {
+        check_detached_device_reopen(true);
+    }
+
+    fn check_detached_device_reopen(remove_peer: bool) {
         use fw::function::{FREE, GSP_RM_ALLOC};
         use nv_rs_core::rmapi::{channel::NoEngine, memory::NoOs};
         let mut busy = [0; 16];
@@ -18193,6 +18212,10 @@ mod tests {
                 assert_eq!(open_peer_device(node, client, owner, 0, true), 0);
                 assert_eq!(node.gpu_release(0), 1);
                 sync_gpu(node, gpu);
+                if remove_peer {
+                    node.gpus.remove(0x2900).unwrap();
+                    assert!(!native_endpoint(&node.gpus, gpu));
+                }
                 assert_eq!(open_peer_device(node, client, owner, 0, false), ST_BUSY_RETRY);
                 assert!(node.classes.find(client, 5).is_none());
                 assert_eq!(node.gpu_release(0), 0);
@@ -18212,6 +18235,30 @@ mod tests {
             for page in 0..4 {
                 assert_eq!(rd(&gsp.test_cmdq_payload(page, 12), 8), 5);
             }
+        });
+    }
+
+    #[test]
+    fn final_close_retries_detached_channel_after_peer_removal() {
+        let mut busy = [0; 16];
+        wr(&mut busy, 12, ST_BUSY_RETRY);
+        let replies = [(fw::function::FREE, &busy[..]), (fw::function::FREE, &[0; 16]),
+            (fw::function::FREE, &[0; 16])];
+        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            with_peer_close_gpu(gsp, true, |node, gpu, client, owner| {
+                sync_gpu(node, gpu);
+                assert!(find_slot_matching(client, 42, |m| m.detached_device == 5).is_some());
+                node.gpus.remove(0x2900).unwrap();
+                assert!(!native_endpoint(&node.gpus, gpu));
+                close(&mut node.gpu_nice, &node.gpus, owner);
+                assert!(find_root(gpu, client).is_none());
+                assert!(peer_evidence_ready(gpu));
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 3);
+            for page in [0, 1] {
+                assert_eq!(rd(&gsp.test_cmdq_payload(page, 12), 8), 42);
+            }
+            assert_eq!(rd(&gsp.test_cmdq_payload(2, 12), 4), 0);
         });
     }
 
