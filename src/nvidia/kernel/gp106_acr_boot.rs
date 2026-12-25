@@ -876,17 +876,13 @@ fn parse_packed_signature<'a>(
 }
 
 #[inline(never)]
-fn compose_and_upload_wpr1<'a>(
-    guard: &mut LockedGpuRegisters,
+fn compose_wpr1<'a>(
     fw: &Gp106Stage1Firmware,
     clients: &Stage1Clients<'a>,
     ws: &mut Workspace,
     wpr_primary: u64,
-    wpr_shadow: u64,
-) -> Result<(u32, [u32; 2], bool), i32> {
-    let notes = Notes(guard.pci_token());
-    let debug_mode = (guard.read(hs::REG_10AC08)? >> 20) & 1 != 0;
-
+    debug_mode: bool,
+) -> Result<(usize, u32, [u32; 2], bool, HeapBuf), i32> {
     let (fecs_layout, fecs_buf) = assemble_gr_ls_image(
         fw.bytes(FW_FECS_BL).ok_or(-2)?,
         fw.bytes(FW_FECS_INST).ok_or(-2)?,
@@ -951,19 +947,7 @@ fn compose_and_upload_wpr1<'a>(
         ws,
     )?;
 
-    notes.note(0x4c47_0112, total_bytes as u32);
-    notes.note(0x4c47_0113, alloc_bytes);
-
-    let (rb_pri, rb_shd) = upload_wpr_pair(
-        guard,
-        wpr_primary,
-        wpr_shadow,
-        &blob_buf.as_slice()[..total_bytes],
-        alloc_bytes,
-    )?;
-    notes.note(0x4c47_0115, rb_pri);
-    notes.note(0x4c47_0116, rb_shd);
-    Ok((alloc_bytes, attrs, has_pmu))
+    Ok((total_bytes, alloc_bytes, attrs, has_pmu, blob_buf))
 }
 
 // Separate `#[inline(never)]` frames keep at most one `Client` on each kernel stack frame.
@@ -1599,6 +1583,14 @@ pub(crate) fn run_stage1_acr(
     // field of `clients_ptr` in place; `clients_store` stays alive through composition.
     let clients = unsafe { &*clients_ptr };
 
+    // Compose the complete WPR1 blob (unpacking PMU/SEC2 images and validating/assembling
+    // FECS/GPCCS LS images and signatures) BEFORE any hardware register write, NVDEC VPR
+    // scrub, or PMU ACR unload so any corrupt/missing firmware fails cleanly without
+    // mutating GPU state.
+    let debug_mode = (guard.read(hs::REG_10AC08)? >> 20) & 1 != 0;
+    let (total_bytes, alloc_bytes, attrs, has_pmu, blob_buf) =
+        compose_wpr1(fw, clients, ws, wpr_primary, debug_mode)?;
+
     if let Some(expected) = flush_word {
         let cur = guard.read(FLUSH_ADDRESS_REGISTER)?;
         if cur != expected {
@@ -1617,14 +1609,19 @@ pub(crate) fn run_stage1_acr(
         run_pmu_hs_acr_unload(guard, fw.bytes(FW_ACR_UNLOAD).ok_or(-2)?)?;
     }
 
-    let (alloc_bytes, attrs, has_pmu) = compose_and_upload_wpr1(
+    let notes = Notes(guard.pci_token());
+    notes.note(0x4c47_0112, total_bytes as u32);
+    notes.note(0x4c47_0113, alloc_bytes);
+    let (rb_pri, rb_shd) = upload_wpr_pair(
         guard,
-        fw,
-        clients,
-        ws,
         wpr_primary,
         wpr_shadow,
+        &blob_buf.as_slice()[..total_bytes],
+        alloc_bytes,
     )?;
+    drop(blob_buf);
+    notes.note(0x4c47_0115, rb_pri);
+    notes.note(0x4c47_0116, rb_shd);
 
     let res = run_sec2_hs_acr(
         guard,
