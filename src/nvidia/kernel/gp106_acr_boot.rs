@@ -483,6 +483,31 @@ fn verify_nvdec_vpr_scrub_outcome(
     Ok(())
 }
 
+fn finalize_pmu_hs_unload_outcome(
+    halted: bool,
+    mb0_res: Result<u32, i32>,
+    post_wpr1: Option<acr_wpr_region::Region>,
+    pmu_hs_exit: Result<u32, i32>,
+) -> Result<(), i32> {
+    if !halted {
+        let _ = pmu_hs_exit?;
+        return Err(-110);
+    }
+    if mb0_res != Ok(0) {
+        let _ = pmu_hs_exit?;
+        return Err(-5);
+    }
+    let Some(post) = post_wpr1 else {
+        let _ = pmu_hs_exit?;
+        return Err(-5);
+    };
+    if !is_wpr_unlocked(post) {
+        let _ = pmu_hs_exit?;
+        return Err(-5);
+    }
+    pmu_hs_exit.map(|_| ())
+}
+
 fn finalize_sec2_hs_acr_outcome(
     halted: bool,
     mb_status: NvStatus,
@@ -1471,6 +1496,11 @@ fn run_pmu_hs_acr_unload(
     let mb0_res = guard.read(PMU_BASE + 0x40);
     let mb1 = guard.read(PMU_BASE + 0x44).unwrap_or(u32::MAX);
     let _ = guard.write(PMU_BASE + 0x4, 0x10);
+    let pmu_sctl_res = guard.read(PMU_BASE + 0x240);
+    let pmu_hs_exit = {
+        let mut io = LockedIo { guard };
+        reset_falcon_engctl_if_hs_mode(&mut io, PMU_BASE, 10, pmu_sctl_res)
+    };
     let post_wpr1 = {
         let mut io = LockedIo { guard };
         read_wpr1_region_checked_io(&mut io).ok()
@@ -1479,19 +1509,7 @@ fn run_pmu_hs_acr_unload(
     notes.note(0x4c47_0269, mb1);
     notes.note(0x4c47_026a, post_wpr1.map_or(0, |p| (p.start >> 8) as u32));
     notes.note(0x4c47_026b, (pre_wpr1.end >> 8) as u32);
-    if !halted {
-        return Err(-110);
-    }
-    if mb0_res != Ok(0) {
-        return Err(-5);
-    }
-    let Some(post) = post_wpr1 else {
-        return Err(-5);
-    };
-    if !is_wpr_unlocked(post) {
-        return Err(-5);
-    }
-    Ok(())
+    finalize_pmu_hs_unload_outcome(halted, mb0_res, post_wpr1, pmu_hs_exit)
 }
 
 #[inline(never)]
@@ -1515,7 +1533,8 @@ fn prepare_sec2_hs_acr(
         let mut scratch = HeapBuf::alloc(scratch_len).ok_or(-12)?;
         let (img_len, lay) = {
             let mut io = LockedIo { guard };
-            match gp106_acr::prepare(&mut io, p, ws, scratch.as_mut_slice()) {
+            let mut checked = PriCheckedIo(&mut io);
+            match gp106_acr::prepare(&mut checked, p, ws, scratch.as_mut_slice()) {
                 Ok(Ok(img)) => (img.bytes.len(), img.layout),
                 _ => {
                     notes.note(0x4c47_0119, 2);
@@ -2684,6 +2703,58 @@ mod tests {
                 (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
             ]
         );
+    }
+
+    #[test]
+    fn pmu_hs_unload_outcome_and_pri_checked_fuse_io_fail_closed() {
+        let unlocked = acr_wpr_region::Region {
+            start: 0,
+            end: 0,
+            third: 0,
+            fourth: 0,
+        };
+        let locked = acr_wpr_region::Region {
+            start: 0x1_7fc0_0000,
+            end: 0x1_7fde_0000,
+            third: 0xf,
+            fourth: 0xc,
+        };
+        // Timeout preserves `-110` when HS exit succeeds, and propagates HS-exit failure.
+        assert_eq!(
+            finalize_pmu_hs_unload_outcome(false, Ok(0), Some(unlocked), Ok(0)),
+            Err(-110)
+        );
+        assert_eq!(
+            finalize_pmu_hs_unload_outcome(false, Ok(0), Some(unlocked), Err(-5)),
+            Err(-5)
+        );
+        // Bad mailbox, still-locked WPR1, or stuck HS mode all fail closed.
+        assert_eq!(
+            finalize_pmu_hs_unload_outcome(true, Ok(1), Some(unlocked), Ok(0)),
+            Err(-5)
+        );
+        assert_eq!(
+            finalize_pmu_hs_unload_outcome(true, Ok(0), Some(locked), Ok(0)),
+            Err(-5)
+        );
+        assert_eq!(
+            finalize_pmu_hs_unload_outcome(true, Ok(0), Some(unlocked), Err(-5)),
+            Err(-5)
+        );
+        assert_eq!(
+            finalize_pmu_hs_unload_outcome(true, Ok(0), Some(unlocked), Ok(0)),
+            Ok(())
+        );
+
+        // `PriCheckedIo` filters PRI-fault words (which have bit 20 set) on `hs::REG_10AC08`.
+        for fault in [u32::MAX, 0xbad0_0000, 0xbadf_5040] {
+            let mut io = MockIo::new(&[(hs::REG_10AC08, fault)]);
+            let mut checked = PriCheckedIo(&mut io);
+            assert!(checked.read32(hs::REG_10AC08).is_err());
+        }
+        let mut ok_io = MockIo::new(&[(hs::REG_10AC08, 0x0010_0000)]);
+        let mut ok_checked = PriCheckedIo(&mut ok_io);
+        assert_eq!(ok_checked.read32(hs::REG_10AC08), Ok(0x0010_0000));
     }
 
     #[test]
