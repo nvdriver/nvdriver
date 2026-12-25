@@ -40,7 +40,9 @@ NOT_ERROR = re.compile(
     r"|^make(\[\d+\])?: \*\*\* (Waiting for unfinished jobs|Deleting file))")  # follows another make error
 # Lines that name what failed: a unittest heading, a cargo test, a rustc error code.
 # A passing test may print the error text it expects, so these decide when the log has any.
-NAMED_TEST = re.compile(r"^((FAIL|ERROR): \w+(?= \(|$)|test [\w:]+ \.\.\. FAILED$)")
+NAMED_TEST = re.compile(
+    r"^(?:FAIL|ERROR): (?P<method>\w+) \((?:\w+\.)+(?P=method)\)(?= |$)"
+    r"|^test (?P<cargo>[\w:]+) \.\.\. FAILED$")
 NAMED_FAILURE = re.compile(NAMED_TEST.pattern + r"|^error\[E\d+\]")
 MAKE_ERROR = re.compile(r"^make(\[\d+\])?: \*\*\* ")
 
@@ -76,8 +78,9 @@ def sanitize(line: str) -> str:
             line = rx.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", line)
         else:
             line = rx.sub("[redacted]", line)
-    test = re.match(r"^(?:FAIL: |ERROR: |test )([\w:]+)", line) if NAMED_TEST.match(line) else None
-    line = BLOB.sub(lambda m: m[0] if test and m[0] == test[1].split("::")[-1] and SNAKE_CASE.fullmatch(m[0])
+    test = NAMED_TEST.match(line)
+    name = (test["method"] or test["cargo"].split("::")[-1]) if test else None
+    line = BLOB.sub(lambda m: m[0] if test and m.end() <= test.end() and m[0] == name and SNAKE_CASE.fullmatch(m[0])
                     else "[redacted]", line)
     line = line.replace("```", "'''").replace("@", "@​")
     return line[:MAX_LINE]
@@ -92,11 +95,12 @@ def normalize(line: str) -> str:
     return re.sub(r"\s+", " ", line)
 
 
-def error_lines(log: str) -> list[str]:
+def error_lines(log: str, *, for_fingerprint: bool = False) -> list[str]:
     """The error lines of a log, those that name the failure first."""
     # Keep the job/step while filtering: make must not suppress a different step's errors.
     candidates = []
     make_steps = set()
+    named_steps = set()
     for raw in log.splitlines():
         line = clean_line(raw)
         make = MAKE_ERROR.match(line)
@@ -106,9 +110,13 @@ def error_lines(log: str) -> list[str]:
         step = prefix[0] if prefix else ""
         if make:
             make_steps.add(step)
+        if for_fingerprint and NAMED_FAILURE.match(line):
+            named_steps.add(step)
         candidates.append((step, line))
     out = []
     for step, line in candidates:
+        if step in named_steps and not (NAMED_FAILURE.match(line) or MAKE_ERROR.match(line)):
+            continue
         if step not in make_steps or MAKE_ERROR.match(line):
             out.append(line)
         elif heading := NAMED_FAILURE.match(line):
@@ -118,8 +126,7 @@ def error_lines(log: str) -> list[str]:
 
 
 def fingerprint(log: str, jobs: list[str] | None = None) -> str:
-    lines = error_lines(log) or [clean_line(x) for x in log.splitlines() if x.strip()][-10:]
-    lines = [x for x in lines if NAMED_FAILURE.search(x)] or lines
+    lines = error_lines(log, for_fingerprint=True) or [clean_line(x) for x in log.splitlines() if x.strip()][-10:]
     norm = sorted({x if re.fullmatch(r"error\[E\d+\]", x) else normalize(x) for x in lines})[:20]
     text = "\n".join(norm) + "|" + "|".join(sorted(jobs or []))
     return hashlib.sha256(text.encode()).hexdigest()[:16]

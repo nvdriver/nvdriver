@@ -76,6 +76,18 @@ class Fingerprint(unittest.TestCase):
         fewer = LOG_UNITTEST.replace("error: --a must", "error: --new must")
         self.assertEqual(fp.fingerprint(LOG_UNITTEST), fp.fingerprint(fewer))
 
+    def test_make_keeps_the_qualified_test_name_without_subtest_arguments(self):
+        heading = "FAIL: test_same (__main__.CaseA.test_same)"
+        log = f"cargo\tcheck\t{heading} (path='/private/build')\n" + LOG_MAKE
+        self.assertEqual(fp.error_lines(log)[0], heading)
+        self.assertNotEqual(fp.fingerprint(log), fp.fingerprint(log.replace("CaseA", "CaseB")))
+
+    def test_named_failure_does_not_hide_make_or_another_step(self):
+        log = LOG_UNITTEST + LOG_MAKE + "lint\tcheck\terror: invalid configuration\n"
+        for word in ("configuration", "check]"):
+            with self.subTest(word=word):
+                self.assertNotEqual(fp.fingerprint(log), fp.fingerprint(log.replace(word, "other")))
+
     def test_failing_cargo_test_is_named_first(self):
         log = "error: unsupported pattern: bogus\ntest gpu::a ... ok\ntest gpu::b ... FAILED\n"
         self.assertEqual(fp.title(log), "Build gate failed on master: test gpu::b ... FAILED")
@@ -181,6 +193,10 @@ class Sanitize(unittest.TestCase):
                 self.assertNotIn(blob, fp.sanitize(f"FAIL: test_a ({blob})"))
         token = "m7k2p9v4q1_b8x3n6c9r2_d5w8j1h4t7_f2y5s8u1z4"
         self.assertEqual(fp.sanitize(f"error: {token}"), "error: [redacted]")
+        for line in (f"ERROR: {token}", f"FAIL: {token} (bad input)", f"ERROR: {token} (a.B.test_other)"):
+            with self.subTest(line=line):
+                self.assertNotIn(token, fp.title(line))
+                self.assertNotIn(token, fp.excerpt(line))
         self.assertNotIn(token, fp.sanitize(f"FAIL: test_a (a.B.test_a) {token}"))
 
     def test_quoted_json_keys_are_redacted(self):
