@@ -221,6 +221,8 @@ impl<'a> Vbios<'a> {
     /// row at `.data+0x5f890`). All four come from the last BIT 'i' token of version 0 to 2: stock
     /// (`_nv037435rm`) applies each in turn. Each replaces the build (0x262d29), and one that is
     /// not version 2 (0x262e1c) or has 0x40 bytes or less (0x263489, 0x2631c0) clears the names.
+    /// Stock divergence SD-210: in one of more than 0x8a bytes stock reads the chip name at +0x7f
+    /// (0x263318).
     fn drops_vfe_equation_4_offsets(&self) -> bool {
         const BUILD: usize = 7;
         const CHIP: usize = 0x30;
