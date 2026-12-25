@@ -81,7 +81,7 @@ def _render_rust() -> str:
         section(
             bar,
             "#[derive(Clone, Copy)]\npub(crate) enum RuntimeHoldError",
-            "pub(crate) slot: usize,\n}",
+            "pub(crate) engine_retired: bool,\n}",
         ),
         section(bar, "fn compose_runtime_hold_result("),
         section(pmu, "const STEPS_ALL:", ";"),
