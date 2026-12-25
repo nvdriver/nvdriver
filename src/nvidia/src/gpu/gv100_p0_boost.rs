@@ -3868,6 +3868,31 @@ mod tests {
         }
     }
 
+    /// The rail that the boost writes for a GPC of 150 is 687.5 mV, which carries 142. The clocks are there before it.
+    #[test]
+    fn the_boost_lowers_the_clocks_before_it_writes_a_lower_rail() {
+        struct RailWrites(MockGv100, u32);
+        impl RegisterIo for RailWrites {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == VID0_PWM_1 {
+                    assert_eq!(requested(&mut self.0), [134, 127, 132, 142]);
+                    self.1 += 1;
+                }
+                self.0.write32(offset, value)
+            }
+        }
+        let mut gpu = RailWrites(MockGv100::new(BOOT0_GV100), 0);
+        for base in NAFLLS {
+            let req = 0x3020_000c | (172 << 4);
+            gpu.0.regs.insert(base + NAFLL_OFF_SW_FREQ_REQ, req);
+        }
+        let _ = boost_gv100_p0(&mut gpu, 150, |_| {});
+        assert_eq!(gpu.1, 1);
+    }
+
     #[test]
     fn a_thermal_step_takes_the_fabric_down_before_the_gpc_and_up_after_it() {
         // The writes so far, and a register that refuses them.
