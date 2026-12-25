@@ -72,6 +72,11 @@ class Fingerprint(unittest.TestCase):
         other = LOG_UNITTEST.replace("test_ids", "test_names")
         self.assertNotEqual(fp.fingerprint(LOG_UNITTEST), fp.fingerprint(other))
 
+    def test_digits_in_test_names_are_significant(self):
+        for line in ("FAIL: test_v1 (m.C.test_v1)", "test gpu::test_v1 ... FAILED"):
+            with self.subTest(line=line):
+                self.assertNotEqual(fp.fingerprint(line), fp.fingerprint(line.replace("v1", "v2")))
+
     def test_expected_errors_of_passing_tests_do_not_matter(self):
         fewer = LOG_UNITTEST.replace("error: --a must", "error: --new must")
         self.assertEqual(fp.fingerprint(LOG_UNITTEST), fp.fingerprint(fewer))

@@ -127,7 +127,7 @@ def error_lines(log: str, *, for_fingerprint: bool = False) -> list[str]:
 
 def fingerprint(log: str, jobs: list[str] | None = None) -> str:
     lines = error_lines(log, for_fingerprint=True) or [clean_line(x) for x in log.splitlines() if x.strip()][-10:]
-    norm = sorted({x if re.fullmatch(r"error\[E\d+\]", x) else normalize(x) for x in lines})[:20]
+    norm = sorted({x if NAMED_FAILURE.fullmatch(x) else normalize(x) for x in lines})[:20]
     text = "\n".join(norm) + "|" + "|".join(sorted(jobs or []))
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
