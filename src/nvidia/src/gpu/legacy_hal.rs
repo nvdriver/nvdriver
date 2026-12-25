@@ -2602,7 +2602,8 @@ pub mod pre_gsp_boot {
 /// - `_nv028126rm`: `fifoRunlistSchedDisable_GM107` (`0x262c = 1 << runlist_id`)
 /// - `_nv027684rm`: `fifoCcsrBind_GM107` (`0x800000 + chid * 8`)
 /// - `_nv027719rm`: `fifoCcsrUnbind_GM107` (`0x800000 + chid * 8 = 0`)
-/// - `_nv027818rm`: `fifoCcsrEnable_GM107` (`0x800004 + chid * 8 |= 0x100`)
+/// - `_nv040207rm`: `fifoCcsrEnable_GM107` (`0x800004 + chid * 8 |= 0x400`)
+/// - `_nv027818rm`: forces a context reload (`0x800004 + chid * 8 |= 0x100`); it does not enable
 /// - `_nv040204rm`: `fifoCcsrDisable_GM107` (`0x800004 + chid * 8 |= 0x800`)
 /// - `_nv027717rm`: `fifoCcsrGetStatus_GM107` (`0x800004 + chid * 8`)
 /// - `_nv027896rm`: `fifoPbdmaGpBase_GM107` (`pbdma_id * 0x2000 + 0x40048`)
@@ -2623,7 +2624,8 @@ pub mod fifo {
     pub const NV_PCCSR_CHANNEL_BASE: u32 = 0x0080_0004;
     pub const NV_PCCSR_CHANNEL_STRIDE: u32 = 8;
     pub const NV_PCCSR_CHANNEL_INST_BIND: u32 = 0x8000_0000;
-    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0100;
+    /// Bit 10. Bit 8 is `FORCE_CTX_RELOAD`, which leaves the channel disabled.
+    pub const NV_PCCSR_CHANNEL_ENABLE_SET: u32 = 0x0000_0400;
     pub const NV_PCCSR_CHANNEL_ENABLE_CLR: u32 = 0x0000_0800;
 
     pub const NV_PPBDMA_BASE: u32 = 0x0004_0000;
@@ -2746,30 +2748,23 @@ pub mod fifo {
         (fields == 0).then_some(copy)
     }
 
-    /// Encode an 8-byte Maxwell/Pascal channel runlist entry (`NV_RAMRL_ENTRY` type=CHID).
+    /// `copy` without the logical copy engines that have no bit in `present`.
+    pub fn keep_copy_engines(mut copy: [Option<u8>; 9], present: u32) -> [Option<u8>; 9] {
+        for (lce, runlist) in copy.iter_mut().enumerate() {
+            if present >> lce & 1 == 0 {
+                *runlist = None;
+            }
+        }
+        copy
+    }
+
+    /// Kepler's 8-byte channel runlist entry: the CHID alone (nouveau's `gk104_runl_insert_chan`).
     pub const fn encode_runlist_channel_v1(chid: u32) -> [u32; 2] {
         [chid & 0x0fff, 0]
     }
 
-    /// Encode an 8-byte Maxwell/Pascal TSG header runlist entry (`NV_RAMRL_ENTRY` type=TSG).
-    /// - word0: bit 0 = 1 (`TYPE_TSG`), bits `15:8` = timeslice (`scale << 4 | timeout`),
-    ///   bits `23:16` = `tsg_length`
-    /// - word1: bits `11:0` = `tsg_id`
-    pub const fn encode_runlist_tsg_v1(
-        tsg_id: u32,
-        tsg_length: u8,
-        timeslice_scale: u8,
-        timeslice_timeout: u8,
-    ) -> [u32; 2] {
-        let w0 = 1u32
-            | (((timeslice_timeout as u32) & 0xf) << 8)
-            | (((timeslice_scale as u32) & 0xf) << 12)
-            | ((tsg_length as u32) << 16);
-        let w1 = tsg_id & 0x0fff;
-        [w0, w1]
-    }
-
-    /// Pascal TSG identifier, timeslice and member count share word zero.
+    /// Maxwell's and Pascal's TSG entry, `_nv055353rm` (the HAL table `_nv006009rm` gives it to GM107..GP108):
+    /// identifier, type (bit 13), timeslice and member count share word zero.
     pub const fn encode_pascal_runlist_tsg(
         id: u32,
         length: u8,
@@ -2794,6 +2789,11 @@ pub mod fifo {
             channel | (runqueue << 14),
             (entry[2] >> 12) | (entry[3] << 20),
         ])
+    }
+
+    /// Maxwell's and GP100's channel entry, `_nv055350rm`: GP102's without the runqueue, which that function does not write.
+    pub const fn encode_maxwell_runlist_channel(entry: [u32; 4]) -> Option<[u32; 2]> {
+        encode_pascal_runlist_channel([entry[0] & !2, entry[1], entry[2], entry[3]])
     }
 
     /// Exact `_nv028203rm` + `_nv028191rm`: runlist base/submit + pending poll.
@@ -2853,7 +2853,7 @@ pub mod fifo {
         }
     }
 
-    /// Exact `_nv027818rm`: enable channel via `0x800004 + chid * 8 |= 0x100`.
+    /// Exact `_nv040207rm`: enable channel via `0x800004 + chid * 8 |= 0x400`.
     pub const fn ccsr_enable_mmio(chid: u32, cur_status: u32) -> MmioOp {
         MmioOp::Write32 {
             reg: NV_PCCSR_CHANNEL_BASE + chid * NV_PCCSR_CHANNEL_STRIDE,
@@ -3015,6 +3015,21 @@ mod tests {
                 None,
                 None,
             ])
+        );
+        let present = crate::rmapi::providers::kernel_ce::GP100_PCIE_PRESENT;
+        assert_eq!(
+            fifo::keep_copy_engines(fifo::pascal_copy_runlists(gp100).unwrap(), present),
+            [
+                Some(6),
+                Some(7),
+                Some(0),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ]
         );
         assert_eq!(
             fifo::pascal_copy_runlists(gp104),
@@ -3594,7 +3609,20 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp100), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
         assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
-        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
+        // The list a Tesla M10 accepted: TSG 0 with eight channels, then channel 0 [O].
+        assert_eq!(
+            fifo::encode_pascal_runlist_tsg(0, 8, 3, 0x80),
+            Some([0x2200_e000, 0])
+        );
+        assert_eq!(
+            fifo::encode_maxwell_runlist_channel([0, 0, 0xfca7_c000, 0]),
+            Some([0, 0xf_ca7c])
+        );
+        // a runqueue is left out on Maxwell
+        assert_eq!(
+            fifo::encode_maxwell_runlist_channel([2, 0, 0x3fc0_0007, 3]),
+            Some([7, 0x33_fc00])
+        );
         assert_eq!(
             fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),
             Some([0x2201_2007, 0])
@@ -3627,11 +3655,13 @@ mod tests {
                 val: 0x8001_2345
             }
         );
+        // Stock 580.178.04 on a Tesla M10 [T]: channel 1 reads 0x1100_0000, is written 0x1100_0400
+        // and then reads 0x1100_0001, which is enabled.
         assert_eq!(
-            fifo::ccsr_enable_mmio(5, 0),
+            fifo::ccsr_enable_mmio(1, 0x1100_0000),
             MmioOp::Write32 {
-                reg: 0x80002c,
-                val: 0x100
+                reg: 0x80000c,
+                val: 0x1100_0400
             }
         );
         assert_eq!(

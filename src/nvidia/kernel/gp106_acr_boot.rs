@@ -508,20 +508,57 @@ fn finalize_pmu_hs_unload_outcome(
     pmu_hs_exit.map(|_| ())
 }
 
+/// Error returned by [`run_stage1_acr`] and `run_sec2_hs_acr`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Stage1Error {
+    pub(crate) errno: i32,
+    /// `true` only when SEC2 was either never started or was confirmed halted
+    /// and out of HS mode. When `false`, startup rollback must NOT run
+    /// standalone PMU WPR1 unload while SEC2 may still be executing against
+    /// WPR1, and must instead retain the WPR1 recovery obligation.
+    pub(crate) sec2_stopped: bool,
+}
+
+impl Stage1Error {
+    const fn stopped(errno: i32) -> Self {
+        Self {
+            errno,
+            sec2_stopped: true,
+        }
+    }
+
+    const fn unconfirmed_sec2(errno: i32) -> Self {
+        Self {
+            errno,
+            sec2_stopped: false,
+        }
+    }
+}
+
 fn finalize_sec2_hs_acr_outcome(
     halted: bool,
     mb_status: NvStatus,
     wpr_verify: NvStatus,
     sec2_reset_err: Option<i32>,
-) -> Result<(), i32> {
+) -> Result<(), Stage1Error> {
+    let sec2_stopped = halted && sec2_reset_err.is_none();
     if !halted {
-        return Err(-110);
+        return Err(Stage1Error {
+            errno: -110,
+            sec2_stopped,
+        });
     }
     if mb_status != NvStatus::OK || wpr_verify != NvStatus::OK {
-        return Err(-5);
+        return Err(Stage1Error {
+            errno: -5,
+            sec2_stopped,
+        });
     }
-    if let Some(err) = sec2_reset_err {
-        return Err(err);
+    if let Some(errno) = sec2_reset_err {
+        return Err(Stage1Error {
+            errno,
+            sec2_stopped,
+        });
     }
     Ok(())
 }
@@ -1586,29 +1623,35 @@ fn run_sec2_hs_acr(
     alloc_bytes: u32,
     attributes: [u32; 2],
     has_pmu: bool,
-) -> Result<Stage1Result, i32> {
+) -> Result<Stage1Result, Stage1Error> {
     let notes = Notes(guard.pci_token());
     if use_580_acr {
         // Scrub cold-boot Devinit state off PMU before SEC2 HS ACR loads PMU LS.
-        reset_falcon_engctl(guard, PMU_BASE, 10)?;
-        guard.write(PMU_BASE + 0x10c, 0)?;
+        reset_falcon_engctl(guard, PMU_BASE, 10).map_err(Stage1Error::stopped)?;
+        guard
+            .write(PMU_BASE + 0x10c, 0)
+            .map_err(Stage1Error::stopped)?;
     }
 
-    reset_falcon_engctl(guard, SEC2_BASE, 5)?;
+    reset_falcon_engctl(guard, SEC2_BASE, 5).map_err(Stage1Error::stopped)?;
 
     // Enable physical VRAM DMA on SEC2 without a virtual context binding, and
     // zero the first 128 bytes of SEC2 EMEM (`argv = 0x0100_0000` boot-arg block).
     {
         let mut io = LockedIo { guard };
-        rmw_reg_checked_io(&mut io, SEC2_BASE + 0x624, 0, 0x80)?;
-        rmw_reg_checked_io(&mut io, SEC2_BASE + 0x10c, 1, 0)?;
+        rmw_reg_checked_io(&mut io, SEC2_BASE + 0x624, 0, 0x80).map_err(Stage1Error::stopped)?;
+        rmw_reg_checked_io(&mut io, SEC2_BASE + 0x10c, 1, 0).map_err(Stage1Error::stopped)?;
     }
     for i in 0..8u32 {
-        guard.write(SEC2_BASE + 0x600 + i * 4, 0x4)?;
+        guard
+            .write(SEC2_BASE + 0x600 + i * 4, 0x4)
+            .map_err(Stage1Error::stopped)?;
     }
-    guard.write(SEC2_EMEMC0, 1 << 24)?;
+    guard
+        .write(SEC2_EMEMC0, 1 << 24)
+        .map_err(Stage1Error::stopped)?;
     for _ in 0..32u32 {
-        guard.write(SEC2_EMEMD0, 0)?;
+        guard.write(SEC2_EMEMD0, 0).map_err(Stage1Error::stopped)?;
     }
 
     // Record WPR1 ownership before starting SEC2 HS ACR so any subsequent failure
@@ -1618,7 +1661,8 @@ fn run_sec2_hs_acr(
         rec.set_wpr_obligation(true);
         guard.set_gp104_pmu_i2c_recovery(rec);
     }
-    load_and_start_hs_falcon(guard, SEC2_BASE, img_bytes, layout)?;
+    load_and_start_hs_falcon(guard, SEC2_BASE, img_bytes, layout)
+        .map_err(Stage1Error::unconfirmed_sec2)?;
 
     let (elapsed_us, cpuctl, irqstat, halted) = {
         let mut io = LockedIo { guard };
@@ -1633,7 +1677,8 @@ fn run_sec2_hs_acr(
             |io, sctl| {
                 let _ = reset_falcon_engctl_if_hs_mode(io, SEC2_BASE, 5, sctl);
             },
-        )?
+        )
+        .map_err(Stage1Error::unconfirmed_sec2)?
     };
     let _ = guard.write(SEC2_BASE + 0x4, 0x10);
     notes.note(0x4c47_0150, elapsed_us);
@@ -1796,7 +1841,7 @@ pub(crate) fn run_stage1_acr(
     fw: &Gp106Stage1Firmware,
     vram_bytes: u64,
     flush_word: Option<u32>,
-) -> Result<Option<Stage1Result>, i32> {
+) -> Result<Option<Stage1Result>, Stage1Error> {
     let legacy_pack = legacy_fw.as_ref().ok().and_then(|loaded| loaded.pack().ok());
     let runtime_pack = gp104_runtime_fw
         .and_then(|res| res.as_ref().ok())
@@ -1820,13 +1865,13 @@ pub(crate) fn run_stage1_acr(
 
     let ws_store = Storage::zeroed(mem::size_of::<Workspace>())
         .filter(|s| s.aligned_for::<Workspace>())
-        .ok_or(-12)?;
+        .ok_or(Stage1Error::stopped(-12))?;
     // SAFETY: `ws_store` is exclusively owned, zeroed, and aligned for `Workspace`.
     let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
 
     let clients_store = Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>())
         .filter(|s| s.aligned_for::<MaybeUninit<Stage1Clients<'_>>>())
-        .ok_or(-12)?;
+        .ok_or(Stage1Error::stopped(-12))?;
     // SAFETY: `clients_store` is exclusively owned, aligned storage for `MaybeUninit<Stage1Clients>`;
     // `MaybeUninit` permits any initial bit pattern.
     let clients_uninit = unsafe {
@@ -1850,7 +1895,8 @@ pub(crate) fn run_stage1_acr(
             has_pack_unload,
             ws,
             clients_uninit,
-        )?
+        )
+        .map_err(Stage1Error::stopped)?
     };
     let Some(Stage1Preflight {
         wpr_primary,
@@ -1871,30 +1917,46 @@ pub(crate) fn run_stage1_acr(
     // NVDEC VPR scrub, PMU ACR unload, or WPR1 upload so missing/corrupt firmware fails
     // closed without mutating GPU state. Always unload any pre-locked WPR1 and
     // authenticate the newly composed WPR1 image rather than trusting existing bounds.
-    let fuse_word = guard.read(hs::REG_10AC08)?;
+    let fuse_word = guard.read(hs::REG_10AC08).map_err(Stage1Error::stopped)?;
     if is_pri_fault_word(fuse_word) {
-        return Err(-5);
+        return Err(Stage1Error::stopped(-5));
     }
     let debug_mode = (fuse_word >> 20) & 1 != 0;
     let (total_bytes, alloc_bytes, attrs, has_pmu, blob_buf) =
-        compose_wpr1(fw, clients, ws, wpr_primary, debug_mode)?;
+        compose_wpr1(fw, clients, ws, wpr_primary, debug_mode).map_err(Stage1Error::stopped)?;
 
     let use_580_acr = has_pmu && acr_pack.is_some_and(gp106_acr::records_present);
     let attributes = if use_580_acr { attrs } else { [0xfu32, 0xcu32] };
     let notes = Notes(guard.pci_token());
 
     let scrubber_hs = if need_scrub {
-        Some(prepare_hs_bin(fw.bytes(FW_NVDEC_SCRUBBER).ok_or(-2)?, debug_mode)?)
+        Some(
+            prepare_hs_bin(
+                fw.bytes(FW_NVDEC_SCRUBBER).ok_or(Stage1Error::stopped(-2))?,
+                debug_mode,
+            )
+            .map_err(Stage1Error::stopped)?,
+        )
     } else {
         None
     };
     let unload_hs = if need_unload {
-        Some(prepare_hs_bin(fw.bytes(FW_ACR_UNLOAD).ok_or(-2)?, debug_mode)?)
+        Some(
+            prepare_hs_bin(
+                fw.bytes(FW_ACR_UNLOAD).ok_or(Stage1Error::stopped(-2))?,
+                debug_mode,
+            )
+            .map_err(Stage1Error::stopped)?,
+        )
     } else {
         if !has_pack_unload {
             // Validate stop-time `ucode_unload.bin` before touching hardware when it is the
             // only available unload image, so Stage 1 never locks an un-retirable WPR1.
-            let _ = prepare_hs_bin(fw.bytes(FW_ACR_UNLOAD).ok_or(-2)?, debug_mode)?;
+            let _ = prepare_hs_bin(
+                fw.bytes(FW_ACR_UNLOAD).ok_or(Stage1Error::stopped(-2))?,
+                debug_mode,
+            )
+            .map_err(Stage1Error::stopped)?;
         }
         None
     };
@@ -1909,24 +1971,29 @@ pub(crate) fn run_stage1_acr(
         alloc_bytes,
         attributes,
         ws,
-    )?;
+    )
+    .map_err(Stage1Error::stopped)?;
 
-    guard.check_or_claim_gp104_recovery()?;
+    guard
+        .check_or_claim_gp104_recovery()
+        .map_err(Stage1Error::stopped)?;
     if guard.devinit_progress().get() == DevinitProgress::DmaRetained {
-        return Err(-5);
+        return Err(Stage1Error::stopped(-5));
     }
-    let imported = guard.reserve_gp104_recovery_slot()?;
+    let imported = guard
+        .reserve_gp104_recovery_slot()
+        .map_err(Stage1Error::stopped)?;
     if imported && !guard.gp104_pmu_i2c_recovery().is_clean() {
-        return Err(-16);
+        return Err(Stage1Error::stopped(-16));
     }
 
-    restore_flush_address_register(guard, &notes, flush_word)?;
+    restore_flush_address_register(guard, &notes, flush_word).map_err(Stage1Error::stopped)?;
 
     if let Some((buf, lay)) = scrubber_hs {
-        run_nvdec_vpr_scrubber(guard, buf.as_slice(), lay)?;
+        run_nvdec_vpr_scrubber(guard, buf.as_slice(), lay).map_err(Stage1Error::stopped)?;
     }
     if let Some((buf, lay)) = unload_hs {
-        run_pmu_hs_acr_unload(guard, buf.as_slice(), lay)?;
+        run_pmu_hs_acr_unload(guard, buf.as_slice(), lay).map_err(Stage1Error::stopped)?;
     }
 
     notes.note(0x4c47_0112, total_bytes as u32);
@@ -1937,7 +2004,8 @@ pub(crate) fn run_stage1_acr(
         wpr_shadow,
         &blob_buf.as_slice()[..total_bytes],
         alloc_bytes,
-    )?;
+    )
+    .map_err(Stage1Error::stopped)?;
     drop(blob_buf);
     notes.note(0x4c47_0115, rb_pri);
     notes.note(0x4c47_0116, rb_shd);
@@ -1954,17 +2022,19 @@ pub(crate) fn run_stage1_acr(
     ) {
         Ok(res) => Ok(Some(res)),
         Err(err) => {
-            let unlocked = {
-                let mut io = LockedIo { guard };
-                read_wpr1_region_checked_io(&mut io)
-                    .ok()
-                    .is_some_and(is_wpr_unlocked)
-            };
-            if unlocked {
-                let mut rec = guard.gp104_pmu_i2c_recovery();
-                rec.set_wpr_obligation(false);
-                guard.set_gp104_pmu_i2c_recovery(rec);
-                guard.release_gp104_recovery_if_clean();
+            if err.sec2_stopped {
+                let unlocked = {
+                    let mut io = LockedIo { guard };
+                    read_wpr1_region_checked_io(&mut io)
+                        .ok()
+                        .is_some_and(is_wpr_unlocked)
+                };
+                if unlocked {
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    rec.set_wpr_obligation(false);
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                    guard.release_gp104_recovery_if_clean();
+                }
             }
             Err(err)
         }
@@ -2466,19 +2536,38 @@ mod tests {
     fn sec2_halt_timeout_fails_even_when_mailbox_and_wpr_appear_valid() {
         assert_eq!(
             finalize_sec2_hs_acr_outcome(false, NvStatus::OK, NvStatus::OK, None),
-            Err(-110)
+            Err(Stage1Error {
+                errno: -110,
+                sec2_stopped: false,
+            })
         );
         assert_eq!(
             finalize_sec2_hs_acr_outcome(true, NvStatus(1), NvStatus::OK, None),
-            Err(-5)
+            Err(Stage1Error {
+                errno: -5,
+                sec2_stopped: true,
+            })
         );
         assert_eq!(
             finalize_sec2_hs_acr_outcome(true, NvStatus::OK, NvStatus(1), None),
-            Err(-5)
+            Err(Stage1Error {
+                errno: -5,
+                sec2_stopped: true,
+            })
+        );
+        assert_eq!(
+            finalize_sec2_hs_acr_outcome(true, NvStatus(1), NvStatus::OK, Some(-5)),
+            Err(Stage1Error {
+                errno: -5,
+                sec2_stopped: false,
+            })
         );
         assert_eq!(
             finalize_sec2_hs_acr_outcome(true, NvStatus::OK, NvStatus::OK, Some(-110)),
-            Err(-110)
+            Err(Stage1Error {
+                errno: -110,
+                sec2_stopped: false,
+            })
         );
         assert_eq!(
             finalize_sec2_hs_acr_outcome(true, NvStatus::OK, NvStatus::OK, None),
