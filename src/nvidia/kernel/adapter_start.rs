@@ -2047,6 +2047,11 @@ const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
+/// GM107's FECS/GPCCS may still be running. After a failed netlist start, the reset or the cleanup
+/// could not confirm a quiet GR (value: the errno of the start). After a warm stop or a failed
+/// activation, the unload failed (value: its errno), or was skipped because the engines are not
+/// known to have stopped (`-EBUSY`).
+const NOTE_LEGACY_GR_UNLOAD_FAIL: u32 = 0x4c47_000b;
 const NOTE_LEGACY_INA3221: u32 = 0x4c47_0024;
 /// Kepler (GK10x) diagnostic VRAM size, measured by `read_kepler_fb_bytes`
 /// and logged on the first-open refusal (low/high 32-bit halves; 0/0 = refused).
@@ -2622,9 +2627,8 @@ fn poll_legacy_ina3221(
     probe_override: bool,
 ) -> LegacyIna3221Poll {
     use nv_rs_core::gpu::pmgr_i2c::{
-        ina3221_read_board_power_fxp8_8, port_reg, I2cError, INA3221_DIE_ID_3221,
-        INA3221_MFG_ID_TI, OFF_OVERRIDE, OVERRIDE_SCL_OUT, OVERRIDE_SDA_OUT,
-        OVERRIDE_SIGNALS_ENABLE,
+        ina3221_read_board_power_fxp8_8, port_reg, I2cError, OFF_OVERRIDE, OVERRIDE_SCL_OUT,
+        OVERRIDE_SDA_OUT, OVERRIDE_SIGNALS_ENABLE,
     };
     use nv_rs_core::gpu::registers::RegisterIo;
 
@@ -2647,7 +2651,7 @@ fn poll_legacy_ina3221(
         |us| unsafe { nv_rs_os_busy_us(us) },
     ) {
         Ok(reading) => {
-            if reading.mfg_id != INA3221_MFG_ID_TI || reading.die_id != INA3221_DIE_ID_3221 {
+            if !reading.is_ti_3221() {
                 return LegacyIna3221Poll::Unavailable {
                     code: 7,
                     override_rb: 0,
@@ -2666,8 +2670,9 @@ fn poll_legacy_ina3221(
                 I2cError::NoAck => (4, true),
                 I2cError::Timeout => (5, true),
                 I2cError::BusBusy => (6, true),
+                I2cError::InvalidSample => (8, true),
             };
-            let override_rb = if probe_override {
+            let override_rb = if probe_override && !matches!(err, I2cError::InvalidSample) {
                 if let Some(ov_reg) = port_reg(u32::from(cfg.port), OFF_OVERRIDE) {
                     if let Ok(prev) = regs.read32(ov_reg) {
                         let _ = regs.write32(
@@ -2710,6 +2715,171 @@ const fn pascal_pmu_i2c_chip(id: nv_rs_core::gpu::legacy_hal::chip::ChipId) -> b
         | nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106 => true,
         _ => false,
     }
+}
+
+/// Decoded GM107 GR netlist (`0x1147e08`, `_nv032796rm`) held in heap storage so
+/// `boot_maxwell_pascal_pre_gsp_inner` keeps its stack frame small.
+struct Gm107NetlistStorage {
+    storage: nvdec_bringup::Storage,
+    bytes: usize,
+}
+
+impl Gm107NetlistStorage {
+    fn bytes(&self) -> &[u8] {
+        // SAFETY: `self.storage` is exclusively owned, valid for `GM107_GR_NETLIST_MAX_BYTES`,
+        // and `self.bytes <= GM107_GR_NETLIST_MAX_BYTES` bytes were initialized by `unpack`.
+        unsafe {
+            core::slice::from_raw_parts(self.storage.pointer.cast::<u8>().as_ptr(), self.bytes)
+        }
+    }
+}
+
+/// Decodes GM107's GR netlist (`0x1147e08`) from `gm20x.fw` in sleepable context before BAR0
+/// is locked. Returns `None` if `gm20x.fw` is absent or predates `0x1147e08`, keeping older
+/// firmware packs non-breaking.
+#[inline(never)]
+fn prepare_gm107_netlist(
+    firmware: &Result<LoadedPack, firmware_pack::Error>,
+) -> Option<Gm107NetlistStorage> {
+    use nv_rs_core::gpu::{firmware_unpack, legacy_hal::pre_gsp_boot};
+
+    let pack = firmware.as_ref().ok()?.pack().ok()?;
+    let record = pack.descriptor(pre_gsp_boot::GM107_GR_NETLIST_DESCRIPTOR)?;
+    let bytes = record.header.decoded_size as usize;
+    if bytes == 0 || bytes > pre_gsp_boot::GM107_GR_NETLIST_MAX_BYTES {
+        return None;
+    }
+    let storage = nvdec_bringup::Storage::zeroed(pre_gsp_boot::GM107_GR_NETLIST_MAX_BYTES)?;
+    let workspace =
+        nvdec_bringup::Storage::zeroed(core::mem::size_of::<firmware_unpack::Workspace>())
+            .filter(|w| w.aligned_for::<firmware_unpack::Workspace>())?;
+    // SAFETY: `storage` and `workspace` are freshly zeroed, exclusively owned, and aligned
+    // (`bytes <= GM107_GR_NETLIST_MAX_BYTES`; `workspace` checked via `aligned_for`).
+    let (output, work) = unsafe {
+        (
+            core::slice::from_raw_parts_mut(storage.pointer.cast::<u8>().as_ptr(), bytes),
+            &mut *workspace
+                .pointer
+                .cast::<firmware_unpack::Workspace>()
+                .as_ptr(),
+        )
+    };
+    firmware_unpack::unpack(
+        record.header,
+        record.stored,
+        output,
+        work,
+        firmware_unpack::Limits {
+            max_output: bytes,
+            max_blocks: 4096,
+            max_symbols: 1 << 24,
+        },
+    )
+    .ok()?;
+    pre_gsp_boot::extract_gm107_fecs_images(output).ok()?;
+    drop(workspace);
+    Some(Gm107NetlistStorage { storage, bytes })
+}
+
+#[inline(never)]
+fn boot_gm107_netlist_fecs(
+    pci: *mut core::ffi::c_void,
+    guard: &mut LockedGpuRegisters,
+    netlist: &Gm107NetlistStorage,
+) -> Result<Option<u64>, i32> {
+    use nv_rs_core::gpu::legacy_hal::{
+        chip::ChipId,
+        pre_gsp_boot::{self, Gm107FecsError},
+    };
+
+    let Ok(images) = pre_gsp_boot::extract_gm107_fecs_images(netlist.bytes()) else {
+        return Ok(None);
+    };
+    let result = pre_gsp_boot::boot_gm107_fecs_gpccs(
+        ChipId::Gm107,
+        &images,
+        &mut McRegisters(guard),
+        &mut |us| {
+            // SAFETY: `nv_rs_os_busy_us` is a pure busy-delay helper safe in register-lock context.
+            unsafe { nv_rs_os_busy_us(us) }
+        },
+    );
+    let errno = |err| match err {
+        Gm107FecsError::ScrubTimeout
+        | Gm107FecsError::ReadyTimeout
+        | Gm107FecsError::QueryTimeout => -110,
+        Gm107FecsError::Register(st) => status_errno(st),
+        Gm107FecsError::BusLost
+        | Gm107FecsError::ResetFailed
+        | Gm107FecsError::VerifyMismatch
+        | Gm107FecsError::MailboxNotCleared => -5,
+        Gm107FecsError::UnsupportedChip
+        | Gm107FecsError::NetlistInvalid
+        | Gm107FecsError::InvalidSize => -22,
+    };
+    pre_gsp_boot::gm107_netlist_step4_outcome(result, |err| {
+        // SAFETY: the caller's lease keeps `pci` live.
+        unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GR_UNLOAD_FAIL, errno(err) as u32) }
+    })
+    .map_err(errno)
+}
+
+/// Unloads GM107's netlist Falcons if this start `booted` them and the engines are `retired`.
+/// Falcons left loaded are logged, because the caller may have an earlier error to return.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn unload_gm107_netlist_fecs(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    booted: bool,
+    retired: bool,
+) -> Result<(), i32> {
+    use nv_rs_core::gpu::legacy_hal::{chip::ChipId, pre_gsp_boot};
+
+    pre_gsp_boot::unload_booted_gm107_netlist(
+        booted,
+        retired,
+        || {
+            // SAFETY: Caller holds the runtime stop or activation-failure path with no active
+            // register lock guard on this lease.
+            let mut guard = unsafe { lease.lock_register_io() }?;
+            let ok = pre_gsp_boot::unload_gm107_fecs_gpccs(
+                ChipId::Gm107,
+                &mut McRegisters(&mut guard),
+                &mut |us| {
+                    // SAFETY: `nv_rs_os_busy_us` is a pure busy-delay helper safe in register-lock context.
+                    unsafe { nv_rs_os_busy_us(us) }
+                },
+            );
+            if ok {
+                Ok(())
+            } else {
+                Err(-5)
+            }
+        },
+        // SAFETY: `lease` keeps `pci` live, and the register lock is released by now.
+        |err| unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_GR_UNLOAD_FAIL, err as u32) },
+    )
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+unsafe fn poll_and_publish_legacy_fbpa_ecc(
+    lease: &GpuLease,
+    pci: *mut core::ffi::c_void,
+    partition_mask: u16,
+) {
+    // SAFETY: `lease` is an active runtime `GpuLease`; `lock_register_io` synchronizes BAR0 register reads.
+    let Ok(mut regs) = (unsafe { lease.lock_register_io() }) else {
+        let empty = nv_rs_core::gpu::hbm_clock::FbpaEccSnapshot::zero();
+        // SAFETY: `pci` is an active registered PCI token for this runtime.
+        unsafe { crate::rmapi_node::update_live_ecc(pci, &empty) };
+        return;
+    };
+    let ecc = nv_rs_core::gpu::hbm_clock::poll_fbpa_ecc_partitions(&mut regs, partition_mask);
+    drop(regs);
+    // SAFETY: `pci` is an active registered PCI token for this runtime.
+    unsafe { crate::rmapi_node::update_live_ecc(pci, &ecc) };
 }
 
 #[inline(never)]
@@ -2793,6 +2963,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
     }
+    // The edu guest build has no runtime stop to unload the Falcons in, so it doesn't boot them.
+    let gm107_netlist = if cfg!(not(nv_rs_edu_guest)) && runtime && profile.id == ChipId::Gm107 {
+        prepare_gm107_netlist(&legacy_fw)
+    } else {
+        None
+    };
 
     #[cfg(not(nv_rs_edu_guest))]
     if pascal_pmu_i2c_chip(profile.id) {
@@ -2973,7 +3149,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     // What ACR answered, or `None` when it did not run.
     let mut acr: Option<Result<u32, i32>> = None;
-    let init_res: Result<u64, i32> = (|| {
+    let init_res: Result<(u64, bool), i32> = (|| {
         let _pmc_enable = guard.read(0x0000_0200).unwrap_or(0);
         let _ptop = pre_gsp_boot::parse_ptop_device_info(|reg| guard.read(reg).ok());
         // CE0 serves runlist 4 and CE2 shares runlist 0 with GR0 on the GTX 750 Ti, the Quadro
@@ -3041,17 +3217,28 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             }
         }
 
-        // 4. FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
-        let main_ctx_size =
-            pre_gsp_boot::discover_fecs_ctx_size(|ops| exec_legacy_mmio_ops(&mut guard, ops))?;
+        // 4. GM107 non-secure FECS/GPCCS netlist boot (`0x1147e08` in `gm20x.fw`, `_nv032796rm`)
+        //    or FECS golden context size discovery (`FECS_METHOD_DISCOVER_IMAGE_SIZE = 0x10`).
+        //    If netlist boot fails and cleanup confirms a quiescent GR state, fall through
+        //    to the legacy discovery path below so init is no worse than master.
+        let netlist_ctx_size = if let Some(netlist) = gm107_netlist.as_ref() {
+            boot_gm107_netlist_fecs(pci, &mut guard, netlist)?
+        } else {
+            None
+        };
+        let main_ctx_size = if let Some(sz) = netlist_ctx_size {
+            sz
+        } else {
+            pre_gsp_boot::discover_fecs_ctx_size(|ops| exec_legacy_mmio_ops(&mut guard, ops))?
+        };
         unsafe {
             nv_rs_bringup_note(pci, NOTE_LEGACY_FECS_SZ, main_ctx_size as u32);
             nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 2);
         }
-        Ok(main_ctx_size)
+        Ok((main_ctx_size, netlist_ctx_size.is_some()))
     })();
-    let main_ctx_size = match init_res {
-        Ok(sz) => sz,
+    let (main_ctx_size, gm107_netlist_booted) = match init_res {
+        Ok(pair) => pair,
         Err(err) => {
             restore_retained_memory_baselines(lease, pci, &mut guard);
             return Err(err);
@@ -3096,32 +3283,62 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // deactivate, as the GV100 path (`ApiGuard`) and `ga10x::open` do. Without
             // it this thread exits holding the lock and the next remove deadlocks.
             let _api = ApiGuard::acquire();
-            crate::rmapi_node::activate_legacy_runtime(
+            if let Err(failure) = crate::rmapi_node::activate_legacy_runtime(
                 pci,
                 profile,
                 main_ctx_size,
                 vram_bytes,
                 userd_eligible,
-            )?;
+            ) {
+                // The activation error is the one to return; an unload that failed or was skipped is
+                // in the log.
+                let _ = unload_gm107_netlist_fecs(
+                    lease,
+                    pci,
+                    gm107_netlist_booted,
+                    failure.retirement.is_ok(),
+                );
+                return Err(failure.error);
+            }
             let mut legacy_ina3221 = crate::rmapi_node::legacy_ina3221_config(pci);
             let mut pmu_i2c_err: Option<i32> = None;
             let mut pmu_i2c = match (legacy_ina3221, gp104_runtime_fw.as_ref()) {
-                (Some(_), Some(fw)) => match crate::gp104_pmu_i2c::Session::start(
-                    lease,
-                    fw,
-                    probed_vram_bytes,
-                    vram_bytes,
-                ) {
-                    Ok(session) => Some(session),
-                    Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
-                    Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
-                        pmu_i2c_err = Some(err);
-                        None
+                (Some(_), Some(fw)) => {
+                    let mut retired_pages =
+                        crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::<u64>::new());
+                    let mut reserved_ranges = crate::kernel_vec::AutoKernelVec(
+                        crate::kernel_vec::KernelVec::<nv_rs_core::gpu::pmu_i2c::ReservedRange>::new(),
+                    );
+                    let constraints_ok = crate::rmapi_node::legacy_pmu_i2c_carve_constraints(
+                        pci,
+                        &mut retired_pages.0,
+                        &mut reserved_ranges.0,
+                    );
+                    let res = crate::gp104_pmu_i2c::Session::start(
+                        lease,
+                        fw,
+                        probed_vram_bytes,
+                        vram_bytes,
+                        constraints_ok.then_some(retired_pages.0.as_slice()),
+                        reserved_ranges.0.as_slice(),
+                    );
+                    match res {
+                        Ok(session) => Some(session),
+                        Err(crate::gp104_pmu_i2c::StartError::Clean(_)) => None,
+                        Err(crate::gp104_pmu_i2c::StartError::Unresolved(err)) => {
+                            pmu_i2c_err = Some(err);
+                            None
+                        }
                     }
-                },
+                }
                 _ => None,
             };
             let mut park_err: Option<i32> = pmu_i2c_err;
+            let pascal_ecc_mask = if profile.id.is_pascal() {
+                crate::rmapi_node::gpu_ecc_partition_mask(pci)
+            } else {
+                0
+            };
             if park_err.is_none() {
                 let init_power_mw = match legacy_ina3221 {
                     None => {
@@ -3164,6 +3381,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     }
                 };
                 crate::rmapi_node::update_live_telemetry(pci, 0, None, init_power_mw, None, true);
+                if pascal_ecc_mask != 0 {
+                    poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
+                }
                 nv_rs_bringup_note(pci, NOTE_LEGACY_STAGE, 3);
                 if let Some(what) = profile.id.no_compute_log() {
                     nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
@@ -3189,6 +3409,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             crate::rmapi_node::update_live_telemetry(
                                 pci, 0, None, hw_power_mw, None, false,
                             );
+                            if pascal_ecc_mask != 0 {
+                                poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
+                            }
                         }
                         3 => nv_rs_runtime_hshub_complete(pci, -95),
                         rc => {
@@ -3209,9 +3432,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             } else {
                 None
             };
-            // Invalidate live power telemetry on legacy runtime retirement so a stopped
-            // producer never leaves a stale reading in RMAPI GPU facts.
+            // Invalidate live power and volatile ECC telemetry on legacy runtime retirement so a
+            // stopped producer never leaves stale readings or baselines in RMAPI GPU facts.
             crate::rmapi_node::update_live_telemetry(pci, 0, None, None, None, true);
+            if pascal_ecc_mask != 0 {
+                crate::rmapi_node::clear_live_ecc(pci);
+            }
             let mut restore_err: Option<i32> = None;
             if profile.id.is_pascal() {
                 match lease.lock_register_io() {
@@ -3251,6 +3477,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 }
             }
             let retired = crate::rmapi_node::deactivate_runtime(pci);
+            // Only reset PGRAPH to unload the netlist Falcons after RMAPI confirms engines
+            // retired; otherwise leave active work undisturbed as master does.
+            if let Err(err) =
+                unload_gm107_netlist_fecs(lease, pci, gm107_netlist_booted, retired.is_ok())
+            {
+                restore_err = restore_err.or(Some(err));
+            }
             return stop_err.or(restore_err).or(park_err).map_or(retired, Err);
         }
     }
@@ -3978,6 +4211,47 @@ mod pm_verify_tests {
                 let _ = &self.mmio;
             }
         }
+    }
+
+    /// A Maxwell start that finds an earlier session's engines unconfirmed must end before it
+    /// writes a register: the GM107 netlist boot further down resets PGRAPH.
+    #[test]
+    fn legacy_start_with_retained_engines_ends_before_any_register_write() {
+        use nv_rs_core::gpu::legacy_hal::chip::{profile_for_chip, ChipId};
+        unsafe extern "C" {
+            safe fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
+        }
+        const GPU: u32 = 0x4200;
+
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let engines = crate::rmapi_node::test_engine_pool();
+        let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0, 0x1170_0000);
+        let lease = gpu.lease();
+        let start = || {
+            let before = gpu.writes();
+            let result = super::boot_maxwell_pascal_pre_gsp_inner(
+                &lease,
+                profile_for_chip(ChipId::Gm107),
+                1,
+                true,
+            );
+            (result, gpu.writes() - before)
+        };
+
+        nv_rs_test_pci_gpu_id_set(GPU);
+        // SAFETY: the pool lock makes this test the only user of the engines.
+        unsafe { (&mut *engines).set_test_unmap_recovery(GPU) };
+        let refused = start();
+        // SAFETY: as above.
+        unsafe { (&mut *engines).clear_test_engine() };
+        // Control: with nothing retained the same start writes registers and gets as far as the
+        // activation, which this fixture has no RM node for.
+        let (control, control_writes) = start();
+        nv_rs_test_pci_gpu_id_set(u32::MAX);
+
+        assert_eq!(refused, (Err(-16), 0));
+        assert_eq!(control, Err(-19));
+        assert_ne!(control_writes, 0);
     }
 
     fn fail_cold_post() -> Result<(), i32> {

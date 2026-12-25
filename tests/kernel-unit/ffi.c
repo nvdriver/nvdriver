@@ -103,9 +103,20 @@ static u64 fixture_host_ns(void)
 /* For a test that measures its waits: while host time is stopped, a pause of the host does not count. */
 static u64 fixture_host_stopped_at;
 void fixture_clock_stop_host_time(bool stop) { fixture_host_stopped_at = stop ? fixture_host_ns() : 0; }
+/* A DMA revocation due at a time of this clock (TestDmaRevoked::from in ga10x_gsp.rs): it takes effect when the clock
+ * is read at or past that time. A host thread that revokes after some host time cannot stand in for it, as the waits
+ * above make this clock run far ahead of the host's: a 20 ms host sleep came to seconds of a polling wait. */
+void fixture_suspend_dma_revoke(bool revoked); /* tests/dma-mock/ffi.c */
+static u64 fixture_dma_revoke_at;
+void fixture_clock_revoke_dma_at(u64 at) { fixture_dma_revoke_at = at; }
 u64 nv_rs_clock_monotonic_ns(void)
 {
-    return (fixture_host_stopped_at ? fixture_host_stopped_at : fixture_host_ns()) + fixture_waited_ns;
+    u64 now = (fixture_host_stopped_at ? fixture_host_stopped_at : fixture_host_ns()) + fixture_waited_ns;
+    if (fixture_dma_revoke_at && now >= fixture_dma_revoke_at) {
+        fixture_dma_revoke_at = 0;
+        fixture_suspend_dma_revoke(true);
+    }
+    return now;
 }
 /* Host stand-in for clock_adapter.c: one 4 ms tick (HZ=250), the same order as a kernel jiffy. */
 u64 nv_rs_clock_tick_resolution_ns(void) { return 4000000; }
@@ -1456,3 +1467,29 @@ bool nv_rs_pci_relaxed_ordering_active(void *pci)
 
 void nv_rs_hmm_lock(void) {}
 void nv_rs_hmm_unlock(void) {}
+
+/* Services of the Maxwell/Pascal start. The fixture has no options set and no firmware file. */
+bool nv_rs_ri_inforom(void) { return false; }
+bool nv_rs_pascal_cold_post_unverified(void) { return false; }
+bool nv_rs_gp100_cold_post(void) { return false; }
+u32 nv_rs_gp100_cold_fb(void) { return 0; }
+bool nv_rs_uvm_pma_window_enabled(void) { return false; }
+int nv_rs_open_trace_enabled(void) { return 0; }
+u32 nv_rs_vram_limit_mb(void) { return 0; }
+size_t nv_rs_vram_limit_mb_map_copy(uint8_t *, size_t) { return 0; }
+u32 nv_rs_p100_hbm_ndiv(void) { return 0; }
+size_t nv_rs_p100_hbm_ndiv_map_copy(uint8_t *, size_t) { return 0; }
+u32 nv_rs_gddr5x_timing_profile(void) { return 0; }
+size_t nv_rs_gddr5x_timing_map_copy(uint8_t *, size_t) { return 0; }
+void nv_rs_gddr5x_timing_log(u32, u32, u32, u32, u32) {}
+void nv_rs_hbm_clock_arch_log(u32, u32, u32, u32, u32, u32) {}
+void nv_rs_legacy_fw_log(void *, const uint8_t *, int) {}
+void nv_rs_legacy_no_compute_log(void *, u32, int, u32) {}
+/* Only a start that activates its engines gets to these, and no kernel-unit test does. */
+void *nv_rs_pci_pdev(void *) { abort(); }
+int nv_rs_pci_bar0_info(void *, u64 *, u64 *, u64 *) { abort(); }
+u32 nv_rs_rmapi_gpu_dma_bits(u32) { abort(); }
+void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
+int nv_rs_runtime_park_wait(void *) { abort(); }
+void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
+void nv_rs_runtime_hshub_complete(void *, int) { abort(); }

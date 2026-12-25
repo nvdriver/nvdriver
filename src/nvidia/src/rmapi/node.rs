@@ -5350,9 +5350,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         writes: &mut UserWrites,
     ) -> NvStatus {
         let mut neg_buf = [0u8; 64];
-        let neg_slice = if request.cmd == client::CMD_BUILD_VERSION
-            || request.cmd == client::CMD_BUILD_VERSION_V2
-        {
+        let neg_slice = if client::serves_negotiated_version(request.cmd) {
             // Select the negotiated version from `file_owner` (the physical issuing file)
             // rather than `caller.owner` (which may be a registered control file) or
             // `request.client`'s owner, while preserving `Server::control_with_version`'s
@@ -7158,16 +7156,18 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             CeMapping::from_registers_for_arch(arch, &words)
         };
         // With a word of the chip's window unread, or not asked for, the map is partly or wholly a default:
-        // it does not replace one that an earlier open gave.
-        let ce_complete = complete(facts, 2, 2 + kernel_ce::REGISTERS.len());
-        facts.ce = match mapping {
+        // it replaces one that an earlier open gave only if it has each word of that one, and more.
+        let ce_read = CeMapping::words_read(arch, &words);
+        let ce_better = complete(facts, 2, 2 + kernel_ce::REGISTERS.len())
+            || (ce_read & facts.ce_words == facts.ce_words && ce_read != facts.ce_words);
+        match mapping {
             // `refresh_invalidated_ce` reads the map again when the topology change is complete.
-            _ if facts.ce == CeState::Invalidated => facts.ce,
-            _ if !ce_complete && matches!(facts.ce, CeState::Loaded(_)) => facts.ce,
-            Some(mapping) => CeState::Loaded(mapping),
-            None if facts.ce == CeState::NotLoaded => CeState::Unknown, // `gpu_open` did this before
-            None => facts.ce,
-        };
+            _ if facts.ce == CeState::Invalidated => {}
+            _ if !ce_better && matches!(facts.ce, CeState::Loaded(_)) => {}
+            Some(mapping) => facts.publish_ce(mapping, &words),
+            None if facts.ce == CeState::NotLoaded => facts.ce = CeState::Unknown, // `gpu_open` did this before
+            None => {}
+        }
         // ATTACH_REGISTERS[29] is NV_THERM_I2CS_SENSOR_00 (0x20400): integer °C in bits [8:0].
         // `gpu_attach_register` reads the chip's die sensor there instead when it is modelled
         // (`DieSensor`). No reading is unknown (0), and does not replace an earlier one.
@@ -7177,15 +7177,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }) {
             facts.temp_celsius = celsius;
         }
-        // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS. `from_registers` puts a default in place of some
-        // unread words, so such a result does not replace an earlier one.
+        // ATTACH_REGISTERS[30..41] are FbGeometry::REGISTERS. The decoder puts a default or a fallback word in
+        // place of some words, so a result replaces an earlier one only if it rests on each word of that one, and
+        // on more or on a complete read.
         let fb_words: [u32; super::gpu::FbGeometry::REGISTERS.len()] =
             core::array::from_fn(|i| values[ATTACH_FB + i]);
-        if let Some(geo) = super::gpu::FbGeometry::from_registers(facts.boot0, &fb_words)
-            && (facts.fb_geo.is_none() || complete(facts, ATTACH_FB, ATTACH_VGX_FUSE))
+        if let Some((geo, rests_on)) = super::gpu::FbGeometry::decode(facts.boot0, &fb_words)
+            && (facts.fb_geo.is_none()
+                || (rests_on & facts.fb_words == facts.fb_words
+                    && (complete(facts, ATTACH_FB, ATTACH_VGX_FUSE) || rests_on != facts.fb_words)))
         {
-            facts.fb_geo = Some(geo);
-            facts.props.l2_cache.total_l2_bytes = geo.l2_cache_bytes;
+            facts.publish_fb_geo(geo, rests_on);
         }
         for (index, &value) in values.iter().enumerate() {
             if !failed(value) {
@@ -8264,6 +8266,71 @@ mod version_negotiation_tests {
         let mut writes = UserWrites::default();
         assert_eq!(node.execute(&call, &mut top, &mut params, &mut writes), 0);
         assert_eq!(word(&top, 28), status::INVALID_CLIENT.0);
+    }
+
+    /// 0x137 `NV0000_CTRL_CMD_VGPU_GET_VGPU_VERSION` answers with the range of the release the issuing file
+    /// negotiated, the one 0x13e reports, not that of the fallback; a negotiated release whose range was not read is
+    /// NOT_SUPPORTED with the buffer kept even when the fallback's range is known (SD-244).
+    #[test]
+    fn vgpu_version_0x137_follows_the_issuing_file_negotiated_version() {
+        let r580 = [0x0012_0001u32, 0x001a_0001];
+        let r620 = [0x001a_0001u32, 0x001f_0001];
+        let cases: [(&[u8], &[u8], Option<[u32; 2]>); 3] = [
+            (b"580.178.04", b"620.85.02", Some(r620)),
+            (b"620.85.02", b"580.178.04", Some(r580)),
+            (b"580.178.04", b"620.73.04", None),
+        ];
+        for (fallback, negotiated, want) in cases {
+            let mut node: ControlNode<0, 0> = ControlNode::new();
+            node.configure_version_for_test(false, false, fallback);
+            let owner = 0x3101u64;
+            let client = 0xc137_0001u32;
+            let (rc, _) = run_version_ioctl(&mut node, owner, true, 0, negotiated);
+            assert_eq!(rc, 0);
+            alloc_root(&mut node, owner, client);
+            assert_eq!(
+                read_cstr(&query_build_version_v2(&mut node, owner, client)[..256]),
+                negotiated
+            );
+
+            let mut top = [0u8; 32];
+            set_word(&mut top, 0, client);
+            set_word(&mut top, 4, client);
+            set_word(&mut top, 8, client::CMD_VGPU_GET_VGPU_VERSION);
+            top[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+            set_word(&mut top, 24, 16);
+            let mut params = [0xa5u8; 16];
+            let call = Call {
+                caller: caller_for(owner),
+                escape: escape::RM_CONTROL,
+                control_node: true,
+            };
+            let mut writes = UserWrites::default();
+            assert_eq!(node.execute(&call, &mut top, &mut params, &mut writes), 0);
+            match want {
+                Some([min, max]) => {
+                    assert_eq!(word(&top, 28), status::OK.0, "{fallback:?} {negotiated:?}");
+                    assert_eq!(
+                        [
+                            word(&params, 0),
+                            word(&params, 4),
+                            word(&params, 8),
+                            word(&params, 12)
+                        ],
+                        [min, max, min, max],
+                        "{fallback:?} {negotiated:?}"
+                    );
+                }
+                None => {
+                    assert_eq!(
+                        word(&top, 28),
+                        status::NOT_SUPPORTED.0,
+                        "{fallback:?} {negotiated:?}"
+                    );
+                    assert_eq!(params, [0xa5; 16]);
+                }
+            }
+        }
     }
 
     #[test]
