@@ -17938,7 +17938,7 @@ mod tests {
             table()[other].perf_boosts.pause();
             let before = table()[other].perf_boosts;
             // its slot stays empty, with others behind it
-            assert_eq!(rm_free_object(&mut node.gpu_nice, freed, freed, BOOST_SUB, false), Some(Ok(0)));
+            assert_eq!(rm_free_object(&mut node.gpu_nice, &node.gpus, freed, freed, BOOST_SUB, false, false), Some(Ok(0)));
 
             ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
             ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
@@ -17977,8 +17977,8 @@ mod tests {
                 assert_eq!(program_boost(node, c, 0x12, INF), 0);
             }
             ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
-            assert_eq!(rm_free_object(&mut node.gpu_nice, sub, sub, BOOST_SUB, false), Some(Ok(0)));
-            assert_eq!(free_client(&mut node.gpu_nice, client, BOOST_OWNER), 0);
+            assert_eq!(rm_free_object(&mut node.gpu_nice, &node.gpus, sub, sub, BOOST_SUB, false, false), Some(Ok(0)));
+            assert_eq!(free_client(&mut node.gpu_nice, &node.gpus, client, BOOST_OWNER), 0);
             ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
         });
         assert_eq!(sent[2..], [boost_cleared(sub), boost_cleared(client), [0; 4], [0; 4]]);
