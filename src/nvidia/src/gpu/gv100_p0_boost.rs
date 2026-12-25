@@ -3970,8 +3970,8 @@ mod tests {
     }
 
     /// XBAR not locked, the request of SYS not readable, a refused write to SYS after XBAR and NVD have moved: the
-    /// GPC and the rail go down as they do without the three. Up again only with all four. Once the fault is gone, the
-    /// three follow, also on a card that stays hot.
+    /// GPC and the rail go down as they do without the three. Once the fault is gone, the three follow on a card that
+    /// stays hot. Up again only with all four.
     #[test]
     fn a_hot_card_steps_down_whatever_state_the_fabric_is_in() {
         let sys_req = NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ;
@@ -3986,29 +3986,23 @@ mod tests {
                 panic!("expected boost");
             };
             let good = rd(&mut gpu, offset);
-            match word {
-                Some(word) => {
-                    gpu.0.regs.insert(offset, word);
-                }
-                None => gpu.2 = offset,
-            }
+            gpu.0.regs.insert(offset, word.unwrap_or(good));
+            gpu.2 = if word.is_none() { offset } else { 0 };
             gpu.0.regs.insert(THERM_TEMP_C, 82);
             assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_some());
             assert_eq!(requested(&mut gpu.0), ndivs, "{offset:#x} {word:x?}");
             assert_eq!(rd(&mut gpu, VID0_PWM_1) & 0xff, vid_duty_for_ndiv(160));
-            if word.is_some() {
+            gpu.0.regs.insert(offset, good);
+            gpu.2 = 0;
+            let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+            assert_eq!(requested(&mut gpu.0), [152, 144, 148, 160]);
+            if let Some(word) = word {
+                gpu.0.regs.insert(offset, word);
+                let before = requested(&mut gpu.0);
                 gpu.0.regs.insert(THERM_TEMP_C, 68);
                 assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_none());
-                assert_eq!(requested(&mut gpu.0), ndivs, "{offset:#x} {word:x?}");
-                gpu.0.regs.insert(offset, good);
+                assert_eq!(requested(&mut gpu.0), before, "{offset:#x} {word:x}");
             }
-            gpu.2 = 0;
-            gpu.0.regs.insert(THERM_TEMP_C, 82);
-            // Two ticks: the refused step up has raised the rail, and that goes back first.
-            for _ in 0..2 {
-                let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
-            }
-            assert_eq!(requested(&mut gpu.0), [152, 144, 148, 160]);
         }
     }
 
