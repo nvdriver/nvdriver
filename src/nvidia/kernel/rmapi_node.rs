@@ -4329,6 +4329,16 @@ fn decode_vbios_thermal_policy(
     (!read_failed && decoded).then_some(scratch)
 }
 
+/// The table that [`decode_vbios_thermal_policy`] stored.
+#[cfg(not(nv_rs_edu_guest))]
+fn decoded_policy(
+    storage: &Option<crate::nvdec_bringup::Storage>,
+) -> Option<&nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy> {
+    // SAFETY: `decode_vbios_thermal_policy` zeroed, aligned and initialized the storage as this
+    // type, and the borrow of `storage` keeps it alive.
+    storage.as_ref().map(|storage| unsafe { storage.pointer.cast().as_ref() })
+}
+
 /// Releases a GPU's VBIOS thermal policy slot while `nv_rs_rmapi_node_lock` is held and after
 /// any referencing `GpuFacts::vbios_thermal_policy` has been cleared or retired.
 #[cfg(not(nv_rs_edu_guest))]
@@ -6244,6 +6254,8 @@ unsafe fn finish_runtime_activation(
             refresh_invalidated_ce_states(node);
         }
         let mut bios = None;
+        let mut thermal_policy = None;
+        let mut gv100 = false;
         let mut vbios_power_limits: Option<nv_rs_core::rmapi::nvml_ctrl::PwrLimits> = None;
         let mut gv100_reg: Option<([u8; 16], u32)> = None;
         let function = gp100_inforom_pci_function(node, gpu_id);
@@ -6270,8 +6282,10 @@ unsafe fn finish_runtime_activation(
             let gen_id = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
             set_live_ecc_expected_mask(gpu_id, gen_id, f.known_live_ecc_subp_mask());
             f.l2_layout = nv_rs_core::rmapi::l2_layout::L2Layout::read(f.arch()[0], try_rd);
+            gv100 = f.is_gv100();
+            let policy_slot = gv100.then_some(&mut thermal_policy);
             let (vbios, power_limits) =
-                read_vbios_facts(pci, f, rd, try_rd, true, None, None, None);
+                read_vbios_facts(pci, f, rd, try_rd, true, None, policy_slot, None);
             bios = vbios;
             vbios_power_limits = power_limits;
             f.thermal_event_regs =
@@ -6331,6 +6345,9 @@ unsafe fn finish_runtime_activation(
             crate::modeset_ffi::register_live_gpu(gpu_id);
         }
         publish_bios_version(node_ptr, gpu_id, bios);
+        if gv100 {
+            publish_vbios_thermal_policy(node_ptr, gpu_id, decoded_policy(&thermal_policy));
+        }
         flush_gpu_cache(node_ptr, gpu_id);
     }
     Ok(())
@@ -6364,8 +6381,8 @@ unsafe fn flush_gpu_cache(node: *mut Node, gpu_id: u32) {
 /// `perf_spec_without_bios_version` keeps the runtime path's unconditional PROM perf-test
 /// spec read when the PROM has no readable `B` version token; the legacy path keeps its
 /// version gate. When `thermal_policy` carries a slot, the VBIOS thermal policy is decoded
-/// into it at the same points the inline legacy reads did; the runtime path passes `None`,
-/// so a policy published at attach survives a later runtime activation.
+/// into it at the same points the inline legacy reads did. The runtime path passes one only for
+/// GV100: on a GSP board GSP-RM answers the thermal policy controls.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe fn read_vbios_facts(
     pci: *mut core::ffi::c_void,
@@ -7812,17 +7829,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     .as_ptr()
             }),
         );
-        publish_vbios_thermal_policy(
-            node_ptr,
-            gpu_id,
-            decoded_thermal_policy.as_ref().map(|storage| {
-                // SAFETY: `storage` was zeroed, aligned, and initialized as `VbiosThermalPolicy`.
-                &*storage
-                    .pointer
-                    .cast::<nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy>()
-                    .as_ptr()
-            }),
-        );
+        publish_vbios_thermal_policy(node_ptr, gpu_id, decoded_policy(&decoded_thermal_policy));
         publish_vbios_thermal_channel(
             node_ptr,
             gpu_id,

@@ -20333,6 +20333,59 @@ fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
     );
 }
 
+/// The thresholds of a GV100 are those of the hottest spot. With the 15 C of the VBIOS thermal policy
+/// table stock 580.178.04 answers 90, 89 and 87 C and the shutdown at 90 C on a Tesla V100 PCIe, and
+/// `nvidia-smi` shows a slowdown at 88 C on a Quadro GV100 [O].
+#[test]
+fn gv100_thermal_thresholds_count_from_the_average_temperature() {
+    use crate::rmapi::nvml_ctrl::{self, ThermalEventRegs, VbiosTableRef, VbiosThermalPolicy};
+    static TABLE: VbiosThermalPolicy = VbiosThermalPolicy {
+        hotspot_offset_fxp: 0xf00,
+        ..VbiosThermalPolicy::EMPTY
+    };
+    let words = |thermal1| ThermalEventRegs {
+        shutdown_20054: 0x0864_6900,
+        offset_204a0: 0x1600,
+        evt_ext_overt_2070c: 0x0e60_6900,
+        evt_thermal0_20714: 0x0e60_6800,
+        evt_thermal1_20718: thermal1,
+        offset_206f8: 0,
+    };
+    let mut gpu = GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1);
+    let ask = |gpu: &GpuFacts, event: u8, hottest: u8| {
+        let mut params = [0u8; 24];
+        (params[0], params[8]) = (event, hottest);
+        assert_eq!(
+            nvml_ctrl::thermal_event_temp_for_gpu(gpu, &mut params),
+            status::OK
+        );
+        (word(&params, 4) >> 8, params[0x14])
+    };
+    for (thermal1, slowdown) in [(0x0260_6600, 87), (0x0260_6700, 88)] {
+        gpu.thermal_event_regs = Some(words(thermal1));
+        gpu.vbios_thermal_policy = None;
+        assert_eq!(ask(&gpu, 0x0d, 0), (slowdown + 15, 6));
+        gpu.vbios_thermal_policy = Some(VbiosTableRef::Static(&TABLE));
+        for (event, celsius) in [(0x0a, 90), (0x0c, 89), (0x0d, slowdown), (0x16, 90)] {
+            assert_eq!(ask(&gpu, event, 0), (celsius, 7), "event {event:#x}");
+            assert_eq!(ask(&gpu, event, 1), (celsius + 15, 6), "event {event:#x}");
+        }
+    }
+    // Another chip gives the same answer without a table, with one, and with one without the offset.
+    let mut gp107 = GpuFacts::new(0x1370_00a1, 0x1c81_10de, 0, 0xa1);
+    gp107.thermal_event_regs = gpu.thermal_event_regs;
+    for table in [None, Some(&TABLE), Some(&VbiosThermalPolicy::EMPTY)] {
+        gp107.vbios_thermal_policy = table.map(VbiosTableRef::Static);
+        assert_eq!(ask(&gp107, 0x0d, 0), (103, 6));
+    }
+    // A threshold of the average temperature goes the other way. Types 4 and 5 are such a pair too.
+    for (word, average) in [(0x0270_5700, 7), (0x0250_5700, 5), (0x0240_6600, 5)] {
+        gpu.thermal_event_regs = Some(words(word));
+        assert_eq!(ask(&gpu, 0x0d, 0), (87, average));
+        assert_eq!(ask(&gpu, 0x0d, 1), (102, average - 1));
+    }
+}
+
 /// `0x2080a084`: bytes 0 and 3 are the auto boost flag of the board's VBIOS, or 1 for a board that
 /// stock lists. Stock 580.178.04 answers 0 on a Tesla M10 and `0x01000001` on a Quadro K1200 [O]. The
 /// project, SKU, build and flag byte of each row are those of a VBIOS image, except where noted.
@@ -20955,8 +21008,8 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
         crate::rmapi::nvml_ctrl::VbiosThermalPolicy {
             policy_mask: 1,
             therm_channel_mask: 1,
-            indices: [0xff; 4],
             entries,
+            ..crate::rmapi::nvml_ctrl::VbiosThermalPolicy::EMPTY
         }
     };
 
