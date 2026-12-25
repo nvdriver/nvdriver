@@ -511,6 +511,10 @@ fn pci_is_removed(pci: *mut c_void) -> bool {
     if pci.is_null() {
         return true;
     }
+    #[cfg(all(test, not(nv_rs_edu_guest)))]
+    if let Some(removed) = tests::mock_pci_removed(pci) {
+        return removed;
+    }
     #[cfg(not(nv_rs_edu_guest))]
     // SAFETY: Caller passes a non-null PCI handle owned by the active runtime/IRQ context.
     unsafe {
@@ -8047,6 +8051,28 @@ impl LiveEngine {
         self.deactivate()
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    fn retry_deferred_retirement_with_pci(&mut self, pci: *mut c_void) -> bool {
+        if let Some(mut bar1) = self.deferred_bar1.take() {
+            let saved_gpu_id = self.gpu_id;
+            if bar1
+                .finish_deferred_runtime_hold(pci, || self.retry_retirement(pci))
+                .is_err()
+            {
+                self.gpu_id = saved_gpu_id;
+                self.deferred_bar1 = Some(bar1);
+                false
+            } else {
+                if !self.has_retirement_work() {
+                    self.gpu_id = 0;
+                }
+                !self.has_retirement_work()
+            }
+        } else {
+            self.retry_retirement(pci)
+        }
+    }
+
     #[inline(never)]
     pub fn deactivate(&mut self) -> bool {
         if self.active {
@@ -12130,14 +12156,7 @@ impl LiveEnginePool {
     #[cfg(not(nv_rs_edu_guest))]
     #[inline(never)]
     pub(crate) fn retry_retained_recovery(&mut self, gpu_id: u32, pci: *mut c_void, generation: u64) -> bool {
-        if pci.is_null() || generation == 0 {
-            return false;
-        }
-        #[cfg(test)]
-        let removed = tests::mock_pci_removed(pci).unwrap_or_else(|| unsafe { nv_rs_pci_is_removed(pci) });
-        #[cfg(not(test))]
-        let removed = unsafe { nv_rs_pci_is_removed(pci) };
-        if removed {
+        if pci.is_null() || generation == 0 || pci_is_removed(pci) {
             return false;
         }
         let mut clean = true;
@@ -12149,18 +12168,7 @@ impl LiveEnginePool {
                 clean = false;
                 continue;
             }
-            if let Some(mut bar1) = engine.deferred_bar1.take() {
-                let retired = bar1.finish_deferred_runtime_hold(pci, || engine.retry_retirement(pci));
-                if retired.is_err() {
-                    engine.gpu_id = gpu_id;
-                    engine.deferred_bar1 = Some(bar1);
-                    clean = false;
-                } else {
-                    engine.gpu_id = 0;
-                }
-            } else {
-                clean &= engine.retry_retirement(pci);
-            }
+            clean &= engine.retry_deferred_retirement_with_pci(pci);
         }
         clean
     }
@@ -13549,10 +13557,51 @@ impl LiveEnginePool {
 
     #[inline(never)]
     pub fn shutdown_quiesced(&mut self) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        {
+            self.shutdown_quiesced_with_pci(|generation| {
+                // SAFETY: `shutdown_quiesced` runs in sleepable `CLOSE_SHUTDOWN_OWNER`
+                // teardown with neither RM nor node lock held; `lease` pins `pci` across retry.
+                unsafe { crate::gpu_registry::acquire_by_generation(generation) }
+                    .map(|lease| (lease.pci_token(), Some(lease)))
+            })
+        }
+        #[cfg(nv_rs_edu_guest)]
+        {
+            let mut retired = true;
+            for eng in self.engines.iter_mut() {
+                if eng.active {
+                    retired &= eng.deactivate();
+                }
+                if eng.has_retirement_work() || eng.runtime_bar1_reserved {
+                    retired = false;
+                } else {
+                    eng.clear_and_free();
+                }
+            }
+            retired
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[inline(never)]
+    fn shutdown_quiesced_with_pci<F>(&mut self, mut acquire_pci: F) -> bool
+    where
+        F: FnMut(u64) -> Option<(*mut c_void, Option<crate::gpu::GpuLease>)>,
+    {
         let mut retired = true;
         for eng in self.engines.iter_mut() {
             if eng.active {
                 retired &= eng.deactivate();
+            } else if eng.has_retirement_work()
+                && eng.removing_pci.is_null()
+                && eng.pci_generation != 0
+                && !eng.runtime_bar1_reserved
+                && let Some((pci, _lease)) = acquire_pci(eng.pci_generation)
+                && !pci.is_null()
+                && !pci_is_removed(pci)
+            {
+                let _ = eng.retry_deferred_retirement_with_pci(pci);
             }
             if eng.has_retirement_work() || eng.runtime_bar1_reserved {
                 retired = false;
@@ -29074,6 +29123,7 @@ mod tests {
 
         // Even after `on_irq_owner_closed` clears `irq_handle`, the deferred teardown
         // remains pending (`pt_quiescence_unconfirmed == true`), keeping `gpu_id` intact.
+        slot.pci_generation = 42;
         pool.on_irq_owner_closed(owner);
         let slot = &pool.engines[0];
         assert!(slot.irq_handle.is_null());
@@ -29081,6 +29131,16 @@ mod tests {
         assert!(slot.pt_quiescence_unconfirmed());
         assert!(slot.has_retirement_work());
         assert!(!slot.available());
+
+        // Subsequent shutdown retry acquires a valid PCI lifetime for `pci_generation`,
+        // completes the deferred teardown, clears `pt_quiescence_unconfirmed`, and frees the slot.
+        let mock = MockPraminGuard::install();
+        assert!(pool.shutdown_quiesced_with_pci(|g| (g == 42).then_some((mock.pci(), None))));
+        let slot = &pool.engines[0];
+        assert_eq!(slot.gpu_id, 0);
+        assert!(!slot.pt_quiescence_unconfirmed());
+        assert!(!slot.has_retirement_work());
+        assert!(slot.available());
 
         // SAFETY: test cleanup of raw mock IRQ slot.
         unsafe { nv_rs_test_irq_free_raw(owner) };

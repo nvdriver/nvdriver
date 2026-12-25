@@ -1285,8 +1285,15 @@ pub(crate) fn run_runtime_hold(
     let cleanup = retirement.and_then(|()| {
         release_runtime_space(&mut state.space, &mut state.mapped_va, plan, &mut io).map_err(|_| -5)
     });
-    let slots = clear_runtime_bar2_slots(&mut io, plan);
-    let slots = slots.and_then(|()| state.space.release_failed_init_levels_after_bar2_retirement(&mut io));
+    // Leave BAR2 slot PTEs and failed-init levels untouched when RMAPI refused engine
+    // retirement; `bar2_disable_pending = true` below defers BAR2 unbind + level release
+    // to `finish_deferred_runtime_hold` once engine teardown can proceed safely.
+    let slots = if retirement.is_ok() {
+        clear_runtime_bar2_slots(&mut io, plan)
+            .and_then(|()| state.space.release_failed_init_levels_after_bar2_retirement(&mut io))
+    } else {
+        Ok(())
+    };
     for i in 0..POOL {
         state.pool.pages[i] = io.pool.pages[i];
         state.pool.used[i] = io.pool.used[i];
