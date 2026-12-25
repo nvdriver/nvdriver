@@ -1337,6 +1337,7 @@ pub fn service_pbdma_intr_with_sink(
             Ok(false) => {
                 i0_clear &= !PPBDMA_INTR_0_DEVICE;
                 device_incomplete = true;
+                outcome.pbdma_device_error_mask |= 1u32 << p;
             }
             Err(e) => {
                 // Leave `DEVICE` out of the W1C write so a METHOD slot I/O error
@@ -1707,6 +1708,7 @@ impl StormGuardedServicer {
             // PBDMA on the faulting channel (`dev_pbdma.ref`), so resolve its instance block
             // BEFORE W1C-clearing and enqueue Xid 32 RC recovery for all fatal bits.
             let mut defer_pbdma = false;
+            let mut pbdma_incomplete = false;
             if (fifo & PFIFO_INTR_0_PBDMA_INTR) != 0 {
                 let pbdma_ids = io.read32(PFIFO_INTR_PBDMA_ID)?;
                 if is_pri_fault_word(pbdma_ids) {
@@ -1716,11 +1718,21 @@ impl StormGuardedServicer {
                 while rem != 0 {
                     let p = rem.trailing_zeros();
                     rem &= !(1u32 << p);
-                    if service_pbdma_intr_with_sink(io, p, outcome, sink, true)?
-                        == PbdmaServiceStep::DeferredForSink
-                    {
-                        defer_pbdma = true;
-                        deferred_for_batch = true;
+                    match service_pbdma_intr_with_sink(io, p, outcome, sink, true)? {
+                        PbdmaServiceStep::Serviced => {}
+                        PbdmaServiceStep::DeferredForSink => {
+                            defer_pbdma = true;
+                            deferred_for_batch = true;
+                        }
+                        PbdmaServiceStep::DeviceIncomplete => {
+                            // Unreadable METHOD0..3 slots set `pbdma_device_error_mask` and
+                            // must report a PFIFO service error rather than falling through to
+                            // stuck-source quarantine; unreadable INTR_0/1 PRI-fault banks
+                            // preserve storm-breaker quarantine semantics.
+                            if (outcome.pbdma_device_error_mask & (1u32 << p)) != 0 {
+                                pbdma_incomplete = true;
+                            }
+                        }
                     }
                 }
             }
@@ -1814,11 +1826,20 @@ impl StormGuardedServicer {
             if other_fifo != 0 {
                 io.write32(PFIFO_INTR_0, other_fifo)?;
             }
-            outcome.pfifo_serviced |= if sched_unreadable {
-                fifo & !0x0000_0100
-            } else {
-                fifo
-            };
+            let mut serviced_fifo = fifo;
+            if sched_unreadable {
+                serviced_fifo &= !0x0000_0100;
+            }
+            if pbdma_incomplete {
+                serviced_fifo &= !PFIFO_INTR_0_PBDMA_INTR;
+            }
+            outcome.pfifo_serviced |= serviced_fifo;
+            if pbdma_incomplete {
+                // Report unreadable/incomplete PBDMA device service as a PFIFO error
+                // so the storm breaker does not classify PFIFO as stuck while the
+                // enclosing servicer still continues independent PGRAPH work.
+                return Err(NvStatus(0x40));
+            }
             if defer_sched_bit || defer_pbdma || defer_mmu {
                 break;
             }
@@ -6250,5 +6271,48 @@ mod tests {
         assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE), PPBDMA_METHOD_NOP);
         assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE + 4), 0);
         assert_eq!(io.inner.get(PPBDMA_INTR_0_BASE), 0);
+    }
+
+    #[test]
+    fn pbdma_device_incomplete_reports_pfifo_error_without_stuck_quarantine_and_services_pgraph() {
+        struct UnreadableMethod0 {
+            inner: FakeGpu,
+        }
+        impl RegisterIo for UnreadableMethod0 {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == PPBDMA_METHOD0_BASE {
+                    return Ok(u32::MAX);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut io = UnreadableMethod0 {
+            inner: FakeGpu::new(),
+        };
+        io.inner.set(PMC_INTR_0, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        io.inner.set(PFIFO_INTR_0, PFIFO_INTR_0_PBDMA_INTR);
+        io.inner.set(PFIFO_INTR_PBDMA_ID, 1u32);
+        io.inner.set(PPBDMA_INTR_0_BASE, PPBDMA_INTR_0_DEVICE);
+        // Independent PGRAPH interrupt bit (NOTIFY = 0x1) that must still be serviced.
+        io.inner.set(PGRAPH_INTR, 0x1);
+
+        let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        let mut outcome = ServiceOutcome::default();
+        let mut sink = PbdmaMethodTestSink(std::vec::Vec::new());
+        let err = servicer
+            .thread_service_into_with_sink(&mut io, &mut outcome, &mut sink)
+            .expect_err("DeviceIncomplete must propagate as PFIFO service error");
+        assert_eq!(err, NvStatus(0x40));
+        assert_eq!(outcome.error_source_mask, PMC_BIT_PFIFO);
+        // PFIFO must not be quarantined as stuck.
+        assert_eq!(servicer.stuck_mask, 0);
+        assert_eq!(servicer.active_mask, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+        // Independent PGRAPH work still completed.
+        assert_eq!(outcome.pgraph_serviced, 0x1);
+        assert_eq!(io.inner.get(PGRAPH_INTR), 0);
     }
 }
