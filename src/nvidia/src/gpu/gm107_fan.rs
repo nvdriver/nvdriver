@@ -111,6 +111,15 @@ pub const fn k2200_target_fan_pct(temp_c: i32, current_pct: u8) -> u8 {
     }
 }
 
+/// Evaluates the K2200 fan target with a fail-safe `100%` target when the
+/// sensor reading is unavailable (invalid word or above the 125 C cap).
+pub const fn k2200_target_fan_pct_or_failsafe(temp_c: Option<i32>, current_pct: u8) -> u8 {
+    match temp_c {
+        Some(t) => k2200_target_fan_pct(t, current_pct),
+        None => MAX_FAN_PCT,
+    }
+}
+
 fn write_sci_fan_raw<I: RegisterIo>(
     io: &mut I,
     period: u32,
@@ -234,6 +243,15 @@ mod tests {
         // Step-down hysteresis holds until target + 4 <= current.
         assert_eq!(k2200_target_fan_pct(57, 60), 60);
         assert_eq!(k2200_target_fan_pct(57, 61), 57);
+    }
+
+    #[test]
+    fn failsafe_ramps_to_full_speed_and_recovers_on_valid_temp() {
+        assert_eq!(k2200_target_fan_pct_or_failsafe(None, 30), 100);
+        assert_eq!(k2200_target_fan_pct_or_failsafe(None, 100), 100);
+        assert_eq!(k2200_target_fan_pct_or_failsafe(Some(57), 100), 57);
+        assert_eq!(k2200_target_fan_pct_or_failsafe(Some(57), 60), 60);
+        assert_eq!(k2200_target_fan_pct_or_failsafe(Some(57), 61), 57);
     }
 
     #[test]

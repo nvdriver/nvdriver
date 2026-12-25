@@ -3791,6 +3791,98 @@ fn restore_gp100_hbm_baseline(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+struct RetainedGm107FanBaseline {
+    bdf_key: core::sync::atomic::AtomicU64,
+    orig_cfg0: core::sync::atomic::AtomicU32,
+    period: core::sync::atomic::AtomicU32,
+    orig_duty_raw: core::sync::atomic::AtomicU32,
+    inverted: core::sync::atomic::AtomicU8,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const EMPTY_RETAINED_GM107_FAN: RetainedGm107FanBaseline = RetainedGm107FanBaseline {
+    bdf_key: core::sync::atomic::AtomicU64::new(0),
+    orig_cfg0: core::sync::atomic::AtomicU32::new(0),
+    period: core::sync::atomic::AtomicU32::new(0),
+    orig_duty_raw: core::sync::atomic::AtomicU32::new(0),
+    inverted: core::sync::atomic::AtomicU8::new(0),
+};
+
+#[cfg(not(nv_rs_edu_guest))]
+static RETAINED_GM107_FAN_BASELINES: [RetainedGm107FanBaseline; 16] =
+    [EMPTY_RETAINED_GM107_FAN; 16];
+
+#[cfg(not(nv_rs_edu_guest))]
+fn retain_gm107_fan_baseline(
+    pci: *mut core::ffi::c_void,
+    saved: nv_rs_core::gpu::gm107_fan::SavedK2200Fan,
+) {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    for slot in RETAINED_GM107_FAN_BASELINES.iter() {
+        if slot.bdf_key.load(Ordering::Acquire) == key {
+            // Preserve the original boot baseline if already retained.
+            return;
+        }
+    }
+    for slot in RETAINED_GM107_FAN_BASELINES.iter() {
+        if slot
+            .bdf_key
+            .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            slot.orig_cfg0.store(saved.orig_cfg0, Ordering::Release);
+            slot.period.store(saved.period, Ordering::Release);
+            slot.orig_duty_raw
+                .store(saved.orig_duty_raw, Ordering::Release);
+            slot.inverted
+                .store(u8::from(saved.inverted), Ordering::Release);
+            return;
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn load_retained_gm107_fan_baseline(
+    pci: *mut core::ffi::c_void,
+) -> Option<nv_rs_core::gpu::gm107_fan::SavedK2200Fan> {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    for slot in RETAINED_GM107_FAN_BASELINES.iter() {
+        if slot.bdf_key.load(Ordering::Acquire) == key {
+            let period = slot.period.load(Ordering::Acquire);
+            if period == 0 {
+                return None;
+            }
+            return Some(nv_rs_core::gpu::gm107_fan::SavedK2200Fan {
+                orig_cfg0: slot.orig_cfg0.load(Ordering::Acquire),
+                period,
+                orig_duty_raw: slot.orig_duty_raw.load(Ordering::Acquire),
+                inverted: slot.inverted.load(Ordering::Acquire) != 0,
+                last_pct: 30,
+            });
+        }
+    }
+    None
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn clear_retained_gm107_fan_baseline(pci: *mut core::ffi::c_void) {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    for slot in RETAINED_GM107_FAN_BASELINES.iter() {
+        if slot.bdf_key.load(Ordering::Acquire) == key {
+            slot.orig_cfg0.store(0, Ordering::Release);
+            slot.period.store(0, Ordering::Release);
+            slot.orig_duty_raw.store(0, Ordering::Release);
+            slot.inverted.store(0, Ordering::Release);
+            slot.bdf_key.store(0, Ordering::Release);
+            return;
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn init_gm107_fan(
     pci: *mut core::ffi::c_void,
@@ -3800,6 +3892,26 @@ fn init_gm107_fan(
     let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
         return None;
     };
+    // Retry any retained boot baseline before capturing a new one.
+    if let Some(retained) = load_retained_gm107_fan_baseline(pci) {
+        let res = nv_rs_core::gpu::gm107_fan::restore_k2200_fan(&mut guard, &retained);
+        let failed = res.is_err();
+        if !failed {
+            clear_retained_gm107_fan_baseline(pci);
+        }
+        drop(guard);
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                NOTE_GM107_FAN_RESTORE,
+                retained.orig_duty_raw | (u32::from(failed) << 31),
+            );
+        }
+        if failed {
+            return None;
+        }
+        guard = unsafe { lease.lock_register_io() }.ok()?;
+    }
     let subsys = guard.read(0x0008_802c).ok()?;
     let saved =
         nv_rs_core::gpu::gm107_fan::capture_k2200_fan(&mut guard, pci_device, subsys, false)?;
@@ -3824,24 +3936,20 @@ fn tick_gm107_fan(
     let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
         return;
     };
-    let Some(temp_c) = nv_rs_core::gpu::thermal_power::die_temperature_celsius(
+    let temp_c = nv_rs_core::gpu::thermal_power::die_temperature_celsius(
         Some(nv_rs_core::gpu::thermal_power::DieSensor::Single),
         |reg| guard.read(reg).unwrap_or(u32::MAX),
-    ) else {
-        return;
-    };
-    let target = nv_rs_core::gpu::gm107_fan::k2200_target_fan_pct(temp_c, saved.last_pct);
+    );
+    let target =
+        nv_rs_core::gpu::gm107_fan::k2200_target_fan_pct_or_failsafe(temp_c, saved.last_pct);
     if matches!(
         nv_rs_core::gpu::gm107_fan::apply_k2200_fan_pct(&mut guard, saved, target),
         Ok(true)
     ) {
         drop(guard);
+        let temp_field = temp_c.map_or(0xffffu32, |t| t.max(0) as u32);
         unsafe {
-            nv_rs_bringup_note(
-                pci,
-                NOTE_GM107_FAN_SET,
-                ((temp_c.max(0) as u32) << 16) | u32::from(target),
-            );
+            nv_rs_bringup_note(pci, NOTE_GM107_FAN_SET, (temp_field << 16) | u32::from(target));
         }
     }
 }
@@ -3853,10 +3961,21 @@ fn restore_gm107_fan(
     lease: &GpuLease,
     saved: &nv_rs_core::gpu::gm107_fan::SavedK2200Fan,
 ) -> Result<(), i32> {
-    let mut guard = unsafe { lease.lock_register_io() }?;
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(g) => g,
+        Err(err) => {
+            retain_gm107_fan_baseline(pci, *saved);
+            return Err(err);
+        }
+    };
     let res = nv_rs_core::gpu::gm107_fan::restore_k2200_fan(&mut guard, saved);
     drop(guard);
     let failed = res.is_err();
+    if failed {
+        retain_gm107_fan_baseline(pci, *saved);
+    } else {
+        clear_retained_gm107_fan_baseline(pci);
+    }
     unsafe {
         nv_rs_bringup_note(
             pci,
