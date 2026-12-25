@@ -6,9 +6,9 @@ void nv_rs_pci_put(struct nv_rs_pci*p){p->refs--;assert(p->refs>=1);}
 struct device*nv_rs_pci_device(struct nv_rs_pci*p){return &p->pdev.dev;}
 bool nv_rs_pci_is_removed(struct nv_rs_pci*p){return !p||p->removed;}
 static struct nv_rs_irq *expected_retired;
-struct ctx {int mask_error,post_sync_mask_error,unmask_error,top_result,masks,unmasks,tops,threads;bool remove_on_mask,remove_on_post_sync_mask;};
-static int mask(void*x){struct ctx*c=x;c->masks++;if(c->remove_on_mask)expected_retired->pci->removed=true;if(c->post_sync_mask_error&&c->masks>=2){if(c->remove_on_post_sync_mask)expected_retired->pci->removed=true;int e=c->post_sync_mask_error;c->post_sync_mask_error=0;return e;}return c->mask_error;}
-static int unmask(void*x){struct ctx*c=x;c->unmasks++;assert(requested_handlers>0);return c->unmask_error;}
+struct ctx {int mask_error,post_sync_mask_error,unmask_error,top_result,masks,unmasks,tops,threads,fail_mask_on_call;bool remove_on_mask,remove_on_post_sync_mask,remove_on_unmask,remove_on_fail_mask_call;};
+static int mask(void*x){struct ctx*c=x;c->masks++;if(c->remove_on_mask)expected_retired->pci->removed=true;if(c->fail_mask_on_call&&c->masks==c->fail_mask_on_call){if(c->remove_on_fail_mask_call)expected_retired->pci->removed=true;return -EIO;}if(c->post_sync_mask_error&&c->masks>=2){if(c->remove_on_post_sync_mask)expected_retired->pci->removed=true;int e=c->post_sync_mask_error;c->post_sync_mask_error=0;return e;}return c->mask_error;}
+static int unmask(void*x){struct ctx*c=x;c->unmasks++;assert(requested_handlers>0);if(c->remove_on_unmask)expected_retired->pci->removed=true;return c->unmask_error;}
 static unsigned int top(void*x,unsigned int i){struct ctx*c=x;(void)i;c->tops++;return c->top_result;}
 static void thread(void*x,unsigned int i){struct ctx*c=x;(void)i;c->threads++;}
 static const struct nv_rs_irq_ops ops={mask,unmask,top,thread};
@@ -235,5 +235,47 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  tests++;
 
  reset();
- return tests == 28 ? 0 : 1;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ expected_retired = irq;
+ c.masks = 0;
+ c.unmasks = 0;
+ c.post_sync_mask_error = -EIO;
+ c.unmask_error = -EIO;
+ c.remove_on_unmask = true;
+ syncs = 0;
+ disables = 0;
+ assert(!nv_rs_irq_quiesce(irq));
+ assert(!irq->armed && !irq->lines_enabled && !irq->mask_required);
+ assert(c.masks == 2 && c.unmasks == 1 && disables == 4 && syncs == 4);
+ c.unmask_error = 0;
+ c.remove_on_unmask = false;
+ pci.removed = false;
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+
+ reset();
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ expected_retired = irq;
+ c.masks = 0;
+ c.unmasks = 0;
+ c.post_sync_mask_error = -EIO;
+ c.unmask_error = -EIO;
+ c.fail_mask_on_call = 4;
+ c.remove_on_fail_mask_call = true;
+ syncs = 0;
+ disables = 0;
+ assert(!nv_rs_irq_quiesce(irq));
+ assert(!irq->armed && !irq->lines_enabled && !irq->mask_required);
+ assert(c.masks == 4 && c.unmasks == 1 && disables == 4 && syncs == 4);
+ c.unmask_error = 0;
+ c.fail_mask_on_call = 0;
+ c.remove_on_fail_mask_call = false;
+ pci.removed = false;
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+
+ reset();
+ return tests == 30 ? 0 : 1;
 }

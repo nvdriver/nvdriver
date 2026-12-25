@@ -3399,16 +3399,44 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // Register and publish a storm-guarded cold PCI IRQ owner for Pascal
             // (`GP100`..`GP108` share `NV_PMC_INTR_EN_{SET,CLEAR}_0` `0x160`/`0x180`
             // and `XVE_EOI` `0x88704` with GV100) before `activate_legacy_runtime()`
-            // runs. `ColdRegistration::register` masks all PMC stall bits so no
-            // unowned interrupt can storm the Linux MSI vector before servicing is
-            // armed. Declared before `_api` so teardown runs `deactivate_runtime` ->
-            // drop `_api` -> clear `COLD_IRQ_HANDLE` -> `nv_rs_irq_close`.
+            // runs. `ColdRegistration::register` clears all PMC enable banks before
+            // Linux registers the vector, so restore Pascal's replayable-fault route
+            // (`0x160 = 0x200`) immediately afterward under the same register lock
+            // whether registration succeeded or failed after masking. Declared before
+            // `_api` so teardown runs `deactivate_runtime` -> drop `_api` -> clear
+            // `COLD_IRQ_HANDLE` -> `nv_rs_irq_close_notify`.
             let _pascal_irq = if profile.id.is_pascal() {
-                match lease
-                    .lock_register_io()
-                    .and_then(|mut g| ColdRegistration::register(&mut g))
-                {
-                    Ok(irq) => Some(PublishedColdIrq::new(pci, irq)),
+                match lease.lock_register_io() {
+                    Ok(mut g) => {
+                        let reg_res = ColdRegistration::register(&mut g);
+                        let restore_res = mmu_v2_pascal::fault_intr_mmio(
+                            mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
+                            true,
+                        )
+                        .ok()
+                        .map_or(Ok(()), |op| exec_legacy_mmio_ops(&mut g, &[op]).map(|_| ()));
+                        if let Err(err) = restore_res {
+                            restore_retained_memory_baselines(lease, pci, &mut g);
+                            mask_pascal_fault_intr(&mut g);
+                            drop(g);
+                            drop(reg_res);
+                            let _ = unload_gm107_netlist_fecs(
+                                lease,
+                                pci,
+                                gm107_netlist_booted,
+                                true,
+                            );
+                            return Err(err);
+                        }
+                        drop(g);
+                        match reg_res {
+                            Ok(irq) => Some(PublishedColdIrq::new(pci, irq)),
+                            Err(err) => {
+                                nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
+                                None
+                            }
+                        }
+                    }
                     Err(err) => {
                         nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
                         None

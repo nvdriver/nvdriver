@@ -865,9 +865,8 @@ pub unsafe extern "C" fn nv_rs_uvm_reclaim_backings() {
         reclaim_backings(iface_mut(), true);
     }
     let deferred_irq_pending = crate::irq::retry_all_deferred_cold_irq_closes();
-    schedule_retirement_retry(
-        retry_unpins || deferred_irq_pending || crate::gsp_bringup::retry_access_bits_buf_frees(),
-    );
+    let access_bits_pending = crate::gsp_bringup::retry_access_bits_buf_frees();
+    schedule_retirement_retry(retry_unpins || deferred_irq_pending || access_bits_pending);
     finish_retiring_parents();
 }
 

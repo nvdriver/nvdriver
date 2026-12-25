@@ -411,7 +411,18 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
                 owner->lines_enabled = true;
             }
             rb_error = owner->ops.unmask(owner->context);
-            if (rb_error && !nv_rs_pci_is_removed(owner->pci)) {
+            if (rb_error) {
+                if (nv_rs_pci_is_removed(owner->pci)) {
+                    WRITE_ONCE(owner->armed, false);
+                    if (owner->lines_enabled) {
+                        for (i = 0; i < owner->count; i++) disable_irq(owner->vectors[i].linux_irq);
+                        owner->lines_enabled = false;
+                    }
+                    for (i = 0; i < owner->count; i++) synchronize_irq(owner->vectors[i].linux_irq);
+                    owner->mask_required = false;
+                    error = 0;
+                    goto done;
+                }
                 int mask_error = owner->ops.mask(owner->context);
                 if (!mask_error || nv_rs_pci_is_removed(owner->pci)) {
                     WRITE_ONCE(owner->armed, false);
@@ -420,7 +431,9 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
                         owner->lines_enabled = false;
                     }
                     for (i = 0; i < owner->count; i++) synchronize_irq(owner->vectors[i].linux_irq);
-                    if (nv_rs_pci_is_removed(owner->pci) || !owner->ops.mask(owner->context)) {
+                    if (nv_rs_pci_is_removed(owner->pci)
+                        || !owner->ops.mask(owner->context)
+                        || nv_rs_pci_is_removed(owner->pci)) {
                         owner->mask_required = false;
                         error = 0;
                         goto done;
