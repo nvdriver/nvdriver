@@ -22,7 +22,11 @@ use crate::{
     gpu::LockedGpuRegisters,
     nvdec_bringup::{Notes, Storage},
 };
-use core::{ffi::c_void, mem, ptr};
+use core::{
+    ffi::c_void,
+    mem::{self, MaybeUninit},
+    ptr,
+};
 use nv_rs_abi::NvStatus;
 use nv_rs_core::{
     gpu::{
@@ -346,8 +350,9 @@ fn resolve_stage1_clients_into<'a>(
     sec2_hwcfg: u32,
     sec2_fallback: Option<(&'a [u8], &'a [u8], &'a [u8])>,
     ws: &mut Workspace,
-    out: *mut Stage1Clients<'a>,
+    out: &mut MaybeUninit<Stage1Clients<'a>>,
 ) -> Option<bool> {
+    let ptr = out.as_mut_ptr();
     if !is_pri_fault_word(pmu_hwcfg) && !is_pri_fault_word(sec2_hwcfg) {
         let pmu_dmem = wpr_blob::dmem_bytes(pmu_hwcfg);
         let sec2_dmem = wpr_blob::dmem_bytes(sec2_hwcfg);
@@ -382,17 +387,17 @@ fn resolve_stage1_clients_into<'a>(
                         if let (Some(ps), Some(pl), Some(pi), Some(ss), Some(sl), Some(si)) =
                             (pmu_sig, pmu_ldr, pmu_img, sec2_sig, sec2_ldr, sec2_img)
                         {
-                            // SAFETY: caller provides a valid, aligned, exclusively owned
-                            // `out` slot for `Stage1Clients`; every field is initialized here.
+                            // SAFETY: `ptr` comes from an exclusively borrowed `&mut MaybeUninit<Stage1Clients>`;
+                            // every field is initialized in place without moving the struct through the stack.
                             unsafe {
-                                ptr::addr_of_mut!((*out).pmu_sig).write(Some(ps));
-                                ptr::addr_of_mut!((*out).pmu_ldr).write(Some(pl));
-                                ptr::addr_of_mut!((*out).pmu_img).write(Some(ClientImage::Packed(pi)));
-                                ptr::addr_of_mut!((*out).pmu_args).write(pmu_dmem.wrapping_sub(0x30));
-                                ptr::addr_of_mut!((*out).sec2_sig).write(ss);
-                                ptr::addr_of_mut!((*out).sec2_ldr).write(sl);
-                                ptr::addr_of_mut!((*out).sec2_img).write(ClientImage::Packed(si));
-                                ptr::addr_of_mut!((*out).sec2_args).write(sec2_dmem.wrapping_sub(0x78));
+                                ptr::addr_of_mut!((*ptr).pmu_sig).write(Some(ps));
+                                ptr::addr_of_mut!((*ptr).pmu_ldr).write(Some(pl));
+                                ptr::addr_of_mut!((*ptr).pmu_img).write(Some(ClientImage::Packed(pi)));
+                                ptr::addr_of_mut!((*ptr).pmu_args).write(pmu_dmem.wrapping_sub(0x30));
+                                ptr::addr_of_mut!((*ptr).sec2_sig).write(ss);
+                                ptr::addr_of_mut!((*ptr).sec2_ldr).write(sl);
+                                ptr::addr_of_mut!((*ptr).sec2_img).write(ClientImage::Packed(si));
+                                ptr::addr_of_mut!((*ptr).sec2_args).write(sec2_dmem.wrapping_sub(0x78));
                             }
                             return Some(true);
                         }
@@ -407,17 +412,17 @@ fn resolve_stage1_clients_into<'a>(
         return None;
     }
     let sec2_ldr = Loader::parse(desc).ok()?;
-    // SAFETY: caller provides a valid, aligned, exclusively owned `out` slot for
-    // `Stage1Clients`; every field is initialized here.
+    // SAFETY: `ptr` comes from an exclusively borrowed `&mut MaybeUninit<Stage1Clients>`;
+    // every field is initialized in place without moving the struct through the stack.
     unsafe {
-        ptr::addr_of_mut!((*out).pmu_sig).write(None);
-        ptr::addr_of_mut!((*out).pmu_ldr).write(None);
-        ptr::addr_of_mut!((*out).pmu_img).write(None);
-        ptr::addr_of_mut!((*out).pmu_args).write(0);
-        ptr::addr_of_mut!((*out).sec2_sig).write(sec2_sig);
-        ptr::addr_of_mut!((*out).sec2_ldr).write(sec2_ldr);
-        ptr::addr_of_mut!((*out).sec2_img).write(ClientImage::Bytes(img));
-        ptr::addr_of_mut!((*out).sec2_args).write(SEC2_EMEM_BASE);
+        ptr::addr_of_mut!((*ptr).pmu_sig).write(None);
+        ptr::addr_of_mut!((*ptr).pmu_ldr).write(None);
+        ptr::addr_of_mut!((*ptr).pmu_img).write(None);
+        ptr::addr_of_mut!((*ptr).pmu_args).write(0);
+        ptr::addr_of_mut!((*ptr).sec2_sig).write(sec2_sig);
+        ptr::addr_of_mut!((*ptr).sec2_ldr).write(sec2_ldr);
+        ptr::addr_of_mut!((*ptr).sec2_img).write(ClientImage::Bytes(img));
+        ptr::addr_of_mut!((*ptr).sec2_args).write(SEC2_EMEM_BASE);
     }
     Some(false)
 }
@@ -504,7 +509,7 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
     has_scrubber: bool,
     has_unload: bool,
     ws: &mut Workspace,
-    clients_out: *mut Stage1Clients<'a>,
+    clients_out: &mut MaybeUninit<Stage1Clients<'a>>,
 ) -> Result<Option<Stage1Preflight>, i32> {
     let Some((wpr_primary, wpr_shadow)) = stage1_wpr_placement(vram_bytes) else {
         return Ok(None);
@@ -601,6 +606,32 @@ fn assemble_gr_ls_image(
     ))
 }
 
+/// Validates HS IMEM/DMEM transfer offsets, sizes, and alignments against `img_len`
+/// before any destructive Falcon reset or hardware mutation.
+fn validate_hs_layout_bounds(layout: hs::Layout, img_len: usize) -> Result<(), i32> {
+    let l = layout.0;
+    for (off, sz, is_imem) in [
+        (l[0] as usize, l[1] as usize, true),
+        (l[5] as usize, l[6] as usize, true),
+        (l[2] as usize, l[3] as usize, false),
+    ] {
+        if sz == 0 {
+            continue;
+        }
+        if (sz & 3) != 0 || (is_imem && (off & 0xff) != 0) {
+            return Err(-22);
+        }
+        let end = off.checked_add(sz).ok_or(-22)?;
+        if end > img_len {
+            return Err(-22);
+        }
+    }
+    if l[1] != 0 && align256(l[1] as usize).is_none() {
+        return Err(-22);
+    }
+    Ok(())
+}
+
 /// Parse and signature-patch a Pascal HS binary (`nvfw_bin_hdr` + `nvfw_hs_header`),
 /// shared by `scrubber.bin`, `ucode_unload.bin`, and `ucode_load.bin`.
 #[inline(never)]
@@ -645,6 +676,8 @@ fn prepare_hs_bin(blob: &[u8], debug_fuse: bool) -> Result<(HeapBuf, hs::Layout)
     for (i, slot) in layout.iter_mut().enumerate() {
         *slot = idx::u32(blob, hdr_off + i * 4);
     }
+    let hs_layout = hs::Layout(layout);
+    validate_hs_layout_bounds(hs_layout, d_sz)?;
     let mut buf = HeapBuf::alloc(d_sz).ok_or(-12)?;
     let dst = buf.as_mut_slice();
     idx::copy(dst, &blob[d_off..d_off + d_sz]);
@@ -652,7 +685,7 @@ fn prepare_hs_bin(blob: &[u8], debug_fuse: bool) -> Result<(HeapBuf, hs::Layout)
         &mut dst[patch_loc..patch_loc + sig_sz],
         &blob[sig_off..sig_off + sig_sz],
     );
-    Ok((buf, hs::Layout(layout)))
+    Ok((buf, hs_layout))
 }
 
 #[inline(never)]
@@ -773,17 +806,59 @@ fn wait_falcon_scrub(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i3
 }
 
 #[inline(never)]
+fn pulse_falcon_engctl_io<R: RegisterIo>(
+    io: &mut R,
+    base: u32,
+    mut delay: impl FnMut(),
+) -> Result<(), i32> {
+    let ctl = io.read32(base + 0x3c0).map_err(|_| -5)?;
+    if is_pri_fault_word(ctl) {
+        return Err(-5);
+    }
+    io.write32(base + 0x3c0, ctl | 1).map_err(|_| -5)?;
+    delay();
+    io.write32(base + 0x3c0, ctl & !1).map_err(|_| -5)?;
+    Ok(())
+}
+
+#[inline(never)]
 fn reset_falcon_engctl(
     guard: &mut LockedGpuRegisters,
     base: u32,
     pulse_us: u32,
 ) -> Result<(), i32> {
-    let ctl = guard.read(base + 0x3c0)?;
-    guard.write(base + 0x3c0, ctl | 1)?;
-    // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond busy wait with no pointer args.
-    unsafe { nv_rs_os_busy_us(pulse_us) };
-    guard.write(base + 0x3c0, ctl & !1)?;
+    {
+        let mut io = LockedIo { guard };
+        pulse_falcon_engctl_io(&mut io, base, || {
+            // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond busy wait with no pointer args.
+            unsafe { nv_rs_os_busy_us(pulse_us) };
+        })?;
+    }
     wait_falcon_scrub(guard, base)
+}
+
+/// Shared layout-driven HS IMEM/DMEM load and Falcon launch for PMU ACR unload and SEC2 HS ACR.
+/// (NVDEC VPR scrubber uses `dst=0`/`sec_dst=align256(os_code_sz)` and `CPUCTL_ALIAS`, per stock parity.)
+#[inline(never)]
+fn load_and_start_hs_falcon(
+    guard: &mut LockedGpuRegisters,
+    base: u32,
+    img_bytes: &[u8],
+    layout: hs::Layout,
+) -> Result<(), i32> {
+    let l = layout.0;
+    {
+        let mut io = LockedIo { guard };
+        load_falcon_imem_io(&mut io, base, img_bytes, l[0] as usize, l[0] as usize, l[1] as usize, false)?;
+        load_falcon_imem_io(&mut io, base, img_bytes, l[5] as usize, l[5] as usize, l[6] as usize, true)?;
+        load_falcon_dmem_io(&mut io, base, img_bytes, l[2] as usize, l[3] as usize)?;
+    }
+    guard.write(base + 0x4, u32::MAX)?;
+    guard.write(base + 0x40, ACR_SENTINEL_MB0)?;
+    guard.write(base + 0x44, 0)?;
+    guard.write(base + 0x104, 0)?;
+    guard.write(base + 0x100, 0x2)?;
+    Ok(())
 }
 
 #[inline(never)]
@@ -1242,20 +1317,7 @@ fn run_pmu_hs_acr_unload(
 
     reset_falcon_engctl(guard, PMU_BASE, 10)?;
     guard.write(PMU_BASE + 0x10c, 0)?;
-
-    let l = layout.0;
-    {
-        let mut io = LockedIo { guard };
-        load_falcon_imem_io(&mut io, PMU_BASE, img_bytes, l[0] as usize, l[0] as usize, l[1] as usize, false)?;
-        load_falcon_imem_io(&mut io, PMU_BASE, img_bytes, l[5] as usize, l[5] as usize, l[6] as usize, true)?;
-        load_falcon_dmem_io(&mut io, PMU_BASE, img_bytes, l[2] as usize, l[3] as usize)?;
-    }
-
-    guard.write(PMU_BASE + 0x4, u32::MAX)?;
-    guard.write(PMU_BASE + 0x40, ACR_SENTINEL_MB0)?;
-    guard.write(PMU_BASE + 0x44, 0)?;
-    guard.write(PMU_BASE + 0x104, 0)?;
-    guard.write(PMU_BASE + 0x100, 0x2)?;
+    load_and_start_hs_falcon(guard, PMU_BASE, img_bytes, layout)?;
 
     let (_, _, _, halted) = {
         let mut io = LockedIo { guard };
@@ -1320,6 +1382,7 @@ fn prepare_sec2_hs_acr(
             }
         };
         notes.note(0x4c47_011a, 2);
+        validate_hs_layout_bounds(lay, img_len)?;
         (scratch, img_len, lay)
     } else if let Some(blob) = ucode_load_blob {
         let (buf, lay) = prepare_hs_bin(blob, debug_fuse)?;
@@ -1385,19 +1448,7 @@ fn run_sec2_hs_acr(
         guard.write(SEC2_EMEMD0, 0)?;
     }
 
-    let l = layout.0;
-    {
-        let mut io = LockedIo { guard };
-        load_falcon_imem_io(&mut io, SEC2_BASE, img_bytes, l[0] as usize, l[0] as usize, l[1] as usize, false)?;
-        load_falcon_imem_io(&mut io, SEC2_BASE, img_bytes, l[5] as usize, l[5] as usize, l[6] as usize, true)?;
-        load_falcon_dmem_io(&mut io, SEC2_BASE, img_bytes, l[2] as usize, l[3] as usize)?;
-    }
-
-    guard.write(SEC2_BASE + 0x4, u32::MAX)?;
-    guard.write(SEC2_BASE + 0x40, ACR_SENTINEL_MB0)?;
-    guard.write(SEC2_BASE + 0x44, 0)?;
-    guard.write(SEC2_BASE + 0x104, 0)?;
-    guard.write(SEC2_BASE + 0x100, 0x2)?;
+    load_and_start_hs_falcon(guard, SEC2_BASE, img_bytes, layout)?;
 
     let (elapsed_us, cpuctl, irqstat, halted) = {
         let mut io = LockedIo { guard };
@@ -1440,7 +1491,13 @@ fn run_sec2_hs_acr(
 
     // If SEC2 remained in HS mode after locking WPR1 & authenticating PMU/GR,
     // reset SEC2 so it is not left wedged (WPR1 and PMU LS stay intact).
-    let sec2_reset_err = reset_sec2_if_hs_mode(guard, sec2_sctl_res).err();
+    // Propagate SCTL read/PRI errors and verify post-reset HS exit.
+    let sec2_reset_res = reset_sec2_if_hs_mode(guard, sec2_sctl_res);
+    let sec2_final_sctl_res = match sec2_reset_res {
+        Ok(final_w) => Ok(final_w),
+        Err(_) => sec2_sctl_res,
+    };
+    let sec2_reset_err = sec2_reset_res.err();
 
     notes.note(0x4c47_0120, mb.first);
     notes.note(0x4c47_0121, mb.second);
@@ -1463,7 +1520,7 @@ fn run_sec2_hs_acr(
 
     finalize_sec2_hs_acr_outcome(halted, mb_status, wpr_verify, sec2_reset_err)?;
     let pmu_ls_ready = is_valid_sctl_ls_ready(pmu_sctl_res);
-    let sec2_ls_ready = is_valid_sctl_ls_ready(sec2_sctl_res);
+    let sec2_ls_ready = is_valid_sctl_ls_ready(sec2_final_sctl_res);
     Ok(Stage1Result {
         wpr_primary,
         alloc_bytes,
@@ -1475,15 +1532,28 @@ fn run_sec2_hs_acr(
     })
 }
 
+fn verify_sec2_exited_hs(sctl_res: Result<u32, i32>) -> Result<u32, i32> {
+    let w = sctl_res?;
+    if is_pri_fault_word(w) || (w & 0x2) != 0 {
+        return Err(-5);
+    }
+    Ok(w)
+}
+
 #[inline(never)]
 fn reset_sec2_if_hs_mode(
     guard: &mut LockedGpuRegisters,
     sec2_sctl_res: Result<u32, i32>,
-) -> Result<(), i32> {
-    if sec2_sctl_res.is_ok_and(|w| !is_pri_fault_word(w) && (w & 0x2) != 0) {
-        reset_falcon_engctl(guard, SEC2_BASE, 5)?;
+) -> Result<u32, i32> {
+    let w = sec2_sctl_res?;
+    if is_pri_fault_word(w) {
+        return Err(-5);
     }
-    Ok(())
+    if (w & 0x2) != 0 {
+        reset_falcon_engctl(guard, SEC2_BASE, 5)?;
+        return verify_sec2_exited_hs(guard.read(SEC2_BASE + 0x240));
+    }
+    Ok(w)
 }
 
 #[inline(never)]
@@ -1545,10 +1615,17 @@ pub(crate) fn run_stage1_acr(
     // SAFETY: `ws_store` is exclusively owned, zeroed, and aligned for `Workspace`.
     let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
 
-    let clients_store = Storage::zeroed(mem::size_of::<Stage1Clients<'_>>())
-        .filter(|s| s.aligned_for::<Stage1Clients<'_>>())
+    let clients_store = Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>())
+        .filter(|s| s.aligned_for::<MaybeUninit<Stage1Clients<'_>>>())
         .ok_or(-12)?;
-    let clients_ptr = clients_store.pointer.cast::<Stage1Clients<'_>>().as_ptr();
+    // SAFETY: `clients_store` is exclusively owned, aligned storage for `MaybeUninit<Stage1Clients>`;
+    // `MaybeUninit` permits any initial bit pattern.
+    let clients_uninit = unsafe {
+        clients_store
+            .pointer
+            .cast::<MaybeUninit<Stage1Clients<'_>>>()
+            .as_mut()
+    };
 
     let preflight = {
         let mut io = LockedIo { guard };
@@ -1562,7 +1639,7 @@ pub(crate) fn run_stage1_acr(
             has_scrubber,
             has_unload,
             ws,
-            clients_ptr,
+            clients_uninit,
         )?
     };
     let Some(Stage1Preflight {
@@ -1576,13 +1653,14 @@ pub(crate) fn run_stage1_acr(
         return Ok(None);
     };
     // SAFETY: `stage1_preflight_io` returned `Ok(Some(_))`, which initializes every
-    // field of `clients_ptr` in place; `clients_store` stays alive through composition.
-    let clients = unsafe { &*clients_ptr };
+    // field of `clients_uninit` in place; `clients_store` stays alive through composition.
+    let clients = unsafe { clients_uninit.assume_init_ref() };
 
     // Compose the complete WPR1 blob and validate/prepare every required HS image
     // (scrubber, unload, and SEC2 HS ACR loader) BEFORE any hardware register write,
     // NVDEC VPR scrub, PMU ACR unload, or WPR1 upload so missing/corrupt firmware fails
-    // closed without mutating GPU state.
+    // closed without mutating GPU state. Always unload any pre-locked WPR1 and
+    // authenticate the newly composed WPR1 image rather than trusting existing bounds.
     let debug_mode = (guard.read(hs::REG_10AC08)? >> 20) & 1 != 0;
     let (total_bytes, alloc_bytes, attrs, has_pmu, blob_buf) =
         compose_wpr1(fw, clients, ws, wpr_primary, debug_mode)?;
@@ -1590,44 +1668,6 @@ pub(crate) fn run_stage1_acr(
     let use_580_acr = has_pmu && acr_pack.is_some_and(gp106_acr::records_present);
     let attributes = if use_580_acr { attrs } else { [0xfu32, 0xcu32] };
     let notes = Notes(guard.pci_token());
-
-    // Short-circuit only when VPR/WPR2 are clean AND full region verification already
-    // matches the exact target WPR1 with empty WPR2 (skips HS unload/load preparation).
-    if !need_scrub {
-        let (pre_wpr1, pre_verify) = {
-            let mut io = LockedIo { guard };
-            let r1 = acr_wpr_region::read_region(&mut io, 1).ok().and_then(Result::ok);
-            let st = gp106_acr_verify::check_regions(
-                &mut io,
-                WprExpectation {
-                    primary: wpr_primary,
-                    allocation_bytes: alloc_bytes,
-                    write_mask: attributes[1],
-                },
-            )
-            .unwrap_or(NvStatus(0xffff));
-            (r1, st)
-        };
-        if let Some(r) = pre_wpr1 {
-            notes.note(0x4c47_0114, (r.start >> 8) as u32);
-        }
-        if pre_verify == NvStatus::OK {
-            restore_flush_address_register(guard, &notes, flush_word)?;
-            let sec2_sctl_res = guard.read(SEC2_BASE + 0x240);
-            reset_sec2_if_hs_mode(guard, sec2_sctl_res)?;
-            let pmu_ls_ready = is_valid_sctl_ls_ready(guard.read(PMU_BASE + 0x240));
-            let sec2_ls_ready = is_valid_sctl_ls_ready(guard.read(SEC2_BASE + 0x240));
-            return Ok(Some(Stage1Result {
-                wpr_primary,
-                alloc_bytes,
-                mailbox0: 0,
-                wpr1_locked: true,
-                has_pmu,
-                pmu_ls_ready,
-                sec2_ls_ready,
-            }));
-        }
-    }
 
     let scrubber_hs = if need_scrub {
         Some(prepare_hs_bin(fw.bytes(FW_NVDEC_SCRUBBER).ok_or(-2)?, debug_mode)?)
@@ -2131,8 +2171,14 @@ mod tests {
         let ws_store = Storage::zeroed(mem::size_of::<Workspace>()).unwrap();
         // SAFETY: test owns `ws_store` exclusively.
         let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
-        let clients_store = Storage::zeroed(mem::size_of::<Stage1Clients<'_>>()).unwrap();
-        let clients_ptr = clients_store.pointer.cast::<Stage1Clients<'_>>().as_ptr();
+        let clients_store = Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
+        // SAFETY: test owns `clients_store` exclusively.
+        let clients_uninit = unsafe {
+            clients_store
+                .pointer
+                .cast::<MaybeUninit<Stage1Clients<'_>>>()
+                .as_mut()
+        };
         let sec2_desc = [0u8; 0x88];
         let sec2_img = [0x77u8; 512];
         let sec2_sig = make_lsf_sig(wpr_blob::FALCON_SEC2);
@@ -2151,7 +2197,7 @@ mod tests {
                 true,
                 true,
                 ws,
-                clients_ptr,
+                clients_uninit,
             ),
             Ok(None)
         );
@@ -2183,7 +2229,7 @@ mod tests {
                 true,
                 true,
                 ws,
-                clients_ptr,
+                clients_uninit,
             ),
             Ok(None)
         );
@@ -2216,7 +2262,7 @@ mod tests {
                 true,
                 true,
                 ws,
-                clients_ptr,
+                clients_uninit,
             ),
             Ok(None)
         );
@@ -2242,7 +2288,7 @@ mod tests {
                 false,
                 true,
                 ws,
-                clients_ptr,
+                clients_uninit,
             ),
             Ok(None)
         );
@@ -2260,8 +2306,14 @@ mod tests {
         let ws_store = Storage::zeroed(mem::size_of::<Workspace>()).unwrap();
         // SAFETY: test owns `ws_store` exclusively.
         let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
-        let clients_store = Storage::zeroed(mem::size_of::<Stage1Clients<'_>>()).unwrap();
-        let clients_ptr = clients_store.pointer.cast::<Stage1Clients<'_>>().as_ptr();
+        let clients_store = Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
+        // SAFETY: test owns `clients_store` exclusively.
+        let clients_uninit = unsafe {
+            clients_store
+                .pointer
+                .cast::<MaybeUninit<Stage1Clients<'_>>>()
+                .as_mut()
+        };
         let sec2_desc = [0u8; 0x88];
         let sec2_img = [0x77u8; 512];
         let sec2_sig = make_lsf_sig(wpr_blob::FALCON_SEC2);
@@ -2306,10 +2358,149 @@ mod tests {
                     true,
                     true,
                     ws,
-                    clients_ptr,
+                    clients_uninit,
                 ),
                 Err(-5)
             );
         }
+    }
+
+    #[test]
+    fn prepare_hs_bin_rejects_corrupt_imem_dmem_layout() {
+        let dbg = [0xdu8; 16];
+        let prod = [0x5au8; 16];
+        // Layout OOB against d_sz (0x500): os_data 0x200 + 0x400 > 0x500.
+        let mut oob = make_hs_blob(&dbg, &prod, 0x40, 0x500);
+        oob[0x80 + 3 * 4..0x80 + 4 * 4].copy_from_slice(&0x400u32.to_le_bytes());
+        assert_eq!(prepare_hs_bin(&oob, false).err(), Some(-22));
+
+        // Unaligned IMEM offset (app_code_off = 0x104, not 256-byte aligned).
+        let mut bad_imem = make_hs_blob(&dbg, &prod, 0x40, 0x500);
+        bad_imem[0x80 + 5 * 4..0x80 + 6 * 4].copy_from_slice(&0x104u32.to_le_bytes());
+        assert_eq!(prepare_hs_bin(&bad_imem, false).err(), Some(-22));
+
+        // Unaligned DMEM size (os_data_sz = 0x102, not 4-byte aligned).
+        let mut bad_sz = make_hs_blob(&dbg, &prod, 0x40, 0x500);
+        bad_sz[0x80 + 3 * 4..0x80 + 4 * 4].copy_from_slice(&0x102u32.to_le_bytes());
+        assert_eq!(prepare_hs_bin(&bad_sz, false).err(), Some(-22));
+    }
+
+    #[test]
+    fn pulse_falcon_engctl_rejects_pri_fault_without_writes() {
+        for fault in [u32::MAX, 0xbadf_5040] {
+            let mut io = MockIo::new(&[(SEC2_BASE + 0x3c0, fault)]);
+            assert_eq!(pulse_falcon_engctl_io(&mut io, SEC2_BASE, || {}), Err(-5));
+            assert!(io.writes.is_empty());
+        }
+        let mut ok_io = MockIo::new(&[(SEC2_BASE + 0x3c0, 0x10)]);
+        assert_eq!(pulse_falcon_engctl_io(&mut ok_io, SEC2_BASE, || {}), Ok(()));
+        assert_eq!(
+            ok_io.writes,
+            std::vec![(SEC2_BASE + 0x3c0, 0x11), (SEC2_BASE + 0x3c0, 0x10)]
+        );
+    }
+
+    #[test]
+    fn verify_sec2_exited_hs_rejects_errors_pri_faults_and_stuck_hs() {
+        assert_eq!(verify_sec2_exited_hs(Err(-5)), Err(-5));
+        assert_eq!(verify_sec2_exited_hs(Ok(u32::MAX)), Err(-5));
+        assert_eq!(verify_sec2_exited_hs(Ok(0xbadf_0000)), Err(-5));
+        assert_eq!(verify_sec2_exited_hs(Ok(0x2)), Err(-5));
+        assert_eq!(verify_sec2_exited_hs(Ok(0x3)), Err(-5));
+        assert_eq!(verify_sec2_exited_hs(Ok(0x0)), Ok(0x0));
+        assert_eq!(verify_sec2_exited_hs(Ok(0x1)), Ok(0x1));
+    }
+
+    #[test]
+    fn stage1_preflight_selects_four_client_packed_pmu_and_sec2() {
+        let pmu_sig = make_lsf_sig(wpr_blob::FALCON_PMU);
+        let sec2_sig = make_lsf_sig(wpr_blob::FALCON_SEC2);
+        let pmu_desc = [0u8; 0x88];
+        let sec2_desc = [0u8; 0x88];
+        let pmu_img = [0x33u8; 512];
+        let sec2_img = [0x44u8; 512];
+
+        let payloads: &[(u32, &[u8])] = &[
+            (gp106_wpr::PMU_SIGNATURE, &pmu_sig),
+            (gp106_wpr::PMU_LOADER, &pmu_desc),
+            (gp106_wpr::PMU_IMAGE, &pmu_img),
+            (gp106_wpr::SEC2_SIGNATURE, &sec2_sig),
+            (gp106_wpr::SEC2_LOADER, &sec2_desc),
+            (gp106_wpr::SEC2_IMAGE, &sec2_img),
+        ];
+        let prefix = 48usize;
+        let rec_sz = 64usize;
+        let mut cursor = prefix + rec_sz * payloads.len();
+        let total_len: usize = cursor + payloads.iter().map(|(_, p)| p.len()).sum::<usize>();
+        let mut pack_buf = std::vec![0u8; total_len];
+        pack_buf[0..8].copy_from_slice(&nv_rs_core::gpu::firmware_pack::MAGIC);
+        pack_buf[8..12].copy_from_slice(&nv_rs_core::gpu::firmware_pack::VERSION.to_le_bytes());
+        pack_buf[12..16].copy_from_slice(&(payloads.len() as u32).to_le_bytes());
+        for (i, &(desc, data)) in payloads.iter().enumerate() {
+            let base = prefix + i * rec_sz;
+            let len = data.len() as u32;
+            pack_buf[base..base + 4].copy_from_slice(&desc.to_le_bytes());
+            pack_buf[base + 12..base + 16].copy_from_slice(&len.to_le_bytes());
+            pack_buf[base + 16..base + 20].copy_from_slice(&len.to_le_bytes());
+            pack_buf[base + 24..base + 28].copy_from_slice(&(cursor as u32).to_le_bytes());
+            pack_buf[cursor..cursor + data.len()].copy_from_slice(data);
+            cursor += data.len();
+        }
+
+        let runtime_pack = Pack::parse(&pack_buf).unwrap();
+        let acr_bytes = make_test_pack(&[
+            (0x2001, gp106_acr::BUNDLE, 0x23),
+            (0x2002, gp106_acr::BUNDLE, 0x18),
+            (0x2003, gp106_acr::BUNDLE, 0x3d),
+            (0x2004, gp106_acr::BUNDLE, 0x39),
+            (0x2005, gp106_acr::BUNDLE, 0x3b),
+            (0x2006, gp106_acr::BUNDLE, 0x3a),
+        ]);
+        let acr_pack = Pack::parse(&acr_bytes).unwrap();
+        let ws_store = Storage::zeroed(mem::size_of::<Workspace>()).unwrap();
+        // SAFETY: test owns `ws_store` exclusively.
+        let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
+        let clients_store = Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
+        // SAFETY: test owns `clients_store` exclusively.
+        let clients_uninit = unsafe {
+            clients_store
+                .pointer
+                .cast::<MaybeUninit<Stage1Clients<'_>>>()
+                .as_mut()
+        };
+
+        // Pre-locked WPR1 requires unload (`need_unload == true`) so stale WPR1 is never reused.
+        let mut io = MockIo::new(&[
+            (PMU_BASE + 0x108, 0x0001_0000),
+            (SEC2_BASE + 0x108, 0x0001_0000),
+            (VPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0x017f_c000 << 4),
+            (WPR_INDEX_REG, 0x017f_de00 << 4),
+            (WPR_INDEX_REG, 0xf0),
+            (WPR_INDEX_REG, 0xc0),
+        ]);
+        let pf = stage1_preflight_io(
+            &mut io,
+            0x1_8000_0000,
+            Some(&runtime_pack),
+            Some(&acr_pack),
+            None,
+            false,
+            false,
+            true,
+            ws,
+            clients_uninit,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(pf.has_pmu);
+        assert!(pf.need_unload);
+        assert!(!pf.need_scrub);
+        // SAFETY: `stage1_preflight_io` returned `Ok(Some(_))`, initializing `clients_uninit`.
+        let clients = unsafe { clients_uninit.assume_init_ref() };
+        assert!(clients.pmu_sig.is_some());
+        assert_eq!(clients.sec2_sig.falcon_id(), wpr_blob::FALCON_SEC2);
     }
 }
