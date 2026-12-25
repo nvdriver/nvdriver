@@ -19,7 +19,7 @@ use crate::{
     devinit_bringup::HeapBuf,
     firmware_pack::{LoadedPack, OwnedFirmware},
     gp104_pmu_i2c::{Bus, is_wpr_unlocked, pramin_zero_range},
-    gpu::LockedGpuRegisters,
+    gpu::{DevinitProgress, Gp104PmuI2cRecovery, GpuLease, LockedGpuRegisters},
     nvdec_bringup::{Notes, Storage},
 };
 use core::{
@@ -540,13 +540,14 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
     has_ucode_load: bool,
     has_scrubber: bool,
     has_unload: bool,
+    has_pack_unload: bool,
     ws: &mut Workspace,
     clients_out: &mut MaybeUninit<Stage1Clients<'a>>,
 ) -> Result<Option<Stage1Preflight>, i32> {
     let Some((wpr_primary, wpr_shadow)) = stage1_wpr_placement(vram_bytes) else {
         return Ok(None);
     };
-    if acr_pack.is_none() && !has_ucode_load {
+    if (acr_pack.is_none() && !has_ucode_load) || (!has_unload && !has_pack_unload) {
         return Ok(None);
     }
     let pmu_hwcfg = io.read32(PMU_BASE + 0x108).map_err(|_| -5)?;
@@ -1610,6 +1611,13 @@ fn run_sec2_hs_acr(
         guard.write(SEC2_EMEMD0, 0)?;
     }
 
+    // Record WPR1 ownership before starting SEC2 HS ACR so any subsequent failure
+    // or teardown path retires or retains the WPR1 obligation instead of orphaning it.
+    {
+        let mut rec = guard.gp104_pmu_i2c_recovery();
+        rec.set_wpr_obligation(true);
+        guard.set_gp104_pmu_i2c_recovery(rec);
+    }
     load_and_start_hs_falcon(guard, SEC2_BASE, img_bytes, layout)?;
 
     let (elapsed_us, cpuctl, irqstat, halted) = {
@@ -1806,6 +1814,9 @@ pub(crate) fn run_stage1_acr(
     let has_ucode_load = fw.bytes(FW_ACR_LOAD).is_some();
     let has_scrubber = fw.bytes(FW_NVDEC_SCRUBBER).is_some();
     let has_unload = fw.bytes(FW_ACR_UNLOAD).is_some();
+    let has_pack_unload = runtime_pack
+        .as_ref()
+        .is_some_and(crate::gp104_pmu_i2c::can_unload_with_pack);
 
     let ws_store = Storage::zeroed(mem::size_of::<Workspace>())
         .filter(|s| s.aligned_for::<Workspace>())
@@ -1836,6 +1847,7 @@ pub(crate) fn run_stage1_acr(
             has_ucode_load,
             has_scrubber,
             has_unload,
+            has_pack_unload,
             ws,
             clients_uninit,
         )?
@@ -1879,6 +1891,11 @@ pub(crate) fn run_stage1_acr(
     let unload_hs = if need_unload {
         Some(prepare_hs_bin(fw.bytes(FW_ACR_UNLOAD).ok_or(-2)?, debug_mode)?)
     } else {
+        if !has_pack_unload {
+            // Validate stop-time `ucode_unload.bin` before touching hardware when it is the
+            // only available unload image, so Stage 1 never locks an un-retirable WPR1.
+            let _ = prepare_hs_bin(fw.bytes(FW_ACR_UNLOAD).ok_or(-2)?, debug_mode)?;
+        }
         None
     };
     let (sec2_hs_buf, sec2_hs_len, sec2_hs_layout) = prepare_sec2_hs_acr(
@@ -1893,6 +1910,15 @@ pub(crate) fn run_stage1_acr(
         attributes,
         ws,
     )?;
+
+    guard.check_or_claim_gp104_recovery()?;
+    if guard.devinit_progress().get() == DevinitProgress::DmaRetained {
+        return Err(-5);
+    }
+    let imported = guard.reserve_gp104_recovery_slot()?;
+    if imported && !guard.gp104_pmu_i2c_recovery().is_clean() {
+        return Err(-16);
+    }
 
     restore_flush_address_register(guard, &notes, flush_word)?;
 
@@ -1916,7 +1942,7 @@ pub(crate) fn run_stage1_acr(
     notes.note(0x4c47_0115, rb_pri);
     notes.note(0x4c47_0116, rb_shd);
 
-    let res = run_sec2_hs_acr(
+    match run_sec2_hs_acr(
         guard,
         &sec2_hs_buf.as_slice()[..sec2_hs_len],
         sec2_hs_layout,
@@ -1925,8 +1951,136 @@ pub(crate) fn run_stage1_acr(
         alloc_bytes,
         attributes,
         has_pmu,
-    )?;
-    Ok(Some(res))
+    ) {
+        Ok(res) => Ok(Some(res)),
+        Err(err) => {
+            let unlocked = {
+                let mut io = LockedIo { guard };
+                read_wpr1_region_checked_io(&mut io)
+                    .ok()
+                    .is_some_and(is_wpr_unlocked)
+            };
+            if unlocked {
+                let mut rec = guard.gp104_pmu_i2c_recovery();
+                rec.set_wpr_obligation(false);
+                guard.set_gp104_pmu_i2c_recovery(rec);
+                guard.release_gp104_recovery_if_clean();
+            }
+            Err(err)
+        }
+    }
+}
+
+/// Unloads WPR1 under an already-held register guard using `nvidia/gp106/acr/ucode_unload.bin`.
+/// Returns `Ok(true)` when WPR1 is confirmed unlocked, `Ok(false)` when `ucode_unload.bin` is
+/// absent (caller may fall back to the 580 runtime pack), or `Err(...)` on hardware/image failure.
+#[inline(never)]
+pub(crate) fn unload_wpr1_with_fw(
+    guard: &mut LockedGpuRegisters,
+    fw: &Gp106Stage1Firmware,
+) -> Result<bool, i32> {
+    let pre_wpr1 = {
+        let mut io = LockedIo { guard };
+        read_wpr1_region_checked_io(&mut io)?
+    };
+    if is_wpr_unlocked(pre_wpr1) {
+        return Ok(true);
+    }
+    let Some(blob) = fw.bytes(FW_ACR_UNLOAD) else {
+        return Ok(false);
+    };
+    let fuse_word = guard.read(hs::REG_10AC08)?;
+    if is_pri_fault_word(fuse_word) {
+        return Err(-5);
+    }
+    let debug_mode = (fuse_word >> 20) & 1 != 0;
+    let (buf, lay) = prepare_hs_bin(blob, debug_mode)?;
+    run_pmu_hs_acr_unload(guard, buf.as_slice(), lay)?;
+    Ok(true)
+}
+
+fn retain_wpr1_obligation_without_guard(lease: &GpuLease) {
+    let mut rec = Gp104PmuI2cRecovery::default();
+    rec.set_wpr_obligation(true);
+    lease.retain_gp104_pmu_i2c_recovery(rec);
+}
+
+fn retain_wpr1_obligation(lease: &GpuLease) {
+    // SAFETY: called in sleepable runtime stop/rollback context with no register lock held.
+    if let Ok(guard) = unsafe { lease.lock_register_io() } {
+        let mut rec = guard.gp104_pmu_i2c_recovery();
+        rec.set_wpr_obligation(true);
+        guard.set_gp104_pmu_i2c_recovery(rec);
+    } else {
+        retain_wpr1_obligation_without_guard(lease);
+    }
+}
+
+/// Retires a Stage 1-owned GP106 WPR1 region on runtime stop or start rollback.
+///
+/// When `allow_hw_unload` is false (engines remain retained after a failed `deactivate_runtime`),
+/// hardware is left undisturbed and the WPR1 recovery obligation stays retained for the next
+/// start's `reconcile_recovery_with_gp106_fw`. Otherwise unloads WPR1 via `ucode_unload.bin`
+/// or the 580 `gp104-runtime.fw` unload image, clearing the obligation only after confirming
+/// WPR1 is unlocked, or retaining it and returning `Err(...)` if teardown fails.
+#[inline(never)]
+pub(crate) fn retire_stage1_wpr1(
+    lease: &GpuLease,
+    gp106_fw: Option<&Gp106Stage1Firmware>,
+    gp104_runtime_fw: Option<&Result<LoadedPack, crate::firmware_pack::Error>>,
+    allow_hw_unload: bool,
+) -> Result<(), i32> {
+    if !allow_hw_unload {
+        retain_wpr1_obligation(lease);
+        return Ok(());
+    }
+    // SAFETY: called in sleepable runtime stop/rollback context with no register lock held.
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(g) => g,
+        Err(err) => {
+            retain_wpr1_obligation_without_guard(lease);
+            return Err(err);
+        }
+    };
+    let already_unlocked = {
+        let mut io = LockedIo { guard: &mut guard };
+        read_wpr1_region_checked_io(&mut io)
+            .ok()
+            .is_some_and(is_wpr_unlocked)
+    };
+    let mut unloaded = already_unlocked
+        || gp106_fw.is_some_and(|fw| matches!(unload_wpr1_with_fw(&mut guard, fw), Ok(true)));
+    if unloaded {
+        let mut rec = guard.gp104_pmu_i2c_recovery();
+        rec.set_wpr_obligation(false);
+        guard.set_gp104_pmu_i2c_recovery(rec);
+        drop(guard);
+        lease.release_gp104_recovery_if_clean();
+        return Ok(());
+    }
+    let fuse_word = guard
+        .read(hs::REG_10AC08)
+        .ok()
+        .filter(|&w| !is_pri_fault_word(w));
+    drop(guard);
+    if let (Some(fuse), Some(Ok(loaded))) = (fuse_word, gp104_runtime_fw) {
+        if let Ok(pack) = loaded.pack() {
+            unloaded = crate::gp104_pmu_i2c::unload_owned_wpr1_with_pack(lease, &pack, fuse);
+        }
+    }
+    if unloaded {
+        // SAFETY: called in sleepable runtime stop/rollback context with no register lock held.
+        if let Ok(guard) = unsafe { lease.lock_register_io() } {
+            let mut rec = guard.gp104_pmu_i2c_recovery();
+            rec.set_wpr_obligation(false);
+            guard.set_gp104_pmu_i2c_recovery(rec);
+        }
+        lease.release_gp104_recovery_if_clean();
+        Ok(())
+    } else {
+        retain_wpr1_obligation(lease);
+        Err(-5)
+    }
 }
 
 #[cfg(test)]
@@ -2398,12 +2552,64 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
                 ws,
                 clients_uninit,
             ),
             Ok(None)
         );
         assert!(io.writes.is_empty());
+
+        // Neither `ucode_unload.bin` nor 580 pack unload available: declines with zero MMIO
+        // accesses so Stage 1 never locks a WPR1 it cannot retire at stop.
+        let mut io_no_retire = MockIo::new(&[]);
+        assert_eq!(
+            stage1_preflight_io(
+                &mut io_no_retire,
+                vram_6g,
+                None,
+                None,
+                sec2_fb,
+                true,
+                true,
+                false,
+                false,
+                ws,
+                clients_uninit,
+            ),
+            Ok(None)
+        );
+        assert!(io_no_retire.writes.is_empty());
+
+        // Missing `ucode_unload.bin` with 580 pack unload available and unlocked WPR1:
+        // permitted because runtime stop can retire WPR1 through the 580 pack.
+        let mut io_pack_retire = MockIo::new(&[
+            (PMU_BASE + 0x108, 0x0001_0000),
+            (SEC2_BASE + 0x108, 0x0001_0000),
+            (VPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+        ]);
+        let pf_pack_retire = stage1_preflight_io(
+            &mut io_pack_retire,
+            vram_6g,
+            None,
+            None,
+            sec2_fb,
+            true,
+            false,
+            false,
+            true,
+            ws,
+            clients_uninit,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!pf_pack_retire.need_unload);
 
         // Valid 580 ACR pack present, but no 580 PMU pack and no fallback `ucode_load.bin`:
         // declines after read-only HWCFG reads with zero MMIO writes.
@@ -2430,6 +2636,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
                 ws,
                 clients_uninit,
             ),
@@ -2463,6 +2670,7 @@ mod tests {
                 false,
                 true,
                 true,
+                false,
                 ws,
                 clients_uninit,
             ),
@@ -2489,6 +2697,7 @@ mod tests {
                 true,
                 false,
                 true,
+                false,
                 ws,
                 clients_uninit,
             ),
@@ -2559,6 +2768,7 @@ mod tests {
                     true,
                     true,
                     true,
+                    false,
                     ws,
                     clients_uninit,
                 ),
@@ -2945,6 +3155,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             ws,
             clients_uninit,
         )

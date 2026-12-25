@@ -5,15 +5,18 @@
 #define nv_rs_dma_release fixture_dma_release_inner
 #define nv_rs_pci_is_removed fixture_pci_is_removed
 #define nv_rs_pci_put fixture_pci_put
+#define nv_rs_pci_quiesce_dma fixture_pci_quiesce_dma
 #include "../../kernel-open/nvidia/dma_adapter.c"
 #undef nv_rs_dma_context_close
 #undef nv_rs_dma_unmap
 #undef nv_rs_dma_release
 #undef nv_rs_pci_is_removed
 #undef nv_rs_pci_put
+#undef nv_rs_pci_quiesce_dma
 
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci) { return !pci || fixture_pci_is_removed(pci); }
 void nv_rs_pci_put(struct nv_rs_pci *pci) { if (pci) fixture_pci_put(pci); }
+int nv_rs_pci_quiesce_dma(struct nv_rs_pci *pci) { return fixture_pci_quiesce_dma(pci); }
 
 int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enabled)
 {

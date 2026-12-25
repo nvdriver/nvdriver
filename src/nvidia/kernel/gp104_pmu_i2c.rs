@@ -661,9 +661,19 @@ fn classify_existing_wpr(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn reconcile_recovery(
     lease: &GpuLease,
     preloaded_fw: Option<&Result<LoadedPack, crate::firmware_pack::Error>>,
+) -> Result<(), i32> {
+    reconcile_recovery_with_gp106_fw(lease, preloaded_fw, None)
+}
+
+#[inline(never)]
+pub(crate) fn reconcile_recovery_with_gp106_fw(
+    lease: &GpuLease,
+    preloaded_fw: Option<&Result<LoadedPack, crate::firmware_pack::Error>>,
+    gp106_fw: Option<&crate::gp106_acr_boot::Gp106Stage1Firmware>,
 ) -> Result<(), i32> {
     if !lease.has_gp104_recovery_or_waiting() {
         return Ok(());
@@ -703,6 +713,18 @@ pub(crate) fn reconcile_recovery(
                 return Ok(());
             }
             Ok(Ok(_)) if owned_obligation => {
+                if let Some(fw) = gp106_fw {
+                    if matches!(
+                        crate::gp106_acr_boot::unload_wpr1_with_fw(&mut guard, fw),
+                        Ok(true)
+                    ) {
+                        rec.set_wpr_obligation(false);
+                        guard.set_gp104_pmu_i2c_recovery(rec);
+                        drop(guard);
+                        lease.release_gp104_recovery_if_clean();
+                        return Ok(());
+                    }
+                }
                 let fuse = guard.read(flcn::REG_10AC08).unwrap_or(0);
                 (true, rec.sec2_root, fuse)
             }
@@ -736,10 +758,7 @@ pub(crate) fn reconcile_recovery(
             crate::firmware_pack::Error::Format(_) => -22,
         })?;
         let pack = loaded.pack().map_err(|_| -22)?;
-        let unload_ok = matches!(
-            run_acr_unload(lease, pci, sec2_root, &pack, fuse_word),
-            Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
-        );
+        let unload_ok = run_acr_unload_confirmed(lease, pci, sec2_root, &pack, fuse_word);
         // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         if let Ok(guard) = unsafe { lease.lock_register_io() } {
             let mut rec = guard.gp104_pmu_i2c_recovery();
@@ -936,6 +955,32 @@ fn preflight_acr_unload(pack: &Pack<'_>) -> Result<(), i32> {
         Ok(Ok((_, _, bytes))) if bytes > 0 => Ok(()),
         Ok(Ok(_)) | Ok(Err(_)) | Err(_) => Err(-22),
     }
+}
+
+pub(crate) fn can_unload_with_pack(pack: &Pack<'_>) -> bool {
+    preflight_acr_unload(pack).is_ok()
+}
+
+fn run_acr_unload_confirmed(
+    lease: &GpuLease,
+    pci: *mut c_void,
+    sec2_root: u64,
+    pack: &Pack<'_>,
+    fuse_word: u32,
+) -> bool {
+    matches!(
+        run_acr_unload(lease, pci, sec2_root, pack, fuse_word),
+        Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
+    )
+}
+
+#[inline(never)]
+pub(crate) fn unload_owned_wpr1_with_pack(
+    lease: &GpuLease,
+    pack: &Pack<'_>,
+    fuse_word: u32,
+) -> bool {
+    run_acr_unload_confirmed(lease, lease.pci_token(), 0, pack, fuse_word)
 }
 
 fn pmu_stop_observation(cpuctl: Result<u32, i32>, reset: Result<u32, i32>) -> bool {
@@ -1258,10 +1303,7 @@ impl Session {
             }
         };
         if owned_stale_wpr {
-            let unload_ok = matches!(
-                run_acr_unload(lease, pci, sec2_root, pack, fuse_word),
-                Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
-            );
+            let unload_ok = run_acr_unload_confirmed(lease, pci, sec2_root, pack, fuse_word);
             // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
             if let Ok(guard) = unsafe { lease.lock_register_io() } {
                 let mut rec = guard.gp104_pmu_i2c_recovery();
@@ -4068,6 +4110,99 @@ mod tests {
                     assert_eq!(guard.check_or_claim_gp104_recovery(), Ok(()));
                 }
                 lease.release_gp104_recovery_if_clean();
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                assert_eq!(fixture_module_pins(), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        /// Stage 1 GP106 WPR1 teardown must retain the ownership obligation when engines
+        /// stay active or unload fails (causing the next start's recovery reconciliation
+        /// to fail closed rather than silently falling back), and release both the
+        /// obligation and recovery slot once WPR1 is confirmed unlocked.
+        #[test]
+        fn gp106_stage1_wpr1_retirement_retains_on_busy_or_failed_unload_and_blocks_reopen() {
+            let mut info = gp104_probe_info();
+            info.device = 0x1c20;
+            info.boot0 = 0x1360_00a1;
+            info.boot42 = 0x1360_0000;
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x206, true);
+                fixture_gp104_set_wpr_words(0, 0, 0x10_0000, 0x10_0100);
+                let mut storage = core::mem::MaybeUninit::uninit();
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    assert_eq!(guard.check_or_claim_gp104_recovery(), Ok(()));
+                    assert!(!guard.reserve_gp104_recovery_slot().unwrap());
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    rec.set_wpr_obligation(true);
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+                assert_eq!(fixture_module_pins(), 2);
+
+                // Active retained engines (`allow_hw_unload == false`): leave hardware
+                // untouched and preserve the WPR1 obligation and recovery slot.
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(&lease, None, None, false),
+                    Ok(())
+                );
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_owned());
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_unresolved());
+                assert_eq!(fixture_module_pins(), 2);
+
+                // Hardware unload permitted but no unload firmware available while WPR1
+                // remains locked: returns `-EIO` and retains the obligation.
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(&lease, None, None, true),
+                    Err(-5)
+                );
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_owned());
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_unresolved());
+
+                // Next start's recovery reconciliation sees the retained Stage 1 WPR1
+                // obligation with WPR1 still locked and fails closed instead of falling back.
+                let missing_pack: Result<LoadedPack, crate::firmware_pack::Error> =
+                    Err(crate::firmware_pack::Error::Request(-2));
+                assert_eq!(
+                    reconcile_recovery_with_gp106_fw(&lease, Some(&missing_pack), None),
+                    Err(-2)
+                );
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_owned());
+
+                // Once WPR1 is confirmed unlocked, retirement discharges the obligation and
+                // releases the pinned recovery slot cleanly (leaving only the active lease pin).
+                fixture_gp104_set_wpr_words(0, 0, 0, 0);
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(&lease, None, None, true),
+                    Ok(())
+                );
+                assert!(lease.gp104_pmu_i2c_recovery().is_clean());
+                assert_eq!(fixture_module_pins(), 1);
+
                 drop(lease);
                 nv_rs_gpu_release_driver(gpu);
                 fixture_pci_remove(pci);
