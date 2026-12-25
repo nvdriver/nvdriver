@@ -5256,6 +5256,17 @@ fn alloc_tree(
     let handle = token as u32;
     // SAFETY: a GPU VA space is registered under the RM API node lock, which guards the node read here.
     let rm_space_id = unsafe { rmapi_node::uvm_rm_space_id(client, handle) };
+    alloc_tree_with_identity(token, gpu_id, rm_space_id, || rmapi_node::external_identity(client, handle))
+}
+
+// Resolve the identity after retrying any pending teardown. The managed
+// memory fixtures supply an RM identity without binding a hardware client.
+fn alloc_tree_with_identity(
+    token: u64,
+    gpu_id: u32,
+    rm_space_id: u64,
+    identity: impl FnOnce() -> Option<(u64, u32)>,
+) -> Result<nv_rs_core::uvm::va_space::CreatedGpuVaSpace, NvStatus> {
     // SAFETY: Caller holds `nv_rs_uvm_lock`; no other reference to `PAGE_TREES` is live.
     let trees = unsafe { &mut *ptr::addr_of_mut!(PAGE_TREES) };
     if token == 0 || gpu_id == 0 { return Err(status::INVALID_STATE); }
@@ -5268,7 +5279,7 @@ fn alloc_tree(
         retry_tree_removal(tree, pools)?;
     }
     if rm_space_id == 0 || trees.iter().any(|t| t.active && t.rm_space_id == rm_space_id)
-        || rmapi_node::external_identity(client, handle) != Some((rm_space_id, gpu_id)) {
+        || identity() != Some((rm_space_id, gpu_id)) {
         return Err(status::INVALID_STATE);
     }
     let pos = if let Some(pos) = trees.iter().position(|t| !t.active) {
@@ -8587,7 +8598,8 @@ impl FaultPageMapper for ManagedFaultMapper {
             .iter()
             .filter(|r| {
                 r.active
-                    && r.owner & 1 == 0
+                    && r.owner != KEPT_OWNER
+                    && r.closed_owner == 0
                     && va >= r.base
                     && va < r.base.saturating_add(u64::from(r.pages) * PAGE_4K)
                     && trees_ro.iter().any(|t| {
@@ -14758,7 +14770,7 @@ mod tests {
 
         let tok_gpu3 = (0xc1d0_9903u64 << 32) | 0x0001_0003u64;
         assert!(matches!(
-            alloc_tree(tok_gpu3, 3),
+            alloc_tree_with_identity(tok_gpu3, 3, tok_gpu3, || Some((tok_gpu3, 3))),
             Ok(nv_rs_core::uvm::va_space::CreatedGpuVaSpace::New(t)) if t == tok_gpu3
         ));
         {
@@ -17936,7 +17948,9 @@ mod tests {
     ) -> usize {
         // SAFETY: caller holds `PageTreesTestGuard`, serializing `PAGE_TREES` and RM state.
         assert_eq!(
-            unsafe { with_rmapi_lock(|| alloc_tree(token, gpu)) },
+            unsafe {
+                with_rmapi_lock(|| alloc_tree_with_identity(token, gpu, token, || Some((token, gpu))))
+            },
             Ok(nv_rs_core::uvm::va_space::CreatedGpuVaSpace::New(token))
         );
         // SAFETY: caller holds `PageTreesTestGuard`, serializing `PAGE_TREES`.

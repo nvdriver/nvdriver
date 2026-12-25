@@ -18,7 +18,7 @@ def function(file, signature):
 
 class Revoke(unittest.TestCase):
     def test_registered_tree_cannot_be_claimed_twice(self):
-        f = function('uvm_node.rs', 'fn alloc_tree(')
+        f = function('uvm_node.rs', 'fn alloc_tree(') + function('uvm_node.rs', 'fn alloc_tree_with_identity(')
         prog = '''use std::ptr;
 mod nv_rs_core { pub mod uvm { pub mod va_space {
  #[derive(Debug,PartialEq)]
@@ -56,6 +56,9 @@ static mut PAGE_TREES:Pool=Pool(Vec::new());
 static mut SEM_POOLS:()=();
 fn retry_tree_removal(_: &mut SysmemPageTree,_:&mut ())->Result<(),NvStatus>{panic!("active root retired")}
 ''' + f + '''\nfn main(){
+ assert_eq!(alloc_tree_with_identity(6,1,6,||None),Err(status::INVALID_STATE));
+ assert_eq!(alloc_tree_with_identity(6,1,6,||Some((6,2))),Err(status::INVALID_STATE));
+ assert_eq!(alloc_tree_with_identity(6,1,6,||Some((8,1))),Err(status::INVALID_STATE));
  assert_eq!(alloc_tree(7,1),Ok(New(7)));
  // create_gpu_va_space checks GPU identity before calling alloc_tree.
  // A borrowed token cannot be rebound or destroyed by a duplicate registration.
