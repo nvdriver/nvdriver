@@ -193,13 +193,15 @@ class DesktopStockModulesTests(unittest.TestCase):
                 file.touch()
             (work / "hooks").write_text(
                 "uname() { echo test-kernel; }\nmodprobe() { :; }\nmknod() { :; }\nudevadm() { :; }\n"
-                "modinfo() { case \"${!#}\" in */updates/dkms/*.ko) echo 550.163.01 ;; *) cat /work/version ;; esac; }\n"
+                "modinfo() { case \"${!#}\" in */updates/dkms/*.ko) echo 550.163.01 ;; "
+                "*/updates/dkms/nvidia-drm.ko.zst) cat /work/drm-version ;; *) cat /work/version ;; esac; }\n"
                 "insmod() { case \"$1\" in */nvidia-modeset.ko*|*/nvidia-drm.ko*) "
                 "echo \"$1\" >> /work/loaded; test -f \"$1\" ;; *) : ;; esac; }\n"
             )
 
-            def boot(version: str) -> tuple[int, list[str]]:
+            def boot(version: str, drm_version: str | None = None) -> tuple[int, list[str]]:
                 (work / "version").write_text(version + "\n")
+                (work / "drm-version").write_text((drm_version or version) + "\n")
                 (work / "loaded").unlink(missing_ok=True)
                 proc = subprocess.run(
                     ["bwrap", "--unshare-all", "--die-with-parent", "--cap-drop", "ALL",
@@ -221,6 +223,11 @@ class DesktopStockModulesTests(unittest.TestCase):
 
             # A DKMS build of another release is not a 580 stock module: Stage 1 stops before it loads anything.
             rc, loaded = boot("550.163.01")
+            self.assertNotEqual(rc, 0)
+            self.assertEqual(loaded, [])
+
+            # DKMS shares one directory across point releases. Reject a mixed pair before either insmod.
+            rc, loaded = boot("580.178.04", "580.196.07")
             self.assertNotEqual(rc, 0)
             self.assertEqual(loaded, [])
 

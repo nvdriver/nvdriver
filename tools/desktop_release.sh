@@ -31,12 +31,14 @@ NV_RS_RELEASE_DEFAULT=580.178.04
 # A 580 stock module that DKMS built (updates/dkms: Debian, Linux Mint, Ubuntu's nvidia-dkms-580* packages and NVIDIA's
 # own installer), in whatever compression form is installed. Prints nothing and fails when it is not there or is not
 # a 580 release: this tree's name does not state the release, as Ubuntu's kernel/nvidia-580* trees do.
-nv_rs_stock_580_dkms_ko() { # nv_rs_stock_580_dkms_ko KVER MODULE
-    local path
+nv_rs_stock_580_dkms_ko() { # nv_rs_stock_580_dkms_ko KVER MODULE [RELEASE]
+    local path version
     for path in "/lib/modules/$1/updates/dkms/$2.ko"{,.zst,.xz,.gz}; do
         if [ -f "$path" ]; then
-            case "$(modinfo -F version "$path" 2>/dev/null)" in
+            version="$(modinfo -F version "$path" 2>/dev/null)" || continue
+            case "$version" in
                 580.*)
+                    [ -z "${3:-}" ] || [ "$version" = "$3" ] || continue
                     printf '%s\n' "$path"
                     return 0
                     ;;
@@ -87,10 +89,18 @@ nv_rs_stock_580_pair_ko() { # nv_rs_stock_580_pair_ko KVER MODULE
             done
         fi
     done
-    if nv_rs_stock_580_dkms_ko "$1" nvidia-modeset > /dev/null && nv_rs_stock_580_dkms_ko "$1" nvidia-drm > /dev/null; then
-        nv_rs_stock_580_dkms_ko "$1" "$2"
-        return
-    fi
+    # Try every modeset file: the first 580 build in DKMS may have no matching DRM module.
+    local modeset drm version
+    for modeset in "/lib/modules/$1/updates/dkms/nvidia-modeset.ko"{,.zst,.xz,.gz}; do
+        [ -f "$modeset" ] || continue
+        version="$(modinfo -F version "$modeset" 2>/dev/null)" || continue
+        [ -n "$version" ] || continue
+        drm="$(nv_rs_stock_580_dkms_ko "$1" nvidia-drm "$version")" || continue
+        case "$2" in
+            nvidia-modeset) printf '%s\n' "$modeset"; return ;;
+            nvidia-drm) printf '%s\n' "$drm"; return ;;
+        esac
+    done
     printf '/lib/modules/%s/kernel/nvidia-580-open/%s.ko\n' "$1" "$2"
 }
 
