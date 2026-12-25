@@ -61,6 +61,8 @@ unsafe extern "C" {
         lock_us: u32,
     );
     fn nv_rs_gddr5x_timing_profile() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_fan_auto() -> bool;
     fn nv_rs_gddr5x_timing_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gddr5x_timing_log(profile: u32, from_t0: u32, to_t0: u32, from_t1: u32, to_t1: u32);
     fn nv_rs_pci_bdf(
@@ -2102,6 +2104,12 @@ const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
 const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
 /// `0x100ce0` on a legacy board that is refused because no memory size was measured.
 const NOTE_LEGACY_NO_VRAM: u32 = 0x4c47_0020;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_FAN_INIT: u32 = 0x4c47_00b0;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_FAN_SET: u32 = 0x4c47_00b1;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_FAN_RESTORE: u32 = 0x4c47_00b2;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -3515,6 +3523,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     });
                     gp102_events_started = true;
                 }
+                #[cfg(not(nv_rs_edu_guest))]
+                let mut gm107_fan_saved = if profile.id == ChipId::Gm107 && nv_rs_gm107_fan_auto() {
+                    init_gm107_fan(pci, lease, pci_device)
+                } else {
+                    None
+                };
                 loop {
                     match nv_rs_runtime_park_wait(pci) {
                         0 => break,
@@ -3546,6 +3560,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     false,
                                 ))
                             };
+                            #[cfg(not(nv_rs_edu_guest))]
+                            if let Some(saved) = gm107_fan_saved.as_mut() {
+                                tick_gm107_fan(pci, lease, saved);
+                            }
                             if let Some(hw_power_mw) = telemetry_power {
                                 crate::rmapi_node::update_live_telemetry(
                                     pci, 0, None, hw_power_mw, None, false,
@@ -3566,6 +3584,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             }
                             break;
                         }
+                    }
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(saved) = gm107_fan_saved.as_ref() {
+                    if let Err(err) = restore_gm107_fan(pci, lease, saved) {
+                        park_err = park_err.or(Some(err));
                     }
                 }
             }
@@ -3764,6 +3788,87 @@ fn restore_gp100_hbm_baseline(
         unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_RESTORE_FAIL, base.0) };
     }
     ok
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn init_gm107_fan(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    pci_device: u16,
+) -> Option<nv_rs_core::gpu::gm107_fan::SavedK2200Fan> {
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        return None;
+    };
+    let subsys = guard.read(0x0008_802c).ok()?;
+    let saved =
+        nv_rs_core::gpu::gm107_fan::capture_k2200_fan(&mut guard, pci_device, subsys, false)?;
+    drop(guard);
+    unsafe {
+        nv_rs_bringup_note(
+            pci,
+            NOTE_GM107_FAN_INIT,
+            (u32::from(saved.last_pct) << 16) | saved.orig_duty_raw,
+        );
+    }
+    Some(saved)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn tick_gm107_fan(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    saved: &mut nv_rs_core::gpu::gm107_fan::SavedK2200Fan,
+) {
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        return;
+    };
+    let Some(temp_c) = nv_rs_core::gpu::thermal_power::die_temperature_celsius(
+        Some(nv_rs_core::gpu::thermal_power::DieSensor::Single),
+        |reg| guard.read(reg).unwrap_or(u32::MAX),
+    ) else {
+        return;
+    };
+    let target = nv_rs_core::gpu::gm107_fan::k2200_target_fan_pct(temp_c, saved.last_pct);
+    if matches!(
+        nv_rs_core::gpu::gm107_fan::apply_k2200_fan_pct(&mut guard, saved, target),
+        Ok(true)
+    ) {
+        drop(guard);
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                NOTE_GM107_FAN_SET,
+                ((temp_c.max(0) as u32) << 16) | u32::from(target),
+            );
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_gm107_fan(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    saved: &nv_rs_core::gpu::gm107_fan::SavedK2200Fan,
+) -> Result<(), i32> {
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    let res = nv_rs_core::gpu::gm107_fan::restore_k2200_fan(&mut guard, saved);
+    drop(guard);
+    let failed = res.is_err();
+    unsafe {
+        nv_rs_bringup_note(
+            pci,
+            NOTE_GM107_FAN_RESTORE,
+            saved.orig_duty_raw | (u32::from(failed) << 31),
+        );
+    }
+    if failed {
+        Err(-5)
+    } else {
+        Ok(())
+    }
 }
 
 /// Applies opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (#1, #170).
