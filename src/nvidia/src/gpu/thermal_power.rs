@@ -625,8 +625,9 @@ impl PowerCapGovernor {
     /// The cap for a tick without a power reading on a board that has limits on its power inputs
     /// (stock divergence SD-186): the floor. Without a reading nothing shows that a higher clock
     /// keeps the limits, and no reading makes this governor go lower. With the next reading the
-    /// cap rises from there in the usual steps.
+    /// cap rises from there in the usual steps, also after [`Self::follow_late_raise`].
     pub fn tick_without_reading(&mut self, target_ndiv: u16) -> u16 {
+        self.late_raise = false;
         self.closed_loop_cap = self.floor_ndiv.min(target_ndiv);
         self.limiting = self.closed_loop_cap < target_ndiv;
         self.holding = false;
@@ -1425,6 +1426,10 @@ mod tests {
         // Only the next tick can do it.
         let (_, mut gov) = raised(None, 125_000, 120_000);
         assert_eq!(gov.tick(250_000, 172, Some(120_000)), 124 + 6);
+        // From the floor of a failed reading the cap goes on in steps.
+        gov.follow_late_raise(124);
+        assert_eq!(gov.tick_without_reading(172), 74);
+        assert_eq!(gov.tick(250_000, 172, Some(120_000)), 74 + 6);
     }
 
     #[test]

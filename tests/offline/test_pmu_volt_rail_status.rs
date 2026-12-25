@@ -3221,8 +3221,12 @@ fn a_voltage_drop_after_a_late_raise_and_a_lost_power_reading_waits_for_the_next
             assert_eq!(run.tick_aux.pending_volt_drop_uv, Some(750_000));
             assert_eq!((io.posts.len() - posts, io.registers.rail_uv()), (answered + 1, 837_500));
             assert!(ns >= 4 * S && io.registers.gpc_ndiv() < 148 && safe(io));
+            // After a lost reading the voltage requests wait for 1 s too.
             io.silent_after = None;
             tick_once(io, &mut run);
+            assert_eq!((run.tick_aux.pending_volt_drop_uv, io.registers.rail_uv()), (Some(750_000), 837_500));
+            assert!(safe(io));
+            seconds(io, &mut run, 1);
             assert_eq!((run.tick_aux.pending_volt_drop_uv, io.registers.rail_uv()), (None, 750_000));
             assert!(safe(io));
         });
@@ -3236,11 +3240,12 @@ fn a_tick_without_time_for_a_power_reading_keeps_the_power_ceiling() {
     runtime_case(693_750, |io| {
         io.set_lands = Some((693_750, 160));
         let mut run = started(io, 750_000);
+        watch_an_input(io);
         // Above the limit: the ceiling goes down.
-        io.copy_out_power = vec![(0, 400_000)];
+        io.copy_out_power = vec![(0, 320_000)];
         seconds(io, &mut run, 1);
         let ceiling = run.tick_aux.power_cap_gov.ceiling(300_000);
-        assert!(ceiling < 148);
+        assert!(74 < ceiling && ceiling < 148);
         // The next 1 Hz tick asks the PMU for the voltage, which takes the time of the tick.
         run.p0_state.start_volt_tries = 0;
         (run.volt_raised, run.tick_aux.wake_fallback_cap) = (true, 148);
@@ -3249,6 +3254,58 @@ fn a_tick_without_time_for_a_power_reading_keeps_the_power_ceiling() {
         assert!(tick_once(io, &mut run) >= 4 * S);
         assert_eq!(run.tick_aux.power_cap_gov.ceiling(300_000), ceiling);
         assert!(io.registers.gpc_ndiv() <= ceiling && !io.state.power_pacing.borrow().has_failed());
+        // The next tick has the time, but the voltage request has no answer: no read, and the floor.
+        tick_once(io, &mut run);
+        assert!(io.state.power_pacing.borrow().has_failed());
+        assert_eq!(io.registers.gpc_ndiv(), 74);
+    });
+}
+
+/// A board with a limit on an input, whose PMU was asked for its power.
+fn watch_an_input(io: &PmuIo<'_, '_>) {
+    *io.state.input_limits.borrow_mut() = [gv100_pmu_tables::PwrInputLimit { channel: 3, limit_mw: 66_000 }; 4];
+    io.state.power_pacing.borrow_mut().ask();
+}
+
+/// A voltage request gets no answer. Until the late reply the real tick keeps the clock at the floor.
+#[test]
+fn a_tick_without_a_power_reading_takes_the_clock_to_the_floor() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        watch_an_input(io);
+        io.copy_out_power = vec![(0, 100_000)];
+        seconds(io, &mut run, 1);
+        assert_eq!(io.registers.gpc_ndiv(), 172);
+        // In the first tick, under load. A voltage request is open, so no power read goes out.
+        io.mode = Mode::Silent;
+        assert_eq!(runtime_pmu_volt_rail_status(io, 0).0, pmu_fbq::TIMEOUT.0);
+        io.mode = Mode::AutoReply;
+        io.auto_replied = io.posts.len();
+        let (late, posts) = (io.posts.last().unwrap().seq, io.posts.len());
+        tick_once(io, &mut run);
+        assert_eq!((io.registers.gpc_ndiv(), io.posts.len()), (74, posts));
+        seconds(io, &mut run, 5);
+        assert_eq!((io.registers.gpc_ndiv(), io.posts.len()), (74, posts));
+        io.enqueue_reply(late);
+        seconds(io, &mut run, 10);
+        assert_eq!(io.registers.gpc_ndiv(), 172);
+
+        // While idle after a hot spell. The wake ends the thermal limit in the same tick. The PMU answers, so
+        // the wake confirms the rail and only the power cap holds the clock.
+        io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 82);
+        seconds(io, &mut run, 2);
+        assert!(io.registers.gpc_ndiv() < 172);
+        ask(|asked| asked.gpu_pct = 0);
+        seconds(io, &mut run, 3);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+        io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 50);
+        io.copy_out_read_fails = Some(0);
+        seconds(io, &mut run, 1);
+        io.registers.gpc_writes.clear();
+        ask(|asked| (asked.gpu_pct, asked.activity) = (100, asked.activity + 1));
+        seconds(io, &mut run, 2);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::Active);
+        assert!(io.registers.gpc_writes.iter().all(|(ndiv, _)| *ndiv <= 74), "{:?}", io.registers.gpc_writes);
     });
 }
 

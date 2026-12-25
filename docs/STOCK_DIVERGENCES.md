@@ -2523,7 +2523,9 @@ a new entry starts at SD-26.
   at once. The driver reads again after 1, 2, 4 and at most 32 s, but only once all of them are answered; then the cap
   rises in the usual steps. A PMU that stays silent, has halted or refused the power tables gets no request, and the cap
   stays until the runtime starts again. A board without input limits has no cap at the default limit without a reading,
-  as before, but its readings can come back too.
+  as before, but its readings can come back too. After a start that missed its voltage raise, a tick has one deadline
+  for all PMU waits (SD-47). A read that no longer fits is skipped and is not a failed one: the cap stays, and the next
+  tick reads.
 - **A reply that never comes** keeps the cap for the session, even if the PMU answers other requests. Reading on would
   not help: the queue is a ring of 16 elements, and its tail stops at the oldest one without an answer. After 14 more
   requests, about 3 s of readings, it is full for everybody. Stock's queue does the same (`_nv013390rm` `0x573a1f`,
@@ -2546,7 +2548,8 @@ a new entry starts at SD-26.
   `stock divergence SD-186`.
 - **Status:** open. Card runs on two Quadro GV100 and a Tesla V100 PCIe on 2026-12-24: from 3 s after the start of a
   load no reading was more than 0.4 W above a limit. No load came near the limit of input 0 or the Tesla's input limits.
-  The cap without a reading has not run on a card.
+  On 2026-12-25 a test build held back one reply for 10 s on the two Quadros under load: the clock stayed at the lowest
+  cap until the reply came, and was back at 1,290 MHz 4 to 5 s later.
 
 ### SD-189: the PMU's own power policies are not started on a GV100
 

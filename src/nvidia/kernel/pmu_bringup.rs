@@ -6771,7 +6771,7 @@ fn pmu_status_record(io: &mut PmuIo<'_, '_>, channel: u8) -> Result<(u32, u32), 
 }
 
 /// Whether the voltage work of this tick left too little time for a power read. A read that then got no answer
-/// would turn polling off, so the next tick asks.
+/// would count as failed and could take the clock to the floor (stock divergence SD-186), so the next tick asks.
 #[cfg(not(nv_rs_edu_guest))]
 fn pmu_power_read_has_no_time(io: &mut PmuIo<'_, '_>) -> bool {
     let needed_ns = crate::clock::LinuxClock.monotonic_ns() + POWER_READ_US * 1000;
