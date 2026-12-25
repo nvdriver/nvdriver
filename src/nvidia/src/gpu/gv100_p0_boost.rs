@@ -759,20 +759,7 @@ pub fn snapshot_gv100_p0_baseline<R: RegisterIo>(regs: &mut R) -> Option<SavedP0
     if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
         return None;
     }
-    let mut orig_ndiv = [0u16; 4];
-    let mut i = 0usize;
-    while i < 4 {
-        let ctrl = rd(regs, NAFLLS[i] + NAFLL_OFF_CTRL);
-        if is_bus_error(ctrl) || (ctrl & NAFLL_LOCKED_MASK) != NAFLL_LOCKED_MASK {
-            return None;
-        }
-        let req = rd(regs, NAFLLS[i] + NAFLL_OFF_SW_FREQ_REQ);
-        if is_bus_error(req) {
-            return None;
-        }
-        orig_ndiv[i] = ((req >> 4) & 0x1ff) as u16;
-        i += 1;
-    }
+    let orig_ndiv = locked_ndivs(regs).ok()?;
     let vid_pwm0 = rd(regs, VID0_PWM_0);
     let vid_pwm1 = rd(regs, VID0_PWM_1);
     let ldiv0 = rd(regs, LDIV_0);
@@ -1115,6 +1102,25 @@ fn ramp_naflls<R: RegisterIo, D: FnMut(u32)>(
     true
 }
 
+/// The requested NDIVs in [`NAFLLS`] order, or the base of the first NAFLL that is not locked or not readable.
+fn locked_ndivs<R: RegisterIo>(regs: &mut R) -> Result<[u16; 4], u32> {
+    let mut ndivs = [0u16; 4];
+    let mut i = 0usize;
+    while i < 4 {
+        let ctrl = rd(regs, NAFLLS[i] + NAFLL_OFF_CTRL);
+        if is_bus_error(ctrl) || (ctrl & NAFLL_LOCKED_MASK) != NAFLL_LOCKED_MASK {
+            return Err(NAFLLS[i]);
+        }
+        let req = rd(regs, NAFLLS[i] + NAFLL_OFF_SW_FREQ_REQ);
+        if is_bus_error(req) {
+            return Err(NAFLLS[i]);
+        }
+        ndivs[i] = ((req >> 4) & 0x1ff) as u16;
+        i += 1;
+    }
+    Ok(ndivs)
+}
+
 fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     from: u16,
@@ -1170,20 +1176,10 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
         return P0BoostStatus::NotGv100(boot0);
     }
 
-    let mut orig_ndiv = [0u16; 4];
-    let mut i = 0usize;
-    while i < 4 {
-        let ctrl = rd(regs, NAFLLS[i] + NAFLL_OFF_CTRL);
-        if is_bus_error(ctrl) || (ctrl & NAFLL_LOCKED_MASK) != NAFLL_LOCKED_MASK {
-            return P0BoostStatus::NafllNotReady(NAFLLS[i]);
-        }
-        let req = rd(regs, NAFLLS[i] + NAFLL_OFF_SW_FREQ_REQ);
-        if is_bus_error(req) {
-            return P0BoostStatus::NafllNotReady(NAFLLS[i]);
-        }
-        orig_ndiv[i] = ((req >> 4) & 0x1ff) as u16;
-        i += 1;
-    }
+    let orig_ndiv = match locked_ndivs(regs) {
+        Ok(ndivs) => ndivs,
+        Err(base) => return P0BoostStatus::NafllNotReady(base),
+    };
 
     let vid_pwm0 = rd(regs, VID0_PWM_0);
     let vid_pwm1 = rd(regs, VID0_PWM_1);
@@ -1327,20 +1323,9 @@ pub fn set_gv100_idle_clocks<R: RegisterIo, D: FnMut(u32)>(
     if rd(regs, PMC_BOOT_0) != BOOT0_GV100 {
         return false;
     }
-    let mut cur_ndiv = [0u16; 4];
-    let mut i = 0usize;
-    while i < 4 {
-        let ctrl = rd(regs, NAFLLS[i] + NAFLL_OFF_CTRL);
-        if is_bus_error(ctrl) || (ctrl & NAFLL_LOCKED_MASK) != NAFLL_LOCKED_MASK {
-            return false;
-        }
-        let req = rd(regs, NAFLLS[i] + NAFLL_OFF_SW_FREQ_REQ);
-        if is_bus_error(req) {
-            return false;
-        }
-        cur_ndiv[i] = ((req >> 4) & 0x1ff) as u16;
-        i += 1;
-    }
+    let Ok(cur_ndiv) = locked_ndivs(regs) else {
+        return false;
+    };
     let targets = [
         MIN_SAFE_GPC_NDIV,
         MIN_SAFE_GPC_NDIV,
