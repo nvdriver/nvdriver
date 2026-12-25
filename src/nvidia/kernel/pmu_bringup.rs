@@ -2210,7 +2210,12 @@ mod retirement_tests {
         assert!(matches!(level_status(STEPS_ALL, Ok(())), (Ok(()), None)));
         let error = -16;
         for (startup, expected) in [(Ok(()), Err(-16)), (Err(-19), Err(-19))] {
-            let runtime_hold = Err(RuntimeHoldError::Retirement(RuntimeRetirement { startup, error, slot: 0 }));
+            let runtime_hold = Err(RuntimeHoldError::Retirement(RuntimeRetirement {
+                startup,
+                error,
+                slot: 0,
+                engine_retired: false,
+            }));
             let (result, runtime_retirement) = level_status(STEPS_ALL, runtime_hold);
 
             assert_eq!(result, expected);

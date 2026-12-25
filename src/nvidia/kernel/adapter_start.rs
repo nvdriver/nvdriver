@@ -1218,7 +1218,13 @@ fn teardown_bar2(
         default_us,
         deadline_ns: 0,
     };
-    let torn_down = if runtime_retirement.is_some() {
+    let torn_down = if runtime_retirement.is_some_and(|r| !r.engine_retired) {
+        // RMAPI refused engine retirement (for example IRQ quiescence failed):
+        // keep hardware BAR2 bound so retained channels/runlists do not lose
+        // BAR2 access. `DeferredRuntimeHold` retains `bar2_disable_pending` and
+        // unbinds BAR2 only after `retire_engine` confirms teardown.
+        Err(bar2_setup::Error::Register(nv_rs_core::rmapi::status::BUSY_RETRY))
+    } else if runtime_retirement.is_some() {
         bar2_setup::unbind_checked(&mut io)
     } else {
         bar2_setup::teardown(&mut io, window, plan)
@@ -4563,7 +4569,12 @@ mod pm_verify_tests {
             (Err(-19), Err(-5), Err(-19)),
         ] {
             let mut torn_down = false;
-            let retirement = super::bar1_bringup::RuntimeRetirement { startup, error: -16, slot: 0 };
+            let retirement = super::bar1_bringup::RuntimeRetirement {
+                startup,
+                error: -16,
+                slot: 0,
+                engine_retired: false,
+            };
             let result = super::finish_stage_teardown(Some(retirement), || {
                 torn_down = true;
                 teardown

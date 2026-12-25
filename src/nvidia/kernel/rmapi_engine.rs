@@ -16075,6 +16075,56 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
+    fn deferred_bar1_keeps_bar2_bound_until_engine_retirement_succeeds() {
+        unsafe extern "C" {
+            fn nv_rs_test_irq_free_raw(irq: *mut c_void);
+        }
+        with_deferred_bar1(|mock, pool, slot, pte, _| {
+            let fail_flag = AtomicBool::new(false);
+            // SAFETY: `fail_flag` outlives `owner` which is freed before this closure returns.
+            let owner = unsafe { alloc_and_arm_flaky_test_irq(&fail_flag) };
+            fail_flag.store(true, Ordering::Release);
+            let engine = &mut pool.engines[slot];
+            engine.irq_handle = owner;
+            engine.bound_irq_handle = owner;
+            engine.bound_irq_gen = 1;
+            engine.irq_armed = true;
+            engine.pt_quiescence_unconfirmed = true;
+            engine.deferred_bar1.as_mut().unwrap().require_bar2_disable_for_test();
+
+            mock.with(|m| {
+                m.bar2_block = 0x8000_0200;
+                m.bar2_unbind_stalled = false;
+                m.bar2_bind_status = 0;
+            });
+
+            let recover = |pool: &mut LiveEnginePool| {
+                crate::rmapi_node::check_runtime_recovery(pool, 7, mock.pci(), 1)
+            };
+
+            // Engine retirement refuses because IRQ quiescence fails: hardware BAR2
+            // (`0x8000_0200`) and BAR1 PTE (`0x0004_0001`) must stay completely untouched.
+            assert_eq!(recover(pool), Err(-16));
+            assert!(pool.has_retained_recovery(7));
+            assert_eq!(
+                mock.with(|m| (m.bar2_block, m.read64(pte))),
+                (0x8000_0200, 0x0004_0001)
+            );
+
+            // Once IRQ quiescence succeeds, engine retirement completes first and then
+            // deferred BAR2 unbind (`0x200`) and BAR1 PTE teardown (`0`) finish cleanly.
+            fail_flag.store(false, Ordering::Release);
+            assert_eq!(recover(pool), Ok(true));
+            assert!(!pool.has_retained_recovery(7));
+            assert_eq!(mock.with(|m| (m.bar2_block, m.read64(pte))), (0x200, 0));
+
+            // SAFETY: test cleanup of raw mock IRQ slot.
+            unsafe { nv_rs_test_irq_free_raw(owner) };
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
     fn deferred_bar1_waits_for_mmu_queue_and_ack() {
         with_deferred_bar1(|mock, pool, slot, pte, root| {
             let recover = |pool: &mut LiveEnginePool| {
