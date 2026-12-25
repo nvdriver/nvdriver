@@ -1976,6 +1976,64 @@ fn pstate_flag_bits_and_number_limits_follow_the_stock_parser() {
     assert_eq!(perf_level_group(0x1b, &rows, 0x0f).unwrap()[0x46], 1);
 }
 
+/// Lowest output and linear coefficient sent for the last of `rows` type-1 VFE equations that
+/// all hold `min` and `linear`, on a board with these BIT 'i' names and VBIOS build.
+fn vfe_equation_offsets(
+    rows: usize,
+    (min, linear): (f32, f32),
+    names: &[u8; 12],
+    build: u32,
+) -> (f32, f32) {
+    let mut rom = rom_with_p(0x80);
+    rom[10] = 2;
+    rom[18..24].copy_from_slice(&[b'i', 2, 0x60, 0, 0x00, 0x03]);
+    rom[0x307..0x30b].copy_from_slice(&build.to_le_bytes());
+    rom[0x330..0x33c].copy_from_slice(names);
+    rom[0x60..0x64].copy_from_slice(&0x100u32.to_le_bytes());
+    // VFE table: header 8, no variables, 24-byte equations.
+    rom[0x100..0x106].copy_from_slice(&[0x10, 8, 22, 0, 24, rows as u8]);
+    for i in 0..rows {
+        let row = 0x108 + i * 24;
+        rom[row..row + 3].copy_from_slice(&[1, 0, 0xff]);
+        rom[row + 3..row + 7].copy_from_slice(&min.to_le_bytes());
+        rom[row + 15..row + 19].copy_from_slice(&linear.to_le_bytes());
+    }
+    let index = GROUPS.iter().position(|g| g.class == 0x1a).unwrap();
+    let mut out = vec![0u8; GROUPS[index].region as usize];
+    let vb = Vbios::new(&rom, 0, 0x400, 0).expect("token found");
+    emit(&vb, index, &mut |at, byte| out[at as usize] = byte).expect("VFE equations");
+    let at = 0x110 + (rows - 1) * 0x90;
+    let float = |at: usize| f32::from_le_bytes(out[at..at + 4].try_into().unwrap());
+    (float(at + 0x0c), float(at + 0x1c))
+}
+
+/// Stock `_nv051031rm` 0x8f4530 with the match row at `.data+0x5f890`.
+#[test]
+fn vfe_equation_4_loses_its_offsets_only_where_stock_drops_them() {
+    const OFFSETS: (f32, f32) = (-75000.0, -25000.0);
+    const TESLA: &[u8; 12] = b"8930G5000200";
+    const LIMIT: u32 = 0x0174_93e3;
+    assert_eq!(
+        vfe_equation_offsets(5, OFFSETS, TESLA, LIMIT - 1),
+        (0.0, 0.0)
+    );
+    for (rows, offsets, names, build, why) in [
+        (5, OFFSETS, TESLA, LIMIT, "newer VBIOS"),
+        (5, OFFSETS, b"8750G5000500", LIMIT - 1, "Quadro GV100"),
+        (5, OFFSETS, b"8930G5000201", LIMIT - 1, "other SKU"),
+        (4, OFFSETS, TESLA, LIMIT - 1, "equation 3"),
+        (6, OFFSETS, TESLA, LIMIT - 1, "equation 5"),
+        (5, (-75000.0, -24999.0), TESLA, LIMIT - 1, "coefficient"),
+        (5, (-74999.0, -25000.0), TESLA, LIMIT - 1, "lowest output"),
+    ] {
+        assert_eq!(
+            vfe_equation_offsets(rows, offsets, names, build),
+            offsets,
+            "{why}"
+        );
+    }
+}
+
 /// PWR_DEVICE slot count = highest device index + 1: 8 for the reference board's mask
 /// (0x83), 16 for the #136 PCIe board's (0x83ff), where a fixed 8 faulted the PMU.
 #[test]
