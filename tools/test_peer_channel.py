@@ -261,7 +261,8 @@ mod gsp_route {
  }
  pub fn device_close(g:&mut Ga10xGpu, native:bool, refuse_first:bool)->Vec<u32>{
     let mut node=Node{gpus:nv_rs_core::rmapi::system::GpuTable(native),gpu_nice:nv_rs_core::gpu_nice::GpuNiceTable};
-    let d=Mirror{owner:0,used:true,gpu:g.gpu_id,client:1,parent:1,object:5,class:0x80,free_reply_lost:false,detached_device:5};
+    let detached_device=if native_endpoint(&node.gpus,g.gpu_id){5}else{0};
+    let d=Mirror{owner:0,used:true,gpu:g.gpu_id,client:1,parent:1,object:5,class:0x80,free_reply_lost:false,detached_device};
     table()[0]=d;
     table()[1]=Mirror{parent:5,object:42,class:0xc46f,..d};
     CALLS.lock().unwrap().clear();
@@ -271,6 +272,8 @@ mod gsp_route {
         assert_eq!(std::mem::take(&mut *CALLS.lock().unwrap()),vec![42,101,103]);
         assert!(table()[0].used&&table()[1].used);
         assert!(channel_evidence_intact(g.gpu_id));
+        // Removing the other GPU cannot waive this channel's acknowledgement.
+        node.gpus=nv_rs_core::rmapi::system::GpuTable(false);
         g.status=0;
     }
     release_detached_device(&mut node,g,d);

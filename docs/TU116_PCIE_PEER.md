@@ -176,6 +176,9 @@ leaves its parent intact. A definite failure to free the device keeps
 its firmware records for cleanup. The detached device and its descendants
 no longer participate in live handle lookups. The client can reuse the
 same handles on another GPU without exposing that GPU to the old cleanup.
+Removing the last peer does not release the local firmware objects.
+Reopen and client close still apply the original channel and device
+cleanup rules to the detached tree.
 
 Before allocating or duplicating a device for that client on the same
 GPU, the driver retries each detached device at most once. A repeated
