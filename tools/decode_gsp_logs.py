@@ -33,6 +33,7 @@ LOG_NAMES_LIBOS2 = ("init", "rm")
 LOG_NAMES_LIBOS3 = ("init", "intr", "rm")
 MAX_DMESG_RINGS = 8  # ga10x_gsp.rs: logs[], including all LOGS_GMC slots.
 MAX_DMESG_WORDS = 768
+LIBOS_LOG_BYTES = 0x10000  # Includes the put counter in both Linux and nvwin dumps.
 MAX_ELF_HEADERS = 16384  # Shared by the outer image and all nested images.
 MAX_PACKED_ENTRY_QWORDS = 22
 MAX_FORMAT_FIELD = 4096
@@ -40,6 +41,10 @@ MAX_FORMAT_FIELD = 4096
 _DEVICE = re.compile(r"\b[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]\b", re.I)
 _DMESG_HEADER = re.compile(
     r"libos log \(index, put\)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+"
+)
+_DMESG_ADVANCED = re.compile(
+    r"libos log advanced during dump \(index, put_before, put_after\)"
+    r"\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+"
 )
 _DMESG_QWORD = re.compile(
     r"libos q \(log<<32\|pos, q0, q1, q2\)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)"
@@ -191,7 +196,7 @@ def render(fmt: str, args: list[int], res: Resolver) -> str:
     it = iter(args)
 
     def nxt() -> int:
-        return next(it, 0)
+        return next(it)
 
     def field_int() -> int:
         value = nxt() & 0xFFFFFFFF
@@ -247,70 +252,80 @@ def render(fmt: str, args: list[int], res: Resolver) -> str:
 
     try:
         return _FMT.sub(sub, fmt).rstrip("\n")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, StopIteration):
         return fmt.rstrip("\n") + "  args=" + " ".join(f"0x{a:x}" for a in args)
 
 
 def ring_words(blob: bytes) -> tuple[int, list[int | None]]:
+    if len(blob) > LIBOS_LOG_BYTES:
+        raise ValueError(f"raw ring exceeds {LIBOS_LOG_BYTES} bytes")
     if len(blob) < 16:
         return 0, []
     put = struct.unpack_from("<Q", blob, 0)[0]
     n = (len(blob) - 8) // 8
-    words: list[int | None] = list(struct.unpack_from(f"<{n}Q", blob, 8))
+    words: list[int | None] = list(struct.unpack_from(f"<{min(put, n)}Q", blob, 8))
     if put <= n:
-        return put, words[:put]
+        return put, words
     start = put % n
     return put, words[start:] + words[:start]
 
 
-def parse_dmesg_rings(text: str | Iterable[str]) -> dict[int, tuple[int | None, list[int | None]]]:
-    """Parse `dump_libos_logs()` lines from Linux dmesg into {ring_idx: (put, words)}.
+@dataclass
+class DmesgRing:
+    put: int | None
+    words: list[int | None]
+    advanced: tuple[int, int] | None = None
+
+
+def parse_dmesg_rings(text: str | Iterable[str]) -> dict[int, DmesgRing]:
+    """Parse `dump_libos_logs()` lines from Linux dmesg by ring index.
 
     `None` marks a missing header counter or a dropped word. The latest header
     selects the capture; device tags, where present, keep other GPUs out of it.
     """
-    puts: dict[int, int] = {}
-    slots: dict[int, dict[int, int]] = {}
+    rings: dict[int, DmesgRing] = {}
     devices: dict[int, str] = {}
     for line in text.splitlines() if isinstance(text, str) else text:
         hm = _DMESG_HEADER.search(line)
-        match = hm or _DMESG_QWORD.search(line)
+        match = hm or _DMESG_QWORD.search(line) or _DMESG_ADVANCED.search(line)
         if not match or any(len(field) > 16 for field in match.groups()):
             continue
         tag, *values = (int(field, 16) for field in match.groups())
-        idx = tag if hm else tag >> 32
+        idx = tag >> 32 if match.re is _DMESG_QWORD else tag
         if idx >= MAX_DMESG_RINGS:
             continue
         dev = _DEVICE.search(line, 0, match.start())
         device = dev.group().lower() if dev else ""
         if hm:
-            if slots.get(idx):
+            if idx in rings:
                 print(f"warning: ring {idx}: new header replaces earlier capture", file=sys.stderr)
             devices[idx] = device
-            puts[idx] = values[0]
-            slots[idx] = {}
+            rings[idx] = DmesgRing(values[0], [None] * min(values[0], MAX_DMESG_WORDS))
+            continue
+        if device and devices.get(idx) and devices[idx] != device:
+            print(f"warning: ring {idx}: ignoring line from another device ({device})", file=sys.stderr)
+            continue
+        if match.re is _DMESG_ADVANCED:
+            before, after = values
+            print(f"warning: ring {idx}: put advanced during dump: {before} -> {after}", file=sys.stderr)
+            if idx in rings and rings[idx].put in (None, before):
+                rings[idx].advanced = (before, after)
             continue
         pos = tag & 0xFFFFFFFF
         if pos >= MAX_DMESG_WORDS or pos % 3:
             continue
-        if device and devices.get(idx) and devices[idx] != device:
-            print(f"warning: ring {idx}: ignoring words from another device ({device})", file=sys.stderr)
-            continue
         if device:
             devices[idx] = device
-        ring = slots.setdefault(idx, {})
+        ring = rings.setdefault(idx, DmesgRing(None, []))
+        if ring.put is None and pos + 3 > len(ring.words):
+            ring.words.extend([None] * (pos + 3 - len(ring.words)))
         for at, word in enumerate(values, pos):
-            if at in ring and ring[at] != word:
+            if at >= len(ring.words):
+                break
+            if ring.words[at] not in (None, word):
                 print(f"warning: ring {idx}: conflicting words at position {at}", file=sys.stderr)
-            ring[at] = word
-
-    result = {}
-    for idx, ring in sorted(slots.items()):
-        put = puts.get(idx)
-        count = min(put, MAX_DMESG_WORDS) if put is not None else max(ring) + 1
-        words: list[int | None] = [ring.get(i) for i in range(count)]
-        result[idx] = (put, words)
-    return result
+            ring.words[at] = word
+    return dict(sorted(rings.items()))
 
 
 def resolve_ring_names(
@@ -333,44 +348,54 @@ def resolve_ring_names(
     }
 
 
+PackedRecord = tuple[int, int, int, int, str, int, int, str]
+
+
 def decode_packed_records(
     words: list[int | None], res: Resolver
-) -> tuple[list[tuple[int, int, int, str, int, int, str]], int]:
+) -> tuple[list[PackedRecord], int]:
     """Walk backwards from the ring tail decoding 580.178.04 `LibosLogCursor` records.
 
     Returns (chronological records, remaining unparsed leading word count).
-    Each record tuple is (base_idx, task_id, timestamp, filename, line, level, rendered).
+    Each tuple is (start, exclusive end, task_id, timestamp, filename, line, level, rendered).
     """
-    records: list[tuple[int, int, int, str, int, int, str]] = []
+    records: list[PackedRecord] = []
     cursor = len(words)
     while cursor and words[cursor - 1] is None:
         cursor -= 1
+    end = cursor
+    search = MAX_PACKED_ENTRY_QWORDS - 1 if cursor < len(words) else 0
     while cursor >= 2:
         ts = words[cursor - 1]
         meta = words[cursor - 2]
         if ts is None or meta is None:
-            break
+            # A gap can cut through a trailer. Only the partial record before
+            # that gap can hide the next boundary; never scan an intact dump.
+            cursor -= 1 if ts is None else 2
+            search = MAX_PACKED_ENTRY_QWORDS - 1
+            continue
         entry_qwords = (meta >> 48) & 0xFF
-        if not (2 <= entry_qwords <= MAX_PACKED_ENTRY_QWORDS) or cursor < entry_qwords:
-            break
+        meta_ptr = meta & 0x0000_FFFF_FFFF_FFFF
+        md = res.metadata(meta_ptr) if 2 <= entry_qwords <= min(cursor, MAX_PACKED_ENTRY_QWORDS) else None
+        if md is None or md[3] != entry_qwords - 2:
+            if not search:
+                break
+            cursor -= 1
+            search -= 1
+            continue
+        search = 0
+        filename, fmt, line, _, level = md
         base = cursor - entry_qwords
         arg_slice = words[base : cursor - 2]
-        if any(a is None for a in arg_slice):
-            break
-        meta_ptr = meta & 0x0000_FFFF_FFFF_FFFF
-        md = res.metadata(meta_ptr)
-        if md is None:
-            break
-        filename, fmt, line, argc, level = md
-        if argc != entry_qwords - 2:
-            break
+        cursor = base
+        if None in arg_slice:
+            continue  # The validated trailer still gives the previous boundary.
         task_id = (meta >> 56) & 0xFF
         args = [a for a in arg_slice if a is not None]
         short = filename.replace("\\", "/").rsplit("/", 1)[-1]
-        records.append((base, task_id, ts, short, line, level, render(fmt, args, res)))
-        cursor = base
+        records.append((base, base + entry_qwords, task_id, ts, short, line, level, render(fmt, args, res)))
     records.reverse()
-    return records, cursor
+    return records, records[0][0] if records else end
 
 
 def decode_words(
@@ -380,38 +405,49 @@ def decode_words(
     res: Resolver,
     raw: bool,
     fmt_mode: str = "auto",
+    advanced: tuple[int, int] | None = None,
 ) -> int:
     packed, rem = [], len(words)
     if fmt_mode in ("auto", "packed"):
         packed, rem = decode_packed_records(words, res)
         # Without a header, up to two zeros can pad the last triple. Prefer a
         # valid full record (including a zero timestamp) over a shorter one.
-        if put is None and not packed:
+        if put is None and (not packed or packed[-1][1] != len(words)):
             for pad in (1, 2):
                 if len(words) < pad + 2 or words[-pad] != 0:
                     break
                 candidate, leading = decode_packed_records(words[:-pad], res)
-                if candidate:
+                if candidate and candidate[-1][1] == len(words) - pad:
                     words = words[:-pad]
                     packed, rem = candidate, leading
                     break
     missing = sum(1 for w in words if w is None)
     missing_note = f"  missing={missing}" if missing else ""
     counter = put if put is not None else "unknown"
-    print(f"\n===== LOG{name.upper()}  put={counter}  words={len(words)}{missing_note} =====")
+    torn = f"  possibly torn: put {advanced[0]} -> {advanced[1]}" if advanced else ""
+    print(f"\n===== LOG{name.upper()}  put={counter}  words={len(words)}{missing_note}{torn} =====")
     if not words:
         print("(empty)")
         return 0
 
     if packed or fmt_mode == "packed":
-        if rem > 0 and raw:
-            for idx in range(rem):
-                w = words[idx]
-                val = "<missing>" if w is None else f"0x{w:016x}"
-                print(f"  [{idx:5d}] ?? {val}")
-        for base, task_id, ts, short, line, level, text in packed:
+        def show_gap(start: int, stop: int) -> None:
+            if raw:
+                for idx in range(start, stop):
+                    w = words[idx]
+                    val = "<missing>" if w is None else f"0x{w:016x}"
+                    print(f"  [{idx:5d}] ?? {val}")
+
+        pos = decoded_words = 0
+        for base, end, task_id, ts, short, line, level, text in packed:
+            show_gap(pos, base)
             print(f"  [{base:5d}] T{task_id} L{level} ts={ts} {short}:{line}: {text}")
-        print(f"-- {len(packed)} packed records decoded, {rem} leading words unparsed")
+            decoded_words += end - base
+            pos = end
+        show_gap(pos, len(words))
+        other = len(words) - decoded_words - rem
+        detail = f", {other} unresolved words after that" if other else ""
+        print(f"-- {len(packed)} packed records decoded, {rem} leading words unparsed{detail}")
         return len(packed)
 
     i = 0
@@ -521,8 +557,8 @@ def main() -> int:
             print("No libos log entries found in dmesg input.", file=sys.stderr)
             return 1
         names = resolve_ring_names(list(rings.keys()), fw_path, layout=args.layout)
-        for idx, (put, words) in rings.items():
-            decode_words(names[idx], put, words, res, args.raw, fmt_mode=args.format)
+        for idx, ring in rings.items():
+            decode_words(names[idx], ring.put, ring.words, res, args.raw, args.format, ring.advanced)
         return 0
 
     found = False
@@ -537,7 +573,13 @@ def main() -> int:
             print(f"\n(missing {candidates[0]})")
             continue
         found = True
-        decode(name, path.read_bytes(), res, args.raw, fmt_mode=args.format)
+        try:
+            with path.open("rb") as stream:
+                blob = stream.read(LIBOS_LOG_BYTES + 1)
+            decode(name, blob, res, args.raw, fmt_mode=args.format)
+        except (OSError, ValueError) as exc:
+            print(f"{path}: {exc}", file=sys.stderr)
+            return 1
     if not found:
         print("No gsplog_*.bin / nvwin_gsplog_*.bin files found.", file=sys.stderr)
         return 1

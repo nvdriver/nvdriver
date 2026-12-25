@@ -8,6 +8,7 @@ from io import StringIO
 from pathlib import Path
 import struct
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -112,13 +113,13 @@ class DecodeGspLogsTests(unittest.TestCase):
         rings = dec.parse_dmesg_rings(sample)
         self.assertEqual(
             rings[0],
-            (9, [0x1000, 0x11, 0x22, None, None, None, 0x2000, 0x33, 0x44]),
+            dec.DmesgRing(9, [0x1000, 0x11, 0x22, None, None, None, 0x2000, 0x33, 0x44]),
         )
 
     def test_headerless_capture_is_bounded_by_the_producer(self) -> None:
         line = "libos q (log<<32|pos, q0, q1, q2) "
         rings = dec.parse_dmesg_rings(line + "2fd 0 1 2\n" + line + "300 3 4 5")
-        self.assertEqual(rings[0], (None, [None] * 765 + [0, 1, 2]))
+        self.assertEqual(rings[0], dec.DmesgRing(None, [None] * 765 + [0, 1, 2]))
         self.assertEqual(dec.parse_dmesg_rings(line + "301 0 1 2"), {})
 
     def test_only_the_eight_producer_slots_can_allocate_rings(self) -> None:
@@ -134,12 +135,28 @@ class DecodeGspLogsTests(unittest.TestCase):
         sample = [a + header, a + line + "0 1 2 3", b + header, b + line + "0 4 5 6", a + line + "3 7 8 9"]
         with redirect_stderr(StringIO()) as err:
             rings = dec.parse_dmesg_rings("\n".join(sample))
-        self.assertEqual(rings[0], (6, [4, 5, 6, None, None, None]))
+        self.assertEqual(rings[0], dec.DmesgRing(6, [4, 5, 6, None, None, None]))
         self.assertIn("new header", err.getvalue())
         self.assertIn("device", err.getvalue())
         with redirect_stderr(StringIO()) as err:
             dec.parse_dmesg_rings(line + "0 1 2 3\n" + line + "0 1 2 4")
         self.assertIn("position 2", err.getvalue())
+
+    def test_torn_capture_is_marked_until_the_next_header(self) -> None:
+        header = "0000:01:00.0: libos log (index, put) 1 a 0 0"
+        changed = "0000:01:00.0: libos log advanced during dump (index, put_before, put_after) 1 a 10 0"
+        with redirect_stderr(StringIO()) as err:
+            ring = dec.parse_dmesg_rings([header, changed])[1]
+        self.assertIn("ring 1", err.getvalue())
+        self.assertIn("10 -> 16", err.getvalue())
+        self.assertEqual(ring.put, 10)
+        with redirect_stdout(StringIO()) as out:
+            dec.decode_words("intr", ring.put, ring.words, FakeResolver({}), False, advanced=ring.advanced)
+        self.assertIn("possibly torn", out.getvalue())
+        self.assertIn("10 -> 16", out.getvalue())
+        with redirect_stderr(StringIO()):
+            self.assertIsNone(dec.parse_dmesg_rings([header, changed, header])[1].advanced)
+            self.assertIsNone(dec.parse_dmesg_rings([header, changed.replace("01:", "02:")])[1].advanced)
 
     def test_headerless_packed_tail_keeps_zero_timestamp(self) -> None:
         data = bytearray(96)
@@ -180,6 +197,22 @@ class DecodeGspLogsTests(unittest.TestCase):
         self.assertEqual(put, 6)
         self.assertEqual(words, [0xA2, 0xA3, 0xA0, 0xA1])
 
+    def test_raw_dump_limit_includes_put_counter(self) -> None:
+        blob = struct.pack("<QQ", 1, 42).ljust(65536, b"\0")
+        self.assertEqual(dec.ring_words(blob), (1, [42]))
+        with self.assertRaisesRegex(ValueError, "65536"):
+            dec.ring_words(blob + b"\0")
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("gsplog_init.bin", "nvwin_gsplog_intr.bin"):
+                path = Path(tmp, name)
+                path.write_bytes(blob + b"\0")
+                with patch.object(sys, "argv", ["decode", "--fw", str(path), "--logs-dir", tmp]), \
+                        patch.object(dec, "parse_elf", return_value=([dec.Region("fw", "", 0, b"x")], [])), \
+                        redirect_stderr(StringIO()) as err, redirect_stdout(StringIO()):
+                    self.assertEqual(dec.main(), 1)
+                self.assertIn(name, err.getvalue())
+                path.unlink()
+
     def test_packed_trailer_decoding_matches_libos_log_cursor(self) -> None:
         base = 0x1_0000_0000
         fname = b"gsp/init.c\0"
@@ -198,10 +231,23 @@ class DecodeGspLogsTests(unittest.TestCase):
         words: list[int | None] = [base + 0x30, 0x56, meta_word, 9999]
         recs, rem = dec.decode_packed_records(words, res)
         self.assertEqual(rem, 0)
-        self.assertEqual(recs, [(0, 5, 9999, "init.c", 42, 3, "stage=boot rc=0x56")])
+        self.assertEqual(recs, [(0, 4, 5, 9999, "init.c", 42, 3, "stage=boot rc=0x56")])
         self.assertEqual(dec.decode_packed_records(words + [None] * 3, res), (recs, 0))
         self.assertEqual(dec.decode_packed_records(words[:-1] + [None], res), ([], 3))
         self.assertEqual(dec.decode_packed_records([None, *words[1:]], res), ([], 4))
+
+        for gap in range(8, 12):
+            damaged = words * 4
+            damaged[gap] = None
+            with redirect_stdout(StringIO()) as output:
+                self.assertEqual(dec.decode_words("rm", 16, damaged, res, True, "packed"), 3)
+            self.assertIn("4 unresolved", output.getvalue())
+            self.assertIn(f"[{gap:5d}] ?? <missing>", output.getvalue())
+            self.assertEqual([r[0] for r in dec.decode_packed_records(damaged, res)[0]], [0, 4, 12])
+        # A word that looks like a trailer but has the wrong argument count cannot resynchronize the walk.
+        bad = [*words, (2 << 48) | (base + meta_off), 10, None, *words]
+        self.assertEqual([r[0] for r in dec.decode_packed_records(bad, res)[0]], [0, 7])
+        self.assertEqual(dec.decode_packed_records([*words, 1, 2], res), ([], 6))
 
 
 if __name__ == "__main__":
