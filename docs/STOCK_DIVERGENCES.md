@@ -362,20 +362,31 @@ a new entry starts at SD-26.
   (`tlb_invalidate`), `src/nvidia/kernel/uvm_node.rs` (`flush_tlb_after_map`).
 - **Status:** open.
 
-### SD-25: GPU-cacheable sysmem frees do not evict the L2 on Hopper and GB10x
+### SD-25: some families do not evict the L2 when GPU-cached sysmem is freed or unmapped
 - **Stock:** `memdescFlushGpuCaches` (`mem_desc.c:1775-1790`, 620.85.02) runs `kmemsysCacheOp_HAL(.., FB_CACHE_EVICT)`
   before a GPU-cacheable system-memory free. Up to Ada that is `kmemsysCacheOp_GM200`: sysmembar, then
   `NV_UFLUSH_L2_FLUSH_DIRTY` and `L2_SYSMEM_INVALIDATE` (VF 0xf00 from Turing on), each polled.
-  Hopper and later use `kmemsysCacheOp_GH100`.
+  Hopper and later use `kmemsysCacheOp_GH100`. From Ampere on, an unmap of system memory mapped through the L2 does the
+  same (`kmemsysNeedInvalidateGpuCacheOnUnmap_T194`): RM after the TLB invalidate (`dmaFreeMapping_GM107`), UVM with a
+  host method before it clears the PTEs (`uvm_ext_gpu_map_destroy`, 580.178.04 `uvm_map_external.c:1279-1295`).
+  Turing evicts when it maps instead (`kmemsysNeedInvalidateGpuCacheOnMap_GV100`).
 - **nvdriver:** `Ga10xGpu::evict_sysmem_from_l2` does the GM200 sequence on Turing, Ampere and Ada, and GB20x has
   its own sequence (`gb20x_evict_sysmem`, #1835). Maxwell, Pascal and Volta evict through the live engine (SD-70).
   Hopper (GH100) and GB10x still do nothing. Before these, no family did anything (the hook only counted).
-- **Why:** the GH100 sequence was not derived for this change.
+  Unmaps evict on Ampere and Ada only, on both paths with the registers and after the TLB invalidate completed. The
+  map on Turing does not evict yet. Stock's RM has a flag per mapping. Here an RM unmap looks at the first page in each
+  2 MiB, and a memory mapper's unmap, the free of a range (`unsparsify_range`) or of a VA space at none: once a GPU has
+  had such a mapping, a mapper's unmap, a freed range with a 4 KiB page table and a freed VA space evict even without
+  one.
+- **Why:** the GH100 sequence was not derived for this change. After the TLB invalidate no engine can bring a line back.
 - **Stock's likely reason:** guess: a dirty L2 line of a freed page would be written back after the page is reused.
-- **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or GB10x GPUs.
+- **Suspect it when:** memory corruption after GPU-cacheable sysmem frees on Hopper or GB10x GPUs, or old data read
+  through a new mapping of system memory on Turing, Hopper and later.
 - **Code:** `src/nvidia/kernel/rmapi_memory.rs` (`flush_gpu_cache`), `src/nvidia/kernel/ga10x.rs`
-  (`evict_sysmem_from_l2`), `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
-- **Status:** open (Hopper and GB10x).
+  (`evict_sysmem_from_l2`, `invalidate_l2_after_unmap`, `settle_unmaps`), `src/nvidia/kernel/ga10x_mem.rs`
+  (`unmap4k_range_seen`, `unsparsify_range`), `src/nvidia/kernel/gsp_route.rs` (`exec_mm_op`),
+  `src/nvidia/src/gpu/ga10x_gsp.rs` (`pre_hopper_evict_sysmem`).
+- **Status:** open (Turing maps, Hopper and later).
 
 ### SD-34: a CPU mmap places a dma-buf export into BAR1 and holds it
 - **Stock:** on a GPU without static BAR1 (`kbusIsStaticBar1Enabled` false) only `nv_dma_buf_map` places an export
@@ -779,6 +790,26 @@ a new entry starts at SD-26.
   leaves DMA mappings of pages after the failed window.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`map_external_sysmem_runs_with`, `map_external_sysmem_runs_source`,
   comment `stock divergence SD-84`; `Pde0Batch2m`).
+- **Status**: Open.
+
+### SD-176: an empty UVM page table stays attached until a 2 MiB mapping needs its place
+
+- **Stock**: 580.178.04 `uvm_page_tree_put_ptes_async` (`uvm_mmu.c:1231-1360`; 620.73.04 `:1246-1375`) [A]. When the
+  last entry of a page table is released, it clears the PDE, invalidates the TLB and frees the table.
+- **nvdriver**: an unmap clears the entries and leaves the empty 4 KiB or 64 KiB table attached. An external mapping
+  that can use a 2 MiB PTE for a window first detaches the tables left there (`detach_tables_under_2m`), with one TLB
+  invalidate for the whole mapping, and the tree uses them again for its next page tables. Their memory goes when the
+  GPU VA space does. Not detached: tables under managed memory, under system memory that is not one DMA segment, and
+  under peer memory mapped through BAR1. Those windows keep 4 KiB or 64 KiB PTEs. The first external mapping over a
+  table that pageable memory (HMM) used does not detach it either: the HMM callback clears entries without the tree's
+  lock, so the tree still counts them as set (`PtPage::small_nonzero`) until that external mapping has been unmapped.
+- **Why**: a replacement counts on the table of a window it unmaps (`prepare_replace_small_tables`), so that it cannot
+  run out of memory after the old mapping is gone. An address that is mapped again with the same page size needs no
+  new table and no PDE write.
+- **Stock's likely reason**: guess: it frees the table's memory at once, and the next mapping may use any page size.
+- **Suspect it when**: a mapping at an address that was used before is slow to make or to access, or the page tables
+  of a long-running process take more memory than on stock.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`detach_tables_under_2m`, comment `stock divergence SD-176`).
 - **Status**: Open.
 
 ### SD-114: a device page whose address a GPU may still translate is not waited for when it is evicted
@@ -1993,6 +2024,8 @@ a new entry starts at SD-26.
   Another client of the same program that has not used it goes on as before. The client's memory stays allocated, also
   after the program has ended, until the stop of the GPU is confirmed. Nothing confirms it later for a GPU that stays
   quarantined, so then it takes a reboot.
+  Pages whose unmap on such a GPU was not confirmed before it ended stay allocated in the same way, whoever owned them.
+  Each later free of any program tries their unmap again.
   Not covered: the display module's own client, whose frees go on as before, so a buffer that the display writes to can
   be handed out again; and the program's memory on a second GPU, if the last close of that GPU's node comes before the
   close of its control node.
@@ -2001,7 +2034,8 @@ a new entry starts at SD-26.
 - **Suspect it when:** after a GPU was lost or `GSP-RM not confirmed stopped`, a program gets `NV_ERR_INVALID_STATE`
   (`0x40`) from every free in one of its clients, also for objects on its other GPUs, and that memory stays in use after
   it has ended.
-- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`refuse_quarantined_free`, comment `stock divergence SD-182`).
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`refuse_quarantined_free`, comment `stock divergence SD-182`),
+  `src/nvidia/kernel/gsp_route.rs` (`ended_gpu_may_dma`).
 - **Status:** open. Tested on the host only.
 
 ### SD-102: GA10x context buffers that do not fit the kernel-side area come from 32 MiB chunks of the client heap
@@ -2482,13 +2516,14 @@ a new entry starts at SD-26.
   the TPC number that counts through the PES units; the TPC and GPC registers take the register index.
 - **nvdriver:** `program_cwd_floorsweep` counts the TPCs of GPC 0, then those of GPC 1, and so on: `0x03020100` and
   `1` in the same registers. It uses the register index in all of them. `gr_init.rs` calculates stock's order, but
-  nothing writes it. `0x2080121b` reports the numbers that nvdriver wrote.
-- **Why:** not a decision. The control has to agree with the hardware until the hardware gets stock's order.
+  nothing writes it. `0x2080121b` and `0x2080120f` report the numbers that nvdriver wrote.
+- **Why:** not a decision. The controls have to agree with the hardware until the hardware gets stock's order.
 - **Stock's likely reason:** inferred: work that does not fill the GPU is spread over the GPCs.
 - **Suspect it when:** an SM number on a GV100 names another GPC or TPC than with stock, or a load that is smaller
   than the GPU is slower than with stock.
 - **Code:** `src/nvidia/src/gpu/gr_golden.rs` (`cwd_sm_order`, `program_cwd_floorsweep`),
-  `src/nvidia/src/rmapi/gpu.rs` (`gr_global_sm_order_gv100`), comments `stock divergence SD-178`.
+  `src/nvidia/src/rmapi/gpu.rs` (`gr_global_sm_order_gv100`,
+  `gr_sm_to_gpc_tpc`), comments `stock divergence SD-178`.
 - **Status:** open. The effect on speed was not measured.
 
 ### SD-151: the PMU table walk checks only the rows of the application it looks for
@@ -2795,6 +2830,20 @@ a new entry starts at SD-26.
   `nvidia-smi dmon -s v` shows 0 for power and thermal violations while a reason is active.
 - **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`PowerCapGovernor::clock_reasons`), `src/nvidia/kernel/pmu_bringup.rs`
   (runtime tick), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`perf_clocks_throttle_reasons_counters`).
+- **Status:** open.
+
+### SD-179: a GPC or TPC fuse word that cannot be read gives no answer
+- **Stock:** `_nv018499rm` and `_nv018518rm` make the GPC and TPC masks from the fuse words `0x21c1c` and
+  `0x21c38 + 4 * GPC` without a check of the value. With `0xbadf1100` in `0x21c38` the GPC gets all its TPCs, and with
+  all ones it gets none (GV100, run offline).
+- **nvdriver:** `GrFloorsweeping::from_read` refuses a used word that is all ones or `0xbadxxxxx`. The graphics
+  information controls then answer `NOT_SUPPORTED` or an older good value, and the next open of the device node reads
+  the words again.
+- **Why:** such a word says nothing about the GPU, and a program cannot tell a wrong TPC count from a right one.
+- **Stock's likely reason:** guess: its register read reports the error, and a lost GPU stops other calls soon.
+- **Suspect it when:** `nvidia-smi -q` or CUDA has no GPC, TPC or core count on a Maxwell, Pascal or Volta GPU that
+  works in other respects.
+- **Code:** `GrFloorsweeping::from_read` in `src/nvidia/src/rmapi/gpu.rs`.
 - **Status:** open.
 
 ### SD-147: Maxwell answers a temperature limit only without the sensor offset

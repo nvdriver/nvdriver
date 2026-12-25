@@ -2446,15 +2446,21 @@ pub struct GrFloorsweeping {
 }
 
 impl GrFloorsweeping {
+    /// The active GPCs, from the GPC count (`0x22430`) and the GPC fuses (`0x21c1c`).
+    fn gpc_mask_from(count: u32, fuses: u32) -> u32 {
+        ((1 << (count & 0x1f).min(6)) - 1) & !fuses
+    }
+
+    /// The active GPCs, from the same two words read from the GPU: `None` when one is a failed read.
+    pub fn read_gpc_mask(count: u32, fuses: u32) -> Option<u32> {
+        let failed = crate::gpu::bar0_poll::is_pri_fault_word;
+        (!failed(count) && !failed(fuses)).then(|| Self::gpc_mask_from(count, fuses))
+    }
+
     pub fn from_registers(words: &[u32; 9]) -> Self {
         let num_gpcs = (words[0] & 0x1f).min(6);
         let tpcs_per_gpc = (words[1] & 0x1f).min(31);
-        let full_gpc = if num_gpcs == 0 {
-            0
-        } else {
-            (1u32 << num_gpcs) - 1
-        };
-        let gpc_mask = full_gpc & !words[2];
+        let gpc_mask = Self::gpc_mask_from(words[0], words[2]);
         let full_tpc = if tpcs_per_gpc == 0 {
             0
         } else {
@@ -2472,6 +2478,19 @@ impl GrFloorsweeping {
             gpc_mask,
             tpc_masks,
         }
+    }
+
+    /// [`Self::from_registers`] for words read from the GPU: `None` when a word that it uses is a failed
+    /// read. The TPC words of GPCs that the chip does not have or that are fused off are not used
+    /// (stock divergence SD-179).
+    pub fn from_read(words: &[u32; 9]) -> Option<Self> {
+        let failed = |index: usize| crate::gpu::bar0_poll::is_pri_fault_word(words[index]);
+        let gpcs = (words[0] & 0x1f).min(6) as usize;
+        let tpc_word_failed = |gpc: usize| words[2] >> gpc & 1 == 0 && failed(3 + gpc);
+        if (0..3).any(failed) || (0..gpcs).any(tpc_word_failed) {
+            return None;
+        }
+        Some(Self::from_registers(words))
     }
 
     /// TPC mask for a PHYSICAL GPC id, as the stock non-MIG path (`_nv041177rm`) reads it.
@@ -2725,8 +2744,9 @@ pub struct GpuFacts {
     pub fb_topology: Option<FbTopology>,
     /// GV100 GPC/TPC floorsweeping masks read at attach (`0x2080122a`, `0x2080122b`, `0x20803801`).
     pub gr_fs: Option<GrFloorsweeping>,
-    /// Both registers of `gr_fs.gpc_mask` (`0x22430`, `0x21c1c`) gave a value and not a fault word.
-    pub gpc_mask_read: bool,
+    /// The active GPCs, from the last good read of `0x22430` and `0x21c1c`. Unlike `gr_fs` it does not need
+    /// the TPC words: the clock tables of the Tesla P40 and P4 use only this mask.
+    pub gpc_mask: Option<u32>,
     /// Pascal: the PES masks the graphics bring-up read and numbered the SMs from
     /// (`gpu::pascal_sm_order`); `0x2080121b` answers that order. `None` until a Pascal
     /// runtime publishes them, and on every other chip.
@@ -3165,7 +3185,7 @@ impl GpuFacts {
             bars: None,
             fb_topology: None,
             gr_fs: None,
-            gpc_mask_read: false,
+            gpc_mask: None,
             gr_pes: None,
             gv100_gr_static_info_loaded: false,
             fb_geo: None,
@@ -3608,9 +3628,7 @@ impl GpuFacts {
 
     /// The active GPCs, 0 when they are not known.
     fn tesla_gpc_mask(&self) -> u32 {
-        self.gr_fs
-            .filter(|_| self.gpc_mask_read)
-            .map_or(0, |fs| fs.gpc_mask)
+        self.gpc_mask.unwrap_or(0)
     }
 
     /// Whether an activation reads the list of retired pages from the flash file system: Pascal and
@@ -3740,6 +3758,16 @@ impl GpuFacts {
             fallback.default_mw
         };
     }
+    /// The floorsweeping for the per-GPC controls `0x20801234`, `0x20801237` and `0x20800139`. Before
+    /// GSP-RM it is what the fuses say, or nothing. A GSP-RM GPU has no fuse words here and keeps the
+    /// fixed layout that it always answered.
+    fn gr_fs_or_gsp_layout(&self) -> Option<GrFloorsweeping> {
+        let layout = GrFloorsweeping {
+            gpc_mask: 0x3f,
+            tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0],
+        };
+        self.gr_fs.or(self.uses_gsp_rm().then_some(layout))
+    }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
         matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
@@ -3753,6 +3781,17 @@ impl GpuFacts {
     pub fn uses_gsp_rm(&self) -> bool {
         let [architecture, _, _] = self.arch();
         architecture >= 0x160
+    }
+    /// Whether the display fuse was read, and not with a word of a failed read.
+    pub fn display_fuse_read(&self) -> bool {
+        let failed = crate::gpu::bar0_poll::is_pri_fault_word;
+        self.display_fuse.is_some_and(|fuse| !failed(fuse.fuse))
+    }
+    /// Whether the display engine is known to be unusable: fused off, or its fuse gave a failed read. A
+    /// fuse that was not read yet says nothing.
+    pub fn display_ruled_out(&self) -> bool {
+        self.display_fuse
+            .is_some_and(|fuse| !fuse.display_present())
     }
     /// Whether this GPU admits display RM objects (`0x0073`, `0xc370`, `0xc372`,
     /// NvDisplay channels) and display ContextDMA binding: true for GSP-RM GPUs and
@@ -5823,8 +5862,14 @@ pub fn gr_global_sm_order_for_arch(
                     seen += 1;
                 }
             }
-            if let Some(tpc_id) = found_tpc {
+            if let Some(bit) = found_tpc {
                 any = true;
+                // GM107 and GM108: the TPC's register index, as stock with a TPC disabled (`_nv033218rm`).
+                let tpc_id = if arch[0] == 0x110 {
+                    tpc_round as u16
+                } else {
+                    bit
+                };
                 for sm_in_tpc in 0..(sms_per_tpc as u16) {
                     if num_sm >= 0x200 {
                         break;
@@ -5854,6 +5899,13 @@ pub fn gr_global_sm_order_for_arch(
     status::OK
 }
 
+/// GPC and TPC register index of each TPC of a GV100, in the order of the SM ids it writes.
+fn gv100_tpcs(fs: &GrFloorsweeping) -> impl Iterator<Item = (usize, u32)> + '_ {
+    let gpcs = fs.gpc_mask.count_ones() as usize;
+    let tpc_counts = fs.tpc_masks.iter().take(gpcs).map(|mask| mask.count_ones());
+    crate::gpu::gr_golden::cwd_sm_order(tpc_counts)
+}
+
 /// 0x2080121b on GV100: the SM ids as `program_cwd_floorsweep` writes them to the TPCs, two SMs per
 /// TPC. `localTpcId` is the TPC's register index, `0..n-1` in its GPC. Stock divergence SD-178: stock
 /// numbers the SMs in another order, and gives a `virtualTpcId`, which is 0 here.
@@ -5865,16 +5917,14 @@ pub fn gr_global_sm_order_gv100(fs: &GrFloorsweeping, params: &mut [u8]) -> NvSt
         9240.. => (18, 0x2400),
         _ => return status::INVALID_PARAM_STRUCT,
     };
-    let gpcs = fs.gpc_mask.count_ones() as usize;
-    let tpc_counts = fs.tpc_masks.iter().take(gpcs).map(|mask| mask.count_ones());
     // No TPC in the fuse words, for example after failed reads: stock has no SM order then either.
-    if tpc_counts.clone().sum::<u32>() == 0 {
+    if gv100_tpcs(fs).next().is_none() {
         return status::INVALID_STATE;
     }
     clear(params);
     let (mut sms, mut tpcs) = (0u16, 0u16);
     // 0x100 TPCs fill the 0x200 entries; a GV100 has at most 42.
-    for (gpc, tpc) in crate::gpu::gr_golden::cwd_sm_order(tpc_counts).take(0x100) {
+    for (gpc, tpc) in gv100_tpcs(fs).take(0x100) {
         for local_sm in 0..crate::gpu::gr_init::SMS_PER_TPC as u16 {
             let entry = usize::from(sms) * stride;
             crate::le::idx::put_u16(params, entry, gpc as u16);
@@ -5888,6 +5938,17 @@ pub fn gr_global_sm_order_gv100(fs: &GrFloorsweeping, params: &mut [u8]) -> NvSt
     crate::le::idx::put_u16(params, counts, sms);
     crate::le::idx::put_u16(params, counts + 2, tpcs);
     status::OK
+}
+
+/// `gpcId`, `localTpcId` and `virtualTpcId` of SM `sm` in the Pascal order.
+fn pascal_sm(
+    pes: &crate::gpu::pascal_sm_order::PesMasks,
+    order: &crate::gpu::pascal_sm_order::SmOrder,
+    sm: usize,
+) -> Option<(u16, u16, u16)> {
+    let slot = order.get(sm)?;
+    let tpc = pes.logical_tpc(usize::from(slot.gpc), u32::from(slot.pes_tpc))?;
+    Some((u16::from(slot.gpc), tpc as u16, u16::from(slot.pes_tpc)))
 }
 
 /// 0x2080121b on Pascal: the SM order the graphics bring-up programmed (`pascal_sm_order`), as
@@ -5912,11 +5973,7 @@ pub fn gr_global_sm_order_pascal(
     } else {
         (18usize, 0x2400usize, 8usize)
     };
-    let slot_of = |sm: usize| {
-        let slot = order.get(sm)?;
-        let tpc = pes.logical_tpc(usize::from(slot.gpc), u32::from(slot.pes_tpc))?;
-        Some((u16::from(slot.gpc), tpc as u16, u16::from(slot.pes_tpc)))
-    };
+    let slot_of = |sm: usize| pascal_sm(pes, &order, sm);
     // Validate every entry before touching `params`, so a `None` leaves it for the fallback.
     if (0..order.len()).any(|sm| slot_of(sm).is_none()) {
         return None;
@@ -5938,6 +5995,74 @@ pub fn gr_global_sm_order_pascal(
     put16(tail_offset, count);
     put16(tail_offset + 2, count);
     Some(status::OK)
+}
+
+/// 0x2080120f `NV2080_CTRL_CMD_GR_GET_SM_TO_GPC_TPC_MAPPINGS` (`_nv058181rm`): GPC and TPC of each SM,
+/// the first two words of each entry of 0x2080121b. The reply has 240 pairs of words, then
+/// the SM count and the route. Stock leaves the pairs after the last SM, and answers INVALID_STATE while the
+/// order is not known. So does this, also for GM20x and for a Pascal without PES masks, where 0x2080121b still
+/// answers a round-robin order. GV100 has this driver's own order (stock divergence SD-178).
+#[inline(never)]
+pub fn gr_sm_to_gpc_tpc(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    const PAIRS: usize = 240;
+    if params.len() != 8 * PAIRS + 24 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    // Every check comes before the first write.
+    let fits = |sms: usize| match sms {
+        0 => status::INVALID_STATE,
+        n if n > PAIRS => status::INVALID_LIMIT,
+        _ => status::OK,
+    };
+    let mut count = 0;
+    let mut put = |gpc: u32, tpc: u32| {
+        crate::le::idx::put_u32(params, 8 * count, gpc);
+        crate::le::idx::put_u32(params, 8 * count + 4, tpc);
+        count += 1;
+    };
+    match (gpu.arch()[0], &gpu.gr_fs, &gpu.gr_pes) {
+        // GM107 and GM108 have one GPC: `_nv033218rm` numbers its TPCs in the order of their registers.
+        (0x110, Some(fs), _) if fs.gpc_mask.count_ones() == 1 => {
+            let tpcs = fs.tpc_masks[0].count_ones();
+            let status = fits(tpcs as usize);
+            if status != status::OK {
+                return status;
+            }
+            for tpc in 0..tpcs {
+                put(0, tpc);
+            }
+        }
+        (0x130, _, Some(pes)) => {
+            let Some(order) = pes.sm_order() else {
+                return status::INVALID_STATE;
+            };
+            if (0..order.len()).any(|sm| pascal_sm(pes, &order, sm).is_none()) {
+                return status::INVALID_STATE;
+            }
+            let status = fits(order.len());
+            if status != status::OK {
+                return status;
+            }
+            for (gpc, tpc, _) in (0..order.len()).filter_map(|sm| pascal_sm(pes, &order, sm)) {
+                put(u32::from(gpc), u32::from(tpc));
+            }
+        }
+        (0x140, Some(fs), _) => {
+            let sms_per_tpc = crate::gpu::gr_init::SMS_PER_TPC as usize;
+            let status = fits(gv100_tpcs(fs).count() * sms_per_tpc);
+            if status != status::OK {
+                return status;
+            }
+            for (gpc, tpc) in gv100_tpcs(fs) {
+                for _ in 0..sms_per_tpc {
+                    put(gpc as u32, tpc);
+                }
+            }
+        }
+        _ => return status::INVALID_STATE,
+    }
+    crate::le::idx::put_u32(params, 8 * PAIRS, count as u32);
+    status::OK
 }
 
 /// 0x20802a0a `NV2080_CTRL_CMD_CE_GET_ALL_CAPS` (`_nv057478rm`, 136 bytes).
@@ -11788,12 +11913,14 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
         let gpu_id = get(params, 0);
         let flags = get(params, 4);
-        if (flags & 4) != 0 {
-            return status::INVALID_FLAGS;
-        }
+        // `cliresCtrlCmdGpuGetUuidFromGpuId_IMPL` (620.85.02 `client_resource.c:5213-5229`): a non-SHA1 type
+        // fails the gpumgr cache, then the GPU is looked up, and only a GPU that exists refuses the type.
         let Some(gpu) = self.gpus.facts_mut(gpu_id) else {
             return status::OBJECT_NOT_FOUND;
         };
+        if (flags & 4) != 0 {
+            return status::INVALID_FLAGS;
+        }
         let uuid = if gpu.uuid != [0u8; 16] {
             gpu.uuid
         } else {
@@ -11822,6 +11949,24 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             put(params, 0x108, (pos - 8 + 1) as u32);
         }
         status::OK
+    }
+
+    /// 0x20803088 `NV2080_CTRL_CMD_NVLINK_GET_LOCAL_DEVICE_INFO` of the GPU `gpu_id`, at its PCI location
+    /// ([`ctrl_ext6::nvlink_local_device_info`]). A pre-GSP chip without a KernelNvlink child answers NOT_SUPPORTED
+    /// (`GPU+0x2320` [D]); stock fills the reply first, but a failed control copies nothing out.
+    #[inline(never)]
+    fn nvlink_local_device_info(&mut self, gpu_id: u32, params: &mut [u8]) -> NvStatus {
+        let Some(gpu) = self.gpus.facts_mut(gpu_id) else {
+            // The GPU left the driver while the object was alive.
+            return status::INVALID_STATE;
+        };
+        if gpu.boot0 == 0 || physical_pre_gsp_without_kernel_nvlink(gpu) {
+            return status::NOT_SUPPORTED;
+        }
+        let pci_device_id = gpu.pci_device_id;
+        let location =
+            crate::rmapi::client::SystemView::pci_info(&*self.gpus, gpu_id).unwrap_or((0, 0, 0));
+        ctrl_ext6::nvlink_local_device_info(params, location, pci_device_id)
     }
 
     /// 0xc3c0 and 0xc3b5 under a channel (`channel::Table::object_alloc`).
@@ -13968,6 +14113,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         ) {
             return self.surface_phys_pages(object, method.id, params);
         }
+        if method.id == ctrl_ext6::CMD_NVLINK_3088 {
+            return self.nvlink_local_device_info(entry.gpu_id, params);
+        }
         let gsp_short_name = self.gpus.gpu_short_name(entry.gpu_id);
         let Some(gpu) = self.gpus.facts_mut(entry.gpu_id) else {
             // The GPU left the driver while the object was alive.
@@ -14678,8 +14826,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::gpu::nvlink::encode_status_without_kernel_nvlink(params)
             }
             // These handlers return NV_ERR_NOT_SUPPORTED when the GPU has no Nvlink child
-            // (GPU+0x2328) or, for 0x20803087 and 0x20803088, no KernelNvlink child
-            // (GPU+0x2320) [D]. The original builds both children on the same pre-GSP chips.
+            // (GPU+0x2328) or, for 0x20803087 (and 0x20803088, `nvlink_local_device_info`), no
+            // KernelNvlink child (GPU+0x2320) [D]. The original builds both children on the same
+            // pre-GSP chips.
             CMD_NVLINK_GET_LINK_POWER
             | CMD_NVLINK_GET_BYTE_1660
             | ctrl_ext3::CMD_NVLINK_3010
@@ -14689,7 +14838,6 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | ctrl_ext3::CMD_NVLINK_303F
             | ctrl_ext6::CMD_NVLINK_3014
             | ctrl_ext6::CMD_NVLINK_3044
-            | ctrl_ext6::CMD_NVLINK_3088
             | ctrl_ext6::CMD_NVLINK_308B
             | ctrl_ext6::CMD_CTRL_2080C6_C601
             | ctrl_ext6::CMD_CTRL_2080C7_C701
@@ -15588,6 +15736,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 status
             }
+            ctrl_ext6::CMD_GR_120F if matches!(gpu.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) => {
+                gr_sm_to_gpc_tpc(gpu, params)
+            }
             // `_nv057670rm`: LTC mask and count, slice mask and count of partition `params[0]`.
             ctrl_ext6::CMD_FB_1328
                 if params.len() >= 20 && matches!(gpu.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) =>
@@ -15849,10 +16000,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if params.len() < 8 {
                     return NvStatus(0x3a);
                 }
-                let fs = gpu.gr_fs.unwrap_or(GrFloorsweeping {
-                    gpc_mask: 0x3f,
-                    tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0],
-                });
+                let Some(fs) = gpu.gr_fs_or_gsp_layout() else {
+                    return status::NOT_SUPPORTED;
+                };
                 let gpc_id = get(params, 0) as usize;
                 if gpc_id >= fs.gpc_mask.count_ones() as usize || gpc_id >= fs.tpc_masks.len() {
                     return status::INVALID_ARGUMENT;
@@ -15866,10 +16016,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if params.len() < 8 {
                     return NvStatus(0x3a);
                 }
-                let fs = gpu.gr_fs.unwrap_or(GrFloorsweeping {
-                    gpc_mask: 0x3f,
-                    tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0],
-                });
+                let Some(fs) = gpu.gr_fs_or_gsp_layout() else {
+                    return status::NOT_SUPPORTED;
+                };
                 let gpc_id = get(params, 0) as usize;
                 if gpc_id >= fs.gpc_mask.count_ones() as usize {
                     return status::INVALID_ARGUMENT;
