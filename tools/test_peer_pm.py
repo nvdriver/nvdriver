@@ -415,6 +415,7 @@ static bool diagnostic_busy, skipped, live, stopped;
 #define nv_rs_gpu_owner_runtime_stop_bounded(o, ms) (stopped)
 #define nv_rs_gpu_owner_wait_diagnostic_open(o, ms) (!diagnostic_busy)
 #define nv_rs_gpu_owner_state(o) (o)
+#define nv_rs_gpu_is_diagnostic_only(o) false
 #define nv_rs_gpu_pm_verify_alive(g) ((g) ? 0 : -ENODEV)
 #define nv_rs_pdev_gpu_id(d) 0x2100
 #define nv_rs_gpu_pm_quarantine_state(id) ((void)(id), NV_RS_PM_QUARANTINE_NONE)
