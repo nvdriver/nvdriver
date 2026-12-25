@@ -20,6 +20,7 @@
 # health check; no reload retry is needed.
 # Staged ELF modules (section table and symbol table) are validated with readelf before
 # teardown; multi-module reloads also verify ABI via tools/check_module_pair.py (requires python3).
+# flock is required: without it two concurrent reloads could not be serialized.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 # Opt-in: the reload unbinds a GPU from nvidia_rs, so it must be told which single device it may touch.
@@ -84,86 +85,88 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 LOCK_FILE=${NV_RS_DEV_RELOAD_LOCK:-/run/nv-rs-dev-reload.lock}
-if command -v flock >/dev/null 2>&1; then
-    if [ -L "$LOCK_FILE" ]; then
-        echo "refusing: reload lock $LOCK_FILE is a symlink" >&2
+command -v flock >/dev/null 2>&1 || {
+    echo "refusing: flock is needed to serialize reloads; no reload attempted" >&2
+    exit 1
+}
+if [ -L "$LOCK_FILE" ]; then
+    echo "refusing: reload lock $LOCK_FILE is a symlink" >&2
+    exit 1
+fi
+LOCK_DIR=$(dirname "$LOCK_FILE")
+if [ -w "$LOCK_DIR" ]; then
+    if [ ! -e "$LOCK_FILE" ]; then
+        (umask 077; set -C; : > "$LOCK_FILE") 2>/dev/null || [ -e "$LOCK_FILE" ] || {
+            echo "cannot create reload lock $LOCK_FILE; no reload attempted" >&2
+            exit 1
+        }
+    fi
+    if [ -L "$LOCK_FILE" ] || [ ! -f "$LOCK_FILE" ]; then
+        echo "refusing: reload lock $LOCK_FILE is not a regular file" >&2
         exit 1
     fi
-    LOCK_DIR=$(dirname "$LOCK_FILE")
-    if [ -w "$LOCK_DIR" ]; then
-        if [ ! -e "$LOCK_FILE" ]; then
-            (umask 077; set -C; : > "$LOCK_FILE") 2>/dev/null || [ -e "$LOCK_FILE" ] || {
-                echo "cannot create reload lock $LOCK_FILE; no reload attempted" >&2
-                exit 1
-            }
-        fi
-        if [ -L "$LOCK_FILE" ] || [ ! -f "$LOCK_FILE" ]; then
-            echo "refusing: reload lock $LOCK_FILE is not a regular file" >&2
-            exit 1
-        fi
-        chmod 0600 "$LOCK_FILE" 2>/dev/null || :
-        exec 9<"$LOCK_FILE" || {
-            echo "cannot open reload lock $LOCK_FILE; no reload attempted" >&2
-            exit 1
-        }
-        if ! flock -n 9; then
-            echo "refusing: another dev_reload.sh is already running ($LOCK_FILE)" >&2
-            exit 2
-        fi
-    else
-        # Non-writable lock directory (e.g. /run as a non-root sudoer): keep the lock file
-        # root-owned 0600 and hold flock in a sudo helper synchronized over private FIFOs so
-        # the lock releases automatically when this script exits.
-        LOCK_HELPER_DIR=$(mktemp -d "${TMPDIR:-/tmp}/nv-rs-dev-reload-lock.XXXXXX") || {
-            echo "cannot create lock helper directory; no reload attempted" >&2
-            exit 1
-        }
-        mkfifo -m 0600 "$LOCK_HELPER_DIR/ready" "$LOCK_HELPER_DIR/hold" || {
-            echo "cannot prepare lock helper pipes; no reload attempted" >&2
-            exit 1
-        }
-        exec 8<>"$LOCK_HELPER_DIR/hold"
-        LOCK_HOLD_OPEN=1
-        (
-            exec 8<&-
-            exec sudo sh -c '
-                umask 077
-                if [ -L "$1" ]; then printf "symlink\n"; exit 1; fi
-                if [ ! -e "$1" ]; then
-                    (set -C; : > "$1") 2>/dev/null || [ -e "$1" ] || { printf "create\n"; exit 1; }
-                fi
-                if [ -L "$1" ] || [ ! -f "$1" ]; then printf "notreg\n"; exit 1; fi
-                chmod 0600 "$1" 2>/dev/null || :
-                exec 9<"$1" || { printf "open\n"; exit 1; }
-                if ! flock -n 9; then printf "busy\n"; exit 2; fi
-                exec 7<"$2" || { printf "hold\n"; exit 1; }
-                printf "ok\n"
-                cat <&7 >/dev/null 2>&1
-            ' _ "$LOCK_FILE" "$LOCK_HELPER_DIR/hold"
-        ) > "$LOCK_HELPER_DIR/ready" &
-        LOCK_HELPER_PID=$!
-        IFS= read -r lock_status < "$LOCK_HELPER_DIR/ready" || lock_status=
-        LOCK_HELPER_READY=1
-        case "$lock_status" in
-        ok) ;;
-        busy)
-            echo "refusing: another dev_reload.sh is already running ($LOCK_FILE)" >&2
-            exit 2
-            ;;
-        symlink)
-            echo "refusing: reload lock $LOCK_FILE is a symlink" >&2
-            exit 1
-            ;;
-        notreg)
-            echo "refusing: reload lock $LOCK_FILE is not a regular file" >&2
-            exit 1
-            ;;
-        *)
-            echo "cannot acquire reload lock $LOCK_FILE; no reload attempted" >&2
-            exit 1
-            ;;
-        esac
+    chmod 0600 "$LOCK_FILE" 2>/dev/null || :
+    exec 9<"$LOCK_FILE" || {
+        echo "cannot open reload lock $LOCK_FILE; no reload attempted" >&2
+        exit 1
+    }
+    if ! flock -n 9; then
+        echo "refusing: another dev_reload.sh is already running ($LOCK_FILE)" >&2
+        exit 2
     fi
+else
+    # Non-writable lock directory (e.g. /run as a non-root sudoer): keep the lock file
+    # root-owned 0600 and hold flock in a sudo helper synchronized over private FIFOs so
+    # the lock releases automatically when this script exits.
+    LOCK_HELPER_DIR=$(mktemp -d "${TMPDIR:-/tmp}/nv-rs-dev-reload-lock.XXXXXX") || {
+        echo "cannot create lock helper directory; no reload attempted" >&2
+        exit 1
+    }
+    mkfifo -m 0600 "$LOCK_HELPER_DIR/ready" "$LOCK_HELPER_DIR/hold" || {
+        echo "cannot prepare lock helper pipes; no reload attempted" >&2
+        exit 1
+    }
+    exec 8<>"$LOCK_HELPER_DIR/hold"
+    LOCK_HOLD_OPEN=1
+    (
+        exec 8<&-
+        exec sudo sh -c '
+            umask 077
+            if [ -L "$1" ]; then printf "symlink\n"; exit 1; fi
+            if [ ! -e "$1" ]; then
+                (set -C; : > "$1") 2>/dev/null || [ -e "$1" ] || { printf "create\n"; exit 1; }
+            fi
+            if [ -L "$1" ] || [ ! -f "$1" ]; then printf "notreg\n"; exit 1; fi
+            chmod 0600 "$1" 2>/dev/null || :
+            exec 9<"$1" || { printf "open\n"; exit 1; }
+            if ! flock -n 9; then printf "busy\n"; exit 2; fi
+            exec 7<"$2" || { printf "hold\n"; exit 1; }
+            printf "ok\n"
+            cat <&7 >/dev/null 2>&1
+        ' _ "$LOCK_FILE" "$LOCK_HELPER_DIR/hold"
+    ) > "$LOCK_HELPER_DIR/ready" &
+    LOCK_HELPER_PID=$!
+    IFS= read -r lock_status < "$LOCK_HELPER_DIR/ready" || lock_status=
+    LOCK_HELPER_READY=1
+    case "$lock_status" in
+    ok) ;;
+    busy)
+        echo "refusing: another dev_reload.sh is already running ($LOCK_FILE)" >&2
+        exit 2
+        ;;
+    symlink)
+        echo "refusing: reload lock $LOCK_FILE is a symlink" >&2
+        exit 1
+        ;;
+    notreg)
+        echo "refusing: reload lock $LOCK_FILE is not a regular file" >&2
+        exit 1
+        ;;
+    *)
+        echo "cannot acquire reload lock $LOCK_FILE; no reload attempted" >&2
+        exit 1
+        ;;
+    esac
 fi
 
 bridge_ko() {

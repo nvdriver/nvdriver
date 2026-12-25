@@ -736,8 +736,10 @@ class TestDevLoopScripts(unittest.TestCase):
                     self.assertNotIn(action, proc.stdout + proc.stderr + calls)
 
         # Missing ABI/ELF validator prerequisites must fail closed before teardown (readelf on
-        # both single- and multi-module reloads; python3 on multi-module reloads).
+        # both single- and multi-module reloads; python3 on multi-module reloads). A missing flock
+        # must refuse too, because the reload could not be serialized.
         for missing, opts in (
+            ("flock", {}),
             ("readelf", {}),
             ("readelf", {"display_status": 0}),
             ("python3", {"display_status": 0}),
