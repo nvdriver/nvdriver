@@ -4595,7 +4595,8 @@ fn ecc_configuration_follows_the_flash_and_not_the_stored_bit() {
 
 /// `0x20800157` has no parameters. Stock `_nv057879rm` refuses with a closed VBIOS gate, then asks `_nv037256rm` for a
 /// valid `EEN` object, as `0x20800133` does [D]. Here it is OK when the stored InfoROM answer is valid. Without a
-/// stored answer a closed gate still refuses.
+/// stored answer a closed gate still refuses. On a Tesla P40 with ECC on, stock 580.178.04 answered OK in five captures,
+/// and `0x20800133` gave 1 and 1 (greg-a-atkinson, #2748).
 #[test]
 fn inforom_ecc_support_follows_the_inforom_and_the_vbios_gate() {
     use crate::{gpu::gp100_inforom::Gp100InfoRom, rmapi::nvml_ctrl::read_ecc_modes};
@@ -4623,6 +4624,11 @@ fn inforom_ecc_support_follows_the_inforom_and_the_vbios_gate() {
             let set = |f: &mut GpuFacts| (f.ecc_modes, f.vbios_ecc_capable) = (modes, gate);
             let (st, _) = subdevice_control_with(boot0, device, set, CMD, std::vec![]);
             assert_eq!(st, want, "{boot0:#x} {modes:?} {gate:?}");
+            if modes == Some(Ok((true, Some(true)))) {
+                let (cmd, params) = (CMD_GPU_QUERY_ECC_CONFIGURATION, std::vec![0; 8]);
+                let (st, reply) = subdevice_control_with(boot0, device, set, cmd, params);
+                assert_eq!((st, word(&reply, 0), word(&reply, 4)), (0, 1, 1));
+            }
             if modes == default_unread {
                 let (cmd, params) = (CMD_GPU_QUERY_ECC_CONFIGURATION, std::vec![0; 8]);
                 assert_eq!(
@@ -16966,6 +16972,38 @@ fn gv100_clock_steps_match_stock() {
     }
 }
 
+/// CUDA reads its memory clock rate from `0x2080a026`. Stock 580.178.04 gave 877000 kHz on a
+/// Tesla V100 (`reports/stock-uvm-parity-suite-b3.json`) and 715000 kHz on a Tesla P100 (#631),
+/// while the HBM PLL of these boards runs half a MHz higher.
+#[test]
+fn virtual_pstate_memory_clock_of_a_stock_hbm_pll_is_the_stock_rating() {
+    for (boot0, pci, rating_khz, pll_khz) in [
+        (0x1400_00a1u32, 0x1db5_10deu32, 877_000u32, 877_500u32),
+        (0x1300_00a1, 0x15f8_10de, 715_000, 715_500),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let f = sub.facts();
+        f.vbios_clocks = Some(super::nvml_ctrl::VbiosP0Clocks {
+            base_gpc_khz: 0,
+            boost_gpc_khz: 0,
+            cuda_max_gpc_khz: 0,
+            p0_gpc_max_khz: 0,
+            p0_mclk_khz: rating_khz,
+        });
+        f.live_mclk_khz = pll_khz;
+        f.live_mclk_observed = true;
+        let mut params = std::vec![0u8; 532];
+        params[1] = 0x04; // virtual P-state 0x400
+        params[16] = 1; // one domain
+        params[20] = 0x10; // MCLK
+        assert_eq!(
+            sub.control(CMD_PERF_GET_VIRTUAL_PSTATE_INFO, &mut params),
+            0
+        );
+        assert_eq!(params[28..32], rating_khz.to_le_bytes(), "boot0 {boot0:#x}");
+    }
+}
+
 /// A UVM GPU VA space is refused for a `0x90f1` space of another GPU (stock
 /// `nvGpuOpsDupAddressSpace` `NV_ERR_OTHER_DEVICE_FOUND`), so a page tree built for GPU A never
 /// becomes the PDB of GPU B's space.
@@ -17710,8 +17748,9 @@ impl Gp100Subdevice {
     }
 }
 
-/// Two public stock 580 captures of `0x20809040` (#1834): time, graphics clock in stock's doubled
-/// domain, memory clock. Only the flags and the source of each clock are not compared (SD-168), and
+/// Three public stock 580 captures of `0x20809040`: time, graphics clock in stock's doubled domain,
+/// memory clock. The two of Maxwell boards are from #1834. The Tesla P40 one is greg-a-atkinson's (#2751);
+/// its times count from the first record. Only the flags and the source of each clock are not compared (SD-168), and
 /// stock's records without a change are left out.
 #[test]
 fn clock_samples_answer_like_the_stock_captures() {
@@ -17725,6 +17764,18 @@ fn clock_samples_answer_like_the_stock_captures() {
         (0x18f2_9fd4_6ea2_ba40, 0xc_5c10, 0x6_2e08),
         (0x18f2_9fd4_6eeb_3060, 0x1d_1d20, 0x26_3928),
         (0x18f2_9fd6_ff63_5e00, 0xc_5c10, 0x6_2e08),
+    ];
+    const TESLA_P40: &[(u64, u32, u32)] = &[
+        (0, 1_088_000, 405_000),
+        (7_000_000, 2_607_000, 405_000),
+        (9_000_000, 2_607_000, 3_615_000),
+        (42_000_000, 1_088_000, 3_615_300),
+        (232_000_000, 1_771_000, 3_615_300),
+        (233_000_000, 1_771_000, 3_615_000),
+        (359_000_000, 2_607_000, 3_615_300),
+        (360_000_000, 2_607_000, 3_615_000),
+        (11_007_000_000, 2_607_000, 405_000),
+        (11_015_000_000, 1_088_000, 405_000),
     ];
     // A Tesla P40 has stock's doubled domain. GM107 answers GPCCLK as domain 1 (`0x20809064`).
     let p40 = tesla_subdevice(P40_IDS.0, P40_IDS.1, &P40_ROM.prom());
@@ -17745,7 +17796,7 @@ fn clock_samples_answer_like_the_stock_captures() {
             assert_eq!(words[0], 0xa5a5_a5a5);
             words[1..].to_vec()
         };
-        for capture in [TESLA_M10, QUADRO_K1200] {
+        for capture in [TESLA_M10, QUADRO_K1200, TESLA_P40] {
             // An odd doubled rate loses its last kHz.
             let samples: Vec<_> = capture.iter().map(|&(t, g, m)| (t, g / 2, m)).collect();
             let mut expected = std::vec![0; 1201];
