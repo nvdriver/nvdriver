@@ -835,6 +835,17 @@ static void nv_rs_gem_release_kms(struct nv_rs_gem_object *nv_gem, struct nv_rs_
 	nv_gem->kms_mem = NULL;
 }
 
+static void nv_rs_free_fbdev_sgt(struct nv_rs_drm_device *nv_dev,
+				 struct sg_table *sgt)
+{
+	if (!sgt)
+		return;
+	if (nv_dev && nv_dev->pdev)
+		dma_unmap_sgtable(&nv_dev->pdev->dev, sgt, DMA_TO_DEVICE, 0);
+	sg_free_table(sgt);
+	kfree(sgt);
+}
+
 static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 {
 	struct drm_device *dev = obj->dev;
@@ -866,11 +877,7 @@ static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 
 	/* the device's DMA mapping of an fbdev buffer's pages; pdev is held until nv_rs_drm_release() */
 	if (nv_gem->fbdev_sgt) {
-		if (nv_dev->pdev)
-			dma_unmap_sgtable(&nv_dev->pdev->dev, nv_gem->fbdev_sgt,
-					  DMA_TO_DEVICE, 0);
-		sg_free_table(nv_gem->fbdev_sgt);
-		kfree(nv_gem->fbdev_sgt);
+		nv_rs_free_fbdev_sgt(nv_dev, nv_gem->fbdev_sgt);
 		nv_gem->fbdev_sgt = NULL;
 	}
 	if (kms) {
@@ -1420,6 +1427,7 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext(
 	struct nv_rs_kms_device *kms;
 	struct nv_rs_kms_memory *mem;
 	struct nv_rs_gem_object *nv_gem;
+	struct sg_table *fbdev_sgt = NULL;
 	int idx, ret;
 
 	/* dumb_create and the fbdev buffer come here outside an nv_rs ioctl's drm_dev_enter() */
@@ -1435,8 +1443,46 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext(
 		goto out;
 	}
 
+	if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && !mem->is_vidmem) {
+		bool need_scanout_sgt = !mem->no_scanout &&
+					nv_dev->caps.display_present &&
+					nv_dev->caps.window_channel_class >= 0xc97eU;
+		int sgt_err = -ENOMEM;
+
+		if (mem->pages && nv_dev->pdev) {
+			struct sg_table *sgt = drm_prime_pages_to_sg(
+				nv_dev->dev, mem->pages, mem->page_count);
+
+			if (IS_ERR(sgt)) {
+				sgt_err = PTR_ERR(sgt);
+			} else {
+				int map_rc = dma_map_sgtable(&nv_dev->pdev->dev, sgt,
+							     DMA_TO_DEVICE, 0);
+				if (map_rc == 0 && sgt->nents == 1 && sgt->sgl &&
+				    sg_dma_address(sgt->sgl) != 0) {
+					fbdev_sgt = sgt;
+					sgt_err = 0;
+				} else {
+					if (map_rc == 0) {
+						nv_rs_free_fbdev_sgt(nv_dev, sgt);
+					} else {
+						sgt_err = map_rc;
+						sg_free_table(sgt);
+						kfree(sgt);
+					}
+				}
+			}
+		}
+		if (need_scanout_sgt && !fbdev_sgt) {
+			nv_kms.free_memory(kms, mem);
+			nv_gem = ERR_PTR(sgt_err);
+			goto out;
+		}
+	}
+
 	nv_gem = kzalloc(sizeof(*nv_gem), GFP_KERNEL);
 	if (!nv_gem) {
+		nv_rs_free_fbdev_sgt(nv_dev, fbdev_sgt);
 		nv_kms.free_memory(kms, mem);
 		nv_gem = ERR_PTR(-ENOMEM);
 		goto out;
@@ -1445,6 +1491,7 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext(
 	nv_gem->nv_dev = nv_dev;
 	nv_gem->kind = NV_RS_GEM_NVKMS;
 	nv_gem->kms_mem = mem;
+	nv_gem->fbdev_sgt = fbdev_sgt;
 	nv_gem->is_fbdev_client = is_fbdev_client;
 	if (is_fbdev_client)
 		mutex_init(&nv_gem->fbdev_vmap_lock);
@@ -1454,6 +1501,7 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext(
 	if (ret) {
 		if (is_fbdev_client)
 			mutex_destroy(&nv_gem->fbdev_vmap_lock);
+		nv_rs_free_fbdev_sgt(nv_dev, fbdev_sgt);
 		nv_kms.free_memory(kms, mem);
 		kfree(nv_gem);
 		nv_gem = ERR_PTR(ret);
@@ -1464,24 +1512,6 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext(
 		nv_rs_gem_attach_bar1_revoker_fn(nv_gem, nv_rs_fbdev_revoke_bar1);
 	else
 		nv_rs_gem_attach_bar1_revoker(nv_gem);
-	if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && !mem->is_vidmem &&
-	    mem->pages && nv_dev->pdev) {
-		struct sg_table *sgt = drm_prime_pages_to_sg(nv_dev->dev, mem->pages,
-							     mem->page_count);
-		if (!IS_ERR(sgt)) {
-			int map_rc = dma_map_sgtable(&nv_dev->pdev->dev, sgt,
-						     DMA_TO_DEVICE, 0);
-			if (map_rc == 0 && sgt->nents == 1 && sgt->sgl) {
-				nv_gem->fbdev_sgt = sgt;
-			} else {
-				if (map_rc == 0)
-					dma_unmap_sgtable(&nv_dev->pdev->dev, sgt,
-							  DMA_TO_DEVICE, 0);
-				sg_free_table(sgt);
-				kfree(sgt);
-			}
-		}
-	}
 	drm_dev_get(nv_dev->dev);
 out:
 	nv_rs_kms_exit(idx);

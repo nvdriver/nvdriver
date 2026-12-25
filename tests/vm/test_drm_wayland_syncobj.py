@@ -2762,9 +2762,11 @@ int run_tests(void) {
                 extract_function(source, "static bool nv_rs_fbdev_vmap_is_idle("),
                 extract_function(source, "static void nv_rs_fbdev_unmap_bar1("),
                 extract_function(source, "static void nv_rs_fbdev_revoke_bar1("),
+                extract_function(source, "static void nv_rs_free_fbdev_sgt("),
                 extract_function(source, "static int nv_rs_gem_vmap_locked("),
                 extract_function(source, "static void nv_rs_gem_vunmap("),
                 extract_function(source, "static struct dma_buf *nv_rs_gem_prime_export("),
+                extract_function(source, "static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext("),
                 extract_function(source, "static bool nv_rs_is_fbdev_ttm_client("),
                 extract_function(source, "static bool nv_rs_fbdev_mem_needs_sysmem("),
                 extract_function(source, "static int nv_rs_dumb_create("),
@@ -2855,10 +2857,26 @@ static inline void iosys_map_clear(struct iosys_map *m) {
 
 struct nv_rs_kms_bar1_revoker { void (*revoke)(struct nv_rs_kms_bar1_revoker *); };
 struct page { int dummy; };
+struct device { int dummy; };
+struct pci_dev { struct device dev; };
+struct scatterlist { u64 dma_addr; };
+struct sg_table {
+    struct scatterlist *sgl;
+    unsigned int nents;
+    struct scatterlist inline_sg;
+};
+#define GFP_KERNEL 0
+#define DMA_TO_DEVICE 1
+#define kzalloc(sz, fl) calloc(1, (sz))
+#define kfree(p) free(p)
+#define sg_dma_address(sg) ((sg)->dma_addr)
+static inline void sg_free_table(struct sg_table *sgt) { (void)sgt; }
+
 struct nv_rs_kms_memory {
     u64 size;
     u32 page_count;
     u8 is_vidmem;
+    u8 no_scanout;
     u8 cpu_cache;
     u64 bar1_phys;
     u64 bar1_cookie;
@@ -2874,9 +2892,15 @@ static pgprot_t nv_rs_kms_pages_prot(const struct nv_rs_kms_memory *m, pgprot_t 
 }
 
 enum nv_rs_gem_kind { NV_RS_GEM_NVKMS = 0 };
-struct drm_gem_object { int refs; };
+struct drm_gem_object { int refs; const void *funcs; };
+static const int nv_rs_gem_object_funcs = 0;
+struct drm_device;
 struct nv_rs_drm_gpu_caps { bool display_present; u32 window_channel_class; };
-struct nv_rs_drm_device { struct nv_rs_drm_gpu_caps caps; };
+struct nv_rs_drm_device {
+    struct drm_device *dev;
+    struct pci_dev *pdev;
+    struct nv_rs_drm_gpu_caps caps;
+};
 struct drm_file { void *filp; };
 struct drm_client_dev { struct drm_file *file; };
 struct drm_fb_helper { struct drm_client_dev client; };
@@ -2895,6 +2919,7 @@ struct nv_rs_gem_object {
     struct nv_rs_drm_device *nv_dev;
     enum nv_rs_gem_kind kind;
     struct nv_rs_kms_memory *kms_mem;
+    struct sg_table *fbdev_sgt;
     struct nv_rs_kms_bar1_revoker bar1_revoker;
     bool is_fbdev_client;
     bool fbdev_vmap_revoked;
@@ -2910,6 +2935,13 @@ static int ioremap_calls = 0;
 static int iounmap_calls = 0;
 static int zap_calls = 0;
 static int prime_export_calls = 0;
+static int live_kms_mems = 0;
+static int tracked_gems = 0;
+static int dma_mapped_count = 0;
+static int mock_sgt_alloc_err = 0;
+static int mock_dma_map_err = 0;
+static unsigned int mock_sgt_nents = 1U;
+static u64 mock_sgt_dma_addr = 0x100000000ULL;
 static struct dma_buf mock_dmabuf = { .dummy = 1 };
 static bool mock_bar1_exhausted_first_try = false;
 static bool mock_bar1_exhausted_with_ctxdma = false;
@@ -2918,6 +2950,7 @@ static bool mock_first_alloc_enomem = false;
 static struct page mock_page_obj;
 static struct page *mock_pages_arr[1] = { &mock_page_obj };
 static u32 create_calls = 0;
+static u32 revoker_calls = 0;
 static u32 last_create_flags[4];
 static bool last_create_fbdev[4];
 static struct nv_rs_gem_object *last_created_gem = NULL;
@@ -2949,6 +2982,7 @@ static struct dma_buf *drm_gem_prime_export(struct drm_gem_object *obj, int flag
 
 static void nv_rs_fbdev_unmap_bar1(struct nv_rs_gem_object *nv_gem);
 static void nv_rs_fbdev_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev);
+static void nv_rs_free_fbdev_sgt(struct nv_rs_drm_device *nv_dev, struct sg_table *sgt);
 struct nv_rs_kms_device;
 static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
     (void)nv_dev;
@@ -2957,23 +2991,53 @@ static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev,
 }
 static void nv_rs_kms_exit(int idx) { (void)idx; }
 
-static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext(
-    struct nv_rs_drm_device *nv_dev, u64 size, u8 bl, u8 comp,
-    u32 flags, bool is_fbdev_client)
+static void reset_create_tracking(void) {
+    create_calls = 0;
+    revoker_calls = 0;
+    memset(last_create_flags, 0, sizeof(last_create_flags));
+    memset(last_create_fbdev, 0, sizeof(last_create_fbdev));
+}
+
+static struct sg_table *drm_prime_pages_to_sg(struct drm_device *dev,
+                                              struct page **pages,
+                                              unsigned int nr_pages) {
+    struct sg_table *sgt;
+    (void)dev; (void)pages; (void)nr_pages;
+    if (mock_sgt_alloc_err != 0)
+        return ERR_PTR(mock_sgt_alloc_err);
+    sgt = calloc(1, sizeof(*sgt));
+    sgt->inline_sg.dma_addr = mock_sgt_dma_addr;
+    sgt->sgl = &sgt->inline_sg;
+    sgt->nents = mock_sgt_nents;
+    return sgt;
+}
+
+static int dma_map_sgtable(struct device *dev, struct sg_table *sgt,
+                           int dir, unsigned long attrs) {
+    (void)dev; (void)sgt; (void)dir; (void)attrs;
+    if (mock_dma_map_err != 0)
+        return mock_dma_map_err;
+    dma_mapped_count++;
+    return 0;
+}
+
+static void dma_unmap_sgtable(struct device *dev, struct sg_table *sgt,
+                              int dir, unsigned long attrs) {
+    (void)dev; (void)sgt; (void)dir; (void)attrs;
+    dma_mapped_count--;
+}
+
+static struct nv_rs_kms_memory *mock_kms_alloc_memory(
+    struct nv_rs_kms_device *kms, u64 size, u8 bl, u8 comp, u32 flags)
 {
-    struct nv_rs_gem_object *g = calloc(1, sizeof(*g));
-    struct nv_rs_kms_memory *m = calloc(1, sizeof(*m));
-    (void)bl; (void)comp;
-    if (create_calls < 4) {
+    struct nv_rs_kms_memory *m;
+    (void)kms; (void)bl; (void)comp;
+    if (create_calls < 4)
         last_create_flags[create_calls] = flags;
-        last_create_fbdev[create_calls] = is_fbdev_client;
-    }
     create_calls++;
-    if (mock_first_alloc_enomem && flags == 0U) {
-        free(m);
-        free(g);
-        return ERR_PTR(-ENOMEM);
-    }
+    if (mock_first_alloc_enomem && flags == 0U)
+        return NULL;
+    m = calloc(1, sizeof(*m));
     mutex_init(&m->bar1_lock);
     m->size = size;
     m->page_count = (u32)(size >> 12);
@@ -2992,26 +3056,71 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext(
         m->bar1_cookie = mock_dynamic_bar1 ? 0x77ULL : 0ULL;
         m->rm_ctxdma_handle = 0x80091U;
     }
-    g->base.refs = 1;
-    g->nv_dev = nv_dev;
-    g->kind = NV_RS_GEM_NVKMS;
-    g->kms_mem = m;
-    g->is_fbdev_client = is_fbdev_client;
-    mutex_init(&g->fbdev_vmap_lock);
-    g->bar1_revoker.revoke = nv_rs_fbdev_revoke_bar1;
-    last_created_gem = g;
-    return g;
+    live_kms_mems++;
+    return m;
 }
+
+static void mock_kms_free_memory(struct nv_rs_kms_device *kms,
+                                 struct nv_rs_kms_memory *m) {
+    (void)kms;
+    if (!m)
+        return;
+    mutex_destroy(&m->bar1_lock);
+    free(m);
+    live_kms_mems--;
+}
+
+static struct {
+    struct nv_rs_kms_memory *(*alloc_memory)(struct nv_rs_kms_device *, u64, u8, u8, u32);
+    void (*free_memory)(struct nv_rs_kms_device *, struct nv_rs_kms_memory *);
+} nv_kms = {
+    .alloc_memory = mock_kms_alloc_memory,
+    .free_memory = mock_kms_free_memory,
+};
+
+static int drm_gem_object_init(struct drm_device *dev, struct drm_gem_object *obj,
+                               size_t size) {
+    (void)dev; (void)size;
+    obj->refs = 1;
+    return 0;
+}
+
+static void nv_rs_gem_track(struct nv_rs_gem_object *nv_gem) {
+    tracked_gems++;
+    last_created_gem = nv_gem;
+}
+
+static void nv_rs_gem_attach_bar1_revoker_fn(
+    struct nv_rs_gem_object *nv_gem,
+    void (*fn)(struct nv_rs_kms_bar1_revoker *)) {
+    if (create_calls > 0 && create_calls <= 4)
+        last_create_fbdev[create_calls - 1] = true;
+    revoker_calls++;
+    nv_gem->bar1_revoker.revoke = fn;
+}
+
+static void nv_rs_gem_attach_bar1_revoker(struct nv_rs_gem_object *nv_gem) {
+    if (create_calls > 0 && create_calls <= 4)
+        last_create_fbdev[create_calls - 1] = false;
+    revoker_calls++;
+    (void)nv_gem;
+}
+
+static void drm_dev_get(struct drm_device *dev) { (void)dev; }
 
 static void free_mock_gem(struct nv_rs_gem_object *g) {
     if (!g) return;
-    if (g->is_fbdev_client)
+    if (g->is_fbdev_client) {
         nv_rs_fbdev_unmap_bar1(g);
-    mutex_destroy(&g->fbdev_vmap_lock);
-    if (g->kms_mem) {
-        mutex_destroy(&g->kms_mem->bar1_lock);
-        free(g->kms_mem);
+        mutex_destroy(&g->fbdev_vmap_lock);
     }
+    nv_rs_free_fbdev_sgt(g->nv_dev, g->fbdev_sgt);
+    g->fbdev_sgt = NULL;
+    if (g->kms_mem) {
+        mock_kms_free_memory(NULL, g->kms_mem);
+        g->kms_mem = NULL;
+    }
+    tracked_gems--;
     if (last_created_gem == g)
         last_created_gem = NULL;
     free(g);
@@ -3048,7 +3157,9 @@ static void *revoke_worker(void *arg) {
 }
 
 int run_fbdev_ttm_tests(void) {
+    struct pci_dev mock_pdev = { .dev = { .dummy = 1 } };
     struct nv_rs_drm_device nv_dev = {
+        .pdev = &mock_pdev,
         .caps = { .display_present = true, .window_channel_class = 0xc67eU },
     };
     struct drm_file kernel_fp = { .filp = NULL };
@@ -3062,13 +3173,15 @@ int run_fbdev_ttm_tests(void) {
     struct revoke_thread_arg rarg;
     pthread_t th;
 
+    nv_dev.dev = &dev;
+
     /* 1. 3840x1080x32 (16.58 MiB > MAX_PAGE_ORDER) in-kernel fbdev client allocates
      *    BAR1 VIDMEM (flags=0, is_fbdev_client=true) without FORCE_SYSMEM. */
     memset(&args, 0, sizeof(args));
     args.width = 3840;
     args.height = 1080;
     args.bpp = 32;
-    create_calls = 0;
+    reset_create_tracking();
     if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 1;
     fb_gem = last_created_gem;
     if (!fb_gem || create_calls != 1) return 2;
@@ -3147,7 +3260,7 @@ int run_fbdev_ttm_tests(void) {
 
     /* 6. Pre-C9 BAR1-exhausted fallback retries with NV_RS_KMS_ALLOC_FORCE_SYSMEM
      *    and preserves the fbdev PRIME export restriction + page-backed vmap. */
-    create_calls = 0;
+    reset_create_tracking();
     mock_bar1_exhausted_first_try = true;
     memset(&args, 0, sizeof(args));
     args.width = 1024;
@@ -3169,7 +3282,7 @@ int run_fbdev_ttm_tests(void) {
 
     /* 7. A dynamic BAR1 window goes at suspend and is not mapped again: the
      *    in-kernel client's buffer is re-made in system memory and remains non-exportable. */
-    create_calls = 0;
+    reset_create_tracking();
     mock_dynamic_bar1 = true;
     memset(&args, 0, sizeof(args));
     args.width = 1024;
@@ -3184,7 +3297,7 @@ int run_fbdev_ttm_tests(void) {
     if (PTR_ERR(nv_rs_gem_prime_export(&fb_gem->base, 0)) != -EOPNOTSUPP) return 31;
     drm_gem_object_put(&fb_gem->base);
     /*    A userspace dumb buffer keeps its video memory. */
-    create_calls = 0;
+    reset_create_tracking();
     memset(&args, 0, sizeof(args));
     args.width = 1024;
     args.height = 768;
@@ -3196,7 +3309,7 @@ int run_fbdev_ttm_tests(void) {
 
     /* 8. An initial -ENOMEM (e.g. VRAM-specific setup returning NULL) retries with
      *    NV_RS_KMS_ALLOC_FORCE_SYSMEM for kernel clients, while userspace returns -ENOMEM. */
-    create_calls = 0;
+    reset_create_tracking();
     mock_first_alloc_enomem = true;
     memset(&args, 0, sizeof(args));
     args.width = 1024;
@@ -3204,15 +3317,16 @@ int run_fbdev_ttm_tests(void) {
     args.bpp = 32;
     if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 34;
     fb_gem = last_created_gem;
-    if (!fb_gem || create_calls != 2) return 35;
-    if (last_create_flags[0] != 0U || !last_create_fbdev[0]) return 36;
-    if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || !last_create_fbdev[1])
+    if (!fb_gem || create_calls != 2 || revoker_calls != 1) return 35;
+    if (last_create_flags[0] != 0U) return 36;
+    if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || !last_create_fbdev[1] ||
+        !fb_gem->is_fbdev_client)
         return 37;
     if (fb_gem->kms_mem->is_vidmem) return 38;
     if (PTR_ERR(nv_rs_gem_prime_export(&fb_gem->base, 0)) != -EOPNOTSUPP) return 39;
     drm_gem_object_put(&fb_gem->base);
 
-    create_calls = 0;
+    reset_create_tracking();
     memset(&args, 0, sizeof(args));
     args.width = 1024;
     args.height = 768;
@@ -3224,7 +3338,7 @@ int run_fbdev_ttm_tests(void) {
     /* 9. Non-fbdev_ttm in-kernel DRM clients (e.g. drm_log: filp == NULL, but
      *    file_priv != dev->fb_helper->client.file) may hold persistent vmaps and
      *    must allocate directly with FORCE_SYSMEM and is_fbdev_client == false. */
-    create_calls = 0;
+    reset_create_tracking();
     memset(&args, 0, sizeof(args));
     args.width = 1024;
     args.height = 768;
@@ -3242,10 +3356,11 @@ int run_fbdev_ttm_tests(void) {
     drm_gem_object_put(&user_gem->base);
 
     /* 10. C97E+ (Blackwell window_channel_class >= 0xc97e) unforced allocation
-     *     returning sysmem pages even with a nonzero rm_ctxdma_handle still
-     *     retries with NV_RS_KMS_ALLOC_FORCE_SYSMEM so C97E+ builds fbdev_sgt. */
+     *     returning sysmem pages even with a nonzero rm_ctxdma_handle retries
+     *     with NV_RS_KMS_ALLOC_FORCE_SYSMEM, and the real nv_rs_gem_create_nvkms_ext
+     *     builds and DMA-maps a single-segment fbdev_sgt. */
     nv_dev.caps.window_channel_class = 0xc97eU;
-    create_calls = 0;
+    reset_create_tracking();
     mock_bar1_exhausted_first_try = true;
     mock_bar1_exhausted_with_ctxdma = true;
     memset(&args, 0, sizeof(args));
@@ -3260,8 +3375,60 @@ int run_fbdev_ttm_tests(void) {
     if (last_create_flags[0] != 0U || !last_create_fbdev[0]) return 48;
     if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || !last_create_fbdev[1])
         return 49;
-    if (fb_gem->kms_mem->is_vidmem) return 50;
+    if (fb_gem->kms_mem->is_vidmem || !fb_gem->fbdev_sgt || dma_mapped_count != 1)
+        return 50;
     drm_gem_object_put(&fb_gem->base);
+    if (dma_mapped_count != 0 || live_kms_mems != 0 || tracked_gems != 0)
+        return 51;
+
+    /* 11. On C97E+, forced-sysmem scanout fails closed before tracking or
+     *     initializing any GEM object when single-segment fbdev_sgt cannot be built
+     *     (multi-segment nents > 1, dma_map_sgtable error, or sg allocation error). */
+    mock_first_alloc_enomem = true;
+    mock_sgt_nents = 2U;
+    reset_create_tracking();
+    memset(&args, 0, sizeof(args));
+    args.width = 1024;
+    args.height = 768;
+    args.bpp = 32;
+    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != -ENOMEM) return 52;
+    if (dma_mapped_count != 0 || live_kms_mems != 0 || tracked_gems != 0 ||
+        revoker_calls != 0)
+        return 53;
+    mock_sgt_nents = 1U;
+
+    mock_dma_map_err = -EIO;
+    reset_create_tracking();
+    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != -EIO) return 54;
+    if (dma_mapped_count != 0 || live_kms_mems != 0 || tracked_gems != 0 ||
+        revoker_calls != 0)
+        return 55;
+    mock_dma_map_err = 0;
+
+    mock_sgt_alloc_err = -ENOMEM;
+    reset_create_tracking();
+    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != -ENOMEM) return 56;
+    if (dma_mapped_count != 0 || live_kms_mems != 0 || tracked_gems != 0 ||
+        revoker_calls != 0)
+        return 57;
+    mock_sgt_alloc_err = 0;
+
+    /* 12. On pre-C97E (scanout via rm_ctxdma_handle rather than primary_dma_addr),
+     *     a multi-segment (> MAX_PAGE_ORDER discontiguous) forced-sysmem allocation
+     *     still succeeds and leaves fbdev_sgt NULL after unmapping the multi-segment sgt. */
+    nv_dev.caps.window_channel_class = 0xc67eU;
+    mock_sgt_nents = 2U;
+    reset_create_tracking();
+    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 58;
+    mock_first_alloc_enomem = false;
+    mock_sgt_nents = 1U;
+    fb_gem = last_created_gem;
+    if (!fb_gem || fb_gem->fbdev_sgt != NULL || dma_mapped_count != 0 ||
+        fb_gem->kms_mem->rm_ctxdma_handle == 0U)
+        return 59;
+    drm_gem_object_put(&fb_gem->base);
+    if (live_kms_mems != 0 || tracked_gems != 0)
+        return 60;
     return 0;
 }
 
