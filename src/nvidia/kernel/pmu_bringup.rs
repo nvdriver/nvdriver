@@ -3287,12 +3287,13 @@ fn run_runtime_engines(
                                             tick_aux.power_cap_gov.closed_loop_cap(),
                                             p0_state.restore.as_ref(),
                                         );
-                                        let safety_capped_up = new_req_gpc > immediate_cap;
-                                        let immediate_req_gpc = if safety_capped_up {
-                                            immediate_cap
-                                        } else {
-                                            new_req_gpc
-                                        };
+                                        let (immediate_req_gpc, safety_capped_target) =
+                                            nv_rs_core::gpu::gv100_p0_boost::request_under_safety_cap(
+                                                new_req_gpc,
+                                                volt_raised,
+                                                tick_volt_cap,
+                                                immediate_cap,
+                                            );
                                         // Gate clocks above the boot-voltage clamp on the rail
                                         // actually applied now, not solely the startup flag, so
                                         // a sysfs write after a power-cap voltage downstep cannot
@@ -3413,6 +3414,19 @@ fn run_runtime_engines(
                                         if gpc_step.retuned {
                                             tick_aux.applied_gpc_ndiv = gpc_step.applied;
                                             p0_state.boost_dirty = false;
+                                            // A lower clock takes the rail down with it, after the clock as in stock
+                                            // (step 0xd of `_nv050280rm`). The power-limit block of this tick does
+                                            // it once the clock reads back, and tries again after a failure.
+                                            if volt_raised && p0_state.pmu_volt_loaded {
+                                                let rail_uv = runtime_rail_uv_for_ndiv(
+                                                    (vbios_vmin, vbios_vmax),
+                                                    override_uv,
+                                                    p0_state.pending_pmu_volt.as_ref(),
+                                                    gpc_step.applied,
+                                                );
+                                                tick_aux.pending_volt_drop_uv =
+                                                    waiting_volt_drop(rail_uv, tick_aux.live_volt_uv);
+                                            }
                                             if let Some(ref mut st) = p0_state.restore {
                                                 st.max_gpc_ndiv = gpc_step.applied;
                                                 st.cur_gpc_ndiv = gpc_step.applied;
@@ -3455,15 +3469,16 @@ fn run_runtime_engines(
                                                 );
                                             }
                                         }
-                                        if safety_capped_up
-                                            || (volt_raised
-                                                && p0_state.pmu_volt_loaded
-                                                && !live_volt_supports_req)
+                                        // Keep the board-power / thermal-tier / live-voltage
+                                        // safety clamp on the immediate retune above, but
+                                        // preserve the configured target so the governor and
+                                        // thermal loops can ramp up once headroom allows.
+                                        if let Some(target) = safety_capped_target {
+                                            target
+                                        } else if volt_raised
+                                            && p0_state.pmu_volt_loaded
+                                            && !live_volt_supports_req
                                         {
-                                            // Keep the board-power / thermal-tier / live-voltage
-                                            // safety clamp on the immediate retune above, but
-                                            // preserve the configured target so the governor and
-                                            // thermal loops can ramp up once headroom allows.
                                             new_req_gpc
                                         } else if gpc_step.retuned {
                                             gpc_step.applied
@@ -4666,25 +4681,18 @@ fn run_runtime_engines(
                                                 // frequency on ramp-up; lower voltage AFTER lowering
                                                 // frequency on ramp-down (#543, #853).
                                                 let desired_volt_uv = if volt_raised && p0_state.pmu_volt_loaded {
-                                                    let base_floor = base_volt_floor
-                                                        .max(vbios_vmin)
-                                                        .min(vbios_vmax);
-                                                    if override_uv != 0 {
-                                                        Some(volt_ceil)
-                                                    } else {
-                                                        pmu_volt::required_volt_uv_for_ndiv(
-                                                            eff_pl_gpc,
-                                                            base_floor,
-                                                            vbios_vmax,
-                                                        )
-                                                    }
+                                                    runtime_rail_uv_for_ndiv(
+                                                        (vbios_vmin, vbios_vmax),
+                                                        override_uv,
+                                                        p0_state.pending_pmu_volt.as_ref(),
+                                                        eff_pl_gpc,
+                                                    )
                                                 } else {
                                                     None
                                                 };
                                                 let mut volt_up_ok = true;
                                                 if eff_pl_gpc > prev_gpc {
                                                     if volt_raised && p0_state.pmu_volt_loaded {
-                                                        tick_aux.pending_volt_drop_uv = None;
                                                         #[cfg(not(nv_rs_edu_guest))]
                                                         {
                                                             volt_up_ok = runtime_pmu_volt_ensure_for_ndiv(
@@ -4698,6 +4706,9 @@ fn run_runtime_engines(
                                                                 &mut tick_aux.live_volt_uv,
                                                             );
                                                         }
+                                                        // The rail can still be that of an even higher clock.
+                                                        tick_aux.pending_volt_drop_uv =
+                                                            waiting_volt_drop(desired_volt_uv, tick_aux.live_volt_uv);
                                                     }
                                                     // When PMU FBQ has permanently failed (with or
                                                     // without `pmu_volt_loaded` still set), authorize
@@ -4974,6 +4985,12 @@ fn run_runtime_engines(
                                     p0_state.pmu_volt_loaded,
                                 );
                                 runtime_video_unload(io.registers, io.parts.records);
+                                #[cfg(not(nv_rs_edu_guest))]
+                                // SAFETY: GV100 runtime teardown has stopped polling; release any
+                                // live ECC slot reclaimed after `nv_rs_rmapi_gpu_remove`.
+                                unsafe {
+                                    crate::rmapi_node::clear_live_ecc(io.registers.pci_token());
+                                }
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5745,9 +5762,28 @@ fn poll_and_publish_ecc(
     prev_dbe: u64,
     known: &mut nv_rs_core::gpu::hbm_clock::SubpDbe,
 ) -> (u64, u64, u32) {
+    let pci = regs.pci_token();
+    // SAFETY: `pci` is the live token held by `regs` (`LockedGpuRegisters`) for an open runtime GPU.
+    if unsafe { crate::rmapi_node::live_ecc_needs_expected_mask(pci) } {
+        let mut rd = |off: u32| RegisterIo::read32(regs, off).unwrap_or(u32::MAX);
+        let boot0 = rd(0x0000);
+        let num_fbpas = rd(0x0002_243c);
+        let opt_fbio = rd(0x0002_1c14);
+        let opt_half_fbpa = rd(0x0002_1c00);
+        if let Some(mask) = nv_rs_core::rmapi::gpu::FbGeometry::active_fbpa_subp_mask_from_fuses(
+            boot0,
+            num_fbpas,
+            opt_fbio,
+            opt_half_fbpa,
+        ) {
+            // SAFETY: `pci` is live while `regs` is locked and `mask` came from hardware fuses.
+            unsafe { crate::rmapi_node::ensure_live_ecc_expected_mask_for_pci(pci, mask) };
+        }
+    }
     let ecc = nv_rs_core::gpu::hbm_clock::poll_gv100_fbpa_ecc(regs);
+    // SAFETY: `pci` stays valid until teardown completes after the PMU polling path quiesces.
     unsafe {
-        crate::rmapi_node::update_live_ecc(regs.pci_token(), &ecc);
+        crate::rmapi_node::update_live_ecc(pci, &ecc);
     }
     let risen = if ecc.total_dbe > prev_dbe { ecc.take_risen_dbe(known) } else { 0 };
     (ecc.total_sbe, ecc.total_dbe, risen)
@@ -6480,6 +6516,63 @@ fn with_pmgr_i2c_lock<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+fn classify_ina3221_discovery(
+    res: Result<pmgr_i2c::Ina3221Reading, pmgr_i2c::I2cError>,
+) -> Option<(bool, u32, u32, u32)> {
+    match res {
+        Ok(r) => {
+            let id_word = (u32::from(r.mfg_id) << 16) | u32::from(r.die_id);
+            Some((r.is_ti_3221(), id_word, r.ch_mw[0], r.ch_mw[2]))
+        }
+        Err(pmgr_i2c::I2cError::InvalidSample) => {
+            // `ina3221_read_board_power_with` only returns `InvalidSample` after
+            // confirming `INA3221_MFG_ID_TI` / `INA3221_DIE_ID_3221`; preserve sensor
+            // discovery so subsequent polls can retry once the sample settles.
+            let id_word = (u32::from(pmgr_i2c::INA3221_MFG_ID_TI) << 16)
+                | u32::from(pmgr_i2c::INA3221_DIE_ID_3221);
+            Some((true, id_word, 0, 0))
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ina3221_discovery_preserves_valid_id_across_transient_invalid_sample() {
+    use pmgr_i2c::{
+        INA3221_DIE_ID_3221, INA3221_MFG_ID_TI, INA3221_REG_CH1_BUS, INA3221_REG_CH1_SHUNT,
+        INA3221_REG_DIE_ID, INA3221_REG_MFG_ID, I2cError, ina3221_read_board_power_with,
+    };
+
+    let first = ina3221_read_board_power_with([256, 0, 0], |reg| match reg {
+        INA3221_REG_MFG_ID => Ok(INA3221_MFG_ID_TI),
+        INA3221_REG_DIE_ID => Ok(INA3221_DIE_ID_3221),
+        INA3221_REG_CH1_SHUNT => Ok(0xffff),
+        INA3221_REG_CH1_BUS => Ok(0x2ee0),
+        _ => Ok(0),
+    });
+    assert_eq!(first, Err(I2cError::InvalidSample));
+    let (discovered, id_word, ch0, ch2) =
+        classify_ina3221_discovery(first).expect("valid-ID InvalidSample must preserve discovery");
+    assert!(discovered);
+    assert_eq!(
+        id_word,
+        (u32::from(INA3221_MFG_ID_TI) << 16) | u32::from(INA3221_DIE_ID_3221)
+    );
+    assert_eq!((ch0, ch2), (0, 0));
+
+    let second = ina3221_read_board_power_with([256, 0, 0], |reg| match reg {
+        INA3221_REG_MFG_ID => Ok(INA3221_MFG_ID_TI),
+        INA3221_REG_DIE_ID => Ok(INA3221_DIE_ID_3221),
+        INA3221_REG_CH1_SHUNT => Ok(0x0100),
+        INA3221_REG_CH1_BUS => Ok(0x2ee0),
+        _ => Ok(0),
+    })
+    .expect("settled telemetry poll must succeed");
+    assert!(second.is_ti_3221());
+    assert!(second.total_mw > 0);
+}
+
 fn runtime_ina3221_init(regs: &mut LockedGpuRegisters) -> Option<(u32, u8)> {
     with_pmgr_i2c_lock(|| {
         let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
@@ -6496,19 +6589,17 @@ fn runtime_ina3221_init(regs: &mut LockedGpuRegisters) -> Option<(u32, u8)> {
                 }
             }
             for addr in [0x40u8, 0x41u8, 0x42u8, 0x43u8] {
-                if let Ok(r) =
-                    pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| unsafe {
-                        nv_rs_os_busy_us(us)
-                    })
-                {
-                    let id_word = (u32::from(r.mfg_id) << 16) | u32::from(r.die_id);
+                let res = pmgr_i2c::ina3221_read_board_power(regs, port, addr, [1, 1, 1], |us| {
+                    // SAFETY: `nv_rs_os_busy_us` is a scalar delay helper with no aliasing invariants.
+                    unsafe { nv_rs_os_busy_us(us) }
+                });
+                if let Some((found, id_word, ch0, ch2)) = classify_ina3221_discovery(res) {
                     let loc_word = (port << 8) | u32::from(addr);
+                    // SAFETY: `nv_rs_pmgr_power_log` logs scalar telemetry words only.
                     unsafe {
-                        nv_rs_pmgr_power_log(gpu_id, id_word, loc_word, r.ch_mw[0], r.ch_mw[2]);
+                        nv_rs_pmgr_power_log(gpu_id, id_word, loc_word, ch0, ch2);
                     }
-                    if r.mfg_id == pmgr_i2c::INA3221_MFG_ID_TI
-                        && r.die_id == pmgr_i2c::INA3221_DIE_ID_3221
-                    {
+                    if found {
                         return Some((port, addr));
                     }
                 }
@@ -8049,6 +8140,32 @@ fn retry_startup_volt(
     raised
 }
 
+/// The rail voltage for `ndiv`: `v100_p0_volt_uv` if it is set, else what the clock needs, but not below the boot rail
+/// that the unload restores. `None` if the VBIOS ceiling is too low for `ndiv`.
+#[inline]
+fn runtime_rail_uv_for_ndiv(
+    (vbios_vmin, vbios_vmax): (u32, u32),
+    override_uv: u32,
+    pending_pmu_volt: Option<&crate::gpu::PendingPmuVoltRestore>,
+    ndiv: u16,
+) -> Option<u32> {
+    if override_uv != 0 {
+        return Some(pmu_volt::clamp_safe_volt_uv(override_uv));
+    }
+    let base_floor = pending_pmu_volt
+        .map_or(vbios_vmin, |p| p.target_uv.max(vbios_vmin))
+        .min(vbios_vmax);
+    pmu_volt::required_volt_uv_for_ndiv(ndiv, base_floor, vbios_vmax)
+}
+
+/// The voltage drop that the retry step of the power limit has to make after a change of the clock: down to `rail_uv`,
+/// the rail for the new clock, if the rail is above it. An unknown rail counts as above: that step measures it first
+/// and never raises it.
+#[inline]
+fn waiting_volt_drop(rail_uv: Option<u32>, live_volt_uv: Option<u32>) -> Option<u32> {
+    rail_uv.filter(|&rail| live_volt_uv.is_none_or(|live| rail < live))
+}
+
 /// Ensures the live LOGIC rail meets the calibrated voltage required for `target_ndiv`,
 /// stepping up via PMU VOLT when needed and updating `pending_pmu_volt` + `live_volt_uv`.
 /// Returns `false` if the VBIOS ceiling cannot authorize `target_ndiv`, same-session PMU
@@ -8069,17 +8186,13 @@ fn runtime_pmu_volt_ensure_for_ndiv(
     let vbios_vmax = vbios_bounds_packed as u32;
     let override_uv = (override_and_ndiv >> 32) as u32;
     let target_ndiv = override_and_ndiv as u16;
-    let base_floor = pending_pmu_volt
-        .map_or(vbios_vmin, |p| p.target_uv.max(vbios_vmin))
-        .min(vbios_vmax);
-    let dst_v = if override_uv != 0 {
-        pmu_volt::clamp_safe_volt_uv(override_uv)
-    } else {
-        let Some(v) = pmu_volt::required_volt_uv_for_ndiv(target_ndiv, base_floor, vbios_vmax)
-        else {
-            return false;
-        };
-        v
+    let Some(dst_v) = runtime_rail_uv_for_ndiv(
+        (vbios_vmin, vbios_vmax),
+        override_uv,
+        pending_pmu_volt.as_ref(),
+        target_ndiv,
+    ) else {
+        return false;
     };
     if !pmu_volt_cached_uv_eligible(parts_ptr) {
         // stock divergence SD-47: never authorize from cached `live_volt_uv` while

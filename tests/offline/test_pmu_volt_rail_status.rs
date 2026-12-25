@@ -284,11 +284,13 @@ thread_local! {
     static FAN_CONTROL: Cell<bool> = const { Cell::new(true) };
     static FAN_LOGS: RefCell<Vec<(u32, u32, bool)>> = const { RefCell::new(Vec::new()) };
     static POWER_UPLOADS: Cell<usize> = const { Cell::new(0) };
+    static CLAMP_LOGS: RefCell<Vec<(u16, u16)>> = const { RefCell::new(Vec::new()) };
 }
 
 fn reset_logs() {
     POWER_LOGS.with(|v| v.borrow_mut().clear());
     SCALE_LOGS.with(|v| v.borrow_mut().clear());
+    CLAMP_LOGS.with(|v| v.borrow_mut().clear());
     FORBID_SET.set(false);
 }
 
@@ -544,7 +546,9 @@ fn nv_rs_rmapi_update_power_telemetry(_: u32, _: u8, _: u64, _: u64, _: u32) {}
 
 fn nv_rs_p0_boost_log(_: u32, _: u32, _: u32) {}
 
-fn log_p0_gpc_clamp(_: u32, _: u16, _: u16) {}
+fn log_p0_gpc_clamp(_: u32, requested: u16, applied: u16) {
+    CLAMP_LOGS.with(|v| v.borrow_mut().push((requested, applied)));
+}
 
 fn runtime_ina3221_poll(_: &mut Reg, _: u32, _: u8) -> Option<u32> {
     None
@@ -2642,7 +2646,8 @@ fn start_up_to(io: &mut PmuIo<'_, '_>, target_uv: u32) -> (RuntimeP0State, bool,
         clamp_notice: P0GpcClampNotice::new(),
     };
     let (raised, live) = runtime_startup_pmu_volt_and_pmgr(io, target_uv, true, &mut st, &mut Ok(()));
-    assert!(st.pmu_volt_loaded);
+    // Without a voltage to raise to, the start asks nothing of the PMU's voltage unit.
+    assert_eq!(st.pmu_volt_loaded, target_uv != 0);
     (st, raised, live)
 }
 
@@ -3072,6 +3077,102 @@ fn a_late_raise_and_a_power_reading_without_an_answer_keep_the_power_ceiling() {
     assert_eq!(seen, 1);
 }
 
+/// A Tesla on its boot rail is asked for more than that rail carries, while the power limit holds the clock lower. The
+/// request does not lift that limit, the clock goes back to what the rail carries now, and the log says once what holds
+/// the request.
+#[test]
+fn a_request_above_the_boot_rail_does_not_pass_the_power_limit() {
+    // The rail at the request, and the clock that it carries.
+    for (rail_uv, carried) in [(718_750, 172), (693_750, 148)] {
+        runtime_case(718_750, |io| {
+            let mut run = started(io, 0);
+            assert_eq!((run.volt_raised, run.boot_volt_cap, io.registers.gpc_ndiv()), (false, 172, 172));
+            io.copy_out_power = vec![(0, 400_000)];
+            while io.registers.gpc_ndiv() >= 148 {
+                seconds(io, &mut run, 1);
+            }
+            let held = io.registers.gpc_ndiv();
+            // So close below the limit the cap stays where it is.
+            io.copy_out_power = vec![(0, 299_000)];
+            io.set_synced_uv(rail_uv);
+            io.registers.gpc_writes.clear();
+            ask(|asked| asked.gpc_ndiv = 186);
+            seconds(io, &mut run, 2);
+            assert!(io.registers.gpc_writes.iter().all(|(ndiv, _)| *ndiv <= held), "{:?}", io.registers.gpc_writes);
+            assert_eq!((io.registers.gpc_ndiv(), run.tick_aux.last_target_gpc), (held, carried));
+            io.copy_out_power = vec![(0, 100_000)];
+            seconds(io, &mut run, 20);
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (carried, rail_uv));
+            assert_eq!(CLAMP_LOGS.with(|v| v.borrow().clone()), [(186, carried)]);
+        });
+    }
+}
+
+/// The rail carries the clock that runs.
+fn assert_rail_carries_the_clock(io: &PmuIo<'_, '_>, name: &str) {
+    let (ndiv, uv) = (io.registers.gpc_ndiv(), io.registers.rail_uv());
+    assert!(pmu_volt::target_volt_uv_for_ndiv(ndiv) <= uv, "{name}: {ndiv} at {uv}");
+}
+
+/// A request for a lower clock takes the rail down after the clock, to what the new clock needs. If the driver does not
+/// know the rail, it measures it first. The lowest clock here is below the limit of the boot rail, so that the power
+/// limit does not raise it again.
+#[test]
+fn the_rail_follows_a_request_for_a_lower_clock() {
+    for (known, ndiv, uv) in [true, false]
+        .into_iter()
+        .flat_map(|known| [(186, 818_750), (172, 750_000), (140, 750_000)].map(|(ndiv, uv)| (known, ndiv, uv)))
+    {
+        runtime_case(693_750, |io| {
+            let name = format!("rail known {known}, request {ndiv}");
+            let mut run = started(io, 750_000);
+            io.copy_out_power = vec![(0, 100_000)];
+            ask(|asked| asked.gpc_ndiv = 192);
+            seconds(io, &mut run, 3);
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (192, 843_750), "{name}");
+            if !known {
+                run.tick_aux.live_volt_uv = None;
+            }
+            ask(|asked| asked.gpc_ndiv = ndiv);
+            for _ in 0..15 {
+                tick_once(io, &mut run);
+                assert_rail_carries_the_clock(io, &name);
+            }
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (ndiv, uv), "{name}");
+            for (ndiv, uv) in &io.registers.gpc_writes {
+                assert!(pmu_volt::target_volt_uv_for_ndiv(*ndiv) <= *uv, "{name}: {ndiv} at {uv}");
+            }
+        });
+    }
+}
+
+/// A voltage drop still waits, but the clock is not the one that it was for: the driver has set a higher one, or the
+/// register reads a higher one than the driver set. The rail stays up as long as that clock runs.
+#[test]
+fn a_waiting_voltage_drop_does_not_go_below_the_running_clock() {
+    for (asked_ndiv, read_ndiv) in [(192, 192), (172, 192)] {
+        runtime_case(693_750, |io| {
+            let name = format!("asked {asked_ndiv}, reads {read_ndiv}");
+            let mut run = started(io, 750_000);
+            io.copy_out_power = vec![(0, 100_000)];
+            ask(|asked| asked.gpc_ndiv = asked_ndiv);
+            seconds(io, &mut run, 3);
+            assert_eq!(io.registers.gpc_ndiv(), asked_ndiv, "{name}");
+            let request = io.registers.clocks[&GPC_REQUEST];
+            io.registers.clocks.insert(GPC_REQUEST, request & !(0x1ff << 4) | read_ndiv << 4);
+            io.set_synced_uv(843_750);
+            (run.tick_aux.live_volt_uv, run.tick_aux.pending_volt_drop_uv) = (Some(843_750), Some(750_000));
+            for _ in 0..15 {
+                tick_once(io, &mut run);
+                assert_rail_carries_the_clock(io, &name);
+            }
+            // Then the clock is the requested one, and the rail has what it needs.
+            let needed = pmu_volt::target_volt_uv_for_ndiv(asked_ndiv);
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (asked_ndiv, needed), "{name}");
+        });
+    }
+}
+
 /// A tick without time for a power reading leaves the ceiling of the power limit where it is.
 #[test]
 fn a_tick_without_time_for_a_power_reading_keeps_the_power_ceiling() {
@@ -3242,6 +3343,31 @@ fn a_runtime_step_counts_only_as_far_as_it_is_measured() {
             assert_eq!((io.set_rpcs.len(), io.voltage_gets), (1, 2));
         });
     }
+}
+
+#[test]
+fn the_rail_for_a_clock_follows_it_down_to_the_boot_rail() {
+    let boot = |target_uv| Some(gpu::PendingPmuVoltRestore { cur_uv: 843_750, target_uv });
+    let rail = |ndiv, override_uv, boot: Option<gpu::PendingPmuVoltRestore>| {
+        runtime_rail_uv_for_ndiv((650_000, 1_050_000), override_uv, boot.as_ref(), ndiv)
+    };
+    assert_eq!(rail(192, 0, boot(718_750)), Some(843_750));
+    assert_eq!(rail(172, 0, boot(718_750)), Some(750_000));
+    assert_eq!(rail(172, 0, None), Some(750_000));
+    // Not below the rail that the unload restores, and a fixed rail stays where it is.
+    assert_eq!(rail(172, 0, boot(768_750)), Some(768_750));
+    assert_eq!(rail(172, 850_000, boot(718_750)), Some(850_000));
+    // The floor of the VBIOS counts too, its ceiling limits both, and a fixed rail stays in the safe range.
+    assert_eq!(runtime_rail_uv_for_ndiv((762_500, 1_050_000), 0, boot(718_750).as_ref(), 172), Some(762_500));
+    assert_eq!(runtime_rail_uv_for_ndiv((650_000, 875_000), 0, boot(900_000).as_ref(), 172), Some(875_000));
+    assert_eq!(rail(172, 1_200_000, None), Some(1_050_000));
+    // The ceiling of the VBIOS refuses the clock.
+    assert_eq!(runtime_rail_uv_for_ndiv((650_000, 800_000), 0, None, 192), None);
+    // Only a rail above it has to come down. An unknown one counts as above.
+    for (live, drop) in [(Some(843_750), Some(750_000)), (None, Some(750_000)), (Some(750_000), None)] {
+        assert_eq!(waiting_volt_drop(Some(750_000), live), drop);
+    }
+    assert_eq!(waiting_volt_drop(None, Some(843_750)), None);
 }
 
 #[test]
