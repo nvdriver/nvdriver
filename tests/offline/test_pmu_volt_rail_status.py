@@ -115,7 +115,7 @@ def extract_production(bringup_path: Path) -> str:
     # A failed fan start raises no clock and skips the runtime. Its error then takes the way of a failed CE set-up.
     for check in ("if runtime_result.is_err() {\n        return false;\n    }\n    if nvlink_ready {",
                   "if runtime_result.is_ok() { req_gpc } else { 0 },", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),",
-                  "if goes_on { init_hbm_snap.ndiv } else { 0 },"):
+                  "if goes_on && precharged {\n            init_hbm_snap.ndiv\n        } else {\n            0\n        },"):
         assert source.count(check) == 1, check
     no_fan = "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum NoFanSession {"
     for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {", no_fan):
