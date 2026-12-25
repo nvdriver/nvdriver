@@ -23,6 +23,19 @@ class FakeResolver:
 
 
 class DecodeGspLogsTests(unittest.TestCase):
+    def test_bad_elf_table_strides_are_refused(self) -> None:
+        for kind, offset_fmt, offset_pos, size_pos in [(1, "<II", 0x1C, 0x2A), (2, "<QQ", 0x20, 0x36)]:
+            for counts in [(1, 1, 0, 0), (0, 0, 1, 1)]:
+                elf = bytearray(80)
+                elf[:6] = b"\x7fELF" + bytes([kind, 1])
+                struct.pack_into(offset_fmt, elf, offset_pos, 79, 79)
+                struct.pack_into("<HHHH", elf, size_pos, *counts)
+                self.assertEqual(dec.parse_elf(elf, "bad")[0], [])
+
+    def test_limits_format_width_and_precision(self) -> None:
+        for fmt, args in [("%4097d", [3]), ("%.*u", [4097, 4]), ("%*s", [4097, 0])]:
+            self.assertTrue(dec.render(fmt, args, FakeResolver({})).startswith(fmt + "  args="))
+
     def test_pointers_and_strings_keep_all_64_bits(self) -> None:
         high = 0x0000_0001_2345_6780
         res = FakeResolver({high: "gr"})
@@ -66,6 +79,12 @@ class DecodeGspLogsTests(unittest.TestCase):
             (9, [0x1000, 0x11, 0x22, None, None, None, 0x2000, 0x33, 0x44]),
         )
 
+    def test_headerless_capture_is_bounded_by_the_producer(self) -> None:
+        line = "libos q (log<<32|pos, q0, q1, q2) "
+        rings = dec.parse_dmesg_rings(line + "2fd 0 1 2\n" + line + "300 3 4 5")
+        self.assertEqual(rings[0], (768, [None] * 765 + [0, 1, 2]))
+        self.assertEqual(dec.parse_dmesg_rings(line + "301 0 1 2"), {})
+
     def test_resolve_ring_names_libos2_vs_libos3(self) -> None:
         self.assertEqual(
             dec.resolve_ring_names([0, 1], Path("gsp_tu10x.bin")),
@@ -73,6 +92,10 @@ class DecodeGspLogsTests(unittest.TestCase):
         )
         self.assertEqual(
             dec.resolve_ring_names([0, 1], Path("gsp_ga10x.bin")),
+            {0: "init", 1: "intr"},
+        )
+        self.assertEqual(
+            dec.resolve_ring_names([0, 1], Path("gsp_ga10x.bin"), "libos2"),
             {0: "init", 1: "rm"},
         )
         self.assertEqual(
@@ -105,6 +128,9 @@ class DecodeGspLogsTests(unittest.TestCase):
         recs, rem = dec.decode_packed_records(words, res)
         self.assertEqual(rem, 0)
         self.assertEqual(recs, [(0, 5, 9999, "init.c", 42, 3, "stage=boot rc=0x56")])
+        self.assertEqual(dec.decode_packed_records(words + [None] * 3, res), (recs, 0))
+        self.assertEqual(dec.decode_packed_records(words[:-1] + [None], res), ([], 3))
+        self.assertEqual(dec.decode_packed_records([None, *words[1:]], res), ([], 4))
 
 
 if __name__ == "__main__":

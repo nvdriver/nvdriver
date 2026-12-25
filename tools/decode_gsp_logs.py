@@ -32,6 +32,7 @@ LOG_NAMES_LIBOS2 = ("init", "rm")
 LOG_NAMES_LIBOS3 = ("init", "intr", "rm")
 MAX_DMESG_WORDS = 768
 MAX_PACKED_ENTRY_QWORDS = 22
+MAX_FORMAT_FIELD = 4096
 
 _DMESG_HEADER = re.compile(
     r"libos log \(index, put\)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+"
@@ -56,7 +57,7 @@ def parse_elf(blob: bytes, origin: str, depth: int = 0) -> tuple[list[Region], l
     """Return (regions, section_table_lines) for an ELF32/ELF64 little-endian image."""
     regions: list[Region] = []
     table: list[str] = []
-    if blob[:4] != b"\x7fELF" or len(blob) < 0x34:
+    if blob[:4] != b"\x7fELF" or len(blob) < 0x34 or blob[4] not in (1, 2):
         return regions, table
     is64 = blob[4] == 2
     if blob[5] != 1:
@@ -76,11 +77,14 @@ def parse_elf(blob: bytes, origin: str, depth: int = 0) -> tuple[list[Region], l
     except struct.error:
         return regions, table
 
+    if e_shnum and (e_shentsize < (64 if is64 else 40) or e_shoff + e_shnum * e_shentsize > len(blob)):
+        return regions, table
+    if e_phnum and (e_phentsize < (56 if is64 else 32) or e_phoff + e_phnum * e_phentsize > len(blob)):
+        return regions, table
+
     sections = []
     for i in range(e_shnum):
         off = e_shoff + i * e_shentsize
-        if off + e_shentsize > len(blob):
-            break
         if is64:
             name, typ, flags, addr, offset, size = struct.unpack_from("<IIQQQQ", blob, off)
         else:
@@ -117,8 +121,6 @@ def parse_elf(blob: bytes, origin: str, depth: int = 0) -> tuple[list[Region], l
 
     for i in range(e_phnum):
         off = e_phoff + i * e_phentsize
-        if off + e_phentsize > len(blob):
-            break
         if is64:
             p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz = struct.unpack_from(
                 "<IIQQQQ", blob, off
@@ -189,6 +191,9 @@ def render(fmt: str, args: list[int], res: Resolver) -> str:
             width = str(nxt())
         if prec == "*":
             prec = str(nxt())
+        # Both the firmware format and captured '*' arguments can request padding.
+        if any(field and int(field) > MAX_FORMAT_FIELD for field in (width, prec)):
+            raise ValueError("excessive log field width or precision")
         v = nxt()
         # %s and %p carry 64-bit firmware addresses without a length modifier.
         # Only integer conversions narrow to their C width.
@@ -261,9 +266,13 @@ def parse_dmesg_rings(text: str) -> dict[int, tuple[int, list[int | None]]]:
             tag = int(qm.group(1), 16)
             idx = tag >> 32
             pos = tag & 0xFFFFFFFF
+            # dump_libos_logs emits at most 768 words, even if its header was lost.
+            if pos >= MAX_DMESG_WORDS:
+                continue
             ring = slots.setdefault(idx, {})
             for off, grp in enumerate((qm.group(2), qm.group(3), qm.group(4))):
-                ring[pos + off] = int(grp, 16)
+                if pos + off < MAX_DMESG_WORDS:
+                    ring[pos + off] = int(grp, 16)
 
     result: dict[int, tuple[int, list[int | None]]] = {}
     for idx in sorted(set(puts) | set(slots)):
@@ -292,7 +301,9 @@ def resolve_ring_names(
         names = LOG_NAMES_LIBOS3
     else:
         fw_lower = fw_path.name.lower()
-        is_libos2 = "tu10x" in fw_lower or (2 not in ring_indices and len(ring_indices) <= 2)
+        is_libos2 = "tu10x" in fw_lower or (
+            "ga10x" not in fw_lower and 2 not in ring_indices and len(ring_indices) <= 2
+        )
         names = LOG_NAMES_LIBOS2 if is_libos2 else LOG_NAMES_LIBOS3
     return {
         idx: (names[idx] if 0 <= idx < len(names) else f"ring{idx}")
@@ -310,6 +321,8 @@ def decode_packed_records(
     """
     records: list[tuple[int, int, int, str, int, int, str]] = []
     cursor = len(words)
+    while cursor and words[cursor - 1] is None:
+        cursor -= 1
     while cursor >= 2:
         ts = words[cursor - 1]
         meta = words[cursor - 2]
