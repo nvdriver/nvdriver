@@ -20384,6 +20384,38 @@ fn gv100_thermal_thresholds_count_from_the_average_temperature() {
         assert_eq!(ask(&gpu, 0x0d, 0), (87, average));
         assert_eq!(ask(&gpu, 0x0d, 1), (102, average - 1));
     }
+    // Decoded slot 0x50 == 0 and a short v1.0 header both hold NO_HOTSPOT_OFFSET (0xff00):
+    // thermal_event_temp_for_gpu must leave register thresholds unconverted for both apply_offset.
+    let mut no_tbl = std::vec![0u8; 0x400];
+    no_tbl[0x100..0x10c].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
+    no_tbl[0x10b] = no_tbl[0x100..0x10b]
+        .iter()
+        .fold(0u8, |s, b| s.wrapping_sub(*b));
+    no_tbl[0x10c..0x112].copy_from_slice(&[b'P', 2, 0x54, 0, 0x00, 0x02]);
+    let mut short_tbl = no_tbl.clone();
+    short_tbl[0x250..0x254].copy_from_slice(&0x300u32.to_le_bytes());
+    short_tbl[0x300..0x308].copy_from_slice(&[0x10, 8, 28, 0, 0xff, 0xff, 0xff, 0]);
+    for rom in [&no_tbl, &short_tbl] {
+        let mut tp = VbiosThermalPolicy::EMPTY;
+        assert!(nvml_ctrl::read_prom_vbios_thermal_policy_into(
+            |a| {
+                let o = usize::try_from(a.saturating_sub(0x30_0000)).unwrap_or(rom.len());
+                rom.get(o..o + 4)
+                    .map_or(0, |s| u32::from_le_bytes(s.try_into().unwrap()))
+            },
+            &mut tp,
+        ));
+        assert_eq!(tp.hotspot_offset_fxp, VbiosThermalPolicy::NO_HOTSPOT_OFFSET);
+        let leaked: &'static VbiosThermalPolicy = std::boxed::Box::leak(std::boxed::Box::new(tp));
+        gpu.vbios_thermal_policy = Some(VbiosTableRef::Static(leaked));
+        gpu.thermal_event_regs = Some(words(0x0260_6600));
+        assert_eq!(
+            (ask(&gpu, 0x0d, 0), ask(&gpu, 0x0d, 1)),
+            ((102, 6), (102, 6))
+        );
+        gpu.thermal_event_regs = Some(words(0x0270_5700));
+        assert_eq!((ask(&gpu, 0x0d, 0), ask(&gpu, 0x0d, 1)), ((87, 7), (87, 7)));
+    }
 }
 
 /// `0x2080a084`: bytes 0 and 3 are the auto boost flag of the board's VBIOS, or 1 for a board that

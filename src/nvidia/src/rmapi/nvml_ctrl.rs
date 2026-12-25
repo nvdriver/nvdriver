@@ -3034,9 +3034,11 @@ pub fn thermal_event_temp_for_gpu(
         {
             // Stock converts on every chip. Seen on GV100 only, so the others keep their answer.
             let table = gpu.vbios_thermal_policy.as_ref().filter(|_| gpu.is_gv100());
-            let hotspot_offset = table.and_then(|table| {
-                table.with_table(|table| table.map(|table| table.hotspot_offset_fxp))
-            });
+            let hotspot_offset = table
+                .and_then(|table| {
+                    table.with_table(|table| table.map(|table| table.hotspot_offset_fxp))
+                })
+                .filter(|&off| off != VbiosThermalPolicy::NO_HOTSPOT_OFFSET);
             let (temp_fxp, flags) =
                 convert_hotspot_temp(temp_fxp, flags, apply_offset, hotspot_offset);
             put(params, 0x04, temp_fxp);
@@ -3544,11 +3546,13 @@ pub fn read_prom_vbios_thermal_policy_into(
         out.no_thermal_pwr_policy = match prom_u8(&mut rd32, table) & 0xf0 {
             // `_nv013040rm`: a header without the byte leaves the preset 0xff, which names none.
             0x30 => {
-                prom_u8(&mut rd32, table + 1) <= 0x20 || prom_u8(&mut rd32, table + 0x20) > 0x1f
+                let hdr_sz = u32::from(prom_u8(&mut rd32, table + 1));
+                hdr_sz <= 0x20
+                    || hdr_sz > PROM_BYTES - table
+                    || prom_u8(&mut rd32, table + 0x20) > 0x1f
             }
-            // `_nv013041rm` reads it from a 4.x table, which is not parsed here (stock divergence SD-218).
-            0x40 => false,
-            // `_nv000255rm` reads no such byte from an older table.
+            // `_nv000255rm` reads no such byte before 3.x; 4.x (`_nv013041rm`) is not parsed here
+            // (stock divergence SD-218).
             _ => true,
         };
     }
@@ -13319,10 +13323,40 @@ mod tests {
             ([0x30, 0x21, 0x20], 0),
             ([0x10, 0x21, 0x0e], 0),
             ([0x20, 0x21, 0x0e], 0),
+            ([0x40, 0x39, 0x0e], 0),
         ] {
             let table = decode(&quadro, 87, 95, b"G5000500", 0x0162_ad26, power);
+            assert_eq!(table.no_thermal_pwr_policy, named == 0, "{power:x?}");
             assert_eq!(get(&info(Some(&table)), 0x8c), named, "{power:x?}");
         }
+        // A 3.x power policy table in the last 0x20 bytes of PROM must not read past PROM_BYTES.
+        let mut edge = build_prom_with_thermal_policy(0x300, 0x300, &quadro[..10]);
+        let pwr_off = PROM_BYTES - 0x1c;
+        edge[0x22c..0x230].copy_from_slice(&pwr_off.to_le_bytes());
+        let mut edge_tp = VbiosThermalPolicy::EMPTY;
+        assert!(read_prom_vbios_thermal_policy_into(
+            |addr| {
+                assert!(addr < PROM_BASE + u64::from(PROM_BYTES), "OOB {addr:#x}");
+                if addr == PROM_BASE + u64::from(pwr_off) {
+                    0x0000_2130
+                } else {
+                    prom_reader(&edge)(addr)
+                }
+            },
+            &mut edge_tp
+        ));
+        assert!(edge_tp.no_thermal_pwr_policy);
+        // Version 2.0 header carries the hotspot offset at bytes 5..7 (`_nv013047rm`).
+        let mut v2 = [0u8; 11 + 40];
+        v2[..11].copy_from_slice(&[0x20, 11, 40, 1, 0, 0xe0, 0x01, 0xff, 0xff, 0xff, 0xff]);
+        v2[11] = 2;
+        let v2_rom = build_prom_with_thermal_policy(0x300, 0x300, &v2);
+        let mut v2_tp = VbiosThermalPolicy::EMPTY;
+        assert!(read_prom_vbios_thermal_policy_into(
+            prom_reader(&v2_rom),
+            &mut v2_tp
+        ));
+        assert_eq!(v2_tp.hotspot_offset_fxp, 0xf00);
         let power = [0x30, 0x27, 0x0e];
         let table = decode(&quadro, 87, 95, b"G5000500", 0x0162_ad26, power);
         assert_eq!(table.hotspot_offset_fxp, 0xf00);
