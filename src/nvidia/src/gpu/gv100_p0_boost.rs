@@ -1144,23 +1144,12 @@ fn locked_ndivs<R: RegisterIo>(regs: &mut R) -> Result<[u16; 4], u32> {
     Ok(ndivs)
 }
 
-/// Ramps the GPC with XBAR, NVD and SYS. Returns the GPC NDIV and whether all four arrived.
-/// The three go down before the GPC: after a failure the GPC NDIV still differs, and the next tick tries again
-/// before it lowers the rail.
-fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
+fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     from: u16,
     to: u16,
     delay_us: &mut D,
 ) -> (u16, bool) {
-    let Ok(ndivs) = locked_ndivs(regs) else {
-        return (from, false);
-    };
-    let [xbar, nvd, sys] = fabric_ndiv_for_gpc(to);
-    let fabric_at = |gpc| [xbar, nvd, sys, gpc];
-    if to < from && !ramp_naflls(regs, ndivs, fabric_at(ndivs[3]), delay_us) {
-        return (from, false);
-    }
     let mut cur = from;
     while cur != to {
         let next = if cur < to {
@@ -1174,10 +1163,31 @@ fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
         cur = next;
         delay_us(RAMP_DELAY_US);
     }
-    let arrived = to <= from || {
-        let [x, n, s, _] = ndivs;
-        ramp_naflls(regs, [x, n, s, to], fabric_at(to), delay_us)
+    (cur, true)
+}
+
+/// Ramps the GPC with XBAR, NVD and SYS. Returns the GPC NDIV and whether the ramp arrived.
+/// Up needs all four locked and readable. Down never waits for the three, so that a hot card always steps down:
+/// they go first, but if one cannot be read or moved, the GPC goes down all the same.
+fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    from: u16,
+    to: u16,
+    delay_us: &mut D,
+) -> (u16, bool) {
+    let [xbar, nvd, sys] = fabric_ndiv_for_gpc(to);
+    let ndivs = locked_ndivs(regs);
+    if to < from {
+        if let Ok(ndivs) = ndivs {
+            let _ = ramp_naflls(regs, ndivs, [xbar, nvd, sys, ndivs[3]], delay_us);
+        }
+        return ramp_single_gpc(regs, from, to, delay_us);
+    }
+    let Ok([x, n, s, _]) = ndivs else {
+        return (from, false);
     };
+    let (cur, moved) = ramp_single_gpc(regs, from, to, delay_us);
+    let arrived = moved && ramp_naflls(regs, [x, n, s, to], [xbar, nvd, sys, to], delay_us);
     (cur, arrived)
 }
 
@@ -3893,35 +3903,29 @@ mod tests {
         assert_eq!(gpu.1, 1);
     }
 
+    /// The writes so far, and a register that refuses them.
+    struct Written(MockGv100, Vec<u32>, u32);
+    impl RegisterIo for Written {
+        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            self.0.read32(offset)
+        }
+        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            self.1.push(offset);
+            if offset == self.2 {
+                return Err(NvStatus(0x40));
+            }
+            self.0.write32(offset, value)
+        }
+    }
+
     #[test]
     fn a_thermal_step_takes_the_fabric_down_before_the_gpc_and_up_after_it() {
-        // The writes so far, and a register that refuses them.
-        struct Written(MockGv100, Vec<u32>, u32);
-        impl RegisterIo for Written {
-            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                self.0.read32(offset)
-            }
-            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                self.1.push(offset);
-                if offset == self.2 {
-                    return Err(NvStatus(0x40));
-                }
-                self.0.write32(offset, value)
-            }
-        }
         let full = [163, 154, 159, 172];
         let mut gpu = Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0);
         let P0BoostStatus::Boosted { mut saved, .. } = boost_gv100_p0(&mut gpu, 172, |_| {}) else {
             panic!("expected boost");
         };
         assert_eq!(requested(&mut gpu.0), full);
-        // SYS does not go down: the GPC clock and the rail stay. The next tick, in the loop, does all of it.
-        gpu.2 = NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ;
-        gpu.0.regs.insert(THERM_TEMP_C, 82);
-        assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_none());
-        let gpc = requested(&mut gpu.0)[3];
-        assert_eq!((gpc, rd(&mut gpu, VID0_PWM_1) & 0xff), (172, 71));
-        gpu.2 = 0;
         for (temp, ndivs, fabric_first) in [(82, [152, 144, 148, 160], true), (68, full, false)] {
             gpu.0.regs.insert(THERM_TEMP_C, temp);
             gpu.1.clear();
@@ -3937,6 +3941,39 @@ mod tests {
             }
             order.dedup();
             assert_eq!(order, [fabric_first, !fabric_first], "{temp} C");
+        }
+    }
+
+    /// XBAR not locked, the request of SYS not readable, a refused write to SYS after XBAR and NVD have moved: the
+    /// GPC and the rail go down as they do without the three. Up again only with all four.
+    #[test]
+    fn a_hot_card_steps_down_whatever_state_the_fabric_is_in() {
+        let sys_req = NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ;
+        for (offset, word, ndivs) in [
+            (NAFLL_XBAR + NAFLL_OFF_CTRL, Some(0), [163, 154, 159, 160]),
+            (sys_req, Some(0xbad0_0001), [163, 154, 0, 160]),
+            (sys_req, None, [152, 144, 159, 160]),
+        ] {
+            let mut gpu = Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0);
+            let P0BoostStatus::Boosted { mut saved, .. } = boost_gv100_p0(&mut gpu, 172, |_| {})
+            else {
+                panic!("expected boost");
+            };
+            match word {
+                Some(word) => {
+                    gpu.0.regs.insert(offset, word);
+                }
+                None => gpu.2 = offset,
+            }
+            gpu.0.regs.insert(THERM_TEMP_C, 82);
+            assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_some());
+            assert_eq!(requested(&mut gpu.0), ndivs, "{offset:#x} {word:x?}");
+            assert_eq!(rd(&mut gpu, VID0_PWM_1) & 0xff, vid_duty_for_ndiv(160));
+            if word.is_some() {
+                gpu.0.regs.insert(THERM_TEMP_C, 68);
+                assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_none());
+                assert_eq!(requested(&mut gpu.0), ndivs, "{offset:#x} {word:x?}");
+            }
         }
     }
 
