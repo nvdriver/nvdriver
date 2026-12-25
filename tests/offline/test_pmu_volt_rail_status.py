@@ -160,9 +160,12 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         # A floor that was set while idle also holds for the thermal restoration in the tick of the wake.
         restore = (
             "eff_max = eff_max.min( tick_aux.power_cap_gov.ceiling(effective_pl_mw), ); "
-            "st.max_gpc_ndiv = eff_max; let _ = nv_rs_core::gpu::gv100_p0_boost::thermal_tick_gv100_p0("
+            "st.max_gpc_ndiv = eff_max; "
         )
-        self.assertIn(restore, source)
+        self.assertEqual(source.count(restore), 1)
+        # However that step is called: the cap comes first, and nothing else replaces it in between.
+        step = source.split(restore)[1].split("gv100_p0_boost::thermal_tick_gv100_p0", 1)
+        self.assertEqual((len(step), step[0].count("max_gpc_ndiv")), (2, 0))
         self.assertIn(
             "let unwatched_cap = inputs_unwatched .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc)); "
             "let power_cap = if !power_capping { u16::MAX } else if let Some(cap) = unwatched_cap { cap } "
