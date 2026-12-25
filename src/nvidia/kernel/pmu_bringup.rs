@@ -6746,7 +6746,13 @@ fn pmu_send_built(io: &mut PmuIo<'_, '_>, cmd: usize) -> (u32, u32) {
         // SAFETY: the logger consumes only scalar values.
         unsafe { nv_rs_pmu_power_log(gpu_id, 10, u32::from(class), cpuctl, 0) };
     }
-    (pmu_request_status(outcome.status), cpuctl)
+    let mut status = pmu_request_status(outcome.status);
+    // stock divergence SD-28: after a short or irregular reply the zero status in the request can be
+    // our own, and nothing shows that the PMU wrote the record.
+    if cmd == gv100_pmu_tables::COPY_OUT_CMD && status == 0 && !outcome.has_clean_caller_reply() {
+        status = 0x8000_0000;
+    }
+    (status, cpuctl)
 }
 
 /// The status of a request for the log: 0x8000_0000 is set if the transport refused it.

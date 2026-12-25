@@ -628,10 +628,11 @@ impl PowerCapGovernor {
     /// cap rises from there in the usual steps, also after [`Self::follow_late_raise`].
     pub fn tick_without_reading(&mut self, target_ndiv: u16) -> u16 {
         self.late_raise = false;
-        self.closed_loop_cap = self.floor_ndiv.min(target_ndiv);
-        self.limiting = self.closed_loop_cap < target_ndiv;
+        // Not the target, also if that is lower: 0 would mean "no limit" to `ceiling`.
+        self.closed_loop_cap = self.floor_ndiv;
+        self.limiting = self.floor_ndiv < target_ndiv;
         self.holding = false;
-        self.closed_loop_cap
+        self.floor_ndiv.min(target_ndiv)
     }
 
     /// Why the GPC clock is below `target_ndiv`, as `CLOCK_REASON_*` bits. `power_cap` is what
@@ -1403,6 +1404,9 @@ mod tests {
         let mut gov = PowerCapGovernor::new(250_000, 74, 172);
         assert_eq!(gov.tick_without_reading(40), 40);
         assert_eq!(gov.clock_reasons(40, 40, u16::MAX), 0);
+        // Without a target (0) too, the floor holds for the next one.
+        assert_eq!(gov.tick_without_reading(0), 0);
+        assert_eq!(gov.ceiling(250_000), 74);
     }
 
     #[test]

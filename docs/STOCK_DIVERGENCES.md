@@ -27,7 +27,7 @@ a new entry starts at SD-26.
 ### SD-28 — Stricter `FAN_LOAD` reply validation (full caller copy and clean MSGQ framing)
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv013403rm` `0x5736fc`–`0x573708`, `_nv028644rm` `0x574006`/`0x574015`, `_nv052433rm` `0xa07828`/`0xa07b60`, `_nv052461rm` `0xa06515`/`0xa065ab`, `_nv013281rm` `0x45d7e9`). After a synchronous post, `_nv052461rm` maps caller byte `+5` (`0` -> `OK`, `0x04`/`0x13` -> `0x65`, `0x15` -> `0x2a` -> `0x56`) without requiring a full caller copy (`flags & 2 != 0` copies `0x10` bytes into private scratch and leaves outbound `0` at `+5`) or clean MSGQ framing: `_nv013403rm` logs number/checksum mismatches (rejoining copy and retirement) and checks `length + 4` against element capacity (`0x5736fc`–`0x573708`), while `_nv028644rm` checks `unit >= 0x22` (`0x574006`) and `unit != 0 && bytes > 0x30` (`0x574015`), stopping queue drain without failing an earlier matched reply in the same pass.
-- **nvdriver**: Generic `Transport::execute*` preserves stock return statuses (with `Transport::receive` leaving `MSGQ_TAIL` unchanged and returning `Ok(())` on those queue-rejected frames), keeps raw `ReplyCopy` separate, and tracks `irregular_messages` and `rejected_messages` separately (both saturating at `u32::MAX`). `classify_pmu_fan_load_reply` requires a published command on a healthy transport with `ReplyCopy::CallerFull` (`flags & 2 == 0` and full `surface_read` into the caller buffer) and zero newly irregular or queue-rejected MSGQ frames (`ExecuteOutcome::irregular == false`) during the execution call (including pre-publication waits) before returning `PmuFanLoadReply::AckOk` or trusting an explicit firmware rejection (`Rejected`); published short/uncopied replies, newly irregular or queue-rejected frames, timeouts (`0x65`), failed transports, or post-publication errors return `PmuFanLoadReply::Uncertain(0x8000_0000 | status)`.
+- **nvdriver**: Generic `Transport::execute*` preserves stock return statuses (with `Transport::receive` leaving `MSGQ_TAIL` unchanged and returning `Ok(())` on those queue-rejected frames), keeps raw `ReplyCopy` separate, and tracks `irregular_messages` and `rejected_messages` separately (both saturating at `u32::MAX`). `classify_pmu_fan_load_reply` requires a published command on a healthy transport with `ReplyCopy::CallerFull` (`flags & 2 == 0` and full `surface_read` into the caller buffer) and zero newly irregular or queue-rejected MSGQ frames (`ExecuteOutcome::irregular == false`) during the execution call (including pre-publication waits) before returning `PmuFanLoadReply::AckOk` or trusting an explicit firmware rejection (`Rejected`); published short/uncopied replies, newly irregular or queue-rejected frames, timeouts (`0x65`), failed transports, or post-publication errors return `PmuFanLoadReply::Uncertain(0x8000_0000 | status)`. A GV100 power copy-out with status OK counts only by the same rule; else its record is not read (`pmu_send_built`, SD-186). Stock reads the record after status OK of any matched reply (`_nv012207rm` `0x941d5d`..`0x941db5`).
 - **Why**: Fail closed for autonomous PMU fan ownership so an uncopied short reply (leaving outbound zero at `+5`), an irregular MSGQ frame, or a stuck queue-rejected MSGQ frame during a published `FAN_LOAD` cannot falsely confirm active cooling or release PMU fan ownership.
 - **Stock's likely reason**: Guess: stock treats `_nv052433rm`'s short-copy flag and `_nv013403rm`/`_nv028644rm`'s framing and rejection diagnostics as non-fatal across all synchronous PMU RPCs and relies on higher-level RM dependency state rather than per-RPC copy/framing gates.
 - **Suspect it when**: A `FAN_LOAD` load or unload classifies as `PmuFanLoadReply::Uncertain` even though `Transport::execute*` returned `Ok(NvStatus::OK)` (for example, firmware set `flags & 2`, or an irregular or queue-rejected MSGQ frame occurred during the same execution call).
@@ -2517,15 +2517,15 @@ a new entry starts at SD-26.
   nvdriver may learn of a failed read only after 4 s, and the cap of the last reading says nothing about the next load.
   So a board with input limits then gets the lowest cap of the governor, the boot clock of 555 MHz, also while it is
   idle and if the PMU never gave a reading. The start-up may still raise the clock after a failed reading; the first
-  tick lowers it. A board whose PMU is not asked, because the driver does not understand its tables, keeps its clock,
-  also when the PMU halts. The clock reason is SW Power Cap. Until the failure is known, the last cap stays. No read is
-  sent while any request that timed out has no answer, also one for the voltage or the fan: that counts as a failed read
-  at once. The driver reads again after 1, 2, 4 and at most 32 s, but only once all of them are answered; then the cap
-  rises in the usual steps. A PMU that stays silent, has halted or refused the power tables gets no request, and the cap
-  stays until the runtime starts again. A board without input limits has no cap at the default limit without a reading,
-  as before, but its readings can come back too. After a start that missed its voltage raise, a tick has one deadline
-  for all PMU waits (SD-47). A read that no longer fits is skipped and is not a failed one: the cap stays, and the next
-  tick reads.
+  tick lowers it. An idle clock above 555 MHz (`idle_pstate_gpc_khz`) stays until the board wakes. A board whose PMU is
+  not asked, because the driver does not understand its tables, keeps its clock, also when the PMU halts. The clock
+  reason is SW Power Cap. Until the failure is known, the last cap stays. No read is sent while any request that timed
+  out has no answer, also one for the voltage or the fan: that counts as a failed read at once. The driver reads again
+  after 1, 2, 4 and at most 32 s, but only once all of them are answered; then the cap rises in the usual steps. A PMU
+  that stays silent, has halted or refused the power tables gets no request, and the cap stays until the runtime starts
+  again. A board without input limits has no cap at the default limit without a reading, as before, but its readings can
+  come back too. After a start that missed its voltage raise, a tick has one deadline for all PMU waits (SD-47). A read
+  that no longer fits is skipped and is not a failed one: the cap stays, and the next tick reads.
 - **A reply that never comes** keeps the cap for the session, even if the PMU answers other requests. Reading on would
   not help: the queue is a ring of 16 elements, and its tail stops at the oldest one without an answer. After 14 more
   requests, about 3 s of readings, it is full for everybody. Stock's queue does the same (`_nv013390rm` `0x573a1f`,
@@ -2540,8 +2540,9 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: the balancing lets the board use both inputs up to their limits at the same time.
 - **Suspect it when:** a Quadro GV100 has a lower clock than under stock and SW Power Cap as the reason, although its
   power is well below the limit that `nvidia-smi` shows. Log stage 23 of the PMU power log names the input. Or the clock
-  stays at 555 MHz under load and `nvidia-smi` shows no power: stage 8 has the status of the failed read. 0x63 means
-  that it was not sent, because an earlier request has no answer.
+  stays at 555 MHz under load and `nvidia-smi` shows no power: stage 8 has the status of the failed read, or stage 4 if
+  the start-up's read failed. 0x63 means that it was not sent, because an earlier request has no answer, and 0x80000000
+  that the reply was short or irregular.
 - **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`limit_with_input`, `tick_without_reading`),
   `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy_input_limits`), `src/nvidia/src/gpu/pmu_fbq.rs`
   (`try_settle_timeouts`), `src/nvidia/kernel/pmu_bringup.rs` (`pmu_check_input_limits`, `pmu_power_read`), comments

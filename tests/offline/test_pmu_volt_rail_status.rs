@@ -1186,6 +1186,8 @@ fn perf_set_diagnostic_requires_a_full_clean_acknowledgment() {
             None,
         ),
         (Mode::AutoReply, gv100_pmu_tables::COPY_OUT_CMD, None, 0, None),
+        (Mode::Silent, gv100_pmu_tables::COPY_OUT_CMD, Some((2, 0)), 0x8000_0000, None),
+        (Mode::Silent, gv100_pmu_tables::COPY_OUT_CMD, Some((0, 1)), 0x8000_0000, None),
     ] {
         reset_logs();
         let state = State::default();
@@ -2184,14 +2186,22 @@ fn power_reads_start_again_after_a_failure_unless_the_pmu_is_silent_or_halted() 
         assert_eq!(pmu_power_read(&mut io), None);
         assert_eq!(io.posts.len(), posts + sent, "{now} s");
     }
-    // A refused request blocked nobody either, so the voltage requests do not wait.
+    // Refused requests, and short or irregular replies, blocked nobody either, so the voltage requests
+    // do not wait. The record would show 200 W.
     io.copy_out_read_fails = None;
-    io.mode = Mode::Fw(2);
-    clock::NS.set(215 * S);
-    assert_eq!(pmu_power_read(&mut io), None);
-    assert_eq!(io.posts.len(), posts + 5);
+    let modes = [(215, Mode::Fw(2)), (231, Mode::Unclean(2, 0, 0)), (263, Mode::Unclean(0, 1, 0))];
+    for (sent, (now, mode)) in (posts + 5..).zip(modes) {
+        io.mode = mode;
+        clock::NS.set(now * S);
+        assert_eq!(pmu_power_read(&mut io), None, "{mode:?}");
+        assert_eq!(io.posts.len(), sent);
+    }
     assert_eq!(stage_8(), 2);
     assert!(state.volt_pacing.borrow().due(200 * S));
+    // The first full reply is a reading again.
+    io.mode = Mode::AutoReply;
+    clock::NS.set(295 * S);
+    assert_eq!(pmu_power_read(&mut io), Some(200_000));
 
     // A halted PMU, and a transport that failed otherwise, get nothing more.
     for halted in [true, false] {
@@ -3305,6 +3315,11 @@ fn a_tick_without_a_power_reading_takes_the_clock_to_the_floor() {
         ask(|asked| (asked.gpu_pct, asked.activity) = (100, asked.activity + 1));
         seconds(io, &mut run, 2);
         assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::Active);
+        // Nor does a target clock of 0 for a while lift the floor, though a cap of 0 means "no limit".
+        for ndiv in [0, 172] {
+            ask(|asked| asked.gpc_ndiv = ndiv);
+            seconds(io, &mut run, 1);
+        }
         assert!(io.registers.gpc_writes.iter().all(|(ndiv, _)| *ndiv <= 74), "{:?}", io.registers.gpc_writes);
     });
 }
