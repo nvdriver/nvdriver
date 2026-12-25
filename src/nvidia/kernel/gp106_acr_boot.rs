@@ -1131,12 +1131,10 @@ fn compose_with_sec2<'a>(
 #[inline(never)]
 fn run_nvdec_vpr_scrubber(
     guard: &mut LockedGpuRegisters,
-    blob: &[u8],
+    img_bytes: &[u8],
+    layout: hs::Layout,
 ) -> Result<(), i32> {
     let notes = Notes(guard.pci_token());
-    let debug_fuse = (guard.read(hs::REG_10AC08)? >> 20) & 1 != 0;
-    let (img_buf, layout) = prepare_hs_bin(blob, debug_fuse)?;
-    let img_bytes = img_buf.as_slice();
     let l = layout.0;
     let os_code_off = l[0] as usize;
     let os_code_sz = l[1] as usize;
@@ -1230,7 +1228,8 @@ fn run_nvdec_vpr_scrubber(
 #[inline(never)]
 fn run_pmu_hs_acr_unload(
     guard: &mut LockedGpuRegisters,
-    blob: &[u8],
+    img_bytes: &[u8],
+    layout: hs::Layout,
 ) -> Result<(), i32> {
     let notes = Notes(guard.pci_token());
     let pre_wpr1 = {
@@ -1240,13 +1239,10 @@ fn run_pmu_hs_acr_unload(
     if is_wpr_unlocked(pre_wpr1) {
         return Ok(());
     }
-    let debug_fuse = (guard.read(hs::REG_10AC08)? >> 20) & 1 != 0;
-    let (img_buf, layout) = prepare_hs_bin(blob, debug_fuse)?;
 
     reset_falcon_engctl(guard, PMU_BASE, 10)?;
     guard.write(PMU_BASE + 0x10c, 0)?;
 
-    let img_bytes = img_buf.as_slice();
     let l = layout.0;
     {
         let mut io = LockedIo { guard };
@@ -1296,62 +1292,23 @@ fn run_pmu_hs_acr_unload(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_sec2_hs_acr(
+fn prepare_sec2_hs_acr(
     guard: &mut LockedGpuRegisters,
     pack: Option<&Pack<'_>>,
     ucode_load_blob: Option<&[u8]>,
+    use_580_acr: bool,
+    debug_fuse: bool,
     wpr_primary: u64,
     wpr_shadow: u64,
     alloc_bytes: u32,
-    wpr_attrs: [u32; 2],
-    has_pmu: bool,
-) -> Result<Stage1Result, i32> {
+    attributes: [u32; 2],
+    ws: &mut Workspace,
+) -> Result<(HeapBuf, usize, hs::Layout), i32> {
     let notes = Notes(guard.pci_token());
-    let use_580_acr = has_pmu && pack.is_some_and(gp106_acr::records_present);
-    let attributes = if use_580_acr { wpr_attrs } else { [0xfu32, 0xcu32] };
-
-    // Short-circuit only when full region verification passes (exact target WPR1 AND empty WPR2).
-    let (pre_wpr1, pre_verify) = {
-        let mut io = LockedIo { guard };
-        let r1 = acr_wpr_region::read_region(&mut io, 1).ok().and_then(Result::ok);
-        let st = gp106_acr_verify::check_regions(
-            &mut io,
-            WprExpectation {
-                primary: wpr_primary,
-                allocation_bytes: alloc_bytes,
-                write_mask: attributes[1],
-            },
-        )
-        .unwrap_or(NvStatus(0xffff));
-        (r1, st)
-    };
-    if let Some(r) = pre_wpr1 {
-        notes.note(0x4c47_0114, (r.start >> 8) as u32);
-    }
-    if pre_verify == NvStatus::OK {
-        let pmu_ls_ready = is_valid_sctl_ls_ready(guard.read(PMU_BASE + 0x240));
-        let sec2_ls_ready = is_valid_sctl_ls_ready(guard.read(SEC2_BASE + 0x240));
-        return Ok(Stage1Result {
-            wpr_primary,
-            alloc_bytes,
-            mailbox0: 0,
-            wpr1_locked: true,
-            has_pmu,
-            pmu_ls_ready,
-            sec2_ls_ready,
-        });
-    }
-
-    let debug_fuse = (guard.read(hs::REG_10AC08)? >> 20) & 1 != 0;
     let (mut img_buf, img_len, layout) = if use_580_acr {
         let p = pack.ok_or(-22)?;
         let scratch_len = gp106_acr::scratch_bytes(p).map_err(|_| -22)?;
         let mut scratch = HeapBuf::alloc(scratch_len).ok_or(-12)?;
-        let ws_store = Storage::zeroed(mem::size_of::<Workspace>())
-            .filter(|s| s.aligned_for::<Workspace>())
-            .ok_or(-12)?;
-        // SAFETY: `ws_store` is exclusively owned, zeroed, and aligned for `Workspace`.
-        let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
         let (img_len, lay) = {
             let mut io = LockedIo { guard };
             match gp106_acr::prepare(&mut io, p, ws, scratch.as_mut_slice()) {
@@ -1370,17 +1327,9 @@ fn run_sec2_hs_acr(
         let len = buf.as_slice().len();
         (buf, len, lay)
     } else {
-        // Preflight validates loader availability before hardware mutations; reaching here
-        // after WPR1 upload must fail closed rather than silently falling back.
         notes.note(0x4c47_0119, 1);
         return Err(-2);
     };
-
-    if use_580_acr {
-        // Scrub cold-boot Devinit state off PMU before SEC2 HS ACR loads PMU LS.
-        reset_falcon_engctl(guard, PMU_BASE, 10)?;
-        guard.write(PMU_BASE + 0x10c, 0)?;
-    }
 
     let img_bytes = &mut img_buf.as_mut_slice()[..img_len];
     if gp106_acr::patch_wpr(
@@ -1397,6 +1346,27 @@ fn run_sec2_hs_acr(
     {
         notes.note(0x4c47_0119, 3);
         return Err(-5);
+    }
+    Ok((img_buf, img_len, layout))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_sec2_hs_acr(
+    guard: &mut LockedGpuRegisters,
+    img_bytes: &[u8],
+    layout: hs::Layout,
+    use_580_acr: bool,
+    wpr_primary: u64,
+    alloc_bytes: u32,
+    attributes: [u32; 2],
+    has_pmu: bool,
+) -> Result<Stage1Result, i32> {
+    let notes = Notes(guard.pci_token());
+    if use_580_acr {
+        // Scrub cold-boot Devinit state off PMU before SEC2 HS ACR loads PMU LS.
+        reset_falcon_engctl(guard, PMU_BASE, 10)?;
+        guard.write(PMU_BASE + 0x10c, 0)?;
     }
 
     reset_falcon_engctl(guard, SEC2_BASE, 5)?;
@@ -1509,6 +1479,25 @@ fn run_sec2_hs_acr(
     })
 }
 
+#[inline(never)]
+fn restore_flush_address_register(
+    guard: &mut LockedGpuRegisters,
+    notes: &Notes,
+    flush_word: Option<u32>,
+) -> Result<(), i32> {
+    if let Some(expected) = flush_word {
+        let cur = guard.read(FLUSH_ADDRESS_REGISTER)?;
+        if cur != expected {
+            notes.note(0x4c47_010e, cur);
+            guard.write(FLUSH_ADDRESS_REGISTER, expected)?;
+            if guard.read(FLUSH_ADDRESS_REGISTER)? != expected {
+                return Err(-5);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Execute Stage 1 GP106 pre-WPR1 prep, WPR1 composition/upload, and SEC2 HS ACR boot.
 ///
 /// Returns `Ok(None)` without mutating hardware when `vram_bytes` does not leave room
@@ -1583,33 +1572,86 @@ pub(crate) fn run_stage1_acr(
     // field of `clients_ptr` in place; `clients_store` stays alive through composition.
     let clients = unsafe { &*clients_ptr };
 
-    // Compose the complete WPR1 blob (unpacking PMU/SEC2 images and validating/assembling
-    // FECS/GPCCS LS images and signatures) BEFORE any hardware register write, NVDEC VPR
-    // scrub, or PMU ACR unload so any corrupt/missing firmware fails cleanly without
-    // mutating GPU state.
+    // Compose the complete WPR1 blob and validate/prepare every required HS image
+    // (scrubber, unload, and SEC2 HS ACR loader) BEFORE any hardware register write,
+    // NVDEC VPR scrub, PMU ACR unload, or WPR1 upload so missing/corrupt firmware fails
+    // closed without mutating GPU state.
     let debug_mode = (guard.read(hs::REG_10AC08)? >> 20) & 1 != 0;
     let (total_bytes, alloc_bytes, attrs, has_pmu, blob_buf) =
         compose_wpr1(fw, clients, ws, wpr_primary, debug_mode)?;
 
-    if let Some(expected) = flush_word {
-        let cur = guard.read(FLUSH_ADDRESS_REGISTER)?;
-        if cur != expected {
-            Notes(guard.pci_token()).note(0x4c47_010e, cur);
-            guard.write(FLUSH_ADDRESS_REGISTER, expected)?;
-            if guard.read(FLUSH_ADDRESS_REGISTER)? != expected {
-                return Err(-5);
-            }
+    let use_580_acr = has_pmu && acr_pack.is_some_and(gp106_acr::records_present);
+    let attributes = if use_580_acr { attrs } else { [0xfu32, 0xcu32] };
+    let notes = Notes(guard.pci_token());
+
+    // Short-circuit only when VPR/WPR2 are clean AND full region verification already
+    // matches the exact target WPR1 with empty WPR2 (skips HS unload/load preparation).
+    if !need_scrub {
+        let (pre_wpr1, pre_verify) = {
+            let mut io = LockedIo { guard };
+            let r1 = acr_wpr_region::read_region(&mut io, 1).ok().and_then(Result::ok);
+            let st = gp106_acr_verify::check_regions(
+                &mut io,
+                WprExpectation {
+                    primary: wpr_primary,
+                    allocation_bytes: alloc_bytes,
+                    write_mask: attributes[1],
+                },
+            )
+            .unwrap_or(NvStatus(0xffff));
+            (r1, st)
+        };
+        if let Some(r) = pre_wpr1 {
+            notes.note(0x4c47_0114, (r.start >> 8) as u32);
+        }
+        if pre_verify == NvStatus::OK {
+            restore_flush_address_register(guard, &notes, flush_word)?;
+            let pmu_ls_ready = is_valid_sctl_ls_ready(guard.read(PMU_BASE + 0x240));
+            let sec2_ls_ready = is_valid_sctl_ls_ready(guard.read(SEC2_BASE + 0x240));
+            return Ok(Some(Stage1Result {
+                wpr_primary,
+                alloc_bytes,
+                mailbox0: 0,
+                wpr1_locked: true,
+                has_pmu,
+                pmu_ls_ready,
+                sec2_ls_ready,
+            }));
         }
     }
 
-    if need_scrub {
-        run_nvdec_vpr_scrubber(guard, fw.bytes(FW_NVDEC_SCRUBBER).ok_or(-2)?)?;
+    let scrubber_hs = if need_scrub {
+        Some(prepare_hs_bin(fw.bytes(FW_NVDEC_SCRUBBER).ok_or(-2)?, debug_mode)?)
+    } else {
+        None
+    };
+    let unload_hs = if need_unload {
+        Some(prepare_hs_bin(fw.bytes(FW_ACR_UNLOAD).ok_or(-2)?, debug_mode)?)
+    } else {
+        None
+    };
+    let (sec2_hs_buf, sec2_hs_len, sec2_hs_layout) = prepare_sec2_hs_acr(
+        guard,
+        acr_pack,
+        fw.bytes(FW_ACR_LOAD),
+        use_580_acr,
+        debug_mode,
+        wpr_primary,
+        wpr_shadow,
+        alloc_bytes,
+        attributes,
+        ws,
+    )?;
+
+    restore_flush_address_register(guard, &notes, flush_word)?;
+
+    if let Some((buf, lay)) = scrubber_hs {
+        run_nvdec_vpr_scrubber(guard, buf.as_slice(), lay)?;
     }
-    if need_unload {
-        run_pmu_hs_acr_unload(guard, fw.bytes(FW_ACR_UNLOAD).ok_or(-2)?)?;
+    if let Some((buf, lay)) = unload_hs {
+        run_pmu_hs_acr_unload(guard, buf.as_slice(), lay)?;
     }
 
-    let notes = Notes(guard.pci_token());
     notes.note(0x4c47_0112, total_bytes as u32);
     notes.note(0x4c47_0113, alloc_bytes);
     let (rb_pri, rb_shd) = upload_wpr_pair(
@@ -1625,12 +1667,12 @@ pub(crate) fn run_stage1_acr(
 
     let res = run_sec2_hs_acr(
         guard,
-        acr_pack,
-        fw.bytes(FW_ACR_LOAD),
+        &sec2_hs_buf.as_slice()[..sec2_hs_len],
+        sec2_hs_layout,
+        use_580_acr,
         wpr_primary,
-        wpr_shadow,
         alloc_bytes,
-        attrs,
+        attributes,
         has_pmu,
     )?;
     Ok(Some(res))
