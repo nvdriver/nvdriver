@@ -2070,11 +2070,17 @@ pub(crate) fn retire_stage1_wpr1(
     }
     if unloaded {
         // SAFETY: called in sleepable runtime stop/rollback context with no register lock held.
-        if let Ok(guard) = unsafe { lease.lock_register_io() } {
-            let mut rec = guard.gp104_pmu_i2c_recovery();
-            rec.set_wpr_obligation(false);
-            guard.set_gp104_pmu_i2c_recovery(rec);
-        }
+        let guard = match unsafe { lease.lock_register_io() } {
+            Ok(g) => g,
+            Err(err) => {
+                retain_wpr1_obligation_without_guard(lease);
+                return Err(err);
+            }
+        };
+        let mut rec = guard.gp104_pmu_i2c_recovery();
+        rec.set_wpr_obligation(false);
+        guard.set_gp104_pmu_i2c_recovery(rec);
+        drop(guard);
         lease.release_gp104_recovery_if_clean();
         Ok(())
     } else {
