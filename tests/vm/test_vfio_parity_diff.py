@@ -925,6 +925,19 @@ class VfioParityDiffTests(unittest.TestCase):
     def _co(self, s, r, *extra: str) -> list[str]:
         return ["--compare-only", "--stock-dir", str(s), "--rust-dir", str(r), *extra]
 
+    def test_suite_depth_leaves_room_for_report(self) -> None:
+        rvg = vdiff._rvg()
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "report.json"
+            for arrays, passed in ((126, True), (127, False)):
+                with self.subTest(arrays=arrays):
+                    line = '{"passed":true,"data":' + '[' * arrays + '0' + ']' * arrays + '}'
+                    summary, = rvg.parse_suite_summaries(line)
+                    self.assertIs(summary["passed"], passed)
+                    report = {"suite_result": summary}
+                    rvg.publish_json(path, report)
+                    self.assertEqual(vdiff._read_report(path), report)
+
     def test_compare_only_publishes_failure_for_deep_suite(self) -> None:
         log = "PASS smoke ok\n" + _smi_block("1530 MHz") + _HW
         log += '{"passed":true,"data":' + '[' * 2000 + '0' + ']' * 2000 + '}\n'

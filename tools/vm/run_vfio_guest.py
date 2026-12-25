@@ -1520,7 +1520,7 @@ def root_refusal(tool: str = "tools/vm/run_vfio_guest.py", rootless: str = "--se
 _RETAINED_DIRS: Dict[Path, int] = {}  # run directory -> fd opened when it was created; closed at exit
 
 
-def strict_json_loads(raw: str | bytes) -> Any:
+def strict_json_loads(raw: str | bytes, *, outer_depth: int = 0) -> Any:
     """Keep enough stack for recursive comparisons and publication, even with an iterative JSON decoder."""
     def check_depth(value: Any, depth: int) -> None:
         if not isinstance(value, (dict, list)):
@@ -1531,7 +1531,7 @@ def strict_json_loads(raw: str | bytes) -> Any:
             check_depth(child, depth + 1)
 
     obj = load_evidence(raw)
-    check_depth(obj, 0)
+    check_depth(obj, outer_depth)
     return obj
 
 
@@ -1833,7 +1833,8 @@ def parse_suite_summaries(text: str) -> List[Dict[str, Any]]:
                 })
             continue
         try:
-            obj = strict_json_loads(t)
+            # The runner embeds the summary under the report's suite_result key.
+            obj = strict_json_loads(t, outer_depth=1)
         except (json.JSONDecodeError, ValueError, RecursionError) as exc:
             if _looks_like_suite_summary_line(t):
                 found.append({
