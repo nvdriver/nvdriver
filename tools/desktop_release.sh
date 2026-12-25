@@ -40,8 +40,7 @@ nv_rs_stock_580_dkms_ko() { # nv_rs_stock_580_dkms_ko KVER MODULE
                     printf '%s\n' "$path"
                     return 0
                     ;;
-            esac
-            return 1
+            esac # another release's leftover in this form does not hide a 580 build in the next
         fi
     done
     return 1

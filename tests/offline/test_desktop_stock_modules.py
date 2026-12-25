@@ -193,7 +193,7 @@ class DesktopStockModulesTests(unittest.TestCase):
                 file.touch()
             (work / "hooks").write_text(
                 "uname() { echo test-kernel; }\nmodprobe() { :; }\nmknod() { :; }\nudevadm() { :; }\n"
-                "modinfo() { cat /work/version; }\n"
+                "modinfo() { case \"${!#}\" in */updates/dkms/*.ko) echo 550.163.01 ;; *) cat /work/version ;; esac; }\n"
                 "insmod() { case \"$1\" in */nvidia-modeset.ko*|*/nvidia-drm.ko*) "
                 "echo \"$1\" >> /work/loaded; test -f \"$1\" ;; *) : ;; esac; }\n"
             )
@@ -223,6 +223,13 @@ class DesktopStockModulesTests(unittest.TestCase):
             rc, loaded = boot("550.163.01")
             self.assertNotEqual(rc, 0)
             self.assertEqual(loaded, [])
+
+            # A leftover of another release in one compression form does not hide the 580 build in the next.
+            for file in files:
+                file.with_suffix("").touch()
+            rc, loaded = boot("580.178.04")
+            self.assertEqual(rc, 0)
+            self.assertEqual(loaded, ["/lib/modules/test-kernel/updates/dkms/" + file.name for file in files])
 
             # A complete Ubuntu tree still comes first.
             ubuntu = work / "modules/test-kernel/kernel/nvidia-580-open"
