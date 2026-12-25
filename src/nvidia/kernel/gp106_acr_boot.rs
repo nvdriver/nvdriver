@@ -124,14 +124,7 @@ pub(crate) struct Gp106Stage1Firmware {
 }
 
 impl Gp106Stage1Firmware {
-    /// Request the required GP106 GR firmware files plus optional NVDEC/ACR/SEC2 files
-    /// in sleepable process context before taking the BAR0 register lock.
-    ///
-    /// # Safety
-    /// `pci` must be the live adapter token of the calling owner, and the caller must be
-    /// in sleepable process context without spinlocks held.
-    #[inline(never)]
-    pub(crate) unsafe fn request(pci: *mut c_void) -> Option<Self> {
+    fn empty() -> Option<Self> {
         let storage =
             Storage::zeroed(mem::size_of::<SlotArray>()).filter(|s| s.aligned_for::<SlotArray>())?;
         let ptr = storage.pointer.cast::<SlotArray>().as_ptr();
@@ -142,7 +135,18 @@ impl Gp106Stage1Firmware {
                 ptr::write(ptr.cast::<Option<OwnedFirmware>>().add(i), None);
             }
         }
-        let mut fw = Self { storage };
+        Some(Self { storage })
+    }
+
+    /// Request the required GP106 GR firmware files plus optional NVDEC/ACR/SEC2 files
+    /// in sleepable process context before taking the BAR0 register lock.
+    ///
+    /// # Safety
+    /// `pci` must be the live adapter token of the calling owner, and the caller must be
+    /// in sleepable process context without spinlocks held.
+    #[inline(never)]
+    pub(crate) unsafe fn request(pci: *mut c_void) -> Option<Self> {
+        let mut fw = Self::empty()?;
         let mut loaded_any = false;
         for (idx_slot, path) in FW_PATHS.iter().enumerate() {
             // SAFETY: caller upholds `OwnedFirmware::request_cstr` preconditions and `path` is NUL-terminated.
@@ -162,17 +166,7 @@ impl Gp106Stage1Firmware {
 
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
-        let storage = Storage::zeroed(mem::size_of::<SlotArray>())
-            .filter(|s| s.aligned_for::<SlotArray>())
-            .expect("test firmware storage");
-        let ptr = storage.pointer.cast::<SlotArray>().as_ptr();
-        // SAFETY: `storage` is exclusively owned, aligned, and sized for `SlotArray`.
-        unsafe {
-            for i in 0..FW_COUNT {
-                ptr::write(ptr.cast::<Option<OwnedFirmware>>().add(i), None);
-            }
-        }
-        Self { storage }
+        Self::empty().expect("test firmware storage")
     }
 
     fn slots(&self) -> &SlotArray {
@@ -467,6 +461,17 @@ fn read_wpr1_region_checked_io<R: RegisterIo + acr_wpr_region::Services>(
     acr_wpr_region::read_region(&mut checked, 1)
         .map_err(|_| -5)?
         .map_err(|_| -5)
+}
+
+/// Reads WPR1 bounds under an already-held register guard through `PriCheckedIo`
+/// so a `0xbad*` / `u32::MAX` PRI-fault word on either bound cannot decode as
+/// reversed/unlocked `(0, 0)` and drop WPR1 ownership.
+#[inline(never)]
+pub(crate) fn read_wpr1_region_checked_under_guard(
+    guard: &mut LockedGpuRegisters,
+) -> Result<acr_wpr_region::Region, i32> {
+    let mut io = LockedIo { guard };
+    read_wpr1_region_checked_io(&mut io)
 }
 
 #[inline(never)]
@@ -1770,7 +1775,8 @@ fn run_sec2_hs_acr(
     notes.note(0x4c47_0151, irqstat);
 
     let (mb_status, mb) = {
-        let mut io = LockedIo { guard };
+        let mut raw_io = LockedIo { guard };
+        let mut io = PriCheckedIo(&mut raw_io);
         gp106_acr_verify::check_mailbox(&mut io).unwrap_or((NvStatus(0xffff), Default::default()))
     };
     let exci = guard.read(SEC2_BASE + 0xd0).unwrap_or(u32::MAX);

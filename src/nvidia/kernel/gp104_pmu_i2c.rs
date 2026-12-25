@@ -700,16 +700,12 @@ pub(crate) fn reconcile_recovery_with_gp106_fw(
             lease.release_gp104_recovery_if_clean();
             return Ok(());
         }
-        let mut acr_io = AcrIo {
-            guard: &mut guard,
-            sec2_root: rec.sec2_root,
-        };
-        match acr_wpr_region::read_region(&mut acr_io, 1) {
-            Ok(Ok(r1)) if is_wpr_unlocked(r1) => {
+        match crate::gp106_acr_boot::read_wpr1_region_checked_under_guard(&mut guard) {
+            Ok(r1) if is_wpr_unlocked(r1) => {
                 crate::gp106_acr_boot::clear_wpr1_obligation_and_release(guard, lease);
                 return Ok(());
             }
-            Ok(Ok(_)) if owned_obligation => {
+            Ok(_) if owned_obligation => {
                 if let Some(fw) = gp106_fw {
                     match crate::gp106_acr_boot::unload_wpr1_with_fw(&mut guard, fw) {
                         Ok(true) => {
@@ -728,7 +724,7 @@ pub(crate) fn reconcile_recovery_with_gp106_fw(
                 let fuse = crate::gp106_acr_boot::read_checked_fuse_word(&mut guard)?;
                 (true, rec.sec2_root, fuse)
             }
-            Ok(Ok(_)) => {
+            Ok(_) => {
                 // Pre-existing/foreign locked WPR1 that this driver did not
                 // acquire: never run ACR unload against it. Drop any unowned
                 // legacy flag and finish reconciling the remaining state.
@@ -740,7 +736,7 @@ pub(crate) fn reconcile_recovery_with_gp106_fw(
                 lease.release_gp104_recovery_if_clean();
                 return Ok(());
             }
-            _ => return Err(-5),
+            Err(_) => return Err(-5),
         }
     };
     if need_wpr_unload {
@@ -4186,11 +4182,24 @@ mod tests {
                 assert!(lease.gp104_pmu_i2c_recovery().wpr_owned());
                 assert!(lease.gp104_pmu_i2c_recovery().wpr_unresolved());
 
+                // A PRI-fault WPR1 start word paired with a zero end word would decode as
+                // reversed/unlocked `(0, 0)` on an unchecked read; checked reconciliation
+                // must reject it with `-EIO` (`-5`) and preserve WPR1 ownership and pin.
+                let missing_pack: Result<LoadedPack, crate::firmware_pack::Error> =
+                    Err(crate::firmware_pack::Error::Request(-2));
+                fixture_gp104_set_wpr_words(0, 0, 0xbadf_0000, 0);
+                assert_eq!(
+                    reconcile_recovery_with_gp106_fw(&lease, Some(&missing_pack), None),
+                    Err(-5)
+                );
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_owned());
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_unresolved());
+                assert_eq!(fixture_module_pins(), 2);
+                fixture_gp104_set_wpr_words(0, 0, 0x10_0000, 0x10_0100);
+
                 // Packed-unload recovery fallback must reject PRI-fault words (`0xbadf....`,
                 // `u32::MAX`) and register read errors on `REG_10AC08` with `-EIO` (`-5`)
                 // before reaching the missing-pack `-ENOENT` (`-2`) fallback path.
-                let missing_pack: Result<LoadedPack, crate::firmware_pack::Error> =
-                    Err(crate::firmware_pack::Error::Request(-2));
                 for &(fuse_word, fail_read) in &[(0xbadf_0000, false), (u32::MAX, false), (0, true)]
                 {
                     fixture_gp104_set_fuse_word(fuse_word, fail_read);
