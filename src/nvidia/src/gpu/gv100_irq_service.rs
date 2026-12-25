@@ -1459,6 +1459,10 @@ pub struct StormGuardedServicer {
     /// capture-before-ack [`service_pascal_mmu_faults_with_sink`] so Xid 31 records are
     /// captured into `sink` before W1C-clearing unit bits.
     pub pascal_mmu_faults: bool,
+    /// True when `PGRAPH_INTR` was acknowledged but restoring `NV_PGRAPH_FIFO` (`0x400500`)
+    /// bit 0 has not yet been confirmed. Retried at the start of the next PGRAPH drain even
+    /// when `PGRAPH_INTR` already reads zero so FIFO access cannot remain stalled.
+    pub pgraph_fifo_restore_pending: bool,
 }
 
 impl StormGuardedServicer {
@@ -1469,6 +1473,7 @@ impl StormGuardedServicer {
             total_serviced: 0,
             pgraph_ex_deferred: false,
             pascal_mmu_faults: false,
+            pgraph_fifo_restore_pending: false,
         }
     }
 
@@ -1554,8 +1559,21 @@ impl StormGuardedServicer {
             && (bits & !(PGRAPH_INTR_EXCEPTION | PGRAPH_INTR_SW_METHOD)) == 0
     }
 
+    fn restore_pgraph_fifo(&mut self, io: &mut impl RegisterIo) -> Result<(), NvStatus> {
+        self.pgraph_fifo_restore_pending = true;
+        let ctl = io.read32(PGRAPH_FIFO)?;
+        if is_pri_fault_word(ctl) {
+            return Err(NvStatus(0x40));
+        }
+        if (ctl & 1) == 0 {
+            io.write32(PGRAPH_FIFO, ctl | 1)?;
+        }
+        self.pgraph_fifo_restore_pending = false;
+        Ok(())
+    }
+
     fn drain_pgraph_intr(
-        &self,
+        &mut self,
         io: &mut impl RegisterIo,
         outcome: &mut ServiceOutcome,
         sink: &mut impl FatalFaultSink,
@@ -1564,6 +1582,9 @@ impl StormGuardedServicer {
         // Only a read of zero proves completion. Keep the flag on deferral,
         // the iteration cap or I/O error, even if a later drain succeeds.
         let mut incomplete = core::mem::replace(&mut outcome.pgraph_incomplete, true);
+        if self.pgraph_fifo_restore_pending {
+            self.restore_pgraph_fifo(io)?;
+        }
         let mut last_gr_intr = 0u32;
         let mut last_serviced_real_exception = false;
         while *budget != 0 {
@@ -1625,6 +1646,7 @@ impl StormGuardedServicer {
                     }
                     _ => incomplete = true,
                 }
+                self.pgraph_fifo_restore_pending = true;
                 io.write32(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD)?;
                 outcome.sw_methods_serviced = outcome.sw_methods_serviced.saturating_add(1);
             }
@@ -1662,12 +1684,10 @@ impl StormGuardedServicer {
             }
             let other = gr_intr & !PGRAPH_INTR_SW_METHOD;
             if other != 0 {
+                self.pgraph_fifo_restore_pending = true;
                 io.write32(PGRAPH_INTR, other)?;
             }
-            let ctl = io.read32(PGRAPH_FIFO)?;
-            if (ctl & 1) == 0 {
-                io.write32(PGRAPH_FIFO, ctl | 1)?;
-            }
+            self.restore_pgraph_fifo(io)?;
         }
         let tail = io.read32(PGRAPH_INTR)?;
         if is_pri_fault_word(tail) {
@@ -6347,5 +6367,61 @@ mod tests {
         // Independent PGRAPH work still completed.
         assert_eq!(outcome.pgraph_serviced, 0x1);
         assert_eq!(io.inner.get(PGRAPH_INTR), 0);
+    }
+
+    #[test]
+    fn pgraph_fifo_restore_pending_survives_zero_intr_retry() {
+        struct FailFifoWrite {
+            inner: FakeGpu,
+            fail_fifo_writes: usize,
+        }
+        impl RegisterIo for FailFifoWrite {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == PGRAPH_FIFO && self.fail_fifo_writes > 0 {
+                    self.fail_fifo_writes -= 1;
+                    return Err(NvStatus(0x40));
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut io = FailFifoWrite {
+            inner: FakeGpu::new(),
+            fail_fifo_writes: 2,
+        };
+        io.inner.set(PGRAPH_INTR, 0x1);
+        io.inner.set(PGRAPH_FIFO, 0);
+
+        let mut svc = StormGuardedServicer::new(PMC_BIT_PGRAPH);
+        let mut out = ServiceOutcome::default();
+        // Attempt 1 acknowledges PGRAPH_INTR (clearing it to 0) then fails restoring PGRAPH_FIFO.
+        assert_eq!(
+            svc.drain_masked_into_with_sink(&mut io, &mut out, &mut ()),
+            Err(NvStatus(0x40))
+        );
+        assert_eq!(io.inner.get(PGRAPH_INTR), 0);
+        assert_eq!(io.inner.get(PGRAPH_FIFO), 0);
+        assert!(svc.pgraph_fifo_restore_pending);
+
+        // Attempt 2 sees PGRAPH_INTR == 0, still retries PGRAPH_FIFO restore, and fails again.
+        let mut out2 = ServiceOutcome::default();
+        assert_eq!(
+            svc.drain_masked_into_with_sink(&mut io, &mut out2, &mut ()),
+            Err(NvStatus(0x40))
+        );
+        assert!(svc.pgraph_fifo_restore_pending);
+        assert_eq!(io.inner.get(PGRAPH_FIFO), 0);
+
+        // Attempt 3 sees PGRAPH_INTR == 0, restores PGRAPH_FIFO bit 0, and clears pending state.
+        let mut out3 = ServiceOutcome::default();
+        assert_eq!(
+            svc.drain_masked_into_with_sink(&mut io, &mut out3, &mut ()),
+            Ok(())
+        );
+        assert!(!svc.pgraph_fifo_restore_pending);
+        assert_eq!(io.inner.get(PGRAPH_FIFO) & 1, 1);
     }
 }

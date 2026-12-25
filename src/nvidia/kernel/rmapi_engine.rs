@@ -540,6 +540,7 @@ struct LiveIrqContext {
     total_serviced: AtomicU32,
     pgraph_ex_deferred: AtomicBool,
     pascal_mmu_faults: AtomicBool,
+    pgraph_fifo_restore_pending: AtomicBool,
     last_unmask_error: AtomicI32,
     /// SM errors of contexts that the recovery has not stopped yet.
     sm_errors: SmErrors,
@@ -568,6 +569,7 @@ impl LiveIrqContext {
             total_serviced: AtomicU32::new(0),
             pgraph_ex_deferred: AtomicBool::new(false),
             pascal_mmu_faults: AtomicBool::new(false),
+            pgraph_fifo_restore_pending: AtomicBool::new(false),
             last_unmask_error: AtomicI32::new(0),
             sm_errors: SmErrors::new(),
         }
@@ -623,6 +625,8 @@ impl LiveIrqContext {
             .store(servicer.pgraph_ex_deferred, Ordering::Release);
         self.pascal_mmu_faults
             .store(servicer.pascal_mmu_faults, Ordering::Release);
+        self.pgraph_fifo_restore_pending
+            .store(servicer.pgraph_fifo_restore_pending, Ordering::Release);
         self.last_unmask_error.store(0, Ordering::Release);
         self.unconfirmed_mask_bits.store(0, Ordering::SeqCst);
         self.pending_reenable_bits.store(0, Ordering::SeqCst);
@@ -708,6 +712,7 @@ impl LiveIrqContext {
             total_serviced: self.total_serviced.load(Ordering::Acquire),
             pgraph_ex_deferred: self.pgraph_ex_deferred.load(Ordering::Acquire),
             pascal_mmu_faults: self.pascal_mmu_faults.load(Ordering::Acquire),
+            pgraph_fifo_restore_pending: self.pgraph_fifo_restore_pending.load(Ordering::Acquire),
         }
     }
 
@@ -853,11 +858,13 @@ impl LiveIrqContext {
         let mut succeeded = false;
         let base_servicer = self.load_servicer();
         let mut final_servicer = base_servicer;
+        let mut fifo_restore_pending = base_servicer.pgraph_fifo_restore_pending;
         for attempt in 0..4u32 {
             if attempt > 0 {
                 unsafe { nv_rs_os_busy_us(50) };
             }
             let mut servicer = base_servicer;
+            servicer.pgraph_fifo_restore_pending = fifo_restore_pending;
             // Verify managed stall sources are masked before draining (covers `top_half`
             // recovery wakes after a transient post-clear `PMC_INTR_EN_0` readback error).
             let mask_ready = match io.read32(PMC_INTR_EN_0) {
@@ -870,6 +877,7 @@ impl LiveIrqContext {
             }
             match servicer.drain_masked_into_with_sink(&mut io, &mut outcome, batch) {
                 Ok(()) => {
+                    fifo_restore_pending = servicer.pgraph_fifo_restore_pending;
                     if servicer.active_mask != 0 && self.armed.load(Ordering::SeqCst) {
                         let req = servicer.active_mask;
                         if let Err(err) = self.enable_managed_stall_under_top_lock(pci, req) {
@@ -883,6 +891,7 @@ impl LiveIrqContext {
                     break;
                 }
                 Err(err) => {
+                    fifo_restore_pending |= servicer.pgraph_fifo_restore_pending;
                     last_err = err;
                 }
             }
@@ -902,11 +911,14 @@ impl LiveIrqContext {
                 total_serviced: 0,
                 pgraph_ex_deferred: base_servicer.pgraph_ex_deferred,
                 pascal_mmu_faults: false,
+                pgraph_fifo_restore_pending: fifo_restore_pending,
             };
             let mut pgraph_out = ServiceOutcome::default();
-            if pgraph_only
+            let pgraph_ok = pgraph_only
                 .drain_masked_into_with_sink(&mut io, &mut pgraph_out, batch)
-                .is_ok()
+                .is_ok();
+            fifo_restore_pending = pgraph_only.pgraph_fifo_restore_pending;
+            if pgraph_ok
                 && (pgraph_only.active_mask & PMC_BIT_PGRAPH) != 0
                 && (pgraph_only.stuck_mask & PMC_BIT_PGRAPH) == 0
             {
@@ -958,6 +970,7 @@ impl LiveIrqContext {
                             .saturating_add(pgraph_only.total_serviced),
                         pgraph_ex_deferred: pgraph_only.pgraph_ex_deferred,
                         pascal_mmu_faults: base_servicer.pascal_mmu_faults,
+                        pgraph_fifo_restore_pending: pgraph_only.pgraph_fifo_restore_pending,
                     };
                     outcome.stuck_mask |= PMC_BIT_PFIFO;
                     succeeded = true;
@@ -1009,6 +1022,8 @@ impl LiveIrqContext {
                     .store(final_servicer.total_serviced, Ordering::Release);
                 self.pgraph_ex_deferred
                     .store(final_servicer.pgraph_ex_deferred, Ordering::Release);
+                self.pgraph_fifo_restore_pending
+                    .store(final_servicer.pgraph_fifo_restore_pending, Ordering::Release);
                 if outcome.stuck_mask != 0 && final_servicer.active_mask == 0 {
                     self.armed.store(false, Ordering::SeqCst);
                     self.pending_reenable_bits.store(0, Ordering::SeqCst);
@@ -1055,6 +1070,8 @@ impl LiveIrqContext {
         }
         let failed_mask = base_servicer.active_mask;
         self.stuck_mask.fetch_or(failed_mask, Ordering::AcqRel);
+        self.pgraph_fifo_restore_pending
+            .store(fifo_restore_pending, Ordering::Release);
         let mut queue_reclaim = false;
         {
             let _state = self.lock_state();
@@ -4251,6 +4268,7 @@ impl LiveEngine {
         }
         let mut servicer = StormGuardedServicer::new(MANAGED_STALL_IRQ_MASK)
             .with_pascal_mmu_faults(self.arch_mode.is_pascal());
+        servicer.pgraph_fifo_restore_pending = self.pgraph_fifo_restore_pending;
         let mut outcome = ServiceOutcome::default();
         let mut drained = if let Some(batch) = follow_up.as_deref_mut() {
             batch.set_gpu_id(self.gpu_id);
@@ -4273,8 +4291,12 @@ impl LiveEngine {
         if !drained
             && outcome.error_source_mask == PMC_BIT_PFIFO
             && StormGuardedServicer::mask_stall(self, MANAGED_STALL_IRQ_MASK).is_ok()
-            && let Some(mut probed) =
-                self.probe_pgraph_only_servicer(servicer.pascal_mmu_faults, false, follow_up)
+            && let Some(mut probed) = self.probe_pgraph_only_servicer(
+                servicer.pascal_mmu_faults,
+                false,
+                servicer.pgraph_fifo_restore_pending,
+                follow_up,
+            )
         {
             // PFIFO failed initial drain while masking and an independent PGRAPH probe
             // succeeded: publish the verified PGRAPH-only servicer state (preserving
@@ -4285,6 +4307,7 @@ impl LiveEngine {
             servicer = probed;
             drained = true;
         }
+        self.pgraph_fifo_restore_pending = servicer.pgraph_fifo_restore_pending;
         if !drained {
             let _ = self.release_or_retain_pfifo_claim_after_mask_fail(claim_seq, false);
             return Err(-5);
@@ -4538,11 +4561,13 @@ impl LiveEngine {
         &mut self,
         pascal_mmu_faults: bool,
         prev_pgraph_ex_deferred: bool,
+        prev_pgraph_fifo_restore_pending: bool,
         follow_up: Option<&mut FatalFaultBatch>,
     ) -> Option<StormGuardedServicer> {
         let mut pgraph_only = StormGuardedServicer::new(PMC_BIT_PGRAPH);
         pgraph_only.pascal_mmu_faults = pascal_mmu_faults;
         pgraph_only.pgraph_ex_deferred = prev_pgraph_ex_deferred;
+        pgraph_only.pgraph_fifo_restore_pending = prev_pgraph_fifo_restore_pending;
         let mut pgraph_out = ServiceOutcome::default();
         let ok = if let Some(batch) = follow_up {
             pgraph_only
@@ -4606,6 +4631,8 @@ impl LiveEngine {
         let mask_ok = StormGuardedServicer::mask_stall(self, MANAGED_STALL_IRQ_MASK).is_ok();
         let mut servicer = StormGuardedServicer::new(MANAGED_STALL_IRQ_MASK)
             .with_pascal_mmu_faults(self.arch_mode.is_pascal());
+        servicer.pgraph_fifo_restore_pending =
+            self.pgraph_fifo_restore_pending || prev_servicer.pgraph_fifo_restore_pending;
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
         let drained = mask_ok
@@ -4613,6 +4640,7 @@ impl LiveEngine {
                 .drain_masked_into_with_sink(self, &mut outcome, batch)
                 .is_ok();
         if !drained {
+            self.pgraph_fifo_restore_pending |= servicer.pgraph_fifo_restore_pending;
             if self.release_or_retain_pfifo_claim_after_mask_fail(claim_seq, false) {
                 let prev_pgraph_healthy = (prev_servicer.active_mask & PMC_BIT_PGRAPH) != 0
                     && (prev_servicer.stuck_mask & PMC_BIT_PGRAPH) == 0;
@@ -4626,6 +4654,7 @@ impl LiveEngine {
                     && let Some(mut probed) = self.probe_pgraph_only_servicer(
                         prev_servicer.pascal_mmu_faults,
                         prev_servicer.pgraph_ex_deferred,
+                        self.pgraph_fifo_restore_pending,
                         Some(batch),
                     )
                 {
@@ -4638,9 +4667,12 @@ impl LiveEngine {
                     probed.total_serviced = prev_servicer
                         .total_serviced
                         .saturating_add(probed.total_serviced);
+                    self.pgraph_fifo_restore_pending = probed.pgraph_fifo_restore_pending;
                     self.irq_servicer = probed;
                 } else {
                     self.irq_servicer.active_mask = 0;
+                    self.irq_servicer.pgraph_fifo_restore_pending =
+                        self.pgraph_fifo_restore_pending;
                     let fail_bits = if can_probe_pgraph {
                         MANAGED_STALL_IRQ_MASK
                     } else if outcome.error_source_mask != 0 {
@@ -4661,6 +4693,7 @@ impl LiveEngine {
             }
             return;
         }
+        self.pgraph_fifo_restore_pending = servicer.pgraph_fifo_restore_pending;
         if (servicer.active_mask & PMC_BIT_PFIFO) == 0 {
             release_pfifo_owner_bit(self.gpu_id, PFIFO_OWNER_IRQ);
         }
@@ -33448,6 +33481,65 @@ mod tests {
             m.pgraph_intr_val = 0;
             m.extra_regs.clear();
         });
+
+        // IRQ bottom-half (`LiveIrqContext::thread_service`) retains pending `0x40_0500`
+        // FIFO restoration across retries and refuses to rearm interrupts while `0x40_0500`
+        // write fails even after `PGRAPH_INTR` already cleared to 0 on attempt 0.
+        {
+            let irq_ctx = pool.engines[0].live_irq_ctx().unwrap();
+            irq_ctx.pci.store(pci, Ordering::Release);
+            irq_ctx.gpu_id.store(gpu_id, Ordering::Release);
+            irq_ctx.active_mask.store(PMC_BIT_PGRAPH, Ordering::Release);
+            irq_ctx.stuck_mask.store(0, Ordering::Release);
+            irq_ctx.pgraph_fifo_restore_pending.store(false, Ordering::Release);
+            irq_ctx.armed.store(true, Ordering::SeqCst);
+            mock.with(|m| {
+                m.pmc_intr_en0 = 0;
+                m.fail_reg_write = Some(0x40_0500);
+                m.extra_regs.clear();
+                m.extra_regs.insert(0x40_0500, 0);
+                m.pgraph_intr_val = 0x200;
+            });
+            let mut irq_batch = FatalFaultBatch::new(gpu_id);
+            let _ = irq_ctx.thread_service(&mut irq_batch);
+            assert_eq!(mock.with(|m| m.pgraph_intr_val), 0);
+            assert!(
+                irq_ctx.pgraph_fifo_restore_pending.load(Ordering::Acquire),
+                "exhausted IRQ retries must retain pending 0x40_0500 FIFO restore"
+            );
+            assert!(
+                !irq_ctx.armed.load(Ordering::SeqCst),
+                "IRQ callback must not rearm interrupts while 0x40_0500 FIFO restore fails"
+            );
+            // Once `0x40_0500` recovers, a follow-up IRQ drain with `PGRAPH_INTR == 0`
+            // finishes the pending FIFO restoration and clears `pgraph_fifo_restore_pending`.
+            irq_ctx.active_mask.store(PMC_BIT_PGRAPH, Ordering::Release);
+            irq_ctx.stuck_mask.store(0, Ordering::Release);
+            irq_ctx.armed.store(true, Ordering::SeqCst);
+            mock.with(|m| {
+                m.fail_reg_write = None;
+                m.pmc_intr_en0 = 0;
+            });
+            let writes_before = mock.with(|m| m.reg_writes.len());
+            let _ = irq_ctx.thread_service(&mut irq_batch);
+            assert!(
+                !irq_ctx.pgraph_fifo_restore_pending.load(Ordering::Acquire),
+                "recovered zero-status IRQ drain must complete pending 0x40_0500 FIFO restore"
+            );
+            assert!(
+                mock.with(|m| {
+                    m.reg_writes[writes_before..]
+                        .iter()
+                        .any(|&(reg, val)| reg == 0x40_0500 && (val & 1) != 0)
+                }),
+                "recovered zero-status IRQ drain must write 0x40_0500 with bit 0 set"
+            );
+            irq_ctx.armed.store(false, Ordering::SeqCst);
+            mock.with(|m| {
+                m.pgraph_intr_val = 0;
+                m.extra_regs.clear();
+            });
+        }
 
         // (4d) `enable_replayable_fault_buffer` rollback performs a device-local hardware
         //      disable without stopping the shared UVM fault poller for other active GPUs.

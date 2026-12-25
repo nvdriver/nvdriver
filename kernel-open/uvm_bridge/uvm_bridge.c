@@ -1336,6 +1336,13 @@ EXPORT_SYMBOL(nvUvmInterfaceGetGpuInfo);
 
 NV_STATUS nvUvmInterfaceServiceDeviceInterruptsRM(uvmGpuDeviceHandle device)
 {
+	int gpu_idx = bridge_handle_map_get(g_bridge_devs, NV_RS_BRIDGE_MAX_DEVS, h2u(device));
+
+	/* Surviving UVM registrations servicing RM interrupts re-validate their cached
+	 * `(uuid, bar0_vaddr)` publication here so a same-BAR0 RM restart resumes polling
+	 * without requiring another setup call or auto-adopting by address alone in poll. */
+	if (gpu_idx >= 0)
+		bridge_gpu_refresh_bar0(gpu_idx);
 	return nv_rs_uvm_iface_service_device_interrupts_rm(h2u(device));
 }
 EXPORT_SYMBOL(nvUvmInterfaceServiceDeviceInterruptsRM);
