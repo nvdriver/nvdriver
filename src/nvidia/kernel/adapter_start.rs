@@ -3420,12 +3420,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             mask_pascal_fault_intr(&mut g);
                             drop(g);
                             drop(reg_res);
-                            let _ = unload_gm107_netlist_fecs(
-                                lease,
-                                pci,
-                                gm107_netlist_booted,
-                                true,
-                            );
                             return Err(err);
                         }
                         drop(g);
