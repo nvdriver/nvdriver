@@ -3859,6 +3859,7 @@ mod tests {
     fn fabric_follows_the_gpc_clock() {
         // The 1x MHz arithmetic of stock: 1290 -> 1225, 1161, 1199 MHz -> 163, 154, 159.
         assert_eq!(fabric_ndiv_for_gpc(172), [163, 154, 159]);
+        assert_eq!(fabric_ndiv_for_gpc(179), [169, 161, 166]); // 95 % of the divider would be 170.
         for gpc in MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV {
             let max = [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV].map(|max| max.min(gpc));
             for (ndiv, max) in fabric_ndiv_for_gpc(gpc).into_iter().zip(max) {
