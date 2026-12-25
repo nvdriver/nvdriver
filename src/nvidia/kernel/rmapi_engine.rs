@@ -4324,7 +4324,21 @@ impl LiveEngine {
         }
         self.pgraph_fifo_restore_pending = fifo_restore_pending;
         if !drained {
-            let _ = self.release_or_retain_pfifo_claim_after_mask_fail(claim_seq, false);
+            let contained = self.release_or_retain_pfifo_claim_after_mask_fail(claim_seq, false);
+            if contained
+                && self.arch_mode.is_pascal()
+                && !pci_is_removed(self.pci)
+                && !self.pgraph_fifo_restore_pending
+            {
+                // On a cold-booted Pascal board with GR gated off in `NV_PMC_ENABLE`
+                // (`0x400100` returns a PRI fault word such as `0xbadf1200`), initial
+                // drain cannot inspect PGRAPH. Once masking and PFIFO release are
+                // confirmed on a present GPU with no pending FIFO restore debt, fall
+                // back to polling just like registration, bind, or arm failure.
+                // SAFETY: `self.pci` is the live adapter token of this engine.
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, outcome.error_source_mask) };
+                return Ok(());
+            }
             return Err(-5);
         }
         let retained_claim_seq = if (servicer.active_mask & PMC_BIT_PFIFO) == 0 {
@@ -32273,6 +32287,49 @@ mod tests {
         mock.with(|m| {
             m.drop_pmc_en_set_bits = 0;
         });
+
+        // (d2) On Pascal, an unreadable PGRAPH register during initial drain (e.g. a cold
+        //      board with GR gated off in `NV_PMC_ENABLE`, where `0x400100` returns a PRI
+        //      fault word like `0xbadf1200`) falls back to polling (`Ok(())`) once stall
+        //      masking and PFIFO release are confirmed on a present GPU with no FIFO restore
+        //      debt, while pending FIFO restore debt, PCI removal, or GV100 still fail closed.
+        mock.with(|m| {
+            m.pgraph_intr_val = 0xbadf_1200;
+        });
+        assert_eq!(pool.arm_runtime_irq(gpu_id), Ok(()));
+        assert!(!pool.engines[0].irq_armed);
+        assert!(pool.engines[0].irq_handle.is_null());
+        assert_eq!(mock.with(|m| m.pmc_intr_en0 & MANAGED_STALL_IRQ_MASK), 0);
+        assert!(pbdma_poll_gate_for_bar0(bar0, true));
+        assert!(pbdma_poll_gate_for_bar0(bar0, false));
+        // Pending PGRAPH FIFO restore debt that cannot clear must not silently fall back to polling.
+        pool.engines[0].pgraph_fifo_restore_pending = true;
+        mock.with(|m| {
+            m.fail_reg_write = Some(0x40_0500);
+        });
+        assert_eq!(pool.arm_runtime_irq(gpu_id), Err(-5));
+        assert!(pool.engines[0].pgraph_fifo_restore_pending);
+        mock.with(|m| {
+            m.fail_reg_write = None;
+        });
+        pool.engines[0].pgraph_fifo_restore_pending = false;
+        // Removed Pascal GPU still fails closed on initial drain error.
+        mock.with(|m| {
+            m.removed = true;
+        });
+        assert_eq!(pool.arm_runtime_irq(gpu_id), Err(-5));
+        mock.with(|m| {
+            m.removed = false;
+        });
+        // GV100 never takes the Pascal unreadable-PGRAPH polling fallback.
+        let saved_arch = pool.engines[0].arch_mode;
+        pool.engines[0].arch_mode = EngineArchMode::VoltaGv100;
+        assert_eq!(pool.arm_runtime_irq(gpu_id), Err(-5));
+        mock.with(|m| {
+            m.pgraph_intr_val = 0;
+        });
+        pool.engines[0].arch_mode = saved_arch;
+
         set_cold_irq_handle(pci, cold_irq);
         unsafe { nv_rs_test_irq_free_raw(pascal_cold) };
 
