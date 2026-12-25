@@ -3853,7 +3853,8 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                     run_rc = int(tail[0]) if tail else None
                 except ValueError:
                     pass
-        summaries = parse_suite_summaries(out)
+        rejected_suites: List[int] = []
+        summaries = parse_suite_summaries(out, rejected=rejected_suites)
         clean_unload = check_clean_unload(out, args.driver)
         rmmod_ok = "NV_RS_VFIO_RMMOD_OK" in out
         booted = "NV_RS_VFIO_BOOT_OK" in out
@@ -3885,6 +3886,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "rmmod_ok": rmmod_ok,
             "clean_unload": clean_unload,
             "suite_result": summaries[-1] if summaries else None,
+            "rejected_suites": rejected_suites,
             "log_sha256": log_digest.hexdigest(),
             "tree_unchanged": tree_unchanged,
             "tree_after": tree_after,

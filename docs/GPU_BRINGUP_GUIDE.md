@@ -133,6 +133,8 @@ The comparator reparses `serial.log`, so duplicate keys in the log can invalidat
 older capture even when `report.json` contains only the last value. Keep the original
 pair and the matching runner and comparator revision for historical offline replay.
 For current results, correct the workload output and capture both runs again.
+In `report.json`, `suite_result` describes the last summary. `rejected_suites` lists
+the zero-based indices of summaries rejected by the parser, including earlier ones.
 
 ---
 

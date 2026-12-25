@@ -3025,6 +3025,18 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertNotIn("-pidfile", vfio.build_qemu_cmd(["0000:01:00.0"], ram_mb=4096, hole64_gb=64, root=Path("/r"),
                                                          extra_args=[], vmlinuz=Path("/k"), initramfs=Path("/i"), cpu="host"))
 
+    def test_later_success_does_not_hide_a_rejected_suite_in_the_report(self) -> None:
+        stub = (
+            "print('NV_RS_VFIO_BOOT_OK')\n"
+            "print('{\"passed\":true,\"n\":0,\"n\":1}')\n"
+            "print('{\"passed\":true}')\n"
+            "print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK')"
+        )
+        rc, report, *_ = self._run(stub=stub)
+        self.assertEqual((rc, report["state"], report["passed"]), (1, "failed", False))
+        self.assertEqual(report["suite_result"], {"passed": True})
+        self.assertEqual(report["rejected_suites"], [0])
+
     def test_qemu_and_guest_exit_codes_decide_failed(self) -> None:
         for tail in ("print('NV_RS_VFIO_RUN_END rc=0'); print('NV_RS_VFIO_RMMOD_OK'); sys.exit(3)",
                      "print('NV_RS_VFIO_RUN_END rc=1'); print('NV_RS_VFIO_RMMOD_OK')",
