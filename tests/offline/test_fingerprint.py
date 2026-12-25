@@ -24,6 +24,26 @@ LOG_B = (
     "cargo fmt\tclippy\t2026-12-18T01:02:03.5Z ##[error]Process completed with exit code 2.\n"
 )
 LOG_OTHER = LOG_A.replace("cannot find value `x`", "mismatched types")
+# shape of the failed job in #2949: tests that pass print the errors they expect, long before the failing test
+# is named, and there are more than 20 of them
+_EXPECTED = "".join(
+    f"offline\ttests\t2026-12-25T17:24:3{i % 10}.1Z python3 -m unittest: error: --{name} must be positive\n"
+    for i, name in enumerate("abcdefghijklmnopqrstuvwxyz"))
+LOG_UNITTEST = _EXPECTED + (
+    "offline\ttests\t2026-12-25T17:25:26.1Z test_other (test_mod.Case.test_other) ... FAIL: 1 mismatch(es)\n"
+    "offline\ttests\t2026-12-25T17:25:26.2Z ERROR: the bridge is built for 580.178.04\n"
+    "offline\ttests\t2026-12-25T17:25:26.3Z ======================================================\n"
+    "offline\ttests\t2026-12-25T17:25:26.4Z FAIL: test_ids (test_mod.Case.test_ids)\n"
+    "offline\ttests\t2026-12-25T17:25:26.5Z AssertionError: False is not true\n"
+    "offline\ttests\t2026-12-25T17:25:26.6Z FAILED (failures=1, skipped=128)\n"
+)
+# shape of the failed job in #2778: the step names the cause, and only make prints the word "error"
+LOG_MAKE = (
+    "cargo\tcheck\t2026-12-25T02:05:26.1Z test result: ok. 70 passed; 0 failed; finished in 0.45s\n"
+    "cargo\tcheck\t2026-12-25T02:05:26.2Z stale: reports/driver-profiles/one.json\n"
+    "cargo\tcheck\t2026-12-25T02:05:26.3Z driver profiles: 4, STALE\n"
+    "cargo\tcheck\t2026-12-25T02:05:26.4Z make: *** [Makefile:84: check] Error 1\n"
+)
 
 
 class Fingerprint(unittest.TestCase):
@@ -41,6 +61,31 @@ class Fingerprint(unittest.TestCase):
     def test_different_job_differs_and_order_does_not_matter(self):
         self.assertNotEqual(fp.fingerprint(LOG_A, ["x"]), fp.fingerprint(LOG_A, ["y"]))
         self.assertEqual(fp.fingerprint(LOG_A, ["x", "y"]), fp.fingerprint(LOG_A, ["y", "x"]))
+
+    def test_the_failing_unittest_is_named_first(self):
+        want = "FAIL: test_ids (test_mod.Case.test_ids)"
+        self.assertEqual(fp.title(LOG_UNITTEST), "Build gate failed on master: " + want)
+        self.assertEqual(fp.excerpt(LOG_UNITTEST).splitlines()[0], want)
+        self.assertIn("AssertionError: False is not true", fp.excerpt(LOG_UNITTEST))
+
+    def test_another_failing_unittest_differs(self):
+        other = LOG_UNITTEST.replace("test_ids", "test_names")
+        self.assertNotEqual(fp.fingerprint(LOG_UNITTEST), fp.fingerprint(other))
+
+    def test_expected_errors_of_passing_tests_do_not_matter(self):
+        fewer = LOG_UNITTEST.replace("error: --a must", "error: --new must")
+        self.assertEqual(fp.fingerprint(LOG_UNITTEST), fp.fingerprint(fewer))
+
+    def test_failing_cargo_test_is_named_first(self):
+        log = "error: unsupported pattern: bogus\ntest gpu::a ... ok\ntest gpu::b ... FAILED\n"
+        self.assertEqual(fp.title(log), "Build gate failed on master: test gpu::b ... FAILED")
+
+    def test_bare_make_error_keeps_the_lines_before_it(self):
+        self.assertIn("driver profiles: 4, STALE", fp.excerpt(LOG_MAKE))
+        self.assertEqual(fp.title(LOG_MAKE),
+                         "Build gate failed on master: stale: reports/driver-profiles/one.json")
+        other = LOG_MAKE.replace("driver profiles: 4, STALE", "hardware tables: STALE")
+        self.assertNotEqual(fp.fingerprint(LOG_MAKE), fp.fingerprint(other))
 
     def test_ok_lines_and_zero_failed_are_not_errors(self):
         log = "test a::error_path ... ok\ntest result: ok. 2 passed; 0 failed\n"
@@ -83,6 +128,14 @@ class Sanitize(unittest.TestCase):
             out = fp.sanitize("log " + s + " end")
             self.assertNotIn(s.split("=")[-1].split(": ")[-1], out, s)
             self.assertIn("[redacted]", out, s)
+
+    def test_long_test_names_are_not_redacted(self):
+        name = "test_clock_store_with_non_pie_compiler_default"
+        self.assertEqual(fp.sanitize(f"FAIL: {name} (a.B.{name})"), f"FAIL: {name} (a.B.{name})")
+        for blob in ("a1b2c3d4e5" * 4, "abcdefghijklmnopqrst_" * 3, name + "/" + "Q" * 8, name.upper(),
+                     "x_y_z_" + "a1b2c3d4e5" * 4):
+            with self.subTest(blob=blob):
+                self.assertEqual(fp.sanitize(blob), "[redacted]")
 
     def test_quoted_json_keys_are_redacted(self):
         for line, secret in (('{"password": "hunter two"}', "hunter"),

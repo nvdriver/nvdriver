@@ -37,6 +37,11 @@ ERROR_LINE = re.compile(
 NOT_ERROR = re.compile(
     r"(?i)(\b0 failed\b|\.\.\. ok$|extraheader|includeIf|orphan process|(?<![\w,.])0+ errors?\b"
     r"|^##\[error\]Process completed with exit code \d+\.?$)")  # runner status, says nothing about the cause
+# Lines that name what failed: a unittest heading, a cargo test, a rustc error code. A passing test may print
+# the error text it expects, so these decide when the log has any.
+NAMED_FAILURE = re.compile(r"^((FAIL|ERROR): \w+ \(|test \S+ \.\.\. FAILED$|error\[E\d+\])")
+MAKE_ERROR = re.compile(r"^make(\[\d+\])?: \*\*\* ")
+MAKE_CONTEXT = 3  # lines kept before a make error, which itself names only the target
 
 SECRETS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*", re.S),
@@ -46,7 +51,9 @@ SECRETS = [
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"),
     # key = value, key: value and JSON "key": "value" (a quoted value may hold spaces)
     re.compile(r"""(?i)(\w*(?:token|secret|passw(?:or)?d|api[_-]?key|authorization))(["']?\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)"""),
-    re.compile(r"[A-Za-z0-9+/_=-]{40,}"),  # any long opaque blob, hashes included
+    # any long opaque blob, hashes included, but not a snake_case name such as a long test name
+    re.compile(r"(?<![A-Za-z0-9+/_=-])(?![a-z][a-z0-9]{0,15}(?:_[a-z0-9]{1,16}){3,}(?![A-Za-z0-9+/_=-]))"
+               r"[A-Za-z0-9+/_=-]{40,}"),
 ]
 
 SHA = re.compile(r"\b[0-9a-f]{7,64}\b")  # also digit-free ones such as deadbee
@@ -83,16 +90,21 @@ def normalize(line: str) -> str:
 
 
 def error_lines(log: str) -> list[str]:
-    out = []
-    for raw in log.splitlines():
-        line = clean_line(raw)
-        if line and ERROR_LINE.search(line) and not NOT_ERROR.search(line):
-            out.append(line)
-    return out
+    """The error lines of a log, those that name the failure first."""
+    lines = [c for c in map(clean_line, log.splitlines()) if c]
+    keep: set[int] = set()
+    for i, line in enumerate(lines):
+        if ERROR_LINE.search(line) and not NOT_ERROR.search(line):
+            if MAKE_ERROR.search(line):
+                keep.update(j for j in range(max(0, i - MAKE_CONTEXT), i) if not NOT_ERROR.search(lines[j]))
+            keep.add(i)
+    out = [lines[i] for i in sorted(keep)]
+    return sorted(out, key=lambda x: not NAMED_FAILURE.search(x))  # stable: log order within each group
 
 
 def fingerprint(log: str, jobs: list[str] | None = None) -> str:
     lines = error_lines(log) or [clean_line(x) for x in log.splitlines() if x.strip()][-10:]
+    lines = [x for x in lines if NAMED_FAILURE.search(x)] or lines
     norm = sorted({normalize(x) for x in lines})[:20]
     text = "\n".join(norm) + "|" + "|".join(sorted(jobs or []))
     return hashlib.sha256(text.encode()).hexdigest()[:16]
