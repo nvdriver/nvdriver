@@ -522,6 +522,48 @@ mod tests {
             live_core_clocks_khz(|reg| lookup(&div2_syspll, reg)).sys_khz,
             Some(459_000)
         );
+        // Unlocked SYSPLL (bit 17 clear) must yield None.
+        assert_eq!(
+            live_core_clocks_khz(|reg| {
+                if reg == SYS2CLK.pll_cfg {
+                    Some(0x0001_0005)
+                } else {
+                    lookup(&k2200_p0, reg)
+                }
+            })
+            .sys_khz,
+            None
+        );
+        // Bypassed SYSPLL (bit 1 set) must yield None.
+        assert_eq!(
+            live_core_clocks_khz(|reg| {
+                if reg == SYS2CLK.pll_cfg {
+                    Some(0x0003_0007)
+                } else {
+                    lookup(&k2200_p0, reg)
+                }
+            })
+            .sys_khz,
+            None
+        );
+        // Mid-read switch on SYS2CLK alt_src must yield None.
+        let mut alt_reads = 0usize;
+        assert_eq!(
+            live_core_clocks_khz(|reg| {
+                if reg == SYS2CLK.alt_src {
+                    alt_reads += 1;
+                    Some(if alt_reads >= 2 {
+                        0x6000_0003
+                    } else {
+                        0x6000_0103
+                    })
+                } else {
+                    lookup(&k2200_p0, reg)
+                }
+            })
+            .sys_khz,
+            None
+        );
     }
 
     #[test]
