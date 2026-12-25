@@ -892,6 +892,7 @@ class VfioParityDiffTests(unittest.TestCase):
                 + f"{vdiff.HWMON_START}\nnvdriver:temp1_input=41000\n{vdiff.HWMON_END}\nNV_PARITY_HWMON_TIMEOUTS=0\n")
         ok = {"state": "passed", "passed": True}
         for name, tail, want in (("all true", '{"passed": true}\n{"passed": true}\n', True),
+                                 ("guest metadata", '{"passed": true, "parse_error": "none"}\n', True),
                                  ("false then true", '{"passed": false}\n{"passed": true}\n', False),
                                  ("null", '{"passed": null}\n', False)):
             with self.subTest(name):
@@ -958,7 +959,10 @@ class VfioParityDiffTests(unittest.TestCase):
             report = json.loads((p / "out/parity.json").read_text())
             self.assertFalse(report["passed"])
             self.assertEqual(report["state"], "failed")
-            self.assertEqual(report["strict_diffs"], [])  # Both arms have the same failed suite.
+            self.assertEqual(report["strict_diffs"], [
+                {"field": f"workload_evidence.{arm}.suite_jsons[0]", "problem": "invalid suite JSON"}
+                for arm in ("stock", "rust")
+            ])
 
     def test_compare_only_cli_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:

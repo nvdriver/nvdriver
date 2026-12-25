@@ -128,10 +128,11 @@ A run that passes argument checking writes into its own directory, `/var/tmp/nv-
 
 **Replaying archived VFIO runs.** `vfio_parity_diff.py --compare-only` accepts up to 128
 nested JSON objects or arrays in `report.json`. The report itself uses one level, leaving
-127 for a suite summary. Older captures with deeper summaries need the matching historical
-comparator and runner for offline replay. Archive their revision with the original
-`report.json` and `serial.log` pair: the comparator also parses the log. To compare with
-the current tools, shorten the nesting in the workload and capture both runs again.
+127 for a suite summary. Suite JSON must also use unique keys and finite numbers.
+The comparator reparses `serial.log`, so duplicate keys in the log can invalidate an
+older capture even when `report.json` contains only the last value. Keep the original
+pair and the matching runner and comparator revision for historical offline replay.
+For current results, correct the workload output and capture both runs again.
 
 ---
 

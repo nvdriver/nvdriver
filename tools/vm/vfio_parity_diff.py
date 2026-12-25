@@ -173,7 +173,8 @@ def parse_hwmon_block(block: str) -> dict[str, dict[str, str]]:
 def parse_workload_summary(log_text: str) -> dict[str, Any]:
     """Extract JSON suite results and PASS/FAIL/SKIP status lines from a guest serial log."""
     rvg = _rvg()
-    suite_jsons = rvg.parse_suite_summaries(log_text)
+    rejected: list[int] = []
+    suite_jsons = rvg.parse_suite_summaries(log_text, rejected=rejected)
     suite_json = suite_jsons[-1] if suite_jsons else None
     checks: dict[str, dict[str, str]] = {}
     occurrences: dict[str, int] = {}
@@ -205,6 +206,7 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
     return {
         "suite_json": suite_json,
         "suite_jsons": suite_jsons,
+        "rejected_suites": rejected,
         # Any retained summary with passed=false fails parity (a later suite must not hide it).
         "suite_failed": not rvg.suites_passed(suite_jsons),
         "checks": checks,
@@ -794,6 +796,10 @@ def compare_artifacts(
         for arm, wl in (("stock", stock_wl), ("rust", rust_wl))
         if not _exercised(wl)
     ]
+    for arm, wl in (("stock", stock_wl), ("rust", rust_wl)):
+        for index in wl["rejected_suites"]:
+            evidence_strict.append({"field": f"workload_evidence.{arm}.suite_jsons[{index}]",
+                                    "problem": "invalid suite JSON"})
 
     stock_gpu_hw, rust_gpu_hw = _gpu_hwmon(stock_hwmon), _gpu_hwmon(rust_hwmon)
     if stock_gpu_hw and rust_gpu_hw:

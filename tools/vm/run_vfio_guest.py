@@ -1815,41 +1815,36 @@ def serial_lines(text: str) -> List[str]:
     return re.split(r"[\r\n]+", text)
 
 
-def parse_suite_summaries(text: str) -> List[Dict[str, Any]]:
+def parse_suite_summaries(text: str, *, rejected: Optional[List[int]] = None) -> List[Dict[str, Any]]:
     """Every `{...}` line of `text` that parses as a strict JSON object with a `passed` key, in order.
 
     Lines that look like suite JSON summaries (starting with `{` and containing a `"passed"` key,
     even when escaped such as `"pa\\u0073sed"`) but fail strict JSON decoding (e.g. truncated JSON,
     `NaN`/`Infinity`, non-finite float, or excessive nesting) are recorded as explicit failure
     entries (`passed: False`) so malformed summaries always fail closed rather than being silently
-    dropped.
+    dropped. Record their indices separately: valid guest objects can also contain `parse_error`.
     """
     found: List[Dict[str, Any]] = []
     for line in serial_lines(text):
         t = line.strip()
         if not t.startswith("{"):
             continue
-        if not t.endswith("}"):
-            if _looks_like_suite_summary_line(t):
-                found.append({
-                    "passed": False,
-                    "parse_error": "truncated suite JSON summary",
-                    "raw_line": t[:200],
-                })
-            continue
-        try:
-            # The runner embeds the summary under the report's suite_result key.
-            obj = strict_json_loads(t, outer_depth=1)
-        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
-            if _looks_like_suite_summary_line(t):
-                found.append({
-                    "passed": False,
-                    "parse_error": f"{type(exc).__name__}: {exc}",
-                    "raw_line": t[:200],
-                })
-            continue
-        if isinstance(obj, dict) and "passed" in obj:
-            found.append(obj)
+        if t.endswith("}"):
+            try:
+                # The runner embeds the summary under the report's suite_result key.
+                obj = strict_json_loads(t, outer_depth=1)
+            except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+                reason = f"{type(exc).__name__}: {exc}"
+            else:
+                if isinstance(obj, dict) and "passed" in obj:
+                    found.append(obj)
+                continue
+        else:
+            reason = "truncated suite JSON summary"
+        if _looks_like_suite_summary_line(t):
+            if rejected is not None:
+                rejected.append(len(found))
+            found.append({"passed": False, "parse_error": reason, "raw_line": t[:200]})
     return found
 
 
