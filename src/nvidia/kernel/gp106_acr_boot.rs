@@ -460,6 +460,32 @@ fn wait_falcon_halt_io<R: RegisterIo>(
     Ok((max_iters, cpuctl, irqstat, false))
 }
 
+#[inline]
+fn is_pri_fault_word(w: u32) -> bool {
+    w == u32::MAX || (w & 0xfff0_0000) == 0xbad0_0000
+}
+
+#[inline]
+fn is_valid_sctl_ls_ready(word: Result<u32, i32>) -> bool {
+    match word {
+        Ok(w) if !is_pri_fault_word(w) => (w & 1) != 0,
+        _ => false,
+    }
+}
+
+#[inline(never)]
+fn wait_falcon_scrub(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
+    for _ in 0..20_000 {
+        let dmactl = guard.read(base + 0x10c)?;
+        if !is_pri_fault_word(dmactl) && (dmactl & 0x6) == 0 {
+            return Ok(());
+        }
+        // SAFETY: bounded 1 us poll delay for Falcon IMEM/DMEM scrub completion.
+        unsafe { nv_rs_os_busy_us(1) };
+    }
+    Err(-110)
+}
+
 #[inline(never)]
 fn reset_falcon_engctl(
     guard: &mut LockedGpuRegisters,
@@ -471,14 +497,7 @@ fn reset_falcon_engctl(
     // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond busy wait with no pointer args.
     unsafe { nv_rs_os_busy_us(pulse_us) };
     guard.write(base + 0x3c0, ctl & !1)?;
-    for _ in 0..20_000 {
-        if (guard.read(base + 0x10c)? & 0x6) == 0 {
-            break;
-        }
-        // SAFETY: bounded 1 us poll delay for Falcon IMEM/DMEM scrub completion.
-        unsafe { nv_rs_os_busy_us(1) };
-    }
-    Ok(())
+    wait_falcon_scrub(guard, base)
 }
 
 #[inline(never)]
@@ -921,13 +940,7 @@ fn run_nvdec_vpr_scrubber(
     // SAFETY: bounded 5 us post-reset settle delay.
     unsafe { nv_rs_os_busy_us(5) };
 
-    for _ in 0..20_000 {
-        if (guard.read(NVDEC_BASE + 0x10c)? & 0x6) == 0 {
-            break;
-        }
-        // SAFETY: bounded 1 us scrub poll delay.
-        unsafe { nv_rs_os_busy_us(1) };
-    }
+    wait_falcon_scrub(guard, NVDEC_BASE)?;
 
     guard.write(NVDEC_BASE + 0x14, u32::MAX)?;
     guard.write(NVDEC_BASE + 0x4, u32::MAX)?;
@@ -956,7 +969,7 @@ fn run_nvdec_vpr_scrubber(
         guard.write(NVDEC_BASE + 0x100, 0x2)?;
     }
 
-    let (elapsed_10us, cpuctl, irqstat, _) = {
+    let (elapsed_10us, cpuctl, irqstat, halted) = {
         let mut io = LockedIo { guard };
         wait_falcon_halt_io(&mut io, NVDEC_BASE, 350_000, || {
             // SAFETY: bounded 10 us poll delay while NVDEC scrubs VPR.
@@ -965,9 +978,9 @@ fn run_nvdec_vpr_scrubber(
     };
     let mb0 = guard.read(NVDEC_BASE + 0x40).unwrap_or(u32::MAX);
     let mb1 = guard.read(NVDEC_BASE + 0x44).unwrap_or(u32::MAX);
-    let sctl = guard.read(NVDEC_BASE + 0x240).unwrap_or(u32::MAX);
+    let sctl = guard.read(NVDEC_BASE + 0x240);
     let _ = guard.write(NVDEC_BASE + 0x4, 0x10);
-    if (sctl & 0x2) != 0 {
+    if sctl.is_ok_and(|w| !is_pri_fault_word(w) && (w & 0x2) != 0) {
         let pmc_now = guard.read(PMC_ENABLE).unwrap_or(pmc);
         let _ = guard.write(PMC_ENABLE, pmc_now & !PMC_ENABLE_NVDEC);
         let _ = guard.read(PMC_ENABLE);
@@ -980,15 +993,22 @@ fn run_nvdec_vpr_scrubber(
     let _ = guard.write(VPR_INDEX_REG, 2);
     let vpr_after = guard.read(VPR_INDEX_REG).unwrap_or(u32::MAX);
     let _ = guard.write(WPR_INDEX_REG, 4);
-    let wpr2_after = guard.read(WPR_INDEX_REG).unwrap_or(u32::MAX);
+    let wpr2_lo_after = guard.read(WPR_INDEX_REG).unwrap_or(u32::MAX);
+    let _ = guard.write(WPR_INDEX_REG, 5);
+    let wpr2_hi_after = guard.read(WPR_INDEX_REG).unwrap_or(u32::MAX);
     notes.note(0x4c47_0160, elapsed_10us);
     notes.note(0x4c47_0161, mb0);
     notes.note(0x4c47_0162, mb1);
     notes.note(0x4c47_0163, cpuctl);
     notes.note(0x4c47_0164, irqstat);
     notes.note(0x4c47_0165, vpr_after);
-    notes.note(0x4c47_0166, wpr2_after);
-    Ok((vpr_after & 0x10) == 0)
+    notes.note(0x4c47_0166, wpr2_lo_after);
+    let scrubbed = halted
+        && !is_pri_fault_word(vpr_after)
+        && !is_pri_fault_word(wpr2_lo_after)
+        && !is_pri_fault_word(wpr2_hi_after)
+        && !vpr_scrub_needed(vpr_after, wpr2_lo_after >> 4, wpr2_hi_after >> 4);
+    Ok(scrubbed)
 }
 
 /// Runs `nvidia/gp106/acr/ucode_unload.bin` on `PMU_BASE (0x10a000)` when a previous load
@@ -1001,14 +1021,14 @@ fn run_pmu_hs_acr_unload(
     let notes = Notes(guard.pci_token());
     let pre_wpr1 = {
         let mut io = LockedIo { guard };
-        acr_wpr_region::read_region(&mut io, 1).ok().and_then(Result::ok)
+        acr_wpr_region::read_region(&mut io, 1)
+            .map_err(|_| -5)?
+            .map_err(|_| -5)?
     };
-    let Some(r) = pre_wpr1.filter(|&r| !is_wpr_unlocked(r)) else {
+    if is_wpr_unlocked(pre_wpr1) {
         return Ok(());
-    };
-    let Some(blob) = unload_blob else {
-        return Ok(());
-    };
+    }
+    let blob = unload_blob.ok_or(-2)?;
     let debug_fuse = (guard.read(hs::REG_10AC08)? >> 20) & 1 != 0;
     let (img_buf, layout) = prepare_hs_bin(blob, debug_fuse)?;
 
@@ -1030,24 +1050,36 @@ fn run_pmu_hs_acr_unload(
     guard.write(PMU_BASE + 0x104, 0)?;
     guard.write(PMU_BASE + 0x100, 0x2)?;
 
-    {
+    let (_, _, _, halted) = {
         let mut io = LockedIo { guard };
-        let _ = wait_falcon_halt_io(&mut io, PMU_BASE, 200_000, || {
+        wait_falcon_halt_io(&mut io, PMU_BASE, 200_000, || {
             // SAFETY: bounded 1 us poll delay for PMU HS ACR unload halt.
             unsafe { nv_rs_os_busy_us(1) };
-        })?;
-    }
-    let mb0 = guard.read(PMU_BASE + 0x40).unwrap_or(u32::MAX);
+        })?
+    };
+    let mb0_res = guard.read(PMU_BASE + 0x40);
     let mb1 = guard.read(PMU_BASE + 0x44).unwrap_or(u32::MAX);
     let _ = guard.write(PMU_BASE + 0x4, 0x10);
     let post_wpr1 = {
         let mut io = LockedIo { guard };
         acr_wpr_region::read_region(&mut io, 1).ok().and_then(Result::ok)
     };
-    notes.note(0x4c47_0268, mb0);
+    notes.note(0x4c47_0268, mb0_res.unwrap_or(u32::MAX));
     notes.note(0x4c47_0269, mb1);
     notes.note(0x4c47_026a, post_wpr1.map_or(0, |p| (p.start >> 8) as u32));
-    notes.note(0x4c47_026b, (r.end >> 8) as u32);
+    notes.note(0x4c47_026b, (pre_wpr1.end >> 8) as u32);
+    if !halted {
+        return Err(-110);
+    }
+    if mb0_res != Ok(0) {
+        return Err(-5);
+    }
+    let Some(post) = post_wpr1 else {
+        return Err(-5);
+    };
+    if !is_wpr_unlocked(post) {
+        return Err(-5);
+    }
     Ok(())
 }
 
@@ -1067,29 +1099,36 @@ fn run_sec2_hs_acr(
     let use_580_acr = has_pmu && pack.is_some_and(gp106_acr::records_present);
     let attributes = if use_580_acr { wpr_attrs } else { [0xfu32, 0xcu32] };
 
-    // Short-circuit if WPR1 is already locked to the exact target primary region.
-    let pre_wpr1 = {
+    // Short-circuit only when full region verification passes (exact target WPR1 AND empty WPR2).
+    let (pre_wpr1, pre_verify) = {
         let mut io = LockedIo { guard };
-        acr_wpr_region::read_region(&mut io, 1).ok().and_then(Result::ok)
+        let r1 = acr_wpr_region::read_region(&mut io, 1).ok().and_then(Result::ok);
+        let st = gp106_acr_verify::check_regions(
+            &mut io,
+            WprExpectation {
+                primary: wpr_primary,
+                allocation_bytes: alloc_bytes,
+                write_mask: attributes[1],
+            },
+        )
+        .unwrap_or(NvStatus(0xffff));
+        (r1, st)
     };
     if let Some(r) = pre_wpr1 {
         notes.note(0x4c47_0114, (r.start >> 8) as u32);
-        if r.start == wpr_primary
-            && r.end == wpr_primary + u64::from(alloc_bytes) - 1
-            && r.fourth == attributes[1]
-        {
-            let pmu_ls_ready = (guard.read(PMU_BASE + 0x240).unwrap_or(0) & 1) != 0;
-            let sec2_ls_ready = (guard.read(SEC2_BASE + 0x240).unwrap_or(0) & 1) != 0;
-            return Ok(Stage1Result {
-                wpr_primary,
-                alloc_bytes,
-                mailbox0: 0,
-                wpr1_locked: true,
-                has_pmu,
-                pmu_ls_ready,
-                sec2_ls_ready,
-            });
-        }
+    }
+    if pre_verify == NvStatus::OK {
+        let pmu_ls_ready = is_valid_sctl_ls_ready(guard.read(PMU_BASE + 0x240));
+        let sec2_ls_ready = is_valid_sctl_ls_ready(guard.read(SEC2_BASE + 0x240));
+        return Ok(Stage1Result {
+            wpr_primary,
+            alloc_bytes,
+            mailbox0: 0,
+            wpr1_locked: true,
+            has_pmu,
+            pmu_ls_ready,
+            sec2_ls_ready,
+        });
     }
 
     let debug_fuse = (guard.read(hs::REG_10AC08)? >> 20) & 1 != 0;
@@ -1217,7 +1256,8 @@ fn run_sec2_hs_acr(
         gp106_acr_verify::check_mailbox(&mut io).unwrap_or((NvStatus(0xffff), Default::default()))
     };
     let exci = guard.read(SEC2_BASE + 0xd0).unwrap_or(u32::MAX);
-    let sec2_sctl = guard.read(SEC2_BASE + 0x240).unwrap_or(u32::MAX);
+    let sec2_sctl_res = guard.read(SEC2_BASE + 0x240);
+    let sec2_sctl = sec2_sctl_res.unwrap_or(u32::MAX);
 
     let (wpr1, wpr2, wpr_verify) = {
         let mut io = LockedIo { guard };
@@ -1236,11 +1276,12 @@ fn run_sec2_hs_acr(
     };
     let fecs_sctl = guard.read(FECS_BASE + 0x240).unwrap_or(u32::MAX);
     let gpccs_sctl = guard.read(GPCCS_BASE + 0x240).unwrap_or(u32::MAX);
-    let pmu_sctl = guard.read(PMU_BASE + 0x240).unwrap_or(u32::MAX);
+    let pmu_sctl_res = guard.read(PMU_BASE + 0x240);
+    let pmu_sctl = pmu_sctl_res.unwrap_or(u32::MAX);
 
     // If SEC2 remained in HS mode after locking WPR1 & authenticating PMU/GR,
     // reset SEC2 so it is not left wedged (WPR1 and PMU LS stay intact).
-    if (sec2_sctl & 0x2) != 0 {
+    if sec2_sctl_res.is_ok_and(|w| !is_pri_fault_word(w) && (w & 0x2) != 0) {
         let _ = reset_falcon_engctl(guard, SEC2_BASE, 5);
     }
 
@@ -1263,20 +1304,15 @@ fn run_sec2_hs_acr(
     }
     notes.note(0x4c47_0274, pmu_sctl);
 
-    let wpr1_locked = wpr_verify == NvStatus::OK
-        || wpr1.is_some_and(|r| {
-            r.start == wpr_primary
-                && r.end == wpr_primary + u64::from(alloc_bytes) - 1
-                && r.fourth == attributes[1]
-        });
-    let pmu_ls_ready = wpr1_locked && (pmu_sctl & 1) != 0;
-    let sec2_ls_ready = wpr1_locked && (sec2_sctl & 1) != 0;
-    let ok = (mb_status == NvStatus::OK && wpr1_locked) || pmu_ls_ready || sec2_ls_ready;
+    let wpr1_locked = wpr_verify == NvStatus::OK;
+    let ok = mb_status == NvStatus::OK && wpr1_locked;
+    let pmu_ls_ready = ok && is_valid_sctl_ls_ready(pmu_sctl_res);
+    let sec2_ls_ready = ok && is_valid_sctl_ls_ready(sec2_sctl_res);
     Ok(Stage1Result {
         wpr_primary,
         alloc_bytes,
         mailbox0: mb.first,
-        wpr1_locked: ok && wpr1_locked,
+        wpr1_locked: ok,
         has_pmu,
         pmu_ls_ready,
         sec2_ls_ready,
@@ -1285,7 +1321,8 @@ fn run_sec2_hs_acr(
 
 /// Execute Stage 1 GP106 pre-WPR1 prep, WPR1 composition/upload, and SEC2 HS ACR boot.
 ///
-/// Returns `Ok(None)` if `vram_bytes` is too small to reserve WPR1/shadow below VRAM top.
+/// Returns `Ok(None)` if `vram_bytes` is too small to reserve WPR1/shadow below VRAM top
+/// or if required NVDEC VPR/WPR2 scrubbing did not complete.
 #[inline(never)]
 pub(crate) fn run_stage1_acr(
     guard: &mut LockedGpuRegisters,
@@ -1309,8 +1346,10 @@ pub(crate) fn run_stage1_acr(
         return Ok(None);
     }
 
-    let _ = run_nvdec_vpr_scrubber(guard, fw.opt_bytes(FW_NVDEC_SCRUBBER))?;
-    let _ = run_pmu_hs_acr_unload(guard, fw.opt_bytes(FW_ACR_UNLOAD))?;
+    if !run_nvdec_vpr_scrubber(guard, fw.opt_bytes(FW_NVDEC_SCRUBBER))? {
+        return Ok(None);
+    }
+    run_pmu_hs_acr_unload(guard, fw.opt_bytes(FW_ACR_UNLOAD))?;
 
     let legacy_pack = legacy_fw.as_ref().ok().and_then(|loaded| loaded.pack().ok());
     let runtime_pack = gp104_runtime_fw
@@ -1638,5 +1677,17 @@ mod tests {
             idx::u32(hs_buf.as_slice(), desc_off + 0x38),
             (wpr_shadow >> 8) as u32
         );
+    }
+
+    #[test]
+    fn sctl_ls_ready_rejects_errors_and_pri_fault_words() {
+        assert!(!is_valid_sctl_ls_ready(Err(-5)));
+        assert!(!is_valid_sctl_ls_ready(Ok(u32::MAX)));
+        assert!(!is_valid_sctl_ls_ready(Ok(0xbad0_0001)));
+        assert!(!is_valid_sctl_ls_ready(Ok(0xbadf_5001)));
+        assert!(!is_valid_sctl_ls_ready(Ok(0x0000_0000)));
+        assert!(!is_valid_sctl_ls_ready(Ok(0x0000_0002)));
+        assert!(is_valid_sctl_ls_ready(Ok(0x0000_0001)));
+        assert!(is_valid_sctl_ls_ready(Ok(0x0000_0003)));
     }
 }
