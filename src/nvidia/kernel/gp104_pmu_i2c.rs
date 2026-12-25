@@ -821,6 +821,7 @@ fn reconcile_non_wpr_under_guard(guard: &mut LockedGpuRegisters) -> Result<(), i
         rec.set_pmu_unresolved(false);
         guard.set_gp104_pmu_i2c_recovery(rec);
     }
+    crate::gp106_acr_boot::reconcile_stage1_sec2_under_guard(guard)?;
     Ok(())
 }
 

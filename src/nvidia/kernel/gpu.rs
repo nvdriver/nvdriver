@@ -100,43 +100,46 @@ pub(crate) struct Gp104PmuI2cRecovery {
     pramin_restore: u64,
     sec2_saved_irq: u32,
     sec2_completion: u32,
-    flags: u16,
+    flags: u32,
 }
 
 impl Gp104PmuI2cRecovery {
-    const WPR_UNRESOLVED: u16 = 1 << 0;
-    const PMU_UNRESOLVED: u16 = 1 << 1;
-    const PRAMIN_VALID: u16 = 1 << 2;
-    const SEC2_PRESENT: u16 = 1 << 3;
-    const SEC2_SUBMITTED: u16 = 1 << 4;
-    const SEC2_RUNNING: u16 = 1 << 5;
-    const SEC2_MAPPED: u16 = 1 << 6;
-    const SEC2_PINNED: u16 = 1 << 7;
-    const SEC2_SPACE: u16 = 1 << 8;
-    const SEC2_INSTANCE: u16 = 1 << 9;
-    const SEC2_IRQ_RESTORED: u16 = 1 << 10;
-    const SEC2_HAS_SAVED_IRQ: u16 = 1 << 11;
-    const SEC2_HAS_COMPLETION: u16 = 1 << 12;
+    const WPR_UNRESOLVED: u32 = 1 << 0;
+    const PMU_UNRESOLVED: u32 = 1 << 1;
+    const PRAMIN_VALID: u32 = 1 << 2;
+    const SEC2_PRESENT: u32 = 1 << 3;
+    const SEC2_SUBMITTED: u32 = 1 << 4;
+    const SEC2_RUNNING: u32 = 1 << 5;
+    const SEC2_MAPPED: u32 = 1 << 6;
+    const SEC2_PINNED: u32 = 1 << 7;
+    const SEC2_SPACE: u32 = 1 << 8;
+    const SEC2_INSTANCE: u32 = 1 << 9;
+    const SEC2_IRQ_RESTORED: u32 = 1 << 10;
+    const SEC2_HAS_SAVED_IRQ: u32 = 1 << 11;
+    const SEC2_HAS_COMPLETION: u32 = 1 << 12;
     /// This driver acquired WPR1 and has not yet confirmed its release. A locked
     /// WPR1 without this flag belongs to someone else (e.g. a pre-existing or
     /// foreign owner) and must never be torn down by this driver.
-    const WPR_OWNED: u16 = 1 << 13;
+    const WPR_OWNED: u32 = 1 << 13;
     /// The recovery work was recorded before this binding observed POST complete
     /// (or with an unknown baseline). A later clear `REG_DEVINIT_COMPLETED` bit
     /// alone is then not evidence that a reset occurred after the recorded
     /// work, so verified-reset retirement must leave the record for cleanup.
-    const RESET_EVIDENCE_REQUIRED: u16 = 1 << 14;
+    const RESET_EVIDENCE_REQUIRED: u32 = 1 << 14;
     /// A cold-POST or ACR-unload DMA context is still retained on this binding
     /// and has not yet been drained by `close_dma()`.
-    const DMA_RETAINED: u16 = 1 << 15;
+    const DMA_RETAINED: u32 = 1 << 15;
+    /// GP106 Stage 1 started SEC2 HS ACR and has not yet confirmed SEC2 halted
+    /// and exited HS mode. Blocks any WPR1 unload until SEC2 stop is confirmed.
+    const STAGE1_SEC2_UNRESOLVED: u32 = 1 << 16;
 
     #[inline(always)]
-    const fn flag(self, bit: u16) -> bool {
+    const fn flag(self, bit: u32) -> bool {
         self.flags & bit != 0
     }
 
     #[inline(always)]
-    fn set_flag(&mut self, bit: u16, value: bool) {
+    fn set_flag(&mut self, bit: u32, value: bool) {
         if value {
             self.flags |= bit;
         } else {
@@ -151,7 +154,8 @@ impl Gp104PmuI2cRecovery {
                 | Self::PMU_UNRESOLVED
                 | Self::PRAMIN_VALID
                 | Self::SEC2_PRESENT
-                | Self::DMA_RETAINED)
+                | Self::DMA_RETAINED
+                | Self::STAGE1_SEC2_UNRESOLVED)
             == 0
     }
 
@@ -205,6 +209,14 @@ impl Gp104PmuI2cRecovery {
 
     pub(crate) fn set_pmu_unresolved(&mut self, value: bool) {
         self.set_flag(Self::PMU_UNRESOLVED, value);
+    }
+
+    pub(crate) const fn stage1_sec2_unresolved(self) -> bool {
+        self.flag(Self::STAGE1_SEC2_UNRESOLVED)
+    }
+
+    pub(crate) fn set_stage1_sec2_unresolved(&mut self, value: bool) {
+        self.set_flag(Self::STAGE1_SEC2_UNRESOLVED, value);
     }
 
     pub(crate) const fn pramin_restore(self) -> Option<u64> {
@@ -290,7 +302,7 @@ impl Gp104PmuI2cRecovery {
 
     pub(crate) fn merge_from(&mut self, extra: Self) {
         if !self.has_sec2_state() && extra.has_sec2_state() {
-            const SEC2_MASK: u16 = Gp104PmuI2cRecovery::SEC2_PRESENT
+            const SEC2_MASK: u32 = Gp104PmuI2cRecovery::SEC2_PRESENT
                 | Gp104PmuI2cRecovery::SEC2_SUBMITTED
                 | Gp104PmuI2cRecovery::SEC2_RUNNING
                 | Gp104PmuI2cRecovery::SEC2_MAPPED
@@ -310,7 +322,8 @@ impl Gp104PmuI2cRecovery {
                 | Self::WPR_OWNED
                 | Self::PMU_UNRESOLVED
                 | Self::RESET_EVIDENCE_REQUIRED
-                | Self::DMA_RETAINED);
+                | Self::DMA_RETAINED
+                | Self::STAGE1_SEC2_UNRESOLVED);
         if !self.flag(Self::PRAMIN_VALID) && extra.flag(Self::PRAMIN_VALID) {
             self.pramin_restore = extra.pramin_restore;
             self.set_flag(Self::PRAMIN_VALID, true);

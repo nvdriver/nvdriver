@@ -1674,11 +1674,13 @@ fn run_sec2_hs_acr(
         guard.write(SEC2_EMEMD0, 0).map_err(Stage1Error::stopped)?;
     }
 
-    // Record WPR1 ownership before starting SEC2 HS ACR so any subsequent failure
-    // or teardown path retires or retains the WPR1 obligation instead of orphaning it.
+    // Record WPR1 ownership and unconfirmed SEC2 execution before starting SEC2 HS ACR
+    // so any subsequent failure or teardown path retains both obligations until SEC2
+    // halt + HS exit and WPR1 release are confirmed.
     {
         let mut rec = guard.gp104_pmu_i2c_recovery();
         rec.set_wpr_obligation(true);
+        rec.set_stage1_sec2_unresolved(true);
         guard.set_gp104_pmu_i2c_recovery(rec);
     }
     load_and_start_hs_falcon(guard, SEC2_BASE, img_bytes, layout)
@@ -1745,6 +1747,11 @@ fn run_sec2_hs_acr(
         Err(_) => sec2_sctl_res,
     };
     let sec2_reset_err = sec2_reset_res.err();
+    if halted && sec2_reset_err.is_none() {
+        let mut rec = guard.gp104_pmu_i2c_recovery();
+        rec.set_stage1_sec2_unresolved(false);
+        guard.set_gp104_pmu_i2c_recovery(rec);
+    }
 
     notes.note(0x4c47_0120, mb.first);
     notes.note(0x4c47_0121, mb.second);
@@ -2062,6 +2069,38 @@ pub(crate) fn run_stage1_acr(
     }
 }
 
+fn falcon_cpuctl_stopped(word: u32) -> bool {
+    !is_pri_fault_word(word) && (word & 0x30) != 0 && (word & 0x02) == 0
+}
+
+/// Confirms a previously unconfirmed Stage 1 SEC2 HS ACR falcon has stopped and exited
+/// HS mode before any subsequent WPR1 unload or start may proceed.
+#[inline(never)]
+pub(crate) fn reconcile_stage1_sec2_under_guard(
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    let mut rec = guard.gp104_pmu_i2c_recovery();
+    if !rec.stage1_sec2_unresolved() {
+        return Ok(());
+    }
+    let already_stopped = {
+        let cpuctl = guard.read(SEC2_BASE + 0x100);
+        let sctl = guard.read(SEC2_BASE + 0x240);
+        cpuctl.is_ok_and(falcon_cpuctl_stopped) && verify_falcon_exited_hs(sctl).is_ok()
+    };
+    if !already_stopped {
+        reset_falcon_engctl(guard, SEC2_BASE, 5).map_err(|_| -16)?;
+        let cpuctl = guard.read(SEC2_BASE + 0x100).map_err(|_| -16)?;
+        if !falcon_cpuctl_stopped(cpuctl) {
+            return Err(-16);
+        }
+        verify_falcon_exited_hs(guard.read(SEC2_BASE + 0x240)).map_err(|_| -16)?;
+    }
+    rec.set_stage1_sec2_unresolved(false);
+    guard.set_gp104_pmu_i2c_recovery(rec);
+    Ok(())
+}
+
 /// Unloads WPR1 under an already-held register guard using `nvidia/gp106/acr/ucode_unload.bin`.
 /// Returns `Ok(true)` when WPR1 is confirmed unlocked, `Ok(false)` when `ucode_unload.bin` is
 /// absent (caller may fall back to the 580 runtime pack), or `Err(...)` on hardware/image failure.
@@ -2070,7 +2109,8 @@ pub(crate) fn unload_wpr1_with_fw(
     guard: &mut LockedGpuRegisters,
     fw: &Gp106Stage1Firmware,
 ) -> Result<bool, i32> {
-    if guard.gp104_pmu_i2c_recovery().pmu_unresolved() {
+    let rec = guard.gp104_pmu_i2c_recovery();
+    if rec.pmu_unresolved() || rec.stage1_sec2_unresolved() {
         return Err(-16);
     }
     let pre_wpr1 = {
@@ -2136,6 +2176,13 @@ pub(crate) fn retire_stage1_wpr1(
             return Err(err);
         }
     };
+    if guard.gp104_pmu_i2c_recovery().stage1_sec2_unresolved() {
+        let mut rec = guard.gp104_pmu_i2c_recovery();
+        rec.set_wpr_obligation(true);
+        guard.set_gp104_pmu_i2c_recovery(rec);
+        drop(guard);
+        return Err(-16);
+    }
     let already_unlocked = !guard.gp104_pmu_i2c_recovery().pmu_unresolved()
         && {
             let mut io = LockedIo { guard: &mut guard };

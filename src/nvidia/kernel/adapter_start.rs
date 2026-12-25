@@ -4540,6 +4540,71 @@ mod pm_verify_tests {
         assert!(rec.pmu_unresolved());
     }
 
+    /// When Stage 1 fails without confirming SEC2 halted + exited HS (`stage1_sec2_unresolved`),
+    /// both `retire_stage1_wpr1` and the next open's `reconcile_recovery_with_gp106_fw` must
+    /// refuse WPR1 unload until SEC2 stop is confirmed.
+    #[test]
+    fn stage1_sec2_unresolved_blocks_wpr1_unload_until_sec2_stop_confirmed() {
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0x1000_0000, 0x1360_0000);
+        let lease = gpu.lease();
+        let sec2_base = u64::from(nv_rs_core::gpu::gp106_acr_verify::BASE);
+        // SEC2 still running (`CPUCTL = 0x02`) and in HS mode (`SCTL = 0x02`).
+        // SAFETY: `gpu` owns this test register map exclusively.
+        unsafe {
+            fixture_mmio_set(sec2_base + 0x100, 0x02);
+            fixture_mmio_set(sec2_base + 0x240, 0x02);
+        }
+        {
+            // SAFETY: test owns `lease` exclusively with no register lock held.
+            let guard = unsafe { lease.lock_register_io() }.expect("register lock");
+            let mut rec = guard.gp104_pmu_i2c_recovery();
+            rec.set_wpr_obligation(true);
+            rec.set_stage1_sec2_unresolved(true);
+            guard.set_gp104_pmu_i2c_recovery(rec);
+        }
+        assert_eq!(
+            crate::gp106_acr_boot::retire_stage1_wpr1(&lease, None, None, true),
+            Err(-16)
+        );
+        // Next open must also fail closed (`-16`) before touching WPR1 while SEC2 stays unstopped.
+        let missing_pack: Result<crate::firmware_pack::LoadedPack, crate::firmware_pack::Error> =
+            Err(crate::firmware_pack::Error::Request(-2));
+        assert_eq!(
+            crate::gp104_pmu_i2c::reconcile_recovery_with_gp106_fw(
+                &lease,
+                Some(&missing_pack),
+                None,
+            ),
+            Err(-16)
+        );
+        {
+            // SAFETY: test owns `lease` exclusively with no register lock held.
+            let guard = unsafe { lease.lock_register_io() }.expect("register lock");
+            let rec = guard.gp104_pmu_i2c_recovery();
+            assert!(rec.wpr_owned());
+            assert!(rec.stage1_sec2_unresolved());
+        }
+        // Once SEC2 reports halted (`0x10`) and NS mode (`SCTL = 0`), reconciliation clears
+        // `stage1_sec2_unresolved` and retires the already-unlocked WPR1 obligation cleanly.
+        // SAFETY: `gpu` owns this test register map exclusively.
+        unsafe {
+            fixture_mmio_set(sec2_base + 0x100, 0x10);
+            fixture_mmio_set(sec2_base + 0x240, 0x00);
+        }
+        assert_eq!(
+            crate::gp104_pmu_i2c::reconcile_recovery_with_gp106_fw(
+                &lease,
+                Some(&missing_pack),
+                None,
+            ),
+            Ok(())
+        );
+        // SAFETY: test owns `lease` exclusively with no register lock held.
+        let guard = unsafe { lease.lock_register_io() }.expect("register lock");
+        assert!(guard.gp104_pmu_i2c_recovery().is_clean());
+    }
+
     /// A Pascal start enables the replayable fault interrupt early. When it fails after that, no
     /// runtime stop follows, so it has to mask the interrupt again itself.
     #[test]
