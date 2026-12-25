@@ -96,7 +96,14 @@ mod ga10x {
  let c=Chan{free_deferred:false,stop_refused:false,alloc_pending:false,client:1,peer_space_id:0,handle:0,tsg:0,engine:1};
  Some(Box::new(Ga10xGpu{golden_held:Golden{held:HELD.load(std::sync::atomic::Ordering::SeqCst)},gpu_id,objs:Objects{chan:[c],tsg:[c]},scratch:std::ptr::null_mut(),rpc:Ok((0,16)),status:0,published:true,pci:0,stop:Ok(0),evict:Ok(0)}))}
 }
-mod objs {use super::*;pub const ST_OBJECT_NOT_FOUND:u32=0x57;pub fn obj_free(g:&mut Ga10xGpu,_:u32,_:u32){g.objs.chan[0].handle=0;}}
+mod objs {
+ use super::*;
+ pub const ST_OBJECT_NOT_FOUND:u32=0x57;
+ pub fn obj_free(g:&mut Ga10xGpu,_:u32,_:u32){g.objs.chan[0].handle=0;}
+ pub fn retire_channels_host(_: &mut Ga10xGpu,client:u32,object:Option<u32>){
+    assert_eq!((client,object),(1,None));gsp_route::record_rpc(103)
+ }
+}
 static HELD_SPACES:std::sync::Mutex<Vec<(u32,u64)>>=std::sync::Mutex::new(Vec::new());
 unsafe fn nv_rs_peer_hold_space(gpu:u32,space:u64){HELD_SPACES.lock().unwrap().push((gpu,space))}
 mod gsp_route {
@@ -252,23 +259,33 @@ mod gsp_route {
  fn stash_pending_cuda_limit_disables(g:&mut Ga10xGpu,gpu:u32,client:u32,dev:Option<u32>){
     assert_eq!((gpu,client,dev),(g.gpu_id,1,Some(5)));record_rpc(102)
  }
- pub fn device_close(g:&mut Ga10xGpu, native:bool)->Vec<u32>{
+ pub fn device_close(g:&mut Ga10xGpu, native:bool, refuse_first:bool)->Vec<u32>{
     let mut node=Node{gpus:nv_rs_core::rmapi::system::GpuTable(native),gpu_nice:nv_rs_core::gpu_nice::GpuNiceTable};
     let d=Mirror{owner:0,used:true,gpu:g.gpu_id,client:1,parent:1,object:5,class:0x80,free_reply_lost:false};
     table()[0]=d;
     table()[1]=Mirror{parent:5,object:42,class:0xc46f,..d};
     CALLS.lock().unwrap().clear();
+    if refuse_first {
+        g.status=5;
+        release_detached_device(&mut node,g,d);
+        assert_eq!(std::mem::take(&mut *CALLS.lock().unwrap()),vec![42,101,103]);
+        assert!(table()[0].used&&table()[1].used);
+        assert!(channel_evidence_intact(g.gpu_id));
+        g.status=0;
+    }
     release_detached_device(&mut node,g,d);
     assert!(!table()[0].used&&!table()[1].used);
     std::mem::take(&mut *CALLS.lock().unwrap())
  }
  pub fn close_channels(g:&mut Ga10xGpu)->bool {
-   close_native_channels(&mut nv_rs_core::gpu_nice::GpuNiceTable,g,1,true)
+   let before=table().iter().filter(|m|m.used).count();
+   assert!(close_native_channels(&mut nv_rs_core::gpu_nice::GpuNiceTable,g,1,true));
+   table().iter().filter(|m|m.used).count()<before
  }
  pub fn endpoint(on:bool,gpu:u32)->bool {
    native_endpoint(&nv_rs_core::rmapi::system::GpuTable(on),gpu)
  }
-""" + function(route,'fn release_detached_device(') + function(route,'fn native_endpoint(') + function(route,'fn close_native_channels(') + function(route,'fn err(') + latch + function(route,'fn drop_subtree(') + 'pub ' + function(route,'fn drop_client(') + 'pub ' + function(route,'fn note_bulk_free(') + 'pub ' + function(route,'fn retire_client_mirrors(') + function(route,'fn is_gsp_channel_class(') + function(route,'pub(crate) fn peer_evidence_ready(') + function(route,'pub(crate) fn peer_evidence_ready_for(') + function(route,'pub(crate) fn peer_channels_gone(') + function(route,'pub(crate) fn peer_space_idle(') + 'pub ' + function(route,'fn record(') + 'pub ' + function(objs,'fn rm_free_confirmed(') + r"""}
+""" + function(route,'fn free_retryable(') + function(route,'fn release_detached_device(') + function(route,'fn native_endpoint(') + function(route,'fn close_native_channels(') + function(route,'fn err(') + latch + function(route,'fn drop_subtree(') + 'pub ' + function(route,'fn drop_client(') + 'pub ' + function(route,'fn note_bulk_free(') + 'pub ' + function(route,'fn retire_client_mirrors(') + function(route,'fn is_gsp_channel_class(') + function(route,'pub(crate) fn peer_evidence_ready(') + function(route,'pub(crate) fn peer_evidence_ready_for(') + function(route,'pub(crate) fn peer_channels_gone(') + function(route,'pub(crate) fn peer_space_idle(') + 'pub ' + function(route,'fn record(') + 'pub ' + function(objs,'fn rm_free_confirmed(') + r"""}
 unsafe fn nv_rs_peer_drainable(_:usize)->bool{true}
 unsafe fn nv_rs_peer_read_status(_:usize)->i32{0}
 mod rmapi_node {pub fn tu116_pair(_:u32,_:u32)->bool{true} pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{true}}
@@ -342,14 +359,22 @@ fn check(g:u32,good:bool){
     assert!(!gsp_route::close_channels(&mut g));
  }
 }
+#[test] fn retry_device_after_refusal(){
+ let gpu=0x2800;
+ gsp_route::peer_session_published(gpu);
+ let mut buf=[0u8;16];let mut g=ga10x::get(gpu).unwrap();
+ g.scratch=buf.as_mut_ptr();g.objs.chan[0].handle=42;
+ assert_eq!(gsp_route::device_close(&mut g,true,true),vec![42,101,5,102]);
+ check(gpu,true);
+}
 #[test] fn device_before_client(){
- for (id,on,rpc,expected,good) in [(0x2800,true,Ok((0,16)),vec![42,101,5,102,0],true),
+ for (id,on,rpc,expected,good) in [(0x2800,true,Ok((0,16)),vec![42,101,5,102],true),
         (0x2900,true,Ok((0,15)),vec![42,101,5,102],false),
         (0x2700,true,Ok((0,16)),vec![101,5,102],false),
         (0x2800,false,Ok((0,16)),vec![101,5,102],false)] {
     let mut buf=[0u8;16];let mut g=ga10x::get(id).unwrap();
     g.scratch=buf.as_mut_ptr();g.rpc=rpc;g.objs.chan[0].handle=42;
-    assert_eq!(gsp_route::device_close(&mut g,on),expected);
+    assert_eq!(gsp_route::device_close(&mut g,on,false),expected);
     assert!(!gsp_route::close_channels(&mut g));
     check(id,good);
  }

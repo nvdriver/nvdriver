@@ -162,6 +162,18 @@ outbound mappings on that GPU. Other requester spaces with known
 independent identities and mappings where the GPU only supplies backing
 can still drain. A later mapping does not inherit these holds.
 
+When the control file closes, the driver tries to free each client up to
+three times. Before discarding the last channel record, it preserves any
+lost reply or missing local channel identity as an endpoint-wide block.
+A tracked channel whose frees were all refused or never submitted still
+prevents its own address space from draining.
+
+On the last GPU device-file close, a definite failure to free a channel
+leaves its parent intact. A definite failure to free the device keeps
+the device record. Each cleanup pass visits a detached device at most
+once. A later pass or the client's own teardown can retry, while unrelated
+peer mappings remain available. A lost reply still blocks the endpoint.
+
 A bulk acknowledgement cannot clear earlier uncertainty. Only a new
 firmware session starts a new generation. It cannot authorize release of
 older backing. A reboot may be needed to recover retained memory.
