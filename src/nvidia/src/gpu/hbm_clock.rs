@@ -3120,14 +3120,21 @@ mod tests {
     ];
 
     /// The device table of a Tesla V100 and its `SCHEDULING_DISABLE`.
+    #[derive(Default)]
     struct Runlists {
         disabled: u32,
         writes: usize,
+        fail_write: bool,
+        fail_readback: bool,
+        ignored_bits: u32,
     }
 
     impl RegisterIo for Runlists {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
             if offset == SCHEDULING_DISABLE {
+                if self.fail_readback && self.writes != 0 {
+                    return Err(NvStatus::INVALID_ARGUMENT);
+                }
                 return Ok(self.disabled);
             }
             let row = (offset - NV_PTOP_DEVICE_INFO_BASE) as usize / 4;
@@ -3138,8 +3145,11 @@ mod tests {
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             assert_eq!(offset, SCHEDULING_DISABLE);
             self.writes += 1;
+            if self.fail_write {
+                return Err(NvStatus::INVALID_ARGUMENT);
+            }
             // The register holds one bit for each of the 13 runlists and drops the rest.
-            self.disabled = value & 0x1fff;
+            self.disabled = value & 0x1fff & !self.ignored_bits;
             Ok(())
         }
     }
@@ -3150,7 +3160,7 @@ mod tests {
     fn runlist_pause_uses_the_runlists_of_the_device_table() {
         let mut gpu = Runlists {
             disabled: 1 << 5, // held by another owner
-            writes: 0,
+            ..Default::default()
         };
         let first = RunlistPause {
             runlists: Some(0x1fff),
@@ -3169,6 +3179,30 @@ mod tests {
         assert_eq!(gpu.writes, 1);
         assert_eq!(ptop_runlist_mask([0x8006183e, u32::MAX]), None);
         assert_eq!(ptop_runlist_mask([0; 64]), None);
+    }
+
+    #[test]
+    fn runlist_pause_keeps_ownership_only_after_a_successful_write() {
+        let held = 1 << 5;
+        let added = 0x1fff & !held;
+        for (fail_write, fail_readback, ignored_bits, owned, readback) in [
+            (true, false, 0, None, Some(held)),
+            (false, true, 0, Some(added), None),
+            (false, false, 1, Some(added), Some(0x1ffe)),
+        ] {
+            let mut gpu = Runlists {
+                disabled: held,
+                writes: 0,
+                fail_write,
+                fail_readback,
+                ignored_bits,
+            };
+            let pause = pause_gv100_runlists(&mut gpu);
+            assert_eq!(gpu.writes, 1);
+            assert!(!pause.paused);
+            assert_eq!(pause.added, owned);
+            assert_eq!(pause.readback, readback);
+        }
     }
 
     /// A card that does nothing but answer the driver's own register accesses. Each access is
