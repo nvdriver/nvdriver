@@ -35,15 +35,35 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 #define __iomem
 
+struct mutex { int unused; };
+static void mutex_lock(struct mutex *m) { (void)m; }
+static void mutex_unlock(struct mutex *m) { (void)m; }
+static void cond_resched(void) {}
+
+#define NV_RS_BAR1_WC_CHUNK_BYTES (2ULL << 20)
+#define NV_RS_BAR1_WC_CHUNK_WORDS ((u32)(NV_RS_BAR1_WC_CHUNK_BYTES / 4))
+#define NV_RS_BAR1_WC_CHUNK_QWORDS ((u32)(NV_RS_BAR1_WC_CHUNK_BYTES / 8))
+
 struct nv_rs_pci {
     void __iomem *bar1_wc;
     u64 bar1_wc_length;
     bool removed;
+    bool bar0_frozen;
+    struct mutex access;
 };
 
 static bool nv_rs_pci_is_removed(const struct nv_rs_pci *p)
 {
     return p->removed;
+}
+
+static int nv_rs_pci_bar1_wc_ready_locked(struct nv_rs_pci *p, u64 rel_off, u64 bytes)
+{
+    if (p->bar0_frozen || nv_rs_pci_is_removed(p) || !p->bar1_wc)
+        return -ENODEV;
+    if (rel_off > p->bar1_wc_length || bytes > p->bar1_wc_length - rel_off)
+        return -ERANGE;
+    return 0;
 }
 
 static unsigned int g_writeq_calls;
@@ -115,6 +135,7 @@ int main(void)
     };
     int rc;
 
+    memset(&pci, 0, sizeof(pci));
     for (int i = 0; i < 10; i++)
         backing[i] = INIT;
     backing[0] = GUARD;

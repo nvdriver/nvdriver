@@ -44,6 +44,17 @@ struct Model {
     published_lpq: Vec<(u8, u8, u8)>,
     /// Optional inspection of an LPQ element before a reply can overwrite it.
     inspect_lpq_post: Option<fn(&[u8])>,
+    /// Fails the 4-byte async status read (`REQUEST_OFFSET + 4` of LPQ element 0).
+    fail_async_status_read: bool,
+    /// Fails the command-head read inside `retire` once, after an async status read.
+    fail_retire_head: bool,
+    reply_queue: (Queue, u32),
+    fail_head_after_reply: Option<u32>,
+    fail_payload_reads: u32,
+    payload_error: NvStatus,
+    halt_on_pass: Option<u32>,
+    halt_after_clear_on_pass: Option<u32>,
+    fail_interrupt_pass: Option<u32>,
 }
 
 impl Model {
@@ -67,6 +78,15 @@ impl Model {
             fail_init_done: None,
             published_lpq: Vec::new(),
             inspect_lpq_post: None,
+            fail_async_status_read: false,
+            fail_retire_head: false,
+            reply_queue: (Queue::Low, LPQ_HEAD),
+            fail_head_after_reply: None,
+            fail_payload_reads: 0,
+            payload_error: NvStatus(0x999),
+            halt_on_pass: None,
+            halt_after_clear_on_pass: None,
+            fail_interrupt_pass: None,
         }
     }
 
@@ -143,6 +163,17 @@ impl Io for Model {
         {
             return Err(NvStatus(0x999));
         }
+        if self.fail_retire_head && offset == LPQ_HEAD {
+            self.fail_retire_head = false;
+            return Err(NvStatus(0x998));
+        }
+        if self.fail_head_after_reply == Some(offset)
+            && self.passes != 0
+            && self.registers[&MSGQ_HEAD] == self.registers[&MSGQ_TAIL]
+        {
+            self.fail_head_after_reply = None;
+            return Err(NvStatus(0x999));
+        }
         let value = *self
             .registers
             .get(&offset)
@@ -162,10 +193,22 @@ impl Io for Model {
         }
         self.trace.push(format!("w:{offset:x}:{value:x}"));
         self.registers.insert(offset, value);
+        if offset == pmu_irq_service::IRQSCLR && self.halt_after_clear_on_pass == Some(self.passes)
+        {
+            self.registers
+                .insert(pmu_irq_service::IRQSTAT, pmu_irq_service::BIT_HALT);
+        }
         Ok(())
     }
 
     fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        if offset == LPQ_OFFSET + REQUEST_OFFSET && self.fail_payload_reads != 0 {
+            self.fail_payload_reads -= 1;
+            return Err(self.payload_error);
+        }
+        if self.fail_async_status_read && offset == LPQ_OFFSET + REQUEST_OFFSET + 4 {
+            return Err(NvStatus(0x997));
+        }
         self.trace.push(format!(
             "l:{:x}+{:x}",
             SURFACE + u64::from(offset),
@@ -216,6 +259,14 @@ impl Io for Model {
     fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
         self.trace.push("irq".to_string());
         self.passes += 1;
+        if self.fail_interrupt_pass == Some(self.passes) {
+            return Err(NvStatus(0x999));
+        }
+        if self.halt_on_pass == Some(self.passes) {
+            self.registers
+                .insert(pmu_irq_service::IRQSTAT, pmu_irq_service::BIT_HALT);
+            return Ok(true);
+        }
         let Some(reply) = self
             .replies
             .iter()
@@ -224,8 +275,9 @@ impl Io for Model {
         else {
             return Ok(false);
         };
-        let index = (self.registers[&LPQ_HEAD] + ELEMENTS - 1) % ELEMENTS;
-        let start = (LPQ_OFFSET + index * COMMAND_ELEMENT) as usize;
+        let (queue, head) = self.reply_queue;
+        let index = (self.registers[&head] + ELEMENTS - 1) % ELEMENTS;
+        let start = (queue.offset() + index * COMMAND_ELEMENT) as usize;
         let sequence = self
             .reply_sequence
             .take()
@@ -315,6 +367,40 @@ fn traced_layout_and_request_bytes() {
 }
 
 #[test]
+fn gp107_requests_use_the_pascal_command_heads() {
+    for (queue, register) in [(Queue::High, 0x10_a4a0), (Queue::Low, 0x10_a4a4)] {
+        let mut transport = Transport::for_gp107();
+        let mut model = Model::new(0);
+        model.registers.remove(&LPQ_HEAD);
+        model.registers.insert(register, 0);
+        model.reply_queue = (queue, register);
+        model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+            .copy_from_slice(&init_message(&BTreeMap::new()));
+        assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+        model.replies.push((1, 1, 1, 0, 0, 0, 4));
+
+        let mut request = region_request(1, 0);
+        assert_eq!(
+            transport.execute_on(&mut model, queue, &mut request),
+            Ok(NvStatus::OK)
+        );
+        assert_eq!(request[0x10], 0x77);
+        assert_eq!(model.registers[&register], 1);
+        assert_eq!(model.registers[&MSGQ_TAIL], 2);
+        assert!(!model.registers.contains_key(&HPQ_HEAD));
+        assert!(!model.registers.contains_key(&LPQ_HEAD));
+        assert_eq!(
+            model
+                .trace
+                .iter()
+                .filter(|event| event.starts_with(&format!("r:{register:x}:")))
+                .count(),
+            4,
+        );
+    }
+}
+
+#[test]
 fn message_element_checks() {
     let message = reply_message(3, (1, 1, 7, 2, 0, 0, 4));
     let parsed = MessageElement::parse(&message);
@@ -369,6 +455,156 @@ fn ready() -> (Model, Transport) {
     model.registers.insert(MSGQ_HEAD, 1);
     model.trace.clear();
     (model, transport)
+}
+
+#[test]
+fn gp107_init_requires_encodable_command_memory() {
+    for (offset, size, valid) in [
+        (0xffc0, 0x40, true),
+        (0xffc0, 0x5f, true), // Trailing partial block cannot be allocated.
+        (0xffe0, 0x40, false),
+        (0xfff0, 0x60, false),
+    ] {
+        let mut transport = Transport::for_gp107();
+        let mut model = Model::new(0);
+        let fields = [("offset".into(), offset), ("size".into(), size)].into();
+        model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+            .copy_from_slice(&init_message(&fields));
+        let result = transport.receive_init(&mut model);
+        assert_eq!(
+            result,
+            if valid {
+                Ok(NvStatus::OK)
+            } else {
+                Err(NO_MEMORY)
+            }
+        );
+        assert_eq!(transport.is_ready(), valid);
+    }
+}
+
+#[test]
+fn init_done_error_leaves_transport_not_ready() {
+    let mut transport = Transport::default();
+    let mut model = Model::new(0);
+    model.fail_init_done = Some(NvStatus(0xffff));
+    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&BTreeMap::new()));
+    assert_eq!(transport.receive_init(&mut model), Err(NvStatus(0xffff)));
+    assert!(!transport.is_ready());
+    assert!(transport.has_failed());
+}
+
+#[test]
+fn region_short_reply_status_depends_on_queue_layout() {
+    for (mut transport, head, gp107) in [
+        (Transport::default(), LPQ_HEAD, false),
+        (Transport::for_gp107(), GP107_LPQ_HEAD, true),
+    ] {
+        let mut model = Model::new(0);
+        model.registers.insert(head, 0);
+        model.reply_queue = (Queue::Low, head);
+        model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+            .copy_from_slice(&init_message(&BTreeMap::new()));
+        assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+        model.replies.push((1, 1, 1, 2, 1, 0, 4));
+        let status = transport.register_region(&mut model, (1, 0)).unwrap();
+        assert_eq!(status == NvStatus::OK, !gp107);
+        assert_eq!(transport.region_sent(), !gp107);
+    }
+}
+
+fn gp107_ready(queue: Queue, head: u32) -> (Model, Transport) {
+    let mut transport = Transport::for_gp107();
+    let mut model = Model::new(0);
+    model.registers.insert(head, 0);
+    model.reply_queue = (queue, head);
+    model.surface[MSGQ_OFFSET as usize..][..MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&init_message(&BTreeMap::new()));
+    assert_eq!(transport.receive_init(&mut model), Ok(NvStatus::OK));
+    (model, transport)
+}
+
+#[test]
+fn gp107_private_short_fan_load_rejection_is_not_an_acknowledgement() {
+    use crate::gpu::gp10x_fan::FanLoadAccounting;
+
+    for load in [true, false] {
+        let (mut model, mut transport) = gp107_ready(Queue::Low, GP107_LPQ_HEAD);
+        model.replies.push((1, 1, 1, 2, 1, 0, 4));
+        let outcome = transport.execute_gp10x_fan_load(&mut model, load);
+        assert_eq!(outcome.status, Ok(NOT_SUPPORTED), "load={load}");
+        assert_eq!(outcome.reply_copy, ReplyCopy::PrivateShort);
+        if load {
+            let mut accounting = FanLoadAccounting::default();
+            assert_eq!(
+                accounting.after_load(
+                    outcome.status,
+                    outcome.published,
+                    transport.last_execute_unanswered(),
+                    transport.has_failed(),
+                    outcome.irregular,
+                ),
+                Ok(false)
+            );
+            assert!(!accounting.fan_loaded);
+        } else {
+            let mut accounting = FanLoadAccounting {
+                fan_loaded: true,
+                reset_on_stop: false,
+            };
+            let release = match outcome.status {
+                Ok(status) if status == NvStatus::OK => Ok(()),
+                Ok(status) | Err(status) => Err(status),
+            };
+            assert!(accounting
+                .after_release(release, outcome.irregular)
+                .is_err());
+            assert!(accounting.fan_loaded);
+            assert!(accounting.reset_on_stop);
+        }
+    }
+}
+
+#[test]
+fn gp107_private_short_detach_rejection_is_not_detached() {
+    let (mut model, mut transport) = gp107_ready(Queue::High, GP107_HPQ_HEAD);
+    model.replies.push((1, 1, 1, 2, 1, 0, 4));
+    assert_eq!(
+        crate::gpu::pmu_unload::detach(&mut model, &mut transport),
+        Ok(false)
+    );
+}
+
+#[test]
+fn acr_region_registration_reuses_an_acknowledged_region() {
+    let (mut model, mut transport) = ready();
+    transport.command_heads = [GP107_HPQ_HEAD, GP107_LPQ_HEAD];
+    model.registers.insert(GP107_LPQ_HEAD, 0);
+    model.reply_queue = (Queue::Low, GP107_LPQ_HEAD);
+    model.replies.push((1, 1, 1, 0, 0, 0, 4));
+    assert_eq!(
+        transport.register_region(&mut model, (1, 0)),
+        Ok(NvStatus::OK)
+    );
+    assert!(transport.region_sent());
+    model.trace.clear();
+    assert_eq!(
+        transport.register_region(&mut model, (1, 1)),
+        Err(INVALID_STATE)
+    );
+    assert_eq!(
+        transport.register_region(&mut model, (1, 0)),
+        Ok(NvStatus::OK)
+    );
+    assert!(model.trace.is_empty());
+
+    transport.shut_down();
+    assert!(!transport.region_sent());
+    assert_eq!(
+        transport.register_region(&mut model, (1, 0)),
+        Err(NOT_READY)
+    );
 }
 
 #[test]
@@ -711,8 +947,8 @@ fn a_reply_for_a_longer_request_is_refused_not_indexed() {
     ));
 }
 
-/// Fails the interrupt query of the wait.
-struct Broken(Model);
+/// Fails staging or the interrupt query of the published request.
+struct Broken(Model, bool);
 impl Io for Broken {
     type Timeout = ();
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
@@ -728,7 +964,11 @@ impl Io for Broken {
         self.0.surface_write(offset, bytes)
     }
     fn bus_flush(&mut self) -> Result<(), NvStatus> {
-        self.0.bus_flush()
+        if self.1 {
+            Err(NvStatus(0x999))
+        } else {
+            self.0.bus_flush()
+        }
     }
     fn timeout_start(&mut self) -> Result<(), NvStatus> {
         self.0.timeout_start()
@@ -751,9 +991,88 @@ impl Io for Broken {
 }
 
 #[test]
+fn a_region_acknowledgment_survives_a_command_head_read_failure() {
+    for reply_status in [0, 1] {
+        let (mut model, mut transport) = ready();
+        transport.command_heads = [GP107_HPQ_HEAD, GP107_LPQ_HEAD];
+        model.registers.insert(GP107_LPQ_HEAD, 0);
+        model.reply_queue = (Queue::Low, GP107_LPQ_HEAD);
+        model.fail_head_after_reply = Some(GP107_LPQ_HEAD);
+        model.replies.push((1, 1, 1, 0, reply_status, 0, 4));
+        assert_eq!(
+            transport.register_region(&mut model, (1, 0)),
+            Err(NvStatus(0x999))
+        );
+        assert_eq!(transport.region_sent(), reply_status == 0);
+        assert!(!transport.has_unretired_reply());
+        if reply_status == 0 {
+            assert_eq!(
+                transport.register_region(&mut model, (2, 0)),
+                Err(INVALID_STATE)
+            );
+            assert_eq!(model.registers[&GP107_LPQ_HEAD], 1);
+        }
+    }
+}
+
+#[test]
+fn halt_in_final_irq_sample_blocks_queue_reuse() {
+    use pmu_irq_service::*;
+    for halt in [false, true] {
+        let (mut model, mut transport) = ready();
+        transport.command_heads = [GP107_HPQ_HEAD, GP107_LPQ_HEAD];
+        model.registers.insert(GP107_LPQ_HEAD, 0);
+        model.reply_queue = (Queue::Low, GP107_LPQ_HEAD);
+        transport.interrupt_entry = Some(Gate::running(STATE_INIT_DONE));
+        model.registers.insert(IRQSTAT, BIT_MESSAGE);
+        model.registers.insert(IRQMASK, BIT_MESSAGE | BIT_HALT);
+        model.registers.insert(IRQDEST, BIT_MESSAGE | BIT_HALT);
+        model.registers.insert(MAILBOX0, 0);
+        if halt {
+            model.halt_after_clear_on_pass = Some(1);
+        }
+        model.replies.push((1, 1, 1, 0, 0, 0, 4));
+        model.replies.push((2, 2, 2, 0, 0, 0, 4));
+        let mut request = bootstrap_request(FALCON_FECS, true);
+        let status = transport.execute(&mut model, &mut request);
+        if halt {
+            assert_eq!(status, Err(NOT_SUPPORTED));
+            assert!(transport.has_failed());
+            assert_eq!(
+                transport.execute(&mut model, &mut request),
+                Err(INVALID_STATE)
+            );
+            assert_eq!(model.registers[&GP107_LPQ_HEAD], 1);
+        } else {
+            assert_eq!(status, Ok(NvStatus::OK));
+            assert_eq!(
+                transport.execute(&mut model, &mut request),
+                Ok(NvStatus::OK)
+            );
+            assert_eq!(model.registers[&GP107_LPQ_HEAD], 2);
+        }
+    }
+}
+
+#[test]
+fn a_read_failure_after_reply_retirement_preserves_the_transport() {
+    let (mut model, mut transport) = ready();
+    let tail = model.registers[&MSGQ_TAIL];
+    model.fail_head_after_reply = Some(MSGQ_HEAD);
+    model.replies.push((1, tail, 1, 0, 0, 0, 4));
+    let mut request = bootstrap_request(FALCON_FECS, true);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Err(NvStatus(0x999))
+    );
+    assert_eq!(transport.pending, None);
+    assert!(!transport.has_failed());
+}
+
+#[test]
 fn a_failed_wait_leaves_no_pending_request() {
     let (model, mut transport) = ready();
-    let mut broken = Broken(model);
+    let mut broken = Broken(model, false);
     let mut request = bootstrap_request(FALCON_FECS, true);
     assert_eq!(
         transport.execute(&mut broken, &mut request),
@@ -866,6 +1185,129 @@ fn last_execute_published_distinguishes_pre_and_post_doorbell_failures() {
         Err(NvStatus(0x40))
     );
     assert!(!transport2.last_execute_published());
+    assert!(!transport2.has_failed());
+    assert_eq!(transport2.last_sequence, 0);
+}
+
+/// IRQ clear (`IRQSCLR`) fails after the reply has been retired.
+struct ClearFails(Model);
+
+impl Io for ClearFails {
+    type Timeout = ();
+
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        self.0.read32(offset)
+    }
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if offset == pmu_irq_service::IRQSCLR {
+            return Err(NvStatus(0x999));
+        }
+        self.0.write32(offset, value)
+    }
+
+    fn surface_read(&mut self, offset: u32, out: &mut [u8]) -> Result<(), NvStatus> {
+        self.0.surface_read(offset, out)
+    }
+
+    fn surface_write(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
+        self.0.surface_write(offset, bytes)
+    }
+
+    fn bus_flush(&mut self) -> Result<(), NvStatus> {
+        self.0.bus_flush()
+    }
+
+    fn timeout_start(&mut self) -> Result<(), NvStatus> {
+        self.0.timeout_start()
+    }
+
+    fn timeout_check(&mut self, timeout: &mut (), line: u32) -> Result<NvStatus, NvStatus> {
+        self.0.timeout_check(timeout, line)
+    }
+
+    fn interrupt_pass(&mut self) -> Result<bool, NvStatus> {
+        self.0.interrupt_pass()
+    }
+
+    fn init_done(&mut self) -> Result<(), NvStatus> {
+        self.0.init_done()
+    }
+
+    fn gpu_section(&mut self, begin: bool) -> Result<(), NvStatus> {
+        self.0.gpu_section(begin)
+    }
+
+    fn falcon_lookup(&mut self, falcon: u32) -> Result<Option<bool>, NvStatus> {
+        self.0.falcon_lookup(falcon)
+    }
+}
+
+#[test]
+fn irq_clear_after_retired_fan_load_keeps_fan_loaded_and_reset_on_stop() {
+    use crate::gpu::gp10x_fan::FanLoadAccounting;
+    use pmu_irq_service::*;
+
+    let (mut model, mut transport) = ready();
+    transport.interrupt_entry = Some(Gate::running(STATE_INIT_DONE));
+    model.registers.insert(IRQSTAT, BIT_MESSAGE);
+    model.registers.insert(IRQMASK, BIT_MESSAGE);
+    model.registers.insert(IRQDEST, BIT_MESSAGE);
+    model.registers.insert(MAILBOX0, 0);
+    let tail = model.registers[&MSGQ_TAIL];
+    model.replies.push((1, tail, 1, 0, 0, 0, 4));
+    let mut io = ClearFails(model);
+
+    let outcome = transport.execute_gp10x_fan_load(&mut io, true);
+    let executed = outcome.status;
+    assert!(executed.is_err());
+    assert!(outcome.published);
+    assert!(transport.last_execute_published());
+    assert!(!transport.has_failed());
+    assert!(!transport.has_unretired_reply());
+
+    let mut accounting = FanLoadAccounting::default();
+    let publish = accounting.after_load(
+        executed,
+        outcome.published,
+        transport.last_execute_unanswered(),
+        transport.has_failed(),
+        outcome.irregular,
+    );
+    assert!(accounting.fan_loaded);
+    assert!(publish.is_err());
+
+    let tail = io.0.registers[&MSGQ_TAIL];
+    io.0.replies.push((2, tail, 2, 0, 0, 0, 4));
+    let unload_outcome = transport.execute_gp10x_fan_load(&mut io, false);
+    let unload = match unload_outcome.status {
+        Ok(status) if status == NvStatus::OK => Ok(()),
+        Ok(status) | Err(status) => Err(status),
+    };
+    let release = accounting.after_release(unload, unload_outcome.irregular);
+    assert!(accounting.fan_loaded);
+    assert!(accounting.reset_on_stop);
+    assert!(release.is_err());
+}
+
+#[test]
+fn a_failed_stage_preserves_the_sequence_and_command_heap() {
+    let (model, mut transport) = ready();
+    let mut broken = Broken(model, true);
+    let sequence = transport.last_sequence;
+    let head = transport.command_head(Queue::Low);
+    let index = broken.0.registers[&head];
+    for _ in 0..128 {
+        let mut request = bootstrap_request(FALCON_FECS, true);
+        assert_eq!(
+            transport.execute(&mut broken, &mut request),
+            Err(NvStatus(0x999))
+        );
+        assert_eq!(transport.pending, None);
+        assert!(!transport.has_failed());
+        assert_eq!(transport.last_sequence, sequence);
+        assert_eq!(broken.0.registers[&head], index);
+    }
 }
 
 fn command_free(transport: &Transport) -> u32 {
@@ -907,6 +1349,7 @@ fn timed_out_transport() -> (Model, Transport, u32) {
 fn a_reply_timeout_cancels_the_sequence_and_keeps_command_memory() {
     let (_model, transport, before) = timed_out_transport();
     assert!(!transport.has_failed());
+    assert!(transport.last_execute_unanswered());
     assert!(command_free(&transport) < before);
     assert_eq!(transport.cancelled_offset(1), Some(0x100));
 }
@@ -1009,6 +1452,7 @@ fn every_outstanding_cancellation_releases_its_command_memory() {
     }
     assert_eq!(command_free(&transport), 0);
     assert_eq!(transport.cancelled_mask, 0x3fe);
+    assert!(transport.has_cancelled_request());
 
     for sequence in 1..=9u8 {
         inject_reply(&mut model, sequence, u16::from(sequence));
@@ -1017,6 +1461,7 @@ fn every_outstanding_cancellation_releases_its_command_memory() {
         assert!(scratch.iter().all(|byte| *byte == 0xaa));
     }
     assert_eq!(transport.cancelled_mask, 0);
+    assert!(!transport.has_cancelled_request());
     assert_eq!(command_free(&transport), before);
 
     model.passes = 0;
@@ -1282,7 +1727,7 @@ fn a_failed_reply_copy_is_reported_over_a_failed_retirement() {
 fn a_failed_wait_cancels_the_published_sequence() {
     let (model, mut transport) = ready();
     let before = command_free(&transport);
-    let mut broken = Broken(model);
+    let mut broken = Broken(model, false);
     let mut request = bootstrap_request(FALCON_FECS, true);
     assert_eq!(
         run_checked(&mut transport, &mut broken, &mut request),
@@ -1476,7 +1921,7 @@ fn a_successor_that_fails_before_the_doorbell_returns_its_command_memory() {
 fn a_failure_after_the_doorbell_keeps_the_command_memory() {
     let (model, mut transport) = ready();
     let before = command_free(&transport);
-    let mut broken = Broken(model);
+    let mut broken = Broken(model, false);
     let mut rpc = hshub_update();
     assert_eq!(
         transport.execute(&mut broken, &mut rpc),
@@ -2714,7 +3159,7 @@ fn fixed_surface_attaches_only_on_actual_cancellation() {
     }
     {
         let (model, mut transport) = ready();
-        let mut broken = Broken(model);
+        let mut broken = Broken(model, false);
         let mut rpc = volt_rail_status_rpc();
         assert_eq!(
             transport.execute_with_scratch_for_fixed_surface(
@@ -3465,7 +3910,7 @@ fn execute_with_scratch_outcome_covers_sd28_and_error_paths() {
     assert!(!t.is_fixed_surface_held(tc));
 
     // 4. Post-publication wait error -> published = true, Uncertain, holding ThermDeviceSet.
-    let mut broken = Broken(m);
+    let mut broken = Broken(m, false);
     let mut rpc = fan_cooler_status_rpc();
     let out = t.execute_with_scratch_outcome(&mut broken, Queue::Low, &mut rpc, 0x70, Some(td));
     let exp = outcome_of(Err(NvStatus(0x999)), true, Copy::None, false);
@@ -4904,7 +5349,10 @@ mod fan_session_tests {
             io.fail_init_done = fail_cb;
             let expected = fail_cb.map_or(Ok(NvStatus::OK), Err);
             assert_eq!(reinit_model(&mut io, &mut t), expected);
-            assert!(t.is_ready());
+            // A failed `init_done` (the build-magic read) is not a live transport:
+            // the queue stays not ready and failed so teardown resets instead of detaching.
+            assert_eq!(t.is_ready(), fail_cb.is_none());
+            assert_eq!(t.has_failed(), fail_cb.is_some());
 
             // Very first fan op after reactivation: conflicting `new(G2)` must fail for both GPUs.
             for gpu_id in [1u32, 2] {
@@ -4913,9 +5361,11 @@ mod fan_session_tests {
             }
             assert_eq!(session_tuple(&s, &t, &io), HELD_UNCERTAIN);
 
-            // Fresh `AckOk` load re-confirms on the reactivated queue.
-            ack_load(&mut s, &mut t, &mut io);
-            assert_eq!(session_tuple(&s, &t, &io), HELD_CONFIRMED);
+            if fail_cb.is_none() {
+                // Fresh `AckOk` load re-confirms on the reactivated queue.
+                ack_load(&mut s, &mut t, &mut io);
+                assert_eq!(session_tuple(&s, &t, &io), HELD_CONFIRMED);
+            }
         }
 
         // Valid shutdown-interval rollover (`shut_down()` -> `new(G2)` before `receive_init()`)
@@ -5135,4 +5585,499 @@ fn completed_commands_advance_sequence_cursor() {
         assert_eq!(model.element(slot)[0xb], expected_seq);
         assert_eq!(transport.last_sequence, expected_seq);
     }
+}
+
+/// `_nv052461rm` with `request[0] & 3` 2 (`_nv043084rm`'s async form):
+/// posts the command and returns OK without waiting for a reply; the reply
+/// later retires the command and releases its heap slot without writing into
+/// the caller's request buffer.
+#[test]
+fn an_async_request_returns_after_posting_and_retires_on_its_reply() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    let mut request = hshub_update();
+    request[0] = 2;
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    assert!(transport.last_execute_published());
+    assert_eq!(transport.pending, None);
+    assert_eq!(model.element(0)[0xd], 2);
+    assert_eq!(model.registers[&LPQ_HEAD], 1);
+    assert_eq!(command_free(&transport), before - 0x40);
+    assert!(transport.async_record(1).is_some());
+
+    inject_reply(&mut model, 1, 1);
+    let mut scratch = [0xaau8; 0x20];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert!(scratch.iter().all(|byte| *byte == 0xaa));
+    assert!(transport.async_record(1).is_none());
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(request[0], 2);
+    assert_eq!(request[5], 0);
+}
+
+/// A posted async request is reported as an unretired reply until the message
+/// loop retires its sequence; shutdown drops outstanding reservations.
+#[test]
+fn a_posted_async_request_is_unretired_until_its_reply_retires() {
+    let (mut model, mut transport) = ready();
+    assert!(!transport.has_unretired_reply());
+    let mut request = hshub_update();
+    request[0] = 2;
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    assert!(
+        transport.has_unretired_reply(),
+        "the posted async transition has no retired reply yet"
+    );
+
+    inject_reply(&mut model, 1, 1);
+    let mut scratch = [0xaau8; 0x20];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert!(
+        !transport.has_unretired_reply(),
+        "retiring the matching sequence clears the predicate"
+    );
+
+    let mut second = hshub_update();
+    second[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut second), Ok(NvStatus::OK));
+    assert!(transport.has_unretired_reply());
+    transport.shut_down();
+    assert!(!transport.has_unretired_reply());
+}
+
+/// The async reply's firmware status byte is recorded without copying the
+/// rest of the payload into the caller's buffer.
+#[test]
+fn a_retired_async_reply_records_its_firmware_status() {
+    let (mut model, mut transport) = ready();
+    let mut request = hshub_update();
+    request[0] = 2;
+    assert_eq!(transport.last_async_status(), 0xff);
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    let status_at = (LPQ_OFFSET + REQUEST_OFFSET + 5) as usize;
+    model.surface[status_at] = 0x2a;
+    inject_reply(&mut model, 1, 1);
+    let mut scratch = [0xaau8; 0x20];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert_eq!(transport.last_async_status(), 0x2a);
+    assert_eq!(transport.async_retired(), 1);
+    assert!(scratch.iter().all(|byte| *byte == 0xaa));
+}
+
+/// An irregular asynchronous reply naming the outstanding sequence is not
+/// retired: the corrupt sequence byte may alias another request, so the
+/// command memory and reservation stay held until a clean reply or shutdown.
+#[test]
+fn an_irregular_async_reply_keeps_the_request_reserved() {
+    for (number, bad) in [(2u16, 0u16), (1, 1)] {
+        let (mut model, mut transport) = ready();
+        let before = command_free(&transport);
+        let mut request = hshub_update();
+        request[0] = 2;
+        assert_eq!(
+            transport.execute(&mut model, &mut request),
+            Ok(NvStatus::OK)
+        );
+        let status_at = (LPQ_OFFSET + REQUEST_OFFSET + 5) as usize;
+        model.surface[status_at] = 0x2a;
+        // Wrong message number (bad = 0) or corrupted checksum (bad = 1).
+        let tail = model.registers[&MSGQ_TAIL];
+        let at = (MSGQ_OFFSET + tail * MESSAGE_ELEMENT) as usize;
+        model.surface[at..at + MESSAGE_ELEMENT as usize]
+            .copy_from_slice(&reply_message(1, (1, tail, number, 0, 0, bad, 4)));
+        model.registers.insert(MSGQ_HEAD, (tail + 1) % ELEMENTS);
+        let mut scratch = [0xaau8; 0x20];
+        assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+        assert!(
+            transport.async_record(1).is_some(),
+            "an irregular reply keeps the request slot reserved"
+        );
+        assert_eq!(
+            command_free(&transport),
+            before - 0x40,
+            "the command memory stays reserved for the named request"
+        );
+        assert_eq!(transport.irregular_messages, 1);
+        assert_eq!(
+            transport.retired_async_status(1),
+            None,
+            "an irregular frame must not confirm the asynchronous status"
+        );
+        assert_eq!(transport.last_async_status(), 0xff);
+        assert_eq!(transport.async_retired(), 0);
+
+        // A trustworthy reply for the same sequence still retires it and
+        // releases its command memory.
+        let next_number = transport.next_number;
+        inject_reply(&mut model, 1, next_number);
+        assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+        assert!(transport.async_record(1).is_none());
+        assert_eq!(command_free(&transport), before);
+        assert_eq!(transport.retired_async_status(1), Some(0x2a));
+    }
+}
+
+/// With A and B outstanding, a checksum-corrupt reply naming B does not free
+/// B's reservation: a later command uses a new sequence and never reuses B's
+/// command memory while a clean reply could still belong to it.
+#[test]
+fn an_irregular_async_reply_naming_b_keeps_the_ab_reservations() {
+    let (mut model, mut transport) = ready();
+    let base = command_free(&transport);
+    for _ in 0..2 {
+        let mut request = hshub_update();
+        request[0] = 2;
+        assert_eq!(
+            transport.execute(&mut model, &mut request),
+            Ok(NvStatus::OK)
+        );
+    }
+    assert_eq!(transport.last_published_sequence(), Some(2));
+    let before = command_free(&transport);
+    assert_eq!(before, base - 2 * 0x40);
+    // Bad-checksum frame whose sequence byte names B (2).
+    let tail = model.registers[&MSGQ_TAIL];
+    let at = (MSGQ_OFFSET + tail * MESSAGE_ELEMENT) as usize;
+    model.surface[at..at + MESSAGE_ELEMENT as usize]
+        .copy_from_slice(&reply_message(2, (1, tail, 1, 0, 0, 1, 4)));
+    model.registers.insert(MSGQ_HEAD, (tail + 1) % ELEMENTS);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert!(transport.async_record(1).is_some());
+    assert!(
+        transport.async_record(2).is_some(),
+        "B's reservation must survive an irregular frame naming B"
+    );
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(transport.async_retired(), 0);
+
+    // A third async command gets a fresh sequence and memory.
+    let mut third = hshub_update();
+    third[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut third), Ok(NvStatus::OK));
+    assert_eq!(transport.last_published_sequence(), Some(3));
+    assert!(transport.async_record(3).is_some());
+    assert_eq!(command_free(&transport), before - 0x40);
+    assert!(transport.async_record(1).is_some());
+    assert!(transport.async_record(2).is_some());
+}
+
+/// A stale async completion advances the global retirement count and sets
+/// the last status, but it confirms only its own sequence: the later
+/// request's sequence still has no retired reply.
+#[test]
+fn an_unrelated_async_reply_does_not_confirm_the_posted_sequence() {
+    let (mut model, mut transport) = ready();
+    let mut stale = hshub_update();
+    stale[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut stale), Ok(NvStatus::OK));
+    assert_eq!(transport.last_published_sequence(), Some(1));
+    let mut posted = hshub_update();
+    posted[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut posted), Ok(NvStatus::OK));
+    assert_eq!(transport.last_published_sequence(), Some(2));
+
+    model.surface[(LPQ_OFFSET + REQUEST_OFFSET + 5) as usize] = 0;
+    model.surface[(LPQ_OFFSET + COMMAND_ELEMENT + REQUEST_OFFSET + 5) as usize] = 1;
+    inject_reply(&mut model, 1, 1);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert_eq!(transport.async_retired(), 1);
+    assert_eq!(transport.last_async_status(), 0);
+    assert_eq!(transport.retired_async_status(1), Some(0));
+    assert_eq!(
+        transport.retired_async_status(2),
+        None,
+        "the stale completion must not confirm the later request"
+    );
+
+    inject_reply(&mut model, 2, 2);
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert_eq!(transport.async_retired(), 2);
+    assert_eq!(transport.retired_async_status(2), Some(1));
+}
+
+/// Posting a reused sequence id clears its earlier completion so a previous
+/// reply cannot answer for the new request.
+#[test]
+fn reusing_an_async_sequence_clears_its_previous_completion() {
+    let (mut model, mut transport) = ready();
+    let mut first = hshub_update();
+    first[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut first), Ok(NvStatus::OK));
+    model.surface[(LPQ_OFFSET + REQUEST_OFFSET + 5) as usize] = 0;
+    inject_reply(&mut model, 1, 1);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert_eq!(transport.retired_async_status(1), Some(0));
+
+    transport.last_sequence = 0;
+    let mut second = hshub_update();
+    second[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut second), Ok(NvStatus::OK));
+    assert_eq!(transport.last_published_sequence(), Some(1));
+    assert_eq!(transport.retired_async_status(1), None);
+    model.surface[(LPQ_OFFSET + COMMAND_ELEMENT + REQUEST_OFFSET + 5) as usize] = 2;
+    inject_reply(&mut model, 1, 2);
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert_eq!(transport.retired_async_status(1), Some(2));
+}
+
+/// A sequence reused by a synchronous request also loses its earlier async
+/// completion: only a new asynchronous post used to clear it.
+#[test]
+fn reusing_a_sequence_for_a_sync_request_clears_its_previous_async_completion() {
+    let (mut model, mut transport) = ready();
+    let mut first = hshub_update();
+    first[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut first), Ok(NvStatus::OK));
+    model.surface[(LPQ_OFFSET + REQUEST_OFFSET + 5) as usize] = 0;
+    inject_reply(&mut model, 1, 1);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert_eq!(transport.retired_async_status(1), Some(0));
+
+    // 63 later requests wrap the allocator back onto sequence 1, which this
+    // synchronous request reuses and then times out on.
+    transport.last_sequence = 0;
+    model.checks = vec![0x65];
+    let mut second = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut second), Ok(TIMEOUT));
+    assert!(transport.last_execute_published());
+    assert_eq!(transport.last_published_sequence(), Some(1));
+    assert_eq!(transport.retired_async_status(1), None);
+}
+
+/// The published sequence is available only after a call that reached the
+/// queue-head doorbell store.
+#[test]
+fn last_published_sequence_tracks_the_posted_request() {
+    let (mut model, mut transport) = ready();
+    assert_eq!(transport.last_published_sequence(), None);
+    let mut request = hshub_update();
+    request[0] = 1;
+    assert_eq!(transport.execute(&mut model, &mut request), Ok(NO_CALLBACK));
+    assert_eq!(transport.last_published_sequence(), None);
+    request[0] = 2;
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    assert_eq!(transport.last_published_sequence(), Some(1));
+}
+
+/// An async reply whose status read fails is already consumed from MSGQ, so
+/// the command memory, ring element and async slot are released anyway.
+#[test]
+fn async_reply_status_read_failure_still_retires_the_command() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    let mut request = hshub_update();
+    request[0] = 2;
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    assert!(transport.async_record(1).is_some());
+    model.fail_async_status_read = true;
+    inject_reply(&mut model, 1, 1);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(
+        transport.receive(&mut model, &mut scratch),
+        Err(NvStatus(0x997))
+    );
+    assert!(transport.async_record(1).is_none());
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(transport.elements[Queue::Low as usize].in_use, 0);
+    assert_eq!(transport.last_async_status(), 0xff);
+    assert_eq!(transport.async_retired(), 0);
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+}
+
+/// A failed command-head read after the async status read still frees the
+/// async slot and keeps the first error.
+#[test]
+fn async_reply_retire_head_failure_still_frees_the_async_slot() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    let mut request = hshub_update();
+    request[0] = 2;
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    model.fail_retire_head = true;
+    inject_reply(&mut model, 1, 1);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(
+        transport.receive(&mut model, &mut scratch),
+        Err(NvStatus(0x998))
+    );
+    assert!(transport.async_record(1).is_none());
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(transport.elements[Queue::Low as usize].in_use, 0);
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+}
+
+/// When both the status read and the head read fail, the first I/O error is
+/// returned and the async reservation is still released.
+#[test]
+fn async_reply_preserves_the_first_error_and_completes_cleanup() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    let mut request = hshub_update();
+    request[0] = 2;
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    model.fail_async_status_read = true;
+    model.fail_retire_head = true;
+    inject_reply(&mut model, 1, 1);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(
+        transport.receive(&mut model, &mut scratch),
+        Err(NvStatus(0x997))
+    );
+    assert!(transport.async_record(1).is_none());
+    assert_eq!(command_free(&transport), before);
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+}
+
+/// Both non-waiting request forms (`request[0] & 3` 2 and 3) are async;
+/// the callback form 1 still needs a callback.
+#[test]
+fn async_flag_forms_post_and_callback_form_is_refused() {
+    for flag in [2u8, 3u8] {
+        let (mut model, mut transport) = ready();
+        let before = command_free(&transport);
+        let mut request = hshub_update();
+        request[0] = flag;
+        assert_eq!(
+            transport.execute(&mut model, &mut request),
+            Ok(NvStatus::OK)
+        );
+        assert!(transport.pending.is_none());
+        assert_eq!(model.element(0)[0xd], flag);
+        assert_eq!(command_free(&transport), before - 0x40);
+    }
+    let (mut model, mut transport) = ready();
+    let mut request = hshub_update();
+    request[0] = 1;
+    assert_eq!(transport.execute(&mut model, &mut request), Ok(NO_CALLBACK));
+    assert!(!transport.last_execute_published());
+    assert_eq!(model.registers[&LPQ_HEAD], 0);
+}
+
+/// An async reply arriving during a later synchronous wait retires the async
+/// slot and leaves the synchronous request waiting for its own reply.
+#[test]
+fn an_async_reply_during_a_later_wait_retires_only_the_async_slot() {
+    let (mut model, mut transport) = ready();
+    let before = command_free(&transport);
+    let mut first = hshub_update();
+    first[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut first), Ok(NvStatus::OK));
+    assert!(transport.async_record(1).is_some());
+
+    model.passes = 0;
+    model.reply_sequence = Some(1);
+    model.replies = vec![(1, 1, 1, 0, 0, 0, 4), (2, 2, 2, 0, 0, 0, 4)];
+    let mut rpc = hshub_update();
+    assert_eq!(transport.execute(&mut model, &mut rpc), Ok(NvStatus::OK));
+    assert!(transport.async_record(1).is_none());
+    assert!(transport.async_record(2).is_none());
+    assert_eq!(model.element(1)[0xb], 2);
+    assert_eq!(command_free(&transport), before);
+}
+
+/// Sequence allocation skips an async slot until its reply retires it.
+#[test]
+fn sequence_allocation_skips_an_outstanding_async_slot() {
+    let (mut model, mut transport) = ready();
+    let mut first = hshub_update();
+    first[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut first), Ok(NvStatus::OK));
+    transport.last_sequence = 0;
+    let mut second = hshub_update();
+    second[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut second), Ok(NvStatus::OK));
+    assert_eq!(model.element(1)[0xb], 2);
+    assert!(transport.async_record(1).is_some());
+    assert!(transport.async_record(2).is_some());
+
+    inject_reply(&mut model, 1, 1);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(transport.receive(&mut model, &mut scratch), Ok(()));
+    assert!(transport.async_record(1).is_none());
+    assert!(transport.async_record(2).is_some());
+}
+
+/// `shut_down` drops every outstanding async reservation.
+#[test]
+fn shut_down_clears_async_reservations() {
+    let (mut model, mut transport) = ready();
+    let mut request = hshub_update();
+    request[0] = 2;
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    assert!(transport.async_record(1).is_some());
+    transport.shut_down();
+    assert!(transport.async_record(1).is_none());
+    assert!(!transport.is_ready());
+    assert_eq!(transport.pending, None);
+}
+
+/// A reply for a sequence that is neither pending, cancelled nor async is
+/// still refused.
+#[test]
+fn unknown_reply_with_async_slots_outstanding_is_refused() {
+    let (mut model, mut transport) = ready();
+    let mut request = hshub_update();
+    request[0] = 2;
+    assert_eq!(
+        transport.execute(&mut model, &mut request),
+        Ok(NvStatus::OK)
+    );
+    inject_reply(&mut model, 7, 1);
+    let mut scratch = [0u8; 0x20];
+    assert_eq!(
+        transport.receive(&mut model, &mut scratch),
+        Err(NOT_SUPPORTED)
+    );
+    assert!(transport.async_record(1).is_some());
+}
+
+/// The compact async table holds four outstanding requests; a fifth is
+/// refused with NO_MEMORY before it is published so no memory is held.
+#[test]
+fn async_table_full_refuses_before_publishing() {
+    let (mut model, mut transport) = ready();
+    for _ in 0..4 {
+        let mut request = hshub_update();
+        request[0] = 2;
+        assert_eq!(
+            transport.execute(&mut model, &mut request),
+            Ok(NvStatus::OK)
+        );
+    }
+    let head = model.registers[&LPQ_HEAD];
+    let free = command_free(&transport);
+    let mut fifth = hshub_update();
+    fifth[0] = 2;
+    assert_eq!(transport.execute(&mut model, &mut fifth), Ok(NO_MEMORY));
+    assert_eq!(model.registers[&LPQ_HEAD], head);
+    assert_eq!(command_free(&transport), free);
+    assert!(!transport.last_execute_published());
 }

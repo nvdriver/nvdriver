@@ -516,6 +516,7 @@ pub fn read_prom_boost_caps(arch: [u32; 2], prom: impl FnMut(u64) -> Option<u32>
 #[cfg(test)]
 /// Finds the BIT header when its 8-bit checksum
 /// (`sum(bytes[0..hdr_sz]) == 0 mod 256`) passes, skipping unusable candidates.
+#[cfg(test)]
 fn prom_bit_header_checked(rd32: &mut impl FnMut(u64) -> u32) -> Option<(u32, u32, u32, u32)> {
     prom_bit_scan(rd32, true).map(prom_bit_offsets)
 }
@@ -746,6 +747,77 @@ fn prom_pstate40_p0_mclk_khz(
 
 const VBIOS_GPC_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=3_500_000;
 const VBIOS_MCLK_KHZ_RANGE: core::ops::RangeInclusive<u32> = 100_000..=10_000_000;
+
+/// Reads per-board power policy limits from PROM VBIOS Power Policy Table v3.0
+/// (`BIT 'P' +0x2c`, entry `tgpPolicyIdx` at header `+0x0a`, `type = 0x21`
+/// Total GPU, `ch = 0`).
+///
+/// `default_mw` is the VBIOS rated power (capped at `MAX_RATED_POWER_MW`); `max_mw` is the
+/// table's own max (300 W on the 1080 Ti), so `nvidia-smi -pl` may raise the limit up to the
+/// VBIOS-declared maximum, matching stock behaviour.
+#[inline(never)]
+pub fn read_prom_vbios_power_limits(mut rd32: impl FnMut(u64) -> u32) -> Option<PwrLimits> {
+    const BIT_P_POWER_POLICY_PTR: u32 = 0x2c;
+
+    // The shared resolver picks the last usable BIT 'P' v2 token and keeps its
+    // directory pointer raw; only the table pointer it supplies is remapped.
+    let (dptr, image0_end, expansion_delta) =
+        prom_bit_perf_v2_token(&mut rd32, BIT_P_POWER_POLICY_PTR + 4)?;
+    let pp_raw = prom_u32(&mut rd32, dptr + BIT_P_POWER_POLICY_PTR);
+
+    let pptr = adjust_prom_ptr(pp_raw, image0_end, expansion_delta)?;
+    if pptr.checked_add(4)? > PROM_BYTES {
+        return None;
+    }
+    let ver = prom_u8(&mut rd32, pptr);
+    let hsz = u32::from(prom_u8(&mut rd32, pptr + 1));
+    let esz = u32::from(prom_u8(&mut rd32, pptr + 2));
+    let cnt = u32::from(prom_u8(&mut rd32, pptr + 3));
+    // Match the shared Power Policy 3.x decoder used by the Boost 3.0 governor:
+    // the header must cover `tgpPolicyIdx` (+0x0a) and each entry must hold the
+    // 14-byte TGP limit prefix. Shorter tables (e.g. 32-byte headers on other
+    // boards) are valid and must not make reported limits diverge from those
+    // enforced by the governor.
+    if ver != 0x30
+        || hsz <= 0x0a
+        || esz < 14
+        || cnt == 0
+        || cnt > 32
+        || pptr.checked_add(hsz)? > PROM_BYTES
+    {
+        return None;
+    }
+    let entries_end = pptr.checked_add(hsz)?.checked_add(cnt.checked_mul(esz)?)?;
+    if entries_end > PROM_BYTES {
+        return None;
+    }
+    let tgp_idx = u32::from(prom_u8(&mut rd32, pptr + 0x0a));
+    let idx = if tgp_idx < cnt {
+        tgp_idx
+    } else if cnt == 1 && tgp_idx == 0xff {
+        // Older single-entry tables leave the TGP policy index unused (0xff).
+        0
+    } else {
+        return None;
+    };
+    let e = pptr.checked_add(hsz)?.checked_add(idx.checked_mul(esz)?)?;
+    if e.checked_add(14)? > PROM_BYTES
+        || crate::gpu::gv100_pmu_tables::pwr_policy_class(prom_u8(&mut rd32, e)) != 1
+        || prom_u8(&mut rd32, e + 1) != 0
+    {
+        return None;
+    }
+    let min_mw = prom_u32(&mut rd32, e + 2);
+    let rated_mw = prom_u32(&mut rd32, e + 6);
+    let max_mw = prom_u32(&mut rd32, e + 10);
+    let (min_mw, default_mw, max_mw) =
+        crate::gpu::gp10x_boost3::power_envelope_mw(min_mw, rated_mw, max_mw)?;
+    Some(PwrLimits {
+        min_mw,
+        default_mw,
+        max_mw,
+    })
+}
 
 /// BIT `'C'` / `'P'` table pointers shared by the clock decoders.
 struct PromPerfTables {
@@ -4973,6 +5045,13 @@ impl PwrLimits {
             current
         }
     }
+
+    /// Cap from the stored operator slot. `stored_mw == 0` is unset and resolves to `default_mw`.
+    /// Any other stored value is an override and is clamped, including one equal to the static
+    /// board fallback (the GP102 rated 250 W), which is not an unset sentinel.
+    pub const fn resolve_stored(&self, stored_mw: u32) -> u32 {
+        self.retarget(stored_mw, stored_mw == 0)
+    }
 }
 
 pub const GV100_PWR_LIMITS: PwrLimits = PwrLimits {
@@ -7968,6 +8047,29 @@ fn prom_pwr_policy_index(rd32: &mut impl FnMut(u64) -> u32) -> Option<Option<Pro
         }
         nth += 1;
     }
+    // Single-entry tables leave the TGP selector at 0xff; when the sole entry is
+    // the Total GPU policy it is the TGP entry (the secondary selectors are not
+    // consulted for a one-entry table the same way). A non-TGP sole entry falls
+    // through to the selector scan result below. `_nv013040rm` refuses a v3
+    // header below 0x1e bytes, so do not accept the fallback for such a table.
+    if ent_cnt == 1
+        && prom_u8(rd32, ptr + idx_offs[0].0) == 0xff
+        && !(family == 0x30 && hdr_sz < 0x1e)
+    {
+        let entry0 = ptr + hdr_sz;
+        if entry0
+            .checked_add(ent_sz)
+            .is_some_and(|end| end <= PROM_BYTES)
+            && crate::gpu::gv100_pmu_tables::pwr_policy_class(prom_u8(rd32, entry0)) == 1
+            && prom_u8(rd32, entry0 + 1) == 0
+        {
+            return Some(Some(PromPwrPolicyIndex {
+                family,
+                tgp: true,
+                entry: Some(entry0),
+            }));
+        }
+    }
     let Some((nth, idx)) = found else {
         // `_nv013040rm` refuses a header below 0x1e bytes. A table that leaves the PROM window
         // is damaged. A device that is gone also reads 0xff, so the version must still be there.
@@ -8890,6 +8992,44 @@ mod tests {
     }
 
     #[test]
+    fn read_prom_vbios_pwr_limits_single_entry_fallback_requires_tgp_entry() {
+        fn put_u32(buf: &mut [u8], off: usize, value: u32) {
+            buf[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let mut prom = [0u8; 0x1000];
+        bit_header_at(&mut prom, 0x100, 12, 6, 1, true);
+        prom[0x10c..0x112].copy_from_slice(&[0x50, 2, 0x9c, 0x00, 0x00, 0x02]);
+        put_u32(&mut prom, 0x200 + 0x2c, 0x300);
+        // Single policy entry with the selector left at 0xff.
+        prom[0x300..0x30b].copy_from_slice(&[
+            0x30, 0x27, 0x36, 1, 0x14, 0x00, 0x14, 0x00, 0x0a, 0x0f, 0xff,
+        ]);
+        let entry = 0x300 + 0x27;
+        prom[entry] = 0x21;
+        prom[entry + 1] = 0;
+        put_u32(&mut prom, entry + 2, 60_000);
+        put_u32(&mut prom, entry + 6, 75_000);
+        put_u32(&mut prom, entry + 10, 75_000);
+        assert_eq!(
+            read_prom_vbios_pwr_limits(prom_reader(&prom)),
+            Some(PwrLimits {
+                min_mw: 60_000,
+                default_mw: 75_000,
+                max_mw: 75_000,
+            })
+        );
+
+        // A single entry of another policy type (0x03) must not be accepted as TGP.
+        prom[entry] = 0x03;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
+
+        // The TGP type on another channel is also refused.
+        prom[entry] = 0x21;
+        prom[entry + 1] = 1;
+        assert_eq!(read_prom_vbios_pwr_limits(prom_reader(&prom)), None);
+    }
+
+    #[test]
     fn gpu_oem_board_info_from_inforom_populates_live_obd_and_rejects_absent() {
         let mut params = [0xa5u8; 136];
         // Short buffer returns INVALID_PARAM_STRUCT.
@@ -9216,6 +9356,36 @@ mod tests {
             status::OK
         );
         assert_eq!(slot, 15_000);
+    }
+
+    /// The kernel logs "rejecting out-of-range limit" for INVALID_ARGUMENT only, so no
+    /// other refusal of this control may use that status.
+    #[test]
+    fn limit_set_answers_invalid_argument_only_for_a_limit_outside_the_envelope() {
+        let limits = GV100_PWR_LIMITS;
+        let mut slot = limits.default_mw;
+        let mut req = [0u8; 12];
+        put(&mut req, 4, limits.default_mw);
+
+        // Valid wattage, unsupported policy index.
+        req[0] = 0x13;
+        assert_eq!(
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(limits, &mut slot, &mut req),
+            status::NOT_SUPPORTED
+        );
+        // Short parameter block.
+        assert_eq!(
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(limits, &mut slot, &mut req[..8]),
+            status::INVALID_PARAM_STRUCT
+        );
+        // Only the range failure.
+        req[0] = 0;
+        put(&mut req, 4, limits.max_mw + 1);
+        assert_eq!(
+            pmgr_pwr_policy_limit_arb_input_set_for_limits(limits, &mut slot, &mut req),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(slot, limits.default_mw);
     }
 
     #[test]
@@ -10759,6 +10929,272 @@ mod tests {
         assert_eq!(
             read_prom_vbios_clocks(prom_reader(&prom)).map(|c| (c.boost_gpc_khz, c.p0_mclk_khz)),
             Some((901_500, 900_000))
+        );
+    }
+
+    #[test]
+    fn read_prom_vbios_power_limits_parses_gp102_table_with_table_max() {
+        let build_rom =
+            |min_mw: u32, rated_mw: u32, max_mw: u32, ver: u8, hsz: u8, esz: u8| -> [u8; 0x3000] {
+                let mut rom = [0u8; 0x3000];
+                // Image 0 (0x1000) + UEFI Image 1 (0x0800) to exercise expansion-ROM pointer adjustment.
+                rom[0] = 0x55;
+                rom[1] = 0xaa;
+                rom[0x18..0x1a].copy_from_slice(&0x0040u16.to_le_bytes());
+                rom[0x40..0x44].copy_from_slice(b"PCIR");
+                rom[0x50..0x52].copy_from_slice(&8u16.to_le_bytes());
+                rom[0x1000] = 0x55;
+                rom[0x1001] = 0xaa;
+                rom[0x1018..0x101a].copy_from_slice(&0x0040u16.to_le_bytes());
+                rom[0x1040..0x1044].copy_from_slice(b"PCIR");
+                rom[0x1050..0x1052].copy_from_slice(&4u16.to_le_bytes());
+                rom[0x1054] = 0x03;
+                rom[0x1055] = 0x80;
+
+                rom[0x100..0x106].copy_from_slice(b"\xff\xb8BIT\x00");
+                rom[0x108] = 12;
+                rom[0x109] = 6;
+                rom[0x10a] = 1;
+                let cksum = rom[0x100..0x10b]
+                    .iter()
+                    .fold(0u8, |acc, &b| acc.wrapping_add(b));
+                rom[0x10b] = 0u8.wrapping_sub(cksum);
+                // Token 'P' v2, size 0x40, dptr 0x220
+                rom[0x10c] = 0x50;
+                rom[0x10d] = 2;
+                rom[0x10e..0x110].copy_from_slice(&0x0040u16.to_le_bytes());
+                rom[0x110..0x112].copy_from_slice(&0x0220u16.to_le_bytes());
+                // BIT 'P' +0x2c -> Power Policy v3.0 at raw 0x1200 -> actual 0x1a00
+                rom[0x220 + 0x2c..0x220 + 0x30].copy_from_slice(&0x1200u32.to_le_bytes());
+                let pp = 0x1a00usize;
+                rom[pp..pp + 4].copy_from_slice(&[ver, hsz, esz, 1]);
+                let e = pp + usize::from(hsz);
+                rom[e] = 0x21;
+                rom[e + 1] = 0;
+                rom[e + 2..e + 6].copy_from_slice(&min_mw.to_le_bytes());
+                rom[e + 6..e + 10].copy_from_slice(&rated_mw.to_le_bytes());
+                rom[e + 10..e + 14].copy_from_slice(&max_mw.to_le_bytes());
+                rom
+            };
+        let read_rom = |rom: &[u8]| {
+            read_prom_vbios_power_limits(|addr| {
+                let off = (addr - PROM_BASE) as usize;
+                if off + 4 <= rom.len() {
+                    u32::from_le_bytes(rom[off..off + 4].try_into().unwrap())
+                } else {
+                    0xffff_ffff
+                }
+            })
+        };
+
+        // EVGA GTX 1080 Ti VBIOS table (min 125 W, rated 250 W, max 300 W) -> default 250 W, max 300 W.
+        let evga = build_rom(125_000, 250_000, 300_000, 0x30, 38, 46);
+        assert_eq!(
+            read_rom(&evga),
+            Some(PwrLimits {
+                min_mw: 125_000,
+                default_mw: 250_000,
+                max_mw: 300_000,
+            })
+        );
+        // Board with lower rated TDP (220 W): default 220 W, table max 260 W.
+        let low_tdp = build_rom(130_000, 220_000, 260_000, 0x30, 38, 46);
+        assert_eq!(
+            read_rom(&low_tdp),
+            Some(PwrLimits {
+                min_mw: 130_000,
+                default_mw: 220_000,
+                max_mw: 260_000,
+            })
+        );
+        // A compact Power Policy 3.x header/entry (still covering +0x0a and the
+        // 14-byte limit prefix) parses the same limits as the shared decoder.
+        let compact = build_rom(130_000, 220_000, 260_000, 0x30, 32, 42);
+        assert_eq!(read_rom(&compact), read_rom(&low_tdp));
+        // -pl bounds on the 1080 Ti envelope: 125..=300 W accepted, outside rejected.
+        let mut slot = GP102_GTX_1080_TI_PWR_LIMITS.default_mw;
+        assert_eq!(slot, 250_000);
+        let mut req = [0u8; 12];
+        for (mw, ok) in [
+            (300_000, true),
+            (301_000, false),
+            (124_000, false),
+            (125_000, true),
+        ] {
+            put(&mut req, 4, mw);
+            let st = pmgr_pwr_policy_limit_arb_input_set_for_limits(
+                GP102_GTX_1080_TI_PWR_LIMITS,
+                &mut slot,
+                &mut req,
+            );
+            assert_eq!(
+                st,
+                if ok {
+                    status::OK
+                } else {
+                    status::INVALID_ARGUMENT
+                }
+            );
+            if ok {
+                assert_eq!(slot, mw);
+            }
+        }
+        // Corrupt/out-of-range tables are rejected cleanly.
+        assert_eq!(
+            read_rom(&build_rom(100_000, 250_000, 300_000, 0x30, 38, 46)),
+            None
+        );
+        assert_eq!(
+            read_rom(&build_rom(260_000, 280_000, 300_000, 0x30, 38, 46)),
+            None
+        );
+        assert_eq!(
+            read_rom(&build_rom(125_000, 250_000, 400_001, 0x30, 38, 46)),
+            None
+        );
+        assert_eq!(
+            read_rom(&build_rom(125_000, 250_000, 300_000, 0x20, 38, 46)),
+            None
+        );
+        // A header that does not cover +0x0a or an entry without the 14-byte
+        // TGP prefix is refused.
+        assert_eq!(
+            read_rom(&build_rom(125_000, 250_000, 300_000, 0x30, 0x0a, 46)),
+            None
+        );
+        assert_eq!(
+            read_rom(&build_rom(125_000, 250_000, 300_000, 0x30, 32, 13)),
+            None
+        );
+        assert_eq!(read_prom_vbios_power_limits(|_| 0xffff_ffff), None);
+    }
+
+    #[test]
+    fn read_prom_vbios_power_limits_selects_the_header_tgp_policy_index() {
+        let build_rom = |rows: &[(u32, u32, u32)], header_idx: u8| -> [u8; 0x3000] {
+            let mut rom = [0u8; 0x3000];
+            rom[0x100..0x106].copy_from_slice(b"\xff\xb8BIT\x00");
+            rom[0x108] = 12;
+            rom[0x109] = 6;
+            rom[0x10a] = 1;
+            let cksum = rom[0x100..0x10b]
+                .iter()
+                .fold(0u8, |acc, &b| acc.wrapping_add(b));
+            rom[0x10b] = 0u8.wrapping_sub(cksum);
+            rom[0x10c] = 0x50;
+            rom[0x10d] = 2;
+            rom[0x10e..0x110].copy_from_slice(&0x0040u16.to_le_bytes());
+            rom[0x110..0x112].copy_from_slice(&0x0220u16.to_le_bytes());
+            rom[0x220 + 0x2c..0x220 + 0x30].copy_from_slice(&0x1200u32.to_le_bytes());
+            let pp = 0x1200usize;
+            rom[pp..pp + 4].copy_from_slice(&[0x30, 38, 46, rows.len() as u8]);
+            rom[pp + 0x0a] = header_idx;
+            for (index, &(min_mw, rated_mw, max_mw)) in rows.iter().enumerate() {
+                let e = pp + 38 + index * 46;
+                rom[e] = 0x21;
+                rom[e + 1] = 0;
+                rom[e + 2..e + 6].copy_from_slice(&min_mw.to_le_bytes());
+                rom[e + 6..e + 10].copy_from_slice(&rated_mw.to_le_bytes());
+                rom[e + 10..e + 14].copy_from_slice(&max_mw.to_le_bytes());
+            }
+            rom
+        };
+        let read_rom = |rom: &[u8]| {
+            read_prom_vbios_power_limits(|addr| {
+                let off = (addr - PROM_BASE) as usize;
+                if off + 4 <= rom.len() {
+                    u32::from_le_bytes(rom[off..off + 4].try_into().unwrap())
+                } else {
+                    0xffff_ffff
+                }
+            })
+        };
+        let rows = [(125_000, 200_000, 220_000), (150_000, 275_000, 300_000)];
+        assert_eq!(
+            read_rom(&build_rom(&rows, 1)),
+            Some(PwrLimits {
+                min_mw: 150_000,
+                default_mw: 250_000,
+                max_mw: 300_000,
+            })
+        );
+        assert_eq!(read_rom(&build_rom(&rows, 2)), None);
+        // A single-entry table parses with an unused zero or out-of-range header index.
+        for header_idx in [0, 0xff] {
+            assert_eq!(
+                read_rom(&build_rom(&rows[..1], header_idx)),
+                Some(PwrLimits {
+                    min_mw: 125_000,
+                    default_mw: 200_000,
+                    max_mw: 220_000,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn read_prom_vbios_power_limits_keeps_raw_token_pointer_and_uses_last_p_token() {
+        let mut rom = [0u8; 0x3000];
+        // Image 0 = 0x400, UEFI expansion image 1 = 0x400 (delta 0x400).
+        rom[0] = 0x55;
+        rom[1] = 0xaa;
+        rom[0x18..0x1a].copy_from_slice(&0x0040u16.to_le_bytes());
+        rom[0x40..0x44].copy_from_slice(b"PCIR");
+        rom[0x50..0x52].copy_from_slice(&2u16.to_le_bytes());
+        rom[0x400] = 0x55;
+        rom[0x401] = 0xaa;
+        rom[0x418..0x41a].copy_from_slice(&0x0040u16.to_le_bytes());
+        rom[0x440..0x444].copy_from_slice(b"PCIR");
+        rom[0x450..0x452].copy_from_slice(&2u16.to_le_bytes());
+        rom[0x454] = 0x03;
+        rom[0x455] = 0x80;
+
+        rom[0x100..0x106].copy_from_slice(b"\xff\xb8BIT\x00");
+        rom[0x108] = 12;
+        rom[0x109] = 6;
+        rom[0x10a] = 2;
+        let cksum = rom[0x100..0x10b]
+            .iter()
+            .fold(0u8, |acc, &b| acc.wrapping_add(b));
+        rom[0x10b] = 0u8.wrapping_sub(cksum);
+        // Two valid P v2 tokens whose raw directory pointers are above image0_end:
+        // the first points at 0x800, the last at 0x700.
+        for (entry, ptr) in [(0x10cusize, 0x0800u16), (0x112, 0x0700)] {
+            rom[entry] = 0x50;
+            rom[entry + 1] = 2;
+            rom[entry + 2..entry + 4].copy_from_slice(&0x0040u16.to_le_bytes());
+            rom[entry + 4..entry + 6].copy_from_slice(&ptr.to_le_bytes());
+        }
+        // First token at raw 0x800 -> raw policy 0x800 -> actual 0xc00 (220 W).
+        rom[0x800 + 0x2c..0x800 + 0x30].copy_from_slice(&0x0800u32.to_le_bytes());
+        // Last token at raw 0x700 -> raw policy 0x1200 -> actual 0x1600 (250 W).
+        rom[0x700 + 0x2c..0x700 + 0x30].copy_from_slice(&0x1200u32.to_le_bytes());
+        let put_policy = |rom: &mut [u8; 0x3000], at: usize, min: u32, rated: u32, max: u32| {
+            rom[at..at + 4].copy_from_slice(&[0x30, 32, 42, 1]);
+            let e = at + 32;
+            rom[e] = 0x21;
+            rom[e + 1] = 0;
+            rom[e + 2..e + 6].copy_from_slice(&min.to_le_bytes());
+            rom[e + 6..e + 10].copy_from_slice(&rated.to_le_bytes());
+            rom[e + 10..e + 14].copy_from_slice(&max.to_le_bytes());
+        };
+        put_policy(&mut rom, 0xc00, 130_000, 220_000, 260_000);
+        put_policy(&mut rom, 0x1600, 150_000, 250_000, 300_000);
+        let rd = |addr: u64| {
+            let off = (addr - PROM_BASE) as usize;
+            if off + 4 <= rom.len() {
+                u32::from_le_bytes(rom[off..off + 4].try_into().unwrap())
+            } else {
+                0xffff_ffff
+            }
+        };
+        assert_eq!(
+            read_prom_vbios_power_limits(rd),
+            Some(PwrLimits {
+                min_mw: 150_000,
+                default_mw: 250_000,
+                max_mw: 300_000,
+            })
         );
     }
 

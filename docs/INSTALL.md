@@ -37,6 +37,9 @@ sudo dnf install -y \
   kernel-devel-"$(uname -r)" kernel-headers
 ```
 
+Install `xz` if the indexed modules needed for upgrade rollback use the
+`.ko.xz` format. The installer uses it to compare GNU build IDs.
+
 `tools/validate_all.sh --offline` also runs the host sanitizer fixtures, so the
 sanitizer runtimes must be present even when the kernel build succeeds without
 them. Install the package that matches the compiler's libasan soname: on
@@ -206,6 +209,142 @@ What `./install.sh` does automatically:
    The boot binder is armed when `nvidia_rs` is expected to load at boot: with `AUTOLOAD=1`, or with `CONFIGURE_MODPROBE=0` (module loading managed outside the installer). Trial mode leaves it installed but disabled, and a rerun with `BIND_DEV_NODES=0` disables a unit an earlier run enabled, because nothing would create the control node at boot and the unit would wait 60 s before failing.
    Autoloading at boot is opt-in (`AUTOLOAD=1`). By default the installer loads the modules for the current boot only and writes no blacklist. Before rebooting into stock `nvidia`, check for manual overrides and a stale initramfs (Step 5).
 
+The installer requires a readable, permissive module signature and lockdown
+policy and an unsigned image with a matching loaded-module build ID
+before replacing a loaded companion it might need to restore. The build ID
+does not verify an appended module signature, so an indexed companion that is
+correctly signed cannot be accepted from a matching build ID under an enforced
+policy either; finish that upgrade from a maintenance boot with the affected
+modules unloaded. If the policy is unreadable, make the running kernel's policy
+available, including lockdown status in securityfs. If rollback still cannot be
+verified, use a maintenance boot with the affected modules unloaded.
+
+The installer also checks that it can recreate any existing device aliases
+before it starts teardown. If a stock NVIDIA UVM or DRM module conflicts
+with a mounted NVDRIVER alias, arrange a maintenance state with the
+conflicting module or alias absent before running the installer.
+
+The installer's safety and rollback checks are point-in-time checks, not a
+reservation. They verify the current PCI binding, PCI attributes and device
+aliases, but another privileged host operation can change a binding, alias or
+mount after a check and before the following sysfs write, alias publication,
+`nvidia-persistenced` start or rollback bind executes. The checks cannot
+distinguish two physical cards of the same model at the same PCI address
+because the PCI sysfs attributes they compare do not include a unique
+per-device identifier, and an address-based unbind no longer identifies which
+binding it detached once the driver link is gone. Keep GPU clients stopped and
+other privileged PCI, driver, device-node and alias management out of the
+maintenance window from before `./install.sh` snapshots the layout until
+recovery has finished. The installer rechecks restored bindings and device
+nodes before restarting `nvidia-persistenced`, but does not pass a binding
+identity to systemd; keep concurrent PCI management out of that startup as
+well. If the installer reports incomplete recovery or a concurrent change,
+verify the live PCI bindings, device nodes and aliases before restarting GPU
+workloads.
+
+Before teardown the installer records the effective ownership, mode and POSIX
+ACL of the GPU device nodes it manages: native `/dev/nvidia*` nodes, mounted
+aliases, driver-created `/dev/nvidia-rs*` nodes, `/dev/nvidia-caps/*`
+capability nodes and DRM nodes. Install the ACL tools (`getfacl` and
+`setfacl`, from the `acl` package) before running the installer when those
+nodes may carry extended ACLs: without `getfacl` the installer cannot record
+an extended ACL in the rollback snapshot and fails closed if it must recreate
+that node, and without `setfacl` it cannot restore or remove an extended ACL.
+If rollback recreates a GPU device node it reapplies and verifies the recorded
+policy as soon as the node exists: driver-created and alias source nodes before
+saved aliases are republished, and any alias node created during publication
+immediately afterwards. It still replays the policy after an earlier rollback
+error. A recreated node
+briefly carries the driver's creation mode (0666 by default) until that
+replay, and correcting the mode later does not close file descriptors that
+were opened during the window, so keep untrusted local processes out of the
+maintenance window. Nodes whose policy differs from the snapshot are locked to
+mode 0000 while the recorded policy is applied. A failed or interrupted replay
+can still leave a node with a different mode: restricting a node can fail, and
+applying a saved ACL can change mode bits before the recorded mode is restored.
+Verify the permissions of the managed device nodes after incomplete recovery,
+while keeping untrusted local processes out of the maintenance window. A failed
+replay keeps the recorded policy snapshot under
+`/run/nvdriver/device-node-policy` (root-only) so a retry replays the original
+policy instead of adopting the restricted node state as its baseline; the
+snapshot is removed once rollback is verified or the old modules are unloaded.
+A retry that stops before teardown keeps an inherited snapshot, and it stages
+ACL files in a new generation so an interrupted retry leaves the committed
+snapshot intact. Each guarded policy records the PCI device identity (vendor,
+device and subsystem attributes) it was captured from and is replayed only
+while that device is still at the recorded address with the same attributes; a
+retained policy whose current guard or live attributes no longer match the
+recorded PCI device aborts before the snapshot is published or teardown
+begins. A saved alias and its live source that would be bound to one inode
+must carry the same ownership, mode and ACL, and a mismatch aborts before
+teardown instead of letting the alias replay overwrite the source restriction.
+The snapshot also records each alias publication obligation (source, PCI
+device, identity and minor), validates it on retry, and requires rollback to
+republish and verify every saved alias before treating recovery as complete.
+The snapshot also records each original GPU's PCI binding address, minor and
+PCI identity independently of mounted numbered aliases and native node
+policies, so a GPU left unbound by a failed rollback is recovered even when
+userspace reaches its device node through native device nodes alone. The
+pre-teardown vacancy check counts a retained minor awaiting that recovery, so
+a vacant lower minor does not abort a retry before the retained layout is
+validated.
+A retry validates the entire retained layout before changing any live binding.
+If a failed rollback left one or more original GPUs unbound, a retry then
+rebinds them in saved-minor order only while each PCI device still matches its
+recorded identity and its saved minor is the next free one; a replacement
+device at the address is refused. The recovered binding identity verified by
+the bind becomes the snapshot baseline, so a successor binding is rejected
+instead of being prepared or detached. A recovered bind recreates its device
+nodes with the driver's creation policy, so every node that differs from its
+retained policy is locked to mode 0000 before the retry continues, and any
+exit after that bind rechecks and restricts those nodes independently of
+rollback. A node whose recorded policy cannot be verified leaves rollback
+incomplete with `nvidia-persistenced` stopped instead of accepting the
+driver's default creation mode. When the installer stopped
+`nvidia-persistenced` because it was active before teardown, it records that
+restart obligation separately from the rollback layout under
+`/run/nvdriver/persistenced-restart`; a retry restarts the daemon after
+verified recovery or a successful installation even if it is still stopped
+when the retry begins. The obligation survives rollback-layout cleanup and
+module replacement, and is removed only after `systemctl start
+nvidia-persistenced` succeeds; remove that directory to cancel the restart.
+The obligation is recorded before the rollback snapshot is replaced, so an
+interrupted or failed snapshot update still preserves a restart owed by a
+legacy snapshot.
+
+The installer records each bound SR-IOV physical function's enabled VF count
+and verifies it after rollback. `nvidia_rs` disables a PF's SR-IOV VFs on
+unbind unless the kernel's `pci_vfs_assigned()` counts them as guest-assigned
+(`PCI_DEV_FLAGS_ASSIGNED`), and the installer does not recreate them. A VF
+bound to a host driver (such as `pci-stub`) does not establish that flag, and
+sysfs does not expose it, so teardown is refused while a bound PF has any
+enabled VFs: disable them explicitly (`echo 0 | sudo tee
+/sys/bus/pci/devices/<bdf>/sriov_numvfs`) and rerun. The live enabled VF
+count is re-read for every PF exposing `sriov_numvfs` immediately before each
+unbind and teardown is refused while the count is nonzero or unreadable, so
+VFs enabled after the snapshot are not disabled by the unbind. If a failed
+rollback left a PF's VFs different from the recorded count, or a retained
+snapshot records an older enabled count, the rollback or retry refuses until
+the count is reconciled; a refusal that applies to a retained VF count names
+`RECONCILE_VF_COUNTS=1`. Once all of the PF's VFs are disabled, rerun with
+`RECONCILE_VF_COUNTS=1` to release the recorded count and adopt the disabled
+layout; the next successful recovery or installation then restarts
+`nvidia-persistenced` as recorded.
+
+A GP107 binding that received removal preparation stays bound with new runtime
+starts closed until it is unbound and rebound; `prepare_remove` has no undo
+operation, and a quarantined runtime requires a reboot. If another privileged
+operation replaces the binding between the installer's check and its
+`prepare_remove` write, the preparation can apply to the replacement binding.
+Verify which binding was affected, stop GPU clients, and complete its removal
+and rebind before restarting workloads. An interruption after preparation or a
+failed detach can likewise leave the original GP107 binding present and
+unusable. When retirement was not quarantined, close GPU clients, retry the
+`prepare_remove` write, then unbind the device from `nvidia_rs` and bind it
+again to recover it without a reboot. If the driver reports that a reboot is
+required or logs a quarantine reason, reboot instead; retrying preparation does
+not clear a quarantine.
+
 #### Common `./install.sh` options
 
 | Environment Variable | Example | When to use |
@@ -214,6 +353,7 @@ What `./install.sh` does automatically:
 | `BUILD_BRIDGES=0` | `BUILD_BRIDGES=0 ./install.sh` | Skip building the stock `nvidia-uvm.ko` / `nvidia-modeset.ko` bridge modules (use `nvidia_rs.ko`'s built-in UVM instead — useful if stock kernel modules aren't installed or have a different ABI). |
 | `SKIP_VOLTA_FOREVER=1` | `SKIP_VOLTA_FOREVER=1 ./install.sh` | Skip automatic `volta-forever` installation on Volta (V100) GPUs. |
 | `MODPROBE_ARGS=...` | `MODPROBE_ARGS="pci_target=* runtime_engines=1 v100_hbm_ndiv=0" ./install.sh` | Pass options to the immediate `modprobe nvidia_rs` load. With the default `CONFIGURE_MODPROBE=1`, the installer also saves them in `/etc/modprobe.d/nvdriver.conf`. Set `CONFIGURE_MODPROBE=0` to leave modprobe configuration untouched. If the initramfs includes the configuration, rebuild it before rebooting (Step 5). |
+| `RECONCILE_VF_COUNTS=1` | `RECONCILE_VF_COUNTS=1 ./install.sh` | Release a retained snapshot's SR-IOV VF count after the PF's VFs were intentionally left disabled (`sriov_numvfs=0`), instead of restoring the recorded count. |
 | `LLVM=1` | `LLVM=1 make modules` | Required if your distro kernel (such as some Arch/CachyOS kernels) was built with Clang/LLVM. |
 
 Concurrent installs serialize their configuration writes through `/run/lock/nvdriver-policy.lock`; if an install was killed mid-way, remove that directory before the next run.
@@ -484,8 +624,35 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
   ```
   Run both commands again after an update that adds records to a pack. `install.sh` extracts only the packs that are missing, so it keeps an older file. `gp100.fw` has 24 records; the older one had 10 and no graphics firmware.
+- **GP107 CUDA:** Install the GP107 firmware from the Linux firmware project. The graphics initialization files belong under `/lib/firmware/nvidia/gp107/gr/`. The driver needs `sw_nonctx.bin`, `sw_ctx.bin`, `sw_bundle_init.bin` and `sw_method_init.bin` in addition to the signed GPU firmware. Compression is supported when enabled by your kernel. The matching NVIDIA driver object supplies the optional PMU packs for automatic boost.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package). Turing (TU10x/TU11x) release matching, module options and verification are covered in [TURING_GUIDE.md](TURING_GUIDE.md).
   Minimal cloud images (Debian/Fedora/Arch `cloud` images) ship none of it; on Ada the `nvidia/ad102/gsp/*-580.bin` boot files can be extracted from the NVIDIA `.run` with `tools/extract_gsp_boot_ucode.py` (see [the multi-distro field report](FIELD-REPORT-ad107-multi-distro.md)).
+
+On GP107, the optional `gp107-nvenc.fw` pack enables the first hardware
+encoder. The extraction command above includes it. Without the pack, CUDA
+remains available and encoder allocations are rejected. The installer
+extracts and installs this pack by default when the matching RM object is
+available. H.264 encoding has been verified only on the Quadro P2000 Mobile.
+A [Quadro P620 report](https://github.com/nvdriver/nvdriver/pull/332#issuecomment-7487612224)
+describes an encoder hang followed by CUDA context creation failures; the
+cause is unresolved. To use CUDA without the optional encoder firmware,
+set `EXTRACT_FIRMWARE=0` when running the installer, supply the other
+required firmware separately, and omit `gp107-nvenc.fw` from both the
+staged `target/firmware/nvidia-rs/` tree and the installed firmware search
+paths. Disabling automatic extraction alone does not prevent the installer
+from copying an already staged pack.
+
+GP102, GP104 and GP106 run the same signed Pascal CUDA runtime but do not
+initialize NVENC. Encoder allocations on those chips are rejected before
+scheduling work.
+
+If GP107 initialization stops for insufficient memory, look in the kernel
+log (`journalctl -k`) for `bringup note 4c470026`. The next eight-digit
+hexadecimal value is usable VRAM in MiB after the driver's VRAM cap. For
+example, a 512 MiB cap reports `00000200` even when the GPU has more memory.
+Check the `vram_limit_mb` setting and any per-device `vram_limit_mb_map` override
+before investigating platform firmware. A zero value without a cap can
+indicate that the platform firmware did not initialize the GPU.
 
 ### GP104 recovery after a Devinit DMA timeout
 
@@ -556,6 +723,26 @@ Then load the module again; until it is reloaded it keeps refusing this GPU. Whe
 
 A second write tries again, with another reset if the first got that far. If it keeps failing, only a reboot helps. If a teardown worker gives up more memory later, the module is in use again: write once more, which resets the GPU once more. A clear WPR2 after the reset proves the reset only if WPR2 was set before it; otherwise it is a consistency check (`docs/STOCK_DIVERGENCES.md`, SD-49).
 
+### Preparing a GP107 device for manual unbind
+
+Close GPU applications first. As root, write `1` to
+`/sys/bus/pci/devices/<BDF>/prepare_remove` before writing the device address
+to the driver's `unbind` file. Preparation stops the runtime worker and
+blocks new runtime starts until the next bind. Only proceed with unbind if
+preparation succeeds. If preparation is interrupted or times out, the driver
+keeps the device bound while the worker retires, and the write can be retried.
+If an interrupted preparation or failed detach left the original binding in
+place, retry this preparation and then complete the unbind and bind to
+`nvidia_rs` to recover a nonquarantined GPU; a retry does not clear a
+quarantine, so a runtime the driver reports as quarantined still requires a
+reboot.
+
+If firmware retirement fails and the driver reports that a reboot is required,
+`dmesg` shows the quarantine reason (`GP107 runtime quarantined` and the stored
+runtime error) while the device is still bound. The driver retains the hardware
+backing and keeps the module pinned. Reboot before trying to bind this GPU
+again or unload the module.
+
 ### Testing Safely Without Risking Your Host Desktop (VFIO VM)
 
 If you have an iGPU or second GPU and IOMMU enabled, test `nvdriver` inside a disposable QEMU/KVM VFIO VM instead of bare metal:
@@ -610,6 +797,7 @@ sudo rm -f \
   /etc/systemd/system/nvdriver-devnodes.service \
   /etc/systemd/system/nvidia-cdi-refresh.service.d/10-nvdriver-dev-char.conf \
   /usr/local/sbin/nvdriver-bind-dev-nodes \
+  /usr/local/sbin/nvdriver_gpu_minor.py \
   /usr/local/sbin/nvdriver-cdi-patch
 sudo rm -rf "/lib/modules/$(uname -r)/updates/nvdriver"
 sudo depmod -a

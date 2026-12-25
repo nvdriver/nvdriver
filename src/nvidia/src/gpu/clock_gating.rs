@@ -22,7 +22,8 @@
 //! vectors. It is intentionally not connected to these production loaders;
 //! a later change must wire a chip-gated selector through every load and
 //! teardown path before GM200 table execution is enabled.
-use super::clock_gating_tables::{BLCG, ENGINE_DESCRIPTORS, SLCG};
+use super::clock_gating_gp102_tables as gp102;
+use super::clock_gating_tables::{self as gv100, BLCG, ENGINE_DESCRIPTORS, SLCG};
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
@@ -106,16 +107,48 @@ pub trait Services: RegisterIo {
     fn graphics_slot_1038(&mut self) -> Result<(), NvStatus>;
 }
 
+/// The BLCG, SLCG and engine-descriptor tables one chip's GPU object carries.
+#[derive(Clone, Copy)]
+pub struct Tables {
+    pub blcg: &'static [gv100::Table<(u32, u32)>],
+    pub slcg: &'static [gv100::Table<(u32, u32, u32)>],
+    pub engine_descriptors: &'static [(u32, u32)],
+}
+
+pub const GV100_TABLES: Tables = Tables {
+    blcg: BLCG,
+    slcg: SLCG,
+    engine_descriptors: ENGINE_DESCRIPTORS,
+};
+
+pub const GP102_TABLES: Tables = Tables {
+    blcg: gp102::BLCG,
+    slcg: gp102::SLCG,
+    engine_descriptors: gp102::ENGINE_DESCRIPTORS,
+};
+
 /// _nv030423rm with _nv030556rm: the first listed table, or none.
 pub fn blcg_table(table: u32) -> &'static [(u32, u32)] {
-    BLCG.iter()
+    blcg_table_in(&GV100_TABLES, table)
+}
+
+pub fn blcg_table_in(tables: &Tables, table: u32) -> &'static [(u32, u32)] {
+    tables
+        .blcg
+        .iter()
         .find(|entry| entry.0 == table)
         .map_or(&[], |entry| entry.1)
 }
 
 /// _nv030728rm with _nv030732rm: the first listed table, or none.
 pub fn slcg_table(table: u32) -> &'static [(u32, u32, u32)] {
-    SLCG.iter()
+    slcg_table_in(&GV100_TABLES, table)
+}
+
+pub fn slcg_table_in(tables: &Tables, table: u32) -> &'static [(u32, u32, u32)] {
+    tables
+        .slcg
+        .iter()
         .find(|entry| entry.0 == table)
         .map_or(&[], |entry| entry.1)
 }
@@ -127,7 +160,12 @@ pub const fn is_graphics_table(table: u32) -> bool {
 
 /// _nv030519rm.
 pub fn engine_descriptor(table: u32) -> u32 {
-    ENGINE_DESCRIPTORS
+    engine_descriptor_in(&GV100_TABLES, table)
+}
+
+pub fn engine_descriptor_in(tables: &Tables, table: u32) -> u32 {
+    tables
+        .engine_descriptors
         .iter()
         .find(|entry| entry.0 == table)
         .map_or(UNLISTED_DESCRIPTOR, |entry| entry.1)
@@ -144,16 +182,25 @@ pub fn load_blcg<S: Services>(
     inputs: Inputs,
     table: u32,
 ) -> Result<(), NvStatus> {
+    load_blcg_in(services, inputs, table, &GV100_TABLES)
+}
+
+pub fn load_blcg_in<S: Services>(
+    services: &mut S,
+    inputs: Inputs,
+    table: u32,
+    tables: &Tables,
+) -> Result<(), NvStatus> {
     let child = inputs.gpu_22c8.and_then(|object| object.child_11d8);
     if child.is_some_and(|child| child.byte_183) {
         return Ok(());
     }
-    let entries = blcg_table(table);
+    let entries = blcg_table_in(tables, table);
     if entries.is_empty() {
         return Ok(());
     }
     if !is_graphics_table(table) {
-        let descriptor = engine_descriptor(table);
+        let descriptor = engine_descriptor_in(tables, table);
         let enabled = services.feature_state(FEATURE_BLCG, descriptor)? != 1;
         services.record_feature(FEATURE_BLCG, descriptor, enabled)?;
         for &(offset, value) in entries {
@@ -181,7 +228,15 @@ pub fn load_blcg<S: Services>(
 
 /// _nv030310rm(gpu, table): writes zero to every register of the table.
 pub fn clear_blcg<S: Services>(services: &mut S, table: u32) -> Result<(), NvStatus> {
-    let entries = blcg_table(table);
+    clear_blcg_in(services, table, &GV100_TABLES)
+}
+
+pub fn clear_blcg_in<S: Services>(
+    services: &mut S,
+    table: u32,
+    tables: &Tables,
+) -> Result<(), NvStatus> {
+    let entries = blcg_table_in(tables, table);
     if entries.is_empty() {
         return Ok(());
     }
@@ -204,11 +259,20 @@ pub fn load_slcg<S: Services>(
     inputs: Inputs,
     table: u32,
 ) -> Result<(), NvStatus> {
+    load_slcg_in(services, inputs, table, &GV100_TABLES)
+}
+
+pub fn load_slcg_in<S: Services>(
+    services: &mut S,
+    inputs: Inputs,
+    table: u32,
+    tables: &Tables,
+) -> Result<(), NvStatus> {
     let child = inputs.gpu_22c8.and_then(|object| object.child_11d8);
     if child.is_some_and(|child| child.byte_184) {
         return Ok(());
     }
-    let entries = slcg_table(table);
+    let entries = slcg_table_in(tables, table);
     if entries.is_empty() {
         return Ok(());
     }
@@ -216,7 +280,7 @@ pub fn load_slcg<S: Services>(
     let descriptor = if graphics {
         GRAPHICS_DESCRIPTOR
     } else {
-        engine_descriptor(table)
+        engine_descriptor_in(tables, table)
     };
     let mut first = false;
     if services.feature_state(FEATURE_SLCG, descriptor)? != 1 {
@@ -260,11 +324,21 @@ pub fn graphics_blcg<S: Services>(
     graphics: GraphicsInputs,
     load: bool,
 ) -> Result<NvStatus, NvStatus> {
+    graphics_blcg_in(services, inputs, graphics, load, &GV100_TABLES)
+}
+
+pub fn graphics_blcg_in<S: Services>(
+    services: &mut S,
+    inputs: Inputs,
+    graphics: GraphicsInputs,
+    load: bool,
+    tables: &Tables,
+) -> Result<NvStatus, NvStatus> {
     let table = |services: &mut S, table| {
         if load {
-            load_blcg(services, inputs, table)
+            load_blcg_in(services, inputs, table, tables)
         } else {
-            clear_blcg(services, table)
+            clear_blcg_in(services, table, tables)
         }
     };
     table(services, GRAPHICS_TABLES[0])?;
@@ -286,14 +360,23 @@ pub fn graphics_slcg<S: Services>(
     inputs: Inputs,
     graphics: GraphicsInputs,
 ) -> Result<(), NvStatus> {
-    load_slcg(services, inputs, GRAPHICS_TABLES[0])?;
+    graphics_slcg_in(services, inputs, graphics, &GV100_TABLES)
+}
+
+pub fn graphics_slcg_in<S: Services>(
+    services: &mut S,
+    inputs: Inputs,
+    graphics: GraphicsInputs,
+    tables: &Tables,
+) -> Result<(), NvStatus> {
+    load_slcg_in(services, inputs, GRAPHICS_TABLES[0], tables)?;
     if graphics.gr_160c {
-        load_slcg(services, inputs, GRAPHICS_TABLES[1])?;
+        load_slcg_in(services, inputs, GRAPHICS_TABLES[1], tables)?;
     }
     if services.graphics_slot_c78()? != 0 {
-        load_slcg(services, inputs, GRAPHICS_TABLES[2])?;
+        load_slcg_in(services, inputs, GRAPHICS_TABLES[2], tables)?;
         if graphics.gr_160c {
-            load_slcg(services, inputs, GRAPHICS_TABLES[3])?;
+            load_slcg_in(services, inputs, GRAPHICS_TABLES[3], tables)?;
         }
     }
     Ok(())
@@ -306,16 +389,61 @@ pub fn graphics_clock_gating<S: Services>(
     inputs: Inputs,
     graphics: GraphicsInputs,
 ) -> Result<NvStatus, NvStatus> {
+    graphics_clock_gating_in(services, inputs, graphics, &GV100_TABLES)
+}
+
+pub fn graphics_clock_gating_in<S: Services>(
+    services: &mut S,
+    inputs: Inputs,
+    graphics: GraphicsInputs,
+    tables: &Tables,
+) -> Result<NvStatus, NvStatus> {
     // _nv033245rm, the Graphics function at +d10.
     if services.read32(PMC_ENABLE)? & PMC_ENABLE_GRAPHICS == 0 {
         return Ok(NvStatus::OK);
     }
-    graphics_blcg(services, inputs, graphics, true)?;
-    load_blcg(services, inputs, TABLE_13B000)?;
+    graphics_blcg_in(services, inputs, graphics, true, tables)?;
+    load_blcg_in(services, inputs, TABLE_13B000, tables)?;
     if graphics.gr_1596 {
         services.graphics_slot_1038()?;
     }
-    graphics_slcg(services, inputs, graphics)?;
+    graphics_slcg_in(services, inputs, graphics, tables)?;
+    Ok(NvStatus::OK)
+}
+
+/// Tables the GP102 Falcon start paths have already programmed by the time the
+/// signed runtime resets GR: PMU (0x10a000) and SEC2 (0x87000). Stock loads
+/// their tables before those Falcons start; rewriting them while the Falcon
+/// runs is not part of Graphics PreInitLocked.
+const GP102_RUNNING_FALCON_TABLES: [u32; 2] = [0x10a000, 0x87000];
+
+/// GP102 counterpart of `graphics_clock_gating`: the four Graphics tables and
+/// 0x13b000 exactly as _nv033505rm loads them, then the remaining GP102 BLCG
+/// and SLCG tables whose engines the signed runtime brings up without the
+/// stock per-engine PreInitLocked/load routines. Returns the executed status,
+/// which is always success; a provider failure is the outer error.
+pub fn gp102_clock_gating<S: Services>(
+    services: &mut S,
+    inputs: Inputs,
+    graphics: GraphicsInputs,
+) -> Result<NvStatus, NvStatus> {
+    // stock divergence SD-271: stock writes each engine's BLCG/SLCG table from
+    // its own PreInitLocked; the signed runtime replaces those routines and
+    // applies the GP102 tables in this bulk pass (except running Falcon tables).
+    graphics_clock_gating_in(services, inputs, graphics, &GP102_TABLES)?;
+    for &(table, _) in GP102_TABLES.blcg {
+        if !is_graphics_table(table)
+            && table != TABLE_13B000
+            && !GP102_RUNNING_FALCON_TABLES.contains(&table)
+        {
+            load_blcg_in(services, inputs, table, &GP102_TABLES)?;
+        }
+    }
+    for &(table, _) in GP102_TABLES.slcg {
+        if !is_graphics_table(table) && !GP102_RUNNING_FALCON_TABLES.contains(&table) {
+            load_slcg_in(services, inputs, table, &GP102_TABLES)?;
+        }
+    }
     Ok(NvStatus::OK)
 }
 
@@ -643,6 +771,65 @@ mod tests {
             model.trace,
             ["r:200:1fecdff1", "q:7:d334df00:0", "s:7:d334df00:1"]
         );
+    }
+
+    #[test]
+    fn gp102_tables_and_loader_use_the_gp102_object_and_skip_running_falcons() {
+        use super::super::clock_gating_gp102_tables as gp102;
+        assert_eq!(gp102::BLCG.len(), 0x12);
+        assert_eq!(gp102::SLCG.len(), 0x15);
+        assert_eq!(
+            engine_descriptor_in(&GP102_TABLES, 0x400000),
+            GRAPHICS_DESCRIPTOR
+        );
+        assert_eq!(engine_descriptor_in(&GP102_TABLES, 0x1b0000), 0xed0b6500);
+        assert_eq!(
+            engine_descriptor_in(&GP102_TABLES, 0x240000),
+            UNLISTED_DESCRIPTOR
+        );
+        assert_eq!(
+            blcg_table_in(&GP102_TABLES, 0x100000),
+            [
+                (0x100d10, 0xc242),
+                (0x100d30, 0xc242),
+                (0x100d3c, 0x242),
+                (0x100d48, 0xc242),
+                (0x100c98, 0x4242),
+            ]
+        );
+        let mut model = Model {
+            reads: [0x1fec_dff1].into(),
+            c78: 6,
+            ..Model::default()
+        };
+        assert_eq!(
+            gp102_clock_gating(&mut model, PRESENT, BOTH),
+            Ok(NvStatus::OK)
+        );
+        let wrote = |target: &str| model.trace.iter().any(|entry| entry == target);
+        // GP102's Graphics tables, including the 0x419fd0 rows GV100 does not carry.
+        assert!(wrote("g:4041f0:c646"));
+        assert!(wrote("g:419a40:c242"));
+        assert!(wrote("g:419fd0:c044"));
+        assert!(!wrote("g:419c80:4048"));
+        // Non-Graphics blocks the signed runtime leaves unconfigured.
+        assert!(wrote("w:100d10:c242"));
+        assert!(wrote("w:1c8f20:c042"));
+        assert!(wrote("w:1b8018:1ff"));
+        // 0x13b000 is loaded once, through _nv033505rm.
+        assert_eq!(
+            model
+                .trace
+                .iter()
+                .filter(|entry| *entry == "w:13c820:1004a")
+                .count(),
+            1
+        );
+        // PMU (0x10a000) and SEC2 (0x87000) are running at this point.
+        assert!(!model
+            .trace
+            .iter()
+            .any(|entry| { entry.starts_with("w:10a") || entry.starts_with("w:87") }));
     }
 
     #[test]

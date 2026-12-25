@@ -82,6 +82,10 @@ pub struct UvmGpuDescriptor {
     pub fault_ring_cpu: usize,
     pub fault_ring_size: u32,
     pub gpu_id: u32,
+    /// Device-instance lifetime from the GPU registry: a replacement GPU at
+    /// the same PCI location and numeric gpu_id has a different value, so
+    /// retirement is never inherited across a different UUID.
+    pub device_lifetime: u64,
 }
 
 static ECC_ERROR_ZERO: u8 = 0;
@@ -152,6 +156,7 @@ impl UvmGpuDescriptor {
             fault_ring_cpu: 0,
             fault_ring_size: 0,
             gpu_id: 0,
+            device_lifetime: 0,
         }
     }
 
@@ -184,6 +189,7 @@ impl UvmGpuDescriptor {
             fault_ring_cpu: 0,
             fault_ring_size: 0,
             gpu_id: 0,
+            device_lifetime: 0,
         }
     }
 
@@ -526,6 +532,9 @@ struct RegisteredGpu {
     /// End of the PMA frame window (`set_gpu_pma_window`): `pma_alloc_pages` hands out no frame
     /// at or past it. `u64::MAX`: the frame buffer bounds it; 0: no window, every frame refused.
     pma_limit: u64,
+    /// Device-wide DMA retirement was recorded for this GPU; cleared when a live
+    /// runtime registers the GPU again.
+    device_retired: bool,
 }
 
 impl RegisteredGpu {
@@ -653,6 +662,9 @@ struct DeviceSlot {
     handle: u64,
     session_handle: u64,
     gpu_index: usize,
+    /// GPU registry generation the device was created against; a same-UUID
+    /// re-registration under another lifetime is a different GPU instance.
+    device_lifetime: u64,
     retiring: bool,
     prefetch_faults_enabled: bool,
 }
@@ -775,6 +787,7 @@ struct ChannelSlot {
     tsg_handle: u64,
     num_gp_fifo_entries: u32,
     hw_gpu_id: u32,
+    hw_device_lifetime: u64,
     hw_runlist: u32,
     hw_tsg_id: u16,
     hw_chid: u16,
@@ -1018,6 +1031,10 @@ struct RetainedChannelSlot {
     user_channel: u32,
     owner: BridgeOwner,
     stopped: bool,
+    gpu_id: Option<u32>,
+    device_lifetime: u64,
+    engine_lifetime: u64,
+    device_retired: bool,
     bound_resources: u32,
     work_submit_token: u32,
 }
@@ -1118,6 +1135,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if let Some(idx) = self.find_gpu_index(&desc.uuid) {
             if let Some(slot) = self.gpus[idx].as_mut() {
                 slot.desc = desc;
+                slot.device_retired = false;
                 return Ok(idx);
             }
         }
@@ -1129,6 +1147,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     pma_floor: self.pma_floor,
                     pma_next_phys: self.pma_floor,
                     pma_limit: u64::MAX,
+                    device_retired: false,
                 });
                 return Ok(idx);
             }
@@ -1305,6 +1324,11 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             return Err(status::INVALID_STATE);
         }
         let gpu_index = self.find_gpu_index(uuid).ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
+        let device_lifetime = self.gpus[gpu_index]
+            .as_ref()
+            .ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?
+            .desc
+            .device_lifetime;
         let handle = self.alloc_handle();
         for slot in &mut self.devices {
             if slot.is_none() {
@@ -1312,6 +1336,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     handle,
                     session_handle: session,
                     gpu_index,
+                    device_lifetime,
                     retiring: false,
                     prefetch_faults_enabled: false,
                 });
@@ -1395,6 +1420,22 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
 
     fn device_gpu(&self, device: u64) -> Result<&UvmGpuDescriptor, NvStatus> {
         Ok(&self.device_registered_gpu(device)?.desc)
+    }
+
+    fn device_lifetime_for_va_space(&self, va_space: u64) -> u64 {
+        self.address_space_slot(va_space)
+            .and_then(|vas| self.device_slot(vas.device_handle).ok())
+            .and_then(|dev| self.gpus[dev.gpu_index].as_ref())
+            .map_or(0, |gpu| gpu.desc.device_lifetime)
+    }
+
+    fn channel_device_lifetime(&self, channel: u64) -> u64 {
+        self.channel_slot_index(channel)
+            .and_then(|idx| self.channels[idx])
+            .and_then(|c| self.tsg_slot(c.tsg_handle))
+            .map_or(0, |(_, tsg)| {
+                self.device_lifetime_for_va_space(tsg.va_space_handle)
+            })
     }
 
     /// `nvUvmInterfaceGetGpuInfo` (`nv_uvm_interface.c:655-672`).
@@ -1986,6 +2027,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     tsg_handle: tsg,
                     num_gp_fifo_entries: params.num_gp_fifo_entries,
                     hw_gpu_id: 0,
+                    hw_device_lifetime: 0,
                     hw_runlist: 0,
                     hw_tsg_id: 0,
                     hw_chid: 0,
@@ -2701,6 +2743,16 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         }
     }
 
+    /// Physical address and system-memory aperture registered for this UVM VA space.
+    pub fn vas_page_directory(&self, va_space: u64) -> Option<(u64, bool)> {
+        let slot = self
+            .address_spaces
+            .iter()
+            .flatten()
+            .find(|slot| slot.handle == va_space)?;
+        slot.page_dir.map(|root| (root.phys, !root.vidmem))
+    }
+
     /// Returns `(user_client, user_va_space)` for a duped user VA space, or `None` for
     /// UVM-internal VA spaces.
     pub fn vas_user_handles(&self, va_space: u64) -> Option<(u32, u32)> {
@@ -2778,6 +2830,88 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             check(c.owner, c.user_client, c.user_channel),
             (c.va_space_handle, c.user_client, c.user_channel),
         )
+    }
+
+    /// Record device-wide DMA retirement before recycling the GPU or its engine slot.
+    /// `device_lifetime` is the retiring GPU registry generation; zero matches any
+    /// registration with `gpu_id` (older callers/tests). A live replacement GPU
+    /// at the same address has a different lifetime and is not retired.
+    pub fn retire_gpu_channels(&mut self, gpu_id: u32, device_lifetime: u64) {
+        let matches = |id: u32, lifetime: u64| {
+            id == gpu_id && (device_lifetime == 0 || lifetime == device_lifetime)
+        };
+        for gpu in self.gpus.iter_mut().flatten() {
+            if matches(gpu.desc.gpu_id, gpu.desc.device_lifetime) {
+                gpu.device_retired = true;
+            }
+        }
+        for channel in self.channels.iter_mut().flatten() {
+            if matches(channel.hw_gpu_id, channel.hw_device_lifetime) && channel.has_hw_resources()
+            {
+                channel.hw_retiring = true;
+                channel.hw_inst_phys = 0;
+                channel.hw_userd_phys = 0;
+                channel.hw_gpfifo_bytes = 0;
+            }
+        }
+        for channel in self.retained_channels.iter_mut().flatten() {
+            if channel.gpu_id == Some(gpu_id)
+                && (device_lifetime == 0 || channel.device_lifetime == device_lifetime)
+            {
+                channel.device_retired = true;
+            }
+        }
+    }
+
+    /// Record the native engine bound to a channel at the checked retain lookup.
+    pub fn set_retained_channel_engine_lifetime(&mut self, handle: u64, lifetime: u64) {
+        if let Some(channel) = self
+            .retained_channels
+            .iter_mut()
+            .flatten()
+            .find(|channel| channel.handle == handle)
+        {
+            channel.engine_lifetime = lifetime;
+        }
+    }
+
+    /// Confirm retirement against the native engine that owned this reference.
+    pub fn confirm_retained_channel_engine_retired(
+        &mut self,
+        handle: u64,
+        engine_retired: impl FnOnce(u64) -> bool,
+    ) -> bool {
+        let Some(channel) = self
+            .retained_channels
+            .iter_mut()
+            .flatten()
+            .find(|channel| channel.handle == handle)
+        else {
+            return false;
+        };
+        if !channel.device_retired
+            && channel.engine_lifetime != 0
+            && engine_retired(channel.engine_lifetime)
+        {
+            channel.device_retired = true;
+        }
+        channel.device_retired
+    }
+
+    /// The native engine lifetime recorded at the checked retain lookup, or 0.
+    pub fn retained_channel_engine_lifetime(&self, handle: u64) -> u64 {
+        self.retained_channels
+            .iter()
+            .flatten()
+            .find(|channel| channel.handle == handle)
+            .map_or(0, |channel| channel.engine_lifetime)
+    }
+
+    pub fn retained_channel_device_retired(&self, handle: u64) -> bool {
+        self.retained_channels
+            .iter()
+            .flatten()
+            .any(|channel| channel.handle == handle && channel.device_retired)
     }
 
     /// Returns the 16-byte GPU UUID for a UVM device handle.
@@ -2909,7 +3043,20 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if user_client == 0 || user_channel == 0 {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        self.active_address_space_slot(va_space)?;
+        let device_handle = self.active_address_space_slot(va_space)?.device_handle;
+        let gpu_id = self.vas_hw_info(va_space).map(|(gpu, _, _, _)| gpu);
+        let engine_lifetime = self.vas_hw_lifetime(va_space);
+        // The retirement state belongs to the VA space's own device registration,
+        // not to any registry entry that happens to share its numeric GPU ID. A
+        // same-UUID re-registration under a new lifetime is a different device.
+        let device = self.device_slot(device_handle)?;
+        let gpu = self.gpus[device.gpu_index]
+            .as_ref()
+            .ok_or(NV_ERR_GPU_UUID_NOT_FOUND)?;
+        if device.device_lifetime != gpu.desc.device_lifetime {
+            return Err(status::INVALID_STATE);
+        }
+        let (device_lifetime, device_retired) = (gpu.desc.device_lifetime, gpu.device_retired);
         let handle = self.alloc_handle();
         for slot in self.retained_channels.iter_mut() {
             if slot.is_none() {
@@ -2920,6 +3067,10 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
                     user_channel,
                     owner,
                     stopped: false,
+                    gpu_id,
+                    device_lifetime,
+                    engine_lifetime,
+                    device_retired,
                     bound_resources: 0,
                     work_submit_token: 0,
                 });
@@ -2930,14 +3081,53 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
     }
 
     /// `nvUvmInterfaceBindChannelResources` (`nv_uvm_interface.c:1401-1419`).
+    /// Whether `retained_channel` may bind natively: not retired and its
+    /// registry device lifetime still matches the VA space's current one.
+    /// Checked before the native bind so a refused bind mutates nothing.
+    pub fn retained_channel_exists(&self, retained_channel: u64) -> bool {
+        self.retained_channels
+            .iter()
+            .flatten()
+            .any(|c| c.handle == retained_channel)
+    }
+
+    pub fn retained_channel_bindable(&self, retained_channel: u64) -> bool {
+        let Some(slot) = self
+            .retained_channels
+            .iter()
+            .flatten()
+            .find(|c| c.handle == retained_channel)
+        else {
+            return false;
+        };
+        !slot.device_retired
+            && self.device_lifetime_for_va_space(slot.va_space_handle) == slot.device_lifetime
+    }
+
     pub fn bind_channel_resources(&mut self, retained_channel: u64, count: u32) -> NvStatus {
-        for slot in self.retained_channels.iter_mut().flatten() {
-            if slot.handle == retained_channel {
-                slot.bound_resources = count;
-                return NvStatus::OK;
-            }
+        let Some(index) = self
+            .retained_channels
+            .iter()
+            .position(|slot| slot.is_some_and(|channel| channel.handle == retained_channel))
+        else {
+            return NV_ERR_INVALID_OBJECT_HANDLE;
+        };
+        let (va_space, device_lifetime, device_retired) = {
+            let slot = self.retained_channels[index].expect("matched slot");
+            (
+                slot.va_space_handle,
+                slot.device_lifetime,
+                slot.device_retired,
+            )
+        };
+        let current_lifetime = self.device_lifetime_for_va_space(va_space);
+        if device_retired || current_lifetime != device_lifetime {
+            return crate::uvm::status::INVALID_STATE;
         }
-        NV_ERR_INVALID_OBJECT_HANDLE
+        if let Some(slot) = self.retained_channels[index].as_mut() {
+            slot.bound_resources = count;
+        }
+        NvStatus::OK
     }
 
     /// `nvUvmInterfaceStopChannel` (`nv_uvm_interface.c:1431-1439`).
@@ -3335,17 +3525,11 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         Ok((index, slot))
     }
 
-    /// Returns `(va_space_handle, gpu_id, bar0_vaddr, hw_pde3, hw_pde0, hw_runlist, hw_tsg_id)`
+    /// Returns `(va_space_handle, gpu_id, bar0_vaddr, hw_pde3, hw_pde0, ce_index, hw_tsg_id)`
     /// for an allocating TSG.
     pub fn tsg_hw_info(&self, tsg: u64) -> Option<(u64, u32, usize, u64, u64, u32, u16)> {
         let (idx, t) = self.active_tsg_slot(tsg).ok()?;
         let (gpu_id, bar0, pde3, pde0) = self.vas_hw_info(t.va_space_handle)?;
-        // GV100: CE2..CE8 -> runlists 6..=12; CE0/1 -> runlist 0.
-        let runlist = if t.engine_index >= 2 && t.engine_index <= 8 {
-            t.engine_index + 4
-        } else {
-            0
-        };
         let hw_tsg_id = (32 + idx) as u16;
         Some((
             t.va_space_handle,
@@ -3353,7 +3537,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             bar0,
             pde3,
             pde0,
-            runlist,
+            t.engine_index,
             hw_tsg_id,
         ))
     }
@@ -3368,11 +3552,13 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         hw_inst_phys: u64,
         hw_userd_phys: u64,
     ) -> Option<u16> {
+        let device_lifetime = self.channel_device_lifetime(channel);
         for (idx, slot) in self.channels.iter_mut().enumerate() {
             if let Some(c) = slot.as_mut() {
                 if c.handle == channel {
                     let hw_chid = (64 + idx) as u16;
                     c.hw_gpu_id = gpu_id;
+                    c.hw_device_lifetime = device_lifetime;
                     c.hw_runlist = runlist;
                     c.hw_tsg_id = hw_tsg_id;
                     c.hw_chid = hw_chid;
@@ -3396,6 +3582,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         va_base: u64,
         bytes: u64,
     ) {
+        let device_lifetime = self.channel_device_lifetime(channel);
         if let Some(c) = self
             .channels
             .iter_mut()
@@ -3403,6 +3590,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
             .find(|c| c.handle == channel)
         {
             c.hw_gpu_id = gpu_id;
+            c.hw_device_lifetime = device_lifetime;
             c.hw_lifetime = lifetime;
             c.hw_gpfifo_pde3 = pde3;
             c.hw_gpfifo_pde0 = pde0;
@@ -5685,6 +5873,189 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_gpu_retirement_releases_only_its_uvm_channels() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let gpu_a = [0x87; 16];
+        let gpu_b = [0x88; 16];
+        let mut make = |uuid, gpu| {
+            let mut desc = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+            desc.gpu_id = gpu;
+            desc.device_lifetime = u64::from(gpu);
+            reg.add_probed_gpu(desc).unwrap();
+            let (session, _) = reg.session_create().unwrap();
+            let device = reg.device_create(session, &uuid).unwrap();
+            let (vas, _) = reg.address_space_create(device, 0, 1 << 49, false).unwrap();
+            let retained = reg
+                .retain_channel(vas, 1, 2, BridgeOwner::default())
+                .unwrap();
+            let tsg = reg
+                .tsg_allocate(
+                    vas,
+                    UvmGpuTsgAllocParams {
+                        engine_type: 1,
+                        engine_index: 0,
+                    },
+                )
+                .unwrap();
+            let ch = reg
+                .channel_allocate(
+                    tsg,
+                    UvmGpuChannelAllocParams {
+                        num_gp_fifo_entries: 16,
+                        gp_fifo_loc: 1,
+                        gp_put_loc: 1,
+                    },
+                )
+                .unwrap();
+            reg.channel_set_hw(ch, gpu, 2, 3, 0x1000, 0x2000).unwrap();
+            reg.channel_set_gpfifo_mapping(
+                ch,
+                gpu,
+                u64::from(gpu),
+                0x1000,
+                0x2000,
+                0x10000,
+                0x1000,
+            );
+            (vas, retained, ch, tsg)
+        };
+        let (vas_a, retained_a, ch_a, _) = make(gpu_a, 1);
+        let (vas_b, retained_b, ch_b, tsg_b) = make(gpu_b, 2);
+        reg.channel_clear_hw_bind(ch_b);
+        assert_eq!(reg.tsg_destroy(tsg_b), NvStatus::OK);
+        assert!(reg.channel_gpfifo_mapping(ch_b).is_some());
+
+        assert!(!reg.retained_channel_device_retired(retained_a));
+        reg.retire_gpu_channels(1, 1);
+        assert!(reg.retained_channel_device_retired(retained_a));
+        assert!(!reg.retained_channel_device_retired(retained_b));
+        assert!(reg.channel_hw_info(ch_a).is_none());
+        assert!(reg.channel_gpfifo_mapping(ch_a).is_none());
+        assert!(reg.channel_gpfifo_mapping(ch_b).is_some());
+        assert_eq!(
+            reg.bind_channel_resources(retained_a, 1),
+            crate::uvm::status::INVALID_STATE
+        );
+        assert_eq!(reg.stop_channel(retained_a, false), NvStatus::OK);
+        assert_eq!(reg.channel_destroy(ch_a), NvStatus::OK);
+
+        // A channel retained after device retirement inherits the retirement at
+        // GPU level, even on a VA space whose engine lifetime is zero.
+        let late_a = reg
+            .retain_channel(vas_a, 1, 2, BridgeOwner::default())
+            .unwrap();
+        assert!(reg.retained_channel_device_retired(late_a));
+        assert_eq!(
+            reg.bind_channel_resources(late_a, 1),
+            crate::uvm::status::INVALID_STATE
+        );
+        let late_b = reg
+            .retain_channel(vas_b, 1, 2, BridgeOwner::default())
+            .unwrap();
+        assert!(!reg.retained_channel_device_retired(late_b));
+        assert_eq!(reg.bind_channel_resources(late_b, 1), NvStatus::OK);
+    }
+
+    #[test]
+    fn replacement_gpu_at_same_location_does_not_inherit_retirement() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let old_uuid = [0xa1u8; 16];
+        let new_uuid = [0xb2u8; 16];
+        // The predecessor and its replacement share PCI location / numeric gpu_id.
+        let mut old = UvmGpuDescriptor::tesla_v100_32gb(old_uuid);
+        old.gpu_id = 7;
+        old.device_lifetime = 11;
+        reg.add_probed_gpu(old).unwrap();
+        let (old_sess, _) = reg.session_create().unwrap();
+        let old_dev = reg.device_create(old_sess, &old_uuid).unwrap();
+        let (old_vas, _) = reg
+            .address_space_create(old_dev, 0, 1 << 49, false)
+            .unwrap();
+        let old_retained = reg
+            .retain_channel(old_vas, 1, 2, BridgeOwner::default())
+            .unwrap();
+
+        // The old device retires while its registry entry remains.
+        reg.retire_gpu_channels(7, 11);
+        assert!(reg.retained_channel_device_retired(old_retained));
+
+        // A live replacement with another UUID at the same numeric gpu_id.
+        let mut new = UvmGpuDescriptor::tesla_v100_32gb(new_uuid);
+        new.gpu_id = 7;
+        new.device_lifetime = 12;
+        reg.add_probed_gpu(new).unwrap();
+        let (new_sess, _) = reg.session_create().unwrap();
+        let new_dev = reg.device_create(new_sess, &new_uuid).unwrap();
+        let (new_vas, _) = reg
+            .address_space_create(new_dev, 0, 1 << 49, false)
+            .unwrap();
+        let new_retained = reg
+            .retain_channel(new_vas, 1, 2, BridgeOwner::default())
+            .unwrap();
+        assert!(
+            !reg.retained_channel_device_retired(new_retained),
+            "a replacement GPU must not inherit the predecessor's retirement"
+        );
+        assert_eq!(reg.bind_channel_resources(new_retained, 1), NvStatus::OK);
+
+        // A later retirement of the predecessor lifetime still leaves the
+        // replacement live, and the replacement's own lifetime retires it.
+        reg.retire_gpu_channels(7, 11);
+        assert!(!reg.retained_channel_device_retired(new_retained));
+        assert_eq!(reg.bind_channel_resources(new_retained, 1), NvStatus::OK);
+        reg.retire_gpu_channels(7, 12);
+        assert!(reg.retained_channel_device_retired(new_retained));
+        assert_eq!(
+            reg.bind_channel_resources(new_retained, 1),
+            crate::uvm::status::INVALID_STATE
+        );
+    }
+
+    #[test]
+    fn same_uuid_reregistration_with_a_new_lifetime_rejects_old_va_spaces() {
+        let mut reg = UvmInterfaceRegistry::new(false, false);
+        let uuid = [0x5au8; 16];
+        let mut old = UvmGpuDescriptor::tesla_v100_32gb(uuid);
+        old.gpu_id = 9;
+        old.device_lifetime = 21;
+        reg.add_probed_gpu(old).unwrap();
+        let (old_sess, _) = reg.session_create().unwrap();
+        let old_dev = reg.device_create(old_sess, &uuid).unwrap();
+        let (old_vas, _) = reg
+            .address_space_create(old_dev, 0, 1 << 49, false)
+            .unwrap();
+        let old_retained = reg
+            .retain_channel(old_vas, 1, 2, BridgeOwner::default())
+            .unwrap();
+        assert_eq!(reg.bind_channel_resources(old_retained, 1), NvStatus::OK);
+
+        // The same UUID re-registers under a new lifetime; the old VA space and
+        // its retained channel must not bind to the replacement device instance.
+        let mut new = old;
+        new.device_lifetime = 22;
+        reg.add_probed_gpu(new).unwrap();
+        assert_eq!(
+            reg.bind_channel_resources(old_retained, 1),
+            crate::uvm::status::INVALID_STATE
+        );
+        assert_eq!(
+            reg.retain_channel(old_vas, 1, 2, BridgeOwner::default()),
+            Err(status::INVALID_STATE)
+        );
+
+        // A device created after the re-registration uses the new lifetime.
+        let (new_sess, _) = reg.session_create().unwrap();
+        let new_dev = reg.device_create(new_sess, &uuid).unwrap();
+        let (new_vas, _) = reg
+            .address_space_create(new_dev, 0, 1 << 49, false)
+            .unwrap();
+        let new_retained = reg
+            .retain_channel(new_vas, 1, 2, BridgeOwner::default())
+            .unwrap();
+        assert_eq!(reg.bind_channel_resources(new_retained, 1), NvStatus::OK);
+    }
+
+    #[test]
     fn runlist_excluding_and_p2p_cascade_drain_preserve_surviving_entries() {
         let mut reg = UvmInterfaceRegistry::new(false, false);
         let uuid_a = [0x11u8; 16];
@@ -5737,7 +6108,6 @@ mod tests {
         assert_eq!(n_excl, 1);
         assert_eq!(scratch[0].1, chid2);
         assert_eq!(reg.channel_hw_info(ch1), Some((1, 2, 3, chid1)));
-
         reg.mark_channel_retiring(ch1);
         assert_eq!(reg.collect_runlist_channels(1, 0, 2, &mut scratch), 1);
         assert_eq!(scratch[0].1, chid2);

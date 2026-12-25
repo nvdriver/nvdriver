@@ -59,6 +59,7 @@ struct nv_rs_gpu_owner {
     struct nv_rs_pci *pci;
     void *gpu;
     struct mutex runtime_lock;
+    struct mutex diagnostic_open;
     struct completion runtime_ready;
     struct completion runtime_stop;
     struct completion runtime_stopped;
@@ -71,7 +72,13 @@ struct nv_rs_gpu_owner {
     bool runtime_parked;
     bool runtime_stop_req;
     bool runtime_stopping;
+    bool runtime_draining;
+    bool runtime_abandon;
+    bool runtime_fast_tick;
+    bool runtime_wake_tick;
+    bool gp107;
     bool aer_recovering;
+    struct mutex runtime_clock_lock;
     atomic_t runtime_gr_reset_state;
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
@@ -118,10 +125,41 @@ static void mutex_lock(struct mutex *m)
     m->locked = true;
 }
 
+static bool mutex_trylock(struct mutex *m)
+{
+    if (m->locked)
+        return false;
+    m->locked = true;
+    return true;
+}
+
 static void mutex_unlock(struct mutex *m)
 {
     assert(m->locked);
     m->locked = false;
+}
+
+static void nv_rs_gpu_owner_unlock_diagnostic_open(struct nv_rs_gpu_owner *owner)
+{
+    mutex_unlock(&owner->diagnostic_open);
+}
+
+static bool nv_rs_gp107_runtime_open_quarantined(struct nv_rs_pci *pci)
+{
+    (void)pci;
+    return false;
+}
+
+static bool nv_rs_gpu_owner_runtime_lost(struct nv_rs_gpu_owner *owner)
+{
+    (void)owner;
+    return false;
+}
+
+static void nv_rs_pci_set_bar0_frozen(struct nv_rs_pci *pci, bool frozen)
+{
+    (void)pci;
+    (void)frozen;
 }
 
 static void init_completion(struct completion *c) { c->done = false; }

@@ -34,12 +34,19 @@ struct nv_rs_gpu_owner { void *pci; void *gpu; struct delayed_work retry; bool r
 #define spin_unlock_irqrestore(lock, flags) do { (void)(flags); assert(*(lock)); *(lock) = false; } while (0)
 #define msecs_to_jiffies(ms) (ms)
 #define atomic_read(x) (*(x))
-#define wait_event(q, condition) assert(condition)
+#define atomic_inc(x) ((void)(++*(x)))
+#define atomic_dec_and_test(x) (--*(x) == 0)
+#define wake_up_all(q) ((void)(q))
+static void run_timer(void);
+#define wait_event(q, condition) do { while (!(condition)) run_timer(); } while (0)
 
 static bool drained, timer_pending, nv_rs_uvm_lock;
 static struct nv_rs_pci pci;
 static unsigned retries, released, callback_delay, pending_owners;
+static unsigned cleanup_retry_works;
+static bool cleanup_retry_lock, cleanup_retry_stopping;
 static void *cleanup_queue = (void *)1;
+static int owner_wait;
 static struct nv_rs_gpu_owner owner;
 
 static void destroy_workqueue(void *queue) { assert(queue && !timer_pending); }
@@ -74,7 +81,18 @@ static bool nv_rs_gpu_pm_retry_dma_leases(unsigned gpu)
     return true;
 }
 
-static void schedule_retry(void *item) { assert(item == &owner); retries++; timer_pending = true; }
+static void schedule_retry(void *item)
+{
+    unsigned long flags;
+    assert(item == &owner);
+    spin_lock_irqsave(&cleanup_retry_lock, flags);
+    if (!cleanup_retry_stopping) {
+        retries++;
+        timer_pending = true;
+        cleanup_retry_works++;
+    }
+    spin_unlock_irqrestore(&cleanup_retry_lock, flags);
+}
 static void nv_rs_gpu_release_driver(void *gpu) { assert(gpu && pending_owners == 1); pending_owners--; released++; }
 static void nv_rs_gpu_retry_cleanup(void *gpu) { assert(gpu && !"unexpected cleanup"); }
 
@@ -101,7 +119,7 @@ int main(void)
     pci.dev = (struct device){ true, true, true };
     owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &owner, .retiring_dma = true };
     pending_owners = 1;
-    retry_worker(&owner.retry.work);
+    schedule_retry(&owner);
     assert(retries == 1 && released == 0 && timer_pending);
     run_timer();
     assert(retries == 2 && released == 0 && timer_pending && owner.retiring_dma);
@@ -110,7 +128,25 @@ int main(void)
     run_timer();
     nv_rs_gpu_owner_queue_destroy();
     assert(!cleanup_queue && !timer_pending && pending_owners == 0 && released == 1);
+    assert(cleanup_retry_works == 0);
     assert(!pci.dev.tree_backing && !pci.dev.cpu_dma && !pci.dev.rmapi_dma);
+
+    /* A quarantined owner's cleanup count reached zero before its DMA retry
+     * timer was queued. Queue destruction must wait for the timer and the
+     * stopped worker must not reschedule after the queue is torn down. */
+    cleanup_queue = (void *)1;
+    cleanup_retry_stopping = false;
+    cleanup_retry_lock = false;
+    pending_owners = 0;
+    released = 0;
+    drained = false;
+    timer_pending = false;
+    owner = (struct nv_rs_gpu_owner){ .pci = &pci, .gpu = &owner, .retiring_dma = true };
+    schedule_retry(&owner);
+    assert(timer_pending && cleanup_retry_works == 1);
+    nv_rs_gpu_owner_queue_destroy();
+    assert(!cleanup_queue && !timer_pending && pending_owners == 0 && released == 0);
+    assert(cleanup_retry_works == 0 && cleanup_retry_stopping);
 
     nv_rs_uvm_queue_backing_reclaim(false);
     assert(timer_pending && callback_delay == 0);
