@@ -152,6 +152,7 @@ pub mod gv100_irq_service;
 pub mod gv100_p0_boost;
 pub mod gv100_pmu_tables;
 pub mod hbm_clock;
+pub mod hbm_precharge;
 pub mod hdcp;
 pub mod host_time;
 pub mod hwmon_12vhpwr;
@@ -717,6 +718,7 @@ mod tests {
 }
 
 pub mod bringup;
+pub mod kepler_clk_137da4;
 
 pub mod register_aperture;
 pub mod registers;
@@ -729,3 +731,4 @@ pub mod gv11b_dvfs;
 pub mod gv11b_fb;
 pub mod gv11b_fw;
 pub mod gv11b_gr;
+pub mod kepler_reg_13780c;

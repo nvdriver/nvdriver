@@ -84,6 +84,7 @@ a new entry starts at SD-26.
   - **Unretired SET:** while a voltage SET has no matched reply, runtime scaling uses no cached voltage and sends no second SET, and a loaded restore stays pending (`pmu_volt_transport_state`, `pmu_volt_cached_uv_eligible`). One nonblocking service pass may retire it when a late clean reply is there. A reply with a wrong frame number or checksum never retires it (SD-36), so this then lasts for the session. Symptom: clocks stay at the PWM fallback, the unload note `504d007b` appears, and the rail stays raised after unload.
   - **Measured startup raise:** `runtime_pmu_volt_init_and_scale` reads `VID0_PWM_0/1` before and after each voltage reading (`runtime_pmu_volt_sample_verified_status`). It takes the boot voltage and the raised voltage only when both PWM reads are settled and equal and agree with the PMU within one 6,250 uV step, and it reports a raise only when the lower of the two values reaches the target. Once a SET went out, a startup voltage counts as confirmed only from such a reading after the last SET; an acknowledgment alone is not enough. Symptom: no raise is reported although the log line shows `set=0x0` and a higher PWM value.
   - **Measured restore:** `runtime_pmu_volt_restore_to` takes a bracketed measurement before it sends a SET, in the same way as startup. If that one fails its check, it sends none. It takes a fresh measurement only when its SETs have reached the target, each one acknowledged, and the connection to the PMU is still usable; if no SET is needed, the first one decides. It reports success only when both values of the deciding measurement are less than one step from the target. Otherwise the retained record keeps the highest of its earlier value, the voltages sent and the valid PMU readings, also a reading whose check against the PWM fails. A PWM value counts only from a measurement that passed its check, and from the fresh one only if the connection is still usable after it. At startup, a reading is taken after the SETs only if every one was acknowledged and the connection is still usable; its PMU value then also counts if its check fails. A boot reading that fails its check is not recorded, and startup then sends no SET.
+  - **One direction per call:** `runtime_pmu_volt_ensure_for_ndiv` only raises and `runtime_pmu_volt_step_live` only lowers. A failed raise still adds the highest voltage it sent to the retained rollback record. A transport error is never followed by a reading that would count it as done. A cached start value is still trusted while no SET is unretired.
 - **Why**: Retiring a prior SET can change the live PWM while a retry is waiting. Early refusal protects both voltage mutation paths and prevents staging from using the earlier PWM sample.
 - **Stock's likely reason**: Stock may rely on outer perf/sequencer dependencies and PMU serialization. The cited local routines leave that ordering unresolved.
 - **Suspect it when**: A startup or unloaded restore retry returns `(0x63, 0x6300)` while a live SET is outstanding, or returns `(0x80, 0x80)` when a late reply retires the mutation but the fresh pair is invalid.
@@ -105,13 +106,34 @@ a new entry starts at SD-26.
 ### SD-67: the GV100 memory idle counter also counts PCIe activity
 
 - **Stock:** the memory counter has mask `0x80` (FB) in a V100 trace of stock (`0x10a544`).
-- **nvdriver:** the mask is `0x20000080`. Bit 29 is PCIe activity.
+- **nvdriver:** the mask was `0x20000080`. Bit 29 is PCIe activity.
 - **Why:** the same counter must be zero before an HBM PLL write. A PCIe transfer can reach the memory, so the wider
   mask is the safer one until a V100 test shows that `0x80` is sufficient.
 - **Stock's likely reason:** guess: stock uses this counter for the memory clock policy only.
 - **Suspect it when:** `utilization.memory` is higher than with stock during PCIe transfers.
 - **Code:** `src/nvidia/src/gpu/pmu_pmgr.rs` (`IDLE_MASK_FB`).
-- **Status:** open.
+- **Status:** **Closed** by the commit that sets the mask to stock's `0x80`. Stock gives its memory counter the memory
+  flag alone (`_nv050822rm`), which becomes `0x80` (`_nv050376rm`). On two Quadro GV100 and a Tesla V100 PCIe, bit 7
+  alone counted 0 to 160 a second on an idle card and 5.6 to 14.6 million during copies from the host, so it does see a
+  PCIe transfer that reaches the memory. Bit 29 counted about 500,000 a second on an idle card, probably from the
+  driver's own register accesses: 64 reads added about 2,000. With it the counter never read zero, so no HBM PLL write
+  passed its check, not even the step down after a double-bit error. Not measured: CPU access through BAR1.
+
+### SD-192: all runlists of a GV100 are paused for a memory clock step, and the pause is read back
+
+- **Stock:** we know of no memory clock step at run time on a GV100 in 580.178.04, so there is nothing to compare the
+  step with. Where stock pauses runlists to serve an MMU fault (`_nv028221rm`), it leaves out the runlist of the
+  faulting engine, takes back the bit of each engine that does not hold the faulted channel, and does not read `0x2630`
+  back. Afterwards it writes the whole saved word (`_nv028122rm`).
+- **nvdriver:** sets the bit of every runlist in the card's device table and goes on only if all of them read back as
+  set. Afterwards it clears only the bits that it set itself.
+- **Why:** the memory PLL is written next, and no runlist may start work on a clock that is changing. Other parts of
+  the driver hold bits in the same register.
+- **Stock's likely reason:** guess: after a fault it only has to keep the faulted channel from running again.
+- **Suspect it when:** a memory clock step is never applied and `0x2630` does not read back as written, or work stands
+  still after a step (note `504d001d`).
+- **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`pause_gv100_runlists`), `src/nvidia/kernel/pmu_bringup.rs`
+  (`restore_hbm_pfifo_sched`). **Status:** open.
 
 ### SD-74 — GV100 class 0x28 polling membership comes from the ROM
 
@@ -1321,6 +1343,24 @@ a new entry starts at SD-26.
 - **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_stays_on`, `nv_rs_pmops_prepare`).
 - **Status**: Open.
 
+### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
+
+- **Stock:** sets the precharge time of the three 16 GB Tesla V100 boards (`_nv045929rm`) with a script for the PMU's
+  sequencer. It posts the script with a completion callback and waits with a limit of its own (`_nv016035rm`; it reads
+  as 10 s, the wait loop was not followed). It compares whatever it read from `0x9a0290`. With a display object the
+  script has more steps (`_nv056276rm`, `0xa488b8` to `0xa48abe`).
+- **nvdriver:** sends the same words for a board without a display object, and waits for the answer with the limit of the
+  PMU transport. A failed read of `0x9a0290` sends nothing, and the step is left out when the start ends anyway. Board
+  `0x1db2` gets the script without the display steps. The older NVLink script goes out with no variables, where stock
+  reserves ten for every script (`_nv056273rm`).
+- **Why:** nothing else can start before the script is through, so there is no use for a callback. The start of a GV100
+  has no display object.
+- **Stock's likely reason:** guess: with a head running, the memory may only stop between two of its fetches.
+- **Suspect it when:** note `504d001f` appears at a start, or a picture on a `0x1db2` board flickers once at the start.
+  No `0x1db2` was tested.
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`run_pmu_sequence`, `runtime_hbm_precharge`),
+  `src/nvidia/src/gpu/hbm_precharge.rs`. **Status:** open.
+
 ### SD-190: `sleep_save_vram=1` saves all video memory during a suspend, only for a GPU that a CUDA program uses
 
 - **Stock**: 580.178.04 always keeps the programs' objects in a suspend. What of their video memory is saved follows
@@ -2025,7 +2065,7 @@ a new entry starts at SD-26.
   after the program has ended, until the stop of the GPU is confirmed. Nothing confirms it later for a GPU that stays
   quarantined, so then it takes a reboot.
   Pages whose unmap on such a GPU was not confirmed before it ended stay allocated in the same way, whoever owned them.
-  Each later free of any program tries their unmap again.
+  Each later free that is not refused tries their unmap again, whichever program it comes from.
   Not covered: the display module's own client, whose frees go on as before, so a buffer that the display writes to can
   be handed out again; and the program's memory on a second GPU, if the last close of that GPU's node comes before the
   close of its control node.
@@ -2455,7 +2495,7 @@ a new entry starts at SD-26.
 - **nvdriver**: `BitDirHeader::find_token` requires the whole declared span to fit. This treats an incomplete declaration as malformed even when the requested slot fits. **Stock's likely reason**: The format reader only needs the bytes it decodes. **Suspect it when**: A usable prefix of a truncated BIT token is skipped. **Code**: `src/nvidia/src/gpu/rom_bit.rs` (`BitDirHeader::find_token`). **Status**: Open.
 - **GV100 thermal selection**: Applies SD-86 and SD-87 to the last matching P v2 entry. Stock updates the thermal fields only after unpack succeeds and retains earlier fields after a failed unpack. A later token read can replace the directory status. The thermal view rejects an inadmissible final P v2 payload so it cannot expose pointers from an earlier entry. Other checked BIT consumers retain their existing search for a usable entry.
 
-### SD-157: the clock tables of Maxwell are answered in the form of newer boards
+### SD-157: the clock tables of Maxwell and Pascal are answered in the form of newer boards
 - **Stock:** on a GTX 750 Ti `0x2080a0a7` gives version `0x20`. NVML then takes the maximum clocks from `0x2080a06b`
   and the applications clocks from `0x2080a026`, with GPC2CLK and SYS2CLK as the domains of `0x20809064`. It shows Max
   Clocks 1293 (graphics) and 1164 (video), and Max Customer Boost N/A. `0x2080a026` reads one VBIOS row for each of
@@ -2465,14 +2505,17 @@ a new entry starts at SD-26.
 - **nvdriver:** version `0x30`, so NVML uses `0x2080a0a8`, `0x2080a0a4` and `0x2080a0a6`. The rated and the boost clock
   come from the VBIOS. Max Customer Boost shows N/A on GM107 when the VBIOS names no virtual P-state for it, and else
   the boost clock: stock's entry number does not fit our entries. On GM107 the maximum clocks come from the VBIOS as in
-  stock, but the SYS limits are not raised: that changes nothing in the 177 images that have a P0 state. On other
-  chips, and when the tables have another form, Max Clocks shows the boost clock and a constant for video (1372 MHz).
+  stock, but the SYS limits are not raised: that changes nothing in the 177 images that have a P0 state. On GP102 to
+  GP108 (tables of another form) they also come from the VBIOS as in stock, but are not cut at the end of the voltage
+  curve, which the PMU calculates. On GM108 and GM20x, and when the tables have another form, Max Clocks shows the
+  boost clock and a constant for video (1372 MHz).
   `0x800` gives the clock of `0x200`: the same on all GM107 and GM108 images looked at, different on 5 of 289 GM20x
   images.
 - **Why:** the controls depend on each other. They must change together.
 - **Stock's likely reason:** guess: the P-state table of these boards (4.0) has no clock ranges.
-- **Suspect it when:** `nvidia-smi -q` shows other Max Clocks or a Max Customer Boost on a Maxwell board.
-- **Code:** `prom_vpstate_v10_khz`, `prom_max_clocks`, `prom_no_customer_boost` and `perf_pstates_info` in
+- **Suspect it when:** `nvidia-smi -q` shows other Max Clocks on a Maxwell or Pascal board, or a Max Customer Boost
+  on a Maxwell board.
+- **Code:** `prom_vpstate_v10_khz`, `prom_max_clocks`, `prom_max_clocks_gp10x`, `prom_no_customer_boost` and `perf_pstates_info` in
   `src/nvidia/src/rmapi/nvml_ctrl.rs`,
   `CMD_PERF_GET_VIRTUAL_PSTATE_INFO` in `src/nvidia/src/rmapi/gpu.rs`.
 - **Status:** open.
