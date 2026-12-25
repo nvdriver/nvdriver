@@ -706,6 +706,8 @@ pub struct SavedP0State {
     pub cur_gpc_ndiv: u16,
     pub cur_vid_duty: u32,
     pub tier: ThermalTier,
+    /// A ramp of a thermal step did not arrive, so XBAR, NVD and SYS may not match the GPC clock.
+    pub fabric_pending: bool,
 }
 
 impl SavedP0State {
@@ -782,6 +784,7 @@ pub fn snapshot_gv100_p0_baseline<R: RegisterIo>(regs: &mut R) -> Option<SavedP0
         cur_gpc_ndiv,
         cur_vid_duty: VID_DUTY_UNKNOWN,
         tier: ThermalTier::Full,
+        fabric_pending: false,
     })
 }
 
@@ -1315,6 +1318,7 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
         cur_gpc_ndiv: eff_gpc,
         cur_vid_duty: vid_duty_for_ndiv(eff_gpc),
         tier: ThermalTier::Full,
+        fabric_pending: false,
     };
 
     // Step 2: Set derived SYS/HUB LDIV to div-2.0 before raising fabric clocks above boot.
@@ -1464,6 +1468,10 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     let next_ndiv = state.max_gpc_ndiv.min(next_tier.max_gpc_ndiv());
     let next_duty = vid_duty_for_ndiv(next_ndiv);
     let volt_synced = state.cur_vid_duty != VID_DUTY_UNKNOWN && state.cur_vid_duty == next_duty;
+    if state.fabric_pending && state.cur_gpc_ndiv == next_ndiv && volt_synced {
+        // The GPC is where it should be, on its own rail: bring the three that a failed ramp left behind.
+        state.fabric_pending = !ramp_gpc_with_fabric(regs, next_ndiv, next_ndiv, &mut delay_us).1;
+    }
     if next_tier == state.tier && state.cur_gpc_ndiv == next_ndiv && volt_synced {
         return None;
     }
@@ -1494,6 +1502,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         let (reached, ok) =
             ramp_gpc_with_fabric(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
         state.cur_gpc_ndiv = reached;
+        state.fabric_pending = !ok;
         if !ok {
             return None;
         }
@@ -1503,6 +1512,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         let (reached, ok) =
             ramp_gpc_with_fabric(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
         state.cur_gpc_ndiv = reached;
+        state.fabric_pending = !ok;
         if !ok {
             return None;
         }
@@ -3974,6 +3984,48 @@ mod tests {
                 assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_none());
                 assert_eq!(requested(&mut gpu.0), ndivs, "{offset:#x} {word:x?}");
             }
+        }
+    }
+
+    /// Refused writes: SYS on the way up, after the GPC has arrived; the GPC on the way down, after the three have
+    /// moved; the GPC on the way up. Then a cool tick with the write still refused: the three move only when the GPC
+    /// is at its target. The later ticks bring all four there once the writes work.
+    #[test]
+    fn a_thermal_step_finishes_a_fabric_ramp_that_failed() {
+        let full = [163, 154, 159, 172];
+        let hot = [152, 144, 148, 160];
+        let no_sys = [163, 154, 148, 172];
+        for (nafll, first, temp, failed, still) in [
+            (NAFLL_SYS, 82, 68, no_sys, no_sys),
+            (NAFLL_GPC, 60, 82, [152, 144, 148, 172], full),
+            (NAFLL_GPC, 82, 68, hot, hot),
+        ] {
+            let mut gpu = Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0);
+            let P0BoostStatus::Boosted { mut saved, .. } = boost_gv100_p0(&mut gpu, 172, |_| {})
+            else {
+                panic!("expected boost");
+            };
+            gpu.0.regs.insert(THERM_TEMP_C, first);
+            let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+            gpu.0.regs.insert(THERM_TEMP_C, temp);
+            gpu.2 = nafll + NAFLL_OFF_SW_FREQ_REQ;
+            assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_none());
+            assert_eq!(requested(&mut gpu.0), failed);
+            gpu.0.regs.insert(THERM_TEMP_C, 60);
+            let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+            assert_eq!(requested(&mut gpu.0), still);
+            gpu.2 = 0;
+            if nafll == NAFLL_SYS {
+                // The rail comes first when it is not known.
+                saved.cur_vid_duty = VID_DUTY_UNKNOWN;
+                let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+                assert_eq!(requested(&mut gpu.0), no_sys);
+            }
+            let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+            assert_eq!(requested(&mut gpu.0), full);
+            gpu.1.clear();
+            let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+            assert!(gpu.1.is_empty() && !saved.fabric_pending);
         }
     }
 
