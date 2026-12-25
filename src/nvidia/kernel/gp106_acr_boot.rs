@@ -289,36 +289,155 @@ fn select_gp106_acr_pack<'p, 'a>(
         .or_else(|| runtime.filter(|p| gp106_acr::records_present(p)))
 }
 
-fn has_580_pmu_records(runtime_pack: Option<&Pack<'_>>, pmu_hwcfg: u32, sec2_hwcfg: u32) -> bool {
-    if is_pri_fault_word(pmu_hwcfg) || is_pri_fault_word(sec2_hwcfg) {
-        return false;
+struct PriCheckedIo<'a, R>(&'a mut R);
+
+impl<R: RegisterIo> RegisterIo for PriCheckedIo<'_, R> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let word = self.0.read32(offset)?;
+        if is_pri_fault_word(word) {
+            return Err(NvStatus(0xffff));
+        }
+        Ok(word)
     }
-    if wpr_blob::dmem_bytes(pmu_hwcfg) < 0x30 || wpr_blob::dmem_bytes(sec2_hwcfg) < 0x78 {
-        return false;
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.0.write32(offset, value)
     }
-    let Some(pack) = runtime_pack else {
-        return false;
-    };
-    gp106_wpr::scratch_bytes(pack).is_ok()
-        && pack.descriptor(gp106_wpr::PMU_SIGNATURE).is_some()
-        && pack.descriptor(gp106_wpr::PMU_LOADER).is_some()
-        && pack.descriptor(gp106_wpr::PMU_IMAGE).is_some()
-        && pack.descriptor(gp106_wpr::SEC2_SIGNATURE).is_some()
-        && pack.descriptor(gp106_wpr::SEC2_LOADER).is_some()
-        && pack.descriptor(gp106_wpr::SEC2_IMAGE).is_some()
 }
 
-fn stage1_firmware_ready(
-    has_580_pmu: bool,
-    has_580_acr_pack: bool,
-    has_sec2_fallback: bool,
-    has_ucode_load: bool,
-) -> bool {
-    if has_580_pmu {
+impl<R: acr_wpr_region::Services> acr_wpr_region::Services for PriCheckedIo<'_, R> {
+    fn nv031156(&mut self) -> Result<NvStatus, NvStatus> {
+        self.0.nv031156()
+    }
+
+    fn log_region(&mut self, module: u32, location: u32, region: u32) -> Result<(), NvStatus> {
+        self.0.log_region(module, location, region)
+    }
+}
+
+/// Validated PMU/SEC2 client assets retained from preflight so composition uses the
+/// exact same firmware path without re-parsing or diverging after hardware mutations.
+/// Written in place into heap `Storage` to keep kernel stack frames small and avoid
+/// large aggregate moves (`memcpy`).
+struct Stage1Clients<'a> {
+    pmu_sig: Option<Signature<'a>>,
+    pmu_ldr: Option<Loader>,
+    pmu_img: Option<ClientImage<'a>>,
+    pmu_args: u32,
+    sec2_sig: Signature<'a>,
+    sec2_ldr: Loader,
+    sec2_img: ClientImage<'a>,
+    sec2_args: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stage1Preflight {
+    wpr_primary: u64,
+    wpr_shadow: u64,
+    need_scrub: bool,
+    need_unload: bool,
+    has_pmu: bool,
+}
+
+#[inline(never)]
+fn resolve_stage1_clients_into<'a>(
+    runtime_pack: Option<&Pack<'a>>,
+    pmu_hwcfg: u32,
+    sec2_hwcfg: u32,
+    sec2_fallback: Option<(&'a [u8], &'a [u8], &'a [u8])>,
+    ws: &mut Workspace,
+    out: *mut Stage1Clients<'a>,
+) -> Option<bool> {
+    if !is_pri_fault_word(pmu_hwcfg) && !is_pri_fault_word(sec2_hwcfg) {
+        let pmu_dmem = wpr_blob::dmem_bytes(pmu_hwcfg);
+        let sec2_dmem = wpr_blob::dmem_bytes(sec2_hwcfg);
+        if pmu_dmem >= 0x30 && sec2_dmem >= 0x78 {
+            if let Some(pack) = runtime_pack {
+                if let Ok(scratch_len) = gp106_wpr::scratch_bytes(pack) {
+                    if let Some(mut scratch) = HeapBuf::alloc(scratch_len) {
+                        let pmu_sig = parse_packed_signature(
+                            pack,
+                            gp106_wpr::PMU_SIGNATURE,
+                            wpr_blob::FALCON_PMU,
+                        );
+                        let pmu_ldr = decode_packed_loader(
+                            pack,
+                            gp106_wpr::PMU_LOADER,
+                            ws,
+                            scratch.as_mut_slice(),
+                        );
+                        let pmu_img = pack.descriptor(gp106_wpr::PMU_IMAGE);
+                        let sec2_sig = parse_packed_signature(
+                            pack,
+                            gp106_wpr::SEC2_SIGNATURE,
+                            wpr_blob::FALCON_SEC2,
+                        );
+                        let sec2_ldr = decode_packed_loader(
+                            pack,
+                            gp106_wpr::SEC2_LOADER,
+                            ws,
+                            scratch.as_mut_slice(),
+                        );
+                        let sec2_img = pack.descriptor(gp106_wpr::SEC2_IMAGE);
+                        if let (Some(ps), Some(pl), Some(pi), Some(ss), Some(sl), Some(si)) =
+                            (pmu_sig, pmu_ldr, pmu_img, sec2_sig, sec2_ldr, sec2_img)
+                        {
+                            // SAFETY: caller provides a valid, aligned, exclusively owned
+                            // `out` slot for `Stage1Clients`; every field is initialized here.
+                            unsafe {
+                                ptr::addr_of_mut!((*out).pmu_sig).write(Some(ps));
+                                ptr::addr_of_mut!((*out).pmu_ldr).write(Some(pl));
+                                ptr::addr_of_mut!((*out).pmu_img).write(Some(ClientImage::Packed(pi)));
+                                ptr::addr_of_mut!((*out).pmu_args).write(pmu_dmem.wrapping_sub(0x30));
+                                ptr::addr_of_mut!((*out).sec2_sig).write(ss);
+                                ptr::addr_of_mut!((*out).sec2_ldr).write(sl);
+                                ptr::addr_of_mut!((*out).sec2_img).write(ClientImage::Packed(si));
+                                ptr::addr_of_mut!((*out).sec2_args).write(sec2_dmem.wrapping_sub(0x78));
+                            }
+                            return Some(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let (desc, img, sig_b) = sec2_fallback?;
+    let sec2_sig = Signature::parse(sig_b).ok()?;
+    if sec2_sig.falcon_id() != wpr_blob::FALCON_SEC2 {
+        return None;
+    }
+    let sec2_ldr = Loader::parse(desc).ok()?;
+    // SAFETY: caller provides a valid, aligned, exclusively owned `out` slot for
+    // `Stage1Clients`; every field is initialized here.
+    unsafe {
+        ptr::addr_of_mut!((*out).pmu_sig).write(None);
+        ptr::addr_of_mut!((*out).pmu_ldr).write(None);
+        ptr::addr_of_mut!((*out).pmu_img).write(None);
+        ptr::addr_of_mut!((*out).pmu_args).write(0);
+        ptr::addr_of_mut!((*out).sec2_sig).write(sec2_sig);
+        ptr::addr_of_mut!((*out).sec2_ldr).write(sec2_ldr);
+        ptr::addr_of_mut!((*out).sec2_img).write(ClientImage::Bytes(img));
+        ptr::addr_of_mut!((*out).sec2_args).write(SEC2_EMEM_BASE);
+    }
+    Some(false)
+}
+
+fn stage1_firmware_ready(has_pmu: bool, has_580_acr_pack: bool, has_ucode_load: bool) -> bool {
+    if has_pmu {
         has_580_acr_pack || has_ucode_load
     } else {
-        has_sec2_fallback && has_ucode_load
+        has_ucode_load
     }
+}
+
+#[inline(never)]
+fn read_wpr1_region_checked_io<R: RegisterIo + acr_wpr_region::Services>(
+    io: &mut R,
+) -> Result<acr_wpr_region::Region, i32> {
+    let mut checked = PriCheckedIo(io);
+    acr_wpr_region::read_region(&mut checked, 1)
+        .map_err(|_| -5)?
+        .map_err(|_| -5)
 }
 
 #[inline(never)]
@@ -370,20 +489,23 @@ fn finalize_sec2_hs_acr_outcome(
     Ok(())
 }
 
-/// Validates VRAM placement, ACR/LS firmware availability, and optional pre-WPR1
-/// scrubber/unload prerequisites before performing any destructive hardware writes.
+/// Validates VRAM placement, parsed PMU/SEC2 clients, ACR loader availability, and optional
+/// pre-WPR1 scrubber/unload prerequisites before performing any destructive hardware writes.
+/// On `Ok(Some(_))`, every field of `clients_out` has been initialized in place.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn stage1_preflight_io<R: RegisterIo + acr_wpr_region::Services>(
+fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
     io: &mut R,
     vram_bytes: u64,
-    runtime_pack: Option<&Pack<'_>>,
-    acr_pack: Option<&Pack<'_>>,
-    has_sec2_fallback: bool,
+    runtime_pack: Option<&Pack<'a>>,
+    acr_pack: Option<&Pack<'a>>,
+    sec2_fallback: Option<(&'a [u8], &'a [u8], &'a [u8])>,
     has_ucode_load: bool,
     has_scrubber: bool,
     has_unload: bool,
-) -> Result<Option<(u64, u64, bool, bool)>, i32> {
+    ws: &mut Workspace,
+    clients_out: *mut Stage1Clients<'a>,
+) -> Result<Option<Stage1Preflight>, i32> {
     let Some((wpr_primary, wpr_shadow)) = stage1_wpr_placement(vram_bytes) else {
         return Ok(None);
     };
@@ -395,8 +517,17 @@ fn stage1_preflight_io<R: RegisterIo + acr_wpr_region::Services>(
     if is_pri_fault_word(pmu_hwcfg) || is_pri_fault_word(sec2_hwcfg) {
         return Err(-5);
     }
-    let has_580_pmu = has_580_pmu_records(runtime_pack, pmu_hwcfg, sec2_hwcfg);
-    if !stage1_firmware_ready(has_580_pmu, acr_pack.is_some(), has_sec2_fallback, has_ucode_load) {
+    let Some(has_pmu) = resolve_stage1_clients_into(
+        runtime_pack,
+        pmu_hwcfg,
+        sec2_hwcfg,
+        sec2_fallback,
+        ws,
+        clients_out,
+    ) else {
+        return Ok(None);
+    };
+    if !stage1_firmware_ready(has_pmu, acr_pack.is_some(), has_ucode_load) {
         return Ok(None);
     }
     let (vpr_idx2, wpr2_lo, wpr2_hi) = read_vpr_wpr2_state_io(io)?;
@@ -404,14 +535,18 @@ fn stage1_preflight_io<R: RegisterIo + acr_wpr_region::Services>(
     if need_scrub && !has_scrubber {
         return Ok(None);
     }
-    let pre_wpr1 = acr_wpr_region::read_region(io, 1)
-        .map_err(|_| -5)?
-        .map_err(|_| -5)?;
+    let pre_wpr1 = read_wpr1_region_checked_io(io)?;
     let need_unload = !is_wpr_unlocked(pre_wpr1);
     if need_unload && !has_unload {
         return Ok(None);
     }
-    Ok(Some((wpr_primary, wpr_shadow, need_scrub, need_unload)))
+    Ok(Some(Stage1Preflight {
+        wpr_primary,
+        wpr_shadow,
+        need_scrub,
+        need_unload,
+        has_pmu,
+    }))
 }
 
 /// Assemble a GP106 GR Falcon (`FECS`/`GPCCS`) LS image from `linux-firmware` `{bl,inst,data}.bin`.
@@ -741,10 +876,11 @@ fn parse_packed_signature<'a>(
 }
 
 #[inline(never)]
-fn compose_and_upload_wpr1(
+fn compose_and_upload_wpr1<'a>(
     guard: &mut LockedGpuRegisters,
     fw: &Gp106Stage1Firmware,
-    runtime_pack: Option<&Pack<'_>>,
+    clients: &Stage1Clients<'a>,
+    ws: &mut Workspace,
     wpr_primary: u64,
     wpr_shadow: u64,
 ) -> Result<(u32, [u32; 2], bool), i32> {
@@ -764,65 +900,16 @@ fn compose_and_upload_wpr1(
     let fecs_sig = Signature::parse(fw.bytes(FW_FECS_SIG).ok_or(-2)?).map_err(|_| -22)?;
     let gpccs_sig = Signature::parse(fw.bytes(FW_GPCCS_SIG).ok_or(-2)?).map_err(|_| -22)?;
 
-    let pmu_hwcfg = guard.read(PMU_BASE + 0x108)?;
-    let pmu_dmem = wpr_blob::dmem_bytes(pmu_hwcfg);
-    let sec2_hwcfg = guard.read(SEC2_BASE + 0x108)?;
-    let sec2_dmem = wpr_blob::dmem_bytes(sec2_hwcfg);
-
-    let ws_store = Storage::zeroed(mem::size_of::<Workspace>())
-        .filter(|s| s.aligned_for::<Workspace>())
-        .ok_or(-12)?;
-    // SAFETY: `ws_store` is exclusively owned, zeroed, and aligned for `Workspace`.
-    let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
-
-    // Prefer the matched 580 PMU + SEC2 LS pair from `gp104-runtime.fw` (Unicorn-verified
-    // identical for GP106) so SEC2's dependency table matches PMU=2/FECS=2/GPCCS=2/SEC2=2.
-    let mut pmu_assets = None;
-    let mut sec2_packed = None;
-    if let Some(pack) = runtime_pack {
-        if let Ok(scratch_len) = gp106_wpr::scratch_bytes(pack) {
-            if let Some(mut scratch) = HeapBuf::alloc(scratch_len) {
-                let pmu_sig = parse_packed_signature(pack, gp106_wpr::PMU_SIGNATURE, wpr_blob::FALCON_PMU);
-                let pmu_ldr = decode_packed_loader(pack, gp106_wpr::PMU_LOADER, ws, scratch.as_mut_slice());
-                let pmu_img = pack.descriptor(gp106_wpr::PMU_IMAGE);
-                let sec2_sig = parse_packed_signature(pack, gp106_wpr::SEC2_SIGNATURE, wpr_blob::FALCON_SEC2);
-                let sec2_ldr = decode_packed_loader(pack, gp106_wpr::SEC2_LOADER, ws, scratch.as_mut_slice());
-                let sec2_img = pack.descriptor(gp106_wpr::SEC2_IMAGE);
-                if let (
-                    Some(ps),
-                    Some(pl),
-                    Some(pi),
-                    Some(ss),
-                    Some(sl),
-                    Some(si),
-                ) = (pmu_sig, pmu_ldr, pmu_img, sec2_sig, sec2_ldr, sec2_img)
-                {
-                    if pmu_dmem >= 0x30 && sec2_dmem >= 0x78 {
-                        pmu_assets = Some((ps, pl, ClientImage::Packed(pi), pmu_dmem.wrapping_sub(0x30)));
-                        sec2_packed = Some((ss, sl, ClientImage::Packed(si), sec2_dmem.wrapping_sub(0x78)));
-                    }
-                }
-            }
-        }
-    }
+    let pmu_assets = match (clients.pmu_sig, clients.pmu_ldr, clients.pmu_img) {
+        (Some(sig), Some(ldr), Some(img)) => Some((sig, ldr, img, clients.pmu_args)),
+        _ => None,
+    };
+    let sec2_sig = clients.sec2_sig;
+    let sec2_loader = clients.sec2_ldr;
+    let sec2_image = clients.sec2_img;
+    let sec2_args = clients.sec2_args;
     let has_pmu = pmu_assets.is_some();
 
-    let (sec2_sig, sec2_loader, sec2_image, sec2_args) = if let Some(packed) = sec2_packed {
-        packed
-    } else {
-        if fw.bytes(FW_ACR_LOAD).is_none() {
-            return Err(-2);
-        }
-        let desc = fw.bytes(FW_SEC2_DESC).ok_or(-2)?;
-        let img = fw.bytes(FW_SEC2_IMAGE).ok_or(-2)?;
-        let sig_b = fw.bytes(FW_SEC2_SIG).ok_or(-2)?;
-        (
-            Signature::parse(sig_b).map_err(|_| -22)?,
-            Loader::parse(desc).map_err(|_| -22)?,
-            ClientImage::Bytes(img),
-            SEC2_EMEM_BASE,
-        )
-    };
     if fecs_sig.falcon_id() != wpr_blob::FALCON_FECS
         || gpccs_sig.falcon_id() != wpr_blob::FALCON_GPCCS
         || sec2_sig.falcon_id() != wpr_blob::FALCON_SEC2
@@ -1164,9 +1251,7 @@ fn run_pmu_hs_acr_unload(
     let notes = Notes(guard.pci_token());
     let pre_wpr1 = {
         let mut io = LockedIo { guard };
-        acr_wpr_region::read_region(&mut io, 1)
-            .map_err(|_| -5)?
-            .map_err(|_| -5)?
+        read_wpr1_region_checked_io(&mut io)?
     };
     if is_wpr_unlocked(pre_wpr1) {
         return Ok(());
@@ -1204,7 +1289,7 @@ fn run_pmu_hs_acr_unload(
     let _ = guard.write(PMU_BASE + 0x4, 0x10);
     let post_wpr1 = {
         let mut io = LockedIo { guard };
-        acr_wpr_region::read_region(&mut io, 1).ok().and_then(Result::ok)
+        read_wpr1_region_checked_io(&mut io).ok()
     };
     notes.note(0x4c47_0268, mb0_res.unwrap_or(u32::MAX));
     notes.note(0x4c47_0269, mb1);
@@ -1462,12 +1547,28 @@ pub(crate) fn run_stage1_acr(
         .and_then(|loaded| loaded.pack().ok());
     let acr_pack = select_gp106_acr_pack(legacy_pack.as_ref(), runtime_pack.as_ref());
 
-    let has_sec2_fallback = fw.bytes(FW_SEC2_DESC).is_some()
-        && fw.bytes(FW_SEC2_IMAGE).is_some()
-        && fw.bytes(FW_SEC2_SIG).is_some();
+    let sec2_fallback = match (
+        fw.bytes(FW_SEC2_DESC),
+        fw.bytes(FW_SEC2_IMAGE),
+        fw.bytes(FW_SEC2_SIG),
+    ) {
+        (Some(desc), Some(img), Some(sig_b)) => Some((desc, img, sig_b)),
+        _ => None,
+    };
     let has_ucode_load = fw.bytes(FW_ACR_LOAD).is_some();
     let has_scrubber = fw.bytes(FW_NVDEC_SCRUBBER).is_some();
     let has_unload = fw.bytes(FW_ACR_UNLOAD).is_some();
+
+    let ws_store = Storage::zeroed(mem::size_of::<Workspace>())
+        .filter(|s| s.aligned_for::<Workspace>())
+        .ok_or(-12)?;
+    // SAFETY: `ws_store` is exclusively owned, zeroed, and aligned for `Workspace`.
+    let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
+
+    let clients_store = Storage::zeroed(mem::size_of::<Stage1Clients<'_>>())
+        .filter(|s| s.aligned_for::<Stage1Clients<'_>>())
+        .ok_or(-12)?;
+    let clients_ptr = clients_store.pointer.cast::<Stage1Clients<'_>>().as_ptr();
 
     let preflight = {
         let mut io = LockedIo { guard };
@@ -1476,15 +1577,27 @@ pub(crate) fn run_stage1_acr(
             vram_bytes,
             runtime_pack.as_ref(),
             acr_pack,
-            has_sec2_fallback,
+            sec2_fallback,
             has_ucode_load,
             has_scrubber,
             has_unload,
+            ws,
+            clients_ptr,
         )?
     };
-    let Some((wpr_primary, wpr_shadow, need_scrub, need_unload)) = preflight else {
+    let Some(Stage1Preflight {
+        wpr_primary,
+        wpr_shadow,
+        need_scrub,
+        need_unload,
+        has_pmu: _,
+    }) = preflight
+    else {
         return Ok(None);
     };
+    // SAFETY: `stage1_preflight_io` returned `Ok(Some(_))`, which initializes every
+    // field of `clients_ptr` in place; `clients_store` stays alive through composition.
+    let clients = unsafe { &*clients_ptr };
 
     if let Some(expected) = flush_word {
         let cur = guard.read(FLUSH_ADDRESS_REGISTER)?;
@@ -1507,7 +1620,8 @@ pub(crate) fn run_stage1_acr(
     let (alloc_bytes, attrs, has_pmu) = compose_and_upload_wpr1(
         guard,
         fw,
-        runtime_pack.as_ref(),
+        clients,
+        ws,
         wpr_primary,
         wpr_shadow,
     )?;
@@ -1966,11 +2080,31 @@ mod tests {
     #[test]
     fn stage1_preflight_declines_without_hardware_mutation_when_firmware_missing() {
         let vram_6g = 0x1_8000_0000u64;
+        let ws_store = Storage::zeroed(mem::size_of::<Workspace>()).unwrap();
+        // SAFETY: test owns `ws_store` exclusively.
+        let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
+        let clients_store = Storage::zeroed(mem::size_of::<Stage1Clients<'_>>()).unwrap();
+        let clients_ptr = clients_store.pointer.cast::<Stage1Clients<'_>>().as_ptr();
+        let sec2_desc = [0u8; 0x88];
+        let sec2_img = [0x77u8; 512];
+        let sec2_sig = make_lsf_sig(wpr_blob::FALCON_SEC2);
+        let sec2_fb = Some((&sec2_desc[..], &sec2_img[..], &sec2_sig[..]));
 
         // No 580 ACR pack and no fallback `ucode_load.bin`: declines with zero MMIO accesses.
         let mut io = MockIo::new(&[]);
         assert_eq!(
-            stage1_preflight_io(&mut io, vram_6g, None, None, true, false, true, true),
+            stage1_preflight_io(
+                &mut io,
+                vram_6g,
+                None,
+                None,
+                sec2_fb,
+                false,
+                true,
+                true,
+                ws,
+                clients_ptr,
+            ),
             Ok(None)
         );
         assert!(io.writes.is_empty());
@@ -1996,14 +2130,49 @@ mod tests {
                 vram_6g,
                 None,
                 Some(&acr_pack),
-                true,
+                sec2_fb,
                 false,
                 true,
                 true,
+                ws,
+                clients_ptr,
             ),
             Ok(None)
         );
         assert!(io_no_pmu.writes.is_empty());
+
+        // Structurally valid runtime pack carrying all 6 PMU/SEC2 descriptors with invalid
+        // 4-byte signature payloads + matching ACR pack + missing `ucode_load.bin`:
+        // preflight must reject the unusable packed clients before any scrub/unload writes.
+        let stub_runtime_bytes = make_test_pack(&[
+            (gp106_wpr::PMU_SIGNATURE, 0, 0),
+            (gp106_wpr::PMU_LOADER, 0, 0),
+            (gp106_wpr::PMU_IMAGE, 0, 0),
+            (gp106_wpr::SEC2_SIGNATURE, 0, 0),
+            (gp106_wpr::SEC2_LOADER, 0, 0),
+            (gp106_wpr::SEC2_IMAGE, 0, 0),
+        ]);
+        let stub_runtime = Pack::parse(&stub_runtime_bytes).unwrap();
+        let mut io_stub_pack = MockIo::new(&[
+            (PMU_BASE + 0x108, 0x0001_0000),
+            (SEC2_BASE + 0x108, 0x0001_0000),
+        ]);
+        assert_eq!(
+            stage1_preflight_io(
+                &mut io_stub_pack,
+                vram_6g,
+                Some(&stub_runtime),
+                Some(&acr_pack),
+                sec2_fb,
+                false,
+                true,
+                true,
+                ws,
+                clients_ptr,
+            ),
+            Ok(None)
+        );
+        assert!(io_stub_pack.writes.is_empty());
 
         // Active VPR with missing optional NVDEC scrubber: declines cleanly with no destructive
         // PMC/Falcon/WPR writes (only VPR/WPR2 selector reads).
@@ -2020,10 +2189,12 @@ mod tests {
                 vram_6g,
                 None,
                 None,
-                true,
+                sec2_fb,
                 true,
                 false,
                 true,
+                ws,
+                clients_ptr,
             ),
             Ok(None)
         );
@@ -2033,5 +2204,64 @@ mod tests {
                 .iter()
                 .all(|&(reg, _)| reg == VPR_INDEX_REG || reg == WPR_INDEX_REG)
         );
+    }
+
+    #[test]
+    fn wpr1_pri_fault_word_fails_closed_before_unload_mutation() {
+        let vram_6g = 0x1_8000_0000u64;
+        let ws_store = Storage::zeroed(mem::size_of::<Workspace>()).unwrap();
+        // SAFETY: test owns `ws_store` exclusively.
+        let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
+        let clients_store = Storage::zeroed(mem::size_of::<Stage1Clients<'_>>()).unwrap();
+        let clients_ptr = clients_store.pointer.cast::<Stage1Clients<'_>>().as_ptr();
+        let sec2_desc = [0u8; 0x88];
+        let sec2_img = [0x77u8; 512];
+        let sec2_sig = make_lsf_sig(wpr_blob::FALCON_SEC2);
+        let sec2_fb = Some((&sec2_desc[..], &sec2_img[..], &sec2_sig[..]));
+
+        // Valid unlocked and valid locked WPR1 words decode cleanly.
+        let mut unlocked_io = MockIo::new(&[
+            (WPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+        ]);
+        assert!(is_wpr_unlocked(read_wpr1_region_checked_io(&mut unlocked_io).unwrap()));
+
+        let mut locked_io = MockIo::new(&[
+            (WPR_INDEX_REG, 0x017f_c000 << 4),
+            (WPR_INDEX_REG, 0x017f_de00 << 4),
+            (WPR_INDEX_REG, 0xf0),
+            (WPR_INDEX_REG, 0xc0),
+        ]);
+        assert!(!is_wpr_unlocked(read_wpr1_region_checked_io(&mut locked_io).unwrap()));
+
+        // PRI-fault words on WPR1 index 2 or 3 fail closed with `Err(-5)` in preflight.
+        for &(idx2, idx3) in &[(u32::MAX, 0), (0, u32::MAX), (0xbadf_0000, 0x10)] {
+            let mut fault_io = MockIo::new(&[
+                (PMU_BASE + 0x108, 0x0001_0000),
+                (SEC2_BASE + 0x108, 0x0001_0000),
+                (VPR_INDEX_REG, 0),
+                (WPR_INDEX_REG, 0),
+                (WPR_INDEX_REG, 0),
+                (WPR_INDEX_REG, idx2),
+                (WPR_INDEX_REG, idx3),
+            ]);
+            assert_eq!(
+                stage1_preflight_io(
+                    &mut fault_io,
+                    vram_6g,
+                    None,
+                    None,
+                    sec2_fb,
+                    true,
+                    true,
+                    true,
+                    ws,
+                    clients_ptr,
+                ),
+                Err(-5)
+            );
+        }
     }
 }
