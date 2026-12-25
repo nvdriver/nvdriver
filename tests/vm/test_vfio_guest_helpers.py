@@ -3608,6 +3608,8 @@ class SignalPolicyTests(unittest.TestCase):
     def test_handler_only_records_the_first_signal_and_never_raises(self) -> None:
         import signal as sg
         flag = vfio.SignalFlag()
+        # not the ignored SIGHUP of a test run under nohup, which install() keeps
+        self.addCleanup(sg.signal, sg.SIGHUP, sg.signal(sg.SIGHUP, sg.SIG_DFL))
         old = {s_: sg.getsignal(s_) for s_ in flag.SIGNALS}
         flag.install()
         try:
