@@ -21,8 +21,9 @@ class GspWarning(unittest.TestCase):
                 for name, value in (("vendor", "0x10de"), ("class", cls), ("device", gpu)):
                     (dev / name).write_text(value + "\n")
             for image in images:
-                (firmware / "nvidia" / image).parent.mkdir(parents=True, exist_ok=True)
-                (firmware / "nvidia" / image).touch()
+                path = firmware / image if image.startswith("nvdriver/") else firmware / "nvidia" / image
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
             block = block.replace("/sys/bus/pci/devices", str(pci)).replace("/lib/firmware", str(firmware))
             r = subprocess.run(["bash", "-euo", "pipefail", "-c", block], capture_output=True, text=True, timeout=30)
             self.assertEqual((r.returncode, r.stdout), (0, ""), r.stderr)
@@ -31,10 +32,14 @@ class GspWarning(unittest.TestCase):
     def test_no_warning_when_the_image_of_the_gpu_is_installed(self):
         for gpu, image in ((TURING, "gsp_tu10x.bin"), ("0x2182", "gsp_tu10x.bin"), (GA100, "gsp_tu10x.bin"),
                            (AMPERE, "gsp_ga10x.bin"), ("0x2c02", "gsp_ga10x.bin")):
-            for release in ("580.178.04", "580.196.07"):
+            for release in ("580.178.04", "nvdriver/580.178.04") if gpu == GA100 else ("580.178.04", "580.196.07", "nvdriver/580.178.04"):
                 with self.subTest(gpu=gpu, release=release):
                     self.assertEqual(self.warning([gpu], [f"{release}/{image}", "595.10/gsp_ga10x.bin",
                                                           "595.10/gsp_tu10x.bin"]), "")
+
+    def test_ga100_needs_the_older_release_even_beside_turing(self):
+        out = self.warning([GA100, TURING], ["580.196.07/gsp_tu10x.bin"])
+        self.assertIn("580.178.04/gsp_tu10x.bin not found", out)
 
     def test_the_missing_image_is_named(self):
         for gpu, image, other in ((TURING, "gsp_tu10x.bin", "gsp_ga10x.bin"), (GA100, "gsp_tu10x.bin", "gsp_ga10x.bin"),
