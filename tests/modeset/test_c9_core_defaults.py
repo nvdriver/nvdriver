@@ -40,8 +40,19 @@ class C9CoreDefaults(unittest.TestCase):
         self.assertNotIn("NVDISP_HEAD_SET_CONTEXT_DMA_CRC", body)
 
     def test_only_system_memory_address_zero_is_skipped(self):
-        self.assertRegex(self.src, r"window_channel_class >= 0xc97eU && !is_vid && addr == 0ULL\)\s*"
-                                   r"goto out_cursor_imm;")
+        body = self.src[self.src.index("static int kms_hw_commit_head("):]
+        body = body[:body.index("\n}\n")]
+        check = re.search(
+            r"if \(have_surface && dev->caps\.window_channel_class >= 0xc97eU &&\s*"
+            r"!\(commit->primary_mem && commit->primary_mem->is_vidmem\) &&\s*"
+            r"\(commit->primary_dma_addr == 0ULL \|\|\s*"
+            r"commit->primary_dma_addr > U64_MAX - \(u64\)commit->fb_offset\)\) \{.*?return -EIO;\s*\}",
+            body,
+            re.S,
+        )
+        self.assertIsNotNone(check)
+        self.assertLess(check.end(), body.index("nvdisp_pb_push1("))
+        self.assertLess(check.end(), body.index("nvdisp_pb_make_room("))
 
     def test_unresolved_video_memory_is_refused_before_anything_is_programmed(self):
         body = self.src[self.src.index("static int kms_hw_commit_head("):]

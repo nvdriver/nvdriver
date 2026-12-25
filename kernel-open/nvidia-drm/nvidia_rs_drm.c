@@ -434,11 +434,39 @@ struct nv_rs_drm_file_priv {
 	u64 unique_id;
 };
 
+/*
+ * The helper callbacks below receive the atomic state container, which newer
+ * kernels name struct drm_atomic_commit (NV_RS_HAVE_DRM_ATOMIC_COMMIT, probed
+ * from <drm/drm_atomic.h> in compat_probes.mk) and older ones
+ * struct drm_atomic_state.
+ */
+#ifdef NV_RS_HAVE_DRM_ATOMIC_COMMIT
+typedef struct drm_atomic_commit nv_rs_drm_atomic_state_t;
+#else
+typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
+#endif
+
+#define NV_RS_DRM_MAX_UNCERTAIN_FBS 16U
+#define NV_RS_DRM_UNCERTAIN_SLOTS   (NV_RS_DRM_MAX_UNCERTAIN_FBS * 2U)
+
+struct nv_rs_drm_uncertain_fb {
+	struct drm_framebuffer *fb;
+	const nv_rs_drm_atomic_state_t *retire_commit;
+};
+
+struct nv_rs_drm_fb_batch {
+	struct drm_framebuffer *fbs[NV_RS_DRM_UNCERTAIN_SLOTS + 2U];
+	size_t count;
+};
+
 struct nv_rs_drm_crtc {
 	struct drm_crtc base;
 	u32 head;
 	struct mutex cursor_lock;
 	u32 hw_cursor_fb_id;
+	struct drm_framebuffer *hw_scanout_fb;
+	struct drm_framebuffer *hw_cursor_fb;
+	struct nv_rs_drm_uncertain_fb uncertain_fbs[NV_RS_DRM_UNCERTAIN_SLOTS];
 };
 
 struct nv_rs_drm_connector {
@@ -4173,18 +4201,6 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	return 0;
 }
 
-/*
- * The helper callbacks below receive the atomic state container, which newer
- * kernels name struct drm_atomic_commit (NV_RS_HAVE_DRM_ATOMIC_COMMIT, probed
- * from <drm/drm_atomic.h> in compat_probes.mk) and older ones
- * struct drm_atomic_state.
- */
-#ifdef NV_RS_HAVE_DRM_ATOMIC_COMMIT
-typedef struct drm_atomic_commit nv_rs_drm_atomic_state_t;
-#else
-typedef struct drm_atomic_state nv_rs_drm_atomic_state_t;
-#endif
-
 static u64 nv_rs_drm_current_start_time(void)
 {
 	struct task_struct *leader;
@@ -4678,6 +4694,97 @@ static bool nv_rs_async_flip_fb_programmable(struct nv_rs_drm_device *nv_dev,
 	return agem->kms_mem != NULL && agem->kms_mem->rm_ctxdma_handle != 0;
 }
 
+static bool nv_rs_crtc_find_uncertain_fb_locked(
+	struct nv_rs_drm_crtc *nv_crtc,
+	const struct drm_framebuffer *fb)
+{
+	size_t i;
+
+	if (!fb)
+		return false;
+	for (i = 0U; i < NV_RS_DRM_UNCERTAIN_SLOTS; i++) {
+		struct nv_rs_drm_uncertain_fb *entry = &nv_crtc->uncertain_fbs[i];
+
+		if (entry->fb == fb && entry->retire_commit == NULL)
+			return true;
+	}
+	return false;
+}
+
+static bool nv_rs_fb_has_scanout_backing(struct drm_framebuffer *fb)
+{
+	struct nv_rs_drm_fb *nv_fb;
+
+	if (!fb)
+		return false;
+	nv_fb = to_nv_fb(fb);
+	if (!nv_fb->nv_gem)
+		return false;
+	if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
+	    nv_fb->nv_gem->import_sgt &&
+	    nv_fb->nv_gem->import_sgt->nents == 1 &&
+	    nv_fb->nv_gem->import_sgt->sgl)
+		return sg_dma_address(nv_fb->nv_gem->import_sgt->sgl) != 0;
+	return nv_fb->nv_gem->kms_mem != NULL;
+}
+
+static bool nv_rs_crtc_uncertain_fb_cap_exceeded_locked(
+	struct nv_rs_drm_crtc *nv_crtc,
+	struct drm_framebuffer *new_scanout_fb,
+	struct drm_framebuffer *new_cursor_fb)
+{
+	size_t active_count = 0U, used_slots = 0U, i;
+	bool found_scanout = false, found_cursor = false;
+	bool need_scanout, need_cursor;
+	size_t need_uncertain, need_retire, need_slots;
+
+	for (i = 0U; i < NV_RS_DRM_UNCERTAIN_SLOTS; i++) {
+		struct nv_rs_drm_uncertain_fb *entry = &nv_crtc->uncertain_fbs[i];
+
+		if (!entry->fb)
+			continue;
+		used_slots++;
+		if (entry->retire_commit != NULL)
+			continue;
+		active_count++;
+		if (new_scanout_fb && entry->fb == new_scanout_fb)
+			found_scanout = true;
+		if (new_cursor_fb && entry->fb == new_cursor_fb)
+			found_cursor = true;
+	}
+	need_scanout = new_scanout_fb &&
+		new_scanout_fb != nv_crtc->hw_scanout_fb &&
+		!found_scanout;
+	need_cursor = new_cursor_fb &&
+		new_cursor_fb != nv_crtc->hw_cursor_fb &&
+		!(need_scanout && new_cursor_fb == new_scanout_fb) &&
+		!found_cursor;
+	need_uncertain = (need_scanout ? 1U : 0U) + (need_cursor ? 1U : 0U);
+	need_retire = ((nv_crtc->hw_scanout_fb &&
+			nv_crtc->hw_scanout_fb != new_scanout_fb) ? 1U : 0U) +
+		      ((nv_crtc->hw_cursor_fb &&
+			nv_crtc->hw_cursor_fb != new_cursor_fb) ? 1U : 0U);
+	need_slots = max_t(size_t, need_uncertain, need_retire);
+	return (need_uncertain > 0U &&
+		active_count + need_uncertain > NV_RS_DRM_MAX_UNCERTAIN_FBS) ||
+	       (need_slots > 0U &&
+		used_slots + need_slots > NV_RS_DRM_UNCERTAIN_SLOTS);
+}
+
+static bool nv_rs_crtc_uncertain_fb_cap_exceeded(
+	struct nv_rs_drm_crtc *nv_crtc,
+	struct drm_framebuffer *new_scanout_fb,
+	struct drm_framebuffer *new_cursor_fb)
+{
+	bool exceeded;
+
+	mutex_lock(&nv_crtc->cursor_lock);
+	exceeded = nv_rs_crtc_uncertain_fb_cap_exceeded_locked(
+		nv_crtc, new_scanout_fb, new_cursor_fb);
+	mutex_unlock(&nv_crtc->cursor_lock);
+	return exceeded;
+}
+
 static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 				       nv_rs_drm_atomic_state_t *state,
 				       struct nv_rs_kms_device *kms)
@@ -4761,6 +4868,30 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 					return -EINVAL;
 			}
 		}
+		if (kms) {
+			struct drm_plane_state *ps = crtc->primary ?
+				drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
+			struct drm_plane_state *cs = crtc->cursor ?
+				drm_atomic_get_new_plane_state(state, crtc->cursor) : NULL;
+			struct drm_framebuffer *new_scanout_fb = NULL;
+			struct drm_framebuffer *new_cursor_fb = NULL;
+
+			if (!ps && crtc->primary)
+				ps = crtc->primary->state;
+			if (!cs && crtc->cursor)
+				cs = crtc->cursor->state;
+			if (ps && ps->fb && nv_rs_fb_has_scanout_backing(ps->fb))
+				new_scanout_fb = ps->fb;
+			if (cs && cs->fb && cs->crtc == crtc && cs->visible) {
+				struct nv_rs_drm_fb *cur_fb = to_nv_fb(cs->fb);
+
+				if (cur_fb->nv_gem && cur_fb->nv_gem->kms_mem)
+					new_cursor_fb = cs->fb;
+			}
+			if (nv_rs_crtc_uncertain_fb_cap_exceeded(
+				    to_nv_crtc(crtc), new_scanout_fb, new_cursor_fb))
+				return -EBUSY;
+		}
 	}
 	return 0;
 }
@@ -4784,20 +4915,115 @@ static void nv_rs_crtc_atomic_enable(struct drm_crtc *crtc,
 	drm_crtc_vblank_on(crtc);
 }
 
+static void nv_rs_drm_fb_batch_push(struct nv_rs_drm_fb_batch *batch,
+				    struct drm_framebuffer *fb)
+{
+	if (!fb)
+		return;
+	if (batch->count < ARRAY_SIZE(batch->fbs))
+		batch->fbs[batch->count++] = fb;
+	else
+		WARN_ON_ONCE(1);
+}
+
+static void nv_rs_drm_fb_batch_put(struct nv_rs_drm_fb_batch *batch)
+{
+	size_t i;
+
+	for (i = 0U; i < batch->count; i++)
+		drm_framebuffer_put(batch->fbs[i]);
+	batch->count = 0U;
+}
+
+static void nv_rs_crtc_take_all_hw_fbs_locked(struct nv_rs_drm_crtc *nv_crtc,
+					      struct nv_rs_drm_fb_batch *batch)
+{
+	size_t i;
+
+	nv_rs_drm_fb_batch_push(batch, nv_crtc->hw_scanout_fb);
+	nv_rs_drm_fb_batch_push(batch, nv_crtc->hw_cursor_fb);
+	nv_crtc->hw_scanout_fb = NULL;
+	nv_crtc->hw_cursor_fb = NULL;
+	for (i = 0U; i < NV_RS_DRM_UNCERTAIN_SLOTS; i++) {
+		struct nv_rs_drm_uncertain_fb *entry = &nv_crtc->uncertain_fbs[i];
+
+		if (entry->fb) {
+			nv_rs_drm_fb_batch_push(batch, entry->fb);
+			entry->fb = NULL;
+			entry->retire_commit = NULL;
+		}
+	}
+}
+
+/* Transfers an existing framebuffer reference into a per-commit retirement slot. */
+static void nv_rs_crtc_retire_fb_locked(
+	struct nv_rs_drm_crtc *nv_crtc,
+	struct drm_framebuffer *fb,
+	const nv_rs_drm_atomic_state_t *commit)
+{
+	size_t i;
+
+	if (!fb)
+		return;
+	for (i = 0U; i < NV_RS_DRM_UNCERTAIN_SLOTS; i++) {
+		struct nv_rs_drm_uncertain_fb *entry = &nv_crtc->uncertain_fbs[i];
+
+		if (!entry->fb) {
+			entry->fb = fb;
+			entry->retire_commit = commit;
+			return;
+		}
+	}
+	WARN_ON_ONCE(1);
+}
+
+static void nv_rs_crtc_retain_uncertain_fb_locked(
+	struct nv_rs_drm_crtc *nv_crtc,
+	struct drm_framebuffer *fb)
+{
+	size_t i;
+
+	if (!fb || nv_rs_crtc_find_uncertain_fb_locked(nv_crtc, fb))
+		return;
+	for (i = 0U; i < NV_RS_DRM_UNCERTAIN_SLOTS; i++) {
+		struct nv_rs_drm_uncertain_fb *entry = &nv_crtc->uncertain_fbs[i];
+
+		if (!entry->fb) {
+			drm_framebuffer_get(fb);
+			entry->fb = fb;
+			entry->retire_commit = NULL;
+			return;
+		}
+	}
+	WARN_ON_ONCE(1);
+}
+
+static void nv_rs_crtc_release_hw_fbs(struct nv_rs_drm_crtc *nv_crtc)
+{
+	struct nv_rs_drm_fb_batch batch;
+
+	batch.count = 0U;
+	mutex_lock(&nv_crtc->cursor_lock);
+	nv_rs_crtc_take_all_hw_fbs_locked(nv_crtc, &batch);
+	mutex_unlock(&nv_crtc->cursor_lock);
+
+	nv_rs_drm_fb_batch_put(&batch);
+}
+
 static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 					  nv_rs_drm_atomic_state_t *state,
-					  struct nv_rs_kms_device *kms)
+					  struct nv_rs_kms_device *kms,
+					  struct nv_rs_drm_fb_batch *put_batch)
 {
 	struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
 	struct nv_rs_kms_head_commit commit;
+	int rc = 0, tries;
 
 	(void)state;
 	/* Detach scanout window and wait for Core UPDATE completion before
 	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
 	mutex_lock(&nv_crtc->cursor_lock);
 	if (kms) {
-		int rc = 0, tries;
-
 		memset(&commit, 0, sizeof(commit));
 		commit.head = nv_crtc->head;
 		commit.enable = 0;
@@ -4812,6 +5038,8 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 					    commit.head, rc);
 	}
 	WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
+	if (kms && rc == 0)
+		nv_rs_crtc_take_all_hw_fbs_locked(nv_crtc, put_batch);
 	mutex_unlock(&nv_crtc->cursor_lock);
 	drm_crtc_vblank_off(crtc);
 	if (crtc->state && !crtc->state->active && crtc->state->event) {
@@ -4824,14 +5052,19 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 	}
 }
 
-/* nv_rs_crtc_atomic_disable_kms() inside a section (nv_rs_kms_enter), which the GPU's removal waits for */
+/* nv_rs_crtc_atomic_disable_kms() inside a section (nv_rs_kms_enter), which the GPU's removal waits for;
+ * deferred framebuffer puts run strictly after nv_rs_kms_exit() to avoid SRCU-vs-kms_detached deadlock. */
 static void nv_rs_crtc_atomic_disable(struct drm_crtc *crtc,
 				      nv_rs_drm_atomic_state_t *state)
 {
+	struct nv_rs_drm_fb_batch batch;
 	int idx;
 
-	nv_rs_crtc_atomic_disable_kms(crtc, state, nv_rs_kms_enter(to_nv_drm_dev(crtc->dev), &idx));
+	batch.count = 0U;
+	nv_rs_crtc_atomic_disable_kms(crtc, state, nv_rs_kms_enter(to_nv_drm_dev(crtc->dev), &idx),
+				      &batch);
 	nv_rs_kms_exit(idx);
+	nv_rs_drm_fb_batch_put(&batch);
 }
 
 /* Extract highest CEA-861 SAD sample-rate code (1..7: 32..192 kHz) matching
@@ -4929,7 +5162,6 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
 	struct nv_rs_kms_head_commit commit;
 	unsigned long flags;
-
 	int commit_rc = 0;
 
 	if (kms && crtc_state && crtc_state->active) {
@@ -5017,28 +5249,79 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 				commit.cursor_mem = cur_fb->nv_gem->kms_mem;
 		}
 		{
+			struct drm_framebuffer *new_scanout_fb =
+				(ps && ps->fb &&
+				 (commit.primary_mem || commit.primary_dma_addr != 0)) ?
+				ps->fb : NULL;
+			struct drm_framebuffer *new_cursor_fb =
+				(commit.cursor_mem && cs && cs->fb) ? cs->fb : NULL;
+			bool pre_refused = false;
 			int tries;
 
-			for (tries = 0; tries < 3; tries++) {
-				commit_rc = nv_kms.commit_head(kms, &commit);
-				if (commit_rc != -EBUSY)
-					break;
-				usleep_range(1000, 2000);
+			if (nv_rs_crtc_uncertain_fb_cap_exceeded_locked(
+				    nv_crtc, new_scanout_fb, new_cursor_fb)) {
+				commit_rc = -EBUSY;
+				pre_refused = true;
+				pr_warn_ratelimited(
+					"nvidia_rs_drm: head %u uncertain FB cap (%u) reached; refusing flip\n",
+					commit.head, NV_RS_DRM_MAX_UNCERTAIN_FBS);
+			} else {
+				for (tries = 0; tries < 3; tries++) {
+					commit_rc = nv_kms.commit_head(kms, &commit);
+					if (commit_rc != -EBUSY)
+						break;
+					usleep_range(1000, 2000);
+				}
 			}
 			/* Flip-done delivery is traced by drm:drm_vblank_event_delivered. */
 			nv_rs_trace_kms_flip(commit_rc ? NV_RS_FLIP_FAIL : NV_RS_FLIP_COMMIT, commit.head,
 					     commit.primary_mem ? commit.primary_mem->handle_id : 0,
 					     crtc_state ? crtc_state->async_flip : 0, commit_rc);
 			if (commit_rc == 0) {
+				size_t u;
+
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id,
-					   (commit.cursor_mem && cs && cs->fb) ?
-					   cs->fb->base.id : 0);
+					   new_cursor_fb ? new_cursor_fb->base.id : 0);
+				for (u = 0U; u < NV_RS_DRM_UNCERTAIN_SLOTS; u++) {
+					struct nv_rs_drm_uncertain_fb *u_entry =
+						&nv_crtc->uncertain_fbs[u];
+
+					if (u_entry->fb && u_entry->retire_commit == NULL)
+						u_entry->retire_commit = state;
+				}
+				if (nv_crtc->hw_scanout_fb != new_scanout_fb) {
+					if (new_scanout_fb)
+						drm_framebuffer_get(new_scanout_fb);
+					if (nv_crtc->hw_scanout_fb)
+						nv_rs_crtc_retire_fb_locked(
+							nv_crtc, nv_crtc->hw_scanout_fb, state);
+					nv_crtc->hw_scanout_fb = new_scanout_fb;
+				}
+				if (nv_crtc->hw_cursor_fb != new_cursor_fb) {
+					if (new_cursor_fb)
+						drm_framebuffer_get(new_cursor_fb);
+					if (nv_crtc->hw_cursor_fb)
+						nv_rs_crtc_retire_fb_locked(
+							nv_crtc, nv_crtc->hw_cursor_fb, state);
+					nv_crtc->hw_cursor_fb = new_cursor_fb;
+				}
 			} else {
 				/* Force subsequent cursor moves through a full commit
 				 * until hardware programming succeeds again. */
 				WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
-				pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
-						    commit.head, commit_rc);
+				if (commit_rc == -ETIMEDOUT) {
+					if (new_scanout_fb &&
+					    new_scanout_fb != nv_crtc->hw_scanout_fb)
+						nv_rs_crtc_retain_uncertain_fb_locked(
+							nv_crtc, new_scanout_fb);
+					if (new_cursor_fb &&
+					    new_cursor_fb != nv_crtc->hw_cursor_fb)
+						nv_rs_crtc_retain_uncertain_fb_locked(
+							nv_crtc, new_cursor_fb);
+				}
+				if (!pre_refused)
+					pr_warn_ratelimited("nvidia_rs_drm: head %u flip commit failed (%d)\n",
+							    commit.head, commit_rc);
 			}
 		}
 		mutex_unlock(&nv_crtc->cursor_lock);
@@ -5057,7 +5340,7 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 	}
 }
 
-/* nv_rs_crtc_atomic_flush_kms() inside a section (nv_rs_kms_enter), which the GPU's removal waits for */
+/* nv_rs_crtc_atomic_flush_kms() inside a section (nv_rs_kms_enter), which the GPU's removal waits for. */
 static void nv_rs_crtc_atomic_flush(struct drm_crtc *crtc,
 				    nv_rs_drm_atomic_state_t *state)
 {
@@ -5074,10 +5357,16 @@ static const struct drm_crtc_helper_funcs nv_rs_crtc_helper_funcs = {
 	.atomic_flush   = nv_rs_crtc_atomic_flush,
 };
 
+static void nv_rs_crtc_destroy(struct drm_crtc *crtc)
+{
+	nv_rs_crtc_release_hw_fbs(to_nv_crtc(crtc));
+	drm_crtc_cleanup(crtc);
+}
+
 static const struct drm_crtc_funcs nv_rs_crtc_funcs = {
 	.set_config             = drm_atomic_helper_set_config,
 	.page_flip              = drm_atomic_helper_page_flip,
-	.destroy                = drm_crtc_cleanup,
+	.destroy                = nv_rs_crtc_destroy,
 #if defined(NV_RS_HAVE_DRM_ATOMIC_CREATE_STATE)
 	.atomic_create_state    = drm_atomic_helper_crtc_create_state,
 #else
@@ -5314,6 +5603,8 @@ static int nv_rs_drm_connector_type(u32 kms_type)
 static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *old_state)
 {
 	struct drm_device *dev = old_state->dev;
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	u32 i;
 
 	drm_atomic_helper_commit_modeset_disables(dev, old_state);
 	drm_atomic_helper_commit_modeset_enables(dev, old_state);
@@ -5322,6 +5613,35 @@ static void nv_rs_atomic_commit_tail(nv_rs_drm_atomic_state_t *old_state)
 	drm_atomic_helper_fake_vblank(old_state);
 	drm_atomic_helper_commit_hw_done(old_state);
 	drm_atomic_helper_wait_for_flip_done(dev, old_state);
+	for (i = 0; nv_dev && i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++) {
+		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+		struct drm_crtc_state *new_crtc_state =
+			drm_atomic_get_new_crtc_state(old_state, &nv_crtc->base);
+		struct nv_rs_drm_fb_batch batch;
+		bool flip_confirmed;
+		size_t u;
+
+		if (!new_crtc_state)
+			continue;
+		flip_confirmed = new_crtc_state->commit &&
+				 completion_done(&new_crtc_state->commit->flip_done);
+		batch.count = 0U;
+		mutex_lock(&nv_crtc->cursor_lock);
+		for (u = 0U; u < NV_RS_DRM_UNCERTAIN_SLOTS; u++) {
+			struct nv_rs_drm_uncertain_fb *u_entry =
+				&nv_crtc->uncertain_fbs[u];
+
+			if (u_entry->fb && u_entry->retire_commit == old_state) {
+				if (flip_confirmed) {
+					nv_rs_drm_fb_batch_push(&batch, u_entry->fb);
+					u_entry->fb = NULL;
+				}
+				u_entry->retire_commit = NULL;
+			}
+		}
+		mutex_unlock(&nv_crtc->cursor_lock);
+		nv_rs_drm_fb_batch_put(&batch);
+	}
 	drm_atomic_helper_cleanup_planes(dev, old_state);
 }
 
@@ -5732,6 +6052,12 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 	/* a GEM object freed meanwhile waited for this before it looked at its KMS memory */
 	complete_all(&nv_dev->kms_detached);
 	nv_kms.close_device(kms);
+	if (nv_dev->mode_config_inited) {
+		u32 i;
+
+		for (i = 0; i < nv_dev->num_heads && i < NV_RS_KMS_MAX_HEADS; i++)
+			nv_rs_crtc_release_hw_fbs(&nv_dev->crtcs[i]);
+	}
 }
 
 static void nv_rs_drm_unplug_locked(struct nv_rs_drm_device *found,

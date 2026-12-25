@@ -2376,6 +2376,44 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_head_core`, `kms_core_update_sync`).
 - **Status:** open.
 
+### SD-323: KMS refuses RM-matched excluded SORs and pre-checks SOR exhaustion before pre-crossbar teardown
+
+- **Stock:** 580.178.04 `nv-kernel.o_binary` (`dfpCtrlCmdAssignSor` `_nv025237rm` @ `0x330930`, `_nv023209rm` @
+  `0x2e2c70`) merges `caller_sorExcludeMask | inUseSorMask` (where `inUseSorMask` covers only displays RM tracks as
+  active), refuses (`0xffff`) if the target DFP's current SOR is in `inUseSorMask`, skips `dispSelectSor`
+  (`0x560(%rsi)`) on already-active displays (`0x330eb5 -> 0x330f44`), and calls `dispGetSorAssignments`
+  (`0x5e0(%rsi)`) to populate `sorAssignList[4]`. RM does not detach KMS-tracked `hw_detach_pending` or Core-only
+  peers and does not enforce `caller_sorExcludeMask` on the `0x330eb5 -> 0x330f44` path. In `nv-modeset-kernel.o_binary`
+  (`nvAssignSOREvo` `_nv002655kms` @ `0x333f0`, `_nv000733kms` @ `0x2d820`, `_nv000588kms` @ `0x5a710`), `_nv000733kms`
+  clears `dfp->assignedSor = NVDISP_SOR_NONE` (`0xffffffff`) before scanning `sorAssignList[4]`, `_nv000588kms` skips
+  SOR programming when `nvAssignSOREvo` fails or returns `-1`, and stock runs pre-crossbar teardown (detach, audio
+  mute, DSC teardown) before `nvAssignSOREvo`.
+- **nvdriver:**
+  - `kms_build_sor_exclude_mask()` excludes SORs owned by active or `hw_detach_pending` peer heads on other displays, as
+    well as live unadopted firmware boot head SOR ownership (`ca_boot_binding_live` / `dev->ca_boot_sor` while
+    `dev->ca_boot_dpy != dpy_id` and not ended by a confirmed detach or modeset takeover, tracked via `hw_boot_detached`).
+  - `kms_assign_sor_gsp_excl()` rejects RM `NV0073_CTRL_CMD_DFP_ASSIGN_SOR` (`st == 0`) results whose `sorAssignList`
+    matches `dpy_id` only on SOR(s) set in `sor_exclude_mask`, returning `NVDISP_SOR_NONE` instead of accepting the
+    excluded SOR or falling back to an unconfirmed connector hint.
+  - `kms_hw_commit_head()` runs a zero-mutation `kms_sor_precheck_available()` immediately after `ca_check_route()` and
+    before `ca_firmware_head()` adoption, `kms_hw_quiesce_heads_for_enable()`, and `kms_audio_disable_head()`,
+    returning `-EBUSY` without mutating boot state or reserving Core PB when all `min(max_sors, 4)` RM-scannable SORs
+    are excluded by peer heads and `fallback` is out-of-range or excluded (or when `!h_client` / `dpy_id == 0` has an
+    out-of-range or excluded fallback). When at least one unexcluded
+    SOR remains, stock pre-crossbar teardown ordering before `kms_assign_sor_gsp()` is preserved.
+- **Why:** RM does not enforce `caller_sorExcludeMask` on already-active displays or account for KMS-only
+  `hw_detach_pending` / Core-only peer heads, so trusting an excluded RM match would steal an occupied peer SOR;
+  pre-checking SOR availability prevents tearing down or adopting a live head only to fail SOR assignment immediately
+  afterward.
+- **Stock's likely reason:** guess: stock relies on monolithic NVKMS/RM mode-validation passes (`nvValidateModeEvo`)
+  having resolved crossbar/head conflicts across all heads before `ApplyProposedModeSetHwState` begins hardware teardown.
+- **Suspect it when:** a modeset returns `-EBUSY` (`SOR assignment exhausted/failed` or early pre-check refusal) while
+  peer heads (active, `hw_detach_pending`, or unadopted firmware boot heads on other displays) occupy all available
+  SORs, or RM returns `dpy_id` only on an excluded SOR.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`ca_boot_binding_live`, `kms_assign_sor_gsp_excl`,
+  `kms_build_sor_exclude_mask`, `kms_sor_precheck_available`, `kms_hw_commit_head`, comments `stock divergence SD-323`).
+- **Status:** open.
+
 ## DRM
 
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one
