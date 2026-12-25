@@ -1269,15 +1269,13 @@ fn run_nvdec_vpr_scrubber(
     let mb1 = guard.read(NVDEC_BASE + 0x44).unwrap_or(u32::MAX);
     let sctl = guard.read(NVDEC_BASE + 0x240);
     let _ = guard.write(NVDEC_BASE + 0x4, 0x10);
-    if sctl.is_ok_and(|w| !is_pri_fault_word(w) && (w & 0x2) != 0) {
-        let pmc_now = guard.read(PMC_ENABLE).unwrap_or(pmc);
-        let _ = guard.write(PMC_ENABLE, pmc_now & !PMC_ENABLE_NVDEC);
-        let _ = guard.read(PMC_ENABLE);
-        // SAFETY: bounded 5 us post-HS NVDEC reset hold.
-        unsafe { nv_rs_os_busy_us(5) };
-        let _ = guard.write(PMC_ENABLE, pmc_now | PMC_ENABLE_NVDEC);
-        let _ = guard.read(PMC_ENABLE);
-    }
+    let nvdec_hs_exit = {
+        let mut io = LockedIo { guard };
+        reset_nvdec_if_hs_mode_io(&mut io, sctl, || {
+            // SAFETY: bounded 5 us post-HS NVDEC reset hold.
+            unsafe { nv_rs_os_busy_us(5) };
+        })
+    };
 
     let post_state = {
         let mut io = LockedIo { guard };
@@ -1295,7 +1293,40 @@ fn run_nvdec_vpr_scrubber(
         notes.note(0x4c47_0165, u32::MAX);
         notes.note(0x4c47_0166, u32::MAX);
     }
-    verify_nvdec_vpr_scrub_outcome(halted, post_state)
+    verify_nvdec_vpr_scrub_outcome(halted, post_state)?;
+    nvdec_hs_exit
+}
+
+fn reset_nvdec_if_hs_mode_io<I: RegisterIo, F: FnMut()>(
+    io: &mut I,
+    sctl_res: Result<u32, i32>,
+    mut delay_5us: F,
+) -> Result<(), i32> {
+    let w = sctl_res?;
+    if is_pri_fault_word(w) {
+        return Err(-5);
+    }
+    if (w & 0x2) == 0 {
+        return Ok(());
+    }
+    let pmc_now = io.read32(PMC_ENABLE).map_err(|_| -5)?;
+    if is_pri_fault_word(pmc_now) {
+        return Err(-5);
+    }
+    io.write32(PMC_ENABLE, pmc_now & !PMC_ENABLE_NVDEC)
+        .map_err(|_| -5)?;
+    // Once NVDEC is disabled, always attempt to re-enable it even if the
+    // intermediate flush read fails so NVDEC is never left gated on error.
+    let disable_flush = io.read32(PMC_ENABLE).map_err(|_| -5);
+    delay_5us();
+    let enable_write = io
+        .write32(PMC_ENABLE, pmc_now | PMC_ENABLE_NVDEC)
+        .map_err(|_| -5);
+    let enable_flush = io.read32(PMC_ENABLE).map_err(|_| -5);
+    let _ = disable_flush?;
+    enable_write?;
+    let _ = enable_flush?;
+    verify_falcon_exited_hs(io.read32(NVDEC_BASE + 0x240).map_err(|_| -5)).map(|_| ())
 }
 
 /// Runs `nvidia/gp106/acr/ucode_unload.bin` on `PMU_BASE (0x10a000)` when a previous load
@@ -1532,7 +1563,7 @@ fn run_sec2_hs_acr(
     })
 }
 
-fn verify_sec2_exited_hs(sctl_res: Result<u32, i32>) -> Result<u32, i32> {
+fn verify_falcon_exited_hs(sctl_res: Result<u32, i32>) -> Result<u32, i32> {
     let w = sctl_res?;
     if is_pri_fault_word(w) || (w & 0x2) != 0 {
         return Err(-5);
@@ -1551,7 +1582,7 @@ fn reset_sec2_if_hs_mode(
     }
     if (w & 0x2) != 0 {
         reset_falcon_engctl(guard, SEC2_BASE, 5)?;
-        return verify_sec2_exited_hs(guard.read(SEC2_BASE + 0x240));
+        return verify_falcon_exited_hs(guard.read(SEC2_BASE + 0x240));
     }
     Ok(w)
 }
@@ -2401,14 +2432,97 @@ mod tests {
     }
 
     #[test]
-    fn verify_sec2_exited_hs_rejects_errors_pri_faults_and_stuck_hs() {
-        assert_eq!(verify_sec2_exited_hs(Err(-5)), Err(-5));
-        assert_eq!(verify_sec2_exited_hs(Ok(u32::MAX)), Err(-5));
-        assert_eq!(verify_sec2_exited_hs(Ok(0xbadf_0000)), Err(-5));
-        assert_eq!(verify_sec2_exited_hs(Ok(0x2)), Err(-5));
-        assert_eq!(verify_sec2_exited_hs(Ok(0x3)), Err(-5));
-        assert_eq!(verify_sec2_exited_hs(Ok(0x0)), Ok(0x0));
-        assert_eq!(verify_sec2_exited_hs(Ok(0x1)), Ok(0x1));
+    fn verify_falcon_exited_hs_rejects_errors_pri_faults_and_stuck_hs() {
+        assert_eq!(verify_falcon_exited_hs(Err(-5)), Err(-5));
+        assert_eq!(verify_falcon_exited_hs(Ok(u32::MAX)), Err(-5));
+        assert_eq!(verify_falcon_exited_hs(Ok(0xbadf_0000)), Err(-5));
+        assert_eq!(verify_falcon_exited_hs(Ok(0x2)), Err(-5));
+        assert_eq!(verify_falcon_exited_hs(Ok(0x3)), Err(-5));
+        assert_eq!(verify_falcon_exited_hs(Ok(0x0)), Ok(0x0));
+        assert_eq!(verify_falcon_exited_hs(Ok(0x1)), Ok(0x1));
+    }
+
+    #[test]
+    fn reset_nvdec_if_hs_mode_propagates_errors_restores_enable_and_verifies_sctl() {
+        // SCTL error or PRI fault fails closed without touching PMC_ENABLE.
+        let mut io = MockIo::new(&[]);
+        assert_eq!(reset_nvdec_if_hs_mode_io(&mut io, Err(-5), || {}), Err(-5));
+        assert_eq!(
+            reset_nvdec_if_hs_mode_io(&mut io, Ok(0xbadf_0000), || {}),
+            Err(-5)
+        );
+        assert!(io.writes.is_empty());
+
+        // Already out of HS mode: succeeds without toggling PMC_ENABLE.
+        assert_eq!(reset_nvdec_if_hs_mode_io(&mut io, Ok(0x1), || {}), Ok(()));
+        assert!(io.writes.is_empty());
+
+        // PRI fault on PMC_ENABLE fails closed without writing.
+        let mut bad_pmc = MockIo::new(&[(PMC_ENABLE, 0xbadf_0001)]);
+        assert_eq!(
+            reset_nvdec_if_hs_mode_io(&mut bad_pmc, Ok(0x2), || {}),
+            Err(-5)
+        );
+        assert!(bad_pmc.writes.is_empty());
+
+        // Post-reset SCTL still in HS mode (or PRI fault) fails closed after re-enable.
+        let mut stuck = MockIo::new(&[
+            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
+            (NVDEC_BASE + 0x240, 0x2),
+        ]);
+        assert_eq!(
+            reset_nvdec_if_hs_mode_io(&mut stuck, Ok(0x2), || {}),
+            Err(-5)
+        );
+        assert_eq!(
+            stuck.writes,
+            std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
+        );
+
+        // Clean HS exit succeeds and toggles NVDEC off then back on.
+        let mut ok_io = MockIo::new(&[
+            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
+            (NVDEC_BASE + 0x240, 0x0),
+        ]);
+        assert_eq!(
+            reset_nvdec_if_hs_mode_io(&mut ok_io, Ok(0x2), || {}),
+            Ok(())
+        );
+        assert_eq!(
+            ok_io.writes,
+            std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
+        );
+
+        // If the post-disable PMC_ENABLE flush read fails, NVDEC is still re-enabled before returning Err.
+        struct FlushFailIo {
+            pmc_reads: usize,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for FlushFailIo {
+            fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
+                if reg == PMC_ENABLE {
+                    self.pmc_reads += 1;
+                    if self.pmc_reads == 2 {
+                        return Err(NvStatus(0x40));
+                    }
+                    return Ok(PMC_ENABLE_NVDEC | 0x1);
+                }
+                Ok(0)
+            }
+            fn write32(&mut self, reg: u32, val: u32) -> Result<(), NvStatus> {
+                self.writes.push((reg, val));
+                Ok(())
+            }
+        }
+        let mut ff = FlushFailIo {
+            pmc_reads: 0,
+            writes: std::vec::Vec::new(),
+        };
+        assert_eq!(reset_nvdec_if_hs_mode_io(&mut ff, Ok(0x2), || {}), Err(-5));
+        assert_eq!(
+            ff.writes,
+            std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
+        );
     }
 
     #[test]
