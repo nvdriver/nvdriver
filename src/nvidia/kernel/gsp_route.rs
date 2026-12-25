@@ -3363,6 +3363,8 @@ pub(crate) fn resume_perf_boosts(g: &mut Ga10xGpu) {
         let mut ok = answers;
         while table()[slot].used
             && table()[slot].gpu == g.gpu_id
+            // A retained subdevice may still need CLEAR, but its host is gone.
+            && table()[slot].detached_device == 0
             && let Some((flags, duration)) = table()[slot].perf_boosts.unpause()
         {
             if ok {
@@ -18128,6 +18130,20 @@ mod tests {
             ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
         });
         assert_eq!(sent[1..], [boost_cleared(sub)]);
+    }
+
+    #[test]
+    fn sleep_clears_a_detached_subdevice_boost_without_renewing_it() {
+        let gpu = 0xd22;
+        let client = 0xc1d0_0054;
+        let sent = with_boost_gpu(gpu, &[client], &[BOOST_OK, BOOST_OK], |node| {
+            assert_eq!(program_boost(node, client, 0x12, fw::PERF_BOOST_DURATION_INFINITE), 0);
+            let slot = find_slot(client, BOOST_SUB).unwrap();
+            table()[slot].detached_device = 5;
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, true);
+            ga10x::nv_rs_ga10x_sleep_perf_boosts(gpu, false);
+        });
+        assert_eq!(sent[1..], [boost_cleared(client)]);
     }
 
     #[test]
