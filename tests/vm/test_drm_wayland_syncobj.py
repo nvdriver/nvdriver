@@ -2765,6 +2765,7 @@ int run_tests(void) {
                 extract_function(source, "static int nv_rs_gem_vmap_locked("),
                 extract_function(source, "static void nv_rs_gem_vunmap("),
                 extract_function(source, "static struct dma_buf *nv_rs_gem_prime_export("),
+                extract_function(source, "static bool nv_rs_is_fbdev_ttm_client("),
                 extract_function(source, "static bool nv_rs_fbdev_mem_needs_sysmem("),
                 extract_function(source, "static int nv_rs_dumb_create("),
             ]
@@ -2795,6 +2796,7 @@ typedef unsigned int pgprot_t;
 #define NV_RS_KMS_ALLOC_FORCE_SYSMEM (1U << 31)
 #define DRM_FBDEV_TTM_DRIVER_OPS 1
 #define NV_RS_HAVE_DRM_IOSYS_MAP 1
+#define READ_ONCE(x) (x)
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define ERR_PTR(err) ((void *)(intptr_t)(err))
 #define PTR_ERR(ptr) ((long)(intptr_t)(ptr))
@@ -2875,11 +2877,13 @@ enum nv_rs_gem_kind { NV_RS_GEM_NVKMS = 0 };
 struct drm_gem_object { int refs; };
 struct nv_rs_drm_gpu_caps { bool display_present; u32 window_channel_class; };
 struct nv_rs_drm_device { struct nv_rs_drm_gpu_caps caps; };
-struct drm_device { void *dev_private; };
+struct drm_file { void *filp; };
+struct drm_client_dev { struct drm_file *file; };
+struct drm_fb_helper { struct drm_client_dev client; };
+struct drm_device { void *dev_private; struct drm_fb_helper *fb_helper; };
 static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
     return (struct nv_rs_drm_device *)d->dev_private;
 }
-struct drm_file { void *filp; };
 struct drm_mode_create_dumb {
     u32 height; u32 width; u32 bpp; u32 flags;
     u32 handle; u32 pitch; u64 size;
@@ -2908,6 +2912,7 @@ static int zap_calls = 0;
 static int prime_export_calls = 0;
 static struct dma_buf mock_dmabuf = { .dummy = 1 };
 static bool mock_bar1_exhausted_first_try = false;
+static bool mock_bar1_exhausted_with_ctxdma = false;
 static bool mock_dynamic_bar1 = false;
 static bool mock_first_alloc_enomem = false;
 static struct page mock_page_obj;
@@ -2973,10 +2978,10 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext(
     m->size = size;
     m->page_count = (u32)(size >> 12);
     if (mock_bar1_exhausted_first_try && flags == 0U) {
-        /* Simulate BAR1-exhausted fallback to non-contiguous sysmem without ctxdma. */
+        /* Simulate BAR1-exhausted fallback to non-contiguous sysmem. */
         m->is_vidmem = 0;
         m->pages = mock_pages_arr;
-        m->rm_ctxdma_handle = 0U;
+        m->rm_ctxdma_handle = mock_bar1_exhausted_with_ctxdma ? 0x80091U : 0U;
     } else if (flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) {
         m->is_vidmem = 0;
         m->pages = mock_pages_arr;
@@ -3046,8 +3051,10 @@ int run_fbdev_ttm_tests(void) {
     struct nv_rs_drm_device nv_dev = {
         .caps = { .display_present = true, .window_channel_class = 0xc67eU },
     };
-    struct drm_device dev = { .dev_private = &nv_dev };
     struct drm_file kernel_fp = { .filp = NULL };
+    struct drm_file other_kernel_fp = { .filp = NULL };
+    struct drm_fb_helper fbh = { .client = { .file = &kernel_fp } };
+    struct drm_device dev = { .dev_private = &nv_dev, .fb_helper = &fbh };
     struct drm_file user_fp = { .filp = (void *)0x1 };
     struct drm_mode_create_dumb args;
     struct nv_rs_gem_object *fb_gem, *user_gem;
@@ -3213,6 +3220,48 @@ int run_fbdev_ttm_tests(void) {
     if (nv_rs_dumb_create(&user_fp, &dev, &args) != -ENOMEM || create_calls != 1)
         return 40;
     mock_first_alloc_enomem = false;
+
+    /* 9. Non-fbdev_ttm in-kernel DRM clients (e.g. drm_log: filp == NULL, but
+     *    file_priv != dev->fb_helper->client.file) may hold persistent vmaps and
+     *    must allocate directly with FORCE_SYSMEM and is_fbdev_client == false. */
+    create_calls = 0;
+    memset(&args, 0, sizeof(args));
+    args.width = 1024;
+    args.height = 768;
+    args.bpp = 32;
+    if (nv_rs_dumb_create(&other_kernel_fp, &dev, &args) != 0) return 41;
+    user_gem = last_created_gem;
+    if (!user_gem || create_calls != 1) return 42;
+    if (last_create_flags[0] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || last_create_fbdev[0])
+        return 43;
+    if (user_gem->is_fbdev_client || user_gem->kms_mem->is_vidmem) return 44;
+    memset(&map1, 0, sizeof(map1));
+    if (nv_rs_gem_vmap_locked(user_gem, &map1) != 0 || map1.is_iomem || !map1.vaddr)
+        return 45;
+    nv_rs_gem_vunmap(&user_gem->base, &map1);
+    drm_gem_object_put(&user_gem->base);
+
+    /* 10. C97E+ (Blackwell window_channel_class >= 0xc97e) unforced allocation
+     *     returning sysmem pages even with a nonzero rm_ctxdma_handle still
+     *     retries with NV_RS_KMS_ALLOC_FORCE_SYSMEM so C97E+ builds fbdev_sgt. */
+    nv_dev.caps.window_channel_class = 0xc97eU;
+    create_calls = 0;
+    mock_bar1_exhausted_first_try = true;
+    mock_bar1_exhausted_with_ctxdma = true;
+    memset(&args, 0, sizeof(args));
+    args.width = 1024;
+    args.height = 768;
+    args.bpp = 32;
+    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0) return 46;
+    mock_bar1_exhausted_first_try = false;
+    mock_bar1_exhausted_with_ctxdma = false;
+    fb_gem = last_created_gem;
+    if (!fb_gem || create_calls != 2) return 47;
+    if (last_create_flags[0] != 0U || !last_create_fbdev[0]) return 48;
+    if (last_create_flags[1] != NV_RS_KMS_ALLOC_FORCE_SYSMEM || !last_create_fbdev[1])
+        return 49;
+    if (fb_gem->kms_mem->is_vidmem) return 50;
+    drm_gem_object_put(&fb_gem->base);
     return 0;
 }
 

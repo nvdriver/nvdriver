@@ -81,6 +81,7 @@
 #endif
 
 #ifdef NV_RS_HAVE_DRM_FBDEV_TTM_H
+#include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_ttm.h>
 #elif defined(NV_RS_HAVE_DRM_FBDEV_GENERIC_H)
 #include <drm/drm_fbdev_generic.h>
@@ -3979,13 +3980,31 @@ err_put_objs:
 }
 
 #if defined(DRM_FBDEV_TTM_DRIVER_OPS) && defined(NV_RS_HAVE_DRM_IOSYS_MAP)
-/* Whether an in-kernel client's buffer has to be re-made in system memory.
- * Video memory behind a dynamic BAR1 window (bar1_cookie != 0) loses the window
- * at suspend and runtime teardown (kms_revoke_dyn_bar1) and nothing maps it
- * again, so the console would stop updating after the first resume; a static
- * BAR1 mapping survives and stays on video memory. System memory returned by a
- * non-forced allocation also needs NV_RS_KMS_ALLOC_FORCE_SYSMEM so pre-C97E gets
- * a bound display context DMA and C97E+ builds its DMA-mapped fbdev_sgt. */
+/* True only for the device's registered drm_fb_helper client (drm_fbdev_ttm),
+ * which renders into a vzalloc shadow buffer and pairs every transient
+ * drm_client_buffer_vmap_local() memcpy_toio blit with an immediate
+ * vunmap_local(). Other in-kernel DRM clients (e.g. drm_log) may hold a
+ * persistent vmap until their own teardown and must stay on page-backed
+ * system memory so BAR1 revocation can never block on them (SD-241). */
+static bool nv_rs_is_fbdev_ttm_client(const struct drm_file *file_priv,
+				      const struct drm_device *dev)
+{
+	const struct drm_fb_helper *fbh;
+
+	if (!file_priv || file_priv->filp || !dev)
+		return false;
+	fbh = READ_ONCE(dev->fb_helper);
+	return fbh && READ_ONCE(fbh->client.file) == file_priv;
+}
+
+/* Whether drm_fbdev_ttm's buffer has to be re-made in system memory (stock
+ * divergence SD-241). Video memory behind a dynamic BAR1 window (bar1_cookie != 0)
+ * loses the window at suspend and runtime teardown (kms_revoke_dyn_bar1) and
+ * nothing maps it again, so the console would stop updating after the first
+ * resume; a static BAR1 mapping survives and stays on video memory. System
+ * memory returned by a non-forced allocation also needs NV_RS_KMS_ALLOC_FORCE_SYSMEM
+ * so pre-C97E gets a bound display context DMA and C97E+ builds its DMA-mapped
+ * fbdev_sgt. */
 static bool nv_rs_fbdev_mem_needs_sysmem(const struct nv_rs_drm_device *nv_dev,
 					 const struct nv_rs_kms_memory *mem)
 {
@@ -4018,17 +4037,24 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 	{
 		bool is_kernel_client = (!file_priv || !file_priv->filp);
 #if defined(DRM_FBDEV_TTM_DRIVER_OPS) && defined(NV_RS_HAVE_DRM_IOSYS_MAP)
-		/* Match stock 620.85.02 nv_drm_dumb_create + DRM_FBDEV_TTM_DRIVER_OPS:
-		 * drm_fbdev_ttm allocates a vzalloc shadow buffer and uses transient
-		 * drm_client_buffer_vmap_local()/vunmap_local() memcpy_toio blits,
-		 * supporting >MAX_PAGE_ORDER (1080p/ultrawide/4K+) BAR1 VRAM scanout
-		 * with synchronous drain on BAR1 revocation / GPU removal (#1525). */
-		nv_gem = nv_rs_gem_create_nvkms_ext(nv_dev, size, 0, 0, 0U,
-						    is_kernel_client);
-		if (is_kernel_client) {
-			bool retry_sysmem =
-				(IS_ERR(nv_gem) && PTR_ERR(nv_gem) == -ENOMEM);
+		bool is_fbdev_ttm = nv_rs_is_fbdev_ttm_client(file_priv, dev);
 
+		/* Stock 580.178.04 nvidia-drm-drv.c:2074-2078 and
+		 * nvidia-drm-gem-nvkms-memory.c:194-209, 325-387 back dumb buffers
+		 * with video memory when hasVideoMemory is set and expose a BAR1 WC
+		 * mapping through prime_vmap. Here only the device's drm_fbdev_ttm
+		 * client (transient vmap_local/vunmap_local shadow-buffer blits) gets
+		 * revocable static-BAR1 VRAM with forced-sysmem fallback, while
+		 * userspace dumb buffers refuse kernel BAR1 vmaps (#1525) and other
+		 * in-kernel DRM clients stay on page-backed sysmem (stock divergence
+		 * SD-241). */
+		if (is_fbdev_ttm) {
+			bool retry_sysmem;
+
+			nv_gem = nv_rs_gem_create_nvkms_ext(nv_dev, size, 0, 0,
+							    0U, true);
+			retry_sysmem = (IS_ERR(nv_gem) &&
+					PTR_ERR(nv_gem) == -ENOMEM);
 			if (!IS_ERR(nv_gem)) {
 				struct nv_rs_kms_device *kms;
 				int idx;
@@ -4045,14 +4071,20 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 				nv_gem = nv_rs_gem_create_nvkms_ext(
 					nv_dev, size, 0, 0,
 					NV_RS_KMS_ALLOC_FORCE_SYSMEM, true);
+		} else {
+			nv_gem = nv_rs_gem_create_nvkms_ext(
+				nv_dev, size, 0, 0,
+				is_kernel_client ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U,
+				false);
 		}
 #else
 		/* Pre-drm_fbdev_ttm generic helpers keep a persistent vmap pointer;
-		 * back in-kernel clients with scannable page-backed sysmem (#1525). */
+		 * back in-kernel clients with scannable page-backed sysmem (#1525,
+		 * stock divergence SD-241). */
 		nv_gem = nv_rs_gem_create_nvkms_ext(
 			nv_dev, size, 0, 0,
 			is_kernel_client ? NV_RS_KMS_ALLOC_FORCE_SYSMEM : 0U,
-			is_kernel_client);
+			false);
 #endif
 	}
 	if (IS_ERR(nv_gem))
