@@ -177,7 +177,7 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
     suite_json = suite_jsons[-1] if suite_jsons else None
     checks: dict[str, dict[str, str]] = {}
     occurrences: dict[str, int] = {}
-    for raw_line in log_text.splitlines():
+    for raw_line in rvg.serial_lines(log_text):
         s = raw_line.strip()
         m = PARITY_LINE_RE.match(s)
         sm = None if m else SMOKE_LINE_RE.match(s)

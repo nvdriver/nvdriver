@@ -1810,6 +1810,11 @@ def _looks_like_suite_summary_line(line: str) -> bool:
     return False
 
 
+def serial_lines(text: str) -> List[str]:
+    # str.splitlines() also splits on characters that are legal inside JSON strings.
+    return re.split(r"[\r\n]+", text)
+
+
 def parse_suite_summaries(text: str) -> List[Dict[str, Any]]:
     """Every `{...}` line of `text` that parses as a strict JSON object with a `passed` key, in order.
 
@@ -1820,7 +1825,7 @@ def parse_suite_summaries(text: str) -> List[Dict[str, Any]]:
     dropped.
     """
     found: List[Dict[str, Any]] = []
-    for line in text.splitlines():
+    for line in serial_lines(text):
         t = line.strip()
         if not t.startswith("{"):
             continue
@@ -3845,7 +3850,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             flag=flag, on_start=_guest_started)
         elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
         run_rc = None
-        for line in out.splitlines():
+        for line in serial_lines(out):
             s_ = line.strip()
             if "NV_RS_VFIO_RUN_END rc=" in s_:
                 tail = s_.split("NV_RS_VFIO_RUN_END rc=", 1)[1].split()  # empty when the stream was cut at "rc="

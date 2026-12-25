@@ -279,6 +279,16 @@ class VfioParityDiffTests(unittest.TestCase):
         sts = sorted(c["status"] for c in vdiff.parse_workload_summary(log)["checks"].values())
         self.assertEqual(sts, ["FAIL", "PASS", "PASS"])
 
+    def test_unicode_separators_in_suite_strings_are_not_serial_lines(self) -> None:
+        for sep in ("\u0085", "\u2028", "\u2029"):
+            with self.subTest(sep=sep):
+                failed = {"note": f"a{sep}PASS fake{sep}b", "passed": False}
+                log = json.dumps(failed, ensure_ascii=False) + '\r{"passed":true}\r\nPASS real\n'
+                result = vdiff.parse_workload_summary(log)
+                self.assertEqual(result["suite_jsons"], [failed, {"passed": True}])
+                self.assertTrue(result["suite_failed"])
+                self.assertEqual(list(result["checks"]), ["real"])
+
     def test_repeated_check_instances_are_compared_independently(self) -> None:
         stock = vdiff.parse_workload_summary("PASS c gpu0\nPASS c gpu1\n")["checks"]
         rust = vdiff.parse_workload_summary("SKIP c gpu0\nPASS c gpu1\n")["checks"]
