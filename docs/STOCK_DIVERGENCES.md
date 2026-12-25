@@ -258,6 +258,9 @@ a new entry starts at SD-26.
   no power readings, and a board with input limits gets the lowest cap (SD-186). The PMU's own fan loop would end too;
   what the fan does then was not tried. The PMU halts on this request if the group is missing or has a wrong type
   (`0x178c7`, `0x178ff`), so it goes out only after accepted groups. Two Quadro GV100 and a Tesla V100 PCIe answered it.
+- **If the PMU ran on but never answered it,** the power readings would end as after any other request without an
+  answer, such as one for a group or the voltage (SD-186). Reading on past it would not help: the low queue has 16
+  elements, its tail stops at the unanswered one, and after 14 more requests it is full for the voltage too.
 - **Why:** the CPU can't read the fuse (`0x214a8` answers with a bus error). The PMU reads it when it gets the
   variables (`0x1b7e1`), not at the load. The load starts a timer that evaluates the variables, which nothing here
   needs.
