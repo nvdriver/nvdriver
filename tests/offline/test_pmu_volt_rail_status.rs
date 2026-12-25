@@ -2490,18 +2490,28 @@ fn pmgr_timeout_does_not_retire_voltage_status() {
     assert!(io.held());
     let voltage_seq = io.posts[0].seq;
 
+    // The PMU would answer the power poll of the start-up, but the voltage request can still act: nothing is sent.
+    let sets = gv100_pmu_tables::GROUPS.len() as u32;
+    *state.input_limits.borrow_mut() = [gv100_pmu_tables::PwrInputLimit { channel: 0, limit_mw: 66_000 }; 4];
+    state.power_pacing.borrow_mut().ask();
     *state.status_shape.borrow_mut() = None;
     io.mode = Mode::AutoReply;
-    runtime_pmu_power_poll_status(&mut io, 1, 1, gv100_pmu_tables::GROUPS.len() as u32);
+    io.auto_replied = 1;
+    let written = io.bar2_bytes_written;
+    runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
     assert_eq!(*state.status_shape.borrow(), Some((1, 1)));
-    assert_eq!(io.posts.len(), 4);
+    assert_eq!((io.posts.len(), io.bar2_bytes_written), (1, written));
     assert_eq!(*state.budget.borrow(), Some(level_guard::Budget::lasting(0, u64::MAX)));
+    // That is a failed reading: the inputs are not watched, so the tick has the floor.
+    assert!(pmu_inputs_unwatched(&mut io));
+    let in_use = (8, pmu_fbq::STATE_IN_USE.0, 0, 0);
+    POWER_LOGS.with(|logs| assert_eq!(logs.borrow()[1..], [in_use, (7, sets, 0, 0)]));
 
-    // Not through `pmu_power_read`, which would wait for the voltage reply.
+    // Not through `pmu_power_read`, which waits for the voltage reply too.
     io.mode = Mode::Silent;
     let sent = pmu_send_built(&mut io, gv100_pmu_tables::COPY_OUT_CMD);
     assert_eq!(sent.0, pmu_fbq::TIMEOUT.0);
-    assert_eq!(io.posts.len(), 5);
+    assert_eq!(io.posts.len(), 2);
     let copy_out = [
         0x18,
         pmu_volt::FUNC_BOARDOBJ_GRP_CMD,
@@ -2511,18 +2521,19 @@ fn pmgr_timeout_does_not_retire_voltage_status() {
     for post in &io.posts[1..] {
         assert_eq!(post.command, copy_out, "PMGR sequence {}", post.seq);
     }
-    let pmgr_seq = io.posts[4].seq;
+    let pmgr_seq = io.posts[1].seq;
     assert_ne!(pmgr_seq, voltage_seq);
 
+    // The next try is due 1 s after the start-up. It sends nothing either, and the log has one line.
     io.mode = Mode::AutoReply;
+    io.auto_replied = 2;
+    let due = clock::NS.get() + 1_000_000_000;
+    clock::NS.set(due);
     assert_eq!(pmu_power_read(&mut io), None);
-    assert_eq!(io.posts.len(), 5);
+    assert_eq!(io.posts.len(), 2);
     assert!(!state.transport.borrow().has_failed());
     POWER_LOGS.with(|logs| {
-        let logs = logs.borrow();
-        let mut failures = logs.iter().filter(|entry| entry.0 == 8);
-        assert_eq!(failures.next(), Some(&(8, pmu_fbq::STATE_IN_USE.0, 0, 0)));
-        assert_eq!(failures.next(), None);
+        assert_eq!(logs.borrow().iter().filter(|entry| entry.0 == 8).collect::<Vec<_>>(), [&in_use]);
     });
 
     io.rail_writes.clear();
@@ -2533,11 +2544,15 @@ fn pmgr_timeout_does_not_retire_voltage_status() {
         assert!(io.held());
     }
     assert_eq!(io.status_bytes_written(), 0);
-    assert_eq!(io.posts.len(), 5);
+    assert_eq!(io.posts.len(), 2);
+    assert_eq!(pmu_power_read(&mut io), None);
 
+    // The first due tick after the voltage reply reads again.
     io.enqueue_reply(voltage_seq);
+    assert_eq!(pmu_power_read(&mut io), Some(0));
+    assert_eq!(io.posts.len(), 3);
+    assert!(!io.held() && !pmu_inputs_unwatched(&mut io));
     assert_eq!(runtime_pmu_volt_rail_status(&mut io, 0).0, 0);
-    assert!(!io.held());
 }
 
 #[test]

@@ -17,6 +17,7 @@ FUNCTIONS = [
     "pmu_power_record",
     "runtime_pmu_power_poll_status",
     "pmu_power_read_has_no_time",
+    "pmu_power_read_blocked",
     "pmu_power_read",
     "pmu_check_input_limits",
     "pmu_inputs_unwatched",

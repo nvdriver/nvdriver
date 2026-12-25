@@ -6820,11 +6820,21 @@ fn pmu_power_read_has_no_time(io: &mut PmuIo<'_, '_>) -> bool {
     field!(io, status_shape).is_some() && field!(io, budget).is_some_and(|budget| budget.spent(needed_ns))
 }
 
+/// The (status, CPUCTL) for the log if no power read may be sent now: a request that timed out, whoever
+/// sent it, may still act in firmware until its late reply, and an answer shows that the PMU runs.
+#[cfg(not(nv_rs_edu_guest))]
+fn pmu_power_read_blocked(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
+    let settled = field!(io, transport).try_settle_timeouts(io);
+    (settled != Ok(NvStatus::OK)).then(|| {
+        let cpuctl = io.registers.read32(0x0010_a100).unwrap_or(0xffff_ffff);
+        (pmu_request_status(settled), cpuctl)
+    })
+}
+
 /// One live board-power read (mW) for the monitor tick. None until the PMU took this
 /// session's groups.
 ///
-/// A read is sent only once the PMU has answered every request that timed out, whoever sent it: such
-/// a request may still act in firmware until its late reply, and an answer shows that the PMU runs.
+/// A read is sent only once the PMU has answered every request that timed out (`pmu_power_read_blocked`).
 /// So a PMU that is silent or known to have halted, or a failed transport, gets nothing more. A halt
 /// that nobody has seen yet is seen after one read. A read that is not sent has failed like any
 /// other. One that only the deadline of the tick cut short (`RuntimeP0State::tick_budget`: less than
@@ -6839,16 +6849,15 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
         return None;
     }
     let retry = field!(io, power_pacing).has_failed() && !field!(io, power_pacing).is_cut();
-    let settled = field!(io, transport).try_settle_timeouts(io);
-    if retry && settled != Ok(NvStatus::OK) {
+    let blocked = pmu_power_read_blocked(io);
+    if retry && blocked.is_some() {
         // Not recorded: the wait does not grow, and the first due tick after the late reply reads.
         return None;
     }
     let full_ns = crate::clock::LinuxClock.monotonic_ns() + (TICK_PMU_US - 100_000) * 1000;
     let cut_short = field!(io, budget).is_some_and(|budget| budget.spent(full_ns));
-    let (mut st, cpuctl) = if settled != Ok(NvStatus::OK) {
-        let cpuctl = io.registers.read32(0x0010_a100).unwrap_or(0xffff_ffff);
-        (pmu_request_status(settled), cpuctl)
+    let (mut st, cpuctl) = if let Some(blocked) = blocked {
+        blocked
     } else if pmu_write_copy_out(io, mask, count).is_ok() {
         pmu_send_built(io, gv100_pmu_tables::COPY_OUT_CMD)
     } else {
@@ -7012,7 +7021,8 @@ fn runtime_pmu_power_upload_groups(io: &mut PmuIo<'_, '_>) -> Option<(u32, u16, 
 }
 
 /// Runs optional PMGR power copy-out polling after `RM_PMU_UNIT_VOLT` startup so a PMGR
-/// copy-out timeout cannot mark the shared FBQ transport failed before VOLT initializes.
+/// copy-out timeout cannot mark the shared FBQ transport failed before VOLT initializes. Like the
+/// tick, it sends nothing while a request that timed out has no answer (`pmu_power_read_blocked`).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, mut k: u32) {
@@ -7030,12 +7040,17 @@ fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, 
     }
     let mut mw = 0u32;
     while k < target {
-        if pmu_write_copy_out(io, mask, count).is_err() {
+        let (st, cpuctl) = if let Some((st, cpuctl)) = pmu_power_read_blocked(io) {
+            log(8, st, cpuctl, 0);
+            (st, cpuctl)
+        } else if pmu_write_copy_out(io, mask, count).is_err() {
             log(3, k + 1, 0xc0, 0);
             break;
-        }
-        let (st, cpuctl) = pmu_send_built(io, gv100_pmu_tables::COPY_OUT_CMD);
-        log(4, k + 1, st, cpuctl);
+        } else {
+            let (st, cpuctl) = pmu_send_built(io, gv100_pmu_tables::COPY_OUT_CMD);
+            log(4, k + 1, st, cpuctl);
+            (st, cpuctl)
+        };
         let halted = pmu_handle_halted_cpuctl(io, gpu_id, cpuctl);
         if st != 0 || halted {
             break;
