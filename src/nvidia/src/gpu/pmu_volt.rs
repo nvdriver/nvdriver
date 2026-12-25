@@ -532,6 +532,7 @@ pub struct PowerReadPacing {
     pacing: VoltAskPacing,
     asked: bool,
     has_reading: bool,
+    cut: bool,
 }
 
 impl PowerReadPacing {
@@ -561,6 +562,19 @@ impl PowerReadPacing {
     pub const fn record(&mut self, now_ns: u64, has_reading: bool) {
         self.pacing.record(now_ns, has_reading);
         self.has_reading = has_reading;
+        self.cut = false;
+    }
+
+    /// Records a read that the deadline of the tick, not the PMU, ended at `now_ns`: the next one
+    /// waits as after a failure and decides.
+    pub const fn record_cut(&mut self, now_ns: u64) {
+        self.pacing.record(now_ns, false);
+        self.cut = true;
+    }
+
+    /// Whether [`Self::record_cut`] came last.
+    pub const fn is_cut(&self) -> bool {
+        self.cut
     }
 }
 
@@ -2907,8 +2921,10 @@ mod tests {
         assert!(!reads.due(2 * S - 1) && reads.due(2 * S));
         reads.record(2 * S, true);
         assert!(!reads.is_unwatched() && !reads.has_failed());
-        reads.record(3 * S, false);
-        assert!(reads.is_unwatched() && !reads.due(4 * S - 1));
+        reads.record_cut(3 * S);
+        assert!(reads.is_cut() && !reads.is_unwatched() && !reads.due(4 * S - 1));
+        reads.record(4 * S, false);
+        assert!(reads.is_unwatched() && !reads.is_cut() && !reads.due(6 * S - 1));
     }
 
     /// Ten minutes of 5 Hz ticks that each want the voltage from a silent PMU: the

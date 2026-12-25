@@ -661,8 +661,9 @@ pub struct IdFlags {
     pub mobile: bool,
     /// GPU+0x90f: bit 3 (BOOT_MASTER).
     pub primary: bool,
-    /// `_nv030277rm(gpu)` is 1 or 2: bit 4. The bit has no public name; the original set
-    /// it for every V100 of the capture.
+    /// `_nv030277rm(gpu)` is 1 or 2 (a Quadro that is not an NVS): bit 4. The bit has no public
+    /// name; the original set it for every V100 of the capture. `GpuTable::attached` sets it
+    /// from [`super::brand_caps::QUADRO`].
     pub bit4: bool,
     /// GPU+0xc98 or GPU+0x92b: bit 5 (SOC).
     pub soc: bool,
@@ -1184,6 +1185,30 @@ pub fn attached_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     status::OK
 }
 
+/// `NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS` (1152 bytes).
+pub const CMD_GPU_GET_VIDEO_LINKS: u32 = 0x219;
+
+/// 0x219 `NV0000_CTRL_CMD_GPU_GET_VIDEO_LINKS` (1152 bytes): 32 rows of `gpuId` and `connectedGpuIds[8]`.
+/// `cliresCtrlCmdGpuGetVideoLinks_IMPL` (620.85.02 `client_resource_sli.c:44-53`) is `gpumgrGetSliLinks`
+/// (`gpu_mgr_sli.c:497-586`; 580.178.04 `gpu_mgr_sli.c:496`, the same code), which first sets every word to
+/// `NV0000_CTRL_GPU_INVALID_ID` and returns OK with fewer than two attached GPUs. With two or more it writes a row per
+/// attached GPU, and its peers are those of the SLI link routes that `RmInitScalability` found between NVLink P2P peers
+/// at attach (`kern_gpu_gp100.c:213-306`, `sli.c:183-264`); nvdriver keeps no such routes, so it refuses that case
+/// as before (stock divergence SD-204).
+pub fn video_links<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    const WORDS: usize = MAX_GPUS * (1 + 8);
+    if params.len() < 4 * WORDS {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if system.attached(1).is_some() {
+        return status::NOT_SUPPORTED;
+    }
+    for word in 0..WORDS {
+        crate::le::idx::put_u32_opaque(params, 4 * word, INVALID_ID);
+    }
+    status::OK
+}
+
 fn find_attached<S: SystemView>(system: &S, gpu_id: u32) -> Option<AttachedGpu> {
     (0..MAX_GPUS)
         .map_while(|index| system.attached(index))
@@ -1371,6 +1396,36 @@ pub fn rm_instance_id<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus 
 /// `(NvU64)sec * 1000000 + (NvU64)uSec`.
 pub const fn rm_instance_id_at(seconds: u32, microseconds: u32) -> u64 {
     seconds as u64 * 1_000_000 + microseconds as u64
+}
+
+/// `NV0000_CTRL_CMD_NVD_GET_TIMESTAMP`.
+pub const CMD_NVD_GET_TIMESTAMP: u32 = 0x603;
+
+/// 0x603 `NV0000_CTRL_CMD_NVD_GET_TIMESTAMP` (16 bytes): `timestamp` (+0, u64), `cpuClkId` (+8, u8).
+/// `cliresCtrlCmdNvdGetTimestamp_IMPL` (620.85.02 `client_resource.c:4121-4165`, 580.178.04 `client_resource.c:3528`,
+/// the same code) switches on `cpuClkId` first: DEFAULT (0) and OSTIME (1) are `osGetSystemTime` as seconds * 1000000 +
+/// microseconds (`os_get_system_time`, `ktime_get_real_ts64`, `os-interface.c:773-786`), TSC (2) the CPU's time stamp
+/// counter (`portUtilExReadTimestampCounter`), PLATFORM_API (3) `osGetPerformanceCounter` (`os.c:125-129`,
+/// `ktime_get_raw_ns`); any other id is INVALID_ARGUMENT and leaves `timestamp`. The ids are those of
+/// [`crate::rmapi::channel::Engine::cpu_clock`] (1 OS time in microseconds, 2 TSC, 3 monotonic raw nanoseconds), which
+/// `cpu_clock` reads. A clock it does not have is NOT_SUPPORTED, stock's answer for TSC without
+/// `portUtilExReadTimestampCounter`; the kernel's adapter has no TSC off x86 (stock divergence SD-201).
+pub fn nvd_timestamp(params: &mut [u8], mut cpu_clock: impl FnMut(u8) -> Option<u64>) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let clock = match params[8] {
+        0 | 1 => 1,
+        id @ (2 | 3) => id,
+        _ => return status::INVALID_ARGUMENT,
+    };
+    match cpu_clock(clock) {
+        Some(time) => {
+            crate::le::idx::put_u64(params, 0, time);
+            status::OK
+        }
+        None => status::NOT_SUPPORTED,
+    }
 }
 
 /// 0x13a `NV0000_CTRL_CMD_SYSTEM_GET_P2P_CAPS_MATRIX` (`_nv019705rm`, 1352 bytes):
@@ -1932,6 +1987,62 @@ pub(crate) mod tests {
         attached: &[],
         imex: 0,
     };
+    /// `gpumgrGetSliLinks` (620.85.02 `gpu_mgr_sli.c:497-586`): every word INVALID_ID and OK with no or one attached
+    /// GPU, whatever the caller's buffer held (0xa5 in the control sweep); two attached GPUs need SLI link routes
+    /// nvdriver does not keep, so it stays NOT_SUPPORTED (SD-204) and the buffer is left.
+    #[test]
+    fn video_links_are_all_invalid_with_fewer_than_two_attached_gpus() {
+        const fn gpu(gpu_id: u32, gpu_instance: u32) -> AttachedGpu {
+            AttachedGpu {
+                gpu_id,
+                gpu_instance,
+                device_instance: gpu_instance,
+                subdevice_instance: 0,
+                board_id: 0,
+                numa_id: INVALID_ID,
+                sli_status: 0,
+                flags: IdFlags {
+                    ats: false,
+                    in_use: false,
+                    sli_linked: false,
+                    mobile: false,
+                    primary: false,
+                    bit4: false,
+                    soc: false,
+                    zero_fb: false,
+                    soc_display: false,
+                    soc_display_igpu: false,
+                },
+            }
+        }
+        const ATTACHED: [AttachedGpu; 2] = [gpu(0xb300, 0), gpu(0x1700, 1)];
+        for attached in [&ATTACHED[..0], &ATTACHED[..1]] {
+            let table = Table {
+                probed: &[],
+                attached,
+                imex: 0,
+            };
+            let mut links = [0xa5u8; 1152];
+            assert_eq!(video_links(&table, &mut links), status::OK);
+            assert!(links.iter().all(|byte| *byte == 0xff));
+            let mut links = [0u8; 1152];
+            assert_eq!(video_links(&table, &mut links), status::OK);
+            assert!(links.iter().all(|byte| *byte == 0xff));
+            assert_eq!(
+                video_links(&table, &mut [0u8; 1151]),
+                status::INVALID_PARAM_STRUCT
+            );
+        }
+        let two = Table {
+            probed: &[],
+            attached: &ATTACHED,
+            imex: 0,
+        };
+        let mut links = [0xa5u8; 1152];
+        assert_eq!(video_links(&two, &mut links), status::NOT_SUPPORTED);
+        assert!(links.iter().all(|byte| *byte == 0xa5));
+    }
+
     #[test]
     fn one_probed_gpu_that_is_not_attached() {
         let mut block = [0xa5u8; 384];
@@ -3008,6 +3119,44 @@ pub(crate) mod tests {
         assert_eq!(u64::from_le_bytes(p), 0xffff_ffff * 1_000_000 + 999_999);
         assert_eq!(
             rm_instance_id(&Loaded, &mut [0u8; 7]),
+            status::INVALID_PARAM_STRUCT
+        );
+    }
+
+    /// `cliresCtrlCmdNvdGetTimestamp_IMPL` (620.85.02 `client_resource.c:4121-4165`): DEFAULT and OSTIME read the OS
+    /// time, TSC and PLATFORM_API their own clocks; any other id is INVALID_ARGUMENT before a clock is read, and the
+    /// buffer is left as it was.
+    #[test]
+    fn nvd_timestamp_maps_the_clock_ids_like_stock() {
+        for (id, clock) in [(0u8, 1u8), (1, 1), (2, 2), (3, 3)] {
+            let mut p = [0xa5u8; 16];
+            p[8] = id;
+            let mut asked = (0, 0u8);
+            let st = nvd_timestamp(&mut p, |c| {
+                asked = (asked.0 + 1, c);
+                Some(0x1122_3344_5566_7700 | u64::from(c))
+            });
+            assert_eq!(st, status::OK, "id {id}");
+            assert_eq!(asked, (1, clock), "id {id}");
+            assert_eq!(
+                u64::from_le_bytes(p[..8].try_into().unwrap()),
+                0x1122_3344_5566_7700 | u64::from(clock)
+            );
+            assert_eq!(p[8..], [id, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5]);
+        }
+        for id in [4u8, 0x7f, 0xa5, 0xff] {
+            let mut p = [0xa5u8; 16];
+            p[8] = id;
+            let st = nvd_timestamp(&mut p, |_| panic!("no clock is read for id {id:#x}"));
+            assert_eq!(st, status::INVALID_ARGUMENT);
+            assert_eq!(p[..8], [0xa5; 8]);
+        }
+        let mut p = [0xa5u8; 16];
+        p[8] = 2;
+        assert_eq!(nvd_timestamp(&mut p, |_| None), status::NOT_SUPPORTED);
+        assert_eq!(p[..8], [0xa5; 8]);
+        assert_eq!(
+            nvd_timestamp(&mut [0u8; 15], |_| Some(1)),
             status::INVALID_PARAM_STRUCT
         );
     }

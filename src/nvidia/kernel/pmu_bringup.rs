@@ -4546,7 +4546,12 @@ fn run_runtime_engines(
                                                     if power_not_asked { None } else { pmu_power_read(&mut pio) };
                                                 inputs_unwatched = ina3221_loc.is_none()
                                                     && pmu_inputs_unwatched(&mut pio);
-                                                let mw = reading?;
+                                                let Some(mw) = reading else {
+                                                    // Nor is a read that the deadline of the tick cut short, until
+                                                    // the next one (SD-47).
+                                                    power_not_asked |= field!(pio, power_pacing).is_cut();
+                                                    return None;
+                                                };
                                                 tick_limit_mw =
                                                     pmu_check_input_limits(&mut pio, tick_limit_mw, mw);
                                                 Some(mw)
@@ -5026,10 +5031,9 @@ fn runtime_init_tick_aux(
     live_volt_uv: Option<u32>,
     goes_on: bool,
 ) {
-    if goes_on {
-        runtime_hbm_precharge(io, (xve_id >> 16) as u16);
-    }
-    let (hbm_session, hbm_write_tracker) = runtime_hbm_startup(io.registers, goes_on);
+    let precharged = !goes_on || runtime_hbm_precharge(io, (xve_id >> 16) as u16);
+    let (hbm_session, hbm_write_tracker) =
+        runtime_hbm_startup(io.registers, goes_on, precharged);
     let init_power_mw = ina3221_loc
         .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
         .or_else(|| pmu_power_read(io));
@@ -5256,16 +5260,18 @@ fn run_pmu_sequence(io: &mut PmuIo<'_, '_>, words: &[u32], variable_bytes: u8) -
 
 /// Raises the precharge time of the HBM2 to stock's 20 clocks on the 16 GB Tesla V100 boards
 /// (`_nv045929rm`), before a client uses the memory. As in stock a failure does not end the start.
+/// Returns whether the memory clock may be changed: the time needs no change, or the PMU answered
+/// with success and the time reads back.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_hbm_precharge(io: &mut PmuIo<'_, '_>, device_id: u16) {
+fn runtime_hbm_precharge(io: &mut PmuIo<'_, '_>, device_id: u16) -> bool {
     use nv_rs_core::gpu::hbm_precharge as rp;
     if !rp::stock_sets_precharge(device_id) {
-        return;
+        return true;
     }
     let config0 = io.registers.read32(rp::FBPA_CONFIG0).unwrap_or(u32::MAX);
     if !rp::needs_stock_precharge(config0) {
-        return;
+        return rp::precharge_confirmed(true, config0);
     }
     let done = run_pmu_sequence(io, &rp::PRECHARGE_SEQUENCE, rp::PRECHARGE_VARIABLE_BYTES);
     let after = io.registers.read32(rp::FBPA_CONFIG0).unwrap_or(u32::MAX);
@@ -5273,6 +5279,7 @@ fn runtime_hbm_precharge(io: &mut PmuIo<'_, '_>, device_id: u16) {
     if !done {
         io.parts.notes.note(NOTE_HBM_PRECHARGE_FAILED, config0);
     }
+    rp::precharge_confirmed(done, after)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5444,6 +5451,7 @@ fn runtime_startup_p0_boost(
 fn runtime_hbm_startup(
     registers: &mut LockedGpuRegisters,
     goes_on: bool,
+    precharged: bool,
 ) -> (
     nv_rs_core::gpu::hbm_clock::HbmSession,
     nv_rs_core::gpu::hbm_clock::HbmWriteTracker,
@@ -5451,9 +5459,16 @@ fn runtime_hbm_startup(
     let init_hbm_snap = effective_v100_hbm_ndiv(registers.pci_token());
     let (mut hbm_session, init_hbm_st) = nv_rs_core::gpu::hbm_clock::HbmSession::begin(
         registers,
-        if goes_on { init_hbm_snap.ndiv } else { 0 },
+        if goes_on && precharged {
+            init_hbm_snap.ndiv
+        } else {
+            0
+        },
         |us| unsafe { nv_rs_os_busy_us(us) },
     );
+    if !precharged {
+        hbm_session.refuse_unconfirmed_precharge();
+    }
     if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
         from,
         to,
@@ -6790,22 +6805,26 @@ fn pmu_power_read_has_no_time(io: &mut PmuIo<'_, '_>) -> bool {
 /// A read is sent only once the PMU has answered every request that timed out, whoever sent it: such
 /// a request may still act in firmware until its late reply, and an answer shows that the PMU runs.
 /// So a PMU that is silent or halted, or a failed transport, gets nothing more. A read that is not
-/// sent has failed like any other. After a failed read the next one waits (`PowerReadPacing`). The
+/// sent has failed like any other. One that only the deadline of the tick cut short
+/// (`RuntimeP0State::tick_budget`: less than the time of one PMU command was left) has not, on a
+/// board without input limits. After either the next one waits (`PowerReadPacing`). The
 /// first failure of a series is logged (stage 8: status, CPUCTL). What the clock does meanwhile:
 /// stock divergence SD-186.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     let (mask, count) = (*field!(io, status_shape))?;
-    let retry = field!(io, power_pacing).has_failed();
-    if retry && !field!(io, power_pacing).due(crate::clock::LinuxClock.monotonic_ns()) {
+    if !field!(io, power_pacing).due(crate::clock::LinuxClock.monotonic_ns()) {
         return None;
     }
+    let retry = field!(io, power_pacing).has_failed() && !field!(io, power_pacing).is_cut();
     let settled = field!(io, transport).try_settle_timeouts(io);
     if retry && settled != Ok(NvStatus::OK) {
         // Not recorded: the wait does not grow, and the first due tick after the late reply reads.
         return None;
     }
+    let full_ns = crate::clock::LinuxClock.monotonic_ns() + (TICK_PMU_US - 100_000) * 1000;
+    let cut_short = field!(io, budget).is_some_and(|budget| budget.spent(full_ns));
     let (st, cpuctl) = if settled != Ok(NvStatus::OK) {
         let cpuctl = io.registers.read32(0x0010_a100).unwrap_or(0xffff_ffff);
         (pmu_request_status(settled), cpuctl)
@@ -6820,7 +6839,18 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
         None
     };
     let now_ns = crate::clock::LinuxClock.monotonic_ns();
-    field!(io, power_pacing).record(now_ns, record.is_some());
+    // Each input needs its reading, so a board with input limits gets the floor (SD-186).
+    let cut = !retry
+        && cut_short
+        && io.budget_spent()
+        && st == pmu_fbq::TIMEOUT.0
+        && cpuctl & 0x10 == 0
+        && field!(io, input_limits)[0].limit_mw == 0;
+    if cut {
+        field!(io, power_pacing).record_cut(now_ns);
+    } else {
+        field!(io, power_pacing).record(now_ns, record.is_some());
+    }
     if record.is_none() {
         if st == pmu_fbq::TIMEOUT.0 {
             // A voltage request later in this tick would block this thread a second time.
@@ -6828,7 +6858,7 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
         }
         // SAFETY: the locked GPU registers provide the live PCI token.
         let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-        if !retry {
+        if !retry && !cut {
             // SAFETY: the logger consumes only scalar values.
             unsafe { nv_rs_pmu_power_log(gpu_id, 8, st, cpuctl, 0) };
         }
