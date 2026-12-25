@@ -430,16 +430,27 @@ for fwdir in /usr/src/nvidia*/firmware; do
   done
 done
 # Warn early when a host has non-580 stock GSP firmware (e.g. 595/620) but lacks the
-# 580.178.04 / 580.196.07 GSP-RM blobs required by default ga10x_gsp=1 (#501).
-if [ ! -f /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin ] && \
-   [ ! -f /lib/firmware/nvidia/580.196.07/gsp_ga10x.bin ]; then
-  other_gsp=$(ls /lib/firmware/nvidia/*/gsp_ga10x.bin 2>/dev/null | head -n 1 || true)
+# 580.178.04 / 580.196.07 GSP-RM image its GPUs load by default (#501): gsp_tu10x.bin on
+# Turing and GA100, gsp_ga10x.bin on every later GPU, none before Turing.
+gsp_images=""
+for d in /sys/bus/pci/devices/*; do
+  [ "$(cat "$d/vendor" 2>/dev/null)" = "0x10de" ] || continue
+  case "$(cat "$d/class" 2>/dev/null):$(cat "$d/device" 2>/dev/null)" in
+    0x03*:0x1[ef]??|0x03*:0x20[89a-f]?|0x03*:0x21??) gsp=gsp_tu10x.bin ;;
+    0x03*:0x2[2-9a-f]??|0x03*:0x[3-9a-f]???) gsp=gsp_ga10x.bin ;;
+    *) continue ;;
+  esac
+  case " $gsp_images " in *" $gsp "*) ;; *) gsp_images="$gsp_images $gsp" ;; esac
+done
+for gsp in $gsp_images; do
+  [ ! -f "/lib/firmware/nvidia/580.178.04/$gsp" ] && [ ! -f "/lib/firmware/nvidia/580.196.07/$gsp" ] || continue
+  other_gsp=$(ls /lib/firmware/nvidia/*/"$gsp" 2>/dev/null | head -n 1 || true)
   if [ -n "$other_gsp" ]; then
-    echo "WARN: /lib/firmware/nvidia/580.178.04/gsp_ga10x.bin not found (only found $other_gsp)." >&2
-    echo "      Do NOT copy a 595/620 blob into 580.178.04/; extract genuine 580.178.04 gsp_ga10x.bin" >&2
-    echo "      (or gsp_tu10x.bin for Turing/GA100) from NVIDIA-Linux-x86_64-580.178.04.run." >&2
+    echo "WARN: /lib/firmware/nvidia/580.178.04/$gsp not found (only found $other_gsp)." >&2
+    echo "      Do NOT copy a 595/620 blob into 580.178.04/; extract the genuine 580.178.04 $gsp" >&2
+    echo "      from NVIDIA-Linux-x86_64-580.178.04.run." >&2
   fi
-fi
+done
 # Detect NVIDIA userspace library version mismatch early to prevent black screens on reboot (#1473).
 detect_nv_lib_version() {
   local base="$1" soname="$2" lib target cand ver
