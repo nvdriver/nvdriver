@@ -3034,7 +3034,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             flush_word,
                         ) {
                             Ok(Some(res)) => {
-                                gp106_pmu_ls_ready = res.pmu_ls_ready;
+                                gp106_pmu_ls_ready = res.has_pmu && res.pmu_ls_ready;
                                 // SAFETY: `pci` is the live token of `lease`.
                                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, res.mailbox0) };
                                 acr = Some(if res.wpr1_locked { Ok(res.mailbox0) } else { Err(-5) });

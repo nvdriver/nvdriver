@@ -351,67 +351,74 @@ fn resolve_stage1_clients_into<'a>(
     sec2_fallback: Option<(&'a [u8], &'a [u8], &'a [u8])>,
     ws: &mut Workspace,
     out: &mut MaybeUninit<Stage1Clients<'a>>,
-) -> Option<bool> {
+) -> Result<Option<bool>, i32> {
     let ptr = out.as_mut_ptr();
     if !is_pri_fault_word(pmu_hwcfg) && !is_pri_fault_word(sec2_hwcfg) {
         let pmu_dmem = wpr_blob::dmem_bytes(pmu_hwcfg);
         let sec2_dmem = wpr_blob::dmem_bytes(sec2_hwcfg);
         if pmu_dmem >= 0x30 && sec2_dmem >= 0x78 {
             if let Some(pack) = runtime_pack {
-                if let Ok(scratch_len) = gp106_wpr::scratch_bytes(pack) {
-                    if let Some(mut scratch) = HeapBuf::alloc(scratch_len) {
-                        let pmu_sig = parse_packed_signature(
-                            pack,
-                            gp106_wpr::PMU_SIGNATURE,
-                            wpr_blob::FALCON_PMU,
-                        );
-                        let pmu_ldr = decode_packed_loader(
-                            pack,
-                            gp106_wpr::PMU_LOADER,
-                            ws,
-                            scratch.as_mut_slice(),
-                        );
-                        let pmu_img = pack.descriptor(gp106_wpr::PMU_IMAGE);
-                        let sec2_sig = parse_packed_signature(
-                            pack,
-                            gp106_wpr::SEC2_SIGNATURE,
-                            wpr_blob::FALCON_SEC2,
-                        );
-                        let sec2_ldr = decode_packed_loader(
-                            pack,
-                            gp106_wpr::SEC2_LOADER,
-                            ws,
-                            scratch.as_mut_slice(),
-                        );
-                        let sec2_img = pack.descriptor(gp106_wpr::SEC2_IMAGE);
-                        if let (Some(ps), Some(pl), Some(pi), Some(ss), Some(sl), Some(si)) =
-                            (pmu_sig, pmu_ldr, pmu_img, sec2_sig, sec2_ldr, sec2_img)
-                        {
-                            // SAFETY: `ptr` comes from an exclusively borrowed `&mut MaybeUninit<Stage1Clients>`;
-                            // every field is initialized in place without moving the struct through the stack.
-                            unsafe {
-                                ptr::addr_of_mut!((*ptr).pmu_sig).write(Some(ps));
-                                ptr::addr_of_mut!((*ptr).pmu_ldr).write(Some(pl));
-                                ptr::addr_of_mut!((*ptr).pmu_img).write(Some(ClientImage::Packed(pi)));
-                                ptr::addr_of_mut!((*ptr).pmu_args).write(pmu_dmem.wrapping_sub(0x30));
-                                ptr::addr_of_mut!((*ptr).sec2_sig).write(ss);
-                                ptr::addr_of_mut!((*ptr).sec2_ldr).write(sl);
-                                ptr::addr_of_mut!((*ptr).sec2_img).write(ClientImage::Packed(si));
-                                ptr::addr_of_mut!((*ptr).sec2_args).write(sec2_dmem.wrapping_sub(0x78));
-                            }
-                            return Some(true);
+                if let Ok(scratch_len) = gp106_wpr::scratch_bytes(pack)
+                    && scratch_len > 0
+                {
+                    let mut scratch = HeapBuf::alloc(scratch_len).ok_or(-12)?;
+                    let pmu_sig = parse_packed_signature(
+                        pack,
+                        gp106_wpr::PMU_SIGNATURE,
+                        wpr_blob::FALCON_PMU,
+                    );
+                    let pmu_ldr = decode_packed_loader(
+                        pack,
+                        gp106_wpr::PMU_LOADER,
+                        ws,
+                        scratch.as_mut_slice(),
+                    );
+                    let pmu_img = pack.descriptor(gp106_wpr::PMU_IMAGE);
+                    let sec2_sig = parse_packed_signature(
+                        pack,
+                        gp106_wpr::SEC2_SIGNATURE,
+                        wpr_blob::FALCON_SEC2,
+                    );
+                    let sec2_ldr = decode_packed_loader(
+                        pack,
+                        gp106_wpr::SEC2_LOADER,
+                        ws,
+                        scratch.as_mut_slice(),
+                    );
+                    let sec2_img = pack.descriptor(gp106_wpr::SEC2_IMAGE);
+                    if let (Some(ps), Some(pl), Some(pi), Some(ss), Some(sl), Some(si)) =
+                        (pmu_sig, pmu_ldr, pmu_img, sec2_sig, sec2_ldr, sec2_img)
+                    {
+                        // SAFETY: `ptr` comes from an exclusively borrowed `&mut MaybeUninit<Stage1Clients>`;
+                        // every field is initialized in place without moving the struct through the stack.
+                        unsafe {
+                            ptr::addr_of_mut!((*ptr).pmu_sig).write(Some(ps));
+                            ptr::addr_of_mut!((*ptr).pmu_ldr).write(Some(pl));
+                            ptr::addr_of_mut!((*ptr).pmu_img).write(Some(ClientImage::Packed(pi)));
+                            ptr::addr_of_mut!((*ptr).pmu_args).write(pmu_dmem.wrapping_sub(0x30));
+                            ptr::addr_of_mut!((*ptr).sec2_sig).write(ss);
+                            ptr::addr_of_mut!((*ptr).sec2_ldr).write(sl);
+                            ptr::addr_of_mut!((*ptr).sec2_img).write(ClientImage::Packed(si));
+                            ptr::addr_of_mut!((*ptr).sec2_args).write(sec2_dmem.wrapping_sub(0x78));
                         }
+                        return Ok(Some(true));
                     }
                 }
             }
         }
     }
-    let (desc, img, sig_b) = sec2_fallback?;
-    let sec2_sig = Signature::parse(sig_b).ok()?;
+    let Some((desc, img, sig_b)) = sec2_fallback else {
+        return Ok(None);
+    };
+    let Ok(sec2_sig) = Signature::parse(sig_b) else {
+        return Ok(None);
+    };
     if sec2_sig.falcon_id() != wpr_blob::FALCON_SEC2 {
-        return None;
+        return Ok(None);
     }
-    let sec2_ldr = Loader::parse(desc).ok()?;
+    let Ok(sec2_ldr) = Loader::parse(desc) else {
+        return Ok(None);
+    };
     // SAFETY: `ptr` comes from an exclusively borrowed `&mut MaybeUninit<Stage1Clients>`;
     // every field is initialized in place without moving the struct through the stack.
     unsafe {
@@ -424,7 +431,7 @@ fn resolve_stage1_clients_into<'a>(
         ptr::addr_of_mut!((*ptr).sec2_img).write(ClientImage::Bytes(img));
         ptr::addr_of_mut!((*ptr).sec2_args).write(SEC2_EMEM_BASE);
     }
-    Some(false)
+    Ok(Some(false))
 }
 
 fn stage1_firmware_ready(has_pmu: bool, has_580_acr_pack: bool, has_ucode_load: bool) -> bool {
@@ -529,7 +536,7 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
         sec2_fallback,
         ws,
         clients_out,
-    ) else {
+    )? else {
         return Ok(None);
     };
     if !stage1_firmware_ready(has_pmu, acr_pack.is_some(), has_ucode_load) {
@@ -610,6 +617,10 @@ fn assemble_gr_ls_image(
 /// before any destructive Falcon reset or hardware mutation.
 fn validate_hs_layout_bounds(layout: hs::Layout, img_len: usize) -> Result<(), i32> {
     let l = layout.0;
+    let imem_total = (l[1] as usize).checked_add(l[6] as usize).ok_or(-22)?;
+    if imem_total == 0 || l[3] == 0 {
+        return Err(-22);
+    }
     for (off, sz, is_imem) in [
         (l[0] as usize, l[1] as usize, true),
         (l[5] as usize, l[6] as usize, true),
@@ -779,6 +790,25 @@ fn wait_falcon_halt_io<R: RegisterIo>(
     Ok((max_iters, cpuctl, irqstat, false))
 }
 
+#[inline(never)]
+fn wait_falcon_halt_with_hs_cleanup_io<R: RegisterIo>(
+    io: &mut R,
+    base: u32,
+    max_iters: u32,
+    delay_poll: impl FnMut(),
+    mut hs_cleanup: impl FnMut(&mut R, Result<u32, i32>),
+) -> Result<(u32, u32, u32, bool), i32> {
+    match wait_falcon_halt_io(io, base, max_iters, delay_poll) {
+        Ok(done) => Ok(done),
+        Err(poll_err) => {
+            let _ = io.write32(base + 0x4, 0x10);
+            let sctl = io.read32(base + 0x240).map_err(|_| -5);
+            hs_cleanup(io, sctl);
+            Err(poll_err)
+        }
+    }
+}
+
 #[inline]
 fn is_pri_fault_word(w: u32) -> bool {
     w == u32::MAX || (w & 0xfff0_0000) == 0xbad0_0000
@@ -792,17 +822,50 @@ fn is_valid_sctl_ls_ready(word: Result<u32, i32>) -> bool {
     }
 }
 
+#[inline]
+fn stage1_pmu_ls_ready(has_pmu: bool, pmu_sctl: Result<u32, i32>) -> bool {
+    has_pmu && is_valid_sctl_ls_ready(pmu_sctl)
+}
+
 #[inline(never)]
-fn wait_falcon_scrub(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
+fn rmw_reg_checked_io<R: RegisterIo>(
+    io: &mut R,
+    reg: u32,
+    clear_mask: u32,
+    set_mask: u32,
+) -> Result<u32, i32> {
+    let cur = io.read32(reg).map_err(|_| -5)?;
+    if is_pri_fault_word(cur) {
+        return Err(-5);
+    }
+    let next = (cur & !clear_mask) | set_mask;
+    io.write32(reg, next).map_err(|_| -5)?;
+    Ok(next)
+}
+
+#[inline(never)]
+fn wait_falcon_scrub_io<R: RegisterIo>(
+    io: &mut R,
+    base: u32,
+    mut delay_1us: impl FnMut(),
+) -> Result<(), i32> {
     for _ in 0..20_000 {
-        let dmactl = guard.read(base + 0x10c)?;
+        let dmactl = io.read32(base + 0x10c).map_err(|_| -5)?;
         if !is_pri_fault_word(dmactl) && (dmactl & 0x6) == 0 {
             return Ok(());
         }
-        // SAFETY: bounded 1 us poll delay for Falcon IMEM/DMEM scrub completion.
-        unsafe { nv_rs_os_busy_us(1) };
+        delay_1us();
     }
     Err(-110)
+}
+
+#[inline(never)]
+fn wait_falcon_scrub(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i32> {
+    let mut io = LockedIo { guard };
+    wait_falcon_scrub_io(&mut io, base, || {
+        // SAFETY: bounded 1 us poll delay for Falcon IMEM/DMEM scrub completion.
+        unsafe { nv_rs_os_busy_us(1) };
+    })
 }
 
 #[inline(never)]
@@ -822,19 +885,35 @@ fn pulse_falcon_engctl_io<R: RegisterIo>(
 }
 
 #[inline(never)]
+fn reset_falcon_engctl_io<R: RegisterIo>(
+    io: &mut R,
+    base: u32,
+    delay_pulse: impl FnMut(),
+    delay_1us: impl FnMut(),
+) -> Result<(), i32> {
+    pulse_falcon_engctl_io(io, base, delay_pulse)?;
+    wait_falcon_scrub_io(io, base, delay_1us)
+}
+
+#[inline(never)]
 fn reset_falcon_engctl(
     guard: &mut LockedGpuRegisters,
     base: u32,
     pulse_us: u32,
 ) -> Result<(), i32> {
-    {
-        let mut io = LockedIo { guard };
-        pulse_falcon_engctl_io(&mut io, base, || {
+    let mut io = LockedIo { guard };
+    reset_falcon_engctl_io(
+        &mut io,
+        base,
+        || {
             // SAFETY: `nv_rs_os_busy_us` performs a bounded microsecond busy wait with no pointer args.
             unsafe { nv_rs_os_busy_us(pulse_us) };
-        })?;
-    }
-    wait_falcon_scrub(guard, base)
+        },
+        || {
+            // SAFETY: bounded 1 us poll delay for Falcon IMEM/DMEM scrub completion.
+            unsafe { nv_rs_os_busy_us(1) };
+        },
+    )
 }
 
 /// Shared layout-driven HS IMEM/DMEM load and Falcon launch for PMU ACR unload and SEC2 HS ACR.
@@ -1233,8 +1312,10 @@ fn run_nvdec_vpr_scrubber(
 
     guard.write(NVDEC_BASE + 0x14, u32::MAX)?;
     guard.write(NVDEC_BASE + 0x4, u32::MAX)?;
-    let fbif_ctl = guard.read(NVDEC_BASE + 0x624)?;
-    guard.write(NVDEC_BASE + 0x624, fbif_ctl | 0x80)?;
+    {
+        let mut io = LockedIo { guard };
+        rmw_reg_checked_io(&mut io, NVDEC_BASE + 0x624, 0, 0x80)?;
+    }
     guard.write(NVDEC_BASE + 0x10c, 0)?;
     for i in 0..8u32 {
         guard.write(NVDEC_BASE + 0x600 + i * 4, 0x4)?;
@@ -1252,6 +1333,9 @@ fn run_nvdec_vpr_scrubber(
     guard.write(NVDEC_BASE + 0x44, 0)?;
     guard.write(NVDEC_BASE + 0x104, 0)?;
     let pre_ctl = guard.read(NVDEC_BASE + 0x100)?;
+    if is_pri_fault_word(pre_ctl) {
+        return Err(-5);
+    }
     if (pre_ctl & 0x40) != 0 {
         guard.write(NVDEC_BASE + 0x130, 0x2)?;
     } else {
@@ -1260,10 +1344,21 @@ fn run_nvdec_vpr_scrubber(
 
     let (elapsed_10us, cpuctl, irqstat, halted) = {
         let mut io = LockedIo { guard };
-        wait_falcon_halt_io(&mut io, NVDEC_BASE, 350_000, || {
-            // SAFETY: bounded 10 us poll delay while NVDEC scrubs VPR.
-            unsafe { nv_rs_os_busy_us(10) };
-        })?
+        wait_falcon_halt_with_hs_cleanup_io(
+            &mut io,
+            NVDEC_BASE,
+            350_000,
+            || {
+                // SAFETY: bounded 10 us poll delay while NVDEC scrubs VPR.
+                unsafe { nv_rs_os_busy_us(10) };
+            },
+            |io, sctl| {
+                let _ = reset_nvdec_if_hs_mode_io(io, sctl, || {
+                    // SAFETY: bounded 5 us post-HS NVDEC reset hold.
+                    unsafe { nv_rs_os_busy_us(5) };
+                });
+            },
+        )?
     };
     let mb0 = guard.read(NVDEC_BASE + 0x40).unwrap_or(u32::MAX);
     let mb1 = guard.read(NVDEC_BASE + 0x44).unwrap_or(u32::MAX);
@@ -1360,10 +1455,18 @@ fn run_pmu_hs_acr_unload(
 
     let (_, _, _, halted) = {
         let mut io = LockedIo { guard };
-        wait_falcon_halt_io(&mut io, PMU_BASE, 200_000, || {
-            // SAFETY: bounded 1 us poll delay for PMU HS ACR unload halt.
-            unsafe { nv_rs_os_busy_us(1) };
-        })?
+        wait_falcon_halt_with_hs_cleanup_io(
+            &mut io,
+            PMU_BASE,
+            200_000,
+            || {
+                // SAFETY: bounded 1 us poll delay for PMU HS ACR unload halt.
+                unsafe { nv_rs_os_busy_us(1) };
+            },
+            |io, sctl| {
+                let _ = reset_falcon_engctl_if_hs_mode(io, PMU_BASE, 10, sctl);
+            },
+        )?
     };
     let mb0_res = guard.read(PMU_BASE + 0x40);
     let mb1 = guard.read(PMU_BASE + 0x44).unwrap_or(u32::MAX);
@@ -1475,10 +1578,11 @@ fn run_sec2_hs_acr(
 
     // Enable physical VRAM DMA on SEC2 without a virtual context binding, and
     // zero the first 128 bytes of SEC2 EMEM (`argv = 0x0100_0000` boot-arg block).
-    let fbif_ctl = guard.read(SEC2_BASE + 0x624)?;
-    guard.write(SEC2_BASE + 0x624, fbif_ctl | 0x80)?;
-    let dmactl = guard.read(SEC2_BASE + 0x10c)?;
-    guard.write(SEC2_BASE + 0x10c, dmactl & !1)?;
+    {
+        let mut io = LockedIo { guard };
+        rmw_reg_checked_io(&mut io, SEC2_BASE + 0x624, 0, 0x80)?;
+        rmw_reg_checked_io(&mut io, SEC2_BASE + 0x10c, 1, 0)?;
+    }
     for i in 0..8u32 {
         guard.write(SEC2_BASE + 0x600 + i * 4, 0x4)?;
     }
@@ -1491,10 +1595,18 @@ fn run_sec2_hs_acr(
 
     let (elapsed_us, cpuctl, irqstat, halted) = {
         let mut io = LockedIo { guard };
-        wait_falcon_halt_io(&mut io, SEC2_BASE, 500_000, || {
-            // SAFETY: bounded 1 us poll delay for SEC2 HS ACR halt.
-            unsafe { nv_rs_os_busy_us(1) };
-        })?
+        wait_falcon_halt_with_hs_cleanup_io(
+            &mut io,
+            SEC2_BASE,
+            500_000,
+            || {
+                // SAFETY: bounded 1 us poll delay for SEC2 HS ACR halt.
+                unsafe { nv_rs_os_busy_us(1) };
+            },
+            |io, sctl| {
+                let _ = reset_falcon_engctl_if_hs_mode(io, SEC2_BASE, 5, sctl);
+            },
+        )?
     };
     let _ = guard.write(SEC2_BASE + 0x4, 0x10);
     notes.note(0x4c47_0150, elapsed_us);
@@ -1531,7 +1643,10 @@ fn run_sec2_hs_acr(
     // If SEC2 remained in HS mode after locking WPR1 & authenticating PMU/GR,
     // reset SEC2 so it is not left wedged (WPR1 and PMU LS stay intact).
     // Propagate SCTL read/PRI errors and verify post-reset HS exit.
-    let sec2_reset_res = reset_sec2_if_hs_mode(guard, sec2_sctl_res);
+    let sec2_reset_res = {
+        let mut io = LockedIo { guard };
+        reset_falcon_engctl_if_hs_mode(&mut io, SEC2_BASE, 5, sec2_sctl_res)
+    };
     let sec2_final_sctl_res = match sec2_reset_res {
         Ok(final_w) => Ok(final_w),
         Err(_) => sec2_sctl_res,
@@ -1558,7 +1673,7 @@ fn run_sec2_hs_acr(
     notes.note(0x4c47_0274, pmu_sctl);
 
     finalize_sec2_hs_acr_outcome(halted, mb_status, wpr_verify, sec2_reset_err)?;
-    let pmu_ls_ready = is_valid_sctl_ls_ready(pmu_sctl_res);
+    let pmu_ls_ready = stage1_pmu_ls_ready(has_pmu, pmu_sctl_res);
     let sec2_ls_ready = is_valid_sctl_ls_ready(sec2_final_sctl_res);
     Ok(Stage1Result {
         wpr_primary,
@@ -1580,19 +1695,44 @@ fn verify_falcon_exited_hs(sctl_res: Result<u32, i32>) -> Result<u32, i32> {
 }
 
 #[inline(never)]
-fn reset_sec2_if_hs_mode(
-    guard: &mut LockedGpuRegisters,
-    sec2_sctl_res: Result<u32, i32>,
+fn reset_falcon_engctl_if_hs_mode_io<R: RegisterIo>(
+    io: &mut R,
+    base: u32,
+    sctl_res: Result<u32, i32>,
+    delay_pulse: impl FnMut(),
+    delay_1us: impl FnMut(),
 ) -> Result<u32, i32> {
-    let w = sec2_sctl_res?;
+    let w = sctl_res?;
     if is_pri_fault_word(w) {
         return Err(-5);
     }
     if (w & 0x2) != 0 {
-        reset_falcon_engctl(guard, SEC2_BASE, 5)?;
-        return verify_falcon_exited_hs(guard.read(SEC2_BASE + 0x240));
+        reset_falcon_engctl_io(io, base, delay_pulse, delay_1us)?;
+        return verify_falcon_exited_hs(io.read32(base + 0x240).map_err(|_| -5));
     }
     Ok(w)
+}
+
+#[inline(never)]
+fn reset_falcon_engctl_if_hs_mode(
+    io: &mut LockedIo<'_>,
+    base: u32,
+    pulse_us: u32,
+    sctl_res: Result<u32, i32>,
+) -> Result<u32, i32> {
+    reset_falcon_engctl_if_hs_mode_io(
+        io,
+        base,
+        sctl_res,
+        || {
+            // SAFETY: bounded microsecond post-HS ENGCTL reset hold.
+            unsafe { nv_rs_os_busy_us(pulse_us) };
+        },
+        || {
+            // SAFETY: bounded 1 us poll delay for Falcon IMEM/DMEM scrub completion.
+            unsafe { nv_rs_os_busy_us(1) };
+        },
+    )
 }
 
 #[inline(never)]
@@ -1700,7 +1840,11 @@ pub(crate) fn run_stage1_acr(
     // NVDEC VPR scrub, PMU ACR unload, or WPR1 upload so missing/corrupt firmware fails
     // closed without mutating GPU state. Always unload any pre-locked WPR1 and
     // authenticate the newly composed WPR1 image rather than trusting existing bounds.
-    let debug_mode = (guard.read(hs::REG_10AC08)? >> 20) & 1 != 0;
+    let fuse_word = guard.read(hs::REG_10AC08)?;
+    if is_pri_fault_word(fuse_word) {
+        return Err(-5);
+    }
+    let debug_mode = (fuse_word >> 20) & 1 != 0;
     let (total_bytes, alloc_bytes, attrs, has_pmu, blob_buf) =
         compose_wpr1(fw, clients, ws, wpr_primary, debug_mode)?;
 
@@ -2422,6 +2566,124 @@ mod tests {
         let mut bad_sz = make_hs_blob(&dbg, &prod, 0x40, 0x500);
         bad_sz[0x80 + 3 * 4..0x80 + 4 * 4].copy_from_slice(&0x102u32.to_le_bytes());
         assert_eq!(prepare_hs_bin(&bad_sz, false).err(), Some(-22));
+
+        // All-zero layout, empty executable IMEM, or empty DMEM must be rejected.
+        let mut all_zero = make_hs_blob(&dbg, &prod, 0x40, 0x500);
+        for b in &mut all_zero[0x80..0x80 + 36] {
+            *b = 0;
+        }
+        assert_eq!(prepare_hs_bin(&all_zero, false).err(), Some(-22));
+
+        let mut empty_imem = make_hs_blob(&dbg, &prod, 0x40, 0x500);
+        empty_imem[0x80 + 4..0x80 + 8].copy_from_slice(&0u32.to_le_bytes());
+        empty_imem[0x80 + 6 * 4..0x80 + 7 * 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(prepare_hs_bin(&empty_imem, false).err(), Some(-22));
+
+        let mut empty_dmem = make_hs_blob(&dbg, &prod, 0x40, 0x500);
+        empty_dmem[0x80 + 3 * 4..0x80 + 4 * 4].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(prepare_hs_bin(&empty_dmem, false).err(), Some(-22));
+    }
+
+    #[test]
+    fn rmw_reg_checked_rejects_pri_fault_without_writes() {
+        for fault in [u32::MAX, 0xbadf_5040] {
+            let mut io = MockIo::new(&[(SEC2_BASE + 0x624, fault)]);
+            assert_eq!(
+                rmw_reg_checked_io(&mut io, SEC2_BASE + 0x624, 0, 0x80),
+                Err(-5)
+            );
+            assert!(io.writes.is_empty());
+        }
+        let mut io = MockIo::new(&[(SEC2_BASE + 0x624, 0x10), (SEC2_BASE + 0x10c, 0x5)]);
+        assert_eq!(
+            rmw_reg_checked_io(&mut io, SEC2_BASE + 0x624, 0, 0x80),
+            Ok(0x90)
+        );
+        assert_eq!(
+            rmw_reg_checked_io(&mut io, SEC2_BASE + 0x10c, 1, 0),
+            Ok(0x4)
+        );
+        assert_eq!(
+            io.writes,
+            std::vec![(SEC2_BASE + 0x624, 0x90), (SEC2_BASE + 0x10c, 0x4)]
+        );
+    }
+
+    #[test]
+    fn stage1_pmu_ls_ready_requires_four_client_pmu_boot() {
+        assert!(!stage1_pmu_ls_ready(false, Ok(0x1)));
+        assert!(!stage1_pmu_ls_ready(false, Ok(0x3)));
+        assert!(!stage1_pmu_ls_ready(true, Ok(0x0)));
+        assert!(!stage1_pmu_ls_ready(true, Ok(0xbadf_0001)));
+        assert!(!stage1_pmu_ls_ready(true, Err(-5)));
+        assert!(stage1_pmu_ls_ready(true, Ok(0x1)));
+    }
+
+    #[test]
+    fn wait_falcon_halt_polling_error_still_runs_hs_exit_cleanup_for_sec2_and_nvdec() {
+        // SEC2 polling hits a PRI fault word while SEC2 is in HS mode (`SCTL = 0x2`):
+        // cleanup must pulse SEC2 ENGCTL, poll scrub, verify HS exit, and return `Err(-5)`.
+        let mut sec2_io = MockIo::new(&[
+            (SEC2_BASE + 0x100, 0xbadf_0010),
+            (SEC2_BASE + 0x8, 0x0),
+            (SEC2_BASE + 0x240, 0x2),
+            (SEC2_BASE + 0x3c0, 0x10),
+            (SEC2_BASE + 0x10c, 0x0),
+            (SEC2_BASE + 0x240, 0x0),
+        ]);
+        let mut sec2_cleanup_res = None;
+        let sec2_err = wait_falcon_halt_with_hs_cleanup_io(
+            &mut sec2_io,
+            SEC2_BASE,
+            4,
+            || {},
+            |io, sctl| {
+                sec2_cleanup_res =
+                    Some(reset_falcon_engctl_if_hs_mode_io(io, SEC2_BASE, sctl, || {}, || {}));
+            },
+        );
+        assert_eq!(sec2_err, Err(-5));
+        assert_eq!(sec2_cleanup_res, Some(Ok(0)));
+        assert_eq!(
+            sec2_io.writes,
+            std::vec![
+                (SEC2_BASE + 0x4, 0x10),
+                (SEC2_BASE + 0x3c0, 0x11),
+                (SEC2_BASE + 0x3c0, 0x10),
+            ]
+        );
+
+        // NVDEC polling hits a PRI fault word while NVDEC is in HS mode (`SCTL = 0x2`):
+        // cleanup must pulse PMC_ENABLE NVDEC reset, verify HS exit, and preserve `Err(-5)`.
+        let mut nvdec_io = MockIo::new(&[
+            (NVDEC_BASE + 0x100, 0x0),
+            (NVDEC_BASE + 0x8, u32::MAX),
+            (NVDEC_BASE + 0x240, 0x2),
+            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
+            (PMC_ENABLE, 0x1),
+            (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
+            (NVDEC_BASE + 0x240, 0x0),
+        ]);
+        let mut nvdec_cleanup_res = None;
+        let nvdec_err = wait_falcon_halt_with_hs_cleanup_io(
+            &mut nvdec_io,
+            NVDEC_BASE,
+            4,
+            || {},
+            |io, sctl| {
+                nvdec_cleanup_res = Some(reset_nvdec_if_hs_mode_io(io, sctl, || {}));
+            },
+        );
+        assert_eq!(nvdec_err, Err(-5));
+        assert_eq!(nvdec_cleanup_res, Some(Ok(())));
+        assert_eq!(
+            nvdec_io.writes,
+            std::vec![
+                (NVDEC_BASE + 0x4, 0x10),
+                (PMC_ENABLE, 0x1),
+                (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
+            ]
+        );
     }
 
     #[test]
