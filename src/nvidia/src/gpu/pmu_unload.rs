@@ -109,7 +109,7 @@ fn detach<S: Io>(io: &mut S, transport: &mut Transport) -> Result<bool, NvStatus
     let status = transport.execute_on(io, Queue::High, &mut request)?;
     if status == pmu_fbq::TIMEOUT {
         // The teardown releases the request that is still waiting.
-        io.read32(Queue::High.head())?;
+        io.read32(transport.command_head(Queue::High))?;
     }
     if status != NvStatus::OK {
         return Ok(false);
@@ -162,6 +162,18 @@ pub fn unload<S: Io>(
         io.buffer_unmap()?;
     }
     Ok(outcome)
+}
+
+/// Returns whether PMU teardown cleanup may unmap deferred PMU surfaces and release the
+/// PMU address space (`pmu_bar2::Space::release`).
+///
+/// Confirmed PMU stop (`pmu_stopped`) and no unconfirmed fan stop (`!fan_stop_unconfirmed`)
+/// are always required before unmapping deferred surfaces or clearing address-space
+/// descriptors (instance block and surface descriptors can remain initialized even when
+/// `pmu_bar2::Space::in_use()` is false).
+#[must_use]
+pub const fn cleanup_may_release_mappings(pmu_stopped: bool, fan_stop_unconfirmed: bool) -> bool {
+    pmu_stopped && !fan_stop_unconfirmed
 }
 
 #[cfg(test)]

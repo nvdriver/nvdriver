@@ -406,6 +406,15 @@ const fn is_pri_error(value: u32) -> bool {
     value >> 16 == 0xbadf
 }
 
+/// `owner`: the instance block of the context, and the stamp from before it was read.
+fn keep_sm_error(io: &mut impl RegisterIo, owner: Option<(u64, u64)>, tpc: u32, sm: Option<u32>) {
+    if let Some((instance, stamp)) = owner
+        && let Some((sm, words)) = super::sm_errors::read(io, tpc, sm)
+    {
+        io.sm_error(instance, &super::sm_errors::SmError::new(stamp, sm, words));
+    }
+}
+
 fn clear_pgraph_exceptions_impl(
     io: &mut impl RegisterIo,
     force_all: bool,
@@ -432,12 +441,28 @@ fn clear_pgraph_exceptions_impl(
         };
     }
     out.exception = if ex == u32::MAX { 0 } else { ex };
+    // Before the context is read: see `SmErrors::stamp`.
+    let stamp = io.sm_error_stamp();
     if ex != 0 && ex != u32::MAX {
         out.current_ctx = read_required_snapshot_reg(io, FECS_CURRENT_CTX, strict_capture)?;
     }
     let eff = if force_all { u32::MAX } else { ex };
-    let gp10x = (eff & PGRAPH_EX_GPC) != 0
-        && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0).unwrap_or(0), 0).is_gp10x();
+    let boot0 = if (eff & PGRAPH_EX_GPC) != 0 {
+        io.read32(PMC_BOOT_0).unwrap_or(0)
+    } else {
+        0
+    };
+    let boot = crate::gpu::chip_arch::BootId::decode(boot0, 0);
+    let gp10x = boot.is_gp10x();
+    // The context whose SM errors are kept for its debugger. On Maxwell and GP100 the loop below
+    // reads the offsets of a GV100, which are wrong there.
+    let sm_owner = if gp10x || boot.boot0_arch == 0x140 {
+        out.faulting_inst_ptr()
+            .filter(|_| !crate::gpu::bar0_poll::is_pri_fault_word(out.current_ctx))
+            .map(|instance| (instance, stamp))
+    } else {
+        None
+    };
 
     if ex != u32::MAX && (ex & PGRAPH_EX_GPC) != 0 {
         let gpc_mask = read_required_snapshot_reg(io, PGRAPH_EXCEPTION1, strict_capture)?;
@@ -467,6 +492,9 @@ fn clear_pgraph_exceptions_impl(
                         let detail = ((gpc & 0xf) << 28) | ((tpc & 0xf) << 24);
                         let fatal_here = (warp & 0xffff) != 0
                             || (global & GP10X_SM_HWW_GLOBAL_ESR_FATAL_MASK) != 0;
+                        if fatal_here {
+                            keep_sm_error(io, sm_owner, base, None);
+                        }
                         merge_gpc_detail_fields(
                             &mut out.gpc_detail,
                             &mut out.gpc_detail_valid,
@@ -552,6 +580,11 @@ fn clear_pgraph_exceptions_impl(
                         let sm1_global = read_optional_snapshot_reg(io, base + 0x7b4);
                         out.sm_global_esr |= sm0_global | sm1_global | g_esr;
                         let g_fatal = (sm0_global | sm1_global) & SM_HWW_GLOBAL_ESR_FATAL_MASK;
+                        for (sm, warp, global) in [(0, w0, sm0_global), (1, w1, sm1_global)] {
+                            if warp != 0 || global & SM_HWW_GLOBAL_ESR_FATAL_MASK != 0 {
+                                keep_sm_error(io, sm_owner, base, Some(sm));
+                            }
+                        }
                         if g_fatal != 0 {
                             merge_gpc_detail_fields(
                                 &mut out.gpc_detail,
@@ -703,6 +736,15 @@ pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
 pub const PPBDMA_INTR_0_BASE: u32 = 0x0004_0108;
 /// `NV_PPBDMA_INTR_0_DEVICE` (bit 23): SW-class method dispatch (non-fatal; handled as SW method).
 pub const PPBDMA_INTR_0_DEVICE: u32 = 0x0080_0000;
+/// `NV_PPBDMA_INTR_0_CLEAR_FAULTED_ERROR` (bit 20, GV100). On Pascal the bit is `XBARCONNECT`.
+const PPBDMA_INTR_0_CLEAR_FAULTED_ERROR: u32 = 0x0010_0000;
+/// `NV_PPBDMA_INTR_0_METHOD` (bit 21) and `NV_PPBDMA_INTR_0_SEMAPHORE` (bit 25): the host cannot
+/// execute the method in slot 0.
+const PPBDMA_INTR_0_METHOD_OR_SEMAPHORE: u32 = 0x0220_0000;
+/// `NV_PPBDMA_METHOD0(0)` (`0x0400c0`, stride `0x2000`). `NV_PPBDMA_DATA0` follows it.
+const PPBDMA_METHOD0_BASE: u32 = 0x0004_00c0;
+/// A valid host NOP: the word that stock writes over a method that failed (`_nv027740rm`).
+const PPBDMA_METHOD_NOP: u32 = 0x8040_0008;
 /// `NV_PPBDMA_CHANNEL(0)` (`0x040120`, stride `0x2000`, GV100 `dev_pbdma.ref`): bits `11:0` = active `CHID`.
 pub const PPBDMA_CHANNEL_BASE: u32 = 0x0004_0120;
 /// `NV_PPBDMA_INTR_1(0)` (`0x040148`, stride `0x2000`).
@@ -723,6 +765,89 @@ pub const GV100_PBDMA_COUNT: u32 = 14;
 pub const PFIFO_SCHED_ERROR_CTXSW_TIMEOUT: u32 = 0x0a;
 /// NVIDIA Xid 8 (`ROBUST_CHANNEL_FIFO_ERROR_IDLE_TIMEOUT` / `CTXSW_TIMEOUT`).
 pub const XID_FIFO_CTXSW_TIMEOUT: u32 = 8;
+/// `NV_PFIFO_ENGINE_STATUS__SIZE_1`.
+const GV100_ENGINE_STATUS_COUNT: usize = 15;
+
+/// `ID_TYPE:ID` (`ID_TYPE` 1 = TSGID) of the context that a context switch waits for, from an
+/// `NV_PFIFO_ENGINE_STATUS` word (GV100 `dev_fifo.ref`: `CTX_STATUS` in bits `15:13`): the
+/// incoming one of `CTXSW_LOAD` (5), the outgoing one of `CTXSW_SAVE` (6) and of `CTXSW_SWITCH` (7,
+/// "engine save hasn't started yet"). `None` when the engine is not in a context switch.
+const fn switching_context(status: u32) -> Option<u32> {
+    match (status >> 13) & 7 {
+        5 => Some((status >> 16) & 0x1fff),
+        6 | 7 => Some(status & 0x1fff),
+        _ => None,
+    }
+}
+
+/// Returns `true` when the graphics engine stays in one context switch that waits for group `tsg`
+/// for a whole `window_ns`, from the first pass over the engine status words to a pass taken after
+/// the window, and no other engine stays in a switch that waits for another context.
+///
+/// A word of another engine that cannot be read says nothing. One readable word that is not in the
+/// same switch is enough to know that the engine is not stuck, also when other reads fail; an engine
+/// whose word is never readable can be the stuck one, so the answer is `false`.
+///
+/// `NV_PFIFO_INTR_SCHED_ERROR` does not say which engine timed out. A healthy engine is often in a
+/// switch too, but its status word moves on. The graphics engine is word 0.
+///
+/// The window starts after the first pass, so a delay before it (a descheduled worker) cannot
+/// shorten it: the first and the confirming pass are always a full window apart. `now` returns
+/// nanoseconds, `sleep` delays one tick.
+pub fn gr_switch_is_stuck_on(
+    tsg: u32,
+    mut read: impl FnMut(u32) -> Option<u32>,
+    mut now: impl FnMut() -> u64,
+    window_ns: u64,
+    mut sleep: impl FnMut(),
+) -> bool {
+    // The word of each engine that has been in the same switch in every pass that could read it,
+    // else 0. `UNREAD` until it is read; status words are kept without bits 31:29.
+    const UNREAD: u32 = u32::MAX;
+    let mut held = [UNREAD; GV100_ENGINE_STATUS_COUNT];
+    let on_group = |status| status != UNREAD && switching_context(status) == Some(0x1000 | tsg);
+    // `false` as soon as graphics is in no switch or waits for another group: the words of the
+    // other engines can't change that answer, and are not read.
+    let mut pass = |held: &mut [u32; GV100_ENGINE_STATUS_COUNT]| -> bool {
+        for (engine, held) in held.iter_mut().enumerate() {
+            // Bits 31:29 (engine busy, faulted, reload) can change in one and the same switch.
+            match read(crate::fifo::load::ENGINE_STATUS + 8 * engine as u32) {
+                Some(word) => {
+                    let status = word & 0x1fff_ffff;
+                    let same = *held == UNREAD || *held == status;
+                    *held = if same && switching_context(status).is_some() {
+                        status
+                    } else {
+                        0
+                    };
+                }
+                None if engine == 0 => return false,
+                None => {}
+            }
+            if engine == 0 && !on_group(*held) {
+                return false;
+            }
+        }
+        true
+    };
+    // Set after the first pass: the window starts there, not when the check was entered.
+    let mut deadline = None;
+    loop {
+        if !pass(&mut held) {
+            return false;
+        }
+        let time = now();
+        let deadline = *deadline.get_or_insert_with(|| time.saturating_add(window_ns));
+        if time >= deadline {
+            // One more pass, after the window, confirms the words of the passes before it.
+            return pass(&mut held)
+                && held
+                    .iter()
+                    .all(|&status| switching_context(status).is_none() || on_group(status));
+        }
+        sleep();
+    }
+}
 /// NVIDIA Xid 32 (`ROBUST_CHANNEL_PBDMA_ERROR`).
 pub const XID_PBDMA_ERROR: u32 = 32;
 
@@ -901,6 +1026,33 @@ fn read_pbdma_faulting_ctx(io: &mut impl RegisterIo, p: u32) -> Result<u32, NvSt
     } else {
         Ok(0)
     }
+}
+
+/// Replaces the method in slot 0 of PBDMA `p` with a NOP when `intr0` says that this method failed.
+///
+/// GV100 `dev_pbdma.ref`, `METHOD`: changing the method to a NOP and clearing the interrupt lets the
+/// PBDMA continue. Stock does this before it clears the interrupt: `_nv028254rm` for `METHOD` and
+/// `SEMAPHORE` on GM107 to GV100, only if it finds the channel (`has_channel`), and `_nv028215rm` for
+/// `CLEAR_FAULTED_ERROR` on GV100 only.
+fn drop_failed_pbdma_method(
+    io: &mut impl RegisterIo,
+    p: u32,
+    intr0: u32,
+    has_channel: bool,
+) -> Result<(), NvStatus> {
+    if crate::gpu::bar0_poll::is_pri_fault_word(intr0) {
+        return Ok(());
+    }
+    let failed = (has_channel && (intr0 & PPBDMA_INTR_0_METHOD_OR_SEMAPHORE) != 0)
+        || ((intr0 & PPBDMA_INTR_0_CLEAR_FAULTED_ERROR) != 0
+            && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0)?, 0).boot0_arch
+                == 0x140);
+    if failed {
+        let method = PPBDMA_METHOD0_BASE + p * PPBDMA_STRIDE;
+        io.write32(method, PPBDMA_METHOD_NOP)?;
+        io.write32(method + 4, 0)?;
+    }
+    Ok(())
 }
 
 /// Stateful storm-guarded GV100 stall interrupt servicer.
@@ -1147,11 +1299,12 @@ impl StormGuardedServicer {
                             if valid_i0 != 0 || valid_i1 != 0 {
                                 outcome.pbdma_id_mask |= 1u32 << p;
                             }
-                            let mut w_err: Option<NvStatus> = None;
+                            let mut w_err =
+                                drop_failed_pbdma_method(io, p, valid_i0, pbdma_ctx != 0).err();
                             if valid_i0 != 0 {
                                 outcome.pbdma_intr0 |= valid_i0;
                                 if let Err(e) = io.write32(reg0, valid_i0) {
-                                    w_err = Some(e);
+                                    w_err.get_or_insert(e);
                                 }
                             }
                             if valid_i1 != 0 {
@@ -1201,6 +1354,8 @@ impl StormGuardedServicer {
                             defer_sched_bit = true;
                             pfifo_deferred_for_batch = true;
                         } else {
+                            // Only a candidate: any engine can have timed out. The recovery
+                            // worker checks it with `gr_switch_is_stuck_on`.
                             let cur_ctx = io.read32(FECS_CURRENT_CTX)?;
                             let summary = PgraphExceptionSummary {
                                 current_ctx: if cur_ctx == u32::MAX { 0 } else { cur_ctx },
@@ -2539,6 +2694,189 @@ mod tests {
         assert_eq!(gpu3.writes, 0);
     }
 
+    /// Drives [`gr_switch_is_stuck_on`] for group 6: `passes` lists the words of each pass (an
+    /// engine that a pass does not list reads as the stale-id idle word a V100 returns), `clock`
+    /// the time of each `now` call in the same unit as `window`. Past the end of a list its last
+    /// value repeats, and sleeping costs no time.
+    fn stuck_on_6_windowed(passes: &[&[(u32, u32)]], clock: &[u64], window: u64) -> bool {
+        let pass = std::cell::Cell::new(0);
+        let tick = std::cell::Cell::new(0);
+        gr_switch_is_stuck_on(
+            6,
+            |reg| {
+                let engine = (reg - 0x2640) / 8;
+                assert!(reg % 8 == 0 && engine < 15, "{reg:x}");
+                // Engine 0 opens a pass, so its word selects the pass's entry.
+                let index = if engine == 0 {
+                    let index = pass.get();
+                    pass.set(index + 1);
+                    index
+                } else {
+                    pass.get() - 1
+                };
+                let words = passes.get(index).or(passes.last()).expect("a pass");
+                let word = words.iter().find(|w| w.0 == engine);
+                word.map_or(Some(0x1002_1002), |w| (w.1 != u32::MAX).then_some(w.1))
+            },
+            || {
+                let time = *clock.get(tick.get()).or(clock.last()).expect("a clock");
+                tick.set(tick.get() + 1);
+                time
+            },
+            window,
+            || {},
+        )
+    }
+
+    /// [`stuck_on_6_windowed`] with a window of 100 that ends after the last listed pass.
+    fn stuck_on_6(passes: &[&[(u32, u32)]]) -> bool {
+        let mut clock = [0; 64];
+        clock[passes.len() - 1] = 100;
+        stuck_on_6_windowed(passes, &clock, 100)
+    }
+
+    /// The words are composed from the field list of the GV100 `dev_fifo.ref`.
+    #[test]
+    fn ctxsw_timeout_is_only_proven_by_a_graphics_switch_that_does_not_move() {
+        const LOAD_6: u32 = 0x9006_b009; // NEXT_ID 6, CTX_STATUS 5, ID 9
+        const SAVE_6: u32 = 0x9009_d006; // NEXT_ID 9, CTX_STATUS 6, ID 6
+        const SWITCH_6: u32 = 0x9009_f006; // NEXT_ID 9, CTX_STATUS 7, ID 6
+        for word in [LOAD_6, SAVE_6, SWITCH_6] {
+            let held: &[(u32, u32)] = &[(0, word)];
+            assert!(stuck_on_6(&[held, held, held]), "{word:x}");
+            // The busy, faulted and reload bits don't belong to the switch.
+            for flag in [1 << 31, 1 << 30, 1 << 29] {
+                let flagged: &[(u32, u32)] = &[(0, word ^ flag)];
+                assert!(stuck_on_6(&[held, flagged, held]), "{word:x} {flag:x}");
+            }
+            // It ends, moves on, or starts only after the first pass.
+            for other in [0x1002_1002, 0x9009_3006, 0x9009_b006, word ^ 0x2000] {
+                let moved: &[(u32, u32)] = &[(0, other)];
+                assert!(!stuck_on_6(&[held, held, moved]), "{word:x} {other:x}");
+                assert!(!stuck_on_6(&[moved, held, held]), "{word:x} {other:x}");
+                assert!(!stuck_on_6(&[held, moved, held]), "{word:x} {other:x}");
+            }
+            // Another engine that is stuck as well can be the one that timed out, unless it waits
+            // for the same group. One that only passes through a switch can't.
+            for engine in [1, 14] {
+                let two: &[(u32, u32)] = &[(0, word), (engine, 0x9008_f007)];
+                assert!(!stuck_on_6(&[two, two]), "{word:x}");
+                assert!(stuck_on_6(&[two, held, two]), "{word:x}");
+                let same: &[(u32, u32)] = &[(0, word), (engine, SAVE_6)];
+                assert!(stuck_on_6(&[same, same]), "{word:x}");
+                // An unreadable word takes nothing from what the other passes show of the engine:
+                // idle or passing through, or stuck. Never readable, it can be the stuck one.
+                let lost: &[(u32, u32)] = &[(0, word), (engine, u32::MAX)];
+                for passes in [[held, lost, lost], [lost, held, lost], [lost, lost, held]] {
+                    assert!(stuck_on_6(&passes), "{word:x}");
+                }
+                assert!(!stuck_on_6(&[lost, lost, lost]), "{word:x}");
+                for passes in [[two, lost, lost], [lost, two, lost], [two, lost, two]] {
+                    assert!(!stuck_on_6(&passes), "{word:x}");
+                }
+            }
+            // Graphics itself has to be readable in every pass.
+            assert!(!stuck_on_6(&[held, &[(0, u32::MAX)], held]), "{word:x}");
+        }
+        // The switch waits for another group, or for a channel with the number of the group.
+        for word in [
+            0x9009_b006,
+            0x9006_d009,
+            0x9006_f009,
+            0x9009_c006,
+            0x8006_b009,
+        ] {
+            let held: &[(u32, u32)] = &[(0, word)];
+            assert!(!stuck_on_6(&[held, held]), "{word:x}");
+        }
+        // Only a copy engine is stuck, on the group itself.
+        let copy: &[(u32, u32)] = &[(0, 0x9009_3006), (3, SAVE_6)];
+        assert!(!stuck_on_6(&[copy, copy]));
+    }
+
+    /// The caller holds a lock: when graphics is idle or waits for another group, the check must not
+    /// use up the window first, nor read the words of the other engines.
+    #[test]
+    fn ctxsw_timeout_check_does_not_wait_when_graphics_switches_another_group() {
+        const SAVE_6: u32 = 0x9009_d006;
+        // (words of the graphics engine, reads of any engine, waits)
+        for (graphics, reads, waits) in [
+            (&[0x1002_1002u32][..], 1, 0),
+            (&[0x9009_b006], 1, 0),
+            (&[0x9006_d009], 1, 0),
+            (&[0xffff_ffff], 1, 0),
+            // One full pass, then the switch has moved on.
+            (&[SAVE_6, 0x9009_3006], 15 + 1, 1),
+            (&[SAVE_6, 0x9009_b006], 15 + 1, 1),
+        ] {
+            let (mut seen, mut pass, mut waited) = (0, 0, 0);
+            let stuck = gr_switch_is_stuck_on(
+                6,
+                |reg| {
+                    seen += 1;
+                    if reg != 0x2640 {
+                        return Some(0x1002_1002);
+                    }
+                    pass += 1;
+                    Some(graphics[pass - 1]).filter(|&word| word != u32::MAX)
+                },
+                || 0,
+                100,
+                || waited += 1,
+            );
+            assert!(!stuck, "{graphics:x?}");
+            assert_eq!((seen, waited), (reads, waits), "{graphics:x?}");
+        }
+    }
+
+    /// The highest group id: nothing about a word that was never read may pass for this group.
+    #[test]
+    fn ctxsw_timeout_is_not_proven_for_the_last_group_with_an_unreadable_engine() {
+        for (lost, expected) in [(false, true), (true, false)] {
+            let time = std::cell::Cell::new(0);
+            let stuck = gr_switch_is_stuck_on(
+                0xfff,
+                |reg| match reg {
+                    0x2640 => Some(0x9009_dfff),
+                    0x2668 if lost => None,
+                    _ => Some(0x1002_1002),
+                },
+                || time.replace(time.get() + 50),
+                100,
+                || {},
+            );
+            assert_eq!(stuck, expected);
+        }
+    }
+
+    /// The worker entered the check, was descheduled, and its first clock read is already a
+    /// window later. The window must still start at that read: the switch moves on one pass
+    /// after it, and a window measured from the entry would have confirmed the pass before.
+    #[test]
+    fn ctxsw_timeout_window_starts_after_the_first_pass() {
+        let held: &[(u32, u32)] = &[(0, 0x9009_d006)];
+        let moved: &[(u32, u32)] = &[(0, 0x9009_3006)];
+        assert!(!stuck_on_6_windowed(
+            &[held, held, moved],
+            &[1000, 1100, 1200],
+            100
+        ));
+    }
+
+    /// The window ends after the second pass. The third pass sees the switch move on, so the
+    /// two passes that fit the window are not enough: without the confirming pass the second
+    /// one alone would answer `true`.
+    #[test]
+    fn ctxsw_timeout_confirms_a_pass_after_the_window() {
+        let held: &[(u32, u32)] = &[(0, 0x9009_d006)];
+        let moved: &[(u32, u32)] = &[(0, 0x9009_3006)];
+        assert!(!stuck_on_6_windowed(
+            &[held, held, held, moved],
+            &[0, 99, 100],
+            100
+        ));
+    }
+
     #[test]
     fn pfifo_sched_error_ctxsw_timeout_reads_status_w1c_and_records_fault() {
         struct RecSink(Option<(u32, u64)>);
@@ -2807,6 +3145,114 @@ mod tests {
             sink.seen,
             std::vec![(XID_PBDMA_ERROR, Some(0x0000_3456_7000), 0x8, 0, 1)]
         );
+    }
+
+    #[test]
+    fn pbdma_method_error_drops_the_failed_method_before_the_interrupt() {
+        const PBDMA: u32 = 0x4000; // PBDMA 2
+        const METHOD: u32 = 0x400c0 + PBDMA;
+        const DATA: u32 = 0x400c4 + PBDMA;
+        const INTR_0: u32 = 0x40108 + PBDMA;
+        /// `INTR_0` stays pending until slot 0 holds the NOP, if `method_error`.
+        struct MethodGpu {
+            boot0: u32,
+            intr0: u32,
+            method_error: bool,
+            inst: u32,
+            method: u32,
+            en0: u32,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for MethodGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                let pending = self.intr0 != 0;
+                Ok(match offset {
+                    PMC_BOOT_0 => self.boot0,
+                    PMC_INTR_0 if pending => PMC_BIT_PFIFO,
+                    PMC_INTR_EN_0 => self.en0,
+                    PFIFO_INTR_0 if pending => PFIFO_INTR_0_PBDMA_INTR,
+                    PFIFO_INTR_PBDMA_ID if pending => 1 << 2,
+                    METHOD => self.method,
+                    0x2798 => self.inst, // NV_PFIFO_PBDMA_STATUS_INST(2)
+                    INTR_0 => self.intr0,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    PMC_INTR_EN_SET_0 => self.en0 |= value,
+                    PMC_INTR_EN_CLEAR_0 => self.en0 &= !value,
+                    METHOD => self.method = value,
+                    INTR_0 if !self.method_error || self.method == 0x8040_0008 => {
+                        self.intr0 &= !value;
+                    }
+                    _ => {}
+                }
+                if (0x40000..0x60000).contains(&offset) {
+                    self.writes.push((offset, value));
+                }
+                Ok(())
+            }
+        }
+        struct Sink(bool, u32);
+        impl FatalFaultSink for Sink {
+            fn can_accept(&mut self) -> bool {
+                self.0
+            }
+            fn record(&mut self, _summary: PgraphExceptionSummary, xid_code: u32) {
+                assert_eq!(xid_code, XID_PBDMA_ERROR);
+                self.1 += 1;
+            }
+        }
+        let run = |boot0, intr0, method_error, inst, room| {
+            let mut gpu = MethodGpu {
+                boot0,
+                intr0,
+                method_error,
+                inst,
+                method: 0xa001_0010,
+                en0: PMC_BIT_PFIFO,
+                writes: std::vec::Vec::new(),
+            };
+            let mut sink = Sink(room, 0);
+            let mut out = ServiceOutcome::default();
+            StormGuardedServicer::new(PMC_BIT_PFIFO)
+                .thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+                .unwrap();
+            (gpu.writes, sink.1, out.stuck_mask)
+        };
+        const GV100: u32 = 0x1400_00a1;
+        const GP104: u32 = 0x1340_00a1;
+        const INST: u32 = 0x8000_0abc;
+        // Stock's writes for each interrupt bit: `_nv027740rm`, then `_nv028346rm`.
+        for (boot0, bit) in [
+            (GV100, 0x0010_0000),
+            (GV100, 0x0020_0000),
+            (GV100, 0x0200_0000),
+            (GP104, 0x0020_0000),
+            (GP104, 0x0200_0000),
+        ] {
+            let (writes, xids, stuck) = run(boot0, bit, true, INST, true);
+            let stock = [(METHOD, 0x8040_0008), (DATA, 0), (INTR_0, bit)];
+            assert_eq!(writes, stock, "{boot0:#x} {bit:#x}");
+            assert_eq!((xids, stuck), (1, 0), "{boot0:#x} {bit:#x}");
+        }
+        // Stock leaves slot 0 alone for the other bits, and bit 20 is another error on Pascal.
+        for (boot0, bit) in [(GV100, 0x8), (GV100, 0x0080_0000), (GP104, 0x0010_0000)] {
+            let (writes, _, _) = run(boot0, bit, false, INST, true);
+            assert_eq!(writes, [(INTR_0, bit)], "{boot0:#x} {bit:#x}");
+        }
+        // No channel: stock drops the method for bit 20 only.
+        for bit in [0x0020_0000, 0x0200_0000] {
+            assert_eq!(run(GV100, bit, false, 0, true).0, [(INTR_0, bit)]);
+        }
+        let dropped = [(METHOD, 0x8040_0008), (DATA, 0), (INTR_0, 0x0010_0000)];
+        assert_eq!(run(GV100, 0x0010_0000, true, 0, true).0, dropped);
+        // A failed register read has bits 20 and 25 set, but it says nothing about the method.
+        let (writes, _, _) = run(GV100, 0xbad0_0100, false, INST, true);
+        assert_eq!(writes, [(INTR_0, 0xbad0_0100)]);
+        // No room to record the fault: everything stays as it is for the next pass.
+        assert!(run(GV100, 0x0020_0000, true, INST, false).0.is_empty());
     }
 
     #[test]

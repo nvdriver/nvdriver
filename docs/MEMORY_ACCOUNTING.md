@@ -85,13 +85,16 @@ kernel-side pool was ~11 MiB (llama.cpp-class workload).
 
 ## Legacy pre-GSP path (e.g. Tesla P100, GP100)
 
-`legacy_vram_window(vram_bytes)` (`src/nvidia/src/mmu/vram.rs`)
+`legacy_vram_window(chip, vram_bytes)` (`src/nvidia/src/mmu/vram.rs`)
 applies to Maxwell and Pascal boards and reserves, for boards
 >= 512 MiB:
 
-- `min(total / 8, 512 MiB)` at the top, **including** a 48 MiB top
-  guard inside that window, hosting the downward internal allocator
-  (page tables, dummy page, runlists);
+- `min(total / 8, 512 MiB)` at the top, or the stock reserve where it was
+  measured (`0x04bf_0000` at 6 GiB, from a GP106 P106-090; on a GM107
+  `0x0475_0000` at 8 GiB, `0x03cc_0000` at 4 GiB and `0x0365_0000` at 2 GiB), hosting the downward internal
+  allocator (page tables, dummy page, runlists, GR group contexts) below a
+  top guard that is capped at 48 MiB and shrinks inside the reserve when
+  needed so the internal window stays at least 48 MiB wide;
 - the RM user video heap ends at `video_last` (below the reserved
   region); NVML reports the reserved window size correspondingly.
 
@@ -105,6 +108,19 @@ the same purpose.
 |---|---|---|
 | stock 580.196.07 | 16384 MiB | 115 MiB |
 | nvdriver | 16384 MiB | 512 MiB |
+
+### Physical evidence (GM107: Tesla M10 die and Quadro K1200, bare metal)
+
+CUDA total memory:
+
+| | Tesla M10 (8 GiB a die) | Quadro K1200 (4 GiB) |
+|---|---|---|
+| stock 580.178.04 | 8,515,158,016 B | 4,231,266,304 B |
+| nvdriver before | 8,053,063,680 B | 3,758,096,384 B |
+| nvdriver now | 8,515,158,016 B | 4,231,266,304 B |
+
+On a GeForce GTX 750 Ti (2 GiB), stock 580.178.04 answers `HEAP_SIZE` with 2,090,532,864 B;
+the `total / 8` rule gives 1,879,048,192 B.
 
 Small `vram_limit_mb` / `vram_limit_mb_map` clamps scale the reserved
 region proportionally inside the clamped limit; they never enlarge it.

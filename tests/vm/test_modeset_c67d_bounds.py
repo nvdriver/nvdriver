@@ -7,6 +7,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd
+else:
+    from cc_helper import cc_cmd
+
 SOURCE = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
 
 MOCK = r"""
@@ -67,7 +72,7 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
                              function(source, disabled) if disabled in source else "", cursor, wrapper))
         with tempfile.TemporaryDirectory() as tmp:
             lib = Path(tmp) / "record.so"
-            subprocess.run(["cc", "-shared", "-fPIC", "-Wall", "-Werror", "-x", "c",
+            subprocess.run([*cc_cmd(), "-shared", "-fPIC", "-Wall", "-Werror", "-x", "c",
                             "-", "-o", lib], input=program, text=True, check=True)
             run = ctypes.CDLL(str(lib)).run
             run.argtypes = [ctypes.c_uint32] * 4
@@ -84,3 +89,7 @@ u32 run(unsigned int core, unsigned int width, unsigned int cursor_width, unsign
             for method, expected in [(0x1004, 0x3ffff), (0x1010, 0x120000),
                                      (0x2030, 4), (0x209c, 0), (0, 0)]:
                 self.assertEqual(run(0xc37d, 1920, 0, method), expected)
+
+
+if __name__ == "__main__":
+    unittest.main()

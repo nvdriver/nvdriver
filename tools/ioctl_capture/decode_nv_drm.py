@@ -9,8 +9,8 @@ tools/check_drm_ioctl_abi.py, and the 620 ioctls we do not implement from the 62
 installed. Field offsets and sizes are compiled, never typed: a gcc probe prints them and the
 result is cached in target/ioctl_capture/, keyed by the hashes of the headers it read.
 
-Captures carry no timestamp, only seq (per process) and dur_ns, so each file is printed in seq
-order and several files are not interleaved. Non-DRM records (RM, UVM, NVKMS) are listed under a
+Each file is printed in seq (per process) order, and several files are not interleaved. Newer
+captures also carry t_ns, the call's CLOCK_MONOTONIC start, which this decoder does not use. Non-DRM records (RM, UVM, NVKMS) are listed under a
 generic name with --all. Pointers inside a struct (arrays of handles, points) are shown as
 addresses: the capture does not follow them.
 """
@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import check_drm_ioctl_abi as abi  # noqa: E402
 
 DRM_INCLUDE = Path("/usr/include/drm")
-NV620_HEADER = Path("/usr/src/nvidia-620.73.04/nvidia-drm/nv_drm_common_ioctl.h")
+NV620_HEADER = abi.STOCK_620_DRM_IOCTL_H
 CACHE = abi.ROOT / "target" / "ioctl_capture" / "nv_drm_layout.json"
 DRM_COMMAND_BASE, DRM_COMMAND_END = 0x40, 0xA0
 

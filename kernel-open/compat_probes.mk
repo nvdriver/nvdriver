@@ -27,9 +27,36 @@ endif
 ifeq ($(shell grep -qs 'vma_start_write' $(NV_RS_MM_HEADERS) && echo y),y)
 ccflags-y += -DNV_RS_HAVE_VMA_START_WRITE
 endif
+# dev_pagemap_ops.page_free -> folio_free (6.19, stock conftest NV_PAGEMAP_OPS_HAS_FOLIO_FREE)
+ifeq ($(shell grep -qs 'folio_free' $(srctree)/include/linux/memremap.h && echo y),y)
+ccflags-y += -DNV_RS_PAGEMAP_OPS_HAS_FOLIO_FREE
+endif
+# page_pgmap() (6.14, stock conftest NV_PAGE_PGMAP_PRESENT; before it, page->pgmap)
+ifeq ($(shell grep -qs 'page_pgmap' $(srctree)/include/linux/mmzone.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_PAGE_PGMAP
+endif
+# zone_device_page_init(page, pgmap, order) (6.19, stock conftest NV_ZONE_DEVICE_PAGE_INIT_HAS_PGMAP_AND_ORDER_ARGS); the
+# pattern has no comma, which would end ifeq's first argument
+ifeq ($(shell grep -Eqs 'zone_device_page_init\(struct page \*page[^)]*struct dev_pagemap' $(srctree)/include/linux/memremap.h && echo y),y)
+ccflags-y += -DNV_RS_ZONE_DEVICE_PAGE_INIT_HAS_PGMAP
+endif
+# migrate_device_range() (6.1): part of stock UVM's UVM_IS_CONFIG_HMM() (conftest NV_MIGRATE_DEVICE_RANGE_PRESENT)
+ifeq ($(shell grep -qs 'migrate_device_range' $(srctree)/include/linux/migrate.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_MIGRATE_DEVICE_RANGE
+endif
 # pin_user_pages() lost its `vmas` argument in 6.5 (stock conftest: NV_PIN_USER_PAGES_HAS_ARGS_VMAS)
 ifeq ($(shell grep -A2 'long pin_user_pages.unsigned long start' $(srctree)/include/linux/mm.h 2>/dev/null | grep -q 'vm_area_struct' && echo y),y)
 ccflags-y += -DNV_RS_PIN_USER_PAGES_HAS_VMAS
+endif
+
+# get_user_pages_remote() lost its `vmas` argument in 6.5 (stock conftest: get_user_pages_remote)
+ifeq ($(shell grep -A3 'long get_user_pages_remote.struct mm_struct .mm' $(srctree)/include/linux/mm.h 2>/dev/null | grep -q 'vm_area_struct' && echo y),y)
+ccflags-y += -DNV_RS_GUP_REMOTE_HAS_VMAS
+endif
+
+# pm_runtime_get_if_active() lost its ign_usage_count argument in 6.9 (Ubuntu 6.8 backports that)
+ifeq ($(shell grep -qs 'pm_runtime_get_if_active.struct device .dev, bool' $(srctree)/include/linux/pm_runtime.h && echo y),y)
+ccflags-y += -DNV_RS_PM_GET_IF_ACTIVE_HAS_IGN_USAGE
 endif
 
 # video_is_primary_device() moved to <asm/video.h> in 6.9 (fb_is_primary_device() before)
@@ -51,6 +78,11 @@ endif
 # which PID 1 shares. ga10x_adapter.c's firmware presence check (ga10x_gsp_rm) follows the same root.
 ifeq ($(shell grep -qs 'extern struct fs_struct \*userspace_init_fs;' $(srctree)/include/linux/fs_struct.h && grep -qsw 'userspace_init_fs' $(objtree)/Module.symvers && echo y),y)
 ccflags-y += -DNV_RS_HAVE_USERSPACE_INIT_FS
+endif
+
+# __assign_str() lost its source argument in 6.10 (the TRACE_EVENT helpers in include/trace/stages/)
+ifeq ($(shell grep -qs 'define __assign_str(dst)' $(srctree)/include/trace/stages/stage6_event_callback.h && echo y),y)
+ccflags-y += -DNV_RS_ASSIGN_STR_ONE_ARG
 endif
 
 # class_create() lost its owner argument in 6.4 and class.devnode took a const device in 6.2;
@@ -91,6 +123,9 @@ ccflags-y += -DNV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H
 endif
 ifeq ($(shell test -f $(srctree)/include/drm/drm_client_setup.h && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_CLIENT_SETUP_H
+endif
+ifeq ($(shell test -f $(srctree)/include/drm/clients/drm_fbdev_helper.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DRM_CLIENTS_FBDEV_HELPER_H
 endif
 ifeq ($(shell test -f $(srctree)/include/drm/drm_fbdev_ttm.h && echo y),y)
 ccflags-y += -DNV_RS_HAVE_DRM_FBDEV_TTM_H
@@ -204,6 +239,11 @@ ifeq ($(SRCARCH),x86)
 ifeq ($(shell grep -qs 'int set_pages_array_wc' $(srctree)/arch/x86/include/asm/set_memory.h && grep -qsw 'set_pages_array_wc' $(objtree)/Module.symvers && grep -qs 'bool pat_enabled' $(srctree)/arch/x86/include/asm/memtype.h && grep -qsw 'pat_enabled' $(objtree)/Module.symvers && echo y),y)
 ccflags-y += -DNV_RS_HAVE_PAT_WC_POOL
 endif
+endif
+
+# dma_dev_need_sync() was added to <linux/dma-mapping.h> in 6.10 (dev->dma_skip_sync, later DEV_FLAG_DMA_SKIP_SYNC).
+ifeq ($(shell grep -qsw 'dma_dev_need_sync' $(srctree)/include/linux/dma-mapping.h && echo y),y)
+ccflags-y += -DNV_RS_HAVE_DMA_DEV_NEED_SYNC
 endif
 
 # Reclaimable non-slab kernel page accounting (`NR_KERNEL_MISC_RECLAIMABLE` +

@@ -5,10 +5,14 @@ from __future__ import annotations
 
 import ctypes
 from pathlib import Path
-import shutil
 import subprocess
 import tempfile
 import unittest
+
+if __package__:
+    from .cc_helper import available_cc_cmds
+else:
+    from cc_helper import available_cc_cmds
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 MODESET_SOURCE = REPO_ROOT / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c"
@@ -42,8 +46,8 @@ def extract_function(source: str, signature_prefix: str) -> str:
 
 class TestModeset0x40Nvos02Flags(unittest.TestCase):
     def test_modeset_0x0040_nvos02_flags_and_dyn_bar1_lifecycle(self) -> None:
-        """kms_alloc_memory must pass valid NVOS02 flags accepted by memory::derive_attrs
-        (CLASS_VIDEO, flags) so 0x0040 + nv_rs_modeset_bar1_map handles >= 1080p dumb FBs on
+        """kms_alloc_memory must ask the CLASS_VIDEO constructor for contiguous VIDMEM
+        in `attr` so 0x0040 + nv_rs_modeset_bar1_map handles >= 1080p dumb FBs on
         non-ReBAR hybrid dynamic BAR1, preserves static 1:1 BAR1 on ReBAR GPUs, enforces
         #1272 bar1_unmap-before-RM_FREE ordering on all rollback and free paths, skips freeing
         h_mem while an unconfirmed h_ctx still references it, defensively unmaps zero-phys
@@ -68,11 +72,14 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
 
         funcs = "\n".join(
             [
+                extract_function(source, "static bool kms_rm_free_done("),
                 extract_function(source, "static bool kms_rm_free_confirmed("),
                 extract_function(source, "static void kms_rm_free("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
+                extract_function(source, "static void kms_retain_mem_entry("),
+                extract_function(source, "static void kms_release_retained_mem_list("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static bool kms_bind_fb_ctxdma("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_alloc_memory("),
@@ -112,6 +119,16 @@ typedef int64_t atomic64_t;
 #define NV_KMS_H_FB_MEM_BASE 0x80080U
 #define NV_KMS_H_FB_CTX_BASE 0x80090U
 #define READ_ONCE(x) (x)
+static int kms_fail_calls;
+static u32 kms_fail_rc;
+static int nv_rs_test_kms_fail(int rc, const char *fmt, ...)
+{
+    (void)fmt;
+    kms_fail_calls++;
+    kms_fail_rc = (u32)rc;
+    return rc;
+}
+#define kms_fail(rc, ...) nv_rs_test_kms_fail((rc), __VA_ARGS__)
 #define kzalloc(sz, fl) calloc(1, (sz))
 #define kvcalloc(n, sz, fl) calloc((n), (sz))
 #define kfree free
@@ -139,6 +156,11 @@ static inline void list_del(struct list_head *e) {
     e->prev->next = e->next; e->next->prev = e->prev;
 }
 static inline void list_del_init(struct list_head *e) { list_del(e); INIT_LIST_HEAD(e); }
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (pos = container_of((head)->next, __typeof__(*pos), member), \
+         n = container_of(pos->member.next, __typeof__(*pos), member); \
+         &pos->member != (head); \
+         pos = n, n = container_of(n->member.next, __typeof__(*n), member))
 
 struct ida { u32 used_mask; };
 static int live_ida_slots = 0;
@@ -245,9 +267,11 @@ static int live_rm_mem = 0;
 static int live_rm_ctx = 0;
 static int live_bar1_cookies = 0;
 static int live_vram_tokens = 0;
+static u32 last_vram_free_gpu = 0U;
 static int bar1_map_calls = 0;
 static int vram_alloc_calls = 0;
 static int gsp_reg_calls = 0;
+static bool mock_fail_rm_alloc = false;
 static bool mock_fail_ctx_alloc = false;
 static bool mock_fail_ctx_bind = false;
 static bool mock_bar1_map_zero_phys = false;
@@ -258,7 +282,11 @@ static u32 mock_rm_free_ctx_rc = 0U;
 
 static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *m) { m->bar1_revoked = true; }
 static void kms_release_sysmem_dma(struct nv_rs_kms_mem_entry *e) { (void)e; }
-static void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) { (void)e; }
+static void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) {
+    /* Each entry owns the array; the pages themselves are static. */
+    kvfree(e->mem.pages);
+    e->mem.pages = NULL;
+}
 static void iounmap(void __iomem *p) { (void)p; }
 static void vunmap(void *p) { (void)p; }
 static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {
@@ -276,28 +304,28 @@ static unsigned int get_order(unsigned long size) {
     return order;
 }
 
-/* Faithful model of node.rs -> memory::derive_attrs(CLASS_VIDEO, word(mp, 8))
+/* Faithful model of node.rs -> CLASS_VIDEO, which takes mp's attr as sent,
  * + memory::video_request() (PAGE_2M for >= 2 MiB, PAGE_64K otherwise). */
 static u32 kms_rm_alloc_sized(u32 h_root, u32 h_parent, u32 h_new, u32 h_class,
                               void *params, u32 params_size) {
     u8 *mp = (u8 *)params;
-    u32 owner = 0, flags = 0;
+    u32 owner = 0, flags = 0, attr = 0;
     u64 req_size = 0, page = 65536ULL, granted_size = 0;
     (void)h_root; (void)h_parent; (void)h_new;
     if (h_class != 0x0040U || !mp || params_size < 128U)
         return 0x3aU; /* NV_ERR_INVALID_PARAM_STRUCT */
+    if (mock_fail_rm_alloc)
+        return 0x51U; /* NV_ERR_NO_MEMORY */
     memcpy(&owner, mp + 0x00, 4);
     memcpy(&flags, mp + 0x08, 4);
+    memcpy(&attr, mp + 0x18, 4);
     memcpy(&req_size, mp + 0x40, 8);
     last_alloc_owner = owner;
     last_alloc_flags = flags;
     if (owner == 0U || owner == 0xffffffffU)
         return 0x39U; /* NV_ERR_INVALID_OWNER */
-    /* memory::derive_attrs: (flags >> 12) & 0xf must be 0..=5 (NVOS02_FLAGS_COHERENCY). */
-    if (((flags >> 12) & 0xfU) > 5U)
-        return 0x29U; /* NV_ERR_INVALID_FLAGS */
-    /* Must request contiguous VIDMEM: (flags >> 4) & 0xf == 0. */
-    if (((flags >> 4) & 0xfU) != 0U)
+    /* Must request contiguous VIDMEM: LOCATION 0, PHYSICALITY 2. */
+    if (((attr >> 25) & 0xfU) != 8U)
         return 0x29U;
     if (req_size == 0ULL)
         return 0x1fU;
@@ -415,7 +443,7 @@ static int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 sz, u64 al, u32 fl,
 }
 
 static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) {
-    (void)gpu_id;
+    last_vram_free_gpu = gpu_id;
     if (token != 0ULL)
         live_vram_tokens--;
 }
@@ -569,18 +597,82 @@ int run_tests(void) {
     if (!list_empty(&dev.mem_list) || !list_empty(&dev.retained_mem_list))
         return 37;
 
+    /* 8. A refused free reports its RM status; an object that is already absent is no failure. */
+    kms_fail_calls = 0;
+    mock_rm_free_mem_rc = 0x57U;
+    kms_rm_free(1U, NV_KMS_H_DEVICE, NV_KMS_H_FB_MEM_BASE);
+    if (kms_fail_calls != 0) return 38;
+    mock_rm_free_mem_rc = 0x40U;
+    kms_rm_free(1U, NV_KMS_H_DEVICE, NV_KMS_H_FB_MEM_BASE);
+    mock_rm_free_mem_rc = 0U;
+    if (kms_fail_calls != 1 || kms_fail_rc != 0x40U) return 39;
+
+    /* 9. Video memory of nv_rs_modeset_vram_alloc stays allocated on the retained list while the free of
+     *    its memory object or ctxdma is refused, at the free of the framebuffer (0, 1) and in the rollback of
+     *    its allocation (2, 3). It is freed once the client's free is confirmed. */
+    dev.caps.window_channel_class = 0xc57eU;
+    mock_fail_rm_alloc = true;
+    for (int i = 0; i < 4; i++) {
+        u32 *rc = (i & 1) ? &mock_rm_free_ctx_rc : &mock_rm_free_mem_rc;
+
+        mock_fail_ctx_bind = i >= 2;
+        if (i >= 2)
+            *rc = 0x40U;
+        mem = kms_alloc_memory(&dev, 65536ULL, 0, 0, 0);
+        if ((mem != NULL) != (i < 2)) return 40;
+        *rc = 0x40U;
+        if (mem)
+            kms_free_memory(&dev, mem);
+        *rc = 0U;
+        if (live_vram_tokens != 1 || list_empty(&dev.retained_mem_list)) return 41 + i;
+        /* its handles may still exist in GSP-RM, so the slot they are numbered by stays taken too */
+        if (live_ida_slots != i + 1) return 45;
+        last_vram_free_gpu = 0U;
+        kms_release_retained_mem_list(&dev.retained_mem_list, dev.gpu_id);
+        if (live_vram_tokens != 0 || last_vram_free_gpu != dev.gpu_id) return 46;
+        if (!list_empty(&dev.retained_mem_list) || !list_empty(&dev.mem_list)) return 47;
+    }
+    mock_fail_ctx_bind = false;
+    mock_fail_rm_alloc = false;
+
+    /* 10. A 0x0040 object has no such memory of its own: a refused free leaves nothing on the list. */
+    mem = kms_alloc_memory(&dev, size_1440p, 0, 0, 0);
+    if (!mem || mem->vram_token != 0ULL) return 48;
+    mock_rm_free_mem_rc = 0x40U;
+    kms_free_memory(&dev, mem);
+    mock_rm_free_mem_rc = 0U;
+    if (!list_empty(&dev.retained_mem_list)) return 49;
+
+    /* 11. Requesting compressible=1 must report compressible=0 on all 3 uncompressed paths:
+     *     0x0040 RM VIDMEM, nv_rs_modeset_vram_alloc fallback, and sysmem fallback. */
+    dev.caps.window_channel_class = 0xc57eU;
+    mock_vram_off = 0x10000000ULL;
+    mock_static_bar1_limit = 0x06a00000ULL;
+    mock_fail_rm_alloc = false;
+    mem = kms_alloc_memory(&dev, size_1440p, 1, 1, 0);
+    if (!mem || !mem->is_vidmem || mem->compressible != 0) return 50;
+    kms_free_memory(&dev, mem);
+
+    mock_fail_rm_alloc = true;
+    mem = kms_alloc_memory(&dev, 65536ULL, 1, 1, 0);
+    mock_fail_rm_alloc = false;
+    if (!mem || !mem->is_vidmem || mem->vram_token == 0ULL || mem->compressible != 0) return 51;
+    kms_free_memory(&dev, mem);
+
+    mem = kms_alloc_memory(&dev, 65536ULL, 1, 1, 1U /* NO_SCANOUT -> sysmem */);
+    if (!mem || mem->is_vidmem || mem->compressible != 0) return 52;
+    kms_free_memory(&dev, mem);
+
     return 0;
 }
 """
         )
-        compilers = [c for c in ("gcc", "clang") if shutil.which(c)]
-        self.assertTrue(compilers, "expected gcc or clang")
-        for idx, compiler in enumerate(compilers):
+        for idx, compiler in enumerate(available_cc_cmds()):
             with tempfile.TemporaryDirectory() as tmp:
                 lib_path = Path(tmp) / f"modeset_0x40_dyn_bar1_{idx}.so"
                 subprocess.run(
                     [
-                        compiler,
+                        *compiler,
                         "-shared",
                         "-fPIC",
                         "-Wall",
@@ -599,6 +691,19 @@ int run_tests(void) {
                 lib = ctypes.CDLL(str(lib_path))
                 lib.run_tests.restype = ctypes.c_int
                 self.assertEqual(lib.run_tests(), 0, f"failed with {compiler}")
+
+    def test_gem_alloc_nvkms_writes_back_compressible(self) -> None:
+        drm_source = (REPO_ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c").read_text(encoding="utf-8")
+        alloc_ioctl = extract_function(
+            drm_source, "static int nv_rs_ioctl_gem_alloc_nvkms_memory("
+        )
+        handle_pos = alloc_ioctl.find("ret = drm_gem_handle_create(file_priv, &nv_gem->base, &p->handle);")
+        writeback_pos = alloc_ioctl.find(
+            "p->compressible = nv_gem->kms_mem ? nv_gem->kms_mem->compressible : 0;"
+        )
+        self.assertGreater(handle_pos, 0)
+        self.assertGreater(writeback_pos, handle_pos)
+        self.assertIn("if (ret == 0)", alloc_ioctl[handle_pos:writeback_pos])
 
 
 if __name__ == "__main__":

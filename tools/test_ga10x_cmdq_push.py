@@ -17,6 +17,7 @@ const GSP: u32 = 0x11_0000;
 const GSP_PAGE: u64 = 0x1000;
 const EIO: i32 = -5;
 const E2BIG: i32 = -7;
+const ENODEV: i32 = -19;
 const EINVAL: i32 = -22;
 const EOPNOTSUPP: i32 = -95;
 const ETIMEDOUT: i32 = -110;
@@ -88,6 +89,8 @@ impl G {
         }
     }
 
+    fn lost(&self) -> bool { false }
+
     fn shm_rd32(&self, off: u64) -> u32 {
         let off = off as usize;
         u32::from_le_bytes(self.shm.borrow()[off..off + 4].try_into().unwrap())
@@ -129,6 +132,26 @@ fn timeout_on_full_queue_keeps_cmdq_seq() {
     assert_eq!(g.push(1, &[], 0), Err(ETIMEDOUT));
     g.assert_publication(0, 0);
     assert_eq!(g.cmdq_seq, 7);
+}
+
+#[test]
+fn no_wait_on_full_queue_returns_at_once() {
+    let mut g = G::new();
+    g.shm_wr32(g.queues.cmdq_read_ptr(), 1).unwrap();
+    let start = now_ns();
+    assert_eq!(g.push_with(1, &[], 0, true), Err(ETIMEDOUT));
+    // two clock reads: the one that sets the deadline and this one, none from a wait
+    assert_eq!(now_ns() - start, 800_000_000);
+    g.assert_publication(0, 0);
+    assert_eq!(g.cmdq_seq, 7);
+}
+
+#[test]
+fn no_wait_with_room_publishes() {
+    let mut g = G::new();
+    g.push_with(1, &[], 0, true).unwrap();
+    g.assert_publication(1, 1);
+    assert_eq!(g.cmdq_seq, 8);
 }
 
 #[test]
@@ -224,7 +247,7 @@ def main():
         "@QUEUES@": extract_item(core, r"^pub struct Queues\b"),
         "@IMPL_QUEUES@": extract_item(core, r"^impl Queues\b"),
         "@FW_ERRNO@": extract_item(kernel, r"^fn fw_errno\("),
-        "@PUSH@": extract_item(kernel, r"^[ \t]*fn push\("),
+        "@PUSH@": "\n".join(extract_item(kernel, rf"^[ \t]*fn {name}\(") for name in ("push", "push_with")),
     }.items():
         harness = harness.replace(marker, item)
     if args.emit_only:

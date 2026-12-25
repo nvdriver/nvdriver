@@ -53,7 +53,7 @@ pub enum Lock {
     /// `nv_rs_uvm_cpu_dma_lock`, the CPU DMA table's spinlock.
     CpuDma,
     /// `nv_rs_uvm_vram_pool_lock` (normal `spinlock_t`, process/WQ only, NEVER hardirq): strict leaf spinlock
-    /// protecting `UvmPmmPool`'s free ring, refill flag, and quarantine state (managed plan S5). Never taken under
+    /// protecting `UvmPmmPool`'s free chunks, refill flag, and quarantine state (managed plan S5). Never taken under
     /// `Pt` (`Pt -> CpuDma`-only preserved); may be taken under `RmapiNode` (refill work), `Block` (servicer pop),
     /// `ManagedWrite` (teardown / session stop), or `Producer` (`UvmCh::Invalid` quarantine).
     VramPool,
@@ -540,6 +540,46 @@ pub const PATHS: &[Path] = &[
             Take(Producer),
             Drop(Producer),
             Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "uvm_r620::link (REGISTER_FAULT_BUFFER under the RM API node lock, then the GPU's slot published and \
+               the servicer started under the fault service mutex, #2071 step 2b)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Rpc,
+            // `uvm_kchan::userd_in_video`
+            Take(Producer),
+            Drop(Producer),
+            Take(FaultService),
+            Drop(FaultService),
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "uvm_r620::unlink (the servicer stopped and the slot withdrawn under the fault service mutex, then \
+               UNREGISTER_FAULT_BUFFER under the RM API node lock alone, #2071 step 2b)",
+        servicer: false,
+        steps: &[
+            Take(RmapiNode),
+            Take(FaultService),
+            Drop(FaultService),
+            Rpc,
+            Drop(RmapiNode),
+        ],
+    },
+    Path {
+        name: "fault poll worker, R620 pass without the RM API node lock (nv_rs_uvm_service_r620: nv_rs_uvm_lock only \
+               tried, then uvm_r620::poll_without_rm_lock under the fault service mutex, #2071 step 2b)",
+        servicer: false,
+        steps: &[
+            TryTake(Uvm),
+            Take(FaultService),
+            Push,
+            Push,
+            Drop(FaultService),
+            Drop(Uvm),
         ],
     },
     // ---- managed plan S7: hardware fault-buffer interrupt delivery (`uvm_r620_fault_irq=1`) ----

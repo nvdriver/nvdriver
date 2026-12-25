@@ -114,6 +114,14 @@ mod firmware_pack {
 }
 
 mod nv_rs_core {
+    pub mod profile {
+        pub struct DriverProfile;
+        pub fn current() -> DriverProfile { DriverProfile }
+        impl DriverProfile {
+            // every `BootId` here is a GA100, which no GMCAPI profile boots
+            pub fn boots(&self, _: &super::gpu::chip_arch::BootId) -> bool { false }
+        }
+    }
     pub mod rmapi {
         pub mod client {
             pub fn is_auto_driver_version() -> bool {
@@ -558,6 +566,7 @@ const P178: &str = "nvidia/580.178.04/gsp_ga10x.bin";
 const P196: &str = "nvidia/580.196.07/gsp_ga10x.bin";
 
 mod attach {
+    use super::nv_rs_core::gpu::chip_arch::BootId;
     use core::cell::Cell;
     use super::{c_void, fw, nv_rs_core, DmaError, Family as GspFirmwareChipFamily, Heap,
                 EINVAL, EIO, EOPNOTSUPP, GSP_PAGE};

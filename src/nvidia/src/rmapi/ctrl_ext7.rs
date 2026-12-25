@@ -245,8 +245,6 @@ pub const CMD_DEV_1104: u32 = 0x0080_1104;
 pub const CMD_DEV_1304: u32 = 0x0080_1304;
 /// `_nv022178rm` (80 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_DEV_1306: u32 = 0x0080_1306;
-/// `_nv022195rm` (16 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
-pub const CMD_DEV_170F: u32 = 0x0080_170f;
 /// `_nv022197rm` (4 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_DEV_1711: u32 = 0x0080_1711;
 /// `_nv022196rm` (4 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
@@ -318,6 +316,7 @@ pub const CMD_SUBDEV_0309: u32 = 0x2080_0309;
 /// `_nv057620rm` (24 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_030A: u32 = 0x2080_030a;
 /// `_nv058662rm` (16 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
+/// TIMER_SCHEDULE is refused: stock divergence SD-72.
 pub const CMD_SUBDEV_0401: u32 = 0x2080_0401;
 /// `_nv058661rm` (8 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_0403: u32 = 0x2080_0403;
@@ -431,7 +430,7 @@ pub const CMD_SUBDEV_900B: u32 = 0x2080_900b;
 pub const CMD_SUBDEV_900F: u32 = 0x2080_900f;
 /// `_nv057577rm` (12 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_9011: u32 = 0x2080_9011;
-/// `_nv057526rm` (2052 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
+/// `_nv057526rm` (2052 B): not supported here. GV100 answers it in `gv100_clock_steps`.
 pub const CMD_SUBDEV_901A: u32 = 0x2080_901a;
 /// `_nv057521rm` (804 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_902A: u32 = 0x2080_902a;
@@ -441,7 +440,8 @@ pub const CMD_SUBDEV_902B: u32 = 0x2080_902b;
 pub const CMD_SUBDEV_902C: u32 = 0x2080_902c;
 /// `_nv057527rm` (28 B): GV100 REA-verified [T5_GV100_REA] (`st0=0x56`).
 pub const CMD_SUBDEV_9032: u32 = 0x2080_9032;
-/// `_nv057543rm` (4808 B): GV100 REA-verified [T4_GV100_GW] (`st0=0x40`).
+/// `_nv057543rm` (4808 B): 0x40 without a log buffer [T4_GV100_GW]. Maxwell and GP102 to GP108
+/// answer from [`super::clock_log::ClockLog`] before this table is asked.
 pub const CMD_SUBDEV_9040: u32 = 0x2080_9040;
 /// `_nv057528rm` (520 B): GV100 REA-verified [T4_GV100_GW] (`st0=0x0`).
 pub const CMD_SUBDEV_9067: u32 = 0x2080_9067;
@@ -1016,7 +1016,8 @@ fn subdev_0303(params: &mut [u8]) -> NvStatus {
     }
 }
 
-/// `0x20801108` (`_nv057760rm`): writes `u32@0 = 0xffffffff, u32@4 = 0`, returns `OK`.
+/// `0x20801108` without a channel table (`gpu.rs` answers it on the chips without GSP-RM):
+/// writes `u32@0 = 0xffffffff, u32@4 = 0`, returns `OK`.
 #[inline(never)]
 fn subdev_1108(params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
@@ -1477,7 +1478,6 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         CMD_SUBDEV_01E6 => subdev_01e6(params),
         CMD_SUBDEV_01E8 => subdev_01e8(params),
         CMD_SUBDEV_0303 => subdev_0303(params),
-        CMD_SUBDEV_0403 => zero_and_return(params, 8, status::OK),
         CMD_SUBDEV_0404 => subdev_0404(params),
         CMD_SUBDEV_0407 => subdev_0407(params),
         CMD_SUBDEV_0803 | CMD_SUBDEV_080E => subdev_0803_080e(params),
@@ -1522,10 +1522,10 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
         | CMD_ROOT_0A03 | CMD_ROOT_0C02 | CMD_ROOT_0C03 | CMD_ROOT_0C04 | CMD_ROOT_0C05
         | CMD_ROOT_0D02 | CMD_ROOT_0D03 | CMD_ROOT_0D05 | CMD_ROOT_0D07 | CMD_ROOT_0D08
         | CMD_ROOT_3D02 | CMD_ROOT_3D06 | CMD_ROOT_3D08 | CMD_ROOT_3D0A | CMD_ROOT_3D0B
-        | CMD_ROOT_3D0C | CMD_DEV_0104 | CMD_DEV_0296 | CMD_DEV_1304 | CMD_DEV_170F
-        | CMD_DEV_1711 | CMD_DEV_1712 | CMD_DEV_1801 | CMD_DEV_1802 | CMD_DEV_1809
-        | CMD_DEV_180C | CMD_DEV_180E | CMD_DEV_180F | CMD_DEV_1812 | CMD_DEV_1816
-        | CMD_DEV_9907 | CMD_SUBDEV_0122 | CMD_SUBDEV_0174 | CMD_SUBDEV_0175 | CMD_SUBDEV_0177
+        | CMD_ROOT_3D0C | CMD_DEV_0104 | CMD_DEV_0296 | CMD_DEV_1304 | CMD_DEV_1711
+        | CMD_DEV_1712 | CMD_DEV_1801 | CMD_DEV_1802 | CMD_DEV_1809 | CMD_DEV_180C
+        | CMD_DEV_180E | CMD_DEV_180F | CMD_DEV_1812 | CMD_DEV_1816 | CMD_DEV_9907
+        | CMD_SUBDEV_0122 | CMD_SUBDEV_0174 | CMD_SUBDEV_0175 | CMD_SUBDEV_0177
         | CMD_SUBDEV_0198 | CMD_SUBDEV_01A9 | CMD_SUBDEV_01AE | CMD_SUBDEV_01E9
         | CMD_SUBDEV_0309 | CMD_SUBDEV_030A | CMD_SUBDEV_0401 | CMD_SUBDEV_0A28
         | CMD_SUBDEV_0A3E | CMD_SUBDEV_1102 | CMD_SUBDEV_110C | CMD_SUBDEV_1111

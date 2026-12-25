@@ -115,6 +115,20 @@ pub const fn clamp_safe_volt_uv(uv: u32) -> u32 {
     }
 }
 
+/// The voltage the card applies for an explicit `v100_p0_volt_uv`: the next multiple of
+/// [`VOLT_STEP_UV`]. The PMU rounds a requested voltage up to a whole PWM count (measured on a
+/// Tesla V100: 808,000 and 812,000 uV both give duty `0x52` = 812,500 uV), so the PWM
+/// can never show a target between two counts. `0` (automatic) stays `0`.
+#[inline]
+pub const fn override_volt_uv(uv: u32) -> u32 {
+    let capped = if uv > MAX_SAFE_VOLT_UV {
+        MAX_SAFE_VOLT_UV
+    } else {
+        uv
+    };
+    capped.next_multiple_of(VOLT_STEP_UV)
+}
+
 /// Calibrated GV100 (Tesla V100-SXM2) target LOGIC rail voltage (uV) for a given GPC NDIV
 /// under rigid open-loop `SW_OVERRIDE_NDIV` (no hardware NAFLL ADC/LUT `di/dt` droop
 /// scaling), anchored to live stock `580.196.07` (`0x2080b202`) V/F telemetry and validated
@@ -515,7 +529,8 @@ pub struct PmuVoltInitResult {
     pub volt_ambig_or_changed: bool,
     /// Last voltage confirmed by the PMU (`measured_boot_uv`, updated only after a
     /// `VOLT_SET_VOLTAGE` RPC returns `NvStatus::OK`), or `None` if no live PMU
-    /// reading was obtained. Safe to publish to live hwmon telemetry.
+    /// reading was obtained or a later SET was published without being confirmed: the
+    /// rail may then have moved. Safe to publish to live hwmon telemetry.
     pub verified_uv: Option<u32>,
     /// Upper-bound rail voltage estimate for rollback/recovery (`cur_uv.max(last_submitted_uv)`
     /// when any `VOLT_SET_VOLTAGE` RPC was published to the FBQ, else `boot_uv`).
@@ -547,7 +562,8 @@ pub const fn build_pmu_volt_init_result(
     let raised = volt_loaded && has_boot && set_st == 0 && pwm_increased;
     let volt_ambig_or_changed =
         volt_loaded && has_boot && (set_submitted || cur_uv > boot_uv || pwm_increased);
-    let verified_uv = if volt_loaded && has_boot {
+    let unconfirmed_set = set_submitted && last_submitted_uv > cur_uv;
+    let verified_uv = if volt_loaded && has_boot && !unconfirmed_set {
         Some(cur_uv)
     } else {
         None
@@ -568,22 +584,6 @@ pub const fn build_pmu_volt_init_result(
         rollback_uv,
         orig_uv: boot_uv,
         loaded: volt_loaded,
-    }
-}
-
-/// Chooses the voltage (in µV) safe to publish to live hwmon telemetry at startup:
-/// always prefer a live PMU-verified reading; otherwise publish nominal `BOOT_VOLT_UV`
-/// only when no pending rollback estimate is active (leaving hwmon untouched if a
-/// pending recovery record exists so an unverified rollback estimate is never reported).
-#[inline]
-pub const fn startup_hwmon_volt_uv(
-    verified_uv: Option<u32>,
-    has_pending_volt: bool,
-) -> Option<u32> {
-    match verified_uv {
-        Some(uv) => Some(uv),
-        None if has_pending_volt => None,
-        None => Some(BOOT_VOLT_UV),
     }
 }
 
@@ -1088,8 +1088,32 @@ pub fn write_therm_device_grp_hdr(buf: &mut [u8; THERM_DEVICE_HDR_BYTES], obj_ma
 /// Serializes GV100 `RM_PMU_THERM_THERM_DEVICE_GPU_BOARDOBJ_SET` (`0x20` bytes,
 /// PMU `0x08cee` -> `0x08dcb` -> `0x08dc5` -> `0x08d7a`: internal GPU TSENSE, type `0x01`).
 pub fn write_therm_device_gpu_entry(buf: &mut [u8; THERM_DEVICE_ENTRY_BYTES]) {
+    write_therm_device_entry(buf, 0x01, 0);
+}
+
+fn write_therm_device_entry(buf: &mut [u8; THERM_DEVICE_ENTRY_BYTES], class: u8, selector: u8) {
     le::idx::zero(buf);
-    buf[0x00] = 0x01; // NV2080_CTRL_THERMAL_THERM_DEVICE_CLASS_GPU
+    buf[0x00] = class;
+    buf[0x06] = selector;
+}
+
+/// Encodes a default GV100 THERM_DEVICE descriptor for a caller-admitted device.
+/// `class` is the RM THERM_DEVICE class, and the selector is the admitted
+/// MAX6649 device selector or GPC SCI site selector. Combined GPC and combined HBM2
+/// have no selector. An unsupported class or mismatched selector leaves `buf` untouched.
+pub fn write_gv100_therm_device_default_entry(
+    buf: &mut [u8; THERM_DEVICE_ENTRY_BYTES],
+    class: u8,
+    selector: Option<u8>,
+) -> Option<()> {
+    // _nv018080rm writes the class; _nv016187rm and _nv016191rm add the selector.
+    let selector = match (class, selector) {
+        (0x02 | 0x10, Some(value)) => value,
+        (0x03 | 0x11, None) => 0,
+        _ => return None,
+    };
+    write_therm_device_entry(buf, class, selector);
+    Some(())
 }
 
 /// Serializes the GV100 `THERM_CHANNEL` BOARDOBJGRP header (`0x30` bytes, PMU `0x08e5a`).
@@ -1100,18 +1124,150 @@ pub fn write_therm_channel_grp_hdr(buf: &mut [u8; THERM_CHANNEL_HDR_BYTES], obj_
     buf[0x00] = 0x02; // RM_PMU_BOARDOBJGRP_TYPE_E255 (required by PMU 0x08ea8)
 }
 
-/// Serializes GV100 `RM_PMU_THERM_THERM_CHANNEL_DEVICE_BOARDOBJ_SET` (`0x30` bytes,
-/// PMU `0x08def` -> `0x08ec2` -> `0x08e0c`), binding the channel to `therm_dev_idx`
-/// provider 0 (raw internal GPU TSENSE via `0x02de1`).
+/// Signed SFXP8.8 values from a GV100 VBIOS Thermal Adjustment row (`_nv000261rm`).
+#[derive(Clone, Copy)]
+pub struct ThermChannelCalibration {
+    pub scaling: i16,
+    pub offset_sw: i16,
+}
+
+impl ThermChannelCalibration {
+    /// Stock `_nv016161rm` (`0xa779c2..0xa77a25`) rounds by the sign of the
+    /// low 32-bit product when bit 7 is set, then adds the signed offset.
+    fn scale_bound(self, temp: i32) -> i32 {
+        let product = temp.wrapping_mul(i32::from(self.scaling));
+        let mut scaled = product >> 8;
+        if product & 0x80 != 0 {
+            scaled += if product < 0 { -1 } else { 1 };
+        }
+        scaled + i32::from(self.offset_sw)
+    }
+}
+
+#[derive(Default)]
+struct ThermChannelDeviceRow {
+    scaling_enabled: bool,
+    scaling: i16,
+    offset_sw: i16,
+    range_valid: bool,
+    min_temp: i32,
+    max_temp: i32,
+    channel_type: u8,
+    device: u8,
+    provider: u8,
+}
+
+impl ThermChannelDeviceRow {
+    // _nv018080rm writes the class. _nv058885rm writes the common state and
+    // _nv016153rm writes the device/provider pair. The auxiliary state at
+    // +0x14/+0x15/+0x18 is zero for these default-state GV100 rows.
+    fn write(self, buf: &mut [u8; THERM_CHANNEL_ENTRY_BYTES]) {
+        le::idx::zero(buf);
+        buf[0x00] = 0x01; // NV2080_CTRL_THERMAL_THERM_CHANNEL_CLASS_DEVICE
+        buf[0x04] = u8::from(self.scaling_enabled);
+        le::set::u16(buf, 0x06, self.scaling as u16);
+        le::set::u16(buf, 0x08, self.offset_sw as u16);
+        buf[0x0a] = u8::from(self.range_valid);
+        le::set::u32(buf, 0x0c, self.min_temp as u32);
+        le::set::u32(buf, 0x10, self.max_temp as u32);
+        buf[0x1c] = self.channel_type;
+        buf[0x24] = self.device;
+        buf[0x25] = self.provider;
+    }
+}
+
+/// Serializes an initialized GV100 internal GPU thermal channel for device 0.
+/// The caller supplies the resolved channel type, GPU provider and optional
+/// calibration. Absent calibration uses stock unity scaling with scaling disabled.
+/// Stock `_nv016161rm` obtains the provider's range before applying calibration.
+/// Returns `None` for provider indices 10 or greater and leaves `buf` untouched.
+pub fn write_therm_channel_device_entry_calibrated(
+    buf: &mut [u8; THERM_CHANNEL_ENTRY_BYTES],
+    channel_type: u8,
+    provider: u8,
+    calibration: Option<ThermChannelCalibration>,
+) -> Option<()> {
+    write_gv100_therm_channel_device_entry_calibrated(
+        buf,
+        channel_type,
+        0,
+        Gv100ThermDeviceClass::Gpu,
+        provider,
+        calibration,
+    )
+}
+
+/// THERM_DEVICE classes with verified GV100 provider ranges.
+#[derive(Clone, Copy)]
+pub enum Gv100ThermDeviceClass {
+    Gpu,
+    I2cMax6649,
+    GpuGpcCombined,
+    GpuGpcSci,
+    Hbm2Combined,
+}
+
+impl Gv100ThermDeviceClass {
+    pub(crate) fn provider_bounds(self, provider: u8) -> Option<(i32, i32)> {
+        use Gv100ThermDeviceClass::*;
+        // _nv016161rm validates the device's provider range before applying calibration.
+        // Bounds come from _nv059295rm, _nv059287rm, _nv059289rm and _nv045169rm.
+        Some(match (self, provider) {
+            (Gpu, 0 | 1 | 4..=9) | (I2cMax6649, 0 | 1) => (-40 << 8, 150 << 8),
+            (Gpu, 2 | 3) => (-256 << 8, 0xfff8),
+            (GpuGpcCombined, 0) => (-256 << 8, 255 << 8),
+            (GpuGpcSci | Hbm2Combined, 0) => (0, 127 << 8),
+            _ => return None,
+        })
+    }
+}
+
+/// Encodes one initialized GV100 channel row with zero auxiliary state.
+/// The caller has already admitted the device and resolved its E32 slot,
+/// THERM_DEVICE class, channel type and optional calibration.
+/// An out-of-range slot or provider returns `None` with the row untouched.
+pub fn write_gv100_therm_channel_device_entry_calibrated(
+    buf: &mut [u8; THERM_CHANNEL_ENTRY_BYTES],
+    channel_type: u8,
+    device: u8,
+    class: Gv100ThermDeviceClass,
+    provider: u8,
+    calibration: Option<ThermChannelCalibration>,
+) -> Option<()> {
+    if u32::from(device) >= u32::BITS {
+        return None;
+    }
+    let (min_temp, max_temp) = class.provider_bounds(provider)?;
+    let adjustment = calibration.unwrap_or(ThermChannelCalibration {
+        scaling: 0x0100,
+        offset_sw: 0,
+    });
+    ThermChannelDeviceRow {
+        scaling_enabled: calibration.is_some(),
+        scaling: adjustment.scaling,
+        offset_sw: adjustment.offset_sw,
+        range_valid: true,
+        min_temp: adjustment.scale_bound(min_temp),
+        max_temp: adjustment.scale_bound(max_temp),
+        channel_type,
+        device,
+        provider,
+    }
+    .write(buf);
+    Some(())
+}
+
+/// Serializes the legacy startup TSENSE row for `therm_dev_idx`, provider 0.
 pub fn write_therm_channel_device_entry(
     buf: &mut [u8; THERM_CHANNEL_ENTRY_BYTES],
     therm_dev_idx: u8,
 ) {
-    le::idx::zero(buf);
-    buf[0x00] = 0x01; // NV2080_CTRL_THERMAL_THERM_CHANNEL_CLASS_DEVICE
-    le::set::u32(buf, 0x10, 125 << 8); // maxTemp = 125.0 C (FXPS24.8)
-    buf[0x24] = therm_dev_idx; // thermDevIdx (PMU 0x08ed2)
-    buf[0x25] = 0x00; // thermDevProvIdx = GPU_PROV_TSENSE (PMU 0x08ef2)
+    ThermChannelDeviceRow {
+        max_temp: 125 << 8,
+        device: therm_dev_idx,
+        ..ThermChannelDeviceRow::default()
+    }
+    .write(buf);
 }
 
 /// Serializes the minimal GV100 `VOLT_DEVICE` BOARDOBJGRP header (`0x10` bytes) for PWM VID0.
@@ -1185,10 +1341,10 @@ pub fn write_volt_rail_logic_entry(buf: &mut [u8; VOLT_RAIL_ENTRY_BYTES], boot_u
     le::set::u16(buf, 0x0a, 0xffff); // ovLimitVfeEquIdx
     le::set::u16(buf, 0x0c, 0xffff); // vminLimitVfeEquIdx
     le::set::u16(buf, 0x0e, 0xffff); // voltMarginLimitVfeEquIdx
-    buf[0x10] = 0x00; // voltDevIdxDefault = 0 ([obj + 0x09])
-    buf[0x11] = 0x00; // voltDevIdxBoot = 0 ([obj + 0x0b], looked up by VOLT_LOAD 0x24d34)
+    buf[0x10] = 0x00; // leakagePwrEquIdx = 0 ([obj + 0x09])
+    buf[0x11] = 0x00; // voltDevIdxDefault = 0 ([obj + 0x0b], looked up by VOLT_LOAD 0x24d34)
     buf[0x12] = 0xff; // voltDevIdxIpcVmin = INVALID ([obj + 0x0c])
-    buf[0x13] = 0xff; // leakagePwrEquIdx = INVALID ([obj + 0x0a])
+    buf[0x13] = 0xff; // dynamicPwrEquIdx = 0xff sentinel ([obj + 0x0a])
                       // _nv060754rm (`0x9cebf4..0x9cec40`) + PMU `voltRailConstruct_0x25b92` (`0x25c1d`):
                       // +0x14 clkDomainsProgMask = 0, +0x18 voltDevMask = bit 0 (imported into [pRail+0x10]),
                       // +0x1c clkDomainsMask = 0, +0x20..+0x38 voltDeltauV[6] = 0.
@@ -2105,6 +2261,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn override_is_rounded_up_to_a_whole_pwm_count() {
+        for (requested, applied) in [
+            (0, 0),
+            (800_000, 800_000),
+            (800_001, 806_250),
+            (806_250, 806_250),
+            (808_000, 812_500),
+            (812_000, 812_500),
+            (812_500, 812_500),
+            (1_049_999, MAX_SAFE_VOLT_UV),
+            (MAX_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV),
+            (u32::MAX, MAX_SAFE_VOLT_UV),
+        ] {
+            assert_eq!(override_volt_uv(requested), applied, "{requested}");
+        }
+    }
+
+    #[test]
     fn voltage_clamps_and_vf_curve_are_safe() {
         assert_eq!(clamp_safe_volt_uv(500_000), MIN_SAFE_VOLT_UV);
         assert_eq!(clamp_safe_volt_uv(1_500_000), MAX_SAFE_VOLT_UV);
@@ -2338,30 +2512,22 @@ mod tests {
         );
         assert!(!outcome.raised);
         assert!(outcome.volt_ambig_or_changed);
-        assert_eq!(outcome.verified_uv, Some(830_000));
+        assert_eq!(outcome.verified_uv, None);
         assert_eq!(outcome.rollback_uv, 855_000);
         assert_eq!(outcome.orig_uv, 830_000);
         assert!(outcome.loaded);
-        assert_eq!(
-            startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
-            Some(830_000)
-        );
     }
 
     #[test]
-    fn later_set_timeout_publishes_last_verified_step_and_retains_submitted_for_recovery() {
+    fn later_set_timeout_publishes_no_voltage_and_retains_submitted_for_recovery() {
         // Step 1 (855 mV) returned OK -> `cur_uv = 855_000`; Step 2 (880 mV) timed out
         // after publication -> `last_submitted_uv = 880_000`.
         let outcome =
             build_pmu_volt_init_result(true, Some(830_000), 855_000, 880_000, true, 0x29, true);
         assert!(!outcome.raised);
         assert!(outcome.volt_ambig_or_changed);
-        assert_eq!(outcome.verified_uv, Some(855_000));
+        assert_eq!(outcome.verified_uv, None);
         assert_eq!(outcome.rollback_uv, 880_000);
-        assert_eq!(
-            startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
-            Some(855_000)
-        );
     }
 
     #[test]
@@ -2372,17 +2538,12 @@ mod tests {
         assert!(outcome.volt_ambig_or_changed);
         assert_eq!(outcome.verified_uv, Some(900_000));
         assert_eq!(outcome.rollback_uv, 900_000);
-        assert_eq!(
-            startup_hwmon_volt_uv(outcome.verified_uv, outcome.volt_ambig_or_changed),
-            Some(900_000)
-        );
     }
 
     #[test]
-    fn inherited_pending_rollback_without_live_read_does_not_publish_estimate() {
-        // Without a verified PMU read on this startup pass, an inherited pending
-        // rollback keeps hwmon untouched (`None`) instead of publishing the
-        // retained rollback estimate or clobbering with `BOOT_VOLT_UV`.
+    fn a_startup_without_a_live_reading_verifies_no_voltage() {
+        // hwmon then shows what the rail PWM is set to, neither `BOOT_VOLT_UV` nor the
+        // rollback estimate of an earlier load.
         let failed_load = build_pmu_volt_init_result(
             false,
             None,
@@ -2393,13 +2554,8 @@ mod tests {
             false,
         );
         assert_eq!(failed_load.verified_uv, None);
-        assert_eq!(startup_hwmon_volt_uv(failed_load.verified_uv, true), None);
-        assert_eq!(
-            startup_hwmon_volt_uv(failed_load.verified_uv, false),
-            Some(BOOT_VOLT_UV)
-        );
-        assert_eq!(startup_hwmon_volt_uv(None, true), None);
-        assert_eq!(startup_hwmon_volt_uv(None, false), Some(BOOT_VOLT_UV));
+        assert_eq!(failed_load.rollback_uv, BOOT_VOLT_UV);
+        assert!(!failed_load.raised);
     }
 
     #[test]
@@ -2447,18 +2603,191 @@ mod tests {
         assert_eq!(le::u16(&tc_hdr, 0x04), THERM_CHANNEL_SLOTS as u16);
         assert_eq!(le::u32(&tc_hdr, 0x08), 0x0000_ffff);
 
-        let mut tc_ent = [0u8; THERM_CHANNEL_ENTRY_BYTES];
-        write_therm_channel_device_entry(&mut tc_ent, 0);
-        assert_eq!(tc_ent[0x00], 0x01);
-        assert_eq!(le::u32(&tc_ent, 0x10), 125 << 8);
-        assert_eq!(tc_ent[0x24], 0x00);
-        assert_eq!(tc_ent[0x25], 0x00);
+        let mut tc_ent = [0xa5; THERM_CHANNEL_ENTRY_BYTES];
+        let mut expected = [0; THERM_CHANNEL_ENTRY_BYTES];
+        expected[0x00] = 1;
+        expected[0x11] = 125;
+        expected[0x24] = 3;
+        write_therm_channel_device_entry(&mut tc_ent, 3);
+        assert_eq!(tc_ent, expected);
 
         let tc_rpc = build_unit_boardobjgrp_rpc(UNIT_THERM, CLASS_THERM_CHANNEL, false);
         assert_eq!(tc_rpc[1], UNIT_THERM);
         assert_eq!(tc_rpc[0x10], CLASS_THERM_CHANNEL);
         assert_eq!(tc_rpc[0x11], 0x00);
     }
+
+    #[test]
+    fn default_therm_device_entry_checks_class_and_selector_before_writing() {
+        let mut buf = [0xa5; THERM_DEVICE_ENTRY_BYTES];
+        for (class, selector) in [
+            (0x02, None),
+            (0x10, None),
+            (0x03, Some(0)),
+            (0x11, Some(0)),
+            (0x01, None),
+            (0x12, Some(0)),
+            (0x70, Some(0)),
+        ] {
+            assert_eq!(
+                write_gv100_therm_device_default_entry(&mut buf, class, selector),
+                None
+            );
+            assert_eq!(buf, [0xa5; THERM_DEVICE_ENTRY_BYTES]);
+        }
+    }
+
+    #[test]
+    fn default_therm_device_entry_encodes_admitted_classes() {
+        for (class, selector, expected_selector) in [
+            (0x02, Some(0), 0),
+            (0x02, Some(5), 5),
+            (0x10, Some(0), 0),
+            (0x10, Some(3), 3),
+            (0x03, None, 0),
+            (0x11, None, 0),
+        ] {
+            let mut buf = [0xa5; THERM_DEVICE_ENTRY_BYTES];
+            let mut expected = [0; THERM_DEVICE_ENTRY_BYTES];
+            expected[0] = class;
+            expected[6] = expected_selector;
+            assert_eq!(
+                write_gv100_therm_device_default_entry(&mut buf, class, selector),
+                Some(()),
+                "class {class:#04x}, selector {selector:?}",
+            );
+            assert_eq!(buf, expected, "class {class:#04x}, selector {selector:?}");
+        }
+    }
+
+    #[test]
+    fn therm_channel_bound_scaling_uses_stock_product_rounding() {
+        for (temp, scaling, offset_sw, expected) in [
+            (1, 0x7f, 0, 0),
+            (1, 0x80, 0, 1),
+            (1, -0x80, 0, -2),
+            (-1, 0x7f, 0, -2),
+            (-1, 0x80, 0, -2),
+            (-1, 0x81, 0, -1),
+            (i32::MAX, 256, -128, -129),
+        ] {
+            let adjustment = ThermChannelCalibration { scaling, offset_sw };
+            assert_eq!(adjustment.scale_bound(temp), expected);
+        }
+    }
+
+    #[test]
+    fn calibrated_therm_channel_device_row_distinguishes_present_adjustment() {
+        let mut buf = [0x5a; THERM_CHANNEL_ENTRY_BYTES];
+        let mut expected = [0; THERM_CHANNEL_ENTRY_BYTES];
+        expected[0x00] = 1;
+        expected[0x07] = 1;
+        expected[0x0a] = 1;
+        expected[0x0c..0x10].copy_from_slice(&(-40i32 << 8).to_le_bytes());
+        expected[0x10..0x14].copy_from_slice(&(150i32 << 8).to_le_bytes());
+        expected[0x1c] = 1;
+        expected[0x25] = 6;
+        write_therm_channel_device_entry_calibrated(&mut buf, 1, 6, None).unwrap();
+        assert_eq!(buf, expected);
+
+        expected[0x04] = 1;
+        write_therm_channel_device_entry_calibrated(
+            &mut buf,
+            1,
+            6,
+            Some(ThermChannelCalibration {
+                scaling: 0x0100,
+                offset_sw: 0,
+            }),
+        )
+        .unwrap();
+        assert_eq!(buf, expected);
+
+        expected[0x06] = 2;
+        expected[0x08..0x0a].copy_from_slice(&(-128i16).to_le_bytes());
+        expected[0x0c..0x10].copy_from_slice(&(-10_448i32).to_le_bytes());
+        expected[0x10..0x14].copy_from_slice(&38_572i32.to_le_bytes());
+        write_therm_channel_device_entry_calibrated(
+            &mut buf,
+            1,
+            6,
+            Some(ThermChannelCalibration {
+                scaling: 0x0102,
+                offset_sw: -128,
+            }),
+        )
+        .unwrap();
+        assert_eq!(buf, expected);
+
+        expected[0x04] = 0;
+        expected[0x06] = 0;
+        expected[0x08..0x0a].copy_from_slice(&[0, 0]);
+        expected[0x0c..0x10].copy_from_slice(&(-256i32 << 8).to_le_bytes());
+        expected[0x10..0x14].copy_from_slice(&0xfff8u32.to_le_bytes());
+        for provider in [2, 3] {
+            expected[0x25] = provider;
+            write_therm_channel_device_entry_calibrated(&mut buf, 1, provider, None).unwrap();
+            assert_eq!(buf, expected);
+        }
+
+        let mut untouched = [0xa5; THERM_CHANNEL_ENTRY_BYTES];
+        for provider in [10, u8::MAX] {
+            assert_eq!(
+                write_therm_channel_device_entry_calibrated(&mut untouched, 1, provider, None),
+                None
+            );
+            assert_eq!(untouched, [0xa5; THERM_CHANNEL_ENTRY_BYTES]);
+        }
+    }
+    #[test]
+    fn calibrated_therm_channel_checks_additional_device_classes() {
+        use Gv100ThermDeviceClass::*;
+        for (class, device, channel_type, min, max, provider_count) in [
+            (I2cMax6649, 1, 0, -40i32, 150i32, 2),
+            (GpuGpcCombined, 9, 0, -256, 255, 1),
+            (GpuGpcSci, 11, 3, 0, 127, 1),
+            (Hbm2Combined, 31, 3, 0, 127, 1),
+        ] {
+            for provider in 0..provider_count {
+                let mut actual = [0xa5; THERM_CHANNEL_ENTRY_BYTES];
+                let mut expected = [0; THERM_CHANNEL_ENTRY_BYTES];
+                expected[0] = 1;
+                expected[7] = 1;
+                expected[0x0a] = 1;
+                expected[0x0c..0x10].copy_from_slice(&(min << 8).to_le_bytes());
+                expected[0x10..0x14].copy_from_slice(&(max << 8).to_le_bytes());
+                expected[0x1c] = channel_type;
+                expected[0x24] = device;
+                expected[0x25] = provider;
+                write_gv100_therm_channel_device_entry_calibrated(
+                    &mut actual,
+                    channel_type,
+                    device,
+                    class,
+                    provider,
+                    None,
+                )
+                .unwrap();
+                assert_eq!(actual, expected);
+            }
+            for (device, provider) in [(device, provider_count), (device, u8::MAX), (32, 0)] {
+                let mut actual = [0xa5; THERM_CHANNEL_ENTRY_BYTES];
+                assert_eq!(
+                    write_gv100_therm_channel_device_entry_calibrated(
+                        &mut actual,
+                        channel_type,
+                        device,
+                        class,
+                        provider,
+                        None,
+                    ),
+                    None
+                );
+                assert_eq!(actual, [0xa5; THERM_CHANNEL_ENTRY_BYTES]);
+            }
+        }
+    }
+
     #[test]
     fn volt_ceiling_reduces_ndiv_and_rejects_undervolted_request() {
         // Explicit NDIV 0 (boot clocks untouched) bypasses the positive-NDIV search.

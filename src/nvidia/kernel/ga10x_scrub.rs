@@ -19,6 +19,8 @@ use crate::ga10x_objects::{self as objs, SysPool};
 use nv_rs_core::gpu::ga10x_gsp as fw;
 use nv_rs_core::gpu::gv100_ce_scrub::{self as ce, MAX_PUSH_DWORDS};
 
+pub(crate) mod sleep_copy;
+
 const STATE_UNINIT: u8 = 0;
 const STATE_ACTIVE: u8 = 1;
 const STATE_FAILED: u8 = 2;
@@ -127,6 +129,11 @@ pub(crate) struct CeScrubber {
 }
 
 impl CeScrubber {
+    /// The instance block and USERD.
+    pub(crate) fn sleep_pages(&self) -> (u64, u64) {
+        (self.inst_pa, self.userd_pa)
+    }
+
     /// Releases the coherent ring DMA buffer after `gsp.fini()` confirms GSP-RM and falcons
     /// are stopped (covers the rare case where an earlier `rm_free` failed during runtime).
     #[inline(never)]
@@ -264,6 +271,24 @@ fn retire(g: &mut Ga10xGpu) -> bool {
     clean
 }
 
+/// Writes `put` to the channel's `GP_PUT` (USERD) after its GPFIFO entry, as stock `channelFillGpFifo` does
+/// (580.178.04 `channel_utils.c:523-531`, 620.85.02 `:519-527`): one `MEM_WR32` through the CPU's persistent BAR1
+/// mapping of the video-memory USERD (`_memUtilsMapUserd_GM107`) and `osFlushCpuWriteCombineBuffer`, with no read
+/// back and no FB flush. Each read over Thunderbolt costs about 3 us, and this runs on every video-memory free. Done so
+/// on Turing, Ampere and Ada only: before a BAR0 doorbell 580.178.04 also flushes video memory on Hopper and later
+/// (`kbusFlushPcieForBar0Doorbell_GH100`, `channel_utils.c:537`; a stub on the earlier chips). Those chips, and a
+/// USERD page outside the BAR1 window, go through the BAR0 window with a read back and an FB flush:
+/// stock divergence SD-160.
+fn publish_gp_put(g: &mut Ga10xGpu, put: u32) -> Result<(), i32> {
+    let at = g.scrub.userd_pa + USERD_GPPUT_OFF;
+    if g.mem.flush_mode == fw::SysmembarFlush::LegacyUflush && g.mem.wc_wr32(at, put) {
+        return Ok(());
+    }
+    g.mem.try_wr32(at, put)?;
+    let _ = g.mem.try_rd32(at)?;
+    g.fb_flush()
+}
+
 /// Submits `dwords` already encoded in `SCRUB_PB_WORDS` and rings `VF_DOORBELL`.
 /// Does not wait. Records `seq` as [`CeScrubber::last_submit`] after the doorbell.
 #[inline(never)]
@@ -306,10 +331,10 @@ fn submit_push(g: &mut Ga10xGpu, dwords: usize, seq: u32) -> Result<(), i32> {
     fence(Ordering::SeqCst);
 
     let next_put = (g.scrub.gp_put + 1) & (GPFIFO_ENTRIES - 1);
-    g.mem
-        .try_wr32(g.scrub.userd_pa + USERD_GPPUT_OFF, next_put)?;
-    let _ = g.mem.try_rd32(g.scrub.userd_pa + USERD_GPPUT_OFF)?;
-    g.fb_flush()?;
+    publish_gp_put(g, next_put)?;
+    // `kfifoUpdateUsermodeDoorbell` flushes the write-combine buffer again before the doorbell write (620.85.02
+    // `kernel_fifo.c:4187`).
+    fence(Ordering::SeqCst);
     g.mem.regs.try_wr(VF_DOORBELL, g.scrub.work_token)?;
     g.scrub.gp_put = next_put;
     g.scrub.last_submit = seq;
@@ -387,6 +412,26 @@ fn drain_for(g: &mut Ga10xGpu, chunks: u32) -> Result<(), i32> {
     wait_seq(g, target, SCRUB_TIMEOUT_US)
 }
 
+/// The channel's zeroed USERD page: in the BAR1 window when it has room, where [`publish_gp_put`] writes `GP_PUT` as
+/// stock does through its BAR1 mapping of USERD; elsewhere in the area otherwise, said once in the log, and `GP_PUT`
+/// then goes through the BAR0 window (stock divergence SD-160).
+#[inline(never)]
+fn alloc_userd(g: &mut Ga10xGpu) -> Option<u64> {
+    if let Some(pa) = g.mem.alloc_pt() {
+        return Some(pa);
+    }
+    let pa = g.mem.alloc(0x1000, 0x1000)?;
+    ga10x_gsp::note(
+        g.pci,
+        b"CE scrubber USERD outside the BAR1 window, GP_PUT goes through BAR0 (USERD)\0",
+        pa,
+        0,
+        0,
+        0,
+    );
+    Some(pa)
+}
+
 #[inline(never)]
 fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     let (chan_class, copy_class) = g.scrub_ce_classes().ok_or(EINVAL)?;
@@ -411,7 +456,7 @@ fn init_inner(g: &mut Ga10xGpu) -> Result<(), i32> {
     g.scrub.work_token = objs::work_submit_token_for(g, runlist, chid);
 
     g.scrub.inst_pa = g.mem.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
-    g.scrub.userd_pa = g.mem.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+    g.scrub.userd_pa = alloc_userd(g).ok_or(ENOMEM)?;
     g.scrub.mthd_pa = g.sys.alloc(mthd_size)?;
     g.scrub.mthd_size = mthd_size;
 
@@ -554,6 +599,16 @@ fn ensure_init(g: &mut Ga10xGpu) {
     }
 }
 
+/// Encodes one pipelined physical VRAM zero-fill push into `SCRUB_PB_WORDS` with the Turing+
+/// scrubber policy (`disable_plc = true`, `use_16b = true`). Stock 580.178.04 `_scrubMemory`
+/// (`kernel/gpu/mem_mgr/mem_scrub.c:1084`) asks for the same pipelined memset; see
+/// [`ce::encode_phys_memset_zero_push_pipelined`] for the completion rule and its evidence.
+fn encode_scrub_push(_g: &mut Ga10xGpu, phys: u64, bytes: u64, seq: u32) -> Option<(usize, u64)> {
+    // SAFETY: Caller holds exclusive `&mut Ga10xGpu` under the RM API lock, serializing `SCRUB_PB_WORDS`.
+    let words = unsafe { &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS) };
+    ce::encode_phys_memset_zero_push_pipelined(phys, bytes, SCRUB_SEM_VA, seq, true, true, words)
+}
+
 /// Zeroes `[phys, phys + bytes)` of physical VRAM using the hardware CE scrubber when available,
 /// falling back to `Ga10xMem::zero` (BAR1 / PRAMIN) if the CE scrubber is unavailable or
 /// `SCRUB_CLIENT` is confirmed stopped. Fails closed (`Err(ETIMEDOUT)`) only if `SCRUB_CLIENT`
@@ -592,11 +647,7 @@ pub(crate) fn zero_vram(g: &mut Ga10xGpu, phys: u64, bytes: u64) -> Result<(), i
     let mut rem = bytes;
     while rem > 0 {
         let seq = g.scrub.last_submit.wrapping_add(1).max(1);
-        let encoded = unsafe {
-            let words = &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS);
-            ce::encode_phys_memset_zero_push(cur, rem, SCRUB_SEM_VA, seq, true, true, words)
-        };
-        let Some((dwords, covered)) = encoded else {
+        let Some((dwords, covered)) = encode_scrub_push(g, cur, rem, seq) else {
             return g.mem.zero(cur, rem);
         };
         if dwords == 0 || covered == 0 {
@@ -799,11 +850,7 @@ pub(crate) fn submit_range(g: &mut Ga10xGpu, base: u64, bytes: u64) -> Result<()
     let mut n = 0usize;
     while rem > 0 {
         let seq = g.scrub.last_submit.wrapping_add(1).max(1);
-        let encoded = unsafe {
-            let words = &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS);
-            ce::encode_phys_memset_zero_push(cur, rem, SCRUB_SEM_VA, seq, true, true, words)
-        };
-        let Some((dwords, covered)) = encoded else {
+        let Some((dwords, covered)) = encode_scrub_push(g, cur, rem, seq) else {
             unsafe { *core::ptr::addr_of_mut!(NOTED_LEN) = 0 };
             let _ = retire(g);
             return Err(EINVAL);
@@ -962,6 +1009,40 @@ pub(crate) fn teardown(g: &mut Ga10xGpu) -> ScrubDown {
 mod tests {
     use super::*;
     use core::ffi::c_void;
+
+    #[test]
+    fn encode_scrub_push_writes_pipelined_fused_sem_to_scratch_buffer() {
+        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+            crate::ga10x::with_test_control_gpu(0x0007_00a1, gsp, || {
+                let g = crate::ga10x::get(0x0007_00a1).unwrap();
+                // Single-chunk 2 MiB scrub: 17 dwords, final LAUNCH_DMA fuses PIPELINED + FLUSH + SEM + DISABLE_PLC.
+                let (dwords, covered) =
+                    encode_scrub_push(g, 0x2_0000_0000, 0x20_0000, 7).expect("encode 2 MiB");
+                assert_eq!((dwords, covered), (17, 0x20_0000));
+                // SAFETY: `g` holds exclusive `&mut Ga10xGpu` under the test GPU lock, matching `encode_scrub_push`.
+                let snap = unsafe { (&(*core::ptr::addr_of!(SCRUB_PB_WORDS)))[..dwords].to_vec() };
+                assert_eq!(
+                    snap[16],
+                    ce::LAUNCH_DMA_PHYS_MEMSET_PIPELINED_SEM_SYS | ce::LAUNCH_DMA_DISABLE_PLC
+                );
+
+                // Multi-chunk 1 GiB (2 x 512 MiB) scrub: intermediate chunk has no flush/sem, final fuses both.
+                let (dwords2, covered2) =
+                    encode_scrub_push(g, 0x2_0000_0000, 0x4000_0000, 8).expect("encode 1 GiB");
+                assert_eq!((dwords2, covered2), (24, 0x4000_0000));
+                // SAFETY: same exclusive test-GPU serialization as above.
+                let snap2 = unsafe { (&(*core::ptr::addr_of!(SCRUB_PB_WORDS)))[..dwords2].to_vec() };
+                assert_eq!(
+                    snap2[12],
+                    ce::LAUNCH_DMA_PHYS_MEMSET_PIPELINED | ce::LAUNCH_DMA_DISABLE_PLC
+                );
+                assert_eq!(
+                    snap2[23],
+                    ce::LAUNCH_DMA_PHYS_MEMSET_PIPELINED_SEM_SYS | ce::LAUNCH_DMA_DISABLE_PLC
+                );
+            });
+        });
+    }
 
     #[cfg(test)]
     static SCRUB_FIXTURE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -1447,4 +1528,154 @@ mod tests {
         });
         assert_eq!(unsafe { fixture_pci_close(dma_pci) }, 0);
     }
+
+    // The kernel-unit fixture (`tests/kernel-unit/ffi.c`) for the tests below.
+    unsafe extern "C" {
+        fn fixture_pci_create() -> *mut c_void;
+        fn fixture_pci_close(pci: *mut c_void) -> i32;
+        fn fixture_gsp_regs(on: bool);
+    }
+
+    use crate::ga10x_mem::fixture_log::accesses;
+
+    /// Each submit's bus accesses after the pushbuffer and GPFIFO entry (system memory, not on the bus): on Ampere with
+    /// USERD in the BAR1 window, `GP_PUT` through the window and the doorbell, nothing read (stock
+    /// `channelFillGpFifo`); with USERD outside it, the BAR0 window with a read back and an FB flush (SD-160); on
+    /// Hopper and later the same BAR0 path, which flushes before the doorbell.
+    #[test]
+    fn submit_push_bus_accesses() {
+        let _fixture_guard = SCRUB_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct RegsReset;
+        impl Drop for RegsReset {
+            fn drop(&mut self) {
+                // SAFETY: a fixture switch without arguments.
+                unsafe { fixture_gsp_regs(false) };
+            }
+        }
+        const W: u8 = b'W';
+        const R: u8 = b'R';
+        const BW: u8 = b'w';
+        const BR: u8 = b'r';
+        let gpu = 0x7777_00f4u32;
+        // SAFETY: a fresh fixture PCI handle, closed at the end of the test.
+        let dma_pci = unsafe { fixture_pci_create() };
+        assert!(!dma_pci.is_null());
+        let _reset = RegsReset;
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = crate::ga10x::get(gpu).expect("test gpu");
+                g.sys.open(dma_pci, 0x1000).expect("open test syspool");
+                g.sys
+                    .alloc_dma_buf(&mut g.scrub.ring, RING_BYTES)
+                    .expect("alloc test scrub ring");
+                // A 64 KiB area at 16 MiB; USERD is its fourth page.
+                let mut map = [0u64; 1];
+                let floor = 0x0100_0000u64;
+                g.mem.test_set_pool(floor, 16, map.as_mut_ptr());
+                g.scrub.userd_pa = floor + 0x3000;
+                g.scrub.work_token = 0x0002_0005;
+                let gp_put_at = PRAMIN_TEST + 0x308c;
+                let dwords = {
+                    // SAFETY: the test holds the GPU as the RM API lock would, so it alone uses the scratch.
+                    let words = unsafe { &mut *core::ptr::addr_of_mut!(SCRUB_PB_WORDS) };
+                    ce::encode_init_push_class(0xc7b5, SCRUB_SEM_VA, 1, words).expect("encode")
+                };
+
+                // Ampere, USERD in the BAR1 window: one write there, then the doorbell.
+                g.mem.flush_mode = fw::SysmembarFlush::LegacyUflush;
+                g.mem.test_set_pt_window(Some(floor));
+                g.scrub.gp_put = 7;
+                // SAFETY: a fixture switch without arguments.
+                unsafe { fixture_gsp_regs(true) };
+                submit_push(g, dwords, 8).expect("submit through BAR1");
+                assert_eq!(accesses(), [(W, 0x308c, 8), (BW, u64::from(VF_DOORBELL), 0x0002_0005)]);
+                assert_eq!((g.scrub.gp_put, g.scrub.last_submit), (8, 8));
+
+                // Ampere, no window: through the BAR0 window, read back, FB flush, doorbell.
+                g.mem.test_set_pt_window(None);
+                // SAFETY: as above.
+                unsafe { fixture_gsp_regs(true) };
+                submit_push(g, dwords, 9).expect("submit through BAR0");
+                assert_eq!(
+                    accesses(),
+                    [
+                        (BR, 0x1700, 0),
+                        (BW, 0x1700, 0x100),
+                        (BR, 0x1700, 0x100),
+                        (BW, gp_put_at, 9),
+                        (BR, 0x1700, 0x100),
+                        (BR, gp_put_at, 9),
+                        (BW, u64::from(fw::UFLUSH_FB_FLUSH), 1),
+                        (BR, u64::from(fw::UFLUSH_FB_FLUSH), 0),
+                        (BW, u64::from(VF_DOORBELL), 0x0002_0005),
+                    ]
+                );
+
+                // Hopper and later, even with the window: the BAR0 path and its flush before the doorbell.
+                g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+                g.mem.test_set_pt_window(Some(floor));
+                // SAFETY: as above.
+                unsafe { fixture_gsp_regs(true) };
+                submit_push(g, dwords, 10).expect("submit on Hopper");
+                let log = accesses();
+                assert!(!log.iter().any(|a| a.0 == W), "{log:x?}");
+                let put = log.iter().position(|a| *a == (BW, gp_put_at, 10)).expect("GP_PUT through BAR0");
+                let drain = log.iter().position(|a| a.0 == R).expect("BAR1 drained");
+                let flush = log
+                    .iter()
+                    .position(|a| a.0 == BR && a.1 == u64::from(fw::XAL_UFLUSH_FB_FLUSH))
+                    .expect("FB flush");
+                assert!(put < drain && drain < flush, "{log:x?}");
+                assert_eq!(log.last(), Some(&(BW, u64::from(VF_DOORBELL), 0x0002_0005)));
+
+                g.mem.test_set_pt_window(None);
+                g.mem.test_set_pool(0, 0, core::ptr::null_mut());
+                g.sys.free_dma_buf(&mut g.scrub.ring);
+                assert!(g.sys.close());
+            });
+        });
+        // SAFETY: `dma_pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(dma_pci) }, 0);
+    }
+
+    /// USERD goes to the BAR1 window, from its top, while the window has a free page, and below it otherwise.
+    #[test]
+    fn userd_goes_to_the_bar1_window() {
+        let _fixture_guard = SCRUB_FIXTURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let gpu = 0x7777_00f5u32;
+        // SAFETY: a fresh fixture PCI handle, closed at the end of the test.
+        let pci = unsafe { fixture_pci_create() };
+        assert!(!pci.is_null());
+        crate::ga10x_gsp::with_test_running_no_send_transport(|gsp| {
+            crate::ga10x::with_test_control_gpu(gpu, gsp, || {
+                let g = crate::ga10x::get(gpu).expect("test gpu");
+                g.sys.open(pci, 0x1000).expect("open test syspool");
+                g.mem
+                    .init_zero_fb_sized(
+                        core::ptr::null_mut(),
+                        fw::StaticInfo::default(),
+                        false,
+                        false,
+                        &mut g.sys,
+                        1 << 20,
+                    )
+                    .expect("init test area");
+                let (floor, top) = (g.mem.int_floor, g.mem.int_floor + (1 << 20));
+                g.mem.test_set_pt_window(Some(top - 0x2000));
+                assert_eq!(alloc_userd(g), Some(top - 0x1000));
+                assert_eq!(alloc_userd(g), Some(top - 0x2000));
+                assert_eq!(alloc_userd(g), Some(floor), "the window is full");
+                g.mem.test_set_pt_window(None);
+                assert_eq!(alloc_userd(g), Some(floor + 0x1000), "no window");
+                g.mem.fini();
+                g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
+                assert!(g.sys.close());
+            });
+        });
+        // SAFETY: `pci` came from `fixture_pci_create` above and is closed once.
+        assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
+    }
+
+    /// `NV_PRAMIN`, the BAR0 window into video memory.
+    const PRAMIN_TEST: u64 = 0x70_0000;
 }

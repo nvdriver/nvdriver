@@ -86,6 +86,28 @@ impl BootId {
             (Some(ArchFamily::Blackwell2), 0xb | 0xc)
         )
     }
+
+    /// Whether the chip can have MIG at all: the chips for which stock starts with `PDB_PROP_GPU_MIG_SUPPORTED` true
+    /// (`g_gpu_nvoc.c` of 580.178.04: GA100, GH100, GB100, GB102, GB10B, GB110, GB112, GB202, GB203; 620.73.04 adds
+    /// GR100 and GR102). On every other chip the property is false from the start and nothing sets it, so MIG does not
+    /// exist there. On these GSP-RM has the last word (`ga10x_gsp::StaticInfo::mig_supported`). `true` for a chip of an
+    /// unknown family.
+    pub const fn may_have_mig(&self) -> bool {
+        match self.arch_family() {
+            Some(ArchFamily::Ampere) => self.implementation == 0,
+            Some(ArchFamily::Blackwell2) => matches!(self.implementation, 0x2 | 0x3),
+            Some(ArchFamily::Hopper | ArchFamily::Blackwell1 | ArchFamily::Rubin) | None => true,
+            Some(
+                ArchFamily::Kepler
+                | ArchFamily::Maxwell1
+                | ArchFamily::Maxwell2
+                | ArchFamily::Pascal
+                | ArchFamily::Volta
+                | ArchFamily::Turing
+                | ArchFamily::Ada,
+            ) => false,
+        }
+    }
 }
 
 /// GPU architecture families supported by `nvdriver` (Kepler–Blackwell + 620.70.06 Rubin).
@@ -660,6 +682,37 @@ pub struct ChipProfile {
     /// GSP-RM capability from `_nv031458rm` (`hardware::firmware_capability`).
     pub gsp_supported: bool,
     pub gsp_default: bool,
+}
+
+impl ChipProfile {
+    /// GA100 (`boot42_impl == 0`): LibOS2 / TU falcons, no VBIOS FRTS.
+    pub const fn is_ga100(self) -> bool {
+        matches!(self.family, ArchFamily::Ampere) && self.boot42_impl == 0
+    }
+
+    /// Blackwell Tegra: Blackwell1 `boot42_impl == 0xb`, or Blackwell2 `0xb`/`0xc`
+    /// (GB20B/GB20C). Zero non-WPR / PMU reserved.
+    pub const fn is_gb_tegra(self) -> bool {
+        (matches!(self.family, ArchFamily::Blackwell1) && self.boot42_impl == 0xb)
+            || (matches!(self.family, ArchFamily::Blackwell2)
+                && matches!(self.boot42_impl, 0xb | 0xc))
+    }
+
+    /// LibOS2 OS carveout + min (Turing and GA100).
+    pub const fn libos2(self) -> bool {
+        matches!(self.family, ArchFamily::Turing) || self.is_ga100()
+    }
+
+    /// GH100+ base RM size (`fwHeapParamBaseSize` Hopper+ arm).
+    pub const fn hopper_plus(self) -> bool {
+        matches!(
+            self.family,
+            ArchFamily::Hopper
+                | ArchFamily::Blackwell1
+                | ArchFamily::Blackwell2
+                | ArchFamily::Rubin
+        )
+    }
 }
 
 /// Exact `_nv000100rm` GPFIFO channel class recognition for NVIDIA 580.178.04.
@@ -1870,6 +1923,23 @@ mod tests {
                 (0x1720_00a1, 0x1720_00a1),       // GA102
             ] {
                 assert!(BootId::decode(boot0, boot42).allows_pcie_flr());
+            }
+        }
+
+        /// The ChipHal list of `PDB_PROP_GPU_MIG_SUPPORTED` (`g_gpu_nvoc.c`) against the chip ids of `nv_arch.h`.
+        #[test]
+        fn mig_chips_are_the_ones_of_the_stock_hal_list() {
+            let chip = |id: u32| BootId::decode(0, id << 20).may_have_mig();
+            for id in [
+                0x170, 0x180, 0x1a0, 0x1a2, 0x1a3, 0x1a4, 0x1ab, 0x1b2, 0x1b3, 0x1c0, 0x1c2,
+            ] {
+                assert!(chip(id), "{id:#x}");
+            }
+            for id in [
+                0x140, 0x162, 0x164, 0x166, 0x167, 0x168, 0x172, 0x173, 0x174, 0x176, 0x177, 0x192,
+                0x193, 0x194, 0x196, 0x197, 0x1b5, 0x1b6, 0x1b7, 0x1bb, 0x1bc,
+            ] {
+                assert!(!chip(id), "{id:#x}");
             }
         }
     }
