@@ -664,6 +664,11 @@ pub const fn legacy_vram_window(chip: ChipId, vram_bytes: u64) -> (u64, u64, u64
     (cursor, floor, floor.saturating_sub(1))
 }
 
+pub fn gp107_signed_shadow(fb_bytes: u64, runtime_floor: u64) -> Result<Option<u64>, i32> {
+    let shadow = fb_bytes.checked_sub(0x0800_0000).ok_or(-19)?;
+    Ok((shadow > runtime_floor).then_some(shadow))
+}
+
 #[test]
 fn ph400_cstatus_decode_matches_r580_cold_post_and_pre_devinit_observation() {
     use crate::gpu::chip_arch::ArchFamily;
@@ -704,9 +709,8 @@ pub const fn legacy_requires_physical_probe(
 ) -> bool {
     use crate::gpu::legacy_hal::chip::ChipId;
     chip.is_kepler()
-        || matches!(chip, ChipId::Gp100)
+        || matches!(chip, ChipId::Gp100 | ChipId::Gp102)
         || (matches!(chip, ChipId::Gm204) && pci_device == TESLA_M60_PCI_DEVICE)
-        || (matches!(chip, ChipId::Gp102) && pci_device == TESLA_P40_PCI_DEVICE)
 }
 
 /// The framebuffer size a legacy board starts with, or `-EIO` when no usable size was measured.
@@ -812,10 +816,16 @@ fn the_diagnostic_mode_goes_on_without_a_size_except_on_the_gated_boards() {
     let (m60, p40) = (TESLA_M60_PCI_DEVICE, TESLA_P40_PCI_DEVICE);
     for measured in [None, Some(0), Some(128 << 20)] {
         let stages = |chip, dev| legacy_runtime_capacity(chip, dev, measured, 0, false);
-        for (chip, dev) in [(Gk107, 0x0ffd), (Gp100, 0x15f8), (Gm204, m60), (Gp102, p40)] {
+        for (chip, dev) in [
+            (Gk107, 0x0ffd),
+            (Gp100, 0x15f8),
+            (Gm204, m60),
+            (Gp102, p40),
+            (Gp102, 0x1b06),
+        ] {
             assert_eq!(stages(chip, dev), Err(-5), "{chip:?}");
         }
-        for (chip, dev) in [(Gm204, 0x13c2), (Gp102, 0x1b06), (Gp107, 0x1c81)] {
+        for (chip, dev) in [(Gm204, 0x13c2), (Gp107, 0x1c81)] {
             assert_eq!(stages(chip, dev), Ok(None), "{chip:?}");
         }
     }
@@ -1160,6 +1170,39 @@ impl<'a, const N: usize> Heap<'a, N> {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn gp107_signed_shadow_one_gib_uses_legacy_before_scrub() {
+        let fb_bytes = 1u64 << 30;
+        let (_, runtime_floor, _) = legacy_vram_window(ChipId::Gp107, fb_bytes);
+        assert_eq!(gp107_signed_shadow(fb_bytes, runtime_floor), Ok(None));
+
+        // Cargo does not compile this kernel glue; pin its admission-before-scrub ordering.
+        let glue = include_str!("../../kernel/adapter_start.rs");
+        let signed = glue.split("fn try_gp107_signed_runtime(").nth(1).unwrap();
+        let fit = signed.find("gp107_signed_shadow(").unwrap();
+        let fallback = signed[fit..].find("return Ok(false)").unwrap() + fit;
+        let scrub = signed.find("scrub_protected_video(").unwrap();
+        assert!(
+            fallback < scrub,
+            "legacy fallback must precede the scrubber request"
+        );
+    }
+
+    #[test]
+    fn gp107_signed_shadow_fit_boundaries() {
+        let fb_bytes = 2u64 << 30;
+        let (_, runtime_floor, _) = legacy_vram_window(ChipId::Gp107, fb_bytes);
+        let shadow = fb_bytes - 0x0800_0000;
+        assert_eq!(
+            gp107_signed_shadow(fb_bytes, runtime_floor),
+            Ok(Some(shadow))
+        );
+        assert_eq!(gp107_signed_shadow(fb_bytes, shadow), Ok(None));
+        assert_eq!(gp107_signed_shadow(fb_bytes, shadow + 1), Ok(None));
+        assert_eq!(gp107_signed_shadow(fb_bytes, shadow - 1), Ok(Some(shadow)));
+        assert_eq!(gp107_signed_shadow(0, 0), Err(-19));
+    }
+
     extern crate std;
     use super::*;
     #[test]
@@ -2287,5 +2330,27 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn gp107_insufficient_vram_note_is_the_size_after_the_vram_limit_cap() {
+        // 4 GiB detected with vram_limit_mb=512 is the note value 0x200.
+        let detected = 4u64 << 30;
+        let effective = clamp_vram_bytes(detected, 512);
+        assert_eq!(effective >> 20, 0x200);
+        assert!(effective < detected);
+        // A zero cap means no cap. A logged zero is still an empty probe.
+        assert_eq!(clamp_vram_bytes(detected, 0), detected);
+        assert_eq!(clamp_vram_bytes(0, 512), 0);
+
+        let docs = include_str!("../../../../docs/INSTALL.md");
+        let at = docs.find("bringup note 4c470026").expect("vram note");
+        let para = &docs[at..at + 800];
+        assert!(
+            para.contains("usable VRAM in MiB after the driver's VRAM cap"),
+            "{para}"
+        );
+        assert!(para.contains("Check the `vram_limit_mb` setting"), "{para}");
+        assert!(!para.contains("detected usable VRAM"), "{para}");
     }
 }

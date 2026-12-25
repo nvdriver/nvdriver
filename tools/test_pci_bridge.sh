@@ -16,12 +16,15 @@ cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I src/nvidia/kernel src
 python3 tools/test_bar_resources.py
 python3 tests/offline/test_rmapi_workqueues.py
 python3 tests/offline/test_rmapi_attach_registers.py
+python3 tests/offline/test_gp107_diagnostic_open_pm.py
 cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -DCONFIG_VIDEO=1 -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-video"
 "$TASK_OUT/rebar-fixture-video"
 cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-vga"
 "$TASK_OUT/rebar-fixture-vga"
 cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I src/nvidia/kernel tests/pci-mock/relaxed_ordering_fixture.c -o "$TASK_OUT/relaxed-ordering-fixture"
 "$TASK_OUT/relaxed-ordering-fixture"
+cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I src/nvidia/kernel tests/pci-mock/irq_freeze_fixture.c -o "$TASK_OUT/irq-freeze-fixture"
+"$TASK_OUT/irq-freeze-fixture"
 cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I kernel-open/nvidia tests/platform-mock/platform_fixture.c -o "$TASK_OUT/platform-fixture"
 "$TASK_OUT/platform-fixture"
 # hwmon_adapter.c freshness and source-dating semantics, with and without CONFIG_HWMON

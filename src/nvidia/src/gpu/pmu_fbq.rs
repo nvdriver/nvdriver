@@ -1,4 +1,4 @@
-//! GV100 PMU command and message transport over queues in the PMU surface.
+//! Light-secure PMU command and message transport over framebuffer queues.
 //!
 //! After the light-secure start the PMU and the driver exchange fixed-size
 //! elements that live in the surface the driver allocated (framebuffer
@@ -9,6 +9,10 @@
 //! | HPQ   | 0       | head 0x10a800          | 16 x 0x800 | 0x200          |
 //! | LPQ   | 1       | head 0x10a804          | 16 x 0x800 | 0x8200         |
 //! | MSGQ  | 2       | head 0x10a4c8, tail 0x10a4cc | 16 x 0x40 | 0x10200  |
+//!
+//! The table gives the GV100 register offsets. NVIDIA's GP107 driver selects command
+//! heads 0x10a4a0 and 0x10a4a4 from Falcon queue information populated by
+//! _nv052061rm. Both chips use the same surface layout and message registers.
 //!
 //! Original functions reproduced: the transport's message function
 //! _nv052433rm (INIT branch with _nv051847rm and _nv052416rm; reply branch
@@ -99,6 +103,8 @@ pub const HPQ_HEAD: u32 = 0x10_a800;
 pub const LPQ_HEAD: u32 = 0x10_a804;
 pub const GP10X_HPQ_HEAD: u32 = 0x10_a4a0;
 pub const GP10X_LPQ_HEAD: u32 = 0x10_a4a4;
+pub const GP107_HPQ_HEAD: u32 = 0x10_a4a0;
+pub const GP107_LPQ_HEAD: u32 = 0x10_a4a4;
 pub const MSGQ_HEAD: u32 = 0x10_a4c8;
 pub const MSGQ_TAIL: u32 = 0x10_a4cc;
 pub const INIT_MESSAGE_BYTES: usize = 0x3c;
@@ -111,6 +117,8 @@ pub const MESSAGE_BYTES_LIMIT: u8 = 0x30;
 pub const REQUEST_OFFSET: u32 = 0x14;
 pub const REQUEST_BYTES_LIMIT: usize = 0x7f0;
 pub const SEQUENCES: u8 = 64;
+/// Half of the cancelled-sequence table, so each array field initialises
+/// directly instead of through a 128-byte memcpy.
 pub const REPLY_CHECK_LINE: u32 = 0x3d7;
 /// The post's wait for a free command element (_nv052441rm -> _nv055424rm).
 pub const QUEUE_CHECK_LINE: u32 = 0x4ea;
@@ -118,6 +126,20 @@ pub const QUEUE_CHECK_LINE: u32 = 0x4ea;
 pub const MEMORY_CHECK_LINE: u32 = 0xc3;
 /// Preset of the request's status word.
 pub const STATUS_PRESET: u8 = 0x1b;
+/// Outstanding asynchronous requests tracked at once.  Stock's request table
+/// has one entry per sequence; the LPWR load and the clock-client updates
+/// keep at most a few in flight before the next synchronous handshake.
+/// A fifth outstanding async request is refused with `NO_MEMORY` before
+/// publication (stock divergence SD-269).
+const ASYNC_SLOTS: usize = 4;
+/// Packing of an `async_slots` entry: bits 25..32 hold `sequence + 1`
+/// (zero marks a free slot), bit 24 selects the low-priority queue, bits
+/// 20..24 the ring index and bits 0..16 the command-heap offset.
+const ASYNC_SEQUENCE_SHIFT: u32 = 25;
+const ASYNC_SEQUENCE_MASK: u32 = 0x7f;
+const ASYNC_LOW_QUEUE: u32 = 1 << 24;
+const ASYNC_INDEX_SHIFT: u32 = 20;
+const ASYNC_INDEX_MASK: u32 = 0xf;
 
 pub const TIMEOUT: NvStatus = NvStatus(0x65);
 pub const STATE_IN_USE: NvStatus = NvStatus::STATE_IN_USE;
@@ -146,6 +168,7 @@ pub enum Queue {
 }
 
 impl Queue {
+    /// The default GV100 register. A live transport uses its selected layout.
     pub const fn head(self) -> u32 {
         match self {
             Self::High => HPQ_HEAD,
@@ -522,6 +545,26 @@ pub fn command_element(
     Some((element, heap_bytes))
 }
 
+/// GP107 without clock policy only registers WPR, boots LS Falcons and detaches.
+pub fn is_bootstrap_command(request: &[u8]) -> bool {
+    use super::pmu_unload::{detach_request, FUNCTION_DETACH, UNIT_MANAGEMENT};
+
+    // execute_with_scratch presets the status before staging the command.
+    fn accepts<const N: usize>(request: &[u8], mut expected: [u8; N]) -> bool {
+        expected[4] = STATUS_PRESET;
+        crate::le::idx::eq(request, &expected)
+    }
+
+    match request {
+        [_, UNIT_ACR, ACR_FUNCTION_REGION, ..] => accepts(request, region_request(1, 0)),
+        [_, UNIT_ACR, ACR_FUNCTION_BOOTSTRAP, ..] => [FALCON_SEC2, FALCON_FECS, FALCON_GPCCS]
+            .into_iter()
+            .any(|id| accepts(request, bootstrap_request(id, true))),
+        [_, UNIT_MANAGEMENT, FUNCTION_DETACH, ..] => accepts(request, detach_request()),
+        _ => false,
+    }
+}
+
 /// The region request (function 0) of the ACR unit.
 pub fn region_request(region: u32, offset: u32) -> [u8; ACR_REQUEST_BYTES] {
     let mut request = [0u8; ACR_REQUEST_BYTES];
@@ -674,6 +717,7 @@ pub struct Transport {
     /// same-storage `Transport::default()` replacements.
     transport_id: u64,
     command_heads: [u32; 2],
+    minimum_command_memory: u32,
     memory: Option<CommandMemory>,
     ready: bool,
     failed: bool,
@@ -717,8 +761,15 @@ pub struct Transport {
     cancelled_element: [u8; SEQUENCES as usize],
     /// The elements of each command queue, indexed by `Queue`.
     elements: [Elements; 2],
+    /// Queue, ring index and command-heap offset of each outstanding
+    /// asynchronous request (`request[0] & 3` 2 or 3); zero is a free slot.
+    /// Stock keeps the same reservation in its request table until the
+    /// message loop completes it.
+    async_slots: [u32; ASYNC_SLOTS],
+    /// Original arguments of the synchronous region command while its reply is in flight.
+    registering_region: Option<(u32, u32)>,
     /// The region command was accepted (OBJACR+37d).
-    region_sent: bool,
+    acknowledged_region: Option<(u32, u32)>,
     pub build: [[u8; BUILD_FIELD_BYTES]; 2],
     /// The original's message buffer (transport +1a8).  A message shorter
     /// than the previous one leaves the previous bytes behind it, and the
@@ -735,6 +786,9 @@ pub struct Transport {
     /// True when the most recent `execute*` call completed the queue-head
     /// doorbell store (`queue.head()`), false when it returned before the store.
     last_execute_published: bool,
+    /// The last `execute*` published its command and timed out waiting for
+    /// the reply, so the PMU may still act on it.
+    last_execute_unanswered: bool,
     /// Per-call scratch flag reset on entry and cleared on exit of
     /// `execute_with_scratch_scoped`, tracking newly irregular or
     /// queue-rejected MSGQ frames throughout that call independently of the
@@ -749,14 +803,42 @@ pub struct Transport {
     /// `receive`, IRQ service, and `try_acquire_*` still refuse with
     /// `Err(INVALID_STATE)`.
     in_poll: bool,
+    /// Firmware status byte of the most recently retired asynchronous reply,
+    /// or `0xff` while none has been retired since the last reset.
+    last_async_status: u8,
+    /// Number of asynchronous replies retired since the transport started.
+    async_retired: u32,
+    /// Firmware status byte of each sequence's asynchronous reply, valid
+    /// while its bit in `async_status_valid` is set.
+    async_status: [u8; SEQUENCES as usize],
+    /// Bit i is set once sequence i's asynchronous reply retired with its
+    /// status recorded in `async_status`; cleared when the sequence is posted
+    /// again so a reused id cannot answer for an earlier request.
+    async_status_valid: u64,
 }
 
 impl Default for Transport {
     #[inline(always)]
     fn default() -> Self {
+        Self::with_command_heads([HPQ_HEAD, LPQ_HEAD])
+    }
+}
+
+impl Transport {
+    /// NVIDIA's GP107 framebuffer queues use the Pascal command doorbells.
+    pub fn for_gp107() -> Self {
+        let mut transport = Self::with_command_heads([GP107_HPQ_HEAD, GP107_LPQ_HEAD]);
+        // Region registration and both bootstrap commands use an ACR-sized RPC.
+        transport.minimum_command_memory = ((ACR_REQUEST_BYTES + 0x17) & !3) as u32;
+        transport
+    }
+
+    #[inline(always)]
+    fn with_command_heads(command_heads: [u32; 2]) -> Self {
         Self {
             transport_id: NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed),
-            command_heads: [HPQ_HEAD, LPQ_HEAD],
+            command_heads,
+            minimum_command_memory: 0,
             memory: None,
             ready: false,
             failed: false,
@@ -777,7 +859,9 @@ impl Default for Transport {
             cancelled_off_hi: [core::hint::black_box(0); 32],
             cancelled_element: [core::hint::black_box(0); SEQUENCES as usize],
             elements: [Elements::default(); 2],
-            region_sent: false,
+            async_slots: [core::hint::black_box(0); ASYNC_SLOTS],
+            registering_region: None,
+            acknowledged_region: None,
             build: [[0; BUILD_FIELD_BYTES]; 2],
             message: [0; MESSAGE_ELEMENT as usize],
             statistics: pmu_events::Statistics::default(),
@@ -785,9 +869,16 @@ impl Default for Transport {
             detach_pending: false,
             interrupt_entry: None,
             last_execute_published: false,
+            last_execute_unanswered: false,
             execute_irregular: false,
             fan_cooling: TransportFanCooling::default(),
             in_poll: false,
+            last_async_status: 0xff,
+            async_retired: 0,
+            // The same opaque zero as `cancelled_element`: an in-place fill
+            // this long would become a memset call.
+            async_status: [core::hint::black_box(0); SEQUENCES as usize],
+            async_status_valid: 0,
         }
     }
 }
@@ -816,6 +907,10 @@ impl Transport {
         }
     }
 
+    pub(crate) fn is_gp107(&self) -> bool {
+        self.command_heads == [GP107_HPQ_HEAD, GP107_LPQ_HEAD]
+    }
+
     pub fn is_ready(&self) -> bool {
         self.ready
     }
@@ -825,7 +920,7 @@ impl Transport {
     }
 
     pub fn region_sent(&self) -> bool {
-        self.region_sent
+        self.acknowledged_region.is_some()
     }
 
     pub fn has_failed(&self) -> bool {
@@ -862,6 +957,13 @@ impl Transport {
         self.last_execute_published
     }
 
+    /// Returns whether the most recent `execute*` published its command and
+    /// timed out before its reply arrived. Unlike an acknowledged firmware
+    /// timeout status, the PMU may still execute that command.
+    pub fn last_execute_unanswered(&self) -> bool {
+        self.last_execute_unanswered
+    }
+
     fn fixed_surface_owner(&self, surface: FixedSurface) -> Option<u8> {
         let owner = (self.fixed_surface_owners >> (surface.index() * 8)) as u8;
         (owner < SEQUENCES).then_some(owner)
@@ -883,7 +985,7 @@ impl Transport {
     /// voltage command (`FixedSurface::VoltRailSet` or live `0x0e/0x02`
     /// `VOLT_SET_VOLTAGE`).
     fn is_cancelled_mutating_voltage_owner(&self, sequence: u8) -> bool {
-        Self::cancelled_bit(sequence).is_some_and(|bit| self.cancelled_volt_set_mask & bit != 0)
+        Self::sequence_bit(sequence).is_some_and(|bit| self.cancelled_volt_set_mask & bit != 0)
             || self.fixed_surface_owner(FixedSurface::VoltRailSet) == Some(sequence)
     }
 
@@ -1004,9 +1106,41 @@ impl Transport {
         self.try_acquire_guarded(io, false, |transport| transport.cancelled_mask != 0)
     }
 
+    /// Firmware status byte of the most recently retired asynchronous reply.
+    pub fn last_async_status(&self) -> u8 {
+        self.last_async_status
+    }
+
+    /// Number of asynchronous replies retired since the transport started.
+    pub fn async_retired(&self) -> u32 {
+        self.async_retired
+    }
+
+    /// Sequence id of the request published by the most recent `execute*`
+    /// call, or `None` when that call returned before the doorbell store.
+    pub fn last_published_sequence(&self) -> Option<u8> {
+        if self.last_execute_published {
+            Some(self.last_sequence)
+        } else {
+            None
+        }
+    }
+
+    /// Firmware status byte of the asynchronous reply for `sequence`, or
+    /// `None` while that exact request is still outstanding or only other
+    /// sequences retired. Posting the sequence again clears its earlier
+    /// completion, so a reply from another command cannot answer for it.
+    pub fn retired_async_status(&self, sequence: u8) -> Option<u8> {
+        let bit = Self::sequence_bit(sequence)?;
+        if self.async_status_valid & bit == 0 {
+            return None;
+        }
+        self.async_status.get(usize::from(sequence)).copied()
+    }
+
     /// Mask bit of a sequence id. A reply byte of 64 or more has no bit; the
     /// shift only runs once the range check has passed, so it can't overflow.
-    fn cancelled_bit(sequence: u8) -> Option<u64> {
+    fn sequence_bit(sequence: u8) -> Option<u64> {
         if sequence < SEQUENCES {
             1u64.checked_shl(u32::from(sequence))
         } else {
@@ -1035,11 +1169,30 @@ impl Transport {
     /// Command-heap offset still held for a sequence cancelled by a 0x65 wait.
     #[cfg(test)]
     fn cancelled_offset(&self, sequence: u8) -> Option<u16> {
-        let bit = Self::cancelled_bit(sequence)?;
+        let bit = Self::sequence_bit(sequence)?;
         if self.cancelled_mask & bit == 0 {
             return None;
         }
         self.cancelled_off_at(sequence)
+    }
+
+    pub(super) fn handle_halt<S: Io>(&mut self, io: &mut S) -> Result<(), NvStatus> {
+        // A fatal Falcon halt invalidates the queue even when the last
+        // request retired before the same interrupt pass reported HALT.
+        io.halted().inspect_err(|_| self.failed = true)
+    }
+
+    /// Returns whether a posted asynchronous request (such as a video-client
+    /// clock transition) still has an unretired reply. Its async slot stays
+    /// reserved until the message loop retires the matching sequence.
+    pub fn has_unretired_reply(&self) -> bool {
+        self.async_slots.iter().any(|&slot| slot != 0)
+    }
+
+    /// Returns whether a published command was cancelled by a timeout and its late reply
+    /// has not retired its sequence and command memory yet.
+    pub fn has_cancelled_request(&self) -> bool {
+        self.cancelled_mask != 0 || self.cancelled_volt_set_mask != 0
     }
 
     /// The transport's teardown at unload (_nv052443rm with the kernel-side
@@ -1062,11 +1215,16 @@ impl Transport {
         self.cancelled_mask = 0;
         self.cancelled_volt_set_mask = 0;
         self.fixed_surface_owners = u64::MAX;
+        self.async_status_valid = 0;
+        for slot in self.async_slots.iter_mut() {
+            *slot = core::hint::black_box(0);
+        }
         self.memory = None;
         self.elements = [Elements::default(); 2];
         self.execute_irregular = false;
         self.fan_cooling.rollover_allowed = true;
         self.in_poll = false;
+        self.acknowledged_region = None;
     }
 
     /// The first message: _nv052433rm with the PMU not yet initialised.
@@ -1098,13 +1256,29 @@ impl Transport {
             u32::from(message.memory_bytes),
         )
         .ok();
+        let usable = self
+            .memory
+            .as_ref()
+            .map_or(self.minimum_command_memory == 0, |memory| {
+                (!self.is_gp107() || memory.fits_fbq_address())
+                    && memory.largest_free_bytes() >= self.minimum_command_memory
+            });
+        if !usable {
+            self.failed = true;
+            return Err(NO_MEMORY);
+        }
         self.falcon_value = message.falcon_value;
         // Consume rollover permission and invalidate any prior `Loaded`
         // acknowledgement before `ready = true` becomes visible, including if
         // `io.init_done()` subsequently returns `Err` (stock divergence SD-29).
         self.fan_cooling.on_queue_init();
+        // Same as the unusable-memory path above: a failed build-magic read
+        // is not a live transport, so stop resets instead of detaching.
+        if let Err(error) = io.init_done() {
+            self.failed = true;
+            return Err(error);
+        }
         self.ready = true;
-        io.init_done()?;
         Ok(NvStatus::OK)
     }
 
@@ -1259,6 +1433,13 @@ impl Transport {
             let pending = match active {
                 Some(pending) => pending,
                 None => {
+                    if frame_irregular && self.async_record(sequence).is_some() {
+                        // Stock divergence SD-36: a corrupt frame's sequence byte may
+                        // alias another outstanding request. Keep an asynchronous
+                        // slot's command memory and reservation until a trustworthy
+                        // reply or `shut_down()` retires it.
+                        continue;
+                    }
                     // Phase 3 (`_nv052433rm` 0xa07689): retire without
                     // copying into the caller's buffer. Clear `cancelled_mask`
                     // before `retire` so a partial retirement error cannot
@@ -1267,6 +1448,10 @@ impl Transport {
                     if let Some(slot) = self.take_cancelled(sequence) {
                         self.retire(io, slot)?;
                         self.release_cancelled_after_retire(sequence);
+                        continue;
+                    }
+                    if let Some(slot) = self.async_record(sequence) {
+                        self.retire_async(io, sequence, slot, false)?;
                         continue;
                     }
                     return Err(NOT_SUPPORTED);
@@ -1281,7 +1466,7 @@ impl Transport {
                 reply_copy: ReplyCopy::None,
                 ..pending
             });
-            let copied = Self::copy_reply(io, &pending, flags, reply);
+            let copied = self.copy_reply(io, &pending, flags, reply);
             if let (Ok(reply_copy), Some(active)) = (copied, self.pending.as_mut()) {
                 active.reply_copy = reply_copy;
             }
@@ -1299,6 +1484,7 @@ impl Transport {
     /// The reply of `pending`, which the PMU wrote over the request in the
     /// command element.
     fn copy_reply<S: Io>(
+        &mut self,
         io: &mut S,
         pending: &Pending,
         flags: u8,
@@ -1308,17 +1494,29 @@ impl Transport {
         let source = queue.offset() + index * COMMAND_ELEMENT + REQUEST_OFFSET;
         // With flags bit 1 the original copies 0x10 bytes into a buffer
         // of its own: the caller's request keeps what was posted.
-        if flags & 2 != 0 {
+        let (copy, status_byte) = if flags & 2 != 0 {
             let mut short = [0u8; 0x10];
             io.surface_read(source, &mut short)?;
-            Ok(ReplyCopy::PrivateShort)
+            (ReplyCopy::PrivateShort, short[5])
         } else {
             // A caller's buffer shorter than the pending request is a
             // refusal, never an index past its end.
             let target = reply.get_mut(..pending.bytes).ok_or(INVALID_STATE)?;
             io.surface_read(source, target)?;
-            Ok(ReplyCopy::CallerFull)
+            (ReplyCopy::CallerFull, target[5])
+        };
+        // The GP107/GP10x queue layout copies the private short reply's status
+        // into the caller's status word; GV100's private copy leaves the caller
+        // request untouched. Region registration uses the same status below.
+        if self.is_gp107() && reply.len() > 5 {
+            reply[5] = status_byte;
         }
+        if let Some(region) = self.registering_region {
+            if reply.len() > 5 && firmware_status(reply[5]) == NvStatus::OK {
+                self.acknowledged_region = Some(region);
+            }
+        }
+        Ok(copy)
     }
 
     /// `_nv028653rm` for a reply, in time or late: the command memory, then
@@ -1339,7 +1537,14 @@ impl Transport {
     /// What a wait pass runs when the PMU interrupt was pending.
     fn pass<S: Io>(&mut self, io: &mut S, reply: &mut [u8]) -> Result<(), NvStatus> {
         match self.interrupt_entry {
-            Some(gate) => pmu_irq_service::service(io, self, &gate, reply).map(|_| ()),
+            Some(gate) => {
+                let pass = pmu_irq_service::service(io, self, &gate, reply)?;
+                // HALT may latch while the message interrupt is acknowledged (GP107 only; GV100 leaves permanent halt to CPUCTL per #2077).
+                if self.is_gp107() && pass.after & !pass.pending & pmu_irq_service::BIT_HALT != 0 {
+                    self.handle_halt(io)?;
+                }
+                Ok(())
+            }
             None => self.receive(io, reply),
         }
     }
@@ -1404,8 +1609,9 @@ impl Transport {
         }
     }
 
-    /// _nv052461rm: one synchronous request on the low-priority queue.  The
-    /// reply overwrites `request`.
+    /// _nv052461rm: one request on the low-priority queue.  A synchronous
+    /// request (`request[0] & 3 == 0`) has its reply overwrite `request`; the
+    /// async forms (2 and 3) return after the command is posted.
     pub fn execute<S: Io>(&mut self, io: &mut S, request: &mut [u8]) -> Result<NvStatus, NvStatus> {
         self.execute_on(io, Queue::Low, request)
     }
@@ -1463,8 +1669,18 @@ impl Transport {
         self.execute_with_scratch(io, queue, request, 0)
     }
 
+    /// Posts `RM_PMU_RPC_ID_FAN_LOAD` for the signed GP10x runtime (GP102).
+    /// The GV100 cooling session tracks its own binding; the GP10x runtime
+    /// records policy ownership through `gp10x_fan::FanLoadAccounting`.
+    pub fn execute_gp10x_fan_load<S: Io>(&mut self, io: &mut S, load: bool) -> ExecuteOutcome {
+        let mut rpc = build_pmu_fan_load_rpc(load);
+        self.execute_with_scratch_gated(io, Queue::Low, &mut rpc, 0, None, true)
+    }
+
     /// _nv052461rm with explicit DMEM `scratch_bytes` (`param_5`, required by
-    /// `BOARDOBJ_GRP_CMD` `_nv012207rm`).
+    /// `BOARDOBJ_GRP_CMD` `_nv012207rm`).  `request[0] & 3` 2 or 3 posts the
+    /// request asynchronously (`_nv052441rm` with its sync argument clear) and
+    /// returns `Ok(NvStatus::OK)` once the doorbell store is issued.
     pub fn execute_with_scratch<S: Io>(
         &mut self,
         io: &mut S,
@@ -1540,6 +1756,7 @@ impl Transport {
     ) -> ExecuteOutcome {
         self.execute_irregular = false;
         self.last_execute_published = false;
+        self.last_execute_unanswered = false;
         let mut reply_copy = ReplyCopy::None;
         let status = if self.failed {
             Err(INVALID_STATE)
@@ -1599,10 +1816,18 @@ impl Transport {
         }
         request[0xc..0x10].fill(0);
         request[4] = STATUS_PRESET;
-        match request[0] & 3 {
-            0 => {}
+        let asynchronous = match request[0] & 3 {
+            0 => false,
             1 => return Ok(NO_CALLBACK),
-            _ => return Err(NOT_SUPPORTED),
+            _ => true,
+        };
+        // Fixed-surface and live-voltage ownership is tracked only for synchronous
+        // requests; reject those asynchronous combinations before publishing.
+        if asynchronous && (fixed_surface.is_some() || live_voltage_set) {
+            return Err(NOT_SUPPORTED);
+        }
+        if asynchronous && !self.has_free_async_slot() {
+            return Ok(NO_MEMORY);
         }
         let Some(sequence) = self.next_sequence() else {
             return Ok(NO_MEMORY);
@@ -1631,7 +1856,6 @@ impl Transport {
         let Allocation::Allocated { offset: reserved } = allocation else {
             return Err(NOT_SUPPORTED);
         };
-        self.last_sequence = sequence;
         // Until the queue-head store the PMU cannot see the command, and no
         // pending or cancelled record holds its memory: an exit before the
         // store gives the reservation back. `Io::write32` returning `Err`
@@ -1659,8 +1883,21 @@ impl Transport {
                 return unpublished.map(|_| TIMEOUT);
             }
         };
+        self.last_sequence = sequence;
         self.last_execute_published = true;
+        // The sequence is now posted again, synchronously or asynchronously:
+        // an earlier async reply for this id must not answer for it.
+        if let Some(bit) = Self::sequence_bit(sequence) {
+            self.async_status_valid &= !bit;
+        }
         self.elements[queue as usize].in_use |= Elements::bit(slot.index);
+        if asynchronous {
+            // `_nv052441rm` returns as soon as the doorbell store is issued
+            // when its sync argument is clear; the reply is retired later by
+            // the message loop without touching the caller's buffer.
+            self.reserve_async(sequence, slot);
+            return Ok(NvStatus::OK);
+        }
         self.pending = Some(Pending {
             slot,
             sequence,
@@ -1689,6 +1926,7 @@ impl Transport {
         }
         let status = waited?;
         if status != NvStatus::OK {
+            self.last_execute_unanswered = status == TIMEOUT;
             return Ok(status);
         }
         Ok(match firmware_status(request[5]) {
@@ -1711,11 +1949,10 @@ impl Transport {
         scratch_bytes: usize,
         timeout: &mut S::Timeout,
     ) -> Result<Option<Slot>, NvStatus> {
-        let head_reg = self.command_head(queue);
         let heap_offset = u16::try_from(reserved).map_err(|_| INVALID_STATE)?;
-        let index = io.read32(head_reg)?;
-        io.read32(head_reg)?;
-        io.read32(head_reg)?;
+        let index = io.read32(self.command_head(queue))?;
+        io.read32(self.command_head(queue))?;
+        io.read32(self.command_head(queue))?;
         if index >= ELEMENTS {
             return Err(INVALID_STATE);
         }
@@ -1737,7 +1974,7 @@ impl Transport {
                 .ok_or(INVALID_STATE)?;
         io.surface_write_command(queue.offset() + index * COMMAND_ELEMENT, &header, request)?;
         io.bus_flush()?;
-        io.write32(head_reg, (index + 1) % ELEMENTS)?;
+        io.write32(self.command_head(queue), (index + 1) % ELEMENTS)?;
         Ok(Some(Slot {
             queue,
             index,
@@ -1746,18 +1983,104 @@ impl Transport {
     }
 
     fn allocate_command(&mut self, bytes: usize) -> Result<Allocation, NvStatus> {
+        let gp107 = self.is_gp107();
         let memory = self.memory.as_mut().ok_or(NOT_SUPPORTED)?;
+        if gp107 && !memory.fits_fbq_address() {
+            return Err(INVALID_STATE);
+        }
         Ok(memory.allocate(bytes as u16))
     }
 
     fn sequence_in_use(&self, sequence: u8) -> bool {
         self.pending
             .is_some_and(|pending| pending.sequence == sequence)
-            || Self::cancelled_bit(sequence)
+            || Self::sequence_bit(sequence)
                 .is_some_and(|bit| (self.cancelled_mask | self.cancelled_volt_set_mask) & bit != 0)
             || FixedSurface::RELEASE_AFTER_RETIRE
                 .iter()
                 .any(|&surface| self.fixed_surface_owner(surface) == Some(sequence))
+            || self.async_record(sequence).is_some()
+    }
+
+    fn has_free_async_slot(&self) -> bool {
+        self.async_slots.contains(&0)
+    }
+
+    /// Records an asynchronous request's slot until its reply arrives.
+    fn reserve_async(&mut self, sequence: u8, record: Slot) {
+        let queue_bit = match record.queue {
+            Queue::High => 0,
+            Queue::Low => ASYNC_LOW_QUEUE,
+        };
+        let packed = ((u32::from(sequence) + 1) << ASYNC_SEQUENCE_SHIFT)
+            | queue_bit
+            | ((record.index & ASYNC_INDEX_MASK) << ASYNC_INDEX_SHIFT)
+            | u32::from(record.heap_offset);
+        for slot in self.async_slots.iter_mut() {
+            if *slot == 0 {
+                *slot = packed;
+                return;
+            }
+        }
+    }
+
+    /// The recorded slot of an outstanding asynchronous request.
+    fn async_record(&self, sequence: u8) -> Option<Slot> {
+        let tag = u32::from(sequence) + 1;
+        let packed = *self
+            .async_slots
+            .iter()
+            .find(|slot| ((**slot >> ASYNC_SEQUENCE_SHIFT) & ASYNC_SEQUENCE_MASK) == tag)?;
+        Some(Slot {
+            queue: if packed & ASYNC_LOW_QUEUE != 0 {
+                Queue::Low
+            } else {
+                Queue::High
+            },
+            index: (packed >> ASYNC_INDEX_SHIFT) & ASYNC_INDEX_MASK,
+            heap_offset: packed as u16,
+        })
+    }
+
+    /// Retires an asynchronous reply: the command head confirms firmware
+    /// consumed the ring element, then the heap slot is released.
+    ///
+    /// The message was already consumed (`MSGQ_TAIL` advanced), so the
+    /// command memory, ring element and async entry are released even when
+    /// the status read or the command-head read fails; the first I/O error
+    /// is reported. An irregular frame (wrong message number or bad checksum)
+    /// still releases the request but never records its status as a valid
+    /// completion.
+    fn retire_async<S: Io>(
+        &mut self,
+        io: &mut S,
+        sequence: u8,
+        record: Slot,
+        frame_irregular: bool,
+    ) -> Result<(), NvStatus> {
+        let source = record.queue.offset() + record.index * COMMAND_ELEMENT + REQUEST_OFFSET;
+        let mut status = [0u8; 4];
+        let read = io.surface_read(source + 4, &mut status);
+        let retired = self.retire(io, record);
+        if read.is_ok() && !frame_irregular {
+            self.last_async_status = status[1];
+            self.async_retired = self.async_retired.wrapping_add(1);
+            if let Some(bit) = Self::sequence_bit(sequence) {
+                if let Some(recorded) = self.async_status.get_mut(usize::from(sequence)) {
+                    *recorded = status[1];
+                }
+                self.async_status_valid |= bit;
+            }
+        }
+        let tag = u32::from(sequence) + 1;
+        for slot in self.async_slots.iter_mut() {
+            if ((*slot >> ASYNC_SEQUENCE_SHIFT) & ASYNC_SEQUENCE_MASK) == tag {
+                *slot = 0;
+                break;
+            }
+        }
+        read.and(retired)?;
+        Ok(())
     }
 
     /// `_nv028648rm`: successor of the last allocated index, wrapping, skipping
@@ -1787,7 +2110,7 @@ impl Transport {
     /// double-release the slot. Fan and THERM surfaces release here, while
     /// voltage and VF surfaces and live-voltage tracking wait for `retire` to succeed.
     fn take_cancelled(&mut self, sequence: u8) -> Option<Slot> {
-        let bit = Self::cancelled_bit(sequence)?;
+        let bit = Self::sequence_bit(sequence)?;
         if self.cancelled_mask & bit == 0 {
             return None;
         }
@@ -1801,7 +2124,7 @@ impl Transport {
     /// Releases the remaining fixed surfaces and live-voltage ownership for `sequence`
     /// once its matching late reply has cleanly retired.
     fn release_cancelled_after_retire(&mut self, sequence: u8) {
-        if let Some(bit) = Self::cancelled_bit(sequence) {
+        if let Some(bit) = Self::sequence_bit(sequence) {
             self.cancelled_volt_set_mask &= !bit;
         }
         self.clear_fixed_surface_owner(sequence, &FixedSurface::RELEASE_AFTER_RETIRE);
@@ -1812,7 +2135,7 @@ impl Transport {
     /// together or not at all.
     fn cancel_published(&mut self, pending: Pending) {
         let (Some(bit), Some(offset)) = (
-            Self::cancelled_bit(pending.sequence),
+            Self::sequence_bit(pending.sequence),
             self.cancelled_off_slot_mut(pending.sequence),
         ) else {
             return;
@@ -1849,6 +2172,29 @@ impl Transport {
         status
     }
 
+    /// Record WPR ownership only after the PMU acknowledges the region command.
+    pub fn register_region<S: Io>(
+        &mut self,
+        io: &mut S,
+        region: (u32, u32),
+    ) -> Result<NvStatus, NvStatus> {
+        if let Some(acknowledged) = self.acknowledged_region {
+            return if !self.is_gp107() || acknowledged == region {
+                Ok(NvStatus::OK)
+            } else {
+                Err(INVALID_STATE)
+            };
+        }
+        if !self.ready {
+            return Err(NOT_READY);
+        }
+        let mut request = region_request(region.0, region.1);
+        self.registering_region = Some(region);
+        let status = self.execute(io, &mut request);
+        self.registering_region = None;
+        status
+    }
+
     fn falcon_request_body<S: Io>(
         &mut self,
         io: &mut S,
@@ -1868,15 +2214,8 @@ impl Transport {
         } else if falcon == FALCON_PMU {
             return Ok(NOT_SUPPORTED);
         }
-        if !self.region_sent {
-            if !self.ready {
-                return Err(NOT_READY);
-            }
-            let mut request = region_request(region.0, region.1);
-            if self.execute(io, &mut request)? != NvStatus::OK {
-                return Ok(GENERIC);
-            }
-            self.region_sent = true;
+        if self.register_region(io, region)? != NvStatus::OK {
+            return Ok(GENERIC);
         }
         let Some(skip_reset) = io.falcon_lookup(falcon)? else {
             return Ok(GENERIC);

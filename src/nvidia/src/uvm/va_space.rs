@@ -323,6 +323,8 @@ pub struct ChannelResource {
 pub struct ChannelInfo {
     /// Backend name of the retained channel.
     pub token: u64,
+    /// Native engine lifetime observed at retain, or zero when unavailable.
+    pub engine_lifetime: u64,
     pub runlist_id: u32,
     /// `tsgId` when `bTsgChannel`.
     pub tsg: Option<u32>,
@@ -756,6 +758,14 @@ pub trait Backend {
     /// `va_space->user_channel_stops_are_immediate` (`uvm_user_channel.c:787-788`), and
     /// whether anything confirms that the channel stopped.
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable>;
+    fn stop_retained_channel(
+        &mut self,
+        channel: u64,
+        _engine_lifetime: u64,
+        immediate: bool,
+    ) -> Result<ChannelStop, Unavailable> {
+        self.stop_channel(channel, immediate)
+    }
     /// The deferred channel free: fault buffer flush and `ReleaseChannel`.
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable>;
     /// `uvm_mem_alloc` of zeroed system memory and its kernel CPU mapping.
@@ -1088,6 +1098,7 @@ struct Channel {
     client: u32,
     object: u32,
     token: u64,
+    engine_lifetime: u64,
     /// Start of the VA range of each resource, in the module's sorted order.
     ranges: [u64; MAX_CHANNEL_RESOURCES],
     resource_count: usize,
@@ -2117,6 +2128,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             backend.release_gpu(properties.id, &properties.uuid)?;
             return Ok(status::PAGE_TABLE_NOT_AVAIL);
         }
+        // NVIDIA sets the atomics policy bit when a faultable GPU registers.
+        // The bit records the policy requested for managed mappings.
         let system_wide_atomics_enabled =
             properties.replayable_faults_supported && !properties.scoped_atomics_supported;
         self.gpus[slot] = Some(Gpu {
@@ -2322,14 +2335,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         gpu: u8,
         index: usize,
     ) -> Result<(), Unavailable> {
-        let Some(channel) = self.channels[index]
+        let Some((channel, engine_lifetime)) = self.channels[index]
             .as_ref()
             .filter(|channel| channel.gpu == gpu)
-            .map(|channel| channel.token)
+            .map(|channel| (channel.token, channel.engine_lifetime))
         else {
             return Ok(());
         };
-        let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate)?;
+        let stop = backend.stop_retained_channel(
+            channel,
+            engine_lifetime,
+            self.user_channel_stops_are_immediate,
+        )?;
         if stop == ChannelStop::Unconfirmed {
             self.hold_unstopped(backend, gpu)?;
         }
@@ -3536,6 +3553,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         let mut info = ChannelInfo {
             token: 0,
+            engine_lifetime: 0,
             runlist_id: 0,
             tsg: None,
             resources: [ChannelResource {
@@ -3551,6 +3569,22 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         if retain_status != status::OK {
             return Ok(retain_status);
         }
+        self.register_retained_channel(backend, gpu, token, &rm, base, length, &mut info)
+    }
+
+    /// Continues [`Self::register_channel`] after the backend retained the channel;
+    /// kept out of line so the channel bookkeeping stays off its stack frame.
+    #[inline(never)]
+    fn register_retained_channel(
+        &mut self,
+        backend: &mut impl Backend,
+        gpu: GpuProperties,
+        token: u64,
+        rm: &RmUserObject,
+        base: u64,
+        length: u64,
+        info: &mut ChannelInfo,
+    ) -> Result<NvStatus, Unavailable> {
         let count = info.resource_count;
         if count > MAX_CHANNEL_RESOURCES {
             backend.release_channel(info.token)?;
@@ -3607,10 +3641,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             client: rm.client,
             object: rm.object,
             token: info.token,
+            engine_lifetime: info.engine_lifetime,
             ranges: [0; MAX_CHANNEL_RESOURCES],
             resource_count: 0,
         };
-        let mut created = [false; MAX_CHANNEL_RESOURCES];
+        // Bit i set: resource i created a new range (MAX_CHANNEL_RESOURCES <= 16).
+        let mut created = 0u16;
         let mut added = false;
         if result == status::OK && count > 0 {
             let end = base + length - 1;
@@ -3624,10 +3660,12 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 if result != status::OK {
                     break;
                 }
-                match self.channel_range(backend, gpu.id, &info, resource, base, end) {
+                match self.channel_range(backend, gpu.id, info, resource, base, end) {
                     Ok((start, new)) => {
                         channel.ranges[index] = start;
-                        created[index] = new;
+                        if new {
+                            created |= 1u16 << index;
+                        }
                         channel.resource_count = index + 1;
                     }
                     Err(failure) => result = failure,
@@ -3635,15 +3673,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             }
         }
         if result == status::OK {
-            result = Self::map_and_bind_channel(
+            let (mapped, map_added) = Self::map_and_bind_channel(
                 backend,
                 token,
-                &rm,
-                &info,
+                rm,
+                info,
                 &channel.ranges[..count],
-                &created[..count],
-                &mut added,
+                created,
             )?;
+            result = mapped;
+            added = map_added;
         }
         if let (true, Some(slot)) = (result == status::OK, slot) {
             self.channels[slot] = Some(Channel {
@@ -3651,6 +3690,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 client: channel.client,
                 object: channel.object,
                 token: channel.token,
+                engine_lifetime: channel.engine_lifetime,
                 ranges: [0; MAX_CHANNEL_RESOURCES],
                 resource_count: channel.resource_count,
             });
@@ -3670,7 +3710,6 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         backend.release_channel(info.token)?;
         Ok(result)
     }
-
     /// Out-of-line helper keeping `bindings` off `register_channel`'s stack frame.
     #[inline(never)]
     fn map_and_bind_channel(
@@ -3679,16 +3718,16 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         rm: &RmUserObject,
         info: &ChannelInfo,
         ranges: &[u64],
-        created: &[bool],
-        added: &mut bool,
-    ) -> Result<NvStatus, Unavailable> {
+        created: u16,
+    ) -> Result<(NvStatus, bool), Unavailable> {
         let count = ranges.len();
         let mut result = status::OK;
         let mut mapped_any = false;
+        let mut added = false;
         let mut bindings = [(0u32, 0u64); MAX_CHANNEL_RESOURCES];
         for (index, resource) in info.resources[..count].iter().enumerate() {
             bindings[index] = (resource.id, ranges[index]);
-            if created[index] && result == status::OK {
+            if created & (1u16 << index) != 0 && result == status::OK {
                 result = backend.map_channel_resource(token, resource, ranges[index])?;
                 if result == status::OK {
                     mapped_any = true;
@@ -3702,11 +3741,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             // uvm_register_channel: map, then uvm_parent_gpu_add_user_channel, then bind
             result = backend.add_user_channel(token, rm, info.token)?;
             if result == status::OK {
-                *added = true;
+                added = true;
                 result = backend.bind_channel(token, info.token, &bindings[..count])?;
             }
         }
-        Ok(result)
+        Ok((result, added))
     }
 
     /// `create_va_range`: the range of a group's buffer is shared by its channels;
@@ -3889,8 +3928,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         };
         if let Some(channel) = self.channels[index].as_ref() {
             let gpu = channel.gpu;
-            let stop =
-                backend.stop_channel(channel.token, self.user_channel_stops_are_immediate)?;
+            let stop = backend.stop_retained_channel(
+                channel.token,
+                channel.engine_lifetime,
+                self.user_channel_stops_are_immediate,
+            )?;
             if stop == ChannelStop::Unconfirmed {
                 self.hold_unstopped(backend, gpu)?;
             }

@@ -9,8 +9,10 @@ set -euo pipefail
 usage() {
     echo "Usage: $0 [--bind|--unbind]"
     echo "       $0 --bind|--unbind --only [ALIAS...]"
-    echo "       $0 --list-bound | -h | --help"
-    echo "Default: --bind. --only manages caps only when control or UVM is selected."
+    echo "       $0 --bind --only ALIAS [ALIAS...] --recover [--pin ALIAS=BDF,BINDING,PCI,MINOR]"
+    echo "       $0 --list-bound [--only ALIAS...] | -h | --help"
+    echo "       $0 --check-bind --only ALIAS [ALIAS...] [--pin ALIAS=BDF,BINDING,PCI,MINOR]"
+    echo "Default: --bind. --only binds caps only when control or UVM is selected."
     echo "ALIAS: nvidiactl, nvidia-uvm, nvidia-modeset or nvidiaN."
 }
 
@@ -29,7 +31,7 @@ alias_source() {
 MODE="${1---bind}"
 case "$MODE" in
     --bind|--unbind) [ "$#" -eq 0 ] || shift ;;
-    --list-bound) [ "$#" -eq 1 ] || { usage >&2; exit 2; }; shift ;;
+    --list-bound|--check-bind) shift ;;
     -h|--help)
         [ "$#" -eq 1 ] || { usage >&2; exit 2; }
         usage
@@ -37,16 +39,84 @@ case "$MODE" in
     *) usage >&2; exit 2 ;;
 esac
 SELECTIVE=0
+RECOVER=0
 declare -A SELECTED=()
-if [ "$#" -ne 0 ]; then
-    [ "$1" = --only ] || { usage >&2; exit 2; }
-    SELECTIVE=1
-    shift
-    for alias in "$@"; do
-        alias_source "$alias" >/dev/null &&
-            [ -z "${SELECTED[$alias]:-}" ] || { usage >&2; exit 2; }
-        SELECTED["$alias"]=1
+declare -A PINNED=()
+declare -A PIN_BDF=()
+declare -A PIN_BINDING=()
+declare -A PIN_PCI=()
+declare -A PIN_MINOR=()
+# Identities of the destinations published by this run: a later cleanup may only
+# remove or unmount its own publication, never another manager's replacement.
+declare -A PUBLISHED_MOUNT_ID=()
+declare -A PUBLISHED_NODE_ID=()
+
+mount_identity() {
+    stat -Lc '%d:%i' -- "$1" 2>/dev/null || true
+}
+
+node_identity() {
+    stat -c '%d:%i' -- "$1" 2>/dev/null || true
+}
+add_pin() {
+    local spec=$1 alias rest bdf binding pci minor extra digits
+    case "$spec" in *=*) ;; *) return 1 ;; esac
+    alias=${spec%%=*}
+    rest=${spec#*=}
+    [[ "$alias" =~ ^nvidia(0|[1-9][0-9]*)$ ]] || return 1
+    IFS=, read -r bdf binding pci minor extra <<<"$rest"
+    [ -n "${bdf:-}" ] && [ -n "${binding:-}" ] && [ -n "${pci:-}" ] &&
+        [ -n "${minor:-}" ] && [ -z "${extra:-}" ] || return 1
+    [[ "$bdf" =~ ^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]$ ]] || return 1
+    [[ "$binding" =~ ^[0-9]+:[0-9]+$ ]] || return 1
+    [[ "$pci" =~ ^0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+:0x[0-9a-f]+$ ]] || return 1
+    [[ "$minor" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+    digits=${alias#nvidia}
+    [ "$digits" = "$minor" ] || return 1
+    [ -z "${PINNED[$alias]:-}" ] || return 1
+    PINNED[$alias]=1
+    PIN_BDF[$alias]=$bdf
+    PIN_BINDING[$alias]=$binding
+    PIN_PCI[$alias]=$pci
+    PIN_MINOR[$alias]=$minor
+}
+while [ "$#" -ne 0 ]; do
+    case "$1" in
+        --only)
+            [ "$SELECTIVE" -eq 0 ] || { usage >&2; exit 2; }
+            SELECTIVE=1
+            shift
+            while [ "$#" -ne 0 ]; do
+                case "$1" in --*) break ;; esac
+                alias_source "$1" >/dev/null &&
+                    [ -z "${SELECTED[$1]:-}" ] || { usage >&2; exit 2; }
+                SELECTED["$1"]=1
+                shift
+            done ;;
+        --recover)
+            [ "$MODE" = --bind ] && [ "$RECOVER" -eq 0 ] || { usage >&2; exit 2; }
+            RECOVER=1
+            shift ;;
+        --pin)
+            [ "$MODE" = --bind ] || [ "$MODE" = --check-bind ] || { usage >&2; exit 2; }
+            [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+            add_pin "$2" || { usage >&2; exit 2; }
+            shift 2 ;;
+        *) usage >&2; exit 2 ;;
+    esac
+done
+if [ "$SELECTIVE" -eq 1 ]; then
+    for alias in "${!PINNED[@]}"; do
+        [ -n "${SELECTED[$alias]:-}" ] || { usage >&2; exit 2; }
     done
+fi
+if [ "$MODE" = --list-bound ] && [ "$SELECTIVE" -eq 1 ] && [ "${#SELECTED[@]}" -eq 0 ]; then
+    usage >&2
+    exit 2
+fi
+if [ "$MODE" = --check-bind ] && [ "${#SELECTED[@]}" -eq 0 ]; then
+    usage >&2
+    exit 2
 fi
 selected() {
     [ "$SELECTIVE" -eq 0 ] || [ -n "${SELECTED[$1]:-}" ]
@@ -68,12 +138,128 @@ stale_alias_mount() {
         END { exit !(n == 1 && dev != "" && mnt == dev " " root) }' /proc/self/mountinfo 2>/dev/null
 }
 
+# Recovery republishes aliases after the installer listed their targets. Only
+# this alias's own stale bind of its deleted source node may be replaced; a
+# mount installed by another manager after that listing fails closed instead
+# of being unmounted.
+recovery_owns_mount() {
+    local src=$1 dst=$2
+    [ "$RECOVER" -eq 0 ] && return 0
+    if stale_alias_mount "$dst" "$src"; then
+        return 0
+    fi
+    echo "refusing $dst: cannot replace a mount that does not belong to this alias" >&2
+    return 1
+}
+
+# Resolve the registered GPU minor for a pinned alias. install.sh's
+# registered_minor() uses the same procfs page first and falls back to RMAPI
+# CARD_INFO; the copy stays local because this helper is installed standalone as
+# /usr/local/sbin/nvdriver-bind-dev-nodes without install.sh.
+gpu_registered_minor() {
+    local bdf=$1 info=/proc/driver/nvidia/gpus/$1/information minor helper
+    if [ -r "$info" ]; then
+        minor=$(awk '/^Device Minor:[[:space:]]/ { print $3 }' "$info" 2>/dev/null || true)
+        if [[ "$minor" =~ ^(0|[1-9][0-9]*)$ ]]; then
+            printf '%s\n' "$minor"
+            return 0
+        fi
+    fi
+    helper=${BASH_SOURCE[0]%/*}/nvdriver_gpu_minor.py
+    if [ "$helper" = "${BASH_SOURCE[0]}" ] || [ ! -r "$helper" ]; then
+        return 1
+    fi
+    if [ -r /dev/nvidia-rs-rmapi-ctl ] && [ -w /dev/nvidia-rs-rmapi-ctl ]; then
+        minor=$(timeout -k 1 5 python3 "$helper" "$bdf" 2>/dev/null) || return 1
+    else
+        minor=$(timeout -k 1 5 sudo -- /usr/bin/python3 -I -B "$helper" "$bdf" 2>/dev/null) || return 1
+    fi
+    [[ "$minor" =~ ^(0|[1-9][0-9]*)$ ]] || return 1
+    printf '%s\n' "$minor"
+}
+
+# Checks a GPU alias's pinned driver-link identity and PCI attributes.
+gpu_alias_identity_matches() {
+    local alias=$1
+    local bdf=${PIN_BDF[$alias]}
+    local link=/sys/bus/pci/drivers/nvidia_rs/$bdf dir
+    local binding pci vendor device subsystem_vendor subsystem_device
+    if [ ! -e "$link" ]; then
+        echo "refusing $alias: no PCI binding at $bdf" >&2
+        return 1
+    fi
+    binding=$(stat -c '%d:%i' -- "$link" 2>/dev/null) || binding=
+    if [ "$binding" != "${PIN_BINDING[$alias]}" ]; then
+        echo "refusing $alias: PCI binding at $bdf changed since the rollback snapshot" >&2
+        return 1
+    fi
+    dir=/sys/bus/pci/devices/$bdf
+    if [ ! -r "$dir/vendor" ] || [ ! -r "$dir/device" ] ||
+       [ ! -r "$dir/subsystem_vendor" ] || [ ! -r "$dir/subsystem_device" ]; then
+        echo "refusing $alias: cannot read the PCI device at $bdf" >&2
+        return 1
+    fi
+    vendor=$(<"$dir/vendor")
+    device=$(<"$dir/device")
+    subsystem_vendor=$(<"$dir/subsystem_vendor")
+    subsystem_device=$(<"$dir/subsystem_device")
+    pci="$vendor:$device:$subsystem_vendor:$subsystem_device"
+    if [ "$pci" != "${PIN_PCI[$alias]}" ]; then
+        echo "refusing $alias: PCI device at $bdf changed since the rollback snapshot" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Refuses to publish a GPU alias whose pinned PCI binding, PCI device identity,
+# registered minor or character device no longer belongs to the snapshotted GPU
+# instance. install.sh preflight and rollback supply a pin for every GPU alias
+# they verify or republish.
+gpu_alias_pin_matches() {
+    local alias=$1
+    [ -n "${PINNED[$alias]:-}" ] || return 0
+    local bdf=${PIN_BDF[$alias]} minor=${PIN_MINOR[$alias]}
+    local node misc_dev minor_read major minor_num expected actual
+    gpu_alias_identity_matches "$alias" || return 1
+    if ! minor_read=$(gpu_registered_minor "$bdf"); then
+        echo "refusing $alias: cannot verify the GPU minor of $bdf" >&2
+        return 1
+    fi
+    if [ "$minor_read" != "$minor" ]; then
+        echo "refusing $alias: PCI device at $bdf no longer owns GPU minor $minor" >&2
+        return 1
+    fi
+    node=/dev/nvidia-rs-rmapi-gpu$minor
+    misc_dev=/sys/class/misc/nvidia-rs-rmapi-gpu$minor/dev
+    if [ ! -c "$node" ] || [ ! -r "$misc_dev" ]; then
+        echo "refusing $alias: cannot verify /dev/nvidia-rs-rmapi-gpu$minor" >&2
+        return 1
+    fi
+    IFS=: read -r major minor_num < "$misc_dev" || major= minor_num=
+    if ! [[ "${major:-}" =~ ^[0-9]+$ && "${minor_num:-}" =~ ^[0-9]+$ ]]; then
+        echo "refusing $alias: cannot parse $misc_dev" >&2
+        return 1
+    fi
+    expected=$(printf '%x:%x' "$((10#$major))" "$((10#$minor_num))")
+    actual=$(stat -Lc '%t:%T' -- "$node" 2>/dev/null) || actual=
+    if [ "$actual" != "$expected" ]; then
+        echo "refusing $alias: /dev/nvidia-rs-rmapi-gpu$minor does not match its device node" >&2
+        return 1
+    fi
+    # The RMAPI fallback can run for seconds before the device node is read:
+    # recheck the pinned binding and PCI identity so a successor that took over
+    # the address mid-check cannot pass on its own node.
+    gpu_alias_identity_matches "$alias" || return 1
+    return 0
+}
+
 bind_one() {
     local src="$1"
     local dst="$2"
     [ -c "$src" ] || return "$SELECTIVE"
-    local src_dev
+    local src_dev src_identity
     src_dev=$(stat -Lc '%t:%T' "$src") || return 1
+    src_identity=$(mount_identity "$src")
     if [ -L "$dst" ]; then
         # Always replace symlinks with real bind mounts: nvidia-ctk cdi generate skips symlinks (#158).
         rm -f "$dst" || return 1
@@ -84,8 +270,10 @@ bind_one() {
         # A mount with the source's device number still opens the live device, stale or not: keep it rather
         # than unmount it and risk leaving the alias offline if the new bind fails.
         if [ "$dst_dev" = "$src_dev" ]; then
+            PUBLISHED_MOUNT_ID[$dst]=$(mount_identity "$dst")
             return 0
         fi
+        recovery_owns_mount "$src" "$dst" || return 1
         umount "$dst" || return 1
     fi
     local created_stub=0
@@ -99,6 +287,7 @@ bind_one() {
         fi
         return 1
     fi
+    PUBLISHED_MOUNT_ID[$dst]=$src_identity
 }
 
 # Stock nvidia.ko is loaded. nvidia_rs presents /sys/module/nvidia as a symlink to itself whenever it owns
@@ -197,19 +386,26 @@ apply_devnode_policy_new() {
 ensure_major195_node() {
     local dst="$1"
     local minor="$2"
-    local hex_minor
+    local hex_minor src
     hex_minor=$(printf '%x' "$minor")
     if [ ! -L "$dst" ] && [ -c "$dst" ] && [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" = "c3:${hex_minor}" ]; then
+        PUBLISHED_NODE_ID[$dst]=$(node_identity "$dst")
         return 0
     fi
     ensure_devnode_policy_loaded || return 1
     if mountpoint -q "$dst" 2>/dev/null; then
+        src=$(alias_source "${dst##*/}") || return 1
+        recovery_owns_mount "$src" "$dst" || return 1
         umount "$dst" || return 1
     fi
     rm -f "$dst" || return 1
     mknod -m 0000 "$dst" c 195 "$minor" || return 1
+    PUBLISHED_NODE_ID[$dst]=$(node_identity "$dst")
     if ! apply_devnode_policy_new "$dst"; then
-        rm -f "$dst" || true
+        if [ -n "${PUBLISHED_NODE_ID[$dst]:-}" ] &&
+           [ "$(node_identity "$dst")" = "${PUBLISHED_NODE_ID[$dst]}" ]; then
+            rm -f "$dst" || true
+        fi
         return 1
     fi
 }
@@ -226,9 +422,6 @@ unbind_one() {
     fi
 }
 
-# True when a control/UVM alias path is still an active mount (or mountpoint
-# cannot confirm it is unmounted, fail-closed) or resolves to a live char
-# device node (including symlinks that unbind_one leaves intact).
 caps_alias_still_active() {
     local p="$1"
     if [ -e "$p" ] || [ -L "$p" ]; then
@@ -244,16 +437,62 @@ caps_alias_still_active() {
     return 1
 }
 
+verify_published_gpu_alias() {
+    local alias=$1 dst=/dev/$1 kind=${2:-mount} minor hex_minor recorded current
+    [ -n "${PINNED[$alias]:-}" ] || return 0
+    gpu_alias_identity_matches "$alias" && return 0
+    if [ "$kind" = native ]; then
+        minor=${PIN_MINOR[$alias]}
+        hex_minor=$(printf '%x' "$minor")
+        recorded=${PUBLISHED_NODE_ID[$dst]:-}
+        current=$(node_identity "$dst")
+        if [ -n "$recorded" ] && [ "$current" = "$recorded" ] &&
+           [ ! -L "$dst" ] && [ -c "$dst" ] &&
+           [ "$(stat -Lc '%t:%T' "$dst" 2>/dev/null || true)" = "c3:${hex_minor}" ]; then
+            if ! rm -f "$dst"; then
+                echo "could not remove $dst after its PCI binding changed" >&2
+            fi
+        else
+            echo "refusing to remove $dst after its PCI binding changed: the published device node was replaced" >&2
+        fi
+    else
+        recorded=${PUBLISHED_MOUNT_ID[$dst]:-}
+        current=$(mount_identity "$dst")
+        if [ -n "$recorded" ] && [ "$current" = "$recorded" ] &&
+           mountpoint -q "$dst" 2>/dev/null; then
+            if ! unbind_one "$dst"; then
+                echo "could not unmount $dst after its PCI binding changed" >&2
+            fi
+        else
+            echo "refusing to unmount $dst after its PCI binding changed: the published mount was replaced" >&2
+        fi
+    fi
+    return 1
+}
+
 case "$MODE" in
     --list-bound)
         for dst in /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset /dev/nvidia[0-9]*; do
             alias=${dst##*/}
+            selected "$alias" || continue
             src=$(alias_source "$alias") || continue
             [ -e "$dst" ] || [ -L "$dst" ] || continue
             if mountpoint --nofollow -q -- "$dst" 2>/dev/null; then
                 if { [ -L "$dst" ] || [ -L "$src" ] || [ ! -c "$src" ] || [ ! "$dst" -ef "$src" ]; } &&
                     ! stale_alias_mount "$dst" "$src"; then
                     echo "refusing unrelated mount at $dst" >&2
+                    exit 1
+                fi
+                if ! layers=$(awk -v "target=$dst" '$5 == target { count++ } END { print count + 0 }' /proc/self/mountinfo); then
+                    echo "cannot inspect mount layers at $dst" >&2
+                    exit 1
+                fi
+                if [ "$layers" -gt 1 ]; then
+                    echo "refusing stacked mounts at $dst" >&2
+                    exit 1
+                fi
+                if [ "$layers" -ne 1 ]; then
+                    echo "cannot verify mount at $dst" >&2
                     exit 1
                 fi
                 printf '%s\n' "$alias"
@@ -263,7 +502,7 @@ case "$MODE" in
             fi
         done
         exit 0 ;;
-    --bind)
+    --bind|--check-bind)
         # A bind-mount made inside a container/unshare mount namespace is invisible to the host: nvidia-smi
         # still enumerates, but cuInit then fails with NO_DEVICE (#367). Refuse unless explicitly overridden.
         # PID 1 of a container with its own PID namespace shares the container's mount namespace, so the
@@ -290,6 +529,16 @@ case "$MODE" in
                     unset "SELECTED[$alias]"
                 fi
             done
+        fi
+        if [ "$MODE" = --check-bind ]; then
+            # Preflight runs the same pin/identity check rollback uses before
+            # install.sh removes any device alias.
+            for alias in "${!PINNED[@]}"; do
+                if ! gpu_alias_pin_matches "$alias"; then
+                    ALIAS_FAILED=1
+                fi
+            done
+            exit "$ALIAS_FAILED"
         fi
         if [ "$SELECTIVE" -eq 0 ] && [ ! -c /dev/nvidia-rs-rmapi-ctl ]; then
             echo "ABORT: /dev/nvidia-rs-rmapi-ctl not found (is nvidia_rs loaded?)." >&2
@@ -320,7 +569,17 @@ case "$MODE" in
                 fi
                 idx="${src#/dev/nvidia-rs-rmapi-gpu}"
                 selected "nvidia${idx}" || continue
-                ensure_major195_node "/dev/nvidia${idx}" "$idx" || record_alias_failure
+                if ! gpu_alias_pin_matches "nvidia${idx}"; then
+                    record_alias_failure
+                    continue
+                fi
+                if ! ensure_major195_node "/dev/nvidia${idx}" "$idx"; then
+                    record_alias_failure
+                    continue
+                fi
+                if ! verify_published_gpu_alias "nvidia${idx}" native; then
+                    record_alias_failure
+                fi
             done
         else
             for src in "${gpu_sources[@]}"; do
@@ -330,7 +589,17 @@ case "$MODE" in
                 fi
                 idx="${src#/dev/nvidia-rs-rmapi-gpu}"
                 selected "nvidia${idx}" || continue
-                bind_one "$src" "/dev/nvidia${idx}" || record_alias_failure
+                if ! gpu_alias_pin_matches "nvidia${idx}"; then
+                    record_alias_failure
+                    continue
+                fi
+                if ! bind_one "$src" "/dev/nvidia${idx}"; then
+                    record_alias_failure
+                    continue
+                fi
+                if ! verify_published_gpu_alias "nvidia${idx}"; then
+                    record_alias_failure
+                fi
             done
         fi
         if selected nvidia-uvm; then
@@ -344,7 +613,10 @@ case "$MODE" in
             fi
         fi
         caps_major=$(awk '/^Character devices:/{c=1;next} /^Block devices:/{c=0} c && $2 == "nvidia-caps" { print $1; exit }' /proc/devices 2>/dev/null || true)
-        if [ -n "$caps_major" ] && { selected nvidiactl || selected nvidia-uvm; }; then
+        # Alias-only recovery replays the saved device aliases and must not
+        # create or replace capability nodes: a missing node the administrator
+        # left absent stays absent, and an existing one keeps its mode.
+        if [ "$RECOVER" -eq 0 ] && [ -n "$caps_major" ] && { selected nvidiactl || selected nvidia-uvm; }; then
             mkdir -p -m 755 /dev/nvidia-caps
             for minor in 1 2 4323; do
                 cap_node="/dev/nvidia-caps/nvidia-cap${minor}"

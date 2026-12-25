@@ -272,6 +272,7 @@ for f in \
   /etc/modules-load.d/nvdriver.conf \
   /etc/udev/rules.d/70-nvdriver.rules \
   /usr/local/sbin/nvdriver-bind-dev-nodes \
+  /usr/local/sbin/nvdriver_gpu_minor.py \
   /usr/local/sbin/nvdriver-cdi-patch \
   /usr/local/sbin/nvdriver-tune \
   /etc/default/nvdriver-tune \
