@@ -1086,7 +1086,7 @@ fn device_default_va_caps_with_pte_retry() {
     assert_eq!(rc, 0);
     assert_eq!(word(&ordinary, 0), 49);
     // Both 192-byte replies are identical in the stock GV100 instruction oracle.
-    let expected = (0, ordinary);
+    let expected = (0, ordinary.clone());
     assert_eq!(caps(&mut node, client, client, 0x4, 0), expected);
     let second = root(&mut node, &who);
     assert_eq!(caps(&mut node, second, client, 0x4, 0), expected);
@@ -1099,15 +1099,89 @@ fn device_default_va_caps_with_pte_retry() {
         caps(&mut node, client, 0, 0x4, 0).0,
         status::NOT_SUPPORTED.0
     );
-    // A requested 128 KiB page size or a configured VA size needs its own geometry.
+    // A requested 128 KiB page size still needs its own geometry.
     assert_eq!(
         caps(&mut node, client, client, 0x404, 0).0,
         status::NOT_SUPPORTED.0
     );
+    // VASPACE_SIZE (0x8) is the device's own default space: stock deviceInitClientShare
+    // takes the limit from vaSpaceSize and the start from VA_START_MIN. 0x801806 does not
+    // report the limit, so the reply keeps the chip's 49-bit 64K geometry.
+    for (flags, va_size) in [
+        (0x0cu32, 1u64 << 32),
+        (0x0cu32, 1u64 << 40),
+        (0x100cu32, 1u64 << 40), // libEGL_nvidia 3D context (NV01_DEVICE_0 flags)
+    ] {
+        let (rc, configured) = caps(&mut node, client, client, flags, va_size);
+        assert_eq!(rc, 0, "flags {flags:#x} size {va_size:#x}");
+        assert_eq!(word(&configured, 0), 49);
+        assert_eq!(word(&configured, 4), 21);
+        assert_eq!(word(&configured, 12), 0x1_0000);
+        assert_eq!(
+            u64::from_le_bytes(configured[168..176].try_into().unwrap()),
+            0x10_0000
+        );
+        assert_eq!(configured, ordinary, "flags {flags:#x} size {va_size:#x}");
+    }
+    // A configured size past the 49-bit root is refused at device allocation, like
+    // stock's gvaspaceConstruct_.
+    let sized = |node: &mut Node, flags: u32, va_size: u64| {
+        let mut params = [0; 56];
+        params[4..8].copy_from_slice(&client.to_le_bytes());
+        params[16..20].copy_from_slice(&flags.to_le_bytes());
+        params[24..32].copy_from_slice(&va_size.to_le_bytes());
+        alloc(node, &who, client, CLASS_DEVICE, &params)
+    };
     assert_eq!(
-        caps(&mut node, client, client, 0x0c, 1 << 32).0,
-        status::NOT_SUPPORTED.0
+        sized(&mut node, 0x0c, (1 << 49) + 1).0,
+        status::INVALID_ARGUMENT.0
     );
+    // The index-3 VASPACE alias names the same bounded default space.
+    let mut gl_device_params = [0; 56];
+    gl_device_params[4..8].copy_from_slice(&client.to_le_bytes());
+    gl_device_params[16..20].copy_from_slice(&0x100cu32.to_le_bytes());
+    gl_device_params[24..32].copy_from_slice(&(1u64 << 40).to_le_bytes());
+    let (status_sized, device_gl) = alloc(&mut node, &who, client, CLASS_DEVICE, &gl_device_params);
+    assert_eq!(status_sized, 0);
+    let alloc_call = Call {
+        caller: who,
+        escape: escape::RM_ALLOC,
+        control_node: true,
+    };
+    let mut alias_request = [0u8; 0x30];
+    alias_request[0..4].copy_from_slice(&client.to_le_bytes());
+    alias_request[4..8].copy_from_slice(&device_gl.to_le_bytes());
+    alias_request[12..16].copy_from_slice(&super::vaspace::CLASS_VASPACE.to_le_bytes());
+    alias_request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut alias_block = std::vec![0u8; super::vaspace::PARAMS_BYTES];
+    alias_block[0..4].copy_from_slice(&3u32.to_le_bytes());
+    let (alias_rc, alias_top) =
+        escape_call(&mut node, &alloc_call, &alias_request, &mut alias_block);
+    assert_eq!((alias_rc, word(&alias_top, 40)), (0, 0));
+    let alias_handle = word(&alias_top, 8);
+    assert_eq!(
+        u64::from_le_bytes(alias_block[40..48].try_into().unwrap()),
+        0x10_0000
+    );
+    assert_eq!(
+        u64::from_le_bytes(alias_block[8..16].try_into().unwrap()),
+        (1u64 << 40) - 0x10_0000
+    );
+    // A named VASpace handle asked through 0x801806 still resolves and answers the same.
+    let mut alias_request2 = [0u8; 32];
+    alias_request2[0..4].copy_from_slice(&client.to_le_bytes());
+    alias_request2[4..8].copy_from_slice(&device_gl.to_le_bytes());
+    alias_request2[8..12].copy_from_slice(&super::vaspace::CMD_VA_CAPS.to_le_bytes());
+    alias_request2[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
+    alias_request2[24..28].copy_from_slice(&(super::vaspace::VA_CAPS_BYTES as u32).to_le_bytes());
+    let mut caps_buf = std::vec![0u8; super::vaspace::VA_CAPS_BYTES];
+    caps_buf[164..168].copy_from_slice(&alias_handle.to_le_bytes());
+    let (_, alias_reply) = escape_call(&mut node, &call, &alias_request2, &mut caps_buf);
+    assert_eq!(word(&alias_reply, 28), 0);
+    // The control does not rewrite hVASpace (bytes 164..168); everything else matches.
+    assert_eq!(&caps_buf[164..168], &alias_handle.to_le_bytes());
+    assert_eq!(&caps_buf[..164], &ordinary[..164]);
+    assert_eq!(&caps_buf[168..], &ordinary[168..]);
     let mut invalid_size = [0; 56];
     invalid_size[4..8].copy_from_slice(&client.to_le_bytes());
     invalid_size[16] = 0x0c;
@@ -9971,6 +10045,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -9996,6 +10071,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -10036,6 +10112,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -11486,6 +11563,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -11511,6 +11589,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -11574,6 +11653,7 @@ fn gsp_forwarded_subdevice_answers_host_side_fabric_probe() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -13664,12 +13744,26 @@ fn semsurf_ref_memory_dup_and_kernel_bar1_phys_map() {
     let va_a = node
         .classes
         .memory
-        .alloc_dma_va(uclient, 0, 0xbeef_0202, 0x0000_0001, 0x0500_0000)
+        .alloc_dma_va(
+            uclient,
+            0,
+            0xbeef_0202,
+            0x0000_0001,
+            0x0500_0000,
+            crate::mmu::v2_map::VA_LIMIT,
+        )
         .expect("80 MiB dynamic VA");
     let va_b = node
         .classes
         .memory
-        .alloc_dma_va(uclient, 0, 0xbeef_0202, 0xbfef_1001, 0x01fe_0000)
+        .alloc_dma_va(
+            uclient,
+            0,
+            0xbeef_0202,
+            0xbfef_1001,
+            0x01fe_0000,
+            crate::mmu::v2_map::VA_LIMIT,
+        )
         .expect("non-overlapping VA for same handle & 0x3ff");
     assert!(va_b >= va_a + 0x0500_0000);
     let freed_sz = node
@@ -15524,6 +15618,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -15560,6 +15655,7 @@ fn first_subdevice_for_gpu_matches_gpu_id_zero_exactly() {
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb: None,
@@ -21808,6 +21904,696 @@ mod pr10_tests {
         assert_eq!(engine.vram_maps.len(), 2);
     }
 
+    /// A device with `VASPACE_SIZE` (`0x1_1000_0000`, 4.25 GiB) and a 4 GiB dynamic
+    /// `NV_ESC_RM_MAP_MEMORY_DMA` in its default space. A GSP-RM target must return
+    /// `NO_MEMORY` because the only candidate range of the low window reaches into
+    /// the server-reserved `[0x1_0000_0000, 0x1_2000_0000)`; a non-GSP target keeps
+    /// the whole low window and gets `0x20_0000`.
+    #[test]
+    fn map_memory_dma_dynamic_4gib_in_configured_space_excludes_gsp_reservation() {
+        fn run(gsp: bool) -> (u32, u64, u64) {
+            let mut node = shared_dir_node(1, gsp);
+            let mut os = TestOs::default();
+            let mut eng = TestEngine::active();
+            let who = caller(21, false, 0b11);
+            let cl = root(&mut node, &who);
+            let mut dev_p = device_block(cl);
+            dev_p[16..20].copy_from_slice(&0x0cu32.to_le_bytes()); // VASPACE_SIZE | RETRY_PTE
+            dev_p[24..32].copy_from_slice(&0x1_1000_0000u64.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    cl,
+                    0x101,
+                    CLASS_DEVICE,
+                    &mut dev_p
+                ),
+                0
+            );
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    0x101,
+                    0x102,
+                    0x70,
+                    &mut [0u8; 24]
+                ),
+                0
+            );
+            let mut vid_p = [0u8; memory::PARAMS];
+            vid_p[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+            vid_p[64..72].copy_from_slice(&0x1_0000_0000u64.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    0x101,
+                    0x103,
+                    memory::CLASS_VIDEO,
+                    &mut vid_p
+                ),
+                0
+            );
+            let mut map_top = [0u8; 0x40];
+            map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+            map_top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+            map_top[8..12].copy_from_slice(&0x102u32.to_le_bytes());
+            map_top[12..16].copy_from_slice(&0x103u32.to_le_bytes());
+            let st = run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut [],
+            );
+            let va = u64::from_le_bytes(map_top[0x30..0x38].try_into().unwrap());
+            let limit = node
+                .classes
+                .ancestor_device(cl, 0x101)
+                .map_or(0, |d| d.default_va_limit);
+            (st, va, limit)
+        }
+        let (st, va, limit) = run(true);
+        assert_eq!(limit, 0x1_1000_0000 - 1);
+        assert_eq!(st, status::NO_MEMORY.0, "GSP dynamic 4 GiB map: va {va:#x}");
+        let (st, va, limit) = run(false);
+        assert_eq!(limit, 0x1_1000_0000 - 1);
+        assert_eq!(st, 0, "non-GSP dynamic 4 GiB map: va {va:#x}");
+        assert_eq!(va, 0x20_0000);
+    }
+
+    /// The low fallback window must not count a `Backing::Virtual` reservation of an
+    /// independent explicit VA space as occupied. A 4.25 GiB self-shared device space
+    /// with no room above the 4.5 GiB dynamic base falls back to `VA_START_MIN`; an
+    /// explicit space on the same GPU that fixed [0x10_0000, 0x1_1fff_ffff] there must
+    /// not turn that 64 KiB map into `NO_MEMORY`.
+    #[test]
+    fn map_memory_dma_low_fallback_ignores_independent_root_reservation() {
+        let mut node = shared_dir_node(1, false);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let who = caller(21, false, 0b11);
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[16..20].copy_from_slice(&0x0cu32.to_le_bytes()); // VASPACE_SIZE | RETRY_PTE
+        dev_p[24..32].copy_from_slice(&0x1_2000_0001u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                cl,
+                0x101,
+                CLASS_DEVICE,
+                &mut dev_p
+            ),
+            0
+        );
+        // Independent explicit VA space on the same GPU: [0x10_0000, 0x1_1fff_ffff].
+        let mut vas_p = [0u8; 56];
+        vas_p[8..16].copy_from_slice(&0x1_2000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, 0x101, 0x201, 0x90f1, &mut vas_p),
+            0
+        );
+        // Fixed non-sparse 0x50a0 reservation with 4 KiB pages in that explicit space.
+        let mut res_p = [0u8; memory::PARAMS];
+        res_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        res_p[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED).to_le_bytes());
+        res_p[24..28].copy_from_slice(&(1u32 << 23).to_le_bytes()); // 4 KiB pages
+        res_p[64..72].copy_from_slice(&0x1_1ff0_0000u64.to_le_bytes());
+        res_p[80..88].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        res_p[108..112].copy_from_slice(&0x201u32.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x101,
+                0x301,
+                memory::CLASS_VIRTUAL,
+                &mut res_p
+            ),
+            0
+        );
+        let reserved = node.classes.memory.find(cl, 0x301).expect("virtual object");
+        assert!(
+            matches!(
+                reserved.backing,
+                Backing::Virtual {
+                    space: 0x201,
+                    range: Some(memory::Extent {
+                        base: 0x10_0000,
+                        last: 0x1_1fff_ffff,
+                    }),
+                    ..
+                }
+            ),
+            "reservation must be [0x10_0000, 0x1_1fff_ffff] in the explicit space: {:?}",
+            reserved.backing
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x101,
+                0x102,
+                0x70,
+                &mut [0u8; 24]
+            ),
+            0
+        );
+        let mut vid_p = [0u8; memory::PARAMS];
+        vid_p[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+        vid_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x101,
+                0x103,
+                memory::CLASS_VIDEO,
+                &mut vid_p
+            ),
+            0
+        );
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+        map_top[8..12].copy_from_slice(&0x102u32.to_le_bytes());
+        map_top[12..16].copy_from_slice(&0x103u32.to_le_bytes());
+        map_top[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(
+            u64::from_le_bytes(map_top[0x30..0x38].try_into().unwrap()),
+            0x10_0000,
+            "independent root reservation must not push the fallback VA"
+        );
+    }
+
+    /// `space_limit_for_map` must follow the same device precedence as the page-directory
+    /// and space-ID resolvers: a subdevice handle passed as `hDevice` is not a Device and
+    /// is skipped, so the VA limit comes from the DMA object's ancestor Device.
+    #[test]
+    fn map_memory_dma_limit_follows_space_device_over_subdevice_handle() {
+        let mut node = shared_dir_node(1, false);
+        let mut os = TestOs::default();
+        let mut eng = TestEngine::active();
+        let who = caller(21, false, 0b11);
+        let cl = root(&mut node, &who);
+        // Device A: 16 GiB space; device B: 8 GiB space on the same non-GSP GPU.
+        let mut dev_a = device_block(cl);
+        dev_a[16..20].copy_from_slice(&0x0cu32.to_le_bytes());
+        dev_a[24..32].copy_from_slice(&0x4_0000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                cl,
+                0x101,
+                CLASS_DEVICE,
+                &mut dev_a
+            ),
+            0
+        );
+        let mut dev_b = device_block(cl);
+        dev_b[16..20].copy_from_slice(&0x0cu32.to_le_bytes());
+        dev_b[24..32].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                cl,
+                0x111,
+                CLASS_DEVICE,
+                &mut dev_b
+            ),
+            0
+        );
+        assert_eq!(
+            node.classes
+                .ancestor_device(cl, 0x101)
+                .map(|d| d.default_va_limit),
+            Some(0x3_ffff_ffff)
+        );
+        assert_eq!(
+            node.classes
+                .ancestor_device(cl, 0x111)
+                .map(|d| d.default_va_limit),
+            Some(0x1_ffff_ffff)
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x111,
+                0x201,
+                CLASS_SUBDEVICE,
+                &mut [0u8; 4]
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x101,
+                0x102,
+                0x70,
+                &mut [0u8; 24]
+            ),
+            0
+        );
+        let mut vid_p = [0u8; memory::PARAMS];
+        vid_p[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+        vid_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x101,
+                0x103,
+                memory::CLASS_VIDEO,
+                &mut vid_p
+            ),
+            0
+        );
+        let fixed_va = 0x3_0000_0000u64;
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&0x201u32.to_le_bytes()); // B's subdevice as hDevice
+        map_top[8..12].copy_from_slice(&0x102u32.to_le_bytes());
+        map_top[12..16].copy_from_slice(&0x103u32.to_le_bytes());
+        map_top[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+        map_top[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+        map_top[0x30..0x38].copy_from_slice(&fixed_va.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            0,
+            "12 GiB fixed VA fits device A's 16 GiB space selected through DMA ancestry"
+        );
+        assert_eq!(
+            u64::from_le_bytes(map_top[0x30..0x38].try_into().unwrap()),
+            fixed_va
+        );
+
+        // Mirror case: device C is 8 GiB, hDevice is A's subdevice (16 GiB). The
+        // limit must still come from C (through the DMA ancestry), so a fixed VA at
+        // 10 GiB (unmapped: no overlap with the earlier mapping) is rejected instead
+        // of passing on A's larger limit.
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x101,
+                0x212,
+                CLASS_SUBDEVICE,
+                &mut 2u32.to_le_bytes()
+            ),
+            0
+        );
+        let mut dev_c = device_block(cl);
+        dev_c[16..20].copy_from_slice(&0x0cu32.to_le_bytes());
+        dev_c[24..32].copy_from_slice(&0x2_0000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                cl,
+                0x121,
+                CLASS_DEVICE,
+                &mut dev_c
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x111,
+                0x211,
+                CLASS_SUBDEVICE,
+                &mut 1u32.to_le_bytes()
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x121,
+                0x122,
+                0x70,
+                &mut [0u8; 24]
+            ),
+            0
+        );
+        let mut vid_c_p = [0u8; memory::PARAMS];
+        vid_c_p[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+        vid_c_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x121,
+                0x123,
+                memory::CLASS_VIDEO,
+                &mut vid_c_p
+            ),
+            0
+        );
+        let mut map_c = [0u8; 0x40];
+        map_c[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_c[4..8].copy_from_slice(&0x212u32.to_le_bytes()); // A's subdevice as hDevice
+        map_c[8..12].copy_from_slice(&0x122u32.to_le_bytes());
+        map_c[12..16].copy_from_slice(&0x123u32.to_le_bytes());
+        map_c[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+        map_c[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+        let unmapped_va = 0x2_8000_0000u64; // 10 GiB
+        map_c[0x30..0x38].copy_from_slice(&unmapped_va.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut map_c, &mut []),
+            status::INVALID_ARGUMENT.0,
+            "10 GiB fixed VA exceeds device C's 8 GiB space selected through DMA ancestry"
+        );
+    }
+
+    /// A fixed `0x50a0` reservation that fails `reserve_page_tables` stays in the
+    /// memory table as an orphan (`handle == 0, space == 0`) stamped with the target
+    /// root. A dynamic fallback in the same space must use that stored stamp and keep
+    /// the range occupied, instead of resolving the orphan by handle (which picks
+    /// another Device of the client) and returning an overlapping address.
+    #[test]
+    fn map_memory_dma_low_fallback_respects_stamped_orphan_of_its_root() {
+        use crate::rmapi::channel::PageDir;
+        let mut node = shared_dir_node(1, false);
+        let mut os = TestOs {
+            fail_reserve_page_tables: true,
+            ..TestOs::default()
+        };
+        let mut eng = TestEngine::active();
+        let who = caller(21, false, 0b11);
+        let cl = root(&mut node, &who);
+        // Device A (16 GiB default) and device B: 4.5 GiB + 1 B self-shared space.
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                cl,
+                0x101,
+                CLASS_DEVICE,
+                &mut device_block(cl)
+            ),
+            0
+        );
+        let mut dev_b = device_block(cl);
+        dev_b[16..20].copy_from_slice(&0x0cu32.to_le_bytes());
+        dev_b[24..32].copy_from_slice(&0x1_2000_0001u64.to_le_bytes());
+        dev_b[48] = 0; // optional VA mode: `hVASpace == 0` in 0x50a0 is allowed
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                cl,
+                0x111,
+                CLASS_DEVICE,
+                &mut dev_b
+            ),
+            0
+        );
+        for (handle, address) in [(0x101u32, 0x2000_0000u64), (0x111, 0x3000_0000)] {
+            let dir = PageDir {
+                address,
+                entries: 512,
+                sysmem: false,
+            };
+            assert_eq!(
+                node.classes
+                    .set_device_default_directory(cl, handle, Some(dir)),
+                status::OK
+            );
+        }
+        let b_sid = node
+            .classes
+            .ancestor_device(cl, 0x111)
+            .unwrap()
+            .default_space_id;
+        // Fixed 64 KiB non-sparse 4 KiB virtual allocation at 0x10_0000 under B:
+        // reserve_page_tables fails and the range is kept as an orphan with B's stamp.
+        let mut res_p = [0u8; memory::PARAMS];
+        res_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        res_p[8..12].copy_from_slice(&(memory::FLAG_VIRTUAL | memory::FLAG_FIXED).to_le_bytes());
+        res_p[24..28].copy_from_slice(&(1u32 << 23).to_le_bytes());
+        res_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        res_p[80..88].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x111,
+                0x301,
+                memory::CLASS_VIRTUAL,
+                &mut res_p
+            ),
+            status::INSUFFICIENT_RESOURCES.0
+        );
+        assert_eq!(
+            node.classes
+                .memory
+                .objects
+                .iter()
+                .flatten()
+                .filter(|o| matches!(o.backing, Backing::Virtual { range: Some(_), .. }))
+                .count(),
+            1,
+            "the failed reservation must stay as an orphan"
+        );
+        os.fail_reserve_page_tables = false;
+        // Dynamic 64 KiB map in B's default space: the primary window is one byte wide,
+        // so it falls back to VA_START_MIN, where the orphan still occupies 0x10_0000.
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x111,
+                0x112,
+                0x70,
+                &mut [0u8; 24]
+            ),
+            0
+        );
+        let mut vid_p = [0u8; memory::PARAMS];
+        vid_p[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+        vid_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x111,
+                0x113,
+                memory::CLASS_VIDEO,
+                &mut vid_p
+            ),
+            0
+        );
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&0x111u32.to_le_bytes());
+        map_top[8..12].copy_from_slice(&0x112u32.to_le_bytes());
+        map_top[12..16].copy_from_slice(&0x113u32.to_le_bytes());
+        map_top[0x18..0x20].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            0
+        );
+        assert_eq!(
+            u64::from_le_bytes(map_top[0x30..0x38].try_into().unwrap()),
+            0x11_0000,
+            "the orphan of B's root (sid {b_sid}) must keep 0x10_0000 occupied"
+        );
+    }
+
+    /// A fixed mapping beyond the device's space limit must fail with `INVALID_ARGUMENT`
+    /// even when another client already holds that VA in the shared directory (the
+    /// shared-overlap check would otherwise answer `NO_MEMORY` first).
+    #[test]
+    fn map_memory_dma_fixed_va_out_of_bounds_reports_invalid_argument_over_shared_overlap() {
+        let mut node = shared_dir_node(1, false);
+        let mut eng = TestEngine::active();
+        let taken = 0x30_0000u64; // 3 MiB
+        assert_eq!(
+            shared_dir_map_with(&mut node, 22, 0, Some(taken), None, &mut eng),
+            (0, taken)
+        );
+        let mut os = TestOs::default();
+        let who = caller(21, false, 0b11);
+        let cl = root(&mut node, &who);
+        let mut dev_p = device_block(cl);
+        dev_p[16..20].copy_from_slice(&0x0cu32.to_le_bytes()); // VASPACE_SIZE | RETRY_PTE
+        dev_p[24..32].copy_from_slice(&0x20_0000u64.to_le_bytes()); // 2 MiB space
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                cl,
+                0x101,
+                CLASS_DEVICE,
+                &mut dev_p
+            ),
+            0
+        );
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x101,
+                0x102,
+                0x70,
+                &mut [0u8; 24]
+            ),
+            0
+        );
+        let mut vid_p = [0u8; memory::PARAMS];
+        vid_p[0..4].copy_from_slice(&0x474c_0000u32.to_le_bytes());
+        vid_p[64..72].copy_from_slice(&0x1_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                cl,
+                0x101,
+                0x103,
+                memory::CLASS_VIDEO,
+                &mut vid_p
+            ),
+            0
+        );
+        let mut map_top = [0u8; 0x40];
+        map_top[0..4].copy_from_slice(&cl.to_le_bytes());
+        map_top[4..8].copy_from_slice(&0x101u32.to_le_bytes());
+        map_top[8..12].copy_from_slice(&0x102u32.to_le_bytes());
+        map_top[12..16].copy_from_slice(&0x103u32.to_le_bytes());
+        map_top[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+        map_top[0x20..0x24].copy_from_slice(&0x0000_8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+        map_top[0x30..0x38].copy_from_slice(&taken.to_le_bytes());
+        assert_eq!(
+            run_escape(
+                &mut node,
+                &mut os,
+                &mut eng,
+                who,
+                0x57,
+                &mut map_top,
+                &mut []
+            ),
+            status::INVALID_ARGUMENT.0,
+            "3 MiB is beyond the device's 2 MiB space limit"
+        );
+    }
+
     mod mem_mapper_tests {
         include!("mem_mapper_tests.rs");
     }
@@ -21848,6 +22634,7 @@ mod pr10_tests {
         cap_fds: Vec<(i32, u32)>,
         acquired_caps: Vec<(u32, i32, u64)>,
         released_caps: Vec<u64>,
+        fail_reserve_page_tables: bool,
     }
 
     impl OsMemory for TestOs {
@@ -21953,6 +22740,9 @@ mod pr10_tests {
         }
         fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
         fn reserve_page_tables(&mut self, _: u32, _: u64, _: u64) -> nv_rs_abi::NvStatus {
+            if self.fail_reserve_page_tables {
+                return status::INSUFFICIENT_RESOURCES;
+            }
             status::OK
         }
         fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), nv_rs_abi::NvStatus> {
@@ -24748,7 +25538,16 @@ mod pr10_tests {
         );
     }
 
-    fn eviction_fixture(mut g: Gpu) -> (Box<Node>, TestOs, TestEngine, memory::Object, u32) {
+    fn eviction_fixture(g: Gpu) -> (Box<Node>, TestOs, TestEngine, memory::Object, u32) {
+        eviction_fixture_dev(g, 0)
+    }
+
+    /// Like [`eviction_fixture`], with a `VASPACE_SIZE` device space of `va_size` bytes when
+    /// non-zero.
+    fn eviction_fixture_dev(
+        mut g: Gpu,
+        va_size: u64,
+    ) -> (Box<Node>, TestOs, TestEngine, memory::Object, u32) {
         let mut node = Box::new(Node::new());
         let gpu = g.card.gpu_id;
         g.facts.as_mut().unwrap().video = Some(VideoRegion {
@@ -24759,7 +25558,12 @@ mod pr10_tests {
         node.gpu_open(0).unwrap();
         let who = caller(74, false, 1);
         let cl = root(&mut node, &who);
-        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        let mut dev_p = device_block(cl);
+        if va_size != 0 {
+            dev_p[16..20].copy_from_slice(&0x8u32.to_le_bytes()); // VASPACE_SIZE
+            dev_p[24..32].copy_from_slice(&va_size.to_le_bytes());
+        }
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
         assert_eq!(st, 0);
         let mut eng = TestEngine::active();
         let mut os = TestOs::default();
@@ -24843,6 +25647,211 @@ mod pr10_tests {
         );
         assert!(eng.sysmem_maps.is_empty());
         assert_eq!(os.freed_pages, [0x1000_0001]);
+    }
+
+    /// A mapping that ends in `NO_MEMORY` because the bounded VA search and the low fallback
+    /// window have no room must not have promoted the displaced object into video memory.
+    #[test]
+    fn eviction_map_without_va_does_not_promote_system_memory() {
+        let mut node = Box::new(Node::new());
+        let mut g = v100(0);
+        g.facts.as_mut().unwrap().video = Some(VideoRegion {
+            base: 0x1000_0000,
+            last: 0x100f_ffff,
+        });
+        node.gpus.add(g).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(74, false, 1);
+        let cl = root(&mut node, &who);
+        // 1 MiB + 32 KiB default space: neither the bounded window nor the low fallback
+        // (which starts at VA_START_MIN 0x10_0000) can hold the 128 KiB map.
+        let mut dev_p = device_block(cl);
+        dev_p[16..20].copy_from_slice(&0x8u32.to_le_bytes()); // VASPACE_SIZE
+        dev_p[24..32].copy_from_slice(&0x10_8000u64.to_le_bytes());
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &dev_p);
+        assert_eq!(st, 0);
+        let mut eng = TestEngine::active();
+        let mut os = TestOs::default();
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        for (h, attr) in [(0x4101, 2u32 << 27), (0x4102, 0)] {
+            let mut p = [0u8; memory::PARAMS];
+            p[..4].copy_from_slice(&1u32.to_le_bytes());
+            p[24..28].copy_from_slice(&attr.to_le_bytes());
+            p[64..72].copy_from_slice(&0x20000u64.to_le_bytes());
+            assert_eq!(
+                alloc_with(
+                    &mut node,
+                    &mut os,
+                    &mut eng,
+                    who,
+                    cl,
+                    dev,
+                    h,
+                    memory::CLASS_VIDEO,
+                    &mut p
+                ),
+                0
+            );
+        }
+        let source = node.classes.memory.find(cl, 0x4102).unwrap();
+        os.gtt = true;
+        let mut va = [0u8; 24];
+        va[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f2, 0x70, &mut va),
+            0
+        );
+        assert_eq!(
+            node.classes.evict_one(&mut os, &mut eng, source.gpu),
+            Ok(true)
+        );
+        let host_backing = node.classes.memory.find(cl, source.handle).unwrap().backing;
+        assert!(matches!(host_backing, Backing::System { .. }));
+        assert_eq!(
+            node.classes.memory.find(cl, source.handle),
+            Some(memory::Object {
+                backing: host_backing,
+                ..source
+            })
+        );
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        eng.copy_endpoints.clear();
+        let mut dma = [0u8; 0x40];
+        dma[..4].copy_from_slice(&cl.to_le_bytes());
+        dma[4..8].copy_from_slice(&dev.to_le_bytes());
+        dma[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+        dma[12..16].copy_from_slice(&source.handle.to_le_bytes());
+        dma[24..32].copy_from_slice(&source.size.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
+            status::NO_MEMORY.0
+        );
+        let after = node.classes.memory.find(cl, source.handle).unwrap();
+        assert_eq!(
+            after.backing, host_backing,
+            "a failed VA search must leave the displaced object in system memory"
+        );
+        assert!(eng.copy_endpoints.is_empty(), "no promotion copy may run");
+    }
+
+    /// A 4.25 GiB + 64 KiB device space has its bounded dynamic window above
+    /// `0x1_2000_0000` but only 64 KiB in the lower fallback window: a 128 KiB map is placed
+    /// by the bounded search and must still promote the displaced object.
+    #[test]
+    fn eviction_map_promotes_when_only_bounded_window_has_va() {
+        let (mut node, mut os, mut eng, source, dev) =
+            eviction_fixture_dev(v100(0), 0x40_0001_0000);
+        let who = caller(74, false, 1);
+        let cl = source.client;
+        let mut va = [0u8; 24];
+        va[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f2, 0x70, &mut va),
+            0
+        );
+        assert_eq!(
+            node.classes.evict_one(&mut os, &mut eng, source.gpu),
+            Ok(true)
+        );
+        let host_backing = node.classes.memory.find(cl, source.handle).unwrap().backing;
+        assert!(matches!(host_backing, Backing::System { .. }));
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        eng.copy_endpoints.clear();
+        let mut dma = [0u8; 0x40];
+        dma[..4].copy_from_slice(&cl.to_le_bytes());
+        dma[4..8].copy_from_slice(&dev.to_le_bytes());
+        dma[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+        dma[12..16].copy_from_slice(&source.handle.to_le_bytes());
+        dma[24..32].copy_from_slice(&source.size.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
+            0
+        );
+        let out_va = u64::from_le_bytes(dma[0x30..0x38].try_into().unwrap());
+        assert!(out_va >= 0x1_2000_0000, "bounded window VA: {out_va:#x}");
+        assert_eq!(node.classes.memory.find(cl, source.handle), Some(source));
+        assert!(!eng.copy_endpoints.is_empty());
+        let memory = &node.classes.memory;
+        assert!(memory.has_backing_ref(source.gpu, source.backing));
+        assert!(!memory.has_backing_ref(source.gpu, host_backing));
+    }
+
+    /// A fixed-VA mapping promotes the displaced object before its reservation (which pins
+    /// the memory handle and would make the original extent unavailable).
+    #[test]
+    fn eviction_fixed_va_map_promotes_displaced_memory() {
+        let (mut node, mut os, mut eng, source, dev) = eviction_fixture(v100(0));
+        let who = caller(74, false, 1);
+        let cl = source.client;
+        let mut va = [0u8; 24];
+        va[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f2, 0x70, &mut va),
+            0
+        );
+        assert_eq!(
+            node.classes.evict_one(&mut os, &mut eng, source.gpu),
+            Ok(true)
+        );
+        let host_backing = node.classes.memory.find(cl, source.handle).unwrap().backing;
+        assert!(matches!(host_backing, Backing::System { .. }));
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        eng.copy_endpoints.clear();
+        let mut dma = [0u8; 0x40];
+        dma[..4].copy_from_slice(&cl.to_le_bytes());
+        dma[4..8].copy_from_slice(&dev.to_le_bytes());
+        dma[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+        dma[12..16].copy_from_slice(&source.handle.to_le_bytes());
+        dma[24..32].copy_from_slice(&source.size.to_le_bytes());
+        dma[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+        dma[0x30..0x38].copy_from_slice(&0x10_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
+            0
+        );
+        assert_eq!(node.classes.memory.find(cl, source.handle), Some(source));
+        assert!(!eng.copy_endpoints.is_empty());
+        let memory = &node.classes.memory;
+        assert!(memory.has_backing_ref(source.gpu, source.backing));
+        assert!(!memory.has_backing_ref(source.gpu, host_backing));
+    }
+
+    /// A fixed VA outside the space fails with `INVALID_ARGUMENT` before the promotion.
+    #[test]
+    fn eviction_fixed_va_out_of_bounds_does_not_promote() {
+        let (mut node, mut os, mut eng, source, dev) =
+            eviction_fixture_dev(v100(0), 0x40_0001_0000);
+        let who = caller(74, false, 1);
+        let cl = source.client;
+        let mut va = [0u8; 24];
+        va[8..16].copy_from_slice(&0x1000_0000u64.to_le_bytes());
+        assert_eq!(
+            alloc_with(&mut node, &mut os, &mut eng, who, cl, dev, 0x70f2, 0x70, &mut va),
+            0
+        );
+        assert_eq!(
+            node.classes.evict_one(&mut os, &mut eng, source.gpu),
+            Ok(true)
+        );
+        let host_backing = node.classes.memory.find(cl, source.handle).unwrap().backing;
+        assert!(matches!(host_backing, Backing::System { .. }));
+        eng.eviction = Some(ScrubCeOutcome::Done);
+        eng.copy_endpoints.clear();
+        let mut dma = [0u8; 0x40];
+        dma[..4].copy_from_slice(&cl.to_le_bytes());
+        dma[4..8].copy_from_slice(&dev.to_le_bytes());
+        dma[8..12].copy_from_slice(&0x70f2u32.to_le_bytes());
+        dma[12..16].copy_from_slice(&source.handle.to_le_bytes());
+        dma[24..32].copy_from_slice(&source.size.to_le_bytes());
+        dma[0x20..0x24].copy_from_slice(&0x8000u32.to_le_bytes()); // DMA_OFFSET_FIXED
+        dma[0x30..0x38].copy_from_slice(&0x40_0001_0000u64.to_le_bytes());
+        assert_eq!(
+            run_escape(&mut node, &mut os, &mut eng, who, 0x57, &mut dma, &mut []),
+            status::INVALID_ARGUMENT.0
+        );
+        let after = node.classes.memory.find(cl, source.handle).unwrap();
+        assert_eq!(after.backing, host_backing);
+        assert!(eng.copy_endpoints.is_empty());
     }
 
     #[test]
@@ -26428,7 +27437,18 @@ mod pr10_tests {
         let (alloc_va, _) = node
             .classes
             .alloc_dma_va(
-                cl1, 0, 0x7002, 0x3e02, gpu1, 0, dev1_sid, 0x1_0000, 0x1_0000, None,
+                cl1,
+                0,
+                0x7002,
+                0x3e02,
+                gpu1,
+                0,
+                dev1_sid,
+                0x1_0000,
+                0x1_0000,
+                None,
+                crate::mmu::v2_map::VA_LIMIT,
+                false,
             )
             .expect("dynamic VA allocation on GPU 1");
         assert!(
@@ -31108,7 +32128,18 @@ mod pr10_tests {
         let (dyn_va, _) = node
             .classes
             .alloc_dma_va(
-                cl, 0, 0x70f9, 0x3e99, gpu_id, 0, dev_sid, 0x1_0000, 0x1_0000, None,
+                cl,
+                0,
+                0x70f9,
+                0x3e99,
+                gpu_id,
+                0,
+                dev_sid,
+                0x1_0000,
+                0x1_0000,
+                None,
+                crate::mmu::v2_map::VA_LIMIT,
+                false,
             )
             .expect("dynamic VA alloc must succeed outside quarantined range");
         assert!(
@@ -31768,26 +32799,76 @@ mod pr10_tests {
         // with matching space_id (via hw_space_matches), while an unrelated SplitVAS root is unaffected.
         let fallback_va_same_sid = node
             .classes
-            .alloc_space_dma_va(gpu_id, 0, dev2_sid, 0x1_0000, 0x1_0000);
+            .alloc_space_dma_va(
+                gpu_id,
+                false,
+                0,
+                dev2_sid,
+                0x1_0000,
+                0x1_0000,
+                crate::mmu::v2_map::VA_LIMIT,
+                false,
+            )
+            .expect("fallback VA");
         assert!(
             fallback_va_same_sid >= q_va + q_len,
             "alloc_space_dma_va {fallback_va_same_sid:#x} must skip QuarantinedVirtual matched by space_id"
         );
-        let fallback_va_same_pdb =
-            node.classes
-                .alloc_space_dma_va(gpu_id, pdb2.address, dev2_sid, 0x1_0000, 0x1_0000);
+        let fallback_va_same_pdb = node
+            .classes
+            .alloc_space_dma_va(
+                gpu_id,
+                false,
+                pdb2.address,
+                dev2_sid,
+                0x1_0000,
+                0x1_0000,
+                crate::mmu::v2_map::VA_LIMIT,
+                false,
+            )
+            .expect("fallback VA");
         assert!(
             fallback_va_same_pdb >= q_va + q_len,
             "alloc_space_dma_va {fallback_va_same_pdb:#x} must skip QuarantinedVirtual matched by (pdb, space_id)"
         );
         let dev1_sid = node.classes.device_default_space_id(cl, dev1);
-        let fallback_va_other_root =
-            node.classes
-                .alloc_space_dma_va(gpu_id, pdb1.address, dev1_sid, 0x1_0000, 0x1_0000);
+        let fallback_va_other_root = node
+            .classes
+            .alloc_space_dma_va(
+                gpu_id,
+                false,
+                pdb1.address,
+                dev1_sid,
+                0x1_0000,
+                0x1_0000,
+                crate::mmu::v2_map::VA_LIMIT,
+                false,
+            )
+            .expect("fallback VA");
         assert_eq!(
             fallback_va_other_root, q_va,
             "independent SplitVAS root must not be blocked by dev2's QuarantinedVirtual extent"
         );
+        // A small (4 GiB) space bound keeps the fallback allocator inside its geometry.
+        let small_limit = 0xffff_ffffu64;
+        let small_fallback = node
+            .classes
+            .alloc_space_dma_va(
+                gpu_id,
+                false,
+                0x55,
+                0x55,
+                0x1_0000,
+                0x1_0000,
+                small_limit,
+                false,
+            )
+            .expect("small-space fallback VA");
+        assert_eq!(small_fallback, crate::rmapi::vaspace::VA_START_MIN);
+        assert!(node
+            .classes
+            .alloc_space_dma_va(gpu_id, false, 0x56, 0x56, 0x1_0000, 0x1_0000, 0x10_0000, false)
+            .is_none());
 
         // 3. PRRT_kwDOV-kH5s7AXRYB, PRRT_kwDOV-kH5s7AXq0D & PRRT_kwDOV-kH5s7AX6Uo: Nonempty
         //    DMA_MAP with unsupported backing (Backing::Virtual) must return INVALID_ARGUMENT
@@ -37143,6 +38224,7 @@ fn host_side_control_resolves_a_classes_only_device_and_subdevice() {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -38700,6 +39782,7 @@ fn refused_control_above_the_copy_bound_resolves_a_forwarded_subdevice() {
                 va_mode: 0,
                 va_plain: false,
                 default_va_geometry: false,
+                default_va_limit: 0,
                 dma_offset: 0,
                 dma_limit: 0,
                 default_pdb: None,
@@ -41101,24 +42184,8 @@ fn gp106_vulkan_init_controls_match_stock_580_196_11() {
         status::OK.0
     );
     assert_eq!(&caps[..], &hex(STOCK_1806_192)[..]);
-    // A device that actually requests a VA size keeps its own geometry and is refused.
-    let mut explicit = device_block(owner);
-    explicit[16..20].copy_from_slice(&0xcu32.to_le_bytes());
-    explicit[24..32].copy_from_slice(&0x8000u64.to_le_bytes());
-    explicit[48] = 0;
-    let (rc, explicit_device) = alloc(&mut node, &call.caller, owner, CLASS_DEVICE, &explicit);
-    assert_eq!(rc, 0);
-    let mut caps = std::vec![0u8; 192];
-    assert_eq!(
-        capability_control(
-            &mut node,
-            &mut engine,
-            &call,
-            [owner, explicit_device],
-            0x80_1806,
-            &mut caps,
-            &mut [],
-        ),
-        status::NOT_SUPPORTED.0
-    );
+    // With VASPACE_SIZE the same size counts, and a space cannot end below its first address.
+    vk[16] = 0xc;
+    let (rc, _) = alloc(&mut node, &call.caller, owner, CLASS_DEVICE, &vk);
+    assert_eq!(rc, status::INVALID_ARGUMENT.0);
 }

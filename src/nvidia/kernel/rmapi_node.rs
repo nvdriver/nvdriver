@@ -3046,6 +3046,7 @@ pub(crate) unsafe fn on_gsp_legacy_object_alloc(
             va_mode: 0,
             va_plain: false,
             default_va_geometry: false,
+            default_va_limit: 0,
             dma_offset: 0,
             dma_limit: 0,
             default_pdb,
