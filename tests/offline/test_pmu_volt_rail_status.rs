@@ -9,7 +9,8 @@ use nv_rs_core::gpu::{
         self, GpcClockLock, P0GpcClampNotice, SavedP0State, ThermalTier, NAFLL_GPC, NAFLL_NVD, NAFLL_OFF_SW_FREQ_REQ,
         NAFLL_SYS, NAFLL_XBAR, VID0_PWM_0, VID0_PWM_1,
     },
-    gv100_pmu_tables, level_guard, pmu_bar2, pmu_events,
+    gv100_pmu_tables::{self, card_rail::CardRail},
+    level_guard, pmu_bar2, pmu_events,
     pmu_fbq::{
         self, FixedSurface, Io, Queue, Transport, COMMAND_ELEMENT, ELEMENTS, HPQ_HEAD, LPQ_HEAD,
         LPQ_OFFSET, MESSAGE_ELEMENT, MSGQ_HEAD, MSGQ_OFFSET, MSGQ_TAIL, REQUEST_OFFSET,
@@ -387,12 +388,20 @@ fn nv_rs_fan_start_log(_: u32, step: u32, status: u32, open_fails: bool) {
     FAN_LOGS.with(|v| v.borrow_mut().push((step, status, open_fails)));
 }
 
-fn runtime_pmu_power_upload_groups(_: &mut PmuIo<'_, '_>) -> Option<(u32, u16, u32)> {
-    POWER_UPLOADS.set(POWER_UPLOADS.get() + 1);
-    None
+thread_local! {
+    static POWER_ACCEPTED: Cell<Option<(u32, u16, u32)>> = const { Cell::new(None) };
+    static FUSE_REQUESTS: Cell<usize> = const { Cell::new(0) };
 }
 
-fn log_card_rail(_: &mut PmuIo<'_, '_>, _: bool) {}
+fn runtime_pmu_power_upload_groups(_: &mut PmuIo<'_, '_>) -> Option<(u32, u16, u32)> {
+    POWER_UPLOADS.set(POWER_UPLOADS.get() + 1);
+    POWER_ACCEPTED.get()
+}
+
+fn pmu_ask_vfe_vars(_: &mut PmuIo<'_, '_>, _: u32, _: &gv100_pmu_tables::Vbios<'_>) -> bool {
+    FUSE_REQUESTS.set(FUSE_REQUESTS.get() + 1);
+    false
+}
 
 struct StartP0 {
     touched: bool,
@@ -1919,6 +1928,23 @@ fn without_a_fan_session_no_command_is_sent_and_all_but_a_passive_board_log_it()
             FAN_CONTROL.set(true);
             assert_eq!(got, (0, log, log.is_some_and(|line: (_, _, bool)| line.2)), "{name}");
             assert!(io.state.fan.borrow().is_none() && io.state.pmu_vbios.borrow().is_none(), "{name}");
+        });
+    }
+}
+
+/// The start asks the PMU for the speed fuse once, and only when the PMU took the power groups. Without them it has no
+/// VFE variables whose state it could tell.
+#[test]
+fn the_speed_fuse_is_asked_for_only_after_accepted_power_groups() {
+    // The third number is the count of power reads already done: at its end, the start sends none.
+    for (accepted, requests) in [(None, 0), (Some((1, 1, u32::MAX)), 1)] {
+        runtime_case(693_750, |io| {
+            io.state.pmu_vbios.replace(Some(PmuVbios::with_fan()));
+            POWER_ACCEPTED.set(accepted);
+            FUSE_REQUESTS.set(0);
+            start_up(io);
+            POWER_ACCEPTED.set(None);
+            assert_eq!(FUSE_REQUESTS.get(), requests, "{accepted:?}");
         });
     }
 }

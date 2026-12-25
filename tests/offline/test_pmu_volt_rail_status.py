@@ -14,6 +14,7 @@ FUNCTIONS = [
     "pmu_send_built",
     "pmu_status_record",
     "runtime_pmu_power_poll_status",
+    "log_card_rail",
     "pmu_power_read_has_no_time",
     "pmu_power_read",
     "pmu_check_input_limits",
