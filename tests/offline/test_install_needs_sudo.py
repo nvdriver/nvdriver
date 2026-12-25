@@ -23,6 +23,9 @@ class NeedsSudo(unittest.TestCase):
             for tool in ("make", "lsmod", "sudo")[: 3 if with_sudo else 2]:
                 (tools / tool).write_text(f"#!{shutil.which('bash')}\necho {tool} >> '{log}'\nexit 1\n")
                 (tools / tool).chmod(0o755)
+            # "not a mount point": uninstall.sh asks this first on a host that has /dev/nvidia* nodes
+            (tools / "mountpoint").write_text(f"#!{shutil.which('bash')}\nexit 32\n")
+            (tools / "mountpoint").chmod(0o755)
             r = subprocess.run([str(tools / "bash"), str(top / name)], env={"PATH": str(tools), "HOME": td},
                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
             return r, log.read_text().split() if log.exists() else []
