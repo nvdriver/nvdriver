@@ -835,6 +835,12 @@ static void nv_rs_gem_release_kms(struct nv_rs_gem_object *nv_gem, struct nv_rs_
 	nv_gem->kms_mem = NULL;
 }
 
+static bool nv_rs_has_c97e_window(const struct nv_rs_drm_device *nv_dev)
+{
+	return nv_dev->caps.display_present &&
+	       nv_dev->caps.window_channel_class >= 0xc97eU;
+}
+
 static void nv_rs_free_fbdev_sgt(struct nv_rs_drm_device *nv_dev,
 				 struct sg_table *sgt)
 {
@@ -1445,8 +1451,7 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext(
 
 	if ((flags & NV_RS_KMS_ALLOC_FORCE_SYSMEM) && !mem->is_vidmem) {
 		bool need_scanout_sgt = !mem->no_scanout &&
-					nv_dev->caps.display_present &&
-					nv_dev->caps.window_channel_class >= 0xc97eU;
+					nv_rs_has_c97e_window(nv_dev);
 		int sgt_err = -ENOMEM;
 
 		if (mem->pages && nv_dev->pdev) {
@@ -4040,13 +4045,9 @@ static bool nv_rs_fbdev_mem_needs_sysmem(const struct nv_rs_drm_device *nv_dev,
 {
 	if (mem->is_vidmem)
 		return !mem->bar1_phys || mem->bar1_cookie != 0 || mem->bar1_revoked;
-	if (nv_dev->caps.display_present &&
-	    nv_dev->caps.window_channel_class >= 0xc97eU)
+	if (nv_rs_has_c97e_window(nv_dev))
 		return true;
-	return mem->rm_ctxdma_handle == 0U &&
-	       nv_dev->caps.display_present &&
-	       nv_dev->caps.window_channel_class != 0U &&
-	       nv_dev->caps.window_channel_class < 0xc97eU;
+	return mem->rm_ctxdma_handle == 0U && nv_rs_has_window(nv_dev);
 }
 #endif
 
@@ -4087,13 +4088,19 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 					PTR_ERR(nv_gem) == -ENOMEM);
 			if (!IS_ERR(nv_gem)) {
 				struct nv_rs_kms_device *kms;
+				bool kms_gone;
 				int idx;
 
 				kms = nv_rs_kms_enter(nv_dev, &idx);
-				if (kms && nv_gem->kms_mem)
+				kms_gone = (!kms || !nv_gem->kms_mem);
+				if (!kms_gone)
 					retry_sysmem = nv_rs_fbdev_mem_needs_sysmem(
 						nv_dev, nv_gem->kms_mem);
 				nv_rs_kms_exit(idx);
+				if (kms_gone) {
+					drm_gem_object_put(&nv_gem->base);
+					return -ENODEV;
+				}
 				if (retry_sysmem)
 					drm_gem_object_put(&nv_gem->base);
 			}

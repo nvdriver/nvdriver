@@ -2762,11 +2762,13 @@ int run_tests(void) {
                 extract_function(source, "static bool nv_rs_fbdev_vmap_is_idle("),
                 extract_function(source, "static void nv_rs_fbdev_unmap_bar1("),
                 extract_function(source, "static void nv_rs_fbdev_revoke_bar1("),
+                extract_function(source, "static bool nv_rs_has_c97e_window("),
                 extract_function(source, "static void nv_rs_free_fbdev_sgt("),
                 extract_function(source, "static int nv_rs_gem_vmap_locked("),
                 extract_function(source, "static void nv_rs_gem_vunmap("),
                 extract_function(source, "static struct dma_buf *nv_rs_gem_prime_export("),
                 extract_function(source, "static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext("),
+                extract_function(source, "static bool nv_rs_has_window("),
                 extract_function(source, "static bool nv_rs_is_fbdev_ttm_client("),
                 extract_function(source, "static bool nv_rs_fbdev_mem_needs_sysmem("),
                 extract_function(source, "static int nv_rs_dumb_create("),
@@ -2947,6 +2949,12 @@ static bool mock_bar1_exhausted_first_try = false;
 static bool mock_bar1_exhausted_with_ctxdma = false;
 static bool mock_dynamic_bar1 = false;
 static bool mock_first_alloc_enomem = false;
+static bool mock_fail_ioremap_wc = false;
+static u32 kms_enter_calls = 0;
+static int kms_enter_depth = 0;
+static u32 mock_fail_kms_enter_on_call = 0;
+static bool mock_disown_kms_mem_on_second_enter = false;
+static int handle_create_calls = 0;
 static struct page mock_page_obj;
 static struct page *mock_pages_arr[1] = { &mock_page_obj };
 static u32 create_calls = 0;
@@ -2958,6 +2966,8 @@ static struct nv_rs_gem_object *last_created_gem = NULL;
 static void __iomem *ioremap_wc(u64 phys, u64 size) {
     (void)size;
     ioremap_calls++;
+    if (mock_fail_ioremap_wc)
+        return NULL;
     return (void __iomem *)(uintptr_t)(phys ? phys : 0xdead0000ULL);
 }
 static void iounmap(void __iomem *io) {
@@ -2984,16 +2994,33 @@ static void nv_rs_fbdev_unmap_bar1(struct nv_rs_gem_object *nv_gem);
 static void nv_rs_fbdev_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev);
 static void nv_rs_free_fbdev_sgt(struct nv_rs_drm_device *nv_dev, struct sg_table *sgt);
 struct nv_rs_kms_device;
+static void mock_kms_free_memory(struct nv_rs_kms_device *kms,
+                                 struct nv_rs_kms_memory *m);
 static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev, int *idx) {
     (void)nv_dev;
     *idx = 0;
+    kms_enter_depth++;
+    kms_enter_calls++;
+    if (mock_disown_kms_mem_on_second_enter && kms_enter_calls == 2U &&
+        last_created_gem && last_created_gem->kms_mem) {
+        mock_kms_free_memory(NULL, last_created_gem->kms_mem);
+        last_created_gem->kms_mem = NULL;
+    }
+    if (mock_fail_kms_enter_on_call != 0U &&
+        kms_enter_calls == mock_fail_kms_enter_on_call)
+        return NULL;
     return (struct nv_rs_kms_device *)(uintptr_t)0x1ULL;
 }
-static void nv_rs_kms_exit(int idx) { (void)idx; }
+static void nv_rs_kms_exit(int idx) {
+    (void)idx;
+    kms_enter_depth--;
+}
 
 static void reset_create_tracking(void) {
     create_calls = 0;
     revoker_calls = 0;
+    kms_enter_calls = 0;
+    handle_create_calls = 0;
     memset(last_create_flags, 0, sizeof(last_create_flags));
     memset(last_create_fbdev, 0, sizeof(last_create_fbdev));
 }
@@ -3134,6 +3161,7 @@ static void drm_gem_object_put(struct drm_gem_object *obj) {
 
 static int drm_gem_handle_create(struct drm_file *fp, struct drm_gem_object *obj, u32 *h) {
     (void)fp;
+    handle_create_calls++;
     obj->refs++;
     *h = 1U;
     return 0;
@@ -3429,6 +3457,69 @@ int run_fbdev_ttm_tests(void) {
     drm_gem_object_put(&fb_gem->base);
     if (live_kms_mems != 0 || tracked_gems != 0)
         return 60;
+
+    /* 13. KMS teardown race between initial nv_rs_gem_create_nvkms_ext() and the
+     *     validation nv_rs_kms_enter() (kms == NULL or kms_mem disowned to NULL)
+     *     releases nv_gem, publishes no handle, keeps SRCU enter/exit balanced,
+     *     and fails closed with -ENODEV. */
+    reset_create_tracking();
+    mock_fail_kms_enter_on_call = 2U;
+    memset(&args, 0, sizeof(args));
+    args.width = 1024;
+    args.height = 768;
+    args.bpp = 32;
+    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != -ENODEV)
+        return 61;
+    mock_fail_kms_enter_on_call = 0U;
+    if (handle_create_calls != 0 || args.handle != 0U || kms_enter_depth != 0 ||
+        live_kms_mems != 0 || tracked_gems != 0)
+        return 62;
+
+    reset_create_tracking();
+    mock_disown_kms_mem_on_second_enter = true;
+    memset(&args, 0, sizeof(args));
+    args.width = 1024;
+    args.height = 768;
+    args.bpp = 32;
+    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != -ENODEV)
+        return 63;
+    mock_disown_kms_mem_on_second_enter = false;
+    if (handle_create_calls != 0 || args.handle != 0U || kms_enter_depth != 0 ||
+        live_kms_mems != 0 || tracked_gems != 0)
+        return 64;
+
+    /* 14. ioremap_wc() failure on fbdev BAR1 vmap returns -ENOMEM with zero active
+     *     mappings and NULL fbdev_bar1_io, and subsequent revocation completes
+     *     cleanly without an invalid iounmap(). */
+    reset_create_tracking();
+    memset(&args, 0, sizeof(args));
+    args.width = 1024;
+    args.height = 768;
+    args.bpp = 32;
+    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0)
+        return 65;
+    fb_gem = last_created_gem;
+    if (!fb_gem || !fb_gem->kms_mem->is_vidmem)
+        return 66;
+    {
+        int prev_iounmaps = iounmap_calls;
+
+        mock_fail_ioremap_wc = true;
+        memset(&map1, 0, sizeof(map1));
+        if (nv_rs_gem_vmap_locked(fb_gem, &map1) != -ENOMEM)
+            return 67;
+        mock_fail_ioremap_wc = false;
+        if (fb_gem->fbdev_vmap_active != 0U || fb_gem->fbdev_bar1_io != NULL)
+            return 68;
+        fb_gem->bar1_revoker.revoke(&fb_gem->bar1_revoker);
+        if (iounmap_calls != prev_iounmaps || !fb_gem->fbdev_vmap_revoked)
+            return 69;
+        if (nv_rs_gem_vmap_locked(fb_gem, &map1) != -ENODEV)
+            return 70;
+    }
+    drm_gem_object_put(&fb_gem->base);
+    if (kms_enter_depth != 0 || live_kms_mems != 0 || tracked_gems != 0)
+        return 71;
     return 0;
 }
 

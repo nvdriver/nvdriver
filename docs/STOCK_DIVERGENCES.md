@@ -949,9 +949,9 @@ a new entry starts at SD-26.
   `-ENOMEM` above single-segment DMA / `MAX_PAGE_ORDER` contiguous system-memory limits, an importer of a userspace dumb
   buffer receives `-EOPNOTSUPP` on kernel `vmap`, or `drm_fbdev_ttm` falls back to system memory on a small-BAR1 GPU
   (`bar1_cookie != 0`).
-- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_free_fbdev_sgt`, `nv_rs_gem_create_nvkms_ext`,
-  `nv_rs_fbdev_unmap_bar1`, `nv_rs_gem_vmap_locked`, `nv_rs_gem_prime_export`, `nv_rs_is_fbdev_ttm_client`,
-  `nv_rs_fbdev_mem_needs_sysmem`, `nv_rs_dumb_create`).
+- **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_has_c97e_window`, `nv_rs_free_fbdev_sgt`,
+  `nv_rs_gem_create_nvkms_ext`, `nv_rs_fbdev_unmap_bar1`, `nv_rs_gem_vmap_locked`, `nv_rs_gem_prime_export`,
+  `nv_rs_is_fbdev_ttm_client`, `nv_rs_fbdev_mem_needs_sysmem`, `nv_rs_dumb_create`).
 - **Status:** open.
 
 ### SD-88: from window class C97E on, the primary plane scans out an imported buffer with one DMA segment
