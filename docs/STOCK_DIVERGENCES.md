@@ -190,8 +190,10 @@ a new entry starts at SD-26.
   device was open, XBAR, SYS and NVD ran at about 95, 93 and 90 % of the GPC clock (121 of 124 readings within one
   point), the figures of the VBIOS clock program (`_nv012735rm`). The rail moved with the clock: on the Quadros 787.5
   and 812.5 mV at 1447.5 MHz, and 687.5 to 756.25 mV at 1177 to 1342 MHz while the card drew more than 200 W.
-- **nvdriver:** sets the fixed override (3) in all four domains. At work, with the rail at 718.75 mV or more, XBAR,
-  SYS and NVD stay at 1380, 1410 and 1350 MHz for every GPC clock. The voltage for a GPC clock comes from constants
+- **nvdriver:** sets the fixed override (3) in all four domains. In active P0 with a confirmed rail of at least
+  718.75 mV, XBAR, SYS and NVD target 1380, 1410 and 1350 MHz independently of the GPC clock. If the PMU has
+  not confirmed the voltage on wake, a 25 mV margin can cap the GPC at 555 MHz even at 718.75 mV. A wake at
+  that cap also targets 555 MHz for XBAR, SYS and NVD. The voltage for a GPC clock comes from constants
   made for V100-SXM2 boards, not from the curve of the card, and does not look at the other three clocks. With the
   defaults the rail is 750 mV on a Quadro and stays at the boot voltage on the Tesla.
 - **Why:** the driver does not upload the clock groups of `pmu_clk_groups.rs`.
