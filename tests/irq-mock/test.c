@@ -316,6 +316,24 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!nv_rs_irq_close(irq));
  tests++;
 
+ /* First-mask -ESTALE (restore failed in Rust) must disarm C, sync lines, and latch mask_required. */
  reset();
- return tests == 32 ? 0 : 1;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ c.masks = 0;
+ c.unmasks = 0;
+ c.mask_error = -ESTALE;
+ syncs = 0;
+ disables = 0;
+ assert(nv_rs_irq_quiesce(irq) == -EIO);
+ assert(!irq->armed && !irq->lines_enabled && irq->mask_required);
+ assert(c.masks == 1 && c.unmasks == 0 && disables == 2 && syncs == 2);
+ c.mask_error = 0;
+ assert(!nv_rs_irq_quiesce(irq));
+ assert(!irq->armed && !irq->lines_enabled && !irq->mask_required);
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+
+ reset();
+ return tests == 33 ? 0 : 1;
 }

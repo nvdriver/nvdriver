@@ -407,7 +407,19 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
     was_lines_enabled = owner->lines_enabled;
     if (hardware_live && need_mask && !nv_rs_pci_is_removed(owner->pci)) {
         error = owner->ops.mask(owner->context);
-        if (error && !nv_rs_pci_is_removed(owner->pci)) goto done;
+        if (error && !nv_rs_pci_is_removed(owner->pci)) {
+            if (error == -ESTALE) {
+                irq_disarm_and_sync(owner);
+                if (nv_rs_pci_is_removed(owner->pci)) {
+                    owner->mask_required = false;
+                    error = 0;
+                } else {
+                    owner->mask_required = true;
+                    error = -EIO;
+                }
+            }
+            goto done;
+        }
     }
     irq_disarm_and_sync(owner);
     if (hardware_live && need_mask && !nv_rs_pci_is_removed(owner->pci)) {

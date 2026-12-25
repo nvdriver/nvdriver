@@ -1088,6 +1088,11 @@ impl RegisterIo for IrqTopIo {
     }
 }
 
+/// Returned by `live_irq_mask` when first-mask verification fails while armed AND
+/// restoring `active_mask` also fails, instructing `irq_adapter.c::irq_quiesce`
+/// to disarm and synchronize Linux IRQ vectors and latch `mask_required = true`.
+const IRQ_MASK_RESTORE_FAILED: i32 = -116; // -ESTALE
+
 unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
     if ctx.is_null() {
         return -22;
@@ -1102,15 +1107,20 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
         .is_err()
     {
         // `mask_stall_under_top_lock` writes the clear bits before checking readback;
-        // when the first mask fails while armed (so `irq_quiesce` aborts with Linux IRQ
-        // lines still enabled), restore the managed stall enable mask to keep hardware
-        // consistent with the armed state.
+        // when the first mask fails while armed, attempt to restore all still-healthy
+        // sources (`active_mask`, which already excludes any quarantined `stuck_mask` bits).
         if was_armed {
             let active = irq.active_mask.load(Ordering::Acquire);
-            let stuck = irq.stuck_mask.load(Ordering::Acquire);
-            if active != 0 && stuck == 0 {
-                let _ = irq.enable_managed_stall_under_top_lock(pci, active);
+            if active != 0
+                && irq.enable_managed_stall_under_top_lock(pci, active).is_ok()
+            {
+                return -5;
             }
+            // Restoration failed (or no healthy sources remained): disarm Rust and signal
+            // `-ESTALE` so `irq_adapter.c::irq_quiesce` disarms and synchronizes Linux IRQ
+            // lines and latches `mask_required = true` for subsequent repair.
+            irq.armed.store(false, Ordering::SeqCst);
+            return IRQ_MASK_RESTORE_FAILED;
         }
         return -5;
     }
@@ -29223,18 +29233,22 @@ mod tests {
     fn live_irq_mask_readback_failure_restores_enabled_stall_bits_while_armed() {
         let _guard = crate::rmapi_node::lock_test_engine_pool();
         with_uflush_pci(|_mock, pci| {
-            let managed = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+            // Case 1: PFIFO is quarantined (`stuck_mask = PMC_BIT_PFIFO`) while PGRAPH stays
+            // healthy (`active_mask = PMC_BIT_PGRAPH`). First-mask readback failure while
+            // armed must restore PGRAPH (without re-enabling PFIFO) and keep armed on `-5`
+            // when `PMC_INTR_EN_0` confirms PGRAPH is back enabled.
             // SAFETY: serialized by `lock_test_engine_pool`; `pci` is a live fixture PCI handle.
             unsafe {
                 fixture_gsp_regs(true);
                 fixture_gsp_regs_of(pci);
+                assert_eq!(nv_rs_pci_write32_irq(pci, 0x140, PMC_BIT_PGRAPH), 0);
                 fixture_gsp_read_fails_once(0x140, -5);
             }
             let irq = &LIVE_IRQ_CONTEXTS[0];
             irq.irq_owner.store(core::ptr::null_mut(), Ordering::Release);
             irq.pci.store(pci, Ordering::Release);
-            irq.active_mask.store(managed, Ordering::Release);
-            irq.stuck_mask.store(0, Ordering::Release);
+            irq.active_mask.store(PMC_BIT_PGRAPH, Ordering::Release);
+            irq.stuck_mask.store(PMC_BIT_PFIFO, Ordering::Release);
             irq.armed.store(true, Ordering::SeqCst);
 
             // SAFETY: `irq` points to `'static` entry `LIVE_IRQ_CONTEXTS[0]`.
@@ -29250,10 +29264,29 @@ mod tests {
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x160, &mut enable_restored), 0);
                 fixture_gsp_regs(false);
             }
-            assert_eq!(clear_written, managed);
-            assert_eq!(enable_restored, managed);
+            assert_eq!(clear_written, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+            assert_eq!(enable_restored, PMC_BIT_PGRAPH);
 
-            irq.armed.store(false, Ordering::SeqCst);
+            // Case 2: Mask readback fails AND enable restoration readback fails (`0x140 == 0`):
+            // `live_irq_mask` must disarm Rust and return `IRQ_MASK_RESTORE_FAILED` (`-ESTALE`)
+            // so `irq_adapter.c::irq_quiesce` disarms/syncs Linux IRQ lines and latches
+            // `mask_required = true`.
+            // SAFETY: serialized by `lock_test_engine_pool`; `pci` is a live fixture PCI handle.
+            unsafe {
+                fixture_gsp_regs(true);
+                fixture_gsp_regs_of(pci);
+                fixture_gsp_read_fails_once(0x140, -5);
+            }
+            irq.armed.store(true, Ordering::SeqCst);
+            // SAFETY: `irq` points to `'static` entry `LIVE_IRQ_CONTEXTS[0]`.
+            let rc_fail =
+                unsafe { live_irq_mask((irq as *const LiveIrqContext).cast_mut().cast()) };
+            assert_eq!(rc_fail, IRQ_MASK_RESTORE_FAILED);
+            assert!(!irq.armed.load(Ordering::Acquire));
+
+            // SAFETY: disables fixture register map.
+            unsafe { fixture_gsp_regs(false) };
+            irq.stuck_mask.store(0, Ordering::Release);
             irq.pci.store(core::ptr::null_mut(), Ordering::Release);
         });
     }
