@@ -377,9 +377,27 @@ done:
     mutex_unlock(&owner->transition);
     return error;
 }
-static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
+static void irq_disarm_and_sync(struct nv_rs_irq *owner)
 {
     unsigned int i;
+    WRITE_ONCE(owner->armed, false);
+    if (owner->lines_enabled) {
+        for (i = 0; i < owner->count; i++) disable_irq(owner->vectors[i].linux_irq);
+        owner->lines_enabled = false;
+    }
+    for (i = 0; i < owner->count; i++) synchronize_irq(owner->vectors[i].linux_irq);
+}
+static void irq_restore_armed_lines(struct nv_rs_irq *owner, bool was_lines_enabled)
+{
+    unsigned int i;
+    smp_store_release(&owner->armed, true);
+    if (was_lines_enabled) {
+        for (i = 0; i < owner->count; i++) enable_irq(owner->vectors[i].linux_irq);
+        owner->lines_enabled = true;
+    }
+}
+static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
+{
     int error = 0;
     bool was_armed, need_mask, was_lines_enabled;
     if (!owner) return -EINVAL;
@@ -391,12 +409,7 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
         error = owner->ops.mask(owner->context);
         if (error && !nv_rs_pci_is_removed(owner->pci)) goto done;
     }
-    WRITE_ONCE(owner->armed, false);
-    if (owner->lines_enabled) {
-        for (i = 0; i < owner->count; i++) disable_irq(owner->vectors[i].linux_irq);
-        owner->lines_enabled = false;
-    }
-    for (i = 0; i < owner->count; i++) synchronize_irq(owner->vectors[i].linux_irq);
+    irq_disarm_and_sync(owner);
     if (hardware_live && need_mask && !nv_rs_pci_is_removed(owner->pci)) {
         error = owner->ops.mask(owner->context);
         if (error && !nv_rs_pci_is_removed(owner->pci)) {
@@ -405,32 +418,18 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
                 goto done;
             }
             int rb_error;
-            smp_store_release(&owner->armed, true);
-            if (was_lines_enabled) {
-                for (i = 0; i < owner->count; i++) enable_irq(owner->vectors[i].linux_irq);
-                owner->lines_enabled = true;
-            }
+            irq_restore_armed_lines(owner, was_lines_enabled);
             rb_error = owner->ops.unmask(owner->context);
             if (rb_error) {
                 if (nv_rs_pci_is_removed(owner->pci)) {
-                    WRITE_ONCE(owner->armed, false);
-                    if (owner->lines_enabled) {
-                        for (i = 0; i < owner->count; i++) disable_irq(owner->vectors[i].linux_irq);
-                        owner->lines_enabled = false;
-                    }
-                    for (i = 0; i < owner->count; i++) synchronize_irq(owner->vectors[i].linux_irq);
+                    irq_disarm_and_sync(owner);
                     owner->mask_required = false;
                     error = 0;
                     goto done;
                 }
                 int mask_error = owner->ops.mask(owner->context);
                 if (!mask_error || nv_rs_pci_is_removed(owner->pci)) {
-                    WRITE_ONCE(owner->armed, false);
-                    if (owner->lines_enabled) {
-                        for (i = 0; i < owner->count; i++) disable_irq(owner->vectors[i].linux_irq);
-                        owner->lines_enabled = false;
-                    }
-                    for (i = 0; i < owner->count; i++) synchronize_irq(owner->vectors[i].linux_irq);
+                    irq_disarm_and_sync(owner);
                     if (nv_rs_pci_is_removed(owner->pci)
                         || !owner->ops.mask(owner->context)
                         || nv_rs_pci_is_removed(owner->pci)) {
@@ -438,12 +437,19 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
                         error = 0;
                         goto done;
                     }
-                    smp_store_release(&owner->armed, true);
-                    if (was_lines_enabled) {
-                        for (i = 0; i < owner->count; i++) enable_irq(owner->vectors[i].linux_irq);
-                        owner->lines_enabled = true;
+                    irq_restore_armed_lines(owner, was_lines_enabled);
+                    if (owner->ops.unmask(owner->context)) {
+                        irq_disarm_and_sync(owner);
+                        if (nv_rs_pci_is_removed(owner->pci)) {
+                            owner->mask_required = false;
+                            error = 0;
+                        } else {
+                            owner->mask_required = true;
+                        }
                     }
-                    (void)owner->ops.unmask(owner->context);
+                } else {
+                    irq_disarm_and_sync(owner);
+                    owner->mask_required = true;
                 }
             }
             goto done;

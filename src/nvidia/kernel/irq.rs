@@ -645,7 +645,11 @@ fn retry_deferred_irq_closes_inner(filter_pci: Option<*mut c_void>) -> bool {
         }
         let raw_ptr = slot.raw.load(Ordering::Acquire);
         let closed = match NonNull::new(raw_ptr) {
-            Some(raw) => unsafe { LinuxIrq::close_raw(raw).is_ok() },
+            Some(raw) => {
+                // SAFETY: `DEFERRED_SLOT_CLOSING` grants exclusive ownership of `raw`,
+                // which was stored from a valid `LinuxIrq` pointer on deferred drop.
+                unsafe { LinuxIrq::close_raw(raw).is_ok() }
+            }
             None => true,
         };
         if closed {
