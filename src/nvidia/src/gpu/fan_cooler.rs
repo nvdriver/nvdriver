@@ -203,6 +203,14 @@ fn pwm_ratio_to_fxp16(duty: u32, period: u32) -> Option<u32> {
 /// `NV_PGC6_SCI_FAN_CFG1` (`0x0011_8f14`; verified in stock `580.178.04` `_nv051329rm`:
 /// `[12:0]` = raw duty ticks, bit 31 = pending update).
 pub const NV_PGC6_SCI_FAN_CFG1: u32 = 0x0011_8f14;
+/// Maxwell (`GM107`–`GM206`) `PGC6_SCI_FAN` period/control register (`0x0010_eb10`;
+/// verified in stock `580.178.04` `_nv051587rm`, `_nv051328rm`, `_nv051338rm`).
+pub const NV_PGC6_SCI_FAN_CFG0_MAXWELL: u32 = 0x0010_eb10;
+/// Maxwell (`GM107`–`GM206`) `PGC6_SCI_FAN` duty/update register (`0x0010_eb14`;
+/// verified in stock `580.178.04` `_nv051328rm`, `_nv051333rm`).
+pub const NV_PGC6_SCI_FAN_CFG1_MAXWELL: u32 = 0x0010_eb14;
+/// Bit 31 of `SCI_FAN_CFG1`: pending update trigger (`_nv051333rm`).
+pub const SCI_FAN_CFG1_UPDATE_BIT: u32 = 1 << 31;
 /// Bit 24 of `NV_PGC6_SCI_FAN_CFG0`: SCI fan PWM sharing enabled (`_nv051339rm`).
 pub const SCI_FAN_CFG0_SHARING_ENABLE: u32 = 1 << 24;
 
@@ -954,6 +962,13 @@ mod tests {
         );
         assert_eq!(read_live_sci_fan_pwm_fxp16(0xbadf_5040, 500, true), None);
         assert_eq!(read_live_sci_fan_pwm_fxp16(cfg0, u32::MAX, true), None);
+
+        // Quadro K2200 (GM107) Maxwell SCI_FAN active-high: 0x10eb10 = 0x1a00_03e8 (period=1000),
+        // 0x10eb14 = 0x0000_012b (raw duty=299 -> 29.9% -> 0x4c8b -> hwmon pwm1=76).
+        let k2200 = read_live_sci_fan_pwm_fxp16(0x1a00_03e8, 0x0000_012b, false).unwrap();
+        assert_eq!(k2200, 0x4c8b);
+        assert_eq!((k2200 * 100 + 0x8000) >> 16, 30);
+        assert_eq!(fxp16_to_hwmon_pwm(k2200), 76);
     }
 }
 
