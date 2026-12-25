@@ -1248,6 +1248,22 @@ pub(crate) mod live_fan {
     }
 }
 
+/// Publishes the reading of `hbm_temperature::hottest_stack`. The runtime worker must not wait for the
+/// node lock (`update_live_telemetry`): when it is held, the older reading stays until the next one.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn publish_hbm_celsius(gpu_id: u32, celsius: Option<u8>) {
+    // SAFETY: it does not wait, and the guard ends with this function.
+    let Some(_guard) = (unsafe { RmapiNodeLockGuard::try_acquire() }) else {
+        return;
+    };
+    // SAFETY: the node lock is held, so the node pointer is null or valid and nobody else uses it.
+    if let Some(node) = unsafe { RMAPI_NODE_PTR.as_mut() }
+        && let Some(facts) = node.gpus.facts_mut(gpu_id)
+    {
+        facts.hbm_celsius = celsius;
+    }
+}
+
 /// Publishes whether the GPU's idle P-state governor is currently holding a P8 low-power state, and
 /// why the worker holds the GPC clock below its target (`thermal_power::CLOCK_REASON_*`), without
 /// blocking on `nv_rs_rmapi_node_lock` (which `RM_FREE` may hold while waiting on the runtime
@@ -7923,6 +7939,10 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             let node_ptr = RMAPI_NODE_PTR;
             if !node_ptr.is_null() {
                 let node = &mut *node_ptr;
+                // Nothing refreshes this any more, also when the teardown is refused below.
+                if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+                    facts.hbm_celsius = None;
+                }
                 if node
                     .classes
                     .retire_eviction(&mut KernelOs, &mut *ptr::addr_of_mut!(LIVE_ENGINES), gpu_id)
@@ -10902,6 +10922,7 @@ fn a_stopped_runtime_leaves_no_nvlink_in_the_facts() {
         let facts = unsafe { (*node).gpus.facts_mut(gpu_id).unwrap() };
         facts.nvlink_links = [to(first), to(second), down, down, down, down];
         facts.active_nvlink_mask = 3;
+        facts.hbm_celsius = Some(40);
     }
     let stop = |gpu_id| {
         nv_rs_test_pci_gpu_id_set(gpu_id);
@@ -10916,6 +10937,10 @@ fn a_stopped_runtime_leaves_no_nvlink_in_the_facts() {
     // SAFETY: as above.
     let mask = |gpu_id| unsafe { (*node).gpus.facts(gpu_id).unwrap().active_nvlink_mask };
     assert_eq!((mask(a), mask(b), mask(c)), (0, 3, 3));
+    // Nor does it leave a memory temperature, which nothing refreshes any more.
+    // SAFETY: as above.
+    let memory = |gpu_id| unsafe { (*node).gpus.facts(gpu_id).unwrap().hbm_celsius };
+    assert_eq!((memory(a), memory(b)), (None, Some(40)));
     assert_eq!(links(b), [down, to(c), down, down, down, down]);
     assert_eq!(links(c), [down, to(b), down, down, down, down]);
 
