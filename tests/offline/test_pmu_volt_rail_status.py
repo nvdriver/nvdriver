@@ -110,8 +110,11 @@ def extract_production(bringup_path: Path) -> str:
     chunks.append(identity.replace(own, "self.state.transport.as_ptr()"))
     assert "(&raw mut (*place).fan).write(None);" in source
     assert "(&raw mut (*place).therm_loaded).write(false);" in source
-    # A failed fan start skips the runtime. Its error then takes the way of a failed CE set-up to the open.
-    assert "let ce_ready = runtime_result.is_ok()\n                                    && runtime_prepare" in source
+    # A failed fan start raises no clock and skips the runtime. Its error then takes the way of a failed CE set-up.
+    for check in ("if runtime_result.is_err() {\n        return false;\n    }\n    if nvlink_ready {",
+                  "if runtime_result.is_ok() { req_gpc } else { 0 },", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),",
+                  "if goes_on { init_hbm_snap.ndiv } else { 0 },"):
+        assert source.count(check) == 1, check
     no_fan = "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum NoFanSession {"
     for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {", no_fan):
         start = source.index(marker)
@@ -123,7 +126,7 @@ def extract_production(bringup_path: Path) -> str:
     start = source.index("    if !runtime_pmu_fan_start(io) {")
     tail = source[start:source.index("    if let Some((mask", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
     chunks.append(
-        "fn startup_fan(io: &mut PmuIo<'_, '_>, has_ina3221: bool,\n"
+        "fn startup_fan(io: &mut PmuIo<'_, '_>, has_ina3221: bool, st: &mut StartP0,\n"
         "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, usize)> {\n" + tail + "power }"
     )
 

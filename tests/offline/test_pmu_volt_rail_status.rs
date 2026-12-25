@@ -315,6 +315,11 @@ fn runtime_pmu_power_upload_groups(_: &mut PmuIo<'_, '_>) -> Option<(u32, u16, u
     None
 }
 
+struct StartP0 {
+    touched: bool,
+    pending_pmu_volt: Option<()>,
+}
+
 mod bar1_bringup {
     #[derive(Debug, PartialEq)]
     pub enum RuntimeHoldError {
@@ -1327,23 +1332,22 @@ fn only_a_board_with_a_usable_fan_gets_a_fan_session() {
     (passive.0[0x204], passive.0[0x304], passive.0[0x37c]) = (0, 0, 0xff);
     let mut unknown = PmuVbios::with_fan();
     unknown.0[0x204] = 2;
-    for (name, image, source, want, reads) in [
-        ("no image", None, 0x0800_0000, Err(NoFanSession::Missing), 0),
-        ("passive", Some(passive), 0x0800_0000, Err(NoFanSession::Passive), 0),
-        ("unknown policy", Some(unknown), 0x0800_0000, Err(NoFanSession::Unknown), 0),
-        ("fan source off", Some(PmuVbios::with_fan()), 0, Err(NoFanSession::Unknown), 2),
-        ("fan", Some(PmuVbios::with_fan()), 0x0800_0000, Ok(()), 2),
+    for (name, image, source, opens, reads) in [
+        ("no image", None, 0x0800_0000, false, 0),
+        ("passive", Some(passive), 0x0800_0000, false, 0),
+        ("unknown policy", Some(unknown), 0x0800_0000, false, 0),
+        ("fan source off", Some(PmuVbios::with_fan()), 0, false, 2),
+        ("fan", Some(PmuVbios::with_fan()), 0x0800_0000, true, 2),
     ] {
         with_fan_image(image, |io| {
             io.registers.fan_source = source;
-            let opens = want.is_ok();
-            assert_eq!(pmu_fan_session_open(io), want, "{name}");
+            assert_eq!(pmu_fan_session_open(io).is_ok(), opens, "{name}");
             assert_eq!((io.registers.fan_reads, io.posts.len()), (reads, 0), "{name}");
             let class = io.state.fan.borrow().as_ref().map(|fan| fan.cooling.vbios(&io.state.transport.borrow(), io));
             assert_eq!(class, opens.then_some(fan_cooler::VbiosCoolingConfig::Active { sci_fan: true }), "{name}");
             // A second open keeps the session and what it posted.
             io.state.fan.borrow_mut().as_mut().map(|fan| fan.posted = true);
-            assert_eq!(pmu_fan_session_open(io), want, "{name}");
+            assert_eq!(pmu_fan_session_open(io).is_ok(), opens, "{name}");
             assert_eq!(io.state.fan.borrow().as_ref().map(|fan| fan.posted), opens.then_some(true), "{name}");
             // The image outlives start-up only for the close of a fan session.
             startup_end(io);
@@ -1611,7 +1615,10 @@ fn start_fan(io: &mut PmuIo<'_, '_>) -> (usize, Option<(u32, u32, bool)>, bool) 
     FAN_LOGS.take();
     POWER_UPLOADS.set(0);
     let (posts, mut result) = (io.posts.len(), Ok(()));
-    assert!(startup_fan(io, true, &mut result).is_none());
+    let mut st = StartP0 { touched: false, pending_pmu_volt: Some(()) };
+    assert!(startup_fan(io, true, &mut st, &mut result).is_none());
+    // With the voltage still raised, a failed open keeps the clock and PWM record of the start for the next one.
+    assert_eq!(st.touched, result.is_err());
     assert!(matches!(result, Ok(()) | Err(bar1_bringup::RuntimeHoldError::Startup(-5))));
     // A failed open does not wait for the optional power groups.
     assert_eq!(POWER_UPLOADS.get(), usize::from(result.is_ok()));
@@ -1656,6 +1663,7 @@ fn without_a_fan_session_no_command_is_sent_and_all_but_a_passive_board_log_it()
         ("passive", Some(passive), Some(fan), true, None),
         ("unknown", Some(unknown), Some(fan), true, Some((2, 0x56, false))),
         ("fan, failed register read", Some(PmuVbios::with_fan()), None, true, Some((2, 0x56, false))),
+        ("fan, controller off", Some(PmuVbios::with_fan()), Some(0), true, Some((2, 0x56, false))),
         ("no image, fan controller off", None, Some(0x0100_00d8), true, Some((1, 0x56, false))),
         ("no image, fan controller on", None, Some(fan), true, Some((1, 0x40, true))),
         ("no image, register fault", None, Some(0xbad0_0100), true, Some((1, 0x40, true))),

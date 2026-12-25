@@ -3078,7 +3078,8 @@ fn run_runtime_engines(
                                 let mut p0_boost_khz = None;
                                 let gpc_step = runtime_startup_p0_boost(
                                     io.registers,
-                                    req_gpc,
+                                    // 0 writes no clock: a failed fan start ends in the teardown.
+                                    if runtime_result.is_ok() { req_gpc } else { 0 },
                                     startup_volt_supports_req,
                                     boot_volt_cap,
                                     &mut p0_state,
@@ -3107,6 +3108,7 @@ fn run_runtime_engines(
                                     xve_id,
                                     gpc_step.applied,
                                     live_volt_uv,
+                                    runtime_result.is_ok(),
                                 );
                                 // SAFETY: `Persist.tick_aux` was initialized by
                                 // `runtime_init_tick_aux` above and is accessed exclusively
@@ -4854,14 +4856,12 @@ fn run_runtime_engines(
                                  -> bool {
                                     runtime_hshub_update(regs, parts_ptr, c0, c1, c2, c6)
                                 };
-                                // After a failed fan start only the teardown below is left.
-                                let ce_ready = runtime_result.is_ok()
-                                    && runtime_prepare_ce_and_video(
-                                        io,
-                                        nvlink_ready,
-                                        skip_nvdec,
-                                        runtime_result,
-                                    );
+                                let ce_ready = runtime_prepare_ce_and_video(
+                                    io,
+                                    nvlink_ready,
+                                    skip_nvdec,
+                                    runtime_result,
+                                );
                                 if ce_ready {
                                     *runtime_result = crate::bar1_bringup::run_runtime_hold(
                                         io.registers,
@@ -4957,8 +4957,9 @@ fn runtime_init_tick_aux(
     xve_id: u32,
     applied_gpc_ndiv: u16,
     live_volt_uv: Option<u32>,
+    goes_on: bool,
 ) {
-    let (hbm_session, hbm_write_tracker) = runtime_hbm_startup(io.registers);
+    let (hbm_session, hbm_write_tracker) = runtime_hbm_startup(io.registers, goes_on);
     let init_power_mw = ina3221_loc
         .and_then(|(port, addr)| runtime_ina3221_poll(io.registers, port, addr))
         .or_else(|| pmu_power_read(io));
@@ -5076,6 +5077,8 @@ fn runtime_startup_pmu_volt_and_pmgr(
     // Before the optional power groups: their polls take seconds, and their failure must not cost the fan.
     if !runtime_pmu_fan_start(io) {
         *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
+        // No boost will mark it: if the voltage stays up, the next open needs the PWM from before.
+        st.touched |= st.pending_pmu_volt.is_some();
     }
     let mut power = None;
     // SAFETY: the parameter getter takes no arguments and only reads a flag.
@@ -5100,6 +5103,10 @@ fn runtime_prepare_ce_and_video(
     skip_nvdec: bool,
     runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
 ) -> bool {
+    // A failed fan start: only the teardown is left.
+    if runtime_result.is_err() {
+        return false;
+    }
     if nvlink_ready {
         // Program the bring-up PCE2LCE map (record [0], as stock does
         // before NVLink training has found a peer). Training selects
@@ -5324,6 +5331,7 @@ fn runtime_startup_p0_boost(
 #[inline(never)]
 fn runtime_hbm_startup(
     registers: &mut LockedGpuRegisters,
+    goes_on: bool,
 ) -> (
     nv_rs_core::gpu::hbm_clock::HbmSession,
     nv_rs_core::gpu::hbm_clock::HbmWriteTracker,
@@ -5331,7 +5339,7 @@ fn runtime_hbm_startup(
     let init_hbm_snap = effective_v100_hbm_ndiv(registers.pci_token());
     let (hbm_session, init_hbm_st) = nv_rs_core::gpu::hbm_clock::HbmSession::begin(
         registers,
-        init_hbm_snap.ndiv,
+        if goes_on { init_hbm_snap.ndiv } else { 0 },
         |us| unsafe { nv_rs_os_busy_us(us) },
     );
     if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
