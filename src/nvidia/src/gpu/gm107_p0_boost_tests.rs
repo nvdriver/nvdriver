@@ -980,3 +980,147 @@ fn a_restore_that_reports_success_after_a_silently_dropped_write_is_complete() {
         "silently dropped write, restore incomplete ((register, got, expected)): {incomplete:#x?}"
     );
 }
+
+#[test]
+fn k2200_stock_p0_boost_and_restore_roundtrip() {
+    let mut io = Io::default();
+    let baseline = io.regs.clone();
+    for cycle in 0..2 {
+        let saved = boost_gm107_k2200_p0(&mut io, K2200_PCI_DEVICE, K2200_SUBSYSTEM_ID, |_| {})
+            .unwrap_or_else(|e| panic!("cycle {cycle} boost failed: {e:?}"));
+        assert_eq!(saved.entry_duty(), BOOT_DUTY);
+        assert_eq!(
+            (io.regs[&GPC_COEFF] >> 8) & 0xff,
+            K2200ClockPoint::STOCK_P0.gpc_n
+        );
+        assert_eq!(io.regs[&PWM_DUTY], K2200ClockPoint::STOCK_P0.pwm_duty);
+        assert_eq!(
+            io.regs[&HUBK07_PLL] & (PLL_ENABLE | PLL_SYNC | PLL_DETECTOR),
+            PLL_ENABLE | PLL_SYNC
+        );
+        assert_eq!(
+            io.regs[&HUBK06_PLL] & (PLL_ENABLE | PLL_SYNC | PLL_DETECTOR),
+            PLL_ENABLE | PLL_SYNC
+        );
+        assert_eq!(io.regs[&0x137044], K2200ClockPoint::STOCK_P0.xbar_coeff);
+        assert_eq!(io.regs[&0x1370e4], K2200ClockPoint::STOCK_P0.sys_coeff);
+
+        restore_gm107_k2200_p0(&mut io, saved, |_| {}).expect("restore");
+        assert_eq!(io.regs[&MUX], 0);
+        assert_eq!(io.regs[&PWM_DUTY], BOOT_DUTY);
+        assert_eq!(io.regs[&GPC_PLL], PLL_IDLE);
+        assert_eq!(io.regs[&HUBK07_PLL], PLL_IDLE);
+        assert_eq!(io.regs[&HUBK06_PLL], PLL_IDLE);
+    }
+    for (&k, &v) in &baseline {
+        if matches!(k, GPC_COMPLETION | 0x137044 | 0x1370e4 | GPC_SDM) {
+            continue;
+        }
+        let want = if k == GPC_DETECTOR_SCALE {
+            0xe00 | (v & 0x7f)
+        } else {
+            v
+        };
+        assert_eq!(
+            io.regs[&k], want,
+            "reg {k:#x} drifted after K2200 roundtrip"
+        );
+    }
+}
+
+#[test]
+fn k2200_rejects_wrong_device_or_subsystem_without_writes() {
+    for (dev, subsys) in [
+        (0x1380, K2200_SUBSYSTEM_ID),
+        (K2200_PCI_DEVICE, 0x3751_3842),
+        (K2200_PCI_DEVICE, 0x1097_10df),
+        (K2200_PCI_DEVICE, 0x1098_10de),
+        (K2200_PCI_DEVICE, 0),
+    ] {
+        let mut io = Io::default();
+        let before = io.regs.clone();
+        let err = boost_gm107_k2200_p0(&mut io, dev, subsys, |_| {}).unwrap_err();
+        assert_eq!(
+            err,
+            K2200BoostError::Preflight(ClockError::UnsupportedBoard)
+        );
+        assert_eq!(
+            io.write_count, 0,
+            "must not write for ({dev:#x}, {subsys:#x})"
+        );
+        assert_eq!(io.regs, before);
+    }
+}
+
+#[test]
+fn k2200_preflight_fails_closed_on_bus_error_or_unexpected_baseline() {
+    let mut io = Io {
+        fail_read: Some(1), // first read is BOOT0
+        ..Default::default()
+    };
+    assert!(matches!(
+        boost_gm107_k2200_p0(&mut io, K2200_PCI_DEVICE, K2200_SUBSYSTEM_ID, |_| {}),
+        Err(K2200BoostError::Preflight(ClockError::Register {
+            offset: BOOT0,
+            ..
+        }))
+    ));
+    assert_eq!(io.write_count, 0);
+
+    let mut io = Io::default();
+    io.regs.insert(PWM_DUTY, 0x20); // below K2200_MIN_ENTRY_DUTY
+    assert!(matches!(
+        boost_gm107_k2200_p0(&mut io, K2200_PCI_DEVICE, K2200_SUBSYSTEM_ID, |_| {}),
+        Err(K2200BoostError::Preflight(ClockError::Readback {
+            offset: PWM_DUTY,
+            value: 0x20
+        }))
+    ));
+    assert_eq!(io.write_count, 0);
+
+    let mut io = Io::default();
+    io.regs.insert(GPC_COEFF, 0x0003_1208); // P != 2
+    assert!(matches!(
+        boost_gm107_k2200_p0(&mut io, K2200_PCI_DEVICE, K2200_SUBSYSTEM_ID, |_| {}),
+        Err(K2200BoostError::Preflight(ClockError::Readback {
+            offset: GPC_COEFF,
+            ..
+        }))
+    ));
+    assert_eq!(io.write_count, 0);
+}
+
+#[test]
+fn k2200_mid_transition_failure_rolls_back_and_preserves_entry_duty_on_retry() {
+    // Keep HUBK07 PLL unlocked -> must restore GPC route & disable GPC PLL before lowering voltage.
+    let mut io = Io {
+        unlocked: Some(HUBK07_PLL),
+        ..Default::default()
+    };
+    let err =
+        boost_gm107_k2200_p0(&mut io, K2200_PCI_DEVICE, K2200_SUBSYSTEM_ID, |_| {}).unwrap_err();
+    match err {
+        K2200BoostError::Transition { cause, recovery } => {
+            assert_eq!(cause, ClockError::Timeout { offset: HUBK07_PLL });
+            assert!(recovery.is_ok(), "rollback failed: {recovery:?}");
+        }
+        other => panic!("expected Transition error, got {other:?}"),
+    }
+    assert_eq!(io.regs[&MUX], 0);
+    assert_eq!(io.regs[&GPC_PLL], PLL_IDLE);
+    assert_eq!(io.regs[&HUBK07_PLL], PLL_IDLE);
+    assert_eq!(io.regs[&PWM_DUTY], BOOT_DUTY);
+
+    // If restore itself hits a read failure, saved.entry_duty is preserved for retry and voltage stays raised.
+    let mut io = Io::default();
+    let saved =
+        boost_gm107_k2200_p0(&mut io, K2200_PCI_DEVICE, K2200_SUBSYSTEM_ID, |_| {}).expect("boost");
+    io.fail_read = Some(io.read_count + 1);
+    let rerr = restore_gm107_k2200_p0(&mut io, saved, |_| {}).unwrap_err();
+    assert_eq!(rerr.saved.entry_duty(), BOOT_DUTY);
+    assert_eq!(io.regs[&PWM_DUTY], K2200ClockPoint::STOCK_P0.pwm_duty);
+    io.fail_read = None;
+    restore_gm107_k2200_p0(&mut io, rerr.saved, |_| {}).expect("retry restore");
+    assert_eq!(io.regs[&MUX], 0);
+    assert_eq!(io.regs[&PWM_DUTY], BOOT_DUTY);
+}
