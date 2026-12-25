@@ -36,13 +36,15 @@ ERROR_LINE = re.compile(
     r"(?i)(\berror\b|\bfailed\b|\bfailure\b|\bfatal\b|panicked|assertionerror|traceback|^FAIL:)")
 NOT_ERROR = re.compile(
     r"(?i)(\b0 failed\b|\.\.\. ok$|extraheader|includeIf|orphan process|(?<![\w,.])0+ errors?\b"
-    r"|^##\[error\]Process completed with exit code \d+\.?$)")  # runner status, says nothing about the cause
-# Lines that name what failed: a unittest heading, a cargo test, a rustc error code. A passing test may print
-# the error text it expects, so these decide when the log has any.
+    r"|^##\[error\]Process completed with exit code \d+\.?$"  # runner status, says nothing about the cause
+    r"|^make(\[\d+\])?: \*\*\* (Waiting for unfinished jobs|Deleting file))")  # follows another make error
+# Lines that name what failed: a unittest heading, a cargo test, a rustc error code, a stale generated file.
+# A passing test may print the error text it expects, so these decide when the log has any.
 NAMED_TEST = re.compile(r"^((FAIL|ERROR): \w+ \(|test \S+ \.\.\. FAILED$)")
-NAMED_FAILURE = re.compile(NAMED_TEST.pattern + r"|^error\[E\d+\]")
+STALE_FILE = re.compile(r"^stale: \w[\w.+-]*(/[\w.+-]+)+$")  # driver_profile.py, a path inside the repository
+NAMED_FAILURE = re.compile(NAMED_TEST.pattern + r"|^error\[E\d+\]|" + STALE_FILE.pattern)
 MAKE_ERROR = re.compile(r"^make(\[\d+\])?: \*\*\* ")
-MAKE_CONTEXT = 3  # lines kept before a make error, which itself names only the target
+MAKE_CONTEXT = 10  # lines before a make error, which itself names only the target, to search for stale files
 
 SECRETS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*", re.S),
@@ -96,10 +98,11 @@ def error_lines(log: str) -> list[str]:
     lines = [c for c in map(clean_line, log.splitlines()) if c]
     keep: set[int] = set()
     for i, line in enumerate(lines):
-        if ERROR_LINE.search(line) and not NOT_ERROR.search(line):
-            if MAKE_ERROR.search(line):
-                keep.update(j for j in range(max(0, i - MAKE_CONTEXT), i) if not NOT_ERROR.search(lines[j]))
+        make_error = MAKE_ERROR.search(line)
+        if (make_error or ERROR_LINE.search(line)) and not NOT_ERROR.search(line):
             keep.add(i)
+            if make_error:  # the other lines before it are commands and status text: neither published nor hashed
+                keep.update(j for j in range(max(0, i - MAKE_CONTEXT), i) if STALE_FILE.search(lines[j]))
     out = [lines[i] for i in sorted(keep)]
     return sorted(out, key=lambda x: not NAMED_FAILURE.search(x))  # stable: log order within each group
 
@@ -120,11 +123,7 @@ def excerpt(log: str, n: int = EXCERPT_LINES) -> str:
 def title(log: str) -> str:
     lines = [c for c in (clean_line(x) for x in log.splitlines()) if c]
     quiet = [x for x in lines if not NOT_ERROR.search(x)]  # skip the runner exit line
-    errors = error_lines(log)
-    make = next((i for i, x in enumerate(errors) if MAKE_ERROR.search(x)), 0)
-    if make and not any(ERROR_LINE.search(x) for x in errors[:make]):
-        errors = errors[make - 1:]  # only context: the last line says the most, the first may be the echoed command
-    first = (errors or quiet[-1:] or lines[-1:] or ["build failed"])[0]
+    first = (error_lines(log) or quiet[-1:] or lines[-1:] or ["build failed"])[0]
     return "Build gate failed on master: " + sanitize(first)[:90].replace("\n", " ")
 
 

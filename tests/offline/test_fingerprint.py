@@ -80,13 +80,38 @@ class Fingerprint(unittest.TestCase):
         log = "error: unsupported pattern: bogus\ntest gpu::a ... ok\ntest gpu::b ... FAILED\n"
         self.assertEqual(fp.title(log), "Build gate failed on master: test gpu::b ... FAILED")
 
-    def test_bare_make_error_keeps_the_lines_before_it(self):
-        self.assertIn("driver profiles: 4, STALE", fp.excerpt(LOG_MAKE))
-        self.assertEqual(fp.title(LOG_MAKE), "Build gate failed on master: driver profiles: 4, STALE")
-        passed = LOG_MAKE.replace("driver profiles: 4, STALE", "test result: ok. 70 passed; 0 failed")
-        self.assertEqual(fp.title(passed), "Build gate failed on master: stale: reports/driver-profiles/one.json")
-        other = LOG_MAKE.replace("driver profiles: 4, STALE", "hardware tables: STALE")
-        self.assertNotEqual(fp.fingerprint(LOG_MAKE), fp.fingerprint(other))
+    def test_a_make_error_publishes_only_the_stale_files_before_it(self):
+        self.assertEqual(fp.title(LOG_MAKE), "Build gate failed on master: stale: reports/driver-profiles/one.json")
+        self.assertEqual(fp.excerpt(LOG_MAKE).splitlines(),
+                         ["stale: reports/driver-profiles/one.json", "make: *** [Makefile:84: check] Error 1"])
+
+    def test_other_lines_before_a_make_error_are_not_published(self):
+        for line in ("cd /home/runner/work && ./run --user someone", "stale: /home/runner/work/one.json",
+                     "stale: one.json --user someone", "hardware tables: 12 rows"):
+            for error in ("[Makefile:84: check] Error 1", "No rule to make target 'chekc'.  Stop."):
+                with self.subTest(line=line, error=error):
+                    log = f"cargo\tcheck\t{line}\ncargo\tcheck\tmake: *** {error}\n"
+                    self.assertEqual(fp.excerpt(log), f"make: *** {error}")
+                    self.assertEqual(fp.title(log), f"Build gate failed on master: make: *** {error}")
+
+    def test_the_same_make_error_has_one_fingerprint(self):
+        bare = "cargo\tcheck\tmake: *** [Makefile:84: check] Error 1\n"
+        want = fp.fingerprint(bare)
+        for before in ("cd /home/runner/work && ./run\n", "cd /srv && ./run --other\n", "tables: 12 rows\n",
+                       "make: *** Waiting for unfinished jobs....\n"):
+            with self.subTest(before=before):
+                self.assertEqual(fp.fingerprint(before + bare), want)
+        self.assertNotEqual(fp.fingerprint(bare.replace("check]", "test]")), want)
+
+    def test_stale_files_have_one_fingerprint(self):
+        want = fp.fingerprint(LOG_MAKE)
+        for old, new in (("one.json", "two.json"), ("driver profiles: 4, STALE", "driver profiles: 5 (1.2, 3.4), STALE"),
+                         ("generate --check", "generate --check --all"),
+                         ("stale: reports", "stale: src/a.rs\ncargo\tcheck\tstale: reports")):
+            with self.subTest(new=new):
+                self.assertIn(old, LOG_MAKE)
+                self.assertEqual(fp.fingerprint(LOG_MAKE.replace(old, new)), want)
+        self.assertNotEqual(fp.fingerprint(LOG_MAKE.replace("stale: ", "checked: ")), want)
 
     def test_ok_lines_and_zero_failed_are_not_errors(self):
         log = "test a::error_path ... ok\ntest result: ok. 2 passed; 0 failed\n"
