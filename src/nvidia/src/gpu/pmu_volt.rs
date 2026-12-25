@@ -2497,6 +2497,13 @@ mod tests {
             rail[0x06..0x14],
             [0, 0, 0xff, 0xff, 2, 0, 3, 0, 0xff, 0xff, 0, 0, 0xff, 1]
         );
+        // The three boards name leakage equation 0, which is also what an unwritten byte holds.
+        let leaky = VoltRailEquations {
+            leakage: 4,
+            ..equations
+        };
+        write_volt_rail_logic_entry(&mut rail, 718_750, &leaky);
+        assert_eq!(rail[0x10], 4);
 
         // VOLT_POLICY_SINGLE_RAIL: _nv060723rm + _nv060721rm (PMU 0x25f37).
         let mut pol = [0u8; VOLT_POLICY_ENTRY_BYTES];
