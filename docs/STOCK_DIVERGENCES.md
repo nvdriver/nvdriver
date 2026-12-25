@@ -138,8 +138,9 @@ a new entry starts at SD-26.
   still after a step (note `504d001d`).
 - **What the pause does not cover:** CPU access through a BAR1 mapping, which uses no runlist. A requested step waits
   for a second without memory traffic, so a busy mapping holds it off: with one, a Quadro GV100 and a Tesla V100 PCIe
-  took none of four requested steps within 12 seconds. The step down after a double-bit error clears the counters after
-  the pause and looks at them for about 0.1 ms only. On the Tesla it came about 2 seconds after the load that made the
+  took none of four requested steps within 12 seconds. For a step down after a double-bit error, the worker clears the
+  counters after the pause and waits 0.1 ms only if it had to quiesce the engines actively. An already idle tick skips
+  that reset and wait. On the Tesla the step came about 2 seconds after the load that made the
   errors had started, with the mapping busy. 48 words read through the mapping in that second were wrong, and none
   later. The run cannot tell whether the unstable clock or the step made them, or why the look at the counters found
   no traffic: a gap in it, or a counter that missed it. An access that starts between that look and the PLL write is
