@@ -22,6 +22,7 @@ Read-only: writes only to stdout/stderr.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -30,10 +31,13 @@ import sys
 
 LOG_NAMES_LIBOS2 = ("init", "rm")
 LOG_NAMES_LIBOS3 = ("init", "intr", "rm")
+MAX_DMESG_RINGS = 8  # ga10x_gsp.rs: logs[], including all LOGS_GMC slots.
 MAX_DMESG_WORDS = 768
+MAX_ELF_HEADERS = 16384  # Shared by the outer image and all nested images.
 MAX_PACKED_ENTRY_QWORDS = 22
 MAX_FORMAT_FIELD = 4096
 
+_DEVICE = re.compile(r"\b[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]\b", re.I)
 _DMESG_HEADER = re.compile(
     r"libos log \(index, put\)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+"
 )
@@ -47,14 +51,18 @@ class Region:
     origin: str
     name: str
     addr: int
-    data: bytes
+    data: bytes | memoryview
 
     def contains(self, addr: int, n: int = 1) -> bool:
         return self.addr <= addr and addr + n <= self.addr + len(self.data)
 
 
-def parse_elf(blob: bytes, origin: str, depth: int = 0) -> tuple[list[Region], list[str]]:
+def parse_elf(blob: bytes, origin: str) -> tuple[list[Region], list[str]]:
     """Return (regions, section_table_lines) for an ELF32/ELF64 little-endian image."""
+    return _parse_elf(memoryview(blob), origin, 0, [MAX_ELF_HEADERS])
+
+
+def _parse_elf(blob: memoryview, origin: str, depth: int, remaining: list[int]) -> tuple[list[Region], list[str]]:
     regions: list[Region] = []
     table: list[str] = []
     if blob[:4] != b"\x7fELF" or len(blob) < 0x34 or blob[4] not in (1, 2):
@@ -81,6 +89,9 @@ def parse_elf(blob: bytes, origin: str, depth: int = 0) -> tuple[list[Region], l
         return regions, table
     if e_phnum and (e_phentsize < (56 if is64 else 32) or e_phoff + e_phnum * e_phentsize > len(blob)):
         return regions, table
+    remaining[0] -= e_shnum + e_phnum
+    if remaining[0] < 0:
+        raise ValueError("too many firmware ELF headers")
 
     sections = []
     for i in range(e_shnum):
@@ -91,14 +102,14 @@ def parse_elf(blob: bytes, origin: str, depth: int = 0) -> tuple[list[Region], l
             name, typ, flags, addr, offset, size = struct.unpack_from("<IIIIII", blob, off)
         sections.append((name, typ, flags, addr, offset, size))
 
-    strtab = b""
+    strtab = blob[:0]
     if 0 <= e_shstrndx < len(sections):
         _, _, _, _, so, ss = sections[e_shstrndx]
         strtab = blob[so : so + ss]
 
     def sname(idx: int) -> str:
-        end = strtab.find(b"\0", idx)
-        return strtab[idx:end].decode("ascii", "replace") if idx < len(strtab) else "?"
+        raw, nul, _ = bytes(strtab[idx : idx + 256]).partition(b"\0")
+        return raw.decode("ascii") if nul and all(0x20 <= c <= 0x7E for c in raw) else "?"
 
     for name_idx, typ, _flags, addr, offset, size in sections:
         name = sname(name_idx)
@@ -115,7 +126,7 @@ def parse_elf(blob: bytes, origin: str, depth: int = 0) -> tuple[list[Region], l
         if "log" in name.lower():
             regions.append(Region(origin, name + "@0", 0, data))
         if depth < 2 and data[:4] == b"\x7fELF":
-            sub_regions, sub_table = parse_elf(data, f"{origin}/{name}", depth + 1)
+            sub_regions, sub_table = _parse_elf(data, f"{origin}/{name}", depth + 1, remaining)
             regions.extend(sub_regions)
             table.extend(sub_table)
 
@@ -145,17 +156,16 @@ class Resolver:
         for r in self.regions:
             if r.contains(addr, n):
                 o = addr - r.addr
-                return r.data[o : o + n]
+                return bytes(r.data[o : o + n])
         return None
 
     def cstr(self, addr: int, limit: int = 512) -> str | None:
         for r in self.regions:
             if r.contains(addr):
                 o = addr - r.addr
-                end = r.data.find(b"\0", o, o + limit)
-                if end < 0:
+                raw, nul, _ = bytes(r.data[o : o + limit]).partition(b"\0")
+                if not nul:
                     return None
-                raw = r.data[o:end]
                 if any(c < 0x09 or (0x0D < c < 0x20) or c > 0x7E for c in raw):
                     return None
                 return raw.decode("ascii")
@@ -183,14 +193,22 @@ def render(fmt: str, args: list[int], res: Resolver) -> str:
     def nxt() -> int:
         return next(it, 0)
 
+    def field_int() -> int:
+        value = nxt() & 0xFFFFFFFF
+        return value - (1 << 32) if value & 0x80000000 else value
+
     def sub(m: re.Match) -> str:
         flags, width, prec, length, conv = m.groups()
         if conv == "%":
             return "%"
         if width == "*":
-            width = str(nxt())
+            n = field_int()
+            if n < 0:
+                flags += "-"
+            width = str(abs(n))
         if prec == "*":
-            prec = str(nxt())
+            n = field_int()
+            prec = str(n) if n >= 0 else None
         # Both the firmware format and captured '*' arguments can request padding.
         if any(field and int(field) > MAX_FORMAT_FIELD for field in (width, prec)):
             raise ValueError("excessive log field width or precision")
@@ -245,47 +263,51 @@ def ring_words(blob: bytes) -> tuple[int, list[int | None]]:
     return put, words[start:] + words[:start]
 
 
-def parse_dmesg_rings(text: str) -> dict[int, tuple[int, list[int | None]]]:
+def parse_dmesg_rings(text: str | Iterable[str]) -> dict[int, tuple[int | None, list[int | None]]]:
     """Parse `dump_libos_logs()` lines from Linux dmesg into {ring_idx: (put, words)}.
 
-    Missing positions (e.g. from dropped dmesg lines) are preserved as `None`
-    rather than fabricated zeros.
+    `None` marks a missing header counter or a dropped word. The latest header
+    selects the capture; device tags, where present, keep other GPUs out of it.
     """
     puts: dict[int, int] = {}
     slots: dict[int, dict[int, int]] = {}
-    for line in text.splitlines():
+    devices: dict[int, str] = {}
+    for line in text.splitlines() if isinstance(text, str) else text:
         hm = _DMESG_HEADER.search(line)
+        match = hm or _DMESG_QWORD.search(line)
+        if not match or any(len(field) > 16 for field in match.groups()):
+            continue
+        tag, *values = (int(field, 16) for field in match.groups())
+        idx = tag if hm else tag >> 32
+        if idx >= MAX_DMESG_RINGS:
+            continue
+        dev = _DEVICE.search(line, 0, match.start())
+        device = dev.group().lower() if dev else ""
         if hm:
-            idx = int(hm.group(1), 16)
-            put = int(hm.group(2), 16)
-            puts[idx] = put
+            if slots.get(idx):
+                print(f"warning: ring {idx}: new header replaces earlier capture", file=sys.stderr)
+            devices[idx] = device
+            puts[idx] = values[0]
             slots[idx] = {}
             continue
-        qm = _DMESG_QWORD.search(line)
-        if qm:
-            tag = int(qm.group(1), 16)
-            idx = tag >> 32
-            pos = tag & 0xFFFFFFFF
-            # dump_libos_logs emits at most 768 words, even if its header was lost.
-            if pos >= MAX_DMESG_WORDS:
-                continue
-            ring = slots.setdefault(idx, {})
-            for off, grp in enumerate((qm.group(2), qm.group(3), qm.group(4))):
-                if pos + off < MAX_DMESG_WORDS:
-                    ring[pos + off] = int(grp, 16)
+        pos = tag & 0xFFFFFFFF
+        if pos >= MAX_DMESG_WORDS or pos % 3:
+            continue
+        if device and devices.get(idx) and devices[idx] != device:
+            print(f"warning: ring {idx}: ignoring words from another device ({device})", file=sys.stderr)
+            continue
+        if device:
+            devices[idx] = device
+        ring = slots.setdefault(idx, {})
+        for at, word in enumerate(values, pos):
+            if at in ring and ring[at] != word:
+                print(f"warning: ring {idx}: conflicting words at position {at}", file=sys.stderr)
+            ring[at] = word
 
-    result: dict[int, tuple[int, list[int | None]]] = {}
-    for idx in sorted(set(puts) | set(slots)):
+    result = {}
+    for idx, ring in sorted(slots.items()):
         put = puts.get(idx)
-        ring = slots.get(idx, {})
-        if put is not None:
-            count = min(put, MAX_DMESG_WORDS)
-        elif ring:
-            count = max(ring) + 1
-            put = count
-        else:
-            count = 0
-            put = 0
+        count = min(put, MAX_DMESG_WORDS) if put is not None else max(ring) + 1
         words: list[int | None] = [ring.get(i) for i in range(count)]
         result[idx] = (put, words)
     return result
@@ -353,31 +375,44 @@ def decode_packed_records(
 
 def decode_words(
     name: str,
-    put: int,
+    put: int | None,
     words: list[int | None],
     res: Resolver,
     raw: bool,
     fmt_mode: str = "auto",
 ) -> int:
+    packed, rem = [], len(words)
+    if fmt_mode in ("auto", "packed"):
+        packed, rem = decode_packed_records(words, res)
+        # Without a header, up to two zeros can pad the last triple. Prefer a
+        # valid full record (including a zero timestamp) over a shorter one.
+        if put is None and not packed:
+            for pad in (1, 2):
+                if len(words) < pad + 2 or words[-pad] != 0:
+                    break
+                candidate, leading = decode_packed_records(words[:-pad], res)
+                if candidate:
+                    words = words[:-pad]
+                    packed, rem = candidate, leading
+                    break
     missing = sum(1 for w in words if w is None)
     missing_note = f"  missing={missing}" if missing else ""
-    print(f"\n===== LOG{name.upper()}  put={put}  words={len(words)}{missing_note} =====")
+    counter = put if put is not None else "unknown"
+    print(f"\n===== LOG{name.upper()}  put={counter}  words={len(words)}{missing_note} =====")
     if not words:
         print("(empty)")
         return 0
 
-    if fmt_mode in ("auto", "packed"):
-        packed, rem = decode_packed_records(words, res)
-        if packed or fmt_mode == "packed":
-            if rem > 0 and raw:
-                for idx in range(rem):
-                    w = words[idx]
-                    val = "<missing>" if w is None else f"0x{w:016x}"
-                    print(f"  [{idx:5d}] ?? {val}")
-            for base, task_id, ts, short, line, level, text in packed:
-                print(f"  [{base:5d}] T{task_id} L{level} ts={ts} {short}:{line}: {text}")
-            print(f"-- {len(packed)} packed records decoded, {rem} leading words unparsed")
-            return len(packed)
+    if packed or fmt_mode == "packed":
+        if rem > 0 and raw:
+            for idx in range(rem):
+                w = words[idx]
+                val = "<missing>" if w is None else f"0x{w:016x}"
+                print(f"  [{idx:5d}] ?? {val}")
+        for base, task_id, ts, short, line, level, text in packed:
+            print(f"  [{base:5d}] T{task_id} L{level} ts={ts} {short}:{line}: {text}")
+        print(f"-- {len(packed)} packed records decoded, {rem} leading words unparsed")
+        return len(packed)
 
     i = 0
     decoded = unresolved = 0
@@ -461,7 +496,10 @@ def main() -> int:
     fw_path = Path(args.fw)
     fw = fw_path.read_bytes()
     print(f"Firmware: {args.fw}  size={len(fw)}  head={fw[:8].hex()}")
-    regions, table = parse_elf(fw, "fw")
+    try:
+        regions, table = parse_elf(fw, "fw")
+    except ValueError as exc:
+        ap.error(str(exc))
     if args.sections or not regions:
         print("\n".join(table) if table else "(no ELF section table parsed)")
     if not regions:
@@ -474,12 +512,11 @@ def main() -> int:
     res = Resolver(regions)
 
     if args.dmesg is not None:
-        text = (
-            sys.stdin.read()
-            if args.dmesg == "-"
-            else Path(args.dmesg).read_text(encoding="utf-8", errors="replace")
-        )
-        rings = parse_dmesg_rings(text)
+        if args.dmesg == "-":
+            rings = parse_dmesg_rings(sys.stdin)
+        else:
+            with Path(args.dmesg).open(encoding="utf-8", errors="replace") as stream:
+                rings = parse_dmesg_rings(stream)
         if not rings:
             print("No libos log entries found in dmesg input.", file=sys.stderr)
             return 1

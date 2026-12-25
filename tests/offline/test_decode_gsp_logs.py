@@ -3,10 +3,13 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
 import struct
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -23,6 +26,33 @@ class FakeResolver:
 
 
 class DecodeGspLogsTests(unittest.TestCase):
+    def test_overlapping_elf_regions_share_the_firmware(self) -> None:
+        elf = bytearray(256)
+        elf[:6] = b"\x7fELF\x02\x01"
+        struct.pack_into("<QQ", elf, 0x20, 64, 120)
+        struct.pack_into("<HHHH", elf, 0x36, 56, 1, 64, 1)
+        struct.pack_into("<IIQQQQ", elf, 64, 1, 0, 192, 0x1000, 0, 64)
+        struct.pack_into("<IIQQQQ", elf, 120, 0, 1, 0, 0x2000, 192, 64)
+        elf[192:195] = b"ok\0"
+        regions, _ = dec.parse_elf(elf, "fw")
+        self.assertEqual(len(regions), 2)
+        self.assertTrue(all(r.data.obj is elf for r in regions))
+        res = dec.Resolver(regions)
+        for addr in [0x1000, 0x2000]:
+            self.assertEqual(res.cstr(addr), "ok")
+            self.assertEqual(res.read(addr, 2), b"ok")
+        elf[192:195] = b"\x1bX\0"
+        self.assertNotIn("\x1b", "".join(dec.parse_elf(elf, "fw")[1]))
+
+    def test_nested_elf_headers_share_one_limit(self) -> None:
+        elf = bytearray(128)
+        elf[:6] = b"\x7fELF\x02\x01"
+        struct.pack_into("<Q", elf, 0x28, 64)
+        struct.pack_into("<HH", elf, 0x3A, 64, 1)
+        struct.pack_into("<IIQQQQ", elf, 64, 0, 1, 0, 0x1000, 0, len(elf))
+        with patch.object(dec, "MAX_ELF_HEADERS", 2), self.assertRaisesRegex(ValueError, "ELF headers"):
+            dec.parse_elf(elf, "fw")
+
     def test_bad_elf_table_strides_are_refused(self) -> None:
         for kind, offset_fmt, offset_pos, size_pos in [(1, "<II", 0x1C, 0x2A), (2, "<QQ", 0x20, 0x36)]:
             for counts in [(1, 1, 0, 0), (0, 0, 1, 1)]:
@@ -33,8 +63,14 @@ class DecodeGspLogsTests(unittest.TestCase):
                 self.assertEqual(dec.parse_elf(elf, "bad")[0], [])
 
     def test_limits_format_width_and_precision(self) -> None:
-        for fmt, args in [("%4097d", [3]), ("%.*u", [4097, 4]), ("%*s", [4097, 0])]:
+        for fmt, args in [("%4097d", [3]), ("%.*u", [4097, 4]), ("%*s", [4097, 0]), ("%*u", [0x80000000, 1])]:
             self.assertTrue(dec.render(fmt, args, FakeResolver({})).startswith(fmt + "  args="))
+
+    def test_dynamic_fields_are_signed_c_ints(self) -> None:
+        res = FakeResolver({7: "hello"})
+        self.assertEqual(dec.render("%*u", [0xFFFFFFFC, 7], res), "7   ")
+        self.assertEqual(dec.render("%*.*s", [0x100000006, 0xFFFFFFFFFFFFFFFF, 7], res), " hello")
+        self.assertEqual(dec.render("%.*s", [0x100000000, 7], res), "")
 
     def test_pointers_and_strings_keep_all_64_bits(self) -> None:
         high = 0x0000_0001_2345_6780
@@ -82,8 +118,43 @@ class DecodeGspLogsTests(unittest.TestCase):
     def test_headerless_capture_is_bounded_by_the_producer(self) -> None:
         line = "libos q (log<<32|pos, q0, q1, q2) "
         rings = dec.parse_dmesg_rings(line + "2fd 0 1 2\n" + line + "300 3 4 5")
-        self.assertEqual(rings[0], (768, [None] * 765 + [0, 1, 2]))
+        self.assertEqual(rings[0], (None, [None] * 765 + [0, 1, 2]))
         self.assertEqual(dec.parse_dmesg_rings(line + "301 0 1 2"), {})
+
+    def test_only_the_eight_producer_slots_can_allocate_rings(self) -> None:
+        headers = [f"libos log (index, put) {i:x} 300 0 0" for i in range(32)]
+        words = [f"libos q (log<<32|pos, q0, q1, q2) {i << 32:x} 1 2 3" for i in range(32, 64)]
+        rings = dec.parse_dmesg_rings("\n".join(headers + words))
+        self.assertEqual(list(rings), list(range(8)))
+
+    def test_conflicts_warn_and_the_latest_header_wins(self) -> None:
+        header = "libos log (index, put) 0 6 0 0"
+        line = "libos q (log<<32|pos, q0, q1, q2) "
+        a, b = "0000:01:00.0: ga10x: ", "0000:02:00.0: ga10x: "
+        sample = [a + header, a + line + "0 1 2 3", b + header, b + line + "0 4 5 6", a + line + "3 7 8 9"]
+        with redirect_stderr(StringIO()) as err:
+            rings = dec.parse_dmesg_rings("\n".join(sample))
+        self.assertEqual(rings[0], (6, [4, 5, 6, None, None, None]))
+        self.assertIn("new header", err.getvalue())
+        self.assertIn("device", err.getvalue())
+        with redirect_stderr(StringIO()) as err:
+            dec.parse_dmesg_rings(line + "0 1 2 3\n" + line + "0 1 2 4")
+        self.assertIn("position 2", err.getvalue())
+
+    def test_headerless_packed_tail_keeps_zero_timestamp(self) -> None:
+        data = bytearray(96)
+        data[:8] = b"f.c\0ok!\0"
+        struct.pack_into("<QQIBB", data, 64, 0, 4, 10, 0, 1)
+        res = dec.Resolver([dec.Region("fw", ".logging", 0, data)])
+        meta = (2 << 48) | 64
+        for ts in (0, 0x1234):
+            for count, words in [(1, [meta, ts, 0]), (2, [meta, 5, meta, ts, 0, 0]), (3, [meta, 5, meta, 6, meta, ts])]:
+                with redirect_stdout(StringIO()) as output:
+                    self.assertEqual(dec.decode_words("init", None, words, res, False, "packed"), count)
+                self.assertIn("put=unknown", output.getvalue())
+                self.assertIn(f"ts={ts} f.c:10: ok!", output.getvalue())
+        with redirect_stdout(StringIO()):
+            self.assertEqual(dec.decode_words("init", 3, [meta, 5, 0], res, False, "packed"), 0)
 
     def test_resolve_ring_names_libos2_vs_libos3(self) -> None:
         self.assertEqual(
