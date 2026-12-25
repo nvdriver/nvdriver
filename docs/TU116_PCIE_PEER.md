@@ -166,13 +166,22 @@ When the control file closes, the driver tries to free each client up to
 three times. Before discarding the last channel record, it preserves any
 lost reply or missing local channel identity as an endpoint-wide block.
 A tracked channel whose frees were all refused or never submitted still
-prevents its own address space from draining.
+prevents its own address space from draining. If every attempt to disable
+a device's CUDA limit was refused or never submitted, final close saves
+one pending decrement on that GPU. A confirmed disable or a lost reply
+consumes the obligation and is never replayed.
 
 On the last GPU device-file close, a definite failure to free a channel
 leaves its parent intact. A definite failure to free the device keeps
-the device record. Each cleanup pass visits a detached device at most
-once. A later pass or the client's own teardown can retry, while unrelated
-peer mappings remain available. A lost reply still blocks the endpoint.
+its firmware records for cleanup. The detached device and its descendants
+no longer participate in live handle lookups. The client can reuse the
+same handles on another GPU without exposing that GPU to the old cleanup.
+
+Before allocating or duplicating a device for that client on the same
+GPU, the driver retries each detached device at most once. A repeated
+refusal rolls back the provisional host allocation with `BUSY_RETRY`.
+The next allocation or client close can try again. A lost FREE reply
+still blocks the endpoint.
 
 A bulk acknowledgement cannot clear earlier uncertainty. Only a new
 firmware session starts a new generation. It cannot authorize release of
