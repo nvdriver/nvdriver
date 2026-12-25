@@ -5337,7 +5337,7 @@ fn runtime_hbm_startup(
     nv_rs_core::gpu::hbm_clock::HbmWriteTracker,
 ) {
     let init_hbm_snap = effective_v100_hbm_ndiv(registers.pci_token());
-    let (hbm_session, init_hbm_st) = nv_rs_core::gpu::hbm_clock::HbmSession::begin(
+    let (mut hbm_session, init_hbm_st) = nv_rs_core::gpu::hbm_clock::HbmSession::begin(
         registers,
         if goes_on { init_hbm_snap.ndiv } else { 0 },
         |us| unsafe { nv_rs_os_busy_us(us) },
@@ -5357,13 +5357,20 @@ fn runtime_hbm_startup(
                 lock_us,
             );
         }
-    } else {
+    } else if goes_on {
         // Every other start outcome used to be silent (#399).
         log_hbm_outcome(
             &hbm_session,
             hbm_session.outcome(init_hbm_st),
             init_hbm_snap.ndiv,
         );
+    }
+    // SAFETY: the locked GPU registers provide the live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
+    if !goes_on && !crate::rmapi_node::hbm_clock_unknown(gpu_id) {
+        // This open wrote no memory clock, so its teardown must not write one either. If an
+        // earlier runtime left the clock unknown, the teardown still restores and checks it.
+        hbm_session.baseline = None;
     }
     let hbm_write_tracker = nv_rs_core::gpu::hbm_clock::HbmWriteTracker::new(init_hbm_snap);
     (hbm_session, hbm_write_tracker)
