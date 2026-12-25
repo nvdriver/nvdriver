@@ -39,7 +39,7 @@ LOG_UNITTEST = _EXPECTED + (
 )
 # shape of the failed job in #2778: the step names the cause, and only make prints the word "error"
 LOG_MAKE = (
-    "cargo\tcheck\t2026-12-25T02:05:26.1Z test result: ok. 70 passed; 0 failed; finished in 0.45s\n"
+    "cargo\tcheck\t2026-12-25T02:05:26.1Z cd /home/runner/work && python3 tools/driver_profile.py generate --check\n"
     "cargo\tcheck\t2026-12-25T02:05:26.2Z stale: reports/driver-profiles/one.json\n"
     "cargo\tcheck\t2026-12-25T02:05:26.3Z driver profiles: 4, STALE\n"
     "cargo\tcheck\t2026-12-25T02:05:26.4Z make: *** [Makefile:84: check] Error 1\n"
@@ -82,8 +82,9 @@ class Fingerprint(unittest.TestCase):
 
     def test_bare_make_error_keeps_the_lines_before_it(self):
         self.assertIn("driver profiles: 4, STALE", fp.excerpt(LOG_MAKE))
-        self.assertEqual(fp.title(LOG_MAKE),
-                         "Build gate failed on master: stale: reports/driver-profiles/one.json")
+        self.assertEqual(fp.title(LOG_MAKE), "Build gate failed on master: driver profiles: 4, STALE")
+        passed = LOG_MAKE.replace("driver profiles: 4, STALE", "test result: ok. 70 passed; 0 failed")
+        self.assertEqual(fp.title(passed), "Build gate failed on master: stale: reports/driver-profiles/one.json")
         other = LOG_MAKE.replace("driver profiles: 4, STALE", "hardware tables: STALE")
         self.assertNotEqual(fp.fingerprint(LOG_MAKE), fp.fingerprint(other))
 
@@ -136,6 +137,9 @@ class Sanitize(unittest.TestCase):
                      "x_y_z_" + "a1b2c3d4e5" * 4):
             with self.subTest(blob=blob):
                 self.assertEqual(fp.sanitize(blob), "[redacted]")
+                self.assertNotIn(blob, fp.sanitize(f"FAIL: test_a ({blob})"))
+        token = "m7k2p9v4q1_b8x3n6c9r2_d5w8j1h4t7_f2y5s8u1z4"
+        self.assertEqual(fp.sanitize(f"error: {token}"), "error: [redacted]")
 
     def test_quoted_json_keys_are_redacted(self):
         for line, secret in (('{"password": "hunter two"}', "hunter"),

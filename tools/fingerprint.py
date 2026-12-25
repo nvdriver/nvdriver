@@ -39,7 +39,8 @@ NOT_ERROR = re.compile(
     r"|^##\[error\]Process completed with exit code \d+\.?$)")  # runner status, says nothing about the cause
 # Lines that name what failed: a unittest heading, a cargo test, a rustc error code. A passing test may print
 # the error text it expects, so these decide when the log has any.
-NAMED_FAILURE = re.compile(r"^((FAIL|ERROR): \w+ \(|test \S+ \.\.\. FAILED$|error\[E\d+\])")
+NAMED_TEST = re.compile(r"^((FAIL|ERROR): \w+ \(|test \S+ \.\.\. FAILED$)")
+NAMED_FAILURE = re.compile(NAMED_TEST.pattern + r"|^error\[E\d+\]")
 MAKE_ERROR = re.compile(r"^make(\[\d+\])?: \*\*\* ")
 MAKE_CONTEXT = 3  # lines kept before a make error, which itself names only the target
 
@@ -51,10 +52,9 @@ SECRETS = [
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"),
     # key = value, key: value and JSON "key": "value" (a quoted value may hold spaces)
     re.compile(r"""(?i)(\w*(?:token|secret|passw(?:or)?d|api[_-]?key|authorization))(["']?\s*[=:]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\S+)"""),
-    # any long opaque blob, hashes included, but not a snake_case name such as a long test name
-    re.compile(r"(?<![A-Za-z0-9+/_=-])(?![a-z][a-z0-9]{0,15}(?:_[a-z0-9]{1,16}){3,}(?![A-Za-z0-9+/_=-]))"
-               r"[A-Za-z0-9+/_=-]{40,}"),
 ]
+BLOB = re.compile(r"[A-Za-z0-9+/_=-]{40,}")  # any long opaque blob, hashes included
+SNAKE_CASE = re.compile(r"[a-z][a-z0-9]{0,15}(_[a-z0-9]{1,16}){3,}")  # kept in a line that names a failed test
 
 SHA = re.compile(r"\b[0-9a-f]{7,64}\b")  # also digit-free ones such as deadbee
 HEX = re.compile(r"\b0x[0-9a-fA-F]+\b")
@@ -71,11 +71,13 @@ def clean_line(line: str) -> str:
 
 def sanitize(line: str) -> str:
     """Make one log line safe to paste into an issue."""
+    names_test = NAMED_TEST.search(line)
     for rx in SECRETS:
         if rx.groups >= 2:
             line = rx.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", line)
         else:
             line = rx.sub("[redacted]", line)
+    line = BLOB.sub(lambda m: m[0] if names_test and SNAKE_CASE.fullmatch(m[0]) else "[redacted]", line)
     line = line.replace("```", "'''").replace("@", "@​")
     return line[:MAX_LINE]
 
@@ -118,7 +120,11 @@ def excerpt(log: str, n: int = EXCERPT_LINES) -> str:
 def title(log: str) -> str:
     lines = [c for c in (clean_line(x) for x in log.splitlines()) if c]
     quiet = [x for x in lines if not NOT_ERROR.search(x)]  # skip the runner exit line
-    first = (error_lines(log) or quiet[-1:] or lines[-1:] or ["build failed"])[0]
+    errors = error_lines(log)
+    make = next((i for i, x in enumerate(errors) if MAKE_ERROR.search(x)), 0)
+    if make and not any(ERROR_LINE.search(x) for x in errors[:make]):
+        errors = errors[make - 1:]  # only context: the last line says the most, the first may be the echoed command
+    first = (errors or quiet[-1:] or lines[-1:] or ["build failed"])[0]
     return "Build gate failed on master: " + sanitize(first)[:90].replace("\n", " ")
 
 
