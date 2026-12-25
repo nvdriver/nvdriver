@@ -408,19 +408,20 @@ pub fn apply_gm107_cg<I: RegisterIo>(
     summary
 }
 
-/// Restores all saved `(reg, orig)` values in exact reverse order.
-/// Returns `(successful_writes, had_failure)`.
+/// Restores all saved `(reg, orig)` values in exact reverse order and verifies
+/// each register reads back `orig`.
+/// Returns `(verified_restores, had_failure)`.
 pub fn restore_gm107_cg<I: RegisterIo>(io: &mut I, saved: &[(u32, u32)]) -> (u32, bool) {
-    let mut writes = 0u32;
+    let mut restored = 0u32;
     let mut failed = false;
     for &(reg, orig) in saved.iter().rev() {
-        if io.write32(reg, orig).is_ok() {
-            writes = writes.saturating_add(1);
+        if io.write32(reg, orig).is_ok() && io.read32(reg) == Ok(orig) {
+            restored = restored.saturating_add(1);
         } else {
             failed = true;
         }
     }
-    (writes, failed)
+    (restored, failed)
 }
 
 #[cfg(test)]
@@ -432,8 +433,11 @@ mod tests {
         reads: usize,
         writes: [(u32, u32); MAX_GM107_CG_REGS],
         write_count: usize,
+        regs: [(u32, u32); MAX_GM107_CG_REGS],
+        reg_count: usize,
         fault_reg: Option<u32>,
         fail_write_reg: Option<u32>,
+        mismatch_readback_reg: Option<u32>,
     }
 
     impl MockCg {
@@ -442,8 +446,11 @@ mod tests {
                 reads: 0,
                 writes: [(0, 0); MAX_GM107_CG_REGS],
                 write_count: 0,
+                regs: [(0, 0); MAX_GM107_CG_REGS],
+                reg_count: 0,
                 fault_reg: None,
                 fail_write_reg: None,
+                mismatch_readback_reg: None,
             }
         }
     }
@@ -453,6 +460,14 @@ mod tests {
             self.reads += 1;
             if self.fault_reg == Some(offset) {
                 return Ok(0xbadf_5040);
+            }
+            if self.mismatch_readback_reg == Some(offset) {
+                return Ok(0xdead_beef);
+            }
+            for &(reg, val) in &self.regs[..self.reg_count] {
+                if reg == offset {
+                    return Ok(val);
+                }
             }
             Ok(0xa500_0000 ^ offset)
         }
@@ -465,6 +480,16 @@ mod tests {
                 self.writes[self.write_count] = (offset, value);
             }
             self.write_count += 1;
+            for entry in &mut self.regs[..self.reg_count] {
+                if entry.0 == offset {
+                    entry.1 = value;
+                    return Ok(());
+                }
+            }
+            if self.reg_count < self.regs.len() {
+                self.regs[self.reg_count] = (offset, value);
+                self.reg_count += 1;
+            }
             Ok(())
         }
     }
@@ -555,5 +580,18 @@ mod tests {
         // First restored write must be the last saved register (0x0013_cbe4).
         assert_eq!(io.writes[0].0, 0x0013_cbe4);
         assert_eq!(io.writes[0].1, 0xa500_0000 ^ 0x0013_cbe4);
+    }
+
+    #[test]
+    fn restore_detects_readback_mismatch() {
+        let mut io = MockCg::new();
+        let mut saved = [(0u32, 0u32); MAX_GM107_CG_REGS];
+        let summary = apply_gm107_cg(&mut io, Gm107CgMode::BlcgOnly, &mut saved);
+        assert_eq!(summary.saved_len, 82);
+
+        io.mismatch_readback_reg = Some(0x0010_0d30);
+        let (restored, failed) = restore_gm107_cg(&mut io, &saved[..summary.saved_len]);
+        assert!(failed);
+        assert_eq!(restored, 81);
     }
 }

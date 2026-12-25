@@ -3530,62 +3530,75 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     });
                     gp102_events_started = true;
                 }
-                #[cfg(not(nv_rs_edu_guest))]
-                let gm107_cg_saved = if profile.id == ChipId::Gm107 {
-                    apply_gm107_cg(pci, lease, gm107_cg_mode)
+                                let (gm107_cg_saved, gm107_cg_err) = if profile.id == ChipId::Gm107 {
+                    match apply_gm107_cg(pci, lease, gm107_cg_mode) {
+                        Ok(saved) => (saved, None),
+                        Err(err) => (None, Some(err)),
+                    }
                 } else {
-                    None
+                    (None, None)
                 };
-                loop {
-                    match nv_rs_runtime_park_wait(pci) {
-                        0 => break,
-                        1 => {
-                            nv_rs_runtime_gr_reset_complete(pci, -95);
-                            crate::rmapi_engine::notify_gr_reset_complete(pci);
-                        }
-                        2 => {
-                            let telemetry_power = if let Some(session) = pmu_i2c.as_mut() {
-                                if let Some(cfg) = legacy_ina3221 {
-                                    // Serialize PRAMIN window (`0x1700`) access against
-                                    // `rmapi_engine.rs`, which moves `0x1700` under `rm_api`
-                                    // without `lock_register_io()`. Skip this tick when `rm_api`
-                                    // is busy instead of racing or clearing the last reading.
-                                    poll_parked_pmu_power_with(
-                                        // SAFETY: `nv_rs_runtime_park_wait` released `rm_api`
-                                        // while parked; `ApiGuard` releases it on drop.
-                                        || ApiGuard::try_acquire(),
-                                        || session.poll_power_mw(lease, cfg),
-                                    )
-                                } else {
-                                    Some(None)
-                                }
-                            } else {
-                                Some(poll_cpu_board_power(
-                                    lease,
-                                    profile.id,
-                                    &mut legacy_ina3221,
-                                    false,
-                                ))
-                            };
-                            if let Some(hw_power_mw) = telemetry_power {
-                                crate::rmapi_node::update_live_telemetry(
-                                    pci, 0, None, hw_power_mw, None, false,
-                                );
+                #[cfg(nv_rs_edu_guest)]
+                let gm107_cg_err: Option<i32> = None;
+                if let Some(err) = gm107_cg_err {
+                    park_err = Some(err);
+                } else {
+                    loop {
+                        match nv_rs_runtime_park_wait(pci) {
+                            0 => break,
+                            1 => {
+                                nv_rs_runtime_gr_reset_complete(pci, -95);
+                                crate::rmapi_engine::notify_gr_reset_complete(pci);
                             }
-                            if pascal_ecc_mask != 0 {
-                                poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
+                            2 => {
+                                let telemetry_power = if let Some(session) = pmu_i2c.as_mut() {
+                                    if let Some(cfg) = legacy_ina3221 {
+                                        // Serialize PRAMIN window (`0x1700`) access against
+                                        // `rmapi_engine.rs`, which moves `0x1700` under `rm_api`
+                                        // without `lock_register_io()`. Skip this tick when `rm_api`
+                                        // is busy instead of racing or clearing the last reading.
+                                        poll_parked_pmu_power_with(
+                                            // SAFETY: `nv_rs_runtime_park_wait` released `rm_api`
+                                            // while parked; `ApiGuard` releases it on drop.
+                                            || ApiGuard::try_acquire(),
+                                            || session.poll_power_mw(lease, cfg),
+                                        )
+                                    } else {
+                                        Some(None)
+                                    }
+                                } else {
+                                    Some(poll_cpu_board_power(
+                                        lease,
+                                        profile.id,
+                                        &mut legacy_ina3221,
+                                        false,
+                                    ))
+                                };
+                                if let Some(hw_power_mw) = telemetry_power {
+                                    crate::rmapi_node::update_live_telemetry(
+                                        pci,
+                                        0,
+                                        None,
+                                        hw_power_mw,
+                                        None,
+                                        false,
+                                    );
+                                }
+                                if pascal_ecc_mask != 0 {
+                                    poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
+                                }
+                            }
+                            3 => nv_rs_runtime_hshub_complete(pci, -95),
+                            rc => {
+                                if rc < 0 {
+                                    park_err = Some(rc);
+                                }
+                                break;
                             }
                             #[cfg(not(nv_rs_edu_guest))]
                             if gp102_events_started {
                                 crate::gp102_events::recheck_parked_stall(pci);
                             }
-                        }
-                        3 => nv_rs_runtime_hshub_complete(pci, -95),
-                        rc => {
-                            if rc < 0 {
-                                park_err = Some(rc);
-                            }
-                            break;
                         }
                     }
                 }
@@ -3794,26 +3807,210 @@ fn restore_gp100_hbm_baseline(
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+struct RetainedGm107CgBaseline {
+    state: core::sync::atomic::AtomicU32,
+    bdf_key: core::sync::atomic::AtomicU64,
+    len: core::sync::atomic::AtomicU32,
+    regs: [core::sync::atomic::AtomicU32; nv_rs_core::gpu::gm107_clock_gating::MAX_GM107_CG_REGS],
+    vals: [core::sync::atomic::AtomicU32; nv_rs_core::gpu::gm107_clock_gating::MAX_GM107_CG_REGS],
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const RETAINED_CG_FREE: u32 = 0;
+#[cfg(not(nv_rs_edu_guest))]
+const RETAINED_CG_BUSY: u32 = 1;
+#[cfg(not(nv_rs_edu_guest))]
+const RETAINED_CG_READY: u32 = 2;
+
+#[cfg(not(nv_rs_edu_guest))]
+const ZERO_ATOMIC_U32: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+#[cfg(not(nv_rs_edu_guest))]
+const EMPTY_RETAINED_GM107_CG: RetainedGm107CgBaseline = RetainedGm107CgBaseline {
+    state: core::sync::atomic::AtomicU32::new(RETAINED_CG_FREE),
+    bdf_key: core::sync::atomic::AtomicU64::new(0),
+    len: core::sync::atomic::AtomicU32::new(0),
+    regs: [ZERO_ATOMIC_U32; nv_rs_core::gpu::gm107_clock_gating::MAX_GM107_CG_REGS],
+    vals: [ZERO_ATOMIC_U32; nv_rs_core::gpu::gm107_clock_gating::MAX_GM107_CG_REGS],
+};
+
+#[cfg(not(nv_rs_edu_guest))]
+static RETAINED_GM107_CG_BASELINES: [RetainedGm107CgBaseline; 4] = [EMPTY_RETAINED_GM107_CG; 4];
+
+#[cfg(not(nv_rs_edu_guest))]
+fn retain_gm107_cg_baseline(pci: *mut core::ffi::c_void, entries: &[(u32, u32)]) {
+    use core::sync::atomic::Ordering;
+    let keep = entries
+        .len()
+        .min(nv_rs_core::gpu::gm107_clock_gating::MAX_GM107_CG_REGS);
+    if keep == 0 {
+        return;
+    }
+    let key = gddr5x_pci_key(pci);
+    // Reuse an existing slot for the same BDF so retries never leak slots.
+    for slot in RETAINED_GM107_CG_BASELINES.iter() {
+        if slot.state.load(Ordering::Acquire) == RETAINED_CG_READY
+            && slot.bdf_key.load(Ordering::Acquire) == key
+            && slot
+                .state
+                .compare_exchange(
+                    RETAINED_CG_READY,
+                    RETAINED_CG_BUSY,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            for (i, &(reg, val)) in entries[..keep].iter().enumerate() {
+                slot.regs[i].store(reg, Ordering::Relaxed);
+                slot.vals[i].store(val, Ordering::Relaxed);
+            }
+            slot.len.store(keep as u32, Ordering::Release);
+            slot.state.store(RETAINED_CG_READY, Ordering::Release);
+            return;
+        }
+    }
+    for slot in RETAINED_GM107_CG_BASELINES.iter() {
+        if slot
+            .state
+            .compare_exchange(
+                RETAINED_CG_FREE,
+                RETAINED_CG_BUSY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            slot.bdf_key.store(key, Ordering::Relaxed);
+            for (i, &(reg, val)) in entries[..keep].iter().enumerate() {
+                slot.regs[i].store(reg, Ordering::Relaxed);
+                slot.vals[i].store(val, Ordering::Relaxed);
+            }
+            slot.len.store(keep as u32, Ordering::Release);
+            slot.state.store(RETAINED_CG_READY, Ordering::Release);
+            return;
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn clear_retained_gm107_cg_baseline(pci: *mut core::ffi::c_void) {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    for slot in RETAINED_GM107_CG_BASELINES.iter() {
+        if slot.state.load(Ordering::Acquire) == RETAINED_CG_READY
+            && slot.bdf_key.load(Ordering::Acquire) == key
+            && slot
+                .state
+                .compare_exchange(
+                    RETAINED_CG_READY,
+                    RETAINED_CG_BUSY,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            slot.len.store(0, Ordering::Release);
+            slot.bdf_key.store(0, Ordering::Release);
+            slot.state.store(RETAINED_CG_FREE, Ordering::Release);
+            return;
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn try_restore_retained_gm107_cg_baseline(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+) -> Result<(), i32> {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    for slot in RETAINED_GM107_CG_BASELINES.iter() {
+        if slot.state.load(Ordering::Acquire) != RETAINED_CG_READY
+            || slot.bdf_key.load(Ordering::Acquire) != key
+        {
+            continue;
+        }
+        if slot
+            .state
+            .compare_exchange(
+                RETAINED_CG_READY,
+                RETAINED_CG_BUSY,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            return Err(-5);
+        }
+        let keep = (slot.len.load(Ordering::Acquire) as usize)
+            .min(nv_rs_core::gpu::gm107_clock_gating::MAX_GM107_CG_REGS);
+        let mut guard = match unsafe { lease.lock_register_io() } {
+            Ok(g) => g,
+            Err(err) => {
+                slot.state.store(RETAINED_CG_READY, Ordering::Release);
+                unsafe { nv_rs_bringup_note(pci, NOTE_GM107_CG_RESTORE, 0x8000_0000) };
+                return Err(err);
+            }
+        };
+        let mut restored = 0u32;
+        let mut failed = false;
+        for i in (0..keep).rev() {
+            let reg = slot.regs[i].load(Ordering::Relaxed);
+            let orig = slot.vals[i].load(Ordering::Relaxed);
+            let pair = [(reg, orig)];
+            let (ok_cnt, row_failed) =
+                nv_rs_core::gpu::gm107_clock_gating::restore_gm107_cg(&mut guard, &pair);
+            restored = restored.saturating_add(ok_cnt);
+            failed |= row_failed;
+        }
+        drop(guard);
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                NOTE_GM107_CG_RESTORE,
+                restored | (u32::from(failed) << 31),
+            );
+        }
+        if failed {
+            slot.state.store(RETAINED_CG_READY, Ordering::Release);
+            return Err(-5);
+        }
+        slot.len.store(0, Ordering::Release);
+        slot.bdf_key.store(0, Ordering::Release);
+        slot.state.store(RETAINED_CG_FREE, Ordering::Release);
+        return Ok(());
+    }
+    Ok(())
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn apply_gm107_cg(
     pci: *mut core::ffi::c_void,
     lease: &GpuLease,
     mode: nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode,
-) -> Option<(crate::kernel_vec::AutoKernelVec<(u32, u32)>, usize)> {
+) -> Result<Option<(crate::kernel_vec::AutoKernelVec<(u32, u32)>, usize)>, i32> {
     use nv_rs_core::gpu::gm107_clock_gating::{apply_gm107_cg, MAX_GM107_CG_REGS};
 
+    // Always resolve any retained rollback obligation before capturing a new baseline
+    // (even when `gm107_cg=0`), so mutated hardware values never become the new original.
+    try_restore_retained_gm107_cg_baseline(pci, lease)?;
     if !mode.writes_hardware() {
-        return None;
+        return Ok(None);
     }
     let mut saved = crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::new());
     if !saved.0.reserve(MAX_GM107_CG_REGS) {
-        return None;
+        return Ok(None);
     }
     for _ in 0..MAX_GM107_CG_REGS {
-        saved.0.push((0u32, 0u32))?;
+        if saved.0.push((0u32, 0u32)).is_none() {
+            return Ok(None);
+        }
     }
     let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
-        return None;
+        return Ok(None);
     };
     let summary = apply_gm107_cg(&mut guard, mode, saved.0.as_mut_slice());
     drop(guard);
@@ -3825,7 +4022,7 @@ fn apply_gm107_cg(
         );
         nv_rs_bringup_note(pci, NOTE_GM107_CG_SKIPPED, u32::from(summary.skipped));
     }
-    Some((saved, summary.saved_len))
+    Ok(Some((saved, summary.saved_len)))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3836,13 +4033,24 @@ fn restore_gm107_cg(
     saved: crate::kernel_vec::AutoKernelVec<(u32, u32)>,
     saved_len: usize,
 ) -> Result<(), i32> {
-    let mut guard = unsafe { lease.lock_register_io() }?;
     let keep = saved_len.min(saved.0.len());
-    let (restored, failed) = nv_rs_core::gpu::gm107_clock_gating::restore_gm107_cg(
-        &mut guard,
-        &saved.0.as_slice()[..keep],
-    );
+    let entries = &saved.0.as_slice()[..keep];
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(g) => g,
+        Err(err) => {
+            retain_gm107_cg_baseline(pci, entries);
+            unsafe { nv_rs_bringup_note(pci, NOTE_GM107_CG_RESTORE, 0x8000_0000) };
+            return Err(err);
+        }
+    };
+    let (restored, failed) =
+        nv_rs_core::gpu::gm107_clock_gating::restore_gm107_cg(&mut guard, entries);
     drop(guard);
+    if failed {
+        retain_gm107_cg_baseline(pci, entries);
+    } else {
+        clear_retained_gm107_cg_baseline(pci);
+    }
     unsafe {
         nv_rs_bringup_note(
             pci,
@@ -4133,6 +4341,15 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     nv_rs_core::gpu::legacy_hal::chip::profile_for_pmc_boot(boot.boot0, boot.boot42)
                 {
                     open_trace_note(lease.pci_token(), 0x05);
+                    #[cfg(not(nv_rs_edu_guest))]
+                    if legacy_profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gm107
+                        && nv_rs_core::gpu::gm107_clock_gating::Gm107CgMode::from_param(
+                            nv_rs_gm107_cg(),
+                        )
+                        .is_none()
+                    {
+                        return Err(-22);
+                    }
                     // The legacy pre-GSP path never reaches `run_first_open_stages`,
                     // so this is its only cold-open caller of the inventory. Without it
                     // `hardware_inventory=1` logs nothing on Maxwell or Pascal and
