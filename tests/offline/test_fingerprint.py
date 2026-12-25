@@ -80,14 +80,14 @@ class Fingerprint(unittest.TestCase):
         log = "error: unsupported pattern: bogus\ntest gpu::a ... ok\ntest gpu::b ... FAILED\n"
         self.assertEqual(fp.title(log), "Build gate failed on master: test gpu::b ... FAILED")
 
-    def test_a_make_error_publishes_only_the_stale_files_before_it(self):
-        self.assertEqual(fp.title(LOG_MAKE), "Build gate failed on master: stale: reports/driver-profiles/one.json")
-        self.assertEqual(fp.excerpt(LOG_MAKE).splitlines(),
-                         ["stale: reports/driver-profiles/one.json", "make: *** [Makefile:84: check] Error 1"])
+    def test_make_issue_contains_only_the_failure(self):
+        error = "make: *** [Makefile:84: check] Error 1"
+        self.assertEqual(fp.title(LOG_MAKE), "Build gate failed on master: " + error)
+        self.assertEqual(fp.body("abc", "url", "sha", [], LOG_MAKE), fp.body("abc", "url", "sha", [], error))
 
     def test_other_lines_before_a_make_error_are_not_published(self):
         for line in ("cd /home/runner/work && ./run --user someone", "stale: /home/runner/work/one.json",
-                     "stale: one.json --user someone", "hardware tables: 12 rows"):
+                     "stale: one.json --user someone", "hardware tables: 12 rows", "echo error /private/build"):
             for error in ("[Makefile:84: check] Error 1", "No rule to make target 'chekc'.  Stop."):
                 with self.subTest(line=line, error=error):
                     log = f"cargo\tcheck\t{line}\ncargo\tcheck\tmake: *** {error}\n"
@@ -111,7 +111,9 @@ class Fingerprint(unittest.TestCase):
             with self.subTest(new=new):
                 self.assertIn(old, LOG_MAKE)
                 self.assertEqual(fp.fingerprint(LOG_MAKE.replace(old, new)), want)
-        self.assertNotEqual(fp.fingerprint(LOG_MAKE.replace("stale: ", "checked: ")), want)
+        self.assertEqual(fp.fingerprint(LOG_MAKE.replace("stale: ", "checked: ")), want)
+        self.assertEqual(fp.fingerprint(LOG_MAKE.splitlines()[-1]), want)
+        self.assertNotEqual(fp.fingerprint(LOG_MAKE.replace("check]", "test]")), want)
 
     def test_ok_lines_and_zero_failed_are_not_errors(self):
         log = "test a::error_path ... ok\ntest result: ok. 2 passed; 0 failed\n"
@@ -165,6 +167,7 @@ class Sanitize(unittest.TestCase):
                 self.assertNotIn(blob, fp.sanitize(f"FAIL: test_a ({blob})"))
         token = "m7k2p9v4q1_b8x3n6c9r2_d5w8j1h4t7_f2y5s8u1z4"
         self.assertEqual(fp.sanitize(f"error: {token}"), "error: [redacted]")
+        self.assertNotIn(token, fp.sanitize(f"FAIL: test_a (a.B.test_a) {token}"))
 
     def test_quoted_json_keys_are_redacted(self):
         for line, secret in (('{"password": "hunter two"}', "hunter"),

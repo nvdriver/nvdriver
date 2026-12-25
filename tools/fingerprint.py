@@ -38,13 +38,11 @@ NOT_ERROR = re.compile(
     r"(?i)(\b0 failed\b|\.\.\. ok$|extraheader|includeIf|orphan process|(?<![\w,.])0+ errors?\b"
     r"|^##\[error\]Process completed with exit code \d+\.?$"  # runner status, says nothing about the cause
     r"|^make(\[\d+\])?: \*\*\* (Waiting for unfinished jobs|Deleting file))")  # follows another make error
-# Lines that name what failed: a unittest heading, a cargo test, a rustc error code, a stale generated file.
+# Lines that name what failed: a unittest heading, a cargo test, a rustc error code.
 # A passing test may print the error text it expects, so these decide when the log has any.
 NAMED_TEST = re.compile(r"^((FAIL|ERROR): \w+ \(|test \S+ \.\.\. FAILED$)")
-STALE_FILE = re.compile(r"^stale: \w[\w.+-]*(/[\w.+-]+)+$")  # driver_profile.py, a path inside the repository
-NAMED_FAILURE = re.compile(NAMED_TEST.pattern + r"|^error\[E\d+\]|" + STALE_FILE.pattern)
+NAMED_FAILURE = re.compile(NAMED_TEST.pattern + r"|^error\[E\d+\]")
 MAKE_ERROR = re.compile(r"^make(\[\d+\])?: \*\*\* ")
-MAKE_CONTEXT = 10  # lines before a make error, which itself names only the target, to search for stale files
 
 SECRETS = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*", re.S),
@@ -73,13 +71,14 @@ def clean_line(line: str) -> str:
 
 def sanitize(line: str) -> str:
     """Make one log line safe to paste into an issue."""
-    names_test = NAMED_TEST.search(line)
     for rx in SECRETS:
         if rx.groups >= 2:
             line = rx.sub(lambda m: f"{m.group(1)}{m.group(2)}[redacted]", line)
         else:
             line = rx.sub("[redacted]", line)
-    line = BLOB.sub(lambda m: m[0] if names_test and SNAKE_CASE.fullmatch(m[0]) else "[redacted]", line)
+    test = re.match(r"^(?:FAIL: |ERROR: |test )([\w:]+)", line) if NAMED_TEST.match(line) else None
+    line = BLOB.sub(lambda m: m[0] if test and m[0] == test[1].split("::")[-1] and SNAKE_CASE.fullmatch(m[0])
+                    else "[redacted]", line)
     line = line.replace("```", "'''").replace("@", "@​")
     return line[:MAX_LINE]
 
@@ -96,14 +95,11 @@ def normalize(line: str) -> str:
 def error_lines(log: str) -> list[str]:
     """The error lines of a log, those that name the failure first."""
     lines = [c for c in map(clean_line, log.splitlines()) if c]
-    keep: set[int] = set()
-    for i, line in enumerate(lines):
-        make_error = MAKE_ERROR.search(line)
-        if (make_error or ERROR_LINE.search(line)) and not NOT_ERROR.search(line):
-            keep.add(i)
-            if make_error:  # the other lines before it are commands and status text: neither published nor hashed
-                keep.update(j for j in range(max(0, i - MAKE_CONTEXT), i) if STALE_FILE.search(lines[j]))
-    out = [lines[i] for i in sorted(keep)]
+    # A recipe can echo anything, including error words and private paths.
+    make = [x for x in lines if MAKE_ERROR.match(x) and not NOT_ERROR.search(x)]
+    if make:
+        return [x for x in lines if NAMED_TEST.match(x)] + make
+    out = [x for x in lines if ERROR_LINE.search(x) and not NOT_ERROR.search(x)]
     return sorted(out, key=lambda x: not NAMED_FAILURE.search(x))  # stable: log order within each group
 
 
