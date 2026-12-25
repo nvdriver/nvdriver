@@ -164,11 +164,7 @@ impl Gp106Stage1Firmware {
         unsafe { self.storage.pointer.cast::<SlotArray>().as_mut() }
     }
 
-    fn req_bytes(&self, index: usize) -> Option<&[u8]> {
-        self.slots().get(index)?.as_ref().map(OwnedFirmware::bytes)
-    }
-
-    fn opt_bytes(&self, index: usize) -> Option<&[u8]> {
+    fn bytes(&self, index: usize) -> Option<&[u8]> {
         self.slots().get(index)?.as_ref().map(OwnedFirmware::bytes)
     }
 }
@@ -280,6 +276,142 @@ fn stage1_wpr_placement(vram_bytes: u64) -> Option<(u64, u64)> {
         return None;
     }
     Some((wpr_primary, wpr_shadow))
+}
+
+/// Selects the first firmware pack that actually carries GP106 ACR records so a
+/// valid legacy pack without GP106 records cannot mask a matching runtime pack.
+fn select_gp106_acr_pack<'p, 'a>(
+    legacy: Option<&'p Pack<'a>>,
+    runtime: Option<&'p Pack<'a>>,
+) -> Option<&'p Pack<'a>> {
+    legacy
+        .filter(|p| gp106_acr::records_present(p))
+        .or_else(|| runtime.filter(|p| gp106_acr::records_present(p)))
+}
+
+fn has_580_pmu_records(runtime_pack: Option<&Pack<'_>>, pmu_hwcfg: u32, sec2_hwcfg: u32) -> bool {
+    if is_pri_fault_word(pmu_hwcfg) || is_pri_fault_word(sec2_hwcfg) {
+        return false;
+    }
+    if wpr_blob::dmem_bytes(pmu_hwcfg) < 0x30 || wpr_blob::dmem_bytes(sec2_hwcfg) < 0x78 {
+        return false;
+    }
+    let Some(pack) = runtime_pack else {
+        return false;
+    };
+    gp106_wpr::scratch_bytes(pack).is_ok()
+        && pack.descriptor(gp106_wpr::PMU_SIGNATURE).is_some()
+        && pack.descriptor(gp106_wpr::PMU_LOADER).is_some()
+        && pack.descriptor(gp106_wpr::PMU_IMAGE).is_some()
+        && pack.descriptor(gp106_wpr::SEC2_SIGNATURE).is_some()
+        && pack.descriptor(gp106_wpr::SEC2_LOADER).is_some()
+        && pack.descriptor(gp106_wpr::SEC2_IMAGE).is_some()
+}
+
+fn stage1_firmware_ready(
+    has_580_pmu: bool,
+    has_580_acr_pack: bool,
+    has_sec2_fallback: bool,
+    has_ucode_load: bool,
+) -> bool {
+    if has_580_pmu {
+        has_580_acr_pack || has_ucode_load
+    } else {
+        has_sec2_fallback && has_ucode_load
+    }
+}
+
+#[inline(never)]
+fn read_vpr_wpr2_state_io<R: RegisterIo>(io: &mut R) -> Result<(u32, u32, u32), i32> {
+    io.write32(VPR_INDEX_REG, 2).map_err(|_| -5)?;
+    let vpr_idx2 = io.read32(VPR_INDEX_REG).map_err(|_| -5)?;
+    io.write32(WPR_INDEX_REG, 4).map_err(|_| -5)?;
+    let wpr2_lo_raw = io.read32(WPR_INDEX_REG).map_err(|_| -5)?;
+    io.write32(WPR_INDEX_REG, 5).map_err(|_| -5)?;
+    let wpr2_hi_raw = io.read32(WPR_INDEX_REG).map_err(|_| -5)?;
+    if is_pri_fault_word(vpr_idx2)
+        || is_pri_fault_word(wpr2_lo_raw)
+        || is_pri_fault_word(wpr2_hi_raw)
+    {
+        return Err(-5);
+    }
+    Ok((vpr_idx2, wpr2_lo_raw >> 4, wpr2_hi_raw >> 4))
+}
+
+fn verify_nvdec_vpr_scrub_outcome(
+    halted: bool,
+    post_state: Result<(u32, u32, u32), i32>,
+) -> Result<(), i32> {
+    if !halted {
+        return Err(-110);
+    }
+    let (vpr_after, wpr2_lo_after, wpr2_hi_after) = post_state?;
+    if vpr_scrub_needed(vpr_after, wpr2_lo_after, wpr2_hi_after) {
+        return Err(-5);
+    }
+    Ok(())
+}
+
+fn finalize_sec2_hs_acr_outcome(
+    halted: bool,
+    mb_status: NvStatus,
+    wpr_verify: NvStatus,
+    sec2_reset_err: Option<i32>,
+) -> Result<(), i32> {
+    if !halted {
+        return Err(-110);
+    }
+    if mb_status != NvStatus::OK || wpr_verify != NvStatus::OK {
+        return Err(-5);
+    }
+    if let Some(err) = sec2_reset_err {
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Validates VRAM placement, ACR/LS firmware availability, and optional pre-WPR1
+/// scrubber/unload prerequisites before performing any destructive hardware writes.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn stage1_preflight_io<R: RegisterIo + acr_wpr_region::Services>(
+    io: &mut R,
+    vram_bytes: u64,
+    runtime_pack: Option<&Pack<'_>>,
+    acr_pack: Option<&Pack<'_>>,
+    has_sec2_fallback: bool,
+    has_ucode_load: bool,
+    has_scrubber: bool,
+    has_unload: bool,
+) -> Result<Option<(u64, u64, bool, bool)>, i32> {
+    let Some((wpr_primary, wpr_shadow)) = stage1_wpr_placement(vram_bytes) else {
+        return Ok(None);
+    };
+    if acr_pack.is_none() && !has_ucode_load {
+        return Ok(None);
+    }
+    let pmu_hwcfg = io.read32(PMU_BASE + 0x108).map_err(|_| -5)?;
+    let sec2_hwcfg = io.read32(SEC2_BASE + 0x108).map_err(|_| -5)?;
+    if is_pri_fault_word(pmu_hwcfg) || is_pri_fault_word(sec2_hwcfg) {
+        return Err(-5);
+    }
+    let has_580_pmu = has_580_pmu_records(runtime_pack, pmu_hwcfg, sec2_hwcfg);
+    if !stage1_firmware_ready(has_580_pmu, acr_pack.is_some(), has_sec2_fallback, has_ucode_load) {
+        return Ok(None);
+    }
+    let (vpr_idx2, wpr2_lo, wpr2_hi) = read_vpr_wpr2_state_io(io)?;
+    let need_scrub = vpr_scrub_needed(vpr_idx2, wpr2_lo, wpr2_hi);
+    if need_scrub && !has_scrubber {
+        return Ok(None);
+    }
+    let pre_wpr1 = acr_wpr_region::read_region(io, 1)
+        .map_err(|_| -5)?
+        .map_err(|_| -5)?;
+    let need_unload = !is_wpr_unlocked(pre_wpr1);
+    if need_unload && !has_unload {
+        return Ok(None);
+    }
+    Ok(Some((wpr_primary, wpr_shadow, need_scrub, need_unload)))
 }
 
 /// Assemble a GP106 GR Falcon (`FECS`/`GPCCS`) LS image from `linux-firmware` `{bl,inst,data}.bin`.
@@ -468,6 +600,9 @@ fn wait_falcon_halt_io<R: RegisterIo>(
     for iter in 0..max_iters {
         cpuctl = io.read32(base + 0x100).map_err(|_| -5)?;
         irqstat = io.read32(base + 0x8).map_err(|_| -5)?;
+        if is_pri_fault_word(cpuctl) || is_pri_fault_word(irqstat) {
+            return Err(-5);
+        }
         if (cpuctl & 0x10) != 0 || (irqstat & 0x10) != 0 {
             return Ok((iter, cpuctl, irqstat, true));
         }
@@ -617,17 +752,17 @@ fn compose_and_upload_wpr1(
     let debug_mode = (guard.read(hs::REG_10AC08)? >> 20) & 1 != 0;
 
     let (fecs_layout, fecs_buf) = assemble_gr_ls_image(
-        fw.req_bytes(FW_FECS_BL).ok_or(-2)?,
-        fw.req_bytes(FW_FECS_INST).ok_or(-2)?,
-        fw.req_bytes(FW_FECS_DATA).ok_or(-2)?,
+        fw.bytes(FW_FECS_BL).ok_or(-2)?,
+        fw.bytes(FW_FECS_INST).ok_or(-2)?,
+        fw.bytes(FW_FECS_DATA).ok_or(-2)?,
     )?;
     let (gpccs_layout, gpccs_buf) = assemble_gr_ls_image(
-        fw.req_bytes(FW_GPCCS_BL).ok_or(-2)?,
-        fw.req_bytes(FW_GPCCS_INST).ok_or(-2)?,
-        fw.req_bytes(FW_GPCCS_DATA).ok_or(-2)?,
+        fw.bytes(FW_GPCCS_BL).ok_or(-2)?,
+        fw.bytes(FW_GPCCS_INST).ok_or(-2)?,
+        fw.bytes(FW_GPCCS_DATA).ok_or(-2)?,
     )?;
-    let fecs_sig = Signature::parse(fw.req_bytes(FW_FECS_SIG).ok_or(-2)?).map_err(|_| -22)?;
-    let gpccs_sig = Signature::parse(fw.req_bytes(FW_GPCCS_SIG).ok_or(-2)?).map_err(|_| -22)?;
+    let fecs_sig = Signature::parse(fw.bytes(FW_FECS_SIG).ok_or(-2)?).map_err(|_| -22)?;
+    let gpccs_sig = Signature::parse(fw.bytes(FW_GPCCS_SIG).ok_or(-2)?).map_err(|_| -22)?;
 
     let pmu_hwcfg = guard.read(PMU_BASE + 0x108)?;
     let pmu_dmem = wpr_blob::dmem_bytes(pmu_hwcfg);
@@ -675,9 +810,12 @@ fn compose_and_upload_wpr1(
     let (sec2_sig, sec2_loader, sec2_image, sec2_args) = if let Some(packed) = sec2_packed {
         packed
     } else {
-        let desc = fw.opt_bytes(FW_SEC2_DESC).ok_or(-2)?;
-        let img = fw.opt_bytes(FW_SEC2_IMAGE).ok_or(-2)?;
-        let sig_b = fw.opt_bytes(FW_SEC2_SIG).ok_or(-2)?;
+        if fw.bytes(FW_ACR_LOAD).is_none() {
+            return Err(-2);
+        }
+        let desc = fw.bytes(FW_SEC2_DESC).ok_or(-2)?;
+        let img = fw.bytes(FW_SEC2_IMAGE).ok_or(-2)?;
+        let sig_b = fw.bytes(FW_SEC2_SIG).ok_or(-2)?;
         (
             Signature::parse(sig_b).map_err(|_| -22)?,
             Loader::parse(desc).map_err(|_| -22)?,
@@ -922,30 +1060,9 @@ fn compose_with_sec2<'a>(
 #[inline(never)]
 fn run_nvdec_vpr_scrubber(
     guard: &mut LockedGpuRegisters,
-    scrubber_blob: Option<&[u8]>,
-) -> Result<bool, i32> {
+    blob: &[u8],
+) -> Result<(), i32> {
     let notes = Notes(guard.pci_token());
-    guard.write(VPR_INDEX_REG, 2)?;
-    let vpr_idx2 = guard.read(VPR_INDEX_REG)?;
-    guard.write(WPR_INDEX_REG, 4)?;
-    let wpr2_lo_raw = guard.read(WPR_INDEX_REG)?;
-    guard.write(WPR_INDEX_REG, 5)?;
-    let wpr2_hi_raw = guard.read(WPR_INDEX_REG)?;
-    if is_pri_fault_word(vpr_idx2)
-        || is_pri_fault_word(wpr2_lo_raw)
-        || is_pri_fault_word(wpr2_hi_raw)
-    {
-        return Err(-5);
-    }
-    let wpr2_lo = wpr2_lo_raw >> 4;
-    let wpr2_hi = wpr2_hi_raw >> 4;
-    if !vpr_scrub_needed(vpr_idx2, wpr2_lo, wpr2_hi) {
-        return Ok(true);
-    }
-    let Some(blob) = scrubber_blob else {
-        notes.note(0x4c47_0160, 0xffff_fffe);
-        return Ok(false);
-    };
     let debug_fuse = (guard.read(hs::REG_10AC08)? >> 20) & 1 != 0;
     let (img_buf, layout) = prepare_hs_bin(blob, debug_fuse)?;
     let img_bytes = img_buf.as_slice();
@@ -1018,25 +1135,23 @@ fn run_nvdec_vpr_scrubber(
         let _ = guard.read(PMC_ENABLE);
     }
 
-    let _ = guard.write(VPR_INDEX_REG, 2);
-    let vpr_after = guard.read(VPR_INDEX_REG).unwrap_or(u32::MAX);
-    let _ = guard.write(WPR_INDEX_REG, 4);
-    let wpr2_lo_after = guard.read(WPR_INDEX_REG).unwrap_or(u32::MAX);
-    let _ = guard.write(WPR_INDEX_REG, 5);
-    let wpr2_hi_after = guard.read(WPR_INDEX_REG).unwrap_or(u32::MAX);
+    let post_state = {
+        let mut io = LockedIo { guard };
+        read_vpr_wpr2_state_io(&mut io)
+    };
     notes.note(0x4c47_0160, elapsed_10us);
     notes.note(0x4c47_0161, mb0);
     notes.note(0x4c47_0162, mb1);
     notes.note(0x4c47_0163, cpuctl);
     notes.note(0x4c47_0164, irqstat);
-    notes.note(0x4c47_0165, vpr_after);
-    notes.note(0x4c47_0166, wpr2_lo_after);
-    let scrubbed = halted
-        && !is_pri_fault_word(vpr_after)
-        && !is_pri_fault_word(wpr2_lo_after)
-        && !is_pri_fault_word(wpr2_hi_after)
-        && !vpr_scrub_needed(vpr_after, wpr2_lo_after >> 4, wpr2_hi_after >> 4);
-    Ok(scrubbed)
+    if let Ok((vpr_after, wpr2_lo_after, _)) = post_state {
+        notes.note(0x4c47_0165, vpr_after);
+        notes.note(0x4c47_0166, wpr2_lo_after << 4);
+    } else {
+        notes.note(0x4c47_0165, u32::MAX);
+        notes.note(0x4c47_0166, u32::MAX);
+    }
+    verify_nvdec_vpr_scrub_outcome(halted, post_state)
 }
 
 /// Runs `nvidia/gp106/acr/ucode_unload.bin` on `PMU_BASE (0x10a000)` when a previous load
@@ -1044,7 +1159,7 @@ fn run_nvdec_vpr_scrubber(
 #[inline(never)]
 fn run_pmu_hs_acr_unload(
     guard: &mut LockedGpuRegisters,
-    unload_blob: Option<&[u8]>,
+    blob: &[u8],
 ) -> Result<(), i32> {
     let notes = Notes(guard.pci_token());
     let pre_wpr1 = {
@@ -1056,7 +1171,6 @@ fn run_pmu_hs_acr_unload(
     if is_wpr_unlocked(pre_wpr1) {
         return Ok(());
     }
-    let blob = unload_blob.ok_or(-2)?;
     let debug_fuse = (guard.read(hs::REG_10AC08)? >> 20) & 1 != 0;
     let (img_buf, layout) = prepare_hs_bin(blob, debug_fuse)?;
 
@@ -1122,7 +1236,7 @@ fn run_sec2_hs_acr(
     alloc_bytes: u32,
     wpr_attrs: [u32; 2],
     has_pmu: bool,
-) -> Result<Option<Stage1Result>, i32> {
+) -> Result<Stage1Result, i32> {
     let notes = Notes(guard.pci_token());
     let use_580_acr = has_pmu && pack.is_some_and(gp106_acr::records_present);
     let attributes = if use_580_acr { wpr_attrs } else { [0xfu32, 0xcu32] };
@@ -1148,7 +1262,7 @@ fn run_sec2_hs_acr(
     if pre_verify == NvStatus::OK {
         let pmu_ls_ready = is_valid_sctl_ls_ready(guard.read(PMU_BASE + 0x240));
         let sec2_ls_ready = is_valid_sctl_ls_ready(guard.read(SEC2_BASE + 0x240));
-        return Ok(Some(Stage1Result {
+        return Ok(Stage1Result {
             wpr_primary,
             alloc_bytes,
             mailbox0: 0,
@@ -1156,7 +1270,7 @@ fn run_sec2_hs_acr(
             has_pmu,
             pmu_ls_ready,
             sec2_ls_ready,
-        }));
+        });
     }
 
     let debug_fuse = (guard.read(hs::REG_10AC08)? >> 20) & 1 != 0;
@@ -1187,10 +1301,10 @@ fn run_sec2_hs_acr(
         let len = buf.as_slice().len();
         (buf, len, lay)
     } else {
-        // Optional `ucode_load.bin` is absent and matched 580 ACR pack is unavailable:
-        // let `adapter_start` fall back cleanly to the legacy ACR path.
+        // Preflight validates loader availability before hardware mutations; reaching here
+        // after WPR1 upload must fail closed rather than silently falling back.
         notes.note(0x4c47_0119, 1);
-        return Ok(None);
+        return Err(-2);
     };
 
     if use_580_acr {
@@ -1246,7 +1360,7 @@ fn run_sec2_hs_acr(
     guard.write(SEC2_BASE + 0x104, 0)?;
     guard.write(SEC2_BASE + 0x100, 0x2)?;
 
-    let (elapsed_us, cpuctl, irqstat, _) = {
+    let (elapsed_us, cpuctl, irqstat, halted) = {
         let mut io = LockedIo { guard };
         wait_falcon_halt_io(&mut io, SEC2_BASE, 500_000, || {
             // SAFETY: bounded 1 us poll delay for SEC2 HS ACR halt.
@@ -1312,17 +1426,10 @@ fn run_sec2_hs_acr(
     }
     notes.note(0x4c47_0274, pmu_sctl);
 
-    let wpr1_locked = wpr_verify == NvStatus::OK;
-    let ok = mb_status == NvStatus::OK && wpr1_locked;
-    if !ok {
-        return Err(-5);
-    }
-    if let Some(err) = sec2_reset_err {
-        return Err(err);
-    }
+    finalize_sec2_hs_acr_outcome(halted, mb_status, wpr_verify, sec2_reset_err)?;
     let pmu_ls_ready = is_valid_sctl_ls_ready(pmu_sctl_res);
     let sec2_ls_ready = is_valid_sctl_ls_ready(sec2_sctl_res);
-    Ok(Some(Stage1Result {
+    Ok(Stage1Result {
         wpr_primary,
         alloc_bytes,
         mailbox0: mb.first,
@@ -1330,14 +1437,16 @@ fn run_sec2_hs_acr(
         has_pmu,
         pmu_ls_ready,
         sec2_ls_ready,
-    }))
+    })
 }
 
 /// Execute Stage 1 GP106 pre-WPR1 prep, WPR1 composition/upload, and SEC2 HS ACR boot.
 ///
-/// Returns `Ok(None)` if `vram_bytes` does not leave room above `legacy_vram_window`'s
-/// RM allocator cursor, if required NVDEC VPR/WPR2 scrubbing did not complete, or if
-/// optional fallback ACR firmware is unavailable.
+/// Returns `Ok(None)` without mutating hardware when `vram_bytes` does not leave room
+/// above `legacy_vram_window`'s RM allocator cursor or when required optional prerequisites
+/// (ACR loader firmware, NVDEC VPR scrubber when VPR/WPR2 is active, or PMU ACR unload
+/// when WPR1 is already locked) are unavailable. Hardware failures during scrubbing,
+/// unloading, WPR1 upload, or SEC2 HS execution always propagate as `Err(...)`.
 #[inline(never)]
 pub(crate) fn run_stage1_acr(
     guard: &mut LockedGpuRegisters,
@@ -1347,6 +1456,36 @@ pub(crate) fn run_stage1_acr(
     vram_bytes: u64,
     flush_word: Option<u32>,
 ) -> Result<Option<Stage1Result>, i32> {
+    let legacy_pack = legacy_fw.as_ref().ok().and_then(|loaded| loaded.pack().ok());
+    let runtime_pack = gp104_runtime_fw
+        .and_then(|res| res.as_ref().ok())
+        .and_then(|loaded| loaded.pack().ok());
+    let acr_pack = select_gp106_acr_pack(legacy_pack.as_ref(), runtime_pack.as_ref());
+
+    let has_sec2_fallback = fw.bytes(FW_SEC2_DESC).is_some()
+        && fw.bytes(FW_SEC2_IMAGE).is_some()
+        && fw.bytes(FW_SEC2_SIG).is_some();
+    let has_ucode_load = fw.bytes(FW_ACR_LOAD).is_some();
+    let has_scrubber = fw.bytes(FW_NVDEC_SCRUBBER).is_some();
+    let has_unload = fw.bytes(FW_ACR_UNLOAD).is_some();
+
+    let preflight = {
+        let mut io = LockedIo { guard };
+        stage1_preflight_io(
+            &mut io,
+            vram_bytes,
+            runtime_pack.as_ref(),
+            acr_pack,
+            has_sec2_fallback,
+            has_ucode_load,
+            has_scrubber,
+            has_unload,
+        )?
+    };
+    let Some((wpr_primary, wpr_shadow, need_scrub, need_unload)) = preflight else {
+        return Ok(None);
+    };
+
     if let Some(expected) = flush_word {
         let cur = guard.read(FLUSH_ADDRESS_REGISTER)?;
         if cur != expected {
@@ -1357,20 +1496,13 @@ pub(crate) fn run_stage1_acr(
             }
         }
     }
-    let Some((wpr_primary, wpr_shadow)) = stage1_wpr_placement(vram_bytes) else {
-        return Ok(None);
-    };
 
-    if !run_nvdec_vpr_scrubber(guard, fw.opt_bytes(FW_NVDEC_SCRUBBER))? {
-        return Ok(None);
+    if need_scrub {
+        run_nvdec_vpr_scrubber(guard, fw.bytes(FW_NVDEC_SCRUBBER).ok_or(-2)?)?;
     }
-    run_pmu_hs_acr_unload(guard, fw.opt_bytes(FW_ACR_UNLOAD))?;
-
-    let legacy_pack = legacy_fw.as_ref().ok().and_then(|loaded| loaded.pack().ok());
-    let runtime_pack = gp104_runtime_fw
-        .and_then(|res| res.as_ref().ok())
-        .and_then(|loaded| loaded.pack().ok());
-    let acr_pack = legacy_pack.as_ref().or(runtime_pack.as_ref());
+    if need_unload {
+        run_pmu_hs_acr_unload(guard, fw.bytes(FW_ACR_UNLOAD).ok_or(-2)?)?;
+    }
 
     let (alloc_bytes, attrs, has_pmu) = compose_and_upload_wpr1(
         guard,
@@ -1380,16 +1512,17 @@ pub(crate) fn run_stage1_acr(
         wpr_shadow,
     )?;
 
-    run_sec2_hs_acr(
+    let res = run_sec2_hs_acr(
         guard,
         acr_pack,
-        fw.opt_bytes(FW_ACR_LOAD),
+        fw.bytes(FW_ACR_LOAD),
         wpr_primary,
         wpr_shadow,
         alloc_bytes,
         attrs,
         has_pmu,
-    )
+    )?;
+    Ok(Some(res))
 }
 
 #[cfg(test)]
@@ -1425,6 +1558,42 @@ mod tests {
             self.writes.push((offset, value));
             Ok(())
         }
+    }
+
+    impl acr_wpr_region::Services for MockIo {
+        fn nv031156(&mut self) -> Result<NvStatus, NvStatus> {
+            Ok(NvStatus::OK)
+        }
+
+        fn log_region(
+            &mut self,
+            _module: u32,
+            _location: u32,
+            _region: u32,
+        ) -> Result<(), NvStatus> {
+            Ok(())
+        }
+    }
+
+    fn make_test_pack(entries: &[(u32, u32, u32)]) -> Vec<u8> {
+        let prefix = 48usize;
+        let rec_sz = 64usize;
+        let table_end = prefix + rec_sz * entries.len();
+        let mut buf = std::vec![0u8; table_end + 16];
+        buf[0..8].copy_from_slice(&nv_rs_core::gpu::firmware_pack::MAGIC);
+        buf[8..12].copy_from_slice(&nv_rs_core::gpu::firmware_pack::VERSION.to_le_bytes());
+        buf[12..16].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (i, &(descriptor, bundle, tag)) in entries.iter().enumerate() {
+            let base = prefix + i * rec_sz;
+            buf[base..base + 4].copy_from_slice(&descriptor.to_le_bytes());
+            buf[base + 4..base + 8].copy_from_slice(&bundle.to_le_bytes());
+            buf[base + 8..base + 12].copy_from_slice(&tag.to_le_bytes());
+            buf[base + 12..base + 16].copy_from_slice(&4u32.to_le_bytes()); // decoded_size
+            buf[base + 16..base + 20].copy_from_slice(&4u32.to_le_bytes()); // stored_size
+            buf[base + 20..base + 24].copy_from_slice(&0u32.to_le_bytes()); // flags (uncompressed)
+            buf[base + 24..base + 28].copy_from_slice(&(table_end as u32).to_le_bytes());
+        }
+        buf
     }
 
     fn make_bl_blob(entry_tag: u32, bl_bytes: u32, payload: &[u8]) -> Vec<u8> {
@@ -1714,5 +1883,155 @@ mod tests {
         // Small clamped VRAM (64 MiB): top guard is only 2 MiB, so 4/6 MiB offsets would
         // overlap the RM allocator window and must be rejected.
         assert_eq!(stage1_wpr_placement(MIN_STAGE1_VRAM_BYTES), None);
+    }
+
+    #[test]
+    fn wait_falcon_halt_rejects_pri_fault_words_with_halt_bit_set() {
+        for &(cpuctl, irqstat) in &[
+            (u32::MAX, 0),
+            (0, u32::MAX),
+            (0xbadf_0010, 0),
+            (0, 0xbad0_0010),
+        ] {
+            let mut io = MockIo::new(&[(SEC2_BASE + 0x100, cpuctl), (SEC2_BASE + 0x8, irqstat)]);
+            assert_eq!(wait_falcon_halt_io(&mut io, SEC2_BASE, 4, || {}), Err(-5));
+        }
+    }
+
+    #[test]
+    fn sec2_halt_timeout_fails_even_when_mailbox_and_wpr_appear_valid() {
+        assert_eq!(
+            finalize_sec2_hs_acr_outcome(false, NvStatus::OK, NvStatus::OK, None),
+            Err(-110)
+        );
+        assert_eq!(
+            finalize_sec2_hs_acr_outcome(true, NvStatus(1), NvStatus::OK, None),
+            Err(-5)
+        );
+        assert_eq!(
+            finalize_sec2_hs_acr_outcome(true, NvStatus::OK, NvStatus(1), None),
+            Err(-5)
+        );
+        assert_eq!(
+            finalize_sec2_hs_acr_outcome(true, NvStatus::OK, NvStatus::OK, Some(-110)),
+            Err(-110)
+        );
+        assert_eq!(
+            finalize_sec2_hs_acr_outcome(true, NvStatus::OK, NvStatus::OK, None),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn select_gp106_acr_pack_falls_through_when_legacy_lacks_gp106_records() {
+        let legacy_bytes = make_test_pack(&[(0x1000, 0x00ff_0000, 0x23)]);
+        let runtime_bytes = make_test_pack(&[
+            (0x2001, gp106_acr::BUNDLE, 0x23),
+            (0x2002, gp106_acr::BUNDLE, 0x18),
+            (0x2003, gp106_acr::BUNDLE, 0x3d),
+            (0x2004, gp106_acr::BUNDLE, 0x39),
+            (0x2005, gp106_acr::BUNDLE, 0x3b),
+            (0x2006, gp106_acr::BUNDLE, 0x3a),
+        ]);
+        let legacy_pack = Pack::parse(&legacy_bytes).unwrap();
+        let runtime_pack = Pack::parse(&runtime_bytes).unwrap();
+        assert!(!gp106_acr::records_present(&legacy_pack));
+        assert!(gp106_acr::records_present(&runtime_pack));
+
+        let chosen = select_gp106_acr_pack(Some(&legacy_pack), Some(&runtime_pack))
+            .expect("must select runtime_pack when legacy_pack lacks GP106 ACR records");
+        assert_eq!(chosen.len(), 6);
+        assert!(select_gp106_acr_pack(Some(&legacy_pack), None).is_none());
+    }
+
+    #[test]
+    fn vpr_scrub_failure_propagates_error_without_silent_fallback() {
+        assert_eq!(verify_nvdec_vpr_scrub_outcome(false, Ok((0, 0, 0))), Err(-110));
+        assert_eq!(verify_nvdec_vpr_scrub_outcome(true, Err(-5)), Err(-5));
+        assert_eq!(verify_nvdec_vpr_scrub_outcome(true, Ok((0x10, 0, 0))), Err(-5));
+        assert_eq!(
+            verify_nvdec_vpr_scrub_outcome(true, Ok((0, 0x100, 0x200))),
+            Err(-5)
+        );
+        assert_eq!(verify_nvdec_vpr_scrub_outcome(true, Ok((0, 0, 0))), Ok(()));
+
+        let mut bad_io = MockIo::new(&[
+            (VPR_INDEX_REG, 0xbadf_0000),
+            (WPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+        ]);
+        assert_eq!(read_vpr_wpr2_state_io(&mut bad_io), Err(-5));
+    }
+
+    #[test]
+    fn stage1_preflight_declines_without_hardware_mutation_when_firmware_missing() {
+        let vram_6g = 0x1_8000_0000u64;
+
+        // No 580 ACR pack and no fallback `ucode_load.bin`: declines with zero MMIO accesses.
+        let mut io = MockIo::new(&[]);
+        assert_eq!(
+            stage1_preflight_io(&mut io, vram_6g, None, None, true, false, true, true),
+            Ok(None)
+        );
+        assert!(io.writes.is_empty());
+
+        // Valid 580 ACR pack present, but no 580 PMU pack and no fallback `ucode_load.bin`:
+        // declines after read-only HWCFG reads with zero MMIO writes.
+        let acr_bytes = make_test_pack(&[
+            (0x2001, gp106_acr::BUNDLE, 0x23),
+            (0x2002, gp106_acr::BUNDLE, 0x18),
+            (0x2003, gp106_acr::BUNDLE, 0x3d),
+            (0x2004, gp106_acr::BUNDLE, 0x39),
+            (0x2005, gp106_acr::BUNDLE, 0x3b),
+            (0x2006, gp106_acr::BUNDLE, 0x3a),
+        ]);
+        let acr_pack = Pack::parse(&acr_bytes).unwrap();
+        let mut io_no_pmu = MockIo::new(&[
+            (PMU_BASE + 0x108, 0x0001_0000),
+            (SEC2_BASE + 0x108, 0x0001_0000),
+        ]);
+        assert_eq!(
+            stage1_preflight_io(
+                &mut io_no_pmu,
+                vram_6g,
+                None,
+                Some(&acr_pack),
+                true,
+                false,
+                true,
+                true,
+            ),
+            Ok(None)
+        );
+        assert!(io_no_pmu.writes.is_empty());
+
+        // Active VPR with missing optional NVDEC scrubber: declines cleanly with no destructive
+        // PMC/Falcon/WPR writes (only VPR/WPR2 selector reads).
+        let mut io_no_scrub = MockIo::new(&[
+            (PMU_BASE + 0x108, 0x0001_0000),
+            (SEC2_BASE + 0x108, 0x0001_0000),
+            (VPR_INDEX_REG, 0x10),
+            (WPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+        ]);
+        assert_eq!(
+            stage1_preflight_io(
+                &mut io_no_scrub,
+                vram_6g,
+                None,
+                None,
+                true,
+                true,
+                false,
+                true,
+            ),
+            Ok(None)
+        );
+        assert!(
+            io_no_scrub
+                .writes
+                .iter()
+                .all(|&(reg, _)| reg == VPR_INDEX_REG || reg == WPR_INDEX_REG)
+        );
     }
 }

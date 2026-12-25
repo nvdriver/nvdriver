@@ -3064,6 +3064,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 plan.falcon_base,
                             );
                             if let Ok(mb0) = result {
+                                // SAFETY: `pci` is the live token of `lease`.
                                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
                             }
                             acr = Some(result);
