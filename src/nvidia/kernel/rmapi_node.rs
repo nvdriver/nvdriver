@@ -3685,6 +3685,10 @@ pub(crate) fn stop_live_channel(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_void) -> bool {
     let _guard = unsafe { RmapiNodeLockGuard::acquire() };
+    if crate::irq::has_deferred_cold_irq_closes_for_pci(pci) {
+        #[cfg(not(feature = "host"))]
+        crate::uvm_interface_ffi::queue_backing_reclaim();
+    }
     let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
         return false;
     };
@@ -5050,6 +5054,7 @@ fn retired_pages_that_the_allocator_refuses_are_not_published() {
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn check_pci_runtime_recovery(pci: *mut core::ffi::c_void) -> Result<(), i32> {
+    crate::irq::retry_deferred_cold_irq_closes_for_pci(pci)?;
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
     let generation = crate::gpu_registry::generation_for_pci(pci).unwrap_or(0);
     // SAFETY: the guard's lock serialises every use of the live engines and of the RMAPI node.
@@ -7883,6 +7888,7 @@ unsafe fn with_runtime_bar1_engines<T>(run: impl FnOnce(&mut LiveEnginePool) -> 
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn reserve_runtime_bar1(pci: *mut core::ffi::c_void) -> Result<usize, i32> {
+    crate::irq::retry_deferred_cold_irq_closes_for_pci(pci)?;
     let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
     if gpu_id == u32::MAX {
         return Err(-19);
@@ -8401,6 +8407,17 @@ impl Drop for RmapiNodeLockGuard {
         // SAFETY: A guard is constructed only after acquiring the node mutex on this task.
         unsafe { nv_rs_rmapi_node_unlock() };
     }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn on_irq_owner_closed(owner: *mut core::ffi::c_void) {
+    if owner.is_null() {
+        return;
+    }
+    // SAFETY: Caller is in sleepable IRQ close retirement context with no node lock held.
+    let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
+    // SAFETY: `RmapiNodeLockGuard` serialises all access to `LIVE_ENGINES`.
+    unsafe { (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).on_irq_owner_closed(owner) };
 }
 
 #[cfg(all(test, not(nv_rs_edu_guest)))]
@@ -15748,6 +15765,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             nv_rs_rmapi_drain_uvm_unpins();
             #[cfg(not(nv_rs_edu_guest))]
             {
+                if crate::irq::retry_all_deferred_cold_irq_closes() {
+                    return EBUSY;
+                }
                 let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
                 if (*node)
                     .classes

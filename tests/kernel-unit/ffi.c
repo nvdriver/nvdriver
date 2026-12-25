@@ -46,7 +46,12 @@ void fixture_gpu_owner_retry(void *owner) { (void)owner; }
 int fixture_gpu_owner_lock(void *owner) { (void)owner; return 0; }
 void fixture_gpu_owner_unlock(void *owner) { (void)owner; }
 
-struct nv_rs_irq_ops;
+struct nv_rs_irq_ops {
+    int (*mask)(void *context);
+    int (*unmask)(void *context);
+    unsigned int (*top)(void *context, unsigned int vector);
+    void (*thread)(void *context, unsigned int vector);
+};
 struct nv_rs_extent;
 
 static pthread_mutex_t registry_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -74,6 +79,41 @@ void nv_rs_live_fan_lock_acquire(void)
 void nv_rs_live_fan_lock_release(void)
 {
     if (pthread_mutex_unlock(&live_fan_lock))
+        abort();
+}
+
+static pthread_mutex_t live_irq_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t irq_top_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void nv_rs_live_irq_state_lock_acquire(u32 slot)
+{
+    (void)slot;
+    if (pthread_mutex_lock(&live_irq_state_lock))
+        abort();
+}
+
+void nv_rs_live_irq_state_lock_release(u32 slot)
+{
+    (void)slot;
+    if (pthread_mutex_unlock(&live_irq_state_lock))
+        abort();
+}
+
+size_t nv_rs_irq_top_lock(void *irq)
+{
+    if (!irq)
+        return 0;
+    if (pthread_mutex_lock(&irq_top_lock))
+        abort();
+    return 0;
+}
+
+void nv_rs_irq_top_unlock(void *irq, size_t flags)
+{
+    (void)flags;
+    if (!irq)
+        return;
+    if (pthread_mutex_unlock(&irq_top_lock))
         abort();
 }
 
@@ -966,11 +1006,137 @@ void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status,
     }
     *gpu = *root = *gpu_ctrl_status = *root_ctrl_status = *irq = 0;
 }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
+struct nv_rs_test_irq_slot {
+    bool allocated;
+    bool armed;
+    bool mask_required;
+    struct nv_rs_irq_ops ops;
+    void *context;
+};
+#define NV_RS_TEST_IRQ_SLOTS 8u
+static struct nv_rs_test_irq_slot test_irq_slots[NV_RS_TEST_IRQ_SLOTS];
+
+static struct nv_rs_test_irq_slot *as_test_irq(void *ptr)
+{
+    for (unsigned i = 0; i < NV_RS_TEST_IRQ_SLOTS; i++) {
+        if (&test_irq_slots[i] == ptr && test_irq_slots[i].allocated)
+            return &test_irq_slots[i];
+    }
+    abort();
+}
+
+void *nv_rs_test_irq_alloc(void)
+{
+    for (unsigned i = 0; i < NV_RS_TEST_IRQ_SLOTS; i++) {
+        if (!test_irq_slots[i].allocated) {
+            test_irq_slots[i] = (struct nv_rs_test_irq_slot){ .allocated = true };
+            return &test_irq_slots[i];
+        }
+    }
+    abort();
+}
+
+void nv_rs_test_irq_free_raw(void *ptr)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    *s = (struct nv_rs_test_irq_slot){ 0 };
+}
+
+int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    if (!ops || !context || !ops->mask || !ops->unmask || !ops->top || !ops->thread)
+        return -EINVAL;
+    if (s->context)
+        return -EBUSY;
+    int err = ops->mask(context);
+    if (!err) {
+        s->ops = *ops;
+        s->context = context;
+    }
+    return err;
+}
+
+int nv_rs_irq_arm(void *ptr)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    if (s->armed)
+        return -EBUSY;
+    if (!s->context)
+        return -EOPNOTSUPP;
+    s->armed = true;
+    int err = s->ops.unmask(s->context);
+    if (!err) {
+        s->mask_required = false;
+        return 0;
+    }
+    int merr = s->ops.mask(s->context);
+    if (merr)
+        return merr;
+    s->armed = false;
+    merr = s->ops.mask(s->context);
+    if (merr) {
+        s->mask_required = true;
+        return merr;
+    }
+    s->mask_required = false;
+    return err;
+}
+
+int nv_rs_irq_quiesce(void *ptr)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    bool was_armed = s->armed;
+    bool need_mask = was_armed || s->mask_required;
+    if (need_mask) {
+        int err = s->ops.mask(s->context);
+        if (err)
+            return err;
+    }
+    s->armed = false;
+    if (need_mask) {
+        int err = s->ops.mask(s->context);
+        if (err) {
+            if (was_armed) {
+                s->armed = true;
+                if (s->ops.unmask(s->context) != 0) {
+                    if (s->ops.mask(s->context) == 0) {
+                        s->armed = false;
+                        if (s->ops.mask(s->context) == 0) {
+                            s->mask_required = false;
+                            return 0;
+                        }
+                        s->armed = true;
+                        (void)s->ops.unmask(s->context);
+                    }
+                }
+            } else {
+                s->mask_required = true;
+            }
+            return err;
+        }
+    }
+    s->mask_required = false;
+    return 0;
+}
+
+int nv_rs_irq_close_notify(void *ptr, void (*retire)(void *))
+{
+    int err = nv_rs_irq_quiesce(ptr);
+    if (err)
+        return err;
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    if (retire)
+        retire(ptr);
+    *s = (struct nv_rs_test_irq_slot){ 0 };
+    return 0;
+}
+
+int nv_rs_irq_close(void *ptr)
+{
+    return nv_rs_irq_close_notify(ptr, NULL);
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
@@ -1532,3 +1698,39 @@ void nv_rs_rmapi_runtime_userd_ready(u32, bool) { abort(); }
 int nv_rs_runtime_park_wait(void *) { abort(); }
 void nv_rs_runtime_gr_reset_complete(void *, int) { abort(); }
 void nv_rs_runtime_hshub_complete(void *, int) { abort(); }
+u32 nv_rs_os_context(void) { return 0; }
+void nv_rs_os_busy_ms(u32 ms) { (void)ms; }
+u32 nv_rs_registry_msi_options(const char **global, const char **per_device)
+{
+    if (global)
+        *global = NULL;
+    if (per_device)
+        *per_device = NULL;
+    return 0;
+}
+int nv_rs_irq_cold_capabilities(void *pci, bool query_msix, u32 *msix_vectors,
+    bool *msi_capable, bool *legacy_irq_present)
+{
+    (void)pci;
+    (void)query_msix;
+    (void)msix_vectors;
+    (void)msi_capable;
+    (void)legacy_irq_present;
+    abort();
+}
+int nv_rs_irq_register_cold_pci(void *pci, u32 msi_config, u32 admitted_msix_vectors,
+    bool msi_capable, bool legacy_irq_present, void **out)
+{
+    (void)pci;
+    (void)msi_config;
+    (void)admitted_msix_vectors;
+    (void)msi_capable;
+    (void)legacy_irq_present;
+    (void)out;
+    abort();
+}
+void nv_rs_irq_msix_boot_timeout(void *pci, uint8_t progress)
+{
+    (void)pci;
+    (void)progress;
+}
