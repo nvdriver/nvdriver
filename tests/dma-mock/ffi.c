@@ -286,6 +286,12 @@ unsigned fixture_register_accesses(void){return fixture_register_calls;}
 #include "vram_model.h"
 /* No PCI Device Serial Number capability in the fixture; pci_get_dsn() returns 0 in that case. */
 u64 nv_rs_pci_dsn(struct nv_rs_pci *p){(void)p;return 0;}
+int nv_rs_pci_dsn_capable(struct nv_rs_pci *p){(void)p;return 0;}
+/* No upstream PCIe bridge in the fixture. */
+u64 nv_rs_pci_upstream_bridge_key(struct nv_rs_pci *p){(void)p;return 0;}
+u64 nv_rs_pci_upstream_bridge_locator(struct nv_rs_pci *p){(void)p;return 0;}
+u64 nv_rs_pci_upstream_bridge_dsn(struct nv_rs_pci *p){(void)p;return 0;}
+int nv_rs_pci_upstream_bridge_dsn_capable(struct nv_rs_pci *p){(void)p;return 0;}
 static atomic_bool fixture_dma_revoked;
 void fixture_suspend_dma_revoke(bool revoked){atomic_store(&fixture_dma_revoked,revoked);}
 bool nv_rs_pci_is_suspend_dma_revoked(struct nv_rs_pci *p){return p&&atomic_load(&fixture_dma_revoked);}

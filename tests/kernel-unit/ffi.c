@@ -1468,6 +1468,54 @@ bool nv_rs_pci_relaxed_ordering_active(void *pci)
 void nv_rs_hmm_lock(void) {}
 void nv_rs_hmm_unlock(void) {}
 
+/* Gen2 restore fault-injection fixtures (link target/TLS helper stubs). */
+u32 nv_rs_pcie_gen2_unlock(void) { return 0; }
+int nv_rs_pci_link_get_target_gen(void *pci, u32 *gpu_tls, u32 *upstream_tls)
+{
+    (void)pci;
+    if (!gpu_tls || !upstream_tls)
+        return -EINVAL;
+    *gpu_tls = 2;
+    *upstream_tls = 0;
+    return 0;
+}
+static int fixture_gen2_link_tls_readback_ok = 1;
+static int fixture_gen2_link_tls_calls;
+static int fixture_gen2_link_restore_calls;
+void fixture_gen2_link_reset(void)
+{
+    fixture_gen2_link_tls_readback_ok = 1;
+    fixture_gen2_link_tls_calls = 0;
+    fixture_gen2_link_restore_calls = 0;
+}
+int fixture_gen2_link_restore_calls_get(void) { return fixture_gen2_link_restore_calls; }
+void fixture_gen2_link_fail_tls_readback(int fail)
+{
+    fixture_gen2_link_tls_readback_ok = !fail;
+}
+int fixture_gen2_link_calls(void) { return fixture_gen2_link_tls_calls; }
+int nv_rs_pci_link_set_target_and_retrain(void *pci, u32 gpu_tls, u32 upstream_tls)
+{
+    (void)pci;
+    fixture_gen2_link_tls_calls++;
+    if (!fixture_gen2_link_tls_readback_ok)
+        return -EIO;
+    if (gpu_tls < 1 || gpu_tls > 5 || upstream_tls > 5)
+        return -EINVAL;
+    return 0;
+}
+int nv_rs_pci_link_restore_target_and_retrain(void *pci, u32 gpu_tls, u32 upstream_tls)
+{
+    (void)pci;
+    fixture_gen2_link_tls_calls++;
+    fixture_gen2_link_restore_calls++;
+    if (!fixture_gen2_link_tls_readback_ok)
+        return -EIO;
+    if (gpu_tls < 1 || gpu_tls > 5 || upstream_tls > 5)
+        return -EINVAL;
+    return 0;
+}
+
 /* Services of the Maxwell/Pascal start. The fixture has no options set and no firmware file. */
 bool nv_rs_ri_inforom(void) { return false; }
 bool nv_rs_pascal_cold_post_unverified(void) { return false; }
