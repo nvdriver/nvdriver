@@ -616,6 +616,9 @@ struct Persist {
     /// the PMU took this session's groups; cleared again by `cleanup` and by a PMU halt.
     #[cfg(not(nv_rs_edu_guest))]
     status_shape: Option<(u32, u16)>,
+    /// Every built request since the first group got a complete and regular reply (`pmu_send_built`).
+    #[cfg(not(nv_rs_edu_guest))]
+    replies_clean: bool,
     /// When the next power read may be sent after a failed one.
     #[cfg(not(nv_rs_edu_guest))]
     power_pacing: pmu_volt::PowerReadPacing,
@@ -685,6 +688,7 @@ impl Persist {
                 (&raw mut (*place).nvdec_pending).write(false);
                 (&raw mut (*place).volt_pacing).write(pmu_volt::VoltAskPacing::new());
                 (&raw mut (*place).status_shape).write(None);
+                (&raw mut (*place).replies_clean).write(false);
                 (&raw mut (*place).power_pacing).write(Default::default());
                 (&raw mut (*place).input_limits).write(Default::default());
                 (&raw mut (*place).input_power_mw).write([0; 4]);
@@ -5557,7 +5561,8 @@ fn runtime_hbm_teardown(
 }
 
 /// Logs the speed fuse of this die and what its own VBIOS curve asks for at 1290 and 1530 MHz (stage 24). With
-/// `ask` the PMU, which has the VFE variables, is asked for the fuse. Otherwise the curve uses the VBIOS default.
+/// `ask` the PMU, which has the VFE variables, is asked for the fuse, but only if its reply to each group was complete
+/// and regular (stock divergence SD-28). Otherwise the curve uses the VBIOS default.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn log_card_rail(io: &mut PmuIo<'_, '_>, ask: bool) {
@@ -5566,7 +5571,7 @@ fn log_card_rail(io: &mut PmuIo<'_, '_>, ask: bool) {
     let mut card = CardRail::BLANK;
     let known = field!(io, pmu_vbios).as_ref().and_then(|cap| {
         let vb = cap.tables()?;
-        let answered = ask && pmu_ask_vfe_vars(io, gpu_id, &vb);
+        let answered = ask && *field!(io, replies_clean) && pmu_ask_vfe_vars(io, gpu_id, &vb);
         card.read(&vb, |index| {
             let at = gv100_pmu_tables::vfe_var_status_at(index).filter(|_| answered)?;
             let mut row = [0u8; gv100_pmu_tables::VFE_VAR_STATUS_ROW];
@@ -6895,9 +6900,14 @@ fn pmu_send_built(io: &mut PmuIo<'_, '_>, cmd: usize) -> (u32, u32) {
     let mut status = pmu_request_status(outcome.status);
     // stock divergence SD-28: after a short or irregular reply the zero status in the request can be
     // our own, and nothing shows that the PMU wrote the record.
-    if cmd == gv100_pmu_tables::COPY_OUT_CMD && status == 0 && !outcome.has_clean_caller_reply() {
+    let clean = outcome.has_clean_caller_reply();
+    let is_group = cmd < gv100_pmu_tables::GROUPS.len();
+    if !is_group && status == 0 && !clean {
         status = 0x8000_0000;
     }
+    // A group still counts as accepted, as in stock. Only the speed fuse needs more (SD-211).
+    let all_clean = field!(io, replies_clean);
+    *all_clean = clean && (cmd == 0 || *all_clean);
     (status, cpuctl)
 }
 

@@ -45,6 +45,7 @@ struct State {
     budget: RefCell<Option<level_guard::Budget>>,
     volt_pacing: RefCell<pmu_volt::VoltAskPacing>,
     status_shape: RefCell<Option<(u32, u16)>>,
+    replies_clean: RefCell<bool>,
     power_pacing: RefCell<pmu_volt::PowerReadPacing>,
     input_limits: RefCell<gv100_pmu_tables::PwrInputLimits>,
     input_power_mw: RefCell<[u32; 4]>,
@@ -393,18 +394,18 @@ fn nv_rs_fan_start_log(_: u32, step: u32, status: u32, open_fails: bool) {
 }
 
 thread_local! {
-    static POWER_ACCEPTED: Cell<Option<(u32, u16, u32)>> = const { Cell::new(None) };
-    static FUSE_REQUESTS: Cell<usize> = const { Cell::new(0) };
+    /// What the group upload returns. With `None` it sends nothing.
+    static POWER_ACCEPTED: Cell<Option<Option<(u32, u16, u32)>>> = const { Cell::new(None) };
 }
 
-fn runtime_pmu_power_upload_groups(_: &mut PmuIo<'_, '_>) -> Option<(u32, u16, u32)> {
+fn runtime_pmu_power_upload_groups(io: &mut PmuIo<'_, '_>) -> Option<(u32, u16, u32)> {
     POWER_UPLOADS.set(POWER_UPLOADS.get() + 1);
-    POWER_ACCEPTED.get()
-}
-
-fn pmu_ask_vfe_vars(_: &mut PmuIo<'_, '_>, _: u32, _: &gv100_pmu_tables::Vbios<'_>) -> bool {
-    FUSE_REQUESTS.set(FUSE_REQUESTS.get() + 1);
-    false
+    let accepted = POWER_ACCEPTED.get()?;
+    // The first group and the VFE variables stand for all nine.
+    for cmd in [0, 2] {
+        assert_eq!(pmu_send_built(io, cmd).0, 0);
+    }
+    accepted
 }
 
 struct StartP0 {
@@ -656,6 +657,8 @@ struct PmuIo<'a, 'b> {
     rail_set_mode: Option<(usize, Mode)>,
     /// The reply mode of one THERM or FAN command, by class. FAN_LOAD has its load byte there.
     therm_set_mode: Option<(u8, Mode)>,
+    /// The reply mode of one PERF command, by its class and copy-out bytes.
+    perf_mode: Option<([u8; 2], Mode)>,
     interrupt_passes: usize,
     pwm_on_message: Option<(u32, u32)>,
     auto_replied: usize,
@@ -769,6 +772,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             rail_set_posts: Vec::new(),
             rail_set_mode: None,
             therm_set_mode: None,
+            perf_mode: None,
             interrupt_passes: 0,
             pwm_on_message: None,
             auto_replied: 0,
@@ -916,6 +920,11 @@ impl<'a, 'b> PmuIo<'a, 'b> {
     fn posted_reply_mode(&self) -> Mode {
         if let Some((class, mode)) = self.therm_set_mode
             && self.posts.last().is_some_and(|post| matches!(post.command, [0x12 | 0x14, _, of, 0] if of == class))
+        {
+            return mode;
+        }
+        if let Some((command, mode)) = self.perf_mode
+            && self.posts.last().is_some_and(|post| post.command[0] == 0x13 && post.command[2..] == command)
         {
             return mode;
         }
@@ -1098,6 +1107,12 @@ impl Io for PmuIo<'_, '_> {
                 let row = gv100_pmu_tables::COPY_OUT.surface as usize + 0x10 + 0x60 * usize::from(channel);
                 self.surface[row + 0xc..][..4].copy_from_slice(&mw.to_le_bytes());
             }
+        }
+        if copy_out == 1 && self.surface[at + 0x10] == 0x19 {
+            // The PMU writes the row also when its reply is lost on the way.
+            let row = gv100_pmu_tables::vfe_var_status_at(0).unwrap() as usize;
+            self.surface[row] = 7;
+            self.surface[row + 0x10..][..4].copy_from_slice(&1949u32.to_le_bytes());
         }
         self.surface[at + 5] = if let Some((target_func, fw)) = self.fw_on_func {
             if func == target_func { fw } else { 0 }
@@ -1940,19 +1955,46 @@ fn without_a_fan_session_no_command_is_sent_and_all_but_a_passive_board_log_it()
     }
 }
 
-/// The start asks the PMU for the speed fuse once, and only when the PMU took the power groups. Without them it has no
-/// VFE variables whose state it could tell.
+/// The start asks the PMU for the speed fuse once, and only when it took the power groups and each reply was complete
+/// and regular: without the groups the PMU has no VFE variables whose state it could tell. Its row counts by the same
+/// rule.
 #[test]
-fn the_speed_fuse_is_asked_for_only_after_accepted_power_groups() {
+fn the_speed_fuse_needs_accepted_groups_and_complete_replies() {
+    const FIRST: [u8; 2] = [0x1c, 0];
+    const VARIABLES: [u8; 2] = [0x19, 0];
+    const STATUS: [u8; 2] = [0x19, 1];
+    const SHORT: Mode = Mode::Unclean(2, 0, 0);
+    const IRREGULAR: Mode = Mode::Unclean(0, 1, 0);
     // The third number is the count of power reads already done: at its end, the start sends none.
-    for (accepted, requests) in [(None, 0), (Some((1, 1, u32::MAX)), 1)] {
+    let taken = Some((1, 1, u32::MAX));
+    for (accepted, reply, requests, answered) in [
+        (None, None, 0, false),
+        (taken, None, 1, true),
+        (taken, Some((FIRST, SHORT)), 0, false),
+        (taken, Some((VARIABLES, SHORT)), 0, false),
+        (taken, Some((VARIABLES, IRREGULAR)), 0, false),
+        (taken, Some((STATUS, SHORT)), 1, false),
+        (taken, Some((STATUS, IRREGULAR)), 1, false),
+        (taken, Some((STATUS, Mode::Fw(2))), 1, false),
+        (taken, Some((STATUS, Mode::Silent)), 1, false),
+    ] {
         runtime_case(693_750, |io| {
-            io.state.pmu_vbios.replace(Some(PmuVbios::with_fan()));
-            POWER_ACCEPTED.set(accepted);
-            FUSE_REQUESTS.set(0);
+            io.state.pmu_vbios.replace(Some(PmuVbios(curve_rom::rom())));
+            io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+            io.registers.fan_source = 0;
+            io.perf_mode = reply;
+            POWER_ACCEPTED.set(Some(accepted));
             start_up(io);
             POWER_ACCEPTED.set(None);
-            assert_eq!(FUSE_REQUESTS.get(), requests, "{accepted:?}");
+            let asked = io.posts.iter().filter(|post| matches!(post.command, [0x13, _, 0x19, 1])).count();
+            assert_eq!(asked, requests, "{accepted:?} {reply:?}");
+            // The curve of the made-up tables at 1290 and 1530 MHz, with the PMU's fuse or with the VBIOS default.
+            let default = vec![(24, 1700, 912_500, 0)];
+            let expected = if answered { vec![(25, 0, 1949, 0), (24, 1949, 781_250, 0)] } else { default };
+            let logs: Vec<_> = POWER_LOGS.with(|logs| {
+                logs.borrow().iter().copied().filter(|log| matches!(log.0, 24 | 25)).collect()
+            });
+            assert_eq!(logs, expected, "{accepted:?} {reply:?}");
         });
     }
 }
@@ -2831,7 +2873,7 @@ fn loaded_restore_holds_its_target_until_live_set_retires() {
 fn runtime_case(uv: u32, run: impl FnOnce(&mut PmuIo<'_, '_>)) {
     let state = State::default();
     let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
-    let mut io = PmuIo::started(&state, &rpc);
+    let mut io = PmuIo::started_with_command_bytes(&state, &rpc, 0x0600);
     reset_logs();
     clock::NS.set(0);
     io.sync_pwm = true;
