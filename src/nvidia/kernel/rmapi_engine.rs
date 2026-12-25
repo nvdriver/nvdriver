@@ -8061,7 +8061,14 @@ impl LiveEngine {
         let ext_bar1_clean = self.restore_bar1_extended_pde1().is_ok();
         let gv100_bar1_clean = dyn_bar1_clean && ext_bar1_clean;
         self.disable_replayable_fault_buffer();
-        let _ = self.disarm_pgraph_irq();
+        if !self.disarm_pgraph_irq() {
+            // Quiescence failed: live IRQ callbacks still service PFIFO/PGRAPH, so defer
+            // further hardware teardown and mark quiescence unconfirmed until retry.
+            self.pt_quiescence_unconfirmed = true;
+            self.active = false;
+            self.pci = core::ptr::null_mut();
+            return false;
+        }
         let mut runlist_clean = self.used_runlists == 0 || (self.active && !self.pci.is_null());
         let mut scheduler_clean = true;
         let mut channels_clean = self.tracked_channels.is_empty();
@@ -8268,7 +8275,14 @@ impl LiveEngine {
             self.bar2_plan = None;
             self.bar2_hidden_next = 0;
         }
-        let _ = self.disarm_pgraph_irq();
+        if !self.disarm_pgraph_irq() {
+            // Quiescence failed after initial disarm: defer remaining P2P/TLB/PFIFO
+            // teardown and keep quiescence unconfirmed until retry succeeds.
+            self.pt_quiescence_unconfirmed = true;
+            self.active = false;
+            self.pci = core::ptr::null_mut();
+            return false;
+        }
         // Keep `bound_irq_handle` intact across deactivate/reactivate: `irq_adapter`
         // keeps `owner->context` bound to this `LiveEngine` slot and returns `-EBUSY`
         // on a second `nv_rs_irq_bind()` for the same handle (`arm_pgraph_irq` compares
@@ -28924,18 +28938,10 @@ mod tests {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    #[test]
-    fn retained_irq_owner_blocks_slot_reuse_until_owner_closed() {
+    unsafe fn alloc_and_arm_flaky_test_irq(fail_flag: &AtomicBool) -> *mut c_void {
         unsafe extern "C" {
             fn nv_rs_test_irq_alloc() -> *mut c_void;
-            fn nv_rs_test_irq_free_raw(irq: *mut c_void);
         }
-        let _guard = crate::rmapi_node::lock_test_engine_pool();
-        // SAFETY: `lock_test_engine_pool` makes this test the sole user of `LIVE_ENGINES`.
-        let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
-        pool.clear_test_engine();
-
-        // Bind a test IRQ owner whose mask callback fails so `nv_rs_irq_quiesce` returns `-EIO`.
         unsafe extern "C" fn ok_unmask(_ctx: *mut c_void) -> i32 {
             0
         }
@@ -28943,41 +28949,50 @@ mod tests {
             NONE
         }
         unsafe extern "C" fn ok_thread(_ctx: *mut c_void, _vec: u32) {}
+        unsafe extern "C" fn flaky_mask(ctx: *mut c_void) -> i32 {
+            // SAFETY: `ctx` points to the caller's `AtomicBool` fail-flag.
+            let fail = unsafe { &*ctx.cast::<AtomicBool>() };
+            if fail.load(Ordering::Acquire) { -5 } else { 0 }
+        }
         static FLAKY_OPS: IrqCallbacks = IrqCallbacks {
-            mask: {
-                unsafe extern "C" fn mask(ctx: *mut c_void) -> i32 {
-                    // SAFETY: `ctx` points to the test's `AtomicBool` fail-flag.
-                    let fail = unsafe { &*ctx.cast::<AtomicBool>() };
-                    if fail.load(Ordering::Acquire) {
-                        -5
-                    } else {
-                        0
-                    }
-                }
-                mask
-            },
+            mask: flaky_mask,
             unmask: ok_unmask,
             top: ok_top,
             thread: ok_thread,
         };
-
-        let fail_flag = AtomicBool::new(false);
         // SAFETY: test IRQ slot simulator in `tests/kernel-unit/ffi.c`.
         let owner = unsafe { nv_rs_test_irq_alloc() };
         assert!(!owner.is_null());
-        // SAFETY: `owner` is freshly allocated and `fail_flag` outlives the test.
+        // SAFETY: `owner` is freshly allocated and `fail_flag` outlives the IRQ owner.
         assert_eq!(
             unsafe {
                 nv_rs_irq_bind(
                     owner,
                     &FLAKY_OPS,
-                    (&fail_flag as *const AtomicBool).cast_mut().cast::<c_void>(),
+                    (fail_flag as *const AtomicBool).cast_mut().cast::<c_void>(),
                 )
             },
             0
         );
         // SAFETY: `owner` is bound above.
         assert_eq!(unsafe { nv_rs_irq_arm(owner) }, 0);
+        owner
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn retained_irq_owner_blocks_slot_reuse_until_owner_closed() {
+        unsafe extern "C" {
+            fn nv_rs_test_irq_free_raw(irq: *mut c_void);
+        }
+        let _guard = crate::rmapi_node::lock_test_engine_pool();
+        // SAFETY: `lock_test_engine_pool` makes this test the sole user of `LIVE_ENGINES`.
+        let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+        pool.clear_test_engine();
+
+        let fail_flag = AtomicBool::new(false);
+        // SAFETY: `fail_flag` outlives `owner` which is freed before returning.
+        let owner = unsafe { alloc_and_arm_flaky_test_irq(&fail_flag) };
 
         let slot = &mut pool.engines[0];
         slot.gpu_id = 0x7777;
@@ -29016,6 +29031,56 @@ mod tests {
             assert!(irq_ctx.irq_owner.load(Ordering::Acquire).is_null());
             assert!(!irq_ctx.armed.load(Ordering::Acquire));
         }
+
+        // SAFETY: test cleanup of raw mock IRQ slot.
+        unsafe { nv_rs_test_irq_free_raw(owner) };
+        pool.clear_test_engine();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn deactivate_defers_hardware_teardown_when_irq_quiesce_fails() {
+        unsafe extern "C" {
+            fn nv_rs_test_irq_free_raw(irq: *mut c_void);
+        }
+        let _guard = crate::rmapi_node::lock_test_engine_pool();
+        // SAFETY: `lock_test_engine_pool` makes this test the sole user of `LIVE_ENGINES`.
+        let pool = unsafe { &mut *crate::rmapi_node::test_engine_pool() };
+        pool.clear_test_engine();
+
+        let fail_flag = AtomicBool::new(false);
+        // SAFETY: `fail_flag` outlives `owner` which is freed before returning.
+        let owner = unsafe { alloc_and_arm_flaky_test_irq(&fail_flag) };
+
+        let slot = &mut pool.engines[0];
+        slot.gpu_id = 0x7778;
+        slot.active = true;
+        slot.irq_handle = owner;
+        slot.bound_irq_handle = owner;
+        slot.bound_irq_gen = 1;
+        slot.irq_armed = true;
+        slot.used_runlists = 1;
+        assert!(slot.tracked_channels.push(7).is_some());
+
+        fail_flag.store(true, Ordering::Release);
+        assert!(!slot.deactivate());
+        assert!(!slot.active);
+        assert_eq!(slot.irq_handle, owner);
+        assert!(slot.pt_quiescence_unconfirmed());
+        assert_eq!(slot.used_runlists, 1);
+        assert_eq!(slot.tracked_channels.as_slice(), &[7]);
+        assert!(slot.has_retirement_work());
+        assert!(!slot.available());
+
+        // Even after `on_irq_owner_closed` clears `irq_handle`, the deferred teardown
+        // remains pending (`pt_quiescence_unconfirmed == true`), keeping `gpu_id` intact.
+        pool.on_irq_owner_closed(owner);
+        let slot = &pool.engines[0];
+        assert!(slot.irq_handle.is_null());
+        assert_eq!(slot.gpu_id, 0x7778);
+        assert!(slot.pt_quiescence_unconfirmed());
+        assert!(slot.has_retirement_work());
+        assert!(!slot.available());
 
         // SAFETY: test cleanup of raw mock IRQ slot.
         unsafe { nv_rs_test_irq_free_raw(owner) };
