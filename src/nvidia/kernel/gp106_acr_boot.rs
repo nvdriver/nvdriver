@@ -34,6 +34,7 @@ use nv_rs_core::{
         gp106_acr::{self, WprRegion},
         gp106_acr_verify::{self, WprExpectation},
         gp106_wpr,
+        legacy_hal::chip::ChipId,
         lsf_entry::{BootstrapOwner, Entry, Loader, Policy},
         lsf_image::{Layout, Signature},
         nvdec_hs_run as hs,
@@ -41,7 +42,7 @@ use nv_rs_core::{
         wpr_blob::{self, Client, Composed, Image},
     },
     le::idx,
-    mmu::pramin,
+    mmu::{pramin, vram},
 };
 
 unsafe extern "C" {
@@ -264,6 +265,21 @@ fn vpr_scrub_needed(vpr_idx2: u32, wpr2_lo: u32, wpr2_hi: u32) -> bool {
     let vpr_in_use = (vpr_idx2 & 0x10) != 0;
     let wpr2_active = wpr2_lo != 0 && wpr2_lo <= wpr2_hi;
     vpr_in_use || wpr2_active
+}
+
+/// Computes `(wpr_primary, wpr_shadow)` below VRAM top only when both lie strictly
+/// above `legacy_vram_window`'s RM allocator cursor (`vram_cursor`).
+fn stage1_wpr_placement(vram_bytes: u64) -> Option<(u64, u64)> {
+    if vram_bytes < MIN_STAGE1_VRAM_BYTES {
+        return None;
+    }
+    let (vram_cursor, _, _) = vram::legacy_vram_window(ChipId::Gp106, vram_bytes);
+    let wpr_primary = vram_bytes.checked_sub(WPR_PRIMARY_OFFSET_FROM_TOP)?;
+    let wpr_shadow = vram_bytes.checked_sub(WPR_SHADOW_OFFSET_FROM_TOP)?;
+    if wpr_shadow < vram_cursor || wpr_primary <= wpr_shadow {
+        return None;
+    }
+    Some((wpr_primary, wpr_shadow))
 }
 
 /// Assemble a GP106 GR Falcon (`FECS`/`GPCCS`) LS image from `linux-firmware` `{bl,inst,data}.bin`.
@@ -509,7 +525,11 @@ fn upload_wpr_pair(
     alloc_bytes: u32,
 ) -> Result<(u32, u32), i32> {
     let alloc = alloc_bytes as usize;
-    if blob.len() > alloc {
+    if blob.len() > alloc
+        || wpr_primary <= wpr_shadow
+        || u64::from(alloc_bytes) > (wpr_primary - wpr_shadow)
+        || u64::from(alloc_bytes) > WPR_PRIMARY_OFFSET_FROM_TOP
+    {
         return Err(-22);
     }
     let zero_page = HeapBuf::alloc(ZERO_PAGE_BYTES).ok_or(-12)?;
@@ -905,12 +925,20 @@ fn run_nvdec_vpr_scrubber(
     scrubber_blob: Option<&[u8]>,
 ) -> Result<bool, i32> {
     let notes = Notes(guard.pci_token());
-    let _ = guard.write(VPR_INDEX_REG, 2);
-    let vpr_idx2 = guard.read(VPR_INDEX_REG).unwrap_or(0);
-    let _ = guard.write(WPR_INDEX_REG, 4);
-    let wpr2_lo = guard.read(WPR_INDEX_REG).unwrap_or(0) >> 4;
-    let _ = guard.write(WPR_INDEX_REG, 5);
-    let wpr2_hi = guard.read(WPR_INDEX_REG).unwrap_or(0) >> 4;
+    guard.write(VPR_INDEX_REG, 2)?;
+    let vpr_idx2 = guard.read(VPR_INDEX_REG)?;
+    guard.write(WPR_INDEX_REG, 4)?;
+    let wpr2_lo_raw = guard.read(WPR_INDEX_REG)?;
+    guard.write(WPR_INDEX_REG, 5)?;
+    let wpr2_hi_raw = guard.read(WPR_INDEX_REG)?;
+    if is_pri_fault_word(vpr_idx2)
+        || is_pri_fault_word(wpr2_lo_raw)
+        || is_pri_fault_word(wpr2_hi_raw)
+    {
+        return Err(-5);
+    }
+    let wpr2_lo = wpr2_lo_raw >> 4;
+    let wpr2_hi = wpr2_hi_raw >> 4;
     if !vpr_scrub_needed(vpr_idx2, wpr2_lo, wpr2_hi) {
         return Ok(true);
     }
@@ -1094,7 +1122,7 @@ fn run_sec2_hs_acr(
     alloc_bytes: u32,
     wpr_attrs: [u32; 2],
     has_pmu: bool,
-) -> Result<Stage1Result, i32> {
+) -> Result<Option<Stage1Result>, i32> {
     let notes = Notes(guard.pci_token());
     let use_580_acr = has_pmu && pack.is_some_and(gp106_acr::records_present);
     let attributes = if use_580_acr { wpr_attrs } else { [0xfu32, 0xcu32] };
@@ -1120,7 +1148,7 @@ fn run_sec2_hs_acr(
     if pre_verify == NvStatus::OK {
         let pmu_ls_ready = is_valid_sctl_ls_ready(guard.read(PMU_BASE + 0x240));
         let sec2_ls_ready = is_valid_sctl_ls_ready(guard.read(SEC2_BASE + 0x240));
-        return Ok(Stage1Result {
+        return Ok(Some(Stage1Result {
             wpr_primary,
             alloc_bytes,
             mailbox0: 0,
@@ -1128,7 +1156,7 @@ fn run_sec2_hs_acr(
             has_pmu,
             pmu_ls_ready,
             sec2_ls_ready,
-        });
+        }));
     }
 
     let debug_fuse = (guard.read(hs::REG_10AC08)? >> 20) & 1 != 0;
@@ -1147,15 +1175,7 @@ fn run_sec2_hs_acr(
                 Ok(Ok(img)) => (img.bytes.len(), img.layout),
                 _ => {
                     notes.note(0x4c47_0119, 2);
-                    return Ok(Stage1Result {
-                        wpr_primary,
-                        alloc_bytes,
-                        mailbox0: u32::MAX,
-                        wpr1_locked: false,
-                        has_pmu,
-                        pmu_ls_ready: false,
-                        sec2_ls_ready: false,
-                    });
+                    return Err(-5);
                 }
             }
         };
@@ -1167,16 +1187,10 @@ fn run_sec2_hs_acr(
         let len = buf.as_slice().len();
         (buf, len, lay)
     } else {
+        // Optional `ucode_load.bin` is absent and matched 580 ACR pack is unavailable:
+        // let `adapter_start` fall back cleanly to the legacy ACR path.
         notes.note(0x4c47_0119, 1);
-        return Ok(Stage1Result {
-            wpr_primary,
-            alloc_bytes,
-            mailbox0: u32::MAX,
-            wpr1_locked: false,
-            has_pmu,
-            pmu_ls_ready: false,
-            sec2_ls_ready: false,
-        });
+        return Ok(None);
     };
 
     if use_580_acr {
@@ -1199,15 +1213,7 @@ fn run_sec2_hs_acr(
     .is_err()
     {
         notes.note(0x4c47_0119, 3);
-        return Ok(Stage1Result {
-            wpr_primary,
-            alloc_bytes,
-            mailbox0: u32::MAX,
-            wpr1_locked: false,
-            has_pmu,
-            pmu_ls_ready: false,
-            sec2_ls_ready: false,
-        });
+        return Err(-5);
     }
 
     reset_falcon_engctl(guard, SEC2_BASE, 5)?;
@@ -1281,9 +1287,11 @@ fn run_sec2_hs_acr(
 
     // If SEC2 remained in HS mode after locking WPR1 & authenticating PMU/GR,
     // reset SEC2 so it is not left wedged (WPR1 and PMU LS stay intact).
-    if sec2_sctl_res.is_ok_and(|w| !is_pri_fault_word(w) && (w & 0x2) != 0) {
-        let _ = reset_falcon_engctl(guard, SEC2_BASE, 5);
-    }
+    let sec2_reset_err = if sec2_sctl_res.is_ok_and(|w| !is_pri_fault_word(w) && (w & 0x2) != 0) {
+        reset_falcon_engctl(guard, SEC2_BASE, 5).err()
+    } else {
+        None
+    };
 
     notes.note(0x4c47_0120, mb.first);
     notes.note(0x4c47_0121, mb.second);
@@ -1306,23 +1314,30 @@ fn run_sec2_hs_acr(
 
     let wpr1_locked = wpr_verify == NvStatus::OK;
     let ok = mb_status == NvStatus::OK && wpr1_locked;
-    let pmu_ls_ready = ok && is_valid_sctl_ls_ready(pmu_sctl_res);
-    let sec2_ls_ready = ok && is_valid_sctl_ls_ready(sec2_sctl_res);
-    Ok(Stage1Result {
+    if !ok {
+        return Err(-5);
+    }
+    if let Some(err) = sec2_reset_err {
+        return Err(err);
+    }
+    let pmu_ls_ready = is_valid_sctl_ls_ready(pmu_sctl_res);
+    let sec2_ls_ready = is_valid_sctl_ls_ready(sec2_sctl_res);
+    Ok(Some(Stage1Result {
         wpr_primary,
         alloc_bytes,
         mailbox0: mb.first,
-        wpr1_locked: ok,
+        wpr1_locked: true,
         has_pmu,
         pmu_ls_ready,
         sec2_ls_ready,
-    })
+    }))
 }
 
 /// Execute Stage 1 GP106 pre-WPR1 prep, WPR1 composition/upload, and SEC2 HS ACR boot.
 ///
-/// Returns `Ok(None)` if `vram_bytes` is too small to reserve WPR1/shadow below VRAM top
-/// or if required NVDEC VPR/WPR2 scrubbing did not complete.
+/// Returns `Ok(None)` if `vram_bytes` does not leave room above `legacy_vram_window`'s
+/// RM allocator cursor, if required NVDEC VPR/WPR2 scrubbing did not complete, or if
+/// optional fallback ACR firmware is unavailable.
 #[inline(never)]
 pub(crate) fn run_stage1_acr(
     guard: &mut LockedGpuRegisters,
@@ -1342,9 +1357,9 @@ pub(crate) fn run_stage1_acr(
             }
         }
     }
-    if vram_bytes < MIN_STAGE1_VRAM_BYTES {
+    let Some((wpr_primary, wpr_shadow)) = stage1_wpr_placement(vram_bytes) else {
         return Ok(None);
-    }
+    };
 
     if !run_nvdec_vpr_scrubber(guard, fw.opt_bytes(FW_NVDEC_SCRUBBER))? {
         return Ok(None);
@@ -1357,8 +1372,6 @@ pub(crate) fn run_stage1_acr(
         .and_then(|loaded| loaded.pack().ok());
     let acr_pack = legacy_pack.as_ref().or(runtime_pack.as_ref());
 
-    let wpr_primary = vram_bytes - WPR_PRIMARY_OFFSET_FROM_TOP;
-    let wpr_shadow = vram_bytes - WPR_SHADOW_OFFSET_FROM_TOP;
     let (alloc_bytes, attrs, has_pmu) = compose_and_upload_wpr1(
         guard,
         fw,
@@ -1367,7 +1380,7 @@ pub(crate) fn run_stage1_acr(
         wpr_shadow,
     )?;
 
-    let result = run_sec2_hs_acr(
+    run_sec2_hs_acr(
         guard,
         acr_pack,
         fw.opt_bytes(FW_ACR_LOAD),
@@ -1376,8 +1389,7 @@ pub(crate) fn run_stage1_acr(
         alloc_bytes,
         attrs,
         has_pmu,
-    )?;
-    Ok(Some(result))
+    )
 }
 
 #[cfg(test)]
@@ -1689,5 +1701,18 @@ mod tests {
         assert!(!is_valid_sctl_ls_ready(Ok(0x0000_0002)));
         assert!(is_valid_sctl_ls_ready(Ok(0x0000_0001)));
         assert!(is_valid_sctl_ls_ready(Ok(0x0000_0003)));
+    }
+
+    #[test]
+    fn wpr_placement_stays_above_legacy_rm_allocator_cursor() {
+        // Full 6 GiB GP106M VRAM: top guard easily contains shadow & primary above cursor.
+        let vram_6g = 0x1_8000_0000u64;
+        let (cursor_6g, _, _) = vram::legacy_vram_window(ChipId::Gp106, vram_6g);
+        let (primary, shadow) = stage1_wpr_placement(vram_6g).expect("6 GiB fits WPR1/shadow");
+        assert!(shadow >= cursor_6g && primary > shadow && primary < vram_6g);
+
+        // Small clamped VRAM (64 MiB): top guard is only 2 MiB, so 4/6 MiB offsets would
+        // overlap the RM allocator window and must be rejected.
+        assert_eq!(stage1_wpr_placement(MIN_STAGE1_VRAM_BYTES), None);
     }
 }
