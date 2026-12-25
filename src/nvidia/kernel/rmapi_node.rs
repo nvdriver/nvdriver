@@ -3043,6 +3043,7 @@ pub(crate) unsafe fn on_gsp_gpu_teardown(gpu_id: u32, dma_quiesced: bool) {
         if !ptr.is_null() {
             (&mut *ptr).gpu_nice.clear_gpu_scheduling(gpu_id);
             let node = &mut *ptr;
+            crate::gsp_route::end_rm_semsurf_callbacks(node, gpu_id, &mut KernelOs);
             let server = &node.server;
             node.classes.remove_gpu_except(gpu_id, |client| {
                 client_device_pinned(gpu_id, client, server.client_owner(client))
@@ -8748,6 +8749,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_init(node: *mut Node) -> i32 {
         for index in 0..mem::size_of::<Node>() {
             ptr::write_volatile(target.add(index), ptr::read_volatile(source.add(index)));
         }
+        // `sysConstruct` (620.85.02 `system.c:202-204`): the load's wall-clock time names this RM instance (0x139).
+        let now = crate::clock::LinuxClock.system_time();
+        (&mut *node).gpus.props.rm_instance_id =
+            nv_rs_core::rmapi::client::rm_instance_id_at(now.seconds, now.microseconds);
         #[cfg(not(nv_rs_edu_guest))]
         {
             RMAPI_NODE_PTR = node;
@@ -12351,6 +12356,8 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
     {
         let _ = ops_cmd;
     }
+    // SAFETY: the caller holds the RM API lock and the node lock, and `ops_cmd` is null or a whole kernel operation
+    // block.
     #[cfg(not(nv_rs_edu_guest))]
     unsafe {
         if ops_cmd.is_null() {
@@ -12419,6 +12426,10 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
             escape,
             control_node,
         };
+        if escape == nv_rs_core::rmapi::escape::RM_FREE {
+            let (client, object) = (nv_rs_core::le::idx::u32(top, 0), nv_rs_core::le::idx::u32(top, 8));
+            crate::gsp_route::drop_semsurf_callbacks(&mut *node, client, object);
+        }
         #[cfg(not(nv_rs_edu_guest))]
         let _fast_sync_guard = FastNonstallSyncGuard::enter(node as *const Node, escape, top);
         let (params_ptr, params_len) = match (&mut *node).prepare(&call, top) {
@@ -15839,6 +15850,17 @@ mod live_pdi_tests {
         refresh_live_pdi_from_fuses(&mut gm200, &|_| Some(0x1234_5678));
         assert_eq!(gm200.gp100_pdi, None);
     }
+}
+
+/// `sysConstruct` (620.85.02 `system.c:202-204`) names the RM instance by the wall-clock time of the load in
+/// microseconds; `nv_rs_rmapi_init` takes it from `nv_rs_clock_system_time` (7 s and 8 us in the fixture).
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn init_takes_the_rm_instance_id_from_the_wall_clock() {
+    let test_node = test_rmapi_node();
+    // SAFETY: `test_rmapi_node` initialized the node and owns it until it is dropped.
+    let node = unsafe { &*test_node.node };
+    assert_eq!(node.gpus.props.rm_instance_id, 7_000_008);
 }
 
 #[cfg(test)]

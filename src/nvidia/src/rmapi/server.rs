@@ -3191,6 +3191,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             client::CMD_ATTACH_IDS => client::attach_ids(system, params),
             client::CMD_ACTIVE_DEVICE_IDS => client::active_device_ids(system, params),
             client::CMD_GSYNC_ATTACHED_IDS => client::gsync_attached_ids(params),
+            client::CMD_GPU_UUID_INFO => client::gpu_uuid_info(system, params),
             client::CMD_BOOST_GROUP_INFO => client::boost_group_info(params),
             client::CMD_GET_ACCOUNTING_STATE => client::get_accounting_state(system, params),
             client::CMD_GET_ACCOUNTING_PIDS => client::get_accounting_pids(system, params),
@@ -3203,6 +3204,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 client::p2p_get_caps_v2(system, params)
             }
             client::CMD_P2P_CAPS_MATRIX => client::p2p_caps_matrix(system, params),
+            client::CMD_RM_INSTANCE_ID => client::rm_instance_id(system, params),
             client::CMD_DETACH_IDS => client::detach_ids(system, params),
             client::CMD_GET_PCI_INFO => client::get_pci_info(system, params),
             client::CMD_QUERY_DRAIN_STATE => client::query_drain_state(system, params),

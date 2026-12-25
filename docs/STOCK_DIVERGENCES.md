@@ -167,6 +167,16 @@ a new entry starts at SD-26.
 
 ## GSP-RM events and RC
 
+### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING
+
+- **Stock**: The kernel side's KernelWatchdog sets up the RC watchdog (`kwdtWatchdogInit_IMPL`, 620.85.02 `src/nvidia/src/kernel/gpu/gr/kernel_watchdog.c:648-1424`): a channel and a notifier on the GPU, which the watchdog callback (`kernel_watchdog_callback.c`) checks each interval to find a GPU that has stopped making progress. Then it sets `WATCHDOG_FLAGS_INITIALIZED`. `NV2080_CTRL_CMD_RC_GET_WATCHDOG_INFO` (`0x20802209`, `subdeviceCtrlCmdRcGetWatchdogInfo_IMPL`, `kernel_watchdog_ctrl.c:30-75`) reports INITIALIZED (4), DISABLED (1), PAUSED (8), and RUNNING (2) while it is initialized, not disabled or paused and the GPU is at full power. The RM control sweep on a GA102 with the watchdog disabled got 5 (INITIALIZED | DISABLED).
+- **nvdriver**: Keeps the enable, disable and soft-disable request counts and the DISABLED flag (`kernel_rc::change_state`, controls `0x2080220a`–`0x2080220c`, `0x20802210`), but sets up no watchdog channel and never sets the initialized flag. `0x20802209` reports DISABLED or nothing: 1 where stock reports 5, and 0 where stock reports 6 (INITIALIZED | RUNNING).
+- **Why**: Reporting INITIALIZED or RUNNING would claim a hang detector that does not exist. The watchdog channel is a GR/CE channel with its own pushbuffer, notifier and timer callback, and nvdriver has none of them.
+- **Stock's likely reason**: Stock's watchdog detects a GPU that stopped making progress when no channel reports an error (the watchdog's RC). Guess: it predates GSP-RM's own hang detection and is kept for display and older chips.
+- **Suspect it when**: A tool reads `0x20802209` and treats a missing INITIALIZED bit as a fault, or a GPU hang that stock would have reported through the watchdog's RC goes unreported.
+- **Code**: `src/nvidia/src/rmapi/gpu.rs` (`CMD_RC_GET_WATCHDOG_INFO`, comment `stock divergence SD-196`); `src/nvidia/src/rmapi/providers/kernel_rc.rs`.
+- **Status**: Open.
+
 ### SD-32 — A busy error notifier holds the GPU's later RC records
 
 - **Stock**: 580.178.04 / 615.71.09 `_kgspRpcRCTriggered` (`src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c`) handles an `RC_TRIGGERED` when the message arrives: the channel lookup, the error notifier (CPU-RM writes it from 615.71.09, `krcErrorSetNotifier`), the client notifications and `gpuNotifySubDeviceEvent` run in one go, in message order. There is no "busy" outcome: the write goes to memory CPU-RM has mapped.
@@ -187,6 +197,16 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/rmapi/gpu.rs` (`CMD_RC_GET_ERROR_COUNT`, comment `stock divergence SD-118`); `src/nvidia/kernel/gsp_route.rs` (`mig_is_on`); `src/nvidia/src/rmapi/node.rs` (`refuses_rc_error_info`).
 - **Status**: Open.
 
+### SD-195 — The GPU recovery action is taken from GSP-RM's recovery events only
+
+- **Stock**: The kernel side keeps `currentRecoveryAction` (`gpuGetRecoveryAction_IMPL`, 620.85.02 `gpu.c:7478-7490`), the answer of `NV2080_CTRL_CMD_GPU_GET_RECOVERY_ACTION` (`0x208001b2`, flags 0x108, answered by CPU-RM). `_gpuRefreshRecoveryActionInLock` (580.178.04 `gpu.c:6976-7050`, 620.85.02 `gpu.c:7501-7610`) recomputes it whenever a recovery input changes: the reboot and bus-reset properties that GSP-RM's `RECOVERY_ACTION` events set (`_kgspRpcGspEventRecoveryAction`, 580.178.04 `kernel_gsp.c:1730-1761`); the GPU's connection state; the PBUS reset scratch bits (`gpuIsDeviceMarkedForReset`, `gpuIsDeviceMarkedForDrainAndReset`: `NV_PBUS_SW_SCRATCH30`, which survive a driver reload until the GPU is reset); 620's fabric memory state (RECOVER_IMEX_DOMAIN) and Blackwell's coupled reset. When the action changes after the first computation, it logs Xid 154 and raises `NV2080_NOTIFIERS_GPU_RECOVERY_ACTION`.
+- **nvdriver**: On a GSP-RM GPU (GA10x route) the kernel side answers `0x208001b2` from the flags of GSP-RM's recovery events alone (`RecoveryFlags::action`): SYSTEM_REBOOT, OS/NODE_REBOOT, BUS_RESET, DRAIN_P2P or NONE, in stock's order. It does not read the scratch bits or the connection state, so it never reports GPU_RESET (1) or DRAIN_AND_RESET (4), and it never reports RECOVER_IMEX_DOMAIN (5). It logs no Xid 154 and raises no event when the action changes. The flags are per GPU, where stock's SYS_* properties are system-wide.
+- **Why**: Before, the control went to GSP-RM, which answered OK without writing the reply. The event flags were already kept; the scratch-bit marking and Xid 154 belong to RC paths nvdriver does not have.
+- **Stock's likely reason**: Not applicable (stock owns all the inputs).
+- **Suspect it when**: `nvidia-smi -q` shows recovery action "None" on a GPU that stock (or the previous driver load) marked for reset or for drain-and-reset, a monitoring tool waits for a recovery-action event or an Xid 154 that never comes, or a system-wide reboot request on one GPU is not reported on the others.
+- **Code**: `src/nvidia/src/gpu/gsp_event.rs` (`RecoveryFlags::action`, comment `stock divergence SD-195`); `src/nvidia/kernel/ga10x_gsp.rs` (`recovery_action`); `src/nvidia/kernel/gsp_route.rs` (`0x2080_01b2`).
+- **Status**: Open.
+
 ---
 
 ## Clocks and P0 Restore
@@ -200,6 +220,43 @@ a new entry starts at SD-26.
 - **Suspect it when**: `restore_gv100_p0` returns `P0RestoreOutcome::Incomplete` despite Phase 2 writes succeeding and all four NAFLL domains reading back at `saved.orig_ndiv` (for example, `LDIV_0`/`LDIV_1` faulted or drifted after Phase 3, or an asynchronous PMU update moved `VID0_PWM_0`/`VID0_PWM_1` or left live `VID_PWM_TRIGGER` set). In `teardown_gv100_p0` (`pmu_bringup.rs:5614-5633`), a single transient failure retries once after `1 ms` and clears `retained_gv100_p0` with no note if the retry returns `Restored`; a **second** consecutive failure retains `saved_p0`, records `NOTE_P0_RESTORE_INCOMPLETE`, and keeps the recovery slot occupied (`:5596`). On PCI removal (`gpu.rs:2268-2309`), `nv_rs_gpu_retry_gv100_p0_restore` retries the same retained `saved_p0`, returns `-EIO` (`-5`) if still `Incomplete`, and hands off the occupied recovery slot / module pin (`gpu.rs:1791, 2184`).
 - **Code**: `src/nvidia/src/gpu/gv100_p0_boost.rs` (`restore_gv100_p0`, comment `stock divergence SD-43`).
 - **Status**: Open.
+
+### SD-200: the clocks of a GV100 run open loop, and XBAR, SYS and NVD do not follow the GPC clock
+
+- **Stock:** 580.178.04 sends the PMU requests about these clocks. By the direct calls in the PMU image, two requests
+  of unit 0x0d reach the code that reads and writes the four `SW_FREQ_REQ` registers: function 0x0b, which
+  `_nv020896rm` (`0x1fdd20`) sends, and function 0x0a with selector 3, whose sender in the RM is not found yet. In one
+  recorded stock session on each of two Quadro GV100 and a Tesla V100 PCIe, function 0x0b was sent 20, 20 and 9 times,
+  and selector 3 46, 46 and 24 times. Seen in a stock guest on the same three cards (2026-12-25, one reading every 2
+  s): bits [3:2] of all four `SW_FREQ_REQ` registers were never 3, so no clock was on the fixed override. While the
+  device was open, XBAR, SYS and NVD ran at about 95, 93 and 90 % of the GPC clock (121 of 124 readings within one
+  point), the figures of the VBIOS clock program (`_nv012735rm`). The rail moved with the clock: on the Quadros 787.5
+  and 812.5 mV at 1447.5 MHz, and 687.5 to 756.25 mV at 1177 to 1342 MHz while the card drew more than 200 W.
+- **nvdriver:** sets the fixed override (3) in all four domains. In active P0 with a confirmed rail of at least
+  718.75 mV, XBAR, SYS and NVD target 1380, 1410 and 1350 MHz independently of the GPC clock. If the PMU has
+  not confirmed the voltage on wake, a 25 mV margin can cap the GPC at 555 MHz even at 718.75 mV. A wake at
+  that cap also targets 555 MHz for XBAR, SYS and NVD. The voltage for a GPC clock comes from constants
+  made for V100-SXM2 boards, not from the curve of the card, and does not look at the other three clocks. With the
+  defaults the rail is 750 mV on a Quadro and stays at the boot voltage on the Tesla.
+- **Why:** the driver does not upload the clock groups of `pmu_clk_groups.rs`.
+- **Stock's likely reason:** a closed loop can lower a clock when the rail droops, so the rail needs less margin. This
+  is read from the design, not measured.
+- **Suspect it when:** results are wrong or an SM reports ECC or exception errors on a GV100 under a heavy load with
+  steep changes, above all with a raised `v100_p0_gpc_ndiv`, and `v100_p0_gpc_ndiv=0` or a higher `v100_p0_volt_uv`
+  makes it go away. By the curve of the card 1410 MHz SYS belongs to a GPC clock of 1516 MHz, which needs 812.5 to
+  843.75 mV on these three cards.
+- **Code:** `src/nvidia/src/gpu/gv100_p0_boost.rs` (`P0_XBAR_NDIV`, comment `stock divergence SD-200`; `BoardClockCal`
+  models stock's ratios and is used by tests only), `src/nvidia/src/gpu/pmu_volt.rs` (`target_volt_uv_for_ndiv`).
+- **Status:** open. Measured on the three cards (2026-12-25, one known-answer load after another, compared bit for
+  bit): no wrong result at the defaults. Then the two Quadros with the rail fixed at 800 mV and a 220 W limit. With
+  the GPC set to 1440 MHz the results were correct; the power limit held the first card at 1380 MHz or less in every
+  sample under load, the second had samples at 1440 MHz. Set to 1485 MHz, both ended in an SM exception within 0.3 s,
+  with the clock still at 1485 MHz. Stock's PMU had computed 800 mV for that clock on the first card and 818.75 mV on
+  the second (one capture each). So on the first card open loop needs more than the curve; the second was below its
+  curve and shows nothing about a margin. Fabric clocks at 95, 93 and 90 % of the GPC clock changed the speed at 750
+  mV by at most about 1 %. With a private build that has these fabric clocks and lowers the rail with the clock (712.5
+  and 725 mV at 1170 MHz), three matrix products at a 220 W limit took 6 to 9 % less time than at the defaults on the
+  first Quadro, and about the same time (within 3 %) on the second.
 
 ---
 
@@ -1337,10 +1394,21 @@ a new entry starts at SD-26.
   not bring it back, even if it answers again. That takes a reboot.
   `s2idle_keep_gpu=2` drops both conditions, for a desktop whose compositor uses the GPU, and refuses S3 (`EBUSY`
   from `.prepare`, before any device is suspended) while the GPU has a session to lose. Hibernation is not refused.
+  For the sleep nvdriver takes the clock boosts of the programs back (`NV2080_CTRL_CMD_PERF_BOOST`: libcuda asks for one
+  without an end and clears it about 15 s after the last work, which a frozen program cannot do) and asks for them again
+  at resume. The sleep can end a boost with an end early: one for CUDA returns for about two seconds only, also if it
+  had run out before, any other not at all. If a subdevice also holds a CUDA boost without an end, GSP-RM has one
+  without an end for both, and both return as such. GSP-RM counts the CUDA boosts of all programs together: if one did
+  not return, its program's own CLEAR would end another one's boost. At most 1,024 are taken back. One that GSP-RM
+  refuses or does not answer about is lost, and the program's CLEAR for it is answered without GSP-RM; if GSP-RM still
+  holds it, it stays until its subdevice is freed. Not taken back: a boost without the CUDA flag of a subdevice that
+  asked for both kinds, which no CLEAR reaches.
 - **Why**: suspend-to-idle does not cut the GPU's power, so its programs can go on without saving anything.
 - **Stock's likely reason**: a guess: the power. An idle GPU in D0 draws several watts for the whole sleep.
-- **Suspect it when**: the system draws more power or gets warm in suspend-to-idle on AC power.
-- **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_stays_on`, `nv_rs_pmops_prepare`).
+- **Suspect it when**: the system draws more power or gets warm in suspend-to-idle on AC power, or a program runs at
+  lower clocks after a sleep than before.
+- **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_stays_on`, `nv_rs_pmops_prepare`),
+  `src/nvidia/kernel/gsp_route.rs` (`pause_perf_boosts`, `resume_perf_boosts`).
 - **Status**: Open.
 
 ### SD-193: how a script of the PMU's sequencer is sent, and when the memory's precharge time is set
@@ -1709,6 +1777,27 @@ a new entry starts at SD-26.
   `nv_rs_ioctl_syncobj_get_syncfd`).
 - **Status:** open.
 
+### SD-181: a fence that waits for a semaphore ends with an error when the GPU's GSP-RM session ends
+- **Stock:** a suspend keeps the semaphore surface and its waiters. When the surface goes, RM deletes the pending
+  waiters and tells nobody (`semsurfDestruct_IMPL`, 580.178.04 `sem_surf.c:904-971`). The fence of nvidia-drm ends when
+  its value is reached, else at its own timeout with `-ETIMEDOUT` (`nvidia-drm-fence.c:896`, `:762`).
+- **nvdriver:** when the session ends while the display module has the GPU open, which is what a suspend does, each
+  waiter with a kernel callback gets it: with status 0 if its value was reached, else with `NV_ERR_OPERATING_SYSTEM`,
+  and `nvidia_rs_drm` signals the fence with `-ENODEV`. A waiter for which the callback ring has no room (more than
+  1,000 waits were pending) gets nothing: its fence ends by its own timeout and is not released. A value that is reached
+  while the session ends, or only through a waiter in the other of the two tables, can count as not reached. So can one
+  in the fast table that cannot be read at that moment, because the DMA mapping of its page on another GPU is being
+  removed. In the other table the waiters of such a slot stay for the normal poll, and a fence whose value is not reached
+  then either ends by its own timeout. When a GPU is removed, `nvidia_rs_drm` ends its fences itself, with `-ETIMEDOUT`.
+- **Why:** the channels end with the session, so nothing raises the semaphore any more, and the fence could hold up a
+  compositor for its whole timeout.
+- **Stock's likely reason:** guess: its channels come back after a suspend and go on with their work.
+- **Suspect it when:** a fence or a `sync_file` reports `-ENODEV` after a suspend.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`unpublish_fast_semsurf_gpu`, `end_rm_semsurf_callbacks`),
+  `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_semsurf_rm_callback_ex`),
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_semsurf_waiter_fired`).
+- **Status:** open.
+
 ### SD-95: another device's DMA-BUF attach fails for memory without system pages
 - **Stock:** 580.178.04 `nvidia-drm-gem.c` sets no `.pin` in its GEM object functions, so another device's attach
   succeeds and `nv_drm_gem_prime_get_sg_table` fails when the importer maps the buffer.
@@ -1745,6 +1834,23 @@ a new entry starts at SD-26.
 - **Status:** open.
 
 ## RM API objects
+
+### SD-197: the SM issue throttle list is asked of GSP-RM at each query, and not answered with MIG on
+- **Stock:** `kgraphicsLoadStaticInfo_KERNEL` (620.85.02 `kernel_graphics.c:1446-1468`) asks GSP-RM once per GR engine
+  for `NV2080_CTRL_CMD_INTERNAL_STATIC_KGR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x20800b05`) and keeps the list (none after
+  NOT_SUPPORTED). `NV2080_CTRL_CMD_GR_GET_SM_ISSUE_THROTTLE_CTRL` (`0x2080123d`,
+  `subdeviceCtrlCmdKGrGetSmIssueThrottleCtrl_IMPL`, `kernel_graphics.c:3468-3537`) reads the kept list: of the first
+  GR engine, or with MIG on of the GR engine of the caller's GPU instance.
+- **nvdriver:** the GA10x route sends `0x20800b05` (16,352 bytes) to GSP-RM at each `0x2080123d` and reads the first
+  GR engine's list from the reply. With MIG on it sends `0x2080123d` itself to GSP-RM, which has no KernelGraphics.
+- **Why:** the list does not change while GSP-RM runs, so the answers are the same; asking at the query keeps the
+  boot sequence as it is. The GPU instance of a MIG caller is not known on this route.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** a trace shows a 16 KiB internal control for each SM issue throttle query, or a MIG client gets
+  INVALID_STATE (`0x40`) from `0x2080123d`.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`sm_issue_throttle_ctrl`, comment `stock divergence SD-197`),
+  `src/nvidia/src/rmapi/providers/kernel_graphics.rs`.
+- **Status:** open.
 
 ### SD-113: the ECC state of a GV100 can come from bit 0 of `0x9a050c`, and UVM is told that ECC is on
 - **Stock:** takes the ECC state from FECS register `0x409660`: bit 16 for the FBPA and 15 for L2 (`_nv031834rm`). A
