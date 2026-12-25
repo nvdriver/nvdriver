@@ -5,6 +5,11 @@ import subprocess
 import tempfile
 import unittest
 
+if __package__:
+    from .cc_helper import cc_cmd, run_probe
+else:
+    from cc_helper import cc_cmd, run_probe
+
 ROOT = Path(__file__).resolve().parents[2] / "kernel-open/nvidia-modeset"
 MOCK = r'''
 #include <assert.h>
@@ -37,6 +42,8 @@ static int kms_refs;
 #define kms_get_edid(...) 0
 #define strscpy(d,s,n) snprintf(d,n,"%s",s)
 #define NV_RS_KMS_EDID_MAX_BYTES 2048
+#define NVDISP_SOR_PROTO_DP_A 0x8U
+#define NVDISP_SOR_PROTO_DP_B 0x9U
 static size_t nv_rs_nvkms_edid_name(const u8 *edid, u32 len, u8 *name, size_t max) {
     return len >= 128 && edid[57] == 0xfc
         ? (size_t)snprintf((char *)name, max, "%.13s", (const char *)edid + 59) : 0;
@@ -90,12 +97,19 @@ int main(void) {
     struct nv_rs_modeset_file file = { .dev = { .num_disps = 1, .num_conns = 8, .kms_dev = &mock_kms } };
     const u32 types[] = {NV_RS_KMS_CONN_HDMI, NV_RS_KMS_CONN_DP, NV_RS_KMS_CONN_DP, NV_RS_KMS_CONN_VGA,
                          NV_RS_KMS_CONN_EDP, NV_RS_KMS_CONN_DP, NV_RS_KMS_CONN_DVI, NV_RS_KMS_CONN_HDMI};
-    const u32 legacy[] = {0, 1, 2, 0, 3, 1, 4, 1}, index[] = {0, 0, 1, 0, 2, 0, 0, 1};
+    /* As stock nvkms: one connector per display ID, numbered in display-ID order. Display IDs
+     * 1 and 5 share DP++ port 9: 1 drives DP and 5 drives TMDS, so 5 is DP-3 with a TMDS
+     * signal and isDP 0. Display ID 2 has no OR info and falls back to its class. */
+    const u32 legacy[] = {0, 1, 2, 0, 3, 4, 5, 6}, index[] = {0, 0, 1, 0, 2, 3, 0, 1};
     const u32 physical[] = {2, 9, U32_MAX, 8, 10, 9, 12, 9};
-    const char *names[] = {"HDMI-0", "DP-0", "DP-1", "VGA-0", "DP-2", "DP-0", "DVI-D-0", "HDMI-1"};
+    const u32 location[] = {2, 9, U32_MAX, 8, 10, 9, 12, 9};
+    const u32 or_type[] = {2, 2, 0, 1, 2, 2, 2, 2}, or_proto[] = {1, 8, U32_MAX, 0, 9, 1, 1, 1};
+    const u32 signal[] = {2, 3, 3, 0, 3, 2, 2, 2}, is_dp[] = {0, 1, 1, 0, 1, 0, 0, 0};
+    const char *names[] = {"HDMI-0", "DP-0", "DP-1", "VGA-0", "DP-2", "DP-3", "DVI-D-0", "HDMI-1"};
     for (u32 i = 0; i < 8; i++) {
         struct nv_rs_kms_connector_info *ci = &file.dev.conns[i];
         ci->dpy_id = 1u << i; ci->physical_index = physical[i]; ci->type = types[i]; ci->connected = 1;
+        ci->physical_location = location[i]; ci->or_type = or_type[i]; ci->or_protocol = or_proto[i];
     }
     for (u32 i = 0; i < 8; i++) {
         u32 static_buf[11] = {1, 1, i + 1};
@@ -108,6 +122,9 @@ int main(void) {
         assert(strcmp(name, names[i]) == 0);
         assert(nv_rs_modeset_query_connector_static_data(&file, &s) == 0);
         assert(static_buf[5] == legacy[i] && static_buf[7] == index[i] && static_buf[9] == (physical[i] == U32_MAX ? i : physical[i]));
+        assert(static_buf[8] == signal[i] && ((u8 *)static_buf)[16] == is_dp[i]);
+        assert(((u8 *)static_buf)[17] == 0 && ((u8 *)static_buf)[18] == 1);
+        assert(static_buf[10] == (location[i] == U32_MAX ? 0 : location[i]));
         dynamic_buf[14] = 1; dynamic_buf[20] = 128;
         memset(edid + 1, 0xff, 6); edid[57] = 0xfc;
         memcpy(edid + 59, "ABCDEFGHIJKLM", 13);
@@ -138,9 +155,9 @@ class ConnectorNamesTests(unittest.TestCase):
                  code[dynamic_query:code.index("\n}", dynamic_query) + 2], CASES]
         with tempfile.TemporaryDirectory() as tmp:
             probe = Path(tmp) / "probe"
-            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", str(probe)],
                            input="\n".join(parts), text=True, check=True)
-            subprocess.run([probe], cwd=tmp, check=True)
+            run_probe(probe, "connector_ordinal_and_display_name", cwd=tmp)
 
 
 if __name__ == "__main__":

@@ -705,13 +705,8 @@ pub const PFIFO_INTR_MMU_FAULT_ID: u32 = 0x0000_259c;
 pub const PFIFO_INTR_MMU_FAULT_INST_BASE: u32 = 0x0000_2800;
 pub const PFIFO_INTR_MMU_FAULT_STRIDE: u32 = 0x10;
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
-const PPBDMA_METHOD0_BASE: u32 = 0x0004_00c0;
 const PPBDMA_METHOD_SLOTS: u32 = 4;
 const PPBDMA_METHOD_SLOT_STRIDE: u32 = 8;
-/// Stock 580.196.07 `_nv027742rm` (`pbdmaClearMethod`): overwrites a serviced/cleared
-/// SW-method slot with `VALID_TRUE | FIRST_TRUE | NV_PBDMA_NOP` (`0x8040_0008`) and zeros
-/// `PPBDMA_DATA<slot>` before W1C on `PPBDMA_INTR_0_DEVICE` (`0x0080_0000`).
-const PPBDMA_METHOD_CLEAR_NOP: u32 = 0x8040_0008;
 const PPBDMA_METHOD0_VALID: u32 = 0x8000_0000;
 const MAX_PFIFO_DRAIN_PASSES: u8 = 64;
 const PFIFO_SCHED_ERROR_MAX_READS: u8 = 4;
@@ -727,14 +722,14 @@ pub enum PbdmaServiceStep {
 }
 
 /// Selects which of the 4 `NV_PPBDMA_METHOD0..3` slots must be cleared to
-/// `(PPBDMA_METHOD_CLEAR_NOP, 0)` before acknowledging `PPBDMA_INTR_0_DEVICE`,
+/// `(PPBDMA_METHOD_NOP, 0)` before acknowledging `PPBDMA_INTR_0_DEVICE`,
 /// shared by both RM (`service_pbdma_device_methods`) and `uvm_bridge`
 /// (`nv_rs_uvm_iface_select_pbdma_device_clear_mask`) so handback preserves the
 /// exact same completion rule. Returns `None` if any `METHOD` slot reads `u32::MAX`.
 ///
 /// Both RM and `uvm_bridge` clear selected slots in descending order (`3 -> 2 -> 1 -> 0`)
-/// and zero `DATA` before overwriting `METHOD` with `PPBDMA_METHOD_CLEAR_NOP`. Once
-/// `methods[0]` holds `PPBDMA_METHOD_CLEAR_NOP`, every higher slot selected in the prior
+/// and zero `DATA` before overwriting `METHOD` with `PPBDMA_METHOD_NOP`. Once
+/// `methods[0]` holds `PPBDMA_METHOD_NOP`, every higher slot selected in the prior
 /// pass is already complete, so retries never cross past a slot-0 stop boundary into
 /// later slots.
 pub fn select_pbdma_device_clear_mask(
@@ -746,7 +741,7 @@ pub fn select_pbdma_device_clear_mask(
             return None;
         }
     }
-    if methods[0] == PPBDMA_METHOD_CLEAR_NOP {
+    if methods[0] == PPBDMA_METHOD_NOP {
         return Some(if datas[0] != 0 { 1 } else { 0 });
     }
     let mut clear_mask = 0u8;
@@ -758,12 +753,12 @@ pub fn select_pbdma_device_clear_mask(
         if (m & PPBDMA_METHOD0_VALID) == 0 {
             continue;
         }
-        // A slot already holding `(PPBDMA_METHOD_CLEAR_NOP, 0)` from an earlier
+        // A slot already holding `(PPBDMA_METHOD_NOP, 0)` from an earlier
         // unacknowledged pass has completed its clear; skip it without letting its
         // NOP method (`0x0008 <= 0x80`) stop the scan before remaining slots, and
         // record `any_already_cleared` across slots 1..3 so a failed `DEVICE` W1C
         // retry never triggers the slot-0 fallback to overwrite an unselected slot 0.
-        if m == PPBDMA_METHOD_CLEAR_NOP {
+        if m == PPBDMA_METHOD_NOP {
             if d != 0 {
                 clear_mask |= 1u8 << slot;
             } else {
@@ -791,7 +786,7 @@ pub fn select_pbdma_device_clear_mask(
 
 /// Services all 4 `NV_PPBDMA_METHOD0..3` slots for `pbdma` matching stock 580
 /// `_nv028256rm` + `_nv027742rm` (`pbdmaClearMethod`): overwrites each valid
-/// SW/SET_OBJECT slot with `PPBDMA_METHOD_CLEAR_NOP` (`0x8040_0008`) and zeros
+/// SW/SET_OBJECT slot with `PPBDMA_METHOD_NOP` (`0x8040_0008`) and zeros
 /// `PPBDMA_DATA<slot>`. Returns `Ok(false)` when any slot reads `u32::MAX` so
 /// the caller leaves `PPBDMA_INTR_0_DEVICE` (`0x0080_0000`) unacknowledged.
 pub fn service_pbdma_device_methods(
@@ -813,13 +808,13 @@ pub fn service_pbdma_device_methods(
         return Ok(false);
     };
     // Clear selected slots in descending order (`3 -> 2 -> 1 -> 0`) and zero `DATA`
-    // before overwriting `METHOD` with `PPBDMA_METHOD_CLEAR_NOP`, so slot 0 only becomes
-    // `PPBDMA_METHOD_CLEAR_NOP` once all higher selected slots are complete.
+    // before overwriting `METHOD` with `PPBDMA_METHOD_NOP`, so slot 0 only becomes
+    // `PPBDMA_METHOD_NOP` once all higher selected slots are complete.
     for slot in (0..PPBDMA_METHOD_SLOTS).rev() {
         if (clear_mask & (1u8 << slot)) != 0 {
             let m_reg = m_base + slot * PPBDMA_METHOD_SLOT_STRIDE;
             io.write32(m_reg + 4, 0)?;
-            io.write32(m_reg, PPBDMA_METHOD_CLEAR_NOP)?;
+            io.write32(m_reg, PPBDMA_METHOD_NOP)?;
         }
     }
     Ok(true)
@@ -828,6 +823,15 @@ pub fn service_pbdma_device_methods(
 pub const PPBDMA_INTR_0_BASE: u32 = 0x0004_0108;
 /// `NV_PPBDMA_INTR_0_DEVICE` (bit 23): SW-class method dispatch (non-fatal; handled as SW method).
 pub const PPBDMA_INTR_0_DEVICE: u32 = 0x0080_0000;
+/// `NV_PPBDMA_INTR_0_CLEAR_FAULTED_ERROR` (bit 20, GV100). On Pascal the bit is `XBARCONNECT`.
+const PPBDMA_INTR_0_CLEAR_FAULTED_ERROR: u32 = 0x0010_0000;
+/// `NV_PPBDMA_INTR_0_METHOD` (bit 21) and `NV_PPBDMA_INTR_0_SEMAPHORE` (bit 25): the host cannot
+/// execute the method in slot 0.
+const PPBDMA_INTR_0_METHOD_OR_SEMAPHORE: u32 = 0x0220_0000;
+/// `NV_PPBDMA_METHOD0(0)` (`0x0400c0`, stride `0x2000`). `NV_PPBDMA_DATA0` follows it.
+const PPBDMA_METHOD0_BASE: u32 = 0x0004_00c0;
+/// A valid host NOP: the word that stock writes over a method that failed (`_nv027740rm`).
+const PPBDMA_METHOD_NOP: u32 = 0x8040_0008;
 /// `NV_PPBDMA_CHANNEL(0)` (`0x040120`, stride `0x2000`, GV100 `dev_pbdma.ref`): bits `11:0` = active `CHID`.
 pub const PPBDMA_CHANNEL_BASE: u32 = 0x0004_0120;
 /// `NV_PPBDMA_INTR_1(0)` (`0x040148`, stride `0x2000`).
@@ -1234,11 +1238,39 @@ fn read_pbdma_faulting_ctx(io: &mut impl RegisterIo, p: u32) -> Result<u32, NvSt
     }
 }
 
+/// Replaces the method in slot 0 of PBDMA `p` with a NOP when `intr0` says that this method failed.
+///
+/// GV100 `dev_pbdma.ref`, `METHOD`: changing the method to a NOP and clearing the interrupt lets the
+/// PBDMA continue. Stock does this before it clears the interrupt: `_nv028254rm` for `METHOD` and
+/// `SEMAPHORE` on GM107 to GV100, only if it finds the channel (`has_channel`), and `_nv028215rm` for
+/// `CLEAR_FAULTED_ERROR` on GV100 only.
+fn drop_failed_pbdma_method(
+    io: &mut impl RegisterIo,
+    p: u32,
+    intr0: u32,
+    has_channel: bool,
+) -> Result<(), NvStatus> {
+    if crate::gpu::bar0_poll::is_pri_fault_word(intr0) {
+        return Ok(());
+    }
+    let failed = (has_channel && (intr0 & PPBDMA_INTR_0_METHOD_OR_SEMAPHORE) != 0)
+        || ((intr0 & PPBDMA_INTR_0_CLEAR_FAULTED_ERROR) != 0
+            && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0)?, 0).boot0_arch
+                == 0x140);
+    if failed {
+        let method = PPBDMA_METHOD0_BASE + p * PPBDMA_STRIDE;
+        io.write32(method, PPBDMA_METHOD_NOP)?;
+        io.write32(method + 4, 0)?;
+    }
+    Ok(())
+}
+
 /// Services one PBDMA's `NV_PPBDMA_INTR_0/1` registers, shared by both the IRQ
 /// `StormGuardedServicer` drain and the synchronous active-poll path (`clear_pfifo_pbdma_intrs`):
 /// - When `capture_fatal` is `true` and fatal bits (`i0 & !DEVICE` or `i1`) are pending,
 ///   enforces `sink.can_accept()` backpressure before clearing, captures the frozen channel
-///   context BEFORE W1C, and forwards Xid 32 to `sink` before propagating any clear write error.
+///   context BEFORE W1C, replaces failed slot-0 methods with NOP (`drop_failed_pbdma_method`),
+///   and forwards Xid 32 to `sink` before propagating any clear write error.
 /// - Benign `PPBDMA_INTR_0_DEVICE` SW-method interrupts always run `service_pbdma_device_methods`
 ///   independently of fatal-record capacity.
 pub fn service_pbdma_intr_with_sink(
@@ -1310,11 +1342,12 @@ pub fn service_pbdma_intr_with_sink(
     if i0_clear != 0 || valid_i1 != 0 {
         outcome.pbdma_id_mask |= 1u32 << p;
     }
-    let mut w_err: Option<NvStatus> = None;
+    let mut w_err: Option<NvStatus> =
+        drop_failed_pbdma_method(io, p, i0_clear, pbdma_ctx != 0).err();
     if i0_clear != 0 {
         outcome.pbdma_intr0 |= i0_clear;
         if let Err(e) = io.write32(reg0, i0_clear) {
-            w_err = Some(e);
+            w_err.get_or_insert(e);
         }
     }
     if valid_i1 != 0 {
@@ -3776,6 +3809,126 @@ mod tests {
     }
 
     #[test]
+    fn pbdma_method_error_drops_the_failed_method_before_the_interrupt() {
+        const PBDMA: u32 = 0x4000; // PBDMA 2
+        const METHOD: u32 = 0x400c0 + PBDMA;
+        const DATA: u32 = 0x400c4 + PBDMA;
+        const INTR_0: u32 = 0x40108 + PBDMA;
+        /// `INTR_0` stays pending until slot 0 holds the NOP, if `method_error`.
+        struct MethodGpu {
+            boot0: u32,
+            intr0: u32,
+            method_error: bool,
+            inst: u32,
+            method: u32,
+            en0: u32,
+            writes: std::vec::Vec<(u32, u32)>,
+        }
+        impl RegisterIo for MethodGpu {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                let pending = self.intr0 != 0;
+                Ok(match offset {
+                    PMC_BOOT_0 => self.boot0,
+                    PMC_INTR_0 if pending => PMC_BIT_PFIFO,
+                    PMC_INTR_EN_0 => self.en0,
+                    PFIFO_INTR_0 if pending => PFIFO_INTR_0_PBDMA_INTR,
+                    PFIFO_INTR_PBDMA_ID if pending => 1 << 2,
+                    METHOD => self.method,
+                    0x2798 => self.inst, // NV_PFIFO_PBDMA_STATUS_INST(2)
+                    INTR_0 => self.intr0,
+                    _ => 0,
+                })
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                match offset {
+                    PMC_INTR_EN_SET_0 => self.en0 |= value,
+                    PMC_INTR_EN_CLEAR_0 => self.en0 &= !value,
+                    METHOD => self.method = value,
+                    INTR_0 if !self.method_error || self.method == 0x8040_0008 => {
+                        self.intr0 &= !value;
+                    }
+                    _ => {}
+                }
+                if (0x40000..0x60000).contains(&offset) {
+                    self.writes.push((offset, value));
+                }
+                Ok(())
+            }
+        }
+        struct Sink(bool, u32);
+        impl FatalFaultSink for Sink {
+            fn can_accept(&mut self) -> bool {
+                self.0
+            }
+            fn record(&mut self, _summary: PgraphExceptionSummary, xid_code: u32) {
+                assert_eq!(xid_code, XID_PBDMA_ERROR);
+                self.1 += 1;
+            }
+        }
+        let run = |boot0, intr0, method_error, inst, room| {
+            let mut gpu = MethodGpu {
+                boot0,
+                intr0,
+                method_error,
+                inst,
+                method: 0xa001_0010,
+                en0: PMC_BIT_PFIFO,
+                writes: std::vec::Vec::new(),
+            };
+            let mut sink = Sink(room, 0);
+            let mut out = ServiceOutcome::default();
+            StormGuardedServicer::new(PMC_BIT_PFIFO)
+                .thread_service_into_with_sink(&mut gpu, &mut out, &mut sink)
+                .unwrap();
+            (gpu.writes, sink.1, out.stuck_mask)
+        };
+        const GV100: u32 = 0x1400_00a1;
+        const GP104: u32 = 0x1340_00a1;
+        const INST: u32 = 0x8000_0abc;
+        // Stock's writes for each interrupt bit: `_nv027740rm`, then `_nv028346rm`.
+        for (boot0, bit) in [
+            (GV100, 0x0010_0000),
+            (GV100, 0x0020_0000),
+            (GV100, 0x0200_0000),
+            (GP104, 0x0020_0000),
+            (GP104, 0x0200_0000),
+        ] {
+            let (writes, xids, stuck) = run(boot0, bit, true, INST, true);
+            let stock = [(METHOD, 0x8040_0008), (DATA, 0), (INTR_0, bit)];
+            assert_eq!(writes, stock, "{boot0:#x} {bit:#x}");
+            assert_eq!((xids, stuck), (1, 0), "{boot0:#x} {bit:#x}");
+        }
+        // Stock leaves slot 0 alone for the other non-DEVICE bits, and bit 20 is another error on Pascal.
+        for (boot0, bit) in [(GV100, 0x8), (GP104, 0x0010_0000)] {
+            let (writes, _, _) = run(boot0, bit, false, INST, true);
+            assert_eq!(writes, [(INTR_0, bit)], "{boot0:#x} {bit:#x}");
+        }
+        // `PPBDMA_INTR_0_DEVICE` (bit 23) services SW methods via `service_pbdma_device_methods`,
+        // zeroing DATA before writing `PPBDMA_METHOD_NOP` and W1C-clearing `INTR_0`.
+        assert_eq!(
+            run(GV100, PPBDMA_INTR_0_DEVICE, false, INST, true).0,
+            [
+                (DATA, 0),
+                (METHOD, 0x8040_0008),
+                (INTR_0, PPBDMA_INTR_0_DEVICE)
+            ]
+        );
+        // No channel: stock drops the method for bit 20 only.
+        for bit in [0x0020_0000, 0x0200_0000] {
+            assert_eq!(run(GV100, bit, false, 0, true).0, [(INTR_0, bit)]);
+        }
+        let dropped = [(METHOD, 0x8040_0008), (DATA, 0), (INTR_0, 0x0010_0000)];
+        assert_eq!(run(GV100, 0x0010_0000, true, 0, true).0, dropped);
+        // A PRI-fault `INTR_0` read (`0xbad*`) says nothing about the method and must neither
+        // touch slot 0 nor echo the fault word back as a W1C mask.
+        let (writes, _, stuck) = run(GV100, 0xbad0_0100, false, INST, true);
+        assert!(writes.is_empty());
+        assert_eq!(stuck, PMC_BIT_PFIFO);
+        // No room to record the fault: everything stays as it is for the next pass.
+        assert!(run(GV100, 0x0020_0000, true, INST, false).0.is_empty());
+    }
+
+    #[test]
     fn pbdma_fatal_resolves_channel_fallback_and_skips_stale_chsw_load_tsg() {
         // 1. ID_TYPE == CHID -> NV_PCCSR_CHANNEL_INST(chid)
         let mut gpu = FakeGpu::new();
@@ -4104,7 +4257,7 @@ mod tests {
         assert_eq!(gpu.get(PPBDMA_INTR_0_BASE) & PPBDMA_INTR_0_DEVICE, 0);
         for slot in 0..PPBDMA_METHOD_SLOTS {
             let base = PPBDMA_METHOD0_BASE + slot * PPBDMA_METHOD_SLOT_STRIDE;
-            assert_eq!(gpu.get(base), PPBDMA_METHOD_CLEAR_NOP, "slot {slot} method");
+            assert_eq!(gpu.get(base), PPBDMA_METHOD_NOP, "slot {slot} method");
             assert_eq!(gpu.get(base + 4), 0, "slot {slot} data");
         }
         // The rollup cleared, so the drain is verified and no source is quarantined.
@@ -4190,7 +4343,7 @@ mod tests {
         assert_eq!(
             io.inner
                 .get(PPBDMA_METHOD0_BASE + 3 * PPBDMA_METHOD_SLOT_STRIDE),
-            PPBDMA_METHOD_CLEAR_NOP
+            PPBDMA_METHOD_NOP
         );
         assert_eq!(
             io.inner
@@ -4203,11 +4356,11 @@ mod tests {
                 .get(PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE),
             0x8005_0100
         );
-        // Also inject a half-written `(PPBDMA_METHOD_CLEAR_NOP, non-zero DATA)` in slot 2
+        // Also inject a half-written `(PPBDMA_METHOD_NOP, non-zero DATA)` in slot 2
         // to verify retry finishes slot 2's DATA as well as slots 1 and 0.
         io.inner.set(
             PPBDMA_METHOD0_BASE + 2 * PPBDMA_METHOD_SLOT_STRIDE,
-            PPBDMA_METHOD_CLEAR_NOP,
+            PPBDMA_METHOD_NOP,
         );
         io.inner.set(
             PPBDMA_METHOD0_BASE + 2 * PPBDMA_METHOD_SLOT_STRIDE + 4,
@@ -4216,11 +4369,7 @@ mod tests {
         assert_eq!(service_pbdma_device_methods(&mut io, 0), Ok(true));
         for slot in 0..PPBDMA_METHOD_SLOTS {
             let reg = PPBDMA_METHOD0_BASE + slot * PPBDMA_METHOD_SLOT_STRIDE;
-            assert_eq!(
-                io.inner.get(reg),
-                PPBDMA_METHOD_CLEAR_NOP,
-                "slot {slot} method"
-            );
+            assert_eq!(io.inner.get(reg), PPBDMA_METHOD_NOP, "slot {slot} method");
             assert_eq!(io.inner.get(reg + 4), 0, "slot {slot} data");
         }
     }
@@ -4273,7 +4422,7 @@ mod tests {
         assert_eq!(
             io.inner
                 .get(PPBDMA_METHOD0_BASE + PPBDMA_METHOD_SLOT_STRIDE),
-            PPBDMA_METHOD_CLEAR_NOP
+            PPBDMA_METHOD_NOP
         );
         assert_eq!(
             io.inner.get(PPBDMA_INTR_0_BASE) & PPBDMA_INTR_0_DEVICE,
@@ -4637,7 +4786,7 @@ mod tests {
 
         let mut svc = StormGuardedServicer::new(PMC_BIT_PFIFO);
         assert_eq!(svc.drain_masked(&mut io), Err(NvStatus(0x40)));
-        assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE), PPBDMA_METHOD_CLEAR_NOP);
+        assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE), PPBDMA_METHOD_NOP);
         assert_eq!(io.inner.get(PPBDMA_METHOD0_BASE + 4), 0);
         assert_eq!(
             io.inner
@@ -4810,7 +4959,7 @@ mod tests {
             svc.stuck_mask, 0,
             "deferred fatal must not quarantine PFIFO"
         );
-        assert_eq!(gpu.get(PPBDMA_METHOD0_BASE), PPBDMA_METHOD_CLEAR_NOP);
+        assert_eq!(gpu.get(PPBDMA_METHOD0_BASE), PPBDMA_METHOD_NOP);
         assert_eq!(gpu.get(PPBDMA_METHOD0_BASE + 4), 0);
         assert_eq!(
             gpu.get(PPBDMA_INTR_0_BASE),

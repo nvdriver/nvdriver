@@ -233,12 +233,13 @@ extern int nv_rs_nvkms_validate_flip_580(u64 address, u32 size, u32 device_handl
                                          u64 p_flip_head, u32 num_flip_heads);
 extern int nv_rs_nvkms_event_interest_ok(u64 address, u32 size, u32 mask);
 extern int nv_rs_nvkms_perm_grant(u64 owner_file_id, u32 owner_device_handle, u32 rm_device_id,
-                                  u64 grant_file_id, u32 perm_type, const u8 *payload);
+                                  u64 grant_file_id, u32 perm_type, const u8 *payload,
+                                  u8 from_sub_owner);
 extern int nv_rs_nvkms_perm_grant_rm_dev(u64 grant_file_id, u32 *out_rm_device_id);
 extern int nv_rs_nvkms_perm_acquire(u64 acquirer_file_id, u32 acquirer_device_handle,
                                     u32 acquirer_rm_device_id, u64 grant_file_id,
                                     u32 *out_perm_type, u8 *out_payload, u64 *out_pending_token);
-extern void nv_rs_nvkms_perm_commit(u64 grant_file_id, u64 pending_token);
+extern int nv_rs_nvkms_perm_commit(u64 grant_file_id, u64 pending_token);
 extern void nv_rs_nvkms_perm_rollback(u64 acquirer_file_id, u32 acquirer_device_handle,
                                       u64 grant_file_id, u64 pending_token);
 extern int nv_rs_nvkms_perm_revoke_expl(u64 owner_file_id, u32 rm_device_id, u32 perm_type,
@@ -246,6 +247,8 @@ extern int nv_rs_nvkms_perm_revoke_expl(u64 owner_file_id, u32 rm_device_id, u32
 extern int nv_rs_nvkms_perm_revoke(u64 owner_file_id, u32 rm_device_id,
                                    u32 type_mask, u32 dpy_mask);
 extern u8 nv_rs_nvkms_perm_has(u64 file_id, u32 rm_device_id, u32 perm_type);
+extern u8 nv_rs_nvkms_perm_has_head(u64 file_id, u32 rm_device_id, u32 disp_idx, u32 head,
+                                    u32 head_dpy_mask, u8 required_layers);
 extern int nv_rs_nvkms_fifo_register(u64 file_id, u32 device_handle, u32 surface_handle,
                                      u32 *out_fifo_handle);
 extern int nv_rs_nvkms_fifo_unregister(u64 file_id, u32 device_handle, u32 fifo_handle);
@@ -643,7 +646,7 @@ void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
 void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id, u32 h_client);
 
-/* Scanout sysmem backings a retained session still held when the modeset module unloaded.  The
+/* Scanout backings a retained session still held when the modeset module unloaded.  The
  * firmware may still read them through the ctxdma whose free was refused, so they follow the parked
  * buffers' rule exactly: released on a confirmed free of their client or on the stop verdict of
  * their GPU, never otherwise.  Under `nv_rs_retained_dma_lock`. */
@@ -652,13 +655,15 @@ static LIST_HEAD(nv_rs_retained_sysmem_list);
 void nv_rs_rmapi_os_release_kms_pages(u64 token);
 
 /* The release the modeset module would have run (kms_release_retained_mem_list), in its order: the
- * DMA mapping first, then the page references, then the RM page pin.  `release_pin` is false only
- * at nvidia_rs exit, where the RM node is already down and has destroyed every allocation, the one
- * the pin held included, so the token no longer names anything. */
+ * video memory and the DMA mapping first, then the page references, then the RM page pin.
+ * `release_pin` is false only at nvidia_rs exit, where the RM node is already down and has destroyed
+ * every allocation, the one the pin held included, so neither token names anything any more. */
 static void nv_rs_sysmem_park_release(struct nv_rs_modeset_sysmem_park *p, bool release_pin)
 {
 	u32 i;
 
+	if (release_pin && p->vram_token)
+		nv_rs_modeset_vram_free(p->gpu_id, p->vram_token);
 	if (p->sgt) {
 		dma_unmap_sgtable(p->dma_dev, p->sgt, DMA_TO_DEVICE, 0);
 		sg_free_table(p->sgt);
@@ -1070,6 +1075,7 @@ EXPORT_SYMBOL(nv_rs_nvkms_perm_rollback);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_revoke_expl);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_revoke);
 EXPORT_SYMBOL(nv_rs_nvkms_perm_has);
+EXPORT_SYMBOL(nv_rs_nvkms_perm_has_head);
 EXPORT_SYMBOL(nv_rs_nvkms_fifo_register);
 EXPORT_SYMBOL(nv_rs_nvkms_fifo_unregister);
 EXPORT_SYMBOL(nv_rs_nvkms_sg_alloc);
