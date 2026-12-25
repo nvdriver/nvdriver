@@ -42,8 +42,8 @@ pub const NAFLL_LOCKED_MASK: u32 = 0x0001_0001;
 pub const NAFLL_SW_OVERRIDE_NDIV: u32 = 0x0000_000c; // bits [3:2] = 0b11
 pub const NAFLL_NDIV_MASK: u32 = 0x0000_1ff0; // bits [12:4]
 
-/// Target P0 NDIVs (`MHz = ndiv * 7.5`): XBAR=1380.0, NVD=1350.0, SYS=1410.0, GPC=1425.0 MHz.
-/// Fixed values in open loop, stock divergence SD-200: stock runs the fabric at 95, 90 and 93 % of the GPC clock.
+/// Highest P0 NDIVs (`MHz = ndiv * 7.5`): XBAR=1380.0, NVD=1350.0, SYS=1410.0 MHz. Below them the three
+/// clocks follow the GPC clock as in stock ([`fabric_ndiv_for_gpc`]). All run in open loop, stock divergence SD-200.
 pub const P0_XBAR_NDIV: u16 = 184; // 1380.0 MHz (matches 1107 MHz HBM2 + NVLink)
 pub const P0_NVD_NDIV: u16 = 180; // 1350.0 MHz
 pub const P0_SYS_NDIV: u16 = 188; // 1410.0 MHz (FE/SKED/CWD command processor)
@@ -890,6 +890,13 @@ impl BoardClockCal {
         ratios: [0; 3],
     };
 
+    /// XBAR, NVD and SYS at 95, 90 and 93 % of the GPC clock: the figures of the VBIOS clock program of the
+    /// three GV100 boards that were read, and what stock runs on them.
+    const P0_FABRIC: Self = Self {
+        ratios: [95, 90, 93],
+        ..Self::STANDARD
+    };
+
     #[inline]
     const fn scale_fabric_from_master_mhz(
         self,
@@ -977,6 +984,22 @@ impl BoardClockCal {
     pub const fn clock_targets(self, requested: u16, uv: Option<u32>) -> Option<[u16; 4]> {
         self.clock_targets_capped(requested, uv, u16::MAX)
     }
+}
+
+/// XBAR, NVD and SYS for a GPC clock. All four share one rail and one V/F curve, so a rail chosen for the GPC
+/// clock alone is too low for a faster fabric. Not below [`MIN_SAFE_GPC_NDIV`], the boot clock of all four.
+fn fabric_ndiv_for_gpc(gpc_ndiv: u16) -> [u16; 3] {
+    let master_mhz = ndiv_to_1x_mhz(gpc_ndiv);
+    let [xbar, nvd, sys, _] =
+        BoardClockCal::P0_FABRIC.scale_fabric_from_master_mhz(gpc_ndiv, master_mhz, u16::MAX);
+    [xbar, nvd, sys].map(|ndiv| ndiv.max(MIN_SAFE_GPC_NDIV))
+}
+
+/// P0 targets in [`NAFLLS`] order on a rail that allows `rail_cap`.
+fn p0_targets(target_gpc: u16, rail_cap: u16) -> [u16; 4] {
+    let gpc = target_gpc.min(rail_cap);
+    let [xbar, nvd, sys] = fabric_ndiv_for_gpc(gpc);
+    [xbar, nvd, sys, gpc]
 }
 
 fn live_rail_supports_ndiv<R: RegisterIo>(regs: &mut R, target_ndiv: u16) -> bool {
@@ -1121,12 +1144,23 @@ fn locked_ndivs<R: RegisterIo>(regs: &mut R) -> Result<[u16; 4], u32> {
     Ok(ndivs)
 }
 
-fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
+/// Ramps the GPC with XBAR, NVD and SYS. Returns the GPC NDIV and whether all four arrived.
+/// The three go down before the GPC: after a failure the GPC NDIV still differs, and the next tick tries again
+/// before it lowers the rail.
+fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     from: u16,
     to: u16,
     delay_us: &mut D,
 ) -> (u16, bool) {
+    let Ok(ndivs) = locked_ndivs(regs) else {
+        return (from, false);
+    };
+    let [xbar, nvd, sys] = fabric_ndiv_for_gpc(to);
+    let fabric_at = |gpc| [xbar, nvd, sys, gpc];
+    if to < from && !ramp_naflls(regs, ndivs, fabric_at(ndivs[3]), delay_us) {
+        return (from, false);
+    }
     let mut cur = from;
     while cur != to {
         let next = if cur < to {
@@ -1140,7 +1174,11 @@ fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
         cur = next;
         delay_us(RAMP_DELAY_US);
     }
-    (cur, true)
+    let arrived = to <= from || {
+        let [x, n, s, _] = ndivs;
+        ramp_naflls(regs, [x, n, s, to], fabric_at(to), delay_us)
+    };
+    (cur, arrived)
 }
 
 /// Raises GV100 voltage and smoothly ramps XBAR/NVD/SYS/GPC NAFLLs to P0 boost.
@@ -1204,21 +1242,12 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
     // currently active NAFLLs (e.g. a live downclock retune), ramp those domains
     // DOWN first so a subsequent post-settle/rollback failure can never leave a
     // high clock running on a lowered voltage rail.
-    let (pre_xbar, pre_nvd, pre_sys, pre_gpc) = match classify_boot_rail_cap(P0_VID_PERIOD, duty) {
-        RailCap::Nominal => (P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, target_gpc_ndiv),
-        RailCap::Derated(cap) => (
-            P0_XBAR_NDIV.min(cap),
-            P0_NVD_NDIV.min(cap),
-            P0_SYS_NDIV.min(cap),
-            target_gpc_ndiv.min(cap),
-        ),
-        RailCap::Unknown => (
-            MIN_SAFE_GPC_NDIV,
-            MIN_SAFE_GPC_NDIV,
-            MIN_SAFE_GPC_NDIV,
-            MIN_SAFE_GPC_NDIV,
-        ),
+    let pre_cap = match classify_boot_rail_cap(P0_VID_PERIOD, duty) {
+        RailCap::Nominal => u16::MAX,
+        RailCap::Derated(cap) => cap,
+        RailCap::Unknown => MIN_SAFE_GPC_NDIV,
     };
+    let [pre_xbar, pre_nvd, pre_sys, pre_gpc] = p0_targets(target_gpc_ndiv, pre_cap);
     let safe_down_targets = [
         orig_ndiv[0].min(pre_xbar).min(fabric_cap),
         orig_ndiv[1].min(pre_nvd).min(fabric_cap),
@@ -1254,24 +1283,17 @@ pub fn boost_gv100_p0_capped<R: RegisterIo, D: FnMut(u32)>(
     // a bus error or carries an invalid duty/period (`RailCap::Unknown`).
     let live_pwm0 = rd(regs, VID0_PWM_0);
     let live_pwm1 = rd(regs, VID0_PWM_1);
-    let (eff_xbar, eff_nvd, eff_sys, eff_gpc) = match classify_boot_rail_cap(live_pwm0, live_pwm1) {
-        RailCap::Nominal => (P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV, target_gpc_ndiv),
-        RailCap::Derated(cap) => (
-            P0_XBAR_NDIV.min(cap),
-            P0_NVD_NDIV.min(cap),
-            P0_SYS_NDIV.min(cap),
-            target_gpc_ndiv.min(cap),
-        ),
+    let live_cap = match classify_boot_rail_cap(live_pwm0, live_pwm1) {
+        RailCap::Nominal => u16::MAX,
+        RailCap::Derated(cap) => cap,
         RailCap::Unknown => {
             let _ = write_vid_pwm(regs, vid_pwm0, vid_pwm1, &mut delay_us);
             return P0BoostStatus::NafllNotReady(VID0_PWM_1);
         }
     };
-    let (eff_xbar, eff_nvd, eff_sys) = (
-        eff_xbar.min(fabric_cap),
-        eff_nvd.min(fabric_cap),
-        eff_sys.min(fabric_cap),
-    );
+    let [eff_xbar, eff_nvd, eff_sys, eff_gpc] = p0_targets(target_gpc_ndiv, live_cap);
+    let [eff_xbar, eff_nvd, eff_sys] =
+        [eff_xbar, eff_nvd, eff_sys].map(|ndiv| ndiv.min(fabric_cap));
 
     let saved = SavedP0State {
         vid_pwm0,
@@ -1459,7 +1481,8 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
                 }
             }
         }
-        let (reached, ok) = ramp_single_gpc(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
+        let (reached, ok) =
+            ramp_gpc_with_fabric(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
         state.cur_gpc_ndiv = reached;
         if !ok {
             return None;
@@ -1467,7 +1490,8 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     } else if next_ndiv < state.cur_gpc_ndiv {
         // Lowering clock: ramp clock DOWN first; only lower voltage once the
         // clock ramp completed cleanly so GPC is never undervolted.
-        let (reached, ok) = ramp_single_gpc(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
+        let (reached, ok) =
+            ramp_gpc_with_fabric(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
         state.cur_gpc_ndiv = reached;
         if !ok {
             return None;
@@ -1722,6 +1746,7 @@ mod tests {
     use nv_rs_abi::NvStatus;
     extern crate std;
     use std::collections::BTreeMap;
+    use std::vec::Vec;
 
     struct MockGv100 {
         regs: BTreeMap<u32, u32>,
@@ -1878,9 +1903,9 @@ mod tests {
                     "{rail_uv} from {start}"
                 );
             }
-            // Once the PMU has answered there is no cap, and the fabric goes up again.
-            let confirmed = fabric_after_boost(rail_uv, MIN_SAFE_GPC_NDIV, u16::MAX);
-            assert!(confirmed[..3].iter().all(|&ndiv| ndiv > MIN_SAFE_GPC_NDIV));
+            // Once the PMU has answered there is no cap, and the fabric still follows the GPC.
+            let confirmed = fabric_after_boost(rail_uv, 106, u16::MAX);
+            assert_eq!(confirmed, [MIN_SAFE_GPC_NDIV; 4]);
         }
         assert_eq!(fallback_fabric_cap(MIN_SAFE_GPC_NDIV + 1), u16::MAX);
     }
@@ -2883,7 +2908,7 @@ mod tests {
             } => {
                 assert_eq!(gpc_from_khz, 555_000);
                 assert_eq!(gpc_to_khz, 1_425_000);
-                assert_eq!(xbar_to_khz, 1_380_000);
+                assert_eq!(xbar_to_khz, 1_350_000);
                 saved
             }
             other => panic!("unexpected: {:?}", other),
@@ -2896,7 +2921,7 @@ mod tests {
         );
         assert_eq!(
             (rd(&mut gpu, NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
-            184
+            180
         );
 
         // Cool (40 C): no change
@@ -3259,7 +3284,7 @@ mod tests {
         }
 
         // 1) Quadro GV100 lowest observed bin (`0x3b` = 59, 668.75 mV): all 4 NAFLL domains
-        //    (`XBAR`, `NVD`, `SYS`, `GPC`) must clamp to 124 (930.0 MHz), never 184/180/188/172!
+        //    must clamp: `GPC` to 124 (930.0 MHz), and `XBAR`, `NVD`, `SYS` follow it.
         let mut q = PrivLockedVidGv100 {
             inner: MockGv100::new(BOOT0_GV100),
         };
@@ -3279,7 +3304,7 @@ mod tests {
                     ..
                 } => {
                     assert_eq!(gpc_to_khz, ndiv_to_khz(124));
-                    assert_eq!(xbar_to_khz, ndiv_to_khz(124));
+                    assert_eq!(xbar_to_khz, ndiv_to_khz(117));
                     let eff_ndiv = saved.cur_gpc_ndiv;
                     boosted_saved = Some(saved);
                     Some(eff_ndiv)
@@ -3291,18 +3316,18 @@ mod tests {
             (step.target, step.applied, step.report_clamp),
             (124, 124, true)
         );
-        for &base in &NAFLLS {
+        for (base, ndiv) in NAFLLS.into_iter().zip([117, 111, 115, 124]) {
             assert_eq!(
                 (rd(&mut q, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
-                124,
-                "NAFLL {base:#x} must be capped to 124 at duty=0x3b"
+                ndiv,
+                "NAFLL {base:#x} must be capped at duty=0x3b"
             );
         }
         assert_eq!(rd(&mut q, LDIV_0), P0_LDIV_VAL);
         assert_eq!(rd(&mut q, LDIV_1), P0_LDIV_VAL);
 
         // Even if a caller directly asks `boost_gv100_p0` for 172 (e.g. bypassing retune),
-        // hardware readback defense-in-depth still clamps all four domains to 124.
+        // hardware readback defense-in-depth still clamps the GPC to 124.
         let P0BoostStatus::Boosted {
             saved: mut saved_q,
             gpc_to_khz,
@@ -3313,7 +3338,7 @@ mod tests {
             panic!("expected boost");
         };
         assert_eq!(gpc_to_khz, ndiv_to_khz(124));
-        assert_eq!(xbar_to_khz, ndiv_to_khz(124));
+        assert_eq!(xbar_to_khz, ndiv_to_khz(117));
         assert_eq!(saved_q.max_gpc_ndiv, 124);
         assert_eq!(saved_q.cur_gpc_ndiv, 124);
         // Thermal guard never pushes GPC above the capped max_gpc_ndiv.
@@ -3334,8 +3359,8 @@ mod tests {
         assert_eq!(rd(&mut q, LDIV_0), 0x8710_0001);
         assert_eq!(rd(&mut q, LDIV_1), 0x8710_0001);
 
-        // 2) Tesla V100 (`0x43` = 67, 718.75 mV) remains bit-identical:
-        //    XBAR=184, NVD=180, SYS=188, GPC=172.
+        // 2) Tesla V100 (`0x43` = 67, 718.75 mV) is not derated: GPC=172, and
+        //    XBAR=163, NVD=154, SYS=159 follow it.
         let mut v = PrivLockedVidGv100 {
             inner: MockGv100::new(BOOT0_GV100),
         };
@@ -3350,18 +3375,18 @@ mod tests {
             panic!("expected boost");
         };
         assert_eq!(gpc_to_khz, ndiv_to_khz(172));
-        assert_eq!(xbar_to_khz, ndiv_to_khz(184));
+        assert_eq!(xbar_to_khz, ndiv_to_khz(163));
         assert_eq!(
             (rd(&mut v, NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
-            184
+            163
         );
         assert_eq!(
             (rd(&mut v, NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
-            180
+            154
         );
         assert_eq!(
             (rd(&mut v, NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
-            188
+            159
         );
         assert_eq!(
             (rd(&mut v, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
@@ -3825,9 +3850,73 @@ mod tests {
         assert_eq!(rd(&mut gpu, VID0_PWM_1), 0x0000_0000);
     }
 
+    /// Requested NDIVs in [`NAFLLS`] order.
+    fn requested(gpu: &mut MockGv100) -> [u32; 4] {
+        NAFLLS.map(|base| (rd(gpu, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff)
+    }
+
+    #[test]
+    fn fabric_follows_the_gpc_clock() {
+        // The 1x MHz arithmetic of stock: 1290 -> 1225, 1161, 1199 MHz -> 163, 154, 159.
+        assert_eq!(fabric_ndiv_for_gpc(172), [163, 154, 159]);
+        for gpc in MIN_SAFE_GPC_NDIV..=MAX_SAFE_GPC_NDIV {
+            let max = [P0_XBAR_NDIV, P0_NVD_NDIV, P0_SYS_NDIV].map(|max| max.min(gpc));
+            for (ndiv, max) in fabric_ndiv_for_gpc(gpc).into_iter().zip(max) {
+                assert!((MIN_SAFE_GPC_NDIV..=max).contains(&ndiv), "GPC {gpc}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_thermal_step_takes_the_fabric_down_before_the_gpc_and_up_after_it() {
+        // The writes so far, and a register that refuses them.
+        struct Written(MockGv100, Vec<u32>, u32);
+        impl RegisterIo for Written {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.1.push(offset);
+                if offset == self.2 {
+                    return Err(NvStatus(0x40));
+                }
+                self.0.write32(offset, value)
+            }
+        }
+        let full = [163, 154, 159, 172];
+        let mut gpu = Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0);
+        let P0BoostStatus::Boosted { mut saved, .. } = boost_gv100_p0(&mut gpu, 172, |_| {}) else {
+            panic!("expected boost");
+        };
+        assert_eq!(requested(&mut gpu.0), full);
+        // SYS does not go down: the GPC clock and the rail stay. The next tick, in the loop, does all of it.
+        gpu.2 = NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ;
+        gpu.0.regs.insert(THERM_TEMP_C, 82);
+        assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_none());
+        let gpc = requested(&mut gpu.0)[3];
+        assert_eq!((gpc, rd(&mut gpu, VID0_PWM_1) & 0xff), (172, 71));
+        gpu.2 = 0;
+        for (temp, ndivs, fabric_first) in [(82, [152, 144, 148, 160], true), (68, full, false)] {
+            gpu.0.regs.insert(THERM_TEMP_C, temp);
+            gpu.1.clear();
+            assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_some());
+            assert_eq!(requested(&mut gpu.0), ndivs, "{temp} C");
+            // The clock requests in the order of their writes: true for XBAR, NVD and SYS, false for the GPC.
+            let mut order: Vec<bool> = Vec::new();
+            for offset in &gpu.1 {
+                let nafll = NAFLLS
+                    .iter()
+                    .position(|base| base + NAFLL_OFF_SW_FREQ_REQ == *offset);
+                order.extend(nafll.map(|i| i < 3));
+            }
+            order.dedup();
+            assert_eq!(order, [fabric_first, !fabric_first], "{temp} C");
+        }
+    }
+
     #[test]
     fn dirty_retune_restores_all_four_fabric_domains_after_failed_pre_voltage_ramp() {
-        // 1) Start boosted at NDIV 172 (XBAR=184, NVD=180, SYS=188, GPC=172, duty=71).
+        // 1) Start boosted at NDIV 172 (XBAR=163, NVD=154, SYS=159, GPC=172, duty=71).
         struct FailAfterSettle<'a> {
             inner: MockGv100,
             fail: &'a core::cell::Cell<bool>,
@@ -3860,7 +3949,7 @@ mod tests {
         let mut boost_dirty = false;
         let mut notice = P0GpcClampNotice::new();
 
-        // 2) Live downclock to 124 lowers XBAR/NVD/SYS to 142 and GPC to 124 before writing
+        // 2) Live downclock to 124 lowers GPC to 124 and XBAR to 117 before writing
         //    duty 62, then fails on post-settle + rollback bus error.
         let mut failed_down = false;
         let step1 = notice.retune_with_cap_dirty(
@@ -3892,12 +3981,12 @@ mod tests {
             .sync_after_failed_boost(&mut gpu);
         assert_eq!(
             (rd(&mut gpu, NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
-            142
+            117
         );
 
         // 3) Request returns to 172 (matching `applied_gpc_ndiv`) once VID reads recover.
         //    Because `boost_dirty` is true, `retune_with_cap_dirty` MUST re-issue
-        //    `boost_gv100_p0`, restoring XBAR=184, NVD=180, SYS=188, and GPC=172 while
+        //    `boost_gv100_p0`, restoring XBAR=163, NVD=154, SYS=159, and GPC=172 while
         //    keeping the original boot `orig_ndiv` snapshot intact.
         fail.set(false);
         let mut retry_saved = None;
@@ -3928,15 +4017,15 @@ mod tests {
         }
         assert_eq!(
             (rd(&mut gpu, NAFLL_XBAR + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
-            P0_XBAR_NDIV as u32
+            163
         );
         assert_eq!(
             (rd(&mut gpu, NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
-            P0_NVD_NDIV as u32
+            154
         );
         assert_eq!(
             (rd(&mut gpu, NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
-            P0_SYS_NDIV as u32
+            159
         );
         assert_eq!(
             (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff,
