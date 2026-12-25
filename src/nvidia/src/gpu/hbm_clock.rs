@@ -1190,15 +1190,21 @@ impl HbmSession {
     /// runtime teardown and its startup survey failed (`SurveyFailed`, `current_khz == 0`).
     /// Performs read-only survey checks; once the transient fault clears, populates
     /// `baseline`/`current_khz` while keeping writes inhibited (`RolledBack`) so the caller
-    /// can release any retained PFIFO pause.
+    /// can release any retained PFIFO pause. `PrechargeUnconfirmed` stays as it is and gets
+    /// no `baseline`, which the teardown would write back.
     pub fn resurvey_inherited_unknown(&mut self, io: &mut impl RegisterIo) -> bool {
-        if self.state != HbmSessionState::SurveyFailed || self.current_khz != 0 {
+        let precharge_unconfirmed = self.state == HbmSessionState::PrechargeUnconfirmed;
+        if !(precharge_unconfirmed || self.state == HbmSessionState::SurveyFailed)
+            || self.current_khz != 0
+        {
             return false;
         }
         match survey_gv100_hbm_checked_with_mask(io) {
             Ok((cur, enabled_mask)) => {
-                self.state = HbmSessionState::RolledBack;
-                self.baseline = Some(cur);
+                if !precharge_unconfirmed {
+                    self.state = HbmSessionState::RolledBack;
+                    self.baseline = Some(cur);
+                }
                 self.current_khz = cur.khz();
                 self.backoff.active_ndiv = cur.ndiv();
                 self.backoff.ceiling_ndiv = cur.ndiv();
@@ -3748,15 +3754,35 @@ mod tests {
         assert_eq!(sess.on_instability(&mut gpu, |_| {}), None);
         assert!(!sess.restore(&mut gpu, |_| {}));
         assert!(sess.is_clock_verified(false));
+        assert!(!sess.resurvey_inherited_unknown(&mut gpu));
         assert_eq!(gpu.writes, 0);
+    }
 
-        let mut swept = cmp_100_210_three_stack();
-        swept.fbio_fuse = 0;
-        let (mut sess, st) = HbmSession::begin(&mut swept, 0, |_| {});
+    /// The clock is unknown from the session before, the first survey fails and the precharge is not
+    /// confirmed: a later survey may still find the clock, but it must not bring the writes back.
+    #[test]
+    fn unconfirmed_precharge_leaves_the_read_only_recovery() {
+        let mut gpu = cmp_100_210_three_stack();
+        gpu.fbio_fuse = 0;
+        let (mut sess, st) = HbmSession::begin(&mut gpu, 0, |_| {});
         sess.refuse_unconfirmed_precharge();
         assert_eq!(sess.outcome(st), HbmOutcome::PrechargeUnconfirmed);
-        assert!(!sess.resurvey_inherited_unknown(&mut MockGv100::new(65)));
+        assert!(!sess.resurvey_inherited_unknown(&mut gpu));
+        assert!(sess.survey_fault.is_some());
+        assert!(!sess.is_clock_verified(true));
+
+        gpu.fbio_fuse = 0xf;
+        assert!(sess.resurvey_inherited_unknown(&mut gpu));
+        assert!(sess.is_clock_verified(true));
+        assert_eq!((sess.current_khz, sess.survey_fault), (877_500, None));
+        assert_eq!(sess.state, HbmSessionState::PrechargeUnconfirmed);
         assert_eq!(sess.baseline, None);
+        assert_eq!(sess.on_user_write(&mut gpu, 70, |_| {}), None);
+        assert_eq!(sess.on_user_request(&mut gpu, 70, |_| {}), None);
+        assert_eq!(sess.on_instability(&mut gpu, |_| {}), None);
+        assert!(!sess.restore(&mut gpu, |_| {}));
+        assert!(sess.is_clock_verified(true));
+        assert_eq!(gpu.writes, 0);
     }
 
     #[test]
