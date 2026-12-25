@@ -4513,6 +4513,33 @@ mod pm_verify_tests {
         assert!(guard.gp104_pmu_i2c_recovery().wpr_owned());
     }
 
+    /// If standalone PMU WPR1 unload started and could not confirm PMU halt + HS exit
+    /// (`pmu_unresolved == true`), `retire_stage1_wpr1(..., true)` must fail closed and
+    /// retain both obligations even when WPR1 reads unlocked.
+    #[test]
+    fn retire_stage1_wpr1_with_pmu_unresolved_fails_closed_even_when_wpr1_unlocked() {
+        let _pool = crate::rmapi_node::lock_test_engine_pool();
+        let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0x1000_0000, 0x1360_0000);
+        let lease = gpu.lease();
+        {
+            // SAFETY: test owns `lease` exclusively with no register lock held.
+            let guard = unsafe { lease.lock_register_io() }.expect("register lock");
+            let mut rec = guard.gp104_pmu_i2c_recovery();
+            rec.set_wpr_obligation(true);
+            rec.set_pmu_unresolved(true);
+            guard.set_gp104_pmu_i2c_recovery(rec);
+        }
+        assert_eq!(
+            crate::gp106_acr_boot::retire_stage1_wpr1(&lease, None, None, true),
+            Err(-5)
+        );
+        // SAFETY: test owns `lease` exclusively with no register lock held.
+        let guard = unsafe { lease.lock_register_io() }.expect("register lock");
+        let rec = guard.gp104_pmu_i2c_recovery();
+        assert!(rec.wpr_owned());
+        assert!(rec.pmu_unresolved());
+    }
+
     /// A Pascal start enables the replayable fault interrupt early. When it fails after that, no
     /// runtime stop follows, so it has to mask the interrupt again itself.
     #[test]

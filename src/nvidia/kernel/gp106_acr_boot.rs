@@ -1052,6 +1052,13 @@ fn upload_wpr_pair(
         let mut bus = Bus(guard);
         let _ = win.recover(&mut bus);
     }
+    if let Some(base) = win.pending_restore() {
+        let mut rec = guard.gp104_pmu_i2c_recovery();
+        if rec.pramin_restore().is_none() {
+            rec.set_pramin_restore(Some(base));
+            guard.set_gp104_pmu_i2c_recovery(rec);
+        }
+    }
     res
 }
 
@@ -1514,6 +1521,14 @@ fn run_pmu_hs_acr_unload(
 
     reset_falcon_engctl(guard, PMU_BASE, 10)?;
     guard.write(PMU_BASE + 0x10c, 0)?;
+    // Track standalone PMU execution before starting HS unload so any failure that
+    // cannot confirm PMU halt and HS exit keeps `pmu_unresolved` set, preventing
+    // fallback or next-open WPR1 descriptor checks from clearing recovery early.
+    {
+        let mut rec = guard.gp104_pmu_i2c_recovery();
+        rec.set_pmu_unresolved(true);
+        guard.set_gp104_pmu_i2c_recovery(rec);
+    }
     load_and_start_hs_falcon(guard, PMU_BASE, img_bytes, layout)?;
 
     let (_, _, _, halted) = {
@@ -1539,6 +1554,11 @@ fn run_pmu_hs_acr_unload(
         let mut io = LockedIo { guard };
         reset_falcon_engctl_if_hs_mode(&mut io, PMU_BASE, 10, pmu_sctl_res)
     };
+    if halted && pmu_hs_exit.is_ok() {
+        let mut rec = guard.gp104_pmu_i2c_recovery();
+        rec.set_pmu_unresolved(false);
+        guard.set_gp104_pmu_i2c_recovery(rec);
+    }
     let post_wpr1 = {
         let mut io = LockedIo { guard };
         read_wpr1_region_checked_io(&mut io).ok()
@@ -1693,7 +1713,8 @@ fn run_sec2_hs_acr(
     let sec2_sctl = sec2_sctl_res.unwrap_or(u32::MAX);
 
     let (wpr1, wpr2, wpr_verify) = {
-        let mut io = LockedIo { guard };
+        let mut raw_io = LockedIo { guard };
+        let mut io = PriCheckedIo(&mut raw_io);
         let r1 = acr_wpr_region::read_region(&mut io, 1).ok().and_then(Result::ok);
         let r2 = acr_wpr_region::read_region(&mut io, 2).ok().and_then(Result::ok);
         let st = gp106_acr_verify::check_regions(
@@ -2049,6 +2070,9 @@ pub(crate) fn unload_wpr1_with_fw(
     guard: &mut LockedGpuRegisters,
     fw: &Gp106Stage1Firmware,
 ) -> Result<bool, i32> {
+    if guard.gp104_pmu_i2c_recovery().pmu_unresolved() {
+        return Err(-16);
+    }
     let pre_wpr1 = {
         let mut io = LockedIo { guard };
         read_wpr1_region_checked_io(&mut io)?
@@ -2112,14 +2136,32 @@ pub(crate) fn retire_stage1_wpr1(
             return Err(err);
         }
     };
-    let already_unlocked = {
-        let mut io = LockedIo { guard: &mut guard };
-        read_wpr1_region_checked_io(&mut io)
-            .ok()
-            .is_some_and(is_wpr_unlocked)
+    let already_unlocked = !guard.gp104_pmu_i2c_recovery().pmu_unresolved()
+        && {
+            let mut io = LockedIo { guard: &mut guard };
+            read_wpr1_region_checked_io(&mut io)
+                .ok()
+                .is_some_and(is_wpr_unlocked)
+        };
+    let standalone_res = if already_unlocked {
+        Ok(true)
+    } else if let Some(fw) = gp106_fw {
+        unload_wpr1_with_fw(&mut guard, fw)
+    } else {
+        Ok(false)
     };
-    let mut unloaded = already_unlocked
-        || gp106_fw.is_some_and(|fw| matches!(unload_wpr1_with_fw(&mut guard, fw), Ok(true)));
+    if guard.gp104_pmu_i2c_recovery().pmu_unresolved() {
+        // Standalone PMU unloader started and was NOT confirmed stopped (halt + HS exit);
+        // never fall back to the packed helper (which accepts an unlocked descriptor
+        // without verifying prior PMU quiescence). Retain both obligations for next open.
+        let mut rec = guard.gp104_pmu_i2c_recovery();
+        rec.set_wpr_obligation(true);
+        rec.set_pmu_unresolved(true);
+        guard.set_gp104_pmu_i2c_recovery(rec);
+        drop(guard);
+        return Err(-5);
+    }
+    let mut unloaded = matches!(standalone_res, Ok(true));
     if unloaded {
         let mut rec = guard.gp104_pmu_i2c_recovery();
         rec.set_wpr_obligation(false);
@@ -2573,6 +2615,37 @@ mod tests {
             finalize_sec2_hs_acr_outcome(true, NvStatus::OK, NvStatus::OK, None),
             Ok(())
         );
+    }
+
+    #[test]
+    fn check_regions_under_pri_checked_io_rejects_badf_wpr2() {
+        // WPR1 valid (`start=0x17fc00000`, `end=0x17fdfffff`, `alloc=0x200000`, `write_mask=0xc`),
+        // but WPR2 start returns PRI fault `0xbadf_0000` while end/mask read 0.
+        // Unchecked `MockIo` would convert the reversed WPR2 bounds to `0..0` and accept it;
+        // `PriCheckedIo` must reject with `Err` instead.
+        let expect = WprExpectation {
+            primary: 0x1_7fc0_0000,
+            allocation_bytes: 0x20_0000,
+            write_mask: 0xc,
+        };
+        let reads = [
+            (WPR_INDEX_REG, (0x0017_fc00u32) << 4),
+            (WPR_INDEX_REG, (0x0017_fde0u32) << 4),
+            (WPR_INDEX_REG, 0xf << 4),
+            (WPR_INDEX_REG, 0xc << 4),
+            (WPR_INDEX_REG, 0xbadf_0000),
+            (WPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+        ];
+        let mut unchecked = MockIo::new(&reads);
+        assert_eq!(
+            gp106_acr_verify::check_regions(&mut unchecked, expect),
+            Ok(NvStatus::OK)
+        );
+        let mut raw = MockIo::new(&reads);
+        let mut checked = PriCheckedIo(&mut raw);
+        assert!(gp106_acr_verify::check_regions(&mut checked, expect).is_err());
     }
 
     #[test]

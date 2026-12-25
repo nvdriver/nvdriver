@@ -714,15 +714,22 @@ pub(crate) fn reconcile_recovery_with_gp106_fw(
             }
             Ok(Ok(_)) if owned_obligation => {
                 if let Some(fw) = gp106_fw {
-                    if matches!(
-                        crate::gp106_acr_boot::unload_wpr1_with_fw(&mut guard, fw),
-                        Ok(true)
-                    ) {
-                        rec.set_wpr_obligation(false);
-                        guard.set_gp104_pmu_i2c_recovery(rec);
-                        drop(guard);
-                        lease.release_gp104_recovery_if_clean();
-                        return Ok(());
+                    match crate::gp106_acr_boot::unload_wpr1_with_fw(&mut guard, fw) {
+                        Ok(true) => {
+                            let mut rec = guard.gp104_pmu_i2c_recovery();
+                            rec.set_wpr_obligation(false);
+                            guard.set_gp104_pmu_i2c_recovery(rec);
+                            drop(guard);
+                            lease.release_gp104_recovery_if_clean();
+                            return Ok(());
+                        }
+                        Err(err) if guard.gp104_pmu_i2c_recovery().pmu_unresolved() => {
+                            // Standalone PMU unloader started and was not confirmed stopped;
+                            // fail closed instead of falling back to packed unload so the next
+                            // start runs `reconcile_non_wpr_under_guard`'s PMU reset first.
+                            return Err(err);
+                        }
+                        _ => {}
                     }
                 }
                 let fuse = guard.read(flcn::REG_10AC08).unwrap_or(0);
