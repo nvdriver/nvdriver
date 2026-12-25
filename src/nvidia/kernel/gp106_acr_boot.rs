@@ -1219,13 +1219,13 @@ fn run_nvdec_vpr_scrubber(
     let app_code_sz = l[6] as usize;
 
     // Reset NVDEC through PMC_ENABLE bit 15 (`_nv028467rm` / `gp102_flcn_reset_eng`).
-    let pmc = guard.read(PMC_ENABLE)?;
-    guard.write(PMC_ENABLE, pmc & !PMC_ENABLE_NVDEC)?;
-    let _ = guard.read(PMC_ENABLE)?;
-    // SAFETY: bounded 5 us reset hold delay.
-    unsafe { nv_rs_os_busy_us(5) };
-    guard.write(PMC_ENABLE, pmc | PMC_ENABLE_NVDEC)?;
-    let _ = guard.read(PMC_ENABLE)?;
+    {
+        let mut io = LockedIo { guard };
+        pulse_nvdec_pmc_reset_io(&mut io, || {
+            // SAFETY: bounded 5 us reset hold delay.
+            unsafe { nv_rs_os_busy_us(5) };
+        })?;
+    }
     // SAFETY: bounded 5 us post-reset settle delay.
     unsafe { nv_rs_os_busy_us(5) };
 
@@ -1297,18 +1297,10 @@ fn run_nvdec_vpr_scrubber(
     nvdec_hs_exit
 }
 
-fn reset_nvdec_if_hs_mode_io<I: RegisterIo, F: FnMut()>(
+fn pulse_nvdec_pmc_reset_io<I: RegisterIo, F: FnMut()>(
     io: &mut I,
-    sctl_res: Result<u32, i32>,
     mut delay_5us: F,
 ) -> Result<(), i32> {
-    let w = sctl_res?;
-    if is_pri_fault_word(w) {
-        return Err(-5);
-    }
-    if (w & 0x2) == 0 {
-        return Ok(());
-    }
     let pmc_now = io.read32(PMC_ENABLE).map_err(|_| -5)?;
     if is_pri_fault_word(pmc_now) {
         return Err(-5);
@@ -1326,6 +1318,22 @@ fn reset_nvdec_if_hs_mode_io<I: RegisterIo, F: FnMut()>(
     let _ = disable_flush?;
     enable_write?;
     let _ = enable_flush?;
+    Ok(())
+}
+
+fn reset_nvdec_if_hs_mode_io<I: RegisterIo, F: FnMut()>(
+    io: &mut I,
+    sctl_res: Result<u32, i32>,
+    delay_5us: F,
+) -> Result<(), i32> {
+    let w = sctl_res?;
+    if is_pri_fault_word(w) {
+        return Err(-5);
+    }
+    if (w & 0x2) == 0 {
+        return Ok(());
+    }
+    pulse_nvdec_pmc_reset_io(io, delay_5us)?;
     verify_falcon_exited_hs(io.read32(NVDEC_BASE + 0x240).map_err(|_| -5)).map(|_| ())
 }
 
