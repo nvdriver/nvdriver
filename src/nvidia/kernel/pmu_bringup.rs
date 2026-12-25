@@ -622,6 +622,9 @@ struct Persist {
     /// The VBIOS limits of single power inputs, from `publish_vbios_limits_and_vf`.
     #[cfg(not(nv_rs_edu_guest))]
     input_limits: gv100_pmu_tables::PwrInputLimits,
+    /// The power (mW) of the inputs in `input_limits`, from the last `pmu_power_record`.
+    #[cfg(not(nv_rs_edu_guest))]
+    input_power_mw: [u32; 4],
     /// Log stage 23 was written.
     #[cfg(not(nv_rs_edu_guest))]
     input_limit_logged: bool,
@@ -684,6 +687,7 @@ impl Persist {
                 (&raw mut (*place).status_shape).write(None);
                 (&raw mut (*place).power_pacing).write(Default::default());
                 (&raw mut (*place).input_limits).write(Default::default());
+                (&raw mut (*place).input_power_mw).write([0; 4]);
                 (&raw mut (*place).input_limit_logged).write(false);
                 (&raw mut (*place).pmu_vbios).write(None);
                 (&raw mut (*place).fan_channel_row).write(None);
@@ -6564,7 +6568,8 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // halted; 7 (commands completed, mW) summary; 8 (status, CPUCTL) the first of a series
 // of failed power reads. Stage 10 (PERF class, CPUCTL)
 // records a clean SET acknowledgment. VFE evaluation requires a later LOAD.
-// Stage 22 (channel, mW): the VBIOS limits one power input. Stage 23 (channel, its mW,
+// Stage 22 (channel, mW): the VBIOS limits one power input. With 1 behind it: the PMU does not have this channel, so
+// nothing watches the limit. Stage 23 (channel, its mW,
 // total mW): the first reading of this session above such a limit, in a tick that gets the
 // total from the PMU. When the CPU reads the total from an INA3221, no input is checked.
 // Stage 24 (speed fuse, uV for 1290 MHz, uV for 1530 MHz): what the V/F curve of the card's own VBIOS asks for, at
@@ -6791,6 +6796,22 @@ fn pmu_status_record(io: &mut PmuIo<'_, '_>, channel: u8) -> Result<(u32, u32), 
     ))
 }
 
+/// The (mW, mA) of the total from the last copy-out, and the power of each input with a limit in `input_power_mw`.
+/// All of them or none, as in stock's own policy pass, which one channel without a sample ends (`0x15f07`). A row of
+/// 0 mW is a sample: the PMU halts if it cannot read a sensor (`0x18fff`). An input that is not in `mask`, the
+/// channels that the PMU was asked for, is not watched. Stock divergence SD-186.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_power_record(io: &mut PmuIo<'_, '_>, mask: u32) -> Result<(u32, u32), NvStatus> {
+    let limits = *field!(io, input_limits);
+    for (i, input) in limits.iter().enumerate().filter(|(_, input)| input.limit_mw != 0) {
+        let asked = gv100_pmu_tables::e32_contains(mask, input.channel);
+        let mw = if asked { pmu_status_record(io, input.channel)?.0 } else { 0 };
+        field!(io, input_power_mw)[i] = mw;
+    }
+    pmu_status_record(io, 0)
+}
+
 /// Whether the voltage work of this tick left too little time for a power read. A read that then got no answer
 /// would count as failed and could take the clock to the floor (stock divergence SD-186), so the next tick asks.
 #[cfg(not(nv_rs_edu_guest))]
@@ -6804,10 +6825,10 @@ fn pmu_power_read_has_no_time(io: &mut PmuIo<'_, '_>) -> bool {
 ///
 /// A read is sent only once the PMU has answered every request that timed out, whoever sent it: such
 /// a request may still act in firmware until its late reply, and an answer shows that the PMU runs.
-/// So a PMU that is silent or halted, or a failed transport, gets nothing more. A read that is not
-/// sent has failed like any other. One that only the deadline of the tick cut short
-/// (`RuntimeP0State::tick_budget`: less than the time of one PMU command was left) has not, on a
-/// board without input limits. After either the next one waits (`PowerReadPacing`). The
+/// So a PMU that is silent or known to have halted, or a failed transport, gets nothing more. A halt
+/// that nobody has seen yet is seen after one read. A read that is not sent has failed like any
+/// other. One that only the deadline of the tick cut short (`RuntimeP0State::tick_budget`: less than
+/// the time of one PMU command was left) has not, on a board without input limits. After either the next one waits (`PowerReadPacing`). The
 /// first failure of a series is logged (stage 8: status, CPUCTL). What the clock does meanwhile:
 /// stock divergence SD-186.
 #[cfg(not(nv_rs_edu_guest))]
@@ -6825,7 +6846,7 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     }
     let full_ns = crate::clock::LinuxClock.monotonic_ns() + (TICK_PMU_US - 100_000) * 1000;
     let cut_short = field!(io, budget).is_some_and(|budget| budget.spent(full_ns));
-    let (st, cpuctl) = if settled != Ok(NvStatus::OK) {
+    let (mut st, cpuctl) = if settled != Ok(NvStatus::OK) {
         let cpuctl = io.registers.read32(0x0010_a100).unwrap_or(0xffff_ffff);
         (pmu_request_status(settled), cpuctl)
     } else if pmu_write_copy_out(io, mask, count).is_ok() {
@@ -6834,7 +6855,7 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
         (0x8000_00c0, 0)
     };
     let record = if st == 0 && cpuctl & 0x10 == 0 {
-        pmu_status_record(io, 0).ok()
+        pmu_power_record(io, mask).map_err(|err| st = err.0).ok()
     } else {
         None
     };
@@ -6876,20 +6897,16 @@ fn pmu_inputs_unwatched(io: &mut PmuIo<'_, '_>) -> bool {
 
 /// The limit on the total for this tick: `limit_mw`, or less so that no power input stays above its
 /// VBIOS limit (stock divergence SD-186). Logs the first input above its limit. Call
-/// it right after the `pmu_power_read` that gave `total_mw`: it reads the other rows of the same
-/// copy-out and sends nothing. A row that the PMU was not asked for, or that cannot be read, is
-/// skipped. While `runtime_ina3221_poll` gives the total, the tick has no copy-out, and the inputs
-/// are not checked.
+/// it right after the `pmu_power_read` that gave `total_mw`: it uses the other rows of the same
+/// copy-out and sends nothing. While `runtime_ina3221_poll` gives the total, the tick has no
+/// copy-out, and the inputs are not checked.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_check_input_limits(io: &mut PmuIo<'_, '_>, mut limit_mw: u32, total_mw: u32) -> u32 {
-    let mask = field!(io, status_shape).map_or(0, |(mask, _)| mask);
     let inputs = *field!(io, input_limits);
-    for input in inputs {
-        if input.limit_mw != 0
-            && gv100_pmu_tables::e32_contains(mask, input.channel)
-            && let Ok((mw, _)) = pmu_status_record(io, input.channel)
-        {
+    let power_mw = *field!(io, input_power_mw);
+    for (input, mw) in inputs.into_iter().zip(power_mw) {
+        if input.limit_mw != 0 {
             limit_mw = nv_rs_core::gpu::thermal_power::PowerCapGovernor::limit_with_input(
                 limit_mw,
                 total_mw,
@@ -7006,6 +7023,11 @@ fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, 
     let saved = *field!(io, budget);
     *field!(io, budget) = None;
     let target = k.saturating_add(3);
+    for input in field!(io, input_limits).iter().filter(|input| input.limit_mw != 0) {
+        if !gv100_pmu_tables::e32_contains(mask, input.channel) {
+            log(22, u32::from(input.channel), input.limit_mw, 1);
+        }
+    }
     let mut mw = 0u32;
     while k < target {
         if pmu_write_copy_out(io, mask, count).is_err() {
@@ -7024,7 +7046,7 @@ fn runtime_pmu_power_poll_status(io: &mut PmuIo<'_, '_>, mask: u32, count: u16, 
             unsafe { nv_rs_os_busy_us(1_000) };
             t += 1;
         }
-        let (p, a) = match pmu_status_record(io, 0) {
+        let (p, a) = match pmu_power_record(io, mask) {
             Ok(sample) => sample,
             Err(status) => {
                 log(8, status.0, cpuctl, 0);

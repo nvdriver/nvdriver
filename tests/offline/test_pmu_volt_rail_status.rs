@@ -46,6 +46,7 @@ struct State {
     status_shape: RefCell<Option<(u32, u16)>>,
     power_pacing: RefCell<pmu_volt::PowerReadPacing>,
     input_limits: RefCell<gv100_pmu_tables::PwrInputLimits>,
+    input_power_mw: RefCell<[u32; 4]>,
     input_limit_logged: RefCell<bool>,
     power_req_buf: RefCell<Vec<u8>>,
     pmu_vbios: RefCell<Option<PmuVbios>>,
@@ -2074,17 +2075,19 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
     reset_logs();
 
     // Nobody asked the PMU yet. Then the groups went out (`pmu_upload_groups_sequence`).
-    let input_limits = [gv100_pmu_tables::PwrInputLimit { channel: 6, limit_mw: 175_000 }; 4];
+    let mut input_limits = [gv100_pmu_tables::PwrInputLimit { channel: 6, limit_mw: 175_000 }; 4];
+    // The PMU does not have this one. No reading waits for it, but the log names it once.
+    input_limits[1].channel = 3;
     *state.input_limits.borrow_mut() = input_limits;
     assert!(!pmu_inputs_unwatched(&mut io));
     state.power_pacing.borrow_mut().ask();
     assert!(pmu_inputs_unwatched(&mut io));
 
     // The model answers the COPY_OUT and leaves the zero-filled record readable.
-    runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
+    runtime_pmu_power_poll_status(&mut io, 0x41, 1, sets);
     // So the first tick has a reading, and the limits are watched before it.
     assert!(!pmu_inputs_unwatched(&mut io));
-    assert_eq!(*state.status_shape.borrow(), Some((1, 1)));
+    assert_eq!(*state.status_shape.borrow(), Some((0x41, 1)));
     assert_eq!(io.posts.len(), 3);
     assert_eq!(*state.budget.borrow(), Some(level_guard::Budget::lasting(0, 17)));
     POWER_LOGS.with(|logs| {
@@ -2094,12 +2097,13 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
     });
 
     *state.status_shape.borrow_mut() = None;
-    io.copy_out_read_fails = Some(0);
+    // The row of the input counts as much as the total.
+    io.copy_out_read_fails = Some(6);
     reset_logs();
-    runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
+    runtime_pmu_power_poll_status(&mut io, 0x41, 1, sets);
 
     // The PMU works, so the tick tries again, but not at once.
-    assert_eq!(*state.status_shape.borrow(), Some((1, 1)));
+    assert_eq!(*state.status_shape.borrow(), Some((0x41, 1)));
     assert_eq!(*state.budget.borrow(), Some(level_guard::Budget::lasting(0, 17)));
     assert_eq!(io.posts.len(), 4);
     assert_eq!(io.regs[&MSGQ_HEAD], io.regs[&MSGQ_TAIL]);
@@ -2109,7 +2113,7 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
     POWER_LOGS.with(|logs| {
         assert_eq!(
             logs.borrow().as_slice(),
-            &[(4, sets + 1, 0, 0), (8, 0xffff, 0, 0), (7, sets, 0, 0)]
+            &[(22, 3, 175_000, 1), (4, sets + 1, 0, 0), (8, 0xffff, 0, 0), (7, sets, 0, 0)]
         );
     });
     io.copy_out_read_fails = None;
@@ -2121,7 +2125,7 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
     // A PMU that halted in the start-up gets no request.
     *state.status_shape.borrow_mut() = None;
     io.registers.cpuctl.set(0x10);
-    runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
+    runtime_pmu_power_poll_status(&mut io, 0x41, 1, sets);
     assert_eq!(*state.status_shape.borrow(), None);
     assert!(pmu_inputs_unwatched(&mut io));
     // Without input limits there is nothing to watch.
@@ -2135,7 +2139,7 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
     *state.input_limits.borrow_mut() = input_limits;
     state.power_pacing.borrow_mut().ask();
     io.copy_out_read_fails = Some(0);
-    runtime_pmu_power_poll_status(&mut io, 1, 1, sets);
+    runtime_pmu_power_poll_status(&mut io, 0x41, 1, sets);
     let now = clock::NS.get();
     assert!(!state.power_pacing.borrow().due(now + 999_999_999));
     assert!(state.power_pacing.borrow().due(now + 1_000_000_000));
@@ -2238,6 +2242,7 @@ fn power_reads_wait_for_an_open_voltage_request() {
     state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
     *state.input_limits.borrow_mut() =
         [gv100_pmu_tables::PwrInputLimit { channel: 3, limit_mw: 66_000 }; 4];
+    *state.status_shape.borrow_mut() = Some((0x9, 1));
     state.power_pacing.borrow_mut().ask();
     io.copy_out_power = vec![(0, 200_000)];
     reset_logs();
@@ -2302,18 +2307,24 @@ fn power_input_limits_use_the_rows_of_the_same_copy_out() {
     assert_eq!(read(0x83ff, quadro, &rows, None), (Some(218_750), vec![(23, 6, 200_000, 250_000)]));
     let low = [limit(3, 40_000), quadro[1], limit(0, 0), limit(0, 0)];
     assert_eq!(read(0x83ff, low, &rows, None), (Some(200_000), vec![(23, 3, 50_000, 250_000)]));
-    // No limits, at the limit, inputs not asked for, not measured or not readable.
+    // No limits, at the limit, inputs that take no power, and inputs that the PMU was not asked for.
     let at_limit = [(0, 241_000), (3, 66_000), (6, 175_000)];
     for (mask, limits, rows, fails) in [
         (0x83ff, Default::default(), &rows[..], None),
         (0x83ff, quadro, &at_limit[..], None),
+        (0x83ff, quadro, &[(0, 250_000), (3, 0), (6, 0)], None),
         (0x83b7, quadro, &rows[..], None),
-        (0x83ff, quadro, &rows[..1], None),
-        (0x83ff, quadro, &rows[..], Some(6)),
+        (0x83bf, quadro, &rows[..], Some(6)),
     ] {
         assert_eq!(read(mask, limits, rows, fails), (Some(rows[0].1), vec![]));
     }
-    assert_eq!(read(0x83ff, quadro, &rows, Some(0)), (None, vec![(8, 0, 0, 0)]));
+    // A row that cannot be read leaves no reading at all, and the log has the status of that.
+    for fails in [0, 3, 6] {
+        assert_eq!(read(0x83ff, quadro, &rows, Some(fails)), (None, vec![(8, 0xffff, 0, 0)]));
+        // The next full reply is a reading again.
+        clock::NS.set(clock::NS.get() + 1_000_000_000);
+        assert_eq!(read(0x83ff, quadro, &rows, None).0, Some(218_750));
+    }
 }
 
 #[test]
@@ -3293,6 +3304,7 @@ fn a_tick_without_time_for_a_power_reading_keeps_the_power_ceiling() {
 /// A board with a limit on an input, whose PMU was asked for its power.
 fn watch_an_input(io: &PmuIo<'_, '_>) {
     *io.state.input_limits.borrow_mut() = [gv100_pmu_tables::PwrInputLimit { channel: 3, limit_mw: 66_000 }; 4];
+    *io.state.status_shape.borrow_mut() = Some((0x9, 1));
     io.state.power_pacing.borrow_mut().ask();
 }
 
@@ -3316,7 +3328,13 @@ fn a_tick_without_a_power_reading_takes_the_clock_to_the_floor() {
         seconds(io, &mut run, 5);
         assert_eq!((io.registers.gpc_ndiv(), io.posts.len()), (74, posts));
         io.enqueue_reply(late);
-        seconds(io, &mut run, 10);
+        // The total alone, far below the limit, does not lift the floor. With the row of the input it goes, also at 0 mW.
+        io.copy_out_read_fails = Some(3);
+        seconds(io, &mut run, 5);
+        assert!(io.posts.len() > posts);
+        assert_eq!(io.registers.gpc_ndiv(), 74);
+        io.copy_out_read_fails = None;
+        seconds(io, &mut run, 15);
         assert_eq!(io.registers.gpc_ndiv(), 172);
 
         // While idle after a hot spell. The wake ends the thermal limit in the same tick. The PMU answers, so
