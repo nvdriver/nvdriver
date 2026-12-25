@@ -143,6 +143,8 @@ impl LiveEngine {
         panic!("fixture has no PFIFO interrupt");
     }
 
+    fn adopt_irq_pgraph_fifo_restore_debt(&mut self) {}
+
     /* ENGINE_METHODS */
 }
 

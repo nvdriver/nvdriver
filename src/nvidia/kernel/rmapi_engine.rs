@@ -4288,13 +4288,14 @@ impl LiveEngine {
                 .drain_masked_into_with_sink(self, &mut outcome, &mut reject)
                 .is_ok()
         };
+        let mut fifo_restore_pending = servicer.pgraph_fifo_restore_pending;
         if !drained
             && outcome.error_source_mask == PMC_BIT_PFIFO
             && StormGuardedServicer::mask_stall(self, MANAGED_STALL_IRQ_MASK).is_ok()
             && let Some(mut probed) = self.probe_pgraph_only_servicer(
                 servicer.pascal_mmu_faults,
                 false,
-                servicer.pgraph_fifo_restore_pending,
+                &mut fifo_restore_pending,
                 follow_up,
             )
         {
@@ -4307,7 +4308,7 @@ impl LiveEngine {
             servicer = probed;
             drained = true;
         }
-        self.pgraph_fifo_restore_pending = servicer.pgraph_fifo_restore_pending;
+        self.pgraph_fifo_restore_pending = fifo_restore_pending;
         if !drained {
             let _ = self.release_or_retain_pfifo_claim_after_mask_fail(claim_seq, false);
             return Err(-5);
@@ -4557,17 +4558,19 @@ impl LiveEngine {
     /// Runs an independent masked PGRAPH-only probe to verify PGRAPH and PMC remain
     /// healthy when a combined `PFIFO | PGRAPH` probe fails on PFIFO alone, returning
     /// the verified servicer state (including `pgraph_ex_deferred` and Pascal MMU config).
+    /// Always updates `fifo_restore_pending` even when the probe fails so a post-ack
+    /// `NV_PGRAPH_FIFO` restore failure is never dropped.
     fn probe_pgraph_only_servicer(
         &mut self,
         pascal_mmu_faults: bool,
         prev_pgraph_ex_deferred: bool,
-        prev_pgraph_fifo_restore_pending: bool,
+        fifo_restore_pending: &mut bool,
         follow_up: Option<&mut FatalFaultBatch>,
     ) -> Option<StormGuardedServicer> {
         let mut pgraph_only = StormGuardedServicer::new(PMC_BIT_PGRAPH);
         pgraph_only.pascal_mmu_faults = pascal_mmu_faults;
         pgraph_only.pgraph_ex_deferred = prev_pgraph_ex_deferred;
-        pgraph_only.pgraph_fifo_restore_pending = prev_pgraph_fifo_restore_pending;
+        pgraph_only.pgraph_fifo_restore_pending = *fifo_restore_pending;
         let mut pgraph_out = ServiceOutcome::default();
         let ok = if let Some(batch) = follow_up {
             pgraph_only
@@ -4579,6 +4582,7 @@ impl LiveEngine {
                 .drain_masked_into_with_sink(self, &mut pgraph_out, &mut noop)
                 .is_ok()
         };
+        *fifo_restore_pending = pgraph_only.pgraph_fifo_restore_pending;
         if ok
             && (pgraph_only.active_mask & PMC_BIT_PGRAPH) != 0
             && (pgraph_only.stuck_mask & PMC_BIT_PGRAPH) == 0
@@ -4650,14 +4654,19 @@ impl LiveEngine {
                 // or only PFIFO failed, run an independent PGRAPH-only probe before giving up on
                 // PGRAPH delivery.
                 let can_probe_pgraph = prev_pgraph_healthy && (!mask_ok || pfifo_only_failure);
-                if can_probe_pgraph
-                    && let Some(mut probed) = self.probe_pgraph_only_servicer(
+                let mut probe_fifo_restore = self.pgraph_fifo_restore_pending;
+                let probed_res = if can_probe_pgraph {
+                    self.probe_pgraph_only_servicer(
                         prev_servicer.pascal_mmu_faults,
                         prev_servicer.pgraph_ex_deferred,
-                        self.pgraph_fifo_restore_pending,
+                        &mut probe_fifo_restore,
                         Some(batch),
                     )
-                {
+                } else {
+                    None
+                };
+                self.pgraph_fifo_restore_pending = probe_fifo_restore;
+                if let Some(mut probed) = probed_res {
                     // Preserve the verified PGRAPH-only configuration (including
                     // `pgraph_ex_deferred` and Pascal MMU config) while leaving
                     // PFIFO masked/quarantined and its claim released.
@@ -12080,6 +12089,18 @@ impl LiveEngine {
         }
     }
 
+    fn adopt_irq_pgraph_fifo_restore_debt(&mut self) {
+        // Adopt any retained `NV_PGRAPH_FIFO` (`0x400500`) restoration debt from an
+        // exhausted/disarmed IRQ drain so polling retries it even when `0x400100` is 0.
+        if let Some(irq_ctx) = self.live_irq_ctx()
+            && irq_ctx
+                .pgraph_fifo_restore_pending
+                .swap(false, Ordering::AcqRel)
+        {
+            self.pgraph_fifo_restore_pending = true;
+        }
+    }
+
     fn restore_pgraph_fifo_access(&mut self) -> bool {
         match self.read_pri_register(0x40_0500) {
             Some(ctl) => {
@@ -12241,6 +12262,7 @@ impl LiveEngine {
                 PfifoPollOutcome::RetryableIoError => io_err = true,
             }
         }
+        self.adopt_irq_pgraph_fifo_restore_debt();
         if self.pgraph_fifo_restore_pending && !self.restore_pgraph_fifo_access() {
             io_err = true;
         }
@@ -33511,31 +33533,55 @@ mod tests {
                 !irq_ctx.armed.load(Ordering::SeqCst),
                 "IRQ callback must not rearm interrupts while 0x40_0500 FIFO restore fails"
             );
-            // Once `0x40_0500` recovers, a follow-up IRQ drain with `PGRAPH_INTR == 0`
-            // finishes the pending FIFO restoration and clears `pgraph_fifo_restore_pending`.
-            irq_ctx.active_mask.store(PMC_BIT_PGRAPH, Ordering::Release);
-            irq_ctx.stuck_mask.store(0, Ordering::Release);
-            irq_ctx.armed.store(true, Ordering::SeqCst);
+            // With IRQ disarmed and `PGRAPH_INTR == 0`, the ordinary polling path must
+            // adopt the retained IRQ debt, keep returning `RetryableIoError` while
+            // `0x40_0500` fails, and write `0x40_0500` bit 0 once MMIO recovers.
+            assert!(!pool.engines[0].pgraph_fifo_restore_pending);
+            assert_eq!(
+                pool.service_interrupts_for_gpu_outcome(gpu_id, &mut trap_batch),
+                PfifoPollOutcome::RetryableIoError,
+                "polling must adopt retained IRQ 0x40_0500 restore debt even when PGRAPH_INTR is 0"
+            );
+            assert!(!irq_ctx.pgraph_fifo_restore_pending.load(Ordering::Acquire));
+            assert!(pool.engines[0].pgraph_fifo_restore_pending);
             mock.with(|m| {
                 m.fail_reg_write = None;
                 m.pmc_intr_en0 = 0;
             });
             let writes_before = mock.with(|m| m.reg_writes.len());
-            let _ = irq_ctx.thread_service(&mut irq_batch);
-            assert!(
-                !irq_ctx.pgraph_fifo_restore_pending.load(Ordering::Acquire),
-                "recovered zero-status IRQ drain must complete pending 0x40_0500 FIFO restore"
+            assert_eq!(
+                pool.service_interrupts_for_gpu_outcome(gpu_id, &mut trap_batch),
+                PfifoPollOutcome::Complete,
+                "recovered zero-status poll must complete adopted 0x40_0500 FIFO restore"
             );
+            assert!(!pool.engines[0].pgraph_fifo_restore_pending);
             assert!(
                 mock.with(|m| {
                     m.reg_writes[writes_before..]
                         .iter()
                         .any(|&(reg, val)| reg == 0x40_0500 && (val & 1) != 0)
                 }),
-                "recovered zero-status IRQ drain must write 0x40_0500 with bit 0 set"
+                "recovered zero-status poll must write 0x40_0500 with bit 0 set"
             );
-            irq_ctx.armed.store(false, Ordering::SeqCst);
+            // Failed independent `probe_pgraph_only_servicer` also preserves newly set
+            // `0x40_0500` restoration debt when ack succeeds and FIFO restore fails.
             mock.with(|m| {
+                m.fail_reg_write = Some(0x40_0500);
+                m.extra_regs.insert(0x40_0500, 0);
+                m.pgraph_intr_val = 0x200;
+            });
+            let mut probe_debt = false;
+            assert!(
+                pool.engines[0]
+                    .probe_pgraph_only_servicer(false, false, &mut probe_debt, Some(&mut irq_batch))
+                    .is_none()
+            );
+            assert!(
+                probe_debt,
+                "failed independent PGRAPH probe must retain newly set 0x40_0500 restore debt"
+            );
+            mock.with(|m| {
+                m.fail_reg_write = None;
                 m.pgraph_intr_val = 0;
                 m.extra_regs.clear();
             });
