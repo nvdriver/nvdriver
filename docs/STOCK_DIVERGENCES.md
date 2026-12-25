@@ -552,6 +552,45 @@ a new entry starts at SD-26.
   (`InternalHeap`), `apply_gv100_retired_pages` in `src/nvidia/kernel/rmapi_node.rs`, `nvenc_ucode_vram` in `pmu_bringup.rs`.
 - **Status:** open.
 
+### SD-177: a GA10x GPU's kernel-side area is larger than stock's reserved heap, so its free video memory reads lower
+- **Stock:** the CPU-RM splits GSP-RM's usable regions into its reserved memory (`memmgrPreInitReservedMemory_GM107`,
+  0x30000 with a display), its reserved heap (`memmgrCalcReservedFbSpaceHal_GM107`, 620.85.02 `mem_mgr_gm107.c`
+  1714-1900: 1 MiB circular buffer, 2 MiB USERD, 448 KiB runlists, 4 KiB and 64 KiB page PTEs for the whole usable
+  FB, 32 MiB of contexts and 7 MiB for CeUtils (`memmgrGetMaxContextSize_TU102`/`_GA100`), 1 MiB for UVM and the
+  register access map; `fb_heap_gmc::reserved_heap`) and PMA, the rest. Page tables and RM context buffers come from
+  the reserved heap, client memory from PMA. `HEAP_SIZE` is `pmaGetTotalMemory` and `HEAP_FREE` `pmaGetFreeMemory`
+  (`kern_mem_sys_ctrl.c` 423, 498, `memmgrGetHeapFreeBytes_IMPL`), and RUSD's `pmaMemoryInfo` holds the same.
+  620.85.02's Vulkan driver gives the device-local heap a budget of `HEAP_FREE` plus the process's own usage
+  (`libnvidia-glcore.so.620.85.02` at `0xe07860`, the `VkPhysicalDeviceMemoryBudgetPropertiesEXT` filler: RUSD
+  `freePmaMemory` at `0xe07b30`, else `0x20801301` index `0x16` at `0xe07a31`, KiB << 10, plus the usage at
+  `0xe07a4f`). On an idle RTX 3090 stock reports a budget of 0x5e46e0000 [O].
+- **nvdriver:** `plan_internal_vram_split` places the kernel pool at the bottom of GSP-RM's heap when the BAR1 and
+  client-space checks allow it, otherwise at the top. `HEAP_FREE` and `freePmaMemory` are the client heap
+  (`[client_base, client_last]`) less what clients hold (`gsp_route::heap_info`). On the measured RTX 3090
+  (580 GSP-RM heap `[0x6040000, 0x5efadffff]`, 256 MiB BAR1, no decoded region table, so `HEAP_SIZE` is the client
+  heap too), bottom placement would leave less than 128 MiB of BAR1 for clients. The pool at the top is
+  126 MiB (0x7e00000 [HW]: 40 GR context
+  sets of 0x1ad000 = 66.9 MiB, `heap / 512` = 47.3 MiB for page tables, GR global buffers (0x8f5000 logged plus the
+  two access maps), 12 KiB BAR1 tables, 128 KiB display and scrubber, 2 MiB rounding) plus 896 KiB above it that the
+  2 MiB-aligned top leaves unused, 0x7ee0000 in all, against stock's 0x30000 + 0x5e40000 (94.4 MiB; the
+  RTX 3090's FB stats report a CPU-RM reserved heap of 0x5e40000 [O], matching the formula with a 512 KiB access
+  map). The client heap is 0x5e1bc0000, and the idle budget was 0x5e176f000 (0x451000 held by clients), 0x2f71000 below stock's. Of that, 0x2070000 is the larger carve, 0x451000 what our clients held, and the
+  remaining 0xab0000 is by how much stock's GSP-RM heap less its own idle PMA use is larger than our GSP-RM heap
+  (stock runs its own 620 GSP-RM; its region table and idle PMA use have not been recorded).
+- **Why:** the area holds the kernel side's page tables, instance blocks, USERD and context buffers in one bitmap
+  allocator sized before any client exists; the context headroom is a fixed number of sets (SD-102 lends client-heap
+  chunks when it is not enough). The memory is really withheld from clients, so reporting stock's larger free value
+  would promise allocations the client heap cannot make.
+- **Stock's likely reason:** not applicable (stock sizes one reserved heap by formula and grows nothing from PMA).
+- **Suspect it when:** the Vulkan device-local budget, CUDA's free memory or `HEAP_FREE` of a GA10x GPU is tens of MiB
+  below stock's at idle, or nvidia-smi's "Reserved" is higher than stock's (485 MiB against 431 MiB on the RTX 3090 [O]). The area can
+  shrink to stock's reserved heap by sizing the context headroom as `memmgrGetMaxContextSize` does and leaving the rest
+  to SD-102's chunks, which then count as used as stock's PMA allocations do; that needs a desktop and dEQP run on a
+  256 MiB BAR1 card first.
+- **Code:** `src/nvidia/src/gpu/ga10x_gsp.rs` (`plan_internal_vram_split`), `src/nvidia/kernel/gsp_route.rs`
+  (`heap_info`), comments `stock divergence SD-177`.
+- **Status:** open.
+
 ## UVM
 
 ### SD-90: a managed VMA split that Linux rolls back is undone in the range tables
@@ -1226,7 +1265,7 @@ a new entry starts at SD-26.
 - **Code**: `gsp_route::fail_channels`, `gsp_route::free_firmware_clients`, called by `Ga10xGpu::teardown`.
 - **Status**: Open.
 
-### SD-170: `s2idle_keep_gpu=1` leaves a GPU that a CUDA program uses powered during suspend-to-idle
+### SD-170: `s2idle_keep_gpu` leaves a GPU in use powered during suspend-to-idle
 
 - **Stock**: with `EnableS0ixPowerManagement=1` the GPU enters GC6 in suspend-to-idle: video memory stays in self-refresh
   and the rest of the GPU is off (610.57.04 `RmGcxPowerManagement`). Otherwise the memory is copied to system memory.
@@ -1238,10 +1277,12 @@ a new entry starts at SD-26.
   S3 and a sleep started on battery tear it down as before. The entry gate (SD-39) is closed for this sleep too. At resume GSP-RM must still run, or the GPU is torn down.
   If the GPU does not answer at all then, its DMA cannot be confirmed stopped: it is quarantined, and a later resume does
   not bring it back, even if it answers again. That takes a reboot.
+  `s2idle_keep_gpu=2` drops both conditions, for a desktop whose compositor uses the GPU, and refuses S3 (`EBUSY`
+  from `.prepare`, before any device is suspended) while the GPU has a session to lose. Hibernation is not refused.
 - **Why**: suspend-to-idle does not cut the GPU's power, so its programs can go on without saving anything.
 - **Stock's likely reason**: a guess: the power. An idle GPU in D0 draws several watts for the whole sleep.
 - **Suspect it when**: the system draws more power or gets warm in suspend-to-idle on AC power.
-- **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_stays_on`).
+- **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_stays_on`, `nv_rs_pmops_prepare`).
 - **Status**: Open.
 
 ### SD-190: `sleep_save_vram=1` saves all video memory during a suspend, only for a GPU that a CUDA program uses
@@ -1256,10 +1297,9 @@ a new entry starts at SD-26.
   A GPU without a CUDA program is torn down as before, also when a graphics program uses it, and so is every GPU while
   video memory is exported to another device as a dma-buf (RM exports; not the PRIME path of the DRM driver). A GPU
   with the replayable fault service (`uvm_r620_faults`) is not saved either: unless `s2idle_keep_gpu` keeps it powered, it
-  is torn down. The entry gate (SD-39) stays closed while a GPU is asleep. When it does not power on, that is until the
-  second try after the sleep; an open of the per-GPU misc node gets `EAGAIN` meanwhile, and the ioctls, releases,
-  other opens and procfs files that enter the gate wait. It is one gate, so this holds for the other GPUs too. The control node's
-  open, `mmap` and `poll` do not enter it. Before the kernel
+  is torn down. The entry gate (SD-39) stays closed while a GPU is asleep, and opens before the user tasks run
+  again, so that other GPUs do not wait for it. A GPU that does not power on is tried a second time before that. Then its
+  programs' state is given up, calls find no such GPU, an access to its BARs ends with SIGBUS, and it is tried every 5 s and restarted when it powers on. Before the kernel
   freezes the programs it takes their BAR mappings away and waits up to 5 s until GR0 is quiet for 20 ms, so that no
   running kernel is interrupted, not even one that spins until its program's CPU side writes a flag.
   A restore that fails restarts the GPU without its programs. While an open of the diagnostic node holds the GPU
@@ -1476,9 +1516,11 @@ a new entry starts at SD-26.
   once, at GPU state init, through `NV2080_CTRL_CMD_INTERNAL_DISPLAY_WRITE_INST_MEM` (620.85.02
   `disp_inst_mem.c:362-399`, `instmemStateInitLocked`); it is not written on a channel allocation. nvidia-modeset
   never touches the FE: it frees its channels through RM.
-- **nvdriver:** when the last NVKMS client of a GPU closes, teardown clears both registers before it detaches the
-  channels from their push buffers (#1181), and keeps the values it read per GPU. The next display session on that GPU
-  writes them back, address first, before its first RM object, but only while both registers still read 0.
+- **nvdriver:** when the last NVKMS client of a GPU closes, teardown keeps `0x610010`/`0x610014` live through
+  pushbuffer detach (`nv_rs_modeset_gsp_detach_pushbuf`) and RM channel/client free (`#2048`), then saves the values
+  it read per GPU (`kms_save_disp_instmem`) and clears both registers before freeing pushbuffer DMA (`#1181`). The
+  next display session on that GPU writes them back, address first, before its first RM object, but only while both
+  registers still read 0.
 - **Why:** the clearing keeps the FE from polling channel memory that is being freed, so the next driver can allocate
   its core channel (on TU106 stock's core channel alloc failed with `NV_ERR_TIMEOUT` after a session that scanned
   out). Without the write-back every later session in the same load fails: `[O]` on an RTX 3090 the new core channel
@@ -1903,6 +1945,25 @@ a new entry starts at SD-26.
   `drain_unretired_gr_backing_for_root`, `unmap_falcon`, `Tsg::retain_gr_backing`, comments `stock divergence SD-91`).
 - **Status:** open. Tested on the host only.
 
+### SD-182: a program cannot free anything in a client that used a GPU whose GSP-RM ended without a confirmed stop
+- **Stock:** the free goes on whatever GSP-RM says. `clientFreeResource_IMPL` only asserts the answer and then deletes
+  its own object (580.178.04 `src/nvidia/src/libraries/resserv/src/rs_client.c:843-849`), and with it the pages.
+- **nvdriver:** `NV_ESC_RM_FREE`, the two frees of `NV_ESC_RM_VID_HEAP_CONTROL` and `NV_ESC_RM_UNMAP_MEMORY_DMA` answer
+  `NV_ERR_INVALID_STATE` and do nothing in a program's client that has used such a GPU, whichever GPU the object is on.
+  Another client of the same program that has not used it goes on as before. The client's memory stays allocated, also
+  after the program has ended, until the stop of the GPU is confirmed. Nothing confirms it later for a GPU that stays
+  quarantined, so then it takes a reboot.
+  Not covered: the display module's own client, whose frees go on as before, so a buffer that the display writes to can
+  be handed out again; and the program's memory on a second GPU, if the last close of that GPU's node comes before the
+  close of its control node.
+- **Why:** the GPU may still write to memory that the client had mapped on it, whoever gets the pages next.
+- **Stock's likely reason:** guess: the falcons were reset just before, so a failed unload is taken as stopped (SD-49).
+- **Suspect it when:** after a GPU was lost or `GSP-RM not confirmed stopped`, a program gets `NV_ERR_INVALID_STATE`
+  (`0x40`) from every free in one of its clients, also for objects on its other GPUs, and that memory stays in use after
+  it has ended.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`refuse_quarantined_free`, comment `stock divergence SD-182`).
+- **Status:** open. Tested on the host only.
+
 ### SD-102: GA10x context buffers that do not fit the kernel-side area come from 32 MiB chunks of the client heap
 - **Stock:** each GR context buffer is its own allocation from the whole FB heap. 580.178.04
   `kgrctxAllocMainCtxBuffer_IMPL` creates it with `ADDR_UNKNOWN` (`kernel_graphics_context.c:1159`) and allocates it
@@ -2257,6 +2318,29 @@ a new entry starts at SD-26.
   a chip reports more than 16 PBDMAs and units above 15 are not cleared.
 - **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`).
 - **Status:** open.
+
+### SD-169: the SM errors of a stopped context go through a table, and some are not kept
+
+- **Stock:** the interrupt writes each SM that a TPC names into the one record of the channel group (`_nv033790rm`,
+  `_nv056697rm`), also for an event that is not fatal. The registers come from `_nv032533rm` (GV100) and `_nv032531rm`
+  (GP102 to GP108).
+- **nvdriver:** the interrupt puts an SM with a fatal error into a table for each GPU (96 entries, by instance block).
+  The recovery moves the entries of each channel into the group, and does it again after it has cleared the engine. It
+  merges by the time of the captures, so the first warp error and the last report masks are the same as in stock's
+  record. These errors are not kept:
+  - an SM without a fatal error;
+  - the oldest error of a full table, or an error of a recovery without memory (log line `bringup note 49520005`);
+  - an error that comes after the recovery, or that the interrupt writes at the moment when the recovery collects it;
+  - an error of a new channel between the stamp of the interrupt and its read of the context.
+- **A late entry** of a channel that is free already keeps its place until a channel starts on the same instance block,
+  until the engine starts again, or until a full table needs the place. The block that was freed last is used first.
+  No later channel gets the error.
+- **Why:** the interrupt holds no lock and cannot reach the groups of the RM API.
+- **Stock's likely reason:** guess: its interrupt service holds the lock of the GPU, so the group is there.
+- **Suspect it when:** a debugger shows no error, or fewer SMs than on stock, after an exception.
+- **Code:** `src/nvidia/src/gpu/sm_errors.rs`, comment `stock divergence SD-169`; `src/nvidia/src/rmapi/channel.rs`
+  (`keep_sm_error`).
+- **Status:** open. Nothing reads the errors yet.
 
 ### SD-160: the CE scrubber's `GP_PUT` goes through the BAR0 window when USERD is not in the BAR1 window, or past Ada
 
@@ -2674,6 +2758,32 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/src/rmapi/maxwell_therm.rs` (`event_temperature`, `MaxwellThermalLimits`), comment
   `stock divergence SD-147`; read in `activate_legacy_runtime` in `src/nvidia/kernel/rmapi_node.rs`.
 - **Status:** open, until the offset is read from the VBIOS. No client is known that needs the other differences.
+
+### SD-167: the VBIOS load record `0x2080880a` is all zeros on Maxwell, Pascal and Volta
+
+- **Stock:** 580.178.04 `_nv057392rm` (flags `0x48`, 624 bytes) copies `OBJVBIOS+0xfdc..+0x124c` and returns `OK`, or
+  `NOT_SUPPORTED` when the GPU has no OBJVBIOS (`GPU+0x20c8` is NULL). The VBIOS constructor `_nv059933rm` fills that
+  block while it loads the image: byte 0 is the source it used (3 supplied, 4 cache, 6 ACPI, 7 PROM; 2, 8 and 9 for the
+  registry, legacy `0xc0000` and callback paths), then eight 0x58-byte records, one for each source, whose first byte is
+  0x34 until that source is tried and then 0 or an error code; the record of an image check also lists the images it
+  walked. The last record starts at `+0x1248`, the descriptor-parse diagnostic. On a GPU run by GSP-RM the control is
+  `ROUTE_TO_PHYSICAL`, so GSP-RM answers it from its own OBJVBIOS (580 `gsp_ga10x.bin` task VA `0x1445054`, copy from
+  `+0xf5c`; 620 `0x134ca34`, from `+0xfc4`), or refuses it with `NOT_SUPPORTED`.
+- **nvdriver:** a GPU keeps the block in `GpuFacts::vbios_load_record`, taken from a finished `rom_acquire` run with
+  `LoadRecord::capture`, and the control copies it. The activation of a Maxwell, Pascal or Volta GPU does not run
+  `rom_acquire`: it reads the VBIOS facts from the PROM, then from ACPI `_ROM`, and keeps no record. The control then
+  answers `OK` with 624 zero bytes, as before. A GSP GPU sends the control to GSP-RM, and GSP-RM's `NOT_SUPPORTED` is
+  the answer (`gsp_not_supported_is_final`).
+- **Why:** nvdriver's own read does not follow stock's source sequence: it has no image cache, does not check the image
+  with `_nv059839rm`, and reads single words instead of the whole image. A record built from it would describe checks
+  that were never made.
+- **Stock's likely reason:** a diagnosis of why a board's VBIOS came from a given source (for example ACPI after a bad
+  PROM checksum).
+- **Suspect it when:** a tool on a pre-GSP GPU reads `0x2080880a` and reports source 0 or every source as succeeded.
+  Only `libnvidia-api.so.1` of the 580.178.04 userspace has the command number.
+- **Code:** `src/nvidia/src/rmapi/ctrl_ext.rs` (`CMD_BIOS_GET_TABLE_880A`, comment `stock divergence SD-167`),
+  `src/nvidia/src/rmapi/gpu.rs` (`GpuFacts::vbios_load_record`), `src/nvidia/src/gpu/rom_acquire.rs` (`LoadRecord`).
+- **Status:** open, until the pre-GSP activation loads the VBIOS through `rom_acquire` and keeps its `LoadRecord`.
 
 ### SD-124: a kernel caller cannot send an engine or class list above 1 MiB
 - **Stock:** `embeddedParamCopyIn` (580.178.04, `embedded_param_copy.c`) returns first for a kernel caller, so the
