@@ -28,7 +28,18 @@ class DecodeGspLogsTests(unittest.TestCase):
         res = FakeResolver({high: "gr"})
         self.assertEqual(dec.render("%s at %p", [high, high], res), "gr at 0x123456780")
 
-    def test_unmodified_integers_use_int_width(self) -> None:
+    def test_empty_c_string_renders_empty_not_missing(self) -> None:
+        base = 0x2000
+        res = dec.Resolver([dec.Region("fw", ".logging", base, b"\0abc\0")])
+        self.assertEqual(res.cstr(base), "")
+        self.assertEqual(dec.render("[%s]", [base], res), "[]")
+        # Metadata still requires a non-empty format string.
+        meta = bytearray(0x40)
+        struct.pack_into("<QQIBB", meta, 0x10, base + 1, base, 10, 0, 1)
+        res2 = dec.Resolver([dec.Region("fw", ".logging", base, b"\0f\0" + bytes(meta[3:]))])
+        self.assertIsNone(res2.metadata(base + 0x10))
+
+    def test_integer_width_modifiers(self) -> None:
         res = FakeResolver({})
         self.assertEqual(
             dec.render("%d %u %x", [0xFFFF_FFFF_FFFF_FFFF, 0x1_0000_0002, 0x1_0000_00AB], res),
@@ -38,27 +49,44 @@ class DecodeGspLogsTests(unittest.TestCase):
             dec.render("%llx %lld", [0x1_0000_00AB, 0xFFFF_FFFF_FFFF_FFFE], res),
             "1000000ab -2",
         )
+        self.assertEqual(
+            dec.render("%hhx %hhd %hx %hd", [0x1234, 0xFF, 0x12345, 0xFFFF], res),
+            "34 -1 2345 -1",
+        )
 
-    def test_parse_dmesg_rings_reconstructs_and_truncates_to_put(self) -> None:
+    def test_parse_dmesg_rings_preserves_missing_slots_as_none(self) -> None:
         sample = """
-[  12.345678] nvidia_rs 0000:01:00.0: ga10x: libos log (index, put) 0 4 0 0
+[  12.345678] nvidia_rs 0000:01:00.0: ga10x: libos log (index, put) 0 9 0 0
 [  12.345679] nvidia_rs 0000:01:00.0: ga10x: libos q (log<<32|pos, q0, q1, q2) 0 1000 11 22
-[  12.345680] nvidia_rs 0000:01:00.0: ga10x: libos q (log<<32|pos, q0, q1, q2) 3 2000 0 0
-[  12.345681] nvidia_rs 0000:01:00.0: ga10x: libos log (index, put) 2 2 0 0
-[  12.345682] nvidia_rs 0000:01:00.0: ga10x: libos q (log<<32|pos, q0, q1, q2) 200000000 3000 44 0
+[  12.345681] nvidia_rs 0000:01:00.0: ga10x: libos q (log<<32|pos, q0, q1, q2) 6 2000 33 44
 """
         rings = dec.parse_dmesg_rings(sample)
-        self.assertEqual(rings[0], (4, [0x1000, 0x11, 0x22, 0x2000]))
-        self.assertEqual(rings[2], (2, [0x3000, 0x44]))
+        self.assertEqual(
+            rings[0],
+            (9, [0x1000, 0x11, 0x22, None, None, None, 0x2000, 0x33, 0x44]),
+        )
+
+    def test_resolve_ring_names_libos2_vs_libos3(self) -> None:
+        self.assertEqual(
+            dec.resolve_ring_names([0, 1], Path("gsp_tu10x.bin")),
+            {0: "init", 1: "rm"},
+        )
+        self.assertEqual(
+            dec.resolve_ring_names([0, 1], Path("gsp_ga10x.bin")),
+            {0: "init", 1: "rm"},
+        )
+        self.assertEqual(
+            dec.resolve_ring_names([0, 1, 2], Path("gsp_ga10x.bin")),
+            {0: "init", 1: "intr", 2: "rm"},
+        )
 
     def test_ring_words_unwraps_circular_buffer(self) -> None:
-        # 4-word ring with put=6 -> oldest is slot 2,3, then 0,1.
         blob = struct.pack("<5Q", 6, 0xA0, 0xA1, 0xA2, 0xA3)
         put, words = dec.ring_words(blob)
         self.assertEqual(put, 6)
         self.assertEqual(words, [0xA2, 0xA3, 0xA0, 0xA1])
 
-    def test_resolver_decodes_metadata_and_cstr(self) -> None:
+    def test_packed_trailer_decoding_matches_libos_log_cursor(self) -> None:
         base = 0x1_0000_0000
         fname = b"gsp/init.c\0"
         fmt = b"stage=%s rc=0x%x\0"
@@ -71,9 +99,12 @@ class DecodeGspLogsTests(unittest.TestCase):
         struct.pack_into("<QQIBB", buf, meta_off, base, base + 0x10, 42, 2, 3)
 
         res = dec.Resolver([dec.Region("fw", ".logging", base, bytes(buf))])
-        md = res.metadata(base + meta_off)
-        self.assertEqual(md, ("gsp/init.c", "stage=%s rc=0x%x", 42, 2, 3))
-        self.assertEqual(dec.render(md[1], [base + 0x30, 0x56], res), "stage=boot rc=0x56")
+        # 580 LibosLogCursor layout: [arg0, arg1, (task<<56)|(entry_qwords<<48)|meta_ptr, ts]
+        meta_word = (5 << 56) | (4 << 48) | (base + meta_off)
+        words: list[int | None] = [base + 0x30, 0x56, meta_word, 9999]
+        recs, rem = dec.decode_packed_records(words, res)
+        self.assertEqual(rem, 0)
+        self.assertEqual(recs, [(0, 5, 9999, "init.c", 42, 3, "stage=boot rc=0x56")])
 
 
 if __name__ == "__main__":

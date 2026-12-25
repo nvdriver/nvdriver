@@ -6,13 +6,15 @@ Supports two input modes:
      which emits:
        ga10x: libos log (index, put) <idx_hex> <put_hex> 0 0
        ga10x: libos q (log<<32|pos, q0, q1, q2) <tag_hex> <q0_hex> <q1_hex> <q2_hex>
-  2. Raw binary ring dumps (`--logs-dir <dir>`), containing `nvwin_gsplog_{init,intr,rm}.bin`
-     or `gsplog_{init,intr,rm}.bin` (u64 put counter at +0 followed by u64 ring words).
+  2. Raw binary ring dumps (`--logs-dir <dir>`), containing `gsplog_{init,intr,rm}.bin`
+     or `nvwin_gsplog_{init,intr,rm}.bin` (u64 put counter at +0 followed by u64 ring words).
 
-Ring layout (matches `LibosLogCursor`): each record is a u64 pointer to a
-`libosLogMetadata` struct inside the GSP-RM firmware ELF, followed by `argc`
-u64 arguments:
-    struct libosLogMetadata { u64 filename; u64 format; u32 line; u8 argc; u8 level; }
+Supports both record encodings (`--format auto|packed|pointer`):
+  - `packed` (580.178.04 `LibosLogCursor`, default in `auto`): arguments first, then a packed
+    metadata trailer word `(task_id << 56) | (entry_qwords << 48) | meta_offset`, then a u64
+    timestamp (`entry_qwords` in `2..=22`, walked backwards from the ring tail).
+  - `pointer` (R620+ leading-pointer ring): a u64 `libosLogMetadata` pointer followed by
+    `argc` u64 arguments.
 
 Read-only: writes only to stdout/stderr.
 """
@@ -26,8 +28,10 @@ import re
 import struct
 import sys
 
-LOG_NAMES = ("init", "intr", "rm")
+LOG_NAMES_LIBOS2 = ("init", "rm")
+LOG_NAMES_LIBOS3 = ("init", "intr", "rm")
 MAX_DMESG_WORDS = 768
+MAX_PACKED_ENTRY_QWORDS = 22
 
 _DMESG_HEADER = re.compile(
     r"libos log \(index, put\)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+"
@@ -150,7 +154,7 @@ class Resolver:
                 if end < 0:
                     return None
                 raw = r.data[o:end]
-                if not raw or any(c < 0x09 or (0x0D < c < 0x20) or c > 0x7E for c in raw):
+                if any(c < 0x09 or (0x0D < c < 0x20) or c > 0x7E for c in raw):
                     return None
                 return raw.decode("ascii")
         return None
@@ -163,7 +167,7 @@ class Resolver:
         if argc > 32:
             return None
         fmt_s = self.cstr(fmt)
-        if fmt_s is None:
+        if not fmt_s:
             return None
         return (self.cstr(filename) or "?", fmt_s, line, argc, level)
 
@@ -187,9 +191,17 @@ def render(fmt: str, args: list[int], res: Resolver) -> str:
             prec = str(nxt())
         v = nxt()
         # %s and %p carry 64-bit firmware addresses without a length modifier.
-        # Only integer conversions take the int width.
+        # Only integer conversions narrow to their C width.
         if conv in "spn":
             pass
+        elif length == "hh":
+            v &= 0xFF
+            if conv in "di" and v & 0x80:
+                v -= 1 << 8
+        elif length == "h":
+            v &= 0xFFFF
+            if conv in "di" and v & 0x8000:
+                v -= 1 << 16
         elif length not in ("ll", "l", "z", "j", "t"):
             v &= 0xFFFFFFFF
             if conv in "di" and v & 0x80000000:
@@ -216,20 +228,24 @@ def render(fmt: str, args: list[int], res: Resolver) -> str:
         return fmt.rstrip("\n") + "  args=" + " ".join(f"0x{a:x}" for a in args)
 
 
-def ring_words(blob: bytes) -> tuple[int, list[int]]:
+def ring_words(blob: bytes) -> tuple[int, list[int | None]]:
     if len(blob) < 16:
         return 0, []
     put = struct.unpack_from("<Q", blob, 0)[0]
     n = (len(blob) - 8) // 8
-    words = list(struct.unpack_from(f"<{n}Q", blob, 8))
+    words: list[int | None] = list(struct.unpack_from(f"<{n}Q", blob, 8))
     if put <= n:
         return put, words[:put]
     start = put % n
     return put, words[start:] + words[:start]
 
 
-def parse_dmesg_rings(text: str) -> dict[int, tuple[int, list[int]]]:
-    """Parse `dump_libos_logs()` lines from Linux dmesg into {ring_idx: (put, words)}."""
+def parse_dmesg_rings(text: str) -> dict[int, tuple[int, list[int | None]]]:
+    """Parse `dump_libos_logs()` lines from Linux dmesg into {ring_idx: (put, words)}.
+
+    Missing positions (e.g. from dropped dmesg lines) are preserved as `None`
+    rather than fabricated zeros.
+    """
     puts: dict[int, int] = {}
     slots: dict[int, dict[int, int]] = {}
     for line in text.splitlines():
@@ -249,7 +265,7 @@ def parse_dmesg_rings(text: str) -> dict[int, tuple[int, list[int]]]:
             for off, grp in enumerate((qm.group(2), qm.group(3), qm.group(4))):
                 ring[pos + off] = int(grp, 16)
 
-    result: dict[int, tuple[int, list[int]]] = {}
+    result: dict[int, tuple[int, list[int | None]]] = {}
     for idx in sorted(set(puts) | set(slots)):
         put = puts.get(idx)
         ring = slots.get(idx, {})
@@ -261,28 +277,121 @@ def parse_dmesg_rings(text: str) -> dict[int, tuple[int, list[int]]]:
         else:
             count = 0
             put = 0
-        words = [ring.get(i, 0) for i in range(count)]
+        words: list[int | None] = [ring.get(i) for i in range(count)]
         result[idx] = (put, words)
     return result
 
 
-def decode_words(name: str, put: int, words: list[int], res: Resolver, raw: bool) -> int:
-    print(f"\n===== LOG{name.upper()}  put={put}  words={len(words)} =====")
+def resolve_ring_names(
+    ring_indices: list[int], fw_path: Path, layout: str = "auto"
+) -> dict[int, str]:
+    """Map ring indices to logical names for LibOS2 ([INIT, RM]) vs LibOS3 ([INIT, INTR, RM])."""
+    if layout == "libos2":
+        names = LOG_NAMES_LIBOS2
+    elif layout == "libos3":
+        names = LOG_NAMES_LIBOS3
+    else:
+        fw_lower = fw_path.name.lower()
+        is_libos2 = "tu10x" in fw_lower or (2 not in ring_indices and len(ring_indices) <= 2)
+        names = LOG_NAMES_LIBOS2 if is_libos2 else LOG_NAMES_LIBOS3
+    return {
+        idx: (names[idx] if 0 <= idx < len(names) else f"ring{idx}")
+        for idx in ring_indices
+    }
+
+
+def decode_packed_records(
+    words: list[int | None], res: Resolver
+) -> tuple[list[tuple[int, int, int, str, int, int, str]], int]:
+    """Walk backwards from the ring tail decoding 580.178.04 `LibosLogCursor` records.
+
+    Returns (chronological records, remaining unparsed leading word count).
+    Each record tuple is (base_idx, task_id, timestamp, filename, line, level, rendered).
+    """
+    records: list[tuple[int, int, int, str, int, int, str]] = []
+    cursor = len(words)
+    while cursor >= 2:
+        ts = words[cursor - 1]
+        meta = words[cursor - 2]
+        if ts is None or meta is None:
+            break
+        entry_qwords = (meta >> 48) & 0xFF
+        if not (2 <= entry_qwords <= MAX_PACKED_ENTRY_QWORDS) or cursor < entry_qwords:
+            break
+        base = cursor - entry_qwords
+        arg_slice = words[base : cursor - 2]
+        if any(a is None for a in arg_slice):
+            break
+        meta_ptr = meta & 0x0000_FFFF_FFFF_FFFF
+        md = res.metadata(meta_ptr)
+        if md is None:
+            break
+        filename, fmt, line, argc, level = md
+        if argc != entry_qwords - 2:
+            break
+        task_id = (meta >> 56) & 0xFF
+        args = [a for a in arg_slice if a is not None]
+        short = filename.replace("\\", "/").rsplit("/", 1)[-1]
+        records.append((base, task_id, ts, short, line, level, render(fmt, args, res)))
+        cursor = base
+    records.reverse()
+    return records, cursor
+
+
+def decode_words(
+    name: str,
+    put: int,
+    words: list[int | None],
+    res: Resolver,
+    raw: bool,
+    fmt_mode: str = "auto",
+) -> int:
+    missing = sum(1 for w in words if w is None)
+    missing_note = f"  missing={missing}" if missing else ""
+    print(f"\n===== LOG{name.upper()}  put={put}  words={len(words)}{missing_note} =====")
     if not words:
         print("(empty)")
         return 0
+
+    if fmt_mode in ("auto", "packed"):
+        packed, rem = decode_packed_records(words, res)
+        if packed or fmt_mode == "packed":
+            if rem > 0 and raw:
+                for idx in range(rem):
+                    w = words[idx]
+                    val = "<missing>" if w is None else f"0x{w:016x}"
+                    print(f"  [{idx:5d}] ?? {val}")
+            for base, task_id, ts, short, line, level, text in packed:
+                print(f"  [{base:5d}] T{task_id} L{level} ts={ts} {short}:{line}: {text}")
+            print(f"-- {len(packed)} packed records decoded, {rem} leading words unparsed")
+            return len(packed)
+
     i = 0
     decoded = unresolved = 0
     while i < len(words):
-        md = res.metadata(words[i])
+        w = words[i]
+        if w is None:
+            unresolved += 1
+            if raw:
+                print(f"  [{i:5d}] ?? <missing>")
+            i += 1
+            continue
+        md = res.metadata(w)
         if md is None:
             unresolved += 1
             if raw:
-                print(f"  [{i:5d}] ?? 0x{words[i]:016x}")
+                print(f"  [{i:5d}] ?? 0x{w:016x}")
             i += 1
             continue
         filename, fmt, line, argc, level = md
-        args = words[i + 1 : i + 1 + argc]
+        arg_slice = words[i + 1 : i + 1 + argc]
+        if len(arg_slice) < argc or any(a is None for a in arg_slice):
+            unresolved += 1
+            if raw:
+                print(f"  [{i:5d}] ?? 0x{w:016x} (truncated/missing args)")
+            i += 1
+            continue
+        args = [a for a in arg_slice if a is not None]
         short = filename.replace("\\", "/").rsplit("/", 1)[-1]
         print(f"  [{i:5d}] L{level} {short}:{line}: {render(fmt, args, res)}")
         decoded += 1
@@ -291,13 +400,19 @@ def decode_words(name: str, put: int, words: list[int], res: Resolver, raw: bool
     if decoded == 0:
         print("   First 32 raw words (send these if nothing decoded):")
         for j in range(0, min(32, len(words)), 4):
-            print("   " + " ".join(f"{w:016x}" for w in words[j : j + 4]))
+            chunk = [
+                "<missing>       " if w is None else f"{w:016x}"
+                for w in words[j : j + 4]
+            ]
+            print("   " + " ".join(chunk))
     return decoded
 
 
-def decode(name: str, blob: bytes, res: Resolver, raw: bool) -> int:
+def decode(
+    name: str, blob: bytes, res: Resolver, raw: bool, fmt_mode: str = "auto"
+) -> int:
     put, words = ring_words(blob)
-    return decode_words(name, put, words, res, raw)
+    return decode_words(name, put, words, res, raw, fmt_mode=fmt_mode)
 
 
 def main() -> int:
@@ -314,11 +429,24 @@ def main() -> int:
         "--logs-dir",
         help="Directory holding raw gsplog_{init,intr,rm}.bin or nvwin_gsplog_{init,intr,rm}.bin",
     )
+    ap.add_argument(
+        "--format",
+        choices=("auto", "packed", "pointer"),
+        default="auto",
+        help="Record format: packed (580 LibosLogCursor), pointer (R620+), or auto (default)",
+    )
+    ap.add_argument(
+        "--layout",
+        choices=("auto", "libos2", "libos3"),
+        default="auto",
+        help="Ring index naming: libos2 ([init, rm]), libos3 ([init, intr, rm]), or auto",
+    )
     ap.add_argument("--raw", action="store_true", help="Also print words that did not resolve")
     ap.add_argument("--sections", action="store_true", help="Print the firmware section table")
     args = ap.parse_args()
 
-    fw = Path(args.fw).read_bytes()
+    fw_path = Path(args.fw)
+    fw = fw_path.read_bytes()
     print(f"Firmware: {args.fw}  size={len(fw)}  head={fw[:8].hex()}")
     regions, table = parse_elf(fw, "fw")
     if args.sections or not regions:
@@ -333,19 +461,23 @@ def main() -> int:
     res = Resolver(regions)
 
     if args.dmesg is not None:
-        text = sys.stdin.read() if args.dmesg == "-" else Path(args.dmesg).read_text(encoding="utf-8", errors="replace")
+        text = (
+            sys.stdin.read()
+            if args.dmesg == "-"
+            else Path(args.dmesg).read_text(encoding="utf-8", errors="replace")
+        )
         rings = parse_dmesg_rings(text)
         if not rings:
             print("No libos log entries found in dmesg input.", file=sys.stderr)
             return 1
+        names = resolve_ring_names(list(rings.keys()), fw_path, layout=args.layout)
         for idx, (put, words) in rings.items():
-            name = LOG_NAMES[idx] if 0 <= idx < len(LOG_NAMES) else f"ring{idx}"
-            decode_words(name, put, words, res, args.raw)
+            decode_words(names[idx], put, words, res, args.raw, fmt_mode=args.format)
         return 0
 
     found = False
     logs_dir = Path(args.logs_dir)
-    for name in LOG_NAMES:
+    for name in LOG_NAMES_LIBOS3:
         candidates = (
             logs_dir / f"gsplog_{name}.bin",
             logs_dir / f"nvwin_gsplog_{name}.bin",
@@ -355,7 +487,7 @@ def main() -> int:
             print(f"\n(missing {candidates[0]})")
             continue
         found = True
-        decode(name, path.read_bytes(), res, args.raw)
+        decode(name, path.read_bytes(), res, args.raw, fmt_mode=args.format)
     if not found:
         print("No gsplog_*.bin / nvwin_gsplog_*.bin files found.", file=sys.stderr)
         return 1
