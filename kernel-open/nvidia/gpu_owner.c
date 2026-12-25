@@ -757,6 +757,10 @@ static unsigned int gddr5x_timing_profile = 0;
 module_param(gddr5x_timing_profile, uint, 0644);
 MODULE_PARM_DESC(gddr5x_timing_profile, "Opt-in Pascal GP102/GP104 GDDR5X runtime memory-timing profile (0=stock default, 1=mild t0=20/t1=5, 2=aggressive t0=16/t1=4; restored on teardown, #171)");
 u32 nv_rs_gddr5x_timing_profile(void) { return READ_ONCE(gddr5x_timing_profile); }
+static unsigned int gm107_cg = 0;
+module_param(gm107_cg, uint, 0444);
+MODULE_PARM_DESC(gm107_cg, "Opt-in GM107 BLCG/SLCG clock gating from 580.178.04 _nv030416rm/_nv030721rm (0=off default, 1=BLCG only, 2=active-core BLCG+SLCG, 3=all powered; restored on teardown)");
+u32 nv_rs_gm107_cg(void) { return gm107_cg; }
 static char gddr5x_timing_map[256] = "";
 module_param_string(gddr5x_timing_map, gddr5x_timing_map, sizeof(gddr5x_timing_map), 0644);
 MODULE_PARM_DESC(gddr5x_timing_map, "Optional per-PCI-BDF Pascal GDDR5X timing profile overrides, e.g. '0000:01:00.0=1,02:00.0=0' (runtime-writable via sysfs, #171)");
