@@ -152,14 +152,19 @@ checks each lease before releasing its backing. A failed page-table
 clear keeps that lease pinned. The stale owner's backing stays pinned
 with the tree.
 
-If individual channel cleanup is incomplete, a new lease generation
-requires both an explicit successful bulk client FREE acknowledgement
-and intact channel evidence on that GPU. With incomplete evidence the
-driver marks the GPU uncertain and leaves the generation unchanged.
-Existing leases involving that GPU stay
-pinned, including leases from other clients. Republishing firmware also
-starts a new generation. Neither event authorizes release of older
-backing. A reboot may be needed to recover those leases and memory.
+A client FREE that never reached firmware or received a definite refusal
+leaves the root and channel records available for retry. A lost reply or
+firmware timeout with residual channels still blocks the endpoint.
+If firmware confirms the client FREE while individual channels remain,
+the driver holds existing requester mappings in those channels' RM
+address spaces. Unknown channel identities require holding all existing
+outbound mappings on that GPU. Other requester spaces with known
+independent identities and mappings where the GPU only supplies backing
+can still drain. A later mapping does not inherit these holds.
+
+A bulk acknowledgement cannot clear earlier uncertainty. Only a new
+firmware session starts a new generation. It cannot authorize release of
+older backing. A reboot may be needed to recover retained memory.
 
 Suspend gates new peer work on the affected endpoints until resume. A
 PCI error or removal closes admission on that endpoint for the rest
@@ -175,9 +180,8 @@ drain permits DMA detach. A failed rollback store leaves its page
 directory quarantined until destruction. Provider removal can withdraw
 that attachment after confirmed root detachment, a check for remaining
 RM root users and a fresh requester fence and PCI drain. Backing pins
-still require normal retirement. A bulk client FREE can advance the lease
-generation while the requester stays online. That same requester can
-still withdraw earlier DMA attachments. A replacement firmware instance
+still require normal retirement. The same requester can withdraw
+DMA from a mapping held after bulk cleanup. A replacement firmware instance
 cannot fence attachments from its predecessor.
 Orderly removal closes admission first and drains both inbound and
 outbound attachments while the requester can still fence. The driver

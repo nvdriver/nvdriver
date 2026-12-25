@@ -2158,26 +2158,54 @@ fn drop_subtree(
 }
 
 fn drop_client(gpu: u32, client: u32) {
-    retire_client_mirrors(gpu, client, false, false);
+    retire_client_mirrors(gpu, client, false);
 }
 
-fn retire_client_mirrors(gpu: u32, client: u32, confirmed_bulk: bool, mut residual: bool) {
-    // Capture lost-reply evidence before deleting any mirrors.
-    let can_advance = confirmed_bulk && peer_session_slot(gpu).is_some()
-        && channel_evidence_intact(gpu);
+// Run under RM before releasing the channel records. The address-space
+// identity, unlike a client or channel handle, survives aliasing and reuse.
+// A missing channel identity may cover any *requester* space on this GPU.
+fn note_bulk_free(
+    g: &Ga10xGpu,
+    client: u32,
+    native: bool,
+    staged: Result<u32, (i32, bool)>,
+) -> bool {
+    let gpu = g.gpu_id;
+    let mut residual = g.objs.client_has_channels(client);
+    let mut unknown = false;
+    for m in &table()[..mirror_hi()] {
+        if m.used && m.gpu == gpu && m.client == client && is_gsp_channel_class(m.class) {
+            residual = true;
+            unknown |= !g.objs.tracks_channel(client, m.object);
+        }
+    }
+    if !residual { return false; }
+    if staged == Ok(0) && native && peer_session_slot(gpu).is_some() && channel_evidence_intact(gpu) {
+        let hold = |space| {
+            // SAFETY: RM serializes this snapshot with peer installs and releases.
+            unsafe { nv_rs_peer_hold_space(gpu, space) };
+        };
+        if unknown { hold(0); } else { g.objs.visit_client_spaces(client, hold); }
+        return true;
+    }
+    // A definite refusal or pre-publication failure leaves the root and
+    // channel records intact for retry. Absence alone is not a successful
+    // acknowledgement, and a published timeout may have taken effect.
+    if is_ga10x_ambiguous_staged(staged) || rm_free_confirmed(staged.map_err(|(e, _)| e)) {
+        channel_uncertain(gpu);
+    }
+    false
+}
+
+fn retire_client_mirrors(gpu: u32, client: u32, assessed: bool) {
     let hi = mirror_hi();
     for i in 0..hi {
         let e = table()[i];
         if e.used && e.gpu == gpu && e.client == client {
-            residual |= is_gsp_channel_class(e.class);
+            if !assessed && is_gsp_channel_class(e.class) {
+                channel_uncertain(gpu);
+            }
             clear_mirror_slot(i);
-        }
-    }
-    if residual {
-        if can_advance {
-            advance_peer_generation(gpu);
-        } else {
-            channel_uncertain(gpu);
         }
     }
 }
@@ -11030,7 +11058,9 @@ fn free_client(
             disp_bind_track_remove_gpu_client(gpu, client);
             purge_modeset_client(gpu, client);
             disable_cuda_limit_for_teardown(g, gpu, client, None);
-            let r = g.rm_free(client, 0, client);
+            let staged = g.rm_free_staged(client, 0, client);
+            retry |= note_bulk_free(g, client, native_endpoint(gpus, gpu), staged);
+            let r = staged.map_err(|(err, _)| err);
             trace(
                 b"free client (client, gpu, status)\0",
                 client,
@@ -11038,11 +11068,6 @@ fn free_client(
                 err(r),
                 0,
             );
-            let residual = g.objs.client_has_channels(client);
-            if r != Ok(0) && (residual || table()[..mirror_hi()].iter().any(|m|
-                m.used && m.gpu == gpu && m.client == client && is_gsp_channel_class(m.class))) {
-                channel_uncertain(gpu);
-            }
             if rm_free_confirmed(r) {
                 // Preserve any unsent disable obligations before dropping this client's mirrors so
                 // a retryable disable error (`BUSY_RETRY` / pre-publish failure) followed by a
@@ -11055,7 +11080,7 @@ fn free_client(
                 // includes OBJECT_NOT_FOUND, because a retried free whose earlier reply was lost
                 // finds the object already gone -- the same status the reclaimer and the KMS
                 // teardown accept as a release.
-                retire_client_mirrors(gpu, client, r == Ok(0) && native_endpoint(gpus, gpu), residual);
+                retire_client_mirrors(gpu, client, true);
                 if ncleared < cleared.len() {
                     cleared[ncleared] = gpu;
                     ncleared += 1;
@@ -13903,6 +13928,10 @@ pub(crate) fn ga10x_stop_channel(
     Some(objs::stop_channel(g, client, sub, handle, immediate))
 }
 
+unsafe extern "C" {
+    fn nv_rs_peer_hold_space(gpu: u32, space: u64);
+}
+
 // BEGIN peer channel evidence
 // Retain negative evidence across mirror deletion and handle reuse. A
 // verified successor session must never authorize draining an older lease.
@@ -13912,15 +13941,11 @@ static OVERFLOW: AtomicBool = AtomicBool::new(false);
 
 struct PeerSession {
     generation: AtomicU64,
-    // First generation published by this firmware instance. Bulk client
-    // cleanup advances generation, but never changes the requester.
-    first: AtomicU64,
     revoke_lost: AtomicBool,
 }
 
 static PEER_SESSIONS: [PeerSession; 6] = [const { PeerSession {
     generation: AtomicU64::new(0),
-    first: AtomicU64::new(0),
     revoke_lost: AtomicBool::new(false),
 } }; 6];
 
@@ -13938,15 +13963,12 @@ pub(crate) fn peer_session(gpu: u32) -> u64 {
 /// still requires exact lease generations at both endpoints.
 pub(crate) fn peer_requester_matches(gpu: u32, generation: u64) -> bool {
     let Some(session) = peer_session_slot(gpu) else { return false };
-    let first = session.first.load(Ordering::SeqCst);
-    first != 0 && !OVERFLOW.load(Ordering::SeqCst)
-        && first <= generation && generation <= session.generation.load(Ordering::SeqCst)
+    generation != 0 && !OVERFLOW.load(Ordering::SeqCst)
+        && generation == session.generation.load(Ordering::SeqCst)
 }
 
-// Advance the lease generation without clearing any uncertainty latch.
-// An accepted bulk FREE ends a client's ability to submit new work, but
-// cannot establish the individual channel acknowledgements for old DMA.
-fn advance_peer_generation(gpu: u32) {
+/// Only successful firmware publication can clear a terminal error.
+pub(crate) fn peer_session_published(gpu: u32) {
     let Some(session) = peer_session_slot(gpu) else { return };
     let Some(next) = session.generation.load(Ordering::SeqCst).checked_add(1) else {
         OVERFLOW.store(true, Ordering::SeqCst);
@@ -13954,13 +13976,6 @@ fn advance_peer_generation(gpu: u32) {
     };
     session.generation.store(next, Ordering::SeqCst);
     retry_native_drain();
-}
-
-/// Only successful firmware publication can clear a terminal error.
-pub(crate) fn peer_session_published(gpu: u32) {
-    let Some(session) = peer_session_slot(gpu) else { return };
-    advance_peer_generation(gpu);
-    session.first.store(session.generation.load(Ordering::SeqCst), Ordering::SeqCst);
     session.revoke_lost.store(false, Ordering::SeqCst);
     for slot in &UNCERTAIN {
         let _ = slot.compare_exchange(u64::from(gpu) + 1, 0, Ordering::SeqCst, Ordering::SeqCst);

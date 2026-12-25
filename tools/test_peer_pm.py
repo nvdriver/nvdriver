@@ -36,7 +36,7 @@ static int read_error;
 #define pcie_capability_read_word(dev, reg, out) (*(out) = devsta, read_error)
 static unsigned tu116_native_mask = 1, force_p2p = 0x11;
 static bool peer_route_probe, peer_vmm_read, peer_vmm_relay;
-struct nv_peer_buf { struct pci_dev *owner, *requester; bool invalid; unsigned slot, status_errors; void *sgt, *att, *buf; struct { unsigned len; } vec; };
+struct nv_peer_buf { struct pci_dev *owner, *requester; bool invalid, bulk_held; unsigned long long space; unsigned slot, status_errors; void *sgt, *att, *buf; struct { unsigned len; } vec; };
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
 #define to_pci_dev(p) (p)
 #define pci_channel_offline(d) false
@@ -72,6 +72,7 @@ static unsigned unmaps, detaches, wakes, attempts;
 #define wait_event_timeout(q,condition,t) (assert(!rm_lock && !nv_rs_uvm_lock && !nv_peer_gate), (condition))
 static void nv_rs_uvm_withdraw_provider(unsigned gpu);
 static unsigned long nv_peer_blocked, nv_peer_draining;
+#define DEFINE_MUTEX(name) int name
 #define mutex_lock(p) assert(!(*(p))++)
 #define mutex_unlock(p) assert((*(p))-- == 1)
 #define atomic_read(p) (*(p))
@@ -81,7 +82,7 @@ model += uvm[uvm.index("#define NV_PEER_PAIRS"):uvm.index("static int nv_peer_sl
 model += body((root / "kernel-open/nvidia/rmapi_node.c").read_text(), "bool nv_rs_native_policy_enabled(")
 for name in ("u32 nv_rs_native_mask(", "static int nv_peer_slot(", "static int nv_peer_lab_slot(", "static bool nv_peer_member(", "static bool nv_peer_close_endpoint(", "bool nv_rs_peer_block_endpoint(", "static bool nv_peer_requester_available(", "static bool nv_peer_withdraw_pending(", "void nv_rs_peer_retire_requester("):
     model += "\n" + body(uvm, name)
-for name in ("static bool nv_peer_registered(", "bool nv_rs_peer_endpoints_open(", "static bool nv_peer_endpoint(", "bool nv_rs_peer_drainable(", "bool nv_rs_peer_dma_drainable(", "int nv_rs_peer_read_status(", "bool nv_rs_peer_valid(",
+for name in ("static bool nv_peer_registered(", "bool nv_rs_peer_endpoints_open(", "static bool nv_peer_endpoint(", "static bool nv_peer_fenceable(", "void nv_rs_peer_hold_space(", "bool nv_rs_peer_drainable(", "bool nv_rs_peer_dma_drainable(", "int nv_rs_peer_read_status(", "bool nv_rs_peer_valid(",
              "static bool nv_peer_pair_suspended(", "bool nv_rs_peer_pm_busy(", "void nv_rs_peer_pm_done(", "int nv_rs_peer_provider_init(",
              "static int nv_peer_native_slot(", "static void nv_peer_register_slot(", "static void nv_peer_detach_dma(",
              "void nv_rs_uvm_peer_unmap(", "bool nv_rs_peer_withdraw_dma(", "void nv_rs_peer_withdraw_provider("):
@@ -133,6 +134,29 @@ static void capacity(void)
     mutex_lock(&nv_peer_gate);
     assert(nv_peer_native_slot(-1, 31) < 0 && nv_peer_native_slot(10, 31) < 0);
     assert(nv_peer_native_slot(1, 1) < 0 && nv_peer_native_slot(6, 1) < 0);
+
+    /* A client close only holds matching outbound cookies. An unknown
+     * channel holds all old outbound cookies. Neither changes later maps. */
+    struct nv_peer_buf old[5] = {0};
+    for (int i = 0; i < 3; i++)
+        publish(&old[i], hub, gpu);
+    old[0].space = 7;
+    old[1].space = 8;
+    publish(&old[3], gpu, hub);
+    old[3].space = 7;
+    mutex_unlock(&nv_peer_gate);
+    nv_rs_peer_hold_space(0x2900, 7);
+    assert(!nv_rs_peer_drainable(&old[0]) && !nv_rs_peer_drainable(&old[2]));
+    assert(nv_rs_peer_dma_drainable(&old[0]));
+    assert(nv_rs_peer_drainable(&old[1]) && nv_rs_peer_drainable(&old[3]));
+    nv_rs_peer_hold_space(0x2900, 0);
+    assert(!nv_rs_peer_drainable(&old[1]) && nv_rs_peer_drainable(&old[3]));
+    mutex_lock(&nv_peer_gate);
+    publish(&old[4], hub, gpu);
+    old[4].space = 7;
+    assert(nv_rs_peer_drainable(&old[4]));
+    for (int i = 0; i < 5; i++)
+        nv_rs_uvm_peer_unmap(old[i].requester, &old[i], 0, 0);
 
     /* Six-card Strata distribution, with all hub requests on one pair. */
     for (int i = 0; i < 275; i++)
@@ -192,7 +216,7 @@ static void capacity(void)
         assert(!nv_peer_attached[i]);
     for (int i = 0; i < 9; i++)
         assert(!nv_peer_inbound[i] && !nv_peer_outbound[i] && !nv_peer_refs[i]);
-    assert(!nv_peer_active && unmaps == 960 + ARRAY_SIZE(cookies) && detaches == unmaps);
+    assert(!nv_peer_active && unmaps == ARRAY_SIZE(old) + 960 + ARRAY_SIZE(cookies) && detaches == unmaps);
     mutex_unlock(&nv_peer_gate);
 }
 
@@ -466,7 +490,7 @@ int main(void)
 with tempfile.TemporaryDirectory() as t:
     exe = Path(t)/"aer"
     subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-I", root/"kernel-open/nvidia",
-                    "-I", root/"src/nvidia/kernel", "-x", "c", "-", "-o", exe],
+                    "-I", root/"kernel-open/common", "-I", root/"src/nvidia/kernel", "-x", "c", "-", "-o", exe],
                    input=aer_model, text=True, check=True)
     subprocess.run([exe], check=True)
 print("PASS AER blocks runtime DMA before peer gate with diagnostic lock free or busy")

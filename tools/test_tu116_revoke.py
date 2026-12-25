@@ -73,7 +73,8 @@ fn retry_tree_removal(_: &mut SysmemPageTree,_:&mut ())->Result<(),NvStatus>{pan
         f = function('rmapi_node.rs', 'unsafe fn flush_gpu_tlb_completed(')
         # Debug output permits both the old unit return and the new bool.
         prog = '''use std::ptr;
-mod gsp_route {pub fn ga10x_flush(g:u32)->Option<bool>{match g {1=>Some(false),2=>Some(true),_=>None}} pub fn ga10x_flush_all()->(bool,bool){(true,false)}}
+enum InvalidateMembar {Sys}
+mod gsp_route {pub fn ga10x_flush(g:u32,_:super::InvalidateMembar)->Option<bool>{match g {1=>Some(false),2=>Some(true),_=>None}} pub fn ga10x_flush_all()->(bool,bool){(true,false)}}
 struct Engines; static mut LIVE_ENGINES:Engines=Engines;
 impl Engines {fn flush_gpu_tlb_completed(&mut self,g:u32,_:u64)->(bool,bool){assert_ne!(g,1);(g==3,g==3)}}
 ''' + f + '''\nfn main(){ for (g,want) in [(1,false),(2,true),(3,true),(4,false),(0,false)] {assert_eq!(format!("{:?}",unsafe{flush_gpu_tlb_completed(g,10)}),want.to_string());}}'''

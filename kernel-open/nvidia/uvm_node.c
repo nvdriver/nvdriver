@@ -318,8 +318,9 @@ static const struct file_operations nv_rs_uvm_fops;
  * (streaming-mapped under the widened DMA mask) and UVM semaphore pools,
  * plus 16 KiB coherent contiguous ring for GV100 replayable faults. */
 int nv_rs_uvm_peer_map(void *local_dev, u32 owner_gpu, u64 cpu_resource, u64 bytes,
-                       u64 *dma_out, void **owner_out, void *incumbent);
+                       u64 *dma_out, void **owner_out, void *incumbent, u64 space);
 void nv_rs_uvm_peer_unmap(void *local_dev, void *owner_dev, u64 dma, u64 bytes);
+void nv_rs_peer_hold_space(u32 gpu, u64 space);
 void *nv_rs_uvm_dev_get(u32 gpu_id);
 void nv_rs_uvm_dev_put(void *dev_ptr);
 int nv_rs_uvm_alloc_pt_page_for_dev(void *dev_ptr, u64 *dma_out, void **cpu_out,
@@ -599,11 +600,12 @@ bool nv_rs_peer_retire_begin(void *cookie) { return false; }
 void nv_rs_peer_retire_end(void) {}
 int nv_rs_peer_read_status(void *cookie) { return -EOPNOTSUPP; }
 int nv_rs_uvm_peer_map(void *local_dev, u32 owner_gpu, u64 resource,
-                       u64 bytes, u64 *dma_out, void **owner_out, void *incumbent)
+                       u64 bytes, u64 *dma_out, void **owner_out, void *incumbent, u64 space)
 {
     return -EOPNOTSUPP;
 }
 void nv_rs_uvm_peer_unmap(void *local_dev, void *owner_dev, u64 dma, u64 bytes) {}
+void nv_rs_peer_hold_space(u32 gpu, u64 space) {}
 #else
 /* PVE 7.0 laboratory path. A private, immutable, single-range dma-buf.
  * No fd, mmap or external attachment. RM holds a backing pin independently.
@@ -693,6 +695,8 @@ struct nv_peer_buf {
     struct sg_table *sgt;
     unsigned int slot;
     unsigned int status_errors;
+    u64 space;
+    bool bulk_held;
     bool invalid;
 };
 
@@ -707,6 +711,9 @@ struct nv_peer_buf {
 #define NV_PEER_RESERVE 16
 static struct nv_peer_buf *nv_peer_slots[NV_PEER_ROUTES * NV_PEER_DMA_LIMIT];
 static atomic_t nv_peer_attached[NV_PEER_ROUTES];
+/* Slot lifetime during the RM-only walk below. Never take the peer gate
+ * while holding this mutex. Release can already hold the gate. */
+static DEFINE_MUTEX(nv_peer_slots_lock);
 
 static int nv_peer_slot(bool relay, unsigned int requester, unsigned int owner)
 {
@@ -934,7 +941,7 @@ void nv_rs_peer_withdraw_provider(struct pci_dev *d, unsigned int gpu)
 /* Only the requester can issue DMA via this mapping. An offline owner
  * forbids publication, but must not prevent a healthy requester from
  * fencing its own transactions and detaching an existing mapping. */
-bool nv_rs_peer_drainable(void *cookie)
+static bool nv_peer_fenceable(void *cookie)
 {
     struct nv_peer_buf *p = cookie;
     return nv_peer_registered(p) && !READ_ONCE(p->invalid) &&
@@ -942,12 +949,40 @@ bool nv_rs_peer_drainable(void *cookie)
            nv_peer_requester_available(to_pci_dev(p->requester));
 }
 
+/* A bulk client FREE is not per-channel completion. Keep only the
+ * existing requester cookies that a residual channel could use. The gate
+ * excludes publication, and the slot lock excludes final cookie removal.
+ * Unknown identities match all requester spaces, never an owner alone. */
+void nv_rs_peer_hold_space(u32 gpu, u64 space)
+{
+    unsigned int i;
+
+    mutex_lock(&nv_peer_gate);
+    mutex_lock(&nv_peer_slots_lock);
+    for (i = 0; i < ARRAY_SIZE(nv_peer_slots); i++) {
+        struct nv_peer_buf *p = nv_peer_slots[i];
+        if (p && (to_pci_dev(p->requester)->bus->number << 8) == gpu &&
+            (!space || !p->space || p->space == space))
+            WRITE_ONCE(p->bulk_held, true);
+    }
+    mutex_unlock(&nv_peer_slots_lock);
+    mutex_unlock(&nv_peer_gate);
+}
+
+/* Withdrawal can still fence and detach DMA. Only backing retirement
+ * requires individual channel evidence. */
+bool nv_rs_peer_drainable(void *cookie)
+{
+    struct nv_peer_buf *p = cookie;
+    return nv_peer_fenceable(p) && !READ_ONCE(p->bulk_held);
+}
+
 /* RM and UVM serialize detach. A withdrawn cookie can still be drained
  * for backing retirement, but has no DMA attachment left to fence. */
 bool nv_rs_peer_dma_drainable(void *cookie)
 {
     struct nv_peer_buf *p = cookie;
-    return nv_rs_peer_drainable(p) && p->sgt;
+    return nv_peer_fenceable(p) && p->sgt;
 }
 
 bool nv_rs_peer_valid(void *cookie)
@@ -963,7 +998,7 @@ bool nv_rs_peer_valid(void *cookie)
 bool nv_rs_peer_retire_begin(void *cookie)
 {
     mutex_lock(&nv_peer_gate);
-    if (atomic_read(&nv_peer_active) > 0 && nv_rs_peer_drainable(cookie))
+    if (atomic_read(&nv_peer_active) > 0 && nv_peer_fenceable(cookie))
         return true;
     mutex_unlock(&nv_peer_gate);
     return false;
@@ -983,18 +1018,18 @@ int nv_rs_peer_read_status(void *cookie)
 {
     struct nv_peer_buf *p = cookie;
     u16 status;
-    if (!nv_rs_peer_drainable(p) || !pci_is_pcie(to_pci_dev(p->requester)))
+    if (!nv_peer_fenceable(p) || !pci_is_pcie(to_pci_dev(p->requester)))
         return -ENODEV;
     if (pcie_capability_read_word(to_pci_dev(p->requester), PCI_EXP_DEVSTA, &status)
         || status == 0xffff) {
-        if (!nv_rs_peer_drainable(p))
+        if (!nv_peer_fenceable(p))
             return -ENODEV;
         if (p->status_errors >= 3)
             return -EIO;
         p->status_errors++;
         return 2;
     }
-    if (!nv_rs_peer_drainable(p))
+    if (!nv_peer_fenceable(p))
         return -ENODEV;
     p->status_errors = 0;
     return !!(status & PCI_EXP_DEVSTA_TRPND);
@@ -1232,15 +1267,17 @@ put:
 }
 
 int nv_rs_uvm_peer_map(void *local_dev, u32 owner_gpu, u64 cpu_resource, u64 bytes,
-                       u64 *dma_out, void **owner_out, void *incumbent)
+                       u64 *dma_out, void **owner_out, void *incumbent, u64 space)
 {
     int ret = -EOPNOTSUPP;
     mutex_lock(&nv_peer_gate);
     if ((nv_rs_lab_read_enabled() && bytes <= SZ_2M) ||
          (nv_rs_native_mask() && capable(CAP_SYS_ADMIN) && bytes <= SZ_256M)) {
         ret = nv_peer_map_locked(local_dev, owner_gpu, cpu_resource, bytes, dma_out, owner_out, NULL, incumbent);
-        if (!ret)
+        if (!ret) {
+            ((struct nv_peer_buf *)*owner_out)->space = space;
             atomic_inc(&nv_peer_active);
+        }
     }
     mutex_unlock(&nv_peer_gate);
     return ret;
@@ -1274,7 +1311,7 @@ bool nv_rs_peer_withdraw_dma(void *cookie)
     struct nv_peer_buf *p = cookie;
 
     lockdep_assert_held(&nv_peer_gate);
-    if (!nv_rs_peer_drainable(p) ||
+    if (!nv_peer_fenceable(p) ||
         (!(nv_peer_blocked & BIT(to_pci_dev(p->owner)->bus->number - 0x21)) &&
          !(nv_peer_draining & BIT(to_pci_dev(p->requester)->bus->number - 0x21))))
         return false;
@@ -1291,7 +1328,9 @@ void nv_rs_uvm_peer_unmap(void *local_dev, void *owner_dev, u64 dma, u64 bytes)
     WARN_ON_ONCE(p->requester != local_dev || p->vec.len != bytes ||
                  (p->sgt && sg_dma_address(p->sgt->sgl) != dma));
     nv_peer_detach_dma(p);
+    mutex_lock(&nv_peer_slots_lock);
     WRITE_ONCE(nv_peer_slots[p->slot], NULL);
+    mutex_unlock(&nv_peer_slots_lock);
     dma_buf_put(p->buf);
     if (peer_vmm_read)
         dev_info((struct device *)local_dev, "TU116 RO DMA detached bytes=%llu\n", bytes);

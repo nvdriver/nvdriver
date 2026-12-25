@@ -317,31 +317,43 @@ use std::{ptr, sync::atomic::{AtomicBool,AtomicUsize,Ordering::SeqCst}};
 static FAIL_FIRST: AtomicBool = AtomicBool::new(true);
 static FREED: AtomicUsize = AtomicUsize::new(0);
 static TLB_FLUSH_PENDING: AtomicBool = AtomicBool::new(true);
+use std::mem;
+fn publish_and_schedule_deferred_tlb_drain(){TLB_FLUSH_PENDING.store(true,SeqCst);}
+#[derive(PartialEq)]
+enum TreeHold { Normal, Unstopped, Kept }
+struct Removed(u64);
+impl Removed {
+ fn set(&mut self,index:usize){self.0 |= 1<<index}
+ fn test(&self,index:usize)->bool{self.0 & (1<<index)!=0}
+}
 struct SysmemPageTree {
+    generation:u64, vid_lost:bool, stopped:bool, vid_loss:u64, hold:TreeHold,
+    managed_unmap_skipped:bool, tlb_flush_needed:bool, flush_failure_known:bool,
     active: bool, gpu_id: u32, owner: usize, closed_owner: u16, drain_flush_failed: bool
 }
 static mut PAGE_TREES: [SysmemPageTree;2] = [
-    SysmemPageTree{active:true,gpu_id:1,owner:usize::MAX,closed_owner:11,drain_flush_failed:false},
-    SysmemPageTree{active:true,gpu_id:2,owner:usize::MAX,closed_owner:22,drain_flush_failed:false}
+    SysmemPageTree{active:true,generation:1,vid_lost:false,stopped:false,vid_loss:0,hold:TreeHold::Normal,managed_unmap_skipped:false,tlb_flush_needed:false,flush_failure_known:false,gpu_id:1,owner:usize::MAX,closed_owner:11,drain_flush_failed:false},
+    SysmemPageTree{active:true,generation:1,vid_lost:false,stopped:false,vid_loss:0,hold:TreeHold::Normal,managed_unmap_skipped:false,tlb_flush_needed:false,flush_failure_known:false,gpu_id:2,owner:usize::MAX,closed_owner:22,drain_flush_failed:false}
 ];
 const PAGE_4K:u64=4096;
 #[derive(Clone,Copy)]
 enum SplitTlb { Locked, TryLock }
 impl SysmemPageTree {
-    fn unmap_range_in(&mut self,base:u64,len:u64,mode:SplitTlb)->bool{
+    """ + function('uvm_node.rs','fn owes_tlb_flush(') + r"""
+    fn unmap_range_for_free(&mut self,base:u64,len:u64,mode:SplitTlb)->bool{
         assert!(matches!(mode, SplitTlb::Locked));
         assert_eq!((base,len),(u64::from(self.gpu_id)*PAGE_4K,PAGE_4K));
         self.gpu_id!=1 || !FAIL_FIRST.load(SeqCst)
     }
 }
-struct ManagedRange {base:u64, unmap_pending:bool, pending_free:bool, owner:usize, closed_owner:u16, pages:u32, cpu_pages:usize}
+struct ManagedRange {removed_from:Removed,closed_generation:u64,vid_losses:u64,unheld_unmap_pending:bool,base:u64, unmap_pending:bool, pending_free:bool, owner:usize, closed_owner:u16, pages:u32, cpu_pages:usize}
 impl ManagedRange {
-    fn empty()->Self{Self{base:0,unmap_pending:false,pending_free:false,owner:0,closed_owner:0,pages:0,cpu_pages:0}}
-""" + function('uvm_node.rs','fn matches_tree(') + r"""
+    fn empty()->Self{Self{removed_from:Removed(0),closed_generation:0,vid_losses:0,unheld_unmap_pending:false,base:0,unmap_pending:false,pending_free:false,owner:0,closed_owner:0,pages:0,cpu_pages:0}}
+""" + function('uvm_node.rs','fn matches_tree(') + function('uvm_node.rs','fn left_in_tree(') + function('uvm_node.rs','fn unmap_from_unheld_trees(') + r"""
 }
 static mut MANAGED_RANGES: [ManagedRange;2] = [
-    ManagedRange{base:1*PAGE_4K,unmap_pending:true,pending_free:true,owner:usize::MAX,closed_owner:11,pages:1,cpu_pages:1},
-    ManagedRange{base:2*PAGE_4K,unmap_pending:true,pending_free:true,owner:usize::MAX,closed_owner:22,pages:1,cpu_pages:2}
+    ManagedRange{removed_from:Removed(0),closed_generation:1,vid_losses:0,unheld_unmap_pending:false,base:1*PAGE_4K,unmap_pending:true,pending_free:true,owner:usize::MAX,closed_owner:11,pages:1,cpu_pages:1},
+    ManagedRange{removed_from:Removed(0),closed_generation:1,vid_losses:0,unheld_unmap_pending:false,base:2*PAGE_4K,unmap_pending:true,pending_free:true,owner:usize::MAX,closed_owner:22,pages:1,cpu_pages:2}
 ];
 fn managed_tlb_flushed(tree:&SysmemPageTree,locked:bool)->bool{
     assert!(locked);
@@ -351,7 +363,7 @@ fn free_managed_backing_pages(n:usize,p:usize){
     assert_eq!(n,1);
     assert_eq!(FREED.fetch_or(p,SeqCst)&p,0);
 }
-""" + function('uvm_node.rs','fn drain_deferred_tlb_and_frees(') + r"""
+""" + function('uvm_node.rs','fn managed_slot_held(') + function('uvm_node.rs','fn managed_teardown_blocked(') + function('uvm_node.rs','fn drain_deferred_tlb_and_frees(') + r"""
 fn main(){
     drain_deferred_tlb_and_frees(true);
     assert!(TLB_FLUSH_PENDING.load(SeqCst));
@@ -484,6 +496,8 @@ struct Tree{gpu_id:u32,vid_lost:bool,peer_mappings:Vec<Option<Lease>>,clears:Vec
  pdb_detached:bool,quarantine_unset_pending:bool,hold:TreeHold,rm_space_id:u64,root_phys:u64,tlb_rollback_pending:bool}
 impl Tree{
  fn root_vid(&self)->bool{false}
+ fn retry_pending_big_restore(&mut self)->Result<(),NvStatus>{Ok(())}
+ fn retry_pending_orphan_clear(&mut self)->Result<(),NvStatus>{Ok(())}
  fn flush_tlb_checked(&mut self)->Result<(),NvStatus>{self.finish_tlb_recovery();Ok(())}
  fn unmap_range(&mut self,va:u64,len:u64)->bool{
     assert_eq!(STAGE.load(SeqCst),0);

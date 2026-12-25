@@ -66,6 +66,7 @@ unsafe extern "C" {
         dma: *mut u64,
         owner: *mut *mut c_void,
         incumbent: *mut c_void,
+        space: u64,
     ) -> i32;
     fn nv_rs_uvm_peer_unmap(dev: *mut c_void, owner: *mut c_void, dma: u64, bytes: u64);
     fn nv_rs_uvm_dev_put(dev_ptr: *mut c_void);
@@ -1453,7 +1454,7 @@ impl SysmemPageTree {
             KernelVec::new_zeroed(pages.div_ceil(usize::BITS as usize)).ok_or(status::NO_MEMORY)?;
         let (mut dma, mut owner) = (0, ptr::null_mut());
         let rc = unsafe {
-            nv_rs_uvm_peer_map(self.dev, owner_gpu, resource, bytes, &mut dma, &mut owner, incumbent)
+            nv_rs_uvm_peer_map(self.dev, owner_gpu, resource, bytes, &mut dma, &mut owner, incumbent, self.rm_space_id)
         };
         if rc != 0 {
             retired.clear_and_free();

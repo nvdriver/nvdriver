@@ -388,7 +388,20 @@ impl Objects {
     }
 
     pub(crate) fn client_has_channels(&self, client: u32) -> bool {
-        self.chan.iter().any(|c| c.occupied() && c.client == client)
+        self.chan.iter().any(|c| c.occupied() && !c.free_deferred && c.client == client)
+    }
+
+    /// Before client_free clears the channels, retain the old mappings in
+    /// each requester VA space that lost individual retirement evidence.
+    pub(crate) fn visit_client_spaces(&self, client: u32, mut visit: impl FnMut(u64)) {
+        let mut last = None;
+        for c in self.active_channels() {
+            if c.occupied() && !c.free_deferred && c.client == client && last != Some(c.peer_space_id) {
+                visit(c.peer_space_id);
+                if c.peer_space_id == 0 { break; }
+                last = Some(c.peer_space_id);
+            }
+        }
     }
 
     fn active_tsgs(&self) -> &[Tsg] {
@@ -4552,7 +4565,7 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
 #[inline(never)]
 pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
     for i in 0..g.objs.chan_end {
-        if g.objs.chan[i].occupied() && g.objs.chan[i].client == client {
+        if g.objs.chan[i].occupied() && !g.objs.chan[i].free_deferred && g.objs.chan[i].client == client {
             // free_client captured the residual channels before this
             // cleanup and handles the bulk result under the same RM lock.
             chan_release(g, i);

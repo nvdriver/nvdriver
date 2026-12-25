@@ -19,6 +19,7 @@ impl Reg{
 }
 struct Mem{regs:Reg,flush:bool}
 impl Mem{
+ fn invalidate_locked<T>(&self,f:impl FnOnce()->T)->T{f()}
  fn fb_flush(&self)->Result<(),i32>{
     assert!(self.regs.writes.borrow().is_empty());
     self.regs.writes.borrow_mut().push((0x70000,1));
