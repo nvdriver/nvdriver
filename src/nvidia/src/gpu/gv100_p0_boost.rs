@@ -706,7 +706,7 @@ pub struct SavedP0State {
     pub cur_gpc_ndiv: u16,
     pub cur_vid_duty: u32,
     pub tier: ThermalTier,
-    /// A ramp of a thermal step did not arrive, so XBAR, NVD and SYS may not match the GPC clock.
+    /// A thermal step left one of the four clocks behind, so XBAR, NVD and SYS may not match the GPC clock.
     pub fabric_pending: bool,
 }
 
@@ -1169,28 +1169,33 @@ fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
     (cur, true)
 }
 
-/// Ramps the GPC with XBAR, NVD and SYS. Returns the GPC NDIV and whether the ramp arrived.
+/// Ramps the GPC with XBAR, NVD and SYS. Returns the GPC NDIV and whether the ramp arrived. `pending` says
+/// whether one of the four was left behind.
 /// Up needs all four locked and readable. Down never waits for the three, so that a hot card always steps down:
 /// they go first, but if one cannot be read or moved, the GPC goes down all the same.
 fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     from: u16,
     to: u16,
+    pending: &mut bool,
     delay_us: &mut D,
 ) -> (u16, bool) {
     let [xbar, nvd, sys] = fabric_ndiv_for_gpc(to);
     let ndivs = locked_ndivs(regs);
+    *pending = true;
     if to < from {
-        if let Ok(ndivs) = ndivs {
-            let _ = ramp_naflls(regs, ndivs, [xbar, nvd, sys, ndivs[3]], delay_us);
-        }
-        return ramp_single_gpc(regs, from, to, delay_us);
+        let followed =
+            ndivs.is_ok_and(|ndivs| ramp_naflls(regs, ndivs, [xbar, nvd, sys, ndivs[3]], delay_us));
+        let (cur, moved) = ramp_single_gpc(regs, from, to, delay_us);
+        *pending = !(followed && moved);
+        return (cur, moved);
     }
     let Ok([x, n, s, _]) = ndivs else {
         return (from, false);
     };
     let (cur, moved) = ramp_single_gpc(regs, from, to, delay_us);
     let arrived = moved && ramp_naflls(regs, [x, n, s, to], [xbar, nvd, sys, to], delay_us);
+    *pending = !arrived;
     (cur, arrived)
 }
 
@@ -1469,8 +1474,10 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     let next_duty = vid_duty_for_ndiv(next_ndiv);
     let volt_synced = state.cur_vid_duty != VID_DUTY_UNKNOWN && state.cur_vid_duty == next_duty;
     if state.fabric_pending && state.cur_gpc_ndiv == next_ndiv && volt_synced {
-        // The GPC is where it should be, on its own rail: bring the three that a failed ramp left behind.
-        state.fabric_pending = !ramp_gpc_with_fabric(regs, next_ndiv, next_ndiv, &mut delay_us).1;
+        // A step left some of the three behind. The GPC already runs at this clock, and at its rule the three need
+        // no more rail than the GPC does. `volt_synced` is only the driver's own record, not a measured rail.
+        let pending = &mut state.fabric_pending;
+        let _ = ramp_gpc_with_fabric(regs, next_ndiv, next_ndiv, pending, &mut delay_us);
     }
     if next_tier == state.tier && state.cur_gpc_ndiv == next_ndiv && volt_synced {
         return None;
@@ -1499,20 +1506,28 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
                 }
             }
         }
-        let (reached, ok) =
-            ramp_gpc_with_fabric(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
+        let (reached, ok) = ramp_gpc_with_fabric(
+            regs,
+            state.cur_gpc_ndiv,
+            next_ndiv,
+            &mut state.fabric_pending,
+            &mut delay_us,
+        );
         state.cur_gpc_ndiv = reached;
-        state.fabric_pending = !ok;
         if !ok {
             return None;
         }
     } else if next_ndiv < state.cur_gpc_ndiv {
         // Lowering clock: ramp clock DOWN first; only lower voltage once the
         // clock ramp completed cleanly so GPC is never undervolted.
-        let (reached, ok) =
-            ramp_gpc_with_fabric(regs, state.cur_gpc_ndiv, next_ndiv, &mut delay_us);
+        let (reached, ok) = ramp_gpc_with_fabric(
+            regs,
+            state.cur_gpc_ndiv,
+            next_ndiv,
+            &mut state.fabric_pending,
+            &mut delay_us,
+        );
         state.cur_gpc_ndiv = reached;
-        state.fabric_pending = !ok;
         if !ok {
             return None;
         }
@@ -3955,7 +3970,8 @@ mod tests {
     }
 
     /// XBAR not locked, the request of SYS not readable, a refused write to SYS after XBAR and NVD have moved: the
-    /// GPC and the rail go down as they do without the three. Up again only with all four.
+    /// GPC and the rail go down as they do without the three. Up again only with all four. Once the fault is gone, the
+    /// three follow, also on a card that stays hot.
     #[test]
     fn a_hot_card_steps_down_whatever_state_the_fabric_is_in() {
         let sys_req = NAFLL_SYS + NAFLL_OFF_SW_FREQ_REQ;
@@ -3969,6 +3985,7 @@ mod tests {
             else {
                 panic!("expected boost");
             };
+            let good = rd(&mut gpu, offset);
             match word {
                 Some(word) => {
                     gpu.0.regs.insert(offset, word);
@@ -3983,7 +4000,15 @@ mod tests {
                 gpu.0.regs.insert(THERM_TEMP_C, 68);
                 assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_none());
                 assert_eq!(requested(&mut gpu.0), ndivs, "{offset:#x} {word:x?}");
+                gpu.0.regs.insert(offset, good);
             }
+            gpu.2 = 0;
+            gpu.0.regs.insert(THERM_TEMP_C, 82);
+            // Two ticks: the refused step up has raised the rail, and that goes back first.
+            for _ in 0..2 {
+                let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+            }
+            assert_eq!(requested(&mut gpu.0), [152, 144, 148, 160]);
         }
     }
 
