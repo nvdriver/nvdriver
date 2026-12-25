@@ -1440,11 +1440,7 @@ fn run_sec2_hs_acr(
 
     // If SEC2 remained in HS mode after locking WPR1 & authenticating PMU/GR,
     // reset SEC2 so it is not left wedged (WPR1 and PMU LS stay intact).
-    let sec2_reset_err = if sec2_sctl_res.is_ok_and(|w| !is_pri_fault_word(w) && (w & 0x2) != 0) {
-        reset_falcon_engctl(guard, SEC2_BASE, 5).err()
-    } else {
-        None
-    };
+    let sec2_reset_err = reset_sec2_if_hs_mode(guard, sec2_sctl_res).err();
 
     notes.note(0x4c47_0120, mb.first);
     notes.note(0x4c47_0121, mb.second);
@@ -1477,6 +1473,17 @@ fn run_sec2_hs_acr(
         pmu_ls_ready,
         sec2_ls_ready,
     })
+}
+
+#[inline(never)]
+fn reset_sec2_if_hs_mode(
+    guard: &mut LockedGpuRegisters,
+    sec2_sctl_res: Result<u32, i32>,
+) -> Result<(), i32> {
+    if sec2_sctl_res.is_ok_and(|w| !is_pri_fault_word(w) && (w & 0x2) != 0) {
+        reset_falcon_engctl(guard, SEC2_BASE, 5)?;
+    }
+    Ok(())
 }
 
 #[inline(never)]
@@ -1606,6 +1613,8 @@ pub(crate) fn run_stage1_acr(
         }
         if pre_verify == NvStatus::OK {
             restore_flush_address_register(guard, &notes, flush_word)?;
+            let sec2_sctl_res = guard.read(SEC2_BASE + 0x240);
+            reset_sec2_if_hs_mode(guard, sec2_sctl_res)?;
             let pmu_ls_ready = is_valid_sctl_ls_ready(guard.read(PMU_BASE + 0x240));
             let sec2_ls_ready = is_valid_sctl_ls_ready(guard.read(SEC2_BASE + 0x240));
             return Ok(Some(Stage1Result {
