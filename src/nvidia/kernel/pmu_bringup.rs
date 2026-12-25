@@ -6652,11 +6652,16 @@ fn pmu_send_built(io: &mut PmuIo<'_, '_>, cmd: usize) -> (u32, u32) {
         // SAFETY: the logger consumes only scalar values.
         unsafe { nv_rs_pmu_power_log(gpu_id, 10, u32::from(class), cpuctl, 0) };
     }
-    let st = match outcome.status {
+    (pmu_request_status(outcome.status), cpuctl)
+}
+
+/// The status of a request for the log: 0x8000_0000 is set if the transport refused it.
+#[cfg(not(nv_rs_edu_guest))]
+fn pmu_request_status(status: Result<NvStatus, NvStatus>) -> u32 {
+    match status {
         Ok(st) => st.0,
         Err(st) => 0x8000_0000 | st.0,
-    };
-    (st, cpuctl)
+    }
 }
 
 /// The (mW, mA) of `channel` (0: the total) from the copy-out record the PMU fills.
@@ -6674,23 +6679,29 @@ fn pmu_status_record(io: &mut PmuIo<'_, '_>, channel: u8) -> Result<(u32, u32), 
 /// One live board-power read (mW) for the monitor tick. None until the PMU took this
 /// session's groups.
 ///
-/// After a failed read (including a reply timeout) the next one waits (`PowerReadPacing`) and is
-/// sent only once the PMU has answered every request that timed out: such a request may still act
-/// in firmware until its late reply, and an answer shows that the PMU runs. So a PMU that is silent
-/// or halted, or a failed transport, gets nothing more. The first failure of a series is logged
-/// (stage 8: status, CPUCTL). What the clock does meanwhile: stock divergence SD-186.
+/// A read is sent only once the PMU has answered every request that timed out, whoever sent it: such
+/// a request may still act in firmware until its late reply, and an answer shows that the PMU runs.
+/// So a PMU that is silent or halted, or a failed transport, gets nothing more. A read that is not
+/// sent has failed like any other. After a failed read the next one waits (`PowerReadPacing`). The
+/// first failure of a series is logged (stage 8: status, CPUCTL). What the clock does meanwhile:
+/// stock divergence SD-186.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     let (mask, count) = (*field!(io, status_shape))?;
     let retry = field!(io, power_pacing).has_failed();
-    if retry
-        && !(field!(io, power_pacing).due(crate::clock::LinuxClock.monotonic_ns())
-            && field!(io, transport).try_settle_timeouts(io) == Ok(NvStatus::OK))
-    {
+    if retry && !field!(io, power_pacing).due(crate::clock::LinuxClock.monotonic_ns()) {
         return None;
     }
-    let (st, cpuctl) = if pmu_write_copy_out(io, mask, count).is_ok() {
+    let settled = field!(io, transport).try_settle_timeouts(io);
+    if retry && settled != Ok(NvStatus::OK) {
+        // Not recorded: the wait does not grow, and the first due tick after the late reply reads.
+        return None;
+    }
+    let (st, cpuctl) = if settled != Ok(NvStatus::OK) {
+        let cpuctl = io.registers.read32(0x0010_a100).unwrap_or(0xffff_ffff);
+        (pmu_request_status(settled), cpuctl)
+    } else if pmu_write_copy_out(io, mask, count).is_ok() {
         let saved = *field!(io, budget);
         *field!(io, budget) = None;
         let sent = pmu_send_built(io, gv100_pmu_tables::COPY_OUT_CMD);
@@ -6708,10 +6719,7 @@ fn pmu_power_read(io: &mut PmuIo<'_, '_>) -> Option<u32> {
     field!(io, power_pacing).record(now_ns, record.is_some());
     if record.is_none() {
         if st == pmu_fbq::TIMEOUT.0 {
-            // A voltage request later in this tick would block this thread a second time. (One
-            // that timed out earlier in the tick already did. This read went out all the same, once:
-            // if the PMU lost only that reply, the reads still work, and waiting for it would hold
-            // the clock down for the rest of the session.)
+            // A voltage request later in this tick would block this thread a second time.
             field!(io, volt_pacing).record(now_ns, false);
         }
         // SAFETY: the locked GPU registers provide the live PCI token.

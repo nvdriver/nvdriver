@@ -2278,12 +2278,17 @@ a new entry starts at SD-26.
   So a board with input limits then gets the lowest cap of the governor, the boot clock of 555 MHz, also while it is
   idle and if the PMU never gave a reading. The start-up may still raise the clock after a failed reading; the first
   tick lowers it. A board whose PMU is not asked, because the driver does not understand its tables, keeps its clock,
-  also when the PMU halts. The clock reason is SW Power Cap. Until the failure is known, the last cap stays; that takes
-  up to 8 s when a voltage request of the same tick got no answer either. The driver reads again after 1, 2, 4 and at
-  most 32 s, but only once the PMU has answered every request that timed out, also one for the voltage or the fan; then
-  the cap rises in the usual steps. A PMU that stays silent, has halted or refused the power tables gets no request, and
-  the cap stays until the runtime starts again. A board without input limits has no cap at the default limit without a
-  reading, as before, but its readings can come back too.
+  also when the PMU halts. The clock reason is SW Power Cap. Until the failure is known, the last cap stays. No read is
+  sent while any request that timed out has no answer, also one for the voltage or the fan: that counts as a failed read
+  at once. The driver reads again after 1, 2, 4 and at most 32 s, but only once all of them are answered; then the cap
+  rises in the usual steps. A PMU that stays silent, has halted or refused the power tables gets no request, and the cap
+  stays until the runtime starts again. A board without input limits has no cap at the default limit without a reading,
+  as before, but its readings can come back too.
+- **A reply that never comes** keeps the cap for the session, even if the PMU answers other requests. Reading on would
+  not help: the queue is a ring of 16 elements, and its tail stops at the oldest one without an answer. After 14 more
+  requests, about 3 s of readings, it is full for everybody. Stock's queue does the same (`_nv013390rm` `0x573a1f`,
+  `_nv013395rm` `0x573170`), and there too only the late reply gives the element back (`0xa076fa`). The rest of stock's
+  RM was not searched for a way out. Stock's limits are kept in the PMU and do not depend on this queue.
 - **Boards with a sensor that the CPU reads:** at each start the driver looks for an INA3221 on the GPU's I2C ports. If
   it finds one, the CPU reads the total there, and the input limits are not applied. Only with `v100_pmu_power=1` are
   they applied, in a tick where that read fails. If the PMU's read fails too, such a board does not get the lowest cap.
@@ -2293,7 +2298,8 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** guess: the balancing lets the board use both inputs up to their limits at the same time.
 - **Suspect it when:** a Quadro GV100 has a lower clock than under stock and SW Power Cap as the reason, although its
   power is well below the limit that `nvidia-smi` shows. Log stage 23 of the PMU power log names the input. Or the clock
-  stays at 555 MHz under load and `nvidia-smi` shows no power: stage 8 has the status of the failed read.
+  stays at 555 MHz under load and `nvidia-smi` shows no power: stage 8 has the status of the failed read. 0x63 means
+  that it was not sent, because an earlier request has no answer.
 - **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`limit_with_input`, `tick_without_reading`),
   `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy_input_limits`), `src/nvidia/src/gpu/pmu_fbq.rs`
   (`try_settle_timeouts`), `src/nvidia/kernel/pmu_bringup.rs` (`pmu_check_input_limits`, `pmu_power_read`), comments

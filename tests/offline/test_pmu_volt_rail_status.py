@@ -12,6 +12,7 @@ else:
 FUNCTIONS = [
     "pmu_write_copy_out",
     "pmu_send_built",
+    "pmu_request_status",
     "pmu_status_record",
     "runtime_pmu_power_poll_status",
     "pmu_power_read",

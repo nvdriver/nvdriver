@@ -1924,8 +1924,11 @@ fn power_reads_start_again_after_a_failure_unless_the_pmu_is_silent_or_halted() 
     assert_eq!(pmu_power_read(&mut io), Some(200_000));
 
     // One timeout. The voltage requests wait too, so that the thread is not blocked twice.
+    *state.budget.borrow_mut() = Some(17);
     io.mode = Mode::Silent;
     assert_eq!(pmu_power_read(&mut io), None);
+    assert_eq!(*state.budget.borrow(), Some(17));
+    POWER_LOGS.with(|logs| assert!(logs.borrow().contains(&(8, pmu_fbq::TIMEOUT.0, 0, 0))));
     assert!(!state.volt_pacing.borrow().due(S));
     let (late, posts) = (io.posts.last().unwrap().seq, io.posts.len());
     // The PMU would answer a new request, but the old one can still act: nothing is sent and the
@@ -1978,6 +1981,48 @@ fn power_reads_start_again_after_a_failure_unless_the_pmu_is_silent_or_halted() 
         assert_eq!(pmu_power_read(&mut io), None);
         assert_eq!((io.posts.len(), io.bar2_bytes_written), (posts, written));
     }
+}
+
+#[test]
+fn power_reads_wait_for_an_open_voltage_request() {
+    const S: u64 = 1_000_000_000;
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+    *state.input_limits.borrow_mut() =
+        [gv100_pmu_tables::PwrInputLimit { channel: 3, limit_mw: 66_000 }; 4];
+    *state.budget.borrow_mut() = Some(17);
+    state.power_pacing.borrow_mut().ask();
+    io.copy_out_power = vec![(0, 200_000)];
+    reset_logs();
+    clock::NS.set(S);
+    assert_eq!(pmu_power_read(&mut io), Some(200_000));
+    assert_eq!(*state.budget.borrow(), Some(17));
+    assert!(!pmu_inputs_unwatched(&mut io));
+
+    io.mode = Mode::Silent;
+    assert_eq!(runtime_pmu_volt_rail_status(&mut io, 0).0, pmu_fbq::TIMEOUT.0);
+    let (late, posts) = (io.posts.last().unwrap().seq, io.posts.len());
+    // The PMU would answer a power read, but none is sent. The first tick already has the floor.
+    io.mode = Mode::AutoReply;
+    io.auto_replied = posts;
+    let written = io.bar2_bytes_written;
+    for ms in [1_000, 1_200, 2_000, 2_200, 4_000, 8_000, 9_000] {
+        clock::NS.set(ms * 1_000_000);
+        assert_eq!(pmu_power_read(&mut io), None);
+        assert!(pmu_inputs_unwatched(&mut io), "{ms} ms");
+    }
+    assert_eq!((io.posts.len(), io.bar2_bytes_written), (posts, written));
+    // The voltage request's own line, and one for the reads that were not sent.
+    let lines = [(9, pmu_fbq::TIMEOUT.0, 0, 0), (8, pmu_fbq::STATE_IN_USE.0, 0, 0)];
+    POWER_LOGS.with(|logs| assert_eq!(*logs.borrow(), lines));
+    // The late reply costs no more than its lateness: the wait did not grow meanwhile.
+    clock::NS.set(9 * S + S / 5);
+    io.enqueue_reply(late);
+    assert_eq!(pmu_power_read(&mut io), Some(200_000));
+    assert!(!pmu_inputs_unwatched(&mut io));
+    assert_eq!(io.posts.len(), posts + 1);
 }
 
 #[test]
@@ -2197,9 +2242,10 @@ fn pmgr_timeout_does_not_retire_voltage_status() {
     assert_eq!(io.posts.len(), 4);
     assert_eq!(*state.budget.borrow(), Some(17));
 
+    // Not through `pmu_power_read`, which would wait for the voltage reply.
     io.mode = Mode::Silent;
-    assert_eq!(pmu_power_read(&mut io), None);
-    assert_eq!(*state.budget.borrow(), Some(17));
+    let sent = pmu_send_built(&mut io, gv100_pmu_tables::COPY_OUT_CMD);
+    assert_eq!(sent.0, pmu_fbq::TIMEOUT.0);
     assert_eq!(io.posts.len(), 5);
     let copy_out = [
         0x18,
@@ -2220,7 +2266,7 @@ fn pmgr_timeout_does_not_retire_voltage_status() {
     POWER_LOGS.with(|logs| {
         let logs = logs.borrow();
         let mut failures = logs.iter().filter(|entry| entry.0 == 8);
-        assert_eq!(failures.next(), Some(&(8, pmu_fbq::TIMEOUT.0, 0, 0)));
+        assert_eq!(failures.next(), Some(&(8, pmu_fbq::STATE_IN_USE.0, 0, 0)));
         assert_eq!(failures.next(), None);
     });
 
