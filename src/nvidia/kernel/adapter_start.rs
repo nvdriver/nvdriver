@@ -2288,7 +2288,7 @@ fn exec_legacy_mmio_ops(
 /// GV100 (Volta) never enters this function and remains 100% on the existing faithful
 /// `run_first_open_stages` path.
 #[inline(never)]
-fn boot_maxwell_pascal_pre_gsp(
+pub(crate) fn boot_maxwell_pascal_pre_gsp(
     lease: &GpuLease,
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     level: u32,
@@ -2309,6 +2309,13 @@ fn boot_maxwell_pascal_pre_gsp(
         }
     }
     let mut guard = unsafe { lease.lock_register_io()? };
+    #[cfg(not(nv_rs_edu_guest))]
+    if profile.id == ChipId::Gp106 {
+        // Reject a pre-existing/foreign locked WPR1 before allocating/programming
+        // `FLUSH_ADDRESS_REGISTER` and before any legacy ACR fallback (including
+        // when no loose Stage 1 firmware files are installed).
+        crate::gp106_acr_boot::check_wpr1_ownership_under_guard(&mut guard)?;
+    }
     let owner_slot = crate::gpu_registry::key_for(lease)?.index() as usize;
     PascalFlushOwnerStore::prepare(owner_slot, &mut guard)?;
     let page = match PascalFlushPage::allocate(owner_slot, &mut guard) {
@@ -3301,6 +3308,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
                 #[cfg(not(nv_rs_edu_guest))]
                 let ran_gp106_stage1 = if runtime && profile.id == ChipId::Gp106 {
+                    // Guard legacy ACR fallback even when `gp106_stage1_fw` is `None`
+                    // or `boot_maxwell_pascal_pre_gsp_inner` is called directly.
+                    if let Err(err) =
+                        crate::gp106_acr_boot::check_wpr1_ownership_under_guard(&mut guard)
+                    {
+                        acr = Some(Err(err));
+                        return Err(err);
+                    }
                     if let (Some(fw), Some(vram)) = (gp106_stage1_fw.as_ref(), vram_bytes) {
                         match crate::gp106_acr_boot::run_stage1_acr(
                             &mut guard,

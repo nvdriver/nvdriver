@@ -4269,6 +4269,25 @@ mod tests {
                     assert!(guard.gp104_pmu_i2c_recovery().is_clean());
                 }
 
+                // Verify GP106 runtime wrapper refuses a foreign-locked WPR1 with `-EBUSY`
+                // (`-16`) BEFORE programming `FLUSH_ADDRESS_REGISTER`, allocating flush DMA,
+                // or falling back to legacy ACR even when no Stage 1 files are installed.
+                fixture_gp104_set_wpr_words(0, 0, 0x10_0000, 0x10_0100);
+                assert_eq!(
+                    crate::adapter_start::boot_maxwell_pascal_pre_gsp(
+                        &lease,
+                        nv_rs_core::gpu::legacy_hal::chip::profile_for_chip(
+                            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106
+                        ),
+                        1,
+                        true,
+                    ),
+                    Err(-16)
+                );
+                assert!(lease.gp104_pmu_i2c_recovery().is_clean());
+                assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                fixture_gp104_set_wpr_words(0, 0, 0, 0);
+
                 drop(lease);
                 nv_rs_gpu_release_driver(gpu);
                 fixture_pci_remove(pci);

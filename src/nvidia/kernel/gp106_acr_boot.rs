@@ -594,6 +594,20 @@ fn check_wpr1_ownership_io<R: RegisterIo + acr_wpr_region::Services>(
     Ok(kind)
 }
 
+/// Reads and classifies WPR1 ownership under an already-held register guard,
+/// claiming any waiting GP104 recovery record for this die first so an owned
+/// stale WPR1 is never misclassified as foreign, and failing closed with
+/// `-EBUSY` (`-16`) when a foreign-owned locked WPR1 is present.
+#[inline(never)]
+pub(crate) fn check_wpr1_ownership_under_guard(
+    guard: &mut LockedGpuRegisters,
+) -> Result<crate::gp104_pmu_i2c::ExistingWpr, i32> {
+    guard.check_or_claim_gp104_recovery()?;
+    let recovery = guard.gp104_pmu_i2c_recovery();
+    let mut io = LockedIo { guard };
+    check_wpr1_ownership_io(&mut io, recovery)
+}
+
 /// Validates VRAM placement, parsed PMU/SEC2 clients, ACR loader availability, and optional
 /// pre-WPR1 scrubber/unload prerequisites before performing any destructive hardware writes.
 /// On `Ok(Some(_))`, every field of `clients_out` has been initialized in place.
@@ -1922,11 +1936,8 @@ pub(crate) fn run_stage1_acr(
     // Reject foreign-owned locked WPR1 before any `Ok(None)` fallback (including
     // incomplete GR firmware) so the caller never falls through to legacy ACR
     // writes against a foreign WPR1.
+    let _ = check_wpr1_ownership_under_guard(guard).map_err(Stage1Error::stopped)?;
     let recovery = guard.gp104_pmu_i2c_recovery();
-    {
-        let mut io = LockedIo { guard };
-        let _ = check_wpr1_ownership_io(&mut io, recovery).map_err(Stage1Error::stopped)?;
-    }
     if !fw.has_boot_gr_fw() {
         return Ok(None);
     }
