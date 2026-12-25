@@ -61,6 +61,8 @@ unsafe extern "C" {
         lock_us: u32,
     );
     fn nv_rs_gddr5x_timing_profile() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_elcg() -> u32;
     fn nv_rs_gddr5x_timing_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gddr5x_timing_log(profile: u32, from_t0: u32, to_t0: u32, from_t1: u32, to_t1: u32);
     fn nv_rs_pci_bdf(
@@ -2102,6 +2104,12 @@ const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
 const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
 /// `0x100ce0` on a legacy board that is refused because no memory size was measured.
 const NOTE_LEGACY_NO_VRAM: u32 = 0x4c47_0020;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_ELCG_VALID: u32 = 0x4c47_00b4;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_ELCG_ENABLED: u32 = 0x4c47_00b5;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_ELCG_RESTORE: u32 = 0x4c47_00b6;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -3025,6 +3033,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let pci = lease.pci_token();
+    #[cfg(not(nv_rs_edu_guest))]
+    let gm107_elcg_mode = if level != 0 && runtime && profile.id == ChipId::Gm107 {
+        nv_rs_core::gpu::maxwell_elcg::ElcgMode::from_param(unsafe { nv_rs_gm107_elcg() })
+            .ok_or(-22)?
+    } else {
+        nv_rs_core::gpu::maxwell_elcg::ElcgMode::Off
+    };
     // SAFETY: `lease` keeps `pci` live for the duration of these C shim calls.
     unsafe {
         let _ = nv_rs_pci_bus_master(pci, true);
@@ -3515,6 +3530,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     });
                     gp102_events_started = true;
                 }
+                #[cfg(not(nv_rs_edu_guest))]
+                let gm107_elcg_saved = if profile.id == ChipId::Gm107 {
+                    apply_gm107_elcg(pci, lease, gm107_elcg_mode)
+                } else {
+                    None
+                };
                 loop {
                     match nv_rs_runtime_park_wait(pci) {
                         0 => break,
@@ -3566,6 +3587,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             }
                             break;
                         }
+                    }
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(saved) = gm107_elcg_saved.as_ref() {
+                    if let Err(err) = restore_gm107_elcg(pci, lease, saved) {
+                        park_err = park_err.or(Some(err));
                     }
                 }
             }
@@ -3764,6 +3791,47 @@ fn restore_gp100_hbm_baseline(
         unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_RESTORE_FAIL, base.0) };
     }
     ok
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn apply_gm107_elcg(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    mode: nv_rs_core::gpu::maxwell_elcg::ElcgMode,
+) -> Option<nv_rs_core::gpu::maxwell_elcg::ElcgSaved> {
+    if !mode.writes_hardware() {
+        return None;
+    }
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        return None;
+    };
+    let saved = nv_rs_core::gpu::maxwell_elcg::apply_maxwell_elcg(&mut guard, mode);
+    drop(guard);
+    unsafe {
+        nv_rs_bringup_note(pci, NOTE_GM107_ELCG_VALID, saved.valid_mask);
+        nv_rs_bringup_note(pci, NOTE_GM107_ELCG_ENABLED, saved.enabled_mask);
+    }
+    Some(saved)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_gm107_elcg(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    saved: &nv_rs_core::gpu::maxwell_elcg::ElcgSaved,
+) -> Result<(), i32> {
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    let (writes, failed) = nv_rs_core::gpu::maxwell_elcg::restore_maxwell_elcg(&mut guard, saved);
+    drop(guard);
+    let note = writes | (u32::from(failed) << 31);
+    unsafe { nv_rs_bringup_note(pci, NOTE_GM107_ELCG_RESTORE, note) };
+    if failed {
+        Err(-5)
+    } else {
+        Ok(())
+    }
 }
 
 /// Applies opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (#1, #170).
