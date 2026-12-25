@@ -336,7 +336,8 @@ impl Gp104PmuI2cRecovery {
                 | Self::PMU_UNRESOLVED
                 | Self::RESET_EVIDENCE_REQUIRED
                 | Self::DMA_RETAINED
-                | Self::STAGE1_SEC2_UNRESOLVED);
+                | Self::STAGE1_SEC2_UNRESOLVED
+                | Self::STAGE1_NVDEC_UNRESOLVED);
         if !self.flag(Self::PRAMIN_VALID) && extra.flag(Self::PRAMIN_VALID) {
             self.pramin_restore = extra.pramin_restore;
             self.set_flag(Self::PRAMIN_VALID, true);

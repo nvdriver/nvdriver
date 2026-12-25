@@ -4221,6 +4221,54 @@ mod tests {
                 assert!(lease.gp104_pmu_i2c_recovery().is_clean());
                 assert_eq!(fixture_module_pins(), 1);
 
+                // Verify `Gp104PmuI2cRecovery::merge_from` preserves `STAGE1_NVDEC_UNRESOLVED`
+                // and `STAGE1_SEC2_UNRESOLVED` across successor recovery imports.
+                let mut nvdec_only = crate::gpu::Gp104PmuI2cRecovery::default();
+                nvdec_only.set_stage1_nvdec_unresolved(true);
+                let mut imported = crate::gpu::Gp104PmuI2cRecovery::default();
+                imported.merge_from(nvdec_only);
+                assert!(imported.stage1_nvdec_unresolved());
+                assert!(!imported.is_clean());
+
+                // Verify `run_stage1_acr` with incomplete GR firmware (`!has_boot_gr_fw()`)
+                // refuses a foreign-locked WPR1 with `-EBUSY` (`-16`) before falling back to
+                // legacy ACR, while returning `Ok(None)` for an unlocked WPR1 without mutating
+                // recovery obligations.
+                let incomplete_fw = crate::gp106_acr_boot::Gp106Stage1Firmware::empty_for_test();
+                assert!(!incomplete_fw.has_boot_gr_fw());
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    fixture_gp104_set_wpr_words(0, 0, 0x10_0000, 0x10_0100);
+                    assert_eq!(
+                        crate::gp106_acr_boot::run_stage1_acr(
+                            &mut guard,
+                            &missing_pack,
+                            None,
+                            &incomplete_fw,
+                            0x1_8000_0000,
+                            None,
+                        )
+                        .err()
+                        .map(|e| (e.errno, e.sec2_stopped)),
+                        Some((-16, true))
+                    );
+                    assert!(guard.gp104_pmu_i2c_recovery().is_clean());
+
+                    fixture_gp104_set_wpr_words(0, 0, 0, 0);
+                    assert!(matches!(
+                        crate::gp106_acr_boot::run_stage1_acr(
+                            &mut guard,
+                            &missing_pack,
+                            None,
+                            &incomplete_fw,
+                            0x1_8000_0000,
+                            None,
+                        ),
+                        Ok(None)
+                    ));
+                    assert!(guard.gp104_pmu_i2c_recovery().is_clean());
+                }
+
                 drop(lease);
                 nv_rs_gpu_release_driver(gpu);
                 fixture_pci_remove(pci);

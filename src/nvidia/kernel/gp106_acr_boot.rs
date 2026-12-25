@@ -160,6 +160,21 @@ impl Gp106Stage1Firmware {
         (0..FW_REQUIRED_COUNT).all(|i| self.slots()[i].is_some())
     }
 
+    #[cfg(test)]
+    pub(crate) fn empty_for_test() -> Self {
+        let storage = Storage::zeroed(mem::size_of::<SlotArray>())
+            .filter(|s| s.aligned_for::<SlotArray>())
+            .expect("test firmware storage");
+        let ptr = storage.pointer.cast::<SlotArray>().as_ptr();
+        // SAFETY: `storage` is exclusively owned, aligned, and sized for `SlotArray`.
+        unsafe {
+            for i in 0..FW_COUNT {
+                ptr::write(ptr.cast::<Option<OwnedFirmware>>().add(i), None);
+            }
+        }
+        Self { storage }
+    }
+
     fn slots(&self) -> &SlotArray {
         // SAFETY: `storage` was initialized as a valid `SlotArray` in `request` and stays alive until `Drop`.
         unsafe { self.storage.pointer.cast::<SlotArray>().as_ref() }
@@ -565,6 +580,20 @@ fn finalize_sec2_hs_acr_outcome(
     Ok(())
 }
 
+/// Reads and classifies WPR1 ownership, failing closed with `-EBUSY` (`-16`)
+/// when a pre-existing/foreign locked WPR1 is present without `WPR_OWNED`.
+fn check_wpr1_ownership_io<R: RegisterIo + acr_wpr_region::Services>(
+    io: &mut R,
+    recovery: crate::gpu::Gp104PmuI2cRecovery,
+) -> Result<crate::gp104_pmu_i2c::ExistingWpr, i32> {
+    let pre_wpr1 = read_wpr1_region_checked_io(io)?;
+    let kind = crate::gp104_pmu_i2c::classify_existing_wpr(pre_wpr1, recovery);
+    if kind == crate::gp104_pmu_i2c::ExistingWpr::ForeignLocked {
+        return Err(-16);
+    }
+    Ok(kind)
+}
+
 /// Validates VRAM placement, parsed PMU/SEC2 clients, ACR loader availability, and optional
 /// pre-WPR1 scrubber/unload prerequisites before performing any destructive hardware writes.
 /// On `Ok(Some(_))`, every field of `clients_out` has been initialized in place.
@@ -613,8 +642,7 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
     if need_scrub && !has_scrubber {
         return Ok(None);
     }
-    let pre_wpr1 = read_wpr1_region_checked_io(io)?;
-    let need_unload = match crate::gp104_pmu_i2c::classify_existing_wpr(pre_wpr1, recovery) {
+    let need_unload = match check_wpr1_ownership_io(io, recovery)? {
         crate::gp104_pmu_i2c::ExistingWpr::Unlocked => false,
         crate::gp104_pmu_i2c::ExistingWpr::OwnedLocked => {
             if !has_unload {
@@ -622,11 +650,7 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
             }
             true
         }
-        crate::gp104_pmu_i2c::ExistingWpr::ForeignLocked => {
-            // Pre-existing/foreign locked WPR1 without `WPR_OWNED`: refuse cleanly
-            // without unloading or overwriting hardware state (`gpu.rs` ownership invariant).
-            return Err(-16);
-        }
+        crate::gp104_pmu_i2c::ExistingWpr::ForeignLocked => unreachable!(),
     };
     Ok(Some(Stage1Preflight {
         wpr_primary,
@@ -1895,6 +1919,14 @@ pub(crate) fn run_stage1_acr(
     vram_bytes: u64,
     flush_word: Option<u32>,
 ) -> Result<Option<Stage1Result>, Stage1Error> {
+    // Reject foreign-owned locked WPR1 before any `Ok(None)` fallback (including
+    // incomplete GR firmware) so the caller never falls through to legacy ACR
+    // writes against a foreign WPR1.
+    let recovery = guard.gp104_pmu_i2c_recovery();
+    {
+        let mut io = LockedIo { guard };
+        let _ = check_wpr1_ownership_io(&mut io, recovery).map_err(Stage1Error::stopped)?;
+    }
     if !fw.has_boot_gr_fw() {
         return Ok(None);
     }
@@ -1937,7 +1969,6 @@ pub(crate) fn run_stage1_acr(
             .as_mut()
     };
 
-    let recovery = guard.gp104_pmu_i2c_recovery();
     let preflight = {
         let mut io = LockedIo { guard };
         stage1_preflight_io(
