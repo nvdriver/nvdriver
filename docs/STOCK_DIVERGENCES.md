@@ -2987,16 +2987,18 @@ a new entry starts at SD-26.
 ### SD-186: the limits of the power inputs of a GV100 are kept by nvdriver's clock governor, without balancing
 - **Stock:** the PMU evaluates the Power Policy rows. For each input limit (class 4) it takes limit / measured, scales
   the measured power of the core with it and uses the result as a limit of the core (`0x13926`); the lowest wins
-  (`0x16c70`). A Quadro has 66 W for input 0 and 175 W for inputs 1 and 2, a Tesla V100 PCIe 66 W and 240 W. A balance
-  row, which only the Quadro has, moves a PWM duty toward the input with more room (`0x143a1`). On two Quadros under
-  load, input 0 had 27.4 % of the total with stock and 21.6 % with nvdriver; that this row is the reason is inferred.
+  (`0x16c70`). A row with bit 0 of its byte 16 set requests no limit (`_nv013040rm` `0x2941de`, PMU `0x142e0`); on the
+  ROMs read that is the 1,001 W row. A Quadro has 66 W for input 0 and 175 W for inputs 1 and 2, a Tesla V100 PCIe 66
+  W and 240 W. A balance row, which only the Quadro has, moves a PWM duty toward the input with more room (`0x143a1`).
+  On two Quadros under load, input 0 had 27.4 % of the total with stock and 21.6 % with nvdriver; that this row is the
+  reason is inferred.
 - **nvdriver:** the 200 ms tick reads the inputs from the power copy-out and turns each limit into the total at which
   the input would reach it: limit * total / measured. `PowerCapGovernor` holds the total to the lowest of these and
   the power limit. There is no filter like stock's and no balancing, so a Quadro is held at up to about 223 W under
-  heavy load, where stock was seen at up to 241 W. A row counts only if it is in mW, its limits are in order, its
-  maximum is at most 1,000 W and its rated value at least 25 W. Rows of class 5 are not applied: stock programs them
-  into the power sensor as hardware thresholds, in mA on the ROMs read. NVML and hwmon still report the limit on the
-  total, and the clock reason is SW Power Cap for an input too.
+  heavy load, where stock was seen at up to 241 W. A row counts only if it requests a limit and is in mW, its limits
+  are in order, its maximum is at most 1,000 W and its rated value at least 25 W. Rows of class 5 are not applied:
+  stock programs them into the power sensor as hardware thresholds, in mA on the ROMs read. NVML and hwmon still
+  report the limit on the total, and the clock reason is SW Power Cap for an input too.
 - **Start of a load:** the cap acts after the first reading over a limit. Until the clock is low enough, a load can be
   above a limit for a short time. In two card runs one of two Quadros read up to 192 W on inputs 1 and 2 and needed up
   to 1.7 s to get below 175 W. With a limit of 200 W on the total, the total of both cards stayed above 200 W for 1.5

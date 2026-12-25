@@ -2658,8 +2658,9 @@ const MIN_INPUT_LIMIT_MW: u32 = 25_000;
 
 /// The VBIOS limits of single power inputs: the policy rows of class 4 (`_nv013040rm`), each for the
 /// channel in byte 1. The PMU works with the rated value. A row is left out if bit 4 of byte 0 is
-/// set (its limits are in mA), or if its limits are out of order or not plausible. That includes
-/// the 1,001 W row of the GV100 ROMs, which limits nothing.
+/// set (its limits are in mA), if bit 0 of byte 16 is set (the PMU evaluates such a row, but
+/// requests no limit for it), or if its limits are out of order or not plausible. The 1,001 W row
+/// of the GV100 ROMs, which limits nothing, has that bit and is not plausible either.
 pub fn pwr_policy_input_limits(vb: &Vbios<'_>) -> PwrInputLimits {
     let mut limits = PwrInputLimits::default();
     let Some((_, first, es, n)) = pwr_policy_rows(vb) else {
@@ -2672,13 +2673,16 @@ pub fn pwr_policy_input_limits(vb: &Vbios<'_>) -> PwrInputLimits {
         let ty = vb.b(row)?;
         let (_, limit_mw, _) = validate_tgp_limits(pwr_policy_limits_at(vb, row)?)?;
         let channel = vb.b(row + 1)?;
-        (pwr_policy_class(ty) == 4 && ty & 0x10 == 0 && limit_mw >= MIN_INPUT_LIMIT_MW).then_some(
-            PwrInputLimit {
+        let requests_limit = es <= 16 || vb.b(row + 16)? & 1 == 0;
+        (pwr_policy_class(ty) == 4
+            && ty & 0x10 == 0
+            && requests_limit
+            && limit_mw >= MIN_INPUT_LIMIT_MW)
+            .then_some(PwrInputLimit {
                 channel,
                 limit_mw,
                 sampled: polled.is_some_and(|mask| e32_contains(mask, channel)),
-            },
-        )
+            })
     });
     for (slot, row) in limits.iter_mut().zip(rows) {
         *slot = row;
