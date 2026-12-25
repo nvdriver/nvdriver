@@ -392,6 +392,8 @@ fn runtime_pmu_power_upload_groups(_: &mut PmuIo<'_, '_>) -> Option<(u32, u16, u
     None
 }
 
+fn log_card_rail(_: &mut PmuIo<'_, '_>, _: bool) {}
+
 struct StartP0 {
     touched: bool,
     pending_pmu_volt: Option<()>,

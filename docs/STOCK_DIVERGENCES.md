@@ -243,6 +243,24 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`run_pmu_sequence`, `runtime_hbm_precharge`),
   `src/nvidia/src/gpu/hbm_precharge.rs`. **Status:** open.
 
+### SD-211: the PMU of a GV100 is asked for the speed fuse without a VFE load
+
+- **Stock:** 580.178.04 sends the voltage/frequency equations (VFE) to the PMU, then a VFE load (unit 0x13,
+  `_nv016464rm` `0x8b5580`), and then a status request for all variables (`_nv051041rm` `0x8b4710`). It keeps the
+  answers. The PMU evaluates the equations.
+- **nvdriver:** sends the variables and the same status request, once, but no VFE load. It keeps only the speed fuse
+  of the die and evaluates the VBIOS curve on the CPU. Without an answer the VBIOS default stands for the fuse, which
+  is the slowest die. Boards that don't get the groups (those with an INA3221, unless `v100_pmu_power=1`) are not
+  asked. The curve is only logged: no clock and no voltage depends on it.
+- **Why:** the CPU can't read the fuse (`0x214a8` answers with a bus error). The PMU reads it when it gets the
+  variables (`0x1b7e1`), not at the load. The load starts a timer that evaluates the variables, which nothing here
+  needs.
+- **Stock's likely reason:** its PMU uses the variables all the time, and some of them change with the temperature.
+- **Suspect it when:** stage 24 of the PMU power log has the VBIOS default as the fuse and stage 25 is missing; or the
+  PMU stops after stage 4 with number 0x19.
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`pmu_ask_vfe_vars`, `log_card_rail`), comment `stock divergence
+  SD-211`. **Status:** open.
+
 ## GSP-RM events and RC
 
 ### SD-196 — No RC watchdog channel: GET_WATCHDOG_INFO never reports INITIALIZED or RUNNING
