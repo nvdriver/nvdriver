@@ -13,6 +13,15 @@ REMOVE_FIRMWARE=${REMOVE_FIRMWARE:-0}
 
 have_systemd() { command -v systemctl >/dev/null 2>&1; }
 
+nvdriver_pci_driver_dir() {
+  if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
+    printf '%s\n' /sys/bus/pci/drivers/nvidia_rs
+  elif [ -d /sys/bus/pci/drivers/nvidia ] &&
+       [ /sys/bus/pci/drivers/nvidia/module -ef /sys/module/nvidia_rs ]; then
+    printf '%s\n' /sys/bus/pci/drivers/nvidia
+  fi
+}
+
 stock_rm_live() {
   # lsmod also lists modules that have not completed initialization.
   local name state dev
@@ -199,13 +208,16 @@ if [ "$UNLOAD" = "1" ]; then
         fi
         # GSP-RM and the runtime engines hold module references until the GPU
         # is removed; unbinding runs that teardown (docs/GPU_BRINGUP_GUIDE.md).
+        pci_driver_dir=$(nvdriver_pci_driver_dir)
         unbound=()
-        for d in /sys/bus/pci/drivers/nvidia_rs/*:*:*.*; do
-          [ -e "$d" ] || continue
-          if echo "${d##*/}" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null; then
-            unbound+=("${d##*/}")
-          fi
-        done
+        if [ -n "$pci_driver_dir" ]; then
+          for d in "$pci_driver_dir"/*:*:*.*; do
+            [ -e "$d" ] || continue
+            if echo "${d##*/}" | sudo tee "$pci_driver_dir/unbind" >/dev/null; then
+              unbound+=("${d##*/}")
+            fi
+          done
+        fi
         unbound_plat=()
         for d in /sys/bus/platform/drivers/nvidia_rs_gv11b/*; do
           [ -e "$d" ] && [ -L "$d" ] || continue
@@ -223,8 +235,10 @@ if [ "$UNLOAD" = "1" ]; then
           echo "WARN: $m is in use and stays loaded until the next boot (sudo fuser -v /dev/nvidia*; cat /sys/module/$m/refcnt)." >&2
           # The module stays loaded, so it takes back the GPUs this run unbound.
           for bdf in ${unbound[@]+"${unbound[@]}"}; do
-            echo "$bdf" | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind >/dev/null ||
-              echo "WARN: $bdf has no driver; rebind it with: echo $bdf | sudo tee /sys/bus/pci/drivers/nvidia_rs/bind" >&2
+            if [ -n "$pci_driver_dir" ]; then
+              echo "$bdf" | sudo tee "$pci_driver_dir/bind" >/dev/null ||
+                echo "WARN: $bdf has no driver; rebind it with: echo $bdf | sudo tee $pci_driver_dir/bind" >&2
+            fi
           done
           for pdev in ${unbound_plat[@]+"${unbound_plat[@]}"}; do
             echo "$pdev" | sudo tee /sys/bus/platform/drivers/nvidia_rs_gv11b/bind >/dev/null ||

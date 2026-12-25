@@ -2,4 +2,4 @@
 # keeps nvidia_rs (or standalone nvidia_rs_modeset / nvidia_rs_drm) pinned and
 # tools/dev_reload.sh can replace the modules without a reboot.
 SUBSYSTEM=="misc", KERNEL=="nvidia-rs-rmapi-ctl|nvidia-rs-rmapi-gpu[0-9]*|nvidia-rs-uvm|nvidia-rs-modeset", GROUP:="root", MODE:="0600", TAG-="uaccess"
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", GROUP:="root", MODE:="0600", TAG-="uaccess"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia*", PROGRAM="/usr/bin/readlink -f /sys$devpath/device/driver/module", RESULT=="*/nvidia_rs", GROUP:="root", MODE:="0600", TAG-="uaccess"

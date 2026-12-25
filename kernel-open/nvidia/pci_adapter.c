@@ -1158,8 +1158,12 @@ int nv_rs_pci_open(struct pci_dev *pdev, struct nv_rs_pci **out)
     int error;
     if (!out) return -EINVAL;
     *out = NULL;
-    /* Refuse to steal hardware from another driver or open unclaimed BARs. */
-    if (!pdev || !pdev->driver || strcmp(pdev->driver->name, "nvidia_rs"))
+    /* Refuse to steal hardware from another driver or open unclaimed BARs.
+     * nvdriver registers as "nvidia" for userspace compatibility, falling
+     * back to "nvidia_rs" when stock nvidia already owns the bus name. */
+    if (!pdev || !pdev->driver ||
+        (strcmp(pdev->driver->name, "nvidia") &&
+         strcmp(pdev->driver->name, "nvidia_rs")))
         return -EPERM;
 #ifdef NV_RS_PCI_TEST_EDU
     /* Guest-test build only. Production never admits this emulated device. */

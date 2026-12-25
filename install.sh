@@ -131,7 +131,11 @@ if [ -z "${UNLOAD_STOCK+x}" ]; then
   fi
 fi
 EXTRACT_FIRMWARE=${EXTRACT_FIRMWARE:-1}
-MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=*"}
+MODPROBE_ARGS=${MODPROBE_ARGS:-"runtime_engines=1 pci_target=* s2idle_keep_gpu=2"}
+# s2idle_keep_gpu=2 keeps the GPU powered through suspend-to-idle for any live
+# session (a Wayland desktop's open apps survive the sleep) and refuses S3, which
+# this fork's deep-S3 modeset path cannot resume cleanly with apps open. A supplied
+# MODPROBE_ARGS can override it.
 # Only standalone installs reserve the stock UVM sysfs name. A supplied
 # uvm_sysfs_compat option in MODPROBE_ARGS can override the default.
 if [ "$CONFIGURE_MODPROBE" = "1" ] && [ "$BIND_DEV_NODES" = "1" ] && [ "$UNLOAD_STOCK" = "1" ]; then
@@ -339,10 +343,17 @@ sudo systemctl stop nvidia-persistenced 2>/dev/null || true
 for f in /dev/nvidia[0-9]* /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-modeset; do
   if mountpoint -q "$f" 2>/dev/null; then sudo umount "$f" 2>/dev/null || true; fi
 done
+pci_driver_dir=""
 if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
-  for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
+  pci_driver_dir=/sys/bus/pci/drivers/nvidia_rs
+elif [ -d /sys/bus/pci/drivers/nvidia ] &&
+     [ /sys/bus/pci/drivers/nvidia/module -ef /sys/module/nvidia_rs ]; then
+  pci_driver_dir=/sys/bus/pci/drivers/nvidia
+fi
+if [ -n "$pci_driver_dir" ]; then
+  for dev in "$pci_driver_dir"/*:*.*; do
     [ -e "$dev" ] || continue
-    echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
+    echo "$(basename "$dev")" | sudo tee "$pci_driver_dir/unbind" >/dev/null 2>&1 || true
   done
 fi
 if [ "$UNLOAD_STOCK" = "1" ]; then
@@ -598,10 +609,13 @@ KERNEL=="nvidia-rs-rmapi-ctl", MODE="0666", SYMLINK+="char/195:255"
 KERNEL=="nvidia-rs-uvm", MODE="0666", SYMLINK+="char/504:0"
 KERNEL=="nvidia-rs-modeset", MODE="0666", SYMLINK+="char/195:254"
 KERNEL=="nvidia-rs-rmapi-gpu[0-9]*", MODE="0666", SYMLINK+="char/195:%n"
-# Standalone DRM KMS/render nodes exposed by nvidia_rs_drm
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia_rs", MODE="0660"
-SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia_rs", MODE="0666"
-SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
+# Standalone DRM KMS/render nodes exposed by nvidia_rs_drm. The driver name is
+# "nvidia" when nvdriver owns the PCI name, so match the PCI driver's module
+# target rather than DRIVERS alone; this leaves a coexisting stock nvidia GPU
+# to its own udev rules.
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*", DRIVERS=="nvidia*", PROGRAM="/usr/bin/readlink -f /sys$devpath/device/driver/module", RESULT=="*/nvidia_rs", MODE="0660"
+SUBSYSTEM=="drm", KERNEL=="renderD[0-9]*", DRIVERS=="nvidia*", PROGRAM="/usr/bin/readlink -f /sys$devpath/device/driver/module", RESULT=="*/nvidia_rs", MODE="0666"
+SUBSYSTEM=="drm", KERNEL=="card[0-9]*|renderD[0-9]*", DRIVERS=="nvidia*", PROGRAM="/usr/bin/readlink -f /sys$devpath/device/driver/module", RESULT=="*/nvidia_rs", TEST!="/etc/udev/rules.d/62-nvdriver-dev.rules", TEST!="/run/udev/rules.d/62-nvdriver-dev.rules", TAG+="uaccess"
 EOF
   sudo udevadm control --reload-rules 2>/dev/null || true
 fi
