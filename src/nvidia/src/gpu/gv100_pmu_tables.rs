@@ -1795,6 +1795,12 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
     while i < n {
         let e = HDR + i * STRIDE;
         o.u32(e, 3)?;
+        // stock divergence SD-210: stock builds no object for a row of P15 or without a P-state;
+        // here such a row stays, with level 0. None is known on a GV100.
+        let id = vb.b(rec)?;
+        if id != 0 && id <= 0x0f {
+            o.u8(e + 6, vpstate_level(vb, id)?)?;
+        }
         let mut mask = 0u32;
         let mut d = 0;
         while d < sn {
@@ -1832,19 +1838,20 @@ fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     }
     o.u32(0, 0x01 | 0x04 << 8 | 0x1c << 16)?; // E32; byte 1 = 4 here [O]
     o.u32(4, n as u32)?;
-    let (mut mask, mut count, mut last) = (0u32, 0u8, 0xffu8);
+    let (mut mask, mut lowest) = (0u32, 0xffu8);
     let mut rec = t + hs;
     let mut i = 0;
     while i < n {
         if vb.b(rec)? != 0xff {
             mask |= 1 << i;
-            count += 1;
-            last = i as u8;
+            if lowest == 0xff {
+                lowest = i as u8;
+            }
             let e = HDR + i * STRIDE;
             o.u32(e, 3)?; // [O] type
             o.u32(e + 4, u32::from(vb.b(rec + 2)?))?;
-            o.u32(e + 8, 0x480)?; // [O] constant, unexplained
-            o.u32(e + 0x0c, 1)?; // [O] constant
+            o.u32(e + 8, pstate_flags(vb.b(rec + 1)?))?;
+            o.u32(e + 0x0c, 1 << pstate_number(vb.b(rec)?)?)?;
             let mut d = 0;
             while d < sn {
                 let sb = rec + bs + d * ss;
@@ -1865,8 +1872,66 @@ fn pstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     }
     o.u32(8, mask)?;
     o.u8(0x0c, sn as u8)?;
-    o.u8(0x0d, last)?; // [O] index of the (last) valid pstate
-    o.u8(0x0e, count)
+    // stock divergence SD-210, both bytes. [A] `_nv050917rm` 0x87f5d8: the row of the level kept
+    // at `group+0x1a4`. [O] level 0, the lowest P-state, on the Tesla (one P-state) and on both
+    // Quadros (two).
+    o.u8(0x0d, lowest)?;
+    // [A] 0x87f55b: the size of a group of the voltage object (`gpu+0x20e0`), not the number
+    // of P-states. [O] 1 on all three boards; GV100 has one voltage rail.
+    o.u8(0x0e, 1)
+}
+
+/// P-state number of a P-state or VPSTATE row: the ROM stores `0x0f - number`, and stock
+/// refuses a larger byte (`_nv000258rm` 0x280532).
+fn pstate_number(id: u8) -> Option<u8> {
+    0x0f_u8.checked_sub(id)
+}
+
+/// Flags word of a P-state row from the ROM's flag byte (`_nv000258rm` 0x280563..0x2805ad).
+fn pstate_flags(rom: u8) -> u32 {
+    let mut flags = match rom & 3 {
+        1 => 0x100,
+        2 => 0x200,
+        _ => 0,
+    };
+    if rom & 0x04 == 0 {
+        flags |= 0x80;
+    }
+    if rom & 0x08 != 0 {
+        flags |= 0x400;
+    }
+    if rom & 0x10 != 0 {
+        flags |= 0x800;
+    }
+    flags
+}
+
+/// Level (rank among the valid P-states, lowest first) a VPSTATE row belongs to: the first
+/// level at least as fast as the row's P-state, or the last level when there is none
+/// (`_nv013055rm` 0x27ed35..0x27ed95; its bound `group+0x190` is the last level's index).
+fn vpstate_level(vb: &Vbios<'_>, id: u8) -> Option<u8> {
+    let number = pstate_number(id)?;
+    let t = vb.table(0x00)?;
+    let (hs, bs, n, ss, sn) = (
+        usize::from(vb.b(t + 1)?),
+        usize::from(vb.b(t + 2)?),
+        usize::from(vb.b(t + 3)?),
+        usize::from(vb.b(t + 4)?),
+        usize::from(vb.b(t + 5)?),
+    );
+    let (mut fit, mut levels) = (None, 0u8);
+    let mut i = 0;
+    while i < n {
+        let row = vb.b(t + hs + i * (bs + ss * sn))?;
+        if row != 0xff {
+            if fit.is_none() && pstate_number(row)? <= number {
+                fit = Some(levels);
+            }
+            levels += 1;
+        }
+        i += 1;
+    }
+    Some(fit.unwrap_or(levels.saturating_sub(1)))
 }
 
 // ------------------------------------------------------------------- PMGR
