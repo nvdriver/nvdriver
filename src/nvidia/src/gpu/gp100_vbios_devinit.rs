@@ -69,21 +69,23 @@ pub struct LoadPlan<'a> {
 }
 
 impl LoadPlan<'_> {
+    // Borrowed regions: iterating an array of eleven by value moves it with a `memcpy` call when
+    // the iterator is not inlined, and the module gate refuses that call.
     pub fn source_end(&self) -> usize {
         [
-            self.pmu_table,
-            self.pre_os.descriptor,
-            self.pre_os.boot,
-            self.pre_os.code,
-            self.pre_os.data,
-            self.devinit.descriptor,
-            self.devinit.boot,
-            self.devinit.code,
-            self.devinit.data,
-            self.tables_upload,
-            self.scripts_upload,
+            &self.pmu_table,
+            &self.pre_os.descriptor,
+            &self.pre_os.boot,
+            &self.pre_os.code,
+            &self.pre_os.data,
+            &self.devinit.descriptor,
+            &self.devinit.boot,
+            &self.devinit.code,
+            &self.devinit.data,
+            &self.tables_upload,
+            &self.scripts_upload,
         ]
-        .into_iter()
+        .iter()
         .map(|region| region.physical + region.bytes.len())
         .max()
         .unwrap_or(0)
