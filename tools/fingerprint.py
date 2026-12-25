@@ -40,7 +40,7 @@ NOT_ERROR = re.compile(
     r"|^make(\[\d+\])?: \*\*\* (Waiting for unfinished jobs|Deleting file))")  # follows another make error
 # Lines that name what failed: a unittest heading, a cargo test, a rustc error code.
 # A passing test may print the error text it expects, so these decide when the log has any.
-NAMED_TEST = re.compile(r"^((FAIL|ERROR): \w+ \(|test \S+ \.\.\. FAILED$)")
+NAMED_TEST = re.compile(r"^((FAIL|ERROR): \w+(?= \(|$)|test [\w:]+ \.\.\. FAILED$)")
 NAMED_FAILURE = re.compile(NAMED_TEST.pattern + r"|^error\[E\d+\]")
 MAKE_ERROR = re.compile(r"^make(\[\d+\])?: \*\*\* ")
 
@@ -94,19 +94,33 @@ def normalize(line: str) -> str:
 
 def error_lines(log: str) -> list[str]:
     """The error lines of a log, those that name the failure first."""
-    lines = [c for c in map(clean_line, log.splitlines()) if c]
-    # A recipe can echo anything, including error words and private paths.
-    make = [x for x in lines if MAKE_ERROR.match(x) and not NOT_ERROR.search(x)]
-    if make:
-        return [x for x in lines if NAMED_TEST.match(x)] + make
-    out = [x for x in lines if ERROR_LINE.search(x) and not NOT_ERROR.search(x)]
+    # Keep the job/step while filtering: make must not suppress a different step's errors.
+    candidates = []
+    make_steps = set()
+    for raw in log.splitlines():
+        line = clean_line(raw)
+        make = MAKE_ERROR.match(line)
+        if not (make or ERROR_LINE.search(line)) or NOT_ERROR.search(line):
+            continue
+        prefix = GH_PREFIX.match(raw)
+        step = prefix[0] if prefix else ""
+        if make:
+            make_steps.add(step)
+        candidates.append((step, line))
+    out = []
+    for step, line in candidates:
+        if step not in make_steps or MAKE_ERROR.match(line):
+            out.append(line)
+        elif heading := NAMED_FAILURE.match(line):
+            # Keep only identifiers, never the recipe's paths, arguments or message.
+            out.append(heading[0])
     return sorted(out, key=lambda x: not NAMED_FAILURE.search(x))  # stable: log order within each group
 
 
 def fingerprint(log: str, jobs: list[str] | None = None) -> str:
     lines = error_lines(log) or [clean_line(x) for x in log.splitlines() if x.strip()][-10:]
     lines = [x for x in lines if NAMED_FAILURE.search(x)] or lines
-    norm = sorted({normalize(x) for x in lines})[:20]
+    norm = sorted({x if re.fullmatch(r"error\[E\d+\]", x) else normalize(x) for x in lines})[:20]
     text = "\n".join(norm) + "|" + "|".join(sorted(jobs or []))
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 

@@ -80,6 +80,20 @@ class Fingerprint(unittest.TestCase):
         log = "error: unsupported pattern: bogus\ntest gpu::a ... ok\ntest gpu::b ... FAILED\n"
         self.assertEqual(fp.title(log), "Build gate failed on master: test gpu::b ... FAILED")
 
+    def test_make_keeps_only_the_rustc_code_from_compiler_output(self):
+        log = "error[E0425]: missing value in /private/build\nmake: *** [Makefile:84: check] Error 1"
+        self.assertEqual(fp.error_lines(log), ["error[E0425]", "make: *** [Makefile:84: check] Error 1"])
+        self.assertNotEqual(fp.fingerprint(log), fp.fingerprint(log.replace("E0425", "E0308")))
+        self.assertEqual(fp.fingerprint(log), fp.fingerprint(log.replace("missing value", "other text")))
+
+    def test_make_excludes_extraheader_and_preserves_independent_step_errors(self):
+        log = "cargo\tcheck\tFAIL: test_a (http.extraheader=private)\n" + LOG_MAKE
+        self.assertEqual(fp.error_lines(log), fp.error_lines(LOG_MAKE))
+        for prefix in ("lint\tcheck", "cargo\tlint"):
+            mixed = log + prefix + "\terror: invalid configuration\n"
+            self.assertIn("error: invalid configuration", fp.excerpt(mixed))
+            self.assertNotEqual(fp.fingerprint(mixed), fp.fingerprint(log))
+
     def test_make_issue_contains_only_the_failure(self):
         error = "make: *** [Makefile:84: check] Error 1"
         self.assertEqual(fp.title(LOG_MAKE), "Build gate failed on master: " + error)
