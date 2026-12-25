@@ -6169,16 +6169,9 @@ unsafe fn finish_runtime_activation(
         }
         if let Some(facts) = node.gpus.facts_mut(gpu_id) {
             activate_live_fan_slot_locked(facts, gpu_id);
-            // InfoROM retired-page installation is activation's last fallible step, so the
-            // runtime will start from here: publish the VBIOS power-policy envelope only now.
-            // A failed activation must not leave a changed power-limit slot or hwmon cap.
-            // The write goes through the node's own borrow, so it stays inside the node lock
-            // that serialises the procfs readers of these facts.
-            let limits = runtime_power_limits(gpu_id, vbios_power_limits);
-            apply_vbios_power_limits(facts, gpu_id, limits);
         }
         drop(node_guard);
-        if let Some((uuid, pci_device_id, fault_ring_cpu, fault_ring_size)) = registration {
+        let live_bar0 = if registration.is_some() {
             let (pdev_cookie, bar0_vaddr) = match pci_dev_and_bar0_vaddr(pci) {
                 Ok(values) => values,
                 Err(err) => {
@@ -6196,6 +6189,26 @@ unsafe fn finish_runtime_activation(
                 let _ = deactivate_runtime(pci);
                 return Err(err);
             }
+            Some((pdev_cookie, bar0_vaddr))
+        } else {
+            None
+        };
+        // All fallible startup steps (InfoROM retired pages, BAR0 registration, IRQ arming)
+        // have succeeded, so the runtime will start from here: publish the VBIOS power-policy
+        // envelope only now under the node mutex. A failed activation must not leave a changed
+        // power-limit slot or hwmon cap.
+        {
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            if let Some(facts) = (*node_ptr).gpus.facts_mut(gpu_id) {
+                let limits = runtime_power_limits(gpu_id, vbios_power_limits);
+                apply_vbios_power_limits(facts, gpu_id, limits);
+            }
+        }
+        if let (
+            Some((uuid, pci_device_id, fault_ring_cpu, fault_ring_size)),
+            Some((pdev_cookie, bar0_vaddr)),
+        ) = (registration, live_bar0)
+        {
             // Publish UVM metadata best-effort only after startup IRQ arming succeeds so a
             // failed arm unwinding through `deactivate_runtime` (which releases `nv_rs_rm_api_lock`)
             // can never expose an aborting runtime to UVM registration. RM-only GPU activation
