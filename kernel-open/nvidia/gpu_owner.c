@@ -781,6 +781,15 @@ void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_n
             req_ndiv, req_khz / 1000, (req_khz % 1000) / 100,
             applied_ndiv, applied_khz / 1000, (applied_khz % 1000) / 100);
 }
+void nv_rs_power_floor_log(u32 gpu_id, u32 floor_khz, bool held)
+{
+    if (held)
+        pr_warn("nvidia_rs: GV100 gpu=0x%08x: no power reading from the PMU, so the GPC clock is held at %u MHz or less (the power inputs of this board have limits)\n",
+                gpu_id, floor_khz / 1000);
+    else
+        pr_info("nvidia_rs: GV100 gpu=0x%08x: the GPC clock is no longer held at %u MHz, power readings are back\n",
+                gpu_id, floor_khz / 1000);
+}
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
                           u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after)
 {

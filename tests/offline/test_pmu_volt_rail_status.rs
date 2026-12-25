@@ -50,6 +50,7 @@ struct State {
     input_limits: RefCell<gv100_pmu_tables::PwrInputLimits>,
     input_power_mw: RefCell<[u32; 4]>,
     input_limit_logged: RefCell<bool>,
+    power_floor_logged: RefCell<bool>,
     power_req_buf: RefCell<Vec<u8>>,
     pmu_vbios: RefCell<Option<PmuVbios>>,
     fan_channel_row: RefCell<Option<(u8, [u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES])>>,
@@ -283,6 +284,7 @@ fn nv_rs_pci_gpu_id(_: u32) -> u32 {
 
 thread_local! {
     static POWER_LOGS: RefCell<Vec<(u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
+    static FLOOR_LOGS: RefCell<Vec<(u32, bool)>> = const { RefCell::new(Vec::new()) };
     static SCALE_LOGS: RefCell<Vec<(u32, u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
     static FORBID_SET: Cell<bool> = const { Cell::new(false) };
     static FAN_CONTROL: Cell<bool> = const { Cell::new(true) };
@@ -422,6 +424,10 @@ mod bar1_bringup {
 
 fn scale_logs() -> Vec<(u32, u32, u32, u32, u32)> {
     SCALE_LOGS.with(|v| v.borrow().clone())
+}
+
+fn nv_rs_power_floor_log(_: u32, floor_khz: u32, held: bool) {
+    FLOOR_LOGS.with(|v| v.borrow_mut().push((floor_khz, held)));
 }
 
 fn nv_rs_pmu_power_log(_: u32, stage: u32, a: u32, b: u32, c: u32) {
@@ -2157,8 +2163,8 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
     reset_logs();
 
     // Nobody asked the PMU yet. Then the groups went out (`pmu_upload_groups_sequence`).
-    let mut input_limits = [gv100_pmu_tables::PwrInputLimit { channel: 6, limit_mw: 175_000 }; 4];
-    // The PMU does not have this one. No reading waits for it, but the log names it once.
+    let mut input_limits = [gv100_pmu_tables::PwrInputLimit { channel: 6, limit_mw: 175_000, sampled: true }; 4];
+    // The PMU does not have this one. No reading waits for it.
     input_limits[1].channel = 3;
     *state.input_limits.borrow_mut() = input_limits;
     assert!(!pmu_inputs_unwatched(&mut io));
@@ -2195,7 +2201,7 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
     POWER_LOGS.with(|logs| {
         assert_eq!(
             logs.borrow().as_slice(),
-            &[(22, 3, 175_000, 1), (4, sets + 1, 0, 0), (8, 0xffff, 0, 0), (7, sets, 0, 0)]
+            &[(4, sets + 1, 0, 0), (8, 0xffff, 0, 1), (7, sets, 0, 0)]
         );
     });
     io.copy_out_read_fails = None;
@@ -2234,6 +2240,31 @@ fn pmgr_startup_requires_readable_copy_out_sample() {
     io.registers.cpuctl.set(0x10);
     assert!(pmu_handle_if_halted(&mut io, 0));
     assert!(!pmu_inputs_unwatched(&mut io));
+}
+
+#[test]
+fn the_clock_floor_is_logged_once_when_it_starts_and_once_when_it_ends() {
+    let state = State::default();
+    let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
+    let mut io = PmuIo::started(&state, &rpc);
+    let mut expected = Vec::new();
+    // Nothing before the first failure, nor for each failed request.
+    for (held, line) in [
+        (false, false),
+        (false, false),
+        (true, true),
+        (true, false),
+        (true, false),
+        (false, true),
+        (false, false),
+        (true, true),
+    ] {
+        pmu_log_power_floor(&mut io, held);
+        if line {
+            expected.push((555_000, held));
+        }
+        FLOOR_LOGS.with(|logs| assert_eq!(*logs.borrow(), expected));
+    }
 }
 
 #[test]
@@ -2323,7 +2354,7 @@ fn power_reads_wait_for_an_open_voltage_request() {
     let mut io = PmuIo::started(&state, &rpc);
     state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
     *state.input_limits.borrow_mut() =
-        [gv100_pmu_tables::PwrInputLimit { channel: 3, limit_mw: 66_000 }; 4];
+        [gv100_pmu_tables::PwrInputLimit { channel: 3, limit_mw: 66_000, sampled: true }; 4];
     *state.status_shape.borrow_mut() = Some((0x9, 1));
     state.power_pacing.borrow_mut().ask();
     io.copy_out_power = vec![(0, 200_000)];
@@ -2395,7 +2426,7 @@ fn power_input_limits_use_the_rows_of_the_same_copy_out() {
     let rpc = RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
     let mut io = PmuIo::started(&state, &rpc);
     state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
-    let limit = |channel, limit_mw| gv100_pmu_tables::PwrInputLimit { channel, limit_mw };
+    let limit = |channel, limit_mw| gv100_pmu_tables::PwrInputLimit { channel, limit_mw, sampled: true };
     // Channel 0, 3 and 6: the total, input 0 and inputs 1 and 2. 5 is only a part of 6.
     let mut read = |mask, limits, rows: &[(u8, u32)], fails| {
         reset_logs();
@@ -2435,7 +2466,7 @@ fn power_input_limits_use_the_rows_of_the_same_copy_out() {
     }
     // A row that cannot be read leaves no reading at all, and the log has the status of that.
     for fails in [0, 3, 6] {
-        assert_eq!(read(0x83ff, quadro, &rows, Some(fails)), (None, vec![(8, 0xffff, 0, 0)]));
+        assert_eq!(read(0x83ff, quadro, &rows, Some(fails)), (None, vec![(8, 0xffff, 0, 1)]));
         // The next full reply is a reading again.
         clock::NS.set(clock::NS.get() + 1_000_000_000);
         assert_eq!(read(0x83ff, quadro, &rows, None).0, Some(218_750));
@@ -2607,7 +2638,8 @@ fn pmgr_timeout_does_not_retire_voltage_status() {
 
     // The PMU would answer the power poll of the start-up, but the voltage request can still act: nothing is sent.
     let sets = gv100_pmu_tables::GROUPS.len() as u32;
-    *state.input_limits.borrow_mut() = [gv100_pmu_tables::PwrInputLimit { channel: 0, limit_mw: 66_000 }; 4];
+    *state.input_limits.borrow_mut() =
+        [gv100_pmu_tables::PwrInputLimit { channel: 0, limit_mw: 66_000, sampled: true }; 4];
     state.power_pacing.borrow_mut().ask();
     *state.status_shape.borrow_mut() = None;
     io.mode = Mode::AutoReply;
@@ -3534,7 +3566,8 @@ fn a_tick_without_time_for_a_power_reading_keeps_the_power_ceiling() {
 
 /// A board with a limit on an input, whose PMU was asked for its power.
 fn watch_an_input(io: &PmuIo<'_, '_>) {
-    *io.state.input_limits.borrow_mut() = [gv100_pmu_tables::PwrInputLimit { channel: 3, limit_mw: 66_000 }; 4];
+    let limit = gv100_pmu_tables::PwrInputLimit { channel: 3, limit_mw: 66_000, sampled: true };
+    *io.state.input_limits.borrow_mut() = [limit; 4];
     *io.state.status_shape.borrow_mut() = Some((0x9, 1));
     io.state.power_pacing.borrow_mut().ask();
 }
@@ -3694,7 +3727,7 @@ fn a_start_without_a_power_reading_stays_at_the_floor() {
     }
     for (dead, bad) in [(true, false), (false, false), (false, true)] {
         runtime_case(693_750, |io| {
-            io.state.input_limits.borrow_mut()[0] = gv100_pmu_tables::PwrInputLimit { channel: 3, limit_mw: 66_000 };
+            io.state.input_limits.borrow_mut()[0] = gv100_pmu_tables::PwrInputLimit { channel: 3, limit_mw: 66_000, sampled: true };
             if dead {
                 io.state.transport.borrow_mut().mark_falcon_halted();
             } else if !bad {

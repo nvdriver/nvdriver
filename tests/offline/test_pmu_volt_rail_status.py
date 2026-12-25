@@ -27,6 +27,7 @@ FUNCTIONS = [
     "pmu_inputs_unwatched",
     "startup_gpc_within_power_cap",
     "board_inputs_unwatched", "seed_power_cap_gov", "pmu_upload_groups_sequence",
+    "pmu_log_power_floor",
     "pmu_log_halt_icd",
     "pmu_handle_halted_cpuctl",
     "pmu_handle_if_halted",
@@ -258,6 +259,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         self.assertEqual(source.count("volt_raised = true;"), 1)
         # The start-up stores the limits, and the tick gives the governor what they make of the limit.
         self.assertIn("*field!(io, input_limits) = input_limits;", source)
+        # The log says which limited input nobody watches.
+        self.assertIn("22, input.channel.into(), input.limit_mw, (!input.sampled).into()", source)
         check = "tick_limit_mw = pmu_check_input_limits(&mut pio, tick_limit_mw, mw);"
         # Without a reading, a board with input limits gets the floor, at the start and also while it is idle.
         start = "let start_gpc = startup_gpc_within_power_cap(io, ina3221_loc.is_some(), req_gpc);"
@@ -265,7 +268,9 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         unwatched = (
             "power_not_asked = pmu_power_read_has_no_time(&mut pio); "
             "let reading = if power_not_asked { None } else { pmu_power_read(&mut pio) }; "
-            "inputs_unwatched = board_inputs_unwatched(&mut pio, ina3221_loc.is_some()); let Some(mw) = reading else { "
+            "inputs_unwatched = board_inputs_unwatched(&mut pio, ina3221_loc.is_some()); "
+            "pmu_log_power_floor( &mut pio, inputs_unwatched && effective_pl_mw != 0, ); "
+            "let Some(mw) = reading else { "
             "// Nor is a read that the deadline of the tick cut short, until // the next one (SD-47). "
             "power_not_asked |= field!(pio, power_pacing).is_cut(); return None; }; "
         )
@@ -275,6 +280,7 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             "|| field!(io, transport).has_failed() { log(7, 0, 0, 0); return None; } let sets ="
         )
         self.assertIn(asked, source)
+        self.assertIn("(&raw mut (*place).power_floor_logged).write(false);", source)
         self.assertIn("(&raw mut (*place).power_pacing).write(Default::default());", source)
         self.assertIn(unwatched + check, source)
         init_aux = source.split("fn runtime_init_tick_aux(", 1)[1].split("struct RuntimeP0State", 1)[0]
