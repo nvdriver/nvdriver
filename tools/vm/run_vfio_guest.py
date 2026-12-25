@@ -49,6 +49,12 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+try:
+    from evidence_json import loads as load_evidence
+finally:
+    sys.path.pop(0)
+
 OUT = ROOT / "target/vm-vfio"
 FS = OUT / "root"
 INITRAMFS = OUT / "initramfs.cpio.gz"
@@ -1514,20 +1520,19 @@ def root_refusal(tool: str = "tools/vm/run_vfio_guest.py", rootless: str = "--se
 _RETAINED_DIRS: Dict[Path, int] = {}  # run directory -> fd opened when it was created; closed at exit
 
 
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"non-standard JSON constant {token!r} is not allowed")
-
-
-def _parse_finite_float(token: str) -> float:
-    val = float(token)
-    if not math.isfinite(val):
-        raise ValueError(f"non-finite JSON number {token!r} is not allowed")
-    return val
-
-
 def strict_json_loads(raw: str | bytes) -> Any:
-    """Parse strict RFC 8259 JSON, rejecting NaN, Infinity, -Infinity, and overflowing floats."""
-    return json.loads(raw, parse_constant=_reject_json_constant, parse_float=_parse_finite_float)
+    """Keep enough stack for recursive comparisons and publication, even with an iterative JSON decoder."""
+    def check_depth(value: Any, depth: int) -> None:
+        if not isinstance(value, (dict, list)):
+            return
+        if depth >= 128:
+            raise ValueError("JSON nesting exceeds 128 containers")
+        for child in value.values() if isinstance(value, dict) else value:
+            check_depth(child, depth + 1)
+
+    obj = load_evidence(raw)
+    check_depth(obj, 0)
+    return obj
 
 
 def publish_json(path: Path, obj: Dict[str, Any]) -> None:
@@ -1759,17 +1764,22 @@ def validate_inputs(args: Any, sys_root: Path = Path("/sys")) -> Optional[str]:
 
 
 def _looks_like_suite_summary_line(line: str) -> bool:
-    """True when `line` contains a JSON member name decoding to `"passed"` (including `\\uXXXX` escapes).
+    """Recognize a top-level `"passed"` member, including `\\uXXXX` escapes.
 
     Uses a single-pass linear scan over quoted string tokens (tracking backslash escapes) so
     truncated strings containing many escaped quotes never cause quadratic regex backtracking.
     """
-    i = 0
+    depth = i = 0
     n = len(line)
     while i < n:
-        start = line.find('"', i)
-        if start < 0:
-            break
+        if line[i] != '"':
+            if line[i] in "{[":
+                depth += 1
+            elif line[i] in "}]":
+                depth -= 1
+            i += 1
+            continue
+        start = i
         j = start + 1
         has_escape = False
         while j < n:
@@ -1786,7 +1796,7 @@ def _looks_like_suite_summary_line(line: str) -> bool:
         k = j + 1
         while k < n and line[k] in " \t\r\n":
             k += 1
-        if k < n and line[k] == ":":
+        if depth == 1 and k < n and line[k] == ":":
             if not has_escape:
                 if line[start + 1 : j] == "passed":
                     return True

@@ -650,8 +650,8 @@ def uvm_problem(stock_report: Any) -> tuple[bool | None, dict[str, Any] | None]:
         "so the rust arm was not compared against a stock baseline that could serve UVM: not a pass")}
 
 
-def _suite_skips(summaries: list[dict[str, Any]]) -> list[str]:
-    """Sorted `suite.<path>` names for every truthy `*_skipped` / `*_unsupported` key in `summaries`."""
+def _suite_skips(summaries: list[dict[str, Any]]) -> set[str]:
+    """Collect `suite.<path>` names for truthy `*_skipped` / `*_unsupported` keys."""
     found: set[str] = set()
 
     def walk(obj: Any, prefix: str) -> None:
@@ -669,7 +669,7 @@ def _suite_skips(summaries: list[dict[str, Any]]) -> list[str]:
 
     for summary in summaries:
         walk(summary, "")
-    return sorted(found)
+    return found
 
 
 def _detail_signature(detail: str) -> str:
@@ -779,9 +779,8 @@ def compare_artifacts(
         elif s_d != r_d:
             volatile_details.append({"check": chk, "stock_detail": s_d, "rust_detail": r_d})
 
-    for skip_key in sorted(set(_suite_skips(stock_wl["suite_jsons"])) | set(_suite_skips(rust_wl["suite_jsons"]))):
-        if skip_key not in not_exercised:
-            not_exercised.append(skip_key)
+    skipped = _suite_skips(stock_wl["suite_jsons"]) | _suite_skips(rust_wl["suite_jsons"])
+    not_exercised.extend(sorted(skipped.difference(not_exercised)))
 
     # An arm must have exercised something: a PASS check or a passing suite summary. SKIP-only or
     # empty output proves nothing, so the comparison fails rather than passing on nothing.

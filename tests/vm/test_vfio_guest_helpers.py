@@ -1105,6 +1105,8 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         bad_lines = [
             ("ValueError", '{"passed": false, "elapsed_ms": NaN}'),
             ("ValueError", '{"pa\\u0073sed": false, "elapsed_ms": NaN}'),
+            ("ValueError", '{"passed": false, "pa\\u0073sed": true}'),
+            ("ValueError", '{"data": [{"passed": true}], "passed": false, "x": NaN}'),
             ("ValueError", '{"passed": true, "elapsed_ms": NaN}'),
             ("ValueError", '{"passed": true, "elapsed_ms": Infinity}'),
             ("ValueError", '{"passed": true, "elapsed_ms": -Infinity}'),
@@ -1137,6 +1139,8 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
         # strings full of escaped quotes (verifies linear-time scanning with no regex backtracking).
         clean = (
             '{not json}\n{"other": NaN}\n'
+            '{"diagnostics":{"passed":true},"value":NaN}\n'
+            '{"log":["}]",{"pa\\u0073sed":false}], "value":\n'
             + '{"noise":"' + '\\"' * 20000 + '\n'
             + '{"passed": true, "elapsed_ms": 12.5}\n'
         )

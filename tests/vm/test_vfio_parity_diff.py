@@ -468,7 +468,7 @@ class VfioParityDiffTests(unittest.TestCase):
             (s2, _), (r2, _) = self._pair(p / "nan")
             raw = (r2 / "report.json").read_text().rstrip().removesuffix("}") + ', "nan_field": NaN}\n'
             (r2 / "report.json").write_text(raw)
-            self.assertIn("non-standard JSON constant", self._cli(self._co(s2, r2, "--out-dir", str(p / "o2"))))
+            self.assertIn("nonfinite evidence JSON number", self._cli(self._co(s2, r2, "--out-dir", str(p / "o2"))))
 
     def test_unknown_tree_and_unhashed_host_inputs_are_refused(self) -> None:
         tele = "PASS a\n" + _smi_block("1 MHz")
@@ -924,6 +924,19 @@ class VfioParityDiffTests(unittest.TestCase):
 
     def _co(self, s, r, *extra: str) -> list[str]:
         return ["--compare-only", "--stock-dir", str(s), "--rust-dir", str(r), *extra]
+
+    def test_compare_only_publishes_failure_for_deep_suite(self) -> None:
+        log = "PASS smoke ok\n" + _smi_block("1530 MHz") + _HW
+        log += '{"passed":true,"data":' + '[' * 2000 + '0' + ']' * 2000 + '}\n'
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            (s, _), (r, _) = self._pair(p, s=dict(log_text=log), r=dict(log_text=log))
+            self._cli(self._co(s, r, "--out-dir", str(p / "out")))
+            report = json.loads((p / "out/parity.json").read_text())
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["state"], "failed")
+            self.assertEqual(report["strict_diffs"], [])  # Both arms have the same failed suite.
+
     def test_compare_only_cli_roundtrip(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
