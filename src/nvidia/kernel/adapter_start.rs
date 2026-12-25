@@ -61,6 +61,8 @@ unsafe extern "C" {
         lock_us: u32,
     );
     fn nv_rs_gddr5x_timing_profile() -> u32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_gm107_gddr5_profile() -> u32;
     fn nv_rs_gddr5x_timing_map_copy(out: *mut u8, cap: usize) -> usize;
     fn nv_rs_gddr5x_timing_log(profile: u32, from_t0: u32, to_t0: u32, from_t1: u32, to_t1: u32);
     fn nv_rs_pci_bdf(
@@ -2102,6 +2104,12 @@ const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
 const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
 /// `0x100ce0` on a legacy board that is refused because no memory size was measured.
 const NOTE_LEGACY_NO_VRAM: u32 = 0x4c47_0020;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_GDDR5_APPLIED: u32 = 0x4c47_00bc;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_GDDR5_CONFIG0: u32 = 0x4c47_00bd;
+#[cfg(not(nv_rs_edu_guest))]
+const NOTE_GM107_GDDR5_RESTORE: u32 = 0x4c47_00be;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -3100,6 +3108,15 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
         crate::gp100_signed_gr::log_not_started(pci);
     }
+    #[cfg(not(nv_rs_edu_guest))]
+    let gm107_gddr5_profile = if profile.id == ChipId::Gm107 {
+        nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::from_param(unsafe {
+            nv_rs_gm107_gddr5_profile()
+        })
+        .ok_or(-22)?
+    } else {
+        nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile::Stock
+    };
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
@@ -3515,6 +3532,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     });
                     gp102_events_started = true;
                 }
+                #[cfg(not(nv_rs_edu_guest))]
+                let gm107_gddr5_saved = if profile.id == ChipId::Gm107 {
+                    apply_gm107_gddr5_timings(pci, lease, pci_device, gm107_gddr5_profile)
+                } else {
+                    None
+                };
                 loop {
                     match nv_rs_runtime_park_wait(pci) {
                         0 => break,
@@ -3566,6 +3589,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                             }
                             break;
                         }
+                    }
+                }
+                #[cfg(not(nv_rs_edu_guest))]
+                if let Some(snap) = gm107_gddr5_saved.as_ref() {
+                    if let Err(err) = restore_gm107_gddr5_timings(pci, lease, snap) {
+                        park_err = park_err.or(Some(err));
                     }
                 }
             }
@@ -3764,6 +3793,186 @@ fn restore_gp100_hbm_baseline(
         unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_HBM_RESTORE_FAIL, base.0) };
     }
     ok
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+struct RetainedGm107Gddr5Baseline {
+    bdf_key: core::sync::atomic::AtomicU64,
+    config0: core::sync::atomic::AtomicU32,
+    config3: core::sync::atomic::AtomicU32,
+    config4: core::sync::atomic::AtomicU32,
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const EMPTY_RETAINED_GM107_GDDR5: RetainedGm107Gddr5Baseline = RetainedGm107Gddr5Baseline {
+    bdf_key: core::sync::atomic::AtomicU64::new(0),
+    config0: core::sync::atomic::AtomicU32::new(0),
+    config3: core::sync::atomic::AtomicU32::new(0),
+    config4: core::sync::atomic::AtomicU32::new(0),
+};
+
+#[cfg(not(nv_rs_edu_guest))]
+static RETAINED_GM107_GDDR5_BASELINES: [RetainedGm107Gddr5Baseline; 16] =
+    [EMPTY_RETAINED_GM107_GDDR5; 16];
+
+#[cfg(not(nv_rs_edu_guest))]
+fn retain_gm107_gddr5_baseline(
+    pci: *mut core::ffi::c_void,
+    snap: nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot,
+) {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    for slot in RETAINED_GM107_GDDR5_BASELINES.iter() {
+        if slot.bdf_key.load(Ordering::Acquire) == key {
+            return;
+        }
+    }
+    for slot in RETAINED_GM107_GDDR5_BASELINES.iter() {
+        if slot
+            .bdf_key
+            .compare_exchange(0, key, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            slot.config0.store(snap.config0, Ordering::Release);
+            slot.config3.store(snap.config3, Ordering::Release);
+            slot.config4.store(snap.config4, Ordering::Release);
+            return;
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn load_retained_gm107_gddr5_baseline(
+    pci: *mut core::ffi::c_void,
+) -> Option<nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot> {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    for slot in RETAINED_GM107_GDDR5_BASELINES.iter() {
+        if slot.bdf_key.load(Ordering::Acquire) == key {
+            let config0 = slot.config0.load(Ordering::Acquire);
+            if config0 == 0 {
+                return None;
+            }
+            return Some(nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot {
+                config0,
+                config3: slot.config3.load(Ordering::Acquire),
+                config4: slot.config4.load(Ordering::Acquire),
+            });
+        }
+    }
+    None
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn clear_retained_gm107_gddr5_baseline(pci: *mut core::ffi::c_void) {
+    use core::sync::atomic::Ordering;
+    let key = gddr5x_pci_key(pci);
+    for slot in RETAINED_GM107_GDDR5_BASELINES.iter() {
+        if slot.bdf_key.load(Ordering::Acquire) == key {
+            slot.config0.store(0, Ordering::Release);
+            slot.config3.store(0, Ordering::Release);
+            slot.config4.store(0, Ordering::Release);
+            slot.bdf_key.store(0, Ordering::Release);
+            return;
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn apply_gm107_gddr5_timings(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    pci_device: u16,
+    profile: nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Profile,
+) -> Option<nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot> {
+    use nv_rs_core::gpu::gm107_gddr5_timings as g5;
+
+    let Ok(mut guard) = (unsafe { lease.lock_register_io() }) else {
+        return None;
+    };
+    if let Some(retained) = load_retained_gm107_gddr5_baseline(pci) {
+        let ok = g5::restore_gm107_gddr5(&mut guard, &retained).is_ok();
+        if ok {
+            clear_retained_gm107_gddr5_baseline(pci);
+        }
+        drop(guard);
+        unsafe {
+            nv_rs_bringup_note(
+                pci,
+                NOTE_GM107_GDDR5_RESTORE,
+                if ok { 0 } else { 0x8000_0001 },
+            );
+        }
+        if !ok {
+            return None;
+        }
+        if !profile.writes_hardware() {
+            return None;
+        }
+        guard = unsafe { lease.lock_register_io() }.ok()?;
+    }
+    if !profile.writes_hardware() {
+        return None;
+    }
+    let subsys = guard.read(0x0008_802c).ok()?;
+    let res = g5::apply_gm107_gddr5(&mut guard, pci_device, subsys, profile);
+    drop(guard);
+    match res {
+        Ok(Some(applied)) => {
+            let note = (profile.as_u32() << 24)
+                | (u32::from(g5::config3_t0(applied.target_config3)) << 16)
+                | (u32::from(g5::config4_t1(applied.target_config4)) << 8)
+                | u32::from(g5::config0_trp(applied.target_config0));
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_APPLIED, note);
+                nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_CONFIG0, applied.target_config0);
+            }
+            Some(applied.snapshot)
+        }
+        Ok(None) => None,
+        Err(g5::Gm107Gddr5Error::RollbackFailed(snap)) => {
+            retain_gm107_gddr5_baseline(pci, snap);
+            unsafe { nv_rs_bringup_note(pci, NOTE_GM107_GDDR5_RESTORE, 0x8000_0001) };
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn restore_gm107_gddr5_timings(
+    pci: *mut core::ffi::c_void,
+    lease: &GpuLease,
+    snap: &nv_rs_core::gpu::gm107_gddr5_timings::Gm107Gddr5Snapshot,
+) -> Result<(), i32> {
+    let mut guard = match unsafe { lease.lock_register_io() } {
+        Ok(g) => g,
+        Err(err) => {
+            retain_gm107_gddr5_baseline(pci, *snap);
+            return Err(err);
+        }
+    };
+    let ok = nv_rs_core::gpu::gm107_gddr5_timings::restore_gm107_gddr5(&mut guard, snap).is_ok();
+    drop(guard);
+    if ok {
+        clear_retained_gm107_gddr5_baseline(pci);
+    } else {
+        retain_gm107_gddr5_baseline(pci, *snap);
+    }
+    unsafe {
+        nv_rs_bringup_note(
+            pci,
+            NOTE_GM107_GDDR5_RESTORE,
+            if ok { 0 } else { 0x8000_0001 },
+        );
+    }
+    if ok {
+        Ok(())
+    } else {
+        Err(-5)
+    }
 }
 
 /// Applies opt-in GP100 (Tesla P100 / CMP 100-100) HBM2 clock override (#1, #170).
