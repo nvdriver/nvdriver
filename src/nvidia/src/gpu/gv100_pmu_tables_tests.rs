@@ -1977,18 +1977,20 @@ fn pstate_flag_bits_and_number_limits_follow_the_stock_parser() {
 }
 
 /// Lowest output and linear coefficient sent for the last of `rows` type-1 VFE equations that
-/// all hold `min` and `linear`, on a board with these BIT 'i' names and VBIOS build in a token of
-/// `size` bytes.
+/// all hold `min` and `linear`, on a board with these BIT 'i' names and VBIOS build in tokens
+/// of these versions and sizes.
 fn vfe_equation_offsets(
     rows: usize,
     (min, linear): (f32, f32),
     names: &[u8; 12],
     build: u32,
-    size: u8,
+    tokens: &[(u8, u8)],
 ) -> (f32, f32) {
     let mut rom = rom_with_p(0x80);
-    rom[10] = 2;
-    rom[18..24].copy_from_slice(&[b'i', 2, size, 0, 0x00, 0x03]);
+    rom[10] = 1 + tokens.len() as u8;
+    for (entry, &(version, size)) in rom[18..].chunks_mut(6).zip(tokens) {
+        entry.copy_from_slice(&[b'i', version, size, 0, 0x00, 0x03]);
+    }
     rom[0x307..0x30b].copy_from_slice(&build.to_le_bytes());
     rom[0x330..0x33c].copy_from_slice(names);
     rom[0x60..0x64].copy_from_slice(&0x100u32.to_le_bytes());
@@ -2015,11 +2017,24 @@ fn vfe_equation_4_loses_its_offsets_only_where_stock_drops_them() {
     const OFFSETS: (f32, f32) = (-75000.0, -25000.0);
     const TESLA: &[u8; 12] = b"8930G5000200";
     const LIMIT: u32 = 0x0174_93e3;
-    // Stock reads the names only from a token longer than 0x40 bytes.
-    assert_eq!(
-        [0x41, 0x40].map(|size| vfe_equation_offsets(5, OFFSETS, TESLA, LIMIT - 1, size)),
-        [(0.0, 0.0), OFFSETS]
-    );
+    // The last token of version 0 to 2 decides, and only a version 2 one longer than 0x40 bytes
+    // has names.
+    for (tokens, sent) in [
+        (&[(2, 0x41)][..], (0.0, 0.0)),
+        (&[(2, 0x40)], OFFSETS),
+        (&[(2, 0x60), (2, 0x60)], (0.0, 0.0)),
+        (&[(2, 0x40), (2, 0x60)], (0.0, 0.0)),
+        (&[(2, 0x60), (2, 0x40)], OFFSETS),
+        (&[(2, 0x60), (1, 0x60)], OFFSETS),
+        (&[(2, 0x60), (0, 0x60)], OFFSETS),
+        (&[(2, 0x60), (3, 0x60)], (0.0, 0.0)),
+    ] {
+        assert_eq!(
+            vfe_equation_offsets(5, OFFSETS, TESLA, LIMIT - 1, tokens),
+            sent,
+            "tokens {tokens:x?}"
+        );
+    }
     for (rows, offsets, names, build, why) in [
         (5, OFFSETS, TESLA, LIMIT, "newer VBIOS"),
         (5, OFFSETS, b"8750G5000500", LIMIT - 1, "Quadro GV100"),
@@ -2032,7 +2047,7 @@ fn vfe_equation_4_loses_its_offsets_only_where_stock_drops_them() {
         (5, (-74999.0, -25000.0), TESLA, LIMIT - 1, "lowest output"),
     ] {
         assert_eq!(
-            vfe_equation_offsets(rows, offsets, names, build, 0x60),
+            vfe_equation_offsets(rows, offsets, names, build, &[(2, 0x60)]),
             offsets,
             "{why}"
         );
