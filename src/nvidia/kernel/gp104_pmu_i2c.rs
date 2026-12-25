@@ -120,7 +120,7 @@ impl CarveLayout {
     }
 }
 
-struct Bus<'a>(&'a mut LockedGpuRegisters);
+pub(crate) struct Bus<'a>(pub(crate) &'a mut LockedGpuRegisters);
 
 impl pramin::Registers for Bus<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
@@ -131,7 +131,7 @@ impl pramin::Registers for Bus<'_> {
     }
 }
 
-fn pramin_zero_range(
+pub(crate) fn pramin_zero_range(
     guard: &mut LockedGpuRegisters,
     win: &mut pramin::Window,
     zero_page: &[u8],
@@ -682,7 +682,7 @@ impl pmu_unload::Io for PmuIo<'_> {
     }
 }
 
-fn is_wpr_unlocked(region: acr_wpr_region::Region) -> bool {
+pub(crate) fn is_wpr_unlocked(region: acr_wpr_region::Region) -> bool {
     region.start == 0 && (region.end <= 0x1_ffff || region.end < region.start)
 }
 
@@ -1685,18 +1685,10 @@ fn prepare_wpr_and_upload(
     let sec2_hwcfg = guard.read(gp106_sec2_boot::BASE + 0x108)?;
 
     let mut composed_buf = HeapBuf::alloc(mem::size_of::<wpr_blob::Composed>()).ok_or(-12)?;
-    // SAFETY: `composed_buf` is exclusively owned `HeapBuf` of `size_of::<wpr_blob::Composed>()` bytes; every field is initialized before forming `&mut *ptr`.
+    // SAFETY: `composed_buf` is exclusively owned `HeapBuf` of `size_of::<wpr_blob::Composed>()` bytes; `init_composed_in_place` initializes every field before forming `&mut *ptr`.
     let composed = unsafe {
         let ptr = composed_buf.as_mut_slice().as_mut_ptr() as *mut wpr_blob::Composed;
-        (&raw mut (*ptr).total_bytes).write(0);
-        (&raw mut (*ptr).count).write(0);
-        (&raw mut (*ptr).request.logical_bytes).write(0);
-        (&raw mut (*ptr).request.allocation_bytes).write(0);
-        (&raw mut (*ptr).request.alignment).write(0);
-        (&raw mut (*ptr).request.attributes).write([0, 0]);
-        for i in 0..wpr_blob::MAX_CLIENTS {
-            (&raw mut (*ptr).clients[i]).write(black_box(None));
-        }
+        crate::acr_bringup::init_composed_in_place(ptr);
         &mut *ptr
     };
     gp106_wpr::compose_into(

@@ -2265,8 +2265,8 @@ fn boot_maxwell_pascal_pre_gsp(
     runtime: bool,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::chip::ChipId;
-    if !runtime || level == 0 || profile.id != ChipId::Gp100 {
-        return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
+    if !runtime || level == 0 || !matches!(profile.id, ChipId::Gp100 | ChipId::Gp106) {
+        return boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime, None);
     }
     let mut guard = unsafe { lease.lock_register_io()? };
     let owner_slot = crate::gpu_registry::key_for(lease)?.index() as usize;
@@ -2278,13 +2278,15 @@ fn boot_maxwell_pascal_pre_gsp(
             return Err(error);
         }
     };
+    let flush_word = page.programmed_word();
     let configured = page.program(&mut guard);
     if let Err(error) = configured {
         return retire_pascal_flush_page(page, &mut guard).and(Err(error));
     }
     drop(guard);
 
-    let result = boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime);
+    let result =
+        boot_maxwell_pascal_pre_gsp_inner(lease, profile, level, runtime, Some(flush_word));
     let mut guard = match unsafe { lease.lock_register_io() } {
         Ok(guard) => guard,
         Err(error) => {
@@ -2533,10 +2535,15 @@ impl PascalFlushPage {
         })
     }
 
+    fn programmed_word(&self) -> u32 {
+        use nv_rs_core::gpu::acr_inputs::FLUSH_ADDRESS_SHIFT;
+        (self.mapping.address >> FLUSH_ADDRESS_SHIFT) as u32
+    }
+
     fn program(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
-        use nv_rs_core::gpu::acr_inputs::{FLUSH_ADDRESS_REGISTER, FLUSH_ADDRESS_SHIFT};
+        use nv_rs_core::gpu::acr_inputs::FLUSH_ADDRESS_REGISTER;
         let previous = guard.read(FLUSH_ADDRESS_REGISTER)?;
-        let address = (self.mapping.address >> FLUSH_ADDRESS_SHIFT) as u32;
+        let address = self.programmed_word();
         unsafe { nv_rs_bringup_note(guard.pci_token(), 0x4c47_00e0, previous) };
         guard.write(FLUSH_ADDRESS_REGISTER, address)?;
         if guard.read(FLUSH_ADDRESS_REGISTER)? != address {
@@ -2718,6 +2725,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     profile: &'static nv_rs_core::gpu::legacy_hal::chip::ChipProfile,
     level: u32,
     runtime: bool,
+    flush_word: Option<u32>,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
@@ -2771,6 +2779,13 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     let gp104_runtime_fw = if runtime && pascal_pmu_i2c_chip(profile.id) {
         // SAFETY: called in sleepable first-open context with no register lock held and a valid `pci` token.
         Some(unsafe { LoadedPack::request_gp104_runtime(pci) })
+    } else {
+        None
+    };
+    #[cfg(not(nv_rs_edu_guest))]
+    let gp106_stage1_fw = if runtime && profile.id == ChipId::Gp106 {
+        // SAFETY: called in sleepable first-open context with no register lock held and a valid `pci` token.
+        unsafe { crate::gp106_acr_boot::Gp106Stage1Firmware::request(pci) }
     } else {
         None
     };
@@ -2998,23 +3013,61 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         // 1. ACR bootstrap plan (`_nv016915rm` GM10X unsupported, `_nv016827rm` GM20X PMU,
         //    `_nv016828rm` GP100 PMU, `_nv016888rm` GP102..GP108 SEC2) + WPR1 bounds query
         //    + live HS Falcon ACR execution when the extracted firmware pack is installed.
+        #[cfg_attr(nv_rs_edu_guest, allow(unused_mut))]
+        let mut gp106_pmu_ls_ready = false;
+        #[cfg(nv_rs_edu_guest)]
+        let _ = flush_word;
         match pre_gsp_boot::acr_bootstrap_plan(profile.id) {
             Ok(plan) => {
                 unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR, plan.falcon_base) };
                 let wpr_ops = pre_gsp_boot::encode_wpr_query_mmio();
                 let _ = exec_legacy_mmio_ops(&mut guard, &wpr_ops)?;
-                if let Ok(loaded) = &legacy_fw {
-                    if let Ok(pack) = loaded.pack() {
-                        let result = run_legacy_acr_hs_falcon(
+                #[cfg(not(nv_rs_edu_guest))]
+                let ran_gp106_stage1 = if runtime && profile.id == ChipId::Gp106 {
+                    if let (Some(fw), Some(vram)) = (gp106_stage1_fw.as_ref(), vram_bytes) {
+                        match crate::gp106_acr_boot::run_stage1_acr(
                             &mut guard,
-                            &pack,
-                            profile.id,
-                            plan.falcon_base,
-                        );
-                        if let Ok(mb0) = result {
-                            unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+                            &legacy_fw,
+                            gp104_runtime_fw.as_ref(),
+                            fw,
+                            vram,
+                            flush_word,
+                        ) {
+                            Ok(Some(res)) => {
+                                gp106_pmu_ls_ready = res.pmu_ls_ready;
+                                // SAFETY: `pci` is the live token of `lease`.
+                                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, res.mailbox0) };
+                                acr = Some(if res.wpr1_locked { Ok(res.mailbox0) } else { Err(-5) });
+                                true
+                            }
+                            Ok(None) => false,
+                            Err(err) => {
+                                acr = Some(Err(err));
+                                return Err(err);
+                            }
                         }
-                        acr = Some(result);
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                #[cfg(nv_rs_edu_guest)]
+                let ran_gp106_stage1 = false;
+                if !ran_gp106_stage1 {
+                    if let Ok(loaded) = &legacy_fw {
+                        if let Ok(pack) = loaded.pack() {
+                            let result = run_legacy_acr_hs_falcon(
+                                &mut guard,
+                                &pack,
+                                profile.id,
+                                plan.falcon_base,
+                            );
+                            if let Ok(mb0) = result {
+                                unsafe { nv_rs_bringup_note(pci, NOTE_LEGACY_ACR_MB0, mb0) };
+                            }
+                            acr = Some(result);
+                        }
                     }
                 }
             }
@@ -3025,7 +3078,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
         }
 
         // 2. PMU PRI engine reset (`_nv052252rm` on GP102..GP108: `0x10a3c0` + 10 readbacks).
-        if profile.pmu_pri_reset {
+        //    Skip if Stage 1 SEC2 HS ACR already authenticated and loaded PMU into LS mode.
+        if profile.pmu_pri_reset && !gp106_pmu_ls_ready {
             let mut pmu_ops = [MmioOp::Read32 { reg: 0 }; 11];
             if let Ok(n) = pre_gsp_boot::pmu_pri_reset_mmio(profile.id, false, &mut pmu_ops) {
                 let _ = exec_legacy_mmio_ops(&mut guard, &pmu_ops[..n])?;

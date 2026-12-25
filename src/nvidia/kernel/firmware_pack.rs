@@ -31,6 +31,37 @@ pub(crate) struct Requested {
     pub size: usize,
 }
 
+/// RAII owner of a single raw firmware file loaded via `nv_rs_firmware_request`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) struct OwnedFirmware(Requested);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl OwnedFirmware {
+    /// Request a raw NUL-terminated firmware path from the Linux firmware loader.
+    /// # Safety
+    /// Same requirements as [`request_cstr`].
+    pub(crate) unsafe fn request_cstr(
+        pci: *mut c_void,
+        path_cstr: &[u8],
+    ) -> Result<Self, RequestError> {
+        // SAFETY: caller upholds `request_cstr` preconditions (`pci` live, `path_cstr` NUL-terminated, sleepable context).
+        unsafe { request_cstr(pci, path_cstr.as_ptr()) }.map(Self)
+    }
+
+    pub(crate) fn bytes(&self) -> &[u8] {
+        // SAFETY: the Linux firmware loader keeps `data[..size]` valid and immutable until `nv_rs_firmware_release`.
+        unsafe { core::slice::from_raw_parts(self.0.data.as_ptr(), self.0.size) }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+impl Drop for OwnedFirmware {
+    fn drop(&mut self) {
+        // SAFETY: `self.0.handle` was returned by `nv_rs_firmware_request` and is released once on drop.
+        unsafe { nv_rs_firmware_release(self.0.handle.as_ptr()) };
+    }
+}
+
 /// A failed request holds nothing; any returned handle was released.
 pub(crate) use nv_rs_core::gpu::gsp_image::FirmwareRequestError as RequestError;
 
