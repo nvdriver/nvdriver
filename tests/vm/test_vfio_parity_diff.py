@@ -314,9 +314,7 @@ class VfioParityDiffTests(unittest.TestCase):
                      mock.patch.object(vdiff, "resolve_default_workload_cmd", return_value="x"), \
                      mock.patch.object(vdiff, "ROOT", Path(td)):
                     (Path(td) / rvg.USERSPACE_DIR).mkdir(parents=True)
-                    ko = Path(td) / rvg.LIVE_RUST_MODULE
-                    ko.parent.mkdir(parents=True, exist_ok=True)
-                    ko.write_bytes(b"KO")
+                    self._stage_rust_ko(Path(td))
                     with self.assertRaises(RuntimeError):
                         vdiff.main(["--bdf", "0000:fe:00.0", *extra, "--out-dir", str(Path(td) / "o")])
                 self.assertIs(seen["stock"], want)
@@ -335,11 +333,15 @@ class VfioParityDiffTests(unittest.TestCase):
             self.assertEqual("--require-uvm" in seen["cmd"], want)
 
     @staticmethod
-    def _fake_repo_with_rust_ko(td: str) -> Path:
-        repo = Path(td) / "repo"
+    def _stage_rust_ko(repo: Path) -> None:
         ko = repo / vdiff._rvg().LIVE_RUST_MODULE
         ko.parent.mkdir(parents=True, exist_ok=True)
         ko.write_bytes(b"KO")
+
+    @classmethod
+    def _fake_repo_with_rust_ko(cls, td: str) -> Path:
+        repo = Path(td) / "repo"
+        cls._stage_rust_ko(repo)
         return repo
 
     def test_live_mode_refuses_missing_rust_ko_before_stock_arm(self) -> None:
