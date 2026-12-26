@@ -7,12 +7,74 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parents[2] / "tools/vm/build_initramfs.sh"
+SUBPROCESS_TIMEOUT = 30
+TERM_GRACE = 5
+
+
+def run(argv, *, input=None, timeout=SUBPROCESS_TIMEOUT, check=False, capture_output=False, **kwargs):
+    """subprocess.run in a new process group; a timeout or an interrupt stops the whole group, not only its leader."""
+    if input is not None:
+        kwargs["stdin"] = subprocess.PIPE
+    if capture_output:
+        kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
+    proc = subprocess.Popen(argv, start_new_session=True, **kwargs)
+    try:
+        out, err = proc.communicate(input, timeout=timeout)
+    except BaseException:
+        stop_group(proc)
+        raise
+    finally:
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+    result = subprocess.CompletedProcess(argv, proc.returncode, out, err)
+    if check:
+        result.check_returncode()
+    return result
+
+
+def _wait_leader_without_reap(pid, timeout):
+    """Wait up to `timeout` seconds for `pid` to exit without reaping it (retaining PGID ownership)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
+                return
+        except ChildProcessError:
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(0.02, remaining))
+
+
+def stop_group(proc):
+    """TERM first so the build script's EXIT trap can clean up, then KILL before reaping the leader."""
+    if proc.returncode is not None:
+        return  # already reaped: PID/PGID may have been reused
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except OSError:
+        pass
+    else:
+        _wait_leader_without_reap(proc.pid, TERM_GRACE)
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=TERM_GRACE)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 class ArchiveBuildTests(unittest.TestCase):
@@ -53,8 +115,9 @@ class ArchiveBuildTests(unittest.TestCase):
         env = dict(os.environ, BUSYBOX=str(self.root / "busybox"), KERNEL_UNAME="",
                    NV_RS_VMLINUZ=str(kernel or self.root / "kernel"), PATH=f"{self.bin_dir}:/usr/bin:/bin")
         env.update(overrides)
-        result = subprocess.run(["/bin/sh", str(self.script)], env=env,
-                                capture_output=True, text=True, check=False)
+        result = run(["/bin/sh", str(self.script)], env=env,
+                     capture_output=True, text=True, check=False,
+                     timeout=SUBPROCESS_TIMEOUT)
         self.assertNotIn("unexpected sudo invocation", result.stderr)
         self.assertFalse(list(self.output.parent.glob(".initramfs.*")))
         return result
@@ -62,6 +125,88 @@ class ArchiveBuildTests(unittest.TestCase):
     def verify_fixture(self, passed=True):
         digest = hashlib.sha256(self.module.read_bytes()).hexdigest()
         self.report.write_text(json.dumps({"passed": passed, "module_sha256": digest}))
+
+    def _assert_pid_stopped(self, child):
+        for _ in range(100):
+            try:  # a killed orphan may stay a zombie until it is reaped: that is stopped too
+                if Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                    return
+            except (FileNotFoundError, ProcessLookupError):
+                return
+            time.sleep(0.05)
+        self.fail("the child of the timed-out shell is still running")
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
+    def test_a_timeout_also_stops_the_grandchildren(self):
+        pid_file = self.root / "child.pid"
+        with self.assertRaises(subprocess.TimeoutExpired):
+            run(["/bin/sh", "-c", f"sleep 60 & echo $! > '{pid_file}'; wait"], timeout=2)
+        self._assert_pid_stopped(int(pid_file.read_text()))
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
+    def test_a_timeout_escalates_to_sigkill_when_sigterm_is_ignored(self):
+        pid_file = self.root / "ignored_child.pid"
+        with mock.patch(f"{__name__}.TERM_GRACE", 0.2), self.assertRaises(subprocess.TimeoutExpired):
+            run(
+                ["/bin/sh", "-c", f"trap '' TERM; sleep 60 & echo $! > '{pid_file}'; wait"],
+                timeout=2,
+            )
+        self._assert_pid_stopped(int(pid_file.read_text()))
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
+    def test_a_timeout_kills_term_ignoring_descendant_after_leader_exits(self):
+        pid_file = self.root / "descendant.pid"
+        with mock.patch(f"{__name__}.TERM_GRACE", 0.5), self.assertRaises(subprocess.TimeoutExpired):
+            run(
+                ["/bin/sh", "-c", f"(trap '' TERM; exec sleep 60) & echo $! > '{pid_file}'; wait"],
+                timeout=2,
+            )
+        self._assert_pid_stopped(int(pid_file.read_text()))
+
+    @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
+    def test_a_timeout_kills_pipe_holding_child_after_leader_already_exited(self):
+        pid_file = self.root / "pipe_child.pid"
+        with mock.patch(f"{__name__}.TERM_GRACE", 0.5), self.assertRaises(subprocess.TimeoutExpired):
+            run(
+                ["/bin/sh", "-c", f"(trap '' TERM; exec sleep 60) & echo $! > '{pid_file}'"],
+                capture_output=True,
+                timeout=1,
+            )
+        self._assert_pid_stopped(int(pid_file.read_text()))
+
+    def test_stop_group_never_signals_after_reap_and_bounds_waits(self):
+        already_reaped = mock.Mock()
+        already_reaped.pid = 4141
+        already_reaped.returncode = 0
+        with mock.patch("os.killpg") as killpg:
+            stop_group(already_reaped)
+        killpg.assert_not_called()
+        already_reaped.wait.assert_not_called()
+
+        events = []
+        proc = mock.Mock()
+        proc.pid = 4242
+        proc.returncode = None
+
+        def record_wait(*, timeout):
+            events.append(("wait", timeout))
+            raise subprocess.TimeoutExpired(["stuck"], timeout)
+
+        proc.wait.side_effect = record_wait
+        with (
+            mock.patch("os.killpg", side_effect=lambda pgid, sig: events.append(("killpg", pgid, sig))),
+            mock.patch("os.waitid", side_effect=lambda *_a: (events.append(("waitid",)), object())[1]),
+        ):
+            stop_group(proc)
+        self.assertEqual(
+            events,
+            [
+                ("killpg", 4242, signal.SIGTERM),
+                ("waitid",),
+                ("killpg", 4242, signal.SIGKILL),
+                ("wait", TERM_GRACE),
+            ],
+        )
 
     def test_unverified_module_preserves_previous_archive(self):
         self.stub("cpio", 'cat >/dev/null\nprintf "new archive"')
@@ -120,7 +265,7 @@ class ArchiveBuildTests(unittest.TestCase):
         image = self.root / "kernel"
 
         def boot():
-            result = subprocess.run(
+            result = run(
                 [sys.executable, runner], capture_output=True, timeout=5,
                 env={**os.environ, "PYTHONPATH": str(SCRIPT.parent), "PATH": str(self.bin_dir),
                      "NV_RS_VM_ACCEL": "tcg"},
@@ -273,7 +418,8 @@ class ArchiveBuildTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         with gzip.open(self.output) as archive:
             if cpio:
-                listing = subprocess.run([cpio, "-it"], input=archive.read(), capture_output=True, check=True)
+                listing = run([cpio, "-it"], input=archive.read(), capture_output=True, check=True,
+                              timeout=SUBPROCESS_TIMEOUT)
                 members = listing.stdout.splitlines()
             else:
                 members = archive.read().split(b"\0")
@@ -288,15 +434,16 @@ class ArchiveBuildTests(unittest.TestCase):
         src = self.root / "prog.c"
         src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
         busybox_elf = self.root / "busybox"
-        subprocess.run([cc, str(src), "-o", str(busybox_elf)], check=True)
+        run([cc, str(src), "-o", str(busybox_elf)], check=True)
         # Keep rmapi_user_test as a plain non-dynamic fixture so this also proves
         # busybox itself triggers staging of its dynamic loader and libraries.
-        ldd_out = subprocess.run(
+        ldd_out = run(
             ["ldd", str(busybox_elf)],
             env=dict(os.environ, LC_ALL="C"),
             capture_output=True,
             text=True,
             check=True,
+            timeout=SUBPROCESS_TIMEOUT,
         ).stdout
         expected_paths = sorted(
             tok for tok in ldd_out.split() if tok.startswith("/")
@@ -331,7 +478,8 @@ class ArchiveBuildTests(unittest.TestCase):
         self.stub("cpio", 'cat >/dev/null\nprintf "linked archive"')
         env = dict(os.environ, BUSYBOX=str(self.root / "busybox"), NV_RS_VMLINUZ=str(self.root / "kernel"),
                    NV_RS_INITRAMFS_HOST_ROOT=str(host), PATH=f"{self.bin_dir}:/usr/bin:/bin")
-        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False)
+        result = run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
+                     timeout=SUBPROCESS_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(os.readlink(guest_root / "lib"), "usr/lib")
         self.assertEqual(os.readlink(guest_root / "lib64"), "usr/lib")
@@ -339,13 +487,15 @@ class ArchiveBuildTests(unittest.TestCase):
         self.assertTrue((guest_root / "usr/lib").is_dir())
         self.assertFalse((guest_root / "usr/lib/ld-linux-x86-64.so.2").exists())
         # a second build keeps the links as they are
-        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False)
+        result = run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
+                     timeout=SUBPROCESS_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(os.readlink(guest_root / "usr/lib64"), "../usr/lib")
         # the host's /usr/lib64 becomes a directory of its own: the next build drops the alias it no longer has
         os.unlink(host / "usr/lib64")
         (host / "usr/lib64").mkdir()
-        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False)
+        result = run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
+                     timeout=SUBPROCESS_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((guest_root / "usr/lib64").is_symlink())
         self.assertEqual(os.readlink(guest_root / "lib64"), "usr/lib")
@@ -359,8 +509,8 @@ class ArchiveBuildTests(unittest.TestCase):
             self.stub("cpio", 'cat >/dev/null\nprintf "unexpected archive"')
             env = dict(os.environ, BUSYBOX=str(self.root / "busybox"), NV_RS_VMLINUZ=str(self.root / "kernel"),
                        NV_RS_INITRAMFS_LOCK_WAIT="1", PATH=f"{self.bin_dir}:/usr/bin:/bin")
-            result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True,
-                                    check=False)
+            result = run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True,
+                         check=False, timeout=SUBPROCESS_TIMEOUT)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("another build_initramfs.sh", result.stderr)
         self.assertFalse(self.output.exists())
@@ -377,8 +527,8 @@ class ArchiveBuildTests(unittest.TestCase):
                 with self.subTest(duration=duration):
                     env = dict(os.environ, NV_RS_INITRAMFS_LOCK_WAIT=duration,
                                PATH=f"{self.bin_dir}:/usr/bin:/bin")
-                    result = subprocess.run(["/bin/sh", str(self.script)], env=env,
-                                            capture_output=True, text=True, timeout=3)
+                    result = run(["/bin/sh", str(self.script)], env=env,
+                                 capture_output=True, text=True, timeout=3)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("NV_RS_INITRAMFS_LOCK_WAIT", result.stderr)
                     self.assertNotIn("unexpected lock retry", result.stderr)
@@ -386,8 +536,8 @@ class ArchiveBuildTests(unittest.TestCase):
                 with self.subTest(valid_duration=duration):
                     env = dict(os.environ, NV_RS_INITRAMFS_LOCK_WAIT=duration,
                                PATH=f"{self.bin_dir}:/usr/bin:/bin")
-                    result = subprocess.run(["/bin/sh", str(self.script)], env=env,
-                                            capture_output=True, text=True, timeout=3)
+                    result = run(["/bin/sh", str(self.script)], env=env,
+                                 capture_output=True, text=True, timeout=3)
                     self.assertEqual(result.returncode, 85, result.stderr)
         self.assertFalse(self.output.exists())
 
@@ -408,7 +558,8 @@ class ArchiveBuildTests(unittest.TestCase):
         self.stub("cpio", 'cat >/dev/null\nprintf "static archive"')
         env = dict(os.environ, NV_RS_VMLINUZ=str(self.root / "kernel"), PATH=f"{self.bin_dir}:/usr/bin:/bin")
         env.pop("BUSYBOX", None)
-        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False)
+        result = run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
+                     timeout=SUBPROCESS_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         staged = (self.root / "target/vm/root/bin/busybox").read_text(encoding="utf-8")
         self.assertIn("static-busybox", staged)
@@ -429,12 +580,13 @@ class ArchiveBuildTests(unittest.TestCase):
             NV_RS_VMLINUZ=str(self.root / "kernel"),
             PATH=f"{self.bin_dir}:{minimal_bin}",
         )
-        result = subprocess.run(
+        result = run(
             ["/bin/sh", str(self.script)],
             env=env,
             capture_output=True,
             text=True,
             check=False,
+            timeout=SUBPROCESS_TIMEOUT,
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("ldd is required", result.stderr)
