@@ -120,6 +120,18 @@ unsafe extern "C" {
     fn fixture_gpu_owner_lock(owner: *mut core::ffi::c_void) -> i32;
     #[cfg(test)]
     fn fixture_gpu_owner_unlock(owner: *mut core::ffi::c_void);
+    fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
+    fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
+    fn nv_rs_gpu_registry_lock() -> usize;
+    fn nv_rs_gpu_registry_unlock(flags: usize);
+    fn nv_rs_pci_quiesce_dma(pci: *mut core::ffi::c_void) -> i32;
+    fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
     #[cfg(nv_rs_edu_guest)]
     fn vm_verify_open_irq(pci: *mut core::ffi::c_void, mode: u32) -> i32;
 }
@@ -2111,16 +2123,13 @@ fn run_legacy_acr_hs_falcon(
 ) -> Result<u32, i32> {
     use nv_rs_core::gpu::firmware_unpack::{self, Limits};
 
-    unsafe extern "C" {
-        fn nv_rs_clock_store_alloc(bytes: usize) -> *mut core::ffi::c_void;
-    }
-
     let Some((acr_bundle, sig_bundle)) = chip_id.acr_firmware_bundles() else {
         return Ok(0);
     };
 
     let img_rec = pack.tagged(acr_bundle, 0x23).ok_or(-2)?;
     let hdr_rec = pack.tagged(acr_bundle, 0x18).ok_or(-2)?;
+    // SAFETY: `nv_rs_clock_store_alloc` returns a zero-initialized or null heap buffer of the requested size.
     let ptr = unsafe { nv_rs_clock_store_alloc(core::mem::size_of::<LegacyAcrScratch>()) };
     if ptr.is_null() {
         return Err(-12);
@@ -2128,9 +2137,7 @@ fn run_legacy_acr_hs_falcon(
     struct ScratchGuard(*mut core::ffi::c_void);
     impl Drop for ScratchGuard {
         fn drop(&mut self) {
-            unsafe extern "C" {
-                fn nv_rs_clock_store_free(pointer: *mut core::ffi::c_void) -> i32;
-            }
+            // SAFETY: `self.0` was allocated by `nv_rs_clock_store_alloc` above and is freed once on drop.
             let _ = unsafe { nv_rs_clock_store_free(self.0) };
         }
     }
@@ -2398,16 +2405,12 @@ static PASCAL_FLUSH_OWNERS: PascalFlushOwnerStore = PascalFlushOwnerStore(
 
 impl PascalFlushOwnerStore {
     fn lock() -> usize {
-        unsafe extern "C" {
-            fn nv_rs_gpu_registry_lock() -> usize;
-        }
+        // SAFETY: `nv_rs_gpu_registry_lock` acquires the registry spinlock and returns saved IRQ flags.
         unsafe { nv_rs_gpu_registry_lock() }
     }
 
     fn unlock(flags: usize) {
-        unsafe extern "C" {
-            fn nv_rs_gpu_registry_unlock(flags: usize);
-        }
+        // SAFETY: `flags` was returned by `PascalFlushOwnerStore::lock` on this thread.
         unsafe { nv_rs_gpu_registry_unlock(flags) }
     }
 
@@ -2619,9 +2622,7 @@ impl PascalFlushPage {
         guard: &mut LockedGpuRegisters,
     ) -> Result<(), PascalFlushRetireFailure> {
         use nv_rs_core::gpu::acr_inputs::FLUSH_ADDRESS_REGISTER;
-        unsafe extern "C" {
-            fn nv_rs_pci_quiesce_dma(pci: *mut core::ffi::c_void) -> i32;
-        }
+        // SAFETY: `guard` holds the device register lock and its `pci_token()` is live for the duration of this call.
         let status = unsafe { nv_rs_pci_quiesce_dma(guard.pci_token()) };
         if status != 0 {
             return Err(PascalFlushRetireFailure { error: status, owner: Some(self) });
@@ -3024,10 +3025,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     }
 
     let pci = lease.pci_token();
+    // SAFETY: `lease` keeps `pci` live for the duration of these C shim calls.
     unsafe {
-        unsafe extern "C" {
-            fn nv_rs_pci_bus_master(pci: *mut core::ffi::c_void, enable: bool) -> i32;
-        }
         let _ = nv_rs_pci_bus_master(pci, true);
         open_trace_note(pci, 0x06);
         nv_rs_bringup_note(pci, NOTE_LEGACY_CHIP, profile.hal_index);
@@ -3381,11 +3380,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     #[cfg(not(nv_rs_edu_guest))]
     if runtime {
         let vram_bytes = vram_bytes.ok_or(-5)?;
-        unsafe extern "C" {
-            fn nv_rs_runtime_park_wait(pci: *mut core::ffi::c_void) -> i32;
-            fn nv_rs_runtime_gr_reset_complete(pci: *mut core::ffi::c_void, rc: i32);
-            fn nv_rs_runtime_hshub_complete(pci: *mut core::ffi::c_void, rc: i32);
-        }
         // SAFETY: `lease` keeps `pci` live. ApiGuard holds the RM API lock for activation,
         // initial telemetry and retirement. Parked ticks use the non-blocking node lock.
         unsafe {

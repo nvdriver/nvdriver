@@ -52,9 +52,7 @@ def resolve_llama_paths() -> tuple[Path, Path, str]:
     model_path = _pick_path("LLAMA_MODEL", "target/models/smollm2-135m-instruct-q4_k_m.gguf")
     cuda_lib = os.environ.get("CUDA_LIB_DIR", "/usr/local/cuda-12.9/lib64")
     ld_parts = [str(bin_path.parent)]
-    if cuda_lib and Path(cuda_lib).is_dir():
-        ld_parts.append(cuda_lib)
-    elif cuda_lib:
+    if cuda_lib:
         ld_parts.append(cuda_lib)
     return bin_path, model_path, ":".join(ld_parts)
 

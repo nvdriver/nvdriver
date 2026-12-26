@@ -7,7 +7,7 @@
  * (https://github.com/terminatorul/NvStrapsReBar, which does the same from UEFI). Stock 580/620 never writes
  * them. With the override the card advertises up to the selected size at once (an RTX 2080 goes from 64-256 MiB
  * to 64 MiB-8 GiB), and the existing resize in nv_rs_pci_open() or a root-port rescan can then assign it
- * (stock divergence SD-269).
+ * (stock divergence SD-312).
  *
  * The override does not survive a reset: after an FLR or a power loss the straps read stock again, and the
  * PCI core's ReBAR restore is clamped to 256 MiB while BAR1 stays assigned at the large size. So this runs at

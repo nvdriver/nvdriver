@@ -427,6 +427,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
         int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
+        nv_rs_rmapi_node_release_power_slot(gpu_id);
         if (stop_err)
             dev_warn(&pdev->dev,
                      "runtime worker teardown reported error during remove (%d)\n",
