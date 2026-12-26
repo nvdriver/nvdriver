@@ -520,7 +520,7 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
 
 ### BAR1 check fails while a firmware framebuffer holds the console
 
-A firmware framebuffer can continue scanning the boot picture out of BAR1. One report on an RTX 3060 Ti ([#1838](https://github.com/nvdriver/nvdriver/issues/1838)) saw six BAR1-check failures with `efidrm` bound and passed the next open after unbinding it. Check `sudo cat /proc/iomem` for a framebuffer range inside BAR1 and compare it with the fault address. Unbinding a framebuffer can blank the console, so have an independent means of access first. For the `efi-framebuffer.0` device in that report:
+A firmware framebuffer can continue scanning the boot picture out of BAR1. One report on an RTX 3060 Ti ([#1838](https://github.com/nvdriver/nvdriver/issues/1838)) saw six BAR1-check failures with `efidrm` bound and passed the next open after unbinding it. Check `sudo cat /proc/iomem` for a framebuffer reservation; its presence alone does not establish the cause. Unbinding a framebuffer can blank the console, so have an independent means of access first. For the `efi-framebuffer.0` device in that report:
 
 ```sh
 echo efi-framebuffer.0 | sudo tee /sys/bus/platform/drivers/efi-framebuffer/unbind
