@@ -1191,6 +1191,7 @@ fn drop_failed_pbdma_method(
     Ok(())
 }
 
+// stock divergence SD-80: retry once on a PRI fault word, then refuse persistent fault words.
 fn read_non_pri_fault(io: &mut impl RegisterIo, reg: u32) -> Result<Option<u32>, NvStatus> {
     let word = io.read32(reg)?;
     if !crate::gpu::bar0_poll::is_pri_fault_word(word) {
