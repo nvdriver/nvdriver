@@ -50,7 +50,7 @@ impl Patch {
     };
     fn word(word: Word) -> Self {
         let mut data = [0; 8];
-        data[..4].copy_from_slice(&word.value.to_le_bytes());
+        crate::le::idx::put_u32(&mut data, 0, word.value);
         Self {
             offset: word.offset,
             len: 4,
@@ -125,10 +125,12 @@ impl<B: SystemMemoryBackend, const N: usize> UnpublishedInstance<B, N> {
         let mut patches = [Patch::EMPTY; 5];
         let mut count = 0;
         if let Some(v) = update.va_limit {
+            let mut data = [0; 8];
+            crate::le::idx::put_u64(&mut data, 0, v.value);
             patches[count] = Patch {
                 offset: v.offset,
                 len: 8,
-                data: v.value.to_le_bytes(),
+                data,
             };
             count += 1;
         }

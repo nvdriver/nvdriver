@@ -511,7 +511,7 @@ impl SmallVm {
         let manager = w.buffers.as_mut().ok_or(Error::State)?;
         let completion = w.handles[Role::Completion as usize].ok_or(Error::State)?;
         manager
-            .write_cpu(completion, 0, &0u32.to_le_bytes())
+            .write_cpu(completion, 0, &[0u8; 4])
             .map_err(Error::Dma)?;
         manager
             .sync_for_device(completion, 0, 4)
