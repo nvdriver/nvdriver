@@ -15,13 +15,17 @@
 
 struct mm_struct;
 struct nv_rs_hmm_notifier;
+struct mmu_notifier;
 
 /* uvm_va_space_mm_register's __mmu_notifier_register(NULL, mm) (uvm_va_space_mm.c:199-213): lets
- * mmu_interval_notifier_insert run later under the mmap_lock held for read. Takes the mmap_lock for write. */
-int nv_rs_hmm_register_mm(struct mm_struct *mm);
+ * mmu_interval_notifier_insert run later under the mmap_lock held for read. Takes the mmap_lock for write.
+ * `mn`, when not NULL, is a caller-owned whole-mm mmu_notifier registered in the same write-locked section (its
+ * invalidate_range_start runs for every invalidation of the mm); NULL registers only the itree support. A failure
+ * of the second registration is returned, the first one's effect standing. */
+int nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn);
 /* The same without sleeping on the mmap_lock (returns -EBUSY when it is held): the fault worker may run while a
  * CPU invalidation callback holds the mmap_lock and GPU teardown waits for the worker to stop. */
-int nv_rs_hmm_register_mm_try(struct mm_struct *mm);
+int nv_rs_hmm_register_mm_try(struct mm_struct *mm, struct mmu_notifier *mn);
 
 /* hmm_va_block_find_create's mmu_interval_notifier_insert over [start, start + length) (uvm_hmm.c:667-673); cookie is
  * handed to the invalidate path. Caller holds the mmap_lock for read, after nv_rs_hmm_register_mm. */
@@ -118,6 +122,9 @@ u64 nv_rs_hmm_devmem_hmm_pfn(const struct nv_rs_hmm_devmem *devmem, u64 offset);
  * given back when it does not reach migrate_vma_pages */
 void nv_rs_hmm_devmem_set_block(struct nv_rs_hmm_devmem *devmem, u64 offset, void *block);
 void nv_rs_hmm_pfn_unlink(u64 hmm_pfn, void *block);
+/* HMM H4f-3b: the device page of `hmm_pfn` still names `block` (a page of its GPU's video memory); false for a
+ * system page, another block's page or one that went back to system memory. Under nv_rs_hmm_lock. */
+bool nv_rs_hmm_devmem_linked(u64 hmm_pfn, void *block);
 void nv_rs_hmm_migrate_drop_dst(struct nv_rs_hmm_migration *m);
 /* a copy nv_rs_uvm_hmm_copy could not see complete (-ETIMEDOUT): its system page stays referenced and DMA-mapped, and
  * its destination device page allocated, until the GPU's DMA is confirmed stopped (nv_rs_hmm_kept_release); under the

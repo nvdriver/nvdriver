@@ -729,6 +729,20 @@ impl Backend for Mock {
     fn defer_pageable_migrate(&mut self, to_gpu: bool) {
         self.log.push(format!("defer_pageable_migrate {to_gpu}"));
     }
+    fn defer_pageable_read_duplication(&mut self) {
+        self.log.push("defer_pageable_read_duplication".into());
+    }
+    fn defer_pageable_policy(&mut self) {
+        self.log.push("defer_pageable_policy".into());
+    }
+    fn defer_pageable_policy_refused(&mut self, status: u32) {
+        self.log
+            .push(format!("defer_pageable_policy_refused {status:#x}"));
+    }
+    fn hmm_preferred_unmap(&mut self, gpu: u8, start: u64, end: u64) {
+        self.log
+            .push(format!("hmm_preferred_unmap {gpu} {start:x} {end:x}"));
+    }
     fn semaphore_pool_release(&mut self, addr: u64, payload: u32) -> Result<NvStatus, Unavailable> {
         Ok(self.step(
             "semaphore_pool_release",
@@ -1548,6 +1562,938 @@ fn a_pageable_migrate_to_a_gpu_without_pageable_migrations_goes_to_the_cpu() {
         0
     );
     assert_eq!(mock.taken(), ["defer_pageable_migrate false"]);
+}
+
+/// HMM H4f-3: `UVM_ENABLE_READ_DUPLICATION` / `UVM_DISABLE_READ_DUPLICATION` over memory no VA range covers is
+/// `UVM_API_RANGE_TYPE_CDMM` with pageable access and the VA space's mm, and `read_duplication_set` hands it to
+/// `uvm_hmm_set_read_duplication`, which answers `NV_OK` and stores no policy for HMM (615.71.09 `uvm_hmm.h:212-220`,
+/// TODO Bug 3660922): the kernel side checks the VMAs and writes the status after the locks. Without pageable access
+/// and mm, over an unmanaged range, or for an invalid span it stays `NV_ERR_INVALID_ADDRESS`.
+fn pageable_read_duplication(
+    file: &mut KernelFile<16, 4>,
+    mock: &mut Mock,
+    env: &Environment,
+    cmd: u32,
+    block: &mut [u8],
+) -> u32 {
+    assert_eq!(
+        file.ioctl(env, mock, cmd, block, false, None, None, false),
+        Ok(0)
+    );
+    ioctl::get32(block, 0x10)
+}
+
+#[test]
+fn a_pageable_read_duplication_needs_the_mm_pageable_access_and_no_range() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    mock.taken();
+    const OUT: u64 = 0x5500_0000_0000;
+    let mut block = [0u8; 0x18];
+    for cmd in [
+        ioctl::UVM_ENABLE_READ_DUPLICATION,
+        ioctl::UVM_DISABLE_READ_DUPLICATION,
+    ] {
+        // an unaligned, empty or overflowed span stays invalid
+        for (base, len) in [
+            (OUT + 8, 0x20_0000u64),
+            (OUT, 0),
+            (OUT, 8),
+            (u64::MAX - 0xfff, 0x2000),
+        ] {
+            put64(&mut block, 0, base);
+            put64(&mut block, 8, len);
+            assert_eq!(
+                pageable_read_duplication(&mut target, &mut mock, &MM_ENV, cmd, &mut block),
+                status::INVALID_ADDRESS.0
+            );
+        }
+        put64(&mut block, 0, OUT);
+        put64(&mut block, 8, 0x20_0000);
+        // no mm bound yet
+        assert_eq!(
+            pageable_read_duplication(&mut target, &mut mock, &MM_ENV, cmd, &mut block),
+            status::INVALID_ADDRESS.0
+        );
+        assert!(mock.taken().is_empty());
+    }
+    bind_mm(&mut target, &mut mock);
+    // with a live mm the malformed spans are still refused by the span check, not by the missing mm
+    for cmd in [
+        ioctl::UVM_ENABLE_READ_DUPLICATION,
+        ioctl::UVM_DISABLE_READ_DUPLICATION,
+    ] {
+        for (base, len) in [
+            (OUT + 8, 0x20_0000u64),
+            (OUT, 0),
+            (OUT, 8),
+            (u64::MAX - 0xfff, 0x2000),
+        ] {
+            put64(&mut block, 0, base);
+            put64(&mut block, 8, len);
+            assert_eq!(
+                pageable_read_duplication(&mut target, &mut mock, &MM_ENV, cmd, &mut block),
+                status::INVALID_ADDRESS.0
+            );
+        }
+        assert!(mock.taken().is_empty());
+        put64(&mut block, 0, OUT);
+        put64(&mut block, 8, 0x20_0000);
+    }
+    for cmd in [
+        ioctl::UVM_ENABLE_READ_DUPLICATION,
+        ioctl::UVM_DISABLE_READ_DUPLICATION,
+    ] {
+        assert_eq!(
+            pageable_read_duplication(&mut target, &mut mock, &MM_ENV, cmd, &mut block),
+            0
+        );
+        assert_eq!(mock.taken(), ["defer_pageable_read_duplication"]);
+    }
+    // without pageable access (the 580 environment)
+    assert_eq!(
+        pageable_read_duplication(
+            &mut target,
+            &mut mock,
+            &ENV,
+            ioctl::UVM_ENABLE_READ_DUPLICATION,
+            &mut block
+        ),
+        status::INVALID_ADDRESS.0
+    );
+    assert!(mock.taken().is_empty());
+    // a span that a VA range overlaps without being managed
+    let mut range = [0u8; 0x18];
+    put64(&mut range, 0, 0x20_0000);
+    put64(&mut range, 8, 0x40_0000);
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &mut range,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&range, 16), 0);
+    mock.taken();
+    put64(&mut block, 0, 0x40_0000);
+    put64(&mut block, 8, 0x40_0000);
+    assert_eq!(
+        pageable_read_duplication(
+            &mut target,
+            &mut mock,
+            &MM_ENV,
+            ioctl::UVM_ENABLE_READ_DUPLICATION,
+            &mut block
+        ),
+        status::INVALID_ADDRESS.0
+    );
+    assert!(mock.taken().is_empty());
+    // the mm released: no HMM any more
+    put64(&mut block, 0, OUT);
+    put64(&mut block, 8, 0x20_0000);
+    target.mm_shutdown(&mut mock).unwrap();
+    mock.taken();
+    assert_eq!(
+        pageable_read_duplication(
+            &mut target,
+            &mut mock,
+            &MM_ENV,
+            ioctl::UVM_ENABLE_READ_DUPLICATION,
+            &mut block
+        ),
+        status::INVALID_ADDRESS.0
+    );
+    assert!(mock.taken().is_empty());
+}
+
+/// A range policy ioctl block: `requestedBase`, `length`, the processor UUID and `preferredCpuNumaNode` (`0x28`
+/// bytes; `UVM_SET_PREFERRED_LOCATION` / `UVM_SET_ACCESSED_BY` / `UVM_UNSET_ACCESSED_BY`).
+fn policy_block(base: u64, length: u64, uuid: &[u8; 16], nid: i32) -> [u8; 0x28] {
+    let mut block = [0u8; 0x28];
+    put64(&mut block, 0, base);
+    put64(&mut block, 8, length);
+    block[16..32].copy_from_slice(uuid);
+    put32(&mut block, 32, nid as u32);
+    block
+}
+
+fn pageable_policy_ioctl(
+    file: &mut KernelFile<16, 4>,
+    mock: &mut Mock,
+    env: &Environment,
+    command: u32,
+    block: &mut [u8],
+) -> u32 {
+    assert_eq!(
+        file.ioctl(env, mock, command, block, false, None, None, false),
+        Ok(0)
+    );
+    ioctl::get32(block, ioctl::route_of(command).unwrap().status)
+}
+
+/// HMM H4f-3b/c: `UVM_SET_PREFERRED_LOCATION`, `UVM_UNSET_PREFERRED_LOCATION`, `UVM_SET_ACCESSED_BY` and
+/// `UVM_UNSET_ACCESSED_BY` over memory no VA range covers are `UVM_API_RANGE_TYPE_CDMM` with pageable access and the
+/// VA space's mm ([OGKM 615] `uvm_policy.c:60-104`), and go to the kernel side, which checks the VMAs, the target
+/// and the caller's mm after the locks; otherwise `NV_ERR_INVALID_ADDRESS`, as before.
+#[test]
+fn a_pageable_policy_ioctl_needs_the_mm_pageable_access_and_no_range() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    const OUT: u64 = 0x5500_0000_0000;
+    for command in [
+        ioctl::UVM_SET_PREFERRED_LOCATION,
+        ioctl::UVM_UNSET_PREFERRED_LOCATION,
+        ioctl::UVM_SET_ACCESSED_BY,
+        ioctl::UVM_UNSET_ACCESSED_BY,
+    ] {
+        let size = ioctl::route_of(command).unwrap().size;
+        let mut block = [0u8; 0x28];
+        put64(&mut block, 0, OUT);
+        put64(&mut block, 8, 0x20_0000);
+        block[16..32].copy_from_slice(&CPU_UUID);
+        // an unaligned, empty or overflowed span stays invalid
+        for (base, length) in [
+            (OUT + 8, 0x20_0000u64),
+            (OUT, 0),
+            (OUT, 8),
+            (u64::MAX - 0xfff, 0x2000),
+        ] {
+            put64(&mut block, 0, base);
+            put64(&mut block, 8, length);
+            assert_eq!(
+                pageable_policy_ioctl(&mut target, &mut mock, &MM_ENV, command, &mut block[..size]),
+                status::INVALID_ADDRESS.0
+            );
+        }
+        put64(&mut block, 0, OUT);
+        put64(&mut block, 8, 0x20_0000);
+        // no mm bound yet
+        assert_eq!(
+            pageable_policy_ioctl(&mut target, &mut mock, &MM_ENV, command, &mut block[..size]),
+            status::INVALID_ADDRESS.0
+        );
+        assert!(mock.taken().is_empty());
+    }
+    bind_mm(&mut target, &mut mock);
+    // with a live mm the malformed spans are still refused by the span check, not by the missing mm
+    for command in [
+        ioctl::UVM_SET_PREFERRED_LOCATION,
+        ioctl::UVM_UNSET_PREFERRED_LOCATION,
+        ioctl::UVM_SET_ACCESSED_BY,
+        ioctl::UVM_UNSET_ACCESSED_BY,
+    ] {
+        let size = ioctl::route_of(command).unwrap().size;
+        let mut block = [0u8; 0x28];
+        block[16..32].copy_from_slice(&CPU_UUID);
+        put32(&mut block, 32, (-1i32) as u32);
+        for (base, length) in [
+            (OUT + 8, 0x20_0000u64),
+            (OUT, 0),
+            (OUT, 8),
+            (u64::MAX - 0xfff, 0x2000),
+        ] {
+            put64(&mut block, 0, base);
+            put64(&mut block, 8, length);
+            assert_eq!(
+                pageable_policy_ioctl(&mut target, &mut mock, &MM_ENV, command, &mut block[..size]),
+                status::INVALID_ADDRESS.0
+            );
+        }
+        assert!(mock.taken().is_empty());
+    }
+    for command in [
+        ioctl::UVM_SET_PREFERRED_LOCATION,
+        ioctl::UVM_UNSET_PREFERRED_LOCATION,
+        ioctl::UVM_SET_ACCESSED_BY,
+        ioctl::UVM_UNSET_ACCESSED_BY,
+    ] {
+        let size = ioctl::route_of(command).unwrap().size;
+        let mut block = [0u8; 0x28];
+        put64(&mut block, 0, OUT);
+        put64(&mut block, 8, 0x20_0000);
+        block[16..32].copy_from_slice(&CPU_UUID);
+        put32(&mut block, 32, (-1i32) as u32);
+        assert_eq!(
+            pageable_policy_ioctl(&mut target, &mut mock, &MM_ENV, command, &mut block[..size]),
+            0
+        );
+        assert_eq!(mock.taken(), ["defer_pageable_policy"]);
+        // without pageable access (the 580 environment)
+        assert_eq!(
+            pageable_policy_ioctl(&mut target, &mut mock, &ENV, command, &mut block[..size]),
+            status::INVALID_ADDRESS.0
+        );
+        assert!(mock.taken().is_empty());
+    }
+    // a span that a VA range overlaps without being managed
+    let mut range = [0u8; 0x18];
+    put64(&mut range, 0, 0x20_0000);
+    put64(&mut range, 8, 0x40_0000);
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_CREATE_EXTERNAL_RANGE,
+            &mut range,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&range, 16), 0);
+    mock.taken();
+    let mut block = policy_block(0x40_0000, 0x40_0000, &CPU_UUID, -1);
+    assert_eq!(
+        pageable_policy_ioctl(
+            &mut target,
+            &mut mock,
+            &MM_ENV,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &mut block
+        ),
+        status::INVALID_ADDRESS.0
+    );
+    assert!(mock.taken().is_empty());
+    // the mm released: no HMM any more
+    let mut block = policy_block(OUT, 0x20_0000, &CPU_UUID, -1);
+    target.mm_shutdown(&mut mock).unwrap();
+    mock.taken();
+    assert_eq!(
+        pageable_policy_ioctl(
+            &mut target,
+            &mut mock,
+            &MM_ENV,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &mut block
+        ),
+        status::INVALID_ADDRESS.0
+    );
+    assert!(mock.taken().is_empty());
+}
+
+/// HMM H4f-3b/c: the policy half of the range policy ioctls on a `Cdmm` span ([OGKM 615] `uvm_policy.c:290-635`,
+/// `uvm_va_block.c:11297-11434`). The preferred location and the accessed-by processors live per piece of the
+/// span; the preferred GPU's mappings of pages not resident on it are unmapped (recorded here); a preferred CPU or
+/// an accessed-by faulting GPU keeps a page in system memory on GPU faults, a preferred faulting GPU does not; the
+/// caller's mm is checked for the preferred location ioctls only.
+#[test]
+fn a_pageable_policy_keeps_preferred_location_and_accessed_by_across_pieces() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    bind_mm(&mut target, &mut mock);
+    register_gpu_a(&mut target, &mut mock);
+    const OUT: u64 = 0x5500_0000_0000;
+    const LEN: u64 = 0x20_0000;
+    let default = HmmPolicy::default_policy();
+    assert_eq!(target.hmm_policy_at(OUT), default);
+    assert!(target.hmm_policy_migrates_to(0, OUT));
+    assert!(target.hmm_policy_migrates_to(1, OUT));
+
+    // SET_PREFERRED_LOCATION(GPU 0)
+    let block = policy_block(OUT, LEN, &UUID_A, -1);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block,
+            true
+        ),
+        status::OK
+    );
+    assert_eq!(
+        mock.taken(),
+        ["hmm_preferred_unmap 0 550000000000 5500001fffff"]
+    );
+    assert_eq!(
+        target.hmm_policy_at(OUT).preferred_location,
+        Some(ProcessorId::Gpu(0))
+    );
+    assert!(target.hmm_policy_migrates_to(0, OUT));
+    // a GPU fault from another GPU takes the page: the preferred GPU is not accessible from it
+    assert!(target.hmm_policy_migrates_to(1, OUT));
+    // the same value again changes nothing and unmaps nothing
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block,
+            true
+        ),
+        status::OK
+    );
+    assert!(mock.taken().is_empty());
+    // SET_PREFERRED_LOCATION(CPU): pages stay in system memory on GPU faults
+    let block_cpu = policy_block(OUT, LEN, &CPU_UUID, -1);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block_cpu,
+            true
+        ),
+        status::OK
+    );
+    assert_eq!(
+        target.hmm_policy_at(OUT).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+    assert!(!target.hmm_policy_migrates_to(0, OUT));
+    assert!(!target.hmm_policy_migrates_to(1, OUT));
+    // another process's mm: NOT_SUPPORTED, nothing changes
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block,
+            false
+        ),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(
+        target.hmm_policy_at(OUT).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+    // targets and the range
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &policy_block(OUT, LEN, &UUID_B, -1),
+            true
+        ),
+        status::INVALID_DEVICE
+    );
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &policy_block(OUT, LEN, &CPU_UUID, -2),
+            true
+        ),
+        status::INVALID_ARGUMENT
+    );
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &policy_block(0x8000_0000_0000, 0x1000, &UUID_A, -1),
+            true
+        ),
+        status::OUT_OF_RANGE
+    );
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &policy_block(OUT + 0x800, 0x1000, &UUID_A, -1),
+            true
+        ),
+        status::INVALID_ADDRESS
+    );
+
+    // UNSET_PREFERRED_LOCATION: only the preferred location is cleared, here back to the default policy
+    let mut unset = [0u8; 0x18];
+    put64(&mut unset, 0, OUT);
+    put64(&mut unset, 8, LEN);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_UNSET_PREFERRED_LOCATION,
+            &unset,
+            false
+        ),
+        status::NOT_SUPPORTED
+    );
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_UNSET_PREFERRED_LOCATION,
+            &unset,
+            true
+        ),
+        status::OK
+    );
+    assert_eq!(target.hmm_policy_at(OUT), default);
+    assert!(target.hmm_policy_migrates_to(0, OUT));
+
+    // SET_ACCESSED_BY(GPU 0): a page in system memory stays there on GPU 0's fault; GPU 1 still takes it
+    let accessed = policy_block(OUT, LEN, &UUID_A, -1);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_ACCESSED_BY,
+            &accessed,
+            false
+        ),
+        status::OK
+    );
+    assert!(!target.hmm_policy_migrates_to(0, OUT));
+    assert!(target.hmm_policy_migrates_to(1, OUT));
+    // SET_ACCESSED_BY(CPU) adds the bit; UNSET_ACCESSED_BY(GPU 0) clears its bit and no other
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_ACCESSED_BY,
+            &policy_block(OUT, LEN, &CPU_UUID, -1),
+            false
+        ),
+        status::OK
+    );
+    assert!(target.hmm_policy_at(OUT).accessed_by_cpu);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_UNSET_ACCESSED_BY,
+            &accessed,
+            false
+        ),
+        status::OK
+    );
+    assert!(target.hmm_policy_migrates_to(0, OUT));
+    assert!(target.hmm_policy_at(OUT).accessed_by_cpu);
+    // targets and the range
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_ACCESSED_BY,
+            &policy_block(OUT, LEN, &UUID_B, -1),
+            false
+        ),
+        status::INVALID_DEVICE
+    );
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_ACCESSED_BY,
+            &policy_block(0x8000_0000_0000, 0x1000, &UUID_A, -1),
+            false
+        ),
+        status::OUT_OF_RANGE
+    );
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_ACCESSED_BY,
+            &policy_block(OUT + 0x800, 0x1000, &UUID_A, -1),
+            false
+        ),
+        status::INVALID_ADDRESS
+    );
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_UNSET_ACCESSED_BY,
+            &policy_block(OUT, LEN, &CPU_UUID, -1),
+            false
+        ),
+        status::OK
+    );
+    assert_eq!(target.hmm_policy_at(OUT), default);
+
+    // pieces: a preferred location on the whole span, an accessed-by subrange inside it, its preferred location
+    // unset there keeps the accessed-by bit
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block_cpu,
+            true
+        ),
+        status::OK
+    );
+    let sub = 0x1000;
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_ACCESSED_BY,
+            &policy_block(OUT + sub, sub, &UUID_A, -1),
+            false
+        ),
+        status::OK
+    );
+    let full = HmmPolicy {
+        preferred_location: Some(ProcessorId::Cpu),
+        preferred_nid: -1,
+        accessed_by_cpu: false,
+        accessed_by_gpus: 0,
+    };
+    let inside = HmmPolicy {
+        accessed_by_gpus: 1,
+        ..full
+    };
+    assert_eq!(target.hmm_policy_at(OUT), full);
+    assert_eq!(target.hmm_policy_at(OUT + sub), inside);
+    assert_eq!(target.hmm_policy_at(OUT + 2 * sub), full);
+    let mut mid_unset = [0u8; 0x18];
+    put64(&mut mid_unset, 0, OUT + sub);
+    put64(&mut mid_unset, 8, sub);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_UNSET_PREFERRED_LOCATION,
+            &mid_unset,
+            true
+        ),
+        status::OK
+    );
+    let mid = HmmPolicy {
+        preferred_location: None,
+        ..inside
+    };
+    assert_eq!(target.hmm_policy_at(OUT + sub), mid);
+    assert!(!target.hmm_policy_migrates_to(0, OUT + sub));
+    assert_eq!(target.hmm_policy_at(OUT), full);
+    assert_eq!(target.hmm_policy_at(OUT + 2 * sub), full);
+    // a preferred GPU on top of an accessed-by for it wins on its faults
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_ACCESSED_BY,
+            &policy_block(OUT, LEN, &UUID_A, -1),
+            false
+        ),
+        status::OK
+    );
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block,
+            true
+        ),
+        status::OK
+    );
+    assert!(target.hmm_policy_migrates_to(0, OUT));
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_UNSET_PREFERRED_LOCATION,
+            &unset,
+            true
+        ),
+        status::OK
+    );
+    assert!(!target.hmm_policy_migrates_to(0, OUT));
+    assert!(target.hmm_policy_migrates_to(1, OUT));
+}
+
+/// HMM H4f-3b/c: `uvm_hmm_unregister_gpu` -> `hmm_va_block_unregister_gpu` (`uvm_hmm.c:298-319`) clears the
+/// unregistered GPU from every HMM policy node: it is no longer the preferred location and leaves the accessed-by
+/// mask; a piece that becomes the default policy is dropped. A later registration of the same GPU id therefore
+/// starts from the default policy again, as on stock (`uvm_va_space_unregister_gpu` -> `uvm_hmm_unregister_gpu`).
+#[test]
+fn unregister_gpu_clears_hmm_policies_and_drops_default_pieces() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    bind_mm(&mut target, &mut mock);
+    register_gpu_a(&mut target, &mut mock);
+    const OUT: u64 = 0x5500_0000_0000;
+    const OUT2: u64 = 0x5500_0020_0000;
+    const LEN: u64 = 0x20_0000;
+
+    // Piece 1: accessed by GPU 0 and by the CPU (no preferred location).
+    let g0 = policy_block(OUT, LEN, &UUID_A, -1);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(&MM_ENV, &mut mock, ioctl::UVM_SET_ACCESSED_BY, &g0, true),
+        status::OK
+    );
+    let cpu = policy_block(OUT, LEN, &CPU_UUID, -1);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(&MM_ENV, &mut mock, ioctl::UVM_SET_ACCESSED_BY, &cpu, true),
+        status::OK
+    );
+    // Piece 2: preferred GPU 0 only (becomes the default policy on unregister).
+    let block2 = policy_block(OUT2, LEN, &UUID_A, -1);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block2,
+            true
+        ),
+        status::OK
+    );
+    let p1 = target.hmm_policy_at(OUT);
+    assert_eq!(p1.preferred_location, None);
+    assert!(p1.accessed_by_cpu);
+    assert_eq!(p1.accessed_by_gpus, 1);
+    assert!(!target.hmm_policy_migrates_to(0, OUT));
+    assert_eq!(
+        target.hmm_policy_at(OUT2).preferred_location,
+        Some(ProcessorId::Gpu(0))
+    );
+
+    // UVM_UNREGISTER_GPU: 0x14 bytes, UUID at 0, status at 0x10.
+    let mut unreg = [0u8; 0x14];
+    unreg[..16].copy_from_slice(&UUID_A);
+    assert_eq!(
+        target.ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_UNREGISTER_GPU,
+            &mut unreg,
+            false,
+            None,
+            None,
+            false
+        ),
+        Ok(0)
+    );
+    assert_eq!(ioctl::get32(&unreg, 0x10), 0);
+    // Piece 1 lost the GPU's accessed-by bit but kept the CPU's: it stays.
+    let p1 = target.hmm_policy_at(OUT);
+    assert_eq!(p1.preferred_location, None);
+    assert_eq!(p1.preferred_nid, -1);
+    assert!(p1.accessed_by_cpu);
+    assert_eq!(p1.accessed_by_gpus, 0);
+    assert!(target.hmm_policy_migrates_to(0, OUT));
+    // Piece 2 had preferred GPU 0 as its only non-default field: it became the default and went.
+    assert_eq!(target.hmm_policy_at(OUT2), HmmPolicy::default_policy());
+    // Re-registering the same GPU id (minor 0) starts from the default policy: its faults migrate again.
+    register_gpu_a(&mut target, &mut mock);
+    assert!(target.hmm_policy_migrates_to(0, OUT));
+    assert!(target.hmm_policy_migrates_to(0, OUT2));
+}
+
+/// HMM H4f-3b/c: a VA space keeps at most [`HMM_POLICY_RANGES`] policy pieces ([OGKM 615] `uvm_va_policy_node_split`
+/// allocates a node per boundary and stock never merges them, TODO Bug 1707562); an edit that cannot fit fails with
+/// `NV_ERR_NO_MEMORY` before changing anything, as a failed policy node allocation fails the ioctl.
+#[test]
+fn a_pageable_policy_piece_overflow_is_out_of_memory_and_leaves_the_policy() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    bind_mm(&mut target, &mut mock);
+    const OUT: u64 = 0x5500_0000_0000;
+    let mut pieces = 0u64;
+    loop {
+        let base = OUT + pieces * 0x2000;
+        let block = policy_block(base, 0x1000, &CPU_UUID, -1);
+        let st = target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block,
+            true,
+        );
+        if st != status::OK {
+            assert_eq!(st, status::NO_MEMORY);
+            break;
+        }
+        pieces += 1;
+        assert!(pieces <= HMM_POLICY_RANGES as u64);
+    }
+    // the pieces before the failing one are still there, the failing span has no policy
+    assert!(pieces > 1);
+    assert_eq!(
+        target.hmm_policy_at(OUT).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+    assert_eq!(
+        target
+            .hmm_policy_at(OUT + (pieces - 1) * 0x2000)
+            .preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+    assert_eq!(
+        target.hmm_policy_at(OUT + pieces * 0x2000),
+        HmmPolicy::default_policy()
+    );
+    // A full table still takes a no-op set and an unset (both need no new piece), and the freed slot is usable.
+    assert_eq!(pieces, HMM_POLICY_RANGES as u64);
+    let base = OUT + (pieces - 1) * 0x2000;
+    let block = policy_block(base, 0x1000, &CPU_UUID, -1);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block,
+            true,
+        ),
+        status::OK
+    );
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_UNSET_PREFERRED_LOCATION,
+            &block,
+            true,
+        ),
+        status::OK
+    );
+    assert_eq!(target.hmm_policy_at(base), HmmPolicy::default_policy());
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &policy_block(OUT + pieces * 0x2000, 0x1000, &CPU_UUID, -1),
+            true,
+        ),
+        status::OK
+    );
+}
+
+#[test]
+fn a_noop_policy_set_inside_a_multi_page_piece_needs_no_split_at_a_full_table() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    bind_mm(&mut target, &mut mock);
+    const OUT: u64 = 0x5500_0000_0000;
+    let set = |target: &mut KernelFile<16, 4>, mock: &mut Mock, block: &[u8]| {
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            block,
+            true,
+        )
+    };
+    // 31 single-page pieces, then a 32nd piece spanning many pages: the table is full.
+    for k in 0..(HMM_POLICY_RANGES as u64 - 1) {
+        let block = policy_block(OUT + k * 0x4000, 0x1000, &CPU_UUID, -1);
+        assert_eq!(set(&mut target, &mut mock, &block), status::OK, "piece {k}");
+    }
+    let big = OUT + (HMM_POLICY_RANGES as u64 - 1) * 0x4000;
+    let block = policy_block(big, 0x20_0000, &CPU_UUID, -1);
+    assert_eq!(set(&mut target, &mut mock, &block), status::OK);
+    // The same preferred location on a middle page of the multi-page piece changes nothing: no split, no memory.
+    let block = policy_block(big + 0x10_0000, 0x1000, &CPU_UUID, -1);
+    assert_eq!(set(&mut target, &mut mock, &block), status::OK);
+    assert_eq!(
+        target.hmm_policy_at(big + 0x10_0000).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+    // And the table still is full: a new piece in a gap between two single-page pieces is out of memory.
+    let block = policy_block(OUT + 0x2000, 0x1000, &CPU_UUID, -1);
+    assert_eq!(set(&mut target, &mut mock, &block), status::NO_MEMORY);
+}
+
+/// HMM H4f-3b/c: at a full policy table a covered part that becomes the default at a piece edge trims the piece in
+/// place instead of splitting it first (no extra piece, so no free slot is needed for the piece that stays). An
+/// unset strictly inside a piece still needs both splits and fails with `NV_ERR_NO_MEMORY` at a full table.
+#[test]
+fn unsetting_a_piece_edge_at_a_full_table_trims_in_place() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    bind_mm(&mut target, &mut mock);
+    const OUT: u64 = 0x5500_0000_0000;
+    let set = |target: &mut KernelFile<16, 4>, mock: &mut Mock, block: &[u8]| {
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            block,
+            true,
+        )
+    };
+    let unset = |target: &mut KernelFile<16, 4>, mock: &mut Mock, block: &[u8]| {
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            mock,
+            ioctl::UVM_UNSET_PREFERRED_LOCATION,
+            block,
+            true,
+        )
+    };
+    // 31 single-page pieces, then a 32nd multi-page piece: the table is full.
+    for k in 0..(HMM_POLICY_RANGES as u64 - 1) {
+        let block = policy_block(OUT + k * 0x4000, 0x1000, &CPU_UUID, -1);
+        assert_eq!(set(&mut target, &mut mock, &block), status::OK, "piece {k}");
+    }
+    const BIG: u64 = OUT + (HMM_POLICY_RANGES as u64 - 1) * 0x4000;
+    let block = policy_block(BIG, 0x20_0000, &CPU_UUID, -1);
+    assert_eq!(set(&mut target, &mut mock, &block), status::OK);
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x1f_f000).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+
+    // Unset the start of the multi-page piece: the covered half becomes the default and the piece is trimmed in
+    // place (starts at BIG + 0x10_0000); no free slot is needed.
+    let head = policy_block(BIG, 0x10_0000, &CPU_UUID, -1);
+    assert_eq!(unset(&mut target, &mut mock, &head), status::OK);
+    assert_eq!(target.hmm_policy_at(BIG), HmmPolicy::default_policy());
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x0f_f000),
+        HmmPolicy::default_policy()
+    );
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x10_0000).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x1f_f000).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+
+    // Unset the last page: trimmed in place the same way (ends at BIG + 0x1f_efff).
+    let tail = policy_block(BIG + 0x1f_f000, 0x1000, &CPU_UUID, -1);
+    assert_eq!(unset(&mut target, &mut mock, &tail), status::OK);
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x1f_e000).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x1e_f000).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x1f_f000),
+        HmmPolicy::default_policy()
+    );
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x1f_fff8),
+        HmmPolicy::default_policy()
+    );
+
+    // An unset strictly inside the piece needs both splits: the table is still full, so it fails.
+    let middle = policy_block(BIG + 0x14_0000, 0x1000, &CPU_UUID, -1);
+    assert_eq!(unset(&mut target, &mut mock, &middle), status::NO_MEMORY);
+    assert_eq!(
+        target.hmm_policy_at(BIG + 0x14_0000).preferred_location,
+        Some(ProcessorId::Cpu)
+    );
 }
 
 /// nvidia_rs (HMM H3): a page deferred to the pageable-fault service, then covered by a 2 MiB external range before the
@@ -10904,6 +11850,299 @@ fn the_first_range_and_range_group_allocate_their_tables_under_the_rm_lock() {
 }
 
 #[test]
+fn the_first_pageable_policy_set_allocates_its_table_under_the_rm_lock() {
+    const OUT: u64 = 0x5500_0000_0000;
+    const LEN: u64 = 0x20_0000;
+
+    // Unsets over the default policy change nothing: no escalation and no table allocation.
+    for command in [
+        ioctl::UVM_UNSET_PREFERRED_LOCATION,
+        ioctl::UVM_UNSET_ACCESSED_BY,
+    ] {
+        let mut mock = Mock::default();
+        let mut target = KernelFile::<16, 4>::new();
+        assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+        bind_mm(&mut target, &mut mock);
+        let tables = mock.tables;
+        let route = ioctl::route_of(command).unwrap();
+        let mut block = policy_block(OUT, LEN, &CPU_UUID, -1).to_vec();
+        block.truncate(route.size);
+        assert_eq!(
+            target.try_ioctl_without_rm(&MM_ENV, command, &mut block),
+            None
+        );
+        assert_eq!(
+            target.ioctl(&MM_ENV, &mut mock, command, &mut block, false, None, None, false),
+            Ok(0)
+        );
+        assert_eq!(
+            ioctl::get32(&block, ioctl::route_of(command).unwrap().status),
+            status::OK.0
+        );
+        assert_eq!(
+            target.hmm_policy_range_ioctl(&MM_ENV, &mut mock, command, &block, true),
+            status::OK
+        );
+        assert_eq!(mock.tables, tables);
+        assert_eq!(target.hmm_policy_at(OUT), HmmPolicy::default_policy());
+    }
+
+    // The first set escalates without mutating anything, then allocates in the RM-locked pass; the deferred
+    // handler and later sets reuse that table. An allocation failure reports NO_MEMORY without deferring.
+    for command in [
+        ioctl::UVM_SET_PREFERRED_LOCATION,
+        ioctl::UVM_SET_ACCESSED_BY,
+    ] {
+        let mut mock = Mock::default();
+        let mut target = KernelFile::<16, 4>::new();
+        assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+        bind_mm(&mut target, &mut mock);
+        let tables = mock.tables;
+        let route = ioctl::route_of(command).unwrap();
+        let make = || {
+            let mut block = policy_block(OUT, LEN, &CPU_UUID, -1).to_vec();
+            block.truncate(route.size);
+            block
+        };
+
+        let mut first = make();
+        assert_eq!(
+            target.try_ioctl_without_rm(&MM_ENV, command, &mut first),
+            Some(Ok(None))
+        );
+        assert_eq!(
+            (first.as_slice(), mock.tables),
+            (make().as_slice(), tables),
+            "escalating without the RM lock must not mutate or allocate"
+        );
+        mock.no_table_memory = true;
+        assert_eq!(
+            target.ioctl(&MM_ENV, &mut mock, command, &mut first, false, None, None, false),
+            Ok(0)
+        );
+        assert_eq!(
+            ioctl::get32(&first, route.status),
+            status::NO_MEMORY.0,
+            "{command:#x}"
+        );
+        assert_eq!(mock.tables, tables);
+        assert!(mock.taken().is_empty());
+        mock.no_table_memory = false;
+
+        let mut second = make();
+        assert_eq!(
+            target.try_ioctl_without_rm(&MM_ENV, command, &mut second),
+            Some(Ok(None))
+        );
+        assert_eq!(
+            target.ioctl(
+                &MM_ENV,
+                &mut mock,
+                command,
+                &mut second,
+                false,
+                None,
+                None,
+                false
+            ),
+            Ok(0)
+        );
+        assert_eq!(
+            (ioctl::get32(&second, route.status), mock.tables),
+            (status::OK.0, tables + 1),
+            "{command:#x}"
+        );
+        assert_eq!(mock.taken(), ["defer_pageable_policy"]);
+        assert_eq!(
+            target.hmm_policy_range_ioctl(&MM_ENV, &mut mock, command, &second, true),
+            status::OK
+        );
+        assert_eq!(mock.tables, tables + 1);
+
+        let mut third = make();
+        assert_eq!(
+            target.try_ioctl_without_rm(&MM_ENV, command, &mut third),
+            None
+        );
+        assert_eq!(
+            target.ioctl(&MM_ENV, &mut mock, command, &mut third, false, None, None, false),
+            Ok(0)
+        );
+        assert_eq!(
+            (ioctl::get32(&third, route.status), mock.tables),
+            (status::OK.0, tables + 1),
+            "{command:#x}"
+        );
+    }
+}
+
+#[test]
+fn policy_target_validation_precedes_table_reservation() {
+    const OUT: u64 = 0x5500_0000_0000;
+    const LEN: u64 = 0x20_0000;
+
+    // An invalid target reserves no table and does not escalate to the RM-locked pass: the ioctl defers to
+    // the kernel side, which checks the VMAs first and then answers the target error (stock's order), with
+    // no memory for the table or not. Only a valid target reserves, and only its failed reservation is
+    // NO_MEMORY.
+    let cases: [(u32, [u8; 16], i32, bool, NvStatus, Option<NvStatus>, usize); 9] = [
+        // A CPU node below -1 is INVALID_ARGUMENT.
+        (
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            CPU_UUID,
+            -2,
+            true,
+            status::OK,
+            Some(status::INVALID_ARGUMENT),
+            0,
+        ),
+        (
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            CPU_UUID,
+            -2,
+            false,
+            status::OK,
+            Some(status::INVALID_ARGUMENT),
+            0,
+        ),
+        // An unregistered GPU is INVALID_DEVICE.
+        (
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            UUID_B,
+            -1,
+            true,
+            status::OK,
+            Some(status::INVALID_DEVICE),
+            0,
+        ),
+        (
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            UUID_B,
+            -1,
+            false,
+            status::OK,
+            Some(status::INVALID_DEVICE),
+            0,
+        ),
+        (
+            ioctl::UVM_SET_ACCESSED_BY,
+            UUID_B,
+            -1,
+            true,
+            status::OK,
+            Some(status::INVALID_DEVICE),
+            0,
+        ),
+        (
+            ioctl::UVM_SET_ACCESSED_BY,
+            UUID_B,
+            -1,
+            false,
+            status::OK,
+            Some(status::INVALID_DEVICE),
+            0,
+        ),
+        // A valid GPU target still reports the reservation failure as NO_MEMORY and does not defer.
+        (
+            ioctl::UVM_SET_ACCESSED_BY,
+            UUID_A,
+            -1,
+            true,
+            status::NO_MEMORY,
+            None,
+            0,
+        ),
+        // The CPU-node check applies only to CPU targets: a GPU target ignores cpu_nid = -2.
+        (
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            UUID_A,
+            -2,
+            true,
+            status::NO_MEMORY,
+            None,
+            0,
+        ),
+        (
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            UUID_A,
+            -2,
+            false,
+            status::OK,
+            Some(status::OK),
+            1,
+        ),
+    ];
+    for (command, target_uuid, cpu_nid, no_memory, ioctl_status, handler_status, tables_added) in
+        cases
+    {
+        let route = ioctl::route_of(command).unwrap();
+        let mut mock = Mock::default();
+        let mut target = KernelFile::<16, 4>::new();
+        assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+        bind_mm(&mut target, &mut mock);
+        register_gpu_a(&mut target, &mut mock);
+        let tables = mock.tables;
+        mock.no_table_memory = no_memory;
+        let mut block = policy_block(OUT, LEN, &target_uuid, cpu_nid).to_vec();
+        block.truncate(route.size);
+        // Only a valid target reserving its table escalates to the RM-locked pass.
+        let valid_target = ioctl_status == status::NO_MEMORY || handler_status == Some(status::OK);
+        assert_eq!(
+            target.try_ioctl_without_rm(&MM_ENV, command, &mut block),
+            if valid_target { Some(Ok(None)) } else { None },
+            "command {command:#x} uuid {:x} nid {cpu_nid} no_memory {no_memory}",
+            target_uuid[0]
+        );
+        assert_eq!(
+            target.ioctl(&MM_ENV, &mut mock, command, &mut block, false, None, None, false),
+            Ok(0)
+        );
+        assert_eq!(
+            ioctl::get32(&block, route.status),
+            ioctl_status.0,
+            "command {command:#x} uuid {:x} nid {cpu_nid} no_memory {no_memory}",
+            target_uuid[0]
+        );
+        assert_eq!(
+            mock.tables,
+            tables + tables_added,
+            "command {command:#x} uuid {:x}",
+            target_uuid[0]
+        );
+        match handler_status {
+            Some(st) => {
+                if st == status::OK {
+                    assert_eq!(mock.taken(), ["defer_pageable_policy"]);
+                } else {
+                    // The early target status is carried to the deferred call: the kernel side answers it
+                    // after its VMA check without re-reading the target (and without allocating a table).
+                    assert_eq!(
+                        mock.taken(),
+                        [format!("defer_pageable_policy_refused {:#x}", st.0)]
+                    );
+                }
+                assert_eq!(
+                    target.hmm_policy_range_ioctl(&MM_ENV, &mut mock, command, &block, true),
+                    st,
+                    "command {command:#x} uuid {:x}",
+                    target_uuid[0]
+                );
+                if st == status::OK {
+                    assert_eq!(
+                        target.hmm_policy_at(OUT).preferred_location,
+                        Some(ProcessorId::Gpu(0))
+                    );
+                } else {
+                    // The deferred handler's target error reserves no table either.
+                    assert_eq!(mock.tables, tables + tables_added);
+                }
+            }
+            None => assert!(mock.taken().is_empty()),
+        }
+    }
+}
+
+#[test]
 fn two_phase_try_ioctl_without_rm_fast_paths_and_escalations() {
     let (mut kfile, mut mock) = setup_initialized_gpu_a_vas_file();
 
@@ -12067,4 +13306,134 @@ fn environment_is_limited_to_the_implemented_hmm_steps() {
         );
         assert_eq!((result, block[0]), (0, expected));
     }
+}
+
+/// HMM H4f-3b/c: a policy goes with the mapping over which the mm invalidates it (`clear_hmm_policy`, the
+/// whole-mm notifier `nv_rs_uvm_hmm_policy_mn_invalidate`; stock `uvm_va_block_munmap_region` ->
+/// `uvm_va_policy_clear`, [OGKM 615] `uvm_va_block.c:9604`, `uvm_va_policy.c:374-414`): a piece inside the
+/// cleared span is dropped, a piece extending past a side is trimmed, a piece spanning the span is split in two,
+/// and with the table full a spanning piece keeps only its part before the span (stock's failed
+/// `uvm_va_policy_node_split` fallback forgets the tail). An address mapped again gets the default policy.
+#[test]
+fn clearing_the_policy_of_an_unmapped_span_trims_splits_drops_and_forgets_a_tail() {
+    let mut mock = Mock::default();
+    let mut target = KernelFile::<16, 4>::new();
+    assert_eq!(kernel_initialize(&mut target, &mut mock, 0), 0);
+    bind_mm(&mut target, &mut mock);
+    register_gpu_a(&mut target, &mut mock);
+    const OUT: u64 = 0x5500_0000_0000;
+    let default = HmmPolicy::default_policy();
+    let cpu = HmmPolicy {
+        preferred_location: Some(ProcessorId::Cpu),
+        ..default
+    };
+
+    // preferred CPU over [OUT, OUT+0x4000), GPU 0 over [OUT+0x8000, OUT+0xC000), accessed-by GPU 0 over
+    // [OUT+0x10000, OUT+0x14000), preferred CPU over [OUT+0x20000, OUT+0x26000)
+    for (base, len, uuid, cmd) in [
+        (OUT, 0x4000u64, &CPU_UUID, ioctl::UVM_SET_PREFERRED_LOCATION),
+        (
+            OUT + 0x8000,
+            0x4000,
+            &UUID_A,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+        ),
+        (OUT + 0x10000, 0x4000, &UUID_A, ioctl::UVM_SET_ACCESSED_BY),
+        (
+            OUT + 0x20000,
+            0x6000,
+            &CPU_UUID,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+        ),
+    ] {
+        let block = policy_block(base, len, uuid, -1);
+        assert_eq!(
+            target.hmm_policy_range_ioctl(
+                &MM_ENV,
+                &mut mock,
+                cmd,
+                &block,
+                cmd == ioctl::UVM_SET_PREFERRED_LOCATION
+            ),
+            status::OK
+        );
+    }
+
+    // the third piece's accessed-by bit is there before the clear
+    assert!(!target.hmm_policy_migrates_to(0, OUT + 0x10000));
+    assert!(target.hmm_policy_migrates_to(0, OUT + 0x8000));
+
+    // the tail of the first piece, the whole second piece and the head of the third (through OUT+0x10fff)
+    target.clear_hmm_policy(OUT + 0x1000, OUT + 0x10fff);
+    assert_eq!(target.hmm_policy_at(OUT), cpu);
+    assert_eq!(target.hmm_policy_at(OUT + 0xfff), cpu);
+    assert_eq!(target.hmm_policy_at(OUT + 0x1000), default);
+    assert_eq!(target.hmm_policy_at(OUT + 0x8fff), default);
+    assert_eq!(target.hmm_policy_at(OUT + 0x10fff), default);
+    // the third piece keeps its tail: accessed-by GPU 0, no preferred location
+    assert!(!target.hmm_policy_migrates_to(0, OUT + 0x11000));
+    assert!(target.hmm_policy_migrates_to(1, OUT + 0x11000));
+    assert!(!target.hmm_policy_migrates_to(0, OUT + 0x13fff));
+    assert_eq!(target.hmm_policy_at(OUT + 0x14000), default);
+    // the fourth piece is untouched
+    assert_eq!(target.hmm_policy_at(OUT + 0x20000), cpu);
+
+    // a span strictly inside the fourth piece splits it in two
+    target.clear_hmm_policy(OUT + 0x22000, OUT + 0x23fff);
+    assert_eq!(target.hmm_policy_at(OUT + 0x21fff), cpu);
+    assert_eq!(target.hmm_policy_at(OUT + 0x22000), default);
+    assert_eq!(target.hmm_policy_at(OUT + 0x23fff), default);
+    assert_eq!(target.hmm_policy_at(OUT + 0x24000), cpu);
+    assert_eq!(target.hmm_policy_at(OUT + 0x25fff), cpu);
+
+    // fill the table, then clear a span strictly inside the right piece [OUT+0x24000, OUT+0x25fff]: with no
+    // free slot the piece keeps only [OUT+0x24000, OUT+0x24fff] and its tail after the span is forgotten
+    let mut extra = 0u64;
+    loop {
+        let base = OUT + 0x10_0000 + extra * 0x2000;
+        let block = policy_block(base, 0x1000, &CPU_UUID, -1);
+        let st = target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block,
+            true,
+        );
+        if st != status::OK {
+            assert_eq!(st, status::NO_MEMORY);
+            break;
+        }
+        extra += 1;
+        assert!(extra < HMM_POLICY_RANGES as u64);
+    }
+    target.clear_hmm_policy(OUT + 0x25000, OUT + 0x25000);
+    assert_eq!(target.hmm_policy_at(OUT + 0x24000), cpu);
+    assert_eq!(target.hmm_policy_at(OUT + 0x24fff), cpu);
+    assert_eq!(target.hmm_policy_at(OUT + 0x25000), default);
+    assert_eq!(target.hmm_policy_at(OUT + 0x25fff), default);
+    // the cleared span took nothing the table could not keep: the pieces stay full
+    let block = policy_block(OUT + 0x3000_0000, 0x1000, &CPU_UUID, -1);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block,
+            true
+        ),
+        status::NO_MEMORY
+    );
+    // dropping a whole piece frees its slot
+    target.clear_hmm_policy(OUT + 0x10_0000, OUT + 0x10_0fff);
+    assert_eq!(target.hmm_policy_at(OUT + 0x10_0000), default);
+    assert_eq!(
+        target.hmm_policy_range_ioctl(
+            &MM_ENV,
+            &mut mock,
+            ioctl::UVM_SET_PREFERRED_LOCATION,
+            &block,
+            true
+        ),
+        status::OK
+    );
 }

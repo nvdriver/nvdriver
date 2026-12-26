@@ -833,6 +833,26 @@ pub trait Backend {
     /// without the ioctl's locks (the VMA half of the type check, the migration, the semaphore), to a GPU when
     /// `to_gpu`, else to the CPU.
     fn defer_pageable_migrate(&mut self, _to_gpu: bool) {}
+    /// `UVM_ENABLE_READ_DUPLICATION` / `UVM_DISABLE_READ_DUPLICATION` over pageable memory (`uvm_policy.c:799-878`
+    /// with `uvm_api_range_type_check`'s `UVM_API_RANGE_TYPE_CDMM`): the checks the VA space makes passed, and the
+    /// kernel side finishes the call without the ioctl's locks (the VMA half of the type check, the status).
+    fn defer_pageable_read_duplication(&mut self) {}
+    /// `UVM_SET_PREFERRED_LOCATION`, `UVM_UNSET_PREFERRED_LOCATION`, `UVM_SET_ACCESSED_BY` or `UVM_UNSET_ACCESSED_BY`
+    /// over pageable memory (`[OGKM 615] uvm_policy.c:290-635` with `UVM_API_RANGE_TYPE_CDMM`): the span is a `Cdmm`
+    /// one and the kernel side finishes the call without the ioctl's locks (the VMA check, the target and caller-mm
+    /// checks, the policy and its action).
+    fn defer_pageable_policy(&mut self) {}
+    /// [`Self::defer_pageable_policy`] when the target check of the early path failed with `status`: the kernel side
+    /// checks the VMAs first and then answers `status` (stock checks the VMAs before it looks up the target), so a
+    /// target that changes between the early check and the deferred call (a GPU registration) keeps the answer the
+    /// early check gave and no policy table is allocated later under the deferred handler's locks.
+    fn defer_pageable_policy_refused(&mut self, _status: u32) {
+        self.defer_pageable_policy();
+    }
+    /// The preferred GPU `gpu`'s mappings of `[start, end]` (inclusive) that are not resident on it go
+    /// (`uvm_va_block_set_preferred_location_locked` -> `preferred_location_unmap_remote_pages`, `uvm_policy.c:178-225`),
+    /// so their next fault on `gpu` migrates them there.
+    fn hmm_preferred_unmap(&mut self, _gpu: u8, _start: u64, _end: u64) {}
     /// Release a 32-bit UVM semaphore in a semaphore pool (`uvm_migrate.c:semaphore_release`).
     fn semaphore_pool_release(
         &mut self,
@@ -1001,6 +1021,81 @@ pub enum ApiRangeType {
     Ats,
 }
 
+/// The number of address pieces one VA space's HMM range policy keeps (`hmm_policies`). A set or unset splits the
+/// pieces at both ends; [OGKM 615] `uvm_va_policy_node_split` never merges them (TODO Bug 1707562), so the count
+/// grows with the boundaries of the policy ioctls. An ioctl that needs more pieces than this fails with
+/// `NV_ERR_NO_MEMORY`, as stock's policy node allocation does.
+pub const HMM_POLICY_RANGES: usize = 32;
+
+/// `uvm_va_policy_t` ([OGKM 615] `uvm_va_policy.h:57-82`) for an HMM range: what `uvm_api_set_preferred_location`,
+/// `uvm_api_unset_preferred_location` and `accessed_by_set` (`uvm_policy.c:290-635`) store on the policy nodes of a
+/// pageable span no VA range covers (`UVM_API_RANGE_TYPE_CDMM`). Read duplication has no HMM policy yet in 615.71.09
+/// (`uvm_hmm.h:212-220`, TODO Bug 3660922) and is not part of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HmmPolicy {
+    pub preferred_location: Option<ProcessorId>,
+    pub preferred_nid: i32,
+    pub accessed_by_cpu: bool,
+    pub accessed_by_gpus: u32,
+}
+
+impl HmmPolicy {
+    pub const fn default_policy() -> Self {
+        Self {
+            preferred_location: None,
+            preferred_nid: -1,
+            accessed_by_cpu: false,
+            accessed_by_gpus: 0,
+        }
+    }
+
+    pub const fn is_default(&self) -> bool {
+        self.preferred_location.is_none()
+            && self.preferred_nid == -1
+            && !self.accessed_by_cpu
+            && self.accessed_by_gpus == 0
+    }
+
+    pub const fn is_accessed_by(&self, processor: ProcessorId) -> bool {
+        match processor {
+            ProcessorId::Cpu => self.accessed_by_cpu,
+            ProcessorId::Gpu(id) => (self.accessed_by_gpus >> id) & 1 != 0,
+        }
+    }
+
+    pub fn set_accessed_by(&mut self, processor: ProcessorId, set: bool) {
+        match processor {
+            ProcessorId::Cpu => self.accessed_by_cpu = set,
+            ProcessorId::Gpu(id) => {
+                let bit = 1u32 << id;
+                if set {
+                    self.accessed_by_gpus |= bit;
+                } else {
+                    self.accessed_by_gpus &= !bit;
+                }
+            }
+        }
+    }
+}
+
+/// One piece of a VA space's HMM range policy: `[start, end]` inclusive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HmmPolicyRange {
+    start: u64,
+    end: u64,
+    policy: HmmPolicy,
+}
+
+/// `uvm_api_range_type_check`'s outcome for the range policy ioctls ([OGKM 615] `uvm_policy.c:60-104`), without the
+/// ATS (`UVM_API_RANGE_TYPE_NUMA`) class, which nvidia_rs does not model (`ApiRangeType::Ats` never arises).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PolicyRangeType {
+    Invalid,
+    Managed,
+    /// `UVM_API_RANGE_TYPE_CDMM`.
+    Cdmm,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Range {
     pub start: u64,
@@ -1157,6 +1252,10 @@ pub struct VaSpace<const R: usize, const C: usize> {
     /// `__mmu_notifier_register`, which fails stock's `UVM_INITIALIZE`): no pageable access is advertised or serviced
     /// for this VA space ([`KernelFile::refuse_pageable`]).
     pageable_refused: bool,
+    /// The HMM range policies: pieces in `hmm_policies[..hmm_policy_count]`, sorted by start and disjoint, with
+    /// [`HmmPolicy`] fields. An address no piece holds has the default policy. Allocated on first use.
+    hmm_policies: Table<Option<HmmPolicyRange>, HMM_POLICY_RANGES>,
+    hmm_policy_count: usize,
     /// The `UVM_INIT_FLAGS_MASK` that `UVM_INITIALIZE` checks, latched at UVM file open from the
     /// calling process's negotiated RM major ([`ioctl::init_flags_mask_for_rm_major`]). 0x3
     /// unless that major is R610+; independent of `r615_uvm_free`, which R595 also sets.
@@ -1552,6 +1651,8 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             unstopped_gpus: 0,
             r615_uvm_free: false,
             pageable_refused: false,
+            hmm_policies: Table::new(),
+            hmm_policy_count: 0,
             init_flags_mask: ioctl::INIT_FLAGS_MASK,
         }
     }
@@ -1815,6 +1916,73 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_CREATE_EXTERNAL_RANGE => self.ranges.is_empty(),
             _ => false,
         }
+    }
+
+    /// Whether a pageable range-policy set (`UVM_SET_PREFERRED_LOCATION` or `UVM_SET_ACCESSED_BY`) over a `Cdmm`
+    /// span still has to allocate the HMM policy table ([`Table`]): a set to a valid target always stores a non-default
+    /// piece, so an empty table is built while the ioctl holds the RM API node lock (the two-phase escalation of
+    /// [`KernelFile::try_ioctl_without_rm`]) instead of under the deferred handler's UVM lock and `mmap_lock`. An
+    /// unset over an empty table changes nothing and needs no table, and a target that fails its own checks reserves
+    /// no table either ([`Self::check_pageable_policy_target`]).
+    fn hmm_policy_allocates_table(
+        &self,
+        environment: &Environment,
+        command: u32,
+        block: &[u8],
+    ) -> bool {
+        if !matches!(
+            command,
+            ioctl::UVM_SET_PREFERRED_LOCATION | ioctl::UVM_SET_ACCESSED_BY
+        ) || !self.hmm_policies.is_empty()
+            || block.len() < 32
+        {
+            return false;
+        }
+        let base = get64(block, 0);
+        let length = get64(block, 8);
+        if self.policy_range_type(environment, base, length) != PolicyRangeType::Cdmm {
+            return false;
+        }
+        let cpu_nid = if command == ioctl::UVM_SET_PREFERRED_LOCATION {
+            if block.len() < 36 {
+                return false;
+            }
+            get32(block, 32) as i32
+        } else {
+            -1
+        };
+        self.check_pageable_policy_target(environment, base, length, &uuid(block, 16), cpu_nid)
+            .is_ok()
+    }
+
+    /// Checks the target of a pageable range-policy set before it reserves its table ([`Table`]). Stock checks the
+    /// VMAs (`uvm_is_valid_vma_range`) before it looks up the target, and the deferred handler makes that check
+    /// under `mmap_lock` before [`Self::hmm_policy_range_ioctl`] answers target errors; the early ioctl path
+    /// therefore reports no target error and only asks this before reserving: an invalid target reserves no
+    /// table (the deferred handler returns the target error, or `INVALID_ADDRESS` for an uncovered span, in that
+    /// order). A valid target still reports a failed reservation as `NO_MEMORY`. The CPU-node check applies only
+    /// to a CPU target; a GPU target ignores `cpu_nid`.
+    fn check_pageable_policy_target(
+        &self,
+        environment: &Environment,
+        base: u64,
+        length: u64,
+        proc_uuid: &[u8; 16],
+        cpu_nid: i32,
+    ) -> Result<(), NvStatus> {
+        if is_cpu_uuid(proc_uuid) {
+            if cpu_nid < -1 {
+                return Err(status::INVALID_ARGUMENT);
+            }
+            return Ok(());
+        }
+        let Some(gpu) = self.gpu_by_uuid(proc_uuid) else {
+            return Err(status::INVALID_DEVICE);
+        };
+        if !can_address(environment, &gpu.properties, base, length) {
+            return Err(status::OUT_OF_RANGE);
+        }
+        Ok(())
     }
 
     /// `uvm_api_create_range_group`.
@@ -2187,13 +2355,46 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                         policy.preferred_location = None;
                         policy.preferred_nid = -1;
                     }
-                    policy.accessed_by_gpus &= !(1 << id);
+                    policy.accessed_by_gpus &= !(1u32 << id);
                     if policy.last_prefetch == Some(ProcessorId::Gpu(id)) {
                         policy.last_prefetch = None;
                     }
                 }
                 _ => {}
             }
+        }
+        // uvm_hmm_unregister_gpu -> hmm_va_block_unregister_gpu (uvm_hmm.c:298-319): every HMM policy node
+        // drops this GPU as its preferred location and from its accessed-by mask; a piece that is then the
+        // default policy goes (hmm_policies keeps no default pieces). A later registration of the same GPU id
+        // then starts from a default policy again, as on stock.
+        let mut i = 0;
+        while i < self.hmm_policy_count {
+            let Some(mut piece) = self.hmm_policies[i] else {
+                i += 1;
+                continue;
+            };
+            let mut changed = false;
+            if piece.policy.preferred_location == Some(ProcessorId::Gpu(id)) {
+                piece.policy.preferred_location = None;
+                piece.policy.preferred_nid = -1;
+                changed = true;
+            }
+            if piece.policy.is_accessed_by(ProcessorId::Gpu(id)) {
+                piece.policy.set_accessed_by(ProcessorId::Gpu(id), false);
+                changed = true;
+            }
+            if changed && piece.policy.is_default() {
+                for j in i..self.hmm_policy_count - 1 {
+                    self.hmm_policies[j] = self.hmm_policies[j + 1];
+                }
+                self.hmm_policy_count -= 1;
+                self.hmm_policies[self.hmm_policy_count] = None;
+                continue;
+            }
+            if changed {
+                self.hmm_policies[i] = Some(piece);
+            }
+            i += 1;
         }
         backend.release_gpu(id, &gpu.properties.uuid)?;
         Ok(status::OK)
@@ -3943,6 +4144,436 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         self.uvm_api_range_type_check(base, length, false) == ApiRangeType::Managed
     }
 
+    /// `uvm_api_range_type_check` ([OGKM 615] `uvm_policy.c:60-104`) for the range policy ioctls: `Invalid`, `Managed`,
+    /// or `Cdmm` (a valid page-aligned span no VA range overlaps, with pageable memory access and the VA space's mm).
+    /// The VMA half of the check (`uvm_is_valid_vma_range`) the kernel side makes after the ioctl's locks, as
+    /// [`Self::set_read_duplication`] does. The ATS (`NUMA`) class is not modeled by nvidia_rs.
+    fn policy_range_type(
+        &self,
+        environment: &Environment,
+        base: u64,
+        length: u64,
+    ) -> PolicyRangeType {
+        if range_invalid(base, length, 0x1000) {
+            return PolicyRangeType::Invalid;
+        }
+        if self.is_managed_byte_range(base, length) {
+            return PolicyRangeType::Managed;
+        }
+        if self.range_empty(base, length) && self.pageable_mm(environment) {
+            PolicyRangeType::Cdmm
+        } else {
+            PolicyRangeType::Invalid
+        }
+    }
+
+    /// The HMM policy covering `address`; the default when no piece of `hmm_policies` holds it.
+    pub fn hmm_policy_at(&self, address: u64) -> HmmPolicy {
+        for piece in self.hmm_policies[..self.hmm_policy_count].iter().flatten() {
+            if piece.start > address {
+                break;
+            }
+            if address <= piece.end {
+                return piece.policy;
+            }
+        }
+        HmmPolicy::default_policy()
+    }
+
+    /// Splits the policy piece holding `at` inside it (`start < at <= end`) into two pieces with the same policy, as
+    /// `split_span_as_needed` -> `uvm_hmm_split_as_needed` splits a policy node ([OGKM 615] `uvm_policy.c:150-156`,
+    /// `uvm_hmm.c:1087-1117`). Needs a free piece: `NV_ERR_NO_MEMORY`.
+    fn split_hmm_policy(&mut self, at: u64) -> Result<(), NvStatus> {
+        let Some(i) = self.hmm_policies[..self.hmm_policy_count]
+            .iter()
+            .position(|piece| piece.as_ref().is_some_and(|p| p.start < at && at <= p.end))
+        else {
+            return Ok(());
+        };
+        if self.hmm_policy_count == HMM_POLICY_RANGES {
+            return Err(status::NO_MEMORY);
+        }
+        let Some(old) = self.hmm_policies[i] else {
+            return Ok(());
+        };
+        for j in (i + 1..=self.hmm_policy_count).rev() {
+            self.hmm_policies[j] = self.hmm_policies[j - 1];
+        }
+        self.hmm_policies[i] = Some(HmmPolicyRange {
+            start: old.start,
+            end: at - 1,
+            policy: old.policy,
+        });
+        self.hmm_policies[i + 1] = Some(HmmPolicyRange {
+            start: at,
+            end: old.end,
+            policy: old.policy,
+        });
+        self.hmm_policy_count += 1;
+        Ok(())
+    }
+
+    /// Applies `mutate` to the HMM policy of `[base, base + length - 1]`: splits a piece whose policy changes at the
+    /// bounds inside it, gives the gaps the default policy before `mutate`, and drops a piece whose policy is the
+    /// default again (so unset ranges do not keep an entry). A covered part that becomes the default at a piece edge
+    /// trims the piece in place instead of splitting it (no extra piece, so a full table needs no free slot for the
+    /// piece that stays). `mutate` returns whether it changed the policy (stock skips a set equal to a node's value),
+    /// so a no-op edits no piece and needs no split. Checks the edit's peak piece count against
+    /// [`HMM_POLICY_RANGES`] before touching anything and allocates the table on first use: `NV_ERR_NO_MEMORY` when
+    /// the pieces or the table are not available, leaving the policy as it was.
+    fn edit_hmm_policy(
+        &mut self,
+        backend: &mut impl Backend,
+        base: u64,
+        length: u64,
+        mut mutate: impl FnMut(&mut HmmPolicy) -> bool,
+    ) -> Result<(), NvStatus> {
+        let end = base + length - 1;
+        let pieces = &self.hmm_policies[..self.hmm_policy_count];
+        // First pass on copies (the closures depend on the policy alone): which covered pieces change, which
+        // bounds inside a changed piece need a split, and the peak piece count in the order the walk applies it
+        // (splits first, then each gap added and each covered piece dropped back at the default). An edit that
+        // changes nothing or only drops pieces needs no free slot, so a full table still takes an unset and a
+        // set equal to the current policy, even inside one multi-page piece.
+        let mut split_base = false;
+        let mut split_end = false;
+        for piece in pieces.iter().flatten() {
+            if piece.end < base || piece.start > end {
+                continue;
+            }
+            let mut policy = piece.policy;
+            if mutate(&mut policy) {
+                let (left, right) = (piece.start < base, piece.end > end);
+                // A covered part that becomes the default at a piece edge leaves the rest of the
+                // piece in place (trimmed below): no split, so a full table needs no free slot.
+                if policy.is_default() && left != right {
+                    continue;
+                }
+                if left {
+                    split_base = true;
+                }
+                if right {
+                    split_end = true;
+                }
+            }
+        }
+        let mut count = self.hmm_policy_count + usize::from(split_base) + usize::from(split_end);
+        let mut peak = count;
+        let mut cursor = base;
+        for piece in pieces.iter().flatten() {
+            if piece.end < base || piece.start > end {
+                continue;
+            }
+            if piece.start > cursor {
+                let mut policy = HmmPolicy::default_policy();
+                if mutate(&mut policy) && !policy.is_default() {
+                    count += 1;
+                    peak = peak.max(count);
+                }
+            }
+            let mut policy = piece.policy;
+            if mutate(&mut policy) && policy.is_default() {
+                // an edge piece is trimmed in place, not dropped: its count stays
+                if (piece.start < base) == (piece.end > end) {
+                    count -= 1;
+                }
+            }
+            cursor = core::cmp::min(piece.end, end) + 1;
+        }
+        if cursor <= end {
+            let mut policy = HmmPolicy::default_policy();
+            if mutate(&mut policy) && !policy.is_default() {
+                count += 1;
+                peak = peak.max(count);
+            }
+        }
+        if peak > HMM_POLICY_RANGES || (peak > 0 && !self.hmm_policies.allocate(backend, || None)) {
+            return Err(status::NO_MEMORY);
+        }
+        if peak == 0 {
+            return Ok(());
+        }
+        if split_base {
+            self.split_hmm_policy(base)?;
+        }
+        if split_end {
+            self.split_hmm_policy(end + 1)?;
+        }
+        let mut cursor = base;
+        let mut i = self.hmm_policies[..self.hmm_policy_count]
+            .iter()
+            .flatten()
+            .position(|piece| piece.end >= base)
+            .unwrap_or(self.hmm_policy_count);
+        while cursor <= end {
+            // a piece that starts before `cursor` spans into the range without a split because it did not
+            // change (no-op): it is covered as it is, not a gap
+            let covered = i < self.hmm_policy_count
+                && self.hmm_policies[i].is_some_and(|piece| piece.start <= cursor);
+            if covered {
+                let Some(piece) = self.hmm_policies[i] else {
+                    break;
+                };
+                let piece_end = piece.end;
+                let mut changed = piece;
+                if mutate(&mut changed.policy) {
+                    if changed.policy.is_default() {
+                        let (left, right) = (piece.start < base, piece.end > end);
+                        if left != right {
+                            // the covered part is the default and lies at a piece edge: the rest of
+                            // the piece keeps its old policy, trimmed in place (no split was made)
+                            let mut kept = piece;
+                            if left {
+                                kept.end = base - 1;
+                            } else {
+                                kept.start = end + 1;
+                            }
+                            self.hmm_policies[i] = Some(kept);
+                            i += 1;
+                        } else {
+                            for j in i..self.hmm_policy_count - 1 {
+                                self.hmm_policies[j] = self.hmm_policies[j + 1];
+                            }
+                            self.hmm_policy_count -= 1;
+                            self.hmm_policies[self.hmm_policy_count] = None;
+                        }
+                    } else {
+                        self.hmm_policies[i] = Some(changed);
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+                cursor = piece_end + 1;
+            } else {
+                let gap_end = if i < self.hmm_policy_count {
+                    let next = self.hmm_policies[i].map_or(end + 1, |piece| piece.start);
+                    core::cmp::min(end, next - 1)
+                } else {
+                    end
+                };
+                let mut policy = HmmPolicy::default_policy();
+                if mutate(&mut policy) && !policy.is_default() {
+                    if self.hmm_policy_count == HMM_POLICY_RANGES {
+                        return Err(status::NO_MEMORY);
+                    }
+                    for j in (i..self.hmm_policy_count).rev() {
+                        self.hmm_policies[j + 1] = self.hmm_policies[j];
+                    }
+                    self.hmm_policies[i] = Some(HmmPolicyRange {
+                        start: cursor,
+                        end: gap_end,
+                        policy,
+                    });
+                    self.hmm_policy_count += 1;
+                    i += 1;
+                }
+                cursor = gap_end + 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops the HMM policy of `[start, end]` (inclusive), as stock's `uvm_va_policy_clear` does for a region an
+    /// `MMU_NOTIFY_UNMAP` / `MMU_NOTIFY_CLEAR` invalidation unmaps ([OGKM 615] `uvm_va_policy.c:374-414`, called from
+    /// `uvm_va_block_munmap_region`, `uvm_va_block.c:9604`, on `hmm_invalidate`'s UNMAP/CLEAR, `uvm_hmm.c:502-503`):
+    /// a piece inside the span goes, a piece extending past one side is trimmed, and a piece spanning the whole span
+    /// is split in two, which needs a free piece slot; with a full table the piece keeps only its part before
+    /// `start` and its tail after `end` is forgotten, as stock's failed `uvm_va_policy_node_split` fallback does.
+    /// Allocates nothing: called from the MMU-notifier callback under `nv_rs_uvm_lock` (with `mmap_lock` held),
+    /// [`KernelFile::clear_hmm_policy`].
+    pub fn clear_hmm_policy(&mut self, start: u64, end: u64) {
+        if start > end {
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.hmm_policy_count {
+            let Some(piece) = self.hmm_policies[i] else {
+                i += 1;
+                continue;
+            };
+            if piece.start > end {
+                break;
+            }
+            if piece.end < start {
+                i += 1;
+                continue;
+            }
+            if piece.start >= start && piece.end <= end {
+                // wholly within the cleared span: drop it; the next piece shifts into this slot
+                for j in i..self.hmm_policy_count - 1 {
+                    self.hmm_policies[j] = self.hmm_policies[j + 1];
+                }
+                self.hmm_policy_count -= 1;
+                self.hmm_policies[self.hmm_policy_count] = None;
+                continue;
+            }
+            if piece.start < start && piece.end <= end {
+                // only its left part is cleared
+                let mut kept = piece;
+                kept.end = start - 1;
+                self.hmm_policies[i] = Some(kept);
+                i += 1;
+                continue;
+            }
+            if piece.start >= start && piece.end > end {
+                // only its tail is cleared
+                let mut kept = piece;
+                kept.start = end + 1;
+                self.hmm_policies[i] = Some(kept);
+                break;
+            }
+            // the span lies strictly inside the piece: split it, or keep the left part and forget the tail
+            if self.hmm_policy_count < HMM_POLICY_RANGES {
+                for j in (i + 1..=self.hmm_policy_count).rev() {
+                    self.hmm_policies[j] = self.hmm_policies[j - 1];
+                }
+                let mut left = piece;
+                left.end = start - 1;
+                self.hmm_policies[i] = Some(left);
+                self.hmm_policies[i + 1] = Some(HmmPolicyRange {
+                    start: end + 1,
+                    end: piece.end,
+                    policy: piece.policy,
+                });
+                self.hmm_policy_count += 1;
+            } else {
+                let mut kept = piece;
+                kept.end = start - 1;
+                self.hmm_policies[i] = Some(kept);
+            }
+            break;
+        }
+    }
+
+    /// Whether a GPU fault from `gpu` at `address` on a pageable page not resident on that GPU serves it by moving the
+    /// page to the GPU instead of mapping it in system memory: `block_select_processor_residency`'s outcome ([OGKM
+    /// 615] `uvm_va_block.c:11297-11434`) is the faulting GPU unless the HMM policy at the address keeps the page
+    /// where it is. With nvidia_rs's `accessible_from` (the CPU is accessible from every GPU, a GPU only from itself,
+    /// so a preferred location on another GPU is not accessible):
+    /// - preferred location the faulting GPU: the faulting GPU (`processor_id == preferred_location`);
+    /// - preferred location the CPU: the CPU (left in system memory, mapped there);
+    /// - accessed-by the faulting GPU and otherwise the page's current residency: in system memory it stays there;
+    /// - anything else (no preferred location, or a GPU that cannot be reached): the faulting GPU.
+    ///
+    /// A page resident on the faulting GPU itself stays there whatever the policy (the kernel side checks that first).
+    /// Read duplication outranks these in stock; HMM read duplication stores no policy in 615.71.09.
+    fn hmm_policy_migrates_to(&self, gpu: u8, address: u64) -> bool {
+        let policy = self.hmm_policy_at(address);
+        match policy.preferred_location {
+            Some(ProcessorId::Cpu) => false,
+            Some(ProcessorId::Gpu(id)) if id == gpu => true,
+            _ => !policy.is_accessed_by(ProcessorId::Gpu(gpu)),
+        }
+    }
+
+    /// The second half of `UVM_SET_PREFERRED_LOCATION`, `UVM_UNSET_PREFERRED_LOCATION`, `UVM_SET_ACCESSED_BY` and
+    /// `UVM_UNSET_ACCESSED_BY` over a `Cdmm` span ([OGKM 615] `uvm_policy.c:290-635`), after the kernel side checked
+    /// the VMAs under `mmap_lock` (`nv_rs_uvm_hmm_policy_api`): the target checks, the caller's mm check (preferred
+    /// location only: `current->mm != mm` -> `NV_ERR_NOT_SUPPORTED`), and the policy. `mm_same`: the caller's mm is
+    /// the VA space's mm. ATS (`NUMA`) is not modeled.
+    fn hmm_policy_range_ioctl(
+        &mut self,
+        environment: &Environment,
+        backend: &mut impl Backend,
+        command: u32,
+        base: u64,
+        length: u64,
+        proc_uuid: &[u8; 16],
+        cpu_nid: i32,
+        mm_same: bool,
+    ) -> NvStatus {
+        if self.policy_range_type(environment, base, length) != PolicyRangeType::Cdmm {
+            return status::INVALID_ADDRESS;
+        }
+        match command {
+            ioctl::UVM_SET_PREFERRED_LOCATION => {
+                let (location, nid) = if is_cpu_uuid(proc_uuid) {
+                    // uvm_policy.c:326-333: a node without memory, not possible, or a GPU's memory node is refused;
+                    // nvidia_rs models no NUMA nodes, so only the range is checked
+                    if cpu_nid < -1 {
+                        return status::INVALID_ARGUMENT;
+                    }
+                    (ProcessorId::Cpu, cpu_nid)
+                } else {
+                    let Some(gpu) = self.gpu_by_uuid(proc_uuid) else {
+                        return status::INVALID_DEVICE;
+                    };
+                    if !can_address(environment, &gpu.properties, base, length) {
+                        return status::OUT_OF_RANGE;
+                    }
+                    (ProcessorId::Gpu(gpu.properties.id), -1)
+                };
+                if !mm_same {
+                    return status::NOT_SUPPORTED;
+                }
+                let mut changed = false;
+                if let Err(st) = self.edit_hmm_policy(backend, base, length, |policy| {
+                    if policy.preferred_location == Some(location) && policy.preferred_nid == nid {
+                        return false;
+                    }
+                    policy.preferred_location = Some(location);
+                    policy.preferred_nid = nid;
+                    changed = true;
+                    true
+                }) {
+                    return st;
+                }
+                // uvm_va_block_set_preferred_location_locked -> preferred_location_unmap_remote_pages
+                // (uvm_policy.c:178-225): the preferred GPU's mappings of pages not resident on it go, so their next
+                // fault there migrates them. A preferred CPU has no such mappings in nvidia_rs.
+                if changed && let ProcessorId::Gpu(gpu) = location {
+                    backend.hmm_preferred_unmap(gpu, base, base + length - 1);
+                }
+                status::OK
+            }
+            ioctl::UVM_UNSET_PREFERRED_LOCATION => {
+                if !mm_same {
+                    return status::NOT_SUPPORTED;
+                }
+                if let Err(st) = self.edit_hmm_policy(backend, base, length, |policy| {
+                    if policy.preferred_location.is_none() && policy.preferred_nid == -1 {
+                        return false;
+                    }
+                    policy.preferred_location = None;
+                    policy.preferred_nid = -1;
+                    true
+                }) {
+                    return st;
+                }
+                status::OK
+            }
+            ioctl::UVM_SET_ACCESSED_BY | ioctl::UVM_UNSET_ACCESSED_BY => {
+                let set_bit = command == ioctl::UVM_SET_ACCESSED_BY;
+                let target = if is_cpu_uuid(proc_uuid) {
+                    ProcessorId::Cpu
+                } else {
+                    let Some(gpu) = self.gpu_by_uuid(proc_uuid) else {
+                        return status::INVALID_DEVICE;
+                    };
+                    if !can_address(environment, &gpu.properties, base, length) {
+                        return status::OUT_OF_RANGE;
+                    }
+                    ProcessorId::Gpu(gpu.properties.id)
+                };
+                if let Err(st) = self.edit_hmm_policy(backend, base, length, |policy| {
+                    if policy.is_accessed_by(target) == set_bit {
+                        return false;
+                    }
+                    policy.set_accessed_by(target, set_bit);
+                    true
+                }) {
+                    return st;
+                }
+                // stock's uvm_hmm_set_accessed_by also adds the processor's mappings of pages resident elsewhere then
+                // (uvm_va_block_set_accessed_by_locked, uvm_policy.c:439-461); here the processor's first fault after
+                // this takes them, with hmm_policy_migrates_to keeping the page where it is (SD-323)
+                status::OK
+            }
+            _ => status::INVALID_ADDRESS,
+        }
+    }
+
     /// `uvm_tools_get_processor_uuid_table_common` (`uvm_tools.c`): `table` (the whole user table,
     /// [`super::tools::uuid_table_bytes`]) zeroed, the CPU UUID at index 0 and each registered GPU's
     /// UUID at the index computed from its global UVM parent slot. V1 uses the parent ID and V2
@@ -4329,7 +4960,7 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         }
     }
 
-    /// `uvm_api_set_preferred_location` (`uvm_policy.c:322-454`).
+    /// `uvm_api_set_preferred_location` (`uvm_policy.c:290-395`).
     #[inline(never)]
     fn set_preferred_location(
         &mut self,
@@ -4341,8 +4972,36 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let length = get64(block, 8);
         let proc_uuid = uuid(block, 16);
         let cpu_nid = get32(block, 32) as i32;
-        if !self.is_managed_range(base, length) {
-            return status::INVALID_ADDRESS;
+        match self.policy_range_type(environment, base, length) {
+            PolicyRangeType::Invalid => return status::INVALID_ADDRESS,
+            PolicyRangeType::Cdmm => {
+                // Stock validates the VMAs before it looks up the target; the kernel side makes that check
+                // under mmap_lock and the deferred handler answers the target error after it, so no target
+                // error is returned from here. A target that fails its own checks reserves no table: its
+                // status is carried to the deferred handler, which answers it after the VMA check even if
+                // the target changed meanwhile (a GPU registered in between), so the table is never
+                // allocated later under the deferred handler's UVM lock and mmap_lock. A valid target's
+                // table is reserved now, under the RM API node lock on the ioctl path, rather than under
+                // those deferred locks (where a reclaim-capable allocation can wait on a returning GPU
+                // that needs them); its failed reservation is NO_MEMORY.
+                match self.check_pageable_policy_target(
+                    environment,
+                    base,
+                    length,
+                    &proc_uuid,
+                    cpu_nid,
+                ) {
+                    Err(st) => backend.defer_pageable_policy_refused(st.0),
+                    Ok(()) => {
+                        if !self.hmm_policies.allocate(backend, || None) {
+                            return status::NO_MEMORY;
+                        }
+                        backend.defer_pageable_policy();
+                    }
+                }
+                return status::OK;
+            }
+            PolicyRangeType::Managed => {}
         }
         let (loc, pref_nid) = if is_cpu_uuid(&proc_uuid) {
             if cpu_nid < -1 {
@@ -4375,13 +5034,23 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         status::OK
     }
 
-    /// `uvm_api_unset_preferred_location` (`uvm_policy.c:456-501`).
+    /// `uvm_api_unset_preferred_location` (`uvm_policy.c:397-454`).
     #[inline(never)]
-    fn unset_preferred_location(&mut self, backend: &mut impl Backend, block: &[u8]) -> NvStatus {
+    fn unset_preferred_location(
+        &mut self,
+        environment: &Environment,
+        backend: &mut impl Backend,
+        block: &[u8],
+    ) -> NvStatus {
         let base = get64(block, 0);
         let length = get64(block, 8);
-        if !self.is_managed_range(base, length) {
-            return status::INVALID_ADDRESS;
+        match self.policy_range_type(environment, base, length) {
+            PolicyRangeType::Invalid => return status::INVALID_ADDRESS,
+            PolicyRangeType::Cdmm => {
+                backend.defer_pageable_policy();
+                return status::OK;
+            }
+            PolicyRangeType::Managed => {}
         }
         let end = base + length - 1;
         if let Err(st) = self.split_managed_span(base, end, |p| {
@@ -4400,18 +5069,30 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         status::OK
     }
 
-    /// `uvm_api_enable_read_duplication` / `uvm_api_disable_read_duplication` (`uvm_policy.c:863-961`).
+    /// `uvm_api_enable_read_duplication` / `uvm_api_disable_read_duplication` (`uvm_policy.c:799-878`): `UVM`
+    /// managed ranges take the policy; a span no VA range covers is `UVM_API_RANGE_TYPE_CDMM` with pageable access
+    /// and the VA space's mm, and `read_duplication_set` hands it to `uvm_hmm_set_read_duplication`, which answers
+    /// `NV_OK` and stores nothing for HMM yet (615.71.09 `uvm_hmm.h:212-220`, TODO Bug 3660922) — the kernel side
+    /// checks the VMAs after the ioctl's locks. Anything else is `NV_ERR_INVALID_ADDRESS`.
     #[inline(never)]
     fn set_read_duplication(
         &mut self,
+        environment: &Environment,
         backend: &mut impl Backend,
         block: &[u8],
         enable: bool,
     ) -> NvStatus {
         let base = get64(block, 0);
         let length = get64(block, 8);
-        if !self.is_managed_range(base, length) {
+        if range_invalid(base, length, 0x1000) {
             return status::INVALID_ADDRESS;
+        }
+        if !self.is_managed_range(base, length) {
+            if !self.range_empty(base, length) || !self.pageable_mm(environment) {
+                return status::INVALID_ADDRESS;
+            }
+            backend.defer_pageable_read_duplication();
+            return status::OK;
         }
         let new_policy = if enable {
             ReadDuplicationPolicy::Enabled
@@ -4444,8 +5125,24 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         let base = get64(block, 0);
         let length = get64(block, 8);
         let proc_uuid = uuid(block, 16);
-        if !self.is_managed_range(base, length) {
-            return Ok(status::INVALID_ADDRESS);
+        match self.policy_range_type(environment, base, length) {
+            PolicyRangeType::Invalid => return Ok(status::INVALID_ADDRESS),
+            PolicyRangeType::Cdmm => {
+                // As in set_preferred_location: an invalid target reserves no table and its status is
+                // carried to the deferred handler, which answers it after the kernel side checked the
+                // VMAs; a valid target's failed table reservation (sets only) is NO_MEMORY.
+                match self.check_pageable_policy_target(environment, base, length, &proc_uuid, -1) {
+                    Err(st) => backend.defer_pageable_policy_refused(st.0),
+                    Ok(()) => {
+                        if set_bit && !self.hmm_policies.allocate(backend, || None) {
+                            return Ok(status::NO_MEMORY);
+                        }
+                        backend.defer_pageable_policy();
+                    }
+                }
+                return Ok(status::OK);
+            }
+            PolicyRangeType::Managed => {}
         }
         let (target, gpu_va_token) = if is_cpu_uuid(&proc_uuid) {
             (ProcessorId::Cpu, None)
@@ -4687,11 +5384,13 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
     fn free_tables(&mut self, backend: &mut impl Backend) {
         self.range_count = 0;
         self.map_count = 0;
+        self.hmm_policy_count = 0;
         self.ranges.free(backend);
         self.maps.free(backend);
         self.range_groups.free(backend);
         self.range_group_prevent_migration.free(backend);
         self.channels.free(backend);
+        self.hmm_policies.free(backend);
     }
 
     /// `uvm_va_space_destroy`.
@@ -4729,6 +5428,10 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             *map = core::hint::black_box(NO_MAP);
         }
         self.map_count = 0;
+        for piece in self.hmm_policies.iter_mut() {
+            *piece = None;
+        }
+        self.hmm_policy_count = 0;
         for word in self.enabled_peers.iter_mut() {
             *word = core::hint::black_box(0);
         }
@@ -5283,6 +5986,78 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         self.kind == 1 && self.va_space.pageable_migrations(environment)
     }
 
+    /// [`VaSpace::hmm_policy_at`]; the default policy for a file that is not a VA space.
+    pub fn hmm_policy_at(&self, address: u64) -> HmmPolicy {
+        if self.is_va_space() {
+            self.va_space.hmm_policy_at(address)
+        } else {
+            HmmPolicy::default_policy()
+        }
+    }
+
+    /// [`VaSpace::clear_hmm_policy`]: drops the pageable range policy over `[start, end]` (inclusive) after the
+    /// mm unmapped that range (`nv_rs_uvm_hmm_policy_mn_invalidate` in `kernel-open/nvidia/uvm_node.c`). A file that is
+    /// not a VA space has no policy.
+    pub fn clear_hmm_policy(&mut self, start: u64, end: u64) {
+        if self.is_va_space() {
+            self.va_space.clear_hmm_policy(start, end);
+        }
+    }
+
+    /// Whether the span is still a `Cdmm` one ([`VaSpace::policy_range_type`]): no VA range covers it and the VA
+    /// space has pageable memory access and its mm. The kernel side re-checks it under `mmap_lock` and
+    /// `nv_rs_uvm_lock` at the end of a deferred range ioctl, so the classification and the VMA check see one state
+    /// (`nv_rs_uvm_hmm_cdmm`): a range created after the ioctl's locks were dropped turns the answer into
+    /// `NV_ERR_INVALID_ADDRESS`.
+    pub fn hmm_cdmm_span(&self, environment: &Environment, base: u64, length: u64) -> bool {
+        self.is_va_space()
+            && self.va_space.policy_range_type(environment, base, length) == PolicyRangeType::Cdmm
+    }
+
+    /// [`VaSpace::hmm_policy_migrates_to`]; a file that is not a VA space has no policy, so a GPU fault from a GPU
+    /// that is not already resident migrates the page to it.
+    pub fn hmm_policy_migrates_to(&self, gpu: u8, address: u64) -> bool {
+        !self.is_va_space() || self.va_space.hmm_policy_migrates_to(gpu, address)
+    }
+
+    /// The range policy ioctls over pageable memory after the kernel side checked the VMAs (`Cdmm`), from the
+    /// parameter block the ioctl copied in: [`VaSpace::hmm_policy_range_ioctl`]. `command` is one of
+    /// `UVM_SET_PREFERRED_LOCATION`, `UVM_UNSET_PREFERRED_LOCATION`, `UVM_SET_ACCESSED_BY` or `UVM_UNSET_ACCESSED_BY`.
+    pub fn hmm_policy_range_ioctl(
+        &mut self,
+        environment: &Environment,
+        backend: &mut impl Backend,
+        command: u32,
+        block: &[u8],
+        mm_same: bool,
+    ) -> NvStatus {
+        if !self.is_va_space() || block.len() < 16 {
+            return status::INVALID_ADDRESS;
+        }
+        let base = get64(block, 0);
+        let length = get64(block, 8);
+        let (proc_uuid, cpu_nid) = match command {
+            ioctl::UVM_SET_PREFERRED_LOCATION if block.len() >= 36 => {
+                (uuid(block, 16), get32(block, 32) as i32)
+            }
+            ioctl::UVM_SET_ACCESSED_BY | ioctl::UVM_UNSET_ACCESSED_BY if block.len() >= 32 => {
+                (uuid(block, 16), -1)
+            }
+            ioctl::UVM_UNSET_PREFERRED_LOCATION => ([0u8; 16], -1),
+            _ => return status::INVALID_ADDRESS,
+        };
+        self.va_space.hmm_policy_range_ioctl(
+            environment,
+            backend,
+            command,
+            base,
+            length,
+            &proc_uuid,
+            cpu_nid,
+            mm_same,
+        )
+    }
+
     /// The mm's MMU notifier could not be registered: pageable access is off for this VA space from now on, in what it
     /// reports (`UVM_PAGEABLE_MEM_ACCESS`, `_ON_GPU`) and in what it services. Stock fails `UVM_INITIALIZE` there;
     /// here the registration runs after the ioctl, with no lock held.
@@ -5335,7 +6110,11 @@ impl<const R: usize, const C: usize> KernelFile<R, C> {
         command: u32,
         block: &mut [u8],
     ) -> Option<Result<Option<i32>, Unavailable>> {
-        if self.va_space.allocates_table(command) {
+        if self.va_space.allocates_table(command)
+            || self
+                .va_space
+                .hmm_policy_allocates_table(environment, command, block)
+        {
             return Some(Ok(None));
         }
         if !matches!(
@@ -5621,12 +6400,18 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
             ioctl::UVM_ENABLE_PEER_ACCESS => self.set_peer_access(block, true),
             ioctl::UVM_DISABLE_PEER_ACCESS => self.set_peer_access(block, false),
             // uvm_policy.c:66..961: uvm_api_range_type_check precedes processor lookup.
-            ioctl::UVM_ENABLE_READ_DUPLICATION => self.set_read_duplication(backend, block, true),
-            ioctl::UVM_DISABLE_READ_DUPLICATION => self.set_read_duplication(backend, block, false),
+            ioctl::UVM_ENABLE_READ_DUPLICATION => {
+                self.set_read_duplication(environment, backend, block, true)
+            }
+            ioctl::UVM_DISABLE_READ_DUPLICATION => {
+                self.set_read_duplication(environment, backend, block, false)
+            }
             ioctl::UVM_SET_PREFERRED_LOCATION => {
                 self.set_preferred_location(environment, backend, block)
             }
-            ioctl::UVM_UNSET_PREFERRED_LOCATION => self.unset_preferred_location(backend, block),
+            ioctl::UVM_UNSET_PREFERRED_LOCATION => {
+                self.unset_preferred_location(environment, backend, block)
+            }
             ioctl::UVM_SET_ACCESSED_BY => {
                 self.set_accessed_by(environment, backend, block, true)?
             }

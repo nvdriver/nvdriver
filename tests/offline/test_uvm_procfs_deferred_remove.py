@@ -492,7 +492,7 @@ static bool nv_rs_uvm_file_mm_enabled(const void *file) { (void)file; return fal
 /* only a UVM_INITIALIZE that binds an mm gets here */
 #define pr_warn_ratelimited(...) ((void)0)
 static bool nv_rs_uvm_file_pageable_access(const void *file) { (void)file; abort(); }
-static int nv_rs_hmm_register_mm(struct mm_struct *mm) { (void)mm; abort(); }
+static int nv_rs_hmm_register_mm(struct mm_struct *mm, struct mmu_notifier *mn) { (void)mm; (void)mn; abort(); }
 static void nv_rs_uvm_refuse_pageable(struct nv_rs_uvm_handle *handle) { (void)handle; abort(); }
 static struct file *fget(int fd) { (void)fd; return NULL; }
 static void fput(struct file *file) { (void)file; }
@@ -538,6 +538,19 @@ static int nv_rs_uvm_hmm_migrate_api(struct nv_rs_uvm_handle *handle, u8 *buf, s
                                      u64 serial)
 {
     (void)handle; (void)buf; (void)size; (void)to_gpu; (void)serial;
+    abort();
+}
+/* only for a pageable UVM_ENABLE/DISABLE_READ_DUPLICATION or a range policy ioctl, which this fixture's ioctl
+ * never defers */
+static int nv_rs_uvm_hmm_read_duplication_api(struct nv_rs_uvm_handle *handle, u8 *buf, size_t size)
+{
+    (void)handle; (void)buf; (void)size;
+    abort();
+}
+static int nv_rs_uvm_hmm_policy_api(struct nv_rs_uvm_handle *handle, u32 cmd, u8 *buf, size_t size,
+                                    u32 target_status)
+{
+    (void)handle; (void)cmd; (void)buf; (void)size; (void)target_status;
     abort();
 }
 static u64 nv_rs_uvm_hmm_migrate_serial(struct nv_rs_uvm_handle *handle, const u8 *buf, size_t size)
@@ -710,12 +723,16 @@ class DeferredRemoveTest(unittest.TestCase):
                 define(source, "NV_RS_UVM_MIGRATE"),
                 define(source, "NV_RS_UVM_PAGEABLE_MIGRATE_CPU"),
                 define(source, "NV_RS_UVM_PAGEABLE_MIGRATE_GPU"),
+                define(source, "NV_RS_UVM_PAGEABLE_READ_DUPLICATION"),
+                define(source, "NV_RS_UVM_PAGEABLE_POLICY"),
+                define(source, "NV_RS_UVM_PAGEABLE_POLICY_REFUSED"),
                 "struct rw_semaphore { int unused; };",
                 "struct list_head { struct list_head *next, *prev; };",
                 "typedef struct { int unused; } spinlock_t;",
                 "typedef struct { int unused; } wait_queue_head_t;",
                 "static void spin_lock(spinlock_t *lock) { (void)lock; }",
                 "static void spin_unlock(spinlock_t *lock) { (void)lock; }",
+                "struct mmu_notifier { int unused; };",
                 struct(source, "nv_rs_uvm_handle"),
                 IOCTL_FIXTURE,
                 function(source, "nv_rs_uvm_cmd_needs_rm_lock"),
