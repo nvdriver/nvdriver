@@ -265,6 +265,7 @@ struct nv_rs_pci {
     bool relaxed_ordering_was_enabled;
     bool relaxed_ordering_active;
     struct nv_rs_ro_pending *ro_pending_slot;
+    struct pci_saved_state *reset_state; /* nv_rs_pci_keep_state_for_reset() */
 #ifndef NV_RS_PCI_HOST_FIXTURE
     struct list_head live_node;
     struct list_head pm_holds;
@@ -688,6 +689,7 @@ static void nv_rs_pci_release(struct kref *ref)
                  p->devinit_dma_retained ? "Devinit" : "Retained");
     }
     pci_dev_put(p->pdev);
+    kfree(p->reset_state);
     kfree(p);
     if (pinned)
         module_put(THIS_MODULE);
@@ -1796,6 +1798,83 @@ int nv_rs_pci_save_state_master_disabled(struct pci_dev *pdev)
         error = -EIO;
     if (error)
         pdev->state_saved = false;
+    return error;
+}
+
+/* Keeps a copy of the PCI configuration for nv_rs_pci_restore_after_reset(). Probe takes it once the BARs have their
+ * final size and Relaxed Ordering is set. The state in `pdev` itself belongs to suspend and resume, and the PCI core
+ * does not save again while that is marked as saved. Bus Master is off in the copy, whatever the firmware left, so
+ * that a restore never allows DMA. */
+int nv_rs_pci_keep_state_for_reset(struct nv_rs_pci *p)
+{
+    struct pci_dev *pdev = p->pdev;
+    int error = pci_save_state(pdev);
+
+    if (!error) {
+        pdev->saved_config_space[PCI_COMMAND / 4] &= ~(u32)PCI_COMMAND_MASTER;
+        p->reset_state = pci_store_saved_state(pdev);
+        if (!p->reset_state)
+            error = -ENOMEM;
+    }
+    pdev->state_saved = false;
+    return error;
+}
+
+/* Whether the GPU decodes memory and has every memory BAR where the kernel put it. Memory decoding alone does not say
+ * that: a platform can turn it on again, or put BAR0 back, while other BARs are still empty. */
+static bool nv_rs_pci_decodes_bars(struct pci_dev *pdev)
+{
+    u16 command;
+    int bar;
+
+    if (pci_read_config_word(pdev, PCI_COMMAND, &command) || command == U16_MAX || !(command & PCI_COMMAND_MEMORY))
+        return false;
+    for (bar = 0; bar < PCI_STD_NUM_BARS; ++bar) {
+        unsigned long flags = pci_resource_flags(pdev, bar);
+        int where = PCI_BASE_ADDRESS_0 + 4 * bar;
+        u32 low, high = 0;
+
+        if (!(flags & IORESOURCE_MEM) || (flags & IORESOURCE_UNSET) || !pci_resource_len(pdev, bar))
+            continue;
+        if (pci_read_config_dword(pdev, where, &low))
+            return false;
+        /* A 64-bit BAR has the upper half of its address in the next register. */
+        if ((flags & IORESOURCE_MEM_64) && pci_read_config_dword(pdev, where + 4, &high))
+            return false;
+        if (((u64)high << 32 | (low & (u32)PCI_BASE_ADDRESS_MEM_MASK)) != pci_bus_address(pdev, bar))
+            return false;
+        if (flags & IORESOURCE_MEM_64)
+            ++bar;
+    }
+    return true;
+}
+
+/* Puts the PCI configuration back when a reset cleared it, with Bus Master off. The lease keeps memory decoding on, and
+ * a reset turns it off and clears the BARs; when decoding is on and the memory BARs are right, nothing is written.
+ * Returns 0 when the GPU decodes its memory BARs again. After an error no register may be read: the GPU does not
+ * answer, or nothing could be restored. The caller makes sure that the GPU does not sleep: this replaces the state that
+ * a suspend saved in `pdev`. */
+int nv_rs_pci_restore_after_reset(struct nv_rs_pci *p)
+{
+    u16 command;
+    int error = -ENODEV;
+
+    if (!p)
+        return -EINVAL;
+    mutex_lock(&p->access);
+    if (nv_rs_pci_is_removed(p) || pci_read_config_word(p->pdev, PCI_COMMAND, &command) || command == U16_MAX)
+        goto out;
+    error = 0;
+    if (nv_rs_pci_decodes_bars(p->pdev))
+        goto out;
+    error = p->reset_state ? pci_load_saved_state(p->pdev, p->reset_state) : -ENOENT;
+    if (error)
+        goto out;
+    pci_restore_state(p->pdev);
+    if (!nv_rs_pci_decodes_bars(p->pdev))
+        error = -EIO;
+out:
+    mutex_unlock(&p->access);
     return error;
 }
 
