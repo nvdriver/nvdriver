@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nvdriver_tune::calibrate::{
-    calibrate_gpus, reconcile_and_apply, reset_profiles, run_watch_loop, LinuxBackend, TuneBackend,
+    calibrate_gpus, reconcile_and_apply_filtered, reset_profiles, run_watch_loop, LinuxBackend,
+    TuneBackend,
 };
 use nvdriver_tune::gpu::normalize_bdf;
 use nvdriver_tune::profile::{ProfileStore, StateLock, DEFAULT_STATE_PATH};
@@ -33,7 +34,9 @@ fn print_usage() {
          \n\
          Environment:\n\
            NVDRIVER_AUTO_TUNE=0 Disable automatic tuning cleanly (no-op exit 0)\n\
-           NVDRIVER_TUNE_STATE  Default profile store path override"
+           NVDRIVER_TUNE_STATE  Default profile store path override\n\
+           NVDRIVER_TU102_CORE_MAX_MHZ  RTX 8000 maximum core offset (default 0)\n\
+           NVDRIVER_TU102_MEM_MAX_MHZ   RTX 8000 maximum memory offset (default 0)"
     );
 }
 
@@ -103,6 +106,14 @@ fn cmd_status(state_path: &Path) -> ExitCode {
         let busy = backend.is_gpu_busy(gpu);
         let prof = store.profiles.get(&gpu.id);
         let status = prof.map_or("unprofiled", |p| p.status.as_str());
+        if gpu.family == nvdriver_tune::gpu::GpuFamily::Tu102 {
+            let vf = prof.and_then(|p| p.vf.as_ref());
+            let [core, mem] = vf.map_or([0; 2], |v| v.mhz);
+            let [core_cap, mem_cap] = backend.vf_limits();
+            println!("{} id={} family=tu102 status={status} busy={busy} core_max_mhz={core_cap} mem_max_mhz={mem_cap} recorded_core_mhz={core} recorded_mem_mhz={mem} rollback_pending={}",
+                gpu.bdf, gpu.id, vf.is_some_and(|v| v.pending));
+            continue;
+        }
         let hbm_ndiv = prof.map_or(0, |p| p.hbm_ndiv);
         let gpc_ndiv = prof.map_or(0, |p| p.gpc_ndiv);
         let demotions = prof.map_or(0, |p| p.demotions);
@@ -246,7 +257,12 @@ fn main() -> ExitCode {
             };
             let mut backend = LinuxBackend::new(dry_run);
             let persist_path = (!dry_run).then_some(state_path.as_path());
-            match reconcile_and_apply(&mut backend, &mut store, persist_path) {
+            match reconcile_and_apply_filtered(
+                &mut backend,
+                &mut store,
+                persist_path,
+                filter_gpu.as_deref(),
+            ) {
                 Ok(rep) => {
                     eprintln!(
                         "nvdriver-tune: applied profiles for {} GPU(s) (reconciled {} crash breadcrumb(s))",

@@ -575,12 +575,18 @@ impl NvmlApi {
         })
     }
 
-    fn read_volatile_ecc(&self, bdf: &str) -> Option<EccSnapshot> {
+    fn device_by_bdf(&self, bdf: &str) -> Option<*mut c_void> {
         let c_bdf = CString::new(bdf).ok()?;
         let mut dev: *mut c_void = ptr::null_mut();
+        // SAFETY: The live NVML session owns the handle and both arguments are valid for the call.
         if unsafe { (self.dev_by_bus)(c_bdf.as_ptr(), &mut dev) } != 0 || dev.is_null() {
             return None;
         }
+        Some(dev)
+    }
+
+    fn read_volatile_ecc(&self, bdf: &str) -> Option<EccSnapshot> {
+        let dev = self.device_by_bdf(bdf)?;
         let mut sbe: c_ulonglong = 0;
         let mut dbe: c_ulonglong = 0;
         // NVML_MEMORY_ERROR_TYPE_CORRECTED = 0, UNCORRECTED = 1; NVML_VOLATILE_ECC = 0.
@@ -593,6 +599,98 @@ impl NvmlApi {
             corrected: (rc0 == 0).then_some(sbe),
             uncorrected: (rc1 == 0).then_some(dbe),
         })
+    }
+}
+
+type OffsetGet = unsafe extern "C" fn(*mut c_void, *mut c_int) -> c_int;
+type OffsetSet = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type OffsetRange = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int;
+type DeviceString = unsafe extern "C" fn(*mut c_void, *mut c_char, c_uint) -> c_int;
+
+pub(crate) struct VfDevice {
+    _api: NvmlApi,
+    dev: *mut c_void,
+    get: [OffsetGet; 2],
+    set: [OffsetSet; 2],
+    range: [OffsetRange; 2],
+    vbios: String,
+}
+
+impl VfDevice {
+    pub fn open(gpu: &crate::gpu::DiscoveredGpu) -> Option<Self> {
+        let api = NvmlApi::open()?;
+        let dev = api.device_by_bdf(&gpu.bdf)?;
+        let lib = &api._lib;
+        let string = |function: DeviceString| {
+            let mut buf = [0u8; 96];
+            // SAFETY: NVML receives a live handle and a buffer of exactly the advertised size.
+            if unsafe { function(dev, buf.as_mut_ptr().cast(), buf.len() as c_uint) } != 0 {
+                return None;
+            }
+            std::ffi::CStr::from_bytes_until_nul(&buf)
+                .ok()?
+                .to_str()
+                .ok()
+                .map(str::to_owned)
+        };
+        // SAFETY: Signatures follow nvml.h's legacy VF API. All symbols and the device
+        // remain valid until the owning NvmlApi is dropped.
+        unsafe {
+            let uuid = string(lib.load_sym(b"nvmlDeviceGetUUID\0")?)?;
+            if !uuid.eq_ignore_ascii_case(gpu.uuid.as_deref()?) || uuid.len() != 40 {
+                return None;
+            }
+            let vbios = string(lib.load_sym(b"nvmlDeviceGetVbiosVersion\0")?)?;
+            if vbios.is_empty() || !vbios.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.') {
+                return None;
+            }
+            Some(Self {
+                dev,
+                vbios,
+                get: [
+                    lib.load_sym(b"nvmlDeviceGetGpcClkVfOffset\0")?,
+                    lib.load_sym(b"nvmlDeviceGetMemClkVfOffset\0")?,
+                ],
+                set: [
+                    lib.load_sym(b"nvmlDeviceSetGpcClkVfOffset\0")?,
+                    lib.load_sym(b"nvmlDeviceSetMemClkVfOffset\0")?,
+                ],
+                range: [
+                    lib.load_sym(b"nvmlDeviceGetGpcClkMinMaxVfOffset\0")?,
+                    lib.load_sym(b"nvmlDeviceGetMemClkMinMaxVfOffset\0")?,
+                ],
+                _api: api,
+            })
+        }
+    }
+}
+
+impl crate::turing::VfControl for VfDevice {
+    fn vbios(&self) -> &str {
+        &self.vbios
+    }
+
+    fn current(&self, domain: usize) -> Option<i32> {
+        let mut value = 0;
+        // SAFETY: The device and writable int outlive this getter call.
+        (unsafe { (self.get[domain])(self.dev, &mut value) } == 0).then_some(value)
+    }
+
+    fn bounds(&self, domain: usize) -> Option<(i32, i32)> {
+        let (mut min, mut max) = (0, 0);
+        // SAFETY: Both output integers are distinct and valid for the duration of the call.
+        (unsafe { (self.range[domain])(self.dev, &mut min, &mut max) } == 0).then_some((min, max))
+    }
+
+    fn write(&self, domain: usize, mhz: u16) -> std::io::Result<()> {
+        // SAFETY: The handle belongs to the retained NVML session; nvml.h takes a signed int.
+        let rc = unsafe { (self.set[domain])(self.dev, i32::from(mhz)) };
+        if rc != 0 {
+            return Err(std::io::Error::other(format!(
+                "NVML VF offset setter failed: {rc}"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -917,13 +1015,43 @@ fn check_ecc_delta(
     })
 }
 
-/// Runs the HBM streaming write+verify probe on `bdf` for `duration` (e.g. 1.5 s), verifying
-/// that live `read_mem_clock_mhz()` matches `expected_mhz` within `clock_tol_mhz`.
+/// A VF offset shifts a boost curve, not an absolute frequency. Record a fresh
+/// active clock for comparison to the same card's stock run.
+pub enum ClockGoal<'a> {
+    Fixed { mhz: f32, tolerance: f32 },
+    Boost(&'a mut u32),
+}
+
+impl ClockGoal<'_> {
+    fn matches(&self, clock: u32) -> bool {
+        match self {
+            Self::Fixed { mhz, tolerance } => (clock as f32 - mhz).abs() <= *tolerance,
+            Self::Boost(_) => clock > 0,
+        }
+    }
+
+    fn observe_clock(&mut self, clock: u32) {
+        if let Self::Boost(peak) = self {
+            **peak = (**peak).max(clock);
+        }
+    }
+
+    fn missed(&self, observed_mhz: Option<u32>) -> ProbeOutcome {
+        ProbeOutcome::ClockNotApplied {
+            requested_mhz: match self {
+                Self::Fixed { mhz, .. } => *mhz,
+                Self::Boost(_) => 0.0,
+            },
+            observed_mhz,
+        }
+    }
+}
+
+/// Streaming memory write+verify with in-flight and final clock evidence.
 pub fn run_hbm_probe<FBusy, FFault, FClk>(
     bdf: &str,
     duration: Duration,
-    expected_mhz: f32,
-    clock_tol_mhz: f32,
+    mut goal: ClockGoal<'_>,
     mut is_busy: FBusy,
     mut check_fault: FFault,
     mut read_mem_clock_mhz: FClk,
@@ -1027,8 +1155,11 @@ where
             &mut read_mem_clock_mhz,
             &mut |clk| {
                 last_slice_clock_mhz = Some(clk);
-                if (clk as f32 - expected_mhz).abs() <= clock_tol_mhz {
+                if goal.matches(clk) {
                     slice_clock_matched = true;
+                    if start.elapsed() >= Duration::from_secs(1) {
+                        goal.observe_clock(clk);
+                    }
                 }
             },
         ) {
@@ -1065,13 +1196,9 @@ where
     // post-verification read (never let a post-work read satisfy the slice check or reuse a
     // stale reading if the final read fails).
     let final_clock_mhz = read_mem_clock_mhz();
-    let final_matches =
-        final_clock_mhz.is_some_and(|c| (c as f32 - expected_mhz).abs() <= clock_tol_mhz);
+    let final_matches = final_clock_mhz.is_some_and(|c| goal.matches(c));
     if !slice_clock_matched || !final_matches {
-        return ProbeOutcome::ClockNotApplied {
-            requested_mhz: expected_mhz,
-            observed_mhz: final_clock_mhz.or(last_slice_clock_mhz),
-        };
+        return goal.missed(final_clock_mhz.or(last_slice_clock_mhz));
     }
     let secs = start.elapsed().as_secs_f64().max(1e-6);
     let gbps = (total_bytes as f64 / 1e9 / secs) as f32;
@@ -1079,12 +1206,11 @@ where
 }
 
 /// Runs the SM local-register-file + FMA stress probe on `bdf` for `duration` (e.g. 2.0 s),
-/// verifying that active `read_gpc_clock_mhz()` matches `expected_mhz` within `clock_tol_mhz`.
+/// verifying the peak active clock after the hwmon refresh window.
 pub fn run_sm_probe<FBusy, FFault, FClk>(
     bdf: &str,
     duration: Duration,
-    expected_mhz: f32,
-    clock_tol_mhz: f32,
+    mut goal: ClockGoal<'_>,
     mut is_busy: FBusy,
     mut check_fault: FFault,
     mut read_gpc_clock_mhz: FClk,
@@ -1249,12 +1375,10 @@ where
     if is_busy() {
         return ProbeOutcome::YieldedBusy;
     }
-    if peak_gpc_mhz.is_none_or(|c| (c as f32 - expected_mhz).abs() > clock_tol_mhz) {
-        return ProbeOutcome::ClockNotApplied {
-            requested_mhz: expected_mhz,
-            observed_mhz: peak_gpc_mhz,
-        };
-    }
+    let Some(peak) = peak_gpc_mhz.filter(|&c| goal.matches(c)) else {
+        return goal.missed(peak_gpc_mhz);
+    };
+    goal.observe_clock(peak);
     let secs = start.elapsed().as_secs_f64().max(1e-6);
     let gflops = (total_flops / 1e9 / secs) as f32;
     ProbeOutcome::Passed { metric: gflops }

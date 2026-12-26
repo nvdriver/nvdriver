@@ -101,6 +101,9 @@ pub struct SaveAtomicError {
 #[derive(Clone, Debug, PartialEq)]
 pub struct GpuProfile {
     pub id: String,
+    /// TU102 VF offsets in NVML MHz, never NDIV. A pending pair must be undone,
+    /// not replayed, after an interrupted write or probe.
+    pub vf: Option<VfProfile>,
     pub family: GpuFamily,
     pub pci_device: u16,
     pub last_bdf: String,
@@ -148,10 +151,18 @@ pub struct GpuProfile {
     pub updated_epoch: u64,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct VfProfile {
+    pub vbios: String,
+    pub mhz: [u16; 2],
+    pub pending: bool,
+}
+
 impl GpuProfile {
     pub fn new_for_gpu(gpu: &DiscoveredGpu) -> Self {
         Self {
             id: gpu.id.clone(),
+            vf: None,
             family: gpu.family,
             pci_device: gpu.pci_device,
             last_bdf: gpu.bdf.clone(),
@@ -717,6 +728,7 @@ impl ProfileStore {
                     .entry(id.clone())
                     .or_insert_with(|| GpuProfile {
                         id: id.clone(),
+                        vf: None,
                         family: GpuFamily::Other,
                         pci_device: 0,
                         last_bdf: String::new(),
@@ -901,6 +913,26 @@ impl ProfileStore {
                 .and_then(|id| store.profiles.get_mut(id))
                 .expect("section inserted above");
             match key {
+                "tu102_vf_mhz" => {
+                    let fields: Vec<_> = val.split_whitespace().collect();
+                    let [vbios, core, memory, pending] = fields.as_slice() else {
+                        return Err(parse_err(line_no, "invalid TU102 VF record"));
+                    };
+                    if prof.vf.is_some()
+                        || !vbios.bytes().all(|b| b.is_ascii_hexdigit() || b == b'.')
+                    {
+                        return Err(parse_err(line_no, "duplicate or invalid TU102 VF record"));
+                    }
+                    let mhz = |s: &str| {
+                        s.parse()
+                            .map_err(|_| parse_err(line_no, "invalid VF offset"))
+                    };
+                    prof.vf = Some(VfProfile {
+                        vbios: vbios.to_string(),
+                        mhz: [mhz(core)?, mhz(memory)?],
+                        pending: parse_bool_field(pending, line_no, key)?,
+                    });
+                }
                 "family" => {
                     prof.family = GpuFamily::try_parse(val)
                         .ok_or_else(|| parse_err(line_no, format!("invalid family: {val:?}")))?;
@@ -1059,6 +1091,20 @@ impl ProfileStore {
         for prof in store.profiles.values_mut() {
             let has_domain = prof.testing_domain != ClockDomain::None;
             let has_ndiv = prof.testing_ndiv != 0;
+            if prof.vf.as_ref().is_some_and(|vf| {
+                prof.family != GpuFamily::Tu102
+                    || prof.pci_device != 0x1e30
+                    || vf.mhz == [0, 0]
+                    || prof.uuid.is_none()
+                    || (!vf.pending && prof.status != ProfileStatus::Calibrated)
+            }) || (prof.family == GpuFamily::Tu102
+                && (has_domain || has_ndiv || prof.hbm_ndiv != 0 || prof.gpc_ndiv != 0))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incompatible VF and NDIV profile",
+                ));
+            }
             if has_domain != has_ndiv {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1166,6 +1212,12 @@ impl ProfileStore {
                 out.push_str(&format!("uuid = {u}\n"));
             }
             out.push_str(&format!("status = {}\n", status.as_str()));
+            if let Some(vf) = &p.vf {
+                out.push_str(&format!(
+                    "tu102_vf_mhz = {} {} {} {}\n",
+                    vf.vbios, vf.mhz[0], vf.mhz[1], vf.pending
+                ));
+            }
             out.push_str(&format!("hbm_ndiv = {}\n", p.hbm_ndiv));
             out.push_str(&format!("hbm_min_bad_ndiv = {}\n", p.hbm_min_bad_ndiv));
             out.push_str(&format!("gpc_ndiv = {}\n", p.gpc_ndiv));

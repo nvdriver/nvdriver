@@ -12,11 +12,25 @@ pub enum GpuFamily {
     Gp100,
     /// GA100 (A100 / CMP 170HX).
     Ga100,
+    /// Quadro RTX 8000, identified by PCI device and subsystem together.
+    Tu102,
     /// Any other NVIDIA GPU bound to `nvidia_rs` (inventoried without clock overrides).
     Other,
 }
 
 impl GpuFamily {
+    fn from_board(device: u16, vendor: Option<u16>, subsystem: Option<u16>) -> Self {
+        // 1e30 alone also identifies the RTX 6000 (hardware/generated.rs).
+        if device == 0x1e30
+            && matches!(vendor, Some(0x10de | 0x1028 | 0x103c))
+            && subsystem == Some(0x129e)
+        {
+            Self::Tu102
+        } else {
+            Self::from_pci_device(device)
+        }
+    }
+
     /// Classifies an NVIDIA PCI device ID into its tuning family.
     pub const fn from_pci_device(device_id: u16) -> Self {
         match device_id {
@@ -32,6 +46,7 @@ impl GpuFamily {
             Self::Gv100 => "gv100",
             Self::Gp100 => "gp100",
             Self::Ga100 => "ga100",
+            Self::Tu102 => "tu102",
             Self::Other => "other",
         }
     }
@@ -41,6 +56,7 @@ impl GpuFamily {
             "gv100" => Some(Self::Gv100),
             "gp100" => Some(Self::Gp100),
             "ga100" => Some(Self::Ga100),
+            "tu102" => Some(Self::Tu102),
             "other" => Some(Self::Other),
             _ => None,
         }
@@ -50,11 +66,9 @@ impl GpuFamily {
         Self::try_parse(s).unwrap_or(Self::Other)
     }
 
-    /// True if the kernel exposes a live-applied clock control AND live clock readback path
-    /// suitable for runtime calibration. GP100 and GA100 only consume `*_hbm_ndiv_map` at
-    /// bring-up, so they remain inventory-only for calibration until live apply + readback exist.
+    /// TU102 additionally requires operator ceilings and live NVML capability checks.
     pub const fn supports_live_calibration(self) -> bool {
-        matches!(self, Self::Gv100)
+        matches!(self, Self::Gv100 | Self::Tu102)
     }
 
     /// Descending HBM2/HBM2e NDIV ladder (highest unlock -> stock baseline).
@@ -64,7 +78,7 @@ impl GpuFamily {
             Self::Gv100 => &[82, 78, 74, 70, 67, 65],
             Self::Gp100 => &[66, 62, 58, 55, 53],
             Self::Ga100 => &[80, 76, 72, 70, 67, 64],
-            Self::Other => &[],
+            Self::Tu102 | Self::Other => &[],
         }
     }
 
@@ -74,7 +88,7 @@ impl GpuFamily {
             Self::Gv100 => 65,
             Self::Gp100 => 53,
             Self::Ga100 => 64,
-            Self::Other => 0,
+            Self::Tu102 | Self::Other => 0,
         }
     }
 
@@ -84,7 +98,7 @@ impl GpuFamily {
             Self::Gv100 => Some("v100_hbm_ndiv_map"),
             Self::Gp100 => Some("p100_hbm_ndiv_map"),
             Self::Ga100 => Some("ga100_hbm_ndiv_map"),
-            Self::Other => None,
+            Self::Tu102 | Self::Other => None,
         }
     }
 
@@ -94,7 +108,7 @@ impl GpuFamily {
             Self::Gv100 => Some("v100_hbm_ndiv"),
             Self::Gp100 => Some("p100_hbm_ndiv"),
             Self::Ga100 => Some("ga100_hbm_ndiv"),
-            Self::Other => None,
+            Self::Tu102 | Self::Other => None,
         }
     }
 
@@ -130,7 +144,7 @@ impl GpuFamily {
         match self {
             Self::Gv100 | Self::Gp100 => (ndiv as f32) * 13.5,
             Self::Ga100 => (ndiv as f32) * 27.0,
-            Self::Other => 0.0,
+            Self::Tu102 | Self::Other => 0.0,
         }
     }
 
@@ -211,6 +225,27 @@ pub struct DiscoveredGpu {
 }
 
 impl DiscoveredGpu {
+    pub(crate) fn has_board_uuid(&self) -> bool {
+        let Some(uuid) = self.uuid.as_deref().and_then(|s| s.strip_prefix("GPU-")) else {
+            return false;
+        };
+        // rmapi_node.c synthesizes the first UUID word from the PCI ID until GSP
+        // publishes the real UUID. That identifier cannot distinguish slot swaps.
+        let fallback = ((u32::from(self.pci_device) << 16 | 0x10de) ^ 0x5631_3030).swap_bytes();
+        uuid.len() == 36
+            && !uuid
+                .to_ascii_lowercase()
+                .starts_with(&format!("{fallback:08x}-"))
+            && uuid.bytes().enumerate().all(|(i, b)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    b == b'-'
+                } else {
+                    b.is_ascii_hexdigit()
+                }
+            })
+            && uuid.bytes().any(|b| b != b'0' && b != b'-')
+    }
+
     /// True when the card exposes a hardware-bound identity (PCIe DSN or GPU UUID) rather than
     /// falling back to its PCIe slot (`bdf:...`), so saved silicon ceilings can safely follow the
     /// physical card across reboots and slot swaps.
@@ -380,7 +415,11 @@ pub fn discover_gpus_in(sys_pci_root: &Path, proc_gpus_root: &Path) -> Vec<Disco
             uuid,
             minor,
             pci_device,
-            family: GpuFamily::from_pci_device(pci_device),
+            family: GpuFamily::from_board(
+                pci_device,
+                read_hex_u16(&dir.join("subsystem_vendor")),
+                read_hex_u16(&dir.join("subsystem_device")),
+            ),
         });
     }
     out.sort_by(|a, b| a.bdf.cmp(&b.bdf));
@@ -419,6 +458,21 @@ pub fn read_hwmon_sample(sys_pci_root: &Path, bdf: &str) -> HwmonSample {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtx8000_requires_the_board_id_and_never_uses_hbm_maps() {
+        let family = GpuFamily::from_board(0x1e30, Some(0x10de), Some(0x129e));
+        assert_eq!(family, GpuFamily::Tu102);
+        assert!(family.hbm_map_param().is_none() && family.gpc_map_param().is_none());
+        assert_eq!(
+            GpuFamily::from_board(0x1e30, Some(0x10de), None),
+            GpuFamily::Other
+        );
+        assert_eq!(
+            GpuFamily::from_board(0x1e30, Some(0x10de), Some(0x1325)),
+            GpuFamily::Other
+        );
+    }
 
     #[test]
     fn parse_pcie_dsn_walks_ext_cap_chain() {
