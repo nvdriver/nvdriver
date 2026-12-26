@@ -6898,6 +6898,10 @@ fn ce_caps_of_gpu(
     let Some(table) = table else {
         return status::INVALID_ARGUMENT;
     };
+    // Without a valid engine map every engine type gets the answer of 0x20802a0a, also one that is no copy engine.
+    if gpu.gp104_topology.is_none() && gpu.ce == CeState::Invalidated {
+        return status::INVALID_STATE;
+    }
     // Stock knows a copy engine by two numbers: NV2080_ENGINE_TYPE_COPY0 to COPY9, and COMP_DECOMP_COPY0 and on.
     let instance = match engine {
         9..=18 => engine - 9,
@@ -17159,6 +17163,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_CE_ALL_CAPS => ce_all_caps_of_gpu(&mut *self.os, entry.gpu_id, gpu, params),
             // One copy engine of CE_GET_ALL_CAPS. The first form has the table at a pointer: { ceEngineType,
             // capsTblSize, capsTbl }.
+            CMD_CE_CAPS_V2 if params.len() < 8 => status::INVALID_PARAM_STRUCT,
             CMD_CE_CAPS | CMD_CE_CAPS_V2 => {
                 let engine = get(params, 0);
                 let table = if method.id == CMD_CE_CAPS_V2 {
