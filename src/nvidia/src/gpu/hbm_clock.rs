@@ -1320,7 +1320,17 @@ impl HbmSession {
         target_ndiv: u8,
         delay_us: impl FnMut(u32),
     ) -> HbmUnlockStatus {
-        self.step_to_guarded(io, target_ndiv, |_, _| true, delay_us)
+        self.step_with_backoff(io, target_ndiv, self.backoff, delay_us)
+    }
+
+    fn step_with_backoff(
+        &mut self,
+        io: &mut impl RegisterIo,
+        target_ndiv: u8,
+        saved_backoff: HbmAutoBackoff,
+        delay_us: impl FnMut(u32),
+    ) -> HbmUnlockStatus {
+        self.step_to_guarded(io, target_ndiv, saved_backoff, |_, _| true, delay_us)
             .map_or(HbmUnlockStatus::Skipped, |(st, _)| st)
     }
 
@@ -1330,6 +1340,7 @@ impl HbmSession {
         &mut self,
         io: &mut R,
         target_ndiv: u8,
+        saved_backoff: HbmAutoBackoff,
         pre_write_ok: impl FnMut(&mut R, HbmWritePhase) -> bool,
         mut delay_us: impl FnMut(u32),
     ) -> Option<(HbmUnlockStatus, Option<HbmCoeff>)> {
@@ -1394,7 +1405,13 @@ impl HbmSession {
                 self.state = HbmSessionState::ClockUnknown;
                 self.current_khz = 0;
             }
-            HbmUnlockStatus::Skipped => {}
+            HbmUnlockStatus::Skipped => {
+                // Consume the observed request without committing its tentative clock or backoff.
+                self.backoff = HbmAutoBackoff {
+                    user_ndiv: self.backoff.user_ndiv,
+                    ..saved_backoff
+                };
+            }
         }
         let queued_rollback = if self.state == HbmSessionState::ClockUnknown {
             deferred_rollback
@@ -1474,8 +1491,9 @@ impl HbmSession {
         if self.write_inhibited() {
             return None;
         }
+        let saved_backoff = self.backoff;
         let next = self.backoff.on_instability(self.backoff_baseline_ndiv())?;
-        Some(self.step_to(io, next, delay_us))
+        Some(self.step_with_backoff(io, next, saved_backoff, delay_us))
     }
 
     /// Polls `v100_hbm_ndiv` when no explicit sysfs write generation change occurred.
@@ -1504,8 +1522,9 @@ impl HbmSession {
             return None;
         }
         let target = effective_user_target_ndiv(requested_ndiv, self.baseline_or_stock_ndiv());
+        let saved_backoff = self.backoff;
         let target = self.backoff.apply_user_target(requested_ndiv, target)?;
-        Some(self.step_to(io, target, delay_us))
+        Some(self.step_with_backoff(io, target, saved_backoff, delay_us))
     }
 
     /// Restores the verified baseline HBM2 PLL coefficient on teardown and verifies readback.
@@ -1604,6 +1623,7 @@ pub struct HbmDeferredStep {
     /// to a different effective NDIV occurs.
     pub suppressed_effective_ndiv: Option<u8>,
     pub pending_backoff: bool,
+    refused_backoff_ndiv: Option<u8>,
     pub pending_backoff_reasons: u32,
     /// Consecutive busy 1 Hz ticks spent waiting for organic idle while `pending_backoff`
     /// is queued (#1538).
@@ -1697,6 +1717,7 @@ impl HbmDeferredStep {
             pending_user_explicit: false,
             suppressed_effective_ndiv: None,
             pending_backoff: false,
+            refused_backoff_ndiv: None,
             pending_backoff_reasons: 0,
             pending_backoff_ticks: 0,
             dbe_urgent: false,
@@ -1904,6 +1925,9 @@ impl HbmDeferredStep {
                 self.pending_user_explicit = false;
             }
         }
+        if self.refused_backoff_ndiv == Some(session.backoff.active_ndiv) {
+            return;
+        }
         if !self.pending_backoff {
             self.pending_backoff_ticks = 0;
         }
@@ -2034,8 +2058,11 @@ impl HbmDeferredStep {
             session.backoff.user_ndiv = ndiv;
             session.backoff.ceiling_ndiv = target;
             session.backoff.active_ndiv = target;
-            match session.step_to_guarded(io, target, pre_write_ok, delay_us) {
+            match session.step_to_guarded(io, target, saved_backoff, pre_write_ok, delay_us) {
                 Some((status, deferred_rollback)) => {
+                    if status != HbmUnlockStatus::Skipped {
+                        self.refused_backoff_ndiv = None;
+                    }
                     if let Some(rb) = deferred_rollback {
                         self.pending_rollback = Some(rb);
                         self.pending_rollback_retries = 0;
@@ -2086,8 +2113,10 @@ impl HbmDeferredStep {
                 self.dbe_urgent = false;
                 return None;
             };
-            match session.step_to_guarded(io, next, pre_write_ok, delay_us) {
+            match session.step_to_guarded(io, next, saved_backoff, pre_write_ok, delay_us) {
                 Some((status, deferred_rollback)) => {
+                    self.refused_backoff_ndiv =
+                        (status == HbmUnlockStatus::Skipped).then_some(saved_backoff.active_ndiv);
                     if let Some(rb) = deferred_rollback {
                         self.pending_rollback = Some(rb);
                         self.pending_rollback_retries = 0;
@@ -4166,9 +4195,7 @@ pub(crate) mod tests {
         assert_eq!(sess.outcome(st), HbmOutcome::NonStockPll);
         assert_eq!(sess.survey_fault, None);
 
-        // A refused baseline restoration (`v100_hbm_ndiv = 0` after a rejected request) is
-        // reported as the refusal, not as Disabled: start at MDIV 3 / NDIV 65, request 80
-        // (rejected, but it moves the active NDIV), then 0 (restore to 65, also rejected).
+        // A refused raise leaves the active divider at baseline, so a zero request is a no-op.
         let mut gpu = MockGv100::new(65);
         gpu.coeff = [0x0001_4103; FBPA_COUNT];
         let (mut sess, st) = HbmSession::begin(&mut gpu, 0, |_| {});
@@ -4178,12 +4205,7 @@ pub(crate) mod tests {
             .expect("step attempted");
         assert_eq!(st, HbmUnlockStatus::Skipped);
         assert_eq!(sess.outcome(st), HbmOutcome::NonStockPll);
-        let st = sess
-            .on_user_write(&mut gpu, 0, |_| {})
-            .expect("baseline restoration attempted");
-        assert_eq!(st, HbmUnlockStatus::Skipped);
-        assert_eq!(sess.target_ndiv, 65);
-        assert_eq!(sess.outcome(st), HbmOutcome::NonStockPll);
+        assert_eq!(sess.on_user_write(&mut gpu, 0, |_| {}), None);
         assert_eq!(gpu.writes, 0);
     }
 
@@ -5573,32 +5595,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn v100s_factory_clock_needs_no_ecc_backoff() {
-        for reason in [HbmBackoffReason::EccSbe, HbmBackoffReason::EccDbe] {
-            let mut io = MockGv100::new(82);
+    fn v100s_backoff_at_factory_or_refused_pll_keeps_the_verified_clock() {
+        use HbmBackoffReason::{EccDbe, EccSbe};
+        for (ndiv, reason) in [(82, EccSbe), (82, EccDbe), (84, EccDbe), (78, EccDbe)] {
+            let mut io = MockGv100::new(ndiv);
+            if ndiv == 78 {
+                io.coeff = [0x0001_4e03; FBPA_COUNT];
+            }
             let (mut session, _) = HbmSession::begin(&mut io, 0, |_| {});
-            session.set_backoff_device_id(Some(0x1df6));
+            session.set_backoff_device_id((ndiv != 78).then_some(0x1df6));
+            let before = session.backoff;
+            let refusal = (ndiv != 82).then_some(HbmOutcome::NonStockPll);
+            let direct = session.on_instability(&mut io, |_| {});
+            assert_eq!(direct.map(|st| session.outcome(st)), refusal);
+            assert_eq!(session.backoff, before);
             let mut deferred = HbmDeferredStep::new();
             deferred.record_instability(&mut session, reason.bit());
             for _ in 0..MAX_SBE_DEFER_TICKS {
                 deferred.observe_busy_tick();
             }
-            assert!(!deferred.needs_active_quiesce(&session), "{reason:?}");
-            assert!(deferred
-                .poll_and_apply_quiesced(&mut session, &mut io, true, |_, _| true, |_| {})
-                .is_none());
+            assert_eq!(deferred.needs_active_quiesce(&session), refusal.is_some());
+            let out = deferred.poll_and_apply(&mut session, &mut io, true, |_| {});
+            assert_eq!(out.map(|out| session.outcome(out.status)), refusal);
+            assert_eq!(session.backoff, before);
             assert_eq!(io.writes, 0);
-            assert_eq!(session.current_khz, 1_107_000);
+            if ndiv == 78 {
+                assert!(deferred.record_user_write(82, &mut session));
+            }
+            deferred.record_instability(&mut session, reason.bit());
+            assert!(!deferred.has_pending_hw_step(&session));
         }
-    }
-
-    #[test]
-    fn v100s_backoff_floor_does_not_exceed_its_factory_maximum() {
-        let mut io = MockGv100::new(84);
-        let (mut session, _) = HbmSession::begin(&mut io, 0, |_| {});
-        session.set_backoff_device_id(Some(0x1df6));
-        assert_eq!(session.baseline_or_stock_ndiv(), 84);
-        assert_eq!(session.backoff_baseline_ndiv(), 82);
     }
 
     #[test]
