@@ -4334,18 +4334,14 @@ fn decoded_policy(
     storage.as_ref().map(|storage| unsafe { storage.pointer.cast().as_ref() })
 }
 
-/// Whether a read failed, for the table or for what other tables add to it.
+/// How much a read got: 0 nothing, 1 an image without policies (it also reads without an error), 2 policies without
+/// what other tables add to them, 3 everything.
 #[cfg(not(nv_rs_edu_guest))]
-fn thermal_policy_unread(storage: &Option<crate::nvdec_bringup::Storage>) -> bool {
-    decoded_policy(storage).is_none_or(|policy| policy.board_unread)
-}
-
-/// Whether a read may take the place of a table that is there already: it got everything, and policies. An image
-/// without the table also reads without an error.
-#[cfg(not(nv_rs_edu_guest))]
-fn thermal_policy_replaces(storage: &Option<crate::nvdec_bringup::Storage>) -> bool {
-    !thermal_policy_unread(storage)
-        && decoded_policy(storage).is_some_and(|policy| policy.policy_mask != 0)
+fn thermal_policy_rank(storage: &Option<crate::nvdec_bringup::Storage>) -> u8 {
+    decoded_policy(storage).map_or(0, |policy| match policy.policy_mask {
+        0 => 1,
+        _ => 3 - u8::from(policy.board_unread),
+    })
 }
 
 /// The thermal policy from `primary` (ACPI `_ROM`), or from `fallback` (PROM) if that one gives more.
@@ -4355,11 +4351,11 @@ fn select_vbios_thermal_policy(
     fallback: impl FnMut(u64) -> Option<u32>,
 ) -> Option<crate::nvdec_bringup::Storage> {
     let first = decode_vbios_thermal_policy(primary);
-    if !thermal_policy_unread(&first) {
+    if thermal_policy_rank(&first) == 3 {
         return first;
     }
     let second = decode_vbios_thermal_policy(fallback);
-    if first.is_none() || thermal_policy_replaces(&second) {
+    if thermal_policy_rank(&second) > thermal_policy_rank(&first) {
         second
     } else {
         first
@@ -6783,7 +6779,7 @@ unsafe fn read_runtime_vbios_facts(
     let slot = facts.is_gv100().then_some(&mut *policy);
     // SAFETY: the caller gives the PCI token of the GPU that it activates.
     let read = unsafe { read_vbios_facts(pci, facts, rd, try_rd, true, None, slot, None) };
-    if earlier.is_some() && !thermal_policy_replaces(policy) {
+    if earlier.is_some() && thermal_policy_rank(policy) < 3 {
         facts.vbios_thermal_policy = earlier;
         *policy = None;
     }
@@ -18793,6 +18789,9 @@ fn a_failed_read_takes_no_thermal_policy_away() {
         (TABLE, TABLE, None),
         (POWER, ABSENT, Some((3, true))),
         (TABLE, ABSENT, Some((0xff, false))),
+        (ABSENT, NONE, Some((5, false))),
+        (ABSENT, POWER, Some((5, true))),
+        (ABSENT, TABLE, Some((0xff, false))),
     ] {
         let read = select_vbios_thermal_policy(reader(3, acpi), reader(5, prom));
         let policy = decoded_policy(&read);
