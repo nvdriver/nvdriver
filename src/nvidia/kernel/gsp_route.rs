@@ -3856,7 +3856,18 @@ pub(crate) fn pre_for_file(
             .find(client, object)
             .is_some_and(|e| e.kind == nv_rs_core::rmapi::gpu::Kind::ConfidentialCompute)
     {
-        if let Some(st) = cc_vidmem_size(node, client, params) {
+        // the control prologue first, as for the controls forwarded below (`validate`, and the server's serialized
+        // refusal)
+        let admitted = if rd(top, 12) & nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED != 0 {
+            Err(nv_rs_core::rmapi::status::LIB_RM_VERSION_MISMATCH.0)
+        } else {
+            validate(cmd, params.len(), owner == KERNEL_MODESET_OWNER, false, None)
+        };
+        let st = match admitted {
+            Ok(()) => cc_vidmem_size(node, client, params),
+            Err(st) => Some(st),
+        };
+        if let Some(st) = st {
             wr(top, 28, st);
             return Some(0);
         }
@@ -16139,6 +16150,52 @@ mod tests {
         io.store(4, 5);
         assert_eq!((io.load(8), io.load(16), io.load(4)), (7, 0, 0));
         assert_eq!(buf, [0, 7, 0, 0]);
+    }
+
+    /// The escape path: the caller's own `NV_CONFIDENTIAL_COMPUTE` object (made under the client, so not mirrored) gets
+    /// the CPU-RM's answer after the control prologue, which refuses serialized parameters and a wrong size.
+    #[test]
+    fn conf_compute_vidmem_size_is_answered_on_the_escape_after_the_prologue() {
+        use nv_rs_core::rmapi::gpu::Kind;
+        with_dyn_bar1_test_gpu(|_g, node| {
+            let user = client_of(node, 77);
+            let owner = node.server.client_owner(user).unwrap();
+            insert_test_entry(&mut node.classes, user, 1, 0x2000, Kind::Subdevice, 0);
+            insert_test_entry(&mut node.classes, user, 0, 0x3000, Kind::ConfidentialCompute, 0);
+            let mut run = |flags: u32, size: usize| {
+                let mut top = [0u8; 32];
+                wr(&mut top, 0, user);
+                wr(&mut top, 4, 0x3000);
+                wr(&mut top, 8, nv_rs_core::rmapi::ctrl_ext10::CMD_CLS_CB33_0106);
+                wr(&mut top, 12, flags);
+                wr(&mut top, 24, size as u32);
+                let mut params = std::vec![0xa5u8; size];
+                if size >= 4 {
+                    wr(&mut params, 0, 0x2000);
+                }
+                let r = pre(node, &mut nv_rs_core::rmapi::channel::NoEngine, owner, true, 0x2a, &mut top, &mut params, &mut []);
+                (r, rd(&top, 28), params)
+            };
+            let (r, st, params) = run(0, 24);
+            assert_eq!((r, st), (Some(0), 0));
+            assert_eq!(params[16..24], (1u64 << 20).to_le_bytes());
+            let serialized = nv_rs_core::rmapi::server::CONTROL_FLAG_SERIALIZED;
+            let (r, st, params) = run(serialized, 24);
+            assert_eq!((r, st), (Some(0), nv_rs_core::rmapi::status::LIB_RM_VERSION_MISMATCH.0));
+            assert!(params[4..].iter().all(|&b| b == 0xa5));
+            let (r, st, _) = run(0, 16);
+            assert_eq!((r, st), (Some(0), ST_INVALID_ARGUMENT));
+            // another file's client: not answered here
+            let other = client_of(node, 78);
+            insert_test_entry(&mut node.classes, other, 0, 0x3000, Kind::ConfidentialCompute, 0);
+            let mut top = [0u8; 32];
+            wr(&mut top, 0, other);
+            wr(&mut top, 4, 0x3000);
+            wr(&mut top, 8, nv_rs_core::rmapi::ctrl_ext10::CMD_CLS_CB33_0106);
+            wr(&mut top, 24, 24);
+            let mut params = [0u8; 24];
+            assert_eq!(pre(node, &mut nv_rs_core::rmapi::channel::NoEngine, owner, true, 0x2a, &mut top, &mut params, &mut []), None);
+        });
     }
 
     #[test]
