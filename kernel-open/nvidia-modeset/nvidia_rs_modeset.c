@@ -13405,75 +13405,131 @@ static long nv_rs_modeset_validate_mode(struct nv_rs_modeset_file *f,
 	return rc;
 }
 
+/* R580 nvSetDispModeEvo -> ValidateRequest, _nv003237kms at 0x5ab64.
+ * Check every requested display and head, even after an earlier failure.
+ * The request and zeroed reply are kernel buffers. Caller holds f->lock. */
+static int nv_rs_modeset_set_mode_targets(const struct nv_rs_kms_device_slot *dev,
+					 const u8 *req, u32 disps, u8 *reply)
+{
+	u32 valid_dpys = 0, sd, i;
+	int rc = 0;
+
+	for (i = 0; i < dev->num_conns && i < NV_RS_KMS_MAX_CONNECTORS; i++)
+		valid_dpys |= dev->conns[i].dpy_id;
+
+	if (disps & ~0xffu) {
+		*(u32 *)reply = 1u; /* INVALID_REQUESTED_DISPS_BITMASK */
+		rc = -EINVAL;
+	}
+	for (sd = 0; sd < 8u; sd++) {
+		/* NvKmsSetModeOneDisp{Request,Reply} strides in nvkms-api.h. */
+		const u8 *disp = req + 16u + sd * 0x4c28u;
+		u8 *out = reply + 8u + sd * 0x7c8u;
+		u32 heads, head;
+
+		if (!(disps & (1u << sd)))
+			continue;
+		if (sd >= dev->num_disps) {
+			*(u32 *)reply = 1u;
+			rc = -EINVAL;
+			continue;
+		}
+		memcpy(&heads, disp, sizeof(heads));
+		if (heads & ~0xfu) {
+			*(u32 *)out = 1u; /* INVALID_REQUESTED_HEADS_BITMASK */
+			rc = -EINVAL;
+		}
+		for (head = 0; head < 4u; head++) {
+			u32 dpys;
+
+			if (!(heads & (1u << head)))
+				continue;
+			if (head >= dev->num_heads) {
+				*(u32 *)out = 1u;
+				rc = -EINVAL;
+				continue;
+			}
+			/* dpyIdList starts NvKmsSetModeOneHeadRequest. */
+			memcpy(&dpys, disp + 8u + head * 0x1308u, sizeof(dpys));
+			if (!dpys)
+				continue;
+			if (!dev->conns_valid)
+				return -ENODEV;
+			if (dpys & ~valid_dpys) {
+				*(u32 *)(out + 8u + head * 0x1f0u) = 2u; /* INVALID_DPY */
+				rc = -EINVAL;
+			}
+		}
+	}
+	return rc;
+}
+
 static long nv_rs_modeset_set_mode(struct nv_rs_modeset_file *f,
 				   const struct nv_rs_kms_ioctl_params *p)
 {
-	/* Exact 580.178.04 NvKmsSetModeRequest: +0x00 deviceHandle, +0x04 commit (u8 + pad),
-	 * +0x08 requestedDispsBitMask (nvkms-api.h:2039-2062). */
-	u32 req[3] = { 0, 0, 0 };
+	/* NvKmsSetModeParams (580.178.04) contains 155992 bytes of request
+	 * and 15944 of reply on both 32-bit and 64-bit clients. */
+	enum { req_size = 155992u, reply_size = 15944u };
 	struct nv_rs_kms_device_slot *dev;
-	u8 commit_flag;
-	u32 disps_mask;
-	bool authorized = false;
+	struct nv_rs_kms_device *kms_dev = NULL;
+	u8 *params, *reply;
+	u32 handle, disps;
 	int rc;
 
-	if (!p->address || p->size != 171936u)
+	if (!p->address || p->size != req_size + reply_size)
 		return -EINVAL;
-	if (copy_from_user(req, (const void __user *)(uintptr_t)p->address, sizeof(req)))
-		return -EFAULT;
-	commit_flag = (u8)(req[1] & 0xffu);
-	disps_mask = req[2];
-	rc = nv_rs_nvkms_validate_set_mode(p->address, p->size, req[0], disps_mask);
+	params = kvzalloc(p->size, GFP_KERNEL);
+	if (!params)
+		return -ENOMEM;
+	reply = params + req_size;
+	if (copy_from_user(params, (const void __user *)(uintptr_t)p->address, req_size)) {
+		rc = -EFAULT;
+		goto out;
+	}
+	memcpy(&handle, params, sizeof(handle));
+	memcpy(&disps, params + 8u, sizeof(disps));
+	rc = nv_rs_nvkms_validate_set_mode(p->address, p->size, handle, disps);
 	if (rc)
-		return rc;
+		goto out;
 
+	/* Pin the same slot whose permissions and connector mask we check. */
 	mutex_lock(&nv_rs_modeset_owner_lock);
 	mutex_lock(&f->lock);
-	dev = nv_rs_modeset_find_device_locked(f, req[0]);
+	dev = nv_rs_modeset_find_device_locked(f, handle);
 	if (!dev) {
-		mutex_unlock(&f->lock);
-		mutex_unlock(&nv_rs_modeset_owner_lock);
-		return -EINVAL;
+		rc = -EINVAL;
+	} else if (!nv_rs_modeset_is_owner_locked(f, dev) &&
+		   !nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 2u /* MODESET */) &&
+		   !nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 3u /* SUB_OWNER */)) {
+		rc = -EPERM;
+	} else {
+		kms_dev = kms_dev_get(dev->kms_dev);
+		rc = kms_dev ? nv_rs_modeset_set_mode_targets(dev, params, disps, reply) : -ENODEV;
 	}
-	if (nv_rs_modeset_is_owner_locked(f, dev) ||
-	    nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 2u /* MODESET */) ||
-	    nv_rs_nvkms_perm_has((u64)(uintptr_t)f, dev->rm_device_id, 3u /* SUB_OWNER */))
-		authorized = true;
 	mutex_unlock(&f->lock);
 	mutex_unlock(&nv_rs_modeset_owner_lock);
+	if (!kms_dev)
+		goto out;
 
-	if (!authorized)
-		return -EPERM;
-
-	{
-		struct nv_rs_kms_device *kms_dev = NULL;
-		u32 num_disps = 0;
-
-		if (!nv_rs_modeset_get_device_info(f, req[0], NULL, &num_disps, NULL, &kms_dev) ||
-		    !kms_dev)
-			return -ENODEV;
-		if (num_disps == 0 || (disps_mask & ~((1u << num_disps) - 1u)) != 0) {
-			kms_close_device(kms_dev);
-			return -EINVAL;
-		}
+	if (!rc) {
 		mutex_lock(&nv_rs_kms_lock);
-		if (!kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
-		    !kms_dev->core_pb.cpu_va) {
-			mutex_unlock(&nv_rs_kms_lock);
-			kms_close_device(kms_dev);
-			return -ENODEV;
-		}
-		if (commit_flag != 0) {
-			/* Full per-head NVKMS chardev modeset commit is served via DRM atomic/KAPI;
-			 * never report fake success without applying requested head configurations. */
-			mutex_unlock(&nv_rs_kms_lock);
-			kms_close_device(kms_dev);
-			return -ENODEV;
-		}
+		/* Commits still require DRM atomic/KAPI. Never acknowledge
+		 * a chardev modeset that has not been applied. */
+		if (params[4] || !kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
+		    !kms_dev->core_pb.cpu_va)
+			rc = -ENODEV;
 		mutex_unlock(&nv_rs_kms_lock);
-		kms_close_device(kms_dev);
 	}
-	return 0;
+	kms_close_device(kms_dev);
+
+	/* Stock nvKmsIoctl also copies out a failed validation's status.
+	 * A user fault must never retain a KMS reference during removal. */
+	if ((rc == 0 || rc == -EINVAL) &&
+	    copy_to_user((u8 __user *)(uintptr_t)p->address + req_size, reply, reply_size))
+		rc = -EFAULT;
+out:
+	kvfree(params);
+	return rc;
 }
 
 static long nv_rs_modeset_flip(struct nv_rs_modeset_file *f,
