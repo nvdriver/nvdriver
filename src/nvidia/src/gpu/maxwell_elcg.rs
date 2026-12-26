@@ -136,7 +136,9 @@ pub fn apply_maxwell_elcg<I: RegisterIo>(io: &mut I, mode: ElcgMode) -> ElcgSave
 }
 
 /// Disables enabled slots in reverse order, restores idle filters, then restores
-/// saved slot baselines in reverse order. Returns `(writes_issued, had_failure)`.
+/// saved slot baselines in reverse order with readback verification. Does not
+/// short-circuit on failure so all remaining registers are still restored.
+/// Returns `(writes_issued, had_failure)`.
 pub fn restore_maxwell_elcg<I: RegisterIo>(io: &mut I, saved: &ElcgSaved) -> (u32, bool) {
     if !saved.mode.writes_hardware() {
         return (0, false);
@@ -167,12 +169,20 @@ pub fn restore_maxwell_elcg<I: RegisterIo>(io: &mut I, saved: &ElcgSaved) -> (u3
         } else {
             failed = true;
         }
+        match io.read32(ELCG_IDLE_FILTER_1) {
+            Ok(rb) if !is_bus_error(rb) && rb == idle1 => {}
+            _ => failed = true,
+        }
     }
     if let Some(idle0) = saved.idle0 {
         if io.write32(ELCG_IDLE_FILTER_0, idle0).is_ok() {
             writes = writes.saturating_add(1);
         } else {
             failed = true;
+        }
+        match io.read32(ELCG_IDLE_FILTER_0) {
+            Ok(rb) if !is_bus_error(rb) && rb == idle0 => {}
+            _ => failed = true,
         }
     }
 
@@ -185,6 +195,10 @@ pub fn restore_maxwell_elcg<I: RegisterIo>(io: &mut I, saved: &ElcgSaved) -> (u3
             writes = writes.saturating_add(1);
         } else {
             failed = true;
+        }
+        match io.read32(reg) {
+            Ok(rb) if !is_bus_error(rb) && rb == saved.orig[i] => {}
+            _ => failed = true,
         }
     }
 
@@ -320,5 +334,47 @@ mod tests {
         let (_, failed) = restore_maxwell_elcg(&mut io, &saved);
         assert!(!failed);
         assert_eq!(io.slots[0], 0x2200_0000);
+    }
+
+    #[test]
+    fn restore_detects_readback_mismatch() {
+        struct StaleReadback {
+            inner: MockRegs,
+            override_reg: u32,
+            override_val: u32,
+        }
+        impl RegisterIo for StaleReadback {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == self.override_reg {
+                    return Ok(self.override_val);
+                }
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.inner.write32(offset, value)
+            }
+        }
+        let saved = {
+            let mut io = MockRegs::k2200_boot();
+            apply_maxwell_elcg(&mut io, ElcgMode::StockFirstEight)
+        };
+        for (override_reg, override_val) in [
+            (slot_reg(3), 0x2200_2245),
+            (slot_reg(4), 0xbadf_5040),
+            (ELCG_IDLE_FILTER_0, 0),
+        ] {
+            let mut io = MockRegs::k2200_boot();
+            let _ = apply_maxwell_elcg(&mut io, ElcgMode::StockFirstEight);
+            let mut stale = StaleReadback {
+                inner: io,
+                override_reg,
+                override_val,
+            };
+            let (_, failed) = restore_maxwell_elcg(&mut stale, &saved);
+            assert!(failed, "expected readback failure for {override_reg:#x}");
+            // Other registers must still have been restored despite the mismatch.
+            assert_eq!(stale.inner.slots[0], 0x2200_2254);
+            assert_eq!(stale.inner.idle1, 0x9abc_def0);
+        }
     }
 }
