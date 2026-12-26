@@ -2300,15 +2300,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         gpu: u32,
         space_pdb: u64,
         space_id: u64,
-        shared_gpu: Option<(u32, u64)>,
         space_limit: u64,
-        map_len_for_va: u64,
         map_len_aligned: u64,
         fixed_va: Option<u64>,
         virt_unranged: bool,
         video_or_system: bool,
     ) -> Option<(u64, Option<(usize, Option<memory::DmaMapping>)>)> {
         let policy = DmaVaPolicy::new(self.gpus.facts(gpu), gpu, space_pdb);
+        let map_len_for_va = map_len_aligned.max(0x1000);
         if let Some(va_raw) = fixed_va {
             let aligned = va_raw & !0xfff;
             let tracked = self.classes.memory.record_dma_va_transactional(
@@ -2320,7 +2319,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 map_len_for_va,
                 map_len_aligned,
                 virt_unranged,
-                shared_gpu,
+                policy.shared_gpu,
             )?;
             return Some((aligned, Some(tracked)));
         }
@@ -2337,7 +2336,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             space_id,
             map_len_for_va,
             map_len_aligned,
-            shared_gpu,
+            policy.shared_gpu,
             space_limit,
             policy.is_gsp,
         ) {
@@ -2749,9 +2748,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             gpu,
             space_pdb,
             space_id,
-            policy.shared_gpu,
             space_limit,
-            map_len_for_va,
             map_len_aligned,
             fixed_va,
             virt_range.is_none(),
