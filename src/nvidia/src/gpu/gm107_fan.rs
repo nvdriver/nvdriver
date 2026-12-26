@@ -32,6 +32,7 @@ pub struct SavedK2200Fan {
     pub orig_duty_raw: u32,
     pub inverted: bool,
     pub last_pct: u8,
+    pub hw_synced: bool,
 }
 
 fn raw_to_pct(raw_duty: u32, period: u32, inverted: bool) -> u8 {
@@ -84,6 +85,7 @@ pub fn capture_k2200_fan<I: RegisterIo>(
         orig_duty_raw,
         inverted,
         last_pct,
+        hw_synced: true,
     })
 }
 
@@ -166,7 +168,10 @@ fn verify_sci_fan_readback<I: RegisterIo>(
 }
 
 /// Applies `pct` (clamped to `30..=100%`) using the `_nv051333rm` sequence and
-/// verifies bit 27, the period, and the duty by readback before caching `last_pct`.
+/// verifies bit 27, the period, and the duty by readback before marking the
+/// cached `last_pct` as synchronized with hardware. Invalidates `hw_synced`
+/// before writing so a later failsafe target is always reprogrammed and
+/// verified after an uncertain write outcome.
 /// Returns `Ok(true)` if hardware was updated, `Ok(false)` if unchanged.
 pub fn apply_k2200_fan_pct<I: RegisterIo>(
     io: &mut I,
@@ -174,15 +179,17 @@ pub fn apply_k2200_fan_pct<I: RegisterIo>(
     pct: u8,
 ) -> Result<bool, NvStatus> {
     let clamped = pct.clamp(MIN_FAN_PCT, MAX_FAN_PCT);
-    if clamped == saved.last_pct {
+    if saved.hw_synced && clamped == saved.last_pct {
         return Ok(false);
     }
     let raw = pct_to_raw(clamped, saved.period, saved.inverted);
     let want_period = saved.period & DUTY_PERIOD_MASK;
     let want_duty = raw & DUTY_PERIOD_MASK;
+    saved.hw_synced = false;
     write_sci_fan_raw(io, want_period, want_duty)?;
     verify_sci_fan_readback(io, want_period, want_duty)?;
     saved.last_pct = clamped;
+    saved.hw_synced = true;
     Ok(true)
 }
 
@@ -369,6 +376,7 @@ mod tests {
             orig_duty_raw: 0x12b,
             inverted: false,
             last_pct: 60,
+            hw_synced: true,
         };
         let mut stale = StaleFan {
             cfg0: 0x1a00_03e8,
@@ -395,6 +403,7 @@ mod tests {
             orig_duty_raw: 0x12b,
             inverted: false,
             last_pct: 60,
+            hw_synced: true,
         };
         let mut stale = StaleFan {
             cfg0: 0x1a00_03e8,
@@ -407,10 +416,44 @@ mod tests {
             Err(NvStatus(0x0f))
         );
         assert_eq!(saved.last_pct, 60);
+        assert!(!saved.hw_synced);
 
         stale.read_cfg1_override = None;
         assert_eq!(apply_k2200_fan_pct(&mut stale, &mut saved, 100), Ok(true));
         assert_eq!(saved.last_pct, 100);
+        assert!(saved.hw_synced);
         assert_eq!(stale.cfg1 & DUTY_PERIOD_MASK, 1000);
+    }
+
+    #[test]
+    fn failed_step_down_invalidates_cache_so_failsafe_retries() {
+        let mut saved = SavedK2200Fan {
+            orig_cfg0: 0x1a00_03e8,
+            period: 1000,
+            orig_duty_raw: 0x12b,
+            inverted: false,
+            last_pct: 100,
+            hw_synced: true,
+        };
+        let mut stale = StaleFan {
+            cfg0: 0x1a00_03e8,
+            cfg1: 1000,
+            read_cfg1_override: Some(0xbadf_5040),
+            writes: 0,
+        };
+        assert_eq!(
+            apply_k2200_fan_pct(&mut stale, &mut saved, 60),
+            Err(NvStatus(0x0f))
+        );
+        assert_eq!(stale.cfg1 & DUTY_PERIOD_MASK, 600);
+        assert_eq!(saved.last_pct, 100);
+        assert!(!saved.hw_synced);
+
+        stale.read_cfg1_override = None;
+        assert_eq!(apply_k2200_fan_pct(&mut stale, &mut saved, 100), Ok(true));
+        assert_eq!(stale.cfg1 & DUTY_PERIOD_MASK, 1000);
+        assert_eq!(saved.last_pct, 100);
+        assert!(saved.hw_synced);
+        assert_eq!(apply_k2200_fan_pct(&mut stale, &mut saved, 100), Ok(false));
     }
 }
