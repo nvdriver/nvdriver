@@ -30248,8 +30248,6 @@ mod tests {
                 );
                 nv_rs_test_gr_reset_arm(false, 0);
             }
-            LIVE_PCI_IRQ.set(false);
-            crate::gp102_events::own_enables_for_test(mock.pci(), false);
             assert!(chid != u32::MAX && !stale && !retry);
             let enables: Vec<_> = mock.with(|m| {
                 let enable = |w: &&(u64, u32)| [0x160, 0x164, 0x180, 0x184].contains(&w.0);
@@ -30259,6 +30257,16 @@ mod tests {
             let queued = SCHEDULED_RC.take().iter().map(|f| (f.0, f.1)).collect::<Vec<_>>();
             assert_eq!(queued, if warp == 0x10 { vec![(0x200 << 12, 13)] } else { vec![] });
             assert_eq!(NOTES.take().contains(&(NOTE_PGRAPH_UNREAD, WARP as u32)), warp != 0x10);
+            // The recovery above also captured the error before its end, so its end is run on its own: an
+            // error that waits there gets its Xid.
+            mock.with(|m| m.plain_regs.extend([(0x40_0100, 0x0020_0000), (0x40_0108, 1 << 24), (WARP, warp)]));
+            let mut batch = FatalFaultBatch::new(GPU);
+            // SAFETY: as above.
+            let engine = unsafe { (*crate::rmapi_node::test_engine_pool()).by_gpu_mut(GPU) }.unwrap();
+            engine.arm_pgraph_irq_capturing(Some(&mut batch));
+            assert_eq!(batch.len(), usize::from(warp == 0x10), "{owned} {warp:x}");
+            LIVE_PCI_IRQ.set(false);
+            crate::gp102_events::own_enables_for_test(mock.pci(), false);
             // SAFETY: as above.
             unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
         }
