@@ -7,6 +7,9 @@ use crate::nvkms::modes::NvkmsModeTiming;
 use std::vec;
 use std::vec::Vec;
 
+/// What the AUX driver returns for a request the sink did not answer (`AuxError::HwError`).
+const UNANSWERED: NvStatus = NvStatus(crate::gpu::display::display_channels::NV_ERR_GENERIC);
+
 const SRC: SourceCaps = SourceCaps {
     max_rate: LinkRate::Hbr2,
     max_lanes: 4,
@@ -74,6 +77,8 @@ struct SimSink {
     cr_swing: u8,
     /// Pre-emphasis level each lane needs for equalization.
     eq_pre_emphasis: u8,
+    /// Requests of any kind the sleeping sink leaves without an answer.
+    asleep: u32,
     /// Sink fails an AUX read of this address.
     fail_read: Option<u32>,
     /// Sink fails this many AUX writes to `TRAINING_PATTERN_SET`.
@@ -99,6 +104,7 @@ impl SimSink {
             good_lanes: 4,
             cr_swing: 0,
             eq_pre_emphasis: 0,
+            asleep: 0,
             fail_read: None,
             fail_pattern_writes: 0,
             fail_pattern_off_writes: 0,
@@ -215,11 +221,21 @@ impl SimSink {
     fn count(&self, ev: Ev) -> usize {
         self.log.iter().filter(|e| **e == ev).count()
     }
+
+    /// Whether the sink is awake for this request.
+    fn answers(&mut self) -> Result<(), NvStatus> {
+        if self.asleep > 0 {
+            self.asleep -= 1;
+            return Err(UNANSWERED);
+        }
+        Ok(())
+    }
 }
 
 impl DpcdAux for SimSink {
     fn dpcd_read(&mut self, addr: u32, buf: &mut [u8]) -> Result<(), NvStatus> {
         assert!(!buf.is_empty() && buf.len() <= 16);
+        self.answers()?;
         if self.fail_read == Some(addr) {
             return Err(crate::rmapi::status::TIMEOUT);
         }
@@ -243,6 +259,7 @@ impl DpcdAux for SimSink {
 
     fn dpcd_write(&mut self, addr: u32, data: &[u8]) -> Result<(), NvStatus> {
         assert!(!data.is_empty() && data.len() <= 16);
+        self.answers()?;
         if addr == dpcd::TRAINING_PATTERN_SET && self.fail_pattern_writes > 0 {
             self.fail_pattern_writes -= 1;
             return Err(crate::rmapi::status::TIMEOUT);
@@ -666,6 +683,29 @@ fn tps4_when_both_ends_support_it() {
     assert!(caps.tps4);
     assert_eq!(eq_pattern(&SRC, &caps), TrainingPattern::Tps3);
     assert_eq!(eq_pattern(&src, &caps), TrainingPattern::Tps4);
+}
+
+#[test]
+fn a_sleeping_sink_is_woken_first() {
+    for asleep in [1, WAKE_TRIES - 1] {
+        let mut sink = SimSink::new(LinkRate::Hbr2, 4, true);
+        sink.asleep = asleep;
+        let (pclk, bpp) = rgb888(&uhd60());
+        train_link(&mut sink, &SRC, pclk, bpp).unwrap();
+        assert_eq!(sink.log[0], Ev::Write(dpcd::SET_POWER, 1));
+    }
+}
+
+#[test]
+fn a_sink_that_never_wakes_leaves_the_source_alone() {
+    let mut sink = SimSink::new(LinkRate::Hbr2, 4, true);
+    sink.asleep = WAKE_TRIES;
+    let (pclk, bpp) = rgb888(&uhd60());
+    assert_eq!(
+        train_link(&mut sink, &SRC, pclk, bpp),
+        Err(TrainError::Hw(UNANSWERED))
+    );
+    assert!(sink.log.is_empty());
 }
 
 #[test]

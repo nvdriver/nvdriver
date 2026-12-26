@@ -10,7 +10,8 @@
 //!
 //! Sequence ([`train_link`]), in the order of stock's `_nv026557rm` / `_nv000913rm`:
 //!
-//! 1. read the receiver capability field (DPCD `0x000..0x00f`) and wake the sink (`0x600` = D0);
+//! 1. wake the sink (`0x600` = D0, [`wake_sink`]) and read the receiver capability field (DPCD
+//!    `0x000..0x00f`);
 //! 2. pick the link configuration: the highest rate and lane count source and sink share, as
 //!    long as the mode's bandwidth fits it ([`initial_config`]);
 //! 3. clock recovery: the source sends TPS1 at the current drive, [`STEP_SETTLE_US`], then
@@ -90,6 +91,9 @@ pub const EQ_MAX_TRIES: u32 = 6;
 /// Tries of the `TRAINING_PATTERN_SET` + lane-set burst that starts clock recovery (stock
 /// `_nv000913rm`).
 pub const DPCD_WRITE_TRIES: u32 = 3;
+/// Tries of the write that wakes the sink: stock's minimum (`_nv001005kms` of nvidia-modeset, which
+/// also goes on for at least 2 ms; this many unanswered requests take longer).
+pub const WAKE_TRIES: u32 = 40;
 /// Wait between a source drive change and the matching DPCD write, and after the lane bytes
 /// of a clock-recovery adjust (stock `_nv000913rm`, `os_delay_us(10)`).
 pub const STEP_SETTLE_US: u32 = 10;
@@ -541,6 +545,26 @@ pub fn next_fallback(
     }
 }
 
+/// `request` until it succeeds, at most `tries` times; the last error.
+fn retried(tries: u32, mut request: impl FnMut() -> Result<(), NvStatus>) -> Result<(), NvStatus> {
+    let mut n = 1u32;
+    loop {
+        match request() {
+            Err(_) if n < tries => n += 1,
+            r => return r,
+        }
+    }
+}
+
+/// Wakes the sink: `SET_POWER` = D0 until it answers. This goes before any other request to a dark
+/// link (stock `_nv001005kms`): a sink sleeps once its link is gone, and does not answer the
+/// request that wakes it (seen on a DisplayPort to VGA adapter; it answered the next one).
+pub fn wake_sink<A: DpcdAux>(aux: &mut A) -> Result<(), NvStatus> {
+    retried(WAKE_TRIES, || {
+        aux.dpcd_write(dpcd::SET_POWER, &[dpcd::SET_POWER_D0])
+    })
+}
+
 /// Reads and decodes the receiver capability field.
 pub fn read_sink_caps<A: DpcdAux>(aux: &mut A) -> Result<SinkCaps, TrainError> {
     let mut raw = [0u8; dpcd::RECEIVER_CAP_BYTES];
@@ -633,13 +657,9 @@ fn write_pattern_and_lanes<A: DpcdAux>(
     drive: &[LaneDrive; 4],
     src: &SourceCaps,
 ) -> Result<(), NvStatus> {
-    let mut tries = 1u32;
-    loop {
-        match write_lane_set(aux, Some(pattern), lanes, drive, src) {
-            Err(_) if tries < DPCD_WRITE_TRIES => tries += 1,
-            r => return r,
-        }
-    }
+    retried(DPCD_WRITE_TRIES, || {
+        write_lane_set(aux, Some(pattern), lanes, drive, src)
+    })
 }
 
 /// New drive levels on both ends: the source, [`STEP_SETTLE_US`], then `TRAINING_LANEx_SET`
@@ -743,16 +763,12 @@ fn channel_eq<H: DpcdAux + DpSorLink>(
 /// source. The DPCD write gets up to [`DPCD_WRITE_TRIES`] tries, as the TPS1 burst does; the
 /// source is switched back even when every try fails; the first error is returned.
 fn pattern_off<H: DpcdAux + DpSorLink>(hw: &mut H) -> Result<(), NvStatus> {
-    let mut tries = 1u32;
-    let sink = loop {
-        match hw.dpcd_write(
+    let sink = retried(DPCD_WRITE_TRIES, || {
+        hw.dpcd_write(
             dpcd::TRAINING_PATTERN_SET,
             &[TrainingPattern::Disabled.dpcd_value()],
-        ) {
-            Err(_) if tries < DPCD_WRITE_TRIES => tries += 1,
-            r => break r,
-        }
-    };
+        )
+    });
     let source = hw.set_training_pattern(TrainingPattern::Disabled);
     sink.and(source)
 }
@@ -797,8 +813,8 @@ pub fn train_link<H: DpcdAux + DpSorLink>(
     pclk_khz: u32,
     bpp: u32,
 ) -> Result<Trained, TrainError> {
+    wake_sink(hw)?;
     let sink = read_sink_caps(hw)?;
-    hw.dpcd_write(dpcd::SET_POWER, &[dpcd::SET_POWER_D0])?;
     let cfg = initial_config(src, &sink, pclk_khz, bpp).ok_or(TrainError::ModeTooLarge)?;
     train_from(hw, src, &sink, cfg, pclk_khz, bpp, true)
 }
@@ -827,7 +843,7 @@ pub fn train_link_fixed<H: DpcdAux + DpSorLink>(
     if !mode_fits(want, pclk_khz, bpp) {
         return Err(TrainError::ModeTooLarge);
     }
-    hw.dpcd_write(dpcd::SET_POWER, &[dpcd::SET_POWER_D0])?;
+    wake_sink(hw)?;
     train_from(hw, src, &sink, *want, pclk_khz, bpp, false)
 }
 
