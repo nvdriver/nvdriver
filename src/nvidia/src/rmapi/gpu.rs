@@ -4662,10 +4662,13 @@ fn copy_block(target: &mut [u8], source: &[u8]) {
 ///
 /// `_nv042113rm` packs `flags & 0xff` and `duration` into `0x20800a9a` (`_nv058095rm`), which
 /// dispatches on `cmd = flags & 3`:
-/// - `0` (`CLEAR`): clears any active boost via `_nv000124rm` before checking `duration`.
+/// - `0` (`CLEAR`): stock clears any active boost via `_nv000124rm` before checking `duration`.
 /// - `2` (`BOOST_TO_MAX`): rejects `duration > 3600 && duration != u32::MAX` with
 ///   `INVALID_ARGUMENT` (`0x1f`).
 /// - `1` (`BOOST_1LEVEL_UP`) or `3`: returns `INVALID_ARGUMENT` (`0x1f`).
+///
+/// This only validates: it neither sets nor clears a boost here (stock divergence SD-3265).
+/// GSP-RM GPUs take the control in `kernel/gsp_route.rs` instead.
 pub(super) fn perf_boost(params: &[u8]) -> NvStatus {
     if params.len() < 8 {
         return status::INVALID_PARAM_STRUCT;
