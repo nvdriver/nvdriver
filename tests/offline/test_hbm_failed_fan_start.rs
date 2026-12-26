@@ -7,12 +7,19 @@ const STOCK: u32 = 0x0001_4102;
 const RAISED: u32 = 0x0001_4e02;
 
 thread_local! {
+    static SLOT_FREE: Cell<bool> = const { Cell::new(true) };
     static REQUESTED: Cell<u8> = const { Cell::new(0) };
     static UNKNOWN: Cell<bool> = const { Cell::new(false) };
     static LOGS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
 mod rmapi_node {
+    pub fn reserve_hbm_instability_slot(_: u32) -> bool {
+        super::SLOT_FREE.get()
+    }
+    pub fn has_hbm_instability_slot(_: u32) -> bool {
+        super::SLOT_FREE.get()
+    }
     pub fn hbm_clock_unknown(_: u32) -> bool {
         super::UNKNOWN.get()
     }
@@ -272,4 +279,21 @@ fn a_dead_active_fan_refuses_work_even_with_a_verified_hbm_clock() {
     let mut prior = Err(bar1_bringup::RuntimeHoldError::Startup(-12));
     assert!(!hbm_work_allowed_with_fan(&session, &regs, false, &mut prior));
     assert_eq!(prior, Err(bar1_bringup::RuntimeHoldError::Startup(-12)));
+}
+
+#[test]
+fn the_start_does_not_raise_the_hbm_clock_without_a_backoff_slot() {
+    SLOT_FREE.set(false);
+    REQUESTED.set(78);
+    let mut regs = LockedGpuRegisters::with_stock_clock();
+    let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
+    assert!(regs.writes.is_empty());
+    assert_eq!(session.backoff.active_ndiv, 65);
+    assert!(!session.write_inhibited());
+    runtime_hbm_teardown(&mut regs, &mut session);
+    assert!(regs.writes.is_empty());
+    SLOT_FREE.set(true);
+    let (session, _) = runtime_hbm_startup(&mut regs, true, true);
+    assert_eq!(regs.writes, [(HBMPLL_COEFF_MC, RAISED)]);
+    assert_eq!(session.backoff.active_ndiv, 78);
 }
