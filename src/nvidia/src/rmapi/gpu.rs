@@ -17198,7 +17198,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // NV2080_CTRL_CMD_EVENT_SET_NOTIFICATION for NV2080_NOTIFIERS_FIFO_EVENT_MTHD, in the
             // order of stock's `_nv057625rm`: no event on the subdevice, then the action. No state
-            // is kept, and the interrupt that posts this event is not serviced (SD-221).
+            // is kept, and only a GV100 services the interrupt that posts this event (SD-221).
             ctrl_ext7::CMD_SUBDEV_0301
                 if gpu.is_pre_gsp()
                     && !gpu.is_gv11b()

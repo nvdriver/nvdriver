@@ -850,6 +850,8 @@ pub const PFIFO_INTR_PBDMA_ID: u32 = 0x0000_25a0;
 pub const PFIFO_INTR_0_PBDMA_INTR: u32 = 0x2000_0000;
 /// `NV_PFIFO_INTR_0_RUNLIST_EVENT` (bit 30, level-triggered from `NV_PFIFO_INTR_RUNLIST`).
 pub const PFIFO_INTR_0_RUNLIST_EVENT: u32 = 0x4000_0000;
+/// `NV_PFIFO_INTR_0_CHANNEL_INTR`: a channel ran its non-stall interrupt method (`0x20`).
+pub const PFIFO_INTR_0_CHANNEL_INTR: u32 = 0x8000_0000;
 /// `NV_PPBDMA_INTR_0(0)` (`0x040108`, stride `0x2000`, `_nv027911rm` / `_nv028348rm`).
 pub const PPBDMA_INTR_0_BASE: u32 = 0x0004_0108;
 /// `NV_PPBDMA_INTR_0_DEVICE` (bit 23): SW-class method dispatch (non-fatal; handled as SW method).
@@ -1402,9 +1404,17 @@ impl StormGuardedServicer {
             // Bounded 2-pass drain so a late PFIFO arrival right after the first
             // snapshot is serviced before the PMC storm recheck runs.
             for _ in 0..2u8 {
-                let Some(fifo) = read_non_pri_fault(io, PFIFO_INTR_0)? else {
+                let Some(mut fifo) = read_non_pri_fault(io, PFIFO_INTR_0)? else {
                     break;
                 };
+                // On a GV100 the non-stall interrupt acknowledges this bit and posts its event. Stock's stall
+                // service (`_nv028265rm`) leaves it only because `0x2140` does not enable it.
+                if fifo & PFIFO_INTR_0_CHANNEL_INTR != 0
+                    && crate::gpu::chip_arch::BootId::decode(io.read32(PMC_BOOT_0)?, 0).boot0_arch
+                        == 0x140
+                {
+                    fifo &= !PFIFO_INTR_0_CHANNEL_INTR;
+                }
                 if fifo == 0 {
                     break;
                 }

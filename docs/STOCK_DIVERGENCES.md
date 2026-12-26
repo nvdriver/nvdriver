@@ -4659,13 +4659,17 @@ Existing entries keep their original numbers.
 - **Stock:** 580.178.04 `_nv057625rm` keeps one action for each notifier of the subdevice. SINGLE or REPEAT while the
   action is not DISABLE is `INVALID_STATE`. The channel's non-stall interrupt then posts the event to the listeners.
 - **nvdriver:** on GPUs without GSP-RM, but not on GV11B, notifier 0x23 with an event on the subdevice answers `OK` for
-  DISABLE, SINGLE and REPEAT, and keeps no action, so a second SINGLE or REPEAT is also `OK`. The HOST engine's non-stall
-  interrupt is not serviced there, so the event is never posted for GPU work; only `0x20800308` wakes its non-stall
-  listeners. Other notifiers, and GV11B for each notifier, keep `INVALID_STATE`, also with an event.
+  DISABLE, SINGLE and REPEAT, and keeps no action, so a second SINGLE or REPEAT is also `OK`. A GV100 posts the event
+  from the HOST engine's non-stall interrupt (`0x2100` bit 31), as stock does. Its GR and copy engine interrupts wake
+  these listeners too, which stock does not do on a GV100. More than 10,000 interrupts in a row, within a second, that
+  leave PFIFO pending mask it until the next arm, with an error in the log. That is for the whole GPU: one channel that
+  sends the method again before each read-back can stop these events for all programs. On the other GPUs that interrupt
+  is not serviced. A GP102 wakes these listeners from its GR and copy engine interrupts only; on the rest only `0x20800308`
+  wakes them. Other notifiers, and GV11B for each notifier, keep `INVALID_STATE`, also with an event.
 - **Why:** the Vulkan and OpenGL libraries stop device creation when this control fails.
 - **Stock's likely reason:** the action says if the next interrupt wakes the listener once, each time or not at all.
 - **Suspect it when:** a Vulkan or OpenGL program sleeps in `poll` on a semaphore or fence that the GPU has passed.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_SUBDEV_0301` arm).
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_SUBDEV_0301` arm), `src/nvidia/kernel/ga10x_events.rs` (`Gv100::top`).
 - **Status:** open.
 
 ## Thermal instruction list
