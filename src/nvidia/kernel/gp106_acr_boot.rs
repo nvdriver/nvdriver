@@ -1078,7 +1078,8 @@ fn load_and_start_hs_falcon(
 }
 
 #[inline(never)]
-fn upload_wpr_pair(
+#[cfg_attr(test, allow(unreachable_pub))]
+pub(crate) fn upload_wpr_pair(
     guard: &mut LockedGpuRegisters,
     wpr_primary: u64,
     wpr_shadow: u64,
@@ -1095,6 +1096,7 @@ fn upload_wpr_pair(
     }
     let zero_page = HeapBuf::alloc(ZERO_PAGE_BYTES).ok_or(-12)?;
     let mut win = pramin::Window::new();
+    crate::gp104_pmu_i2c::refresh_pramin_window(guard, &mut win).map_err(|_| -5)?;
     let res = (|| -> Result<(u32, u32), i32> {
         let mut readbacks = [0u32; 2];
         for (slot, addr) in [wpr_primary, wpr_shadow].into_iter().enumerate() {
@@ -2121,6 +2123,12 @@ pub(crate) fn run_stage1_acr(
     }
 
     restore_flush_address_register(guard, &notes, flush_word).map_err(Stage1Error::stopped)?;
+
+    // Validate the inherited PRAMIN aperture (`0x1700`) before any destructive
+    // scrub or unload so a non-VID or PRI-faulting BAR0 window fails closed early.
+    let mut pre_win = pramin::Window::new();
+    crate::gp104_pmu_i2c::refresh_pramin_window(guard, &mut pre_win)
+        .map_err(|_| Stage1Error::stopped(-5))?;
 
     if let Some((buf, lay)) = scrubber_hs {
         run_nvdec_vpr_scrubber(guard, buf.as_slice(), lay).map_err(Stage1Error::stopped)?;

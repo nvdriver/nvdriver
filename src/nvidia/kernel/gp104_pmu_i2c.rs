@@ -72,12 +72,15 @@ const INIT_TIMEOUT_POLLS: u32 = 100_000;
 
 pub(crate) struct Bus<'a>(pub(crate) &'a mut LockedGpuRegisters);
 
-fn refresh_pramin_window(
+pub(crate) fn refresh_pramin_window(
     guard: &mut LockedGpuRegisters,
     win: &mut pramin::Window,
 ) -> Result<(), ()> {
     const NV_PBUS_BAR0_WINDOW: u32 = 0x1700;
     let raw_win = guard.read(NV_PBUS_BAR0_WINDOW).map_err(|_| ())?;
+    if raw_win == u32::MAX || (raw_win & 0xfff0_0000) == 0xbad0_0000 {
+        return Err(());
+    }
     win.observe_window(raw_win).map_err(|_| ())
 }
 
@@ -4384,6 +4387,47 @@ mod tests {
                     Err(-5)
                 );
                 fixture_gp104_set_flush_word(0, false);
+
+                // Verify `upload_wpr_pair` validates inherited `0x1700` via `observe_window`
+                // before any PRAMIN write: non-VID aperture (`0x0101_7fc0`, whose low 24 bits
+                // match 6 GiB `wpr_primary >> 16`) and PRI-fault words must fail closed with
+                // `Err(-5)` and zero writes, while a valid VID window succeeds.
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    let blob = [0x5au8; 256];
+                    let wpr_primary = 0x1_7fc0_0000u64;
+                    let wpr_shadow = 0x1_7fa0_0000u64;
+                    for &bad_win in &[0x0101_7fc0u32, 0xbadf_0000u32, u32::MAX] {
+                        fixture_gp104_set_pramin_window(bad_win, false, 0);
+                        fixture_gp104_reset_counters();
+                        assert_eq!(
+                            crate::gp106_acr_boot::upload_wpr_pair(
+                                &mut guard,
+                                wpr_primary,
+                                wpr_shadow,
+                                &blob,
+                                4096,
+                            ),
+                            Err(-5)
+                        );
+                        assert_eq!(fixture_gp104_pramin_writes_count(), 0);
+                        assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                        assert_eq!(fixture_gp104_pramin_window(), bad_win);
+                    }
+                    fixture_gp104_set_pramin_window(0x0001_7fc0, false, 0);
+                    fixture_gp104_reset_counters();
+                    assert!(
+                        crate::gp106_acr_boot::upload_wpr_pair(
+                            &mut guard,
+                            wpr_primary,
+                            wpr_shadow,
+                            &blob,
+                            4096,
+                        )
+                        .is_ok()
+                    );
+                    assert!(fixture_gp104_carve_writes_count() > 0);
+                }
 
                 // End-to-end GP106 runtime wrapper pass with unlocked WPR1: programs
                 // `FLUSH_ADDRESS_REGISTER`, runs `boot_maxwell_pascal_pre_gsp_inner`,
