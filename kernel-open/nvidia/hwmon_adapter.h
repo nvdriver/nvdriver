@@ -114,6 +114,9 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
                             u32 temp_max_c,
                             u32 temp_crit_c);
 
+/* Explicitly clear cached temp1_max / temp1_crit thresholds while keeping power1_cap. */
+void nv_rs_hwmon_invalidate_temp_limits(u32 gpu_id);
+
 /* Record completion of a full telemetry poll so on-demand sysfs reads observe the cooldown. */
 void nv_rs_hwmon_mark_polled(u32 gpu_id);
 

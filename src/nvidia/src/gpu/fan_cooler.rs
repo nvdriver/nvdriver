@@ -265,6 +265,34 @@ pub fn select_maxwell_fan_pwm_fxp16(
     (therm, false)
 }
 
+/// Action to apply to the kernel hwmon fan PWM channel after updating Maxwell SCI telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaxwellSciHwmonAction {
+    NoChange,
+    PublishPwm(u32),
+    ClearOwned,
+}
+
+/// Tracks whether the Maxwell SCI path owns the published hwmon fan PWM reading.
+///
+/// Only invalidates the hwmon PWM channel when ownership transitions from `true` to `false`,
+/// leaving non-Maxwell and tachometer publishers untouched.
+pub fn reconcile_maxwell_sci_hwmon(
+    owned: &mut bool,
+    selected_pwm_fxp16: Option<u32>,
+    from_maxwell_sci: bool,
+) -> MaxwellSciHwmonAction {
+    if from_maxwell_sci && let Some(fxp16) = selected_pwm_fxp16 {
+        *owned = true;
+        return MaxwellSciHwmonAction::PublishPwm(fxp16_to_hwmon_pwm(fxp16));
+    }
+    if core::mem::replace(owned, false) {
+        MaxwellSciHwmonAction::ClearOwned
+    } else {
+        MaxwellSciHwmonAction::NoChange
+    }
+}
+
 /// Thermal word that stock hands to the PMU as the `MAXFAN` event mask, whole
 /// and unmasked (`_nv059084rm` `0xa8a610`). The name is ours.
 pub const THERM_MAX_FAN_EVENTS: u32 = 0x0002_04b0;
@@ -1054,6 +1082,39 @@ mod tests {
             ),
             (None, false)
         );
+    }
+
+    #[test]
+    fn reconcile_maxwell_sci_hwmon_tracks_ownership_and_clears_once() {
+        let mut owned = false;
+
+        // Non-Maxwell / unowned tick never touches hwmon.
+        assert_eq!(
+            reconcile_maxwell_sci_hwmon(&mut owned, Some(0x8000), false),
+            MaxwellSciHwmonAction::NoChange
+        );
+        assert!(!owned);
+
+        // Maxwell SCI active claims ownership and publishes PWM.
+        assert_eq!(
+            reconcile_maxwell_sci_hwmon(&mut owned, Some(0x4c8b), true),
+            MaxwellSciHwmonAction::PublishPwm(76)
+        );
+        assert!(owned);
+
+        // SCI disappears while shared THERM reports 50%: clear owned channel once.
+        assert_eq!(
+            reconcile_maxwell_sci_hwmon(&mut owned, Some(0x8000), false),
+            MaxwellSciHwmonAction::ClearOwned
+        );
+        assert!(!owned);
+
+        // Subsequent non-SCI ticks leave hwmon alone (e.g. non-Maxwell / tach publishers).
+        assert_eq!(
+            reconcile_maxwell_sci_hwmon(&mut owned, Some(0x8000), false),
+            MaxwellSciHwmonAction::NoChange
+        );
+        assert!(!owned);
     }
 }
 

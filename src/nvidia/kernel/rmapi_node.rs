@@ -91,6 +91,8 @@ unsafe extern "C" {
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_volt(gpu_id: u32);
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    fn nv_rs_hwmon_invalidate_temp_limits(gpu_id: u32);
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_update_fan(gpu_id: u32, fan_mask: u32, pwm_0_255: u32, rpm: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
     #[cfg(not(any(test, feature = "host")))]
@@ -900,6 +902,7 @@ pub(crate) unsafe fn ga10x_rusd_hwmon_sample(
         crate::gsp_route::rusd_hwmon_sample(&mut *node_ptr, &mut KernelOs, g)
     }
 }
+
 
 
 /// Host CPU-RM handler for `0x0000_013b` (`NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO`)
@@ -7405,7 +7408,8 @@ pub(crate) unsafe fn update_live_telemetry(
         // A GV100's fan is not on this pair: it stays at "active, 0 %" on boards whose fan turns.
         // Its speed can only come from the runtime worker (stock divergence SD-145).
         #[cfg_attr(any(test, nv_rs_edu_guest), expect(unused_mut, unused_assignments))]
-        let mut maxwell_sci_hwmon_pwm: Option<u32> = None;
+        let mut maxwell_sci_hwmon_action =
+            nv_rs_core::gpu::fan_cooler::MaxwellSciHwmonAction::NoChange;
         if !f.is_gv100() {
             // Gate on VBIOS Fan Cooler Table active entries (`_nv037435rm` / `_nv013029rm`):
             // passive cards such as Tesla P4 keep `PWM0_SHARED` active bit set with 0% duty
@@ -7457,9 +7461,12 @@ pub(crate) unsafe fn update_live_telemetry(
                     therm_regs,
                 );
             f.live_fan_pwm_fxp16 = selected_pwm;
-            if from_maxwell_sci {
-                maxwell_sci_hwmon_pwm = selected_pwm;
-            }
+            maxwell_sci_hwmon_action =
+                nv_rs_core::gpu::fan_cooler::reconcile_maxwell_sci_hwmon(
+                    &mut f.maxwell_sci_hwmon_owned,
+                    selected_pwm,
+                    from_maxwell_sci,
+                );
         }
         let cur_gpc_khz = if matches!(f.arch()[0], 0x110 | 0x120) {
             let clocks = nv_rs_core::gpu::maxwell_clock::live_core_clocks_khz(|off| {
@@ -7636,7 +7643,7 @@ pub(crate) unsafe fn update_live_telemetry(
         let (mem_pct, gpu_pct) = (f.live_mem_util_pct, f.live_gpu_util_pct);
         let video_util = f.live_video_util;
         #[cfg(all(not(test), not(nv_rs_edu_guest)))]
-        let maxwell_sci_hwmon_pwm = maxwell_sci_hwmon_pwm;
+        let maxwell_sci_hwmon_action = maxwell_sci_hwmon_action;
         let now = nv_rs_core::rmapi::providers::tmr::time_ns(|reg| {
             let mut v = 0;
             (nv_rs_pci_read32(pci, u64::from(reg), &mut v) == 0).then_some(v)
@@ -7661,9 +7668,14 @@ pub(crate) unsafe fn update_live_telemetry(
             }
             nv_rs_hwmon_update_sample(gpu_id, &sample);
             #[cfg(not(nv_rs_edu_guest))]
-            if let Some(fxp16) = maxwell_sci_hwmon_pwm {
-                let pwm_0_255 = nv_rs_core::gpu::fan_cooler::fxp16_to_hwmon_pwm(fxp16);
-                nv_rs_hwmon_update_fan(gpu_id, 1, pwm_0_255, 0);
+            match maxwell_sci_hwmon_action {
+                nv_rs_core::gpu::fan_cooler::MaxwellSciHwmonAction::PublishPwm(pwm_0_255) => {
+                    nv_rs_hwmon_update_fan(gpu_id, 1, pwm_0_255, 0);
+                }
+                nv_rs_core::gpu::fan_cooler::MaxwellSciHwmonAction::ClearOwned => {
+                    nv_rs_hwmon_update_fan(gpu_id, 0, 0, 0);
+                }
+                nv_rs_core::gpu::fan_cooler::MaxwellSciHwmonAction::NoChange => {}
             }
         }
     }
@@ -8263,7 +8275,10 @@ pub(crate) unsafe fn activate_legacy_runtime(
         };
         let mut legacy_impl = 0u32;
         let mut legacy_ecc = false;
+        #[cfg_attr(any(test, nv_rs_edu_guest), expect(unused_mut, unused_assignments))]
         let mut maxwell_hwmon_limits: Option<(u32, u32)> = None;
+        #[cfg_attr(any(test, nv_rs_edu_guest), expect(unused_mut, unused_assignments))]
+        let mut invalidate_old_maxwell_hwmon_limits = false;
         let rd = |off: u64| -> u32 {
             let mut v = 0u32;
             let _ = nv_rs_pci_read32(pci, off, &mut v);
@@ -8343,12 +8358,17 @@ pub(crate) unsafe fn activate_legacy_runtime(
                     facts.arch()[0],
                     try_rd,
                 );
-            maxwell_hwmon_limits = facts.maxwell_thermal_limits.as_ref().map(|limits| {
+            let new_limits = facts.maxwell_thermal_limits.as_ref().map(|limits| {
                 (
                     limits.slowdown_temp_c().unwrap_or(0),
                     limits.shutdown_temp_c().unwrap_or(0),
                 )
             });
+            let has_new_limits = new_limits
+                .is_some_and(|(temp_max_c, temp_crit_c)| temp_max_c != 0 || temp_crit_c != 0);
+            invalidate_old_maxwell_hwmon_limits =
+                core::mem::replace(&mut facts.maxwell_hwmon_temp_limits_owned, has_new_limits);
+            maxwell_hwmon_limits = has_new_limits.then_some(new_limits.unwrap_or((0, 0)));
             facts.gm107_video_is_sys2clk =
                 nv_rs_core::gpu::maxwell_clock::gm107_video_is_sys2clk(facts.arch(), try_rd);
             refresh_live_pcie_link_caps(facts, pci);
@@ -8384,10 +8404,13 @@ pub(crate) unsafe fn activate_legacy_runtime(
         }
         drop(node_guard);
         #[cfg(all(not(test), not(nv_rs_edu_guest)))]
-        if let Some((temp_max_c, temp_crit_c)) = maxwell_hwmon_limits
-            && (temp_max_c != 0 || temp_crit_c != 0)
         {
-            nv_rs_hwmon_set_limits(gpu_id, 0, temp_max_c, temp_crit_c);
+            if invalidate_old_maxwell_hwmon_limits {
+                nv_rs_hwmon_invalidate_temp_limits(gpu_id);
+            }
+            if let Some((temp_max_c, temp_crit_c)) = maxwell_hwmon_limits {
+                nv_rs_hwmon_set_limits(gpu_id, 0, temp_max_c, temp_crit_c);
+            }
         }
         let is_gp100 = profile.id == nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp100;
         if let Err(err) = retired_pages {
@@ -8566,15 +8589,32 @@ pub(crate) unsafe fn deactivate_runtime(pci: *mut core::ffi::c_void) -> Result<(
             let mut facts = node_ptr
                 .as_mut()
                 .and_then(|node| node.gpus.facts_mut(gpu_id));
+            #[cfg_attr(any(test, nv_rs_edu_guest), expect(unused_mut, unused_assignments))]
+            let mut clear_maxwell_sci_hwmon = false;
+            #[cfg_attr(any(test, nv_rs_edu_guest), expect(unused_mut, unused_assignments))]
+            let mut clear_maxwell_temp_limits = false;
             if let Some(facts) = &mut facts {
                 facts.gv100_gr_static_info_loaded = false;
                 facts.video = None;
                 facts.gp104_topology = None;
                 facts.gr_pes = None;
                 facts.maxwell_thermal_limits = None;
+                clear_maxwell_sci_hwmon =
+                    core::mem::replace(&mut facts.maxwell_sci_hwmon_owned, false);
+                clear_maxwell_temp_limits =
+                    core::mem::replace(&mut facts.maxwell_hwmon_temp_limits_owned, false);
             }
             clear_live_fan_slot(facts, gpu_id);
             nv_rs_rmapi_node_unlock();
+            #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+            {
+                if clear_maxwell_sci_hwmon {
+                    nv_rs_hwmon_update_fan(gpu_id, 0, 0, 0);
+                }
+                if clear_maxwell_temp_limits {
+                    nv_rs_hwmon_invalidate_temp_limits(gpu_id);
+                }
+            }
             nv_rs_rm_api_lock();
             if !retired {
                 return Err(-5);

@@ -3162,6 +3162,10 @@ pub struct GpuFacts {
     /// Active-low polarity for Maxwell `PGC6_SCI_FAN` (`0x10eb10`/`0x10eb14`) decoded from
     /// VBIOS DCB 4.1 GPIO `FAN_PWM` (`None` when unknown/unreadable).
     pub maxwell_sci_fan_inverted: Option<bool>,
+    /// True when the Maxwell SCI path currently owns the published hwmon `pwm1` value.
+    pub maxwell_sci_hwmon_owned: bool,
+    /// True when the Maxwell activation path published `temp1_max`/`temp1_crit` to hwmon.
+    pub maxwell_hwmon_temp_limits_owned: bool,
     /// The VBIOS PERF TEST SPEC record (`nvml_ctrl::read_prom_perf_test_spec`) that
     /// `0x2080a034` returns; `None` keeps the zero fields.
     pub perf_test_spec: Option<crate::rmapi::nvml_ctrl::PerfTestSpec>,
@@ -3604,6 +3608,8 @@ impl GpuFacts {
             thermal_event_regs: None,
             maxwell_thermal_limits: None,
             maxwell_sci_fan_inverted: None,
+            maxwell_sci_hwmon_owned: false,
+            maxwell_hwmon_temp_limits_owned: false,
             perf_test_spec: None,
             vbios_load_record: None,
             vbios_ecc_capable: None,

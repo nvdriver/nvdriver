@@ -1771,6 +1771,22 @@ void nv_rs_hwmon_set_limits(u32 gpu_id,
     nv_rs_hwmon_update_sample(gpu_id, &s);
 }
 
+void nv_rs_hwmon_invalidate_temp_limits(u32 gpu_id)
+{
+    unsigned long flags;
+    struct nv_rs_hwmon_slot *slot = nv_rs_hwmon_lock_slot(gpu_id, &flags);
+    const u32 temp_bits = NV_RS_HWMON_VALID_TEMP_MAX | NV_RS_HWMON_VALID_TEMP_CRIT;
+
+    if (!slot)
+        return;
+    atomic_andnot(temp_bits, &slot->valid_mask);
+    slot->limits_live_bits &= ~temp_bits;
+    atomic_set(&slot->temp_max_mc, 0);
+    atomic_set(&slot->temp_crit_mc, 0);
+    slot->mirror_seq++;
+    spin_unlock_irqrestore(&slot->sample_lock, flags);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 /*
@@ -1843,6 +1859,11 @@ void nv_rs_hwmon_mark_polled(u32 gpu_id)
 void nv_rs_hwmon_set_limits(u32 gpu_id, u32 power_cap_mw, u32 temp_max_c, u32 temp_crit_c)
 {
     (void)gpu_id; (void)power_cap_mw; (void)temp_max_c; (void)temp_crit_c;
+}
+
+void nv_rs_hwmon_invalidate_temp_limits(u32 gpu_id)
+{
+    (void)gpu_id;
 }
 
 u32 nv_rs_hwmon_12vhpwr_pins(void)
