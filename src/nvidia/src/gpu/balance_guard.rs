@@ -1,18 +1,16 @@
 //! Fault rules for GV100 PMU power input balancing (`PMGR LOAD`).
-//!
-//! Pure state machine with no register or kernel access; callers pass each tick's readings,
-//! card VBIOS limits, and monotonic milliseconds. Wired into the runtime tick by a later change.
-//! Stock 580.178.04 PMU firmware (`listing.asm` `0x143e0..0x1454b`, `0x16dfc`) drives the balance
-//! PWM (`0xe118`, period 540 in `0xe114`) without an input-0 stop and waits when its 15-entry
-//! message queue fills (`0x0db1..0x0df5`). These rules watch the balance from RM.
+//! Pure state machine (no register/kernel access); callers pass readings, VBIOS limits, and ms.
+//! Stock 580.178.04 PMU (`listing.asm` `0x143e0..0x1454b`, `0x16dfc`) drives balance PWM (`0xe118`,
+//! period 540 in `0xe114`) with no input-0 stop and waits when its 15-entry MSGQ fills (`0x0db1..0x0df5`).
 
-use super::gv100_p0_boost::MIN_SAFE_GPC_NDIV;
+use super::gv100_p0_boost::{MAX_SAFE_GPC_NDIV, MIN_SAFE_GPC_NDIV};
 
 pub const PWM_PERIOD: u32 = 540;
 pub const MSGQ_FULL: u32 = 15;
 /// Below this total (mW), share/duty/repeat checks are skipped: idle cards draw 29..35%.
 const LOADED_MW: u32 = 100_000;
 const MIN_GPC_NDIV: u32 = MIN_SAFE_GPC_NDIV as u32;
+const MAX_GPC_NDIV: u32 = MAX_SAFE_GPC_NDIV as u32;
 
 /// Card limits from the VBIOS power policy table (`_nv013040rm`) and active runtime settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,11 +121,8 @@ impl Guard {
         }
         let sh = |pm: i32| share_cmp(look.input0_mw, look.total_mw, r0, other, pm);
         self.share_ms = since(last.share_ms, loaded && sh(26).is_gt());
-        self.rise_ms = run(
-            last.rise_ms,
-            loaded && sh(10).is_gt(),
-            look.duty > last.duty,
-        );
+        let rising = loaded && sh(10).is_gt();
+        self.rise_ms = run(last.rise_ms, rising, look.duty > last.duty);
         let pwm_ok = look.period == PWM_PERIOD && look.duty <= PWM_PERIOD;
         let full = loaded && pwm_ok && look.duty == PWM_PERIOD && sh(-10).is_lt();
         self.full_ms = since(last.full_ms, full);
@@ -136,15 +131,17 @@ impl Guard {
         let same = look.total_mw == last.total_mw && look.input0_mw == last.input0_mw;
         self.same_ms = run(last.same_ms, loaded, same);
         (self.total_mw, self.input0_mw, self.duty) = (look.total_mw, look.input0_mw, look.duty);
+        let asked_ok = (MIN_GPC_NDIV..=MAX_GPC_NDIV).contains(&look.asked_ndiv);
         let snap = self.clock_ceiling == 0
             || look.asked_ndiv >= self.clock_ceiling
             || look.ndiv <= look.asked_ndiv;
-        self.clock_drop_ms = since(self.clock_drop_ms, look.asked_ndiv >= MIN_GPC_NDIV && !snap);
-        if look.asked_ndiv >= MIN_GPC_NDIV && (snap || lasts(self.clock_drop_ms, 1_000)) {
+        self.clock_drop_ms = since(self.clock_drop_ms, asked_ok && !snap);
+        if asked_ok && (snap || lasts(self.clock_drop_ms, 1_000)) {
             (self.clock_ceiling, self.clock_drop_ms) = (look.asked_ndiv, 0);
         }
-        let clock_bad = look.asked_ndiv < MIN_GPC_NDIV
-            || !(MIN_GPC_NDIV..=self.clock_ceiling).contains(&look.ndiv);
+        let clock_bad = !asked_ok
+            || !(MIN_GPC_NDIV..=MAX_GPC_NDIV).contains(&look.ndiv)
+            || look.ndiv > self.clock_ceiling;
         let fault = match () {
             () if !pwm_ok => Some(Fault::Pwm),
             () if look.failed => Some(Fault::Silent),
@@ -181,7 +178,6 @@ mod tests {
         max_rail_mv: 760,
         max_celsius: 75,
     };
-
     const fn lk(total_mw: u32, input0_mw: u32, duty: u32) -> Look {
         Look {
             total_mw,
@@ -196,22 +192,19 @@ mod tests {
             failed: false,
         }
     }
-
     fn first(e: u64, lim: &Limits, it: impl IntoIterator<Item = Look>) -> Option<(u64, Fault)> {
         let mut g = Guard::default();
         it.into_iter()
             .zip(0..)
             .find_map(|(l, i)| g.check(l, lim, i * e).fault.map(|f| (i * e, f)))
     }
-
-    fn clk(mut l: Look, a: u32, n: u32) -> Look {
-        (l.asked_ndiv, l.ndiv) = (a, n);
-        l
-    }
-
     #[test]
     fn fault_rules_and_limits() {
         let ok = lk(180_000, 49_300, 490);
+        let clk = |mut l: Look, a, n| {
+            (l.asked_ndiv, l.ndiv) = (a, n);
+            l
+        };
         for e in [50u64, 200] {
             let dn = (0..18).map(|i| lk(45_400, 14_000, 270 - 15 * i));
             let up = (0..12).map(|i| {
@@ -223,11 +216,11 @@ mod tests {
             assert_eq!(first(e, &Q, dn.chain(up).chain(hd)), None);
             assert_eq!(first(e, &Q, (0..60).map(|i| lk(99_999, 38_000, i))), None);
         }
+        let f0 = |l| first(50, &Q, [l]);
         let pair = |a: fn(&mut Look), b: fn(&mut Look), f: Fault| {
             let (mut x, mut y) = (ok, ok);
             a(&mut x);
             b(&mut y);
-            let f0 = |l| first(50, &Q, [l]);
             assert_eq!([f0(x), f0(y)], [None, Some((0, f))]);
         };
         pair(|l| l.rail_mv = 760, |l| l.rail_mv = 761, Rail);
@@ -240,6 +233,10 @@ mod tests {
         pair(|l| l.duty = 540, |l| l.duty = 541, Pwm);
         pair(|_| {}, |l| l.period = 0, Pwm);
         pair(|_| {}, |l| (l.duty, l.period) = (u32::MAX, u32::MAX), Pwm);
+        assert_eq!(f0(clk(ok, 204, 204)), None);
+        for (a, n) in [(205, 205), (204, 205), (205, 126), (u32::MAX, u32::MAX)] {
+            assert_eq!(f0(clk(ok, a, n)), Some((0, Clock)));
+        }
         let v = |i: u32, t, i0, d| lk(t + i % 2, i0, d);
         for e in [50u64, 200] {
             let af = |ms: u64| ms.div_ceil(e) * e;
@@ -253,12 +250,8 @@ mod tests {
             c(60, &|i| i0(i, 66_000), None);
             let b = |i| i0(i, if i == 5 { 66_000 } else { 66_001 });
             c(60, &b, Some((6 * e + 2_000, Input0Rated)));
-            let z = lk(0, 0, 490);
-            c(
-                40,
-                &|i| if i == 0 { ok } else { z },
-                Some((af(500), Missing)),
-            );
+            let (z, z0) = (lk(0, 0, 490), |i| if i == 0 { ok } else { lk(0, 0, 490) });
+            c(40, &z0, Some((af(500), Missing)));
             c(40, &|_| z, Some((af(500), Missing)));
             c(60, &|i| v(i, 250_001, 65_000, 490), Some((2_000, Total)));
             c(30, &|i| v(i, 124_000, 37_250, 425), Some((400, Share)));
@@ -295,5 +288,12 @@ mod tests {
         ca(50, 2, 200_000, 95_001, Some((50, Input0Max)));
         let s = [clk(ok, 158, 158), clk(ok, 74, 74), clk(ok, 74, 126)];
         assert_eq!(first(50, &Q, s), Some((100, Clock)));
+        for (p, a, n) in [(204, 74, 205), (158, 205, 158)] {
+            let s = [clk(ok, p, p), clk(ok, a, n)];
+            assert_eq!(first(50, &Q, s), Some((50, Clock)));
+        }
+        let mut g = Guard::default();
+        assert_eq!(g.check(clk(ok, 205, 204), &Q, 0).fault, Some(Clock));
+        assert_eq!(g.check(clk(ok, 74, 204), &Q, 50).fault, Some(Clock));
     }
 }
