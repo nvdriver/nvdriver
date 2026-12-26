@@ -717,10 +717,9 @@ pub const fn next_lower_hbm_ndiv(current_ndiv: u8) -> Option<u8> {
     None
 }
 
-/// The lowest NDIV a backoff goes to: the surveyed baseline where the card starts below the
-/// Tesla default (63 = 850.5 MHz on a Quadro GV100), else that default. `0` is no baseline.
+/// The surveyed factory NDIV. Use the Tesla V100 default when no baseline was available.
 const fn backoff_floor_ndiv(baseline_ndiv: u8) -> u8 {
-    if baseline_ndiv != 0 && baseline_ndiv < STOCK_V100_NDIV {
+    if baseline_ndiv != 0 {
         baseline_ndiv
     } else {
         STOCK_V100_NDIV
@@ -734,8 +733,8 @@ const fn next_backoff_ndiv(active_ndiv: u8, baseline_ndiv: u8) -> Option<u8> {
         return None;
     }
     match next_lower_hbm_ndiv(active_ndiv) {
-        Some(rung) => Some(rung),
-        None => Some(floor),
+        Some(rung) if rung > floor => Some(rung),
+        _ => Some(floor),
     }
 }
 
@@ -836,12 +835,12 @@ impl HbmAutoBackoff {
     /// after an adaptive backoff re-applies `target` and restores `ceiling_ndiv` whenever
     /// `target != active_ndiv`.
     pub fn on_user_write(&mut self, requested_ndiv: u8) -> Option<u8> {
+        let target = effective_user_target_ndiv(requested_ndiv, STOCK_V100_NDIV);
+        self.apply_user_target(requested_ndiv, target)
+    }
+
+    fn apply_user_target(&mut self, requested_ndiv: u8, target: u8) -> Option<u8> {
         self.user_ndiv = requested_ndiv;
-        let target = if requested_ndiv == 0 {
-            STOCK_V100_NDIV
-        } else {
-            requested_ndiv.clamp(MIN_STOCK_NDIV, MAX_SAFE_NDIV)
-        };
         self.ceiling_ndiv = target;
         if target != self.active_ndiv {
             self.active_ndiv = target;
@@ -1021,6 +1020,7 @@ pub struct HbmSession {
     /// Enabled FBPA partition mask cached from the baseline survey so a transient fuse-read
     /// glitch at teardown cannot block restoring the card to `baseline`.
     pub enabled_fbpa_mask: Option<u16>,
+    backoff_floor_limit: u8,
 }
 
 /// What an [`HbmSession`] step did to the HBM2 clock, for the kernel log (#399).
@@ -1084,6 +1084,7 @@ impl HbmSession {
                         survey_fault: Some(fault),
                         target_ndiv,
                         enabled_fbpa_mask: None,
+                        backoff_floor_limit: STOCK_V100_NDIV,
                     },
                     HbmUnlockStatus::FailedRolledBack,
                 );
@@ -1104,6 +1105,7 @@ impl HbmSession {
                         survey_fault: None,
                         target_ndiv,
                         enabled_fbpa_mask: Some(enabled_mask),
+                        backoff_floor_limit: STOCK_V100_NDIV,
                     },
                     st,
                 )
@@ -1119,6 +1121,7 @@ impl HbmSession {
                         survey_fault: None,
                         target_ndiv,
                         enabled_fbpa_mask: Some(enabled_mask),
+                        backoff_floor_limit: STOCK_V100_NDIV,
                     },
                     st,
                 )
@@ -1132,6 +1135,7 @@ impl HbmSession {
                     survey_fault: fault,
                     target_ndiv,
                     enabled_fbpa_mask: Some(enabled_mask),
+                    backoff_floor_limit: STOCK_V100_NDIV,
                 },
                 st,
             ),
@@ -1169,6 +1173,7 @@ impl HbmSession {
                         survey_fault,
                         target_ndiv,
                         enabled_fbpa_mask: Some(enabled_mask),
+                        backoff_floor_limit: STOCK_V100_NDIV,
                     },
                     st,
                 )
@@ -1182,6 +1187,7 @@ impl HbmSession {
                     survey_fault: fault,
                     target_ndiv,
                     enabled_fbpa_mask: Some(enabled_mask),
+                    backoff_floor_limit: STOCK_V100_NDIV,
                 },
                 st,
             ),
@@ -1199,6 +1205,26 @@ impl HbmSession {
     #[inline]
     pub const fn write_inhibited(&self) -> bool {
         !matches!(self.state, HbmSessionState::Ready)
+    }
+
+    /// Sets the highest believable factory floor from checked PCI product identity.
+    /// A surveyed clock can be a stranded override after a rebind or reload.
+    pub fn set_backoff_device_id(&mut self, device_id: Option<u16>) {
+        const TESLA_V100S_PCIE_32GB: u16 = 0x1df6;
+        self.backoff_floor_limit = if device_id == Some(TESLA_V100S_PCIE_32GB) {
+            MAX_SAFE_NDIV
+        } else {
+            STOCK_V100_NDIV
+        };
+    }
+
+    const fn backoff_baseline_ndiv(&self) -> u8 {
+        let baseline = self.baseline_or_stock_ndiv();
+        if baseline > self.backoff_floor_limit {
+            self.backoff_floor_limit
+        } else {
+            baseline
+        }
     }
 
     /// Returns `true` iff this session has a verified HBM clock (neither currently in
@@ -1448,7 +1474,7 @@ impl HbmSession {
         if self.write_inhibited() {
             return None;
         }
-        let next = self.backoff.on_instability(self.baseline_or_stock_ndiv())?;
+        let next = self.backoff.on_instability(self.backoff_baseline_ndiv())?;
         Some(self.step_to(io, next, delay_us))
     }
 
@@ -1460,18 +1486,10 @@ impl HbmSession {
         requested_ndiv: u8,
         delay_us: impl FnMut(u32),
     ) -> Option<HbmUnlockStatus> {
-        if self.write_inhibited() {
+        if requested_ndiv == self.backoff.user_ndiv {
             return None;
         }
-        let mut target = self.backoff.on_user_request(requested_ndiv)?;
-        if requested_ndiv == 0 {
-            if let Some(base) = self.baseline {
-                target = base.ndiv();
-                self.backoff.ceiling_ndiv = target;
-                self.backoff.active_ndiv = target;
-            }
-        }
-        Some(self.step_to(io, target, delay_us))
+        self.on_user_write(io, requested_ndiv, delay_us)
     }
 
     /// Applies an explicit sysfs write to `v100_hbm_ndiv` / `v100_hbm_ndiv_map` (#260),
@@ -1485,19 +1503,8 @@ impl HbmSession {
         if self.write_inhibited() {
             return None;
         }
-        if requested_ndiv == 0 {
-            if let Some(base) = self.baseline {
-                self.backoff.user_ndiv = 0;
-                let target = base.ndiv();
-                self.backoff.ceiling_ndiv = target;
-                if target == self.backoff.active_ndiv {
-                    return None;
-                }
-                self.backoff.active_ndiv = target;
-                return Some(self.step_to(io, target, delay_us));
-            }
-        }
-        let target = self.backoff.on_user_write(requested_ndiv)?;
+        let target = effective_user_target_ndiv(requested_ndiv, self.baseline_or_stock_ndiv());
+        let target = self.backoff.apply_user_target(requested_ndiv, target)?;
         Some(self.step_to(io, target, delay_us))
     }
 
@@ -1641,9 +1648,9 @@ pub enum HbmQuiesceAbortReason {
 pub const QUIESCE_ABORT_LOG_INTERVAL_TICKS: u32 = 10;
 
 #[inline]
-const fn effective_user_target_ndiv(requested_ndiv: u8, session: &HbmSession) -> u8 {
+const fn effective_user_target_ndiv(requested_ndiv: u8, baseline_ndiv: u8) -> u8 {
     if requested_ndiv == 0 {
-        session.baseline_or_stock_ndiv()
+        baseline_ndiv
     } else if requested_ndiv < MIN_STOCK_NDIV {
         MIN_STOCK_NDIV
     } else if requested_ndiv > MAX_SAFE_NDIV {
@@ -1655,7 +1662,7 @@ const fn effective_user_target_ndiv(requested_ndiv: u8, session: &HbmSession) ->
 
 #[inline]
 const fn required_backoff_target(session: &HbmSession, dbe_urgent: bool) -> Option<u8> {
-    let baseline_ndiv = session.baseline_or_stock_ndiv();
+    let baseline_ndiv = session.backoff_baseline_ndiv();
     if dbe_urgent {
         let floor = backoff_floor_ndiv(baseline_ndiv);
         if session.backoff.active_ndiv > floor {
@@ -1758,7 +1765,8 @@ impl HbmDeferredStep {
             if session.state == HbmSessionState::ClockUnknown
                 && let Some(base) = session.baseline
             {
-                let effective = effective_user_target_ndiv(requested_ndiv, session);
+                let effective =
+                    effective_user_target_ndiv(requested_ndiv, session.baseline_or_stock_ndiv());
                 if requested_ndiv == 0 || effective == base.ndiv() {
                     self.pending_rollback = Some(base);
                     self.pending_rollback_retries = 0;
@@ -1771,7 +1779,8 @@ impl HbmDeferredStep {
             self.pending_user_explicit = true;
             return false;
         }
-        let effective = effective_user_target_ndiv(requested_ndiv, session);
+        let effective =
+            effective_user_target_ndiv(requested_ndiv, session.baseline_or_stock_ndiv());
         if effective == session.backoff.active_ndiv {
             // Same-target rewrite is a no-op: record the accepted user target so a future
             // ECC backoff is preserved, clear any obsolete queued override, and preserve
@@ -1798,7 +1807,8 @@ impl HbmDeferredStep {
     /// Reconciles passive polling of the effective `v100_hbm_ndiv` target (including per-BDF
     /// map additions or removals) with any queued or instability-suppressed target.
     pub fn record_user_request(&mut self, requested_ndiv: u8, session: &mut HbmSession) {
-        let effective = effective_user_target_ndiv(requested_ndiv, session);
+        let effective =
+            effective_user_target_ndiv(requested_ndiv, session.baseline_or_stock_ndiv());
         if self
             .suppressed_effective_ndiv
             .is_some_and(|sup| sup != effective)
@@ -1881,7 +1891,7 @@ impl HbmDeferredStep {
             != 0;
         let next_dbe_urgent = self.dbe_urgent || is_dbe;
         if let Some(pending) = self.pending_user_ndiv {
-            let eff = effective_user_target_ndiv(pending, session);
+            let eff = effective_user_target_ndiv(pending, session.baseline_or_stock_ndiv());
             if !satisfies_pending_backoff(session, next_dbe_urgent, eff) {
                 if eff < session.backoff.active_ndiv {
                     // Weaker decrease (e.g. 82 -> 80 while safety rung is 78): record the
@@ -1921,7 +1931,7 @@ impl HbmDeferredStep {
         if session.write_inhibited() || !self.pending_backoff {
             return false;
         }
-        session.backoff.active_ndiv > backoff_floor_ndiv(session.baseline_or_stock_ndiv())
+        session.backoff.active_ndiv > backoff_floor_ndiv(session.backoff_baseline_ndiv())
             && (self.dbe_urgent || self.pending_backoff_ticks >= MAX_SBE_DEFER_TICKS)
     }
 
@@ -2013,7 +2023,7 @@ impl HbmDeferredStep {
             if !explicit && ndiv == session.backoff.user_ndiv {
                 return None;
             }
-            let target = effective_user_target_ndiv(ndiv, session);
+            let target = effective_user_target_ndiv(ndiv, session.baseline_or_stock_ndiv());
             if target == session.backoff.active_ndiv {
                 session.backoff.user_ndiv = ndiv;
                 session.backoff.ceiling_ndiv = target;
@@ -2063,7 +2073,7 @@ impl HbmDeferredStep {
         }
         if self.pending_backoff {
             let saved_backoff = session.backoff;
-            let baseline_ndiv = session.baseline_or_stock_ndiv();
+            let baseline_ndiv = session.backoff_baseline_ndiv();
             let next_opt = if self.dbe_urgent {
                 session.backoff.on_dbe_disqualify(baseline_ndiv)
             } else {
@@ -5560,6 +5570,64 @@ pub(crate) mod tests {
             .poll_and_apply_quiesced(&mut sess, &mut io, true, |_, _| true, |_| {})
             .is_none());
         assert_eq!(sess.backoff.active_ndiv, 63);
+    }
+
+    #[test]
+    fn v100s_factory_clock_needs_no_ecc_backoff() {
+        for reason in [HbmBackoffReason::EccSbe, HbmBackoffReason::EccDbe] {
+            let mut io = MockGv100::new(82);
+            let (mut session, _) = HbmSession::begin(&mut io, 0, |_| {});
+            session.set_backoff_device_id(Some(0x1df6));
+            let mut deferred = HbmDeferredStep::new();
+            deferred.record_instability(&mut session, reason.bit());
+            for _ in 0..MAX_SBE_DEFER_TICKS {
+                deferred.observe_busy_tick();
+            }
+            assert!(!deferred.needs_active_quiesce(&session), "{reason:?}");
+            assert!(deferred
+                .poll_and_apply_quiesced(&mut session, &mut io, true, |_, _| true, |_| {})
+                .is_none());
+            assert_eq!(io.writes, 0);
+            assert_eq!(session.current_khz, 1_107_000);
+        }
+    }
+
+    #[test]
+    fn v100s_backoff_floor_does_not_exceed_its_factory_maximum() {
+        let mut io = MockGv100::new(84);
+        let (mut session, _) = HbmSession::begin(&mut io, 0, |_| {});
+        session.set_backoff_device_id(Some(0x1df6));
+        assert_eq!(session.baseline_or_stock_ndiv(), 84);
+        assert_eq!(session.backoff_baseline_ndiv(), 82);
+    }
+
+    #[test]
+    fn ecc_backoff_stops_between_ladder_rungs_at_the_factory_clock() {
+        let mut backoff = HbmAutoBackoff::new(82);
+        assert_eq!(backoff.on_instability(80), Some(80));
+        assert_eq!(backoff.on_instability(80), None);
+        assert_eq!(backoff.on_dbe_disqualify(80), None);
+        assert_eq!(backoff.ceiling_ndiv, 80);
+    }
+
+    #[test]
+    fn uncorrectable_error_restores_the_surveyed_high_default() {
+        let mut backoff = HbmAutoBackoff::new(82);
+        assert_eq!(backoff.on_dbe_disqualify(80), Some(80));
+        assert_eq!(backoff.active_ndiv, 80);
+        assert_eq!(backoff.ceiling_ndiv, 80);
+    }
+
+    #[test]
+    fn polling_zero_restores_quadro_below_the_tesla_default() {
+        let mut io = MockGv100::new(63);
+        let (mut session, _) = HbmSession::begin(&mut io, 67, |_| {});
+        assert!(session.on_instability(&mut io, |_| {}).is_some());
+        assert_eq!(session.backoff.active_ndiv, 65);
+        assert!(session.on_user_request(&mut io, 0, |_| {}).is_some());
+        assert_eq!(session.backoff.user_ndiv, 0);
+        assert_eq!(session.backoff.ceiling_ndiv, 63);
+        assert_eq!(survey_gv100_hbm(&mut io).unwrap().ndiv(), 63);
     }
 
     #[test]
