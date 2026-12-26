@@ -43,6 +43,8 @@ FUNCTIONS = [
     "read_vid0_pwm_pair",
     "pmu_read_vid_pwm",
     "pmu_exec_boardobjgrp_rpc",
+    "pmu_require_clean_reply",
+    "pmu_exec_clean_rpc",
     "pmu_exec_unit_grp_rpc",
     "pmu_exec_volt_grp_rpc",
     "runtime_pmu_therm_load",
@@ -84,6 +86,7 @@ FUNCTIONS = [
     "runtime_pmu_volt_step_live",
     "runtime_pmu_volt_ask",
     "runtime_pmu_volt_load",
+    "runtime_pmu_volt_load_for_power",
     "runtime_pmu_volt_init_and_scale",
     "runtime_pmu_volt_restore_to",
     "transport_has_failed",
@@ -202,10 +205,10 @@ def extract_production(bringup_path: Path) -> str:
     assert "(&raw mut (*place).fan).write(None);" in source
     assert "(&raw mut (*place).therm_loaded).write(false);" in source
     assert "(&raw mut (*place).transport).write(pmu_fbq::Transport::default());" in source
+    assert "(&raw mut (*place).volt_groups_loaded).write(None);" in source
     # A failed fan start raises no clock and skips the runtime. Its error then takes the way of a failed CE set-up.
     for check in ("if runtime_result.is_err() {\n        return false;\n    }\n    if nvlink_ready {",
-                  "let start_gpc = if runtime_result.is_ok() { req_gpc } else { 0 };", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),",
-                  "if goes_on && precharged {\n            init_hbm_snap.ndiv\n        } else {\n            0\n        },"):
+                  "let start_gpc = if runtime_result.is_ok() { req_gpc } else { 0 };", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),"):
         assert source.count(check) == 1, check
     chunks.extend(re.findall(r"^const (?:START_VOLT_TRIES|TICK_PMU_US|POWER_READ_US): \w+ = \w+;$", source, re.M))
     start = source.index("struct RuntimeP0State {")
@@ -312,12 +315,25 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         self.assertEqual((len(step), step[0].count("max_gpc_ndiv")), (2, 0))
         self.assertIn(
             "let unwatched_cap = inputs_unwatched .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc)); "
-            "let power_cap = if !power_capping { u16::MAX } else if let Some(cap) = unwatched_cap { cap } "
+            "let read_err = if power_not_asked { read_failed } else { hw_power_mw.is_none() }; "
+            "let gov = &mut tick_aux.power_cap_gov; let power_cap = if !power_capping { "
+            "if effective_pl_mw != 0 && unwatched_cap.is_none() && read_err { "
+            "gov.skip_read_with_work(effective_pl_mw, new_gpc, true, 0); } u16::MAX } "
+            "else if let Some(cap) = unwatched_cap { cap } "
             "else if power_not_asked { // Not read: the cap stays, unless the last read failed. "
-            "tick_aux.power_cap_gov.skip_read(effective_pl_mw, new_gpc, read_failed) } "
-            "else { tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw) };",
+            "gov.skip_read_with_work(effective_pl_mw, new_gpc, read_failed, work_us) } "
+            "else { gov.tick_with_work(tick_limit_mw, new_gpc, hw_power_mw, work_us) };",
             source,
         )
+        # The governor sets the pace, and a change of it reaches the wait of the worker.
+        self.assertIn(
+            "let fast = power_capping && tick_aux.power_cap_gov.wants_fast_tick(); "
+            "if tick_aux.tick_pace.set_fast(fast) {",
+            source,
+        )
+        self.assertIn("unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) }; }", source)
+        self.assertLess(source.index("let mut work_us = tick_aux.busy_watch.work_us_since_last(regs);"), source.index("if is_1hz_tick || lock_changed {"))
+        self.assertEqual((source.count("work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));"), source.count("pmu_pmgr::reset_hw_idle_counters")), (2, 0))
         harness = Path(__file__).with_suffix(".rs").read_text(encoding="utf-8")
         compile_and_run(
             harness.replace("/* PRODUCTION */", production),
