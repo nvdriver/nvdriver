@@ -3913,6 +3913,7 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	struct nv_rs_drm_fb *nv_fb;
 	unsigned int i, num_planes;
 	bool has_unscannable_import = false;
+	bool nvkms_surface = nv_rs_has_window(nv_dev);
 	bool explicit_bl;
 	int ret;
 
@@ -3979,9 +3980,11 @@ static struct drm_framebuffer *nv_rs_fb_create(
 			}
 		}
 		/* As in stock nv_drm_framebuffer_init(), a valid FB can exist without a scanout surface. */
-		if (to_nv_gem(objs[i])->kind != NV_RS_GEM_NVKMS &&
-		    !nv_rs_import_scannable(nv_dev, to_nv_gem(objs[i])))
-			has_unscannable_import = true;
+		if (to_nv_gem(objs[i])->kind != NV_RS_GEM_NVKMS) {
+			nvkms_surface = false;
+			if (!nv_rs_import_scannable(nv_dev, to_nv_gem(objs[i])))
+				has_unscannable_import = true;
+		}
 	}
 
 	/*
@@ -3994,12 +3997,29 @@ static struct drm_framebuffer *nv_rs_fb_create(
 	explicit_bl = (mode_cmd->flags & DRM_MODE_FB_MODIFIERS) != 0 &&
 		      (mode_cmd->modifier[0] >> 56) == 0x03ULL &&
 		      (mode_cmd->modifier[0] & 0x10ULL) != 0ULL;
-	if (!has_unscannable_import && explicit_bl) {
-		for (i = 0; i < num_planes; i++) {
-			if (!nv_rs_pitch_aligned_64b(mode_cmd->pitches[i])) {
-				ret = -EINVAL;
-				goto err_put_objs;
-			}
+	for (i = 0; i < num_planes; i++) {
+		u32 pitch = mode_cmd->pitches[i];
+		u32 offset = mode_cmd->offsets[i];
+		u32 rows = mode_cmd->height / (i ? fmt_info->vsub : 1U);
+
+		if (!has_unscannable_import && explicit_bl && !nv_rs_pitch_aligned_64b(pitch)) {
+			ret = -EINVAL;
+			goto err_put_objs;
+		}
+		/*
+		 * R580 ValidatePlaneProperties requires 1 KiB offsets and
+		 * space for the final row's padding. Only an explicit layout
+		 * guarantees that the submitted pitch is the surface pitch.
+		 * The visible extent above already bounds offset by obj->size.
+		 */
+		if (!nvkms_surface)
+			continue;
+		if (i == 0 && mode_cmd->width == 32 && mode_cmd->height == 32 && pitch == 128)
+			pitch = 256; /* nv_drm_framebuffer_init legacy cursor */
+		if ((offset & 1023U) ||
+		    ((mode_cmd->flags & DRM_MODE_FB_MODIFIERS) && (u64)pitch * rows > objs[i]->size - offset)) {
+			ret = -EINVAL;
+			goto err_put_objs;
 		}
 	}
 

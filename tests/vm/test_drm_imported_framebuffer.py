@@ -187,7 +187,47 @@ static void check_unscannable_bl_dmabuf(u32 width, u32 height, u32 pitch) {
     free(fb);
     assert(!buf.base.refs);
 }
+static void check_surface(u32 offset, u64 size, u64 modifier, bool imported, int expected) {
+    struct nv_rs_kms_device kms_dev = { 0 };
+    struct drm_device dev = { .nv = {
+        .kms_dev = &kms_dev, .modifiers = {modifier, DRM_FORMAT_MOD_INVALID},
+        .caps = { .display_present = 1, .window_channel_class = 0xc67e },
+    } };
+    struct drm_format_info format = { .num_planes = 2, .hsub = 2, .vsub = 2 };
+    struct nv_rs_gem_object native = { .base.size = 32768, .kind = NV_RS_GEM_NVKMS };
+    struct nv_rs_gem_object second = {
+        .base.size = size, .kind = imported ? NV_RS_GEM_USERMEMORY : NV_RS_GEM_NVKMS,
+    };
+    struct drm_file file = { .objects = {&native, &second} };
+    struct drm_mode_fb_cmd2 cmd = {
+        .width = 64, .height = 32, .flags = DRM_MODE_FB_MODIFIERS,
+        .handles = {1, 2}, .pitches = {512, 256}, .offsets = {0, offset},
+        .modifier = {modifier, modifier},
+    };
+    struct drm_framebuffer *fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+
+    if (expected) {
+        assert(fb == ERR_PTR(expected));
+    } else {
+        assert((intptr_t)fb > 0);
+        drm_gem_object_put(fb->obj[0]);
+        drm_gem_object_put(fb->obj[1]);
+        free(fb);
+    }
+    assert(!native.base.refs && !second.base.refs);
+}
+
 int main(void) {
+    /* The second plane has 16 rows of 256 bytes, including final padding. */
+    check_surface(0, 4096, 0, false, 0);
+    check_surface(0, 4095, 0, false, -EINVAL);
+    check_surface(1023, 5120, 0, false, -EINVAL);
+    check_surface(1024, 5120, 0, false, 0);
+    check_surface(1024, 5119, 0x0300000000000010ULL, false, -EINVAL);
+    check_surface(1024, 5120, 0x0300000000000010ULL, false, 0);
+    /* Non-scanout memory skips NVKMS registration but still needs all pixels. */
+    check_surface(1, 4096, 0, true, 0);
+    check_surface(1, 3968, 0, true, -EINVAL);
     /* A window before C97E reads through a context DMA, which an import does not have. */
     check_window(NV_RS_GEM_DMABUF, 1, 1, 0x917c, -EINVAL, -EINVAL);
     check_window(NV_RS_GEM_DMABUF, 1, 1, 0x927c, -EINVAL, -EINVAL);
@@ -228,7 +268,24 @@ int main(void) {
                                        .handles = {1}, .pitches = {256}};
         struct drm_framebuffer *fb;
 
+        /* R580 restores a 256-byte pitch on a 32x32 cursor. A short
+         * backing or unaligned offset must fail before preparation. */
+        dev.nv.caps.display_present = 1;
+        dev.nv.caps.window_channel_class = 0xc67e;
+        cmd.width = 32;
+        cmd.pitches[0] = 128;
+        nvkms.base.size = 4096;
         mock_prepare_scanout_calls = 0;
+        fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+        assert(fb == ERR_PTR(-EINVAL) && !nvkms.base.refs);
+        nvkms.base.size = 8192;
+        cmd.flags = 0;
+        cmd.offsets[0] = 256;
+        fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+        assert(fb == ERR_PTR(-EINVAL) && !nvkms.base.refs);
+        assert(!mock_prepare_scanout_calls);
+        cmd.flags = DRM_MODE_FB_MODIFIERS;
+        cmd.offsets[0] = 0;
         mock_prepare_scanout_rc = -ENOMEM;
         fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
         assert(fb == ERR_PTR(-ENOMEM));
