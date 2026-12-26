@@ -87,12 +87,20 @@ impl Gm107Gddr5Profile {
     }
 }
 
+pub const TOUCHED_CONFIG0: u8 = 1 << 0;
+pub const TOUCHED_CONFIG3: u8 = 1 << 1;
+pub const TOUCHED_CONFIG4: u8 = 1 << 2;
+pub const TOUCHED_ALL: u8 = TOUCHED_CONFIG0 | TOUCHED_CONFIG3 | TOUCHED_CONFIG4;
+
 /// Factory baseline snapshot for exact teardown restoration and rollback.
+/// `touched` tracks which registers were actually written during `apply_gm107_gddr5`
+/// so `restore_gm107_gddr5` never writes untouched registers (e.g. `CONFIG0` for `Mild`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Gm107Gddr5Snapshot {
     pub config0: u32,
     pub config3: u32,
     pub config4: u32,
+    pub touched: u8,
 }
 
 /// Result of applying a tuned timing profile.
@@ -202,16 +210,34 @@ fn write_and_verify<I: RegisterIo>(
     Ok(())
 }
 
-/// Restores `config0`, `config3`, and `config4` in safe loosening order with
-/// readback verification.
+/// Restores every register marked in `snap.touched` in safe loosening order
+/// (`CONFIG0`, `CONFIG3`, `CONFIG4`) with readback verification. Does not
+/// short-circuit on the first failure so all other touched registers are still
+/// restored before returning the first error.
 pub fn restore_gm107_gddr5<I: RegisterIo>(
     io: &mut I,
     snap: &Gm107Gddr5Snapshot,
 ) -> Result<(), Gm107Gddr5Error> {
-    write_and_verify(io, FBPA_CONFIG0, snap.config0)?;
-    write_and_verify(io, FBPA_CONFIG3, snap.config3)?;
-    write_and_verify(io, FBPA_CONFIG4, snap.config4)?;
-    Ok(())
+    let mut first_err = None;
+    if (snap.touched & TOUCHED_CONFIG0) != 0 {
+        if let Err(err) = write_and_verify(io, FBPA_CONFIG0, snap.config0) {
+            first_err = first_err.or(Some(err));
+        }
+    }
+    if (snap.touched & TOUCHED_CONFIG3) != 0 {
+        if let Err(err) = write_and_verify(io, FBPA_CONFIG3, snap.config3) {
+            first_err = first_err.or(Some(err));
+        }
+    }
+    if (snap.touched & TOUCHED_CONFIG4) != 0 {
+        if let Err(err) = write_and_verify(io, FBPA_CONFIG4, snap.config4) {
+            first_err = first_err.or(Some(err));
+        }
+    }
+    match first_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
 /// Validates board identity, GDDR5 mode, and refresh/`tRFC` guards, captures
@@ -240,10 +266,11 @@ pub fn apply_gm107_gddr5<I: RegisterIo>(
     }
     let config3 = read_checked(io, FBPA_CONFIG3)?;
     let config4 = read_checked(io, FBPA_CONFIG4)?;
-    let snap = Gm107Gddr5Snapshot {
+    let mut snap = Gm107Gddr5Snapshot {
         config0,
         config3,
         config4,
+        touched: 0,
     };
     let (target_config0, target_config3, target_config4) = compute_targets(snap, profile);
     if target_config0 == config0 && target_config3 == config3 && target_config4 == config4 {
@@ -252,18 +279,21 @@ pub fn apply_gm107_gddr5<I: RegisterIo>(
 
     let step = (|| {
         if target_config3 != config3 {
+            snap.touched |= TOUCHED_CONFIG3;
             write_and_verify(io, FBPA_CONFIG3, target_config3)?;
         }
         if target_config4 != config4 {
+            snap.touched |= TOUCHED_CONFIG4;
             write_and_verify(io, FBPA_CONFIG4, target_config4)?;
         }
         if target_config0 != config0 {
+            snap.touched |= TOUCHED_CONFIG0;
             write_and_verify(io, FBPA_CONFIG0, target_config0)?;
         }
         Ok(())
     })();
     if let Err(err) = step {
-        if restore_gm107_gddr5(io, &snap).is_err() {
+        if snap.touched != 0 && restore_gm107_gddr5(io, &snap).is_err() {
             return Err(Gm107Gddr5Error::RollbackFailed(snap));
         }
         return Err(err);
@@ -381,6 +411,7 @@ mod tests {
             config0: io.config0,
             config3: io.config3,
             config4: io.config4,
+            touched: TOUCHED_ALL,
         };
         assert_eq!(config3_t0(snap.config3), 25);
         assert_eq!(config4_t1(snap.config4), 6);
@@ -468,6 +499,7 @@ mod tests {
             config0: 0x1042_7e30,
             config3: with_t0(0x2200_32ef, 8),
             config4: with_t1(0x4363_0033, 2),
+            touched: 0,
         };
         for profile in [
             Gm107Gddr5Profile::Mild,
@@ -483,9 +515,55 @@ mod tests {
             config0: 0x144a_7e37,
             config3: with_t0(0x2200_32ef, 25),
             config4: with_t1(0x4363_0033, 6),
+            touched: 0,
         };
         let (_, c3, c4) = compute_targets(mild_stock, Gm107Gddr5Profile::Mild);
         assert_eq!(config3_t0(c3), 20);
         assert_eq!(config4_t1(c4), 5);
+    }
+
+    #[test]
+    fn mild_restore_skips_config0_and_tight_attempts_all_regs() {
+        let mut io = MockFbpa::k2200();
+        let (orig_c0, orig_c3, orig_c4) = (io.config0, io.config3, io.config4);
+
+        let mild = apply_gm107_gddr5(
+            &mut io,
+            K2200_DEVICE_ID,
+            K2200_SUBSYSTEM_ID,
+            Gm107Gddr5Profile::Mild,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(mild.snapshot.touched, TOUCHED_CONFIG3 | TOUCHED_CONFIG4);
+        io.corrupt_readback_reg = Some(FBPA_CONFIG0);
+        assert_eq!(restore_gm107_gddr5(&mut io, &mild.snapshot), Ok(()));
+        assert_eq!(
+            (io.config0, io.config3, io.config4),
+            (orig_c0, orig_c3, orig_c4)
+        );
+        // Only CONFIG3 and CONFIG4 were written during apply (2) + restore (2).
+        assert_eq!(io.writes, 4);
+
+        io.corrupt_readback_reg = None;
+        let tight = apply_gm107_gddr5(
+            &mut io,
+            K2200_DEVICE_ID,
+            K2200_SUBSYSTEM_ID,
+            Gm107Gddr5Profile::Tight,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(tight.snapshot.touched, TOUCHED_ALL);
+        io.corrupt_readback_reg = Some(FBPA_CONFIG0);
+        assert!(matches!(
+            restore_gm107_gddr5(&mut io, &tight.snapshot),
+            Err(Gm107Gddr5Error::ReadbackMismatch {
+                reg: FBPA_CONFIG0,
+                ..
+            })
+        ));
+        assert_eq!(io.config3, orig_c3);
+        assert_eq!(io.config4, orig_c4);
     }
 }
