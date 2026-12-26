@@ -1140,6 +1140,10 @@ pub trait Engine {
         None
     }
 
+    /// Frees the page directories of [`Self::native_space_pdb`] that are not in use any more. `in_use` takes the GPU, the
+    /// space and its root.
+    fn release_native_spaces(&mut self, _in_use: &dyn Fn(u32, u64, u64) -> bool) {}
+
     /// Maps a `0x3e` system-memory allocation (`os_token`, `page_count` 4 KiB pages) at GPU
     /// virtual address `va` in the GPU's RM-managed default VA space and flushes the MMU TLB.
     /// `read_only`: the PTEs get READ_ONLY (MMU v2 bit 6).

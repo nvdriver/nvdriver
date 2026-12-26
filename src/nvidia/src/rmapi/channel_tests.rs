@@ -104,6 +104,8 @@ pub(super) struct RecordingEngine {
     pub no_replayable_faults: bool,
     /// Result of `native_space_pdb` for a native explicit VA space (None: not supported).
     pub native_pdb: Option<u64>,
+    /// The GPU, space and root of these results, until the core lets the engine free them.
+    pub native_roots: Vec<(u32, u64, u64)>,
     pascal_pool: Option<u64>,
     pub(super) gp107_ramfc: bool,
     pub(super) cuda_boost_provider: bool,
@@ -162,6 +164,7 @@ impl Default for RecordingEngine {
             dummy: None,
             no_replayable_faults: false,
             native_pdb: None,
+            native_roots: Vec::new(),
             pascal_pool: None,
             gp107_ramfc: false,
             cuda_boost_provider: false,
@@ -359,7 +362,15 @@ impl Engine for RecordingEngine {
     fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Option<u64> {
         self.log
             .push(format!("native-pdb gpu={gpu:x} space={space_id}"));
-        self.native_pdb
+        let root = self.native_pdb?;
+        if !self.native_roots.contains(&(gpu, space_id, root)) {
+            self.native_roots.push((gpu, space_id, root));
+        }
+        Some(root)
+    }
+    fn release_native_spaces(&mut self, in_use: &dyn Fn(u32, u64, u64) -> bool) {
+        self.native_roots
+            .retain(|&(gpu, space_id, root)| in_use(gpu, space_id, root));
     }
     fn services_replayable_faults(&mut self, _: u32) -> bool {
         !self.no_replayable_faults
@@ -1955,6 +1966,85 @@ fn native_explicit_space_channel_uses_per_space_page_dir() {
         "native_space_pdb was not called: {:?}",
         world.engine.log
     );
+}
+
+/// The native space `NATIVE` with a channel in it, and what the engine has of it.
+fn native_space_with_a_channel(world: &mut World) -> (u32, u64, u64) {
+    const ROOT: u64 = 0x7_fde1_2000;
+    world.native_space(NATIVE, ROOT);
+    let group = group_params(0, NATIVE, 1);
+    assert_eq!(world.alloc(DEVICE, TSG, channel::CLASS_GROUP, &group).0, 0);
+    let share = share_params(NATIVE, 0, 0);
+    assert_eq!(world.alloc(TSG, SHARE, channel::CLASS_SHARE, &share).0, 0);
+    let workload = ChannelParams::workload(0, NOTIFIER, SHARE);
+    assert_eq!(world.channel(TSG, CH0, &workload).0, 0);
+    let space = world.node.classes.space_id_of(world.client, NATIVE);
+    let held = (GPU, space, ROOT);
+    assert_eq!(world.engine.native_roots, [held]);
+    held
+}
+const NATIVE: u32 = 0x5c00_0090;
+
+/// Every start of a program makes a space, so its page directory must not outlast it. Another client may have the
+/// space too, as the OpenGL library's second client has.
+#[test]
+fn the_page_directory_of_a_native_space_ends_with_its_last_handle() {
+    let mut world = World::new();
+    let held = native_space_with_a_channel(&mut world);
+    let first = world.client;
+    let second = world.root(world.who.owner);
+    world.populate(second);
+    let mut dup = [0u8; 28];
+    for (at, value) in [second, DEVICE, NATIVE, first, NATIVE]
+        .into_iter()
+        .enumerate()
+    {
+        put(&mut dup, at * 4, value);
+    }
+    let who = world.who;
+    let (rc, reply, _) = world.call(&who, escape::RM_DUP_OBJECT, true, &dup, &[], &mut []);
+    assert_eq!((rc, word(&reply, 24)), (0, 0));
+
+    assert_eq!(world.free(TSG), 0);
+    assert_eq!(world.engine.native_roots, [held]);
+    // The client with its handle, and then the copy.
+    assert_eq!(world.free(first), 0);
+    assert_eq!(world.engine.native_roots, [held]);
+    world.client = second;
+    assert_eq!(world.free(NATIVE), 0);
+    assert_eq!(world.engine.native_roots, []);
+}
+
+#[test]
+fn the_page_directories_of_a_client_end_with_it() {
+    let mut world = World::new();
+    native_space_with_a_channel(&mut world);
+    let client = world.client;
+    assert_eq!(world.free(client), 0);
+    assert_eq!(world.engine.native_roots, []);
+}
+
+/// The hardware may still walk the page directory of a channel whose stop is not confirmed.
+#[test]
+fn a_page_directory_waits_for_the_stop_of_its_channel() {
+    let mut world = World::new();
+    let held = native_space_with_a_channel(&mut world);
+    let classes = &mut world.node.classes;
+    assert!(classes.channels.set_context_bound(world.client, CH0, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    world.engine.fail = Some(("runlist-begin", NvStatus(0x65)));
+    let client = world.client;
+    assert_eq!(world.free(client), 0);
+    assert_eq!(world.engine.native_roots, [held]);
+
+    world.engine.fail = None;
+    let channels = &mut world.node.classes.channels;
+    channels.recover_retired_channels(&mut world.engine, GPU);
+    // It goes with the next client that ends.
+    world.client = world.root(world.who.owner);
+    let other = world.client;
+    assert_eq!(world.free(other), 0);
+    assert_eq!(world.engine.native_roots, []);
 }
 
 /// P0-3b: a legacy-mode channel (its internal SYNC/ASYNC shares share one native space)

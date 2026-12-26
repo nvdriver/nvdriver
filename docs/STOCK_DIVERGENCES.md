@@ -4324,3 +4324,16 @@ a new entry starts at SD-26.
 - **Suspect it when:** a channel stops with an MMU fault a little behind a map whose length is no multiple of 64 KiB.
 - **Code:** `src/nvidia/src/rmapi/node.rs` (`dma_map_page`, comment `stock divergence SD-288`).
 - **Status:** open.
+
+### SD-289: an empty page directory of a native address space stays until the space ends
+
+- **Stock:** frees a table or a directory as soon as nothing in it is valid, sparse or reserved (`mmu_walk.c:714` and
+  `_mmuWalkPdeRelease`, 580.178.04), and the rest with the space (`gvaspaceDestruct_IMPL`).
+- **nvdriver:** an unmap frees the empty tables of the last level only. The directories above them stay until the space
+  ends, and all of them until the engine stops for the shared default space.
+- **Why:** they are small, 8 KiB for 512 MiB of addresses, and a program comes back to the same addresses.
+- **Stock's likely reason:** its walker counts the entries of each level, so it knows an empty one without a search.
+- **Suspect it when:** a program that runs for long and never uses an address twice runs out of page table memory: maps
+  fail with `NV_ERR_NO_MEMORY`, and bring-up note `0x49570002` at the unload is far above the one at the start.
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`release_ended_spaces`, comment `stock divergence SD-289`).
+- **Status:** open.

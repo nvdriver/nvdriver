@@ -11402,6 +11402,22 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             || self.channels.root_in_use(gpu, address, sysmem)
     }
 
+    /// Whether the page directory at `root` of the native space `space_id` is still needed: by a handle to the space, by
+    /// a channel (also one whose stop is not confirmed yet), by a mapping, or by a range that an unconfirmed unmap left.
+    fn native_space_in_use(&self, gpu: u32, space_id: u64, root: u64) -> bool {
+        self.spaces
+            .iter()
+            .flatten()
+            .any(|entry| entry.space_id == space_id)
+            || self.channels.root_in_use(gpu, root, false)
+            || self
+                .dma_maps
+                .iter()
+                .flatten()
+                .any(|rec| dma_record_matches_space(rec, gpu, root, space_id))
+            || self.has_overlapping_quarantined_va(gpu, root, space_id, 0, u64::MAX)
+    }
+
     /// Records (or with `None` forgets) the page directory of an externally owned
     /// address space across every live handle sharing its `space_id`: what
     /// `gvaspaceExternalRootDirCommit` `_nv034568rm` and
@@ -14802,6 +14818,16 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         }
     }
 
+    /// Lets the engine free the page directories of the native spaces that have ended. A space that something still
+    /// needs here (a channel whose stop is not confirmed, say) goes with a later one.
+    #[inline(never)]
+    fn release_native_spaces(&mut self) {
+        let classes = &*self.classes;
+        self.engine.release_native_spaces(&|gpu, space_id, root| {
+            classes.native_space_in_use(gpu, space_id, root)
+        });
+    }
+
     /// The DMA mappings of `object`, which [`Objects::destruct`] frees. `other_sparse_ref` is another
     /// handle on the same sparse reservation. Not inlined: the module check allows a kernel function
     /// a frame of 1024 bytes, and `destruct` was close to it.
@@ -16257,6 +16283,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         self.release_freed_memory(object, held_by_channel, keep_sparse_orphan);
         if object.client == object.handle {
             self.classes.remove_client(self.os, object.client);
+            self.release_native_spaces();
             return;
         }
         let Some(entry) = self.classes.remove(object.client, object.handle) else {
@@ -16279,6 +16306,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             self.classes
                 .memory
                 .drop_orphans(object.client, object.handle);
+            self.release_native_spaces();
         }
         // subdeviceDestruct: the client's compute-mode reservation goes with any of its
         // subdevices on that GPU.

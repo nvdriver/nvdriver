@@ -1529,6 +1529,23 @@ struct Pt4kAllocation {
     generation: u64,
 }
 
+/// A page that [`LiveEngine::alloc_table`] took, for [`LiveEngine::give_back_table`] while nothing points to it.
+#[derive(Clone, Copy)]
+struct NewTable {
+    phys: u64,
+    bytes: u64,
+    reused: bool,
+    saved_cursor: u64,
+}
+
+/// A page of the page directory `root` of a native space: the root itself or a table below it.
+#[derive(Clone, Copy)]
+struct NativeSpacePage {
+    root: u64,
+    phys: u64,
+    bytes: u64,
+}
+
 /// Per-TSG runlist tracking entry for clean preemption/teardown without a 64-TSG cap.
 #[derive(Clone, Copy)]
 pub struct TsgTrack {
@@ -1950,6 +1967,9 @@ pub struct LiveEngine {
     /// explicit `Constructed::New` spaces on pre-GSP GPUs. Stock keeps one root per VA space;
     /// P0-3 isolates clients at equal VAs instead of sharing `rm_default_pdb`.
     pub native_space_pdbs: KernelVec<(u64, u64)>,
+    /// All pages of the directories in `native_space_pdbs`, for [`Self::release_ended_spaces`]. Stock's walker lists
+    /// the tables of a space in host memory too.
+    native_space_pages: KernelVec<NativeSpacePage>,
     /// True if the most recent failed default-space map could not confirm rollback of written PTEs.
     pub last_map_unconfirmed: bool,
     /// True if the most recent failed default-space map wrote at least one PTE before failing
@@ -2260,6 +2280,7 @@ impl LiveEngine {
             dummy_page: 0,
             rm_default_pdb: 0,
             native_space_pdbs: KernelVec::new(),
+            native_space_pages: KernelVec::new(),
             last_map_unconfirmed: false,
             last_map_touched_ptes: false,
             runlist_bufs: [[0; 2]; MAX_RUNLISTS],
@@ -2485,7 +2506,7 @@ impl LiveEngine {
         self.failed_pte_restores_overflow = false;
         self.unresolved_pd_migrations.clear_and_free();
         self.external_pd_roots.clear_and_free();
-        self.native_space_pdbs.clear_and_free();
+        self.forget_native_spaces();
     }
 
     /// Allocates a coherent 16 KiB sysmem ring and enables GV100 replayable MMU fault
@@ -3565,12 +3586,13 @@ impl LiveEngine {
         } else {
             0x1000
         };
-        let saved_cursor = self.vram_cursor;
-        let root = self.alloc_vram(root_bytes, 0x1000)?;
+        let table = self.alloc_table(0, root_bytes)?;
+        let root = table.phys;
         if self.pramin_zero_checked(root, root_bytes).is_err()
             || self.flush_bus_checked().is_err()
+            || self.native_space_pdbs.push((space_id, root)).is_none()
         {
-            self.vram_cursor = saved_cursor;
+            self.give_back_table(table);
             return None;
         }
         // The saved golden GR context (used by a native channel without a private MAIN
@@ -3580,14 +3602,102 @@ impl LiveEngine {
             && self.uses_mmu_v2()
             && self.map_global_ctx_in_pdb(root).is_err()
         {
-            self.vram_cursor = saved_cursor;
-            return None;
-        }
-        if self.native_space_pdbs.push((space_id, root)).is_none() {
-            self.vram_cursor = saved_cursor;
+            if let Some(entry) = self.native_space_pdbs.iter_mut().find(|entry| entry.1 == root) {
+                entry.0 = 0;
+            }
+            self.release_ended_spaces(&|_, _| true);
             return None;
         }
         Some(root)
+    }
+
+    fn forget_native_spaces(&mut self) {
+        self.native_space_pdbs.clear_and_free();
+        self.native_space_pages.clear_and_free();
+    }
+
+    fn is_native_root(&self, pde3: u64) -> bool {
+        self.native_space_pdbs.iter().any(|&(_, root)| root == pde3)
+    }
+
+    /// Takes a page for the tables below `root`, or with `root` 0 for the root of a new native space.
+    fn alloc_table(&mut self, root: u64, bytes: u64) -> Option<NewTable> {
+        let native = root == 0 || self.is_native_root(root);
+        if native && !self.native_space_pages.reserve_one() {
+            return None;
+        }
+        let saved_cursor = self.vram_cursor;
+        let (phys, reused) = self.alloc_vram_pt_tracked(bytes, self.is_default_pdb(root))?;
+        if native {
+            let root = if root == 0 { phys } else { root };
+            let _ = self.native_space_pages.push(NativeSpacePage { root, phys, bytes });
+        }
+        Some(NewTable { phys, bytes, reused, saved_cursor })
+    }
+
+    /// Takes back the page allocated last.
+    fn give_back_table(&mut self, table: NewTable) {
+        self.native_space_pages.retain_unordered(|page| page.phys != table.phys);
+        if !table.reused {
+            if table.bytes == 0x1000 {
+                let _ = self.owned_pt_4k.pop();
+            }
+            self.vram_cursor = table.saved_cursor;
+            return;
+        }
+        let _ = match table.bytes {
+            0x1000 => self.free_pt_4k.push(table.phys),
+            0x2000 => self.free_pt_8k.push(table.phys),
+            _ => None,
+        };
+    }
+
+    /// Frees the page directories of the native spaces that have ended, as stock does with the space
+    /// (`gvaspaceDestruct_IMPL`: `mmuWalkLevelInstancesForceFree`, `mmuWalkDestroy`). Until then empty directories stay
+    /// (stock divergence SD-289). `in_use(space, root)`: the RM API still has the space, or something of it. No space
+    /// has the identity 0.
+    #[inline(never)]
+    pub fn release_ended_spaces(&mut self, in_use: &dyn Fn(u64, u64) -> bool) {
+        // The tables of Maxwell's MMU are not in `native_space_pages`.
+        if !self.active || self.pci.is_null() || !self.uses_mmu_v2() {
+            return;
+        }
+        let mut index = 0;
+        while let Some(&(space, root)) = self.native_space_pdbs.as_slice().get(index) {
+            if (space != 0 && in_use(space, root)) || !self.free_native_root(root) {
+                index += 1;
+            }
+        }
+    }
+
+    /// Frees the pages of `root`, which no channel has any more. False, and nothing is freed, without a confirmed
+    /// invalidation: the MMU may still hold addresses of the tables.
+    fn free_native_root(&mut self, root: u64) -> bool {
+        let count = |bytes| self.native_space_pages.iter().filter(|p| p.root == root && p.bytes == bytes).count();
+        let (small, large) = (count(0x1000), count(0x2000));
+        if self.prepared_map_pdb == root
+            || self.pdb_has_unresolved_migration(root)
+            || !self.free_pt_4k.reserve_total(self.free_pt_4k.len() + small)
+            || !self.free_pt_8k.reserve_total(self.free_pt_8k.len() + large)
+            || self.flush_bus_checked().is_err()
+            || self.flush_tlb_checked(root).is_err()
+        {
+            return false;
+        }
+        // What was still to be repaired in the tables goes with them. A later attempt would write to pages that are
+        // someone else's by then.
+        self.unresolved_pt_detaches.retain_unordered(|detach| detach.pde3 != root);
+        self.failed_pte_restores.retain_unordered(|restore| restore.pdb != root);
+        self.native_space_pdbs.retain_unordered(|entry| entry.1 != root);
+        let (free_4k, free_8k) = (&mut self.free_pt_4k, &mut self.free_pt_8k);
+        self.native_space_pages.retain_unordered(|page| {
+            if page.root == root {
+                let _ = if page.bytes == 0x1000 { free_4k.push(page.phys) } else { free_8k.push(page.phys) };
+            }
+            page.root != root
+        });
+        self.on_full_invalidation_confirmed(PdRetirement::AbandonedOnly);
+        true
     }
 
     fn is_default_pdb(&self, pde3: u64) -> bool {
@@ -3687,6 +3797,7 @@ impl LiveEngine {
         if !pool.as_slice().contains(&child_phys) && pool.push(child_phys).is_none() {
             return false;
         }
+        self.native_space_pages.retain_unordered(|page| page.phys != child_phys);
         let range = child_phys..child_phys + child_bytes;
         self.failed_pte_restores
             .retain_unordered(|restore| !range.contains(&restore.pte_addr));
@@ -4148,7 +4259,6 @@ impl LiveEngine {
         created_links: &mut KernelVec<CreatedPtLink>,
         ancestors: &mut CreatedAncestorTracker,
     ) -> Result<u64, NvStatus> {
-        let is_default_root = self.is_default_pdb(pde3);
         let pde3_index = nv_rs_core::uvm::mmu_v2::va_indices_4k(va).0 as u8;
         let mut read_or_alloc = |entry_addr: u64,
                                  bytes: u64,
@@ -4185,30 +4295,10 @@ impl LiveEngine {
                     {
                         return Err(status::NO_MEMORY);
                     }
-                    let saved_cursor = self.vram_cursor;
-                    let (page, reused) = self
-                        .alloc_vram_pt_tracked(bytes, is_default_root)
-                        .ok_or(status::NO_MEMORY)?;
-                    let rollback_alloc = |this: &mut Self| {
-                        if reused {
-                            match bytes {
-                                0x1000 => {
-                                    let _ = this.free_pt_4k.push(page);
-                                }
-                                0x2000 => {
-                                    let _ = this.free_pt_8k.push(page);
-                                }
-                                _ => {}
-                            }
-                        } else {
-                            if bytes == 0x1000 {
-                                let _ = this.owned_pt_4k.pop();
-                            }
-                            this.vram_cursor = saved_cursor;
-                        }
-                    };
+                    let table = self.alloc_table(pde3, bytes).ok_or(status::NO_MEMORY)?;
+                    let page = table.phys;
                     if let Err(st) = self.pramin_zero_checked(page, bytes) {
-                        rollback_alloc(self);
+                        self.give_back_table(table);
                         return Err(st);
                     }
                     // Once the parent PDE write may have stored, record the link so caller
@@ -4233,7 +4323,7 @@ impl LiveEngine {
                                 sparse_adopt_pending: false,
                             });
                         } else {
-                            rollback_alloc(self);
+                            self.give_back_table(table);
                         }
                         return Err(st);
                     }
@@ -5730,7 +5820,7 @@ impl LiveEngine {
 
     /// Whether `pde3` is a page directory the engine made for an address space of RM.
     fn owns_root(&self, pde3: u64) -> bool {
-        self.is_default_pdb(pde3) || self.native_space_pdbs.iter().any(|&(_, root)| root == pde3)
+        self.is_default_pdb(pde3) || self.is_native_root(pde3)
     }
 
     /// Maps a contiguous VRAM range `[vram_phys, vram_phys + size)` at `va_base` in `pde3`
@@ -7150,7 +7240,7 @@ impl LiveEngine {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
-        self.native_space_pdbs.clear_and_free();
+        self.forget_native_spaces();
         for slot in self.p2p_peers.iter_mut() {
             unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
         }
@@ -9219,7 +9309,7 @@ impl LiveEngine {
             self.bar1_identity_bytes = 0;
         }
         self.rm_default_pdb = 0;
-        self.native_space_pdbs.clear_and_free();
+        self.forget_native_spaces();
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.pci = core::ptr::null_mut();
@@ -10236,7 +10326,7 @@ impl LiveEngine {
         self.last_map_unconfirmed = false;
         self.last_map_touched_ptes = false;
         self.rm_default_pdb = 0;
-        self.native_space_pdbs.clear_and_free();
+        self.forget_native_spaces();
         self.active = false;
         self.dummy_page = 0;
         if let Some(dummy) = self.alloc_vram(0x1000, 0x1000) {
@@ -11832,6 +11922,11 @@ impl Engine for LiveEngine {
 
     fn native_space_pdb(&mut self, _gpu: u32, space_id: u64) -> Option<u64> {
         self.ensure_native_space_pdb(space_id)
+    }
+
+    fn release_native_spaces(&mut self, in_use: &dyn Fn(u32, u64, u64) -> bool) {
+        let gpu = self.gpu_id;
+        self.release_ended_spaces(&|space, root| in_use(gpu, space, root));
     }
 
     fn map_default_sysmem(
@@ -16418,6 +16513,12 @@ impl Engine for LiveEnginePool {
     fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Option<u64> {
         self.by_gpu_mut(gpu)
             .and_then(|e| e.ensure_native_space_pdb(space_id))
+    }
+
+    fn release_native_spaces(&mut self, in_use: &dyn Fn(u32, u64, u64) -> bool) {
+        for engine in self.engines.iter_mut() {
+            engine.release_native_spaces(in_use);
+        }
     }
 
     fn map_default_sysmem(
@@ -33196,6 +33297,129 @@ mod tests {
             );
         }
         engine.clear_and_free();
+    }
+
+    /// [`big_page_engine`] with video memory behind the global buffers of a graphics context.
+    fn graphics_space_engine(mock: &MockPraminGuard) -> LiveEngine {
+        let (mut eng, _) = big_page_engine(mock);
+        let resources = crate::gp107_firmware::Gp107RuntimeResources::test_with_globals(0, 0, 0x3_0000_0000, 0x4_0000);
+        eng.gp107_graphics = Some(resources);
+        eng
+    }
+
+    /// 64 KiB pages and 4 KiB pages in two far corners of the space `space`, as a program has them.
+    const PROGRAM_MAPS: [(u64, u64, u64); 2] = [(0x20_0000, 0x1_0000, 0x4_0000), (0x9_4020_3000, 0x1000, 0x3000)];
+
+    fn program_space(eng: &mut LiveEngine, space: u64) -> u64 {
+        let root = eng.ensure_native_space_pdb(space).unwrap();
+        for (va, _, size) in PROGRAM_MAPS {
+            let (va, phys) = (va + space * 0x20_0000, 0x80_0000 + (va & 0xffff));
+            assert_eq!(eng.map_vram_in_pdb_full(root, va, phys, size, 0, false, false, false), status::OK);
+        }
+        root
+    }
+
+    /// Stock frees the page directory of a space with the space, and so must we: every start of a program makes one.
+    #[test]
+    fn the_page_directory_of_an_ended_space_goes_to_the_next_one() {
+        let mock = MockPraminGuard::install();
+        let mut eng = graphics_space_engine(&mock);
+        let first = program_space(&mut eng, 11);
+        let (cursor, pages) = (eng.vram_cursor, eng.native_space_pages.len());
+        eng.release_ended_spaces(&|_, _| true);
+        assert!(eng.is_native_root(first) && eng.free_pt_4k.is_empty() && eng.free_pt_8k.is_empty());
+
+        for space in 12..20u64 {
+            // The space 1 goes on, and its directory is asked for by both of its names.
+            let bystander = eng.native_space_pdbs.as_slice()[0];
+            eng.release_ended_spaces(&|space, root| (space, root) == bystander);
+            assert_eq!(eng.native_space_pdbs.as_slice(), [bystander]);
+            assert_eq!(eng.free_pt_4k.len() + eng.free_pt_8k.len(), pages);
+            assert!(eng.native_space_pages.is_empty());
+
+            let root = program_space(&mut eng, space);
+            assert_eq!((eng.vram_cursor, eng.native_space_pages.len()), (cursor, pages));
+            assert!(eng.free_pt_4k.is_empty() && eng.free_pt_8k.is_empty());
+            for (va, page, size) in PROGRAM_MAPS {
+                let phys = 0x80_0000 + (va & 0xffff);
+                let va = va + space * 0x20_0000;
+                assert_mapped(&mock, root, va..va + size, phys, page, 0);
+                // Nothing of the space before it.
+                assert_unmapped(&mock, root, va - 0x20_0000..va - 0x20_0000 + size);
+            }
+            for (va, phys, size) in eng.global_ctx_buffers_phys() {
+                assert_eq!(mmu_entry(&mock, root, va).1 >> 8, phys >> 12);
+                assert_eq!(mmu_entry(&mock, root, va + size - 0x1000).1 >> 8, (phys + size - 0x1000) >> 12);
+            }
+        }
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn a_page_directory_is_free_only_after_its_invalidation() {
+        let mock = MockPraminGuard::install();
+        let mut eng = graphics_space_engine(&mock);
+        let root = program_space(&mut eng, 11);
+        let pages = eng.native_space_pages.len();
+        mock.with(|m| m.fail_tlb_flush = true);
+        eng.release_ended_spaces(&|space, _| space == 1);
+        assert!(eng.is_native_root(root) && eng.free_pt_4k.is_empty() && eng.free_pt_8k.is_empty());
+        assert_eq!(eng.native_space_pages.len(), pages);
+
+        mock.with(|m| m.fail_tlb_flush = false);
+        eng.release_ended_spaces(&|space, _| space == 1);
+        assert!(!eng.is_native_root(root) && eng.native_space_pages.is_empty());
+        assert_eq!(eng.free_pt_4k.len() + eng.free_pt_8k.len(), pages);
+        eng.clear_and_free();
+    }
+
+    /// The teardown writes to the entries that a failed unmap left. They must not be in pages of another space.
+    #[test]
+    fn what_a_failed_unmap_left_ends_with_the_space() {
+        let mock = MockPraminGuard::install();
+        let mut eng = graphics_space_engine(&mock);
+        let root = program_space(&mut eng, 11);
+        let (va, _, size) = PROGRAM_MAPS[1];
+        let va = va + 11 * 0x20_0000;
+        let table = eng.walk_v2_slot_checked(root, va).unwrap().unwrap().small;
+        mock.with(|m| {
+            m.fail_write_phys = Some(table + PtePage::Small.index(va) * 8);
+            m.fail_write_remaining = Some(1);
+        });
+        assert_ne!(eng.unmap_in_pdb_checked(root, va, size, false), status::OK);
+        assert_eq!(eng.failed_pte_restores.len(), 3);
+        eng.record_unresolved_pt_detach(root, 0, root, table, 0x1000, true, true, false);
+
+        let pages = eng.native_space_pages.len();
+        eng.release_ended_spaces(&|space, _| space == 1);
+        assert!(eng.failed_pte_restores.is_empty() && eng.unresolved_pt_detaches.is_empty());
+        assert_eq!(eng.free_pt_4k.len() + eng.free_pt_8k.len(), pages);
+        assert_eq!(eng.free_pt_4k.iter().filter(|&&page| page == table).count(), 1);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn a_space_that_cannot_have_the_global_buffers_leaves_nothing_behind() {
+        let mock = MockPraminGuard::install();
+        let mut eng = graphics_space_engine(&mock);
+        // The pages in order: root, PDE2, PDE1, PDE0 (two) and the table of 4 KiB pages.
+        let (va, ..) = eng.global_ctx_buffers_phys()[0];
+        let entry = eng.vram_cursor - 6 * 0x1000 + PtePage::Small.index(va) * 8;
+        mock.with(|m| {
+            m.fail_write_phys = Some(entry);
+            m.fail_write_remaining = Some(1);
+            m.skip_fail_write_hits = 2; // the table is cleared first, in halves
+        });
+        let before = eng.vram_cursor;
+        assert_eq!(eng.ensure_native_space_pdb(11), None);
+        assert_eq!(eng.native_space_pdbs.len(), 1);
+        assert!(eng.native_space_pages.is_empty());
+        assert_eq!((eng.free_pt_4k.len(), eng.free_pt_8k.len()), (4, 1));
+
+        assert!(eng.ensure_native_space_pdb(11).is_some());
+        assert_eq!(eng.vram_cursor, before - 6 * 0x1000);
+        assert!(eng.free_pt_4k.is_empty() && eng.free_pt_8k.is_empty());
+        eng.clear_and_free();
     }
 
     /// P0-3l (generalized from GP100): on a Pascal runtime (`gp107_graphics` set) the

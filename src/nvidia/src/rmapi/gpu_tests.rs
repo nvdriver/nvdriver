@@ -23013,6 +23013,11 @@ mod pr10_tests {
             self.native_pdbs.push((space_id, pdb));
             Some(pdb)
         }
+        fn release_native_spaces(&mut self, in_use: &dyn Fn(u32, u64, u64) -> bool) {
+            let gpu = self.native_pdb_calls.first().map_or(0, |call| call.0);
+            self.native_pdbs
+                .retain(|&(space_id, pdb)| in_use(gpu, space_id, pdb));
+        }
         fn ramfc_policy(&mut self, _: u32) -> RamfcPolicy {
             RamfcPolicy {
                 flag_3f9: false,
@@ -24000,6 +24005,25 @@ mod pr10_tests {
         );
         assert_ne!(eng.vram_maps[0].1, 0);
         assert_eq!(eng.native_pdb_calls, vec![(gpu_id, space_id)]);
+
+        // The directory stays while an unmap in it is still to be repeated.
+        let free_client = |node: &mut Node, os: &mut TestOs, eng: &mut TestEngine, client: u32| {
+            let mut top = [0u8; 0x10];
+            top[0..4].copy_from_slice(&client.to_le_bytes());
+            top[8..12].copy_from_slice(&client.to_le_bytes());
+            let free = escape::RM_FREE;
+            assert_eq!(run_escape(node, os, eng, who, free, &mut top, &mut []), 0);
+            assert_eq!(top[12..16], [0; 4]);
+        };
+        eng.fail_unmap = true;
+        free_client(&mut node, &mut os, &mut eng, cl);
+        assert_eq!(node.classes.space(cl, vas), None);
+        assert_eq!(eng.native_pdbs, [(space_id, expected_pdb)]);
+        eng.fail_unmap = false;
+        let other = root(&mut node, &who);
+        free_client(&mut node, &mut os, &mut eng, other);
+        assert_eq!(eng.unmaps, [(gpu_id, expected_pdb, mapped_va, 0x1_0000)]);
+        assert_eq!(eng.native_pdbs, []);
     }
 
     /// P0-3: two native explicit spaces on a pre-GSP GPU map the same fixed VA into two
