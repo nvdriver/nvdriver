@@ -218,9 +218,7 @@ fn encode_pmu_page_tables(pages: &mut [u8], layout: &CarveLayout) -> Result<(), 
     if pages.len() < PMU_PT_PAGES * page_bytes {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    for b in pages.iter_mut() {
-        *b = black_box(0);
-    }
+    nv_rs_core::le::idx::zero(pages);
     let inst_root = layout.pmu_page(1);
     let pd2 = layout.pmu_page(2);
     let pd1 = layout.pmu_page(3);
@@ -482,9 +480,7 @@ impl pmu_fbq::Io for PmuIo<'_> {
                 .read(&mut bus, aligned, &mut scratch)
                 .map_err(|_| NvStatus(0xffff))?;
             let take = (4 - skip).min(out.len() - pos);
-            for i in 0..take {
-                out[pos + i] = black_box(scratch[skip + i]);
-            }
+            nv_rs_core::le::idx::copy(&mut out[pos..pos + take], &scratch[skip..skip + take]);
             pos += take;
         }
         Ok(())
@@ -514,15 +510,9 @@ impl pmu_fbq::Io for PmuIo<'_> {
         if used > elem {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        for i in 0..elem {
-            self.cmd_buf[i] = if i < header.len() {
-                black_box(header[i])
-            } else if i < used {
-                black_box(request[i - header.len()])
-            } else {
-                black_box(0)
-            };
-        }
+        nv_rs_core::le::idx::copy(&mut self.cmd_buf[..header.len()], header);
+        nv_rs_core::le::idx::copy(&mut self.cmd_buf[header.len()..used], request);
+        nv_rs_core::le::idx::zero(&mut self.cmd_buf[used..elem]);
         let mut bus = Bus(self.guard);
         self.win
             .write(
