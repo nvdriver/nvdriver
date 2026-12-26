@@ -210,6 +210,8 @@ impl MmuInitialization {
             registry.close().map_err(Error::Registry)?;
         }
         if let Some(mut registry) = self.registry.take() {
+            // SAFETY: `registry.close()` succeeded above and `Option::take()` moved ownership
+            // exclusively to this local, so dropping it once cannot alias or double-drop.
             unsafe { ManuallyDrop::drop(&mut registry) }
         }
         self.os = None;

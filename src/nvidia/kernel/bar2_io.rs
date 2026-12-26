@@ -13,6 +13,10 @@ unsafe extern "C" {
 /// One 32-bit read at `offset` in BAR2.
 pub(crate) fn read32(pci: *mut c_void, offset: u32) -> Result<u32, NvStatus> {
     let mut value = 0;
+    // SAFETY: Crate callers pass a valid `nv_rs_pci` token (or null, which
+    // `nv_rs_pci_bar2_read32` rejects with `-EINVAL`), `&mut value` is a valid
+    // aligned stack `u32`, and the C helper validates alignment and BAR2 bounds
+    // under `p->access`.
     match unsafe { nv_rs_pci_bar2_read32(pci, u64::from(offset), &mut value) } {
         0 => Ok(value),
         _ => Err(NvStatus(0xffff)),
@@ -21,6 +25,9 @@ pub(crate) fn read32(pci: *mut c_void, offset: u32) -> Result<u32, NvStatus> {
 
 /// One 32-bit write at `offset` in BAR2.
 pub(crate) fn write32(pci: *mut c_void, offset: u32, value: u32) -> Result<(), NvStatus> {
+    // SAFETY: Crate callers pass a valid `nv_rs_pci` token (or null, which
+    // `nv_rs_pci_bar2_write32` rejects with `-EINVAL`), and the C helper
+    // validates 4-byte alignment and BAR2 bounds under `p->access`.
     match unsafe { nv_rs_pci_bar2_write32(pci, u64::from(offset), value) } {
         0 => Ok(()),
         _ => Err(NvStatus(0xffff)),

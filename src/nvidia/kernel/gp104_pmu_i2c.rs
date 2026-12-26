@@ -1144,9 +1144,9 @@ impl Session {
                 StartError::Clean(-12)
             },
         )?;
+        let inner = inner_ptr.cast::<SessionInner>().as_ptr();
         // SAFETY: `storage` is an exclusively owned `HeapBuf` of `size_of::<SessionInner>()` bytes;
         // writing every field individually initializes `SessionInner` in place without stack-copy `memcpy`.
-        let inner = inner_ptr.cast::<SessionInner>().as_ptr();
         unsafe {
             (&raw mut (*inner).layout).write(layout);
             (&raw mut (*inner).transport).write(pmu_fbq::Transport::default());
@@ -1304,8 +1304,9 @@ impl Session {
         };
         let mut ws_buf =
             HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or_else(|| late_err(-12))?;
-        // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
+        // SAFETY: `HeapBuf::alloc` provides page-aligned zeroed storage of at least `size_of::<Workspace>()` bytes with exclusive access.
         let ws = unsafe { &mut *(ws_buf.as_mut_slice().as_mut_ptr() as *mut Workspace) };
+        // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         let mut guard = unsafe { lease.lock_register_io() }.map_err(late_err)?;
 
         let inner = self.inner_mut();
