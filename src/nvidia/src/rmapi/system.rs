@@ -289,22 +289,35 @@ impl GpuTable {
             .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
             .is_some_and(|slot| self.translating_iommu[slot])
     }
+    /// Returns `true` when `gpu_a` and `gpu_b` are distinct present GPUs with the same non-zero PCI device ID.
+    pub fn same_pci_device_id(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+            return false;
+        }
+        let dev_a = self.pci_device_id(gpu_a).filter(|&d| d != 0);
+        let dev_b = self.pci_device_id(gpu_b).filter(|&d| d != 0);
+        matches!((dev_a, dev_b), (Some(a), Some(b)) if a == b)
+    }
     /// Returns `true` when raw physical BAR0/BAR1 PCIe P2P is permitted between `gpu_a` and
-    /// `gpu_b` (`force_p2p` enabled, both chips have the P2P mailbox, and neither GPU sits
-    /// behind a translating IOMMU).
+    /// `gpu_b` (`force_p2p` enabled, or `sli_over_pcie` for identical PCI device IDs; both chips
+    /// must have the P2P mailbox and neither GPU may sit behind a translating IOMMU).
     pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
+        ((self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
+            || (self.sli_over_pcie && self.same_pci_device_id(gpu_a, gpu_b)))
             && !(self.lacks_p2p_mailbox(gpu_a) || self.lacks_p2p_mailbox(gpu_b))
             && !self.has_translating_iommu(gpu_a)
             && !self.has_translating_iommu(gpu_b)
     }
-    /// Returns `true` when `dma_map_resource`-backed direct BAR1 PCIe P2P is explicitly
-    /// enabled (`FORCE_P2P_DEFAULT | FORCE_P2P_BAR1_DIRECT`) for two non-GSP-RM GPUs.
+    /// Returns `true` when `dma_map_resource`-backed direct BAR1 PCIe P2P is enabled for two
+    /// non-GSP-RM GPUs: either explicitly via `FORCE_P2P_BAR1_DIRECT_MASK` (`0x411`), or via
+    /// `sli_over_pcie` for two GPUs sharing the same non-zero PCI device ID.
     /// GSP-RM (GA10x+) GPUs use the raw BAR1 path in `gsp_route::ga10x_peer_bar1` and must
     /// never be admitted behind a translating IOMMU by `FORCE_P2P_BAR1_DIRECT`.
     pub fn pcie_direct_bar1_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
         let required = crate::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
-        (self.force_p2p & required) == required
+        gpu_a != gpu_b
+            && ((self.force_p2p & required) == required
+                || (self.sli_over_pcie && self.same_pci_device_id(gpu_a, gpu_b)))
             && !self.uses_gsp_rm_for(gpu_a)
             && !self.uses_gsp_rm_for(gpu_b)
     }
@@ -1630,5 +1643,37 @@ mod tests {
         table.force_p2p = crate::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
         assert!(table.pcie_p2p_allowed_pair(0x0400, 0x1700));
         assert!(table.pcie_direct_bar1_allowed_pair(0x0400, 0x1700));
+    }
+
+    #[test]
+    fn sli_over_pcie_requires_identical_pci_device_id() {
+        let mut table = GpuTable::new();
+        let make_gpu = |bus: u8, minor: u32, dev_id: u16| {
+            let mut g = Gpu {
+                card: card(bus, minor),
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: None,
+                opens: 0,
+            };
+            g.card.pci_info.device_id = dev_id;
+            g
+        };
+        assert_eq!(table.add(make_gpu(0x04, 0, 0x13ba)), Ok(0));
+        assert_eq!(table.add(make_gpu(0x17, 1, 0x13ba)), Ok(1));
+        assert_eq!(table.add(make_gpu(0x65, 2, 0x1db5)), Ok(2));
+
+        table.force_p2p = 0;
+        table.sli_over_pcie = true;
+        assert!(table.pcie_p2p_allowed_pair(0x0400, 0x1700));
+        assert!(table.pcie_direct_bar1_allowed_pair(0x0400, 0x1700));
+        assert!(!table.pcie_p2p_allowed_pair(0x0400, 0x6500));
+        assert!(!table.pcie_direct_bar1_allowed_pair(0x0400, 0x6500));
+
+        // Explicit full force_p2p mask still admits mixed non-GSP pairs.
+        table.force_p2p = crate::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
+        table.sli_over_pcie = false;
+        assert!(table.pcie_direct_bar1_allowed_pair(0x0400, 0x6500));
     }
 }

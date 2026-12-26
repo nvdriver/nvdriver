@@ -3430,6 +3430,68 @@ fn p2p_caps_name_the_peer_ids_while_the_p2p_object_lives() {
 }
 
 #[test]
+fn p2p_alloc_rolls_back_when_live_transport_setup_fails() {
+    use super::{channel_tests::RecordingEngine, memory::NoOs};
+    const IDS: [u32; 2] = [0x0500, 0x0600];
+    let mut node = Box::new(Node::new());
+    for (i, id) in IDS.into_iter().enumerate() {
+        let mut gpu = v100(i as u32);
+        gpu.card.gpu_id = id;
+        gpu.facts = Some(GpuFacts::new(0x1300_00a1, 0x15f8_10de, 0x118f_10de, 0xa1));
+        node.gpus.add(gpu).unwrap();
+        node.gpu_open(i as u32).unwrap();
+    }
+    let who = caller(0, false, 0b11);
+    let owner = root(&mut node, &who);
+    let mut subdevices = [0u32; 2];
+    for (i, subdevice) in subdevices.iter_mut().enumerate() {
+        let mut block = [0u8; 56];
+        block[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+        let (rc, device) = alloc(&mut node, &who, owner, CLASS_DEVICE, &block);
+        assert_eq!(rc, 0);
+        let (rc, handle) = alloc(&mut node, &who, device, CLASS_SUBDEVICE, &[0; 4]);
+        assert_eq!(rc, 0);
+        *subdevice = handle;
+    }
+    let mut engine = RecordingEngine::default();
+    engine.p2p_setup_error = Some(status::NOT_SUPPORTED);
+    const P2P: u32 = 0x5002;
+    let mut top = [0u8; 0x30];
+    for (at, value) in [
+        (0, owner),
+        (4, owner),
+        (8, P2P),
+        (12, CLASS_P2P),
+        (16, 0x1000),
+    ] {
+        top[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut params = [0u8; 72];
+    params[0..4].copy_from_slice(&subdevices[0].to_le_bytes());
+    params[4..8].copy_from_slice(&subdevices[1].to_le_bytes());
+    let mut writes = UserWrites::default();
+    assert_eq!(
+        node.execute_full(
+            &mut NoOs,
+            &mut engine,
+            &Call {
+                caller: who,
+                escape: escape::RM_ALLOC,
+                control_node: true,
+            },
+            &mut top,
+            &mut params,
+            &mut [],
+            &mut writes,
+        ),
+        0
+    );
+    assert_eq!(word(&top, 40), status::NOT_SUPPORTED.0);
+    assert!(node.classes.find(owner, P2P).is_none());
+    assert!(engine.p2p_link.is_none());
+}
+
+#[test]
 fn pcie_p2p_is_refused_on_chips_without_a_mailbox() {
     use crate::rmapi::client::{p2p_caps_matrix, p2p_get_caps_v2};
     const IDS: [u32; 2] = [0x0500, 0x0600];

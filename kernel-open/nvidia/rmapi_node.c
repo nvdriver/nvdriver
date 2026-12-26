@@ -16264,12 +16264,7 @@ int nv_rs_rmapi_node_init(void)
             pci_dev_put(bridge);
         }
         nv_rs_rmapi_probe_cpu_info(state);
-        {
-            u32 eff_force_p2p = sli_over_pcie
-                                    ? (force_p2p | 0x411U)
-                                    : force_p2p;
-            nv_rs_rmapi_set_force_p2p(state, eff_force_p2p);
-        }
+        nv_rs_rmapi_set_force_p2p(state, force_p2p);
         nv_rs_rmapi_set_sli_over_pcie(state, sli_over_pcie);
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
             pr_warn("nvidia_rs: gsp_abi=%u is not 580 or 620, keeping the default GSP-RM ABI\n",

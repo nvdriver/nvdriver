@@ -14716,7 +14716,7 @@ pub(crate) fn ga10x_peer_bar1(local: u32, owner: u32, vram_off: u64, len: u64) -
     }
     if (unsafe { crate::rmapi_node::pcie_direct_bar1_allowed(local, owner) }
         || unsafe { crate::rmapi_node::pcie_p2p_allowed(local, owner) })
-        && (unsafe { crate::rmapi_node::direct_bar1_p2p_requested() }
+        && (unsafe { crate::rmapi_node::pcie_direct_bar1_allowed(local, owner) }
             || crate::rmapi_node::lacks_p2p_mailbox(local)
             || crate::rmapi_node::lacks_p2p_mailbox(owner))
     {

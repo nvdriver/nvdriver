@@ -12504,21 +12504,28 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 self.gpus.bar0_phys(gpu_b),
                 self.gpus.bar1_phys(gpu_b),
             ) {
-                if let Some((peer_a, peer_b)) = self
+                match self
                     .engine
                     .p2p_mailbox_setup(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b)
                 {
-                    if let Some(entry) = self
-                        .classes
-                        .p2p_links
-                        .iter_mut()
-                        .flatten()
-                        .find(|l| l.client == object.client && l.handle == object.handle)
-                    {
-                        entry.hw_armed = true;
+                    Ok(Some((peer_a, peer_b))) => {
+                        if let Some(entry) = self
+                            .classes
+                            .p2p_links
+                            .iter_mut()
+                            .flatten()
+                            .find(|l| l.client == object.client && l.handle == object.handle)
+                        {
+                            entry.hw_armed = true;
+                        }
+                        put(params, 8, 1u32 << peer_a);
+                        put(params, 12, 1u32 << peer_b);
                     }
-                    put(params, 8, 1u32 << peer_a);
-                    put(params, 12, 1u32 << peer_b);
+                    Ok(None) => {}
+                    Err(st) => {
+                        self.classes.remove(object.client, object.handle);
+                        return st;
+                    }
                 }
             }
         }

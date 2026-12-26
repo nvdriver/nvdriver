@@ -2216,16 +2216,19 @@ pub(crate) unsafe fn p2p_transport_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
     false
 }
 
-/// True when `force_p2p` includes the full `FORCE_P2P_BAR1_DIRECT_MASK` (`0x411`).
+/// True when `force_p2p` includes the full `FORCE_P2P_BAR1_DIRECT_MASK` (`0x411`) or
+/// `sli_over_pcie` is enabled.
 #[cfg(not(nv_rs_edu_guest))]
+#[allow(dead_code)]
 pub(crate) unsafe fn direct_bar1_p2p_requested() -> bool {
     unsafe {
         let ptr = RMAPI_NODE_PTR;
         if ptr.is_null() {
             return false;
         }
+        let gpus = &(&*ptr).gpus;
         let required = nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
-        ((&*ptr).gpus.force_p2p & required) == required
+        (gpus.force_p2p & required) == required || gpus.sli_over_pcie
     }
 }
 
@@ -2308,7 +2311,9 @@ pub(crate) unsafe fn retain_direct_peer_bar1_bus(
         let bar0_b = gpus.bar0_phys(owner_gpu)?;
         let bar1_b = gpus.bar1_phys(owner_gpu)?;
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-        engines.setup_p2p_mailbox(local_gpu, bar0_a, bar1_a, owner_gpu, bar0_b, bar1_b, true)?;
+        engines.setup_p2p_mailbox(
+            local_gpu, bar0_a, bar1_a, owner_gpu, bar0_b, bar1_b, true, false,
+        )?;
         if let Some(bus) = engines.direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len) {
             Some(bus)
         } else {
@@ -2405,6 +2410,7 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
                 bar0_b,
                 bar1_b,
                 false,
+                true,
             )
             .map(|(peer_a, _)| peer_a)
     }
@@ -2481,8 +2487,17 @@ pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u
         if force_direct && !direct_allowed {
             return None;
         }
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
-            .setup_p2p_mailbox(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b, force_direct)
+        let allow_mailbox_fallback = pcie_p2p_allowed(gpu_a, gpu_b);
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).setup_p2p_mailbox(
+            gpu_a,
+            bar0_a,
+            bar1_a,
+            gpu_b,
+            bar0_b,
+            bar1_b,
+            force_direct,
+            allow_mailbox_fallback,
+        )
     }
 }
 

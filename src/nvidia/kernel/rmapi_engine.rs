@@ -13432,6 +13432,7 @@ impl LiveEnginePool {
     /// `dma_map_resource`-backed BAR1 P2P slots when `use_direct_bar1` is true or either chip
     /// lacks the `0x139000` mailbox (e.g. GM107).
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     pub fn setup_p2p_mailbox(
         &mut self,
         gpu_a: u32,
@@ -13441,6 +13442,7 @@ impl LiveEnginePool {
         bar0_b: u64,
         bar1_b: u64,
         force_direct_bar1: bool,
+        allow_mailbox_fallback: bool,
     ) -> Option<(u8, u8)> {
         if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
             return None;
@@ -13486,7 +13488,7 @@ impl LiveEnginePool {
         let mask_a = self.nvlink_mask_between(gpu_a, gpu_b);
         let mask_b = self.nvlink_mask_between(gpu_b, gpu_a);
         let use_nvlink = mask_a != 0 && mask_b != 0;
-        let use_direct_bar1 = !use_nvlink
+        let mut use_direct_bar1 = !use_nvlink
             && (force_direct_bar1
                 || !self.engines[idx_a].has_p2p_mailbox()
                 || !self.engines[idx_b].has_p2p_mailbox());
@@ -13527,62 +13529,85 @@ impl LiveEnginePool {
                 nv_rs_nvlink_hshub_log(gpu_a, u32::from(peer_a), u32::from(mask_a), c0a, c1a, c2a);
                 nv_rs_nvlink_hshub_log(gpu_b, u32::from(peer_b), u32::from(mask_b), c0b, c1b, c2b);
             }
-        } else if use_direct_bar1 {
-            let base_a = self.engines[idx_a].bar1_identity_base;
-            let base_b = self.engines[idx_b].bar1_identity_base;
-            len_a = self.engines[idx_a].effective_bar1_identity_bytes();
-            len_b = self.engines[idx_b].effective_bar1_identity_bytes();
-            if base_a == 0 || base_b == 0 || len_a == 0 || len_b == 0 {
-                return None;
-            }
-            let phys_a = bar1_a.checked_add(base_a)?;
-            let phys_b = bar1_b.checked_add(base_b)?;
-            let pci_a = self.engines[idx_a].pci;
-            let pci_b = self.engines[idx_b].pci;
-            dma_a_to_b = pci_map_peer_bar1(pci_a, phys_b, len_b);
-            let a_ok = dma_a_to_b != 0
-                && (!self.engines[idx_a].is_mmu_v1()
-                    || dma_a_to_b
-                        .checked_add(len_b)
-                        .is_some_and(|end| end <= (1u64 << 40)));
-            if !a_ok {
-                if dma_a_to_b != 0 {
-                    pci_unmap_peer_bar1(pci_a, dma_a_to_b, len_b);
-                }
-                return None;
-            }
-            dma_b_to_a = pci_map_peer_bar1(pci_b, phys_a, len_a);
-            let b_ok = dma_b_to_a != 0
-                && (!self.engines[idx_b].is_mmu_v1()
-                    || dma_b_to_a
-                        .checked_add(len_a)
-                        .is_some_and(|end| end <= (1u64 << 40)));
-            if !b_ok {
-                if dma_b_to_a != 0 {
-                    pci_unmap_peer_bar1(pci_b, dma_b_to_a, len_a);
-                }
-                pci_unmap_peer_bar1(pci_a, dma_a_to_b, len_b);
-                return None;
-            }
         } else {
-            Self::program_p2p_mailbox_one_way(
-                &self.engines[idx_a],
-                bar0_a,
-                peer_a,
-                &self.engines[idx_b],
-                bar0_b,
-                bar1_b,
-                peer_b,
-            );
-            Self::program_p2p_mailbox_one_way(
-                &self.engines[idx_b],
-                bar0_b,
-                peer_b,
-                &self.engines[idx_a],
-                bar0_a,
-                bar1_a,
-                peer_a,
-            );
+            let mut direct_ok = false;
+            if use_direct_bar1 {
+                let base_a = self.engines[idx_a].bar1_identity_base;
+                let base_b = self.engines[idx_b].bar1_identity_base;
+                len_a = self.engines[idx_a].effective_bar1_identity_bytes();
+                len_b = self.engines[idx_b].effective_bar1_identity_bytes();
+                if base_a != 0
+                    && base_b != 0
+                    && len_a != 0
+                    && len_b != 0
+                    && let (Some(phys_a), Some(phys_b)) =
+                        (bar1_a.checked_add(base_a), bar1_b.checked_add(base_b))
+                {
+                    let pci_a = self.engines[idx_a].pci;
+                    let pci_b = self.engines[idx_b].pci;
+                    dma_a_to_b = pci_map_peer_bar1(pci_a, phys_b, len_b);
+                    let a_ok = dma_a_to_b != 0
+                        && (!self.engines[idx_a].is_mmu_v1()
+                            || dma_a_to_b
+                                .checked_add(len_b)
+                                .is_some_and(|end| end <= (1u64 << 40)));
+                    if a_ok {
+                        dma_b_to_a = pci_map_peer_bar1(pci_b, phys_a, len_a);
+                        let b_ok = dma_b_to_a != 0
+                            && (!self.engines[idx_b].is_mmu_v1()
+                                || dma_b_to_a
+                                    .checked_add(len_a)
+                                    .is_some_and(|end| end <= (1u64 << 40)));
+                        if b_ok {
+                            direct_ok = true;
+                        } else {
+                            if dma_b_to_a != 0 {
+                                pci_unmap_peer_bar1(pci_b, dma_b_to_a, len_a);
+                            }
+                            pci_unmap_peer_bar1(pci_a, dma_a_to_b, len_b);
+                            dma_a_to_b = 0;
+                            dma_b_to_a = 0;
+                        }
+                    } else if dma_a_to_b != 0 {
+                        pci_unmap_peer_bar1(pci_a, dma_a_to_b, len_b);
+                        dma_a_to_b = 0;
+                    }
+                }
+                if !direct_ok {
+                    if allow_mailbox_fallback
+                        && self.engines[idx_a].has_p2p_mailbox()
+                        && self.engines[idx_b].has_p2p_mailbox()
+                    {
+                        use_direct_bar1 = false;
+                        dma_a_to_b = 0;
+                        dma_b_to_a = 0;
+                        len_a = 0;
+                        len_b = 0;
+                    } else {
+                        return None;
+                    }
+                }
+            }
+            if !use_direct_bar1 {
+                Self::program_p2p_mailbox_one_way(
+                    &self.engines[idx_a],
+                    bar0_a,
+                    peer_a,
+                    &self.engines[idx_b],
+                    bar0_b,
+                    bar1_b,
+                    peer_b,
+                );
+                Self::program_p2p_mailbox_one_way(
+                    &self.engines[idx_b],
+                    bar0_b,
+                    peer_b,
+                    &self.engines[idx_a],
+                    bar0_a,
+                    bar1_a,
+                    peer_a,
+                );
+            }
         }
 
         self.engines[idx_a].p2p_peers[peer_a as usize] = P2pPeerSlot {
@@ -14642,15 +14667,21 @@ impl Engine for LiveEnginePool {
         gpu_b: u32,
         bar0_b: u64,
         bar1_b: u64,
-    ) -> Option<(u8, u8)> {
+    ) -> Result<Option<(u8, u8)>, NvStatus> {
         if !unsafe { crate::rmapi_node::p2p_transport_allowed(gpu_a, gpu_b) } {
-            return None;
+            return Err(status::NOT_SUPPORTED);
+        }
+        let both_active = self.engines.iter().any(|e| e.active && e.gpu_id == gpu_a)
+            && self.engines.iter().any(|e| e.active && e.gpu_id == gpu_b);
+        if !both_active {
+            return Ok(None);
         }
         let has_nvlink = self.nvlink_mask_between(gpu_a, gpu_b) != 0
             && self.nvlink_mask_between(gpu_b, gpu_a) != 0;
         let force_direct =
             !has_nvlink && unsafe { crate::rmapi_node::pcie_direct_bar1_allowed(gpu_a, gpu_b) };
-        self.setup_p2p_mailbox(
+        let allow_mailbox_fallback = unsafe { crate::rmapi_node::pcie_p2p_allowed(gpu_a, gpu_b) };
+        match self.setup_p2p_mailbox(
             gpu_a,
             bar0_a,
             bar1_a,
@@ -14658,7 +14689,11 @@ impl Engine for LiveEnginePool {
             bar0_b,
             bar1_b,
             force_direct,
-        )
+            allow_mailbox_fallback,
+        ) {
+            Some(pair) => Ok(Some(pair)),
+            None => Err(status::NOT_SUPPORTED),
+        }
     }
 
     fn p2p_mailbox_teardown(&mut self, gpu_a: u32, gpu_b: u32) {
@@ -15895,12 +15930,30 @@ mod tests {
         }
         // > 40-bit BAR1 address is rejected by Maxwell MMU v1 bound check (mock returns remote_phys).
         assert_eq!(
-            pool.setup_p2p_mailbox(A, 0xb400_0000, 0x3800_6000_0000, B, 0xd700_0000, 0x3800_a000_0000, true),
+            pool.setup_p2p_mailbox(
+                A,
+                0xb400_0000,
+                0x3800_6000_0000,
+                B,
+                0xd700_0000,
+                0x3800_a000_0000,
+                true,
+                false,
+            ),
             None
         );
         // <= 40-bit addresses succeed with zero mailbox MMIO and report peer BAR1 window.
         let (pa, pb) = pool
-            .setup_p2p_mailbox(A, 0xb400_0000, 0xe000_0000, B, 0xd700_0000, 0xc000_0000, false)
+            .setup_p2p_mailbox(
+                A,
+                0xb400_0000,
+                0xe000_0000,
+                B,
+                0xd700_0000,
+                0xc000_0000,
+                false,
+                false,
+            )
             .expect("direct BAR1 P2P");
         assert_eq!((pa, pb), (0, 0));
         assert_eq!(
@@ -15914,6 +15967,36 @@ mod tests {
         pool.teardown_p2p_mailbox(A, B);
         assert_eq!(pool.peer_id_for(A, B), None);
         assert_eq!(pool.direct_peer_bar1_dma(A, B, 0, 0x1000), None);
+    }
+
+    #[test]
+    fn direct_bar1_failure_falls_back_to_mailbox_when_eligible() {
+        const A: u32 = 0x8100;
+        const B: u32 = 0x8200;
+        let mut pool = LiveEnginePool::new();
+        for (idx, gpu) in [(0usize, A), (1usize, B)] {
+            let eng = &mut pool.engines[idx];
+            eng.active = true;
+            eng.gpu_id = gpu;
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            // Force direct-BAR1 attempt to fail (no identity window configured).
+            eng.bar1_identity_base = 0;
+            eng.bar1_identity_bytes = 0;
+            assert!(eng.has_p2p_mailbox());
+        }
+        // Without fallback eligibility, setup fails closed.
+        assert_eq!(
+            pool.setup_p2p_mailbox(A, 0xb400_0000, 0xe000_0000, B, 0xd700_0000, 0xc000_0000, true, false),
+            None
+        );
+        // With mailbox fallback allowed, setup falls back cleanly to mailbox transport.
+        let (pa, pb) = pool
+            .setup_p2p_mailbox(A, 0xb400_0000, 0xe000_0000, B, 0xd700_0000, 0xc000_0000, true, true)
+            .expect("mailbox fallback");
+        assert!(!pool.engines[0].p2p_peers[pa as usize].is_direct_bar1);
+        assert!(!pool.engines[1].p2p_peers[pb as usize].is_direct_bar1);
+        assert_eq!(pool.engines[0].p2p_peers[pa as usize].peer_bar1_dma, 0);
+        assert_eq!(pool.engines[1].p2p_peers[pb as usize].peer_bar1_dma, 0);
     }
 
     /// A mock PCI lease whose `NV_UFLUSH_*` registers (0x70000, 0x70010, 0x70004) read

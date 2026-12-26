@@ -5641,7 +5641,10 @@ impl Backend for KernelUvmBackend {
                                 let direct_only = !has_nvlink
                                     && (rmapi_node::lacks_p2p_mailbox(tree.gpu_id)
                                         || rmapi_node::lacks_p2p_mailbox(mem_gpu_id)
-                                        || rmapi_node::direct_bar1_p2p_requested()
+                                        || rmapi_node::pcie_direct_bar1_allowed(
+                                            tree.gpu_id,
+                                            mem_gpu_id,
+                                        )
                                         || rmapi_node::has_translating_iommu(tree.gpu_id)
                                         || rmapi_node::has_translating_iommu(mem_gpu_id)
                                         || rmapi_node::has_direct_bar1_slot(
