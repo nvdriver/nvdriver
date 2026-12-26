@@ -11,10 +11,44 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "tools/vm/build_initramfs.sh"
 SUBPROCESS_TIMEOUT = 30
+TERM_GRACE = 5
+
+
+def run(argv, *, input=None, timeout=SUBPROCESS_TIMEOUT, check=False, capture_output=False, **kwargs):
+    """subprocess.run in a new process group; a timeout or an interrupt stops the whole group, not only its leader."""
+    if input is not None:
+        kwargs["stdin"] = subprocess.PIPE
+    if capture_output:
+        kwargs["stdout"] = kwargs["stderr"] = subprocess.PIPE
+    with subprocess.Popen(argv, start_new_session=True, **kwargs) as proc:
+        try:
+            out, err = proc.communicate(input, timeout=timeout)
+        except BaseException:
+            stop_group(proc)
+            raise
+    result = subprocess.CompletedProcess(argv, proc.returncode, out, err)
+    if check:
+        result.check_returncode()
+    return result
+
+
+def stop_group(proc):
+    """TERM first so the build script's EXIT trap can clean up, then KILL whatever is left."""
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        try:
+            os.killpg(proc.pid, sig)
+        except OSError:
+            break  # the group is already gone
+        try:
+            proc.wait(timeout=TERM_GRACE)
+        except subprocess.TimeoutExpired:
+            pass
+    proc.wait()
 
 
 class ArchiveBuildTests(unittest.TestCase):
@@ -55,9 +89,9 @@ class ArchiveBuildTests(unittest.TestCase):
         env = dict(os.environ, BUSYBOX=str(self.root / "busybox"), KERNEL_UNAME="",
                    NV_RS_VMLINUZ=str(kernel or self.root / "kernel"), PATH=f"{self.bin_dir}:/usr/bin:/bin")
         env.update(overrides)
-        result = subprocess.run(["/bin/sh", str(self.script)], env=env,
-                                capture_output=True, text=True, check=False,
-                                timeout=SUBPROCESS_TIMEOUT)
+        result = run(["/bin/sh", str(self.script)], env=env,
+                     capture_output=True, text=True, check=False,
+                     timeout=SUBPROCESS_TIMEOUT)
         self.assertNotIn("unexpected sudo invocation", result.stderr)
         self.assertFalse(list(self.output.parent.glob(".initramfs.*")))
         return result
@@ -65,6 +99,19 @@ class ArchiveBuildTests(unittest.TestCase):
     def verify_fixture(self, passed=True):
         digest = hashlib.sha256(self.module.read_bytes()).hexdigest()
         self.report.write_text(json.dumps({"passed": passed, "module_sha256": digest}))
+
+    def test_a_timeout_also_stops_the_grandchildren(self):
+        pid_file = self.root / "child.pid"
+        with self.assertRaises(subprocess.TimeoutExpired):
+            run(["/bin/sh", "-c", f"sleep 60 & echo $! > '{pid_file}'; wait"], timeout=2)
+        child = int(pid_file.read_text())
+        for _ in range(100):
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(0.05)
+        self.fail("the child of the timed-out shell is still running")
 
     def test_unverified_module_preserves_previous_archive(self):
         self.stub("cpio", 'cat >/dev/null\nprintf "new archive"')
@@ -123,7 +170,7 @@ class ArchiveBuildTests(unittest.TestCase):
         image = self.root / "kernel"
 
         def boot():
-            result = subprocess.run(
+            result = run(
                 [sys.executable, runner], capture_output=True, timeout=5,
                 env={**os.environ, "PYTHONPATH": str(SCRIPT.parent), "PATH": str(self.bin_dir),
                      "NV_RS_VM_ACCEL": "tcg"},
@@ -276,8 +323,8 @@ class ArchiveBuildTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         with gzip.open(self.output) as archive:
             if cpio:
-                listing = subprocess.run([cpio, "-it"], input=archive.read(), capture_output=True, check=True,
-                                         timeout=SUBPROCESS_TIMEOUT)
+                listing = run([cpio, "-it"], input=archive.read(), capture_output=True, check=True,
+                              timeout=SUBPROCESS_TIMEOUT)
                 members = listing.stdout.splitlines()
             else:
                 members = archive.read().split(b"\0")
@@ -292,22 +339,10 @@ class ArchiveBuildTests(unittest.TestCase):
         src = self.root / "prog.c"
         src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
         busybox_elf = self.root / "busybox"
-        cc_argv = [cc, str(src), "-o", str(busybox_elf)]
-        with subprocess.Popen(cc_argv, start_new_session=True) as proc:
-            try:
-                rc = proc.wait(timeout=SUBPROCESS_TIMEOUT)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except OSError:
-                    proc.kill()
-                proc.wait()
-                raise
-            if rc != 0:
-                raise subprocess.CalledProcessError(rc, cc_argv)
+        run([cc, str(src), "-o", str(busybox_elf)], check=True)
         # Keep rmapi_user_test as a plain non-dynamic fixture so this also proves
         # busybox itself triggers staging of its dynamic loader and libraries.
-        ldd_out = subprocess.run(
+        ldd_out = run(
             ["ldd", str(busybox_elf)],
             env=dict(os.environ, LC_ALL="C"),
             capture_output=True,
@@ -348,8 +383,8 @@ class ArchiveBuildTests(unittest.TestCase):
         self.stub("cpio", 'cat >/dev/null\nprintf "linked archive"')
         env = dict(os.environ, BUSYBOX=str(self.root / "busybox"), NV_RS_VMLINUZ=str(self.root / "kernel"),
                    NV_RS_INITRAMFS_HOST_ROOT=str(host), PATH=f"{self.bin_dir}:/usr/bin:/bin")
-        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
-                                timeout=SUBPROCESS_TIMEOUT)
+        result = run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
+                     timeout=SUBPROCESS_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(os.readlink(guest_root / "lib"), "usr/lib")
         self.assertEqual(os.readlink(guest_root / "lib64"), "usr/lib")
@@ -357,15 +392,15 @@ class ArchiveBuildTests(unittest.TestCase):
         self.assertTrue((guest_root / "usr/lib").is_dir())
         self.assertFalse((guest_root / "usr/lib/ld-linux-x86-64.so.2").exists())
         # a second build keeps the links as they are
-        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
-                                timeout=SUBPROCESS_TIMEOUT)
+        result = run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
+                     timeout=SUBPROCESS_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(os.readlink(guest_root / "usr/lib64"), "../usr/lib")
         # the host's /usr/lib64 becomes a directory of its own: the next build drops the alias it no longer has
         os.unlink(host / "usr/lib64")
         (host / "usr/lib64").mkdir()
-        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
-                                timeout=SUBPROCESS_TIMEOUT)
+        result = run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
+                     timeout=SUBPROCESS_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((guest_root / "usr/lib64").is_symlink())
         self.assertEqual(os.readlink(guest_root / "lib64"), "usr/lib")
@@ -379,8 +414,8 @@ class ArchiveBuildTests(unittest.TestCase):
             self.stub("cpio", 'cat >/dev/null\nprintf "unexpected archive"')
             env = dict(os.environ, BUSYBOX=str(self.root / "busybox"), NV_RS_VMLINUZ=str(self.root / "kernel"),
                        NV_RS_INITRAMFS_LOCK_WAIT="1", PATH=f"{self.bin_dir}:/usr/bin:/bin")
-            result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True,
-                                    check=False, timeout=SUBPROCESS_TIMEOUT)
+            result = run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True,
+                         check=False, timeout=SUBPROCESS_TIMEOUT)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("another build_initramfs.sh", result.stderr)
         self.assertFalse(self.output.exists())
@@ -397,8 +432,8 @@ class ArchiveBuildTests(unittest.TestCase):
                 with self.subTest(duration=duration):
                     env = dict(os.environ, NV_RS_INITRAMFS_LOCK_WAIT=duration,
                                PATH=f"{self.bin_dir}:/usr/bin:/bin")
-                    result = subprocess.run(["/bin/sh", str(self.script)], env=env,
-                                            capture_output=True, text=True, timeout=3)
+                    result = run(["/bin/sh", str(self.script)], env=env,
+                                 capture_output=True, text=True, timeout=3)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn("NV_RS_INITRAMFS_LOCK_WAIT", result.stderr)
                     self.assertNotIn("unexpected lock retry", result.stderr)
@@ -406,8 +441,8 @@ class ArchiveBuildTests(unittest.TestCase):
                 with self.subTest(valid_duration=duration):
                     env = dict(os.environ, NV_RS_INITRAMFS_LOCK_WAIT=duration,
                                PATH=f"{self.bin_dir}:/usr/bin:/bin")
-                    result = subprocess.run(["/bin/sh", str(self.script)], env=env,
-                                            capture_output=True, text=True, timeout=3)
+                    result = run(["/bin/sh", str(self.script)], env=env,
+                                 capture_output=True, text=True, timeout=3)
                     self.assertEqual(result.returncode, 85, result.stderr)
         self.assertFalse(self.output.exists())
 
@@ -428,8 +463,8 @@ class ArchiveBuildTests(unittest.TestCase):
         self.stub("cpio", 'cat >/dev/null\nprintf "static archive"')
         env = dict(os.environ, NV_RS_VMLINUZ=str(self.root / "kernel"), PATH=f"{self.bin_dir}:/usr/bin:/bin")
         env.pop("BUSYBOX", None)
-        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
-                                timeout=SUBPROCESS_TIMEOUT)
+        result = run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
+                     timeout=SUBPROCESS_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         staged = (self.root / "target/vm/root/bin/busybox").read_text(encoding="utf-8")
         self.assertIn("static-busybox", staged)
@@ -450,7 +485,7 @@ class ArchiveBuildTests(unittest.TestCase):
             NV_RS_VMLINUZ=str(self.root / "kernel"),
             PATH=f"{self.bin_dir}:{minimal_bin}",
         )
-        result = subprocess.run(
+        result = run(
             ["/bin/sh", str(self.script)],
             env=env,
             capture_output=True,
