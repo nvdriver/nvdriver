@@ -6,11 +6,13 @@
 //! cause an infinite IRQ storm: after servicing, `NV_PMC_INTR_0 & active_mask` is
 //! re-read; any bit still asserted is permanently masked out of `active_mask` and
 //! reported in `ServiceOutcome::stuck_mask` rather than re-enabled in `0x160`.
+use crate::gpu::bar0_poll::is_pri_fault_word;
 use crate::gpu::registers::RegisterIo;
 use nv_rs_abi::NvStatus;
 
 pub const PMC_INTR_0: u32 = 0x0000_0100;
 pub const PMC_INTR_EN_0: u32 = 0x0000_0140;
+pub const PMC_INTR_EN_1: u32 = 0x0000_0144;
 pub const PMC_INTR_EN_SET_0: u32 = 0x0000_0160;
 pub const PMC_INTR_EN_CLEAR_0: u32 = 0x0000_0180;
 pub const PMC_INTR_EN_CLEAR_1: u32 = 0x0000_0184;
@@ -1222,37 +1224,59 @@ impl StormGuardedServicer {
         }
     }
 
-    /// Masks all PMC stall and non-stall interrupts and flushes the write.
+    /// Masks all PMC stall and non-stall interrupts, flushes the write, and verifies the
+    /// readback is zero: a remaining enable bit (or an unreadable `u32::MAX` word) fails
+    /// closed with `NV_ERR_INVALID_STATE` (0x40) so callers do not bind/publish a mask
+    /// that is not actually in effect.
     pub fn mask_all(io: &mut impl RegisterIo) -> Result<(), NvStatus> {
         io.write32(PMC_INTR_EN_CLEAR_0, u32::MAX)?;
         io.write32(PMC_INTR_EN_CLEAR_1, u32::MAX)?;
-        let _ = io.read32(PMC_INTR_EN_0)?;
+        if io.read32(PMC_INTR_EN_0)? != 0 || io.read32(PMC_INTR_EN_1)? != 0 {
+            return Err(NvStatus(0x40));
+        }
         Ok(())
     }
 
-    /// Clears only `mask` in the stall enable bank (`NV_PMC_INTR_EN_CLEAR_0 = 0x180`) and
-    /// flushes `NV_PMC_INTR_EN_0`, preserving the separate non-stall enable bank (`0x184`).
+    /// Clears only `mask` in the stall enable bank (`NV_PMC_INTR_EN_CLEAR_0 = 0x180`),
+    /// flushes `NV_PMC_INTR_EN_0`, and verifies all `mask` bits read back clear (and that
+    /// the readback is not a PRI fault word such as `u32::MAX` or `0xbad*`), preserving
+    /// unrelated stall bits and the non-stall enable bank (`0x184`).
     pub fn mask_stall(io: &mut impl RegisterIo, mask: u32) -> Result<(), NvStatus> {
         if mask != 0 {
             io.write32(PMC_INTR_EN_CLEAR_0, mask)?;
-            let _ = io.read32(PMC_INTR_EN_0)?;
+        }
+        let en = io.read32(PMC_INTR_EN_0)?;
+        if is_pri_fault_word(en) || (en & mask) != 0 {
+            return Err(NvStatus(0x40));
         }
         Ok(())
     }
 
     /// Hardirq top-half: checks `NV_PMC_INTR_0 & active_mask`; if non-zero, masks
     /// `active_mask` in `0x180`, flushes `0x140`, and returns `true` to wake thread.
+    /// If the clear write succeeds after confirming a pending managed interrupt, an
+    /// uncertain post-write `0x140` readback retries the clear once and wakes the IRQ
+    /// thread for bounded recovery rather than dropping the wake with sources masked.
     pub fn top_half(&self, io: &mut impl RegisterIo) -> Result<bool, NvStatus> {
         if self.active_mask == 0 {
             return Ok(false);
         }
         let intr = io.read32(PMC_INTR_0)?;
+        if is_pri_fault_word(intr) {
+            return Err(NvStatus(0x40));
+        }
         if (intr & self.active_mask) == 0 {
             return Ok(false);
         }
         io.write32(PMC_INTR_EN_CLEAR_0, self.active_mask)?;
-        let _ = io.read32(PMC_INTR_EN_0)?;
-        Ok(true)
+        match io.read32(PMC_INTR_EN_0) {
+            Ok(en) if !is_pri_fault_word(en) && (en & self.active_mask) == 0 => Ok(true),
+            _ => {
+                let _ = io.write32(PMC_INTR_EN_CLEAR_0, self.active_mask);
+                let _ = io.read32(PMC_INTR_EN_0);
+                Ok(true)
+            }
+        }
     }
 
     /// Bottom-half threaded service with mandatory post-service storm breaker:
@@ -4394,6 +4418,85 @@ mod tests {
             }
             assert_eq!(poll_non_replayable_mmu_fault(&mut g), Err(NvStatus(0x65)));
             assert_eq!(g.get(MMU_FAULT_STATUS), status_in);
+        }
+    }
+
+    #[test]
+    fn top_half_retries_clear_on_readback_failure_and_rejects_pri_fault_intr() {
+        struct TopHalfIo {
+            intr_word: u32,
+            en_reads: std::vec::Vec<Result<u32, NvStatus>>,
+            en_idx: usize,
+            clears: std::vec::Vec<u32>,
+        }
+        impl RegisterIo for TopHalfIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PMC_INTR_0 => Ok(self.intr_word),
+                    PMC_INTR_EN_0 => {
+                        let res = self.en_reads.get(self.en_idx).copied().unwrap_or(Ok(0));
+                        self.en_idx += 1;
+                        res
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == PMC_INTR_EN_CLEAR_0 {
+                    self.clears.push(value);
+                }
+                Ok(())
+            }
+        }
+
+        let servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+
+        // 1. PRI-fault word on initial `PMC_INTR_0` fails closed with `Err(NvStatus(0x40))`
+        //    and performs zero mask writes.
+        for &fault in &[0xbadf_0000u32, u32::MAX] {
+            let mut io = TopHalfIo {
+                intr_word: fault,
+                en_reads: std::vec::Vec::new(),
+                en_idx: 0,
+                clears: std::vec::Vec::new(),
+            };
+            assert_eq!(servicer.top_half(&mut io), Err(NvStatus(0x40)));
+            assert!(io.clears.is_empty());
+        }
+
+        // 2. Failed first `PMC_INTR_EN_0` readback retries clear once and wakes thread (`Ok(true)`).
+        let mut io_err = TopHalfIo {
+            intr_word: PMC_BIT_PGRAPH,
+            en_reads: std::vec![Err(NvStatus(0x40)), Ok(0)],
+            en_idx: 0,
+            clears: std::vec::Vec::new(),
+        };
+        assert_eq!(servicer.top_half(&mut io_err), Ok(true));
+        assert_eq!(io_err.clears, std::vec![PMC_BIT_PFIFO | PMC_BIT_PGRAPH; 2]);
+
+        // 3. Persistent non-zero bit after second clear still retries and wakes thread.
+        let mut io_persist = TopHalfIo {
+            intr_word: PMC_BIT_PGRAPH,
+            en_reads: std::vec![Ok(PMC_BIT_PGRAPH), Ok(PMC_BIT_PGRAPH)],
+            en_idx: 0,
+            clears: std::vec::Vec::new(),
+        };
+        assert_eq!(servicer.top_half(&mut io_persist), Ok(true));
+        assert_eq!(
+            io_persist.clears,
+            std::vec![PMC_BIT_PFIFO | PMC_BIT_PGRAPH; 2]
+        );
+
+        // 4. PRI-fault word on `PMC_INTR_EN_0` readback retries clear once and wakes thread.
+        for &fault in &[0xbadf_0000u32, u32::MAX] {
+            let mut io_pri = TopHalfIo {
+                intr_word: PMC_BIT_PGRAPH,
+                en_reads: std::vec![Ok(fault), Ok(fault)],
+                en_idx: 0,
+                clears: std::vec::Vec::new(),
+            };
+            assert_eq!(servicer.top_half(&mut io_pri), Ok(true));
+            assert_eq!(io_pri.clears, std::vec![PMC_BIT_PFIFO | PMC_BIT_PGRAPH; 2]);
         }
     }
 

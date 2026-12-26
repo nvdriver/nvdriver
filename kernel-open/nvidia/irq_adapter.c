@@ -30,7 +30,7 @@ struct nv_rs_irq {
     struct nv_rs_irq_ops ops;
     void *context;
     unsigned int count, mode;
-    bool armed, lines_enabled, pinned_module;
+    bool armed, lines_enabled, mask_required, intx_inhibited, pinned_module;
     struct nv_rs_irq_vector vectors[];
 };
 /* Per-vector accounting.  A display session that runs without a single DISP
@@ -276,6 +276,8 @@ int nv_rs_irq_register_cold_pci(struct nv_rs_pci *pci, unsigned int msi_config,
                             legacy_irq_present, true, NULL, NULL, out);
 }
 
+static void irq_restore_intx_if_inhibited(struct nv_rs_irq *owner);
+
 int nv_rs_irq_bind(struct nv_rs_irq *owner, const struct nv_rs_irq_ops *ops, void *context)
 {
     int error;
@@ -292,6 +294,8 @@ int nv_rs_irq_bind(struct nv_rs_irq *owner, const struct nv_rs_irq_ops *ops, voi
         if (!error) {
             owner->ops = *ops;
             owner->context = context;
+            owner->mask_required = false;
+            irq_restore_intx_if_inhibited(owner);
         }
     }
     mutex_unlock(&owner->transition);
@@ -330,6 +334,67 @@ void nv_rs_irq_msix_boot_timeout(struct nv_rs_pci *pci, u8 progress)
 }
 #endif
 
+static void irq_disarm_and_sync(struct nv_rs_irq *owner)
+{
+    unsigned int i;
+    WRITE_ONCE(owner->armed, false);
+    if (owner->lines_enabled) {
+        for (i = 0; i < owner->count; i++) disable_irq(owner->vectors[i].linux_irq);
+        owner->lines_enabled = false;
+    }
+    for (i = 0; i < owner->count; i++) synchronize_irq(owner->vectors[i].linux_irq);
+}
+static void irq_inhibit_intx_and_disarm(struct nv_rs_irq *owner)
+{
+    if (owner->mode == NV_RS_IRQ_INTX && !owner->intx_inhibited) {
+        pci_intx(owner->pdev, 0);
+        owner->intx_inhibited = true;
+    }
+    irq_disarm_and_sync(owner);
+}
+static void irq_restore_intx_if_inhibited(struct nv_rs_irq *owner)
+{
+    if (owner->intx_inhibited && !nv_rs_pci_is_removed(owner->pci)) {
+        pci_intx(owner->pdev, 1);
+        owner->intx_inhibited = false;
+    }
+}
+static void irq_restore_armed_lines(struct nv_rs_irq *owner, bool was_lines_enabled)
+{
+    unsigned int i;
+    smp_store_release(&owner->armed, true);
+    if (was_lines_enabled) {
+        for (i = 0; i < owner->count; i++) enable_irq(owner->vectors[i].linux_irq);
+        owner->lines_enabled = true;
+    }
+}
+
+/*
+ * Unified fail-closed disarm helper shared by nv_rs_irq_arm rollback paths and
+ * irq_quiesce unrecoverable mask/rollback paths:
+ * - For INTx (when not yet inhibited), inhibits device INTx via pci_intx(pdev, 0)
+ *   without touching shared Linux IRQ lines, then disarms and synchronizes.
+ * - Otherwise, if handlers or vector lines are still armed/enabled, disarms,
+ *   disables per-vector lines, and synchronizes (avoiding redundant syncs when
+ *   irq_disarm_and_sync already ran on MSI/MSI-X).
+ * - Clears mask_required and returns removed_error if hot-unplug raced;
+ *   otherwise latches mask_required = true and returns fail_error.
+ */
+static int irq_fail_closed_disarm(struct nv_rs_irq *owner, int fail_error,
+                                  int removed_error)
+{
+    if (owner->mode == NV_RS_IRQ_INTX && !owner->intx_inhibited)
+        irq_inhibit_intx_and_disarm(owner);
+    else if (owner->armed || owner->lines_enabled)
+        irq_disarm_and_sync(owner);
+    if (nv_rs_pci_is_removed(owner->pci)) {
+        owner->mask_required = false;
+        return removed_error;
+    }
+    owner->mask_required = true;
+    return fail_error;
+}
+
 int nv_rs_irq_arm(struct nv_rs_irq *owner)
 {
     unsigned int i;
@@ -347,17 +412,29 @@ int nv_rs_irq_arm(struct nv_rs_irq *owner)
     smp_store_release(&owner->armed, true);
     NV_RS_IRQ_NOTE_ARM(owner);
     error = owner->ops.unmask(owner->context);
+    if (!error) {
+        owner->mask_required = false;
+        irq_restore_intx_if_inhibited(owner);
+        goto done;
+    }
     if (error) {
         int mask_error = owner->ops.mask(owner->context);
         if (mask_error && !nv_rs_pci_is_removed(owner->pci)) {
-            /* Hardware may still interrupt: retain enabled live handlers. */
-            error = mask_error; goto done;
+            /* Rust live_irq_unmask already disarmed on verification failure: keep
+             * C/Rust armed state in sync via unified fail-closed disarm. */
+            error = irq_fail_closed_disarm(owner, mask_error, -ENODEV);
+            goto done;
         }
-        WRITE_ONCE(owner->armed, false);
-        if (owner->lines_enabled) {
-            for (i = 0; i < owner->count; i++) disable_irq(owner->vectors[i].linux_irq);
-            owner->lines_enabled = false;
+        irq_disarm_and_sync(owner);
+        if (!nv_rs_pci_is_removed(owner->pci)) {
+            mask_error = owner->ops.mask(owner->context);
+            if (mask_error && !nv_rs_pci_is_removed(owner->pci)) {
+                error = irq_fail_closed_disarm(owner, mask_error, -ENODEV);
+                goto done;
+            }
         }
+        owner->mask_required = false;
+        irq_restore_intx_if_inhibited(owner);
     }
 done:
     mutex_unlock(&owner->transition);
@@ -365,20 +442,73 @@ done:
 }
 static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
 {
-    unsigned int i;
     int error = 0;
+    bool was_armed, need_mask, was_lines_enabled;
     if (!owner) return -EINVAL;
     mutex_lock(&owner->transition);
-    if (hardware_live && owner->armed && !nv_rs_pci_is_removed(owner->pci)) {
+    was_armed = owner->armed;
+    need_mask = was_armed || owner->mask_required;
+    was_lines_enabled = owner->lines_enabled;
+    if (hardware_live && need_mask && !nv_rs_pci_is_removed(owner->pci)) {
+        if (!owner->context || !owner->ops.mask) {
+            error = irq_fail_closed_disarm(owner, -EIO, 0);
+            goto done;
+        }
         error = owner->ops.mask(owner->context);
-        if (error) goto done;
+        if (error && !nv_rs_pci_is_removed(owner->pci)) {
+            if (error == -ESTALE)
+                error = irq_fail_closed_disarm(owner, -EIO, 0);
+            goto done;
+        }
     }
-    WRITE_ONCE(owner->armed, false);
-    if (owner->lines_enabled) {
-        for (i = 0; i < owner->count; i++) disable_irq(owner->vectors[i].linux_irq);
-        owner->lines_enabled = false;
+    irq_disarm_and_sync(owner);
+    if (hardware_live && need_mask && !nv_rs_pci_is_removed(owner->pci)) {
+        error = owner->ops.mask(owner->context);
+        if (error && !nv_rs_pci_is_removed(owner->pci)) {
+            if (!was_armed) {
+                error = irq_fail_closed_disarm(owner, error, 0);
+                goto done;
+            }
+            int rb_error;
+            irq_restore_armed_lines(owner, was_lines_enabled);
+            rb_error = owner->ops.unmask(owner->context);
+            if (nv_rs_pci_is_removed(owner->pci)) {
+                irq_disarm_and_sync(owner);
+                owner->mask_required = false;
+                error = 0;
+                goto done;
+            }
+            if (rb_error) {
+                int mask_error = owner->ops.mask(owner->context);
+                if (!mask_error || nv_rs_pci_is_removed(owner->pci)) {
+                    irq_disarm_and_sync(owner);
+                    if (nv_rs_pci_is_removed(owner->pci)
+                        || !owner->ops.mask(owner->context)
+                        || nv_rs_pci_is_removed(owner->pci)) {
+                        owner->mask_required = false;
+                        irq_restore_intx_if_inhibited(owner);
+                        error = 0;
+                        goto done;
+                    }
+                    irq_restore_armed_lines(owner, was_lines_enabled);
+                    if (owner->ops.unmask(owner->context)) {
+                        error = irq_fail_closed_disarm(owner, error, 0);
+                    } else if (nv_rs_pci_is_removed(owner->pci)) {
+                        irq_disarm_and_sync(owner);
+                        owner->mask_required = false;
+                        error = 0;
+                    }
+                } else {
+                    error = irq_fail_closed_disarm(owner, error, 0);
+                }
+            }
+            goto done;
+        }
     }
-    for (i = 0; i < owner->count; i++) synchronize_irq(owner->vectors[i].linux_irq);
+    owner->mask_required = false;
+    if (hardware_live)
+        irq_restore_intx_if_inhibited(owner);
+    error = 0;
 done:
     mutex_unlock(&owner->transition);
     return error;
@@ -386,6 +516,27 @@ done:
 int nv_rs_irq_quiesce(struct nv_rs_irq *owner)
 {
     return irq_quiesce(owner, true);
+}
+int nv_rs_irq_fail_closed(struct nv_rs_irq *owner)
+{
+    int error;
+    if (!owner) return -EINVAL;
+    mutex_lock(&owner->transition);
+    error = irq_fail_closed_disarm(owner, -EIO, -ENODEV);
+    mutex_unlock(&owner->transition);
+    return error;
+}
+unsigned long nv_rs_irq_top_lock(struct nv_rs_irq *owner)
+{
+    unsigned long flags = 0;
+    if (owner)
+        spin_lock_irqsave(&owner->top_lock, flags);
+    return flags;
+}
+void nv_rs_irq_top_unlock(struct nv_rs_irq *owner, unsigned long flags)
+{
+    if (owner)
+        spin_unlock_irqrestore(&owner->top_lock, flags);
 }
 static int irq_close(struct nv_rs_irq *owner, bool hardware_live, void (*retire)(void *))
 {
@@ -404,17 +555,7 @@ static int irq_close(struct nv_rs_irq *owner, bool hardware_live, void (*retire)
                  * silence the device and free handlers so no callback can
                  * outlive module text. For shared INTx, disable INTx at the
                  * PCI device command register without touching the shared line. */
-                unsigned int i;
-                WRITE_ONCE(owner->armed, false);
-                if (owner->mode == NV_RS_IRQ_INTX) {
-                    pci_intx(owner->pdev, 0);
-                } else if (owner->lines_enabled) {
-                    for (i = 0; i < owner->count; i++)
-                        disable_irq(owner->vectors[i].linux_irq);
-                    owner->lines_enabled = false;
-                }
-                for (i = 0; i < owner->count; i++)
-                    synchronize_irq(owner->vectors[i].linux_irq);
+                irq_inhibit_intx_and_disarm(owner);
                 forced_teardown = true;
             }
         }

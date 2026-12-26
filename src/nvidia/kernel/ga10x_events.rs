@@ -2839,13 +2839,20 @@ static GV100_OPS: IrqCallbacks = IrqCallbacks {
 // bits too, and its next unmask enables them again).
 
 unsafe extern "C" fn chain_mask(ctx: *mut c_void) -> i32 {
+    // SAFETY: `ctx` is the `Gv100` pointer registered with the C IRQ adapter and
+    // remains valid while the IRQ owner is live.
     unsafe {
         let e = &*ctx.cast::<Gv100>();
         let r = match e.inner {
             Some(inner) => (inner.mask)(e.inner_ctx),
             None => 0,
         };
-        e.mask_hw();
+        // Keep healthy GV100 non-stall completion events enabled when the inner
+        // managed stall quiesce fails (the C adapter returns the first mask error
+        // without rollback and callers return before rearm).
+        if r == 0 {
+            e.mask_hw();
+        }
         r
     }
 }
