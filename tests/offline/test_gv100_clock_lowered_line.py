@@ -61,8 +61,9 @@ class CardRailWiring(unittest.TestCase):
 
     def test_each_step_asks_the_card(self):
         for step, code in {
-            "start, after the voltage of every card and before the clock": "let req_gpc = if runtime_result.is_ok() { "
-                "runtime_startup_card_rail( io, vbios_vf_volt_bounds(vbios_vf), (gpc_parameter, base_gpc), (req_gpc, "
+            "start, after the voltage of every card and before the clock": "let volt_bounds = "
+                "runtime_vbios_volt_bounds(io.parts); let req_gpc = if runtime_result.is_ok() { "
+                "runtime_startup_card_rail( io, volt_bounds, (gpc_parameter, base_gpc), (req_gpc, "
                 "startup_volt_uv), &mut p0_state, (&mut volt_raised, &mut live_volt_uv), ) } else { req_gpc }; "
                 "let volt_pending = p0_state.pending_pmu_volt.is_some(); "
                 "runtime_startup_fan_result(io, true, (&mut p0_state.touched, volt_pending), runtime_result); "
@@ -72,7 +73,7 @@ class CardRailWiring(unittest.TestCase):
                                             "card_volt_uv(io.parts, start_gpc));",
             "tick": "let CardTick { lock: gpc_lock, ndiv: raw_new_req_gpc, raise } = card_rail_tick( regs.pci_token(), "
                     "parts_ptr, gpc_range, vbios_vf, (tick_aux.applied_gpc_ndiv, tick_aux.live_volt_uv), "
-                    "volt_limit_uv(override_uv, vbios_vf_volt_bounds(vbios_vf).1), );",
+                    "volt_ceiling_uv(override_uv, runtime_vbios_volt_bounds(parts_ptr).1), );",
             "tick, one read": "card.update(parameter, base, range, max_uv, applied)",
             "same clock": "if raise && (is_1hz_tick || lock_changed) && volt_raised && p0_state.pmu_volt_loaded { // "
                           "The retune of this tick raises the rail, also for the same clock. In a tick // without one the "
@@ -108,12 +109,12 @@ class CardRailWiring(unittest.TestCase):
                 "0).then_some(NoCurve::Tables); if no_curve.is_none() || vbios_vf.is_none() { field!(io, "
                 "card_rail).forget_card(no_curve); }",
             "report, no curve": "if let Some(reason) = with_card_rail(parts_ptr, CardRequest::take_no_curve) {",
-            "limit of a fixed voltage, else of the VBIOS": "fn volt_limit_uv(override_uv: u32, "
-                "vbios_vmax: u32) -> u32 { if override_uv != 0 { pmu_volt::clamp_safe_volt_uv(override_uv) } else { "
-                "vbios_vmax } }",
+            "limit of a fixed voltage within that of the board, else that": "fn volt_ceiling_uv(override_uv: u32, "
+                "vbios_vmax: u32) -> u32 { if override_uv != 0 { "
+                "pmu_volt::clamp_safe_volt_uv(override_uv).min(vbios_vmax) } else { vbios_vmax } }",
             "report, only of a clock that runs, after every step": "if clock_active && raw_new_req_gpc != 0 && "
                 "!p0_state.boost_dirty && let Some(st) = &p0_state.restore { let vmax = "
-                "volt_limit_uv(override_uv, vbios_vf_volt_bounds(vbios_vf).1); let control = (p0_state.pmu_volt_loaded, volt_raised); "
+                "volt_ceiling_uv(override_uv, runtime_vbios_volt_bounds(parts_ptr).1); let control = (p0_state.pmu_volt_loaded, volt_raised); "
                 "// Also a cap that waits at idle, which is no clock reason (SD-186). let limits = "
                 "tick_aux.power_cap_gov.clock_limits(new_gpc, power_cap, thermal_cap); "
                 "let limited = limits != 0 && !rail_holds; let ndiv = st.cur_gpc_ndiv; "
