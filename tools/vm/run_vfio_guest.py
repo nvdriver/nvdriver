@@ -2522,6 +2522,32 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
+def _vmlinuz_release(path: Path) -> Optional[str]:
+    """Extract the kernel release token from an x86 bzImage setup header (`HdrS` + `kernel_version`).
+
+    Returns None if the file cannot be read, lacks the Linux x86 boot header, or carries no
+    valid version string.
+    """
+    try:
+        with open(path, "rb") as fh:
+            hdr = fh.read(65536)
+    except OSError:
+        return None
+    if len(hdr) < 0x210 or hdr[0x202:0x206] != b"HdrS":
+        return None
+    ver_ptr = int.from_bytes(hdr[0x20E:0x210], "little")
+    if ver_ptr == 0:
+        return None
+    off = 0x200 + ver_ptr
+    if off >= len(hdr):
+        return None
+    end = hdr.find(b"\x00", off)
+    if end == -1:
+        return None
+    text = hdr[off:end].decode("ascii", errors="ignore").strip()
+    return text.split()[0] if text else None
+
+
 def resolve_guest_kernel(
     kver: str,
     *,
@@ -2532,18 +2558,20 @@ def resolve_guest_kernel(
 ) -> Path:
     """Locate the host kernel image to copy into the guest workspace.
 
-    Prefers an already-staged `target/vm/vmlinuz`, then `/boot/vmlinuz-<kver>`, then
-    `/usr/lib/modules/<kver>/vmlinuz` and `/lib/modules/<kver>/vmlinuz` (distros such as
-    Arch/Fedora/UKI hosts that keep the kernel under the modules tree). Falls back to
+    Reuses an already-staged `target/vm/vmlinuz` only when its embedded bzImage release
+    matches `kver` (so a stale staged kernel after a host kernel upgrade is never paired
+    with mismatched modules). Otherwise falls back to `/boot/vmlinuz-<kver>`, then
+    `/usr/lib/modules/<kver>/vmlinuz` and `/lib/modules/<kver>/vmlinuz`, and finally returns
     `/boot/vmlinuz-<kver>` when none exists so the copy step reports the expected path.
     """
-    candidates = (
-        staged if staged is not None else ROOT / "target/vm/vmlinuz",
+    staged_path = staged if staged is not None else ROOT / "target/vm/vmlinuz"
+    if staged_path.is_file() and _vmlinuz_release(staged_path) == kver:
+        return staged_path
+    for candidate in (
         boot_dir / f"vmlinuz-{kver}",
         usr_modules / kver / "vmlinuz",
         lib_modules / kver / "vmlinuz",
-    )
-    for candidate in candidates:
+    ):
         if candidate.is_file():
             return candidate
     return boot_dir / f"vmlinuz-{kver}"
