@@ -335,8 +335,10 @@ Limits of this comparison:
 - It says nothing about games. No graphics workload ran on nvdriver.
   `vulkaninfo` crashed on both drivers. Neither side had its modeset module
   loaded, and we have not confirmed that as the cause.
-- llama.cpp gave no greedy output digest on either driver, so the tool marks
-  that pair as partial and does not rank it.
+- The llama.cpp test failed on both drivers (`llm_failed`). The pp512 and tg128
+  throughput samples were recorded, but `llm_cuda_load_ms` and
+  `llm_cuda_cuda_model_mib` are missing and there is no greedy output digest, so
+  the pair is partial and not ranked.
 - nvdriver does not support the installed 590.48.01 userspace: `cuInit` returned
   804 with the default settings. `driver_version=590.48.01` is refused.
 - A larger run with 100 samples produced no data. The installed 590.48.01
