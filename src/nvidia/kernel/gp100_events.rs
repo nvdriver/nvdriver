@@ -8,8 +8,8 @@
 //! - takes one MSI vector (`nv_rs_irq_prepare`, as the GA10x event code does);
 //! - enables the PMC non-stall bits of GR and LCE0..2 (`0x164`) and, with `gp100_events` bit 1,
 //!   the PMC stall bits of GR and PFIFO (`0x160`);
-//! - in hard IRQ clears the non-stall sources and masks the stall bits (`gp100_nonstall::top`),
-//!   then re-arms the MSI (`0x88704 = 0`);
+//! - in hard IRQ clears the non-stall sources and masks the owned stall bits
+//!   (`gp100_nonstall::top`), then re-arms the MSI (`0x88704 = 0`);
 //! - in the IRQ thread services the stall bank (PGRAPH and PFIFO/PBDMA) with the same code `MC_SERVICE_INTERRUPTS`
 //!   runs (`rmapi_node::service_gpu_interrupts`, RM API node lock only tried), enables the stall
 //!   bit again, and posts the non-stall slots as RM events (`nv_rs_rmapi_engine_events` ->
@@ -250,23 +250,23 @@ impl Entry {
         self.pfifo_saved.store(true, Ordering::Release);
     }
 
-    fn take_pfifo_saved(&self) -> Option<ns::PfifoInterrupts> {
+    /// Fills `saved` from the entry when a restore is owed and returns true. The caller's
+    /// `pfifo_saved` marker is the validity of the record, so an all-zero saved configuration is
+    /// still restored.
+    fn take_pfifo_saved(&self, saved: &mut ns::PfifoInterrupts) -> bool {
         if !self.pfifo_saved.swap(false, Ordering::AcqRel) {
-            return None;
+            return false;
         }
         let pbdmas = self.pfifo_pbdmas.load(Ordering::Acquire) as u8;
-        let mut saved = ns::PfifoInterrupts {
-            scheduler: self.pfifo_scheduler.load(Ordering::Acquire),
-            intr_en: self.pfifo_intr_en.load(Ordering::Acquire),
-            pbdmas: pbdmas.min(ns::PFIFO_MAX_PBDMAS),
-            ..ns::PfifoInterrupts::default()
-        };
+        saved.scheduler = self.pfifo_scheduler.load(Ordering::Acquire);
+        saved.intr_en = self.pfifo_intr_en.load(Ordering::Acquire);
+        saved.pbdmas = pbdmas.min(ns::PFIFO_MAX_PBDMAS);
         for i in 0..usize::from(saved.pbdmas) {
             saved.pbdma_rmw[i] = self.pfifo_pbdma_rmw[i].load(Ordering::Acquire);
             saved.pbdma_en0[i] = self.pfifo_pbdma_en0[i].load(Ordering::Acquire);
             saved.pbdma_en1[i] = self.pfifo_pbdma_en1[i].load(Ordering::Acquire);
         }
-        Some(saved)
+        true
     }
 
     /// Thread: a stall-bank interrupt (PGRAPH or PFIFO) fired and is masked. The RM API node lock is only tried. With
@@ -511,7 +511,7 @@ unsafe extern "C" fn gp100_top(ctx: *mut c_void, _vector: u32) -> u32 {
         }
         let owned_stall = e.owned_stall_mask();
         let (nonstall, stall) = if e.tripped.load(Ordering::Acquire) {
-            (0, 0) // only foreign stall bits are still masked
+            (0, 0) // owned sources are off; foreign stall bits stay for their owner
         } else if e.stall_off.load(Ordering::Acquire) {
             (e.nonstall.load(Ordering::Acquire), 0)
         } else {
@@ -736,23 +736,24 @@ pub(crate) fn start(pci: *mut c_void) {
     // The signed Pascal runtime does not run the RM FIFO StateLoad: enable the PFIFO and PBDMA
     // interrupt sources here so `NV_PFIFO_INTR_0` can raise `NV_PMC_INTR_0_PFIFO` (bit 8). The
     // saved configuration is restored at `stop` or on a failed arm; pending status stays.
-    let mut pfifo_saved = None;
+    let mut saved = ns::PfifoInterrupts::zeroed();
+    let mut pfifo_saved = false;
     if owned_stall & ns::PFIFO_STALL_BIT != 0 {
-        let (saved, pfifo_after, pbdma_before) = ns::enable_pfifo_interrupts(&mut io);
+        let (pfifo_after, pbdma_before) = ns::enable_pfifo_interrupts(&mut io, &mut saved);
         unsafe {
             nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_BEFORE, saved.intr_en);
             nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_AFTER, pfifo_after);
             nv_rs_bringup_note(pci, note::PBDMA0_INTR_EN_BEFORE, pbdma_before);
         }
         e.store_pfifo_saved(&saved);
-        pfifo_saved = Some(saved);
+        pfifo_saved = true;
     }
     let rc = unsafe { nv_rs_irq_arm(irq) };
     if rc != 0 {
         e.irq.store(core::ptr::null_mut(), Ordering::Release);
         let closed = unsafe { nv_rs_irq_close(irq) };
         e.clear_owned(&mut io);
-        if let Some(saved) = pfifo_saved.take() {
+        if pfifo_saved {
             e.pfifo_saved.store(false, Ordering::Release);
             ns::restore_pfifo_interrupts(&mut io, &saved);
         }
@@ -795,7 +796,8 @@ pub(crate) fn stop(pci: *mut c_void) {
     };
     let mut io = Io(pci);
     e.clear_owned(&mut io);
-    if let Some(saved) = e.take_pfifo_saved() {
+    let mut saved = ns::PfifoInterrupts::zeroed();
+    if e.take_pfifo_saved(&mut saved) {
         ns::restore_pfifo_interrupts(&mut io, &saved);
     }
     let mut fl = e.flags.load(Ordering::Relaxed);

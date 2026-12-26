@@ -105,7 +105,8 @@ fn enable_pfifo_interrupts_writes_the_fifo_load_enables() {
         m.0.insert(base + 0x108, u32::MAX);
         m.0.insert(base + 0x148, u32::MAX);
     }
-    let (saved, after, pbdma_before) = enable_pfifo_interrupts(&mut m);
+    let mut saved = PfifoInterrupts::zeroed();
+    let (after, pbdma_before) = enable_pfifo_interrupts(&mut m, &mut saved);
     assert_eq!(after, PFIFO_INTR_ENABLE_MASK);
     assert_eq!(pbdma_before, 0x0000_0001);
     assert_eq!(m.rd(PFIFO_INTR_EN_0), PFIFO_INTR_ENABLE_MASK);
@@ -133,14 +134,16 @@ fn enable_pfifo_interrupts_clamps_the_pbdma_count() {
     let mut m = FifoMock(HashMap::new());
     m.0.insert(0x2004, 0xff);
     m.0.insert(0x204, 0x1);
-    let (saved, _, _) = enable_pfifo_interrupts(&mut m);
+    let mut saved = PfifoInterrupts::zeroed();
+    let _ = enable_pfifo_interrupts(&mut m, &mut saved);
     let last = 0x40000 + 13 * 0x2000;
     assert_eq!(saved.pbdmas, PFIFO_MAX_PBDMAS);
     assert_eq!(m.rd(last + 0x10c), 0xffff_f7ff, "PBDMA 13 enabled");
     assert_eq!(m.rd(last + 0x2000 + 0x10c), 0, "PBDMA 14 not touched");
     m.0.insert(0x2004, 0);
     let mut empty = FifoMock(HashMap::new());
-    let (saved0, _, _) = enable_pfifo_interrupts(&mut empty);
+    let mut saved0 = PfifoInterrupts::zeroed();
+    let _ = enable_pfifo_interrupts(&mut empty, &mut saved0);
     assert_eq!(saved0.pbdmas, 0);
     assert_eq!(empty.rd(0x4010c), 0, "a count of 0 enables no PBDMA");
 }
@@ -152,7 +155,8 @@ fn enable_pfifo_interrupts_keeps_pending_fifo_and_pbdma_status() {
     m.0.insert(PFIFO_INTR_0, 0x2000_0001);
     m.0.insert(0x40108, 0x0100_0000);
     m.0.insert(0x42148, 0x0000_0010);
-    let _ = enable_pfifo_interrupts(&mut m);
+    let mut saved = PfifoInterrupts::zeroed();
+    let _ = enable_pfifo_interrupts(&mut m, &mut saved);
     assert_eq!(m.rd(PFIFO_INTR_0), 0x2000_0001, "pending PFIFO status kept");
     assert_eq!(m.rd(0x40108), 0x0100_0000, "pending PBDMA INTR_0 kept");
     assert_eq!(m.rd(0x42148), 0x0000_0010, "pending PBDMA INTR_1 kept");
@@ -169,24 +173,41 @@ fn restore_pfifo_interrupts_returns_the_saved_configuration() {
     m.0.insert(0x4013c, 0x5555_6666);
     m.0.insert(0x4010c, 0x7777_8888);
     m.0.insert(0x4014c, 0x9999_aaaa);
-    m.0.insert(0x6013c, 0xbbbb_cccc);
-    m.0.insert(0x6010c, 0xdddd_eeee);
-    m.0.insert(0x6014c, 0x1111_1111);
-    let (saved, _, _) = enable_pfifo_interrupts(&mut m);
+    m.0.insert(0x4213c, 0xbbbb_cccc);
+    m.0.insert(0x4210c, 0xdddd_eeee);
+    m.0.insert(0x4214c, 0x1111_1111);
+    let mut saved = PfifoInterrupts::zeroed();
+    let _ = enable_pfifo_interrupts(&mut m, &mut saved);
     restore_pfifo_interrupts(&mut m, &saved);
     assert_eq!(m.rd(PFIFO_SCHEDULER_REG), 0x1111_2222);
     assert_eq!(m.rd(PFIFO_INTR_EN_0), 0x3333_4444);
     assert_eq!(m.rd(0x4013c), 0x5555_6666);
     assert_eq!(m.rd(0x4010c), 0x7777_8888);
     assert_eq!(m.rd(0x4014c), 0x9999_aaaa);
-    assert_eq!(m.rd(0x6013c), 0xbbbb_cccc);
-    assert_eq!(m.rd(0x6010c), 0xdddd_eeee);
-    assert_eq!(m.rd(0x6014c), 0x1111_1111);
-    // A zero record (nothing written) restores nothing.
-    let mut untouched = FifoMock(HashMap::new());
-    untouched.0.insert(PFIFO_INTR_EN_0, 0x42);
-    restore_pfifo_interrupts(&mut untouched, &PfifoInterrupts::default());
-    assert_eq!(untouched.rd(PFIFO_INTR_EN_0), 0x42);
+    assert_eq!(m.rd(0x4213c), 0xbbbb_cccc);
+    assert_eq!(m.rd(0x4210c), 0xdddd_eeee);
+    assert_eq!(m.rd(0x4214c), 0x1111_1111);
+    // PBDMA 2 was not visited by a count of 2 and stays untouched.
+    assert_eq!(m.rd(0x4413c), 0);
+}
+
+#[test]
+fn restore_pfifo_interrupts_restores_an_all_zero_saved_configuration() {
+    // A zero PBDMA count with zero scheduler and PFIFO enable values is still a valid saved
+    // configuration: enable_pfifo_interrupts wrote the scheduler and PFIFO enables, so restore
+    // must write the saved zeros back.
+    let mut m = FifoMock(HashMap::new());
+    m.0.insert(PFIFO_CFG0, 0);
+    m.0.insert(PFIFO_SCHEDULER_REG, 0);
+    m.0.insert(PFIFO_INTR_EN_0, 0);
+    let mut saved = PfifoInterrupts::zeroed();
+    let _ = enable_pfifo_interrupts(&mut m, &mut saved);
+    assert_eq!(m.rd(PFIFO_SCHEDULER_REG), PFIFO_SCHEDULER_MASK);
+    assert_eq!(m.rd(PFIFO_INTR_EN_0), PFIFO_INTR_ENABLE_MASK);
+    restore_pfifo_interrupts(&mut m, &saved);
+    assert_eq!(m.rd(PFIFO_SCHEDULER_REG), 0);
+    assert_eq!(m.rd(PFIFO_INTR_EN_0), 0);
+    assert_eq!(m.rd(0x4010c), 0, "a zero PBDMA count visits no PBDMA");
 }
 
 #[test]
@@ -275,7 +296,7 @@ fn top_ignores_bits_outside_the_mask_and_unclaimed_interrupts() {
 }
 
 #[test]
-fn top_masks_our_stall_bits_for_the_thread_and_foreign_ones_for_good() {
+fn top_masks_our_stall_bits_for_the_thread_and_leaves_foreign_ones_enabled() {
     let r = routing();
     let mut m = Mock::default();
     m.set(PMC_INTR_STALL, 1 << 12 | PFIFO_STALL_BIT | 1 << 24);
@@ -285,8 +306,23 @@ fn top_masks_our_stall_bits_for_the_thread_and_foreign_ones_for_good() {
     assert_eq!(t.foreign, 1 << 24);
     assert_eq!(
         m.wrote(PMC_INTR_EN_CLEAR_STALL),
-        [1 << 12 | PFIFO_STALL_BIT, 1 << 24]
+        [1 << 12 | PFIFO_STALL_BIT]
     );
+}
+
+#[test]
+fn top_leaves_the_foreign_replayable_fault_stall_bit_enabled_without_stall_service() {
+    // Pascal enables the replayable fault source (NV_PMC_INTR_0 bit 9, 0x200) independently;
+    // with non-stall-only mode (zero stall service mask) the top half must neither mask it nor
+    // claim the interrupt.
+    let r = routing();
+    let mut m = Mock::default();
+    m.set(PMC_INTR_STALL, 0x200);
+    m.set(PMC_INTR_EN_STALL, 0x200);
+    let t = top(&mut m, &r, r.nonstall_mask(), 0);
+    assert!(!t.claimed && !t.stall);
+    assert_eq!(t.foreign, 0x200);
+    assert!(m.writes.is_empty());
 }
 
 #[test]

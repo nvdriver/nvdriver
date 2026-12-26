@@ -25,8 +25,9 @@
 //!   sends no further MSI until it is written.
 //!
 //! Storms are impossible by construction and guarded on top: every source we enable is cleared or
-//! masked before the MSI is re-armed, an enabled stall bit that is not ours is masked for good, and
-//! more than [`STORM_LIMIT`] interrupts in [`STORM_WINDOW_NS`] turn everything off for the session.
+//! masked before the MSI is re-armed, enabled stall bits that are not ours are left for their
+//! owner, and more than [`STORM_LIMIT`] interrupts in [`STORM_WINDOW_NS`] turn everything off for
+//! the session.
 
 /// `NV_PMC_INTR(0)`, stall tree status.
 pub const PMC_INTR_STALL: u32 = 0x100;
@@ -160,7 +161,7 @@ pub mod note {
     pub const FLAGS: u32 = 0x4c47_03ec;
     /// At stop: non-stall bits masked because their source register showed nothing.
     pub const STUCK: u32 = 0x4c47_03ed;
-    /// At stop: enabled stall bits that were not ours, masked when they fired.
+    /// At stop: enabled stall bits that were not ours, seen pending and left for their owner.
     pub const FOREIGN: u32 = 0x4c47_03ee;
     /// At stop, after everything is off: `NV_PMC_INTR_EN(1)` and `(0)`.
     pub const EN_NONSTALL_AFTER: u32 = 0x4c47_03ef;
@@ -212,8 +213,11 @@ pub trait Bar0 {
 }
 
 /// Source configuration of the PFIFO and PBDMA interrupt enables before
-/// [`enable_pfifo_interrupts`] wrote them, for [`restore_pfifo_interrupts`].
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// [`enable_pfifo_interrupts`] wrote them, for [`restore_pfifo_interrupts`]. The caller tracks
+/// whether a record exists: all-zero values (a zero PBDMA count, scheduler and PFIFO enable) are
+/// a valid saved configuration. Not `Copy` or `Default`, and passed by reference, so no return or
+/// assignment copies the 180-byte record through `memcpy` in the kernel object.
+#[derive(Debug)]
 pub struct PfifoInterrupts {
     /// `0x2528` (the FIFO load's scheduler mask).
     pub scheduler: u32,
@@ -225,6 +229,21 @@ pub struct PfifoInterrupts {
     pub pbdma_rmw: [u32; PFIFO_MAX_PBDMAS as usize],
     pub pbdma_en0: [u32; PFIFO_MAX_PBDMAS as usize],
     pub pbdma_en1: [u32; PFIFO_MAX_PBDMAS as usize],
+}
+
+impl PfifoInterrupts {
+    /// All-zero record. The zero words go through `black_box` so initializing one on the stack
+    /// never becomes a `memset` call in the kernel object (the same pattern as `le::idx::zero`).
+    pub fn zeroed() -> Self {
+        Self {
+            scheduler: 0,
+            intr_en: 0,
+            pbdmas: 0,
+            pbdma_rmw: core::array::from_fn(|_| core::hint::black_box(0)),
+            pbdma_en0: core::array::from_fn(|_| core::hint::black_box(0)),
+            pbdma_en1: core::array::from_fn(|_| core::hint::black_box(0)),
+        }
+    }
 }
 
 /// P100 (GP100) signed runtime: enable the PFIFO/PBDMA interrupt sources the boot path left
@@ -240,14 +259,12 @@ pub struct PfifoInterrupts {
 /// `0x40108`, `0x40148`, write-1-to-clear) are not written: a pending PFIFO or PBDMA status stays
 /// for the poller and the interrupt service instead of being erased at start.
 ///
-/// Returns the saved configuration and `(0x2140 after, 0x4010c(0) before)` for the start notes.
-pub fn enable_pfifo_interrupts(io: &mut impl Bar0) -> (PfifoInterrupts, u32, u32) {
-    let mut saved = PfifoInterrupts {
-        scheduler: io.rd(PFIFO_SCHEDULER_REG),
-        intr_en: io.rd(PFIFO_INTR_EN_0),
-        pbdmas: (io.rd(PFIFO_CFG0) & 0xff).min(u32::from(PFIFO_MAX_PBDMAS)) as u8,
-        ..PfifoInterrupts::default()
-    };
+/// Fills `saved` with the previous configuration and returns `(0x2140 after, 0x4010c(0) before)`
+/// for the start notes.
+pub fn enable_pfifo_interrupts(io: &mut impl Bar0, saved: &mut PfifoInterrupts) -> (u32, u32) {
+    saved.scheduler = io.rd(PFIFO_SCHEDULER_REG);
+    saved.intr_en = io.rd(PFIFO_INTR_EN_0);
+    saved.pbdmas = (io.rd(PFIFO_CFG0) & 0xff).min(u32::from(PFIFO_MAX_PBDMAS)) as u8;
     let before_pbdma = io.rd(PBDMA_INTR_EN_0);
     io.wr(PFIFO_SCHEDULER_REG, PFIFO_SCHEDULER_MASK);
     io.wr(PFIFO_INTR_EN_0, PFIFO_INTR_ENABLE_MASK);
@@ -262,15 +279,14 @@ pub fn enable_pfifo_interrupts(io: &mut impl Bar0) -> (PfifoInterrupts, u32, u32
         io.wr(base + PBDMA_INTR_EN_1_OFF, u32::MAX);
     }
     let after_en = io.rd(PFIFO_INTR_EN_0);
-    (saved, after_en, before_pbdma)
+    (after_en, before_pbdma)
 }
 
-/// Restores the PFIFO/PBDMA source configuration saved by [`enable_pfifo_interrupts`]. Does
-/// nothing for a zero `saved` (nothing was written).
+/// Restores the PFIFO/PBDMA source configuration saved by [`enable_pfifo_interrupts`]. The
+/// caller decides whether a save happened: an all-zero `saved` record still restores the
+/// scheduler and PFIFO enables that `enable_pfifo_interrupts` set (a zero PBDMA count visits no
+/// PBDMA).
 pub fn restore_pfifo_interrupts(io: &mut impl Bar0, saved: &PfifoInterrupts) {
-    if *saved == PfifoInterrupts::default() {
-        return;
-    }
     io.wr(PFIFO_SCHEDULER_REG, saved.scheduler);
     io.wr(PFIFO_INTR_EN_0, saved.intr_en);
     for i in 0..usize::from(saved.pbdmas) {
@@ -383,7 +399,7 @@ impl Routing {
 /// What one top half found and did.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Top {
-    /// Anything of ours or anything masked: the interrupt was this GPU's.
+    /// Something of ours was handled or masked: the interrupt was this GPU's.
     pub claimed: bool,
     /// Event slots whose non-stall source was cleared.
     pub slots: u32,
@@ -391,13 +407,15 @@ pub struct Top {
     pub stuck: u32,
     /// Our PGRAPH stall bit fired and was masked; the thread services it and enables it again.
     pub stall: bool,
-    /// Enabled stall bits that are not ours, masked now.
+    /// Enabled stall bits that are not ours and were left enabled for their owner.
     pub foreign: u32,
 }
 
 /// Hard IRQ. Reads both trees, clears the non-stall sources of the bits in `nonstall_mask`,
-/// masks what it cannot clear and masks the stall bits (ours for the thread, others for good).
-/// Does not re-arm the MSI; the caller does, after this.
+/// masks what it cannot clear and masks our stall bits for the thread to service. Enabled stall
+/// bits that are not ours are left enabled for their owner (for example the Pascal replayable
+/// fault source), only recorded in [`Top::foreign`]: this handler neither services them nor owns
+/// their enables. Does not re-arm the MSI; the caller does, after this.
 pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask: u32) -> Top {
     let mut t = Top::default();
     let stall = io.rd(PMC_INTR_STALL);
@@ -414,9 +432,7 @@ pub fn top(io: &mut impl Bar0, routing: &Routing, nonstall_mask: u32, stall_mask
     if en0 != u32::MAX {
         let foreign = stall & en0 & !stall_mask;
         if foreign != 0 {
-            io.wr(PMC_INTR_EN_CLEAR_STALL, foreign);
             t.foreign = foreign;
-            t.claimed = true;
         }
     }
     let p = raw & nonstall_mask;
