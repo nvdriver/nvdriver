@@ -26,6 +26,7 @@
 #include "rmapi_node.h"
 #include "hwmon_adapter.h"
 #include "acpi_power_adapter.h"
+#include "modeset_iface_exports.h"
 #include "uvm_node.h"
 extern bool nv_rs_pci_admitted(u8 class, u32 subclass, u16 vendor, u16 device,
                                u16 subvendor, u16 subdevice, bool named);
@@ -63,7 +64,6 @@ extern u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id);
 extern int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id);
 extern void nv_rs_modeset_notify_suspend(u32 gpu_id);
 extern void nv_rs_modeset_notify_resume(u32 gpu_id);
-extern bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
 
 #define NV_RS_PM_ACTION_HIBERNATE 0u
 #define NV_RS_PM_ACTION_STANDBY   1u
@@ -426,6 +426,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
         int stop_err = nv_rs_gpu_owner_runtime_stop(owner);
         u32 gpu_id = nv_rs_pdev_gpu_id(pdev);
         int clean_err = nv_rs_gpu_pm_suspend_cleanup(gpu_id, true);
+        nv_rs_rmapi_node_release_power_slot(gpu_id);
         if (stop_err)
             dev_warn(&pdev->dev,
                      "runtime worker teardown reported error during remove (%d)\n",
