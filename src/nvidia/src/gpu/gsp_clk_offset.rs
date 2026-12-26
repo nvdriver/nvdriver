@@ -83,7 +83,7 @@ pub(crate) fn gv100_clk_domains_control(params: &mut [u8]) -> nv_rs_abi::NvStatu
     params[0] = GV100_GROUP_TYPE;
     let mask = idx::u32(params, 4);
     if mask & !GV100_PROG_MASK != 0 {
-        return status::INVALID_INDEX;
+        return status::INVALID_DATA;
     }
     for index in 0..GV100_CLOCK_DOMAINS.len() {
         if mask & (1 << index) != 0 {

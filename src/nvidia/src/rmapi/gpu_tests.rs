@@ -39880,6 +39880,7 @@ fn inforom_checksum_validation_answers_only_what_the_read_decided() {
         }
     }
 }
+
 #[test]
 fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
     use crate::gpu::gsp_clk_offset::{parse_prog_domains, CONTROL_BYTES, GET_INFO_BYTES};
@@ -39926,7 +39927,7 @@ fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
     invalid[4..8].copy_from_slice(&4u32.to_le_bytes());
     assert_eq!(
         sub.control(CMD_CLK_9030, &mut invalid),
-        status::INVALID_INDEX.0
+        status::INVALID_DATA.0
     );
     let mut other = Gp100Subdevice::new();
     assert_eq!(
