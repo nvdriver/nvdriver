@@ -4334,15 +4334,21 @@ fn decoded_policy(
     storage.as_ref().map(|storage| unsafe { storage.pointer.cast().as_ref() })
 }
 
-/// How much a read got: 0 nothing, 1 an image without policies (it also reads without an error), 2 policies without the
-/// two parts that other tables add to them, 3 policies with one of these parts, 4 everything.
+/// The highest [`thermal_policy_rank`].
+#[cfg(not(nv_rs_edu_guest))]
+const THERMAL_POLICY_COMPLETE: u8 = 5;
+
+/// How much a read got: 0 nothing, 1 an image without a table or with nothing in it (it also reads without an error),
+/// 2 a table with the hot spot offset but no policies, 3 policies without the two parts that other tables add to them,
+/// 4 policies with one of these parts, 5 everything.
 #[cfg(not(nv_rs_edu_guest))]
 fn thermal_policy_rank(
     policy: Option<&nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy>,
 ) -> u8 {
+    use nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy;
     policy.map_or(0, |policy| match policy.policy_mask {
-        0 => 1,
-        _ => 4 - policy.board_unread,
+        0 => 1 + u8::from(policy.hotspot_offset_fxp != VbiosThermalPolicy::NO_HOTSPOT_OFFSET),
+        _ => THERMAL_POLICY_COMPLETE - policy.board_unread,
     })
 }
 
@@ -4354,7 +4360,7 @@ fn select_vbios_thermal_policy(
 ) -> Option<crate::nvdec_bringup::Storage> {
     let first = decode_vbios_thermal_policy(primary);
     let first_rank = thermal_policy_rank(decoded_policy(&first));
-    if first_rank == 4 {
+    if first_rank == THERMAL_POLICY_COMPLETE {
         return first;
     }
     let second = decode_vbios_thermal_policy(fallback);
@@ -6784,7 +6790,8 @@ unsafe fn read_runtime_vbios_facts(
     // SAFETY: the caller gives the PCI token of the GPU that it activates.
     let read = unsafe { read_vbios_facts(pci, facts, rd, try_rd, true, None, slot, None) };
     let rank = thermal_policy_rank(decoded_policy(policy));
-    if rank < 4 && rank <= earlier.map_or(0, |table| table.with_table(thermal_policy_rank)) {
+    let earlier_rank = earlier.map_or(0, |table| table.with_table(thermal_policy_rank));
+    if rank < THERMAL_POLICY_COMPLETE && rank <= earlier_rank {
         facts.vbios_thermal_policy = earlier;
         *policy = None;
     }
@@ -18769,9 +18776,11 @@ fn a_failed_read_takes_no_thermal_policy_away() {
         rom
     };
     // The reads of the words in `bad` fail: `TABLE` names the thermal policies, `POWER` the power policies, `NAME` the
-    // board. With `ABSENT` all reads work (no word starts at 1), and the image has no thermal policies.
+    // board. With `ABSENT` all reads work (no word starts at 1), and the image has no table of thermal policies. With
+    // `OFFSET` it has one without policies, only with the hot spot offset, 0.
     const NONE: &[u64] = &[];
     const ABSENT: &[u64] = &[1];
+    const OFFSET: &[u64] = &[2];
     const TABLE: &[u64] = &[0x250];
     const POWER: &[u64] = &[0x22c];
     const NAME: &[u64] = &[0x434];
@@ -18780,6 +18789,9 @@ fn a_failed_read_takes_no_thermal_policy_away() {
         let mut rom = image(channel);
         if bad == ABSENT {
             put_u32(&mut rom, 0x250, 0);
+        }
+        if bad == OFFSET {
+            rom[0x303] = 0;
         }
         move |addr: u64| {
             let at = addr.checked_sub(0x30_0000).filter(|at| !bad.contains(at))?;
@@ -18813,6 +18825,18 @@ fn a_failed_read_takes_no_thermal_policy_away() {
             .map(|policy| (policy.entries[0].ch_idx, policy.board_unread, policy.no_thermal_pwr_policy));
         assert_eq!(got, want, "{acpi:x?} {prom:x?}");
     }
+    // A table without policies counts more than no table, in either image, and less than any policy.
+    for (acpi, prom, want) in [
+        (ABSENT, OFFSET, (0xff, 0)),
+        (OFFSET, ABSENT, (0xff, 0)),
+        (ABSENT, ABSENT, (0xff, VbiosThermalPolicy::NO_HOTSPOT_OFFSET)),
+        (OFFSET, BOTH, (5, 0)),
+        (BOTH, OFFSET, (3, 0)),
+    ] {
+        let read = select_vbios_thermal_policy(reader(3, acpi), reader(5, prom));
+        let got = decoded_policy(&read).map(|policy| (policy.entries[0].ch_idx, policy.hotspot_offset_fxp));
+        assert_eq!(got, Some(want), "{acpi:x?} {prom:x?}");
+    }
 
     // Through the page cache of the ACPI image: the table on the first page, the board's name and the power policies on
     // the second. A page that failed for one of these parts is fetched again for the next, but only once for each.
@@ -18845,10 +18869,11 @@ fn a_failed_read_takes_no_thermal_policy_away() {
         assert_eq!((got, asked), (want, fetches), "{bad:#x} {failures}");
     }
 
-    // An earlier start of the card published no table, one without policies, or policies without both parts, without
-    // one of them or with everything. The later reads get more and more. The first `keeps` of them leave the earlier
-    // table.
+    // An earlier start of the card published nothing, no table, one with only the hot spot offset, or policies without
+    // both parts, without one of them or with everything. The later reads get more and more. The first `keeps` of them
+    // leave the earlier table.
     static EMPTY: VbiosThermalPolicy = VbiosThermalPolicy::EMPTY;
+    static ONLY_OFFSET: VbiosThermalPolicy = VbiosThermalPolicy { hotspot_offset_fxp: 0, ..VbiosThermalPolicy::EMPTY };
     static ALL: VbiosThermalPolicy = VbiosThermalPolicy { policy_mask: 1, ..VbiosThermalPolicy::EMPTY };
     static ONE: VbiosThermalPolicy = VbiosThermalPolicy { board_unread: 1, ..ALL };
     static NEITHER: VbiosThermalPolicy = VbiosThermalPolicy { board_unread: 2, ..ALL };
@@ -18856,12 +18881,13 @@ fn a_failed_read_takes_no_thermal_policy_away() {
     for (earlier, keeps) in [
         (None, 1),
         (Some(&EMPTY), 2),
-        (Some(&NEITHER), 3),
-        (Some(&ONE), 5),
-        (Some(&ALL), 5),
+        (Some(&ONLY_OFFSET), 3),
+        (Some(&NEITHER), 4),
+        (Some(&ONE), 6),
+        (Some(&ALL), 6),
     ] {
         let earlier = earlier.map(VbiosTableRef::Static);
-        for (at, bad) in [TABLE, ABSENT, BOTH, NAME, POWER, NONE].into_iter().enumerate() {
+        for (at, bad) in [TABLE, ABSENT, OFFSET, BOTH, NAME, POWER, NONE].into_iter().enumerate() {
             let kept = at < keeps;
             facts.vbios_thermal_policy = earlier;
             let mut read = None;

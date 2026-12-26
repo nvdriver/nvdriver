@@ -6900,12 +6900,13 @@ fn prom_board_listed<'a>(
     mut boards: impl Iterator<Item = (&'a [u8], u32)>,
 ) -> Option<bool> {
     let (size, info) = prom_last_bit_info(rd32)?;
+    // All of the data must be inside the VBIOS. Below version 2 that is the build number and what is before it.
+    if info == 0 || info > PROM_BYTES - size.max(0xb) {
+        return None;
+    }
     // Stock keeps no names from data this short (`_nv037435rm`).
     if size <= 0x40 {
         return Some(false);
-    }
-    if info == 0 || info > PROM_BYTES - 0x3c {
-        return None;
     }
     let build = prom_u32(rd32, info + 7);
     let mut same = |name: &[u8], at: u32| {
@@ -10326,6 +10327,26 @@ mod tests {
             prom[0x1ce] = size;
             let clocks = gp10x_max_mhz(GP102_TI.0, &prom);
             assert_eq!(clocks, Some((3974, video)), "{size:#x}");
+        }
+        // A token whose data is not inside the VBIOS leaves open which board it is, whatever its size.
+        for (version, size, info, inside) in [
+            (2, 0x40, 0, false),
+            (2, 0x41, 0, false),
+            (2, 0x40, PROM_BYTES - 0x3f, false),
+            (2, 0x40, PROM_BYTES - 0x40, true),
+            (2, 0x41, PROM_BYTES - 0x40, false),
+            (1, 0x41, 0, false),
+            (1, 0x41, PROM_BYTES - 0xa, false),
+            (1, 0x41, PROM_BYTES - 0xb, true),
+        ] {
+            let mut prom = gp10x_prom((3822, 3417), 152_000, GP102_TI.1);
+            prom[0x1cd..0x1cf].copy_from_slice(&[version, size]);
+            prom[0x1d0..0x1d4].copy_from_slice(&info.to_le_bytes());
+            assert_eq!(
+                gp10x_max_mhz(GP102_TI.0, &prom),
+                inside.then_some((3974, 3569)),
+                "{version} {size:#x} {info:#x}"
+            );
         }
     }
 
