@@ -839,6 +839,40 @@ fn restore_k2200_fbpa_tables_partial(
 }
 
 #[inline(never)]
+fn reapply_k2200_p0_fbpa_tables(
+    io: &mut impl RegisterIo,
+    restore_sel: u32,
+) -> Result<(), MclkError> {
+    let mut selector_changed = false;
+    let res = (|| -> Result<(), MclkError> {
+        for &(mode, tbl) in &[(1u32, &MODE1_SHADOW), (2u32, &MODE2_SHADOW)] {
+            let cur = rd(io, FBIO_SHADOW_SEL)?;
+            wr(io, FBIO_SHADOW_SEL, (cur & !0xf0) | (mode << 4))?;
+            selector_changed = true;
+            for &(reg, val) in tbl {
+                wr(io, reg, val)?;
+            }
+        }
+        mask_wr(io, FBIO_SHADOW_SEL, 0xf0, restore_sel & 0xf0)?;
+        selector_changed = false;
+        mask_wr(io, 0x10_f584, 0x1100_0000, 0)?;
+        wr(io, 0x10_ecc0, 0xffff_ffff)?;
+        mask_wr(io, 0x10_f160, 0x10, 0x10)?;
+        Ok(())
+    })();
+    if selector_changed {
+        let restore_res = mask_wr(io, FBIO_SHADOW_SEL, 0xf0, restore_sel & 0xf0);
+        return match (res, restore_res) {
+            (Ok(()), Ok(_)) => Ok(()),
+            (Ok(()), Err(rec_err)) => Err(rec_err),
+            (Err(cause), Ok(_)) => Err(cause),
+            (Err(cause), Err(rec_err)) => Err(MclkError::recovery_failed(cause, rec_err)),
+        };
+    }
+    res
+}
+
+#[inline(never)]
 fn restore_k2200_fbpa_tables(
     io: &mut impl RegisterIo,
     saved: &SavedK2200Mclk,
@@ -998,11 +1032,18 @@ fn capture_state_into(
     if capture_tables {
         out.r10f584 = rd(io, 0x10_f584)?;
         // `0x10_ecc0` legitimately holds `0xffff_ffff` after `init_k2200_fbpa_tables`,
-        // so read it without `is_bus_error(0xffff_ffff)` rejection.
-        out.r10ecc0 = io.read32(0x10_ecc0).map_err(|status| MclkError::Register {
+        // so allow `u32::MAX` while still rejecting other PRI fault words.
+        let r10ecc0 = io.read32(0x10_ecc0).map_err(|status| MclkError::Register {
             offset: 0x10_ecc0,
             status,
         })?;
+        if r10ecc0 != u32::MAX && is_bus_error(r10ecc0) {
+            return Err(MclkError::Readback {
+                offset: 0x10_ecc0,
+                value: r10ecc0,
+            });
+        }
+        out.r10ecc0 = r10ecc0;
         out.r10f160 = rd(io, 0x10_f160)?;
         let old_65c = out.r10f65c & 0xf0;
         let mut selector_changed = false;
@@ -1232,6 +1273,7 @@ fn restore_p0_in_sr_regs(
         wr(io, FBIO_SPARE_800, p0.r10f800)?;
         wr(io, FBPA_CFG0, p0.fbpa_cfg0 & !0x800)?;
         wr(io, FBIO_CFG1, p0.r10f808)?;
+        wr(io, REFMPLL_SYNC, p0.ref_sync)?;
         wr(io, FBIO_CFG2, p0.r10f824)?;
         wr(io, FBIO_DELAY_69C, p0.r10f69c)?;
         wr(io, FBIO_DELAY_698, p0.r10f698)?;
@@ -1934,8 +1976,18 @@ pub fn restore_gm107_k2200_mclk(
         return Err(unblock_err);
     }
 
-    if let Err(cause) = wr(io, FBPA_CFG0, saved.fbpa_cfg0) {
+    let mut tables_touched = false;
+    let finalize = (|| -> Result<(), MclkError> {
+        wr(io, FBPA_CFG0, saved.fbpa_cfg0)?;
+        tables_touched = true;
+        restore_k2200_fbpa_tables(io, saved)?;
+        Ok(())
+    })();
+    if let Err(cause) = finalize {
         let rec_res = (|| -> Result<(), MclkError> {
+            if tables_touched {
+                reapply_k2200_p0_fbpa_tables(io, p0.r10f65c & 0xf0)?;
+            }
             let blk = fb_block(io, saved.disp_fb_lock, &mut delay_us)?;
             recover_restore_post_sr_to_p0(io, &p0, &mut delay_us)?;
             wr(io, FBPA_CFG0, p0.fbpa_cfg0)?;
@@ -1948,7 +2000,6 @@ pub fn restore_gm107_k2200_mclk(
         }
         return Err(cause);
     }
-    restore_k2200_fbpa_tables(io, saved)?;
     Ok(())
 }
 
@@ -3115,5 +3166,153 @@ mod tests {
         assert_eq!(io.regs[&FBIO_DELAY_6BC], 0x0607_0809);
         assert_eq!(io.regs[&FBIO_SHADOW_SEL], 0);
         assert_eq!(io.regs[&FBPA_REFCTRL], 0x8000_7676);
+    }
+
+    #[test]
+    fn rejects_pri_fault_word_in_ecc0_during_preflight() {
+        let mut io = MockK2200::new_p8();
+        io.regs.insert(0x10_ecc0, 0xbadf_5000);
+        let mut saved = SavedK2200Mclk::EMPTY;
+        let err = boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            MclkError::Readback {
+                offset: 0x10_ecc0,
+                value: 0xbadf_5000,
+            }
+        );
+        assert!(!saved.captured);
+    }
+
+    #[test]
+    fn restore_failure_after_refmpll_sync_rolls_back_p0_sync() {
+        let mut io = MockK2200::new_p8();
+        io.regs.insert(REFMPLL_SYNC, 0x0001_0000);
+        let mut saved = SavedK2200Mclk::EMPTY;
+        boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .expect("boost");
+        assert_eq!(io.regs[&REFMPLL_SYNC], 0);
+        io.fail_write = Some((FBIO_CFG1, 1, status::GENERIC));
+        io.fail_write_matches.clear();
+        let err = restore_gm107_k2200_mclk(&mut io, &saved, |_| {}).unwrap_err();
+        assert_eq!(
+            err,
+            MclkError::Register {
+                offset: FBIO_CFG1,
+                status: status::GENERIC,
+            }
+        );
+        assert_eq!(io.regs[&REFMPLL_SYNC], 0);
+        assert_eq!(io.regs[&MCLK_SRC_SEL] & 0xf, 2);
+        io.fail_write = None;
+        restore_gm107_k2200_mclk(&mut io, &saved, |_| {}).expect("retry restore");
+        assert_eq!(io.regs[&REFMPLL_SYNC], 0x0001_0000);
+    }
+
+    #[test]
+    fn shadow_table_restore_failure_recovers_retryable_p0_and_reports_persistent_failure() {
+        let mut io = MockK2200::new_p8();
+        io.regs.insert(REFMPLL_SYNC, 0x0001_0000);
+        io.regs.insert(0x10_ecc0, 0x1234_5678);
+        io.shadow1.insert(0x11_e6a0, 0xaaaa_1111);
+        io.shadow2.insert(0x11_e6a0, 0xbbbb_2222);
+        let mut saved = SavedK2200Mclk::EMPTY;
+        boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .expect("boost");
+        assert_eq!(io.shadow1[&0x11_e6a0], 0x0202_0202);
+        assert_eq!(io.shadow2[&0x11_e6a0], 0x0000_0000);
+        assert_eq!(io.regs[&0x10_ecc0], 0xffff_ffff);
+
+        // Transient failure during final shadow-bank restore must roll back to retryable P0.
+        io.fail_write = Some((0x11_e6a0, 1, status::GENERIC));
+        io.fail_write_matches.clear();
+        let err = restore_gm107_k2200_mclk(&mut io, &saved, |_| {}).unwrap_err();
+        assert!(!err.is_recovery_failed());
+        assert_eq!(
+            err,
+            MclkError::Register {
+                offset: 0x11_e6a0,
+                status: status::GENERIC,
+            }
+        );
+        assert_eq!(io.regs[&MCLK_SRC_SEL] & 0xf, 2);
+        assert_eq!(io.regs[&REFMPLL_SYNC], 0);
+        assert_eq!(io.regs[&0x10_ecc0], 0xffff_ffff);
+        assert_eq!(io.shadow1[&0x11_e6a0], 0x0202_0202);
+        assert_eq!(io.shadow2[&0x11_e6a0], 0x0000_0000);
+        let mut scratch = SavedK2200Mclk::EMPTY;
+        assert!(matches!(
+            boost_gm107_k2200_mclk(
+                &mut io,
+                K2200_PCI_DEVICE,
+                K2200_SUBSYSTEM_ID,
+                Gm107MclkTarget::STOCK_P0,
+                &mut scratch,
+                |_| {},
+            ),
+            Err(MclkError::UnexpectedState {
+                offset: MCLK_SRC_SEL,
+                ..
+            })
+        ));
+
+        // Retry restore succeeds and recovers exact P8 baseline and shadow banks.
+        io.fail_write = None;
+        restore_gm107_k2200_mclk(&mut io, &saved, |_| {}).expect("retry restore");
+        assert_eq!(io.regs[&MCLK_SRC_SEL] & 0xf, 1);
+        assert_eq!(io.regs[&REFMPLL_SYNC], 0x0001_0000);
+        assert_eq!(io.regs[&0x10_ecc0], 0x1234_5678);
+        assert_eq!(io.shadow1[&0x11_e6a0], 0xaaaa_1111);
+        assert_eq!(io.shadow2[&0x11_e6a0], 0xbbbb_2222);
+
+        // Persistent failure on shadow bank returns RecoveryFailed.
+        struct AlwaysFailShadowWrite(MockK2200);
+        impl RegisterIo for AlwaysFailShadowWrite {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == 0x11_e6a0 {
+                    return Err(status::GENERIC);
+                }
+                self.0.write32(offset, value)
+            }
+        }
+        let mut io2 = MockK2200::new_p8();
+        let mut saved2 = SavedK2200Mclk::EMPTY;
+        boost_gm107_k2200_mclk(
+            &mut io2,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved2,
+            |_| {},
+        )
+        .expect("boost2");
+        let mut fail_io = AlwaysFailShadowWrite(io2);
+        let err = restore_gm107_k2200_mclk(&mut fail_io, &saved2, |_| {}).unwrap_err();
+        assert!(err.is_recovery_failed());
     }
 }
