@@ -142,7 +142,7 @@ impl PlatformReference {
         let (index, pm) = parent
             .with_image(|image| {
                 (
-                    u32::from_le_bytes(image[0xc9c..0xca0].try_into().unwrap()),
+                    nv_rs_core::le::idx::u32(image, 0xc9c),
                     image[0x90b] != 0,
                 )
             })

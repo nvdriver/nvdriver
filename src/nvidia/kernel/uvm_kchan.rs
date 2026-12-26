@@ -255,6 +255,8 @@ pub(crate) fn userd_in_video(gpu_id: u32) -> bool {
 /// push failure is logged and leaves the GPU without the channel until its next boot.
 #[inline(never)]
 pub(crate) fn bring_up(g: &mut Ga10xGpu) {
+    // SAFETY: `nv_rs_uvm_kchan_enabled` reads the module-parameter boolean with no pointer
+    // arguments or lock preconditions.
     if !unsafe { nv_rs_uvm_kchan_enabled() } || ready(g) {
         return;
     }

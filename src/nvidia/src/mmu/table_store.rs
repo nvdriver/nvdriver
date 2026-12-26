@@ -232,14 +232,12 @@ impl<B: CpuAccessBackend, const N: usize> TableStore<B, N> {
     fn read_word(&mut self, h: Handle, offset: u64) -> Result<u64, Error> {
         let mut b = [0u8; 8];
         self.dma.read_cpu(h, offset, &mut b)?;
-        Ok(u64::from_le_bytes(b))
+        Ok(crate::le::idx::u64(&b, 0))
     }
     fn store_word(&mut self, e: Edit, restore: bool) -> Result<(), Error> {
-        self.dma.write_cpu(
-            e.handle,
-            e.offset,
-            &if restore { e.old } else { e.new }.to_le_bytes(),
-        )?;
+        let mut buf = [0u8; 8];
+        crate::le::idx::put_u64(&mut buf, 0, if restore { e.old } else { e.new });
+        self.dma.write_cpu(e.handle, e.offset, &buf)?;
         Ok(())
     }
     #[inline(never)]
