@@ -3846,6 +3846,16 @@ fn copy_uuid16(dst: &mut [u8; 16], src: &[u8; 16]) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[inline]
+fn sanitize_pci_dsn(raw: u64) -> u64 {
+    if (raw as u32) == u32::MAX || ((raw >> 32) as u32) == u32::MAX {
+        0
+    } else {
+        raw
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 fn read_gm107_die_identity(
     pci: *mut core::ffi::c_void,
     lease: &GpuLease,
@@ -3861,8 +3871,7 @@ fn read_gm107_die_identity(
         return Err(-5);
     }
     // SAFETY: `pci` is the live PCI device token for this open GPU lease.
-    let raw_dsn = unsafe { nv_rs_pci_dsn(pci) };
-    let dsn = if raw_dsn == u64::MAX { 0 } else { raw_dsn };
+    let dsn = sanitize_pci_dsn(unsafe { nv_rs_pci_dsn(pci) });
     let silicon_uuid = nv_rs_core::rmapi::gpu::try_compute_gpu_uuid_from_fuses(|off| {
         u32::try_from(off).ok().and_then(|o| guard.read(o).ok())
     })
@@ -3893,18 +3902,22 @@ fn gm107_die_matches(stored: &Gm107DieIdentity, current: &Gm107DieIdentity) -> b
     {
         return false;
     }
-    if !gm107_die_has_unique_id(stored) {
-        return false;
-    }
-    if !nv_rs_core::le::idx::eq(&stored.silicon_uuid, &[0u8; 16])
+    let stored_has_uuid = !nv_rs_core::le::idx::eq(&stored.silicon_uuid, &[0u8; 16]);
+    let current_has_uuid = !nv_rs_core::le::idx::eq(&current.silicon_uuid, &[0u8; 16]);
+    if stored_has_uuid
+        && current_has_uuid
         && !nv_rs_core::le::idx::eq(&stored.silicon_uuid, &current.silicon_uuid)
     {
         return false;
     }
-    if stored.dsn != 0 && stored.dsn != current.dsn {
+    if stored.dsn != 0 && current.dsn != 0 && stored.dsn != current.dsn {
         return false;
     }
-    true
+    let uuid_match = stored_has_uuid
+        && current_has_uuid
+        && nv_rs_core::le::idx::eq(&stored.silicon_uuid, &current.silicon_uuid);
+    let dsn_match = stored.dsn != 0 && stored.dsn == current.dsn;
+    uuid_match || dsn_match
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4054,8 +4067,7 @@ fn gm107_gddr5_has_pending_candidate(
         return true;
     };
     // SAFETY: `pci` is the live PCI device token for this open GPU lease.
-    let raw_dsn = unsafe { nv_rs_pci_dsn(pci) };
-    let dsn = if raw_dsn == u64::MAX { 0 } else { raw_dsn };
+    let dsn = sanitize_pci_dsn(unsafe { nv_rs_pci_dsn(pci) });
     let _lock = Gm107Gddr5LockGuard::lock();
     // SAFETY: `GM107_GDDR5_LOCK` prevents concurrent mutation while inspecting `GM107_GDDR5_RECOVERY`.
     let slots = unsafe { &*GM107_GDDR5_RECOVERY.0.get() };
@@ -4234,15 +4246,11 @@ fn apply_gm107_gddr5_timings(
     };
     let slot_idx = match slot_idx {
         Ok(idx) => idx,
-        Err(-28) => {
-            // Table full with no recovery debt for this die: skip optional timing tuning gracefully
-            // (matching `reserve_gp100_hbm_slot`) instead of failing GPU bringup.
+        Err(_) => {
+            // No pending recovery debt for this die (checked above): skip optional timing tuning
+            // gracefully when the table is full or an active non-pending slot conflicts.
             gm107_gddr5_module_put();
             return Ok(None);
-        }
-        Err(err) => {
-            gm107_gddr5_module_put();
-            return Err(err);
         }
     };
     let res = g5::apply_gm107_gddr5(&mut guard, pci_device, subsys, profile);
