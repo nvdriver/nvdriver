@@ -68,7 +68,7 @@ pub fn parse_header(
     if !(0x40..=0x43).contains(&version) {
         return Ok(NvStatus(0x40));
     }
-    output.fill(0);
+    crate::le::idx::zero(output);
     let base_bytes = if version == 0x43 {
         53
     } else {

@@ -353,7 +353,7 @@ impl<B: CpuCopyIo> Gather<B> {
         }
         // Selected+368=016963 is a proven return0. Original016932 clears both output
         // words then looks up request-id1; any executed nonzero result is diagnostic.
-        output[0x10..0x18].fill(0);
+        crate::le::idx::zero(&mut output[0x10..0x18]);
         let info = self
             .io
             .request_info(&self.regions)

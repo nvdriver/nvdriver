@@ -242,7 +242,7 @@ pub fn supplied<const N: usize, S: Storage, B: RegisterIo, D: RegisterIo>(
     };
     // Actual capacitygetter059975 precedes diagnostics and prehook. Pmu300
     // selected052404 is pure NV_OK; early-owned return still resets diagnostics.
-    state.diagnostics.fill(0);
+    crate::le::idx::zero(&mut state.diagnostics);
     for i in 0..8 {
         state.diagnostics[4 + i * 0x58] = 0x34;
     }

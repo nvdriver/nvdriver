@@ -1609,7 +1609,7 @@ impl Transport {
         if request.len() > REQUEST_BYTES_LIMIT {
             return Ok(TOO_LARGE);
         }
-        request[0xc..0x10].fill(0);
+        crate::le::idx::zero(&mut request[0xc..0x10]);
         request[4] = STATUS_PRESET;
         match request[0] & 3 {
             0 => {}

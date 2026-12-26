@@ -250,7 +250,7 @@ impl Decoder<'_, '_> {
         if literals > 286 {
             return Err(Kind::InvalidTree);
         }
-        workspace.lengths[..19].fill(0);
+        crate::le::idx::zero(&mut workspace.lengths[..19]);
         for &position in &ORDER[..codes] {
             workspace.lengths[position] = self.input.take(3)? as u8;
         }
