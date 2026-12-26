@@ -23498,8 +23498,27 @@ mod pr10_tests {
         let sys_end = ask(&mut node, 0x3e87, 0x2fff);
         let vid_past = ask(&mut node, 0x4087, 0x2_0000);
         let sys_past = ask(&mut node, 0x3e87, 0x3000);
+        // Stock exports it privileged (flags 0x4): the addresses are not for an unprivileged caller.
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&cl.to_le_bytes());
+        top[4..8].copy_from_slice(&0x4087u32.to_le_bytes());
+        top[8..12].copy_from_slice(&memory::CMD_MEM_SURFACE_PHYS_ATTR.to_le_bytes());
+        top[16..24].copy_from_slice(&0x7ffe_3000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&48u32.to_le_bytes());
+        let mut params = [0u8; 48];
+        let denied = run_escape(
+            &mut node,
+            &mut os,
+            &mut eng,
+            caller(87, false, 1),
+            escape::RM_CONTROL,
+            &mut top,
+            &mut params,
+        );
         crate::rmapi::abi::set_thread_override(None);
 
+        assert_eq!(denied, status::INSUFFICIENT_PERMISSIONS.0);
+        assert_eq!(params, [0u8; 48]);
         let (st, p) = vid_at;
         assert_eq!(st, 0);
         assert_eq!(u64_at(&p, 0), vid_base + 0x1234);
@@ -23524,9 +23543,12 @@ mod pr10_tests {
         assert_eq!(u64_at(&p, 40), 1);
 
         // SD-287: an offset past the end is refused and nothing is written.
-        for (st, p) in [vid_past, sys_past] {
+        for ((st, p), offset) in [(vid_past, 0x2_0000u64), (sys_past, 0x3000)] {
             assert_eq!(st, status::INVALID_OFFSET.0);
-            assert!(p[8..32].iter().chain(&p[36..]).all(|&b| b == 0xa5));
+            let mut sent = [0xa5u8; 48];
+            sent[0..8].copy_from_slice(&offset.to_le_bytes());
+            sent[32..36].copy_from_slice(&0u32.to_le_bytes());
+            assert_eq!(p, sent);
         }
     }
 
