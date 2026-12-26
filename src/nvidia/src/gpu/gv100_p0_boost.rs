@@ -639,7 +639,8 @@ pub const fn request_under_safety_cap(
 
 /// GV100 VID0 PWM duty (`period = 160`, `6.25 mV` / step from `300 mV`) matching
 /// [`super::pmu_volt::target_volt_uv_for_ndiv`] so direct PWM writes and PMU V/F scaling
-/// share one voltage curve (`duty 72..=96` = `750.0..=900.0 mV`).
+/// share one voltage curve (`duty 72..=96` = `750.0..=900.0 mV`). It lies above stock's voltages:
+/// stock divergence SD-200.
 #[inline]
 pub const fn vid_duty_for_ndiv(ndiv: u16) -> u32 {
     let target_uv = super::pmu_volt::target_volt_uv_for_ndiv(ndiv);
@@ -5061,8 +5062,15 @@ mod tests {
                 self.0.write32(o, v)
             }
         }
-        // Locked 750 mV rail: upward cap steps write only upward (no detour below start).
-        for (from, to) in [(150u16, 152), (158, 160), (80, 86)] {
+        // Locked 750 mV rail: a small step, up or down, writes nothing below both its ends.
+        for (from, to) in [
+            (150u16, 152),
+            (158, 160),
+            (80, 86),
+            (152, 150),
+            (160, 158),
+            (86, 80),
+        ] {
             let mut gpu = LockedTrace(Locked(MockGv100::new(BOOT0_GV100)), Vec::new());
             gpu.0.set_rail(750_000);
             assert!(matches!(
@@ -5070,6 +5078,7 @@ mod tests {
                 P0BoostStatus::Boosted { .. }
             ));
             let start = requested(&mut gpu.0 .0);
+            let end = p0_targets(to, u16::MAX).map(u32::from);
             gpu.1.clear();
             assert!(matches!(
                 boost_gv100_p0(&mut gpu, to, |_| {}),
@@ -5077,21 +5086,30 @@ mod tests {
             ));
             assert!(!gpu.1.is_empty());
             assert!(
-                gpu.1.iter().all(|&(d, n)| u32::from(n) >= start[d]),
+                gpu.1
+                    .iter()
+                    .all(|&(d, n)| u32::from(n) >= start[d].min(end[d])),
                 "{from}->{to}: {:?}",
                 gpu.1
             );
-            assert_eq!(
-                requested(&mut gpu.0 .0),
-                p0_targets(to, u16::MAX).map(u32::from)
-            );
+            assert_eq!(requested(&mut gpu.0 .0), end);
         }
-        for ndiv in [40u16, 74, 150, 160, 172, 180, 184, 190, 204, 220] {
+        // Written out, so that a changed curve shows here: 300 mV + 6.25 mV per count.
+        for (ndiv, duty) in [
+            (40u16, 72u32),
+            (172, 72),
+            (173, 73),
+            (180, 78),
+            (184, 81),
+            (190, 86),
+            (197, 91),
+            (203, 95),
+            (204, 96),
+            (u16::MAX, 96),
+        ] {
+            assert_eq!(vid_duty_for_ndiv(ndiv), duty, "NDIV {ndiv}");
             let want = super::pmu_volt::target_volt_uv_for_ndiv(ndiv);
-            assert_eq!(
-                vid_pwm_to_rail_uv(P0_VID_PERIOD, vid_duty_for_ndiv(ndiv)),
-                Some(want)
-            );
+            assert_eq!(vid_pwm_to_rail_uv(P0_VID_PERIOD, duty), Some(want));
         }
         let mut low = Locked(MockGv100::new(BOOT0_GV100));
         low.set_rail(668_750);
