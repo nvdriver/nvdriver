@@ -1601,6 +1601,22 @@ pub(crate) fn run(
 /// The image of the region, from the registers the original reads when it
 /// composes it (OBJLSFM InitLocked), into the storage of `prepared`.
 #[inline(never)]
+pub(crate) unsafe fn init_composed_in_place(composed: *mut wpr_blob::Composed) {
+    // SAFETY: caller guarantees `composed` points to exclusively owned writable storage.
+    unsafe {
+        (&raw mut (*composed).total_bytes).write(0);
+        (&raw mut (*composed).count).write(0);
+        (&raw mut (*composed).request.logical_bytes).write(0);
+        (&raw mut (*composed).request.allocation_bytes).write(0);
+        (&raw mut (*composed).request.alignment).write(0);
+        (&raw mut (*composed).request.attributes).write([0, 0]);
+        for index in 0..wpr_blob::MAX_CLIENTS {
+            (&raw mut (*composed).clients[index]).write(black_box(None));
+        }
+    }
+}
+
+#[inline(never)]
 fn compose<'a>(
     guard: &mut LockedGpuRegisters,
     prepared: &Prepared<'a>,
@@ -1629,15 +1645,7 @@ fn compose<'a>(
             .pointer
             .cast::<wpr_blob::Composed>()
             .as_ptr();
-        (&raw mut (*composed).total_bytes).write(0);
-        (&raw mut (*composed).count).write(0);
-        (&raw mut (*composed).request.logical_bytes).write(0);
-        (&raw mut (*composed).request.allocation_bytes).write(0);
-        (&raw mut (*composed).request.alignment).write(0);
-        (&raw mut (*composed).request.attributes).write([0, 0]);
-        for index in 0..wpr_blob::MAX_CLIENTS {
-            (&raw mut (*composed).clients[index]).write(black_box(None));
-        }
+        init_composed_in_place(composed);
         (
             &mut *buffers.workspace.pointer.cast::<Workspace>().as_ptr(),
             slice(&buffers.composed, REGION_BYTES),

@@ -7968,35 +7968,50 @@ pub(crate) unsafe fn legacy_ina3221_config(
 /// `NvStatus::OK` and `facts.video` is `Some` with valid bounds, preserving verified empty
 /// retired-page lists while rejecting unreadable/unknown PBLs or missing video bounds.
 #[cfg(not(nv_rs_edu_guest))]
-fn collect_legacy_pmu_i2c_carve_constraints(
+fn collect_gpu_vram_carve_constraints(
     node: &Node,
     gpu_id: u32,
+    require_video: bool,
     retired_pages: &mut crate::kernel_vec::KernelVec<u64>,
     reserved_ranges: &mut crate::kernel_vec::KernelVec<nv_rs_core::gpu::pmu_i2c::ReservedRange>,
 ) -> bool {
     let Some(facts) = node.gpus.facts(gpu_id) else {
         return false;
     };
-    if node.gpus.pbl_status(gpu_id) != nv_rs_abi::NvStatus::OK {
-        return false;
+    let pbl_status = node.gpus.pbl_status(gpu_id);
+    if require_video {
+        if pbl_status != nv_rs_abi::NvStatus::OK {
+            return false;
+        }
+    } else {
+        // Consumer GeForce GP106/GP106M boards have no InfoROM (`inforom_valid == false`):
+        // after both the PROM scan and flash block-FS scan complete cleanly, `pbl_status`
+        // stays `NOT_READ` with zero retired pages. Boards with an InfoROM (`inforom_valid`)
+        // or any corrupt/refused PBL status (`!= OK && != NOT_READ`) fail closed.
+        let absent_inforom = pbl_status == nv_rs_core::gpu::vbios_devinit::PblEntries::NOT_READ
+            && !facts.props.inforom_valid;
+        if pbl_status != nv_rs_abi::NvStatus::OK && !absent_inforom {
+            return false;
+        }
     }
-    let Some(video) = facts.video else {
-        return false;
-    };
-    let Some(bytes) = video
-        .last
-        .checked_sub(video.base)
-        .and_then(|span| span.checked_add(1))
-    else {
-        return false;
-    };
-    if reserved_ranges
-        .push(nv_rs_core::gpu::pmu_i2c::ReservedRange {
-            base: video.base,
-            bytes,
-        })
-        .is_none()
-    {
+    if let Some(video) = facts.video {
+        let Some(bytes) = video
+            .last
+            .checked_sub(video.base)
+            .and_then(|span| span.checked_add(1))
+        else {
+            return false;
+        };
+        if reserved_ranges
+            .push(nv_rs_core::gpu::pmu_i2c::ReservedRange {
+                base: video.base,
+                bytes,
+            })
+            .is_none()
+        {
+            return false;
+        }
+    } else if require_video {
         return false;
     }
     for &(rgpu, page_base) in node.classes.memory.retired_pages() {
@@ -8005,6 +8020,69 @@ fn collect_legacy_pmu_i2c_carve_constraints(
         }
     }
     true
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn collect_legacy_pmu_i2c_carve_constraints(
+    node: &Node,
+    gpu_id: u32,
+    retired_pages: &mut crate::kernel_vec::KernelVec<u64>,
+    reserved_ranges: &mut crate::kernel_vec::KernelVec<nv_rs_core::gpu::pmu_i2c::ReservedRange>,
+) -> bool {
+    collect_gpu_vram_carve_constraints(node, gpu_id, true, retired_pages, reserved_ranges)
+}
+
+/// Scans InfoROM PBL retired pages if not yet populated on first open and collects
+/// retired VRAM pages plus any published `facts.video` range for GP106 Stage 1 WPR
+/// placement validation before any VRAM upload. Fails closed (`false`) if facts or
+/// InfoROM PBL cannot be verified.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn stage1_vram_carve_constraints(
+    pci: *mut core::ffi::c_void,
+    retired_pages: &mut crate::kernel_vec::KernelVec<u64>,
+    reserved_ranges: &mut crate::kernel_vec::KernelVec<nv_rs_core::gpu::pmu_i2c::ReservedRange>,
+) -> bool {
+    // SAFETY: Caller holds the RM API lock (`ApiGuard`) with no register lock held,
+    // and `pci` is live for the duration of this call; the node lock serializes facts
+    // and retired-page ledger access.
+    unsafe {
+        if pci.is_null() {
+            return false;
+        }
+        let gpu_id = nv_rs_pci_gpu_id(pci);
+        if gpu_id == u32::MAX {
+            return false;
+        }
+        nv_rs_rmapi_node_lock();
+        let ok = if RMAPI_NODE_PTR.is_null() {
+            false
+        } else {
+            let node = &mut *RMAPI_NODE_PTR;
+            let scan_ok = if node.gpus.pbl_status(gpu_id) != nv_rs_abi::NvStatus::OK {
+                if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+                    refresh_ecc_enabled(facts, pci);
+                    populate_live_inforom(gpu_id, pci, &mut facts.props);
+                    let ecc = facts.known_ecc_enabled();
+                    let flash = facts.has_flash_page_list();
+                    apply_live_inforom_retired_pages(node, gpu_id, ecc, pci, flash).is_ok()
+                } else {
+                    false
+                }
+            } else {
+                true
+            };
+            scan_ok
+                && collect_gpu_vram_carve_constraints(
+                    node,
+                    gpu_id,
+                    false,
+                    retired_pages,
+                    reserved_ranges,
+                )
+        };
+        nv_rs_rmapi_node_unlock();
+        ok
+    }
 }
 
 /// Collects live retired VRAM page addresses and reserved user-VRAM ranges for `pci` so
@@ -12660,7 +12738,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_vbios_version(
 
 /// Registers a test GPU at `bus` (slot 0) and returns its id.
 #[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
-fn add_test_gpu(node: *mut Node, bus: u8, device: u16, boot0: u32) -> u32 {
+pub(crate) fn add_test_gpu(node: *mut Node, bus: u8, device: u16, boot0: u32) -> u32 {
     add_test_gpu_with_function(node, bus, device, boot0, 0)
 }
 

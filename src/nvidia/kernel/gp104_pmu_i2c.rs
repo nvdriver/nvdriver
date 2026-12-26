@@ -71,27 +71,38 @@ const POLL_STEP_US: u32 = 10;
 const TIMEOUT_POLLS: u32 = 200_000;
 const INIT_TIMEOUT_POLLS: u32 = 100_000;
 
-struct Bus<'a>(&'a mut LockedGpuRegisters);
+pub(crate) struct Bus<'a>(pub(crate) &'a mut LockedGpuRegisters);
 
-fn refresh_pramin_window(
+fn pramin_window_word_valid(raw: u32) -> bool {
+    !nv_rs_core::gpu::bar0_poll::is_pri_fault_word(raw) && (raw & 0x0300_0000) == 0
+}
+
+pub(crate) fn refresh_pramin_window(
     guard: &mut LockedGpuRegisters,
     win: &mut pramin::Window,
 ) -> Result<(), ()> {
     const NV_PBUS_BAR0_WINDOW: u32 = 0x1700;
     let raw_win = guard.read(NV_PBUS_BAR0_WINDOW).map_err(|_| ())?;
+    if !pramin_window_word_valid(raw_win) {
+        return Err(());
+    }
     win.observe_window(raw_win).map_err(|_| ())
 }
 
 impl pramin::Registers for Bus<'_> {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-        self.0.read(offset).map_err(|_| NvStatus(0xffff))
+        let word = self.0.read(offset).map_err(|_| NvStatus(0xffff))?;
+        if offset == 0x1700 && !pramin_window_word_valid(word) {
+            return Err(NvStatus(0xffff));
+        }
+        Ok(word)
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.0.write(offset, value).map_err(|_| NvStatus(0xffff))
     }
 }
 
-fn pramin_zero_range(
+pub(crate) fn pramin_zero_range(
     guard: &mut LockedGpuRegisters,
     win: &mut pramin::Window,
     zero_page: &[u8],
@@ -642,13 +653,13 @@ impl pmu_unload::Io for PmuIo<'_> {
     }
 }
 
-fn is_wpr_unlocked(region: acr_wpr_region::Region) -> bool {
+pub(crate) fn is_wpr_unlocked(region: acr_wpr_region::Region) -> bool {
     region.start == 0 && (region.end <= 0x1_ffff || region.end < region.start)
 }
 
 /// Classification of the WPR1 region observed before a session starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ExistingWpr {
+pub(crate) enum ExistingWpr {
     /// No WPR1 loaded: safe to upload our own image.
     Unlocked,
     /// Locked WPR1 that this driver acquired and still owes a release for.
@@ -658,7 +669,7 @@ enum ExistingWpr {
     ForeignLocked,
 }
 
-fn classify_existing_wpr(
+pub(crate) fn classify_existing_wpr(
     region: acr_wpr_region::Region,
     rec: crate::gpu::Gp104PmuI2cRecovery,
 ) -> ExistingWpr {
@@ -671,9 +682,19 @@ fn classify_existing_wpr(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn reconcile_recovery(
     lease: &GpuLease,
     preloaded_fw: Option<&Result<LoadedPack, crate::firmware_pack::Error>>,
+) -> Result<(), i32> {
+    reconcile_recovery_with_gp106_fw(lease, preloaded_fw, None)
+}
+
+#[inline(never)]
+pub(crate) fn reconcile_recovery_with_gp106_fw(
+    lease: &GpuLease,
+    preloaded_fw: Option<&Result<LoadedPack, crate::firmware_pack::Error>>,
+    gp106_fw: Option<&Result<crate::gp106_acr_boot::Gp106Stage1Firmware, i32>>,
 ) -> Result<(), i32> {
     if !lease.has_gp104_recovery_or_waiting() {
         return Ok(());
@@ -700,23 +721,31 @@ pub(crate) fn reconcile_recovery(
             lease.release_gp104_recovery_if_clean();
             return Ok(());
         }
-        let mut acr_io = AcrIo {
-            guard: &mut guard,
-            sec2_root: rec.sec2_root,
-        };
-        match acr_wpr_region::read_region(&mut acr_io, 1) {
-            Ok(Ok(r1)) if is_wpr_unlocked(r1) => {
-                rec.set_wpr_obligation(false);
-                guard.set_gp104_pmu_i2c_recovery(rec);
-                drop(guard);
-                lease.release_gp104_recovery_if_clean();
+        match crate::gp106_acr_boot::read_wpr1_region_checked_under_guard(&mut guard) {
+            Ok(r1) if is_wpr_unlocked(r1) => {
+                crate::gp106_acr_boot::clear_wpr1_obligation_and_release(guard, lease);
                 return Ok(());
             }
-            Ok(Ok(_)) if owned_obligation => {
-                let fuse = guard.read(flcn::REG_10AC08).unwrap_or(0);
+            Ok(_) if owned_obligation => {
+                if let Some(fw_res) = gp106_fw {
+                    let fw = fw_res.as_ref().map_err(|err| *err)?;
+                    match crate::gp106_acr_boot::unload_wpr1_with_fw(&mut guard, fw) {
+                        Ok(true) => {
+                            crate::gp106_acr_boot::clear_wpr1_obligation_and_release(guard, lease);
+                            return Ok(());
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            // Propagate hardware/read/image/acquisition errors from
+                            // `unload_wpr1_with_fw` instead of falling through to packed unload.
+                            return Err(err);
+                        }
+                    }
+                }
+                let fuse = crate::gp106_acr_boot::read_checked_fuse_word(&mut guard)?;
                 (true, rec.sec2_root, fuse)
             }
-            Ok(Ok(_)) => {
+            Ok(_) => {
                 // Pre-existing/foreign locked WPR1 that this driver did not
                 // acquire: never run ACR unload against it. Drop any unowned
                 // legacy flag and finish reconciling the remaining state.
@@ -728,7 +757,7 @@ pub(crate) fn reconcile_recovery(
                 lease.release_gp104_recovery_if_clean();
                 return Ok(());
             }
-            _ => return Err(-5),
+            Err(_) => return Err(-5),
         }
     };
     if need_wpr_unload {
@@ -746,10 +775,7 @@ pub(crate) fn reconcile_recovery(
             crate::firmware_pack::Error::Format(_) => -22,
         })?;
         let pack = loaded.pack().map_err(|_| -22)?;
-        let unload_ok = matches!(
-            run_acr_unload(lease, pci, sec2_root, &pack, fuse_word),
-            Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
-        );
+        let unload_ok = run_acr_unload_confirmed(lease, pci, sec2_root, &pack, fuse_word);
         // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
         if let Ok(guard) = unsafe { lease.lock_register_io() } {
             let mut rec = guard.gp104_pmu_i2c_recovery();
@@ -799,12 +825,17 @@ fn reconcile_non_wpr_under_guard(guard: &mut LockedGpuRegisters) -> Result<(), i
     }
     if rec.pmu_unresolved() {
         let mut bus = Bus(guard);
-        if pmu_reset_hold_release(&mut bus).is_err() || !pmu_is_halted_or_reset(guard) {
+        if pmu_reset_hold_release(&mut bus).is_err()
+            || !pmu_is_halted_or_reset(guard)
+            || crate::gp106_acr_boot::verify_pmu_exited_hs_under_guard(guard).is_err()
+        {
             return Err(-16);
         }
         rec.set_pmu_unresolved(false);
         guard.set_gp104_pmu_i2c_recovery(rec);
     }
+    crate::gp106_acr_boot::reconcile_stage1_nvdec_under_guard(guard)?;
+    crate::gp106_acr_boot::reconcile_stage1_sec2_under_guard(guard)?;
     Ok(())
 }
 
@@ -928,7 +959,10 @@ fn acr_unload_sig_patch<'a>(
 }
 
 fn preflight_acr_unload(pack: &Pack<'_>) -> Result<(), i32> {
-    let bl_scratch_sz = acr_unload::loader_scratch_bytes(pack).map_err(|_| -2)?;
+    let bl_scratch_sz = acr_unload::loader_scratch_bytes(pack).map_err(|err| match err {
+        nv_rs_core::gpu::acr_load::Error::Layout => -2,
+        _ => -22,
+    })?;
     let mut ws_buf = HeapBuf::alloc(mem::size_of::<Workspace>()).ok_or(-12)?;
     // SAFETY: `HeapBuf::alloc` provides page-aligned zeroed storage of at least `size_of::<Workspace>()` bytes with exclusive access.
     let workspace = unsafe { &mut *(ws_buf.as_mut_slice().as_mut_ptr() as *mut Workspace) };
@@ -946,6 +980,37 @@ fn preflight_acr_unload(pack: &Pack<'_>) -> Result<(), i32> {
         Ok(Ok((_, _, bytes))) if bytes > 0 => Ok(()),
         Ok(Ok(_)) | Ok(Err(_)) | Err(_) => Err(-22),
     }
+}
+
+pub(crate) fn can_unload_with_pack(pack: &Pack<'_>) -> Result<bool, i32> {
+    match preflight_acr_unload(pack) {
+        Ok(()) => Ok(true),
+        Err(-2) => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+fn run_acr_unload_confirmed(
+    lease: &GpuLease,
+    pci: *mut c_void,
+    sec2_root: u64,
+    pack: &Pack<'_>,
+    fuse_word: u32,
+) -> bool {
+    matches!(
+        run_acr_unload(lease, pci, sec2_root, pack, fuse_word),
+        Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
+    )
+}
+
+#[inline(never)]
+pub(crate) fn unload_owned_wpr1_with_pack(
+    lease: &GpuLease,
+    sec2_root: u64,
+    pack: &Pack<'_>,
+    fuse_word: u32,
+) -> bool {
+    run_acr_unload_confirmed(lease, lease.pci_token(), sec2_root, pack, fuse_word)
 }
 
 fn pmu_stop_observation(cpuctl: Result<u32, i32>, reset: Result<u32, i32>) -> bool {
@@ -1267,10 +1332,7 @@ impl Session {
             }
         };
         if owned_stale_wpr {
-            let unload_ok = matches!(
-                run_acr_unload(lease, pci, sec2_root, pack, fuse_word),
-                Ok((NvStatus::OK, 0, Some(r1))) if is_wpr_unlocked(r1)
-            );
+            let unload_ok = run_acr_unload_confirmed(lease, pci, sec2_root, pack, fuse_word);
             // SAFETY: called in sleepable worker/runtime context with a valid `GpuLease` and no recursive lock.
             if let Ok(guard) = unsafe { lease.lock_register_io() } {
                 let mut rec = guard.gp104_pmu_i2c_recovery();
@@ -1702,18 +1764,10 @@ fn prepare_wpr_and_upload(
     let sec2_hwcfg = guard.read(gp106_sec2_boot::BASE + 0x108)?;
 
     let mut composed_buf = HeapBuf::alloc(mem::size_of::<wpr_blob::Composed>()).ok_or(-12)?;
-    // SAFETY: `composed_buf` is exclusively owned `HeapBuf` of `size_of::<wpr_blob::Composed>()` bytes; every field is initialized before forming `&mut *ptr`.
+    // SAFETY: `composed_buf` is exclusively owned `HeapBuf` of `size_of::<wpr_blob::Composed>()` bytes; `init_composed_in_place` initializes every field before forming `&mut *ptr`.
     let composed = unsafe {
         let ptr = composed_buf.as_mut_slice().as_mut_ptr() as *mut wpr_blob::Composed;
-        (&raw mut (*ptr).total_bytes).write(0);
-        (&raw mut (*ptr).count).write(0);
-        (&raw mut (*ptr).request.logical_bytes).write(0);
-        (&raw mut (*ptr).request.allocation_bytes).write(0);
-        (&raw mut (*ptr).request.alignment).write(0);
-        (&raw mut (*ptr).request.attributes).write([0, 0]);
-        for i in 0..wpr_blob::MAX_CLIENTS {
-            (&raw mut (*ptr).clients[i]).write(black_box(None));
-        }
+        crate::acr_bringup::init_composed_in_place(ptr);
         &mut *ptr
     };
     gp106_wpr::compose_into(
@@ -2512,8 +2566,25 @@ mod tests {
             fn fixture_gp104_set_devinit(word: u32);
             fn fixture_gp104_set_sec2_halted(halted: bool);
             fn fixture_gp104_set_pramin_window(win: u32, fail_write: bool, fail_at: u32);
+            fn fixture_gp104_set_pramin_read_fault(after_reads: u32, fault_word: u32);
+            fn fixture_gp104_set_pramin_drop_data(drop: bool, drop_win: u32);
             fn fixture_gp104_pramin_window() -> u32;
             fn fixture_gp104_set_wpr_words(i0: u32, i1: u32, i2: u32, i3: u32);
+            fn fixture_gp104_set_fuse_word(word: u32, fail: bool);
+            fn fixture_gp104_set_flush_word(word: u32, drop_write: bool);
+            fn fixture_gp104_flush_word_value() -> u32;
+            fn fixture_gp104_flush_writes_count() -> u32;
+            fn fixture_gp104_last_nonzero_flush_word() -> u32;
+            fn fixture_gp104_set_stage1_sim(on: bool, pmu_sctl: u32);
+            fn fixture_gp104_set_pmu_sctl(sctl: u32);
+            fn fixture_gp104_set_fail_write_offset(off: u64);
+            fn fixture_gp104_sec2_starts_count() -> u32;
+            fn fixture_gp104_pmu_unloads_count() -> u32;
+            fn fixture_gp104_pmu_pri_resets_count() -> u32;
+            fn fixture_live_dma() -> u32;
+            fn fixture_firmware_set(data: *const u8, size: usize);
+            fn fixture_firmware_register(path: *const u8, data: *const u8, size: usize);
+            fn fixture_firmware_clear_paths();
             fn fixture_gp104_reset_counters();
             fn fixture_gp104_carve_writes_count() -> u32;
             fn fixture_gp104_pramin_writes_count() -> u32;
@@ -2522,6 +2593,7 @@ mod tests {
             fn fixture_gp104_mmu_pdb_hi_value() -> u32;
             fn fixture_gp104_sec2_irq_value() -> u32;
             fn fixture_gp104_set_display_fuse(word: u32);
+            fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
         }
 
         static LOCK_HELD: AtomicBool = AtomicBool::new(false);
@@ -4170,6 +4242,862 @@ mod tests {
                 assert_eq!(fixture_module_pins(), 0);
                 fixture_gp104_disable();
             }
+        }
+
+        /// Stage 1 GP106 WPR1 teardown must retain the ownership obligation when engines
+        /// stay active or unload fails (causing the next start's recovery reconciliation
+        /// to fail closed rather than silently falling back), refuse PRI-faulting WPR1
+        /// reads without running unload, enforce WPR1 ownership on diagnostic starts and
+        /// flush-address restoration on `Ok(None)` fallback, and release both the
+        /// obligation and recovery slot once WPR1 is confirmed unlocked.
+        #[test]
+        fn gp106_stage1_wpr1_retirement_retains_on_busy_or_failed_unload_and_blocks_reopen() {
+            let mut info = gp104_probe_info();
+            info.device = 0x1c20;
+            info.boot0 = 0x1360_00a1;
+            info.boot42 = 0x1360_0000;
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x206, true);
+                fixture_gp104_set_wpr_words(0, 0, 0x10_0000, 0x10_0100);
+                let mut storage = core::mem::MaybeUninit::uninit();
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    assert_eq!(guard.check_or_claim_gp104_recovery(), Ok(()));
+                    assert!(!guard.reserve_gp104_recovery_slot().unwrap());
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    rec.set_wpr_obligation(true);
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+                assert_eq!(fixture_module_pins(), 2);
+
+                // Active retained engines (`allow_hw_unload == false`): leave hardware
+                // untouched and preserve the WPR1 obligation and recovery slot.
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(&lease, None, None, false),
+                    Ok(())
+                );
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_owned());
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_unresolved());
+                assert_eq!(fixture_module_pins(), 2);
+
+                // Hardware unload permitted but no unload firmware available while WPR1
+                // remains locked: returns `-EIO` and retains the obligation.
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(&lease, None, None, true),
+                    Err(-5)
+                );
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_owned());
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_unresolved());
+
+                // A PRI-fault WPR1 descriptor read during retirement must fail closed
+                // (`Err(-5)`), retain WPR1 ownership and module pin, and perform zero
+                // hardware unload writes (never treating `Err` as `already_unlocked == false`).
+                let missing_pack: Result<LoadedPack, crate::firmware_pack::Error> =
+                    Err(crate::firmware_pack::Error::Request(-2));
+                fixture_gp104_set_wpr_words(0, 0, 0xbadf_0000, 0);
+                fixture_gp104_reset_counters();
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(
+                        &lease,
+                        None,
+                        Some(&missing_pack),
+                        true,
+                    ),
+                    Err(-5)
+                );
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_owned());
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_unresolved());
+                assert_eq!(fixture_module_pins(), 2);
+                assert_eq!(fixture_gp104_carve_writes_count(), 0);
+
+                // A PRI-fault WPR1 start word paired with a zero end word would decode as
+                // reversed/unlocked `(0, 0)` on an unchecked read; checked reconciliation
+                // must reject it with `-EIO` (`-5`) and preserve WPR1 ownership and pin.
+                assert_eq!(
+                    reconcile_recovery_with_gp106_fw(&lease, Some(&missing_pack), None),
+                    Err(-5)
+                );
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_owned());
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_unresolved());
+                assert_eq!(fixture_module_pins(), 2);
+                fixture_gp104_set_wpr_words(0, 0, 0x10_0000, 0x10_0100);
+
+                // Packed-unload recovery fallback must reject PRI-fault words (`0xbadf....`,
+                // `u32::MAX`) and register read errors on `REG_10AC08` with `-EIO` (`-5`)
+                // before reaching the missing-pack `-ENOENT` (`-2`) fallback path.
+                for &(fuse_word, fail_read) in &[(0xbadf_0000, false), (u32::MAX, false), (0, true)]
+                {
+                    fixture_gp104_set_fuse_word(fuse_word, fail_read);
+                    assert_eq!(
+                        reconcile_recovery_with_gp106_fw(&lease, Some(&missing_pack), None),
+                        Err(-5)
+                    );
+                    assert!(lease.gp104_pmu_i2c_recovery().wpr_owned());
+                }
+                fixture_gp104_set_fuse_word(0, false);
+
+                // Standalone `unload_wpr1_with_fw` errors (PRI-fault/BAR0 fuse read failure
+                // `-5`, malformed HS image `-22`, non-`-ENOENT` acquisition failure, or
+                // firmware-slot allocation failure `-12`) must propagate directly in BOTH
+                // `reconcile_recovery_with_gp106_fw` and `retire_stage1_wpr1` when
+                // `pmu_unresolved() == false` (never falling through to packed unload's `-2`),
+                // whereas `Ok(false)` (genuine `-ENOENT` absence) still falls back cleanly.
+                let dummy_unload = [0u8; 16];
+                fixture_firmware_set(dummy_unload.as_ptr(), dummy_unload.len());
+                let standalone_fw = Ok(
+                    crate::gp106_acr_boot::Gp106Stage1Firmware::request(pci)
+                        .expect("fixture firmware loads standalone slot"),
+                );
+                fixture_firmware_set(core::ptr::null(), 0);
+                fixture_gp104_set_fuse_word(0xbadf_0000, false);
+                assert_eq!(
+                    reconcile_recovery_with_gp106_fw(
+                        &lease,
+                        Some(&missing_pack),
+                        Some(&standalone_fw),
+                    ),
+                    Err(-5)
+                );
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(
+                        &lease,
+                        Some(&standalone_fw),
+                        Some(&missing_pack),
+                        true,
+                    ),
+                    Err(-5)
+                );
+                fixture_gp104_set_fuse_word(0, false);
+                assert_eq!(
+                    reconcile_recovery_with_gp106_fw(
+                        &lease,
+                        Some(&missing_pack),
+                        Some(&standalone_fw),
+                    ),
+                    Err(-22)
+                );
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(
+                        &lease,
+                        Some(&standalone_fw),
+                        Some(&missing_pack),
+                        true,
+                    ),
+                    Err(-22)
+                );
+                let io_err_fw = Ok(
+                    crate::gp106_acr_boot::Gp106Stage1Firmware::empty_for_test()
+                        .with_unload_err_for_test(-5),
+                );
+                assert_eq!(
+                    reconcile_recovery_with_gp106_fw(&lease, Some(&missing_pack), Some(&io_err_fw)),
+                    Err(-5)
+                );
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(
+                        &lease,
+                        Some(&io_err_fw),
+                        Some(&missing_pack),
+                        true,
+                    ),
+                    Err(-5)
+                );
+                let oom_fw: Result<crate::gp106_acr_boot::Gp106Stage1Firmware, i32> = Err(-12);
+                assert_eq!(
+                    reconcile_recovery_with_gp106_fw(&lease, Some(&missing_pack), Some(&oom_fw)),
+                    Err(-12)
+                );
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(
+                        &lease,
+                        Some(&oom_fw),
+                        Some(&missing_pack),
+                        true,
+                    ),
+                    Err(-12)
+                );
+                assert!(!lease.gp104_pmu_i2c_recovery().pmu_unresolved());
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_owned());
+                let empty_fw = Ok(crate::gp106_acr_boot::Gp106Stage1Firmware::empty_for_test());
+                assert_eq!(
+                    reconcile_recovery_with_gp106_fw(
+                        &lease,
+                        Some(&missing_pack),
+                        Some(&empty_fw),
+                    ),
+                    Err(-2)
+                );
+
+                // PMU HS-exit confirmation during `reconcile_non_wpr_under_guard`:
+                // an ignored reset leaving `PMU SCTL.HSMODE = 0x2` must return `-16`
+                // and retain `pmu_unresolved` even when `CPUCTL = HALTED`.
+                fixture_gp104_set_stage1_sim(true, 0);
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    rec.set_pmu_unresolved(true);
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+                fixture_gp104_set_pmu_sctl(0x2);
+                assert_eq!(
+                    reconcile_recovery_with_gp106_fw(&lease, Some(&missing_pack), None),
+                    Err(-16)
+                );
+                assert!(lease.gp104_pmu_i2c_recovery().pmu_unresolved());
+                // Also confirm `retain_wpr1_obligation_without_guard` (when register lock
+                // fails during retirement) merges rather than overwrites existing
+                // `PMU_UNRESOLVED` / `STAGE1_SEC2_UNRESOLVED` / `STAGE1_NVDEC_UNRESOLVED`.
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    rec.set_stage1_sec2_unresolved(true);
+                    rec.set_stage1_nvdec_unresolved(true);
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+                FAIL_NEXT_LOCK.store(true, AtomicOrdering::Release);
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(&lease, None, None, true),
+                    Err(-16)
+                );
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                let merged = lease.gp104_pmu_i2c_recovery();
+                assert!(merged.wpr_owned());
+                assert!(merged.pmu_unresolved());
+                assert!(merged.stage1_sec2_unresolved());
+                assert!(merged.stage1_nvdec_unresolved());
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    rec.set_stage1_sec2_unresolved(false);
+                    rec.set_stage1_nvdec_unresolved(false);
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+                fixture_gp104_set_pmu_sctl(0);
+                // Once PMU exits HS mode, `reconcile_non_wpr_under_guard` clears
+                // `pmu_unresolved` and proceeds to WPR1 unload (`Err(-2)` on missing pack).
+                assert_eq!(
+                    reconcile_recovery_with_gp106_fw(&lease, Some(&missing_pack), None),
+                    Err(-2)
+                );
+                assert!(!lease.gp104_pmu_i2c_recovery().pmu_unresolved());
+                fixture_gp104_set_stage1_sim(false, 0);
+
+                // Next start's recovery reconciliation sees the retained Stage 1 WPR1
+                // obligation with WPR1 still locked and a valid fuse word, failing closed
+                // on the missing unload pack instead of falling back.
+                assert_eq!(
+                    reconcile_recovery_with_gp106_fw(&lease, Some(&missing_pack), None),
+                    Err(-2)
+                );
+                assert!(lease.gp104_pmu_i2c_recovery().wpr_owned());
+
+                // Once WPR1 is confirmed unlocked, retirement discharges the obligation and
+                // releases the pinned recovery slot cleanly (leaving only the active lease pin).
+                fixture_gp104_set_wpr_words(0, 0, 0, 0);
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(&lease, None, None, true),
+                    Ok(())
+                );
+                assert!(lease.gp104_pmu_i2c_recovery().is_clean());
+                assert_eq!(fixture_module_pins(), 1);
+
+                // Independent `wpr_owned` vs Falcon-stop obligations: an NVDEC-only failure
+                // before WPR1 lock (`stage1_nvdec_unresolved() && !wpr_owned()`) must NEVER
+                // fabricate `wpr_owned = true` during `retire_stage1_wpr1`, and a later
+                // foreign locked WPR1 must NOT be unloaded after NVDEC stop is reconciled.
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    rec.set_stage1_nvdec_unresolved(true);
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+                assert!(!lease.gp104_pmu_i2c_recovery().wpr_owned());
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(&lease, None, None, true),
+                    Err(-16)
+                );
+                assert!(!lease.gp104_pmu_i2c_recovery().wpr_owned());
+                assert!(lease.gp104_pmu_i2c_recovery().stage1_nvdec_unresolved());
+                // Also verify `allow_hw_unload == false` and register-lock failures
+                // preserve `!wpr_owned()` when only NVDEC is unresolved.
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(&lease, None, None, false),
+                    Ok(())
+                );
+                assert!(!lease.gp104_pmu_i2c_recovery().wpr_owned());
+                FAIL_NEXT_LOCK.store(true, AtomicOrdering::Release);
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(&lease, None, None, false),
+                    Ok(())
+                );
+                assert!(!lease.gp104_pmu_i2c_recovery().wpr_owned());
+                assert_eq!(
+                    crate::gp106_acr_boot::retire_stage1_wpr1(&lease, None, None, true),
+                    Err(-16)
+                );
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                assert!(!lease.gp104_pmu_i2c_recovery().wpr_owned());
+                assert!(lease.gp104_pmu_i2c_recovery().stage1_nvdec_unresolved());
+                // Clear `stage1_nvdec_unresolved` back before the clean-state tests below.
+                {
+                    let guard = lease.lock_register_io().unwrap();
+                    let mut rec = guard.gp104_pmu_i2c_recovery();
+                    rec.set_stage1_nvdec_unresolved(false);
+                    guard.set_gp104_pmu_i2c_recovery(rec);
+                }
+                assert!(lease.gp104_pmu_i2c_recovery().is_clean());
+
+                // Verify `Gp104PmuI2cRecovery::merge_from` preserves `STAGE1_NVDEC_UNRESOLVED`
+                // and `STAGE1_SEC2_UNRESOLVED` across successor recovery imports.
+                let mut nvdec_only = crate::gpu::Gp104PmuI2cRecovery::default();
+                nvdec_only.set_stage1_nvdec_unresolved(true);
+                let mut imported = crate::gpu::Gp104PmuI2cRecovery::default();
+                imported.merge_from(nvdec_only);
+                assert!(imported.stage1_nvdec_unresolved());
+                assert!(!imported.is_clean());
+
+                // Verify `run_stage1_acr` with incomplete GR firmware (`!has_boot_gr_fw()`)
+                // refuses a foreign-locked WPR1 with `-EBUSY` (`-16`) before falling back to
+                // legacy ACR, while returning `Ok(None)` for an unlocked WPR1 without mutating
+                // recovery obligations.
+                let incomplete_fw = crate::gp106_acr_boot::Gp106Stage1Firmware::empty_for_test();
+                assert!(!incomplete_fw.has_boot_gr_fw());
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    fixture_gp104_set_wpr_words(0, 0, 0x10_0000, 0x10_0100);
+                    assert_eq!(
+                        crate::gp106_acr_boot::run_stage1_acr(
+                            &mut guard,
+                            &missing_pack,
+                            None,
+                            &incomplete_fw,
+                            0x1_8000_0000,
+                            None,
+                            Some(&[]),
+                            &[],
+                        )
+                        .err()
+                        .map(|e| (e.errno, e.sec2_stopped)),
+                        Some((-16, true))
+                    );
+                    assert!(guard.gp104_pmu_i2c_recovery().is_clean());
+
+                    fixture_gp104_set_wpr_words(0, 0, 0, 0);
+                    assert!(matches!(
+                        crate::gp106_acr_boot::run_stage1_acr(
+                            &mut guard,
+                            &missing_pack,
+                            None,
+                            &incomplete_fw,
+                            0x1_8000_0000,
+                            None,
+                            Some(&[]),
+                            &[],
+                        ),
+                        Ok(None)
+                    ));
+                    assert!(guard.gp104_pmu_i2c_recovery().is_clean());
+                }
+
+                // Verify GP106 runtime AND diagnostic (`runtime == false`) wrappers both
+                // refuse a foreign-locked WPR1 with `-EBUSY` (`-16`) before flush-page setup
+                // or legacy ACR fallback.
+                let gp106_profile = nv_rs_core::gpu::legacy_hal::chip::profile_for_chip(
+                    nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106,
+                );
+                fixture_gp104_set_wpr_words(0, 0, 0x10_0000, 0x10_0100);
+                for &runtime_mode in &[true, false] {
+                    fixture_gp104_reset_counters();
+                    assert_eq!(
+                        crate::adapter_start::boot_maxwell_pascal_pre_gsp(
+                            &lease,
+                            gp106_profile,
+                            1,
+                            runtime_mode,
+                        ),
+                        Err(-16)
+                    );
+                    assert!(lease.gp104_pmu_i2c_recovery().is_clean());
+                    assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                }
+
+                // Verify GP106 `Ok(None)` Stage 1 fallback restores and verifies
+                // `FLUSH_ADDRESS_REGISTER` (`0x100c10`) before falling through to legacy ACR,
+                // and fails closed (`Err(-5)`) if the flush-address restore readback mismatches.
+                fixture_gp104_set_wpr_words(0, 0, 0, 0);
+                fixture_gp104_set_flush_word(0xdead_0000, false);
+                fixture_gp104_reset_counters();
+                assert_eq!(
+                    crate::adapter_start::boot_maxwell_pascal_pre_gsp_inner(
+                        &lease,
+                        gp106_profile,
+                        1,
+                        true,
+                        Some(0x0012_3400),
+                    ),
+                    Err(-22)
+                );
+                assert_eq!(fixture_gp104_flush_writes_count(), 1);
+                assert_eq!(fixture_gp104_flush_word_value(), 0x0012_3400);
+
+                fixture_gp104_set_flush_word(0xdead_0000, true);
+                assert_eq!(
+                    crate::adapter_start::boot_maxwell_pascal_pre_gsp_inner(
+                        &lease,
+                        gp106_profile,
+                        1,
+                        true,
+                        Some(0x0012_3400),
+                    ),
+                    Err(-5)
+                );
+                fixture_gp104_set_flush_word(0, false);
+
+                // Verify `upload_wpr_pair` validates inherited `0x1700` via `observe_window`
+                // before any PRAMIN write: non-VID aperture (`0x0101_7fc0`, whose low 24 bits
+                // match 6 GiB `wpr_primary >> 16`) and PRI-fault words must fail closed with
+                // `Err(-5)` and zero writes, while a valid VID window succeeds.
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    let blob = [0x5au8; 256];
+                    let wpr_primary = 0x1_7fc0_0000u64;
+                    let wpr_shadow = 0x1_7fa0_0000u64;
+                    for &bad_win in &[0x0101_7fc0u32, 0xbadf_0000u32, u32::MAX] {
+                        fixture_gp104_set_pramin_window(bad_win, false, 0);
+                        fixture_gp104_reset_counters();
+                        assert_eq!(
+                            crate::gp106_acr_boot::upload_wpr_pair(
+                                &mut guard,
+                                wpr_primary,
+                                wpr_shadow,
+                                &blob,
+                                4096,
+                            ),
+                            Err(-5)
+                        );
+                        assert_eq!(fixture_gp104_pramin_writes_count(), 0);
+                        assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                        assert_eq!(fixture_gp104_pramin_window(), bad_win);
+                    }
+                    // Valid initial zero base (`cached_base == 0`) followed by a transient
+                    // PRI-fault (`0xbadf_0000`) or non-VID (`0x0101_7fc0`) reread inside
+                    // `Window::current()` must fail closed in `Bus::read32(0x1700)` with
+                    // zero PRAMIN writes and no fault bits restored to `0x1700`.
+                    for &transient_bad in &[0xbadf_0000u32, u32::MAX, 0x0101_7fc0u32] {
+                        fixture_gp104_set_pramin_window(0, false, 0);
+                        fixture_gp104_set_pramin_read_fault(1, transient_bad);
+                        fixture_gp104_reset_counters();
+                        assert_eq!(
+                            crate::gp106_acr_boot::upload_wpr_pair(
+                                &mut guard,
+                                wpr_primary,
+                                wpr_shadow,
+                                &blob,
+                                4096,
+                            ),
+                            Err(-5)
+                        );
+                        assert_eq!(fixture_gp104_pramin_writes_count(), 0);
+                        assert_eq!(fixture_gp104_carve_writes_count(), 0);
+                        assert_eq!(fixture_gp104_pramin_window(), 0);
+                    }
+                    fixture_gp104_set_pramin_read_fault(0, 0);
+                    fixture_gp104_set_pramin_window(0x0001_7fc0, false, 0);
+                    // Dropped VRAM writes (either primary+shadow or shadow-only) return `0`
+                    // on readback != `0x5a5a_5a5a` and must fail closed with `Err(-5)`.
+                    for &drop_win in &[0u32, (wpr_shadow >> 16) as u32] {
+                        fixture_gp104_set_pramin_drop_data(true, drop_win);
+                        fixture_gp104_reset_counters();
+                        assert_eq!(
+                            crate::gp106_acr_boot::upload_wpr_pair(
+                                &mut guard,
+                                wpr_primary,
+                                wpr_shadow,
+                                &blob,
+                                4096,
+                            ),
+                            Err(-5)
+                        );
+                        assert!(fixture_gp104_carve_writes_count() > 0);
+                    }
+                    // When VRAM writes land intact, both readbacks match `blob[..64]` (`0x5a5a_5a5a`).
+                    fixture_gp104_set_pramin_drop_data(false, 0);
+                    fixture_gp104_reset_counters();
+                    assert_eq!(
+                        crate::gp106_acr_boot::upload_wpr_pair(
+                            &mut guard,
+                            wpr_primary,
+                            wpr_shadow,
+                            &blob,
+                            4096,
+                        ),
+                        Ok((0x5a5a_5a5a, 0x5a5a_5a5a))
+                    );
+                    assert!(fixture_gp104_carve_writes_count() > 0);
+
+                    // PMU-first WPR image (`falcon_id == 0` in `blob[..4]`, nonzero LSF
+                    // header fields in `blob[4..24]`): dropped VRAM writes returning zero
+                    // must still fail with `Err(-5)`, while intact uploads return `Ok((0, 0))`
+                    // preserving `0` as a valid first word.
+                    let mut pmu_first = [0u8; 256];
+                    nv_rs_core::le::idx::put_u32(&mut pmu_first, 0, 0); // FALCON_PMU = 0
+                    nv_rs_core::le::idx::put_u32(&mut pmu_first, 4, 0x0000_0100); // lsb_offset
+                    nv_rs_core::le::idx::put_u32(&mut pmu_first, 8, 1); // bootstrap_owner
+                    nv_rs_core::le::idx::put_u32(&mut pmu_first, 20, 1); // status = 1
+                    for &drop_win in &[0u32, (wpr_shadow >> 16) as u32] {
+                        fixture_gp104_set_pramin_drop_data(true, drop_win);
+                        assert_eq!(
+                            crate::gp106_acr_boot::upload_wpr_pair(
+                                &mut guard,
+                                wpr_primary,
+                                wpr_shadow,
+                                &pmu_first,
+                                4096,
+                            ),
+                            Err(-5)
+                        );
+                    }
+                    fixture_gp104_set_pramin_drop_data(false, 0);
+                    assert_eq!(
+                        crate::gp106_acr_boot::upload_wpr_pair(
+                            &mut guard,
+                            wpr_primary,
+                            wpr_shadow,
+                            &pmu_first,
+                            4096,
+                        ),
+                        Ok((0, 0))
+                    );
+                }
+
+                // End-to-end GP106 runtime wrapper pass with unlocked WPR1: register the
+                // test GPU in `gpu_registry` so `PascalFlushPage` actually allocates and
+                // programs a non-zero `FLUSH_ADDRESS_REGISTER`, runs
+                // `boot_maxwell_pascal_pre_gsp_inner` (Stage 1 preflight + flush restore),
+                // and cleanly retires the flush page back to `0` on exit.
+                let mut reg_key = crate::gpu_registry::Key::invalid();
+                assert_eq!(
+                    crate::gpu_registry::nv_rs_gpu_registry_publish(gpu, pci, &mut reg_key),
+                    0
+                );
+                fixture_gp104_reset_counters();
+                let boot_res = crate::adapter_start::boot_maxwell_pascal_pre_gsp(
+                    &lease,
+                    gp106_profile,
+                    1,
+                    true,
+                );
+                let flush_writes = fixture_gp104_flush_writes_count();
+                let last_nonzero_flush = fixture_gp104_last_nonzero_flush_word();
+                let final_flush = fixture_gp104_flush_word_value();
+                let recovery_clean = lease.gp104_pmu_i2c_recovery().is_clean();
+
+                drop(lease);
+                assert_eq!(
+                    crate::gpu_registry::nv_rs_gpu_registry_retire(gpu, &reg_key),
+                    0
+                );
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
+                assert_eq!(fixture_module_pins(), 0);
+                fixture_gp104_disable();
+
+                assert_eq!(boot_res, Err(-22));
+                assert_eq!(flush_writes, 2);
+                assert_ne!(last_nonzero_flush, 0);
+                assert_eq!(final_flush, 0);
+                assert!(recovery_clean);
+            }
+        }
+
+        /// Integrated end-to-end GP106 Stage 1 success -> authenticated PMU reset
+        /// suppression -> clean WPR1 retirement & flush-page DMA release fixture.
+        #[test]
+        fn gp106_stage1_integrated_success_suppresses_pmu_reset_and_retires_cleanly() {
+            use crate::gp106_acr_boot::tests::{
+                make_bl_blob, make_hs_blob, make_lsf_sig, make_test_pack_with_payloads,
+            };
+            use nv_rs_core::gpu::{gp106_wpr, wpr_blob};
+
+            fn make_loader_record() -> std::vec::Vec<u8> {
+                let mut rec = std::vec![0u8; 0x88];
+                for &(off, val) in &[
+                    (0x08usize, 4u32),
+                    (0x58, 256),
+                    (0x64, 256),
+                    (0x68, 256),
+                    (0x70, 0x100),
+                    (0x78, 0x100),
+                    (0x7c, 256),
+                    (0x80, 0x200),
+                ] {
+                    rec[off..off + 4].copy_from_slice(&val.to_le_bytes());
+                }
+                rec
+            }
+
+            let mut bl_payload = std::vec![0xaa; 256];
+            bl_payload[0] = 0x55;
+            let fecs_bl = make_bl_blob(1, 256, &bl_payload);
+            let gpccs_bl = make_bl_blob(2, 256, &bl_payload);
+            let gr_inst = [0x11u8; 256];
+            let gr_data = [0x22u8; 256];
+            let fecs_sig = make_lsf_sig(wpr_blob::FALCON_FECS);
+            let gpccs_sig = make_lsf_sig(wpr_blob::FALCON_GPCCS);
+            let pmu_sig = make_lsf_sig(wpr_blob::FALCON_PMU);
+            let sec2_sig = make_lsf_sig(wpr_blob::FALCON_SEC2);
+            let loader_rec = make_loader_record();
+            let ls_img = [0x77u8; 512];
+            let runtime_pack = make_test_pack_with_payloads(&[
+                (gp106_wpr::PMU_SIGNATURE, 0, 0, &pmu_sig),
+                (gp106_wpr::PMU_LOADER, 0, 0, &loader_rec),
+                (gp106_wpr::PMU_IMAGE, 0, 0, &ls_img),
+                (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
+                (gp106_wpr::SEC2_LOADER, 0, 0, &loader_rec),
+                (gp106_wpr::SEC2_IMAGE, 0, 0, &ls_img),
+            ]);
+            let acr_load = make_hs_blob(&[0xdu8; 16], &[0x5au8; 16], 0x40, 0x500);
+            let acr_unload = make_hs_blob(&[0xdu8; 16], &[0x5au8; 16], 0x40, 0x500);
+
+            let gp106_profile = nv_rs_core::gpu::legacy_hal::chip::profile_for_chip(
+                nv_rs_core::gpu::legacy_hal::chip::ChipId::Gp106,
+            );
+            let mut info = gp104_probe_info();
+            info.device = 0x1c20;
+            info.boot0 = 0x1360_00a1;
+            info.boot42 = 0x1360_0000;
+
+            let _pool = crate::rmapi_node::lock_test_engine_pool();
+            let _rmapi_node = crate::rmapi_node::test_rmapi_node();
+            let test_gpu_id = crate::rmapi_node::add_test_gpu(
+                _rmapi_node.node,
+                1,
+                info.device,
+                info.boot0,
+            );
+            // SAFETY: serialized by `_pool`; binds mock `nv_rs_pci_gpu_id` to `test_gpu_id`.
+            unsafe { nv_rs_test_pci_gpu_id_set(test_gpu_id) };
+
+            let files: &[(&[u8], &[u8])] = &[
+                (b"nvidia/gp106/gr/fecs_bl.bin\0", &fecs_bl),
+                (b"nvidia/gp106/gr/fecs_inst.bin\0", &gr_inst),
+                (b"nvidia/gp106/gr/fecs_data.bin\0", &gr_data),
+                (b"nvidia/gp106/gr/fecs_sig.bin\0", &fecs_sig),
+                (b"nvidia/gp106/gr/gpccs_bl.bin\0", &gpccs_bl),
+                (b"nvidia/gp106/gr/gpccs_inst.bin\0", &gr_inst),
+                (b"nvidia/gp106/gr/gpccs_data.bin\0", &gr_data),
+                (b"nvidia/gp106/gr/gpccs_sig.bin\0", &gpccs_sig),
+                (b"nvidia/gp106/acr/ucode_load.bin\0", &acr_load),
+                (b"nvidia/gp106/acr/ucode_unload.bin\0", &acr_unload),
+                (b"nvidia-rs/580.178.04/gp104-runtime.fw\0", &runtime_pack),
+            ];
+
+            // Exercise both PMU SCTL = 0x1 (LS active + HS exited -> suppress PMU reset)
+            // and control PMU SCTL = 0x3 (HS bit still asserted -> do NOT suppress PMU reset).
+            for &(pmu_sctl, expected_pmu_resets) in &[(0x1u32, 0u32), (0x3u32, 1u32)] {
+                // SAFETY: serialized host fixture with synthetic firmware pointers valid for loop body.
+                unsafe {
+                    LOCK_HELD.store(false, AtomicOrdering::Release);
+                    FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                    FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                    fixture_firmware_clear_paths();
+                    fixture_firmware_set(core::ptr::null(), 0);
+                    for &(path, bytes) in files {
+                        fixture_firmware_register(path.as_ptr(), bytes.as_ptr(), bytes.len());
+                    }
+
+                    fixture_gp104_enable(info.boot0, 0x2, 0x206, true);
+                    fixture_gp104_set_wpr_words(0, 0, 0, 0);
+                    fixture_gp104_set_pramin_window(0x0001_7fc0, false, 0);
+                    fixture_gp104_set_stage1_sim(true, pmu_sctl);
+
+                    let mut storage = core::mem::MaybeUninit::uninit();
+                    let pci = fixture_pci_create();
+                    let gpu = storage.as_mut_ptr();
+                    assert_eq!(
+                        nv_rs_gpu_prepare_owned(
+                            pci,
+                            &info,
+                            gpu,
+                            pci,
+                            Some(test_destroy),
+                            Some(test_retry),
+                            Some(test_lock),
+                            Some(test_unlock),
+                        ),
+                        0
+                    );
+                    assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                    let mut reg_key = crate::gpu_registry::Key::invalid();
+                    assert_eq!(
+                        crate::gpu_registry::nv_rs_gpu_registry_publish(gpu, pci, &mut reg_key),
+                        0
+                    );
+                    let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                    fixture_gp104_reset_counters();
+
+                    let boot_res = crate::adapter_start::boot_maxwell_pascal_pre_gsp(
+                        &lease,
+                        gp106_profile,
+                        1,
+                        true,
+                    );
+                    let sec2_starts = fixture_gp104_sec2_starts_count();
+                    let pmu_resets = fixture_gp104_pmu_pri_resets_count();
+                    let pmu_unloads = fixture_gp104_pmu_unloads_count();
+                    let flush_writes = fixture_gp104_flush_writes_count();
+                    let last_nonzero_flush = fixture_gp104_last_nonzero_flush_word();
+                    let final_flush = fixture_gp104_flush_word_value();
+                    let recovery_clean = lease.gp104_pmu_i2c_recovery().is_clean();
+
+                    drop(lease);
+                    assert_eq!(
+                        crate::gpu_registry::nv_rs_gpu_registry_retire(gpu, &reg_key),
+                        0
+                    );
+                    nv_rs_gpu_release_driver(gpu);
+                    fixture_pci_remove(pci);
+                    let pci_close = fixture_pci_close(pci);
+                    let pins = fixture_module_pins();
+                    let live_dma = fixture_live_dma();
+                    fixture_gp104_disable();
+                    fixture_firmware_clear_paths();
+
+                    // Stops cleanly at unmocked FECS discovery after Stage 1 succeeded,
+                    // PMU reset suppression ran, and WPR1 + flush page retired cleanly.
+                    assert_eq!(boot_res, Err(-22));
+                    assert_eq!(sec2_starts, 1);
+                    assert_eq!(pmu_resets, expected_pmu_resets);
+                    assert_eq!(pmu_unloads, 1);
+                    assert_eq!(flush_writes, 2);
+                    assert_ne!(last_nonzero_flush, 0);
+                    assert_eq!(final_flush, 0);
+                    assert!(recovery_clean);
+                    assert_eq!(live_dma, 0);
+                    assert_eq!(pci_close, 0);
+                    assert_eq!(pins, 0);
+                }
+            }
+
+            // Fault injection: pre-launch SEC2 IMEM (`0x87180`), DMEM (`0x871c0`), or
+            // `STARTCPU` (`0x87100`) write failure must NEVER record `wpr_owned` or
+            // `stage1_sec2_unresolved`, must release recovery + flush DMA cleanly, and
+            // must still reject a later foreign locked WPR1 with `-16`.
+            for &fail_off in &[0x87180u64, 0x871c0u64, 0x87100u64] {
+                // SAFETY: serialized host fixture with synthetic firmware pointers valid for loop body.
+                unsafe {
+                    LOCK_HELD.store(false, AtomicOrdering::Release);
+                    FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                    FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                    fixture_firmware_clear_paths();
+                    fixture_firmware_set(core::ptr::null(), 0);
+                    for &(path, bytes) in files {
+                        fixture_firmware_register(path.as_ptr(), bytes.as_ptr(), bytes.len());
+                    }
+
+                    fixture_gp104_enable(info.boot0, 0x2, 0x206, true);
+                    fixture_gp104_set_wpr_words(0, 0, 0, 0);
+                    fixture_gp104_set_pramin_window(0x0001_7fc0, false, 0);
+                    fixture_gp104_set_stage1_sim(true, 0x1);
+                    fixture_gp104_set_fail_write_offset(fail_off);
+
+                    let mut storage = core::mem::MaybeUninit::uninit();
+                    let pci = fixture_pci_create();
+                    let gpu = storage.as_mut_ptr();
+                    assert_eq!(
+                        nv_rs_gpu_prepare_owned(
+                            pci,
+                            &info,
+                            gpu,
+                            pci,
+                            Some(test_destroy),
+                            Some(test_retry),
+                            Some(test_lock),
+                            Some(test_unlock),
+                        ),
+                        0
+                    );
+                    assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                    let mut reg_key = crate::gpu_registry::Key::invalid();
+                    assert_eq!(
+                        crate::gpu_registry::nv_rs_gpu_registry_publish(gpu, pci, &mut reg_key),
+                        0
+                    );
+                    let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                    fixture_gp104_reset_counters();
+
+                    let boot_res = crate::adapter_start::boot_maxwell_pascal_pre_gsp(
+                        &lease,
+                        gp106_profile,
+                        1,
+                        true,
+                    );
+                    let rec = lease.gp104_pmu_i2c_recovery();
+                    let sec2_starts = fixture_gp104_sec2_starts_count();
+                    let pmu_unloads = fixture_gp104_pmu_unloads_count();
+                    assert_eq!(boot_res, Err(-5));
+                    assert_eq!(sec2_starts, 0);
+                    assert_eq!(pmu_unloads, 0);
+                    assert!(!rec.wpr_owned());
+                    assert!(!rec.stage1_sec2_unresolved());
+                    assert!(rec.is_clean());
+
+                    // A subsequent foreign locked WPR1 must still be rejected as foreign
+                    // (`-EBUSY`), never misclassified as driver-owned and unloaded.
+                    fixture_gp104_set_fail_write_offset(0);
+                    fixture_gp104_set_wpr_words(0xf0, 0xc0, 0x017f_c000, 0x017f_c000);
+                    assert_eq!(
+                        crate::adapter_start::boot_maxwell_pascal_pre_gsp(
+                            &lease,
+                            gp106_profile,
+                            1,
+                            true,
+                        ),
+                        Err(-16)
+                    );
+                    assert_eq!(fixture_gp104_pmu_unloads_count(), 0);
+
+                    drop(lease);
+                    assert_eq!(
+                        crate::gpu_registry::nv_rs_gpu_registry_retire(gpu, &reg_key),
+                        0
+                    );
+                    nv_rs_gpu_release_driver(gpu);
+                    fixture_pci_remove(pci);
+                    let pci_close = fixture_pci_close(pci);
+                    let pins = fixture_module_pins();
+                    let live_dma = fixture_live_dma();
+                    fixture_gp104_disable();
+                    fixture_firmware_clear_paths();
+                    assert_eq!(live_dma, 0);
+                    assert_eq!(pci_close, 0);
+                    assert_eq!(pins, 0);
+                }
+            }
+            // SAFETY: restore thread-local mock GPU ID sentinel before dropping `_rmapi_node`.
+            unsafe { nv_rs_test_pci_gpu_id_set(u32::MAX) };
         }
 
         #[test]

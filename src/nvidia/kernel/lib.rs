@@ -19,6 +19,8 @@ mod device_software;
 mod devinit_bringup;
 #[cfg(not(nv_rs_edu_guest))]
 mod gp104_pmu_i2c;
+#[cfg(not(nv_rs_edu_guest))]
+mod gp106_acr_boot;
 #[allow(dead_code)]
 mod dma;
 #[cfg(not(nv_rs_edu_guest))]

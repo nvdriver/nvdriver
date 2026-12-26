@@ -11,6 +11,9 @@ mod devinit_bringup;
 #[cfg(not(nv_rs_edu_guest))]
 #[path = "../../src/nvidia/kernel/gp104_pmu_i2c.rs"]
 mod gp104_pmu_i2c;
+#[cfg(not(nv_rs_edu_guest))]
+#[path = "../../src/nvidia/kernel/gp106_acr_boot.rs"]
+mod gp106_acr_boot;
 #[path = "../../src/nvidia/kernel/bar1_bringup.rs"]
 mod bar1_bringup;
 #[path = "../../src/nvidia/kernel/bar2_io.rs"]
