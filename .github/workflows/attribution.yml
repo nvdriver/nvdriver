@@ -126,12 +126,17 @@ jobs:
                   if not isinstance(number, int) or isinstance(number, bool) or number < 1:
                       raise ValueError('invalid PR number')
                   path = '/pulls/' + str(number)
-                  pr = api(path)
-                  if not SHA.fullmatch(event['pull_request']['head']['sha']) or not SHA.fullmatch(os.environ['GITHUB_SHA']):
+                  base = event['pull_request']['base']['sha']
+                  head = event['pull_request']['head']['sha']
+                  merge = os.environ['GITHUB_SHA']
+                  if not all(SHA.fullmatch(sha) for sha in (base, head, merge)):
                       raise ValueError('invalid PR SHA')
-                  if os.environ['GITHUB_SHA'] != event['pull_request']['merge_commit_sha']:
-                      raise ValueError('PR merge SHA does not match workflow run')
-                  if pr['head']['sha'] != event['pull_request']['head']['sha'] or pr['base']['sha'] != event['pull_request']['base']['sha']:
+                  # The event's merge_commit_sha may be stale or null.
+                  run_commit = api('/commits/' + merge)
+                  if run_commit['sha'] != merge or [p['sha'] for p in run_commit['parents']] != [base, head]:
+                      raise ValueError('PR merge commit does not match event base and head')
+                  pr = api(path)
+                  if pr['head']['sha'] != head or pr['base']['sha'] != base:
                       raise ValueError('PR refs changed; rerun check')
                   if not isinstance(pr['title'], str) or not isinstance(pr['body'], (str, type(None))):
                       raise ValueError('invalid PR title or body')

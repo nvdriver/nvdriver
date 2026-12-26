@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 workflow = Path(__file__).resolve().parents[2] / '.github/workflows/attribution.yml'
 text = workflow.read_text().split("          python3 - <<'PYCODE'\n", 1)[1].split('          PYCODE\n', 1)[0]
@@ -86,22 +86,55 @@ class AttributionTests(unittest.TestCase):
         import os
         import tempfile
         base, head, merge = 'a' * 40, 'b' * 40, 'c' * 40
-        event = {'number': 42, 'pull_request': {'base': {'sha': base}, 'head': {'sha': head}, 'merge_commit_sha': merge}}
+        event = {'number': 42, 'pull_request': {'base': {'sha': base}, 'head': {'sha': head}}}
         pr = {'base': {'sha': base}, 'head': {'sha': head}, 'title': 'Normal title', 'body': '', 'commits': 2}
-        commits = [commit(1, 'Co-authored-by: Claude 4 <noreply@example.com>'), commit(2)]
+        commits = [commit(1), commit(2)]
         commits[1]['sha'] = head
+        run_commit = {'sha': merge, 'parents': [{'sha': base}, {'sha': head}]}
+
+        def api(path):
+            if path == '/commits/' + merge:
+                return run_commit
+            if path == '/pulls/42':
+                return pr
+            raise AssertionError(path)
+
         with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8') as f:
-            json.dump(event, f)
-            f.flush()
             env = {'GITHUB_EVENT_PATH': f.name, 'GITHUB_EVENT_NAME': 'pull_request', 'GITHUB_SHA': merge}
-            replacements = {'run_base_policy': lambda event, kind: False, 'api': lambda path: pr, 'collect': lambda path, count: commits}
+            replacements = {'run_base_policy': lambda event, kind: False, 'api': api, 'collect': lambda path, count: commits}
             with patch.dict(os.environ, env, clear=True), patch.dict(namespace, replacements):
+                for stale in (None, 'd' * 40):
+                    with self.subTest(merge_commit_sha=stale):
+                        event['pull_request']['merge_commit_sha'] = stale
+                        f.seek(0)
+                        json.dump(event, f)
+                        f.truncate()
+                        f.flush()
+                        namespace['main']()
+
+                for parents in ([head, base], [base, 'e' * 40], [base], [base, head, head]):
+                    with self.subTest(parents=parents), patch.dict(run_commit, parents=[{'sha': sha} for sha in parents]):
+                        with self.assertRaisesRegex(ValueError, 'does not match event base and head'):
+                            namespace['main']()
+                with patch.dict(run_commit, sha='f' * 40):
+                    with self.assertRaisesRegex(ValueError, 'does not match event base and head'):
+                        namespace['main']()
+                with patch.dict(run_commit, {'sha': merge}, clear=True):
+                    with self.assertRaises(KeyError):
+                        namespace['main']()
+                with patch.dict(namespace, {'api': Mock(side_effect=OSError('API unavailable'))}):
+                    with self.assertRaisesRegex(OSError, 'API unavailable'):
+                        namespace['main']()
+                changed_pr = {**pr, 'head': {'sha': 'e' * 40}}
+                with patch.dict(namespace, {'api': Mock(side_effect=[run_commit, changed_pr])}):
+                    with self.assertRaisesRegex(ValueError, 'PR refs changed'):
+                        namespace['main']()
+                with patch.dict(namespace, {'api': Mock(side_effect=[run_commit, pr, changed_pr])}):
+                    with self.assertRaisesRegex(ValueError, 'PR changed during check'):
+                        namespace['main']()
+                commits[0]['commit']['message'] = 'Co-authored-by: Claude 4 <noreply@example.com>'
                 with self.assertRaisesRegex(ValueError, 'AI author or co-author'):
                     namespace['main']()
-                os.environ['GITHUB_SHA'] = 'd' * 40
-                with self.assertRaisesRegex(ValueError, 'merge SHA'):
-                    namespace['main']()
-                os.environ['GITHUB_SHA'] = merge
                 commits[1]['sha'] = 'e' * 40
                 with self.assertRaisesRegex(ValueError, 'head missing'):
                     namespace['main']()
