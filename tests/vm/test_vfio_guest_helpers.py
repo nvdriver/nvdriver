@@ -1061,6 +1061,18 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
             self.assertIn("--extra-blk", run(extra_blk=[str(p / "gone.img") + ":/mnt"]))
             self.assertIn("--stock-kmods-dir", run(stock_kmods_dir=str(p)))
             self.assertIn("no such PCI device", run(bdf=["0000:09:00.0"]))
+            fake_root = p / "default-repo"
+            fake_root.mkdir()
+            with mock.patch.object(vfio, "ROOT", fake_root):
+                self.assertIn("cuda-parity-suite", run(cmd=vfio.DEFAULT_GUEST_CMD))
+                (fake_root / "target/hardware-hello").mkdir(parents=True)
+                (fake_root / "target/hardware-hello/cuda-parity-suite").write_bytes(b"ELF")
+                self.assertIn("native_hello.sm70.cubin", run(cmd=vfio.DEFAULT_GUEST_CMD))
+                (fake_root / "target/hardware-hello/native_hello.sm70.cubin").write_bytes(b"CUBIN")
+                self.assertIsNone(run(cmd=vfio.DEFAULT_GUEST_CMD))
+                # A custom --cmd does not require the default suite or cubin.
+                (fake_root / "target/hardware-hello/native_hello.sm70.cubin").unlink()
+                self.assertIsNone(run(cmd="true"))
     def test_stock_module_version_comes_from_the_staged_file(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
@@ -2702,7 +2714,7 @@ class MainEndToEndTests(unittest.TestCase):
              ram_mb: str = "", cpu: str = "host",
              taint: str = "0", taint_after_build: str = "", userspace=None,
              taint_on_bind: str = "", with_audio: bool = False, taint_after_qemu: str = "",
-             through_main: bool = False, real_devices: bool = False):
+             through_main: bool = False, real_devices: bool = False, with_default_suite: bool = True):
         td = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, td, True)
         sysfs, repo, ran = td / "sys", td / "repo", td / "qemu-ran"
@@ -2722,6 +2734,11 @@ class MainEndToEndTests(unittest.TestCase):
                 (a / "class").write_text("0x040300\n")
         (repo / "kernel-open").mkdir(parents=True)
         (repo / "kernel-open/nvidia_rs.ko").write_bytes(b"KO")
+        if with_default_suite:
+            for rel in vfio.DEFAULT_GUEST_ARTIFACTS:
+                p_art = repo / rel
+                p_art.parent.mkdir(parents=True, exist_ok=True)
+                p_art.write_bytes(b"ART")
         (td / "taint").write_text(taint + "\n")
         flag = vfio.SignalFlag()
         steps: list = []
@@ -2909,6 +2926,17 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertIn("also as a companion", err.getvalue())
         self.assertEqual((qemu_ran, steps), (False, []))
         self.assertEqual(drivers, {b: "nouveau" for b in bdfs})
+
+    def test_missing_default_suite_or_cubin_is_refused_before_any_lock_or_unbind(self) -> None:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc, report, drivers, qemu_ran, steps = self._run(
+                with_default_suite=False, extra_argv=("--cmd", vfio.DEFAULT_GUEST_CMD),
+            )
+        self.assertEqual(rc, 2)
+        self.assertIn("cuda-parity-suite", err.getvalue())
+        self.assertEqual((report, qemu_ran, steps), (None, False, []))
+        self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
 
     def test_a_rust_module_rebuilt_after_staging_is_refused_before_any_lock_or_unbind(self) -> None:
         empty = Path(tempfile.mkdtemp())

@@ -94,6 +94,10 @@ def resolve_host_kmod(kbase: Path, rel: str) -> Path | None:
 
 # The guest command used when --cmd is not given: the default parity suite, which loads UVM.
 DEFAULT_GUEST_CMD = '/repo/target/hardware-hello/cuda-parity-suite /repo/target/hardware-hello/native_hello.sm70.cubin "$GPU_BDF"'
+DEFAULT_GUEST_ARTIFACTS = (
+    "target/hardware-hello/cuda-parity-suite",
+    "target/hardware-hello/native_hello.sm70.cubin",
+)
 
 
 def guest_cmd_runs_nothing(cmd: str) -> bool:
@@ -1812,6 +1816,9 @@ def validate_inputs(args: Any, sys_root: Path = Path("/sys")) -> Optional[str]:
     for bdf in args.bdf or []:
         if not (sys_root / "bus/pci/devices" / bdf).is_dir():
             checks.append(f"--bdf {bdf}: no such PCI device")
+    if getattr(args, "cmd", None) == DEFAULT_GUEST_CMD:
+        for rel in DEFAULT_GUEST_ARTIFACTS:
+            checks.append(readable("default workload artifact", str(ROOT / rel), ("file",)))
     return next((c for c in checks if c), None)
 
 
