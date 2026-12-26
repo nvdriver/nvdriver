@@ -202,6 +202,7 @@ extern bool nv_rs_ga10x_gsp_enabled(void);
 #define NV_RS_PROFILE_GA10X       0x2 /* nvidia/<release>/gsp_ga10x.bin and ucodes_ga10x.bin installed */
 #define NV_RS_PROFILE_GB20X_NAMED 0x4 /* the profile names GB20x FMC and bootloader files */
 #define NV_RS_PROFILE_GB20X       0x8 /* both installed */
+#define NV_RS_PROFILE_TU10X       0x10 /* nvidia/<release>/gsp_tu10x.bin and ucodes_tu10x.bin installed */
 extern const char *nv_rs_ga10x_gsp_rm(void);
 #endif
 /* the release of the selected driver profile (ga10x_gsp_rm), empty on the 580.178.04 path */
@@ -16302,11 +16303,13 @@ int nv_rs_rmapi_node_init(void)
                                            sizeof(nv_rs_profile_version), &open_items);
 
             if (sel > 0)
-                pr_info("nvidia_rs: ga10x_gsp_rm=%s: driver profile %s\n", want, nv_rs_profile_version);
-            if (sel > 0 && !(sel & NV_RS_PROFILE_GA10X))
-                pr_warn("nvidia_rs: driver profile %s: its firmware (nvidia/%s/gsp_ga10x.bin, ucodes_ga10x.bin) is not "
-                        "installed; the first open of an AD10x GPU fails until it is\n",
-                        nv_rs_profile_version, nv_rs_profile_version);
+                pr_info("nvidia_rs: ga10x_gsp_rm=%s: driver profile %s (firmware installed: GA10x pair %s, TU10x "
+                        "pair %s)\n", want, nv_rs_profile_version, (sel & NV_RS_PROFILE_GA10X) ? "yes" : "no",
+                        (sel & NV_RS_PROFILE_TU10X) ? "yes" : "no");
+            if (sel > 0 && !(sel & (NV_RS_PROFILE_GA10X | NV_RS_PROFILE_TU10X)))
+                pr_warn("nvidia_rs: driver profile %s: its firmware (nvidia/%s/gsp_{ga10x,tu10x}.bin and "
+                        "ucodes_{ga10x,tu10x}.bin) is not installed; the first open of a GPU fails until the pair of "
+                        "its container is\n", nv_rs_profile_version, nv_rs_profile_version);
             if (sel > 0 && (sel & NV_RS_PROFILE_GB20X_NAMED) && !(sel & NV_RS_PROFILE_GB20X))
                 pr_warn("nvidia_rs: driver profile %s: its GB20x FMC and bootloader files (nvidia/gb202/gsp/, see "
                         "docs/DRIVER_PROFILES.md) are not installed; the first open of a GB20x GPU fails until they "
@@ -16323,7 +16326,8 @@ int nv_rs_rmapi_node_init(void)
                         "release\" in docs/DRIVER_PROFILES.md\n", want);
             else if (sel == -2)
                 pr_warn("nvidia_rs: ga10x_gsp_rm=auto: no compiled-in driver profile has its firmware installed "
-                        "(nvidia/<release>/gsp_ga10x.bin and ucodes_ga10x.bin); GA10x keeps GSP-RM firmware "
+                        "(nvidia/<release>/gsp_ga10x.bin and ucodes_ga10x.bin; a TU10x pair alone needs "
+                        "ga10x_gsp_rm=<release>); GA10x keeps GSP-RM firmware "
                         "580.178.04 (580.196.07 with driver_version=580.196.07), and the reported driver version "
                         "follows driver_version (auto: the booted GSP-RM release)\n");
         }

@@ -444,7 +444,7 @@ impl Ga10xMem {
         0
     }
 
-    /// Shrinks the client heap to the stock CPU-RM's total when that is smaller (580 Turing): the stock reserved heap
+    /// Shrinks the client heap to the stock CPU-RM's total when that is smaller (Turing): the stock reserved heap
     /// is not client memory, so `HEAP_FREE` and the allocator's capacity match stock instead of exceeding `HEAP_SIZE`.
     pub fn cap_client_to_stock_total(&mut self) {
         let total = self.pma_total();
