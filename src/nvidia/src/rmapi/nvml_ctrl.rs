@@ -3417,18 +3417,24 @@ pub fn try_read_prom_vbios_thermal_policy_into(
     };
     let mut ok = read_prom_vbios_thermal_policy_in(s.pri(pri, &mut rd), ph, out);
     if ok && gv100 {
-        let mut r = s.pri(pri, &mut rd);
-        let [no_off, no_idx] = [0x0157_3ccf, 0x015a_35da]
-            .map(|b| prom_board_listed(&mut r, ph, &TESLA_V100.map(|n| (n, b))));
+        let [no_off, no_idx] = {
+            let mut r = s.pri(pri, &mut rd);
+            [0x0157_3ccf, 0x015a_35da]
+                .map(|b| prom_board_listed(&mut r, ph, &TESLA_V100.map(|n| (n, b))))
+        };
         if no_off == Some(true) {
             out.hotspot_offset_fxp = 0xf00;
         }
         if no_idx == Some(true) && out.policy_mask & 1 != 0 {
             out.indices[3] = 0;
         }
-        let no_pwr = prom_no_thermal_pwr_policy(&mut r, ph);
-        out.no_thermal_pwr_policy = no_pwr.unwrap_or(true);
-        ok = out.policy_mask != 0 && no_off.is_some() && no_pwr.is_some();
+        ok = out.policy_mask != 0 && no_off.is_some();
+        if ok && !s.failed {
+            // Only GET_INFO's association flag depends on the power-policy reads.
+            let mut power_status = PromReadStatus::default();
+            let no_pwr = prom_no_thermal_pwr_policy(&mut power_status.pri(pri, rd), ph);
+            out.no_thermal_pwr_policy = power_status.finish(no_pwr).unwrap_or(true);
+        }
     }
     !s.failed && ok
 }
@@ -14164,74 +14170,76 @@ mod tests {
             }
             b
         };
-        // PWR_POLICY 3.x byte 0x20 sets bPowerPolicy on GV100 and rejects malformed/4.x tables.
+        let decode = |rom: &[u8], fault: Option<(u64, Option<u32>)>| {
+            let mut tp = VbiosThermalPolicy::EMPTY;
+            let read = |addr| match fault {
+                Some((at, value)) if addr == PROM_BASE + at => value,
+                _ => Some(prom_reader(rom)(addr)),
+            };
+            try_read_prom_vbios_thermal_policy_into(true, true, read, &mut tp).then_some(tp)
+        };
+        let publish = |tp: &VbiosThermalPolicy| {
+            let mut copied = VbiosThermalPolicy::EMPTY;
+            copy_vbios_thermal_policy(&mut copied, tp);
+            copied.entries[1].pwr_policy_type = 2;
+            let mut gpu = crate::rmapi::gpu::GpuFacts::new(0x1400_00a1, 0x1dba_10de, 0, 0xa1);
+            gpu.vbios_thermal_policy =
+                Some(VbiosTableRef::Static(std::boxed::Box::leak(copied.into())));
+            gpu
+        };
+        let association = |gpu: &crate::rmapi::gpu::GpuFacts| {
+            let mut reply = [0u8; 1784];
+            assert_eq!(thermal_policy_info_for_gpu(gpu, &mut reply), status::OK);
+            (reply[0x8c], reply[0xf8])
+        };
+        // A malformed or unsupported power table leaves the association clear.
         #[rustfmt::skip]
         let cases = [
-            ("absent", 0u32, std::vec![], true, 0u8),
-            ("v1", 0x600, std::vec![0x10, 4, 4, 0], true, 0),
-            ("v2", 0x600, std::vec![0x20, 4, 4, 0], true, 0),
-            ("v3 no byte 0x20", 0x600, pwr3(0x20, 0x2e, 1, 0, 1, 0), true, 0),
-            ("v3 idx 0xff", 0x600, pwr3(0x21, 0x2e, 1, 0xff, 1, 0), true, 0),
-            ("v3 idx >= count", 0x600, pwr3(0x21, 0x2e, 1, 1, 1, 0), true, 0),
-            ("v3 skip 0", 0x600, pwr3(0x21, 0x2e, 1, 0, 0, 0), true, 0),
-            ("v3 skip 7", 0x600, pwr3(0x21, 0x2e, 1, 0, 7, 0), true, 0),
-            ("v3 ent 0x42 no upper", 0x600, pwr3(0x21, 0x42, 1, 0, 0, 1), true, 0),
-            ("v3 built 1", 0x600, pwr3(0x21, 0x2e, 1, 0, 1, 0), true, 1),
-            ("v3 built 0x13", 0x600, pwr3(0x21, 0x43, 2, 1, 3, 1), true, 1),
-            ("v3 hdr < 0x1e", 0x600, pwr3(0x1d, 0x2e, 1, 0, 1, 0), false, 0),
-            ("v3 ent < 0x2e", 0x600, pwr3(0x21, 0x2d, 1, 0, 1, 0), false, 0),
-            ("v3 unknown 0xb", 0x600, pwr3(0x21, 0x2e, 1, 0, 0xb, 0), false, 0),
-            ("v4 unsupported", 0x600, std::vec![0x40, 0x21, 0x2e, 1], false, 0),
+            ("absent", 0u32, std::vec![], 0u8),
+            ("v1", 0x600, std::vec![0x10, 4, 4, 0], 0),
+            ("v2", 0x600, std::vec![0x20, 4, 4, 0], 0),
+            ("v3 no byte 0x20", 0x600, pwr3(0x20, 0x2e, 1, 0, 1, 0), 0),
+            ("v3 idx 0xff", 0x600, pwr3(0x21, 0x2e, 1, 0xff, 1, 0), 0),
+            ("v3 idx >= count", 0x600, pwr3(0x21, 0x2e, 1, 1, 1, 0), 0),
+            ("v3 skip 0", 0x600, pwr3(0x21, 0x2e, 1, 0, 0, 0), 0),
+            ("v3 skip 7", 0x600, pwr3(0x21, 0x2e, 1, 0, 7, 0), 0),
+            ("v3 ent 0x42 no upper", 0x600, pwr3(0x21, 0x42, 1, 0, 0, 1), 0),
+            ("v3 built 1", 0x600, pwr3(0x21, 0x2e, 1, 0, 1, 0), 1),
+            ("v3 built 0x13", 0x600, pwr3(0x21, 0x43, 2, 1, 3, 1), 1),
+            ("v3 hdr < 0x1e", 0x600, pwr3(0x1d, 0x2e, 1, 0, 1, 0), 0),
+            ("v3 ent < 0x2e", 0x600, pwr3(0x21, 0x2d, 1, 0, 1, 0), 0),
+            ("v3 unknown 0xb", 0x600, pwr3(0x21, 0x2e, 1, 0, 0xb, 0), 0),
+            ("v4 unsupported", 0x600, std::vec![0x40, 0x21, 0x2e, 1], 0),
         ];
-        for (label, ptr, pwr, want_ok, want_bpp) in cases {
-            let rom = mk_rom(ptr, &pwr);
-            let mut tp = VbiosThermalPolicy::EMPTY;
-            assert_eq!(
-                try_read_prom_vbios_thermal_policy_into(
-                    true,
-                    true,
-                    |a| Some(prom_reader(&rom)(a)),
-                    &mut tp
-                ),
-                want_ok,
-                "{label}"
-            );
-            if want_ok {
-                let mut copied = VbiosThermalPolicy::EMPTY;
-                copy_vbios_thermal_policy(&mut copied, &tp);
-                copied.entries[1].pwr_policy_type = 2;
-                let mut gpu = crate::rmapi::gpu::GpuFacts::new(0x1400_00a1, 0x1dba_10de, 0, 0xa1);
-                gpu.vbios_thermal_policy =
-                    Some(VbiosTableRef::Static(std::boxed::Box::leak(copied.into())));
-                let mut reply = [0u8; 1784];
-                assert_eq!(thermal_policy_info_for_gpu(&gpu, &mut reply), status::OK);
-                assert_eq!((reply[0x8c], reply[0xf8]), (want_bpp, 0), "{label}");
-            }
+        for (label, ptr, pwr, want_bpp) in cases {
+            let tp = decode(&mk_rom(ptr, &pwr), None).expect(label);
+            assert_eq!(association(&publish(&tp)), (want_bpp, 0), "{label}");
         }
-        // Entry extending past PROM_BYTES is refused.
         let mut rom = mk_rom(PROM_BYTES - 0x40, &[]);
         rom.resize(PROM_BYTES as usize, 0);
         rom[(PROM_BYTES - 0x40) as usize..][..4].copy_from_slice(&[0x30, 0x21, 0x2e, 1]);
-        let mut tp = VbiosThermalPolicy::EMPTY;
-        assert!(!try_read_prom_vbios_thermal_policy_into(
-            true,
-            true,
-            |a| Some(prom_reader(&rom)(a)),
-            &mut tp
-        ));
+        assert!(decode(&rom, None).unwrap().no_thermal_pwr_policy);
 
         let rom = mk_rom(0x600, &pwr3(0x21, 0x2e, 1, 0, 1, 0));
         for marker in [Some(0xbadf_5040), None] {
-            let read = |a| {
-                if a == PROM_BASE + 0x22c {
-                    marker
-                } else {
-                    Some(prom_reader(&rom)(a))
+            assert!(decode(&rom, Some((0x250, marker))).is_none());
+            let gpu = publish(&decode(&rom, Some((0x22c, marker))).unwrap());
+            assert_eq!(association(&gpu), (0, 0));
+            for off in [4, 8] {
+                for mask in [0u32, 1, 4] {
+                    let mut ctrl = [0u8; 1440];
+                    put(&mut ctrl, off, mask);
+                    let result = thermal_policy_control_for_gpu(&gpu, &mut ctrl);
+                    if mask == 4 {
+                        assert_eq!(result, status::INVALID_ARGUMENT);
+                    } else {
+                        assert_eq!(result, status::OK);
+                        assert_eq!((get(&ctrl, 4), get(&ctrl, 8)), (mask, mask));
+                        assert_eq!(get(&ctrl, 0x24), if mask == 0 { 0 } else { 87 << 8 });
+                        assert_eq!(get(&ctrl, 0x7c), 0);
+                    }
                 }
-            };
-            assert!(!try_read_prom_vbios_thermal_policy_into(
-                true, true, read, &mut tp
-            ));
+            }
         }
     }
 
