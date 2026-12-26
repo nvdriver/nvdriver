@@ -90,6 +90,15 @@
 //! `fifoChannelAllocMem_GK104`, in-use uses `" "`, unpark uses
 //! `RECOGNIZED_ACCESS_TYPE`.
 //!
+//! Storage bounds: the class-object bit scan covers `KEPLER_CLASS_MASK_BITS`
+//! (32) bits, while the per-subdevice arrays are 8 entries: 470
+//! `chan+0x5a8`, `+0x5e8` and `+0x628` are `0x40` bytes apart (8 qwords; the
+//! next field `+0x668` follows `+0x628 + 0x40`), and `+0x790` is 8 u32 flags
+//! (`0x20` bytes; `_nv009627rm` reads the following dword at `+0x7b0`). This
+//! matches `NV_MAX_SUBDEVICES 8` (`nvlimits.h:34` in the 470 source tree).
+//! `object_index` (`+0xd08`) indexes these 8-entry arrays and must return
+//! `< KEPLER_MAX_SUBDEVICES`.
+//!
 //! Direct callees (all checked with `st_value`/size before reading):
 //! - Generic log / trace / assert helpers, modeled as backend calls:
 //!   `_nv023631rm` (`0x2f400`, 237 B, trace-nesting enter; the tag string is an
@@ -157,8 +166,12 @@
 
 use nv_rs_abi::NvStatus;
 
-/// Number of per-device slots addressable by the 470 device index (`+0xd08`).
-pub const KEPLER_MAX_DEVICES: usize = 32;
+/// Width of the 470 class-object bit mask (`_nv023586rm` scan, bits 0..31).
+pub const KEPLER_CLASS_MASK_BITS: u32 = 32;
+/// Per-subdevice storage capacity: `+0x5a8/+0x5e8/+0x628` are 8 qwords
+/// (`0x40` bytes each, ending at `+0x668`) and `+0x790` is 8 u32 flags
+/// (`0x20` bytes, ending at `+0x7b0`); matches 470 `NV_MAX_SUBDEVICES 8`.
+pub const KEPLER_MAX_SUBDEVICES: usize = 8;
 /// 470 log module identifier used by every `_nv032177rm` call in these bodies.
 pub const LOG_MODULE: u32 = 0xe0d9b63;
 /// ELF address of `_nv000005rm`, the default non-null descriptor token.
@@ -309,8 +322,8 @@ pub struct KeplerHwStateRef {
 pub struct KeplerHwStateRefs {
     /// Non-zero opaque token stored at `channel+0x7f0`.
     pub handle: u32,
-    /// One reference object per device index.
-    pub refs: [KeplerHwStateRef; KEPLER_MAX_DEVICES],
+    /// One reference object per subdevice index (`< KEPLER_MAX_SUBDEVICES`).
+    pub refs: [KeplerHwStateRef; KEPLER_MAX_SUBDEVICES],
 }
 
 impl KeplerHwStateRefs {
@@ -318,7 +331,7 @@ impl KeplerHwStateRefs {
     pub const fn new(handle: u32) -> Self {
         Self {
             handle,
-            refs: [KeplerHwStateRef { refcount: 0 }; KEPLER_MAX_DEVICES],
+            refs: [KeplerHwStateRef { refcount: 0 }; KEPLER_MAX_SUBDEVICES],
         }
     }
 }
@@ -333,16 +346,19 @@ pub struct KeplerChannelState {
     pub field_594: u32,
     /// `[[+0x598]+0x420]`: engine object; `None` when either pointer is null.
     pub engine_object: Option<KeplerObjRef>,
-    /// `+0x5a8`: per-device channel-memory slots; `None` is the null pointer.
-    pub channel_mem: [Option<KeplerChannelMem>; KEPLER_MAX_DEVICES],
-    /// `+0x5e8`: per-device engine-context handles freed by destroy.
-    pub mem_5e8: [u64; KEPLER_MAX_DEVICES],
-    /// `+0x628`: per-device mapping slots used when `+0x668` is clear.
-    pub mem_628: [u64; KEPLER_MAX_DEVICES],
+    /// `+0x5a8`: 8 qword per-subdevice channel-memory slots; `None` is the
+    /// null pointer. The array occupies `+0x5a8..+0x5e8`.
+    pub channel_mem: [Option<KeplerChannelMem>; KEPLER_MAX_SUBDEVICES],
+    /// `+0x5e8`: 8 qword per-subdevice engine-context handles (`+0x5e8..+0x628`).
+    pub mem_5e8: [u64; KEPLER_MAX_SUBDEVICES],
+    /// `+0x628`: 8 qword per-subdevice mapping slots (`+0x628..+0x668`) used
+    /// when `+0x668` is clear.
+    pub mem_628: [u64; KEPLER_MAX_SUBDEVICES],
     /// `+0x668`: non-zero selects the `+0x5a8/+0x5e8` path and skips `+0x628`.
     pub flag_668: bool,
-    /// `+0x790 + devidx*4`: byte flags; bit 2 (`0x4`) drives release slot `0x988`.
-    pub flags_790: [u8; KEPLER_MAX_DEVICES],
+    /// `+0x790 + devidx*4`: 8 u32 flags (`+0x790..+0x7b0`); bit 2 (`0x4`)
+    /// drives release slot `0x988`.
+    pub flags_790: [u32; KEPLER_MAX_SUBDEVICES],
     /// `+0x7f0`: opaque handle stored by `fifoChannelHwStateAlloc`.
     pub field_7f0: u32,
     /// `+0x860`: argument passed to HAL slot `0x330`.
@@ -361,11 +377,11 @@ impl KeplerChannelState {
             field_508: 0,
             field_594: 0,
             engine_object: None,
-            channel_mem: [None; KEPLER_MAX_DEVICES],
-            mem_5e8: [0; KEPLER_MAX_DEVICES],
-            mem_628: [0; KEPLER_MAX_DEVICES],
+            channel_mem: [None; KEPLER_MAX_SUBDEVICES],
+            mem_5e8: [0; KEPLER_MAX_SUBDEVICES],
+            mem_628: [0; KEPLER_MAX_SUBDEVICES],
             flag_668: false,
-            flags_790: [0; KEPLER_MAX_DEVICES],
+            flags_790: [0; KEPLER_MAX_SUBDEVICES],
             field_7f0: 0,
             field_860: 0,
             log_2f8: KeplerLogChain::zeroed(),
@@ -436,7 +452,7 @@ pub trait KeplerChannelLifecycleBackend {
     ///
     /// The returned index directly indexes 32-slot state arrays in the six
     /// bodies (470 has no bounds check); adapters must return a value
-    /// `< KEPLER_MAX_DEVICES`.
+    /// `< KEPLER_MAX_SUBDEVICES` (8), not the 32-bit class-mask width.
     fn object_index(&mut self, obj: KeplerObjRef) -> u32;
     /// `[[obj+0xa0]+0x120]()` predicate: object eligibility for traversal.
     ///
@@ -604,18 +620,18 @@ fn next_class_object<B: KeplerChannelLifecycleBackend + ?Sized>(
     cursor: &mut u32,
 ) -> Option<KeplerObjRef> {
     let mut bit = *cursor;
-    if bit > 31 {
-        *cursor = 0x20;
+    if bit >= KEPLER_CLASS_MASK_BITS {
+        *cursor = KEPLER_CLASS_MASK_BITS;
         return None;
     }
-    while bit < 32 {
+    while bit < KEPLER_CLASS_MASK_BITS {
         if (mask >> bit) & 1 != 0 {
             *cursor = bit + 1;
             return backend.object_for_class_bit(bit);
         }
         bit += 1;
     }
-    *cursor = 0x20;
+    *cursor = KEPLER_CLASS_MASK_BITS;
     None
 }
 
@@ -1958,7 +1974,25 @@ mod tests {
         assert_eq!(RELEASE_SPECIAL_AD0_MASK, 0xffff_000000);
         assert_eq!(CHANNEL_IN_USE_INITIAL_STATUS, 0xffff);
         assert_eq!(RELEASE_SLOT_988_IGNORED, 0x21);
-        assert_eq!(KEPLER_MAX_DEVICES, 32);
+        assert_eq!(KEPLER_CLASS_MASK_BITS, 32);
+        assert_eq!(KEPLER_MAX_SUBDEVICES, 8);
+    }
+
+    #[test]
+    fn subdevice_arrays_match_470_layout_spacing() {
+        // 470 arrays at +0x5a8/+0x5e8/+0x628 are 0x40 bytes (8 qwords) apart,
+        // +0x668 follows +0x628+0x40, and +0x790 is 8 u32 (0x20) ending at
+        // the +0x7b0 dword read by `_nv009627rm`.
+        assert_eq!(0x5a8usize + KEPLER_MAX_SUBDEVICES * 8, 0x5e8);
+        assert_eq!(0x5e8usize + KEPLER_MAX_SUBDEVICES * 8, 0x628);
+        assert_eq!(0x628usize + KEPLER_MAX_SUBDEVICES * 8, 0x668);
+        assert_eq!(0x790usize + KEPLER_MAX_SUBDEVICES * 4, 0x7b0);
+        let channel = KeplerChannelState::new();
+        assert_eq!(channel.channel_mem.len(), KEPLER_MAX_SUBDEVICES);
+        assert_eq!(channel.mem_5e8.len(), KEPLER_MAX_SUBDEVICES);
+        assert_eq!(channel.mem_628.len(), KEPLER_MAX_SUBDEVICES);
+        assert_eq!(channel.flags_790.len(), KEPLER_MAX_SUBDEVICES);
+        assert_eq!(KeplerHwStateRefs::new(1).refs.len(), KEPLER_MAX_SUBDEVICES);
     }
 
     #[test]
