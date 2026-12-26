@@ -30,6 +30,8 @@ struct drm_connector {
     u8 edid_bytes[NV_RS_KMS_EDID_MAX_BYTES];
     size_t edid_size;
     int blob_updates;
+    void *edid_blob_ptr;
+    uint64_t epoch_counter;
 };
 struct nv_rs_drm_connector {
     struct drm_connector base;
@@ -77,10 +79,13 @@ static int update_edid_blob(struct drm_connector *c, const u8 *bytes, size_t siz
 {
     assert(size <= sizeof(c->edid_bytes));
     if (c->edid_size != size || (size > 0 && memcmp(c->edid_bytes, bytes, size) != 0)) {
+        /* Like the DRM core: an EDID that replaces or removes another one counts, the first one does not. */
+        c->epoch_counter += c->edid_size > 0;
         memset(c->edid_bytes, 0, sizeof(c->edid_bytes));
         if (size > 0)
             memcpy(c->edid_bytes, bytes, size);
         c->edid_size = size;
+        c->edid_blob_ptr = size > 0 ? c->edid_bytes : NULL;
         c->blob_updates++;
     }
     return 0;
@@ -141,8 +146,13 @@ CASES = r"""
 static void check(struct drm_connector *c, int modes, int blob_marker, int updates,
                   int fallback, bool has_audio)
 {
+    uint64_t epoch = c->epoch_counter;
+    int updates_before = c->blob_updates;
+
     preferred_fallback = 0;
     assert(nv_rs_conn_get_modes(c) == modes);
+    /* an EDID that appears, changes or goes away may be another sink: counted once */
+    assert(c->epoch_counter == epoch + (uint64_t)(c->blob_updates - updates_before));
     assert((c->edid_size ? c->edid_bytes[0] : 0) == blob_marker);
     if (c->edid_size >= 2 * EDID_BLOCK_BYTES && length >= 2 * EDID_BLOCK_BYTES)
         assert((c->edid_bytes[CTA_FLAGS] & CTA_BASIC_AUDIO) == (audio_edid ? CTA_BASIC_AUDIO : 0));

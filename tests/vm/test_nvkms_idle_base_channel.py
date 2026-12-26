@@ -36,11 +36,12 @@ static ktime_t ktime_get(void) { return now_us += step_us; } /* each poll "takes
 #define ktime_add_us(t, us) ((t) + (us))
 #define ktime_after(a, b) ((a) > (b))
 struct nv_rs_kms_head_state { bool active, hw_active; };
-struct nv_rs_kms_device { void *disp_bar0; bool hw_channels_ready; u32 num_heads; struct nv_rs_kms_head_state heads[4]; bool win_ready[4]; };
+struct nv_rs_kms_device { void *disp_bar0; bool hw_channels_ready, gpu_removed; u32 num_heads; struct nv_rs_kms_head_state heads[4]; bool win_ready[4]; };
 struct nv_rs_kms_device_slot { u32 handle, rm_device_id; };
 struct nv_rs_modeset_file { struct nv_rs_kms_device *dev; bool owner; bool sub_owner; int lock; struct nv_rs_kms_device_slot slot; };
 static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;
-static void usleep_range(int a, int b) { (void)a; (void)b; assert(!nv_rs_kms_lock); if (drain) drain[0] = drain[1]; }
+static bool *remove; /* the GPU goes away while the ioctl waits */
+static void usleep_range(int a, int b) { (void)a; (void)b; assert(!nv_rs_kms_lock); if (drain) drain[0] = drain[1]; if (remove) *remove = true; }
 static bool freed; /* the handle goes away between the owner check and the lookup */
 static struct nv_rs_kms_device_slot *nv_rs_modeset_find_device_locked(struct nv_rs_modeset_file *f, u32 h) { assert(nv_rs_modeset_owner_lock && f->lock); return h == 1 ? &f->slot : NULL; }
 static bool nv_rs_modeset_is_owner_locked(const struct nv_rs_modeset_file *f, const struct nv_rs_kms_device_slot *d) { (void)d; assert(nv_rs_modeset_owner_lock && f->lock); return f->owner; }
@@ -132,6 +133,12 @@ int main(void) {
     RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && args[6] == 0 && closes == 1);
     ctrl(&dev, 0)[1] = 0; dev.hw_channels_ready = true; dev.disp_bar0 = NULL;
     RUN(1, 1, 0); assert(rc == 0 && args[5] == 0);
+    /* removed GPU: -ENODEV before any BAR0 read, at entry and between two polls (an all-ones GET never goes idle) */
+    dev.gpu_removed = true; closes = 0;
+    RUN(1, 1, 0); assert(rc == -ENODEV && args[5] == 0xaa && closes == 1);
+    dev.gpu_removed = false; dev.disp_bar0 = bar; ctrl(&dev, 0)[1] = 5; remove = &dev.gpu_removed; closes = 0;
+    RUN(1, 1, 0); assert(rc == -ENODEV && args[5] == 0xaa && closes == 1);
+    dev.gpu_removed = false; ctrl(&dev, 0)[1] = 0; remove = 0;
     /* device without display (no kms_dev): stock succeeds with a zeroed reply, nothing to close */
     f.dev = 0; closes = 0;
     RUN(1, 1, 0); assert(rc == 0 && args[5] == 0 && args[8] == 0 && closes == 0);

@@ -28,6 +28,7 @@ typedef uint64_t u64;
 struct mutex { bool held; };
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
+#define READ_ONCE(x) (x)
 #define __ffs(x) ((u32)__builtin_ctz(x))
 #define container_of(p, t, m) ((t *)((char *)(p) - offsetof(t, m)))
 #define pr_info(...) ((void)0)
@@ -64,6 +65,7 @@ static bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
 struct nv_rs_kms_mode_timings;
 struct nv_rs_dp_dsc_plan;
 struct nv_rs_kms_device {
+    bool gpu_removed;
     u32 gpu_id, h_client, dp_dpy_mask;
     bool rm_disp_ready, has_physical_connectors;
     struct work_struct hotplug_work;
@@ -210,7 +212,7 @@ class DpAuxLockTests(unittest.TestCase):
             run_probe(probe, "modeset_dp_aux_lock")
 
     def test_close_cancels_the_hotplug_work_after_its_callback(self):
-        close = extract_function(MODESET_SOURCE.read_text(), "static void kms_put_device_locked(")
+        close = extract_function(MODESET_SOURCE.read_text(), "static bool kms_put_device_locked(")
         unregister = close.index("nv_rs_modeset_unregister_irq_callback((u32)dev->hotplug_irq_slot)")
         cancel = close.index("cancel_work_sync(&dev->hotplug_work)")
         self.assertLess(unregister, cancel)
