@@ -3985,6 +3985,13 @@ impl Ga10xGsp {
         true
     }
 
+    /// Whether GSP-RM's next message is an `EVENT_POST_EVENT`, looked at in place. `None`: there is none to look at.
+    fn next_is_post(&mut self) -> Option<bool> {
+        let mut head = [0u8; MSGQ_HEAD_BYTES];
+        self.msgq_head(0, &mut head).ok()??;
+        Some(head_is_post(&head))
+    }
+
     /// Reads what GSP-RM has queued, at most 64 messages, without waiting. `true` once `ticket` was answered or is not
     /// here, or GSP-RM will not answer it. A reply that is there counts also after the deadline or a loss: others may
     /// have held the lock until then.
@@ -3995,12 +4002,16 @@ impl Ga10xGsp {
                 return true;
             }
             if !self.posted_room() {
-                let mut head = [0u8; MSGQ_HEAD_BYTES];
-                if self.msgq_head(0, &mut head).is_ok_and(|h| h.is_some()) && head_is_post(&head) {
-                    // the event pass empties the ring while the lock is free
-                    // SAFETY: as in `flush_new_ecc_acks`.
-                    unsafe { nv_rs_rmapi_engine_events_later() };
-                    return ended;
+                match self.next_is_post() {
+                    Some(false) => {}
+                    Some(true) => {
+                        // the event pass empties the ring while the lock is free
+                        // SAFETY: as in `flush_new_ecc_acks`.
+                        unsafe { nv_rs_rmapi_engine_events_later() };
+                        return ended;
+                    }
+                    // a read now could take a post that comes only after this look
+                    None => return ended,
                 }
             }
             let rptr = self.shm_rd32(self.queues.msgq_read_ptr());
@@ -4036,6 +4047,9 @@ impl Ga10xGsp {
                     Err(ENODEV)
                 } else if now_ns() < deadline_ns {
                     Err(EIO)
+                } else if self.next_is_post() == Some(true) {
+                    // no timeout of GSP-RM: its reply may be behind the post
+                    Err(self.no_posted_room(function, seq))
                 } else {
                     self.rpc_timed_out();
                     Err(ETIMEDOUT)
@@ -7769,7 +7783,10 @@ fn a_parked_reply_that_is_there_counts() {
             gsp.fatal = fatal;
             // SAFETY: moves the test's clock
             unsafe { fixture_clock_advance(late_ns) };
-            assert!(gsp.park_over(ticket));
+            {
+                let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+                assert!(gsp.park_over(ticket));
+            }
             let mut reply = [0u8; 8];
             assert_eq!(gsp.park_collect(ticket, &mut reply), Some(Ok((0, 8))), "fatal {fatal}, late {late_ns}");
             assert_eq!(reply, [2; 8]);
@@ -7778,6 +7795,44 @@ fn a_parked_reply_that_is_there_counts() {
             gsp.posted_count = 0;
         });
     }
+    // SAFETY: as above
+    unsafe { fixture_gsp_regs(false) };
+}
+
+/// A post that there is no room for stays in the queue, and the reply behind it counts as no timeout of GSP-RM.
+#[cfg(test)]
+#[test]
+fn a_parked_reply_behind_a_post_without_room_is_no_timeout() {
+    unsafe extern "C" {
+        fn fixture_gsp_regs(on: bool);
+        fn fixture_clock_advance(ns: u64);
+    }
+    // SAFETY: a switch of the single-threaded test adapter
+    unsafe { fixture_gsp_regs(true) };
+    let control = function::GSP_RM_CONTROL;
+    let post = test_post_event_payload(2, 0x100);
+    with_test_rm_replies(&[(function::EVENT_POST_EVENT, &post), (control, &[2; 8])], |gsp| {
+        gsp.rpc_seq = 1;
+        let ticket = gsp.park_send(control, &[0; 8]).unwrap();
+        for event in 0..POSTED_EVENT_RING as u32 {
+            gsp.test_post_event(1, event);
+        }
+        {
+            let _oom = crate::kernel_vec::test_oom::FailAfterGuard::fail_after(0);
+            assert!(!gsp.park_over(ticket));
+            // SAFETY: moves the test's clock
+            unsafe { fixture_clock_advance(RPC_TIMEOUT_MS * 1_000_000) };
+            assert!(gsp.park_over(ticket));
+            assert_eq!(gsp.park_collect(ticket, &mut [0; 8]), Some(Err(ENOMEM)));
+        }
+        assert_eq!(gsp.test_parked(), (false, true, 0));
+        // the event pass makes room: the post is delivered, and the reply, stale by now, is dropped
+        assert!(gsp.take_posted_event().is_some() && gsp.take_posted_event().is_some());
+        assert_eq!(gsp.drain_events(), 1);
+        assert!(!gsp.has_pending_msgq());
+        let last = core::iter::from_fn(|| gsp.take_posted_event()).last().unwrap();
+        assert_eq!((last.client, last.event), (2, 0x100));
+    });
     // SAFETY: as above
     unsafe { fixture_gsp_regs(false) };
 }
