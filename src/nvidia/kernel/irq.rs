@@ -376,7 +376,16 @@ impl LinuxIrq {
     }
     /// Failed close preserves the registration and all leases, allowing retry.
     pub fn close(&mut self) -> Result<(), i32> {
-        unsafe { Self::close_raw(self.pointer()?)? };
+        let raw = self.pointer()?;
+        #[cfg(not(nv_rs_edu_guest))]
+        let pci = self.pci;
+        // SAFETY: `raw` is owned by `self` and `pci` is its live PCI token.
+        unsafe {
+            #[cfg(not(nv_rs_edu_guest))]
+            Self::close_raw(raw, pci)?;
+            #[cfg(nv_rs_edu_guest)]
+            Self::close_raw(raw)?;
+        }
         self.raw = None;
         #[cfg(not(nv_rs_edu_guest))]
         if let Some(slot) = self.reserved_slot.take() {
@@ -385,14 +394,32 @@ impl LinuxIrq {
         Ok(())
     }
 
-    unsafe fn close_raw(raw: NonNull<c_void>) -> Result<(), i32> {
+    unsafe fn close_raw(
+        raw: NonNull<c_void>,
+        #[cfg(not(nv_rs_edu_guest))] pci: *mut c_void,
+    ) -> Result<(), i32> {
         #[cfg(not(nv_rs_edu_guest))]
         extern "C" fn retire(owner: *mut c_void) {
             crate::ga10x_events::gv100_owner_closed(owner);
             crate::rmapi_node::on_irq_owner_closed(owner);
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let status = unsafe { nv_rs_irq_close_notify(raw.as_ptr(), retire) };
+        // SAFETY: `raw` is exclusively owned by the caller and `retire` is a valid C callback.
+        let mut status = unsafe { nv_rs_irq_close_notify(raw.as_ptr(), retire) };
+        #[cfg(not(nv_rs_edu_guest))]
+        if status == -5 && !pci.is_null() {
+            // An unbound fail-closed cold owner (`ops.mask == NULL`, `mask_required == true`)
+            // cannot verify masking inside `nv_rs_irq_close_notify` alone. Binding
+            // `COLD_TEARDOWN_IRQ_OPS` returns `-EBUSY` without side effects if already bound;
+            // for an unbound owner it verifies all-bank PMC masking under `owner->transition`,
+            // keeping INTx inhibited until masking succeeds and clearing `mask_required` once
+            // verified so the follow-up close completes cleanly.
+            // SAFETY: `raw` is exclusively owned by the caller and `pci` is its live PCI token.
+            if unsafe { nv_rs_irq_bind(raw.as_ptr(), &COLD_TEARDOWN_IRQ_OPS, pci) } == 0 {
+                // SAFETY: `raw` is live and `retire` is a valid C callback.
+                status = unsafe { nv_rs_irq_close_notify(raw.as_ptr(), retire) };
+            }
+        }
         #[cfg(nv_rs_edu_guest)]
         let status = unsafe { nv_rs_irq_close(raw.as_ptr()) };
         if status == 0 {
@@ -429,6 +456,28 @@ impl Drop for LinuxIrq {
         }
     }
 }
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" fn cold_teardown_mask(pci: *mut c_void) -> i32 {
+    crate::rmapi_engine::mask_all_pmc_irqs_on_pci(pci)
+}
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" fn cold_teardown_unmask(_pci: *mut c_void) -> i32 {
+    -95
+}
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" fn cold_teardown_top(_pci: *mut c_void, _vec: u32) -> u32 {
+    NONE
+}
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" fn cold_teardown_thread(_pci: *mut c_void, _vec: u32) {}
+#[cfg(not(nv_rs_edu_guest))]
+static COLD_TEARDOWN_IRQ_OPS: IrqCallbacks = IrqCallbacks {
+    mask: cold_teardown_mask,
+    unmask: cold_teardown_unmask,
+    top: cold_teardown_top,
+    thread: cold_teardown_thread,
+};
 
 #[cfg(not(nv_rs_edu_guest))]
 const MAX_DEFERRED_COLD_IRQ_CLOSES: usize = 32;
@@ -635,7 +684,7 @@ fn retry_deferred_irq_closes_inner(filter_pci: Option<*mut c_void>) -> bool {
             Some(raw) => {
                 // SAFETY: `DEFERRED_SLOT_CLOSING` grants exclusive ownership of `raw`,
                 // which was stored from a valid `LinuxIrq` pointer on deferred drop.
-                unsafe { LinuxIrq::close_raw(raw).is_ok() }
+                unsafe { LinuxIrq::close_raw(raw, slot_pci).is_ok() }
             }
             None => true,
         };

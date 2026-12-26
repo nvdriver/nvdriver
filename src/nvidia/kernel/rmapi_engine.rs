@@ -1266,6 +1266,24 @@ impl RegisterIo for IrqTopIo {
     }
 }
 
+/// Lockless all-bank PMC mask (`0x180`/`0x184` clear + `0x140`/`0x144` zero
+/// verification) used by teardown-only cold IRQ recovery (`irq.rs`) when closing
+/// an unbound fail-closed cold owner whose register access later recovers.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn mask_all_pmc_irqs_on_pci(pci: *mut c_void) -> i32 {
+    if pci.is_null() {
+        return -22;
+    }
+    if pci_is_removed(pci) {
+        return 0;
+    }
+    if StormGuardedServicer::mask_all(&mut IrqTopIo(pci)).is_ok() || pci_is_removed(pci) {
+        0
+    } else {
+        -5
+    }
+}
+
 /// Returned by `live_irq_mask` when first-mask verification fails while armed AND
 /// restoring `active_mask` also fails, instructing `irq_adapter.c::irq_quiesce`
 /// to disarm and synchronize Linux IRQ vectors and latch `mask_required = true`.
@@ -30695,6 +30713,40 @@ mod tests {
             assert!(eng.disarm_pgraph_irq());
             set_cold_irq_handle(pci, core::ptr::null_mut());
             drop(cold3);
+
+            // Case 4 (stop-before-bind deferred close recovery): initial PMC mask fails before
+            // binding, fail-closing the unbound cold owner; runtime then stops and drops the
+            // unbound owner while PMC masking still fails (transferring it to deferred close).
+            // Deferred retry keeps returning `-EBUSY` while masking fails, then binds the
+            // teardown-only mask callback, verifies `0x140 == 0 && 0x144 == 0`, clears
+            // `mask_required`, and completes close once register access recovers.
+            let cold4 = new_cold();
+            let cold4_raw = cold4.raw_ptr();
+            // SAFETY: fixture PCI handle is live.
+            unsafe {
+                assert_eq!(nv_rs_pci_write32_irq(pci, 0x160, PMC_BIT_HUB), 0);
+                fixture_gsp_read_fails_once(0x144, -5);
+            }
+            assert!(!eng.arm_pgraph_irq());
+            // SAFETY: `cold4_raw` is live and unbound.
+            assert!(unsafe { nv_rs_test_irq_mask_required(cold4_raw) });
+            // Unpublish and drop before bind while `0x144` is still failing -> defers close.
+            set_cold_irq_handle(pci, core::ptr::null_mut());
+            // SAFETY: fail `cold_teardown_mask` readback on `0x144` during initial drop.
+            unsafe { fixture_gsp_read_fails_once(0x144, -5) };
+            drop(cold4);
+            assert!(crate::irq::has_deferred_cold_irq_closes_for_pci(pci));
+            // SAFETY: fail `cold_teardown_mask` once more; deferred close must stay pending.
+            unsafe { fixture_gsp_read_fails_once(0x144, -5) };
+            assert_eq!(crate::irq::retry_deferred_cold_irq_closes_for_pci(pci), Err(-16));
+            assert!(crate::irq::has_deferred_cold_irq_closes_for_pci(pci));
+            // Once register access recovers, deferred close verifies PMC masking and succeeds.
+            assert_eq!(crate::irq::retry_deferred_cold_irq_closes_for_pci(pci), Ok(()));
+            assert!(!crate::irq::has_deferred_cold_irq_closes_for_pci(pci));
+            let mut effective = u32::MAX;
+            // SAFETY: confirms `cold_teardown_mask` cleared `0x140` (including HUB).
+            unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
+            assert_eq!(effective, 0);
         });
     }
 }
