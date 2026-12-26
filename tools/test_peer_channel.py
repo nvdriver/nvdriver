@@ -153,8 +153,8 @@ mod gsp_route {
  mod nv_rs_core {
  pub mod rmapi {pub mod system {
  pub struct GpuTable(pub bool);
- impl GpuTable {pub fn native_pair(&self,a:u32,b:u32)->bool{
-     self.0 && a==0x2800 && b==0x2900
+ impl GpuTable {pub fn native_teardown(&self,gpu:u32)->bool{
+     self.0 && matches!(gpu,0x2800|0x2900)
  }}
  }}
  pub mod gpu_nice {pub struct GpuNiceTable; impl GpuNiceTable{pub fn remove_object(&self,_:u32,_:u32){}}}}
@@ -261,7 +261,7 @@ mod gsp_route {
  }
  pub fn device_close(g:&mut Ga10xGpu, native:bool, refuse_first:bool)->Vec<u32>{
     let mut node=Node{gpus:nv_rs_core::rmapi::system::GpuTable(native),gpu_nice:nv_rs_core::gpu_nice::GpuNiceTable};
-    let detached_device=if native_endpoint(&node.gpus,g.gpu_id){5}else{0};
+    let detached_device=if node.gpus.native_teardown(g.gpu_id){5}else{0};
     let d=Mirror{owner:0,used:true,gpu:g.gpu_id,client:1,parent:1,object:5,class:0x80,free_reply_lost:false,detached_device};
     table()[0]=d;
     table()[1]=Mirror{parent:5,object:42,class:0xc46f,..d};
@@ -285,10 +285,7 @@ mod gsp_route {
    assert!(close_native_channels(&mut nv_rs_core::gpu_nice::GpuNiceTable,g,1,None));
    table().iter().filter(|m|m.used).count()<before
  }
- pub fn endpoint(on:bool,gpu:u32)->bool {
-   native_endpoint(&nv_rs_core::rmapi::system::GpuTable(on),gpu)
- }
-""" + function(route,'fn free_retryable(') + function(route,'fn release_detached_device(') + function(route,'fn native_endpoint(') + function(route,'fn close_native_channels(') + function(route,'fn err(') + latch + function(route,'fn drop_subtree(') + 'pub ' + function(route,'fn drop_client(') + 'pub ' + function(route,'fn note_bulk_free(') + 'pub ' + function(route,'fn retire_client_mirrors(') + function(route,'fn is_gsp_channel_class(') + function(route,'pub(crate) fn peer_evidence_ready(') + function(route,'pub(crate) fn peer_evidence_ready_for(') + function(route,'pub(crate) fn peer_channels_gone(') + function(route,'pub(crate) fn peer_space_idle(') + 'pub ' + function(route,'fn record(') + 'pub ' + function(objs,'fn rm_free_confirmed(') + r"""}
+""" + function(route,'fn free_retryable(') + function(route,'fn release_detached_device(') + function(route,'fn close_native_channels(') + function(route,'fn err(') + latch + function(route,'fn drop_subtree(') + 'pub ' + function(route,'fn drop_client(') + 'pub ' + function(route,'fn note_bulk_free(') + 'pub ' + function(route,'fn retire_client_mirrors(') + function(route,'fn is_gsp_channel_class(') + function(route,'pub(crate) fn peer_evidence_ready(') + function(route,'pub(crate) fn peer_evidence_ready_for(') + function(route,'pub(crate) fn peer_channels_gone(') + function(route,'pub(crate) fn peer_space_idle(') + 'pub ' + function(route,'fn record(') + 'pub ' + function(objs,'fn rm_free_confirmed(') + r"""}
 unsafe fn nv_rs_peer_drainable(_:usize)->bool{true}
 unsafe fn nv_rs_peer_read_status(_:usize)->i32{0}
 mod rmapi_node {pub fn tu116_pair(_:u32,_:u32)->bool{true} pub unsafe fn flush_one_gpu_tlb(_:u32,_:u64)->bool{true}}
@@ -337,10 +334,6 @@ fn check(g:u32,good:bool){
  check(0x2800,false);
 }
 #[test] fn closing_native_client(){
- for gpu in [0x2100,0x2500,0x2600,0x2700,0x2800,0x2900,0x3000] {
-    assert!(!gsp_route::endpoint(false,gpu));
-    assert_eq!(gsp_route::endpoint(true,gpu),gpu==0x2800||gpu==0x2900);
- }
  for (id,rpc,status,success) in [(41,Ok((0,16)),0,true),(42,Err(-110),0,false),
      (43,Ok((0,16)),5,false),(44,Ok((0,15)),0,false),(45,Ok((7,16)),0,false),(46,Err(-110),0,false),(47,Ok((0,16)),0x65,false)] {
     let mut buf=[0u8;16]; let mut g=ga10x::get(id).unwrap();

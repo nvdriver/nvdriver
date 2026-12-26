@@ -63,6 +63,8 @@ pub struct GpuTable {
     /// Per-GPU flag set when the device sits behind a translating IOMMU (non-identity domain),
     /// where raw physical BAR0/BAR1 PCIe P2P DMA would trigger IOMMU faults.
     translating_iommu: [bool; MAX_GPUS],
+    /// Cleanup obligations of a surviving native peer belong to its GPU instance.
+    lost_native_peer: [bool; MAX_GPUS],
     /// Monotonic non-zero GPU instance generation assigned on each [`add`], so deferred
     /// releases (e.g. modeset VRAM tokens) cannot act on a reprobed GPU instance that
     /// reused the same `gpu_id`.
@@ -103,6 +105,18 @@ impl GpuTable {
         self.native_pair(a, b) && self.peer_allowed(a, b)
     }
 
+    /// Only for firmware teardown. A removed peer cannot authorize new mappings.
+    pub fn native_teardown(&self, gpu: u32) -> bool {
+        self.slot_of_gpu(gpu).is_some_and(|slot| {
+            self.lost_native_peer[slot]
+                || self
+                    .gpus
+                    .iter()
+                    .flatten()
+                    .any(|other| self.native_pair(gpu, other.card.gpu_id))
+        })
+    }
+
     /// Pair membership is also needed by teardown workers without user credentials.
     pub fn native_pair(&self, a: u32, b: u32) -> bool {
         let other = match (a, b) {
@@ -138,6 +152,7 @@ impl GpuTable {
             short_names: [[0; 64]; MAX_GPUS],
             rusd_poll_dirty: [false; MAX_GPUS],
             translating_iommu: [false; MAX_GPUS],
+            lost_native_peer: [false; MAX_GPUS],
             instance_gens: [0; MAX_GPUS],
             next_instance_gen: 1,
             kernel_clients: [0; MAX_GPUS],
@@ -194,6 +209,17 @@ impl GpuTable {
             .iter()
             .position(|entry| entry.is_some_and(|gpu| gpu.card.gpu_id == gpu_id))
             .ok_or(ENOENT)?;
+        // Under the node lock, capture the eligible pairs before removing their
+        // endpoint. The surviving device file may not have started closing yet.
+        for (i, other) in self.gpus.iter().enumerate() {
+            if other
+                .as_ref()
+                .is_some_and(|g| self.native_pair(gpu_id, g.card.gpu_id))
+            {
+                self.lost_native_peer[i] = true;
+            }
+        }
+        self.lost_native_peer[slot] = false;
         self.gpus[slot] = None;
         let mut i = 0usize;
         while i < 64 {
@@ -1461,6 +1487,44 @@ mod tests {
 #[cfg(test)]
 mod tu116_admission {
     use super::*;
+    #[test]
+    fn native_teardown_survives_peer_loss_but_not_local_reprobe() {
+        let gpu = |bus: u8| {
+            let mut card = super::tests::card(bus, u32::from(bus));
+            card.pci_info.device_id = 0x21c4;
+            Gpu {
+                card,
+                extra: 0,
+                excluded: false,
+                attached: None,
+                facts: None,
+                opens: 0,
+            }
+        };
+        for (local, peer) in [(0x28, 0x29), (0x29, 0x28)] {
+            let mut table = GpuTable::new();
+            table.native_mask = 16;
+            table.peer_admission = Some(|_, _| true);
+            let id = gpu(local).card.gpu_id;
+            let other = gpu(peer).card.gpu_id;
+            table.add(gpu(local)).unwrap();
+            assert!(!table.native_teardown(id));
+            table.add(gpu(peer)).unwrap();
+            table.add(gpu(0x27)).unwrap();
+            assert!(table.native_access(id, other));
+            assert!(table.native_teardown(id));
+            table.remove(other).unwrap();
+            assert!(!table.native_access(id, other));
+            assert!(!table.native_teardown(other));
+            assert!(!table.native_teardown(0x2700));
+            table.remove(0x2700).unwrap();
+            assert!(table.native_teardown(id));
+            table.remove(id).unwrap();
+            table.add(gpu(local)).unwrap();
+            assert!(!table.native_teardown(id));
+        }
+    }
+
     #[test]
     fn tu116_no_advertisement_until_drain_is_verified() {
         let mut table = GpuTable::new();
