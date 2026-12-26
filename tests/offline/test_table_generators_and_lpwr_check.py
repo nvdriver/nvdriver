@@ -373,6 +373,13 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
         struct.pack_into("<Q", bad_pn_xnum_ehdr, 40, 0)
         with self.assertRaisesRegex(SystemExit, "PN_XNUM"):
             reader.load_elf64_pt_load_segments(io.BytesIO(bytes(bad_pn_xnum_ehdr)))
+        eof_shoff_ehdr = bytearray(pn_xnum_ehdr)
+        struct.pack_into("<Q", eof_shoff_ehdr, 40, (1 << 63) - 1)
+        with tempfile.TemporaryFile() as reg_file:
+            reg_file.write(bytes(eof_shoff_ehdr))
+            reg_file.seek(0)
+            with self.assertRaisesRegex(SystemExit, "section header offset is invalid|section header 0 is truncated"):
+                reader.load_elf64_pt_load_segments(reg_file)
         bad_sz_load = struct.pack("<IIQQQQQQ", reader.PT_LOAD, 5, 0x1000, 0xFFFF8000, 0, 0x3000, 0x2000, 0x1000)
         with self.assertRaisesRegex(SystemExit, "p_filesz.*> p_memsz"):
             reader.load_elf64_pt_load_segments(io.BytesIO(bytes(ehdr) + ph_note + bad_sz_load))
@@ -381,6 +388,18 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
         )
         with self.assertRaisesRegex(SystemExit, "overflows 64-bit"):
             reader.load_elf64_pt_load_segments(io.BytesIO(bytes(ehdr) + ph_note + ovf_seg_load))
+        ovf_memsz_load = struct.pack(
+            "<IIQQQQQQ", reader.PT_LOAD, 5, 0x1000, 0xFFFFFFFFFFFFF000, 0, 0x1000, 0x2000, 0x1000
+        )
+        with self.assertRaisesRegex(SystemExit, "overflows 64-bit"):
+            reader.load_elf64_pt_load_segments(io.BytesIO(bytes(ehdr) + ph_note + ovf_memsz_load))
+        exact_end_load = struct.pack(
+            "<IIQQQQQQ", reader.PT_LOAD, 5, 0x1000, 0xFFFFFFFFFFFFF000, 0, 0x1000, 0x1000, 0x1000
+        )
+        self.assertEqual(
+            reader.load_elf64_pt_load_segments(io.BytesIO(bytes(ehdr) + ph_note + exact_end_load)),
+            [(0xFFFFFFFFFFFFF000, 0x1000, 0x1000)],
+        )
 
 
 if __name__ == "__main__":

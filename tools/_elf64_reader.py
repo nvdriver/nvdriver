@@ -280,9 +280,9 @@ def load_elf64_pt_load_segments(stream) -> list[tuple[int, int, int]]:
             raise SystemExit('kcore uses PN_XNUM without a valid section header 0')
         try:
             stream.seek(e_shoff)
+            sh0_raw = stream.read(64)
         except (OverflowError, OSError) as exc:
             raise SystemExit(f'kcore section header offset is invalid: {e_shoff}') from exc
-        sh0_raw = stream.read(64)
         if len(sh0_raw) < 64:
             raise SystemExit('kcore section header 0 is truncated')
         e_phnum = struct.unpack_from('<IIQQQQIIQQ', sh0_raw, 0)[7]
@@ -303,7 +303,7 @@ def load_elf64_pt_load_segments(stream) -> list[tuple[int, int, int]]:
         if p_type == PT_LOAD:
             if p_filesz > p_memsz:
                 raise SystemExit(f'kcore PT_LOAD segment has p_filesz ({p_filesz}) > p_memsz ({p_memsz})')
-            if p_vaddr + p_filesz > (1 << 64) or p_offset + p_filesz > (1 << 64):
+            if p_vaddr + p_memsz > (1 << 64) or p_offset + p_filesz > (1 << 64):
                 raise SystemExit('kcore PT_LOAD segment range overflows 64-bit address space')
             segments.append((p_vaddr, p_offset, p_filesz))
     return segments
