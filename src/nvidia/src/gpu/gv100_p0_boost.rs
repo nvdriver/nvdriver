@@ -158,7 +158,34 @@ impl LockedGpcRange {
         max_khz: None,
     };
 
-    /// Quantizes the kHz bounds into a packed NDIV lock for the GV100 clock governor.
+    /// Both bounds in one word, for one atomic store. `u32::MAX` stands for an unlocked bound.
+    #[inline]
+    pub const fn pack(self) -> u64 {
+        const fn half(khz: Option<u32>) -> u64 {
+            match khz {
+                None => u32::MAX as u64,
+                Some(u32::MAX) => u32::MAX as u64 - 1,
+                Some(khz) => khz as u64,
+            }
+        }
+        (half(self.min_khz) << 32) | half(self.max_khz)
+    }
+
+    #[inline]
+    pub const fn unpack(packed: u64) -> Self {
+        const fn half(word: u32) -> Option<u32> {
+            match word {
+                u32::MAX => None,
+                khz => Some(khz),
+            }
+        }
+        Self {
+            min_khz: half((packed >> 32) as u32),
+            max_khz: half(packed as u32),
+        }
+    }
+
+    /// Quantizes the kHz bounds into an NDIV lock for the GV100 clock governor.
     ///
     /// Rounds inward (`min` up, `max` down) whenever at least one `7.5 MHz` hardware step
     /// lies inside `[min_khz, max_khz]` so a floor is never rounded down nor a ceiling
@@ -215,19 +242,6 @@ impl GpcClockLock {
     #[inline]
     pub const fn is_active(self) -> bool {
         self.min_ndiv != 0 || self.max_ndiv != 0
-    }
-
-    #[inline]
-    pub const fn pack(self) -> u32 {
-        ((self.min_ndiv as u32) << 16) | (self.max_ndiv as u32)
-    }
-
-    #[inline]
-    pub const fn unpack(packed: u32) -> Self {
-        Self {
-            min_ndiv: (packed >> 16) as u16,
-            max_ndiv: (packed & 0xffff) as u16,
-        }
     }
 
     /// True when the locked minimum clock exceeds the P8 low-power ceiling (`MIN_SAFE_GPC_NDIV`,
@@ -1399,21 +1413,23 @@ pub fn set_gv100_idle_clocks<R: RegisterIo, D: FnMut(u32)>(
 /// One thermal step. [`thermal_tick_gv100_p0`] checks the rail only in the VID registers, and only as far as
 /// 1290 MHz needs it. With PMU voltage control in use (`volt_raised`) this step therefore does not raise the
 /// clock when `rail_uv`, the rail that the PMU reported, is too low for a ceiling (`state.max_gpc_ndiv`) above
-/// that. Returns true when the clock stays below what the thermal tier allows: the caller then has to retune,
-/// which raises the rail first.
+/// that, or for `card_uv`, the need of a clock that somebody asked for (SD-2872). Returns true when the clock stays
+/// below what the thermal tier allows: the caller then has to retune, which raises the rail first.
 pub fn thermal_tick_gv100_p0_on_rail<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     state: &mut SavedP0State,
     volt_raised: bool,
     rail_uv: Option<u32>,
+    card_uv: u32,
     delay_us: D,
 ) -> bool {
     let max_ndiv = state.max_gpc_ndiv;
-    let need_uv = super::pmu_volt::target_volt_uv_for_ndiv(max_ndiv);
-    if volt_raised
-        && max_ndiv > AUTO_OPEN_LOOP_MAX_GPC_NDIV
-        && !rail_uv.is_some_and(|uv| uv >= need_uv)
-    {
+    let line_uv = if max_ndiv > AUTO_OPEN_LOOP_MAX_GPC_NDIV {
+        super::pmu_volt::target_volt_uv_for_ndiv(max_ndiv)
+    } else {
+        0
+    };
+    if volt_raised && line_uv.max(card_uv) > rail_uv.unwrap_or(0) {
         state.max_gpc_ndiv = max_ndiv.min(state.cur_gpc_ndiv);
     }
     let _ = thermal_tick_gv100_p0(regs, state, delay_us);
@@ -1814,20 +1830,20 @@ pub fn restore_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nv_rs_abi::NvStatus;
     extern crate std;
     use std::collections::BTreeMap;
     use std::vec::Vec;
 
-    struct MockGv100 {
-        regs: BTreeMap<u32, u32>,
+    pub(crate) struct MockGv100 {
+        pub(crate) regs: BTreeMap<u32, u32>,
         fail_read: Option<u32>,
     }
 
     impl MockGv100 {
-        fn new(boot0: u32) -> Self {
+        pub(crate) fn new(boot0: u32) -> Self {
             let mut regs = BTreeMap::new();
             regs.insert(PMC_BOOT_0, boot0);
             regs.insert(VID0_PWM_0, 0x0000_0360);
@@ -4729,8 +4745,24 @@ mod tests {
         let unlocked = LockedGpcRange::UNLOCKED.to_ndiv_lock();
         assert!(!unlocked.is_active());
         assert!(!unlocked.prevent_low_power_idle());
-        assert_eq!(unlocked.pack(), 0);
-        assert_eq!(GpcClockLock::unpack(0), unlocked);
+        // The packed word keeps the kHz, and an unlocked bound apart from 0 kHz.
+        for (min_khz, max_khz) in [
+            (None, None),
+            (Some(0), None),
+            (None, Some(1_200_000)),
+            (Some(750_000), Some(1_600_001)),
+        ] {
+            let range = LockedGpcRange { min_khz, max_khz };
+            assert_eq!(LockedGpcRange::unpack(range.pack()), range);
+        }
+        let highest = LockedGpcRange {
+            min_khz: Some(u32::MAX),
+            max_khz: Some(u32::MAX),
+        };
+        assert_eq!(
+            LockedGpcRange::unpack(highest.pack()).to_ndiv_lock(),
+            highest.to_ndiv_lock()
+        );
         assert_eq!(unlocked.clamp_active_ndiv(0), 0);
         assert_eq!(
             unlocked.clamp_active_ndiv(DEFAULT_P0_GPC_NDIV),
@@ -4753,7 +4785,6 @@ mod tests {
         .to_ndiv_lock();
         assert!(lock_1425.is_active());
         assert!(lock_1425.prevent_low_power_idle());
-        assert_eq!(GpcClockLock::unpack(lock_1425.pack()), lock_1425);
         assert_eq!(lock_1425.clamp_active_ndiv(190), 190);
         assert_eq!(lock_1425.clamp_active_ndiv(160), 190);
         assert_eq!(lock_1425.clamp_active_ndiv(0), 0); // respects v100_p0_gpc_ndiv=0
@@ -4833,14 +4864,17 @@ mod tests {
         assert_eq!(ThermalTier::Hot.max_gpc_ndiv(), HOT_GPC_NDIV);
     }
 
-    /// The rail went down while the card was hot. When it is cool again, a clock above 1290 MHz waits for the rail.
+    /// The rail went down while the card was hot. When it is cool again, a clock above 1290 MHz waits for the rail,
+    /// and so does a lower one that needs more on this card.
     #[test]
     fn a_cooler_card_gets_no_clock_above_1290_mhz_before_the_rail() {
-        for (rail_uv, reported, ceiling, held, clock) in [
-            (750_000, Some(750_000), 204, true, HOT_GPC_NDIV),
-            (750_000, None, 204, true, HOT_GPC_NDIV),
-            (900_000, Some(900_000), 204, false, 204),
-            (750_000, Some(750_000), 172, false, 172),
+        for (rail_uv, reported, ceiling, card_uv, held, clock) in [
+            (750_000, Some(750_000), 204, 0, true, HOT_GPC_NDIV),
+            (750_000, None, 204, 0, true, HOT_GPC_NDIV),
+            (900_000, Some(900_000), 204, 0, false, 204),
+            (900_000, Some(900_000), 204, 906_250, true, HOT_GPC_NDIV),
+            (750_000, Some(750_000), 172, 0, false, 172),
+            (750_000, Some(750_000), 172, 825_000, true, HOT_GPC_NDIV),
         ] {
             let mut gpu = Locked(MockGv100::new(BOOT0_GV100));
             gpu.set_rail(900_000);
@@ -4855,18 +4889,26 @@ mod tests {
                 &mut saved,
                 true,
                 hot,
+                0,
                 |_| {}
             ));
             assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV);
             gpu.set_rail(rail_uv);
             gpu.0.regs.insert(THERM_TEMP_C, 65);
             saved.max_gpc_ndiv = ceiling;
-            let low = thermal_tick_gv100_p0_on_rail(&mut gpu, &mut saved, true, reported, |_| {});
+            let low = thermal_tick_gv100_p0_on_rail(
+                &mut gpu,
+                &mut saved,
+                true,
+                reported,
+                card_uv,
+                |_| {},
+            );
             let running = (rd(&mut gpu, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff;
             assert_eq!(
                 (running, low),
                 (u32::from(clock), held),
-                "{rail_uv} {ceiling}"
+                "{rail_uv} {ceiling} {card_uv}"
             );
             // The tier is free, so the next retune may raise the rail and then the clock.
             assert_eq!(

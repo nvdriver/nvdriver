@@ -796,6 +796,37 @@ void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_n
             req_ndiv, req_khz / 1000, (req_khz % 1000) / 100,
             applied_ndiv, applied_khz / 1000, (applied_khz % 1000) / 100);
 }
+/* `reason` is `LoweredReason` of gv100_card_rail.rs. */
+void nv_rs_p0_gpc_lowered_log(u32 gpu_id, u32 reason, u32 asked_min_khz, u32 asked_max_khz, u32 used_khz,
+                              u32 needed_khz, u32 limit_uv, u32 highest_khz)
+{
+    char from[24] = "", why[160];
+    /* A range, as "750.0-1530.0". */
+    if (asked_min_khz != asked_max_khz)
+        snprintf(from, sizeof(from), "%u.%u-", asked_min_khz / 1000, (asked_min_khz % 1000) / 100);
+    if (reason == 0)
+        snprintf(why, sizeof(why), "this card needs more than the limit of %u.%02u mV for %u.%u MHz, the highest clock within the limit is %u.%u MHz",
+                 limit_uv / 1000, (limit_uv % 1000) / 10,
+                 needed_khz / 1000, (needed_khz % 1000) / 100,
+                 highest_khz / 1000, (highest_khz % 1000) / 100);
+    else
+        snprintf(why, sizeof(why), "%s", reason == 1 ?
+                 "the driver can't raise the voltage, because the voltage control of the PMU is not in use or has failed" :
+                 "the PMU has not confirmed a higher voltage");
+    pr_info("nvidia_rs: GV100 GPC clock lowered gpu=0x%08x: %s%u.%u MHz asked for, %u.%u MHz used; %s\n",
+            gpu_id, from,
+            asked_max_khz / 1000, (asked_max_khz % 1000) / 100,
+            used_khz / 1000, (used_khz % 1000) / 100, why);
+}
+/* `reason` is `NoCurve` of gv100_card_rail.rs. */
+void nv_rs_p0_gpc_no_curve_log(u32 gpu_id, u32 reason)
+{
+    pr_info("nvidia_rs: GV100 GPC voltage gpu=0x%08x: the V/F curve of this card is not used, the voltage and the highest clock are those of every card, because %s; without a requested clock this changes nothing\n",
+            gpu_id,
+            reason == 0 ? "the driver got no speed fuse of this card from the PMU (not asked, no answer, blank or zero)" :
+            reason == 1 ? "the speed fuse of this card is outside the range of its VBIOS" :
+                          "the driver found no voltage curve that it can use in the VBIOS of this card");
+}
 void nv_rs_power_floor_log(u32 gpu_id, u32 floor_khz, bool held, bool input_limits_unknown)
 {
     if (held)

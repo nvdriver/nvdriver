@@ -28,9 +28,9 @@ pub const MAX_IDLE_UTIL_PCT: u32 = 5;
 /// Half of the smallest GV100 HBM rung gap (`67 - 65 = 27 MHz`) is 13.5 MHz -> ±10 MHz uniquely
 /// distinguishes every HBM rung.
 pub const HBM_CLOCK_TOL_MHZ: f32 = 10.0;
-/// Half of the smallest GV100 GPC rung gap (`184 - 180 = 30 MHz`) is 15 MHz -> ±12 MHz uniquely
-/// distinguishes every GPC rung.
-pub const GPC_CLOCK_TOL_MHZ: f32 = 12.0;
+/// Half of a GV100 GPC step (7.5 MHz), so that a clock that the driver lowered by one step does not count as the one
+/// asked for. hwmon drops the fraction of a MHz.
+pub const GPC_CLOCK_TOL_MHZ: f32 = 3.75;
 
 fn hbm_clock_matches_target(family: GpuFamily, live_mhz: u32, target_ndiv: u16) -> bool {
     let expected = family.hbm_ndiv_to_mhz(target_ndiv);
@@ -2982,6 +2982,18 @@ mod tests {
                 ProbeOutcome::Failed {
                     reason: format!("SM LRF Xid 48 at NDIV {ndiv}"),
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_gpc_clock_one_step_below_the_rung_is_not_the_rung() {
+        let family = GpuFamily::Gv100;
+        for &rung in family.gpc_ladder(true) {
+            for (runs, confirmed) in [(rung, true), (rung - 1, false)] {
+                let hwmon = family.gpc_ndiv_to_mhz(runs) as u32 as f32;
+                let off = (hwmon - family.gpc_ndiv_to_mhz(rung)).abs();
+                assert_eq!(off <= GPC_CLOCK_TOL_MHZ, confirmed, "{rung} {runs}");
             }
         }
     }

@@ -52,6 +52,7 @@ FUNCTIONS = [
     "pmu_fan_session_open",
     "pmu_fan_group_set",
     "pmu_fan_startup_pmu_alive",
+    "runtime_startup_fan_result",
     "runtime_pmu_fan_start",
     "pmu_fan_start_commands",
     "pmu_fan_load_on",
@@ -79,8 +80,15 @@ FUNCTIONS = [
     "pmu_volt_report_verified_rail",
     "pmu_volt_cached_uv_eligible",
     "retry_startup_volt",
+    "compute_startup_gpc_and_volt",
+    "card_rail_tick",
+    "log_card_lowered",
+    "runtime_startup_volt",
+    "runtime_startup_card_rail",
+    "runtime_startup_drop_vbios",
     "runtime_startup_pmu_volt_and_pmgr",
     "runtime_rail_uv_for_ndiv",
+    "card_rail_uv_for_ndiv",
     "waiting_volt_drop",
     "runtime_pmu_volt_ensure_for_ndiv",
     "runtime_pmu_volt_step_dir",
@@ -144,7 +152,7 @@ def extract_tick(source: str) -> str:
         "let parts_ptr = io.state;\n"
         "let Runtime { p0_state, tick_aux, volt_raised: raised, boot_volt_cap, ina3221_loc } = run;\n"
         "let (mut p0_state, mut volt_raised, boot_volt_cap) = (p0_state, *raised, *boot_volt_cap);\n"
-        "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, 0, 0, *ina3221_loc);\n"
+        "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, ASKED.get().volt_uv, 0, *ina3221_loc);\n"
         + on_host_io(body) + "\n*raised = volt_raised;\n}"
     )
 
@@ -181,18 +189,25 @@ def extract_production(bringup_path: Path) -> str:
             body = body.replace("crate::gpu::", "gpu::")
             body = re.sub(r"(\(\s*)io\.registers,", r"\1&mut io.registers,", body)
             body = re.sub(r"Notes\((?:io\.registers|regs)\.pci_token\(\)\)", "Notes", body)
+        if name in ("card_rail_tick", "log_card_lowered"):
+            body = body.replace("pci: *mut c_void", "pci: u32")
+            body = body.replace("unsafe { &(*(*parts_ptr).persist.as_ptr()).volt_pacing }", "parts_ptr.volt_pacing.borrow()")
+            body = body.replace("unsafe { (*(*parts_ptr).persist.as_ptr()).volt_pacing.has_failed() }",
+                                "parts_ptr.volt_pacing.borrow().has_failed()")
         if name == "retry_startup_volt":
             body = body.replace("regs: &mut LockedGpuRegisters", "io: &mut PmuIo<'_, '_>")
             body = body.replace("        regs,\n", "        io,\n")
         if name == "runtime_vbios_volt_bounds":
             body = body.replace("unsafe { (*(*parts_ptr).persist.as_ptr()).vbios_volt_bounds }",
                                 "(*parts_ptr.vbios_volt_bounds.borrow())")
-        if name == "compute_startup_gpc_and_volt":
-            body = body.replace("pci: *mut c_void", "pci: u32")
-        if name == "runtime_rail_uv_for_ndiv":
+        if name in ("runtime_rail_uv_for_ndiv", "card_rail_uv_for_ndiv"):
             body = body.replace("crate::gpu::", "gpu::")
-        if name == "runtime_startup_pmu_volt_and_pmgr":
+        if name.startswith("runtime_startup_"):
             body = body.replace("crate::gpu::", "gpu::").replace("nv_rs_v100_pmu_power()", "true")
+        if name == "runtime_startup_card_rail":
+            body = body.replace("let parts_ptr: &State = &mut *io.parts;", "let parts_ptr = io.state;")
+            body = body.replace("runtime_pmu_volt_ensure_for_ndiv(\n        io.registers,",
+                                "runtime_pmu_volt_ensure_for_ndiv(\n        io,")
         if name == "runtime_pmu_volt_ensure_for_ndiv":
             # The host fixture owns the session IO. Replace the kernel projection
             # while exercising the caller's cache and retained-voltage decisions.
@@ -258,15 +273,14 @@ def extract_production(bringup_path: Path) -> str:
     for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {", no_fan):
         start = source.index(marker)
         chunks.append(source[start:source.index("\n}", start) + 2])
-    start = source.index("    if field!(io, fan).is_none() {")
-    chunks.append("fn startup_end(io: &mut PmuIo<'_, '_>) {\n" + source[start:source.index("    if let Some((mask", start)] + "}")
 
-    # The fan start in the start-up, through the shared failure assignment after power polling.
+    # The fan start in the start-up, through the shared failure assignment after power polling, and the point where the
+    # image is dropped.
     start = source.index("    let fan_ok = runtime_pmu_fan_start(io);")
     tail = source[start:source.index("    result\n}", start)].replace("unsafe { nv_rs_v100_pmu_power() }", "true")
     chunks.append(
         "fn startup_fan(io: &mut PmuIo<'_, '_>, has_ina3221: bool, st: &mut StartP0,\n"
-        "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, u32)> {\n" + tail + "    power\n}"
+        "    runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>) -> Option<(u32, u16, u32)> {\n" + tail + "    runtime_startup_drop_vbios(io);\n    power\n}"
     )
 
     # The made-up voltage curve of the core's tests, and the clock tables under it.
@@ -299,7 +313,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         # measured raise lifts the cap of the boot rail, and the ceiling of the power limit follows it.
         self.assertIn("if is_1hz_tick && !volt_raised && p0_state.pmu_volt_loaded { let ndiv = ", source)
         self.assertIn(
-            "if ndiv > boot_volt_cap && retry_startup_volt( regs, parts_ptr, (u64::from(vbios_vmin) << 32) | "
+            "let live_uv = tick_aux.live_volt_uv; if with_card_rail(parts_ptr, |card| { "
+            "card.needs_start_raise(ndiv, boot_volt_cap, live_uv) }) && retry_startup_volt( regs, parts_ptr, (u64::from(vbios_vmin) << 32) | "
             "u64::from(vbios_vmax), (u64::from(override_uv) << 32) | u64::from(ndiv), &mut p0_state, "
             "&mut tick_aux.live_volt_uv, ) { volt_raised = true; "
             "tick_aux .power_cap_gov .follow_late_raise(boot_volt_cap); } }",
@@ -320,9 +335,7 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             "inputs_unwatched = board_inputs_unwatched(&mut pio, ina3221_loc.is_some()); "
             "let floor_holds = inputs_unwatched && effective_pl_mw != 0; "
             "// What is asked for now: while the card is idle, `last_req_gpc` is older. "
-            "let req_gpc = if floor_holds { effective_v100_p0_gpc_ndiv(pio.registers.pci_token(), vbios_vf) } "
-            "else { 0 }; "
-            "pmu_log_power_floor(&mut pio, floor_holds, req_gpc); "
+            "pmu_log_power_floor(&mut pio, floor_holds, raw_new_req_gpc); "
             "let Some(mw) = reading else { "
             "// Nor is a read that the deadline of the tick cut short, until // the next one (SD-47). "
             "power_not_asked |= field!(pio, power_pacing).is_cut(); "

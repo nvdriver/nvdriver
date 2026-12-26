@@ -647,6 +647,12 @@ impl PowerCapGovernor {
         counted
     }
 
+    /// The interval that [`Self::count_capped_ns`] started with this tick does not count: the power allowed a higher
+    /// clock, and the rail for it is not there (stock divergence SD-2872).
+    pub fn rail_holds_the_clock(&mut self) {
+        self.capped = None;
+    }
+
     /// The limit on the total power that also keeps one power input within its own limit (stock
     /// divergence SD-186): the total at which the input reaches `input_limit_mw` if its share stays
     /// the same. So [`Self::tick`] steps, holds and raises for an input as it does for the total.
@@ -744,13 +750,23 @@ impl PowerCapGovernor {
 
     /// Why the GPC clock is below `target_ndiv`, as `CLOCK_REASON_*` bits. `power_cap` is what
     /// [`Self::tick`] returned for this tick (`u16::MAX` without a power limit) and `thermal_cap`
-    /// the ceiling of the thermal tier. Of the two caps, the lower one counts.
+    /// the ceiling of the thermal tier. Of the two caps, the lower one counts. A cap that waits for work at idle is no
+    /// reason (SD-186); [`Self::clock_limits`] has it.
     pub const fn clock_reasons(&self, target_ndiv: u16, power_cap: u16, thermal_cap: u16) -> u32 {
+        let limits = self.clock_limits(target_ndiv, power_cap, thermal_cap);
+        if self.idle {
+            limits & !CLOCK_REASON_SW_POWER_CAP
+        } else {
+            limits
+        }
+    }
+
+    /// [`Self::clock_reasons`] with the power cap that waits at idle: what really holds the clock down.
+    pub const fn clock_limits(&self, target_ndiv: u16, power_cap: u16, thermal_cap: u16) -> u32 {
         let mut reasons = 0;
         // While the thermal tier applies, the governor holds the cap of the tier: only a cap below it
         // is held by the power.
-        if !self.idle
-            && power_cap < target_ndiv
+        if power_cap < target_ndiv
             && ((self.limiting && power_cap <= thermal_cap)
                 || (self.holding && power_cap < thermal_cap))
         {
@@ -1247,6 +1263,25 @@ mod tests {
         ] {
             let got = gov.count_capped_ns(at * MS, live, cap, reasons, read, 1290);
             assert_eq!(got, counted * MS, "at {at} ms");
+        }
+    }
+
+    /// The power limit lowered the clock and is over, and the rail for the way up is not there: the reason of the tick
+    /// is still the power cap, but the time does not count.
+    #[test]
+    fn capped_time_does_not_count_while_the_rail_holds_the_clock_down() {
+        const P: u32 = CLOCK_REASON_SW_POWER_CAP;
+        for (rail_holds, counted) in [(false, 200_000_000), (true, 0)] {
+            let mut gov = PowerCapGovernor::new(300_000, 74, 172);
+            assert_eq!(gov.tick(250_000, 172, Some(290_000)), 162);
+            let cap = gov.tick(250_000, 172, Some(150_000));
+            assert_eq!((cap, gov.clock_reasons(172, cap, u16::MAX)), (168, P));
+            assert_eq!(gov.count_capped_ns(0, 162, cap, P, true, 1290), 0);
+            if rail_holds {
+                gov.rail_holds_the_clock();
+            }
+            let got = gov.count_capped_ns(200_000_000, 162, cap, P, true, 1290);
+            assert_eq!(got, counted, "{rail_holds}");
         }
     }
 
@@ -1958,6 +1993,7 @@ mod tests {
         let mut w = |p, u| gov.tick_with_work(250_000, 172, p, u);
         assert_eq!([w(Some(45_000), 199_999), w(Some(45_000), 0)], [160; 2]);
         assert_eq!(gov.clock_reasons(172, 160, u16::MAX), 0);
+        assert_eq!(gov.clock_limits(172, 160, u16::MAX), 1);
         assert_eq!(gov.tick_with_work(250_000, 172, None, 0), 160);
         assert_eq!(gov.clock_reasons(172, 160, u16::MAX), 1);
         assert_eq!(gov.tick_with_work(250_000, 172, Some(45_000), 1), 160);

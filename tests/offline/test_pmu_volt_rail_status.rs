@@ -6,10 +6,13 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::gpu::{
     fan_cooler::{self, PmuFanOwnership},
     gv100_p0_boost::{
-        self, GpcClockLock, P0GpcClampNotice, SavedP0State, ThermalTier, NAFLL_GPC, NAFLL_NVD, NAFLL_OFF_SW_FREQ_REQ,
+        self, GpcClockLock, LockedGpcRange, P0GpcClampNotice, SavedP0State, ThermalTier, NAFLL_GPC, NAFLL_NVD, NAFLL_OFF_SW_FREQ_REQ,
         NAFLL_SYS, NAFLL_XBAR, VID0_PWM_0, VID0_PWM_1,
     },
-    gv100_pmu_tables::{self, card_rail::CardRail},
+    gv100_pmu_tables::{
+        self,
+        card_rail::{CardRequest, CardTick, NoCurve, RailControl},
+    },
     level_guard, pmu_bar2, pmu_events,
     pmu_fbq::{
         self, FixedSurface, Io, Queue, Transport, COMMAND_ELEMENT, ELEMENTS, HPQ_HEAD, LPQ_HEAD,
@@ -65,6 +68,50 @@ struct State {
     events: RefCell<pmu_events::Tally>,
     deferred: RefCell<u32>,
     reset_pending: RefCell<bool>,
+    card_rail: RefCell<Card>,
+}
+
+struct Card(CardRequest);
+
+impl Default for Card {
+    fn default() -> Self {
+        Self(CardRequest::NONE)
+    }
+}
+
+impl std::ops::Deref for Card {
+    type Target = CardRequest;
+    fn deref(&self) -> &CardRequest {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Card {
+    fn deref_mut(&mut self) -> &mut CardRequest {
+        &mut self.0
+    }
+}
+
+fn with_card_rail<T>(state: &State, f: impl FnOnce(&mut CardRequest) -> T) -> T {
+    f(&mut state.card_rail.borrow_mut().0)
+}
+
+/// The rail of the card's own curve. `nv_rs_core::gpu::gv100_pmu_tables::card_rail` has its tests.
+fn card_volt_uv(state: &State, ndiv: u16) -> u32 {
+    with_card_rail(state, |card| card.volt_uv(ndiv))
+}
+
+/// Gives the card a curve with this speed fuse, from the made-up tables of the core's tests.
+fn set_card(state: &State, speed: u32) {
+    let rom = curve_rom::rom();
+    let tables = gv100_pmu_tables::Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
+    assert!(with_card_rail(state, |card| card.read_card(&tables, |_| Some(speed)).is_some()));
+}
+
+/// [`set_card`] and a request for the clock `ndiv`.
+fn ask_card(io: &PmuIo<'_, '_>, speed: u32, ndiv: u16) {
+    set_card(io.state, speed);
+    with_card_rail(io.state, |card| card.startup(ndiv.into(), ndiv, (ndiv, 0), (650_000, 1_050_000)));
 }
 
 struct Storage {
@@ -170,6 +217,8 @@ struct Reg {
     clocks: BTreeMap<u32, u32>,
     /// Each write to the GPC clock, and the rail at that time.
     gpc_writes: Vec<(u16, u32)>,
+    /// How often the driver wrote the PWM of the rail itself, as each of its clock steps does.
+    rail_pwm_writes: u32,
     hbm_celsius: Cell<Option<u8>>,
 }
 
@@ -199,6 +248,7 @@ impl RegisterIo for Reg {
         if offset == GPC_REQUEST {
             self.gpc_writes.push(((value >> 4) as u16 & 0x1ff, self.rail_uv()));
         }
+        self.rail_pwm_writes += u32::from(offset == VID0_PWM_1);
         // Only the PMU moves the rail: a direct write to its PWM is lost.
         if !matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
             assert!(self.clocks.insert(offset, value).is_some(), "unexpected register write {offset:#x}");
@@ -226,6 +276,7 @@ impl Default for Reg {
             recovery_reserves: 0,
             clocks: BTreeMap::new(),
             gpc_writes: Vec::new(),
+            rail_pwm_writes: 0,
             hbm_celsius: Cell::new(None),
         }
     }
@@ -524,23 +575,27 @@ fn nv_rs_os_busy_us(us: u32) {
 /// What the tick reads from the rest of the driver.
 #[derive(Clone, Copy)]
 struct Asked {
+    /// The parameter `v100_p0_gpc_ndiv`.
     gpc_ndiv: u16,
     lock: (GpcClockLock, u32),
     power_limit_mw: u32,
     activity: u32,
     gpu_pct: u32,
     idle_khz: u32,
+    /// The parameter `v100_p0_volt_uv`.
+    volt_uv: u32,
     /// The total that the CPU reads from its INA3221 now.
     ina3221_mw: Option<u32>,
 }
 
 const DEFAULTS: Asked = Asked {
-    gpc_ndiv: 172,
+    gpc_ndiv: gv100_p0_boost::AUTO_VBIOS_GPC_NDIV,
     lock: (GpcClockLock::UNLOCKED, 0),
     power_limit_mw: 300_000,
     activity: 0,
     gpu_pct: 100,
     idle_khz: 0,
+    volt_uv: 0,
     ina3221_mw: None,
 };
 
@@ -554,8 +609,28 @@ fn ask(change: impl FnOnce(&mut Asked)) {
     ASKED.set(asked);
 }
 
-fn effective_v100_p0_gpc_ndiv(_: u32, _: Option<gv100_pmu_tables::Gv100VbiosVfProfile>) -> u16 {
-    ASKED.get().gpc_ndiv
+fn requested_v100_p0_gpc_ndiv(_: u32) -> u32 {
+    ASKED.get().gpc_ndiv.into()
+}
+
+fn effective_v100_p0_gpc_ndiv(raw: u32, _: Option<gv100_pmu_tables::Gv100VbiosVfProfile>) -> u16 {
+    if raw == u32::from(gv100_p0_boost::AUTO_VBIOS_GPC_NDIV) { 172 } else { raw as u16 }
+}
+
+thread_local! {
+    /// The lines about a clock that was asked for and does not run.
+    static LOWERED: RefCell<Vec<(u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
+    /// The lines about a card without its own curve.
+    static NO_CURVE: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+}
+
+fn nv_rs_p0_gpc_no_curve_log(_: u32, reason: u32) {
+    NO_CURVE.with(|lines| lines.borrow_mut().push(reason));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nv_rs_p0_gpc_lowered_log(_: u32, reason: u32, _: u32, _: u32, used: u32, _: u32, limit_uv: u32, highest: u32) {
+    LOWERED.with(|lines| lines.borrow_mut().push((reason, used, limit_uv, highest)));
 }
 
 mod pmu_pmgr {
@@ -583,8 +658,10 @@ mod rmapi_node {
         if !valid || failed { return None; }
         policy.memory_power_policy()
     }
-    pub fn gpu_locked_gpc_clocks(_: u32) -> (GpcClockLock, u32) {
-        ASKED.get().lock
+    pub fn gpu_locked_gpc_clocks(_: u32) -> (LockedGpcRange, u32) {
+        let (lock, epoch) = ASKED.get().lock;
+        let khz = |ndiv| (ndiv != 0).then(|| gv100_p0_boost::ndiv_to_khz(ndiv));
+        (LockedGpcRange { min_khz: khz(lock.min_ndiv), max_khz: khz(lock.max_ndiv) }, epoch)
     }
     pub fn gpu_power_limit_mw(_: u32) -> u32 {
         ASKED.get().power_limit_mw
@@ -776,6 +853,8 @@ struct PmuIo<'a, 'b> {
     halt_on_fan_status: bool,
     halt_after_reply_to: Option<[u8; 4]>,
     sync_pwm: bool,
+    /// The PMU's row of the speed fuse: raw, value, and whether its version is another one than the VBIOS expects.
+    fuse_row: (u32, u32, bool),
     fail_on_func: Option<u8>,
     fw_on_func: Option<(u8, u8)>,
     cmd_mode: Option<([u8; 4], usize, Mode)>,
@@ -902,6 +981,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             halt_on_fan_status: false,
             halt_after_reply_to: None,
             sync_pwm: false,
+            fuse_row: (57, 1949, false),
             fail_on_func: None,
             fw_on_func: None,
             cmd_mode: None,
@@ -1252,7 +1332,10 @@ impl Io for PmuIo<'_, '_> {
             // The PMU writes the row also when its reply is lost on the way.
             let row = gv100_pmu_tables::vfe_var_status_at(0).unwrap() as usize;
             self.surface[row] = 7;
-            self.surface[row + 0x10..][..4].copy_from_slice(&1949u32.to_le_bytes());
+            let (raw, value, other_version) = self.fuse_row;
+            self.surface[row + 0x10..][..4].copy_from_slice(&value.to_le_bytes());
+            self.surface[row + 0x18..][..4].copy_from_slice(&raw.to_le_bytes());
+            self.surface[row + 0x1d] = u8::from(other_version);
         }
         self.surface[at + 5] = if let Some((target_func, fw)) = self.fw_on_func {
             if func == target_func { fw } else { 0 }
@@ -2101,7 +2184,7 @@ fn only_a_board_with_a_usable_fan_gets_a_fan_session() {
             assert_eq!(pmu_fan_session_open(io).is_ok(), opens, "{name}");
             assert_eq!(io.state.fan.borrow().as_ref().map(|fan| fan.posted), opens.then_some(true), "{name}");
             // The image outlives start-up only for the close of a fan session.
-            startup_end(io);
+            runtime_startup_drop_vbios(io);
             assert_eq!(io.state.pmu_vbios.borrow().is_some(), opens, "{name}");
         });
     }
@@ -2169,7 +2252,7 @@ fn unload_with_fan(
     let rpc = RefCell::new([0u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]);
     let io = &mut PmuIo::started(&state, &rpc);
     start(io);
-    startup_end(io);
+    runtime_startup_drop_vbios(io);
     let (opened, reads) = (io.posts.len(), io.registers.fan_reads);
     assert!(pmu_unload_step(io).detached);
     assert_eq!(io.registers.fan_reads, reads, "register read at close");
@@ -2462,6 +2545,40 @@ fn a_pmu_halt_after_fan_start_fails_active_open_and_keeps_passive_fallback() {
     }
 }
 
+/// The PMU stops in the second voltage step of the start, which comes after the fan start and the power groups (SD-2872).
+/// A board with an active fan then fails before the clock is written, and keeps the record of the voltage (SD-185).
+#[test]
+fn a_pmu_halt_in_the_second_voltage_step_fails_active_open_and_keeps_passive_fallback() {
+    let mut passive = PmuVbios::with_fan();
+    (passive.0[0x204], passive.0[0x304], passive.0[0x37c]) = (0, 0, 0xff);
+    for (name, image, halt, expect_err) in [
+        ("active healthy", PmuVbios::with_fan(), false, false),
+        ("active halt", PmuVbios::with_fan(), true, true),
+        ("passive halt", passive, true, false),
+    ] {
+        runtime_case(693_750, |io| {
+            io.max_limit_uv = 1_050_000;
+            io.state.pmu_vbios.replace(Some(image));
+            let (mut st, mut raised, mut live) = start_up(io);
+            assert_eq!((raised, live, st.touched), (true, Some(750_000), false), "{name}");
+            // The made-up curve, as after the answer of the PMU. The image of the fan has none.
+            set_card(io.state, 1949);
+            if halt {
+                io.silent_after = Some(io.posts.len());
+                io.registers.cpuctl.set(0x10);
+            }
+            let rail = (&mut raised, &mut live);
+            let bounds = (650_000, 1_050_000);
+            runtime_startup_card_rail(io, bounds, (172, 172), (172, 750_000), &mut st, rail);
+            assert_eq!(io.state.transport.borrow().is_falcon_halted(), halt, "{name}");
+            let mut result = Ok(());
+            let pending = st.pending_pmu_volt.is_some();
+            runtime_startup_fan_result(io, true, (&mut st.touched, pending), &mut result);
+            assert_eq!((result.is_err(), st.touched, pending), (expect_err, expect_err, true), "{name}");
+        });
+    }
+}
+
 #[test]
 fn pre_park_gate_fails_active_fan_on_recorded_halt_and_keeps_passive_fallback() {
     let passive = || {
@@ -2577,13 +2694,171 @@ fn the_speed_fuse_needs_accepted_groups_and_complete_replies() {
             assert_eq!(asked, requests, "{accepted:?} {reply:?}");
             // The curve of the made-up tables at 1290 and 1530 MHz, with the PMU's fuse or with the VBIOS default.
             let default = vec![(24, 1700, 912_500, 0)];
-            let expected = if answered { vec![(25, 0, 1949, 0), (24, 1949, 781_250, 0)] } else { default };
+            let expected = if answered { vec![(25, 57, 1949, 0), (24, 1949, 781_250, 0)] } else { default };
             let logs: Vec<_> = POWER_LOGS.with(|logs| {
                 logs.borrow().iter().copied().filter(|log| matches!(log.0, 24 | 25)).collect()
             });
             assert_eq!(logs, expected, "{accepted:?} {reply:?}");
+            // A clock that somebody asks for uses the curve only with the PMU's fuse. Without it: the voltage of master.
+            let uv = with_card_rail(io.state, |card| {
+                assert_eq!(card.startup(190, 190, (190, 837_500), (650_000, 1_050_000)).0, 190);
+                (card.raise_to_need(190, 837_500, 1_050_000), card.take_no_curve())
+            });
+            let curve = if answered { (Some(868_750 + 43_750), None) } else { (Some(837_500), Some(NoCurve::FuseNotRead)) };
+            assert_eq!(uv, curve, "{accepted:?} {reply:?}");
         });
     }
+}
+
+/// The start with a clock that somebody asked for: first the voltage of master, then the PMU's fuse, then the rest of the
+/// rail that this card needs. The boot rail, the parameter, the clock and the voltage of master (0: it asks for none),
+/// whether the PMU gives the fuse, a voltage command that gets no answer; the rail after it, whether the start measured
+/// it, and whether the clock may go to what was asked for.
+#[test]
+fn a_start_raises_the_rail_for_the_card_only_with_the_fuse_of_the_die() {
+    const AUTO: u16 = gv100_p0_boost::AUTO_VBIOS_GPC_NDIV;
+    // The need of fuse 1949, from the table in the core's test of the curve, and the margin.
+    const CARD_1425: u32 = 868_750 + 43_750;
+    const CARD_1290: u32 = 781_250 + 43_750;
+    for (boot_uv, parameter, today, fuse, lost, rail_uv, raised, full) in [
+        (718_750, 190, (190, 837_500), true, None, CARD_1425, true, true),
+        (718_750, 190, (190, 837_500), false, None, 837_500, true, true),
+        // The boot rail carries this clock on every card, so the voltage control is not loaded before.
+        (718_750, 172, (172, 0), true, None, CARD_1290, true, true),
+        (718_750, 172, (172, 0), false, None, 718_750, false, false),
+        // Nobody asks for a clock.
+        (718_750, AUTO, (172, 0), true, None, 718_750, false, false),
+        (693_750, AUTO, (172, 750_000), true, None, 750_000, true, true),
+        // The boot rail is enough for the voltage of master.
+        (850_000, 190, (190, 837_500), true, None, CARD_1425, true, true),
+        (850_000, 190, (190, 837_500), false, None, 850_000, false, false),
+        // The first or the second voltage gets lost: the clock waits for a later try.
+        (718_750, 190, (190, 837_500), true, Some(837_500), 818_750, false, false),
+        (718_750, 190, (190, 837_500), true, Some(CARD_1425), 887_500, true, false),
+        (718_750, 172, (172, 0), true, Some(CARD_1290), 818_750, false, false),
+    ] {
+        runtime_case(boot_uv, |io| {
+            let name = format!("{boot_uv} {parameter} {fuse} {lost:?}");
+            io.state.pmu_vbios.replace(Some(PmuVbios(curve_rom::rom())));
+            io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+            io.registers.fan_source = 0;
+            io.max_limit_uv = 1_050_000;
+            io.set_fault = lost.map(|uv| (uv, SetFault::Silent));
+            if !fuse {
+                io.perf_mode = Some(([0x19, 1], Mode::Fw(2)));
+            }
+            POWER_ACCEPTED.set(Some(Some((1, 1, u32::MAX))));
+            let (mut st, mut volt_raised, mut live) = start_up_to(io, today.1);
+            POWER_ACCEPTED.set(None);
+            let (sets, first) = (io.set_rpcs.len(), (volt_raised, live));
+            // The second step can load the voltage control, which reads the VBIOS.
+            assert!(io.state.pmu_vbios.borrow().is_some(), "{name}");
+            let request = (u32::from(parameter), if parameter == AUTO { 172 } else { parameter });
+            let rail = (&mut volt_raised, &mut live);
+            let ndiv = runtime_startup_card_rail(io, (650_000, 1_050_000), request, today, &mut st, rail);
+            assert_eq!((ndiv, volt_raised, io.live_uv), (today.0, raised, rail_uv), "{name}");
+            let supported = rail_supports_ndiv(volt_raised, live, ndiv, card_volt_uv(io.state, ndiv));
+            assert_eq!(supported, full, "{name}");
+            runtime_startup_drop_vbios(io);
+            assert!(io.state.pmu_vbios.borrow().is_none(), "{name}");
+            if !fuse || parameter == AUTO {
+                // Nothing more than master: no voltage command, and the same state.
+                assert_eq!((io.set_rpcs.len(), (volt_raised, live)), (sets, first), "{name}");
+                assert_eq!(st.pmu_volt_loaded, today.1 != 0, "{name}");
+            }
+            assert_eq!((st.start_volt_missed, st.start_volt_tries != 0), (lost.is_some(), lost.is_some()), "{name}");
+            if io.live_uv != boot_uv {
+                // The unload goes back to the boot rail from the highest voltage that can be set.
+                let pending = st.pending_pmu_volt.unwrap();
+                assert_eq!(pending.target_uv, boot_uv, "{name}");
+                assert_eq!(pending.cur_uv, lost.unwrap_or(rail_uv), "{name}");
+                assert_eq!(io.registers.retained_gv100_pmu_volt(), Some(pending), "{name}");
+            }
+        });
+    }
+}
+
+/// A speed fuse that can't be used, through the start and the governor, with the defaults and a request for 1290 and
+/// 1425 MHz: the clock, the rail and the voltage commands are those of master, one line says why, and no clock gets a
+/// rail from the curve. The numbers of master are from a run of these steps on master 6021742, without
+/// `runtime_startup_card_rail`, which it does not have.
+#[test]
+fn a_fuse_that_can_not_be_used_leaves_the_clock_and_the_rail_of_master() {
+    const AUTO: u16 = gv100_p0_boost::AUTO_VBIOS_GPC_NDIV;
+    // The parameter, the clock that runs, the rail and the voltage commands, on a boot rail of 718.75 mV.
+    let steps: &[u32] = &[743_750, 768_750, 793_750, 818_750, 837_500];
+    let master: [(u16, u16, u32, &[u32]); 3] = [(AUTO, 172, 718_750, &[]), (172, 172, 718_750, &[]), (190, 190, 837_500, steps)];
+    // The limits of a V100's VBIOS, which give the voltage of the start on master.
+    let vf = gv100_pmu_tables::Gv100VbiosVfProfile {
+        boost_gpc_mhz: 1380,
+        base_gpc_mhz: 1290,
+        rated_gpc_mhz: 0,
+        min_gpc_mhz: 135,
+        boost_gpc_ndiv: 184,
+        volt_min_uv: 650_000,
+        volt_max_uv: 1_050_000,
+    };
+    let fuses = [
+        ("blank", (0, 1716, false), NoCurve::FuseNotRead),
+        ("blank, other version", (0, 1716, true), NoCurve::FuseNotRead),
+        ("zero", (57, 0, false), NoCurve::FuseNotRead),
+        ("blank and zero", (0, 0, false), NoCurve::FuseNotRead),
+        ("below the range", (57, 1699, false), NoCurve::FuseOutOfRange),
+        ("above the range", (57, 2201, false), NoCurve::FuseOutOfRange),
+    ];
+    for (name, fuse_row, why) in fuses {
+        for (parameter, clock, rail_uv, sets) in master {
+            runtime_case(718_750, |io| {
+                io.fuse_row = fuse_row;
+                io.state.pmu_vbios.replace(Some(PmuVbios(curve_rom::rom())));
+                io.state.power_req_buf.borrow_mut().resize(gv100_pmu_tables::REQUEST_MAX, 0);
+                io.registers.fan_source = 0;
+                io.max_limit_uv = 1_050_000;
+                ASKED.set(Asked { gpc_ndiv: parameter, ..DEFAULTS });
+                io.registers.set_boot_clocks();
+                let (pwm0, pwm1) = read_vid0_pwm_pair(&mut io.registers);
+                let boot_volt_cap = gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(pwm0, pwm1);
+                let base = effective_v100_p0_gpc_ndiv(parameter.into(), None);
+                let today = compute_startup_gpc_and_volt(base, Some(vf), 0, true, boot_volt_cap, Some((650_000, 1_050_000)));
+                NO_CURVE.take();
+                LOWERED.take();
+                POWER_ACCEPTED.set(Some(Some((1, 1, u32::MAX))));
+                let (mut st, mut raised, mut live) = start_up_to(io, today.1);
+                POWER_ACCEPTED.set(None);
+                let rail = (&mut raised, &mut live);
+                let request = (parameter.into(), base);
+                let ndiv = runtime_startup_card_rail(io, (650_000, 1_050_000), request, today, &mut st, rail);
+                runtime_startup_drop_vbios(io);
+                let supported = rail_supports_ndiv(raised, live, ndiv, card_volt_uv(io.state, ndiv));
+                let regs = &mut io.registers;
+                let step = runtime_startup_p0_boost(regs, ndiv, supported, boot_volt_cap, &mut st, &mut None);
+                let mut run = runtime_after_start(io, st, (raised, live), boot_volt_cap, (ndiv, step.applied), None);
+                seconds(io, &mut run, 10);
+                let got = (io.registers.gpc_ndiv(), io.registers.rail_uv(), io.set_rpcs.clone());
+                assert_eq!(got, (clock, rail_uv, sets.to_vec()), "{name} {parameter}");
+                assert_eq!(NO_CURVE.take(), [why as u32], "{name} {parameter}");
+                assert_eq!(LOWERED.take(), [], "{name} {parameter}");
+                assert_eq!(card_volt_uv(io.state, ndiv), 0, "{name} {parameter}");
+                ASKED.set(DEFAULTS);
+            });
+        }
+    }
+}
+
+/// A fixed `v100_p0_volt_uv` holds `nvidia-smi -lgc 1530,1530` at 1447.5 MHz. The line names that voltage as the limit,
+/// not a PMU that did not confirm a higher one.
+#[test]
+fn the_line_of_a_clock_that_a_fixed_voltage_holds_names_the_limit() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 850_000);
+        ask(|asked| (asked.volt_uv, asked.lock) = (850_000, (GpcClockLock { min_ndiv: 204, max_ndiv: 204 }, 1)));
+        LOWERED.take();
+        seconds(io, &mut run, 10);
+        assert_eq!(io.registers.gpc_ndiv(), 193);
+        // The reason, the clock that runs, the limit and the highest clock within it.
+        assert_eq!(LOWERED.take(), [(0, 1_447_500, 850_000, 1_447_500)]);
+        ask(|asked| *asked = DEFAULTS);
+    });
 }
 
 #[test]
@@ -3706,6 +3981,35 @@ fn a_rail_that_the_start_did_not_raise_is_raised_later() {
     }
 }
 
+/// The start with 1290 MHz as a request, on a card that needs 956.25 mV for it, with a boot rail that is enough for
+/// this clock on other cards. One SET of the start gets no answer, or the PMU refuses it.
+#[test]
+fn a_clock_of_the_boot_rail_gets_the_rail_of_the_card_after_a_lost_command() {
+    for silent in [true, false] {
+        runtime_case(718_750, |io| {
+            ask_card(io, 1700, 172);
+            io.max_limit_uv = 1_050_000;
+            if silent {
+                io.set_fault = Some((768_750, SetFault::Silent));
+            } else {
+                io.fw_on_func = Some((pmu_volt::FUNC_VOLT_SET_VOLTAGE, 1));
+                io.set_lands = Some((718_750, 160));
+            }
+            let (mut st, raised, mut live) = start_up_to(io, 956_250);
+            assert_eq!((raised, st.start_volt_tries), (false, START_VOLT_TRIES), "{silent}");
+            if silent {
+                assert_eq!(retry_at(io, 0, &mut st, &mut live), (false, 0));
+                io.set_fault = None;
+                io.enqueue_reply(io.posts.last().unwrap().seq);
+            }
+            (io.fw_on_func, io.set_lands) = (None, None);
+            assert!(retry_at(io, 100 * S, &mut st, &mut live).0, "{silent}");
+            assert_eq!((io.live_uv, live), (956_250, Some(956_250)), "{silent}");
+            assert_eq!(st.pending_pmu_volt.unwrap().target_uv, 718_750, "{silent}");
+        });
+    }
+}
+
 #[test]
 fn a_start_that_sent_no_raise_or_raised_the_rail_is_not_tried_again() {
     // A record of an earlier open, and the first reading of this start fails its check: nothing was sent.
@@ -3828,6 +4132,12 @@ fn started(io: &mut PmuIo<'_, '_>, target_uv: u32) -> Runtime {
     started_with(io, target_uv, None)
 }
 
+/// The same with a value of `v100_p0_gpc_ndiv` for 1290 MHz.
+fn started_with_parameter(io: &mut PmuIo<'_, '_>, target_uv: u32, parameter: u16) -> Runtime {
+    ASKED.set(Asked { gpc_ndiv: parameter, ..DEFAULTS });
+    started_as_asked(io, target_uv, None)
+}
+
 fn started_with(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<(u32, u8)>) -> Runtime {
     ASKED.set(DEFAULTS);
     started_as_asked(io, target_uv, ina3221_loc)
@@ -3840,11 +4150,24 @@ fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<
     let (pwm0, pwm1) = read_vid0_pwm_pair(&mut io.registers);
     let boot_volt_cap = gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(pwm0, pwm1);
     let (mut p0_state, volt_raised, live_volt_uv) = start_up_to(io, target_uv);
+    runtime_startup_drop_vbios(io);
     let ndiv = 172;
     let start_ndiv = startup_gpc_within_power_cap(io, ina3221_loc.is_some(), ndiv);
-    let supported = rail_supports_ndiv(volt_raised, live_volt_uv, start_ndiv);
+    let supported = rail_supports_ndiv(volt_raised, live_volt_uv, start_ndiv, card_volt_uv(io.state, start_ndiv));
     let regs = &mut io.registers;
     let step = runtime_startup_p0_boost(regs, start_ndiv, supported, boot_volt_cap, &mut p0_state, &mut None);
+    runtime_after_start(io, p0_state, (volt_raised, live_volt_uv), boot_volt_cap, (ndiv, step.applied), ina3221_loc)
+}
+
+/// The state of the governor after a start that asked for `ndiv` and set `applied`.
+fn runtime_after_start(
+    io: &mut PmuIo<'_, '_>,
+    p0_state: RuntimeP0State,
+    (volt_raised, live_volt_uv): (bool, Option<u32>),
+    boot_volt_cap: u16,
+    (ndiv, applied): (u16, u16),
+    ina3221_loc: Option<(u32, u8)>,
+) -> Runtime {
     SHORT_WAIT.set(false);
     let mut tick_aux = TickAux {
         tick_pace: Default::default(),
@@ -3852,7 +4175,7 @@ fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<
         wake_pending: false,
         wake_fallback_cap: u16::MAX,
         pending_idle_volt_ndiv: 0,
-        last_target_gpc: step.applied,
+        last_target_gpc: applied,
         last_req_gpc: ndiv,
         pending_idle_volt_uv: 0,
         live_mclk_khz: 0,
@@ -3861,12 +4184,12 @@ fn started_as_asked(io: &mut PmuIo<'_, '_>, target_uv: u32, ina3221_loc: Option<
         last_hw_util: None,
         saved_idle_pcie_gen: None,
         idle_gov: pmu_pmgr::IdlePstateGovernor::new(),
-        power_cap_gov: nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(300_000, 74, step.applied),
+        power_cap_gov: nv_rs_core::gpu::thermal_power::PowerCapGovernor::new(300_000, 74, applied),
         live_volt_uv,
-        applied_gpc_ndiv: step.applied,
+        applied_gpc_ndiv: applied,
         pending_volt_drop_uv: None,
     };
-    seed_power_cap_gov(io, ina3221_loc.is_some(), &mut tick_aux.power_cap_gov, step.applied);
+    seed_power_cap_gov(io, ina3221_loc.is_some(), &mut tick_aux.power_cap_gov, applied);
     Runtime { p0_state, tick_aux, volt_raised, boot_volt_cap, ina3221_loc }
 }
 
@@ -3897,6 +4220,20 @@ fn unload(io: &mut PmuIo<'_, '_>, run: &Runtime) {
     let RuntimeP0State { restore, baseline, touched, pending_pmu_volt, pmu_volt_loaded, .. } = &run.p0_state;
     let (restore, baseline) = (restore.as_ref(), baseline.as_ref());
     teardown_gv100_p0_and_volt(io, restore, baseline, *touched, pending_pmu_volt.as_ref(), *pmu_volt_loaded);
+}
+
+/// The speed fuse of a card with its own curve, `v100_p0_gpc_ndiv`, and the rail that 1290 MHz then needs: the automatic
+/// clock, and a request on a slow die (912.5 mV by its curve, and the margin).
+const CARDS: [(Option<u32>, u16, u32); 2] = [(None, DEFAULTS.gpc_ndiv, 750_000), (Some(1700), 172, 956_250)];
+
+/// `started_with_parameter` on one of `CARDS`.
+fn started_on(io: &mut PmuIo<'_, '_>, (speed, parameter, rail_uv): (Option<u32>, u16, u32)) -> Runtime {
+    if let Some(speed) = speed {
+        ask_card(io, speed, parameter);
+        assert_eq!(card_volt_uv(io.state, 172), rail_uv);
+        io.max_limit_uv = 1_050_000;
+    }
+    started_with_parameter(io, rail_uv, parameter)
 }
 
 type Writer = (&'static str, fn(&mut PmuIo<'_, '_>, &mut Runtime));
@@ -3972,6 +4309,39 @@ const WRITERS: [Writer; 8] = [
     }),
 ];
 
+/// The PMU gives the power but refuses each voltage reading, so the rail is not known. The way back up needs it. The driver
+/// does not make the step to the clock that runs again in each of the five ticks of a second.
+#[test]
+fn a_pmu_that_refuses_gets_no_clock_step_in_every_tick() {
+    for card in CARDS {
+        runtime_case(693_750, |io| {
+            let mut run = started_on(io, card);
+            seconds(io, &mut run, 2);
+            assert_eq!((run.volt_raised, run.boot_volt_cap, io.registers.gpc_ndiv()), (true, 148, 172), "{card:?}");
+            // The power limit lowers the clock.
+            io.copy_out_power = vec![(0, 400_000)];
+            while io.registers.gpc_ndiv() > 148 {
+                tick_once(io, &mut run);
+            }
+            io.copy_out_power = vec![(0, 100_000)];
+            io.fw_on_func = Some((pmu_volt::FUNC_VOLT_RAIL_GET_VOLTAGE, 1));
+            run.tick_aux.live_volt_uv = None;
+            seconds(io, &mut run, 5);
+            assert_eq!(io.registers.gpc_ndiv(), 148, "{card:?}");
+            io.registers.gpc_writes.clear();
+            io.registers.rail_pwm_writes = 0;
+            seconds(io, &mut run, 60);
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.gpc_writes.len()), (148, 0), "{card:?}");
+            // At most one step a second.
+            assert!(io.registers.rail_pwm_writes <= 60, "{card:?}: {} steps", io.registers.rail_pwm_writes);
+            // A reading that works again brings both back.
+            io.fw_on_func = None;
+            seconds(io, &mut run, 40);
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (172, card.2), "{card:?}");
+        });
+    }
+}
+
 /// The PMU acknowledges each SET of the raise, but the rail stays at a voltage in between. The clock stays at the cap
 /// of the boot rail in each writer, and goes up only after the rail was measured high enough.
 #[test]
@@ -3982,16 +4352,18 @@ fn no_writer_sets_a_clock_that_the_measured_rail_does_not_carry() {
         (693_750, 148, 743_750),
         (668_750, 124, 718_750),
     ] {
-        for ((writer, act), power_limit_mw) in WRITERS.into_iter().flat_map(|writer| [(writer, 300_000), (writer, 0)]) {
+        let cases = CARDS.into_iter().flat_map(|card| WRITERS.map(|writer| (card, writer)));
+        for ((card, (writer, act)), power_limit_mw) in cases.flat_map(|case| [(case, 300_000), (case, 0)]) {
+            let (_, parameter, rail_uv) = card;
             if power_limit_mw == 0 && writer.starts_with("power limit") {
                 continue;
             }
             runtime_case(boot_uv, |io| {
                 io.set_lands = Some((left_uv, 160));
-                let mut run = started(io, 750_000);
+                let mut run = started_on(io, card);
                 // Without a power limit its ceiling, which starts at the boot clock, does not hide a missing check.
                 ask(|asked| asked.power_limit_mw = power_limit_mw);
-                let name = format!("{writer}, boot {boot_uv}, left at {left_uv}, limit {power_limit_mw}");
+                let name = format!("{writer}, boot {boot_uv}, left at {left_uv}, limit {power_limit_mw}, {card:?}");
                 assert_eq!((run.boot_volt_cap, run.volt_raised, io.registers.gpc_ndiv()), (cap, false, cap), "{name}");
                 seconds(io, &mut run, 1);
                 io.registers.gpc_writes.clear();
@@ -4004,14 +4376,18 @@ fn no_writer_sets_a_clock_that_the_measured_rail_does_not_carry() {
                 if !io.state.transport.borrow().has_failed() {
                     // The PMU does what it acknowledges.
                     io.set_lands = None;
-                    ask(|asked| *asked = Asked { lock: (GpcClockLock::UNLOCKED, 9), ..DEFAULTS });
+                    ask(|asked| *asked = Asked {
+                        gpc_ndiv: parameter,
+                        lock: (GpcClockLock::UNLOCKED, 9),
+                        ..DEFAULTS
+                    });
                     io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 50);
                     io.copy_out_power = vec![(0, 100_000)];
                     seconds(io, &mut run, 70);
                     assert!(run.volt_raised, "{name}");
-                    assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (172, 750_000), "{name}");
+                    assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (172, rail_uv), "{name}");
                     for (ndiv, uv) in &io.registers.gpc_writes {
-                        assert!(*ndiv <= cap || *uv >= 750_000, "{name}: {ndiv} at {uv}");
+                        assert!(*ndiv <= cap || *uv >= rail_uv, "{name}: {ndiv} at {uv}");
                     }
                 }
                 // The unload writes the boot clocks.
@@ -4030,11 +4406,11 @@ fn no_writer_sets_a_clock_that_the_measured_rail_does_not_carry() {
 fn all_pmu_waits_of_a_tick_share_one_budget_after_a_missed_raise() {
     let mut longest = (0, 0, 0);
     let mut kept_reading = false;
-    for reply_ms in [1, 90, 400] {
+    for (card, reply_ms) in CARDS.into_iter().flat_map(|card| [1, 90, 400].map(|reply_ms| (card, reply_ms))) {
         for answered in 0..60 {
             runtime_case(693_750, |io| {
                 io.set_lands = Some((718_750, 160));
-                let mut run = started(io, 750_000);
+                let mut run = started_on(io, card);
                 io.set_lands = None;
                 io.copy_out_power = vec![(0, 100_000)];
                 io.reply_ns = Some(reply_ms * 1_000_000);
@@ -4283,6 +4659,33 @@ fn a_lowered_power_cap_waits_for_work() {
         for b in [0xbadf_1100, 108_000_000] { io.registers.clocks.insert(GR_BUSY, b); tick_once(io, &mut run); assert_eq!(io.registers.gpc_ndiv(), 168); }
         ask(|a| a.gpu_pct = 100); assert_eq!([0; 3].map(|_| { tick_once(io, &mut run); io.registers.gpc_ndiv() }), [170, 172, 172]);
     });
+}
+
+/// The load is over and its power cap waits for work (SD-186). No clock reason is shown then, and the log must not name the
+/// rail for the clock that somebody asked for: with a minimum of `nvidia-smi -lgc`, and with `v100_p0_gpc_ndiv`.
+#[test]
+fn a_power_cap_that_waits_at_idle_is_not_reported_as_a_rail_fault() {
+    for by_range in [true, false] {
+        runtime_case(693_750, |io| {
+            let mut run = started(io, 750_000);
+            LOWERED.take();
+            io.copy_out_power = vec![(0, 100_000)];
+            ask(|asked| if by_range {
+                asked.lock = (GpcClockLock { min_ndiv: 180, max_ndiv: 180 }, 1);
+            } else {
+                asked.gpc_ndiv = 180;
+            });
+            seconds(io, &mut run, 3);
+            assert_eq!(io.registers.gpc_ndiv(), 180, "{by_range}");
+            io.copy_out_power = vec![(0, 340_000)];
+            for _ in 0..3 { tick_once(io, &mut run); }
+            io.copy_out_power = vec![(0, 60_000)];
+            ask(|asked| asked.gpu_pct = 0);
+            seconds(io, &mut run, 20);
+            assert!(run.tick_aux.power_cap_gov.ceiling(300_000) < 172, "{by_range}");
+            assert_eq!(LOWERED.take(), [], "{by_range}");
+        });
+    }
 }
 
 /// A voltage request gets no answer. Until the late reply the real tick keeps the clock at the floor.
@@ -4794,6 +5197,67 @@ fn a_failed_power_reading_keeps_the_ceiling_of_a_board_without_input_limits() {
     });
 }
 
+/// A request changes the clock and its rail on a card with its own curve, and in the same moment the power readings end:
+/// each one fails, the PMU is not asked any more, or it stops to answer after some commands, also in the middle of a
+/// voltage raise. The kept ceiling holds the clock and the rail (SD-186, SD-2872). When the readings are back, late replies
+/// included, the request gets both.
+#[test]
+fn a_request_without_a_power_reading_raises_neither_the_clock_nor_the_rail_of_the_card() {
+    let losses = [Err("failed"), Err("not asked")].into_iter().chain((0..9).map(Ok));
+    let requests = [(172u16, 190u16), (190, 172), (172, 172)];
+    for (loss, (from, to), load_mw) in losses.flat_map(|loss| {
+        requests.into_iter().flat_map(move |request| [320_000, 100_000].map(|load_mw| (loss, request, load_mw)))
+    }) {
+        runtime_case(693_750, |io| {
+            let name = format!("{loss:?}, {from} to {to}, {load_mw} mW");
+            ask_card(io, 1900, from);
+            io.max_limit_uv = 1_050_000;
+            let from_uv = card_volt_uv(io.state, from);
+            let mut run = started_with_parameter(io, from_uv, from);
+            io.copy_out_power = vec![(0, 100_000)];
+            seconds(io, &mut run, 20);
+            assert_eq!((io.registers.gpc_ndiv(), io.registers.rail_uv()), (from, from_uv), "{name}");
+            // Above the limit of 300 W the readings have lowered both, below it they have not.
+            io.copy_out_power = vec![(0, load_mw)];
+            seconds(io, &mut run, 1);
+            let (held, held_uv) = (io.registers.gpc_ndiv(), io.registers.rail_uv());
+            assert_eq!(held < from && held_uv < from_uv, load_mw == 320_000, "{name}");
+            let asked_before = io.posts.len();
+            match loss {
+                Err("failed") => io.copy_out_read_fails = Some(0),
+                Err(_) => *io.state.status_shape.borrow_mut() = None,
+                Ok(answered) => io.silent_after = Some(asked_before + answered),
+            }
+            ask(|asked| asked.gpc_ndiv = to);
+            io.registers.gpc_writes.clear();
+            // An answered reading below the limit still raises the clock by 6 steps, once in these cases.
+            let max = if load_mw == 100_000 && loss.is_ok_and(|answered| answered > 0) { held + 6 } else { held };
+            let max_uv = held_uv.max(card_volt_uv(io.state, max));
+            for _ in 0..5 * 40 {
+                tick_once(io, &mut run);
+                assert!(io.registers.rail_uv() <= max_uv, "{name}: {}", io.registers.rail_uv());
+            }
+            no_write_above(io, max);
+            (io.copy_out_read_fails, io.silent_after, io.copy_out_power) = (None, None, vec![(0, 100_000)]);
+            io.state.status_shape.borrow_mut().get_or_insert((0x1, 1));
+            if loss.is_ok() {
+                let late: Vec<_> = io.posts[asked_before..].iter().map(|post| post.seq).collect();
+                for seq in late {
+                    io.enqueue_reply(seq);
+                }
+            }
+            seconds(io, &mut run, 70);
+            let got = (io.registers.gpc_ndiv(), io.registers.rail_uv());
+            assert_eq!(got, (to, card_volt_uv(io.state, to)), "{name}");
+            // While the rail is not known, the cap of the boot rail holds, as on every card (SD-2872).
+            for (ndiv, uv) in &io.registers.gpc_writes {
+                let safe = *ndiv <= run.boot_volt_cap || *uv >= card_volt_uv(io.state, *ndiv);
+                assert!(safe, "{name}: {ndiv} at {uv}");
+            }
+        });
+    }
+}
+
 /// A limit set below the default (`nvidia-smi -pl`): without a reading the clock is the lower of the kept cap and the
 /// estimate from the limit, 74 + 98 * (limit - 100 W) / 200 W. It never goes above the kept cap. A board that never had
 /// a reading follows the estimate alone.
@@ -5245,6 +5709,32 @@ fn runtime_ensure_drops_cached_credit_when_prior_set_retires_before_status_timeo
         assert_eq!((io.posts.len(), io.voltage_gets), (2, 0));
         assert_eq!(io.set_rpcs, [775_000]);
     });
+}
+
+#[test]
+fn runtime_ensure_raises_the_rail_to_the_need_of_the_card() {
+    // The voltage of the clock on every card, and with the curve of a fast, a middle and the slowest die, from the table in
+    // the core's test of the curve and the margin. The slowest die can't run 1425 MHz within the limit.
+    for (ndiv, every, cards) in [
+        (172, 750_000, [Some(725_000 + 43_750), Some(781_250 + 43_750), Some(912_500 + 43_750)]),
+        (190, 837_500, [Some(806_250 + 43_750), Some(868_750 + 43_750), None]),
+    ] {
+        let cards = [2200, 1949, 1700].map(Some).into_iter().zip(cards);
+        for (speed, reached) in cards.chain([(None, Some(every))]) {
+            runtime_case(718_750, |io| {
+                if let Some(speed) = speed {
+                    ask_card(io, speed, ndiv);
+                }
+                io.max_limit_uv = 1_050_000;
+                let (state, mut cached) = (io.state, Some(718_750));
+                let asked = u64::from(ndiv);
+                let bounds = (650_000 << 32) | 1_050_000;
+                let ok = runtime_pmu_volt_ensure_for_ndiv(io, state, bounds, asked, &mut None, &mut cached);
+                assert_eq!((ok, io.live_uv), (reached.is_some(), reached.unwrap_or(718_750)), "{ndiv} {speed:?}");
+                assert_eq!(cached, Some(io.live_uv), "{ndiv} {speed:?}");
+            });
+        }
+    }
 }
 
 #[test]
