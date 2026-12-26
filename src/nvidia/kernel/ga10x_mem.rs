@@ -2691,15 +2691,18 @@ impl Ga10xMem {
         self.vas_pages.iter().any(|e| e.root == root && e.l2_stale)
     }
 
+    /// A zeroed 4 KiB page table from [`Self::pt_window`] while that has a free page, else from the rest of the area.
+    #[inline(never)]
+    fn alloc_table_page(&mut self) -> Option<u64> {
+        self.alloc_pt().or_else(|| self.alloc(0x1000, 0x1000))
+    }
+
     /// A zeroed table for `root`, recorded in its list. It comes from [`Self::pt_window`] while that has a free page,
     /// else from the rest of the area: on a card whose BAR1 does not reach the area, a table outside the window is
     /// read and written through the BAR0 window, which costs several register accesses for each entry.
     #[inline(never)]
     fn alloc_vas_page(&mut self, root: u64) -> Option<u64> {
-        let p = match self.alloc_pt() {
-            Some(p) => p,
-            None => self.alloc(0x1000, 0x1000)?,
-        };
+        let p = self.alloc_table_page()?;
         self.record_or_free_vas_page(root, p).ok()
     }
 
@@ -2906,11 +2909,30 @@ impl Ga10xMem {
         Ok(small_pt)
     }
 
+    /// Flushes PTE writes to a newly populated Big-PT, registers it under `root`, and publishes
+    /// its PDE in `pd0 + slot_off`, freeing `big_pt` on any error before publication.
+    #[inline(never)]
+    fn publish_new_big_pt(
+        &mut self,
+        root: u64,
+        pd0: u64,
+        slot_off: u64,
+        big_pt: u64,
+    ) -> Result<u64, i32> {
+        if let Err(e) = self.flush_pt_writes() {
+            self.free(big_pt, 0x1000);
+            return Err(e);
+        }
+        let big_pt = self.record_or_free_vas_page(root, big_pt)?;
+        self.wr64(pd0 + slot_off, pde_vid(big_pt));
+        Ok(big_pt)
+    }
+
     /// Demotes an active 2 MiB PD0 leaf PTE at `pd0 + slot_off` into a 64 KiB Big-PT at `pd0 + slot_off`.
     #[inline(never)]
     fn demote_2m_to_64k(&mut self, root: u64, pd0: u64, slot_off: u64) -> Result<u64, i32> {
         let low = self.rd64(pd0 + slot_off);
-        let big_pt = self.alloc(0x1000, 0x1000).ok_or(ENOMEM)?;
+        let big_pt = self.alloc_table_page().ok_or(ENOMEM)?;
         if (low & 1) != 0 {
             let base_pa = ((low >> 8) & ((1 << 46) - 1)) << 12;
             let flags = low & !0x003f_ffff_ffff_ff00u64;
@@ -2919,9 +2941,7 @@ impl Ga10xMem {
                 return Err(e);
             }
         }
-        let big_pt = self.record_or_free_vas_page(root, big_pt)?;
-        self.wr64(pd0 + slot_off, pde_vid(big_pt));
-        Ok(big_pt)
+        self.publish_new_big_pt(root, pd0, slot_off, big_pt)
     }
 
     /// Demotes one valid 64 KiB Big-PT entry (`big_idx` in `0..32`) into 16 × 4 KiB Small-PT entries.
@@ -3240,21 +3260,37 @@ impl Ga10xMem {
             if (pt_idx & 0xf) == 0 && slot_rem >= 16 && (cur_pa & 0xffff) == 0 {
                 let n_big = slot_rem >> 4;
                 let big_idx = pt_idx >> 4;
+                let mut new_big_pt = 0u64;
                 let big_pt = if (low & 1) != 0 {
                     self.demote_2m_to_64k(root, pd0, slot_off)
                         .map_err(|e| (e, done))?
                 } else if (low >> 1) & 3 != 0 {
                     ((low >> 8) & ((1 << 46) - 1)) << 12
                 } else {
-                    let p = self.alloc_vas_page(root).ok_or((ENOMEM, done))?;
-                    if low == SPARSE_PDE && high == 0 {
-                        self.fill_ptes(p, 0, 32, SPARSE_PTE);
+                    let p = self.alloc_table_page().ok_or((ENOMEM, done))?;
+                    if low == SPARSE_PDE && high == 0 && n_big < 32 {
+                        if let Err(e) = self.write_vram_ptes(p, 0, 0, 0, SPARSE_PTE, 32) {
+                            self.free(p, 0x1000);
+                            return Err((e, done));
+                        }
                     }
-                    self.wr64(pd0 + slot_off, pde_vid(p));
+                    new_big_pt = p;
                     p
                 };
-                self.write_vram_ptes(big_pt, big_idx, cur_pa, 0x1_0000, flags, n_big)
-                    .map_err(|e| (e, done))?;
+                if let Err(e) =
+                    self.write_vram_ptes(big_pt, big_idx, cur_pa, 0x1_0000, flags, n_big)
+                {
+                    if new_big_pt != 0 {
+                        self.free(new_big_pt, 0x1000);
+                    }
+                    return Err((e, done));
+                }
+                if new_big_pt != 0 {
+                    // Publish the populated Big-PT only after its PTEs are written and flushed,
+                    // preventing concurrent walkers from observing transient sparse/zero entries.
+                    self.publish_new_big_pt(root, pd0, slot_off, new_big_pt)
+                        .map_err(|e| (e, done))?;
+                }
                 if (high >> 1) & 3 != 0 {
                     let small_pt = ((high >> 8) & ((1 << 46) - 1)) << 12;
                     self.zero_ptes(small_pt, pt_idx, n_big * 16);
@@ -4259,6 +4295,8 @@ mod tests {
         fn fixture_gsp_regs(on: bool);
         /// Whether the fixture's register at `offset` was read or written since the window was last switched on.
         fn fixture_gsp_reg_touched(offset: u64) -> bool;
+        fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
+        fn fixture_bar1_read_fails(rc: i32);
     }
 
     /// A 64 KiB area at 16 MiB (16 pages, one bitmap word, 8 KiB headroom) with nothing lent.
@@ -5599,10 +5637,6 @@ mod tests {
 
     #[test]
     fn a_page_table_flush_whose_read_fails_fails_and_owes_the_read() {
-        unsafe extern "C" {
-            fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
-            fn fixture_bar1_read_fails(rc: i32);
-        }
         // SAFETY: a fixture switch without arguments; the kernel-unit tests run on one thread.
         unsafe { fixture_gsp_regs(true) };
         // SAFETY: an all-zero Ga10xMem is valid (no area, no BAR1 window, null register handle the fixture serves).
@@ -5627,5 +5661,116 @@ mod tests {
         mem.flush_pt_writes().unwrap();
         // SAFETY: a fixture switch without arguments.
         unsafe { fixture_gsp_regs(false) };
+    }
+
+    #[test]
+    fn big_pt_ptes_are_written_and_flushed_before_pd0_pde_publish_v2() {
+        with_v2_vram_space(|mem, root, floor| {
+            let base = 0x1_0000_0000u64;
+            // Seed PD3 -> PD2 -> PD1 -> PD0 using slot 0 so subsequent mappings only touch PD0 and Big-PT.
+            mem.map4k(root, base, 0x2000_0000, false).unwrap();
+            let pd0 = mem.find_pd0(root, base).unwrap();
+            let first = mem.rd64(floor) as u32;
+
+            // 1. Empty PD0 slot: Big-PT PTE write and BAR1 drain flush must precede PD0 PDE publication.
+            let va1 = base + (1 << 21);
+            let slot1 = pd0 + 16;
+            // SAFETY: fixture reset without arguments; tests run single-threaded.
+            unsafe { fixture_gsp_regs(true) };
+            mem.map4k_range_vram_flags_tracked(root, va1, 0x2010_0000, 16, 6, false, false)
+                .unwrap();
+            let accesses = fixture_log::accesses();
+            let big1 = mem.pde_target(mem.rd64(slot1)).expect("slot 1 Big-PT");
+            assert_eq!(
+                accesses,
+                [
+                    (b'R', slot1 - floor, 0),
+                    (b'R', slot1 + 8 - floor, 0),
+                    (b'F', big1 - floor, 1024),
+                    (b'P', big1 - floor, 1),
+                    (b'R', 0, first),
+                    (b'Q', slot1 - floor, pde_vid(big1) as u32),
+                ]
+            );
+            assert_eq!(mem.rd64(big1), (0x2010_0000u64 >> 4) | 1 | (6u64 << 56));
+
+            // 2. Sparse PD0 slot: sparse prefill + valid 64 KiB PTE write + drain flush precede PD0 PDE publish.
+            let va2 = base + (2 << 21);
+            let slot2 = pd0 + 32;
+            mem.sparsify_range(root, va2, 0x20_0000).unwrap();
+            assert_eq!(mem.rd64(slot2), SPARSE_PDE);
+            // SAFETY: fixture reset without arguments; tests run single-threaded.
+            unsafe { fixture_gsp_regs(true) };
+            mem.map4k_range_vram_flags_tracked(
+                root,
+                va2 + 0x2_0000,
+                0x2020_0000,
+                16,
+                6,
+                false,
+                false,
+            )
+            .unwrap();
+            let accesses = fixture_log::accesses();
+            let big2 = mem.pde_target(mem.rd64(slot2)).expect("slot 2 Big-PT");
+            assert_eq!(
+                accesses,
+                [
+                    (b'R', slot2 - floor, SPARSE_PDE as u32),
+                    (b'R', slot2 + 8 - floor, 0),
+                    (b'F', big2 - floor, 1024),
+                    (b'P', big2 - floor, 32),
+                    (b'P', big2 + 16 - floor, 1),
+                    (b'R', 0, first),
+                    (b'Q', slot2 - floor, pde_vid(big2) as u32),
+                ]
+            );
+            assert_eq!(mem.rd64(big2 + 16), (0x2020_0000u64 >> 4) | 1 | (6u64 << 56));
+            assert_eq!(mem.rd64(big2), SPARSE_PTE);
+
+            // 3. 2 MiB -> 64 KiB demotion: 32 demoted PTEs + drain flush precede PD0 PDE replacement.
+            let va3 = base + (3 << 21);
+            let slot3 = pd0 + 48;
+            mem.map4k_range_vram(root, va3, 0x2040_0000, 512, 0).unwrap();
+            let leaf3 = mem.rd64(slot3);
+            assert_ne!(leaf3 & 1, 0);
+            // SAFETY: fixture reset without arguments; tests run single-threaded.
+            unsafe { fixture_gsp_regs(true) };
+            mem.map4k_range_vram(root, va3 + 0x1_0000, 0x2080_0000, 16, 0)
+                .unwrap();
+            let accesses = fixture_log::accesses();
+            let big3 = mem.pde_target(mem.rd64(slot3)).expect("slot 3 Big-PT");
+            assert_eq!(
+                accesses,
+                [
+                    (b'R', slot3 - floor, leaf3 as u32),
+                    (b'R', slot3 + 8 - floor, 0),
+                    (b'R', slot3 - floor, leaf3 as u32),
+                    (b'F', big3 - floor, 1024),
+                    (b'P', big3 - floor, 32),
+                    (b'R', 0, first),
+                    (b'Q', slot3 - floor, pde_vid(big3) as u32),
+                    (b'P', big3 + 8 - floor, 1),
+                ]
+            );
+            assert_eq!(mem.rd64(big3), (0x2040_0000u64 >> 4) | 1);
+            assert_eq!(mem.rd64(big3 + 8), (0x2080_0000u64 >> 4) | 1);
+
+            // 4. Flush error fails closed: Big-PT is freed, untracked, and PD0 slot remains zero.
+            let va4 = base + (4 << 21);
+            let slot4 = pd0 + 64;
+            let used_before = mem.int_used;
+            let pages_before = mem.test_vas_page_count(root);
+            mem.try_window(0x1234_0000).unwrap();
+            // SAFETY: fixture switch with plain arguments; tests run single-threaded.
+            unsafe { fixture_gsp_read_fails_once(u64::from(PRAMIN), -19) };
+            assert_eq!(
+                mem.map4k_range_vram_flags_tracked(root, va4, 0x20a0_0000, 16, 6, false, false),
+                Err((-19, 0))
+            );
+            assert_eq!(mem.rd64(slot4), 0, "PD0 slot must stay unpublished on flush error");
+            assert_eq!(mem.int_used, used_before, "new Big-PT page must be freed on flush error");
+            assert_eq!(mem.test_vas_page_count(root), pages_before);
+        });
     }
 }
