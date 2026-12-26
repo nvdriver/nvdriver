@@ -14929,6 +14929,47 @@ fn refuse_modeset_reserved_handle(node: &Node, escape: u32, top: &mut [u8]) -> b
     node.refuse_forward_onto_reservation(escape, top, 0x9010)
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn refuse_gsp_userpages_map_dma(node: &Node, owner: u64, escape: u32, top: &mut [u8]) -> bool {
+    if escape != 0x57 || top.len() < 60 {
+        return false;
+    }
+    let h_client = nv_rs_core::le::idx::u32(top, 0);
+    let h_mem = nv_rs_core::le::idx::u32(top, 12);
+    if let Some(m) = node.classes.memory.find(h_client, h_mem) {
+        if node.server.client_owner(h_client) == Some(owner)
+            && matches!(
+                m.backing,
+                nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+            )
+            && crate::gsp_bringup::has_session_for(m.gpu)
+        {
+            nv_rs_core::le::idx::put_u32(top, 0x38, 0x56);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn is_local_userpages_mem_free(node: &Node, escape: u32, top: &[u8]) -> bool {
+    escape == 0x29
+        && top.len() >= 12
+        && node
+            .classes
+            .memory
+            .find(
+                nv_rs_core::le::idx::u32(top, 0),
+                nv_rs_core::le::idx::u32(top, 8),
+            )
+            .is_some_and(|m| {
+                matches!(
+                    m.backing,
+                    nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                )
+            })
+}
+
 /// Frees a [`reserve_modeset_object`] reservation from the RM namespace (no GSP-RM side).
 /// Caller holds `nv_rs_rmapi_lock`.
 pub(crate) unsafe fn release_modeset_object(client: u32, handle: u32) -> u32 {
@@ -15249,37 +15290,10 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     return;
                 }
             }
-            if escape == 0x57 && top.len() >= 60 {
-                let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
-                let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
-                if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
-                    if (&*node).server.client_owner(h_client) == Some(MODESET_OWNER)
-                        && matches!(
-                            m.backing,
-                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
-                        )
-                        && crate::gsp_bringup::has_session_for(m.gpu)
-                    {
-                        top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
-                        return;
-                    }
-                }
+            if refuse_gsp_userpages_map_dma(&*node, MODESET_OWNER, escape, top) {
+                return;
             }
-            let local_mem_free = escape == 0x29
-                && top.len() >= 12
-                && (&*node)
-                    .classes
-                    .memory
-                    .find(
-                        u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
-                        u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
-                    )
-                    .is_some_and(|m| {
-                        matches!(
-                            m.backing,
-                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
-                        )
-                    });
+            let local_mem_free = is_local_userpages_mem_free(&*node, escape, top);
             let host_watchdog_ctrl = escape == 0x2a
                 && top.len() >= 12
                 && crate::gsp_route::is_host_watchdog_control(nv_rs_core::le::idx::u32(top, 8));
@@ -15873,37 +15887,10 @@ unsafe fn execute(
             // Turing–Blackwell live GSP-RM RPC forwarding (`ALLOC`/`CONTROL`/`FREE`/`DUP_OBJECT`/`MAP_MEMORY_DMA`),
             // routed strictly per-GPU so mixed Pre-GSP (GV100) + GSP-RM (Turing–Blackwell) hosts
             // never misroute Pre-GSP escapes into a GSP-RM session (#127).
-            if escape == 0x57 && top.len() >= 60 {
-                let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
-                let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
-                if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
-                    if (&*node).server.client_owner(h_client) == Some(owner)
-                        && matches!(
-                            m.backing,
-                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
-                        )
-                        && crate::gsp_bringup::has_session_for(m.gpu)
-                    {
-                        top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
-                        return 0;
-                    }
-                }
+            if refuse_gsp_userpages_map_dma(&*node, owner, escape, top) {
+                return 0;
             }
-            let local_mem_free = escape == 0x29
-                && top.len() >= 12
-                && (&*node)
-                    .classes
-                    .memory
-                    .find(
-                        u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
-                        u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
-                    )
-                    .is_some_and(|m| {
-                        matches!(
-                            m.backing,
-                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
-                        )
-                    });
+            let local_mem_free = is_local_userpages_mem_free(&*node, escape, top);
             let host_watchdog_ctrl = escape == 0x2a
                 && top.len() >= 12
                 && crate::gsp_route::is_host_watchdog_control(nv_rs_core::le::idx::u32(top, 8));
