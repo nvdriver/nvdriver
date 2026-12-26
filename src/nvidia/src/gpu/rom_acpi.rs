@@ -416,4 +416,86 @@ mod tests {
             assert_eq!(memory.requests.len() > 1, c.out_changed, "case{index}");
         }
     }
+
+    struct SplitBuffer {
+        read: Vec<u8>,
+        write: Vec<u8>,
+    }
+    impl AsRef<[u8]> for SplitBuffer {
+        fn as_ref(&self) -> &[u8] {
+            &self.read
+        }
+    }
+    impl AsMut<[u8]> for SplitBuffer {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.write
+        }
+    }
+    struct MismatchedStorage {
+        write_len: usize,
+        requests: Vec<usize>,
+        freed: usize,
+    }
+    impl Storage for MismatchedStorage {
+        type Buffer = SplitBuffer;
+        fn allocate(&mut self, size: usize) -> Result<SplitBuffer, NvStatus> {
+            self.requests.push(size);
+            Ok(SplitBuffer {
+                read: vec![0; size],
+                write: vec![0; self.write_len],
+            })
+        }
+        fn free(&mut self, _: SplitBuffer) {
+            self.freed += 1;
+        }
+    }
+
+    #[test]
+    fn allocation_rejects_mismatched_mutable_view_and_frees_once() {
+        for write_len in [511usize, 513] {
+            let mut storage = MismatchedStorage {
+                write_len,
+                requests: Vec::new(),
+                freed: 0,
+            };
+            assert_eq!(allocation(&mut storage, 512).err(), Some(Error::Storage));
+            assert_eq!(storage.requests, [512]);
+            assert_eq!(storage.freed, 1);
+
+            let mut storage = MismatchedStorage {
+                write_len,
+                requests: Vec::new(),
+                freed: 0,
+            };
+            let mut output = Some(SplitBuffer {
+                read: vec![0xaa; 512],
+                write: vec![0xaa; 512],
+            });
+            let mut declared = 256;
+            let mut diagnostics = [0; 88];
+            let mut source = Source {
+                data: Vec::new(),
+                fault: 0,
+                reads: Vec::new(),
+            };
+            let err = acquire(
+                &mut storage,
+                &mut output,
+                &mut declared,
+                Some(512),
+                0x1db510de,
+                false,
+                &mut diagnostics,
+                &mut source,
+                &mut time::session(false),
+                &mut time::NoClockPolicy { reset: false },
+            )
+            .unwrap_err();
+            assert_eq!(err, Error::Storage);
+            assert_eq!(storage.requests, [512]);
+            assert_eq!(storage.freed, 1);
+            assert_eq!(declared, 256);
+            assert_eq!(output.as_ref().unwrap().as_ref(), &[0xaa; 512]);
+        }
+    }
 }
