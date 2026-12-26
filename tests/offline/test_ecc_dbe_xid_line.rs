@@ -6,7 +6,8 @@ use nv_rs_core::gpu::{hbm_clock::*, registers::RegisterIo};
 
 struct LockedGpuRegisters {
     counts: [Option<u32>; 3],
-    counter: u32,
+    sec: bool,
+    ded: bool,
 }
 
 impl LockedGpuRegisters {
@@ -17,16 +18,14 @@ impl LockedGpuRegisters {
 
 impl RegisterIo for LockedGpuRegisters {
     fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
-        for (i, count) in self.counts.into_iter().enumerate() {
-            let base = FBPA_ECC_BASE + i as u32 * FBPA_ECC_STRIDE;
-            if reg == base + FBPA_ECC_STATUS_OFF && count.is_none() {
-                return Ok(0xbadf_2010);
-            }
-            if reg == base + self.counter {
-                return Ok(count.unwrap_or(0));
-            }
-        }
-        Ok(0)
+        let offset = reg.wrapping_sub(FBPA_ECC_BASE);
+        let count = self.counts.get((offset / FBPA_ECC_STRIDE) as usize);
+        Ok(match (offset % FBPA_ECC_STRIDE, count) {
+            (FBPA_ECC_STATUS_OFF, Some(None)) => 0xbadf_2010,
+            (FBPA_ECC_SEC_COUNT_OFF, Some(Some(count))) if self.sec => *count,
+            (FBPA_ECC_DED_COUNT_OFF, Some(Some(count))) if self.ded => *count,
+            _ => 0,
+        })
     }
 
     fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
@@ -60,21 +59,24 @@ mod rmapi_node {
 
 /* POLL */
 
-const SEED_BEFORE_RAISE: bool = /* PRESEED */ false;
+const SEEDS_BRACKET_RAISE: bool = /* STARTUP_SEEDS */ false;
 
 #[test]
 fn only_comparable_ecc_counts_trigger_backoff() {
-    for (counter, reason) in [
-        (FBPA_ECC_SEC_COUNT_OFF, HbmBackoffReason::EccSbe),
-        (FBPA_ECC_DED_COUNT_OFF, HbmBackoffReason::EccDbe),
+    use HbmBackoffReason::{EccDbe, EccSbe};
+    for (sec, ded, reason) in [
+        (true, false, EccSbe),
+        (false, true, EccDbe),
+        (true, true, EccDbe),
     ] {
         let mut regs = LockedGpuRegisters {
             counts: [None, Some(0), None],
-            counter,
+            sec,
+            ded,
         };
         let mut storage = MaybeUninit::uninit();
         let history = init_hbm_ecc(&mut storage);
-        poll_and_publish_ecc(&mut regs, history);
+        poll_and_publish_ecc(&mut regs, history, true);
 
         for (counts, rise) in [
             ([Some(9), Some(0), None], None),
@@ -84,26 +86,31 @@ fn only_comparable_ecc_counts_trigger_backoff() {
         ] {
             regs.counts = counts;
             report_hbm_ecc_backoff(&mut regs, history, 0x400, 78);
-            let total = counts.into_iter().flatten().map(u64::from).sum();
-            assert_eq!(TOTAL.get(), total);
+            let total: u64 = counts.into_iter().flatten().map(u64::from).sum();
+            assert_eq!(TOTAL.get(), total * (u64::from(sec) + u64::from(ded)));
             assert_eq!(BACKOFF.take(), rise.map(|_| reason));
-            let xid = rise.filter(|_| reason == HbmBackoffReason::EccDbe);
+            let xid = rise.filter(|_| ded);
             assert_eq!(XID.replace((0, 0)), xid.unwrap_or((0, 0)));
         }
     }
 }
 
 #[test]
-fn the_first_dbe_from_a_raised_clock_is_not_part_of_the_seed() {
+fn seeds_bracket_startup_without_masking_comparable_errors() {
     let mut regs = LockedGpuRegisters {
-        counts: [Some(0), Some(u32::from(!SEED_BEFORE_RAISE)), Some(0)],
-        counter: FBPA_ECC_DED_COUNT_OFF,
+        counts: [None, Some(u32::from(!SEEDS_BRACKET_RAISE)), Some(0)],
+        sec: false,
+        ded: true,
     };
     let mut storage = MaybeUninit::uninit();
     let history = init_hbm_ecc(&mut storage);
-    poll_and_publish_ecc(&mut regs, history);
-    regs.counts[1] = Some(1);
+    poll_and_publish_ecc(&mut regs, history, true);
+    regs.counts = [Some(9), Some(1), Some(0)];
+    if SEEDS_BRACKET_RAISE {
+        poll_and_publish_ecc(&mut regs, history, true);
+    }
+    regs.counts[0] = Some(10);
     report_hbm_ecc_backoff(&mut regs, history, 0x400, 78);
-    assert_eq!(XID.get(), (1, 1 << 2));
+    assert_eq!(XID.get(), (2, 1 | 1 << 2));
     assert_eq!(BACKOFF.get(), Some(HbmBackoffReason::EccDbe));
 }
