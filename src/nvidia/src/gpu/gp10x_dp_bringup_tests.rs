@@ -34,6 +34,8 @@ struct Card {
     cable: u8,
     /// Pad calibration never finishes.
     pad_stuck: bool,
+    /// AUX requests the sleeping sink leaves without an answer.
+    asleep: u32,
 }
 
 impl Card {
@@ -64,6 +66,7 @@ impl Card {
             dpcd,
             cable: 0x1e,
             pad_stuck: false,
+            asleep: 0,
         }
     }
 
@@ -103,6 +106,12 @@ impl Card {
     }
 
     fn transact(&mut self, ctl: u32) {
+        if self.asleep > 0 {
+            self.asleep -= 1;
+            // `[R]` AUXSTAT of the first request to a DisplayPort to VGA adapter whose link was dark.
+            self.bar.set(AUX + 0x28, 0x1000_0510);
+            return;
+        }
         let at = self.bar.get(AUX + 0x20) as usize;
         let n = (ctl & 0xff) as usize + 1;
         let data = |i: usize| AUX + (i as u32 & !3);
@@ -323,6 +332,16 @@ fn a_dark_two_lane_link_ends_in_stocks_lit_state() {
     assert_eq!(card.dpcd[0x100..0x103], [0xa, 0x82, 0]);
     assert_eq!(card.dpcd[0x600], 1);
     assert_eq!(card.dpcd[0x10a], 0);
+}
+
+#[test]
+fn a_sink_that_went_to_sleep_with_its_link_is_lit_at_the_first_try() {
+    let mut card = Card::dark();
+    card.asleep = 1;
+    let (r, s) = board();
+    let t = light_card(&mut card, &r, &s, 135_000).unwrap();
+    assert_eq!(t.attempts, 1);
+    assert_lit(&card, 0x0003_4001, 3);
 }
 
 #[test]

@@ -15,8 +15,8 @@
 
 use crate::gpu::dp_dsc::calc_sst_watermark_no_fec;
 use crate::gpu::dp_link_train::{
-    initial_config, read_sink_caps, train_link, DpSorLink, DpcdAux, LaneDrive, LinkConfig,
-    LinkRate, TrainError, Trained, TrainingPattern,
+    initial_config, read_sink_caps, train_link, wake_sink, DpSorLink, DpcdAux, LaneDrive,
+    LinkConfig, LinkRate, TrainError, Trained, TrainingPattern,
 };
 use crate::gpu::evo_v0205::gp10x_tmds_link_route;
 use crate::gpu::gp10x_dp_drive::DpOutput;
@@ -203,7 +203,8 @@ impl<R: RegisterIo, D: FnMut(u32)> DpSorLink for ScriptedLink<'_, '_, R, D> {
 
 /// Lights the dark link `link` (on `target`, wired to pad macro `pad_macro`) for a mode of
 /// `pclk_khz`. The SOR must be powered and the AUX pad on. Everything that can be refused is
-/// refused before the first write; a later failure ends with the link and its pad link off.
+/// refused before the first write to the SOR; a later failure ends with the link and its pad link
+/// off.
 pub fn light<R: RegisterIo, D: FnMut(u32)>(
     link: &mut Gp10xDpLink<'_, R, D>,
     rom: &[u8],
@@ -213,6 +214,7 @@ pub fn light<R: RegisterIo, D: FnMut(u32)>(
     pclk_khz: u32,
 ) -> Result<Trained, LightError> {
     scripts.check_all(rom, target)?;
+    wake_sink(link)?;
     let sink = read_sink_caps(link)?;
     if initial_config(&GP10X_SOURCE, &sink, pclk_khz, BPP).is_none() {
         return Err(TrainError::ModeTooLarge.into());
