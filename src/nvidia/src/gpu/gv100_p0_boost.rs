@@ -1079,27 +1079,22 @@ fn ramp_ndiv(word: u32) -> Option<u16> {
     (!is_bus_error(word) && (MIN_IDLE_GPC_NDIV..=MAX_NAFLL_NDIV).contains(&ndiv)).then_some(ndiv)
 }
 
-fn write_nafll_ndiv(
-    regs: &mut impl RegisterIo,
-    base: u32,
-    ndiv: u16,
-    expected: Option<u16>,
-) -> bool {
+fn fixed_ramp_ndiv(word: u32) -> Option<u16> {
+    ramp_ndiv(word).filter(|_| word & NAFLL_SW_OVERRIDE_NDIV == NAFLL_SW_OVERRIDE_NDIV)
+}
+
+fn write_nafll_ndiv<R: RegisterIo>(regs: &mut R, base: u32, ndiv: u16, from: Option<u16>) -> bool {
     let reg = base + NAFLL_OFF_SW_FREQ_REQ;
     let cur = rd(regs, reg);
     // A disagreement could be a bad survey or a bad new read. Neither licenses a ramp write.
-    if is_bus_error(cur) || expected.is_some_and(|ndiv| ramp_ndiv(cur) != Some(ndiv)) {
+    if is_bus_error(cur) || from.is_some_and(|ndiv| ramp_ndiv(cur) != Some(ndiv)) {
         return false;
     }
     let next = (cur & !(NAFLL_NDIV_MASK | NAFLL_SW_OVERRIDE_NDIV))
         | (((ndiv as u32) & 0x1ff) << 4)
         | NAFLL_SW_OVERRIDE_NDIV;
     regs.write32(reg, next).is_ok()
-        && (expected.is_none() || {
-            let readback = rd(regs, reg);
-            ramp_ndiv(readback) == Some(ndiv)
-                && readback & NAFLL_SW_OVERRIDE_NDIV == NAFLL_SW_OVERRIDE_NDIV
-        })
+        && (from.is_none() || fixed_ramp_ndiv(rd(regs, reg)) == Some(ndiv))
 }
 
 fn ramp_step_ndiv(live: u16, target: u16) -> u16 {
@@ -1381,6 +1376,13 @@ pub fn set_gv100_idle_clocks<R: RegisterIo, D: FnMut(u32)>(
     true
 }
 
+fn refresh_thermal_gpc(regs: &mut impl RegisterIo, state: &mut SavedP0State, low: u16, high: u16) {
+    let request = rd(regs, NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ);
+    if let Some(live) = fixed_ramp_ndiv(request).filter(|live| (low..=high).contains(live)) {
+        state.cur_gpc_ndiv = live;
+    }
+}
+
 /// One thermal step. [`thermal_tick_gv100_p0`] checks the rail only in the VID registers, and only as far as
 /// 1290 MHz needs it. With PMU voltage control in use (`volt_raised`) this step therefore does not raise the
 /// clock when `rail_uv`, the rail that the PMU reported, is too low for a ceiling (`state.max_gpc_ndiv`) above
@@ -1393,6 +1395,10 @@ pub fn thermal_tick_gv100_p0_on_rail<R: RegisterIo, D: FnMut(u32)>(
     rail_uv: Option<u32>,
     delay_us: D,
 ) -> bool {
+    if state.fabric_pending {
+        let low = state.max_gpc_ndiv.min(state.tier.max_gpc_ndiv());
+        refresh_thermal_gpc(regs, state, low, state.cur_gpc_ndiv);
+    }
     let max_ndiv = state.max_gpc_ndiv;
     let need_uv = super::pmu_volt::target_volt_uv_for_ndiv(max_ndiv);
     if volt_raised
@@ -1543,6 +1549,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         let followed = lower_fabric(regs, next_ndiv, &mut delay_us);
         state.fabric_pending = true;
         if live < next_ndiv || !ramp_single_gpc(regs, live, next_ndiv, &mut delay_us) {
+            refresh_thermal_gpc(regs, state, next_ndiv, live);
             return None;
         }
         state.cur_gpc_ndiv = next_ndiv;
@@ -4019,9 +4026,7 @@ mod tests {
         struct Fault(MockGv100, u32, Option<u32>, bool);
         impl RegisterIo for Fault {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-                if offset == self.1
-                    && let Some(word) = self.2.take()
-                {
+                if let Some(word) = self.2.take_if(|_| offset == self.1) {
                     return Ok(word);
                 }
                 self.0.read32(offset)
@@ -5386,7 +5391,7 @@ mod tests {
         };
         gpu.0.regs.insert(THERM_TEMP_C, 82);
         assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_none());
-        assert_eq!((saved.tier, saved.cur_gpc_ndiv), (ThermalTier::Hot, 190));
+        assert_eq!((saved.tier, saved.cur_gpc_ndiv), (ThermalTier::Hot, 174));
         assert_eq!(read_gv100_gpc_nafll_ndiv(&mut gpu), Some(174));
         assert_eq!(rd(&mut gpu.0, VID0_PWM_1) & 0xff, vid_duty_for_ndiv(190));
         assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_some());
