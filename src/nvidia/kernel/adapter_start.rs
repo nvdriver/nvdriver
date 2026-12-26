@@ -3512,6 +3512,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     Err(err) => {
                         // Cannot lock register IO to confirm Pascal's replayable-fault
                         // interrupt is masked: fail closed instead of activating runtime.
+                        // Because register IO is unavailable here (e.g. `-ENODEV` on device
+                        // removal), any opt-in HBM/GDDR5X tuning baseline cannot be restored
+                        // on this open and remains retained in `lease` /
+                        // `RETAINED_GDDR5X_BASELINES` so the next open retries restoration
+                        // before applying any new tuning.
                         nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
                         return Err(err);
                     }
