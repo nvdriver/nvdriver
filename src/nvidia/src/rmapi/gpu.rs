@@ -5378,9 +5378,9 @@ fn bus_info_list(
     for entry in entries.chunks_exact_mut(8) {
         let idx = get(entry, 0);
         let Some(val) = bus_info_lookup(gpu_id, family, link_caps, irq, idx) else {
-            // Stock handles 0x1c. Keep the existing V1 refusal for the
-            // unsupported Host Max query so NVML can display N/A.
-            return if legacy && idx == 0x1c {
+            // Stock _nv029319rm recognizes 0..=0x33 (0x144ae4–0x144ee0).
+            // V1 keeps its existing refusal when we lack a known answer.
+            return if legacy && idx <= 0x33 {
                 status::NOT_SUPPORTED
             } else {
                 status::INVALID_ARGUMENT

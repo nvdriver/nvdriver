@@ -6386,7 +6386,10 @@ fn nvml_complete_parity_controls() {
     bus_params[0..4].copy_from_slice(&1u32.to_le_bytes());
     v2_params[0..4].copy_from_slice(&1u32.to_le_bytes());
     for (index, v1_status) in [
-        (0x1cu32, status::NOT_SUPPORTED),
+        (0x04u32, status::NOT_SUPPORTED),
+        (0x1c, status::NOT_SUPPORTED),
+        (0x33, status::NOT_SUPPORTED),
+        (0x34, status::INVALID_ARGUMENT),
         (0xffff, status::INVALID_ARGUMENT),
     ] {
         bad_nested[0..4].copy_from_slice(&index.to_le_bytes());
@@ -35828,7 +35831,9 @@ fn pre_gsp_bus_info_uses_live_pcie_link_caps() {
 #[test]
 fn pre_gsp_bus_info_reports_live_irq_line() {
     use super::channel_tests::RecordingEngine;
-    use crate::gpu::cpu_rm_info::{LinkCaps, BUS_INFO_INDEX_INTLINE};
+    use crate::gpu::cpu_rm_info::{
+        LinkCaps, BUS_INFO_INDEX_INTLINE, BUS_INFO_INDEX_PCIE_ROOT_LINK_CAPS,
+    };
 
     let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db4_10de);
     let call = Call {
@@ -35837,18 +35842,18 @@ fn pre_gsp_bus_info_reports_live_irq_line() {
         control_node: true,
     };
     // The answers of V2 and V1 while the kernel has the number `irq` for the GPU.
-    let ask = |sub: &mut Gp100Subdevice, irq: Option<u32>| {
+    let ask = |sub: &mut Gp100Subdevice, irq: Option<u32>, index: u32| {
         let mut engine = RecordingEngine::default();
         engine.irq = irq;
         let mut v2 = [0u8; 420];
         v2[0..4].copy_from_slice(&1u32.to_le_bytes());
-        v2[4..8].copy_from_slice(&BUS_INFO_INDEX_INTLINE.to_le_bytes());
+        v2[4..8].copy_from_slice(&index.to_le_bytes());
         v2[8..12].copy_from_slice(&0xa5a5_a5a5u32.to_le_bytes());
         let mut top = [0u8; 16];
         top[..4].copy_from_slice(&1u32.to_le_bytes());
         top[8..].copy_from_slice(&0x2000u64.to_le_bytes());
         let mut v1 = [0u8; 8];
-        v1[..4].copy_from_slice(&BUS_INFO_INDEX_INTLINE.to_le_bytes());
+        v1[..4].copy_from_slice(&index.to_le_bytes());
         v1[4..8].copy_from_slice(&0xa5a5_a5a5u32.to_le_bytes());
         let object = [sub.client, sub.subdevice];
         let node = &mut sub.node;
@@ -35872,11 +35877,22 @@ fn pre_gsp_bus_info_reports_live_irq_line() {
         );
         [(st2, word(&v2, 8)), (st1, word(&v1, 4))]
     };
-    let refused = [(status::INVALID_ARGUMENT.0, 0xa5a5_a5a5); 2];
+    let refused = [
+        (status::INVALID_ARGUMENT.0, 0xa5a5_a5a5),
+        (status::NOT_SUPPORTED.0, 0xa5a5_a5a5),
+    ];
     assert_eq!(
-        ask(&mut sub, Some(29)),
+        ask(&mut sub, Some(29), BUS_INFO_INDEX_INTLINE),
         [(0, 29); 2],
         "without PCIe link data"
+    );
+    assert_eq!(
+        ask(&mut sub, Some(29), BUS_INFO_INDEX_PCIE_ROOT_LINK_CAPS),
+        [
+            (status::INVALID_ARGUMENT.0, 0xa5a5_a5a5),
+            (status::NOT_SUPPORTED.0, 0xa5a5_a5a5),
+        ],
+        "Host Max with no root link data"
     );
     sub.facts().pcie_link_caps = Some(LinkCaps {
         gpu: 0x0045_4103,
@@ -35891,7 +35907,11 @@ fn pre_gsp_bus_info_reports_live_irq_line() {
         (Some(0), [(0, 0); 2]),
         (None, refused),
     ] {
-        assert_eq!(ask(&mut sub, irq), answer, "{irq:?}");
+        assert_eq!(
+            ask(&mut sub, irq, BUS_INFO_INDEX_INTLINE),
+            answer,
+            "{irq:?}"
+        );
     }
 }
 
