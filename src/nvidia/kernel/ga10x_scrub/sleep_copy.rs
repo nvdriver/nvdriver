@@ -33,15 +33,17 @@ impl SleepBuffer {
 
     /// The 4 KiB at `offset`. No copy may use the buffer meanwhile.
     fn page(&mut self, offset: u64) -> Result<&mut [u32], i32> {
-        if offset >= self.bytes {
+        if (offset & 0xfff) != 0 || offset.checked_add(0x1000).is_none_or(|end| end > self.bytes) {
             return Err(EINVAL);
         }
-        // SAFETY: `handle` is live, and the buffer has whole pages.
+        // SAFETY: `handle` is live, `offset` is 4 KiB-aligned, and `[offset, offset + 0x1000)`
+        // lies within the buffer's whole-page chunks.
         let page = unsafe { nv_rs_sleep_buffer_at(self.handle, offset) };
         if page.is_null() {
             return Err(EINVAL);
         }
-        // SAFETY: 4 KiB of the buffer, borrowed for as long as `self`.
+        // SAFETY: `nv_rs_sleep_buffer_at` returned a page-aligned 4 KiB window within a single
+        // chunk (1024 `u32` words), borrowed exclusively via `&mut self`.
         Ok(unsafe { core::slice::from_raw_parts_mut(page.cast::<u32>(), 1024) })
     }
 
@@ -161,11 +163,40 @@ pub(crate) fn reserve(gpu_id: u32) {
         return;
     };
     // not under the lock, which the programs still need: the caller keeps the GPU bound
-    if let (Ok(client), Ok(area)) = (SleepBuffer::new(pci, client), SleepBuffer::new(pci, area)) {
+    let mut allocated = match (SleepBuffer::new(pci, client), SleepBuffer::new(pci, area)) {
+        (Ok(client), Ok(area)) => Some((client, area)),
+        _ => None,
+    };
+    let discarded = {
         let _guard = crate::gsp_bringup::NodeLockGuard::acquire();
-        // SAFETY: the lock is held.
-        unsafe { *RESERVED.0.get() = Some((gpu_id, Saved { client, area, request, pte_clears: 0 })) };
-    }
+        let can_store = !reserved_for_other(gpu_id) && crate::ga10x::get(gpu_id).is_some();
+        match allocated.take_if(|_| can_store) {
+            Some((client, area)) => {
+                // SAFETY: the lock is held.
+                let prev = unsafe {
+                    (*RESERVED.0.get()).replace((
+                        gpu_id,
+                        Saved {
+                            client,
+                            area,
+                            request,
+                            pte_clears: 0,
+                        },
+                    ))
+                };
+                prev.map(|(_, saved)| saved)
+            }
+            None => {
+                let prev = take_reserved(gpu_id);
+                if let Some(g) = crate::ga10x::get(gpu_id) {
+                    g.sleep_release_gsp();
+                }
+                prev
+            }
+        }
+    };
+    drop(discarded);
+    drop(allocated);
 }
 
 /// Gives back what [`reserve`] allocated and no sleep used.
