@@ -948,8 +948,7 @@ fn preflight_acr_unload(pack: &Pack<'_>) -> Result<(), i32> {
 }
 
 fn pmu_stop_observation(cpuctl: Result<u32, i32>, reset: Result<u32, i32>) -> bool {
-    let halted =
-        cpuctl.is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & flcn::CPUCTL_HALTED != 0);
+    let halted = cpuctl.is_ok_and(flcn::cpuctl_is_halted);
     let held_in_reset =
         reset.is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & 1 != 0);
     halted || held_in_reset

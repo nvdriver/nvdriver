@@ -15,6 +15,8 @@ struct Host {
     registers: HashMap<u32, u32>,
     /// CPUCTL once the PMU was started, and the register whose read fails.
     after_start: u32,
+    sec2_after_read: Option<u32>,
+    force_power: bool,
     fail_read: u32,
     /// MAILBOX0 and scratch 6 as the PreOS image leaves them, once the ACR unload is done.
     preos: Option<(u32, u32)>,
@@ -43,6 +45,12 @@ impl RegisterIo for LockedGpuRegisters {
             _ if offset == host(|host| host.fail_read) => Err(NvStatus(0xffff)),
             // DMEMC is read back after each word. With DMEMD to fail: after the image address.
             0x10_a1c0 if host(|h| (h.fail_read, h.registers[&0x10_a1c4]) == (0x10_a1c4, IMAGE_BUS)) => Err(NvStatus(0xffff)),
+            SEC2_CPUCTL => Ok(host(|host| {
+                if let Some(next) = host.sec2_after_read.take() {
+                    host.registers.insert(offset, next);
+                }
+                value
+            })),
             PCI_COMMAND => Ok(u32::from(host(|host| host.mastering)) << 2),
             // Region 1 reads as set.
             acr_wpr_region::INDEXED_REGISTER => {
@@ -131,13 +139,30 @@ mod devinit_bringup {
     impl Drop for StagedPreos { fn drop(&mut self) { crate::host(|host| host.events.push("keep image")) } }
 }
 struct Placed;
-struct Software { gpu_4de4: u16 }
-struct Extra { gpu_90e: bool }
+#[derive(Default)]
+struct Software { gpu_4de4: u16, gpu_de0: u32, flags: flcn::GpuFlags }
+#[derive(Default)]
+struct Extra { gpu_90e: bool, gpu_91c: bool, gpu_997: bool }
 struct Storage { pointer: NonNull<c_void> }
 struct Buffers { workspace: Storage, unload_scratch: Storage }
 struct Prepared<'a> {
     pack: &'a Pack<'a>, buffers: &'a Buffers, sizes: (usize, usize, usize), software: Software, extra: Extra,
 }
+
+struct PmuIo<'a, 'b> {
+    registers: &'a mut LockedGpuRegisters,
+    pmu_vbios: &'b mut Option<u32>,
+}
+
+macro_rules! field {
+    ($io:expr, $name:ident) => { &mut *$io.$name };
+}
+
+unsafe fn nv_rs_v100_pmu_power() -> bool { host(|host| host.force_power) }
+unsafe fn nv_rs_pci_gpu_id(_: *mut c_void) -> u32 { 0 }
+unsafe fn nv_rs_pmu_power_log(_: u32, _: u32, _: u32, _: u32, _: u32) { unreachable!() }
+
+fn pmu_vbios_capture(_: &mut PmuIo<'_, '_>) -> Result<u32, u32> { Ok(42) }
 
 /* PRODUCTION */
 
@@ -191,7 +216,7 @@ fn unloaded<T>(
     };
     let mut prepared = Prepared {
         pack: &pack, buffers: &buffers, sizes: (0, 0, size),
-        software: Software { gpu_4de4: 0 }, extra: Extra { gpu_90e: false },
+        software: Software::default(), extra: Extra::default(),
     };
     let mut io = AcrIo {
         registers: &mut LockedGpuRegisters, notes: Notes, default_us: 1, deadline_ns: 0,
@@ -315,5 +340,70 @@ fn preos_image_runs_the_fan_after_a_confirmed_stop_and_keeps_what_it_may_read() 
                 }
             });
         }
+    }
+}
+
+
+#[test]
+fn cleanup_keeps_the_flush_page_without_valid_stop_evidence() {
+    for (word, fail, free) in [
+        (0x10, NONE, true),
+        (0x20, NONE, false),
+        (0x10, PMU_CPUCTL, false),
+        (u32::MAX, NONE, false),
+        (0xbad0_0010, NONE, false),
+    ] {
+        let before = Host { after_start: 0x10, fail_read: NONE, ..Host::default() };
+        unloaded(before, false, true, |io, _, _, _, _, stopped| {
+            assert!(stopped);
+            setup_flush_page(io);
+            host(|h| {
+                h.registers.insert(PMU_CPUCTL, word);
+                h.fail_read = fail;
+                h.events.clear();
+            });
+            cleanup(io, PCI_BUS_MASTER, true, Preos::Off);
+            assert_eq!(host(|h| h.events.contains(&"free")), free, "{word:#x} {fail:#x}");
+        });
+    }
+}
+
+#[test]
+fn sec2_checks_fault_words_before_and_after_disable() {
+    for (before, after, unconfirmed, note) in [
+        (0x10, u32::MAX, false, None),
+        (0x20, 0xbad0_0000, false, Some(5)),
+        (0xbad0_0010, 0xbad0_0000, false, Some(5)),
+        (u32::MAX, 0xbad0_0000, false, Some(5)),
+        (0x20, u32::MAX, true, Some(1)),
+    ] {
+        let h = Host { after_start: 0x10, fail_read: NONE, ..Host::default() };
+        unloaded(h, false, true, |io, prepared, _, _, _, _| {
+            host(|h| {
+                h.registers.extend([(SEC2_CPUCTL, before), (PMC_ENABLE, 0)]);
+                h.sec2_after_read = Some(after);
+            });
+            assert_eq!(stop_running_sec2(io, prepared), unconfirmed, "{before:#x} {after:#x}");
+            assert_eq!(host(|h| h.notes.get(&NOTE_SEC2_STOP).copied()), note, "{before:#x}");
+        });
+    }
+}
+
+#[test]
+fn prom_capture_needs_a_readable_stopped_pmu() {
+    for (word, fail, want) in [
+        (0, NONE, Some(42)),
+        (0x10, NONE, Some(42)),
+        (0x20, NONE, None),
+        (0x10, PMU_CPUCTL, None),
+        (u32::MAX, NONE, None),
+        (0xbad0_0010, NONE, None),
+    ] {
+        HOST.set(Host { registers: [(PMU_CPUCTL, word)].into(), fail_read: fail, ..Host::default() });
+        let mut pmu_vbios = None;
+        capture_pmu_vbios_if_stopped(&mut PmuIo {
+            registers: &mut LockedGpuRegisters, pmu_vbios: &mut pmu_vbios,
+        });
+        assert_eq!(pmu_vbios, want, "{word:#x} {fail:#x}");
     }
 }

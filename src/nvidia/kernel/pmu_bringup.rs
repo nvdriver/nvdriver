@@ -79,7 +79,7 @@ use nv_rs_core::{
 // #136 power path: only built outside the EDU guest, like the code that uses it.
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::gpu::{
-    fan_cooler,
+    acr_load, fan_cooler,
     gv100_pmu_tables::{self, card_rail::CardRail},
     rom, rom_bit, RuntimeVariant,
 };
@@ -2264,6 +2264,30 @@ mod retirement_tests {
     }
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn capture_pmu_vbios_if_stopped(io: &mut PmuIo<'_, '_>) {
+    let pmu_stopped = io
+        .registers
+        .read32(acr_load::PMU_HALT_STATUS_REGISTER)
+        .is_ok_and(|value| value == 0 || flcn::cpuctl_is_halted(value));
+    // SAFETY: reads the driver's power-monitor option.
+    let power_requested = unsafe { nv_rs_v100_pmu_power() };
+    if power_requested || pmu_stopped {
+        let captured = pmu_vbios_capture(io);
+        // Stage 1: VBIOS capture failed (error code, see `pmu_vbios_capture`); 2 = not a
+        // GV100, which is expected and not logged.
+        if let Err(e) = captured.as_ref() {
+            if *e != 2 {
+                // SAFETY: the register lock keeps this PCI token valid.
+                let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+                // SAFETY: logging takes copied numeric arguments.
+                unsafe { nv_rs_pmu_power_log(gpu_id, 1, *e, 0, 0) };
+            }
+        }
+        *field!(io, pmu_vbios) = captured.ok();
+    }
+}
+
 /// PMU InitLocked as far as it touches the device (`_nv051858rm`): the
 /// subcontext count the instance block will carry, the zero fills of the
 /// instance block and of the surface, and the two system-memory
@@ -2279,22 +2303,7 @@ fn init_locked(registers: &mut LockedGpuRegisters, parts: &mut Parts<'_>) -> boo
     // Used when `v100_pmu_power=1` or automatically as fallback when baseboard INA3221 is
     // absent; dropped immediately after `runtime_ina3221_init` when not needed.
     #[cfg(not(nv_rs_edu_guest))]
-    {
-        let cpuctl = io.registers.read32(0x0010_a100).unwrap_or(0);
-        let pmu_stopped = cpuctl == 0 || (cpuctl & 0x10) != 0;
-        if unsafe { nv_rs_v100_pmu_power() } || pmu_stopped {
-            let captured = pmu_vbios_capture(&mut io);
-            // Stage 1: VBIOS capture failed (error code, see `pmu_vbios_capture`); 2 = not a
-            // GV100, which is expected and not logged.
-            if let Err(e) = captured.as_ref() {
-                if *e != 2 {
-                    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-                    unsafe { nv_rs_pmu_power_log(gpu_id, 1, *e, 0, 0) };
-                }
-            }
-            *field!(io, pmu_vbios) = captured.ok();
-        }
-    }
+    capture_pmu_vbios_if_stopped(&mut io);
     // KernelFifo+170 (core `gr_fecs_start::subcontext_count`): the original
     // reads it once, before the FIFO load, and keeps the value.
     let subcontexts = match fecs::subcontext_count(&mut io, GV100_KFIFO_44D) {
