@@ -2270,9 +2270,7 @@ fn capture_pmu_vbios_if_stopped(io: &mut PmuIo<'_, '_>) {
         .registers
         .read32(acr_load::PMU_HALT_STATUS_REGISTER)
         .is_ok_and(|value| value == 0 || flcn::cpuctl_is_halted(value));
-    // SAFETY: reads the driver's power-monitor option.
-    let power_requested = unsafe { nv_rs_v100_pmu_power() };
-    if power_requested || pmu_stopped {
+    if pmu_stopped {
         let captured = pmu_vbios_capture(io);
         // Stage 1: VBIOS capture failed (error code, see `pmu_vbios_capture`); 2 = not a
         // GV100, which is expected and not logged.

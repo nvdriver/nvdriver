@@ -2795,6 +2795,7 @@ a new entry starts at SD-26.
   - Without a ROM image the open fails if bit 27 of `0x118f10` is set, or cannot be read. If it is clear, the open
     goes on. The image is missing if the PROM read failed, or if the PMU still ran at that point: the ROM's image was
     asked to stop and did not halt within 10 ms (bring-up note `4143002c`).
+    Selecting the PMU power monitor does not bypass the stopped-PMU check before a PROM read.
   - Each of these cases logs one line. A board that its ROM calls passive logs nothing.
   - It comes after our voltage step, which may fail without failing the open. If that step stops the PMU, the fan
     commands fail too, and the open of a board with a fan now fails. Before, it went on at 1290 MHz.

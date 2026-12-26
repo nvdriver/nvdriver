@@ -391,15 +391,18 @@ fn sec2_checks_fault_words_before_and_after_disable() {
 
 #[test]
 fn prom_capture_needs_a_readable_stopped_pmu() {
-    for (word, fail, want) in [
-        (0, NONE, Some(42)),
-        (0x10, NONE, Some(42)),
-        (0x20, NONE, None),
-        (0x10, PMU_CPUCTL, None),
-        (u32::MAX, NONE, None),
-        (0xbad0_0010, NONE, None),
+    for (word, fail, force_power, want) in [
+        (0, NONE, false, Some(42)),
+        (0x10, NONE, false, Some(42)),
+        (0x20, NONE, false, None),
+        (0x10, PMU_CPUCTL, false, None),
+        (u32::MAX, NONE, false, None),
+        (0xbad0_0010, NONE, false, None),
+        (0x10, NONE, true, Some(42)),
+        (0x20, NONE, true, None),
+        (0x10, PMU_CPUCTL, true, None),
     ] {
-        HOST.set(Host { registers: [(PMU_CPUCTL, word)].into(), fail_read: fail, ..Host::default() });
+        HOST.set(Host { registers: [(PMU_CPUCTL, word)].into(), fail_read: fail, force_power, ..Host::default() });
         let mut pmu_vbios = None;
         capture_pmu_vbios_if_stopped(&mut PmuIo {
             registers: &mut LockedGpuRegisters, pmu_vbios: &mut pmu_vbios,
