@@ -40,6 +40,9 @@ use nv_rs_abi::NvStatus;
 /// Physical copy engines of a GV100 (OBJCE HAL +0x338 `_nv018952rm`).
 pub const PCE_COUNT: usize = 9;
 const GP100_PCE_COUNT: usize = 6;
+/// The logical copy engines that stock 580.178.04 reports on a PCIe Tesla P100 (`10de:15f8`). PTOP
+/// lists LCE 3 to 5 too, but no PCE serves them.
+pub const GP100_PCIE_PRESENT: u32 = 0x07;
 /// Graphics copy engines (OBJCE HAL +0x330).
 pub const GRCE_COUNT: usize = 2;
 /// Logical copy engines the GPU object constructs (GPU+0xdf4).
@@ -143,8 +146,14 @@ impl CeMapping {
             pce2lce: [0; PCE_COUNT],
             grce: [0; GRCE_COUNT],
         };
-        mapping.pce2lce.copy_from_slice(&values[..PCE_COUNT]);
-        mapping.grce.copy_from_slice(&values[PCE_COUNT..]);
+        for (dst, &src) in mapping
+            .pce2lce
+            .iter_mut()
+            .chain(&mut mapping.grce)
+            .zip(values)
+        {
+            *dst = src;
+        }
         Some(mapping)
     }
 
@@ -467,10 +476,10 @@ pub fn engines_for_arch(arch: [u32; 3], stage: Stage, params: &mut [u8]) -> NvSt
         if offset + 4 > params.len() {
             return status::INVALID_STATE;
         }
-        params[offset..offset + 4].copy_from_slice(&reported.to_le_bytes());
+        crate::le::idx::put_u32(params, offset, reported);
         count += 1;
     }
-    params[..4].copy_from_slice(&(count as u32).to_le_bytes());
+    crate::le::idx::put_u32(params, 0, count as u32);
     status::OK
 }
 

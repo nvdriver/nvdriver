@@ -52,12 +52,6 @@ const NOTE_ROM_SOURCE: u32 = 0x4449_0005;
 
 const DMA_BUF_BYTES: usize = 0x8000;
 
-fn pmu_cpuctl_is_halted(read: Result<u32, i32>) -> bool {
-    read.is_ok_and(|word| {
-        word != u32::MAX && word >> 20 != 0xbad && word & flcn::CPUCTL_HALTED != 0
-    })
-}
-
 fn finish_gv100_devinit_dma(
     guard: &mut LockedGpuRegisters,
     dma: LinuxDma,
@@ -70,7 +64,7 @@ fn finish_gv100_devinit_dma(
     if !dma_addresses_published {
         return release_gv100_devinit_dma(dma, code_backing, code_map, data_backing, data_map);
     }
-    let halted = pmu_cpuctl_is_halted(guard.read(acr_load::PMU_BASE + flcn::CPUCTL));
+    let halted = guard.read(acr_load::PMU_BASE + flcn::CPUCTL).is_ok_and(flcn::cpuctl_is_halted);
     if !halted {
         let pci = guard.pci_token();
         guard.retain_devinit_dma(dma);
@@ -141,9 +135,7 @@ impl HeapBuf {
         let p = unsafe { nv_rs_clock_store_alloc(len) } as *mut u8;
         let ptr = NonNull::new(p)?;
         let mut buf = Self { ptr, len };
-        for b in buf.as_mut_slice().iter_mut() {
-            *b = core::hint::black_box(0);
-        }
+        nv_rs_core::le::idx::zero(buf.as_mut_slice());
         Some(buf)
     }
     pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
@@ -914,7 +906,7 @@ fn run_gp104_devinit(
         &inputs,
         descriptor,
     );
-    let halted = pmu_cpuctl_is_halted(io.guard.read(acr_load::PMU_BASE + flcn::CPUCTL));
+    let halted = io.guard.read(acr_load::PMU_BASE + flcn::CPUCTL).is_ok_and(flcn::cpuctl_is_halted);
     let status = result.as_ref().map_or(0x8000_00ff, |status| status.0);
     unsafe { nv_rs_bringup_note(pci, NOTE_STATUS, status) };
     if !halted {
@@ -1972,14 +1964,13 @@ pub(crate) fn gp104_runtime_vram(
     allow_unverified: bool,
     firmware: &Result<LoadedPack, crate::firmware_pack::Error>,
 ) -> Result<Option<u64>, i32> {
-    const TESLA_P4: u16 = 0x1bb3;
     const GTX_1070: u16 = 0x1b81;
     // Quadro P400 (GP107GL): never POSTed by the system BIOS when it is not the boot display.
     const QUADRO_P400: u16 = 0x1cb3;
     if vbios_devinit::is_gtx_1080(device) {
         return Ok(None);
     }
-    let verified_device = matches!(device, TESLA_P4 | GTX_1070 | QUADRO_P400);
+    let verified_device = PascalDevinitChip::is_verified_device(device);
     if !allow_unverified && !verified_device {
         return Ok(None);
     }
@@ -2002,7 +1993,7 @@ pub(crate) fn gp104_runtime_vram(
         return Err(-5);
     }
     if !vbios_devinit::cold_post_admitted(device, chip, allow_unverified) {
-        // #545 reports cold GP102 and GTX 1080 legacy-path failures; #545/#1580 own those boards.
+        // #545 reports cold GTX 1080 legacy-path failures; unverified boards require opt-in.
         return Ok(None);
     }
     if progress == DevinitProgress::DmaRetained {
@@ -2060,11 +2051,10 @@ mod tests {
 
     #[test]
     fn pmu_cpuctl_halt_requires_valid_read_and_halted_bit() {
-        assert!(pmu_cpuctl_is_halted(Ok(flcn::CPUCTL_HALTED)));
-        assert!(!pmu_cpuctl_is_halted(Ok(0)));
-        assert!(!pmu_cpuctl_is_halted(Err(-5)));
-        assert!(!pmu_cpuctl_is_halted(Ok(u32::MAX)));
-        assert!(!pmu_cpuctl_is_halted(Ok(0xbad0_0000 | flcn::CPUCTL_HALTED)));
+        assert!(flcn::cpuctl_is_halted(flcn::CPUCTL_HALTED));
+        assert!(!flcn::cpuctl_is_halted(0));
+        assert!(!flcn::cpuctl_is_halted(u32::MAX));
+        assert!(!flcn::cpuctl_is_halted(0xbad0_0000 | flcn::CPUCTL_HALTED));
     }
 
     struct Registers(BTreeMap<u32, u32>);

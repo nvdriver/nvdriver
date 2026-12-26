@@ -72,6 +72,9 @@ extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
 					       unsigned long user_data,
 					       bool *out_armed);
 extern bool nv_rs_modeset_unregister_irq_callback(u32 slot);
+#ifdef __KERNEL__
+extern int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head);
+#endif
 extern int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 size, u64 align, u32 flags,
 				    struct nv_rs_modeset_vram_alloc *out);
 extern void nv_rs_modeset_vram_free(u32 gpu_id, u64 token);
@@ -113,9 +116,6 @@ extern void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
  * the same evidence as a parked buffer's. */
 extern void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id,
 				      u32 h_client);
-/* True while the core module still records that the last teardown of this GPU confirmed the
- * firmware stopped and has not yet settled its parked buffers with that verdict. */
-extern bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id);
 extern u32 nv_rs_modeset_gsp_register_mem(u32 gpu_id, u32 h_client, u32 h_device,
 					  u32 h_memory, u32 h_class,
 					  u64 phys_addr, u64 size,
@@ -327,6 +327,13 @@ extern int nv_rs_nvkms_decode_crc32_notifier(const u32 *words, u32 *comp_out,
 					     u32 *rg_out, u32 *out_out);
 extern void nv_rs_nvkms_state_rel_dev(u64 file_id, u32 device_handle);
 extern void nv_rs_nvkms_state_rel_file(u64 file_id);
+#ifdef __KERNEL__
+extern unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
+							  struct device **devs,
+							  unsigned int max_devs);
+extern void nv_rs_modeset_audio_dynamic_power_put(struct device **devs,
+						  unsigned int count);
+#endif
 
 /* Matches Rust #[repr(C)] nv_rs_core::nvkms::modes::NvkmsModeTiming. */
 struct nv_rs_nvkms_mode_timing {
@@ -924,6 +931,8 @@ struct nv_rs_kms_head_state {
 	struct hrtimer virtual_timer;
 	u64 virtual_deadline_ns;
 	u64 virtual_period_ns;
+	/* Nonzero when an older NVKMS one-shot precedes the next DRM frame. */
+	u64 virtual_next_frame_ns;
 	struct list_head vblank_waiters;
 	atomic_t vblank_waiters_count;
 	atomic64_t hw_vblank_seq;
@@ -1485,37 +1494,73 @@ static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs)
 	if (hs->dev->gpu_id)
 		return;
 	period = kms_vblank_ticks(hs, NSEC_PER_SEC) ?: 16 * NSEC_PER_MSEC;
+	/* Even a very small synthetic mode must not run the clock above
+	 * 1000 Hz. Keep sub-jiffy precision on kernels with a lower HZ. */
+	period = max_t(u64, period, NSEC_PER_MSEC);
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	if (hs->virtual_period_ns != period) {
 		hs->virtual_period_ns = period;
-		if (hs->virtual_deadline_ns)
-			kms_virtual_arm_locked(hs, ktime_get_ns() + period);
+		if (hs->virtual_deadline_ns) {
+			u64 next = ktime_get_ns() + period;
+
+			/* A NOTIFY_VBLANK may already be due with its worker
+			 * blocked on the KMS mutex. Never postpone it or let
+			 * the old deadline signal an early DRM vblank. */
+			if (atomic_read(&hs->vblank_waiters_count) &&
+			    hs->virtual_deadline_ns < next) {
+				hs->virtual_next_frame_ns = next;
+			} else {
+				hs->virtual_next_frame_ns = 0;
+				kms_virtual_arm_locked(hs, next);
+			}
+		}
 	}
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 }
 
+static bool kms_vblank_sem_active(struct nv_rs_kms_head_state *hs)
+{
+	return atomic_read(&hs->dev->vblank_sem_count) > 0 && READ_ONCE(hs->active);
+}
+
+/* Semaphore clients need periodic frames even when DRM disables vblank. */
+static bool kms_virtual_periodic(struct nv_rs_kms_head_state *hs)
+{
+	return atomic_read(&hs->vblank_enabled) || kms_vblank_sem_active(hs);
+}
+
+enum kms_virtual_delivery {
+	KMS_VBLANK_NONE,
+	KMS_VBLANK_WAITERS,
+	KMS_VBLANK_FRAME,
+};
+
 /* A stale work item after disable or a mode change cannot signal an
  * early frame. Skip missed periods without firing a burst of callbacks
  * or accumulating the time spent waiting for the worker and KMS lock. */
-static bool kms_virtual_tick(struct nv_rs_kms_head_state *hs)
+static enum kms_virtual_delivery kms_virtual_tick(struct nv_rs_kms_head_state *hs)
 {
+	enum kms_virtual_delivery due = KMS_VBLANK_NONE;
 	unsigned long flags;
 	u64 now, late;
-	bool due;
 
 	if (hs->dev->gpu_id)
-		return true;
+		return KMS_VBLANK_FRAME;
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	now = ktime_get_ns();
-	due = hs->virtual_deadline_ns && now >= hs->virtual_deadline_ns;
-	if (due) {
-		if (atomic_read(&hs->vblank_enabled)) {
-			div64_u64_rem(now - hs->virtual_deadline_ns,
-				      hs->virtual_period_ns, &late);
-			kms_virtual_arm_locked(hs, now + hs->virtual_period_ns - late);
-		} else {
+	if (hs->virtual_deadline_ns && now >= hs->virtual_deadline_ns) {
+		u64 frame = hs->virtual_next_frame_ns ?: hs->virtual_deadline_ns;
+
+		hs->virtual_next_frame_ns = 0;
+		due = now < frame ? KMS_VBLANK_WAITERS : KMS_VBLANK_FRAME;
+		if (!kms_virtual_periodic(hs)) {
 			/* A one-shot NOTIFY_VBLANK is the only consumer. */
 			hs->virtual_deadline_ns = 0;
+		} else if (due == KMS_VBLANK_WAITERS) {
+			kms_virtual_arm_locked(hs, frame);
+		} else {
+			div64_u64_rem(now - frame, hs->virtual_period_ns, &late);
+			kms_virtual_arm_locked(hs, now + hs->virtual_period_ns - late);
 		}
 	}
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
@@ -1546,6 +1591,23 @@ static void kms_virtual_timer_init(struct nv_rs_kms_head_state *hs)
 #endif
 }
 
+/* Called with nv_rs_kms_lock held after the last pending one-shot was
+ * removed. A queued worker rechecks the deadline under the same lock. */
+static void kms_virtual_last_waiter_cancelled(struct nv_rs_kms_head_state *hs)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&hs->vblank_work_lock, flags);
+	if (!kms_virtual_periodic(hs)) {
+		hs->virtual_deadline_ns = 0;
+		hrtimer_try_to_cancel(&hs->virtual_timer);
+	} else if (hs->virtual_next_frame_ns) {
+		kms_virtual_arm_locked(hs, hs->virtual_next_frame_ns);
+	}
+	hs->virtual_next_frame_ns = 0;
+	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
+}
+
 static void kms_virtual_timer_fini(struct nv_rs_kms_head_state *hs)
 {
 	unsigned long flags;
@@ -1556,6 +1618,7 @@ static void kms_virtual_timer_fini(struct nv_rs_kms_head_state *hs)
 	 * draining the timer, then the caller drains the work itself. */
 	spin_lock_irqsave(&hs->vblank_work_lock, flags);
 	hs->virtual_deadline_ns = 0;
+	hs->virtual_next_frame_ns = 0;
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 	hrtimer_cancel(&hs->virtual_timer);
 }
@@ -1597,11 +1660,6 @@ static u64 kms_head_vblank_count(const struct nv_rs_kms_head_state *hs)
 
 #define NV_RS_KMS_VBLANK_SEM_UPDATE_COUNT 0u
 #define NV_RS_KMS_VBLANK_SEM_RELEASE      2u
-
-static bool kms_vblank_sem_active(struct nv_rs_kms_head_state *hs)
-{
-	return atomic_read(&hs->dev->vblank_sem_count) > 0 && READ_ONCE(hs->active);
-}
 
 /* Starts the vblank work of a head that has semaphore controls. It stops itself while the head
  * is inactive, and without a hardware vblank IRQ (virtual heads) nothing else restarts it.
@@ -1670,6 +1728,7 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	struct nv_rs_kms_device *dev = hs->dev;
 	LIST_HEAD(pending);
 	struct nv_rs_vblank_waiter *w, *tmp;
+	enum kms_virtual_delivery tick;
 	u64 cur_hw_seq;
 	bool keep_running;
 	bool sem_active;
@@ -1682,7 +1741,8 @@ static void kms_vblank_work_fn(struct work_struct *work)
 	 * synchronize with already-detached waiters without cancelling other clients. */
 	mutex_lock(&hs->vblank_deliver_lock);
 	mutex_lock(&nv_rs_kms_lock);
-	if (!kms_virtual_tick(hs)) {
+	tick = kms_virtual_tick(hs);
+	if (tick == KMS_VBLANK_NONE) {
 		mutex_unlock(&nv_rs_kms_lock);
 		mutex_unlock(&hs->vblank_deliver_lock);
 		return;
@@ -1696,8 +1756,8 @@ static void kms_vblank_work_fn(struct work_struct *work)
 			atomic_dec(&hs->vblank_waiters_count);
 		}
 	}
-	keep_running = atomic_read(&hs->vblank_enabled) != 0;
-	sem_active = kms_vblank_sem_active(hs);
+	keep_running = tick == KMS_VBLANK_FRAME && atomic_read(&hs->vblank_enabled);
+	sem_active = tick == KMS_VBLANK_FRAME && kms_vblank_sem_active(hs);
 	if (!dev->has_physical_connectors && atomic_read(&hs->vblank_waiters_count) > 0)
 		need_virtual_rearm = true;
 	if (!keep_running && !sem_active && list_empty(&pending)) {
@@ -1705,9 +1765,11 @@ static void kms_vblank_work_fn(struct work_struct *work)
 		mutex_unlock(&hs->vblank_deliver_lock);
 		return;
 	}
-	hs->vblank_seq++;
-	if (!dev->has_physical_connectors)
-		hs->virt_vblank_seq++;
+	if (tick == KMS_VBLANK_FRAME) {
+		hs->vblank_seq++;
+		if (!dev->has_physical_connectors)
+			hs->virt_vblank_seq++;
+	}
 	/* stock runs vblank sem controls before NotifyVblank callbacks.
 	 * Physical heads advance only when a hardware IRQ raised hw_vblank_seq;
 	 * the work pass ENABLE starts and the watchdog must not release a
@@ -2575,7 +2637,9 @@ static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *dev,
 			     (owner_device_handle == 0 ||
 			      w->owner_device_handle == owner_device_handle))) {
 				list_move_tail(&w->link, &dropped);
-				atomic_dec(&dev->heads[i].vblank_waiters_count);
+				if (atomic_dec_and_test(&dev->heads[i].vblank_waiters_count) &&
+				    !dev->gpu_id)
+					kms_virtual_last_waiter_cancelled(&dev->heads[i]);
 			}
 		}
 	}
@@ -5615,6 +5679,10 @@ static u32 kms_set_eld_audio_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 {
 	u8 params[120];
 	struct pci_dev *hda_pdev;
+#ifdef __KERNEL__
+	struct device *hda_codecs[8] = { NULL };
+	unsigned int n_codecs = 0U;
+#endif
 	u32 clamped_len = min_t(u32, eld_len, NV_RS_KMS_ELD_MAX_BYTES);
 	u32 st;
 
@@ -5639,6 +5707,11 @@ static u32 kms_set_eld_audio_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 			pci_dev_put(hda_pdev);
 			return 0x00000059U; /* NV_ERR_OPERATING_SYSTEM */
 		}
+#ifdef __KERNEL__
+		n_codecs = nv_rs_modeset_audio_dynamic_power_get(
+			hda_pdev, hda_codecs,
+			(unsigned int)(sizeof(hda_codecs) / sizeof(hda_codecs[0])));
+#endif
 	}
 
 	st = kms_rm_control(dev->h_client, NV_KMS_H_DISP_COMMON,
@@ -5646,6 +5719,10 @@ static u32 kms_set_eld_audio_caps_gsp(struct nv_rs_kms_device *dev, u32 dpy_id,
 			    params, sizeof(params));
 
 	if (hda_pdev) {
+#ifdef __KERNEL__
+		if (n_codecs > 0U)
+			nv_rs_modeset_audio_dynamic_power_put(hda_codecs, n_codecs);
+#endif
 		pm_runtime_put_autosuspend(&hda_pdev->dev);
 		pci_dev_put(hda_pdev);
 	}
@@ -8166,6 +8243,24 @@ static bool kms_scanout_vram_unresolved(const struct nv_rs_kms_memory *mem)
 	       !container_of(mem, struct nv_rs_kms_mem_entry, mem)->scanout_vram_valid;
 }
 
+/* Verifies/re-arms a physical head's HW vblank IRQ and publishes the result to
+ * hs->vblank_irq_armed so callers never trust stale armed state or stay wedged
+ * after a transient re-arm failure. */
+static bool kms_rearm_head_vblank_irq(struct nv_rs_kms_device *dev, u32 head)
+{
+	struct nv_rs_kms_head_state *hs;
+
+	if (!dev || head >= dev->num_heads || head >= NV_RS_KMS_MAX_HEADS)
+		return false;
+	hs = &dev->heads[head];
+#ifdef __KERNEL__
+	if (dev->rm_open && hs->vblank_irq_slot >= 0)
+		WRITE_ONCE(hs->vblank_irq_armed,
+			   nv_rs_modeset_rearm_vblank_intr(dev->gpu_id, head) == 0);
+#endif
+	return READ_ONCE(hs->vblank_irq_armed);
+}
+
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			      const struct nv_rs_kms_head_commit *commit,
 			      void __iomem **out_wait_win_ctrl,
@@ -8647,6 +8742,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			}
 		}
 		kms_audio_enable_head(dev, head, hs, commit);
+		(void)kms_rearm_head_vblank_irq(dev, head);
 	} else {
 		if (cursor_changed) {
 			/* Fast Core update for cursor image/enable change without modeset or link retrain. */
@@ -8861,6 +8957,7 @@ static int kms_enable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	if (atomic_xchg(&hs->vblank_enabled, 1) == 0 && nv_rs_kms_wq)
 		kms_start_vblank_locked(hs);
 	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
+	(void)kms_rearm_head_vblank_irq(dev, head);
 	return 0;
 }
 
@@ -8880,6 +8977,7 @@ static void kms_disable_vblank(struct nv_rs_kms_device *dev, u32 head)
 	if (atomic_read(&hs->vblank_waiters_count) == 0 && !kms_vblank_sem_active(hs)) {
 		if (!dev->gpu_id) {
 			hs->virtual_deadline_ns = 0;
+			hs->virtual_next_frame_ns = 0;
 			hrtimer_try_to_cancel(&hs->virtual_timer);
 		}
 		cancel_delayed_work(&hs->vblank_work);
@@ -12607,7 +12705,8 @@ static long nv_rs_modeset_notify_vblank(struct nv_rs_modeset_file *f,
 	}
 	/* Reject physical-display NOTIFY_VBLANK when the head's HW IRQ is not armed so the
 	 * caller never blocks forever waiting on an IRQ that is never raised. */
-	if (kms_dev->has_physical_connectors && !kms_dev->heads[req[2]].vblank_irq_armed) {
+	if (kms_dev->has_physical_connectors &&
+	    !kms_rearm_head_vblank_irq(kms_dev, req[2])) {
 		mutex_unlock(&f->lock);
 		kfree(waiter);
 		kms_close_device(kms_dev);
@@ -14333,14 +14432,14 @@ static struct nv_rs_kms_device_slot *kms_vblank_sem_disp_locked(struct nv_rs_mod
 }
 
 /* Physical heads need an armed vblank IRQ before ENABLE can succeed. */
-static bool kms_vblank_sem_physical_irq_ok(const struct nv_rs_kms_device *kdev)
+static bool kms_vblank_sem_physical_irq_ok(struct nv_rs_kms_device *kdev)
 {
 	u32 h;
 
 	if (!kdev->has_physical_connectors)
 		return true;
 	for (h = 0; h < kdev->num_heads && h < NV_RS_KMS_MAX_HEADS; h++) {
-		if (!kdev->heads[h].vblank_irq_armed)
+		if (!kms_rearm_head_vblank_irq(kdev, h))
 			return false;
 	}
 	return true;

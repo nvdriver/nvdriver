@@ -45,7 +45,7 @@ impl LegacyHal {
             (0x40, base.get()),
             (0x48, SETUP_IDENTITY),
         ] {
-            object.image[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            crate::le::idx::put_u64(&mut object.image, offset, value);
         }
         Ok(object)
     }
@@ -2129,7 +2129,9 @@ pub mod pre_gsp_boot {
         Ok(())
     }
 
-    fn start_falcon(
+    /// `nvkm_falcon_v1_start` (Nouveau's `nvkm/falcon/v1.c`, Linux v6.8, MIT): a Falcon that has
+    /// the alias register is started through it.
+    pub(in crate::gpu) fn start_falcon(
         io: &mut impl crate::gpu::registers::RegisterIo,
         base: u32,
     ) -> Result<(), Gm107FecsError> {
@@ -2164,7 +2166,7 @@ pub mod pre_gsp_boot {
     }
 
     /// Pushes a FECS method once mailbox 0 is confirmed clear for its answer.
-    fn push_fecs_method(
+    pub(in crate::gpu) fn push_fecs_method(
         io: &mut impl crate::gpu::registers::RegisterIo,
         method: u32,
         data: u32,
@@ -2174,6 +2176,20 @@ pub mod pre_gsp_boot {
             .map_err(Gm107FecsError::Register)?;
         io.write32(NV_PGRAPH_PRI_FECS_METHOD_PUSH, method)
             .map_err(Gm107FecsError::Register)
+    }
+
+    /// Starts GPCCS, then FECS, once both are loaded (`gf100_gr_init_ctxctl_ext` in Nouveau's
+    /// `nvkm/engine/gr/gf100.c`, Linux v6.8, MIT). FECS mailbox 0 turns odd when they are ready.
+    pub(in crate::gpu) fn start_loaded_gpccs_fecs(
+        io: &mut impl crate::gpu::registers::RegisterIo,
+    ) -> Result<(), Gm107FecsError> {
+        clear_fecs_mailbox(io)?;
+        io.write32(GPCCS_FALCON_BASE + FALCON_DMACTL, 0)
+            .map_err(Gm107FecsError::Register)?;
+        io.write32(FECS_FALCON_BASE + FALCON_DMACTL, 0)
+            .map_err(Gm107FecsError::Register)?;
+        start_falcon(io, GPCCS_FALCON_BASE)?;
+        start_falcon(io, FECS_FALCON_BASE)
     }
 
     fn query_fecs_mailbox(
@@ -2479,14 +2495,7 @@ pub mod pre_gsp_boot {
                 images.gpccs_imem,
             )?;
 
-            clear_fecs_mailbox(io)?;
-            io.write32(GPCCS_FALCON_BASE + FALCON_DMACTL, 0)
-                .map_err(Gm107FecsError::Register)?;
-            io.write32(FECS_FALCON_BASE + FALCON_DMACTL, 0)
-                .map_err(Gm107FecsError::Register)?;
-
-            start_falcon(io, GPCCS_FALCON_BASE)?;
-            start_falcon(io, FECS_FALCON_BASE)?;
+            start_loaded_gpccs_fecs(io)?;
 
             let mut waited = 0u32;
             loop {
@@ -2748,30 +2757,23 @@ pub mod fifo {
         (fields == 0).then_some(copy)
     }
 
-    /// Encode an 8-byte Maxwell/Pascal channel runlist entry (`NV_RAMRL_ENTRY` type=CHID).
+    /// `copy` without the logical copy engines that have no bit in `present`.
+    pub fn keep_copy_engines(mut copy: [Option<u8>; 9], present: u32) -> [Option<u8>; 9] {
+        for (lce, runlist) in copy.iter_mut().enumerate() {
+            if present >> lce & 1 == 0 {
+                *runlist = None;
+            }
+        }
+        copy
+    }
+
+    /// Kepler's 8-byte channel runlist entry: the CHID alone (nouveau's `gk104_runl_insert_chan`).
     pub const fn encode_runlist_channel_v1(chid: u32) -> [u32; 2] {
         [chid & 0x0fff, 0]
     }
 
-    /// Encode an 8-byte Maxwell/Pascal TSG header runlist entry (`NV_RAMRL_ENTRY` type=TSG).
-    /// - word0: bit 0 = 1 (`TYPE_TSG`), bits `15:8` = timeslice (`scale << 4 | timeout`),
-    ///   bits `23:16` = `tsg_length`
-    /// - word1: bits `11:0` = `tsg_id`
-    pub const fn encode_runlist_tsg_v1(
-        tsg_id: u32,
-        tsg_length: u8,
-        timeslice_scale: u8,
-        timeslice_timeout: u8,
-    ) -> [u32; 2] {
-        let w0 = 1u32
-            | (((timeslice_timeout as u32) & 0xf) << 8)
-            | (((timeslice_scale as u32) & 0xf) << 12)
-            | ((tsg_length as u32) << 16);
-        let w1 = tsg_id & 0x0fff;
-        [w0, w1]
-    }
-
-    /// Pascal TSG identifier, timeslice and member count share word zero.
+    /// Maxwell's and Pascal's TSG entry, `_nv055353rm` (the HAL table `_nv006009rm` gives it to GM107..GP108):
+    /// identifier, type (bit 13), timeslice and member count share word zero.
     pub const fn encode_pascal_runlist_tsg(
         id: u32,
         length: u8,
@@ -2796,6 +2798,11 @@ pub mod fifo {
             channel | (runqueue << 14),
             (entry[2] >> 12) | (entry[3] << 20),
         ])
+    }
+
+    /// Maxwell's and GP100's channel entry, `_nv055350rm`: GP102's without the runqueue, which that function does not write.
+    pub const fn encode_maxwell_runlist_channel(entry: [u32; 4]) -> Option<[u32; 2]> {
+        encode_pascal_runlist_channel([entry[0] & !2, entry[1], entry[2], entry[3]])
     }
 
     /// Exact `_nv028203rm` + `_nv028191rm`: runlist base/submit + pending poll.
@@ -3017,6 +3024,21 @@ mod tests {
                 None,
                 None,
             ])
+        );
+        let present = crate::rmapi::providers::kernel_ce::GP100_PCIE_PRESENT;
+        assert_eq!(
+            fifo::keep_copy_engines(fifo::pascal_copy_runlists(gp100).unwrap(), present),
+            [
+                Some(6),
+                Some(7),
+                Some(0),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None
+            ]
         );
         assert_eq!(
             fifo::pascal_copy_runlists(gp104),
@@ -3596,7 +3618,20 @@ mod tests {
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp100), 8);
         assert_eq!(fifo::runlist_entry_size(chip::ChipId::Gp108), 8);
         assert_eq!(fifo::encode_runlist_channel_v1(0x42), [0x42, 0]);
-        assert_eq!(fifo::encode_runlist_tsg_v1(7, 4, 3, 8), [0x0004_3801, 7]);
+        // The list a Tesla M10 accepted: TSG 0 with eight channels, then channel 0 [O].
+        assert_eq!(
+            fifo::encode_pascal_runlist_tsg(0, 8, 3, 0x80),
+            Some([0x2200_e000, 0])
+        );
+        assert_eq!(
+            fifo::encode_maxwell_runlist_channel([0, 0, 0xfca7_c000, 0]),
+            Some([0, 0xf_ca7c])
+        );
+        // a runqueue is left out on Maxwell
+        assert_eq!(
+            fifo::encode_maxwell_runlist_channel([2, 0, 0x3fc0_0007, 3]),
+            Some([7, 0x33_fc00])
+        );
         assert_eq!(
             fifo::encode_pascal_runlist_tsg(7, 8, 4, 0x80),
             Some([0x2201_2007, 0])

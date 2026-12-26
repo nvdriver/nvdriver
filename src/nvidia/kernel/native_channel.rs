@@ -196,6 +196,8 @@ impl<M: Bar2Mapper, C: GrContext> NativeChannel<M, C> {
             context.close().map_err(Error::Context)?;
         }
         if let Some(mut context) = self.context.take() {
+            // SAFETY: `context.close()` succeeded above and `Option::take()` moved ownership
+            // exclusively to this local, so dropping it once cannot alias or double-drop.
             unsafe {
                 ManuallyDrop::drop(&mut context);
             }
@@ -204,6 +206,9 @@ impl<M: Bar2Mapper, C: GrContext> NativeChannel<M, C> {
         self.vm.close().map_err(Error::Vm)?;
         self.memory.close().map_err(Error::Memory)?;
         self.ids.rollback_unpublished().map_err(Error::Ids)?;
+        // SAFETY: `methods`, `vm`, `memory`, and `ids` all completed their unpublished close or
+        // rollback steps above; `self.closing` was already set and `self.closed` is set immediately
+        // after so no method will access or drop these `ManuallyDrop` fields again.
         unsafe {
             ManuallyDrop::drop(&mut self.methods);
             ManuallyDrop::drop(&mut self.vm);
