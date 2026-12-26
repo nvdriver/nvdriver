@@ -775,7 +775,7 @@ def audit_nvkms(stock_dir: pathlib.Path, open_gpu_root: pathlib.Path) -> list[di
             elif our_sizes.get(idx) == stock_sz:
                 status = "PARTIAL"
                 verif = None
-                note = f"cmd={idx} exact 580.178.04 paramSize={stock_sz} + deviceHandle validated in nvidia_rs_modeset.c (display/surface backend or per-cmd test pending)"
+                note = f"cmd={idx} matches 580.178.04 paramSize={stock_sz}; live handler and per-command test coverage not established"
             else:
                 status = "MISSING"
                 verif = None

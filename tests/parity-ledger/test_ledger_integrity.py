@@ -98,6 +98,26 @@ class RelocatedNvKmsTableTest(unittest.TestCase):
                 path=self.fixture(pathlib.Path(t),prefix)
                 self.assertEqual(mod.nvkms_param_sizes(path),[8+i*4 for i in range(66)])
 
+    def test_nvkms_size_match_alone_does_not_verify_a_handler(self):
+        mod = self.load_generator()
+        sizes = [0] * 66
+        sizes[59:61] = [20, 328]
+        with tempfile.TemporaryDirectory() as t:
+            root = pathlib.Path(t)
+            (root / "nvidia-modeset.ko").touch()
+            with mock.patch.object(mod, "nvkms_param_sizes", return_value=sizes), \
+                 mock.patch.object(mod, "ROOT", root):
+                (root / "kernel-open/nvidia-modeset").mkdir(parents=True)
+                (root / "kernel-open/nvidia-modeset/nvidia_rs_modeset.c").write_text(
+                    "[59] = 20, [60] = 328,\n"
+                )
+                rows = mod.audit_nvkms(root, root)
+        self.assertEqual(rows[59]["id"], "59:NVKMS_IOCTL_NOTIFY_VBLANK")
+        self.assertEqual(rows[60]["id"], "60:NVKMS_IOCTL_SET_FLIPLOCK_GROUP")
+        self.assertEqual(rows[60]["status"], "PARTIAL")
+        self.assertIsNone(rows[60]["verification"])
+        self.assertNotIn("deviceHandle validated", rows[60]["note"])
+
     def test_wrong_table_size_and_section_are_rejected(self):
         import tempfile
         mod=self.load_generator()
