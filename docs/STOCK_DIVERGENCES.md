@@ -3104,8 +3104,11 @@ a new entry starts at SD-26.
   the limit, 15 W below more than 1 C above, hold from 1 C below on, +5 W below that, and release about 5 C below.
   Recovery waits while a lower limit controls the policy. It steps or releases toward the policy maximum and
   remembers the memory row's own request (`0x8575`–`0x85d0`). Stock reports `SW_THERMAL` (`0x20`; PMU `0x15b83`, `_nv015017rm` `0x867210`, `_nv050849rm` `0x868b00`).
+  The enforced limit query (`0x2080a61f`, semantic row, `_nv051506rm` `0x9979fe`–`0x997a42`) reports the PMU's
+  arbitrated output, including reductions from the memory row.
 - **nvdriver:** while active with temperature and power readings, the worker applies the memory row every 200 ms through
   `PowerCapGovernor` (555 MHz floor, `SW_POWER_CAP` `0x4`). The GPU die keeps its fixed thermal steps.
+  The enforced limit query reports the user or board-default limit. The memory cap is applied inside the governor.
 - **Why:** nvdriver sends the PMU neither the HBM2 thermal device (SD-230) nor a thermal policy.
 - **Stock's likely reason:** guess: the PMU keeps regulating even if the host CPU is busy or stalled.
 - **Suspect it when:** hot memory recovers slowly or stays above its limit on copy loads that need GPC below 555 MHz.
