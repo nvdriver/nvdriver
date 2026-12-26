@@ -1300,7 +1300,7 @@ static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *dev);
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *dev);
 static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id);
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *hs);
-static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head);
+static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head, bool audio_returns);
 static bool kms_core_update_sync(struct nv_rs_kms_device *dev, unsigned long limit);
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev,
 				   struct nv_rs_kms_head_state *hs,
@@ -3697,7 +3697,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 				kms_audio_disable_head(dev, &dev->heads[i], false);
 				if (kms_head_needs_quiesce(&dev->heads[i])) {
 					need_quiesce = true;
-					if (kms_hw_detach_head_core(dev, (u32)i) == 0) {
+					if (kms_hw_detach_head_core(dev, (u32)i, false) == 0) {
 						dev->heads[i].hw_active = false;
 						dev->heads[i].hw_detach_pending = false;
 					} else if (dev->heads[i].hw_dsc_enabled &&
@@ -7505,11 +7505,19 @@ static bool ca_firmware_head(const struct nv_rs_kms_device *dev, u32 head)
 	       !hs->hw_active && !hs->hw_mode.hdisplay && !hs->hw_win_off;
 }
 
+/* Whether kms_core_update_sync() can wait until an update has latched. Not on C9+: the method differs. */
+static bool kms_core_has_notifier(struct nv_rs_kms_device *dev)
+{
+	return dev->notify_ready && !nvdisp_core_is_c9_plus(dev);
+}
+
 /* Submits Core channel head detach (window detach, cursor off, CRC off, DISPLAY_ID0=0,
  * CORE_UPDATE) and waits until the update has latched, as stock's heads-off update does (nvEvoUpdateAndKickOff with
  * sync, 620.85.02 nvkms-evo.c), so scanout is confirmed quiesced before the caller touches DP sink DSC / GPU FEC link
- * controls or frees the display channels. -EBUSY may be tried again at once; -ETIMEDOUT has already waited 3 s. */
-static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
+ * controls or frees the display channels. -EBUSY may be tried again at once; -ETIMEDOUT has already waited 3 s.
+ * `audio_returns`: the mode set that follows turns this head's audio on again, so the sound device stays present
+ * (NV_ELD_PRE_MODESET in stock's nvHdmiDpEnableDisableAudio). */
+static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head, bool audio_returns)
 {
 	u32 hbase, win = head;
 	void __iomem *core_ctrl;
@@ -7533,7 +7541,7 @@ static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 	if (!nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 80U + 56U))
 		return -EBUSY;
 	/* Tear down head audio only after confirming Core ring space for detach. */
-	kms_audio_disable_head(dev, hs, false);
+	kms_audio_disable_head(dev, hs, audio_returns);
 	/* Detach the SOR as well: nouveau does it in
 	 * nv50_sor_atomic_disable() -> nv_encoder->update(..., NULL, ...)
 	 * -> SOR_SET_CONTROL = 0.  Leaving the SOR enabled keeps the output
@@ -7564,9 +7572,9 @@ static int kms_hw_detach_head_core(struct nv_rs_kms_device *dev, u32 head)
 			hbase + NVDISP_HEAD_SET_DISPLAY_ID0, 0U);
 	ca_independent_core_update(dev, head);
 	/* An empty push buffer only means that the engine took the methods. With the head still on, GSP-RM stalls when it
-	 * frees the window channel. No notifier: C9+ (the method differs), or a session without one.
+	 * frees the window channel.
 	 * stock divergence SD-57: a lost notification is an error here; stock logs it and goes on. */
-	if (dev->notify_ready && !nvdisp_core_is_c9_plus(dev))
+	if (kms_core_has_notifier(dev))
 		return kms_core_update_sync(dev, jiffies + msecs_to_jiffies(3000U)) ? 0 : -ETIMEDOUT;
 	nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 			NVDISP_CORE_UPDATE, 0U);
@@ -7627,11 +7635,11 @@ static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *dev,
 	}
 }
 
-/* Quiesces any active compressed scanout or unconfirmed prior detach on `head`
- * (or another head still referencing `new_dpy_id`) before SOR/DP link controls
+/* Turns off `head` and any other head still referencing `new_dpy_id`, if it is on or its
+ * prior detach is unconfirmed, before SOR/DP link controls
  * or sink DSC/FEC state are mutated. Returns 0 once safe to proceed. */
 static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
-					   u32 head, u32 new_dpy_id)
+					   u32 head, u32 new_dpy_id, bool audio_returns)
 {
 	u32 h;
 
@@ -7640,8 +7648,11 @@ static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 
 		if (h != head && oh->hw_dpy_id != new_dpy_id)
 			continue;
-		if (kms_head_needs_quiesce(oh)) {
-			int rc = kms_hw_detach_head_core(dev, h);
+		/* GSP-RM refuses to train the link of a head that is on (0xffff). Stock turns a DisplayPort head off in an
+		 * update of its own first (IsProposedModeSetStateOneApiHeadIncompatible, 620.85.02 nvkms-modeset.c).
+		 * stock divergence SD-58: here this goes for every output. */
+		if (oh->hw_active || kms_head_needs_quiesce(oh)) {
+			int rc = kms_hw_detach_head_core(dev, h, h == head && audio_returns);
 
 			if (rc) {
 				oh->hw_detach_pending = true;
@@ -7651,6 +7662,9 @@ static int kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *dev,
 								oh->hw_dpy_id);
 				return rc;
 			}
+			/* Without a notifier the engine has only taken the methods: give the head time to go off. */
+			if (oh->hw_active && !kms_core_has_notifier(dev))
+				msleep(40);
 			oh->hw_active = false;
 			oh->hw_detach_pending = false;
 			if (oh->hw_dsc_enabled && oh->hw_dpy_id != 0) {
@@ -8260,7 +8274,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	struct nv_rs_kms_head_state *hs;
 	u64 cur_handle_id;
 	u32 crop_xy = 0U, crop_wh = 0U;
-	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off, have_surface;
+	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off, have_surface, audio_returns;
 
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
@@ -8292,7 +8306,7 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		}
 
 		if (!hs->hw_disable_cleanup_pending) {
-			int rc = kms_hw_detach_head_core(dev, head);
+			int rc = kms_hw_detach_head_core(dev, head, false);
 
 			if (rc) {
 				/* Detach is unconfirmed; force quiesce + full Core modeset if
@@ -8485,7 +8499,12 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 			if (secondary_tile < 0)
 				return secondary_tile;
 		}
-		quiesce_rc = kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id);
+		audio_returns = (hs->hw_audio_active ? hs->hw_audio_dpy_id : hs->hw_audio_cleanup_dpy_id) ==
+					commit->dpy_id &&
+				commit->audio_eld_len > 0U &&
+				(commit->connector_type == NV_RS_KMS_CONN_HDMI ||
+				 commit->connector_type == NV_RS_KMS_CONN_DP);
+		quiesce_rc = kms_hw_quiesce_heads_for_enable(dev, head, commit->dpy_id, audio_returns);
 		if (quiesce_rc)
 			return quiesce_rc;
 		/* GET catching PUT only confirms consumption of the boot detach. */
@@ -8495,19 +8514,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 		win_off = win_off && !hs->hw_win_off;
 		if (!adopted && !nvdisp_pb_make_room(core_ctrl, &dev->core_pb, &dev->core_put, 352U))
 			return -EBUSY;
-		/* Tear down prior audio only after mode validation, Core quiesce, and
-		 * Core ring space checks succeed so a rejected/busy modeset never mutes
-		 * currently running audio. */
-		if (hs->hw_audio_active || hs->hw_audio_cleanup_mask != 0U) {
-			u32 cur_dpy = hs->hw_audio_active ?
-				      hs->hw_audio_dpy_id :
-				      hs->hw_audio_cleanup_dpy_id;
-			bool will_reenable = cur_dpy == commit->dpy_id &&
-					     commit->audio_eld_len > 0U &&
-					     (commit->connector_type == NV_RS_KMS_CONN_HDMI ||
-					      commit->connector_type == NV_RS_KMS_CONN_DP);
-			kms_audio_disable_head(dev, hs, will_reenable);
-		}
+		/* The quiesce above stopped the audio of a running head. This retries what a failed RM control left, and
+		 * sends the PRE_MODESET ELD once more when the audio returns: its cleanup bit stays set until then. */
+		if (hs->hw_audio_active || hs->hw_audio_cleanup_mask != 0U)
+			kms_audio_disable_head(dev, hs, audio_returns);
 		/* Reusing commit->dpy_id invalidates any prior disconnect observation. */
 		if (commit->dpy_id != 0U)
 			kms_dp_clear_disconnected(dev, commit->dpy_id);

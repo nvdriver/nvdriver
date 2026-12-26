@@ -2404,6 +2404,22 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_head_core`, `kms_core_update_sync`).
 - **Status:** open.
 
+### SD-58: a head that is set again is turned off first on every output
+- **Stock:** a changed head is turned off in an update of its own only if it is incompatible with the new state
+  (`IsProposedModeSetStateOneApiHeadIncompatible` and its caller, 620.85.02 `nvkms-modeset.c`): always on DisplayPort,
+  and for HDMI FRL, two heads on one output, a changed head or output mapping, DDC partners or too few SORs. A plain
+  HDMI or DVI head that only changes its mode gets the shutdown and the new mode in the same update.
+- **nvdriver:** every head is turned off first, whatever its output, and the driver waits for it. For a mode change that
+  DRM knows about, its commit helper calls the disable path. For one that only nvidia-modeset sees (a framebuffer that
+  goes from 8 to 10 bit or back), `kms_hw_quiesce_heads_for_enable` does it.
+- **Why:** one path for all outputs, the same one that a disable uses.
+- **Stock's likely reason:** guess: one dark step less on outputs without link training.
+- **Suspect it when:** an HDMI or DVI monitor stays dark longer at a mode change than with stock, or goes dark when a
+  program switches between 8 and 10 bit.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_quiesce_heads_for_enable`),
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_atomic_commit_tail`).
+- **Status:** open.
+
 ## DRM
 
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one
