@@ -983,7 +983,7 @@ fn displayid_detailed_timing(
     if d[3] & 0x70 != 0 {
         return None;
     }
-    let word = |lo: u8, hi: u8| (u32::from(lo) | (u32::from(hi) << 8)) + 1;
+    let word = |lo: u8, hi: u8| u32::from(crate::le::idx::u16(&[lo, hi], 0)) + 1;
     let clock =
         ((u32::from(d[0]) | (u32::from(d[1]) << 8) | (u32::from(d[2]) << 16)) + 1) * clock_unit;
     let hdisplay = word(d[4], d[5]);
