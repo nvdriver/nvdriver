@@ -340,7 +340,7 @@ pub const fn classify_boot_rail_cap(pwm0: u32, pwm1: u32) -> RailCap {
     }
 }
 
-const fn classify_boot_rail_uv(rail_uv: u32) -> RailCap {
+pub const fn classify_boot_rail_uv(rail_uv: u32) -> RailCap {
     if rail_uv >= V100_BOOT_RAIL_UV {
         return RailCap::Nominal;
     }

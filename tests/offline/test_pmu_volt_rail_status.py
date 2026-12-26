@@ -162,9 +162,10 @@ def extract_production(bringup_path: Path) -> str:
         body = body.replace("crate::clock::", "clock::")
         body = body.replace("fan_cooler_words(io.registers)", "fan_cooler_words(&mut io.registers)")
         body = body.replace("runtime_hbm_temperature(io.registers)", "runtime_hbm_temperature(&mut io.registers)")
-        if name in ("pmu_read_vid_pwm", "runtime_pmu_volt_sample_verified_status"):
+        if name == "runtime_pmu_volt_sample_verified_status":
             # The host fixture owns its registers. The kernel PmuIo borrows them.
             body = body.replace("read_vid0_pwm_pair(io.registers)", "read_vid0_pwm_pair(&mut io.registers)")
+        body = body.replace("pmu_read_vid_pwm(io.registers)", "pmu_read_vid_pwm(&mut io.registers)")
         body = body.replace(
             "field!(io, transport).has_failed()",
             "io.state.transport.borrow().has_failed()",

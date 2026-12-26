@@ -7898,31 +7898,27 @@ fn read_vid0_pwm_pair(regs: &mut LockedGpuRegisters) -> (u32, u32) {
     (pwm0, pwm1)
 }
 
-/// Reads the startup boot-voltage GPC cap, retrying up to three times on `RailCap::Unknown`
-/// so a transient bad read at open cannot pin a healthy board to `MIN_SAFE_GPC_NDIV`.
+/// Try one PWM pair and up to three 100 µs retries before using a settled rail.
 #[inline(never)]
-fn read_startup_boot_volt_cap(regs: &mut LockedGpuRegisters) -> u16 {
-    use nv_rs_core::gpu::gv100_p0_boost::{boot_volt_max_gpc_ndiv, classify_boot_rail_cap, RailCap};
-    for attempt in 0..4u32 {
-        if attempt > 0 {
-            // SAFETY: `nv_rs_os_busy_us` is a kernel microsecond delay helper.
+fn pmu_read_vid_pwm(regs: &mut LockedGpuRegisters) -> Option<pmu_volt::VidPwmReading> {
+    for attempt in 0..4 {
+        if attempt != 0 {
+            // SAFETY: `nv_rs_os_busy_us` is a kernel microsecond delay helper with a bounded wait.
             unsafe { nv_rs_os_busy_us(100) };
         }
         let (pwm0, pwm1) = read_vid0_pwm_pair(regs);
-        let cap = classify_boot_rail_cap(pwm0, pwm1);
-        if cap != RailCap::Unknown {
-            return boot_volt_max_gpc_ndiv(cap);
+        if let Some(reading) = pmu_volt::PwmVoltScale::STANDARD.decode_sample(pwm0, pwm1).settled() {
+            return Some(reading);
         }
     }
-    boot_volt_max_gpc_ndiv(RailCap::Unknown)
+    None
 }
 
-#[cfg(not(nv_rs_edu_guest))]
-#[inline]
-fn pmu_read_vid_pwm(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
-    let (pwm0, pwm1) = read_vid0_pwm_pair(io.registers);
-    let reading = pmu_volt::PwmVoltScale::STANDARD.decode_sample(pwm0, pwm1).settled()?;
-    Some((reading.period, reading.rail_uv))
+#[inline(never)]
+fn read_startup_boot_volt_cap(regs: &mut LockedGpuRegisters) -> u16 {
+    use nv_rs_core::gpu::gv100_p0_boost::{boot_volt_max_gpc_ndiv, classify_boot_rail_uv, RailCap};
+    let cap = pmu_read_vid_pwm(regs).map_or(RailCap::Unknown, |pwm| classify_boot_rail_uv(pwm.rail_uv));
+    boot_volt_max_gpc_ndiv(cap)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -9171,11 +9167,12 @@ fn runtime_pmu_volt_ask(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> (u32, u32) {
-    *field!(io, volt_groups_loaded) = Some(false);
-    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-    let Some(initial_pwm) = pmu_read_vid_pwm(io) else {
+    let Some(initial_pwm) = pmu_read_vid_pwm(io.registers) else {
         return (0x80, 0x80);
     };
+    *field!(io, volt_groups_loaded) = Some(false);
+    // SAFETY: The locked registers hold the active GPU PCI token for this call.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
 
     let Some(volt_bounds) = *field!(io, vbios_volt_bounds) else { return (pmu_fbq::INVALID_STATE.0, (pmu_fbq::INVALID_STATE.0 & 0xff) << 8); };
     let first_rail_err = |st: u32| (st != 0).then_some((st, (st & 0xff) << 8));
@@ -9192,8 +9189,8 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     if let Some(err) = first_rail_err(pmu_acquire_voltage_authority(io, gpu_id)) {
         return err;
     }
-    let (raw_period, measured_uv) = if had_held_mutation {
-        let Some(fresh) = pmu_read_vid_pwm(io) else {
+    let pwm = if had_held_mutation {
+        let Some(fresh) = pmu_read_vid_pwm(io.registers) else {
             return (0x80, 0x80);
         };
         fresh
@@ -9201,8 +9198,8 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
         initial_pwm
     };
     let hw_boot_uv = match floor_boot_uv {
-        Some(floor) => measured_uv.min(floor),
-        None => measured_uv,
+        Some(floor) => pwm.rail_uv.min(floor),
+        None => pwm.rail_uv,
     };
 
     // Upload THERM_DEVICE[0] (GPU TSENSE) + THERM_CHANNEL[0..16] before VOLT_LOAD so
@@ -9216,7 +9213,7 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     let mut dev_hdr = [0u8; pmu_volt::VOLT_DEVICE_HDR_BYTES];
     pmu_volt::write_volt_device_grp_hdr(&mut dev_hdr, 0x01);
     let mut dev_ent = [0u8; pmu_volt::VOLT_DEVICE_ENTRY_BYTES];
-    pmu_volt::write_volt_device_pwm_entry(&mut dev_ent, raw_period, 300_000, 1_000_000, volt_bounds);
+    pmu_volt::write_volt_device_pwm_entry(&mut dev_ent, pwm.period, 300_000, 1_000_000, volt_bounds);
     if !pmu_stage_volt_group(
         io,
         pmu_volt::SS_OFF_VOLT_DEVICE_SET,
