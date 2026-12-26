@@ -128,13 +128,11 @@ pub fn gp104_ram_type(rom: &[u8], io: &mut impl RegisterIo) -> Result<u32, NvSta
         } else {
             le::idx::u32(d, 5)
         };
-        (ptr != 0).then(|| rom.get(ptr as usize..)).flatten()
+        parse_memory_table((ptr != 0).then(|| rom.get(ptr as usize..)).flatten()?)
     });
-    if let Some(table) = table {
+    if let Some((entries, stride)) = table {
         let strap = read_strap(rom, virtual_token, io)?;
-        if let Some(ram_type) = group_zero_ram_type(table, strap) {
-            return Ok(ram_type);
-        }
+        return Ok(group_zero_ram_type(entries, stride, strap));
     }
     let mode = (read_register(io, FBPA_FBIO_BROADCAST)? & 15) as u8;
     // The GP104 binder stops at _nv045288rm; later chips add modes 12..15.
@@ -144,29 +142,29 @@ pub fn gp104_ram_type(rom: &[u8], io: &mut impl RegisterIo) -> Result<u32, NvSta
         0
     })
 }
-// _nv000180rm packed format selection; failed read falls back to FBIO, no match returns 0.
-fn group_zero_ram_type(table: &[u8], strap: u32) -> Option<u32> {
+// _nv000180rm packed format validation; invalid/OOB/unpopulated tables fall back to FBIO.
+fn parse_memory_table(table: &[u8]) -> Option<(&[u8], usize)> {
     let h = table.get(..5)?;
     if h[0] != 0x10 || h[1] < 5 || !matches!(h[2], 4 | 5 | 7..=12 | 14) {
         return None;
     }
     let (start, stride) = (usize::from(h[1]), usize::from(h[2]));
     let entries = table_slice(table, 0, start, stride, usize::from(h[3]))?.get(start..)?;
+    let has_entry = entries.chunks_exact(stride).any(|r| r[0] & 15 != 15);
+    has_entry.then_some((entries, stride))
+}
+fn group_zero_ram_type(entries: &[u8], stride: usize, strap: u32) -> u32 {
     const TYPES: [u32; 16] = [3, 7, 11, 8, 12, 14, 15, 13, 16, 17, 18, 22, 20, 21, 0, 0];
-    let (mut populated, mut selected) = (false, 0);
+    let mut selected = 0;
     for record in entries.chunks_exact(stride) {
         let kind = usize::from(record[0] & 15);
-        if kind == 15 {
-            continue;
-        }
-        populated = true;
         let group_and_strap = record.get(4).copied().unwrap_or(0);
         let number = (record[0] >> 4) | (group_and_strap & 16);
-        if group_and_strap & 15 == 0 && u32::from(number) == strap {
+        if kind != 15 && group_and_strap & 15 == 0 && u32::from(number) == strap {
             selected = TYPES[kind];
         }
     }
-    populated.then_some(selected)
+    selected
 }
 #[cfg(test)]
 mod tests {
@@ -208,10 +206,9 @@ mod tests {
         }
         rom
     }
-    fn vtok(v: u8, s: u16, p: u32) -> Option<BitTokenEntry> {
-        let (id, data_version, data_size, data_ptr) = (b'V', v, s, p);
+    fn vtok(data_version: u8, data_size: u16, data_ptr: u32) -> Option<BitTokenEntry> {
         Some(BitTokenEntry {
-            id,
+            id: b'V',
             data_version,
             data_size,
             data_ptr,
@@ -286,10 +283,15 @@ mod tests {
         le::idx::copy(&mut v3[0x80..0x99], &rows);
         assert_eq!(ram(&v3, &[(STRAP, 3)]), Ok(16));
         assert_eq!(ram(&v3[..255], &[(fbio, 4)]), Ok(8));
-        // Unpopulated (kind=15) and missing memory token fall back to FBIO mode (< 12).
-        le::idx::copy(&mut rom[0x80..0x8a], &[0x10, 5, 5, 1, 0, 0x1f, 0, 0, 0, 0]);
-        for (mode, want) in [(4, 8), (7, 15), (8, 16), (12, 0)] {
-            assert_eq!(ram(&rom, &[(STRAP, 1), (fbio, mode)]), Ok(want));
+        // Unpopulated, invalid-header, OOB, and missing tables skip strap read -> FBIO (< 12).
+        for (hdr, mode, want) in [
+            (&[0x10, 5, 5, 1, 0, 0x1f][..], 4, 8),
+            (&[0x20, 5, 5, 1], 7, 15),
+            (&[0x10, 5, 5, 255], 8, 16),
+            (&[0x10, 5, 5, 255], 12, 0),
+        ] {
+            le::idx::copy(&mut rom[0x80..0x80 + hdr.len()], hdr);
+            assert_eq!(ram(&rom, &[(fbio, mode)]), Ok(want));
         }
         assert_eq!(ram(&build_rom(&[]), &[(fbio, 8)]), Ok(16));
     }
