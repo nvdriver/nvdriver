@@ -582,7 +582,7 @@ fn fb_block(
         raw_lock
     };
 
-    // stock divergence SD-269: host CPU must NOT clear HOST_PAUSE_1620/26F0 or
+    // stock divergence SD-310: host CPU must NOT clear HOST_PAUSE_1620/26F0 or
     // assert PMU_OUTPUT_SET FB_PAUSE over PCIe because those registers pause
     // host/BAR completions when driven outside PMU Falcon microcode. At
     // adapter_start time SDDM is stopped and zero channels exist, so only the

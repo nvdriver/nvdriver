@@ -4085,7 +4085,7 @@ a new entry starts at SD-26.
   (`subdevice_control_tail`, comment `stock divergence SD-207`).
 - **Status:** open.
 
-### SD-269: Quadro K2200 (`GM107GL`) MCLK boost holds `DISP_FB_LOCK` without host/PMU `FB_PAUSE`
+### SD-310: Quadro K2200 (`GM107GL`) MCLK boost holds `DISP_FB_LOCK` without host/PMU `FB_PAUSE`
 
 - **Stock:** in 580.178.04 `nv-kernel.o_binary`, `_nv042819rm`–`_nv042823rm` only read `0x0010_a7ec` diagnostically; host RM never writes `PMU_OUTPUT_SET`/`CLR` (`0x0010_a7e0`/`0x0010_a7e4`) or `0x0000_1620`/`0x0000_26f0`, while display-lock helpers `_nv035165rm`/`_nv035198rm` reference `0x0062_c000`. Physical Quadro K2200 (`10de:13ba`) register captures around P8 (`405 MHz`) ↔ P0 (`2505.6 MHz`) confirm `DISP_FB_LOCK` (`0x0062_c000`) is `0x00ff_ffff` under active display and `0` headless, with `0x0000_1620`/`0x0000_26f0` unchanged from host.
 - **nvdriver:** `gm107_mclk_boost::fb_block` does not clear `0x0000_1620` / `0x0000_26f0` or assert `PMU_OUTPUT_SET` bit 2 over PCIe from the host CPU. Instead it holds only the display ISO FB lock (`DISP_FB_LOCK`, `0x0062_c000 = 0x0f0f_0000`) when non-zero (and skips writing it on headless boots where `DISP_FB_LOCK == 0`).
