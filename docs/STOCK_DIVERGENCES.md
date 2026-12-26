@@ -970,7 +970,8 @@ Existing entries keep their original numbers.
 - **nvdriver:** the 1 Hz runtime tick prints one Xid 48 line per poll, without an address and without Xid 171. It lists
   each `partition/subpartition` whose count is above its last readable value (physical partition numbers, as in stock).
   Sampling starts before any startup memory-clock raise. An unreadable subpartition keeps its previous count.
-  A first readable count establishes a baseline without Xid 48 or clock backoff.
+  A second startup sample fills baselines that are still unknown. A first readable count
+  establishes a baseline without Xid 48 or clock backoff.
 - **Why:** there is no FBPA interrupt service here, and the address words are not read. `nvdriver-tune` lowers the memory
   clock once per Xid 48 line, so one poll must not print several.
 - **Stock's likely reason:** guess: the address is needed to retire the page.

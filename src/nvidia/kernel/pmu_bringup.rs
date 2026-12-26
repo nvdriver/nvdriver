@@ -5257,7 +5257,7 @@ fn runtime_init_tick_aux(
     let precharged = goes_on && io.registers.device_id().is_ok_and(|id| runtime_hbm_precharge(io, id));
     // A fault during the first clock raise must be visible to the first tick.
     let history = init_hbm_ecc(field!(io, hbm_ecc));
-    poll_and_publish_ecc(io.registers, history);
+    poll_and_publish_ecc(io.registers, history, true);
     let (hbm_session, hbm_write_tracker) =
         runtime_hbm_startup(io.registers, goes_on, precharged);
     let init_power_mw = ina3221_loc
@@ -5314,6 +5314,8 @@ fn runtime_init_tick_aux(
     });
     // Seed the floor after startup's first power read if no sensor watches input limits (SD-186).
     seed_power_cap_gov(io, ina3221_loc.is_some(), &mut aux.power_cap_gov, applied_gpc_ndiv);
+    // Fill missing baselines without absorbing errors seen during the clock raise.
+    poll_and_publish_ecc(io.registers, history, true);
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -6084,7 +6086,7 @@ fn report_hbm_ecc_backoff(
 ) {
     use nv_rs_core::gpu::hbm_clock::HbmBackoffReason;
 
-    let ecc = poll_and_publish_ecc(regs, history);
+    let ecc = poll_and_publish_ecc(regs, history, false);
     if ecc.delta_dbe != 0 {
         // SAFETY: it takes plain numbers and only writes a log line.
         unsafe {
@@ -6100,7 +6102,7 @@ fn report_hbm_ecc_backoff(
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn poll_and_publish_ecc(regs: &mut LockedGpuRegisters, history: &mut HbmEccHistory) -> HbmEccPoll {
+fn poll_and_publish_ecc(regs: &mut LockedGpuRegisters, history: &mut HbmEccHistory, seed_only: bool) -> HbmEccPoll {
     let pci = regs.pci_token();
     // SAFETY: `pci` is the live token held by `regs` (`LockedGpuRegisters`) for an open runtime GPU.
     if unsafe { crate::rmapi_node::live_ecc_needs_expected_mask(pci) } {
@@ -6124,8 +6126,12 @@ fn poll_and_publish_ecc(regs: &mut LockedGpuRegisters, history: &mut HbmEccHisto
     unsafe {
         crate::rmapi_node::update_live_ecc(pci, &ecc);
     }
-    let (risen_subps, delta_dbe) = ecc.take_dbe_increases(&mut history.dbe);
-    let new_sbe = ecc.take_sbe_increase(&mut history.sbe);
+    let ((risen_subps, delta_dbe), new_sbe) = if seed_only {
+        ecc.seed_missing_baselines(&mut history.dbe, &mut history.sbe);
+        ((0, 0), false)
+    } else {
+        (ecc.take_dbe_increases(&mut history.dbe), ecc.take_sbe_increase(&mut history.sbe))
+    };
     HbmEccPoll { sbe: ecc.total_sbe, dbe: ecc.total_dbe, risen_subps, delta_dbe, new_sbe }
 }
 
