@@ -13,6 +13,7 @@ import tempfile
 import unittest
 
 SCRIPT = Path(__file__).resolve().parents[2] / "tools/vm/build_initramfs.sh"
+SUBPROCESS_TIMEOUT = 30
 
 
 class ArchiveBuildTests(unittest.TestCase):
@@ -54,7 +55,8 @@ class ArchiveBuildTests(unittest.TestCase):
                    NV_RS_VMLINUZ=str(kernel or self.root / "kernel"), PATH=f"{self.bin_dir}:/usr/bin:/bin")
         env.update(overrides)
         result = subprocess.run(["/bin/sh", str(self.script)], env=env,
-                                capture_output=True, text=True, check=False)
+                                capture_output=True, text=True, check=False,
+                                timeout=SUBPROCESS_TIMEOUT)
         self.assertNotIn("unexpected sudo invocation", result.stderr)
         self.assertFalse(list(self.output.parent.glob(".initramfs.*")))
         return result
@@ -273,7 +275,8 @@ class ArchiveBuildTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         with gzip.open(self.output) as archive:
             if cpio:
-                listing = subprocess.run([cpio, "-it"], input=archive.read(), capture_output=True, check=True)
+                listing = subprocess.run([cpio, "-it"], input=archive.read(), capture_output=True, check=True,
+                                         timeout=SUBPROCESS_TIMEOUT)
                 members = listing.stdout.splitlines()
             else:
                 members = archive.read().split(b"\0")
@@ -288,7 +291,7 @@ class ArchiveBuildTests(unittest.TestCase):
         src = self.root / "prog.c"
         src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
         busybox_elf = self.root / "busybox"
-        subprocess.run([cc, str(src), "-o", str(busybox_elf)], check=True)
+        subprocess.run([cc, str(src), "-o", str(busybox_elf)], check=True, timeout=SUBPROCESS_TIMEOUT)
         # Keep rmapi_user_test as a plain non-dynamic fixture so this also proves
         # busybox itself triggers staging of its dynamic loader and libraries.
         ldd_out = subprocess.run(
@@ -297,6 +300,7 @@ class ArchiveBuildTests(unittest.TestCase):
             capture_output=True,
             text=True,
             check=True,
+            timeout=SUBPROCESS_TIMEOUT,
         ).stdout
         expected_paths = sorted(
             tok for tok in ldd_out.split() if tok.startswith("/")
@@ -331,7 +335,8 @@ class ArchiveBuildTests(unittest.TestCase):
         self.stub("cpio", 'cat >/dev/null\nprintf "linked archive"')
         env = dict(os.environ, BUSYBOX=str(self.root / "busybox"), NV_RS_VMLINUZ=str(self.root / "kernel"),
                    NV_RS_INITRAMFS_HOST_ROOT=str(host), PATH=f"{self.bin_dir}:/usr/bin:/bin")
-        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False)
+        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
+                                timeout=SUBPROCESS_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(os.readlink(guest_root / "lib"), "usr/lib")
         self.assertEqual(os.readlink(guest_root / "lib64"), "usr/lib")
@@ -339,13 +344,15 @@ class ArchiveBuildTests(unittest.TestCase):
         self.assertTrue((guest_root / "usr/lib").is_dir())
         self.assertFalse((guest_root / "usr/lib/ld-linux-x86-64.so.2").exists())
         # a second build keeps the links as they are
-        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False)
+        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
+                                timeout=SUBPROCESS_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(os.readlink(guest_root / "usr/lib64"), "../usr/lib")
         # the host's /usr/lib64 becomes a directory of its own: the next build drops the alias it no longer has
         os.unlink(host / "usr/lib64")
         (host / "usr/lib64").mkdir()
-        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False)
+        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
+                                timeout=SUBPROCESS_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse((guest_root / "usr/lib64").is_symlink())
         self.assertEqual(os.readlink(guest_root / "lib64"), "usr/lib")
@@ -360,7 +367,7 @@ class ArchiveBuildTests(unittest.TestCase):
             env = dict(os.environ, BUSYBOX=str(self.root / "busybox"), NV_RS_VMLINUZ=str(self.root / "kernel"),
                        NV_RS_INITRAMFS_LOCK_WAIT="1", PATH=f"{self.bin_dir}:/usr/bin:/bin")
             result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True,
-                                    check=False)
+                                    check=False, timeout=SUBPROCESS_TIMEOUT)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("another build_initramfs.sh", result.stderr)
         self.assertFalse(self.output.exists())
@@ -408,7 +415,8 @@ class ArchiveBuildTests(unittest.TestCase):
         self.stub("cpio", 'cat >/dev/null\nprintf "static archive"')
         env = dict(os.environ, NV_RS_VMLINUZ=str(self.root / "kernel"), PATH=f"{self.bin_dir}:/usr/bin:/bin")
         env.pop("BUSYBOX", None)
-        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False)
+        result = subprocess.run(["/bin/sh", str(self.script)], env=env, capture_output=True, text=True, check=False,
+                                timeout=SUBPROCESS_TIMEOUT)
         self.assertEqual(result.returncode, 0, result.stderr)
         staged = (self.root / "target/vm/root/bin/busybox").read_text(encoding="utf-8")
         self.assertIn("static-busybox", staged)
@@ -435,6 +443,7 @@ class ArchiveBuildTests(unittest.TestCase):
             capture_output=True,
             text=True,
             check=False,
+            timeout=SUBPROCESS_TIMEOUT,
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("ldd is required", result.stderr)
