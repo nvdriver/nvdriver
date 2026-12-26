@@ -3988,25 +3988,35 @@ class SignalPolicyTests(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError) as cm_txt:
             vfio.sh("echo 'modprobe: FATAL: Module vfio-pci not found' >&2; exit 1")
         self.assertIsInstance(cm_txt.exception, vfio.HostStepError)
-        self.assertIn("modprobe: FATAL: Module vfio-pci not found", str(cm_txt.exception))
+        self.assertTrue(
+            str(cm_txt.exception).endswith("(stderr: modprobe: FATAL: Module vfio-pci not found)"),
+            str(cm_txt.exception),
+        )
 
         with self.assertRaises(subprocess.CalledProcessError) as cm_bin:
-            vfio.sh("printf '\\xffbad-utf8\\n' >&2; exit 2", binary=True)
-        self.assertIn("bad-utf8", str(cm_bin.exception))
+            vfio.sh("printf '\\377bad-utf8\\n' >&2; exit 2", binary=True)
+        self.assertTrue(
+            str(cm_bin.exception).endswith("(stderr: \ufffdbad-utf8)"),
+            str(cm_bin.exception),
+        )
 
         with self.assertRaises(subprocess.CalledProcessError) as cm_empty:
             vfio.sh("exit 3")
-        self.assertNotIn("stderr:", str(cm_empty.exception))
+        self.assertNotIn("(stderr:", str(cm_empty.exception))
 
         long_err = "E" * (vfio.HOST_STEP_STDERR_MAX + 50)
         exc_long = vfio.HostStepError(1, "cmd", stderr=long_err)
-        self.assertIn("E" * vfio.HOST_STEP_STDERR_MAX + "...", str(exc_long))
+        self.assertTrue(
+            str(exc_long).endswith(f"(stderr: {'E' * vfio.HOST_STEP_STDERR_MAX}...)"),
+            str(exc_long),
+        )
 
         with tempfile.TemporaryDirectory() as td:
             rep, exc, _ = self._life(Path(td), lambda: vfio.sh("echo 'device busy' >&2; exit 1"))
-            self.assertIsInstance(exc, subprocess.CalledProcessError)
+            self.assertIsInstance(exc, vfio.HostStepError)
             self.assertEqual(rep["state"], "refused")
-            self.assertIn("device busy", rep["error"])
+            self.assertTrue(str(exc).endswith("(stderr: device busy)"), str(exc))
+            self.assertTrue(rep["error"].endswith("(stderr: device busy)"), rep["error"])
 
     def _life(self, td: Path, do_run, ph=None, flag=None):
         import json
