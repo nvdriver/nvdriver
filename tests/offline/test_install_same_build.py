@@ -9,10 +9,10 @@ ID = bytes(range(1, 21))
 
 
 class SameBuildTests(unittest.TestCase):
-    def run_check(self, loaded_id, readelf_output=f"    Build ID: {ID.hex()}\n"):
+    def run_check(self, loaded_id, readelf_output=f"    Build ID: {ID.hex()}\n", readelf_exit=0):
         with tempfile.TemporaryDirectory() as d:
             tmp = Path(d)
-            (tmp / "readelf").write_text(f"#!/bin/sh\nprintf '%s' '{readelf_output}'\n")
+            (tmp / "readelf").write_text(f"#!/bin/sh\nprintf '%s' '{readelf_output}'\nexit {readelf_exit}\n")
             (tmp / "readelf").chmod(0o755)
             (tmp / "sys/module/notes").mkdir(parents=True)
             if loaded_id is not None:
@@ -31,6 +31,18 @@ class SameBuildTests(unittest.TestCase):
     def test_a_missing_build_id_is_not_verified(self):
         self.assertNotEqual(self.run_check(None), 0)
         self.assertNotEqual(self.run_check(ID, readelf_output=""), 0)
+
+    def test_readelf_error_is_not_verified_even_after_output(self):
+        self.assertNotEqual(self.run_check(ID, readelf_exit=1), 0)
+
+    def test_missing_readelf_stops_before_installation(self):
+        source = (ROOT / "install.sh").read_text()
+        preflight = source[:source.index("# shellcheck source=tools/install_host_helpers.sh")]
+        command = 'command() { [ "$2" = sudo ]; }\n'
+        result = subprocess.run(["bash", "-c", command + preflight], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("needs readelf", result.stderr)
+        self.assertLess(source.index("command -v readelf"), source.index('echo "== build =="'))
 
     def test_install_runs_the_check(self):
         self.assertIn("nv_rs_module_runs_file nvidia_rs kernel-open/nvidia_rs.ko ||",

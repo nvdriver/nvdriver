@@ -14,6 +14,10 @@ if ! command -v sudo >/dev/null 2>&1; then
   echo "ERROR: install.sh needs sudo, also when run as root. Install the sudo package first." >&2
   exit 2
 fi
+if ! command -v readelf >/dev/null 2>&1; then
+  echo "ERROR: install.sh needs readelf to verify the loaded module. Install binutils first." >&2
+  exit 2
+fi
 
 # shellcheck source=tools/install_host_helpers.sh
 source tools/install_host_helpers.sh
