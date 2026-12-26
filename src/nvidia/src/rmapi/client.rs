@@ -2004,6 +2004,16 @@ impl SharePolicy {
         }
         true
     }
+    /// Suspends this policy across an ambiguous free: returns `true` when the entry should be
+    /// removed, or retires a `REQUIRE` entry in place so it stays unsatisfiable rather than
+    /// widening access.
+    pub(crate) fn suspend(&mut self) -> bool {
+        if self.action & SHARE_ACTION_REQUIRE != 0 {
+            self.retired = self.access_mask;
+            return false;
+        }
+        true
+    }
     /// `rsShareListInsert` merging `other` into this equal policy: the rights add up. The retired rights the owner
     /// names again (the target is a live client by then) apply to that client; those it does not stay withheld from
     /// every caller.
@@ -2063,6 +2073,17 @@ impl ShareList {
     pub fn remove_client(&mut self, client: u32) {
         for slot in &mut self.entries {
             if slot.as_mut().is_some_and(|p| p.forget_client(client)) {
+                *slot = None;
+            }
+        }
+    }
+    /// Removes all inherited grants after an ambiguous client free while marking any
+    /// `REQUIRE` entries retired so they stay unsatisfiable rather than widening access
+    /// (and leaving `modified = true` so `active()` does not fall back to the default policy).
+    pub fn suspend_all(&mut self) {
+        self.modified = true;
+        for slot in &mut self.entries {
+            if slot.as_mut().is_some_and(SharePolicy::suspend) {
                 *slot = None;
             }
         }
@@ -2339,6 +2360,43 @@ pub(crate) mod tests {
         bytes[10] = action;
         bytes
     }
+    #[test]
+    fn share_list_suspend_all_clears_grants_and_retires_requires() {
+        let own = 0xc1d0_0001u32;
+        let required = 0xc1d0_0002u32;
+        let mut list = ShareList::new();
+        assert_eq!(
+            list.set_inherited(own, &share_block(0, 1, 1, 0), |_| true),
+            status::OK
+        );
+        assert_eq!(
+            list.set_inherited(
+                own,
+                &share_block(
+                    required,
+                    0x3,
+                    SHARE_TYPE_CLIENT,
+                    SHARE_ACTION_COMPOSE | SHARE_ACTION_REQUIRE
+                ),
+                |h| h == required,
+            ),
+            status::OK
+        );
+        list.suspend_all();
+        assert_eq!(list.active().count(), 1);
+        let req = list.active().next().unwrap();
+        assert_eq!(req.kind, SHARE_TYPE_CLIENT);
+        assert_eq!(req.target, required);
+        assert_eq!(req.retired, 0x3);
+        assert_eq!(list.shared_rights(|_| true), 0);
+
+        // Suspending an unmodified list must not fall back to DEFAULT_SHARE_POLICY.
+        let mut unmodified = ShareList::new();
+        unmodified.suspend_all();
+        assert_eq!(unmodified.active().count(), 0);
+        assert_eq!(unmodified.shared_rights(|_| true), 0);
+    }
+
     #[test]
     fn share_policy_statuses() {
         let mut list = ShareList::new();

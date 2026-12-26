@@ -1709,7 +1709,7 @@ impl GspRpcEngine {
         let n = payload
             .encode(tx_buf)
             .map_err(|_| NvStatus::INVALID_ARGUMENT)?;
-        let (st, _) = self.rpc_call(
+        let (st, rx_len) = self.rpc_call(
             host,
             cmdq,
             msgq,
@@ -1719,7 +1719,14 @@ impl GspRpcEngine {
             rx_buf,
             DUP_OBJECT_PAYLOAD_BYTES,
         )?;
-        Ok(st)
+        if st != NvStatus::OK {
+            return Ok(st);
+        }
+        if rx_len < DUP_OBJECT_PAYLOAD_BYTES {
+            return Err(NvStatus(0x40));
+        }
+        let reply = DupObjectPayload::decode(&rx_buf[..rx_len]).map_err(|_| NvStatus(0x40))?;
+        Ok(NvStatus(reply.status))
     }
 
     /// `_nv054844rm`: `rpcMapMemoryDma` (`MAP_MEMORY_DMA` `0x0e`).
@@ -3928,6 +3935,32 @@ pub(crate) fn apply_gpu_nice_sync(
     (sched_outcome, preempt_outcome, channels_ok, false)
 }
 
+/// Checks host capacity and reserves 1 suspension slot before forwarding a GSP-RM `0x2b`
+/// (`ALLOC`) or `0x34` (`DUP_OBJECT`) escape so a rare late mirror failure under a suspended
+/// parent suspends only `(client, object)` rather than falling back to client-wide suspension.
+#[cfg(not(nv_rs_edu_guest))]
+fn reserve_gsp_alloc_tracking<const N: usize>(
+    legacy_objects: &LegacyObjectTable<N>,
+    top: &mut [u8],
+    status_off: usize,
+    client: u32,
+    object: u32,
+) -> Result<(), NvStatus> {
+    if !legacy_objects.has_slot_for(client, object)
+        // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+        // `&mut Node` borrow.
+        || !unsafe { crate::rmapi_node::has_gsp_class_entry_room(client, object) }
+        // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+        // `&Node`/`&mut Node` borrow inside this path.
+        || !unsafe { crate::rmapi_node::reserve_gsp_object_free_suspension(1) }
+    {
+        let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
+        idx::put_u32(top, status_off, st.0);
+        return Err(st);
+    }
+    Ok(())
+}
+
 /// Forwards an RM ioctl escape (`ALLOC` `0x2b`, `CONTROL` `0x2a`, `FREE` `0x29`,
 /// `DUP_OBJECT` `0x34`, `MAP_MEMORY_DMA` `0x57`) over the live GSP-RM RPC command queue
 /// for `gpu_id`.
@@ -3976,6 +4009,20 @@ pub fn forward_escape(
         0x29 if top.len() >= 0x10 => {
             let client = idx::u32(top, 0);
             let object = idx::u32(top, 8);
+            #[cfg(not(nv_rs_edu_guest))]
+            if object != client {
+                let mut suspend_count = 1usize;
+                ws.legacy_objects
+                    .for_each_subtree(client, object, |_, _| suspend_count += 1);
+                // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                // `&Node`/`&mut Node` borrow inside this path.
+                if !unsafe { crate::rmapi_node::reserve_gsp_object_free_suspension(suspend_count) }
+                {
+                    let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
+                    idx::put_u32(top, 12, st.0);
+                    return Some(st);
+                }
+            }
             let rpc_res = session.engine.rm_free_staged(
                 &mut host,
                 &mut ws.cmdq,
@@ -4013,6 +4060,9 @@ pub fn forward_escape(
                                     crate::rmapi_node::on_gsp_object_free_pending(client, obj)
                                 };
                             });
+                        // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                        // `&Node`/`&mut Node` borrow inside this path.
+                        unsafe { crate::rmapi_node::on_gsp_object_free_pending(client, object) };
                     }
                 }
                 _ => {}
@@ -4281,9 +4331,13 @@ pub fn forward_escape(
                     .unwrap_or_else(|e| e)
             } else {
                 #[cfg(not(nv_rs_edu_guest))]
-                if !ws.legacy_objects.has_slot_for(client, object) {
-                    let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
-                    idx::put_u32(top, status_off, st.0);
+                if let Err(st) = reserve_gsp_alloc_tracking(
+                    &ws.legacy_objects,
+                    top,
+                    status_off,
+                    client,
+                    object,
+                ) {
                     return Some(st);
                 }
                 #[cfg(not(nv_rs_edu_guest))]
@@ -4375,8 +4429,18 @@ pub fn forward_escape(
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 if st == NvStatus::OK {
+                    // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                    // `&Node`/`&mut Node` borrow inside this path.
+                    unsafe {
+                        crate::rmapi_node::on_gsp_object_alloc_confirmed(client, parent, object)
+                    };
                     let _ = ws.legacy_objects.record(client, parent, object, class);
                     if class != 0x0080 {
+                        // A late `Err` leaves the suspended parent chain intact and has already
+                        // suspended `(client, object)` using the slot reserved above, so the
+                        // confirmed firmware status may still be returned to the caller.
+                        // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                        // `&Node`/`&mut Node` borrow inside this path.
                         let _ = unsafe {
                             crate::rmapi_node::on_gsp_legacy_object_alloc(
                                 session.gpu_id,
@@ -4489,12 +4553,13 @@ pub fn forward_escape(
                 status: 0,
             };
             #[cfg(not(nv_rs_edu_guest))]
-            if !ws
-                .legacy_objects
-                .has_slot_for(payload.client, payload.object)
-            {
-                let st = nv_rs_core::rmapi::status::INSUFFICIENT_RESOURCES;
-                idx::put_u32(top, 24, st.0);
+            if let Err(st) = reserve_gsp_alloc_tracking(
+                &ws.legacy_objects,
+                top,
+                24,
+                payload.client,
+                payload.object,
+            ) {
                 return Some(st);
             }
             let st = session
@@ -4511,9 +4576,23 @@ pub fn forward_escape(
                 .unwrap_or_else(|e| e);
             #[cfg(not(nv_rs_edu_guest))]
             if st == NvStatus::OK {
+                // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                // `&Node`/`&mut Node` borrow inside this path.
+                unsafe {
+                    crate::rmapi_node::on_gsp_object_alloc_confirmed(
+                        payload.client,
+                        payload.parent,
+                        payload.object,
+                    )
+                };
                 let _ = ws
                     .legacy_objects
                     .record(payload.client, payload.parent, payload.object, 0);
+                // A late `Err` leaves the suspended parent chain intact and has already
+                // suspended `(client, object)` using the slot reserved above, so the
+                // confirmed firmware status may still be returned to the caller.
+                // SAFETY: `forward_escape` runs under `nv_rs_rmapi_lock` with no active
+                // `&Node`/`&mut Node` borrow inside this path.
                 let _ = unsafe {
                     crate::rmapi_node::on_gsp_legacy_object_alloc(
                         session.gpu_id,
