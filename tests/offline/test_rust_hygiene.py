@@ -2771,6 +2771,10 @@ class RustHygieneTests(unittest.TestCase):
             ('#[cfg(all(test, "x"))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
             ('#[cfg(all(test, feature =))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
             ('#[cfg(all(test, feature = bar))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(all(te st, feature = "host"))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(all(test, feature name = "host"))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(al l(test, feature = "host"))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(all(test, r# foo))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
             ('#[cfg_attr(all(test, feature = "host"), allow(dead_code))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
         ]
         deep_cfg = "all(" * 200 + "test" + ")" * 200

@@ -703,18 +703,23 @@ def _find_annotated_item_end(
 
 def _unwrap_cfg_call(expr: str, name: str) -> str | None:
     """If `expr` is `name(...)` with balanced outer parentheses, return the inner argument text."""
-    prefix = f"{name}("
-    if not expr.startswith(prefix) or not expr.endswith(")"):
+    expr = expr.strip()
+    if not expr.startswith(name) or not expr.endswith(")"):
+        return None
+    open_paren = len(name)
+    while open_paren < len(expr) and expr[open_paren].isspace():
+        open_paren += 1
+    if open_paren >= len(expr) or expr[open_paren] != "(":
         return None
     depth = 0
-    for idx in range(len(prefix) - 1, len(expr)):
+    for idx in range(open_paren, len(expr)):
         ch = expr[idx]
         if ch == "(":
             depth += 1
         elif ch == ")":
             depth -= 1
             if depth == 0:
-                return expr[len(prefix) : -1] if idx == len(expr) - 1 else None
+                return expr[open_paren + 1 : -1] if idx == len(expr) - 1 else None
             if depth < 0:
                 return None
     return None
@@ -722,6 +727,7 @@ def _unwrap_cfg_call(expr: str, name: str) -> str | None:
 
 def _split_cfg_args(inner: str) -> list[str] | None:
     """Split top-level comma-separated cfg predicate arguments; allow one trailing comma."""
+    inner = inner.strip()
     if not inner:
         return []
     args: list[str] = []
@@ -735,11 +741,11 @@ def _split_cfg_args(inner: str) -> list[str] | None:
             if depth < 0:
                 return None
         elif ch == "," and depth == 0:
-            args.append(inner[start:idx])
+            args.append(inner[start:idx].strip())
             start = idx + 1
     if depth != 0:
         return None
-    tail = inner[start:]
+    tail = inner[start:].strip()
     if tail:
         args.append(tail)
     if any(not arg for arg in args):
@@ -748,43 +754,40 @@ def _split_cfg_args(inner: str) -> list[str] | None:
 
 
 _MAX_CFG_DEPTH = 64
-_CFG_STR_VALUE_RE = re.compile(r'""|r(#*)""\1')
+_CFG_STR_VALUE_RE = re.compile(r'"\s*"|r(#*)"\s*"\1')
 
 
 def _is_valid_cfg_leaf(expr: str) -> bool:
-    """Return True iff whitespace-stripped masked `expr` is a valid Rust cfg leaf."""
+    """Return True iff masked `expr` is a valid Rust cfg leaf without collapsing token boundaries."""
+    expr = expr.strip()
     end = _match_rust_ident(expr, 0)
     if end is None or expr[:end] in ("_", "r#_"):
         return False
-    if end == len(expr):
+    rest = expr[end:].strip()
+    if not rest:
         return True
-    return expr[end] == "=" and _CFG_STR_VALUE_RE.fullmatch(expr[end + 1 :]) is not None
+    if not rest.startswith("="):
+        return False
+    return _CFG_STR_VALUE_RE.fullmatch(rest[1:].strip()) is not None
 
 
 def _cfg_predicate_implies_test(expr: str, depth: int = 0) -> bool | None:
     """Return True if `expr` implies `#[cfg(test)]`, False if valid non-test, or None if malformed/too deep."""
+    expr = expr.strip()
     if depth > _MAX_CFG_DEPTH or not expr:
         return None
     if expr == "test":
         return True
-    all_inner = _unwrap_cfg_call(expr, "all")
-    if all_inner is not None:
-        args = _split_cfg_args(all_inner)
-        if args is None:
-            return None
-        results = [_cfg_predicate_implies_test(arg, depth + 1) for arg in args]
-        if any(r is None for r in results):
-            return None
-        return any(results)
-    any_inner = _unwrap_cfg_call(expr, "any")
-    if any_inner is not None:
-        args = _split_cfg_args(any_inner)
-        if args is None:
-            return None
-        results = [_cfg_predicate_implies_test(arg, depth + 1) for arg in args]
-        if any(r is None for r in results):
-            return None
-        return bool(results) and all(results)
+    for comb_name, is_all in (("all", True), ("any", False)):
+        inner = _unwrap_cfg_call(expr, comb_name)
+        if inner is not None:
+            args = _split_cfg_args(inner)
+            if args is None:
+                return None
+            results = [_cfg_predicate_implies_test(arg, depth + 1) for arg in args]
+            if any(r is None for r in results):
+                return None
+            return any(results) if is_all else (bool(results) and all(results))
     not_inner = _unwrap_cfg_call(expr, "not")
     if not_inner is not None:
         args = _split_cfg_args(not_inner)
@@ -799,7 +802,7 @@ def _cfg_predicate_implies_test(expr: str, depth: int = 0) -> bool | None:
 
 
 def _cfg_attr_implies_test(attr_body: str) -> bool:
-    """Return True iff whitespace-stripped `attr_body` is a valid test-only `cfg(...)` attribute."""
+    """Return True iff masked `attr_body` is a valid test-only `cfg(...)` attribute."""
     inner = _unwrap_cfg_call(attr_body, "cfg")
     if inner is None:
         return False
@@ -891,7 +894,7 @@ def mask_cfg_test_items(masked: str) -> str:
                     bracket += 1
             if bracket < n and chars[bracket] == "[":
                 end_attr = _find_matching_delim(masked, bracket, "[", "]")
-                attr_body = re.sub(r"\s+", "", masked[bracket + 1 : end_attr])
+                attr_body = masked[bracket + 1 : end_attr]
                 if _cfg_attr_implies_test(attr_body):
                     if inner:
                         if brace_stack:
