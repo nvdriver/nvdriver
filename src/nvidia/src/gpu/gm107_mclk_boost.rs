@@ -1072,7 +1072,10 @@ fn restore_p0_to_p8_while_fb_blocked(
 
     // Restore P8 PHY & FBPA timings.
     progress.in_sr_p8_phy = true;
-    wr(io, FBIO_SHADOW_SEL, 0)?;
+    wr(io, FBIO_SHADOW_SEL, 0x22)?;
+    wr(io, FBIO_DELAY_6B8, saved.r10f6b8)?;
+    wr(io, FBIO_DELAY_6BC, saved.r10f6bc)?;
+    wr(io, FBIO_SHADOW_SEL, saved.r10f65c)?;
     wr(io, FBIO_DELAY_698, saved.r10f698)?;
     wr(io, FBIO_DELAY_69C, saved.r10f69c)?;
     mask_wr(io, FBIO_CFG0, 0x80, 0)?;
@@ -2584,5 +2587,82 @@ mod tests {
         assert_eq!(io.regs[&FBPA_SELF_REF], orig_self_ref);
         assert_eq!(io.regs[&FBPA_REFCTRL], orig_refctrl);
         assert_eq!(io.regs[&DRAMPLL_COEFF], orig_dram_coeff);
+    }
+
+    #[test]
+    fn post_sr_rollback_and_restore_recover_distinct_phy_delays() {
+        struct FailFirstPostSrTrain {
+            inner: MockK2200,
+            armed: bool,
+            failed: bool,
+        }
+        impl RegisterIo for FailFirstPostSrTrain {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == FBIO_DELAY_6BC && value == 0x0101_0101 {
+                    self.armed = true;
+                }
+                if self.armed && !self.failed && offset == FBIO_TRAIN_910 {
+                    self.failed = true;
+                    return Err(status::GENERIC);
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        // Subtest A: post-SR training failure during boost rolls back distinct PHY delays & shadow bank.
+        let mut io = FailFirstPostSrTrain {
+            inner: MockK2200::new_p8(),
+            armed: false,
+            failed: false,
+        };
+        io.inner.regs.insert(FBIO_SHADOW_SEL, 0);
+        io.inner.regs.insert(FBIO_DELAY_6B8, 0x0203_0405);
+        io.inner.regs.insert(FBIO_DELAY_6BC, 0x0607_0809);
+        let mut saved = SavedK2200Mclk::EMPTY;
+        let err = boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            MclkError::Register {
+                offset: FBIO_TRAIN_910,
+                status: status::GENERIC,
+            }
+        );
+        assert_eq!(io.inner.regs[&FBIO_DELAY_6B8], 0x0203_0405);
+        assert_eq!(io.inner.regs[&FBIO_DELAY_6BC], 0x0607_0809);
+        assert_eq!(io.inner.regs[&FBIO_SHADOW_SEL], 0);
+        assert_eq!(io.inner.regs[&MCLK_SRC_SEL], 0x0000_1111);
+
+        // Subtest B: full boost sets 0x0101_0101 in P0; normal restore recovers distinct P8 delays.
+        let mut io = MockK2200::new_p8();
+        io.regs.insert(FBIO_SHADOW_SEL, 0);
+        io.regs.insert(FBIO_DELAY_6B8, 0x0203_0405);
+        io.regs.insert(FBIO_DELAY_6BC, 0x0607_0809);
+        let mut saved = SavedK2200Mclk::EMPTY;
+        boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .expect("boost");
+        assert_eq!(io.regs[&FBIO_DELAY_6B8], 0x0101_0101);
+        assert_eq!(io.regs[&FBIO_DELAY_6BC], 0x0101_0101);
+        restore_gm107_k2200_mclk(&mut io, &saved, |_| {}).expect("restore");
+        assert_eq!(io.regs[&FBIO_DELAY_6B8], 0x0203_0405);
+        assert_eq!(io.regs[&FBIO_DELAY_6BC], 0x0607_0809);
+        assert_eq!(io.regs[&FBIO_SHADOW_SEL], 0);
     }
 }
