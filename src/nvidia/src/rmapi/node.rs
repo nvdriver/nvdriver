@@ -319,7 +319,6 @@ struct DmaMapExecPlan {
     va_aligned: u64,
     out_va: u64,
     mem_off_aligned: u64,
-    map_len: u64,
     map_len_aligned: u64,
     size: u64,
     flags: u32,
@@ -1765,9 +1764,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
 
     /// Whether `object` is compressed video memory, which only a GPU map with its tag lines shows as it is.
     pub fn is_tagged(&self, object: &memory::Object) -> bool {
-        self.gpus
-            .facts(object.gpu)
-            .is_some_and(|facts| memory::is_tagged(&object.backing, facts.page_geometry()))
+        self.dma_map_page(object.gpu, &object.backing) != memory::PAGE_4K
+    }
+
+    /// The pages that a GPU map of `backing`, memory of `gpu`, is made of. `dmaAllocMapping` (`_nv026096rm`, 0x44f670
+    /// and 0x44e0c5) maps whole pages of the size that the memory has. Compressed memory needs that, as a tag line is
+    /// for 64 KiB. Other memory is mapped in steps of 4 KiB (stock divergence SD-288).
+    fn dma_map_page(&self, gpu: u32, backing: &Backing) -> u64 {
+        let tagged = self
+            .gpus
+            .facts(gpu)
+            .is_some_and(|facts| memory::is_tagged(backing, facts.page_geometry()));
+        if tagged {
+            memory::PAGE_64K
+        } else {
+            memory::PAGE_4K
+        }
+    }
+
+    /// The pages ([`Self::dma_map_page`]) of the GPU map that a program got at `va`.
+    fn dma_map_page_at(&self, client: u32, dma: u32, memory: u32, va: u64) -> u64 {
+        self.classes
+            .find_dma_map(client, dma, memory, va & !(memory::PAGE_64K - 1))
+            .and_then(|map| Some(self.dma_map_page(map.phys_gpu, map.phys_backing.as_ref()?)))
+            .unwrap_or(memory::PAGE_4K)
     }
 
     /// `NV_ESC_RM_MAP_MEMORY` (NVOS33 and a descriptor): `_nv000661rm`, then
@@ -2618,8 +2638,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(eff_offset) = mem_offset.checked_add(ctx_off) else {
             return status::INVALID_ARGUMENT;
         };
-        let pte_adjust = eff_offset & 0xfff;
-        let mem_off_aligned = eff_offset & !0xfff;
         let Some(mut mem) = self
             .classes
             .memory
@@ -2629,6 +2647,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INVALID_OBJECT_HANDLE;
         };
         let (phys_gpu, size) = (mem.gpu, mem.size);
+        let page = self.dma_map_page(phys_gpu, &mem.backing);
+        let pte_adjust = eff_offset & (page - 1);
+        let mem_off_aligned = eff_offset - pte_adjust;
         // Mapping target: the GPU of the virtual (DMA) object; backing pins remain on `phys_gpu`.
         let gpu = dma_gpu.unwrap_or(phys_gpu);
         self.server.record_client_gpu(client, gpu);
@@ -2663,10 +2684,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             None
         };
         if let Some(va) = fixed_va {
-            if (va & 0xfff) != 0 && (va & 0xfff) != pte_adjust {
+            let in_page = va & (page - 1);
+            if in_page != 0 && in_page != pte_adjust {
                 return status::INVALID_ARGUMENT;
             }
         }
+        let fixed_va = fixed_va.map(|va| va & !(page - 1));
         if let Err(st) = memory::dma_map_read_only(&mem.backing, flags) {
             return st;
         }
@@ -2696,7 +2719,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let Some(map_len) = req_map.checked_add(pte_adjust) else {
             return status::INVALID_ARGUMENT;
         };
-        let Some(map_len_aligned) = map_len.div_ceil(0x1000).checked_mul(0x1000) else {
+        let Some(map_len_aligned) = map_len.div_ceil(page).checked_mul(page) else {
             return status::INVALID_ARGUMENT;
         };
         // Without GSP-RM, scope cross-client overlap checks to the target hardware page
@@ -2786,7 +2809,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // Only used once `va_aligned` has passed the check of its limit, so it cannot wrap.
             out_va: va_aligned.wrapping_add(pte_adjust),
             mem_off_aligned,
-            map_len,
             map_len_aligned,
             size,
             flags,
@@ -3422,7 +3444,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         plan.va_aligned,
                         pages,
                         plan.mem_off_aligned / 0x1000,
-                        plan.map_len.div_ceil(0x1000),
+                        plan.map_len_aligned / 0x1000,
                         pte_kind,
                         // shared pages and a GPU's RUSD buffer (written by GSP-RM) map read-only
                         read_only || shared || self.classes.rusd.is_buffer(plan.mem.gpu, pages),
@@ -3453,7 +3475,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         plan.va_aligned,
                         pages,
                         plan.mem_off_aligned / 0x1000,
-                        plan.map_len.div_ceil(0x1000),
+                        plan.map_len_aligned / 0x1000,
                         pte_kind,
                         read_only,
                         volatile,
@@ -3493,7 +3515,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                             plan.space_pdb,
                             plan.va_aligned,
                             offset.saturating_add(plan.mem_off_aligned),
-                            plan.map_len,
+                            plan.map_len_aligned,
                             kind,
                             read_only,
                             volatile,
@@ -3643,13 +3665,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             plan.map_len_aligned,
             |cur, phys, chunk| {
                 let dst_va = plan.va_aligned.checked_add(cur).ok_or(status::NO_MEMORY)?;
-                let seg_len = chunk.min(plan.map_len.saturating_sub(cur));
                 let st = engine.map_space_vram_with_flags(
                     plan.gpu,
                     plan.space_pdb,
                     dst_va,
                     phys,
-                    seg_len,
+                    chunk,
                     kind,
                     read_only,
                     volatile,
@@ -4063,10 +4084,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             }
             None => in_va,
         };
-        let va = raw_va & !0xfff;
-        let intra = raw_va & 0xfff;
+        let page = self.dma_map_page_at(client, dma, memory, raw_va);
+        let intra = raw_va & (page - 1);
+        let va = raw_va - intra;
         let req_size_for_table = if size != 0 {
-            intra.saturating_add(size)
+            intra
+                .saturating_add(size)
+                .div_ceil(page)
+                .saturating_mul(page)
         } else {
             0
         };
@@ -4089,7 +4114,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let Some(span) = size.checked_add(intra) else {
                 return status::INVALID_ARGUMENT;
             };
-            let Some(aligned) = span.div_ceil(0x1000).checked_mul(0x1000) else {
+            let Some(aligned) = span.div_ceil(page).checked_mul(page) else {
                 return status::INVALID_ARGUMENT;
             };
             aligned.min(rec.size)

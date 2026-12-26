@@ -4265,7 +4265,7 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/gp107_gr.rs` (`program`).
 - **Status:** open.
 
-### SD-285: compressed video memory of a GP10x is opt-in, and only whole GPU maps in large pages reach it
+### SD-285: compressed video memory of a GP10x is opt-in, and only GPU maps in large pages reach it
 
 - **Stock:** gives a render target that asks for compression tag lines, one per 64 KiB, and maps it with a compressed
   kind. The CPU, other GPUs and the display can use such memory too, and a surface can have tag lines for a part of its
@@ -4279,8 +4279,8 @@ a new entry starts at SD-26.
   memory, nothing gets tag lines from then on. `GET_SURFACE_INFO` (`0x410110`) answers 0 for the compression of a
   surface.
 - **Why:** a reader without the tags would see compressed blocks as they are. OpenGL and Vulkan of 580.178.04 only used
-  whole GPU maps of compressed memory in every program that was recorded on the stock driver. The parameter is off
-  because only a GTX 1070 was tested.
+  GPU maps of compressed memory in every program that was recorded on the stock driver. The parameter is off because
+  only a GTX 1070 was tested.
 - **Stock's likely reason:** compression saves memory bandwidth, and stock has an uncompressed view for each of the other
   readers.
 - **Suspect it when:** clears and full-screen passes are several times slower than on stock (compression is off), a map
@@ -4309,4 +4309,18 @@ a new entry starts at SD-26.
   clears to one value are slower than to others (its entry was refused).
 - **Code:** `src/nvidia/kernel/gp10x_zbc.rs` (`Entries::add`, `Entries::release`) and `src/nvidia/kernel/rmapi_engine.rs`
   (`add_fast_clear_entry`), all with the comment `stock divergence SD-286`.
+- **Status:** open.
+
+### SD-288: a GPU map of a part of uncompressed video memory ends at 4 KiB, not at the page of the memory
+
+- **Stock:** maps whole pages of the size that the memory has, 64 KiB or 2 MiB (`dmaAllocMapping` `_nv026096rm`,
+  `0x44f670` and `0x44e0c5`). A map of a part of the memory starts and ends at such a page, and the address that the
+  program gets keeps the place in it.
+- **nvdriver:** does so for compressed memory only, with pages of 64 KiB. Other memory is mapped from the 4 KiB where the
+  part starts to the 4 KiB where it ends.
+- **Why:** maps were made of 4 KiB pages here at first, and no program is known that needs the rest of a larger page.
+  Compressed memory needs it, because a tag line is for 64 KiB.
+- **Stock's likely reason:** a memory object has one page size there, so a map has no smaller pages at its ends.
+- **Suspect it when:** a channel stops with an MMU fault a little behind a map whose length is no multiple of 64 KiB.
+- **Code:** `src/nvidia/src/rmapi/node.rs` (`dma_map_page`, comment `stock divergence SD-288`).
 - **Status:** open.

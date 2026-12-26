@@ -90,6 +90,8 @@ const RECORDED: [Request; 77] = [
 
 const COLOUR: u32 = 0x5d00_0001;
 const OTHER: u32 = 0x5d00_0002;
+/// What a program maps memory with.
+const VIRTUAL: u32 = 0x5d00_0003;
 
 /// A device of a GTX 1070 that has `lines` tag lines, `None` without compression.
 fn gtx_1070(lines: Option<u32>) -> World {
@@ -280,4 +282,116 @@ fn a_gpu_without_a_tag_store_compresses_nothing() {
         assert_eq!(cpu_map(&mut world, COLOUR), 0);
         assert_eq!(world.free(COLOUR), 0);
     }
+}
+
+/// `NV_ESC_RM_MAP_MEMORY_DMA`: the status and the address.
+fn gpu_map(world: &mut World, handle: u32, offset: u64, bytes: u64, at: Option<u64>) -> (u32, u64) {
+    let mut map = [0u8; 0x40];
+    let flags = u32::from(at.is_some()) << 15; // NVOS46_FLAGS_DMA_OFFSET_FIXED
+    for (at, value) in [
+        (0, world.client),
+        (4, DEVICE),
+        (8, VIRTUAL),
+        (12, handle),
+        (32, flags),
+    ] {
+        put(&mut map, at, value);
+    }
+    for (at, value) in [(16, offset), (24, bytes), (48, at.unwrap_or(0))] {
+        map[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    let who = world.who;
+    let (result, map, _) = world.call(&who, 0x57, true, &map, &[], &mut []);
+    assert_eq!(result, 0);
+    let va = u64::from_le_bytes(map[48..56].try_into().unwrap());
+    (word(&map, 56), va)
+}
+
+/// `NV_ESC_RM_UNMAP_MEMORY_DMA` of `bytes` (0: the whole map).
+fn gpu_unmap(world: &mut World, handle: u32, va: u64, bytes: u64) -> u32 {
+    let mut unmap = [0u8; 0x30];
+    for (at, value) in [(0, world.client), (4, DEVICE), (8, VIRTUAL), (12, handle)] {
+        put(&mut unmap, at, value);
+    }
+    for (at, value) in [(24, va), (32, bytes)] {
+        unmap[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    let who = world.who;
+    let (result, unmap, _) = world.call(&who, 0x58, true, &unmap, &[], &mut []);
+    assert_eq!(result, 0);
+    word(&unmap, 40)
+}
+
+/// The image of a window of 300x300 pixels has 0x72000 bytes, and the program that shows it maps just those. A page
+/// of 64 KiB has one tag line, so the map takes all of the last page, as with the closed driver.
+#[test]
+fn a_gpu_map_of_compressed_memory_is_made_of_whole_pages() {
+    const IMAGE: u64 = 0x7_2000;
+    let mut world = gtx_1070(Some(0x100));
+    assert_eq!(world.alloc(DEVICE, VIRTUAL, 0x70, &[0; 24]).0, 0);
+    let (surface, flags, attr, attr2, ..) = colour(REQUIRED);
+    let image = (surface, flags, attr, attr2, IMAGE, 0, 0, 0, 0);
+    assert_eq!(request(&mut world, COLOUR, image).0, 0);
+    world.engine.take();
+    let mapped = |world: &mut World, offset, bytes, at| {
+        let reply = gpu_map(world, COLOUR, offset, bytes, at);
+        (reply, world.engine.take())
+    };
+    let unmapped = |world: &mut World, va, bytes| {
+        let status = gpu_unmap(world, COLOUR, va, bytes);
+        (status, world.engine.take())
+    };
+
+    let ((status, whole), log) = mapped(&mut world, 0, IMAGE, None);
+    assert_eq!((status, whole & 0xffff), (0, 0));
+    assert_eq!(log, [format!("map-default-vram {whole:x} 0 80000 kind=db")]);
+    // The address keeps the place in the page.
+    let next = whole + 0x8_0000;
+    let part = (
+        (0, next + 0x2000),
+        vec![format!("map-default-vram {next:x} 10000 10000 kind=db")],
+    );
+    assert_eq!(mapped(&mut world, 0x1_2000, 0x1000, None), part);
+
+    // An unmap takes the same pages, and they are free then.
+    for bytes in [0, 0x1000] {
+        let gone = (0, vec![format!("unmap-default-vram {next:x} 10000")]);
+        assert_eq!(unmapped(&mut world, next + 0x2000, bytes), gone);
+        assert_eq!(unmapped(&mut world, next + 0x2000, bytes), (0x57, vec![]));
+        assert_eq!(mapped(&mut world, 0x1_2000, 0x1000, None), part);
+    }
+    let gone = (0, vec![format!("unmap-default-vram {whole:x} 80000")]);
+    assert_eq!(unmapped(&mut world, whole, IMAGE), gone);
+
+    // A program that asks for an address has to ask for the same place in the page.
+    let wrong = mapped(&mut world, 0x1_2000, 0x1000, Some(whole + 0x1000));
+    assert_eq!((wrong.0 .0, wrong.1), (0x1f, vec![]));
+    for asked in [whole, whole + 0x2000] {
+        let ((status, va), log) = mapped(&mut world, 0x1_2000, 0x1000, Some(asked));
+        assert_eq!((status, va), (0, whole + 0x2000));
+        assert_eq!(
+            log,
+            [format!("map-default-vram {whole:x} 10000 10000 kind=db")]
+        );
+        assert_eq!(unmapped(&mut world, va, 0).0, 0);
+    }
+}
+
+/// Other memory is mapped in steps of 4 KiB.
+#[test]
+fn a_gpu_map_without_compression_has_the_length_asked_for() {
+    let mut world = gtx_1070(Some(0x100));
+    assert_eq!(world.alloc(DEVICE, VIRTUAL, 0x70, &[0; 24]).0, 0);
+    assert_eq!(request(&mut world, OTHER, colour(NONE)).0, 0);
+    world.engine.take();
+    let (status, va) = gpu_map(&mut world, OTHER, 0x1_2000, 0x3800, None);
+    assert_eq!((status, va & 0xffff), (0, 0));
+    assert_eq!(gpu_unmap(&mut world, OTHER, va, 0x3800), 0);
+    assert_eq!(
+        world.engine.take(),
+        [
+            format!("map-default-vram {va:x} 12000 4000 kind=fe"),
+            format!("unmap-default-vram {va:x} 4000"),
+        ]
+    );
 }

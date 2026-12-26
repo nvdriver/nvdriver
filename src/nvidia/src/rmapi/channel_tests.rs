@@ -343,6 +343,16 @@ impl Engine for RecordingEngine {
             .push(format!("unmap-space {pdb:x} {va:x} {size:x}"));
         status::OK
     }
+    fn map_default_vram(&mut self, _: u32, va: u64, phys: u64, size: u64, kind: u8) -> NvStatus {
+        self.log.push(format!(
+            "map-default-vram {va:x} {phys:x} {size:x} kind={kind:x}"
+        ));
+        status::OK
+    }
+    fn unmap_default_vram_checked(&mut self, _: u32, va: u64, size: u64, _: bool) -> NvStatus {
+        self.log.push(format!("unmap-default-vram {va:x} {size:x}"));
+        status::OK
+    }
     fn dummy_page(&mut self, _: u32) -> Option<u64> {
         self.dummy
     }
