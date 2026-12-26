@@ -12028,7 +12028,8 @@ fn rmapi_close_retains_client_with_unconfirmed_gsp_free_and_channel_userd() {
     crate::gsp_route::test_clear_fast_nonstall_state();
 }
 
-/// Gives the GPU the lowest minor number no listed GPU has and returns it.
+/// Gives the GPU the lowest minor number that no listed GPU has and that is not reserved, and returns it.
+/// Returns `-ENOSPC` if there is none.
 ///
 /// # Safety
 /// `node` was initialized; the caller holds the node mutex; `gpu` is readable.
