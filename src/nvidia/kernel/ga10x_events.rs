@@ -31,7 +31,7 @@ use crate::ga10x_gsp::{self, EINVAL, ENODEV};
 use crate::irq::{IrqCallbacks, HANDLED, INTX, MSI, MSIX, NONE, WAKE_THREAD};
 use nv_rs_core::gpu::chip_arch::{
     execute_ga10x_top, BootId, Ga10xTopBus, Ga10xTopConfig, GspSingleMsiPolicy, Leaf0Masks,
-    PDISP_FE_INTR_RETRIGGER_LOW,
+    GA10X_INTR_TOP0, GA10X_MSI_REARM as MSI_REARM, PDISP_FE_INTR_RETRIGGER_LOW,
 };
 use nv_rs_core::gpu::display::display_channels::DispIrqEventKind;
 use nv_rs_core::gpu::ga10x_gsp as fw;
@@ -313,10 +313,6 @@ pub(crate) struct Events {
 }
 
 const INTR: u32 = 0xb8_0000;
-/// `DEVICE_BASE(NV_PCFG) + NV_XVE_CYA_2` (`0x88000 + 0x704 = 0x0008_8704`).
-/// Single-MSI EOI/rearm register on Maxwell–Ada (`ogkm-580.178.04` `kernel_bif_gm107.c:136-151`,
-/// `g_kernel_bif_nvoc.c:261-271, 597-599`, `unix_intr.c:586-596`).
-const MSI_REARM: u32 = 0x0008_8704;
 /// `NV_PGSP_FALCON_IRQSCLR` (`0x110004`), `IRQSTAT` (`0x110008`), `INTR_RETRIGGER` (`0x1103e8`).
 /// `INTR_RETRIGGER` is GA100+ only (`ogkm-580.178.04` `g_kernel_falcon_nvoc.c:645-649`,
 /// `kernel_falcon_ga100.c:37-45`; no-op stub `kflcnIntrRetrigger_b3696a` on `TU102..TU117`).
@@ -349,9 +345,9 @@ const PDISP_EVT_STAT_WIN_SEM: u32 = 0x61_1868;
 const PDISP_EVT_EN_OTHER: u32 = 0x61_1a00;
 const PDISP_EVT_EN_OTHER_WIN_SEM_BIT: u32 = 0x0400_0000;
 const PDISP_HEAD_TIMING_STAT_BASE: u32 = 0x61_1c00;
-const PDISP_EVT_DISPATCH: u32 = 0x61_1c30;
-const PDISP_EVT_DISPATCH_AWAKEN_BIT: u32 = 1 << 8;
-const PDISP_EVT_DISPATCH_WIN_SEM_BIT: u32 = 1 << 9;
+const NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP: u32 = 0x61_1c30;
+const NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP_AWAKEN_BIT: u32 = 1 << 8;
+const NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP_WIN_SEM_BIT: u32 = 1 << 9;
 const PDISP_HEAD_TIMING_VBLANK_BIT: u32 = 0x2;
 const PDISP_HEAD_TIMING_RG_VBLANK_BIT: u32 = 0x4;
 const PDISP_HEAD_TIMING_RG_LINE_MASK: u32 = 0x60;
@@ -1364,6 +1360,73 @@ struct EventsTopBus<'a> {
     e: &'a Events,
 }
 
+/// Pure MMIO sequence for `EventsTopBus::ack_gsp`: reads `GSP_IRQSTAT`, W1C-clears
+/// `GSP_IRQ_HOST_BITS` (`SWGEN0 | HALT`), conditionally pulses `GSP_INTR_RETRIGGER`,
+/// and when single-MSI XVE rearm is active (`policy.rearm_msi`) reads back `GSP_IRQSTAT`
+/// so posted `PGSP` PRI writes settle before XVE rearms MSI (stock divergence SD-325).
+/// Returns `Some(ack)` when `stat != u32::MAX` (`ack == 0` means spurious/unhandled).
+#[inline(always)]
+fn ack_gsp_mmio(
+    policy: GspSingleMsiPolicy,
+    mut rd_fn: impl FnMut(u32) -> u32,
+    mut wr_fn: impl FnMut(u32, u32),
+) -> Option<u32> {
+    let stat = rd_fn(GSP_IRQSTAT);
+    if stat == u32::MAX {
+        return None;
+    }
+    let ack = stat & GSP_IRQ_HOST_BITS;
+    if ack != 0 {
+        wr_fn(GSP_IRQSCLR, ack);
+        if policy.should_retrigger_gsp(ack) {
+            wr_fn(GSP_INTR_RETRIGGER, 1);
+        }
+        if policy.rearm_msi {
+            // stock divergence SD-325: flush posted PGSP writes before XVE single-MSI rearm.
+            let _ = rd_fn(GSP_IRQSTAT);
+        }
+    }
+    Some(ack)
+}
+
+/// Tail of `EventsTopBus::ack_disp`: optionally pulses Blackwell `PDISP_FE_INTR_RETRIGGER_LOW`
+/// and, when `rearm_msi` is active, flushes posted `PDISP` W1C/retrigger writes with one
+/// `NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP` readback before `execute_ga10x_top` rearms single-MSI
+/// in XVE (stock divergence SD-325).
+#[inline(always)]
+fn finish_disp_ack_mmio(
+    handled_disp: bool,
+    retrigger_disp: bool,
+    rearm_msi: bool,
+    mut rd_fn: impl FnMut(u32) -> u32,
+    mut wr_fn: impl FnMut(u32, u32),
+) {
+    if retrigger_disp {
+        wr_fn(PDISP_FE_INTR_RETRIGGER_LOW, 1);
+    }
+    if rearm_msi && (handled_disp || retrigger_disp) {
+        // stock divergence SD-325: flush posted PDISP writes before XVE single-MSI rearm.
+        let _ = rd_fn(NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP);
+    }
+}
+
+/// Single-MSI XVE unmask rearm sequence shared by `ga10x_unmask` and `Events::finish_vblank_enable`:
+/// when single-MSI XVE rearm is needed, flushes prior `NV_CTRL` leaf/top writes via one
+/// `GA10X_INTR_TOP0` readback before writing `MSI_REARM = 0` (stock divergence SD-325).
+#[inline(always)]
+fn unmask_rearm_single_msi_mmio(
+    policy: GspSingleMsiPolicy,
+    mut rd_fn: impl FnMut(u32) -> u32,
+    mut wr_fn: impl FnMut(u32, u32) -> i32,
+) -> i32 {
+    if policy.should_rearm_msi_on_unmask() {
+        // stock divergence SD-325: flush posted NV_CTRL writes before XVE single-MSI rearm.
+        let _ = rd_fn(GA10X_INTR_TOP0);
+        return wr_fn(MSI_REARM, 0);
+    }
+    0
+}
+
 impl Ga10xTopBus for EventsTopBus<'_> {
     #[inline(always)]
     fn rd32(&mut self, addr: u32) -> u32 {
@@ -1403,15 +1466,14 @@ impl Ga10xTopBus for EventsTopBus<'_> {
     fn ack_gsp(&mut self) {
         // Acknowledge GSP Falcon SWGEN0/HALT stall interrupt (`kgspService_TU102`;
         // `kflcnIntrRetrigger_GA100` on Ampere+, no-op on Turing per `g_kernel_falcon_nvoc.c:645-649`).
-        let stat = rd(self.e.pci, GSP_IRQSTAT);
-        if stat != u32::MAX {
-            let ack = stat & GSP_IRQ_HOST_BITS;
+        let pci = self.e.pci;
+        if let Some(ack) = ack_gsp_mmio(
+            self.e.msi_policy,
+            |a| rd(pci, a),
+            |a, v| wr(pci, a, v),
+        ) {
             if ack != 0 {
                 self.e.unhandled_gsp.store(0, Ordering::Relaxed);
-                wr(self.e.pci, GSP_IRQSCLR, ack);
-                if self.e.msi_policy.should_retrigger_gsp(ack) {
-                    wr(self.e.pci, GSP_INTR_RETRIGGER, 1);
-                }
             } else if self.e.unhandled_gsp.fetch_add(1, Ordering::Relaxed) >= 7 {
                 self.e.mask_slot(SLOT_GSP);
             }
@@ -1426,9 +1488,9 @@ impl Ga10xTopBus for EventsTopBus<'_> {
         let mut vblank_heads = 0u32;
         let mut disp_rm_events = false;
         let mut handled_disp = false;
-        let disp_evt = rd(self.e.pci, PDISP_EVT_DISPATCH);
+        let disp_evt = rd(self.e.pci, NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP);
         if disp_evt != u32::MAX {
-            if (disp_evt & PDISP_EVT_DISPATCH_AWAKEN_BIT) != 0 {
+            if (disp_evt & NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP_AWAKEN_BIT) != 0 {
                 let win = rd(self.e.pci, PDISP_EVT_STAT_AWAKEN_WIN);
                 if win != 0 && win != u32::MAX {
                     wr(self.e.pci, PDISP_EVT_STAT_AWAKEN_WIN, win);
@@ -1444,7 +1506,7 @@ impl Ga10xTopBus for EventsTopBus<'_> {
                     disp_rm_events = true;
                 }
             }
-            if (disp_evt & PDISP_EVT_DISPATCH_WIN_SEM_BIT) != 0 {
+            if (disp_evt & NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP_WIN_SEM_BIT) != 0 {
                 let en_other = rd(self.e.pci, PDISP_EVT_EN_OTHER);
                 if en_other != u32::MAX && (en_other & PDISP_EVT_EN_OTHER_WIN_SEM_BIT) != 0 {
                     let wsem = rd(self.e.pci, PDISP_EVT_STAT_WIN_SEM);
@@ -1508,12 +1570,17 @@ impl Ga10xTopBus for EventsTopBus<'_> {
                 self.e.disp_storm_masked.store(true, Ordering::Release);
                 masked_storm = true;
             }
-            if !masked_storm && self.e.msi_policy.should_retrigger_disp() {
-                // Blackwell NVDisplay v05_01+ requires pulsing `NV_PDISP_FE_INTR_RETRIGGER(1)`
-                // (`DISP_INTERRUPT_VECTOR_LOW_LATENCY`, `kern_disp_0501.c:420-431`, `kern_disp.c:1309, 1882`)
-                // after servicing `DISP_LOW` so subsequent VBLANK/AWAKEN/WIN_SEM edges fire.
-                wr(self.e.pci, PDISP_FE_INTR_RETRIGGER_LOW, 1);
-            }
+            let retrigger_disp = !masked_storm && self.e.msi_policy.should_retrigger_disp();
+            // Blackwell NVDisplay v05_01+ pulses `NV_PDISP_FE_INTR_RETRIGGER(1)` (`kern_disp_0501.c:420-431`);
+            // on single-MSI GPUs, flush posted `PDISP` W1C clears before XVE rearm (stock divergence SD-325).
+            let pci = self.e.pci;
+            finish_disp_ack_mmio(
+                handled_disp,
+                retrigger_disp,
+                self.e.msi_policy.rearm_msi,
+                |a| rd(pci, a),
+                |a, v| wr(pci, a, v),
+            );
         }
         (vblank_heads != 0, disp_rm_events)
     }
@@ -1575,28 +1642,33 @@ unsafe extern "C" fn ga10x_mask(ctx: *mut c_void) -> i32 {
 }
 
 unsafe extern "C" fn ga10x_unmask(ctx: *mut c_void) -> i32 {
-    unsafe {
-        let e = &*ctx.cast::<Events>();
-        let _disp_guard = DispIrqGuard::acquire(e.pci);
-        for &leaf in e.leaf[..e.nleaf].iter() {
-            let en = e.leaf_bits(leaf);
-            wr(e.pci, INTR + 0x1000 + 4 * leaf, en); // stale ones cleared
-            wr(e.pci, INTR + 0x1200 + 4 * leaf, en); // LEAF_EN_SET
-        }
-        if e.vec[SLOT_DISP] != u32::MAX {
-            e.unhandled_disp.store(0, Ordering::Relaxed);
-            e.disp_storm_masked.store(false, Ordering::Release);
-            e.disp_storm_rearm_used.store(false, Ordering::Release);
-        }
-        wr(e.pci, INTR + 0x1608, e.top); // TOP_EN_SET
-        if e.msi_policy.should_retrigger_disp() && e.vec[SLOT_DISP] != u32::MAX {
-            wr(e.pci, PDISP_FE_INTR_RETRIGGER_LOW, 1);
-        }
-        if e.msi_policy.should_rearm_msi_on_unmask() {
-            wr(e.pci, MSI_REARM, 0);
-        }
-        0
+    // SAFETY: `ctx` is the `Heap<Events>` pointer registered with `nv_rs_irq_prepare`,
+    // kept valid for the entire lifetime of the IRQ owner until `nv_rs_irq_close*` returns 0.
+    let e = unsafe { &*ctx.cast::<Events>() };
+    let _disp_guard = DispIrqGuard::acquire(e.pci);
+    for &leaf in e.leaf[..e.nleaf].iter() {
+        let en = e.leaf_bits(leaf);
+        wr(e.pci, INTR + 0x1000 + 4 * leaf, en); // stale ones cleared
+        wr(e.pci, INTR + 0x1200 + 4 * leaf, en); // LEAF_EN_SET
     }
+    if e.vec[SLOT_DISP] != u32::MAX {
+        e.unhandled_disp.store(0, Ordering::Relaxed);
+        e.disp_storm_masked.store(false, Ordering::Release);
+        e.disp_storm_rearm_used.store(false, Ordering::Release);
+    }
+    wr(e.pci, INTR + 0x1608, e.top); // TOP_EN_SET
+    if e.msi_policy.should_retrigger_disp() && e.vec[SLOT_DISP] != u32::MAX {
+        wr(e.pci, PDISP_FE_INTR_RETRIGGER_LOW, 1);
+    }
+    let _ = unmask_rearm_single_msi_mmio(
+        e.msi_policy,
+        |a| rd(e.pci, a),
+        |a, v| {
+            wr(e.pci, a, v);
+            0
+        },
+    );
+    0
 }
 
 static GA10X_OPS: IrqCallbacks = IrqCallbacks {
@@ -1970,6 +2042,7 @@ fn set_vblank_intr_locked(
             was_storm_masked,
             head_was_disabled,
             false,
+            &rd32,
             &mut wr32,
         ) != 0
         {
@@ -2008,6 +2081,7 @@ impl Events {
         was_storm_masked: bool,
         head_was_disabled: bool,
         from_kms_rearm: bool,
+        rd32: &impl Fn(u32) -> u32,
         wr32: &mut impl FnMut(u32, u32) -> i32,
     ) -> i32 {
         if armed && (leaf_masked || was_storm_masked) {
@@ -2028,11 +2102,21 @@ impl Events {
                     return rc;
                 }
             }
-            if self.msi_policy.should_rearm_msi_on_unmask() {
-                let rc = wr32(MSI_REARM, 0);
-                if rc != 0 {
-                    return rc;
-                }
+            if self.msi_policy.should_rearm_msi_on_unmask()
+                && (!from_kms_rearm
+                    || head_was_disabled
+                    || self.msi_policy.should_retrigger_disp())
+            {
+                // stock divergence SD-325: flush posted PDISP clears/enables before XVE rearm.
+                let _ = rd32(NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP);
+            }
+            let rc = unmask_rearm_single_msi_mmio(
+                self.msi_policy,
+                |a| rd32(a),
+                |a, val| wr32(a, val),
+            );
+            if rc != 0 {
+                return rc;
             }
             self.disp_storm_masked.store(false, Ordering::Release);
             self.unhandled_disp.store(0, Ordering::Relaxed);
@@ -2129,6 +2213,7 @@ fn rearm_vblank_intr_with(
         was_storm_masked,
         was_disabled,
         true,
+        &rd32,
         &mut wr32,
     )
 }
@@ -3727,7 +3812,7 @@ mod tests {
 
         // 2. If `ack_disp` storm-masks `SLOT_DISP` again with no handled display IRQ, KMS re-arm
         //    returns -EBUSY (-16) with zero MMIO writes and preserves `disp_storm_masked`.
-        wr(core::ptr::null_mut(), PDISP_EVT_DISPATCH, 0);
+        wr(core::ptr::null_mut(), NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP, 0);
         for h in 0..MAX_DISP_HEADS {
             wr(core::ptr::null_mut(), PDISP_HEAD_TIMING_STAT_BASE + 4 * h, 0);
         }
@@ -3806,5 +3891,340 @@ mod tests {
         assert_eq!(unsafe { ga10x_unmask((e as *mut Events).cast()) }, 0);
         assert!(!e.disp_storm_rearm_used.load(Ordering::Acquire));
         assert!(!e.disp_storm_masked.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn ack_gsp_mmio_flushes_gsp_irqstat_only_on_single_msi() {
+        let ada_msi = GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1930_00a1, 0x1930_00a1))
+            .with_single_msi(true);
+        let ada_msix = GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1930_00a1, 0x1930_00a1))
+            .with_single_msi(false);
+        let gb202 = GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1b20_00a1, 0x1b20_00a1))
+            .with_single_msi(true);
+        let ops = RefCell::new(std::vec::Vec::new());
+
+        // Single-MSI Ada flushes `GSP_IRQSTAT` after `GSP_IRQSCLR` + `GSP_INTR_RETRIGGER`.
+        let ack = ack_gsp_mmio(
+            ada_msi,
+            |a| {
+                let mut v = ops.borrow_mut();
+                v.push(("rd", a, 0));
+                if v.len() == 1 { 0x40 } else { 0 }
+            },
+            |a, val| ops.borrow_mut().push(("wr", a, val)),
+        );
+        assert_eq!(ack, Some(0x40));
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[
+                ("rd", GSP_IRQSTAT, 0),
+                ("wr", GSP_IRQSCLR, 0x40),
+                ("wr", GSP_INTR_RETRIGGER, 1),
+                ("rd", GSP_IRQSTAT, 0),
+            ]
+        );
+
+        // Zero SWGEN0/HALT bits must not write or issue a second readback.
+        ops.borrow_mut().clear();
+        assert_eq!(
+            ack_gsp_mmio(
+                ada_msi,
+                |a| {
+                    ops.borrow_mut().push(("rd", a, 0));
+                    0
+                },
+                |a, val| ops.borrow_mut().push(("wr", a, val)),
+            ),
+            Some(0)
+        );
+        assert_eq!(ops.borrow().as_slice(), &[("rd", GSP_IRQSTAT, 0)]);
+
+        // MSI-X Ada and Blackwell (`rearm_msi == false`) pay zero trailing `GSP_IRQSTAT` read.
+        for pol in [ada_msix, gb202] {
+            assert!(!pol.rearm_msi);
+            ops.borrow_mut().clear();
+            let ack = ack_gsp_mmio(
+                pol,
+                |a| {
+                    ops.borrow_mut().push(("rd", a, 0));
+                    0x40
+                },
+                |a, val| ops.borrow_mut().push(("wr", a, val)),
+            );
+            assert_eq!(ack, Some(0x40));
+            assert_eq!(
+                ops.borrow().as_slice(),
+                &[
+                    ("rd", GSP_IRQSTAT, 0),
+                    ("wr", GSP_IRQSCLR, 0x40),
+                    ("wr", GSP_INTR_RETRIGGER, 1),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn finish_disp_ack_and_unmask_flush_only_on_single_msi() {
+        let ops = RefCell::new(std::vec::Vec::new());
+
+        // Single-MSI (`rearm_msi == true`) flushes `NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP` when display handled.
+        finish_disp_ack_mmio(
+            true,
+            false,
+            true,
+            |a| {
+                ops.borrow_mut().push(("rd", a, 0));
+                0
+            },
+            |a, val| ops.borrow_mut().push(("wr", a, val)),
+        );
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[("rd", NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP, 0)]
+        );
+
+        ops.borrow_mut().clear();
+        finish_disp_ack_mmio(
+            false,
+            true,
+            true,
+            |a| {
+                ops.borrow_mut().push(("rd", a, 0));
+                0
+            },
+            |a, val| ops.borrow_mut().push(("wr", a, val)),
+        );
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[
+                ("wr", PDISP_FE_INTR_RETRIGGER_LOW, 1),
+                ("rd", NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP, 0),
+            ]
+        );
+
+        ops.borrow_mut().clear();
+        finish_disp_ack_mmio(
+            false,
+            false,
+            true,
+            |a| {
+                ops.borrow_mut().push(("rd", a, 0));
+                0
+            },
+            |a, val| ops.borrow_mut().push(("wr", a, val)),
+        );
+        assert!(ops.borrow().is_empty());
+
+        // MSI-X / Blackwell (`rearm_msi == false`) pay zero trailing display readback.
+        ops.borrow_mut().clear();
+        finish_disp_ack_mmio(
+            true,
+            true,
+            false,
+            |a| {
+                ops.borrow_mut().push(("rd", a, 0));
+                0
+            },
+            |a, val| ops.borrow_mut().push(("wr", a, val)),
+        );
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[("wr", PDISP_FE_INTR_RETRIGGER_LOW, 1)]
+        );
+
+        ops.borrow_mut().clear();
+        finish_disp_ack_mmio(
+            true,
+            false,
+            false,
+            |a| {
+                ops.borrow_mut().push(("rd", a, 0));
+                0
+            },
+            |a, val| ops.borrow_mut().push(("wr", a, val)),
+        );
+        assert!(ops.borrow().is_empty());
+
+        // Single-MSI Ada flushes GA10X_INTR_TOP0 before MSI_REARM; MSI-X skips both.
+        let ada_msi = GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1930_00a1, 0x1930_00a1))
+            .with_single_msi(true);
+        let ada_msix = GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1930_00a1, 0x1930_00a1))
+            .with_single_msi(false);
+        ops.borrow_mut().clear();
+        assert_eq!(
+            unmask_rearm_single_msi_mmio(
+                ada_msi,
+                |a| {
+                    ops.borrow_mut().push(("rd", a, 0));
+                    0
+                },
+                |a, val| {
+                    ops.borrow_mut().push(("wr", a, val));
+                    0
+                },
+            ),
+            0
+        );
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[("rd", GA10X_INTR_TOP0, 0), ("wr", MSI_REARM, 0)]
+        );
+
+        ops.borrow_mut().clear();
+        assert_eq!(
+            unmask_rearm_single_msi_mmio(
+                ada_msix,
+                |a| {
+                    ops.borrow_mut().push(("rd", a, 0));
+                    0
+                },
+                |a, val| {
+                    ops.borrow_mut().push(("wr", a, val));
+                    0
+                },
+            ),
+            0
+        );
+        assert!(ops.borrow().is_empty());
+    }
+
+    #[test]
+    fn vblank_rearm_and_enable_flush_pri_before_single_msi_rearm() {
+        let cell = GSP_EVENT_EMPTY;
+        // SAFETY: `cell` is a local test value with no concurrent accessors.
+        let e = unsafe { &mut *cell.get() };
+        e.vec[SLOT_DISP] = 35; // leaf 1 bit 3
+        e.armed.store(true, Ordering::Release);
+        e.msi_policy = GspSingleMsiPolicy::for_boot_id(&BootId::decode(0x1930_00a1, 0x1930_00a1))
+            .with_single_msi(true);
+        let head = 1u32;
+        let evt_stat_reg = PDISP_HEAD_TIMING_EVT_STAT_BASE + 4 * head;
+        let en_reg = e.msi_policy.vblank_intr_en_reg(head);
+        let leaf_clr_reg = INTR + 0x1000 + 4 * (35 / 32);
+        let leaf_en_reg = INTR + 0x1200 + 4 * (35 / 32);
+
+        // 1. `rearm_vblank_intr_with` with disabled head + storm-masked leaf on single-MSI Ada:
+        //    flushes both `NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP` and `GA10X_INTR_TOP0` before `MSI_REARM = 0`.
+        e.disp_storm_masked.store(true, Ordering::Release);
+        e.disp_storm_rearm_used.store(false, Ordering::Release);
+        let ops: RefCell<std::vec::Vec<(&'static str, u32, u32)>> = RefCell::new(std::vec::Vec::new());
+        let rc = rearm_vblank_intr_with(
+            e,
+            head,
+            |off| {
+                ops.borrow_mut().push(("rd", off, 0));
+                0
+            },
+            |off, val| {
+                ops.borrow_mut().push(("wr", off, val));
+                0
+            },
+        );
+        assert_eq!(rc, 0);
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[
+                ("rd", en_reg, 0),
+                ("rd", leaf_en_reg, 0),
+                ("wr", en_reg, PDISP_HEAD_TIMING_VBLANK_BIT),
+                ("wr", leaf_clr_reg, 1 << 3),
+                ("wr", leaf_en_reg, 1 << 3),
+                ("rd", NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP, 0),
+                ("rd", GA10X_INTR_TOP0, 0),
+                ("wr", MSI_REARM, 0),
+            ]
+        );
+
+        // 2. `rearm_vblank_intr_with` when head was already enabled (leaf-only unmask):
+        //    only flushes `GA10X_INTR_TOP0` before `MSI_REARM = 0` (no extra PDISP read).
+        e.disp_storm_masked.store(true, Ordering::Release);
+        e.disp_storm_rearm_used.store(false, Ordering::Release);
+        ops.borrow_mut().clear();
+        let rc2 = rearm_vblank_intr_with(
+            e,
+            head,
+            |off| {
+                ops.borrow_mut().push(("rd", off, 0));
+                if off == en_reg { PDISP_HEAD_TIMING_VBLANK_BIT } else { 0 }
+            },
+            |off, val| {
+                ops.borrow_mut().push(("wr", off, val));
+                0
+            },
+        );
+        assert_eq!(rc2, 0);
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[
+                ("rd", en_reg, 0),
+                ("rd", leaf_en_reg, 0),
+                ("wr", leaf_clr_reg, 1 << 3),
+                ("wr", leaf_en_reg, 1 << 3),
+                ("rd", GA10X_INTR_TOP0, 0),
+                ("wr", MSI_REARM, 0),
+            ]
+        );
+
+        // 3. `set_vblank_intr_locked` unmasking storm-masked leaf on single-MSI Ada flushes
+        //    both `NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP` and `GA10X_INTR_TOP0` before `MSI_REARM = 0`.
+        e.disp_storm_masked.store(true, Ordering::Release);
+        ops.borrow_mut().clear();
+        let cur = set_vblank_intr_locked(
+            e,
+            head,
+            true,
+            |off| {
+                ops.borrow_mut().push(("rd", off, 0));
+                if off == en_reg { PDISP_HEAD_TIMING_VBLANK_BIT } else { 0 }
+            },
+            |off, val| {
+                ops.borrow_mut().push(("wr", off, val));
+                0
+            },
+        );
+        assert_eq!(cur, Some(PDISP_HEAD_TIMING_VBLANK_BIT));
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[
+                ("rd", en_reg, 0),
+                ("rd", leaf_en_reg, 0),
+                ("wr", evt_stat_reg, PDISP_HEAD_TIMING_VBLANK_BIT),
+                ("wr", en_reg, PDISP_HEAD_TIMING_VBLANK_BIT),
+                ("wr", leaf_clr_reg, 1 << 3),
+                ("wr", leaf_en_reg, 1 << 3),
+                ("rd", NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP, 0),
+                ("rd", GA10X_INTR_TOP0, 0),
+                ("wr", MSI_REARM, 0),
+            ]
+        );
+
+        // 4. MSI-X Ada (`rearm_msi == false`) emits zero PRI flush reads and zero `MSI_REARM`.
+        e.msi_policy = e.msi_policy.with_single_msi(false);
+        e.disp_storm_masked.store(true, Ordering::Release);
+        e.disp_storm_rearm_used.store(false, Ordering::Release);
+        ops.borrow_mut().clear();
+        let rc3 = rearm_vblank_intr_with(
+            e,
+            head,
+            |off| {
+                ops.borrow_mut().push(("rd", off, 0));
+                0
+            },
+            |off, val| {
+                ops.borrow_mut().push(("wr", off, val));
+                0
+            },
+        );
+        assert_eq!(rc3, 0);
+        assert_eq!(
+            ops.borrow().as_slice(),
+            &[
+                ("rd", en_reg, 0),
+                ("rd", leaf_en_reg, 0),
+                ("wr", en_reg, PDISP_HEAD_TIMING_VBLANK_BIT),
+                ("wr", leaf_clr_reg, 1 << 3),
+                ("wr", leaf_en_reg, 1 << 3),
+            ]
+        );
     }
 }

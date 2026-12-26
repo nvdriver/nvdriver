@@ -606,6 +606,11 @@ pub fn execute_ga10x_top<B: Ga10xTopBus>(bus: &mut B, cfg: &Ga10xTopConfig<'_>) 
     };
     if got == 0 {
         if cfg.msi_policy.should_rearm_msi_on_isr_exit(got) {
+            if check_fault {
+                // Flush posted fault-clear BAR0 writes before XVE rearms single-MSI
+                // (stock divergence SD-325).
+                let _ = bus.rd32(GA10X_INTR_TOP0);
+            }
             bus.wr32(GA10X_MSI_REARM, 0);
         }
         return fault_rc;
@@ -638,7 +643,14 @@ pub fn execute_ga10x_top<B: Ga10xTopBus>(bus: &mut B, cfg: &Ga10xTopConfig<'_>) 
     // Match stock `kbifCheckAndRearmMSI_IMPL` (`kernel_bif.c:890-903`): single-MSI GPUs with
     // `PDB_PROP_KBIF_USE_CONFIG_SPACE_TO_REARM_MSI` (Maxwell..Ada) rearm via `kbifRearmMSI`
     // (`NV_XVE_CYA_2 = 0`) ONLY; Hopper/Blackwell and MSI-X/INTx retrigger via `TOP_EN_CLEAR/SET`.
+    // When any post-`INTR_TOP0` BAR0 write ran (`got_rest`, GSP/DISP ack, or fault service),
+    // issue one `INTR_TOP0` readback before writing XVE `NV_XVE_CYA_2` so posted PRI/NV_CTRL
+    // clears settle before XVE rearms single-MSI (stock divergence SD-325).
+    // Pure leaf-0 non-stall compute IRQs already flushed via `collect_top_leaves`'s `INTR_TOP0` read.
     if cfg.msi_policy.should_rearm_msi_on_isr_exit(got) {
+        if got_rest != 0 || (got & non_engine_mask) != 0 || check_fault {
+            let _ = bus.rd32(GA10X_INTR_TOP0);
+        }
         bus.wr32(GA10X_MSI_REARM, 0);
     } else {
         bus.wr32(GA10X_INTR_TOP_EN_CLEAR, cfg.top_mask);
@@ -1731,7 +1743,8 @@ mod tests {
             );
 
             // 2. Mixed leaf-0 (CE2) + leaf-4 (GSP+DISP) + leaf-2 (UVM fault): fast_post fires before INTR_TOP(0),
-            //    leaf 0 is NOT re-read since tv & 1 == 0, fault + GSP + DISP run, returns WAKE_THREAD.
+            //    leaf 0 is NOT re-read since tv & 1 == 0, fault + GSP + DISP run, one INTR_TOP(0) read flushes
+            //    posted PRI/leaf clears ahead of XVE MSI_REARM, returns WAKE_THREAD.
             let mut bus = MockTopBus::new(&[
                 (GA10X_INTR_LEAF0, 1 << 7),
                 (GA10X_INTR_TOP0, (1 << 1) | (1 << 2)),
@@ -1739,6 +1752,7 @@ mod tests {
                     GA10X_INTR_LEAF0 + 4 * 4,
                     (1 << (0x9b % 32)) | (1 << (0x9a % 32)),
                 ),
+                (GA10X_INTR_TOP0, 0),
             ]);
             bus.fault_rc = GA10X_IRQ_WAKE_THREAD;
             bus.disp_ret = (false, true);
@@ -1763,15 +1777,18 @@ mod tests {
                     BusEvent::AckGsp,
                     BusEvent::AckDisp,
                     BusEvent::Pending((1 << 11) | (1 << 12)),
+                    BusEvent::Rd(GA10X_INTR_TOP0),
                     BusEvent::Wr(GA10X_MSI_REARM, 0),
                 ]
             );
 
-            // 3. Pure stall/fault IRQ (leaf 0 idle): leaf 0 is read once, not re-read when tv & 1 == 0.
+            // 3. Pure stall/fault IRQ (leaf 0 idle): leaf 0 is read once, not re-read when tv & 1 == 0,
+            //    and INTR_TOP(0) flushes posted leaf-4/GSP writes before XVE MSI_REARM.
             let mut bus = MockTopBus::new(&[
                 (GA10X_INTR_LEAF0, 0),
                 (GA10X_INTR_TOP0, 1 << 2),
                 (GA10X_INTR_LEAF0 + 16, 1 << (0x9b % 32)),
+                (GA10X_INTR_TOP0, 0),
             ]);
             assert_eq!(execute_ga10x_top(&mut bus, &cfg), GA10X_IRQ_WAKE_THREAD);
             assert!(bus.reads.is_empty());
@@ -1779,8 +1796,15 @@ mod tests {
                 .events
                 .iter()
                 .any(|e| matches!(e, BusEvent::FastPost(_))));
+            assert_eq!(
+                bus.events.last_chunk::<2>(),
+                Some(&[
+                    BusEvent::Rd(GA10X_INTR_TOP0),
+                    BusEvent::Wr(GA10X_MSI_REARM, 0),
+                ])
+            );
 
-            // 4. Spurious got == 0 with single-MSI still rearms MSI and returns NONE.
+            // 4. Spurious got == 0 with single-MSI still rearms MSI and returns NONE (no extra flush read).
             let mut bus = MockTopBus::new(&[(GA10X_INTR_LEAF0, 0), (GA10X_INTR_TOP0, 0)]);
             assert_eq!(execute_ga10x_top(&mut bus, &cfg), GA10X_IRQ_NONE);
             assert_eq!(
@@ -1792,15 +1816,24 @@ mod tests {
                 ]
             );
 
-            // 5. Racing leaf-0 edge arriving between Rd(INTR_LEAF0) and Rd(INTR_TOP0) is still caught!
+            // 5. Racing leaf-0 edge arriving between Rd(INTR_LEAF0) and Rd(INTR_TOP0) is still caught
+            //    and flushed before MSI_REARM.
             let mut bus = MockTopBus::new(&[
                 (GA10X_INTR_LEAF0, 0),
                 (GA10X_INTR_TOP0, 1 << 0),
                 (GA10X_INTR_LEAF0, 1 << 8),
+                (GA10X_INTR_TOP0, 0),
             ]);
             assert_eq!(execute_ga10x_top(&mut bus, &cfg), GA10X_IRQ_HANDLED);
             assert!(bus.reads.is_empty());
             assert!(bus.events.contains(&BusEvent::FastPost(1 << 4)));
+            assert_eq!(
+                bus.events.last_chunk::<2>(),
+                Some(&[
+                    BusEvent::Rd(GA10X_INTR_TOP0),
+                    BusEvent::Wr(GA10X_MSI_REARM, 0),
+                ])
+            );
 
             // 6. Pure leaf-0 non-stall IRQ where fast_post_nonstall falls back (`rem0 != 0`, e.g.
             //    SemaphoreSurface / kernel callback) MUST queue `rem0` AND return `GA10X_IRQ_WAKE_THREAD`.
@@ -1821,10 +1854,14 @@ mod tests {
                 ]
             );
 
-            // 7. Fault-only IRQ (got == 0, fault_attached == true) still rearms single-MSI
-            //    before returning fault_rc (HANDLED or WAKE_THREAD).
+            // 7. Fault-only IRQ (got == 0, fault_attached == true) flushes posted fault-clear
+            //    writes and rearms single-MSI before returning fault_rc (HANDLED or WAKE_THREAD).
             for fault_rc in [GA10X_IRQ_HANDLED, GA10X_IRQ_WAKE_THREAD] {
-                let mut bus = MockTopBus::new(&[(GA10X_INTR_LEAF0, 0), (GA10X_INTR_TOP0, 1 << 1)]);
+                let mut bus = MockTopBus::new(&[
+                    (GA10X_INTR_LEAF0, 0),
+                    (GA10X_INTR_TOP0, 1 << 1),
+                    (GA10X_INTR_TOP0, 0),
+                ]);
                 bus.fault_rc = fault_rc;
                 assert_eq!(execute_ga10x_top(&mut bus, &cfg), fault_rc);
                 assert!(bus.reads.is_empty());
@@ -1834,6 +1871,7 @@ mod tests {
                         BusEvent::Rd(GA10X_INTR_LEAF0),
                         BusEvent::Rd(GA10X_INTR_TOP0),
                         BusEvent::ServiceFault,
+                        BusEvent::Rd(GA10X_INTR_TOP0),
                         BusEvent::Wr(GA10X_MSI_REARM, 0),
                     ]
                 );
@@ -1904,6 +1942,33 @@ mod tests {
                         BusEvent::Seen(0),
                         BusEvent::FastPost(1 << 0),
                         BusEvent::Rd(GA10X_INTR_TOP0),
+                        BusEvent::Wr(GA10X_INTR_TOP_EN_CLEAR, 0x5),
+                        BusEvent::Wr(GA10X_INTR_TOP_EN_SET, 0x5),
+                    ]
+                );
+
+                // Even with `got_rest != 0` (leaf 4 display IRQ), `rearm_msi == false` must
+                // NOT issue an extra INTR_TOP0 flush read (only TOP_EN_CLEAR + TOP_EN_SET).
+                let leaf4_addr = GA10X_INTR_LEAF0 + 4 * 4;
+                let mut bus_rest = MockTopBus::new(&[
+                    (GA10X_INTR_LEAF0, 0),
+                    (GA10X_INTR_TOP0, 1 << 2),
+                    (leaf4_addr, 1 << 26),
+                ]);
+                bus_rest.disp_ret = (true, false);
+                assert_eq!(
+                    execute_ga10x_top(&mut bus_rest, &cfg),
+                    GA10X_IRQ_WAKE_THREAD
+                );
+                assert_eq!(
+                    bus_rest.events,
+                    std::vec![
+                        BusEvent::Rd(GA10X_INTR_LEAF0),
+                        BusEvent::Rd(GA10X_INTR_TOP0),
+                        BusEvent::Rd(leaf4_addr),
+                        BusEvent::Seen(12),
+                        BusEvent::Wr(leaf4_addr, 1 << 26),
+                        BusEvent::AckDisp,
                         BusEvent::Wr(GA10X_INTR_TOP_EN_CLEAR, 0x5),
                         BusEvent::Wr(GA10X_INTR_TOP_EN_SET, 0x5),
                     ]

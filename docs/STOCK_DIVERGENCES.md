@@ -487,6 +487,35 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/src/gpu/gsp_event.rs` (`RecoveryFlags::action`, comment `stock divergence SD-195`); `src/nvidia/kernel/ga10x_gsp.rs` (`recovery_action`); `src/nvidia/kernel/gsp_route.rs` (`0x2080_01b2`).
 - **Status**: Open.
 
+### SD-325: Single-MSI XVE rearm flushes posted PRI clears before writing `0x88704`
+
+- **Stock:** `kbifRearmMSI_GM107` (`ogkm-580.178.04` `kernel_bif_gm107.c:136-151`, called via
+  `kbifCheckAndRearmMSI_IMPL` / `unix_intr.c:586-596`) writes `NV_PCFG + NV_XVE_CYA_2` (`0x0008_8704 = 0`)
+  directly without issuing an explicit `NV_CTRL` (`INTR_TOP0`) or `PDISP` (`NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP`)
+  readback immediately ahead of `0x88704 = 0` (`kgspService_TU102` separately reads `GSP_IRQSTAT` after
+  `kflcnIntrRetrigger_HAL`).
+- **nvdriver:** When single-MSI XVE rearm is active (`GspSingleMsiPolicy::rearm_msi == true`, Maxwell–Ada single-MSI),
+  the GA10x/Ada `Events` ISR and unmask paths issue one target-hub BAR0 readback (`GSP_IRQSTAT` after `PGSP`
+  `IRQSCLR`/retrigger in `ack_gsp_mmio`, `NV_PDISP_FE_RM_INTR_STAT_CTRL_DISP` `0x611c30` after `PDISP` clears/enables
+  in `finish_disp_ack_mmio` and `Events::finish_vblank_enable`, and `GA10X_INTR_TOP0` `0xb81600` before `0x88704 = 0`
+  in `execute_ga10x_top`, `ga10x_unmask`, and `Events::finish_vblank_enable`). Non-single-MSI modes (`rearm_msi == false`:
+  MSI-X, INTx, Hopper, Blackwell) and pure leaf-0 non-stall compute IRQs (already flushed by `collect_top_leaves`'s
+  `INTR_TOP0` read) issue zero extra reads.
+- **Why:** `0x0008_8704` terminates in the PCIe BIF/XVE front-end rather than on the GPU PRI ring, so writing it
+  immediately after posted BAR0 writes to `PGSP`, `PDISP`, or `NV_CTRL` can unlatch single-MSI before those clears
+  reach their target hub, triggering spurious duplicate MSIs that return `IRQ_NONE`. A readback to each written PRI
+  hub forces the posted writes to settle before XVE rearms.
+- **Stock's likely reason:** Guess: stock's `osIsr` runs a wider RM service and register-read path between W1C clears
+  and `kbifCheckAndRearmMSI_IMPL`, draining posted PRI writes before `kbifRearmMSI_GM107` runs, whereas nvdriver's
+  compact Rust top-half writes `0x88704 = 0` directly after clearing interrupt bits.
+- **Suspect it when:** A single-MSI Maxwell–Ada BAR0 MMIO trace shows an extra `GSP_IRQSTAT`, `0x611c30`, or `0xb81600`
+  read directly before `0x88704 = 0` that stock `kbifRearmMSI_GM107` does not emit, or when single-MSI non-leaf-0/stall
+  ISR latency increases by one BAR0 read round-trip.
+- **Code:** `src/nvidia/src/gpu/chip_arch.rs` (`execute_ga10x_top`), `src/nvidia/kernel/ga10x_events.rs`
+  (`ack_gsp_mmio`, `finish_disp_ack_mmio`, `unmask_rearm_single_msi_mmio`, `Events::finish_vblank_enable`), comment
+  `stock divergence SD-325`.
+- **Status:** Open.
+
 ---
 
 ## Clocks and P0 Restore
