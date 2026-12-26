@@ -8121,9 +8121,10 @@ fn end_with_restore(
             // an HMM invalidation that got `p` before is done with it before it goes
             unsafe { nv_rs_uvm_gpu_unpublished(gpu_id) };
             // `ga10x::get(gpu_id)` can no longer return `p`. Drain every in-flight
-            // lock-decoupled fast semsurf pin on `gpu_id` BEFORE `Heap::from_raw(p)`
-            // tears down or frees `Ga10xGpu`.
+            // lock-decoupled fast semsurf and display AWAKEN pin on `gpu_id` BEFORE
+            // `Heap::from_raw(p)` tears down or frees `Ga10xGpu`.
             crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
+            crate::gsp_route::unpublish_fast_disp_awaken_gpu(gpu_id);
             let mut dma_leaked = false;
             let mut pending_hbm = 0u32;
             let mut pci_raw = ptr::null_mut();
@@ -8249,9 +8250,10 @@ pub(crate) fn mark_suspend_teardown_skipped(gpu_id: u32) {
             s.drain_irq_readers();
             // an HMM invalidation that got `p` before is done with it before it goes
             unsafe { nv_rs_uvm_gpu_unpublished(gpu_id) };
-            // Drain every in-flight lock-decoupled fast semsurf pin on `gpu_id` before
-            // quarantining/retiring `Ga10xGpu`.
+            // Drain every in-flight lock-decoupled fast semsurf and display AWAKEN pin on
+            // `gpu_id` before quarantining/retiring `Ga10xGpu`.
             crate::gsp_route::unpublish_fast_semsurf_gpu(gpu_id);
+            crate::gsp_route::unpublish_fast_disp_awaken_gpu(gpu_id);
             if let Some(mut h) = unsafe { Heap::from_raw(p) } {
                 h.get().quarantine_skipped_teardown();
                 s.retire_gpu(h.into_raw());

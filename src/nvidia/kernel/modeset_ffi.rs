@@ -1396,6 +1396,8 @@ unsafe fn modeset_op(sp: *mut core::ffi::c_void, ops_cmd: *mut core::ffi::c_void
 /// [`nv_rs_modeset_op`] once `nv_rs_rm_api_lock` is held (`guard`), for every op but `NVOS61`.
 #[inline(never)]
 unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard: LockGuard) {
+    // SAFETY: Caller (`nv_rs_modeset_op`) holds `nv_rs_rm_api_lock` via `guard` and passes a valid
+    // kernel RM op command block `ops_cmd` matching `op_raw`.
     unsafe {
         // The client and object of a generic free, to reconcile with its callbacks (`vblank_cb_reconcile`).
         let mut free_client = None;
@@ -1529,6 +1531,8 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
             }
         }
         crate::rmapi_node::execute_kernel_rmapi_op(ops_cmd);
+        #[cfg(not(nv_rs_edu_guest))]
+        let flushed_awaken = crate::gsp_route::take_flushed_disp_awaken();
         drop(_node_guard);
         if let Some((h_client, _)) = free_client {
             // As stock, a free that removed a callback's object (its parent, or the client) destroyed the
@@ -1562,6 +1566,15 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
             let mask = vblank_cb_drain_mask(h_client, h_object, true);
             drop(_guard);
             vblank_cb_drain(mask);
+        } else {
+            drop(_guard);
+        }
+        // Invoke any flushed display AWAKEN (`0x78`/`0x7e`) callback strictly outside both
+        // `nv_rs_rmapi_lock` and `nv_rs_rm_api_lock`, before `nv_rs_modeset_op` returns to
+        // `nvidia-modeset.ko` (zero UAF, zero lock inversion).
+        #[cfg(not(nv_rs_edu_guest))]
+        if let Some(cb) = flushed_awaken {
+            crate::gsp_route::invoke_flushed_disp_awaken(cb);
         }
     }
 }
