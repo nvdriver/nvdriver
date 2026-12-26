@@ -364,7 +364,7 @@ pub fn dmem_bytes(hwcfg: u32) -> u32 {
 }
 
 /// The IMEM size in the same register, bits 8:0 in blocks of 256 bytes.
-fn imem_bytes(hwcfg: u32) -> u32 {
+pub fn imem_bytes(hwcfg: u32) -> u32 {
     (hwcfg & 0x1ff) << 8
 }
 

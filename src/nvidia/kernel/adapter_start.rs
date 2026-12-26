@@ -1261,6 +1261,18 @@ fn teardown_bar2(
     restored.and(torn_down.map_err(|_| -5))
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn select_gp106_stage1_fw<'a>(
+    gp106_stage1_fw: Option<&'a Result<crate::gp106_acr_boot::Gp106Stage1Firmware, i32>>,
+    vram_bytes: Option<u64>,
+) -> Result<Option<(&'a crate::gp106_acr_boot::Gp106Stage1Firmware, u64)>, i32> {
+    match (gp106_stage1_fw, vram_bytes) {
+        (Some(Err(err)), _) => Err(*err),
+        (Some(Ok(fw)), Some(vram)) => Ok(Some((fw, vram))),
+        _ => Ok(None),
+    }
+}
+
 /// Unified owner of the GPU lock interval and hardware bring-up stages for
 /// the unicast first-open stage wrappers (`stage::pre_init` / `_nv031503rm`,
 /// `stage::init` / `_nv031501rm`, `stage::load` / `_nv031502rm`) and teardown.
@@ -3345,7 +3357,17 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 let ran_gp106_stage1 = if runtime && profile.id == ChipId::Gp106 {
-                    if let (Some(Ok(fw)), Some(vram)) = (gp106_stage1_fw.as_ref(), vram_bytes) {
+                    let stage1_input = match select_gp106_stage1_fw(
+                        gp106_stage1_fw.as_ref(),
+                        vram_bytes,
+                    ) {
+                        Ok(input) => input,
+                        Err(err) => {
+                            acr = Some(Err(err));
+                            return Err(err);
+                        }
+                    };
+                    if let Some((fw, vram)) = stage1_input {
                         match crate::gp106_acr_boot::run_stage1_acr(
                             &mut guard,
                             &legacy_fw,
@@ -5453,5 +5475,23 @@ mod pm_verify_tests {
         );
         assert_eq!(failed, Some(None));
         assert!(!held.get());
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn gp106_stage1_fw_alloc_failure_propagates_instead_of_legacy_fallback() {
+        use super::select_gp106_stage1_fw;
+
+        let alloc_err: Result<crate::gp106_acr_boot::Gp106Stage1Firmware, i32> = Err(-12);
+        assert_eq!(
+            select_gp106_stage1_fw(Some(&alloc_err), Some(0x1_8000_0000)).err(),
+            Some(-12)
+        );
+        assert_eq!(select_gp106_stage1_fw(Some(&alloc_err), None).err(), Some(-12));
+
+        let ok_fw = Ok(crate::gp106_acr_boot::Gp106Stage1Firmware::empty_for_test());
+        assert!(select_gp106_stage1_fw(Some(&ok_fw), Some(0x1_8000_0000)).unwrap().is_some());
+        assert!(select_gp106_stage1_fw(Some(&ok_fw), None).unwrap().is_none());
+        assert!(select_gp106_stage1_fw(None, Some(0x1_8000_0000)).unwrap().is_none());
     }
 }

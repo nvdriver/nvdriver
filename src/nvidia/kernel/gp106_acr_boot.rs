@@ -378,6 +378,8 @@ struct Stage1Preflight {
     need_scrub: bool,
     need_unload: bool,
     has_pmu: bool,
+    pmu_hwcfg: u32,
+    sec2_hwcfg: u32,
 }
 
 #[inline]
@@ -667,11 +669,17 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
     has_ucode_load: bool,
     has_scrubber: bool,
     has_unload: bool,
+    unload_err: i32,
     has_pack_unload: bool,
     recovery: crate::gpu::Gp104PmuI2cRecovery,
     ws: &mut Workspace,
     clients_out: &mut MaybeUninit<Stage1Clients<'a>>,
 ) -> Result<Option<Stage1Preflight>, i32> {
+    // Propagate any non-`-ENOENT` standalone `ucode_unload.bin` acquisition error
+    // before declining to legacy ACR (even when the runtime pack has no unloader).
+    if !has_unload && unload_err != -2 {
+        return Err(unload_err);
+    }
     let Some((wpr_primary, wpr_shadow)) = stage1_wpr_placement(vram_bytes) else {
         return Ok(None);
     };
@@ -714,6 +722,8 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
         need_scrub,
         need_unload,
         has_pmu,
+        pmu_hwcfg,
+        sec2_hwcfg,
     }))
 }
 
@@ -783,8 +793,8 @@ const fn hs_bootvec(layout: hs::Layout) -> u32 {
 
 /// Validates HS IMEM/DMEM transfer offsets, sizes, physical placement, and virtual
 /// IMEM tag disjointness against `img_len` before any destructive Falcon reset or
-/// hardware mutation.
-fn validate_hs_layout_bounds(layout: hs::Layout, img_len: usize) -> Result<(), i32> {
+/// hardware mutation, returning `(imem_bytes_used, dmem_bytes_used)`.
+fn validate_hs_layout_bounds(layout: hs::Layout, img_len: usize) -> Result<(u32, u32), i32> {
     let l = layout.0;
     let imem_total = (l[1] as usize).checked_add(l[6] as usize).ok_or(-22)?;
     if imem_total == 0 || l[3] == 0 {
@@ -816,7 +826,7 @@ fn validate_hs_layout_bounds(layout: hs::Layout, img_len: usize) -> Result<(), i
     } else {
         0
     };
-    os_aligned.checked_add(sec_aligned).ok_or(-22)?;
+    let imem_used = os_aligned.checked_add(sec_aligned).ok_or(-22)?;
     if l[1] != 0 {
         l[0].checked_add(os_aligned).ok_or(-22)?;
     }
@@ -830,7 +840,47 @@ fn validate_hs_layout_bounds(layout: hs::Layout, img_len: usize) -> Result<(), i
             return Err(-22);
         }
     }
-    Ok(())
+    Ok((imem_used, l[3]))
+}
+
+/// Extracts physical `(imem_bytes, dmem_bytes)` from Falcon `HWCFG` (`base + 0x108`),
+/// clamped to the 16-bit `IMEMC`/`DMEMC` port address window (`64 KiB`).
+#[inline]
+fn falcon_imem_dmem_limits(hwcfg: u32) -> Result<(u32, u32), i32> {
+    if is_pri_fault_word(hwcfg) {
+        return Err(-5);
+    }
+    let imem = wpr_blob::imem_bytes(hwcfg).min(0x1_0000);
+    let dmem = wpr_blob::dmem_bytes(hwcfg).min(0x1_0000);
+    if imem == 0 || dmem == 0 {
+        return Err(-5);
+    }
+    Ok((imem, dmem))
+}
+
+/// Validates an HS Falcon layout against both source buffer bounds and the target
+/// Falcon's physical IMEM/DMEM capacities from `HWCFG`, returning `imem_limit`.
+fn validate_hs_layout_for_hwcfg(
+    layout: hs::Layout,
+    img_len: usize,
+    hwcfg: u32,
+) -> Result<u32, i32> {
+    let (imem_used, dmem_used) = validate_hs_layout_bounds(layout, img_len)?;
+    let (imem_cap, dmem_cap) = falcon_imem_dmem_limits(hwcfg)?;
+    if imem_used > imem_cap || dmem_used > dmem_cap {
+        return Err(-22);
+    }
+    Ok(imem_cap)
+}
+
+fn validate_hs_layout_for_falcon_io<R: RegisterIo>(
+    io: &mut R,
+    base: u32,
+    layout: hs::Layout,
+    img_len: usize,
+) -> Result<u32, i32> {
+    let hwcfg = read_checked_u32_io(io, base + 0x108)?;
+    validate_hs_layout_for_hwcfg(layout, img_len, hwcfg)
 }
 
 /// Parse and signature-patch a Pascal HS binary (`nvfw_bin_hdr` + `nvfw_hs_header`),
@@ -890,6 +940,7 @@ fn prepare_hs_bin(blob: &[u8], debug_fuse: bool) -> Result<(HeapBuf, hs::Layout)
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn load_falcon_imem_io<R: RegisterIo>(
     io: &mut R,
     base: u32,
@@ -898,6 +949,7 @@ fn load_falcon_imem_io<R: RegisterIo>(
     src_off: usize,
     len: usize,
     sec: bool,
+    imem_limit: u32,
 ) -> Result<(), i32> {
     if len == 0 {
         return Ok(());
@@ -921,7 +973,7 @@ fn load_falcon_imem_io<R: RegisterIo>(
             tag: tag_u32,
             port: 0,
         },
-        u32::MAX,
+        imem_limit,
     )
     .map(|_| ())
     .map_err(|err| match err {
@@ -931,9 +983,10 @@ fn load_falcon_imem_io<R: RegisterIo>(
 }
 
 /// Shared stock `_nv028570rm` IMEM/DMEM segment loader across NVDEC VPR scrubber,
-/// PMU ACR unload, and SEC2 HS ACR: places non-secure OS code at physical IMEM `0`
-/// (virtual tag `l[0]`), secure code at physical IMEM `align256(l[1])` (virtual tag
-/// `l[5]`), and DMEM at offset `0`.
+/// PMU ACR unload, and SEC2 HS ACR: validates source bounds and target Falcon
+/// physical IMEM/DMEM capacities from `HWCFG` (`base + 0x108`), then places
+/// non-secure OS code at physical IMEM `0` (virtual tag `l[0]`), secure code at
+/// physical IMEM `align256(l[1])` (virtual tag `l[5]`), and DMEM at offset `0`.
 #[inline(never)]
 fn load_hs_falcon_segments_io<R: RegisterIo>(
     io: &mut R,
@@ -941,15 +994,33 @@ fn load_hs_falcon_segments_io<R: RegisterIo>(
     img_bytes: &[u8],
     layout: hs::Layout,
 ) -> Result<(), i32> {
-    validate_hs_layout_bounds(layout, img_bytes.len())?;
+    let imem_limit = validate_hs_layout_for_falcon_io(io, base, layout, img_bytes.len())?;
     let l = layout.0;
     let sec_dst = if l[1] != 0 {
         align256(l[1] as usize).ok_or(-22)? as usize
     } else {
         0
     };
-    load_falcon_imem_io(io, base, img_bytes, 0, l[0] as usize, l[1] as usize, false)?;
-    load_falcon_imem_io(io, base, img_bytes, sec_dst, l[5] as usize, l[6] as usize, true)?;
+    load_falcon_imem_io(
+        io,
+        base,
+        img_bytes,
+        0,
+        l[0] as usize,
+        l[1] as usize,
+        false,
+        imem_limit,
+    )?;
+    load_falcon_imem_io(
+        io,
+        base,
+        img_bytes,
+        sec_dst,
+        l[5] as usize,
+        l[6] as usize,
+        true,
+        imem_limit,
+    )?;
     load_falcon_dmem_io(io, base, img_bytes, l[2] as usize, l[3] as usize)?;
     Ok(())
 }
@@ -1518,15 +1589,30 @@ fn run_nvdec_vpr_scrubber(
     layout: hs::Layout,
 ) -> Result<(), i32> {
     let notes = Notes(guard.pci_token());
-    validate_hs_layout_bounds(layout, img_bytes.len())?;
+    let _ = validate_hs_layout_bounds(layout, img_bytes.len())?;
+    // When NVDEC is already enabled in `PMC_ENABLE`, validate against its physical
+    // IMEM/DMEM capacity before resetting the engine; if currently gated, capacity
+    // is still validated inside `load_hs_falcon_segments_io` before writing IMEM/DMEM.
+    let pmc_before = read_checked_u32_guard(guard, PMC_ENABLE)?;
+    if (pmc_before & PMC_ENABLE_NVDEC) != 0 {
+        let nvdec_hwcfg = read_checked_u32_guard(guard, NVDEC_BASE + 0x108)?;
+        let _ = validate_hs_layout_for_hwcfg(layout, img_bytes.len(), nvdec_hwcfg)?;
+    }
 
     // Reset NVDEC through PMC_ENABLE bit 15 (`_nv028467rm` / `gp102_flcn_reset_eng`).
-    {
+    // If disable was written and re-enable is not confirmed, latch unresolved NVDEC
+    // recovery state so future opens must re-enable NVDEC before proceeding.
+    let mut rec = guard.gp104_pmu_i2c_recovery();
+    let pre_reset = {
         let mut io = LockedIo { guard };
-        pulse_nvdec_pmc_reset_io(&mut io, || {
+        run_pre_scrub_nvdec_reset_io(&mut io, &mut rec, || {
             // SAFETY: bounded 5 us reset hold delay.
             unsafe { nv_rs_os_busy_us(5) };
-        })?;
+        })
+    };
+    if let Err(err) = pre_reset {
+        guard.set_gp104_pmu_i2c_recovery(rec);
+        return Err(err);
     }
     // SAFETY: bounded 5 us post-reset settle delay.
     unsafe { nv_rs_os_busy_us(5) };
@@ -1621,13 +1707,28 @@ fn run_nvdec_vpr_scrubber(
     nvdec_hs_exit
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NvdecResetError {
+    errno: i32,
+    /// True whenever `PMC_ENABLE` disable was written and re-enable was not
+    /// confirmed (`write32` failed, readback failed/PRI-faulted, or
+    /// `PMC_ENABLE_NVDEC` read back clear), so NVDEC may remain gated.
+    enable_unconfirmed: bool,
+}
+
 fn pulse_nvdec_pmc_reset_io<I: RegisterIo, F: FnMut()>(
     io: &mut I,
     mut delay_5us: F,
-) -> Result<(), i32> {
-    let pmc_now = read_checked_u32_io(io, PMC_ENABLE)?;
+) -> Result<(), NvdecResetError> {
+    let pmc_now = read_checked_u32_io(io, PMC_ENABLE).map_err(|errno| NvdecResetError {
+        errno,
+        enable_unconfirmed: false,
+    })?;
     io.write32(PMC_ENABLE, pmc_now & !PMC_ENABLE_NVDEC)
-        .map_err(|_| -5)?;
+        .map_err(|_| NvdecResetError {
+            errno: -5,
+            enable_unconfirmed: false,
+        })?;
     // Once NVDEC is disabled, always attempt to re-enable it even if the
     // intermediate flush read fails, returns a PRI-fault word, or shows
     // `PMC_ENABLE_NVDEC` failed to clear, so NVDEC is never left gated on error.
@@ -1637,16 +1738,34 @@ fn pulse_nvdec_pmc_reset_io<I: RegisterIo, F: FnMut()>(
         .write32(PMC_ENABLE, pmc_now | PMC_ENABLE_NVDEC)
         .map_err(|_| -5);
     let enable_flush = read_checked_u32_io(io, PMC_ENABLE);
-    let disable_word = disable_flush?;
-    if (disable_word & PMC_ENABLE_NVDEC) != 0 {
-        return Err(-5);
-    }
-    enable_write?;
-    let enable_word = enable_flush?;
-    if (enable_word & PMC_ENABLE_NVDEC) == 0 {
-        return Err(-5);
+    let enable_confirmed =
+        enable_write.is_ok() && enable_flush.is_ok_and(|w| (w & PMC_ENABLE_NVDEC) != 0);
+    let disable_ok = disable_flush.is_ok_and(|w| (w & PMC_ENABLE_NVDEC) == 0);
+    if !disable_ok || !enable_confirmed {
+        return Err(NvdecResetError {
+            errno: -5,
+            enable_unconfirmed: !enable_confirmed,
+        });
     }
     Ok(())
+}
+
+/// Executes the pre-scrub NVDEC PMC reset pulse and latches `stage1_nvdec_unresolved`
+/// whenever NVDEC disable was written and re-enable was not confirmed.
+fn run_pre_scrub_nvdec_reset_io<I: RegisterIo, F: FnMut()>(
+    io: &mut I,
+    rec: &mut crate::gpu::Gp104PmuI2cRecovery,
+    delay_5us: F,
+) -> Result<(), i32> {
+    match pulse_nvdec_pmc_reset_io(io, delay_5us) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if err.enable_unconfirmed {
+                rec.set_stage1_nvdec_unresolved(true);
+            }
+            Err(err.errno)
+        }
+    }
 }
 
 fn reset_nvdec_if_hs_mode_io<I: RegisterIo, F: FnMut()>(
@@ -1661,7 +1780,7 @@ fn reset_nvdec_if_hs_mode_io<I: RegisterIo, F: FnMut()>(
     if (w & 0x2) == 0 {
         return Ok(());
     }
-    pulse_nvdec_pmc_reset_io(io, delay_5us)?;
+    pulse_nvdec_pmc_reset_io(io, delay_5us).map_err(|err| err.errno)?;
     verify_falcon_exited_hs(io.read32(NVDEC_BASE + 0x240).map_err(|_| -5)).map(|_| ())
 }
 
@@ -1682,7 +1801,8 @@ fn run_pmu_hs_acr_unload(
         return Ok(());
     }
 
-    validate_hs_layout_bounds(layout, img_bytes.len())?;
+    let pmu_hwcfg = read_checked_u32_guard(guard, PMU_BASE + 0x108)?;
+    let _ = validate_hs_layout_for_hwcfg(layout, img_bytes.len(), pmu_hwcfg)?;
     reset_falcon_engctl(guard, PMU_BASE, 10)?;
     guard.write(PMU_BASE + 0x10c, 0)?;
     // Track standalone PMU execution strictly after `STARTCPU` succeeds so pre-launch
@@ -1808,7 +1928,9 @@ fn run_sec2_hs_acr(
     has_pmu: bool,
 ) -> Result<Stage1Result, Stage1Error> {
     let notes = Notes(guard.pci_token());
-    validate_hs_layout_bounds(layout, img_bytes.len()).map_err(Stage1Error::stopped)?;
+    let sec2_hwcfg = read_checked_u32_guard(guard, SEC2_BASE + 0x108).map_err(Stage1Error::stopped)?;
+    let _ = validate_hs_layout_for_hwcfg(layout, img_bytes.len(), sec2_hwcfg)
+        .map_err(Stage1Error::stopped)?;
     if use_580_acr {
         // Scrub cold-boot Devinit state off PMU before SEC2 HS ACR loads PMU LS.
         reset_falcon_engctl(guard, PMU_BASE, 10).map_err(Stage1Error::stopped)?;
@@ -2134,6 +2256,7 @@ pub(crate) fn run_stage1_acr(
             has_ucode_load,
             has_scrubber,
             has_unload,
+            fw.unload_err,
             has_pack_unload,
             recovery,
             ws,
@@ -2147,6 +2270,8 @@ pub(crate) fn run_stage1_acr(
         need_scrub,
         need_unload,
         has_pmu: _,
+        pmu_hwcfg,
+        sec2_hwcfg,
     }) = preflight
     else {
         return Ok(None);
@@ -2170,25 +2295,32 @@ pub(crate) fn run_stage1_acr(
     let notes = Notes(guard.pci_token());
 
     let scrubber_hs = if need_scrub {
-        Some(
-            prepare_hs_bin(
-                fw.bytes(FW_NVDEC_SCRUBBER).ok_or(Stage1Error::stopped(-2))?,
-                debug_mode,
-            )
-            .map_err(Stage1Error::stopped)?,
+        let (buf, lay) = prepare_hs_bin(
+            fw.bytes(FW_NVDEC_SCRUBBER).ok_or(Stage1Error::stopped(-2))?,
+            debug_mode,
         )
+        .map_err(Stage1Error::stopped)?;
+        let pmc_now = read_checked_u32_guard(guard, PMC_ENABLE).map_err(Stage1Error::stopped)?;
+        if (pmc_now & PMC_ENABLE_NVDEC) != 0 {
+            let nvdec_hwcfg =
+                read_checked_u32_guard(guard, NVDEC_BASE + 0x108).map_err(Stage1Error::stopped)?;
+            let _ = validate_hs_layout_for_hwcfg(lay, buf.as_slice().len(), nvdec_hwcfg)
+                .map_err(Stage1Error::stopped)?;
+        }
+        Some((buf, lay))
     } else {
         None
     };
     let unload_hs = if need_unload {
-        Some(
-            prepare_hs_bin(
-                fw.bytes(FW_ACR_UNLOAD)
-                    .ok_or(Stage1Error::stopped(fw.unload_err))?,
-                debug_mode,
-            )
-            .map_err(Stage1Error::stopped)?,
+        let (buf, lay) = prepare_hs_bin(
+            fw.bytes(FW_ACR_UNLOAD)
+                .ok_or(Stage1Error::stopped(fw.unload_err))?,
+            debug_mode,
         )
+        .map_err(Stage1Error::stopped)?;
+        let _ = validate_hs_layout_for_hwcfg(lay, buf.as_slice().len(), pmu_hwcfg)
+            .map_err(Stage1Error::stopped)?;
+        Some((buf, lay))
     } else {
         validate_standalone_unload_if_present(
             fw.bytes(FW_ACR_UNLOAD),
@@ -2212,6 +2344,8 @@ pub(crate) fn run_stage1_acr(
         ws,
     )
     .map_err(Stage1Error::stopped)?;
+    let _ = validate_hs_layout_for_hwcfg(sec2_hs_layout, sec2_hs_len, sec2_hwcfg)
+        .map_err(Stage1Error::stopped)?;
 
     guard
         .check_or_claim_gp104_recovery()
@@ -2353,6 +2487,10 @@ pub(crate) fn reconcile_stage1_nvdec_under_guard(
             // SAFETY: bounded 5 us post-HS NVDEC PMC reset hold.
             unsafe { nv_rs_os_busy_us(5) };
         })
+        .map_err(|err| err.errno)?;
+        // SAFETY: bounded 5 us post-reset settle delay before reading NVDEC `CPUCTL`/`SCTL`.
+        unsafe { nv_rs_os_busy_us(5) };
+        Ok(())
     })?;
     rec.set_stage1_nvdec_unresolved(false);
     guard.set_gp104_pmu_i2c_recovery(rec);
@@ -2779,7 +2917,8 @@ pub(crate) mod tests {
             (SEC2_BASE + 0x8, 0x10),   // IRQSTAT.HALT still signals completion
         ]);
         let code = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-        load_falcon_imem_io(&mut io, SEC2_BASE, &code, 0x100, 0, code.len(), true).unwrap();
+        load_falcon_imem_io(&mut io, SEC2_BASE, &code, 0x100, 0, code.len(), true, 0x1_0000)
+            .unwrap();
         assert_eq!(
             io.writes,
             std::vec![
@@ -3167,6 +3306,7 @@ pub(crate) mod tests {
                 false,
                 true,
                 true,
+                0,
                 false,
                 clean_rec,
                 ws,
@@ -3176,8 +3316,8 @@ pub(crate) mod tests {
         );
         assert!(io.writes.is_empty());
 
-        // Neither `ucode_unload.bin` nor 580 pack unload available: declines with zero MMIO
-        // accesses so Stage 1 never locks a WPR1 it cannot retire at stop.
+        // Neither `ucode_unload.bin` nor 580 pack unload available with genuine `-ENOENT`:
+        // declines with zero MMIO accesses so Stage 1 never locks a WPR1 it cannot retire at stop.
         let mut io_no_retire = MockIo::new(&[]);
         assert_eq!(
             stage1_preflight_io(
@@ -3189,6 +3329,7 @@ pub(crate) mod tests {
                 true,
                 true,
                 false,
+                -2,
                 false,
                 clean_rec,
                 ws,
@@ -3198,7 +3339,31 @@ pub(crate) mod tests {
         );
         assert!(io_no_retire.writes.is_empty());
 
-        // Missing `ucode_unload.bin` with 580 pack unload available and unlocked WPR1:
+        // Non-`-ENOENT` standalone `ucode_unload.bin` acquisition error (`-EIO`) must
+        // propagate instead of silently falling back to legacy ACR even when the runtime
+        // pack has no packed unloader (`has_pack_unload == false`).
+        let mut io_unload_io_err = MockIo::new(&[]);
+        assert_eq!(
+            stage1_preflight_io(
+                &mut io_unload_io_err,
+                vram_6g,
+                None,
+                None,
+                sec2_fb,
+                true,
+                true,
+                false,
+                -5,
+                false,
+                clean_rec,
+                ws,
+                clients_uninit,
+            ),
+            Err(-5)
+        );
+        assert!(io_unload_io_err.writes.is_empty());
+
+        // Missing `ucode_unload.bin` (`-ENOENT`) with 580 pack unload available and unlocked WPR1:
         // permitted because runtime stop can retire WPR1 through the 580 pack.
         let mut io_pack_retire = MockIo::new(&[
             (PMU_BASE + 0x108, 0x0001_0000),
@@ -3220,6 +3385,7 @@ pub(crate) mod tests {
             true,
             false,
             false,
+            -2,
             true,
             clean_rec,
             ws,
@@ -3254,6 +3420,7 @@ pub(crate) mod tests {
                 false,
                 true,
                 true,
+                0,
                 false,
                 clean_rec,
                 ws,
@@ -3289,6 +3456,7 @@ pub(crate) mod tests {
                 false,
                 true,
                 true,
+                0,
                 false,
                 clean_rec,
                 ws,
@@ -3317,6 +3485,7 @@ pub(crate) mod tests {
                 true,
                 false,
                 true,
+                0,
                 false,
                 clean_rec,
                 ws,
@@ -3357,6 +3526,7 @@ pub(crate) mod tests {
                     true,
                     true,
                     true,
+                    0,
                     true,
                     rec,
                     ws,
@@ -3430,6 +3600,7 @@ pub(crate) mod tests {
                     true,
                     true,
                     true,
+                    0,
                     false,
                     crate::gpu::Gp104PmuI2cRecovery::default(),
                     ws,
@@ -3712,30 +3883,75 @@ pub(crate) mod tests {
         );
 
         // Silently dropped disable write (`PMC_ENABLE_NVDEC` stays set on `disable_flush`)
-        // must still attempt re-enable and return `Err(-5)`.
+        // must still attempt re-enable and return `Err` with `enable_unconfirmed == false`
+        // because re-enable read back set.
         let mut dropped_dis = MockIo::new(&[
             (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
             (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
             (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
         ]);
-        assert_eq!(pulse_nvdec_pmc_reset_io(&mut dropped_dis, || {}), Err(-5));
+        assert_eq!(
+            pulse_nvdec_pmc_reset_io(&mut dropped_dis, || {}),
+            Err(NvdecResetError {
+                errno: -5,
+                enable_unconfirmed: false,
+            })
+        );
         assert_eq!(
             dropped_dis.writes,
             std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
         );
 
         // Silently dropped re-enable write (`PMC_ENABLE_NVDEC` stays clear on `enable_flush`)
-        // must fail closed with `Err(-5)`.
+        // must fail closed with `enable_unconfirmed == true` and latch `stage1_nvdec_unresolved`.
         let mut dropped_en = MockIo::new(&[
             (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
             (PMC_ENABLE, 0x1),
             (PMC_ENABLE, 0x1),
         ]);
-        assert_eq!(pulse_nvdec_pmc_reset_io(&mut dropped_en, || {}), Err(-5));
+        let mut rec_en = crate::gpu::Gp104PmuI2cRecovery::default();
+        assert_eq!(
+            run_pre_scrub_nvdec_reset_io(&mut dropped_en, &mut rec_en, || {}),
+            Err(-5)
+        );
+        assert!(rec_en.stage1_nvdec_unresolved());
         assert_eq!(
             dropped_en.writes,
             std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
         );
+
+        // Failed re-enable `write32` after disable succeeded must also latch `stage1_nvdec_unresolved`.
+        struct ReenableWriteFailIo {
+            writes: usize,
+        }
+        impl RegisterIo for ReenableWriteFailIo {
+            fn read32(&mut self, reg: u32) -> Result<u32, NvStatus> {
+                if reg == PMC_ENABLE {
+                    Ok(if self.writes == 0 {
+                        PMC_ENABLE_NVDEC | 0x1
+                    } else {
+                        0x1
+                    })
+                } else {
+                    Ok(0)
+                }
+            }
+            fn write32(&mut self, _reg: u32, _val: u32) -> Result<(), NvStatus> {
+                self.writes += 1;
+                if self.writes == 2 {
+                    Err(NvStatus(0x40))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+        let mut rw_fail = ReenableWriteFailIo { writes: 0 };
+        let mut rec_rw = crate::gpu::Gp104PmuI2cRecovery::default();
+        assert_eq!(
+            run_pre_scrub_nvdec_reset_io(&mut rw_fail, &mut rec_rw, || {}),
+            Err(-5)
+        );
+        assert!(rec_rw.stage1_nvdec_unresolved());
 
         // If the post-disable PMC_ENABLE flush read fails, NVDEC is still re-enabled before returning Err.
         struct FlushFailIo {
@@ -3770,14 +3986,20 @@ pub(crate) mod tests {
 
         // PRI-fault words (`0xbadf_0000`, `u32::MAX`) on either `disable_flush` or
         // `enable_flush` must be rejected with `Err(-5)` while still writing re-enable
-        // after disable so NVDEC is never left gated.
+        // after disable so NVDEC is never left gated; PRI-fault on `enable_flush` leaves
+        // re-enable unconfirmed and latches `stage1_nvdec_unresolved`.
         for &fault_word in &[0xbadf_0000u32, u32::MAX] {
             let mut dis_fault = MockIo::new(&[
                 (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
                 (PMC_ENABLE, fault_word),
                 (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1),
             ]);
-            assert_eq!(pulse_nvdec_pmc_reset_io(&mut dis_fault, || {}), Err(-5));
+            let mut rec_dis = crate::gpu::Gp104PmuI2cRecovery::default();
+            assert_eq!(
+                run_pre_scrub_nvdec_reset_io(&mut dis_fault, &mut rec_dis, || {}),
+                Err(-5)
+            );
+            assert!(!rec_dis.stage1_nvdec_unresolved());
             assert_eq!(
                 dis_fault.writes,
                 std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
@@ -3788,7 +4010,12 @@ pub(crate) mod tests {
                 (PMC_ENABLE, 0x1),
                 (PMC_ENABLE, fault_word),
             ]);
-            assert_eq!(pulse_nvdec_pmc_reset_io(&mut en_fault, || {}), Err(-5));
+            let mut rec_ef = crate::gpu::Gp104PmuI2cRecovery::default();
+            assert_eq!(
+                run_pre_scrub_nvdec_reset_io(&mut en_fault, &mut rec_ef, || {}),
+                Err(-5)
+            );
+            assert!(rec_ef.stage1_nvdec_unresolved());
             assert_eq!(
                 en_fault.writes,
                 std::vec![(PMC_ENABLE, 0x1), (PMC_ENABLE, PMC_ENABLE_NVDEC | 0x1)]
@@ -3859,6 +4086,7 @@ pub(crate) mod tests {
             false,
             false,
             true,
+            0,
             false,
             owned_rec,
             ws,
@@ -3887,7 +4115,9 @@ pub(crate) mod tests {
         img[0x200..0x204].copy_from_slice(&0x99aa_bbccu32.to_le_bytes());
         let layout = hs::Layout([0x100, 0x100, 0x200, 0x100, 0, 0x400, 0x100, 0, 0]);
         assert_eq!(hs_bootvec(layout), 0x100);
-        let mut io = MockIo::new(&[]);
+        // HWCFG: 4 KiB IMEM (`0x10` blocks), 4 KiB DMEM (`0x10 << 9`).
+        let hwcfg_4k = 0x10u32 | (0x10u32 << 9);
+        let mut io = MockIo::new(&[(SEC2_BASE + 0x108, hwcfg_4k)]);
         assert_eq!(
             load_hs_falcon_segments_io(&mut io, SEC2_BASE, &img, layout),
             Ok(())
@@ -3912,7 +4142,7 @@ pub(crate) mod tests {
         // loads secure code at physical IMEM `0` with virtual tag `2` and `BOOTVEC = 0x200`.
         let sec_only = hs::Layout([0, 0, 0x100, 0x100, 0, 0x200, 0x100, 0, 0]);
         assert_eq!(hs_bootvec(sec_only), 0x200);
-        let mut sec_io = MockIo::new(&[]);
+        let mut sec_io = MockIo::new(&[(PMU_BASE + 0x108, hwcfg_4k)]);
         assert_eq!(
             load_hs_falcon_segments_io(&mut sec_io, PMU_BASE, &img, sec_only),
             Ok(())
@@ -3935,11 +4165,40 @@ pub(crate) mod tests {
         // Overlapping virtual IMEM tag ranges (`[0x100, 0x300)` vs `[0x200, 0x300)`)
         // must be rejected with `-EINVAL` before issuing any register writes.
         let overlap = hs::Layout([0x100, 0x200, 0x300, 0x100, 0, 0x200, 0x100, 0, 0]);
-        let mut bad_io = MockIo::new(&[]);
+        let mut bad_io = MockIo::new(&[(SEC2_BASE + 0x108, hwcfg_4k)]);
         assert_eq!(
             load_hs_falcon_segments_io(&mut bad_io, SEC2_BASE, &img, overlap),
             Err(-22)
         );
         assert!(bad_io.writes.is_empty());
+
+        // Oversized IMEM (needs 0x200 bytes = 2 blocks, HWCFG reports only 1 block = 0x100 B)
+        // must be rejected with `-EINVAL` before any IMEM/DMEM register writes.
+        let hwcfg_tiny_imem = 0x1u32 | (0x10u32 << 9);
+        let mut small_imem_io = MockIo::new(&[(SEC2_BASE + 0x108, hwcfg_tiny_imem)]);
+        assert_eq!(
+            load_hs_falcon_segments_io(&mut small_imem_io, SEC2_BASE, &img, layout),
+            Err(-22)
+        );
+        assert!(small_imem_io.writes.is_empty());
+
+        // Oversized DMEM (needs 0x200 bytes, HWCFG reports only 1 block = 0x100 B)
+        // must be rejected with `-EINVAL` before any IMEM/DMEM register writes.
+        let big_dmem = hs::Layout([0x100, 0x100, 0x200, 0x200, 0, 0x400, 0x100, 0, 0]);
+        let hwcfg_tiny_dmem = 0x10u32 | (0x1u32 << 9);
+        let mut small_dmem_io = MockIo::new(&[(PMU_BASE + 0x108, hwcfg_tiny_dmem)]);
+        assert_eq!(
+            load_hs_falcon_segments_io(&mut small_dmem_io, PMU_BASE, &img, big_dmem),
+            Err(-22)
+        );
+        assert!(small_dmem_io.writes.is_empty());
+
+        // PRI-fault `HWCFG` must fail closed with `-EIO` (`-5`) and zero writes.
+        let mut fault_hwcfg_io = MockIo::new(&[(NVDEC_BASE + 0x108, 0xbadf_0000)]);
+        assert_eq!(
+            load_hs_falcon_segments_io(&mut fault_hwcfg_io, NVDEC_BASE, &img, layout),
+            Err(-5)
+        );
+        assert!(fault_hwcfg_io.writes.is_empty());
     }
 }
