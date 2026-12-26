@@ -113,8 +113,7 @@ class CardRailWiring(unittest.TestCase):
                 "!p0_state.boost_dirty && let Some(st) = &p0_state.restore { let vmax = "
                 "volt_limit_uv(override_uv, vbios_vf_volt_bounds(vbios_vf).1); let control = (p0_state.pmu_volt_loaded, volt_raised); "
                 "let limited = reasons != 0 && !rail_holds; let ndiv = st.cur_gpc_ndiv; "
-                "log_card_lowered(regs.pci_token(), parts_ptr, ndiv, control, limited, vmax); } "
-                "// SAFETY: `regs` retains the live PCI handle. Parked ticks",
+                "log_card_lowered(regs.pci_token(), parts_ptr, ndiv, control, limited, vmax); }",
             "report, power and thermal limit": "let reasons = if clock_active { tick_aux.power_cap_gov "
                                                ".clock_reasons(new_gpc, power_cap, thermal_cap) } else { 0 };",
             "report, state of the voltage control": "volt_pacing.has_failed() }; let rail = "
@@ -131,6 +130,13 @@ class CardRailWiring(unittest.TestCase):
         }.items():
             with self.subTest(step):
                 self.assertEqual(self.RUST.count(code), 1)
+
+    def test_the_report_comes_after_the_last_step_of_the_tick(self):
+        last_step = self.RUST.index("} else if let Some(drop_v) = tick_aux.pending_volt_drop_uv {")
+        report = self.RUST.index("log_card_lowered(regs.pci_token(),")
+        self.assertLess(last_step, report)
+        self.assertLess(report, self.RUST.index("crate::rmapi_node::update_live_telemetry( regs.pci_token(),"))
+        self.assertNotIn("boost_gv100_p0_capped(", self.RUST[report:])
 
     def test_the_parameter_is_read_once_at_the_start_and_once_in_a_tick(self):
         self.assertEqual(self.RUST.count("= requested_v100_p0_gpc_ndiv("), 2)
