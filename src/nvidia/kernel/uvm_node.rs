@@ -146,6 +146,8 @@ unsafe extern "C" {
     fn nv_rs_uvm_tools_unlock();
     fn nv_rs_uvm_copy_to_user(user: u64, src: *const c_void, len: usize) -> usize;
     fn nv_rs_uvm_copy_from_user(dst: *mut c_void, user: u64, len: usize) -> usize;
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_os_tgid() -> u32;
 }
 
 const MAX_RANGES: usize = FILE_RANGES;
@@ -8498,17 +8500,13 @@ pub unsafe extern "C" fn nv_rs_uvm_file_init(
     caller_version: *const u8,
     caller_version_len: usize,
 ) -> i32 {
+    // SAFETY: `file` is validated via `valid(file)` below; `caller_version` and `nv_rs_os_tgid` are provided by the kernel C shim.
     unsafe {
         if !valid(file) {
             return EINVAL;
         }
         #[cfg(not(nv_rs_edu_guest))]
-        let pid = {
-            unsafe extern "C" {
-                fn nv_rs_os_tgid() -> u32;
-            }
-            nv_rs_os_tgid()
-        };
+        let pid = nv_rs_os_tgid();
         #[cfg(nv_rs_edu_guest)]
         let pid = 0u32;
         #[cfg(nv_rs_edu_guest)]
