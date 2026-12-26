@@ -253,6 +253,22 @@ void nv_rs_uvm_unlock(void)
     mutex_unlock(&nv_rs_uvm_lock);
 }
 
+/* Both locks, waiting for a managed mmap, for a change it must see whole: stock nvidia-uvm.ko taking or giving back a
+ * GPU's replayable fault interrupt (`nv_rs_uvm_iface_own_page_fault_intr`), whose eager managed mappings follow it. */
+void nv_rs_uvm_lock_both(void);
+void nv_rs_uvm_unlock_both(void);
+
+void nv_rs_uvm_lock_both(void)
+{
+    nv_rs_uvm_lock_with_node(false);
+}
+
+void nv_rs_uvm_unlock_both(void)
+{
+    mutex_unlock(&nv_rs_uvm_lock);
+    nv_rs_rmapi_node_unlock();
+}
+
 bool nv_rs_uvm_drain_deferred_work(void)
 {
     bool pending;
@@ -355,6 +371,7 @@ size_t nv_rs_uvm_copy_from_user(void *dst, u64 user, size_t len);
 
 /* HMM H3b-3: the pageable pages the R620 fault service deferred, resolved with the locks dropped (below the handle) */
 static void nv_rs_uvm_hmm_pass(void);
+static void nv_rs_uvm_fault_poll_settle_legacy(void);
 
 static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
 {
@@ -432,6 +449,7 @@ static void nv_rs_uvm_fault_work_fn(struct work_struct *work)
         if (!has_cancelled)
             break;
     }
+    nv_rs_uvm_fault_poll_settle_legacy();
     /* The R620 buffers whose pushes need no BAR0 window, with the RM API node lock dropped: a pass may wait for its
      * pushes (4 s each at most) without holding up RM API callers. nv_rs_uvm_lock is only tried, for a GPU in mode 3,
      * which is left for a later round without it (stock divergence SD-175). */
@@ -484,6 +502,26 @@ void nv_rs_uvm_fault_poll_stop(void)
         mutex_lock(&nv_rs_uvm_fault_legacy_mutex);
         mutex_unlock(&nv_rs_uvm_fault_legacy_mutex);
     }
+    mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
+}
+
+/* After a pass, with no lock held: a ring that stopped keeping the worker during the pass (one stock nvidia-uvm.ko
+ * owns, once the cancels it completed before the take reached RC recovery) could not stop the worker it ran on, so
+ * the legacy reason is cleared here once no ring is counted (`nv_rs_uvm_fault_rings_idle`, rmapi_engine.rs). A ring
+ * counted again is counted before its start sets the reason, under the same mutex. The mutex is only tried: a start,
+ * stop or R620 change holding it may be waiting for this worker (cancel_delayed_work_sync). It sets the reasons
+ * itself, and a reason left set is settled after the next pass. */
+bool nv_rs_uvm_fault_rings_idle(void);
+
+static void nv_rs_uvm_fault_poll_settle_legacy(void)
+{
+    int active;
+
+    if (!mutex_trylock(&nv_rs_uvm_fault_poll_mutex))
+        return;
+    active = atomic_read(&nv_rs_uvm_fault_poll_active);
+    if ((active & NV_RS_UVM_FAULT_POLL_LEGACY) && nv_rs_uvm_fault_rings_idle())
+        atomic_set(&nv_rs_uvm_fault_poll_active, active & ~NV_RS_UVM_FAULT_POLL_LEGACY);
     mutex_unlock(&nv_rs_uvm_fault_poll_mutex);
 }
 

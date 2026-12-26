@@ -9145,6 +9145,26 @@ pub(crate) fn with_uvm_backing<T>(
     }
 }
 
+/// `run` with the RM API node lock and `nv_rs_uvm_lock` held, both taken in RM lock order and waiting for a managed
+/// mmap (`nv_rs_uvm_lock_both`, uvm_node.c): for a change the managed mappings must see whole. `run` reaches the live
+/// engines through short borrows ([`with_live_engines_locked`]), none held across a mapping, whose TLB flushes reach
+/// them too.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn with_uvm_backing_and_uvm_lock<T>(run: impl FnOnce() -> T) -> T {
+    unsafe extern "C" {
+        fn nv_rs_uvm_lock_both();
+        fn nv_rs_uvm_unlock_both();
+    }
+    // SAFETY: process context with neither lock held (callers release theirs first), which may sleep; both are held
+    // until the unlock.
+    unsafe {
+        nv_rs_uvm_lock_both();
+        let result = run();
+        nv_rs_uvm_unlock_both();
+        result
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn uvm_rm_space_id(client: u32, handle: u32) -> u64 {
     unsafe { RMAPI_NODE_PTR.as_ref() }.map_or(0, |node| node.classes.space_id_of(client, handle))
@@ -9344,6 +9364,26 @@ pub(crate) unsafe fn gpu_replayable_fault_buffer_enabled(gpu_id: u32) -> bool {
 pub(crate) unsafe fn gpu_replayable_fault_buffer_enabled(_gpu_id: u32) -> bool {
     false
 }
+
+/// A fault poll pass: for each GPU whose take still owes managed pages ([`LiveEnginePool::owed_take_backfills`]),
+/// `backfill(gpu_id)` maps them and answers whether all are mapped now; those GPUs owe nothing more
+/// ([`LiveEnginePool::take_backfill_done`]). `backfill` runs with no borrow of the live engines held, since its TLB
+/// flushes reach them. Caller holds the RM API node lock and `nv_rs_uvm_lock`, on the worker's legacy pass.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn retry_take_backfills(mut backfill: impl FnMut(u32) -> bool) {
+    // SAFETY: the caller holds the RM API node lock, which serializes every access to `LIVE_ENGINES`; the borrow
+    // ends with the call.
+    let owed = unsafe { (*ptr::addr_of!(LIVE_ENGINES)).owed_take_backfills() };
+    for &gpu in &owed.gpus[..owed.len] {
+        if backfill(gpu) {
+            // SAFETY: as above, a new borrow after `backfill` returned.
+            unsafe { (*ptr::addr_of_mut!(LIVE_ENGINES)).take_backfill_done(gpu) };
+        }
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+pub(crate) unsafe fn retry_take_backfills(_backfill: impl FnMut(u32) -> bool) {}
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn service_replayable_faults(

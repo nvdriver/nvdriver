@@ -1527,6 +1527,8 @@ bool nv_rs_rmapi_gtt_evict_enabled(void) { return gtt_evict; }
 bool nv_rs_rmapi_evict_mapped_enabled(void) { return false; }
 bool nv_rs_uvm_trylock(void) { return true; }
 void nv_rs_uvm_unlock(void) {}
+void nv_rs_uvm_lock_both(void) {}
+void nv_rs_uvm_unlock_both(void) {}
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_gtt_coherent, u32, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_rusd, u32, u64, u64 *, u64 *)
 /* Pages given back through nv_rs_rmapi_os_free_pages, counted for the release tests. */
