@@ -34,6 +34,7 @@ const PMU_OUTPUT_CLR: u32 = 0x10_a7e4;
 #[cfg(test)]
 const PMU_FB_PAUSE_BIT: u32 = 1 << 2;
 const DISP_FB_LOCK: u32 = 0x62_c000;
+const HELD_LOCK: u32 = 0x0f0f_0000;
 
 const DRAMPLL_CFG: u32 = 0x13_2000;
 const DRAMPLL_COEFF: u32 = 0x13_2004;
@@ -283,9 +284,14 @@ impl MclkError {
             Some(v) => v,
             None => MclkCause::Timeout { offset: 0 },
         };
-        let r = match recovery.to_cause() {
-            Some(v) => v,
-            None => MclkCause::Timeout { offset: 0 },
+        let r = match recovery {
+            Self::RecoveryFailed {
+                recovery: inner, ..
+            } => inner,
+            other => match other.to_cause() {
+                Some(v) => v,
+                None => MclkCause::Timeout { offset: 0 },
+            },
         };
         Self::RecoveryFailed {
             cause: c,
@@ -559,7 +565,6 @@ fn fb_block(
     fallback_lock: u32,
     _delay_us: &mut impl FnMut(u32),
 ) -> Result<FbBlockGuard, MclkError> {
-    const HELD_LOCK: u32 = 0x0f0f_0000;
     #[cfg_attr(not(test), expect(unused_variables))]
     let r1620 = rd(io, HOST_PAUSE_1620)?;
     #[cfg_attr(not(test), expect(unused_variables))]
@@ -1604,6 +1609,13 @@ pub fn boost_gm107_k2200_mclk(
             value: src_sel,
         });
     }
+    let disp_lock = rd(io, DISP_FB_LOCK)?;
+    if disp_lock == HELD_LOCK && saved.disp_fb_lock == 0 {
+        return Err(MclkError::UnexpectedState {
+            offset: DISP_FB_LOCK,
+            value: disp_lock,
+        });
+    }
 
     let prior_lock = saved.disp_fb_lock;
     capture_state_into(io, saved, true)?;
@@ -1985,14 +1997,14 @@ pub fn restore_gm107_k2200_mclk(
     })();
     if let Err(cause) = finalize {
         let rec_res = (|| -> Result<(), MclkError> {
+            let blk = fb_block(io, saved.disp_fb_lock, &mut delay_us)?;
             if tables_touched {
                 reapply_k2200_p0_fbpa_tables(io, p0.r10f65c & 0xf0)?;
             }
-            let blk = fb_block(io, saved.disp_fb_lock, &mut delay_us)?;
             recover_restore_post_sr_to_p0(io, &p0, &mut delay_us)?;
             wr(io, FBPA_CFG0, p0.fbpa_cfg0)?;
-            fb_unblock(io, blk, &mut delay_us)?;
             restore_arb_regs(io, &p0, progress.arbiter_written)?;
+            fb_unblock(io, blk, &mut delay_us)?;
             Ok(())
         })();
         if let Err(rec_err) = rec_res {
@@ -3314,5 +3326,141 @@ mod tests {
         let mut fail_io = AlwaysFailShadowWrite(io2);
         let err = restore_gm107_k2200_mclk(&mut fail_io, &saved2, |_| {}).unwrap_err();
         assert!(err.is_recovery_failed());
+    }
+
+    #[test]
+    fn finalize_recovery_keeps_lock_preserves_terminal_error_and_restores_arbiters_first() {
+        // Subtest A: failed 0x10_f160 finalize + failed reapply table write + failed
+        // FBIO_SHADOW_SEL restore keeps HELD_LOCK, reports FBIO_SHADOW_SEL as terminal recovery
+        // error, and blocks fresh boost from recapturing a corrupted baseline.
+        struct FailFinalizeReapply {
+            inner: MockK2200,
+            f160_failed: bool,
+            table_failed: bool,
+        }
+        impl RegisterIo for FailFinalizeReapply {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if !self.f160_failed && offset == 0x10_f160 {
+                    self.f160_failed = true;
+                    return Err(status::GENERIC);
+                }
+                if self.f160_failed && !self.table_failed && offset == 0x11_e6a0 {
+                    self.table_failed = true;
+                    return Err(status::GENERIC);
+                }
+                if self.table_failed && offset == FBIO_SHADOW_SEL {
+                    return Err(status::GENERIC);
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut io = MockK2200::new_p8();
+        let mut saved = SavedK2200Mclk::EMPTY;
+        boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .expect("boost");
+        let mut wrap = FailFinalizeReapply {
+            inner: io,
+            f160_failed: false,
+            table_failed: false,
+        };
+        let err = restore_gm107_k2200_mclk(&mut wrap, &saved, |_| {}).unwrap_err();
+        assert_eq!(
+            err,
+            MclkError::RecoveryFailed {
+                cause: MclkCause::Register {
+                    offset: 0x10_f160,
+                    status: status::GENERIC,
+                },
+                recovery: MclkCause::Register {
+                    offset: FBIO_SHADOW_SEL,
+                    status: status::GENERIC,
+                },
+            }
+        );
+        assert_eq!(wrap.inner.regs[&DISP_FB_LOCK], HELD_LOCK);
+        // Simulate P8 clock source with lingering HELD_LOCK: fresh boost must refuse recapture.
+        wrap.inner.regs.insert(MCLK_SRC_SEL, 0x0000_1111);
+        let mut fresh = SavedK2200Mclk::EMPTY;
+        let boost_err = boost_gm107_k2200_mclk(
+            &mut wrap.inner,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut fresh,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            boost_err,
+            MclkError::UnexpectedState {
+                offset: DISP_FB_LOCK,
+                value: HELD_LOCK,
+            }
+        );
+
+        // Subtest B: failed 0x10_f160 finalize + failed FBPA_ARB_400 write during P0 recovery
+        // must withhold framebuffer exclusion (HELD_LOCK stays set).
+        struct FailFinalizeArb {
+            inner: MockK2200,
+            f160_failed: bool,
+            arb_failed: bool,
+        }
+        impl RegisterIo for FailFinalizeArb {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if !self.f160_failed && offset == 0x10_f160 {
+                    self.f160_failed = true;
+                    return Err(status::GENERIC);
+                }
+                if self.f160_failed && !self.arb_failed && offset == FBPA_ARB_400 {
+                    self.arb_failed = true;
+                    return Err(status::GENERIC);
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut io2 = MockK2200::new_p8();
+        let mut saved2 = SavedK2200Mclk::EMPTY;
+        boost_gm107_k2200_mclk(
+            &mut io2,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved2,
+            |_| {},
+        )
+        .expect("boost2");
+        let mut wrap2 = FailFinalizeArb {
+            inner: io2,
+            f160_failed: false,
+            arb_failed: false,
+        };
+        let err2 = restore_gm107_k2200_mclk(&mut wrap2, &saved2, |_| {}).unwrap_err();
+        assert_eq!(
+            err2,
+            MclkError::RecoveryFailed {
+                cause: MclkCause::Register {
+                    offset: 0x10_f160,
+                    status: status::GENERIC,
+                },
+                recovery: MclkCause::Register {
+                    offset: FBPA_ARB_400,
+                    status: status::GENERIC,
+                },
+            }
+        );
+        assert_eq!(wrap2.inner.regs[&DISP_FB_LOCK], HELD_LOCK);
     }
 }
