@@ -874,7 +874,8 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
                 && v580_out.len() == SIZE_580_PMGR_PWR_POLICY_GET_CONTROL =>
         {
             // R610 requests keep their previous handling: every policyMask is forwarded
-            // to R580 GSP-RM and the reply decoder maps the selected policy's limit.
+            // to R580 GSP-RM; the reply decoder maps the observed selections (0x1, 0x4)
+            // by policy index and keeps the original policy 2 mapping for any other mask.
             copy(&mut v580_out[..0x14], &r620_in[..0x14]);
             Ok(())
         }
@@ -1458,19 +1459,23 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             // The 580 reply lays policy entries out from +0x14 with a 0x7c stride (`type`
             // word at +0x14, Requested Power Limit mW at +0x18; policy 2 is +0x110).
             // 610 and 620 NVML read the limit at +0x18 + index*0xc4 (policy 2 = +0x1a0,
-            // policy 0 = +0x18). Map the policy selected by the echoed `policyMask` at
-            // +0x10; 0x1 (module, policy 0) and 0x4 (GPU, policy 2) are the observed
-            // selections. Multi-bit or empty masks only reach here from R610 requests,
-            // which keep the original policy 2 mapping.
+            // policy 0 = +0x18). Only the stock-observed selections are mapped by policy
+            // index: 0x1 (module, policy 0) and 0x4 (GPU, policy 2). R620 requests with any
+            // other mask are already rejected by the encoder; R610 requests forward every
+            // mask, and unverified masks (multi-bit, empty, or any other single bit) keep
+            // the original R610 mapping +0x110 -> +0x1a0.
             let mask = rd32(v580_in, 0x10);
-            let (src, dst) = if mask.count_ones() == 1 {
-                let index = mask.trailing_zeros() as usize;
-                (0x18 + index * 0x7c, 0x18 + index * 0xc4)
-            } else {
-                (0x110, 0x1a0)
+            let (src, dst) = match mask {
+                0x1 => (0x18, 0x18),
+                // 0x4 (GPU, policy 2) and every unverified mask (only reachable from an
+                // R610 request, since the R620 encoder rejects them) keep the original
+                // policy 2 mapping.
+                _ => (0x110, 0x1a0),
             };
             zero(r620_out);
-            copy(&mut r620_out[0x0c..0x10], &v580_in[0x0c..0x10]);
+            // Echo the 580 reply header, including the `policyMask` at +0x10 that NVML
+            // reads back to know which policy limit is populated.
+            copy(&mut r620_out[0x0c..0x14], &v580_in[0x0c..0x14]);
             wr32(r620_out, dst, rd32(v580_in, src));
             Ok(())
         }
@@ -3260,6 +3265,7 @@ mod tests {
         let mut out = vec![0xffu8; SIZE_610_PMGR_PWR_POLICY_GET_CONTROL];
         decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &v580, &mut out).unwrap();
         assert_eq!(rd32(&out, 0x0c), 0xff);
+        assert_eq!(rd32(&out, 0x10), 4);
         assert_eq!(rd32(&out, 0x1a0), 225_000);
 
         wr32(&mut req, 0x10, 1);
@@ -3272,8 +3278,28 @@ mod tests {
         let mut out = vec![0xffu8; SIZE_610_PMGR_PWR_POLICY_GET_CONTROL];
         decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &v580, &mut out).unwrap();
         assert_eq!(rd32(&out, 0x0c), 0xff);
+        assert_eq!(rd32(&out, 0x10), 1);
         assert_eq!(rd32(&out, 0x18), 100_000);
         assert_eq!(rd32(&out, 0x1a0), 0);
+
+        // Any other single-bit mask forwarded from an R610 request keeps the previous
+        // policy 2 mapping +0x110 -> +0x1a0 (the generic index layout is only verified
+        // for masks 0x1 and 0x4).
+        for mask in [2u32, 8, 0x10, 3] {
+            wr32(&mut req, 0x10, mask);
+            let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_GET_CONTROL];
+            encode_single_req(CMD_PMGR_PWR_POLICY_GET_CONTROL, &req, &mut v580).unwrap();
+            assert_eq!(rd32(&v580, 0x10), mask);
+            wr32(&mut v580, 0x0c, 0xff);
+            wr32(&mut v580, 0x18, 100_000);
+            wr32(&mut v580, 0x110, 225_000);
+            let mut out = vec![0xffu8; SIZE_610_PMGR_PWR_POLICY_GET_CONTROL];
+            decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &v580, &mut out).unwrap();
+            assert_eq!(rd32(&out, 0x0c), 0xff);
+            assert_eq!(rd32(&out, 0x10), mask);
+            assert_eq!(rd32(&out, 0x18), 0);
+            assert_eq!(rd32(&out, 0x1a0), 225_000);
+        }
 
         // 0x2080_a0a8: max clocks from the populated 580 P-state table copy:
         // GPC +0xe90, MCLK +0xed0, NVDCLK +0xf30 -> +0x1838/+0x1878/+0x18d8.
@@ -3671,6 +3697,7 @@ mod tests {
             let mut out = vec![0xffu8; SIZE_620_PMGR_PWR_POLICY_GET_CONTROL];
             decode_single_reply(CMD_PMGR_PWR_POLICY_GET_CONTROL, &v580, &mut out).unwrap();
             assert_eq!(rd32(&out, 0x0c), 0xff);
+            assert_eq!(rd32(&out, 0x10), mask);
             assert_eq!(rd32(&out, dst), limit);
             let other = if dst == 0x18 { 0x1a0 } else { 0x18 };
             assert_eq!(rd32(&out, other), 0);
