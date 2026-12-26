@@ -514,50 +514,51 @@ fn resolve_stage1_clients_into<'a>(
             ) else {
                 return Err(-5);
             };
-            if pmu_dmem >= 0x30 && sec2_dmem >= 0x78 {
-                let scratch_len = gp106_wpr::scratch_bytes(pack).map_err(|_| -22)?;
-                if scratch_len == 0 {
-                    return Err(-22);
-                }
-                let mut scratch = HeapBuf::alloc(scratch_len).ok_or(-12)?;
-                let ps = parse_packed_signature(
-                    pack,
-                    gp106_wpr::PMU_SIGNATURE,
-                    wpr_blob::FALCON_PMU,
-                )?;
-                let pl = decode_packed_loader(
-                    pack,
-                    gp106_wpr::PMU_LOADER,
-                    ws,
-                    scratch.as_mut_slice(),
-                )?;
-                let pi = pack.descriptor(gp106_wpr::PMU_IMAGE).ok_or(-22)?;
-                let ss = parse_packed_signature(
-                    pack,
-                    gp106_wpr::SEC2_SIGNATURE,
-                    wpr_blob::FALCON_SEC2,
-                )?;
-                let sl = decode_packed_loader(
-                    pack,
-                    gp106_wpr::SEC2_LOADER,
-                    ws,
-                    scratch.as_mut_slice(),
-                )?;
-                let si = pack.descriptor(gp106_wpr::SEC2_IMAGE).ok_or(-22)?;
-                // SAFETY: `ptr` comes from an exclusively borrowed `&mut MaybeUninit<Stage1Clients>`;
-                // every field is initialized in place without moving the struct through the stack.
-                unsafe {
-                    ptr::addr_of_mut!((*ptr).pmu_sig).write(Some(ps));
-                    ptr::addr_of_mut!((*ptr).pmu_ldr).write(Some(pl));
-                    ptr::addr_of_mut!((*ptr).pmu_img).write(Some(ClientImage::Packed(pi)));
-                    ptr::addr_of_mut!((*ptr).pmu_args).write(pmu_dmem.wrapping_sub(0x30));
-                    ptr::addr_of_mut!((*ptr).sec2_sig).write(ss);
-                    ptr::addr_of_mut!((*ptr).sec2_ldr).write(sl);
-                    ptr::addr_of_mut!((*ptr).sec2_img).write(ClientImage::Packed(si));
-                    ptr::addr_of_mut!((*ptr).sec2_args).write(sec2_dmem.wrapping_sub(0x78));
-                }
-                return Ok(Some(true));
+            if pmu_dmem < 0x30 || sec2_dmem < 0x78 {
+                return Err(-5);
             }
+            let scratch_len = gp106_wpr::scratch_bytes(pack).map_err(|_| -22)?;
+            if scratch_len == 0 {
+                return Err(-22);
+            }
+            let mut scratch = HeapBuf::alloc(scratch_len).ok_or(-12)?;
+            let ps = parse_packed_signature(
+                pack,
+                gp106_wpr::PMU_SIGNATURE,
+                wpr_blob::FALCON_PMU,
+            )?;
+            let pl = decode_packed_loader(
+                pack,
+                gp106_wpr::PMU_LOADER,
+                ws,
+                scratch.as_mut_slice(),
+            )?;
+            let pi = pack.descriptor(gp106_wpr::PMU_IMAGE).ok_or(-22)?;
+            let ss = parse_packed_signature(
+                pack,
+                gp106_wpr::SEC2_SIGNATURE,
+                wpr_blob::FALCON_SEC2,
+            )?;
+            let sl = decode_packed_loader(
+                pack,
+                gp106_wpr::SEC2_LOADER,
+                ws,
+                scratch.as_mut_slice(),
+            )?;
+            let si = pack.descriptor(gp106_wpr::SEC2_IMAGE).ok_or(-22)?;
+            // SAFETY: `ptr` comes from an exclusively borrowed `&mut MaybeUninit<Stage1Clients>`;
+            // every field is initialized in place without moving the struct through the stack.
+            unsafe {
+                ptr::addr_of_mut!((*ptr).pmu_sig).write(Some(ps));
+                ptr::addr_of_mut!((*ptr).pmu_ldr).write(Some(pl));
+                ptr::addr_of_mut!((*ptr).pmu_img).write(Some(ClientImage::Packed(pi)));
+                ptr::addr_of_mut!((*ptr).pmu_args).write(pmu_dmem.wrapping_sub(0x30));
+                ptr::addr_of_mut!((*ptr).sec2_sig).write(ss);
+                ptr::addr_of_mut!((*ptr).sec2_ldr).write(sl);
+                ptr::addr_of_mut!((*ptr).sec2_img).write(ClientImage::Packed(si));
+                ptr::addr_of_mut!((*ptr).sec2_args).write(sec2_dmem.wrapping_sub(0x78));
+            }
+            return Ok(Some(true));
         }
     }
     let Some((desc, img, sig_b)) = sec2_fallback else {
@@ -4874,7 +4875,41 @@ pub(crate) mod tests {
             Err(-22)
         );
 
-        // 5. Malformed standalone SEC2 fallback files propagate `-EINVAL` instead of `Ok(None)`.
+        // 5. Populated 6-record runtime pack with zero/insufficient PMU or SEC2 DMEM HWCFG
+        // propagates `-EIO` instead of dropping PMU and downgrading to 3-client SEC2.
+        let valid_6_bytes = make_test_pack_with_payloads(&[
+            (gp106_wpr::PMU_SIGNATURE, 0, 0, &pmu_sig),
+            (gp106_wpr::PMU_LOADER, 0, 0, &valid_desc),
+            (gp106_wpr::PMU_IMAGE, 0, 0, &valid_img),
+            (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
+            (gp106_wpr::SEC2_LOADER, 0, 0, &valid_desc),
+            (gp106_wpr::SEC2_IMAGE, 0, 0, &valid_img),
+        ]);
+        let valid_6_pack = Pack::parse(&valid_6_bytes).unwrap();
+        assert_eq!(
+            resolve_stage1_clients_into(
+                Some(&valid_6_pack),
+                0,
+                hwcfg,
+                valid_fb,
+                ws,
+                clients_uninit,
+            ),
+            Err(-5)
+        );
+        assert_eq!(
+            resolve_stage1_clients_into(
+                Some(&valid_6_pack),
+                hwcfg,
+                0,
+                valid_fb,
+                ws,
+                clients_uninit,
+            ),
+            Err(-5)
+        );
+
+        // 6. Malformed standalone SEC2 fallback files propagate `-EINVAL` instead of `Ok(None)`.
         assert_eq!(
             resolve_stage1_clients_into(
                 None,
