@@ -5375,7 +5375,7 @@ fn bus_info_list(
     entries: &mut [u8],
     legacy: bool,
 ) -> NvStatus {
-    for entry in entries.chunks_exact_mut(8) {
+    for entry in entries.as_chunks_mut::<8>().0 {
         let idx = get(entry, 0);
         let Some(val) = bus_info_lookup(gpu_id, family, link_caps, irq, idx) else {
             // Stock _nv029319rm recognizes 0..=0x33 (0x144ae4–0x144ee0).
