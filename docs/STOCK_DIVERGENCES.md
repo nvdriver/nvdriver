@@ -24,6 +24,20 @@ a new entry starts at SD-26.
 
 ## PMU and FBQ
 
+### SD-3224: a fault hold keeps GV100 scheduling paused and requeues recovery by channel group
+
+- **Stock:** 580.178.04 reports Xid 62 for a halted power management unit (`_nv052650rm`, `0xa1875a`). It has no such
+  hold.
+- **nvdriver:** a per-GPU flag refuses channel enables and keeps the paused runlists disabled through engine close and
+  memory clock restore, and a helper queues one recovery per running channel group. No runtime path sets the flag or
+  calls the helper yet.
+- **Why:** an engine close or a clock restore must not restart scheduling while a fault is still being recovered.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** channel enables fail with INVALID_STATE after a PMU fault.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`hold_sched_for_fault`, `recover_running_groups`), comment `stock
+  divergence SD-3224`.
+- **Status:** open.
+
 ### SD-28 — Stricter `FAN_LOAD` reply validation (full caller copy and clean MSGQ framing)
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`_nv013403rm` `0x5736fc`–`0x573708`, `_nv028644rm` `0x574006`/`0x574015`, `_nv052433rm` `0xa07828`/`0xa07b60`, `_nv052461rm` `0xa06515`/`0xa065ab`, `_nv013281rm` `0x45d7e9`). After a synchronous post, `_nv052461rm` maps caller byte `+5` (`0` -> `OK`, `0x04`/`0x13` -> `0x65`, `0x15` -> `0x2a` -> `0x56`) without requiring a full caller copy (`flags & 2 != 0` copies `0x10` bytes into private scratch and leaves outbound `0` at `+5`) or clean MSGQ framing: `_nv013403rm` logs number/checksum mismatches (rejoining copy and retirement) and checks `length + 4` against element capacity (`0x5736fc`–`0x573708`), while `_nv028644rm` checks `unit >= 0x22` (`0x574006`) and `unit != 0 && bytes > 0x30` (`0x574015`), stopping queue drain without failing an earlier matched reply in the same pass.

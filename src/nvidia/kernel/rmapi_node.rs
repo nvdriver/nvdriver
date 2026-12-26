@@ -10089,7 +10089,7 @@ struct HbmInstabilitySlot {
     /// cannot re-enable a runlist before the HBM clock is verified).
     sched_guard_mask: AtomicU32,
     /// Runlists held disabled after a GV100 power-balancing or PMU fault (stock divergence
-    /// SD-217); cleared when the next first open reloads the PMU cleanly.
+    /// SD-3224); nothing sets or clears the hold at runtime yet.
     sched_fault_mask: AtomicU32,
     clock_unknown: core::sync::atomic::AtomicBool,
 }
