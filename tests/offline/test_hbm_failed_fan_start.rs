@@ -61,6 +61,10 @@ impl LockedGpuRegisters {
     fn pci_token(&self) -> u32 {
         0
     }
+
+    fn with_stock_clock() -> Self {
+        Self { gpu: MockGv100::new(65), retained: None, writes: Vec::new(), lose_lock_on_write: false }
+    }
 }
 
 impl RegisterIo for LockedGpuRegisters {
@@ -240,4 +244,73 @@ fn recovery_waits_out_unconfirmed_precharge_and_a_failed_fan_start() {
     assert_eq!(regs.writes, vec![(HBMPLL_COEFF_MC, STOCK)]);
     assert_eq!(regs.retained, None);
     assert!(!UNKNOWN.get());
+}
+
+mod bar1_bringup {
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum RuntimeHoldError {
+        Startup(i32),
+    }
+}
+
+#[test]
+fn an_unverified_target_and_rollback_refuse_work_but_a_survey_refusal_does_not() {
+    REQUESTED.set(78);
+    for lose_lock in [true, false] {
+        UNKNOWN.set(false);
+        let mut regs = LockedGpuRegisters::with_stock_clock();
+        regs.lose_lock_on_write = lose_lock;
+        if !lose_lock {
+            regs.gpu.cfg[3] = 0;
+        }
+        let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
+        let mut result = Ok(());
+        if lose_lock {
+            assert_eq!(regs.writes, [(HBMPLL_COEFF_MC, RAISED), (HBMPLL_COEFF_MC, STOCK)]);
+            assert!(!hbm_work_allowed(&session, &mut result));
+            assert_eq!(result, Err(bar1_bringup::RuntimeHoldError::Startup(-5)));
+            runtime_hbm_teardown(&mut regs, &mut session);
+            assert!(UNKNOWN.get());
+        } else {
+            assert!(regs.writes.is_empty());
+            assert!(hbm_work_allowed(&session, &mut result));
+        }
+    }
+}
+
+#[test]
+fn a_reopen_with_unverified_memory_still_refuses_work() {
+    REQUESTED.set(78);
+    UNKNOWN.set(false);
+    let mut regs = LockedGpuRegisters::with_stock_clock();
+    regs.lose_lock_on_write = true;
+    let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
+    runtime_hbm_teardown(&mut regs, &mut session);
+    assert!(UNKNOWN.get());
+    assert_eq!(regs.retained, Some(HbmCoeff(STOCK)));
+    let mut allowed = [false; 2];
+    let (session, _) = runtime_hbm_startup(&mut regs, true, false);
+    allowed[0] = hbm_work_allowed(&session, &mut Ok(()));
+    regs.retained = None;
+    let (session, _) = runtime_hbm_startup(&mut regs, true, true);
+    allowed[1] = hbm_work_allowed(&session, &mut Ok(()));
+    UNKNOWN.set(false);
+    assert_eq!(allowed, [false, false]);
+}
+
+#[test]
+fn a_failed_saved_clock_retry_on_restart_refuses_work_and_keeps_saved_clock() {
+    let mut regs = failed_restore();
+    regs.gpu.boot0 = BOOT0_GV100;
+    regs.lose_lock_on_write = true;
+    REQUESTED.set(82);
+    let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
+    let mut result = Ok(());
+    assert_eq!(regs.writes, vec![(HBMPLL_COEFF_MC, STOCK)]);
+    assert!(!hbm_work_allowed(&session, &mut result));
+    assert_eq!(result, Err(bar1_bringup::RuntimeHoldError::Startup(-5)));
+    runtime_hbm_teardown(&mut regs, &mut session);
+    assert!(UNKNOWN.get());
+    assert_eq!(regs.retained, Some(HbmCoeff(STOCK)));
+    assert_eq!(regs.writes, vec![(HBMPLL_COEFF_MC, STOCK), (HBMPLL_COEFF_MC, STOCK)]);
 }

@@ -20,6 +20,14 @@ class HbmFailedFanStartTests(unittest.TestCase):
     def test_memory_clock_writes(self):
         bringup = BRINGUP_RS.read_text(encoding="utf-8")
         chunks = [item(bringup, f"fn {name}(") for name in FUNCTIONS]
+        admission = item(bringup, "fn runtime_prepare_ce_and_video(")
+        admission = admission.split(") -> bool {", 1)[1].split("\n    if nvlink_ready", 1)[0]
+        chunks.append(
+            "#[allow(unused_variables)]\n"
+            "fn hbm_work_allowed(hbm_session: &HbmSession, "
+            "runtime_result: &mut Result<(), bar1_bringup::RuntimeHoldError>) -> bool {"
+            + "\n    let hbm_verified = hbm_session.is_clock_verified(UNKNOWN.get());" + admission + "\n    true\n}"
+        )
         # Reuse the core's model of the memory clock registers.
         core = (ROOT / "src/nvidia/src/gpu/hbm_clock.rs").read_text(encoding="utf-8")
         core = "\n".join(line.removeprefix("    ") for line in core[core.index("mod tests {"):].splitlines())
