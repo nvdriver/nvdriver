@@ -28,6 +28,7 @@ import os
 from pathlib import Path
 import stat
 import struct
+import sys
 import tempfile
 import zlib
 
@@ -264,7 +265,7 @@ def parse_args(argv=None):
         "--verify-pack",
         type=Path,
         default=None,
-        help="verify an existing firmware container against --family without reading --rm-object",
+        help="check a container against --family without --rm-object; does not authenticate its contents",
     )
     return parser.parse_args(argv)
 
@@ -289,6 +290,7 @@ def _expected_family_spec(family: str):
 
 
 def verify_pack(pack_path: Path, family: str) -> None:
+    """Check internal consistency and required records, not authenticity or provenance."""
     expected_bundles, expected_direct, expected_tagged = _expected_family_spec(family)
     if not pack_path.is_file():
         raise SystemExit(f"firmware pack not found: {pack_path}")
@@ -365,6 +367,7 @@ def main(argv=None) -> int:
     arguments = parse_args(argv)
     if arguments.verify_pack is not None:
         verify_pack(arguments.verify_pack, arguments.family)
+        print("warning: embedded hashes check consistency; this does not authenticate the firmware", file=sys.stderr)
         return 0
     if arguments.rm_object is None:
         arguments.rm_object = next(

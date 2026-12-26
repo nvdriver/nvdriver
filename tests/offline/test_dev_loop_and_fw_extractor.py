@@ -2050,6 +2050,17 @@ class TestExtractGv100Firmware(unittest.TestCase):
             pack.write_bytes(valid_blob)
             proc = run_verify(pack, "gp104-runtime")
             self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("does not authenticate", proc.stderr)
+
+            # The stored checksum is not a trusted signature: a forged checksum must never pass silently.
+            tampered = bytearray(valid_blob)
+            size, offset = struct.unpack_from("<I4xI", tampered, 48 + 16)
+            tampered[offset] ^= 1
+            tampered[80:112] = hashlib.sha256(tampered[offset:offset + size]).digest()
+            pack.write_bytes(tampered)
+            proc = run_verify(pack, "gp104-runtime")
+            if proc.returncode == 0:
+                self.assertIn("does not authenticate", proc.stderr)
 
             # Compressed record (flags & 1 != 0) may have decoded_size != stored_bytes.
             comp_recs = [dict(r) for r in valid_recs]
