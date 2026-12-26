@@ -263,9 +263,15 @@ fn random_rom(seed: u64) -> Vec<u8> {
         } else {
             rom[0x32..0x34].copy_from_slice(&(at as u16).to_le_bytes());
         }
-        // Header: size 6..=9, then sizes and counts that pass the guards most of the time.
+        // Header: size 6..=9 (11..=14 with version 0x20 on half of VPSTATE 2.0 seeds), then
+        // sizes and counts that pass the guards most of the time.
         let r = next();
-        rom[at + 1] = 6 + (r % 4) as u8;
+        if k < slots.len() && slots[k] == 0x38 && r & 4 != 0 {
+            rom[at] = 0x20;
+            rom[at + 1] = 11 + (r % 4) as u8;
+        } else {
+            rom[at + 1] = 6 + (r % 4) as u8;
+        }
         let mut j = 2;
         while j < 6 {
             rom[at + j] = (next() % 48) as u8;
@@ -1956,12 +1962,12 @@ fn perf_level_group(class: u8, pstates: &[(u8, u8)], vpstate: u8) -> Option<Vec<
     rom.resize(0x400, 0);
     rom[0x40..0x44].copy_from_slice(&0x100u32.to_le_bytes());
     rom[0x78..0x7c].copy_from_slice(&0x200u32.to_le_bytes());
-    // P-states: header 6, base 3, sub-entries 1 * 6. VPSTATEs: header 10, base 1, 1 * 4.
+    // P-states: header 6, base 3, sub-entries 1 * 6. VPSTATEs: header 11, base 1, 1 * 4.
     rom[0x100..0x106].copy_from_slice(&[0x50, 6, 3, pstates.len() as u8, 6, 1]);
     for (i, &(id, flags)) in pstates.iter().enumerate() {
         rom[0x106 + i * 9..0x109 + i * 9].copy_from_slice(&[id, flags, 0xff]);
     }
-    rom[0x200..0x20b].copy_from_slice(&[0x20, 10, 1, 1, 4, 1, 0, 0, 0, 0, vpstate]);
+    rom[0x200..0x20c].copy_from_slice(&[0x20, 11, 1, 1, 4, 1, 0, 0, 0, 0, 0, vpstate]);
     let index = GROUPS.iter().position(|g| g.class == class).unwrap();
     let mut out = vec![0u8; GROUPS[index].region as usize];
     let vb = Vbios::new(&rom, 0, 0x400, 0).expect("token found");
@@ -3512,4 +3518,89 @@ fn parse_volt_config_handles_existing_fixture_shapes_and_masked_950mv() {
         ),
         (1, 500_000, 950_000, 6_250)
     );
+}
+
+#[test]
+fn vpstate_rejects_bad_version_short_header_and_zero_entry_size() {
+    let build = |ver: u8, hs: u8, es: u8| {
+        let mut rom = rom_with_p(0x80);
+        rom.resize(0x400, 0);
+        rom[0x40..0x44].copy_from_slice(&0x100u32.to_le_bytes());
+        rom[0x78..0x7c].copy_from_slice(&0x200u32.to_le_bytes());
+        rom[0x100..0x106].copy_from_slice(&[0x50, 6, 3, 1, 6, 1]);
+        rom[0x106..0x109].copy_from_slice(&[0x0f, 0, 0xff]);
+        rom[0x200..0x20b].copy_from_slice(&[ver, hs, es, 1, 4, 1, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        let rec = 0x200 + usize::from(hs);
+        rom[rec..rec + 5].copy_from_slice(&[0x0f, 0x00, 0x00, 0x00, 0x00]);
+        rom
+    };
+    let vp_idx = GROUPS.iter().position(|g| g.class == 0x1b).unwrap();
+    for (ver, hs, es, label) in [
+        (0x10, 11, 1, "version 0x10"),
+        (0x40, 11, 1, "version 0x40"),
+        (0x20, 6, 1, "short 6-byte header"),
+        (0x20, 10, 1, "short 10-byte header"),
+        (0x20, 11, 0, "zero base entry size"),
+    ] {
+        let rom = build(ver, hs, es);
+        let vb = Vbios::new(&rom, 0, 0x400, 0).expect("token found");
+        assert!(emit(&vb, vp_idx, &mut |_, _| {}).is_none(), "{label}");
+    }
+    let ok_rom = build(0x20, 11, 1);
+    let vb = Vbios::new(&ok_rom, 0, 0x400, 0).expect("token found");
+    assert!(emit(&vb, vp_idx, &mut |_, _| {}).is_some());
+}
+
+#[test]
+fn parse_clk_prog_master_ratio_uses_last_bit_c_v2_token() {
+    let mut rom = vec![0u8; 0x140];
+    rom[..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 1, 12, 6, 3, 0]);
+    rom[11] = rom[..11].iter().fold(0u8, |s, b| s.wrapping_sub(*b));
+    // Token 0: BIT 'C' v1 (skipped); token 1: v2 -> 0x80 (ratio 0x1234); token 2: v2 -> 0xa0 (0x2345).
+    rom[12..18].copy_from_slice(&[b'C', 1, 16, 0, 0x30, 0]);
+    rom[18..24].copy_from_slice(&[b'C', 2, 24, 0, 0x40, 0]);
+    rom[24..30].copy_from_slice(&[b'C', 2, 24, 0, 0x60, 0]);
+    rom[0x4c] = 0x80;
+    rom[0x6c] = 0xa0;
+    rom[0x80..0x88].copy_from_slice(&[0x10, 8, 5, 1, 3, 0, 2, 0]);
+    rom[0x88..0x8b].copy_from_slice(&[0x80, 0x34, 0x12]);
+    rom[0xa0..0xa8].copy_from_slice(&[0x10, 8, 5, 1, 3, 0, 2, 0]);
+    rom[0xa8..0xab].copy_from_slice(&[0x80, 0x45, 0x23]);
+    let got = parse_clk_prog_master_ratio(&rom, 0, 0x140, 0, 0).expect("last v2 token");
+    assert_eq!(got.max_mhz, 0x2345);
+    // A trailing BIT 'C' v1 token does not clear clock_programming_ptr (`_nv037435rm` 0x262ba0).
+    rom[24..30].copy_from_slice(&[b'C', 1, 16, 0, 0x30, 0]);
+    let got = parse_clk_prog_master_ratio(&rom, 0, 0x140, 0, 0).expect("v2 before trailing v1");
+    assert_eq!(got.max_mhz, 0x1234);
+    // A trailing BIT 'C' v2 token shorter than 0x18 bytes is skipped (`_nv037435rm` 0x262f27).
+    rom[24..30].copy_from_slice(&[b'C', 2, 0x17, 0, 0x60, 0]);
+    let got = parse_clk_prog_master_ratio(&rom, 0, 0x140, 0, 0).expect("v2 before short v2");
+    assert_eq!(got.max_mhz, 0x1234);
+}
+
+#[test]
+fn read_prom_chip_sku_uses_last_bit_i_token() {
+    let read = |rom: &[u8]| {
+        crate::rmapi::nvml_ctrl::read_prom_chip_sku(|addr| {
+            let off = (addr - 0x30_0000) as usize;
+            u32::from_le_bytes(rom[off..off + 4].try_into().unwrap())
+        })
+    };
+    let mut rom = vec![0u8; 0x400];
+    rom[..11].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 2]);
+    rom[12..18].copy_from_slice(&[b'i', 2, 0x60, 0, 0x00, 0x01]);
+    rom[18..24].copy_from_slice(&[b'i', 2, 0x60, 0, 0x00, 0x02]);
+    rom[0x130..0x134].copy_from_slice(b"890\0");
+    rom[0x230..0x234].copy_from_slice(b"892\0");
+    assert_eq!(read(&rom), Some(*b"892\0"));
+    // A trailing v2 token with size <= 0x40 clears szChipName (`_nv037435rm` 0x263489).
+    rom[18..24].copy_from_slice(&[b'i', 2, 0x40, 0, 0x00, 0x02]);
+    assert_eq!(read(&rom), None);
+    // A trailing v1 token clears szChipName (`_nv037435rm` 0x262e1c).
+    rom[18..24].copy_from_slice(&[b'i', 1, 0x20, 0, 0x00, 0x02]);
+    assert_eq!(read(&rom), None);
+    // An earlier null-pointer token does not abort the scan when a later valid v2 token follows.
+    rom[12..18].copy_from_slice(&[b'i', 2, 0x60, 0, 0x00, 0x00]);
+    rom[18..24].copy_from_slice(&[b'i', 2, 0x60, 0, 0x00, 0x02]);
+    assert_eq!(read(&rom), Some(*b"892\0"));
 }

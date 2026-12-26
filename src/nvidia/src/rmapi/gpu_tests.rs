@@ -20354,7 +20354,7 @@ fn part_number_takes_the_chip_sku_from_the_vbios() {
     let mut rom = std::vec![0u8; 0x1000];
     rom[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
     rom[0x108..0x10b].copy_from_slice(&[12, 6, 1]);
-    rom[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x3c, 0, 0x00, 0x02]);
+    rom[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x41, 0, 0x00, 0x02]);
     rom[0x230..0x23c].copy_from_slice(b"892\0\0\0\0\0\0\0\0\0");
     let read = |rom: &[u8]| {
         crate::rmapi::nvml_ctrl::read_prom_chip_sku(|addr: u64| {
@@ -20368,7 +20368,7 @@ fn part_number_takes_the_chip_sku_from_the_vbios() {
     blank[0x230..0x233].fill(0xff);
     assert_eq!(read(&blank), None);
     let mut short = rom.clone();
-    short[0x10e] = 0x32;
+    short[0x10e] = 0x40;
     assert_eq!(read(&short), None);
     let mut v1 = rom.clone();
     v1[0x10d] = 1;
@@ -20378,16 +20378,16 @@ fn part_number_takes_the_chip_sku_from_the_vbios() {
     let mut two = rom.clone();
     two[0x10a] = 2;
     two[0x10c..0x112].copy_from_slice(&[b'i', 2, 0x20, 0, 0x00, 0x03]);
-    two[0x112..0x118].copy_from_slice(&[b'i', 2, 0x3c, 0, 0x00, 0x02]);
+    two[0x112..0x118].copy_from_slice(&[b'i', 2, 0x41, 0, 0x00, 0x02]);
     assert_eq!(read(&two), Some(*b"892\0"));
-    // 8-byte tokens: a field that ends on the last PROM byte is read, one byte further is not.
+    // 8-byte tokens: a 0x41-byte token ending on the last PROM byte is read, one byte further is not.
     let mut end = std::vec![0u8; 0x10_0000];
     end[0x100..0x106].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0]);
     end[0x108..0x10b].copy_from_slice(&[12, 8, 1]);
-    end[0x10c..0x114].copy_from_slice(&[b'i', 2, 0x33, 0, 0xcd, 0xff, 0x0f, 0]);
-    end[0xf_fffd..].copy_from_slice(b"892");
+    end[0x10c..0x114].copy_from_slice(&[b'i', 2, 0x41, 0, 0xbf, 0xff, 0x0f, 0]);
+    end[0xf_ffef..0xf_fff2].copy_from_slice(b"892");
     assert_eq!(read(&end), Some(*b"892\0"));
-    end[0x110] = 0xce;
+    end[0x110] = 0xc0;
     assert_eq!(read(&end), None);
 
     let part = |sub: &mut Gp100Subdevice| {
