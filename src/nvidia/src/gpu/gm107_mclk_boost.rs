@@ -490,12 +490,7 @@ fn fb_block(
     let r1620 = rd(io, HOST_PAUSE_1620)?;
     #[cfg_attr(not(test), expect(unused_variables))]
     let r26f0 = rd(io, HOST_PAUSE_26F0)?;
-    let raw_lock = io
-        .read32(DISP_FB_LOCK)
-        .map_err(|status| MclkError::Register {
-            offset: DISP_FB_LOCK,
-            status,
-        })?;
+    let raw_lock = rd(io, DISP_FB_LOCK)?;
     let r62c000 = if raw_lock == HELD_LOCK && fallback_lock != 0 && fallback_lock != HELD_LOCK {
         fallback_lock
     } else {
@@ -2559,5 +2554,35 @@ mod tests {
             .expect("retry restore should succeed and restore original display lock");
         assert_eq!(io.inner.regs[&DISP_FB_LOCK], 0x00ff_ffff);
         assert_eq!(io.inner.regs[&MCLK_SRC_SEL], 0x0000_1111);
+    }
+
+    #[test]
+    fn fb_block_rejects_disp_fb_lock_pri_fault() {
+        let mut io = MockK2200::new_p8();
+        let orig_self_ref = io.regs[&FBPA_SELF_REF];
+        let orig_refctrl = io.regs[&FBPA_REFCTRL];
+        let orig_dram_coeff = io.regs[&DRAMPLL_COEFF];
+        io.regs.insert(DISP_FB_LOCK, 0xbadf_5000);
+
+        let mut saved = SavedK2200Mclk::EMPTY;
+        let err = boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            MclkError::Readback {
+                offset: DISP_FB_LOCK,
+                value: 0xbadf_5000,
+            }
+        );
+        assert_eq!(io.regs[&FBPA_SELF_REF], orig_self_ref);
+        assert_eq!(io.regs[&FBPA_REFCTRL], orig_refctrl);
+        assert_eq!(io.regs[&DRAMPLL_COEFF], orig_dram_coeff);
     }
 }
