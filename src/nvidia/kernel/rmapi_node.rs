@@ -16484,7 +16484,7 @@ unsafe fn execute(
                             nv_rs_rmapi_service_interrupts_for_gpu(gid);
                             // a GP100 GR stall bit left masked goes on again (report 34)
                             #[cfg(not(nv_rs_edu_guest))]
-                            crate::gp100_events::kick_parked();
+                            crate::gp100_events::kick_parked(gid);
                         } else if cmd == 0x2080_e61e {
                             if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
                                 set_gpu_power_limit_request_mw(gid, f.power_limit_request_mw);

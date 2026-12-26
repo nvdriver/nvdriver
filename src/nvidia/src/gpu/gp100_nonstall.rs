@@ -74,8 +74,20 @@ pub const PFIFO_MAX_PBDMAS: u8 = 14;
 /// policy), and the scheduler mask.
 pub const PFIFO_INTR_ENABLE_MASK: u32 = 0x7fff_ffff;
 pub const PFIFO_SCHEDULER_MASK: u32 = 0x8000_0000;
+/// First PBDMA and PBDMA stride in BAR0.
+pub const PBDMA_BASE: u32 = 0x4_0000;
+pub const PBDMA_STRIDE: u32 = 0x2000;
 /// `NV_PPBDMA_INTR_EN_0(0)` (`0x4010c`, stride `0x2000`).
-pub const PBDMA_INTR_EN_0: u32 = 0x4_010c;
+pub const PBDMA_INTR_EN_0: u32 = PBDMA_BASE + PBDMA_INTR_EN_0_OFF;
+/// `NV_PPBDMA_INTR_EN_1(0)` (`0x4014c`, stride `0x2000`): the load writes `u32::MAX`.
+pub const PBDMA_INTR_EN_1_OFF: u32 = 0x14c;
+/// Per-PBDMA word `0x4013c` the FIFO load reads and writes with bit 11 cleared
+/// (`fifo::init::initialize_pbdma_interrupts`). Its bit meaning is not named there; the value
+/// read back is kept so it can be restored.
+const PBDMA_INTR_RMW_OFF: u32 = 0x13c;
+const PBDMA_INTR_EN_0_OFF: u32 = 0x10c;
+/// What the load writes to the PBDMA interrupt enables (`0xffff_f7ff`; bit 11 clear).
+pub const PBDMA_INTR_ENABLE_MASK: u32 = 0xffff_f7ff;
 /// LCEs decoded from PTOP (GP100 has 6; the decoder is the GV100 one).
 pub const MAX_LCE: usize = 9;
 
@@ -199,46 +211,88 @@ pub trait Bar0 {
     fn wr(&mut self, offset: u32, value: u32);
 }
 
+/// Source configuration of the PFIFO and PBDMA interrupt enables before
+/// [`enable_pfifo_interrupts`] wrote them, for [`restore_pfifo_interrupts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PfifoInterrupts {
+    /// `0x2528` (the FIFO load's scheduler mask).
+    pub scheduler: u32,
+    /// `0x2140` (`NV_PFIFO_INTR_EN_0`).
+    pub intr_en: u32,
+    /// PBDMAs visited (`NV_PFIFO_CFG0` `0x2004` low byte, clamped to [`PFIFO_MAX_PBDMAS`]).
+    pub pbdmas: u8,
+    /// Per-PBDMA `0x4013c`, `0x4010c` and `0x4014c` before the enables.
+    pub pbdma_rmw: [u32; PFIFO_MAX_PBDMAS as usize],
+    pub pbdma_en0: [u32; PFIFO_MAX_PBDMAS as usize],
+    pub pbdma_en1: [u32; PFIFO_MAX_PBDMAS as usize],
+}
+
 /// P100 (GP100) signed runtime: enable the PFIFO/PBDMA interrupt sources the boot path left
 /// unprogrammed. That path never runs the RM FIFO StateLoad (`_nv028308rm`), so
 /// `NV_PFIFO_INTR_EN_0` (`0x2140`), the scheduler mask (`0x2528`) and the PBDMA interrupt
-/// enables (`0x4010c`) keep their reset values; without them `NV_PFIFO_INTR_0` (`0x2100`)
-/// never raises its PMC bit (`NV_PMC_INTR_0_PFIFO`, bit 8), whatever the PMC stall enable says.
+/// enables (`0x4010c`, `0x4014c`) keep their reset values; without them `NV_PFIFO_INTR_0`
+/// (`0x2100`) never raises its PMC bit (`NV_PMC_INTR_0_PFIFO`, bit 8), whatever the PMC stall
+/// enable says.
 ///
-/// Runs the same leaves as the load (`fifo::init::initialize_interrupts`,
-/// `initialize_pbdma_interrupts`) with the `PDB_PROP_GPU_ALTERNATE_TREE_ENABLED` mask policy and
-/// the PBDMA count from `NV_PFIFO_CFG0` `0x2004` (low byte, clamped to 14). Returns `(0x2140
-/// before, 0x2140 after, 0x4010c(0) before)` for the start notes.
-pub fn enable_pfifo_interrupts(io: &mut impl Bar0) -> (u32, u32, u32) {
-    use crate::fifo::init::{self, InterruptMasks};
-    use crate::gpu::registers::RegisterIo;
-    use nv_rs_abi::NvStatus;
-
-    struct BarIo<'a, B: Bar0>(&'a mut B);
-    impl<B: Bar0> RegisterIo for BarIo<'_, B> {
-        fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
-            Ok(self.0.rd(offset))
-        }
-        fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-            self.0.wr(offset, value);
-            Ok(())
-        }
-    }
-
-    let before_en = io.rd(PFIFO_INTR_EN_0);
-    let before_pbdma = io.rd(PBDMA_INTR_EN_0);
-    let pbdmas = (io.rd(PFIFO_CFG0) & 0xff).min(u32::from(PFIFO_MAX_PBDMAS)) as u8;
-    let mut bar = BarIo(io);
-    let masks = InterruptMasks {
-        fifo: PFIFO_INTR_ENABLE_MASK,
-        scheduler: PFIFO_SCHEDULER_MASK,
+/// Writes only the configuration registers, with the `PDB_PROP_GPU_ALTERNATE_TREE_ENABLED` mask
+/// policy and the PBDMA count from `NV_PFIFO_CFG0` `0x2004` (low byte, clamped to 14); see
+/// [`restore_pfifo_interrupts`]. The pending-status registers the load also clears (`0x2100`,
+/// `0x40108`, `0x40148`, write-1-to-clear) are not written: a pending PFIFO or PBDMA status stays
+/// for the poller and the interrupt service instead of being erased at start.
+///
+/// Returns the saved configuration and `(0x2140 after, 0x4010c(0) before)` for the start notes.
+pub fn enable_pfifo_interrupts(io: &mut impl Bar0) -> (PfifoInterrupts, u32, u32) {
+    let mut saved = PfifoInterrupts {
+        scheduler: io.rd(PFIFO_SCHEDULER_REG),
+        intr_en: io.rd(PFIFO_INTR_EN_0),
+        pbdmas: (io.rd(PFIFO_CFG0) & 0xff).min(u32::from(PFIFO_MAX_PBDMAS)) as u8,
+        ..PfifoInterrupts::default()
     };
-    // Same order as the load: scheduler mask, pending FIFO W1C, enable, then the PBDMAs.
-    if init::initialize_interrupts(&mut bar, masks).is_ok() && pbdmas != 0 {
-        let _ = init::initialize_pbdma_interrupts(&mut bar, pbdmas);
+    let before_pbdma = io.rd(PBDMA_INTR_EN_0);
+    io.wr(PFIFO_SCHEDULER_REG, PFIFO_SCHEDULER_MASK);
+    io.wr(PFIFO_INTR_EN_0, PFIFO_INTR_ENABLE_MASK);
+    for i in 0..usize::from(saved.pbdmas) {
+        let base = PBDMA_BASE + (i as u32) * PBDMA_STRIDE;
+        let rmw = io.rd(base + PBDMA_INTR_RMW_OFF);
+        saved.pbdma_rmw[i] = rmw;
+        io.wr(base + PBDMA_INTR_RMW_OFF, rmw & PBDMA_INTR_ENABLE_MASK);
+        saved.pbdma_en0[i] = io.rd(base + PBDMA_INTR_EN_0_OFF);
+        io.wr(base + PBDMA_INTR_EN_0_OFF, PBDMA_INTR_ENABLE_MASK);
+        saved.pbdma_en1[i] = io.rd(base + PBDMA_INTR_EN_1_OFF);
+        io.wr(base + PBDMA_INTR_EN_1_OFF, u32::MAX);
     }
-    let after_en = bar.0.rd(PFIFO_INTR_EN_0);
-    (before_en, after_en, before_pbdma)
+    let after_en = io.rd(PFIFO_INTR_EN_0);
+    (saved, after_en, before_pbdma)
+}
+
+/// Restores the PFIFO/PBDMA source configuration saved by [`enable_pfifo_interrupts`]. Does
+/// nothing for a zero `saved` (nothing was written).
+pub fn restore_pfifo_interrupts(io: &mut impl Bar0, saved: &PfifoInterrupts) {
+    if *saved == PfifoInterrupts::default() {
+        return;
+    }
+    io.wr(PFIFO_SCHEDULER_REG, saved.scheduler);
+    io.wr(PFIFO_INTR_EN_0, saved.intr_en);
+    for i in 0..usize::from(saved.pbdmas) {
+        let base = PBDMA_BASE + (i as u32) * PBDMA_STRIDE;
+        io.wr(base + PBDMA_INTR_RMW_OFF, saved.pbdma_rmw[i]);
+        io.wr(base + PBDMA_INTR_EN_0_OFF, saved.pbdma_en0[i]);
+        io.wr(base + PBDMA_INTR_EN_1_OFF, saved.pbdma_en1[i]);
+    }
+}
+
+/// PTOP LCE presence mask for a board with PCI ID `id` (`0x8_8000`). The three-engine
+/// restriction [`GP100_PCIE_PRESENT`] belongs to the PCIe P100 (`0x15f8_10de`) only; the other
+/// GP100 boards (`0x15f9_10de`, ...) keep every LCE PTOP decodes, as the runtime does in
+/// `rmapi_engine.rs` (the `0x15f8_10de` test at `read_ptop_copy_runlists`).
+pub fn pci_present_mask(id: u32) -> u32 {
+    use crate::gpu::gp100_cold_post::P100_PCI_ID;
+    use crate::rmapi::providers::kernel_ce::GP100_PCIE_PRESENT;
+    if id == P100_PCI_ID {
+        GP100_PCIE_PRESENT
+    } else {
+        u32::MAX
+    }
 }
 
 /// PMC bits of GR and the LCEs. `u32::MAX` = not decoded.

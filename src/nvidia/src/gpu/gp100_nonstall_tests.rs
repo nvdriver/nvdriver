@@ -67,14 +67,17 @@ fn routing() -> Routing {
     Routing::from_ptop(|i| t[i as usize], 0x07)
 }
 
-/// Registers with plain write semantics plus W1C on `NV_PFIFO_INTR_0`.
+/// Registers with plain write semantics plus W1C on `NV_PFIFO_INTR_0` and the PBDMA status
+/// words `0x40108`/`0x40148` (per PBDMA), as the hardware treats them.
 struct FifoMock(HashMap<u32, u32>);
 impl Bar0 for FifoMock {
     fn rd(&mut self, a: u32) -> u32 {
         *self.0.get(&a).unwrap_or(&0)
     }
     fn wr(&mut self, a: u32, v: u32) {
-        if a == PFIFO_INTR_0 {
+        let pbdma = (PBDMA_BASE..PBDMA_BASE + 14 * PBDMA_STRIDE).contains(&a);
+        let pbdma_status = pbdma && matches!(a & (PBDMA_STRIDE - 1), 0x108 | 0x148);
+        if a == PFIFO_INTR_0 || pbdma_status {
             let cur = self.rd(a);
             self.0.insert(a, cur & !v);
         } else {
@@ -91,27 +94,38 @@ fn enable_pfifo_interrupts_writes_the_fifo_load_enables() {
     // enable-mask register and must not drive the count.
     m.0.insert(0x2004, 0x3);
     m.0.insert(0x204, 0x5);
-    m.0.insert(PFIFO_INTR_0, u32::MAX);
+    m.0.insert(PFIFO_INTR_0, 0x0000_0100);
+    m.0.insert(PFIFO_INTR_EN_0, 0x1234_5678);
+    m.0.insert(PFIFO_SCHEDULER_REG, 0x0000_00ff);
     for pbdma in 0..3u32 {
-        m.0.insert(0x4_013c + pbdma * 0x2000, u32::MAX);
+        let base = 0x40000 + pbdma * 0x2000;
+        m.0.insert(base + 0x13c, 0xefff_feff);
+        m.0.insert(base + 0x10c, 0x0000_0001);
+        m.0.insert(base + 0x14c, 0x0000_0002);
+        m.0.insert(base + 0x108, u32::MAX);
+        m.0.insert(base + 0x148, u32::MAX);
     }
-    let (before, after, pbdma_before) = enable_pfifo_interrupts(&mut m);
-    assert_eq!(
-        (before, after, pbdma_before),
-        (0, PFIFO_INTR_ENABLE_MASK, 0)
-    );
+    let (saved, after, pbdma_before) = enable_pfifo_interrupts(&mut m);
+    assert_eq!(after, PFIFO_INTR_ENABLE_MASK);
+    assert_eq!(pbdma_before, 0x0000_0001);
     assert_eq!(m.rd(PFIFO_INTR_EN_0), PFIFO_INTR_ENABLE_MASK);
     assert_eq!(m.rd(PFIFO_SCHEDULER_REG), PFIFO_SCHEDULER_MASK);
-    assert_eq!(m.rd(PFIFO_INTR_0), 0);
     for pbdma in 0..3u32 {
         let base = 0x40000 + pbdma * 0x2000;
         assert_eq!(m.rd(base + 0x10c), 0xffff_f7ff);
-        assert_eq!(m.rd(base + 0x13c), 0xffff_f7ff);
+        assert_eq!(m.rd(base + 0x13c), 0xefff_f6ff);
+        assert_eq!(m.rd(base + 0x14c), u32::MAX);
+        // Pending status is never written at start.
         assert_eq!(m.rd(base + 0x108), u32::MAX);
         assert_eq!(m.rd(base + 0x148), u32::MAX);
-        assert_eq!(m.rd(base + 0x14c), u32::MAX);
     }
     assert_eq!(m.rd(0x40000 + 3 * 0x2000 + 0x10c), 0, "PBDMA 3 left alone");
+    assert_eq!(saved.pbdmas, 3);
+    assert_eq!(saved.intr_en, 0x1234_5678);
+    assert_eq!(saved.scheduler, 0x0000_00ff);
+    assert_eq!(saved.pbdma_rmw[0], 0xefff_feff);
+    assert_eq!(saved.pbdma_en0[0], 0x0000_0001);
+    assert_eq!(saved.pbdma_en1[0], 0x0000_0002);
 }
 
 #[test]
@@ -119,10 +133,78 @@ fn enable_pfifo_interrupts_clamps_the_pbdma_count() {
     let mut m = FifoMock(HashMap::new());
     m.0.insert(0x2004, 0xff);
     m.0.insert(0x204, 0x1);
-    let _ = enable_pfifo_interrupts(&mut m);
+    let (saved, _, _) = enable_pfifo_interrupts(&mut m);
     let last = 0x40000 + 13 * 0x2000;
+    assert_eq!(saved.pbdmas, PFIFO_MAX_PBDMAS);
     assert_eq!(m.rd(last + 0x10c), 0xffff_f7ff, "PBDMA 13 enabled");
     assert_eq!(m.rd(last + 0x2000 + 0x10c), 0, "PBDMA 14 not touched");
+    m.0.insert(0x2004, 0);
+    let mut empty = FifoMock(HashMap::new());
+    let (saved0, _, _) = enable_pfifo_interrupts(&mut empty);
+    assert_eq!(saved0.pbdmas, 0);
+    assert_eq!(empty.rd(0x4010c), 0, "a count of 0 enables no PBDMA");
+}
+
+#[test]
+fn enable_pfifo_interrupts_keeps_pending_fifo_and_pbdma_status() {
+    let mut m = FifoMock(HashMap::new());
+    m.0.insert(PFIFO_CFG0, 0x2);
+    m.0.insert(PFIFO_INTR_0, 0x2000_0001);
+    m.0.insert(0x40108, 0x0100_0000);
+    m.0.insert(0x42148, 0x0000_0010);
+    let _ = enable_pfifo_interrupts(&mut m);
+    assert_eq!(m.rd(PFIFO_INTR_0), 0x2000_0001, "pending PFIFO status kept");
+    assert_eq!(m.rd(0x40108), 0x0100_0000, "pending PBDMA INTR_0 kept");
+    assert_eq!(m.rd(0x42148), 0x0000_0010, "pending PBDMA INTR_1 kept");
+    // The mock clears on any write to those W1C words, so non-zero read-back means no
+    // write-1-to-clear status write happened at start.
+}
+
+#[test]
+fn restore_pfifo_interrupts_returns_the_saved_configuration() {
+    let mut m = FifoMock(HashMap::new());
+    m.0.insert(PFIFO_CFG0, 0x2);
+    m.0.insert(PFIFO_SCHEDULER_REG, 0x1111_2222);
+    m.0.insert(PFIFO_INTR_EN_0, 0x3333_4444);
+    m.0.insert(0x4013c, 0x5555_6666);
+    m.0.insert(0x4010c, 0x7777_8888);
+    m.0.insert(0x4014c, 0x9999_aaaa);
+    m.0.insert(0x6013c, 0xbbbb_cccc);
+    m.0.insert(0x6010c, 0xdddd_eeee);
+    m.0.insert(0x6014c, 0x1111_1111);
+    let (saved, _, _) = enable_pfifo_interrupts(&mut m);
+    restore_pfifo_interrupts(&mut m, &saved);
+    assert_eq!(m.rd(PFIFO_SCHEDULER_REG), 0x1111_2222);
+    assert_eq!(m.rd(PFIFO_INTR_EN_0), 0x3333_4444);
+    assert_eq!(m.rd(0x4013c), 0x5555_6666);
+    assert_eq!(m.rd(0x4010c), 0x7777_8888);
+    assert_eq!(m.rd(0x4014c), 0x9999_aaaa);
+    assert_eq!(m.rd(0x6013c), 0xbbbb_cccc);
+    assert_eq!(m.rd(0x6010c), 0xdddd_eeee);
+    assert_eq!(m.rd(0x6014c), 0x1111_1111);
+    // A zero record (nothing written) restores nothing.
+    let mut untouched = FifoMock(HashMap::new());
+    untouched.0.insert(PFIFO_INTR_EN_0, 0x42);
+    restore_pfifo_interrupts(&mut untouched, &PfifoInterrupts::default());
+    assert_eq!(untouched.rd(PFIFO_INTR_EN_0), 0x42);
+}
+
+#[test]
+fn pci_present_mask_limits_lces_to_the_pcie_p100_only() {
+    use crate::rmapi::providers::kernel_ce::GP100_PCIE_PRESENT;
+    assert_eq!(GP100_PCIE_PRESENT, 0x07);
+    assert_eq!(pci_present_mask(0x15f8_10de), GP100_PCIE_PRESENT);
+    assert_eq!(pci_present_mask(0x15f9_10de), u32::MAX);
+    assert_eq!(pci_present_mask(u32::MAX), u32::MAX);
+    assert_eq!(pci_present_mask(0), u32::MAX);
+    let t = ptop();
+    let read = |i: u32| t[i as usize];
+    let p100 = Routing::from_ptop(read, pci_present_mask(0x15f8_10de));
+    assert_eq!(&p100.ce_bit[..4], &[5, 6, 7, u32::MAX]);
+    let other = Routing::from_ptop(read, pci_present_mask(0x15f9_10de));
+    assert_eq!(other.ce_bit[..6], [5, 6, 7, 10, 11, 13]);
+    assert_eq!(other.ce_bit[6..], [u32::MAX, u32::MAX, u32::MAX]);
+    assert_eq!(p100.gr_bit, other.gr_bit);
 }
 
 #[test]

@@ -32,8 +32,8 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::ga10x_gsp;
 use crate::irq::{IrqCallbacks, HANDLED, MSI, NONE, WAKE_THREAD};
+use nv_rs_core::gpu::gp100_cold_post::PCI_ID;
 use nv_rs_core::gpu::gp100_nonstall::{self as ns, flags, mode, note, Bar0, Routing};
-use nv_rs_core::rmapi::providers::kernel_ce::GP100_PCIE_PRESENT;
 
 unsafe extern "C" {
     fn nv_rs_irq_prepare(
@@ -132,6 +132,15 @@ struct Entry {
     race_logged: AtomicBool,
     park_noted: AtomicBool,
     kick_logged: AtomicBool,
+    /// PFIFO/PBDMA source registers saved by [`start`] before `enable_pfifo_interrupts`;
+    /// `pfifo_saved` is true while they are owed a restore at `stop` or on a failed arm.
+    pfifo_saved: AtomicBool,
+    pfifo_scheduler: AtomicU32,
+    pfifo_intr_en: AtomicU32,
+    pfifo_pbdmas: AtomicU32,
+    pfifo_pbdma_rmw: [AtomicU32; ns::PFIFO_MAX_PBDMAS as usize],
+    pfifo_pbdma_en0: [AtomicU32; ns::PFIFO_MAX_PBDMAS as usize],
+    pfifo_pbdma_en1: [AtomicU32; ns::PFIFO_MAX_PBDMAS as usize],
 }
 
 struct Table([Entry; MAX_GP100]);
@@ -174,6 +183,13 @@ const EMPTY: Entry = Entry {
     race_logged: AtomicBool::new(false),
     park_noted: AtomicBool::new(false),
     kick_logged: AtomicBool::new(false),
+    pfifo_saved: AtomicBool::new(false),
+    pfifo_scheduler: AtomicU32::new(0),
+    pfifo_intr_en: AtomicU32::new(0),
+    pfifo_pbdmas: AtomicU32::new(0),
+    pfifo_pbdma_rmw: [const { AtomicU32::new(0) }; ns::PFIFO_MAX_PBDMAS as usize],
+    pfifo_pbdma_en0: [const { AtomicU32::new(0) }; ns::PFIFO_MAX_PBDMAS as usize],
+    pfifo_pbdma_en1: [const { AtomicU32::new(0) }; ns::PFIFO_MAX_PBDMAS as usize],
 };
 static GP100: Table = Table([EMPTY; MAX_GP100]);
 
@@ -220,6 +236,37 @@ impl Entry {
         if owned_stall != 0 {
             io.wr(ns::PMC_INTR_EN_CLEAR_STALL, owned_stall);
         }
+    }
+
+    fn store_pfifo_saved(&self, saved: &ns::PfifoInterrupts) {
+        self.pfifo_scheduler.store(saved.scheduler, Ordering::Relaxed);
+        self.pfifo_intr_en.store(saved.intr_en, Ordering::Relaxed);
+        self.pfifo_pbdmas.store(u32::from(saved.pbdmas), Ordering::Relaxed);
+        for i in 0..usize::from(saved.pbdmas) {
+            self.pfifo_pbdma_rmw[i].store(saved.pbdma_rmw[i], Ordering::Relaxed);
+            self.pfifo_pbdma_en0[i].store(saved.pbdma_en0[i], Ordering::Relaxed);
+            self.pfifo_pbdma_en1[i].store(saved.pbdma_en1[i], Ordering::Relaxed);
+        }
+        self.pfifo_saved.store(true, Ordering::Release);
+    }
+
+    fn take_pfifo_saved(&self) -> Option<ns::PfifoInterrupts> {
+        if !self.pfifo_saved.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let pbdmas = self.pfifo_pbdmas.load(Ordering::Acquire) as u8;
+        let mut saved = ns::PfifoInterrupts {
+            scheduler: self.pfifo_scheduler.load(Ordering::Acquire),
+            intr_en: self.pfifo_intr_en.load(Ordering::Acquire),
+            pbdmas: pbdmas.min(ns::PFIFO_MAX_PBDMAS),
+            ..ns::PfifoInterrupts::default()
+        };
+        for i in 0..usize::from(saved.pbdmas) {
+            saved.pbdma_rmw[i] = self.pfifo_pbdma_rmw[i].load(Ordering::Acquire);
+            saved.pbdma_en0[i] = self.pfifo_pbdma_en0[i].load(Ordering::Acquire);
+            saved.pbdma_en1[i] = self.pfifo_pbdma_en1[i].load(Ordering::Acquire);
+        }
+        Some(saved)
     }
 
     /// Thread: a stall-bank interrupt (PGRAPH or PFIFO) fired and is masked. The RM API node lock is only tried. With
@@ -595,6 +642,8 @@ fn reset(e: &Entry) {
     e.race_logged.store(false, Ordering::Relaxed);
     e.park_noted.store(false, Ordering::Relaxed);
     e.kick_logged.store(false, Ordering::Relaxed);
+    e.pfifo_saved.store(false, Ordering::Release);
+    e.pfifo_pbdmas.store(0, Ordering::Relaxed);
 }
 
 fn release(e: &Entry) {
@@ -637,8 +686,8 @@ pub(crate) fn start(pci: *mut c_void) {
     // new word with the old GPU id (0 for a fresh slot).
     e.generation.fetch_add(1, Ordering::AcqRel);
     let mut io = Io(pci);
-    let routing =
-        Routing::from_ptop(|i| io.rd(ns::PTOP_DEVICE_INFO + 4 * i), GP100_PCIE_PRESENT);
+    let present = ns::pci_present_mask(io.rd(PCI_ID));
+    let routing = Routing::from_ptop(|i| io.rd(ns::PTOP_DEVICE_INFO + 4 * i), present);
     e.set_routing(routing);
     let owned_nonstall = if want & mode::NONSTALL != 0 {
         routing.nonstall_mask()
@@ -666,21 +715,14 @@ pub(crate) fn start(pci: *mut c_void) {
             ns::pack_source_enables(io.rd(ns::GR_NONSTALL_ENABLE), ce),
         );
     }
-    // The signed Pascal runtime does not run the RM FIFO StateLoad: enable the PFIFO and PBDMA
-    // interrupt sources here so `NV_PFIFO_INTR_0` can raise `NV_PMC_INTR_0_PFIFO` (bit 8).
-    if owned_stall & ns::PFIFO_STALL_BIT != 0 {
-        let (pfifo_before, pfifo_after, pbdma_before) = ns::enable_pfifo_interrupts(&mut io);
-        unsafe {
-            nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_BEFORE, pfifo_before);
-            nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_AFTER, pfifo_after);
-            nv_rs_bringup_note(pci, note::PBDMA0_INTR_EN_BEFORE, pbdma_before);
-        }
-    }
     if owned_nonstall | owned_stall == 0 {
         unsafe { nv_rs_bringup_note(pci, note::START, 2) };
         release(e);
         return;
     }
+    // The vector is prepared before any FIFO/PBDMA source register changes: `nv_rs_irq_prepare`
+    // runs `gp100_mask` (which only clears the PMC enables in `owned_*`) and allocates the
+    // vector, so a failed prepare leaves the runtime's polling state untouched.
     let mut irq = core::ptr::null_mut();
     let ctx = (e as *const Entry).cast_mut().cast::<c_void>();
     let rc = unsafe { nv_rs_irq_prepare(pci, MSI, 1, &GP100_OPS, ctx, &mut irq) };
@@ -691,11 +733,29 @@ pub(crate) fn start(pci: *mut c_void) {
         return;
     }
     e.irq.store(irq, Ordering::Release);
+    // The signed Pascal runtime does not run the RM FIFO StateLoad: enable the PFIFO and PBDMA
+    // interrupt sources here so `NV_PFIFO_INTR_0` can raise `NV_PMC_INTR_0_PFIFO` (bit 8). The
+    // saved configuration is restored at `stop` or on a failed arm; pending status stays.
+    let mut pfifo_saved = None;
+    if owned_stall & ns::PFIFO_STALL_BIT != 0 {
+        let (saved, pfifo_after, pbdma_before) = ns::enable_pfifo_interrupts(&mut io);
+        unsafe {
+            nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_BEFORE, saved.intr_en);
+            nv_rs_bringup_note(pci, note::PFIFO_INTR_EN_AFTER, pfifo_after);
+            nv_rs_bringup_note(pci, note::PBDMA0_INTR_EN_BEFORE, pbdma_before);
+        }
+        e.store_pfifo_saved(&saved);
+        pfifo_saved = Some(saved);
+    }
     let rc = unsafe { nv_rs_irq_arm(irq) };
     if rc != 0 {
         e.irq.store(core::ptr::null_mut(), Ordering::Release);
         let closed = unsafe { nv_rs_irq_close(irq) };
         e.clear_owned(&mut io);
+        if let Some(saved) = pfifo_saved.take() {
+            e.pfifo_saved.store(false, Ordering::Release);
+            ns::restore_pfifo_interrupts(&mut io, &saved);
+        }
         unsafe { nv_rs_bringup_note(pci, note::START, errno_note(rc)) };
         if closed == 0 {
             release(e);
@@ -735,6 +795,9 @@ pub(crate) fn stop(pci: *mut c_void) {
     };
     let mut io = Io(pci);
     e.clear_owned(&mut io);
+    if let Some(saved) = e.take_pfifo_saved() {
+        ns::restore_pfifo_interrupts(&mut io, &saved);
+    }
     let mut fl = e.flags.load(Ordering::Relaxed);
     if e.stall_parked.load(Ordering::Relaxed) {
         fl |= flags::STALL_PARKED;
@@ -778,13 +841,15 @@ pub(crate) fn stop(pci: *mut c_void) {
 /// `MC_SERVICE_INTERRUPTS` (`rmapi_node.rs`), right after its service, with the RM API node lock
 /// held: a GP100 stall bit that was left masked (busy lock, round limit) is serviced and enabled
 /// again. Without this, a parked bit stayed masked until the module was unloaded, and every later
-/// software-method trap on that GPU waited for libcuda's 1 s timeout (report 34).
+/// software-method trap on that GPU waited for libcuda's 1 s timeout (report 34). Only the GPU
+/// `gid` the request resolved to is touched.
 ///
 /// # Safety
 /// Caller holds the RM API node lock (`nv_rs_rmapi_lock`).
-pub(crate) unsafe fn kick_parked() {
+pub(crate) unsafe fn kick_parked(gid: u32) {
     for e in GP100.0.iter() {
         if e.pci().is_null()
+            || e.gpu.load(Ordering::Acquire) != gid
             || e.owned_stall_mask() == 0
             || !e.stall_parked.load(Ordering::Acquire)
             || !e.on.load(Ordering::Acquire)
@@ -825,9 +890,12 @@ pub(crate) unsafe fn kick_parked() {
 ///
 /// Snapshots a pending word for deferred posting. The slot's `generation` is read before the
 /// swap and compared after it: a concurrent [`start`] (fresh slot or restart) or [`stop`] (which
-/// clears `on` and releases the slot) changes it, so the word is dropped instead of being paired
-/// with another lifecycle's GPU id. The GPU is read after the swap only once the generation is
-/// stable, and both the generation and `on` are revalidated after the GPU load.
+/// clears `on` and releases the slot) changes the generation, so the word is not paired with
+/// another lifecycle's GPU id. A retired activation (generation changed, `on` false) drops its
+/// word; a new activation that already has `on` true gets the word back and a deferred post. A
+/// paused owner (generation stable, `on` false) keeps its word and is not posted. The GPU is read
+/// after the swap only once the generation is stable, and both the generation and `on` are
+/// revalidated after the GPU load.
 fn take_pending_checked(
     gpu: &AtomicU32,
     on: &AtomicBool,
@@ -841,26 +909,33 @@ fn take_pending_checked(
     if p == 0 {
         return None;
     }
-    let restore_new_activation = |p: u32| {
-        // A new activation took the slot while this snapshot held its word: give the
-        // word back so its own post path delivers it. A stopped slot is left cleared.
+    // A new activation took the slot while this snapshot held its word: give the word back and
+    // schedule a deferred post so it is not left until the next interrupt. A retired activation
+    // (`on` false with the generation changed: stop or release) drops its word.
+    if generation.load(Ordering::Acquire) != gen_now {
         if on.load(Ordering::Acquire) {
             pending.fetch_or(p, Ordering::AcqRel);
+            // SAFETY: no pointers; schedules the deferred RM API event worker.
+            unsafe { nv_rs_rmapi_engine_events_later() };
         }
-    };
-    if generation.load(Ordering::Acquire) != gen_now {
-        restore_new_activation(p);
         return None;
     }
     if !on.load(Ordering::Acquire) {
+        // Paused (masked) owner with the same activation: keep the word for its next post.
+        pending.fetch_or(p, Ordering::AcqRel);
         return None;
     }
     let gpu = gpu.load(Ordering::Acquire);
     if generation.load(Ordering::Acquire) != gen_now {
-        restore_new_activation(p);
+        if on.load(Ordering::Acquire) {
+            pending.fetch_or(p, Ordering::AcqRel);
+            // SAFETY: no pointers; schedules the deferred RM API event worker.
+            unsafe { nv_rs_rmapi_engine_events_later() };
+        }
         return None;
     }
     if !on.load(Ordering::Acquire) {
+        pending.fetch_or(p, Ordering::AcqRel);
         return None;
     }
     Some((gpu, p))
@@ -889,12 +964,19 @@ pub(crate) fn take_pending(
             return take_pending_generation(gpu, on, pending, &e.generation);
         }
     }
+    if !on.load(Ordering::Acquire) {
+        return None;
+    }
     let p = pending.swap(0, Ordering::AcqRel);
     if p == 0 || !on.load(Ordering::Acquire) {
+        // Paused or stopped around the swap: put the word back (a retired slot's owner clears
+        // its pending table).
+        pending.fetch_or(p, Ordering::AcqRel);
         return None;
     }
     let gpu = gpu.load(Ordering::Acquire);
     if !on.load(Ordering::Acquire) {
+        pending.fetch_or(p, Ordering::AcqRel);
         return None;
     }
     Some((gpu, p))
@@ -977,7 +1059,7 @@ mod tests {
         );
 
         // A stop between the generation load and the swap bumps the generation and clears
-        // `on`; its pending word is not returned either.
+        // `on`; its pending word is dropped (stop/release).
         e.pending.store(0x9, Ordering::Release);
         let got = take_pending_checked(&e.gpu, &e.on, &e.pending, &e.generation, || {
             e.on.store(false, Ordering::Release);
@@ -986,6 +1068,42 @@ mod tests {
         });
         assert_eq!(got, None);
         assert_eq!(e.pending.load(Ordering::Acquire), 0);
+
+        // A pause (generation stable, `on` false) keeps the word: the same activation resumes
+        // and posts it later.
+        e.gpu.store(9, Ordering::Release);
+        e.on.store(true, Ordering::Release);
+        e.pending.store(0x5, Ordering::Release);
+        assert_eq!(
+            take_pending_checked(&e.gpu, &e.on, &e.pending, &e.generation, || {
+                e.on.store(false, Ordering::Release);
+            }),
+            None
+        );
+        assert_eq!(
+            e.pending.load(Ordering::Acquire),
+            0x5,
+            "a paused owner keeps its pending word"
+        );
+        assert_eq!(
+            take_pending_generation(&e.gpu, &e.on, &e.pending, &e.generation),
+            None
+        );
+        assert_eq!(
+            e.pending.load(Ordering::Acquire),
+            0x5,
+            "a paused slot does not consume its word"
+        );
+        // A new activation (generation changed, `on` true) gets its word back.
+        e.on.store(true, Ordering::Release);
+        e.pending.store(0x5, Ordering::Release);
+        assert_eq!(
+            take_pending_checked(&e.gpu, &e.on, &e.pending, &e.generation, || {
+                e.generation.fetch_add(1, Ordering::AcqRel);
+            }),
+            None
+        );
+        assert_eq!(e.pending.load(Ordering::Acquire), 0x5);
         release(e);
     }
 }

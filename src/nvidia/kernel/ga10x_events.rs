@@ -1888,9 +1888,14 @@ pub(crate) fn retry(
             {
                 p |= 1 << SLOT_GSP;
             }
-            if p != 0 && e.on.load(Ordering::Acquire) {
-                post_now(gpu, p);
-                e.posts.fetch_add(1, Ordering::Relaxed);
+            if p != 0 {
+                if e.on.load(Ordering::Acquire) {
+                    post_now(gpu, p);
+                    e.posts.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    // Paused (or stopping, which clears the table afterwards): keep the word.
+                    e.pending.fetch_or(p, Ordering::AcqRel);
+                }
             }
             let pm = e.take_pending_modeset();
             if (pm.vblank_heads != 0
@@ -1953,6 +1958,9 @@ pub(crate) fn retry(
                     e.posts.fetch_add(1, Ordering::Relaxed);
                     (gpu, p)
                 } else {
+                    if p != 0 {
+                        e.pending.fetch_or(p, Ordering::AcqRel);
+                    }
                     (0, 0)
                 }
             } else {
@@ -2880,5 +2888,10 @@ mod retry_race_tests {
         on.store(false, Ordering::Release);
         pending.store(0x5, Ordering::Release);
         assert_eq!(crate::gp100_events::take_pending(&gpu, &on, &pending), None);
+        assert_eq!(
+            pending.load(Ordering::Acquire),
+            0x5,
+            "an off path must not discard the word"
+        );
     }
 }
