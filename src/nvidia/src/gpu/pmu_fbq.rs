@@ -613,11 +613,15 @@ impl Elements {
         1 << (index % ELEMENTS)
     }
 
+    const fn is_in_use(&self, index: u32) -> bool {
+        self.in_use & Self::bit(index) != 0
+    }
+
     /// The advance of `_nv013390rm`: the tail passes free elements until it
     /// meets the head or an element still in use.
     fn advance(&mut self, head: u32) {
         for _ in 0..ELEMENTS {
-            if self.tail == head || self.in_use & Self::bit(self.tail) != 0 {
+            if self.tail == head || self.is_in_use(self.tail) {
                 return;
             }
             self.tail = (self.tail + 1) % ELEMENTS;
@@ -1154,7 +1158,11 @@ impl Transport {
         let mut taken_messages = 0u32;
         loop {
             let head = io.read32(MSGQ_HEAD)?;
-            if head == io.read32(MSGQ_TAIL)? {
+            let tail = io.read32(MSGQ_TAIL)?;
+            if head >= ELEMENTS || tail >= ELEMENTS {
+                return Err(INVALID_STATE);
+            }
+            if head == tail {
                 return Ok(());
             }
             if taken_messages >= RECEIVE_LIMIT {
@@ -1162,14 +1170,19 @@ impl Transport {
             }
             taken_messages += 1;
             let position = io.read32(MSGQ_TAIL)?;
-            if position >= ELEMENTS {
+            if position >= ELEMENTS || position != tail {
                 return Err(INVALID_STATE);
             }
-            io.read32(MSGQ_HEAD)?;
+            let head = io.read32(MSGQ_HEAD)?;
+            if head >= ELEMENTS || head == position {
+                return Err(INVALID_STATE);
+            }
             let mut element = [0u8; MESSAGE_ELEMENT as usize];
             io.surface_read(MSGQ_OFFSET + position * MESSAGE_ELEMENT, &mut element)?;
             let message = MessageElement::parse(&element);
             let expected_number = self.next_number;
+            let saved_irregular = self.irregular_messages;
+            let saved_exec_irregular = self.execute_irregular;
             let frame_irregular = message.number != expected_number || !message.checksum_ok;
             if frame_irregular {
                 self.irregular_messages = self.irregular_messages.saturating_add(1);
@@ -1197,7 +1210,20 @@ impl Transport {
                 return Err(NOT_SUPPORTED);
             }
             if taken > 4 {
-                io.read32(MSGQ_HEAD)?;
+                let err = match io.read32(MSGQ_HEAD) {
+                    Ok(head) if head < ELEMENTS && head != position => None,
+                    Ok(_) => Some(INVALID_STATE),
+                    Err(status) => Some(status),
+                };
+                if let Some(status) = err {
+                    // Stock divergence SD-36: roll back message-number and irregularity
+                    // bookkeeping on a failed/invalid body-read MSGQ_HEAD so an unconsumed
+                    // clean reply (including live VOLT_SET_VOLTAGE) can retire on retry.
+                    self.next_number = expected_number;
+                    self.irregular_messages = saved_irregular;
+                    self.execute_irregular = saved_exec_irregular;
+                    return Err(status);
+                }
             }
             // Byte by byte through opaque values: the kernel module cannot
             // call the compiler's copy routine.
@@ -1344,6 +1370,11 @@ impl Transport {
         };
         self.elements[slot.queue as usize].in_use &= !Elements::bit(slot.index);
         let head = io.read32(self.command_head(slot.queue))?;
+        // Stock divergence SD-36: refuse an out-of-range command head with
+        // INVALID_STATE so late voltage ownership stays held on a queue fault.
+        if head >= ELEMENTS {
+            return Err(INVALID_STATE);
+        }
         self.elements[slot.queue as usize].advance(head);
         released
     }
@@ -1726,9 +1757,9 @@ impl Transport {
         let head_reg = self.command_head(queue);
         let heap_offset = u16::try_from(reserved).map_err(|_| INVALID_STATE)?;
         let index = io.read32(head_reg)?;
-        io.read32(head_reg)?;
-        io.read32(head_reg)?;
-        if index >= ELEMENTS {
+        let second = io.read32(head_reg)?;
+        let third = io.read32(head_reg)?;
+        if index >= ELEMENTS || second != index || third != index {
             return Err(INVALID_STATE);
         }
         // Only this function moves the head, so `index` stays valid while
@@ -1743,6 +1774,9 @@ impl Transport {
             if waited != NvStatus::OK {
                 return Ok(None);
             }
+        }
+        if self.elements[queue as usize].is_in_use(index) {
+            return Err(INVALID_STATE);
         }
         let (header, _) =
             command_header_with_scratch(index, heap_offset, sequence, request, scratch_bytes)
