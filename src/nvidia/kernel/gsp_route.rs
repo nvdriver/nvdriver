@@ -6760,8 +6760,10 @@ fn post_dup_object(
         node.drop_failed_alloc(os, owner, dst_client, dst_handle);
         return Some(st);
     }
-    if src_m.class == 0x90f1
-        && objs::vas_dup(g, src_client, src_handle, dst_client, dst_parent, dst_handle).is_err()
+    if (src_m.class == 0x90f1
+        && objs::vas_dup(g, src_client, src_handle, dst_client, dst_parent, dst_handle).is_err())
+        || (src_m.class == 0xa06c
+            && objs::tsg_dup(g, src_client, src_handle, dst_client, dst_handle).is_err())
     {
         let freed = rm_free_confirmed(g.rm_free(dst_client, dst_parent, dst_handle));
         drop_subtree(

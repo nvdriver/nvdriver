@@ -44,6 +44,9 @@ const _: () = assert!(MAX_CHAN <= nv_rs_core::gpu_nice::MAX_TRACKED_CHANNELS);
 // for want of an entry while its channels are live
 const _: () = assert!(MAX_CHAN <= nv_rs_core::uvm::r620_service::INSTANCE_TABLE_ENTRIES);
 const MAX_SHARE: usize = 1024;
+/// Duplicates of channel groups (`NV_ESC_RM_DUP_OBJECT` of a `0xa06c`) the GPU tracks at once: an MPS client dups the
+/// server's group for each context it makes.
+const MAX_TSG_DUP: usize = 256;
 const MAX_VAS: usize = 256;
 const CHID_MIN: usize = 8;
 /// `sizeof(NV_CHANNEL_GROUP_ALLOCATION_PARAMETERS)` in R620+ (`nvos.h:2912-2923`):
@@ -110,6 +113,25 @@ struct Tsg {
     /// `KernelChannelGroupApi::hErrorContext`); 0 for none and for an implicit TSG. A channel allocated in the TSG
     /// without one of its own takes it ([`Objects::tsg_error_context`]).
     h_error: u32,
+}
+
+/// A duplicate of a channel group under another handle (`NV_ESC_RM_DUP_OBJECT`, `0xa06c`). Stock's copy construct
+/// (`kchangrpapiCopyConstruct_IMPL`, 580.178.04 `kernel_channel_group_api.c:668-694`) gives the new `KernelChannelGroupApi`
+/// the source's `KernelChannelGroup` and takes a reference on it: context shares and channels made under either handle
+/// share one group, its subcontext ids and its context buffers, and the group lives until its last handle goes.
+#[derive(Clone, Copy)]
+struct TsgDup {
+    client: u32,
+    handle: u32,
+    /// The handle of the group's record (`Tsg::client`, `Tsg::handle`).
+    src_client: u32,
+    src_handle: u32,
+}
+
+impl TsgDup {
+    fn is_empty(&self) -> bool {
+        self.handle == 0
+    }
 }
 
 fn promotion_may_own_backing(reply: Result<u32, (i32, bool)>) -> bool {
@@ -314,6 +336,8 @@ pub(crate) struct Objects {
     share: [Share; MAX_SHARE],
     /// One past the last occupied `share` slot.
     share_end: usize,
+    /// Other handles of the groups in `tsg` ([`TsgDup`]).
+    tsg_dup: [TsgDup; MAX_TSG_DUP],
     vas: [Vas; MAX_VAS],
     /// One past the last occupied `vas` slot.
     vas_end: usize,
@@ -481,10 +505,73 @@ impl Objects {
         self.vas.iter().position(Vas::is_empty)
     }
 
+    /// The group `client`'s `handle` names: its own record, or the record of the group it is a duplicate of.
     fn tsg(&mut self, client: u32, handle: u32) -> Option<usize> {
+        self.tsg_record(client, handle).or_else(|| {
+            let d = self.tsg_dup_of(client, handle)?;
+            let d = self.tsg_dup[d];
+            self.tsg_record(d.src_client, d.src_handle)
+        })
+    }
+
+    /// The group whose record is `client`'s `handle` (not a duplicate).
+    fn tsg_record(&self, client: u32, handle: u32) -> Option<usize> {
         self.active_tsgs()
             .iter()
             .position(|t| !t.implicit && t.handle != 0 && t.client == client && t.handle == handle)
+    }
+
+    fn tsg_dup_of(&self, client: u32, handle: u32) -> Option<usize> {
+        if handle == 0 {
+            return None;
+        }
+        self.tsg_dup
+            .iter()
+            .position(|d| d.handle == handle && d.client == client)
+    }
+
+    /// Ends `client`'s duplicate `handle` of a group; the group stays with its other handles.
+    fn tsg_dup_drop(&mut self, client: u32, handle: u32) -> bool {
+        match self.tsg_dup_of(client, handle) {
+            Some(d) => {
+                self.tsg_dup[d] = TsgDup {
+                    client: 0,
+                    handle: 0,
+                    src_client: 0,
+                    src_handle: 0,
+                };
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The group record `t` loses its own handle: when another handle still names the group, the record moves to
+    /// that handle and stays (`true`), as stock's group outlives the `KernelChannelGroupApi` it was made with.
+    fn tsg_hand_over(&mut self, t: usize) -> bool {
+        let (client, handle) = (self.tsg[t].client, self.tsg[t].handle);
+        let Some(heir) = self
+            .tsg_dup
+            .iter()
+            .position(|d| !d.is_empty() && (d.src_client, d.src_handle) == (client, handle))
+        else {
+            return false;
+        };
+        let to = self.tsg_dup[heir];
+        self.tsg_dup[heir] = TsgDup {
+            client: 0,
+            handle: 0,
+            src_client: 0,
+            src_handle: 0,
+        };
+        for d in self.tsg_dup.iter_mut() {
+            if !d.is_empty() && (d.src_client, d.src_handle) == (client, handle) {
+                (d.src_client, d.src_handle) = (to.client, to.handle);
+            }
+        }
+        self.tsg[t].client = to.client;
+        self.tsg[t].handle = to.handle;
+        true
     }
 
     /// The error context a channel allocated under `client`'s `parent` inherits when it names none: the TSG's
@@ -1416,6 +1503,31 @@ fn free_space(g: &mut Ga10xGpu, root: u64) {
     }
 }
 
+/// `NV_ESC_RM_DUP_OBJECT` of a channel group made `dst_client`'s `dst_object` a handle of `src_client`'s
+/// `src_object` in GSP-RM: record it, so context shares and channels made under the new handle join the group
+/// ([`TsgDup`]). `Err` when `src_object` names no group here or the table is full.
+#[inline(never)]
+pub(crate) fn tsg_dup(
+    g: &mut Ga10xGpu,
+    src_client: u32,
+    src_object: u32,
+    dst_client: u32,
+    dst_object: u32,
+) -> Result<(), i32> {
+    let t = g.objs.tsg(src_client, src_object).ok_or(EINVAL)?;
+    if dst_object == 0 || g.objs.tsg(dst_client, dst_object).is_some() {
+        return Err(EINVAL);
+    }
+    let slot = g.objs.tsg_dup.iter().position(TsgDup::is_empty).ok_or(ENOSPC)?;
+    g.objs.tsg_dup[slot] = TsgDup {
+        client: dst_client,
+        handle: dst_object,
+        src_client: g.objs.tsg[t].client,
+        src_handle: g.objs.tsg[t].handle,
+    };
+    Ok(())
+}
+
 #[inline(never)]
 pub(crate) fn vas_dup(
     g: &mut Ga10xGpu,
@@ -1806,6 +1918,18 @@ fn release_gr_backing(
 }
 
 fn tsg_release(g: &mut Ga10xGpu, i: usize) {
+    // no duplicate outlives the group's record: a later group under the same handle is not the one they named
+    let (client, handle) = (g.objs.tsg[i].client, g.objs.tsg[i].handle);
+    for d in g.objs.tsg_dup.iter_mut() {
+        if !d.is_empty() && (d.src_client, d.src_handle) == (client, handle) {
+            *d = TsgDup {
+                client: 0,
+                handle: 0,
+                src_client: 0,
+                src_handle: 0,
+            };
+        }
+    }
     let mthd_size = u64::from(g.objs.tsg[i].mthd_size);
     let m0 = g.objs.tsg[i].mthd[0];
     let m1 = g.objs.tsg[i].mthd[1];
@@ -4530,8 +4654,12 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
     {
         share_release(g, i);
     }
-    if let Some(t) = g.objs.tsg(client, object) {
-        tsg_release(g, t);
+    if !g.objs.tsg_dup_drop(client, object) {
+        if let Some(t) = g.objs.tsg_record(client, object) {
+            if !g.objs.tsg_hand_over(t) {
+                tsg_release(g, t);
+            }
+        }
     }
     release_kernel_vas(g, client, object);
 }
@@ -4549,7 +4677,15 @@ pub(crate) fn client_free(g: &mut Ga10xGpu, client: u32) {
             share_release(g, i);
         }
     }
+    for d in 0..MAX_TSG_DUP {
+        if !g.objs.tsg_dup[d].is_empty() && g.objs.tsg_dup[d].client == client {
+            let h = g.objs.tsg_dup[d].handle;
+            g.objs.tsg_dup_drop(client, h);
+        }
+    }
     for i in 0..g.objs.tsg_end {
+        // a group another client still holds a duplicate of moves to that client's handle
+        while g.objs.tsg[i].handle != 0 && g.objs.tsg[i].client == client && g.objs.tsg_hand_over(i) {}
         if g.objs.tsg[i].handle != 0 && g.objs.tsg[i].client == client {
             tsg_release(g, i);
         }
@@ -4927,6 +5063,73 @@ pub(crate) mod tests {
             assert_eq!(g.objs.free_chid(CHID_MIN), first);
             assert!(!has_retained_channel_memory(g, 1));
             assert_eq!(g.objs.chan_mem_count, 0);
+        });
+    }
+
+    #[test]
+    fn a_duplicated_channel_group_is_one_group_under_both_handles() {
+        let ok = [0; nv_rs_core::gpu::gsp_rpc::RM_ALLOC_HEADER_BYTES];
+        let alloc = fw::function::GSP_RM_ALLOC;
+        with_zero_fb_replies(&[(alloc, &ok), (alloc, &ok)], |g| {
+            use nv_rs_core::rmapi::channel::SHARE_SPECIFIED;
+            // the MPS server's group (client 1, handle 3), dup'd by a client (2) as 0x30
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            g.gr_max_subctx = 8;
+            assert_eq!(tsg_dup(g, 1, 9, 2, 0x31), Err(EINVAL), "no such group");
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Err(EINVAL), "handle in use");
+            // a dup of the dup names the same group
+            assert_eq!(tsg_dup(g, 2, 0x30, 4, 0x40), Ok(()));
+            assert_eq!(g.objs.tsg(2, 0x30), Some(0));
+            assert_eq!(g.objs.tsg(4, 0x40), Some(0));
+            assert_eq!(g.objs.tsg_record(2, 0x30), None);
+            // context shares under either handle take subcontext ids of the one group
+            let mut share = |client, tsg, handle, id| {
+                let mut p = [0; 12];
+                fw::wr32(&mut p, 4, SHARE_SPECIFIED).unwrap();
+                fw::wr32(&mut p, 8, id).unwrap();
+                ctxshare_alloc(g, client, tsg, handle, &mut p).unwrap()
+            };
+            assert_eq!(share(1, 3, 0x10, 1), 0);
+            assert_eq!(share(2, 0x30, 0x11, 1), ST_NO_MEMORY, "id 1 is the group's already");
+            assert_eq!(share(2, 0x30, 0x11, 2), 0);
+            assert_eq!(g.objs.tsg[0].subctx, 0b110);
+            // the dup's share goes with the dup's handle
+            obj_free(g, 2, 0x11);
+            assert_eq!(g.objs.tsg[0].subctx, 0b010);
+            // freeing a dup leaves the group
+            obj_free(g, 4, 0x40);
+            assert_eq!(g.objs.tsg(4, 0x40), None);
+            assert_eq!(g.objs.tsg(1, 3), Some(0));
+            // the source handle goes first: the group stays, under the remaining dup's handle
+            obj_free(g, 1, 0x10);
+            obj_free(g, 1, 3);
+            assert_eq!(g.objs.tsg(1, 3), None);
+            assert_eq!(g.objs.tsg_record(2, 0x30), Some(0));
+            assert_eq!(g.objs.tsg[0].engine, 1, "the same record, not a new one");
+            // the last handle takes it
+            obj_free(g, 2, 0x30);
+            assert_eq!(g.objs.tsg(2, 0x30), None);
+            assert_eq!(g.objs.tsg[0].handle, 0);
+            assert!(g.objs.tsg_dup.iter().all(TsgDup::is_empty));
+        });
+    }
+
+    #[test]
+    fn a_freed_client_hands_its_groups_to_their_dups_and_drops_its_own_dups() {
+        with_zero_fb_replies(&[], |g| {
+            g.objs.test_seed_tsg(0, 1, 3, 1);
+            g.objs.test_seed_tsg(1, 2, 5, 2);
+            assert_eq!(tsg_dup(g, 1, 3, 2, 0x30), Ok(()));
+            assert_eq!(tsg_dup(g, 2, 5, 1, 0x50), Ok(()));
+            client_free(g, 1);
+            // client 1's group lives on as client 2's 0x30; client 1's dup of client 2's group is gone
+            assert_eq!(g.objs.tsg_record(2, 0x30), Some(0));
+            assert_eq!(g.objs.tsg(1, 0x50), None);
+            assert_eq!(g.objs.tsg(2, 5), Some(1));
+            client_free(g, 2);
+            assert!(g.objs.active_tsgs().iter().all(|t| t.handle == 0));
+            assert!(g.objs.tsg_dup.iter().all(TsgDup::is_empty));
         });
     }
 
