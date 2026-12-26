@@ -2941,7 +2941,8 @@ class MainEndToEndTests(unittest.TestCase):
                 mock.patch.object(vfio, "lock_all", side_effect=lambda *_a, **_kw: (events.append("lock_all"), [])[1]):
             rc, report, *_ = self._run(through_main=True)
         self.assertEqual((rc, report["passed"]), (0, True))
-        self.assertEqual(events[:3], ["install", "lock_all", "restore"])
+        # First "restore" is main()'s finally block; second is _run()'s own test cleanup.
+        self.assertEqual(events, ["install", "lock_all", "restore", "restore"])
 
     def test_host_firmware_digests_hashes_present_dirs_and_marks_missing_absent(self) -> None:
         with tempfile.TemporaryDirectory() as td:
