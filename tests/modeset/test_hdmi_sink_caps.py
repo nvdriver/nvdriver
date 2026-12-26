@@ -1203,6 +1203,8 @@ class HdmiSinkCapsTests(unittest.TestCase):
         funcs = [
             extract_function(drm_src, sig)
             for sig in (
+                "static void nv_rs_drm_put_scanout_ref_list(",
+                "static void nv_rs_crtc_pin_unconfirmed_scanout_fb_locked(",
                 "static void nv_rs_crtc_swap_scanout_fb_locked(",
                 "static void nv_rs_crtc_retire_scanout_fb(",
                 "static void nv_rs_drm_release_scanout_fbs(",
@@ -1211,11 +1213,47 @@ class HdmiSinkCapsTests(unittest.TestCase):
         harness = r"""
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef uint32_t u32;
 #define NV_RS_KMS_MAX_HEADS 4U
+#define GFP_KERNEL 0
+#define pr_warn_ratelimited(...) do {} while (0)
+static void *kzalloc(size_t sz, int flags) { (void)flags; return calloc(1, sz); }
+static void kfree(void *p) { free(p); }
+
+struct list_head { struct list_head *next, *prev; };
+#define LIST_HEAD_INIT(name) { &(name), &(name) }
+#define LIST_HEAD(name) struct list_head name = LIST_HEAD_INIT(name)
+static void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
+static bool list_empty(const struct list_head *h) { return h->next == h; }
+static void list_add_tail(struct list_head *n, struct list_head *h) {
+    struct list_head *p = h->prev;
+    n->next = h; n->prev = p; p->next = n; h->prev = n;
+}
+static void list_del(struct list_head *e) { e->prev->next = e->next; e->next->prev = e->prev; }
+static void list_move_tail(struct list_head *e, struct list_head *h) { list_del(e); list_add_tail(e, h); }
+static void list_splice_tail_init(struct list_head *list, struct list_head *head) {
+    if (!list_empty(list)) {
+        struct list_head *first = list->next, *last = list->prev, *at = head->prev;
+        first->prev = at; at->next = first; last->next = head; head->prev = last;
+        INIT_LIST_HEAD(list);
+    }
+}
+#define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
+#define list_for_each_entry(pos, head, member) \
+    for (pos = container_of((head)->next, typeof(*pos), member); \
+         &pos->member != (head); \
+         pos = container_of(pos->member.next, typeof(*pos), member))
+#define list_for_each_entry_safe(pos, n, head, member) \
+    for (pos = container_of((head)->next, typeof(*pos), member), \
+         n = container_of(pos->member.next, typeof(*pos), member); \
+         &pos->member != (head); \
+         pos = n, n = container_of(n->member.next, typeof(*n), member))
+
 struct mutex { bool held; };
 static void mutex_lock(struct mutex *m) { assert(!m->held); m->held = true; }
 static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
@@ -1224,12 +1262,21 @@ struct drm_framebuffer { int refcount; };
 static void drm_framebuffer_get(struct drm_framebuffer *fb) { assert(fb->refcount > 0); fb->refcount++; }
 static void drm_framebuffer_put(struct drm_framebuffer *fb) { assert(fb->refcount > 0); fb->refcount--; }
 
+struct nv_rs_drm_scanout_ref {
+    struct list_head link;
+    struct drm_framebuffer *fb;
+    const void *commit_tag;
+};
 struct nv_rs_drm_crtc {
     u32 head;
     struct mutex cursor_lock;
     struct drm_framebuffer *hw_scanout_fb;
+    struct drm_framebuffer *hw_scanout_pending_fb;
     struct drm_framebuffer *hw_scanout_retire_fb;
+    struct drm_framebuffer *hw_scanout_retire_pending_fb;
     const void *hw_scanout_retire_commit;
+    struct list_head hw_scanout_unconfirmed;
+    struct list_head hw_scanout_retire_extra;
 };
 struct nv_rs_drm_device {
     u32 num_heads;
@@ -1244,49 +1291,77 @@ int main(void)
     struct drm_framebuffer fb1 = { .refcount = 1 };
     struct drm_framebuffer fb2 = { .refcount = 1 };
     struct drm_framebuffer fb3 = { .refcount = 1 };
-    struct drm_framebuffer *drop_now = NULL;
-    int tag1 = 1, tag2 = 2, tag3 = 3;
+    struct drm_framebuffer fb4 = { .refcount = 1 };
+    struct drm_framebuffer fb5 = { .refcount = 1 };
+    struct drm_framebuffer *drop_now[2] = { NULL, NULL };
+    int tag1 = 1, tag2 = 2, tag3 = 3, tag4 = 4, tag5 = 5;
 
     memset(&dev, 0, sizeof(dev));
     dev.num_heads = 1U;
     dev.mode_config_inited = true;
+    INIT_LIST_HEAD(&dev.crtcs[0].hw_scanout_unconfirmed);
+    INIT_LIST_HEAD(&dev.crtcs[0].hw_scanout_retire_extra);
 
     /* 1. Initial successful commit pins fb1 for live hardware scanout. */
     mutex_lock(&dev.crtcs[0].cursor_lock);
-    nv_rs_crtc_swap_scanout_fb_locked(&dev.crtcs[0], &fb1, &tag1, &drop_now);
+    nv_rs_crtc_swap_scanout_fb_locked(&dev.crtcs[0], &fb1, &tag1, drop_now);
     mutex_unlock(&dev.crtcs[0].cursor_lock);
-    assert(drop_now == NULL && fb1.refcount == 2);
+    assert(drop_now[0] == NULL && drop_now[1] == NULL && fb1.refcount == 2);
     nv_rs_crtc_retire_scanout_fb(&dev.crtcs[0], &tag1);
     assert(fb1.refcount == 2);
 
-    /* 2. A failed depth-change commit does NOT swap hw_scanout_fb; even when DRM
-     * drops its plane-state reference (fb1.refcount--), live scanout still pins fb1. */
+    /* 2. A tearing flip to fb2 returns -ETIMEDOUT after submission, followed by a second
+     * timed-out tearing flip to fb4 (overflow list), then a failed depth-change commit:
+     * fb1 (confirmed), fb2 (first unconfirmed), and fb4 (overflow unconfirmed) ALL stay pinned
+     * even after DRM/userspace drop their references. */
+    mutex_lock(&dev.crtcs[0].cursor_lock);
+    nv_rs_crtc_pin_unconfirmed_scanout_fb_locked(&dev.crtcs[0], &fb2);
+    nv_rs_crtc_pin_unconfirmed_scanout_fb_locked(&dev.crtcs[0], &fb2); /* dedup */
+    nv_rs_crtc_pin_unconfirmed_scanout_fb_locked(&dev.crtcs[0], &fb4);
+    nv_rs_crtc_pin_unconfirmed_scanout_fb_locked(&dev.crtcs[0], &fb4); /* dedup */
+    mutex_unlock(&dev.crtcs[0].cursor_lock);
     drm_framebuffer_put(&fb1);
-    assert(fb1.refcount == 1 && dev.crtcs[0].hw_scanout_fb == &fb1);
+    drm_framebuffer_put(&fb2);
+    drm_framebuffer_put(&fb4);
+    assert(fb1.refcount == 1 && fb2.refcount == 1 && fb4.refcount == 1);
 
-    /* 3. Subsequent successful commit to fb2 defers fb1 retirement until wait_for_flip_done. */
+    /* 3. Subsequent successful commit back to fb1 retires unconfirmed fb2 & fb4 ONLY after
+     * wait_for_flip_done, while keeping fb1 pinned. */
     mutex_lock(&dev.crtcs[0].cursor_lock);
-    nv_rs_crtc_swap_scanout_fb_locked(&dev.crtcs[0], &fb2, &tag2, &drop_now);
+    nv_rs_crtc_swap_scanout_fb_locked(&dev.crtcs[0], &fb1, &tag2, drop_now);
     mutex_unlock(&dev.crtcs[0].cursor_lock);
-    assert(drop_now == NULL && fb1.refcount == 1 && fb2.refcount == 2);
-
-    /* 4. Overlapping commit tag3 swaps fb2->fb3 BEFORE tag2 runs retire: tag3 drops
-     * already-flipped fb1 via drop_now, and stale tag2 retire must NOT drop fb2 early. */
-    mutex_lock(&dev.crtcs[0].cursor_lock);
-    nv_rs_crtc_swap_scanout_fb_locked(&dev.crtcs[0], &fb3, &tag3, &drop_now);
-    mutex_unlock(&dev.crtcs[0].cursor_lock);
-    assert(drop_now == &fb1);
-    drm_framebuffer_put(drop_now);
-    assert(fb1.refcount == 0 && fb2.refcount == 2 && fb3.refcount == 2);
-
+    assert(drop_now[0] == NULL && drop_now[1] == NULL);
+    assert(fb1.refcount == 1 && fb2.refcount == 1 && fb4.refcount == 1);
     nv_rs_crtc_retire_scanout_fb(&dev.crtcs[0], &tag2);
-    assert(fb2.refcount == 2); /* tag2 did NOT drop tag3's retired fb2 */
-    nv_rs_crtc_retire_scanout_fb(&dev.crtcs[0], &tag3);
-    assert(fb2.refcount == 1 && fb3.refcount == 2);
+    assert(fb1.refcount == 1 && fb2.refcount == 0 && fb4.refcount == 0);
 
-    /* 5. Teardown/detach releases remaining live scanout reference cleanly. */
+    /* 4. Overlapping commit tag4 swaps fb3->fb5 BEFORE tag3 runs retire: tag4 drops
+     * already-flipped fb1 via drop_now, and stale tag3 retire must NOT drop fb3 early. */
+    mutex_lock(&dev.crtcs[0].cursor_lock);
+    nv_rs_crtc_swap_scanout_fb_locked(&dev.crtcs[0], &fb3, &tag3, drop_now);
+    mutex_unlock(&dev.crtcs[0].cursor_lock);
+    assert(drop_now[0] == NULL && drop_now[1] == NULL && fb1.refcount == 1 && fb3.refcount == 2);
+
+    mutex_lock(&dev.crtcs[0].cursor_lock);
+    nv_rs_crtc_swap_scanout_fb_locked(&dev.crtcs[0], &fb5, &tag4, drop_now);
+    mutex_unlock(&dev.crtcs[0].cursor_lock);
+    assert(drop_now[0] == &fb1 && drop_now[1] == NULL);
+    drm_framebuffer_put(drop_now[0]);
+    assert(fb1.refcount == 0 && fb3.refcount == 2 && fb5.refcount == 2);
+
+    nv_rs_crtc_retire_scanout_fb(&dev.crtcs[0], &tag3);
+    assert(fb3.refcount == 2); /* tag3 did NOT drop tag4's retired fb3 */
+    nv_rs_crtc_retire_scanout_fb(&dev.crtcs[0], &tag4);
+    assert(fb3.refcount == 1 && fb5.refcount == 2);
+
+    /* 5. Teardown/detach releases both live and any unconfirmed scanout refs cleanly. */
+    mutex_lock(&dev.crtcs[0].cursor_lock);
+    nv_rs_crtc_pin_unconfirmed_scanout_fb_locked(&dev.crtcs[0], &fb3);
+    mutex_unlock(&dev.crtcs[0].cursor_lock);
+    assert(fb3.refcount == 2 && fb5.refcount == 2);
     nv_rs_drm_release_scanout_fbs(&dev);
-    assert(fb3.refcount == 1 && dev.crtcs[0].hw_scanout_fb == NULL);
+    assert(fb3.refcount == 1 && fb5.refcount == 1 && dev.crtcs[0].hw_scanout_fb == NULL);
+    (void)tag5;
     return 0;
 }
 """
