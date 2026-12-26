@@ -171,7 +171,7 @@ class ModesetHotplugEventTests(unittest.TestCase):
         self.run_case("control-fails")
 
     def test_session_setup_registers_the_event_once_the_subdevice_exists(self) -> None:
-        init = block(self.source, "static void kms_init_rm_display_session(")
+        init = block(self.source, "static bool kms_init_rm_display_session(")
         subdevice = init.index("NV_KMS_H_SUBDEVICE,")
         call = init.index("kms_register_hotplug_event(h_client);")
         self.assertLess(subdevice, call)

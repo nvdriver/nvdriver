@@ -4506,8 +4506,11 @@ mod pm_verify_tests {
         let none = core::ptr::null_mut();
         // SAFETY: the fixture's GPU and `parked` outlive the calls.
         unsafe {
-            assert_eq!(gpu::nv_rs_gpu_pm_runtime_suspend(gpu.raw, false, &parked), 1);
-            assert_eq!(gpu::nv_rs_gpu_pm_runtime_resume(gpu.raw, none), 1);
+            // regkey 1 on a notebook with _PR3 and runtime PM: coarse-grained RTD3
+            assert_eq!(gpu::nv_rs_gpu_pm_rtd3_init(gpu.raw, 1, 200, 0x1300_0000, 1 | 4 | 8) & 0xff, 1);
+            assert_eq!(gpu::nv_rs_gpu_pm_runtime_suspend(gpu.raw, false, &parked, 0), 1);
+            assert_eq!(gpu::nv_rs_gpu_pm_runtime_resume_begin(gpu.raw, none), 1);
+            gpu::nv_rs_gpu_pm_runtime_resume_finish(gpu.raw);
             assert_eq!(latch.attempted(), Some(true));
 
             assert_eq!(gpu::nv_rs_gpu_pm_suspend_begin(gpu.raw, STANDBY, true, none), 1);

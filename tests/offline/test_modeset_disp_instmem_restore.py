@@ -23,14 +23,14 @@ class ModesetDispInstmemRestoreTests(unittest.TestCase):
         self.source = MODESET_C.read_text(encoding="utf-8")
 
     def test_teardown_saves_before_clearing(self) -> None:
-        put_fn = extract_function(self.source, "static void kms_put_device_locked(")
+        put_fn = extract_function(self.source, "static void kms_teardown_device(")
         save_pos = put_fn.find("kms_save_disp_instmem(dev->gpu_id, cfg_before, addr_before)")
         clear_pos = put_fn.find("writel(0U, dev->disp_fe + 0x10010U)")
         self.assertGreater(save_pos, 0, "teardown must keep the pointer it is about to clear")
         self.assertGreater(clear_pos, save_pos, "the pointer is kept before the FE registers are cleared")
 
     def test_session_restores_before_any_rm_display_object(self) -> None:
-        init_fn = extract_function(self.source, "static void kms_init_rm_display_session(")
+        init_fn = extract_function(self.source, "static bool kms_init_rm_display_session(")
         restore_pos = init_fn.find("kms_restore_disp_instmem(dev);")
         core_alloc_pos = init_fn.find("dev->caps.core_channel_class,\n\t\t\t\t\t\t&ch_p")
         root_client_pos = init_fn.find("Root client (NV01_ROOT_CLIENT")
@@ -52,9 +52,9 @@ class ModesetDispInstmemRestoreTests(unittest.TestCase):
         self.assertIn("if (cfg == 0U)\n\t\treturn;", fn)
 
     def test_teardown_clears_fe_after_rm_free_and_before_dma_free(self) -> None:
-        put_fn = extract_function(self.source, "static void kms_put_device_locked(")
+        put_fn = extract_function(self.source, "static void kms_teardown_device(")
         detach_pos = put_fn.find("nv_rs_modeset_gsp_detach_pushbuf(")
-        rm_free_pos = put_fn.find("kms_rm_free_status(h_client, 0, h_client)")
+        rm_free_pos = put_fn.find("kms_rm_free_client(h_client, ")
         save_pos = put_fn.find("kms_save_disp_instmem(dev->gpu_id, cfg_before, addr_before)")
         clear_pos = put_fn.find("writel(0U, dev->disp_fe + 0x10010U)")
         dma_free_pos = put_fn.find("nv_rs_modeset_dma_free(&dev->core_pb)")

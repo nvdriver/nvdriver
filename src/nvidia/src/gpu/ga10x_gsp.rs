@@ -9671,6 +9671,28 @@ mod tests {
         );
     }
 
+    /// A client that dies without RM_FREE may leave a lent context-buffer chunk empty. It counts as client video
+    /// memory, so a chunk not given back on close would keep an idle GPU out of runtime suspend.
+    #[test]
+    fn file_close_takes_empty_lent_chunks_back() {
+        let node = include_str!("../../kernel/rmapi_node.rs");
+        assert_glue_order(
+            glue_fn(node, "fn nv_rs_rmapi_close("),
+            [
+                "crate::gsp_route::close(",
+                "reconcile_gsp_clients(",
+                "rusd_reconcile(",
+                "spill_after_free(",
+            ],
+            3,
+        );
+        assert_glue_order(
+            glue_fn(node, "fn nv_rs_rmapi_gpu_release("),
+            ["if freed > 0 {", "sync_gpu(", "spill_after_free("],
+            2,
+        );
+    }
+
     /// PM suspend (system, hibernate, runtime) ends the `Ga10xGpu`, then forgets the heap
     /// zero under the same node lock, so the resume boot zeros the heap again. Another OS
     /// or a D3cold may have changed VRAM in between.
@@ -9887,29 +9909,44 @@ mod tests {
     }
 
     /// A runtime suspend also forgets the heap zero, so each runtime resume would zero the
-    /// whole client heap again (~95 GiB on GB202). That is free only while runtime PM never
-    /// fires: the PCI core forbids it at enumeration and probe keeps the usage count
-    /// `local_pci_probe` took, since every `pm_runtime_put_noidle` balances a get in
-    /// `nv_rs_pci_power_get`. Enabling RTD3 must first make the runtime path keep the zero
+    /// whole client heap again (~95 GiB on GB202). That is free only while runtime PM never fires:
+    /// probe keeps the usage count `local_pci_probe` took unless a module parameter opts in
+    /// (`rtd3_arm_policy`). Enabling RTD3 by default must first make the runtime path keep the zero
     /// when VRAM stays powered (D3hot), or measure the re-zero per resume.
     ///
     /// Every `.c`, `.h` and `.rs` under `kernel-open/` and `src/nvidia/kernel/` is scanned.
-    /// The only allowed calls are the balanced pairs in `ALLOWED`. The GV11B platform
+    /// The only allowed calls are the ones in `ALLOWED`: RTD3 setup and teardown in
+    /// `pci_driver.c`, and puts that balance a get (open, hwmon poll, power reference). The GV11B platform
     /// driver's `pm_runtime_put_sync` (its test stub and the unbind put of probe's
     /// `pm_runtime_resume_and_get`) is a platform device, not the PCI runtime suspend.
     #[test]
     fn runtime_pm_stays_off_while_runtime_suspend_forgets_heap_zero() {
-        const CALLS: [&str; 10] = [
-            "pm_runtime_allow(",
-            "pm_runtime_put(",
-            "pm_runtime_put_sync(",
-            "pm_runtime_put_autosuspend(",
-            "pm_runtime_put_sync_autosuspend(",
-            "pm_runtime_use_autosuspend(",
-            "pm_runtime_set_autosuspend_delay(",
-            "pm_runtime_idle(",
-            "pm_runtime_mark_last_busy(",
-            "pm_runtime_put_noidle(",
+        // Counted per identifier token, so `__pm_runtime_idle` is not `pm_runtime_idle`.
+        const COUNTED: [&str; 24] = [
+            "pm_runtime_dont_use_autosuspend",
+            "__pm_runtime_use_autosuspend",
+            "pm_generic_runtime_suspend",
+            "__pm_runtime_suspend",
+            "__pm_runtime_idle",
+            "__pm_runtime_put_autosuspend",
+            "pm_runtime_suspend",
+            "pm_runtime_put_sync_suspend",
+            "pm_runtime_autosuspend",
+            "pm_schedule_suspend",
+            "pm_request_idle",
+            "pm_runtime_force_suspend",
+            "pm_runtime_allow",
+            "pm_runtime_put",
+            "pm_runtime_put_sync",
+            "pm_runtime_put_autosuspend",
+            "pm_runtime_put_sync_autosuspend",
+            "pm_runtime_use_autosuspend",
+            "pm_runtime_set_autosuspend_delay",
+            "pm_runtime_idle",
+            "pm_runtime_mark_last_busy",
+            "pm_runtime_put_noidle",
+            "nv_rs_pci_power_put",
+            "pm_request_autosuspend",
         ];
         // Verify opt-in RTD3 remains disabled by default so unopted GPUs (e.g. GB202)
         // never re-zero the client heap on idle runtime suspend.
@@ -9918,114 +9955,179 @@ mod tests {
                 .join("../../kernel-open/nvidia/pci_driver.c"),
         )
         .unwrap();
-        assert!(
-            pci_driver_src.contains("static bool rtd3_enable = false;"),
-            "rtd3_enable must remain opt-in (default false) while runtime suspend forgets heap zero"
-        );
-        // The guard needs the opt-in, and probe lets the GPU suspend only behind the guard.
-        let guard = c_code(glue_fn(
-            &pci_driver_src,
-            "static inline bool nv_rs_rtd3_active(",
-        ));
-        assert!(
-            guard.contains("return rtd3_enable && rtd3_delay_ms <= (unsigned int)INT_MAX;"),
-            "nv_rs_rtd3_active() must require rtd3_enable"
-        );
-        let probe = c_code(glue_fn(&pci_driver_src, "static int nv_rs_probe("));
-        let (before, rest) = probe
-            .split_once("\n    if (nv_rs_rtd3_active()) {\n")
+        for default in [
+            "static bool rtd3_enable = false;",
+            "static unsigned int dynamic_power_management = 3;",
+            "#define NV_RS_RTD3_DEFAULT_RULE 0\n",
+        ] {
+            assert!(
+                pci_driver_src.contains(default),
+                "RTD3 must remain opt-in while runtime suspend forgets heap zero: {default}"
+            );
+        }
+        // Only a mode from the policy (`rtd3_arm_policy`, which has its own table test) lets the GPU
+        // suspend, and probe takes it before the nodes appear and applies it last.
+        let decide = c_code(glue_fn(&pci_driver_src, "static int nv_rs_rtd3_init("));
+        assert!(decide.contains("if (rtd3_enable) {\n        platform |= 16u;"));
+        assert!(decide.contains("rtd3_delay_ms > (unsigned int)INT_MAX"));
+        let enable = c_code(glue_fn(&pci_driver_src, "static void nv_rs_rtd3_enable("));
+        let (before, armed) = enable
+            .split_once("\n    if ((config & 0xff) == 0)\n        return;\n")
             .unwrap();
-        let (enabled, after) = rest.split_once("\n    }").unwrap();
+        let probe = c_code(glue_fn(&pci_driver_src, "static int nv_rs_probe("));
         for call in [
             "pm_runtime_set_autosuspend_delay(",
             "pm_runtime_use_autosuspend(",
             "pm_runtime_allow(",
             "pm_runtime_put_autosuspend(",
-            "nv_rs_rmapi_set_rtd3_enabled(",
         ] {
+            assert!(armed.contains(call), "{call} is not called with RTD3 on");
             assert!(
-                enabled.contains(call),
-                "probe does not call {call} with RTD3 on"
-            );
-            assert!(
-                !before.contains(call) && !after.contains(call),
+                !before.contains(call) && !probe.contains(call),
                 "probe calls {call} with RTD3 off"
             );
         }
-        const ALLOWED: [(&str, &str, usize); 12] = [
+        assert_glue_order(
+            &probe,
+            [
+                "rtd3_config = nv_rs_rtd3_init(",
+                "nv_rs_rmapi_node_gpu_add_owned(",
+                "nv_rs_hwmon_register(",
+                "nv_rs_rtd3_enable(pdev, owner, rtd3_config);",
+                "return 0;",
+            ],
+            1,
+        );
+        const ALLOWED: [(&str, &str, usize); 19] = [
+            // RTD3 teardown, after it took probe's usage reference back.
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_dont_use_autosuspend",
+                1,
+            ),
+            // A passive poll drops its reference with the put_autosuspend flags but without
+            // renewing last_busy (pm_runtime_put_autosuspend marks it from 6.17).
+            (
+                "kernel-open/nvidia/hwmon_adapter.c",
+                "__pm_runtime_suspend",
+                1,
+            ),
+            ("kernel-open/nvidia/pci_driver.c", "pm_runtime_allow", 1),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_mark_last_busy",
+                5,
+            ),
             (
                 // `release_retained_store`, balancing its own pm_runtime_resume_and_get on a GPU without a driver.
                 "kernel-open/nvidia/pci_driver.c",
-                "pm_runtime_put_noidle(",
+                "pm_runtime_put_noidle",
+                1,
+            ),
+            (
+                // RTD3 setup, once the policy armed the GPU; the restart worker and the sleep notifier, each after its
+                // own get in `nv_rs_pm_hold_runtime`.
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_put_autosuspend",
+                3,
+            ),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_set_autosuspend_delay",
+                1,
+            ),
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_runtime_use_autosuspend",
                 1,
             ),
             (
                 "kernel-open/nvidia/pci_adapter.c",
-                "pm_runtime_put_noidle(",
+                "pm_runtime_put_noidle",
                 2,
             ),
             (
-                // Opt-in RTD3 helper; probe only drops its initial usage ref when rtd3_enable=1.
+                // Opt-in RTD3 helper; probe only drops its initial usage ref when the GPU is armed.
                 "kernel-open/nvidia/pci_adapter.c",
-                "pm_runtime_mark_last_busy(",
+                "pm_runtime_mark_last_busy",
                 1,
             ),
             (
                 "kernel-open/nvidia/pci_adapter.c",
-                "pm_runtime_put_autosuspend(",
-                1,
-            ),
-            (
-                // Guarded by `nv_rs_rtd3_active()` (default false) in nv_rs_probe.
-                "kernel-open/nvidia/pci_driver.c",
-                "pm_runtime_set_autosuspend_delay(",
-                1,
-            ),
-            (
-                "kernel-open/nvidia/pci_driver.c",
-                "pm_runtime_use_autosuspend(",
-                1,
-            ),
-            (
-                "kernel-open/nvidia/pci_driver.c",
-                "pm_runtime_mark_last_busy(",
-                1,
-            ),
-            ("kernel-open/nvidia/pci_driver.c", "pm_runtime_allow(", 1),
-            (
-                "kernel-open/nvidia/pci_driver.c",
-                "pm_runtime_put_autosuspend(",
+                "pm_runtime_put_autosuspend",
                 1,
             ),
             (
                 "kernel-open/nvidia/platform_driver.c",
-                "pm_runtime_put_sync(",
+                "pm_runtime_put_sync",
                 2,
             ),
+            // The AER resume, whose worker stop dropped its power reference without an idle request.
+            (
+                "kernel-open/nvidia/pci_driver.c",
+                "pm_request_autosuspend",
+                1,
+            ),
+            // Seven exits of the owner's start path, each after its own get.
+            ("kernel-open/nvidia/gpu_owner.c", "nv_rs_pci_power_put", 7),
+            // Definition, a failed and a retired hold; the prototype; the FFI line and `PowerReference::drop`.
+            ("kernel-open/nvidia/pci_adapter.c", "nv_rs_pci_power_put", 3),
+            ("kernel-open/nvidia/pci_adapter.h", "nv_rs_pci_power_put", 1),
+            ("src/nvidia/kernel/gpu.rs", "nv_rs_pci_power_put", 2),
             (
                 // Child `"hdaudio"` codec devices of the function-1 HDA sibling,
                 // never the GPU PCI function, balancing pm_runtime_resume_and_get around ELD writes.
                 "kernel-open/nvidia/modeset_iface_exports.c",
-                "pm_runtime_put_autosuspend(",
+                "pm_runtime_put_autosuspend",
                 1,
             ),
             (
                 // Function-1 sibling HDA audio controller (PCI_CLASS_MULTIMEDIA_HD_AUDIO),
                 // never the GPU PCI function, balancing pm_runtime_resume_and_get around ELD writes.
                 "kernel-open/nvidia-modeset/nvidia_rs_modeset.c",
-                "pm_runtime_put_autosuspend(",
+                "pm_runtime_put_autosuspend",
                 1,
             ),
+        ];
+        // Calls that only take a reference, resume, query or change state while runtime PM is off.
+        const SAFE: [&str; 24] = [
+            "pm_runtime_get",
+            "pm_runtime_get_sync",
+            "pm_runtime_get_noresume",
+            "pm_runtime_get_if_active",
+            "pm_runtime_get_if_in_use",
+            "pm_runtime_resume",
+            "pm_runtime_resume_and_get",
+            "__pm_runtime_resume",
+            "pm_runtime_enable",
+            "pm_runtime_disable",
+            "__pm_runtime_disable",
+            "pm_runtime_forbid",
+            "pm_runtime_barrier",
+            "pm_runtime_set_active",
+            "pm_runtime_set_suspended",
+            "__pm_runtime_set_status",
+            "pm_runtime_status_suspended",
+            "pm_runtime_enabled",
+            // pci_adapter.c's own runtime-PM error-worker state, not kernel calls.
+            "pm_runtime_err_work",
+            "pm_runtime_err_lock",
+            "pm_runtime_err_stopping",
+            "pm_runtime_err_seq",
+            "pm_runtime_err_done_seq",
+            "pm_runtime_err_can_retry",
         ];
         fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     walk(&path, out);
-                } else if matches!(
-                    path.extension().and_then(|e| e.to_str()),
-                    Some("c" | "h" | "rs")
-                ) {
+                } else if !path.to_string_lossy().ends_with(".mod.c")
+                    && matches!(
+                        path.extension().and_then(|e| e.to_str()),
+                        Some("c" | "h" | "rs")
+                    )
+                {
                     out.push(path);
                 }
             }
@@ -10044,14 +10146,54 @@ mod tests {
                 .unwrap()
                 .replace('\\', "/");
             let bytes = std::fs::read(path).unwrap();
+            // Raw text, comments and strings included, and counts are exact: a comment that names a
+            // counted identifier fails the test, so comments name these helpers in words.
             let text = std::string::String::from_utf8_lossy(&bytes);
-            for call in CALLS {
-                let n = text.matches(call).count();
+            // Deny by default: every runtime-PM identifier, whether called, passed as a value or named
+            // in a guard (`scoped_guard (pm_runtime_active, dev)`), is either counted (each occurrence,
+            // comment mentions included) or known not to drop the usage count.
+            let b = text.as_bytes();
+            let ident = |c: u8| c == b'_' || c.is_ascii_alphanumeric();
+            let mut counts = std::collections::BTreeMap::new();
+            let mut i = 0;
+            while i < b.len() {
+                if !ident(b[i]) || (i > 0 && ident(b[i - 1])) {
+                    i += 1;
+                    continue;
+                }
+                let mut j = i;
+                while j < b.len() && ident(b[j]) {
+                    j += 1;
+                }
+                let name = &text[i..j];
+                if COUNTED.contains(&name) {
+                    *counts.entry(name).or_insert(0usize) += 1;
+                } else {
+                    let api = [
+                        "pm_runtime_",
+                        "__pm_runtime_",
+                        "pm_request_",
+                        "pm_schedule_",
+                        "pm_generic_runtime_",
+                        "devm_pm_runtime_",
+                        "PM_RUNTIME_",
+                    ]
+                    .iter()
+                    .any(|p| name.starts_with(p));
+                    assert!(
+                        !api || SAFE.contains(&name),
+                        "{rel} names {name}, which is neither counted nor known not to drop the usage count"
+                    );
+                }
+                i = j;
+            }
+            for name in COUNTED {
+                let n = counts.get(name).copied().unwrap_or(0);
                 let allowed = ALLOWED
                     .iter()
-                    .find(|(f, c, _)| *f == rel && *c == call)
+                    .find(|(f, c, _)| *f == rel && *c == name)
                     .map_or(0, |a| a.2);
-                assert_eq!(n, allowed, "{rel} calls {call} {n} times");
+                assert_eq!(n, allowed, "{rel} names {name} {n} times");
                 if allowed != 0 {
                     seen += 1;
                 }
@@ -10066,6 +10208,66 @@ mod tests {
         assert!(power.contains("pm_runtime_put_noidle(dev);"));
         let put = glue_fn(adapter, "void nv_rs_pci_power_put(");
         assert!(put.contains("pm_runtime_put_noidle(&p->pdev->dev);"));
+        let aer = include_str!("../../../../kernel-open/nvidia/pci_driver.c")
+            .split_once("static void nv_rs_aer_resume(")
+            .unwrap()
+            .1;
+        assert_glue_order(
+            aer,
+            [
+                "nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000)",
+                "nv_rs_gpu_owner_set_aer_recovering(owner, false);",
+                "pm_request_autosuspend(&pdev->dev);",
+                "PCIe AER resume complete",
+            ],
+            2,
+        );
+        // The worker boots inside its power reference, and that boot parks before it returns.
+        let worker = include_str!("../../kernel/adapter_start.rs")
+            .split_once("lease.with_open_power(|| {")
+            .unwrap()
+            .1;
+        let held = worker.split_once("\n            })").unwrap().0;
+        assert!(held.contains("return crate::gsp_bringup::boot_gsp_rm("));
+        let first_boot = glue_fn(include_str!("../../kernel/ga10x.rs"), "fn open_vbios(pci");
+        assert!(first_boot
+            .contains("if get(gpu_id).is_none() {\n        return boot(pci, gpu_id);\n    }"));
+        let open = glue_fn(
+            include_str!("../../kernel/ga10x.rs"),
+            "pub(crate) fn open(pci",
+        );
+        assert_glue_order(
+            open,
+            [
+                "open_vbios(pci, gpu_id)?;",
+                "nv_rs_runtime_park(pci)",
+                "end(gpu_id, false)",
+            ],
+            1,
+        );
+        let power = glue_fn(
+            include_str!("../../kernel/gpu.rs"),
+            "fn with_open_power<R>(",
+        );
+        assert_glue_order(
+            power,
+            ["let _power = PowerReference::acquire(", "Ok(body())"],
+            0,
+        );
+        // Second refusal: the worker's `GpuLease` counts as an active reference.
+        let suspend = glue_fn(
+            include_str!("../../kernel/gpu.rs"),
+            "pub fn runtime_suspend(",
+        );
+        assert_glue_order(
+            suspend,
+            [
+                "if active_refs > 1 {",
+                "return Err(-11)",
+                "cur | PM_FLAG_RUNTIME_SUSPENDED",
+            ],
+            1,
+        );
         let modeset = include_str!("../../../../kernel-open/nvidia-modeset/nvidia_rs_modeset.c");
         let eld = glue_fn(modeset, "static u32 kms_set_eld_audio_caps_gsp(");
         assert!(eld.contains("pm_runtime_resume_and_get(&hda_pdev->dev)"));

@@ -2035,26 +2035,38 @@ Existing entries keep their original numbers.
 - **Code**: `gsp_route::fail_channels`, `ga10x_objects::write_notifier_slot`, `Ga10xGpu::quarantine_skipped_teardown`.
 - **Status**: Open.
 
-### SD-83: runtime D3 is opt-in and works only while no client has the GPU open
+### SD-83: runtime D3 is opt-in by default and works only while no client has the GPU open
 
-- **Stock**: `NVreg_DynamicPowerManagement` defaults to 3: the GPU powers down after a period of inactivity on Ampere or
-  later notebooks (mode 2, fine-grained), and never elsewhere. Mode 1 (coarse-grained) powers it down while it is not
-  initialized (580.178.04 `nv-reg.h:617-638`, `:969`). In mode 2 clients stay open: their video memory is kept in
+- **Stock**: `NVreg_DynamicPowerManagement` defaults to 3: the GPU powers down after a period of inactivity (mode 2,
+  fine-grained) on Ampere (GA102) or later in a system with a notebook chassis or a battery, and never elsewhere
+  (`reports/ga10x-pr1023-review-rea/README.md`, "Default mode"). Every mode needs `_PR3`. Mode 1 (coarse-grained)
+  powers it down while it is not initialized (580.178.04 `nv-reg.h:617-638`, `:969`). In mode 2 clients stay open: their video memory is kept in
   self-refresh or saved to system memory (`nv-reg.h:640-654`).
-- **nvdriver**: `rtd3_enable=1` (default 0) allows runtime PM at probe, with an autosuspend delay of `rtd3_delay_ms`
-  (default 500). Every open of a device node, kernel open and exported dma-buf keeps the GPU in D0, so it suspends only
-  without a client, as stock's mode 1, and `power` reports `Enabled (coarse-grained)` as stock does for that mode
-  (`dynamic-power.c:2779-2786`). The suspend stops the runtime worker and, as stock, leaves the choice of D3cold or
+- **nvdriver**: the parameter works, with these differences:
+  - 3 (default) arms nothing and runs no ACPI method, also where stock's rule would arm the GPU, unless
+    `rtd3_enable=1`.
+  - 1 and 2 arm a GPU of a system with `_PR3` and wait for `power/control=auto`, as stock, but 2 acts as 1.
+  - `rtd3_enable=1` (default 0, not a stock parameter) arms every chip in modes 1 to 3, without `_PR3` too, and allows
+    runtime PM at probe. Mode 0 still wins, and a GPU the driver never boots (diagnostic only) is never armed.
+  - A GPU whose HDMI/DP audio function (function 1) cannot be linked to it is not armed in any mode, so audio cannot
+    lose the GPU's power. Only a kernel log warning gives the reason; `power` reports `Disabled by default` in
+    mode 3 and `Not supported` in modes 1 and 2.
+  - The autosuspend delay is `rtd3_delay_ms` (default 500) in all modes.
+
+  Every open of a device node, kernel open and exported dma-buf keeps the GPU in D0, so it suspends only without a
+  client, as stock's mode 1, and `power` reports `Enabled (coarse-grained)` as stock does for that mode
+  (`dynamic-power.c:2779-2786`). Client video memory still in use refuses the suspend at any size, also below
+  `NVreg_DynamicPowerManagementVideoMemoryThreshold`, where stock saves it to system memory. The suspend stops the runtime worker and, as stock, leaves the choice of D3cold or
   D3hot to the PCI core. A GV100 that was opened stays in D0: its parked runtime worker holds the operation lock that
-  the suspend needs. `NVreg_DynamicPowerManagement` has no effect.
+  the suspend needs.
 - **Why**: a runtime suspend forgets that the client heap is zeroed, so each resume zeroes all of it again (~95 GiB on
   GB202). That is too much to do by default, and mode 2 needs a video memory save or self-refresh that is not wired.
-- **Stock's likely reason**: guess: an idle notebook GPU costs battery life, and applications such as a compositor keep
+- **Stock's likely reason**: guess: an idle GPU in a notebook costs battery life, and applications such as a compositor keep
   the GPU open for the whole session.
-- **Suspect it when**: a GPU stays in D0 at idle (`rtd3_enable` is 0, a program still has it open, or it is a GV100), or
-  the first open after an idle time is slow with `rtd3_enable=1`.
-- **Code**: `rtd3_enable` and `nv_rs_probe` in `kernel-open/nvidia/pci_driver.c` (comment `stock divergence SD-83`),
-  `nv_rs_pci_pm_hold_acquire` in `pci_adapter.c`.
+- **Suspect it when**: a GPU stays in D0 at idle (`rtd3_enable` is 0 in mode 3, a program still has it open, its
+  audio function could not be linked, or it is a GV100), or the first open after an idle time is slow with runtime D3 on.
+- **Code**: `rtd3_arm_policy` in `src/nvidia/src/gpu/rtd3_pm.rs`, `nv_rs_rtd3_init` and `nv_rs_rtd3_enable` in
+  `kernel-open/nvidia/pci_driver.c` (comment `stock divergence SD-83`), `nv_rs_pci_pm_hold_acquire` in `pci_adapter.c`.
 - **Status**: Open.
 
 ## DisplayPort link training
@@ -2189,6 +2201,8 @@ Existing entries keep their original numbers.
   none (still requiring pinned `rm_open` + `deviceInstance == 0` if `kms_open_device` attaches to RM), and
   `kms_device_perm_rm_inst` via `kms_find_device_instance_strict` on a clientless software KMS device that never
   attached to RM (on either single- or multi-GPU hosts).
+  The instance decides whether a device may grant or revoke; the grants themselves are stored under the device's
+  attachment index (`table_index`), so a GPU attached in place of a removed one does not inherit them.
 - **Why:** headless, virtual-display, and offline unit-test fixtures exercise `NVKMS_IOCTL_ALLOC_DEVICE` and DRM
   permission grants without an attached RM session answering `0x00000205`, while `ALLOC_DEVICE` opens on multi-GPU hosts
   (and nonzero sole-GPU requests), out-of-range RM replies, and all RM-attached KMS devices fail closed rather than
@@ -2903,7 +2917,7 @@ Existing entries keep their original numbers.
 - **nvdriver:** before a GR, 2D, inline-to-memory or media object, `rmapi_node::spill_top_up` lends the fixed
   kernel-side area 32 MiB, 2 MiB-aligned chunks of the client heap (at most 8, owned by internal client `KERNEL_SPILL`;
   above the BAR1 window when there is a free chunk there, else anywhere in the heap)
-  until two context sets would be placed. After such an object or a free (`spill_after_free`) it gives an empty chunk back
+  until two context sets would be placed. After such an object, a free or a file close (`spill_after_free`) it gives an empty chunk back
   once the area alone would place four; every chunk goes back when the session ends with GSP-RM confirmed stopped
   (`on_ga10x_dma_quiesced`: suspend, a runtime park) or with the GPU.
   `Ga10xMem::alloc_ctx` puts GR and falcon context buffers in a lent chunk first, and in the area only while it keeps

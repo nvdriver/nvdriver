@@ -97,6 +97,7 @@ struct list_head {
 static inline void INIT_LIST_HEAD(struct list_head *l) { l->next = l; l->prev = l; }
 struct completion { bool done; };
 static inline void init_completion(struct completion *c) { c->done = false; }
+static inline void complete_all(struct completion *c) { c->done = true; }
 typedef struct { bool inited; } wait_queue_head_t;
 static inline void init_waitqueue_head(wait_queue_head_t *wq) { wq->inited = true; }
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
@@ -146,13 +147,19 @@ static int iterate_fd(struct files_struct *files, unsigned n,
 struct bus_type { int id; };
 static struct bus_type pci_bus_type = { 1 };
 struct device { struct bus_type *bus; };
-struct pci_dev { struct device dev; int refs; };
+struct pci_dev { struct device dev; int refs; unsigned short vendor; unsigned int class; };
+#define PCI_VENDOR_ID_NVIDIA 0x10de
+#define PCI_BASE_CLASS_DISPLAY 0x03
 struct platform_device { struct device dev; bool unregistered; };
 static inline struct pci_dev *to_pci_dev(struct device *d) {
     return container_of(d, struct pci_dev, dev);
 }
 static inline struct pci_dev *pci_dev_get(struct pci_dev *p) { if (p) p->refs++; return p; }
 static inline void pci_dev_put(struct pci_dev *p) { if (p) p->refs--; }
+#define PCI_DEVFN(s, f) (((s) << 3) | (f))
+/* Reached only when a KMS open fails with modeset=0; these cases never fail one. */
+static inline struct pci_dev *pci_get_domain_bus_and_slot(int d, unsigned b, unsigned devfn)
+{ (void)d; (void)b; (void)devfn; return NULL; }
 static inline struct platform_device *platform_device_register_simple(
     const char *name, int id, const void *res, unsigned int num) {
     (void)name; (void)id; (void)res; (void)num;
@@ -235,15 +242,21 @@ static void record_set_master(u32 gpu_id, u32 pid, u64 start_time) {
 
 static struct pci_dev g_live_pdev = { .dev = { .bus = &pci_bus_type }, .refs = 1 };
 static bool g_next_open_is_live = false;
+static int g_open_rc, g_caps_rc, g_alloc_rc, g_setup_rc, g_kms_opens;
 
 static int stub_open_device(u32 gpu_id, void **out_kms) {
     (void)gpu_id;
+    if (g_open_rc)
+        return g_open_rc;
+    g_kms_opens++;
     *out_kms = malloc(8);
     return *out_kms ? 0 : -ENOMEM;
 }
-static void stub_close_device(void *kms) { free(kms); }
+static void stub_close_device(void *kms) { g_kms_opens--; free(kms); }
 static int stub_get_gpu_caps(void *kms, struct nv_rs_kms_gpu_caps *caps) {
     (void)kms;
+    if (g_caps_rc)
+        return g_caps_rc;
     memset(caps, 0, sizeof(*caps));
     if (g_next_open_is_live) {
         caps->os_device_ptr = (u64)(uintptr_t)&g_live_pdev.dev;
@@ -254,6 +267,7 @@ static int stub_get_gpu_caps(void *kms, struct nv_rs_kms_gpu_caps *caps) {
 
 struct nv_kms_ops {
     int (*open_device)(u32 gpu_id, void **out);
+    int (*open_unbound_device)(u32 gpu_id, void **out);
     void (*close_device)(void *kms);
     int (*get_gpu_caps)(void *kms, struct nv_rs_kms_gpu_caps *caps);
     void (*set_drm_master)(u32 gpu_id, u32 pid, u64 start_time);
@@ -261,6 +275,7 @@ struct nv_kms_ops {
 };
 static struct nv_kms_ops nv_kms = {
     .open_device = stub_open_device,
+    .open_unbound_device = stub_open_device,
     .close_device = stub_close_device,
     .get_gpu_caps = stub_get_gpu_caps,
     .set_drm_master = record_set_master,
@@ -293,6 +308,8 @@ static struct drm_driver nv_rs_drm_driver = {
 
 static struct drm_device *drm_dev_alloc(const struct drm_driver *drv, struct device *parent) {
     (void)parent;
+    if (g_alloc_rc)
+        return (struct drm_device *)(intptr_t)g_alloc_rc;
     struct drm_device *d = calloc(1, sizeof(*d));
     if (!d)
         return (struct drm_device *)(intptr_t)-ENOMEM;
@@ -333,7 +350,7 @@ static int drm_atomic_helper_commit(struct drm_device *d, nv_rs_drm_atomic_state
 static void drm_kms_helper_poll_fini(struct drm_device *d) { (void)d; }
 static void drm_mode_config_cleanup(struct drm_device *d) { (void)d; }
 static u32 g_connectors = 1, g_firmware_fb_removed;
-static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev) { nv_dev->num_connectors = g_connectors; return 0; }
+static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev) { nv_dev->num_connectors = g_connectors; return g_setup_rc; }
 static void nv_rs_drm_remove_conflicting_fb(struct pci_dev *pdev) { (void)pdev; g_firmware_fb_removed++; }
 static void nv_rs_drm_setup_fbdev(struct drm_device *dev) { (void)dev; }
 """
@@ -417,6 +434,56 @@ static void test_placeholder_replacement_clears_master(void) {
     assert(g_events[1].kind == EV_UNPLUG);
 }
 
+/* A live GPU that does not come up leaves the placeholder, its KMS device and its master to their clients. */
+static void test_failed_replacement_keeps_the_placeholder(void) {
+    const u32 GPU_ID = 0x10de0005;
+    int *const failures[] = { &g_open_rc, &g_caps_rc, &g_alloc_rc, &g_setup_rc };
+    const int pdev_refs = g_live_pdev.refs;
+    struct file filp = { .fd_id = 30 };
+    struct drm_file fp = { .filp = &filp };
+    struct files_struct files = { .open_files = { &filp }, .count = 1 };
+    struct nv_rs_drm_device *ph;
+
+    fake_task.files = &files;
+    modeset = true;
+    g_next_open_is_live = false;
+    assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0 && g_kms_opens == 1);
+    ph = find_device(GPU_ID);
+    assert(ph && ph->is_placeholder);
+    nv_rs_drm_master_set(ph->dev, &fp, false);
+    assert(nv_rs_drm_atomic_commit(ph->dev, &commit_state, false) == 0);
+    reset_events();
+    g_firmware_fb_removed = 0;
+
+    for (unsigned i = 0; i <= sizeof(failures) / sizeof(failures[0]); i++) {
+        int want = -EIO;
+
+        g_next_open_is_live = true;
+        if (i < sizeof(failures) / sizeof(failures[0])) {
+            *failures[i] = -EIO;
+        } else { /* the GPU left during the probe: the KMS open finds the placeholder */
+            g_next_open_is_live = false;
+            want = -ENODEV;
+        }
+        assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == want);
+        if (i < sizeof(failures) / sizeof(failures[0]))
+            *failures[i] = 0;
+        assert(find_device(GPU_ID) == ph && ph->kms_dev && !ph->removing && !ph->dev->unplugged);
+        assert(ph->dev->refcount == 1 && ph->active_master_file == &fp);
+        assert(g_event_count == 0 && g_kms_opens == 1 && g_live_pdev.refs == pdev_refs);
+        assert(g_firmware_fb_removed == 0);
+    }
+
+    /* The next probe that works replaces it. */
+    g_next_open_is_live = true;
+    assert(nv_rs_drm_register_gpu(GPU_ID, NULL) == 0 && g_kms_opens == 1 && g_firmware_fb_removed == 1);
+    assert(find_device(GPU_ID) && !find_device(GPU_ID)->is_placeholder);
+    assert(g_event_count == 2 && g_events[0].pid == 0 && g_events[1].kind == EV_UNPLUG);
+    nv_rs_drm_cb_gpu_remove(GPU_ID);
+    assert(!find_device(GPU_ID) && g_kms_opens == 0);
+    modeset = false;
+}
+
 /* A GPU that offers no connector (#2301) must not take the console away from the firmware framebuffer. */
 static void test_firmware_framebuffer_stays_without_connectors(void) {
     const u32 GPU_ID = 0x10de0003;
@@ -496,6 +563,7 @@ static void test_removing_blocks_commit_master_and_master_drop_clears(void) {
 
 int main(void) {
     test_placeholder_replacement_clears_master();
+    test_failed_replacement_keeps_the_placeholder();
     test_removing_blocks_commit_master_and_master_drop_clears();
     test_master_drop_turns_outputs_off();
     test_firmware_framebuffer_stays_without_connectors();
@@ -520,6 +588,7 @@ class TestDrmMasterLifecycle(unittest.TestCase):
                 extract_function(source, "static void nv_rs_drm_release("),
                 extract_function(source, "static void nv_rs_drm_unplug_locked("),
                 "static void nv_rs_drm_destroy_device(struct nv_rs_drm_device *nv_dev);\n",
+                extract_function(source, "static struct pci_dev *nv_rs_drm_gpu_pci_dev("),
                 extract_function(source, "static int nv_rs_drm_register_gpu("),
                 extract_function(source, "static void nv_rs_drm_destroy_device("),
                 extract_function(source, "static void nv_rs_drm_cb_gpu_remove("),

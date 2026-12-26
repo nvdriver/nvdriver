@@ -9361,6 +9361,7 @@ pub extern "C" fn nv_rs_modeset_register_gpu(
     _slot: u8,
     _function: u8,
     _os_device_ptr: *mut core::ffi::c_void,
+    _attachment: u64,
 ) -> bool {
     true
 }
@@ -14010,6 +14011,47 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_uuid(
     }
 }
 
+/// Video memory that clients hold on `gpu_id` (without InfoROM retired pages, which hold no data),
+/// read by RTD3 runtime suspend against the video memory threshold. `0` or `-ENOMEM`.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`; `node` is the RM API state or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_rmapi_video_allocated_bytes(
+    node: *mut Node,
+    gpu_id: u32,
+    out_bytes: *mut u64,
+) -> i32 {
+    unsafe {
+        if !valid(node) || out_bytes.is_null() {
+            return EINVAL;
+        }
+        match (&mut *node).classes.memory.client_video_bytes(gpu_id) {
+            Ok(bytes) => {
+                ptr::write(out_bytes, bytes);
+                0
+            }
+            Err(_) => -12,
+        }
+    }
+}
+
+/// An idle GPU with retired pages may suspend: the count that runtime suspend asks for leaves them out.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn runtime_suspend_count_leaves_out_retired_pages() {
+    let fixture = test_rmapi_node();
+    let gpu_id = add_test_gpu(fixture.node, 92, 0x15f8, 0x1300_00a1);
+    // SAFETY: the test owns this node exclusively.
+    let memory = unsafe { &mut (&mut *fixture.node).classes.memory };
+    memory.set_retired_pfns(gpu_id, &[0x100]).unwrap();
+    assert_eq!(memory.video_allocated_bytes(gpu_id), Ok(0x1000));
+    let mut bytes = u64::MAX;
+    // SAFETY: as above, and `bytes` outlives the call.
+    let result = unsafe { nv_rs_rmapi_video_allocated_bytes(fixture.node, gpu_id, &mut bytes) };
+    assert_eq!((result, bytes), (0, 0));
+}
+
 unsafe fn block<'a>(data: *mut u8, length: usize) -> &'a mut [u8] {
     unsafe {
         if length == 0 {
@@ -14666,8 +14708,9 @@ fn spill_take_back(node: &mut Node, g: &mut crate::ga10x::Ga10xGpu, gpu_id: u32,
     }
 }
 
-/// After a confirmed RM_FREE, which may have emptied a lent chunk: [`spill_take_back`] on every GA10x GPU with chunks
-/// lent, so an idle session does not keep them. The caller holds the RM API node's lock.
+/// After an RM_FREE or a file close, which may have emptied a lent chunk: [`spill_take_back`] on every GA10x GPU with
+/// chunks lent, so an idle session does not keep them. A lent chunk is client-heap memory in use, which also refuses a
+/// runtime suspend (`nv_rs_rmapi_video_allocated_bytes`). The caller holds the RM API node's lock.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn spill_after_free(node: &mut Node) {
     crate::ga10x::each_active(|g| {
@@ -17093,6 +17136,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             // the RUSD objects of the closed clients drop out of what GSP-RM polls, and RUSD's memory sections
             // show what their memory gave back
             crate::gsp_route::rusd_reconcile(&mut *node);
+            spill_after_free(&mut *node);
             crate::gsp_route::rusd_mem_refresh(&mut *node);
             drop(fast_sync_guard);
             #[cfg(not(feature = "host"))]
@@ -17922,6 +17966,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_release(node: *mut Node, minor: u32) ->
             if freed > 0 {
                 crate::gsp_route::sync_gpu(&mut *node, gpu_id);
                 crate::gsp_route::rusd_reconcile(&mut *node);
+                spill_after_free(&mut *node);
                 crate::gsp_route::rusd_mem_refresh(&mut *node);
             }
             freed > 0

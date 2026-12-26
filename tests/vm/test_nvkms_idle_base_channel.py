@@ -37,7 +37,7 @@ static ktime_t ktime_get(void) { return now_us += step_us; } /* each poll "takes
 #define ktime_after(a, b) ((a) > (b))
 struct nv_rs_kms_head_state { bool active, hw_active; };
 struct nv_rs_kms_device { void *disp_bar0; bool hw_channels_ready; u32 num_heads; struct nv_rs_kms_head_state heads[4]; bool win_ready[4]; };
-struct nv_rs_kms_device_slot { u32 handle, rm_device_id; };
+struct nv_rs_kms_device_slot { u32 handle, table_index; };
 struct nv_rs_modeset_file { struct nv_rs_kms_device *dev; bool owner; bool sub_owner; int lock; struct nv_rs_kms_device_slot slot; };
 static int nv_rs_modeset_owner_lock, nv_rs_kms_lock;
 static void usleep_range(int a, int b) { (void)a; (void)b; assert(!nv_rs_kms_lock); if (drain) drain[0] = drain[1]; }
@@ -65,7 +65,7 @@ static u32 *ctrl(struct nv_rs_kms_device *d, u32 head) { return (u32 *)((u8 *)d-
 int main(void) {
     static u8 bar[0x10000 + 4 * 0x1000];
     struct nv_rs_kms_device dev = { .disp_bar0 = bar, .hw_channels_ready = true, .num_heads = 4, .win_ready = { true, true, true, true } };
-    struct nv_rs_modeset_file f = { .dev = &dev, .owner = true, .slot = { .handle = 1, .rm_device_id = 7 } };
+    struct nv_rs_modeset_file f = { .dev = &dev, .owner = true, .slot = { .handle = 1, .table_index = 7 } };
     u32 args[9];
     struct nv_rs_kms_ioctl_params p = { (uintptr_t)args, sizeof(args) };
     long rc;

@@ -463,6 +463,15 @@ impl GpuTable {
             .find(|attached| attached.device_instance == instance)
             .map(|attached| attached.gpu_id)
     }
+    /// Device instance of an attached GPU.
+    pub fn device_instance_of(&self, gpu_id: u32) -> Option<u32> {
+        self.gpus
+            .iter()
+            .flatten()
+            .filter_map(|gpu| gpu.attached)
+            .find(|attached| attached.gpu_id == gpu_id)
+            .map(|attached| attached.device_instance)
+    }
     /// GPU id of the attached GPU with this GPU instance.
     pub fn attached_instance(&self, instance: u32) -> Option<u32> {
         self.gpus
@@ -649,14 +658,6 @@ impl GpuTable {
             .flatten()
             .filter_map(|gpu| gpu.facts.as_ref())
             .any(|f| f.ce == super::gpu::CeState::Invalidated)
-    }
-    /// GPU ID of an attached GPU instance (`device_id` in class `0x80` alloc params).
-    pub fn gpu_id_of_instance(&self, instance: u32) -> Option<u32> {
-        self.gpus
-            .iter()
-            .flatten()
-            .find(|gpu| gpu.attached.is_some_and(|a| a.gpu_instance == instance))
-            .map(|gpu| gpu.card.gpu_id)
     }
     /// GPU instance of an attached GPU.
     pub fn instance_of(&self, gpu_id: u32) -> Option<u32> {

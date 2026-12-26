@@ -90,8 +90,12 @@ static int nv_rs_ga10x_sleep_restore(u32 id, bool powered)
     return error;
 }
 #define device_lock(d) ((void)(d))
+static int runtime_holds, runtime_barriers;
+static void pm_runtime_get_noresume(struct device *d) { (void)d; ++runtime_holds; }
+static void pm_runtime_barrier(struct device *d) { (void)d; assert(runtime_holds == 1); ++runtime_barriers; }
+static void pm_runtime_put_autosuspend(struct device *d) { (void)d; assert(runtime_holds-- == 1); }
 #define device_unlock(d) ((void)(d))
-static bool nv_rs_ga10x_sleep_quiesce(u32 id) { (void)id; ++quiesces; mappings_away = gets_idle; return gets_idle; }
+static bool nv_rs_ga10x_sleep_quiesce(u32 id) { (void)id; assert(runtime_holds == 1); ++quiesces; mappings_away = gets_idle; return gets_idle; }
 static bool nv_rs_ga10x_sleep_end(u32 id) { (void)id; if (!channels_off) mappings_away = false; return !channels_off; }
 static bool nv_rs_gpu_owner_wait_diagnostic_open(struct nv_rs_gpu_owner *o, unsigned int ms)
 { (void)o; assert(ms); return !diagnostic_held; }
@@ -352,6 +356,7 @@ int main(void) {
     /* D3 refused: the programs go on */
     reset(); sleep_save_vram = true; supplied = 0; d3_error = -EIO;
     assert(nv_rs_pmops_suspend(&pdev.dev) == -EIO && !asleep && teardowns == 0 && displays == 0 && !gate_closed);
+    assert(runtime_holds == 0 && runtime_barriers);
     return 0;
 }
 """
@@ -367,7 +372,7 @@ class S2idleKeepGpu(unittest.TestCase):
                 "nv_rs_pmops_prepare", "nv_rs_pm_stays_on", "nv_rs_pm_can_save", "nv_rs_pm_saved",
                 "nv_rs_pm_power_on_saved", "nv_rs_pm_restore_saved", "nv_rs_pm_resume_saved",
                 "nv_rs_pm_restart_later", "nv_rs_pm_resume_last", "nv_rs_pmops_complete", "nv_rs_pm_restart_blocked", "nv_rs_pm_restart_asleep",
-                "nv_rs_pm_restart_one", "nv_rs_pm_quiesce", "nv_rs_pm_system_suspend", "nv_rs_pm_system_resume",
+                "nv_rs_pm_hold_runtime", "nv_rs_pm_restart_one", "nv_rs_pm_quiesce", "nv_rs_pm_system_suspend", "nv_rs_pm_system_resume",
                 "nv_rs_pmops_freeze", "nv_rs_pmops_thaw", "nv_rs_pmops_restore", "nv_rs_pmops_suspend",
                 "nv_rs_pmops_suspend_noirq", "nv_rs_pmops_resume_noirq", "nv_rs_pmops_resume")
         ]

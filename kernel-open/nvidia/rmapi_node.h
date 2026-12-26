@@ -90,6 +90,10 @@ void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci);
 bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci);
 #endif
 bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
+/* Client video-heap bytes on pdev for RTD3; -EAGAIN when the RM API lock is busy. */
+int nv_rs_rmapi_node_vram_used(struct pci_dev *pdev, u64 *out_bytes);
+/* The loaded RTD3 module parameters (pci_driver.c), for /proc/driver/nvidia/params. */
+void nv_rs_rtd3_params(u32 *mode, u32 *vram_threshold_mib);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);
 bool nv_rs_rmapi_dyn_bar1_is_live(u32 gpu_id);
@@ -122,7 +126,6 @@ void nv_rs_rmapi_set_laptop_tgp_status(u32 gpu_id, u8 state, u32 applied_mw, u32
                                        bool rollback_owned);
 void nv_rs_rmapi_set_tensor_fp32_rate(u32 gpu_id, u8 rate);
 void nv_rs_rmapi_set_gcx_support(u32 gpu_id, bool gc6, bool gcoff);
-void nv_rs_rmapi_set_rtd3_enabled(u32 gpu_id, bool enabled);
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code);
 void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d);
 u64 nv_rs_rmapi_os_ctl_fd_owner(s32 descriptor);
@@ -134,9 +137,10 @@ void nv_rs_rmapi_os_put_pid(u64 handle);
 u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle);
 u32 nv_rs_rmapi_os_acquire_cap(u32 expected_minor, s32 fd, u64 *token_out);
 void nv_rs_rmapi_os_release_cap(u64 token);
-/* external_client: the open counts as an external kernel client (nvidia_dev_get without reset_aware). */
-int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client);
-void nv_rs_rmapi_kernel_close_gpu(u32 gpu_id, bool external_client);
+/* external_client: the open counts as an external kernel client (nvidia_dev_get without reset_aware).
+ * The open returns the attachment id to pass to the matching close. */
+int nv_rs_rmapi_kernel_open_gpu(u32 gpu_id, bool external_client, u64 *attachment);
+void nv_rs_rmapi_kernel_close_gpu(u64 attachment, bool external_client);
 void nv_rs_rmapi_pause_user_mappings(u32 gpu_id, bool pause);
 void nv_rs_rmapi_fail_user_mappings(u32 gpu_id);
 int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head);

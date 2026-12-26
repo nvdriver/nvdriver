@@ -16,6 +16,17 @@ cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -I src/nvidia/kernel src
 python3 tools/test_bar_resources.py
 python3 tests/offline/test_rmapi_workqueues.py
 python3 tests/offline/test_rmapi_attach_registers.py
+python3 tests/offline/test_rmapi_kernel_open_pm.py
+python3 tests/offline/test_rtd3_probe_remove_balance.py
+python3 tests/offline/test_rtd3_runtime_suspend.py
+python3 tests/offline/test_rmapi_procfs_power.py
+python3 tests/offline/test_rmapi_retired_file.py
+python3 tests/offline/test_modeset_hotplug_event.py
+RUSTC="$RUSTC" python3 tests/vm/test_modeset_dp_dsc.py
+python3 tests/offline/test_modeset_core_notifier_bind.py
+python3 tests/modeset/test_drm_render_node_without_kms.py
+python3 tests/vm/test_drm_wayland_syncobj.py
+python3 tests/vm/test_nvkms_boot_displays.py
 cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -DCONFIG_VIDEO=1 -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-video"
 "$TASK_OUT/rebar-fixture-video"
 cc -std=c11 -I kernel-open/common -Wall -Wextra -Werror -DNV_RS_HAVE_VIDEO_IS_PRIMARY_DEVICE -I src/nvidia/kernel tests/pci-mock/rebar_fixture.c -o "$TASK_OUT/rebar-fixture-vga"

@@ -23,8 +23,9 @@ unsafe extern "C" {
     fn nv_rs_rm_api_lock();
     fn nv_rs_rm_api_trylock() -> bool;
     fn nv_rs_rm_api_unlock();
-    fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32, external_client: bool) -> i32;
-    fn nv_rs_rmapi_kernel_close_gpu(gpu_id: u32, external_client: bool);
+    fn nv_rs_rmapi_kernel_open_gpu(gpu_id: u32, external_client: bool, attachment: *mut u64) -> i32;
+    fn nv_rs_rmapi_kernel_close_gpu(attachment: u64, external_client: bool);
+    fn nv_rs_modeset_open_refused_log(gpu_id: u32, opens: u32);
     fn nv_rs_rmapi_os_free_pages(token: u64);
 }
 
@@ -594,7 +595,7 @@ pub(crate) unsafe fn register_live_gpu(gpu_id: u32) {
             is_soc_disp: 0,
             os_device_ptr: 0,
         };
-        let _ = reg_mut().register_gpu(info);
+        let _ = reg_mut().register_gpu(info, 0);
     }
 }
 
@@ -606,6 +607,7 @@ pub unsafe extern "C" fn nv_rs_modeset_register_gpu(
     slot: u8,
     function: u8,
     os_device_ptr: *mut core::ffi::c_void,
+    attachment: u64,
 ) -> bool {
     unsafe {
         let info = NvGpuInfo {
@@ -622,8 +624,8 @@ pub unsafe extern "C" fn nv_rs_modeset_register_gpu(
         };
         let (ok, probe_fn) = {
             let _guard = LockGuard::acquire();
-            let existed = reg_mut().gpu_info(gpu_id).is_some();
-            let ok = reg_mut().register_gpu(info);
+            let existed = reg_mut().attachment(gpu_id) == Some(attachment);
+            let ok = reg_mut().register_gpu(info, attachment);
             let probe_fn = if ok && !existed {
                 reg_mut().callbacks().map_or(0, |cb| cb.probe)
             } else {
@@ -1037,20 +1039,41 @@ pub unsafe extern "C" fn nv_rs_modeset_open_gpu_reset_aware(
 ) -> i32 {
     unsafe {
         let external_client = reset_aware == 0;
-        // The registration is taken first: while it is held the GPU is not removed, so the RM API node opened by
-        // address below, and released on failure or at close, belongs to this registration.
+        // The registration is taken first, before the RM API open, which would boot the GPU: while it is held the
+        // GPU is not removed, so the RM API node opened by address below, and released on failure or at close,
+        // belongs to this registration.
         let open_res = {
             let _guard = LockGuard::acquire();
-            reg_mut().open_gpu(gpu_id)
+            reg_mut()
+                .open_gpu(gpu_id)
+                .map(|_| reg_mut().attachment(gpu_id).unwrap_or(0))
+                .map_err(|errno| (errno, reg_mut().close_debt(gpu_id)))
         };
-        if let Err(errno) = open_res {
-            return errno;
-        }
-        let rc = nv_rs_rmapi_kernel_open_gpu(gpu_id, external_client);
+        let expected = match open_res {
+            Ok(expected) => expected,
+            Err((errno, debt)) => {
+                if errno == -16 {
+                    nv_rs_modeset_open_refused_log(gpu_id, debt);
+                } else if errno == -28 {
+                    nv_rs_modeset_open_refused_log(gpu_id, 0);
+                }
+                return errno;
+            }
+        };
+        let mut attachment = 0;
+        let rc = nv_rs_rmapi_kernel_open_gpu(gpu_id, external_client, &mut attachment);
         if rc != 0 {
             let _guard = LockGuard::acquire();
             reg_mut().cancel_open(gpu_id);
             return rc;
+        }
+        // An open whose RM API half landed on another attachment than the registration's (replaced since, or
+        // registered only by the live runtime) is not this registration's.
+        if attachment != expected {
+            nv_rs_rmapi_kernel_close_gpu(attachment, external_client);
+            let _guard = LockGuard::acquire();
+            reg_mut().cancel_open(gpu_id);
+            return -19; // -ENODEV
         }
         0
     }
@@ -1068,15 +1091,32 @@ pub unsafe extern "C" fn nv_rs_modeset_close_gpu_reset_aware(
     reset_aware: u8,
 ) {
     unsafe {
-        let was_open = {
+        let closed = {
             let _guard = LockGuard::acquire();
-            reg_mut().close_gpu(gpu_id).is_ok()
+            reg_mut().close_gpu(gpu_id)
         };
-        if was_open {
-            nv_rs_rmapi_kernel_close_gpu(gpu_id, reset_aware == 0);
-            let _guard = LockGuard::acquire();
-            reg_mut().close_done(gpu_id);
+        if let Ok((attachment, counted)) = closed {
+            nv_rs_rmapi_kernel_close_gpu(attachment, reset_aware == 0);
+            if counted {
+                let _guard = LockGuard::acquire();
+                reg_mut().close_done(gpu_id);
+            }
         }
+    }
+}
+
+/// Whether GSP-RM runs `gpu_id` here. Only then can display channels be allocated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_modeset_gsp_session(gpu_id: u32) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    unsafe {
+        let _node_guard = RmapiNodeLockGuard::acquire();
+        crate::ga10x::get(gpu_id).is_some()
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        false
     }
 }
 
@@ -4184,6 +4224,17 @@ pub unsafe extern "C" fn nv_rs_nvkms_state_rel_file(file_id: u64) {
         (*core::ptr::addr_of_mut!(NVKMS_FIFOS)).release_file(file_id);
         (*core::ptr::addr_of_mut!(NVKMS_SWAP_GROUPS)).release_file(file_id);
         (*core::ptr::addr_of_mut!(NVKMS_DISP_CTRL)).release_file(file_id);
+    }
+}
+
+/// Clears what the state tables hold for a number that no device has, before a GPU gets it.
+/// The caller holds `nv_rs_modeset_owner_lock`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_nvkms_state_reset_gpu(table_index: u32) {
+    unsafe {
+        (*core::ptr::addr_of_mut!(NVKMS_OWNERSHIP)).reset_gpu(table_index);
+        (*core::ptr::addr_of_mut!(NVKMS_PERMS)).reset_gpu(table_index);
+        (*core::ptr::addr_of_mut!(NVKMS_DISP_CTRL)).reset_gpu(table_index);
     }
 }
 

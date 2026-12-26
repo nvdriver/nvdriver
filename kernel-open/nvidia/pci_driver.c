@@ -7,6 +7,12 @@
 #include <linux/list.h>
 #include <linux/pm.h>
 #include <linux/pm_runtime.h>
+#include <linux/device.h>
+#include <linux/dmi.h>
+#include <linux/acpi.h>
+#ifdef CONFIG_X86
+#include <asm/cpufeature.h>
+#endif
 #include <linux/power_supply.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -43,7 +49,9 @@ extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
 extern bool nv_rs_gpu_is_diagnostic_only(const void *storage);
 extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active,
-                                        const bool *worker_parked);
+                                        const bool *worker_parked, u64 used_vram_bytes);
+extern int nv_rs_gpu_pm_rtd3_init(void *storage, u32 regkey, u32 threshold_mb,
+                                  u32 boot42, u32 platform_flags);
 extern int nv_rs_gpu_pm_runtime_resume_begin(void *storage, u32 *out_flags);
 extern void nv_rs_gpu_pm_runtime_resume_finish(void *storage);
 extern int nv_rs_gpu_pm_verify_alive(void *storage);
@@ -72,6 +80,31 @@ extern void nv_rs_modeset_notify_resume(u32 gpu_id);
 #define NV_RS_PM_QUARANTINE_NONE             0u
 #define NV_RS_PM_QUARANTINE_PERMANENT        2u
 #define NV_RS_PM_QUARANTINE_BOOT_IN_PROGRESS 3u
+
+/* NVreg_DynamicPowerManagement (stock nv-reg.h): 0 never, 1 coarse, 2 fine, 3 default.
+ * stock divergence SD-83: 3 arms nothing without rtd3_enable=1, and 2 acts as 1, because a GPU
+ * suspends only while no client has it open. */
+static unsigned int dynamic_power_management = 3;
+module_param(dynamic_power_management, uint, 0400);
+module_param_named(NVreg_DynamicPowerManagement, dynamic_power_management, uint, 0400);
+MODULE_PARM_DESC(dynamic_power_management,
+                 "RTD3 runtime power management: 0 never, also with rtd3_enable=1; 1 or 2 suspends an unused GPU of a system with _PR3 once power/control is auto; 3 default, only with rtd3_enable=1");
+static unsigned int dynamic_power_management_vram_threshold = 200;
+module_param_named(NVreg_DynamicPowerManagementVideoMemoryThreshold,
+                   dynamic_power_management_vram_threshold, uint, 0400);
+MODULE_PARM_DESC(NVreg_DynamicPowerManagementVideoMemoryThreshold,
+                 "RTD3 video memory threshold in MiB (max 1024): client VRAM use above it keeps the GPU in D0; below it too, as this driver cannot save VRAM");
+
+void nv_rs_rtd3_params(u32 *mode, u32 *vram_threshold_mib)
+{
+    *mode = dynamic_power_management;
+    *vram_threshold_mib = dynamic_power_management_vram_threshold;
+}
+
+/* Runtime-PM steps probe took (nv_rs_gpu_owner rtd3_flags); remove undoes exactly these. */
+#define NV_RS_RTD3_PUT        (1u << 0) /* probe's usage reference dropped, autosuspend on */
+#define NV_RS_RTD3_ALLOWED    (1u << 1) /* runtime PM allowed (power/control=auto) */
+#define NV_RS_RTD3_AUDIO_LINK (1u << 2) /* runtime-PM device link from the HDA function */
 #ifdef NV_RS_PCI_TEST_EDU
 static char *pci_target = "";
 #else
@@ -79,13 +112,13 @@ static char *pci_target = "*";
 #endif
 module_param(pci_target, charp, 0400);
 MODULE_PARM_DESC(pci_target, "Explicit BDF (or comma-separated BDF list, or * [default]) for ownership/bring-up; empty acquires no GPUs");
-/* stock divergence SD-83: opt-in, and only while no client has the GPU open. */
+/* stock divergence SD-83: opt-in on every chip. */
 static bool rtd3_enable = false;
 module_param(rtd3_enable, bool, 0444);
-MODULE_PARM_DESC(rtd3_enable, "Opt-in runtime PM (RTD3 / D3cold) autosuspend for mobile dGPUs (default: 0)");
+MODULE_PARM_DESC(rtd3_enable, "Opt-in runtime PM (RTD3 / D3cold) autosuspend, also without ACPI _PR3 (default: 0)");
 static unsigned int rtd3_delay_ms = 500;
 module_param(rtd3_delay_ms, uint, 0444);
-MODULE_PARM_DESC(rtd3_delay_ms, "RTD3 autosuspend idle delay in ms when rtd3_enable=1 (default: 500)");
+MODULE_PARM_DESC(rtd3_delay_ms, "RTD3 autosuspend idle delay in ms (default: 500)");
 
 /* stock divergence SD-170 */
 static int s2idle_keep_gpu;
@@ -95,11 +128,6 @@ MODULE_PARM_DESC(s2idle_keep_gpu, "Leave the GPU powered during suspend-to-idle,
 static bool sleep_save_vram = false;
 module_param(sleep_save_vram, bool, 0644);
 MODULE_PARM_DESC(sleep_save_vram, "Save the video memory and the GSP-RM state of a GPU that a CUDA program uses to system memory during suspend and hibernation, so the program survives (GB20x, 580; experimental; default: 0)");
-
-static inline bool nv_rs_rtd3_active(void)
-{
-    return rtd3_enable && rtd3_delay_ms <= (unsigned int)INT_MAX;
-}
 
 static u32 nv_rs_pdev_gpu_id(struct pci_dev *pdev)
 {
@@ -195,11 +223,224 @@ static bool nv_rs_sriov_teardown_pending(const struct pci_dev *pdev)
 }
 #endif
 
+/* nv_acpi_power_resource_method_present: a _PR3 package referencing a power resource.
+ * Stock also accepts malformed objects it then dereferences; this requires a package. */
+static bool nv_rs_acpi_pr3_present(struct pci_dev *pdev)
+{
+#ifdef CONFIG_ACPI
+    acpi_handle handle;
+    struct acpi_buffer buf = { ACPI_ALLOCATE_BUFFER, NULL };
+    union acpi_object *pkg, *ref;
+    bool present = false;
+
+    if (!pdev)
+        return false;
+    handle = ACPI_HANDLE(&pdev->dev);
+    if (!handle || ACPI_FAILURE(acpi_evaluate_object(handle, "_PR3", NULL, &buf)) ||
+        !buf.pointer)
+        return false;
+    pkg = buf.pointer;
+    if (pkg->type == ACPI_TYPE_PACKAGE && pkg->package.count >= 1) {
+        ref = pkg->package.elements;
+        present = ref->reference.actual_type == ACPI_TYPE_POWER ||
+                  ref->type == ACPI_TYPE_LOCAL_REFERENCE;
+    }
+    kfree(buf.pointer);
+    return present;
+#else
+    return false;
+#endif
+}
+
+/* nv_is_chassis_notebook: SMBIOS chassis Laptop (9) or Notebook (10). */
+static bool nv_rs_chassis_notebook(void)
+{
+    const char *chassis = dmi_get_system_info(DMI_CHASSIS_TYPE);
+    return chassis && (!strcmp(chassis, "9") || !strcmp(chassis, "10"));
+}
+
+#ifdef CONFIG_ACPI
+/* nv_acpi_find_battery_info: whether the battery information names a rechargeable battery. */
+static bool nv_rs_acpi_battery_rechargeable(acpi_handle method, u32 technology)
+{
+    struct acpi_buffer buf = { ACPI_ALLOCATE_BUFFER, NULL };
+    union acpi_object *pkg;
+    bool present;
+
+    if (ACPI_FAILURE(acpi_evaluate_object(method, NULL, NULL, &buf)) || !buf.pointer)
+        return false;
+    pkg = buf.pointer;
+    present = pkg->type == ACPI_TYPE_PACKAGE && pkg->package.count > technology &&
+              pkg->package.elements[technology].type == ACPI_TYPE_INTEGER &&
+              pkg->package.elements[technology].integer.value == 1;
+    kfree(buf.pointer);
+    return present;
+}
+
+/* nv_acpi_find_battery_device: the technology is element 4 of _BIX and element 3 of _BIF. */
+static acpi_status nv_rs_acpi_find_battery(acpi_handle handle, u32 level, void *found, void **ret)
+{
+    acpi_handle method;
+
+    if ((ACPI_SUCCESS(acpi_get_handle(handle, "_BIX", &method)) &&
+         nv_rs_acpi_battery_rechargeable(method, 4)) ||
+        (ACPI_SUCCESS(acpi_get_handle(handle, "_BIF", &method)) &&
+         nv_rs_acpi_battery_rechargeable(method, 3))) {
+        *(bool *)found = true;
+        return AE_CTRL_TERMINATE;
+    }
+    return AE_OK;
+}
+#endif
+
+/* nv_acpi_is_battery_present: any ACPI device with a rechargeable battery, also one whose slot is empty now. */
+static bool nv_rs_battery_present(void)
+{
+    bool found = false;
+
+#ifdef CONFIG_ACPI
+    acpi_walk_namespace(ACPI_TYPE_DEVICE, ACPI_ROOT_OBJECT, ACPI_UINT32_MAX,
+                        nv_rs_acpi_find_battery, NULL, &found, NULL);
+#endif
+    return found;
+}
+
+/* SD-83: whether the default mode follows stock's rule (GA102 or later in a notebook or battery system
+ * with _PR3), which runs ACPI methods. rtd3_arm_policy() ignores its result as well. */
+#define NV_RS_RTD3_DEFAULT_RULE 0
+
+/* Decides once per GPU, at probe, what nv_rs_rtd3_enable() arms (rtd3_arm_policy). Returns the mode
+ * (0 not armed) with bit 8 set when runtime PM is also allowed. */
+static int nv_rs_rtd3_init(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, u32 boot42)
+{
+    bool explicit_mode = dynamic_power_management == 1 || dynamic_power_management == 2;
+    bool hypervisor = false, pr3;
+    u32 platform = 0;
+    int config;
+
+    if (rtd3_enable) {
+        platform |= 16u;
+    } else if (explicit_mode || (NV_RS_RTD3_DEFAULT_RULE && dynamic_power_management == 3)) {
+#ifdef CONFIG_X86
+        hypervisor = boot_cpu_has(X86_FEATURE_HYPERVISOR);
+#endif
+        /* Under a hypervisor _PR3 is read on the GPU itself, else on its upstream bridge. */
+        pr3 = hypervisor ? nv_rs_acpi_pr3_present(pdev)
+                         : (pdev->bus && nv_rs_acpi_pr3_present(pdev->bus->self));
+        if (nv_rs_chassis_notebook())
+            platform |= 1u;
+        /* This runs firmware methods, so only where stock does: default option, GA102 or later, no notebook chassis. */
+        else if (dynamic_power_management == 3 && ((boot42 >> 20) & 0x3ff) > 0x171 && nv_rs_battery_present())
+            platform |= 2u;
+        if (pr3)
+            platform |= 4u;
+    }
+    if (rtd3_delay_ms > (unsigned int)INT_MAX) {
+        if (rtd3_enable || explicit_mode)
+            dev_warn(&pdev->dev,
+                     "invalid rtd3_delay_ms=%u (> INT_MAX); leaving RTD3 runtime PM disabled\n",
+                     rtd3_delay_ms);
+    } else if (IS_ENABLED(CONFIG_PM)) {
+        platform |= 8u;
+    }
+    config = nv_rs_gpu_pm_rtd3_init(nv_rs_gpu_owner_state(owner), dynamic_power_management,
+                                    dynamic_power_management_vram_threshold, boot42, platform);
+    if (config < 0)
+        return 0;
+    if (dynamic_power_management > 3)
+        dev_info(&pdev->dev,
+                 "Unknown DynamicPowerManagement value '%u' specified; disabling dynamic power management.\n",
+                 dynamic_power_management);
+    return config;
+}
+
+/* Companion HDA function (slot.1): its runtime-PM link keeps the GPU in D0 while audio is
+ * active and wakes it first. The PCI core's quirk_gpu_hda may already own an identical
+ * stateless link; device_link_add then takes another reference on it. False: there is an HDA
+ * function, but no link. */
+static bool nv_rs_rtd3_link_audio(struct pci_dev *pdev, u8 *flags)
+{
+    struct pci_dev *audio = pci_get_slot(pdev->bus, PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));
+    bool linked = true;
+
+    if (!audio)
+        return true;
+    if ((audio->class >> 8) == PCI_CLASS_MULTIMEDIA_HD_AUDIO) {
+        linked = device_link_add(&audio->dev, &pdev->dev,
+                                 DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME) != NULL;
+        if (linked)
+            *flags |= NV_RS_RTD3_AUDIO_LINK;
+    }
+    pci_dev_put(audio);
+    return linked;
+}
+
+/* Drops the usage reference of local_pci_probe, as stock's rm_enable_dynamic_power_management. A GPU that
+ * is not armed keeps it, so it cannot runtime-suspend even if power/control is set to auto. */
+static void nv_rs_rtd3_enable(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner, int config)
+{
+    struct device *dev = &pdev->dev;
+    u8 flags = NV_RS_RTD3_PUT;
+
+    /* The only driver PM flag, as stock nv_pci_probe: the setter replaces, it does not OR. */
+#if defined(DPM_FLAG_NO_DIRECT_COMPLETE)
+    dev_pm_set_driver_flags(dev, DPM_FLAG_NO_DIRECT_COMPLETE);
+#elif defined(DPM_FLAG_NEVER_SKIP)
+    dev_pm_set_driver_flags(dev, DPM_FLAG_NEVER_SKIP);
+#endif
+    if ((config & 0xff) == 0)
+        return;
+    if (!nv_rs_rtd3_link_audio(pdev, &flags)) {
+        /* The GPU could power off under its audio function: stay in D0, and say so in procfs. */
+        dev_warn(dev, "RTD3 runtime PM not armed: no device link to the audio function\n");
+        (void)nv_rs_gpu_pm_rtd3_init(nv_rs_gpu_owner_state(owner), dynamic_power_management,
+                                     dynamic_power_management_vram_threshold, 0, 0);
+        return;
+    }
+    pm_runtime_set_autosuspend_delay(dev, (int)rtd3_delay_ms);
+    pm_runtime_use_autosuspend(dev);
+    pm_runtime_mark_last_busy(dev);
+    /* An explicit mode waits for power/control=auto (udev), as stock. */
+    if (config & 0x100) {
+        pm_runtime_allow(dev);
+        flags |= NV_RS_RTD3_ALLOWED;
+    }
+    nv_rs_gpu_owner_set_rtd3_flags(owner, flags);
+    dev_info(dev, "RTD3 runtime PM armed (autosuspend=%u ms, d3cold_allowed=%u)\n",
+             rtd3_delay_ms, pdev->d3cold_allowed ? 1u : 0u);
+    pm_runtime_put_autosuspend(dev);
+}
+
+/* Undoes nv_rs_rtd3_enable: wakes the GPU for the removal and takes back the reference that
+ * pci_device_remove drops for local_pci_probe. */
+static void nv_rs_rtd3_disable(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner)
+{
+    struct device *dev = &pdev->dev;
+    u8 flags = nv_rs_gpu_owner_rtd3_flags(owner);
+
+    if (!(flags & NV_RS_RTD3_PUT))
+        return;
+    pm_runtime_get_sync(dev);
+    if (flags & NV_RS_RTD3_ALLOWED)
+        pm_runtime_forbid(dev);
+    pm_runtime_dont_use_autosuspend(dev);
+    if (flags & NV_RS_RTD3_AUDIO_LINK) {
+        /* Looked up again: a removed HDA function already purged its links. */
+        struct pci_dev *audio = pci_get_slot(pdev->bus, PCI_DEVFN(PCI_SLOT(pdev->devfn), 1));
+        if (audio) {
+            device_link_remove(&audio->dev, dev);
+            pci_dev_put(audio);
+        }
+    }
+    nv_rs_gpu_owner_set_rtd3_flags(owner, 0);
+}
+
 static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
     struct nv_rs_gpu_owner *owner;
     struct nv_rs_pci *lease;
     struct nv_rs_probe_info info;
+    int rtd3_config;
     int error;
     (void)id;
     if (!nv_rs_pci_target_matches(pci_target, pci_name(pdev))) return -ENODEV;
@@ -260,12 +501,8 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
         return error;
     }
     pci_set_drvdata(pdev, owner);
-#ifdef CONFIG_PM_SLEEP
-    /* Honor nv_rs_pmops_prepare()'s return value in pci_pm_prepare() so a
-     * failed system resume can disable direct_complete while cleanly
-     * runtime-suspended GPUs still preserve direct_complete. */
-    dev_pm_set_driver_flags(&pdev->dev, DPM_FLAG_SMART_PREPARE);
-#endif
+    /* Before the device nodes appear, so opens and /proc see the decision. */
+    rtd3_config = nv_rs_rtd3_init(pdev, owner, info.boot42);
     /* RM API inventory (NV_ESC_CARD_INFO, probed ids). Failure only hides the GPU there. */
     error = nv_rs_rmapi_node_gpu_add_owned(pdev, info.boot0, owner);
     if (error < 0)
@@ -282,25 +519,9 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
              nv_rs_runtime_engines()
                  ? "Rust PCI/DMA preparation complete; runtime engines armed for first open\n"
                  : "Rust PCI/DMA preparation complete; runtime_engines=0 (engine initialization and CUDA disabled)\n");
-#ifdef CONFIG_PM
-    /* Without rtd3_enable runtime PM stays off: probe keeps local_pci_probe's usage reference and
-     * never allows runtime PM. A runtime suspend forgets the client heap zero, so RTD3 re-zeroes
-     * the whole heap (~95 GiB on GB202) per resume. */
-    if (nv_rs_rtd3_active()) {
-        nv_rs_rmapi_set_rtd3_enabled(nv_rs_pdev_gpu_id(pdev), true);
-        pm_runtime_set_autosuspend_delay(&pdev->dev, (int)rtd3_delay_ms);
-        pm_runtime_use_autosuspend(&pdev->dev);
-        pm_runtime_mark_last_busy(&pdev->dev);
-        pm_runtime_allow(&pdev->dev);
-        pm_runtime_put_autosuspend(&pdev->dev);
-        dev_info(&pdev->dev, "RTD3 runtime PM armed (autosuspend=%u ms, d3cold_allowed=%u)\n",
-                 rtd3_delay_ms, pdev->d3cold_allowed ? 1u : 0u);
-    } else if (rtd3_enable) {
-        dev_warn(&pdev->dev,
-                 "invalid rtd3_delay_ms=%u (> INT_MAX); leaving RTD3 runtime PM disabled\n",
-                 rtd3_delay_ms);
-    }
-#endif
+    /* Last: the GPU may suspend from here on. A runtime suspend forgets the client heap zero, so
+     * every resume zeroes the whole heap again (~95 GiB on GB202). */
+    nv_rs_rtd3_enable(pdev, owner, rtd3_config);
     return 0;
 fail_lease:
     nv_rs_pci_mark_removed(lease);
@@ -357,13 +578,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     /* A GPU unplugged during system sleep gets no resume callback: without this its closed gate would never open. */
     nv_rs_gate_open(&pdev->dev);
     if (!owner) return;
-#ifdef CONFIG_PM
-    if (nv_rs_rtd3_active()) {
-        pm_runtime_get_sync(&pdev->dev);
-        pm_runtime_forbid(&pdev->dev);
-        pm_runtime_dont_use_autosuspend(&pdev->dev);
-    }
-#endif
+    nv_rs_rtd3_disable(pdev, owner);
 #ifdef CONFIG_PCI_IOV
     if (pdev->is_physfn && pci_num_vf(pdev) > 0) {
         if (pci_vfs_assigned(pdev)) {
@@ -977,12 +1192,9 @@ static int nv_rs_pmops_prepare(struct device *dev)
         pdev->state_saved = false;
     }
     gpu = nv_rs_gpu_owner_state(owner);
-    /* With DPM_FLAG_SMART_PREPARE set at probe, returning 0 forces
-     * pci_pm_prepare() to disable direct_complete so a GPU whose prior system
-     * resume failed (and was marked RPM_SUSPENDED for runtime retry) still
-     * executes suspend/resume callbacks on the next suspend-to-idle cycle.
-     * Returning 1 lets pci_pm_prepare() fall through to pci_dev_keep_suspended()
-     * so cleanly runtime-suspended GPUs preserve direct_complete. */
+    /* DPM_FLAG_NO_DIRECT_COMPLETE (set at probe, as stock nv_pci_probe does) already
+     * disables direct_complete, as DPM_FLAG_NEVER_SKIP does on a kernel without that flag, so
+     * the suspend/resume callbacks run whatever this returns. */
     if (nv_rs_gpu_pm_has_resume_failed(gpu) || nv_rs_gpu_pm_is_suspended(gpu))
         return 0;
     return 1;
@@ -1136,12 +1348,21 @@ static bool nv_rs_pm_restart_asleep(struct device *dev, struct pci_dev *pdev, st
     return nv_rs_pm_restore_saved(dev, pdev) == 0;
 }
 
+/* The restart worker and the sleep notifier use the GPU without a client: no runtime suspend may run beside them. A GPU
+ * that is runtime suspended stays so, they find nothing to do on it. */
+static void nv_rs_pm_hold_runtime(struct device *dev)
+{
+    pm_runtime_get_noresume(dev);
+    pm_runtime_barrier(dev);
+}
+
 static int nv_rs_pm_restart_one(struct device *dev, void *blocked)
 {
     struct pci_dev *pdev = to_pci_dev(dev);
     struct nv_rs_gpu_owner *owner;
 
     device_lock(dev);
+    nv_rs_pm_hold_runtime(dev);
     owner = pci_get_drvdata(pdev);
     if (owner) {
         if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)) ? !nv_rs_pm_restart_asleep(dev, pdev, owner)
@@ -1149,6 +1370,7 @@ static int nv_rs_pm_restart_one(struct device *dev, void *blocked)
             *(bool *)blocked = true;
         nv_rs_gate_open(dev);
     }
+    pm_runtime_put_autosuspend(dev);
     device_unlock(dev);
     return 0;
 }
@@ -1175,6 +1397,7 @@ static int nv_rs_pm_quiesce(struct device *dev, void *prepare)
     struct nv_rs_gpu_owner *owner;
 
     device_lock(dev);
+    nv_rs_pm_hold_runtime(dev);
     owner = pci_get_drvdata(pdev);
     if (owner && !prepare) {
         if (nv_rs_ga10x_asleep(gpu_id)) {
@@ -1199,6 +1422,7 @@ static int nv_rs_pm_quiesce(struct device *dev, void *prepare)
     }
     if (!prepare)
         nv_rs_gate_open(dev);
+    pm_runtime_put_autosuspend(dev);
     device_unlock(dev);
     return 0;
 }
@@ -1350,6 +1574,7 @@ static int nv_rs_pmops_thaw(struct device *dev)
     return 0;
 }
 
+/* Stock nv_pmops_poweroff returns 0: freeze already saved state for S4. */
 static int nv_rs_pmops_poweroff(struct device *dev)
 {
     (void)dev;
@@ -1368,20 +1593,31 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
     struct pci_dev *pdev = to_pci_dev(dev);
     struct nv_rs_gpu_owner *owner = pci_get_drvdata(pdev);
     void *gpu;
+    u64 used_vram = 0;
     u32 gpu_id;
     int decision, error = 0;
 
     if (!owner)
         return 0;
-    if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)))
-        return -EBUSY; /* off since a sleep, until nv_rs_pm_restart_fn() brings it back */
-    if (!nv_rs_gpu_owner_trylock_diagnostic_open(owner))
+    /* A refusal before anything is torn down renews last_busy, so the PM core re-arms the
+     * autosuspend timer and tries again (stock re-checks idleness on a timer too). With a zero
+     * autosuspend delay there is no timer: the next runtime-PM event tries again. A GPU off since a
+     * sleep refuses until nv_rs_pm_restart_fn() brings it back. */
+    if (nv_rs_ga10x_asleep(nv_rs_pdev_gpu_id(pdev)) || !nv_rs_gpu_owner_trylock_diagnostic_open(owner)) {
+        pm_runtime_mark_last_busy(dev);
         return -EBUSY;
+    }
+    /* Never blocks on the RM API lock: a busy node means try again later. */
+    if (nv_rs_rmapi_node_vram_used(pdev, &used_vram)) {
+        nv_rs_gpu_owner_unlock_diagnostic_open(owner);
+        pm_runtime_mark_last_busy(dev);
+        return -EAGAIN;
+    }
 
     gpu = nv_rs_gpu_owner_state(owner);
     gpu_id = nv_rs_pdev_gpu_id(pdev);
     decision = nv_rs_gpu_pm_runtime_suspend(gpu, nv_rs_gpu_owner_runtime_active(owner),
-                                            nv_rs_gpu_owner_runtime_pm_parked(owner));
+                                            nv_rs_gpu_owner_runtime_pm_parked(owner), used_vram);
     if (decision == 1) {
         if (nv_rs_gpu_pm_verify_alive(gpu)) {
             nv_rs_rmapi_revoke_runtime_userd(gpu_id, true);
@@ -1392,7 +1628,9 @@ static int nv_rs_pmops_runtime_suspend(struct device *dev)
         if (error)
             error = nv_rs_pmops_runtime_resume(dev) ? -EIO : -EBUSY;
     } else if (decision < 0) {
-        error = decision == -EAGAIN ? -EAGAIN : -EIO;
+        error = (decision == -EAGAIN || decision == -EBUSY) ? decision : -EIO;
+        if (error != -EIO)
+            pm_runtime_mark_last_busy(dev);
     }
     nv_rs_gpu_owner_unlock_diagnostic_open(owner);
     return error;
@@ -1709,6 +1947,10 @@ static void nv_rs_aer_resume(struct pci_dev *pdev)
         (void)nv_rs_gpu_owner_runtime_stop_bounded(owner, 10000);
         nv_rs_gpu_owner_set_aer_recovering(owner, false);
     }
+    /* The stopped worker dropped its power reference without an idle request. No effect while
+     * probe or a client still holds one. */
+    pm_runtime_mark_last_busy(&pdev->dev);
+    pm_request_autosuspend(&pdev->dev);
     dev_info(&pdev->dev, "nvidia_rs: PCIe AER resume complete\n");
 }
 

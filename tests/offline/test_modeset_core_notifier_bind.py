@@ -22,7 +22,7 @@ class ModesetCoreNotifierBindTests(unittest.TestCase):
     def test_core_notifier_ctxdma_bound_before_push(self) -> None:
         source = MODESET_C.read_text(encoding="utf-8")
         init_fn = extract_function(
-            source, "static void kms_init_rm_display_session("
+            source, "static bool kms_init_rm_display_session("
         )
 
         not_c9_pos = init_fn.find("if (!nvdisp_core_is_c9_plus(dev))")

@@ -62,10 +62,11 @@ static bool queue_work(struct workqueue_struct *wq, struct work_struct *w) {
 }
 
 struct nv_rs_kms_mode_timings;
+#define READ_ONCE(x) (x)
 struct nv_rs_dp_dsc_plan;
 struct nv_rs_kms_device {
     u32 gpu_id, h_client, dp_dpy_mask;
-    bool rm_disp_ready, has_physical_connectors;
+    bool rm_disp_ready, has_physical_connectors, gpu_leaving;
     struct work_struct hotplug_work;
     atomic_t hotplug_dpy_mask;
     struct mutex conn_probe_lock, dp_aux_lock[32];
@@ -183,6 +184,11 @@ int main(void) {
     assert(!dev.hotplug_work.pending && sequences == 2U && seen_mask == 0x2800U);
     assert(broadcasts == 3U && drm_events == 3U && event_mask == 0x2800U);
 
+    /* The GPU is being removed: a replacement's interrupt at its address does not reach this device. */
+    dev.gpu_leaving = true;
+    kms_hotplug_irq_trampoline((unsigned long)&dev, 0x2000U);
+    assert(!dev.hotplug_work.pending && !dev.hotplug_dpy_mask);
+
     for (u32 bit = 0; bit < 32U; bit++)
         assert(!dev.dp_aux_lock[bit].held);
     assert(!nv_rs_drm_cbs_rwsem && !dev.conn_probe_lock.held);
@@ -210,7 +216,7 @@ class DpAuxLockTests(unittest.TestCase):
             run_probe(probe, "modeset_dp_aux_lock")
 
     def test_close_cancels_the_hotplug_work_after_its_callback(self):
-        close = extract_function(MODESET_SOURCE.read_text(), "static void kms_put_device_locked(")
+        close = extract_function(MODESET_SOURCE.read_text(), "static void kms_teardown_device(")
         unregister = close.index("nv_rs_modeset_unregister_irq_callback((u32)dev->hotplug_irq_slot)")
         cancel = close.index("cancel_work_sync(&dev->hotplug_work)")
         self.assertLess(unregister, cancel)

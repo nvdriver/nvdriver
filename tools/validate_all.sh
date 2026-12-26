@@ -349,9 +349,14 @@ step gl_vk_probe_args python3 tests/vm/test_gl_vk_probe_args.py
 step gl_vk_probe_egl_device python3 tests/vm/test_gl_vk_probe_egl_device.py
 step desktop_smoke_args python3 tests/vm/test_desktop_smoke_args.py
 step desktop_crc python3 tests/vm/test_desktop_crc.py
+step modeset_0x40_nvos02_flags python3 tests/vm/test_modeset_0x40_nvos02_flags.py
+step modeset_cursor_off python3 tests/offline/test_modeset_cursor_off.py
+step modeset_disp_instmem_restore python3 tests/offline/test_modeset_disp_instmem_restore.py
+step modeset_vblank_sem python3 tests/offline/test_modeset_vblank_sem.py
+step modeset_crc_capture python3 tests/offline/test_modeset_crc_capture.py
 step desktop_gl_probe_gate python3 tests/offline/test_verify_desktop_gl_probe.py
 step desktop_acceptance_script python3 tests/offline/test_verify_desktop_acceptance.py
-for t in device_software entry_gate software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner; do
+for t in device_software entry_gate software_manager timeout_runtime pf_software dma_bridge clock_store file_cleanup gpu_arch_codegen gpu_registry pci_bridge registry_bridge rom_capture_bridge system_memory_bridge thread_state_bridge wpr_shadow_owner hwmon_adapter; do
     case $t in
         gpu_arch_codegen) needs=kernel_rlibs gib=2 secs=20 step test_$t sh tools/test_$t.sh ;;
         *) needs=host_rlibs secs=4 step test_$t sh tools/test_$t.sh ;;

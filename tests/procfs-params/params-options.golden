@@ -19,8 +19,8 @@ RmProfilingAdminOnly: 1
 PreserveVideoMemoryAllocations: 0
 EnableS0ixPowerManagement: 0
 S0ixPowerManagementVideoMemoryThreshold: 256
-DynamicPowerManagement: 3
-DynamicPowerManagementVideoMemoryThreshold: 200
+DynamicPowerManagement: 1
+DynamicPowerManagementVideoMemoryThreshold: 77
 RegisterPCIDriver: 1
 EnablePCIERelaxedOrderingMode: 1
 EnableResizableBar: 0

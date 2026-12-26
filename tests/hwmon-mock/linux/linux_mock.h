@@ -271,7 +271,74 @@ static inline void mock_run_delayed_work(struct delayed_work *w)
 #define ENOSPC 28
 #define EEXIST 17
 #define EOPNOTSUPP 95
+#define EAGAIN 11
 #define ENODEV 19
 #define ENOMEM 12
+
+/* Runtime PM as drivers/base/power/runtime.c answers the conditional gets: -EINVAL while disabled
+ * (mock_pm_disabled; pm_runtime_enabled() answers mock_pm_enabled, read earlier), else a reference
+ * and 1 only for an RPM_ACTIVE device, and get_if_in_use only with a usage count above zero.
+ * Neither resumes the device: mock_pm_active never changes here. */
+static bool mock_pm_enabled;
+static bool mock_pm_disabled;
+static bool mock_pm_active;
+static int mock_pm_usage;
+static int mock_pm_gets;
+static inline bool pm_runtime_enabled(struct device *dev) { (void)dev; return mock_pm_enabled; }
+static inline int mock_pm_get_if(bool ign_usage_count)
+{
+    mock_pm_gets++;
+    if (mock_pm_disabled)
+        return -22;
+    if (!mock_pm_active || (!ign_usage_count && mock_pm_usage == 0))
+        return 0;
+    mock_pm_usage++;
+    return 1;
+}
+/* pci_adapter.c, over pm_runtime_get_if_active(dev) with the usage count ignored. */
+static inline int nv_rs_dev_power_get_if_active(struct device *dev) { (void)dev; return mock_pm_get_if(true); }
+#define RPM_ASYNC 0x01
+#define RPM_GET_PUT 0x04
+#define RPM_AUTO 0x08
+/* Autosuspend model (HZ 1000): rpm_suspend() with RPM_AUTO
+ * suspends once last_busy + delay has passed, else arms the timer at that expiry; the timer
+ * re-runs that check, and when it finds the usage count raised it is dropped, not rearmed. */
+static unsigned long mock_pm_last_busy;
+static unsigned long mock_pm_delay = 1000;
+static unsigned long mock_pm_timer; /* 0: not armed */
+static inline void pm_runtime_mark_last_busy(struct device *dev) { (void)dev; mock_pm_last_busy = mock_jiffies; }
+static inline int mock_pm_rpm_suspend(void)
+{
+    unsigned long expires = mock_pm_last_busy + mock_pm_delay;
+
+    mock_pm_timer = 0;
+    if (mock_pm_usage > 0 || !mock_pm_active)
+        return -EAGAIN;
+    if (time_before(mock_jiffies, expires)) {
+        mock_pm_timer = expires ? expires : 1;
+        return 0;
+    }
+    mock_pm_active = false;
+    return 0;
+}
+static inline int __pm_runtime_suspend(struct device *dev, int rpmflags)
+{
+    (void)dev;
+    if ((rpmflags & RPM_GET_PUT) && --mock_pm_usage > 0)
+        return 0;
+    return mock_pm_rpm_suspend();
+}
+static inline int pm_runtime_put_autosuspend(struct device *dev)
+{
+    pm_runtime_mark_last_busy(dev); /* 6.17+: the put renews last_busy itself */
+    return __pm_runtime_suspend(dev, RPM_GET_PUT | RPM_ASYNC | RPM_AUTO);
+}
+/* Advance time, firing the autosuspend timer if it expired. */
+static inline void __attribute__((unused)) mock_advance(unsigned long ms)
+{
+    mock_jiffies += ms;
+    if (mock_pm_timer && !time_before(mock_jiffies, mock_pm_timer))
+        (void)mock_pm_rpm_suspend();
+}
 
 #endif

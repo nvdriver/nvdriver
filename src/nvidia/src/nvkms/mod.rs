@@ -197,7 +197,8 @@ pub const fn validate_fbcon_disabled_userspace(
     Err(EPERM)
 }
 
-/// Module-wide exclusive display ownership table indexed by `rm_device_id < 32`.
+/// Module-wide exclusive display ownership table. `rm_device_id` (below 32) is the number the
+/// modeset module gives a GPU in all NVKMS state tables, not its RM device instance.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct OwnerEntry {
     pub in_use: bool,
@@ -284,6 +285,15 @@ impl OwnershipTable {
                 slot.owner_file_id = 0;
                 slot.owner_device_handle = 0;
             }
+        }
+    }
+
+    /// The number goes to another GPU next.
+    pub fn reset_gpu(&mut self, rm_device_id: u32) {
+        if let Some(slot) = self.entries.get_mut(rm_device_id as usize) {
+            slot.in_use = false;
+            slot.owner_file_id = 0;
+            slot.owner_device_handle = 0;
         }
     }
 
