@@ -34,8 +34,8 @@ fn put(record: &mut [u8; 88], at: usize, value: u32) {
 }
 fn allocation<S: Storage>(storage: &mut S, size: usize) -> Result<Option<S::Buffer>, Error> {
     match storage.allocate(size) {
-        Ok(buffer) => {
-            if buffer.as_ref().len() != size {
+        Ok(mut buffer) => {
+            if buffer.as_ref().len() != size || buffer.as_mut().len() != size {
                 storage.free(buffer);
                 return Err(Error::Storage);
             }
