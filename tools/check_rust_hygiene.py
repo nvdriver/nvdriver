@@ -806,7 +806,10 @@ def _cfg_attr_implies_test(attr_body: str) -> bool:
     inner = _unwrap_cfg_call(attr_body, "cfg")
     if inner is None:
         return False
-    return _cfg_predicate_implies_test(inner) is True
+    args = _split_cfg_args(inner)
+    if args is None or len(args) != 1:
+        return False
+    return _cfg_predicate_implies_test(args[0]) is True
 
 
 def mask_cfg_test_items(masked: str) -> str:
