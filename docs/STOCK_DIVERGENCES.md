@@ -1841,6 +1841,33 @@ Existing entries keep their original numbers.
 
 ## Channel preemption
 
+### SD-220: GV100 serves only some software methods of the graphics classes, without waiting for the engine
+
+- **Stock:** 580.178.04 `_nv031677rm` picks a method by class and number. Before the handler it waits for an idle
+  graphics engine (`_nv033728rm`). It writes back a register word that it could not read, takes any data word, and
+  serves compute (C3C0) `0x1528` like 3D. With bit 31 of the trapped address set, `_nv032696rm` can take another
+  subchannel from `0x400208`. For a pair that stock does not serve, it logs Xid 11 and starts the recovery of the
+  channel (run offline up to the call of `_nv053789rm`; the stop inside it was read, not run). It serves an exception
+  of the same interrupt before the method (run offline).
+- **nvdriver:** it serves 3D `0x10bc`, `0x10c8`, `0x10b0`, `0x1528` and compute `0x0238`, `0x023c`, `0x0250`, and it
+  does not wait. For the 3D methods and `0x0238` it writes nothing when bit 31 is set, or when the chip, class or data
+  word reads as `0xffffffff` or `0xbad.....`. `0x023c` and `0x0250` are also served for another class. Every other pair
+  is acknowledged and does nothing: no Xid, and the channel goes on. It serves the method before an exception.
+- **`0x1528` with data 1:** stock writes all ones to the warp and to the global report mask. nvdriver writes
+  `0x04c5eb76` to the warp mask: the start value `0x04c1eb72` and the bits of the warp codes `0x02` and `0x12` (nvgpu,
+  `hw_gr_gv100.h`). Of the codes that all ones would add, only for these does stock stop the channel on a single error
+  (all codes to `0x21`, run offline), and nvdriver stops it for every warp code. For `0x18` ("TEX FORMAT Errors") and
+  `0x19` ("TEX LAYOUT Errors") stock logs Xid 13 and goes on; nvdriver is not expected to get them. That bit n reports
+  code n for a code without a named bit, such as these two, is an inference.
+- **Why:** the four 3D methods are the ones that stock's libraries send by default or in their Vulkan state. The compute
+  ones are a twin of `0x10bc` and two that were served before. A wait in the interrupt has no measured limit.
+- **Stock's likely reason:** guess: earlier work of the program must not see the new setting.
+- **Suspect it when:** a draw just before one of these methods behaves as with the new setting; a program's setting has
+  no effect; stock logs Xid 13 for a texture format or layout error and nvdriver does not; or an expected Xid 13 is
+  missing next to a `0x1528` with data 0, which clears the report masks first.
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`serve_gv100_sw_method`, comment `stock divergence SD-220`).
+- **Status:** open.
+
 ### SD-96: a GV100 group preempt waits 100 ms by default, not 4 s
 
 - **Stock**: `_nv028339rm` waits for the group to leave its engines for up to 4 s (`OBJGPU+0x1e0c`). In each iteration

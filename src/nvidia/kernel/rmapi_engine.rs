@@ -14,6 +14,7 @@ use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gp100_cold_post;
 use nv_rs_core::gpu::gr_global_buffers;
 use nv_rs_core::gpu::gv100_ce_scrub::{encode_copy_at, CopyPath};
+use nv_rs_core::gpu::gv100_irq_service::{gv100_trapped_class, serve_gv100_sw_method};
 use nv_rs_core::gpu::gv100_irq_service::{
     clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
     PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
@@ -9809,10 +9810,14 @@ impl LiveEngine {
             if (gr_intr & 0x10) != 0 {
                 let trap_addr = self.rd32(0x40_0704);
                 let trap_data = self.rd32(0x40_0708);
+                let class = gv100_trapped_class(self, trap_addr);
                 let method = trap_addr & 0x3ffc;
                 let ctl = self.rd32(0x40_0500);
                 self.wr32(0x40_0500, ctl | 0x1_0000);
+                // A failed write is not noticed, as with the writes below.
+                let served = serve_gv100_sw_method(self, trap_addr, trap_data, class);
                 match method {
+                    _ if served != Ok(None) => {}
                     // NVC3C0_SET_RESERVED_SW_METHOD07 (`_nv033593rm`, slot +0xb70)
                     0x023c => match trap_data & 3 {
                         1 => {
@@ -17678,6 +17683,167 @@ mod tests {
             assert!(!after.contains(&(stopped, 0x400)), "{writes:x?}");
         }
         pool.clear_and_free();
+    }
+
+    /// The two loops that serve a trapped software method.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum TrapPath {
+        /// The default on a GV100 (`live_pci_irq` on).
+        InterruptThread,
+        /// `MC_SERVICE_INTERRUPTS` and the recovery worker.
+        Poll,
+    }
+    const TRAP_PATHS: [TrapPath; 2] = [TrapPath::InterruptThread, TrapPath::Poll];
+
+    /// A GV100 with a trapped software method and the registers that stock's run was seeded with, and
+    /// `over` on top. Returns the writes to the five registers of these methods, in order, and whether
+    /// the interrupt thread noted the interrupt in the log. The interrupt of the GPU always stays on.
+    fn trapped_sw_method(
+        path: TrapPath,
+        (class, method, data): (u32, u32, u32),
+        over: &[(u64, u32)],
+    ) -> (Vec<(u64, u32)>, bool) {
+        const WRITTEN: [u64; 5] = [0x41_9a00, 0x41_9bf0, 0x41_9ea8, 0x41_9eac, 0x40_894c];
+        const BOTH: u32 = PMC_BIT_PFIFO | PMC_BIT_PGRAPH;
+        let mock = MockPraminGuard::install();
+        mock.with(|m| {
+            m.plain_regs.extend([
+                (0, 0x1400_00a1),
+                (0x2100, 0),
+                (u64::from(PMC_INTR_0), 0),
+                (0x40_0100, 0x10),
+                (0x40_0500, 1),
+                (0x40_0704, 3 << 16 | method),
+                (0x40_0708, data),
+                // Only the low half is the class.
+                (0x40_420c, 1 << 16 | class),
+                (0x41_9a00, 0x0009_00f0),
+                (0x41_9bf0, 0x8440_77fc),
+                (0x40_894c, 0x0078_0000),
+            ]);
+            m.plain_regs.extend(over.iter().copied());
+            let intr = m.plain_regs.insert(0x40_0100, 0).unwrap();
+            m.read_seq.insert(0x40_0100, [intr].into());
+        });
+        NOTES.take();
+        if path == TrapPath::InterruptThread {
+            let irq = LiveIrqContext::new();
+            irq.sync_from_engine(mock.pci(), 0x100, 1, StormGuardedServicer::new(BOTH));
+            irq.armed.store(true, Ordering::Release);
+            irq.thread_service(&mut FatalFaultBatch::new(0x100));
+            assert!(irq.armed.load(Ordering::Acquire), "the interrupt stays on");
+            assert_eq!(mock_writes_to(u64::from(PMC_INTR_EN_SET_0)), [BOTH]);
+        } else {
+            let mut eng = LiveEngine::new();
+            eng.active = true;
+            eng.pci = mock.pci();
+            eng.arch_mode = EngineArchMode::VoltaGv100;
+            eng.service_interrupts();
+            eng.clear_and_free();
+        }
+        if !over.iter().any(|word| word.0 == 0x40_0100) {
+            assert_eq!(mock_writes_to(0x40_0100), [0x10], "acknowledged once");
+        }
+        let writes = mock.with(|m| m.reg_writes.clone());
+        if let Some(ack) = writes.iter().position(|w| *w == (0x40_0100, 0x10)) {
+            assert!(!writes[ack..].iter().any(|w| WRITTEN.contains(&w.0)), "the write comes first");
+        }
+        let noted = NOTES.take().iter().any(|note| note.0 == NOTE_IRQ_SERVICED);
+        (writes.into_iter().filter(|w| WRITTEN.contains(&w.0)).collect(), noted)
+    }
+
+    /// The values are those of stock 580.178.04 `_nv031677rm`, run offline with the same seeds, except
+    /// the warp mask of `0x1528` with data 1, for which stock writes all ones (stock divergence SD-220).
+    /// A method that is served leaves no log line.
+    #[test]
+    fn gv100_software_methods_write_what_stock_writes() {
+        let tex = |a: u32, b: u32| vec![(0x41_9a00, a), (0x41_9bf0, b)];
+        let esr = |warp: u32, global: u32| vec![(0x41_9ea8, warp), (0x41_9eac, global)];
+        for (trap, expected) in [
+            ((0xc397, 0x10bc, 0), tex(0x0001_00f0, 0x8440_73dc)),
+            ((0xc397, 0x10bc, 1), tex(0x0009_00f0, 0x8440_73dc)),
+            ((0xc397, 0x10bc, 2), tex(0x0001_00f0, 0x8440_73fc)),
+            ((0xc397, 0x10bc, 4), tex(0x0001_00f0, 0x8440_77dc)),
+            ((0xc397, 0x10bc, 6), tex(0x0001_00f0, 0x8440_77fc)),
+            ((0xc397, 0x10bc, 7), tex(0x0009_00f0, 0x8440_77fc)),
+            ((0xc3c0, 0x0238, 0), tex(0x0001_00f0, 0x8440_73dc)),
+            ((0xc3c0, 0x0238, 1), tex(0x0009_00f0, 0x8440_73dc)),
+            ((0xc3c0, 0x0238, 6), tex(0x0001_00f0, 0x8440_77fc)),
+            ((0xc397, 0x10c8, 0), vec![(0x41_9bf0, 0x8440_77fc)]),
+            ((0xc397, 0x10c8, 1), vec![(0x41_9bf0, 0x9440_77fc)]),
+            ((0xc397, 0x10b0, 0), vec![(0x40_894c, 0x0078_0000)]),
+            ((0xc397, 0x10b0, 1), vec![(0x40_894c, 0x007c_0000)]),
+            ((0xc397, 0x1528, 0), esr(0, 0)),
+            ((0xc397, 0x1528, 1), esr(0x04c5_eb76, u32::MAX)),
+        ] {
+            for path in TRAP_PATHS {
+                let (wrote, noted) = trapped_sw_method(path, trap, &[]);
+                assert_eq!((&wrote, noted), (&expected, false), "{path:?} {trap:x?}");
+            }
+        }
+    }
+
+    /// The same method number means something else in another class: stock refuses these pairs, but
+    /// serves compute `0x1528`, which nvdriver does not yet. Another chip keeps its `0x0238`.
+    #[test]
+    fn gv100_software_methods_are_picked_by_class_and_chip() {
+        for path in TRAP_PATHS {
+            for trap in [
+                (0xc3c0, 0x10bc, 1),
+                (0xc3c0, 0x10c8, 1),
+                (0xc3c0, 0x10b0, 1),
+                (0xc3c0, 0x1528, 1),
+                (0xc397, 0x0238, 1),
+            ] {
+                assert_eq!(trapped_sw_method(path, trap, &[]).0, [], "{path:?} {trap:x?}");
+            }
+            for boot0 in [0x1200_00a1, 0x1300_00a1, 0x1320_00a1] {
+                for method in [0x10bc, 0x10c8, 0x10b0, 0x1528] {
+                    let trap = (0xc397, method, 1);
+                    let (wrote, _) = trapped_sw_method(path, trap, &[(0, boot0)]);
+                    assert_eq!(wrote, [], "{path:?} {boot0:x} {method:x}");
+                }
+                let (wrote, _) = trapped_sw_method(path, (0xc0c0, 0x0238, 0), &[(0, boot0)]);
+                assert_eq!(wrote, [(0x41_9bf0, 0x8440_73dc)], "{path:?} {boot0:x}");
+            }
+        }
+    }
+
+    /// A word that cannot be read is neither used nor written back. The interrupt thread names it in
+    /// the log, and the interrupt of the GPU stays on.
+    #[test]
+    fn gv100_software_methods_refuse_a_failed_read() {
+        for (path, word) in TRAP_PATHS.into_iter().flat_map(|p| [(p, u32::MAX), (p, 0xbadf_1100)]) {
+            let run = |trap, bad: (u64, u32)| {
+                let (wrote, noted) = trapped_sw_method(path, trap, &[bad]);
+                assert_eq!(noted, path == TrapPath::InterruptThread, "{path:?} {trap:x?} {bad:x?}");
+                wrote
+            };
+            let compute = (0xc3c0, 0x0238, 0);
+            let graphics = [(0x10bc, 0), (0x10c8, 1), (0x10b0, 1), (0x1528, 1)];
+            for trap in graphics.map(|(method, data)| (0xc397, method, data)).into_iter().chain([compute]) {
+                // `PGRAPH_INTR` with the bit of a method, the chip, the address (good low bits, or bit
+                // 31 alone), the class (also with the right one in its low half) and the data.
+                let address = word & 0xfff8_0000 | 3 << 16 | trap.1;
+                for bad in [
+                    (0x40_0100, 0xbadf_1110),
+                    (0, word),
+                    (0x40_0704, address),
+                    (0x40_0704, 0x8003_0000 | trap.1),
+                    (0x40_420c, word),
+                    (0x40_420c, 0xbadf_0000 | trap.0),
+                    (0x40_0708, word),
+                ] {
+                    assert_eq!(run(trap, bad), [], "{path:?} {trap:x?} {bad:x?}");
+                }
+            }
+            for trap in [(0xc3c0, 0x0238, 6), (0xc397, 0x10bc, 6)] {
+                assert_eq!(run(trap, (0x41_9a00, word)), [(0x41_9bf0, 0x8440_77fc)]);
+                assert_eq!(run(trap, (0x41_9bf0, word)), [(0x41_9a00, 0x0001_00f0)]);
+            }
+            assert_eq!(run((0xc397, 0x10c8, 1), (0x41_9bf0, word)), []);
+            assert_eq!(run((0xc397, 0x10b0, 1), (0x40_894c, word)), []);
+        }
     }
 
     fn pascal_engine_with_mmu_fault(mock: &MockPraminGuard, overrides: &[(u64, u32)]) -> LiveEngine {
