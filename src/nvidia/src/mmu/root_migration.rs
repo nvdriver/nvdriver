@@ -78,9 +78,7 @@ impl RootCopyPlan {
         if let Some(range) = self.copy {
             let first = range.first as usize;
             let end = range.last as usize + 1;
-            for (dst, &src) in new[first..end].iter_mut().zip(&old[first..end]) {
-                *dst = src;
-            }
+            super::copy_slice(&mut new[first..end], &old[first..end]);
         }
         if let Some(range) = self.invalidate {
             for slot in &mut new[range.first as usize..range.last as usize + 1] {
