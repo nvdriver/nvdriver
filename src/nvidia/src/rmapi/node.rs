@@ -9615,6 +9615,18 @@ mod version_negotiation_tests {
         assert!(memory::os_desc_prepin(escape::RM_ALLOC_MEMORY, &top).is_none());
     }
 
+    /// Stock's dispatcher refuses the control node and other sizes before any page is pinned.
+    #[test]
+    fn a_refused_descriptor_ioctl_does_not_pin() {
+        let top = descriptor_top();
+        let pins = |top: &[u8], control_node| {
+            memory::os_desc_prepin_ioctl(escape::RM_ALLOC_MEMORY, top, control_node).is_some()
+        };
+        assert!(pins(&top, false));
+        assert!(!pins(&top, true));
+        assert!(!pins(&top[..40], false));
+    }
+
     #[test]
     fn pre_pin_layout_matches_ioctl_slot() {
         use core::mem::{offset_of, size_of};

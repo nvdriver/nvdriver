@@ -2908,6 +2908,15 @@ const _: () = {
     assert!(offset_of!(OsDescPin, created_id) == 32);
 };
 
+/// [`os_desc_prepin`] for a user ioctl: a request the dispatcher refuses (wrong node or
+/// size) never pins, as stock's `rm_ioctl` refuses it before `RmAllocOsDescriptor`.
+pub fn os_desc_prepin_ioctl(escape: u32, top: &[u8], control_node: bool) -> Option<OsDescriptor> {
+    match super::escape::route(escape, top.len(), control_node, 0) {
+        super::escape::Route::Fail(_) => None,
+        super::escape::Route::Accept { .. } => os_desc_prepin(escape, top),
+    }
+}
+
 /// Decodes the user range from the copied ioctl packet before the node mutex is acquired.
 pub fn os_desc_prepin(escape: u32, top: &[u8]) -> Option<OsDescriptor> {
     // NVOS32 AllocOsDesc carries an application VA, not an OS page token.
