@@ -13,6 +13,7 @@ class AgentPythonEnvironmentTests(unittest.TestCase):
     def test_setup_isolated_and_recoverable(self):
         setup = json.loads((ROOT / ".agents/environment.json").read_text())["install"]
         self.assertNotIn("PIP_BREAK_SYSTEM_PACKAGES", setup)
+        self.assertIn('SCARF_ANALYTICS=false npm install -g --prefix "$HOME/.local" gitnexus@1.6.3', setup)
         start = setup.index('python3 -I -m venv --upgrade "$PWD/target/agent-venv";')
         end = setup.index('; if ! type -P gitnexus', start)
         fragment = setup[start:end]
