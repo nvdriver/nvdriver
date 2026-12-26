@@ -810,7 +810,7 @@ void nv_rs_p0_gpc_no_curve_log(u32 gpu_id, u32 reason)
             gpu_id,
             reason == 0 ? "the driver got no speed fuse of this card from the PMU (not asked, no answer, blank or zero)" :
             reason == 1 ? "the speed fuse of this card is outside the range of its VBIOS" :
-                          "the driver found no voltage curve in the VBIOS of this card");
+                          "the driver found no voltage curve that it can use in the VBIOS of this card");
 }
 void nv_rs_power_floor_log(u32 gpu_id, u32 floor_khz, bool held, bool input_limits_unknown)
 {

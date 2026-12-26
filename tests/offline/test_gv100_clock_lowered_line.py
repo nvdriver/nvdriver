@@ -50,7 +50,7 @@ class Gv100ClockLoweredLine(unittest.TestCase):
             line + "1425.0-1530.0 MHz asked for, 1290.0 MHz used; the PMU has not confirmed a higher voltage",
             every + "the driver got no speed fuse of this card from the PMU (not asked, no answer, blank or zero)" + nothing,
             every + "the speed fuse of this card is outside the range of its VBIOS" + nothing,
-            every + "the driver found no voltage curve in the VBIOS of this card" + nothing])
+            every + "the driver found no voltage curve that it can use in the VBIOS of this card" + nothing])
 
 
 class CardRailWiring(unittest.TestCase):
