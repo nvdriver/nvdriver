@@ -2547,6 +2547,13 @@ impl LiveEngine {
         if crate::gp102_events::owns_enables(self.pci) {
             if let Some(batch) = follow_up {
                 batch.set_gpu_id(self.gpu_id);
+                // First the faults of PFIFO, as below: `service_interrupts` clears an error of a PBDMA or
+                // a switch timeout (Xid 32 and 8) without a report.
+                let _ = StormGuardedServicer::new(PMC_BIT_PFIFO).thread_service_into_with_sink(
+                    &mut KeepEnables(self),
+                    &mut ServiceOutcome::default(),
+                    batch,
+                );
                 self.service_interrupts(batch);
             }
             return;
@@ -9993,6 +10000,24 @@ impl nv_rs_core::gpu::gr_golden::Io for LiveEngine {
     }
     fn delay_us(&mut self, microseconds: u32) {
         unsafe { nv_rs_os_busy_us(microseconds) };
+    }
+}
+
+/// Drops the writes of the PMC enables and the MSI rearm, which belong to `gp102_events`, and the
+/// acknowledge of `0x2100`, whose bit 28 (MMU fault) only `clear_pfifo_pbdma_intrs` may decide.
+#[cfg(not(nv_rs_edu_guest))]
+struct KeepEnables<'a>(&'a mut LiveEngine);
+
+#[cfg(not(nv_rs_edu_guest))]
+impl RegisterIo for KeepEnables<'_> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        RegisterIo::read32(self.0, offset)
+    }
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        match offset {
+            0x160 | 0x180 | XVE_EOI | 0x2100 => Ok(()),
+            _ => RegisterIo::write32(self.0, offset, value),
+        }
     }
 }
 
@@ -30265,6 +30290,34 @@ mod tests {
             let engine = unsafe { (*crate::rmapi_node::test_engine_pool()).by_gpu_mut(GPU) }.unwrap();
             engine.arm_pgraph_irq_capturing(Some(&mut batch));
             assert_eq!(batch.len(), usize::from(warp == 0x10), "{owned} {warp:x}");
+            // The same for PFIFO: an error of PBDMA 1, which context 0x300 is on, is an Xid 32, and a
+            // switch timeout is an Xid 8 of the graphics context. Without the MSI handler too.
+            for (intr, xid, context) in [(1 << 29, 32, 0x300), (1 << 8, 8, 0x200)] {
+                mock.with(|m| {
+                    m.plain_regs.extend([(0x40_0100, 0), (0x2100, intr), (0x25a0, 2), (0x254c, 0xa)]);
+                    m.plain_regs.extend([(0x4_2108, 1), (0x4_2148, 0), (0x2794, 0x8000_0300)]);
+                    m.reg_writes.clear();
+                });
+                let mut batch = FatalFaultBatch::new(GPU);
+                engine.arm_pgraph_irq_capturing(Some(&mut batch));
+                let faults: Vec<_> = (0..batch.len()).filter_map(|i| batch.get(i)).collect();
+                let faults: Vec<_> = faults.iter().map(|f| (f.xid_code, f.inst_ptr)).collect();
+                assert_eq!(faults, [(xid, context << 12)], "{owned}");
+                let enables = [0x160, 0x180, 0x184, u64::from(XVE_EOI)];
+                let kept = enables.iter().all(|&reg| mock_writes_to(reg).is_empty());
+                assert_eq!(kept, owned);
+            }
+            // An MMU fault that waits there too is queued, and its bit 28 is not acknowledged.
+            if owned {
+                mock.with(|m| {
+                    m.plain_regs.extend([(0x2100, 1 << 28), (0x259c, 1), (0x2800, 0x300)]);
+                    m.reg_writes.clear();
+                });
+                engine.arm_pgraph_irq_capturing(Some(&mut FatalFaultBatch::new(GPU)));
+                let queued: Vec<_> = SCHEDULED_RC.take().iter().map(|f| (f.0, f.1)).collect();
+                assert_eq!(queued, [(0x300 << 12, 31)]);
+                assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0));
+            }
             LIVE_PCI_IRQ.set(false);
             crate::gp102_events::own_enables_for_test(mock.pci(), false);
             // SAFETY: as above.
