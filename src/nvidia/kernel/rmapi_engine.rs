@@ -109,6 +109,8 @@ unsafe extern "C" {
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_pgraph_rc_request_poll(gpu_id: u32);
     #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_rmapi_pgraph_rc_request_poll_delayed(gpu_id: u32, delay_ms: u32);
+    #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_schedule_pgraph_rc_fault(
         gpu_id: u32,
         runtime_gen: u64,
@@ -849,6 +851,12 @@ static GR_RESET_DEFER_PCI: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
 static GR_RESET_DEFER_FLAGS: [AtomicU32; MAX_LIVE_GPUS] =
     [const { AtomicU32::new(0) }; MAX_LIVE_GPUS];
+static GR_RESET_DEFER_RETRIES: [AtomicU32; MAX_LIVE_GPUS] =
+    [const { AtomicU32::new(0) }; MAX_LIVE_GPUS];
+#[cfg(not(nv_rs_edu_guest))]
+const MAX_IRQ_REFRESH_RETRIES: u32 = 8;
+#[cfg(not(nv_rs_edu_guest))]
+const IRQ_REFRESH_RETRY_DELAY_MS: u32 = 10;
 
 pub(crate) fn is_gr_reset_in_flight(pci: *mut c_void) -> bool {
     if pci.is_null() {
@@ -905,6 +913,58 @@ pub(crate) fn take_irq_rearm_after_gr_reset(gpu_id: u32) -> bool {
     false
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn increment_irq_refresh_retry(gpu_id: u32) -> Option<u32> {
+    if gpu_id == 0 {
+        return None;
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if GR_RESET_DEFER_GPU[i].load(Ordering::Acquire) == gpu_id {
+            return Some(GR_RESET_DEFER_RETRIES[i].fetch_add(1, Ordering::AcqRel) + 1);
+        }
+    }
+    None
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn reset_irq_refresh_retries(gpu_id: u32) {
+    if gpu_id == 0 {
+        return;
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if GR_RESET_DEFER_GPU[i].load(Ordering::Acquire) == gpu_id {
+            GR_RESET_DEFER_RETRIES[i].store(0, Ordering::Release);
+            return;
+        }
+    }
+}
+
+/// Retains a pending PGRAPH IRQ servicer rebuild and arranges a wakeup: if a GR reset
+/// is in flight, `notify_gr_reset_complete` wakes the worker on completion; otherwise
+/// schedules a bounded, delayed poll retry so transient PMC mask-verification failures
+/// recover without leaving interrupts permanently disabled or hot-spinning.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn defer_irq_refresh_retry(gpu_id: u32, pci: *mut c_void) {
+    if gpu_id == 0 || pci.is_null() {
+        return;
+    }
+    mark_irq_rearm_after_gr_reset(gpu_id, pci);
+    if is_gr_reset_in_flight(pci) {
+        // Re-check in case the GR reset finished right before the flag store.
+        if !is_gr_reset_in_flight(pci) {
+            notify_gr_reset_complete(pci);
+        }
+        return;
+    }
+    if let Some(attempt) = increment_irq_refresh_retry(gpu_id)
+        && attempt <= MAX_IRQ_REFRESH_RETRIES
+    {
+        // SAFETY: `nv_rs_rmapi_pgraph_rc_request_poll_delayed` only takes the spinlock-guarded
+        // PGRAPH RC queue and queues bounded delayed work on `NV_RS_SYSTEM_DFL_WQ`.
+        unsafe { nv_rs_rmapi_pgraph_rc_request_poll_delayed(gpu_id, IRQ_REFRESH_RETRY_DELAY_MS) };
+    }
+}
+
 fn clear_gr_reset_deferred(gpu_id: u32) {
     if gpu_id == 0 {
         return;
@@ -912,6 +972,7 @@ fn clear_gr_reset_deferred(gpu_id: u32) {
     for i in 0..MAX_LIVE_GPUS {
         if GR_RESET_DEFER_GPU[i].load(Ordering::Acquire) == gpu_id {
             GR_RESET_DEFER_FLAGS[i].store(0, Ordering::Release);
+            GR_RESET_DEFER_RETRIES[i].store(0, Ordering::Release);
             GR_RESET_DEFER_PCI[i].store(core::ptr::null_mut(), Ordering::Release);
             GR_RESET_DEFER_GPU[i].store(0, Ordering::Release);
             return;
@@ -2728,6 +2789,8 @@ impl LiveEngine {
             );
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
         }
+        #[cfg(not(nv_rs_edu_guest))]
+        reset_irq_refresh_retries(self.gpu_id);
         true
     }
 
@@ -15075,6 +15138,11 @@ mod tests {
     extern "C" fn nv_rs_rmapi_pgraph_rc_request_poll(_gpu_id: u32) {}
 
     #[unsafe(no_mangle)]
+    extern "C" fn nv_rs_rmapi_pgraph_rc_request_poll_delayed(gpu_id: u32, delay_ms: u32) {
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().push((gpu_id, delay_ms)));
+    }
+
+    #[unsafe(no_mangle)]
     extern "C" fn nv_rs_rmapi_schedule_pgraph_rc_fault(
         _gpu_id: u32,
         _runtime_gen: u64,
@@ -15100,6 +15168,8 @@ mod tests {
         static RINGS_HELD: Cell<u32> = const { Cell::new(0) };
         /// Controls whether host tests report `nv_rs_live_pci_irq()` as enabled.
         static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
+        /// Delayed PGRAPH RC poll requests recorded by host tests, as `(gpu_id, delay_ms)`.
+        static DELAYED_POLL_CALLS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
     }
 
     #[unsafe(no_mangle)]
@@ -29404,5 +29474,28 @@ mod tests {
             m.plain_regs.insert(0x144, 0);
         });
         assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
+
+        // When refresh fails with no GR reset in flight, `defer_irq_refresh_retry` must
+        // retain the deferred rebuild flag and schedule bounded delayed polls (stopping
+        // after `MAX_IRQ_REFRESH_RETRIES`) and reset its retry budget once refresh succeeds.
+        clear_gr_reset_deferred(eng.gpu_id);
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        for attempt in 1..=(MAX_IRQ_REFRESH_RETRIES + 2) {
+            defer_irq_refresh_retry(eng.gpu_id, eng.pci);
+            assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+            let expected_calls = attempt.min(MAX_IRQ_REFRESH_RETRIES) as usize;
+            DELAYED_POLL_CALLS.with(|v| assert_eq!(v.borrow().len(), expected_calls));
+        }
+        assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
+        DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+        defer_irq_refresh_retry(eng.gpu_id, eng.pci);
+        assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+        DELAYED_POLL_CALLS.with(|v| {
+            assert_eq!(
+                v.borrow().as_slice(),
+                &[(eng.gpu_id, IRQ_REFRESH_RETRY_DELAY_MS)]
+            );
+        });
+        clear_gr_reset_deferred(eng.gpu_id);
     }
 }

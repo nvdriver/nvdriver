@@ -15437,6 +15437,7 @@ struct nv_rs_pgraph_rc_gpu_queue {
     u32 count;
     u32 reserved;
     bool poll_retry_needed;
+    bool poll_retry_delayed;
     struct nv_rs_pgraph_rc_req diag_req;
     bool diag_valid;
     u32 dropped_count;
@@ -15467,6 +15468,8 @@ static bool nv_rs_pgraph_rc_inflight_is_stale(void)
 
 static void nv_rs_pgraph_rc_work_fn(struct work_struct *work);
 static DECLARE_WORK(nv_rs_pgraph_rc_work, nv_rs_pgraph_rc_work_fn);
+static void nv_rs_pgraph_rc_delayed_poll_work_fn(struct work_struct *work);
+static DECLARE_DELAYED_WORK(nv_rs_pgraph_rc_delayed_poll_work, nv_rs_pgraph_rc_delayed_poll_work_fn);
 
 /* Folds another request for the same runtime, instance and Xid into a queued one. An Xid 31
  * (Pascal MMU fault) record is one fault: VA_HI:VA_LO in ex_mask:detail and INFO in warp_esr, so
@@ -15511,6 +15514,7 @@ static void nv_rs_pgraph_rc_clear_gpu_locked(struct nv_rs_pgraph_rc_gpu_queue *q
     q->count = 0;
     q->reserved = 0;
     q->poll_retry_needed = false;
+    q->poll_retry_delayed = false;
     q->diag_valid = false;
     q->dropped_count = 0;
 }
@@ -15550,7 +15554,7 @@ static struct nv_rs_pgraph_rc_gpu_queue *nv_rs_pgraph_rc_find_or_alloc_gpu_locke
 static bool nv_rs_pgraph_rc_gpu_idle_locked(const struct nv_rs_pgraph_rc_gpu_queue *q)
 {
     return q->count == 0 && q->reserved == 0 && !q->diag_valid &&
-           q->dropped_count == 0 && !q->poll_retry_needed;
+           q->dropped_count == 0 && !q->poll_retry_needed && !q->poll_retry_delayed;
 }
 
 u64 nv_rs_rmapi_pgraph_rc_reserve_slot(u32 gpu_id, bool mark_poll_retry)
@@ -15614,7 +15618,50 @@ void nv_rs_rmapi_pgraph_rc_request_poll(u32 gpu_id)
         q = nv_rs_pgraph_rc_find_or_alloc_gpu_locked(gpu_id);
         if (q) {
             q->poll_retry_needed = true;
+            q->poll_retry_delayed = false;
             queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_work);
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+}
+
+static void nv_rs_pgraph_rc_delayed_poll_work_fn(struct work_struct *work)
+{
+    unsigned long flags;
+    bool promote = false;
+    u32 i;
+
+    (void)work;
+    spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+    if (!nv_rs_pgraph_rc_stopping) {
+        for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+            struct nv_rs_pgraph_rc_gpu_queue *q = &nv_rs_pgraph_rc_gpus[i];
+            if (q->gpu_id != 0 && q->poll_retry_delayed) {
+                q->poll_retry_delayed = false;
+                q->poll_retry_needed = true;
+                promote = true;
+            }
+        }
+        if (promote)
+            queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_work);
+    }
+    spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
+}
+
+void nv_rs_rmapi_pgraph_rc_request_poll_delayed(u32 gpu_id, u32 delay_ms)
+{
+    unsigned long flags;
+    struct nv_rs_pgraph_rc_gpu_queue *q;
+
+    if (!gpu_id)
+        return;
+    spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+    if (!nv_rs_pgraph_rc_stopping) {
+        q = nv_rs_pgraph_rc_find_or_alloc_gpu_locked(gpu_id);
+        if (q) {
+            q->poll_retry_delayed = true;
+            queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_delayed_poll_work,
+                               msecs_to_jiffies(delay_ms ? delay_ms : 1u));
         }
     }
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
@@ -16361,6 +16408,7 @@ void nv_rs_rmapi_node_exit(void)
         nv_rs_pgraph_rc_reset_all_locked();
         spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
     }
+    cancel_delayed_work_sync(&nv_rs_pgraph_rc_delayed_poll_work);
     cancel_work_sync(&nv_rs_pgraph_rc_work);
     atomic_set(&nv_rs_rusd_stopping, 1);
     cancel_delayed_work_sync(&nv_rs_rusd_work);

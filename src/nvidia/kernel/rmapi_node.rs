@@ -10248,9 +10248,9 @@ unsafe fn rc_recover_fault_inner(
         );
         if irq_quiesced {
             if !refresh_ok {
-                // Keep the rebuild pending and skip rearming the IRQ owner while PMC mask
-                // verification failed so a quarantined servicer is not left rearmed.
-                crate::rmapi_engine::mark_irq_rearm_after_gr_reset(gpu_id, pci_for_note);
+                // Keep the rebuild pending, schedule a bounded delayed retry if no GR reset
+                // will provide a wakeup, and skip rearming while PMC mask verification failed.
+                crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
             } else if gr_reset_in_flight || crate::rmapi_engine::is_gr_reset_in_flight(pci_for_note)
             {
                 // Do not rearm PGRAPH IRQs while the runtime kthread still owns GR0; defer
@@ -10541,9 +10541,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             &mut follow_up_faults,
         );
         if !refresh_ok {
-            // Requeue the deferred rebuild and skip rearming the IRQ owner until PMC mask
-            // verification succeeds.
-            crate::rmapi_engine::mark_irq_rearm_after_gr_reset(gpu_id, pci_for_note);
+            // Requeue the deferred rebuild, schedule a bounded delayed retry if no GR reset
+            // will provide a wakeup, and skip rearming until PMC mask verification succeeds.
+            crate::rmapi_engine::defer_irq_refresh_retry(gpu_id, pci_for_note);
         } else if irq_quiesced {
             let rearm_err = crate::rmapi_engine::rearm_irq_handle(irq_handle);
             if rearm_err != 0 {
