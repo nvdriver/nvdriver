@@ -1194,17 +1194,30 @@ fn restore_boost_pre_sr_regs(
     cfg0: bool,
     train: bool,
 ) -> Result<(), MclkError> {
+    // a failed write does not skip the later ones: a register left boosted would be
+    // captured as the baseline by a fresh snapshot
+    let mut first = None;
     if train {
-        wr(io, FBIO_TRAIN_910, saved.r10f910)?;
-        wr(io, FBIO_TRAIN_914, saved.r10f914)?;
+        for (reg, val) in [
+            (FBIO_TRAIN_910, saved.r10f910),
+            (FBIO_TRAIN_914, saved.r10f914),
+        ] {
+            if let Err(e) = wr(io, reg, val) {
+                record_first_err(&mut first, e);
+            }
+        }
     }
     if cfg0 {
-        wr(io, FBPA_CFG0, saved.fbpa_cfg0)?;
+        if let Err(e) = wr(io, FBPA_CFG0, saved.fbpa_cfg0) {
+            record_first_err(&mut first, e);
+        }
     }
     if mr1 {
-        wr(io, FBPA_MR1, saved.mr1)?;
+        if let Err(e) = wr(io, FBPA_MR1, saved.mr1) {
+            record_first_err(&mut first, e);
+        }
     }
-    Ok(())
+    first.map_or(Ok(()), Err)
 }
 
 #[inline(never)]
@@ -1799,11 +1812,14 @@ pub fn boost_gm107_k2200_mclk(
             saved.unlock_retry_only = false;
             return Err(cause);
         }
+        // A failed unblock is kept apart from a failed register restore: the rest of the
+        // cleanup still runs, and if it all succeeds only the unlock is left to retry.
+        let mut unlock_err = None;
         let rec_res = (|| -> Result<(), MclkError> {
             if progress.post_sr_active {
                 let mut rp = RestoreProgress::default();
                 restore_p0_to_p8_while_fb_blocked(io, saved, &mut rp, &mut delay_us)?;
-                fb_unblock(io, block, &mut delay_us)?;
+                unlock_err = fb_unblock(io, block, &mut delay_us).err();
                 wr(io, FBPA_CFG0, saved.fbpa_cfg0)?;
                 restore_k2200_fbpa_tables(io, saved)?;
                 return Ok(());
@@ -1826,7 +1842,7 @@ pub fn boost_gm107_k2200_mclk(
                 )?;
                 wr(io, FBIO_CFG1, saved.r10f808)?;
                 restore_k2200_fbpa_tables(io, saved)?;
-                fb_unblock(io, block, &mut delay_us)?;
+                unlock_err = fb_unblock(io, block, &mut delay_us).err();
                 return Ok(());
             }
             restore_boost_pre_sr_regs(
@@ -1836,7 +1852,7 @@ pub fn boost_gm107_k2200_mclk(
                 progress.pre_sr_cfg0,
                 progress.pre_sr_train,
             )?;
-            fb_unblock(io, block, &mut delay_us)?;
+            unlock_err = fb_unblock(io, block, &mut delay_us).err();
             wr(io, FBIO_CFG1, saved.r10f808)?;
             restore_k2200_fbpa_tables(io, saved)?;
             Ok(())
@@ -1845,6 +1861,11 @@ pub fn boost_gm107_k2200_mclk(
             saved.recovery_pending = true;
             saved.unlock_retry_only = false;
             return Err(MclkError::recovery_failed(cause, rec_err));
+        }
+        if let Some(unlock_err) = unlock_err {
+            saved.unlock_retry_only = true;
+            saved.recovery_pending = false;
+            return Err(MclkError::recovery_failed(cause, unlock_err));
         }
         return Err(cause);
     }
@@ -2976,6 +2997,83 @@ mod tests {
         );
         assert_eq!(io.regs[&FBPA_SELF_REF], 0xc000_007f);
         assert_eq!(io.regs[&DISP_FB_LOCK], 0x0f0f_0000);
+    }
+
+    #[test]
+    fn pre_sr_restore_continues_past_a_failed_write() {
+        struct FailTrain(MockK2200);
+        impl RegisterIo for FailTrain {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == FBIO_TRAIN_910 {
+                    return Err(status::GENERIC);
+                }
+                self.0.write32(offset, value)
+            }
+        }
+
+        let mut io = FailTrain(MockK2200::new_p8());
+        let mut saved = SavedK2200Mclk::EMPTY;
+        saved.fbpa_cfg0 = 0x1234_0800;
+        saved.mr1 = 0x5a;
+        assert!(restore_boost_pre_sr_regs(&mut io, &saved, true, true, true).is_err());
+        assert_eq!(io.0.regs[&FBPA_CFG0], 0x1234_0800);
+        assert_eq!(io.0.regs[&FBPA_MR1], 0x5a);
+    }
+
+    #[test]
+    fn rollback_unblock_failure_stays_retryable() {
+        // boost fails on a timing write, the rollback restores P8 and then fails to
+        // release the display lock: the same snapshot can boost again and unlock
+        struct FailTimingAndUnblock {
+            inner: MockK2200,
+            fail_timing: bool,
+            fail_unblock: bool,
+        }
+        impl RegisterIo for FailTimingAndUnblock {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == FBPA_TIMING1 && self.fail_timing {
+                    self.fail_timing = false;
+                    return Err(status::GENERIC);
+                }
+                if offset == DISP_FB_LOCK && value != 0x0f0f_0000 && self.fail_unblock {
+                    self.fail_unblock = false;
+                    return Err(status::GENERIC);
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+
+        let mut io = FailTimingAndUnblock {
+            inner: MockK2200::new_p8(),
+            fail_timing: true,
+            fail_unblock: true,
+        };
+        let original_lock = io.inner.regs[&DISP_FB_LOCK];
+        let mut saved = SavedK2200Mclk::EMPTY;
+        let boost = |io: &mut FailTimingAndUnblock, saved: &mut SavedK2200Mclk| {
+            boost_gm107_k2200_mclk(
+                io,
+                K2200_PCI_DEVICE,
+                K2200_SUBSYSTEM_ID,
+                Gm107MclkTarget::STOCK_P0,
+                saved,
+                |_| {},
+            )
+        };
+        let err = boost(&mut io, &mut saved).unwrap_err();
+        assert!(err.is_recovery_failed());
+        assert!(!io.fail_timing && !io.fail_unblock);
+        assert!(saved.unlock_retry_only && !saved.recovery_pending);
+        assert_eq!(io.inner.regs[&DISP_FB_LOCK], 0x0f0f_0000);
+
+        boost(&mut io, &mut saved).unwrap();
+        assert_eq!(io.inner.regs[&DISP_FB_LOCK], original_lock);
     }
 
     #[test]
