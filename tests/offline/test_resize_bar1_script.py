@@ -69,6 +69,16 @@ class ResizeBar1(unittest.TestCase):
         self.wait("modprobe")
         return p, r
 
+    def test_the_modules_that_stay_unloaded_are_named(self):
+        (self.fake / "loaded").write_text("nvidia_rs_drm \nnvidia_rs_modeset \nnvidia_uvm \n")
+        (self.fake / "bin/lsmod").write_text('#!/bin/sh\ncat "$FAKE/loaded"\n')
+        # nvidia_uvm stays loaded: it is not in the list
+        (self.fake / "bin/rmmod").write_text(
+            '#!/bin/sh\n[ "$1" != nvidia_uvm ] || exit 1\nsed -i "/^$1 /d" "$FAKE/loaded"\n')
+        (self.fake / "bin/rmmod").chmod(0o755)
+        p = subprocess.run(["bash", self.script], capture_output=True, text=True, env=self.env, timeout=20)
+        self.assertIn("NOTE: unloaded and not loaded again: nvidia_rs_drm nvidia_rs_modeset.", p.stdout)
+
     def test_a_reader_that_stopped_reading_does_not_stop_the_resize(self):
         p, r = self.run_with_a_full_pipe()
         with open(self.fake / "run/nvidia-rs-desktop.lock") as lock:  # free although nobody reads yet

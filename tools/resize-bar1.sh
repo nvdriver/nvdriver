@@ -20,6 +20,8 @@
 #     (NVMe, NIC, USB, etc.) unless RESIZE_BAR1_FORCE=1 is explicitly set.
 #   - Verifies BAR1 was actually assigned at the new size in sysfs + dmesg
 #     before reloading the driver.
+#   - Loads only nvidia_rs again, not the display and UVM modules it unloaded
+#     (it says which): how they are loaded depends on the desktop setup.
 set -u
 
 DRIVER_MOD=${NVDRIVER_MODULE:-nvidia_rs}
@@ -44,14 +46,16 @@ exec > "$LOG" 2>&1 || { echo "FATAL: cannot write $LOG; nothing changed" >&3; ex
 # last step, and a GPU has memory decode off until the rescan.
 trap '' INT TERM HUP PIPE
 # Shown without the lock, and for 10 s at most if nobody reads. KILL: cat inherits the ignored TERM.
-trap 'exec 9>&-; timeout --foreground -s KILL 10 cat "$LOG" >&3' EXIT
+unloaded=""
+trap '[ -z "$unloaded" ] || echo "NOTE: unloaded and not loaded again:$unloaded. Load them before a display manager or CUDA needs them."
+  exec 9>&-; timeout --foreground -s KILL 10 cat "$LOG" >&3' EXIT
 
 echo "== stopping GPU users, unloading driver =="
 systemctl stop nvidia-persistenced 2>/dev/null
 fuser -k /dev/nvidia* 2>/dev/null
 sleep 2
 for m in nvidia_drm nvidia_modeset nvidia_rs_modeset_bridge nvidia_rs_drm nvidia_rs_modeset nvidia_uvm nvidia_rs_uvm_bridge; do
-  lsmod | grep -q "^$m " && rmmod "$m"
+  lsmod | grep -q "^$m " && rmmod "$m" && unloaded="$unloaded $m"
 done
 # nvidia_rs holds a reference on itself for every GPU it is bound to, so rmmod works only after the unbind. Not with a
 # module on top of it that did not unload: that one still uses the GPU.
