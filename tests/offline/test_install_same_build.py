@@ -44,6 +44,19 @@ class SameBuildTests(unittest.TestCase):
         self.assertIn("needs readelf", result.stderr)
         self.assertLess(source.index("command -v readelf"), source.index('echo "== build =="'))
 
+    def test_missing_built_id_stops_before_unload(self):
+        source = (ROOT / "install.sh").read_text()
+        start = source.index("make modules\n") + len("make modules\n")
+        end = source.index("KO_FILES=", start)
+        command = "nv_rs_module_file_build_id() { return 1; }\n"
+        result = subprocess.run(["bash", "-c", command + source[start:end]], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("build ID", result.stderr)
+        self.assertLess(end, source.index('echo "== unload =="'))
+        command = "nv_rs_module_file_build_id() { return 0; }\n"
+        result = subprocess.run(["bash", "-c", command + source[start:end]], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0)
+
     def test_install_runs_the_check(self):
         self.assertIn("nv_rs_module_runs_file nvidia_rs kernel-open/nvidia_rs.ko ||",
                       (ROOT / "install.sh").read_text())

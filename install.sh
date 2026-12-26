@@ -252,6 +252,10 @@ install_volta_forever() {
 
 echo "== build =="
 make modules
+nv_rs_module_file_build_id kernel-open/nvidia_rs.ko >/dev/null || {
+  echo "ERROR: freshly built nvidia_rs.ko has no readable build ID; nothing was unloaded." >&2
+  exit 1
+}
 KO_FILES=(kernel-open/nvidia_rs.ko)
 HAS_MODESET_KO=0
 HAS_DRM_KO=0
