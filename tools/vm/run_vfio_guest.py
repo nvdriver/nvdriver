@@ -358,6 +358,10 @@ def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) ->
         except subprocess.TimeoutExpired:
             raise HostStepStuck(proc.pid, cmd, group_members(proc.pid)) from exc
         raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
     res = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
     if check:
         res.check_returncode()
