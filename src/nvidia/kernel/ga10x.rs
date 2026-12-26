@@ -22,6 +22,7 @@ use crate::pci::{
 };
 use nv_rs_core::gpu::ga10x_gsp::{self as fw, function};
 use nv_rs_core::gpu::gsp_xid::ChannelProcess;
+use nv_rs_core::gpu::nvlink_gsp;
 use nv_rs_core::gpu::gsp_rpc::{
     FREE_PAYLOAD_BYTES, RM_ALLOC_HEADER_BYTES, RM_CONTROL_HEADER_BYTES,
 };
@@ -66,6 +67,8 @@ const LAPTOP_TGP_APPLY_RETRY_MAX: u8 = 5;
 
 unsafe extern "C" {
     fn nv_rs_ga10x_gsp_enabled() -> bool;
+    /// `ga10x_nvlink` (ga10x_adapter.c): never NULL.
+    fn nv_rs_ga10x_nvlink() -> *const core::ffi::c_char;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_pci_dsn(pci: *mut c_void) -> u64;
     fn nv_rs_pci_is_removed(pci: *mut c_void) -> bool;
@@ -4582,6 +4585,67 @@ impl Ga10xGpu {
             hi | u64::from(hubs & 0xff) << 48 | u64::from(gen4) << 63,
         );
     }
+    /// `ga10x_nvlink=probe`: the read-only NVLink queries stock's CPU-RM sends GSP-RM (discovery, IOCTRL info,
+    /// ARE_LINKS_TRAINED, link and clock info; [`nvlink_gsp::run_probe`]), on GSP-RM's internal client, each
+    /// answer logged. Off (the default) sends nothing. An unknown value is logged and sends nothing. Nothing it
+    /// finds is kept and no failure of it fails the boot (stock divergence SD-300).
+    #[inline(never)]
+    pub(crate) fn nvlink_probe(&mut self) -> Option<nvlink_gsp::ProbeReport> {
+        // SAFETY: no arguments; reads a module parameter that is a NUL-terminated string for the module's life.
+        let value = unsafe { core::ffi::CStr::from_ptr(nv_rs_ga10x_nvlink()) }.to_bytes();
+        match nvlink_gsp::Mode::parse(value) {
+            Some(nvlink_gsp::Mode::Off) => return None,
+            Some(nvlink_gsp::Mode::Probe) => {}
+            None => {
+                ga10x_gsp::error(self.pci, b"ga10x_nvlink: unknown value (off or probe); off\0", 0, 0, 0, 0);
+                return None;
+            }
+        }
+        // The probe shares boot's GSP-RM transport, whose third unanswered request gives GSP-RM up
+        // (`rpc_timed_out`). It stops at its first transport error, so it can add at most one; it runs only while
+        // none has been counted, so an optional diagnostic can never be the request that fails the boot.
+        if self.gsp.is_null() {
+            return None;
+        }
+        // SAFETY: `gsp` is non-null (checked above) and points to this GPU's transport, owned by `self` for the
+        // whole boot; this is a plain read of one field.
+        let timeouts = unsafe { (*self.gsp).rpc_timeouts() };
+        if timeouts != 0 {
+            ga10x_gsp::error(
+                self.pci,
+                b"nvlink probe: skipped, GSP-RM already left requests unanswered this boot (count)\0",
+                u64::from(timeouts),
+                0,
+                0,
+                0,
+            );
+            return None;
+        }
+        let layout = nvlink_gsp::Layout::for_firmware(self.gmc());
+        let Ok(mut pb) = crate::ga10x_mem::params(layout.map_or(0, |l| l.max_param_bytes())) else {
+            ga10x_gsp::error(self.pci, b"nvlink probe: no memory for its parameters; skipped\0", 0, 0, 0, 0);
+            return None;
+        };
+        struct Gsp<'a>(&'a mut Ga10xGpu);
+        impl nvlink_gsp::ProbeTransport for Gsp<'_> {
+            fn control(&mut self, cmd: u32, params: &mut [u8]) -> Result<(u32, bool), i32> {
+                // only the probe's read-only controls leave through here
+                if !nvlink_gsp::is_probe_command(cmd) {
+                    return Err(EINVAL);
+                }
+                let (c, s) = (self.0.mem.info.client, self.0.mem.info.subdevice);
+                self.0.rm_control_with_copyback(c, s, cmd, params)
+            }
+        }
+        struct Log(*mut c_void);
+        impl nvlink_gsp::ProbeLog for Log {
+            fn note(&mut self, what: &'static [u8], a: u64, b: u64, c: u64, d: u64) {
+                ga10x_gsp::note(self.0, what, a, b, c, d);
+            }
+        }
+        let mut log = Log(self.pci);
+        Some(nvlink_gsp::run_probe(layout, &mut Gsp(self), pb.get(), &mut log))
+    }
     /// Whether a channel of GR0's runlist keeps the engine busy (`NV_CHRAM_CHANNEL_ENG_BUSY`). Work that waits for a
     /// semaphore does not. Without the address of the channel RAM the answer is yes. `seen` collects the status bits of
     /// all channels.
@@ -4994,6 +5058,9 @@ impl Ga10xGpu {
         if ga100 {
             self.ce_pce_lce_update();
         }
+        // opt-in (`ga10x_nvlink=probe`) and read-only; skipped once a request went unanswered, so it never spends the
+        // timeout budget the boot needs
+        let _ = self.nvlink_probe();
         if self.mem.ce_class_db {
             self.ce_class_db();
             // Only copy-engine flags affect copy-engine admission.
@@ -8437,6 +8504,126 @@ mod tests {
             },
         );
         assert_eq!(dup_res, Ok(0x57));
+    }
+
+    unsafe extern "C" {
+        fn fixture_set_ga10x_nvlink(value: *const core::ffi::c_char);
+    }
+
+    /// Sets `ga10x_nvlink` for one test and puts `off` back after it.
+    struct NvlinkParam;
+    impl NvlinkParam {
+        fn set(value: &'static core::ffi::CStr) -> Self {
+            // SAFETY: the fixture keeps the pointer; `value` lives for the whole program.
+            unsafe { fixture_set_ga10x_nvlink(value.as_ptr()) };
+            NvlinkParam
+        }
+    }
+    impl Drop for NvlinkParam {
+        fn drop(&mut self) {
+            // SAFETY: as in `set`.
+            unsafe { fixture_set_ga10x_nvlink(c"off".as_ptr()) };
+        }
+    }
+
+    /// `ga10x_nvlink` off (the default) or an unknown value: the boot step sends no control at all.
+    #[test]
+    fn nvlink_param_off_sends_nothing() {
+        for value in [c"off", c"", c"bogus"] {
+            let _param = NvlinkParam::set(value);
+            let (report, writes) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+                let report = crate::ga10x::with_test_control_gpu(0x0007_0201, &mut *gsp, || {
+                    crate::ga10x::get(0x0007_0201).unwrap().nvlink_probe()
+                });
+                (report, gsp.test_cmdq_writes())
+            });
+            assert_eq!(report, None, "{value:?}");
+            assert_eq!(writes, 0, "{value:?}");
+        }
+    }
+
+    /// `ga10x_nvlink=probe` on 580 GSP-RM: the four read-only controls on the internal subdevice, each answered,
+    /// decoded in the 580 layout; a GA102 with 4 trained links.
+    #[test]
+    fn nvlink_probe_sends_the_read_only_controls_and_decodes_them() {
+        use nv_rs_core::gpu::nvlink_gsp::Layout;
+        let _param = NvlinkParam::set(c"probe");
+        let h = RM_CONTROL_HEADER_BYTES;
+        let reply = |n: usize, fill: &dyn Fn(&mut [u8])| {
+            let mut b = std::vec![0u8; h + n];
+            fill(&mut b[h..]);
+            b
+        };
+        let device = reply(1056, &|p| {
+            fw::wr32(p, 0, 1).unwrap(); // ioctrlMask
+            fw::wr64(p, 16, 0xf).unwrap(); // discoveredLinks
+            fw::wr32(p, 24, 5).unwrap(); // ipVerNvlink: 3.0
+            fw::wr32(p, 28, 4).unwrap(); // maxSupportedLinks
+        });
+        let ioctrl = reply(32, &|_| {});
+        let trained = reply(72, &|p| p[5..9].copy_from_slice(&[1; 4]));
+        let clock = reply(3616, &|p| {
+            for i in 0..4 {
+                fw::wr32(p, 32 + 56 * i + 4, 3).unwrap(); // LINK_STATE_ACTIVE
+                p[32 + 56 * i + 1] = 1; // bLinkConnectedToPeer
+            }
+        });
+        let replies: [(u32, &[u8]); 4] = [
+            (fw::function::GSP_RM_CONTROL, &device),
+            (fw::function::GSP_RM_CONTROL, &ioctrl),
+            (fw::function::GSP_RM_CONTROL, &trained),
+            (fw::function::GSP_RM_CONTROL, &clock),
+        ];
+        let (report, first) = crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+            let report = crate::ga10x::with_test_control_gpu(0x0007_0202, &mut *gsp, || {
+                crate::ga10x::get(0x0007_0202).unwrap().nvlink_probe()
+            });
+            (report, gsp.test_cmdq_payload(0, h))
+        });
+        // the first control is GET_NVLINK_DEVICE_INFO with its 580 size
+        assert_eq!(fw::rd32(&first, 8).ok(), Some(0x2080_0a87));
+        assert_eq!(fw::rd32(&first, 16).ok(), Some(1056));
+        let r = report.unwrap();
+        assert_eq!(r.layout, Some(Layout::R580));
+        assert_eq!((r.sent, r.failed, r.transport_error), (4, 0, false));
+        assert!(r.device_answered && r.trained_answered);
+        assert_eq!((r.discovered, r.trained, r.active, r.peer), (0xf, 0xf, 0xf, 0xf));
+    }
+
+    /// A refused discovery (`NV_ERR_NOT_SUPPORTED`, as on a GPU without NVLink) ends the probe after one control.
+    #[test]
+    fn nvlink_probe_stops_when_gsp_has_no_nvlink() {
+        let _param = NvlinkParam::set(c"probe");
+        let mut refused = std::vec![0u8; RM_CONTROL_HEADER_BYTES + 1056];
+        fw::wr32(&mut refused, 12, 0x56).unwrap();
+        let (report, writes) =
+            crate::ga10x_gsp::with_test_rm_replies(&[(fw::function::GSP_RM_CONTROL, &refused)], |gsp| {
+                let report = crate::ga10x::with_test_control_gpu(0x0007_0203, &mut *gsp, || {
+                    crate::ga10x::get(0x0007_0203).unwrap().nvlink_probe()
+                });
+                (report, gsp.test_cmdq_writes())
+            });
+        let r = report.unwrap();
+        assert_eq!((r.sent, r.failed, r.device_answered), (1, 1, false));
+        assert!(writes >= 1);
+    }
+
+    /// `ga10x_nvlink=probe` after GSP-RM already left a request unanswered this boot: skipped, no control sent, so the
+    /// optional probe never spends the unanswered-request budget the boot needs (`rpc_timed_out`).
+    #[test]
+    fn nvlink_probe_is_skipped_once_a_request_went_unanswered() {
+        let _param = NvlinkParam::set(c"probe");
+        for counted in [1u8, 2] {
+            let (report, writes) = crate::ga10x_gsp::with_test_rm_replies(&[], |gsp| {
+                gsp.set_rpc_timeouts_for_test(counted);
+                let report = crate::ga10x::with_test_control_gpu(0x0007_0204, &mut *gsp, || {
+                    crate::ga10x::get(0x0007_0204).unwrap().nvlink_probe()
+                });
+                (report, gsp.test_cmdq_writes())
+            });
+            assert_eq!(report, None, "{counted}");
+            assert_eq!(writes, 0, "{counted}");
+        }
     }
 
 }

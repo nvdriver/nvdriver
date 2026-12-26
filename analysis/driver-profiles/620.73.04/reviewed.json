@@ -218,5 +218,9 @@
  "vectors:sysinfo.rs": {
   "evidence": "3fc6b6b1eebf844a",
   "note": "d3742889: the only change is the DEFAULT_TIMEOUT_US SEQ32_3U after HOST_PAGE_SIZE; encode_system_info ported, and system_info_follows_reference_call_sequence now replays every profile's vectors/sysinfo.rs under that profile (same evidence as analysis/driver-profiles/620.85.02/reviewed.json for this id)"
+ },
+ "control:0x4b01b3:0x20800a87": {
+  "evidence": "903d228d780e4ac6",
+  "note": "INTERNAL_NVLINK_GET_NVLINK_DEVICE_INFO grew 1056 -> 2136 B (NV2080_CTRL_INTERNAL_NVLINK_MAX_ARR_SIZE 64 -> 128, ctrl2080internal.h 580.178.04 :4963, 620.85.02 :5045). nvdriver sends it only to GSP-RM from the kernel (ga10x_nvlink=probe), never from a userspace caller, and picks the 580 or 620 layout by the booted GSP-RM firmware (nvlink_gsp.rs Layout::for_firmware), so the userspace release's size does not apply."
  }
 }
