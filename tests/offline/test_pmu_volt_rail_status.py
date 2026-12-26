@@ -57,6 +57,7 @@ FUNCTIONS = [
     "pmu_fan_load_on",
     "teardown_gv100_pmu_fan",
     "show_fan_in_hwmon",
+    "publish_fan_to_rm",
     "runtime_pmu_fan_status",
     "pmu_fan_cooler_status",
     "pmu_surface_at",
@@ -132,11 +133,17 @@ def extract_tick(source: str) -> str:
     after = body.index(end, hbm)
     assert not re.search(r"gv100_p0_boost|PmuIo|parts_ptr", body[hbm:after])
     body = body[:hbm] + body[after:]
+    # The fan query is a closure of its own, which the start uses too.
+    ask = source[source.index("let ask_fan = |"):start]
+    ask = re.search(r"let mut pio = PmuIo \{ registers, parts \};\n(.*?)\n {32}\};\n", ask, re.S)
+    assert ask and body.count("ask_fan(regs);") == 1
+    body = body.replace("ask_fan(regs);", "ask_fan(&mut *io);")
     fields = source[source.index("struct TickAux {"):]
     fields = fields[:fields.index("\n}") + 2]
     fields = re.sub(r"    (?:\w*hbm\w*|prev_ecc_\w+|known_subp_dbe|seen_instability_epoch): .*\n", "", fields)
     return (
         fields
+        + "\nfn ask_fan(io: &mut PmuIo<'_, '_>) -> bool {\nlet mut pio = &mut *io;\n" + ask[1] + "\n}"
         + "\n#[allow(unused, clippy::all)]\nfn tick(io: &mut PmuIo<'_, '_>, run: &mut Runtime) {\n"
         "let parts_ptr = io.state;\n"
         "let Runtime { p0_state, tick_aux, volt_raised: raised, boot_volt_cap, ina3221_loc } = run;\n"
@@ -235,10 +242,6 @@ def extract_production(bringup_path: Path) -> str:
         "    on_active: &dyn Fn(&mut PmuIo<'_, '_>) -> bool) -> Result<(), i32> {\n"
         + gate + "        startup\n}"
     )
-    on_active_src = source[source.index("                                    let on_active = |"):]
-    on_active_src = on_active_src[:on_active_src.index("                                    *runtime_result =")]
-    assert "pmu_fan_startup_pmu_alive(&pio)" in on_active_src
-    assert "&on_active," in source
     chunks.extend(re.findall(r"^const (?:START_VOLT_TRIES|TICK_PMU_US|POWER_READ_US): \w+ = \w+;$", source, re.M))
     start = source.index("struct RuntimeP0State {")
     state = source[start:source.index("\n}", start) + 2].replace("crate::gpu::", "gpu::")
@@ -246,6 +249,8 @@ def extract_production(bringup_path: Path) -> str:
     start = source.index("impl RuntimeP0State {")
     chunks.append(source[start:source.index("\n}", start) + 2])
     chunks.append(extract_tick(source))
+    # And once before the opener can ask for the fan.
+    assert re.search(r"&mut on_gr_reset,\s+&ask_fan,\s+&mut on_tick,", source)
     no_fan = "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum NoFanSession {"
     for marker in ("#[derive(Clone, Copy, Default)]\nstruct Unloaded {", "struct FanSession {", no_fan):
         start = source.index(marker)
