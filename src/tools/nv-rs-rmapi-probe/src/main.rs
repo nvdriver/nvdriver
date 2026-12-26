@@ -275,8 +275,8 @@ fn parse_args(program: &str, args: &[String]) -> Result<CliAction, String> {
                 let Some(value) = args.get(index) else {
                     return Err(format!("{program}: --node needs a path"));
                 };
-                if value.is_empty() {
-                    return Err(format!("{program}: --node needs a nonempty path"));
+                if value.is_empty() || value.starts_with("--") || value == "-h" {
+                    return Err(format!("{program}: --node needs a path"));
                 }
                 node_arg = Some(value.clone());
             }
@@ -538,8 +538,17 @@ mod tests {
                 node: Some("/dev/nvidia-rs-rmapi-gpu7".to_owned()),
             })
         );
+        assert_eq!(
+            parse_args("probe", &argv(&["--node=--literal"])),
+            Ok(CliAction::Probe {
+                node: Some("--literal".to_owned()),
+            })
+        );
         assert!(parse_args("probe", &argv(&["--node"])).is_err());
         assert!(parse_args("probe", &argv(&["--node", ""])).is_err());
+        assert!(parse_args("probe", &argv(&["--node", "--list"])).is_err());
+        assert!(parse_args("probe", &argv(&["--node", "--help"])).is_err());
+        assert!(parse_args("probe", &argv(&["--node", "-h"])).is_err());
         assert!(parse_args("probe", &argv(&["--node="])).is_err());
         assert!(parse_args("probe", &argv(&["--list", "--node=/dev/x"])).is_err());
         assert!(parse_args("probe", &argv(&["--bogus"])).is_err());
