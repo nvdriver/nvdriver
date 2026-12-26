@@ -450,10 +450,7 @@ void nv_rs_hbm_clock_backoff_log(u32 from_khz, u32 to_khz, u32 from_ndiv, u32 to
             to_khz / 1000, (to_khz % 1000) / 100,
             from_ndiv, to_ndiv, lock_us, reasons);
 }
-/* One line per poll, whatever the number of subpartitions: nvdriver-tune lowers the memory clock once per line.
- * Bit 2 * partition + subpartition of risen_subps is set where the count is above its last known value. The total can
- * rise without such a count, when a partition can be read again. If it could not be read at the start either, its old
- * counts are named without a new error. There is no address to print (stock divergence SD-112). */
+/* One line per poll for DBE increases over known baselines, without addresses (stock divergence SD-112). */
 void nv_rs_ecc_dbe_xid_log(u32 gpu_id, u64 delta_dbe, u64 total_dbe, u64 total_sbe,
                            u32 active_ndiv, u32 risen_subps)
 {
@@ -669,7 +666,7 @@ bool nv_rs_v100_pmu_power(void) { return v100_pmu_power; }
 
 static bool v100_power_balance = false;
 module_param(v100_power_balance, bool, 0444);
-MODULE_PARM_DESC(v100_power_balance, "GV100: enable PMU power-balance groundwork (no-raise startup VOLT groups; default off)");
+MODULE_PARM_DESC(v100_power_balance, "GV100: enable PMU power-balance groundwork (no-raise startup VOLT groups, CLK groups 1..5; default off)");
 bool nv_rs_v100_power_balance(void) { return v100_power_balance; }
 void nv_rs_pmu_power_log(u32 gpu_id, u32 stage, u32 a, u32 b, u32 c)
 {
