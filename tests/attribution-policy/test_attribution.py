@@ -28,6 +28,15 @@ class AttributionTests(unittest.TestCase):
         self.assertTrue(namespace['check_commit'](commit(2, name='Claude 4')))
         self.assertTrue(namespace['check_commit'](commit(3, email='noreply@anthropic.com')))
 
+    def test_trailer_line_endings(self):
+        for before, after in (('\n\n', '\n'), ('\r\n\r\n', '\r\n'),
+                              ('\n\r\n', '\r\n'), ('\r\n\r\n', '\n'),
+                              ('\r\n\r\n', ''), ('\r\r', '\r')):
+            with self.subTest(before=before, after=after):
+                template = 'Subject' + before + '\tCo-Authored-By : {}' + after
+                self.assertTrue(namespace['check_commit'](commit(1, template.format('Claude 4 <noreply@example.com>'))))
+                self.assertFalse(namespace['check_commit'](commit(1, template.format('Gemini Smith <human@example.com>'))))
+
     def test_pagination_and_incomplete(self):
         commits = [commit(n) for n in range(1, 202)]
         with patch.dict(namespace, {'api': lambda path: commits[(int(path.rsplit('=', 1)[1])-1)*100:int(path.rsplit('=', 1)[1])*100]}):
@@ -112,6 +121,14 @@ class AttributionTests(unittest.TestCase):
                         f.flush()
                         namespace['main']()
 
+                for field, prefix, suffix in (('title', '', '\r\n'), ('body', 'Summary\n\r\n', '\r\n')):
+                    with self.subTest(field=field):
+                        with patch.dict(pr, {field: prefix + 'Co-authored-by: Copilot <x@y>' + suffix}):
+                            with self.assertRaisesRegex(ValueError, 'AI co-author in PR title or body'):
+                                namespace['main']()
+                        with patch.dict(pr, {field: prefix + 'Co-authored-by: Claude Smith <human@example.com>' + suffix}):
+                            namespace['main']()
+
                 for parents in ([head, base], [base, 'e' * 40], [base], [base, head, head]):
                     with self.subTest(parents=parents), patch.dict(run_commit, parents=[{'sha': sha} for sha in parents]):
                         with self.assertRaisesRegex(ValueError, 'does not match event base and head'):
@@ -158,6 +175,12 @@ class AttributionTests(unittest.TestCase):
             self.skipTest('set ATTRIBUTION_3243_FIXTURE to API fixture')
         for item in json.loads(Path(path).read_text()):
             self.assertTrue(namespace['check_commit'](item), item['sha'])
+            message = item['commit']['message'].rstrip('\r\n')
+            for eol in ('\n', '\r\n'):
+                with self.subTest(sha=item['sha'], eol=eol):
+                    converted = eol.join(message.splitlines()) + eol
+                    with patch.dict(item['commit'], message=converted):
+                        self.assertTrue(namespace['check_commit'](item), item['sha'])
 
 
 if __name__ == '__main__':

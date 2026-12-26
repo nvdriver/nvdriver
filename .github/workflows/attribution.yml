@@ -49,6 +49,7 @@ jobs:
           def check_text(text):
               if not isinstance(text, str):
                   raise ValueError('missing message')
+              text = text.replace('\r\n', '\n').replace('\r', '\n')
               return any(ai_identity(m.group(1)) for m in TRAILER.finditer(text))
 
 
