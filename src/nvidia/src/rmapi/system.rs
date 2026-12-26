@@ -303,8 +303,7 @@ impl GpuTable {
     /// GSP-RM (GA10x+) GPUs use the raw BAR1 path in `gsp_route::ga10x_peer_bar1` and must
     /// never be admitted behind a translating IOMMU by `FORCE_P2P_BAR1_DIRECT`.
     pub fn pcie_direct_bar1_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        let required =
-            crate::rmapi::client::FORCE_P2P_DEFAULT | crate::rmapi::client::FORCE_P2P_BAR1_DIRECT;
+        let required = crate::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
         (self.force_p2p & required) == required
             && !self.uses_gsp_rm_for(gpu_a)
             && !self.uses_gsp_rm_for(gpu_b)
@@ -1608,5 +1607,28 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn partial_direct_bar1_mask_does_not_pass_direct_admission() {
+        let mut table = GpuTable::new();
+        let make_gpu = |bus: u8, minor: u32| Gpu {
+            card: card(bus, minor),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: None,
+            opens: 0,
+        };
+        assert_eq!(table.add(make_gpu(0x04, 0)), Ok(0));
+        assert_eq!(table.add(make_gpu(0x17, 1)), Ok(1));
+
+        table.force_p2p = crate::rmapi::client::FORCE_P2P_BAR1_DIRECT | 0x01;
+        assert!(table.pcie_p2p_allowed_pair(0x0400, 0x1700));
+        assert!(!table.pcie_direct_bar1_allowed_pair(0x0400, 0x1700));
+
+        table.force_p2p = crate::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
+        assert!(table.pcie_p2p_allowed_pair(0x0400, 0x1700));
+        assert!(table.pcie_direct_bar1_allowed_pair(0x0400, 0x1700));
     }
 }

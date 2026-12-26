@@ -2216,7 +2216,7 @@ pub(crate) unsafe fn p2p_transport_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
     false
 }
 
-/// True when `force_p2p` includes `FORCE_P2P_BAR1_DIRECT` (`0x400`).
+/// True when `force_p2p` includes the full `FORCE_P2P_BAR1_DIRECT_MASK` (`0x411`).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn direct_bar1_p2p_requested() -> bool {
     unsafe {
@@ -2224,7 +2224,8 @@ pub(crate) unsafe fn direct_bar1_p2p_requested() -> bool {
         if ptr.is_null() {
             return false;
         }
-        ((&*ptr).gpus.force_p2p & nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT) != 0
+        let required = nv_rs_core::rmapi::client::FORCE_P2P_BAR1_DIRECT_MASK;
+        ((&*ptr).gpus.force_p2p & required) == required
     }
 }
 
@@ -2290,9 +2291,7 @@ pub(crate) unsafe fn retain_direct_peer_bar1_bus(
     len: u64,
 ) -> Option<u64> {
     unsafe {
-        if !(pcie_direct_bar1_allowed(local_gpu, owner_gpu)
-            || pcie_p2p_allowed(local_gpu, owner_gpu))
-        {
+        if !pcie_direct_bar1_allowed(local_gpu, owner_gpu) {
             return None;
         }
         let end = vram_off.checked_add(len)?;
@@ -2389,7 +2388,7 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
         let has_nvlink =
             nvlink_link_count(local_gpu, remote_gpu) > 0 && nvlink_link_count(remote_gpu, local_gpu) > 0;
         let force_direct = !has_nvlink
-            && (direct_bar1_p2p_requested()
+            && (pcie_direct_bar1_allowed(local_gpu, remote_gpu)
                 || lacks_p2p_mailbox(local_gpu)
                 || lacks_p2p_mailbox(remote_gpu)
                 || gpus.has_translating_iommu(local_gpu)
@@ -2470,11 +2469,18 @@ pub(crate) unsafe fn setup_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) -> Option<(u
         let bar1_a = gpus.bar1_phys(gpu_a)?;
         let bar0_b = gpus.bar0_phys(gpu_b)?;
         let bar1_b = gpus.bar1_phys(gpu_b)?;
-        let force_direct = direct_bar1_p2p_requested()
-            || lacks_p2p_mailbox(gpu_a)
-            || lacks_p2p_mailbox(gpu_b)
-            || gpus.has_translating_iommu(gpu_a)
-            || gpus.has_translating_iommu(gpu_b);
+        let has_nvlink =
+            nvlink_link_count(gpu_a, gpu_b) > 0 && nvlink_link_count(gpu_b, gpu_a) > 0;
+        let direct_allowed = pcie_direct_bar1_allowed(gpu_a, gpu_b);
+        let force_direct = !has_nvlink
+            && (direct_allowed
+                || lacks_p2p_mailbox(gpu_a)
+                || lacks_p2p_mailbox(gpu_b)
+                || gpus.has_translating_iommu(gpu_a)
+                || gpus.has_translating_iommu(gpu_b));
+        if force_direct && !direct_allowed {
+            return None;
+        }
         (&mut *ptr::addr_of_mut!(LIVE_ENGINES))
             .setup_p2p_mailbox(gpu_a, bar0_a, bar1_a, gpu_b, bar0_b, bar1_b, force_direct)
     }

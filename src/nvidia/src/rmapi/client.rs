@@ -35,6 +35,8 @@ pub const FORCE_P2P_ATOMICS_BIT: u32 = 0x200;
 /// Opt-in bit in `force_p2p` (`0x411`) to enable direct PCIe BAR1 P2P via `dma_map_resource`
 /// on chips without the `0x139000` P2P mailbox (e.g. GM107) and/or behind a translating IOMMU.
 pub const FORCE_P2P_BAR1_DIRECT: u32 = 0x400;
+/// Full admission mask required for `dma_map_resource`-backed direct BAR1 PCIe P2P (`0x411`).
+pub const FORCE_P2P_BAR1_DIRECT_MASK: u32 = FORCE_P2P_DEFAULT | FORCE_P2P_BAR1_DIRECT;
 /// `NV0000_CTRL_SYSTEM_GET_P2P_CAPS_ATOMICS_SUPPORTED` (bit 4).
 pub const P2P_CAPS_ATOMICS_SUPPORTED: u32 = 1 << 4;
 
@@ -1653,7 +1655,8 @@ pub fn p2p_caps_matrix(system: &dyn SystemView, params: &mut [u8]) -> NvStatus {
             };
             let idx = a * 8 + b;
             if id_a == id_b {
-                let direct_bar1 = (system.force_p2p() & FORCE_P2P_BAR1_DIRECT) != 0;
+                let direct_bar1 =
+                    (system.force_p2p() & FORCE_P2P_BAR1_DIRECT_MASK) == FORCE_P2P_BAR1_DIRECT_MASK;
                 let loopback = if system.lacks_p2p_mailbox(id_a) && !direct_bar1 {
                     0
                 } else {
@@ -2810,8 +2813,7 @@ pub(crate) mod tests {
             }
             fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
                 gpu_a != gpu_b
-                    && (self.force_p2p & FORCE_P2P_DEFAULT) != 0
-                    && (self.force_p2p & FORCE_P2P_BAR1_DIRECT) != 0
+                    && (self.force_p2p & FORCE_P2P_BAR1_DIRECT_MASK) == FORCE_P2P_BAR1_DIRECT_MASK
             }
             fn sli_over_pcie(&self) -> bool {
                 self.sli_over_pcie

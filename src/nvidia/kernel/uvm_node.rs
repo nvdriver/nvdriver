@@ -999,6 +999,7 @@ impl SysmemPageTree {
         self.managed_unmap_skipped = false;
         self.tlb_flush_needed = false;
         self.channel_tlb_dirty = false;
+        self.direct_bar1_peers = [0; 8];
         if let Some(root) = self.alloc_page(0) {
             self.token = token;
             self.rm_space_id = rm_space_id;
@@ -1148,19 +1149,17 @@ impl SysmemPageTree {
         self.unmapped.clear_and_free();
         self.unmapped_lost = false;
         self.has_pending_splits = false;
-        let can_release_peers = (!self.tlb_rollback_pending && !self.clear_refused) || self.stopped;
         #[cfg(not(nv_rs_edu_guest))]
-        if can_release_peers {
-            for peer in self.direct_bar1_peers.iter_mut() {
-                if *peer != 0 {
-                    unsafe { rmapi_node::teardown_p2p_mailbox_pair_unlocked(self.gpu_id, *peer) };
-                    *peer = 0;
-                }
+        for peer in self.direct_bar1_peers.iter_mut() {
+            if *peer != 0 {
+                unsafe { rmapi_node::teardown_p2p_mailbox_pair_unlocked(self.gpu_id, *peer) };
+                *peer = 0;
             }
         }
         #[cfg(nv_rs_edu_guest)]
-        let _ = can_release_peers;
-        self.direct_bar1_peers = [0; 8];
+        {
+            self.direct_bar1_peers = [0; 8];
+        }
         self.tlb_rollback_pending = false;
         self.pending_big_restore = None;
         self.pending_orphan_clear = None;
@@ -3227,19 +3226,6 @@ impl SysmemPageTree {
     /// came earlier under `nv_rs_uvm_lock`.
     fn note_tlb_invalidated(&mut self) {
         self.clear_all_pending_splits();
-        let can_release_peers = (!self.tlb_rollback_pending && !self.clear_refused) || self.stopped;
-        #[cfg(not(nv_rs_edu_guest))]
-        if can_release_peers {
-            for peer in self.direct_bar1_peers.iter_mut() {
-                if *peer != 0 {
-                    unsafe { rmapi_node::teardown_p2p_mailbox_pair_unlocked(self.gpu_id, *peer) };
-                    *peer = 0;
-                }
-            }
-        }
-        #[cfg(nv_rs_edu_guest)]
-        let _ = can_release_peers;
-        self.direct_bar1_peers = [0; 8];
         self.tlb_rollback_pending = false;
         self.channel_tlb_dirty = false;
         self.tlb_flush_needed = false;
@@ -25065,5 +25051,34 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[test]
+    fn direct_bar1_peers_survive_tlb_invalidate_and_reset_on_destroy_and_init() {
+        let mut tree = SysmemPageTree::new();
+        tree.direct_bar1_peers = [0x0400, 0x1700, 0, 0, 0, 0, 0, 0];
+
+        // Ordinary successful TLB invalidate must keep retained direct-BAR1 peer records.
+        tree.tlb_rollback_pending = false;
+        tree.clear_refused = false;
+        tree.note_tlb_invalidated();
+        assert_eq!(tree.direct_bar1_peers, [0x0400, 0x1700, 0, 0, 0, 0, 0, 0]);
+
+        // Rollback TLB invalidate must also preserve ownership rather than erasing records.
+        tree.tlb_rollback_pending = true;
+        tree.clear_refused = true;
+        tree.note_tlb_invalidated();
+        assert_eq!(tree.direct_bar1_peers, [0x0400, 0x1700, 0, 0, 0, 0, 0, 0]);
+
+        // destroy() releases and clears all retained peer slots.
+        let mut pools = SemaphorePoolTable::new();
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
+        assert_eq!(tree.direct_bar1_peers, [0; 8]);
+
+        // init() clears any stale peer entries before reusing a tree slot.
+        tree.direct_bar1_peers = [0x6500, 0, 0, 0, 0, 0, 0, 0];
+        let _ = tree.init(0, 0, 0);
+        assert_eq!(tree.direct_bar1_peers, [0; 8]);
+        unsafe { with_rmapi_lock(|| tree.destroy(&mut pools)) };
     }
 }

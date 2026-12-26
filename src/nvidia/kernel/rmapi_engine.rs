@@ -14646,6 +14646,10 @@ impl Engine for LiveEnginePool {
         if !unsafe { crate::rmapi_node::p2p_transport_allowed(gpu_a, gpu_b) } {
             return None;
         }
+        let has_nvlink = self.nvlink_mask_between(gpu_a, gpu_b) != 0
+            && self.nvlink_mask_between(gpu_b, gpu_a) != 0;
+        let force_direct =
+            !has_nvlink && unsafe { crate::rmapi_node::pcie_direct_bar1_allowed(gpu_a, gpu_b) };
         self.setup_p2p_mailbox(
             gpu_a,
             bar0_a,
@@ -14653,7 +14657,7 @@ impl Engine for LiveEnginePool {
             gpu_b,
             bar0_b,
             bar1_b,
-            unsafe { crate::rmapi_node::direct_bar1_p2p_requested() },
+            force_direct,
         )
     }
 

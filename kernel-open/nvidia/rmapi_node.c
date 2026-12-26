@@ -16265,8 +16265,8 @@ int nv_rs_rmapi_node_init(void)
         }
         nv_rs_rmapi_probe_cpu_info(state);
         {
-            u32 eff_force_p2p = (sli_over_pcie && force_p2p != 0)
-                                    ? (force_p2p | 0x400U)
+            u32 eff_force_p2p = sli_over_pcie
+                                    ? (force_p2p | 0x411U)
                                     : force_p2p;
             nv_rs_rmapi_set_force_p2p(state, eff_force_p2p);
         }
