@@ -267,8 +267,8 @@ pub const SIZE_595_PMGR_PWR_POLICY_GET_CONTROL: usize = 6_356;
 /// 580.178.04 block is 904 B: an 8-byte group header (class type byte at `+0x00`, domain mask at `+0x04`) and
 /// 32 domain records of `0x1c` B from `+0x08` (`gsp_clk_offset`). The 620.85.02 block is 908 B: the same header
 /// with one more 4-byte word at `+0x08`, and the same 32 records from `+0x0c`.
-/// - Sizes: the export tables of both `gsp_ga10x.bin` RM task images give `0x2080_9029` size `0x388` (580,
-///   `.fwimage` offset `0xdbcb10`) and `0x38c` (620, `0xca7858`); `libnvidia-ml.so.620.85.02` sends `0x38c`
+/// - Sizes: the RM export tables in both `gsp_ga10x.bin` give `0x2080_9029` size `0x388` (580, method id at file
+///   offset `0xdbcb50`) and `0x38c` (620, `0xca7898`); `0x2080_9030` stays `0x608` in both. `libnvidia-ml.so.620.85.02` sends `0x38c`
 ///   (`0x10c2cd`, `0x119b6f`, `0x11a960`), 580.178.04's `0x388` (`0xf8834`).
 /// - Record offsets: 580 NVML reads the mask at `+0x04` and the record's present byte, domain, max and min delta at
 ///   `+0x08`/`+0x0c`/`+0x18`/`+0x1c` (`0x105257..0x1052cc`); 620 NVML reads the mask at `+0x04` and the same
