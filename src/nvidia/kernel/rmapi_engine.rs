@@ -1571,29 +1571,42 @@ struct MaxwellFlushPage {
 impl MaxwellFlushPage {
     /// # Safety
     /// `pci` is a live handle whose lease the caller holds.
+    #[inline(never)]
     unsafe fn allocate(pci: *mut c_void) -> Result<Self, i32> {
         use nv_rs_core::dma::Backend;
         use nv_rs_core::gpu::acr_inputs::{flush_register_value, FLUSH_BYTES};
 
         // SAFETY: the caller's.
         let mut dma = unsafe { crate::dma::LinuxDma::from_owned_pci(pci, 32) }.map_err(|e| e.0)?;
-        let page = dma
-            .allocate(FLUSH_BYTES, FLUSH_BYTES)
-            .and_then(|backing| dma.map(&backing).map(|mapping| (backing, mapping)));
-        match page {
-            Ok((backing, mapping)) if flush_register_value(mapping.address).is_ok() => Ok(Self {
-                dma,
-                backing: Some(backing),
-                mapping: Some(mapping),
-                address: mapping.address,
-                programmed: true,
-            }),
-            unusable => {
-                // SAFETY: no address of this context was given to the GPU.
-                let _ = unsafe { dma.force_close() };
-                Err(unusable.map_or_else(|e| e.0, |_| -22))
+        let backing = match dma.allocate(FLUSH_BYTES, FLUSH_BYTES) {
+            Ok(backing) => backing,
+            Err(error) => {
+                let _ = dma.close_in_place();
+                return Err(error.0);
             }
+        };
+        let mapping = match dma.map(&backing) {
+            Ok(mapping) => mapping,
+            Err(error) => {
+                let mut backing = Some(backing);
+                let _ = dma.close_page(&mut backing, &mut None);
+                return Err(error.0);
+            }
+        };
+        let address = mapping.address;
+        if flush_register_value(address).is_err() {
+            let mut backing = Some(backing);
+            let mut mapping = Some(mapping);
+            let _ = dma.close_page(&mut backing, &mut mapping);
+            return Err(-22);
         }
+        Ok(Self {
+            dma,
+            backing: Some(backing),
+            mapping: Some(mapping),
+            address,
+            programmed: true,
+        })
     }
 }
 
@@ -8664,8 +8677,9 @@ impl LiveEngine {
     }
 
     /// Gives a Maxwell GPU a live page to flush system memory through, for as long as the engine runs. Without it the
-    /// register keeps the address the last driver left, and every `SYS_MEMBAR` reads memory that is gone. If no page can
-    /// be had, the start goes on like that, with a note. `Err` if the register does not take the address.
+    /// register keeps the address the last driver left, and every `SYS_MEMBAR` reads memory that is gone. Returns `Err`
+    /// (with bringup note `4c47007c`) if no usable page can be allocated or mapped, or `Err(-5)` if the register does
+    /// not take the address.
     #[inline(never)]
     fn program_maxwell_flush_page(&mut self) -> Result<(), i32> {
         if !self.arch_mode.is_maxwell() {
@@ -8680,7 +8694,7 @@ impl LiveEngine {
             Err(error) => {
                 // SAFETY: as above.
                 unsafe { nv_rs_bringup_note(self.pci, 0x4c47_007c, error as u32) };
-                return Ok(());
+                return Err(error);
             }
         };
         let address = page.address;
@@ -12224,7 +12238,8 @@ impl LiveEnginePool {
         if let Some(mut page) = engine.maxwell_flush.take() {
             // The last chance to reach the register. While the GPU may still flush, it keeps its page: only with bus
             // mastering off does nothing flush to address 0 instead.
-            if crate::bar1_bringup::disable_bus_master(pci) == 0 {
+            // SAFETY: `page.dma` holds a live `nv_rs_pci` lease on `pci` (matched by `engine.pci_generation`).
+            if unsafe { crate::bar1_bringup::disable_bus_master(pci) } == 0 {
                 engine.pci = pci;
                 page.programmed = nv_rs_core::gpu::acr_inputs::clear_flush_address(engine).is_err();
                 engine.pci = core::ptr::null_mut();
@@ -17552,17 +17567,98 @@ mod tests {
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
-    fn a_maxwell_start_without_a_flush_page_leaves_the_register_alone() {
+    fn a_maxwell_start_without_a_flush_page_fails_and_leaves_the_register_alone() {
         unsafe extern "C" {
+            fn fixture_fail_nth_dma(n: u32);
             fn fixture_pci_remove(pci: *mut c_void);
         }
         with_flush_page_pool(|pool, mock, live_dma| {
+            let pci = mock.pci();
+            // SAFETY: configures the test DMA mock for this single-threaded kernel unit test.
+            unsafe { fixture_fail_nth_dma(1) };
+            assert_eq!(start_legacy(pool, pci, ChipId::Gm107, 0x1_0000_0000), Err(-12));
+            assert_eq!(live_dma(), 0);
+            assert!(!pool.has_retained_recovery(TSG_GPU));
+            assert_eq!(mock.with(|m| m.sysmem_flush_addr), 0xff_2240);
+            assert!(mock.with(|m| m.reg_writes.iter().all(|&(reg, _)| reg != 0x10_0c10)));
+
+            // A later start once allocation works again succeeds cleanly.
+            assert_eq!(start_legacy(pool, pci, ChipId::Gm107, 0x1_0000_0000), Ok(()));
+            assert_eq!(live_dma(), 1);
+            assert_ne!(mock.with(|m| m.sysmem_flush_addr), 0xff_2240);
+            assert_ne!(mock.with(|m| m.sysmem_flush_addr), 0);
+            assert!(pool.deactivate_gpu(TSG_GPU));
+            assert_eq!((mock.with(|m| m.sysmem_flush_addr), live_dma()), (0, 0));
+        });
+        with_flush_page_pool(|pool, mock, live_dma| {
             // SAFETY: a live test GPU. The DMA layer refuses it from here on; the mock registers still answer.
             unsafe { fixture_pci_remove(mock.pci()) };
-            assert_eq!(start_legacy(pool, mock.pci(), ChipId::Gm107, 0x1_0000_0000), Ok(()));
+            assert_eq!(start_legacy(pool, mock.pci(), ChipId::Gm107, 0x1_0000_0000), Err(-19));
             assert_eq!(live_dma(), 0);
-            assert!(pool.deactivate_gpu(TSG_GPU));
+            assert!(!pool.has_retained_recovery(TSG_GPU));
+            assert_eq!(mock.with(|m| m.sysmem_flush_addr), 0xff_2240);
             assert!(mock.with(|m| m.reg_writes.iter().all(|&(reg, _)| reg != 0x10_0c10)));
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_flush_page_map_or_address_failure_leaks_nothing() {
+        unsafe extern "C" {
+            fn fixture_dma_counts_reset();
+            fn fixture_dma_unmap_count() -> u32;
+            fn fixture_dma_release_count() -> u32;
+            fn fixture_dma_close_count() -> u32;
+            fn fixture_fail_next_dma_map(err: i32);
+            fn fixture_next_dma_zero();
+        }
+        // Post-allocation map failure: releases the page and closes the DMA context cleanly.
+        with_flush_page_pool(|pool, mock, live_dma| {
+            let pci = mock.pci();
+            // SAFETY: configures test DMA mock counters and one-shot map error injection.
+            unsafe {
+                fixture_dma_counts_reset();
+                fixture_fail_next_dma_map(-5);
+            }
+            assert_eq!(start_legacy(pool, pci, ChipId::Gm107, 0x1_0000_0000), Err(-5));
+            assert_eq!(live_dma(), 0);
+            assert!(!pool.has_retained_recovery(TSG_GPU));
+            assert_eq!(mock.with(|m| m.sysmem_flush_addr), 0xff_2240);
+            assert!(mock.with(|m| m.reg_writes.iter().all(|&(reg, _)| reg != 0x10_0c10)));
+            // SAFETY: reads test DMA mock counters.
+            assert_eq!(unsafe { fixture_dma_unmap_count() }, 0);
+            // SAFETY: reads test DMA mock counters.
+            assert_eq!(unsafe { fixture_dma_release_count() }, 1);
+            // SAFETY: reads test DMA mock counters.
+            assert_eq!(unsafe { fixture_dma_close_count() }, 1);
+
+            assert_eq!(start_legacy(pool, pci, ChipId::Gm107, 0x1_0000_0000), Ok(()));
+            assert!(pool.deactivate_gpu(TSG_GPU));
+            assert_eq!((mock.with(|m| m.sysmem_flush_addr), live_dma()), (0, 0));
+        });
+        // Mapped address 0 is rejected by `flush_register_value`: unmaps, releases and closes cleanly.
+        with_flush_page_pool(|pool, mock, live_dma| {
+            let pci = mock.pci();
+            // SAFETY: configures test DMA mock counters and one-shot zero DMA address.
+            unsafe {
+                fixture_dma_counts_reset();
+                fixture_next_dma_zero();
+            }
+            assert_eq!(start_legacy(pool, pci, ChipId::Gm107, 0x1_0000_0000), Err(-22));
+            assert_eq!(live_dma(), 0);
+            assert!(!pool.has_retained_recovery(TSG_GPU));
+            assert_eq!(mock.with(|m| m.sysmem_flush_addr), 0xff_2240);
+            assert!(mock.with(|m| m.reg_writes.iter().all(|&(reg, _)| reg != 0x10_0c10)));
+            // SAFETY: reads test DMA mock counters.
+            assert_eq!(unsafe { fixture_dma_unmap_count() }, 1);
+            // SAFETY: reads test DMA mock counters.
+            assert_eq!(unsafe { fixture_dma_release_count() }, 1);
+            // SAFETY: reads test DMA mock counters.
+            assert_eq!(unsafe { fixture_dma_close_count() }, 1);
+
+            assert_eq!(start_legacy(pool, pci, ChipId::Gm107, 0x1_0000_0000), Ok(()));
+            assert!(pool.deactivate_gpu(TSG_GPU));
+            assert_eq!((mock.with(|m| m.sysmem_flush_addr), live_dma()), (0, 0));
         });
     }
 

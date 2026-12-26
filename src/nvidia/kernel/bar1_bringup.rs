@@ -875,8 +875,13 @@ impl Drop for DeferredRuntimeHold {
 }
 
 /// Turns bus mastering off. 0 only once that is read back and no transaction is pending.
+///
+/// # Safety
+/// `pci` must be null or a valid, live `nv_rs_pci` handle whose lease is held for the duration
+/// of the call.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn disable_bus_master(pci: *mut c_void) -> i32 {
+pub(crate) unsafe fn disable_bus_master(pci: *mut c_void) -> i32 {
+    // SAFETY: caller guarantees `pci` is null or a live `nv_rs_pci` handle for this call.
     let rc = unsafe { nv_rs_pci_bus_master(pci, false) };
     #[cfg(all(test, not(nv_rs_edu_guest)))]
     if rc == 0 && take_fail_bus_master_disable_after_clear() {
@@ -954,7 +959,8 @@ impl RuntimeFlush {
     fn retire(&mut self, pci: *mut c_void) -> Result<(), i32> {
         if self.programmed {
             self.retire_disabled_master = true;
-            let error = disable_bus_master(pci);
+            // SAFETY: `self.dma` holds a live `nv_rs_pci` lease for `pci` until `close_page` below.
+            let error = unsafe { disable_bus_master(pci) };
             if error != 0 {
                 return Err(error);
             }

@@ -1,12 +1,14 @@
 #define NV_RS_DMA_HOST_FIXTURE
 #include <stdatomic.h>
 #define nv_rs_dma_context_close fixture_dma_context_close_inner
+#define nv_rs_dma_map fixture_dma_map_inner
 #define nv_rs_dma_unmap fixture_dma_unmap_inner
 #define nv_rs_dma_release fixture_dma_release_inner
 #define nv_rs_pci_is_removed fixture_pci_is_removed
 #define nv_rs_pci_put fixture_pci_put
 #include "../../kernel-open/nvidia/dma_adapter.c"
 #undef nv_rs_dma_context_close
+#undef nv_rs_dma_map
 #undef nv_rs_dma_unmap
 #undef nv_rs_dma_release
 #undef nv_rs_pci_is_removed
@@ -24,7 +26,22 @@ int nv_rs_pci_bus_master(struct nv_rs_pci *pci, bool enabled)
     return 0;
 }
 static unsigned fixture_close_failures;
+static int fixture_next_map_error;
 static unsigned fixture_dma_unmaps, fixture_dma_release_calls, fixture_dma_closes;
+int nv_rs_dma_map(struct nv_rs_dma_context *context,
+                  const struct nv_rs_dma_backing *backing,
+                  struct nv_rs_dma_mapping *result)
+{
+    int rc;
+    if (fixture_next_map_error) {
+        rc = fixture_next_map_error;
+        fixture_next_map_error = 0;
+        return rc;
+    }
+    return fixture_dma_map_inner(context, backing, result);
+}
+void fixture_fail_next_dma_map(int err) { fixture_next_map_error = err; }
+void fixture_next_dma_zero(void) { mock_address_zero = true; }
 int nv_rs_dma_context_close(struct nv_rs_dma_context *context)
 {
     fixture_dma_closes++;
