@@ -2639,8 +2639,10 @@ a new entry starts at SD-26.
   - One work item serves all GPUs, and its period is one second plus the length of a run rather than the GPU timer's
     1 Hz tick; the first run comes one second after the registering escape. The FPS is computed from the encoder's
     timestamps, so the period changes which frames a run covers, not the rate it reports.
-  - A client's teardown removes its sessions in slot order; whether the last one removed is version 1, which decides
-    whether the callback is removed, follows that order rather than stock's free order.
+  - A client's teardown removes its sessions in allocation order; whether the last one removed is version 1, which
+    decides whether the callback is removed, follows that order rather than stock's free order
+    (`clientUpdatePendingFreeList`, `rs_server.c:961-1013`: depth first over each parent's children by handle, each
+    prepended to the free list).
   - A session destructed because its memory was freed keeps its handle until it is freed itself, like nvdriver's other
     dependants.
 - **Why:** the RM API keeps no kernel mapping per memory object for its lifetime; reading through the pages' existing
