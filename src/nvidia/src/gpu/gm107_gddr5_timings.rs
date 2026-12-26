@@ -54,11 +54,14 @@ const MIN_TRC: u8 = 58;
 pub enum Gm107Gddr5Profile {
     /// Disabled (default): zero register writes.
     Stock,
-    /// Tightens only `CONFIG3.t0 <= 20` and `CONFIG4.t1 <= 5` (leaves `CONFIG0` untouched).
+    /// Tightens only `CONFIG3.t0` (by at most `5` ticks below baseline, toward a cap of `20`,
+    /// floored at `MIN_T0`) and `CONFIG4.t1 <= 5` (leaves `CONFIG0` untouched).
     Mild,
-    /// `t0 <= 16`, `t1 <= 4`, `tRP <= 17`, `tRAS <= 51`, `tRC <= 70` (`tRFC` untouched).
+    /// `CONFIG3.t0` reduced by at most `9` ticks below baseline toward a cap of `16` (floored at
+    /// `MIN_T0`), `t1 <= 4`, `tRP <= 17`, `tRAS <= 51`, `tRC <= 70` (`tRFC` untouched).
     Tight,
-    /// `t0 <= 14`, `t1 <= 4`, `tRP <= 16`, `tRAS <= 48`, `tRC <= 66` (`tRFC` untouched).
+    /// `CONFIG3.t0` reduced by at most `11` ticks below baseline toward a cap of `14` (floored at
+    /// `MIN_T0`), `t1 <= 4`, `tRP <= 16`, `tRAS <= 48`, `tRC <= 66` (`tRFC` untouched).
     Aggressive,
 }
 

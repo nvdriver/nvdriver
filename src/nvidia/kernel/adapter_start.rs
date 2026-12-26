@@ -3540,7 +3540,8 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                     });
                     gp102_events_started = true;
                 }
-                                let (gm107_gddr5_saved, gm107_gddr5_err) = if profile.id == ChipId::Gm107 {
+                #[cfg(not(nv_rs_edu_guest))]
+                let (gm107_gddr5_saved, gm107_gddr5_err) = if profile.id == ChipId::Gm107 {
                     match apply_gm107_gddr5_timings(pci, lease, pci_device, gm107_gddr5_profile) {
                         Ok(saved) => (saved, None),
                         Err(err) => (None, Some(err)),
@@ -3597,6 +3598,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 if pascal_ecc_mask != 0 {
                                     poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                                 }
+                                #[cfg(not(nv_rs_edu_guest))]
+                                if gp102_events_started {
+                                    crate::gp102_events::recheck_parked_stall(pci);
+                                }
                             }
                             3 => nv_rs_runtime_hshub_complete(pci, -95),
                             rc => {
@@ -3604,10 +3609,6 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                     park_err = Some(rc);
                                 }
                                 break;
-                            }
-                            #[cfg(not(nv_rs_edu_guest))]
-                            if gp102_events_started {
-                                crate::gp102_events::recheck_parked_stall(pci);
                             }
                         }
                     }
