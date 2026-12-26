@@ -3084,8 +3084,8 @@ a new entry starts at SD-26.
   clear). It holds a PMU mutex (`0x24`, waits up to 50 ms for it) and does the accesses in a critical section. A stack
   that does not answer halts the PMU (`0x86f3`, `0x8baf`). A stack without an enabled partition counts as 0 C. In the
   first 300 ms after its start the PMU can report 0 C without asking (`0x8641`, `0x8737`).
-- **nvdriver:** the runtime worker does the same accesses once a second, takes no mutex and can be interrupted between
-  them. When a stack does not answer there is no reading until the next second. A stack without an enabled partition is
+- **nvdriver:** the runtime worker does the same accesses every 200 ms, takes no mutex and can be interrupted between
+  them. When a stack does not answer there is no reading until the next tick. A stack without an enabled partition is
   left out. Without a reading the reply of `0x2080853b` leaves the memory channel out of its mask, and NVML reports the
   temperature as not supported.
 - **Why:** nvdriver sends the PMU only the GPU's own thermal device, so nothing in the PMU uses the port.
@@ -3094,6 +3094,21 @@ a new entry starts at SD-26.
   HBM2 (class `0x10` to `0x13`): then both would use the port, and the worker's reading has to go.
 - **Code:** `src/nvidia/src/gpu/hbm_temperature.rs`, `runtime_hbm_temperature` in
   `src/nvidia/kernel/pmu_bringup.rs`. **Status:** open.
+
+### SD-231: the worker holds the memory of a GV100 at its temperature limit, five times a second
+
+- **Stock:** 580.178.04 parses the VBIOS thermal policy table (`_nv013046rm` `0x2a1070`, `_nv013096rm` `0x2a0ea0`) and
+  sends its rows to the PMU (`_nv014583rm` `0x8dc0a0`). Every 100 ms the PMU reads the hottest HBM2 stack and evaluates
+  the memory row (85 C on a Tesla V100 PCIe, 95 C on a Quadro GV100; PMU `0x822d`, `0x8452`, `0x84b4`), filing a limit
+  on the total power policy (`0x15615`, `0x156db`) without changing the memory clock: 5 W below measured power above
+  the limit, 15 W below more than 1 C above, hold from 1 C below on, +5 W below that, and release about 5 C below,
+  reporting `SW_THERMAL` (`0x20`; PMU `0x15b83`, `_nv015017rm` `0x867210`, `_nv050849rm` `0x868b00`).
+- **nvdriver:** while active with temperature and power readings, the worker applies the memory row every 200 ms through
+  `PowerCapGovernor` (555 MHz floor, `SW_POWER_CAP` `0x4`). The GPU die keeps its fixed thermal steps.
+- **Why:** nvdriver sends the PMU neither the HBM2 thermal device (SD-230) nor a thermal policy.
+- **Stock's likely reason:** guess: the PMU keeps regulating even if the host CPU is busy or stalled.
+- **Suspect it when:** hot memory recovers slowly or stays above its limit on copy loads that need GPC below 555 MHz.
+- **Code:** `ThermalPowerLimit`, `runtime_hbm_temp_and_limit` and `publish_vbios_limits_and_vf`. **Status:** open.
 
 ### SD-155: a power limit is refused on a GPU without a power governor
 - **Stock:** `0x2080e61e` (`nvidia-smi -pl`) stores the limit and applies it (`_nv058597rm`, `_nv051704rm`). A limit

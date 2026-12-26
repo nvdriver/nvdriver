@@ -51,6 +51,7 @@ struct State {
     input_power_mw: RefCell<[u32; 4]>,
     input_limit_logged: RefCell<bool>,
     power_floor_logged: RefCell<bool>,
+    memory_power_limit: RefCell<nv_rs_core::gpu::thermal_power::ThermalPowerLimit>,
     power_req_buf: RefCell<Vec<u8>>,
     pmu_vbios: RefCell<Option<PmuVbios>>,
     fan_channel_row: RefCell<Option<(u8, [u8; pmu_volt::THERM_CHANNEL_ENTRY_BYTES])>>,
@@ -65,6 +66,8 @@ struct State {
 struct PmuVbios(Vec<u8>);
 
 impl PmuVbios {
+    fn bytes(&self) -> &[u8] { &self.0 }
+
     fn tables(&self) -> Option<gv100_pmu_tables::Vbios<'_>> {
         gv100_pmu_tables::Vbios::new(&self.0, 0, 0x400, 0)
     }
@@ -141,6 +144,7 @@ struct Reg {
     clocks: BTreeMap<u32, u32>,
     /// Each write to the GPC clock, and the rail at that time.
     gpc_writes: Vec<(u16, u32)>,
+    hbm_celsius: Cell<Option<u8>>,
 }
 
 impl RegisterIo for Reg {
@@ -183,6 +187,7 @@ impl Default for Reg {
             fan_reads: 0,
             clocks: BTreeMap::new(),
             gpc_writes: Vec::new(),
+            hbm_celsius: Cell::new(None),
         }
     }
 }
@@ -507,6 +512,18 @@ mod pmu_pmgr {
 
 mod rmapi_node {
     use super::*;
+    pub fn vbios_memory_power_policy(rom: &[u8]) -> Option<nv_rs_core::gpu::thermal_power::ThermalPowerPolicy> {
+        use nv_rs_core::rmapi::nvml_ctrl::{VbiosThermalPolicy, read_prom_vbios_thermal_policy_into};
+        let mut policy = VbiosThermalPolicy::EMPTY;
+        let mut failed = false;
+        let valid = read_prom_vbios_thermal_policy_into(|addr| {
+            addr.checked_sub(nv_rs_core::gpu::rom::PROM_BASE.into())
+                .and_then(|offset| rom.get(offset as usize..offset as usize + 4).map(|d| nv_rs_core::le::idx::u32(d, 0)))
+                .unwrap_or_else(|| { failed = true; 0 })
+        }, &mut policy);
+        if !valid || failed { return None; }
+        policy.memory_power_policy()
+    }
     pub fn gpu_locked_gpc_clocks(_: u32) -> (GpcClockLock, u32) {
         ASKED.get().lock
     }
@@ -549,7 +566,9 @@ fn nv_rs_idle_pcie_gen() -> bool {
 }
 
 // These registers have no memory sensors; `gpu/hbm_temperature.rs` tests the reading.
-fn runtime_hbm_temperature(_: &mut Reg) {}
+fn runtime_hbm_temperature(regs: &mut Reg) -> Option<u8> {
+    regs.hbm_celsius.get()
+}
 
 fn step_idle_pcie_speed(
     _: &mut Reg,
@@ -4669,6 +4688,32 @@ fn a_power_reading_cut_short_by_the_tick_deadline_does_not_end_power_polling() {
         (io.reply_ns, io.silent_after) = (Some(1), Some(io.posts.len()));
         seconds(io, &mut run, 1);
         assert!(io.state.power_pacing.borrow().has_failed());
+    });
+}
+
+#[test]
+fn hot_memory_lowers_the_clock_through_the_runtime_tick_and_recovers() {
+    use nv_rs_core::gpu::thermal_power::{NvTemp, ThermalPowerLimit, ThermalPowerPolicy};
+    runtime_case(750_000, |io| {
+        let mut run = started(io, 750_000);
+        let policy = ThermalPowerPolicy {
+            fast_above: NvTemp::from_celsius(86), down_above: NvTemp::from_celsius(85),
+            hold_from: NvTemp::from_celsius(84), release_below: NvTemp((85 * 32 - 159) << 3),
+            fast_mw: 15_000, down_mw: 5_000, up_mw: 5_000,
+        };
+        *io.state.memory_power_limit.borrow_mut() = ThermalPowerLimit::new(Some(policy), 100_000);
+        io.copy_out_power = vec![(0, 200_000)];
+        io.registers.hbm_celsius.set(Some(87));
+        for _ in 0..5 { tick_once(io, &mut run); }
+        let hot_ndiv = io.registers.gpc_ndiv();
+        assert!(hot_ndiv < 172, "hot memory must lower GPC clock: {hot_ndiv}");
+        io.registers.hbm_celsius.set(None);
+        for _ in 0..5 { tick_once(io, &mut run); }
+        assert!(io.registers.gpc_ndiv() <= hot_ndiv, "missing temp must not raise clock");
+        io.registers.hbm_celsius.set(Some(79));
+        io.copy_out_power = vec![(0, 100_000)];
+        seconds(io, &mut run, 10);
+        assert_eq!(io.registers.gpc_ndiv(), 172);
     });
 }
 

@@ -21459,6 +21459,7 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
             pwr_policy_type: 0,
             pwr_threshold: 0x1388,
             dtc_deltas_raw: [32, 0, -32, -96],
+            pwr_steps: [3, 1],
         };
         crate::rmapi::nvml_ctrl::VbiosThermalPolicy {
             policy_mask: 1,

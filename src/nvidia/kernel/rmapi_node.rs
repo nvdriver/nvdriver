@@ -4492,6 +4492,20 @@ fn decode_vbios_thermal_policy(
     (!read_failed && decoded).then_some(scratch)
 }
 
+/// The temperature limit of the memory in the captured `rom`, if it lowers the power limit.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn vbios_memory_power_policy(
+    rom: &[u8],
+) -> Option<nv_rs_core::gpu::thermal_power::ThermalPowerPolicy> {
+    use nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy;
+    let storage = decode_vbios_thermal_policy(|at| {
+        let at = usize::try_from(at.checked_sub(nv_rs_core::gpu::rom::PROM_BASE.into())?).ok()?;
+        Some(nv_rs_core::le::idx::u32(rom.get(at..at.checked_add(4)?)?, 0))
+    })?;
+    // SAFETY: `storage` was zeroed, aligned, and initialized as `VbiosThermalPolicy`.
+    unsafe { storage.pointer.cast::<VbiosThermalPolicy>().as_ref() }.memory_power_policy()
+}
+
 /// Releases a GPU's VBIOS thermal policy slot while `nv_rs_rmapi_node_lock` is held and after
 /// any referencing `GpuFacts::vbios_thermal_policy` has been cleared or retired.
 #[cfg(not(nv_rs_edu_guest))]

@@ -638,6 +638,8 @@ struct Persist {
     /// The last `nv_rs_power_floor_log` said that the driver limits the clock.
     #[cfg(not(nv_rs_edu_guest))]
     power_floor_logged: bool,
+    #[cfg(not(nv_rs_edu_guest))]
+    memory_power_limit: nv_rs_core::gpu::thermal_power::ThermalPowerLimit,
     /// #136: this GPU's VBIOS, captured in `init_locked` before the PMU starts. The
     /// start-up drops it unless a fan session needs it, `cleanup` drops what is left.
     #[cfg(not(nv_rs_edu_guest))]
@@ -705,6 +707,7 @@ impl Persist {
                 (&raw mut (*place).input_power_mw).write([0; 4]);
                 (&raw mut (*place).input_limit_logged).write(false);
                 (&raw mut (*place).power_floor_logged).write(false);
+                (&raw mut (*place).memory_power_limit).write(Default::default());
                 (&raw mut (*place).pmu_vbios).write(None);
                 (&raw mut (*place).fan_channel_row).write(None);
                 (&raw mut (*place).therm_loaded).write(false);
@@ -3545,7 +3548,6 @@ fn run_runtime_engines(
                                             video: pmu_pmgr::peek_video_idle_counters(regs),
                                         });
                                         tick_aux.last_hw_util = u;
-                                        runtime_hbm_temperature(regs);
                                         (sample, u)
                                     } else {
                                         (None, tick_aux.last_hw_util)
@@ -4648,6 +4650,20 @@ fn run_runtime_engines(
                                     let thermal_cap = p0_state.restore
                                         .as_ref()
                                         .map_or(u16::MAX, |st| st.tier.max_gpc_ndiv());
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    {
+                                        let mut pio = PmuIo {
+                                            registers: &mut *regs,
+                                            // SAFETY: `parts_ptr` points to this worker's live `Parts`.
+                                            parts: unsafe { &mut *parts_ptr },
+                                        };
+                                        tick_limit_mw = runtime_hbm_temp_and_limit(
+                                            &mut pio,
+                                            tick_limit_mw,
+                                            hw_power_mw,
+                                            power_capping && !inputs_unwatched && !power_not_asked,
+                                        );
+                                    }
                                     // Also while idle: the next wake starts at this cap, and a
                                     // retry can block this thread for seconds (SD-186).
                                     let unwatched_cap = inputs_unwatched
@@ -5142,13 +5158,30 @@ struct TickAux {
 /// Reads and publishes the temperature of the HBM2. stock divergence SD-230: from the CPU.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_hbm_temperature(regs: &mut LockedGpuRegisters) {
+fn runtime_hbm_temperature(regs: &mut LockedGpuRegisters) -> Option<u8> {
     use nv_rs_core::gpu::hbm_temperature as hbm;
     // SAFETY: a busy wait of a few microseconds in process context.
     let celsius = hbm::hottest_stack(regs, || unsafe { nv_rs_os_busy_us(hbm::READ_PAUSE_US) });
     // SAFETY: the locked GPU registers provide the live PCI token.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
     crate::rmapi_node::set_live_hbm_celsius(gpu_id, celsius);
+    celsius
+}
+
+/// Reads HBM2 temperature every 200 ms and applies the memory power limit while active (stock divergence SD-231).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_hbm_temp_and_limit(
+    io: &mut PmuIo<'_, '_>,
+    limit_mw: u32,
+    power_mw: Option<u32>,
+    active: bool,
+) -> u32 {
+    let celsius = runtime_hbm_temperature(io.registers);
+    if !active {
+        return limit_mw;
+    }
+    field!(io, memory_power_limit).tick(limit_mw, power_mw, celsius)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5724,6 +5757,13 @@ fn publish_vbios_limits_and_vf(
         .unwrap_or((false, None, None, Default::default()));
     *field!(io, input_limits) = input_limits;
     *field!(io, input_limit_logged) = false;
+    let memory_policy = vbios_limits.and_then(|_| {
+        crate::rmapi_node::vbios_memory_power_policy(field!(io, pmu_vbios).as_ref()?.bytes())
+    });
+    *field!(io, memory_power_limit) = nv_rs_core::gpu::thermal_power::ThermalPowerLimit::new(
+        memory_policy,
+        vbios_limits.map_or(0, |(min_mw, _, _)| min_mw),
+    );
     for input in input_limits.iter().filter(|input| input.is_set()) {
         // SAFETY: the logger consumes only scalar values.
         unsafe {

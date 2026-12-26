@@ -768,6 +768,63 @@ impl PowerCapGovernor {
     }
 }
 
+/// Type-4 VBIOS thermal row that lowers the power limit (stock PMU `0x8452`, `0x84b4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThermalPowerPolicy {
+    pub fast_above: NvTemp,
+    pub down_above: NvTemp,
+    pub hold_from: NvTemp,
+    pub release_below: NvTemp,
+    pub fast_mw: u32,
+    pub down_mw: u32,
+    pub up_mw: u32,
+}
+
+/// Power limit requested by a [`ThermalPowerPolicy`] (`request_mw == u32::MAX` while disengaged).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThermalPowerLimit {
+    policy: Option<ThermalPowerPolicy>,
+    min_mw: u32,
+    request_mw: u32,
+}
+
+impl Default for ThermalPowerLimit {
+    fn default() -> Self {
+        Self::new(None, 0)
+    }
+}
+
+impl ThermalPowerLimit {
+    pub const fn new(policy: Option<ThermalPowerPolicy>, min_mw: u32) -> Self {
+        Self {
+            policy,
+            min_mw,
+            request_mw: u32::MAX,
+        }
+    }
+
+    /// Limit for this tick. Missing readings hold the request, and 0 disables the limit.
+    pub fn tick(&mut self, limit_mw: u32, power_mw: Option<u32>, celsius: Option<u8>) -> u32 {
+        let (Some(policy), true) = (&self.policy, limit_mw != 0) else {
+            return limit_mw;
+        };
+        if let (Some(power_mw), Some(celsius)) = (power_mw, celsius) {
+            let temp = NvTemp::from_celsius(i32::from(celsius));
+            if temp > policy.fast_above {
+                self.request_mw = power_mw.saturating_sub(policy.fast_mw).max(self.min_mw);
+            } else if temp > policy.down_above {
+                self.request_mw = power_mw.saturating_sub(policy.down_mw).max(self.min_mw);
+            } else if temp < policy.release_below {
+                self.request_mw = u32::MAX;
+            } else if temp < policy.hold_from && self.request_mw <= limit_mw {
+                let next = self.request_mw.saturating_add(policy.up_mw);
+                self.request_mw = if next >= limit_mw { u32::MAX } else { next };
+            }
+        }
+        limit_mw.min(self.request_mw)
+    }
+}
+
 /// Thermal policy thresholds (`SFXP24_8` `NvTemp`) and throttle evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ThermalPolicyState {
@@ -1076,6 +1133,46 @@ mod tests {
         // 290 W is the last value that holds the cap; below it the cap rises.
         assert_eq!(tick(u16::MAX, 290_000), (180, CLOCK_REASON_SW_POWER_CAP));
         assert_eq!(tick(u16::MAX, 289_999), (182, 0));
+    }
+
+    const TESLA_MEMORY: ThermalPowerPolicy = ThermalPowerPolicy {
+        fast_above: NvTemp::from_celsius(86),
+        down_above: NvTemp::from_celsius(85),
+        hold_from: NvTemp::from_celsius(84),
+        release_below: NvTemp((85 * 32 - 159) << 3),
+        fast_mw: 15_000,
+        down_mw: 5_000,
+        up_mw: 5_000,
+    };
+
+    #[test]
+    fn hot_memory_lowers_the_power_limit_in_the_steps_of_the_pmu() {
+        let mut lim = ThermalPowerLimit::new(Some(TESLA_MEMORY), 100_000);
+        for c in [70, 83, 85] {
+            assert_eq!(lim.tick(250_000, Some(240_000), Some(c)), 250_000);
+        }
+        assert_eq!(lim.tick(250_000, Some(230_000), Some(86)), 225_000);
+        assert_eq!(lim.tick(250_000, Some(224_000), Some(87)), 209_000);
+        assert_eq!(lim.tick(250_000, Some(200_000), Some(84)), 209_000);
+        assert_eq!(lim.tick(250_000, Some(200_000), None), 209_000);
+        assert_eq!(lim.tick(250_000, None, Some(87)), 209_000);
+        assert_eq!(lim.tick(250_000, None, Some(70)), 209_000);
+        assert_eq!(lim.tick(200_000, Some(190_000), Some(83)), 200_000);
+        assert_eq!(lim.tick(250_000, Some(200_000), Some(84)), 209_000);
+        assert_eq!(lim.tick(250_000, Some(200_000), Some(83)), 214_000);
+        for _ in 0..8 {
+            lim.tick(250_000, Some(200_000), Some(81));
+        }
+        assert_eq!(lim.tick(250_000, Some(200_000), Some(84)), 250_000);
+        assert_eq!(lim.tick(250_000, Some(230_000), Some(86)), 225_000);
+        assert_eq!(lim.tick(250_000, Some(200_000), Some(80)), 250_000);
+        assert_eq!(lim.tick(250_000, Some(104_000), Some(90)), 100_000);
+        let mut none = ThermalPowerLimit::new(None, 100_000);
+        assert_eq!(none.tick(250_000, Some(240_000), Some(99)), 250_000);
+        let mut fresh = ThermalPowerLimit::new(Some(TESLA_MEMORY), 100_000);
+        assert_eq!(fresh.tick(0, Some(240_000), Some(99)), 0);
+        assert_eq!(fresh.tick(250_000, None, Some(87)), 250_000);
+        assert_eq!(fresh.tick(250_000, Some(240_000), None), 250_000);
     }
 
     #[test]
