@@ -1138,6 +1138,20 @@ impl World {
         word(&top, 12)
     }
 
+    /// An address space whose page tables the driver owns, on an engine that gives it the root `pdb`.
+    fn native_space(&mut self, handle: u32, pdb: u64) {
+        let mut params = [0; 56];
+        params[8..16].copy_from_slice(&0x100_0000_0000u64.to_le_bytes()); // vaSize
+        params[40..48].copy_from_slice(&0x10_0000u64.to_le_bytes()); // vaBase
+        assert_eq!(
+            self.alloc(DEVICE, handle, vaspace::CLASS_VASPACE, &params)
+                .0,
+            0
+        );
+        self.engine.dummy = Some(0x7_fdf6_4000);
+        self.engine.native_pdb = Some(pdb);
+    }
+
     /// A compute-style group: no address space on the group, one ASYNC context share.
     fn compute_group(&mut self, group: u32, share: u32) {
         assert_eq!(
@@ -1827,22 +1841,9 @@ fn image_has_the_words_of_the_traced_kernel_channel() {
 #[test]
 fn native_explicit_space_channel_uses_per_space_page_dir() {
     let mut world = World::new();
-    let mut space_p = [0u8; 56];
-    space_p[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes()); // vaSize
-    space_p[40..48].copy_from_slice(&0x0010_0000u64.to_le_bytes()); // vaBase
     let native_space = 0x5c00_0090u32;
-    assert_eq!(
-        world
-            .alloc_in(
-                world.client,
-                DEVICE,
-                native_space,
-                vaspace::CLASS_VASPACE,
-                &space_p
-            )
-            .0,
-        0
-    );
+    let native_pdb = 0x7_fde1_2000u64;
+    world.native_space(native_space, native_pdb);
     let space = world
         .node
         .classes
@@ -1851,9 +1852,6 @@ fn native_explicit_space_channel_uses_per_space_page_dir() {
     assert!(space.native_default_root && !space.externally_owned);
     let space_id = world.node.classes.space_id_of(world.client, native_space);
     assert_ne!(space_id, 0);
-    let native_pdb = 0x7_fde1_2000u64;
-    world.engine.dummy = Some(0x7_fdf6_4000);
-    world.engine.native_pdb = Some(native_pdb);
     assert_eq!(
         world
             .alloc(
@@ -1917,25 +1915,9 @@ fn native_explicit_space_channel_uses_per_space_page_dir() {
 #[test]
 fn native_legacy_channel_in_explicit_space_allocates_without_no_memory() {
     let mut world = World::new();
-    let mut space_p = [0u8; 56];
-    space_p[8..16].copy_from_slice(&0x0000_0100_0000_0000u64.to_le_bytes());
-    space_p[40..48].copy_from_slice(&0x0010_0000u64.to_le_bytes());
     let native_space = 0x5c00_0091u32;
-    assert_eq!(
-        world
-            .alloc_in(
-                world.client,
-                DEVICE,
-                native_space,
-                vaspace::CLASS_VASPACE,
-                &space_p
-            )
-            .0,
-        0
-    );
     let native_pdb = 0x7_fde1_3000u64;
-    world.engine.dummy = Some(0x7_fdf6_4000);
-    world.engine.native_pdb = Some(native_pdb);
+    world.native_space(native_space, native_pdb);
     // Copy-style group in the explicit space (engine 0xb); channel carries no share so
     // `channel_alloc` enters legacy mode and creates SYNC/ASYNC shares for this space.
     assert_eq!(
@@ -1979,6 +1961,51 @@ fn native_legacy_channel_in_explicit_space_allocates_without_no_memory() {
         world.engine.word(channel.instance.address, 0x204),
         Some((native_pdb >> 32) as u32)
     );
+}
+
+/// Vulkan's queue for graphics and compute on a GTX 1070 [O]: a second graphics channel joins the
+/// group while the first one is scheduled. The objects of both are in the context of the group.
+#[test]
+fn a_second_graphics_channel_joins_a_running_group() {
+    let mut world = World::new();
+    let space = 0x5c00_0092;
+    world.native_space(space, 0x7_fde1_4000);
+    let group = group_params(0, space, 1);
+    assert_eq!(world.alloc(DEVICE, TSG, channel::CLASS_GROUP, &group).0, 0);
+    let params = ChannelParams::workload(0, 0, 0);
+    assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+    let schedule = world.control(CH0, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0]);
+    assert_eq!(schedule.0, 0);
+    world.engine.take();
+    let params = ChannelParams::workload(1, 0, 0);
+    // A failed step of the start leaves no channel behind.
+    world.engine.fail = Some(("enable", status::INVALID_STATE));
+    assert_eq!(world.channel(TSG, CH1, &params).0, status::INVALID_STATE.0);
+    let client = world.client;
+    assert_eq!(world.node.classes.channels.member_count(client, TSG), 1);
+    world.engine.fail = None;
+    world.engine.take();
+    assert_eq!(world.channel(TSG, CH1, &params).0, 0);
+    let id = world.id(CH1);
+    let log = world.engine.take();
+    let bind = log
+        .iter()
+        .position(|line| line.starts_with(&format!("bind ch={id:x}")))
+        .unwrap();
+    assert_eq!(log[bind + 1], format!("enable ch={id:x}"));
+    assert_eq!(log[bind + 2], "runlist-begin rl=0");
+    assert!(log[bind + 3].starts_with("runlist-group 80030001 2 "));
+    assert_eq!(log.last().unwrap(), "runlist-submit rl=0");
+    // The program asks once more. The channel runs already.
+    let schedule = world.control(CH1, channel::CMD_CHANNEL_SCHEDULE, &[1, 0, 0]);
+    assert_eq!((schedule.0, world.engine.take()), (0, vec![]));
+    let class = channel::CLASS_COMPUTE;
+    for (channel, object, first) in [(CH0, 0x5c00_0060, 1), (CH1, 0x5c00_0061, 0)] {
+        assert_eq!(world.alloc(channel, object, class, &[]).0, 0);
+        let id = world.id(channel);
+        let wanted = format!("gr-alloc group=0 ch={id:x} veid=0 external=0 first={first}");
+        assert_eq!(world.engine.take(), [wanted]);
+    }
 }
 
 /// An engine that services no replayable faults (legacy Pascal: no GP10x fault buffer) gets

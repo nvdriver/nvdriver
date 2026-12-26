@@ -3914,7 +3914,7 @@ impl<A: RmAlloc> Table<A> {
         if group.in_use && !flag_3b0 {
             // `_nv019338rm` step 5: a channel that joins a group in use is scheduled by
             // `_nv019368rm` itself (`_nv028267rm(.., 1, 1, 0, 0, 0)`), unless phys+0x3b0.
-            let result = self.schedule_joined(engine, request.client, request.handle);
+            let result = self.schedule_joined(engine, resolver, request.client, request.handle);
             if result != status::OK {
                 self.channel_free(engine, request.client, request.handle);
                 return result;
@@ -3935,7 +3935,13 @@ impl<A: RmAlloc> Table<A> {
 
     /// Bind, enable, runlist membership and flush for one channel that joined a
     /// scheduled group.
-    fn schedule_joined(&mut self, engine: &mut dyn Engine, client: u32, handle: u32) -> NvStatus {
+    fn schedule_joined(
+        &mut self,
+        engine: &mut dyn Engine,
+        resolver: &dyn Resolver,
+        client: u32,
+        handle: u32,
+    ) -> NvStatus {
         let Some(channel) = self.channel(client, handle) else {
             return status::INVALID_STATE;
         };
@@ -3951,11 +3957,14 @@ impl<A: RmAlloc> Table<A> {
                 return status::INVALID_STATE;
             }
         }
-        if Self::is_graphics(engine, &channel, channel.runlist) != Some(false) {
-            // The runlist add `_nv028159rm` refuses a channel for which `_nv040004rm` is
-            // false (0x40); that predicate was not read. A graphics channel cannot be
-            // context-bound at this point, so its outcome here is not established.
-            return status::NOT_SUPPORTED;
+        // The runlist add `_nv028159rm` refuses only a channel without a runlist (`_nv040004rm`,
+        // bit 1 of physical +0x354), and nothing else in `_nv028267rm` asks for the engine. Vulkan
+        // puts a second graphics channel into a running group this way. In an externally owned
+        // space no context is bound at this point: the outcome there is not established.
+        match Self::is_graphics(engine, &channel, channel.runlist) {
+            Some(false) => {}
+            Some(true) if !Self::external_space(resolver, client, channel.space) => {}
+            _ => return status::NOT_SUPPORTED,
         }
         if channel.runlist == 0 && engine.gr_reset_in_flight(channel.gpu) {
             return status::BUSY_RETRY;
@@ -4223,6 +4232,13 @@ impl<A: RmAlloc> Table<A> {
             .map(|graphics| graphics == runlist)
     }
 
+    /// Whether the client itself (CUDA through UVM) owns the page tables of `space`.
+    fn external_space(resolver: &dyn Resolver, client: u32, space: u32) -> bool {
+        resolver
+            .space(client, space)
+            .is_ok_and(|space| space.space.externally_owned)
+    }
+
     /// `kchannelIsSchedulable` for one channel on `runlist`: its engine must resolve, and a
     /// graphics channel in an externally owned space must be context-bound.
     fn schedulable(
@@ -4234,9 +4250,7 @@ impl<A: RmAlloc> Table<A> {
         let Some(graphics) = Self::is_graphics(engine, channel, runlist) else {
             return status::INVALID_STATE;
         };
-        let external = resolver
-            .space(channel.client, channel.space)
-            .is_ok_and(|space| space.space.externally_owned);
+        let external = Self::external_space(resolver, channel.client, channel.space);
         if external && graphics && !channel.context_bound {
             return status::INVALID_STATE;
         }
@@ -4438,9 +4452,7 @@ impl<A: RmAlloc> Table<A> {
                         })
                         .is_some_and(|other| other.group == ch_group)
             });
-            let external_space = resolver
-                .space(request.client, ch_space)
-                .is_ok_and(|space| space.space.externally_owned);
+            let external_space = Self::external_space(resolver, request.client, ch_space);
             let result = engine.gr_object_alloc(
                 ch_gpu,
                 &GrObject {
@@ -4513,9 +4525,7 @@ impl<A: RmAlloc> Table<A> {
                 channel: channel.id,
                 veid: channel.veid,
                 instance: channel.instance,
-                external_space: resolver
-                    .space(client, channel.space)
-                    .is_ok_and(|space| space.space.externally_owned),
+                external_space: Self::external_space(resolver, client, channel.space),
                 first_in_group: last,
             },
         );
@@ -9546,7 +9556,7 @@ mod unit_tests {
             status::INVALID_STATE
         );
         assert_eq!(
-            table.schedule_joined(&mut engine, client, second_channel),
+            table.schedule_joined(&mut engine, &DummyResolver, client, second_channel),
             status::INVALID_STATE
         );
         assert!(engine.preemption_ops.is_empty());
