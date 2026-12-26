@@ -3992,7 +3992,7 @@ Existing entries keep their original numbers.
 
 - **Status:** open.
 
-### SD-327: a 620 caller's clock-domain control records lose the bytes 620 added at `+0x3c`
+### SD-3315: a 620 caller's clock-domain control records lose the bytes 620 added at `+0x3c`
 
 - **Stock:** 620.85.02 answers `0x2080_901b` (clock-domain GET_CONTROL) and takes `0x2080_d01c` (SET_CONTROL) at
   2,108 B from its own GSP-RM: the 580 `0x3c`-byte header and 32 domain records `0x40` B apart instead of `0x3c`.
@@ -4011,7 +4011,6 @@ Existing entries keep their original numbers.
   stock, or a SET of those bytes has no effect.
 - **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`CMD_CLK_DOMAINS_GET_CONTROL`, `clk_domains_control_copy`,
   `decode_single_reply`).
-
 - **Status:** open.
 
 ### SD-165: without GSP-RM, `0x800294` follows the Tesla fuse alone, and an unreadable fuse word gives no brand

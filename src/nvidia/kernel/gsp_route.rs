@@ -27201,7 +27201,7 @@ mod tests {
     /// A 620 caller's clock-domain GET_CONTROL (`0x2080_901b`) and SET_CONTROL (`0x2080_d01c`), 2,108 B, go to 580
     /// GSP-RM at its 1,980 B size with the records moved from the `0x40` to the `0x3c` stride, and the answer comes
     /// back widened (`r620_translate::clk_domains_control_copy`): the 620-only record bytes zero for GET, the caller's
-    /// for SET (stock divergence SD-327).
+    /// for SET (stock divergence SD-3315).
     #[test]
     fn r620_clock_domain_control_is_forwarded_at_the_580_size_both_ways() {
         use nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES as H;

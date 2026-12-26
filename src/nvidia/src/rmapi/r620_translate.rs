@@ -328,7 +328,7 @@ pub fn clk_client_domains_info_set_client_path(block: &mut [u8], client_path: bo
 ///   type `0x10` (`0x33525`, `0x33857`), and of 620 GSP-RM's per-domain control exporters only one writes them, from
 ///   its object's `+0x352`/`+0x353` (VA `0x10c6d90`; its importer reads them back at `0x10c7202`), while the other
 ///   stops at `+0x3b` (`0x10c6bd0`) as both 580 ones do (`0x1101dc0`, `0x1102500`). 580 GSP-RM has no field for
-///   them: a reply has them zero and a SET does not apply them (stock divergence SD-327). The GA102's domains are of
+///   them: a reply has them zero and a SET does not apply them (stock divergence SD-3315). The GA102's domains are of
 ///   types `0x0b` and `0x03` (stock `0x2080_9019` answer on an RTX 3090).
 pub const CMD_CLK_DOMAINS_GET_CONTROL: u32 = crate::rmapi::ctrl_ext2::CMD_CLK_901B;
 pub const CMD_CLK_DOMAINS_SET_CONTROL: u32 = crate::rmapi::ctrl_ext2::CMD_CLK_D0_D01C;
@@ -336,7 +336,7 @@ pub const SIZE_580_CLK_DOMAINS_CONTROL: usize = 1_980;
 pub const SIZE_620_CLK_DOMAINS_CONTROL: usize = 2_108;
 /// The header both layouts share.
 pub const CLK_DOMAINS_CONTROL_HEADER: usize = 0x3c;
-/// The part of a 620 record that the 580 record holds; the rest (`+0x3c..+0x40`) is 620-only (SD-327).
+/// The part of a 620 record that the 580 record holds; the rest (`+0x3c..+0x40`) is 620-only (SD-3315).
 pub const CLK_DOMAIN_CONTROL_580_BYTES: usize = 0x3c;
 const CLK_DOMAIN_CONTROL_580: Records = Records {
     start: CLK_DOMAINS_CONTROL_HEADER,
@@ -1032,7 +1032,7 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
         }
         _ if clk_domains_control_sizes(cmd, r620_in.len(), v580_out.len()) => {
             // GET takes the domain mask at +0x04, SET the whole block; the 620-only record bytes have no 580 field
-            // (stock divergence SD-327).
+            // (stock divergence SD-3315).
             clk_domains_control_copy(
                 r620_in,
                 CLK_DOMAIN_CONTROL_620,
@@ -1644,7 +1644,7 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                 CLK_DOMAIN_CONTROL_620,
             );
             // A GET answers the 620-only record bytes as zero, 580 GSP-RM having nothing for them; a SET's copyback
-            // keeps the caller's own (stock divergence SD-327).
+            // keeps the caller's own (stock divergence SD-3315).
             if cmd == CMD_CLK_DOMAINS_GET_CONTROL {
                 let r = CLK_DOMAIN_CONTROL_620;
                 let mut i = 0usize;
@@ -3337,7 +3337,7 @@ mod tests {
                 assert_eq!(&out[at..][..0x3c], &v580[0x3c + rec * 0x3c..][..0x3c]);
                 let tail = &out[at + 0x3c..at + 0x40];
                 if cmd == CMD_CLK_DOMAINS_GET_CONTROL {
-                    assert_eq!(tail, &[0; 4], "GET record {rec} (SD-327)");
+                    assert_eq!(tail, &[0; 4], "GET record {rec} (SD-3315)");
                 } else {
                     assert_eq!(tail, &r620[at + 0x3c..at + 0x40], "SET record {rec}");
                 }
