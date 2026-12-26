@@ -467,6 +467,19 @@ a new entry starts at SD-26.
   SD-286`.
 - **Status:** open.
 
+### SD-287: GET_SURFACE_PHYS_ATTR refuses a `memOffset` past the end of the memory
+
+- **Stock:** `memCtrlCmdGetSurfacePhysAttrLvm_IMPL` -> `memdescFillMemdescForPhysAttr` (620.85.02 `mem_ctrl.c:278`,
+  `mem_desc.c`) checks no range: `memdescGetPhysAddr(pMemDesc, AT_GPU, memOffset)` on a contiguous descriptor answers
+  base + offset and `contigSegmentSize` wraps below zero; on a discontiguous one it indexes past the page array.
+- **nvdriver:** `memOffset >= Memory::Length` answers `NV_ERR_INVALID_OFFSET` (0x37) and writes nothing.
+- **Why:** the address would be another allocation's, or a read out of bounds; no caller relies on it (nvidia-modeset
+  620.85.02 passes `memOffset = 0`).
+- **Stock's likely reason:** its callers are trusted kernel clients that ask for offset 0.
+- **Suspect it when:** a client gets 0x37 from `0x0041_0103` where stock answered (garbage) with NV_OK.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`surface_phys_attr`), comment `stock divergence SD-287`.
+- **Status:** open.
+
 ### SD-43 — Final post-Phase-3 `LDIV_0/1` and settled `VID0_PWM_0/1` readback in `restore_gv100_p0`
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`SHA256 5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`: `_nv050280rm` `0x894ed0`, `_nv050287rm` `0x8f1d80`, `_nv014808rm` `0x894980`, `_nv059253rm` `0xa8a130`). In the inspected RM change/voltage paths, stock delegates runtime clock and voltage transitions to its P-state sequencer and PMU RPCs and does not perform a post-NAFLL-ramp BAR0 re-read of `LDIV_0`/`LDIV_1` (`0x1371d0`/`0x1371d8`) and settled `VID0_PWM_0`/`VID0_PWM_1` (`0x20340`/`0x20344`, `bDone = (~VID0_PWM_1) >> 31`) to gate release of a retained open-loop teardown baseline (uninspected firmware/teardown paths are not claimed absent).
