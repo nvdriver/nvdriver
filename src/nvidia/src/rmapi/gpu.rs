@@ -16201,7 +16201,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 )
             }
             CMD_PERF_PSTATES_GET_INFO | CMD_PERF_PSTATES_GET_STATUS
-                if gpu.is_gv100() && gpu.vbios_tesla_clocks.is_some_and(|c| c.read) =>
+                if gpu.is_gv100()
+                    && gpu
+                        .vbios_tesla_clocks
+                        .is_some_and(|c| c.read && c.gv100_pstate_flags[1] != 0) =>
             {
                 crate::rmapi::nvml_ctrl::perf_pstates_gv100(
                     gpu.vbios_tesla_clocks.unwrap(),

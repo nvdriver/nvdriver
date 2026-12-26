@@ -37855,7 +37855,6 @@ fn tesla_clock_scope_leaves_every_other_board_unchanged() {
         (0x1340_00a1, 0x1bb0_10de), // Quadro P5000
         (0x1320_00a1, 0x1bb3_10de), // a P4 ID on another chip
         (0x1170_00a1, 0x13c2_10de), // Maxwell
-        (0x1400_00a1, 0x1db5_10de), // Tesla V100
     ] {
         let mut sub = tesla_subdevice(boot0, pci, &rom);
         assert!(sub.facts().vbios_tesla_clocks.is_none(), "{pci:#x}");
@@ -37863,6 +37862,20 @@ fn tesla_clock_scope_leaves_every_other_board_unchanged() {
         sub.facts().vbios_tesla_clocks = Some(tables);
         assert_eq!(tesla_clock_replies(&mut sub), before, "{boot0:#x} {pci:#x}");
     }
+    // The GV100 cache shares the slot, but a Pascal table must not supply GV100 limits.
+    let mut v100 = tesla_subdevice(0x1400_00a1, 0x1db5_10de, &rom);
+    assert!(v100.facts().tesla_clocks().is_none());
+    v100.facts().vbios_tesla_clocks = None;
+    let before = tesla_clock_replies(&mut v100);
+    assert!(tables.read);
+    assert_eq!(tables.gv100_pstate_flags, [0; 2]);
+    v100.facts().vbios_tesla_clocks = Some(tables);
+    assert_eq!(
+        tesla_clock_replies(&mut v100),
+        before,
+        "Pascal table on GV100"
+    );
+
     // A later activation of a record clears what an earlier one read.
     let mut sub = tesla_subdevice(P40_IDS.0, P40_IDS.1, &rom);
     sub.facts().refresh_tesla_clocks(|_| Some(0), tesla_slot());
