@@ -23492,6 +23492,167 @@ mod pr10_tests {
         }
     }
 
+    /// `NV0041_CTRL_CMD_GET_SURFACE_PHYS_ATTR` (620.85.02 `memdescFillMemdescForPhysAttr`), as nvidia-modeset's
+    /// EVO4 surface descriptors ask it: the GPU address of `memOffset`, aperture, cache attributes and the
+    /// contiguous bytes, for contiguous video memory and discontiguous system memory; only under the GMCAPI tables.
+    #[test]
+    fn surface_phys_attr_answers_vidmem_and_sysmem_under_gmc() {
+        let mut node = Box::new(Node::new());
+        node.gpus.add(ga106(0, 0x1087)).unwrap();
+        node.gpu_open(0).unwrap();
+        let who = caller(87, true, 1);
+        let mut os = TestOs {
+            gtt: true,
+            ..Default::default()
+        };
+        let mut eng = TestEngine::active();
+        let cl = root(&mut node, &who);
+        let (st, dev) = alloc(&mut node, &who, cl, CLASS_DEVICE, &device_block(cl));
+        assert_eq!(st, 0);
+        let mut vid_p = [0u8; memory::PARAMS];
+        vid_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        vid_p[24..28].copy_from_slice(&(2u32 << 27).to_le_bytes()); // PHYSICALITY_CONTIGUOUS
+        vid_p[64..72].copy_from_slice(&0x2_0000u64.to_le_bytes());
+        let st = alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            cl,
+            dev,
+            0x4087,
+            memory::CLASS_VIDEO,
+            &mut vid_p,
+        );
+        assert_eq!(st, 0);
+        let mut sys_p = [0u8; memory::PARAMS];
+        sys_p[0..4].copy_from_slice(&1u32.to_le_bytes());
+        sys_p[24..28].copy_from_slice(&(1u32 << 25).to_le_bytes()); // LOCATION_PCI
+        sys_p[64..72].copy_from_slice(&0x3000u64.to_le_bytes());
+        let st = alloc_with(
+            &mut node,
+            &mut os,
+            &mut eng,
+            who,
+            cl,
+            dev,
+            0x3e87,
+            memory::CLASS_SYSTEM,
+            &mut sys_p,
+        );
+        assert_eq!(st, 0);
+
+        let mut ask = |node: &mut Node, object: u32, offset: u64| -> (u32, Vec<u8>) {
+            let mut top = [0u8; 32];
+            top[0..4].copy_from_slice(&cl.to_le_bytes());
+            top[4..8].copy_from_slice(&object.to_le_bytes());
+            top[8..12].copy_from_slice(&memory::CMD_MEM_SURFACE_PHYS_ATTR.to_le_bytes());
+            top[16..24].copy_from_slice(&0x7ffe_3000u64.to_le_bytes());
+            top[24..28].copy_from_slice(&48u32.to_le_bytes());
+            let mut params = std::vec![0xa5u8; 48];
+            params[0..8].copy_from_slice(&offset.to_le_bytes());
+            params[32..36].copy_from_slice(&0u32.to_le_bytes()); // mmuContext
+            let st = run_escape(
+                node,
+                &mut os,
+                &mut eng,
+                who,
+                escape::RM_CONTROL,
+                &mut top,
+                &mut params,
+            );
+            (st, params)
+        };
+        let u64_at = |p: &[u8], at: usize| u64::from_le_bytes(p[at..at + 8].try_into().unwrap());
+
+        // 580.178.04 exports no such control: the native path refuses it there.
+        let (st, _) = ask(&mut node, 0x4087, 0);
+        assert_eq!(st, status::NOT_SUPPORTED.0);
+
+        crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::Gmc));
+        let vid = node.classes.memory.find(cl, 0x4087).unwrap();
+        let memory::Backing::Video {
+            offset: vid_base,
+            pte_kind,
+            scatter_id: 0,
+            ..
+        } = vid.backing
+        else {
+            panic!("contiguous video memory expected: {:?}", vid.backing);
+        };
+        let sys_cache = match node.classes.memory.find(cl, 0x3e87).unwrap().backing {
+            memory::Backing::System {
+                contiguous: false,
+                gpu_cacheable,
+                ..
+            } => {
+                if gpu_cacheable {
+                    1
+                } else {
+                    2
+                }
+            }
+            other => panic!("discontiguous system memory expected: {other:?}"),
+        };
+        let vid_at = ask(&mut node, 0x4087, 0x1234);
+        let sys_at = ask(&mut node, 0x3e87, 0x1010);
+        let sys_end = ask(&mut node, 0x3e87, 0x2fff);
+        let vid_past = ask(&mut node, 0x4087, 0x2_0000);
+        let sys_past = ask(&mut node, 0x3e87, 0x3000);
+        // Stock exports it privileged (flags 0x4): the addresses are not for an unprivileged caller.
+        let mut top = [0u8; 32];
+        top[0..4].copy_from_slice(&cl.to_le_bytes());
+        top[4..8].copy_from_slice(&0x4087u32.to_le_bytes());
+        top[8..12].copy_from_slice(&memory::CMD_MEM_SURFACE_PHYS_ATTR.to_le_bytes());
+        top[16..24].copy_from_slice(&0x7ffe_3000u64.to_le_bytes());
+        top[24..28].copy_from_slice(&48u32.to_le_bytes());
+        let mut params = [0u8; 48];
+        let denied = run_escape(
+            &mut node,
+            &mut os,
+            &mut eng,
+            caller(87, false, 1),
+            escape::RM_CONTROL,
+            &mut top,
+            &mut params,
+        );
+        crate::rmapi::abi::set_thread_override(None);
+
+        assert_eq!(denied, status::INSUFFICIENT_PERMISSIONS.0);
+        assert_eq!(params, [0u8; 48]);
+        let (st, p) = vid_at;
+        assert_eq!(st, 0);
+        assert_eq!(u64_at(&p, 0), vid_base + 0x1234);
+        assert_eq!(word(&p, 8), u32::from(pte_kind));
+        assert_eq!((word(&p, 12), word(&p, 16)), (0, 0)); // no compression
+        assert_eq!(word(&p, 20), 0); // APERTURE_VIDMEM
+        assert_eq!((word(&p, 24), word(&p, 28)), (1, 2)); // GPU cached, P2P uncached
+        assert_eq!(word(&p, 32), 0); // mmuContext untouched
+        assert_eq!(u64_at(&p, 40), 0x2_0000 - 0x1234);
+
+        // TestOs: page i of system memory is at DMA address 0x1_0000_0000 + i * 8192.
+        let (st, p) = sys_at;
+        assert_eq!(st, 0);
+        assert_eq!(u64_at(&p, 0), 0x1_0000_2010);
+        assert_eq!(word(&p, 20), 1); // APERTURE_SYSMEM
+        assert_eq!((word(&p, 24), word(&p, 28)), (sys_cache, 2));
+        // discontiguous: only to the end of the 4 KiB page
+        assert_eq!(u64_at(&p, 40), 0xff0);
+        let (st, p) = sys_end;
+        assert_eq!(st, 0);
+        assert_eq!(u64_at(&p, 0), 0x1_0000_4fff);
+        assert_eq!(u64_at(&p, 40), 1);
+
+        // SD-287: an offset past the end is refused and nothing is written.
+        for ((st, p), offset) in [(vid_past, 0x2_0000u64), (sys_past, 0x3000)] {
+            assert_eq!(st, status::INVALID_OFFSET.0);
+            let mut sent = [0xa5u8; 48];
+            sent[0..8].copy_from_slice(&offset.to_le_bytes());
+            sent[32..36].copy_from_slice(&0u32.to_le_bytes());
+            assert_eq!(p, sent);
+        }
+    }
+
     #[test]
     fn user_shared_data_00de_shared_backing_read_only_and_poll_mask_union() {
         let mut node = Box::new(Node::new());
