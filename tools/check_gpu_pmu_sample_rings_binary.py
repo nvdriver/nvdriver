@@ -25,6 +25,14 @@ __file__ = str(START)
 exec(compile(_text[:_text.index(_end)], str(START), "exec"), globals())  # noqa: S102
 __file__ = str(HERE)
 
+# Bind the names supplied by the traced Load slice explicitly.
+loaded_env = globals()
+pmu_snapshot, pmu_restore = loaded_env["pmu_snapshot"], loaded_env["pmu_restore"]
+hook, cpu, call = loaded_env["hook"], loaded_env["cpu"], loaded_env["call"]
+d, byte, word = loaded_env["d"], loaded_env["byte"], loaded_env["word"]
+GPU, PMU, V100_PMU = loaded_env["GPU"], loaded_env["PMU"], loaded_env["V100_PMU"]
+ROOT, DIGEST = loaded_env["ROOT"], loaded_env["DIGEST"]
+
 LOADED = pmu_snapshot()
 answer = {}
 requests = []
