@@ -4763,9 +4763,25 @@ fn pex_counter_reader_established(kind: Kind, gpu: &GpuFacts) -> bool {
 /// rating, the XBAR2CLK doubling and the N/A of a single unmeasured clock) are given on it
 /// only. Other GP100 boards (the 12 GB PCIe board 10de:15f7, the SXM2 module 10de:15f9) keep
 /// the merge-base doubled-domain answers (`uses_2x_clock_domains`) but none of the recorded
-/// overrides. The same board is the one where stock 580.178.04 enables no NVLink link [O].
+/// overrides.
 fn is_gp100_recorded_board(gpu: &GpuFacts) -> bool {
     gpu.is_gp100() && gpu.pci_device_id >> 16 == 0x15f8
+}
+
+/// A Tesla P100 on a PCIe board, which has no NVLink link. Stock 580.178.04 enables none on the 16 GB board (10de:15f8)
+/// [O]. The 12 GB board (10de:15f7) was not recorded; that it has none either is inferred [I].
+fn is_gp100_board_without_links(gpu: &GpuFacts) -> bool {
+    gpu.is_gp100() && matches!(gpu.pci_device_id >> 16, 0x15f7 | 0x15f8)
+}
+
+/// The NVLink profile that the caps and the status reply share: NVLink 1.0 with four links on GP100, GV100's on
+/// every other GPU.
+fn gp100_or_gv100_links(gpu: &GpuFacts) -> crate::gpu::nvlink::NvlinkProfile {
+    crate::gpu::nvlink::NvlinkProfile::for_family(if gpu.is_gp100() {
+        ArchFamily::Pascal
+    } else {
+        ArchFamily::Volta
+    })
 }
 
 /// `0x2080a097` on GP100 and GP102: the two words stock puts after a domain's percentage on a
@@ -16693,12 +16709,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 status::NOT_SUPPORTED
             }
-            // Tesla P100 PCIe 16 GB: no enabled link, as stock 580.178.04 answers on that
-            // board [O]. 580 layout only.
-            CMD_NVLINK_STATUS
-                if is_gp100_recorded_board(gpu)
-                    && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 =>
-            {
+            // Tesla P100 on a PCIe board: no enabled link, as stock 580.178.04 answers on the 16 GB
+            // board [O]. The larger 595 and 620 blocks get the same reply.
+            CMD_NVLINK_STATUS if is_gp100_board_without_links(gpu) => {
                 crate::gpu::nvlink::encode_status_no_enabled_links(params)
             }
             // Stock answers both NVLink controls on the CPU side; a GSP-RM GPU reaches this core when
@@ -16722,16 +16735,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 crate::gpu::nvlink::encode_status_without_kernel_nvlink(params)
             }
             CMD_NVLINK_CAPS => {
-                use crate::gpu::chip_arch::ArchFamily;
-                let profile = crate::gpu::nvlink::NvlinkProfile::for_family(if is_tu102(gpu) {
-                    ArchFamily::Turing
+                let mut profile = if is_tu102(gpu) {
+                    crate::gpu::nvlink::NvlinkProfile::for_family(ArchFamily::Turing)
                 } else {
-                    ArchFamily::Volta
-                });
-                let link_mask = (1u64 << profile.max_links) - 1;
+                    gp100_or_gv100_links(gpu)
+                };
+                let link_mask = if is_gp100_board_without_links(gpu) {
+                    // Stock on the 16 GB board finds no link, but says that a bridge can be sensed (0x118f) [O].
+                    profile.caps_tbl |= crate::gpu::nvlink::CAPS_SLI_BRIDGE_SENSABLE;
+                    0
+                } else {
+                    (1u64 << profile.max_links) - 1
+                };
                 crate::gpu::nvlink::encode_caps(profile, link_mask, link_mask, params)
             }
             CMD_NVLINK_STATUS => {
+                let profile = gp100_or_gv100_links(gpu);
                 let local_pci = gpu.pci_device_id;
                 let caps = gpu.gv100_nvlink_caps.filter(|_| {
                     gpu.is_physical() && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580
@@ -16747,7 +16766,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         }
                     }
                 }
-                let st = crate::gpu::nvlink::encode_status_gv100_with_pci(
+                let st = crate::gpu::nvlink::encode_status_with_pci(
+                    profile,
                     entry.gpu_id,
                     local_pci,
                     &links,
@@ -16755,19 +16775,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     caps,
                     params,
                 );
-                if st == status::OK
-                    && params.len() == crate::rmapi::r620_translate::SIZE_595_NVLINK_STATUS
-                {
-                    let mut i = links.len();
-                    while i > 0 {
-                        i -= 1;
-                        let src = 0x20 + i * 208;
-                        let dst = 0x20 + i * 216;
-                        if i > 0 {
-                            crate::le::idx::copy_within(params, src, 208, dst);
-                        }
-                        crate::le::idx::zero(&mut params[dst + 208..dst + 216]);
-                    }
+                if st == status::OK {
+                    crate::gpu::nvlink::spread_link_records(links.len(), params);
                 }
                 st
             }

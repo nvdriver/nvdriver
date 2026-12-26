@@ -17870,8 +17870,8 @@ fn nvlink_error_counters_are_cleared_as_in_stock() {
 
 /// `0x20803002` on a Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers with no
 /// enabled link; the only non-zero word of the 13,344-byte reply is `enabledLinks.lenMasks`
-/// (+0x08) = 1 [O]. The 12 GB PCIe board (10de:15f7, not observed), the P100 SXM2
-/// (10de:15f9) keep the six-link reply.
+/// (+0x08) = 1 [O]. The 12 GB PCIe board (10de:15f7, not observed) gets the same reply. The
+/// P100 SXM2 (10de:15f9) names its four links (mask 0xf).
 #[test]
 fn gp100_pcie_nvlink_status_has_no_enabled_link() {
     let status_of = |sub: &mut Gp100Subdevice| {
@@ -17885,10 +17885,94 @@ fn gp100_pcie_nvlink_status_has_no_enabled_link() {
         .collect();
     assert_eq!(nonzero, std::vec![2]);
     assert_eq!(word(&p100, 8), 1);
-    for pci in [0x15f7_10de, 0x15f9_10de] {
-        let other = status_of(&mut Gp100Subdevice::with_chip(0x1300_00a1, pci));
-        assert_eq!(word(&other, 0), 0x3f, "{pci:#x}");
+    let pcie_12gb = status_of(&mut Gp100Subdevice::with_chip(0x1300_00a1, 0x15f7_10de));
+    assert_eq!(pcie_12gb, p100);
+}
+
+/// `0x20803002` and `0x20803001` on GP100 name the same links with the same version, in each of the three sizes of
+/// the status block (580, 595, 620): none on the PCIe boards, four NVLink 1.0 links on the SXM2 module (not observed).
+/// GV100 has its six NVLink 2.0 links in each size. `lenMasks` is 1, and 2 in the 620 block, whose mask is twice as
+/// long; the records are where `r620_translate` has them.
+#[test]
+fn gp100_nvlink_status_names_the_links_of_the_caps_in_every_layout() {
+    for (boot0, pci, mask) in [
+        (0x1300_00a1, 0x15f7_10de, 0),
+        (0x1300_00a1, 0x15f8_10de, 0),
+        (0x1300_00a1, 0x15f9_10de, 0xf),
+        (0x1400_00a1, 0x1db5_10de, 0x3f),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let gv100 = boot0 == 0x1400_00a1;
+        if gv100 {
+            // GV100's caps name the links that the start of the card found, here all six.
+            sub.facts().gv100_nvlink_caps = Some(crate::gpu::nvlink_gv100::Gv100NvlinkCaps {
+                discovered: 0x3f,
+                enabled: 0x3f,
+                ..Default::default()
+            });
+        }
+        let mut caps = std::vec![0xa5u8; 48];
+        assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
+        assert_eq!(word(&caps, 0x0c), mask, "{pci:#x}");
+        for (bytes, first, stride, masks) in [
+            (13_344, 0x20, 208, 1),
+            (13_864, 0x20, 216, 1),
+            (27_704, 0x28, 216, 2),
+        ] {
+            // GV100's 580 block: `gv100_nvlink_status_writes_only_enabled_link_fields`.
+            if gv100 && bytes == 13_344 {
+                continue;
+            }
+            let mut reply = std::vec![0xa5u8; bytes];
+            assert_eq!(sub.control(CMD_NVLINK_STATUS, &mut reply), status::OK.0);
+            assert_eq!(word(&reply, 0x00), mask, "{pci:#x} {bytes}");
+            assert_eq!(word(&reply, 0x10), mask, "{pci:#x} {bytes}");
+            assert_eq!(word(&reply, 0x08), masks, "{pci:#x} {bytes}");
+            // Each link of the mask: phyType, subLinkWidth, no active link, and the version three times. The bytes
+            // that the 595 and 620 records have more are zero.
+            for link in (0..6).filter(|&link| mask & (1 << link) != 0) {
+                let record = &mut reply[first + link * stride..][..stride];
+                assert_eq!(record[0x04..0x06], [1, 8], "{pci:#x} {bytes} {link}");
+                assert_eq!(record[0x0f..0x12], [caps[4]; 3], "{pci:#x} {bytes} {link}");
+                assert_eq!(record[0x38], 0, "{pci:#x} {bytes} {link}");
+                assert!(
+                    record[208..].iter().all(|&b| b == 0),
+                    "{pci:#x} {bytes} {link}"
+                );
+                record.fill(0);
+            }
+            // Nothing else is in the reply.
+            reply[..0x18].fill(0);
+            assert!(reply.iter().all(|&b| b == 0), "{pci:#x} {bytes}");
+        }
     }
+}
+
+/// `0x20803001` on GP100: NVLink 1.0 with GP100's four links, not GV100's NVLink 2.0 with six. The PCIe 16 GB board
+/// (10de:15f8) gets the reply of stock 580.178.04 [O]: no link in either mask, both `lenMasks` 1, SLI_BRIDGE_SENSABLE.
+/// The PCIe 12 GB board (10de:15f7, not observed) gets the same reply.
+/// GV100's reply is checked against stock's in `gv100_nvlink_caps_matches_stock_sxm2_words`, TU102's in
+/// `tu102_nvlink_caps_and_status_match_stock_without_a_bridge`.
+#[test]
+fn gp100_nvlink_caps_are_nvlink_1_without_a_link_on_the_pcie_boards() {
+    let caps_of = |pci: u32| -> [u32; 12] {
+        let mut params = std::vec![0xa5u8; 48];
+        let mut sub = Gp100Subdevice::with_chip(0x1300_00a1, pci);
+        assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut params), status::OK.0);
+        core::array::from_fn(|i| word(&params, 4 * i))
+    };
+    for pci in [0x15f8_10de, 0x15f7_10de] {
+        assert_eq!(
+            caps_of(pci),
+            [0x118f, 0x0101_0101, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0],
+            "{pci:#x}"
+        );
+    }
+    // The SXM2 module, not observed: the four links of `NvlinkProfile`.
+    assert_eq!(
+        caps_of(0x15f9_10de),
+        [0x110f, 0x0101_0101, 0xf, 0xf, 1, 0, 0xf, 0, 1, 0, 0xf, 0]
+    );
 }
 
 #[test]
