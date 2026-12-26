@@ -15554,9 +15554,9 @@ static bool nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot, u64 run
         slot->warp_esr |= warp_esr;
         return true;
     }
-    /* Xid 48 stays with the place of its error, whichever came first. An MMU_NACK (0x20) gives its
-     * place to any other error, and takes none. */
-    if (ecc || (slot->xid_code == xid_code && warp_esr != 0x20u &&
+    /* Xid 48 stays with the place of its error, whichever came first, also if that is GPC 0, TPC 0
+     * (0). An MMU_NACK (0x20) gives its place to any other error, and takes none. */
+    if (ecc || (slot->xid_code == 13u && xid_code == 13u && warp_esr != 0x20u &&
                 (!slot->detail || slot->warp_esr == 0x20u)))
         slot->detail = detail;
     if (ecc)

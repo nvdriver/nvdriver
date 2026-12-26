@@ -72,6 +72,8 @@ int main(void)
             bad |= check("xid48 stays", a, 3, place, ecc_esr[i][1]);
             bad |= !merge(&b, 48, 1, place, 0) || b.xid_code != 48;
             bad |= check("xid48 takes the place of xid13", b, 3, place, ecc_esr[i][1]);
+            bad |= !merge(&b, 48, 4, 9, 0) || !merge(&b, 13, 0, 8, 0);
+            bad |= check("xid48 keeps the place of its first error", b, 7, place, ecc_esr[i][1]);
         }
     }
     struct nv_rs_pgraph_rc_req pbdma = { .xid_code = 32, .ex_mask = 1, .detail = 1, .warp_esr = 0x20 };

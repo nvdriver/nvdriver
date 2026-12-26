@@ -15256,7 +15256,8 @@ mod tests {
                 win: 0,
                 removed: false,
                 vram: BTreeMap::new(),
-                plain_regs: BTreeMap::new(),
+                // `PMC_BOOT_0` of a GV100, if the test sets no other one.
+                plain_regs: BTreeMap::from([(0, 0x1400_00a1)]),
                 read_seq: BTreeMap::new(),
                 busy_until: BTreeMap::new(),
                 reg_writes: Vec::new(),

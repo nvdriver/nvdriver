@@ -288,8 +288,9 @@ pub struct PgraphExceptionSummary {
     pub exception: u32,
     /// Compact GPC/TPC detail when `PGRAPH_EX_GPC` was set:
     /// `(gpc << 28) | (tpc << 24) | ((g_esr & 0xff) << 16) | (lrf_st & 0xffff)` on Volta;
-    /// `(gpc << 28) | (tpc << 24)` on Pascal, of the first TPC with fatal evidence, else of the
-    /// first TPC with an exception. An error of a GPC unit gives
+    /// `(gpc << 28) | (tpc << 24)` on Pascal. The place is that of the first TPC with an
+    /// uncorrectable ECC error, else of the first one with other fatal evidence, else of the first
+    /// TPC with an exception. An error of a GPC unit gives
     /// `(gpc << 28) | 0x0f00_0000 | unit bits of GPC_EXCEPTION`: `0xf` names no TPC.
     pub gpc_detail: u32,
     /// SM `HWW_WARP_ESR` captured on a faulting TPC (non-zero error code in bits 15:0): the
@@ -418,9 +419,9 @@ impl PgraphExceptionSummary {
     }
 
     /// Adds an uncorrectable ECC error of an SM. It decides the Xid, so the first one replaces the
-    /// detail of a unit (`unit_detail`).
-    fn add_ecc_error(&mut self, units: u32, detail: u32, unit_detail: bool) {
-        if unit_detail && self.sm_ecc_uncorrected == 0 {
+    /// detail of any other error.
+    fn add_ecc_error(&mut self, units: u32, detail: u32) {
+        if self.sm_ecc_uncorrected == 0 {
             self.gpc_detail_fatal = false;
         }
         self.sm_ecc_uncorrected |= units;
@@ -461,6 +462,20 @@ fn read_word(io: &mut impl RegisterIo, reg: u32) -> Result<u32, NvStatus> {
         Err(NvStatus(0x0000_0065))
     } else {
         Ok(word)
+    }
+}
+
+/// [`read_word`] of a chip id. One that names no chip with these registers (Maxwell, Pascal, Volta),
+/// as 0, is unread too: the SM registers of an unknown chip are not read or written.
+fn read_chip(io: &mut impl RegisterIo, reg: u32) -> Result<u32, NvStatus> {
+    let mut word = read_word(io, reg)?;
+    if reg == PMC_BOOT_42 {
+        // Only the architecture and implementation are as in `PMC_BOOT_0`: bit 8 is a revision here.
+        word &= 0x1ff0_0000;
+    }
+    match crate::gpu::chip_arch::BootId::decode(word, 0).boot0_arch {
+        0x110 | 0x120 | 0x130 | 0x140 => Ok(word),
+        _ => Err(NvStatus(0x0000_0065)),
     }
 }
 
@@ -618,7 +633,6 @@ impl Gp100SmEcc {
         mut self,
         io: &mut impl RegisterIo,
         out: &mut PgraphExceptionSummary,
-        unit_detail: bool,
     ) -> Result<(), NvStatus> {
         while self.tpcs != 0 {
             let place = self.tpcs.trailing_zeros();
@@ -635,7 +649,7 @@ impl Gp100SmEcc {
                 };
                 // Before the write takes the error out of the register: a later access can fail.
                 if status & double_bit != 0 {
-                    out.add_ecc_error(unit, (gpc << 28) | (tpc << 24), unit_detail);
+                    out.add_ecc_error(unit, (gpc << 28) | (tpc << 24));
                 }
                 // NVIDIA's driver writes bit 30 to both words at every graphics start of a GP100.
                 io.write32(base + off, status | PGRAPH_HWW_RESET_BIT30)?;
@@ -713,9 +727,8 @@ pub fn clear_pgraph_exceptions_capturing(
     let boot0 = if ((raised | if force_all { u32::MAX } else { 0 }) & PGRAPH_EX_GPC) == 0 {
         Ok(0)
     } else {
-        // `PMC_BOOT_42` has the same architecture and implementation bits.
-        read_word(io, PMC_BOOT_0)
-            .or_else(|_| read_word(io, PMC_BOOT_42).map(|word| word & 0x1ff0_0000))
+        read_chip(io, PMC_BOOT_0)
+            .or_else(|_| read_chip(io, PMC_BOOT_42))
             // Not `PMC_BOOT_0`: its address, 0, means that no register is unread.
             .map_err(|status| lost.note(PMC_BOOT_42, status))
     };
@@ -751,9 +764,6 @@ pub fn clear_pgraph_exceptions_capturing(
     let (mut pe, mut mpc) = (0u64, 0u64);
     // The TPCs whose SM registers were looked at.
     let mut read = 0u64;
-    // The detail is the one of a unit. An uncorrectable ECC error of an SM decides the Xid, so its place
-    // replaces that one.
-    let mut unit_detail = false;
     if (raised & PGRAPH_EX_GPC) != 0 {
         // No GPC is named without this word: read each of them. The chip can have fewer.
         let gpc_mask =
@@ -777,7 +787,6 @@ pub fn clear_pgraph_exceptions_capturing(
                 if let Some(units) = units.get_mut(gpc as usize) {
                     *units = gpc_ex & GPC_EX_UNITS;
                 }
-                unit_detail |= !out.gpc_detail_fatal;
                 out.add_unit_error((gpc << 28) | 0x0f00_0000 | (gpc_ex & GPC_EX_UNITS));
             }
             // The TPCs that the GPC names, as `_nv032471rm`.
@@ -806,7 +815,6 @@ pub fn clear_pgraph_exceptions_capturing(
                 let at = (base, place);
                 if unit || (tpc_ex != 0 && !sm) {
                     out.unit_error |= unit;
-                    unit_detail |= unit && !out.gpc_detail_fatal;
                     if (tpc_ex & TPC_EX_PE) != 0 {
                         pe |= place;
                     }
@@ -837,7 +845,7 @@ pub fn clear_pgraph_exceptions_capturing(
                             uncorr |= SM_ECC_UNIT_TPC_SUMMARY;
                         }
                         if uncorr != 0 {
-                            out.add_ecc_error(uncorr, detail, unit_detail);
+                            out.add_ecc_error(uncorr, detail);
                         }
                     }
                     if named || fatal_here {
@@ -898,7 +906,7 @@ pub fn clear_pgraph_exceptions_capturing(
                         uncorr |= SM_ECC_UNIT_TPC_SUMMARY;
                     }
                     if uncorr != 0 {
-                        out.add_ecc_error(uncorr, detail, unit_detail);
+                        out.add_ecc_error(uncorr, detail);
                     }
                     // In an attempt that is tried again, an SM is held if the word that was read can
                     // be just the answer to an MMU_NACK and the other word of the pair is unread:
@@ -999,7 +1007,6 @@ pub fn clear_pgraph_exceptions_capturing(
             .map_err(PgraphClearPhaseError::CleanupFailed)?;
     }
 
-    let fatal_before_cleanup = out.gpc_detail_fatal;
     if (eff & PGRAPH_EX_GPC) != 0 {
         // The start-up value of the MPC ESR of a TPC, which is not the same on each chip: without the
         // chip id it is not written.
@@ -1065,10 +1072,8 @@ pub fn clear_pgraph_exceptions_capturing(
         }
         // A GP100's ECC errors, before its global ESR: a status word left as it is could raise the
         // exception again until the storm breaker turns the PGRAPH interrupts off.
-        // A unit error that only the cleanup found also gives way to an ECC error.
-        unit_detail |= !fatal_before_cleanup && out.gpc_detail_fatal;
         gp100_ecc
-            .clear(io, out, unit_detail)
+            .clear(io, out)
             .map_err(PgraphClearPhaseError::CleanupFailed)?;
         // Broadcast GPC ECC status registers (GCC L1.5, GPCMMU L1TLB, GPCCS).
         for reg in BCAST_GPC_ECC_BIT30_REGS {
@@ -2047,6 +2052,9 @@ mod tests {
         }
         if let Some(&value) = regs.get(&reg) {
             return value;
+        }
+        if reg == PMC_BOOT_0 {
+            return 0x1400_00a1;
         }
         if !(0x0050_0000..0x0053_0000).contains(&reg) {
             return 0;
@@ -3491,16 +3499,27 @@ mod tests {
         };
         for boot0 in [0x1400_00a1, 0x1370_00a1, 0x1170_00a1] {
             for force_all in [false, true] {
-                for known in [false, true] {
+                // The chip id: right, unread, and `PMC_BOOT_42` with 0, a GV11B or a TU102.
+                for id in [
+                    Some(boot0),
+                    None,
+                    Some(0),
+                    Some(0x1500_00a1),
+                    Some(0x1620_00a1),
+                ] {
+                    let known = id == Some(boot0);
                     // An SM error, an MPC error and a TPC with an unread word.
                     let warp = HERE + if boot0 == 0x1400_00a1 { 0x730 } else { 0x648 };
                     let errors = [(warp, 0xe), (HERE + 0x430, 1)];
                     let mut unread = std::vec![(THERE + 0x508, u32::MAX)];
                     if !known {
-                        unread.extend([(PMC_BOOT_0, u32::MAX), (PMC_BOOT_42, u32::MAX)]);
+                        unread.push((PMC_BOOT_0, u32::MAX));
+                    }
+                    if id.is_none() {
+                        unread.push((PMC_BOOT_42, u32::MAX));
                     }
                     let mut gpu = error_gpu(&errors, &unread, Ok(u32::MAX));
-                    gpu.boot0 = boot0;
+                    gpu.boot0 = id.unwrap_or(boot0);
                     let mut summary = PgraphExceptionSummary::default();
                     let result = clear_pgraph_exceptions_capturing(
                         &mut gpu,
@@ -3510,7 +3529,7 @@ mod tests {
                     );
                     assert_eq!(result, Ok(()));
                     let written = gpu.writes.iter().filter(|&&reg| sm_write(reg)).count();
-                    let case = (boot0, force_all, known);
+                    let case = (boot0, force_all, id);
                     assert_eq!(written != 0, known, "{case:x?}: {:x?}", gpu.writes);
                     assert_eq!(gpu.writes.contains(&0x41_9c30), known, "{case:x?}");
                     assert!(gpu.writes.contains(&0x41_8900), "{case:x?}");
@@ -3522,23 +3541,35 @@ mod tests {
         }
     }
 
-    /// The interrupt with a chip id that never answers: it reports no SM error and keeps it, and the
-    /// storm breaker turns PGRAPH off. If the id answers at the next interrupt, that one reports it.
+    /// The interrupt with a chip id that never answers, or that names no chip with these registers: it
+    /// reports no SM error and keeps it, and the storm breaker turns PGRAPH off. If the id is right at
+    /// the next interrupt, that one reports it.
     #[test]
     fn an_sm_error_of_an_unknown_chip_stays_for_the_next_interrupt() {
         let warp = HERE + 0x730;
         for answer in ANSWERS {
-            let unread = [(PMC_BOOT_0, u32::MAX), (PMC_BOOT_42, u32::MAX)];
-            let mut gpu = error_gpu(&[(warp, 0xe)], &unread, answer);
-            let (faults, on, outcome) = serve(&mut gpu);
-            assert_eq!(
-                (faults, on, outcome.pgraph_unread),
-                (std::vec![], false, PMC_BOOT_42)
-            );
-            assert!(gpu.errors.contains_key(&warp), "{answer:x?}");
-            gpu.unread.clear();
-            assert_eq!(serve(&mut gpu).0, [(13, ErrorGpu::CONTEXT)], "{answer:x?}");
-            assert!(gpu.errors.is_empty(), "{answer:x?}");
+            // How often `PMC_BOOT_0` and `PMC_BOOT_42` are unread, and what they answer else.
+            for (boot, boot42, id) in [
+                (u32::MAX, u32::MAX, 0x1400_00a1),
+                (u32::MAX, 0, 0),
+                (u32::MAX, 0, 0x1500_00a1),
+                (0, 0, 0),
+                (0, 0, 0x1620_00a1),
+            ] {
+                let unread = [(PMC_BOOT_0, boot), (PMC_BOOT_42, boot42)];
+                let mut gpu = error_gpu(&[(warp, 0xe)], &unread, answer);
+                gpu.boot0 = id;
+                let (faults, on, outcome) = serve(&mut gpu);
+                assert_eq!(
+                    (faults, on, outcome.pgraph_unread),
+                    (std::vec![], false, PMC_BOOT_42)
+                );
+                assert!(gpu.errors.contains_key(&warp), "{id:x} {answer:x?}");
+                gpu.unread.clear();
+                gpu.boot0 = 0x1400_00a1;
+                assert_eq!(serve(&mut gpu).0, [(13, ErrorGpu::CONTEXT)], "{answer:x?}");
+                assert!(gpu.errors.is_empty(), "{id:x} {answer:x?}");
+            }
         }
     }
 
@@ -3653,12 +3684,12 @@ mod tests {
     }
 
     /// GP100: the cleanup finds a PE error in TPC 0, then an ECC error in TPC 1. The detail names
-    /// TPC 1, unless an SM error that was fatal before has it.
+    /// TPC 1, also if TPC 2 had a warp error before.
     #[test]
-    fn an_ecc_error_takes_the_detail_of_a_unit_error_that_the_cleanup_found() {
+    fn an_ecc_error_that_the_cleanup_found_takes_the_detail() {
         let (tpc0, tpc1) = (GPC1 + 0x4000, GPC1 + 0x4800);
         for answer in ANSWERS {
-            for (warp, detail) in [(0, 0x1100_0000), (0xe, 0x1200_0000)] {
+            for warp in [0, 0xe] {
                 let errors = [
                     (tpc0 + 0x84, 0x100),
                     (tpc1 + 0x6b8, 0x100),
@@ -3673,7 +3704,7 @@ mod tests {
                     clear_pgraph_exceptions_capturing(&mut gpu, true, &|_| false, &mut summary);
                 assert_eq!(cleared, Ok(()));
                 assert_eq!(summary.sm_ecc_uncorrected, SM_ECC_UNIT_LRF);
-                assert_eq!(summary.gpc_detail, detail, "{warp:x} {answer:x?}");
+                assert_eq!(summary.gpc_detail, 0x1100_0000, "{warp:x} {answer:x?}");
             }
         }
     }
@@ -4408,11 +4439,11 @@ mod tests {
 
     /// The register file of TPC 1 has a single-bit error when it is captured and a double-bit error
     /// when it is cleared. The report has it, also when the write to the next word fails, and names
-    /// TPC 1 instead of the harmless exception of TPC 0. A fatal error of TPC 0 stays the detail.
+    /// TPC 1 instead of the harmless exception or the warp error of TPC 0.
     #[test]
     fn a_double_bit_error_first_seen_in_the_cleanup_is_kept() {
         let (tpc0, tpc1) = (Gp100Ecc::tpc(3, 0), Gp100Ecc::tpc(3, 1));
-        for (warp, detail) in [(0, 0x3100_0000), (0x10, 0x3000_0000)] {
+        for warp in [0, 0x10] {
             for fail_write in [None, Some(tpc1 + 0x4a0)] {
                 let mut gpu = Gp100Ecc::new(&[(3, 0, 0, 0), (3, 1, 0x110, 0x20)]);
                 gpu.base.set(tpc0 + 0x648, warp);
@@ -4429,7 +4460,7 @@ mod tests {
                         out.pgraph_exception_detail,
                         out.pgraph_exception_detail_fatal
                     ),
-                    (detail, true)
+                    (0x3100_0000, true)
                 );
             }
         }
@@ -6273,8 +6304,7 @@ mod tests {
         );
 
         // 6. Volta single pass: fatal global ESR on GPC0/TPC0 (detail=0) followed by
-        //    warp ESR + uncorrectable ECC on GPC0/TPC1 keeps GPC0/TPC0 as first fatal detail
-        //    while still capturing TPC1's warp_esr and sm_ecc_uncorrected.
+        //    warp ESR + uncorrectable ECC on GPC0/TPC1 is Xid 48, with the place of the ECC error.
         let mut first_fatal = FakeGpu::new();
         first_fatal.set(PMC_BOOT_0, 0x1400_00a1);
         first_fatal.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
@@ -6286,7 +6316,7 @@ mod tests {
         first_fatal.set(gpc0_tpc1 + 0x358, 0x8000); // uncorrectable LRF ECC on TPC1
         first_fatal.set(gpc0_tpc1 + 0x730, 0x000d); // warp ESR on TPC1
         let summary2 = clear_pgraph_exceptions(&mut first_fatal, false).unwrap();
-        assert_eq!(summary2.gpc_detail, 0);
+        assert_eq!(summary2.gpc_detail, 0x0100_8000);
         assert!(summary2.gpc_detail_valid);
         assert!(summary2.gpc_detail_fatal);
         assert_eq!(summary2.warp_esr, 0x000d);
@@ -6423,6 +6453,72 @@ mod tests {
             }
             assert_eq!(poll_non_replayable_mmu_fault(&mut g), Err(NvStatus(0x65)));
             assert_eq!(g.get(MMU_FAULT_STATUS), status_in);
+        }
+    }
+
+    /// A warp error of a TPC is reported if `PMC_BOOT_0`, or else `PMC_BOOT_42`, names a chip of
+    /// Maxwell, Pascal or Volta. `PMC_BOOT_42` has a revision in bits 19:8.
+    #[test]
+    fn the_chip_id_decides_if_an_sm_error_is_read() {
+        for (boot0, boot42, known) in [
+            (0x1170_00a2, 0, true),
+            (0x1240_00a1, 0, true),
+            (0x1300_00a1, 0, true),
+            (0x1370_00a1, 0, true),
+            (0x1400_00a1, 0, true),
+            (0x0e40_00a2, 0, false),
+            (0x1060_00a1, 0, false),
+            (0x1500_00a1, 0, false),
+            (0x1720_00a1, 0, false),
+            (0x1940_00a1, 0, false),
+            (0, 0, false),
+            (0, 0x140a_1000, true),
+            (0x1620_00a1, 0x140a_1000, true),
+            (u32::MAX, 0x140a_1100, true),
+            (u32::MAX, 0x150a_1000, false),
+        ] {
+            let mut gpu = FakeGpu::new();
+            for (reg, word) in [
+                (PMC_BOOT_0, boot0),
+                (PMC_BOOT_42, boot42),
+                (PGRAPH_EXCEPTION, PGRAPH_EX_GPC),
+                (PGRAPH_EXCEPTION1, 1),
+                (0x50_4508, 2),
+                (0x50_4730, 0xe),
+                (0x50_4648, 0xe),
+            ] {
+                gpu.set(reg, word);
+            }
+            let found = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+            let expected = if known { (0, 0xe) } else { (PMC_BOOT_42, 0) };
+            assert_eq!(
+                (found.unread, found.warp_esr),
+                expected,
+                "{boot0:x} {boot42:x}"
+            );
+        }
+    }
+
+    /// TPC 0 has a warp error, TPC 1 and TPC 2 an uncorrectable ECC error of the same or of another
+    /// unit: the detail names TPC 1.
+    #[test]
+    fn the_first_ecc_error_has_the_place() {
+        for (reg, word) in [(0x358, 0x8000), (0x36c, 0x0400)] {
+            let mut gpu = FakeGpu::new();
+            gpu.set(PGRAPH_EXCEPTION, PGRAPH_EX_GPC);
+            gpu.set(PGRAPH_EXCEPTION1, 1);
+            for tpc in 0..3 {
+                gpu.set(0x50_4508 + tpc * 0x800, 2);
+            }
+            gpu.set(0x50_4730, 0xe);
+            gpu.set(0x50_4800 + 0x358, 0x8000);
+            gpu.set(0x50_5000 + reg, word);
+            let found = clear_pgraph_exceptions(&mut gpu, false).unwrap();
+            let place = found.gpc_detail >> 24;
+            assert_eq!(
+                (found.fatal_xid_code(), place, found.warp_esr),
+                (Some(48), 1, 0xe)
+            );
         }
     }
 }

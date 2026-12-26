@@ -1734,7 +1734,8 @@ a new entry starts at SD-26.
 - **Stock:** 580.178.04 reads a graphics error register once and takes the word as it is, without a test for a fault
   word: each set bit is an error, and the word goes back with bit 30 set (`_nv032471rm` and its handlers).
 - **nvdriver:** a failed read, all ones and a PRI fault word (`0xbad0xxxx` to `0xbadfxxxx`) all count as "unread", never
-  as 0 or as error bits (`read_word`).
+  as 0 or as error bits (`read_word`). So does a chip id that names no Maxwell, Pascal or Volta chip,
+  for example 0 (`read_chip`); the note then gives `0xa00`.
   - The scan goes on around the unread register. Without the mask of the GPCs (`0x400118`) or the word of a GPC
     (`GPC+0x2c90`) it reads all that is behind it. Without the word of a TPC (`TPC+0x508`) it reads the SM registers.
   - The sweep is tried again while a register is unread, up to four times (`SWEEP_ATTEMPTS`). Each attempt reports the
@@ -1802,7 +1803,8 @@ a new entry starts at SD-26.
   `_nv042148rm`, `_nv046720rm`), and `_nv046736rm` stores the new code over the old one.
 - **nvdriver:** after an Xid 48 (uncorrectable ECC error) the notifier keeps 48 until the channel starts again. The time
   and the engine are those of the later error. The log has a line for each error. An Xid 13 and an Xid 48 of one context
-  that wait together for the recovery are one request: Xid 48, with the place of the ECC error. When the sweep of a
+  that wait together for the recovery are one request: Xid 48, with the place of the ECC error (the first one, if
+  several TPCs have one; stock logs each). When the sweep of a
   recovery for another Xid finds an uncorrectable ECC error in the channel that it stops, it queues an Xid 48 for that
   channel: the log gets a second line, and the notifier changes from the first code to 48. If the first recovery
   confirmed the stop and no channel of the group started since, the Xid 48 is only reported: it does not stop, preempt
