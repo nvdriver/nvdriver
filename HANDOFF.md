@@ -46,14 +46,25 @@ machine as in the next section.
   golden context were missing; with them it costs the same.
 - **Clocks (9b7377a7):** with `gp10x_load_boost=1` the start of a graphics program raises the clocks to P0 for 3.5 s, and a
   load above 40 % keeps them there until 43 s after it ends. A desktop at rest stays in P8 (607/405 MHz, 18 W).
-- **Machine restart:** the box restarted by itself during a fragment shader test at full clocks. There was no oops and no
-  Xid, and `kernel.panic` is 0, so the power supply probably cut out. That test is off by default now
-  (`rates` without arguments) and must not run at full clocks on this machine.
-- **Speed against stock (off-screen glmark2, 1920x1080, same clocks):** 5385 against 17060. Fill rates and blends are
-  equal; clears take 4 to 25 times as long, blits and full-screen textures 3 to 4 times. Stock compresses color and depth
-  surfaces and maps them with 64 KiB and 2 MiB pages; this branch had 4 KiB pages and no compression.
-- **Next step (7bf97545):** 64 KiB pages for RM address spaces. Memory compression comes after it.
-- **Offline (7bf97545):** kernel unit tests 1081 pass, clippy clean. The core tests last ran in full on 4606386b (5519 pass).
+- **Two machine restarts:** the box restarted by itself in a fragment shader test and later in a texture test, both at
+  1961/4006 MHz with the 180 W limit. There was no oops and no Xid, and `kernel.panic` is 0. The machine's supply (HP
+  Pro 3500, stock) most likely cannot take such peaks. On this machine neither test may run, and the limit is set to
+  120 W after a load (`nvidia-smi -pl 120`).
+- **64 KiB pages for RM address spaces (7bf97545, run as 584d4e66):** no wrong value in the `kinds` test. Small draws after
+  a target switch, mipmaps and scaled blits cost what they cost on stock. Full-screen work did not change.
+- **Speed against stock (off-screen glmark2, 1920x1080, same clocks):** 5338 with 64 KiB pages, 5385 without, stock 17060.
+  Fill rates and blends are equal. A clear of 1920x1080 takes 9.2 us in colour (stock 2.1) and 35.6 us in 32-bit depth
+  (stock 1.5), a full-screen blit 78 us (stock 28). Memory bandwidth is the limit there: stock compresses these surfaces.
+- **Power limit (9159eecb):** `nvidia-smi -pl` was refused with `gp10x_boost3=1`, because the request did not come from a
+  client that the reset value is for. It sets the target of the Boost 3.0 power loop now. Not run on hardware yet.
+- **Memory compression (96eee938, 9634d0ca), off by default (`gp10x_compression=1`, SD-285):** tag lines, their store in
+  video memory, clear on allocation, PTEs of RM and UVM. All 77 recorded requests of the stock libraries get the closed
+  driver's reply. Not run on hardware yet.
+- **Next run:** 9634d0ca with `gp10x_load_boost=1 gp10x_compression=1` and a limit of 120 W. Expected first: note
+  `4c4703a0` = 0 and `4c4703a1` = `0x0007fba0` in the log, `0x100c80` = `0x00208001`. Then wrong values in `kinds`,
+  single operations, glmark2, the desktop and CUDA.
+- **Offline (9634d0ca):** core tests 5552 pass, kernel unit tests 1085 of 1085, clippy clean. The full offline gate has
+  not run on this branch yet.
 
 ## 0-GTX1070. GTX 1070 (GP104, `10de:1b81`): cold start, Boost 3.0, memory P0, fan and DisplayPort in one module load (2026-12-26, branch `gtx1070-all`)
 
