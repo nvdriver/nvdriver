@@ -4494,6 +4494,33 @@ fn a_lowered_power_cap_waits_for_work() {
     });
 }
 
+/// The load is over and its power cap waits for work (SD-186). No clock reason is shown then, and the log must not name the
+/// rail for the clock that somebody asked for: with a minimum of `nvidia-smi -lgc`, and with `v100_p0_gpc_ndiv`.
+#[test]
+fn a_power_cap_that_waits_at_idle_is_not_reported_as_a_rail_fault() {
+    for by_range in [true, false] {
+        runtime_case(693_750, |io| {
+            let mut run = started(io, 750_000);
+            LOWERED.take();
+            io.copy_out_power = vec![(0, 100_000)];
+            ask(|asked| if by_range {
+                asked.lock = (GpcClockLock { min_ndiv: 180, max_ndiv: 180 }, 1);
+            } else {
+                asked.gpc_ndiv = 180;
+            });
+            seconds(io, &mut run, 3);
+            assert_eq!(io.registers.gpc_ndiv(), 180, "{by_range}");
+            io.copy_out_power = vec![(0, 340_000)];
+            for _ in 0..3 { tick_once(io, &mut run); }
+            io.copy_out_power = vec![(0, 60_000)];
+            ask(|asked| asked.gpu_pct = 0);
+            seconds(io, &mut run, 20);
+            assert!(run.tick_aux.power_cap_gov.ceiling(300_000) < 172, "{by_range}");
+            assert_eq!(LOWERED.take(), [], "{by_range}");
+        });
+    }
+}
+
 /// A voltage request gets no answer. Until the late reply the real tick keeps the clock at the floor.
 #[test]
 fn a_tick_without_a_power_reading_takes_the_clock_to_the_floor() {

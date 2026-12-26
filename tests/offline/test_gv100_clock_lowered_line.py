@@ -112,10 +112,10 @@ class CardRailWiring(unittest.TestCase):
             "report, only of a clock that runs, after every step": "if clock_active && raw_new_req_gpc != 0 && "
                 "!p0_state.boost_dirty && let Some(st) = &p0_state.restore { let vmax = "
                 "volt_limit_uv(override_uv, vbios_vf_volt_bounds(vbios_vf).1); let control = (p0_state.pmu_volt_loaded, volt_raised); "
-                "let limited = reasons != 0 && !rail_holds; let ndiv = st.cur_gpc_ndiv; "
+                "// Also a cap that waits at idle, which is no clock reason (SD-186). let limits = "
+                "tick_aux.power_cap_gov.clock_limits(new_gpc, power_cap, thermal_cap); "
+                "let limited = limits != 0 && !rail_holds; let ndiv = st.cur_gpc_ndiv; "
                 "log_card_lowered(regs.pci_token(), parts_ptr, ndiv, control, limited, vmax); }",
-            "report, power and thermal limit": "let reasons = if clock_active { tick_aux.power_cap_gov "
-                                               ".clock_reasons(new_gpc, power_cap, thermal_cap) } else { 0 };",
             "report, state of the voltage control": "volt_pacing.has_failed() }; let rail = "
                 "RailControl::new(control.0, control.1, failed);",
             "report, line of the start": "if gpc_step.report_clamp { field!(io, card_rail).boot_cap_was_reported(); "

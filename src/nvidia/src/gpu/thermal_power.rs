@@ -750,13 +750,23 @@ impl PowerCapGovernor {
 
     /// Why the GPC clock is below `target_ndiv`, as `CLOCK_REASON_*` bits. `power_cap` is what
     /// [`Self::tick`] returned for this tick (`u16::MAX` without a power limit) and `thermal_cap`
-    /// the ceiling of the thermal tier. Of the two caps, the lower one counts.
+    /// the ceiling of the thermal tier. Of the two caps, the lower one counts. A cap that waits for work at idle is no
+    /// reason (SD-186); [`Self::clock_limits`] has it.
     pub const fn clock_reasons(&self, target_ndiv: u16, power_cap: u16, thermal_cap: u16) -> u32 {
+        let limits = self.clock_limits(target_ndiv, power_cap, thermal_cap);
+        if self.idle {
+            limits & !CLOCK_REASON_SW_POWER_CAP
+        } else {
+            limits
+        }
+    }
+
+    /// [`Self::clock_reasons`] with the power cap that waits at idle: what really holds the clock down.
+    pub const fn clock_limits(&self, target_ndiv: u16, power_cap: u16, thermal_cap: u16) -> u32 {
         let mut reasons = 0;
         // While the thermal tier applies, the governor holds the cap of the tier: only a cap below it
         // is held by the power.
-        if !self.idle
-            && power_cap < target_ndiv
+        if power_cap < target_ndiv
             && ((self.limiting && power_cap <= thermal_cap)
                 || (self.holding && power_cap < thermal_cap))
         {
@@ -1983,6 +1993,7 @@ mod tests {
         let mut w = |p, u| gov.tick_with_work(250_000, 172, p, u);
         assert_eq!([w(Some(45_000), 199_999), w(Some(45_000), 0)], [160; 2]);
         assert_eq!(gov.clock_reasons(172, 160, u16::MAX), 0);
+        assert_eq!(gov.clock_limits(172, 160, u16::MAX), 1);
         assert_eq!(gov.tick_with_work(250_000, 172, None, 0), 160);
         assert_eq!(gov.clock_reasons(172, 160, u16::MAX), 1);
         assert_eq!(gov.tick_with_work(250_000, 172, Some(45_000), 1), 160);

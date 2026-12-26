@@ -4800,14 +4800,6 @@ fn run_runtime_engines(
                                     } else {
                                         gov.tick_with_work(tick_limit_mw, new_gpc, hw_power_mw, work_us)
                                     };
-                                    // An idle GPU has no reason, also if the cap lowers its
-                                    // clock (SD-186).
-                                    let reasons = if clock_active {
-                                        tick_aux.power_cap_gov
-                                            .clock_reasons(new_gpc, power_cap, thermal_cap)
-                                    } else {
-                                        0
-                                    };
                                     #[cfg(not(nv_rs_edu_guest))]
                                     {
                                         let is_p8_low_power = tick_aux.idle_gov.mode()
@@ -4816,6 +4808,14 @@ fn run_runtime_engines(
                                                 st.cur_gpc_ndiv
                                                     <= nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV
                                             });
+                                        // An idle GPU has no reason, also if the cap lowers its
+                                        // clock (SD-186).
+                                        let reasons = if clock_active {
+                                            tick_aux.power_cap_gov
+                                                .clock_reasons(new_gpc, power_cap, thermal_cap)
+                                        } else {
+                                            0
+                                        };
                                         // The clock of the interval that ends now.
                                         let live_gpc = if clock_active {
                                             p0_state.restore
@@ -5159,7 +5159,9 @@ fn run_runtime_engines(
                                     {
                                         let vmax = volt_limit_uv(override_uv, vbios_vf_volt_bounds(vbios_vf).1);
                                         let control = (p0_state.pmu_volt_loaded, volt_raised);
-                                        let limited = reasons != 0 && !rail_holds;
+                                        // Also a cap that waits at idle, which is no clock reason (SD-186).
+                                        let limits = tick_aux.power_cap_gov.clock_limits(new_gpc, power_cap, thermal_cap);
+                                        let limited = limits != 0 && !rail_holds;
                                         let ndiv = st.cur_gpc_ndiv;
                                         log_card_lowered(regs.pci_token(), parts_ptr, ndiv, control, limited, vmax);
                                     }
