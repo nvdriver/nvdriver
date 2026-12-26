@@ -1214,7 +1214,7 @@ impl HbmSession {
             Ok((cur, enabled_mask)) => {
                 if !precharge_unconfirmed {
                     self.state = HbmSessionState::RolledBack;
-                    self.baseline = Some(cur);
+                    self.baseline.get_or_insert(cur);
                 }
                 self.current_khz = cur.khz();
                 self.backoff.active_ndiv = cur.ndiv();

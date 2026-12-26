@@ -5596,20 +5596,33 @@ fn runtime_hbm_startup(
     nv_rs_core::gpu::hbm_clock::HbmSession,
     nv_rs_core::gpu::hbm_clock::HbmWriteTracker,
 ) {
+    use nv_rs_core::gpu::hbm_clock::{HbmSession, HbmUnlockStatus};
+
     let init_hbm_snap = effective_v100_hbm_ndiv(registers.pci_token());
-    let (mut hbm_session, init_hbm_st) = nv_rs_core::gpu::hbm_clock::HbmSession::begin(
-        registers,
-        if goes_on && precharged {
-            init_hbm_snap.ndiv
-        } else {
-            0
-        },
-        |us| unsafe { nv_rs_os_busy_us(us) },
-    );
+    let retained = registers.retained_gv100_hbm();
+    let target = if goes_on && precharged { init_hbm_snap.ndiv } else { 0 };
+    // SAFETY: this callback runs in the runtime worker and only busy-waits.
+    let delay = |us| unsafe { nv_rs_os_busy_us(us) };
+    let first_target = if retained.is_some() { 0 } else { target };
+    let (mut hbm_session, mut init_hbm_st) = HbmSession::begin(registers, first_target, delay);
+    if let (true, Some(base)) = (precharged, retained) {
+        hbm_session.baseline = Some(base);
+        // A failed fan start leaves recovery to teardown. A successful start restores
+        // the original coefficient before applying any new request.
+        if goes_on {
+            if hbm_session.restore(registers, delay) {
+                registers.set_retained_gv100_hbm(None);
+                (hbm_session, init_hbm_st) = HbmSession::begin(registers, target, delay);
+                hbm_session.baseline = Some(base);
+            } else {
+                init_hbm_st = HbmUnlockStatus::FailedUnverified { from: base };
+            }
+        }
+    }
     if !precharged {
         hbm_session.refuse_unconfirmed_precharge();
     }
-    if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
+    if let HbmUnlockStatus::Unlocked {
         from,
         to,
         lock_us,
@@ -5634,7 +5647,7 @@ fn runtime_hbm_startup(
     }
     // SAFETY: the locked GPU registers provide the live PCI token.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
-    if !goes_on && !crate::rmapi_node::hbm_clock_unknown(gpu_id) {
+    if !goes_on && retained.is_none() && !crate::rmapi_node::hbm_clock_unknown(gpu_id) {
         // This open wrote no memory clock, so its teardown must not write one either. If an
         // earlier runtime left the clock unknown, the teardown still restores and checks it.
         hbm_session.baseline = None;
@@ -5653,6 +5666,7 @@ fn runtime_hbm_teardown(
     let inherited_clock_unknown = crate::rmapi_node::hbm_clock_unknown(teardown_gpu_id);
     let hbm_verified = if let Some(base) = hbm_session.baseline {
         let restored = hbm_session.restore(registers, |us| unsafe { nv_rs_os_busy_us(us) });
+        registers.set_retained_gv100_hbm((!restored).then_some(base));
         if !restored {
             log_hbm_outcome(
                 hbm_session,

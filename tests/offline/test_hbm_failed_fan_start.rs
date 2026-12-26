@@ -46,11 +46,18 @@ fn effective_v100_hbm_ndiv(_: u32) -> HbmNdivSnapshot {
 /// The core's register model with a record of every write.
 struct LockedGpuRegisters {
     gpu: MockGv100,
+    retained: Option<HbmCoeff>,
     writes: Vec<(u32, u32)>,
     lose_lock_on_write: bool,
 }
 
 impl LockedGpuRegisters {
+    fn retained_gv100_hbm(&self) -> Option<HbmCoeff> {
+        self.retained
+    }
+    fn set_retained_gv100_hbm(&mut self, coeff: Option<HbmCoeff>) {
+        self.retained = coeff;
+    }
     fn pci_token(&self) -> u32 {
         0
     }
@@ -103,7 +110,9 @@ fn run(open: Open) -> (Vec<(u32, u32)>, bool, Vec<(u32, u32)>) {
     if open.survey_fails {
         gpu.cfg[3] = 0;
     }
-    let mut regs = LockedGpuRegisters { gpu, writes: Vec::new(), lose_lock_on_write: open.lose_lock_on_write };
+    let mut regs = LockedGpuRegisters {
+        gpu, retained: None, writes: Vec::new(), lose_lock_on_write: open.lose_lock_on_write,
+    };
     let (mut session, _) = runtime_hbm_startup(&mut regs, open.goes_on, open.precharged);
     runtime_hbm_teardown(&mut regs, &mut session);
     assert!(!regs.gpu.read_forbidden);
@@ -159,4 +168,76 @@ fn a_successful_start_and_its_close_write_as_before() {
         let writes = vec![(HBMPLL_COEFF_MC, RAISED), (HBMPLL_COEFF_MC, STOCK)];
         assert_eq!(run(open), (writes, false, vec![(unlocked, 78)]));
     }
+}
+
+fn failed_restore() -> LockedGpuRegisters {
+    REQUESTED.set(78);
+    UNKNOWN.set(false);
+    LOGS.take();
+    let mut regs = LockedGpuRegisters {
+        gpu: MockGv100::new(65),
+        retained: None,
+        writes: Vec::new(),
+        lose_lock_on_write: false,
+    };
+    let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
+    assert_eq!(regs.writes, vec![(HBMPLL_COEFF_MC, RAISED)]);
+    // Fail the canary before the teardown writes, leaving the raised clock on the card.
+    regs.gpu.boot0 = 0xbadf_1100;
+    runtime_hbm_teardown(&mut regs, &mut session);
+    assert!(UNKNOWN.get());
+    assert_eq!(regs.gpu.coeff[0], RAISED);
+    regs.writes.clear();
+    regs
+}
+
+#[test]
+fn second_open_after_failed_restore_keeps_factory_baseline() {
+    let mut regs = failed_restore();
+    regs.gpu.boot0 = BOOT0_GV100;
+    REQUESTED.set(0);
+    let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
+    assert_eq!(session.baseline, Some(HbmCoeff(STOCK)));
+    assert_eq!(regs.writes, vec![(HBMPLL_COEFF_MC, STOCK)]);
+    assert_eq!(regs.retained, None);
+    runtime_hbm_teardown(&mut regs, &mut session);
+    assert_eq!(regs.gpu.coeff[0], STOCK);
+    assert!(!UNKNOWN.get());
+}
+
+#[test]
+fn a_failed_recovery_cannot_replace_the_saved_coefficient() {
+    let mut regs = failed_restore();
+    REQUESTED.set(82);
+    let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
+    assert!(session.write_inhibited());
+    assert!(!session.is_clock_verified(true));
+    assert!(regs.writes.is_empty());
+    runtime_hbm_teardown(&mut regs, &mut session);
+    assert_eq!(regs.retained, Some(HbmCoeff(STOCK)));
+
+    regs.gpu.boot0 = BOOT0_GV100;
+    let (mut session, _) = runtime_hbm_startup(&mut regs, true, true);
+    let raised_to_82 = HbmCoeff(STOCK).with_ndiv(82).0;
+    assert_eq!(regs.writes, vec![(HBMPLL_COEFF_MC, STOCK), (HBMPLL_COEFF_MC, raised_to_82)]);
+    runtime_hbm_teardown(&mut regs, &mut session);
+    assert_eq!(regs.gpu.coeff[0], STOCK);
+    assert!(!UNKNOWN.get());
+}
+
+#[test]
+fn recovery_waits_out_unconfirmed_precharge_and_a_failed_fan_start() {
+    let mut regs = failed_restore();
+    regs.gpu.boot0 = BOOT0_GV100;
+    let (mut session, _) = runtime_hbm_startup(&mut regs, true, false);
+    runtime_hbm_teardown(&mut regs, &mut session);
+    assert!(regs.writes.is_empty());
+    assert_eq!(regs.retained, Some(HbmCoeff(STOCK)));
+
+    let (mut session, _) = runtime_hbm_startup(&mut regs, false, true);
+    assert!(regs.writes.is_empty());
+    runtime_hbm_teardown(&mut regs, &mut session);
+    assert_eq!(regs.writes, vec![(HBMPLL_COEFF_MC, STOCK)]);
+    assert_eq!(regs.retained, None);
+    assert!(!UNKNOWN.get());
 }
