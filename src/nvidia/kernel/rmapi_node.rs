@@ -4281,6 +4281,7 @@ unsafe fn refresh_flash_inforom(
     if !facts.is_gv100() {
         return;
     }
+    facts.vbios_tesla_clocks = None;
     facts.gp100_inforom = None;
     facts.ecc_modes = None;
     let Some(function) = function else {

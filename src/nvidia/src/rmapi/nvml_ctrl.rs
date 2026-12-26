@@ -6184,9 +6184,6 @@ pub(crate) fn perf_pstates_gv100(
     if mask & !supported != 0 {
         return status::INVALID_ARGUMENT;
     }
-    if mask == 0 {
-        return status::OK;
-    }
     params[0] = 4;
     params[8] = 0x30;
     if info {
@@ -6208,7 +6205,7 @@ pub(crate) fn perf_pstates_gv100(
             );
             params[base + 0xc] = 0;
             put_u16(params, base + 0xd, 0x03ff);
-            put_u16(params, base + 0x12, 0xffff);
+            put(params, base + 0x10, 0xffff_0000);
         } else {
             params[base + 1] = 3;
         }
@@ -13052,11 +13049,26 @@ mod tests {
         read_prom_gv100_pstates(try_prom_reader(&prom), &mut clocks);
         assert!(clocks.read);
         assert_eq!(clocks.gv100_pstate_flags, [0x480, 0x400]);
+        clocks.pstates[0][8] = [3; 3];
+        let mut info = std::vec![0xa5; 14988];
+        assert_eq!(perf_pstates_gv100(&clocks, true, &mut info), status::OK);
+        assert_eq!((get(&info, 0x3b8), get(&info, 0x58c)), (4, 1));
+        assert_eq!(get(&info, 0x3c4), 0xffff_0000);
+
         let mut output = std::vec![0; 19724];
         put(&mut output, 4, 0xc);
         assert_eq!(perf_pstates_gv100(&clocks, false, &mut output), status::OK);
         assert_eq!(get(&output, 0x4f0), 1_447_000);
         assert_eq!(get(&output, 0x7e4), 1_717_000);
+        let pcie = 0x4dc + 8 + 8 * 0x1c;
+        assert_eq!((get(&output, pcie + 4), get(&output, pcie + 8)), (3, 0));
+
+        let mut empty = std::vec![0xa5; 19724];
+        put(&mut empty, 4, 0);
+        assert_eq!(perf_pstates_gv100(&clocks, false, &mut empty), status::OK);
+        assert_eq!((empty[0], empty[8]), (4, 0x30));
+        assert!(empty[9..].iter().all(|&byte| byte == 0xa5));
+
         clocks.gv100_pstate_flags[0] = 0;
         assert_eq!(
             perf_pstates_gv100(&clocks, false, &mut output),
