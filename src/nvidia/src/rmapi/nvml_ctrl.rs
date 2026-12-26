@@ -1701,28 +1701,37 @@ pub fn gpu_inforom_object_version(params: &mut [u8], pci_device_id: u32) -> NvSt
     let tag = [params[0], params[1], params[2]];
     let dev = pci_device_id >> 16;
     if dev == 0x2484 || dev == 0x1eb1 {
-        let (major, minor) = match &tag {
-            b"OBD" => {
-                if dev == 0x2484 {
-                    (2, 0)
-                } else {
-                    (1, 1)
-                }
+        let (major, minor) = if crate::le::idx::eq(&tag, b"OBD") {
+            if dev == 0x2484 {
+                (2, 0)
+            } else {
+                (1, 1)
             }
-            b"PWR" | b"CFG" | b"EEN" | b"PBL" => (0, 0),
-            b"ECC" => (5, 0),
-            _ => return status::OBJECT_NOT_FOUND,
+        } else if crate::le::idx::eq(&tag, b"PWR")
+            || crate::le::idx::eq(&tag, b"CFG")
+            || crate::le::idx::eq(&tag, b"EEN")
+            || crate::le::idx::eq(&tag, b"PBL")
+        {
+            (0, 0)
+        } else if crate::le::idx::eq(&tag, b"ECC") {
+            (5, 0)
+        } else {
+            return status::OBJECT_NOT_FOUND;
         };
         params[3] = major;
         params[4] = minor;
         return status::OK;
     }
-    let (major, minor) = match &tag {
-        b"OBD" => (1, 1),
-        b"ECC" => (5, 0),
-        b"EEN" => (1, 0),
-        b"PBL" => (3, 0),
-        _ => return status::OBJECT_NOT_FOUND, // 0x57 (matches stock for PWR/CFG)
+    let (major, minor) = if crate::le::idx::eq(&tag, b"OBD") {
+        (1, 1)
+    } else if crate::le::idx::eq(&tag, b"ECC") {
+        (5, 0)
+    } else if crate::le::idx::eq(&tag, b"EEN") {
+        (1, 0)
+    } else if crate::le::idx::eq(&tag, b"PBL") {
+        (3, 0)
+    } else {
+        return status::OBJECT_NOT_FOUND; // 0x57 (matches stock for PWR/CFG)
     };
     params[3] = major;
     params[4] = minor;
@@ -2369,7 +2378,12 @@ pub fn fb_c0e1_get_ltc_ecc_counts(
     status::OK
 }
 
-/// 0x20800513 `_nv058657rm` (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`, 1432 bytes).
+/// 0x20800513 `_nv058657rm` / `_nv058656rm` -> `_nv059402rm`
+/// (`NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2`, 1432 bytes).
+///
+/// Stock answers from its cache first. When that leaves anything over, it counts from 0 again and runs the rest in
+/// order: an instruction that fails is executed too, with its error, and ends the list unless bit 0 of the flags is
+/// set. See stock divergence SD-238 for the cache and instruction coverage.
 #[inline(never)]
 pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStatus {
     if params.len() < 1432 {
@@ -2382,54 +2396,54 @@ pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStat
     if get(params, 0) != 1 || get(params, 4) != 0 || get(params, 8) != 0x2c {
         return status::NOT_SUPPORTED;
     }
+    thermal_system_execute_v2_clear_executed(params);
     let mut ok_count = get(params, 16);
-    let temp_c = temp_celsius as u32;
-    for i in 0..count {
-        let base = 24 + 44 * i;
-        put(params, base + 4, 0); // executed = 0
-        let opcode = get(params, base + 8);
-        let arg = get(params, base + 12);
-        match opcode {
-            0x100 | 0x500 => {
-                put(params, base, 0);
-                put(params, base + 4, 1);
-                put(params, base + 12, 1); // 1 sensor (GPU)
-                ok_count = ok_count.saturating_add(1);
+    // stock divergence SD-238: static answers as from a filled cache, and the temperature that was read last.
+    let mut left = false;
+    for base in (0..count).map(|i| 24 + 44 * i) {
+        let (at, answer) = match (get(params, base + 8), get(params, base + 12)) {
+            (0x500, _) => (12, 1),         // 1 sensor (GPU)
+            (0x510 | 0x520, 0) => (16, 0), // provider / target index 0
+            (0x101 | 0x301, 0) => (16, 1), // TARGET_GPU / PROVIDER_TYPE_GPU_INTERNAL
+            (0x540, 0) => {
+                put(params, base + 20, 127); // 0 to 127 C
+                (16, 0)
             }
-            0x101 | 0x510 if arg == 0 => {
-                put(params, base, 0);
-                put(params, base + 4, 1);
-                put(params, base + 16, 1); // TARGET_GPU
-                ok_count = ok_count.saturating_add(1);
+            (0x1500, 0) if temp_celsius > 0 => (16, temp_celsius as u32),
+            _ => {
+                left = true;
+                continue;
             }
-            0x540 if arg == 0 => {
-                put(params, base, 0);
-                put(params, base + 4, 1);
-                put(params, base + 16, 0);
-                put(params, base + 20, 127);
-                ok_count = ok_count.saturating_add(1);
+        };
+        put(params, base + at, answer);
+        put(params, base, 0);
+        put(params, base + 4, 1);
+        ok_count = ok_count.wrapping_add(1);
+    }
+    if left {
+        ok_count = 0;
+        for base in (0..count).map(|i| 24 + 44 * i) {
+            if get(params, base + 4) != 0 {
+                continue;
             }
-            0x101 | 0x301 if arg == 1 => {
-                if temp_celsius > 0 {
-                    put(params, base, 0);
-                    put(params, base + 4, 1);
-                    put(params, base + 16, temp_c);
-                    ok_count = ok_count.saturating_add(1);
-                } else {
-                    put(params, base, status::NOT_SUPPORTED.0);
+            let result = match (get(params, base + 8), get(params, base + 12)) {
+                (0x100 | 0x300, _) => {
+                    put(params, base + 12, 1); // 1 target / provider (GPU)
+                    status::OK
                 }
+                (0x1500, 0) => status::NOT_SUPPORTED, // no reading
+                // No such target, provider or sensor.
+                (0x101 | 0x301 | 0x510 | 0x520 | 0x540 | 0x1500, _) => status::GENERIC,
+                // stock divergence SD-238: includes stock instructions we do not implement.
+                _ => status::INVALID_ARGUMENT,
+            };
+            put(params, base, result.0);
+            put(params, base + 4, 1);
+            if result == status::OK {
+                ok_count += 1;
+            } else if get(params, 12) & 1 == 0 {
+                break;
             }
-            0x1500 if arg == 0 => {
-                if temp_celsius > 0 {
-                    put(params, base, 0);
-                    put(params, base + 4, 1);
-                    put(params, base + 16, temp_c);
-                    ok_count = ok_count.saturating_add(1);
-                } else {
-                    put(params, base, status::NOT_SUPPORTED.0);
-                }
-            }
-            _ => {}
         }
     }
     put(params, 16, ok_count);
@@ -5005,8 +5019,9 @@ pub const GP100_PCIE_16GB_PWR_LIMITS: PwrLimits = PwrLimits {
     max_mw: 250_000,
 };
 
-/// Tesla V100 PCIe 16 GB (`10de:1db4`) and 32 GB (`10de:1db6`) fallback board envelope:
-/// min 100 W, default and max 250 W, matching stock 580.178.04 VBIOS `PWR_POLICY` [O].
+/// Tesla V100 PCIe 16 GB (`10de:1db4`), 32 GB (`10de:1db6`), and Quadro GV100 32 GB
+/// (`10de:1dba`) fallback board envelope: min 100 W, default and max 250 W, matching
+/// stock 580.178.04 VBIOS `PWR_POLICY` v3.0 `tgpPolicyIdx = 2` [O].
 /// Used when VBIOS `PWR_POLICY` has not been captured (offline tests or without PROM read).
 pub const GV100_PCIE_PWR_LIMITS: PwrLimits = PwrLimits {
     min_mw: 100_000,
@@ -5044,7 +5059,7 @@ pub const fn pwr_limits_for_board(arch: [u32; 3], pci_device_id: u32) -> PwrLimi
         GP100_PCIE_16GB_PWR_LIMITS
     } else if arch[0] == 0x130 && arch[1] == 2 && dev == 0x1b06 {
         GP102_GTX_1080_TI_PWR_LIMITS
-    } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6) {
+    } else if arch[0] == 0x140 && arch[1] == 0 && matches!(dev, 0x1db4 | 0x1db6 | 0x1dba) {
         GV100_PCIE_PWR_LIMITS
     } else if arch[0] == 0x160 && dev == 0x1e30 {
         TU102_QUADRO_RTX_6000_PWR_LIMITS
@@ -8925,6 +8940,128 @@ mod tests {
         assert_eq!(&params[0x04..0x0e], b"Tesla V100");
         assert_eq!(&params[0x1c..0x29], b"0322718017841");
         assert_eq!(&params[0x44..0x53], b"699-2G503-0201-");
+    }
+
+    #[test]
+    fn thermal_system_execute_v2_reports_gpu_internal_controller_and_indices() {
+        let mut p = [0u8; 1432];
+        put(&mut p, 0, 1);
+        put(&mut p, 8, 0x2c);
+        // Query sequence matching stock _nv059402rm / _nv058657rm for nvmlDeviceGetThermalSettings(ALL).
+        let ops: [(u32, u32); 10] = [
+            (0x100, 0),  // target count -> 1
+            (0x300, 0),  // provider count -> 1
+            (0x500, 0),  // sensor count -> 1
+            (0x510, 0),  // sensor 0 provider index -> 0
+            (0x520, 0),  // sensor 0 target index -> 0
+            (0x301, 0),  // provider 0 type -> 1 (GPU_INTERNAL)
+            (0x101, 0),  // target 0 type -> 1 (TARGET_GPU)
+            (0x540, 0),  // sensor 0 range -> 0..127
+            (0x1500, 0), // sensor 0 temp -> 42
+            (0x301, 1),  // no provider 1 -> an error (never temp)
+        ];
+        put(&mut p, 20, ops.len() as u32);
+        for (i, &(op, arg)) in ops.iter().enumerate() {
+            let base = 24 + 44 * i;
+            put(&mut p, base + 8, op);
+            put(&mut p, base + 12, arg);
+            put(&mut p, base + 16, 0xdead_beef);
+        }
+        assert_eq!(thermal_system_execute_v2(42, &mut p), status::OK);
+        assert_eq!(get(&p, 16), 2); // 0x100 and 0x300, which stock does not cache
+        assert_eq!(get(&p, 24 + 12), 1); // 0x100 count
+        assert_eq!(get(&p, 24 + 44 + 12), 1); // 0x300 count
+        assert_eq!(get(&p, 24 + 44 * 2 + 12), 1); // 0x500 count
+        assert_eq!(get(&p, 24 + 44 * 3 + 16), 0); // 0x510(0) provider idx = 0
+        assert_eq!(get(&p, 24 + 44 * 4 + 16), 0); // 0x520(0) target idx = 0
+        assert_eq!(get(&p, 24 + 44 * 5 + 16), 1); // 0x301(0) GPU_INTERNAL = 1
+        assert_eq!(get(&p, 24 + 44 * 6 + 16), 1); // 0x101(0) TARGET_GPU = 1
+        assert_eq!(get(&p, 24 + 44 * 7 + 16), 0); // 0x540(0) min = 0
+        assert_eq!(get(&p, 24 + 44 * 7 + 20), 127); // 0x540(0) max = 127
+        assert_eq!(get(&p, 24 + 44 * 8 + 16), 42); // 0x1500(0) temp = 42
+        assert_eq!(get(&p, 24 + 44 * 9), status::GENERIC.0); // 0x301(1)
+        assert_eq!(get(&p, 24 + 44 * 9 + 4), 1);
+        assert_eq!(get(&p, 24 + 44 * 9 + 16), 0xdead_beef);
+
+        // Provider/target type stay 1 even when live temperature is absent (0), while 0x1500 fails.
+        let mut p0 = [0u8; 1432];
+        put(&mut p0, 0, 1);
+        put(&mut p0, 8, 0x2c);
+        put(&mut p0, 20, 3);
+        put(&mut p0, 24 + 8, 0x301);
+        put(&mut p0, 24 + 44 + 8, 0x101);
+        put(&mut p0, 24 + 88 + 8, 0x1500);
+        assert_eq!(thermal_system_execute_v2(0, &mut p0), status::OK);
+        assert_eq!(get(&p0, 16), 0);
+        assert_eq!(get(&p0, 24 + 16), 1);
+        assert_eq!(get(&p0, 24 + 44 + 16), 1);
+        assert_eq!(get(&p0, 24 + 88 + 4), 1);
+        assert_eq!(get(&p0, 24 + 88), status::NOT_SUPPORTED.0);
+    }
+
+    /// Stock's order (`_nv058657rm`, then `_nv058656rm`): the cached answers, then the rest up to the first error, or
+    /// all of it with bit 0 of the flags.
+    #[test]
+    fn thermal_system_execute_v2_stops_at_an_error_like_stock() {
+        const ERROR: u32 = status::GENERIC.0;
+        let run = |flags: u32, initial_count: u32, ops: &[(u32, u32)]| {
+            let mut p = [0u8; 1432];
+            for (at, value) in [
+                (0, 1),
+                (8, 0x2c),
+                (12, flags),
+                (16, initial_count),
+                (20, ops.len() as u32),
+            ] {
+                put(&mut p, at, value);
+            }
+            for (i, &(op, arg)) in ops.iter().enumerate() {
+                for (at, value) in [(0, 0xdead), (4, 1), (8, op), (12, arg)] {
+                    put(&mut p, 24 + 44 * i + at, value);
+                }
+            }
+            assert_eq!(thermal_system_execute_v2(42, &mut p), status::OK);
+            let row = |i: usize| (get(&p, 24 + 44 * i), get(&p, 24 + 44 * i + 4));
+            (
+                (0..ops.len()).map(row).collect::<std::vec::Vec<_>>(),
+                get(&p, 16),
+            )
+        };
+        // `0xdead` with 0 is an instruction that was left alone.
+        for (flags, ops, rows, count) in [
+            (0, [(0x301, 1), (0x300, 0)], [(ERROR, 1), (0xdead, 0)], 0),
+            (1, [(0x301, 1), (0x300, 0)], [(ERROR, 1), (0, 1)], 1),
+            (0, [(0x300, 0), (0x301, 1)], [(0, 1), (ERROR, 1)], 1),
+            (0, [(0x301, 1), (0x301, 0)], [(ERROR, 1), (0, 1)], 0), // the second one is cached
+            (0, [(0x301, 0), (0x1500, 0)], [(0, 1), (0, 1)], 7), // both are: the caller's count goes on
+            (
+                0,
+                [(0x7777, 0), (0x100, 0)],
+                [(status::INVALID_ARGUMENT.0, 1), (0xdead, 0)],
+                0,
+            ),
+            (
+                1,
+                [(0x7777, 0), (0x100, 0)],
+                [(status::INVALID_ARGUMENT.0, 1), (0, 1)],
+                1,
+            ),
+        ] {
+            assert_eq!(
+                run(flags, 5, &ops),
+                (rows.to_vec(), count),
+                "{flags} {ops:x?}"
+            );
+        }
+        assert_eq!(run(0, u32::MAX, &[(0x500, 0)]), (std::vec![(0, 1)], 0));
+        // Bit 1 alone does not allow execution past an error. The warm range was answered first.
+        assert_eq!(
+            run(2, 5, &[(0x301, 1), (0x540, 0), (0x100, 0)]),
+            (std::vec![(ERROR, 1), (0, 1), (0xdead, 0)], 0)
+        );
+        for op in [0x101, 0x301, 0x510, 0x520, 0x540, 0x1500] {
+            assert_eq!(run(0, 5, &[(op, 1)]), (std::vec![(ERROR, 1)], 0), "{op:#x}");
+        }
     }
 
     #[test]
@@ -14580,5 +14717,17 @@ mod tests {
             status::OK
         );
         assert!(buf.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn pwr_limits_for_board_maps_quadro_gv100_to_250w_pcie_envelope() {
+        assert_eq!(
+            pwr_limits_for_board([0x140, 0, 0xa1], (0x1dba << 16) | 0x10de),
+            GV100_PCIE_PWR_LIMITS
+        );
+        assert_eq!(
+            pwr_limits_for_board([0x140, 0, 0xa1], (0x1db5 << 16) | 0x10de),
+            GV100_PWR_LIMITS
+        );
     }
 }

@@ -2470,9 +2470,35 @@ fn pwr_policy_input_limits_take_rows_by_class_and_channel() {
         [
             PwrInputLimit {
                 channel: 3,
-                limit_mw: 66_000
+                limit_mw: 66_000,
+                sampled: false,
             },
             Default::default()
+        ]
+    );
+}
+
+/// The poll mask of these eleven channels is 0xff: channel 10 always reads 0, and there is no channel 12.
+#[test]
+fn a_limit_on_a_channel_that_the_pmu_does_not_sample_is_marked() {
+    let mut rom = rom_with_pwr_devices(&[1; 11], &[]);
+    rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x300u32.to_le_bytes());
+    rom[0x300..0x304].copy_from_slice(&[0x30, 39, 14, 3]);
+    for (channel, row) in [3, 10, 12]
+        .into_iter()
+        .zip(rom[0x327..].as_chunks_mut::<14>().0)
+    {
+        row.copy_from_slice(&[4, channel, 1, 0, 0, 0, 0xd0, 1, 1, 0, 0xd0, 1, 1, 0]);
+    }
+    let limits = pwr_policy_input_limits(&Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap());
+    let marks = limits.map(|input| (input.channel, input.limit_mw, input.sampled));
+    assert_eq!(
+        marks,
+        [
+            (3, 66_000, true),
+            (10, 66_000, false),
+            (12, 66_000, false),
+            (0, 0, false)
         ]
     );
 }
