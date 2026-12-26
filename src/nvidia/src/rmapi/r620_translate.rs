@@ -40,6 +40,7 @@ pub const CMD_GPU_GET_SKYLINE_INFO: u32 = 0x2080_019f;
 pub const CMD_GPU_GET_FABRIC_PROBE_INFO: u32 = 0x2080_01a3;
 pub const CMD_GR_GET_GLOBAL_SM_ORDER: u32 = 0x2080_121b;
 pub const CMD_FB_GET_REMAPPED_BANKS: u32 = 0x2080_1361;
+pub const CMD_NVLINK_GET_CAPS: u32 = 0x2080_3001;
 pub const CMD_NVLINK_GET_STATUS: u32 = 0x2080_3002;
 pub const CMD_NVLINK_GET_PLATFORM_INFO: u32 = 0x2080_3083;
 pub const CMD_FAN_COOLER_GET_INFO: u32 = 0x2080_852e;
@@ -388,6 +389,29 @@ pub const SIZE_580_GPU_FABRIC_PROBE_INFO: usize = 56;
 pub const SIZE_620_GPU_FABRIC_PROBE_INFO: usize = 320;
 /// `NV2080_CTRL_FB_GET_REMAPPED_BANKS_PARAMS`: 16 B (`NOT_SUPPORTED`) in 580, 8,208 B in 620.
 pub const SIZE_620_FB_REMAPPED_BANKS: usize = 8_208;
+/// `NV2080_CTRL_CMD_NVLINK_GET_NVLINK_CAPS_PARAMS` (`ctrl2080nvlink.h` 580.178.04 :66-79, 620.85.02 :68-81): the
+/// same 16-byte head (`capsTbl`, the four versions, the two `NvU32` masks), then `discoveredLinks` and `enabledLinks`
+/// as `NV2080_CTRL_NVLINK_LINK_MASK`, whose `masks` array has one word in 580 and two in 620.
+pub const SIZE_580_NVLINK_CAPS: usize = 48;
+pub const SIZE_620_NVLINK_CAPS: usize = 64;
+const NVLINK_CAPS_HEAD: usize = 16;
+
+/// Copies the head and both link masks of a `GET_NVLINK_CAPS` block between the 580 (`from_words` or `to_words` 1) and
+/// 620 (2) layouts: `lenMasks` becomes the target array's length unless it was 0 (stock's `convertBitVectorToLinkMasks`
+/// always writes the array's length; a zero one is a cleared mask), word 0 is copied and a 620 word 1 is 0.
+fn nvlink_caps_convert(src: &[u8], from_words: usize, dst: &mut [u8], to_words: usize) {
+    zero(dst);
+    copy(&mut dst[..NVLINK_CAPS_HEAD], &src[..NVLINK_CAPS_HEAD]);
+    for m in 0..2 {
+        let s = NVLINK_CAPS_HEAD + m * (8 + 8 * from_words);
+        let d = NVLINK_CAPS_HEAD + m * (8 + 8 * to_words);
+        if rd32(src, s) != 0 {
+            idx::put_u32(dst, d, to_words as u32);
+        }
+        copy(&mut dst[d + 8..d + 16], &src[s + 8..s + 16]);
+    }
+}
+
 /// `NV2080_CTRL_NVLINK_GET_PLATFORM_INFO_PARAMS` (`ctrl2080nvlink.h:3239-3249` vs `2754-2765`):
 /// identical first 39 bytes (`ibGuid`..`lanesPerLink`/`linksPerSpigot`), +1 trailing `NvU8 flags`.
 pub const SIZE_580_NVLINK_PLATFORM_INFO: usize = 39;
@@ -593,6 +617,7 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
             Some(SIZE_580_SKYLINE_INFO)
         }
         (CMD_GR_GET_GLOBAL_SM_ORDER, SIZE_620_GLOBAL_SM_ORDER) => Some(SIZE_580_GLOBAL_SM_ORDER),
+        (CMD_NVLINK_GET_CAPS, SIZE_620_NVLINK_CAPS) => Some(SIZE_580_NVLINK_CAPS),
         (CMD_NVLINK_GET_STATUS, SIZE_620_NVLINK_STATUS | SIZE_595_NVLINK_STATUS) => {
             Some(SIZE_580_NVLINK_STATUS)
         }
@@ -896,6 +921,12 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
             // Output-only control.
             Ok(())
         }
+        CMD_NVLINK_GET_CAPS
+            if r620_in.len() == SIZE_620_NVLINK_CAPS && v580_out.len() == SIZE_580_NVLINK_CAPS =>
+        {
+            nvlink_caps_convert(r620_in, 2, v580_out, 1);
+            Ok(())
+        }
         CMD_NVLINK_GET_PLATFORM_INFO
             if r620_in.len() == SIZE_620_NVLINK_PLATFORM_INFO
                 && v580_out.len() == SIZE_580_NVLINK_PLATFORM_INFO =>
@@ -946,6 +977,12 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                     [DP_GET_CAPS_DSC_OFF_620..DP_GET_CAPS_DSC_OFF_620 + DP_GET_CAPS_DSC_BYTES],
                 &v580_in[DP_GET_CAPS_DSC_OFF_580..DP_GET_CAPS_DSC_OFF_580 + DP_GET_CAPS_DSC_BYTES],
             );
+            Ok(())
+        }
+        CMD_NVLINK_GET_CAPS
+            if v580_in.len() == SIZE_580_NVLINK_CAPS && r620_out.len() == SIZE_620_NVLINK_CAPS =>
+        {
+            nvlink_caps_convert(v580_in, 1, r620_out, 2);
             Ok(())
         }
         CMD_NVLINK_GET_PLATFORM_INFO
@@ -2599,6 +2636,34 @@ mod tests {
             Err(status::INVALID_LIMIT.0)
         );
         assert!(r620.iter().all(|&b| b == 0xa5));
+    }
+
+    /// GSP-RM without KernelNvlink answers CAPS with the masks cleared; a 580 reply with masks keeps word 0 and gets
+    /// 620's `lenMasks`.
+    #[test]
+    fn nvlink_caps_translate_between_one_and_two_mask_words() {
+        assert_eq!(target_580_size(CMD_NVLINK_GET_CAPS, 64), Some(48));
+        assert_eq!(target_580_size(CMD_NVLINK_GET_CAPS, 48), None);
+        let mut r620 = vec![0xa5u8; SIZE_620_NVLINK_CAPS];
+        let mut v580 = vec![0u8; SIZE_580_NVLINK_CAPS];
+        encode_single_req(CMD_NVLINK_GET_CAPS, &r620, &mut v580).unwrap();
+        assert_eq!(&v580[..16], &[0xa5; 16]);
+        assert_eq!(&v580[16..20], &[1, 0, 0, 0]);
+        assert_eq!(&v580[24..32], &[0xa5; 8]);
+        // the reply of a GPU without KernelNvlink: capsTbl and versions as sent, masks cleared
+        let mut reply = vec![0u8; SIZE_580_NVLINK_CAPS];
+        decode_single_reply(CMD_NVLINK_GET_CAPS, &reply, &mut r620).unwrap();
+        assert_eq!(r620, vec![0u8; SIZE_620_NVLINK_CAPS]);
+        // one with four links
+        reply[..16].copy_from_slice(&[0x9f, 0x15, 0, 0, 6, 6, 6, 6, 0xf, 0, 0, 0, 0xf, 0, 0, 0]);
+        reply[16] = 1;
+        reply[24] = 0xf;
+        reply[32] = 1;
+        reply[40] = 0xf;
+        decode_single_reply(CMD_NVLINK_GET_CAPS, &reply, &mut r620).unwrap();
+        assert_eq!(&r620[..16], &reply[..16]);
+        assert_eq!((r620[16], r620[24], r620[32]), (2, 0xf, 0));
+        assert_eq!((r620[40], r620[48], r620[56]), (2, 0xf, 0));
     }
 
     #[test]

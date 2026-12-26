@@ -25,6 +25,8 @@ pub const INVALID_PARAMETER: NvStatus = NvStatus(0x3b);
 pub const INVALID_POINTER: NvStatus = NvStatus(0x3d);
 pub const INVALID_REQUEST: NvStatus = NvStatus(0x3f);
 pub const INVALID_STATE: NvStatus = NvStatus(0x40);
+/// `NV_WARN_NOTHING_TO_DO`: a warning, not an error, though not `NV_OK`.
+pub const WARN_NOTHING_TO_DO: NvStatus = NvStatus(0x0001_0006);
 pub const NO_MEMORY: NvStatus = NvStatus(0x51);
 pub const NOT_READY: NvStatus = NvStatus(0x55);
 pub const NOT_SUPPORTED: NvStatus = NvStatus(0x56);

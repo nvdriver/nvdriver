@@ -236,10 +236,16 @@ pub fn encode_status_no_enabled_links(out: &mut [u8]) -> NvStatus {
 const LINK_INFO_OFFSET_580: usize = 0x20;
 const LINK_INFO_BYTES_580: usize = 0xd0;
 
-/// `localDeviceInfo` (+0x98 of a link record): PCI flag, DBDF from `gpu_id`, PCI id, GPU type.
-fn put_local_device_info(out: &mut [u8], link: usize, gpu_id: u32, pci_dev_id: u32) {
+/// `localDeviceInfo` (+0x98 of the link record at `link`) as `_getNvlinkStatus` fills it (`common_nvlinkapi.c`
+/// 580.178.04 :526-541): DBDF from `gpu_id`, function 0, the PCI id, GPU type, the PCI flag added to the caller's
+/// `deviceIdFlags` when the PCI id is known, `fabricRecoveryStatusMask` 0. UUID and SID keep the caller's bytes.
+pub(crate) fn put_local_device_info(out: &mut [u8], link: usize, gpu_id: u32, pci_dev_id: u32) {
     let base = link + 0x98;
-    idx::put_u32(out, base, 1); // FLAGS_PCI
+    if pci_dev_id != 0 {
+        let flags = idx::u32(out, base) | 1; // DEVICE_ID_FLAGS_PCI
+        idx::put_u32(out, base, flags);
+    }
+    idx::put_u32(out, base + 0x30, 0); // fabricRecoveryStatusMask
     idx::put_u32(out, base + 0x04, (gpu_id >> 16) & 0xffff);
     idx::put_u16(out, base + 0x08, ((gpu_id >> 8) & 0xff) as u16);
     idx::put_u16(out, base + 0x0a, (gpu_id & 0xff) as u16);
@@ -298,7 +304,6 @@ pub fn encode_status_tu102(gpu_id: u32, pci_dev_id: u32, out: &mut [u8]) -> NvSt
         zero(&mut out[link + 0x54..link + 0x60]); // L1 thresholds and units
         idx::put_u64(out, link + 0x60 + 0x18, 0xff); // remote DEVICE_TYPE_NONE
         put_local_device_info(out, link, gpu_id, pci_dev_id);
-        idx::put_u32(out, link + 0x98 + 0x30, 0); // fabricRecoveryStatusMask
         i += 1;
     }
     NvStatus::OK
