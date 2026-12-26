@@ -2911,13 +2911,17 @@ unsafe extern "C" fn chain_mask(ctx: *mut c_void) -> i32 {
 }
 
 unsafe extern "C" fn chain_unmask(ctx: *mut c_void) -> i32 {
+    // SAFETY: `gv100_chain` binds these callbacks with a static `Gv100` as `ctx`, and `inner_ctx` belongs to `inner`,
+    // which stays valid while the interrupt is bound.
     unsafe {
         let e = &*ctx.cast::<Gv100>();
         let r = match e.inner {
             Some(inner) => (inner.unmask)(e.inner_ctx),
             None => 0,
         };
-        if e.mask.load(Ordering::Acquire) != 0 {
+        // A masked PFIFO gets a new try (`unmask_hw`), also when it was the last source.
+        let retry = e.stuck.load(Ordering::Acquire) & PMC_BIT_PFIFO;
+        if e.mask.load(Ordering::Acquire) | retry != 0 {
             // Even when the inner stall servicer refuses unmask (e.g. PGRAPH is
             // quarantined by the storm breaker), restore and keep the shared Linux IRQ
             // line armed so healthy GV100 non-stall RM completion events keep firing.

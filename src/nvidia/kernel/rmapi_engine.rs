@@ -15793,6 +15793,14 @@ mod tests {
         assert_eq!(state(&irq), (0x1100, 1));
         irq.top();
         assert_eq!(state(&irq), (0x1100, 1));
+        // Also when no other source is left: GR is off after an interrupt that `0x400120` does not show.
+        irq.0.with(|m| m.read_seq.insert(0x104, [0x1000].into()));
+        irq.top();
+        assert_eq!(state(&irq), (0x100, 1));
+        for _ in 0..10_000 { irq.top(); }
+        assert_eq!(state(&irq), (0, 2));
+        irq.reopen();
+        assert_eq!(state(&irq), (0x100, 2));
     }
 
     struct MockPraminGuard(*mut c_void);
