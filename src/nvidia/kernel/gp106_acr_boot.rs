@@ -375,7 +375,10 @@ fn align256(n: usize) -> Option<u32> {
 
 fn vpr_scrub_needed(vpr_idx2: u32, wpr2_lo: u32, wpr2_hi: u32) -> bool {
     let vpr_in_use = (vpr_idx2 & 0x10) != 0;
-    let wpr2_active = wpr2_lo != 0 && wpr2_lo <= wpr2_hi;
+    // Match `acr_wpr_region::read_region` + `is_wpr_unlocked`: reversed bounds
+    // (`wpr2_lo > wpr2_hi`) and power-on empty `(0, 0)` (`Region { start: 0, end: 0x1_ffff }`)
+    // are unlocked; any valid non-empty range — including zero-based `(0, hi > 0)` — is active.
+    let wpr2_active = wpr2_lo <= wpr2_hi && wpr2_hi != 0;
     vpr_in_use || wpr2_active
 }
 
@@ -487,73 +490,87 @@ fn resolve_stage1_clients_into<'a>(
     out: &mut MaybeUninit<Stage1Clients<'a>>,
 ) -> Result<Option<bool>, i32> {
     let ptr = out.as_mut_ptr();
-    if let (Some(pmu_dmem), Some(sec2_dmem)) = (
-        checked_dmem_bytes(pmu_hwcfg),
-        checked_dmem_bytes(sec2_hwcfg),
-    ) {
-        if pmu_dmem >= 0x30 && sec2_dmem >= 0x78 {
-            if let Some(pack) = runtime_pack {
-                if let Ok(scratch_len) = gp106_wpr::scratch_bytes(pack)
-                    && scratch_len > 0
-                {
-                    let mut scratch = HeapBuf::alloc(scratch_len).ok_or(-12)?;
-                    let pmu_sig = parse_packed_signature(
-                        pack,
-                        gp106_wpr::PMU_SIGNATURE,
-                        wpr_blob::FALCON_PMU,
-                    );
-                    let pmu_ldr = decode_packed_loader(
-                        pack,
-                        gp106_wpr::PMU_LOADER,
-                        ws,
-                        scratch.as_mut_slice(),
-                    );
-                    let pmu_img = pack.descriptor(gp106_wpr::PMU_IMAGE);
-                    let sec2_sig = parse_packed_signature(
-                        pack,
-                        gp106_wpr::SEC2_SIGNATURE,
-                        wpr_blob::FALCON_SEC2,
-                    );
-                    let sec2_ldr = decode_packed_loader(
-                        pack,
-                        gp106_wpr::SEC2_LOADER,
-                        ws,
-                        scratch.as_mut_slice(),
-                    );
-                    let sec2_img = pack.descriptor(gp106_wpr::SEC2_IMAGE);
-                    if let (Some(ps), Some(pl), Some(pi), Some(ss), Some(sl), Some(si)) =
-                        (pmu_sig, pmu_ldr, pmu_img, sec2_sig, sec2_ldr, sec2_img)
-                    {
-                        // SAFETY: `ptr` comes from an exclusively borrowed `&mut MaybeUninit<Stage1Clients>`;
-                        // every field is initialized in place without moving the struct through the stack.
-                        unsafe {
-                            ptr::addr_of_mut!((*ptr).pmu_sig).write(Some(ps));
-                            ptr::addr_of_mut!((*ptr).pmu_ldr).write(Some(pl));
-                            ptr::addr_of_mut!((*ptr).pmu_img).write(Some(ClientImage::Packed(pi)));
-                            ptr::addr_of_mut!((*ptr).pmu_args).write(pmu_dmem.wrapping_sub(0x30));
-                            ptr::addr_of_mut!((*ptr).sec2_sig).write(ss);
-                            ptr::addr_of_mut!((*ptr).sec2_ldr).write(sl);
-                            ptr::addr_of_mut!((*ptr).sec2_img).write(ClientImage::Packed(si));
-                            ptr::addr_of_mut!((*ptr).sec2_args).write(sec2_dmem.wrapping_sub(0x78));
-                        }
-                        return Ok(Some(true));
-                    }
+    if let Some(pack) = runtime_pack {
+        let present_count = [
+            gp106_wpr::PMU_SIGNATURE,
+            gp106_wpr::PMU_LOADER,
+            gp106_wpr::PMU_IMAGE,
+            gp106_wpr::SEC2_SIGNATURE,
+            gp106_wpr::SEC2_LOADER,
+            gp106_wpr::SEC2_IMAGE,
+        ]
+        .into_iter()
+        .filter(|&addr| pack.descriptor(addr).is_some())
+        .count();
+        if present_count > 0 {
+            // Partial GP106 client records in a runtime pack are malformed — propagate
+            // `-EINVAL` rather than silently downgrading to 3-client or legacy ACR.
+            if present_count != 6 {
+                return Err(-22);
+            }
+            let (Some(pmu_dmem), Some(sec2_dmem)) = (
+                checked_dmem_bytes(pmu_hwcfg),
+                checked_dmem_bytes(sec2_hwcfg),
+            ) else {
+                return Err(-5);
+            };
+            if pmu_dmem >= 0x30 && sec2_dmem >= 0x78 {
+                let scratch_len = gp106_wpr::scratch_bytes(pack).map_err(|_| -22)?;
+                if scratch_len == 0 {
+                    return Err(-22);
                 }
+                let mut scratch = HeapBuf::alloc(scratch_len).ok_or(-12)?;
+                let ps = parse_packed_signature(
+                    pack,
+                    gp106_wpr::PMU_SIGNATURE,
+                    wpr_blob::FALCON_PMU,
+                )?;
+                let pl = decode_packed_loader(
+                    pack,
+                    gp106_wpr::PMU_LOADER,
+                    ws,
+                    scratch.as_mut_slice(),
+                )?;
+                let pi = pack.descriptor(gp106_wpr::PMU_IMAGE).ok_or(-22)?;
+                let ss = parse_packed_signature(
+                    pack,
+                    gp106_wpr::SEC2_SIGNATURE,
+                    wpr_blob::FALCON_SEC2,
+                )?;
+                let sl = decode_packed_loader(
+                    pack,
+                    gp106_wpr::SEC2_LOADER,
+                    ws,
+                    scratch.as_mut_slice(),
+                )?;
+                let si = pack.descriptor(gp106_wpr::SEC2_IMAGE).ok_or(-22)?;
+                // SAFETY: `ptr` comes from an exclusively borrowed `&mut MaybeUninit<Stage1Clients>`;
+                // every field is initialized in place without moving the struct through the stack.
+                unsafe {
+                    ptr::addr_of_mut!((*ptr).pmu_sig).write(Some(ps));
+                    ptr::addr_of_mut!((*ptr).pmu_ldr).write(Some(pl));
+                    ptr::addr_of_mut!((*ptr).pmu_img).write(Some(ClientImage::Packed(pi)));
+                    ptr::addr_of_mut!((*ptr).pmu_args).write(pmu_dmem.wrapping_sub(0x30));
+                    ptr::addr_of_mut!((*ptr).sec2_sig).write(ss);
+                    ptr::addr_of_mut!((*ptr).sec2_ldr).write(sl);
+                    ptr::addr_of_mut!((*ptr).sec2_img).write(ClientImage::Packed(si));
+                    ptr::addr_of_mut!((*ptr).sec2_args).write(sec2_dmem.wrapping_sub(0x78));
+                }
+                return Ok(Some(true));
             }
         }
     }
     let Some((desc, img, sig_b)) = sec2_fallback else {
         return Ok(None);
     };
-    let Ok(sec2_sig) = Signature::parse(sig_b) else {
-        return Ok(None);
-    };
-    if sec2_sig.falcon_id() != wpr_blob::FALCON_SEC2 {
-        return Ok(None);
+    if img.is_empty() {
+        return Err(-22);
     }
-    let Ok(sec2_ldr) = Loader::parse(desc) else {
-        return Ok(None);
-    };
+    let sec2_sig = Signature::parse(sig_b).map_err(|_| -22)?;
+    if sec2_sig.falcon_id() != wpr_blob::FALCON_SEC2 {
+        return Err(-22);
+    }
+    let sec2_ldr = Loader::parse(desc).map_err(|_| -22)?;
     // SAFETY: `ptr` comes from an exclusively borrowed `&mut MaybeUninit<Stage1Clients>`;
     // every field is initialized in place without moving the struct through the stack.
     unsafe {
@@ -611,10 +628,20 @@ fn read_vpr_wpr2_state_io<R: RegisterIo>(io: &mut R) -> Result<(u32, u32, u32), 
 
 fn verify_nvdec_vpr_scrub_outcome(
     halted: bool,
+    mb0_res: Result<u32, i32>,
+    mb1_res: Result<u32, i32>,
     post_state: Result<(u32, u32, u32), i32>,
 ) -> Result<(), i32> {
     if !halted {
         return Err(-110);
+    }
+    // Stock HS NVDEC scrubber clears `MAILBOX0` from `ACR_SENTINEL_MB0` (`0xcafe_beef`)
+    // to `0` (`FLCN_OK`) on success; transport/PRI errors on either mailbox, unchanged
+    // sentinel, or any non-zero `MAILBOX0` error status fail closed.
+    let mb0 = mb0_res?;
+    let _mb1 = mb1_res?;
+    if mb0 != 0 {
+        return Err(-5);
     }
     let (vpr_after, wpr2_lo_after, wpr2_hi_after) = post_state?;
     if vpr_scrub_needed(vpr_after, wpr2_lo_after, wpr2_hi_after) {
@@ -1392,10 +1419,13 @@ fn decode_packed_loader(
     address: u32,
     ws: &mut Workspace,
     scratch: &mut [u8],
-) -> Option<Loader> {
-    let rec = pack.descriptor(address)?;
+) -> Result<Loader, i32> {
+    let rec = pack.descriptor(address).ok_or(-22)?;
     let bytes = rec.header.decoded_size as usize;
-    let out = scratch.get_mut(..bytes)?;
+    if bytes == 0 {
+        return Err(-22);
+    }
+    let out = scratch.get_mut(..bytes).ok_or(-22)?;
     firmware_unpack::unpack(
         rec.header,
         rec.stored,
@@ -1407,21 +1437,24 @@ fn decode_packed_loader(
             max_symbols: (bytes as u64).saturating_mul(4).max(256),
         },
     )
-    .ok()?;
-    Loader::parse(out).ok()
+    .map_err(|_| -22)?;
+    Loader::parse(out).map_err(|_| -22)
 }
 
 fn parse_packed_signature<'a>(
     pack: &Pack<'a>,
     address: u32,
     expected_falcon: u32,
-) -> Option<Signature<'a>> {
-    let rec = pack.descriptor(address)?;
+) -> Result<Signature<'a>, i32> {
+    let rec = pack.descriptor(address).ok_or(-22)?;
     if rec.header.flags & 1 != 0 || rec.stored.len() != 192 {
-        return None;
+        return Err(-22);
     }
-    let sig = Signature::parse(rec.stored).ok()?;
-    (sig.falcon_id() == expected_falcon).then_some(sig)
+    let sig = Signature::parse(rec.stored).map_err(|_| -22)?;
+    if sig.falcon_id() != expected_falcon {
+        return Err(-22);
+    }
+    Ok(sig)
 }
 
 #[inline(never)]
@@ -1769,8 +1802,8 @@ fn run_nvdec_vpr_scrubber(
             },
         )?
     };
-    let mb0 = guard.read(NVDEC_BASE + 0x40).unwrap_or(u32::MAX);
-    let mb1 = guard.read(NVDEC_BASE + 0x44).unwrap_or(u32::MAX);
+    let mb0_res = read_checked_u32_guard(guard, NVDEC_BASE + 0x40);
+    let mb1_res = read_checked_u32_guard(guard, NVDEC_BASE + 0x44);
     let sctl = guard.read(NVDEC_BASE + 0x240);
     let _ = guard.write(NVDEC_BASE + 0x4, 0x10);
     let nvdec_hs_exit = {
@@ -1791,8 +1824,8 @@ fn run_nvdec_vpr_scrubber(
         read_vpr_wpr2_state_io(&mut io)
     };
     notes.note(0x4c47_0160, elapsed_10us);
-    notes.note(0x4c47_0161, mb0);
-    notes.note(0x4c47_0162, mb1);
+    notes.note(0x4c47_0161, mb0_res.unwrap_or(u32::MAX));
+    notes.note(0x4c47_0162, mb1_res.unwrap_or(u32::MAX));
     notes.note(0x4c47_0163, cpuctl);
     notes.note(0x4c47_0164, irqstat);
     if let Ok((vpr_after, wpr2_lo_after, _)) = post_state {
@@ -1802,7 +1835,7 @@ fn run_nvdec_vpr_scrubber(
         notes.note(0x4c47_0165, u32::MAX);
         notes.note(0x4c47_0166, u32::MAX);
     }
-    verify_nvdec_vpr_scrub_outcome(halted, post_state)?;
+    verify_nvdec_vpr_scrub_outcome(halted, mb0_res, mb1_res, post_state)?;
     nvdec_hs_exit
 }
 
@@ -2289,6 +2322,22 @@ fn validate_standalone_unload_if_present(
     }
 }
 
+/// Validates the packed unloader route only when standalone `ucode_unload.bin`
+/// is absent so an unused packed unloader cannot veto startup when standalone
+/// retirement firmware governs.
+fn resolve_pack_unload_eligibility(
+    has_unload: bool,
+    runtime_pack: Option<&Pack<'_>>,
+) -> Result<bool, i32> {
+    if has_unload {
+        return Ok(false);
+    }
+    match runtime_pack.map(crate::gp104_pmu_i2c::can_unload_with_pack) {
+        Some(res) => res,
+        None => Ok(false),
+    }
+}
+
 /// Converts an optional `LoadedPack` acquisition result into `Ok(Some(Pack))` or
 /// `Ok(None)` ONLY when the pack was omitted or genuinely absent (`-ENOENT`), while
 /// propagating operational loader errors (`-EIO`, `-ENOMEM`, etc.) and corrupt pack
@@ -2354,14 +2403,9 @@ pub(crate) fn run_stage1_acr(
     let has_ucode_load = fw.bytes(FW_ACR_LOAD).is_some();
     let has_scrubber = fw.bytes(FW_NVDEC_SCRUBBER).is_some();
     let has_unload = fw.bytes(FW_ACR_UNLOAD).is_some();
-    let has_pack_unload = match runtime_pack
-        .as_ref()
-        .map(crate::gp104_pmu_i2c::can_unload_with_pack)
-    {
-        Some(Ok(ok)) => ok,
-        Some(Err(err)) => return Err(Stage1Error::stopped(err)),
-        None => false,
-    };
+    let has_pack_unload =
+        resolve_pack_unload_eligibility(has_unload, runtime_pack.as_ref())
+            .map_err(Stage1Error::stopped)?;
 
     let ws_store = Storage::zeroed(mem::size_of::<Workspace>())
         .filter(|s| s.aligned_for::<Workspace>())
@@ -3073,11 +3117,14 @@ pub(crate) mod tests {
     #[test]
     fn vpr_scrub_predicate_matches_vpr_in_use_or_active_wpr2() {
         assert!(!vpr_scrub_needed(0, 0, 0));
+        assert!(!vpr_scrub_needed(0x0f, 0, 0));
+        assert!(!vpr_scrub_needed(0x0f, 0x1f_fffe, 0));
         assert!(vpr_scrub_needed(0x10, 0, 0));
         assert!(vpr_scrub_needed(0, 0x100, 0x200));
         assert!(vpr_scrub_needed(0, 0x100, 0x100));
         assert!(!vpr_scrub_needed(0, 0x200, 0x100));
-        assert!(!vpr_scrub_needed(0x0f, 0, 0x100));
+        assert!(vpr_scrub_needed(0x0f, 0, 0x100));
+        assert!(vpr_scrub_needed(0x0f, 0, 1));
     }
 
     #[test]
@@ -3473,20 +3520,60 @@ pub(crate) mod tests {
 
     #[test]
     fn vpr_scrub_failure_propagates_error_without_silent_fallback() {
+        // Zero-based active WPR2 `(0, hi > 0)` must require scrubbing and fail post-scrub check,
+        // matching `is_wpr_unlocked`, while `(0, 0)` and reversed `(lo > hi)` remain unlocked.
+        assert!(vpr_scrub_needed(0, 0, 1));
+        assert!(vpr_scrub_needed(0, 0, 0x100));
+        assert!(vpr_scrub_needed(0, 0x100, 0x100));
+        assert!(!vpr_scrub_needed(0, 0, 0));
+        assert!(!vpr_scrub_needed(0, 0x1f_fffe, 0));
+        assert!(!vpr_scrub_needed(0, 0x200, 0x100));
+
         assert_eq!(
-            verify_nvdec_vpr_scrub_outcome(false, Ok((0, 0, 0))),
+            verify_nvdec_vpr_scrub_outcome(false, Ok(0), Ok(0), Ok((0, 0, 0))),
             Err(-110)
         );
-        assert_eq!(verify_nvdec_vpr_scrub_outcome(true, Err(-5)), Err(-5));
+        // Unchanged sentinel, non-zero error code, or transport/PRI fault on mb0/mb1 fail closed.
         assert_eq!(
-            verify_nvdec_vpr_scrub_outcome(true, Ok((0x10, 0, 0))),
+            verify_nvdec_vpr_scrub_outcome(true, Ok(ACR_SENTINEL_MB0), Ok(0), Ok((0, 0, 0))),
             Err(-5)
         );
         assert_eq!(
-            verify_nvdec_vpr_scrub_outcome(true, Ok((0, 0x100, 0x200))),
+            verify_nvdec_vpr_scrub_outcome(true, Ok(1), Ok(0), Ok((0, 0, 0))),
             Err(-5)
         );
-        assert_eq!(verify_nvdec_vpr_scrub_outcome(true, Ok((0, 0, 0))), Ok(()));
+        assert_eq!(
+            verify_nvdec_vpr_scrub_outcome(true, Err(-5), Ok(0), Ok((0, 0, 0))),
+            Err(-5)
+        );
+        assert_eq!(
+            verify_nvdec_vpr_scrub_outcome(true, Ok(0), Err(-5), Ok((0, 0, 0))),
+            Err(-5)
+        );
+        assert_eq!(
+            verify_nvdec_vpr_scrub_outcome(true, Ok(0), Ok(0), Err(-5)),
+            Err(-5)
+        );
+        assert_eq!(
+            verify_nvdec_vpr_scrub_outcome(true, Ok(0), Ok(0), Ok((0x10, 0, 0))),
+            Err(-5)
+        );
+        assert_eq!(
+            verify_nvdec_vpr_scrub_outcome(true, Ok(0), Ok(0), Ok((0, 0, 1))),
+            Err(-5)
+        );
+        assert_eq!(
+            verify_nvdec_vpr_scrub_outcome(true, Ok(0), Ok(0), Ok((0, 0x100, 0x200))),
+            Err(-5)
+        );
+        assert_eq!(
+            verify_nvdec_vpr_scrub_outcome(true, Ok(0), Ok(0), Ok((0, 0, 0))),
+            Ok(())
+        );
+        assert_eq!(
+            verify_nvdec_vpr_scrub_outcome(true, Ok(0), Ok(0), Ok((0, 0x1f_fffe, 0))),
+            Ok(())
+        );
 
         let mut bad_io = MockIo::new(&[
             (VPR_INDEX_REG, 0xbadf_0000),
@@ -3655,8 +3742,8 @@ pub(crate) mod tests {
         assert!(io_no_pmu.writes.is_empty());
 
         // Structurally valid runtime pack carrying all 6 PMU/SEC2 descriptors with invalid
-        // 4-byte signature payloads + matching ACR pack + missing `ucode_load.bin`:
-        // preflight must reject the unusable packed clients before any scrub/unload writes.
+        // 4-byte signature payloads: preflight must propagate `-EINVAL` rather than silently
+        // downgrading to 3-client or returning `Ok(None)` into legacy ACR.
         let stub_runtime_bytes = make_test_pack(&[
             (gp106_wpr::PMU_SIGNATURE, 0, 0),
             (gp106_wpr::PMU_LOADER, 0, 0),
@@ -3686,7 +3773,7 @@ pub(crate) mod tests {
                 ws,
                 clients_uninit,
             ),
-            Ok(None)
+            Err(-22)
         );
         assert!(io_stub_pack.writes.is_empty());
 
@@ -4675,6 +4762,161 @@ pub(crate) mod tests {
         let corrupt_unload_pack = Pack::parse(&corrupt_unload_bytes).unwrap();
         assert_eq!(
             crate::gp104_pmu_i2c::can_unload_with_pack(&corrupt_unload_pack),
+            Err(-22)
+        );
+        // Standalone `ucode_unload.bin` takes precedence: an unused corrupt packed unloader
+        // must not veto GP106 startup when standalone unload firmware is present.
+        assert_eq!(
+            resolve_pack_unload_eligibility(true, Some(&corrupt_unload_pack)),
+            Ok(false)
+        );
+        assert_eq!(
+            resolve_pack_unload_eligibility(false, Some(&corrupt_unload_pack)),
+            Err(-22)
+        );
+    }
+
+    #[test]
+    fn malformed_stage1_client_records_propagate_einval_without_downgrade() {
+        let ws_store = Storage::zeroed(mem::size_of::<Workspace>()).unwrap();
+        // SAFETY: test owns `ws_store` exclusively.
+        let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
+        let clients_store =
+            Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
+        // SAFETY: test owns `clients_store` exclusively.
+        let clients_uninit = unsafe {
+            clients_store
+                .pointer
+                .cast::<MaybeUninit<Stage1Clients<'_>>>()
+                .as_mut()
+        };
+        let pmu_sig = make_lsf_sig(wpr_blob::FALCON_PMU);
+        let sec2_sig = make_lsf_sig(wpr_blob::FALCON_SEC2);
+        let valid_desc = [0u8; 0x88];
+        let valid_img = [0x55u8; 512];
+        let valid_fb = Some((&valid_desc[..], &valid_img[..], &sec2_sig[..]));
+        let hwcfg = 0x0001_0000u32;
+
+        // 1. Runtime pack with ZERO GP106 client records cleanly falls back to valid 3-client SEC2.
+        let unrelated_bytes = make_test_pack(&[(0x2001, gp106_acr::BUNDLE, 0x23)]);
+        let unrelated_pack = Pack::parse(&unrelated_bytes).unwrap();
+        assert_eq!(
+            resolve_stage1_clients_into(
+                Some(&unrelated_pack),
+                hwcfg,
+                hwcfg,
+                valid_fb,
+                ws,
+                clients_uninit,
+            ),
+            Ok(Some(false))
+        );
+
+        // 2. Partial GP106 client set in runtime pack propagates `-EINVAL` (no 3-client downgrade).
+        let partial_bytes = make_test_pack_with_payloads(&[
+            (gp106_wpr::PMU_SIGNATURE, 0, 0, &pmu_sig),
+            (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
+        ]);
+        let partial_pack = Pack::parse(&partial_bytes).unwrap();
+        assert_eq!(
+            resolve_stage1_clients_into(
+                Some(&partial_pack),
+                hwcfg,
+                hwcfg,
+                valid_fb,
+                ws,
+                clients_uninit,
+            ),
+            Err(-22)
+        );
+
+        // 3. Packed PMU signature carrying wrong falcon ID propagates `-EINVAL` (no downgrade).
+        let wrong_sig_bytes = make_test_pack_with_payloads(&[
+            (gp106_wpr::PMU_SIGNATURE, 0, 0, &sec2_sig),
+            (gp106_wpr::PMU_LOADER, 0, 0, &valid_desc),
+            (gp106_wpr::PMU_IMAGE, 0, 0, &valid_img),
+            (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
+            (gp106_wpr::SEC2_LOADER, 0, 0, &valid_desc),
+            (gp106_wpr::SEC2_IMAGE, 0, 0, &valid_img),
+        ]);
+        let wrong_sig_pack = Pack::parse(&wrong_sig_bytes).unwrap();
+        assert_eq!(
+            resolve_stage1_clients_into(
+                Some(&wrong_sig_pack),
+                hwcfg,
+                hwcfg,
+                valid_fb,
+                ws,
+                clients_uninit,
+            ),
+            Err(-22)
+        );
+
+        // 4. Packed SEC2 loader truncated/malformed propagates `-EINVAL` (no downgrade).
+        let bad_ldr_bytes = make_test_pack_with_payloads(&[
+            (gp106_wpr::PMU_SIGNATURE, 0, 0, &pmu_sig),
+            (gp106_wpr::PMU_LOADER, 0, 0, &valid_desc),
+            (gp106_wpr::PMU_IMAGE, 0, 0, &valid_img),
+            (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
+            (gp106_wpr::SEC2_LOADER, 0, 0, &[0u8; 8]),
+            (gp106_wpr::SEC2_IMAGE, 0, 0, &valid_img),
+        ]);
+        let bad_ldr_pack = Pack::parse(&bad_ldr_bytes).unwrap();
+        assert_eq!(
+            resolve_stage1_clients_into(
+                Some(&bad_ldr_pack),
+                hwcfg,
+                hwcfg,
+                valid_fb,
+                ws,
+                clients_uninit,
+            ),
+            Err(-22)
+        );
+
+        // 5. Malformed standalone SEC2 fallback files propagate `-EINVAL` instead of `Ok(None)`.
+        assert_eq!(
+            resolve_stage1_clients_into(
+                None,
+                hwcfg,
+                hwcfg,
+                Some((&valid_desc[..], &valid_img[..], &[0u8; 16])),
+                ws,
+                clients_uninit,
+            ),
+            Err(-22)
+        );
+        assert_eq!(
+            resolve_stage1_clients_into(
+                None,
+                hwcfg,
+                hwcfg,
+                Some((&valid_desc[..], &valid_img[..], &pmu_sig[..])),
+                ws,
+                clients_uninit,
+            ),
+            Err(-22)
+        );
+        assert_eq!(
+            resolve_stage1_clients_into(
+                None,
+                hwcfg,
+                hwcfg,
+                Some((&[0u8; 8], &valid_img[..], &sec2_sig[..])),
+                ws,
+                clients_uninit,
+            ),
+            Err(-22)
+        );
+        assert_eq!(
+            resolve_stage1_clients_into(
+                None,
+                hwcfg,
+                hwcfg,
+                Some((&valid_desc[..], &[], &sec2_sig[..])),
+                ws,
+                clients_uninit,
+            ),
             Err(-22)
         );
     }
