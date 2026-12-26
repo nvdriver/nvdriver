@@ -3556,8 +3556,9 @@ a new entry starts at SD-26.
   give back what was written; `nvidia-smi --query-gpu=clocks.gr` and hwmon `gpc_clock_mhz` show the clock that is set.
 - **Code:** `src/nvidia/src/gpu/gv100_card_rail.rs`, `src/nvidia/kernel/pmu_bringup.rs` (`card_rail_tick`), comments
   `stock divergence SD-198`.
-- **Status:** open. The defaults and a refused request ran on three cards with an earlier version of this code. A rail
-  from the curve did not run on a card yet.
+- **Status:** open. With an earlier version of this code (59c200fe5), a rail from the curve ran in short tests on four
+  cards: at 1290 MHz on all four, at 1380 MHz on two. No card has run it merged with a later `master`. Long stability,
+  and 1485 MHz or more, are not shown.
 
 ### SD-80: a PBDMA count readback that is a PRI error addresses no PBDMA
 

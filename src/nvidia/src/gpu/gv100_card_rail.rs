@@ -357,7 +357,9 @@ impl CardRequest {
         }
         let rail = match rail {
             RailControl::NotLoaded => LoweredReason::NotLoaded,
-            RailControl::Works if self.wanted > self.highest => return Some(LoweredReason::Limit),
+            RailControl::Works if self.wanted > self.highest && !limited => {
+                return Some(LoweredReason::Limit);
+            }
             // A PMU that refuses a voltage has answered, so it counts as working.
             RailControl::Works | RailControl::NotConfirmed => LoweredReason::NotConfirmed,
         };

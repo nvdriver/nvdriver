@@ -1292,6 +1292,14 @@ fn the_line_names_the_rail_when_the_rail_is_the_reason() {
     ask(&mut request, 204, UNLOCKED, MAX_SAFE_VOLT_UV);
     let line = lines(&mut request, 181, RailControl::NotConfirmed, false);
     assert_eq!(line, [(0, Limit)]);
+    // The power limit holds the clock below it: no line until the clock gets there or the power limit ends.
+    for (running, limited, wait) in [(181, true, 0), (172, false, 25)] {
+        let mut request = self::request(1700);
+        ask(&mut request, 204, UNLOCKED, MAX_SAFE_VOLT_UV);
+        assert_eq!(lines(&mut request, 172, RailControl::Works, true), []);
+        let line = lines(&mut request, running, RailControl::Works, limited);
+        assert_eq!(line, [(wait, Limit)]);
+    }
     // One command without an answer in between is no reason either. A card whose curve is not known has a line too.
     let mut request = CardRequest::NONE;
     ask(&mut request, 190, UNLOCKED, MAX_SAFE_VOLT_UV);
