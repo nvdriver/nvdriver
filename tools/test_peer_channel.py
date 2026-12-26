@@ -135,12 +135,13 @@ mod gsp_route {
  use super::*;
  use objs::ST_OBJECT_NOT_FOUND;
  const ST_NO_MEMORY:u32=7;
+ const ST_BUSY_RETRY:u32=3;
  const ST_INVALID_OBJECT_HANDLE:u32=0x22;
  const ST_INVALID_STATE:u32=0x40;
- #[derive(Clone,Copy)]pub struct Mirror{pub owner:u64,pub gpu:u32,pub client:u32,pub parent:u32,pub object:u32,pub class:u32,pub used:bool,pub free_reply_lost:bool,pub detached_device:u32}
+ #[derive(Clone,Copy)]pub struct Mirror{pub owner:u64,pub gpu:u32,pub client:u32,pub parent:u32,pub object:u32,pub class:u32,pub used:bool,pub free_reply_lost:bool,pub firmware_absent:bool,pub detached_device:u32}
  fn add(_:Mirror)->bool{false}
  const CLASS_ROOT:u32=0;
- const EMPTY:Mirror=Mirror{owner:0,free_reply_lost:false,detached_device:0,used:false,client:0,parent:0,object:0,class:0,gpu:0};
+ const EMPTY:Mirror=Mirror{owner:0,free_reply_lost:false,firmware_absent:false,detached_device:0,used:false,client:0,parent:0,object:0,class:0,gpu:0};
  static mut ROWS:[Mirror;6]=[EMPTY;6];
  pub fn table()->&'static mut [Mirror;6]{unsafe{&mut *core::ptr::addr_of_mut!(ROWS)}}
  fn mirror_hi()->usize{6}
@@ -226,7 +227,7 @@ mod gsp_route {
     rd(&top,12)
  }
  pub fn check_retry(target:u32,reply:Staged,want:u32,last:Staged) {
-    let tsg=Mirror{used:true,gpu:0x2800,client:1,parent:5,object:8,class:0xa06c,owner:11,free_reply_lost:false,detached_device:0};
+    let tsg=Mirror{used:true,gpu:0x2800,client:1,parent:5,object:8,class:0xa06c,owner:11,free_reply_lost:false,firmware_absent:false,detached_device:0};
     *table()=[tsg,Mirror{parent:8,object:42,class:0xc46f,..tsg},Mirror{parent:1,object:5,class:0x80,..tsg},EMPTY,EMPTY,EMPTY];
     CALLS.lock().unwrap().clear();
     *CHILD_REPLY.lock().unwrap()=(target,reply);
@@ -251,7 +252,7 @@ mod gsp_route {
     assert!(!table()[0].used&&!table()[1].used);
     CALLS.lock().unwrap().clear();
  }
-""" + function(route,'fn mark_free_reply_lost(') + function(route,'fn group_retry_result(') + function(route,'fn explicit_native_group_free(') + function(route,'fn status(') + function(route,'fn rm_free_object(') + r"""
+""" + function(route,'fn mark_free_reply_lost(') + function(route,'fn group_retry_result(') + function(route,'fn explicit_native_group_free(') + function(route,'fn status(') + function(route,'fn implicit_channel_free(') + function(route,'fn rm_free_object(') + r"""
  // Record upstream CUDA limit cleanup on both sides of the device FREE.
  fn disable_cuda_limit_for_teardown(g:&mut Ga10xGpu,gpu:u32,client:u32,dev:Option<u32>){
     assert_eq!((gpu,client,dev),(g.gpu_id,1,Some(5)));record_rpc(101)
@@ -262,7 +263,7 @@ mod gsp_route {
  pub fn device_close(g:&mut Ga10xGpu, native:bool, refuse_first:bool)->Vec<u32>{
     let mut node=Node{gpus:nv_rs_core::rmapi::system::GpuTable(native),gpu_nice:nv_rs_core::gpu_nice::GpuNiceTable};
     let detached_device=if node.gpus.native_teardown(g.gpu_id){5}else{0};
-    let d=Mirror{owner:0,used:true,gpu:g.gpu_id,client:1,parent:1,object:5,class:0x80,free_reply_lost:false,detached_device};
+    let d=Mirror{owner:0,used:true,gpu:g.gpu_id,client:1,parent:1,object:5,class:0x80,free_reply_lost:false,firmware_absent:false,detached_device};
     table()[0]=d;
     table()[1]=Mirror{parent:5,object:42,class:0xc46f,..d};
     CALLS.lock().unwrap().clear();
@@ -338,7 +339,7 @@ fn check(g:u32,good:bool){
      (43,Ok((0,16)),5,false),(44,Ok((0,15)),0,false),(45,Ok((7,16)),0,false),(46,Err(-110),0,false),(47,Ok((0,16)),0x65,false)] {
     let mut buf=[0u8;16]; let mut g=ga10x::get(id).unwrap();
     g.scratch=buf.as_mut_ptr();g.rpc=rpc;g.status=status;g.published=id!=46;
-    let m=gsp_route::Mirror{owner:0,client:1,parent:1,object:42,gpu:id,class:0xc46f,used:true,free_reply_lost:false,detached_device:0};
+    let m=gsp_route::Mirror{owner:0,client:1,parent:1,object:42,gpu:id,class:0xc46f,used:true,free_reply_lost:false,firmware_absent:false,detached_device:0};
     g.objs.chan[0].handle=42;
     gsp_route::table()[0]=m;
     gsp_route::table()[1]=gsp_route::Mirror{client:2,parent:2,object:43,..m};
@@ -398,7 +399,7 @@ fn check(g:u32,good:bool){
  let mut old=Tree{peer_fence_retries:0,gpu_id:101,rm_space_id:1,root_phys:1,peer_mappings:vec![Some(Lease{
   state:PeerLeaseState::Mapped,owner:1,pin:Some(Pin{gpu}),requester_session:0,owner_session:gsp_route::peer_session(gpu)})]};
  assert!(old.detached_drain().is_ok());
- let channel=gsp_route::Mirror{owner:0,client:1,parent:1,object:42,gpu,class:0xc46f,used:true,free_reply_lost:false,detached_device:0};
+ let channel=gsp_route::Mirror{owner:0,client:1,parent:1,object:42,gpu,class:0xc46f,used:true,free_reply_lost:false,firmware_absent:false,detached_device:0};
  gsp_route::table()[0]=channel;
  let mut g=ga10x::get(gpu).unwrap();
  g.objs.chan[0].handle=42;
@@ -462,7 +463,7 @@ fn check(g:u32,good:bool){
 #[test] fn disappear(){
  for id in 21..=25 {
  let mut g=ga10x::get(id).unwrap();
- let m=gsp_route::Mirror{owner:0,client:1,parent:1,object:42,gpu:id,class:0xc46f,used:true,free_reply_lost:false,detached_device:0};
+ let m=gsp_route::Mirror{owner:0,client:1,parent:1,object:42,gpu:id,class:0xc46f,used:true,free_reply_lost:false,firmware_absent:false,detached_device:0};
  gsp_route::table()[0]=m;
  assert!(!drain(101,Some(id)),"mirror without Chan");
  match id {
@@ -478,7 +479,7 @@ fn check(g:u32,good:bool){
 #[test] fn rollback(){
  for (id,rpc,status,good) in [(1,Ok((0,16)),0,true),(2,Err(-110),0,false),(3,Ok((0,16)),7,false),(4,Ok((1,16)),0,false),(5,Ok((0,12)),0,false)]{
  let mut buf=[0u8;16];let mut g=ga10x::get(id).unwrap();g.scratch=buf.as_mut_ptr();g.rpc=rpc;g.status=status;g.objs.chan[0].handle=42;
- let m=gsp_route::Mirror{owner:0,client:1,parent:2,object:42,gpu:id,class:0xc46f,used:true,free_reply_lost:false,detached_device:0};
+ let m=gsp_route::Mirror{owner:0,client:1,parent:2,object:42,gpu:id,class:0xc46f,used:true,free_reply_lost:false,firmware_absent:false,detached_device:0};
  assert!(gsp_route::record(&mut g,m).is_err());
  assert_eq!(g.objs.no_live_channels(),good,"local release {id}");
  g.rpc=Ok((0,16));g.status=0;assert!(gsp_route::record(&mut g,m).is_err());check(id,good);

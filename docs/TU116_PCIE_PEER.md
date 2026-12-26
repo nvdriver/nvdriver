@@ -182,6 +182,20 @@ before the first file closes. This applies to channel groups, device
 reopen and final client close. It grants no new mappings and ends when
 the surviving GPU itself is removed.
 
+A channel that still references USERD or error-notifier memory can keep
+the host device alive at last close. When that client next allocates or
+duplicates a device on the same GPU, the driver retries the pending
+channel and group cleanup before checking the destination handle. A
+persistent pin returns `BUSY_RETRY` and keeps the host device intact.
+Only after the pin clears can the host release the old device and pass
+its firmware records to the detached-device retry path.
+
+Repeated close and reopen skip a channel, group or device whose FREE
+reply was lost. A missing channel stays pinned until its parent FREE
+succeeds. The parent is the group or, for standalone channels, the device.
+A lost or missing channel still blocks peer work on the GPU, but does
+not prevent other clients from completing their own local cleanup.
+
 Before allocating or duplicating a device for that client on the same
 GPU, the driver retries each detached device at most once. A repeated
 refusal rolls back the provisional host allocation with `BUSY_RETRY`.
