@@ -450,8 +450,8 @@ pub trait KeplerChannelLifecycleBackend {
     fn object_for_class_bit(&mut self, bit: u32) -> Option<KeplerObjRef>;
     /// `_nv023605rm(obj)` -> `[obj+0xd08]`.
     ///
-    /// The returned index directly indexes 32-slot state arrays in the six
-    /// bodies (470 has no bounds check); adapters must return a value
+    /// The returned index directly indexes the 8-entry state arrays in the
+    /// six bodies (470 has no bounds check); adapters must return a value
     /// `< KEPLER_MAX_SUBDEVICES` (8), not the 32-bit class-mask width.
     fn object_index(&mut self, obj: KeplerObjRef) -> u32;
     /// `[[obj+0xa0]+0x120]()` predicate: object eligibility for traversal.
@@ -1992,6 +1992,7 @@ mod tests {
         assert_eq!(channel.mem_5e8.len(), KEPLER_MAX_SUBDEVICES);
         assert_eq!(channel.mem_628.len(), KEPLER_MAX_SUBDEVICES);
         assert_eq!(channel.flags_790.len(), KEPLER_MAX_SUBDEVICES);
+        assert_eq!(core::mem::size_of_val(&channel.flags_790[0]), 4);
         assert_eq!(KeplerHwStateRefs::new(1).refs.len(), KEPLER_MAX_SUBDEVICES);
     }
 
