@@ -656,7 +656,7 @@ void nv_rs_modeset_dma_park(struct nv_rs_modeset_dma_buf *buf, u32 gpu_id, u32 h
 u32 nv_rs_modeset_dma_reclaim(u32 gpu_id);
 void nv_rs_modeset_dma_release_client(u32 gpu_id, u32 h_client);
 void nv_rs_modeset_dma_drain(void);
-void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id, u32 h_client);
+void nv_rs_modeset_sysmem_park_v2(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id, u32 h_client);
 
 /* Scanout backings a retained session still held when the modeset module unloaded.  The
  * firmware may still read them through the ctxdma whose free was refused, so they follow the parked
@@ -703,7 +703,7 @@ static void nv_rs_sysmem_park_release(struct nv_rs_modeset_sysmem_park *p, bool 
 
 /* Takes over a backing from a modeset unload.  The record is embedded in the entry it describes, so
  * this cannot fail; the modeset module has already let go of the entry and never touches it again. */
-void nv_rs_modeset_sysmem_park(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id, u32 h_client)
+void nv_rs_modeset_sysmem_park_v2(struct nv_rs_modeset_sysmem_park *p, u32 gpu_id, u32 h_client)
 {
 	if (!p)
 		return;
@@ -1041,7 +1041,7 @@ EXPORT_SYMBOL(nv_rs_modeset_audio_dynamic_power_put);
 EXPORT_SYMBOL(nv_rs_modeset_dma_park);
 EXPORT_SYMBOL(nv_rs_modeset_dma_reclaim);
 EXPORT_SYMBOL(nv_rs_modeset_dma_release_client);
-EXPORT_SYMBOL(nv_rs_modeset_sysmem_park);
+EXPORT_SYMBOL(nv_rs_modeset_sysmem_park_v2);
 
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops);
 EXPORT_SYMBOL(nv_rs_modeset_get_rm_ops_form);

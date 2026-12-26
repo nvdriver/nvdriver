@@ -2342,7 +2342,7 @@ Existing entries keep their original numbers.
   0x29` with a status for a display thread; or after the display session or a module unload, with `root RM FREE failed
   for client` or `scanout backing parked for client`.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_retain_mem_entry`,
-  `kms_release_retained_mem_list`), `kernel-open/nvidia/modeset_iface_exports.c` (`nv_rs_modeset_sysmem_park`).
+  `kms_release_retained_mem_list`), `kernel-open/nvidia/modeset_iface_exports.c` (`nv_rs_modeset_sysmem_park_v2`).
 - **Status:** open.
 
 ### SD-42: a CRC stop that did not complete is retried before the next capture

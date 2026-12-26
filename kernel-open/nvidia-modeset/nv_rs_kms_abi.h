@@ -155,9 +155,10 @@ struct device;
 /* The backing of a scanout entry that a retained session still holds when the modeset module unloads:
  * for sysmem its pages, the RM page pin and the DMA mapping the firmware may still read through, for
  * video memory the token of its allocation.
- * It is embedded in the entry, so handing it to the core module (nv_rs_modeset_sysmem_park) cannot
+ * It is embedded in the entry, so handing it to the core module (nv_rs_modeset_sysmem_park_v2) cannot
  * fail for want of memory, and `owner` is that entry's allocation, freed together with the backing.
- * Must match modeset_iface_exports.c. */
+ * Must match modeset_iface_exports.c. A layout change renames nv_rs_modeset_sysmem_park_v2, so that a core
+ * and a modeset module of different layouts do not load together, with or without CONFIG_MODVERSIONS. */
 struct nv_rs_modeset_sysmem_park {
 	struct list_head link;
 	u32 gpu_id;
@@ -371,7 +372,7 @@ struct nv_rs_kms_ops {
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      8U
+#define NV_RS_KMS_ABI_VERSION      9U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

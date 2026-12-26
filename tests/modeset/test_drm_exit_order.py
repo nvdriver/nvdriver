@@ -1273,7 +1273,16 @@ class KmsCloseOrdering(unittest.TestCase):
 
     def test_failed_root_free_retains_what_channels_can_fetch(self):
         close = func(self.src, "kms_put_device_locked")
-        self.assertRegex(close, r"if \(root_freed\) \{\s*LIST_HEAD\(retained_mem\);\s*unsigned long flags;\s*if \(dev->core_pb\.os_handle\)\s*nv_rs_modeset_dma_free")
+        self.assertRegex(close, r"if \(root_freed\) \{\s*LIST_HEAD\(retained_mem\);\s*unsigned long flags;\s*"
+                                r"if \(dev->identity_lut_vram_token\) \{"
+                                r"\s*nv_rs_modeset_vram_free\(dev->gpu_id, dev->identity_lut_vram_token\);"
+                                r"\s*dev->identity_lut_vram_token = 0;\s*\}"
+                                r"\s*if \(dev->core_pb\.os_handle\)\s*nv_rs_modeset_dma_free")
+        # The LUT surface the Core/Window channels fetch is retained with the client, like the push buffers.
+        self.assertIn("(dev->identity_lut_vram_token != 0U);", close)
+        self.assertIn("ret->lut_vram_token = dev->identity_lut_vram_token;", close)
+        release = func(self.src, "kms_retained_session_release")
+        self.assertIn("nv_rs_modeset_vram_free(s->gpu_id, s->lut_vram_token);", release)
         self.assertIn("list_add_tail(&ret->link, &nv_rs_retained_session_list);", close)
         mem = close[close.index("mutex_lock(&nv_rs_kms_lock);\n\tif (client_freed) {"):]
         self.assertIn("kms_free_memory_entry(dev, entry)", mem)
@@ -1337,10 +1346,10 @@ class KmsIdleQueryAndAbi(unittest.TestCase):
 
     def test_every_core_idle_query_follows_a_ring_drain(self):
         # On the native RM the query is skipped, so GET == PUT is all that confirms the Core UPDATE.
-        calls = self.src.count("kms_wait_core_idle_gsp(dev)")
-        self.assertGreaterEqual(calls, 3)
+        calls = len(re.findall(r"\bkms_wait_core_idle_gsp\((?!struct)", self.src))
+        self.assertGreaterEqual(calls, 4)
         self.assertEqual(len(re.findall(
-            r"nvdisp_pb_wait_idle\(core_ctrl, dev->core_put\) (?:&&|\|\|)\s*!?kms_wait_core_idle_gsp\(dev\)",
+            r"nvdisp_pb_wait_idle\(core_ctrl, (\w+)->core_put\) (?:&&|\|\|)\s*!?kms_wait_core_idle_gsp\(\1\)",
             self.src)), calls)
 
     def test_channel_state_query_failure_is_not_idle_like_stock(self):
@@ -1388,8 +1397,8 @@ class KmsCommitCacheContract(unittest.TestCase):
     def test_c37e_composition_matches_stock_opaque_layer0(self):
         # Stock 580 UpdateCompositionC3, OPAQUE/OPAQUE, key disabled, depth 8 - layer 0.
         c = func(MODESET.read_text(), "kms_hw_commit_head")
-        arm = c[c.index("window_channel_class >= 0xc57eU"):]
-        arm = arm[arm.index("} else {"):arm.index("window_channel_class >= 0xc57eU", 1)]
+        arm = c[c.index("window_channel_class >= 0xc57eU && !lut_ready"):]
+        arm = arm[arm.index("} else {"):arm.index("u32 fi;")]
         vals = re.findall(r"NVDISP_WIN_SET_COMP_(CTRL|ALPHA|FACTOR), (0x[0-9a-f]+)U", arm)
         self.assertEqual(vals, [("CTRL", "0x00000080"), ("ALPHA", "0x00000000"),
                                 ("FACTOR", "0x00000011")])

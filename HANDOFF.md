@@ -4,6 +4,40 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## AD106 hardware run of #1009 at 11fa2f11c on asus-tuf (2026-12-23)
+
+- Host: 0000:01:00.0 (10de:2860), kernel 7.3.0-15-generic, stock 580.196.07 open modules loaded, taint 4096, no NVIDIA task in D state, no process holds a GPU node, panic_on_oops=0. The internal panel is on amdgpu.
+- Offline gate: `preflight.sh --full --pins` passed on this commit. Approved by the owner: replace the stock driver, start with #1009. Going back to stock is planned as a reboot by the owner.
+- Reference on stock, HDMI captured outside the GPU (`~/dev/wt/nvdriver/hw1009/`): 1080p60 and 1440p60 colour bars, moving cursor, cursor off/on, CRTC off/on.
+- Plan: unload stock, load `nvidia_rs` (pci_target=0000:01:00.0), `nvidia_rs_modeset`, `nvidia_rs_drm`; the same runs; stop at the first oops, hang or lost picture.
+
+First run (2026-12-23, build 11fa2f11c): picture correct on HDMI at 1080p60, but one IO_PAGE_FAULT per
+refresh from ~128 frames after the modeset, 0x20 apart: CRC capture was armed at modeset and never stopped
+(also on master). Fixed on local branch `fix/crc-on-demand`. Next run: that commit on top of 11fa2f11c
+(`hwtest/1009-crc`), modules reloaded nvidia_rs -> nvidia_rs, then cursor, off/on and 1440p.
+
+Second run (`hwtest/1009-crc` = 11fa2f11c + CRC fix), HDMI frames checked through the external capture box:
+- 1080p60 and 1440p60: picture correct, cursor moves, hides and returns, CRTC off/on twice (1080p, 76-82 ms). No
+  IO_PAGE_FAULT, Xid or oops. Unload (unbind, rmmod) and reload of nvidia_rs worked twice.
+- CRC query: 32-35 ms, repeatable. With a visible cursor the raster and output CRCs change on every query while the
+  compositor CRC does not: RM asks for temporal dithering (type 8 bits, algo 4). With HEAD_SET_DITHER_CONTROL
+  ENABLE=0 (throwaway test build) 40 of 40 are equal, so the cursor data is stable.
+- Open: every HDMI enable and disable logs `SET_MONITOR_POWER ... st=0x1f`, and the disable then logs `disable commit
+  failed (-115)`. Scanout is off and userspace sees success. Parameters equal stock's, but stock 580 references
+  nvRmSetDpmsEvo (_nv003214kms) only from the DPMS attribute table, not from modeset or head shutdown. Same call is on master.
+- The test program's CPU drawing took 30 ms (1080p) and 53 ms (1440p) per frame, so it ran at 30 and 15 fps; stock kept 60.
+  Cause: framebuffer mmaps are uncached, because vmf_insert_pfn() uses the memory type registered for the range and none was
+  registered. Also on master. Fixed on local branch `fix/drm-bar1-wc`: 5 and 10 ms, 60 fps. #1010 does not change it.
+
+#1010 at 56f712c1d (local merge `hwtest/all` with #1009 and both fixes): cuInit 0; cuda_parity_suite 29/37, the other 8 need
+libraries that are not installed; cuda_mt_stress, rm_dynamic_scale, dynamic_scale, rc_recovery and soak_fault_lifecycle pass
+(two deliberate Xid 31). Digests not compared with stock; failing flushes not exercised.
+
+#1023 at 5947c4bf2 (alone, DynamicPowerManagement=3): D3cold after load and after reload; CUDA and a display-module load wake it.
+It stays in D0 after the first open (documented limit). System suspend not tested.
+
+Not tested in any run: GPU removal with a client still holding a framebuffer, more than one head, DisplayPort.
+
 ## 0-Z. Incident on `dellgpu`: 4th & 5th `GHES: Fatal hardware error` (`0000:00:02.0` Completion Timeout `0x4000`) during GV100 PMU `VOLT_SET_VOLTAGE` (2026-12-09 UTC)
 
 - **Forensic evidence (`/var/lib/systemd/pstore/7717404619948687363/dmesg.txt`, `/var/lib/systemd/pstore/7717418011656716291/dmesg.txt`, live-fsynced `reports/vfio-guest-0000_08_00_0-rust.log`, GV100 PMU ucode `gv100.fw` rec 66, stock `580.196.07` `0x2080b205`/`0x2080b202`):**

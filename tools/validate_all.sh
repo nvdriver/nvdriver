@@ -380,6 +380,7 @@ step c9_core_defaults python3 tests/modeset/test_c9_core_defaults.py
 step modeset_audio_eld python3 tests/offline/test_modeset_audio_eld.py
 step test_modeset_c67d_bounds python3 tests/vm/test_modeset_c67d_bounds.py
 step test_modeset_dp_dsc python3 tests/vm/test_modeset_dp_dsc.py
+step test_modeset_output_protocol python3 tests/vm/test_modeset_output_protocol.py
 step test_drm_hotplug_list_lock python3 tests/vm/test_drm_hotplug_list_lock.py
 step test_modeset_unload_retained_backing python3 tests/vm/test_modeset_unload_retained_backing.py
 step test_drm_connector_reprobe python3 tests/vm/test_drm_connector_reprobe.py
