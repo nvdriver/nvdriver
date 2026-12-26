@@ -242,6 +242,10 @@ u64 fixture_ga10x_error_code(void)
 bool nv_rs_ga10x_gsp_enabled(void) { return true; }
 bool nv_rs_ga10x_events_enabled(void) { return false; }
 bool nv_rs_uvm_kchan_enabled(void) { return false; }
+static const char *ga10x_nvlink = "off";
+const char *nv_rs_ga10x_nvlink(void) { return ga10x_nvlink; }
+void fixture_set_ga10x_nvlink(const char *value);
+void fixture_set_ga10x_nvlink(const char *value) { ga10x_nvlink = value; }
 static pthread_mutex_t uvm_kchan_lock[8] = {
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
