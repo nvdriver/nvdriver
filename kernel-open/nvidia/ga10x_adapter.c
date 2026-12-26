@@ -51,12 +51,24 @@ static bool gsp_route_trace;
 module_param(gsp_route_trace, bool, 0644);
 MODULE_PARM_DESC(gsp_route_trace, "Log GA10x GSP-RM routing: controls, mirrored allocs and frees, and each cancel the UVM R620 servicer issues, with one representative fault for a cancel that covers several (default: 0)");
 
+/* Off by default: NVRS-OURDUMP lines matching stock NVRS-STOCKDUMP (BRIEF8 Round 6). */
+static bool gsp_boot_dump;
+module_param(gsp_boot_dump, bool, 0444);
+MODULE_PARM_DESC(gsp_boot_dump,
+                 "Dump GMCAPI GSP-RM boot inputs as NVRS-OURDUMP lines (default: off)");
+
+bool nv_rs_gsp_boot_dump_enabled(void);
+bool nv_rs_gsp_boot_dump_enabled(void)
+{
+    return gsp_boot_dump;
+}
+
 /* Off by default, as stock: on, failures stock RM only logs stop the GMCAPI boot or transport at their cause. */
 static bool gsp_strict;
 module_param(gsp_strict, bool, 0444);
 MODULE_PARM_DESC(gsp_strict,
-                 "GMCAPI GSP-RM: fail where stock only logs: an OOMRPT region that cannot be set up fails the boot "
-                 "(default: 0, as stock)");
+                 "GMCAPI GSP-RM: fail where stock only logs: an OOMRPT region that cannot be set up fails the boot, "
+                 "a failed or refused GMCAPI falcon request stops the transport (default: 0, as stock)");
 
 bool nv_rs_gsp_strict_enabled(void);
 bool nv_rs_gsp_strict_enabled(void)
@@ -64,12 +76,52 @@ bool nv_rs_gsp_strict_enabled(void)
     return gsp_strict;
 }
 
+/* Rate-unlimited; same line shapes as stock NVRS-STOCKDUMP for tools/bootdump_diff.py. */
+void nv_rs_boot_dump_scalar(const char *tag, u64 value);
+void nv_rs_boot_dump_scalar(const char *tag, u64 value)
+{
+    pr_info("NVRS-OURDUMP %s = 0x%llx\n", tag ? tag : "", (unsigned long long)value);
+}
+
+void nv_rs_boot_dump_bytes(const char *tag, const u8 *buf, u32 size);
+void nv_rs_boot_dump_bytes(const char *tag, const u8 *buf, u32 size)
+{
+    u32 off;
+
+    if (!buf || !size) {
+        pr_info("NVRS-OURDUMP %s <null-or-empty>\n", tag ? tag : "");
+        return;
+    }
+    /* 16 bytes a line, the last one as long as what is left: %*ph prints exactly that many, with no zero padding */
+    for (off = 0; off < size; off += 16) {
+        u32 n = min_t(u32, size - off, 16);
+
+        pr_info("NVRS-OURDUMP %s %u %*ph\n", tag ? tag : "", off, (int)n, buf + off);
+    }
+}
+
+/* A dump region whose DMA read failed: its tag with the offset and the errno (positive), as scalar lines. */
+void nv_rs_boot_dump_read_error(const char *tag, u64 off, int err);
+void nv_rs_boot_dump_read_error(const char *tag, u64 off, int err)
+{
+    pr_info("NVRS-OURDUMP %s.read_error_offset = 0x%llx\n", tag, (unsigned long long)off);
+    pr_info("NVRS-OURDUMP %s.read_error = %d\n", tag, err < 0 ? -err : err);
+}
+
+void nv_rs_boot_dump_liboslog(u32 idx, u64 id8, u64 size, u64 pa);
+void nv_rs_boot_dump_liboslog(u32 idx, u64 id8, u64 size, u64 pa)
+{
+    pr_info("NVRS-OURDUMP LIBOSLOG idx=%u id8=0x%llx size=0x%llx pa=0x%llx\n",
+            idx, (unsigned long long)id8, (unsigned long long)size,
+            (unsigned long long)pa);
+}
+
 static char *ga10x_gsp_rm = "580";
 module_param(ga10x_gsp_rm, charp, 0444);
 MODULE_PARM_DESC(ga10x_gsp_rm, "GA10x path: GSP-RM release to boot. 580 (580.178.04, default); a release with a "
-                 "compiled-in driver profile (e.g. 615.71.09, firmware nvidia/<release>/{gsp,ucodes}_ga10x.bin); "
-                 "its major (615: the newest profile of it); or auto (the newest profile whose firmware is "
-                 "installed). Also selects that release's userspace interface. See docs/DRIVER_PROFILES.md");
+                 "compiled-in driver profile (e.g. 615.71.09, firmware nvidia/<release>/{gsp,ucodes}_{ga10x,tu10x}.bin); "
+                 "its major (615: the newest profile of it); or auto (the newest profile whose GA10x pair is "
+                 "installed: a TU10x pair alone never selects one). Also selects that release's userspace interface. See docs/DRIVER_PROFILES.md");
 
 u32 nv_rs_uvm_r620_faults_param(void);
 u32 nv_rs_uvm_r620_faults_param(void)

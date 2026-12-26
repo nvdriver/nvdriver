@@ -17654,14 +17654,18 @@ const PROFILE_GA10X: i32 = 2;
 const PROFILE_GB20X_NAMED: i32 = 4;
 /// Both of those files are installed.
 const PROFILE_GB20X: i32 = 8;
+/// The profile's TU10x container pair (`gsp_tu10x.bin`, `ucodes_tu10x.bin`) is installed.
+const PROFILE_TU10X: i32 = 16;
 
 /// Selects the driver profile from `ga10x_gsp_rm` (`nv_rs_core::profile::request`): `580` keeps the 580.178.04 path,
-/// `<release>` / `<major>` a compiled-in profile, `auto` the newest profile whose GSP firmware is installed. Writes
-/// the selected release (NUL-terminated) to `version` and its open report items to `open_items`. With a profile it
-/// returns `PROFILE_SELECTED` and the `PROFILE_*` bits of the firmware that is installed (an explicitly requested
-/// profile is selected even without any: the firmware is loaded at the first open, so the operator may still install
-/// it; the caller warns about what is missing). Otherwise 0 for the 580 path, -1 for a release no profile covers,
-/// -2 for `auto` without installed firmware (both keep the 580 path). Called once during module init, before
+/// `<release>` / `<major>` a compiled-in profile, `auto` the newest profile whose GA10x pair is
+/// installed (an installed TU10x pair alone never selects a release: the GPU is not known yet, and an AD10x on the
+/// 580 path would follow it; Turing takes an explicit release). Writes the selected release (NUL-terminated) to
+/// `version` and its open report items to `open_items`. With a profile it returns `PROFILE_SELECTED` and the
+/// `PROFILE_*` bits of the firmware that is installed (an explicitly requested profile is selected even without any:
+/// the firmware is loaded at the first open, so the operator may still install it; the caller warns about what is
+/// missing). Otherwise 0 for the 580 path, -1 for a release no profile covers, -2 for `auto` without an installed
+/// GA10x pair (both keep the 580 path). Called once during module init, before
 /// `nv_rs_rmapi_set_driver_version` (whose `auto` default follows the interface) and before the device nodes are
 /// registered.
 ///
@@ -17686,19 +17690,17 @@ pub unsafe extern "C" fn nv_rs_profile_select(
     };
     // an empty name (no such file in the release) is not installed
     let installed = |name: &[u8]| !name.is_empty() && unsafe { nv_rs_firmware_installed(name.as_ptr()) };
-    // the whole firmware set the AD10x/GA10x boot loads (GSP-RM image and the boot ucodes): a partial install
-    // would commit the release's userspace interface and then fail at the first open
-    let ga10x = |i: usize| {
-        let fw = &PROFILES[i].firmware;
-        installed(fw.gsp_ga10x) && installed(fw.ucodes_ga10x)
-    };
-    // GB20x also needs the FMC and bootloader; the GPU is not known yet, so they are reported, not required
+    // a whole firmware set the boot loads (GSP-RM image and the boot ucodes): a partial install would commit the
+    // release's userspace interface and then fail at the first open
+    let pair = |set: &profile::FirmwareSet| installed(set.gsp) && installed(set.ucodes);
+    // GB20x also needs the FMC and bootloader; they are reported, not required
     let readiness = |i: usize| {
         let fw = &PROFILES[i].firmware;
         let named = !fw.gsp_fmc_gb20x.is_empty() && !fw.gsp_bootloader_gb20x.is_empty();
         let gb20x = installed(fw.gsp_fmc_gb20x) && installed(fw.gsp_bootloader_gb20x);
         PROFILE_SELECTED
-            | if ga10x(i) { PROFILE_GA10X } else { 0 }
+            | if pair(&fw.ga10x) { PROFILE_GA10X } else { 0 }
+            | if pair(&fw.tu10x) { PROFILE_TU10X } else { 0 }
             | if named { PROFILE_GB20X_NAMED } else { 0 }
             | if gb20x { PROFILE_GB20X } else { 0 }
     };
@@ -17706,7 +17708,7 @@ pub unsafe extern "C" fn nv_rs_profile_select(
         Request::R580 => (None, 0),
         Request::Unknown => (None, -1),
         Request::Profile(i) => (Some(i), readiness(i)),
-        Request::Auto => match profile::newest_first().find(|&i| ga10x(i)) {
+        Request::Auto => match profile::newest_first().find(|&i| pair(&PROFILES[i].firmware.ga10x)) {
             Some(i) => (Some(i), readiness(i)),
             None => (None, -2),
         },
