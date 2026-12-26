@@ -3992,6 +3992,25 @@ Existing entries keep their original numbers.
 
 - **Status:** open.
 
+### SD-326: a 620 caller's clock-domain VF info has a zero word at `+0x08`
+
+- **Stock:** 620.85.02 answers `0x2080_9029` (client clock-domain info, 908 B) from its own GSP-RM: a 12-byte header
+  (class type at `+0x00`, domain mask at `+0x04`, a word at `+0x08` that 580.178.04 does not have) and 32 domain
+  records of `0x1c` B from `+0x0c`. Sizes: both `gsp_ga10x.bin` RM export tables (580 `0x388`, 620 `0x38c`);
+  record offsets: `libnvidia-ml.so.620.85.02` (`0x11aad4..0x11ab4d`) against 580.178.04's (`0x105257..0x1052cc`).
+- **nvdriver:** on 580 GSP-RM it asks for the 904-byte 580 block and moves its records to `+0x0c`; on a GV100 it
+  writes its own answer the same way. The word at `+0x08` is left zero.
+- **Why:** what 620 GSP-RM writes at `+0x08` is not known. The handler reaches the filling function through an
+  object's function table, which was not followed. 620 NVML (all three senders) and 620 GSP-RM's own callers
+  (RM task image VA `0x166901c`, `0x157b4d8`) read only the mask and the records.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** a 620 tool that reads more of this block than NVML's VF-offset calls gets a different answer
+  from stock on the same card (compare `+0x08` in a stock capture).
+- **Code:** `src/nvidia/src/rmapi/r620_translate.rs` (`clk_client_domains_info_580_to_620`),
+  `src/nvidia/src/gpu/gsp_clk_offset.rs` (`gv100_clk_domains_info`).
+
+- **Status:** open.
+
 ### SD-165: without GSP-RM, `0x800294` follows the Tesla fuse alone, and an unreadable fuse word gives no brand
 
 - **Stock:** 580.178.04 `_nv030821rm` leaves a board with the Tesla fuse (`0x21510` bit 0) without the Quadro and NVS

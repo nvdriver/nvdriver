@@ -10,7 +10,9 @@
 //! Every struct layout below is derived from the MIT-licensed `open-gpu-kernel-modules`
 //! SDK headers at tags `580.178.04` and `620.73.04` (`[A]`), except `0x2081_0108` which
 //! only translates the all-zero unlicensed/bare-metal payload verified against both
-//! `gpu.rs` and live stock `620.73.04` captures (`[O]`).
+//! `gpu.rs` and live stock `620.73.04` captures (`[O]`), and `0x2080_9029`, whose layouts are read off the
+//! 580.178.04 and 620.85.02 `libnvidia-ml.so` and `gsp_ga10x.bin` binaries (`[A]`, see
+//! [`CMD_CLK_CLIENT_DOMAINS_GET_INFO`]).
 //!
 //! The same path serves R595 (`595.112.07`) userspace for the three controls whose 595 size
 //! differs from both 580 and 620 and that `libcuda.so.595.112.07` sends (`0x2080_012f` 1,664 B,
@@ -259,6 +261,43 @@ pub const SIZE_610_PMGR_PWR_POLICY_GET_CONTROL: usize = 13_840;
 /// 620.85.02 `0x2080_a61a` (registered by `nvidia-smi -q` on a CMP 50HX).
 pub const SIZE_620_PMGR_PWR_POLICY_GET_CONTROL: usize = 13_876;
 pub const SIZE_595_PMGR_PWR_POLICY_GET_CONTROL: usize = 6_356;
+
+/// `0x2080_9029`, the client clock-domain info NVML reads for the GPC/memory VF offsets and their bounds
+/// (`nvmlDevice{Get,Set}{Gpc,Mem}ClkVfOffset`, `...MinMaxVfOffset`); the open headers have no layout. The
+/// 580.178.04 block is 904 B: an 8-byte group header (class type byte at `+0x00`, domain mask at `+0x04`) and
+/// 32 domain records of `0x1c` B from `+0x08` (`gsp_clk_offset`). The 620.85.02 block is 908 B: the same header
+/// with one more 4-byte word at `+0x08`, and the same 32 records from `+0x0c`.
+/// - Sizes: the export tables of both `gsp_ga10x.bin` RM task images give `0x2080_9029` size `0x388` (580,
+///   `.fwimage` offset `0xdbcb10`) and `0x38c` (620, `0xca7858`); `libnvidia-ml.so.620.85.02` sends `0x38c`
+///   (`0x10c2cd`, `0x119b6f`, `0x11a960`), 580.178.04's `0x388` (`0xf8834`).
+/// - Record offsets: 580 NVML reads the mask at `+0x04` and the record's present byte, domain, max and min delta at
+///   `+0x08`/`+0x0c`/`+0x18`/`+0x1c` (`0x105257..0x1052cc`); 620 NVML reads the mask at `+0x04` and the same
+///   fields at `+0x0c`/`+0x10`/`+0x1c`/`+0x20` (`0x11aad4..0x11ab4d`, domain scan `0x10c468`). 620 GSP-RM's own
+///   callers of the control read it the same way (RM task image VA `0x166901c`, `0x157b4d8`).
+/// - The word at `+0x08`: neither NVML nor those GSP-RM callers read it, and what 620 GSP-RM writes there is not
+///   known. The translation leaves it zero (stock divergence SD-326).
+pub const CMD_CLK_CLIENT_DOMAINS_GET_INFO: u32 = crate::rmapi::ctrl_ext4::CMD_CLK_9029;
+pub const SIZE_580_CLK_CLIENT_DOMAINS_INFO: usize = crate::gpu::gsp_clk_offset::GET_INFO_BYTES;
+pub const SIZE_620_CLK_CLIENT_DOMAINS_INFO: usize = 908;
+/// Where the domain records start in each layout; the 580 header is the first 8 bytes of the 620 one.
+pub const CLK_CLIENT_DOMAINS_RECORDS_580: usize = 0x08;
+pub const CLK_CLIENT_DOMAINS_RECORDS_620: usize = 0x0c;
+
+/// Moves a 580 `0x2080_9029` answer held in the first 904 bytes of a 908-byte block to the 620 layout: the 32
+/// domain records go from `+0x08` to `+0x0c` and the 620-only word at `+0x08` is zero (stock divergence SD-326).
+/// The 580 header (`+0x00..+0x08`) keeps its place. A block of another size is left alone.
+pub fn clk_client_domains_info_580_to_620(block: &mut [u8]) {
+    if block.len() != SIZE_620_CLK_CLIENT_DOMAINS_INFO {
+        return;
+    }
+    idx::copy_within(
+        block,
+        CLK_CLIENT_DOMAINS_RECORDS_580,
+        SIZE_580_CLK_CLIENT_DOMAINS_INFO - CLK_CLIENT_DOMAINS_RECORDS_580,
+        CLK_CLIENT_DOMAINS_RECORDS_620,
+    );
+    zero(&mut block[CLK_CLIENT_DOMAINS_RECORDS_580..CLK_CLIENT_DOMAINS_RECORDS_620]);
+}
 
 /// `0x208090b0`, of which the open headers have no layout: 1,056 bytes in 595.112.07, recorded
 /// from its stock driver on a Quadro RTX 6000.
@@ -655,6 +694,9 @@ pub const fn target_580_size(cmd: u32, params_len: usize) -> Option<usize> {
         (CMD_PERF_PSTATES_GET_INFO, SIZE_610_PERF_PSTATES_GET_INFO) => {
             Some(SIZE_580_PERF_PSTATES_GET_INFO)
         }
+        (CMD_CLK_CLIENT_DOMAINS_GET_INFO, SIZE_620_CLK_CLIENT_DOMAINS_INFO) => {
+            Some(SIZE_580_CLK_CLIENT_DOMAINS_INFO)
+        }
         (CMD_CLK_90B0, SIZE_595_CLK_90B0) => Some(SIZE_580_CLK_90B0),
         (CMD_PERF_PSTATES_GET_STATUS, SIZE_595_PERF_PSTATES_GET_STATUS) => {
             Some(SIZE_580_PERF_PSTATES_GET_STATUS)
@@ -909,6 +951,13 @@ pub fn encode_single_req(cmd: u32, r620_in: &[u8], v580_out: &mut [u8]) -> Resul
                 && v580_out.len() == SIZE_580_PERF_PSTATES_GET_INFO =>
         {
             // Output-only control.
+            Ok(())
+        }
+        CMD_CLK_CLIENT_DOMAINS_GET_INFO
+            if r620_in.len() == SIZE_620_CLK_CLIENT_DOMAINS_INFO
+                && v580_out.len() == SIZE_580_CLK_CLIENT_DOMAINS_INFO =>
+        {
+            // Output-only control (NVML sends it zeroed; the 580 handler reads nothing from it).
             Ok(())
         }
         CMD_CLK_90B0
@@ -1496,6 +1545,14 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                 CLK_DOMAIN_610,
                 CLK_DOMAIN_KNOWN,
             );
+            Ok(())
+        }
+        CMD_CLK_CLIENT_DOMAINS_GET_INFO
+            if v580_in.len() == SIZE_580_CLK_CLIENT_DOMAINS_INFO
+                && r620_out.len() == SIZE_620_CLK_CLIENT_DOMAINS_INFO =>
+        {
+            copy(&mut r620_out[..SIZE_580_CLK_CLIENT_DOMAINS_INFO], v580_in);
+            clk_client_domains_info_580_to_620(r620_out);
             Ok(())
         }
         CMD_PERF_PSTATES_GET_INFO
@@ -3035,6 +3092,80 @@ mod tests {
         assert_eq!(rd32(&r620_status, 0x18), 0x4ccd);
         assert_eq!(rd32(&r620_status, 0x40), 0x202);
         assert_eq!(rd32(&r620_status, 0x48), 1171);
+    }
+
+    #[test]
+    fn clk_client_domains_info_580_reply_lands_where_620_nvml_reads_it() {
+        assert_eq!(
+            target_580_size(CMD_CLK_CLIENT_DOMAINS_GET_INFO, 908),
+            Some(904)
+        );
+        // The 580 size and any other size are not translated.
+        assert_eq!(target_580_size(CMD_CLK_CLIENT_DOMAINS_GET_INFO, 904), None);
+        assert_eq!(target_580_size(CMD_CLK_CLIENT_DOMAINS_GET_INFO, 912), None);
+        assert_eq!(
+            target_580_size(crate::rmapi::ctrl_ext4::CMD_CLK_9030, 1_544),
+            None
+        );
+
+        // NVML's request is zero; nothing of it reaches 580 GSP-RM.
+        let r620_req = vec![0xa5u8; SIZE_620_CLK_CLIENT_DOMAINS_INFO];
+        let mut v580 = vec![0x5au8; SIZE_580_CLK_CLIENT_DOMAINS_INFO];
+        encode_single_req(CMD_CLK_CLIENT_DOMAINS_GET_INFO, &r620_req, &mut v580).unwrap();
+        assert!(all_zero(&v580));
+
+        // A 580 GSP-RM reply of a GA102/AD10x: GPCCLK [-1000, +1000] MHz, MCLK [-1000, +3000] MHz.
+        wr32(&mut v580, 0x00, 0xff);
+        wr32(&mut v580, 0x04, 0x3);
+        for (rec, domain, clock, max, min) in [
+            (0usize, 0x01u32, 1u32, 1_000_000i32, -1_000_000i32),
+            (1, 0x10, 4, 3_000_000, -1_000_000),
+        ] {
+            let at = 0x08 + rec * 0x1c;
+            wr32(&mut v580, at, 0x0101);
+            wr32(&mut v580, at + 0x04, domain);
+            wr32(&mut v580, at + 0x08, clock);
+            wr32(&mut v580, at + 0x10, max as u32);
+            wr32(&mut v580, at + 0x14, min as u32);
+            wr32(&mut v580, at + 0x18, 0xffff);
+        }
+        // The last record's last word, to see the whole array move.
+        wr32(&mut v580, 0x384, 0x1234_5678);
+
+        let mut r620 = vec![0xeeu8; SIZE_620_CLK_CLIENT_DOMAINS_INFO];
+        decode_single_reply(CMD_CLK_CLIENT_DOMAINS_GET_INFO, &v580, &mut r620).unwrap();
+        // Header: class type and mask keep their places; the 620-only word is zero (SD-326).
+        assert_eq!(rd32(&r620, 0x00), 0xff);
+        assert_eq!(rd32(&r620, 0x04), 0x3);
+        assert_eq!(rd32(&r620, 0x08), 0);
+        // 620 NVML (`0x11aad4..0x11ab4d`): present byte +0x0c, domain +0x10, max +0x1c, min +0x20.
+        assert_eq!(r620[0x0c], 1);
+        assert_eq!(rd32(&r620, 0x10), 0x01);
+        assert_eq!(rd32(&r620, 0x14), 1);
+        assert_eq!(rd32(&r620, 0x1c) as i32, 1_000_000);
+        assert_eq!(rd32(&r620, 0x20) as i32, -1_000_000);
+        assert_eq!(rd32(&r620, 0x24), 0xffff);
+        assert_eq!(r620[0x28], 1);
+        assert_eq!(rd32(&r620, 0x2c), 0x10);
+        assert_eq!(rd32(&r620, 0x30), 4);
+        assert_eq!(rd32(&r620, 0x38) as i32, 3_000_000);
+        assert_eq!(rd32(&r620, 0x3c) as i32, -1_000_000);
+        assert_eq!(rd32(&r620, 0x388), 0x1234_5678);
+        // Each 620 byte is the 580 byte 4 before it, past the 580 header.
+        assert_eq!(&r620[0x0c..], &v580[0x08..]);
+        assert_eq!(&r620[..0x08], &v580[..0x08]);
+
+        // Wrong sizes are refused, not half-translated.
+        let mut short = vec![0u8; SIZE_580_CLK_CLIENT_DOMAINS_INFO];
+        assert!(decode_single_reply(CMD_CLK_CLIENT_DOMAINS_GET_INFO, &v580, &mut short).is_err());
+        let mut v580_short = vec![0u8; 900];
+        assert!(
+            encode_single_req(CMD_CLK_CLIENT_DOMAINS_GET_INFO, &r620_req, &mut v580_short).is_err()
+        );
+        // The in-place move leaves a block of another size alone.
+        let mut other = v580.clone();
+        clk_client_domains_info_580_to_620(&mut other);
+        assert_eq!(other, v580);
     }
 
     #[test]

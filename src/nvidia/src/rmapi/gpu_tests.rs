@@ -9835,6 +9835,7 @@ fn wave9_r620_resized_controls_and_multigen_gsp_ucode_names() {
         (0x2080_3002, 27_704),
         (0x2080_3083, 40),
         (0x2080_852e, 1_432),
+        (0x2080_9029, 908),
         (0x2080_a612, 54_352),
         (0x2080_a618, 20_512),
         (0x2081_0108, 1_376),
@@ -11344,6 +11345,12 @@ fn r620_resized_controls_execute_cleanly_on_gv100() {
     );
     let mut p_852e = std::vec![0u8; 1_432];
     assert_eq!(run_ctrl(&mut node, subdev, 0x2080_852e, &mut p_852e), 0);
+    // 0x2080_9029 (CLK client domains info): 908 B (R620) answers with the records at +0x0c.
+    let mut p_9029 = std::vec![0u8; 908];
+    assert_eq!(run_ctrl(&mut node, subdev, 0x2080_9029, &mut p_9029), 0);
+    assert_eq!(word(&p_9029, 4), 3);
+    assert_eq!(word(&p_9029, 0x10), 0x01);
+    assert_eq!(word(&p_9029, 0x2c), 0x10);
 
     // 0x2080_01a3 (GET_GPU_FABRIC_PROBE_INFO): 320 B (R620) returns NV_OK with state=0 (UNSUPPORTED)
     // under both R580 and Gmc ABIs; 0x2080_3083 (40 B) returns NV_OK; 0x2080_1361 (8,208 B)
@@ -40625,6 +40632,14 @@ fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
         assert_eq!(&info[base + 24..base + 28], &[0xff, 0xff, 0xa5, 0xa5]);
     }
     assert!(info[64..].iter().all(|&byte| byte == 0xa5));
+    // A 620 caller's block (908 B): the same answer with the records 4 bytes further on and the
+    // 620-only word at +0x08 zero (stock divergence SD-326).
+    let mut info620 =
+        std::vec![0xa5; crate::rmapi::r620_translate::SIZE_620_CLK_CLIENT_DOMAINS_INFO];
+    assert_eq!(sub.control(CMD_CLK_9029, &mut info620), status::OK.0);
+    assert_eq!(&info620[..8], &info[..8]);
+    assert_eq!(&info620[8..12], &[0; 4]);
+    assert_eq!(&info620[12..], &info[8..]);
 
     for mask in [0, 1, 2, 3] {
         let mut control = std::vec![0xa5; CONTROL_BYTES];
