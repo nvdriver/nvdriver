@@ -374,10 +374,10 @@ pub struct KernelGpu {
     // This binding observed a valid Devinit word proving a cold reset; keep the
     // fact until removal so a later UUID read cannot import superseded state.
     gv100_verified_cold_reset_seen: Cell<bool>,
-    // Retained GV100 P0 baseline and/or pending PMU VOLT rollback when a session teardown
-    // could not confirm full restoration, so a subsequent session or device removal can retry.
     // Runtime close/reopen on this PCI binding can retry a failed HBM restore.
     retained_gv100_hbm: Cell<Option<nv_rs_core::gpu::hbm_clock::HbmCoeff>>,
+    // Retained GV100 P0 baseline and/or pending PMU VOLT rollback when a session teardown
+    // could not confirm full restoration, so a subsequent session or device removal can retry.
     retained_gv100_p0: Cell<Option<nv_rs_core::gpu::gv100_p0_boost::SavedP0State>>,
     retained_gv100_pmu_volt: Cell<Option<PendingPmuVoltRestore>>,
     retained_gv100_idle_pcie_gen: Cell<Option<nv_rs_core::gpu::pcie_bif::PcieSpeed>>,

@@ -1052,7 +1052,7 @@ pub enum HbmOutcome {
     /// Request ignored because an earlier failure left the session write-inhibited.
     WriteInhibited = 7,
     /// PLL did not lock or read back at the target and the rollback was verified, but the
-    /// survey after it failed; live clock unknown.
+    /// survey after it failed (at a start: two of them); live clock unknown.
     RolledBackSurveyLost = 8,
     /// Target requested but `PMC_BOOT_0` did not read as GV100 just before the attempt;
     /// clock untouched. Says nothing about the PLL coefficient.
@@ -1136,7 +1136,13 @@ impl HbmSession {
                 st,
             ),
             HbmUnlockStatus::FailedRolledBack => {
-                let after = survey_gv100_hbm_checked(io);
+                let mut after = survey_gv100_hbm_checked(io);
+                if fault.is_none() && after.is_err() {
+                    // The unlock read the rollback back. A single bad read after it must not
+                    // refuse the start, so look once more before the clock counts as unknown.
+                    delay_us(LOCK_POLL_US);
+                    after = survey_gv100_hbm_with_fallback(io, Some(enabled_mask)).or(after);
+                }
                 let (state, khz, survey_fault) = match (fault, after) {
                     // Refused before the target write: not a rollback, whatever the survey after says.
                     (Some(refused), Ok(cur)) => {
@@ -3969,6 +3975,19 @@ mod tests {
             (sess.state, sess.current_khz),
             (HbmSessionState::ClockUnknown, 0)
         );
+
+        // If only read 7 fails, the second look finds the clock, and the start goes on.
+        let mut gpu = MockGlitchGv100::new(fbpa_cfg(5), 7, 8, 0x0000_0009);
+        gpu.gpu.refuse_ndiv = Some(82);
+        let (sess, st) = HbmSession::begin(&mut gpu, 82, |_| {});
+        assert_eq!((gpu.watch_reads, gpu.gpu.gpu.writes), (8, 2));
+        assert_eq!(sess.outcome(st), HbmOutcome::RolledBack);
+        assert_eq!(
+            (sess.state, sess.current_khz),
+            (HbmSessionState::RolledBack, 877_500)
+        );
+        assert_eq!(sess.survey_fault, None);
+        assert!(sess.is_clock_verified(true));
 
         // A live step whose rollback is verified but whose survey after it fails.
         // FBPA 5 cfg reads: 1 start, 2 step survey, 3-4 NDIV 80 refused, 5-6 rollback, 7 after.

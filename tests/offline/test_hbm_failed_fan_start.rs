@@ -318,10 +318,17 @@ fn a_failed_saved_clock_retry_on_restart_refuses_work_and_keeps_saved_clock() {
 #[test]
 fn after_a_verified_restore_only_a_new_failed_clock_change_refuses_work() {
     let survey_fails = |regs: &mut LockedGpuRegisters| regs.gpu.boot0 = 0xbadf_1100;
+    let fuses_fail = |regs: &mut LockedGpuRegisters| regs.gpu.fbio_fuse = 0xbadf_1100;
     let lock_fails = |regs: &mut LockedGpuRegisters| regs.lose_lock_on_write = true;
-    let faults: [(u8, fn(&mut LockedGpuRegisters), bool); 3] =
-        [(0, survey_fails, true), (78, survey_fails, true), (78, lock_fails, false)];
-    for (requested, fault, allowed) in faults {
+    // Requested clock, fault, whether this start goes on, whether its teardown can restore the clock.
+    let faults: [(u8, fn(&mut LockedGpuRegisters), bool, bool); 5] = [
+        (0, survey_fails, true, false),
+        (78, survey_fails, true, false),
+        (0, fuses_fail, true, true),
+        (78, fuses_fail, true, true),
+        (78, lock_fails, false, false),
+    ];
+    for (requested, fault, allowed, restored) in faults {
         let mut regs = failed_restore();
         regs.gpu.boot0 = BOOT0_GV100;
         regs.after_restore = Some(fault);
@@ -331,9 +338,10 @@ fn after_a_verified_restore_only_a_new_failed_clock_change_refuses_work() {
         assert_eq!(regs.writes[0], (HBMPLL_COEFF_MC, STOCK));
         assert_eq!(regs.writes.len(), if allowed { 1 } else { 3 });
         assert_eq!(hbm_work_allowed(&session, &mut Ok(())), allowed);
-        // The fault lasts, so the teardown cannot confirm the clock and saves it again.
+        // The fault lasts. The teardown knows the partitions from before, so it can do without the
+        // fuses. With the other two it cannot confirm the clock and saves it again.
         runtime_hbm_teardown(&mut regs, &mut session);
-        assert!(UNKNOWN.get());
-        assert_eq!(regs.retained, Some(HbmCoeff(STOCK)));
+        assert_eq!(UNKNOWN.get(), !restored);
+        assert_eq!(regs.retained, (!restored).then_some(HbmCoeff(STOCK)));
     }
 }

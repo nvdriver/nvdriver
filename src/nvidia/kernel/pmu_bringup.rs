@@ -5628,8 +5628,11 @@ fn runtime_hbm_startup(
                 registers.set_retained_gv100_hbm(None);
                 // The restore read the original clock back. If the next survey fails, it changed nothing.
                 crate::rmapi_node::set_hbm_clock_unknown(gpu_id, false);
+                let partitions = hbm_session.enabled_fbpa_mask;
                 (hbm_session, init_hbm_st) = HbmSession::begin(registers, target, delay);
                 hbm_session.baseline = Some(base);
+                // The teardown restores the clock on these partitions if it cannot read the fuses.
+                hbm_session.enabled_fbpa_mask = hbm_session.enabled_fbpa_mask.or(partitions);
             } else {
                 init_hbm_st = HbmUnlockStatus::FailedUnverified { from: base };
             }
