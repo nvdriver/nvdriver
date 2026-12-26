@@ -15438,6 +15438,7 @@ struct nv_rs_pgraph_rc_gpu_queue {
     u32 reserved;
     bool poll_retry_needed;
     bool poll_retry_delayed;
+    unsigned long poll_retry_deadline;
     struct nv_rs_pgraph_rc_req diag_req;
     bool diag_valid;
     u32 dropped_count;
@@ -15454,6 +15455,8 @@ static u32 nv_rs_pgraph_rc_inflight_gpu_id;
 static u64 nv_rs_pgraph_rc_inflight_inst_ptr;
 static bool nv_rs_pgraph_rc_inflight_stale;
 static bool nv_rs_pgraph_rc_stopping;
+static bool nv_rs_pgraph_rc_delayed_armed;
+static unsigned long nv_rs_pgraph_rc_delayed_deadline;
 
 static bool nv_rs_pgraph_rc_inflight_is_stale(void)
 {
@@ -15515,6 +15518,7 @@ static void nv_rs_pgraph_rc_clear_gpu_locked(struct nv_rs_pgraph_rc_gpu_queue *q
     q->reserved = 0;
     q->poll_retry_needed = false;
     q->poll_retry_delayed = false;
+    q->poll_retry_deadline = 0;
     q->diag_valid = false;
     q->dropped_count = 0;
 }
@@ -15530,6 +15534,8 @@ static void nv_rs_pgraph_rc_reset_all_locked(void)
     nv_rs_pgraph_rc_inflight_gpu_id = 0;
     nv_rs_pgraph_rc_inflight_inst_ptr = 0;
     nv_rs_pgraph_rc_inflight_stale = false;
+    nv_rs_pgraph_rc_delayed_armed = false;
+    nv_rs_pgraph_rc_delayed_deadline = 0;
 }
 
 static struct nv_rs_pgraph_rc_gpu_queue *nv_rs_pgraph_rc_find_or_alloc_gpu_locked(u32 gpu_id)
@@ -15625,18 +15631,51 @@ void nv_rs_rmapi_pgraph_rc_request_poll(u32 gpu_id)
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
 }
 
+static void nv_rs_pgraph_rc_schedule_next_delayed_locked(unsigned long now)
+{
+    bool has_next = false;
+    unsigned long earliest = 0;
+    u32 i;
+
+    for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
+        struct nv_rs_pgraph_rc_gpu_queue *q = &nv_rs_pgraph_rc_gpus[i];
+        if (q->gpu_id != 0 && q->poll_retry_delayed) {
+            if (!has_next || time_before(q->poll_retry_deadline, earliest)) {
+                earliest = q->poll_retry_deadline;
+                has_next = true;
+            }
+        }
+    }
+    if (!has_next) {
+        nv_rs_pgraph_rc_delayed_armed = false;
+        return;
+    }
+    if (!nv_rs_pgraph_rc_delayed_armed ||
+        time_before(earliest, nv_rs_pgraph_rc_delayed_deadline)) {
+        unsigned long delay = time_after(earliest, now) ? (earliest - now) : 0ul;
+
+        nv_rs_pgraph_rc_delayed_armed = true;
+        nv_rs_pgraph_rc_delayed_deadline = earliest;
+        mod_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_delayed_poll_work, delay);
+    }
+}
+
 static void nv_rs_pgraph_rc_delayed_poll_work_fn(struct work_struct *work)
 {
     unsigned long flags;
+    unsigned long now;
     bool promote = false;
     u32 i;
 
     (void)work;
     spin_lock_irqsave(&nv_rs_pgraph_rc_lock, flags);
+    nv_rs_pgraph_rc_delayed_armed = false;
     if (!nv_rs_pgraph_rc_stopping) {
+        now = jiffies;
         for (i = 0; i < NV_RS_RMAPI_MAX_GPUS; i++) {
             struct nv_rs_pgraph_rc_gpu_queue *q = &nv_rs_pgraph_rc_gpus[i];
-            if (q->gpu_id != 0 && q->poll_retry_delayed) {
+            if (q->gpu_id != 0 && q->poll_retry_delayed &&
+                time_after_eq(now, q->poll_retry_deadline)) {
                 q->poll_retry_delayed = false;
                 q->poll_retry_needed = true;
                 promote = true;
@@ -15644,6 +15683,7 @@ static void nv_rs_pgraph_rc_delayed_poll_work_fn(struct work_struct *work)
         }
         if (promote)
             queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_work);
+        nv_rs_pgraph_rc_schedule_next_delayed_locked(now);
     }
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
 }
@@ -15651,6 +15691,8 @@ static void nv_rs_pgraph_rc_delayed_poll_work_fn(struct work_struct *work)
 void nv_rs_rmapi_pgraph_rc_request_poll_delayed(u32 gpu_id, u32 delay_ms)
 {
     unsigned long flags;
+    unsigned long now;
+    unsigned long deadline;
     struct nv_rs_pgraph_rc_gpu_queue *q;
 
     if (!gpu_id)
@@ -15659,9 +15701,12 @@ void nv_rs_rmapi_pgraph_rc_request_poll_delayed(u32 gpu_id, u32 delay_ms)
     if (!nv_rs_pgraph_rc_stopping) {
         q = nv_rs_pgraph_rc_find_or_alloc_gpu_locked(gpu_id);
         if (q) {
+            now = jiffies;
+            deadline = now + msecs_to_jiffies(delay_ms ? delay_ms : 1u);
+            if (!q->poll_retry_delayed || time_before(deadline, q->poll_retry_deadline))
+                q->poll_retry_deadline = deadline;
             q->poll_retry_delayed = true;
-            queue_delayed_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_pgraph_rc_delayed_poll_work,
-                               msecs_to_jiffies(delay_ms ? delay_ms : 1u));
+            nv_rs_pgraph_rc_schedule_next_delayed_locked(now);
         }
     }
     spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
