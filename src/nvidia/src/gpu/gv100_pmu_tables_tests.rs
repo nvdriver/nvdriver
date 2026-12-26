@@ -2421,7 +2421,7 @@ fn pwr_policy_input_limits_take_rows_by_class_and_channel() {
         let vb = Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap();
         pwr_policy_input_limits(&vb)
             .into_iter()
-            .filter(|input| input.limit_mw != 0)
+            .filter(PwrInputLimit::is_set)
             .map(|input| (input.channel, input.limit_mw))
             .collect::<Vec<_>>()
     };
@@ -2470,9 +2470,35 @@ fn pwr_policy_input_limits_take_rows_by_class_and_channel() {
         [
             PwrInputLimit {
                 channel: 3,
-                limit_mw: 66_000
+                limit_mw: 66_000,
+                sampled: false,
             },
             Default::default()
+        ]
+    );
+}
+
+/// The poll mask of these eleven channels is 0xff: channel 10 always reads 0, and there is no channel 12.
+#[test]
+fn a_limit_on_a_channel_that_the_pmu_does_not_sample_is_marked() {
+    let mut rom = rom_with_pwr_devices(&[1; 11], &[]);
+    rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x300u32.to_le_bytes());
+    rom[0x300..0x304].copy_from_slice(&[0x30, 39, 14, 3]);
+    for (channel, row) in [3, 10, 12]
+        .into_iter()
+        .zip(rom[0x327..].as_chunks_mut::<14>().0)
+    {
+        row.copy_from_slice(&[4, channel, 1, 0, 0, 0, 0xd0, 1, 1, 0, 0xd0, 1, 1, 0]);
+    }
+    let limits = pwr_policy_input_limits(&Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap());
+    let marks = limits.map(|input| (input.channel, input.limit_mw, input.sampled));
+    assert_eq!(
+        marks,
+        [
+            (3, 66_000, true),
+            (10, 66_000, false),
+            (12, 66_000, false),
+            (0, 0, false)
         ]
     );
 }
@@ -2816,6 +2842,39 @@ fn volt_rom_one(dev: VoltDevSpec) -> Vec<u8> {
 
 fn parse_volt(rom: &[u8]) -> Option<VbiosVoltConfig> {
     parse_volt_config(&Vbios::new(rom, 0, rom.len() as u32, 0)?)
+}
+
+/// The row of all three GV100 ROMs at hand, and rows too short for the later fields.
+#[test]
+fn volt_rail_equations_follow_the_stock_parser() {
+    let read = |version: u8, stride: u8, row: &[u8]| {
+        let dev = [0x10, 4, 24, 1];
+        let hdr = [version, 5, stride, 1, 0];
+        let mut rom = volt_rom(0x74, hdr, &[800_000], dev, &[VoltDevSpec::DEFAULT], true);
+        rom[0x109..0x109 + row.len()].copy_from_slice(row);
+        let boot = parse_volt(&rom).map(|config| config.boot_uv);
+        assert_eq!(boot, Some(800_000));
+        volt_rail_equations(&Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap())
+    };
+    let full = VoltRailEquations {
+        reliability: 0,
+        alt_reliability: 0xffff,
+        over_voltage: 2,
+        minimum: 3,
+        margin: 0xffff,
+        leakage: 0,
+        dynamic: 1,
+    };
+    let row = [0, 0xff, 2, 0, 1, 3, 0xff, 1];
+    assert_eq!(read(0x10, 12, &row), Some(full));
+    let short = VoltRailEquations {
+        minimum: 0xffff,
+        leakage: 0xff,
+        dynamic: 0xff,
+        ..full
+    };
+    assert_eq!(read(0x10, 7, &row[..3]), Some(short));
+    assert_eq!(read(0x20, 17, &row), None);
 }
 
 #[test]

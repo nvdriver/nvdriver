@@ -201,6 +201,7 @@ static u32 fixture_gp104_sec2_first_tag,fixture_gp104_sec2_bootvec;
 static u32 fixture_gp104_pmu_first_tag,fixture_gp104_pmu_bootvec;
 static struct { bool used; u32 win; u32 words[16]; } fixture_gp104_pramin_head[8];
 static u32 fixture_gp104_boot0,fixture_gp104_devinit_word,fixture_gp104_fuse_seed,fixture_gp104_fuse_word;
+static u32 fixture_gp104_display_fuse;
 static u32 fixture_gp104_wpr_idx,fixture_gp104_wpr_words[6],fixture_gp104_sec2_irq,fixture_gp104_pramin_win,fixture_gp104_flush_word;
 static u32 fixture_gp104_pramin_fault_word;
 static unsigned fixture_gp104_pramin_fault_after,fixture_gp104_pramin_reads;
@@ -244,6 +245,7 @@ void fixture_gp104_enable(u32 boot0,u32 devinit_word,u32 fuse_seed,bool sec2_hal
  fixture_gp104_devinit_word=devinit_word;
  fixture_gp104_fuse_seed=fuse_seed;
  fixture_gp104_fuse_word=0;
+ fixture_gp104_display_fuse=0;
  fixture_gp104_flush_word=0;
  fixture_gp104_flush_writes=0;
  fixture_gp104_last_nonzero_flush=0;
@@ -262,9 +264,10 @@ void fixture_gp104_enable(u32 boot0,u32 devinit_word,u32 fuse_seed,bool sec2_hal
  fixture_gp104_unmaps=0;
  fixture_gp104_pramin_writes=0;
 }
-void fixture_gp104_disable(void){fixture_gp104_enabled=false;fixture_gp104_fail_write_off=0;}
+void fixture_gp104_disable(void){fixture_gp104_enabled=false;fixture_gp104_fail_write_off=0;fixture_gp104_display_fuse=0;}
 void fixture_gp104_set_fail_uuid(bool fail){fixture_gp104_fail_uuid=fail;}
 void fixture_gp104_set_fail_devinit(bool fail){fixture_gp104_fail_devinit=fail;}
+void fixture_gp104_set_display_fuse(u32 word){fixture_gp104_display_fuse=word;}
 void fixture_gp104_set_devinit(u32 word){fixture_gp104_devinit_word=word;}
 void fixture_gp104_set_sec2_halted(bool halted){fixture_gp104_sec2_halted=halted;}
 void fixture_gp104_set_pramin_window(u32 win,bool fail_write,unsigned fail_at)
@@ -351,6 +354,8 @@ static int fixture_gp104_read(u64 offset,u32 *value)
   if(fixture_gp104_fail_devinit)return -EIO;
   *value=fixture_gp104_devinit_word;return 0;
  }
+ if(offset==0x1373a0){*value=0x8;return 0;}
+ if(offset==0x21c04){*value=fixture_gp104_display_fuse;return 0;}
  if(offset==0x0){*value=fixture_gp104_boot0;return 0;}
  if(offset==0xa00){*value=0x140a1000;return 0;}
  if(offset>=0x2125c && offset<=0x21274){

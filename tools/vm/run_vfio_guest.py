@@ -358,6 +358,10 @@ def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) ->
         except subprocess.TimeoutExpired:
             raise HostStepStuck(proc.pid, cmd, group_members(proc.pid)) from exc
         raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
     res = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
     if check:
         res.check_returncode()
@@ -1597,7 +1601,14 @@ def publish_json(path: Path, obj: Dict[str, Any]) -> None:
             os.fsync(fh.fileno())
         os.rename(tmp, path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
         tmp = ""
-        os.fsync(dfd)
+        try:
+            os.fsync(dfd)
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+            raise OSError(
+                exc.errno,
+                f"{path} was already renamed into place (published on disk), but directory fsync failed: {detail}",
+            ) from exc
     finally:
         if tmp:
             try:

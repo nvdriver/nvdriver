@@ -22,7 +22,9 @@ use super::fan_cooler::{
     VbiosFanTableEvidence, VbiosFanTableSummary, NV_PGC6_SCI_FAN_CFG0, THERM_MAX_FAN_EVENTS,
 };
 use super::pmu_volt::Gv100ThermDeviceClass;
-use super::pmu_volt::{self, ThermChannelCalibration, THERM_CHANNEL_ENTRY_BYTES};
+use super::pmu_volt::{
+    self, ThermChannelCalibration, VoltRailEquations, THERM_CHANNEL_ENTRY_BYTES,
+};
 use super::rom_bit::{BitDirHeader, BitTokenId};
 use super::rom_dcb::{self, DcbGpioEntry, DcbI2cEntry};
 use crate::gpu::registers::RegisterIo;
@@ -2638,6 +2640,14 @@ fn pwr_policy_rows(vb: &Vbios<'_>) -> Option<(usize, usize, usize, usize)> {
 pub struct PwrInputLimit {
     pub channel: u8,
     pub limit_mw: u32,
+    /// The PMU samples this channel. Otherwise it reads 0 or does not exist, and nothing watches the limit.
+    pub sampled: bool,
+}
+
+impl PwrInputLimit {
+    pub const fn is_set(&self) -> bool {
+        self.limit_mw != 0
+    }
 }
 
 /// [V] The GV100 ROMs have two of these limits. A fifth one is left out.
@@ -2655,13 +2665,20 @@ pub fn pwr_policy_input_limits(vb: &Vbios<'_>) -> PwrInputLimits {
     let Some((_, first, es, n)) = pwr_policy_rows(vb) else {
         return limits;
     };
+    // Without a mask the PMU gets no power tables.
+    let polled = pwr_devices(vb).and_then(|channels| pwr_channel_poll_mask(vb, &channels));
     let rows = (0..n).filter_map(|i| {
         let row = first + i * es;
         let ty = vb.b(row)?;
         let (_, limit_mw, _) = validate_tgp_limits(pwr_policy_limits_at(vb, row)?)?;
         let channel = vb.b(row + 1)?;
-        (pwr_policy_class(ty) == 4 && ty & 0x10 == 0 && limit_mw >= MIN_INPUT_LIMIT_MW)
-            .then_some(PwrInputLimit { channel, limit_mw })
+        (pwr_policy_class(ty) == 4 && ty & 0x10 == 0 && limit_mw >= MIN_INPUT_LIMIT_MW).then_some(
+            PwrInputLimit {
+                channel,
+                limit_mw,
+                sampled: polled.is_some_and(|mask| e32_contains(mask, channel)),
+            },
+        )
     });
     for (slot, row) in limits.iter_mut().zip(rows) {
         *slot = row;
@@ -3624,6 +3641,39 @@ fn volt_pwm_step_uv(
     (step > 0).then_some(step)
 }
 
+/// The `LOGIC` rail's row of the `VOLT_RAIL` table: (table version, HAL, row number, row).
+fn logic_rail<'a>(vb: &Vbios<'a>) -> Option<(u8, u8, u8, &'a [u8])> {
+    let (ver, hdr4, rails) = volt_table(vb, 0x68)?;
+    let hal = volt_rail_hal(ver, hdr4)?;
+    rails.enumerate().find_map(|(i, row)| {
+        (volt_domain_from_idx(hal, i as u8) == VOLT_DOMAIN_LOGIC)
+            .then_some((ver, hal, i as u8, row))
+    })
+}
+
+/// The equations the `LOGIC` rail's row names, from a version 1 table as `_nv000915rm` reads it
+/// (0x2a55a8..0x2a5677): one byte each, 0xff or a row too short for the byte = none. Version 2
+/// (`_nv000916rm`) has other fields and is on no GV100 ROM at hand: `None` (stock divergence SD-214).
+pub fn volt_rail_equations(vb: &Vbios<'_>) -> Option<VoltRailEquations> {
+    let (1, _, _, row) = logic_rail(vb)? else {
+        return None;
+    };
+    let byte = |at: usize| row.get(at).copied().unwrap_or(0xff);
+    let vfe = |at: usize| match byte(at) {
+        0xff => 0xffff,
+        index => u16::from(index),
+    };
+    Some(VoltRailEquations {
+        reliability: vfe(4),
+        alt_reliability: vfe(5),
+        over_voltage: vfe(6),
+        leakage: byte(7),
+        minimum: vfe(9),
+        margin: vfe(10),
+        dynamic: byte(11),
+    })
+}
+
 /// Parses read-only GV100 VBIOS VOLT 3.x (`BIT 'P'` v2 `VOLT_RAIL` `+0x68` and
 /// `VOLT_DEVICE` `+0x6c`) configuration for the `LOGIC` rail's default PWM device.
 ///
@@ -3635,12 +3685,8 @@ fn volt_pwm_step_uv(
 /// `sorted[0] == sorted[1]`, where `_nv060679rm` leaves `voltStepuV == 0`), or failed
 /// PWM device sanity checks (`_nv060676rm` / `_nv016580rm`).
 pub fn parse_volt_config(vb: &Vbios<'_>) -> Option<VbiosVoltConfig> {
-    let (rail_ver, rail_hdr4, rails) = volt_table(vb, 0x68)?;
-    let hal = volt_rail_hal(rail_ver, rail_hdr4)?;
-    let (logic_rail_idx, boot_uv) = rails.enumerate().find_map(|(i, rec)| {
-        (volt_domain_from_idx(hal, i as u8) == VOLT_DOMAIN_LOGIC)
-            .then(|| (i as u8, crate::le::idx::u32(rec, 0)))
-    })?;
+    let (_, hal, logic_rail_idx, rail) = logic_rail(vb)?;
+    let boot_uv = crate::le::idx::u32(rail, 0);
 
     let (_, _, devices) = volt_table(vb, 0x6c)?;
     let mut found: Option<VbiosVoltConfig> = None;

@@ -1157,6 +1157,27 @@ class AcpiPr3AndStockKmodsTests(unittest.TestCase):
                     vfio.publish_json(out, {"val": bad})
             self.assertEqual(list(p.iterdir()), [])
 
+    def test_publish_json_dir_fsync_failure_reports_already_published(self) -> None:
+        import errno
+        import stat
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            out = p / "report.json"
+            real_fsync = os.fsync
+
+            def fail_dir_fsync(fd: int) -> None:
+                if stat.S_ISDIR(os.fstat(fd).st_mode):
+                    raise OSError(errno.EIO, "disk sync failed")
+                real_fsync(fd)
+
+            with mock.patch.object(vfio.os, "fsync", fail_dir_fsync):
+                with self.assertRaises(OSError) as cm:
+                    vfio.publish_json(out, {"state": "passed", "passed": True})
+            self.assertEqual(cm.exception.errno, errno.EIO)
+            self.assertIn("already renamed into place", str(cm.exception))
+            self.assertIn("disk sync failed", str(cm.exception))
+            self.assertEqual(json.loads(out.read_text())["state"], "passed")
+
 
 # ---- decoding and executing the emitted AML -----------------------------------------------------
 #
@@ -2351,6 +2372,40 @@ class ValidateNvidiaGpuDeviceTests(unittest.TestCase):
                     )
                 mock_sh.assert_not_called()
 
+    def test_separately_grouped_audio_acquired_after_preflight_refuses_without_unbind(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sysfs = Path(td)
+            gpu_dir = self._mkdev(
+                sysfs, "0000:2b:00.0", "0x10de", "0x030000",
+                iommu_members=["0000:2b:00.0"],
+            )
+            aud_dir = self._mkdev(
+                sysfs, "0000:2b:00.1", "0x10de", "0x040300",
+                iommu_members=["0000:2b:00.1"],
+            )
+            vfio_dir = sysfs / "bus/pci/drivers/vfio-pci"
+            vfio_dir.mkdir(parents=True)
+            (vfio_dir / "bind").write_text("")
+            snd_dir = sysfs / "bus/pci/drivers/snd_hda_intel"
+            snd_dir.mkdir(parents=True)
+            calls: list[str] = []
+
+            def fake_sh(cmd: str, *a, **k):
+                calls.append(cmd)
+                if "vfio-pci/bind" in cmd and "0000:2b:00.0" in cmd:
+                    (gpu_dir / "driver").symlink_to(vfio_dir)
+                    # Host driver claims the separately grouped audio function after preflight.
+                    (aud_dir / "driver").symlink_to(snd_dir)
+
+            with mock.patch.object(vfio, "sh", side_effect=fake_sh):
+                with self.assertRaisesRegex(RuntimeError, "acquired after preflight"):
+                    vfio.ensure_all_vfio_bound(
+                        ["0000:2b:00.0"],
+                        sys_root=sysfs,
+                        audio_bdfs={"0000:2b:00.0": "0000:2b:00.1"},
+                    )
+            self.assertFalse(any("0000:2b:00.1" in c for c in calls), calls)
+
     def test_separately_grouped_audio_sharing_group_with_usb_sibling_refuses(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             sysfs = Path(td)
@@ -3171,10 +3226,14 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
 
     def test_a_wrong_expected_stock_version_refuses_before_any_lock_or_unbind(self) -> None:
-        rc, report, drivers, qemu_ran, steps = self._run(stock_module=True, extra_argv=("--driver", "stock", "--expect-stock-version", "999.0"))
-        self.assertNotEqual(rc, 0)
-        self.assertEqual((report["phase"], report["live_children"]), ("prepare", []), report)  # main() turns this into `refused`
-        self.assertNotIn(report["state"], ("passed", "failed"))
+        rc, report, drivers, qemu_ran, steps = self._run(
+            stock_module=True,
+            extra_argv=("--driver", "stock", "--expect-stock-version", "999.0"),
+            through_main=True,
+        )
+        self.assertEqual(rc, 2)
+        self.assertEqual((report["phase"], report["state"], report["live_children"]), ("prepare", "refused", []), report)
+        self.assertIn("expected 999.0", report["error"])
         self.assertFalse(qemu_ran)
         self.assertEqual(steps, [])                                        # nothing was unbound or bound
         self.assertEqual(drivers, {b: "nouveau" for b in self.BDFS})
@@ -3693,16 +3752,30 @@ class SignalPolicyTests(unittest.TestCase):
                 self.assertEqual(flag.signum, 15)
                 self.assertFalse(self._alive(int(pidf.read_text())))
 
+    def _track_popen(self):
+        procs: list[subprocess.Popen] = []
+        real_popen = vfio.subprocess.Popen
+        real_kill = real_popen.kill
+
+        def track(*a, **k):
+            proc = real_popen(*a, **k)
+            procs.append(proc)
+            return proc
+
+        self.addCleanup(lambda: [self._reap_proc(proc, real_kill) for proc in procs])
+        return real_popen, track
+
     def test_unreapable_child_is_reported_not_swallowed(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             p = Path(td)
             cmd, _pidf = self._stub(p, ignore_term=True)
             flag = vfio.SignalFlag()
             started = []
-            self.addCleanup(lambda: [self._reap(x) for x in started])  # also when an assertion fails or the runner raises
+            real_popen, track_popen = self._track_popen()
             with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.2), mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.2), \
-                    mock.patch.object(vfio.subprocess.Popen, "kill", lambda self_: None), \
-                    mock.patch.object(vfio.subprocess.Popen, "terminate", lambda self_: None):
+                    mock.patch.object(vfio.subprocess, "Popen", track_popen), \
+                    mock.patch.object(real_popen, "kill", lambda self_: None), \
+                    mock.patch.object(real_popen, "terminate", lambda self_: None):
                 with self.assertRaises(vfio.QemuStillRunning) as cm:  # replaces the Interrupted in flight
                     vfio.run_qemu_streaming(cmd, p / "l.log", 60, flag=flag,
                                             on_start=lambda _pid: (started.append(_pid), setattr(flag, "signum", 2)))
@@ -3753,11 +3826,12 @@ class SignalPolicyTests(unittest.TestCase):
             cmd, _pidf = self._stub(p, ignore_term=True)
             terms = []
             started = []
-            self.addCleanup(lambda: [self._reap(x) for x in started])  # also when an assertion fails or the runner raises
-            real_term = vfio.subprocess.Popen.terminate
+            real_popen, track_popen = self._track_popen()
+            real_term = real_popen.terminate
             with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.2), mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.2), \
-                    mock.patch.object(vfio.subprocess.Popen, "kill", lambda self_: None), \
-                    mock.patch.object(vfio.subprocess.Popen, "terminate", lambda self_: terms.append(real_term(self_))):
+                    mock.patch.object(vfio.subprocess, "Popen", track_popen), \
+                    mock.patch.object(real_popen, "kill", lambda self_: None), \
+                    mock.patch.object(real_popen, "terminate", lambda self_: terms.append(real_term(self_))):
                 def ready(_pid):  # the deadline is already past when this returns: TERM is sent to a child that ignores it
                     started.append(_pid)
                     for _ in range(200):
@@ -3769,6 +3843,15 @@ class SignalPolicyTests(unittest.TestCase):
                     vfio.run_qemu_streaming(cmd, p / "l.log", 0.3, on_start=ready)
             self.assertEqual(len(terms), 1)  # the timeout path's stop is the only one
             self.assertEqual(cm.exception.pid, started[0])
+
+    @staticmethod
+    def _reap_proc(proc: subprocess.Popen, real_kill) -> None:
+        try:
+            if proc.poll() is None:
+                real_kill(proc)
+            proc.wait(timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     @staticmethod
     def _reap(pid) -> None:
@@ -3912,6 +3995,8 @@ class SignalPolicyTests(unittest.TestCase):
                 self.assertGreaterEqual(len(kids), 2)
                 self.assertTrue(all(k["role"] == "host_step" and k["holds_lock"] for k in kids), kids)
                 self.assertTrue(Path(f"/proc/{made[0].pid}/fd/{lockish}").exists())  # the step holds the lock fd
+                self.assertTrue(made[0].stdout.closed)
+                self.assertTrue(made[0].stderr.closed)
             finally:
                 for pr in made:  # the test owns this process group: kill all of it, then reap
                     try:
@@ -4091,15 +4176,19 @@ class RunDirectoryDesignTests(unittest.TestCase):
             for b in ("0000:01:00.0", "0000:02:00.0"):
                 (root / "bus/pci/devices" / b).mkdir(parents=True)
             held = vfio.lock_pci("0000:02:00.0", root)  # another run holds the second device
-            before = len(os.listdir("/proc/self/fd"))
-            with self.assertRaises(ValueError):
-                vfio.lock_all(["0000:02:00.0", "0000:01:00.0", "0000:01:00.0"], root)
-            self.assertEqual(len(os.listdir("/proc/self/fd")), before)  # the first lock was closed again
-            os.close(held)
+            try:
+                before = len(os.listdir("/proc/self/fd"))
+                with self.assertRaises(ValueError):
+                    vfio.lock_all(["0000:02:00.0", "0000:01:00.0", "0000:01:00.0"], root)
+                self.assertEqual(len(os.listdir("/proc/self/fd")), before)  # the first lock was closed again
+            finally:
+                os.close(held)
             fds = vfio.lock_all(["0000:02:00.0", "0000:01:00.0", "0000:01:00.0"], root)
-            self.assertEqual(len(fds), 2)
-            for fd in fds:
-                os.close(fd)
+            try:
+                self.assertEqual(len(fds), 2)
+            finally:
+                for fd in fds:
+                    os.close(fd)
 
     def test_the_deadline_still_applies_after_the_serial_stream_closed(self) -> None:
         with tempfile.TemporaryDirectory() as td:

@@ -10359,8 +10359,34 @@ fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
         status::NOT_SUPPORTED
     );
     assert_eq!(nvml_ctrl::thermal_channel_status(42, &mut tchs), status::OK);
+    // The memory channel through the dispatch. A GV100 reports its own reading, and without one
+    // the channel leaves the reply's mask. A GP100 has no such channel, and a chip without a decoded
+    // VBIOS table reports the GPU temperature there. Neither looks at the GV100's reading.
+    const GV100: (u32, u32) = (0x1400_00a1, 0x1db4_10de);
+    const GP100: (u32, u32) = (0x1300_00a1, 0x15f8_10de);
+    const GP104: (u32, u32) = (0x1340_00a1, 0x1b80_10de);
+    for ((boot0, pci), reading, memory) in [
+        (GV100, None, None),
+        (GV100, Some(48), Some(48)),
+        (GV100, Some(40), Some(40)),
+        (GP100, Some(48), None),
+        (GP104, Some(48), Some(42)),
+    ] {
+        let mut gpu = Gp100Subdevice::with_chip(boot0, pci);
+        gpu.facts().temp_celsius = 42;
+        gpu.facts().hbm_celsius = reading;
+        let mut reply = std::vec![0u8; 1832];
+        reply[4..8].copy_from_slice(&0x1000_0001u32.to_le_bytes());
+        assert_eq!(gpu.control(0x2080_853b, &mut reply), 0);
+        let channel = |at: usize| (word(&reply, at), word(&reply, at + 4) >> 8);
+        let mask = 1 | u32::from(memory.is_some()) << 28;
+        assert_eq!(word(&reply, 4), mask, "{boot0:#x}");
+        assert_eq!(channel(0x28), (1, 42), "{boot0:#x}");
+        let expected = memory.map_or((0, 0), |celsius| (1, celsius));
+        assert_eq!(channel(0x648), expected, "{boot0:#x}");
+    }
 
-    // 3. thermal_system_execute_v2 leaves temp-read opcode unexecuted when temp_celsius == 0,
+    // 3. thermal_system_execute_v2 fails the temp-read opcode when temp_celsius == 0,
     //    and succeeds once a valid live reading arrives.
     let mut therm = [0u8; 1432];
     therm[0..4].copy_from_slice(&1u32.to_le_bytes());
@@ -10372,7 +10398,7 @@ fn failsafe_unknown_temperature_and_gp100_default_clocks_match_issue_141() {
         status::OK
     );
     assert_eq!(u32::from_le_bytes(therm[16..20].try_into().unwrap()), 0); // ok_count == 0
-    assert_eq!(u32::from_le_bytes(therm[28..32].try_into().unwrap()), 0); // executed == 0
+    assert_eq!(u32::from_le_bytes(therm[28..32].try_into().unwrap()), 1); // executed == 1
     assert_eq!(
         u32::from_le_bytes(therm[24..28].try_into().unwrap()),
         status::NOT_SUPPORTED.0
@@ -18930,9 +18956,13 @@ impl Gp100Subdevice {
 
     /// Runs one subdevice control; returns its RM status.
     fn control(&mut self, cmd: u32, params: &mut Vec<u8>) -> u32 {
+        self.control_on(self.subdevice, cmd, params)
+    }
+
+    fn control_on(&mut self, object: u32, cmd: u32, params: &mut Vec<u8>) -> u32 {
         let mut request = [0u8; 0x20];
         request[0..4].copy_from_slice(&self.client.to_le_bytes());
-        request[4..8].copy_from_slice(&self.subdevice.to_le_bytes());
+        request[4..8].copy_from_slice(&object.to_le_bytes());
         request[8..12].copy_from_slice(&cmd.to_le_bytes());
         request[16..24].copy_from_slice(&0x1000u64.to_le_bytes());
         request[24..28].copy_from_slice(&(params.len() as u32).to_le_bytes());
@@ -39840,4 +39870,94 @@ fn fabric_probe_info_writes_only_the_state() {
         expected[0] = 0;
         assert_eq!(params, expected, "{abi:?} {size}");
     }
+}
+
+/// `0x208f1105` on the diag object: stock's two answers (`_nv022589rm`, run offline: result 2 or 3, second word 0)
+/// where the InfoROM read decided on Pascal or GV100, and the fixed refusal everywhere else.
+#[test]
+fn inforom_checksum_validation_answers_only_what_the_read_decided() {
+    let leak = |checksums_ok| {
+        let mut ir = *gp100_test_inforom();
+        ir.checksums_ok = checksums_ok;
+        &*Box::leak(Box::new(ir))
+    };
+    // A Tesla P4, a V100, a GM107 and a GA102.
+    for (boot0, pci, read) in [
+        (0x1340_00a1, 0x1bb3_10de, true),
+        (0x1400_00a1, 0x1db5_10de, true),
+        (0x1170_00a2, 0x1380_10de, false),
+        (0x1720_00a1, 0x2204_10de, false),
+    ] {
+        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
+        let parent = sub.subdevice;
+        let (rc, diag) = alloc(&mut sub.node, &sub.who, parent, CLASS_SUBDEVICE_DIAG, &[]);
+        assert_eq!(rc, 0, "{pci:#x}");
+        for (ok, result) in [(Some(true), 2), (Some(false), 3), (None, 0)] {
+            sub.facts().gp100_inforom = Some(leak(ok));
+            let mut params = std::vec![0xaau8; 8];
+            let rc = sub.control_on(diag, 0x208f_1105, &mut params);
+            let want = match ok {
+                Some(_) if read => (0, std::vec![result, 0, 0, 0, 0, 0, 0, 0]),
+                _ => (0x56, std::vec![0xaa; 8]),
+            };
+            assert_eq!((rc, params), want, "{pci:#x} {ok:?}");
+            let short = sub.control_on(diag, 0x208f_1105, &mut std::vec![0; 4]);
+            assert_ne!(short, 0, "{pci:#x} {ok:?}");
+        }
+    }
+}
+
+#[test]
+fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
+    use crate::gpu::gsp_clk_offset::{parse_prog_domains, CONTROL_BYTES, GET_INFO_BYTES};
+    use crate::rmapi::ctrl_ext4::{CMD_CLK_9029, CMD_CLK_9030};
+
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    let mut info = std::vec![0xa5; GET_INFO_BYTES];
+    assert_eq!(sub.control(CMD_CLK_9029, &mut info), status::OK.0);
+    assert_eq!(&info[..4], &[0xff, 0xa5, 0xa5, 0xa5]);
+    let domains = parse_prog_domains(&info).unwrap();
+    assert_eq!(domains.prog_mask, 3);
+    for (index, range) in [domains.gpc, domains.mclk].into_iter().enumerate() {
+        let range = range.unwrap();
+        assert_eq!(range.index as usize, index);
+        assert_eq!((range.min_khz, range.max_khz), (0, 0));
+        let base = 8 + index * 28;
+        assert_eq!(&info[base..base + 2], &[1, 1]);
+        assert_eq!(word(&info, base + 8), [1, 4][index]);
+        assert_eq!(&info[base + 2..base + 4], &[0xa5; 2]);
+        assert_eq!(&info[base + 12..base + 16], &[0xa5; 4]);
+        assert_eq!(&info[base + 24..base + 28], &[0xff, 0xff, 0xa5, 0xa5]);
+    }
+    assert!(info[64..].iter().all(|&byte| byte == 0xa5));
+
+    for mask in [0, 1, 2, 3] {
+        let mut control = std::vec![0xa5; CONTROL_BYTES];
+        control[4..8].copy_from_slice(&u32::to_le_bytes(mask));
+        assert_eq!(sub.control(CMD_CLK_9030, &mut control), status::OK.0);
+        assert_eq!(&control[..4], &[0xff, 0xa5, 0xa5, 0xa5]);
+        assert_eq!(word(&control, 4), mask);
+        for index in 0..2 {
+            let base = 8 + index * 48;
+            let mut expected = [0xa5; 48];
+            if mask & (1 << index) != 0 {
+                expected[..2].fill(1);
+                expected[4..12].fill(0);
+            }
+            assert_eq!(&control[base..base + 48], &expected);
+        }
+        assert!(control[104..].iter().all(|&byte| byte == 0xa5));
+    }
+
+    let mut invalid = std::vec![0; CONTROL_BYTES];
+    invalid[4..8].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(
+        sub.control(CMD_CLK_9030, &mut invalid),
+        status::INVALID_DATA.0
+    );
+    let mut other = Gp100Subdevice::new();
+    assert_eq!(
+        other.control(CMD_CLK_9029, &mut info),
+        status::INVALID_STATE.0
+    );
 }

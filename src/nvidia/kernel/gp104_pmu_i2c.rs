@@ -23,7 +23,7 @@ use nv_rs_core::{
         firmware_pack::Pack,
         firmware_unpack::{self, Limits, Workspace},
         gp106_acr, gp106_acr_verify, gp106_sec2_boot, gp106_sec2_control, gp106_sec2_inputs,
-        gp106_sec2_run, gp106_upload, gp106_wpr, nvdec_hs_run as flcn, pmu_bar2,
+        gp106_sec2_run, gp106_upload, gp106_wpr, gr_level, nvdec_hs_run as flcn, pmu_bar2,
         pmu_events, pmu_fbq,
         pmu_i2c::{self, CarveLayout, PMU_PT_PAGES, WPR_BYTES},
         pmu_irq_service, pmu_level, pmu_ls_start, pmu_unload,
@@ -436,8 +436,11 @@ impl pmu_ls_start::Io for PmuIo<'_> {
         let domain = pmu_level::clock_domain_13_classified(&mut regs, false, false)?;
         Ok(clock_frequency_from_domain(domain))
     }
+    /// Bit 2 of the PMU argument flags: the display is not fused off (`_nv051947rm`,
+    /// `_nv028946rm`). The PMU stops before `INIT` when the flag and the fuse differ.
+    /// Jtag+108 is 1 for chip HAL 0x20 (`_nv006537rm`).
     fn fuse_slot_150(&mut self) -> Result<(NvStatus, bool), NvStatus> {
-        Ok((NvStatus::OK, false))
+        pmu_level::fuse_slot_150(self, false, false, true)
     }
     fn state_dump(&mut self) -> Result<(), NvStatus> {
         Ok(())
@@ -599,6 +602,13 @@ impl RegisterIo for PmuIo<'_> {
         self.guard
             .write(offset, value)
             .map_err(|_| NvStatus(0xffff))
+    }
+}
+
+impl gr_level::FuseDiagnostics for PmuIo<'_> {
+    /// Stock only logs an assertion here (`_nv029045rm`).
+    fn jtag_asserted(&mut self) -> Result<(), NvStatus> {
+        Ok(())
     }
 }
 
@@ -1006,8 +1016,7 @@ pub(crate) fn unload_owned_wpr1_with_pack(
 }
 
 fn pmu_stop_observation(cpuctl: Result<u32, i32>, reset: Result<u32, i32>) -> bool {
-    let halted =
-        cpuctl.is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & flcn::CPUCTL_HALTED != 0);
+    let halted = cpuctl.is_ok_and(flcn::cpuctl_is_halted);
     let held_in_reset =
         reset.is_ok_and(|w| w != u32::MAX && w >> 20 != 0xbad && w & 1 != 0);
     halted || held_in_reset
@@ -2535,6 +2544,7 @@ mod tests {
             fn fixture_gp104_mmu_pdb_lo_value() -> u32;
             fn fixture_gp104_mmu_pdb_hi_value() -> u32;
             fn fixture_gp104_sec2_irq_value() -> u32;
+            fn fixture_gp104_set_display_fuse(word: u32);
         }
 
         static LOCK_HELD: AtomicBool = AtomicBool::new(false);
@@ -5184,6 +5194,60 @@ mod tests {
                 fixture_pci_remove(pci);
                 assert_eq!(fixture_pci_close(pci), 0);
                 assert_eq!(fixture_module_pins(), 0);
+                fixture_gp104_disable();
+            }
+        }
+
+        /// Stock `_nv028946rm` answers true when bit 0 of 0x21c04 is clear.
+        #[test]
+        fn pmu_argument_flag_follows_the_display_fuse() {
+            let mut storage = core::mem::MaybeUninit::uninit();
+            let info = gp104_probe_info();
+            let layout = CarveLayout::from_vram(Some(8u64 << 30), 8u64 << 30, &[], &[]).unwrap();
+            // SAFETY: serialized host test fixture manipulating thread-safe C mock globals and heap-allocated mock `KernelGpu` storage.
+            unsafe {
+                LOCK_HELD.store(false, AtomicOrdering::Release);
+                FAIL_NEXT_LOCK.store(false, AtomicOrdering::Release);
+                FAIL_SECOND_LOCK.store(false, AtomicOrdering::Release);
+                fixture_gp104_enable(info.boot0, 0x2, 0x100, true);
+                let pci = fixture_pci_create();
+                let gpu = storage.as_mut_ptr();
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(test_destroy),
+                        Some(test_retry),
+                        Some(test_lock),
+                        Some(test_unlock),
+                    ),
+                    0
+                );
+                let lease = GpuLease::acquire_pinned(gpu).unwrap();
+                {
+                    let mut guard = lease.lock_register_io().unwrap();
+                    let mut win = pramin::Window::new();
+                    let mut cmd_buf = [0u8; 4];
+                    let mut io = PmuIo {
+                        guard: &mut guard,
+                        win: &mut win,
+                        layout: &layout,
+                        cmd_buf: &mut cmd_buf,
+                    };
+                    for (word, display) in [(0, true), (1, false)] {
+                        fixture_gp104_set_display_fuse(word);
+                        assert_eq!(
+                            pmu_ls_start::Io::fuse_slot_150(&mut io),
+                            Ok((NvStatus::OK, display))
+                        );
+                    }
+                }
+                drop(lease);
+                nv_rs_gpu_release_driver(gpu);
+                fixture_pci_remove(pci);
+                assert_eq!(fixture_pci_close(pci), 0);
                 fixture_gp104_disable();
             }
         }

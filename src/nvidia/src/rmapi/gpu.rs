@@ -3126,6 +3126,8 @@ pub struct GpuFacts {
     /// GPU core temperature in whole degrees Celsius, 0 when unknown
     /// (`thermal_power::die_temperature_celsius`).
     pub temp_celsius: i32,
+    /// Temperature of the hottest HBM2 stack of a GV100, `None` when unknown (`hbm_temperature`).
+    pub hbm_celsius: Option<u8>,
     /// `gpu+0x915` (GPU initialized / attached on hardware, used by `0x208001b2` `_nv057839rm`).
     pub gpu_initialized: bool,
     /// Hardware SHA-1 GPU UUID computed from `0x2125c..0x21274` + `0x0` + `0xa00` (`_nv048788rm`)
@@ -3582,6 +3584,7 @@ impl GpuFacts {
             // 0 = unknown until a valid live hardware thermal reading arrives (#141 fail-safe:
             // never report a synthetic healthy temperature to chassis fan daemons).
             temp_celsius: 0,
+            hbm_celsius: None,
             gpu_initialized: false,
             uuid: [0; 16],
             gpu_name: [0; 64],
@@ -4833,11 +4836,18 @@ fn gp100_doubled_clock_khz(gpu: &GpuFacts, domain: u32) -> Option<u32> {
     Some(crate::gpu::gp100_clock_domains::doubled(live_khz))
 }
 
+/// The two fields `deviceCtrlCmdGpuGetVirtualizationMode_IMPL` stores (620.85.02 `device_ctrl.c:220-280`): `isGridBuild`
+/// (+4, `os_is_grid_supported()`) and `virtualizationMode` (+0). The padding at +5..+8 keeps the caller's bytes: stock
+/// copies the whole block in and back out.
+pub fn put_virtualization_mode(params: &mut [u8], mode: u32, grid_supported: bool) {
+    params[4] = u8::from(grid_supported);
+    put(params, 0, mode);
+}
+
 /// 0x800289 `NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE` (8 bytes): mode word and the GRID
 /// byte; the three bytes after it are not written. Modes 3 and 4 need a vGPU hypervisor
 /// host, which Linux bare metal is not (`os_is_vgx_hyper` is false).
 pub fn virtualization_mode(system: &SystemProps, gpu: &GpuProps, params: &mut [u8]) -> NvStatus {
-    params[4] = u8::from(system.grid_supported);
     let mode = if gpu.is_virtual {
         2
     } else if gpu.passthru {
@@ -4845,7 +4855,7 @@ pub fn virtualization_mode(system: &SystemProps, gpu: &GpuProps, params: &mut [u
     } else {
         0
     };
-    put(params, 0, mode);
+    put_virtualization_mode(params, mode, system.grid_supported);
     status::OK
 }
 
@@ -7860,6 +7870,18 @@ pub struct Shortfall {
     pub bytes: u64,
 }
 
+/// How a request for video memory waits for a scrub.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrubWait {
+    /// Before it returns.
+    #[default]
+    Inside,
+    /// Not at all: it fails and leaves `Owed`. The caller waits, then sends the request again.
+    Outside,
+    /// The scrub that such a request needs.
+    Owed { gpu: u32, seq: u32 },
+}
+
 /// Memory between [`GpuClasses::move_mapped`] or [`GpuClasses::return_mapped`] and [`GpuClasses::finish_mapped`].
 #[derive(Clone, Copy, Debug)]
 pub struct MappedMove {
@@ -7905,6 +7927,8 @@ pub struct GpuClasses<const N: usize, A: RmAlloc = DefaultAlloc> {
     /// A video memory request that does not fit fails and is noted in `shortfall`, instead of getting system memory.
     pub hold_spill: bool,
     pub shortfall: Option<Shortfall>,
+    /// For class 0x40. The driver's own grants always wait inside.
+    pub scrub_wait: ScrubWait,
     entries: Slab<Entry, N, A>,
     /// O(1) chained hash index over `entries` keyed by `(client, handle)`.
     entry_index: HandleIndex<A>,
@@ -8074,6 +8098,7 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             stopped_spaces: Slab::new(),
             hold_spill: false,
             shortfall: None,
+            scrub_wait: ScrubWait::Inside,
             entries: Slab::new(),
             entry_index: HandleIndex::new(),
             device_by_client_index: HandleIndex::new(),
@@ -11998,8 +12023,6 @@ pub struct Bound<'a, const N: usize, A: RmAlloc = DefaultAlloc> {
 /// [`channel::RECOVERY_ZERO_BYTES`] of pending spans per call and holds the gpu until
 /// the last one, then re-arms; this call still returns the alloc error (stock step 17).
 /// An unclean client holds the gpu and returns `INSUFFICIENT_RESOURCES`.
-#[allow(clippy::too_many_arguments)]
-#[inline(never)]
 pub fn grant_client_video_for_geom<A: RmAlloc>(
     memory: &mut memory::Table<A>,
     engine: &mut dyn Engine,
@@ -12008,6 +12031,31 @@ pub fn grant_client_video_for_geom<A: RmAlloc>(
     region: &memory::VideoRegion,
     turing_plus: bool,
     geom: memory::PageGeometry,
+) -> Result<memory::ScrubGrant, NvStatus> {
+    grant_video(
+        memory,
+        engine,
+        gpu_id,
+        block,
+        region,
+        turing_plus,
+        geom,
+        &mut ScrubWait::Inside,
+    )
+}
+
+/// [`grant_client_video_for_geom`] with a choice of where to wait for a scrub.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(super) fn grant_video<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu_id: u32,
+    block: &mut [u8],
+    region: &memory::VideoRegion,
+    turing_plus: bool,
+    geom: memory::PageGeometry,
+    scrub_wait: &mut ScrubWait,
 ) -> Result<memory::ScrubGrant, NvStatus> {
     // Dynamic BAR1 (#1272): retire what the hardware now allows, free the spans whose
     // pin is gone, then keep every placement below off the VRAM still pinned.
@@ -12040,6 +12088,10 @@ pub fn grant_client_video_for_geom<A: RmAlloc>(
                     None
                 }
             },
+            Some(seq) if *scrub_wait == ScrubWait::Outside => {
+                *scrub_wait = ScrubWait::Owed { gpu: gpu_id, seq };
+                None
+            }
             Some(seq) => (engine.video_scrub_wait(gpu_id, seq) == status::OK).then_some(seq),
         },
     ) {
@@ -12527,7 +12579,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         // Bound synchronous CE work to one victim and one allocator retry per request.
         let mut retry = eviction;
         let result = loop {
-            let result = grant_client_video_for_geom(
+            let result = grant_video(
                 &mut self.classes.memory,
                 self.engine,
                 gpu_id,
@@ -12535,6 +12587,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 &region,
                 turing_plus,
                 geom,
+                &mut self.classes.scrub_wait,
             );
             if retry
                 && matches!(result, Err(status::NO_MEMORY))
@@ -16053,6 +16106,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gp100() => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_gp100(gpu.temp_celsius, params)
             }
+            CMD_THERMAL_CHANNEL_GET_STATUS if gpu.is_gv100() => {
+                crate::rmapi::nvml_ctrl::thermal_channel_status_gv100(
+                    gpu.temp_celsius,
+                    gpu.hbm_celsius,
+                    params,
+                )
+            }
             CMD_THERMAL_CHANNEL_GET_STATUS => {
                 crate::rmapi::nvml_ctrl::thermal_channel_status_for_gpu(gpu, params)
             }
@@ -16093,6 +16153,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CMD_PERF_GET_PSTATES20_BOOST => crate::rmapi::nvml_ctrl::perf_pstates20_boost(params),
+            ctrl_ext4::CMD_CLK_9029 if gpu.is_gv100() && gpu.is_physical() => {
+                crate::gpu::gsp_clk_offset::gv100_clk_domains_info(params)
+            }
+            ctrl_ext4::CMD_CLK_9030 if gpu.is_gv100() && gpu.is_physical() => {
+                crate::gpu::gsp_clk_offset::gv100_clk_domains_control(params)
+            }
             // GP100 (recorded board): NVIDIA's clock units (`gp100_clock_domains::units_info`),
             // which NVML reads on the way to `-ac` and for the supported clocks; nothing is
             // sampled from them.
@@ -18316,6 +18382,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     params,
                     ctrl_ext::lpwr_a709_value(architecture, implementation),
                 )
+            }
+            // `_nv022589rm` -> `_nv037399rm` (`0x208f1105`, 8 bytes): word 0 is 2 for a sound InfoROM and 3 for a
+            // damaged one, word 1 is 0. Unknown keeps the fixed refusal (stock divergence SD-207).
+            ctrl_ext8::CMD_DIAG_1105
+                if params.len() >= 8
+                    && gpu
+                        .flash_inforom()
+                        .is_some_and(|ir| ir.checksums_ok.is_some()) =>
+            {
+                let ok = gpu.flash_inforom().and_then(|ir| ir.checksums_ok) == Some(true);
+                put(params, 0, if ok { 2 } else { 3 });
+                put(params, 4, 0);
+                status::OK
             }
             _ => super::dispatch_extended(method_id, params).unwrap_or(status::NOT_SUPPORTED),
         }

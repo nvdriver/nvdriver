@@ -129,6 +129,7 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_gl_vk_probe_egl_device.py
 	cd $(ROOT) && python3 tests/vm/test_gpu_load_gate.py
 	cd $(ROOT) && python3 tests/vm/test_gsp_620_oracle.py
+	cd $(ROOT) && python3 tests/vm/test_guest_module_build.py
 	cd $(ROOT) && python3 tests/vm/test_initramfs_build.py
 	cd $(ROOT) && python3 tests/vm/test_modeset_0x40_nvos02_flags.py
 	cd $(ROOT) && python3 tests/vm/test_modeset_c67d_bounds.py
@@ -148,6 +149,9 @@ check:
 	cd $(ROOT) && python3 tests/vm/test_vram_scatter_granularity.py
 	cd $(ROOT) && python3 tests/vm/test_vulkan_selection.py
 	cd $(ROOT) && python3 tests/test_llama_cpp_load.py
+	cd $(ROOT) && python3 tests/test_native_codegen_report.py
+	cd $(ROOT) && python3 tests/test_native_shader_receipt.py
+	cd $(ROOT) && python3 tests/test_oracle_coverage.py
 	cd $(ROOT) && python3 tests/test_pytorch_training_perf.py
 	cd $(ROOT) && python3 -m unittest discover -s tests/gpu-bench
 	cd $(ROOT) && python3 tests/p106/p106_inventory.py --self-test
@@ -218,6 +222,7 @@ check-maintainer:
 	cd $(ROOT) && NV_RS_PMU_LS_START_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-ls-start.txt NV_RS_B3_BAR0_TRANSCRIPT=$(ROOT)/target/trace/b3-bar0.txt $(CARGO) test -p nv-rs-core --lib pmu_ls_start -- --include-ignored
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_fbq_binary.py
 	cd $(ROOT) && NV_RS_PMU_FBQ_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-fbq.txt NV_RS_B3_BAR0_TRANSCRIPT=$(ROOT)/target/trace/b3-bar0.txt $(CARGO) test -p nv-rs-core --lib pmu_fbq -- --include-ignored
+	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_sample_rings_binary.py --check
 	cd $(ROOT) && $(REA_PYTHON) tools/check_gpu_pmu_service_binary.py
 	cd $(ROOT) && NV_RS_PMU_SERVICE_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-service.txt $(CARGO) test -p nv-rs-core --lib gpu::pmu_events:: -- --include-ignored
 	cd $(ROOT) && NV_RS_PMU_SERVICE_ORACLE=$(ROOT)/target/gpu-stage/original-pmu-service.txt $(CARGO) test -p nv-rs-core --lib gpu::pmu_irq_service:: -- --include-ignored
