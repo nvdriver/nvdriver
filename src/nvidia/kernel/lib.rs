@@ -488,6 +488,22 @@ pub extern "C" fn nv_rs_ga10x_nvpcf_event() {
     }
 }
 
+/// Reads the GSP-RM LibOS log stream of a GA10x+ GPU for debugfs (`gsp_log_adapter.c`).
+/// After GSP-RM teardown the retained host mirrors are served until the GPU is removed or a new boot is attempted.
+/// Caller must hold `nv_rs_rmapi_node_lock`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_ga10x_gsp_log_read(gpu_id: u32, off: u64, dst: *mut u8, len: usize) -> isize {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        ga10x::gsp_log_read(gpu_id, off, dst, len)
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, off, dst, len);
+        -19
+    }
+}
+
 /// Applies AC/battery power-source state (`0x2080_205b`) on an active GA10x+ GPU.
 /// Caller must hold `nv_rs_rmapi_node_lock`.
 #[unsafe(no_mangle)]

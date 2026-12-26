@@ -24,6 +24,7 @@
 #include "sriov_reveal.h"
 #include "gpu_owner.h"
 #include "rmapi_node.h"
+#include "gsp_log_adapter.h"
 #include "hwmon_adapter.h"
 #include "acpi_power_adapter.h"
 #include "modeset_iface_exports.h"
@@ -278,6 +279,7 @@ static int nv_rs_probe(struct pci_dev *pdev, const struct pci_device_id *id)
     }
     if (nv_rs_hwmon_register(pdev) < 0)
         dev_warn(&pdev->dev, "failed to register /sys/class/hwmon sensor node\n");
+    nv_rs_gsp_log_register(pdev, nv_rs_pdev_gpu_id(pdev));
     dev_info(&pdev->dev,
              nv_rs_runtime_engines()
                  ? "Rust PCI/DMA preparation complete; runtime engines armed for first open\n"
@@ -397,6 +399,7 @@ static void nv_rs_remove(struct pci_dev *pdev)
     nv_rs_open_trace("remove-enter");
     nv_rs_acpi_power_unregister(pdev);
     nv_rs_hwmon_unregister(pdev);
+    nv_rs_gsp_log_unregister(pdev);
     /* Block new diagnostic /dev/nvidia-rs-<bdf> opens and join any in-flight
      * diagnostic open before tearing down RMAPI/GA10x state so a diagnostic
      * open in BOOTING cannot publish ACTIVE via LeaveActive after ga10x::end. */
