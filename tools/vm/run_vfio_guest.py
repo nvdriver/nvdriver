@@ -2522,6 +2522,33 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
+def resolve_guest_kernel(
+    kver: str,
+    *,
+    staged: Optional[Path] = None,
+    boot_dir: Path = Path("/boot"),
+    usr_modules: Path = Path("/usr/lib/modules"),
+    lib_modules: Path = Path("/lib/modules"),
+) -> Path:
+    """Locate the host kernel image to copy into the guest workspace.
+
+    Prefers an already-staged `target/vm/vmlinuz`, then `/boot/vmlinuz-<kver>`, then
+    `/usr/lib/modules/<kver>/vmlinuz` and `/lib/modules/<kver>/vmlinuz` (distros such as
+    Arch/Fedora/UKI hosts that keep the kernel under the modules tree). Falls back to
+    `/boot/vmlinuz-<kver>` when none exists so the copy step reports the expected path.
+    """
+    candidates = (
+        staged if staged is not None else ROOT / "target/vm/vmlinuz",
+        boot_dir / f"vmlinuz-{kver}",
+        usr_modules / kver / "vmlinuz",
+        lib_modules / kver / "vmlinuz",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return boot_dir / f"vmlinuz-{kver}"
+
+
 def build_initramfs(
     guest_cmd: str,
     extra_modparams: str,
@@ -2581,7 +2608,7 @@ def build_initramfs(
             if kind not in ("builtin", "missing") and src is not None:
                 stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
 
-    shutil.copyfile(f"/boot/vmlinuz-{kver}", vmlinuz_path)
+    shutil.copyfile(resolve_guest_kernel(kver), vmlinuz_path)
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
     stock = stage_stock_modules(stock_kmods_dir, kver, fs / "kmods/stock", require_uvm) if driver == "stock" else None

@@ -710,6 +710,68 @@ class BuildQemuCmdTests(unittest.TestCase):
             r = subprocess.run(["sh", "-n", str(p / "init")], capture_output=True, text=True, timeout=30)
             self.assertEqual((r.returncode, r.stderr), (0, ""), driver)
 
+    def test_resolve_guest_kernel_prefers_staged_then_boot_then_modules_tree(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kver = "6.12.0-test"
+            staged = root / "target/vm/vmlinuz"
+            boot_dir = root / "boot"
+            usr_mod = root / "usr/lib/modules"
+            lib_mod = root / "lib/modules"
+
+            # Nothing present: falls back to /boot/vmlinuz-<kver> so copyfile reports it.
+            self.assertEqual(
+                vfio.resolve_guest_kernel(kver, staged=staged, boot_dir=boot_dir, usr_modules=usr_mod, lib_modules=lib_mod),
+                boot_dir / f"vmlinuz-{kver}",
+            )
+
+            # /lib/modules/<kver>/vmlinuz is picked when earlier candidates are absent.
+            (lib_mod / kver).mkdir(parents=True)
+            (lib_mod / kver / "vmlinuz").write_bytes(b"libmod")
+            self.assertEqual(
+                vfio.resolve_guest_kernel(kver, staged=staged, boot_dir=boot_dir, usr_modules=usr_mod, lib_modules=lib_mod),
+                lib_mod / kver / "vmlinuz",
+            )
+
+            # /usr/lib/modules/<kver>/vmlinuz beats /lib/modules/<kver>/vmlinuz.
+            (usr_mod / kver).mkdir(parents=True)
+            (usr_mod / kver / "vmlinuz").write_bytes(b"usrmod")
+            self.assertEqual(
+                vfio.resolve_guest_kernel(kver, staged=staged, boot_dir=boot_dir, usr_modules=usr_mod, lib_modules=lib_mod),
+                usr_mod / kver / "vmlinuz",
+            )
+
+            # /boot/vmlinuz-<kver> beats modules-tree vmlinuz.
+            boot_dir.mkdir(parents=True)
+            (boot_dir / f"vmlinuz-{kver}").write_bytes(b"boot")
+            self.assertEqual(
+                vfio.resolve_guest_kernel(kver, staged=staged, boot_dir=boot_dir, usr_modules=usr_mod, lib_modules=lib_mod),
+                boot_dir / f"vmlinuz-{kver}",
+            )
+
+            # Staged target/vm/vmlinuz wins over /boot/vmlinuz-<kver>.
+            staged.parent.mkdir(parents=True)
+            staged.write_bytes(b"staged")
+            self.assertEqual(
+                vfio.resolve_guest_kernel(kver, staged=staged, boot_dir=boot_dir, usr_modules=usr_mod, lib_modules=lib_mod),
+                staged,
+            )
+
+            # build_initramfs copies the staged kernel from ROOT/target/vm/vmlinuz.
+            work = root / "work"
+            work.mkdir()
+            ko = root / "nvidia_rs.ko"
+            ko.write_bytes(b"KO")
+            copied: list[tuple[Path, Path]] = []
+            with mock.patch.object(vfio, "ROOT", root), mock.patch.object(vfio, "sh"), \
+                    mock.patch.object(vfio, "stage_busybox"), \
+                    mock.patch.object(vfio.shutil, "copy2"), \
+                    mock.patch.object(vfio.shutil, "copyfile", side_effect=lambda s, d: copied.append((Path(s), Path(d)))), \
+                    mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
+                    mock.patch.object(vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)):
+                vfio.build_initramfs("true", "", "rust", work, work / "i.gz", work / "vmlinuz", rust_ko=ko)
+            self.assertIn((staged, work / "vmlinuz"), copied)
+
     def test_explicit_cpu_wins(self) -> None:
         cmd = self._cmd(["0000:01:00.0"], cpu="host,host-phys-bits=on")
         self.assertEqual(cmd[cmd.index("-cpu") + 1], "host,host-phys-bits=on")
