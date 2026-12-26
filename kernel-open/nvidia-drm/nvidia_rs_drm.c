@@ -4441,7 +4441,13 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
 		return -EINVAL;
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
-		if (!nv_rs_pitch_aligned_64b(new_state->fb->pitches[0]))
+		u32 pitch = new_state->fb->pitches[0];
+
+		/* R580 ValidateSurfaceSize checks the byte pitch against
+		 * maxWidthInBytes. SET_PLANAR_STORAGE.PITCH has 13 bits
+		 * in units of 64 bytes, including block-linear GOBs. */
+		if (!nv_rs_pitch_aligned_64b(pitch) ||
+		    (nv_rs_has_window(to_nv_drm_dev(plane->dev)) && pitch > (0x1fffU << 6)))
 			return -EINVAL;
 		if (((new_state->src_x | new_state->src_y |
 		      new_state->src_w | new_state->src_h) & 0xffffU) != 0U)
