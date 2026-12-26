@@ -282,15 +282,15 @@ pub const INTERNAL_PARAMS_BYTES: usize = 16;
 pub fn init_params(init: bool, phys_addr: u64) -> [u8; INTERNAL_PARAMS_BYTES] {
     let mut p = [0u8; INTERNAL_PARAMS_BYTES];
     p[0] = u8::from(init);
-    p[8..16].copy_from_slice(&phys_addr.to_le_bytes());
+    crate::le::idx::put_u64(&mut p, 8, phys_addr);
     p
 }
 
 /// `NV2080_CTRL_INTERNAL_USER_SHARED_DATA_SET_DATA_POLL_PARAMS`: `polledDataMask` at 0, `pollIntervalMs` at 8.
 pub fn set_data_poll_params(req: PollRequest) -> [u8; INTERNAL_PARAMS_BYTES] {
     let mut p = [0u8; INTERNAL_PARAMS_BYTES];
-    p[0..8].copy_from_slice(&req.mask.to_le_bytes());
-    p[8..12].copy_from_slice(&req.interval_ms.to_le_bytes());
+    crate::le::idx::put_u64(&mut p, 0, req.mask);
+    crate::le::idx::put_u32(&mut p, 8, req.interval_ms);
     p
 }
 

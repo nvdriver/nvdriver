@@ -925,7 +925,7 @@ pub fn dispatch(cmd: u32, params: &mut [u8]) -> Option<NvStatus> {
                     if lce >= GV100_LCE_PCE_MASK.len() {
                         status::NOT_SUPPORTED
                     } else {
-                        params[4..8].copy_from_slice(&GV100_LCE_PCE_MASK[lce].to_le_bytes());
+                        crate::le::idx::put_u32(params, 4, GV100_LCE_PCE_MASK[lce]);
                         status::OK
                     }
                 }

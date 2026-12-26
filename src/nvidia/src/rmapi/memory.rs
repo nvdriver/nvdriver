@@ -149,10 +149,10 @@ fn quad(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 fn put(bytes: &mut [u8], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(bytes, offset, value);
 }
 fn put_quad(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u64(bytes, offset, value);
 }
 
 /// The fields of `NV_MEMORY_ALLOCATION_PARAMS` the constructors read or write. The other

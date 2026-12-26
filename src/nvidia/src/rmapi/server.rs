@@ -2253,7 +2253,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             gpus_overflow: false,
         });
         if params.len() >= 4 {
-            params[..4].copy_from_slice(&handle.to_le_bytes());
+            crate::le::idx::put_u32(params, 0, handle);
         }
         status::OK
     }
@@ -3601,7 +3601,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
                 if params.len() < 4 {
                     return status::INVALID_PARAM_STRUCT;
                 }
-                params[0..4].copy_from_slice(&0u32.to_le_bytes());
+                crate::le::idx::put_u32(params, 0, 0);
                 status::OK
             }
             client::CMD_PRIVILEGED_STATUS => self.privileged_status(caller, request.client, params),

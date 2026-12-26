@@ -1640,7 +1640,7 @@ pub fn gpu_part_number_with_sku(
     }
     zero_slice(params);
     put(params, 0x00, u32::from(device_id));
-    params[0x04..0x08].copy_from_slice(&chip_sku);
+    crate::le::idx::copy(&mut params[0x04..0x08], &chip_sku);
     put(params, 0x08, revision >> 4 & 0xf); // major, 0xa prints as "A"
     put(params, 0x0c, revision & 0xf); // minor
     status::OK

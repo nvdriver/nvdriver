@@ -199,8 +199,7 @@ impl ControlCache {
         }
         for entry in 0..count {
             let index = word(params, 4 + 8 * entry) as usize;
-            params[8 + 8 * entry..12 + 8 * entry]
-                .copy_from_slice(&table.value[index].to_le_bytes());
+            crate::le::idx::put_u32(params, 8 + 8 * entry, table.value[index]);
         }
         true
     }
