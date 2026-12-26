@@ -63,6 +63,16 @@ Regenerate the index with `python3 tools/benchmark_results_table.py`.
 Independent installs on real hardware: environment, measurements, and the rough edges hit
 along the way. Host identifiers redacted.
 
+## GeForce RTX 3070 (GA104, `10de:2484`, 8 GiB), VFIO guest, Ubuntu kernel 7.0.0-48 (`580.196.07` GSP-RM, bare `master` `b7d1ad33` and #1964) — [full report](FIELD-REPORT-rtx-3070-ga104-vfio.md)
+
+nvdriver and the stock open modules 580.196.07 ran one after the other in the same VM. Compute is at parity: a bit-exact GEMM
+stress run gives 41.02 TFLOPS on nvdriver and 41.13 on stock, llama.cpp prompt and generation speeds match within 0.3 %, and
+`ga10x_cuda_smoke.py` passes 7 of 7 on both. Stage 2 display drives a DisplayPort monitor at 2560x1440 up to 144 Hz (hotplug,
+EDID, HBR2 link training, `modetest`, block-linear GBM scanout, `kmscube`). On master, GPU-rendered LINEAR GBM surfaces are
+accepted but show black where stock returns `-EINVAL`; #1964 fixes that. On #1964 a Sway session passes login, resolution and
+8/10-bit changes, and unload. Open on both builds: DP link training refused after a guest reboot, a client stall after a VT
+switch, and `nvidia_rs` staying referenced after the display modules unload.
+
 ## GeForce RTX 5070 Ti (GB203, `10de:2c05`, 16 GiB), Nobara — [full report](FIELD-REPORT-gb203-5070ti.md)
 
 GSP-RM booted on December 10. A later clean-state run completed NVML queries
