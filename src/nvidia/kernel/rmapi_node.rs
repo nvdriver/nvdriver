@@ -4941,6 +4941,8 @@ unsafe fn apply_live_inforom_retired_pages(
     try_gp100_block_fs: bool,
 ) -> Result<(), i32> {
     let scratch = unsafe { &mut *ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH) };
+    let prom_confirmed_no_inforom = scratch.prom_scan_ok && !scratch.info.valid;
+    let mut confirmed_absent = false;
     if scratch.pbl.count == 0 && try_gp100_block_fs {
         let mut regs = PciPromRegs { pci };
         let rd32 = |addr: u64| {
@@ -4950,17 +4952,27 @@ unsafe fn apply_live_inforom_retired_pages(
         // Stock reads the list only from this file system, so this result is the one to report
         // (stock divergence SD-104).
         scratch.pbl.clear();
-        if let Ok(pbl_buf) = <&mut [u8; 1536]>::try_from(&mut scratch.obj_buf[..1536])
-            && let Some(len) = nv_rs_core::gpu::gp100_inforom::read_pbl_into(rd32, pbl_buf)
-            && let Err(refused) =
-                nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
-                    &scratch.obj_buf[..len],
-                    false,
-                    &mut scratch.pbl,
-                )
-        {
-            scratch.pbl.status = refused;
+        if let Ok(pbl_buf) = <&mut [u8; 1536]>::try_from(&mut scratch.obj_buf[..1536]) {
+            match nv_rs_core::gpu::gp100_inforom::read_pbl_checked_into(rd32, pbl_buf) {
+                nv_rs_core::gpu::gp100_inforom::BlockFsObjectRead::Found(len) => {
+                    if let Err(refused) =
+                        nv_rs_core::gpu::vbios_devinit::parse_inforom_pbl_entries_with_checksum(
+                            &scratch.obj_buf[..len],
+                            false,
+                            &mut scratch.pbl,
+                        )
+                    {
+                        scratch.pbl.status = refused;
+                    }
+                }
+                nv_rs_core::gpu::gp100_inforom::BlockFsObjectRead::Absent => {
+                    confirmed_absent = prom_confirmed_no_inforom;
+                }
+                nv_rs_core::gpu::gp100_inforom::BlockFsObjectRead::ReadError => {}
+            }
         }
+    } else if scratch.pbl.count == 0 {
+        confirmed_absent = prom_confirmed_no_inforom;
     }
     // The first list with pages stays in force until the GPU is removed; one without pages gives way
     // only to another list, not to a failed read (stock divergence SD-111).
@@ -4999,6 +5011,11 @@ unsafe fn apply_live_inforom_retired_pages(
     // that the allocator now excludes (stock divergence SD-104).
     if excluded.is_err() {
         scratch.pbl.clear();
+        confirmed_absent = false;
+    }
+    if let Some(facts) = node.gpus.facts_mut(gpu_id) {
+        facts.props.inforom_pbl_absent =
+            confirmed_absent && scratch.pbl.status == nv_rs_core::gpu::vbios_devinit::PblEntries::NOT_READ;
     }
     node.gpus.set_pbl_entries(gpu_id, &scratch.pbl);
     excluded
@@ -7983,11 +8000,12 @@ fn collect_gpu_vram_carve_constraints(
         }
     } else {
         // Consumer GeForce GP106/GP106M boards have no InfoROM (`inforom_valid == false`):
-        // after both the PROM scan and flash block-FS scan complete cleanly, `pbl_status`
-        // stays `NOT_READ` with zero retired pages. Boards with an InfoROM (`inforom_valid`)
-        // or any corrupt/refused PBL status (`!= OK && != NOT_READ`) fail closed.
+        // permit the no-InfoROM path only when both PROM and flash scans completed without
+        // read errors and confirmed absence (`inforom_pbl_absent == true`). Failed scans,
+        // InfoROM-equipped boards without a decoded PBL, or corrupt/refused PBLs fail closed.
         let absent_inforom = pbl_status == nv_rs_core::gpu::vbios_devinit::PblEntries::NOT_READ
-            && !facts.props.inforom_valid;
+            && !facts.props.inforom_valid
+            && facts.props.inforom_pbl_absent;
         if pbl_status != nv_rs_abi::NvStatus::OK && !absent_inforom {
             return false;
         }
@@ -8144,6 +8162,36 @@ fn legacy_pmu_i2c_carve_constraints_requires_ok_pbl_status() {
             &mut retired.0,
             &mut reserved.0,
         ));
+        // Stage 1 collector must ALSO fail closed on unconfirmed NOT_READ (`inforom_pbl_absent == false`,
+        // such as before a scan or after a PROM read failure).
+        assert!(!collect_gpu_vram_carve_constraints(
+            node,
+            gpu_id,
+            false,
+            &mut retired.0,
+            &mut reserved.0,
+        ));
+
+        // Confirmed absent InfoROM (`inforom_pbl_absent == true && !inforom_valid`) succeeds
+        // for Stage 1 while `collect_legacy_pmu_i2c_carve_constraints` still requires OK.
+        node.gpus.facts_mut(gpu_id).unwrap().props.inforom_pbl_absent = true;
+        assert!(collect_gpu_vram_carve_constraints(
+            node,
+            gpu_id,
+            false,
+            &mut retired.0,
+            &mut reserved.0,
+        ));
+        assert!(!collect_legacy_pmu_i2c_carve_constraints(
+            node,
+            gpu_id,
+            &mut retired.0,
+            &mut reserved.0,
+        ));
+        // Reset flag and clear collected ranges before verifying failed-read and OK-status cases.
+        node.gpus.facts_mut(gpu_id).unwrap().props.inforom_pbl_absent = false;
+        retired.0.clear();
+        reserved.0.clear();
 
         // Failed PBL read must also fail closed.
         let mut failed_pbl = nv_rs_core::gpu::vbios_devinit::PblEntries::EMPTY;

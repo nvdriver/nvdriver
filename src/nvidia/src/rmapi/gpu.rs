@@ -3379,6 +3379,9 @@ pub struct GpuProps {
     pub hwpm: crate::gpu::hwpm::HwpmState,
     /// Compact live InfoROM cache populated from SPI/PROM (`inforom_spi`).
     pub inforom_valid: bool,
+    /// `true` only when both PROM and (when applicable) block-FS scans completed without read
+    /// errors and confirmed no InfoROM/PBL is present on this board.
+    pub inforom_pbl_absent: bool,
     pub inforom_obd_valid: bool,
     pub inforom_build_date: u32,
     pub inforom_img_version: [u8; 16],
@@ -3427,6 +3430,7 @@ impl GpuProps {
             perf_flag_337: false,
             hwpm: crate::gpu::hwpm::HwpmState::new(),
             inforom_valid: false,
+            inforom_pbl_absent: false,
             inforom_obd_valid: false,
             inforom_build_date: 0,
             inforom_img_version: [0; 16],

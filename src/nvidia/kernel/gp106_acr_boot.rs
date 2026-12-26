@@ -1306,23 +1306,58 @@ fn wait_falcon_scrub(guard: &mut LockedGpuRegisters, base: u32) -> Result<(), i3
     })
 }
 
+/// Error returned by [`pulse_falcon_engctl_io`] / [`reset_falcon_engctl`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct EngctlResetError {
+    errno: i32,
+    /// `true` when reset was asserted and subsequent deassertion could not be confirmed,
+    /// leaving the Falcon potentially held in reset and requiring a retained recovery obligation.
+    deassert_unconfirmed: bool,
+}
+
 #[inline(never)]
 fn pulse_falcon_engctl_io<R: RegisterIo>(
     io: &mut R,
     base: u32,
     mut delay: impl FnMut(),
-) -> Result<(), i32> {
-    let ctl = read_checked_u32_io(io, base + 0x3c0)?;
-    io.write32(base + 0x3c0, ctl | 1).map_err(|_| -5)?;
-    let asserted = read_checked_u32_io(io, base + 0x3c0)?;
-    if (asserted & 1) == 0 {
-        return Err(-5);
-    }
+) -> Result<(), EngctlResetError> {
+    let ctl = read_checked_u32_io(io, base + 0x3c0).map_err(|errno| EngctlResetError {
+        errno,
+        deassert_unconfirmed: false,
+    })?;
+    io.write32(base + 0x3c0, ctl | 1)
+        .map_err(|_| EngctlResetError {
+            errno: -5,
+            deassert_unconfirmed: false,
+        })?;
+    // Reset has been asserted: defer any assertion-readback error until after
+    // deassertion is attempted and verified so a read fault never leaves the Falcon
+    // stranded in reset.
+    let assert_err = match read_checked_u32_io(io, base + 0x3c0) {
+        Ok(asserted) if (asserted & 1) != 0 => None,
+        Ok(_) => Some(-5),
+        Err(errno) => Some(errno),
+    };
     delay();
-    io.write32(base + 0x3c0, ctl & !1).map_err(|_| -5)?;
-    let deasserted = read_checked_u32_io(io, base + 0x3c0)?;
-    if (deasserted & 1) != 0 {
-        return Err(-5);
+    let deassert_err = match io.write32(base + 0x3c0, ctl & !1) {
+        Err(_) => Some(-5),
+        Ok(()) => match read_checked_u32_io(io, base + 0x3c0) {
+            Ok(deasserted) if (deasserted & 1) == 0 => None,
+            Ok(_) => Some(-5),
+            Err(errno) => Some(errno),
+        },
+    };
+    if let Some(errno) = deassert_err {
+        return Err(EngctlResetError {
+            errno,
+            deassert_unconfirmed: true,
+        });
+    }
+    if let Some(errno) = assert_err {
+        return Err(EngctlResetError {
+            errno,
+            deassert_unconfirmed: false,
+        });
     }
     Ok(())
 }
@@ -1333,9 +1368,12 @@ fn reset_falcon_engctl_io<R: RegisterIo>(
     base: u32,
     delay_pulse: impl FnMut(),
     delay_1us: impl FnMut(),
-) -> Result<(), i32> {
+) -> Result<(), EngctlResetError> {
     pulse_falcon_engctl_io(io, base, delay_pulse)?;
-    wait_falcon_scrub_io(io, base, delay_1us)
+    wait_falcon_scrub_io(io, base, delay_1us).map_err(|errno| EngctlResetError {
+        errno,
+        deassert_unconfirmed: false,
+    })
 }
 
 #[inline(never)]
@@ -1343,7 +1381,7 @@ fn reset_falcon_engctl(
     guard: &mut LockedGpuRegisters,
     base: u32,
     pulse_us: u32,
-) -> Result<(), i32> {
+) -> Result<(), EngctlResetError> {
     let mut io = LockedIo { guard };
     reset_falcon_engctl_io(
         &mut io,
@@ -2016,7 +2054,14 @@ fn run_pmu_hs_acr_unload(
 
     let pmu_hwcfg = read_checked_u32_guard(guard, PMU_BASE + 0x108)?;
     let _ = validate_hs_layout_for_hwcfg(layout, img_bytes.len(), pmu_hwcfg)?;
-    reset_falcon_engctl(guard, PMU_BASE, 10)?;
+    if let Err(err) = reset_falcon_engctl(guard, PMU_BASE, 10) {
+        if err.deassert_unconfirmed {
+            let mut rec = guard.gp104_pmu_i2c_recovery();
+            rec.set_pmu_unresolved(true);
+            guard.set_gp104_pmu_i2c_recovery(rec);
+        }
+        return Err(err.errno);
+    }
     guard.write(PMU_BASE + 0x10c, 0)?;
     // Track standalone PMU execution strictly after `STARTCPU` succeeds so pre-launch
     // transfer or `STARTCPU` write errors never latch `pmu_unresolved`, while any
@@ -2147,13 +2192,28 @@ fn run_sec2_hs_acr(
         .map_err(Stage1Error::stopped)?;
     if use_580_acr {
         // Scrub cold-boot Devinit state off PMU before SEC2 HS ACR loads PMU LS.
-        reset_falcon_engctl(guard, PMU_BASE, 10).map_err(Stage1Error::stopped)?;
+        if let Err(err) = reset_falcon_engctl(guard, PMU_BASE, 10) {
+            if err.deassert_unconfirmed {
+                let mut rec = guard.gp104_pmu_i2c_recovery();
+                rec.set_pmu_unresolved(true);
+                guard.set_gp104_pmu_i2c_recovery(rec);
+            }
+            return Err(Stage1Error::stopped(err.errno));
+        }
         guard
             .write(PMU_BASE + 0x10c, 0)
             .map_err(Stage1Error::stopped)?;
     }
 
-    reset_falcon_engctl(guard, SEC2_BASE, 5).map_err(Stage1Error::stopped)?;
+    if let Err(err) = reset_falcon_engctl(guard, SEC2_BASE, 5) {
+        if err.deassert_unconfirmed {
+            let mut rec = guard.gp104_pmu_i2c_recovery();
+            rec.set_stage1_sec2_unresolved(true);
+            guard.set_gp104_pmu_i2c_recovery(rec);
+            return Err(Stage1Error::unconfirmed_sec2(err.errno));
+        }
+        return Err(Stage1Error::stopped(err.errno));
+    }
 
     // Enable physical VRAM DMA on SEC2 without a virtual context binding, and
     // zero the first 128 bytes of SEC2 EMEM (`argv = 0x0100_0000` boot-arg block).
@@ -2312,7 +2372,7 @@ fn reset_falcon_engctl_if_hs_mode_io<R: RegisterIo>(
         return Err(-5);
     }
     if (w & 0x2) != 0 {
-        reset_falcon_engctl_io(io, base, delay_pulse, delay_1us)?;
+        reset_falcon_engctl_io(io, base, delay_pulse, delay_1us).map_err(|e| e.errno)?;
         return verify_falcon_exited_hs(io.read32(base + 0x240).map_err(|_| -5));
     }
     Ok(w)
@@ -2724,9 +2784,11 @@ fn reconcile_stage1_falcon_under_guard(
     // Only skip a hardware reset when the falcon explicitly reports HALTED (bit 4)
     // with STARTCPU clear and NS mode; a sleeping/stopped-without-halt state is reset.
     let already_halted = {
+        let not_in_reset =
+            read_checked_u32_guard(guard, base + 0x3c0).is_ok_and(|w| (w & 1) == 0);
         let cpuctl = guard.read(base + 0x100);
         let sctl = guard.read(base + 0x240);
-        cpuctl.is_ok_and(falcon_cpuctl_halted) && verify_falcon_exited_hs(sctl).is_ok()
+        not_in_reset && cpuctl.is_ok_and(falcon_cpuctl_halted) && verify_falcon_exited_hs(sctl).is_ok()
     };
     if !already_halted {
         reset_falcon(guard).map_err(|_| -16)?;
@@ -2803,7 +2865,7 @@ pub(crate) fn reconcile_stage1_sec2_under_guard(guard: &mut LockedGpuRegisters) 
         return Ok(());
     }
     reconcile_stage1_falcon_under_guard(guard, SEC2_BASE, |g| {
-        reset_falcon_engctl(g, SEC2_BASE, 5)
+        reset_falcon_engctl(g, SEC2_BASE, 5).map_err(|e| e.errno)
     })?;
     rec.set_stage1_sec2_unresolved(false);
     guard.set_gp104_pmu_i2c_recovery(rec);
@@ -4270,18 +4332,55 @@ pub(crate) mod tests {
     fn pulse_falcon_engctl_rejects_pri_fault_and_unverified_reset_transitions() {
         for fault in [u32::MAX, 0xbadf_5040] {
             let mut io = MockIo::new(&[(SEC2_BASE + 0x3c0, fault)]);
-            assert_eq!(pulse_falcon_engctl_io(&mut io, SEC2_BASE, || {}), Err(-5));
+            assert_eq!(
+                pulse_falcon_engctl_io(&mut io, SEC2_BASE, || {}),
+                Err(EngctlResetError {
+                    errno: -5,
+                    deassert_unconfirmed: false,
+                })
+            );
             assert!(io.writes.is_empty());
         }
-        // Reset assertion write ignored (bit 0 reads back 0) -> must abort before deasserting.
-        let mut stuck_low = MockIo::new(&[(SEC2_BASE + 0x3c0, 0x10), (SEC2_BASE + 0x3c0, 0x10)]);
-        assert_eq!(
-            pulse_falcon_engctl_io(&mut stuck_low, SEC2_BASE, || {}),
-            Err(-5)
-        );
-        assert_eq!(stuck_low.writes, std::vec![(SEC2_BASE + 0x3c0, 0x11)]);
+        // Reset assertion readback fails (PRI fault or bit 0 stuck 0), but deassertion is still
+        // attempted and confirmed -> returns deferred error with `deassert_unconfirmed: false`.
+        for assert_word in [0x10u32, 0xbadf_5040] {
+            let mut io = MockIo::new(&[
+                (SEC2_BASE + 0x3c0, 0x10),
+                (SEC2_BASE + 0x3c0, assert_word),
+                (SEC2_BASE + 0x3c0, 0x10),
+            ]);
+            assert_eq!(
+                pulse_falcon_engctl_io(&mut io, SEC2_BASE, || {}),
+                Err(EngctlResetError {
+                    errno: -5,
+                    deassert_unconfirmed: false,
+                })
+            );
+            assert_eq!(
+                io.writes,
+                std::vec![(SEC2_BASE + 0x3c0, 0x11), (SEC2_BASE + 0x3c0, 0x10)]
+            );
+        }
 
-        // Reset deassertion write ignored (bit 0 stays 1) -> must fail closed.
+        // Assertion readback fails AND deassertion cannot be confirmed -> `deassert_unconfirmed: true`.
+        let mut both_fail = MockIo::new(&[
+            (SEC2_BASE + 0x3c0, 0x10),
+            (SEC2_BASE + 0x3c0, 0xbadf_0001),
+            (SEC2_BASE + 0x3c0, 0xbadf_0002),
+        ]);
+        assert_eq!(
+            pulse_falcon_engctl_io(&mut both_fail, SEC2_BASE, || {}),
+            Err(EngctlResetError {
+                errno: -5,
+                deassert_unconfirmed: true,
+            })
+        );
+        assert_eq!(
+            both_fail.writes,
+            std::vec![(SEC2_BASE + 0x3c0, 0x11), (SEC2_BASE + 0x3c0, 0x10)]
+        );
+
+        // Reset deassertion write ignored (bit 0 stays 1) -> `deassert_unconfirmed: true`.
         let mut stuck_high = MockIo::new(&[
             (SEC2_BASE + 0x3c0, 0x10),
             (SEC2_BASE + 0x3c0, 0x11),
@@ -4289,10 +4388,13 @@ pub(crate) mod tests {
         ]);
         assert_eq!(
             pulse_falcon_engctl_io(&mut stuck_high, SEC2_BASE, || {}),
-            Err(-5)
+            Err(EngctlResetError {
+                errno: -5,
+                deassert_unconfirmed: true,
+            })
         );
 
-        // PRI fault on deassertion readback -> must fail closed.
+        // PRI fault on deassertion readback -> `deassert_unconfirmed: true`.
         let mut deassert_fault = MockIo::new(&[
             (SEC2_BASE + 0x3c0, 0x10),
             (SEC2_BASE + 0x3c0, 0x11),
@@ -4300,7 +4402,10 @@ pub(crate) mod tests {
         ]);
         assert_eq!(
             pulse_falcon_engctl_io(&mut deassert_fault, SEC2_BASE, || {}),
-            Err(-5)
+            Err(EngctlResetError {
+                errno: -5,
+                deassert_unconfirmed: true,
+            })
         );
 
         let mut ok_io = MockIo::new(&[

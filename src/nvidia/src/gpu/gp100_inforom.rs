@@ -332,16 +332,23 @@ impl<F: FnMut(u64) -> Option<u32>> Prom<F> {
         Some(Some(size))
     }
 
-    /// Looks for the area header on a block boundary.
-    fn find_area(&mut self) -> Option<(u32, u32)> {
+    /// Looks for the area header on a block boundary, distinguishing a clean scan that found no
+    /// area (`Ok(None)`) from a PROM read error (`Err(())`).
+    fn find_area_checked(&mut self) -> Result<Option<(u32, u32)>, ()> {
         let mut off = 0u32;
         while off + BLOCK <= PROM_WINDOW {
-            if let Some(size) = self.area_header_size(off, None)? {
-                return Some((off, size));
+            match self.area_header_size(off, None) {
+                None => return Err(()),
+                Some(Some(size)) => return Ok(Some((off, size))),
+                Some(None) => off += BLOCK,
             }
-            off += BLOCK;
         }
-        None
+        Ok(None)
+    }
+
+    /// Looks for the area header on a block boundary.
+    fn find_area(&mut self) -> Option<(u32, u32)> {
+        self.find_area_checked().ok().flatten()
     }
 
     /// Validates a caller located area without scanning the PROM window.
@@ -542,6 +549,80 @@ fn pick_chunk_covering<F: FnMut(u64) -> Option<u32>>(
     Some(best)
 }
 
+/// Outcome of reading a GP100/GP104/GV100 JFFS block-FS InfoROM object, distinguishing
+/// confirmed absence from a PROM read or truncated-object failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockFsObjectRead {
+    /// Complete object reassembled with the returned byte length.
+    Found(usize),
+    /// PROM scanned cleanly without read errors and confirmed no JFS area or no object with `tag`.
+    Absent,
+    /// A PROM read failed or an existing object was truncated/malformed.
+    ReadError,
+}
+
+/// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
+/// into caller-supplied scratch `buf`, distinguishing confirmed absence from read/parse failure.
+#[inline(never)]
+pub fn read_object_checked_into(
+    rd32: impl FnMut(u64) -> Option<u32>,
+    tag: &[u8; 3],
+    buf: &mut [u8],
+) -> BlockFsObjectRead {
+    let mut prom = Prom::new(rd32);
+    let (base, size) = match prom.find_area_checked() {
+        Ok(Some(area)) => area,
+        Ok(None) => return BlockFsObjectRead::Absent,
+        Err(()) => return BlockFsObjectRead::ReadError,
+    };
+    let mut fill_up_to =
+        |buf: &mut [u8], pos: &mut usize, limit: usize| -> Result<(), BlockFsObjectRead> {
+            while *pos < limit {
+                let chunk = match pick_chunk_covering(&mut prom, base, size, tag, *pos as u16) {
+                    None => return Err(BlockFsObjectRead::ReadError),
+                    Some(None) => {
+                        return Err(if *pos == 0 {
+                            BlockFsObjectRead::Absent
+                        } else {
+                            BlockFsObjectRead::ReadError
+                        });
+                    }
+                    Some(Some(chunk)) => chunk,
+                };
+                let start = usize::from(chunk.offset);
+                let end = start.saturating_add(usize::from(chunk.len));
+                if end <= *pos || end > buf.len() {
+                    return Err(BlockFsObjectRead::ReadError);
+                }
+                match prom.read_block(chunk.block, chunk.words) {
+                    Some(true) => {}
+                    Some(false) | None => return Err(BlockFsObjectRead::ReadError),
+                }
+                copy(&mut buf[*pos..end], &prom.payload()[*pos - start..]);
+                *pos = end;
+            }
+            Ok(())
+        };
+    let mut pos = 0usize;
+    if let Err(outcome) = fill_up_to(buf, &mut pos, 8) {
+        return outcome;
+    }
+    // A size of 0 is refused here, as in stock's version lookup (`_nv037095rm`). The upper limit is
+    // that of `buf`; stock's is 32,768 (stock divergence SD-104). A wrong tag or any other wrong size
+    // is for the parser, which gives it another status.
+    let obj_len = usize::from(crate::le::idx::u16(buf, 5));
+    if obj_len == 0 || obj_len > buf.len() {
+        return BlockFsObjectRead::ReadError;
+    }
+    if let Err(outcome) = fill_up_to(buf, &mut pos, obj_len) {
+        return outcome;
+    }
+    // Block-FS protects every 128-byte block with its own checksum (`prom.read_block`;
+    // not with state bit 3) and does not maintain the inner InfoROM object checksum byte,
+    // so callers must skip `inforom_verify_checksum`.
+    BlockFsObjectRead::Found(obj_len)
+}
+
 /// Reads a GP100/GP104/GV100 JFFS block-FS InfoROM object (`tag`, e.g. `b"PBL"` or `b"ECC"`)
 /// into caller-supplied scratch `buf`. Reassembles iteratively by byte offset so any valid chunk
 /// length (`1..=112` bytes) is supported without fixed-size chunk arrays. Returns `Some(obj_size)`
@@ -552,35 +633,21 @@ pub fn read_object_into(
     tag: &[u8; 3],
     buf: &mut [u8],
 ) -> Option<usize> {
-    let mut prom = Prom::new(rd32);
-    let (base, size) = prom.find_area()?;
-    let mut fill_up_to = |buf: &mut [u8], pos: &mut usize, limit: usize| -> Option<()> {
-        while *pos < limit {
-            let chunk = pick_chunk_covering(&mut prom, base, size, tag, *pos as u16)??;
-            let start = usize::from(chunk.offset);
-            let end = start.saturating_add(usize::from(chunk.len));
-            if end <= *pos || end > buf.len() || !prom.read_block(chunk.block, chunk.words)? {
-                return None;
-            }
-            copy(&mut buf[*pos..end], &prom.payload()[*pos - start..]);
-            *pos = end;
-        }
-        Some(())
-    };
-    let mut pos = 0usize;
-    fill_up_to(buf, &mut pos, 8)?;
-    // A size of 0 is refused here, as in stock's version lookup (`_nv037095rm`). The upper limit is
-    // that of `buf`; stock's is 32,768 (stock divergence SD-104). A wrong tag or any other wrong size
-    // is for the parser, which gives it another status.
-    let obj_len = usize::from(crate::le::idx::u16(buf, 5));
-    if obj_len == 0 || obj_len > buf.len() {
-        return None;
+    match read_object_checked_into(rd32, tag, buf) {
+        BlockFsObjectRead::Found(len) => Some(len),
+        BlockFsObjectRead::Absent | BlockFsObjectRead::ReadError => None,
     }
-    fill_up_to(buf, &mut pos, obj_len)?;
-    // Block-FS protects every 128-byte block with its own checksum (`prom.read_block`;
-    // not with state bit 3) and does not maintain the inner InfoROM object checksum byte,
-    // so callers must skip `inforom_verify_checksum`.
-    Some(obj_len)
+}
+
+/// Reads the GP100/GV100 block-FS InfoROM `PBL` object into caller-supplied scratch `buf`
+/// (up to 1536 bytes, covering v2.01 336B, v2.00 1040B, and v3.00 1292B, #1683),
+/// distinguishing confirmed absence from PROM read errors.
+#[inline(never)]
+pub fn read_pbl_checked_into(
+    rd32: impl FnMut(u64) -> Option<u32>,
+    buf: &mut [u8; 1536],
+) -> BlockFsObjectRead {
+    read_object_checked_into(rd32, b"PBL", buf)
 }
 
 /// Reads the GP100/GV100 block-FS InfoROM `PBL` object into caller-supplied scratch `buf`
@@ -1557,5 +1624,35 @@ mod tests {
             )
         );
         assert_eq!(parts[1], [0, 0, 0, 0, 7, 2, 0, 0]);
+    }
+
+    #[test]
+    fn read_pbl_checked_into_distinguishes_absent_from_read_error() {
+        let mut buf = [0u8; 1536];
+        // Clean erased PROM (all 0xff, no JFS area) -> confirmed Absent.
+        assert_eq!(
+            read_pbl_checked_into(|_| Some(u32::MAX), &mut buf),
+            BlockFsObjectRead::Absent
+        );
+        // Valid JFS area containing only ECC (no PBL object) -> confirmed Absent.
+        let mut im = Image::new(0x4_1000);
+        let ecc = object(b"ECC", 4, 1, 64);
+        im.block(0x06, b"ECC", 0, 1, &ecc);
+        let bytes = &im.bytes;
+        assert_eq!(
+            read_pbl_checked_into(
+                |addr| {
+                    let at = (addr - PROM_BASE) as usize;
+                    Some(u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()))
+                },
+                &mut buf
+            ),
+            BlockFsObjectRead::Absent
+        );
+        // PROM read failure (rd32 returns None) -> ReadError, never Absent.
+        assert_eq!(
+            read_pbl_checked_into(|_| None, &mut buf),
+            BlockFsObjectRead::ReadError
+        );
     }
 }

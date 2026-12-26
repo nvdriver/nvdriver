@@ -331,6 +331,10 @@ pub struct InfoRomScanScratch {
     pub pbl: crate::gpu::vbios_devinit::PblEntries,
     pub ecc_v41_valid: bool,
     pub ecc_v41_entries: [[u32; 8]; 16],
+    /// `true` only when the most recent PROM scan completed without register-read or
+    /// directory-corruption errors (either confirming no `ROM` directory exists in PROM
+    /// or decoding a valid one).
+    pub prom_scan_ok: bool,
 }
 
 impl InfoRomScanScratch {
@@ -342,6 +346,7 @@ impl InfoRomScanScratch {
             pbl: crate::gpu::vbios_devinit::PblEntries::new(),
             ecc_v41_valid: false,
             ecc_v41_entries: [[0u32; 8]; 16],
+            prom_scan_ok: false,
         }
     }
 }
@@ -356,25 +361,29 @@ impl Default for InfoRomScanScratch {
 fn find_prom_dir_base_with_buf<R: RegisterIo>(
     regs: &mut R,
     hdr_buf: &mut [u8; 256],
-) -> Option<(usize, usize)> {
+) -> Result<Option<(usize, usize)>, ()> {
     let mut off = 0usize;
     while off + 16 <= NV_PROM_WINDOW_BYTES {
-        let w0 = regs.read32((NV_PROM_DATA_BASE + off) as u32).ok()?;
+        let w0 = regs
+            .read32((NV_PROM_DATA_BASE + off) as u32)
+            .map_err(|_| ())?;
         if (w0 & 0x00ff_ffff) == 0x004d_4f52 {
-            let w1 = regs.read32((NV_PROM_DATA_BASE + off + 4) as u32).ok()?;
+            let w1 = regs
+                .read32((NV_PROM_DATA_BASE + off + 4) as u32)
+                .map_err(|_| ())?;
             let sz = ((w1 >> 8) & 0xffff) as usize;
-            if sz >= 16
-                && sz <= hdr_buf.len()
-                && off + sz <= NV_PROM_WINDOW_BYTES
-                && read_prom_bytes(regs, off, &mut hdr_buf[..sz])
-                && inforom_verify_checksum(&hdr_buf[..sz])
-            {
-                return Some((off, sz));
+            if sz >= 16 && sz <= hdr_buf.len() && off + sz <= NV_PROM_WINDOW_BYTES {
+                if !read_prom_bytes(regs, off, &mut hdr_buf[..sz]) {
+                    return Err(());
+                }
+                if inforom_verify_checksum(&hdr_buf[..sz]) {
+                    return Ok(Some((off, sz)));
+                }
             }
         }
         off += 256;
     }
-    None
+    Ok(None)
 }
 
 use crate::le::idx::copy as copy_bytes_novecc;
@@ -486,9 +495,14 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
     scratch.info.clear();
     scratch.pbl.clear();
     scratch.ecc_v41_valid = false;
+    scratch.prom_scan_ok = false;
     let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut scratch.dir_buf) {
-        Some(v) => v,
-        None => return,
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            scratch.prom_scan_ok = true;
+            return;
+        }
+        Err(()) => return,
     };
 
     if !read_prom_bytes(regs, base, &mut scratch.dir_buf[..dir_sz])
@@ -499,6 +513,7 @@ pub fn scan_inforom_from_prom_with_scratch<R: RegisterIo>(
         return;
     }
 
+    scratch.prom_scan_ok = true;
     scratch.info.valid = true;
     scratch.info.rom_offset = base as u32;
     let mut count = 0u8;
@@ -542,8 +557,8 @@ pub fn scan_inforom_from_prom_into<R: RegisterIo>(regs: &mut R, info: &mut LiveI
     let mut obj_buf = [0u8; 512];
     info.clear();
     let (base, dir_sz) = match find_prom_dir_base_with_buf(regs, &mut dir_buf) {
-        Some(v) => v,
-        None => return,
+        Ok(Some(v)) => v,
+        Ok(None) | Err(()) => return,
     };
     if !read_prom_bytes(regs, base, &mut dir_buf[..dir_sz])
         || !inforom_verify_checksum(&dir_buf[..dir_sz])
