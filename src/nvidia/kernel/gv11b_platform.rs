@@ -128,7 +128,8 @@ struct CbIo {
 
 impl CbIo {
     /// # Safety
-    /// `io` must be null or point to a valid `Gv11bRegIo` whose callbacks accept `ctx`.
+    /// `io` must be null or point to a valid `Gv11bRegIo`. The register callbacks
+    /// must accept `ctx` and any supplied delay routine must remain callable while in use.
     unsafe fn from_ffi(io: *const Gv11bRegIo) -> Option<Self> {
         if io.is_null() || !io.is_aligned() {
             return None;
@@ -442,6 +443,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_encode_bar2_bind(inst_dma: u64, out_reg: *m
 ///
 /// # Safety
 /// `io`, `cfg`, `out` and `out_published` must be valid, aligned pointers for the duration of the call.
+/// `io` must satisfy `CbIo::from_ffi` throughout bring-up.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
     io: *const Gv11bRegIo,
@@ -470,7 +472,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_fb_bringup(
     // `# Safety` contract guarantees it points to a valid `Gv11bFbCfg`.
     let cfg = unsafe { &*cfg };
     if let Err(e) =
-        // SAFETY: `delay` was validated non-null in `CbIo::from_ffi`, and the
+        // SAFETY: `Some(delay)` was required above, and the
         // caller guarantees `io`'s callbacks are valid for the call duration.
         gv11b_fb::privring_enumerate_with_delay(&mut io, gv11b_fb::PRIVRING_POLLS, |us| unsafe {
             delay(us)
@@ -707,9 +709,10 @@ fn enable_gr_engine(io: &mut CbIo) -> Result<(), NvStatus> {
 /// keep the blob and instance block pinned.
 ///
 /// # Safety
-/// `io`, `out` and `out_published` must be valid, aligned pointers; `acr` must be writable for
-/// `acr_len` bytes; the blob at `blob_dma` and the instance block at `inst_dma` must stay pinned
-/// and device-visible.
+/// `io`, `out` and `out_published` must be valid, aligned pointers. `io` must satisfy
+/// `CbIo::from_ffi` throughout bring-up. `acr` must provide exclusive access to `acr_len`
+/// initialized, writable bytes, including during callbacks. The blob at `blob_dma` and
+/// the instance block at `inst_dma` must stay pinned and device-visible.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
     io: *const Gv11bRegIo,
@@ -771,7 +774,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
     };
     let ret = gv11b_acr::run_pmu_hs_acr_with_publish(
         &mut io,
-        // SAFETY: `delay` was validated non-null in `CbIo::from_ffi`, and the
+        // SAFETY: `Some(delay)` was required above, and the
         // caller guarantees `io`'s callbacks remain valid for the call.
         |us| unsafe { delay(us) },
         file,
@@ -813,6 +816,7 @@ pub unsafe extern "C" fn nv_rs_gv11b_acr_run_pmu(
 ///
 /// # Safety
 /// `io` and `out` must be valid, aligned pointers for the duration of the call.
+/// `io` must satisfy `CbIo::from_ffi` throughout bring-up.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gv11b_gr_bringup(
     io: *const Gv11bRegIo,
