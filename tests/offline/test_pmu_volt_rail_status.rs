@@ -132,6 +132,7 @@ struct Reg {
     pwm1: Cell<u32>,
     pwm_reads: Vec<u32>,
     fail_read: Option<u32>,
+    half_fault: bool,
     icd_sel: Cell<u32>,
     icd_writes: RefCell<Vec<u32>>,
     fan_source: u32,
@@ -144,6 +145,10 @@ struct Reg {
 
 impl RegisterIo for Reg {
     fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        if offset == GPC_REQUEST && self.half_fault && self.gpc_ndiv() == 174 {
+            self.half_fault = false;
+            return Ok(0xbad0_0001);
+        }
         if self.clocks.contains_key(&offset) || matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
             return Reg::read32(self, offset);
         }
@@ -176,6 +181,7 @@ impl Default for Reg {
             pwm1: Cell::new(0x0043),
             pwm_reads: Vec::new(),
             fail_read: None,
+            half_fault: false,
             icd_sel: Cell::new(0),
             icd_writes: RefCell::new(Vec::new()),
             fan_source: 0x0800_0000,
@@ -3743,6 +3749,91 @@ fn an_idle_clock_above_the_floor_goes_down_without_a_power_reading() {
         ask(|asked| (asked.gpu_pct, asked.activity) = (100, asked.activity + 1));
         seconds(io, &mut run, 10);
         assert_eq!(io.registers.gpc_ndiv(), 172);
+    });
+}
+
+/// A partial thermal downstep latches the hotter tier immediately so the power-cap path in the same tick
+/// never reverses it back up to Full.
+#[test]
+fn a_partial_thermal_downstep_keeps_the_hot_ceiling_in_the_same_tick() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        io.copy_out_power = vec![(0, 100_000)];
+        ask(|a| a.gpc_ndiv = 190);
+        seconds(io, &mut run, 3);
+        assert_eq!(io.registers.gpc_ndiv(), 190);
+        io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 82);
+        io.registers.gpc_writes.clear();
+        io.registers.half_fault = true;
+        tick_once(io, &mut run);
+        assert!(!io.registers.half_fault, "{:?}", io.registers.gpc_writes);
+        assert_eq!(run.p0_state.restore.unwrap().tier, ThermalTier::Hot);
+        assert!(io.registers.gpc_ndiv() <= 174, "writes {:?}", io.registers.gpc_writes);
+        seconds(io, &mut run, 2);
+        assert_eq!(io.registers.gpc_ndiv(), 160);
+    });
+}
+
+/// Elevated idle clocks obey the thermal ceiling both on a sensorless board already Hot and when a board
+/// heats up while idling (and slow ticks keep tracking temperature without restoring active clocks).
+#[test]
+fn elevated_idle_clocks_sample_and_obey_the_thermal_tier() {
+    // 1) Already Hot on a sensorless board: entering LowPower with idle_khz=1290 MHz caps at 160.
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        *io.state.status_shape.borrow_mut() = None;
+        io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 82);
+        seconds(io, &mut run, 2);
+        assert_eq!((run.p0_state.restore.unwrap().tier, io.registers.gpc_ndiv()), (ThermalTier::Hot, 160));
+        ask(|a| { a.gpu_pct = 0; a.idle_khz = 1_290_000; });
+        seconds(io, &mut run, 5);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+        assert!(io.registers.gpc_ndiv() <= 160, "idle GPC {}", io.registers.gpc_ndiv());
+    });
+    // 2) Cool board enters LowPower at 40, heats to 82 C, then raises idle_khz=1290 MHz -> capped at 160.
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        watch_an_input(io);
+        io.copy_out_power = vec![(0, 50_000), (3, 12_000)];
+        ask(|a| a.gpu_pct = 0);
+        seconds(io, &mut run, 3);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+        assert!(io.registers.gpc_ndiv() <= 74);
+        io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 82);
+        seconds(io, &mut run, 2);
+        assert_eq!(run.p0_state.restore.unwrap().tier, ThermalTier::Hot);
+        ask(|a| a.idle_khz = 1_290_000);
+        seconds(io, &mut run, 5);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+        assert!(io.registers.gpc_ndiv() <= 160, "idle GPC {}", io.registers.gpc_ndiv());
+        // Cooling back down while idling at 40 updates tier to Full without raising clocks while LowPower.
+        ask(|a| a.idle_khz = 300_000);
+        seconds(io, &mut run, 2);
+        assert_eq!(io.registers.gpc_ndiv(), 40);
+        io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 50);
+        seconds(io, &mut run, 2);
+        assert_eq!(run.p0_state.restore.unwrap().tier, ThermalTier::Full);
+        assert_eq!(io.registers.gpc_ndiv(), 40);
+        // Raising idle_khz on a fast (non-1Hz) tick right after temp hits 82 C still samples first.
+        tick_once(io, &mut run);
+        io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 82);
+        ask(|a| {
+            a.idle_khz = 1_290_000;
+            a.lock.1 += 1;
+        });
+        tick_once(io, &mut run);
+        assert_eq!((run.p0_state.restore.unwrap().tier, io.registers.gpc_ndiv()), (ThermalTier::Hot, 160));
+    });
+    // 3) Board already idling at 172 heats to 82 C -> slow tick lowers idle clock to 160.
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        io.copy_out_power = vec![(0, 50_000)];
+        ask(|a| { a.gpu_pct = 0; a.idle_khz = 1_290_000; });
+        seconds(io, &mut run, 3);
+        assert_eq!((run.tick_aux.idle_gov.mode(), io.registers.gpc_ndiv()), (pmu_pmgr::IdlePstateMode::LowPower, 172));
+        io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 82);
+        seconds(io, &mut run, 2);
+        assert_eq!((run.p0_state.restore.unwrap().tier, io.registers.gpc_ndiv()), (ThermalTier::Hot, 160));
     });
 }
 

@@ -3939,10 +3939,31 @@ fn run_runtime_engines(
                                     // The parameter or a clock lock may ask for more than the cap
                                     // allows (SD-186). A cap that falls between two of these
                                     // one-second steps counts from the next one.
-                                    let idle_ndiv = tick_aux.power_cap_gov.power_capped_idle_ndiv(
-                                        effective_pl_mw,
-                                        gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active),
-                                    );
+                                    let req_idle_ndiv =
+                                        gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active);
+                                    let in_low_power = tick_aux.idle_gov.mode()
+                                        == pmu_pmgr::IdlePstateMode::LowPower;
+                                    let idle_thermal_cap = if let Some(ref mut st) = p0_state.restore {
+                                        if (in_low_power && is_1hz_tick)
+                                            || req_idle_ndiv
+                                                > nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV
+                                        {
+                                            nv_rs_core::gpu::gv100_p0_boost::sample_gv100_thermal_tier(
+                                                regs,
+                                                st,
+                                                in_low_power,
+                                            )
+                                            .max_gpc_ndiv()
+                                        } else {
+                                            st.tier.max_gpc_ndiv()
+                                        }
+                                    } else {
+                                        u16::MAX
+                                    };
+                                    let idle_ndiv = tick_aux
+                                        .power_cap_gov
+                                        .power_capped_idle_ndiv(effective_pl_mw, req_idle_ndiv)
+                                        .min(idle_thermal_cap);
                                     let wake_cap = active_safety_ndiv_cap(
                                         tick_aux.power_cap_gov.ceiling(effective_pl_mw),
                                         p0_state.restore.as_ref(),
