@@ -2861,13 +2861,14 @@ class MainEndToEndTests(unittest.TestCase):
         self.assertEqual(cfg["tree"]["head"], "h")
 
     def test_a_host_oops_while_the_guest_ran_is_not_a_pass(self) -> None:
-        for value in ("128\n", "junk"):  # an oops, or a taint that can no longer be read
+        for value, needle in (("128\n", "oops taint bit set (128)"), ("junk", "cannot read the host taint")):
             rc, report, _, qemu_ran, _ = self._run(taint_after_qemu=value)
             self.assertTrue(qemu_ran)
             self.assertNotEqual(rc, 0, value)
             self.assertEqual((report["state"], report["passed"], report["host_oops_or_unknown_taint"]), ("failed", False, True), value)
+            self.assertIn(needle, report["host_oops_error"])
         rc, report, *_ = self._run(taint_after_qemu="0\n")
-        self.assertEqual((rc, report["passed"], report["host_oops_or_unknown_taint"]), (0, True, False))
+        self.assertEqual((rc, report["passed"], report["host_oops_or_unknown_taint"], report["host_oops_error"]), (0, True, False, None))
 
     def test_an_unknown_identity_refusal_names_the_unreadable_path(self) -> None:
         err = io.StringIO()
@@ -3999,6 +4000,55 @@ class SignalPolicyTests(unittest.TestCase):
             self.assertEqual(self._life(p, lambda: {"passed": True}, ph={"guest": True})[0]["state"], "passed")
             for st in ("errored", "timed_out", "interrupted", "refused"):
                 self.assertNotIn(st, vfio.FINAL_STATES)
+
+    def test_signal_preserves_concurrent_error_and_host_oops_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            # Concurrent bind/runtime error plus recorded SIGTERM keeps both in report["error"].
+            flag1 = vfio.SignalFlag()
+
+            def bind_failed_after_sigterm():
+                flag1.signum = 15
+                raise RuntimeError("failed to bind 0000:01:00.0 to vfio-pci")
+
+            rep, exc, _ = self._life(p, bind_failed_after_sigterm, flag=flag1)
+            self.assertEqual((rep["state"], exc.code), ("interrupted", 128 + 15))
+            self.assertIn("signal 15", rep["error"])
+            self.assertIn("failed to bind 0000:01:00.0 to vfio-pci", rep["error"])
+
+            # Concurrent host oops taint refusal plus recorded SIGTERM preserves host_oops_or_unknown_taint and detail.
+            flag2 = vfio.SignalFlag()
+            taint = p / "tainted"
+            taint.write_text("128\n")
+
+            def oops_after_sigterm():
+                flag2.signum = 15
+                vfio.check_oops_taint(taint, "binding 0000:01:00.0")
+
+            rep, exc, _ = self._life(p, oops_after_sigterm, flag=flag2)
+            self.assertEqual((rep["state"], exc.code), ("interrupted", 128 + 15))
+            self.assertTrue(rep["host_oops_or_unknown_taint"])
+            self.assertIn("oops taint bit set (128)", rep["host_oops_error"])
+            self.assertIn("signal 15", rep["error"])
+            self.assertIn("oops taint bit set (128)", rep["error"])
+
+            # Post-QEMU host oops plus late signal after do_run returned keeps both in report["error"].
+            flag3 = vfio.SignalFlag()
+
+            def late_signal_with_post_qemu_oops():
+                flag3.signum = 15
+                return {
+                    "passed": False,
+                    "booted": True,
+                    "host_oops_or_unknown_taint": True,
+                    "host_oops_error": "host kernel has oops taint bit set (128) before publishing the verdict",
+                }
+
+            rep, exc, _ = self._life(p, late_signal_with_post_qemu_oops, flag=flag3)
+            self.assertEqual((rep["state"], exc.code), ("interrupted", 128 + 15))
+            self.assertTrue(rep["host_oops_or_unknown_taint"])
+            self.assertIn("signal 15", rep["error"])
+            self.assertIn("oops taint bit set (128)", rep["error"])
 
 class RunDirectoryDesignTests(unittest.TestCase):
     def _two_gpus(self, sysfs: Path) -> None:

@@ -845,17 +845,21 @@ def validate_vfio_targets(
     return plans
 
 
+class HostOopsTaintError(RuntimeError):
+    """Raised when the host kernel reports the oops taint bit (128) or its taint file cannot be read."""
+
+
 def check_oops_taint(taint_file: Path, before: str, record: Optional[List[Dict[str, Any]]] = None) -> None:
     """Refuse further GPU work once the host kernel has oopsed (taint bit 128) or the taint cannot be read.
     `record` (the bindings already attempted) is named in the message; the report keeps it as well."""
     try:
         taint = int(taint_file.read_text().strip())
     except (OSError, ValueError) as exc:
-        raise RuntimeError(f"cannot read the host taint before {before}: {exc}; nothing further was touched") from exc
+        raise HostOopsTaintError(f"cannot read the host taint before {before}: {exc}; nothing further was touched") from exc
     if taint & 128:
         done = [f"{r['bdf']} ({r['before']} -> {r['after']})" for r in (record or [])]
-        raise RuntimeError(f"host kernel has oops taint bit set ({taint}) before {before}; nothing further was touched; "
-                           f"devices already switched: {', '.join(done) or 'none'}")
+        raise HostOopsTaintError(f"host kernel has oops taint bit set ({taint}) before {before}; nothing further was touched; "
+                                 f"devices already switched: {', '.join(done) or 'none'}")
 
 
 def ensure_all_vfio_bound(
@@ -1727,8 +1731,18 @@ def run_lifecycle(
         out["passed"] = False
     if unconfirmed:
         out["teardown_unconfirmed"] = True  # no PID is known; a reader must not treat the empty live_children as confirmed
+    if isinstance(exc_to_raise, HostOopsTaintError):
+        out["host_oops_or_unknown_taint"] = True
+        out["host_oops_error"] = str(exc_to_raise)
     if signum is not None and state == "interrupted":
-        out["error"] = f"signal {signum}" + (f"; {note}" if note else "")
+        parts = [f"signal {signum}"]
+        if note:
+            parts.append(note)
+        if error:
+            parts.append(error)
+        elif out.get("host_oops_error"):
+            parts.append(str(out["host_oops_error"]))
+        out["error"] = "; ".join(parts)
     elif error:
         out["error"] = error
     elif state == "errored":
@@ -3923,11 +3937,13 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         why_not = [n for n, ok in (("tree", tree_unchanged), ("ignored_inputs", ignored_unchanged),
                                    ("host_inputs", host_unchanged)) if not ok]
         inputs_ok = tree_unchanged and ignored_unchanged and host_unchanged  # tree_unchanged stays about the checkout
+        host_oops_error: Optional[str] = None
         try:  # a host oops while the guest ran (an unreadable taint counts) is no pass
             check_oops_taint(taint_file, "publishing the verdict", phase["bindings"])
             host_oops = False
-        except RuntimeError:
+        except RuntimeError as exc:
             host_oops = True
+            host_oops_error = str(exc)
         passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
             suites_passed(summaries)
         ) and inputs_ok and not host_oops
@@ -3950,6 +3966,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "host_inputs_after": host_after,
             "host_inputs_unchanged": host_unchanged,
             "host_oops_or_unknown_taint": host_oops,
+            "host_oops_error": host_oops_error,
             "inputs_changed_or_unknown": why_not,  # which identity made the run not pass, when it did not
         }
 
