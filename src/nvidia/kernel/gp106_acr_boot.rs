@@ -32,6 +32,7 @@ use nv_rs_core::{
     gpu::{
         acr_inputs::FLUSH_ADDRESS_REGISTER,
         acr_wpr_region,
+        bar0_poll::is_pri_fault_word,
         falcon_imem::{self, Transfer},
         firmware_pack::Pack,
         firmware_unpack::{self, Workspace},
@@ -909,7 +910,7 @@ fn wait_falcon_halt_io<R: RegisterIo>(
     for iter in 0..max_iters {
         cpuctl = read_checked_u32_io(io, base + 0x100)?;
         irqstat = read_checked_u32_io(io, base + 0x8)?;
-        if (cpuctl & 0x10) != 0 || (irqstat & 0x10) != 0 {
+        if falcon_halt_observed(cpuctl, irqstat) {
             return Ok((iter, cpuctl, irqstat, true));
         }
         delay();
@@ -936,9 +937,15 @@ fn wait_falcon_halt_with_hs_cleanup_io<R: RegisterIo>(
     }
 }
 
+/// Confirmed Falcon halt from `(CPUCTL, IRQSTAT)`: rejects PRI-fault words and
+/// any contradictory observation where `CPUCTL.STARTCPU` (bit 1) is still set
+/// (e.g. `CPUCTL = 0x12`, or `CPUCTL = 0x02` paired with `IRQSTAT.HALT = 0x10`).
 #[inline]
-fn is_pri_fault_word(w: u32) -> bool {
-    w == u32::MAX || (w & 0xfff0_0000) == 0xbad0_0000
+fn falcon_halt_observed(cpuctl: u32, irqstat: u32) -> bool {
+    !is_pri_fault_word(cpuctl)
+        && !is_pri_fault_word(irqstat)
+        && (cpuctl & 0x02) == 0
+        && ((cpuctl & 0x10) != 0 || (irqstat & 0x10) != 0)
 }
 
 #[inline]
@@ -2206,8 +2213,9 @@ pub(crate) fn clear_wpr1_obligation_and_release(guard: LockedGpuRegisters, lease
     lease.release_gp104_recovery_if_clean();
 }
 
+#[inline]
 fn falcon_cpuctl_halted(word: u32) -> bool {
-    !is_pri_fault_word(word) && (word & 0x10) != 0 && (word & 0x02) == 0
+    falcon_halt_observed(word, 0)
 }
 
 fn falcon_cpuctl_stopped(word: u32) -> bool {
@@ -2346,22 +2354,43 @@ pub(crate) fn retire_stage1_wpr1(
     allow_hw_unload: bool,
 ) -> Result<(), i32> {
     if !allow_hw_unload {
-        retain_wpr1_obligation(lease);
+        // Preserve `wpr_owned` independently of NVDEC-only pre-lock stop failures;
+        // only retain WPR1 when this driver already owns WPR1.
+        // SAFETY: called in sleepable runtime stop/rollback context with no register lock held.
+        if let Ok(mut guard) = unsafe { lease.lock_register_io() } {
+            if guard.gp104_pmu_i2c_recovery().wpr_owned() {
+                retain_wpr1_under_guard(&mut guard, false);
+            }
+        } else if lease.gp104_pmu_i2c_recovery().wpr_owned() {
+            retain_wpr1_obligation_without_guard(lease);
+        }
         return Ok(());
     }
     // SAFETY: called in sleepable runtime stop/rollback context with no register lock held.
     let mut guard = match unsafe { lease.lock_register_io() } {
         Ok(g) => g,
         Err(err) => {
-            retain_wpr1_obligation_without_guard(lease);
+            if lease.gp104_pmu_i2c_recovery().wpr_owned() {
+                retain_wpr1_obligation_without_guard(lease);
+            }
             return Err(err);
         }
     };
     let rec = guard.gp104_pmu_i2c_recovery();
     if rec.stage1_sec2_unresolved() || rec.stage1_nvdec_unresolved() {
-        retain_wpr1_under_guard(&mut guard, false);
+        // Preserve `wpr_owned` independently of Falcon-stop recovery obligations:
+        // an NVDEC-only failure before WPR1 lock must never fabricate `wpr_owned = true`
+        // (which could later misclassify and unload a foreign WPR1).
+        if rec.wpr_owned() {
+            retain_wpr1_under_guard(&mut guard, false);
+        }
         drop(guard);
         return Err(-16);
+    }
+    if !rec.wpr_owned() {
+        drop(guard);
+        lease.release_gp104_recovery_if_clean();
+        return Ok(());
     }
     let already_unlocked = if guard.gp104_pmu_i2c_recovery().pmu_unresolved() {
         false
@@ -2439,7 +2468,7 @@ pub(crate) fn retire_stage1_wpr1(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     extern crate std;
     use std::vec::Vec;
@@ -2509,7 +2538,7 @@ mod tests {
         buf
     }
 
-    fn make_bl_blob(entry_tag: u32, bl_bytes: u32, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn make_bl_blob(entry_tag: u32, bl_bytes: u32, payload: &[u8]) -> Vec<u8> {
         let h_off = 0x20usize;
         let d_off = 0x40usize;
         let mut blob = std::vec![0u8; d_off + payload.len()];
@@ -2523,7 +2552,7 @@ mod tests {
         blob
     }
 
-    fn make_hs_blob(sig_dbg: &[u8; 16], sig_prod: &[u8; 16], patch_loc: u32, data_sz: usize) -> Vec<u8> {
+    pub(crate) fn make_hs_blob(sig_dbg: &[u8; 16], sig_prod: &[u8; 16], patch_loc: u32, data_sz: usize) -> Vec<u8> {
         let h_off = 0x20usize;
         let sig_dbg_off = 0x50usize;
         let sig_prod_off = 0x60usize;
@@ -2552,7 +2581,7 @@ mod tests {
         blob
     }
 
-    fn make_lsf_sig(falcon_id: u32) -> [u8; 192] {
+    pub(crate) fn make_lsf_sig(falcon_id: u32) -> [u8; 192] {
         let mut sig = [0u8; 192];
         sig[0] = 0xa5; // prod signature non-zero
         sig[32] = 0x5a; // debug signature non-zero
@@ -2828,6 +2857,34 @@ mod tests {
         ] {
             let mut io = MockIo::new(&[(SEC2_BASE + 0x100, cpuctl), (SEC2_BASE + 0x8, irqstat)]);
             assert_eq!(wait_falcon_halt_io(&mut io, SEC2_BASE, 4, || {}), Err(-5));
+        }
+    }
+
+    #[test]
+    fn wait_falcon_halt_rejects_contradictory_startcpu_observations() {
+        // Contradictory states with `CPUCTL.STARTCPU` (bit 1) set must never report
+        // halted, matching `falcon_cpuctl_halted`: `0x12` (HALTED+STARTCPU) or `0x02`
+        // paired with `IRQSTAT.HALT = 0x10`.
+        for &(cpuctl, irqstat) in &[(0x12u32, 0x00u32), (0x12, 0x10), (0x02, 0x10)] {
+            assert!(!falcon_halt_observed(cpuctl, irqstat));
+            let reads = std::vec![
+                (SEC2_BASE + 0x100, cpuctl),
+                (SEC2_BASE + 0x8, irqstat),
+                (SEC2_BASE + 0x100, cpuctl),
+                (SEC2_BASE + 0x8, irqstat),
+            ];
+            let mut io = MockIo::new(&reads);
+            let (iters, _, _, halted) = wait_falcon_halt_io(&mut io, SEC2_BASE, 2, || {}).unwrap();
+            assert!(!halted);
+            assert_eq!(iters, 2);
+        }
+        // Legitimate halt observations (NS/LS `CPUCTL = 0x10` or HS-masked `CPUCTL = 0`
+        // with `IRQSTAT.HALT = 0x10`) still confirm halt.
+        for &(cpuctl, irqstat) in &[(0x10u32, 0x00u32), (0x00, 0x10)] {
+            assert!(falcon_halt_observed(cpuctl, irqstat));
+            let mut io = MockIo::new(&[(SEC2_BASE + 0x100, cpuctl), (SEC2_BASE + 0x8, irqstat)]);
+            let (_, _, _, halted) = wait_falcon_halt_io(&mut io, SEC2_BASE, 2, || {}).unwrap();
+            assert!(halted);
         }
     }
 

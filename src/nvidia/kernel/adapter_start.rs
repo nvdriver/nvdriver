@@ -4569,13 +4569,25 @@ mod pm_verify_tests {
         let _pool = crate::rmapi_node::lock_test_engine_pool();
         let gpu = GpuFixture::new_with_boot(DevinitProgress::Fresh, 0x1000_0000, 0x1360_0000);
         let lease = gpu.lease();
+        {
+            // Match `run_sec2_hs_acr`: WPR1 ownership and unresolved SEC2 stop are
+            // recorded before SEC2 HS ACR launch.
+            // SAFETY: test owns `lease` exclusively with no register lock held.
+            let guard = unsafe { lease.lock_register_io() }.expect("register lock");
+            let mut rec = guard.gp104_pmu_i2c_recovery();
+            rec.set_wpr_obligation(true);
+            rec.set_stage1_sec2_unresolved(true);
+            guard.set_gp104_pmu_i2c_recovery(rec);
+        }
         let before_writes = gpu.writes();
         let res = crate::gp106_acr_boot::retire_stage1_wpr1(&lease, None, None, false);
         assert_eq!(res, Ok(()));
         assert_eq!(gpu.writes() - before_writes, 0);
         // SAFETY: test owns `lease` exclusively with no register lock held.
         let guard = unsafe { lease.lock_register_io() }.expect("register lock");
-        assert!(guard.gp104_pmu_i2c_recovery().wpr_owned());
+        let rec = guard.gp104_pmu_i2c_recovery();
+        assert!(rec.wpr_owned());
+        assert!(rec.stage1_sec2_unresolved());
     }
 
     /// If standalone PMU WPR1 unload started and could not confirm PMU halt + HS exit

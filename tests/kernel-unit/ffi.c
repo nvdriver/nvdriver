@@ -34,10 +34,47 @@ int nv_rs_software_manager_lock(void) { return 0; }
 void nv_rs_software_manager_unlock(void) {}
 static const uint8_t *fixture_firmware_data;
 static size_t fixture_firmware_size;
+struct fixture_fw_entry {
+    const char *path;
+    const uint8_t *data;
+    size_t size;
+};
+static struct fixture_fw_entry fixture_fw_paths[24];
 void fixture_firmware_set(const uint8_t *data, size_t size)
 { fixture_firmware_data = data; fixture_firmware_size = size; }
+void fixture_firmware_clear_paths(void)
+{ memset(fixture_fw_paths, 0, sizeof(fixture_fw_paths)); }
+void fixture_firmware_register(const char *path, const uint8_t *data, size_t size)
+{
+    for (size_t i = 0; i < 24; i++) {
+        if (!fixture_fw_paths[i].path || strcmp(fixture_fw_paths[i].path, path) == 0) {
+            fixture_fw_paths[i].path = path;
+            fixture_fw_paths[i].data = data;
+            fixture_fw_paths[i].size = size;
+            return;
+        }
+    }
+}
 int nv_rs_firmware_request(void *pci, const uint8_t *name, const uint8_t **data, size_t *size, void **handle)
-{ (void)pci; (void)name; if (!fixture_firmware_data) return -2; *data = fixture_firmware_data; *size = fixture_firmware_size; *handle = (void *)fixture_firmware_data; return 0; }
+{
+    (void)pci;
+    if (name) {
+        for (size_t i = 0; i < 24; i++) {
+            if (fixture_fw_paths[i].path &&
+                strcmp(fixture_fw_paths[i].path, (const char *)name) == 0) {
+                *data = fixture_fw_paths[i].data;
+                *size = fixture_fw_paths[i].size;
+                *handle = (void *)fixture_fw_paths[i].data;
+                return 0;
+            }
+        }
+    }
+    if (!fixture_firmware_data) return -2;
+    *data = fixture_firmware_data;
+    *size = fixture_firmware_size;
+    *handle = (void *)fixture_firmware_data;
+    return 0;
+}
 void nv_rs_firmware_release(void *handle) { (void)handle; }
 int nv_rs_registry_close(void *context) { (void)context; return 0; }
 bool nv_rs_hardware_inventory(void) { return false; }
