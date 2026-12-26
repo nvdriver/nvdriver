@@ -494,6 +494,7 @@ struct nv_rs_drm_device {
 	struct drm_plane primary_planes[NV_RS_KMS_MAX_HEADS];
 	struct drm_plane cursor_planes[NV_RS_KMS_MAX_HEADS];
 	struct nv_rs_drm_connector connectors[NV_RS_KMS_MAX_CONNECTORS];
+	u64 conns_read_ns; /* when the state of the connectors was last read (nv_rs_conns_store) */
 };
 
 enum nv_rs_gem_kind {
@@ -5528,6 +5529,30 @@ static int nv_rs_conn_get_modes(struct drm_connector *connector)
 	return ret;
 }
 
+/* Takes over the state of every connector from a full query. */
+static void nv_rs_conns_store(struct nv_rs_drm_device *nv_dev,
+			      const struct nv_rs_kms_connector_info *conns, u32 count)
+{
+	u32 c, i;
+
+	for (c = 0; c < nv_dev->num_connectors; c++) {
+		struct nv_rs_kms_connector_info *info = &nv_dev->connectors[c].info;
+
+		for (i = 0; i < count; i++) {
+			if (conns[i].dpy_id == info->dpy_id) {
+				info->connected = conns[i].connected;
+				info->sor_index = conns[i].sor_index;
+				info->type = conns[i].type;
+				break;
+			}
+		}
+		/* A full snapshot may have more displays than fit in conns. */
+		if (i == count && count < NV_RS_KMS_MAX_CONNECTORS)
+			info->connected = 0;
+	}
+	nv_dev->conns_read_ns = ktime_get_ns();
+}
+
 static enum drm_connector_status nv_rs_conn_detect_kms(struct drm_connector *connector,
 						       bool force,
 						       struct nv_rs_kms_device *kms)
@@ -5543,26 +5568,17 @@ static enum drm_connector_status nv_rs_conn_detect_kms(struct drm_connector *con
 					       : connector_status_disconnected;
 	is_evo = nv_dev->caps.disp_class != 0U && nv_dev->caps.disp_class < 0xc370U;
 
-	if ((force || is_evo) && kms) {
+	/* DRM polls one connector after the other and each query is about all of them, so the first detect of a round
+	 * asks for the whole round. A forced one always asks. */
+	if (kms && (force || (is_evo && ktime_get_ns() - nv_dev->conns_read_ns >= NSEC_PER_SEC))) {
 		struct nv_rs_kms_connector_info *conns;
-		u32 count = 0, i;
+		u32 count = 0;
 
 		conns = kcalloc(NV_RS_KMS_MAX_CONNECTORS, sizeof(*conns), GFP_KERNEL);
 		if (conns) {
-			if (nv_kms.query_connectors(kms, conns,
-						    NV_RS_KMS_MAX_CONNECTORS, &count) == 0) {
-				for (i = 0; i < count; i++) {
-					if (conns[i].dpy_id == nv_conn->info.dpy_id) {
-						nv_conn->info.connected = conns[i].connected;
-						nv_conn->info.sor_index = conns[i].sor_index;
-						nv_conn->info.type = conns[i].type;
-						break;
-					}
-				}
-				/* A full snapshot may have more displays than fit in conns. */
-				if (i == count && count < NV_RS_KMS_MAX_CONNECTORS)
-					nv_conn->info.connected = 0;
-			}
+			if (nv_kms.query_connectors(kms, conns, NV_RS_KMS_MAX_CONNECTORS,
+						    &count) == 0)
+				nv_rs_conns_store(nv_dev, conns, count);
 			kfree(conns);
 		}
 	}
