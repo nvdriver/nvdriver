@@ -4628,9 +4628,10 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 	}
 
 	/* Physical DP/eDP only. Virtual fallback connectors are not sinks.
+	 * An EVO display has no DP_AUXCH_CTRL: its link training reads the sink itself (evo_dp.rs).
 	 * stock divergence SD-19: SET_MANUAL_DISPLAYPORT stays off unless
 	 * dp_manual_at_init=1. Stock sends it from the EvoMainLink ctor. */
-	if (probe_ok && dev->rm_disp_ready && dp_mask != 0U) {
+	if (probe_ok && dev->rm_disp_ready && dp_mask != 0U && !kms_is_evo(dev)) {
 		u32 id;
 
 		if (dp_manual_at_init) {
