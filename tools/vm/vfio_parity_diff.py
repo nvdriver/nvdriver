@@ -40,7 +40,7 @@ HWMON_END = "NV_PARITY_HWMON_END"
 # ga10x_cuda_smoke.py output: `NAME: OK ...`, `GA10X_CUDA_SMOKE_PASS`, `GA10X_CUDA_SMOKE_FAIL: <why>`.
 # Custom workloads can also report `NAME: FAIL ...` (including mixed-case or punctuation in NAME).
 SMOKE_LINE_RE = re.compile(r"^(?:([A-Z][A-Z0-9_]*):\s+(OK|FAIL)\b|(GA10X_CUDA_SMOKE_PASS)$|(GA10X_CUDA_SMOKE_FAIL)\b:?)\s*(.*)$")
-NAMED_FAIL_RE = re.compile(r"^([A-Za-z0-9_.:-]+):\s+FAIL\b\s*(.*)$")
+NAMED_FAIL_RE = re.compile(r"^([A-Za-z0-9_.-]+):\s+FAIL\b\s*(.*)$")
 BASELINE_STOCK_VERSION = "580.178.04"  # the only stock driver this parity baseline is defined against
 GSP_UP_RE = re.compile(r"ga10x:\s*GSP-RM up:.*?result\s+([0-9a-fA-F]+)\s+")
 DEVICE_LINE_RE = re.compile(r"^DEVICE:\s+(.+)$")  # name, compute capability, VRAM: must be the same device
@@ -188,10 +188,10 @@ def parse_workload_summary(log_text: str) -> dict[str, Any]:
             status = "FAIL" if sm.group(2) == "FAIL" or sm.group(4) else "PASS"
             detail = sm.group(5).strip()
             m = None
-        nf = None if (m or sm) else NAMED_FAIL_RE.match(s)
-        unparsed = not (m or sm or nf) and re.match(r"FAIL\b", s) is not None  # a FAIL line of any other shape is still a failure
-        dm = DEVICE_LINE_RE.match(s)
-        if dm and not (m or sm or nf):
+        dm = None if (m or sm) else DEVICE_LINE_RE.match(s)
+        nf = None if (m or sm or dm) else NAMED_FAIL_RE.match(s)
+        unparsed = not (m or sm or dm or nf) and re.match(r"FAIL\b", s) is not None  # a FAIL line of any other shape is still a failure
+        if dm:
             name, status, detail = "DEVICE", "INFO", dm.group(1).strip()
         if m or sm or nf or unparsed or dm:
             # Every occurrence is its own instance (per-GPU repeats of one check name must not

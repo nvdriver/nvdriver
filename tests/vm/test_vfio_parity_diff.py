@@ -716,6 +716,20 @@ class VfioParityDiffTests(unittest.TestCase):
         res = _compare(ok, "PASS a\n" + tele, ok, "PASS a\ncustom_check-1: FAIL bad checksum\n" + tele)
         self.assertFalse(res["passed"])
         self.assertEqual(res["rust"]["metrics"]["workload_counts"]["fail"], 1)
+        both_fail = _compare(
+            ok, "PASS a\ncustom_check-1: FAIL bad checksum\n" + tele,
+            ok, "PASS a\ncustom_check-1: FAIL bad checksum\n" + tele,
+        )
+        self.assertFalse(both_fail["passed"])
+        self.assertEqual(both_fail["stock"]["metrics"]["workload_counts"]["fail"], 1)
+        self.assertEqual(both_fail["rust"]["metrics"]["workload_counts"]["fail"], 1)
+        meta = vdiff.parse_workload_summary(
+            "DEVICE: NVIDIA Tesla V100: FAIL-safe\n"
+            "GPU-UUID: 0000:b3:00.0: FAIL closed\n"
+        )
+        self.assertEqual(meta["counts"]["fail"], 0)
+        self.assertEqual(meta["checks"]["DEVICE"], {"status": "INFO", "detail": "NVIDIA Tesla V100: FAIL-safe"})
+        self.assertNotIn("GPU-UUID: 0000:b3:00.0", meta["checks"])
 
     def test_parse_num_unit_converts_to_the_fields_canonical_unit(self) -> None:
         self.assertEqual(vdiff._parse_num_unit("8188 MiB"), 8188.0)
