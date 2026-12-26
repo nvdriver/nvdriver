@@ -2746,15 +2746,8 @@ impl Ga10xGpu {
             .map_err(|(e, _)| e)
     }
 
-    #[inline(never)]
-    fn rm_control_with_reply(
-        &mut self,
-        client: u32,
-        object: u32,
-        cmd: u32,
-        params: &mut [u8],
-        header: ControlHeader,
-    ) -> Result<(u32, bool), (i32, bool)> {
+    /// Writes a `GSP_RM_CONTROL` request to `scratch`; its length.
+    fn rm_control_request(&mut self, client: u32, object: u32, cmd: u32, params: &[u8]) -> Result<usize, (i32, bool)> {
         let h = RM_CONTROL_HEADER_BYTES;
         let len = params.len();
         let b = self.scratch(h + len).map_err(|e| (e, false))?;
@@ -2764,7 +2757,59 @@ impl Ga10xGpu {
         w(b, 8, cmd)?;
         w(b, 16, len as u32)?;
         fw::copy(&mut b[h..], params);
-        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, h + len)?;
+        Ok(h + len)
+    }
+
+    /// [`Self::rm_control_with_copyback_staged`] up to its wait ([`Ga10xGsp::park_send`]).
+    #[inline(never)]
+    pub fn rm_control_park(&mut self, client: u32, object: u32, cmd: u32, params: &[u8]) -> Result<u32, (i32, bool)> {
+        let len = self.rm_control_request(client, object, cmd, params)?;
+        // SAFETY: `scratch` is `SCRATCH_BYTES` long, checked by `rm_control_request`, and apart from the transport.
+        let tx = unsafe { core::slice::from_raw_parts(self.scratch, len) };
+        // SAFETY: this GPU owns its transport, and the caller holds the node's lock.
+        unsafe { &mut *self.gsp }.park_send(function::GSP_RM_CONTROL, tx)
+    }
+
+    #[cfg(test)]
+    pub fn test_gsp(&mut self) -> &mut Ga10xGsp {
+        // SAFETY: the test's transport outlives the GPU's slot.
+        unsafe { &mut *self.gsp }
+    }
+
+    /// [`Ga10xGsp::park_over`].
+    pub fn rm_control_over(&mut self, ticket: u32) -> bool {
+        // SAFETY: as in [`Self::rm_control_park`].
+        unsafe { &mut *self.gsp }.park_over(ticket)
+    }
+
+    /// [`Self::rm_control_with_copyback_staged`] after its wait ([`Ga10xGsp::park_collect`]).
+    #[inline(never)]
+    pub fn rm_control_collect(
+        &mut self,
+        ticket: u32,
+        cmd: u32,
+        params: &mut [u8],
+    ) -> Option<Result<(u32, bool), (i32, bool)>> {
+        // SAFETY: `scratch` is `SCRATCH_BYTES` long and apart from the transport; `&mut self` excludes other users.
+        let b = unsafe { core::slice::from_raw_parts_mut(self.scratch, SCRATCH_BYTES) };
+        // SAFETY: as in [`Self::rm_control_park`].
+        let reply = unsafe { &mut *self.gsp }.park_collect(ticket, b)?;
+        Some(reply.map_err(|e| (e, true)).and_then(|(res, n)| {
+            rm_control_reply(res, &b[..n.min(b.len())], cmd, params, ControlHeader::Required)
+        }))
+    }
+
+    #[inline(never)]
+    fn rm_control_with_reply(
+        &mut self,
+        client: u32,
+        object: u32,
+        cmd: u32,
+        params: &mut [u8],
+        header: ControlHeader,
+    ) -> Result<(u32, bool), (i32, bool)> {
+        let len = self.rm_control_request(client, object, cmd, params)?;
+        let (res, n) = self.rpc_scratch_staged(function::GSP_RM_CONTROL, len)?;
         let b = unsafe { core::slice::from_raw_parts(self.scratch, SCRATCH_BYTES) };
         rm_control_reply(res, &b[..n.min(b.len())], cmd, params, header)
     }

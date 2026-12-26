@@ -656,6 +656,31 @@ Existing entries keep their original numbers.
 - **Status:** open. Measured on an RTX 4090, 6 driver loads per build: beside a program that allocates and frees 4 GiB in
   a loop, `GPU_GET_ID` waits 0.08 ms at most (96 ms before, stock 131 ms).
 
+### SD-3145: with `lock_park=1` a control waits for GSP-RM without the RM API node's lock
+
+- **Stock:** 580.178.04 runs a control with `RMCTRL_FLAGS_API_LOCK_READONLY` (0x100) or `ROUTE_TO_PHYSICAL` (0x40)
+  under its API lock in READ mode (`_rmapiControlGetLockAccess`, `RmRouteToPhysicalLockBypass`). While GSP-RM answers,
+  other readers run; an allocation or a free waits.
+- **nvdriver:** by default every control keeps the one node lock while it waits. With the module parameter
+  `lock_park=1` a control of the list `PARKED_CONTROLS` keeps it for up to 1 ms, or 50 us when somebody wants it, and
+  then gives it to anybody, writers too. After the reply it runs again from the start, with every check made anew, and
+  takes the reply in place of sending. The list holds one control, `0x2080a0d1`. A control may join it only if
+  stock takes the read lock for it and no host state or kept answer follows its reply. A request is never sent twice:
+  when its reply is lost, or its object is on another GPU by then, the control fails. An object with the same handle,
+  made on the same GPU during the wait, gets the reply. The file's owner and its access to GPUs are those from before
+  the wait, as in SD-278.
+  One request per GPU waits this way; others wait under the lock, as do all on the R620 firmware interface and with
+  `gtt_evict_mapped=1`.
+- **Why:** each Vulkan process sends `0x2080a0d1` ten times a second. On one GA102 it made up 40 % of the time that the
+  lock was held (0.67 ms on average, 2 ms at most), and the display tick waited behind it for up to 6.6 ms (#1866).
+- **Stock's likely reason:** guess: its reader lock gives the same relief and needs no second run.
+- **Suspect it when:** with `lock_park=1` this control fails with an object error although GSP-RM ran it. Another thread
+  freed the object during the wait; stock would have made that free wait.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`with_unlocked_control_wait`, comment `stock divergence SD-3145`),
+  `src/nvidia/kernel/ga10x_gsp.rs` (`park_send`, `park_over`, `park_collect`), `src/nvidia/src/rmapi/server.rs`
+  (`PARKED_CONTROLS`).
+- **Status:** open, off by default. The numbers are from an older local version on one RTX 3090, not from this one.
+
 ### SD-79: a DMA segment that is not made of whole pages below 2^64 is refused
 - **Stock:** `nv_load_dma_map_scatterlist` (580.178.04 `nv-dma.c:298-324`) reads one address per page from every DMA
   segment and checks neither its alignment nor its end.

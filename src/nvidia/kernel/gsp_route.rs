@@ -5085,7 +5085,33 @@ pub(crate) fn pre_for_file(
     if cmd == nv_rs_core::rmapi::gpu::CMD_THERMAL_SYSTEM_EXECUTE_V2 && m.class == 0x2080 {
         nv_rs_core::rmapi::nvml_ctrl::thermal_system_execute_v2_clear_executed(params);
     }
-    let mut r = g.rm_control_with_copyback_staged(client, object, wire_cmd, params);
+    use nv_rs_core::rmapi::gpu::ControlWait;
+    let collected = match node.classes.control_wait {
+        ControlWait::Owed { gpu, ticket } => {
+            // it was sent: a lost reply, or an object that is on another GPU by now, sends it no second time
+            let lost = Err((crate::ga10x_gsp::ENODEV, true));
+            if gpu == m.gpu {
+                node.classes.control_wait = ControlWait::Inside;
+                Some(g.rm_control_collect(ticket, cmd, params).unwrap_or(lost))
+            } else {
+                Some(lost)
+            }
+        }
+        ControlWait::Outside if nv_rs_core::rmapi::server::PARKED_CONTROLS.contains(&cmd) => {
+            match g.rm_control_park(client, object, cmd, params) {
+                Ok(ticket) => {
+                    node.classes.control_wait = ControlWait::Owed { gpu: m.gpu, ticket };
+                    return Some(0);
+                }
+                Err(_) => None,
+            }
+        }
+        _ => None,
+    };
+    let mut r = match collected {
+        Some(r) => r,
+        None => g.rm_control_with_copyback_staged(client, object, wire_cmd, params),
+    };
     let mut remapped_policy_idx = None;
     if matches!(r, Ok((ST_NOT_SUPPORTED, _))) {
         if let Some((retry, eff_idx)) =
@@ -14467,6 +14493,18 @@ pub(crate) fn scrub_wait_over(gpu: u32, seq: u32) -> impl Fn() -> bool {
     move || ga10x::get(gpu).is_none_or(|g| crate::ga10x_scrub::wait_over(g, channel, seq))
 }
 
+/// [`crate::ga10x_gsp::Ga10xGsp::park_over`] of a GPU; also when the GPU is gone.
+pub(crate) fn control_wait_over(gpu: u32, ticket: u32) -> impl Fn() -> bool {
+    move || ga10x::get(gpu).is_none_or(|g| g.rm_control_over(ticket))
+}
+
+/// Gives up a parked control whose request did not come back for the reply.
+pub(crate) fn control_wait_abandon(gpu: u32, ticket: u32) {
+    if let Some(g) = ga10x::get(gpu) {
+        let _ = g.rm_control_collect(ticket, 0, &mut []);
+    }
+}
+
 pub(crate) fn scrub_chunks() -> usize {
     crate::ga10x_scrub::noted_len()
 }
@@ -23760,6 +23798,206 @@ mod tests {
         (handled, rd(&top, 28))
     }
 
+    const PARK_CONTROL: u32 = nv_rs_core::rmapi::server::PARKED_CONTROLS[0];
+    const PARK_BYTES: usize = 2024;
+    const PARK_GPU: u32 = 0x5e00;
+    /// On the same transport, so that the test sees what is sent to either.
+    const PARK_OTHER_GPU: u32 = 0x5f00;
+    /// `(owner, client, subdevice)` of two programs.
+    const PARK_PROGRAMS: [(u64, u32, u32); 2] =
+        [(0x7795, 0xc1e0_0f05, 0x2080_0f05), (0x7796, 0xc1e0_0f06, 0x2080_0f06)];
+
+    std::thread_local! {
+        static WHILE_UNLOCKED: core::cell::Cell<Option<std::boxed::Box<dyn FnOnce()>>> =
+            const { core::cell::Cell::new(None) };
+    }
+
+    unsafe extern "C" {
+        fn fixture_lock_park(on: bool);
+        fn fixture_clock_advance(ns: u64);
+        fn nv_rs_test_set_current_task(active: bool, tgid: u32, start: u64, uid: u32, nice: i32, desktop: bool);
+    }
+
+    fn park_gsp() -> &'static mut crate::ga10x_gsp::Ga10xGsp {
+        ga10x::get(PARK_GPU).unwrap().test_gsp()
+    }
+
+    /// `test` with two programs on a GPU whose GSP-RM has `replies` ready, but has written none of them yet.
+    fn with_park_programs(on: bool, replies: &[(u32, &[u8])], test: impl FnOnce(*mut Node, u32)) {
+        use crate::rmapi_node::test_locks::{AFTER_UNLOCK, DEPTH};
+        let _engines = crate::rmapi_node::lock_test_engine_pool();
+        DEPTH.set(0);
+        AFTER_UNLOCK.set(None);
+        WHILE_UNLOCKED.set(None);
+        // SAFETY: fixture switches; the kernel-unit tests run on one thread.
+        unsafe {
+            fixture_gsp_regs(true);
+            fixture_lock_park(on);
+            nv_rs_test_set_current_task(true, 4243, 1, 1000, 0, false);
+        }
+        crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+            let written = gsp.test_replies_written(0);
+            ga10x::with_two_test_control_gpus(PARK_GPU, PARK_OTHER_GPU, gsp, || {
+                let gpu = PARK_GPU;
+                let node = crate::rmapi_node::test_rmapi_node();
+                let added = crate::rmapi_node::add_test_gpu(node.node, (gpu >> 8) as u8, 0x2684, 0x1920_00a1);
+                assert_eq!(added, gpu);
+                for (owner, client, subdev) in PARK_PROGRAMS {
+                    let root = Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY };
+                    assert!(add(root));
+                    assert!(add(Mirror { object: subdev, parent: client, class: 0x2080, ..root }));
+                    // SAFETY: the test owns the node.
+                    unsafe { crate::rmapi_node::test_client(node.node, 0, owner, client, subdev) };
+                }
+                test(node.node, written);
+                assert!(WHILE_UNLOCKED.take().is_none(), "the lock was never free");
+                assert!(!park_gsp().test_parked().0);
+                PARK_PROGRAMS.map(|(_, client, _)| drop_client(gpu, client));
+            });
+        });
+        // SAFETY: as above.
+        unsafe {
+            nv_rs_test_set_current_task(false, 0, 0, 0, 0, false);
+            fixture_lock_park(false);
+            fixture_gsp_regs(false);
+        }
+    }
+
+    /// An ioctl of a program: it takes the node's lock once and gives it back once.
+    fn park_ioctl(node: *mut Node, owner: u64, escape: u32, top: &mut [u8], params: &mut [u8]) {
+        use crate::rmapi_node::test_locks::DEPTH;
+        assert_eq!(DEPTH.replace(1), 0);
+        // SAFETY: the test owns the node, and no reference into it lives.
+        let result = unsafe { crate::rmapi_node::test_execute(node, owner, escape, top, params) };
+        assert!(matches!(result, 0 | 1), "1: only `top` is copied back");
+        assert_eq!(DEPTH.replace(0), 1, "the call returns with the lock");
+    }
+
+    /// The parked control of program `who`: `(status, first word of the parameters)`.
+    fn park_control(node: *mut Node, who: usize, asked: u32) -> (u32, u32) {
+        let (owner, client, subdev) = PARK_PROGRAMS[who];
+        let (mut top, mut params) = ([0u8; 32], [0u8; PARK_BYTES]);
+        wr(&mut top, 0, client);
+        wr(&mut top, 4, subdev);
+        wr(&mut top, 8, PARK_CONTROL);
+        wr(&mut top, 16, 0x1000);
+        wr(&mut top, 24, params.len() as u32);
+        wr(&mut params, 0, asked);
+        park_ioctl(node, owner, 0x2a, &mut top, &mut params);
+        (rd(&top, 28), rd(&params, 0))
+    }
+
+    fn park_reply(word: u32) -> std::vec::Vec<u8> {
+        const HEADER: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+        let mut reply = std::vec![0u8; HEADER + PARK_BYTES];
+        wr(&mut reply, HEADER, word);
+        reply
+    }
+
+    fn while_unlocked(step: impl FnOnce() + 'static) {
+        use crate::rmapi_node::test_locks::{AFTER_UNLOCK, DEPTH};
+        WHILE_UNLOCKED.set(Some(std::boxed::Box::new(step)));
+        AFTER_UNLOCK.set(Some(|| {
+            assert_eq!(DEPTH.get(), 0, "the lock is free");
+            WHILE_UNLOCKED.take().expect("a step")();
+        }));
+    }
+
+    /// While one program's control waits, another's runs from start to end. Each is sent once and gets its own reply,
+    /// though the second one's wait reads both.
+    #[test]
+    fn a_control_runs_while_another_waits_for_gsp_rm() {
+        let control = fw::function::GSP_RM_CONTROL;
+        with_park_programs(true, &[(control, &park_reply(0x11)), (control, &park_reply(0x22))], |node, written| {
+            while_unlocked(move || {
+                park_gsp().test_replies_written(written);
+                assert_eq!(park_control(node, 1, 2), (0, 0x22));
+            });
+            assert_eq!(park_control(node, 0, 1), (0, 0x11));
+            assert_eq!(park_gsp().test_cmdq_writes(), 2);
+            for (page, (_, client, subdev)) in PARK_PROGRAMS.into_iter().enumerate() {
+                const HEADER: usize = nv_rs_core::gpu::gsp_rpc::RM_CONTROL_HEADER_BYTES;
+                let sent = park_gsp().test_cmdq_payload(page as u32, HEADER + 4);
+                assert_eq!([rd(&sent, 0), rd(&sent, 4), rd(&sent, HEADER)], [client, subdev, page as u32 + 1]);
+            }
+        });
+    }
+
+    #[test]
+    fn a_control_does_not_park_without_lock_park() {
+        use crate::rmapi_node::test_locks::UNLOCKS;
+        with_park_programs(false, &[(fw::function::GSP_RM_CONTROL, &park_reply(0x11))], |node, written| {
+            park_gsp().test_replies_written(written);
+            let before = UNLOCKS.get();
+            assert_eq!(park_control(node, 0, 1), (0, 0x11));
+            assert_eq!(UNLOCKS.get(), before);
+            assert_eq!(park_gsp().test_parked(), (false, false, 0));
+        });
+    }
+
+    /// Another thread frees the client while its control waits. The free reads the control's reply, which reaches
+    /// nobody, and the control is not sent again.
+    #[test]
+    fn a_client_freed_while_its_control_waits() {
+        let replies: [(u32, &[u8]); 2] =
+            [(fw::function::GSP_RM_CONTROL, &park_reply(0x11)), (fw::function::FREE, &[0; 16])];
+        with_park_programs(true, &replies, |node, written| {
+            while_unlocked(move || {
+                park_gsp().test_replies_written(written);
+                let (owner, client, _) = PARK_PROGRAMS[0];
+                let mut top = [0u8; 16];
+                wr(&mut top, 0, client);
+                wr(&mut top, 8, client);
+                park_ioctl(node, owner, 0x29, &mut top, &mut []);
+                assert_eq!(rd(&top, 12), 0);
+            });
+            assert_eq!(park_control(node, 0, 1), (nv_rs_core::rmapi::status::INVALID_CLIENT.0, 1));
+            assert_eq!(park_gsp().test_cmdq_writes(), 2);
+        });
+    }
+
+    /// The transport was started again during the wait, or the handles name an object on another GPU by now.
+    #[test]
+    fn a_control_whose_reply_is_lost_is_not_sent_again() {
+        with_park_programs(true, &[], |node, _| {
+            while_unlocked(|| park_gsp().test_forget_parked());
+            assert_eq!(park_control(node, 0, 1), (ST_INVALID_STATE, 1));
+            assert_eq!(park_gsp().test_cmdq_writes(), 1);
+        });
+        with_park_programs(true, &[(fw::function::GSP_RM_CONTROL, &park_reply(0x11))], |node, written| {
+            let (owner, client, subdev) = PARK_PROGRAMS[0];
+            while_unlocked(move || {
+                park_gsp().test_replies_written(written);
+                drop_client(PARK_GPU, client);
+                let root =
+                    Mirror { gpu: PARK_OTHER_GPU, owner, client, object: client, class: CLASS_ROOT, ..EMPTY };
+                assert!(add(root));
+                assert!(add(Mirror { object: subdev, parent: client, class: 0x2080, ..root }));
+            });
+            assert_eq!(park_control(node, 0, 1), (ST_INVALID_STATE, 1));
+            assert_eq!(park_gsp().test_cmdq_writes(), 1);
+            drop_client(PARK_OTHER_GPU, client);
+        });
+    }
+
+    #[test]
+    fn a_control_that_gsp_rm_never_answers_ends_after_10_s() {
+        with_park_programs(true, &[], |node, _| {
+            let start = crate::ga10x_gsp::now_ns();
+            while_unlocked(|| {
+                // SAFETY: moves the test's clock.
+                unsafe { fixture_clock_advance(9_000_000_000) };
+                // SAFETY: as above.
+                while_unlocked(|| unsafe { fixture_clock_advance(1_000_000_000) });
+            });
+            let (status, word) = park_control(node, 0, 1);
+            assert!(crate::ga10x_gsp::now_ns() - start >= 10_000_000_000);
+            assert_eq!((status, word), (ST_INVALID_STATE, 1));
+            assert_eq!(park_gsp().test_cmdq_writes(), 1, "it is not sent again");
+            assert_eq!(park_gsp().test_parked(), (false, true, 1));
+        });
+    }
+
     /// `HEAP_RECLAIMABLE` (0x44) of `FB_GET_INFO` under a driver profile is the size of the shrinkable page pools,
     /// answered without a GSP-RM control: alone, in `cuMemGetInfo`'s request (with the cached 0x10) and through v1.
     /// 580.178.04 has no such index and leaves it to GSP-RM.
@@ -26203,14 +26441,6 @@ mod tests {
         unsafe extern "C" {
             fn fixture_pci_create() -> *mut c_void;
             fn fixture_pci_close(pci: *mut c_void) -> i32;
-            fn nv_rs_test_set_current_task(
-                active: bool,
-                tgid: u32,
-                start_time: u64,
-                uid: u32,
-                nice: i32,
-                has_desktop_cap: bool,
-            );
         }
         struct CurrentTaskGuard;
         impl CurrentTaskGuard {
@@ -28375,16 +28605,6 @@ mod tests {
         const FILE: u64 = 0xbbbb_0308;
         const CMD: u32 = 0x2080_0308;
 
-        unsafe extern "C" {
-            fn nv_rs_test_set_current_task(
-                active: bool,
-                tgid: u32,
-                start_time: u64,
-                uid: u32,
-                nice: i32,
-                has_desktop_cap: bool,
-            );
-        }
         // SAFETY: the test-only current-task stub; the tests run one at a time.
         unsafe { nv_rs_test_set_current_task(true, 4244, 1, 1000, 0, false) };
 

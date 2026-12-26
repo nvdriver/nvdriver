@@ -1525,6 +1525,10 @@ void fixture_gtt_evict(bool on);
 void fixture_gtt_evict(bool on) { gtt_evict = on; }
 bool nv_rs_rmapi_gtt_evict_enabled(void) { return gtt_evict; }
 bool nv_rs_rmapi_evict_mapped_enabled(void) { return false; }
+static _Thread_local bool lock_park;
+void fixture_lock_park(bool on);
+void fixture_lock_park(bool on) { lock_park = on; }
+bool nv_rs_rmapi_lock_park_enabled(void) { return lock_park; }
 bool nv_rs_uvm_trylock(void) { return true; }
 void nv_rs_uvm_unlock(void) {}
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_gtt_coherent, u32, u64)

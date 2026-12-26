@@ -143,6 +143,7 @@ int nv_rs_modeset_rearm_vblank_intr(u32 gpu_id, u32 head);
 
 /* gtt_evict is in effect: video memory may move to system memory. */
 bool nv_rs_rmapi_gtt_evict_enabled(void);
+bool nv_rs_rmapi_lock_park_enabled(void);
 /* gtt_evict_mapped is in effect: mapped video memory may move to system memory. */
 bool nv_rs_rmapi_evict_mapped_enabled(void);
 size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap);
