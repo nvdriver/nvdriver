@@ -5760,10 +5760,9 @@ fn publish_vbios_limits_and_vf(
     let memory_policy = vbios_limits.and_then(|_| {
         crate::rmapi_node::vbios_memory_power_policy(field!(io, pmu_vbios).as_ref()?.bytes())
     });
-    *field!(io, memory_power_limit) = nv_rs_core::gpu::thermal_power::ThermalPowerLimit::new(
-        memory_policy,
-        vbios_limits.map_or(0, |(min_mw, _, _)| min_mw),
-    );
+    let (min_mw, _, max_mw) = vbios_limits.unwrap_or_default();
+    *field!(io, memory_power_limit) =
+        nv_rs_core::gpu::thermal_power::ThermalPowerLimit::new(memory_policy, min_mw, max_mw);
     for input in input_limits.iter().filter(|input| input.is_set()) {
         // SAFETY: the logger consumes only scalar values.
         unsafe {

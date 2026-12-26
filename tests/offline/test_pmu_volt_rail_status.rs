@@ -4701,7 +4701,7 @@ fn hot_memory_lowers_the_clock_through_the_runtime_tick_and_recovers() {
             hold_from: NvTemp::from_celsius(84), release_below: NvTemp((85 * 32 - 159) << 3),
             fast_mw: 15_000, down_mw: 5_000, up_mw: 5_000,
         };
-        *io.state.memory_power_limit.borrow_mut() = ThermalPowerLimit::new(Some(policy), 100_000);
+        *io.state.memory_power_limit.borrow_mut() = ThermalPowerLimit::new(Some(policy), 100_000, 250_000);
         io.copy_out_power = vec![(0, 200_000)];
         io.registers.hbm_celsius.set(Some(87));
         for _ in 0..5 { tick_once(io, &mut run); }

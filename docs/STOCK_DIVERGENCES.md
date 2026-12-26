@@ -3101,8 +3101,9 @@ a new entry starts at SD-26.
   sends its rows to the PMU (`_nv014583rm` `0x8dc0a0`). Every 100 ms the PMU reads the hottest HBM2 stack and evaluates
   the memory row (85 C on a Tesla V100 PCIe, 95 C on a Quadro GV100; PMU `0x822d`, `0x8452`, `0x84b4`), filing a limit
   on the total power policy (`0x15615`, `0x156db`) without changing the memory clock: 5 W below measured power above
-  the limit, 15 W below more than 1 C above, hold from 1 C below on, +5 W below that, and release about 5 C below,
-  reporting `SW_THERMAL` (`0x20`; PMU `0x15b83`, `_nv015017rm` `0x867210`, `_nv050849rm` `0x868b00`).
+  the limit, 15 W below more than 1 C above, hold from 1 C below on, +5 W below that, and release about 5 C below.
+  Recovery waits while a lower limit controls the policy. It steps or releases toward the policy maximum and
+  remembers the memory row's own request (`0x8575`–`0x85d0`). Stock reports `SW_THERMAL` (`0x20`; PMU `0x15b83`, `_nv015017rm` `0x867210`, `_nv050849rm` `0x868b00`).
 - **nvdriver:** while active with temperature and power readings, the worker applies the memory row every 200 ms through
   `PowerCapGovernor` (555 MHz floor, `SW_POWER_CAP` `0x4`). The GPU die keeps its fixed thermal steps.
 - **Why:** nvdriver sends the PMU neither the HBM2 thermal device (SD-230) nor a thermal policy.
