@@ -16,22 +16,26 @@ pub struct Gp104FramebufferGeometry {
     pub lts_count: u32,
 }
 
-fn check_pri(value: u32) -> Result<u32, NvStatus> {
-    if is_pri_error(value) {
-        return Err(crate::rmapi::status::INVALID_STATE);
+struct CheckedRegisterIo<'a, R>(&'a mut R);
+
+impl<R: RegisterIo> RegisterIo for CheckedRegisterIo<'_, R> {
+    fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+        let value = self.0.read32(offset)?;
+        if is_pri_error(value) {
+            return Err(crate::rmapi::status::INVALID_STATE);
+        }
+        Ok(value)
     }
-    Ok(value)
+
+    fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        self.0.write32(offset, value)
+    }
 }
 
-fn read_checked<R: RegisterIo>(io: &mut R, reg: u32) -> Result<u32, NvStatus> {
-    check_pri(io.read32(reg)?)
-}
-
-fn fuse_checked<R: RegisterIo + gr_level::FuseDiagnostics>(
-    io: &mut R,
-    reg: u32,
-) -> Result<u32, NvStatus> {
-    check_pri(gr_level::fuse_read(io, false, true, reg)?)
+impl<R: gr_level::FuseDiagnostics> gr_level::FuseDiagnostics for CheckedRegisterIo<'_, R> {
+    fn jtag_asserted(&mut self) -> Result<(), NvStatus> {
+        self.0.jtag_asserted()
+    }
 }
 
 impl Gp104FramebufferGeometry {
@@ -41,9 +45,10 @@ impl Gp104FramebufferGeometry {
         io: &mut R,
         ram_type: u32,
     ) -> Result<Self, NvStatus> {
+        let mut io = CheckedRegisterIo(io);
         // GP104 OBJFUSE+118 returns the low 16 bits for these disable masks.
-        let max_fbios = read_checked(io, 0x2_243c)?;
-        let disabled_fbios = fuse_checked(io, 0xc14)? & 0xffff;
+        let max_fbios = io.read32(0x2_243c)?;
+        let disabled_fbios = gr_level::fuse_read(&mut io, false, true, 0xc14)? & 0xffff;
         let active_fbios = if max_fbios >= u32::BITS {
             !disabled_fbios
         } else {
@@ -53,7 +58,7 @@ impl Gp104FramebufferGeometry {
         let half = if active == 0 {
             0
         } else {
-            (fuse_checked(io, 0xc00)? & active_fbios).count_ones()
+            (gr_level::fuse_read(&mut io, false, true, 0xc00)? & active_fbios).count_ones()
         };
         // _nv044800rm uses 32-bit channels when any active FBIO is half-width.
         let bus_width_bits = if half != 0 {
@@ -63,13 +68,13 @@ impl Gp104FramebufferGeometry {
         } else {
             active * 2 * 32
         };
-        let fbp_count = read_checked(io, 0x12_0074)? & 31;
-        let disabled_fbps = fuse_checked(io, 0xd38)? & 0xffff;
-        let max_fbps = read_checked(io, 0x2_2438)? & 31;
-        let ltc_count = read_checked(io, crate::mmu::placement::LTC_COUNT)? & 31;
-        let lts_per_ltc = read_checked(io, 0x14_0480)?;
+        let fbp_count = io.read32(0x12_0074)? & 31;
+        let disabled_fbps = gr_level::fuse_read(&mut io, false, true, 0xd38)? & 0xffff;
+        let max_fbps = io.read32(0x2_2438)? & 31;
+        let ltc_count = io.read32(crate::mmu::placement::LTC_COUNT)? & 31;
+        let lts_per_ltc = io.read32(0x14_0480)?;
         let lts_count = ltc_count * (lts_per_ltc >> 28);
-        let cache = read_checked(io, 0x14_058c)?;
+        let cache = io.read32(0x14_058c)?;
         let slice_size_kib = cache & 0xffff;
         let slices_per_ltc = (cache >> 16) & 31;
         // _nv044942rm completes the calculation in 32-bit registers.
@@ -245,6 +250,7 @@ mod tests {
 
         for reg in [
             0x2_243c,
+            gr_level::JTAG_REGISTER,
             gr_level::FUSE_BLOCK + 0xc14,
             gr_level::FUSE_BLOCK + 0xc00,
             0x12_0074,
