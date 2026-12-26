@@ -637,27 +637,13 @@ pub const fn request_under_safety_cap(
     }
 }
 
-/// Calibrated GV100 VID0 PWM duty for a given GPC NDIV (period = 160).
-///
-/// Derived from live stock 580.178.04 VF points on Tesla V100-SXM2-32GB:
-/// - `NDIV 173 (1297.5 MHz)` -> `duty 68 (0x44)`
-/// - `NDIV 179 (1342.5 MHz)` -> `duty 72 (0x48)`
-/// - Extrapolated slope `+2/3` duty per NDIV + 1-step margin:
-///   - `NDIV 160 (1200.0 MHz)` -> `duty 62 (0x3e)`
-///   - `NDIV 184 (1380.0 MHz)` -> `duty 76 (0x4c)`
-///   - `NDIV 204 (1530.0 MHz)` -> `duty 90 (0x5a)`
+/// GV100 VID0 PWM duty (`period = 160`, `6.25 mV` / step from `300 mV`) matching
+/// [`super::pmu_volt::target_volt_uv_for_ndiv`] so direct PWM writes and PMU V/F scaling
+/// share one voltage curve (`duty 72..=96` = `750.0..=900.0 mV`).
 #[inline]
 pub const fn vid_duty_for_ndiv(ndiv: u16) -> u32 {
-    if ndiv <= 160 {
-        return 62;
-    }
-    let delta = (ndiv as u32) - 160;
-    let duty = 62 + (delta * 2 + 1) / 3 + 1;
-    if duty > 96 {
-        96
-    } else {
-        duty
-    }
+    let target_uv = super::pmu_volt::target_volt_uv_for_ndiv(ndiv);
+    target_uv.saturating_sub(300_000) / super::pmu_volt::VOLT_STEP_UV
 }
 
 #[inline]
@@ -3485,12 +3471,14 @@ mod tests {
         let orig_snapshot = p0_restore.unwrap();
         let mut applied_gpc_ndiv = init_step.applied;
 
-        // Live sysfs retune to 160: `vid_duty_for_ndiv(160)` writes duty 62 (< 67), so
-        // `boost_gv100_p0`'s post-write readback clamps effective GPC NDIV down to 142.
+        // Live sysfs retune to 160 when a PRIV-locked rail drops to duty 0x3e (687.5 mV)
+        // before post-write readback, so `boost_gv100_p0` clamps effective GPC NDIV to 142.
         let tick_cap =
             boot_volt_max_gpc_ndiv_for_pwm(rd(&mut gpu, VID0_PWM_0), rd(&mut gpu, VID0_PWM_1))
                 .min(boot_cap);
         assert_eq!(tick_cap, 172);
+        let mut locked = Locked(gpu);
+        locked.set_rail(687_500);
         let retune_step = notice.retune_with_cap(
             160,
             false,
@@ -3499,12 +3487,13 @@ mod tests {
             p0_restore.is_some(),
             |ndiv| {
                 assert_eq!(ndiv, 160);
-                match boost_gv100_p0(&mut gpu, ndiv, |_| {}) {
+                match boost_gv100_p0(&mut locked, ndiv, |_| {}) {
                     P0BoostStatus::Boosted { saved, .. } => Some(saved.cur_gpc_ndiv),
                     _ => None,
                 }
             },
         );
+        let mut gpu = locked.0;
         assert_eq!(
             retune_step,
             P0GpcRetune {
@@ -3723,9 +3712,19 @@ mod tests {
         }
 
         for (bad0, bad1, drop_writes, expected_rail_duty) in [
-            (u32::MAX, u32::MAX, false, 62u32),
-            (0xa0u32, 0x1ffu32 | VID_PWM_TRIGGER, true, 62u32),
-            (0xa0u32, 0x1ffu32, false, vid_duty_for_ndiv(172)),
+            (u32::MAX, u32::MAX, false, vid_duty_for_ndiv(124)),
+            (
+                0xa0u32,
+                0x1ffu32 | VID_PWM_TRIGGER,
+                true,
+                vid_duty_for_ndiv(124),
+            ),
+            (
+                0xa0u32,
+                0x1ffu32,
+                false,
+                vid_duty_for_ndiv(DEFAULT_P0_GPC_NDIV),
+            ),
         ] {
             let fail_vid_reads = core::cell::Cell::new(false);
             let mut gpu = PersistentPostSettleFailVid {
@@ -3736,16 +3735,15 @@ mod tests {
                 bad_pwm1: bad1,
             };
             let P0BoostStatus::Boosted { mut saved, .. } =
-                boost_gv100_p0(&mut gpu, BOOT_VOLT_MAX_GPC_NDIV, |_| {})
+                boost_gv100_p0(&mut gpu, DEFAULT_P0_GPC_NDIV, |_| {})
             else {
                 panic!("expected initial boost");
             };
-            assert_eq!(saved.cur_gpc_ndiv, 172);
-            assert_eq!(saved.cur_vid_duty, vid_duty_for_ndiv(172));
+            assert_eq!(saved.cur_gpc_ndiv, DEFAULT_P0_GPC_NDIV);
+            assert_eq!(saved.cur_vid_duty, vid_duty_for_ndiv(DEFAULT_P0_GPC_NDIV));
 
-            // Request downclock 172 -> 124 (duty 71 -> 62); after VR_SETTLE_US, all VID
-            // reads fail. Because clocks were ramped down BEFORE writing duty 62, no domain
-            // is ever left above what duty 62 supports (cap 142, GPC 124).
+            // Request downclock 190 -> 124 (duty 86 -> 72); after VR_SETTLE_US, all VID
+            // reads fail. Clocks were ramped down BEFORE lowering duty.
             let st = boost_gv100_p0(&mut gpu, 124, |us| {
                 if us == VR_SETTLE_US {
                     fail_vid_reads.set(true);
@@ -3763,12 +3761,12 @@ mod tests {
             for &base in &[NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS] {
                 assert!(
                     ((rd(&mut gpu, base + NAFLL_OFF_SW_FREQ_REQ) >> 4) & 0x1ff) <= 142,
-                    "fabric domain {base:#x} must be capped <= 142 before lowering duty to 62"
+                    "fabric domain {base:#x} must be capped <= 142 before lowering duty"
                 );
             }
 
-            // Caller reconciles retained state: old duty 71 is invalidated so thermal_tick
-            // will reprogram VID0_PWM before raising GPC back to 172 once reads recover.
+            // Caller reconciles retained state: old duty is invalidated so thermal_tick
+            // will reprogram VID0_PWM before raising GPC back once reads recover.
             saved.sync_after_failed_boost(&mut gpu);
             assert_eq!(saved.cur_vid_duty, VID_DUTY_UNKNOWN);
             assert_eq!(saved.cur_gpc_ndiv, 124);
@@ -3776,10 +3774,13 @@ mod tests {
             fail_vid_reads.set(false);
             gpu.inner.regs.insert(THERM_TEMP_C, 40);
             let recovered = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
-            assert_eq!(recovered, Some((40, ndiv_to_khz(172))));
-            assert_eq!(saved.cur_gpc_ndiv, 172);
-            assert_eq!(saved.cur_vid_duty, vid_duty_for_ndiv(172));
-            assert_eq!(rd(&mut gpu, VID0_PWM_1), vid_duty_for_ndiv(172));
+            assert_eq!(recovered, Some((40, ndiv_to_khz(DEFAULT_P0_GPC_NDIV))));
+            assert_eq!(saved.cur_gpc_ndiv, DEFAULT_P0_GPC_NDIV);
+            assert_eq!(saved.cur_vid_duty, vid_duty_for_ndiv(DEFAULT_P0_GPC_NDIV));
+            assert_eq!(
+                rd(&mut gpu, VID0_PWM_1),
+                vid_duty_for_ndiv(DEFAULT_P0_GPC_NDIV)
+            );
         }
     }
 
@@ -3903,7 +3904,7 @@ mod tests {
         }
     }
 
-    /// The rail that the boost writes for a GPC of 150 is 687.5 mV, which carries 142. The clocks are there before it.
+    /// On a step down to GPC 150, clocks reach 150's targets before VID0_PWM_1 is written.
     #[test]
     fn the_boost_lowers_the_clocks_before_it_writes_a_lower_rail() {
         struct RailWrites(MockGv100, u32);
@@ -3913,7 +3914,7 @@ mod tests {
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
                 if offset == VID0_PWM_1 {
-                    assert_eq!(requested(&mut self.0), [134, 127, 132, 142]);
+                    assert_eq!(requested(&mut self.0), [142, 135, 139, 150]);
                     self.1 += 1;
                 }
                 self.0.write32(offset, value)
@@ -4208,7 +4209,7 @@ mod tests {
             fail: &fail,
         };
         gpu.inner.regs.insert(VID0_PWM_0, P0_VID_PERIOD);
-        gpu.inner.regs.insert(VID0_PWM_1, 71);
+        gpu.inner.regs.insert(VID0_PWM_1, 80);
         for &base in &NAFLLS {
             gpu.inner.regs.insert(
                 base + NAFLL_OFF_SW_FREQ_REQ,
@@ -4219,7 +4220,7 @@ mod tests {
         let baseline = snapshot_gv100_p0_baseline(&mut gpu).expect("pre-write baseline");
         assert_eq!(baseline.orig_ndiv, [160; 4]);
         assert_eq!(baseline.vid_pwm0, P0_VID_PERIOD);
-        assert_eq!(baseline.vid_pwm1, 71);
+        assert_eq!(baseline.vid_pwm1, 80);
 
         // First attempt lowers clocks to [142, 142, 142, 124], writes duty 62, then fails.
         let st = boost_gv100_p0(&mut gpu, 124, |us| {
@@ -4258,7 +4259,7 @@ mod tests {
                 self.inner.read32(offset)
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                if offset == VID0_PWM_1 && (value & 0xfff) == 71 {
+                if offset == VID0_PWM_1 && (value & 0xfff) == 80 {
                     *self.vid_raised = true;
                 }
                 if NAFLLS.iter().any(|&b| offset == b + NAFLL_OFF_SW_FREQ_REQ) {
@@ -4289,10 +4290,10 @@ mod tests {
                 160
             );
         }
-        assert_eq!(rd(&mut gpu, VID0_PWM_1), 71);
+        assert_eq!(rd(&mut gpu, VID0_PWM_1), 80);
 
         // Now repeat a failed attempt and verify a later successful retry inherits `baseline`
-        // instead of capturing the already-modified [142, 142, 142, 124]/62 state.
+        // instead of capturing the already-modified state.
         let st2 = boost_gv100_p0(&mut gpu, 124, |us| {
             if us == VR_SETTLE_US {
                 fail.set(true);
@@ -4307,7 +4308,7 @@ mod tests {
         let retained = saved.with_baseline(baseline);
         assert_eq!(retained.orig_ndiv, [160; 4]);
         assert_eq!(retained.vid_pwm0, P0_VID_PERIOD);
-        assert_eq!(retained.vid_pwm1, 71);
+        assert_eq!(retained.vid_pwm1, 80);
         assert_eq!(retained.cur_gpc_ndiv, 172);
 
         // Teardown with `retained` restores the untouched pre-first-write clocks and VID0_PWM.
@@ -4322,7 +4323,7 @@ mod tests {
             );
         }
         assert_eq!(rd(&mut gpu, VID0_PWM_0), P0_VID_PERIOD);
-        assert_eq!(rd(&mut gpu, VID0_PWM_1), 71);
+        assert_eq!(rd(&mut gpu, VID0_PWM_1), 80);
     }
 
     #[test]
@@ -5044,5 +5045,60 @@ mod tests {
                 "bus-error saved baseline must return Incomplete"
             );
         }
+    }
+
+    #[test]
+    fn vid_duty_matches_vf_curve_and_locked_750mv_steps_never_detour_down() {
+        struct LockedTrace(Locked, Vec<(usize, u16)>);
+        impl RegisterIo for LockedTrace {
+            fn read32(&mut self, o: u32) -> Result<u32, NvStatus> {
+                self.0.read32(o)
+            }
+            fn write32(&mut self, o: u32, v: u32) -> Result<(), NvStatus> {
+                if let Some(i) = NAFLLS.iter().position(|b| b + NAFLL_OFF_SW_FREQ_REQ == o) {
+                    self.1.push((i, ((v >> 4) & 0x1ff) as u16));
+                }
+                self.0.write32(o, v)
+            }
+        }
+        // Locked 750 mV rail: upward cap steps write only upward (no detour below start).
+        for (from, to) in [(150u16, 152), (158, 160), (80, 86)] {
+            let mut gpu = LockedTrace(Locked(MockGv100::new(BOOT0_GV100)), Vec::new());
+            gpu.0.set_rail(750_000);
+            assert!(matches!(
+                boost_gv100_p0(&mut gpu, from, |_| {}),
+                P0BoostStatus::Boosted { .. }
+            ));
+            let start = requested(&mut gpu.0 .0);
+            gpu.1.clear();
+            assert!(matches!(
+                boost_gv100_p0(&mut gpu, to, |_| {}),
+                P0BoostStatus::Boosted { .. }
+            ));
+            assert!(!gpu.1.is_empty());
+            assert!(
+                gpu.1.iter().all(|&(d, n)| u32::from(n) >= start[d]),
+                "{from}->{to}: {:?}",
+                gpu.1
+            );
+            assert_eq!(
+                requested(&mut gpu.0 .0),
+                p0_targets(to, u16::MAX).map(u32::from)
+            );
+        }
+        for ndiv in [40u16, 74, 150, 160, 172, 180, 184, 190, 204, 220] {
+            let want = super::pmu_volt::target_volt_uv_for_ndiv(ndiv);
+            assert_eq!(
+                vid_pwm_to_rail_uv(P0_VID_PERIOD, vid_duty_for_ndiv(ndiv)),
+                Some(want)
+            );
+        }
+        let mut low = Locked(MockGv100::new(BOOT0_GV100));
+        low.set_rail(668_750);
+        assert!(matches!(
+            boost_gv100_p0(&mut low, 172, |_| {}),
+            P0BoostStatus::Boosted { .. }
+        ));
+        assert_eq!(requested(&mut low.0), p0_targets(172, 124).map(u32::from));
     }
 }
