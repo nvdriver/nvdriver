@@ -22,6 +22,23 @@ TRACE_BAR0 = ROOT / "target/trace/b3-bar0.txt"
 UVM_SRC = Path("/usr/src/nvidia-srv-580.178.04/nvidia-uvm")
 REPORT_OUT = ROOT / "reports/mock-gv100-diff.json"
 
+# Audited 580.178.04 power/NVML control-table entries. The exact table record is
+# 32 bytes: pFunc+0, flags+8, access+0xc, methodId+0x10, paramSize+0x14. Keep
+# these in one place so the oracle fixtures and the table-driven guard cannot
+# drift to a previous record's command.
+POWER_ORACLE_BINDINGS = {
+    0x2080E61E: ("_nv058597rm", 12),
+    0x2080E623: ("_nv058588rm", 76),
+    0x2080A61D: ("_nv058596rm", 12),
+    0x2080A61F: ("_nv058598rm", 8),
+    0x2080A61A: ("_nv058592rm", 4432),
+    0x2080A618: ("_nv058593rm", 8620),
+    0x2080A612: ("_nv058589rm", 11680),
+    0x20808546: ("_nv058647rm", 24),
+    0x2080A014: ("_nv058406rm", 12),
+    0x2080013F: ("_nv057831rm", 136),
+}
+
 sys.path.insert(0, str(ROOT / "tools"))
 from rmapi_binary_emulator import Emulator  # noqa: E402
 
@@ -1830,8 +1847,8 @@ def check_rm_controls_unicorn_oracle() -> dict:
         ("0x2080a622(A)", False, "_nv058586rm", b"\xaa" * 64, 0x40, b"\xaa" * 64),
         ("0x2080b406(0)", False, "_nv057611rm", b"\x00" * 64, 0x0, b"\x00" * 64),
         ("0x2080b406(A)", False, "_nv057611rm", b"\xaa" * 1544, 0x0, b"\x00" * 1544),
-        ("0x2080e623(0)", False, "_nv058588rm", b"\x00" * 64, 0x40, b"\x00" * 64),
-        ("0x2080e623(A)", False, "_nv058588rm", b"\xaa" * 64, 0x40, b"\xaa" * 64),
+        ("0x2080e623(0)", False, POWER_ORACLE_BINDINGS[0x2080E623][0], b"\x00" * POWER_ORACLE_BINDINGS[0x2080E623][1], 0x40, b"\x00" * POWER_ORACLE_BINDINGS[0x2080E623][1]),
+        ("0x2080e623(A)", False, POWER_ORACLE_BINDINGS[0x2080E623][0], b"\xaa" * POWER_ORACLE_BINDINGS[0x2080E623][1], 0x40, b"\xaa" * POWER_ORACLE_BINDINGS[0x2080E623][1]),
         ("0x2080e633(0)", False, "_nv058565rm", b"\x00" * 64, 0x40, b"\x00" * 64),
         ("0x2080e633(A)", False, "_nv058565rm", b"\xaa" * 64, 0x40, b"\xaa" * 64),
         ("0x2080e634(0)", False, "_nv058564rm", b"\x00" * 64, 0x56, b"\x00" * 64),
@@ -3639,6 +3656,9 @@ def check_nvml_controls_unicorn_oracle() -> dict:
     """Verify NVML RM control handlers in original nv-kernel.o_binary via Unicorn:
     _nv058647rm (0x20808546), _nv058593rm (0x2080a618), _nv058589rm (0x2080a612),
     _nv058598rm (0x2080a61f), _nv058406rm (0x2080a014), _nv057831rm (0x2080013f).
+
+    These cases cover only the null-subengine early-return path (0x56); they do
+    not establish full parameter contracts or power-policy enforcement.
     """
     emu = Emulator()
     diffs = []
@@ -3657,12 +3677,12 @@ def check_nvml_controls_unicorn_oracle() -> dict:
     # All sub-engine pointers (GPU+0x2068 perf, +0x2078 therm, +0x22e0 inforom, +0x22e8 pmgr) are 0
     # -> each handler must return 0x56 (NV_ERR_NOT_SUPPORTED) without faulting.
     cases = [
-        ("0x20808546", "_nv058647rm", 0x56),
-        ("0x2080a618", "_nv058593rm", 0x56),
-        ("0x2080a612", "_nv058589rm", 0x56),
-        ("0x2080a61f", "_nv058598rm", 0x56),
-        ("0x2080a014", "_nv058406rm", 0x56),
-        ("0x2080013f", "_nv057831rm", 0x56),
+        ("0x20808546", POWER_ORACLE_BINDINGS[0x20808546][0], 0x56),
+        ("0x2080a618", POWER_ORACLE_BINDINGS[0x2080A618][0], 0x56),
+        ("0x2080a612", POWER_ORACLE_BINDINGS[0x2080A612][0], 0x56),
+        ("0x2080a61f", POWER_ORACLE_BINDINGS[0x2080A61F][0], 0x56),
+        ("0x2080a014", POWER_ORACLE_BINDINGS[0x2080A014][0], 0x56),
+        ("0x2080013f", POWER_ORACLE_BINDINGS[0x2080013F][0], 0x56),
     ]
     for cmd_hex, sym, expected_rc in cases:
         if sym not in emu.by_name:
