@@ -1518,15 +1518,20 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
     let next_duty = vid_duty_for_ndiv(next_ndiv);
     let duty_known = state.cur_vid_duty != VID_DUTY_UNKNOWN;
     let volt_synced = duty_known && state.cur_vid_duty == next_duty;
+    let cur_ndiv = state.cur_gpc_ndiv;
     if state.fabric_pending
-        && state.cur_gpc_ndiv == next_ndiv
-        && duty_known
-        && state.cur_vid_duty >= next_duty
+        && cur_ndiv <= next_ndiv
+        && if duty_known {
+            state.cur_vid_duty >= vid_duty_for_ndiv(cur_ndiv)
+        } else {
+            !thermal_vid_write_allowed(regs, state.cur_vid_duty, cur_ndiv)
+        }
     {
-        // The rail can still be high from a held drop. Let the fabric catch up
-        // before checking which voltage its clocks need.
+        // The rail can still be high from a held drop. Let the fabric catch up with the GPC
+        // before checking which voltage its clocks need. Without a record of the duty the rail
+        // comes first, unless one of the clocks holds it.
         let pending = &mut state.fabric_pending;
-        let _ = ramp_gpc_with_fabric(regs, next_ndiv, next_ndiv, pending, &mut delay_us);
+        let _ = ramp_gpc_with_fabric(regs, cur_ndiv, cur_ndiv, pending, &mut delay_us);
     }
     if !tier_changed && state.cur_gpc_ndiv == next_ndiv && volt_synced {
         return None;
@@ -1537,6 +1542,10 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         // PRIV-locked silicon), proceed only when the live rail already supports `next_ndiv`.
         // Read it even when the duty stays the same: the rail may be lower than what was written last.
         if !volt_synced {
+            // A rail held for a clock that has not followed can be higher than `next_ndiv` needs.
+            if !thermal_vid_write_allowed(regs, state.cur_vid_duty, next_ndiv) {
+                return None;
+            }
             match write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
                 VidWriteResult::Applied => delay_us(VR_SETTLE_US),
                 VidWriteResult::Unchanged => {}
@@ -4224,6 +4233,70 @@ mod tests {
             assert_eq!(saved.tier, ThermalTier::Hot);
             assert_eq!(gpu.1.contains(&VID0_PWM_1), writes_vid, "duty={duty}");
         }
+    }
+
+    #[test]
+    fn a_rail_held_for_the_fabric_stays_until_it_has_followed() {
+        let nvd_request = NAFLL_NVD + NAFLL_OFF_SW_FREQ_REQ;
+        // The hot step leaves NVD behind. Then, while the card stays hot or cools to the next tier, NVD first
+        // still refuses and later follows. The driver may have lost its record of the duty.
+        for (temp, target) in [(82, HOT_GPC_NDIV), (74, 180)] {
+            for known in [true, false] {
+                let mut gpu = Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0);
+                let P0BoostStatus::Boosted { mut saved, .. } =
+                    boost_gv100_p0(&mut gpu, 190, |_| {})
+                else {
+                    panic!("expected boost");
+                };
+                gpu.0.regs.insert(THERM_TEMP_C, 82);
+                gpu.2 = nvd_request;
+                thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+                gpu.0.regs.insert(THERM_TEMP_C, temp);
+                if !known {
+                    saved.cur_vid_duty = VID_DUTY_UNKNOWN;
+                }
+                for (refused, gpc, rail) in [(nvd_request, HOT_GPC_NDIV, 190), (0, target, target)]
+                {
+                    gpu.2 = refused;
+                    for _ in 0..2 {
+                        thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+                    }
+                    let duty = rd(&mut gpu, VID0_PWM_1) & 0xfff;
+                    assert_eq!(
+                        duty,
+                        vid_duty_for_ndiv(rail),
+                        "{temp} C {known} {refused:#x}"
+                    );
+                    assert_eq!(saved.cur_gpc_ndiv, gpc, "{temp} C {known} {refused:#x}");
+                }
+                assert_eq!(
+                    requested(&mut gpu.0),
+                    p0_targets(target, u16::MAX).map(u32::from)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_gpc_below_its_target_does_not_take_the_rail_from_the_fabric() {
+        let mut gpu = Written(MockGv100::new(BOOT0_GV100), Vec::new(), 0);
+        let P0BoostStatus::Boosted { mut saved, .. } = boost_gv100_p0(&mut gpu, 190, |_| {}) else {
+            panic!("expected boost");
+        };
+        assert!(write_nafll_ndiv(&mut gpu.0, NAFLL_GPC, 74));
+        gpu.0.regs.insert(THERM_TEMP_C, 82);
+        gpu.1.clear();
+        thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+        thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+        let vid = gpu.1.iter().position(|&addr| addr == VID0_PWM_1).unwrap();
+        for base in [NAFLL_XBAR, NAFLL_NVD, NAFLL_SYS] {
+            assert!(gpu.1[..vid].contains(&(base + NAFLL_OFF_SW_FREQ_REQ)));
+        }
+        assert_eq!(rd(&mut gpu, VID0_PWM_1), vid_duty_for_ndiv(HOT_GPC_NDIV));
+        assert_eq!(
+            requested(&mut gpu.0),
+            p0_targets(HOT_GPC_NDIV, u16::MAX).map(u32::from)
+        );
     }
 
     #[test]
