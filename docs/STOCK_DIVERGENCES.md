@@ -3480,6 +3480,8 @@ a new entry starts at SD-26.
   For each returned row it selects one address for reservation (`+0 << 12` at `0x4e9f50` when nonzero, `+8 << 12` at
   `0x4e9f81` when zero; `_nv043851rm` `0x4d07b7` -> `_nv035539rm` `0x72de20` handles allocation failure, per SD-125).
   There is no unknown-mode branch and no fallback to `0x9a050c` bit 0 (SD-113).
+  A page that stock itself retires on a board with HBM gets the same address in both places (`_nv045624rm`
+  `0x492ac4..0x492b21`, stored by `_nv037297rm` `0x774c32..0x774c54`), so such an entry adds no extra page here.
 - **nvdriver:** `refresh_ecc_enabled` reads `0x9a050c` (`NV_PFB_FBPA_ECC_CONTROL`), retrying once if the first read
   fails or returns a PRI-fault word. If no valid reading has been seen yet (`GpuFacts::known_ecc_enabled() == None`),
   activation still succeeds and `apply_live_inforom_retired_pages` excludes the deduplicated union of both the ECC-on

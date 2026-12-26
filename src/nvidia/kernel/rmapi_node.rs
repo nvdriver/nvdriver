@@ -5374,6 +5374,9 @@ fn unknown_ecc_mode_retries_once_and_excludes_both_pfns_up_to_128_pages() {
             apply_live_inforom_retired_pages(node, gpu_id, None, ptr::null_mut(), false),
             Ok(())
         );
+        // The list that a client can ask for still has one row per entry.
+        assert_eq!(node.gpus.pbl_status(gpu_id), NvStatus::OK);
+        assert_eq!(node.gpus.pbl_entries(gpu_id).map(|entries| entries.count), Some(MAX));
         let list = node.classes.memory.retired_pages();
         assert_eq!(list.len(), MAX * 2);
         assert!(list.contains(&(gpu_id, 0x1000 << 12)));
@@ -5391,9 +5394,12 @@ fn unknown_ecc_mode_retries_once_and_excludes_both_pfns_up_to_128_pages() {
         {
             let pbl = &mut (*ptr::addr_of_mut!(INFOROM_SCAN_SCRATCH)).pbl;
             *pbl = nv_rs_core::gpu::vbios_devinit::PblEntries::EMPTY;
-            (pbl.status, pbl.count) = (NvStatus::OK, 2);
+            (pbl.status, pbl.count) = (NvStatus::OK, 4);
             (pbl.ecc_on[0], pbl.ecc_off[0]) = (0x3000, 0x3000);
             (pbl.ecc_on[1], pbl.ecc_off[1]) = (0x3001, 0x3002);
+            // One page twice, once the bits above the 28-bit PFN are masked off, and a repeated entry.
+            (pbl.ecc_on[2], pbl.ecc_off[2]) = (0x1000_3003, 0x2000_3003);
+            (pbl.ecc_on[3], pbl.ecc_off[3]) = (0x3001, 0x3002);
         }
         assert_eq!(
             apply_live_inforom_retired_pages(&mut *test_node.node, gpu2, None, ptr::null_mut(), false),
@@ -5401,7 +5407,7 @@ fn unknown_ecc_mode_retries_once_and_excludes_both_pfns_up_to_128_pages() {
         );
         assert_eq!(
             (*test_node.node).classes.memory.retired_pages(),
-            [(gpu2, 0x3000 << 12), (gpu2, 0x3001 << 12), (gpu2, 0x3002 << 12)]
+            [0x3000, 0x3001, 0x3003, 0x3002].map(|pfn: u64| (gpu2, pfn << 12))
         );
     }
 }
