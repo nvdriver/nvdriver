@@ -8,7 +8,7 @@ Rules (AGENTS.md §1.4):
 - A divergence is any behaviour that differs from stock on purpose: a shortcut, a simplification, a different
   mechanism, a missing step. Unknown or accidental differences are bugs, not entries.
 - Each entry has a unique ID (`SD-<pr>`, or `SD-<pr>b`, `SD-<pr>c`, ... when one PR adds multiple entries; existing
-  sequential IDs `SD-1`..`SD-25x` keep their numbers and are never reused). The code site says `stock divergence SD-<id>`
+  sequential IDs `SD-1` through the 200s keep their numbers and are never reused). The code site says `stock divergence SD-<id>`
   in its comment, so `rg 'SD-<id>\b'` finds both ends.
 - When a divergence is removed, mark the entry **Closed** with the commit instead of deleting it.
 - "Stock's likely reason" is a guess unless it cites a source; label it so.
