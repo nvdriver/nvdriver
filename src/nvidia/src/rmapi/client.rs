@@ -562,6 +562,13 @@ pub fn copy_configured_driver_version(out: &mut [u8; 64]) -> usize {
     GLOBAL_VERSION_STORE.copy_configured(out)
 }
 
+fn version_matches_major(v: &[u8], major: &[u8]) -> bool {
+    crate::le::idx::eq(v, major)
+        || (v.len() > major.len()
+            && crate::le::idx::eq(&v[..major.len()], major)
+            && v[major.len()] == b'.')
+}
+
 /// Whether `version` names a userspace major this build has an ABI for. Empty and
 /// `auto` are valid; the supported majors are 580 (R580), 615 (GMC profile), 620
 /// (R620) and 621 (the compiled-in 621 profile). Unsupported majors such as 595 are
@@ -573,17 +580,13 @@ pub fn driver_version_major_supported(version: &[u8]) -> bool {
         .position(|&b| b == 0)
         .unwrap_or(version.len());
     let v = &version[..end];
-    if v.is_empty() || v == b"auto" {
+    if v.is_empty() || crate::le::idx::eq(v, b"auto") {
         return true;
     }
-    v == b"580"
-        || v.starts_with(b"580.")
-        || v == b"615"
-        || v.starts_with(b"615.")
-        || v == b"620"
-        || v.starts_with(b"620.")
-        || v == b"621"
-        || v.starts_with(b"621.")
+    version_matches_major(v, b"580")
+        || version_matches_major(v, b"615")
+        || version_matches_major(v, b"620")
+        || version_matches_major(v, b"621")
 }
 
 /// Whether `version` names a userspace release a non-negotiating caller may hint at (a mapped
@@ -598,7 +601,7 @@ pub fn caller_hint_major_supported(version: &[u8]) -> bool {
         .position(|&b| b == 0)
         .unwrap_or(version.len());
     let v = &version[..end];
-    driver_version_major_supported(v) || v == b"610" || v.starts_with(b"610.")
+    driver_version_major_supported(v) || version_matches_major(v, b"610")
 }
 
 /// Sets an optional runtime override for the reported driver version string (e.g.
