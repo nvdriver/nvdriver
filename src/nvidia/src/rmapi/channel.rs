@@ -55,6 +55,8 @@ pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_TWOD: u32 = 0x902d;
+/// `KEPLER_INLINE_TO_MEMORY_B`: a graphics engine class, as `0x902d` (stock class database, `ENG_GR`).
+pub const CLASS_I2M: u32 = 0xa140;
 pub const CLASS_NVDEC_GM107: u32 = 0xa0b0;
 pub const CLASS_NVENC_GM107: u32 = 0xc0b7;
 pub const CLASS_NVDEC_GP100: u32 = 0xc1b0;
@@ -89,7 +91,7 @@ pub const fn is_compute_mmio_class(class: u32) -> bool {
 
 #[inline]
 pub const fn is_gr_class(class: u32) -> bool {
-    is_compute_class(class) || class == CLASS_3D_VOLTA || class == CLASS_TWOD
+    is_compute_class(class) || matches!(class, CLASS_3D_VOLTA | CLASS_TWOD | CLASS_I2M)
 }
 
 #[inline]
@@ -1182,6 +1184,11 @@ pub trait Engine {
         None
     }
 
+    /// The number of the interrupt that the kernel has for `gpu` now. `None` without an active engine for it.
+    fn irq_line(&mut self, _gpu: u32) -> Option<u32> {
+        None
+    }
+
     /// `0x20801816` `NV2080_CTRL_CMD_BUS_GET_PEX_LANE_COUNTERS` on `gpu`: the PEX lane error
     /// status and the four lane error counters, read from BAR0 into `params`.
     /// Defaults to `NOT_SUPPORTED`, the answer the control dispatch keeps when no engine is
@@ -1574,6 +1581,24 @@ fn note_blocked_free<A: RmAlloc>(
     }
 }
 
+/// Frees the places of the scrubs that have ended. Without a grant or a free, nothing else does. False: the gpu's video
+/// memory is held.
+pub(super) fn collect_ended_scrubs<A: RmAlloc>(
+    memory: &mut memory::Table<A>,
+    engine: &mut dyn Engine,
+    gpu: u32,
+) -> bool {
+    // Settle before collect. A free during a hold is parked, not named by the
+    // live semaphore. Collecting first would drop a span this free did not submit.
+    if matches!(settle_scrub_fault(memory, engine, gpu), ScrubSettle::Held) {
+        return false;
+    }
+    if let Some(done) = engine.video_scrub_sample(gpu) {
+        memory.collect_scrubbed(gpu, done);
+    }
+    true
+}
+
 /// Scrub-on-free for every physical piece of a freed video backing.
 #[inline(never)]
 pub fn scrub_freed_video<A: RmAlloc>(
@@ -1587,14 +1612,9 @@ pub fn scrub_freed_video<A: RmAlloc>(
     if bytes == 0 {
         return;
     }
-    // Settle before collect. A free during a hold is parked, not named by the
-    // live semaphore. Collecting first would drop a span this free did not submit.
-    if matches!(settle_scrub_fault(memory, engine, gpu), ScrubSettle::Held) {
+    if !collect_ended_scrubs(memory, engine, gpu) {
         note_blocked_free(memory, engine, gpu, offset, bytes, scatter_id);
         return;
-    }
-    if let Some(done) = engine.video_scrub_sample(gpu) {
-        memory.collect_scrubbed(gpu, done);
     }
     let staged = memory.stage_video_extents(offset, bytes, scatter_id);
     let Ok(n) = staged else {
@@ -2365,13 +2385,13 @@ fn schedule_param_values(params: &[u8]) -> Option<(bool, bool, bool)> {
 }
 
 fn word(params: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(params[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(params, offset)
 }
 fn quad(params: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(params[offset..offset + 8].try_into().unwrap())
+    crate::le::idx::u64(params, offset)
 }
 fn put(params: &mut [u8], offset: usize, value: u32) {
-    params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(params, offset, value);
 }
 
 /// The RAMFC services of `fifo::initialize_ramfc` for a channel that is being built: the
@@ -3205,12 +3225,13 @@ impl<A: RmAlloc> Table<A> {
         };
         // A group that has channels keeps its subcontext mode.
         let members = self.member_count(request.client, group_handle);
-        // Pascal's six-bit TSG length is checked before allocating a CHID
-        // or modifying any channel/runlist state.
-        let max_members = if request.class == CLASS_CHANNEL_PASCAL {
-            63
-        } else {
-            MAX_GROUP_CHANNELS
+        // The runlist entry's TSG length is checked before allocating a CHID
+        // or modifying any channel/runlist state: Pascal's has six bits, and
+        // GM107's `NV_RAMRL_ENTRY_TSG_LENGTH_MAX` is 0x20.
+        let max_members = match request.class {
+            CLASS_CHANNEL_MAXWELL => 32,
+            CLASS_CHANNEL_PASCAL => 63,
+            _ => MAX_GROUP_CHANNELS,
         };
         if members >= max_members {
             cleanup_rm_group(self, engine);
@@ -5839,7 +5860,7 @@ impl<A: RmAlloc> Table<A> {
             // embedded_param_copy.c: rmapiParamsAcquire on paramCopies[0]
             // (pChannelHandleList) zeroes the pointer before returning INVALID_ARGUMENT.
             if params.len() >= 16 {
-                params[8..16].copy_from_slice(&[0; 8]);
+                crate::le::idx::put_u64(params, 8, 0);
             }
             return status::INVALID_ARGUMENT;
         }
@@ -5895,7 +5916,7 @@ impl<A: RmAlloc> Table<A> {
             Err(status) => return status,
         };
         let total = image::context_buffer_total(&buffers[..count]);
-        params[8..16].copy_from_slice(&total.to_le_bytes());
+        crate::le::idx::put_u64(params, 8, total);
         status::OK
     }
 
