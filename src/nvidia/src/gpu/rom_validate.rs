@@ -39,7 +39,7 @@ pub(super) fn is_header_signature(signature: u32) -> bool {
     [0x52494350, 0x5344504e, 0x53494752].contains(&signature)
 }
 fn put(record: &mut [u8; 0x58], offset: usize, value: u32) {
-    record[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(record, offset, value);
 }
 /// Exact optional NPDE override in `_nv000307rm`.
 pub(super) fn npde(

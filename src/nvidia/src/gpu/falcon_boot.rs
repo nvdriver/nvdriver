@@ -204,9 +204,9 @@ impl<B: BootIo> Bootstrap<B> {
                 .map_err(Error::Service)?,
         );
         let address = B::mapped_address(self.ownership.image.as_ref().unwrap());
-        descriptor[0x24..0x2c].copy_from_slice(&address.to_le_bytes());
-        let data = u64::from_le_bytes(descriptor[0x40..0x48].try_into().unwrap());
-        descriptor[0x40..0x48].copy_from_slice(&data.wrapping_add(address).to_le_bytes());
+        crate::le::idx::put_u64(descriptor, 0x24, address);
+        let data = crate::le::idx::u64(descriptor, 0x40);
+        crate::le::idx::put_u64(descriptor, 0x40, data.wrapping_add(address));
         self.io
             .bind_instance(self.ownership.vm.as_mut().unwrap(), 1)
             .map_err(Error::Unavailable)?;

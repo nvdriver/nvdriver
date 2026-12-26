@@ -30,7 +30,7 @@ fn checked(a: usize, b: usize) -> Result<usize, Error> {
         .ok_or(Error::Bounds)
 }
 fn put(record: &mut [u8; 88], at: usize, value: u32) {
-    record[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(record, at, value);
 }
 fn allocation<S: Storage>(storage: &mut S, size: usize) -> Result<Option<S::Buffer>, Error> {
     match storage.allocate(size) {
@@ -74,8 +74,10 @@ pub fn acquire<S: Storage, R: Read, T: timeout::Io>(
                 diagnostics[0] = 5;
                 return Ok(NvStatus(0x51));
             };
-            next.as_mut()
-                .copy_from_slice(&output.as_ref().ok_or(Error::Storage)?.as_ref()[..bytes]);
+            crate::le::idx::copy(
+                next.as_mut(),
+                &output.as_ref().ok_or(Error::Storage)?.as_ref()[..bytes],
+            );
             storage.free(output.replace(next).ok_or(Error::Storage)?);
         }
         *declared = bytes;
@@ -174,17 +176,18 @@ fn assemble<S: Storage, R: Read, T: timeout::Io>(
                     return Ok(NvStatus(0x51));
                 };
                 let previous = output.as_ref().ok_or(Error::Storage)?.as_ref();
-                next.as_mut()
-                    .get_mut(..copied)
-                    .ok_or(Error::Bounds)?
-                    .copy_from_slice(previous.get(..copied).ok_or(Error::Bounds)?);
+                crate::le::idx::copy(
+                    next.as_mut().get_mut(..copied).ok_or(Error::Bounds)?,
+                    previous.get(..copied).ok_or(Error::Bounds)?,
+                );
                 storage.free(output.replace(next).ok_or(Error::Storage)?);
                 *declared = needed;
             }
             let data = output.as_mut().ok_or(Error::Storage)?.as_mut();
-            data.get_mut(copied..needed)
-                .ok_or(Error::Bounds)?
-                .copy_from_slice(scratch.get(..consumed).ok_or(Error::Bounds)?);
+            crate::le::idx::copy(
+                data.get_mut(copied..needed).ok_or(Error::Bounds)?,
+                scratch.get(..consumed).ok_or(Error::Bounds)?,
+            );
             let header = checked(
                 copied,
                 rom_validate::word(data, checked(copied, 0x18)? as u32)? as usize,
