@@ -3390,23 +3390,27 @@ a new entry starts at SD-26.
   (`v100_pmu_volt=0`, a failed load, a halt), the driver can't set this rail; clocks are then limited by the boot
   rail as before, also for a request. Only the GPC clock is looked at. XBAR, SYS and NVD follow it at 95, 93 and 90 %
   as in stock (SD-200), and by the VBIOS they then need no higher rail than the GPC.
-- **A request while the voltage control is not loaded:** the driver loads the voltage control of the PMU only at the
-  start, and only if the clock of the start needs it. A start with the defaults at a boot rail of 718.75 mV does not
-  load it. A later `nvidia-smi -lgc` or write of `v100_p0_gpc_ndiv` then can't change the rail: a clock up to 1290 MHz
-  runs at the boot rail, also if the curve asks for more, and a higher one is lowered to 1290 MHz. To get the rail of
-  the card for a clock, load the module with `v100_p0_gpc_ndiv` set to that clock.
+- **A request after a start that needed no voltage:** the driver uses the voltage control of the PMU only if the clock
+  of the start needs it. A start with the defaults at a boot rail of 718.75 mV does not load it. With
+  `v100_power_balance=1` (SD-219) such a start loads it for the PMU, but the driver still sends no voltage. A later
+  `nvidia-smi -lgc` or write of `v100_p0_gpc_ndiv` then can't change the rail: a clock up to 1290 MHz runs at the boot
+  rail, also if the curve asks for more, and a higher one is lowered to 1290 MHz. To get the rail of the card for a
+  clock, load the module with `v100_p0_gpc_ndiv` set to that clock.
 - **A request that ends while its clock stays:** if the clock was asked for at 1290 MHz and the automatic clock is the
   same, nothing is written, so the higher rail stays until the clock changes or the GPU goes idle.
 - **A request while the GPU is idle:** with `idle_pstate_gpc_khz` above 555 MHz and that clock running, a new value of
   `v100_p0_gpc_ndiv` does not raise the rail before the GPU is active again.
 - **A parameter that is not valid** (0, or above 204 and not 511): clock and rail stay as they are while the GPU works,
-  also with a new minimum of `nvidia-smi -lgc`. If the GPU is idle and the voltage control is loaded, a minimum above
+  also with a new minimum of `nvidia-smi -lgc`. If the GPU is idle and the voltage control is in use, a minimum above
   555 MHz wakes it. The wake then sets the rail that the clock of this minimum needs.
 - **Two voltage steps at a start:** the PMU reads the fuse when it gets the power groups, and those go out after the
   first voltage of the start. So a start with a requested clock first gets the voltage that every card gets
-  (`target_volt_uv_for_ndiv`), then the fuse, and then the rest of the rail that this card needs, all before the clock is
-  written (`runtime_startup_card_rail`). If the first voltage was not needed, the voltage control is loaded in the second
-  step, after the power groups. That order ran on one V100 SXM2, at 1290 and 1380 MHz.
+  (`target_volt_uv_for_ndiv`), then the fuse, and then the rest of the rail that this card needs, all before the clock
+  is written (`runtime_startup_card_rail`). If the first voltage was not needed, the second step loads the voltage
+  control, after the power groups. If this load fails, the boot rail and its clock cap stay until the module is loaded
+  again. That order ran on one V100 SXM2, at 1290 and 1380 MHz. With `v100_power_balance=1` (SD-219) the PMU then gets
+  the voltage groups and `VOLT_LOAD` twice, with the same values. That ran only offline, on stock's PMU firmware: same
+  replies, and the same rail, limits and equations after both loads.
 - **A voltage command without an answer:** the rail is then not known. A raise never lowers it and a drop never raises
   it (SD-47), so it can stay higher than the clock needs until the PMU answers again and the clock goes down. A
   clock above 1290 MHz goes down to 1290 MHz or less in one of the next 1 Hz ticks. For
@@ -3449,7 +3453,7 @@ a new entry starts at SD-26.
   missing, or the line `GV100 GPC voltage` names the fuse, that is not the curve of this die, and no clock uses it.
   A line `GV100 GPC clock lowered` has the clock or the range asked for, the clock used and the reason: the voltage limit (also
   that of a fixed `v100_p0_volt_uv`), a
-  voltage control that is not loaded or has failed, or a PMU that has not confirmed a higher voltage. It does not name a
+  voltage control that is not in use or has failed, or a PMU that has not confirmed a higher voltage. It does not name a
   power or thermal limit; those are clock event reasons. With a fixed
   `v100_p0_volt_uv` below what a start parameter needs, the line `GV100 P0 GPC NDIV request capped` can name 1290 MHz,
   and the clock then goes up to what that voltage allows. The parameter files

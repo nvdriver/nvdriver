@@ -46,7 +46,7 @@ class Gv100ClockLoweredLine(unittest.TestCase):
             line + "750.0-1530.0 MHz asked for, 1237.5 MHz used; this card needs more than the limit of 900.00 mV for "
                    "1290.0 MHz, the highest clock within the limit is 1237.5 MHz",
             line + "1425.0 MHz asked for, 1290.0 MHz used; the driver can't raise the voltage, because the voltage "
-                   "control of the PMU is not loaded or has failed",
+                   "control of the PMU is not in use or has failed",
             line + "1425.0-1530.0 MHz asked for, 1290.0 MHz used; the PMU has not confirmed a higher voltage",
             every + "the driver got no speed fuse of this card from the PMU (not asked, no answer, blank or zero)" + nothing,
             every + "the speed fuse of this card is outside the range of its VBIOS" + nothing,

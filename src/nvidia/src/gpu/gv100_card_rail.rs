@@ -138,7 +138,7 @@ const REPORT_WAIT: u8 = 25;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RailControl {
     Works,
-    /// The driver can't set a voltage: the PMU's voltage control is not loaded or has failed.
+    /// The driver can't set a voltage: the PMU's voltage control is not in use or has failed.
     NotLoaded,
     /// The PMU did not confirm the last voltage, or the one of the start.
     NotConfirmed,

@@ -5492,7 +5492,8 @@ fn runtime_startup_volt(
 /// gets, 0 for the boot rail; that voltage was already asked for, and `raised` and `live_uv` are what it gave.
 ///
 /// The PMU reads the speed fuse only when it gets the power groups, after that first voltage. So this is a second step,
-/// before the first write of the clock. If it fails, the clock starts at the cap of the boot rail and the tick tries again.
+/// before the first write of the clock. If a voltage fails, the clock starts at the cap of the boot rail and the tick tries
+/// again. If the load of the voltage control fails, that cap stays until the module is loaded again.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_startup_card_rail(

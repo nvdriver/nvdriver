@@ -805,7 +805,7 @@ void nv_rs_p0_gpc_lowered_log(u32 gpu_id, u32 reason, u32 asked_min_khz, u32 ask
                  highest_khz / 1000, (highest_khz % 1000) / 100);
     else
         snprintf(why, sizeof(why), "%s", reason == 1 ?
-                 "the driver can't raise the voltage, because the voltage control of the PMU is not loaded or has failed" :
+                 "the driver can't raise the voltage, because the voltage control of the PMU is not in use or has failed" :
                  "the PMU has not confirmed a higher voltage");
     pr_info("nvidia_rs: GV100 GPC clock lowered gpu=0x%08x: %s%u.%u MHz asked for, %u.%u MHz used; %s\n",
             gpu_id, from,

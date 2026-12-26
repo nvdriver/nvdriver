@@ -1253,7 +1253,7 @@ fn lines(
         .collect()
 }
 
-/// `-lgc` after a default start, where the voltage control of the PMU is not loaded: 1290 MHz runs at the boot rail.
+/// `-lgc` after a default start, where the voltage control of the PMU is not in use: 1290 MHz runs at the boot rail.
 /// The slowest die can run 1357.5 MHz at most.
 #[test]
 fn the_line_names_the_rail_when_the_rail_is_the_reason() {
