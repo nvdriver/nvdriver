@@ -3770,6 +3770,118 @@ class SignalPolicyTests(unittest.TestCase):
             self.assertEqual(len(terms), 1)  # the timeout path's stop is the only one
             self.assertEqual(cm.exception.pid, started[0])
 
+    def test_late_log_write_failure_keeps_returned_output_matching_log_file(self) -> None:
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            log_path = p / "serial.log"
+            ready = p / "ready"
+            script = (
+                "import pathlib, signal, sys, time\n"
+                "def on_term(_s, _f):\n"
+                "    print('NV_RS_VFIO_RUN_END rc=0', flush=True)\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, on_term)\n"
+                "print('NV_RS_VFIO_BOOT_OK', flush=True)\n"
+                f"pathlib.Path({str(ready)!r}).write_text('ok')\n"
+                "time.sleep(60)\n"
+            )
+            real_fdopen = vfio.os.fdopen
+
+            class EnospcOnLate:
+                def __init__(self, f):
+                    self._f = f
+                    self._writes = 0
+
+                def write(self, data):
+                    self._writes += 1
+                    if self._writes >= 2:
+                        raise OSError(28, "No space left on device")
+                    return self._f.write(data)
+
+                def fileno(self):
+                    return self._f.fileno()
+
+                def __enter__(self):
+                    self._f.__enter__()
+                    return self
+
+                def __exit__(self, *a):
+                    return self._f.__exit__(*a)
+
+            def wait_ready(_pid):
+                for _ in range(200):
+                    if ready.exists():
+                        return
+                    time.sleep(0.02)
+                self.fail("child never installed SIGTERM handler")
+
+            digest = hashlib.sha256()
+            with mock.patch.object(vfio.os, "fdopen", lambda fd, *a, **k: EnospcOnLate(real_fdopen(fd, *a, **k))):
+                out, _rc, timed_out = vfio.run_qemu_streaming(
+                    [sys.executable, "-c", script], log_path, 0.5, digest=digest, on_start=wait_ready,
+                )
+            self.assertTrue(timed_out)
+            persisted = log_path.read_bytes()
+            self.assertIn(b"NV_RS_VFIO_BOOT_OK", persisted)
+            self.assertNotIn(b"NV_RS_VFIO_RUN_END", persisted)
+            self.assertEqual(out, persisted.decode(errors="replace"))
+            self.assertEqual(digest.hexdigest(), hashlib.sha256(persisted).hexdigest())
+
+    def test_surviving_qemu_skips_blocking_late_log_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td)
+            ready = p / "ready"
+            script = (
+                "import pathlib, signal, time\n"
+                "def on_term(_s, _f):\n"
+                "    print('LATE_AFTER_TERM', flush=True)\n"
+                "signal.signal(signal.SIGTERM, on_term)\n"
+                f"pathlib.Path({str(ready)!r}).write_text('ok')\n"
+                "time.sleep(60)\n"
+            )
+            started = []
+            self.addCleanup(lambda: [self._reap(x) for x in started])
+            real_fdopen = vfio.os.fdopen
+            late_writes = []
+
+            class SpyFile:
+                def __init__(self, f):
+                    self._f = f
+
+                def write(self, data):
+                    late_writes.append(bytes(data))
+                    return self._f.write(data)
+
+                def fileno(self):
+                    return self._f.fileno()
+
+                def __enter__(self):
+                    self._f.__enter__()
+                    return self
+
+                def __exit__(self, *a):
+                    return self._f.__exit__(*a)
+
+            def wait_ready(pid):
+                started.append(pid)
+                for _ in range(200):
+                    if ready.exists():
+                        return
+                    time.sleep(0.02)
+                self.fail("child never installed SIGTERM handler")
+
+            with mock.patch.object(vfio, "QEMU_TERM_WAIT_S", 0.25), \
+                    mock.patch.object(vfio, "QEMU_KILL_WAIT_S", 0.1), \
+                    mock.patch.object(vfio.subprocess.Popen, "kill", lambda self_: None), \
+                    mock.patch.object(vfio.os, "fdopen", lambda fd, *a, **k: SpyFile(real_fdopen(fd, *a, **k))):
+                with self.assertRaises(vfio.QemuStillRunning):
+                    vfio.run_qemu_streaming(
+                        [sys.executable, "-c", script], p / "l.log", 0.2,
+                        on_start=wait_ready,
+                    )
+            self.assertEqual(late_writes, [])
+
     @staticmethod
     def _reap(pid) -> None:
         try:

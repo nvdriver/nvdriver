@@ -2992,8 +2992,10 @@ def run_qemu_streaming(
                 written = log_f.write(view)
                 if not written:
                     raise OSError("short write (0 bytes) persisting QEMU serial log")
+                chunk = bytes(view[:written])
+                chunks.append(chunk)  # only bytes that reached the log
                 if digest is not None:
-                    digest.update(view[:written])  # only bytes that reached the log
+                    digest.update(chunk)  # only bytes that reached the log
                 view = view[written:]
             os.fsync(log_f.fileno())
 
@@ -3011,7 +3013,6 @@ def run_qemu_streaming(
                 data = os.read(fd, 4096)
                 if not data:
                     return False
-                chunks.append(data)
                 _write_all(data)
                 wait_s = 0.0
 
@@ -3038,8 +3039,8 @@ def run_qemu_streaming(
 
         def _stop(p: subprocess.Popen, drain_output: bool) -> None:
             """TERM, bounded wait, KILL, bounded wait. Never reads the signal flag. Tried once only. Output printed
-            while stopping is held in a bounded buffer and written to the log only once QEMU is reaped (or KILLed
-            and waited for): the TERM and KILL deadlines never wait for log storage."""
+            while stopping is held in a bounded buffer and written to the log only once QEMU is reaped: the TERM
+            and KILL deadlines never wait for log storage, and a surviving QEMU is reported without blocking on it."""
             late = bytearray()
             stop_tried[0] = True
             if p.stdout is None:
@@ -3073,14 +3074,13 @@ def run_qemu_streaming(
                     p.wait(timeout=QEMU_KILL_WAIT_S)
                 except subprocess.TimeoutExpired:
                     pass
-            if drain_output:
+            if drain_output and p.poll() is not None:
                 try:
                     _read_late(p.stdout.fileno(), late, 0.0, None)
                 except OSError:
                     pass
-            if late:  # QEMU is reaped or abandoned: only now may the log write block
+            if late and p.poll() is not None:  # QEMU is reaped: only now may the log write block
                 try:
-                    chunks.append(bytes(late))
                     _write_all(bytes(late))
                 except OSError:
                     pass
@@ -3115,7 +3115,6 @@ def run_qemu_streaming(
                     data = os.read(fd, 4096)
                     if not data:
                         break
-                    chunks.append(data)
                     _write_all(data)
                 elif proc.poll() is not None:
                     _drain_available(fd, 0.0)
