@@ -41,6 +41,7 @@ FUNCTIONS = [
     "pmu_acquire_fixed_surface",
     "pmu_acquire_voltage_authority",
     "read_vid0_pwm_pair",
+    "read_startup_boot_volt_cap",
     "pmu_read_vid_pwm",
     "pmu_exec_boardobjgrp_rpc",
     "pmu_require_clean_reply",

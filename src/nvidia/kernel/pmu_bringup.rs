@@ -3094,14 +3094,9 @@ fn run_runtime_engines(
                                 //    VOLT startup BEFORE optional PMGR table upload/polling so a
                                 //    PMGR timeout cannot poison VOLT's shared FBQ transport. If
                                 //    PMU VOLT load or the mandatory pre-SET `VOLT_RAIL`
-                                //    `GET_STATUS` gate fails, falls back safely to the boot-rail
-                                //    GPC cap (`1290 MHz` / `172`) so all silicon bins stay stable.
-                                let boot_volt_cap = {
-                                    let (pwm0, pwm1) = read_vid0_pwm_pair(io.registers);
-                                    nv_rs_core::gpu::gv100_p0_boost::boot_volt_max_gpc_ndiv_for_pwm(
-                                        pwm0, pwm1,
-                                    )
-                                };
+                                //    `GET_STATUS` gate fails, falls back safely to the
+                                //    GPC cap for the sampled boot rail.
+                                let boot_volt_cap = read_startup_boot_volt_cap(io.registers);
                                 // SAFETY: `nv_rs_v100_p0_volt_uv` takes no argument and only reads a
                                 // load-time module parameter.
                                 let override_uv =
@@ -7903,12 +7898,31 @@ fn read_vid0_pwm_pair(regs: &mut LockedGpuRegisters) -> (u32, u32) {
     (pwm0, pwm1)
 }
 
+/// Reads the startup boot-voltage GPC cap, retrying up to three times on `RailCap::Unknown`
+/// so a transient bad read at open cannot pin a healthy board to `MIN_SAFE_GPC_NDIV`.
+#[inline(never)]
+fn read_startup_boot_volt_cap(regs: &mut LockedGpuRegisters) -> u16 {
+    use nv_rs_core::gpu::gv100_p0_boost::{boot_volt_max_gpc_ndiv, classify_boot_rail_cap, RailCap};
+    for attempt in 0..4u32 {
+        if attempt > 0 {
+            // SAFETY: `nv_rs_os_busy_us` is a kernel microsecond delay helper.
+            unsafe { nv_rs_os_busy_us(100) };
+        }
+        let (pwm0, pwm1) = read_vid0_pwm_pair(regs);
+        let cap = classify_boot_rail_cap(pwm0, pwm1);
+        if cap != RailCap::Unknown {
+            return boot_volt_max_gpc_ndiv(cap);
+        }
+    }
+    boot_volt_max_gpc_ndiv(RailCap::Unknown)
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline]
 fn pmu_read_vid_pwm(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
     let (pwm0, pwm1) = read_vid0_pwm_pair(io.registers);
-    let measured_uv = nv_rs_core::gpu::gv100_p0_boost::vid_pwm_to_rail_uv(pwm0, pwm1)?;
-    Some((pwm0 & 0x0fff, measured_uv))
+    let reading = pmu_volt::PwmVoltScale::STANDARD.decode_sample(pwm0, pwm1).settled()?;
+    Some((reading.period, reading.rail_uv))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
