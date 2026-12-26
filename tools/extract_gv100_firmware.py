@@ -39,9 +39,9 @@ DEFAULT_OBJECT_CANDIDATES = (
 )
 DIGEST = "5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b"
 FETCH_HINT = ("If another driver version is installed, or none: "
-              "`sh tools/fetch_580_kernel_object.sh` gets the\n"
+              f"`sh {ROOT}/tools/fetch_580_kernel_object.sh` gets the\n"
               "580.178.04 object from NVIDIA's installer. Then pass "
-              "--rm-object target/stock-580.178.04/nv-kernel.o_binary")
+              f"--rm-object {ROOT}/target/stock-580.178.04/nv-kernel.o_binary")
 MAGIC = b"NVRSFW01"
 # Upper bound enforced by src/nvidia/src/gpu/firmware_pack.rs (Pack::parse).
 MAX_RECORDS = 4096

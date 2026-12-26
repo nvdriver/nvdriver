@@ -419,7 +419,7 @@ Install the driver as in Step 4 and run `nvidia-smi` as in [Step 5](#verify-the-
 | `pre-gsp firmware: nvidia-rs/580.178.04/gp100.fw failed; extract with ...` | The driver goes on without the firmware pack. The number at the end is `-2` when there is no such file, and `-22` when the file is not a usable pack. | Nothing for `nvidia-smi`. The next part has the commands for the pack. |
 | `CUDA does not run on GP100 yet: ...` | Every P100 logs this. It is not a fault of your installation. | Nothing. |
 
-**The firmware pack `gp100.fw`** is made from one file of NVIDIA's driver 580.178.04, `nv-kernel.o_binary`. `./install.sh` makes and installs it when it finds that version under `/usr/src`. With another version there it prints `WARN: pre-GSP firmware extraction (gp100) ... failed` or the same with `(all)`, and with none it prints nothing about it. By hand:
+**The firmware pack `gp100.fw`** is made from one file of NVIDIA's driver 580.178.04, `nv-kernel.o_binary`. `./install.sh` makes and installs it when it finds that version under `/usr/src`. With another version there it prints `WARN: pre-GSP firmware extraction (gp100) ... failed` or the same with `(all)`, and with none it prints nothing about it. By hand, from the root of this repository:
 
 ```sh
 python3 tools/extract_gv100_firmware.py --family gp100
@@ -435,14 +435,18 @@ python3 tools/extract_gv100_firmware.py --family gp100 \
   --rm-object target/stock-580.178.04/nv-kernel.o_binary
 ```
 
+If `target/firmware` or `target/stock-580.178.04` belongs to root, because an earlier command ran with `sudo`, these commands end with `Permission denied`. Put `sudo` before them.
+
 The extractor prints `gp100.fw: 24 records` and the file's SHA-256. To compare the installed pack with what this version of the extractor makes, add `--check --out /lib/firmware/nvidia-rs/580.178.04/gp100.fw` to the same command. It writes nothing, and says `missing or stale` when they differ.
+
+The driver asks for the pack when it starts the card. If it had already started the card when you installed the pack, close all programs that use the card and reboot.
 
 With the pack installed, the first open also loads NVIDIA's signed ACR firmware into the card's PMU and starts it, and the driver does not reset the PMU afterwards. CUDA does not run with it either. Reboot before you load NVIDIA's driver again: that worked, and going back without a reboot was not tried.
 
-**To unload the module**, unbind the card first. While it is bound, `rmmod` can fail with `Module nvidia_rs is in use`:
+**To unload the module**, unbind first every card that the driver enabled DMA for. The kernel log has `DMA ownership pins nvidia_rs` for each of them. While one of them is bound, `rmmod` fails with `Module nvidia_rs is in use`:
 
 ```sh
-echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind   # the address of your card
+echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind   # repeat with the address of each such card
 lsmod | grep '^nvidia_rs_'   # unload these first, if there are any
 sudo rmmod nvidia_rs
 ```
