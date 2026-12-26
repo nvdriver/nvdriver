@@ -397,6 +397,14 @@ int nv_rs_irq_arm(struct nv_rs_irq *owner)
         if (!nv_rs_pci_is_removed(owner->pci)) {
             mask_error = owner->ops.mask(owner->context);
             if (mask_error && !nv_rs_pci_is_removed(owner->pci)) {
+                if (owner->mode == NV_RS_IRQ_INTX && !owner->intx_inhibited) {
+                    irq_inhibit_intx_and_disarm(owner);
+                    if (nv_rs_pci_is_removed(owner->pci)) {
+                        owner->mask_required = false;
+                        error = -ENODEV;
+                        goto done;
+                    }
+                }
                 owner->mask_required = true;
                 error = mask_error;
                 goto done;

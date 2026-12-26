@@ -2516,7 +2516,9 @@ impl LiveEngine {
             return;
         }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-        let _ = StormGuardedServicer::mask_all(self);
+        if !self.mask_all_pmc_irqs_or_note() {
+            return;
+        }
         if let Some(batch) = follow_up {
             batch.set_gpu_id(self.gpu_id);
             let mut outcome = ServiceOutcome::default();
@@ -2615,6 +2617,17 @@ impl LiveEngine {
         }
     }
 
+    /// Masks both PMC interrupt enable banks (`0x140`/`0x144`) and records
+    /// `NOTE_IRQ_STORM(-EIO)` if either bank fails to verify masked.
+    fn mask_all_pmc_irqs_or_note(&mut self) -> bool {
+        if StormGuardedServicer::mask_all(self).is_err() {
+            // SAFETY: `self.pci` is live while `self.active` holds.
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+            return false;
+        }
+        true
+    }
+
     #[inline]
     fn live_irq_ctx(&self) -> Option<&'static LiveIrqContext> {
         let slot = usize::from(self.irq_ctx_slot);
@@ -2688,7 +2701,9 @@ impl LiveEngine {
             return;
         }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-        let _ = StormGuardedServicer::mask_all(self);
+        if !self.mask_all_pmc_irqs_or_note() {
+            return;
+        }
         batch.set_gpu_id(self.gpu_id);
         let mut outcome = ServiceOutcome::default();
         let _ = servicer.thread_service_into_with_sink(self, &mut outcome, batch);
@@ -15081,6 +15096,8 @@ mod tests {
         /// What the allocation of a fault ring returns.
         static RING_ALLOC_ERROR: Cell<i32> = const { Cell::new(-19) };
         static RINGS_HELD: Cell<u32> = const { Cell::new(0) };
+        /// Controls whether host tests report `nv_rs_live_pci_irq()` as enabled.
+        static LIVE_PCI_IRQ: Cell<bool> = const { Cell::new(false) };
     }
 
     #[unsafe(no_mangle)]
@@ -15088,7 +15105,7 @@ mod tests {
 
     #[unsafe(no_mangle)]
     extern "C" fn nv_rs_live_pci_irq() -> bool {
-        false
+        LIVE_PCI_IRQ.get()
     }
 
     #[unsafe(no_mangle)]
@@ -29349,5 +29366,36 @@ mod tests {
         assert!(eng.disarm_pgraph_irq());
         assert!(!eng.irq_armed);
         assert!(!eng.has_retirement_work());
+
+        // `arm_pgraph_irq` and `refresh_pgraph_irq_servicer` must both fail closed when
+        // bank 1 (`0x144`) stays non-zero during `StormGuardedServicer::mask_all`, recording
+        // `NOTE_IRQ_STORM(-5)` and leaving `irq_armed == false` with no cold IRQ bound.
+        struct LivePciIrqGuard;
+        impl Drop for LivePciIrqGuard {
+            fn drop(&mut self) {
+                LIVE_PCI_IRQ.set(false);
+            }
+        }
+        LIVE_PCI_IRQ.set(true);
+        let _live_irq = LivePciIrqGuard;
+        mock.with(|m| {
+            m.plain_regs.insert(0x140, 0);
+            m.plain_regs.insert(0x144, 0x1);
+        });
+        NOTES.with(|v| v.borrow_mut().clear());
+        eng.arm_pgraph_irq();
+        assert!(!eng.irq_armed);
+        assert!(eng.irq_handle.is_null());
+        NOTES.with(|v| {
+            assert_eq!(v.borrow().as_slice(), &[(NOTE_IRQ_STORM, (-5i32) as u32)]);
+            v.borrow_mut().clear();
+        });
+        let mut batch = FatalFaultBatch::new(eng.gpu_id);
+        eng.refresh_pgraph_irq_servicer(false, &mut batch);
+        assert!(!eng.irq_armed);
+        assert!(eng.irq_handle.is_null());
+        NOTES.with(|v| {
+            assert_eq!(v.borrow().as_slice(), &[(NOTE_IRQ_STORM, (-5i32) as u32)]);
+        });
     }
 }

@@ -3407,36 +3407,37 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // and `XVE_EOI` `0x88704` with GV100) before `activate_legacy_runtime()`
             // runs. `ColdRegistration::register` clears all PMC enable banks before
             // Linux registers the vector, so restore Pascal's replayable-fault route
-            // (`0x160 = 0x200`) immediately afterward under the same register lock
-            // whether registration succeeded or failed after masking. Declared before
-            // `_api` so teardown runs `deactivate_runtime` -> drop `_api` -> clear
-            // `COLD_IRQ_HANDLE` -> `nv_rs_irq_close_notify`.
+            // (`0x160 = 0x200`) ONLY when registration succeeds; on registration failure
+            // keep the replayable-fault source masked so no unowned interrupt is left
+            // enabled. Declared before `_api` so teardown runs `deactivate_runtime` ->
+            // drop `_api` -> clear `COLD_IRQ_HANDLE` -> `nv_rs_irq_close_notify`.
             let _pascal_irq = if profile.id.is_pascal() {
                 match lease.lock_register_io() {
-                    Ok(mut g) => {
-                        let reg_res = ColdRegistration::register(&mut g);
-                        let restore_res = mmu_v2_pascal::fault_intr_mmio(
-                            mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
-                            true,
-                        )
-                        .ok()
-                        .map_or(Ok(()), |op| exec_legacy_mmio_ops(&mut g, &[op]).map(|_| ()));
-                        if let Err(err) = restore_res {
-                            restore_retained_memory_baselines(lease, pci, &mut g);
+                    Ok(mut g) => match ColdRegistration::register(&mut g) {
+                        Ok(irq) => {
+                            let restore_res = mmu_v2_pascal::fault_intr_mmio(
+                                mmu_v2_pascal::PASCAL_FAULT_QUEUE_REPLAYABLE,
+                                true,
+                            )
+                            .ok()
+                            .map_or(Ok(()), |op| exec_legacy_mmio_ops(&mut g, &[op]).map(|_| ()));
+                            if let Err(err) = restore_res {
+                                restore_retained_memory_baselines(lease, pci, &mut g);
+                                mask_pascal_fault_intr(&mut g);
+                                drop(g);
+                                drop(irq);
+                                return Err(err);
+                            }
+                            drop(g);
+                            Some(PublishedColdIrq::new(pci, irq))
+                        }
+                        Err(err) => {
                             mask_pascal_fault_intr(&mut g);
                             drop(g);
-                            drop(reg_res);
-                            return Err(err);
+                            nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
+                            None
                         }
-                        drop(g);
-                        match reg_res {
-                            Ok(irq) => Some(PublishedColdIrq::new(pci, irq)),
-                            Err(err) => {
-                                nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
-                                None
-                            }
-                        }
-                    }
+                    },
                     Err(err) => {
                         nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
                         None

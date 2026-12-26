@@ -4234,4 +4234,83 @@ mod tests {
             Some(crate::gpu::rc_recovery::xid::DOUBLE_BIT_ECC)
         );
     }
+
+    #[test]
+    fn top_half_retries_clear_on_readback_failure_and_rejects_pri_fault_intr() {
+        struct TopHalfIo {
+            intr_word: u32,
+            en_reads: std::vec::Vec<Result<u32, NvStatus>>,
+            en_idx: usize,
+            clears: std::vec::Vec<u32>,
+        }
+        impl RegisterIo for TopHalfIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    PMC_INTR_0 => Ok(self.intr_word),
+                    PMC_INTR_EN_0 => {
+                        let res = self.en_reads.get(self.en_idx).copied().unwrap_or(Ok(0));
+                        self.en_idx += 1;
+                        res
+                    }
+                    _ => Ok(0),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == PMC_INTR_EN_CLEAR_0 {
+                    self.clears.push(value);
+                }
+                Ok(())
+            }
+        }
+
+        let servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
+
+        // 1. PRI-fault word on initial `PMC_INTR_0` fails closed with `Err(NvStatus(0x40))`
+        //    and performs zero mask writes.
+        for &fault in &[0xbadf_0000u32, u32::MAX] {
+            let mut io = TopHalfIo {
+                intr_word: fault,
+                en_reads: std::vec::Vec::new(),
+                en_idx: 0,
+                clears: std::vec::Vec::new(),
+            };
+            assert_eq!(servicer.top_half(&mut io), Err(NvStatus(0x40)));
+            assert!(io.clears.is_empty());
+        }
+
+        // 2. Failed first `PMC_INTR_EN_0` readback retries clear once and wakes thread (`Ok(true)`).
+        let mut io_err = TopHalfIo {
+            intr_word: PMC_BIT_PGRAPH,
+            en_reads: std::vec![Err(NvStatus(0x40)), Ok(0)],
+            en_idx: 0,
+            clears: std::vec::Vec::new(),
+        };
+        assert_eq!(servicer.top_half(&mut io_err), Ok(true));
+        assert_eq!(io_err.clears, std::vec![PMC_BIT_PFIFO | PMC_BIT_PGRAPH; 2]);
+
+        // 3. Persistent non-zero bit after second clear still retries and wakes thread.
+        let mut io_persist = TopHalfIo {
+            intr_word: PMC_BIT_PGRAPH,
+            en_reads: std::vec![Ok(PMC_BIT_PGRAPH), Ok(PMC_BIT_PGRAPH)],
+            en_idx: 0,
+            clears: std::vec::Vec::new(),
+        };
+        assert_eq!(servicer.top_half(&mut io_persist), Ok(true));
+        assert_eq!(
+            io_persist.clears,
+            std::vec![PMC_BIT_PFIFO | PMC_BIT_PGRAPH; 2]
+        );
+
+        // 4. PRI-fault word on `PMC_INTR_EN_0` readback retries clear once and wakes thread.
+        for &fault in &[0xbadf_0000u32, u32::MAX] {
+            let mut io_pri = TopHalfIo {
+                intr_word: PMC_BIT_PGRAPH,
+                en_reads: std::vec![Ok(fault), Ok(fault)],
+                en_idx: 0,
+                clears: std::vec::Vec::new(),
+            };
+            assert_eq!(servicer.top_half(&mut io_pri), Ok(true));
+            assert_eq!(io_pri.clears, std::vec![PMC_BIT_PFIFO | PMC_BIT_PGRAPH; 2]);
+        }
+    }
 }

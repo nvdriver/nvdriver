@@ -1057,6 +1057,15 @@ int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
     return err;
 }
 
+/*
+ * Host-fixture IRQ state-machine mirror (AGENTS.md §4 exception: this standalone
+ * kernel-unit C fixture compiles without Linux kernel headers and defines its own
+ * `nv_rs_pci_*` host stubs that collide with `tests/irq-mock/irq_mock.h`, so it
+ * cannot directly `#include "irq_adapter.c"`). Transitions here are kept aligned
+ * with production `kernel-open/nvidia/irq_adapter.c` (`-ESTALE` first-mask disarm +
+ * `mask_required = true` -> `-EIO`, rollback unmask failure -> disarm + latch
+ * `mask_required = true`).
+ */
 int nv_rs_irq_arm(void *ptr)
 {
     struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
@@ -1090,28 +1099,40 @@ int nv_rs_irq_quiesce(void *ptr)
     bool need_mask = was_armed || s->mask_required;
     if (need_mask) {
         int err = s->ops.mask(s->context);
-        if (err)
+        if (err) {
+            if (err == -ESTALE) {
+                s->armed = false;
+                s->mask_required = true;
+                return -EIO;
+            }
             return err;
+        }
     }
     s->armed = false;
     if (need_mask) {
         int err = s->ops.mask(s->context);
         if (err) {
-            if (was_armed) {
-                s->armed = true;
-                if (s->ops.unmask(s->context) != 0) {
-                    if (s->ops.mask(s->context) == 0) {
-                        s->armed = false;
-                        if (s->ops.mask(s->context) == 0) {
-                            s->mask_required = false;
-                            return 0;
-                        }
-                        s->armed = true;
-                        (void)s->ops.unmask(s->context);
-                    }
-                }
-            } else {
+            if (!was_armed) {
                 s->mask_required = true;
+                return err;
+            }
+            s->armed = true;
+            if (s->ops.unmask(s->context) != 0) {
+                if (s->ops.mask(s->context) == 0) {
+                    s->armed = false;
+                    if (s->ops.mask(s->context) == 0) {
+                        s->mask_required = false;
+                        return 0;
+                    }
+                    s->armed = true;
+                    if (s->ops.unmask(s->context) != 0) {
+                        s->armed = false;
+                        s->mask_required = true;
+                    }
+                } else {
+                    s->armed = false;
+                    s->mask_required = true;
+                }
             }
             return err;
         }

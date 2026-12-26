@@ -779,4 +779,57 @@ mod deferred_slot_tests {
         }
         assert!(!has_deferred_cold_irq_closes_for_pci(fake_pci));
     }
+
+    #[test]
+    fn deferred_close_slot_retries_flaky_irq_owner_until_close_succeeds() {
+        use core::sync::atomic::AtomicBool;
+        unsafe extern "C" {
+            fn nv_rs_test_irq_alloc() -> *mut c_void;
+        }
+        unsafe extern "C" fn flaky_mask(ctx: *mut c_void) -> i32 {
+            // SAFETY: `ctx` points to the test's `AtomicBool` fail flag.
+            let fail = unsafe { &*ctx.cast::<AtomicBool>() };
+            if fail.load(Ordering::Acquire) { -5 } else { 0 }
+        }
+        unsafe extern "C" fn ok_unmask(_ctx: *mut c_void) -> i32 {
+            0
+        }
+        unsafe extern "C" fn ok_top(_ctx: *mut c_void, _vec: u32) -> u32 {
+            NONE
+        }
+        unsafe extern "C" fn ok_thread(_ctx: *mut c_void, _vec: u32) {}
+        extern "C" fn noop_retire(_owner: *mut c_void) {}
+        static FLAKY_OPS: IrqCallbacks = IrqCallbacks {
+            mask: flaky_mask,
+            unmask: ok_unmask,
+            top: ok_top,
+            thread: ok_thread,
+        };
+
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        let fake_pci = 0x5555_1234usize as *mut c_void;
+        let fail_flag = AtomicBool::new(false);
+        let ctx_ptr = (&fail_flag as *const AtomicBool).cast_mut().cast::<c_void>();
+        // SAFETY: `nv_rs_test_irq_alloc` allocates a host test IRQ slot; `FLAKY_OPS` is `'static`.
+        let raw = unsafe {
+            let p = nv_rs_test_irq_alloc();
+            assert_eq!(nv_rs_irq_bind(p, &FLAKY_OPS, ctx_ptr), 0);
+            assert_eq!(nv_rs_irq_arm(p), 0);
+            p
+        };
+        fail_flag.store(true, Ordering::Release);
+        let slot = ReservedDeferredSlot::reserve(fake_pci).expect("reserve deferred slot");
+        // Initial close fails with `-5`; hand off to the reserved deferred close slot.
+        // SAFETY: `raw` is a live test IRQ slot.
+        assert_eq!(unsafe { nv_rs_irq_close_notify(raw, noop_retire) }, -5);
+        defer_failed_irq_close(fake_pci, NonNull::new(raw).unwrap(), Some(slot.into_index()));
+        assert!(has_deferred_cold_irq_closes_for_pci(fake_pci));
+        // Retry while mask still fails: stays retained and returns `-EBUSY` (`-16`).
+        assert_eq!(retry_deferred_cold_irq_closes_for_pci(fake_pci), Err(-16));
+        assert!(has_deferred_cold_irq_closes_for_pci(fake_pci));
+        // Clear failure: retry closes the owner cleanly and vacates the slot.
+        fail_flag.store(false, Ordering::Release);
+        assert_eq!(retry_deferred_cold_irq_closes_for_pci(fake_pci), Ok(()));
+        assert!(!has_deferred_cold_irq_closes_for_pci(fake_pci));
+    }
 }

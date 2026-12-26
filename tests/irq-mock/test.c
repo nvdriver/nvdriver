@@ -359,6 +359,28 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!nv_rs_irq_close(irq));
  tests++;
 
+ /* INTx owner in nv_rs_irq_arm when unmask fails, first mask succeeds, and post-sync
+  * mask fails must inhibit device INTx without touching the shared Linux IRQ line,
+  * latch mask_required, and restore device INTx on clean recovery. */
  reset();
- return tests == 34 ? 0 : 1;
+ choose_mode = PCI_IRQ_LEGACY;
+ vector_result = 1;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ c.masks = 0;
+ c.unmask_error = -EIO;
+ c.post_sync_mask_error = -EIO;
+ disables = 0;
+ syncs = 0;
+ assert(nv_rs_irq_arm(irq) == -EIO);
+ assert(!irq->armed && !irq->lines_enabled && irq->mask_required && irq->intx_inhibited);
+ assert(disables == 0 && intx_disabled == 1 && intx_enabled == 0);
+ c.unmask_error = 0;
+ c.post_sync_mask_error = 0;
+ assert(!nv_rs_irq_arm(irq));
+ assert(irq->armed && !irq->mask_required && !irq->intx_inhibited && intx_enabled == 1);
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+
+ reset();
+ return tests == 35 ? 0 : 1;
 }
