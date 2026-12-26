@@ -23,8 +23,8 @@ pub fn locate(data: &[u8], existing: u32) -> Result<BitLocation, SafetyError> {
     let mut offset = existing;
     if data.len() != 3 {
         for index in 0..data.len() - 3 {
-            if u16::from_le_bytes(read(data, index)) == 0xb8ff
-                && u32::from_le_bytes(read(data, index + 2)) == 0x00544942
+            if crate::le::get::u16(data, index).unwrap_or(0) == 0xb8ff
+                && crate::le::get::u32(data, index + 2).unwrap_or(0) == 0x00544942
             {
                 offset = index as u32;
                 let bytes = read::<1>(data, index + 8)[0] as usize;
@@ -80,9 +80,9 @@ pub fn check_versions(data: &[u8], offset: u32, read_disabled: bool) -> NvStatus
         };
         if entry[1] < 3 {
             let record_offset = if format_bytes == 6 {
-                u16::from_le_bytes([entry[4], entry[5]]) as usize
+                crate::le::idx::u16(entry, 4) as usize
             } else {
-                u32::from_le_bytes(entry[4..8].try_into().unwrap()) as usize
+                crate::le::idx::u32(entry, 4) as usize
             };
             let needed = match entry[0] {
                 b'B' => 22,
@@ -94,7 +94,7 @@ pub fn check_versions(data: &[u8], offset: u32, read_disabled: bool) -> NvStatus
                 else {
                     return NvStatus(0xffff);
                 };
-                let version = u32::from_le_bytes(record[..4].try_into().unwrap());
+                let version = crate::le::idx::u32(record, 0);
                 if entry[0] == b'B' {
                     bios = Some(version);
                 } else {
@@ -203,12 +203,12 @@ pub fn bios_unpack_data(fmt: &[u8], src: &[u8], dst: &mut [u32]) -> Result<(u32,
                 b'w' => {
                     let s = src.get(si..si + 2).ok_or(NvStatus(0xffff))?;
                     si += 2;
-                    u32::from(u16::from_le_bytes([s[0], s[1]]))
+                    u32::from(crate::le::idx::u16(s, 0))
                 }
                 b'd' => {
                     let s = src.get(si..si + 4).ok_or(NvStatus(0xffff))?;
                     si += 4;
-                    u32::from_le_bytes([s[0], s[1], s[2], s[3]])
+                    crate::le::idx::u32(s, 0)
                 }
                 _ => return Err(NvStatus(0xffff)),
             };
@@ -408,8 +408,8 @@ pub fn parse_bit_header(data: &[u8], offset: u32) -> Result<BitHeader, NvStatus>
     let hdr = data
         .get(off..off.saturating_add(12))
         .ok_or(NvStatus(0x37))?;
-    let id = u16::from_le_bytes([hdr[0], hdr[1]]);
-    let signature = u32::from_le_bytes([hdr[2], hdr[3], hdr[4], hdr[5]]);
+    let id = crate::le::idx::u16(hdr, 0);
+    let signature = crate::le::idx::u32(hdr, 2);
     if id != 0xb8ff || signature != 0x0054_4942 {
         return Err(NvStatus(0x40));
     }
@@ -419,7 +419,7 @@ pub fn parse_bit_header(data: &[u8], offset: u32) -> Result<BitHeader, NvStatus>
     Ok(BitHeader {
         id,
         signature,
-        bcd_version: u16::from_le_bytes([hdr[6], hdr[7]]),
+        bcd_version: crate::le::idx::u16(hdr, 6),
         header_size: hdr[8],
         token_size: hdr[9],
         token_entries: hdr[10],
@@ -451,7 +451,7 @@ pub fn read_bit_token(
     Ok(BitTokenEntry {
         id: entry[0],
         data_version: entry[1],
-        data_size: u16::from_le_bytes([entry[2], entry[3]]),
+        data_size: crate::le::idx::u16(entry, 2),
         data_ptr,
     })
 }
@@ -548,11 +548,7 @@ pub fn parse_bit_perf_ptrs(data: &[u8], tok: &BitTokenEntry) -> Result<BitPerfPt
     let rec = data
         .get(off..off.saturating_add(sz))
         .ok_or(NvStatus(0x37))?;
-    let rd_u32 = |pos: usize| -> u32 {
-        rec.get(pos..pos + 4)
-            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
-            .unwrap_or(0)
-    };
+    let rd_u32 = |pos: usize| -> u32 { crate::le::get::u32(rec, pos).unwrap_or(0) };
     if tok.data_version >= 2 {
         Ok(BitPerfPtrs {
             perf_table_ptr: rd_u32(0),

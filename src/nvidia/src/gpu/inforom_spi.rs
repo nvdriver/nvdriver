@@ -561,7 +561,7 @@ pub fn scan_inforom_from_prom_into<R: RegisterIo>(regs: &mut R, info: &mut LiveI
         if tag == [0, 0, 0] || tag == [0xff, 0xff, 0xff] {
             break;
         }
-        let rel_off = u16::from_le_bytes([dir_buf[pos + 3], dir_buf[pos + 4]]);
+        let rel_off = crate::le::idx::u16(&dir_buf, pos + 3);
         let obj_off = base.saturating_add(rel_off as usize);
         parse_prom_object_with_buf(regs, obj_off, &tag, &mut obj_buf, info, None, None);
         count += 1;

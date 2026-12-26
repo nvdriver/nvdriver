@@ -2040,7 +2040,7 @@ impl SharePolicy {
         Self {
             target: get(params, 0),
             access_mask: get(params, 4),
-            kind: u16::from_le_bytes([params[8], params[9]]),
+            kind: crate::le::idx::u16(params, 8),
             action: params[10],
             retired: 0,
         }
