@@ -72,10 +72,18 @@
 //! its slots untouched. An adapter that owns memory or mappings must keep the
 //! allocation-time device eligibility stable through cleanup, or explicitly
 //! retain and reconcile handles of objects skipped by that filter before
-//! discarding or reusing the state. Allocation failures likewise do not roll
-//! back handles already written to the state: a caller must retain that state
-//! for teardown or reconcile the live handles itself (an error is not a
-//! rollback, and retrying allocation is not a recovery guarantee).
+//! discarding or reusing the state. Cleanup must also use the allocation-time
+//! traversal scope, not only per-object eligibility: the class index,
+//! `class_capability`, `class_owner`/`object_bit_index` mask view and the
+//! `device_log_predicate` result must be unchanged. When the predicate is false
+//! at teardown, a non-sentinel destroy starts at `device.object` and visits
+//! only that object, leaving handles recorded on the class owner or other class
+//! objects untouched even if all objects remain eligible; repeating destroy
+//! under that narrower view still does not release them. Allocation failures
+//! likewise do not roll back handles already written to the state: a caller
+//! must retain that state for teardown or reconcile the live handles itself
+//! (an error is not a rollback, and retrying allocation is not a recovery
+//! guarantee).
 //!
 //! One 470 sibling divergence is preserved and documented at
 //! `fifo_release_channel_gk104`: `_nv020715rm` logs marker `(1, 1, 1)`,
@@ -442,7 +450,10 @@ pub trait KeplerChannelLifecycleBackend {
     /// `src/nvidia/src/mmu/kepler_bus_aperture.rs` (`gpu_bit_cf4`), not a
     /// capability mask.
     fn object_bit_index(&mut self, obj: KeplerObjRef) -> u32;
-    /// `_nv023551rm(device)` logging predicate.
+    /// `_nv023551rm(device)` logging predicate; its result selects the
+    /// traversal scope (`loop_mode`). It must return the allocation-time value
+    /// at cleanup: for non-sentinel devices true walks `class_owner` then
+    /// `_nv023586rm(mask)` objects, while false visits only `device.object`.
     fn device_log_predicate(&mut self, device: &KeplerDeviceState) -> bool;
     /// `_nv023604rm(device)` popcount of `_nv023556rm(device+0xd04)`.
     fn device_class_popcount(&mut self, device: &KeplerDeviceState) -> u32;
@@ -742,7 +753,9 @@ fn release_mapped_handle<B: KeplerChannelLifecycleBackend + ?Sized>(
 /// already written to `channel`; the `_nv029606rm` error path also returns
 /// before the usual cleanup markers. On any error the caller owns the state as
 /// it stands and must preserve it and run `fifo_channel_destroy_mem_gk104`
-/// under the original cleanup eligibility, or explicitly reconcile the live
+/// under the original cleanup eligibility and original traversal scope
+/// (unchanged class index, class capability/owner-bit mask and
+/// `device_log_predicate` result), or explicitly reconcile the live
 /// backing/mapping handles before discarding or retrying. Returning an error
 /// is not a rollback, and retrying allocation is not a recovery guarantee.
 pub fn fifo_channel_alloc_mem_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
@@ -977,6 +990,17 @@ fn finish_alloc_error<B: KeplerChannelLifecycleBackend + ?Sized>(
 /// A resource-owning adapter must preserve the allocation-time device
 /// eligibility for cleanup, or explicitly retain and reconcile the skipped
 /// handles before discarding or reusing the state.
+///
+/// Traversal scope is also part of the cleanup precondition: for
+/// `class_index != 0x20`, `device_log_predicate(device) == false` logs marker
+/// `(0, 1, 1)`, starts at `device.object` and visits only that one object,
+/// whereas true logs `(1, 1, 1)`, starts at `class_owner(device)` and walks
+/// the mask objects. Thus destroying with a false predicate after a
+/// predicate-true allocation leaves handles on the class owner/other class
+/// objects untouched even when every object stays eligible, and repeating
+/// destroy under that narrower view still does not release them. Callers must
+/// reproduce the allocation-time class mask and predicate view for cleanup, or
+/// explicitly reconcile those handles.
 pub fn fifo_channel_destroy_mem_gk104<B: KeplerChannelLifecycleBackend + ?Sized>(
     backend: &mut B,
     device: &KeplerDeviceState,
@@ -3273,5 +3297,92 @@ mod tests {
         assert_eq!(slot.mapping, 0);
         assert_eq!(slot.backing, 0);
         assert_eq!(channel.mem_5e8[0], 0);
+    }
+
+    #[test]
+    fn destroy_narrowed_predicate_skips_owner_slot_until_scope_restored() {
+        let dev = device(5);
+        let ctl = control();
+        let mut channel = KeplerChannelState::new();
+        channel.flag_668 = true;
+        channel.channel_mem[0] = Some(KeplerChannelMem::zeroed());
+        channel.channel_mem[1] = Some(KeplerChannelMem::zeroed());
+        let mut rec = Recorder::new();
+        rec.class_cap = 0x10;
+        rec.owner = KeplerObjRef(0x12);
+        rec.owner_bit_index = 4; // mask = 0
+        rec.predicate = true;
+        rec.indices = vec![(device_ref(), 0), (KeplerObjRef(0x12), 1)];
+        rec.mem_alloc_backing = 0x3000;
+        rec.mem_extend_write = Some(0x4000);
+        assert_eq!(
+            fifo_channel_alloc_mem_gk104(&mut rec, &dev, &ctl, 0, Some(&mut channel)),
+            NvStatus::OK
+        );
+        let slot = channel.channel_mem[1].unwrap();
+        assert_eq!(slot.backing, 0x3000);
+        assert_eq!(slot.mapping, 0x4000);
+        assert_eq!(channel.channel_mem[0].unwrap().backing, 0);
+        assert_eq!(channel.channel_mem[0].unwrap().mapping, 0);
+
+        // Predicate false at teardown visits only device.object (index 0);
+        // the owner slot (index 1) keeps its live handles.
+        rec.calls.clear();
+        rec.predicate = false;
+        fifo_channel_destroy_mem_gk104(&mut rec, &dev, Some(&mut channel));
+        let expected_narrow = vec![
+            Call::ClassCap(5),
+            Call::ClassOwner,
+            Call::ObjCap(KeplerObjRef(0x12)),
+            Call::Predicate,
+            marker(0, 1, 1, KeplerTraceTag::FifoReleaseChannel),
+            Call::ObjectControl(device_ref()),
+            Call::ObjectIndex(device_ref()),
+            Call::ObjectIndex(device_ref()),
+            marker(0, 1, 0, KeplerTraceTag::FifoReleaseChannel),
+        ];
+        assert_eq!(rec.calls, expected_narrow);
+        let slot = channel.channel_mem[1].unwrap();
+        assert_eq!(slot.backing, 0x3000);
+        assert_eq!(slot.mapping, 0x4000);
+
+        // Repeating destroy under the same narrower view still skips it.
+        rec.calls.clear();
+        fifo_channel_destroy_mem_gk104(&mut rec, &dev, Some(&mut channel));
+        assert!(!rec
+            .calls
+            .iter()
+            .any(|call| matches!(call, Call::MemUnmap(_) | Call::MemRelease(_))));
+        let slot = channel.channel_mem[1].unwrap();
+        assert_eq!(slot.backing, 0x3000);
+        assert_eq!(slot.mapping, 0x4000);
+
+        // Restoring the allocation-time predicate walks the class owner and
+        // releases both surviving handles once.
+        rec.calls.clear();
+        rec.predicate = true;
+        fifo_channel_destroy_mem_gk104(&mut rec, &dev, Some(&mut channel));
+        let expected_full = vec![
+            Call::ClassCap(5),
+            Call::ClassOwner,
+            Call::ObjCap(KeplerObjRef(0x12)),
+            Call::Predicate,
+            marker(1, 1, 1, KeplerTraceTag::FifoReleaseChannel),
+            Call::ClassOwner,
+            release(0),
+            Call::ObjectControl(KeplerObjRef(0x12)),
+            Call::ObjectIndex(KeplerObjRef(0x12)),
+            Call::MemUnmap(0x4000),
+            Call::MemRelease(0x4000),
+            Call::MemUnmap(0x3000),
+            Call::MemRelease(0x3000),
+            Call::ObjectIndex(KeplerObjRef(0x12)),
+            release(1),
+            marker(1, 1, 0, KeplerTraceTag::FifoReleaseChannel),
+        ];
+        assert_eq!(rec.calls, expected_full);
+        let slot = channel.channel_mem[1].unwrap();
+        assert_eq!(slot.backing, 0);
+        assert_eq!(slot.mapping, 0);
     }
 }
