@@ -256,7 +256,7 @@ pub(crate) fn restore_hbm_pfifo_sched(
     // while keeping any still-unrestored HBM-added bits protected in `sched_pause_mask`.
     crate::rmapi_node::set_hbm_sched_guard_mask(gpu_id, 0);
     let owned = crate::rmapi_node::hbm_sched_pause_mask(gpu_id);
-    if owned == 0 {
+    if owned == 0 || crate::rmapi_node::sched_fault_held(gpu_id) {
         return;
     }
     // Caller holds `nv_rs_rmapi_lock`: exclude any bits now also owned by RMAPI/CE

@@ -10228,13 +10228,9 @@ pub(crate) fn set_hbm_clock_unknown(gpu_id: u32, unknown: bool) {
 }
 
 /// Returns the `NV_PFIFO_SCHED_DISABLE` (`0x2630`) bits currently held by RMAPI/CE
-/// recovery on `gpu_id`, or all ones while a fault holds the runlists so a closing engine's
-/// handoff to HBM cannot re-enable them. Caller must hold `nv_rs_rmapi_lock`.
+/// recovery on `gpu_id`. Caller must hold `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn hbm_other_sched_held_mask(gpu_id: u32) -> u32 {
-    if sched_fault_held(gpu_id) {
-        return u32::MAX;
-    }
     // SAFETY: caller holds `nv_rs_rmapi_lock`, serializing `LIVE_ENGINES`.
     unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).other_sched_held_mask(gpu_id) }
 }

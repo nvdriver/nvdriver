@@ -28935,9 +28935,9 @@ mod tests {
     }
 
     #[test]
-    fn fault_hold_keeps_runlists_off_refuses_enable_and_reopen_clears() {
+    fn fault_hold_keeps_runlists_off_refuses_enable_and_clear_restores() {
         use crate::rmapi_node as rn;
-        let mock = MockPraminGuard::install();
+        let (_lock, mock) = (rn::lock_test_engine_pool(), MockPraminGuard::install());
         for (gpu, fault) in [(0x6100, false), (0x6200, true)] {
             let mut eng = LiveEngine::new();
             (eng.pci, eng.gpu_id) = (mock.pci(), gpu);
@@ -28951,9 +28951,11 @@ mod tests {
             assert!(eng.clear_sched_disable_mask(1));
             assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu)), (1, 1));
             crate::pmu_bringup::restore_hbm_pfifo_sched(&mut eng, mock.pci(), gpu, 3);
-            assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu), eng.hbm_sched_held() != 0), (u32::from(fault), 0, fault));
+            assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu), eng.hbm_sched_held() != 0), (u32::from(fault), u32::from(fault), fault));
             if fault {
                 assert!(rn::clear_sched_fault_hold(gpu) && !rn::clear_sched_fault_hold(gpu) && !rn::sched_fault_held(gpu));
+                crate::pmu_bringup::restore_hbm_pfifo_sched(&mut eng, mock.pci(), gpu, 3);
+                assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu), eng.hbm_sched_held()), (0, 0, 0));
                 assert_eq!(eng.enable(gpu, 0), status::OK);
                 assert!(rn::hold_sched_for_fault(gpu) && eng.enable(gpu, 1) == status::INVALID_STATE && rn::clear_sched_fault_hold(gpu));
             }
