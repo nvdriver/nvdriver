@@ -218,6 +218,36 @@ What `./install.sh` does automatically:
 
 Concurrent installs serialize their configuration writes through `/run/lock/nvdriver-policy.lock`; if an install was killed mid-way, remove that directory before the next run.
 
+#### Side-by-side installation (experimental)
+
+For a dedicated test GPU while retaining stock NVIDIA on another GPU, use
+`BIND_DEV_NODES=0 CONFIGURE_MODPROBE=0 UNLOAD_STOCK=0` and select only the
+test GPU with `MODPROBE_ARGS="runtime_engines=1 pci_target=<PCI-BDF>"`.
+Use a real PCI BDF in place of the placeholder. `pci_target` only selects a
+probe candidate; it does not transfer a device already owned by stock NVIDIA.
+Before proceeding, use a dedicated idle test GPU whose ownership has been
+safely prepared independently, preferably in an isolated VFIO guest. Do not
+unbind the active desktop GPU or a GPU with live clients. Check the target's
+`/sys/bus/pci/devices/<PCI-BDF>/driver` link before installation; after installation,
+verify that it points to `nvidia_rs`. A single explicit BDF in coexistence mode
+is now checked after module loading; module `srcversion` alone is not evidence
+of target binding. The namespace launcher does not transfer ownership.
+Shared stock device-node
+aliases are not published by default in this mode (`PUBLISH_CHAR_ALIASES=0`),
+but nvdriver node permissions are still configured. Permission-only udev
+rules must reload successfully before teardown; stale rules are not accepted. A refused reload restores the prior managed file (or removes the newly created file) and reports any rollback failure. Module loading and exact-target verification share the same literal whitespace-separated arguments; the last explicit single-BDF assignment is checked, including double-quoted values. An explicit
+`PUBLISH_CHAR_ALIASES=1` retains the legacy alias behavior if appropriate.
+The installer does not stop stock persistence or detach unrelated standard
+NVIDIA device-node mounts in this mode. It can still reload the nvdriver
+module and detach its own live mounts. If nvdriver is already loaded and
+the systemd persistence service is active, coexistence installation stops
+before teardown because daemon ownership is not established by the installer.
+Prepare an independently idle test environment and resolve that ownership
+first; the installer does not stop a stock-owned daemon automatically. This does not guarantee simultaneous
+stock and nvdriver CUDA userspace compatibility; use the existing isolated
+device-node/userspace approach (`tools/rmapi_namespace_launcher.py`) for testing, and check for stale configuration
+from a previous full-replacement installation before proceeding.
+
 ### Option B: Build-only / Safe Offline Verification (Does Not Touch Your Running GPU)
 
 If you want to verify the build first without loading anything on your host:
@@ -484,6 +514,7 @@ Some custom kernels (such as CachyOS or custom Gentoo kernels) disable `CONFIG_M
   sudo cp -r target/firmware/nvidia-rs /lib/firmware/
   ```
   Run both commands again after an update that adds records to a pack. `install.sh` extracts only the packs that are missing, so it keeps an older file. `gp100.fw` has 24 records; the older one had 10 and no graphics firmware.
+  With `gp100_signed_gr=1` a Tesla P100 PCIe 16 GB also needs `nvidia/gp100/acr/bl.bin` and `nvidia/gp100/acr/ucode_unload.bin` of your distribution's `linux-firmware`. When one of the three files is missing or its structure is wrong, the GPU does not open and the kernel log names the file. Only the records of `gp100.fw` are compared with checksums: a changed byte in one of the two `linux-firmware` files is not noticed as long as the structure is intact. This version only checks the files; it does not put the protected region together from them, so a later version that does can still refuse a file.
 - **GSP-RM cards (Turing / Ampere / Ada / Hopper / Blackwell):** Ensure `/lib/firmware/nvidia/<version>/gsp_tu10x.bin` or `gsp_ga10x.bin` is installed (provided by your distro's `linux-firmware` or NVIDIA driver package). Turing (TU10x/TU11x) release matching, module options and verification are covered in [TURING_GUIDE.md](TURING_GUIDE.md).
   Minimal cloud images (Debian/Fedora/Arch `cloud` images) ship none of it; on Ada the `nvidia/ad102/gsp/*-580.bin` boot files can be extracted from the NVIDIA `.run` with `tools/extract_gsp_boot_ucode.py` (see [the multi-distro field report](FIELD-REPORT-ad107-multi-distro.md)).
 
@@ -628,3 +659,5 @@ If you installed `nvdriver` via `configuration.nix`:
    sudo nixos-rebuild boot
    sudo reboot
    ```
+
+The installer refuses existing administrator udev symlinks (including `/dev/null` masks). Publication validates the actual displaced entry against its snapshot and uses a no-clobber hard link; a concurrent mask or replacement is never silently overwritten. If an unexpected entry was displaced, it is restored without clobbering where possible, or retained in the reported private snapshot. Publication as well as rollback can briefly leave the live path absent. Cooperating invocations serialize on the existing policy-directory inode. Early permission-only adoption retains the prior file until old nvdriver removal is confirmed; ordinary failure or INT/TERM before that point restores it if the new policy is still the expected file. Rollback moves the displaced entry into a private snapshot before checking it, and restores with a no-clobber link. A replacement detected before or during rollback is preserved at the live path when possible, otherwise in the reported snapshot for explicit recovery. A non-cooperating administrator can still change the live path; the directory lock does not serialize arbitrary external writers, and rollback may briefly leave the path absent. SIGKILL/power loss is not a transactional rollback guarantee.

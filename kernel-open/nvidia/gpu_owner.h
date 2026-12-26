@@ -43,6 +43,7 @@ bool nv_rs_runtime_engines(void);
 bool nv_rs_pascal_cold_post_unverified(void);
 bool nv_rs_gp100_cold_post(void);
 unsigned int nv_rs_gp100_cold_fb(void);
+bool nv_rs_gp100_signed_gr(void);
 /* Policy only; callers still require the exact target/profile/hash admission. */
 bool nv_rs_preserve_tu106_bar1(void);
 /* Owned immutable CPU bytes, 1..64 MiB, process context only. Output is
@@ -173,4 +174,7 @@ int nv_rs_pci_upstream_set_target_gen(struct nv_rs_pci *pci, u32 target_gen);
 u32 nv_rs_gddr5x_timing_profile(void);
 size_t nv_rs_gddr5x_timing_map_copy(u8 *out, size_t cap);
 void nv_rs_gddr5x_timing_log(u32 profile, u32 from_t0, u32 to_t0, u32 from_t1, u32 to_t1);
+unsigned int nv_rs_gp102_events(void);
+unsigned long nv_rs_gp102_events_lock(void);
+void nv_rs_gp102_events_unlock(unsigned long flags);
 #endif

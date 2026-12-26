@@ -4658,10 +4658,6 @@ fn copy_block(target: &mut [u8], source: &[u8]) {
     }
 }
 
-/// 0x20800195 `NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG` (`_nv057789rm` [D], 260 B: `numConfigs`, then 32
-/// `{type, data}` entries) for a caller whose userspace is release `userspace_major`, on a GPU run by GSP-RM (`gsp_rm`)
-/// or not.
-///
 /// 0x2080200a `NV2080_CTRL_CMD_PERF_BOOST` (`_nv058209rm` -> `_nv042113rm` -> `_nv058095rm`, 8 B).
 ///
 /// `_nv042113rm` packs `flags & 0xff` and `duration` into `0x20800a9a` (`_nv058095rm`), which
@@ -4691,6 +4687,10 @@ pub(super) fn perf_boost(params: &[u8]) -> NvStatus {
     }
 }
 
+/// 0x20800195 `NV2080_CTRL_CMD_GPU_GET_COMPUTE_POLICY_CONFIG` (`_nv057789rm` [D], 260 B: `numConfigs`, then 32
+/// `{type, data}` entries) for a caller whose userspace is release `userspace_major`, on a GPU run by GSP-RM (`gsp_rm`)
+/// or not.
+///
 /// `subdeviceCtrlCmdGpuGetComputePolicyConfig_IMPL` (flags 0x10b, CPU-RM) lists every policy below its release's
 /// `NV2080_CTRL_GPU_COMPUTE_POLICY_MAX` with the GPU's `gpudb` setting (`gpudbGetGpuComputePolicyConfigs`), which is
 /// DEFAULT (0) from `gpudbRegisterGpu` on (620.85.02 `gpu_db.c:135-136`) since nvdriver refuses
@@ -16741,6 +16741,16 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_NVLINK_CAPS if gpu.is_gv100() && gpu.is_physical() => {
                 crate::gpu::nvlink::encode_caps_gv100(gpu.gv100_nvlink_caps, params)
             }
+            CMD_NVLINK_STATUS
+                if gpu.is_gv100()
+                    && gpu.is_physical()
+                    && gpu
+                        .gv100_nvlink_caps
+                        .is_none_or(|caps| caps.discovered == 0)
+                    && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580 =>
+            {
+                crate::gpu::nvlink::encode_status_without_kernel_nvlink(params)
+            }
             CMD_NVLINK_CAPS => {
                 use crate::gpu::chip_arch::ArchFamily;
                 let profile = crate::gpu::nvlink::NvlinkProfile::for_family(if is_tu102(gpu) {
@@ -16753,6 +16763,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_NVLINK_STATUS => {
                 let local_pci = gpu.pci_device_id;
+                let caps = gpu.gv100_nvlink_caps.filter(|_| {
+                    gpu.is_physical() && params.len() == crate::gpu::nvlink::STATUS_PARAMS_BYTES_580
+                });
                 let links = gpu.nvlink_links;
                 let mut remote_pcis = [local_pci; 6];
                 for (i, link) in links.iter().enumerate() {
@@ -16769,6 +16782,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     local_pci,
                     &links,
                     &remote_pcis,
+                    caps,
                     params,
                 );
                 if st == status::OK
@@ -17381,6 +17395,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 gpu.live_fan_pwm_fxp16,
                 gpu.live_fan_cooler_identity,
                 gpu.live_fan_pmu_status,
+                params,
+            ),
+            // 0x20808530 `_nv057637rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_CONTROL (912 B).
+            ctrl_ext4::CMD_THERM_8530 => crate::rmapi::nvml_ctrl::fan_cooler_get_control(
+                gpu.live_fan_cooler_identity,
                 params,
             ),
             // The four forms of GR_GET_INFO, of the device and of the subdevice, have one table.

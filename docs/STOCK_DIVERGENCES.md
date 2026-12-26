@@ -7,8 +7,9 @@ often does a thing for a reason nobody wrote down: when a bug looks unexplained,
 Rules (AGENTS.md §1.4):
 - A divergence is any behaviour that differs from stock on purpose: a shortcut, a simplification, a different
   mechanism, a missing step. Unknown or accidental differences are bugs, not entries.
-- Each entry has an ID (`SD-<n>`, never reused). The code site says `stock divergence SD-<n>` in its comment, so
-  `rg 'SD-<n>\b'` finds both ends.
+- Each entry has a unique ID (`SD-<pr>`, or `SD-<pr>b`, `SD-<pr>c`, ... when one PR adds multiple entries; existing
+  sequential IDs `SD-1` through the 200s keep their numbers and are never reused). The code site says `stock divergence SD-<id>`
+  in its comment, so `rg 'SD-<id>\b'` finds both ends.
 - When a divergence is removed, mark the entry **Closed** with the commit instead of deleting it.
 - "Stock's likely reason" is a guess unless it cites a source; label it so.
 
@@ -16,9 +17,9 @@ Format: **Stock** (with source), **nvdriver**, **Why**, **Stock's likely reason*
 **Status**.
 
 Entries arrive with the change that introduces the divergence, filed under a section for its area (Memory and BAR1,
-Display, GSP, ...). IDs are handed out once and keep their number even when another change lands first, so the list
-may have gaps. SD-1 to SD-25 are taken by changes under review (SD-24 and SD-25 by the memory-ordering change);
-a new entry starts at SD-26.
+Display, GSP, ...). New entries use their GitHub PR number (`SD-<pr>`, with a lowercase letter suffix `b`, `c`, ... for
+additional entries in the same PR) so concurrent open PRs never collide on `test_stock_divergence_ids.py` (#2875).
+Existing entries keep their original numbers.
 
 ---
 
@@ -33,6 +34,16 @@ a new entry starts at SD-26.
 - **Suspect it when**: A `FAN_LOAD` load or unload classifies as `PmuFanLoadReply::Uncertain` even though `Transport::execute*` returned `Ok(NvStatus::OK)` (for example, firmware set `flags & 2`, or an irregular or queue-rejected MSGQ frame occurred during the same execution call).
 - **Code**: `src/nvidia/src/gpu/pmu_fbq.rs` (`classify_pmu_fan_load_reply`, comment `stock divergence SD-28`).
 - **Status**: Open.
+
+### SD-240 — Confirm PMU detach with a complete reply and a valid event
+
+- **Stock:** 580.178.04 `_nv052000rm` (`0x9f49ea`–`0x9f4a6d`) checks command status and then the caller's wait byte at `+0x10`. `_nv052461rm` can leave both bytes as posted on a private short copy, and `_nv013403rm` rejoins normal message handling after logging bad framing (SD-28). The `DETACHED` event clears the wait flag through `_nv021459rm`.
+- **nvdriver:** A successful detach needs a full caller-buffer copy and clean message framing. A reply that asks the driver to wait also needs a `DETACHED` event that includes its checksum and passes the checksum and message-number checks. Ordinary queue consumption and diagnostics still run. Unconfirmed detach uses the existing reset fallback.
+- **Why:** Untouched zero bytes or a corrupt event can otherwise turn a failed detach into a reported success and skip the fallback.
+- **Stock's likely reason:** Guess: the unload procedure trusts its queue reader's normal status and event dispatch.
+- **Suspect it when:** Driver shutdown resets the PMU after an incomplete detach reply or an irregular `DETACHED` event.
+- **Code:** `src/nvidia/src/gpu/pmu_unload.rs` and `src/nvidia/src/gpu/pmu_fbq.rs` (`stock divergence SD-240`).
+- **Status:** open.
 
 ### SD-29 — Session-bound `FAN_LOAD` enforcement and refusal of raw public `FAN_LOAD` dispatch
 
@@ -127,14 +138,14 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/pmu_volt.rs` (`write_volt_policy_single_rail_entry`, comment `stock divergence SD-292`).
 - **Status**: Open.
 
-### SD-219 — GV100 no-raise startup PMU VOLT groups and `VOLT_LOAD` run only when `v100_power_balance=1`
+### SD-219 — GV100 no-raise startup PMU VOLT groups and `UNIT_CLK` groups (classes 1..=5) run only when `v100_power_balance=1`
 
-- **Stock**: 580.178.04 uploads `VOLT_DEVICE`, `VOLT_RAIL`, and `VOLT_POLICY` in `_nv060700rm` (`0x9d6cc7..0x9d6d61`) and issues `VOLT_LOAD` in `_nv060702rm` (`0x9d7259..0x9d727c`) without gating on a startup voltage raise.
-- **nvdriver**: Without a startup voltage raise, `runtime_pmu_volt_load_for_power` runs only when `v100_power_balance=1` (default off). Starts that raise voltage still load VOLT groups unconditionally.
-- **Why**: Keeps no-raise starts free of optional VOLT RPCs whose silence would hold the outstanding-request guard, block PMGR power reads, and floor clocks (`SD-186`) until a consumer opts in.
-- **Stock's likely reason**: guess: stock runs the PMU's VF/AVFS and power-balancing stack during PMU init and treats a VOLT init failure as fatal to GPU init.
-- **Suspect it when**: With `v100_power_balance=0` and no startup voltage raise, stage 27 step 1 is absent and `volt_groups_loaded` stays `None`.
-- **Code**: `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_volt_load_for_power`, comment `stock divergence SD-219`), `kernel-open/nvidia/gpu_owner.c` (`v100_power_balance`).
+- **Stock**: 580.178.04 uploads `VOLT_DEVICE`, `VOLT_RAIL`, and `VOLT_POLICY` in `_nv060700rm` (`0x9d6cc7..0x9d6d94`), issues `VOLT_LOAD` in `_nv060702rm` (`0x9d7259..0x9d727c`), and on recorded GV100 starts (Quadro GV100 and V100 PCIe) sends `UNIT_CLK` (`0x0d`) BOARDOBJGRP SET classes 1..=5 (`Domain`, `Prog`, `Adc`, `Nafll`, `VfPoint`, with `Adc` before `Nafll`, `Prog` in `_nv020005rm` `0x1a6187..0x1a61ad`, and scratch `max(header, entry)` via `_nv017931rm` `0x942872`/`0x942879`) plus class 6 (`FreqController`) without gating on a startup voltage raise. In class 2 (`Prog`), recorded captures show `25`–`29` non-zero byte differences at entry offsets `+0x0f`, `+0x63`, `+0x67`, and on some boards `+0x5f` (consistent with alignment padding in `_nv052695rm` copies at `_nv020771rm` `0x1a87e2..0x1a87f4` and `_nv020773rm` `0x1abe43..0x1abe56`), which nvdriver zero-fills.
+- **nvdriver**: Without a startup voltage raise, `runtime_pmu_volt_load_for_power` runs only when `v100_power_balance=1` (default off; starts that raise voltage still load VOLT groups unconditionally). After the VOLT setup attempt, `runtime_pmu_clk_load_groups` uploads `UNIT_CLK` classes 1..=5 only when `v100_power_balance=1` and omits class 6 (`FreqController`, unused by PMGR power balancing).
+- **Why**: Keeps default starts free of optional VOLT and CLK groundwork RPCs whose silence would hold the outstanding-request guard, block PMGR power reads, and floor clocks (`SD-186`) while the balancing chain (`PERF LOAD`, clock notice, fault rules, and `PMGR LOAD`) is staged and verified.
+- **Stock's likely reason**: guess: stock runs the PMU's VF/AVFS and power-balancing stack during PMU init and treats a VOLT/CLK init failure as fatal to GPU init.
+- **Suspect it when**: With `v100_power_balance=0`, no-raise starts omit stage 27 step 1 (`volt_groups_loaded` stays `None`), and all starts omit stage 27 step 2 (`clk_groups_loaded` stays `false`, so the PMU has no clock groups for `PERF LOAD` or `PMGR LOAD`).
+- **Code**: `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_volt_load_for_power`, `runtime_pmu_clk_load_groups`, comment `stock divergence SD-219`), `kernel-open/nvidia/gpu_owner.c` (`v100_power_balance`).
 - **Status**: Open.
 
 ### SD-54 — GV100 PMGR encoder admission and host routing state
@@ -505,8 +516,9 @@ a new entry starts at SD-26.
   driver counts the rail 25 mV below its PWM reading, and if that is less than 718.75 mV, all four run at 555 MHz until
   the PMU confirms the voltage. With a halted PMU the reading counts as it is. The default rail is 750 mV on a Quadro
   once confirmed, and the boot voltage on the Tesla. A step down for heat that cannot read or move one of the three
-  lowers the GPC and the rail without it, and the later ticks try the three again. The voltage constants are 750 mV up
-  to 1290 MHz, 837.5 mV at 1425 MHz and 900 mV from 1530 MHz on, with straight lines between, for the request to the PMU
+  lowers the GPC without it, and the later ticks try the three again. The driver's own write of the PWM lowers the rail
+  only when all four are locked and low enough for it. The voltage constants are 750 mV up to 1290 MHz, 837.5 mV at
+  1425 MHz and 900 mV from 1530 MHz on, with straight lines between, for the request to the PMU
   and for the driver's own write of the rail's PWM. They lie above stock: on a Tesla V100-SXM2 32 GB stock had 725 mV at
   1297.5 MHz and 750 mV at 1342.5 MHz (figures from an earlier comment in the code), and the constants give 756.25 and
   781.25 mV. The driver's own write works only on a board that does not lock the PWM. It has not been tested on one.
@@ -1637,6 +1649,37 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/gsp_bringup.rs` (`forward_escape`, `0x57`).
 - **Status:** open.
 
+### SD-285: GSP-RM's utilisation samples name their process by a token, not by a kernel `struct pid`
+
+- **Stock:** when CPU-RM makes a user client's root on GSP-RM it sends the client's `ProcID` and its `pOsPidInfo`, a
+  kernel pointer to the `struct pid` taken when the client was made (`NV0000_ALLOC_PARAMETERS.pOsPidInfo`,
+  `cl0000.h:51`; `NV_RM_RPC_ALLOC_SHARE_DEVICE_FWCLIENT`, 580.178.04 `rpc.h:67-76`, 620.85.02 `rpc.h:69-78`;
+  `rmclientConstruct_IMPL`, 620.85.02 `client.c:130-133`; `os_get_pid_info`, 620.85.02 `os-interface.c:3026-3033`). GSP-RM
+  gives it back in the samples of `0x20802096` (`pOsPidInfo` of `NV2080_CTRL_PERF_GPUMON_ENGINE_UTIL_SAMPLE`,
+  580.178.04 `ctrl2080perf.h:479`), 0 for a kernel client: CPU-RM passes it straight to `osFindNsPid` (`pid_vnr`) as its
+  own `struct pid *`. For a caller outside the init PID namespace CPU-RM uses it to name the process in the caller's
+  namespace; 620 also gives -1 for a process the caller cannot see and returns no pointer (`kern_perf_ctrl.c:41-70` and
+  `:128-174` of 620.85.02; 580.178.04 `kern_perf_ctrl.c:95-172` only translates, and only outside the init namespace). A
+  sample without a pointer is left as it is.
+- **nvdriver:** the root carries the `ProcID` and, in `pOsPidInfo`, a token: a number counted up for each root with a
+  process, never reused, never an address (0 for a root of `KERNEL_PID`). The root's slot keeps the token and a counted
+  `struct pid` of the process, the caller's own when it made the client (as stock), else the process that has the
+  client's number when the root is made; it drops the reference when the root's mirror goes. After GSP-RM's reply a
+  sample's token is looked up among the live roots of the GPU and its `struct pid` translated (`pid_vnr`); a token that
+  names no root (its client was freed) is a process the caller cannot see. The rules of 580 and 620 are those of stock,
+  by the release the caller's file negotiated.
+- **Why:** a kernel pointer would reach a firmware that has no use for it but to give it back, and 580 returns it to
+  user space. The token gives the same answer while the root lives.
+- **Stock's likely reason:** guess: the samples have a field for the identity and the `struct pid` was at hand.
+- **Suspect it when:** a caller in a container sees no process (-1) for a sample of a client that was freed while its
+  sample was still in GSP-RM's ring (stock names it by the `struct pid` it kept, possibly freed by then); or a 580 caller
+  sees a small number in `pOsPidInfo` where stock shows a kernel address; or a root made by a process other than the
+  client's, after the client's process exited and its number was reused, names the new process.
+- **Code:** `src/nvidia/src/rmapi/util_log.rs` (`sanitize_pids`, comment `stock divergence SD-285`),
+  `src/nvidia/kernel/gsp_route.rs` (`ensure_client`, `token_ns_pid`, `RootSlot`, `gpumon_samples_reply`),
+  `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_os_get_pid`, `nv_rs_rmapi_os_put_pid`, `nv_rs_rmapi_os_pid_ns_nr`).
+- **Status:** open.
+
 ## PCIe
 
 ### SD-63 — a failed PEX lane-counter read returns its error instead of OK
@@ -1745,11 +1788,11 @@ a new entry starts at SD-26.
 ### SD-235: GV100 NVLink queries read direct bridge sense inputs and the VBIOS disable mask
 
 - **Stock:** `_nv047699rm` (`0x7dbba5`) removes both VBIOS and registry masks from the discovered links. `_nv030091rm` (`0x9e7ff1`) selects the GPIO backend. A failed sense read stops the sweep with earlier results intact. The `0xcd` input applies separately, then `0xc3` and `0xc4` apply to the enabled mask together (`_nv041969rm` and `_nv041968rm`).
-- **nvdriver:** no registry strip mask. A bridge sense pin with a nonzero input mux is treated as a failed read. Direct input reads use bit 14, including for a successful all-ones word. A failed read or PRI fault during GPIO lookup or sampling stops the sweep before committing the current group. An absent pin still permits the group to commit. Unreadable discovery returns zeroed capabilities and masks.
-- **Why:** the other GPIO input backends and the stock registry override are not implemented for these queries.
+- **nvdriver:** no registry strip mask. A bridge sense pin with a nonzero input mux is treated as a failed read. Direct input reads use bit 14, including for a successful all-ones word. A failed read or PRI fault during GPIO lookup or sampling stops the sweep before committing the current group. An absent pin still permits the group to commit. Unreadable discovery returns zeroed capabilities and masks. Untrained links report RX and TX as unknown without reading the DLPL status registers.
+- **Why:** the other GPIO input backends and the stock registry override are not implemented for these queries. Stock reads the RX/TX registers even when a link is disconnected (`_nv038102rm`).
 - **Stock's likely reason:** guess: other board layouts and administrator overrides can change which links should be enabled.
 - **Suspect it when:** a bridge plugged into a board with a non-direct sense input, or a link disabled by a stock registry setting, gives a different NVLink capability.
-- **Code:** `read_gv100_nvlink_caps` in `src/nvidia/src/rmapi/nvml_ctrl.rs` (both comments name SD-235).
+- **Code:** `read_gv100_nvlink_caps` in `src/nvidia/src/rmapi/nvml_ctrl.rs`; `encode_status_gv100_with_pci` in `src/nvidia/src/gpu/nvlink.rs`.
 - **Status:** open.
 
 ## Channel preemption
@@ -1955,6 +1998,19 @@ a new entry starts at SD-26.
   after a sleep. A kernel of about 5 ms that the pause does interrupt never ends, with stock 580.196.07 neither.
 - **Code**: `kernel-open/nvidia/pci_driver.c` (`nv_rs_pm_saved`), `src/nvidia/kernel/ga10x_scrub/sleep_copy.rs`.
 - **Status**: Open.
+
+### SD-311: On Turing, GSP-RM that did not suspend is not saved
+
+- **Stock:** 580.178.04 `kgspUnloadRm_IMPL` (`kernel_gsp.c`) goes on when `UNLOADING_GUEST_DRIVER` fails, and
+  `kgspTeardown_TU102` ignores the result of its wait for the suspended core. Booter Unload gets the address of
+  `GspFwSRMeta` in every case.
+- **nvdriver:** Booter Unload gets it only when the RPC succeeded and the core reported that it is suspended. Otherwise
+  the save fails and the normal teardown follows. Only `gsp_sleep_selftest=1` reaches this on Turing so far.
+- **Why:** a state that GSP-RM did not finish must not be booted again.
+- **Stock's likely reason:** guess: it has no other way on once the system goes to sleep.
+- **Suspect it when:** a save on Turing fails with `GSP-RM did not save itself` where stock sleeps and resumes.
+- **Code:** `src/nvidia/kernel/ga10x_gsp/sleep.rs` (`sleep_unload`).
+- **Status:** open.
 
 ### SD-56: programs are told of a lost GPU only on the quarantine paths, and not all of them
 
@@ -2288,6 +2344,39 @@ a new entry starts at SD-26.
   `kms_release_retained_mem_list`), `kernel-open/nvidia/modeset_iface_exports.c` (`nv_rs_modeset_sysmem_park`).
 - **Status:** open.
 
+### SD-42: a CRC stop that did not complete is retried before the next capture
+- **Stock:** `nvReadCRC32Evo` (580.178.04 `nvkms-evo.c:9399`) allocates a notifier per query, starts and stops the
+  capture with one synchronous update each, and always frees the notifier. When an update's completion is lost,
+  `EvoCheckNotifier` logs "Lost display notification" (`nvkms-dma.c:316`) and goes on as if it had completed. There
+  is no retry.
+- **nvdriver:** each head keeps one notifier buffer for all queries. A stop whose completion was not seen leaves the
+  head marked, and the next query repeats the stop first. Until one is confirmed, no capture starts, the buffer is
+  not cleared, and the query fails with `-ETIMEDOUT`. All waits of one query, retries included, share the 9 s that
+  stock's three waits can take; past that an update counts as not completed.
+- **Why:** an armed head writes an entry per frame without limit, so clearing or re-arming a buffer that may still
+  be written corrupts the next result.
+- **Stock's likely reason:** guess: a lost notification was treated as cosmetic, for a debug query.
+- **Suspect it when:** CRC reads keep failing on one head after a single timeout. dmesg:
+  `pending CRC stop still not FINISHED; not capturing`.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_capture_crc32`).
+- **Status:** open.
+
+### SD-57: a head whose update did not complete in time counts as still on
+- **Stock:** the heads-off update waits for the core notifier (`nvEvoUpdateAndKickOff` with `sync`). When the
+  notification does not come within 3 s and the channel has read its methods, `EvoCheckNotifier` (620.85.02
+  `nvkms-dma.c:191`) logs "Lost display notification", marks the notifier done and goes on. Every update that waits uses
+  notifier 0.
+- **nvdriver:** `kms_hw_detach_head_core` returns `-ETIMEDOUT` after 3 s. The head stays marked as pending and
+  the disable or the new mode fails in nvidia-modeset. nvidia-drm only logs it: the program's commit still succeeds.
+  After a lost notification the next update uses another notifier slot.
+- **Why:** freeing the channels of a head that is still on stalls GSP-RM. A late completion in a shared slot would pass
+  for the next update's.
+- **Stock's likely reason:** guess: a desktop that goes on after a lost notification is better than one that stops.
+- **Suspect it when:** dmesg has `disable commit failed (-110)`, or `flip commit failed (-110)` for a new mode (a window
+  channel that does not drain gives the same number). The monitor may already be off while the head counts as on.
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_head_core`, `kms_core_update_sync`).
+- **Status:** open.
+
 ## DRM
 
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one
@@ -2358,7 +2447,8 @@ a new entry starts at SD-26.
   its window.
 - **Suspect it when:** the picture goes dark a frame before the monitor turns off, another monitor stutters while one is
   turned off or changes its mode, or dmesg has `window not off before the detach`. The channels keep their interlock
-  words, and nvdriver does not write those of the window. A bit that the firmware left there makes the window wait for
+  words. nvdriver clears those of the core in updates that wait for the core notifier (up to class C77D), and does not
+  write those of the window. A bit that the firmware left there makes the window wait for
   another channel and is one possible reason for the warning.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_window`, `kms_hw_detach_head_core`).
 - **Status:** open.
@@ -2897,16 +2987,22 @@ a new entry starts at SD-26.
 
 - **Stock:** 580.178.04 answers `0x2080852e` with the cooler mask and `0x2080852f` with the speed that it asks the PMU
   for (`_nv057639rm` `0x463880`). On two Quadro GV100 NVML shows one fan at 27 to 45 %, 1,010 to 1,699 rpm.
-- **nvdriver:** answers `0x2080852e` with OK and writes nothing for a 580 client, and `0x2080852f` with NOT_SUPPORTED,
-  as stock does for a board without a fan. NVML and `nvidia-smi` show no fan. The register pair `0x200d8`/`0x200dc`,
-  which gives the fan speed of other chips here, is not read on GV100.
+- **nvdriver:** answers `0x2080852e` with OK and writes nothing for a 580 client, and `0x2080852f` and `0x20808530`
+  (the cooler's settings) with NOT_SUPPORTED, as stock does for a board without a fan. NVML and `nvidia-smi` show no
+  fan. The register pair `0x200d8`/`0x200dc`, which gives the fan speed of other chips here, is not read on GV100.
+  `0x2080c531` sets a cooler's speed, bounds and overrides, in stock for administrators only (`_nv027028rm` `0x464eb3`,
+  `_nv027029rm` `0x465e03`, `_nv013271rm` `0x466860`). It is not implemented here: an administrator gets NOT_SUPPORTED
+  (0x56), and the access check refuses everybody else before that with INSUFFICIENT_PERMISSIONS (0x1b). So NVML can show
+  the settings of a known cooler once published, but its calls that set a speed fail.
 - **Why:** the pair is not the GV100 fan's. On both boards it stayed at `0x010000d8`/0, "active, 0 %", while stock
   turned the fan; a passive Tesla V100 holds the same words. No answer is better than a wrong speed, and the speed
   from the PMU is not wired yet.
 - **Stock's likely reason:** not applicable: it has the PMU's answer.
-- **Suspect it when:** `nvidia-smi` shows `N/A` as the fan speed of a Quadro GV100.
-- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`), comment `stock divergence SD-145`.
-- **Status:** open until the PMU's cooler status is published.
+- **Suspect it when:** `nvidia-smi` shows `N/A` as the fan speed of a Quadro GV100, or NVML gives its settings but
+  refuses to set a speed.
+- **Code:** `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`) and
+  `src/nvidia/src/rmapi/nvml_ctrl.rs` (`fan_cooler_get_control`), comment `stock divergence SD-145`.
+- **Status:** open until the PMU's cooler status is published, and for setting a speed.
 
 ### SD-232: the fan info reply of a Maxwell or Pascal clears the client's buffer
 
@@ -2982,6 +3078,10 @@ a new entry starts at SD-26.
   - Each of these cases logs one line. A board that its ROM calls passive logs nothing.
   - It comes after our voltage step, which may fail without failing the open. If that step stops the PMU, the fan
     commands fail too, and the open of a board with a fan now fails. Before, it went on at 1290 MHz.
+  - If the driver has recorded a PMU halt at any later step of the start (after a fan reply, during the power groups or
+    initial power read, or right before the worker parks), an open on a board with an active PMU-controlled fan fails
+    before clocks rise or before the opener is let go, and runs teardown. Passive boards, unknown tables, and
+    `v100_fan_control=0` keep their fallback.
 - **Why:** a card under load whose fan stands at one speed can overheat. Devinit sets bit 27 on cards with a fan: read as
   1 on two Quadro GV100 and as 0 on a passive Tesla V100.
 - **Without control for a moment:** from the stop of the ROM's image, in the ACR load, to FAN_LOAD(1), the fan keeps its
@@ -2995,7 +3095,8 @@ a new entry starts at SD-26.
 - **Suspect it when:** a first open or a resume fails with -5 and the log has `GV100 fan ... so the open fails`.
   `v100_fan_control=0` lets it go on without fan control. Status 0xc0: the PMU had stopped or its queue had failed
   before the named step, which was not sent. The voltage line above it has the cause.
-- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_fan_start`, `pmu_fan_start_commands`), comment `stock
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`pmu_fan_startup_pmu_alive`, `runtime_pmu_fan_start`,
+  `pmu_fan_start_commands`) and `src/nvidia/kernel/bar1_bringup.rs` (`run_runtime_hold`), comment `stock
   divergence SD-185`. **Status:** open. This starts a fan session, so SD-135's "Nothing starts a fan session yet" is out
   of date.
 
@@ -3186,6 +3287,11 @@ a new entry starts at SD-26.
   Quadros read up to 192 W on inputs 1 and 2 and needed up to 1.7 s to get below 175 W. With a limit of 200 W on the
   total, the total of both cards stayed above 200 W for 1.5 to 1.9 s. A warm card started higher. The PMU was read about
   five times a second, so a shorter peak would not be seen.
+- **Between loads:** a load-lowered cap stays at idle and rises at most one step per tick after 200 ms of GPU work
+  (`BusyWatch`) with >10 W headroom (failed reads clear work; unreadable counter = full tick, rebase on recovery).
+  Failed-read floors, thermal-only caps, and lower-lock caps still rise at idle. Stock's PMU raises its limit in a few
+  20 ms periods at idle. A light load after a heavy one climbs back slower (up to 3.2 s at 200 W vs 2 s aim), and an
+  idle waiter stays capped. While waiting at idle, no reason is reported (SD-136); idle clocks above the cap wait too.
 - **Without a reading:** a reading counts only if it has the total and every input with a limit; if one of them is
   missing, the whole reading has failed. Stock's PMU does the same: one channel without a sample ends its policy pass,
   it keeps its last limits and reads again at the next due time of the rows (`0x15f07`, `0x15fe1`). The driver must have
@@ -3378,13 +3484,21 @@ a new entry starts at SD-26.
 - **nvdriver:** `fifo::init::clear_pending_pbdma_interrupts` uses the constant 2 on GM107 and GM108 too. On the other
   chips it reads `0x2004`: a PRI-fault word addresses no PBDMA, and a count above 16 is capped at 16
   (`mmu::engine_discovery` refuses above 16). The walk also stops at a PBDMA whose `INTR_0` word is a PRI fault.
-  If only `INTR_1` is a PRI fault, it is not written back and the walk goes on. Stock's accessors do not test the words.
+  If only `INTR_1` is a PRI fault, it is not written back and the walk goes on. At runtime on GV100,
+  `gv100_irq_service::StormGuardedServicer::thread_service_into_with_sink` retries a PRI-fault word once via
+  `read_non_pri_fault` across `PFIFO_INTR_0`, `PFIFO_INTR_RUNLIST`, `PFIFO_INTR_PBDMA_ID`, `NV_PPBDMA_INTR_0/1`,
+  `BIND`/`SCHED`/`CHSW`/`LB`, and `FECS_CURRENT_CTX`, then refuses a persistent fault word without recording or
+  writing it back (leaving a persistent `FECS_CURRENT_CTX` fault as `0` instance on a real timeout). Stock's local
+  accessors (`_nv027911rm`, `_nv028348rm`, `_nv028215rm`) do not test the words.
 - **Why:** the low byte of an error word is part of the error code, not a count; a walk of `0x40` or `0xff` units would
-  read and write back error words at registers that may not exist.
+  read and write back error words at registers that may not exist, and at runtime a fault word such as `0xbadf_130a`
+  would otherwise look like a fatal PBDMA interrupt (Xid 32) or context-switch timeout (Xid 8).
 - **Stock's likely reason:** guess: stock never expects this register read to fail.
-- **Suspect it when:** a chip's `0x2004` readback is a PRI-fault word and the PBDMA interrupt clear touches no unit, or
-  a chip reports more than 16 PBDMAs and units above 15 are not cleared.
-- **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`).
+- **Suspect it when:** a chip's `0x2004` readback is a PRI-fault word and the PBDMA interrupt clear touches no unit,
+  more than 16 PBDMAs exist and units above 15 are not cleared, or a persistently unreadable PFIFO status register
+  is quarantined by the storm breaker instead of written back.
+- **Code:** `src/nvidia/src/fifo/init.rs` (`clear_pending_pbdma_interrupts`), `src/nvidia/src/gpu/gv100_irq_service.rs`
+  (`read_non_pri_fault`, `StormGuardedServicer::thread_service_into_with_sink`).
 - **Status:** open.
 
 ### SD-169: the SM errors of a stopped context go through a table, and some are not kept
@@ -3925,8 +4039,10 @@ a new entry starts at SD-26.
   missing reading and an idle GPU add nothing (stock's time is inferred to run on at idle while the limit stays set),
   one interval adds at most 1 s, and the interval that is open when the worker stops is lost. With no rated clock in the
   VBIOS nothing counts. The sum moves in steps and `+0x10` does not, so a rate over a short window can pass 100 %.
-  `+0x10` is PTIMER, or 0 if it cannot be read. The times from `+0x1c` stay 0. Other chips without GSP-RM have no
-  governor here, and always show no reason.
+  `+0x10` is PTIMER, or 0 if it cannot be read. The times from `+0x1c` stay 0. While waiting at idle (SD-186), there is
+  no reason and `+0x68` pauses (stock Tesla at 0% / P0 / 1290 MHz showed none; Quadro showed Idle ~2 s post-load; PMU
+  lifts at idle though `_nv015037rm` has no idle check; nvdriver never shows Idle; missing reads restore bit 0 in
+  Active, LowPower gives 0). Other chips without GSP-RM have no governor and show no reason.
 - **Why:** the reasons must name what lowers the clock, and in nvdriver that is this governor, not a PMU policy.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** `nvidia-smi -q -d PERFORMANCE` shows other clock event reasons than stock under the same load, or
@@ -4402,6 +4518,12 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/gsp_route.rs` (`remapped_banks_r620_on_580`), `src/nvidia/src/rmapi/r620_translate.rs`
   (`is_unsupported_r620_control_on_580`).
 - **Status:** open.
+
+### SD-218: a GV100 uses its VBIOS thermal policy table only if all required reads succeed
+- **Stock:** `_nv058647rm` subtracts the hotspot offset from hotspot thresholds; `_nv059152rm` presets `0xff00` (255 C) when absent and refuses 0. `0x2080852a` sets `bPowerPolicy` if stock built the policy named by the power policy header.
+- **nvdriver:** the table counts only if all reads needed to decode it succeeded, it has a policy, and the VBIOS names the board (the five Tesla V100 names bound the short-header fixups, not acceptance). Otherwise the other VBIOS copy or an earlier start's table counts; without one `0x2080852a` answers like a Tesla V100 PCIe. Without an offset, and on other chips, thresholds stay raw; offset 0 is used; `bPowerPolicy` is 0 on GV100.
+- **Why:** 255 C less is no temperature; conversion was seen on GV100 only. **Stock's likely reason:** Guess: every board with such thresholds has the table.
+- **Suspect it when:** `nvidia-smi` shows slowdown/shutdown 15 C high or 83 C max on a Quadro. **Code:** `nvml_ctrl.rs`; `rmapi_node.rs` (`decode_vbios_thermal_policy_for`). **Status:** open.
 
 ### SD-206: `PCIE_GEN_INFO` on GM107..GV100 does not apply every input that lowers the configured generation
 

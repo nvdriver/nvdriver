@@ -11395,6 +11395,9 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
     let mut node = Box::new(Node::new());
     node.gpus.add(v100(0)).unwrap();
     node.gpu_open(0).unwrap();
+    // A positive temperature: without the R620-size guard, `0x2080_853b` would reach the native
+    // handler and answer OK here, so the refusal assertions below would fail on a guard regression.
+    node.gpus.facts_mut(0xb300).unwrap().temp_celsius = 42;
     let who = caller(0, true, 1);
     let client = root(&mut node, &who);
     let block = device_block(client);
@@ -11441,6 +11444,9 @@ fn r610_resized_controls_are_refused_on_the_native_gv100_path() {
         (0x2080_853a, 15_352),
         (0x2080_8536, 24_532),
         (0x2080_a0f1, 9_216),
+        (0x2080_853a, 17_392),
+        (0x2080_853b, 76_540),
+        (0x2080_a61a, 13_876),
     ] {
         assert!(crate::rmapi::server::resized_control_matches(
             cmd,
@@ -17207,6 +17213,11 @@ fn a_stopped_peer_leaves_the_link_status_but_not_the_ce_caps() {
                 pce2lce: record.pce2lce,
                 grce: record.grce_config,
             });
+            facts.gv100_nvlink_caps = Some(crate::gpu::nvlink_gv100::Gv100NvlinkCaps {
+                discovered: 0x3f,
+                enabled: 0x3f,
+                ..Default::default()
+            });
             facts.active_nvlink_mask = 7;
             for (index, remote_gpu_id) in [0x9900, 0x9900, 0x9a00].into_iter().enumerate() {
                 facts.nvlink_links[index] = NvlinkLiveLinkInfo {
@@ -17237,7 +17248,7 @@ fn a_stopped_peer_leaves_the_link_status_but_not_the_ce_caps() {
     let never_linked = link(5);
     assert_eq!(
         (never_linked.0, never_linked.1, never_linked.2),
-        (0, [3, 3], 0)
+        (0, [7, 7], 0)
     );
     assert_eq!((link(0), link(1)), (never_linked, never_linked));
     assert_eq!(link(2), (3, [0, 0], 1, 5, 0x9a));
@@ -17305,7 +17316,7 @@ fn nvlink_caps_and_status_without_kernel_nvlink_on_pre_gsp_chips() {
     let (st, status) =
         subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_STATUS, std::vec![0; 13344]);
     assert_eq!(st, 0);
-    assert_eq!(word(&status, 0x00), 0x3f);
+    assert_eq!(word(&status, 0x00), 0);
 }
 
 #[test]
@@ -17333,6 +17344,75 @@ fn gv100_nvlink_caps_do_not_invent_links_without_discovery() {
     sub.facts().gv100_nvlink_caps = None;
     assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
     assert!(caps.iter().all(|&byte| byte == 0));
+}
+
+#[test]
+fn gv100_nvlink_status_writes_only_enabled_link_fields() {
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db1_10de);
+    let mut unprobed = std::vec![0xa5; crate::gpu::nvlink::STATUS_PARAMS_BYTES_580];
+    assert_eq!(sub.control(CMD_NVLINK_STATUS, &mut unprobed), status::OK.0);
+    assert_eq!((word(&unprobed, 0), word(&unprobed, 8)), (0, 0));
+    assert_eq!(unprobed[0x19], 0xa5);
+
+    sub.facts().gv100_nvlink_caps = Some(crate::gpu::nvlink_gv100::Gv100NvlinkCaps::default());
+    unprobed.fill(0xa5);
+    assert_eq!(sub.control(CMD_NVLINK_STATUS, &mut unprobed), status::OK.0);
+    assert_eq!(
+        (word(&unprobed, 0), word(&unprobed, 8), unprobed[0x19]),
+        (0, 0, 0xa5)
+    );
+
+    sub.facts().gv100_nvlink_caps = Some(crate::gpu::nvlink_gv100::Gv100NvlinkCaps {
+        discovered: 0xf,
+        enabled: 0,
+        bridge_sensable: 3,
+        bridged: 1,
+    });
+    let mut status_reply = std::vec![0; crate::gpu::nvlink::STATUS_PARAMS_BYTES_580];
+    assert_eq!(
+        sub.control(CMD_NVLINK_STATUS, &mut status_reply),
+        status::OK.0
+    );
+    assert_eq!((word(&status_reply, 0), word(&status_reply, 8)), (0, 1));
+
+    sub.facts().gv100_nvlink_caps.as_mut().unwrap().enabled = 3;
+    sub.facts().nvlink_links[0] = crate::gpu::nvlink::NvlinkLiveLinkInfo {
+        active: true,
+        remote_gpu_id: 0xb301,
+        remote_link: 4,
+    };
+    status_reply.fill(0xa5);
+    assert_eq!(
+        sub.control(CMD_NVLINK_STATUS, &mut status_reply),
+        status::OK.0
+    );
+    assert_eq!((word(&status_reply, 0), word(&status_reply, 8)), (3, 1));
+    for (link, (flags, state, sublink, remote)) in [(0x11ca, 3, 0, 4), (0x1180, 0, 7, 0xff)]
+        .into_iter()
+        .enumerate()
+    {
+        let base = 0x20 + 0xd0 * link;
+        let row = &status_reply[base..base + 0xd0];
+        assert_eq!(crate::le::idx::u16(row, 0), flags);
+        assert_eq!(&row[2..6], &[0xa5, 0xa5, 1, 8]);
+        assert_eq!(word(row, 0x08), state);
+        assert_eq!(&row[0x0c..0x12], &[sublink, sublink, 0, 2, 2, 1]);
+        let clocks = [25_781_250, 1_611_328, 156_250, 1_611, 25_781, 25_781];
+        for (field, clock) in clocks.into_iter().enumerate() {
+            assert_eq!(word(row, 0x14 + 4 * field), clock);
+        }
+        assert_eq!(row[0x2c], 1);
+        assert_eq!((word(row, 0x30), word(row, 0x34)), (0, 25_781));
+        assert_eq!(row[0x3a], remote);
+        assert_eq!(&row[0x50..0x60], &[0; 16]);
+        assert_eq!(word(row, 0xc8), 0);
+        if state == 0 {
+            assert_eq!(row[0x39], 0xa5);
+            assert_eq!(&row[0x60..0x78], &[0xa5; 24]);
+            assert_eq!(crate::le::idx::u64(row, 0x78), 0xff);
+        }
+    }
+    assert_eq!(&status_reply[0x20 + 2 * 0xd0..][..0xd0], &[0xa5; 0xd0]);
 }
 
 /// `subdeviceCtrlCmdNvlinkGetLocalDeviceInfo_IMPL` (620.85.02 `kernel_nvlinkapi.c:475-523`): the GPU's PCI
@@ -17791,7 +17871,7 @@ fn nvlink_error_counters_are_cleared_as_in_stock() {
 /// `0x20803002` on a Tesla P100 PCIe 16 GB (10de:15f8): stock 580.178.04 answers with no
 /// enabled link; the only non-zero word of the 13,344-byte reply is `enabledLinks.lenMasks`
 /// (+0x08) = 1 [O]. The 12 GB PCIe board (10de:15f7, not observed), the P100 SXM2
-/// (10de:15f9) and GV100 keep the six-link reply.
+/// (10de:15f9) keep the six-link reply.
 #[test]
 fn gp100_pcie_nvlink_status_has_no_enabled_link() {
     let status_of = |sub: &mut Gp100Subdevice| {
@@ -17809,8 +17889,6 @@ fn gp100_pcie_nvlink_status_has_no_enabled_link() {
         let other = status_of(&mut Gp100Subdevice::with_chip(0x1300_00a1, pci));
         assert_eq!(word(&other, 0), 0x3f, "{pci:#x}");
     }
-    let v100 = status_of(&mut Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de));
-    assert_eq!(word(&v100, 0), 0x3f);
 }
 
 #[test]
@@ -21161,6 +21239,27 @@ fn gp104_and_volta_thermal_thresholds_decode_nv_therm_registers() {
     );
 }
 
+/// GV100 registers hold hotspot thresholds; with the 15 C VBIOS offset stock 580.178.04 answers
+/// 90, 89 and 87 C and shutdown 90 C on a Tesla V100 PCIe [O].
+#[test]
+#[rustfmt::skip]
+fn gv100_thermal_thresholds_count_from_the_average_temperature() {
+    use crate::rmapi::nvml_ctrl::{self, ThermalEventRegs, VbiosTableRef, VbiosThermalPolicy};
+    const EMPTY: VbiosThermalPolicy = VbiosThermalPolicy::EMPTY;
+    static TABLE: VbiosThermalPolicy = VbiosThermalPolicy { hotspot_offset_fxp: 0xf00, ..EMPTY };
+    const REGS: ThermalEventRegs = ThermalEventRegs { shutdown_20054: 0x0864_6900, offset_204a0: 0x1600, evt_ext_overt_2070c: 0x0e60_6900, evt_thermal0_20714: 0x0e60_6800, evt_thermal1_20718: 0, offset_206f8: 0 };
+    let (v, p) = (GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1), GpuFacts::new(0x1370_00a1, 0x1c81_10de, 0, 0xa1));
+    for (mut gpu, table, t1, event, hot, want) in [
+        (v, Some(&TABLE), 0x0260_6600, 0x0a, 0, (90, 7)), (v, Some(&TABLE), 0x0260_6600, 0x0c, 0, (89, 7)), (v, Some(&TABLE), 0x0260_6600, 0x0d, 0, (87, 7)),
+        (v, Some(&TABLE), 0x0260_6600, 0x16, 0, (90, 7)), (v, Some(&TABLE), 0x0260_6600, 0x0d, 1, (102, 6)), (v, Some(&TABLE), 0x0270_5700, 0x0d, 1, (102, 6)),
+        (v, Some(&TABLE), 0x0240_6600, 0x0d, 0, (87, 5)), (v, Some(&TABLE), 0x0250_5700, 0x0d, 1, (102, 4)), (v, None, 0x0260_6600, 0x0d, 0, (102, 6)),
+        (v, Some(&EMPTY), 0x0260_6600, 0x0d, 0, (102, 6)), (p, Some(&TABLE), 0x0260_6600, 0x0d, 0, (102, 6)),
+    ] {
+        gpu.vbios_thermal_policy = table.map(VbiosTableRef::Static); gpu.thermal_event_regs = Some(ThermalEventRegs { evt_thermal1_20718: t1, ..REGS });
+        let mut p = [0u8; 24]; (p[0], p[8]) = (event, hot); let _ = nvml_ctrl::thermal_event_temp_for_gpu(&gpu, &mut p); assert_eq!((word(&p, 4) >> 8, p[0x14]), want);
+    }
+}
+
 /// `0x2080a084`: bytes 0 and 3 are the auto boost flag of the board's VBIOS, or 1 for a board that
 /// stock lists. Stock 580.178.04 answers 0 on a Tesla M10 and `0x01000001` on a Quadro K1200 [O]. The
 /// project, SKU, build and flag byte of each row are those of a VBIOS image, except where noted.
@@ -21785,6 +21884,7 @@ fn gp104_vbios_thermal_policy_reports_no_max_operating_while_gv100_and_gp100_unc
             policy_mask: 1,
             therm_channel_mask: 1,
             indices: [0xff; 4],
+            hotspot_offset_fxp: 0xff00,
             entries,
         }
     };
@@ -37426,12 +37526,6 @@ fn tu102_nvlink_caps_and_status_match_stock_without_a_bridge() {
     let mut other = std::vec![0u8; 13344];
     complete_nvlink_status(&tu104, 0xb300, &mut other);
     assert!(other.iter().all(|&b| b == 0));
-
-    let (st, status) =
-        subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_STATUS, std::vec![0; 13344]);
-    assert_eq!(st, 0);
-    assert_eq!(word(&status, 0x00), 0x3f);
-    assert_eq!(status[0x20 + 5 * 0xd0 + 0x0f], 2, "link 5 nvlinkVersion");
 }
 
 /// 0x240 `NV0000_CTRL_CMD_GPU_GET_SVM_SIZE` on the client object (`cliresCtrlCmdGpuGetSvmSize_IMPL`, 580.178.04
@@ -40560,6 +40654,99 @@ fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
     assert_eq!(
         other.control(CMD_CLK_9029, &mut info),
         status::INVALID_STATE.0
+    );
+}
+
+/// The settings of a Quadro GV100's cooler, in the layout of the stock 580.178.04 reply that
+/// `r595_fan_control_reply_matches_the_stock_capture` holds.
+#[test]
+fn fan_control_reports_the_settings_of_a_gv100_cooler() {
+    use crate::gpu::fan_cooler::{LiveFanCoolerControl, LiveFanCoolerIdentity, LiveFanCoolerInfo};
+    use crate::rmapi::ctrl_ext4::CMD_THERM_8530;
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    // Bytes that stock leaves alone keep the client's 0xa5.
+    let request = |wanted: &[(usize, u8)]| {
+        let mut params = std::vec![0xa5u8; 912];
+        params[4..13].fill(0);
+        for &(at, value) in wanted {
+            params[at] = value;
+        }
+        params
+    };
+    let mut ask = |cooler, wanted: &[(usize, u8)]| {
+        sub.facts().live_fan_cooler_identity = cooler;
+        let mut params = request(wanted);
+        (sub.control(CMD_THERM_8530, &mut params), params)
+    };
+    let cooler = |cooler_slot, control| {
+        Some(LiveFanCoolerIdentity {
+            cooler_slot,
+            cooler_type: 2,
+            info: LiveFanCoolerInfo {
+                control,
+                ..LiveFanCoolerInfo::DEFAULT
+            },
+        })
+    };
+    let control = LiveFanCoolerControl {
+        rpm: [1100, 3770],
+        pwm: [0x3333, 0x1_0000],
+        max_fan_pwm: 0xffff,
+        tach_gain: 0xb85,
+    };
+    // No fan, one without known settings, and slots past the 16 records: nothing is written.
+    let unknown = LiveFanCoolerInfo::DEFAULT.control;
+    for refused in [
+        None,
+        cooler(0, unknown),
+        cooler(16, control),
+        cooler(32, control),
+    ] {
+        let wanted = &[(8, 1)];
+        assert_eq!(ask(refused, wanted), (0x56, request(wanted)), "{refused:?}");
+    }
+
+    // The mask at +4 wins over the one at +8. The byte at +12 changes nothing here.
+    for slot in [0u8, 3, 15] {
+        let bit = 1u32 << slot;
+        let [low, high, ..] = bit.to_le_bytes();
+        for wanted in [
+            &[(4, low), (5, high)][..],
+            &[(8, low), (9, high), (12, 1)],
+            &[(4, low), (5, high), (8, 0xff)],
+        ] {
+            let (status, reply) = ask(cooler(slot, control), wanted);
+            let mut expected = request(wanted);
+            expected[0] = 0xff;
+            expected[4..8].copy_from_slice(&bit.to_le_bytes());
+            let row = &mut expected[16 + 56 * usize::from(slot)..][..56];
+            let words = [
+                1100, 3770, 0, 0, 0x3333, 0x1_0000, 0, 0, 0xffff, 0xb85, 0, 0, 0,
+            ];
+            for (at, word) in (4..).step_by(4).zip(words) {
+                // An override is one byte.
+                let len = if [0x0c, 0x1c, 0x30].contains(&at) {
+                    1
+                } else {
+                    4
+                };
+                row[at..at + len].copy_from_slice(&u32::to_le_bytes(word)[..len]);
+            }
+            row[0] = 2;
+            assert_eq!((status, reply), (0, expected), "{slot} {wanted:?}");
+        }
+    }
+    // Another cooler: only the mask of +8 is copied to +4 before the refusal (`0x4639cf`).
+    for (wanted, mask) in [(&[(4, 2)], 2), (&[(4, 3)], 3), (&[(8, 2)], 2)] {
+        let mut expected = request(wanted);
+        expected[4] = mask;
+        let reply = ask(cooler(0, control), wanted);
+        assert_eq!(reply, (0x1f, expected), "{wanted:?}");
+    }
+    let (status, reply) = ask(cooler(0, control), &[]);
+    assert_eq!(
+        (status, &reply[..5], reply[16]),
+        (0, &[0xff, 0xa5, 0xa5, 0xa5, 0][..], 0xa5)
     );
 }
 
