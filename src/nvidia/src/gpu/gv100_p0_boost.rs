@@ -1223,13 +1223,11 @@ pub fn lower_gv100_p0_for_fault<R: RegisterIo, D: FnMut(u32)>(
     let from = read_gv100_gpc_nafll_ndiv(regs)
         .filter(|n| (MIN_IDLE_GPC_NDIV..=MAX_NAFLL_NDIV).contains(n))?;
     let floor = MIN_SAFE_GPC_NDIV;
-    if from > floor {
+    let arrived = from <= floor || {
         lower_fabric(regs, floor, &mut delay);
-        if !ramp_single_gpc(regs, from, floor, &mut delay).1 {
-            return None;
-        }
-    }
-    nafll_locked(regs, NAFLL_GPC)
+        ramp_single_gpc(regs, from, floor, &mut delay).1
+    };
+    (arrived && nafll_locked(regs, NAFLL_GPC))
         .then(|| read_gv100_gpc_nafll_ndiv(regs))?
         .filter(|n| (MIN_IDLE_GPC_NDIV..=floor).contains(n))
 }

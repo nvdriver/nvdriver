@@ -5520,10 +5520,8 @@ impl<A: RmAlloc> Table<A> {
     }
 
     pub fn has_fault_rc_queued(&self, gpu: u32, instance: u64, xid: u32) -> bool {
-        self.channels
-            .iter()
-            .flatten()
-            .any(|c| Self::fault_rc_matches(c, gpu, instance, xid))
+        let mut channels = self.channels.iter().flatten();
+        channels.any(|c| Self::fault_rc_matches(c, gpu, instance, xid))
     }
 
     /// Clears `fault_rc_queued` on the live channel matching `(gpu, instance_address, xid)`.

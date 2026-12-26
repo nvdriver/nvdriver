@@ -2655,6 +2655,8 @@ impl LiveEngine {
         let hbm_held = self.hbm_sched_held();
         let hbm_owned = self.hbm_sched_pause_owned();
         let guard_only = mask & hbm_held & !hbm_owned;
+        #[cfg(not(nv_rs_edu_guest))]
+        let guard_only = guard_only & crate::rmapi_node::hbm_sched_non_fault_held_mask(self.gpu_id);
         let rc_pre_disabled =
             self.scrub_ce.pending_sched_restore_mask & self.scrub_ce.pending_sched_orig_mask;
         let handoff = guard_only & !rc_pre_disabled;
@@ -28979,14 +28981,15 @@ mod tests {
             } else {
                 rn::set_hbm_sched_guard_mask(gpu, 1);
             }
-            assert!(eng.clear_sched_disable_mask(1));
-            assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu)), (1, 1));
+            (eng.active, eng.used_runlists) = (true, 1);
+            assert!(eng.deactivate());
+            (eng.pci, eng.gpu_id) = (mock.pci(), gpu);
+            assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu)), (1, u32::from(!fault)));
             crate::pmu_bringup::restore_hbm_pfifo_sched(&mut eng, mock.pci(), gpu, 3);
-            assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu), eng.hbm_sched_held() != 0), (u32::from(fault), u32::from(fault), fault));
+            assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu), eng.hbm_sched_held() != 0), (u32::from(fault), 0, fault));
             if fault {
                 assert!(rn::clear_sched_fault_hold(gpu) && !rn::clear_sched_fault_hold(gpu) && !rn::sched_fault_held(gpu));
-                crate::pmu_bringup::restore_hbm_pfifo_sched(&mut eng, mock.pci(), gpu, 3);
-                assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu), eng.hbm_sched_held()), (0, 0, 0));
+                assert_eq!(rn::hbm_sched_non_fault_held_mask(gpu), 0);
                 assert_eq!(eng.enable(gpu, 0), status::OK);
                 assert!(rn::hold_sched_for_fault(gpu) && eng.enable(gpu, 1) == status::INVALID_STATE && rn::clear_sched_fault_hold(gpu));
             }

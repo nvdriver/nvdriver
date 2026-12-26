@@ -3216,7 +3216,7 @@ fn run_runtime_engines(
                                             parts: unsafe { &mut *parts_ptr },
                                         };
                                         runtime_take_messages(&mut pio, this_gpu_id);
-                                        if tick_aux.fault_stop.fault_at_ns != 0 {
+                                        if tick_aux.fault_at_ns != 0 {
                                             runtime_fault_stop(&mut pio, this_gpu_id, tick_aux, &mut p0_state);
                                             clear_pmu_volt_if_transport_failed(
                                                 parts_ptr,
@@ -5132,16 +5132,7 @@ fn run_runtime_engines(
                                     runtime_result,
                                 );
                                 #[cfg(not(nv_rs_edu_guest))]
-                                let ce_ready = ce_ready && {
-                                    // SAFETY: `io.registers` retains the live PCI handle.
-                                    let g = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
-                                    if runtime_clear_sched_fault_hold(io, g) {
-                                        true
-                                    } else {
-                                        *runtime_result = Err(RuntimeHoldError::Startup(-5));
-                                        false
-                                    }
-                                };
+                                let ce_ready = runtime_clear_sched_fault_hold(io, gpu_id, ce_ready, runtime_result);
                                 if ce_ready {
                                     let on_active = |registers: &mut LockedGpuRegisters| {
                                         // SAFETY: only this worker uses `Parts`, which outlives the
@@ -5237,15 +5228,9 @@ struct TickAux {
     live_volt_uv: Option<u32>,
     applied_gpc_ndiv: u16,
     pending_volt_drop_uv: Option<u32>,
-    fault_stop: FaultStopState,
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-#[derive(Clone, Copy, Default)]
-struct FaultStopState {
     fault_at_ns: u64,
-    pending_preempts: Option<u32>,
-    quiet: bool,
+    fault_pending_preempts: Option<u32>,
+    fault_quiet: bool,
 }
 
 /// Register-only fault stop, PMU message drain, and Xid 62 sweep (stock divergence SD-3224).
@@ -5264,7 +5249,6 @@ fn runtime_fault_stop(
         return;
     }
     let first = rm::hold_sched_for_fault(gpu_id);
-    let state = &mut tick_aux.fault_stop;
     // SAFETY: a busy wait has no memory-safety precondition.
     let lowered = p0::lower_gv100_p0_for_fault(io, |us| unsafe { nv_rs_os_busy_us(us) });
     if let Some(cur) = lowered {
@@ -5273,20 +5257,20 @@ fn runtime_fault_stop(
             st.cur_gpc_ndiv = cur;
         }
     }
-    let stopped = fault_stop::stop_runlists(io, &mut state.pending_preempts);
-    if stopped.due != 0 || !stopped.pause.paused || !state.quiet {
+    let stopped = fault_stop::stop_runlists(io, &mut tick_aux.fault_pending_preempts);
+    if stopped.due != 0 || !stopped.pause.paused || !tick_aux.fault_quiet {
         let end = crate::clock::LinuxClock.monotonic_ns().saturating_add(250_000_000);
         let q = fault_stop::wait_quiet(io, end, || crate::clock::LinuxClock.monotonic_ns(), |io| {
             runtime_take_messages(io, gpu_id);
             // SAFETY: delays only the calling thread.
             unsafe { nv_rs_os_busy_us(1_000) };
         });
-        state.quiet = q.at_ns.is_some();
+        tick_aux.fault_quiet = q.at_ns.is_some();
     }
     let rc = rm::recover_running_groups(gpu_id, rm::FAULT_SWEEP_XID).unwrap_or((u32::MAX, u32::MAX));
     if first || stopped.due != 0 || !stopped.pause.paused || rc != (0, 0) {
         let b = (stopped.preempted & 0xffff)
-            | (u32::from(state.quiet) << 16)
+            | (u32::from(tick_aux.fault_quiet) << 16)
             | (u32::from(lowered.is_some()) << 17);
         let c = (rc.0 & 0xffff) | ((rc.1 & 0xffff) << 16);
         // SAFETY: logger consumes only scalar values.
@@ -5296,30 +5280,35 @@ fn runtime_fault_stop(
 
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_clear_sched_fault_hold(io: &mut PmuIo<'_, '_>, gpu_id: u32) -> bool {
+fn runtime_clear_sched_fault_hold(
+    io: &mut PmuIo<'_, '_>, gpu_id: u32, ce_ready: bool,
+    result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
+) -> bool {
     use crate::rmapi_node as rm;
     use nv_rs_core::gpu::{bar0_poll::is_pri_fault_word, registers::RegisterIo as R};
-    if !rm::sched_fault_held(gpu_id) {
-        return true;
+    if !ce_ready || !rm::sched_fault_held(gpu_id) {
+        return ce_ready;
     }
     let ready = *field!(io, kernel_state) == pmu_irq_service::STATE_INIT_DONE
         && field!(io, transport).is_ready()
         && !field!(io, transport).has_failed();
-    ready && rm::with_retired_fault_runtime(gpu_id, || {
-        let Ok(cur) = R::read32(io, 0x2630) else { return false };
+    let released = ready && rm::with_retired_fault_runtime(gpu_id, || {
+        let read = |io: &mut PmuIo<'_, '_>| R::read32(io, 0x2630).ok().filter(|v| !is_pri_fault_word(*v));
+        let Some(cur) = read(io) else { return false };
         let want = cur & rm::hbm_sched_non_fault_held_mask(gpu_id);
-        if is_pri_fault_word(cur)
-            || (want != cur
-                && (R::write32(io, 0x2630, want).is_err()
-                    || R::read32(io, 0x2630).ok().is_none_or(|a| is_pri_fault_word(a) || a != want)))
-        {
+        if want != cur && (R::write32(io, 0x2630, want).is_err() || read(io) != Some(want)) {
+            let _ = R::write32(io, 0x2630, cur);
             return false;
         }
         let _ = rm::clear_sched_fault_hold(gpu_id);
         // SAFETY: logger consumes only scalar values.
         unsafe { nv_rs_pmu_power_log(gpu_id, 28, want, 0, 1) };
         true
-    })
+    });
+    if !released {
+        *result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
+    }
+    released
 }
 
 /// Reads and publishes the temperature of the HBM2. stock divergence SD-230: from the CPU.
@@ -5420,7 +5409,9 @@ fn runtime_init_tick_aux(
         live_volt_uv,
         applied_gpc_ndiv,
         pending_volt_drop_uv: None,
-        fault_stop: FaultStopState::default(),
+        fault_at_ns: 0,
+        fault_pending_preempts: None,
+        fault_quiet: false,
     });
     // Seed the floor after startup's first power read if no sensor watches input limits (SD-186).
     seed_power_cap_gov(io, ina3221_loc.is_some(), &mut aux.power_cap_gov, applied_gpc_ndiv);
