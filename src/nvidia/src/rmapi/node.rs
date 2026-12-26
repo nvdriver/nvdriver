@@ -4276,7 +4276,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             if ((flags >> 16) & 3) != 1 {
                 return status::INVALID_FLAGS;
             }
-            top[24..32].fill(0);
+            crate::le::idx::zero(&mut top[24..32]);
             top[32..40].copy_from_slice(&0xffff_ffffu64.to_le_bytes());
             let mut alloc = Alloc {
                 root,
@@ -4306,7 +4306,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         // (`NV01_MEMORY_VIRTUAL`, 24-byte params with `hVASpace = 0xffffffff` at `+0x10`)
         // and writes `limit = fb_length - 1`.
         if class == memory::CLASS_VIDEO && ((flags >> 16) & 3) == 1 {
-            top[24..32].fill(0);
+            crate::le::idx::zero(&mut top[24..32]);
             let mut p = [0u8; 24];
             let mut alloc = Alloc {
                 root,
@@ -4397,7 +4397,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
         block[64..72].copy_from_slice(&size.to_le_bytes());
         block[88..96].copy_from_slice(&limit.to_le_bytes());
-        top[24..32].fill(0);
+        crate::le::idx::zero(&mut top[24..32]);
         let mut alloc = Alloc {
             root,
             parent,
@@ -4488,7 +4488,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let base = address & !0xfff;
         let Some(page_index) = os.match_offset(pages, base) else {
             os.user_unmap(pages, address);
-            top[24..32].fill(0);
+            crate::le::idx::zero(&mut top[24..32]);
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
@@ -4514,7 +4514,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         });
         if ctx_status != status::OK {
             os.user_unmap(pages, address);
-            top[24..32].fill(0);
+            crate::le::idx::zero(&mut top[24..32]);
             let mut bound = Bound {
                 classes: &mut self.classes,
                 gpus: &mut self.gpus,
@@ -4670,7 +4670,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if ((flags >> 16) & 3) != 1 {
             return status::INVALID_FLAGS;
         }
-        top[24..32].fill(0);
+        crate::le::idx::zero(&mut top[24..32]);
         top[32..40].copy_from_slice(&0xffff_ffffu64.to_le_bytes());
         let mut alloc = Alloc {
             root,
@@ -4744,7 +4744,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return st;
         }
         let mem_size = u64::from(word(&fb_params, 8)) << 10;
-        top[24..32].fill(0);
+        crate::le::idx::zero(&mut top[24..32]);
         let mut virt_params = [0u8; 24];
         set_word(&mut virt_params, 16, 0xffff_ffff);
         let mut alloc = Alloc {
