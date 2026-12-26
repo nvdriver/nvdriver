@@ -431,6 +431,49 @@ class KernelModuleGate(unittest.TestCase):
             self.assertTrue(check(object_path)["checks"]["module_present"])
             CASES_RUN.append("module-required")
 
+    def test_got_relocation_check_matches_reloc_type_and_got_section_only(self):
+        OUT.mkdir(parents=True, exist_ok=True)
+        modinfo = '.section .modinfo,"a"\n.asciz "name=nvidia_rs"\n'
+        cases = (
+            (
+                "got_substring_in_symbol_and_section",
+                '.section .text.nv_rs_FORGOT_helper,"ax"\n'
+                '.globl nv_rs_FORGOT_helper\n'
+                'nv_rs_FORGOT_helper:\n'
+                ' call nv_rs_FORGOT_target@PLT\n'
+                ' ret\n',
+                True,
+            ),
+            (
+                "gotpcrel_relocation",
+                '.text\n'
+                '.globl helper\n'
+                'helper:\n'
+                ' movq ext_sym@GOTPCREL(%rip), %rax\n'
+                ' ret\n',
+                False,
+            ),
+            (
+                "rela_got_section",
+                '.section .got,"aw"\n'
+                '.quad ext_sym\n',
+                False,
+            ),
+        )
+        entry_obj = case_object("entry")
+        for name, asm_body, expected_pass in cases:
+            with self.subTest(case=name):
+                mod_path = OUT / f"got-case-{name}.ko"
+                subprocess.run(
+                    ["as", "-o", str(mod_path)],
+                    input=modinfo + asm_body,
+                    text=True,
+                    check=True,
+                )
+                report = check(entry_obj, mod_path)
+                self.assertEqual(report["checks"]["no_unsupported_GOT_relocations"], expected_pass)
+                CASES_RUN.append(f"got-check-{name}")
+
     @unittest.skipIf(len(os.sched_getaffinity(0)) < 2, "one CPU: the disassembly is not split")
     def test_split_disassembly_finds_a_fault_in_any_part(self):
         OUT.mkdir(parents=True, exist_ok=True)

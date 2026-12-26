@@ -592,10 +592,13 @@ pub mod gv100_channel;
 #[path = "mmu/engine_discovery.rs"]
 pub mod engine_discovery;
 pub mod kepler_big_page;
+pub mod kepler_bus_aperture;
+pub mod kepler_dma_mapping;
 pub mod kepler_engine_table;
 pub mod kepler_fault_unit;
 pub mod kepler_fb_mask;
 pub mod kepler_ltc;
+pub mod kepler_ltc_methods;
 pub mod kepler_page_table;
 pub mod kepler_pte;
 pub mod kepler_tlb;
@@ -647,3 +650,12 @@ pub mod arena_tables;
 pub mod pramin;
 pub mod v2_map;
 pub mod vram;
+
+/// Element-wise copy matching `copy_from_slice`'s equal-length contract without
+/// calling `copy_from_slice`.
+pub(crate) fn copy_slice<T: Copy>(dst: &mut [T], src: &[T]) {
+    assert_eq!(dst.len(), src.len());
+    for (slot, &value) in dst.iter_mut().zip(src) {
+        *slot = value;
+    }
+}

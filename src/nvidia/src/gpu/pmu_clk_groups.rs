@@ -6,7 +6,7 @@ use crate::le::{get, idx, set};
 use super::gv100_pmu_tables::{contiguous_count, pmu_rom_offset};
 use super::pmu_pmgr::write_boardobjgrp_e32_header;
 use super::pmu_surface_size::GV100_SUPER_SURFACE_BYTES;
-use super::rom_bit::{self, BitClockPtrs, BitTokenId};
+use super::rom_bit::{self, BitClockPtrs};
 
 pub const UNIT_CLK: u8 = 0x0d;
 
@@ -154,10 +154,6 @@ pub struct ClkTables<'a> {
 impl<'a> ClkTables<'a> {
     /// Table pointers above the legacy image length (`base`) are adjusted by `expansion`.
     pub fn parse(rom: &'a [u8], bit: u32, base: u32, expansion: u32) -> Option<Self> {
-        if !rom_bit::is_valid_bit_header_at(rom, bit as usize) {
-            return None;
-        }
-        let token = rom_bit::find_bit_token(rom, bit, BitTokenId::Clock).ok()??;
         let BitClockPtrs::V2 {
             clocks_table_ptr,
             clock_programming_ptr,
@@ -165,7 +161,7 @@ impl<'a> ClkTables<'a> {
             adc_table_ptr,
             freq_controller_table_ptr,
             ..
-        } = rom_bit::parse_bit_clock_ptrs(rom, &token).ok()?
+        } = rom_bit::parse_last_bit_clock_v2_ptrs(rom, bit)?
         else {
             return None;
         };
