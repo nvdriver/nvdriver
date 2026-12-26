@@ -135,6 +135,7 @@ struct Reg {
     icd_sel: Cell<u32>,
     icd_writes: RefCell<Vec<u32>>,
     fan_source: u32,
+    fan_events: u32,
     fan_reads: usize,
     /// The clock and temperature registers, for the tests that set clocks.
     clocks: BTreeMap<u32, u32>,
@@ -151,7 +152,7 @@ impl RegisterIo for Reg {
         Ok(match offset {
             _ if self.fail_read == Some(offset) => return Err(pmu_fbq::INVALID_STATE),
             0x11_8f10 => self.fan_source,
-            0x2_04b0 => 0x60,
+            0x2_04b0 => self.fan_events,
             other => panic!("unexpected register read {other:#x}"),
         })
     }
@@ -179,6 +180,7 @@ impl Default for Reg {
             icd_sel: Cell::new(0),
             icd_writes: RefCell::new(Vec::new()),
             fan_source: 0x0800_0000,
+            fan_events: 0x60,
             fan_reads: 0,
             clocks: BTreeMap::new(),
             gpc_writes: Vec::new(),
@@ -1945,14 +1947,17 @@ fn without_a_fan_session_no_command_is_sent_and_all_but_a_passive_board_log_it()
     for (name, image, source, control, log) in [
         ("passive", Some(passive), Some(fan), true, None),
         ("unknown", Some(unknown), Some(fan), true, Some((2, 0x56, false))),
-        ("fan, failed register read", Some(PmuVbios::with_fan()), None, true, Some((2, 0x56, false))),
-        ("fan, controller off", Some(PmuVbios::with_fan()), Some(0), true, Some((2, 0x56, false))),
+        ("fan, failed register read", Some(PmuVbios::with_fan()), None, true, Some((2, 0x40, true))),
+        ("fan, source PRI fault", Some(PmuVbios::with_fan()), Some(0xbadf_1100), true, Some((2, 0x40, true))),
+        ("fan, source bus error", Some(PmuVbios::with_fan()), Some(u32::MAX), true, Some((2, 0x40, true))),
+        ("fan, controller off", Some(PmuVbios::with_fan()), Some(0), true, Some((2, 0x40, true))),
         ("no image, fan controller off", None, Some(0x0100_00d8), true, Some((1, 0x56, false))),
         ("no image, fan controller on", None, Some(fan), true, Some((1, 0x40, true))),
         ("no image, register fault", None, Some(0xbad0_0100), true, Some((1, 0x40, true))),
         ("no image, failed read", None, None, true, Some((1, 0x40, true))),
         ("no image, parameter off", None, Some(fan), false, Some((0, 0x56, false))),
         ("fan, parameter off", Some(PmuVbios::with_fan()), Some(fan), false, Some((0, 0x56, false))),
+        ("fan, parameter off, failed read", Some(PmuVbios::with_fan()), None, false, Some((0, 0x56, false))),
     ] {
         with_fan_image(image, |io| {
             io.registers.fan_source = source.unwrap_or(0);
@@ -1961,6 +1966,20 @@ fn without_a_fan_session_no_command_is_sent_and_all_but_a_passive_board_log_it()
             let got = start_fan(io);
             FAN_CONTROL.set(true);
             assert_eq!(got, (0, log, log.is_some_and(|line: (_, _, bool)| line.2)), "{name}");
+            assert!(io.state.fan.borrow().is_none() && io.state.pmu_vbios.borrow().is_none(), "{name}");
+        });
+    }
+    for (name, events) in [
+        ("maxfan read error", None),
+        ("maxfan PRI fault", Some(0xbadf_1100)),
+        ("maxfan bus error", Some(u32::MAX)),
+        ("maxfan zero mask", Some(0)),
+    ] {
+        with_fan_image(Some(PmuVbios::with_fan()), |io| {
+            io.registers.fan_source = fan;
+            io.registers.fan_events = events.unwrap_or(0x60);
+            io.registers.fail_read = events.is_none().then_some(0x2_04b0);
+            assert_eq!(start_fan(io), (0, Some((2, 0x40, true)), true), "{name}");
             assert!(io.state.fan.borrow().is_none() && io.state.pmu_vbios.borrow().is_none(), "{name}");
         });
     }

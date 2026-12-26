@@ -7811,8 +7811,10 @@ struct FanSession {
 enum NoFanSession {
     /// The ROM says that the board has no fan.
     Passive,
-    /// The ROM tables or the fan registers are not ones that we can use (SD-144).
+    /// The ROM tables are not ones that we can use (SD-144).
     Unknown,
+    /// The ROM names a usable fan, but its registers could not be read or rejected it (SD-185).
+    RegisterUnreadable,
     /// Nothing is known: no ROM tables in memory, or a transport that is not ours.
     Missing,
 }
@@ -7823,7 +7825,7 @@ enum NoFanSession {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_fan_session_open(io: &mut PmuIo<'_, '_>) -> Result<(), NoFanSession> {
-    use NoFanSession::{Missing, Passive, Unknown};
+    use NoFanSession::{Missing, Passive, RegisterUnreadable, Unknown};
     use fan_cooler::VbiosCoolingConfig::{self, Active, ConfirmedPassive};
     use gv100_pmu_tables::{Gv100FanCoolerWords, Vbios};
     let usable = |vb: &Vbios<'_>, mut words: Gv100FanCoolerWords| {
@@ -7841,8 +7843,11 @@ fn pmu_fan_session_open(io: &mut PmuIo<'_, '_>) -> Result<(), NoFanSession> {
     let image = field!(io, pmu_vbios);
     let vb = image.as_ref().and_then(PmuVbios::tables).ok_or(Missing)?;
     usable(&vb, Gv100FanCoolerWords::ASSUMED)?;
-    let words = vb.read_gv100_fan_cooler_words(io.registers).flatten().ok_or(Unknown)?;
-    let (words, summary) = usable(&vb, words)?;
+    let words = vb
+        .read_gv100_fan_cooler_words(io.registers)
+        .flatten()
+        .ok_or(RegisterUnreadable)?;
+    let (words, summary) = usable(&vb, words).map_err(|_| RegisterUnreadable)?;
     let transport = field!(io, transport);
     let mut cooling = fan_cooler::Gv100CoolingSession::new(transport, io).ok_or(Missing)?;
     cooling.set_vbios(transport, io, summary).map_err(|_| Missing)?;
@@ -7876,7 +7881,8 @@ fn runtime_pmu_fan_start(io: &mut PmuIo<'_, '_>) -> bool {
             let on = source & fan_cooler::SCI_FAN_CFG0_ENABLE != 0;
             (1, if on { pmu_fbq::INVALID_STATE.0 } else { pmu_fbq::NOT_SUPPORTED.0 })
         }
-        Err(_) => (2, pmu_fbq::NOT_SUPPORTED.0),
+        Err(NoFanSession::RegisterUnreadable) => (2, pmu_fbq::INVALID_STATE.0),
+        Err(NoFanSession::Unknown | NoFanSession::Passive) => (2, pmu_fbq::NOT_SUPPORTED.0),
     };
     let goes_on = status == 0 || status == pmu_fbq::NOT_SUPPORTED.0;
     if !goes_on {

@@ -2771,7 +2771,7 @@ a new entry starts at SD-26.
 - **Stock's likely reason**: Guess: stock trusts register reads after devinit, and one parser serves all boards.
 - **Suspect it when**: A GV100 board with a fan gets no class 0x16 row although stock drives its fan.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`Vbios::write_gv100_fan_cooler_set_row`), `src/nvidia/src/gpu/fan_cooler.rs` (`read_max_fan_event_mask`).
-- **Status**: Open. In the module only the fan session code of `pmu_bringup.rs` uses the group writer. A refused board starts without fan control (SD-185).
+- **Status**: Open. In the module only the fan session code of `pmu_bringup.rs` uses the group writer. A board refused for unknown ROM tables starts without fan control; one whose ROM tables confirm a usable active fan fails the open when its fan registers fail to read or are rejected (SD-185).
 
 ### SD-144: a GV100 fan table with a row we cannot use is unknown, not passive
 
@@ -2798,7 +2798,13 @@ a new entry starts at SD-26.
     After a failed first open our teardown runs: fan close (SD-135), confirmed PMU stop, hand-back (SD-141).
   - A failed THERM group fails the open too: without it the fan cannot be controlled.
   - THERM's other commands are not sent. Two cards followed their ROM curve without them in a reference run.
-  - An unknown board (SD-144) goes on without fan control. So does any board with `v100_fan_control=0`.
+  - An unknown board (SD-144) goes on without fan control. So does any board with `v100_fan_control=0`. If the ROM
+    tables confirm a usable active fan, a clear `0x118f10` bit 27 or zero `0x204b0` mask fails the open with `0x40`
+    (stock returns `0x40` when PWM source resolution fails at `_nv027035rm` `0x46587f`, or when the `MAXFAN` mask is
+    zero with a non-zero hold time at `_nv027031rm` `0x46554c`, failing the open at `0x5dc4d8`). A failed read or
+    bus-error word (`0xbad0_0000..=0xbadf_ffff`, `0xffff_ffff`) on either register also fails the open with `0x40`; this
+    is stricter than stock, which tests only bit 27 (`_nv051586rm` `0x96dbbe`) and a non-zero mask (`_nv027031rm`
+    `0x465393`) (SD-119).
   - Without a ROM image the open fails if bit 27 of `0x118f10` is set, or cannot be read. If it is clear, the open
     goes on. The image is missing if the PROM read failed, or if the PMU still ran at that point: the ROM's image was
     asked to stop and did not halt within 10 ms (bring-up note `4143002c`).
