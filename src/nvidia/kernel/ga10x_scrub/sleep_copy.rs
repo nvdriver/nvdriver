@@ -274,7 +274,9 @@ pub(crate) fn reserve(gpu_id: u32) {
         let claimed = match g.sleep_reserve_gsp() {
             Ok(request) => Some((g.pci, (client, area), request, token)),
             Err(_) => {
-                let _ = slot.finish(gpu_id, token, None, false);
+                if let FinishReserve::ReleaseGsp { .. } = slot.finish(gpu_id, token, None, false) {
+                    g.sleep_release_gsp();
+                }
                 None
             }
         };
