@@ -293,6 +293,34 @@ static void test_invalidated_memory_clock_is_gone_at_once(void)
     mock_set_hwmon_poll_ms(500);
 }
 
+static void test_invalidated_mem_util_is_gone_at_once(void)
+{
+    struct nv_rs_hwmon_sample m = {
+        .mem_util_pct = 25,
+        .volt_mv = 825,
+        .valid_mask = NV_RS_HWMON_VALID_MEM_UTIL | NV_RS_HWMON_VALID_VOLT,
+    };
+    char buf[32];
+    long volt = 0;
+
+    reset_slot();
+    mock_set_hwmon_poll_ms(0);
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 6) == 0, "register");
+    nv_rs_hwmon_update_sample(6, &m);
+    CHECK(mem_util_pct_show(&mock_dev, &dev_attr_mem_util_pct, buf) > 0 &&
+          strcmp(buf, "25\n") == 0, "published mem_util_pct");
+    nv_rs_hwmon_invalidate_mem_util(6);
+    CHECK(mem_util_pct_show(&mock_dev, &dev_attr_mem_util_pct, buf) == -ENODATA,
+          "invalidated mem_util_pct is gone without waiting");
+    CHECK(read_volt(&volt) == 0 && volt == 825, "other channels stay after mem_util invalidation");
+    m.mem_util_pct = 12;
+    nv_rs_hwmon_update_sample(6, &m);
+    CHECK(mem_util_pct_show(&mock_dev, &dev_attr_mem_util_pct, buf) > 0 &&
+          strcmp(buf, "12\n") == 0, "mem_util_pct recovers on next valid sample");
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+    mock_set_hwmon_poll_ms(500);
+}
+
 static void invalidate_volt_during_poll(void)
 {
     nv_rs_hwmon_invalidate_volt(7);
@@ -1906,6 +1934,7 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_update_sample(77, &m);
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_invalidate_volt(77);
+    nv_rs_hwmon_invalidate_mem_util(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
     nv_rs_hwmon_unregister_dev(&mock_dev);
     CHECK(nv_rs_hwmon_register(NULL) == 0, "disabled pci register succeeds as no-op");
@@ -1924,6 +1953,7 @@ int main(void)
     test_partial_sample_without_temperature();
     test_invalidated_voltage_is_gone_at_once();
     test_invalidated_memory_clock_is_gone_at_once();
+    test_invalidated_mem_util_is_gone_at_once();
     test_poll_does_not_restore_an_invalidated_voltage();
     test_passive_mirror_expiry();
     test_cold_retry_throttling();

@@ -102,6 +102,9 @@ void nv_rs_hwmon_invalidate_mem_clk(u32 gpu_id);
 /* The same for the core voltage, when the telemetry tick finds no valid reading. */
 void nv_rs_hwmon_invalidate_volt(u32 gpu_id);
 
+/* The same for memory utilization, when no hardware utilization sample is available. */
+void nv_rs_hwmon_invalidate_mem_util(u32 gpu_id);
+
 /* Update per-GPU live fan PWM (0..=255) and tachometer RPM; omitted bits clear stale readings. */
 void nv_rs_hwmon_update_fan(u32 gpu_id, u32 fan_mask, u32 pwm_0_255, u32 rpm);
 

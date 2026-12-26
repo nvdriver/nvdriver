@@ -91,6 +91,8 @@ unsafe extern "C" {
     fn nv_rs_hwmon_invalidate_mem_clk(gpu_id: u32);
     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
     fn nv_rs_hwmon_invalidate_volt(gpu_id: u32);
+    #[cfg(not(test))]
+    fn nv_rs_hwmon_invalidate_mem_util(gpu_id: u32);
     fn nv_rs_rmapi_set_power_cap_mw(gpu_id: u32, power_cap_mw: u32);
     #[cfg(not(any(test, feature = "host")))]
     fn nv_rs_rmapi_set_laptop_tgp_status(
@@ -904,6 +906,7 @@ pub(crate) unsafe fn ga10x_rusd_hwmon_sample(
         crate::gsp_route::rusd_hwmon_sample(&mut *node_ptr, &mut KernelOs, g)
     }
 }
+
 
 /// Host CPU-RM handler for `0x0000_013b` (`NV0000_CTRL_CMD_SYSTEM_NVPCF_GET_POWER_MODE_INFO`)
 /// backed by ACPI `\_SB.NPCF._DSM` when present on laptop platforms.
@@ -7598,8 +7601,14 @@ pub(crate) unsafe fn update_live_telemetry(
         let power_mw = hw_power_mw.filter(|mw| (100..=450_000).contains(mw));
         f.live_power_mw = power_mw.unwrap_or(0);
         let gv100_power_mw = power_mw.filter(|_| f.is_gv100());
+        let invalidate_hwmon_mem_util = hw_util.is_none();
         #[cfg(test)]
-        let _ = (invalidate_hwmon_mem_clk, invalidate_hwmon_volt, bar0_ok);
+        let _ = (
+            invalidate_hwmon_mem_clk,
+            invalidate_hwmon_volt,
+            invalidate_hwmon_mem_util,
+            bar0_ok,
+        );
         #[cfg(not(test))]
         let sample = {
             let mut sample = nv_rs_core::gpu::hwmon_telemetry::HwmonSample::from_optional_readings(
@@ -7608,7 +7617,7 @@ pub(crate) unsafe fn update_live_telemetry(
                 Some(f.live_gpc_khz),
                 f.reported_mclk_khz(),
                 Some(f.live_gpu_util_pct),
-                Some(f.live_mem_util_pct),
+                hw_util.map(|_| f.live_mem_util_pct),
             )
             .with_volt_uv(f.live_volt_uv);
             if bar0_ok {
@@ -7660,6 +7669,9 @@ pub(crate) unsafe fn update_live_telemetry(
             }
             if invalidate_hwmon_mem_clk {
                 nv_rs_hwmon_invalidate_mem_clk(gpu_id);
+            }
+            if invalidate_hwmon_mem_util {
+                nv_rs_hwmon_invalidate_mem_util(gpu_id);
             }
             nv_rs_hwmon_update_sample(gpu_id, &sample);
         }
