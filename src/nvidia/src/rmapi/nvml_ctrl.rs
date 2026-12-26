@@ -3159,7 +3159,8 @@ pub struct VbiosThermalPolicy {
     pub hotspot_offset_fxp: i32,
     /// The Power Policy Table names no policy of thermal control (Pmgr+`0xffd` keeps its preset 0xff), or is not read.
     pub no_thermal_pwr_policy: bool,
-    /// How many of the two parts that [`add_prom_thermal_policy_board`] adds to the table are not known.
+    /// Which of the two parts that [`add_prom_thermal_policy_board`] adds to the table are not known: 2 for the
+    /// board's, without which the hot spot offset can be missing, plus 1 for the power policies'.
     pub board_unread: u8,
     pub entries: [VbiosThermalPolicyEntry; MAX_VBIOS_THERMAL_POLICIES],
 }
@@ -3545,7 +3546,7 @@ pub fn read_prom_vbios_thermal_policy_into(
     for slot in &mut out.indices {
         *slot = sanitize_policy_index(*slot, out.policy_mask);
     }
-    out.board_unread = 2;
+    out.board_unread = 3;
     true
 }
 
@@ -3576,7 +3577,8 @@ pub fn add_prom_thermal_policy_board(
     let found = prom_no_thermal_pwr_policy(status.reader(&mut prom));
     let no_thermal_pwr_policy = status.finish(Some(found));
     out.no_thermal_pwr_policy = no_thermal_pwr_policy.unwrap_or(true);
-    out.board_unread = u8::from(short_header.is_none()) + u8::from(no_thermal_pwr_policy.is_none());
+    out.board_unread =
+        2 * u8::from(short_header.is_none()) + u8::from(no_thermal_pwr_policy.is_none());
 }
 
 /// Whether the board is one whose table header leaves out the hottest spot offset, or the last policy index.
@@ -13434,7 +13436,7 @@ mod tests {
                     let mut want = copied(if bad == 0x504 { &read } else { &full });
                     want.no_thermal_pwr_policy =
                         full.no_thermal_pwr_policy || failed && bad != 0x504;
-                    want.board_unread = u8::from(failed);
+                    want.board_unread = u8::from(failed) << u8::from(bad == 0x504);
                     assert!(got == want, "{bad:#x}");
                 }
                 full

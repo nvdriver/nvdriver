@@ -3683,13 +3683,16 @@ a new entry starts at SD-26.
   is preset to `0xff00` (255 C, `_nv059152rm`), so stock subtracts that without a table. It refuses an offset of 0.
   `0x2080852a` reports a power policy (`bPowerPolicy`) if the one that byte 0x20 of the power policy table's header
   names was built (`_nv016326rm` `0xa83107`).
-- **nvdriver:** without a table, with a header too short for an offset on an unlisted board, or when no start of the GPU
-  could read the table or the page that names the board, the threshold is reported as the register has it, with its own
-  type. A table with offset 0 is used. Chips other than GV100 are never converted; stock converts on all. A power policy
+- **nvdriver:** if the table in use gives no offset, the threshold is reported as the register has it, with its own type.
+  That is so without a table, when no start of the GPU could read one, and with a header too short for an offset unless
+  the board is known to be a listed one.
+  A table with offset 0 is used. Chips other than GV100 are never converted; stock converts on all. A power policy
   table of version 4.x is not parsed, so no policy of thermal control is reported; stock reads it. With a 3.x table the
   policy that the header names must be one that stock builds, and the limits of the total GPU power policy must be
   readable too, which stock does not ask for. The other entries of the table are not checked. A table that cannot be
   read counts as absent in that copy of the VBIOS; the other copy or an earlier start can still supply the policy.
+  If a read failed for the board in one copy and for the power policies in the other, the copy with the known board is
+  used. Their parts are not mixed, because the two copies can be of different versions.
 - **Why:** 255 C less is no temperature. The conversion was seen on GV100 cards only.
 - **Stock's likely reason:** Guess: every board with such thresholds has the table.
 - **Suspect it when:** `nvidia-smi -q -d TEMPERATURE` shows a slowdown or shutdown temperature about 15 C above stock's,

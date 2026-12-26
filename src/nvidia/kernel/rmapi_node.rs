@@ -4336,11 +4336,12 @@ fn decoded_policy(
 
 /// The highest [`thermal_policy_rank`].
 #[cfg(not(nv_rs_edu_guest))]
-const THERMAL_POLICY_COMPLETE: u8 = 5;
+const THERMAL_POLICY_COMPLETE: u8 = 6;
 
 /// How much a read got: 0 nothing, 1 an image without a table or with nothing in it (it also reads without an error),
 /// 2 a table with the hot spot offset but no policies, 3 policies without the two parts that other tables add to them,
-/// 4 policies with one of these parts, 5 everything.
+/// 4 policies without the board's part, 5 policies without the power policies' part, 6 everything. Without the board's
+/// part a temperature can be 15 C off. Without the other one only `bPowerPolicy` reads 0.
 #[cfg(not(nv_rs_edu_guest))]
 fn thermal_policy_rank(
     policy: Option<&nv_rs_core::rmapi::nvml_ctrl::VbiosThermalPolicy>,
@@ -18798,25 +18799,25 @@ fn a_failed_read_takes_no_thermal_policy_away() {
             Some(nv_rs_core::le::idx::u32(&rom, at as usize))
         }
     };
-    // The channel 3 stands for the ACPI image, 5 for the PROM. Next to it: how many parts are missing, and whether no
-    // policy of thermal control is known.
+    // The channel 3 stands for the ACPI image, 5 for the PROM. Next to it: which parts are missing (2 the board's,
+    // 1 the power policies'), and whether no policy of thermal control is known.
     for (acpi, prom, want) in [
         (NONE, TABLE, Some((3, 0, false))),
         (POWER, NONE, Some((5, 0, false))),
         (TABLE, NONE, Some((5, 0, false))),
         (POWER, POWER, Some((3, 1, true))),
         (POWER, NAME, Some((3, 1, true))),
-        (NAME, POWER, Some((3, 1, false))),
-        (NAME, BOTH, Some((3, 1, false))),
-        (BOTH, NAME, Some((5, 1, false))),
-        (BOTH, BOTH, Some((3, 2, true))),
+        (NAME, POWER, Some((5, 1, true))),
+        (NAME, BOTH, Some((3, 2, false))),
+        (BOTH, NAME, Some((5, 2, false))),
+        (BOTH, BOTH, Some((3, 3, true))),
         (POWER, TABLE, Some((3, 1, true))),
         (TABLE, POWER, Some((5, 1, true))),
         (TABLE, TABLE, None),
-        (BOTH, ABSENT, Some((3, 2, true))),
+        (BOTH, ABSENT, Some((3, 3, true))),
         (TABLE, ABSENT, Some((0xff, 0, false))),
         (ABSENT, NONE, Some((5, 0, false))),
-        (ABSENT, BOTH, Some((5, 2, true))),
+        (ABSENT, BOTH, Some((5, 3, true))),
         (ABSENT, TABLE, Some((0xff, 0, false))),
     ] {
         let read = select_vbios_thermal_policy(reader(3, acpi), reader(5, prom));
@@ -18846,8 +18847,8 @@ fn a_failed_read_takes_no_thermal_policy_away() {
     put_u32(&mut rom, 0x22c, 0x1600);
     rom.copy_within(0x600..0x657, 0x1600);
     for (bad, failures, fetches, want) in [
-        (0x1000, 1, 2, Some((1, false))),
-        (0x1000, 9, 2, Some((2, true))),
+        (0x1000, 1, 2, Some((2, false))),
+        (0x1000, 9, 2, Some((3, true))),
         (0, 9, 1, None),
     ] {
         let (mut page, mut asked) = ([0u8; 0x1000], 0);
@@ -18870,20 +18871,22 @@ fn a_failed_read_takes_no_thermal_policy_away() {
     }
 
     // An earlier start of the card published nothing, no table, one with only the hot spot offset, or policies without
-    // both parts, without one of them or with everything. The later reads get more and more. The first `keeps` of them
-    // leave the earlier table.
+    // both parts, without the board's, without the power policies' or with everything. The later reads get more and
+    // more. The first `keeps` of them leave the earlier table.
     static EMPTY: VbiosThermalPolicy = VbiosThermalPolicy::EMPTY;
     static ONLY_OFFSET: VbiosThermalPolicy = VbiosThermalPolicy { hotspot_offset_fxp: 0, ..VbiosThermalPolicy::EMPTY };
     static ALL: VbiosThermalPolicy = VbiosThermalPolicy { policy_mask: 1, ..VbiosThermalPolicy::EMPTY };
-    static ONE: VbiosThermalPolicy = VbiosThermalPolicy { board_unread: 1, ..ALL };
-    static NEITHER: VbiosThermalPolicy = VbiosThermalPolicy { board_unread: 2, ..ALL };
+    static NO_POWER: VbiosThermalPolicy = VbiosThermalPolicy { board_unread: 1, ..ALL };
+    static NO_NAME: VbiosThermalPolicy = VbiosThermalPolicy { board_unread: 2, ..ALL };
+    static NEITHER: VbiosThermalPolicy = VbiosThermalPolicy { board_unread: 3, ..ALL };
     let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1);
     for (earlier, keeps) in [
         (None, 1),
         (Some(&EMPTY), 2),
         (Some(&ONLY_OFFSET), 3),
         (Some(&NEITHER), 4),
-        (Some(&ONE), 6),
+        (Some(&NO_NAME), 5),
+        (Some(&NO_POWER), 6),
         (Some(&ALL), 6),
     ] {
         let earlier = earlier.map(VbiosTableRef::Static);
