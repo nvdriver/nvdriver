@@ -1060,7 +1060,7 @@ use live_fan::{activate_live_fan_slot_locked, clear_live_fan_slot, sync_live_fan
 
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) mod live_fan {
-    use super::{nv_rs_live_fan_lock_acquire, nv_rs_live_fan_lock_release, GpuFacts, Node};
+    use super::{nv_rs_live_fan_lock_acquire, nv_rs_live_fan_lock_release, GpuFacts, Node, NvStatus};
     use crate::clock::LinuxClock;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use nv_rs_core::gpu::{
@@ -1076,7 +1076,7 @@ pub(crate) mod live_fan {
         generation: u32,
         identity: Option<LiveFanCoolerIdentity>,
         pwm_fxp16: Option<u32>,
-        status: Option<LivePmuFanStatus>,
+        status: Result<LivePmuFanStatus, NvStatus>,
         /// When `pwm_fxp16` and `status` are too old, `u64::MAX` without them.
         expires_ns: u64,
         info_pending: bool,
@@ -1089,14 +1089,14 @@ pub(crate) mod live_fan {
                 generation,
                 identity: None,
                 pwm_fxp16: None,
-                status: None,
+                status: Err(NvStatus::NOT_SUPPORTED),
                 expires_ns: u64::MAX,
                 info_pending: false,
                 status_pending: false,
             }
         }
 
-        fn set_status(&mut self, pwm_fxp16: Option<u32>, status: Option<LivePmuFanStatus>, expires_ns: u64) {
+        fn set_status(&mut self, pwm_fxp16: Option<u32>, status: Result<LivePmuFanStatus, NvStatus>, expires_ns: u64) {
             self.pwm_fxp16 = pwm_fxp16;
             self.status = status;
             self.expires_ns = expires_ns;
@@ -1106,7 +1106,7 @@ pub(crate) mod live_fan {
         fn sync(&mut self, facts: &mut GpuFacts, now_ns: u64) {
             // Nobody has answered the worker since then, or it did not ask.
             if now_ns >= self.expires_ns {
-                self.set_status(None, None, u64::MAX);
+                self.set_status(None, Err(nv_rs_core::rmapi::status::TIMEOUT), u64::MAX);
             }
             if self.generation != facts.live_fan_gen {
                 return;
@@ -1118,7 +1118,8 @@ pub(crate) mod live_fan {
             }
             if self.status_pending {
                 facts.live_fan_pwm_fxp16 = self.pwm_fxp16;
-                facts.live_fan_pmu_status = self.status;
+                facts.live_fan_pmu_status = self.status.ok();
+                facts.live_fan_query_error = self.status.err();
                 self.status_pending = false;
             }
         }
@@ -1177,6 +1178,7 @@ pub(crate) mod live_fan {
         facts.live_fan_pwm_fxp16 = None;
         facts.live_fan_cooler_identity = None;
         facts.live_fan_pmu_status = None;
+        facts.live_fan_query_error = None;
     }
 
     /// Starts a fresh publication epoch under the node mutex, after runtime startup succeeds.
@@ -1213,7 +1215,6 @@ pub(crate) mod live_fan {
     }
 
     /// Captures a publication generation before the runtime worker samples the GPU.
-    #[allow(dead_code, reason = "the runtime fan producer is wired separately")]
     pub(crate) fn live_fan_generation(gpu_id: u32) -> Option<u32> {
         let mut guard = LiveFanLockGuard::acquire();
         let index = find_gpu_slot(&LIVE_FAN_KEYS, gpu_id)?;
@@ -1221,7 +1222,6 @@ pub(crate) mod live_fan {
     }
 
     /// Sets or clears cooler identity for the captured generation. Returns false for a retired epoch.
-    #[allow(dead_code, reason = "the runtime fan producer is wired separately")]
     pub(crate) fn publish_live_fan_info(
         gpu_id: u32,
         generation: u32,
@@ -1236,13 +1236,12 @@ pub(crate) mod live_fan {
         true
     }
 
-    /// Publishes PWM and PMU status together. A fallback sample can clear status and retain identity.
-    #[allow(dead_code, reason = "the runtime fan producer is wired separately")]
+    /// Publishes PWM and PMU status together. The error is what the status control returns.
     pub(crate) fn publish_live_fan_status(
         gpu_id: u32,
         generation: u32,
         pwm_fxp16: Option<u32>,
-        status: Option<LivePmuFanStatus>,
+        status: Result<LivePmuFanStatus, NvStatus>,
     ) -> bool {
         let expires_ns = LinuxClock.monotonic_ns().saturating_add(LIVE_FAN_MAX_AGE_NS);
         let mut guard = LiveFanLockGuard::acquire();
@@ -1295,7 +1294,7 @@ pub(crate) mod live_fan {
                 assert_eq!(live_fan_generation(gpu_id), Some(generation));
                 clear_live_fan_slot(Some(&mut facts), gpu_id);
                 assert_eq!(live_fan_generation(gpu_id), None);
-                assert!(!publish_live_fan_status(gpu_id, generation, Some(1), None));
+                assert!(!publish_live_fan_status(gpu_id, generation, Some(1), Err(NvStatus(0x65))));
             }
             for gpu_id in 0x10000..0x1001f {
                 assert!(live_fan_generation(gpu_id).is_some());
@@ -1347,7 +1346,7 @@ pub(crate) mod live_fan {
                 bounded_level_scale: true,
             };
             let pwm = Some(status.pwm_actual_fxp16);
-            let sample = Some(status);
+            let sample = Ok(status);
             assert!(publish_live_fan_info(gpu_id, stale, Some(identity)));
             assert!(publish_live_fan_status(gpu_id, stale, pwm, sample));
             activate_live_fan_slot_locked(facts, gpu_id);
@@ -1370,19 +1369,20 @@ pub(crate) mod live_fan {
                 ..status
             };
             assert!(publish_live_fan_info(gpu_id, active, Some(identity)));
-            for sample in [Some(unknown), Some(conflict), None, Some(status)] {
+            for sample in [Ok(unknown), Ok(conflict), Err(NvStatus(0x65)), Ok(status)] {
                 assert!(publish_live_fan_status(gpu_id, active, pwm, sample));
                 sync_live_fan_state(node);
                 let facts = node.gpus.facts(gpu_id).unwrap();
                 assert_eq!(facts.live_fan_cooler_identity, Some(identity));
-                assert_eq!(facts.live_fan_pmu_status, sample);
+                assert_eq!(facts.live_fan_pmu_status, sample.ok());
+                assert_eq!(facts.live_fan_query_error, sample.err());
                 assert_eq!(facts.live_fan_pwm_fxp16, pwm);
             }
             assert!(publish_live_fan_info(gpu_id, active, None));
             sync_live_fan_state(node);
             let facts = node.gpus.facts(gpu_id).unwrap();
             assert_eq!(facts.live_fan_cooler_identity, None);
-            assert_eq!(facts.live_fan_pmu_status, sample);
+            assert_eq!(facts.live_fan_pmu_status, sample.ok());
             assert_eq!(facts.live_fan_pwm_fxp16, pwm);
             assert!(publish_live_fan_info(gpu_id, active, Some(identity)));
             sync_live_fan_state(node);
@@ -1397,7 +1397,8 @@ pub(crate) mod live_fan {
                 unsafe { super::super::fixture_clock_advance(wait_ns) };
                 sync_live_fan_state(node);
                 let facts = node.gpus.facts(gpu_id).unwrap();
-                assert_eq!(facts.live_fan_pmu_status, sample.filter(|_| seen));
+                assert_eq!(facts.live_fan_pmu_status, Some(status).filter(|_| seen));
+                assert_eq!(facts.live_fan_query_error, (!seen).then_some(nv_rs_core::rmapi::status::TIMEOUT));
                 assert_eq!(facts.live_fan_pwm_fxp16, pwm.filter(|_| seen));
                 assert_eq!(facts.live_fan_cooler_identity, Some(identity));
             }
@@ -1406,8 +1407,10 @@ pub(crate) mod live_fan {
             // SAFETY: as above.
             unsafe { super::super::fixture_clock_stop_host_time(false) };
             let facts = node.gpus.facts_mut(gpu_id).unwrap();
-            assert_eq!(facts.live_fan_pmu_status, sample);
+            assert_eq!(facts.live_fan_pmu_status, Some(status));
+            facts.live_fan_query_error = Some(NvStatus(0x65));
             clear_live_fan_slot(Some(facts), gpu_id);
+            assert_eq!(facts.live_fan_query_error, None);
             assert_eq!(facts.live_fan_gen, 0);
             assert_eq!(facts.live_fan_cooler_identity, None);
             assert_eq!(facts.live_fan_pmu_status, None);
@@ -7917,7 +7920,8 @@ fn the_shared_pwm_pair_is_a_fan_speed_on_every_chip_but_gv100() {
             if boot0 == GV100 {
                 // A speed that the runtime worker published outlives the tick.
                 let generation = facts().live_fan_gen;
-                assert!(live_fan::publish_live_fan_status(gpu_id, generation, Some(0x4000), None));
+                let status = Err(NvStatus::NOT_SUPPORTED);
+                assert!(live_fan::publish_live_fan_status(gpu_id, generation, Some(0x4000), status));
                 sync_live_fan_state(&mut *test_node.node);
                 update_live_telemetry(pci, 0, None, None, None, true);
                 assert_eq!(facts().live_fan_pwm_fxp16, Some(0x4000));

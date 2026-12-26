@@ -40658,6 +40658,35 @@ fn gv100_reports_the_graphics_and_memory_clock_offset_domains() {
     );
 }
 
+/// Stock checks the cooler mask first (`_nv017921rm`) and then returns the status of its PMU query.
+#[test]
+fn fan_status_returns_why_the_pmu_gave_none() {
+    use crate::gpu::fan_cooler::{LiveFanCoolerIdentity, LiveFanCoolerInfo};
+    use crate::rmapi::ctrl_ext2::CMD_THERM_852F;
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1dba_10de);
+    let mut ask = |facts: &mut dyn FnMut(&mut GpuFacts), mask: u8| {
+        facts(sub.facts());
+        let mut params = std::vec![0u8; 776];
+        params[4] = mask;
+        let rc = sub.control(CMD_THERM_852F, &mut params);
+        assert!(params.iter().map(|&byte| u32::from(byte)).sum::<u32>() == u32::from(mask));
+        rc
+    };
+    // A board without a fan.
+    assert_eq!(ask(&mut |_| (), 1), 0x56);
+    let mut failed = |facts: &mut GpuFacts| {
+        facts.live_fan_cooler_identity = Some(LiveFanCoolerIdentity {
+            cooler_slot: 0,
+            cooler_type: 2,
+            info: LiveFanCoolerInfo::DEFAULT,
+        });
+        facts.live_fan_query_error = Some(nv_rs_abi::NvStatus(0x65));
+    };
+    for (mask, status) in [(1, 0x65), (0, 0), (2, 0x25), (3, 0x25)] {
+        assert_eq!(ask(&mut failed, mask), status, "{mask}");
+    }
+}
+
 /// The settings of a Quadro GV100's cooler, in the layout of the stock 580.178.04 reply that
 /// `r595_fan_control_reply_matches_the_stock_capture` holds.
 #[test]

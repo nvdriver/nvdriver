@@ -3284,6 +3284,8 @@ pub struct GpuFacts {
     /// `bMaxFanActive`, type-2 tach-corr `pwmActual`/`rpmTarget`/`rpmLast`, and bounds);
     /// `None` on legacy Maxwell/Pascal BAR0 `THERM_PWM` readout.
     pub live_fan_pmu_status: Option<crate::gpu::fan_cooler::LivePmuFanStatus>,
+    /// Why there is no `live_fan_pmu_status`: the status that the status control returns instead.
+    pub live_fan_query_error: Option<NvStatus>,
     /// Non-zero activation generation binding this GPU's RM fan fields to its active runtime
     /// publication slot (`0` when stopped/retired so stale samples are never applied).
     pub live_fan_gen: u32,
@@ -3656,6 +3658,7 @@ impl GpuFacts {
             live_fan_pwm_fxp16: None,
             live_fan_cooler_identity: None,
             live_fan_pmu_status: None,
+            live_fan_query_error: None,
             live_fan_gen: 0,
             live_ecc: LiveEccState::new(),
             ecc_active_subp_mask: None,
@@ -17394,12 +17397,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 params,
             ),
             // 0x2080852f `_nv057639rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_STATUS (776 B R580 / 844 B R620).
-            ctrl_ext2::CMD_THERM_852F => crate::rmapi::nvml_ctrl::fan_cooler_get_status_with_pmu(
-                gpu.live_fan_pwm_fxp16,
-                gpu.live_fan_cooler_identity,
-                gpu.live_fan_pmu_status,
-                params,
-            ),
+            ctrl_ext2::CMD_THERM_852F => {
+                let done = crate::rmapi::nvml_ctrl::fan_cooler_get_status_with_pmu(
+                    gpu.live_fan_pwm_fxp16,
+                    gpu.live_fan_cooler_identity,
+                    gpu.live_fan_pmu_status,
+                    params,
+                );
+                // Stock returns the status of its PMU query as it is (`_nv017936rm`).
+                match gpu.live_fan_query_error {
+                    Some(failed) if done == status::NOT_SUPPORTED => failed,
+                    _ => done,
+                }
+            }
             // 0x20808530 `_nv057637rm`: NV2080_CTRL_CMD_FAN_COOLER_GET_CONTROL (912 B).
             ctrl_ext4::CMD_THERM_8530 => crate::rmapi::nvml_ctrl::fan_cooler_get_control(
                 gpu.live_fan_cooler_identity,
