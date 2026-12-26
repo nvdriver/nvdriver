@@ -89,7 +89,9 @@ impl<const N: usize> MappingTransaction<N> {
         publisher
             .prepare_update()
             .map_err(TransactionError::Backend)?;
-        self.plan[..plan.len()].copy_from_slice(plan);
+        for (dst, &src) in self.plan[..plan.len()].iter_mut().zip(plan) {
+            *dst = src;
+        }
         self.count = plan.len();
         self.page = page;
         self.changed.fill(false);

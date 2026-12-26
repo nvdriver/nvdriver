@@ -50,7 +50,7 @@ impl Patch {
     };
     fn word(word: Word) -> Self {
         let mut data = [0; 8];
-        data[..4].copy_from_slice(&word.value.to_le_bytes());
+        crate::le::idx::put_u32(&mut data, 0, word.value);
         Self {
             offset: word.offset,
             len: 4,
