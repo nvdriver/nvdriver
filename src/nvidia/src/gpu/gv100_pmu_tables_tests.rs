@@ -2787,9 +2787,10 @@ fn vf_profile_rom(boost_mhz: u32, base_mhz: u32, vmin_uv: u32, vmax_uv: u32) -> 
     let mut rom = vec![0u8; 0x1000];
     rom[0..12].copy_from_slice(&[0xff, 0xb8, b'B', b'I', b'T', 0, 0, 0, 12, 6, 1, 0]);
     rom[12..18].copy_from_slice(&[0x50, 2, 0x74, 0, 0x40, 0]);
-    // Slot 0x00 (PSTATE) -> 0x100, Slot 0x38 (VPSTATE) -> 0x300, Slot 0x6c (VOLT_DEVICE) -> 0x500
+    // Slot 0x00 (PSTATE), 0x38 (VPSTATE), 0x68 (VOLT_RAIL), 0x6c (VOLT_DEVICE)
     rom[0x40..0x44].copy_from_slice(&0x100u32.to_le_bytes());
     rom[0x40 + 0x38..0x40 + 0x3c].copy_from_slice(&0x300u32.to_le_bytes());
+    rom[0x40 + 0x68..0x40 + 0x6c].copy_from_slice(&0x480u32.to_le_bytes());
     rom[0x40 + 0x6c..0x40 + 0x70].copy_from_slice(&0x500u32.to_le_bytes());
 
     // PSTATE table at 0x100: 1 entry (P0), hs=6, bs=4, n=1, ss=6, sn=1
@@ -2806,11 +2807,14 @@ fn vf_profile_rom(boost_mhz: u32, base_mhz: u32, vmin_uv: u32, vmax_uv: u32) -> 
     let r1 = r0 + 8;
     rom[r1 + 4..r1 + 8].copy_from_slice(&boost_mhz.to_le_bytes());
 
-    // VOLT_DEVICE table at 0x500: 1 entry, hs=4, es=28, n=1
-    rom[0x500..0x504].copy_from_slice(&[0x10, 4, 28, 1]);
-    rom[0x504] = 0x03; // PWM
-    rom[0x504 + 8..0x504 + 12].copy_from_slice(&vmin_uv.to_le_bytes());
-    rom[0x504 + 12..0x504 + 16].copy_from_slice(&vmax_uv.to_le_bytes());
+    rom[0x480..0x489].copy_from_slice(&[0x10, 5, 12, 1, 0, 0x26, 0xf7, 0x0a, 0]);
+    rom[0x500..0x504].copy_from_slice(&[0x10, 4, 24, 1]);
+    let spec = VoltDevSpec {
+        min_uv: vmin_uv,
+        max_uv: vmax_uv,
+        ..VoltDevSpec::DEFAULT
+    };
+    spec.write(&mut rom[0x504..0x504 + 24]);
     rom
 }
 
@@ -3617,15 +3621,13 @@ fn parse_volt_config_handles_existing_fixture_shapes_and_masked_950mv() {
         assert_eq!(parse_volt(&rom), None, "legacy P[20] at {slot:#x}");
     }
 
-    // Reused V/F profile fixture (PMU type 0x03, zero PWM params, no VOLT_RAIL) is rejected.
+    // Legacy PMU type 0x03 in VOLT_DEVICE is rejected.
     let mut vf_rom = vf_profile_rom(1380, 1245, 650_000, 950_000);
+    vf_rom[0x504] = 0x03;
     assert_eq!(parse_volt(&vf_rom), None);
 
     // Real-shaped VOLT_RAIL + slot-0 SLEEP (`raw_op=1` in byte 11) + slot-1 DEFAULT (`flags=1`
     // in byte 15, 950 mV cap): `parse_volt_config` masks bytes 11/15 and selects slot 1.
-    vf_rom[0x40 + 0x68..0x40 + 0x6c].copy_from_slice(&0x480u32.to_le_bytes());
-    vf_rom[0x480..0x485].copy_from_slice(&[0x10, 5, 12, 1, 0]);
-    vf_rom[0x485..0x489].copy_from_slice(&718_750u32.to_le_bytes());
     vf_rom[0x500..0x504].copy_from_slice(&[0x10, 4, 24, 2]);
     VoltDevSpec {
         raw_op: 1,
@@ -3634,7 +3636,6 @@ fn parse_volt_config_handles_existing_fixture_shapes_and_masked_950mv() {
     }
     .write(&mut vf_rom[0x504..0x504 + 24]);
     VoltDevSpec {
-        raw_op: 0,
         max_uv: 950_000,
         flags: 1,
         ..VoltDevSpec::DEFAULT
@@ -3650,6 +3651,26 @@ fn parse_volt_config_handles_existing_fixture_shapes_and_masked_950mv() {
         ),
         (1, 500_000, 950_000, 6_250)
     );
+    vf_rom[0x80..0x84].copy_from_slice(&0x600u32.to_le_bytes());
+    vf_rom[0x600..0x605].copy_from_slice(&[0x10, 4, 25, 1, 0x07]);
+    let vb = Vbios::new(&vf_rom, 0, vf_rom.len() as u32, 0).unwrap();
+    let prof = extract_vbios_vf_profile(&vb).unwrap();
+    let eq_idx = GROUPS.iter().position(|g| g.class == 0x26).unwrap();
+    let mut eq = [0u8; 0x30];
+    let ok = emit(&vb, eq_idx, &mut |o, b| {
+        if let Some(slot) = eq.get_mut(o as usize) {
+            *slot = b;
+        }
+    });
+    assert_eq!((prof.volt_min_uv, prof.volt_max_uv), (650_000, 950_000));
+    assert_eq!((ok, crate::le::u32(&eq, 0x2c)), (Some(()), 950_000));
+    vf_rom[0x504 + 11] = 5;
+    let bad = Vbios::new(&vf_rom, 0, vf_rom.len() as u32, 0).unwrap();
+    assert!(extract_vbios_vf_profile(&bad).is_none());
+    assert_eq!(emit(&bad, eq_idx, &mut |_, _| {}), None);
+    vf_rom[0x604] = 0x06;
+    let ind = Vbios::new(&vf_rom, 0, vf_rom.len() as u32, 0).unwrap();
+    assert_eq!(emit(&ind, eq_idx, &mut |_, _| {}), Some(()));
 }
 
 #[test]

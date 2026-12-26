@@ -2204,8 +2204,6 @@ fn i2c_dev<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
 
 fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let t = vb.table(0x40)?;
-    let volt = vb.table(0x6c)?;
-    let vmax = vb.u32(volt + usize::from(vb.b(volt + 1)?) + 12)?; // [O] volt device 0 max uV
     let (hs, es, n) = (
         usize::from(vb.b(t + 1)?),
         usize::from(vb.b(t + 2)?),
@@ -2214,6 +2212,11 @@ fn pwr_equation<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option
     if es < 25 || n > 32 {
         return None;
     }
+    let vmax = if (0..n).any(|i| vb.b(t + hs + i * es) == Some(0x07)) {
+        parse_volt_config(vb)?.volt_max_uv
+    } else {
+        0
+    };
     let mut mask = 0u32;
     let mut i = 0;
     while i < n {
@@ -2887,24 +2890,7 @@ pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
         min_gpc_mhz = 135;
     }
 
-    let mut volt_min_uv = crate::gpu::pmu_volt::MIN_SAFE_VOLT_UV;
-    let mut volt_max_uv = crate::gpu::pmu_volt::MAX_SAFE_VOLT_UV;
-    if let Some(volt) = vb.table(0x6c) {
-        if let (Some(hs), Some(es), Some(n)) = (vb.b(volt + 1), vb.b(volt + 2), vb.b(volt + 3)) {
-            if usize::from(es) >= 16 && n >= 1 {
-                let e0 = volt + usize::from(hs);
-                if let (Some(vmin), Some(vmax)) = (vb.u32(e0 + 8), vb.u32(e0 + 12)) {
-                    if vmin > 0 && vmax > vmin {
-                        volt_min_uv = crate::gpu::pmu_volt::clamp_safe_volt_uv(vmin);
-                        volt_max_uv = crate::gpu::pmu_volt::clamp_safe_volt_uv(vmax);
-                        if volt_max_uv < volt_min_uv {
-                            volt_max_uv = crate::gpu::pmu_volt::MAX_SAFE_VOLT_UV;
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let (volt_min_uv, volt_max_uv) = vbios_volt_bounds(Some(vb))?;
 
     let raw_ndiv = ((boost_gpc_mhz.saturating_mul(2)).saturating_add(7)) / 15;
     let boost_gpc_ndiv = raw_ndiv.clamp(
@@ -3763,6 +3749,26 @@ pub fn volt_rail_equations(vb: &Vbios<'_>) -> Option<VoltRailEquations> {
         margin: vfe(10),
         dynamic: byte(11),
     })
+}
+
+/// Intersect the board's default LOGIC device limits with the driver limits.
+pub fn vbios_volt_bounds(vb: Option<&Vbios<'_>>) -> Option<(u32, u32)> {
+    use crate::gpu::pmu_volt::{MAX_SAFE_VOLT_UV, MIN_SAFE_VOLT_UV};
+    // Stock divergence SD-215: missing/null pointer keeps driver limits; bad table or disjoint range returns None.
+    let Some(vb) = vb.filter(|v| {
+        v.perf_token(0x70)
+            .and_then(|p| v.u32(p + 0x6c))
+            .unwrap_or(0)
+            != 0
+    }) else {
+        return Some((MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV));
+    };
+    let cfg = parse_volt_config(vb)?;
+    let (low, high) = (
+        cfg.volt_min_uv.max(MIN_SAFE_VOLT_UV),
+        cfg.volt_max_uv.min(MAX_SAFE_VOLT_UV),
+    );
+    (low <= high).then_some((low, high))
 }
 
 /// Parses read-only GV100 VBIOS VOLT 3.x (`BIT 'P'` v2 `VOLT_RAIL` `+0x68` and
