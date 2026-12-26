@@ -2021,6 +2021,11 @@ class LastRoundTests(unittest.TestCase):
         res = vdiff.compare_artifacts(dict(rep), log + stock_untagged, dict(rep), log + untagged)
         self.assertFalse(res["passed"])  # both arms untagged: the old naming found no difference
         self.assertTrue({"hwmon.identity.stock", "hwmon.identity.rust"} <= {d["field"] for d in res["strict_diffs"]})
+        fallback_tag = (f"{vdiff.HWMON_START}\nnvdriver@hwmon0:temp1_input=1\nnvdriver@hwmon1:temp1_input=1\n"
+                        f"{vdiff.HWMON_END}\nNV_PARITY_HWMON_TIMEOUTS=0\n")
+        res = vdiff.compare_artifacts(dict(rep), log + fallback_tag, dict(rep), log + fallback_tag)
+        self.assertFalse(res["passed"])  # @hwmon0 is an enumeration index, not a PCI BDF identity
+        self.assertTrue({"hwmon.identity.stock", "hwmon.identity.rust"} <= {d["field"] for d in res["strict_diffs"]})
         res = vdiff.compare_artifacts(dict(rep), log + tagged, dict(rep), log + tagged)
         self.assertTrue(res["passed"], res["strict_diffs"])
 

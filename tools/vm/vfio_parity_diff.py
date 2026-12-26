@@ -825,10 +825,11 @@ def compare_artifacts(
     if odd:  # a numeric channel that reads as text or N/A in one arm is a difference, not telemetry
         hwmon_strict.append({"field": "hwmon.value_class", "channels": odd})
 
-    if len(stock_report.get("bdfs") or []) > 1:  # several GPUs: an untagged reading cannot be tied to one of them
+    if len(stock_report.get("bdfs") or []) > 1:  # several GPUs: every reading must carry a PCI BDF tag (not bare or @hwmon0)
+        bdf_re = _rvg()._BDF_RE
         for arm, gh in (("stock", stock_gpu_hw), ("rust", rust_gpu_hw)):
-            if any("@" not in k for k in gh):
-                hwmon_strict.append({"field": f"hwmon.identity.{arm}", "problem": "hwmon readings carry no GPU id with several GPUs selected"})
+            if any("@" not in k or bdf_re.fullmatch(k.split("@", 1)[1]) is None for k in gh):
+                hwmon_strict.append({"field": f"hwmon.identity.{arm}", "problem": "hwmon readings carry no PCI BDF GPU id with several GPUs selected"})
 
     same_first_gpu = stock_metrics["gpu_id"] == rust_metrics["gpu_id"]
     verdict_strict = [{"field": f"report.{arm}", "problem": why} for arm, rep in (("stock", stock_report), ("rust", rust_report))
