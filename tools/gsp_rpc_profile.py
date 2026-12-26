@@ -177,7 +177,8 @@ class Layouts:
         if name in self.cache:
             return self.cache[name]
         if name == "pte_desc":
-            text = strip_comments((self.tree / "src/nvidia/inc/kernel/vgpu/sdk-structures.h").read_text(errors="replace"))
+            text = (self.tree / "src/nvidia/inc/kernel/vgpu/sdk-structures.h").read_text(errors="replace")
+            text = strip_comments(re.sub(r"\\\r?\n", "", text))  # C joins continued lines before it reads comments
             # the only mention: the extractor does not evaluate #if, so it cannot tell which definition is compiled
             found = {" ".join(d.split()) for d in re.findall(r"struct pte_desc\s*\{.*?\n\};", text, re.S)}
             # and no packing in this file, which could change its size and alignment
