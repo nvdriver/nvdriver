@@ -81,16 +81,19 @@
 //! object, leaving handles recorded on the class owner or other class objects
 //! untouched even if all objects remain eligible; repeating destroy under that
 //! narrower view still does not release them. `fifo_release_channel_gk104` is
-//! the 470 exception: it does not use `setup_class_walk`, always starts at
-//! `class_owner` and advances through the mask, and the predicate only gates
-//! its trailing `trace_release(device, 1)`. Allocation failures likewise do not
+//! the 470 exception: it does not use `setup_class_walk`; for non-sentinel
+//! `class_index != 0x20` it starts at `class_owner` and advances through the
+//! mask (sentinel `0x20` starts at `device.object` with zero mask), and the
+//! predicate only gates its trailing `trace_release(device, 1)`. Allocation
+//! failures likewise do not
 //! roll back handles already written to the state: a caller must retain that
 //! state for teardown or reconcile the live handles itself (an error is not a
 //! rollback, and retrying allocation is not a recovery guarantee).
 //!
 //! One 470 sibling divergence is preserved and documented at
-//! `fifo_release_channel_gk104`: `_nv020715rm` logs marker `(1, 1, 1)`,
-//! always starts at the class owner and calls `_nv023635rm(dev, 0)`
+//! `fifo_release_channel_gk104`: `_nv020715rm` logs marker `(1, 1, 1)`, starts
+//! at the class owner for non-sentinel `class_index != 0x20` (sentinel `0x20`
+//! starts at `device.object` with zero mask) and calls `_nv023635rm(dev, 0)`
 //! regardless of `_nv023551rm`; the predicate only gates the trailing
 //! `_nv023635rm(dev, 1)`, and its mask walk always advances.
 //!
@@ -127,6 +130,12 @@
 //!   `object_for_class_bit`), `_nv023605rm` (`0x27d70`, 7 B, `[obj+0xd08]`)
 //!   and `_nv023604rm` (`0x277b0`, 77 B, popcount of the class capability).
 //!   `[engine+0x1b8]` is read directly and modeled as `object_1b8`.
+//!   `_nv023586rm` advances its cursor past the found bit (`27868..2786b`)
+//!   and returns NULL when no class-table entry for that bit has a non-null
+//!   target (`278a9..278c2`); all six callers terminate their walk on that
+//!   NULL (`je` after `call _nv023586rm`). The backend enforces a non-null
+//!   `KeplerObjRef` for every set bit of a computed class mask;
+//!   `next_class_object` returns `None` only when no set bit remains.
 //! - Functional helpers outside this package, modeled as narrow primitives:
 //!   `_nv029552rm` (`0x4252f0`, 835 B, channel instance-memory mapping),
 //!   `_nv029554rm` (`0x429010`, 1198 B, extend/configure mapping slot),
@@ -464,16 +473,27 @@ pub trait KeplerChannelLifecycleBackend {
     /// a non-sentinel device with true walks `class_owner` then
     /// `_nv023586rm(mask)` objects, while false visits only `device.object`.
     /// `fifo_release_channel_gk104` is the 470 exception: it does not use
-    /// `setup_class_walk`, always starts at `class_owner` and advances through
-    /// the mask regardless of this predicate, which only gates its trailing
-    /// `trace_release(device, 1)`. Cleanup via
+    /// `setup_class_walk`; for non-sentinel `class_index != 0x20` it starts
+    /// at `class_owner` and advances through the mask regardless of this
+    /// predicate, which only gates its trailing
+    /// `trace_release(device, 1)` (sentinel `0x20` starts at `device.object`
+    /// with zero mask). Cleanup via
     /// `fifo_channel_destroy_mem_gk104` still requires the allocation-time
     /// predicate result (see its documentation).
     fn device_log_predicate(&mut self, device: &KeplerDeviceState) -> bool;
     /// `_nv023604rm(device)` popcount of `_nv023556rm(device+0xd04)`.
     fn device_class_popcount(&mut self, device: &KeplerDeviceState) -> u32;
     /// Class-object table lookup inside `_nv023586rm` for a set bit index.
-    fn object_for_class_bit(&mut self, bit: u32) -> Option<KeplerObjRef>;
+    ///
+    /// 470 `_nv023586rm` (`0x27830`) advances the cursor past `bit`
+    /// (`27868..2786b`) and returns NULL when no class-table entry for `bit`
+    /// has a non-null target (`278a9..278c2`); all six callers end the walk
+    /// on NULL rather than skipping to later set bits. The computed class
+    /// mask is expected to have a non-null table entry for every set bit, so
+    /// the backend enforces that invariant by returning a non-null
+    /// `KeplerObjRef` for every queried set bit; `next_class_object` returns
+    /// `None` only when no set bit remains in the mask.
+    fn object_for_class_bit(&mut self, bit: u32) -> KeplerObjRef;
     /// `_nv023605rm(obj)` -> `[obj+0xd08]`.
     ///
     /// The returned index directly indexes the 8-entry per-subdevice state
@@ -654,7 +674,7 @@ fn next_class_object<B: KeplerChannelLifecycleBackend + ?Sized>(
     while bit < KEPLER_CLASS_MASK_BITS {
         if (mask >> bit) & 1 != 0 {
             *cursor = bit + 1;
-            return backend.object_for_class_bit(bit);
+            return Some(backend.object_for_class_bit(bit));
         }
         bit += 1;
     }
@@ -688,9 +708,10 @@ fn class_walk_mask<B: KeplerChannelLifecycleBackend + ?Sized>(
 /// marker `(0, marker_b, 1)` on `device.object`; otherwise predicate true
 /// logs `(1, marker_b, 1)`, starts at the class owner and releases trace
 /// `(0)`, while predicate false logs `(0, marker_b, 1)` on `device.object`.
-/// `fifo_release_channel_gk104` does not use this helper: its walk starts at
-/// `class_owner` and advances through the mask regardless of the predicate
-/// (see its 470 divergence note).
+/// `fifo_release_channel_gk104` does not use this helper: for non-sentinel
+/// `class_index != 0x20` its walk starts at `class_owner` and advances
+/// through the mask regardless of the predicate; sentinel `0x20` starts at
+/// `device.object` with zero mask (see its 470 divergence note).
 struct ClassWalkSetup {
     mask: u32,
     loop_mode: u8,
@@ -1699,12 +1720,13 @@ mod tests {
             self.popcount
         }
 
-        fn object_for_class_bit(&mut self, bit: u32) -> Option<KeplerObjRef> {
+        fn object_for_class_bit(&mut self, bit: u32) -> KeplerObjRef {
             self.push(Call::ObjectForBit(bit));
             self.objects
                 .iter()
                 .find(|(key, _)| *key == bit)
                 .map(|(_, value)| *value)
+                .expect("test object_for_class_bit must configure every queried bit")
         }
 
         fn object_index(&mut self, obj: KeplerObjRef) -> u32 {
@@ -2672,14 +2694,30 @@ mod tests {
         rec.owner = KeplerObjRef(0x12);
         rec.owner_bit_index = 0;
         rec.predicate = true;
-        rec.dynamic = vec![(KeplerObjRef(0x12), false)];
-        rec.flag_ab3 = vec![(KeplerObjRef(0x12), false)];
+        rec.objects = vec![(4, KeplerObjRef(0x13))];
+        rec.dynamic = vec![(KeplerObjRef(0x12), false), (KeplerObjRef(0x13), false)];
+        rec.flag_ab3 = vec![(KeplerObjRef(0x12), false), (KeplerObjRef(0x13), false)];
         fifo_channel_destroy_mem_gk104(&mut rec, &dev, Some(&mut channel));
         assert_eq!(channel.mem_5e8[0], 0xb4);
-        assert!(rec.calls.contains(&Call::DynamicActive(KeplerObjRef(0x12))));
-        assert!(rec.calls.contains(&Call::FlagAb3(KeplerObjRef(0x12))));
-        assert!(!rec.calls.contains(&Call::ObjectControl(KeplerObjRef(0x12))));
-        assert!(!rec.calls.contains(&Call::MemRelease(0xb4)));
+        assert_eq!(
+            rec.calls,
+            vec![
+                Call::ClassCap(5),
+                Call::ClassOwner,
+                Call::ObjCap(KeplerObjRef(0x12)),
+                Call::Predicate,
+                marker(1, 1, 1, KeplerTraceTag::FifoReleaseChannel),
+                Call::ClassOwner,
+                release(0),
+                Call::DynamicActive(KeplerObjRef(0x12)),
+                Call::FlagAb3(KeplerObjRef(0x12)),
+                Call::ObjectForBit(4),
+                Call::DynamicActive(KeplerObjRef(0x13)),
+                Call::FlagAb3(KeplerObjRef(0x13)),
+                release(1),
+                marker(1, 1, 0, KeplerTraceTag::FifoReleaseChannel),
+            ]
+        );
     }
 
     #[test]
@@ -2844,6 +2882,13 @@ mod tests {
             NvStatus::OK
         );
         assert!(rec.calls.contains(&Call::S988));
+        assert_eq!(
+            &rec.calls[rec.calls.len() - 2..],
+            [
+                release(1),
+                marker(1, 1, 0, KeplerTraceTag::FifoCommitEngineContext),
+            ]
+        );
         assert!(!rec
             .calls
             .iter()
@@ -3201,7 +3246,12 @@ mod tests {
         rec.owner = KeplerObjRef(0x12);
         rec.owner_bit_index = 0; // mask = 0x10 (bit 4)
         rec.predicate = false;
-        rec.indices = vec![(device_ref(), 0), (KeplerObjRef(0x12), 1)];
+        rec.objects = vec![(4, KeplerObjRef(0x13))];
+        rec.indices = vec![
+            (device_ref(), 0),
+            (KeplerObjRef(0x12), 1),
+            (KeplerObjRef(0x13), 7),
+        ];
         assert_eq!(
             fifo_release_channel_gk104(&mut rec, &dev, &ctl, &mut channel),
             NvStatus(0x10)
@@ -3218,6 +3268,9 @@ mod tests {
             Call::ObjectControl(KeplerObjRef(0x12)),
             Call::ObjectIndex(KeplerObjRef(0x12)),
             Call::ObjectForBit(4),
+            Call::DynamicActive(KeplerObjRef(0x13)),
+            Call::ObjectControl(KeplerObjRef(0x13)),
+            Call::ObjectIndex(KeplerObjRef(0x13)),
             marker(1, 1, 0, KeplerTraceTag::FifoCommitEngineContext),
         ];
         assert_eq!(rec.calls, expected);
@@ -3405,5 +3458,79 @@ mod tests {
         let slot = channel.channel_mem[1].unwrap();
         assert_eq!(slot.backing, 0);
         assert_eq!(slot.mapping, 0);
+    }
+    #[test]
+    fn sparse_class_mask_visits_every_set_bit() {
+        let dev = device(5);
+        let ctl = control();
+        let mut channel = KeplerChannelState::new();
+        let mut refs = KeplerHwStateRefs::new(0xabc);
+        let mut rec = Recorder::new();
+        rec.class_cap = 0x90;
+        rec.owner = KeplerObjRef(0x12);
+        rec.owner_bit_index = 0;
+        rec.predicate = true;
+        rec.objects = vec![(4, KeplerObjRef(0x13)), (7, KeplerObjRef(0x14))];
+        rec.indices = vec![
+            (KeplerObjRef(0x12), 1),
+            (KeplerObjRef(0x13), 2),
+            (KeplerObjRef(0x14), 3),
+        ];
+        assert_eq!(
+            fifo_channel_hw_state_alloc_gk104(&mut rec, &dev, &ctl, &mut channel, Some(&mut refs),),
+            NvStatus::OK
+        );
+        assert_eq!(refs.refs[0].refcount, 0);
+        assert_eq!(refs.refs[1].refcount, 1);
+        assert_eq!(refs.refs[2].refcount, 1);
+        assert_eq!(refs.refs[3].refcount, 1);
+        let bit4 = rec
+            .calls
+            .iter()
+            .position(|call| matches!(call, Call::ObjectForBit(4)))
+            .unwrap();
+        let bit7 = rec
+            .calls
+            .iter()
+            .position(|call| matches!(call, Call::ObjectForBit(7)))
+            .unwrap();
+        assert!(bit4 < bit7);
+        assert!(rec.calls.contains(&Call::ObjectIndex(KeplerObjRef(0x13))));
+        assert!(rec.calls.contains(&Call::ObjectIndex(KeplerObjRef(0x14))));
+        assert_eq!(
+            rec.calls[rec.calls.len() - 2..],
+            [
+                release(1),
+                marker(1, 1, 0, KeplerTraceTag::FifoChannelAllocMem),
+            ]
+        );
+    }
+    #[test]
+    fn set_channel_in_use_all_ineligible_returns_initial_ffff() {
+        let dev = device(5);
+        let mut rec = Recorder::new();
+        rec.class_cap = 0x10;
+        rec.owner = KeplerObjRef(0x12);
+        rec.owner_bit_index = 0;
+        rec.predicate = true;
+        rec.objects = vec![(4, KeplerObjRef(0x13))];
+        rec.dynamic = vec![(KeplerObjRef(0x12), false), (KeplerObjRef(0x13), false)];
+        rec.flag_ab3 = vec![(KeplerObjRef(0x12), false), (KeplerObjRef(0x13), false)];
+        let status = fifo_set_channel_in_use_gk104(&mut rec, &dev, 0x1234, 0, 1, 2);
+        assert_eq!(status, NvStatus(0xffff));
+        assert!(!rec
+            .calls
+            .iter()
+            .any(|call| matches!(call, Call::InUseCore { .. })));
+        assert!(rec.calls.contains(&Call::ObjectForBit(4)));
+        assert!(rec.calls.contains(&Call::DynamicActive(KeplerObjRef(0x13))));
+        assert_eq!(
+            &rec.calls[rec.calls.len() - 3..],
+            [
+                release(1),
+                marker(1, 0, 0, KeplerTraceTag::Space),
+                Call::ObjectControl(device_ref()),
+            ]
+        );
     }
 }
