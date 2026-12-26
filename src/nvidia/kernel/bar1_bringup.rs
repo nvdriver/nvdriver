@@ -750,6 +750,8 @@ struct RuntimeHoldState {
     plan: bar2_setup::Plan,
     pages: [u64; BAR2_SLOTS as usize],
     bar2_disable_pending: bool,
+    deferred_fifo_unload: Option<crate::fifo_bringup::DeferredFifoUnload>,
+    deferred_post_unload_skip_reset: Option<bool>,
     pool: Bar1LevelPool,
     mapped_va: Option<u64>,
     saved_pramin_window: Option<u32>,
@@ -769,6 +771,8 @@ impl DeferredRuntimeHold {
         let state = storage.pointer.cast::<RuntimeHoldState>().as_ptr();
         unsafe {
             addr_of_mut!((*state).plan).write(*plan);
+            addr_of_mut!((*state).deferred_fifo_unload).write(None);
+            addr_of_mut!((*state).deferred_post_unload_skip_reset).write(None);
             addr_of_mut!((*state).mapped_va).write(None);
             addr_of_mut!((*state).saved_pramin_window).write(None);
             addr_of_mut!((*state).default_us).write(default_us);
@@ -811,6 +815,8 @@ impl DeferredRuntimeHold {
         };
         if !state.space.is_bound() && !state.space.needs_destroy() {
             return retire_engine_and_bar2(
+                &mut state.deferred_fifo_unload,
+                &mut state.deferred_post_unload_skip_reset,
                 &mut state.bar2_disable_pending,
                 &mut state.space,
                 &mut io,
@@ -821,6 +827,8 @@ impl DeferredRuntimeHold {
         let result = flush.program(pci).and_then(|()| {
             io.restore_window().map_err(|_| -5)?;
             retire_engine_and_bar2(
+                &mut state.deferred_fifo_unload,
+                &mut state.deferred_post_unload_skip_reset,
                 &mut state.bar2_disable_pending,
                 &mut state.space,
                 &mut io,
@@ -835,6 +843,17 @@ impl DeferredRuntimeHold {
 
     pub(crate) fn confirm_bar2_disabled(&mut self) {
         self.state().bar2_disable_pending = false;
+    }
+
+    pub(crate) fn set_deferred_fifo_unload(
+        &mut self,
+        unload: crate::fifo_bringup::DeferredFifoUnload,
+    ) {
+        self.state().deferred_fifo_unload = Some(unload);
+    }
+
+    pub(crate) fn set_deferred_post_unload(&mut self, skip_reset: bool) {
+        self.state().deferred_post_unload_skip_reset = Some(skip_reset);
     }
 
     #[cfg(test)]
@@ -1134,7 +1153,27 @@ impl bar1_setup::Io for PraminBar1Io<'_> {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn replay_deferred_unload_steps<F>(
+    fifo_pending: &mut Option<F>,
+    post_unload_pending: &mut Option<bool>,
+    run_fifo: impl FnOnce(&mut F) -> Result<(), i32>,
+    run_post: impl FnOnce(bool) -> Result<(), i32>,
+) -> Result<(), i32> {
+    if let Some(fifo) = fifo_pending.as_mut() {
+        run_fifo(fifo)?;
+        *fifo_pending = None;
+    }
+    if let Some(skip_reset) = *post_unload_pending {
+        run_post(skip_reset)?;
+        *post_unload_pending = None;
+    }
+    Ok(())
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 fn retire_engine_and_bar2(
+    deferred_fifo_unload: &mut Option<crate::fifo_bringup::DeferredFifoUnload>,
+    deferred_post_unload_skip_reset: &mut Option<bool>,
     bar2_disable_pending: &mut bool,
     space: &mut Space,
     io: &mut PraminBar1Io<'_>,
@@ -1143,6 +1182,13 @@ fn retire_engine_and_bar2(
     if !retire_engine() {
         return Err(-16);
     }
+    let pci = io.pci;
+    replay_deferred_unload_steps(
+        deferred_fifo_unload,
+        deferred_post_unload_skip_reset,
+        |fifo| fifo.run_on_pci(pci),
+        |skip| crate::pmu_bringup::run_post_unload_on_pci(pci, skip),
+    )?;
     if *bar2_disable_pending {
         bar2_setup::unbind_checked(io).map_err(|_| -5)?;
         *bar2_disable_pending = false;
@@ -1851,5 +1897,95 @@ mod runtime_hold_tests {
         );
         assert!(state.space.root().is_none());
         assert!(!state.space.is_bound());
+    }
+
+    #[test]
+    fn deferred_fifo_and_post_unload_replay_once_in_order_after_engine_retirement() {
+        let mut fifo_pending = Some(42u32);
+        let mut post_pending = Some(false);
+        let mut fifo_calls = 0u32;
+        let mut post_calls = 0u32;
+
+        // Transient FIFO unload error: leaves both pending and skips `post_unload`.
+        assert_eq!(
+            replay_deferred_unload_steps(
+                &mut fifo_pending,
+                &mut post_pending,
+                |_| {
+                    fifo_calls += 1;
+                    Err(-5)
+                },
+                |_| {
+                    post_calls += 1;
+                    Ok(())
+                },
+            ),
+            Err(-5)
+        );
+        assert_eq!((fifo_calls, post_calls), (1, 0));
+        assert!(fifo_pending.is_some());
+        assert_eq!(post_pending, Some(false));
+
+        // FIFO unload succeeds, `post_unload` fails transiently: clears FIFO unload so it
+        // will not re-run while retaining `post_unload` for the next retry.
+        assert_eq!(
+            replay_deferred_unload_steps(
+                &mut fifo_pending,
+                &mut post_pending,
+                |tag| {
+                    assert_eq!(*tag, 42);
+                    fifo_calls += 1;
+                    Ok(())
+                },
+                |skip| {
+                    assert!(!skip);
+                    post_calls += 1;
+                    Err(-5)
+                },
+            ),
+            Err(-5)
+        );
+        assert_eq!((fifo_calls, post_calls), (2, 1));
+        assert!(fifo_pending.is_none());
+        assert_eq!(post_pending, Some(false));
+
+        // Next retry skips already-completed FIFO unload and completes `post_unload` once.
+        assert_eq!(
+            replay_deferred_unload_steps(
+                &mut fifo_pending,
+                &mut post_pending,
+                |_| {
+                    fifo_calls += 1;
+                    Ok(())
+                },
+                |skip| {
+                    assert!(!skip);
+                    post_calls += 1;
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!((fifo_calls, post_calls), (2, 2));
+        assert!(fifo_pending.is_none());
+        assert!(post_pending.is_none());
+
+        // Further calls are no-ops: neither FIFO unload nor `post_unload` executes twice.
+        assert_eq!(
+            replay_deferred_unload_steps(
+                &mut fifo_pending,
+                &mut post_pending,
+                |_| {
+                    fifo_calls += 1;
+                    Ok(())
+                },
+                |_| {
+                    post_calls += 1;
+                    Ok(())
+                },
+            ),
+            Ok(())
+        );
+        assert_eq!((fifo_calls, post_calls), (2, 2));
     }
 }

@@ -120,6 +120,7 @@ struct nv_rs_rmapi_gpu {
     u8 revision;
     u32 boot0;
     u32 pci_class;
+    u32 reserved_minors;
 };
 struct nv_rs_rmapi_write { u64 address; const u8 *data; size_t length; u8 inline_data[64]; bool use_inline; };
 struct nv_rs_os_desc_pin {
@@ -1014,6 +1015,9 @@ static DECLARE_WAIT_QUEUE_HEAD(nv_rs_rmapi_owner_wq);
 #define NV_RS_RMAPI_ATTACH_REGISTERS 48
 /* Indexed by the minor number the Rust table gave the GPU; guarded by nv_rs_rmapi_lock. */
 static struct nv_rs_rmapi_gpu_node nv_rs_rmapi_gpu_nodes[NV_RS_RMAPI_MAX_GPUS];
+/* Minors removed from the Rust table whose start drain, worker join, or device teardown
+ * is still in flight; guarded by nv_rs_rmapi_lock. */
+static u32 nv_rs_rmapi_reserved_minors;
 static DEFINE_SPINLOCK(nv_rs_rmapi_gpu_dev_lock);
 static DEFINE_MUTEX(nv_rs_rmapi_alloc_lock);
 /* Revoke serializes zaps and keeps file contexts alive across the unlocked zap.
@@ -11569,6 +11573,52 @@ u32 nv_rs_rmapi_os_ns_pid(u32 pid)
     return vnr > 0 ? (u32)vnr : 0;
 }
 
+/* A counted reference to the thread-group `struct pid` of the init-namespace TGID `pid`, as an opaque
+ * handle; 0 when no process has that number. The calling task's own when it is that process (stock
+ * os_get_pid_info, 620.85.02 os-interface.c:3026-3033: get_task_pid(current, PIDTYPE_TGID)), else the
+ * process that has the number now. Takes no lock and allocates nothing. */
+u64 nv_rs_rmapi_os_get_pid(u32 pid);
+u64 nv_rs_rmapi_os_get_pid(u32 pid)
+{
+    struct pid *p = NULL;
+    if (pid == 0 || pid > (u32)PID_MAX_LIMIT)
+        return 0;
+    if ((u32)task_tgid_nr(current) == pid)
+        return (u64)(uintptr_t)get_task_pid(current, PIDTYPE_TGID);
+    rcu_read_lock();
+    p = get_pid(find_pid_ns((pid_t)pid, &init_pid_ns));
+    rcu_read_unlock();
+    return (u64)(uintptr_t)p;
+}
+
+/* Drops a reference from nv_rs_rmapi_os_get_pid (stock os_put_pid_info). 0 is none. */
+void nv_rs_rmapi_os_put_pid(u64 handle);
+void nv_rs_rmapi_os_put_pid(u64 handle)
+{
+    if (handle)
+        put_pid((struct pid *)(uintptr_t)handle);
+}
+
+/* The number of the process of a handle from nv_rs_rmapi_os_get_pid as the calling task's PID
+ * namespace sees it, or 0 when it cannot (stock os_find_ns_pid: pid_vnr, 620.85.02
+ * os-interface.c:3041-3053). */
+u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle);
+u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle)
+{
+    pid_t vnr;
+    if (!handle)
+        return 0;
+    vnr = pid_vnr((struct pid *)(uintptr_t)handle);
+    return vnr > 0 ? (u32)vnr : 0;
+}
+
+/* The calling task is in the init PID namespace (stock os_is_init_ns). */
+bool nv_rs_rmapi_os_in_init_pid_ns(void);
+bool nv_rs_rmapi_os_in_init_pid_ns(void)
+{
+    return task_active_pid_ns(current) == &init_pid_ns;
+}
+
 /* Validates and retains a `/dev/nvidia-caps` file descriptor for `expected_minor`, matching
  * stock `osRmCapAcquire` / `nv_cap_validate_and_dup_fd` (os.c:4992-5073, nv-caps.c:506-559).
  * Returns 0 (NV_OK) with a retained `struct file *` token in `*token_out`, 0x56
@@ -11698,6 +11748,13 @@ static void nv_rs_rmapi_drain_starts(int minor)
 {
     wait_event(nv_rs_rmapi_owner_wq,
                atomic_read(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users) == 0);
+}
+
+static void nv_rs_rmapi_release_minor(int minor)
+{
+    nv_rs_rmapi_lock_acquire();
+    nv_rs_rmapi_reserved_minors &= ~(1u << (unsigned int)minor);
+    mutex_unlock(&nv_rs_rmapi_lock);
 }
 
 /* Whether `node` still is the GPU sampled as `owner` and `generation`: its slot may have gone to
@@ -11942,7 +11999,7 @@ static int nv_rs_rmapi_query_device_intr(struct file *file, u8 *top, size_t size
     nv_rs_rmapi_lock_acquire();
     if (context->gpu < NV_RS_RMAPI_MAX_GPUS) {
         struct nv_rs_rmapi_gpu_node *node = &nv_rs_rmapi_gpu_nodes[context->gpu];
-        if (node->live && node->read32)
+        if (node->live && node->generation == context->generation && node->read32)
             (void)node->read32(node->cookie, 0x100, &intr);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
@@ -11965,7 +12022,8 @@ static int nv_rs_rmapi_set_numa_status(struct file *file, const u8 *top, size_t 
     if (st < 0 || st > 5)
         return -EINVAL;
     nv_rs_rmapi_lock_acquire();
-    if (context->gpu >= 0 && context->gpu < NV_RS_RMAPI_MAX_GPUS)
+    if (context->gpu >= 0 && context->gpu < NV_RS_RMAPI_MAX_GPUS &&
+        nv_rs_gpu_slot_is_live_gen((u32)context->gpu, context->generation))
         (void)nv_rs_gpu_slot_set_numa((u32)context->gpu, st);
     mutex_unlock(&nv_rs_rmapi_lock);
     return 0;
@@ -14733,8 +14791,11 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     };
     gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
     nv_rs_rmapi_lock_acquire();
+    gpu.reserved_minors = nv_rs_rmapi_reserved_minors;
     minor = nv_rs_rmapi_gpu_add(nv_rs_rmapi_state, &gpu);
-    if (minor >= NV_RS_RMAPI_MAX_GPUS || (minor >= 0 && nv_rs_rmapi_gpu_nodes[minor].live)) {
+    if (minor >= NV_RS_RMAPI_MAX_GPUS ||
+        (minor >= 0 && (nv_rs_rmapi_gpu_nodes[minor].live ||
+                        (nv_rs_rmapi_reserved_minors & (1u << (unsigned int)minor))))) {
         nv_rs_rmapi_gpu_rollback_add_locked(&gpu, gpu_id, desc->owner);
         minor = -ENOSPC;
     }
@@ -14840,11 +14901,14 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->owner = NULL;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->generation = nv_rs_gpu_slot_deactivate((u32)minor);
+        nv_rs_rmapi_reserved_minors |= 1u << (unsigned int)minor;
         nv_rs_rmapi_gpu_rollback_add_locked(&gpu, gpu_id, desc->owner);
         mutex_unlock(&nv_rs_rmapi_lock);
         /* A compat open could already have reserved a start. Drain it before
-         * probe returns, so no such start can outlive PCI's removal join. */
+         * releasing the minor or returning from probe, so no start or concurrent
+         * probe can overlap this slot. */
         nv_rs_rmapi_drain_starts(minor);
+        nv_rs_rmapi_release_minor(minor);
         if (dropped_wb_ho)
             nv_rs_wb_ho_note_gpu_change(dropped_gsp_gpu, -1);
         return result;
@@ -15140,6 +15204,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
     nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, domain, bus, slot);
     if (minor >= 0 && minor < NV_RS_RMAPI_MAX_GPUS && nv_rs_rmapi_gpu_nodes[minor].live) {
         unsigned long flags;
+        nv_rs_rmapi_reserved_minors |= 1u << (unsigned int)minor;
         spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
         nv_rs_rmapi_gpu_nodes[minor].live = false;
         dropped_wb_ho = nv_rs_wb_ho_take_gpu_node_locked(&nv_rs_rmapi_gpu_nodes[minor],
@@ -15162,8 +15227,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_gpu_nodes[minor].release = NULL;
         nv_rs_rmapi_gpu_nodes[minor].cookie = NULL;
 #ifdef CONFIG_PROC_FS
-        /* Taken with the lock: a replacement GPU may already own this minor by the time the
-         * proc entry goes away, so never read the slot back after dropping the lock. */
+        /* Taken under the lock; the minor also stays reserved until teardown ends. */
         caps_dir = nv_rs_rmapi_gpu_nodes[minor].caps_dir;
         nv_rs_rmapi_gpu_nodes[minor].caps_dir = NULL;
 #endif
@@ -15240,6 +15304,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         if (nv_rs_compat_gpu_registered && nv_rs_compat_class)
             device_destroy(nv_rs_compat_class, MKDEV(NV_RS_COMPAT_MAJOR, (unsigned int)minor));
         misc_deregister(&nv_rs_rmapi_gpu_nodes[minor].misc);
+        nv_rs_rmapi_release_minor(minor);
     }
     if (release)
         release(cookie);
@@ -16569,6 +16634,7 @@ void nv_rs_rmapi_node_exit(void)
                 nv_rs_rmapi_gpu_nodes[gpu].release = NULL;
             }
         }
+        nv_rs_rmapi_reserved_minors = 0;
     }
     nv_rs_proc_exit();
     nv_rs_rmapi_dyn_bar1_exit_drain();
