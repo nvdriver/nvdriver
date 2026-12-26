@@ -1967,6 +1967,10 @@ pub struct LiveEngine {
     /// Storm-guarded PGRAPH-only (`0x1000`) IRQ servicer (armed only when `live_pci_irq=1`).
     pub irq_servicer: StormGuardedServicer,
     pub irq_armed: bool,
+    /// Retains Pascal's replayable-fault (`PMC_BIT_HUB = 0x200`) restoration intent
+    /// across `mask_all` / bind / arm / refresh failures until restoration is verified
+    /// or teardown cancels it.
+    pascal_fault_intr_restore_pending: bool,
     pub irq_handle: *mut c_void,
     pub bound_irq_handle: *mut c_void,
     pub bound_irq_gen: u64,
@@ -2237,6 +2241,7 @@ impl LiveEngine {
             tracked_channels: KernelVec::new(),
             irq_servicer: StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH),
             irq_armed: false,
+            pascal_fault_intr_restore_pending: false,
             irq_handle: core::ptr::null_mut(),
             bound_irq_handle: core::ptr::null_mut(),
             bound_irq_gen: 0,
@@ -2578,12 +2583,14 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
             return;
         }
-        let restore_pascal_fault = self.pascal_replayable_fault_enabled();
+        let had_pascal_fault =
+            self.pascal_fault_intr_restore_pending || self.pascal_replayable_fault_enabled();
         if !self.disarm_pgraph_irq() {
             // SAFETY: `self.pci` is live while `self.active` holds.
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-16i32) as u32) };
             return;
         }
+        self.pascal_fault_intr_restore_pending = had_pascal_fault;
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         if !self.mask_all_pmc_irqs_or_note() {
             return;
@@ -2593,7 +2600,6 @@ impl LiveEngine {
             return;
         }
         let Some(irq_ctx) = self.live_irq_ctx() else {
-            self.restore_pascal_replayable_fault_if(restore_pascal_fault);
             return;
         };
         if let Some(batch) = follow_up {
@@ -2655,9 +2661,16 @@ impl LiveEngine {
                 if arm_err != 0 {
                     // SAFETY: `self.pci` is live while `self.active` holds.
                     unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, arm_err as u32) };
+                    let keep_pending = self.pascal_fault_intr_restore_pending;
                     let _ = self.disarm_pgraph_irq();
+                    // Keep HUB masked on arm failure while preserving restoration intent
+                    // for a subsequent retry once IRQ arming succeeds.
+                    self.pascal_fault_intr_restore_pending = keep_pending;
                 } else {
                     self.irq_armed = irq_ctx.armed.load(Ordering::Acquire);
+                    if self.irq_armed {
+                        let _ = self.restore_pascal_replayable_fault_if_pending();
+                    }
                 }
             } else {
                 if !already_bound {
@@ -2691,7 +2704,6 @@ impl LiveEngine {
             );
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
         }
-        self.restore_pascal_replayable_fault_if(restore_pascal_fault);
     }
 
     /// Returns `true` when this engine is Pascal and the replayable-fault route
@@ -2706,23 +2718,31 @@ impl LiveEngine {
         )
     }
 
-    /// Re-enables Pascal's replayable-fault route (`PMC_BIT_HUB = 0x200`) after a
-    /// `mask_all_pmc_irqs_or_note` sweep whenever it was enabled prior to masking
-    /// and a live cold IRQ owner is still published for `self.pci`.
-    fn restore_pascal_replayable_fault_if(&mut self, restore: bool) {
-        if !restore || self.pci.is_null() || pci_is_removed(self.pci) {
-            return;
+    /// Re-enables Pascal's replayable-fault route (`PMC_BIT_HUB = 0x200`) whenever
+    /// restoration intent is pending and a live cold IRQ owner is published for
+    /// `self.pci`. Clears `pascal_fault_intr_restore_pending` only once hardware
+    /// readback confirms `PMC_BIT_HUB` is set.
+    fn restore_pascal_replayable_fault_if_pending(&mut self) -> bool {
+        if !self.pascal_fault_intr_restore_pending {
+            return true;
+        }
+        if self.pci.is_null() || pci_is_removed(self.pci) {
+            return false;
         }
         if lookup_cold_irq_handle(self.pci).0.is_null() {
-            return;
+            return false;
         }
         let ok = self
             .pci_write32_checked(u64::from(PMC_INTR_EN_SET_0), PMC_BIT_HUB)
             .and_then(|()| self.pci_read32_checked(u64::from(PMC_INTR_EN_0)))
             .is_ok_and(|en| !is_pri_fault_word(en) && (en & PMC_BIT_HUB) == PMC_BIT_HUB);
-        if !ok {
+        if ok {
+            self.pascal_fault_intr_restore_pending = false;
+            true
+        } else {
             // SAFETY: `self.pci` is live while `self.active` holds.
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
+            false
         }
     }
 
@@ -2774,6 +2794,7 @@ impl LiveEngine {
         if quiesce_ok {
             register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
             clear_gr_reset_deferred(self.gpu_id);
+            self.pascal_fault_intr_restore_pending = false;
             if self.irq_armed
                 && !self.pci.is_null()
                 && !pci_is_removed(self.pci)
@@ -2805,12 +2826,15 @@ impl LiveEngine {
             self.irq_servicer = irq_ctx.load_servicer();
         }
         if only_if_stuck
+            && !self.pascal_fault_intr_restore_pending
             && self.irq_servicer.active_mask != 0
             && self.irq_servicer.stuck_mask == 0
         {
             return true;
         }
-        let restore_pascal_fault = self.pascal_replayable_fault_enabled();
+        if self.pascal_replayable_fault_enabled() {
+            self.pascal_fault_intr_restore_pending = true;
+        }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         if !self.mask_all_pmc_irqs_or_note() {
             return false;
@@ -2838,7 +2862,9 @@ impl LiveEngine {
             );
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
         }
-        self.restore_pascal_replayable_fault_if(restore_pascal_fault);
+        if !self.irq_handle.is_null() && !self.restore_pascal_replayable_fault_if_pending() {
+            return false;
+        }
         #[cfg(not(nv_rs_edu_guest))]
         reset_irq_refresh_retries(self.gpu_id);
         true
@@ -13833,6 +13859,7 @@ impl LiveEnginePool {
             if engine.irq_handle == owner {
                 register_live_irq_handle(engine.gpu_id, core::ptr::null_mut());
                 clear_gr_reset_deferred(engine.gpu_id);
+                engine.pascal_fault_intr_restore_pending = false;
                 engine.irq_handle = core::ptr::null_mut();
                 engine.irq_armed = false;
                 if let Some(irq_ctx) = engine.live_irq_ctx() {
@@ -29761,23 +29788,56 @@ mod tests {
             eng.pci = pci;
             eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
 
+            // Arm failure (`PMC_INTR_EN_SET_0` ignored): HUB must stay masked (not
+            // re-enabled on failed arm) while restoration intent is retained for retry.
+            // SAFETY: serialized by `lock_test_engine_pool`; `pci` is registered above.
+            unsafe { fixture_pmc_en_set_ignored(true) };
+            eng.arm_pgraph_irq();
+            assert!(!eng.irq_armed);
+            assert!(eng.irq_handle.is_null());
+            assert!(eng.pascal_fault_intr_restore_pending);
+            // SAFETY: reads effective `0x140` after failed arm and re-enables SET writes.
+            unsafe {
+                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
+                assert_eq!(effective, 0);
+                fixture_pmc_en_set_ignored(false);
+            }
+
+            // Retry arming once SET works: restores both `PFIFO | PGRAPH` and `PMC_BIT_HUB`
+            // and clears `pascal_fault_intr_restore_pending`.
             eng.arm_pgraph_irq();
             assert!(eng.irq_armed);
+            assert!(!eng.pascal_fault_intr_restore_pending);
             assert_eq!(eng.irq_handle, cold.raw_ptr());
             // SAFETY: reads effective `0x140` from the shared GSP register fixture.
             unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
             assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH | PMC_BIT_HUB);
 
-            // RC-recovery quiesce -> refresh -> rearm preserves `PMC_BIT_HUB` at every step.
+            // RC-recovery quiesce -> refresh failure (bank-1 verification failure after
+            // clearing bank 0) retains `pascal_fault_intr_restore_pending`, and a retry
+            // with `only_if_stuck = true` still runs and restores `PMC_BIT_HUB`.
             // SAFETY: `eng.irq_handle` is bound and live under `cold`.
             unsafe {
                 assert_eq!(nv_rs_irq_quiesce(eng.irq_handle), 0);
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
+                assert_eq!(effective, PMC_BIT_HUB);
+                // Force `0x144` readback non-zero via one-shot failure on `0x144` so
+                // `mask_all` clears `0x140` (wiping HUB) and then fails verification.
+                fixture_gsp_read_fails_once(0x144, -5);
             }
-            assert_eq!(effective, PMC_BIT_HUB);
             let mut batch = FatalFaultBatch::new(eng.gpu_id);
-            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
-            // SAFETY: reads effective `0x140` after `refresh_pgraph_irq_servicer`.
+            assert!(!eng.refresh_pgraph_irq_servicer(false, &mut batch));
+            assert!(eng.pascal_fault_intr_restore_pending);
+            // SAFETY: reads effective `0x140` after failed refresh (HUB wiped by `mask_all`).
+            unsafe {
+                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
+                assert_eq!(effective, 0);
+            }
+            // Retry with `only_if_stuck = true`: retained pending intent forces refresh and
+            // restores `PMC_BIT_HUB` alongside `PFIFO | PGRAPH`.
+            assert!(eng.refresh_pgraph_irq_servicer(true, &mut batch));
+            assert!(!eng.pascal_fault_intr_restore_pending);
+            // SAFETY: reads effective `0x140` after recovered refresh and re-arm.
             unsafe {
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
                 assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH | PMC_BIT_HUB);
@@ -29786,9 +29846,10 @@ mod tests {
             }
             assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH | PMC_BIT_HUB);
 
-            // Teardown disarms all PMC sources cleanly (`0x140 == 0`).
+            // Teardown disarms all PMC sources cleanly (`0x140 == 0`) and cancels intent.
             assert!(eng.disarm_pgraph_irq());
             assert!(!eng.irq_armed);
+            assert!(!eng.pascal_fault_intr_restore_pending);
             assert!(eng.irq_handle.is_null());
             assert!(lookup_live_irq_handle(eng.gpu_id).is_null());
             // SAFETY: reads effective `0x140` after teardown disarm.
