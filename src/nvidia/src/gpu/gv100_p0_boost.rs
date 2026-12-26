@@ -740,6 +740,12 @@ impl SavedP0State {
             }
         }
     }
+
+    fn record_thermal_tier(&mut self, next_tier: ThermalTier, allow_cooler: bool) {
+        if allow_cooler || next_tier.max_gpc_ndiv() < self.tier.max_gpc_ndiv() {
+            self.tier = next_tier;
+        }
+    }
 }
 
 /// Reads the live GV100 GPC NAFLL requested NDIV (`SW_FREQ_REQ[12:4]`), returning `None`
@@ -1417,22 +1423,11 @@ pub fn thermal_tick_gv100_p0_on_rail<R: RegisterIo, D: FnMut(u32)>(
     held
 }
 
-/// 1 Hz dynamic thermal guard: reads on-die temperature from GV100 TSENSE
-/// (`0x20460`, matching stock `_nv059303rm`/`_nv059099rm`) with `0x20400` fallback
-/// via `NvTemp::from_control_sensors`, and smoothly adjusts GPC NAFLL & VID0
-/// voltage with hysteresis.
-///
-/// When neither sensor returns a valid sample (e.g. `0x20460` bits `[30:29] == 0`
-/// and `0x20400` is `0`, `> 125`, or a PRI/bus error), returns `None` without
-/// modifying `state.tier`, clocks, or voltage (#1469).
-///
-/// Returns `Some((temp_c, new_gpc_khz))` only when a tier transition occurs.
-#[inline(never)]
-fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
+/// Reads GV100 temperature sensors and computes `(temp_c, next_tier)` with hysteresis.
+fn read_gv100_thermal_tier<R: RegisterIo>(
     regs: &mut R,
-    state: &mut SavedP0State,
-    mut delay_us: D,
-) -> Option<(u32, u32)> {
+    cur_tier: ThermalTier,
+) -> Option<(u32, ThermalTier)> {
     let tsense = rd(
         regs,
         super::thermal_power::NV_THERM_TEMP1_SENSOR_TSENSE_BASE,
@@ -1444,7 +1439,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         return None;
     }
     let temp_c = whole_c as u32;
-    let next_tier = match state.tier {
+    let next_tier = match cur_tier {
         ThermalTier::Full => {
             if temp_c >= TEMP_HOT_ENTER_C {
                 ThermalTier::Hot
@@ -1473,6 +1468,43 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
             }
         }
     };
+    Some((temp_c, next_tier))
+}
+
+/// Samples GV100 temperature and updates `state.tier` without touching clocks or voltage.
+/// When `allow_cooler` is `false`, only a hotter tier is latched so an Active board
+/// leaves cooler recovery to [`thermal_tick_gv100_p0`].
+#[inline(never)]
+pub fn sample_gv100_thermal_tier<R: RegisterIo>(
+    regs: &mut R,
+    state: &mut SavedP0State,
+    allow_cooler: bool,
+) -> ThermalTier {
+    if let Some((_, next_tier)) = read_gv100_thermal_tier(regs, state.tier) {
+        state.record_thermal_tier(next_tier, allow_cooler);
+    }
+    state.tier
+}
+
+/// 1 Hz dynamic thermal guard: reads on-die temperature from GV100 TSENSE
+/// (`0x20460`, matching stock `_nv059303rm`/`_nv059099rm`) with `0x20400` fallback
+/// via `NvTemp::from_control_sensors`, and smoothly adjusts GPC NAFLL & VID0
+/// voltage with hysteresis.
+///
+/// When neither sensor returns a valid sample (e.g. `0x20460` bits `[30:29] == 0`
+/// and `0x20400` is `0`, `> 125`, or a PRI/bus error), returns `None` without
+/// modifying `state.tier`, clocks, or voltage (#1469).
+///
+/// Returns `Some((temp_c, new_gpc_khz))` only when a tier transition occurs.
+#[inline(never)]
+fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
+    regs: &mut R,
+    state: &mut SavedP0State,
+    mut delay_us: D,
+) -> Option<(u32, u32)> {
+    let (temp_c, next_tier) = read_gv100_thermal_tier(regs, state.tier)?;
+    let tier_changed = next_tier != state.tier;
+    state.record_thermal_tier(next_tier, false);
     let next_ndiv = state.max_gpc_ndiv.min(next_tier.max_gpc_ndiv());
     let next_duty = vid_duty_for_ndiv(next_ndiv);
     let volt_synced = state.cur_vid_duty != VID_DUTY_UNKNOWN && state.cur_vid_duty == next_duty;
@@ -1482,7 +1514,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         let pending = &mut state.fabric_pending;
         let _ = ramp_gpc_with_fabric(regs, next_ndiv, next_ndiv, pending, &mut delay_us);
     }
-    if next_tier == state.tier && state.cur_gpc_ndiv == next_ndiv && volt_synced {
+    if !tier_changed && state.cur_gpc_ndiv == next_ndiv && volt_synced {
         return None;
     }
     if next_ndiv > state.cur_gpc_ndiv {
@@ -1570,7 +1602,7 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
                 state.cur_vid_duty = VID_DUTY_UNKNOWN;
             }
         }
-        if next_tier == state.tier {
+        if !tier_changed {
             return None;
         }
     }
@@ -3079,7 +3111,8 @@ pub(crate) mod tests {
         gpu3.regs
             .insert(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, 0xbad0_0001);
         assert_eq!(thermal_tick_gv100_p0(&mut gpu3, &mut saved, |_| {}), None);
-        assert_eq!(saved.tier, ThermalTier::Full);
+        // The hotter tier holds immediately so other paths cannot ramp back up, while voltage stays up.
+        assert_eq!(saved.tier, ThermalTier::Hot);
         assert_eq!(saved.cur_gpc_ndiv, DEFAULT_P0_GPC_NDIV);
         assert_eq!(saved.cur_vid_duty, duty_before);
         assert_eq!(rd(&mut gpu3, VID0_PWM_1), pwm1_before);
@@ -5225,5 +5258,55 @@ pub(crate) mod tests {
             P0BoostStatus::Boosted { .. }
         ));
         assert_eq!(requested(&mut low.0), p0_targets(172, 124).map(u32::from));
+    }
+
+    #[test]
+    fn partial_thermal_downstep_latches_hot_tier_and_sample_respects_direction() {
+        struct FailAt(MockGv100, Option<u32>);
+        impl RegisterIo for FailAt {
+            fn read32(&mut self, o: u32) -> Result<u32, NvStatus> {
+                let gpc = NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ;
+                if o == gpc && self.1 == Some((self.0.regs[&gpc] >> 4) & 0x1ff) {
+                    self.1 = None;
+                    return Ok(0xbad0_0001);
+                }
+                self.0.read32(o)
+            }
+            fn write32(&mut self, o: u32, v: u32) -> Result<(), NvStatus> {
+                self.0.write32(o, v)
+            }
+        }
+        let mut gpu = FailAt(MockGv100::new(BOOT0_GV100), Some(174));
+        let P0BoostStatus::Boosted { mut saved, .. } = boost_gv100_p0(&mut gpu, 190, |_| {}) else {
+            panic!("expected boost");
+        };
+        gpu.0.regs.insert(THERM_TEMP_C, 82);
+        assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_none());
+        assert_eq!((saved.tier, saved.cur_gpc_ndiv), (ThermalTier::Hot, 174));
+        assert_eq!(rd(&mut gpu.0, VID0_PWM_1) & 0xff, vid_duty_for_ndiv(190));
+        assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_some());
+        assert_eq!(saved.cur_gpc_ndiv, 160);
+        assert_eq!(rd(&mut gpu.0, VID0_PWM_1) & 0xff, vid_duty_for_ndiv(160));
+        gpu.0.regs.insert(THERM_TEMP_C, 50);
+        assert_eq!(
+            sample_gv100_thermal_tier(&mut gpu.0, &mut saved, false),
+            ThermalTier::Hot
+        );
+        // Cooled down, but the step up fails halfway: still Hot until the clock has followed.
+        gpu.1 = Some(176);
+        assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_none());
+        assert_eq!((gpu.1, saved.tier), (None, ThermalTier::Hot));
+        assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_some());
+        assert_eq!((saved.tier, saved.cur_gpc_ndiv), (ThermalTier::Full, 190));
+        saved.tier = ThermalTier::Hot;
+        assert_eq!(
+            sample_gv100_thermal_tier(&mut gpu.0, &mut saved, true),
+            ThermalTier::Full
+        );
+        gpu.0.regs.insert(THERM_TEMP_C, 82);
+        assert_eq!(
+            sample_gv100_thermal_tier(&mut gpu.0, &mut saved, false),
+            ThermalTier::Hot
+        );
     }
 }

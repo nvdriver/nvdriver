@@ -31,7 +31,7 @@ use nv_rs_core::rmapi::client::UserWrites;
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::rmapi::gpu;
 use nv_rs_core::rmapi::gpu::{GpuFacts, PciBars};
-use nv_rs_core::rmapi::memory::{os_desc_prepin, OsDescPin};
+use nv_rs_core::rmapi::memory::{os_desc_prepin_ioctl, OsDescPin};
 use nv_rs_core::rmapi::node::{self, Call, ControlNode, FileRole, Step, ATTACH_REGISTERS};
 use nv_rs_core::rmapi::server::Caller;
 use nv_rs_core::rmapi::system::{Gpu, ESC_CHECK_VERSION_STR};
@@ -4428,6 +4428,7 @@ unsafe fn refresh_flash_inforom(
     if !facts.is_gv100() {
         return;
     }
+    facts.vbios_tesla_clocks = None;
     facts.gp100_inforom = None;
     facts.ecc_modes = None;
     let Some(function) = function else {
@@ -6776,6 +6777,7 @@ unsafe fn finish_runtime_activation(
                 nv_rs_core::rmapi::nvml_ctrl::ThermalEventRegs::read_with(try_rd);
             refresh_live_pcie_link_caps(f, pci);
             refresh_flash_inforom(f, gpu_id, function, try_rd);
+            inforom::activate_tesla_clocks(f, gpu_id, function, try_rd);
             refresh_ecc_modes(f, ecc_report_disabled(), try_rd);
             // GR is loaded by now, so its FECS register can be read (plain read, no retry).
             // `disable_ecc=1` leaves the units unknown: stored bit 0 of `0x9a050c` decides (stock divergence SD-113).
@@ -7579,6 +7581,7 @@ pub(crate) unsafe fn update_live_telemetry(
         let mclk = (mclk_state == nv_rs_core::gpu::telemetry_validity::State::Valid)
             .then_some(f.live_mclk_khz);
         let (mem_pct, gpu_pct) = (f.live_mem_util_pct, f.live_gpu_util_pct);
+        let video_util = f.live_video_util;
         let now = nv_rs_core::rmapi::providers::tmr::time_ns(|reg| {
             let mut v = 0;
             (nv_rs_pci_read32(pci, u64::from(reg), &mut v) == 0).then_some(v)
@@ -7590,7 +7593,7 @@ pub(crate) unsafe fn update_live_telemetry(
             log.note(gpc_khz, mclk_khz, || now);
         }
         if let (Some(now), Some(log)) = (now, node.gpus.util_log_mut(gpu_id)) {
-            log.note(mem_pct, gpu_pct, now);
+            log.note(mem_pct, gpu_pct, video_util, now);
         }
         drop(node_guard);
         #[cfg(not(test))]
@@ -7676,6 +7679,7 @@ fn the_clock_log_takes_only_changed_clocks_that_were_read() {
 #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
+    use nv_rs_core::gpu::pmu_pmgr::{HwUtil, VideoUtil};
     use nv_rs_core::le::idx;
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut core::ffi::c_void;
@@ -7731,6 +7735,29 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
             let (fb, gr) = (idx::u32(&reply, at + 8), idx::u32(&reply, at + 136));
             assert_eq!((idx::u64(&reply, at), fb, gr), sample);
         }
+        let gv100 = add_test_gpu(node, 6, 0x1db5, 0x1400_00a1);
+        nv_rs_test_pci_gpu_id_set(gv100);
+        fixture_mmio_set(0x9400, 0x5000_0000);
+        fixture_mmio_set(0x13_2a58, (172 << 4) | 0xc);
+        let sample = HwUtil {
+            gpu_pct: 42,
+            mem_pct: 7,
+            video: VideoUtil { encoder: Some(9), decoder: Some(19) },
+        };
+        update_live_telemetry(pci, 850_000, Some(sample), None, None, true);
+        let log = (*node).gpus.util_log(gv100).unwrap();
+        assert_eq!(log.reply(&mut reply).0, 0);
+        assert_eq!(idx::u32(&reply, 12), 776);
+        assert_eq!(idx::u64(&reply, 16), 0x7_5000_0000);
+        let shares = std::array::from_fn(|i| idx::u32(&reply, 24 + i * 128));
+        assert_eq!(shares, [700, 4200, 900, 1900, 0, 0]);
+        let mut clocks = [0u8; 4808];
+        let log = (*node).gpus.clock_log(gv100).unwrap();
+        assert_eq!(log.reply(1, 1, &mut clocks).0, 0);
+        assert_eq!(idx::u64(&clocks, 8), 0x7_5000_0000);
+        assert_eq!(idx::u32(&clocks, 8 + 0x10), 1_290_000);
+        assert_eq!(idx::u32(&clocks, 8 + 0x24), 850_000);
+
         nv_rs_test_link_caps_arm(false);
         nv_rs_test_pci_gpu_id_set(u32::MAX);
         fixture_mmio_disable();
@@ -13860,13 +13887,15 @@ pub unsafe extern "C" fn nv_rs_rmapi_os_desc_request(
     escape: u32,
     top: *const u8,
     len: usize,
+    control_node: bool,
     out: *mut OsDescPin,
 ) -> bool {
     if top.is_null() || out.is_null() {
         return false;
     }
     unsafe {
-        let Some(request) = os_desc_prepin(escape, slice::from_raw_parts(top, len)) else {
+        let top = slice::from_raw_parts(top, len);
+        let Some(request) = os_desc_prepin_ioctl(escape, top, control_node) else {
             return false;
         };
         out.write(OsDescPin {
@@ -15182,6 +15211,47 @@ fn refuse_modeset_reserved_handle(node: &Node, escape: u32, top: &mut [u8]) -> b
     node.refuse_forward_onto_reservation(escape, top, 0x9010)
 }
 
+#[cfg(not(nv_rs_edu_guest))]
+fn refuse_gsp_userpages_map_dma(node: &Node, owner: u64, escape: u32, top: &mut [u8]) -> bool {
+    if escape != 0x57 || top.len() < 60 {
+        return false;
+    }
+    let h_client = nv_rs_core::le::idx::u32(top, 0);
+    let h_mem = nv_rs_core::le::idx::u32(top, 12);
+    if let Some(m) = node.classes.memory.find(h_client, h_mem) {
+        if node.server.client_owner(h_client) == Some(owner)
+            && matches!(
+                m.backing,
+                nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+            )
+            && crate::gsp_bringup::has_session_for(m.gpu)
+        {
+            nv_rs_core::le::idx::put_u32(top, 0x38, 0x56);
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn is_local_userpages_mem_free(node: &Node, escape: u32, top: &[u8]) -> bool {
+    escape == 0x29
+        && top.len() >= 12
+        && node
+            .classes
+            .memory
+            .find(
+                nv_rs_core::le::idx::u32(top, 0),
+                nv_rs_core::le::idx::u32(top, 8),
+            )
+            .is_some_and(|m| {
+                matches!(
+                    m.backing,
+                    nv_rs_core::rmapi::memory::Backing::UserPages { .. }
+                )
+            })
+}
+
 /// Frees a [`reserve_modeset_object`] reservation from the RM namespace (no GSP-RM side).
 /// Caller holds `nv_rs_rmapi_lock`.
 pub(crate) unsafe fn release_modeset_object(client: u32, handle: u32) -> u32 {
@@ -15502,37 +15572,10 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
                     return;
                 }
             }
-            if escape == 0x57 && top.len() >= 60 {
-                let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
-                let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
-                if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
-                    if (&*node).server.client_owner(h_client) == Some(MODESET_OWNER)
-                        && matches!(
-                            m.backing,
-                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
-                        )
-                        && crate::gsp_bringup::has_session_for(m.gpu)
-                    {
-                        top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
-                        return;
-                    }
-                }
+            if refuse_gsp_userpages_map_dma(&*node, MODESET_OWNER, escape, top) {
+                return;
             }
-            let local_mem_free = escape == 0x29
-                && top.len() >= 12
-                && (&*node)
-                    .classes
-                    .memory
-                    .find(
-                        u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
-                        u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
-                    )
-                    .is_some_and(|m| {
-                        matches!(
-                            m.backing,
-                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
-                        )
-                    });
+            let local_mem_free = is_local_userpages_mem_free(&*node, escape, top);
             let host_watchdog_ctrl = escape == 0x2a
                 && top.len() >= 12
                 && crate::gsp_route::is_host_watchdog_control(nv_rs_core::le::idx::u32(top, 8));
@@ -16126,37 +16169,10 @@ unsafe fn execute(
             // Turing–Blackwell live GSP-RM RPC forwarding (`ALLOC`/`CONTROL`/`FREE`/`DUP_OBJECT`/`MAP_MEMORY_DMA`),
             // routed strictly per-GPU so mixed Pre-GSP (GV100) + GSP-RM (Turing–Blackwell) hosts
             // never misroute Pre-GSP escapes into a GSP-RM session (#127).
-            if escape == 0x57 && top.len() >= 60 {
-                let h_client = u32::from_le_bytes([top[0], top[1], top[2], top[3]]);
-                let h_mem = u32::from_le_bytes([top[12], top[13], top[14], top[15]]);
-                if let Some(m) = (&*node).classes.memory.find(h_client, h_mem) {
-                    if (&*node).server.client_owner(h_client) == Some(owner)
-                        && matches!(
-                            m.backing,
-                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
-                        )
-                        && crate::gsp_bringup::has_session_for(m.gpu)
-                    {
-                        top[0x38..0x3c].copy_from_slice(&0x56u32.to_le_bytes());
-                        return 0;
-                    }
-                }
+            if refuse_gsp_userpages_map_dma(&*node, owner, escape, top) {
+                return 0;
             }
-            let local_mem_free = escape == 0x29
-                && top.len() >= 12
-                && (&*node)
-                    .classes
-                    .memory
-                    .find(
-                        u32::from_le_bytes([top[0], top[1], top[2], top[3]]),
-                        u32::from_le_bytes([top[8], top[9], top[10], top[11]]),
-                    )
-                    .is_some_and(|m| {
-                        matches!(
-                            m.backing,
-                            nv_rs_core::rmapi::memory::Backing::UserPages { .. }
-                        )
-                    });
+            let local_mem_free = is_local_userpages_mem_free(&*node, escape, top);
             let host_watchdog_ctrl = escape == 0x2a
                 && top.len() >= 12
                 && crate::gsp_route::is_host_watchdog_control(nv_rs_core::le::idx::u32(top, 8));

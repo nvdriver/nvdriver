@@ -33,21 +33,11 @@ const INDEX_VIDEO_MEMORY_USAGE: u32 = 0;
 const PARTITION_INVALID: u32 = u32::MAX;
 
 fn get(buf: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes([
-        buf[offset],
-        buf[offset + 1],
-        buf[offset + 2],
-        buf[offset + 3],
-    ])
+    crate::le::idx::u32(buf, offset)
 }
 
 fn put(buf: &mut [u8], offset: usize, value: u32) {
-    let bytes = value.to_le_bytes();
-    let mut i = 0;
-    while i < 4 {
-        buf[offset + i] = bytes[i];
-        i += 1;
-    }
+    crate::le::idx::put_u32(buf, offset, value);
 }
 
 fn get64(buf: &[u8], offset: usize) -> u64 {

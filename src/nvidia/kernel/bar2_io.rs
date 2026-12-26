@@ -13,6 +13,10 @@ unsafe extern "C" {
 /// One 32-bit read at `offset` in BAR2.
 pub(crate) fn read32(pci: *mut c_void, offset: u32) -> Result<u32, NvStatus> {
     let mut value = 0;
+    // SAFETY: Crate callers pass a valid `nv_rs_pci` token (or null, which
+    // `nv_rs_pci_bar2_read32` rejects with `-EINVAL`), `&mut value` is a valid
+    // aligned stack `u32`, and the C helper validates alignment and BAR2 bounds
+    // under `p->access`.
     match unsafe { nv_rs_pci_bar2_read32(pci, u64::from(offset), &mut value) } {
         0 => Ok(value),
         _ => Err(NvStatus(0xffff)),
@@ -21,6 +25,9 @@ pub(crate) fn read32(pci: *mut c_void, offset: u32) -> Result<u32, NvStatus> {
 
 /// One 32-bit write at `offset` in BAR2.
 pub(crate) fn write32(pci: *mut c_void, offset: u32, value: u32) -> Result<(), NvStatus> {
+    // SAFETY: Crate callers pass a valid `nv_rs_pci` token (or null, which
+    // `nv_rs_pci_bar2_write32` rejects with `-EINVAL`), and the C helper
+    // validates 4-byte alignment and BAR2 bounds under `p->access`.
     match unsafe { nv_rs_pci_bar2_write32(pci, u64::from(offset), value) } {
         0 => Ok(()),
         _ => Err(NvStatus(0xffff)),
@@ -41,15 +48,14 @@ pub(crate) fn store_bytes(
         let at = offset + done as u32;
         let lead = (at & 3) as usize;
         let take = (4 - lead).min(count - done);
-        let mut word = if take == 4 {
-            [0; 4]
-        } else {
-            read32(pci, at & !3)?.to_le_bytes()
-        };
+        let mut word = [0u8; 4];
+        if take != 4 {
+            nv_rs_core::le::idx::put_u32(&mut word, 0, read32(pci, at & !3)?);
+        }
         for index in 0..take {
             word[lead + index] = byte(done + index);
         }
-        write32(pci, at & !3, u32::from_le_bytes(word))?;
+        write32(pci, at & !3, nv_rs_core::le::idx::u32(&word, 0))?;
         done += take;
     }
     Ok(())
@@ -62,7 +68,8 @@ pub(crate) fn load_bytes(pci: *mut c_void, offset: u32, bytes: &mut [u8]) -> Res
         let at = offset + done as u32;
         let lead = (at & 3) as usize;
         let take = (4 - lead).min(bytes.len() - done);
-        let word = read32(pci, at & !3)?.to_le_bytes();
+        let mut word = [0u8; 4];
+        nv_rs_core::le::idx::put_u32(&mut word, 0, read32(pci, at & !3)?);
         for index in 0..take {
             bytes[done + index] = word[lead + index];
         }

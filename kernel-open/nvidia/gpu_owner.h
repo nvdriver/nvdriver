@@ -124,7 +124,7 @@ bool nv_rs_ri_inforom(void);
 u32 nv_rs_vram_limit_mb(void);
 u32 nv_rs_v100_internal_vram_mb(void);
 void nv_rs_p0_boost_log(u32 gpc_from_khz, u32 gpc_to_khz, u32 xbar_to_khz);
-void nv_rs_power_floor_log(u32 gpu_id, u32 floor_khz, bool held);
+void nv_rs_power_floor_log(u32 gpu_id, u32 floor_khz, bool held, bool input_limits_unknown);
 void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_ndiv, u32 applied_khz);
 void nv_rs_p0_gpc_lowered_log(u32 gpu_id, u32 reason, u32 asked_min_khz, u32 asked_max_khz, u32 used_khz,
                               u32 needed_khz, u32 limit_uv, u32 highest_khz);

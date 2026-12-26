@@ -2408,15 +2408,16 @@ fn pwr_policy_tgp_limits_parses_stock_v100_pcie_and_rejects_invalid() {
 
 #[test]
 fn pwr_policy_input_limits_take_rows_by_class_and_channel() {
-    // (byte 0, channel, min, rated, max) in W. The first rows are no limit on an input.
-    let parse = |rows: &[(u8, u8, u32, u32, u32)]| {
+    // (bytes 16 and 0, channel, min, rated, max) in W. The first rows are no limit on an input.
+    let parse = |rows: &[(u16, u8, u32, u32, u32)]| {
         let mut rom = rom_with_p(0x80);
         rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x100u32.to_le_bytes());
         rom[0x100..0x104].copy_from_slice(&[0x30, 39, 54, rows.len() as u8]);
         for (&(ty, channel, min, rated, max), row) in
             rows.iter().zip(rom[0x127..].as_chunks_mut::<54>().0)
         {
-            row[..2].copy_from_slice(&[ty, channel]);
+            row[..2].copy_from_slice(&[ty as u8, channel]);
+            row[16] = (ty >> 8) as u8;
             for (watts, field) in [min, rated, max]
                 .into_iter()
                 .zip(row[2..14].as_chunks_mut::<4>().0)
@@ -2449,17 +2450,19 @@ fn pwr_policy_input_limits_take_rows_by_class_and_channel() {
         (4, 6, 1, 240, 240),
     ]);
     assert_eq!(tesla, [(3, 66_000), (6, 240_000)]);
-    // Another order and channel, with a flag in byte 0 that does not matter here.
-    assert_eq!(parse(&[(0x24, 5, 1, 150, 150), total]), [(5, 150_000)]);
+    // Another order and channel, with flags in bytes 0 and 16 that do not matter here.
+    assert_eq!(parse(&[(0xfe24, 5, 1, 150, 150), total]), [(5, 150_000)]);
     assert_eq!(parse(&[]), []);
     assert_eq!(parse(&[none, total]), []);
     assert_eq!(parse(&[input0; 5]).len(), 4);
-    // Broken rows do not take a good one with them: 0, out of order, too low, limits in mA.
+    // Rows that do not count do not take a good one with them: 0, out of order, too low, limits in
+    // mA, no limit requested.
     for bad in [
         (4, 6, 0, 0, 0),
         (4, 6, 1, 175, 100),
         (4, 6, 1, 24, 175),
         (0x14, 6, 1, 175, 175),
+        (0x104, 6, 1, 175, 175),
     ] {
         assert_eq!(parse(&[bad, input0]), [(3, 66_000)], "{bad:?}");
     }
@@ -2471,17 +2474,17 @@ fn pwr_policy_input_limits_take_rows_by_class_and_channel() {
     rom[0x40 + 0x2c..0x40 + 0x30].copy_from_slice(&0x3c0u32.to_le_bytes());
     rom[0x3c0..0x3c4].copy_from_slice(&[0x30, 39, 14, 20]);
     rom[0x3e7..0x3f5].copy_from_slice(&[4, 3, 1, 0, 0, 0, 0xd0, 1, 1, 0, 0xd0, 1, 1, 0]);
-    assert_eq!(
-        limits(&rom)[..2],
-        [
-            PwrInputLimit {
-                channel: 3,
-                limit_mw: 66_000,
-                sampled: false,
-            },
-            Default::default()
-        ]
-    );
+    // Byte 16 of a row of 17 bytes is its last. After a shorter row it belongs to the next one.
+    rom[0x3f7] = 1;
+    for (es, channel, limit_mw) in [(14, 3, 66_000), (16, 3, 66_000), (17, 0, 0)] {
+        rom[0x3c2] = es;
+        let first = PwrInputLimit {
+            channel,
+            limit_mw,
+            sampled: false,
+        };
+        assert_eq!(limits(&rom)[..2], [first, Default::default()], "{es}");
+    }
 }
 
 /// The poll mask of these eleven channels is 0xff: channel 10 always reads 0, and there is no channel 12.

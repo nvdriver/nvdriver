@@ -6698,6 +6698,7 @@ fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
     let obj_2d = 0x5c00_0061;
     let obj_comp = 0x5c00_0062;
     let obj_bad = 0x5c00_0063;
+    let obj_i2m = 0x5c00_0064;
     assert_eq!(world.alloc(CH0, obj_3d, channel::CLASS_3D_VOLTA, &[]).0, 0);
     assert_eq!(world.alloc(CH0, obj_2d, channel::CLASS_TWOD, &[]).0, 0);
     assert_eq!(
@@ -6706,6 +6707,8 @@ fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
             .0,
         0
     );
+    // KEPLER_INLINE_TO_MEMORY_B: a graphics object like 0x902d, with the same context set-up.
+    assert_eq!(world.alloc(CH0, obj_i2m, 0xa140, &[]).0, 0);
     assert_eq!(
         world.alloc(CH0, obj_bad, 0xc097, &[]).0,
         status::NOT_SUPPORTED.0
@@ -6718,8 +6721,9 @@ fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
         .filter(|s| s.starts_with("gr-alloc "))
         .map(|s| s.ends_with("first=1"))
         .collect();
-    assert_eq!(gr_allocs, vec![true, false, false]);
+    assert_eq!(gr_allocs, vec![true, false, false, false]);
 
+    assert_eq!(world.free(obj_i2m), 0);
     assert_eq!(world.free(obj_3d), 0);
     assert_eq!(world.free(obj_2d), 0);
     assert_eq!(world.free(obj_comp), 0);
@@ -6730,7 +6734,7 @@ fn gv11b_3d_and_twod_gr_classes_share_group_lifecycle() {
         .filter(|s| s.starts_with("gr-free "))
         .map(|s| s.ends_with("last=1"))
         .collect();
-    assert_eq!(gr_frees, vec![false, false, true]);
+    assert_eq!(gr_frees, vec![false, false, false, true]);
 
     assert_eq!(world.free(CH1), 0);
     assert_eq!(world.free(CH0), 0);

@@ -217,11 +217,11 @@ impl Default for Scratch {
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(bytes, offset)
 }
 
 fn quad(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+    crate::le::idx::u64(bytes, offset)
 }
 
 /// Everything one `device_create` works on.
@@ -309,7 +309,8 @@ impl<A: RmApi, O: Objects> Work<'_, A, O> {
         let Some(index) = rm_device.subdevices.iter().position(Option::is_none) else {
             return Err(Unavailable("more RM subdevices than NV_MAX_SUBDEVICES"));
         };
-        let mut params = device.subdevice_instance.to_le_bytes();
+        let mut params = [0u8; 4];
+        crate::le::idx::put_u32(&mut params, 0, device.subdevice_instance);
         device.subhandle = 0;
         let result = self.api.alloc(
             device.session.handle,

@@ -161,7 +161,7 @@ pub fn finish_selected<
     state.fd8 = 0;
     state.field_1254 = 1;
     state.field_1258 = 0;
-    state.bytes_12a0.fill(0);
+    crate::le::idx::zero(&mut state.bytes_12a0);
     let mut result = Outcome {
         status: NvStatus::OK,
         parse_status,

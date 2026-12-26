@@ -430,7 +430,7 @@ impl Default for Scratch {
 }
 
 fn word(bytes: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(bytes, offset)
 }
 
 /// UVM link types (`UVM_LINK_TYPE_*`).
@@ -490,8 +490,7 @@ struct Link {
 /// +0 or in the 64-bit word at +0x10, convertLinkMasksToBitVector `_nv021659rm`),
 /// connected (+0x38) and not looped back (+0x39).
 fn usable_links(status: &[u8; NVLINK_STATUS_SIZE]) -> impl Iterator<Item = Link> + '_ {
-    let enabled =
-        u64::from(word(status, 0)) | u64::from_le_bytes(status[0x10..0x18].try_into().unwrap());
+    let enabled = u64::from(word(status, 0)) | crate::le::idx::u64(status, 0x10);
     (0..64usize).filter_map(move |index| {
         let entry = &status[0x20 + 0xd0 * index..0x20 + 0xd0 * (index + 1)];
         if enabled >> index & 1 == 0 || entry[0x38] == 0 || entry[0x39] != 0 {
@@ -500,7 +499,7 @@ fn usable_links(status: &[u8; NVLINK_STATUS_SIZE]) -> impl Iterator<Item = Link>
         Some(Link {
             version: u32::from(entry[0xf]),
             rate: word(entry, 0x24),
-            remote: u64::from_le_bytes(entry[0x78..0x80].try_into().unwrap()),
+            remote: crate::le::idx::u64(entry, 0x78),
         })
     })
 }
@@ -763,7 +762,8 @@ fn gpu_info_body(
     out.put8(info::CONF_COMPUTING_ENABLED, 0);
     out.put8(info::KEY_ROTATION_ENABLED, 0);
     let mut conf_compute = 0;
-    let mut owner = client.to_le_bytes();
+    let mut owner = [0u8; 4];
+    crate::le::idx::put_u32(&mut owner, 0, client);
     let result = api.alloc(
         client,
         client,

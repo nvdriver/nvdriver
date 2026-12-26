@@ -191,7 +191,7 @@ pub(super) unsafe fn gp100_inforom_release_slot(gpu_id: u32, slot: usize) {
     }
 }
 
-/// Reads the Tesla P40 and P4 VBIOS clock tables into the slot shared with this registration's
+/// Reads the Tesla P40 and P4 or GV100 VBIOS clock tables into the slot shared with this registration's
 /// InfoROM, and publishes them. After a failed read nothing is published, also when an earlier
 /// activation had published the clocks, and the slot is released unless it holds this card's
 /// InfoROM record.
@@ -207,7 +207,7 @@ pub(super) unsafe fn activate_tesla_clocks(
     try_rd: impl FnMut(u64) -> Option<u32>,
 ) {
     facts.vbios_tesla_clocks = None;
-    if !facts.has_tesla_clocks() {
+    if !facts.has_tesla_clocks() && !facts.is_gv100() {
         return;
     }
     let Some(function) = function else {

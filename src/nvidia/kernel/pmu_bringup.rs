@@ -172,7 +172,7 @@ unsafe extern "C" {
         highest_khz: u32,
     );
     fn nv_rs_p0_gpc_no_curve_log(gpu_id: u32, reason: u32);
-    fn nv_rs_power_floor_log(gpu_id: u32, floor_khz: u32, held: bool);
+    fn nv_rs_power_floor_log(gpu_id: u32, floor_khz: u32, held: bool, input_limits_unknown: bool);
     fn nv_rs_volt_scale_log(
         gpu_id: u32,
         load_st: u32,
@@ -637,6 +637,9 @@ struct Persist {
     /// The VBIOS limits of single power inputs, from `publish_vbios_limits_and_vf`.
     #[cfg(not(nv_rs_edu_guest))]
     input_limits: gv100_pmu_tables::PwrInputLimits,
+    /// The runtime could not read the VBIOS tables (stock divergence SD-186).
+    #[cfg(not(nv_rs_edu_guest))]
+    input_limits_unknown: bool,
     /// The power (mW) of the inputs in `input_limits`, from the last `pmu_power_record`.
     #[cfg(not(nv_rs_edu_guest))]
     input_power_mw: [u32; 4],
@@ -715,6 +718,7 @@ impl Persist {
                 (&raw mut (*place).replies_clean).write(false);
                 (&raw mut (*place).power_pacing).write(Default::default());
                 (&raw mut (*place).input_limits).write(Default::default());
+                (&raw mut (*place).input_limits_unknown).write(true);
                 (&raw mut (*place).input_power_mw).write([0; 4]);
                 (&raw mut (*place).input_limit_logged).write(false);
                 (&raw mut (*place).card_rail).write(CardRequest::NONE);
@@ -4025,10 +4029,35 @@ fn run_runtime_engines(
                                     // The parameter or a clock lock may ask for more than the cap
                                     // allows (SD-186). A cap that falls between two of these
                                     // one-second steps counts from the next one.
-                                    let idle_ndiv = tick_aux.power_cap_gov.power_capped_idle_ndiv(
-                                        effective_pl_mw,
-                                        gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active),
-                                    );
+                                    let req_idle_ndiv =
+                                        gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active);
+                                    let in_low_power = tick_aux.idle_gov.mode()
+                                        == pmu_pmgr::IdlePstateMode::LowPower;
+                                    let idle_thermal_cap = if let Some(ref mut st) = p0_state.restore {
+                                        // A board enters LowPower only in a 1 Hz tick without load, and then the
+                                        // thermal guard below skips that tick. A busy board is left to the guard.
+                                        if in_low_power
+                                            || (is_1hz_tick
+                                                && util_pct == 0
+                                                && req_idle_ndiv
+                                                    > nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV)
+                                        {
+                                            nv_rs_core::gpu::gv100_p0_boost::sample_gv100_thermal_tier(
+                                                regs,
+                                                st,
+                                                in_low_power,
+                                            )
+                                            .max_gpc_ndiv()
+                                        } else {
+                                            st.tier.max_gpc_ndiv()
+                                        }
+                                    } else {
+                                        u16::MAX
+                                    };
+                                    let idle_ndiv = tick_aux
+                                        .power_cap_gov
+                                        .power_capped_idle_ndiv(effective_pl_mw, req_idle_ndiv)
+                                        .min(idle_thermal_cap);
                                     let wake_cap = active_safety_ndiv_cap(
                                         tick_aux.power_cap_gov.ceiling(effective_pl_mw),
                                         p0_state.restore.as_ref(),
@@ -5587,6 +5616,11 @@ fn run_pmu_sequence(io: &mut PmuIo<'_, '_>, words: &[u32], variable_bytes: u8) -
     let Ok(size) = u8::try_from(bytes) else {
         return false;
     };
+    // SAFETY: `io.registers` holds the locked live PCI handle for this GPU.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    if pmu_acquire_fixed_surface(io, gpu_id, pmu_fbq::FixedSurface::SeqScript) != 0 {
+        return false;
+    }
     let stored = io.surface_at(0x0020_6f60, bytes).and_then(|at| {
         io.bar2_bytes(at, bytes, |i| (words[i >> 2] >> ((i & 3) * 8)) as u8)
     });
@@ -5597,8 +5631,22 @@ fn run_pmu_sequence(io: &mut PmuIo<'_, '_>, words: &[u32], variable_bytes: u8) -
     rpc[1] = 0x02; // RM_PMU_UNIT_SEQ
     rpc[0x18] = size;
     rpc[0x1c] = variable_bytes;
-    let transport = field!(io, transport);
-    matches!(transport.execute(io, &mut rpc), Ok(NvStatus::OK))
+    let (outcome, failed) = {
+        let transport = field!(io, transport);
+        let outcome = transport.execute_with_scratch_outcome(
+            io,
+            pmu_fbq::Queue::Low,
+            &mut rpc,
+            0,
+            Some(pmu_fbq::FixedSurface::SeqScript),
+        );
+        (outcome, transport.has_failed())
+    };
+    pmu_finish_rpc_status(io, gpu_id, outcome.status) == 0
+        && !failed
+        && outcome.has_clean_caller_reply()
+        && rpc[0x10] == 0
+        && nv_rs_core::le::idx::u32(&rpc, 0x14) == 0
 }
 
 /// Raises the precharge time of the HBM2 to stock's 20 clocks on the 16 GB Tesla V100 boards
@@ -5997,6 +6045,7 @@ fn publish_vbios_limits_and_vf(
         })
         .unwrap_or((false, None, None, Default::default()));
     *field!(io, input_limits) = input_limits;
+    *field!(io, input_limits_unknown) = !has_tables;
     *field!(io, input_limit_logged) = false;
     let memory_policy = vbios_limits.and_then(|_| {
         crate::rmapi_node::vbios_memory_power_policy(field!(io, pmu_vbios).as_ref()?.bytes())
@@ -7501,7 +7550,8 @@ fn pmu_has_input_limits(io: &mut PmuIo<'_, '_>) -> bool {
 /// Whether nothing watches the input limits of this board (stock divergence SD-186).
 #[cfg(not(nv_rs_edu_guest))]
 fn pmu_inputs_unwatched(io: &mut PmuIo<'_, '_>) -> bool {
-    field!(io, power_pacing).is_unwatched() && pmu_has_input_limits(io)
+    *field!(io, input_limits_unknown)
+        || (field!(io, power_pacing).is_unwatched() && pmu_has_input_limits(io))
 }
 
 /// Whether no sensor watches this board's input limits (stock divergence SD-186).
@@ -7524,7 +7574,7 @@ fn pmu_log_power_floor(io: &mut PmuIo<'_, '_>, unwatched: bool, req_gpc: u16) {
         *field!(io, power_floor_logged) = held;
         let floor_khz = nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(floor);
         // SAFETY: the logger consumes only scalar values.
-        unsafe { nv_rs_power_floor_log(gpu_id, floor_khz, held) };
+        unsafe { nv_rs_power_floor_log(gpu_id, floor_khz, held, *field!(io, input_limits_unknown)) };
     }
 }
 
@@ -8200,8 +8250,10 @@ struct FanSession {
 enum NoFanSession {
     /// The ROM says that the board has no fan.
     Passive,
-    /// The ROM tables or the fan registers are not ones that we can use (SD-144).
+    /// The ROM tables are not ones that we can use (SD-144).
     Unknown,
+    /// The ROM names a usable fan, but its registers could not be read or rejected it (SD-185).
+    RegisterUnreadable,
     /// Nothing is known: no ROM tables in memory, or a transport that is not ours.
     Missing,
 }
@@ -8212,7 +8264,7 @@ enum NoFanSession {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_fan_session_open(io: &mut PmuIo<'_, '_>) -> Result<(), NoFanSession> {
-    use NoFanSession::{Missing, Passive, Unknown};
+    use NoFanSession::{Missing, Passive, RegisterUnreadable, Unknown};
     use fan_cooler::VbiosCoolingConfig::{self, Active, ConfirmedPassive};
     use gv100_pmu_tables::{Gv100FanCoolerWords, Vbios};
     let usable = |vb: &Vbios<'_>, mut words: Gv100FanCoolerWords| {
@@ -8230,8 +8282,11 @@ fn pmu_fan_session_open(io: &mut PmuIo<'_, '_>) -> Result<(), NoFanSession> {
     let image = field!(io, pmu_vbios);
     let vb = image.as_ref().and_then(PmuVbios::tables).ok_or(Missing)?;
     usable(&vb, Gv100FanCoolerWords::ASSUMED)?;
-    let words = vb.read_gv100_fan_cooler_words(io.registers).flatten().ok_or(Unknown)?;
-    let (words, summary) = usable(&vb, words)?;
+    let words = vb
+        .read_gv100_fan_cooler_words(io.registers)
+        .flatten()
+        .ok_or(RegisterUnreadable)?;
+    let (words, summary) = usable(&vb, words).map_err(|_| RegisterUnreadable)?;
     let transport = field!(io, transport);
     let mut cooling = fan_cooler::Gv100CoolingSession::new(transport, io).ok_or(Missing)?;
     cooling.set_vbios(transport, io, summary).map_err(|_| Missing)?;
@@ -8265,7 +8320,8 @@ fn runtime_pmu_fan_start(io: &mut PmuIo<'_, '_>) -> bool {
             let on = source & fan_cooler::SCI_FAN_CFG0_ENABLE != 0;
             (1, if on { pmu_fbq::INVALID_STATE.0 } else { pmu_fbq::NOT_SUPPORTED.0 })
         }
-        Err(_) => (2, pmu_fbq::NOT_SUPPORTED.0),
+        Err(NoFanSession::RegisterUnreadable) => (2, pmu_fbq::INVALID_STATE.0),
+        Err(NoFanSession::Unknown | NoFanSession::Passive) => (2, pmu_fbq::NOT_SUPPORTED.0),
     };
     let goes_on = status == 0 || status == pmu_fbq::NOT_SUPPORTED.0;
     if !goes_on {

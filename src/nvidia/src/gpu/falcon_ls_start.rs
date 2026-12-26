@@ -522,9 +522,12 @@ fn start_with_descriptor<S: Io>(
     // Byte by byte: the kernel build may not call the compiler's copy routine.
     let mut descriptor: [u8; BOOT_DESCRIPTOR_BYTES] =
         core::array::from_fn(|index| core::hint::black_box(boot.descriptor[index]));
-    descriptor[DESCRIPTOR_ARGC..DESCRIPTOR_ARGC + 4].copy_from_slice(&1u32.to_le_bytes());
-    descriptor[DESCRIPTOR_ARGV..DESCRIPTOR_ARGV + 4]
-        .copy_from_slice(&dmem.wrapping_sub(SEC2_ARGUMENT_BYTES).to_le_bytes());
+    crate::le::idx::put_u32(&mut descriptor, DESCRIPTOR_ARGC, 1);
+    crate::le::idx::put_u32(
+        &mut descriptor,
+        DESCRIPTOR_ARGV,
+        dmem.wrapping_sub(SEC2_ARGUMENT_BYTES),
+    );
     // The writer's status is only logged.
     dmem_write(io, &falcon.falcon, 0, &descriptor)?;
     // Falcon+208 (_nv028529rm) does nothing for a light-secure Falcon;
