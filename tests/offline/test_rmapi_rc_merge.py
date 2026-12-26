@@ -208,6 +208,14 @@ static struct nv_rs_pgraph_rc_gpu_queue nv_rs_pgraph_rc_gpus[NV_RS_RMAPI_MAX_GPU
 static bool nv_rs_pgraph_rc_stopping, nv_rs_pgraph_rc_inflight, nv_rs_pgraph_rc_inflight_stale;
 static u32 nv_rs_pgraph_rc_inflight_gpu_id, nv_rs_pgraph_rc_gpu_cursor;
 static u64 nv_rs_pgraph_rc_inflight_inst_ptr, nv_rs_pgraph_rc_next_epoch;
+static bool nv_rs_pgraph_rc_inflight_is_stale(void) { return nv_rs_pgraph_rc_inflight_stale; }
+static u32 abandons;
+static void nv_rs_rmapi_rc_abandon_pgraph_fault(u32 gpu_id, u64 runtime_gen, u64 inst_ptr, u32 xid_code)
+{
+    (void)gpu_id; (void)runtime_gen; (void)xid_code;
+    assert(inst_ptr == 0x1000u);
+    abandons++;
+}
 
 /* The request of instance WAITER waits while `recovery_to_come`. */
 #define WAITER 0x1000u
@@ -272,7 +280,7 @@ int main(void)
         nv_rs_pgraph_rc_stopping = false;
         recovery_to_come = true;
         quiesce_busy = false;
-        aborted = sleeps = asked = others = other_gpu = asked_after_end = 0;
+        aborted = abandons = sleeps = asked = others = other_gpu = asked_after_end = 0;
         add(7, WAITER, 0x20);
         for (i = 1; i < NV_RS_PGRAPH_RC_GPU_RING_CAP; i++)
             add(7, WAITER + 0x1000 * i, 0xe);
@@ -282,7 +290,7 @@ int main(void)
                     nv_rs_pgraph_rc_gpus[i].dropped_count;
         /* The 63 others and the other GPU's were handled during the wait; nothing is left. */
         if (others != 64 || other_gpu != 1 || left || sleeps < 200 || asked < 200 ||
-            asked_after_end != (end == RECOVERED) || aborted != (end == BUSY) ||
+            asked_after_end != (end == RECOVERED) || aborted != (end == BUSY) || abandons != (end == BUSY) ||
             (end == BUSY && sleeps != 200 + NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES)) {
             printf("end %d: others %u (%u), left %u, sleeps %u, asked %u (%u after), aborted %u\n", end,
                    others, other_gpu, left, sleeps, asked, asked_after_end, aborted);
@@ -356,6 +364,7 @@ class RcMergeTests(unittest.TestCase):
             "void nv_rs_rmapi_pgraph_rc_release_slots(",
             "static bool nv_rs_pgraph_rc_gpu_inflight(",
             "static bool nv_rs_pgraph_rc_requeue_retry(",
+            "static void nv_rs_rmapi_abandon_rc_fault(",
             "static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)",
             "static void nv_rs_pgraph_rc_drain_gpu(u32 gpu_id, bool wait_inflight)",
             "void nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst(",
