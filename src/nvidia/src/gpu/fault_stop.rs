@@ -65,11 +65,11 @@ pub fn wait_quiet<I: RegisterIo>(
     mut now_ns: impl FnMut() -> u64,
     mut pause: impl FnMut(&mut I),
 ) -> Quiet {
-    let mut looks = 0;
+    let mut looks = 0u32;
     loop {
         let status = io.read32(NV_PGRAPH_STATUS).unwrap_or(u32::MAX);
         let now = now_ns();
-        looks += 1;
+        looks = looks.saturating_add(1);
         if status == 0 {
             return Quiet {
                 at_ns: Some(now),
