@@ -11203,11 +11203,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32, wor
         if !pci_precheck.is_null() && crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
             // Do not silently drop `0x2080_1702` / deferred poll requests while the runtime
             // kthread owns GR0: record a deferred poll and replay as soon as GR0 reset ends.
-            if poll {
-                crate::rmapi_engine::mark_poll_after_gr_reset(gpu_id, pci_precheck);
-                if !crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
-                    crate::rmapi_engine::notify_gr_reset_complete(pci_precheck);
-                }
+            crate::rmapi_engine::mark_gr_reset_deferred(gpu_id, pci_precheck, u32::from(work));
+            if !crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
+                crate::rmapi_engine::notify_gr_reset_complete(pci_precheck);
             }
             return;
         }
@@ -11223,7 +11221,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32, wor
         let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
         let (eng_runtime_gen, pci_for_note) = {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            let deferred_rearm = poll && crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
+            let deferred_rearm = crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id, work);
             let storm = irq_quiesced && work & crate::rmapi_engine::IRQ_WORK_STORM != 0;
             if let Some(eng) = engines.by_gpu_mut(gpu_id) {
                 if eng.retry_pending_rc_sched_restores() {

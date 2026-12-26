@@ -1431,18 +1431,8 @@ impl StormGuardedServicer {
         self.service_with_sink(io, outcome, sink, true)
     }
 
-    /// Quiesced refresh pass (`stock divergence SD-291`): suppresses `PMC_INTR_EN_SET_0`
-    /// on partial recovery so a remaining quarantined source never transiently enables its sibling.
-    pub fn quiesced_refresh_into_with_sink(
-        &mut self,
-        io: &mut impl RegisterIo,
-        outcome: &mut ServiceOutcome,
-        sink: &mut impl FatalFaultSink,
-    ) -> Result<(), NvStatus> {
-        self.service_with_sink(io, outcome, sink, false)
-    }
-
-    fn service_with_sink(
+    /// A quiesced refresh disables rearm on partial recovery (`stock divergence SD-291`).
+    pub fn service_with_sink(
         &mut self,
         io: &mut impl RegisterIo,
         outcome: &mut ServiceOutcome,
@@ -4578,15 +4568,12 @@ mod tests {
 
     #[test]
     fn storm_retry_backoff_and_precheck_cover_pri_faults_and_unclearable_bits() {
-        let mut r = 0u32;
-        let due: std::vec::Vec<u32> = (1..=125)
-            .filter(|_| {
-                let (n, fire) = storm_retry_backoff_step(r);
-                r = n;
-                fire
-            })
-            .collect();
-        assert_eq!(due, [5, 13, 29, 61, 121]);
+        let mut raw = 0;
+        for tick in 1..=125 {
+            let (next, due) = storm_retry_backoff_step(raw);
+            assert_eq!(due, [5, 13, 29, 61, 121].contains(&tick));
+            raw = next;
+        }
         let (f, g) = (PMC_BIT_PFIFO, PMC_BIT_PGRAPH);
         let (e, pri) = (Err(NvStatus(0x65)), Ok(0xbadf_1300));
         for (reg, value, stuck) in [

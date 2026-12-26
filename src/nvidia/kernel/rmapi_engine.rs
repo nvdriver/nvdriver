@@ -806,7 +806,7 @@ pub(crate) fn is_gr_reset_in_flight(pci: *mut c_void) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn mark_gr_reset_deferred(gpu_id: u32, pci: *mut c_void, bits: u32) {
+pub(crate) fn mark_gr_reset_deferred(gpu_id: u32, pci: *mut c_void, bits: u32) {
     if gpu_id == 0 || pci.is_null() || bits == 0 {
         return;
     }
@@ -840,35 +840,38 @@ pub(crate) fn mark_poll_after_gr_reset(gpu_id: u32, pci: *mut c_void) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn take_irq_rearm_after_gr_reset(gpu_id: u32) -> bool {
+pub(crate) fn take_irq_rearm_after_gr_reset(gpu_id: u32, work: u8) -> bool {
     if gpu_id == 0 {
         return false;
     }
+    let rearm = if work & IRQ_WORK_POLL != 0 { GR_RESET_DEFER_IRQ_REARM } else { 0 };
     for i in 0..MAX_LIVE_GPUS {
         if GR_RESET_DEFER_GPU[i].load(Ordering::Acquire) == gpu_id {
-            let prev = GR_RESET_DEFER_FLAGS[i].swap(0, Ordering::AcqRel);
-            return (prev & GR_RESET_DEFER_IRQ_REARM) != 0;
+            let prev = GR_RESET_DEFER_FLAGS[i].fetch_and(!(u32::from(work) | rearm), Ordering::AcqRel);
+            return (prev & rearm) != 0;
         }
     }
     false
 }
 
 pub(crate) const IRQ_WORK_POLL: u8 = 1;
-pub(crate) const IRQ_WORK_STORM: u8 = 2;
+pub(crate) const IRQ_WORK_STORM: u8 = 1 << 2;
 
 /// 1 Hz `nvidia_rs_rtN` retry (no `nv_rs_rmapi_lock`, `stock divergence SD-291`).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) fn tick_stuck_irq_retry(gpu_id: u32, pci: *mut c_void, io: &mut impl RegisterIo) {
     let Some(ctx) = (gpu_id != 0 && !pci.is_null()).then(|| LIVE_IRQ_CONTEXTS.iter().find(|c| c.pci.load(Ordering::Acquire) == pci && c.gpu_id.load(Ordering::Acquire) == gpu_id)).flatten() else { return };
-    let stuck = ctx.stuck_mask.load(Ordering::Acquire);
-    if stuck == 0 || lookup_live_irq_handle(gpu_id).is_null() {
-        if ctx.retry_backoff.load(Ordering::Relaxed) != 0 { ctx.retry_backoff.store(0, Ordering::Release); }
+    let raw = ctx.retry_backoff.load(Ordering::Acquire);
+    let (next, due) = if ctx.stuck_mask.load(Ordering::Acquire) == 0 { (0, false) } else { storm_retry_backoff_step(raw) };
+    if raw | next == 0 || ctx.retry_backoff.compare_exchange(raw, next, Ordering::AcqRel, Ordering::Acquire).is_err() {
         return;
     }
-    let (next, due) = storm_retry_backoff_step(ctx.retry_backoff.load(Ordering::Acquire));
-    ctx.retry_backoff.store(next, Ordering::Release);
-    if due && storm_retry_precheck(io, stuck) {
+    // A clear from zero to zero is invisible to the compare-exchange.
+    let stuck = ctx.stuck_mask.load(Ordering::Acquire);
+    if stuck == 0 || lookup_live_irq_handle(gpu_id).is_null() {
+        ctx.retry_backoff.store(0, Ordering::Release);
+    } else if due && storm_retry_precheck(io, stuck) {
         // SAFETY: `nv_rs_rmapi_pgraph_rc_request_poll` takes only its spinlock and queues work.
         unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id, IRQ_WORK_STORM) };
     }
@@ -899,12 +902,13 @@ pub(crate) fn notify_gr_reset_complete(pci: *mut c_void) {
     fence(Ordering::SeqCst);
     for i in 0..MAX_LIVE_GPUS {
         if GR_RESET_DEFER_PCI[i].load(Ordering::Acquire) == pci
-            && GR_RESET_DEFER_FLAGS[i].load(Ordering::Acquire) != 0
+            && let work = GR_RESET_DEFER_FLAGS[i].load(Ordering::Acquire) as u8 & (IRQ_WORK_POLL | IRQ_WORK_STORM)
+            && work != 0
         {
             let gpu_id = GR_RESET_DEFER_GPU[i].load(Ordering::Acquire);
             if gpu_id != 0 {
-                // SAFETY: the queue accepts a GPU ID and an ordinary poll bit.
-                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id, IRQ_WORK_POLL) };
+                // SAFETY: only the queue's work bits are forwarded for this GPU.
+                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id, work) };
             }
             return;
         }
@@ -2604,7 +2608,7 @@ impl LiveEngine {
         let mut outcome = ServiceOutcome::default();
         if StormGuardedServicer::mask_all(self).is_err()
             || servicer
-                .quiesced_refresh_into_with_sink(self, &mut outcome, batch)
+                .service_with_sink(self, &mut outcome, batch, false)
                 .is_err()
         {
             (servicer.stuck_mask, servicer.active_mask) =
@@ -29079,6 +29083,13 @@ mod tests {
         LIVE_PCI_IRQ.set(false);
         assert!(mock.with(|m| m.reg_writes.contains(&(set_reg, PMC_BIT_PFIFO | PMC_BIT_PGRAPH))));
         assert_eq!((eng.irq_servicer.stuck_mask, ctx.retry_backoff.load(Ordering::Acquire)), (0, 0));
+        for (first, pending) in [(IRQ_WORK_POLL, IRQ_WORK_STORM), (IRQ_WORK_STORM, IRQ_WORK_POLL)] {
+            mark_gr_reset_deferred(GPU, pci, u32::from(first | pending) | GR_RESET_DEFER_IRQ_REARM);
+            assert_eq!(take_irq_rearm_after_gr_reset(GPU, first), first == IRQ_WORK_POLL);
+            notify_gr_reset_complete(pci);
+            assert_eq!(polls().last(), Some(&(GPU, pending)));
+            assert_eq!(take_irq_rearm_after_gr_reset(GPU, pending), pending == IRQ_WORK_POLL);
+        }
         eng.disarm_pgraph_irq();
     }
 

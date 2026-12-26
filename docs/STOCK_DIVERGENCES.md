@@ -3549,12 +3549,9 @@ Existing entries keep their original numbers.
 - **Stock:** 580.178.04 `_nv037741rm` (`0x79b8d0`) loops `_nv037630rm` -> `_nv013844rm` (`0x79af00`); when the same
   nonzero mask repeats more than the configured limit (`intr+0x1678`, default 1,000, `_nv037773rm` `0x79a961`,
   `RM654663`), stock exits this service loop (`0x79ba41`).
-- **nvdriver:** `StormGuardedServicer` masks a source quarantined while the IRQ handler is running into `stuck_mask`.
-  On the 1 Hz `nvidia_rs_rtN` tick (no `nv_rs_rmapi_lock`), `tick_stuck_irq_retry` loads `stuck_mask` atomically
-  (the retry check adds no MMIO while healthy), backs off `4 -> 8 -> 16 -> 32 -> 60 s` with a registered IRQ, runs
-  read-only `storm_retry_precheck`, and queues a distinct storm request for the poll worker to quiesce and call
-  `refresh_pgraph_irq_servicer(true, ...)`. A partial refresh leaves stall bits masked until `live_irq_unmask` restores
-  the active sources. Checked mask or drain failures leave no active sources and fail rearm with `-5`.
+- **nvdriver:** The 1 Hz runtime tick backs off `4 -> 8 -> 16 -> 32 -> 60 s` for quarantined sources with a registered IRQ.
+  It checks BAR0 only when a retry is due. The worker preserves both work bits across GR reset and quiesces before refresh.
+  The IRQ callback rearms only active sources. Failed mask or drain checks leave no active sources and refuse rearm.
 - **Why:** stops a stuck source or transient PRI fault from storming the host while allowing recovery without restart.
 - **Stock's likely reason:** guess: relies on engine handlers clearing sources and OS IRQ handling for stuck lines.
 - **Suspect it when:** a quarantined PFIFO/PGRAPH source recovers after a retry, or stays masked while its sibling resumes.
