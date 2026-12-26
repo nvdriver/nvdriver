@@ -1806,6 +1806,12 @@ fn vfe_equ<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
 
 // ------------------------------------------------------------------- PERF
 
+/// What the VPSTATE table must have in its header: version 2.0, at least 11 bytes and a base entry that is not empty, as
+/// in stock (`_nv000271rm` `0x282a6a`, `_nv013055rm` `0x27eb47`, `0x27eb7a`, `0x27ec50`), and a whole word in a sub-entry.
+const fn vpstate_header_is_valid(ver: u8, hs: usize, es: usize, ss: usize) -> bool {
+    ver == 0x20 && hs >= 11 && es != 0 && ss >= 4
+}
+
 fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> {
     let t = vb.table(0x38)?;
     const HDR: usize = 0x40;
@@ -1818,9 +1824,7 @@ fn vpstate<S: FnMut(u32, u8)>(vb: &Vbios<'_>, o: &mut Out<'_, S>) -> Option<()> 
         usize::from(vb.b(t + 4)?),
         usize::from(vb.b(t + 5)?),
     );
-    // `_nv000271rm` (`0x282a6a`) + `_nv013055rm` (`0x27eb47`, `0x27eb7a`, `0x27ec50`):
-    // VPSTATE 2.0 requires version 0x20, header >= 11 bytes, and base entry size >= 1.
-    if ver != 0x20 || hs < 11 || es == 0 || ss < 4 || sn > 32 {
+    if !vpstate_header_is_valid(ver, hs, es, ss) || sn > 32 {
         return None;
     }
     o.u32(0, 0x02 | 0x03 << 8 | 0x1b << 16)?; // E255; byte 1 = 3 here [O]
@@ -2707,14 +2711,15 @@ pub fn extract_vbios_vf_profile(vb: &Vbios<'_>) -> Option<Gv100VbiosVfProfile> {
     let mut base_gpc_mhz = 0u32;
     let mut rated_gpc_mhz = 0u32;
     if let Some(t) = vb.table(0x38) {
-        let (hs, es, n, ss, sn) = (
+        let (ver, hs, es, n, ss, sn) = (
+            vb.b(t)?,
             usize::from(vb.b(t + 1)?),
             usize::from(vb.b(t + 2)?),
             usize::from(vb.b(t + 3)?),
             usize::from(vb.b(t + 4)?),
             usize::from(vb.b(t + 5)?),
         );
-        if hs >= 10 && ss >= 4 && (1..=32).contains(&sn) {
+        if vpstate_header_is_valid(ver, hs, es, ss) && (1..=32).contains(&sn) {
             let stride = es.checked_add(ss.checked_mul(sn)?)?;
             let read_vp_gpc = |idx: u8| -> Option<u32> {
                 let i = usize::from(idx);

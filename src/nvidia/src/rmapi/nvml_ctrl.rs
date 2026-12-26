@@ -424,7 +424,8 @@ pub fn read_prom_chip_sku(mut rd32: impl FnMut(u64) -> u32) -> Option<[u8; 4]> {
     const MIN_INFO_BYTES: u32 = 0x41;
     const SKU_END: u32 = 0x33;
     let (size, dptr) = prom_last_bit_info(&mut rd32)?;
-    if size < MIN_INFO_BYTES || dptr == 0 || dptr > PROM_BYTES - MIN_INFO_BYTES {
+    // All of the data that the token declares must be inside the PROM.
+    if size < MIN_INFO_BYTES || dptr == 0 || dptr > PROM_BYTES - size {
         return None;
     }
     let mut info = [0u8; SKU_END as usize];

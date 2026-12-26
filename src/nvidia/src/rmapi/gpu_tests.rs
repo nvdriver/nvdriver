@@ -20389,6 +20389,14 @@ fn part_number_takes_the_chip_sku_from_the_vbios() {
     assert_eq!(read(&end), Some(*b"892\0"));
     end[0x110] = 0xc0;
     assert_eq!(read(&end), None);
+    // Nor is a longer one whose name is inside but whose end is not, although a complete one comes before it.
+    end[0x10a] = 2;
+    end[0x10c..0x114].copy_from_slice(&[b'i', 2, 0x41, 0, 0, 2, 0, 0]);
+    end[0x230..0x233].copy_from_slice(b"893");
+    for (size, want) in [(0x41, Some(*b"892\0")), (0x42, None), (0x60, None)] {
+        end[0x114..0x11c].copy_from_slice(&[b'i', 2, size, 0, 0xbf, 0xff, 0x0f, 0]);
+        assert_eq!(read(&end), want, "{size:#x}");
+    }
 
     let part = |sub: &mut Gp100Subdevice| {
         let mut params = std::vec![0u8; 16];

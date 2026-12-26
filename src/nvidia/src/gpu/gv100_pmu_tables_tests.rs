@@ -2667,9 +2667,9 @@ fn vf_profile_rom(boost_mhz: u32, base_mhz: u32, vmin_uv: u32, vmax_uv: u32) -> 
     let mm = 135u32 | (boost_mhz << 14);
     rom[0x10c..0x110].copy_from_slice(&mm.to_le_bytes());
 
-    // VPSTATE table at 0x300: 2 entries (0=base, 1=boost), hs=10, es=4, n=2, ss=4, sn=1
-    rom[0x300..0x30a].copy_from_slice(&[0x10, 10, 4, 2, 4, 1, 1, 1, 0, 1]);
-    let r0 = 0x30a;
+    // VPSTATE table at 0x300: 2 entries (0=base, 1=boost), hs=11, es=4, n=2, ss=4, sn=1
+    rom[0x300..0x30b].copy_from_slice(&[0x20, 11, 4, 2, 4, 1, 1, 1, 0, 1, 0]);
+    let r0 = 0x30b;
     rom[r0 + 4..r0 + 8].copy_from_slice(&base_mhz.to_le_bytes());
     let r1 = r0 + 8;
     rom[r1 + 4..r1 + 8].copy_from_slice(&boost_mhz.to_le_bytes());
@@ -3529,9 +3529,11 @@ fn vpstate_rejects_bad_version_short_header_and_zero_entry_size() {
         rom[0x78..0x7c].copy_from_slice(&0x200u32.to_le_bytes());
         rom[0x100..0x106].copy_from_slice(&[0x50, 6, 3, 1, 6, 1]);
         rom[0x106..0x109].copy_from_slice(&[0x0f, 0, 0xff]);
-        rom[0x200..0x20b].copy_from_slice(&[ver, hs, es, 1, 4, 1, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        rom[0x200..0x20b].copy_from_slice(&[ver, hs, es, 1, 4, 1, 0, 0, 0, 0xff, 0xff]);
         let rec = 0x200 + usize::from(hs);
-        rom[rec..rec + 5].copy_from_slice(&[0x0f, 0x00, 0x00, 0x00, 0x00]);
+        rom[rec] = 0x0f;
+        let sub = rec + usize::from(es);
+        rom[sub..sub + 4].copy_from_slice(&1200u32.to_le_bytes());
         rom
     };
     let vp_idx = GROUPS.iter().position(|g| g.class == 0x1b).unwrap();
@@ -3545,10 +3547,13 @@ fn vpstate_rejects_bad_version_short_header_and_zero_entry_size() {
         let rom = build(ver, hs, es);
         let vb = Vbios::new(&rom, 0, 0x400, 0).expect("token found");
         assert!(emit(&vb, vp_idx, &mut |_, _| {}).is_none(), "{label}");
+        assert!(extract_vbios_vf_profile(&vb).is_none(), "{label}");
     }
     let ok_rom = build(0x20, 11, 1);
     let vb = Vbios::new(&ok_rom, 0, 0x400, 0).expect("token found");
     assert!(emit(&vb, vp_idx, &mut |_, _| {}).is_some());
+    let profile = extract_vbios_vf_profile(&vb).expect("boost clock of the table");
+    assert_eq!(profile.boost_gpc_mhz, 1200);
 }
 
 #[test]
