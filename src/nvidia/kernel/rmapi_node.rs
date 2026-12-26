@@ -11155,7 +11155,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
                 if eng.retry_pending_rc_sched_restores() {
                     crate::uvm_interface_ffi::queue_backing_reclaim();
                 }
-                if let Some(only_if_stuck) = deferred_refresh {
+                if let Some(only_if_stuck) = deferred_refresh.filter(|&retry| !retry || irq_quiesced) {
                     eng.refresh_pgraph_irq_servicer(only_if_stuck, &mut follow_up_faults);
                     skip_poll = only_if_stuck && eng.irq_servicer.stuck_mask != 0;
                 }

@@ -3510,8 +3510,8 @@ Existing entries keep their original numbers.
   `RM654663`), stock exits this service loop (`0x79ba41`).
 - **nvdriver:** `StormGuardedServicer` masks a source quarantined while the IRQ handler is running into `stuck_mask`.
   On the 1 Hz `nvidia_rs_rtN` tick (no `nv_rs_rmapi_lock`), `tick_stuck_irq_retry` loads `stuck_mask` atomically
-  (the retry check adds no MMIO while healthy), backs off `4 -> 8 -> 16 -> 32 -> 60 s`, runs read-only
-  `storm_retry_precheck`, and wakes `nv_rs_rmapi_pgraph_rc_request_poll` to quiesce and call
+  (the retry check adds no MMIO while healthy), backs off `4 -> 8 -> 16 -> 32 -> 60 s` with a registered IRQ, runs
+  read-only `storm_retry_precheck`, and wakes `nv_rs_rmapi_pgraph_rc_request_poll` to quiesce and call
   `refresh_pgraph_irq_servicer(true, ...)`. A partial refresh leaves stall bits masked until `live_irq_unmask` restores
   the active sources. Checked mask or drain failures leave no active sources and fail rearm with `-5`.
 - **Why:** stops a stuck source or transient PRI fault from storming the host while allowing recovery without restart.

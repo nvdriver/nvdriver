@@ -856,7 +856,7 @@ pub(crate) fn take_deferred_irq_refresh(gpu_id: u32) -> Option<bool> {
 pub(crate) fn tick_stuck_irq_retry(gpu_id: u32, pci: *mut c_void, io: &mut impl RegisterIo) {
     let Some(ctx) = (gpu_id != 0 && !pci.is_null()).then(|| LIVE_IRQ_CONTEXTS.iter().find(|c| c.pci.load(Ordering::Acquire) == pci && c.gpu_id.load(Ordering::Acquire) == gpu_id)).flatten() else { return };
     let stuck = ctx.stuck_mask.load(Ordering::Acquire);
-    if stuck == 0 {
+    if stuck == 0 || lookup_live_irq_handle(gpu_id).is_null() {
         if ctx.retry_backoff.load(Ordering::Relaxed) != 0 { ctx.retry_backoff.store(0, Ordering::Release); }
         return;
     }
@@ -29012,6 +29012,9 @@ mod tests {
         let step = |n, io: &mut PreIo| for _ in 0..n { tick_stuck_irq_retry(GPU, pci, io); };
         let polls = || POLL_REQUESTS.with(|v| v.borrow().clone());
         POLL_REQUESTS.with(|v| v.borrow_mut().clear());
+        ctx.sync_from_engine(pci, GPU, 1, part);
+        step(5, &mut io); assert_eq!((io.1, io.2, polls().len()), (0, 0, 0));
+        register_live_irq_handle(GPU, pci);
         ctx.sync_from_engine(pci, GPU, 1, full);
         step(1, &mut io); assert_eq!((io.1, io.2), (0, 0));
         ctx.sync_from_engine(pci, GPU, 1, part);
@@ -29022,8 +29025,6 @@ mod tests {
         assert_eq!(ctx.retry_backoff.load(Ordering::Acquire), saved);
         io.0 = 0; step(7, &mut io); assert!(polls().is_empty());
         step(1, &mut io); assert_eq!((polls(), take_deferred_irq_refresh(GPU)), (std::vec![GPU], Some(true)));
-        // Exercise real `refresh_pgraph_irq_servicer(true)`: partial recovery must never write SET_0,
-        // and mask_all (0x184) or SET_0 (0x160) write failures must quarantine without resetting backoff.
         let mock = MockPraminGuard::install();
         let mut eng = LiveEngine::new();
         (eng.active, eng.gpu_id, eng.pci, eng.irq_ctx_slot) = (true, GPU, mock.pci(), (MAX_LIVE_GPUS - 1) as u8);
@@ -29060,6 +29061,6 @@ mod tests {
         assert_eq!((eng.irq_servicer.stuck_mask, ctx.retry_backoff.load(Ordering::Acquire)), (0, 0));
         mark_gr_reset_deferred(GPU, pci, DEFER_STORM_IRQ_RETRY | GR_RESET_DEFER_IRQ_REARM);
         assert_eq!(take_deferred_irq_refresh(GPU), Some(false));
-        ctx.pci.store(core::ptr::null_mut(), Ordering::Release); clear_gr_reset_deferred(GPU);
+        eng.disarm_pgraph_irq();
     }
 }
