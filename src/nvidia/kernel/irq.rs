@@ -535,24 +535,11 @@ fn finish_storing_deferred_slot(slot: &DeferredColdIrqSlot, pci: *mut c_void, ra
 
 #[cfg(not(nv_rs_edu_guest))]
 fn try_store_deferred_irq_close(pci: *mut c_void, raw: NonNull<c_void>) -> bool {
-    for slot in &DEFERRED_COLD_IRQ_CLOSES {
-        // Claim via RESERVED so pci and raw are published before the slot
-        // becomes visible as OWNED (never exposing an unattributed STORING slot).
-        if slot
-            .state
-            .compare_exchange(
-                DEFERRED_SLOT_EMPTY,
-                DEFERRED_SLOT_RESERVED,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            finish_storing_deferred_slot(slot, pci, raw);
-            return true;
-        }
-    }
-    false
+    let Some(reserved) = ReservedDeferredSlot::reserve(pci) else {
+        return false;
+    };
+    finish_storing_deferred_slot(&DEFERRED_COLD_IRQ_CLOSES[reserved.into_index()], pci, raw);
+    true
 }
 
 #[cfg(not(nv_rs_edu_guest))]

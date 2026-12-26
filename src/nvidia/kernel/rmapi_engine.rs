@@ -18,7 +18,7 @@ use nv_rs_core::gpu::gv100_irq_service::{
     clear_pgraph_exceptions_capturing, clear_pgraph_exceptions_into, FatalFaultSink,
     PgraphClearPhaseError, PgraphExceptionSummary, ServiceOutcome, StormGuardedServicer,
     PFIFO_INTR_0_PBDMA_INTR, PFIFO_INTR_0_RUNLIST_EVENT, PFIFO_SCHED_ERROR_CTXSW_TIMEOUT,
-    PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_SET_0,
+    PMC_BIT_HUB, PMC_BIT_PFIFO, PMC_BIT_PGRAPH, PMC_INTR_0, PMC_INTR_EN_0, PMC_INTR_EN_SET_0,
     PPBDMA_INTR_0_DEVICE, XID_FIFO_CTXSW_TIMEOUT, XID_PBDMA_ERROR, XVE_EOI,
 };
 use nv_rs_core::gpu::legacy_hal::{
@@ -646,6 +646,11 @@ impl LiveIrqContext {
         self.pci.store(pci, Ordering::Release);
     }
 
+    #[inline]
+    fn healthy_active_mask(&self) -> u32 {
+        self.active_mask.load(Ordering::Acquire) & !self.stuck_mask.load(Ordering::Acquire)
+    }
+
     fn load_servicer(&self) -> StormGuardedServicer {
         StormGuardedServicer {
             active_mask: self.active_mask.load(Ordering::Acquire),
@@ -1171,9 +1176,9 @@ unsafe extern "C" fn live_irq_mask(ctx: *mut c_void) -> i32 {
         // when the first mask fails while armed, attempt to restore all still-healthy
         // sources (`active_mask`, which already excludes any quarantined `stuck_mask` bits).
         if was_armed {
-            let active = irq.active_mask.load(Ordering::Acquire);
-            if active != 0
-                && irq.enable_managed_stall_under_top_lock(pci, active).is_ok()
+            let healthy = irq.healthy_active_mask();
+            if healthy != 0
+                && irq.enable_managed_stall_under_top_lock(pci, healthy).is_ok()
             {
                 return -5;
             }
@@ -1197,17 +1202,19 @@ unsafe extern "C" fn live_irq_unmask(ctx: *mut c_void) -> i32 {
     let irq = unsafe { &*ctx.cast::<LiveIrqContext>() };
     let _state = irq.lock_state();
     let pci = irq.pci.load(Ordering::Acquire);
-    let active = irq.active_mask.load(Ordering::Acquire);
-    let stuck = irq.stuck_mask.load(Ordering::Acquire);
-    if pci.is_null() || active == 0 || stuck != 0 {
+    // Allow re-enabling healthy sources even when another source is quarantined
+    // (`stuck_mask != 0`) so post-sync rollback in `irq_adapter.c::irq_quiesce`
+    // restores still-healthy sources consistently with first-mask recovery.
+    let healthy = irq.healthy_active_mask();
+    if pci.is_null() || healthy == 0 {
         return -5;
     }
     irq.armed.store(true, Ordering::SeqCst);
     if irq
-        .enable_managed_stall_under_top_lock(pci, active)
+        .enable_managed_stall_under_top_lock(pci, healthy)
         .is_err()
     {
-        let _ = irq.mask_stall_under_top_lock(pci, active);
+        let _ = irq.mask_stall_under_top_lock(pci, healthy);
         irq.armed.store(false, Ordering::SeqCst);
         return -5;
     }
@@ -2571,6 +2578,7 @@ impl LiveEngine {
         if !self.active || self.pci.is_null() || !unsafe { nv_rs_live_pci_irq() } {
             return;
         }
+        let restore_pascal_fault = self.pascal_replayable_fault_enabled();
         if !self.disarm_pgraph_irq() {
             // SAFETY: `self.pci` is live while `self.active` holds.
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-16i32) as u32) };
@@ -2580,6 +2588,14 @@ impl LiveEngine {
         if !self.mask_all_pmc_irqs_or_note() {
             return;
         }
+        let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
+        if raw.is_null() || r#gen == 0 {
+            return;
+        }
+        let Some(irq_ctx) = self.live_irq_ctx() else {
+            self.restore_pascal_replayable_fault_if(restore_pascal_fault);
+            return;
+        };
         if let Some(batch) = follow_up {
             batch.set_gpu_id(self.gpu_id);
             let mut outcome = ServiceOutcome::default();
@@ -2589,79 +2605,78 @@ impl LiveEngine {
         }
         self.irq_servicer = servicer;
         if self.irq_servicer.active_mask != 0 && self.irq_servicer.stuck_mask == 0 {
-            let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
-            if !raw.is_null() && r#gen != 0 {
-                let Some(irq_ctx) = self.live_irq_ctx() else {
-                    return;
-                };
-                irq_ctx.sync_from_engine(
-                    self.pci,
-                    self.gpu_id,
-                    self.runtime_gen,
-                    self.irq_servicer,
-                );
-                let already_bound = self.bound_irq_handle == raw && self.bound_irq_gen == r#gen;
-                irq_ctx.irq_owner.store(raw, Ordering::Release);
-                let ctx_ptr = (irq_ctx as *const LiveIrqContext)
-                    .cast_mut()
-                    .cast::<c_void>();
-                let err = if already_bound {
-                    0
-                } else if matches!(self.arch_mode, EngineArchMode::VoltaGv100)
-                    && cfg!(not(nv_rs_edu_guest))
+            irq_ctx.sync_from_engine(
+                self.pci,
+                self.gpu_id,
+                self.runtime_gen,
+                self.irq_servicer,
+            );
+            let already_bound = self.bound_irq_handle == raw && self.bound_irq_gen == r#gen;
+            irq_ctx.irq_owner.store(raw, Ordering::Release);
+            let ctx_ptr = (irq_ctx as *const LiveIrqContext)
+                .cast_mut()
+                .cast::<c_void>();
+            let err = if already_bound {
+                0
+            } else if matches!(self.arch_mode, EngineArchMode::VoltaGv100)
+                && cfg!(not(nv_rs_edu_guest))
+            {
+                // on a GV100 the GA10x event code's callbacks wrap these and add RM events from the engines'
+                // non-stall interrupts (ga10x_events.rs)
+                #[cfg(not(nv_rs_edu_guest))]
                 {
-                    // on a GV100 the GA10x event code's callbacks wrap these and add RM events from the engines'
-                    // non-stall interrupts (ga10x_events.rs)
-                    #[cfg(not(nv_rs_edu_guest))]
-                    {
-                        // SAFETY: `raw` is the live cold IRQ owner and `ctx_ptr` is `'static`.
-                        unsafe {
-                            crate::ga10x_events::gv100_chain(
-                                raw,
-                                self.pci,
-                                self.gpu_id,
-                                &LIVE_IRQ_OPS,
-                                ctx_ptr,
-                            )
-                        }
+                    // SAFETY: `raw` is the live cold IRQ owner and `ctx_ptr` is `'static`.
+                    unsafe {
+                        crate::ga10x_events::gv100_chain(
+                            raw,
+                            self.pci,
+                            self.gpu_id,
+                            &LIVE_IRQ_OPS,
+                            ctx_ptr,
+                        )
                     }
-                    #[cfg(nv_rs_edu_guest)]
-                    {
-                        // SAFETY: `raw` is the live cold IRQ owner and `ctx_ptr` is `'static`.
-                        unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, ctx_ptr) }
-                    }
-                } else {
+                }
+                #[cfg(nv_rs_edu_guest)]
+                {
                     // SAFETY: `raw` is the live cold IRQ owner and `ctx_ptr` is `'static`.
                     unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, ctx_ptr) }
-                };
-                if err == 0 {
-                    self.bound_irq_handle = raw;
-                    self.bound_irq_gen = r#gen;
-                    self.irq_handle = raw;
-                    register_live_irq_handle(self.gpu_id, raw);
-                    // SAFETY: `raw` is bound to `LIVE_IRQ_OPS` and live under `PublishedColdIrq`.
-                    let arm_err = unsafe { nv_rs_irq_arm(raw) };
-                    if arm_err != 0 {
-                        // SAFETY: `self.pci` is live while `self.active` holds.
-                        unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, arm_err as u32) };
-                        let _ = self.disarm_pgraph_irq();
-                    } else {
-                        self.irq_armed = irq_ctx.armed.load(Ordering::Acquire);
-                    }
-                } else {
-                    if !already_bound {
-                        let _ = irq_ctx.irq_owner.compare_exchange(
-                            raw,
-                            core::ptr::null_mut(),
-                            Ordering::AcqRel,
-                            Ordering::Acquire,
-                        );
-                    }
-                    // SAFETY: `self.pci` is live while `self.active` holds.
-                    unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, err as u32) };
                 }
+            } else {
+                // SAFETY: `raw` is the live cold IRQ owner and `ctx_ptr` is `'static`.
+                unsafe { nv_rs_irq_bind(raw, &LIVE_IRQ_OPS, ctx_ptr) }
+            };
+            if err == 0 {
+                self.bound_irq_handle = raw;
+                self.bound_irq_gen = r#gen;
+                self.irq_handle = raw;
+                register_live_irq_handle(self.gpu_id, raw);
+                // SAFETY: `raw` is bound to `LIVE_IRQ_OPS` and live under `PublishedColdIrq`.
+                let arm_err = unsafe { nv_rs_irq_arm(raw) };
+                if arm_err != 0 {
+                    // SAFETY: `self.pci` is live while `self.active` holds.
+                    unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, arm_err as u32) };
+                    let _ = self.disarm_pgraph_irq();
+                } else {
+                    self.irq_armed = irq_ctx.armed.load(Ordering::Acquire);
+                }
+            } else {
+                if !already_bound {
+                    let _ = irq_ctx.irq_owner.compare_exchange(
+                        raw,
+                        core::ptr::null_mut(),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+                // `servicer.thread_service` re-enabled `active_mask`; mask stall sources
+                // again because binding failed so no unowned interrupt stays enabled.
+                let _ = self.mask_all_pmc_irqs_or_note();
+                // SAFETY: `self.pci` is live while `self.active` holds.
+                unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, err as u32) };
             }
         } else {
+            // Do not leave partial `active_mask` bits enabled when arming is skipped.
+            let _ = self.mask_all_pmc_irqs_or_note();
             let pmc0 = self.rd32(u64::from(PMC_INTR_0));
             let outcome = ServiceOutcome {
                 stuck_mask: self.irq_servicer.stuck_mask,
@@ -2675,6 +2690,39 @@ impl LiveEngine {
                 pmc0,
             );
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
+        }
+        self.restore_pascal_replayable_fault_if(restore_pascal_fault);
+    }
+
+    /// Returns `true` when this engine is Pascal and the replayable-fault route
+    /// (`PMC_BIT_HUB = 0x200`) is currently enabled in `PMC_INTR_EN_0`.
+    fn pascal_replayable_fault_enabled(&self) -> bool {
+        if !self.arch_mode.is_pascal() || self.pci.is_null() || pci_is_removed(self.pci) {
+            return false;
+        }
+        matches!(
+            self.pci_read32_checked(u64::from(PMC_INTR_EN_0)),
+            Ok(en) if !is_pri_fault_word(en) && (en & PMC_BIT_HUB) != 0
+        )
+    }
+
+    /// Re-enables Pascal's replayable-fault route (`PMC_BIT_HUB = 0x200`) after a
+    /// `mask_all_pmc_irqs_or_note` sweep whenever it was enabled prior to masking
+    /// and a live cold IRQ owner is still published for `self.pci`.
+    fn restore_pascal_replayable_fault_if(&mut self, restore: bool) {
+        if !restore || self.pci.is_null() || pci_is_removed(self.pci) {
+            return;
+        }
+        if lookup_cold_irq_handle(self.pci).0.is_null() {
+            return;
+        }
+        let ok = self
+            .pci_write32_checked(u64::from(PMC_INTR_EN_SET_0), PMC_BIT_HUB)
+            .and_then(|()| self.pci_read32_checked(u64::from(PMC_INTR_EN_0)))
+            .is_ok_and(|en| !is_pri_fault_word(en) && (en & PMC_BIT_HUB) == PMC_BIT_HUB);
+        if !ok {
+            // SAFETY: `self.pci` is live while `self.active` holds.
+            unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, (-5i32) as u32) };
         }
     }
 
@@ -2698,12 +2746,10 @@ impl LiveEngine {
     /// Disarms all PMC interrupts and quiesces the bound Linux IRQ handle before teardown.
     ///
     /// Returns `true` if no active IRQ handle remains or quiescence succeeded, and `false`
-    /// when `nv_rs_irq_quiesce` failed (leaving `irq_handle` and `LiveIrqContext` retained
-    /// until a subsequent retry or `on_irq_owner_closed`).
+    /// when `nv_rs_irq_quiesce` failed (leaving `irq_handle`, live IRQ lookup, deferred
+    /// GR-reset state, and `LiveIrqContext` retained until retry or `on_irq_owner_closed`).
     #[inline(never)]
     pub fn disarm_pgraph_irq(&mut self) -> bool {
-        register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
-        clear_gr_reset_deferred(self.gpu_id);
         let mut quiesce_ok = true;
         if !self.irq_handle.is_null() {
             let handle = self.irq_handle;
@@ -2726,6 +2772,8 @@ impl LiveEngine {
             }
         }
         if quiesce_ok {
+            register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
+            clear_gr_reset_deferred(self.gpu_id);
             if self.irq_armed
                 && !self.pci.is_null()
                 && !pci_is_removed(self.pci)
@@ -2762,6 +2810,7 @@ impl LiveEngine {
         {
             return true;
         }
+        let restore_pascal_fault = self.pascal_replayable_fault_enabled();
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         if !self.mask_all_pmc_irqs_or_note() {
             return false;
@@ -2789,6 +2838,7 @@ impl LiveEngine {
             );
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
         }
+        self.restore_pascal_replayable_fault_if(restore_pascal_fault);
         #[cfg(not(nv_rs_edu_guest))]
         reset_irq_refresh_retries(self.gpu_id);
         true
@@ -13781,6 +13831,8 @@ impl LiveEnginePool {
                 engine.bound_irq_gen = 0;
             }
             if engine.irq_handle == owner {
+                register_live_irq_handle(engine.gpu_id, core::ptr::null_mut());
+                clear_gr_reset_deferred(engine.gpu_id);
                 engine.irq_handle = core::ptr::null_mut();
                 engine.irq_armed = false;
                 if let Some(irq_ctx) = engine.live_irq_ctx() {
@@ -15378,6 +15430,7 @@ mod tests {
         gr_busy_forever: bool,
         fail_gr_cur_ctx_read: bool,
         forward_pci_command: bool,
+        forward_gsp_irq_regs: bool,
         fail_sysmem_flush_write_val: Option<u32>,
     }
 
@@ -15456,6 +15509,7 @@ mod tests {
                 gr_busy_forever: false,
                 fail_gr_cur_ctx_read: false,
                 forward_pci_command: false,
+            forward_gsp_irq_regs: false,
                 fail_sysmem_flush_write_val: None,
             }
         }
@@ -15776,6 +15830,21 @@ mod tests {
         if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
             return None;
         }
+        let forward_irq = MOCK_PRAMIN.with(|m| {
+            m.borrow()
+                .as_ref()
+                .is_some_and(|p| p.forward_gsp_irq_regs && (matches!(offset, 0x100..=0x188) || offset == u64::from(XVE_EOI)))
+        });
+        if forward_irq {
+            let mut val = 0u32;
+            // SAFETY: `pci` is registered with `fixture_gsp_regs_of(pci)` by the calling test.
+            let rc = unsafe { nv_rs_pci_read32_irq(pci, offset, &mut val) };
+            return Some(if rc == 0 {
+                Ok(val)
+            } else {
+                Err(status::INVALID_STATE)
+            });
+        }
         MOCK_PRAMIN.with(|m| {
             let mut borrow = m.borrow_mut();
             let p = borrow.as_mut()?;
@@ -15793,6 +15862,20 @@ mod tests {
     ) -> Option<Result<(), NvStatus>> {
         if ACTIVE_MOCK_PCI.with(|c| c.get() != pci) {
             return None;
+        }
+        let forward_irq = MOCK_PRAMIN.with(|m| {
+            m.borrow()
+                .as_ref()
+                .is_some_and(|p| p.forward_gsp_irq_regs && (matches!(offset, 0x100..=0x188) || offset == u64::from(XVE_EOI)))
+        });
+        if forward_irq {
+            // SAFETY: `pci` is registered with `fixture_gsp_regs_of(pci)` by the calling test.
+            let rc = unsafe { nv_rs_pci_write32_irq(pci, offset, val) };
+            return Some(if rc == 0 {
+                Ok(())
+            } else {
+                Err(status::INVALID_STATE)
+            });
         }
         MOCK_PRAMIN.with(|m| m.borrow_mut().as_mut().map(|p| p.pci_write32(offset, val)))
     }
@@ -29166,6 +29249,27 @@ mod tests {
         fn fixture_pmc_en_set_ignored(ignored: bool);
         fn fixture_access_count() -> u32;
         fn fixture_access(i: u32, kind: *mut u32, offset: *mut u64, value: *mut u32) -> bool;
+        fn fixture_cold_irq_set(enabled: bool, register_error: i32);
+        fn fixture_mmio_enable();
+        fn fixture_mmio_disable();
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    struct LivePciIrqGuard;
+
+    #[cfg(not(nv_rs_edu_guest))]
+    impl LivePciIrqGuard {
+        fn enable() -> Self {
+            LIVE_PCI_IRQ.set(true);
+            Self
+        }
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    impl Drop for LivePciIrqGuard {
+        fn drop(&mut self) {
+            LIVE_PCI_IRQ.set(false);
+        }
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -29196,19 +29300,30 @@ mod tests {
             irq_ctx.armed.store(true, Ordering::SeqCst);
         }
 
+        // Register live IRQ lookup and deferred GR-reset state before attempting disarm:
+        // when `nv_rs_irq_quiesce` fails, `disarm_pgraph_irq` must keep BOTH intact alongside
+        // the retained `irq_handle`, and `on_irq_owner_closed` must retire them cleanly.
+        register_live_irq_handle(slot.gpu_id, owner);
+        mark_irq_rearm_after_gr_reset(slot.gpu_id, owner);
+
         // Quiesce fails: `disarm_pgraph_irq` must return `false` and retain `irq_handle`,
-        // keeping the slot out of `available()` so another GPU cannot reuse it.
+        // live lookup, and deferred GR-reset state, keeping the slot out of `available()`.
         fail_flag.store(true, Ordering::Release);
         assert!(!slot.disarm_pgraph_irq());
         assert_eq!(slot.irq_handle, owner);
+        assert_eq!(lookup_live_irq_handle(slot.gpu_id), owner);
+        assert!(take_irq_rearm_after_gr_reset(slot.gpu_id));
+        mark_irq_rearm_after_gr_reset(slot.gpu_id, owner);
         assert!(slot.has_retirement_work());
         assert!(!slot.available());
 
-        // Once the deferred close retires `owner`, `on_irq_owner_closed` clears handles
-        // and returns the inactive slot to `available()`.
+        // Once the deferred close retires `owner`, `on_irq_owner_closed` clears handles,
+        // live lookup, and deferred GR-reset state and returns the inactive slot to `available()`.
         pool.on_irq_owner_closed(owner);
         let slot = &pool.engines[0];
         assert!(slot.irq_handle.is_null());
+        assert!(lookup_live_irq_handle(0x7777).is_null());
+        assert!(!take_irq_rearm_after_gr_reset(0x7777));
         assert!(slot.bound_irq_handle.is_null());
         assert_eq!(slot.bound_irq_gen, 0);
         assert!(!slot.irq_armed);
@@ -29421,6 +29536,64 @@ mod tests {
                 fixture_pmc_en_set_ignored(false);
                 fixture_gsp_regs(false);
             }
+            // Case 4: Partial-quarantine (`stuck_mask = PMC_BIT_PFIFO`, `active_mask =
+            // PMC_BIT_PGRAPH`) post-sync mask failure during `nv_rs_irq_quiesce`: C rollback
+            // invokes real `live_irq_unmask`, which must restore healthy PGRAPH into `0x140`
+            // while keeping quarantined PFIFO masked and `irq.armed == true`. When no healthy
+            // sources remain (`active_mask == 0`), `live_irq_unmask` still fails closed (`-5`).
+            static POST_SYNC_MASK_CALLS: AtomicU32 = AtomicU32::new(0);
+            static FAIL_SECOND_MASK: AtomicBool = AtomicBool::new(false);
+            unsafe extern "C" fn partial_quarantine_mask(ctx: *mut c_void) -> i32 {
+                let n = POST_SYNC_MASK_CALLS.fetch_add(1, Ordering::AcqRel) + 1;
+                if FAIL_SECOND_MASK.load(Ordering::Acquire) && n == 2 {
+                    return -5;
+                }
+                // SAFETY: delegates to production `live_irq_mask` with valid `LiveIrqContext`.
+                unsafe { live_irq_mask(ctx) }
+            }
+            static PARTIAL_QUARANTINE_OPS: IrqCallbacks = IrqCallbacks {
+                mask: partial_quarantine_mask,
+                unmask: live_irq_unmask,
+                top: live_irq_top,
+                thread: live_irq_thread,
+            };
+            irq.active_mask.store(PMC_BIT_PGRAPH, Ordering::Release);
+            irq.stuck_mask.store(PMC_BIT_PFIFO, Ordering::Release);
+            irq.armed.store(false, Ordering::Release);
+            POST_SYNC_MASK_CALLS.store(0, Ordering::Release);
+            FAIL_SECOND_MASK.store(false, Ordering::Release);
+            // SAFETY: serialized by `lock_test_engine_pool`; `pci` is a live fixture PCI handle.
+            let pq_owner = unsafe {
+                fixture_gsp_regs(true);
+                fixture_gsp_regs_of(pci);
+                let p = nv_rs_test_irq_alloc();
+                assert!(!p.is_null());
+                assert_eq!(nv_rs_irq_bind(p, &PARTIAL_QUARANTINE_OPS, ctx_ptr), 0);
+                assert_eq!(nv_rs_irq_arm(p), 0);
+                p
+            };
+            irq.irq_owner.store(pq_owner, Ordering::Release);
+            POST_SYNC_MASK_CALLS.store(0, Ordering::Release);
+            FAIL_SECOND_MASK.store(true, Ordering::Release);
+            let mut pq_effective = 0u32;
+            // SAFETY: `pq_owner` is live and bound to `PARTIAL_QUARANTINE_OPS`.
+            unsafe {
+                assert_eq!(nv_rs_irq_quiesce(pq_owner), -5);
+                assert!(irq.armed.load(Ordering::Acquire));
+                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut pq_effective), 0);
+                assert_eq!(pq_effective, PMC_BIT_PGRAPH);
+                FAIL_SECOND_MASK.store(false, Ordering::Release);
+                assert_eq!(nv_rs_irq_quiesce(pq_owner), 0);
+                assert!(!irq.armed.load(Ordering::Acquire));
+                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut pq_effective), 0);
+                assert_eq!(pq_effective, 0);
+                // With zero healthy sources remaining, `live_irq_unmask` fails closed.
+                irq.active_mask.store(0, Ordering::Release);
+                assert_eq!(live_irq_unmask(ctx_ptr), -5);
+                assert!(!irq.armed.load(Ordering::Acquire));
+                nv_rs_test_irq_free_raw(pq_owner);
+                fixture_gsp_regs(false);
+            }
             irq.irq_owner.store(core::ptr::null_mut(), Ordering::Release);
             irq.stuck_mask.store(0, Ordering::Release);
             irq.pci.store(core::ptr::null_mut(), Ordering::Release);
@@ -29456,14 +29629,7 @@ mod tests {
         // `arm_pgraph_irq` and `refresh_pgraph_irq_servicer` must both fail closed when
         // bank 1 (`0x144`) stays non-zero during `StormGuardedServicer::mask_all`, recording
         // `NOTE_IRQ_STORM(-5)` and leaving `irq_armed == false` with no cold IRQ bound.
-        struct LivePciIrqGuard;
-        impl Drop for LivePciIrqGuard {
-            fn drop(&mut self) {
-                LIVE_PCI_IRQ.set(false);
-            }
-        }
-        LIVE_PCI_IRQ.set(true);
-        let _live_irq = LivePciIrqGuard;
+        let _live_irq = LivePciIrqGuard::enable();
         mock.with(|m| {
             m.plain_regs.insert(0x140, 0);
             m.plain_regs.insert(0x144, 0x1);
@@ -29511,5 +29677,151 @@ mod tests {
             );
         });
         clear_gr_reset_deferred(eng.gpu_id);
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_cold_irq_activation_arm_refresh_and_teardown_preserves_replayable_fault() {
+        use crate::gpu::{
+            GpuLease, ProbeInfo, nv_rs_gpu_prepare_owned, nv_rs_gpu_release_driver,
+            nv_rs_gpu_set_probe_identity,
+        };
+        use crate::irq::ColdRegistration;
+
+        unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
+        unsafe extern "C" fn noop_retry(_: *mut c_void) {}
+        unsafe extern "C" fn ok_lock(_: *mut c_void) -> i32 {
+            0
+        }
+        unsafe extern "C" fn noop_unlock(_: *mut c_void) {}
+
+        let _guard = crate::rmapi_node::lock_test_engine_pool();
+        let _live_irq = LivePciIrqGuard::enable();
+        with_uflush_pci(|mock, pci| {
+            mock.with(|m| {
+                m.forward_gsp_irq_regs = true;
+            });
+            let info = ProbeInfo {
+                vendor: 0x10de,
+                device: 0x1c20,
+                subvendor: 0x10de,
+                subdevice: 0x1c20,
+                boot0: 0x1360_00a1,
+                boot1: 0,
+                boot42: 0x1360_0000,
+            };
+            let mut storage = core::mem::MaybeUninit::uninit();
+            let gpu = storage.as_mut_ptr();
+            // SAFETY: serialized by `lock_test_engine_pool`; `pci` is a live fixture PCI handle.
+            unsafe {
+                assert_eq!(
+                    nv_rs_gpu_prepare_owned(
+                        pci,
+                        &info,
+                        gpu,
+                        pci,
+                        Some(noop_destroy),
+                        Some(noop_retry),
+                        Some(ok_lock),
+                        Some(noop_unlock),
+                    ),
+                    0
+                );
+                assert_eq!(nv_rs_gpu_set_probe_identity(gpu, 0, 1, 0, 0, 0), 0);
+                fixture_gsp_regs(true);
+                fixture_gsp_regs_of(pci);
+                fixture_mmio_enable();
+                fixture_cold_irq_set(true, 0);
+            }
+            // SAFETY: `gpu` was initialized via `nv_rs_gpu_prepare_owned` above and stays live until `nv_rs_gpu_release_driver`.
+            let lease = unsafe { GpuLease::acquire_pinned(gpu) }.expect("acquire test GPU lease");
+
+            // 1. Cold PCI registration succeeds, Pascal restores `PMC_BIT_HUB (0x200)` in
+            //    `0x160`, and `arm_pgraph_irq` / `refresh_pgraph_irq_servicer` must preserve
+            //    `PMC_BIT_HUB` alongside `PFIFO | PGRAPH` until teardown (`disarm_pgraph_irq`).
+            let cold = {
+                // SAFETY: test owns `lease` exclusively with no register lock held.
+                let mut reg = unsafe { lease.lock_register_io() }.expect("register lock");
+                // SAFETY: fixture cold registration is enabled above.
+                unsafe { ColdRegistration::register(&mut reg) }.expect("cold registration")
+            };
+            set_cold_irq_handle(pci, cold.raw_ptr());
+            let mut effective = 0u32;
+            // SAFETY: `pci` is registered with `fixture_gsp_regs_of(pci)` above.
+            unsafe {
+                assert_eq!(nv_rs_pci_write32_irq(pci, 0x160, PMC_BIT_HUB), 0);
+                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
+            }
+            assert_eq!(effective, PMC_BIT_HUB);
+
+            let mut eng = LiveEngine::new();
+            eng.irq_ctx_slot = 0;
+            eng.gpu_id = 0x7780;
+            eng.active = true;
+            eng.pci = pci;
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+
+            eng.arm_pgraph_irq();
+            assert!(eng.irq_armed);
+            assert_eq!(eng.irq_handle, cold.raw_ptr());
+            // SAFETY: reads effective `0x140` from the shared GSP register fixture.
+            unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
+            assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH | PMC_BIT_HUB);
+
+            // RC-recovery quiesce -> refresh -> rearm preserves `PMC_BIT_HUB` at every step.
+            // SAFETY: `eng.irq_handle` is bound and live under `cold`.
+            unsafe {
+                assert_eq!(nv_rs_irq_quiesce(eng.irq_handle), 0);
+                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
+            }
+            assert_eq!(effective, PMC_BIT_HUB);
+            let mut batch = FatalFaultBatch::new(eng.gpu_id);
+            assert!(eng.refresh_pgraph_irq_servicer(false, &mut batch));
+            // SAFETY: reads effective `0x140` after `refresh_pgraph_irq_servicer`.
+            unsafe {
+                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
+                assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH | PMC_BIT_HUB);
+                assert_eq!(nv_rs_irq_arm(eng.irq_handle), 0);
+                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
+            }
+            assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH | PMC_BIT_HUB);
+
+            // Teardown disarms all PMC sources cleanly (`0x140 == 0`).
+            assert!(eng.disarm_pgraph_irq());
+            assert!(!eng.irq_armed);
+            assert!(eng.irq_handle.is_null());
+            assert!(lookup_live_irq_handle(eng.gpu_id).is_null());
+            // SAFETY: reads effective `0x140` after teardown disarm.
+            unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
+            assert_eq!(effective, 0);
+
+            set_cold_irq_handle(pci, core::ptr::null_mut());
+            drop(cold);
+
+            // 2. Cold PCI registration fails: Pascal keeps `PMC_BIT_HUB` masked and publishes
+            //    no cold IRQ owner; `arm_pgraph_irq` must leave `0x140 == 0`.
+            // SAFETY: serialized by `lock_test_engine_pool`.
+            unsafe { fixture_cold_irq_set(true, -5) };
+            {
+                // SAFETY: test owns `lease` exclusively with no register lock held.
+                let mut reg = unsafe { lease.lock_register_io() }.expect("register lock");
+                // SAFETY: fixture cold registration failure is armed above.
+                assert_eq!(unsafe { ColdRegistration::register(&mut reg) }.err(), Some(-5));
+            }
+            eng.arm_pgraph_irq();
+            assert!(!eng.irq_armed);
+            assert!(eng.irq_handle.is_null());
+            // SAFETY: reads effective `0x140` and restores fixture state.
+            unsafe {
+                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
+                assert_eq!(effective, 0);
+                fixture_cold_irq_set(false, 0);
+                fixture_mmio_disable();
+                fixture_gsp_regs(false);
+            }
+            drop(lease);
+            // SAFETY: releases the test-prepared `KernelGpu` after dropping `lease`.
+            unsafe { nv_rs_gpu_release_driver(gpu) };
+        });
     }
 }

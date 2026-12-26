@@ -1461,6 +1461,8 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
             *gsp_reg(0x00000140u) |= value;
         else if (offset == 0x00000180u)
             *gsp_reg(0x00000140u) &= ~value;
+        else if (offset == 0x00000184u)
+            *gsp_reg(0x00000144u) &= ~value;
         *gsp_reg(offset) = value;
         return 0;
     }
@@ -1743,17 +1745,29 @@ u32 nv_rs_registry_msi_options(const char **global, const char **per_device)
         *per_device = NULL;
     return 0;
 }
-/* Cold-PCI registration runtime stubs: live cold-PCI registration is exercised in
- * `tests/irq-mock/test.c` and the QEMU EDU guest rather than `tests/kernel-unit`. */
+/* Cold-PCI registration fixture: aborts by default unless a test enables
+ * `fixture_cold_irq_set(true, err)` to exercise `ColdRegistration` ->
+ * `PublishedColdIrq` -> `LiveEngine` arm/refresh/teardown end to end. */
+static bool fixture_cold_irq_enabled;
+static int fixture_cold_irq_error;
+void fixture_cold_irq_set(bool enabled, int register_error)
+{
+    fixture_cold_irq_enabled = enabled;
+    fixture_cold_irq_error = register_error;
+}
 int nv_rs_irq_cold_capabilities(void *pci, bool query_msix, u32 *msix_vectors,
     bool *msi_capable, bool *legacy_irq_present)
 {
     (void)pci;
     (void)query_msix;
-    (void)msix_vectors;
-    (void)msi_capable;
-    (void)legacy_irq_present;
-    abort();
+    if (!fixture_cold_irq_enabled)
+        abort();
+    if (!msix_vectors || !msi_capable || !legacy_irq_present)
+        return -EINVAL;
+    *msix_vectors = 0;
+    *msi_capable = true;
+    *legacy_irq_present = true;
+    return 0;
 }
 int nv_rs_irq_register_cold_pci(void *pci, u32 msi_config, u32 admitted_msix_vectors,
     bool msi_capable, bool legacy_irq_present, void **out)
@@ -1763,8 +1777,16 @@ int nv_rs_irq_register_cold_pci(void *pci, u32 msi_config, u32 admitted_msix_vec
     (void)admitted_msix_vectors;
     (void)msi_capable;
     (void)legacy_irq_present;
-    (void)out;
-    abort();
+    if (!fixture_cold_irq_enabled)
+        abort();
+    if (!out)
+        return -EINVAL;
+    if (fixture_cold_irq_error) {
+        *out = NULL;
+        return fixture_cold_irq_error;
+    }
+    *out = nv_rs_test_irq_alloc();
+    return 0;
 }
 void nv_rs_irq_msix_boot_timeout(void *pci, uint8_t progress)
 {
