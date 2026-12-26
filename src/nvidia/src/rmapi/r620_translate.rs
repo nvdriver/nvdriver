@@ -1179,7 +1179,6 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
             copy(&mut r620_out[0x00..0x10], &v580_in[0x00..0x10]);
             copy(&mut r620_out[0x2c..0x30], &v580_in[0x10..0x14]);
             copy(&mut r620_out[0x78..0x7c], &v580_in[0x24..0x28]);
-            copy(&mut r620_out[0x98..0xbc], &v580_in[0x28..0x4c]);
             let mut i = 0usize;
             while i < PWR_POLICY_COUNT_580 {
                 let s = 0x004c + i * PWR_POLICY_ENTRY_580;
@@ -1195,6 +1194,17 @@ pub fn decode_single_reply(cmd: u32, v580_in: &[u8], r620_out: &mut [u8]) -> Res
                 );
                 i += 1;
             }
+            // The header's policy-role index bytes, written after the loop because policy 0's chunk above
+            // starts 12 bytes before that policy, inside the header. 580 has 47 of them (+0x28..+0x57, 0xff for
+            // a role without a policy) and 620 50 (+0x98..+0xca), each 580 one 0x70 bytes later:
+            // `libnvidia-ml.so.580.178.04` reads the GPU scope's index at +0x28, +0x2a, +0x47 and the module
+            // scope's at +0x4f (0xfef00..0xfef22, 0xfe876), `libnvidia-ml.so.620.85.02` at +0x98, +0x9a, +0xb7
+            // and +0xbf (0x114400..0x114422, 0x114028), and a third scope's at +0xc7 (0x114430), which 580 has
+            // not. The three roles 620 adds name no policy (0xff) and 620 pads to the first policy at +0xcc.
+            // Stock 620.85.02 on an RTX 3090 answers this header byte for byte (580 GSP-RM's reply on the same
+            // card, mapped this way).
+            copy(&mut r620_out[0x98..0xc7], &v580_in[0x28..0x57]);
+            copy(&mut r620_out[0xc7..0xcc], &[0xff, 0xff, 0xff, 0, 0]);
             copy(&mut r620_out[0x41c0..0x41d0], &v580_in[0x1ccc..0x1cdc]);
             let mut i = 0usize;
             while i < PWR_POLICY_REL_COUNT_580 {
@@ -2955,6 +2965,45 @@ mod tests {
         assert_eq!(rd32(&r620, 0x4f70), 0x7fff_ffff);
         assert_eq!(rd32(&r620, 0x4fa0), 0x3ffff);
         assert_eq!(rd32(&r620, 0x5000), 0x7bff);
+    }
+
+    /// The policy-role header of 580 GSP-RM's reply on an RTX 3090 becomes stock 620.85.02's on the same card: the
+    /// module scope's index (620 `+0xbf`) stays 0xff, so NVML reports the module limits NOT_SUPPORTED instead of reading
+    /// policy 0, and the roles 620 adds (`+0xc7..+0xca`) name no policy.
+    #[test]
+    fn pmgr_pwr_policy_info_r620_header_follows_stock_on_ga102() {
+        const HDR_580: [u8; 0x30] = [
+            0x02, 0xff, 0xff, 0x00, 0x14, 0x00, 0x01, 0x00, 0x14, 0x00, 0x14, 0x00, 0x32, 0x00,
+            0x00, 0x00, //
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x02,
+            0xff, 0xff, //
+            0x0f, 0x0e, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0x00,
+        ];
+        const HDR_620: [u8; 0x34] = [
+            0x02, 0xff, 0xff, 0x00, 0x14, 0x00, 0x01, 0x00, 0x14, 0x00, 0x14, 0x00, 0x32, 0x00,
+            0x00, 0x00, //
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x02,
+            0xff, 0xff, //
+            0x0f, 0x0e, 0xff, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff, //
+            0xff, 0xff, 0x00, 0x00,
+        ];
+        let mut v580 = vec![0u8; SIZE_580_PMGR_PWR_POLICY_INFO];
+        v580[0x28..0x58].copy_from_slice(&HDR_580);
+        // policy 0, the VBIOS's unlimited one: a valid type and limits NVML would show if the module index read 0
+        v580[0x58] = 0x30;
+        wr32(&mut v580, 0x58 + 0x08, 20_000);
+        wr32(&mut v580, 0x58 + 0x0c, 5_001_000);
+        let mut r620 = vec![0xa5u8; SIZE_620_PMGR_PWR_POLICY_INFO];
+        decode_single_reply(CMD_PMGR_PWR_POLICY_GET_INFO, &v580, &mut r620).unwrap();
+        assert_eq!(&r620[0x98..0xcc], &HDR_620[..]);
+        assert_eq!(r620[0xbf], 0xff, "module scope");
+        assert_eq!(r620[0xc7], 0xff, "the third scope 620 adds");
+        // policy 0 itself is still where 620 puts it
+        assert_eq!(r620[0xcc], 0x30);
+        assert_eq!(rd32(&r620, 0xcc + 0x08), 20_000);
+        assert_eq!(rd32(&r620, 0xcc + 0x0c), 5_001_000);
     }
 
     #[test]
