@@ -169,15 +169,16 @@ fn read_checked<I: RegisterIo>(io: &mut I, reg: u32) -> Result<u32, Gm107Gddr5Er
 /// Computes target `(config0, config3, config4)` without ever raising a timing
 /// above `snap`, enforcing floors and `tRC >= tRAS + tRP - 2`.
 pub fn compute_targets(snap: Gm107Gddr5Snapshot, profile: Gm107Gddr5Profile) -> (u32, u32, u32) {
-    let (cap_t0, cap_t1, cap_c0) = match profile {
+    let (cap_t0, max_t0_drop, cap_t1, cap_c0) = match profile {
         Gm107Gddr5Profile::Stock => return (snap.config0, snap.config3, snap.config4),
-        Gm107Gddr5Profile::Mild => (20u8, 5u8, None),
-        Gm107Gddr5Profile::Tight => (16u8, 4u8, Some((17u8, 51u8, 70u8))),
-        Gm107Gddr5Profile::Aggressive => (14u8, 4u8, Some((16u8, 48u8, 66u8))),
+        Gm107Gddr5Profile::Mild => (20u8, 5u8, 5u8, None),
+        Gm107Gddr5Profile::Tight => (16u8, 9u8, 4u8, Some((17u8, 51u8, 70u8))),
+        Gm107Gddr5Profile::Aggressive => (14u8, 11u8, 4u8, Some((16u8, 48u8, 66u8))),
     };
     let base_t0 = config3_t0(snap.config3);
     let base_t1 = config4_t1(snap.config4);
-    let next_t0 = base_t0.min(cap_t0).max(MIN_T0).min(base_t0);
+    let rel_floor_t0 = base_t0.saturating_sub(max_t0_drop).max(MIN_T0);
+    let next_t0 = base_t0.min(cap_t0).max(rel_floor_t0).min(base_t0);
     let next_t1 = base_t1.min(cap_t1).max(MIN_T1).min(base_t1);
     let next_c3 = with_t0(snap.config3, next_t0);
     let next_c4 = with_t1(snap.config4, next_t1);
@@ -565,5 +566,22 @@ mod tests {
         ));
         assert_eq!(io.config3, orig_c3);
         assert_eq!(io.config4, orig_c4);
+    }
+
+    #[test]
+    fn strap7_loose_t0_respects_relative_max_drop() {
+        let snap = Gm107Gddr5Snapshot {
+            config0: 0x144a_7e37,
+            config3: 0x2200_3ff1,
+            config4: 0x4363_0033,
+            touched: 0,
+        };
+        assert_eq!(config3_t0(snap.config3), 31);
+        let (_, c3_mild, _) = compute_targets(snap, Gm107Gddr5Profile::Mild);
+        let (_, c3_tight, _) = compute_targets(snap, Gm107Gddr5Profile::Tight);
+        let (_, c3_agg, _) = compute_targets(snap, Gm107Gddr5Profile::Aggressive);
+        assert_eq!(config3_t0(c3_mild), 26);
+        assert_eq!(config3_t0(c3_tight), 22);
+        assert_eq!(config3_t0(c3_agg), 20);
     }
 }
