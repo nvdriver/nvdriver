@@ -2540,6 +2540,17 @@ impl LiveEngine {
             return;
         }
         self.disarm_pgraph_irq();
+        // The PMC enables of a GP102 belong to its MSI handler, which also comes back for what stays
+        // here. `mask_all` would turn its non-stall bits off for good, and PGRAPH too if the one
+        // attempt below fails.
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::gp102_events::owns_enables(self.pci) {
+            if let Some(batch) = follow_up {
+                batch.set_gpu_id(self.gpu_id);
+                self.service_interrupts(batch);
+            }
+            return;
+        }
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
         let _ = StormGuardedServicer::mask_all(self);
         if let Some(batch) = follow_up {
@@ -9431,7 +9442,7 @@ impl LiveEngine {
         // The same with no context loaded: a channel with an SM error does not switch out, so what is
         // left is of a channel that is torn down. A context that can't be read says neither.
         // Without a bound interrupt (Maxwell and Pascal have none, and `live_pci_irq=0`) nobody comes
-        // back. In these cases the last attempt clears everything.
+        // back, or not for sure (`gp102_events=0`). In these cases the last attempt clears everything.
         // SAFETY: the function only reads a module parameter.
         let live = !self.irq_handle.is_null() && unsafe { nv_rs_live_pci_irq() };
         let leaves = !force_all && follow_up.is_some() && live;
@@ -30186,6 +30197,71 @@ mod tests {
         })));
         IRQ.wait_until_served();
         assert!(done.get(), "a thread of the other turn was not waited for");
+    }
+
+    /// The recovery of a channel leaves the PMC enables of a GP102 to its MSI handler: the non-stall bits,
+    /// and PGRAPH also if another error comes whose register can't be read. That error gets its Xid
+    /// or, unread, its note.
+    #[test]
+    fn a_recovery_leaves_the_interrupt_enables_of_a_gp102_alone() {
+        const GPU: u32 = 0x0b00;
+        const WARP: u64 = 0x50_4648;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        for (owned, warp) in [(true, 0x10), (true, 0xbadf_1300), (false, 0x10)] {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.fecs_golden_ok = true);
+            let node = crate::rmapi_node::test_rmapi_node();
+            // SAFETY: the test holds the pool lock and owns the node; no other borrow is live.
+            let (pool, table) = unsafe {
+                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
+            };
+            let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+            let plan = test_gv100_bar2_plan();
+            assert_eq!(
+                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
+                Ok(())
+            );
+            rc_channel(pool, table, GPU, 0x100);
+            let inst = table.channel(1, 0x101).unwrap().instance.address;
+            let engine = pool.by_gpu_mut(GPU).unwrap();
+            engine.arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
+            let runtime_gen = engine.runtime_gen;
+            crate::gp102_events::own_enables_for_test(mock.pci(), owned);
+            // Context 0x200 has the error, also after the recovery of the channel.
+            mock.with(|m| {
+                m.plain_regs.extend([(0, 0x1320_00a1), (0x2100, 0), (0x2640, 0), (u64::from(PMC_INTR_0), 0)]);
+                m.plain_regs.extend([(0x40_0100, 0x0020_0000), (0x40_0108, 1 << 24), (0x40_0118, 1)]);
+                m.plain_regs.extend([(0x50_2c90, 1 << 16), (0x50_4508, 2), (WARP, warp), (0x40_9b00, 0x8000_0200)]);
+                m.reg_writes.clear();
+            });
+            SCHEDULED_RC.take();
+            NOTES.take();
+            LIVE_PCI_IRQ.set(true);
+            let (mut chid, mut stale, mut retry) = (u32::MAX, true, true);
+            let none = core::ptr::null_mut::<u32>();
+            // SAFETY: host test fixture, then the worker's entry with writable out pointers; the
+            // borrows of the node and the pool above are not used until it returns.
+            unsafe {
+                nv_rs_test_gr_reset_arm(true, 0);
+                crate::rmapi_node::nv_rs_rmapi_rc_recover_pgraph_fault(
+                    GPU, runtime_gen, inst, 13, 0x10, &mut chid, none, none, &mut stale, &mut retry,
+                );
+                nv_rs_test_gr_reset_arm(false, 0);
+            }
+            LIVE_PCI_IRQ.set(false);
+            crate::gp102_events::own_enables_for_test(mock.pci(), false);
+            assert!(chid != u32::MAX && !stale && !retry);
+            let enables: Vec<_> = mock.with(|m| {
+                let enable = |w: &&(u64, u32)| [0x160, 0x164, 0x180, 0x184].contains(&w.0);
+                m.reg_writes.iter().filter(enable).copied().collect()
+            });
+            assert_eq!(enables.is_empty(), owned, "{warp:x}: {enables:x?}");
+            let queued = SCHEDULED_RC.take().iter().map(|f| (f.0, f.1)).collect::<Vec<_>>();
+            assert_eq!(queued, if warp == 0x10 { vec![(0x200 << 12, 13)] } else { vec![] });
+            assert_eq!(NOTES.take().contains(&(NOTE_PGRAPH_UNREAD, WARP as u32)), warp != 0x10);
+            // SAFETY: as above.
+            unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
+        }
     }
 
     /// The deferred recovery of an Xid 8 record, as the C ring's worker calls it. The interrupt

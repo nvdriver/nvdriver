@@ -1850,8 +1850,9 @@ Existing entries keep their original numbers.
     and no MPC error register (`TPC+0x430`, `0x419c30`) is written, as each chip has others or another start-up value.
     Their errors keep the exception up, and the same interrupt sweeps again, up to 64 times, with a new read of the chip
     id. If the id does not answer in that time (a few milliseconds), the storm breaker turns the PGRAPH interrupt off
-    until the next recovery of a channel or start of the GPU. The forced sweep of a recovery writes none of them either.
-    That recovery does not reset the graphics engine of a shared GPU while bit 21 of `PGRAPH_INTR` is up, but the reset
+    until the next recovery of a channel or start of the GPU. The MSI thread of a GP102 (`gp102_events.rs`) serves the
+    error eight times and then leaves PGRAPH off until a check, every 200 ms, finds the error gone. The forced sweep of
+    a recovery writes none of them either. That recovery does not reset the graphics engine of a shared GPU while bit 21 of `PGRAPH_INTR` is up, but the reset
     for a channel that is alone on it takes the error with it, and only the note below names the chip id. A later
     attempt of the interrupt that finds `PGRAPH_INTR` at 0 turns the front end's FIFO access (`0x400500` bit 0) on,
     which the failed one did not reach.
@@ -1868,7 +1869,7 @@ Existing entries keep their original numbers.
     Its last attempt clears everything if the context that it reads is of the channel or group that it recovers, or
     if it reads that no context is loaded (a channel with an SM error does not switch out, so what is left is of a
     channel that is torn down; else the next channel is stopped for it), or without a bound interrupt (Maxwell,
-    Pascal, `live_pci_irq=0`). A context that can't be read leaves the error. Each attempt reports its errors with its
+    Pascal, `live_pci_irq=0`). It does not count on the MSI thread of a GP102, which can be off. A context that can't be read leaves the error. Each attempt reports its errors with its
     own context. The last attempt's context decides only for what is still unread, so an error of another channel that
     stayed unread until then is cleared without an Xid.
   - An unread register is not written back. In the last attempt it gets its start-up value with bit 30, if its unit is
