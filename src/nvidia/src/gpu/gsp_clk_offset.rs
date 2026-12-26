@@ -67,6 +67,8 @@ pub(crate) fn gv100_clk_domains_info(params: &mut [u8]) -> nv_rs_abi::NvStatus {
         idx::put_u32(params, start + 8, clock);
         idx::put_u32(params, start + 16, 0);
         idx::put_u32(params, start + 20, 0);
+        // There are no linked client VF points (stock divergence SD-281).
+        idx::put_u16(params, start + 24, u16::MAX);
     }
     status::OK
 }
@@ -87,7 +89,7 @@ pub(crate) fn gv100_clk_domains_control(params: &mut [u8]) -> nv_rs_abi::NvStatu
         if mask & (1 << index) != 0 {
             let start = HEADER_BYTES + index * CTRL_STRIDE;
             idx::put_u16(params, start, DOMAIN_PRESENT);
-            idx::put_u32(params, start + 8, 0);
+            idx::put_u64(params, start + 4, 0);
         }
     }
     status::OK

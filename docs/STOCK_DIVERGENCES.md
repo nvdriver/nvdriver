@@ -387,6 +387,16 @@ a new entry starts at SD-26.
 
 ## Clocks and P0 Restore
 
+### SD-281: GV100 client clock-domain info reports unlinked voltage/frequency point indices
+
+- **Stock:** On 580.178.04, _nv019506rm (0x18e813..0x18e818) initializes both indices to 0xff. _nv012322rm (0x18e0b0..0x18e195) replaces them when client voltage/frequency points are linked. _nv012317rm (0x18eea8..0x18eeb5) returns both bytes in command 0x20809029.
+- **nvdriver:** The two GV100 client clock domains return 0xff for both indices. The driver has no GV100 client voltage/frequency point list for command 0x2080902b.
+- **Why:** The read-only NVML clock-offset queries use the domain identities and the offset ranges, without reading the point indices (580.178.04 NVML 0x1043c8..0x104421 and 0x1051a7..0x105255).
+- **Stock's likely reason:** guess: a caller can use the linked indices to look up the endpoints of a domain's voltage/frequency curve.
+- **Suspect it when:** a raw client clock-domain query reports unlinked endpoints on a GV100 where stock has linked points.
+- **Code:** src/nvidia/src/gpu/gsp_clk_offset.rs (gv100_clk_domains_info, stock divergence SD-281).
+- **Status:** open.
+
 ### SD-43 — Final post-Phase-3 `LDIV_0/1` and settled `VID0_PWM_0/1` readback in `restore_gv100_p0`
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary` (`SHA256 5269a23ffba19a17fe16f076463e7ad4151254659441d1711bee6c6221ff6f4b`: `_nv050280rm` `0x894ed0`, `_nv050287rm` `0x8f1d80`, `_nv014808rm` `0x894980`, `_nv059253rm` `0xa8a130`). In the inspected RM change/voltage paths, stock delegates runtime clock and voltage transitions to its P-state sequencer and PMU RPCs and does not perform a post-NAFLL-ramp BAR0 re-read of `LDIV_0`/`LDIV_1` (`0x1371d0`/`0x1371d8`) and settled `VID0_PWM_0`/`VID0_PWM_1` (`0x20340`/`0x20344`, `bDone = (~VID0_PWM_1) >> 31`) to gate release of a retained open-loop teardown baseline (uninspected firmware/teardown paths are not claimed absent).
