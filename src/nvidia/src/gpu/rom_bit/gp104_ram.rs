@@ -33,20 +33,18 @@ impl<'a> VirtualFields<'a> {
         })
     }
 
-    // Packed read size is independent of the VBIOS-supplied stride.
+    // Packed read size is independent of VBIOS stride; `index < self.count` guards trailing ROM.
     fn record(&self, index: usize, width: usize) -> Option<&[u8]> {
-        self.records
-            .get(index.checked_mul(self.stride)?..)?
-            .get(..width)
+        let off = (index < self.count).then(|| index.checked_mul(self.stride))??;
+        self.records.get(off..)?.get(..width)
     }
 }
 
 fn read_register(io: &mut impl RegisterIo, address: u32) -> Result<u32, NvStatus> {
-    let value = io.read32(address)?;
-    if is_pri_error(value) {
-        return Err(crate::rmapi::status::INVALID_STATE);
-    }
-    Ok(value)
+    let v = io.read32(address)?;
+    (!is_pri_error(v))
+        .then_some(v)
+        .ok_or(crate::rmapi::status::INVALID_STATE)
 }
 
 // _nv000354rm reads the V1 Virtual Fields token. With no decoded selector 5,
@@ -58,27 +56,18 @@ fn read_strap(
 ) -> Result<u32, NvStatus> {
     let direct = |io: &mut _| read_register(io, STRAP).map(|word| word & 31);
     // _nv037435rm reads the packed payload even when V1 declares fewer bytes.
-    let pointers = token.and_then(|token| match (token.data_version, token.data_size) {
-        (1, _) => {
-            let data = token_data(rom, token, 6)?;
-            Some((
-                u32::from(le::idx::u16(data, 0)),
-                u32::from(le::idx::u16(data, 2)),
-            ))
-        }
-        (2, 12..) => {
-            let data = token_data(rom, token, 12)?;
-            Some((le::idx::u32(data, 0), le::idx::u32(data, 4)))
-        }
+    let pointers = token.and_then(|t| match (t.data_version, t.data_size) {
+        (1, _) => token_data(rom, t, 6)
+            .map(|d| (u32::from(le::idx::u16(d, 0)), u32::from(le::idx::u16(d, 2)))),
+        (2, 12..) => token_data(rom, t, 12).map(|d| (le::idx::u32(d, 0), le::idx::u32(d, 4))),
         _ => None,
     });
     let Some((field_ptr, register_ptr)) = pointers else {
         return direct(io);
     };
-    let (Some(fields), Some(registers)) = (
-        VirtualFields::at(rom, field_ptr),
-        VirtualFields::at(rom, register_ptr),
-    ) else {
+    let Some((fields, registers)) =
+        VirtualFields::at(rom, field_ptr).zip(VirtualFields::at(rom, register_ptr))
+    else {
         return direct(io);
     };
     let mut value: Option<u32> = None;
@@ -118,17 +107,11 @@ fn read_strap(
         let field_value = (word >> low) & mask;
         value = Some(value.unwrap_or(0).wrapping_shl(width) | field_value);
     }
-    match value {
-        Some(v) => Ok(v),
-        None => direct(io),
-    }
+    value.map_or_else(|| direct(io), Ok)
 }
 
 /// RAM technology cached by MemorySystem PreInitLocked for the posted P4.
-///
-/// Reads the FBIO mode first. The selected memory information record takes
-/// precedence; a missing table falls back to GP104's FBIO decoder. A decoded
-/// unknown is zero, as reported by FB_GET_INFO_V2 index 0xd.
+/// Falls back to GP104's FBIO decoder if the memory table is missing; unknown is 0.
 pub fn gp104_ram_type(rom: &[u8], io: &mut impl RegisterIo) -> Result<u32, NvStatus> {
     let location = locate(rom, 0).map_err(|_| BOUNDS)?;
     if location.status != NvStatus::OK {
@@ -136,8 +119,7 @@ pub fn gp104_ram_type(rom: &[u8], io: &mut impl RegisterIo) -> Result<u32, NvSta
     }
     let virtual_token = find_bit_token(rom, location.offset, BitTokenId::Virtual)?;
     let memory_token = find_bit_token(rom, location.offset, BitTokenId::Memory)?;
-    // On first software initialization _nv060116rm propagates these
-    // _nv037435rm token errors before the MemorySystem RAM probe.
+    // _nv037435rm token errors propagated by _nv060116rm before MemorySystem RAM probe.
     if memory_token.is_some_and(|t| t.data_version == 3 && t.data_size < 33)
         || virtual_token.is_some_and(|t| t.data_version == 2 && t.data_size < 12)
     {
@@ -155,7 +137,7 @@ pub fn gp104_ram_type(rom: &[u8], io: &mut impl RegisterIo) -> Result<u32, NvSta
     let Some(memory) = memory_token else {
         return Ok(fallback);
     };
-    // _nv037435rm chooses the packed reader from the token version and length.
+    // _nv037435rm (0x261bf4..0x261c15): v3 requires data_size >= 33, then unpacks "1b11d" (45 B).
     let packed_bytes = match (memory.data_version, memory.data_size) {
         (2, 13..15) => 13,
         (2, 15..29) => 15,
@@ -171,17 +153,14 @@ pub fn gp104_ram_type(rom: &[u8], io: &mut impl RegisterIo) -> Result<u32, NvSta
     } else {
         le::idx::u32(data, 5)
     };
-    if pointer == 0 {
-        return Ok(fallback);
-    }
-    Ok(rom
-        .get(pointer as usize..)
+    Ok((pointer != 0)
+        .then(|| rom.get(pointer as usize..))
+        .flatten()
         .and_then(|table| group_zero_ram_type(table, strap))
         .unwrap_or(fallback))
 }
 
-// _nv000180rm's packed format selection. A failed memory-table read requests
-// the FBIO fallback. A decoded table without a match leaves the group at zero.
+// _nv000180rm packed format selection; failed read falls back to FBIO, no match returns 0.
 fn group_zero_ram_type(table: &[u8], strap: u32) -> Option<u32> {
     let h = table.get(..5)?;
     if h[0] != 0x10 || h[1] < 5 || !matches!(h[2], 4 | 5 | 7..=12 | 14) {
@@ -240,24 +219,36 @@ mod tests {
     #[test]
     fn direct_and_virtual_straps_stride_and_faults() {
         let (vreg, fuse, jtag) = (0x1234, 0x21004, REG_PDISP_FUSE_1373A0);
-        let mut rom = [0u8; 64];
-        let tok = Some(BitTokenEntry {
-            id: b'V',
-            data_version: 1,
-            data_size: 6,
-            data_ptr: 1,
-        });
+        let vtok = |v, sz, ptr| {
+            Some(BitTokenEntry {
+                id: b'V',
+                data_version: v,
+                data_size: sz,
+                data_ptr: ptr,
+            })
+        };
         let s = |r: &[u8], t, io: &[(u32, u32)]| read_strap(r, t, &mut MockIo(io));
+        let mut rom = [0u8; 64];
         le::idx::copy(&mut rom[1..5], &[8, 0, 24, 0]);
         le::idx::copy(&mut rom[8..14], &[1, 3, 1, 5, 0x80, 0]);
         le::idx::copy(&mut rom[24..28], &[1, 13, 1, 0x30]);
         le::set::u32(&mut rom, 28, vreg);
+        let tok = vtok(1, 6, 1);
         for (t, addr) in [(None, STRAP), (tok, vreg)] {
             for err in [0xbad0_0103, u32::MAX] {
                 assert_eq!(s(&rom, t, &[(addr, err)]), Err(INVALID_STATE));
             }
             assert_eq!(s(&rom, t, &[(addr, 3)]), Ok(3));
         }
+        // Virtual v2 token (u32 pointers at +0/+4).
+        le::set::u32(&mut rom, 48, 8);
+        le::set::u32(&mut rom, 52, 24);
+        assert_eq!(s(&rom, vtok(2, 12, 48), &[(vreg, 6)]), Ok(6));
+        // Out-of-count register index (1 == count) within ROM must not read trailing MMIO.
+        rom[40] = 0x30;
+        le::set::u32(&mut rom, 41, 0xdead_beef);
+        le::idx::copy(&mut rom[8..14], &[1, 3, 1, 5, 0x80, 0x04]);
+        assert_eq!(s(&rom, tok, &[(STRAP, 9)]), Ok(9));
         // Stride > packed width (field 5>3, reg 15>13) decodes fuse aperture.
         le::idx::copy(&mut rom[8..16], &[1, 5, 1, 5, 0x82, 0x00, 0xaa, 0xbb]);
         le::idx::copy(&mut rom[24..28], &[1, 15, 1, 0x30]);
@@ -273,10 +264,12 @@ mod tests {
             gp104_ram_type(r, &mut MockIo(&[(FBPA_FBIO_BROADCAST, m), (STRAP, s)]))
         };
         assert_eq!(gp104_ram_type(&[0u8; 2], &mut MockIo(&[])), Err(BOUNDS));
-        let bad_v = build_rom(&[(BitTokenId::Virtual, 2, 11, 0x40)]);
-        let bad_m = build_rom(&[(BitTokenId::Memory, 3, 32, 0x40)]);
-        assert_eq!(ram(&bad_v, 0, 0), Err(NvStatus(0x40)));
-        assert_eq!(ram(&bad_m, 0, 0), Err(NvStatus(0x40)));
+        for tok in [
+            (BitTokenId::Virtual, 2, 11, 0x40),
+            (BitTokenId::Memory, 3, 32, 0x40),
+        ] {
+            assert_eq!(ram(&build_rom(&[tok]), 0, 0), Err(NvStatus(0x40)));
+        }
         // Group 0 wins: GDDR5 (3->8), HBM2 (6->15), GDDR5X (8->16); group 1 ignored.
         let mut rom = build_rom(&[(BitTokenId::Memory, 2, 13, 0x40)]);
         le::set::u16(&mut rom, 0x43, 0x80);
@@ -288,6 +281,12 @@ mod tests {
         for (strap, want) in [(1, 8), (2, 15), (3, 16), (4, 0)] {
             assert_eq!(ram(&rom, 4, strap), Ok(want));
         }
+        // Memory v3 (data_size=33, u32 ptr at +5): 45 B at EOF decodes, 44 B falls back.
+        let mut v3 = build_rom(&[(BitTokenId::Memory, 3, 33, 211)]);
+        le::set::u32(&mut v3, 216, 0x80);
+        le::idx::copy(&mut v3[0x80..0x99], &rows);
+        assert_eq!(ram(&v3, 4, 3), Ok(16));
+        assert_eq!(ram(&v3[..255], 4, 3), Ok(8));
         // Unpopulated (kind=15) and missing memory token fall back to FBIO mode (< 12).
         le::idx::copy(&mut rom[0x80..0x8a], &[0x10, 5, 5, 1, 0, 0x1f, 0, 0, 0, 0]);
         for (mode, want) in [(4, 8), (7, 15), (8, 16), (12, 0)] {
