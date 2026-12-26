@@ -3591,6 +3591,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 if pascal_ecc_mask != 0 {
                                     poll_and_publish_legacy_fbpa_ecc(lease, pci, pascal_ecc_mask);
                                 }
+                                #[cfg(not(nv_rs_edu_guest))]
+                                if gp102_events_started {
+                                    crate::gp102_events::recheck_parked_stall(pci);
+                                }
                             }
                             3 => nv_rs_runtime_hshub_complete(pci, -95),
                             rc => {
@@ -3599,16 +3603,12 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                                 }
                                 break;
                             }
-                            #[cfg(not(nv_rs_edu_guest))]
-                            if gp102_events_started {
-                                crate::gp102_events::recheck_parked_stall(pci);
-                            }
                         }
                     }
                 }
                 #[cfg(not(nv_rs_edu_guest))]
-                if let Some((saved, slot_idx)) = gm107_elcg_saved.as_ref() {
-                    if let Err(err) = restore_gm107_elcg(pci, lease, saved, *slot_idx) {
+                if let Some(slot_idx) = gm107_elcg_saved {
+                    if let Err(err) = restore_gm107_elcg(pci, lease, slot_idx) {
                         park_err = park_err.or(Some(err));
                     }
                 }
@@ -3938,8 +3938,9 @@ struct Gm107ElcgRecoverySlot {
     pending: bool,
     in_recovery: bool,
     module_pinned: bool,
+    has_saved: bool,
     ident: Gm107DieIdentity,
-    saved: Option<nv_rs_core::gpu::maxwell_elcg::ElcgSaved>,
+    saved: nv_rs_core::gpu::maxwell_elcg::ElcgSaved,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -3948,8 +3949,9 @@ const EMPTY_GM107_ELCG_SLOT: Gm107ElcgRecoverySlot = Gm107ElcgRecoverySlot {
     pending: false,
     in_recovery: false,
     module_pinned: false,
+    has_saved: false,
     ident: EMPTY_GM107_DIE_IDENTITY,
-    saved: None,
+    saved: nv_rs_core::gpu::maxwell_elcg::ElcgSaved::zeroed(),
 };
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4009,13 +4011,75 @@ fn gm107_elcg_module_put() {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn init_elcg_saved_zero(
+    slot: &mut core::mem::MaybeUninit<nv_rs_core::gpu::maxwell_elcg::ElcgSaved>,
+) -> &mut nv_rs_core::gpu::maxwell_elcg::ElcgSaved {
+    // SAFETY: Zeroing every byte of `ElcgSaved` yields a valid `ElcgMode::Off`, `None` idle filters, and zeroed `orig`.
+    unsafe {
+        let p = slot.as_mut_ptr() as *mut u8;
+        let mut i = 0;
+        while i < core::mem::size_of::<nv_rs_core::gpu::maxwell_elcg::ElcgSaved>() {
+            p.add(i).write_volatile(0);
+            i += 1;
+        }
+        slot.assume_init_mut()
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn copy_elcg_saved(
+    dst: &mut nv_rs_core::gpu::maxwell_elcg::ElcgSaved,
+    src: &nv_rs_core::gpu::maxwell_elcg::ElcgSaved,
+) {
+    dst.mode = src.mode;
+    dst.valid_mask = src.valid_mask;
+    dst.enabled_mask = src.enabled_mask;
+    dst.idle0 = src.idle0;
+    dst.idle1 = src.idle1;
+    let mut i = 0;
+    while i < nv_rs_core::gpu::maxwell_elcg::ELCG_SLOT_COUNT {
+        // SAFETY: `dst.orig[i]` is uniquely borrowed and aligned; volatile store prevents LLVM from emitting `memcpy`.
+        unsafe { core::ptr::write_volatile(&mut dst.orig[i], src.orig[i]) };
+        i += 1;
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn clear_gm107_elcg_slot(slot: &mut Gm107ElcgRecoverySlot) {
+    slot.occupied = false;
+    slot.pending = false;
+    slot.in_recovery = false;
+    slot.module_pinned = false;
+    slot.has_saved = false;
+    slot.ident.boot0 = 0;
+    slot.ident.pci_device = 0;
+    slot.ident.subsys = 0;
+    slot.ident.dsn = 0;
+    copy_uuid16(&mut slot.ident.silicon_uuid, &[0u8; 16]);
+    slot.saved.mode = nv_rs_core::gpu::maxwell_elcg::ElcgMode::Off;
+    slot.saved.valid_mask = 0;
+    slot.saved.enabled_mask = 0;
+    slot.saved.idle0 = None;
+    slot.saved.idle1 = None;
+    let mut i = 0;
+    while i < nv_rs_core::gpu::maxwell_elcg::ELCG_SLOT_COUNT {
+        // SAFETY: `slot.saved.orig[i]` is uniquely borrowed and aligned; volatile store prevents LLVM from emitting `memset`.
+        unsafe { core::ptr::write_volatile(&mut slot.saved.orig[i], 0) };
+        i += 1;
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 fn gm107_elcg_release_reserved(slot_idx: usize) {
     let was_pinned = {
         let _lock = Gm107ElcgLockGuard::lock();
         // SAFETY: `GM107_ELCG_LOCK` serializes exclusive access; `slot_idx < 32` was reserved by this session.
         let slots = unsafe { &mut *GM107_ELCG_RECOVERY.0.get() };
         let pinned = slots[slot_idx].module_pinned;
-        slots[slot_idx] = EMPTY_GM107_ELCG_SLOT;
+        clear_gm107_elcg_slot(&mut slots[slot_idx]);
         pinned
     };
     if was_pinned {
@@ -4030,17 +4094,13 @@ fn gm107_elcg_release_reserved(slot_idx: usize) {
 /// `RETAINED_GV100_RECOVERY`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn gm107_elcg_retain_pending(
-    slot_idx: usize,
-    saved: &nv_rs_core::gpu::maxwell_elcg::ElcgSaved,
-) {
+fn gm107_elcg_mark_pending(slot_idx: usize) {
     use core::sync::atomic::Ordering;
     {
         let _lock = Gm107ElcgLockGuard::lock();
-        // SAFETY: `GM107_ELCG_LOCK` serializes exclusive access; `slot_idx < 32` holds the pre-acquired pin.
+        // SAFETY: `GM107_ELCG_LOCK` serializes exclusive access; `slot_idx < 32` holds the pre-acquired pin and baseline.
         let slots = unsafe { &mut *GM107_ELCG_RECOVERY.0.get() };
         slots[slot_idx].pending = true;
-        slots[slot_idx].saved = Some(*saved);
     }
     GM107_ELCG_PENDING_COUNT.fetch_add(1, Ordering::AcqRel);
 }
@@ -4080,7 +4140,7 @@ fn apply_gm107_elcg(
     lease: &GpuLease,
     pci_device: u16,
     mode: nv_rs_core::gpu::maxwell_elcg::ElcgMode,
-) -> Result<Option<(nv_rs_core::gpu::maxwell_elcg::ElcgSaved, usize)>, i32> {
+) -> Result<Option<usize>, i32> {
     use core::sync::atomic::Ordering;
     let has_pending = gm107_elcg_has_pending_candidate(pci, lease, pci_device);
     // Fast-path: zero BAR0 reads when Off and no pending record can match this die.
@@ -4098,7 +4158,10 @@ fn apply_gm107_elcg(
         return if has_pending { Err(-5) } else { Ok(None) };
     };
     if has_pending {
-        let pending_entry = {
+        let mut retained_slot =
+            core::mem::MaybeUninit::<nv_rs_core::gpu::maxwell_elcg::ElcgSaved>::uninit();
+        let retained = init_elcg_saved_zero(&mut retained_slot);
+        let pending_idx = {
             let _lock = Gm107ElcgLockGuard::lock();
             // SAFETY: `GM107_ELCG_LOCK` serializes exclusive mutable access to `GM107_ELCG_RECOVERY`.
             let slots = unsafe { &mut *GM107_ELCG_RECOVERY.0.get() };
@@ -4110,13 +4173,10 @@ fn apply_gm107_elcg(
                     continue;
                 }
                 if gm107_die_matches(&slot.ident, &ident) {
-                    if slot.pending && !slot.in_recovery {
-                        if let Some(saved) = slot.saved {
-                            slot.in_recovery = true;
-                            found = Some((idx, saved));
-                        } else {
-                            busy = true;
-                        }
+                    if slot.pending && !slot.in_recovery && slot.has_saved {
+                        slot.in_recovery = true;
+                        copy_elcg_saved(retained, &slot.saved);
+                        found = Some(idx);
                     } else {
                         busy = true;
                     }
@@ -4135,9 +4195,9 @@ fn apply_gm107_elcg(
                 Ok(None)
             }
         }?;
-        if let Some((idx, retained)) = pending_entry {
+        if let Some(idx) = pending_idx {
             let (writes, failed) =
-                nv_rs_core::gpu::maxwell_elcg::restore_maxwell_elcg(&mut guard, &retained);
+                nv_rs_core::gpu::maxwell_elcg::restore_maxwell_elcg(&mut guard, retained);
             drop(guard);
             let note = writes | (u32::from(failed) << 31);
             if failed {
@@ -4156,7 +4216,7 @@ fn apply_gm107_elcg(
                 // SAFETY: `GM107_ELCG_LOCK` serializes exclusive access; `idx` came from the table enumeration above.
                 let slots = unsafe { &mut *GM107_ELCG_RECOVERY.0.get() };
                 let pinned = slots[idx].module_pinned;
-                slots[idx] = EMPTY_GM107_ELCG_SLOT;
+                clear_gm107_elcg_slot(&mut slots[idx]);
                 pinned
             };
             GM107_ELCG_PENDING_COUNT.fetch_sub(1, Ordering::AcqRel);
@@ -4209,16 +4269,17 @@ fn apply_gm107_elcg(
         } else if ambiguous {
             Err(-5)
         } else if let Some(idx) = free_idx {
-            let mut stored_ident = ident;
-            copy_uuid16(&mut stored_ident.silicon_uuid, &ident.silicon_uuid);
-            slots[idx] = Gm107ElcgRecoverySlot {
-                occupied: true,
-                pending: false,
-                in_recovery: false,
-                module_pinned: true,
-                ident: stored_ident,
-                saved: None,
-            };
+            let slot = &mut slots[idx];
+            slot.occupied = true;
+            slot.pending = false;
+            slot.in_recovery = false;
+            slot.module_pinned = true;
+            slot.has_saved = false;
+            slot.ident.boot0 = ident.boot0;
+            slot.ident.pci_device = ident.pci_device;
+            slot.ident.subsys = ident.subsys;
+            slot.ident.dsn = ident.dsn;
+            copy_uuid16(&mut slot.ident.silicon_uuid, &ident.silicon_uuid);
             Ok(idx)
         } else {
             Err(-28)
@@ -4242,7 +4303,14 @@ fn apply_gm107_elcg(
         gm107_elcg_release_reserved(slot_idx);
         return Ok(None);
     }
-    Ok(Some((saved, slot_idx)))
+    {
+        let _lock = Gm107ElcgLockGuard::lock();
+        // SAFETY: `GM107_ELCG_LOCK` serializes exclusive access; `slot_idx < 32` is exclusively owned by this session.
+        let slots = unsafe { &mut *GM107_ELCG_RECOVERY.0.get() };
+        copy_elcg_saved(&mut slots[slot_idx].saved, &saved);
+        slots[slot_idx].has_saved = true;
+    }
+    Ok(Some(slot_idx))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4250,23 +4318,32 @@ fn apply_gm107_elcg(
 fn restore_gm107_elcg(
     pci: *mut core::ffi::c_void,
     lease: &GpuLease,
-    saved: &nv_rs_core::gpu::maxwell_elcg::ElcgSaved,
     slot_idx: usize,
 ) -> Result<(), i32> {
     // SAFETY: Caller holds the runtime park session for `lease`; BAR0 remains mapped until guard drop.
     let mut guard = match unsafe { lease.lock_register_io() } {
         Ok(g) => g,
         Err(err) => {
-            gm107_elcg_retain_pending(slot_idx, saved);
+            gm107_elcg_mark_pending(slot_idx);
             // SAFETY: `pci` is the live PCI device token for this open GPU lease.
             unsafe { nv_rs_bringup_note(pci, NOTE_GM107_ELCG_RESTORE, 0x8000_0000) };
             return Err(err);
         }
     };
-    let (writes, failed) = nv_rs_core::gpu::maxwell_elcg::restore_maxwell_elcg(&mut guard, saved);
+    let mut retained_slot =
+        core::mem::MaybeUninit::<nv_rs_core::gpu::maxwell_elcg::ElcgSaved>::uninit();
+    let retained = init_elcg_saved_zero(&mut retained_slot);
+    {
+        let _lock = Gm107ElcgLockGuard::lock();
+        // SAFETY: `GM107_ELCG_LOCK` serializes exclusive access; `slot_idx < 32` belongs to this session.
+        let slots = unsafe { &*GM107_ELCG_RECOVERY.0.get() };
+        copy_elcg_saved(retained, &slots[slot_idx].saved);
+    }
+    let (writes, failed) =
+        nv_rs_core::gpu::maxwell_elcg::restore_maxwell_elcg(&mut guard, retained);
     drop(guard);
     if failed {
-        gm107_elcg_retain_pending(slot_idx, saved);
+        gm107_elcg_mark_pending(slot_idx);
     } else {
         gm107_elcg_release_reserved(slot_idx);
     }
