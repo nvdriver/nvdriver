@@ -121,6 +121,7 @@ static bool mock_fail_alloc;
 static int mock_alloc_calls;
 static int mock_free_calls;
 static int mock_live_allocs;
+static size_t mock_last_size;
 static gfp_t mock_last_gfp;
 
 static u64 mock_mono_ns;
@@ -148,6 +149,7 @@ void ktime_get_real_ts64(struct timespec64 *ts)
 void *kvzalloc(size_t size, gfp_t gfp)
 {
     ++mock_alloc_calls;
+    mock_last_size = size;
     mock_last_gfp = gfp;
     if (mock_fail_alloc)
         return NULL;
@@ -175,6 +177,7 @@ static void reset_store_mocks(void)
     mock_fail_alloc = false;
     mock_alloc_calls = 0;
     mock_free_calls = 0;
+    mock_last_size = 0;
     mock_last_gfp = 0;
 }
 
@@ -239,13 +242,13 @@ static void test_clock_store_adapter(void)
     reset_store_mocks();
     mock_fail_alloc = true;
     assert(nv_rs_clock_store_alloc(64) == NULL);
-    assert(mock_alloc_calls == 1 && mock_last_gfp == GFP_KERNEL && mock_live_allocs == 0);
+    assert(mock_alloc_calls == 1 && mock_last_size == 64 && mock_last_gfp == GFP_KERNEL && mock_live_allocs == 0);
 
     /* Normal allocation returns zero-filled memory with GFP_KERNEL. */
     reset_store_mocks();
     unsigned char *buf = nv_rs_clock_store_alloc(256);
     assert(buf != NULL);
-    assert(mock_alloc_calls == 1 && mock_last_gfp == GFP_KERNEL && mock_live_allocs == 1);
+    assert(mock_alloc_calls == 1 && mock_last_size == 256 && mock_last_gfp == GFP_KERNEL && mock_live_allocs == 1);
     for (size_t i = 0; i < 256; ++i)
         assert(buf[i] == 0);
 
