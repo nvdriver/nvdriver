@@ -3433,6 +3433,14 @@ fn run_runtime_engines(
                                                         xbar_to_khz,
                                                     } => {
                                                         let eff = saved.cur_gpc_ndiv;
+                                                        if nv_rs_core::gpu::gv100_p0_boost::read_gv100_gpc_nafll_ndiv(regs)
+                                                            != Some(eff)
+                                                        {
+                                                            // The write was lost without an error. Try again in the
+                                                            // next second.
+                                                            retune_failed = true;
+                                                            return None;
+                                                        }
                                                         retune_saved = Some(saved);
                                                         retune_khz = Some((
                                                             gpc_from_khz,

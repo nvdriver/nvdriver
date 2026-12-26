@@ -142,6 +142,8 @@ struct Reg {
     icd_writes: RefCell<Vec<u32>>,
     fan_source: u32,
     fan_reads: usize,
+    /// The GPC clock ignores its writes.
+    gpc_deaf: bool,
     /// The clock and temperature registers, for the tests that set clocks.
     clocks: BTreeMap<u32, u32>,
     /// Each write to the GPC clock, and the rail at that time.
@@ -170,6 +172,9 @@ impl RegisterIo for Reg {
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         if offset == GPC_REQUEST {
             self.gpc_writes.push(((value >> 4) as u16 & 0x1ff, self.rail_uv()));
+            if self.gpc_deaf {
+                return Ok(());
+            }
         }
         // Only the PMU moves the rail: a direct write to its PWM is lost.
         if !matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
@@ -194,6 +199,7 @@ impl Default for Reg {
             icd_writes: RefCell::new(Vec::new()),
             fan_source: 0x0800_0000,
             fan_reads: 0,
+            gpc_deaf: false,
             clocks: BTreeMap::new(),
             gpc_writes: Vec::new(),
             hbm_celsius: Cell::new(None),
@@ -4332,6 +4338,34 @@ fn a_partial_thermal_downstep_keeps_the_hot_ceiling_in_the_same_tick() {
         assert!(io.registers.gpc_ndiv() <= 174, "writes {:?}", io.registers.gpc_writes);
         seconds(io, &mut run, 2);
         assert_eq!(io.registers.gpc_ndiv(), 160);
+    });
+}
+
+/// The GPC ignores its writes while the card gets hot under a power limit. The retune of the next second does not take
+/// the clock for lowered, and the step is made once the writes arrive again.
+#[test]
+fn a_hot_gpc_that_ignored_its_writes_is_lowered_later() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        ask(|asked| (asked.gpc_ndiv, asked.power_limit_mw) = (172, 150_000));
+        for (power_mw, ticks) in [(100_000, 15), (158_000, 1), (149_000, 4)] {
+            io.copy_out_power = vec![(0, power_mw)];
+            for _ in 0..ticks {
+                tick_once(io, &mut run);
+            }
+        }
+        assert_eq!(io.registers.gpc_ndiv(), 170);
+        io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 82);
+        io.registers.gpc_deaf = true;
+        for _ in 0..8 {
+            tick_once(io, &mut run);
+        }
+        let cur_gpc_ndiv = run.p0_state.restore.unwrap().cur_gpc_ndiv;
+        assert_eq!((io.registers.gpc_ndiv(), cur_gpc_ndiv, run.p0_state.boost_dirty), (170, 170, true));
+        io.registers.gpc_deaf = false;
+        seconds(io, &mut run, 2);
+        let cur_gpc_ndiv = run.p0_state.restore.unwrap().cur_gpc_ndiv;
+        assert_eq!((io.registers.gpc_ndiv(), cur_gpc_ndiv, run.p0_state.boost_dirty), (160, 160, false));
     });
 }
 
