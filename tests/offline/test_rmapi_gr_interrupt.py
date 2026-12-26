@@ -85,6 +85,10 @@ impl LiveEngine {
         panic!("fixture has no PFIFO interrupt");
     }
 
+    fn service_pfifo_of_msi_owner(&mut self, _: &mut FatalFaultBatch) -> bool {
+        false
+    }
+
     /* ENGINE_METHODS */
 }
 

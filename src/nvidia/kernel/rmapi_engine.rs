@@ -2547,13 +2547,6 @@ impl LiveEngine {
         if crate::gp102_events::owns_enables(self.pci) {
             if let Some(batch) = follow_up {
                 batch.set_gpu_id(self.gpu_id);
-                // First the faults of PFIFO, as below: `service_interrupts` clears an error of a PBDMA or
-                // a switch timeout (Xid 32 and 8) without a report.
-                let _ = StormGuardedServicer::new(PMC_BIT_PFIFO).thread_service_into_with_sink(
-                    &mut KeepEnables(self),
-                    &mut ServiceOutcome::default(),
-                    batch,
-                );
                 self.service_interrupts(batch);
             }
             return;
@@ -9890,6 +9883,37 @@ impl LiveEngine {
         }
     }
 
+    /// PFIFO of a GP102 whose MSI handler owns the PMC enables: an error of a PBDMA or a switch
+    /// timeout is reported (Xid 32 and 8) before it is cleared, and stays pending while `faults` has
+    /// no room. `false` on every other GPU, which this leaves alone.
+    #[cfg(not(nv_rs_edu_guest))]
+    fn service_pfifo_of_msi_owner(&mut self, faults: &mut FatalFaultBatch) -> bool {
+        if !crate::gp102_events::owns_enables(self.pci) {
+            return false;
+        }
+        let _ = StormGuardedServicer::new(PMC_BIT_PFIFO).thread_service_into_with_sink(
+            &mut KeepEnables(self),
+            &mut ServiceOutcome::default(),
+            faults,
+        );
+        // No PFIFO interrupt comes back for an error that had no room: the worker polls again.
+        if (self.rd32(0x2100) & (1 << 29 | 1 << 8)) != 0 && !faults.can_accept() {
+            // SAFETY: only sets a flag of the queue of this GPU, under its own lock.
+            unsafe { nv_rs_rmapi_pgraph_rc_request_poll(self.gpu_id) };
+        }
+        // Not `clear_pfifo_pbdma_intrs`, which clears these errors without a report.
+        self.queue_pascal_mmu_faults();
+        if self.hub_mmu_fault_status().is_some_and(|fstat| fstat != 0 && fstat != u32::MAX) {
+            self.wr32(0x10_0e60, 0x8000_0000);
+        }
+        true
+    }
+
+    #[cfg(nv_rs_edu_guest)]
+    fn service_pfifo_of_msi_owner(&mut self, _faults: &mut FatalFaultBatch) -> bool {
+        false
+    }
+
     /// Services pending PFIFO runlist events (`0x2a00`, `_nv028258rm`) and PGRAPH
     /// interrupts/SW methods (`0x400100`, `_nv032696rm` -> `_nv031677rm`:
     /// `0x023c` `_nv033593rm`, `0x0238` `_nv033606rm`, `0x0250` `_nv033585rm`).
@@ -9902,14 +9926,16 @@ impl LiveEngine {
         if fifo == u32::MAX {
             return;
         }
-        if (fifo & 0x4000_0000) != 0 {
-            let rl_evt = self.rd32(0x2a00);
-            if rl_evt != 0 && rl_evt != u32::MAX {
-                self.wr32(0x2a00, rl_evt);
+        if !self.service_pfifo_of_msi_owner(faults) {
+            if (fifo & 0x4000_0000) != 0 {
+                let rl_evt = self.rd32(0x2a00);
+                if rl_evt != 0 && rl_evt != u32::MAX {
+                    self.wr32(0x2a00, rl_evt);
+                }
             }
-        }
-        if (fifo & !0x4000_0000) != 0 {
-            self.clear_pfifo_pbdma_intrs();
+            if (fifo & !0x4000_0000) != 0 {
+                self.clear_pfifo_pbdma_intrs();
+            }
         }
         for _ in 0..64 {
             // A successful BAR read can still return a PRI error word.
@@ -10003,8 +10029,9 @@ impl nv_rs_core::gpu::gr_golden::Io for LiveEngine {
     }
 }
 
-/// Drops the writes of the PMC enables and the MSI rearm, which belong to `gp102_events`, and the
-/// acknowledge of `0x2100`, whose bit 28 (MMU fault) only `clear_pfifo_pbdma_intrs` may decide.
+/// Drops the writes of the PMC enables and the MSI rearm, which belong to `gp102_events`, and bit 28
+/// (MMU fault) of an acknowledge of `0x2100`, which only [`LiveEngine::queue_pascal_mmu_faults`] may
+/// decide.
 #[cfg(not(nv_rs_edu_guest))]
 struct KeepEnables<'a>(&'a mut LiveEngine);
 
@@ -10015,7 +10042,8 @@ impl RegisterIo for KeepEnables<'_> {
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         match offset {
-            0x160 | 0x180 | XVE_EOI | 0x2100 => Ok(()),
+            0x160 | 0x180 | XVE_EOI => Ok(()),
+            0x2100 => RegisterIo::write32(self.0, offset, value & !(1 << 28)),
             _ => RegisterIo::write32(self.0, offset, value),
         }
     }
@@ -30316,9 +30344,72 @@ mod tests {
                 engine.arm_pgraph_irq_capturing(Some(&mut FatalFaultBatch::new(GPU)));
                 let queued: Vec<_> = SCHEDULED_RC.take().iter().map(|f| (f.0, f.1)).collect();
                 assert_eq!(queued, [(0x300 << 12, 31)]);
-                assert!(mock_writes_to(0x2100).iter().all(|&w| w & (1 << 28) == 0));
+                // Bit 28 is taken out of the acknowledge of both passes.
+                assert_eq!(mock_writes_to(0x2100), [0, 0]);
             }
             LIVE_PCI_IRQ.set(false);
+            crate::gp102_events::own_enables_for_test(mock.pci(), false);
+            // SAFETY: as above.
+            unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
+        }
+    }
+
+    /// The poll and the graphics interrupt of a GP102 both end in `service_interrupts`. An error of a
+    /// PBDMA or a switch timeout that finds no room stays pending there, also after the end of a
+    /// recovery, and the worker is asked to poll again. With room it gets its Xid.
+    #[test]
+    fn a_gp102_poll_keeps_a_pfifo_error_until_it_can_report_it() {
+        const GPU: u32 = 0x0b00;
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        for (intr, xid, context) in [(1u32 << 29, 32, 0x300), (1 << 8, 8, 0x200)] {
+            let mock = MockPraminGuard::install();
+            mock.with(|m| m.fecs_golden_ok = true);
+            let node = crate::rmapi_node::test_rmapi_node();
+            // SAFETY: the test holds the pool lock and owns the node; no other borrow is live.
+            let (pool, table) = unsafe {
+                (&mut *crate::rmapi_node::test_engine_pool(), &mut (*node.node).classes.channels)
+            };
+            let golden = nv_rs_core::gpu::gr_golden::GoldenRegions::default();
+            let plan = test_gv100_bar2_plan();
+            assert_eq!(
+                pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table),
+                Ok(())
+            );
+            pool.by_gpu_mut(GPU).unwrap().arch_mode = EngineArchMode::Pascal(ChipId::Gp102);
+            crate::gp102_events::own_enables_for_test(mock.pci(), true);
+            mock.with(|m| {
+                m.plain_regs.extend([(0, 0x1320_00a1), (0x2100, intr | 1 << 30), (0x2a00, 1)]);
+                m.plain_regs.extend([(0x25a0, 2), (0x254c, 0xa), (0x40_0100, 0), (0x40_9b00, 0x8000_0200)]);
+                m.plain_regs.extend([(0x4_2108, 1), (0x4_2148, 0), (0x2794, 0x8000_0300), (0x259c, 0)]);
+                m.reg_writes.clear();
+            });
+            SCHEDULED_RC.take();
+            POLL_REQUESTS.take();
+            RC_RING_FULL.set(true);
+            // SAFETY: the test holds the pool lock; the borrows of the pool above are not used again
+            // before it returns.
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(GPU) };
+            // SAFETY: as above.
+            let engine = unsafe { (*crate::rmapi_node::test_engine_pool()).by_gpu_mut(GPU) }.unwrap();
+            LIVE_PCI_IRQ.set(true);
+            engine.arm_pgraph_irq_capturing(Some(&mut FatalFaultBatch::new(GPU)));
+            LIVE_PCI_IRQ.set(false);
+            assert!(SCHEDULED_RC.take().is_empty(), "{xid}");
+            assert!(mock_writes_to(0x2100).is_empty(), "{xid}");
+            assert!(mock_writes_to(0x4_2108).is_empty(), "{xid}");
+            assert_eq!(POLL_REQUESTS.take(), [GPU, GPU], "{xid}");
+            assert_eq!(mock_writes_to(0x2a00).first(), Some(&1), "{xid}");
+            RC_RING_FULL.set(false);
+            // SAFETY: as above.
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(GPU) };
+            let queued: Vec<_> = SCHEDULED_RC.take().iter().map(|f| (f.0, f.1)).collect();
+            assert_eq!(queued, [(context << 12, xid)]);
+            let cleared = if xid == 32 {
+                mock_writes_to(0x4_2108).first() == Some(&1)
+            } else {
+                mock_writes_to(0x2100).iter().any(|&w| w & intr != 0)
+            };
+            assert!(cleared && POLL_REQUESTS.take().is_empty(), "{xid}");
             crate::gp102_events::own_enables_for_test(mock.pci(), false);
             // SAFETY: as above.
             unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
