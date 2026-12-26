@@ -62,7 +62,8 @@ SNAKE_CASE = re.compile(r"[a-z][a-z0-9]{0,15}(_[a-z0-9]{1,16}){3,}")  # kept in 
 
 SHA = re.compile(r"\b[0-9a-f]{7,64}\b")  # also digit-free ones such as deadbee
 HEX = re.compile(r"\b0x[0-9a-fA-F]+\b")
-PATH = re.compile(r"(?:[A-Za-z]:)?(?:\.{0,2}/)?[\w.@+~-]+(?:/[\w.@+~-]+)+(?::\d+)*")
+# A match starts where a run of name characters starts, so a long run without a slash is scanned once, not per character
+PATH = re.compile(r"(?<![\w.@+~-])(?:[A-Za-z]:)?(?:\.{0,2}/)?[\w.@+~-]+(?:/[\w.@+~-]+)+(?::\d+)*")
 NUMBER = re.compile(r"\d+")
 
 

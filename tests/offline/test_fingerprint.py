@@ -1,5 +1,6 @@
 import datetime
 import importlib.util
+import time
 import unittest
 from pathlib import Path
 
@@ -133,6 +134,11 @@ class Fingerprint(unittest.TestCase):
         self.assertNotEqual(fp.fingerprint(long + "alpha"), fp.fingerprint(long + "beta"))
         deep = "/home/runner/work/open-gpu-kernel-modules/open-gpu-kernel-modules/src/a.rs:5"
         self.assertEqual(fp.fingerprint(f"error: {deep}: boom"), fp.fingerprint("error: /tmp/x/src/a.rs:5: boom"))
+
+    def test_a_long_run_without_a_slash_is_hashed_in_linear_time(self):
+        start = time.monotonic()
+        fp.fingerprint("error: " + "-" * 100_000)
+        self.assertLess(time.monotonic() - start, 10)
 
     def test_make_issue_contains_only_the_failure(self):
         error = "make: *** [Makefile:84: check] Error 1"
