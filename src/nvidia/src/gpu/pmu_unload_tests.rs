@@ -149,10 +149,11 @@ fn unload_requires_a_full_clean_detach_reply() {
 
 #[test]
 fn unload_requires_a_clean_detached_event_after_wait_reply() {
+    // The PMU sends DETACHED with length 0x10, which becomes 0x14 in the size field.
     for (length, event_number, bad_checksum, detached) in [
-        (0x14, 2, 0, true),
-        (0x14, 2, 1, false),
-        (0x14, 3, 0, false),
+        (0x10, 2, 0, true),
+        (0x10, 2, 1, false),
+        (0x10, 3, 0, false),
         (8, 2, 0, false),
     ] {
         let (mut model, mut transport) = Model::started(1, 1);
