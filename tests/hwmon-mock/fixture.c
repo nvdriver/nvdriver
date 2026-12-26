@@ -1877,6 +1877,43 @@ static void test_fan_pwm_and_rpm_channels(void)
     nv_rs_hwmon_unregister_dev(&mock_dev_other);
 }
 
+static void test_invalidated_temp_limits_clear_only_temp_thresholds(void)
+{
+    long val = -1;
+
+    memset(&mock_hwmon, 0, sizeof(mock_hwmon));
+    CHECK(nv_rs_hwmon_register_dev(&mock_dev, 68) == 0,
+          "temp-limit invalidation register_dev succeeds");
+    nv_rs_hwmon_set_limits(68, 39500, 96, 101);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_power, hwmon_power_cap, 0, &val) == 0 &&
+              val == 39500000L,
+          "temp-limit invalidation starts with valid power1_cap");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_temp, hwmon_temp_max, 0, &val) == 0 &&
+              val == 96000L,
+          "temp-limit invalidation starts with valid temp1_max");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_temp, hwmon_temp_crit, 0, &val) == 0 &&
+              val == 101000L,
+          "temp-limit invalidation starts with valid temp1_crit");
+
+    nv_rs_hwmon_invalidate_temp_limits(68);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_power, hwmon_power_cap, 0, &val) == 0 &&
+              val == 39500000L,
+          "temp-limit invalidation preserves power1_cap");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_temp, hwmon_temp_max, 0, &val) == -ENODATA,
+          "temp-limit invalidation clears temp1_max");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_temp, hwmon_temp_crit, 0, &val) == -ENODATA,
+          "temp-limit invalidation clears temp1_crit");
+
+    nv_rs_hwmon_set_limits(68, 0, 91, 0);
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_temp, hwmon_temp_max, 0, &val) == 0 &&
+              val == 91000L,
+          "partial re-publish sets new temp1_max");
+    CHECK(nv_rs_hwmon_read(&mock_dev, hwmon_temp, hwmon_temp_crit, 0, &val) == -ENODATA,
+          "partial re-publish leaves omitted temp1_crit cleared");
+
+    nv_rs_hwmon_unregister_dev(&mock_dev);
+}
+
 #else /* !IS_ENABLED(CONFIG_HWMON) */
 
 static int failures;
@@ -1907,6 +1944,7 @@ static void test_disabled_hwmon_stubs(void)
     nv_rs_hwmon_mark_polled(77);
     nv_rs_hwmon_invalidate_volt(77);
     nv_rs_hwmon_set_limits(77, 15000, 85, 95);
+    nv_rs_hwmon_invalidate_temp_limits(77);
     nv_rs_hwmon_unregister_dev(&mock_dev);
     CHECK(nv_rs_hwmon_register(NULL) == 0, "disabled pci register succeeds as no-op");
     nv_rs_hwmon_unregister(NULL);
@@ -1960,6 +1998,7 @@ int main(void)
     test_reregister_does_not_reinit_sample_lock();
     test_preempted_direct_publishers_recheck_slot_under_lock();
     test_fan_pwm_and_rpm_channels();
+    test_invalidated_temp_limits_clear_only_temp_thresholds();
 #else
     test_disabled_hwmon_stubs();
 #endif

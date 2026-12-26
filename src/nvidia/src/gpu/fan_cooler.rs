@@ -203,6 +203,14 @@ fn pwm_ratio_to_fxp16(duty: u32, period: u32) -> Option<u32> {
 /// `NV_PGC6_SCI_FAN_CFG1` (`0x0011_8f14`; verified in stock `580.178.04` `_nv051329rm`:
 /// `[12:0]` = raw duty ticks, bit 31 = pending update).
 pub const NV_PGC6_SCI_FAN_CFG1: u32 = 0x0011_8f14;
+/// Maxwell (`GM107`–`GM206`) `PGC6_SCI_FAN` period/control register (`0x0010_eb10`;
+/// verified in stock `580.178.04` `_nv051587rm`, `_nv051328rm`, `_nv051338rm`).
+pub const NV_PGC6_SCI_FAN_CFG0_MAXWELL: u32 = 0x0010_eb10;
+/// Maxwell (`GM107`–`GM206`) `PGC6_SCI_FAN` duty/update register (`0x0010_eb14`;
+/// verified in stock `580.178.04` `_nv051328rm`, `_nv051333rm`).
+pub const NV_PGC6_SCI_FAN_CFG1_MAXWELL: u32 = 0x0010_eb14;
+/// Bit 31 of `SCI_FAN_CFG1`: pending update trigger (`_nv051333rm`).
+pub const SCI_FAN_CFG1_UPDATE_BIT: u32 = 1 << 31;
 /// Bit 24 of `NV_PGC6_SCI_FAN_CFG0`: SCI fan PWM sharing enabled (`_nv051339rm`).
 pub const SCI_FAN_CFG0_SHARING_ENABLE: u32 = 1 << 24;
 
@@ -227,6 +235,62 @@ pub fn read_live_sci_fan_pwm_fxp16(cfg0: u32, cfg1: u32, inverted: bool) -> Opti
         raw_duty
     };
     pwm_ratio_to_fxp16(duty, period)
+}
+
+/// Selects live fan PWM telemetry for Maxwell and non-Maxwell GPUs.
+///
+/// Returns `(pwm_fxp16, from_maxwell_sci)`:
+/// - On passive cards (`cooler_built == Some(false)`), returns `(None, false)`.
+/// - On Maxwell (`is_maxwell`), prefers `PGC6_SCI_FAN` only when VBIOS DCB 4.1 GPIO
+///   polarity (`sci_polarity`) is known (`Some(inverted)`), otherwise falls back to
+///   `NV_THERM_PWM0/1_SHARED` without claiming the Maxwell SCI hwmon slot.
+pub fn select_maxwell_fan_pwm_fxp16(
+    is_maxwell: bool,
+    cooler_built: Option<bool>,
+    sci_polarity: Option<bool>,
+    sci_regs: Option<(u32, u32)>,
+    therm_regs: Option<(u32, u32)>,
+) -> (Option<u32>, bool) {
+    if cooler_built == Some(false) {
+        return (None, false);
+    }
+    if is_maxwell
+        && let Some(inverted) = sci_polarity
+        && let Some((cfg0, cfg1)) = sci_regs
+        && let Some(fxp16) = read_live_sci_fan_pwm_fxp16(cfg0, cfg1, inverted)
+    {
+        return (Some(fxp16), true);
+    }
+    let therm = therm_regs.and_then(|(pwm0, pwm1)| read_live_pwm_fxp16(pwm0, pwm1));
+    (therm, false)
+}
+
+/// Action to apply to the kernel hwmon fan PWM channel after updating Maxwell SCI telemetry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaxwellSciHwmonAction {
+    NoChange,
+    PublishPwm(u32),
+    ClearOwned,
+}
+
+/// Tracks whether the Maxwell SCI path owns the published hwmon fan PWM reading.
+///
+/// Only invalidates the hwmon PWM channel when ownership transitions from `true` to `false`,
+/// leaving non-Maxwell and tachometer publishers untouched.
+pub fn reconcile_maxwell_sci_hwmon(
+    owned: &mut bool,
+    selected_pwm_fxp16: Option<u32>,
+    from_maxwell_sci: bool,
+) -> MaxwellSciHwmonAction {
+    if from_maxwell_sci && let Some(fxp16) = selected_pwm_fxp16 {
+        *owned = true;
+        return MaxwellSciHwmonAction::PublishPwm(fxp16_to_hwmon_pwm(fxp16));
+    }
+    if core::mem::replace(owned, false) {
+        MaxwellSciHwmonAction::ClearOwned
+    } else {
+        MaxwellSciHwmonAction::NoChange
+    }
 }
 
 /// Thermal word that stock hands to the PMU as the `MAXFAN` event mask, whole
@@ -954,6 +1018,103 @@ mod tests {
         );
         assert_eq!(read_live_sci_fan_pwm_fxp16(0xbadf_5040, 500, true), None);
         assert_eq!(read_live_sci_fan_pwm_fxp16(cfg0, u32::MAX, true), None);
+
+        // Quadro K2200 (GM107) Maxwell SCI_FAN active-high: 0x10eb10 = 0x1a00_03e8 (period=1000),
+        // 0x10eb14 = 0x0000_012b (raw duty=299 -> 29.9% -> 0x4c8b -> hwmon pwm1=76).
+        let k2200 = read_live_sci_fan_pwm_fxp16(0x1a00_03e8, 0x0000_012b, false).unwrap();
+        assert_eq!(k2200, 0x4c8b);
+        assert_eq!((k2200 * 100 + 0x8000) >> 16, 30);
+        assert_eq!(fxp16_to_hwmon_pwm(k2200), 76);
+    }
+
+    #[test]
+    fn select_maxwell_fan_pwm_respects_polarity_and_source() {
+        let sci_cfg0 = 0x1a00_03e8; // period=1000, enabled
+        let sci_cfg1 = 300;
+        let therm = Some((0x0100_00d8, 0x0000_006c)); // 50% (0x8000)
+
+        // Active-high Maxwell uses SCI and marks from_maxwell_sci = true.
+        assert_eq!(
+            select_maxwell_fan_pwm_fxp16(
+                true,
+                Some(true),
+                Some(false),
+                Some((sci_cfg0, sci_cfg1)),
+                therm
+            ),
+            (Some(0x4ccd), true)
+        );
+        // Active-low Maxwell inverts duty (1000 - 300 = 700 -> 70% = 0xb333).
+        assert_eq!(
+            select_maxwell_fan_pwm_fxp16(
+                true,
+                Some(true),
+                Some(true),
+                Some((sci_cfg0, sci_cfg1)),
+                therm
+            ),
+            (Some(0xb333), true)
+        );
+        // Unknown polarity falls back to NV_THERM without claiming SCI hwmon slot.
+        assert_eq!(
+            select_maxwell_fan_pwm_fxp16(true, Some(true), None, Some((sci_cfg0, sci_cfg1)), therm),
+            (Some(0x8000), false)
+        );
+        // Non-Maxwell ignores SCI and does not set from_maxwell_sci.
+        assert_eq!(
+            select_maxwell_fan_pwm_fxp16(
+                false,
+                Some(true),
+                Some(false),
+                Some((sci_cfg0, sci_cfg1)),
+                therm
+            ),
+            (Some(0x8000), false)
+        );
+        // Passive card suppresses both sources.
+        assert_eq!(
+            select_maxwell_fan_pwm_fxp16(
+                true,
+                Some(false),
+                Some(false),
+                Some((sci_cfg0, sci_cfg1)),
+                therm
+            ),
+            (None, false)
+        );
+    }
+
+    #[test]
+    fn reconcile_maxwell_sci_hwmon_tracks_ownership_and_clears_once() {
+        let mut owned = false;
+
+        // Non-Maxwell / unowned tick never touches hwmon.
+        assert_eq!(
+            reconcile_maxwell_sci_hwmon(&mut owned, Some(0x8000), false),
+            MaxwellSciHwmonAction::NoChange
+        );
+        assert!(!owned);
+
+        // Maxwell SCI active claims ownership and publishes PWM.
+        assert_eq!(
+            reconcile_maxwell_sci_hwmon(&mut owned, Some(0x4c8b), true),
+            MaxwellSciHwmonAction::PublishPwm(76)
+        );
+        assert!(owned);
+
+        // SCI disappears while shared THERM reports 50%: clear owned channel once.
+        assert_eq!(
+            reconcile_maxwell_sci_hwmon(&mut owned, Some(0x8000), false),
+            MaxwellSciHwmonAction::ClearOwned
+        );
+        assert!(!owned);
+
+        // Subsequent non-SCI ticks leave hwmon alone (e.g. non-Maxwell / tach publishers).
+        assert_eq!(
+            reconcile_maxwell_sci_hwmon(&mut owned, Some(0x8000), false),
+            MaxwellSciHwmonAction::NoChange
+        );
+        assert!(!owned);
     }
 }
 

@@ -7610,6 +7610,26 @@ pub fn try_read_prom_vbios_fan_cooler_built(rd32: impl FnMut(u64) -> Option<u32>
     status.finish(built)
 }
 
+/// Reads the primary `FAN_PWM` (`0x09` / alias `0x7b`) polarity from the VBIOS DCB 4.1
+/// GPIO table (`active_low`: `true` when `on_data == 0`). Returns `None` if the PROM read
+/// fails or no valid DCB 4.1 `FAN_PWM` entry exists.
+#[inline(never)]
+pub fn try_read_prom_vbios_fan_pwm_inverted(rd32: impl FnMut(u64) -> Option<u32>) -> Option<bool> {
+    use crate::gpu::dcb_gpio::{find_dcb41_gpio_by_func_with, find_dcb41_gpio_table_with};
+
+    let mut status = PromReadStatus::default();
+    let active_low = {
+        let mut raw = status.reader(rd32);
+        let len = PROM_BYTES as usize;
+        let mut rd_u8 = |off: usize| prom_byte_opt(&mut raw, off);
+        find_dcb41_gpio_table_with(len, &mut rd_u8)
+            .flatten()
+            .and_then(|gpio_off| find_dcb41_gpio_by_func_with(gpio_off, len, 0x09, &mut rd_u8))
+            .map(|entry| entry.active_low)
+    };
+    status.finish(active_low)
+}
+
 /// Whether stock 580.178.04 builds its Fan 2.x Fan Cooler `BOARDOBJGRP` (`OBJFAN+0x139`
 /// `bFan2xEnabled`) from this VBIOS (`BIT 'P'` version 2 dword 22 = slot `0x58`).
 ///
@@ -11392,6 +11412,60 @@ mod tests {
             prom[0x300 + first] = 0;
             assert_eq!(classify(&prom), Some(false));
         }
+    }
+
+    #[test]
+    fn try_read_prom_vbios_fan_pwm_inverted_decodes_polarity_and_errors() {
+        let build_prom = |gpio_row: Option<[u8; 5]>| {
+            let mut prom = std::vec![0u8; 0x500];
+            // DCB pointer at 0x36 -> 0x100
+            prom[0x36..0x38].copy_from_slice(&0x100u16.to_le_bytes());
+            // DCB 4.1 header (27 bytes) with signature 0x4edcbdcb at +6 and GPIO ptr 0x200 at +10
+            prom[0x100] = 0x41;
+            prom[0x101] = 27;
+            prom[0x106..0x10a].copy_from_slice(&0x4edc_bdcb_u32.to_le_bytes());
+            prom[0x10a..0x10c].copy_from_slice(&0x200u16.to_le_bytes());
+            // GPIO 4.1 table at 0x200
+            if let Some(row) = gpio_row {
+                prom[0x200..0x206].copy_from_slice(&[0x41, 6, 1, 5, 0, 0]);
+                prom[0x206..0x20b].copy_from_slice(&row);
+            } else {
+                prom[0x200..0x206].copy_from_slice(&[0x41, 6, 0, 5, 0, 0]);
+            }
+            prom
+        };
+
+        // Active-high FAN_PWM (0x09, on_data bit 6 set -> 0x40).
+        let active_high = build_prom(Some([0x10, 0x09, 0x00, 0x80, 0x40]));
+        assert_eq!(
+            try_read_prom_vbios_fan_pwm_inverted(try_prom_reader(&active_high)),
+            Some(false)
+        );
+        // Active-low FAN_PWM (0x09, on_data bit 6 clear -> 0x00).
+        let active_low = build_prom(Some([0x10, 0x09, 0x00, 0x80, 0x00]));
+        assert_eq!(
+            try_read_prom_vbios_fan_pwm_inverted(try_prom_reader(&active_low)),
+            Some(true)
+        );
+        // Alias 0x7b active-low.
+        let alias_low = build_prom(Some([0x10, 0x7b, 0x00, 0x80, 0x00]));
+        assert_eq!(
+            try_read_prom_vbios_fan_pwm_inverted(try_prom_reader(&alias_low)),
+            Some(true)
+        );
+        // Missing FAN_PWM row.
+        let empty = build_prom(None);
+        assert_eq!(
+            try_read_prom_vbios_fan_pwm_inverted(try_prom_reader(&empty)),
+            None
+        );
+        // Failed PROM read on the GPIO row.
+        let fail_addr = PROM_BASE + 0x208;
+        let mut rd = prom_reader(&active_high);
+        assert_eq!(
+            try_read_prom_vbios_fan_pwm_inverted(move |addr| (addr != fail_addr).then(|| rd(addr))),
+            None
+        );
     }
 
     #[test]
