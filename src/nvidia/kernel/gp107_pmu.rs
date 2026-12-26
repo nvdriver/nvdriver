@@ -7114,65 +7114,53 @@ impl ClockHardware {
         if !*mclk_p0_active {
             return Ok(());
         }
-        if active_subp0 == gp104_mclk::SCOPE_TAG {
-            let down = match Self::gp104_board(io)? {
-                Some(board) => board.down,
-                None => return Err(NvStatus::NOT_SUPPORTED),
-            };
-            let res = Self::run_gp104_steps(io, transport, seq_buf, down);
-            match res {
-                Ok(()) => {
-                    *mclk_p0_active = false;
-                    Self::log_mclk_snapshot(io, 0x0404);
-                }
-                Err(err) => {
-                    io.note(0x4c47_01df, err.0 | 0x8400_0000);
-                    Self::log_mclk_restore_fault(io);
-                }
-            }
-            return res;
-        }
+        let gp104 = active_subp0 == gp104_mclk::SCOPE_TAG;
         let res: Result<(), NvStatus> = (|| {
-            // Phase D1: P0 (5508 MHz) -> P5 (810 MHz) (0x137300 at L1044177).
-            // Evidence class: original-driver mmiotrace observation
-            // (reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:1044065-1050081).
-            Self::write_fbpa_050_all(io, false)?;
-            Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
-            io.write_register(0x0013_7300, 0x2000_0103)?;
-            let pad_b08 = io.register_checked(0x009a_0b08)?;
-            let pad_b18 = io.register_checked(0x009a_0b18)?;
-            let n3 = Self::write_seq_words_in(seq_buf, |w| {
-                gp10x_mclk_p0::build_seq3_p0_to_p5(active_subp0, pad_b08, pad_b18, w)
-            })?;
-            Self::run_seq_words_in(seq_buf, io, transport, n3, 3)?;
-            Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_P5)?;
-            Self::write_fbpa_050_all(io, true)?;
-            Self::log_mclk_snapshot(io, 0x0303);
+            if gp104 {
+                let board = Self::gp104_board(io)?.ok_or(NvStatus::NOT_SUPPORTED)?;
+                Self::run_gp104_steps(io, transport, seq_buf, board.down)?;
+            } else {
+                // Phase D1: P0 (5508 MHz) -> P5 (810 MHz) (0x137300 at L1044177).
+                // Evidence class: original-driver mmiotrace observation
+                // (reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:1044065-1050081).
+                Self::write_fbpa_050_all(io, false)?;
+                Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
+                io.write_register(0x0013_7300, 0x2000_0103)?;
+                let pad_b08 = io.register_checked(0x009a_0b08)?;
+                let pad_b18 = io.register_checked(0x009a_0b18)?;
+                let n3 = Self::write_seq_words_in(seq_buf, |w| {
+                    gp10x_mclk_p0::build_seq3_p0_to_p5(active_subp0, pad_b08, pad_b18, w)
+                })?;
+                Self::run_seq_words_in(seq_buf, io, transport, n3, 3)?;
+                Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_P5)?;
+                Self::write_fbpa_050_all(io, true)?;
+                Self::log_mclk_snapshot(io, 0x0303);
 
-            // Phase D2: P5 (810 MHz) -> P8 (405 MHz) (0x137300 at L1083593).
-            // Evidence class: original-driver mmiotrace observation
-            // (reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:1083449-1087563).
-            Self::write_fbpa_050_all(io, false)?;
-            Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
-            io.write_register(0x0013_7300, 0x2000_0103)?;
-            let n4 = Self::write_seq_words_in(seq_buf, |w| {
-                gp10x_mclk_p0::build_seq4_p5_to_p8(active_subp0, w)
-            })?;
-            Self::run_seq_words_in(seq_buf, io, transport, n4, 4)?;
-            Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
-            Self::write_fbpa_050_all(io, false)?;
+                // Phase D2: P5 (810 MHz) -> P8 (405 MHz) (0x137300 at L1083593).
+                // Evidence class: original-driver mmiotrace observation
+                // (reports/original-mmiotrace-gp102-mclk-p0/mmiotrace.txt:1083449-1087563).
+                Self::write_fbpa_050_all(io, false)?;
+                Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
+                io.write_register(0x0013_7300, 0x2000_0103)?;
+                let n4 = Self::write_seq_words_in(seq_buf, |w| {
+                    gp10x_mclk_p0::build_seq4_p5_to_p8(active_subp0, w)
+                })?;
+                Self::run_seq_words_in(seq_buf, io, transport, n4, 4)?;
+                Self::write_pairs(io, &gp10x_mclk_p0::FBPA_04XX_SAFE)?;
+                Self::write_fbpa_050_all(io, false)?;
+            }
             // The SEQ RPC reply alone does not establish that the PLL/training
-            // waits inside SEQ3/SEQ4 completed; require the same positive P8
-            // register readback the teardown path uses before reporting the
-            // restore and clearing `mclk_p0_active`, so a failed transition
-            // cannot let the caller lower the rail.
+            // waits inside SEQ3/SEQ4 (GP104: the replayed down steps) completed;
+            // require the same positive P8 register readback the teardown path
+            // uses before reporting the restore and clearing `mclk_p0_active`,
+            // so a failed transition cannot let the caller lower the rail.
             Self::read_mclk_p8_status(io, false)?;
             *mclk_p0_active = false;
-            Self::log_mclk_snapshot(io, 0x0304);
+            Self::log_mclk_snapshot(io, if gp104 { 0x0404 } else { 0x0304 });
             Ok(())
         })();
         if let Err(err) = res {
-            io.note(0x4c47_01df, err.0 | 0x8000_0000);
+            io.note(0x4c47_01df, err.0 | if gp104 { 0x8400_0000 } else { 0x8000_0000 });
             Self::log_mclk_restore_fault(io);
         }
         res
