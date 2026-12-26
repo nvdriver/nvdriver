@@ -244,14 +244,16 @@ pub(crate) fn find_live_generation(mut pred: impl FnMut(*mut c_void) -> bool) ->
 }
 
 /// # Safety
-/// Caller retains the managed driver base. Hardware/IRQ/deferred users must be
-/// quiesced before base release, as for owner_remove. This makes the GPU removed
-/// and unpublishes its key under one registry lock; it does not free the base.
+/// Caller retains the managed driver base and passes a valid, readable pointer
+/// to initialized `Key` storage in `key` (or null, which is rejected).
+/// Hardware/IRQ/deferred users must be quiesced before base release, as for
+/// owner_remove. This makes the GPU removed and unpublishes its key under one
+/// registry lock; it does not free the base.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_gpu_registry_retire(gpu: *mut KernelGpu, key: *const Key) -> i32 {
     // SAFETY: caller upholds `nv_rs_gpu_registry_retire`'s contract (`gpu` is a live driver
-    // base and `key` is readable, aligned `Key` storage checked below); `Locked::acquire`
-    // serializes slot removal and `nv_rs_gpu_mark_removed`.
+    // base and non-null `key` points to readable `Key` storage; nullness and alignment are
+    // checked below); `Locked::acquire` serializes slot removal and `nv_rs_gpu_mark_removed`.
     unsafe {
         if gpu.is_null()
             || key.is_null()

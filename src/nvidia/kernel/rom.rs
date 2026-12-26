@@ -62,6 +62,8 @@ impl PromSnapshot {
     /// Caller must hold actual resolved PF-monolithic factory policy for this
     /// owning GPU, establish PROM access eligibility and choose this source at
     /// the original constructor stage. Boot identity alone cannot prove that.
+    /// Caller must execute in sleepable context without holding spinlocks, RCU
+    /// read locks, or this GPU's operation mutex (which `lock_register_io` acquires).
     /// The module execution-context contract of GpuLease applies through Drop.
     /// This does not perform VBIOS signature/checksum validation, normalization,
     /// source priority, or establish GPU readiness.
@@ -72,9 +74,8 @@ impl PromSnapshot {
     ) -> Result<Self, i32> {
         // SAFETY: `nv_rs_rom_buffer_alloc(bytes)` returns `bytes` initialized bytes or null
         // (checked via `NonNull::new`), `snapshot` owns `buffer` immediately so any error drops
-        // it, `lock_register_io()` serializes this GPU's operation mutex in sleepable non-recursive
-        // context and drops `registers` before returning, and caller upholds
-        // `capture_selected_prom`'s factory/context contract.
+        // it, caller upholds `capture_selected_prom`'s factory and sleepable/non-recursive
+        // locking preconditions for `lock_register_io()`, and `registers` drops before return.
         unsafe {
             let (architecture, implementation) = owner.identity()?;
             let source =

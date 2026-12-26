@@ -259,7 +259,7 @@ impl<I: Identity> Operation<'_, I> {
             let mut defaults = initial.defaults;
             defaults.gpu = Some(gpu);
             self.record.defaults = Some(defaults);
-            // SAFETY: caller upholds `configure`'s same-owner serialization contract and
+            // SAFETY: caller upholds `initialize`'s same-owner serialization contract and
             // `defaults.gpu` matches this validated `parent`.
             unsafe { parent.commit_timeout_defaults(&defaults) }.map_err(Error::Parent)?;
             let params = config::linux_params(
@@ -286,7 +286,7 @@ impl<I: Identity> Operation<'_, I> {
                 defaults.scaled = true;
             }
             self.record.defaults = Some(defaults);
-            // SAFETY: caller upholds `configure`'s same-owner serialization contract and
+            // SAFETY: caller upholds `initialize`'s same-owner serialization contract and
             // `defaults.gpu` matches this validated `parent`.
             unsafe { parent.commit_timeout_defaults(&defaults) }.map_err(Error::Parent)?;
             let fields = parent.timeout_fields().map_err(Error::Parent)?;
