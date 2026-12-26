@@ -972,11 +972,44 @@ void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status,
     }
     *gpu = *root = *gpu_ctrl_status = *root_ctrl_status = *irq = 0;
 }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
+static bool test_irq_ctl_armed = false;
+static int test_irq_quiesce_rc = 0;
+static int test_irq_arm_rc = 0;
+static u32 test_irq_quiesce_calls = 0;
+static u32 test_irq_arm_calls = 0;
+void nv_rs_test_irq_ctl_arm(bool armed, int quiesce_rc, int arm_rc)
+{
+    test_irq_ctl_armed = armed;
+    test_irq_quiesce_rc = quiesce_rc;
+    test_irq_arm_rc = arm_rc;
+    test_irq_quiesce_calls = 0;
+    test_irq_arm_calls = 0;
+}
+u32 nv_rs_test_irq_quiesce_calls(void) { return test_irq_quiesce_calls; }
+u32 nv_rs_test_irq_arm_calls(void) { return test_irq_arm_calls; }
+int nv_rs_irq_arm(void *irq)
+{
+    (void)irq;
+    if (!test_irq_ctl_armed) {
+        fprintf(stderr, "unexpected kernel call: nv_rs_irq_arm\n");
+        abort();
+    }
+    test_irq_arm_calls++;
+    return test_irq_arm_rc;
+}
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close_lost, void *)
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
+int nv_rs_irq_quiesce(void *irq)
+{
+    (void)irq;
+    if (!test_irq_ctl_armed) {
+        fprintf(stderr, "unexpected kernel call: nv_rs_irq_quiesce\n");
+        abort();
+    }
+    test_irq_quiesce_calls++;
+    return test_irq_quiesce_rc;
+}
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)

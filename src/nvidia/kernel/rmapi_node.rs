@@ -10424,7 +10424,7 @@ unsafe fn rc_recover_fault_inner(
                         if irq_quiesced {
                             eng.refresh_pgraph_irq_servicer(false, &mut follow_up_faults);
                         } else {
-                            eng.arm_pgraph_irq_capturing(Some(&mut follow_up_faults));
+                            eng.arm_pgraph_irq_capturing(&mut follow_up_faults);
                         }
                     }
                     node.classes.channels.keep_sm_errors(eng, gpu_id, inst_ptr);
@@ -10732,6 +10732,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
                 }
             }
             engines.service_interrupts_for_gpu(gpu_id);
+            if let Some(eng) = engines.by_gpu_mut(gpu_id) {
+                let _ = eng.resume_gv100_hub_irq_if_paused();
+            }
             engines
                 .by_gpu_mut(gpu_id)
                 .map_or((0, core::ptr::null_mut()), |e| (e.runtime_gen, e.pci))
