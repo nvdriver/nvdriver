@@ -128,6 +128,12 @@ class Fingerprint(unittest.TestCase):
             self.assertIn("error: invalid configuration", fp.excerpt(mixed))
             self.assertNotEqual(fp.fingerprint(mixed), fp.fingerprint(log))
 
+    def test_the_key_is_not_truncated_and_ignores_the_workspace_path(self):
+        long = "error: " + "x " * 200
+        self.assertNotEqual(fp.fingerprint(long + "alpha"), fp.fingerprint(long + "beta"))
+        deep = "/home/runner/work/open-gpu-kernel-modules/open-gpu-kernel-modules/src/a.rs:5"
+        self.assertEqual(fp.fingerprint(f"error: {deep}: boom"), fp.fingerprint("error: /tmp/x/src/a.rs:5: boom"))
+
     def test_make_issue_contains_only_the_failure(self):
         error = "make: *** [Makefile:84: check] Error 1"
         self.assertEqual(fp.title(LOG_MAKE), "Build gate failed on master: " + error)

@@ -73,7 +73,7 @@ def clean_line(line: str) -> str:
     return re.sub(r"^\.{2,}", "", line)  # unittest progress dots in front of a message
 
 
-def sanitize(line: str) -> str:
+def sanitize(line: str, limit: int | None = MAX_LINE) -> str:
     """Make one log line safe to paste into an issue."""
     for rx in SECRETS:
         if rx.groups >= 2:
@@ -85,7 +85,7 @@ def sanitize(line: str) -> str:
     line = BLOB.sub(lambda m: m[0] if test and m.end() <= test.end() and m[0] == name and SNAKE_CASE.fullmatch(m[0])
                     else "[redacted]", line)
     line = line.replace("```", "'''").replace("@", "@​")
-    return line[:MAX_LINE]
+    return line[:limit]
 
 
 def normalize(line: str) -> str:
@@ -129,8 +129,11 @@ def error_lines(log: str, *, for_fingerprint: bool = False) -> list[str]:
 
 def fingerprint(log: str, jobs: list[str] | None = None) -> str:
     lines = error_lines(log, for_fingerprint=True) or [clean_line(x) for x in log.splitlines() if x.strip()][-10:]
-    norm = sorted({m[0] + normalize(sanitize(x[m.end():])) if (m := NAMED_FAILURE.match(x))
-                   else normalize(sanitize(x)) for x in lines})[:20]
+    def key(text: str) -> str:
+        # Paths go first, so the blob pass cannot cut one in half. No length limit: nothing here is published.
+        return normalize(sanitize(PATH.sub("<path>", text), limit=None))
+
+    norm = sorted({m[0] + key(x[m.end():]) if (m := NAMED_FAILURE.match(x)) else key(x) for x in lines})[:20]
     text = "\n".join(norm) + "|" + "|".join(sorted(jobs or []))
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
