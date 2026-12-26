@@ -17,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import zlib
 
 REPO = Path(__file__).resolve().parents[2]
 HANG_TIMEOUT = 60  # seconds; only ends a hung script: validate_all.sh runs these tests next to compilers
@@ -2059,16 +2060,36 @@ class TestExtractGv100Firmware(unittest.TestCase):
             tampered[80:112] = hashlib.sha256(tampered[offset:offset + size]).digest()
             pack.write_bytes(tampered)
             proc = run_verify(pack, "gp104-runtime")
-            if proc.returncode == 0:
-                self.assertIn("does not authenticate", proc.stderr)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("does not authenticate", proc.stderr)
 
-            # Compressed record (flags & 1 != 0) may have decoded_size != stored_bytes.
+            def raw_deflate(data: bytes) -> bytes:
+                comp = zlib.compressobj(wbits=-15)
+                return comp.compress(data) + comp.flush()
+
+            # Compressed record (flags & 1 != 0, including stock metadata bits like 0xb)
+            # must inflate to exactly decoded_size bytes; trailing bytes are ignored.
+            deflated_16 = raw_deflate(b"0123456789abcdef")
             comp_recs = [dict(r) for r in valid_recs]
-            comp_recs[0]["flags"] = 1
-            comp_recs[0]["decoded_size"] = 16
+            comp_recs[0].update(flags=0xb, decoded_size=16, stored=deflated_16 + b"\x00\x00",
+                                stored_bytes=len(deflated_16) + 2)
             pack.write_bytes(mod.pack_container(comp_recs))
             proc = run_verify(pack, "gp104-runtime")
             self.assertEqual(proc.returncode, 0, proc.stderr)
+
+            for case, payload, decoded_sz, err_pat in (
+                ("invalid_block_type", b"\xff\xff\xff\xff", 16, "invalid compressed payload"),
+                ("unterminated_dummy", b"abcd", 16, "compressed size mismatch"),
+                ("truncated_stream", deflated_16[:-2], 16, "compressed size mismatch|invalid compressed payload"),
+                ("decoded_too_short", raw_deflate(b"short12bytes"), 16, "compressed size mismatch"),
+                ("decoded_too_long", raw_deflate(b"0123456789abcdefXXXX"), 16, "compressed size mismatch"),
+            ):
+                with self.subTest(compressed_case=case):
+                    bad_comp = dict(valid_recs[0], flags=1, decoded_size=decoded_sz,
+                                    stored=payload, stored_bytes=len(payload))
+                    pack.write_bytes(mod.pack_container([bad_comp, *valid_recs[1:]]))
+                    with self.assertRaisesRegex(SystemExit, err_pat):
+                        mod.verify_pack(pack, "gp104-runtime")
 
             for flags, decoded, stored in ((0, 0, b""), (1, 0, b"abcd"), (1, 4, b"")):
                 with self.subTest(flags=flags, decoded=decoded, stored=stored):

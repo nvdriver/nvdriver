@@ -334,7 +334,9 @@ def verify_pack(pack_path: Path, family: str) -> None:
             raise SystemExit(
                 f"firmware pack duplicate descriptor {descriptor_id:#x} at {index}: {pack_path}"
             )
-        payload_ranges.append((pay_off, pay_off + stored_bytes, index, stored_sha256))
+        payload_ranges.append(
+            (pay_off, pay_off + stored_bytes, index, stored_sha256, flags, decoded_size)
+        )
         if bundle != 0:
             seen_bundles.add(bundle)
             seen_tagged.add((bundle, tag))
@@ -344,7 +346,7 @@ def verify_pack(pack_path: Path, family: str) -> None:
     payload_ranges.sort()
     prev_end = 0
     prev_index = -1
-    for start, end, index, _ in payload_ranges:
+    for start, end, index, _, _, _ in payload_ranges:
         if start < prev_end:
             raise SystemExit(
                 f"firmware pack overlapping payload ranges at {prev_index} and {index}: {pack_path}"
@@ -352,9 +354,25 @@ def verify_pack(pack_path: Path, family: str) -> None:
         prev_end = end
         prev_index = index
     view = memoryview(blob)
-    for start, end, index, stored_sha256 in payload_ranges:
-        if hashlib.sha256(view[start:end]).digest() != stored_sha256:
+    for start, end, index, stored_sha256, flags, decoded_size in payload_ranges:
+        payload = view[start:end]
+        if hashlib.sha256(payload).digest() != stored_sha256:
             raise SystemExit(f"firmware pack payload digest mismatch at {index}: {pack_path}")
+        if flags & 1:
+            # Real 580.178.04 descriptors carry metadata in higher flag bits (e.g. 0x2, 0xa, 0xb);
+            # matching firmware_unpack::unpack, bit 0 selects raw DEFLATE and trailing bytes are ignored.
+            inflater = zlib.decompressobj(-15)
+            try:
+                decoded = inflater.decompress(payload, decoded_size + 1)
+            except zlib.error as exc:
+                raise SystemExit(
+                    f"firmware pack invalid compressed payload at {index}: {pack_path}: {exc}"
+                ) from exc
+            if not inflater.eof or len(decoded) != decoded_size:
+                raise SystemExit(
+                    f"firmware pack compressed size mismatch at {index} "
+                    f"(decoded={len(decoded)}, expected={decoded_size}, eof={inflater.eof}): {pack_path}"
+                )
     missing_bundles = sorted(expected_bundles - seen_bundles)
     # Match Pack::descriptor(), which looks up by descriptor ID regardless of
     # whether the extractor emitted it via a bundle (e.g. gp100 0x114f6b0/0x114f6c8).
