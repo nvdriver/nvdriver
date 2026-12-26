@@ -242,6 +242,10 @@ pub(crate) struct Events {
     /// batch carries the count its own edges reached (615 runs the callbacks in the ISR pass that raised the head's
     /// counter, `kdispHandleVblank` -> `kheadProcessVblankCallbacks`, kern_disp.c:1755-1803).
     vblank_pending_edges: [AtomicU64; MAX_DISP_HEADS as usize],
+    /// Per head, every VBLANK serviced in hard IRQ, registration or not (wraps): the head's vblank counter
+    /// (620.85.02 `kdispHandleVblank` raises `KernelHead::Vblank.Counters.{Total,LowLatency}` per vblank,
+    /// kern_disp.c:1733-1765), answered by `NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_COUNTER` ([`vblank_count`]).
+    vblank_count: [AtomicU32; MAX_DISP_HEADS as usize],
     /// Bit `i` (0..32) set in hard IRQ from `NV_PDISP_FE_EVT_STAT_AWAKEN_WIN` (`0x611858`).
     awaken_win_pending: AtomicU32,
     /// Bit 0 set in hard IRQ from `NV_PDISP_FE_EVT_STAT_AWAKEN_OTHER` (`0x61185c`, Core channel).
@@ -678,6 +682,47 @@ mod vblank_edge_tests {
         assert!(table.entries.iter().all(|entry| entry.key.load(Ordering::Acquire) == 0));
         assert_eq!(table.arm(0x100, MAX_DISP_HEADS), None);
         assert!(table.entries.iter().all(|entry| entry.holders.load(Ordering::Acquire) == 0));
+    }
+}
+
+#[cfg(test)]
+mod vblank_count_tests {
+    use super::*;
+
+    unsafe extern "C" {
+        fn fixture_gsp_regs(on: bool);
+    }
+
+    /// Every VBLANK the hard IRQ services raises its own head's counter by one, with no vblank registration holding
+    /// the GPU's edge entry (the edge itself is then not counted); the other heads keep theirs.
+    #[test]
+    fn serviced_vblanks_raise_their_heads_counter() {
+        let cell = GSP_EVENT_EMPTY;
+        // SAFETY: the cell is a local of this test, never shared
+        let e = unsafe { &*cell.get() };
+        // SAFETY: a fixture switch without arguments that could be invalid; the kernel-unit tests run on one thread
+        unsafe { fixture_gsp_regs(true) };
+        let pci = core::ptr::null_mut();
+        let fire = |heads: u32| {
+            for head in 0..MAX_DISP_HEADS {
+                let s = if heads & (1 << head) != 0 { PDISP_HEAD_TIMING_VBLANK_BIT } else { 0 };
+                wr(pci, PDISP_HEAD_TIMING_STAT_BASE + 4 * head, s);
+            }
+            let (handled, _) = EventsTopBus { e }.ack_disp();
+            assert_eq!(handled, heads != 0);
+        };
+        let counts = || e.vblank_count.each_ref().map(|c| c.load(Ordering::Relaxed));
+        fire(1 << 2);
+        fire(1 << 2);
+        fire(1 << 3);
+        assert_eq!(counts(), [0, 0, 2, 1]);
+        fire(0);
+        fire((1 << 2) | (1 << 0));
+        assert_eq!(counts(), [1, 0, 3, 1]);
+        assert_eq!(e.vblank_pending.load(Ordering::Acquire), 0b1101);
+        assert!(e.vblank_pending_edges.iter().all(|edges| edges.load(Ordering::Acquire) == 0));
+        // SAFETY: as above
+        unsafe { fixture_gsp_regs(false) };
     }
 }
 
@@ -1226,6 +1271,12 @@ impl Events {
         self.kcb.is_stopped()
     }
 
+    /// A VBLANK of `head` as the hard IRQ counts it, for tests that have no register fixture.
+    #[cfg(test)]
+    pub(crate) fn count_vblank_for_test(&self, head: u32) {
+        self.vblank_count[head as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
     #[cfg(test)]
     pub(crate) fn new_stopped_for_test() -> Self {
         let ev = GSP_EVENT_EMPTY.into_inner();
@@ -1430,6 +1481,7 @@ impl Ga10xTopBus for EventsTopBus<'_> {
             if vb_last != 0 {
                 clr |= vb_last;
                 vblank_heads |= 1 << head;
+                self.e.vblank_count[head as usize].fetch_add(1, Ordering::Relaxed);
                 if let Some(edges) = count_vblank_edge(self.e.gpu.load(Ordering::Relaxed), head) {
                     self.e.vblank_pending_edges[head as usize].fetch_max(edges, Ordering::AcqRel);
                 }
@@ -1810,6 +1862,12 @@ pub(crate) fn stop(g: &mut Ga10xGpu, hardware_live: bool) {
     }
 }
 
+/// The vblank counter of `head` of `g` (`Events::vblank_count`), `None` for a head past `MAX_DISP_HEADS`. It moves
+/// while the head's VBLANK interrupt is on, i.e. while a registration holds it ([`set_vblank_intr`]); see SD-288.
+pub(crate) fn vblank_count(g: &Ga10xGpu, head: u32) -> Option<u32> {
+    Some(g.ev.vblank_count.get(head as usize)?.load(Ordering::Relaxed))
+}
+
 /// Enables or disables hardware head VBLANK timing interrupts for `head` (0..4) on a GA10x+ GPU:
 /// `NV_PDISP_FE_RM_INTR_EN_HEAD_TIMING(head)` (`0x611d80 + 4*head`, `v04_00..v05_01`) or
 /// `NV_PDISP_FE_RM_INTR_EN1_HEAD_TIMING(head)` (`0x611ef0 + 4*head`, `v05_02+` Blackwell).
@@ -2008,6 +2066,7 @@ const GSP_EVENT_EMPTY: core::cell::UnsafeCell<Events> = core::cell::UnsafeCell::
     pending: AtomicU32::new(0),
     vblank_pending: AtomicU32::new(0),
     vblank_pending_edges: [const { AtomicU64::new(0) }; MAX_DISP_HEADS as usize],
+    vblank_count: [const { AtomicU32::new(0) }; MAX_DISP_HEADS as usize],
     awaken_win_pending: AtomicU32::new(0),
     awaken_core_pending: AtomicU32::new(0),
     win_sem_pending: AtomicU32::new(0),

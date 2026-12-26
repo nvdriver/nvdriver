@@ -372,10 +372,11 @@ impl NvDispDmaChannelAllocParams {
 pub mod ctrl {
     pub const NV0073_CTRL_CMD_SYSTEM_GET_CAPS_V2: u32 = 0x0073_0101;
     pub const NV0073_CTRL_CMD_SYSTEM_GET_NUM_HEADS: u32 = 0x0073_0102;
-    pub const NV0073_CTRL_CMD_SYSTEM_GET_SCANLINE: u32 = 0x0073_0103;
-    pub const NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_COUNTER: u32 = 0x0073_0104;
-    pub const NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_ENABLE: u32 = 0x0073_0105;
-    pub const NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_ACTIVE: u32 = 0x0073_0106;
+    // `ctrl0073system.h` (580 and 620.85.02): message ids 0x04, 0x05, 0x06. `0x00730103` (580 `_nv025622rm`, 32
+    // bytes) is not one of them and 620.85.02 exports no such control.
+    pub const NV0073_CTRL_CMD_SYSTEM_GET_SCANLINE: u32 = 0x0073_0104;
+    pub const NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_COUNTER: u32 = 0x0073_0105;
+    pub const NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_ENABLE: u32 = 0x0073_0106;
     /// `NV0073_CTRL_CMD_SYSTEM_GET_SUPPORTED_DISPLAYS` (`0x00730107`, 12 bytes):
     /// REA of the stock `nvidia-modeset` caller (`_nv003169kms+0x8bf`) shows it
     /// passes only the subdevice instance and iterates the bitmask read from
@@ -557,21 +558,27 @@ pub struct Nv0073GetAllHeadMaskParams {
     pub head_mask: u32,
 }
 
-/// `NV0073_CTRL_SYSTEM_GET_SCANLINE_PARAMS` (`0x00730103`, 32 bytes, `_nv025622rm`).
+/// `NV0073_CTRL_SYSTEM_GET_SCANLINE_PARAMS` (`0x00730104`, 20 bytes, `_nv025650rm`; `ctrl0073system.h`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Nv0073GetScanlineParams {
     pub sub_device_instance: u32,
     pub head: u32,
     pub current_scanline: u32,
-    pub b_in_vblank: u8,
-    pub b_dsi_valid: u8,
-    pub pad0: u16,
-    pub dsi_scanline: u32,
-    pub rg_scanline: u32,
-    pub b_crc_valid: u8,
-    pub pad1: [u8; 3],
-    pub rg_vblank: u32,
+    pub b_stereo_eye_supported: u8,
+    pub pad0: [u8; 3],
+    pub stereo_eye: u32,
+}
+
+/// `NV0073_CTRL_SYSTEM_GET_VBLANK_COUNTER_PARAMS` (`0x00730105`, 16 bytes, `_nv025656rm`; `ctrl0073system.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Nv0073GetVblankCounterParams {
+    pub sub_device_instance: u32,
+    pub head: u32,
+    pub low_latency_hint: u8,
+    pub pad0: [u8; 3],
+    pub vertical_blank_counter: u32,
 }
 
 /// `NV0073_CTRL_SYSTEM_GET_SUPPORTED_PARAMS` (`0x00730116`, 12 bytes, `_nv025640rm`).
@@ -3292,20 +3299,20 @@ impl DisplayEngineState {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
                 let (_, active_y) = unpack_raster_active(self.raster_active[head as usize]);
-                wr_u32(params, 8, active_y);
-                params[12] = 1; // b_in_vblank
-                wr_u32(params, 20, active_y); // rg_scanline
-                wr_u32(params, 28, 1); // rg_vblank
+                wr_u32(params, 8, active_y); // currentScanline
+                params[12] = 0; // bStereoEyeSupported
+                wr_u32(params, 16, 0); // stereoEye
                 Some(NV_OK)
             }
             ctrl::NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_COUNTER => {
-                if params.len() < 12 {
+                if params.len() < core::mem::size_of::<Nv0073GetVblankCounterParams>() {
                     return Some(NV_ERR_INVALID_ARGUMENT);
                 }
+                // One count per head here, so `lowLatencyHint` (+8) selects nothing.
                 let head = rd_u32(params, 4);
                 match irqs.vblank_counter(head) {
                     Ok(cnt) => {
-                        wr_u32(params, 8, cnt);
+                        wr_u32(params, 12, cnt); // verticalBlankCounter
                         Some(NV_OK)
                     }
                     Err(e) => Some(e),
@@ -3711,7 +3718,10 @@ const _: () = {
     assert!(core::mem::offset_of!(NvDispDmaChannelAllocParams, p_control) == 0x10);
     assert!(core::mem::offset_of!(NvDispDmaChannelAllocParams, h_object_error) == 0x20);
     assert!(core::mem::size_of::<Nv0073GetNumHeadsParams>() == 12);
-    assert!(core::mem::size_of::<Nv0073GetScanlineParams>() == 32);
+    assert!(core::mem::size_of::<Nv0073GetScanlineParams>() == 20);
+    assert!(core::mem::offset_of!(Nv0073GetScanlineParams, stereo_eye) == 16);
+    assert!(core::mem::size_of::<Nv0073GetVblankCounterParams>() == 16);
+    assert!(core::mem::offset_of!(Nv0073GetVblankCounterParams, vertical_blank_counter) == 12);
     assert!(core::mem::size_of::<Nv0073GetSupportedParams>() == 12);
     assert!(core::mem::size_of::<Nv0073GetSupportedDisplaysParams>() == 12);
     assert!(core::mem::size_of::<Nv0073GetPclkLimitParams>() == 20);
@@ -4092,6 +4102,59 @@ mod tests {
             NV_OK
         );
         assert!(fl.locked);
+    }
+
+    /// `GET_SCANLINE`, `GET_VBLANK_COUNTER` and `GET_VBLANK_ENABLE` carry `ctrl0073system.h`'s message ids 0x04..0x06,
+    /// the counter is answered at `verticalBlankCounter` (+12) per head, and a head the display lacks is refused.
+    #[test]
+    fn system_scanline_and_vblank_counter_ids_and_layouts() {
+        assert_eq!(ctrl::NV0073_CTRL_CMD_SYSTEM_GET_SCANLINE, 0x0073_0104);
+        assert_eq!(ctrl::NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_COUNTER, 0x0073_0105);
+        assert_eq!(ctrl::NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_ENABLE, 0x0073_0106);
+        let mut disp = DisplayEngineState::new_headless();
+        let mut irqs = DispIrqRegistry::new();
+        disp.configure_display(ArchFamily::Ampere, 4, 0xff, 0x01, &[]);
+        let mut counter = |irqs: &mut DispIrqRegistry, head: u32, len: usize| {
+            let mut p = [0xa5u8; 16];
+            p[4..8].copy_from_slice(&head.to_le_bytes());
+            let st = disp.handle_nv0073_ctrl(
+                ctrl::NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_COUNTER,
+                &mut p[..len],
+                irqs,
+            );
+            (st, p)
+        };
+        irqs.increment_vblank(1).unwrap();
+        irqs.increment_vblank(1).unwrap();
+        irqs.increment_vblank(2).unwrap();
+        for (head, want) in [(0u32, 0u32), (1, 2), (2, 1)] {
+            let (st, p) = counter(&mut irqs, head, 16);
+            assert_eq!(st, Some(NV_OK));
+            assert_eq!(u32::from_le_bytes([p[12], p[13], p[14], p[15]]), want);
+            // `lowLatencyHint` and its padding are input only
+            assert_eq!(p[8..12], [0xa5; 4]);
+        }
+        irqs.increment_vblank(2).unwrap();
+        let (_, p) = counter(&mut irqs, 2, 16);
+        assert_eq!(u32::from_le_bytes([p[12], p[13], p[14], p[15]]), 2);
+        assert_eq!(counter(&mut irqs, 8, 16).0, Some(NV_ERR_INVALID_ARGUMENT));
+        assert_eq!(counter(&mut irqs, 1, 12).0, Some(NV_ERR_INVALID_ARGUMENT));
+
+        let mut s = [0xa5u8; 20];
+        s[4..8].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            disp.handle_nv0073_ctrl(ctrl::NV0073_CTRL_CMD_SYSTEM_GET_SCANLINE, &mut s, &mut irqs),
+            Some(NV_OK)
+        );
+        assert_eq!(
+            (s[12], u32::from_le_bytes([s[16], s[17], s[18], s[19]])),
+            (0, 0)
+        );
+        s[4..8].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            disp.handle_nv0073_ctrl(ctrl::NV0073_CTRL_CMD_SYSTEM_GET_SCANLINE, &mut s, &mut irqs),
+            Some(NV_ERR_INVALID_ARGUMENT)
+        );
     }
 
     #[test]

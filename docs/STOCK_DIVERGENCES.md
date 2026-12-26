@@ -4509,3 +4509,15 @@ a new entry starts at SD-26.
   requests an unimplemented instruction and sees `INVALID_ARGUMENT`.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_system_execute_v2`).
 - **Status:** open.
+
+## Display vblank counter
+
+### SD-288: `GET_VBLANK_COUNTER` on a GSP-RM GPU answers one CPU-side count per head, which moves only while a registration holds the head's VBLANK interrupt on
+
+- **Stock:** `dispcmnCtrlCmdSystemGetVblankCounter_IMPL` (620.85.02 `disp_common_kern_ctrl_minimal.c:351-454`, CPU-RM, flags 0x109, no ROUTE_TO_PHYSICAL). On a GSP client, `lowLatencyHint` selects `KernelHead::Vblank.Counters.LowLatency` (raised by CPU-RM in the vblank top half, `kern_disp.c:1757-1764`); without it the count is `pSharedData->kHeadVblankCount[head]`, memory GSP-RM writes (`kdispAllocateSharedMem_IMPL`, `NV0073_CTRL_CMD_SYSTEM_MAP_SHARED_DATA`). Each call also installs or refreshes a persistent `CheckVblankCount` vblank callback that keeps the head's VBLANK interrupt on for `60 * VBLANK_INFO_GATHER_KEEPALIVE_SECONDS` (300) vblanks (`_kheadCheckVblankCountCallback`), so a client that only polls the counter still sees it move.
+- **nvdriver:** answered in `gsp_route::pre` from `Events::vblank_count`, raised by one in the hard IRQ for every VBLANK serviced on the head (`ga10x_events::vblank_count`), for either hint. No shared-data page is mapped and no keepalive callback is installed: the head's VBLANK interrupt is on only while a vblank registration (an NV9010 callback, an nvkms `NOTIFY_VBLANK`, a DRM vblank reference) holds it, so between registrations the count stands still.
+- **Why:** nvdriver services the display interrupts on the CPU; GSP-RM never sees a vblank, so its own count (what the control returned when it was forwarded) never moves. Every client seen so far (SteamVR's compositor through the NVIDIA Vulkan driver) re-arms a `NOTIFY_VBLANK` per frame, which keeps the interrupt on across the edge it waits for. A keepalive needs a vblank-interrupt owner that can be turned off from the dispatch path under both RM locks.
+- **Stock's likely reason:** user-mode drivers poll the counter to pace presents without asking for a notification each frame; the keepalive bounds the interrupt cost to a few seconds after the last poll.
+- **Suspect it when:** a client polls `NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_COUNTER` (`0x00730105`) without a vblank notification pending and sees the count advance slower than the refresh rate or not at all, or a client that relies on the low-latency and normal counts differing.
+- **Code:** `src/nvidia/kernel/gsp_route.rs` (`pre`, the `NV0073_CTRL_CMD_SYSTEM_GET_VBLANK_COUNTER` arm), `src/nvidia/kernel/ga10x_events.rs` (`Events::vblank_count`, `vblank_count`).
+- **Status:** open.
