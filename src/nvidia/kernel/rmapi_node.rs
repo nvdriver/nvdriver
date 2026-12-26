@@ -1466,7 +1466,8 @@ fn a_removed_gpu_gives_its_live_state_slot_back() {
         let f = node.gpus.facts(gpu_id).unwrap();
         (f.live_pstate_low_power, f.clock_reasons, f.power_cap_time_ns, f.hbm_celsius)
     };
-    for bus in 1..=LIVE_CLOCK_STATE_GPU_IDS.len() as u8 + 1 {
+    // One more GPU than slots. The first has the ID 0, which is a valid one.
+    for bus in 0..=LIVE_CLOCK_STATE_GPU_IDS.len() as u8 {
         let gpu_id = add_test_gpu(test_node.node, bus, 0x1db5, 0x1400_00a1);
         // Claims the slot and shows what is in it.
         publish_live_state(gpu_id, |_| ());
