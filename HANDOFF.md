@@ -4,6 +4,43 @@ Written 2026-11-23 UTC for an agent taking over; updated **2026-11-24 07:00 UTC*
 of every step, is preserved unchanged as `reports/HANDOFF-history-through-2026-11-20.md`. This
 file is the current entry point; go to the history file for detail on any item.
 
+## 0-GTX1070. GTX 1070 (GP104, `10de:1b81`): cold start, Boost 3.0, memory P0, fan and DisplayPort in one module load (2026-12-26, branch `gtx1070-all`)
+
+One board: Gigabyte `1458:3703`, VBIOS 86.04.26.00.AE, bare metal without an IOMMU, kernel 7.3.0-15, PCIe Gen2 x16. The
+machine's firmware runs no option ROM, so the card is not POSTed at boot. Everything under "Verified" is `nvidia_rs`
+running on that board, unless a line says otherwise.
+
+- **Contents:** #2180 at b54db71e, plus cold POST (b47802b9), Boost 3.0, memory P0 and fan (81fb2ef5, e13623d0), and
+  DisplayPort (2089d71f and the merge after eabccdc8, both from `gtx1070-dp-on-1905`, which is #1905 plus dark-link
+  bring-up, pad power, the BAR1 identity map and the sink wake-up).
+- **Load:**
+  - `nvidia_rs.ko driver_version=580.178.04 gp104_runtime_boost=1 gp107_pmu_runtime_clock_control=1 gp10x_mclk_p0=3 gp10x_boost3=1 gp10x_fan_pmu=1 force_pcie_gen=2`
+    (without `force_pcie_gen=2` the link stays at Gen1 after a cold POST), then one `nvidia-smi -L`;
+  - `nvidia_rs_modeset.ko virtual_display=0`, `nvidia_rs_drm.ko modeset=1 fbdev=0`.
+- **Verified:**
+  - Power cycle, one load, login screen in about 10 s. The unload after a desktop session is clean.
+  - FP32 FMA load with the picture on: 5.94 TFLOPS mean over 15 s at 1923 MHz core and 4006 MHz memory, 154 W
+    reported, 64 C at the end. Idle: P8, 607/405 MHz, 19 W.
+  - 1280x1024 at 60 Hz through an active DisplayPort to VGA adapter (two lanes, HBR). A GNOME 51 session logs in.
+    Monitor off and on again: 3 short rounds and one of 50 s, each lit at the first attempt.
+  - Memory P8 to P0 and back 8 times with the picture on: no head underflow (`0x616308` bit 4).
+- **Not verified:**
+  - Any other display mode or a monitor with a higher pixel rate during a memory switch
+    (`docs/STOCK_DIVERGENCES.md`, SD-273), and HDMI or DVI with a monitor.
+  - The 180 W hold of Boost 3.0 under a sustained load. The test machine's supply is the limit.
+- **OpenGL and Vulkan do not run on the GPU.** GNOME picks NVIDIA's GBM and EGL because the DRM driver is named
+  `nvidia-drm`; they cannot open our device nodes, and gnome-shell then dies on a null pointer in libmutter-cogl. Set
+  `GBM_BACKEND=dri` and `__EGL_VENDOR_LIBRARY_FILENAMES=/usr/share/glvnd/egl_vendor.d/50_mesa.json` for the session (for
+  example in `/run/environment.d/`); Mesa then draws on the CPU.
+- **Traps:**
+  - Stock refuses this card after `nvidia_rs` used it in the same power cycle (`RmInitAdapter failed! (0x25:0x65:1636)`).
+  - A bulk read of BAR0 `0x620000..0x640000` left PDISP answering `0xbadf1002` and stalled the kernel. Single reads of
+    the registers named in SD-273 were fine.
+  - Do not choose a memory table by PCI ID: another GTX 1070 (VBIOS .89) has other timings behind the same strap. The
+    low half of `0x9a024c` tells them apart (`2635` here, `070e` there).
+- **Offline gate** (`tools/validate_all.sh --offline`): 84 steps pass. `test_dev_reload` fails on the untouched base too;
+  `test_bind_dev_nodes` fails only where `rm` is a shell wrapper. The live step was not run.
+
 ## 0-Z. Incident on `dellgpu`: 4th & 5th `GHES: Fatal hardware error` (`0000:00:02.0` Completion Timeout `0x4000`) during GV100 PMU `VOLT_SET_VOLTAGE` (2026-12-09 UTC)
 
 - **Forensic evidence (`/var/lib/systemd/pstore/7717404619948687363/dmesg.txt`, `/var/lib/systemd/pstore/7717418011656716291/dmesg.txt`, live-fsynced `reports/vfio-guest-0000_08_00_0-rust.log`, GV100 PMU ucode `gv100.fw` rec 66, stock `580.196.07` `0x2080b205`/`0x2080b202`):**
