@@ -250,7 +250,7 @@ impl Decoder<'_, '_> {
         if literals > 286 {
             return Err(Kind::InvalidTree);
         }
-        workspace.lengths[..19].fill(0);
+        crate::le::idx::zero(&mut workspace.lengths[..19]);
         for &position in &ORDER[..codes] {
             workspace.lengths[position] = self.input.take(3)? as u8;
         }
@@ -399,9 +399,7 @@ pub fn unpack(
         let source = storage
             .get(..expected)
             .ok_or_else(|| fail(Kind::InputBounds))?;
-        for (destination, value) in output[..expected].iter_mut().zip(source) {
-            *destination = core::hint::black_box(*value);
-        }
+        crate::le::idx::copy(&mut output[..expected], source);
         return Ok(Decoded {
             bytes: expected,
             consumed: expected,
