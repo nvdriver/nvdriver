@@ -85,9 +85,14 @@ int main(void) {
     create_error = -ENODEV;
     assert(nv_rs_probe(&pdev, NULL) == -ENODEV && released == 1);
     assert(strstr(logged, "10de:13bd") && strstr(logged, "10de:1160") && strstr(logged, "0x117000a2"));
+    assert(strstr(logged, "error -19"));
+    logged[0] = 0;
+    create_error = -ENOMEM;
+    assert(nv_rs_probe(&pdev, NULL) == -ENOMEM && released == 2);
+    assert(strstr(logged, "error -12"));
     logged[0] = 0;
     create_error = 0;
-    assert(nv_rs_probe(&pdev, NULL) == 0 && released == 1);
+    assert(nv_rs_probe(&pdev, NULL) == 0 && released == 2);
     assert(!strstr(logged, "not bound"));
     return 0;
 }
