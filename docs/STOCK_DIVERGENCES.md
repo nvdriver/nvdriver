@@ -4070,6 +4070,22 @@ a new entry starts at SD-26.
   (`pcie_gen_info_from_caps`).
 - **Status:** open.
 
+### SD-283: a bus-info query for data that nvdriver does not have
+
+- **Stock:** 580.178.04 knows the indices 0 to 0x33 of `0x20801823` (`_nv029319rm`, `0x144a50`) and refuses a larger one
+  with `0x1f` (`0x144d06`). The older form `0x20801802` returns the status of the newer one (`_nv012976rm`, `0xf3f30`
+  to `0xf3f59`). The interrupt number (index 1) is a stored word, given even when it is 0 (`0x144ec0`).
+- **nvdriver:** without GSP-RM it has no data for some of these indices, for example 0x1c. The newer form then answers
+  `0x1f`, the older one `0x56`. The interrupt number is the kernel's at the time of the query. While the GPU has no
+  active engine it is refused in the same way.
+- **Why:** NVML shows "N/A" for `0x56`, which is right for a value the driver does not have. A stored interrupt number
+  could outlive its vector when the GPU recovers from a PCI error.
+- **Stock's likely reason:** guess: it has the data for all of them.
+- **Suspect it when:** a row of the PCIe section of `nvidia-smi -q` shows "N/A" where stock has a value, or NVML has no
+  interrupt number for a GPU whose engines do not run.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`bus_info_lookup`, `bus_info_list`).
+- **Status:** open.
+
 ## Pascal `0xc0e1` ECC controls
 
 ### SD-148 — Volatile GP100 LTC ECC counts, nonzero ECC fault-address logs, and on Pascal the ECC counts of every memory but DRAM fail closed (`NV_ERR_NOT_SUPPORTED`)

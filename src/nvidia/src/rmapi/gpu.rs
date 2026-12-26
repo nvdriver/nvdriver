@@ -5308,8 +5308,8 @@ fn bus_info_lookup(
     irq: Option<u32>,
     idx: u32,
 ) -> Option<u32> {
-    // Stock _nv029319rm (0x144ec0) copies IntLine, including zero. Our native path
-    // refuses this index without an active engine to supply the live value.
+    // Stock _nv029319rm (0x144ec0) copies its stored IntLine, including zero. Without an
+    // active engine there is no live number to give (stock divergence SD-283).
     if idx == cpu_rm_info::BUS_INFO_INDEX_INTLINE {
         return irq;
     }
@@ -5378,8 +5378,8 @@ fn bus_info_list(
     for entry in entries.as_chunks_mut::<8>().0 {
         let idx = get(entry, 0);
         let Some(val) = bus_info_lookup(gpu_id, family, link_caps, irq, idx) else {
-            // Stock _nv029319rm recognizes 0..=0x33 (0x144ae4–0x144ee0).
-            // V1 keeps its existing refusal when we lack a known answer.
+            // Stock divergence SD-283: stock knows 0..=0x33 (0x144aa0–0x144ee0). Where we
+            // have no data, V1 says "not supported" and NVML shows N/A.
             return if legacy && idx <= 0x33 {
                 status::NOT_SUPPORTED
             } else {
