@@ -626,6 +626,44 @@ fn ga102_bar1_root_rejects_all_ones_in_either_word() {
 }
 
 #[test]
+fn ada_bar1_root_rebinds_and_invalidates_like_ga10x_while_hopper_stays_generic() {
+    // AD102, AD103 (e.g. RTX 4070 Ti SUPER 0x1930_00a1), AD104, AD106, AD107 all
+    // dispatch kbusBar1InstBlkBind_TU102 + kgmmuSetTlbInvalidationScope_GA100.
+    for boot0 in [
+        0x1920_00a1,
+        0x1930_00a1,
+        0x1940_00a1,
+        0x1960_00a1,
+        0x1970_00a1,
+    ] {
+        let ad = Bar1Invalidate::from_boot(BootId::from_pmc_boot(boot0, boot0 & 0xffff_0000));
+        assert_eq!(ad, Bar1Invalidate::Ampere, "boot0={boot0:#x}");
+        let mut io = Mock::new(&[0, 0]);
+        assert_eq!(ad.update_bar1_root(&mut io, ROOT, NEW, FB_LEN), Ok(()));
+        assert!(io.trace.borrow().contains(&FlushFb));
+        assert_eq!(
+            rebind_and_invalidate_writes(&io),
+            [
+                (BLOCK, BIND),
+                (0xb8_30a0, 0x02f1_cac0),
+                (0xb8_30a4, 0),
+                (INVALIDATE, AMPERE_TRIGGER),
+            ]
+        );
+    }
+
+    // Hopper (GH100, 0x1800_00a1) uses kbusBar1InstBlkBind_GH100, not 0xb8_0f40.
+    let gh100 = Bar1Invalidate::from_boot(BootId::from_pmc_boot(0x1800_00a1, 0x1800_0000));
+    assert_eq!(gh100, Bar1Invalidate::AllPdbs);
+    let mut io = Mock::new(&[]);
+    assert_eq!(gh100.update_bar1_root(&mut io, ROOT, NEW, FB_LEN), Ok(()));
+    assert_eq!(
+        rebind_and_invalidate_writes(&io),
+        [(INVALIDATE, 0x8000_0003)]
+    );
+}
+
+#[test]
 fn bar1_failure_diag_reads_bind_and_vf_fault_regs_on_turing_and_ampere() {
     for kind in [turing(), ga102()] {
         let io = Mock::new(&[0x3]);
