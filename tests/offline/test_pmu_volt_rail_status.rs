@@ -171,6 +171,10 @@ impl RegisterIo for Reg {
         })
     }
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+        if value == pmu_pmgr::PMU_IDLE_COUNT_RESET && (0x10_a508..=0x10_a578).contains(&offset) {
+            if offset == GR_BUSY { self.clocks.insert(GR_BUSY, 0); }
+            return Ok(());
+        }
         if offset == GPC_REQUEST {
             self.gpc_writes.push(((value >> 4) as u16 & 0x1ff, self.rail_uv()));
         }
@@ -528,8 +532,7 @@ fn effective_v100_p0_gpc_ndiv(_: u32, _: Option<gv100_pmu_tables::Gv100VbiosVfPr
 
 mod pmu_pmgr {
     pub use nv_rs_core::gpu::pmu_pmgr::*;
-    pub fn peek_hw_idle_counters(regs: &mut super::Reg) -> Option<HwIdleSample> {
-        regs.clocks.insert(super::GR_BUSY, 0);
+    pub fn peek_hw_idle_counters(_: &mut super::Reg) -> Option<HwIdleSample> {
         let gpu_pct = super::ASKED.get().gpu_pct;
         Some(HwIdleSample { gpu_pct, mem_pct: 0, raw_gr_busy: gpu_pct, raw_fb_busy: 0 })
     }
@@ -4106,20 +4109,23 @@ fn a_tick_over_the_power_limit_asks_for_a_short_wait() {
     });
 }
 
-/// The cap that a load found stays while idle, and rises with the work of the next load.
 #[test]
 fn a_lowered_power_cap_waits_for_work() {
     runtime_case(693_750, |io| {
         let mut run = started(io, 750_000);
-        io.copy_out_power = vec![(0, 324_000)];
-        tick_once(io, &mut run);
-        ask(|a| a.gpu_pct = 0);
-        io.copy_out_power = vec![(0, 40_000)];
-        seconds(io, &mut run, 20);
+        io.copy_out_power = vec![(0, 324_000)]; tick_once(io, &mut run);
+        ask(|a| a.gpu_pct = 0); io.copy_out_power = vec![(0, 40_000)];
+        *io.registers.clocks.get_mut(&GR_BUSY).unwrap() += 540 * 199_999;
+        tick_once(io, &mut run); seconds(io, &mut run, 20);
         assert_eq!((run.tick_aux.power_cap_gov.ceiling(300_000), io.registers.gpc_ndiv()), (166, 40));
-        ask(|a| (a.gpu_pct, a.activity) = (100, a.activity + 1));
+        io.copy_out_read_fails = Some(0); tick_once(io, &mut run);
+        io.copy_out_read_fails = None; seconds(io, &mut run, 2); assert!(!io.state.power_pacing.borrow().has_failed());
+        ask(|a| a.activity += 1);
+        while run.tick_aux.idle_gov.mode() != pmu_pmgr::IdlePstateMode::Active { *io.registers.clocks.get_mut(&GR_BUSY).unwrap() += 540; tick_once(io, &mut run); }
+        assert_eq!(io.registers.gpc_ndiv(), 166);
         io.copy_out_power = vec![(0, 285_000)];
-        assert_eq!([0; 4].map(|_| { tick_once(io, &mut run); io.registers.gpc_ndiv() }), [168, 170, 172, 172]);
+        for b in [0xbadf_1100, 108_000_000] { io.registers.clocks.insert(GR_BUSY, b); tick_once(io, &mut run); assert_eq!(io.registers.gpc_ndiv(), 168); }
+        ask(|a| a.gpu_pct = 100); assert_eq!([0; 3].map(|_| { tick_once(io, &mut run); io.registers.gpc_ndiv() }), [170, 172, 172]);
     });
 }
 
@@ -4588,7 +4594,6 @@ fn a_skipped_power_reading_does_not_raise_the_clock() {
         assert_eq!((io.posts.len(), run.tick_aux.wake_fallback_cap), (posts + 2, u16::MAX));
         assert_eq!((io.registers.rail_uv(), io.registers.gpc_ndiv()), (750_000, ceiling));
         assert!(!io.state.power_pacing.borrow().has_failed());
-        // The first tick after a fast phase has 50 ms of work and exits fast wait; the next adds 200 ms.
         tick_once(io, &mut run);
         tick_once(io, &mut run);
         assert!(io.registers.gpc_ndiv() > ceiling);

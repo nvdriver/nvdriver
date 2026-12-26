@@ -3109,14 +3109,11 @@ a new entry starts at SD-26.
   Quadros read up to 192 W on inputs 1 and 2 and needed up to 1.7 s to get below 175 W. With a limit of 200 W on the
   total, the total of both cards stayed above 200 W for 1.5 to 1.9 s. A warm card started higher. The PMU was read about
   five times a second, so a shorter peak would not be seen.
-- **Between loads:** a cap lowered by an over-limit reading stays while idle so the next load starts with it. It rises
-  at most one usual step per tick after accumulating 200 ms of GPU work (`BusyWatch`) while power is >10 W below limit
-  (work before a failed power read is cleared; an unreadable counter counts as a full tick). Failed-read floors,
-  thermal-only caps, and caps at a lower locked clock still rise at idle. Stock's PMU raises its limit within a few
-  20 ms periods at idle. A light load after a heavy one needs time to climb back (up to 3.2 s observed at 200 W vs 2 s
-  aim), and an idle program waiting for full clock stays capped. While waiting at idle, no clock reason is reported
-  (stock showed none at idle then Idle on Quadro, SD-136); an idle clock above a waiting cap stays capped until work
-  raises it.
+- **Between loads:** a load-lowered cap stays at idle and rises at most one step per tick after 200 ms of GPU work
+  (`BusyWatch`) with >10 W headroom (failed reads clear work; unreadable counter = full tick, rebase on recovery).
+  Failed-read floors, thermal-only caps, and lower-lock caps still rise at idle. Stock's PMU raises its limit in a few
+  20 ms periods at idle. A light load after a heavy one climbs back slower (up to 3.2 s at 200 W vs 2 s aim), and an
+  idle waiter stays capped. While waiting at idle, no reason is reported (SD-136); idle clocks above the cap wait too.
 - **Without a reading:** a reading counts only if it has the total and every input with a limit; if one of them is
   missing, the whole reading has failed. Stock's PMU does the same: one channel without a sample ends its policy pass,
   it keeps its last limits and reads again at the next due time of the rows (`0x15f07`, `0x15fe1`). The driver must have
@@ -3856,11 +3853,10 @@ a new entry starts at SD-26.
   missing reading and an idle GPU add nothing (stock's time is inferred to run on at idle while the limit stays set),
   one interval adds at most 1 s, and the interval that is open when the worker stops is lost. With no rated clock in the
   VBIOS nothing counts. The sum moves in steps and `+0x10` does not, so a rate over a short window can pass 100 %.
-  `+0x10` is PTIMER, or 0 if it cannot be read. The times from `+0x1c` stay 0. While a cap waits for the next load at
-  idle (SD-186), the GPU still has no reason and `+0x68` does not advance (with stock, a Tesla V100 at 0 % utilization,
-  P0 and 1290 MHz showed none either, a Quadro GV100 showed Idle from ~2 s after a load, and stock's PMU raises its
-  limit at idle though `_nv015037rm` has no idle check; nvdriver never shows Idle; without a power reading bit 0 returns
-  when the cap binds in Active, LowPower publishes 0). Other chips without GSP-RM have no governor and show no reason.
+  `+0x10` is PTIMER, or 0 if it cannot be read. The times from `+0x1c` stay 0. While waiting at idle (SD-186), there is
+  no reason and `+0x68` pauses (stock Tesla at 0% / P0 / 1290 MHz showed none; Quadro showed Idle ~2 s post-load; PMU
+  lifts at idle though `_nv015037rm` has no idle check; nvdriver never shows Idle; missing reads restore bit 0 in
+  Active, LowPower gives 0). Other chips without GSP-RM have no governor and show no reason.
 - **Why:** the reasons must name what lowers the clock, and in nvdriver that is this governor, not a PMU policy.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** `nvidia-smi -q -d PERFORMANCE` shows other clock event reasons than stock under the same load, or
