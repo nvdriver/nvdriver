@@ -178,4 +178,10 @@ ruff check --select E9,F63,F7,F82 \
 
 Use a human commit author. Human `Co-authored-by:` trailers are welcome, but do not attribute authorship to AI tools or vendors in commits or PR titles and descriptions. Human sign-offs remain separate from co-author trailers. The `attribution-policy` check inspects every PR commit and the PR title and body; maintainers must also review any manually edited merge message.
 
-The workflow reads the attribution rules from the event base commit (or merge-group base); when the base has no policy yet, it uses the introducing workflow’s rules. For PRs it checks the union of commits from two immutable comparisons against the event head, using the event base and the synthetic merge commit’s base parent. A normal `pull_request` workflow is itself PR-controlled: this check is not tamper-proof until an administrator requires a trusted workflow from a protected source with suitable rules that contributors cannot bypass. A required check name alone or an existing PR-controlled gate is not sufficient. Re-run checks on existing PRs after deployment. Review manually edited merge messages separately.
+The workflow reads the attribution rules from the event base commit (or merge-group base); when the base has no policy yet, it uses the introducing workflow’s rules. For PRs it checks the union of commits from two immutable comparisons against the event head, using the event base and the synthetic merge commit’s base parent. A normal `pull_request` workflow is itself PR-controlled: this check is not tamper-proof until an administrator requires a trusted workflow from a protected source with suitable rules that contributors cannot bypass. A required check name alone or an existing PR-controlled gate is not sufficient.
+
+After rollout, each already-open PR needs a new supported `pull_request` event (for example,
+`synchronize` or `reopened`). Re-running an old workflow run does not count. The merge-queue
+`merge_group` check only inspects commits. Before queueing or merging, require a successful
+`pull_request` run for the current PR head, title and description. Review manually edited
+merge messages separately.
