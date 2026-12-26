@@ -6381,14 +6381,27 @@ fn nvml_complete_parity_controls() {
         u32::from_le_bytes(nested[28..32].try_into().unwrap()),
         0x0022_2000
     );
-    // The legacy converter propagates the V2 error for an unknown index.
-    let mut bad_nested = [0u8; 8];
-    bad_nested[0..4].copy_from_slice(&0x1cu32.to_le_bytes());
+    let mut bad_nested = [0xa5u8; 8];
+    let mut v2_params = [0xa5u8; 12];
     bus_params[0..4].copy_from_slice(&1u32.to_le_bytes());
-    assert_eq!(
-        bus_info_v1(0x0000_0100, &bus_params, &mut bad_nested),
-        status::INVALID_ARGUMENT
-    );
+    v2_params[0..4].copy_from_slice(&1u32.to_le_bytes());
+    for (index, v1_status) in [
+        (0x1cu32, status::NOT_SUPPORTED),
+        (0xffff, status::INVALID_ARGUMENT),
+    ] {
+        bad_nested[0..4].copy_from_slice(&index.to_le_bytes());
+        v2_params[4..8].copy_from_slice(&index.to_le_bytes());
+        assert_eq!(
+            bus_info_v1(0x0000_0100, &bus_params, &mut bad_nested),
+            v1_status
+        );
+        assert_eq!(
+            bus_info_v2(0x0000_0100, &mut v2_params),
+            status::INVALID_ARGUMENT
+        );
+        assert_eq!(&bad_nested[4..8], &[0xa5; 4]);
+        assert_eq!(&v2_params[8..12], &[0xa5; 4]);
+    }
 
     // 2. 0x20800802 BIOS_GET_INFO v1 converter (nested_plan + bios_info_v1)
     top[8..12].copy_from_slice(&CMD_BIOS_INFO.to_le_bytes());

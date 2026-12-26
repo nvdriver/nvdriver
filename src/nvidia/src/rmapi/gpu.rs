@@ -5363,6 +5363,7 @@ fn bus_info_v2_for_family(
         link_caps,
         irq,
         &mut params[4..4 + 8 * count],
+        false,
     )
 }
 
@@ -5372,10 +5373,18 @@ fn bus_info_list(
     link_caps: Option<cpu_rm_info::LinkCaps>,
     irq: Option<u32>,
     entries: &mut [u8],
+    legacy: bool,
 ) -> NvStatus {
     for entry in entries.chunks_exact_mut(8) {
-        let Some(val) = bus_info_lookup(gpu_id, family, link_caps, irq, get(entry, 0)) else {
-            return status::INVALID_ARGUMENT;
+        let idx = get(entry, 0);
+        let Some(val) = bus_info_lookup(gpu_id, family, link_caps, irq, idx) else {
+            // Stock handles 0x1c. Keep the existing V1 refusal for the
+            // unsupported Host Max query so NVML can display N/A.
+            return if legacy && idx == 0x1c {
+                status::NOT_SUPPORTED
+            } else {
+                status::INVALID_ARGUMENT
+            };
         };
         put(entry, 4, val);
     }
@@ -5411,7 +5420,14 @@ fn bus_info_v1_for_family(
         Err(st) => return st,
     };
     // The node copies the nested list back only on success, as _nv012976rm does at 0xf3f88.
-    bus_info_list(gpu_id, family, link_caps, irq, &mut nested[..8 * count])
+    bus_info_list(
+        gpu_id,
+        family,
+        link_caps,
+        irq,
+        &mut nested[..8 * count],
+        true,
+    )
 }
 
 /// 0x20801303 `NV2080_CTRL_CMD_FB_GET_INFO_V2` (`_nv057667rm`, 1028 bytes).
