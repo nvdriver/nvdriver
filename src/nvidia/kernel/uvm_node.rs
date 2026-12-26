@@ -5616,12 +5616,20 @@ impl Backend for KernelUvmBackend {
                         if is_peer_vram {
                             #[cfg(not(nv_rs_edu_guest))]
                             {
-                                let direct_only = rmapi_node::lacks_p2p_mailbox(tree.gpu_id)
-                                    || rmapi_node::lacks_p2p_mailbox(mem_gpu_id)
-                                    || rmapi_node::direct_bar1_p2p_requested()
-                                    || rmapi_node::has_translating_iommu(tree.gpu_id)
-                                    || rmapi_node::has_translating_iommu(mem_gpu_id)
-                                    || rmapi_node::has_direct_bar1_slot(tree.gpu_id, mem_gpu_id);
+                                let has_nvlink =
+                                    rmapi_node::nvlink_link_count(tree.gpu_id, mem_gpu_id) > 0
+                                        && rmapi_node::nvlink_link_count(mem_gpu_id, tree.gpu_id)
+                                            > 0;
+                                let direct_only = !has_nvlink
+                                    && (rmapi_node::lacks_p2p_mailbox(tree.gpu_id)
+                                        || rmapi_node::lacks_p2p_mailbox(mem_gpu_id)
+                                        || rmapi_node::direct_bar1_p2p_requested()
+                                        || rmapi_node::has_translating_iommu(tree.gpu_id)
+                                        || rmapi_node::has_translating_iommu(mem_gpu_id)
+                                        || rmapi_node::has_direct_bar1_slot(
+                                            tree.gpu_id,
+                                            mem_gpu_id,
+                                        ));
                                 if !crate::gsp_route::ga10x_gpu(tree.gpu_id)
                                     && !crate::gsp_route::ga10x_gpu(mem_gpu_id)
                                     && direct_only
@@ -5756,7 +5764,10 @@ impl Backend for KernelUvmBackend {
             let map_err = map_res.err();
             let final_st = finish_or_rollback_external_map(tree, base, mapped_bytes, map_err);
             #[cfg(not(nv_rs_edu_guest))]
-            if map_err.is_some() && acquired_direct_bar1 {
+            if map_err.is_some()
+                && acquired_direct_bar1
+                && !unsafe { rmapi_node::pt_quiescence_unconfirmed(tree.gpu_id) }
+            {
                 unsafe {
                     rmapi_node::teardown_p2p_mailbox_pair_unlocked(tree.gpu_id, mem_gpu_id);
                 }

@@ -2260,6 +2260,12 @@ pub(crate) unsafe fn has_direct_bar1_slot(local_gpu: u32, owner_gpu: u32) -> boo
     unsafe { (*ptr::addr_of!(LIVE_ENGINES)).has_direct_bar1_slot(local_gpu, owner_gpu) }
 }
 
+/// Returns `true` when `gpu_id`'s live engine has unconfirmed page-table quiescence.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn pt_quiescence_unconfirmed(gpu_id: u32) -> bool {
+    unsafe { (*ptr::addr_of!(LIVE_ENGINES)).pt_quiescence_unconfirmed(gpu_id) }
+}
+
 /// Returns `true` when `gpu_id` sits behind a translating IOMMU.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn has_translating_iommu(gpu_id: u32) -> bool {
@@ -2362,11 +2368,14 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
         let bar1_a = gpus.bar1_phys(local_gpu)?;
         let bar0_b = gpus.bar0_phys(remote_gpu)?;
         let bar1_b = gpus.bar1_phys(remote_gpu)?;
-        let force_direct = direct_bar1_p2p_requested()
-            || lacks_p2p_mailbox(local_gpu)
-            || lacks_p2p_mailbox(remote_gpu)
-            || gpus.has_translating_iommu(local_gpu)
-            || gpus.has_translating_iommu(remote_gpu);
+        let has_nvlink =
+            nvlink_link_count(local_gpu, remote_gpu) > 0 && nvlink_link_count(remote_gpu, local_gpu) > 0;
+        let force_direct = !has_nvlink
+            && (direct_bar1_p2p_requested()
+                || lacks_p2p_mailbox(local_gpu)
+                || lacks_p2p_mailbox(remote_gpu)
+                || gpus.has_translating_iommu(local_gpu)
+                || gpus.has_translating_iommu(remote_gpu));
         if force_direct {
             return None;
         }
