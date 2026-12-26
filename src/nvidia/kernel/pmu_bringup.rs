@@ -5384,6 +5384,11 @@ fn run_pmu_sequence(io: &mut PmuIo<'_, '_>, words: &[u32], variable_bytes: u8) -
     let Ok(size) = u8::try_from(bytes) else {
         return false;
     };
+    // SAFETY: `io.registers` holds the locked live PCI handle for this GPU.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    if pmu_acquire_fixed_surface(io, gpu_id, pmu_fbq::FixedSurface::SeqScript) != 0 {
+        return false;
+    }
     let stored = io.surface_at(0x0020_6f60, bytes).and_then(|at| {
         io.bar2_bytes(at, bytes, |i| (words[i >> 2] >> ((i & 3) * 8)) as u8)
     });
@@ -5394,8 +5399,22 @@ fn run_pmu_sequence(io: &mut PmuIo<'_, '_>, words: &[u32], variable_bytes: u8) -
     rpc[1] = 0x02; // RM_PMU_UNIT_SEQ
     rpc[0x18] = size;
     rpc[0x1c] = variable_bytes;
-    let transport = field!(io, transport);
-    matches!(transport.execute(io, &mut rpc), Ok(NvStatus::OK))
+    let (outcome, failed) = {
+        let transport = field!(io, transport);
+        let outcome = transport.execute_with_scratch_outcome(
+            io,
+            pmu_fbq::Queue::Low,
+            &mut rpc,
+            0,
+            Some(pmu_fbq::FixedSurface::SeqScript),
+        );
+        (outcome, transport.has_failed())
+    };
+    pmu_finish_rpc_status(io, gpu_id, outcome.status) == 0
+        && !failed
+        && outcome.has_clean_caller_reply()
+        && rpc[0x10] == 0
+        && nv_rs_core::le::idx::u32(&rpc, 0x14) == 0
 }
 
 /// Raises the precharge time of the HBM2 to stock's 20 clocks on the 16 GB Tesla V100 boards

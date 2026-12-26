@@ -275,7 +275,11 @@ a new entry starts at SD-26.
   as 10 s, the wait loop was not followed). It compares whatever it read from `0x9a0290`. With a display object the
   script has more steps (`_nv056276rm`, `0xa488b8` to `0xa48abe`).
 - **nvdriver:** sends the same words for a board without a display object, and waits for the answer with the limit of the
-  PMU transport. A failed read of `0x9a0290` sends nothing, and the step is left out when the start ends anyway. Board
+  PMU transport. `run_pmu_sequence` acquires `FixedSurface::SeqScript` before writing `0x0020_6f60` (a bare timeout or
+  an irregular active reply keeps the staging buffer held until a clean late reply retires it or `shut_down()` runs; a
+  failed retirement keeps it held until `shut_down()`) and requires a full, clean caller reply with zero `rpc[0x10]`
+  and zero `timeoutStat` (`rpc[0x14..0x18]`). A failed read of `0x9a0290` sends nothing, and the step is left out when
+  the start ends anyway. Board
   `0x1db2` gets the script without the display steps. The older NVLink script goes out with no variables, where stock
   reserves ten for every script (`_nv056273rm`). When the precharge time is not confirmed (the PMU answers with an
   error or not in time, or the time does not read back), nvdriver leaves the memory clock alone until the next start:
@@ -289,7 +293,7 @@ a new entry starts at SD-26.
 - **Suspect it when:** note `504d001f` appears at a start, the kernel log says "did not confirm the memory's precharge
   time", or a picture on a `0x1db2` board flickers once at the start. No `0x1db2` was tested.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`run_pmu_sequence`, `runtime_hbm_precharge`),
-  `src/nvidia/src/gpu/hbm_precharge.rs`. **Status:** open.
+  `src/nvidia/src/gpu/pmu_fbq.rs` (`FixedSurface::SeqScript`), `src/nvidia/src/gpu/hbm_precharge.rs`. **Status:** open.
 
 ### SD-211: the PMU of a GV100 is asked for the speed fuse without a VFE load
 

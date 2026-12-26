@@ -713,6 +713,8 @@ struct PmuIo<'a, 'b> {
     deadline_ns: u64,
     /// The PMU answers no command after this many.
     silent_after: Option<usize>,
+    /// Optional `(rpc[0x10], rpc[0x14..0x18])` written into an `RM_PMU_UNIT_SEQ` reply.
+    seq_reply: Option<(u8, u32)>,
     /// What the PMU writes for each cooler that a fan status query asks for.
     fan_row: [u8; 0x30],
     /// The GPC clock when the last fan status query came, and whether the PMU halts at the next one.
@@ -828,6 +830,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
             power_reply_ns: None,
             deadline_ns: 0,
             silent_after: None,
+            seq_reply: None,
             fan_row: fan_row(2, 0x469),
             gpc_at_fan_status: None,
             halt_at_fan_status: false,
@@ -1156,6 +1159,12 @@ impl Io for PmuIo<'_, '_> {
         } else {
             0
         };
+        if self.surface[at + 1] == 0x02
+            && let Some((err_code, timeout_stat)) = self.seq_reply
+        {
+            self.surface[at + 0x10] = err_code;
+            self.surface[at + 0x14..at + 0x18].copy_from_slice(&timeout_stat.to_le_bytes());
+        }
         let is_voltage_get = self.is_voltage_get(at);
         let set_target = self.volt_set_target(at);
         let get_reply = self
@@ -4878,4 +4887,77 @@ fn missing_runtime_vbios_keeps_probe_power_limits_while_parsed_tables_update_the
     *io.state.pmu_vbios.borrow_mut() = Some(PmuVbios(rom));
     let _ = publish_vbios_limits_and_vf(&mut io);
     assert_eq!(VBIOS_LIMIT_OPS.with(|v| v.borrow().clone()), vec![None, Some((100_000, 250_000, 250_000))]);
+}
+
+#[test]
+fn run_pmu_sequence_holds_script_surface_across_timeout_until_clean_late_reply() {
+    let (state, rpc) = (State::default(), RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]));
+    let mut io = PmuIo::started(&state, &rpc);
+    io.surface.resize(0x0020_8000, 0);
+
+    io.mode = Mode::Silent;
+    let hshub_24b = [0x1111_1111u32; 6];
+    assert!(!run_pmu_sequence(&mut io, &hshub_24b, 0));
+    let late_seq = io.posts.last().unwrap().seq;
+    let staged = io.surface[0x0020_6f60..0x0020_6f78].to_vec();
+    assert_eq!(io.posts.len(), 1);
+
+    // A second script must not overwrite 0x206f60 or post while the first is unretired.
+    let precharge = nv_rs_core::gpu::hbm_precharge::PRECHARGE_SEQUENCE;
+    assert!(!run_pmu_sequence(&mut io, &precharge, 4));
+    assert_eq!(&io.surface[0x0020_6f60..0x0020_6f78], &staged[..]);
+    assert_eq!(io.posts.len(), 1);
+
+    // An irregular late reply (bad checksum) must not release 0x206f60 either.
+    let mut bad = io.reply_frame(late_seq);
+    bad[0xe] ^= 1;
+    io.enqueue_raw(&bad);
+    assert!(!run_pmu_sequence(&mut io, &precharge, 4));
+    assert_eq!(&io.surface[0x0020_6f60..0x0020_6f78], &staged[..]);
+    assert_eq!(io.posts.len(), 1);
+
+    // Once the clean late reply retires the cancelled command, staging and posting succeed.
+    io.enqueue_reply(late_seq);
+    io.mode = Mode::AutoReply;
+    assert!(run_pmu_sequence(&mut io, &precharge, 4));
+    assert_eq!(io.posts.len(), 2);
+    assert_eq!(
+        &io.surface[0x0020_6f60..0x0020_6f64],
+        &precharge[0].to_le_bytes()
+    );
+}
+
+#[test]
+fn run_pmu_sequence_rejects_script_errors_timeouts_and_unclean_replies() {
+    let words = [0x0002_0016u32, 0];
+    let cases: &[(Mode, Option<(u8, u32)>, bool)] = &[
+        (Mode::AutoReply, None, true),
+        // Synthetic non-zero rpc[0x10] values (e.g. non-zero EXIT operand) and timeoutStat bits.
+        (Mode::AutoReply, Some((0x40, 0)), false),
+        (Mode::AutoReply, Some((0xff, 0)), false),
+        (Mode::AutoReply, Some((0, 0x0000_0001)), false),
+        (Mode::AutoReply, Some((0, 0x8000_0000)), false),
+        (Mode::Unclean(2, 0, 0), None, false),
+        (Mode::Unclean(0, 1, 0), None, false),
+    ];
+    for &(mode, seq_reply, want) in cases {
+        let (state, rpc) =
+            (State::default(), RefCell::new([0; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]));
+        let mut io = PmuIo::started(&state, &rpc);
+        io.surface.resize(0x0020_8000, 0);
+        io.mode = mode;
+        io.seq_reply = seq_reply;
+        assert_eq!(
+            run_pmu_sequence(&mut io, &words, 0),
+            want,
+            "mode={mode:?} seq_reply={seq_reply:?}"
+        );
+        if matches!(mode, Mode::Unclean(0, 1, 0)) {
+            let staged = io.surface[0x0020_6f60..0x0020_6f68].to_vec();
+            let other = [0x2222_2222u32, 0x3333_3333];
+            io.mode = Mode::AutoReply;
+            assert!(!run_pmu_sequence(&mut io, &other, 0));
+            assert_eq!(&io.surface[0x0020_6f60..0x0020_6f68], &staged[..]);
+        }
+    }
 }

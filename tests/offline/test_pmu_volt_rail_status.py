@@ -44,6 +44,7 @@ FUNCTIONS = [
     "pmu_exec_unit_grp_rpc",
     "pmu_exec_volt_grp_rpc",
     "runtime_pmu_therm_load",
+    "run_pmu_sequence",
     "pmu_fan_session_open",
     "pmu_fan_group_set",
     "runtime_pmu_fan_start",
