@@ -1063,17 +1063,36 @@ bool nv_rs_test_irq_is_armed(void *ptr)
     return s->armed;
 }
 
+bool nv_rs_test_irq_mask_required(void *ptr)
+{
+    struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
+    return s->mask_required;
+}
+
+static int test_irq_bind_fail_once;
+
+void fixture_irq_bind_fail_once(int rc)
+{
+    test_irq_bind_fail_once = rc;
+}
+
 int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
 {
     struct nv_rs_test_irq_slot *s = as_test_irq(ptr);
     if (!ops || !context || !ops->mask || !ops->unmask || !ops->top || !ops->thread)
         return -EINVAL;
+    if (test_irq_bind_fail_once) {
+        int err = test_irq_bind_fail_once;
+        test_irq_bind_fail_once = 0;
+        return err;
+    }
     if (s->context)
         return -EBUSY;
     int err = ops->mask(context);
     if (!err) {
         s->ops = *ops;
         s->context = context;
+        s->mask_required = false;
     }
     return err;
 }
@@ -1122,6 +1141,11 @@ int nv_rs_irq_quiesce(void *ptr)
     bool was_armed = s->armed;
     bool need_mask = was_armed || s->mask_required;
     if (need_mask) {
+        if (!s->context || !s->ops.mask) {
+            s->armed = false;
+            s->mask_required = true;
+            return -EIO;
+        }
         int err = s->ops.mask(s->context);
         if (err) {
             if (err == -ESTALE) {
@@ -1210,13 +1234,19 @@ UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_write32, void *, u64, u32)
 static bool gsp_regs_on;
 /* A PCI handle of the DMA fixture that reaches these registers too; access through any other one aborts. */
 static void *gsp_regs_pci;
-/* One failing register read (`fixture_gsp_read_fails_once`): the next read of that offset returns the code. */
+/* One failing register read (`fixture_gsp_read_fails_nth` / `_once`): after `skip` reads of `offset`, the next read returns `rc`. */
 static u64 gsp_read_fail_offset;
+static unsigned gsp_read_fail_skip;
 static int gsp_read_fail_rc;
-void fixture_gsp_read_fails_once(u64 offset, int rc)
+void fixture_gsp_read_fails_nth(u64 offset, unsigned skip, int rc)
 {
     gsp_read_fail_offset = offset;
+    gsp_read_fail_skip = skip;
     gsp_read_fail_rc = rc;
+}
+void fixture_gsp_read_fails_once(u64 offset, int rc)
+{
+    fixture_gsp_read_fails_nth(offset, 0, rc);
 }
 static bool tlb_inv_stuck;
 static bool pmc_en_set_ignored;
@@ -1456,9 +1486,13 @@ int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
     if (gsp_regs_removed(pci))
         return -ENODEV;
     if (gsp_read_fail_rc && offset == gsp_read_fail_offset) {
-        int rc = gsp_read_fail_rc;
-        gsp_read_fail_rc = 0;
-        return rc;
+        if (gsp_read_fail_skip) {
+            gsp_read_fail_skip--;
+        } else {
+            int rc = gsp_read_fail_rc;
+            gsp_read_fail_rc = 0;
+            return rc;
+        }
     }
     *value = *gsp_reg(offset);
     log_access('r', offset, *value);

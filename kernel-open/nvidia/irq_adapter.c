@@ -276,6 +276,8 @@ int nv_rs_irq_register_cold_pci(struct nv_rs_pci *pci, unsigned int msi_config,
                             legacy_irq_present, true, NULL, NULL, out);
 }
 
+static void irq_restore_intx_if_inhibited(struct nv_rs_irq *owner);
+
 int nv_rs_irq_bind(struct nv_rs_irq *owner, const struct nv_rs_irq_ops *ops, void *context)
 {
     int error;
@@ -292,6 +294,8 @@ int nv_rs_irq_bind(struct nv_rs_irq *owner, const struct nv_rs_irq_ops *ops, voi
         if (!error) {
             owner->ops = *ops;
             owner->context = context;
+            owner->mask_required = false;
+            irq_restore_intx_if_inhibited(owner);
         }
     }
     mutex_unlock(&owner->transition);
@@ -446,6 +450,10 @@ static int irq_quiesce(struct nv_rs_irq *owner, bool hardware_live)
     need_mask = was_armed || owner->mask_required;
     was_lines_enabled = owner->lines_enabled;
     if (hardware_live && need_mask && !nv_rs_pci_is_removed(owner->pci)) {
+        if (!owner->context || !owner->ops.mask) {
+            error = irq_fail_closed_disarm(owner, -EIO, 0);
+            goto done;
+        }
         error = owner->ops.mask(owner->context);
         if (error && !nv_rs_pci_is_removed(owner->pci)) {
             if (error == -ESTALE)

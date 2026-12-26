@@ -170,6 +170,12 @@ pub(crate) trait Between {
         records: &[EngineRecord],
         heap: &placement::InternalHeap<4>,
     );
+
+    /// Returns `true` when the nested level retained a live runtime whose
+    /// engine retirement was refused, so host FIFO unload must be deferred.
+    fn defer_fifo_unload(&self) -> bool {
+        false
+    }
 }
 
 /// What the retained software graph supplies.
@@ -821,8 +827,20 @@ fn level(
         notes.note(NOTE_USERD_BASE, status_code(written));
     }
     notes.registers(io.registers, &READBACK, NOTE_READBACK);
+    let mut defer_unload = false;
     if let (Some(between), Ok(NvStatus::OK)) = (between, outcome) {
         between.run(io.registers, records, &heap);
+        defer_unload = between.defer_fifo_unload();
+    }
+    if defer_unload {
+        // RMAPI refused engine retirement (for example IRQ quiescence failed):
+        // keep host FIFO loaded while retained channels/runlists remain live.
+        notes.note(
+            NOTE_UNLOAD,
+            status_code(Err(nv_rs_core::rmapi::status::BUSY_RETRY)),
+        );
+        notes.note(NOTE_STAGE, STAGE_FAILED);
+        return Err(-16);
     }
 
     // What the original's teardown of the early load runs (_nv028321rm):

@@ -457,6 +457,23 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(intx_disabled == 1 && intx_enabled == 0 && requested_handlers == 0 && allocated_vectors == 0);
  tests++;
 
+ /* Fail-closing an unbound cold owner (ops.mask == NULL, context == NULL) must
+  * inhibit INTx and latch mask_required without crashing irq_quiesce/close, and
+  * a subsequent nv_rs_irq_bind verifying ops.mask must clear mask_required and
+  * restore INTx so close succeeds. */
  reset();
- return tests == 39 ? 0 : 1;
+ choose_mode = PCI_IRQ_LEGACY;
+ vector_result = 1;
+ assert(!nv_rs_irq_register_cold_pci(&pci, 0, 0, false, true, &irq));
+ assert(nv_rs_irq_fail_closed(irq) == -EIO);
+ assert(!irq->armed && irq->mask_required && irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 0);
+ assert(nv_rs_irq_quiesce(irq) == -EIO);
+ assert(nv_rs_irq_close(irq) == -EIO);
+ assert(!nv_rs_irq_bind(irq, &ops, &c));
+ assert(!irq->mask_required && !irq->intx_inhibited && intx_disabled == 1 && intx_enabled == 1);
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+
+ reset();
+ return tests == 40 ? 0 : 1;
 }

@@ -735,6 +735,15 @@ pub(crate) struct RuntimeRetirement {
     pub(crate) engine_retired: bool,
 }
 
+impl RuntimeRetirement {
+    /// Returns `true` when RMAPI refused engine retirement (for example IRQ
+    /// quiescence failed), so hardware resources (FIFO, Graphics/Falcons,
+    /// BAR2) must remain active until deferred retirement confirms teardown.
+    pub(crate) const fn retains_hardware(self) -> bool {
+        !self.engine_retired
+    }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 struct RuntimeHoldState {
     space: Space,

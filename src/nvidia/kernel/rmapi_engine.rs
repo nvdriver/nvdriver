@@ -2737,7 +2737,7 @@ impl LiveEngine {
         }
         self.pascal_fault_intr_restore_pending = had_pascal_fault;
         let mut servicer = StormGuardedServicer::new(PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
-        if !self.mask_all_pmc_irqs_or_note() {
+        if !self.mask_all_or_fail_close_cold_owner(core::ptr::null_mut()) {
             return false;
         }
         let (raw, r#gen) = lookup_cold_irq_handle(self.pci);
@@ -2836,14 +2836,14 @@ impl LiveEngine {
                 }
                 // `servicer.thread_service` re-enabled `active_mask`; mask stall sources
                 // again because binding failed so no unowned interrupt stays enabled.
-                let _ = self.mask_all_pmc_irqs_or_note();
+                let _ = self.mask_all_or_fail_close_cold_owner(raw);
                 // SAFETY: `self.pci` is live while `self.active` holds.
                 unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, err as u32) };
                 return false;
             }
         } else {
             // Do not leave partial `active_mask` bits enabled when arming is skipped.
-            let _ = self.mask_all_pmc_irqs_or_note();
+            let masked_ok = self.mask_all_or_fail_close_cold_owner(raw);
             let pmc0 = self.rd32(u64::from(PMC_INTR_0));
             let outcome = ServiceOutcome {
                 stuck_mask: self.irq_servicer.stuck_mask,
@@ -2856,7 +2856,11 @@ impl LiveEngine {
                 0,
                 pmc0,
             );
+            // SAFETY: `self.pci` is live while `self.active` holds.
             unsafe { nv_rs_bringup_note(self.pci, NOTE_IRQ_STORM, self.irq_servicer.stuck_mask) };
+            if !masked_ok {
+                return false;
+            }
             #[cfg(not(nv_rs_edu_guest))]
             reset_irq_refresh_retries(self.gpu_id);
             true
@@ -2949,6 +2953,28 @@ impl LiveEngine {
             return false;
         }
         true
+    }
+
+    /// Masks both PMC interrupt enable banks (`0x140`/`0x144`) and, if masking
+    /// cannot be verified on a live GPU, fail-closes the published cold IRQ
+    /// owner (`nv_rs_irq_fail_closed`) so an unarmed owner cannot keep returning
+    /// `IRQ_NONE` against unmasked sources.
+    fn mask_all_or_fail_close_cold_owner(&mut self, known_owner: *mut c_void) -> bool {
+        if self.mask_all_pmc_irqs_or_note() {
+            return true;
+        }
+        let owner = if !known_owner.is_null() {
+            known_owner
+        } else if !self.pci.is_null() {
+            lookup_cold_irq_handle(self.pci).0
+        } else {
+            core::ptr::null_mut()
+        };
+        if !owner.is_null() {
+            // SAFETY: `owner` is the live published cold IRQ handle for `self.pci`.
+            let _ = unsafe { nv_rs_irq_fail_closed(owner) };
+        }
+        false
     }
 
     #[inline]
@@ -29632,9 +29658,12 @@ mod tests {
         fn nv_rs_test_irq_alloc() -> *mut c_void;
         fn nv_rs_test_irq_free_raw(irq: *mut c_void);
         fn nv_rs_test_irq_is_armed(irq: *mut c_void) -> bool;
+        fn nv_rs_test_irq_mask_required(irq: *mut c_void) -> bool;
+        fn fixture_irq_bind_fail_once(rc: i32);
         fn fixture_gsp_regs(on: bool);
         fn fixture_gsp_regs_of(pci: *mut c_void);
         fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
+        fn fixture_gsp_read_fails_nth(offset: u64, skip: u32, rc: i32);
         fn fixture_pmc_en_set_ignored(ignored: bool);
         fn fixture_access_count() -> u32;
         fn fixture_access(i: u32, kind: *mut u32, offset: *mut u64, value: *mut u32) -> bool;
@@ -30193,13 +30222,11 @@ mod tests {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    #[test]
-    fn pascal_cold_irq_activation_arm_refresh_and_teardown_preserves_replayable_fault() {
+    fn with_pascal_cold_irq_fixture(f: impl FnOnce(&MockPraminGuard, *mut c_void, &crate::gpu::GpuLease)) {
         use crate::gpu::{
             GpuLease, ProbeInfo, nv_rs_gpu_prepare_owned, nv_rs_gpu_release_driver,
             nv_rs_gpu_set_probe_identity,
         };
-        use crate::irq::ColdRegistration;
 
         unsafe extern "C" fn noop_destroy(_: *mut c_void) {}
         unsafe extern "C" fn noop_retry(_: *mut c_void) {}
@@ -30248,6 +30275,27 @@ mod tests {
             }
             // SAFETY: `gpu` was initialized via `nv_rs_gpu_prepare_owned` above and stays live until `nv_rs_gpu_release_driver`.
             let lease = unsafe { GpuLease::acquire_pinned(gpu) }.expect("acquire test GPU lease");
+            f(mock, pci, &lease);
+            // SAFETY: restore shared fixture state before releasing `lease`/`gpu`.
+            unsafe {
+                fixture_gsp_read_fails_nth(0, 0, 0);
+                fixture_irq_bind_fail_once(0);
+                fixture_cold_irq_set(false, 0);
+                fixture_mmio_disable();
+                fixture_gsp_regs(false);
+            }
+            drop(lease);
+            // SAFETY: releases the test-prepared `KernelGpu` after dropping `lease`.
+            unsafe { nv_rs_gpu_release_driver(gpu) };
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn pascal_cold_irq_activation_arm_refresh_and_teardown_preserves_replayable_fault() {
+        use crate::irq::ColdRegistration;
+
+        with_pascal_cold_irq_fixture(|mock, pci, lease| {
 
             // 1. Cold PCI registration succeeds, Pascal restores `PMC_BIT_HUB (0x200)` in
             //    `0x160`, and `arm_pgraph_irq` / `refresh_pgraph_irq_servicer` must preserve
@@ -30528,17 +30576,125 @@ mod tests {
             eng.arm_pgraph_irq();
             assert!(!eng.irq_armed);
             assert!(eng.irq_handle.is_null());
-            // SAFETY: reads effective `0x140` and restores fixture state.
+            // SAFETY: reads effective `0x140`.
             unsafe {
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0);
                 assert_eq!(effective, 0);
-                fixture_cold_irq_set(false, 0);
-                fixture_mmio_disable();
-                fixture_gsp_regs(false);
             }
-            drop(lease);
-            // SAFETY: releases the test-prepared `KernelGpu` after dropping `lease`.
-            unsafe { nv_rs_gpu_release_driver(gpu) };
+        });
+    }
+
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn arm_pgraph_irq_fail_closes_cold_owner_when_pmc_masking_unverified() {
+        use crate::irq::ColdRegistration;
+        use nv_rs_core::gpu::legacy_hal::chip::ChipId;
+
+        with_pascal_cold_irq_fixture(|_mock, pci, lease| {
+            let new_cold = || {
+                // SAFETY: test owns `lease` exclusively with no register lock held.
+                let mut reg = unsafe { lease.lock_register_io() }.expect("register lock");
+                // SAFETY: fixture cold registration is enabled above.
+                let cold = unsafe { ColdRegistration::register(&mut reg) }.expect("cold reg");
+                set_cold_irq_handle(pci, cold.raw_ptr());
+                cold
+            };
+
+            let mut eng = LiveEngine::new();
+            eng.irq_ctx_slot = 0;
+            eng.gpu_id = 0x7781;
+            eng.active = true;
+            eng.pci = pci;
+            eng.arch_mode = EngineArchMode::Pascal(ChipId::Gp106);
+
+            // Case 1: Pre-lookup PMC mask failure fail-closes the published cold owner,
+            // preserves Pascal HUB restoration intent, schedules deferred retry, returns false,
+            // and refuses unbound quiesce until a clean retry binds/arms and disarms.
+            let cold1 = new_cold();
+            // SAFETY: fixture PCI handle is live.
+            unsafe {
+                assert_eq!(nv_rs_pci_write32_irq(pci, 0x160, PMC_BIT_HUB), 0);
+                assert!(!nv_rs_test_irq_mask_required(cold1.raw_ptr()));
+                fixture_gsp_read_fails_once(0x144, -5);
+            }
+            clear_gr_reset_deferred(eng.gpu_id);
+            DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+            assert!(!eng.arm_pgraph_irq());
+            // SAFETY: `cold1` is live; unbound fail-closed owner refuses quiesce with `-EIO` (-5).
+            unsafe {
+                assert!(nv_rs_test_irq_mask_required(cold1.raw_ptr()));
+                assert_eq!(nv_rs_irq_quiesce(cold1.raw_ptr()), -5);
+            }
+            assert!(eng.pascal_fault_intr_restore_pending);
+            assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+            // Clean retry recovers binding, clears `mask_required`, and restores HUB.
+            assert!(eng.arm_pgraph_irq());
+            // SAFETY: `cold1` is live.
+            assert!(!unsafe { nv_rs_test_irq_mask_required(cold1.raw_ptr()) });
+            assert!(!eng.pascal_fault_intr_restore_pending);
+            assert!(eng.disarm_pgraph_irq());
+            set_cold_irq_handle(pci, core::ptr::null_mut());
+            drop(cold1);
+
+            // Case 2: Bind failure + unverified post-bind PMC re-mask fail-closes `raw`
+            // while keeping Pascal HUB restoration intent and returning false.
+            let cold2 = new_cold();
+            // SAFETY: fixture PCI handle is live; skip 1st `0x144` read (initial mask), fail 2nd.
+            unsafe {
+                assert_eq!(nv_rs_pci_write32_irq(pci, 0x160, PMC_BIT_HUB), 0);
+                assert!(!nv_rs_test_irq_mask_required(cold2.raw_ptr()));
+                fixture_irq_bind_fail_once(-16);
+                fixture_gsp_read_fails_nth(0x144, 1, -5);
+            }
+            clear_gr_reset_deferred(eng.gpu_id);
+            assert!(!eng.arm_pgraph_irq());
+            // SAFETY: `cold2` is live.
+            assert!(unsafe { nv_rs_test_irq_mask_required(cold2.raw_ptr()) });
+            assert!(eng.pascal_fault_intr_restore_pending);
+            assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+            assert!(eng.arm_pgraph_irq());
+            // SAFETY: `cold2` is live.
+            assert!(!unsafe { nv_rs_test_irq_mask_required(cold2.raw_ptr()) });
+            assert!(!eng.pascal_fault_intr_restore_pending);
+            assert!(eng.disarm_pgraph_irq());
+            set_cold_irq_handle(pci, core::ptr::null_mut());
+            drop(cold2);
+
+            // Case 3: Skipped-setup (`stuck_mask != 0`) + unverified re-mask must fail-close
+            // `raw`, return false, NOT reset retry accounting, and preserve HUB restoration.
+            let cold3 = new_cold();
+            clear_gr_reset_deferred(eng.gpu_id);
+            reset_irq_refresh_retries(eng.gpu_id);
+            for _ in 0..MAX_IRQ_REFRESH_RETRIES {
+                defer_irq_refresh_retry(eng.gpu_id, pci);
+            }
+            DELAYED_POLL_CALLS.with(|v| v.borrow_mut().clear());
+            // SAFETY: latch stuck PGRAPH bit in `0x100` so `thread_service` sets `stuck_mask != 0`,
+            // skip 1st `0x144` read (initial mask), and fail 2nd `0x144` read (skipped-setup re-mask).
+            unsafe {
+                assert_eq!(nv_rs_pci_write32_irq(pci, 0x160, PMC_BIT_HUB), 0);
+                assert_eq!(nv_rs_pci_write32_irq(pci, 0x100, PMC_BIT_PGRAPH), 0);
+                assert!(!nv_rs_test_irq_mask_required(cold3.raw_ptr()));
+                fixture_gsp_read_fails_nth(0x144, 1, -5);
+            }
+            assert!(!eng.arm_pgraph_irq());
+            // SAFETY: `cold3` is live.
+            assert!(unsafe { nv_rs_test_irq_mask_required(cold3.raw_ptr()) });
+            assert!(eng.pascal_fault_intr_restore_pending);
+            assert!(take_irq_rearm_after_gr_reset(eng.gpu_id));
+            // Retry budget was NOT reset, so the scheduled retry used slow backoff (`1000 ms`).
+            DELAYED_POLL_CALLS.with(|v| {
+                assert_eq!(
+                    v.borrow().last().copied(),
+                    Some((eng.gpu_id, IRQ_REFRESH_SLOW_RETRY_DELAY_MS))
+                );
+            });
+            // SAFETY: clear latched `0x100` so recovery retry binds, clears `mask_required`, and closes.
+            unsafe { assert_eq!(nv_rs_pci_write32_irq(pci, 0x100, 0), 0) };
+            assert!(eng.arm_pgraph_irq());
+            assert!(eng.disarm_pgraph_irq());
+            set_cold_irq_handle(pci, core::ptr::null_mut());
+            drop(cold3);
         });
     }
 }

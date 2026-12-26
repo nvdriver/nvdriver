@@ -1024,7 +1024,9 @@ fn upper_levels(
         };
         let fifo = fifo_bringup::run(lease, guard, heap, Some(&mut level));
         upper.fifo = Some(fifo.map(|_| ()));
-        level.post_unload(guard);
+        if !fifo_bringup::Between::defer_fifo_unload(&level) {
+            level.post_unload(guard);
+        }
         // Without a completed host load neither level was called.
         upper.acr = Some(level.acr.unwrap_or_else(|| {
             acr_bringup::not_run(pci);
@@ -1255,7 +1257,7 @@ fn teardown_bar2(
         default_us,
         deadline_ns: 0,
     };
-    let torn_down = if runtime_retirement.is_some_and(|r| !r.engine_retired) {
+    let torn_down = if runtime_retirement.is_some_and(bar1_bringup::RuntimeRetirement::retains_hardware) {
         // RMAPI refused engine retirement (for example IRQ quiescence failed):
         // keep hardware BAR2 bound so retained channels/runlists do not lose
         // BAR2 access. `DeferredRuntimeHold` retains `bar2_disable_pending` and

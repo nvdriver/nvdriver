@@ -1852,6 +1852,11 @@ impl Between for Level<'_> {
             .and_then(|fixed| fixed.software.skip_reset.ok())
             .map(|value| value.is_some_and(|value| value != 0));
     }
+
+    fn defer_fifo_unload(&self) -> bool {
+        self.runtime_retirement
+            .is_some_and(RuntimeRetirement::retains_hardware)
+    }
 }
 
 impl Level<'_> {
@@ -2247,9 +2252,19 @@ mod retirement_tests {
             let (result, runtime_retirement) = level_status(STEPS_ALL, runtime_hold);
 
             assert_eq!(result, expected);
-            assert_eq!(runtime_retirement.unwrap().error, error);
-            assert_eq!(bar1_diagnostic_status(Ok(()), Err(runtime_retirement.unwrap().error)), Err(error));
+            let retirement = runtime_retirement.unwrap();
+            assert_eq!(retirement.error, error);
+            assert!(retirement.retains_hardware());
+            assert_eq!(bar1_diagnostic_status(Ok(()), Err(retirement.error)), Err(error));
         }
+
+        let retired = RuntimeRetirement {
+            startup: Ok(()),
+            error,
+            slot: 0,
+            engine_retired: true,
+        };
+        assert!(!retired.retains_hardware());
     }
 
     #[cfg(not(nv_rs_edu_guest))]
