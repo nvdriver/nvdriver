@@ -8205,9 +8205,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
         let (legacy_ecc_enabled, flash_list) = (&*node)
             .gpus
             .facts(gpu_id)
-            .map_or((None, false), |f| {
-                (f.known_ecc_enabled(), f.has_flash_page_list())
-            });
+            .map_or((None, false), |f| (f.known_ecc_enabled(), f.has_flash_page_list()));
         let legacy_nvlink_mask = (&*node)
             .gpus
             .facts(gpu_id)
