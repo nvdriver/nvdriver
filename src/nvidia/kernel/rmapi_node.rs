@@ -20134,8 +20134,7 @@ fn a_gv100_takes_only_a_thermal_policy_table_that_was_read_completely() {
     let (mut rom, hdr) = ([0u8; 0x1000], [0x10, 10, 28, 1, 255, 255, 255, 0, 0, 0, 1, 3]);
     nv_rs_core::le::idx::copy(&mut rom[0x100..0x10b], b"\xff\xb8BIT\0\0\0\x0c\x06\x03"); rom[0x10b] = rom[0x100..0x10b].iter().fold(0u8, |s, b| s.wrapping_sub(*b));
     for (at, id, sz, ptr) in [(0x10c, b'P', 0x58, 0x200), (0x112, b'i', 0x60, 0x400), (0x118, b'B', 5, 0x380)] { prom_token(&mut rom, at, id, 2, sz, ptr); }
-    for (at, v) in [(0x380, 0x8800_0000), (0x250, 0x300), (0x312, 0x4000_0000)] { put_u32(&mut rom, at, v); }
-    nv_rs_core::le::idx::copy(&mut rom[0x300..0x30c], &hdr);
+    for (at, v) in [(0x380, 0x8800_0000), (0x250, 0x300), (0x312, 0x4000_0000)] { put_u32(&mut rom, at, v); } nv_rs_core::le::idx::copy(&mut rom[0x300..0x30c], &hdr);
     let mut facts = nv_rs_core::rmapi::gpu::GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1); facts.vbios_thermal_policy = Some(VbiosTableRef::Static(&VbiosThermalPolicy::EMPTY));
     let get = |b: &[u8], a: u64| usize::try_from(a.checked_sub(0x30_0000)?).ok().and_then(|o| b.get(o..o + 4).map(|s| nv_rs_core::le::idx::u32(s, 0)));
     for (at, val, ok) in [(0x4fc, None, true), (0x80, Some(0xbadf_5040), true), (0x80, Some(0xbadf_1300), true), (0x250, Some(0), false), (0x300, Some(0x001c_0a10), false), (0x30c, None, false), (0x30c, Some(0xbadf_1300), false), (0x434, None, false), (0x114, Some(0x60), false)] {
@@ -20151,8 +20150,7 @@ fn a_gv100_takes_only_a_thermal_policy_table_that_was_read_completely() {
     // SAFETY: null PCI handle; test ACPI image outlives `read_vbios_facts`.
     unsafe { nv_rs_test_rom_acpi_set_image(acpi.as_ptr(), acpi.len()); read_vbios_facts(ptr::null_mut(), &mut facts, |_| 0, |_| None, true, None, Some(&mut got), None); nv_rs_test_rom_acpi_reset(); }
     assert_eq!(got.as_ref().map(|s| s.as_ref().policy_mask), Some(1));
-    nv_rs_core::le::idx::copy(&mut moved[0..2], &[0x55, 0xaa]); nv_rs_core::le::idx::copy(&mut moved[0x40..0x56], b"PCIR\0\0\0\0\0\0\0\0\0\0\0\0\x02\0\0\0\0\x80");
-    nv_rs_core::le::idx::copy(&mut moved[0x80..0x8c], &hdr); for (at, v) in [(0x18, 0x40), (0x250, 0x80), (0x92, 0x4000_0000)] { put_u32(&mut moved, at, v); }
+    nv_rs_core::le::idx::copy(&mut moved[0..2], &[0x55, 0xaa]); nv_rs_core::le::idx::copy(&mut moved[0x40..0x56], b"PCIR\0\0\0\0\0\0\0\0\0\0\0\0\x02\0\0\0\0\x80"); nv_rs_core::le::idx::copy(&mut moved[0x80..0x8c], &hdr); for (at, v) in [(0x18, 0x40), (0x250, 0x80), (0x92, 0x4000_0000)] { put_u32(&mut moved, at, v); }
     for (at, bad, ok) in [(0usize, None, true), (0x18, None, false), (0x18, Some(0xbadf_0040), false), (0x80, None, false), (0x80, Some(0xbadf_0a10), false), (0x8c, None, false), (0x8c, Some(0xbadf_1300), false)] {
         let mut n = 0usize; assert_eq!(decode_vbios_thermal_policy_for(true, true, |a| { n += usize::from(at != 0 && a == 0x30_0000 + at as u64); if at != 0 && a == 0x30_0000 + at as u64 && n == 5 { bad } else { get(&moved, a) } }).is_some(), ok, "{at:#x} {bad:x?}");
     }

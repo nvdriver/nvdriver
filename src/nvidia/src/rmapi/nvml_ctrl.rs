@@ -3404,18 +3404,16 @@ pub fn try_read_prom_vbios_thermal_policy_into(
     };
     let mut ok = read_prom_vbios_thermal_policy_in(s.pri(pri, &mut rd), ph, out);
     if ok && gv100 {
-        ok = s.find_bit(&mut rd, pri, false).is_some_and(|ih| {
-            let mut r = s.pri(pri, &mut rd);
-            let [no_off, no_idx] = [0x0157_3ccf, 0x015a_35da]
-                .map(|b| prom_board_listed(&mut r, ih, &TESLA_V100.map(|n| (n, b))));
-            if no_off == Some(true) {
-                out.hotspot_offset_fxp = 0xf00;
-            }
-            if no_idx == Some(true) && out.policy_mask & 1 != 0 {
-                out.indices[3] = 0;
-            }
-            out.policy_mask != 0 && no_off.is_some()
-        });
+        let mut r = s.pri(pri, &mut rd);
+        let [no_off, no_idx] = [0x0157_3ccf, 0x015a_35da]
+            .map(|b| prom_board_listed(&mut r, ph, &TESLA_V100.map(|n| (n, b))));
+        if no_off == Some(true) {
+            out.hotspot_offset_fxp = 0xf00;
+        }
+        if no_idx == Some(true) && out.policy_mask & 1 != 0 {
+            out.indices[3] = 0;
+        }
+        ok = out.policy_mask != 0 && no_off.is_some();
     }
     !s.failed && ok
 }
@@ -7103,8 +7101,11 @@ fn prom_board_listed(
     boards: &[(&[u8], u32)],
 ) -> Option<bool> {
     let (size, info) = prom_last_bit_info_in(rd32, header)?;
-    if size < 0x3c || info == 0 || info > PROM_BYTES - 0x3c {
+    if info == 0 || info > PROM_BYTES - size.max(0xb) {
         return None;
+    }
+    if size <= 0x40 {
+        return Some(false); // stock clears names for size <= 0x40 (`_nv037435rm`, `0x263489`)
     }
     let build = prom_u32(rd32, info + 7);
     let mut same = |name: &[u8], at: u32| {
@@ -13764,25 +13765,28 @@ mod tests {
             let mut r = std::vec![u8::from(c != 0), ch]; r.extend([(c * 32).to_le_bytes(); 3].as_flattened());
             for w in [0x4013_0000 | p, 0x7fff_ffff, 0x20, last, 0x1388] { r.extend(w.to_le_bytes()); } r
         };
-        const N: u32 = VbiosThermalPolicy::NO_HOTSPOT_OFFSET;
-        const S: [u8; 8] = [0x10, 8, 28, 2, 0xff, 0xff, 1, 0]; const T: [u8; 9] = [0x10, 9, 28, 2, 0xff, 0xff, 1, 0xe0, 1]; const Q: [u8; 10] = [0x10, 10, 28, 2, 2, 0xff, 1, 0xe0, 1, 1];
-        for (hdr, max_c, board, build, offset, index) in [
-            (&T[..], 83, b"G5000200", 0x0157_9fc4_u32, 0xf00, 0), (&Q, 87, b"G5000500", 0x0162_ad26, 0xf00, 1),
-            (&S, 83, b"G5030202", 0x0157_3cce, 0xf00, 0), (&S, 83, b"G5030202", 0x0157_3ccf, N, 0),
-            (&S, 83, b"G5030202", 0x015a_35d9, N, 0), (&S, 83, b"G5030202", 0x015a_35da, N, 0xff),
-            (&S, 83, b"G5000500", 0x0157_3cce, N, 0xff), (&Q, 0, b"G5030202", 0x0157_3ccf, 0xf00, 1),
+        const N: u32 = VbiosThermalPolicy::NO_HOTSPOT_OFFSET; const S: [u8; 8] = [0x10, 8, 28, 2, 0xff, 0xff, 1, 0]; const T: [u8; 9] = [0x10, 9, 28, 2, 0xff, 0xff, 1, 0xe0, 1]; const Q: [u8; 10] = [0x10, 10, 28, 2, 2, 0xff, 1, 0xe0, 1, 1];
+        for (hdr, max_c, board, build, sz, offset, index) in [
+            (&T[..], 83, b"G5000200", 0x0157_9fc4_u32, 0x60u8, 0xf00, 0), (&Q, 87, b"G5000500", 0x0162_ad26, 0x60, 0xf00, 1), (&S, 83, b"G5030202", 0x0157_3cce, 0x41, 0xf00, 0),
+            (&S, 83, b"G5030202", 0x0157_3cce, 0x40, N, 0xff), (&S, 83, b"G5030202", 0x0157_3ccf, 0x60, N, 0), (&S, 83, b"G5030202", 0x015a_35d9, 0x60, N, 0),
+            (&S, 83, b"G5030202", 0x015a_35da, 0x60, N, 0xff), (&S, 83, b"G5000500", 0x0157_3cce, 0x60, N, 0xff), (&Q, 0, b"G5030202", 0x0157_3ccf, 0x60, 0xf00, 1),
         ] {
-            let mut tbl = hdr.to_vec(); tbl.extend(row(0, max_c, 0xc8, 0xffa0_ffe0)); tbl.extend(row(28, 85, 0x64, 0xff61_ffe0));
-            let mut rom = build_prom_with_thermal_policy(0x300, 0x300, &tbl);
-            (rom[0x10a], rom[0x10b]) = (2, rom[0x10b].wrapping_sub(1)); rom[0x112..0x118].copy_from_slice(&[b'i', 2, 0x60, 0, 0, 5]);
-            rom[0x507..0x50b].copy_from_slice(&build.to_le_bytes()); rom[0x534..0x53c].copy_from_slice(board);
-            let (mut read, mut copy) = (VbiosThermalPolicy::EMPTY, VbiosThermalPolicy::EMPTY);
-            assert!(try_read_prom_vbios_thermal_policy_into(true, true, |a| Some(prom_reader(&rom)(a)), &mut read));
+            let mut tbl = hdr.to_vec(); tbl.extend(row(0, max_c, 0xc8, 0xffa0_ffe0)); tbl.extend(row(28, 85, 0x64, 0xff61_ffe0)); let mut rom = build_prom_with_thermal_policy(0x300, 0x300, &tbl);
+            (rom[0x10a], rom[0x10b]) = (2, rom[0x10b].wrapping_sub(1)); rom[0x112..0x118].copy_from_slice(&[b'i', 2, sz, 0, 0, 5]); rom[0x507..0x50b].copy_from_slice(&build.to_le_bytes()); rom[0x534..0x53c].copy_from_slice(board);
+            let (mut read, mut copy) = (VbiosThermalPolicy::EMPTY, VbiosThermalPolicy::EMPTY); assert!(try_read_prom_vbios_thermal_policy_into(true, true, |a| Some(prom_reader(&rom)(a)), &mut read));
             copy_vbios_thermal_policy(&mut copy, &read); assert_eq!((copy.hotspot_offset_fxp, copy.indices[3]), (offset, index));
             if hdr == T {
                 let mut g = crate::rmapi::gpu::GpuFacts::new(0x1400_00a1, 0x1db4_10de, 0, 0xa1); g.vbios_pwr_limits = Some(GV100_PCIE_PWR_LIMITS); g.vbios_thermal_policy = Some(VbiosTableRef::Static(std::boxed::Box::leak(copy.into())));
                 let [mut reply, mut stock] = [[0u8; 1784]; 2]; thermal_policy_info_for_gpu(&g, &mut reply); thermal_policy_info(&mut stock); assert!(reply == stock);
             }
+        }
+        // 8-byte BIT 'i' directory entry at 0x114 pointing at PROM_BYTES-0x40 with size 0x60 fails.
+        let mut rom = build_prom_with_thermal_policy(0x300, 0x300, &[&S[..], &row(0, 83, 0xc8, 0xffa0_ffe0)].concat());
+        (rom[0x109], rom[0x10a], rom[0x10b]) = (8, 2, rom[0x10b].wrapping_sub(3)); rom[0x10c..0x114].copy_from_slice(&[b'P', 2, 0x58, 0, 0, 2, 0, 0]);
+        for (ptr, ok) in [(PROM_BYTES - 0x40, false), (PROM_BYTES - 0x60, true)] {
+            rom[0x114..0x11c].copy_from_slice(&[b'i', 2, 0x60, 0, ptr as u8, (ptr >> 8) as u8, (ptr >> 16) as u8, 0]);
+            let mut out = VbiosThermalPolicy::EMPTY;
+            assert_eq!(try_read_prom_vbios_thermal_policy_into(true, true, |a| Some(if a < PROM_BASE + 0x600 { prom_reader(&rom)(a) } else { 0 }), &mut out), ok);
         }
     }
 
