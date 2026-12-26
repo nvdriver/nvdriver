@@ -9944,6 +9944,17 @@ mod tests {
                 p0_mclk_khz: 4_004_000,
             })
         );
+        // A failed factory MCLK delta read discards every override and keeps the independent P0.
+        for failure in [Some(0xbadf_5040), None] {
+            let clocks = try_read_prom_vbios_clocks(|addr| {
+                if addr == PROM_BASE + 0x280c {
+                    failure
+                } else {
+                    Some(prom_reader(&zotac1070)(addr))
+                }
+            });
+            assert_eq!(clocks, baseline_zotac, "{failure:?}");
+        }
         assert_eq!(
             read_full_rom(&zotac1070),
             Some(VbiosP0Clocks {
