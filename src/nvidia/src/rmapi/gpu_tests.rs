@@ -16594,6 +16594,54 @@ fn a_board_without_a_policy_and_a_governor_refuses_a_power_limit() {
     }
 }
 
+/// The Boost 3.0 governor of a GTX 1070 holds the power limit from its first measured power until it stops: `nvidia-smi
+/// -pl` works in that time and is refused otherwise (SD-155).
+#[test]
+fn a_gp10x_takes_a_power_limit_while_its_boost_governor_measures_the_power() {
+    use crate::gpu::gp10x_boost3::Gp10xTelemetrySnapshot;
+    const SET: u32 = CMD_PMGR_PWR_POLICY_IDX_LIMIT_ARB_INPUT_SET;
+    let mut sub = Gp100Subdevice::with_chip(0x1340_00a1, 0x1b81_10de);
+    sub.facts()
+        .set_vbios_pwr_limits(crate::rmapi::nvml_ctrl::PwrLimits {
+            min_mw: 90_000,
+            default_mw: 180_000,
+            max_mw: 200_000,
+        });
+    // Client 0xfe is the one of nvidia-smi. Only another client can reset the limit (0xffffffff).
+    let set = |sub: &mut Gp100Subdevice, client: u8, mw: u32| {
+        let mut params = std::vec![1, client, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        params[4..8].copy_from_slice(&mw.to_le_bytes());
+        let status = sub.control(SET, &mut params);
+        (status, sub.facts().power_limit_mw)
+    };
+    // (governor runs, its last sample, may a limit be set).
+    let steps = [
+        (false, 0, false),
+        (true, 0, false),
+        (true, 41_000, true),
+        (true, 0, true),
+        (false, 41_000, false),
+        (true, 0, false),
+    ];
+    for (step, (boost3_active, power_mw, holds)) in steps.into_iter().enumerate() {
+        let boost3 = Gp10xTelemetrySnapshot {
+            boost3_active,
+            power_mw,
+            ..Default::default()
+        };
+        sub.facts().follow_boost3_governor(&boost3);
+        assert_eq!(sub.facts().has_power_governor(), holds, "{step}");
+        let expected = if holds { (0, 120_000) } else { (0x56, 180_000) };
+        assert_eq!(set(&mut sub, 0xfe, 120_000), expected, "{step}");
+        if holds {
+            // Outside the board's range, then the reset.
+            assert_eq!(set(&mut sub, 0xfe, 89_999), (0x1f, 120_000), "{step}");
+            assert_eq!(set(&mut sub, 0xfe, 200_001), (0x1f, 120_000), "{step}");
+            assert_eq!(set(&mut sub, 0xfd, u32::MAX), (0, 180_000), "{step}");
+        }
+    }
+}
+
 /// The control prologue's flag checks (`_nv056312rm` -> `_nv054096rm`) on the native path, for
 /// a user caller without and with administrator rights on Maxwell, Pascal and Volta.
 #[test]

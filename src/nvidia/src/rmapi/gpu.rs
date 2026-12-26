@@ -3148,6 +3148,8 @@ pub struct GpuFacts {
     pub gr_pes: Option<crate::gpu::pascal_sm_order::PesMasks>,
     /// The loaded GV100 runtime has published KernelGraphics static information.
     pub gv100_gr_static_info_loaded: bool,
+    /// The Boost 3.0 governor of a GP10x runs and measures the board power ([`Self::follow_boost3_governor`]).
+    pub gp10x_power_governor: bool,
     /// Pre-GSP framebuffer, L2 cache, and DRAM bus geometry read from BAR0 (`0x20801301`/`0x20801303`).
     pub fb_geo: Option<FbGeometry>,
     /// L2 layout of each partition, read at activation (`0x20801328`).
@@ -3613,6 +3615,7 @@ impl GpuFacts {
             gpc_mask: None,
             gr_pes: None,
             gv100_gr_static_info_loaded: false,
+            gp10x_power_governor: false,
             fb_geo: None,
             l2_layout: None,
             ecc_enabled: false,
@@ -4003,11 +4006,20 @@ impl GpuFacts {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
     }
-    /// Does this driver hold the GPU to the power limit of `nvidia-smi -pl`? Only the runtime
-    /// engine of GV100 does (`PowerCapGovernor`), so not with `runtime_engines=0`. A chip that
-    /// gets a governor is added here. GPUs with GSP-RM do not come here.
+    /// Does this driver hold the GPU to the power limit of `nvidia-smi -pl`? The runtime engine of GV100
+    /// (`PowerCapGovernor`) and the Boost 3.0 governor of GP10x with a power sensor do, so not with `runtime_engines=0`.
+    /// A chip that gets a governor is added here. GPUs with GSP-RM do not come here.
     pub fn has_power_governor(&self) -> bool {
-        self.is_gv100() && self.gv100_gr_static_info_loaded
+        (self.is_gv100() && self.gv100_gr_static_info_loaded) || self.gp10x_power_governor
+    }
+    /// Takes over what the Boost 3.0 governor published last: it holds the power limit from its first measured board
+    /// power until it stops. A later poll without a current sample does not end that.
+    pub fn follow_boost3_governor(
+        &mut self,
+        boost3: &crate::gpu::gp10x_boost3::Gp10xTelemetrySnapshot,
+    ) {
+        self.gp10x_power_governor =
+            boost3.boost3_active && (self.gp10x_power_governor || boost3.power_mw != 0);
     }
     /// The framebuffer region that `0x20801320` reports: the client heap, whose size `HEAP_SIZE` of
     /// `0x20801303` also gives, and the number of L2 partitions. `None` while no engine runs, or if

@@ -7671,6 +7671,9 @@ unsafe fn update_live_telemetry_with_guard(
         let invalidate_hwmon_volt = f.update_live_volt_uv(hw_volt_uv, &rd);
         f.live_video_util = hw_util.map(|util| util.video).unwrap_or_default();
         let cached = GP10X_TELEMETRY.snapshot(gpu_id, crate::clock::LinuxClock.monotonic_ns());
+        if boost3_scope {
+            f.follow_boost3_governor(&cached);
+        }
         if boost3_scope
             && hw_volt_uv.is_none()
             && !((500_000..=1_200_000).contains(&cached.volt_uv))
@@ -8925,6 +8928,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             };
             if let Some(facts) = &mut facts {
                 facts.gv100_gr_static_info_loaded = false;
+                facts.gp10x_power_governor = false;
                 facts.video = None;
                 facts.gp104_topology = None;
                 facts.gr_zcull = None;

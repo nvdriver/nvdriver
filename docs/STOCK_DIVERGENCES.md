@@ -3080,9 +3080,11 @@ a new entry starts at SD-26.
 ### SD-155: a power limit is refused on a GPU without a power governor
 - **Stock:** `0x2080e61e` (`nvidia-smi -pl`) stores the limit and applies it (`_nv058597rm`, `_nv051704rm`). A limit
   outside the board's range gets 0x1f.
-- **nvdriver:** without GSP-RM only the runtime engine of GV100 holds the GPU to the limit. On Maxwell, Pascal and Xavier,
-  and on GV100 while no engine runs (`runtime_engines=0`), every limit and the reset (`0xffffffff`) get `NOT_SUPPORTED`
-  (0x56), also outside the range. A refused request does not change the limit that the queries report.
+- **nvdriver:** without GSP-RM the runtime engine of GV100 holds the GPU to the limit, and on GP102 and GP104 the Boost
+  3.0 governor (`gp10x_boost3=1`) once it has measured the board power. On Maxwell, Xavier and other Pascal GPUs, with
+  `gp10x_boost3=0` or `2` (no measured power), and while no engine runs (`runtime_engines=0`), every limit and the reset
+  (`0xffffffff`) get `NOT_SUPPORTED` (0x56), also outside the range. A refused request does not change the limit that the
+  queries report.
 - **Why:** an OK told the user of a limit that nothing enforced.
 - **Stock's likely reason:** not applicable: stock has power control on these GPUs.
 - **Suspect it when:** `nvidia-smi -pl` says "Changing power management limit is not supported for GPU" on a board where
