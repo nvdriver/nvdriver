@@ -2760,8 +2760,14 @@ class RustHygieneTests(unittest.TestCase):
             ('#[cfg(all())]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
             ('#[cfg(any())]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
             ('#[cfg(all(test,,feature = "host"))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(all(test, any(test,,feature = "host")))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(all(any(test,,feature = "host"), test))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(all(test, not()))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
+            ('#[cfg(all(test, not(a, b)))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
             ('#[cfg_attr(all(test, feature = "host"), allow(dead_code))]\nfn f(a: &mut [u8]) { a.fill(0); }\n', 2),
         ]
+        deep_cfg = "all(" * 200 + "test" + ")" * 200
+        checked_cases.append((f"#[cfg({deep_cfg})]\nfn f(a: &mut [u8]) {{ a.fill(0); }}\n", 2))
         for idx, (src, line) in enumerate(checked_cases):
             with self.subTest(checked_case=idx):
                 findings = hygiene.scan_source("src/nvidia/kernel/a.rs", src, rule="banned")

@@ -746,27 +746,52 @@ def _split_cfg_args(inner: str) -> list[str] | None:
     return args
 
 
-def _cfg_predicate_implies_test(expr: str) -> bool:
-    """Return True iff `expr` can only evaluate to true under `#[cfg(test)]`."""
+_MAX_CFG_DEPTH = 64
+
+
+def _cfg_predicate_implies_test(expr: str, depth: int = 0) -> bool | None:
+    """Return True if `expr` implies `#[cfg(test)]`, False if valid non-test, or None if malformed/too deep."""
+    if depth > _MAX_CFG_DEPTH or not expr:
+        return None
     if expr == "test":
         return True
     all_inner = _unwrap_cfg_call(expr, "all")
     if all_inner is not None:
         args = _split_cfg_args(all_inner)
-        return args is not None and any(_cfg_predicate_implies_test(arg) for arg in args)
+        if args is None:
+            return None
+        results = [_cfg_predicate_implies_test(arg, depth + 1) for arg in args]
+        if any(r is None for r in results):
+            return None
+        return any(results)
     any_inner = _unwrap_cfg_call(expr, "any")
     if any_inner is not None:
         args = _split_cfg_args(any_inner)
-        return bool(args) and all(_cfg_predicate_implies_test(arg) for arg in args)
+        if args is None:
+            return None
+        results = [_cfg_predicate_implies_test(arg, depth + 1) for arg in args]
+        if any(r is None for r in results):
+            return None
+        return bool(results) and all(results)
+    not_inner = _unwrap_cfg_call(expr, "not")
+    if not_inner is not None:
+        args = _split_cfg_args(not_inner)
+        if args is None or len(args) != 1:
+            return None
+        if _cfg_predicate_implies_test(args[0], depth + 1) is None:
+            return None
+        return False
+    if "(" in expr or ")" in expr or "," in expr:
+        return None
     return False
 
 
 def _cfg_attr_implies_test(attr_body: str) -> bool:
-    """Return True iff whitespace-stripped `attr_body` is a test-only `cfg(...)` attribute."""
+    """Return True iff whitespace-stripped `attr_body` is a valid test-only `cfg(...)` attribute."""
     inner = _unwrap_cfg_call(attr_body, "cfg")
     if inner is None:
         return False
-    return _cfg_predicate_implies_test(inner)
+    return _cfg_predicate_implies_test(inner) is True
 
 
 def mask_cfg_test_items(masked: str) -> str:
