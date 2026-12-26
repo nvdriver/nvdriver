@@ -3368,6 +3368,7 @@ fn external_range_fits(offset: u64, size: u64, total_sz: u64) -> bool {
 /// `(user_client, user_obj)` from `offset` on. Video memory goes segment by segment: its allocation page size must
 /// not be smaller than `page_size`, and every segment is checked before any entry is written, so a rejected one
 /// leaves no partial output. System memory goes page by page through `os_token`'s DMA addresses for `gpu_id`.
+/// The first page that `entry` refuses ends it.
 #[cfg(not(nv_rs_edu_guest))]
 #[allow(clippy::too_many_arguments)]
 unsafe fn write_external_pages(
@@ -3379,7 +3380,7 @@ unsafe fn write_external_pages(
     page_size: u64,
     to_write: u64,
     out: *mut u64,
-    entry: impl Fn(u64) -> u64,
+    entry: impl Fn(u64) -> Result<u64, NvStatus>,
 ) -> Result<(), NvStatus> {
     unsafe {
         if is_video {
@@ -3423,7 +3424,7 @@ unsafe fn write_external_pages(
                         else {
                             return Err(NvStatus::INVALID_ARGUMENT);
                         };
-                        *out.add((start_idx + j) as usize) = entry(phys);
+                        *out.add((start_idx + j) as usize) = entry(phys)?;
                     }
                     Ok(())
                 },
@@ -3438,7 +3439,7 @@ unsafe fn write_external_pages(
                 if nv_rs_rmapi_os_page_dma(gpu_id, os_token, byte_off / 4096, &mut p) != 0 {
                     return Err(NvStatus::INVALID_ARGUMENT);
                 }
-                *out.add(i as usize) = entry(p);
+                *out.add(i as usize) = entry(p)?;
             }
             Ok(())
         }
@@ -3541,13 +3542,20 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_ptes(
                         to_write,
                         pte_buf,
                         |phys| {
-                            if !is_video {
+                            let surface = |kind, page| {
+                                crate::rmapi_node::video_surface(mem_gpu_id, phys, page_size, kind, page)
+                            };
+                            Ok(if !is_video {
                                 mmu_v2::make_pte_4k_kind(phys, false, prot, cached, kind)
                             } else if is_peer_vram {
+                                // A peer sees compressed blocks as they are, so it cannot map memory with tags.
+                                surface(backing.pte_kind_on(mem_gpu_id), 4096)?;
                                 mmu_v2::make_pte_peer_4k_kind(phys, peer_id, prot, cached, kind)
                             } else {
-                                mmu_v2::make_pte_4k_kind(phys, true, prot, cached, kind)
-                            }
+                                let surface = surface(kind as u8, page_size)?;
+                                mmu_v2::make_pte_4k_kind(phys, true, prot, cached, surface.kind.into())
+                                    | surface.pte_bits(0)
+                            })
                         },
                     ) {
                         return st.0;
@@ -3620,7 +3628,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_external_alloc_phys_addrs(
                         page_size,
                         to_write,
                         phys_buf,
-                        |phys| phys,
+                        Ok,
                     ) {
                         return st.0;
                     }

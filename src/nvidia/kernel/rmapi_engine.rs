@@ -12,6 +12,7 @@ use nv_rs_abi::NvStatus;
 use nv_rs_core::fifo::init::{pbdma_count, PBDMA_COUNT_REG};
 use nv_rs_core::fifo::sw_method;
 use nv_rs_core::gpu::bar0_poll::is_pri_fault_word;
+use nv_rs_core::gpu::cbc_compbit::{self, CacheIo, Surface, TagLines};
 use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::gp100_cold_post;
 pub use nv_rs_core::gpu::chip_arch::EngineArchMode;
@@ -1125,6 +1126,8 @@ const NOTE_PGRAPH_EXCEPTION_DETAIL: u32 = 0x4952_0004;
 /// value is the SM number.
 const NOTE_SM_ERROR_DROPPED: u32 = 0x4952_0005;
 const NOTE_SCRUB_CE: u32 = 0x5343_0001;
+/// The tags of new video memory were not cleared: nothing is compressed from now on.
+const NOTE_TAG_CLEAR_FAILED: u32 = 0x4c47_03a2;
 const NOTE_BAR1_EXTEND: u32 = 0x4231_0020;
 /// Internal VRAM window: size in KiB (`..._0001`) and bytes consumed so far in KiB (`..._0002`).
 const NOTE_INTERNAL_WINDOW_SIZE_KIB: u32 = 0x4957_0001;
@@ -1966,6 +1969,8 @@ pub struct LiveEngine {
     /// Host-RAM shadow of the immutable Pascal FECS-saved golden GR context image.
     golden_shadow: GoldenShadow,
     gp107_graphics: Option<crate::gp107_firmware::Gp107RuntimeResources>,
+    /// The tags of compressed video memory; `None`: nothing is compressed.
+    compression: Option<TagLines<crate::rmapi_node::kernel_alloc::KernelAlloc>>,
     /// Per-TSG copies of the golden GR MAIN context buffer so concurrent processes/contexts
     /// never clobber each other's PGRAPH context state.
     pub tsg_gr_ctxs: KernelVec<TsgGrCtx>,
@@ -2267,6 +2272,7 @@ impl LiveEngine {
             gr_ctx_vram: 0,
             golden_shadow: GoldenShadow::empty(),
             gp107_graphics: None,
+            compression: None,
             tsg_gr_ctxs: KernelVec::new(),
             free_blocks: KernelVec::new(),
             bundle_cb_phys: 0,
@@ -4542,6 +4548,12 @@ impl LiveEngine {
                 return status::NO_MEMORY;
             }
         }
+        // The kind can be the one of a virtual allocation, which does not know where its memory is.
+        let pte_kind = if self.compression.is_some() {
+            nv_rs_core::mmu::pascal_kinds::uncompressed(pte_kind)
+        } else {
+            pte_kind
+        };
         self.map_ptes_in_pdb(pde3, &[PteRun::small(va_base, page_count)], restore_sparse, |_, page| {
             nv_rs_core::mmu::v2_map::encode_v2_pte(
                 dma_addrs.0.as_slice()[page as usize],
@@ -4681,6 +4693,9 @@ impl LiveEngine {
 
     #[inline(never)]
     fn demote_big_page(&mut self, pde3: u64, va: u64, pte_addr: u64, pte: u64) -> Result<(), NvStatus> {
+        if nv_rs_core::mmu::v2_map::has_tag_line(pte) {
+            return Err(status::INVALID_ARGUMENT);
+        }
         let mut created_links = AutoKernelVec::<CreatedPtLink>::new();
         let small = match self.walk_or_alloc_v2_pte4k_checked(pde3, va, &mut created_links.0) {
             Ok(table) => table,
@@ -5685,10 +5700,25 @@ impl LiveEngine {
         // shape.
         let big = self.uses_big_pages() && !restore_sparse && self.owns_root(pde3);
         let runs = PteRun::video(va_base, vram_phys, page_count, big);
+        let page = runs.iter().filter(|run| run.count != 0).map(|run| run.page.bytes()).min();
+        let memory = Extent { base: vram_phys, last: vram_phys + (span - 1) };
+        let surface = match self.video_surface(memory, pte_kind, page.unwrap_or_default()) {
+            Ok(surface) => surface,
+            Err(status) => return status,
+        };
         self.map_ptes_in_pdb(pde3, &runs, restore_sparse, |run, index| {
             let PteRun { va, page, .. } = runs[run];
-            default_space_vram_pte(vram_phys + (va - va_base) + index * page.bytes(), pte_kind, read_only, volatile)
+            let offset = (va - va_base) + index * page.bytes();
+            default_space_vram_pte(vram_phys + offset, surface.kind, read_only, volatile) | surface.pte_bits(offset)
         })
+    }
+
+    /// How to map `memory` with `kind` in pages of `page` bytes and larger ones ([`TagLines::surface`]).
+    pub(crate) fn video_surface(&self, memory: Extent, kind: u8, page: u64) -> Result<Surface, NvStatus> {
+        match self.compression.as_ref() {
+            Some(tags) => tags.surface(memory, kind, page),
+            None => Ok(Surface::plain(kind)),
+        }
     }
 
     /// Whether `pde3` is a page directory the engine made for an address space of RM.
@@ -8490,6 +8520,7 @@ impl LiveEngine {
     fn clear_retired_runtime(&mut self) {
         self.uvm_lifetime = 0;
         self.gp107_graphics = None;
+        self.compression = None;
         self.drain_pending = false;
     }
 
@@ -9337,11 +9368,16 @@ impl LiveEngine {
         }
     }
 
-    /// Reads `NV_PFB_PRI_MMU_CTRL` until `ready` (at most 10 000 reads), propagating PCI
-    /// errors, bus loss, and PRI errors as distinct statuses from `TIMEOUT`.
+    /// [`Self::poll_checked`] of `NV_PFB_PRI_MMU_CTRL`.
     fn poll_mmu_ctrl_checked(&self, ready: fn(u32) -> bool) -> Result<(), NvStatus> {
+        self.poll_checked(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL, ready)
+    }
+
+    /// Reads `register` until `ready` (at most 10 000 reads), propagating PCI
+    /// errors, bus loss, and PRI errors as distinct statuses from `TIMEOUT`.
+    fn poll_checked(&self, register: u32, ready: impl Fn(u32) -> bool) -> Result<(), NvStatus> {
         for _ in 0..10_000 {
-            let v = self.pci_read32_checked(u64::from(mmu_v2_pascal::NV_PFB_PRI_MMU_CTRL))?;
+            let v = self.pci_read32_checked(u64::from(register))?;
             if v == u32::MAX || v >> 20 == 0xbad {
                 return Err(status::INVALID_STATE);
             }
@@ -10225,6 +10261,7 @@ impl LiveEngine {
         self.pagepool_phys = 0;
         self.attrib_cb_phys = 0;
         self.gp107_graphics = graphics.copied();
+        self.compression = graphics.filter(|saved| saved.tag_lines != 0).map(|saved| TagLines::new(saved.tag_lines));
         if let Some(saved) = graphics {
             self.gr_ctx_vram = saved.template;
             if let Some(bytes) = golden_image {
@@ -11109,6 +11146,12 @@ impl RegisterIo for LiveEngine {
     fn sm_error(&mut self, instance: u64, error: &SmError) {
         let irq = self.live_irq_ctx();
         IrqCheckedIo(self.pci, irq.map(|irq| &irq.sm_errors)).sm_error(instance, error);
+    }
+}
+
+impl CacheIo for LiveEngine {
+    fn wait_clear(&mut self, register: u32, mask: u32) -> Result<(), NvStatus> {
+        self.poll_checked(register, |value| value & mask == 0)
     }
 }
 
@@ -13246,6 +13289,30 @@ impl Engine for LiveEngine {
                     NvStatus(0x65) // NV_ERR_TIMEOUT
                 }
             }
+        }
+    }
+
+    fn tag_video_memory(&mut self, _gpu: u32, extents: &[Extent]) -> NvStatus {
+        let Some(lines) = self.compression.as_mut().and_then(|tags| tags.allocate(extents)) else {
+            return status::INSUFFICIENT_RESOURCES;
+        };
+        let Err(error) = cbc_compbit::clear(self, lines) else {
+            return status::OK;
+        };
+        // An L2 slice may still be at it, so no memory gets lines from now on.
+        if let Some(tags) = self.compression.as_mut() {
+            tags.close();
+            extents.iter().for_each(|&memory| tags.release(memory));
+        }
+        // SAFETY: `pci` is the live lease of this engine; the note only records two words.
+        unsafe { nv_rs_bringup_note(self.pci, NOTE_TAG_CLEAR_FAILED, error.0) };
+        status::INSUFFICIENT_RESOURCES
+    }
+
+    /// Nothing is cleared here; compressed memory gives its tag lines back.
+    fn async_scrub_video_memory(&mut self, _gpu: u32, offset: u64, bytes: u64) {
+        if let (Some(tags), Some(last)) = (self.compression.as_mut(), bytes.checked_sub(1)) {
+            tags.release(Extent { base: offset, last: offset + last });
         }
     }
 
@@ -15990,14 +16057,20 @@ impl Engine for LiveEnginePool {
     /// session has an active CE channel (`scrub_ce.active`); until follow-up GSP channel
     /// bring-up activates `SCRUB_CE_CLIENT`, `has_async_scrub_ready_locked` returns `false`.
     fn async_scrub_video_memory(&mut self, gpu: u32, offset: u64, bytes: u64) {
+        if let Some(engine) = self.by_gpu_mut(gpu) {
+            engine.async_scrub_video_memory(gpu, offset, bytes);
+            return;
+        }
         #[cfg(not(nv_rs_edu_guest))]
-        if self.by_gpu_mut(gpu).is_none()
-            && crate::gsp_bringup::has_async_scrub_ready_locked(gpu)
-        {
+        if crate::gsp_bringup::has_async_scrub_ready_locked(gpu) {
             crate::gsp_bringup::async_scrub_video_memory_locked(gpu, offset, bytes);
         }
-        #[cfg(nv_rs_edu_guest)]
-        let _ = (gpu, offset, bytes);
+    }
+
+    fn tag_video_memory(&mut self, gpu: u32, extents: &[Extent]) -> NvStatus {
+        self.by_gpu_mut(gpu).map_or(status::INSUFFICIENT_RESOURCES, |engine| {
+            engine.tag_video_memory(gpu, extents)
+        })
     }
 
     fn video_scrub_active(&mut self, gpu: u32) -> bool {
@@ -29456,6 +29529,155 @@ mod tests {
         assert_ne!(st, status::OK);
         assert_eq!(eng.walk_v2_slot_checked(root, 0x60_0000), Ok(None));
         assert_eq!(eng.free_pt_4k.len(), free + 1);
+        eng.clear_and_free();
+    }
+
+    /// [`big_page_engine`] with `lines` tag lines and the L2 cache of a GTX 1070: 8 LTCs with 2 slices.
+    fn compressing_engine(mock: &MockPraminGuard, lines: u32) -> (LiveEngine, u64) {
+        let (mut eng, root) = big_page_engine(mock);
+        eng.gpu_id = TSG_GPU;
+        eng.compression = Some(TagLines::new(lines));
+        mock.with(|m| {
+            m.plain_regs.insert(0x12_006c, 8);
+            m.plain_regs.extend((0..8).map(|ltc| (0x14_0480 + ltc * 0x2000, 0x2000_0000)));
+        });
+        (eng, root)
+    }
+
+    /// The writes to the registers of the tag store since the last call.
+    fn tag_writes(mock: &MockPraminGuard) -> Vec<(u64, u32)> {
+        let writes = mock.with(|m| core::mem::take(&mut m.reg_writes));
+        writes.into_iter().filter(|(reg, _)| (0x17_e000..0x18_0000).contains(reg)).collect()
+    }
+
+    const fn extent(base: u64, bytes: u64) -> Extent {
+        Extent { base, last: base + bytes - 1 }
+    }
+
+    /// Colour with 32 bits per sample: compressed, and the same without compression.
+    const COMPRESSED: u8 = 0xdb;
+    const PLAIN: u8 = 0xfe;
+
+    #[test]
+    fn compressed_memory_is_mapped_with_its_tag_lines_until_it_is_freed() {
+        let mock = MockPraminGuard::install();
+        let (mut eng, root) = compressing_engine(&mock, 0x100);
+        let (va, phys, size) = (0x3e_0000u64, 0x80_0000u64, 0x4_0000u64);
+        assert_eq!(eng.tag_video_memory(TSG_GPU, &[extent(0x40_0000, 0x3_0000)]), status::OK);
+        assert_eq!(eng.tag_video_memory(TSG_GPU, &[extent(phys, size)]), status::OK);
+        assert_eq!(
+            tag_writes(&mock),
+            [
+                (0x17_e270, 1), (0x17_e274, 3), (0x17_e26c, 4),
+                (0x17_e270, 4), (0x17_e274, 7), (0x17_e26c, 4),
+            ]
+        );
+        // Across a 2 MiB boundary, and from the second page on.
+        let map = |eng: &mut LiveEngine, va, phys, size, kind| {
+            eng.map_vram_in_pdb_full(root, va, phys, size, kind, false, false, false)
+        };
+        let (part_va, skip) = (0x80_0000u64, 0x1_0000u64);
+        assert_eq!(map(&mut eng, va, phys, size, COMPRESSED), status::OK);
+        assert_eq!(map(&mut eng, part_va, phys + skip, size - skip, COMPRESSED), status::OK);
+        for (va, phys, size) in [(va, phys, size), (part_va, phys + skip, size - skip)] {
+            for offset in (0..size).step_by(0x1000) {
+                let line = 4 + (phys + offset - 0x80_0000) / 0x1_0000;
+                let pte = default_space_vram_pte(phys + offset, COMPRESSED, false, false) | line << 36;
+                assert_eq!(mmu_entry(&mock, root, va + offset), (0x1_0000, pte), "{offset:#x}");
+            }
+        }
+
+        // 4 KiB pages, a part of a page, and more than the memory that has lines.
+        for (va, phys, size) in [
+            (0xa0_1000, phys, size),
+            (0xa0_1000, phys + 0x1000, 0x1000),
+            (0xa0_0000, phys, size + 0x1_0000),
+            (0xa0_0000, phys, size - 0x1000),
+        ] {
+            assert_eq!(map(&mut eng, va, phys, size, COMPRESSED), status::NOT_SUPPORTED, "{va:#x} {phys:#x}");
+        }
+        assert_unmapped(&mock, root, 0xa0_0000..0xb0_0000);
+        // Other memory and system memory have no lines.
+        assert_eq!(map(&mut eng, 0xa0_0000, 0x100_0000, size, COMPRESSED), status::OK);
+        assert_mapped(&mock, root, 0xa0_0000..0xa0_0000 + size, 0x100_0000, 0x1_0000, PLAIN);
+        let system = 0x1_0000_0000;
+        assert_eq!(
+            eng.map_sysmem_in_pdb_full(root, 0xc0_0000, system, 0, 1, COMPRESSED, false, false, false),
+            status::OK
+        );
+        assert_eq!(mmu_entry(&mock, root, 0xc0_0000).1, 0xfe00_0000_1000_0005);
+
+        // A 64 KiB page of it stays whole.
+        assert_eq!(eng.unmap_in_pdb_checked(root, va, 0x1000, false), status::INVALID_ARGUMENT);
+        assert_eq!(mmu_entry(&mock, root, va).0, 0x1_0000);
+        assert_eq!(eng.unmap_in_pdb_checked(root, va, size, false), status::OK);
+        assert_unmapped(&mock, root, va..va + size);
+
+        // Without its lines the memory is no longer compressed, and the next allocation gets them.
+        eng.async_scrub_video_memory(TSG_GPU, phys, size);
+        assert_eq!(map(&mut eng, va, phys, size, COMPRESSED), status::OK);
+        assert_mapped(&mock, root, va..va + size, phys, 0x1_0000, PLAIN);
+        assert!(tag_writes(&mock).is_empty());
+        assert_eq!(eng.tag_video_memory(TSG_GPU, &[extent(0x200_0000, 0x1_0000)]), status::OK);
+        assert_eq!(tag_writes(&mock)[..2], [(0x17_e270, 4), (0x17_e274, 4)]);
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn memory_gets_no_tag_lines_that_were_not_cleared() {
+        let mock = MockPraminGuard::install();
+        let (mut eng, root) = compressing_engine(&mock, 4);
+        let (first, second) = (extent(0x80_0000, 0x1_0000), extent(0x90_0000, 0x1_0000));
+        assert_eq!(eng.tag_video_memory(TSG_GPU, &[first]), status::OK);
+        // More than there are: nothing is written.
+        tag_writes(&mock);
+        let large = extent(0xa0_0000, 0x3_0000);
+        assert_eq!(eng.tag_video_memory(TSG_GPU, &[large]), status::INSUFFICIENT_RESOURCES);
+        assert!(tag_writes(&mock).is_empty());
+
+        // One slice does not finish. The memory that has lines keeps them, and no other gets some.
+        NOTES.take();
+        mock.with(|m| m.plain_regs.insert(0x14_266c, 4));
+        assert_eq!(eng.tag_video_memory(TSG_GPU, &[second]), status::INSUFFICIENT_RESOURCES);
+        assert_eq!(NOTES.take(), [(NOTE_TAG_CLEAR_FAILED, status::TIMEOUT.0)]);
+        mock.with(|m| m.plain_regs.remove(&0x14_266c));
+        tag_writes(&mock);
+        assert_eq!(eng.tag_video_memory(TSG_GPU, &[second]), status::INSUFFICIENT_RESOURCES);
+        assert!(tag_writes(&mock).is_empty());
+        for (va, memory, tagged) in [(0x20_0000, first, true), (0x40_0000, second, false)] {
+            assert_eq!(
+                eng.map_vram_in_pdb_full(root, va, memory.base, 0x1_0000, COMPRESSED, false, false, false),
+                status::OK
+            );
+            let entry = mmu_entry(&mock, root, va).1;
+            assert_eq!(nv_rs_core::mmu::v2_map::has_tag_line(entry), tagged);
+            assert_eq!((entry >> 56) as u8, if tagged { COMPRESSED } else { PLAIN });
+        }
+        eng.clear_and_free();
+    }
+
+    #[test]
+    fn without_a_tag_store_kinds_stay_as_they_are() {
+        let mock = MockPraminGuard::install();
+        let (mut eng, root) = big_page_engine(&mock);
+        eng.gpu_id = TSG_GPU;
+        assert_eq!(
+            eng.tag_video_memory(TSG_GPU, &[extent(0x80_0000, 0x1_0000)]),
+            status::INSUFFICIENT_RESOURCES
+        );
+        eng.async_scrub_video_memory(TSG_GPU, 0x80_0000, 0x1_0000);
+        assert!(tag_writes(&mock).is_empty());
+        let (va, system) = (0x20_0000, 0x1_0000_0000);
+        assert_eq!(
+            eng.map_vram_in_pdb_full(root, va, 0x80_0000, 0x1_0000, COMPRESSED, false, false, false),
+            status::OK
+        );
+        assert_mapped(&mock, root, va..va + 0x1_0000, 0x80_0000, 0x1_0000, COMPRESSED);
+        assert_eq!(
+            eng.map_sysmem_in_pdb_full(root, 0x40_0000, system, 0, 1, COMPRESSED, false, false, false),
+            status::OK
+        );
+        assert_eq!(mmu_entry(&mock, root, 0x40_0000).1 >> 56, u64::from(COMPRESSED));
         eng.clear_and_free();
     }
 

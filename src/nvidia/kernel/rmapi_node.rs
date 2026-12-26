@@ -28,6 +28,7 @@ use nv_rs_abi::NvStatus;
 use nv_rs_abi::{CardInfo, PciInfo};
 #[cfg(not(nv_rs_edu_guest))]
 use nv_rs_core::gpu::legacy_hal::mmu_v2_pascal::Bar1VramSpan as PascalBar1;
+use nv_rs_core::gpu::cbc_compbit::Surface;
 use nv_rs_core::inventory::CardInventory;
 use nv_rs_core::rmapi::client::UserWrites;
 #[cfg(not(nv_rs_edu_guest))]
@@ -2463,6 +2464,32 @@ pub(crate) unsafe fn is_video_memory_contiguous(client: u32, handle: u32) -> boo
             Some(nv_rs_core::rmapi::memory::Backing::Video { scatter_id: 0, .. })
         )
     }
+}
+
+/// How `gpu` maps `[phys, phys + bytes)` of its own video memory with `kind`, in pages of `page` bytes and larger ones:
+/// compressed memory needs its tag lines (`TagLines::surface`).
+///
+/// # Safety
+/// The caller holds the RM API node lock and no reference to a live engine.
+pub(crate) unsafe fn video_surface(
+    gpu: u32,
+    phys: u64,
+    bytes: u64,
+    kind: u8,
+    page: u64,
+) -> Result<Surface, nv_rs_abi::NvStatus> {
+    #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: the caller's lock guards the engines, and it holds no reference to them.
+    if let Some(engine) = unsafe { &*ptr::addr_of!(LIVE_ENGINES) }.by_gpu(gpu) {
+        let memory = nv_rs_core::rmapi::memory::Extent {
+            base: phys,
+            last: phys + bytes.saturating_sub(1),
+        };
+        return engine.video_surface(memory, kind, page);
+    }
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (gpu, phys, bytes, page);
+    Ok(Surface::plain(kind))
 }
 
 /// Visits every physical sub-range of a `0x40` video memory object overlapping
@@ -8466,6 +8493,7 @@ pub(crate) unsafe fn activate_legacy_runtime(
                 base: video_base,
                 last: legacy_video_last,
             });
+            facts.tag_lines = graphics.is_some_and(|saved| saved.tag_lines != 0);
             facts.vram_total_bytes = total_vram;
             facts.gr_pes = pes_masks;
             if let Some(resources) = graphics {
@@ -8929,6 +8957,7 @@ pub(crate) unsafe fn deactivate_runtime_checked(
             if let Some(facts) = &mut facts {
                 facts.gv100_gr_static_info_loaded = false;
                 facts.gp10x_power_governor = false;
+                facts.tag_lines = false;
                 facts.video = None;
                 facts.gp104_topology = None;
                 facts.gr_zcull = None;
@@ -14910,7 +14939,8 @@ pub(crate) unsafe fn query_modeset_rm_mem(
                 scatter_id,
                 ..
             } => {
-                if scatter_id != 0 || bytes == 0 {
+                // The display does not decompress.
+                if scatter_id != 0 || bytes == 0 || node.is_tagged(&obj) {
                     return -22; // -EINVAL
                 }
                 // Never hand out an unrefcounted dynamic BAR1 physical address to modeset/DRM;
@@ -18528,6 +18558,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_resolve_dmabuf_object(
         else {
             return status::NOT_SUPPORTED.0;
         };
+        // stock divergence SD-285
+        if (&*node).is_tagged(&obj) {
+            return status::NOT_SUPPORTED.0;
+        }
         let Some(end_in_obj) = offset.checked_add(size) else {
             return status::INVALID_ARGUMENT.0;
         };

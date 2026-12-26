@@ -8,6 +8,7 @@ use crate::rmapi_node::pci_dma_retained_on_exit as gpu_dma_retained;
 use core::ffi::{c_char, c_void};
 use core::{mem, ptr, slice};
 use nv_rs_abi::NvStatus;
+use nv_rs_core::gpu::cbc_compbit::Surface;
 use nv_rs_core::rmapi::channel::PageDir;
 use nv_rs_core::uvm::gpu_ops::Unavailable;
 use nv_rs_core::uvm::gpu_slots::GpuSlots;
@@ -1705,7 +1706,8 @@ impl SysmemPageTree {
         if pte_64k & mmu_v2::PTE_VALID_TRUE == 0 {
             return true;
         }
-        if self.pending_big_restore.is_some() {
+        let whole = !self.v3 && nv_rs_core::mmu::v2_map::has_tag_line(pte_64k);
+        if whole || self.pending_big_restore.is_some() {
             return false;
         }
         let Some(locked) = tlb.begin() else {
@@ -2474,6 +2476,19 @@ impl SysmemPageTree {
                 .map_err(|landed| landed + 1);
         }
         Ok(())
+    }
+
+    /// Writes the 64 KiB PTE of `va`, where nothing is mapped. `false`: it did not land, or something is in the way.
+    #[inline(never)]
+    fn write_pte_64k(&mut self, va: u64, pte: u64) -> bool {
+        let Some((p0, i0)) = self.pde0_alloc(va) else {
+            return false;
+        };
+        let ip = u32::from(self.indices(va).4);
+        let free = self.find_child(p0, i0).is_none_or(|small| self.small_chunk_empty(small, ip));
+        let pte = self.convert_leaf_pte(pte);
+        free && self.settle_pending_split(p0, i0, SplitTlb::Locked)
+            && self.alloc_big_child_with_pte(p0, i0, ip >> 4, pte, false).is_some()
     }
 
     /// `raw` in the form this tree's GPU takes for a leaf PTE ([`Self::ga10x_leaf`]).
@@ -4828,6 +4843,53 @@ fn map_external_vram_segment(
     Ok(())
 }
 
+/// The page size that maps all of `[phys, phys + len)` at `va` if the memory has tag lines.
+const fn tag_page(va: u64, phys: u64, len: u64) -> u64 {
+    if (va | phys | len).is_multiple_of(PAGE_64K) {
+        PAGE_64K
+    } else {
+        PAGE_4K
+    }
+}
+
+/// [`map_external_vram_segment`] for compressed video memory of this GPU: every PTE names the tag line of its page, so
+/// there are pages of 2 MiB and 64 KiB only. The addresses and the length are multiples of 64 KiB.
+#[inline(never)]
+fn map_tagged_vram_segment(
+    tree: &mut SysmemPageTree,
+    va_base: u64,
+    seg_phys: u64,
+    seg_len: u64,
+    prot: Protection,
+    cached: bool,
+    surface: Surface,
+) -> Result<(), u64> {
+    let pte = |offset: u64| {
+        mmu_v2::make_pte_4k_kind(seg_phys + offset, true, prot, cached, surface.kind.into())
+            | surface.pte_bits(offset)
+    };
+    let mut offset = 0;
+    while offset < seg_len {
+        let va = va_base + offset;
+        let windows = (seg_len - offset) / PAGE_2M;
+        if windows != 0 && (va | (seg_phys + offset)).is_multiple_of(PAGE_2M) {
+            let mapped = tree
+                .map_pde0_2m_run(va, windows, |window| pte(offset + window * PAGE_2M))
+                .map_err(|mapped| offset + mapped * PAGE_2M)?;
+            if mapped != 0 {
+                offset += mapped * PAGE_2M;
+                continue;
+            }
+        }
+        // A write that failed may have landed.
+        offset += PAGE_64K;
+        if !tree.write_pte_64k(va, pte(offset - PAGE_64K)) {
+            return Err(offset);
+        }
+    }
+    Ok(())
+}
+
 /// Runs the final checked TLB invalidate for an external mapping, or rolls back
 /// `[base, base + mapped_bytes)` with a checked rollback invalidate on any failure.
 /// If the rollback invalidate also fails, marks `tree.tlb_rollback_pending` so
@@ -5631,6 +5693,13 @@ impl Backend for KernelUvmBackend {
                                 peer_id = Some(pid);
                             }
                         }
+                        // A peer sees compressed blocks as they are, so it cannot map memory with tags.
+                        let (own_kind, page) = if is_peer_vram {
+                            (backing.pte_kind_on(mem_gpu_id), PAGE_4K)
+                        } else {
+                            (kind as u8, tag_page(base + cur, seg_phys, seg_len))
+                        };
+                        rmapi_node::video_surface(mem_gpu_id, seg_phys, seg_len, own_kind, page)?;
                         detached |= tree.detach_tables_under_2m(base + cur, seg_phys, seg_len);
                         Ok(())
                     },
@@ -5674,22 +5743,40 @@ impl Backend for KernelUvmBackend {
                                 }
                             }
                         }
-                        let pid = if is_peer_vram {
-                            peer_id.ok_or(status::INVALID_STATE)?
+                        let mut pid = 0;
+                        let mut surface = Surface::plain(kind as u8);
+                        if is_peer_vram {
+                            pid = peer_id.ok_or(status::INVALID_STATE)?;
                         } else {
-                            0
+                            let page = tag_page(base + cur, seg_phys, seg_len);
+                            surface = rmapi_node::video_surface(
+                                mem_gpu_id, seg_phys, seg_len, surface.kind, page,
+                            )?;
+                        }
+                        let mapped = if surface.is_tagged() {
+                            map_tagged_vram_segment(
+                                tree,
+                                base + cur,
+                                seg_phys,
+                                seg_len,
+                                prot,
+                                cached,
+                                surface,
+                            )
+                        } else {
+                            map_external_vram_segment(
+                                tree,
+                                base + cur,
+                                seg_phys,
+                                seg_len,
+                                is_peer_vram,
+                                pid,
+                                prot,
+                                cached,
+                                surface.kind.into(),
+                            )
                         };
-                        match map_external_vram_segment(
-                            tree,
-                            base + cur,
-                            seg_phys,
-                            seg_len,
-                            is_peer_vram,
-                            pid,
-                            prot,
-                            cached,
-                            kind,
-                        ) {
+                        match mapped {
                             Ok(()) => {
                                 mapped_bytes = mapped_bytes.saturating_add(seg_len);
                                 Ok(())
@@ -23228,6 +23315,89 @@ mod tests {
         assert_eq!(tree.read64(sp4, 0).unwrap(), 0);
 
         locked(|| tree.destroy(&mut pools));
+    }
+
+    /// The PTE that the MMU finds for `va` and its page size: a 2 MiB PTE in PDE0 or an entry of a 64 KiB table.
+    fn large_pte(tree: &SysmemPageTree, va: u64) -> (u64, u64) {
+        let Some((p0, i0)) = tree.pde0_of(va) else {
+            return (0, 0);
+        };
+        assert_eq!(tree.find_child(p0, i0), None);
+        match tree.find_big_child(p0, i0) {
+            Some(table) => (PAGE_64K, table_word(tree, table, tree.indices(va).4 >> 4)),
+            None => (PAGE_2M, tree.read64(p0, u32::from(i0) * 16).unwrap()),
+        }
+    }
+
+    #[test]
+    fn compressed_memory_is_mapped_in_large_pages_with_its_tag_lines() {
+        use nv_rs_core::rmapi::memory::Extent;
+        const GPU: u32 = 31;
+        const KIND: u8 = 0xdb;
+        // Two pages of 64 KiB, a 2 MiB window and three pages; the memory starts one page earlier.
+        const HEAD: u64 = 2 * PAGE_64K;
+        const LEN: u64 = HEAD + PAGE_2M + 3 * PAGE_64K;
+        let va = 0x1_0020_0000 - HEAD;
+        let phys = 0x820_0000 - HEAD;
+        let extent = |base, bytes| Extent { base, last: base + bytes - 1 };
+        let mut tags =
+            nv_rs_core::gpu::cbc_compbit::TagLines::<crate::rmapi_node::kernel_alloc::KernelAlloc>::new(0x100);
+        assert_eq!(tags.allocate(&[extent(phys - PAGE_64K, PAGE_64K + LEN)]).unwrap().base, 1);
+        let surface = tags.surface(extent(phys, LEN), KIND, tag_page(va, phys, LEN)).unwrap();
+        assert!(surface.is_tagged());
+        for (va, phys, len) in [(va + PAGE_4K, phys, LEN), (va, phys + PAGE_4K, LEN), (va, phys, LEN - PAGE_4K)] {
+            assert_eq!(tag_page(va, phys, len), PAGE_4K);
+        }
+
+        let _tlb = TlbInvalidateGuard::completes();
+        let _vid = fake_vid_mem::install(GPU, 1, 32);
+        let mut tree = tree_with_root(GPU);
+        let map = |tree: &mut SysmemPageTree| {
+            locked(|| map_tagged_vram_segment(tree, va, phys, LEN, Protection::ReadWriteAtomic, true, surface))
+        };
+        let pte = |offset: u64| {
+            let line = 2 + offset / PAGE_64K;
+            mmu_v2::make_pte_4k_kind(phys + offset, true, Protection::ReadWriteAtomic, true, KIND.into()) | line << 36
+        };
+        let check = |tree: &SysmemPageTree| {
+            assert_eq!(large_pte(tree, va + HEAD), (PAGE_2M, pte(HEAD)));
+            for offset in (0..HEAD).chain(HEAD + PAGE_2M..LEN).step_by(PAGE_64K as usize) {
+                assert_eq!(large_pte(tree, va + offset), (PAGE_64K, pte(offset)), "{offset:#x}");
+            }
+            assert_eq!(large_pte(tree, va - PAGE_64K), (PAGE_64K, 0));
+            assert_eq!(large_pte(tree, va + LEN), (PAGE_64K, 0));
+        };
+        assert_eq!(map(&mut tree), Ok(()));
+        check(&tree);
+
+        // Nothing makes 4 KiB pages of it: not a new page, and not the unmap of one.
+        let (inside_2m, inside_64k) = (va + HEAD + 5 * PAGE_4K, va + 5 * PAGE_4K);
+        for at in [inside_2m, inside_64k] {
+            assert!(!locked(|| tree.write_pte_4k(at, 0x9000_0001)));
+        }
+        assert!(!locked(|| tree.unmap_range(inside_64k, PAGE_4K)));
+        assert!(!locked(|| tree.unmap_range_for_free(inside_2m, PAGE_4K, SplitTlb::Locked)));
+        let (p0, i0) = tree.pde0_of(va).unwrap();
+        let (p0_2m, i0_2m) = tree.pde0_of(va + HEAD).unwrap();
+        for (table, slot) in [(p0, i0), (p0_2m, i0_2m)] {
+            if let Some(small) = tree.find_child(table, slot) {
+                assert!((0..512).all(|index| table_word(&tree, small, index) == 0));
+            }
+        }
+        let big = tree.find_big_child(p0, i0).unwrap();
+        assert_eq!(table_word(&tree, big, 30), pte(0));
+        assert_eq!(tree.read64(p0_2m, u32::from(i0_2m) * 16), Some(pte(HEAD)));
+
+        assert!(locked(|| tree.unmap_range(va, LEN)));
+        for offset in (0..LEN).step_by(PAGE_64K as usize) {
+            let (dir, slot) = tree.pde0_of(va + offset).unwrap();
+            let entry = match tree.find_big_child(dir, slot) {
+                Some(table) => table_word(&tree, table, tree.indices(va + offset).4 >> 4),
+                None => tree.read64(dir, u32::from(slot) * 16).unwrap(),
+            };
+            assert_eq!(entry, 0, "{offset:#x}");
+        }
+        locked(|| tree.destroy(&mut SemaphorePoolTable::new()));
     }
 
     #[test]

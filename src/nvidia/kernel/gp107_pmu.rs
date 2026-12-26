@@ -15,12 +15,13 @@ use nv_rs_core::gpu::gp107_clock_transition::{
 };
 use nv_rs_core::gpu::gp107_pmu_init::Framebuffer;
 use nv_rs_core::gpu::{
-    gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
+    cbc_compbit, gp107_clock_control, gp107_clock_domains, gp107_clock_fll, gp107_clock_points,
     gp107_clock_programs, gp107_clock_pstate, gp107_clock_thermal, gp107_clock_transition,
     gp104_mclk, gp107_clock_vfe, gp107_clock_vin, gp107_pmu_init, gp107_voltage, gp10x_boost3, gp10x_fan,
     gp10x_gpc_absent, gp10x_idle_park, gp10x_mclk_p0, gr_level, pmu_bar2, pmu_events, pmu_fbq, pmu_irq_service,
     pmu_level, pmu_ls_start, pmu_pmgr, pmu_reply, pmu_unload, pmu_volt,
 };
+use nv_rs_core::mmu::placement::CompressionStore;
 
 use super::{
     instance_image, nv_rs_bringup_note, nv_rs_os_schedule_tick, reset_falcon, write_image,
@@ -41,6 +42,9 @@ const FLL_BASES: [u32; 4] = [0x1e0200, 0x1e0600, 0x136400, 0x136e00];
 const FLL_READBACK: [(u32, u8); 4] = [(GPC2CLK, 3), (GPC2CLK, 4), (XBAR2CLK, 2), (SYS2CLK, 0)];
 const FLL_LOCK_ENABLED: u32 = 0x0001_0001;
 const LIVE_ROLLBACK_RETRIES: u8 = 2;
+/// The firmware's answer to the tag store request, and the address in the L2 cache after it.
+const NOTE_TAG_STORE_STATUS: u32 = 0x4c47_03a0;
+const NOTE_TAG_STORE: u32 = 0x4c47_03a1;
 /// Route that produced a board-power sample: `PMGR` fn `0x08`
 /// (`PWR_MONITOR_GET_STATUS`, stock) or the class `0x28` super-surface `GET_STATUS`.
 const PMGR_POWER_PATH_PWR_MONITOR_STATUS: u32 = 1;
@@ -243,6 +247,15 @@ const GATING_REGISTERS: [u32; 4] = [
 pub(super) enum StartError {
     Init(i32),
     Stop(i32),
+}
+
+/// The status of a failed `wait_register` or `reset_falcon`.
+fn wait_error(error: i32) -> NvStatus {
+    if error == -110 {
+        pmu_ls_start::TIMEOUT
+    } else {
+        IO_ERROR
+    }
 }
 
 pub(super) fn errno(status: NvStatus) -> i32 {
@@ -2208,11 +2221,13 @@ impl Session {
         self.transport.has_failed() || self.transport.has_unretired_reply()
     }
 
+    /// `tag_store` is cleared if the L2 cache did not take it.
     #[inline(never)]
     pub(super) fn start(
         &mut self,
         aperture: &mut Aperture<'_>,
         bootstrap_only: bool,
+        tag_store: &mut Option<CompressionStore>,
     ) -> Result<(), StartError> {
         self.bootstrap_only = bootstrap_only;
         let tables = prepare(aperture, self.framebuffer, &mut self.gating)?;
@@ -2234,7 +2249,8 @@ impl Session {
         let result = match &result {
             Ok(receipt) => {
                 io.note(0x4c47_00d1, u32::from(receipt.falcon_value));
-                io.register_acr_region(&mut self.transport)
+                io.place_tag_store(&mut self.transport, tag_store)
+                    .and_then(|()| io.register_acr_region(&mut self.transport))
                     .and_then(|()| io.bootstrap_sec2(&mut self.transport))
             }
             Err(error) => Err(*error),
@@ -7529,6 +7545,27 @@ impl PmuIo<'_, '_> {
         Ok(detached)
     }
 
+    /// Has the firmware write the address of `store` to the L2 cache. Without it the cache keeps no tags, so nothing
+    /// may be compressed then.
+    #[inline(never)]
+    fn place_tag_store(
+        &mut self,
+        transport: &mut pmu_fbq::Transport,
+        store: &mut Option<CompressionStore>,
+    ) -> Result<(), NvStatus> {
+        let Some(wanted) = store.as_ref().map(|store| store.word) else {
+            return Ok(());
+        };
+        let status = transport.execute(self, &mut pmu_fbq::tag_store_request(wanted))?;
+        let word = self.register(cbc_compbit::STORE_BASE)?;
+        if status != NvStatus::OK || word != wanted {
+            *store = None;
+        }
+        self.note(NOTE_TAG_STORE_STATUS, status.0);
+        self.note(NOTE_TAG_STORE, word);
+        Ok(())
+    }
+
     #[inline(never)]
     fn register_acr_region(&mut self, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
         // _nv016743rm registers the WPR header at region 1, offset 0
@@ -7563,49 +7600,14 @@ impl PmuIo<'_, '_> {
     }
 
     #[inline(never)]
-    fn wait_for_ltc_slices(&mut self) -> Result<(), NvStatus> {
-        use nv_rs_core::gpu::pmu_level::{
-            LTC_BASE, LTC_BROADCAST, LTC_COMMAND, LTC_COUNT, LTC_OBJECTS, LTC_SLICES,
-            LTC_SLICE_STATUS, LTC_SLICE_STRIDE, LTC_STRIDE,
-        };
-        use super::{read_pri_status, wait_register};
-
-        let guard = &mut *self.aperture.guard;
-        let count = read_pri_status(guard, LTC_COUNT).map_err(|_| IO_ERROR)? & 0x1f;
-        if count == 0 || count > LTC_OBJECTS {
-            return Err(INVALID_STATE);
-        }
-        const CLEAN: u32 = 1;
-        guard.write(LTC_BROADCAST + LTC_COMMAND, CLEAN).map_err(|_| IO_ERROR)?;
-        for ltc in 0..count {
-            let base = LTC_BASE + ltc * LTC_STRIDE;
-            let slices = read_pri_status(guard, base + LTC_SLICES).map_err(|_| IO_ERROR)? >> 28;
-            for slice in 0..slices {
-                wait_register(guard, base + LTC_SLICE_STATUS + slice * LTC_SLICE_STRIDE,
-                    |value| value & CLEAN == 0)
-                    .map_err(|error| if error == -110 { pmu_ls_start::TIMEOUT } else { IO_ERROR })?;
-            }
-        }
-        Ok(())
-    }
-
-    #[inline(never)]
     fn detach(&mut self, transport: &mut pmu_fbq::Transport) -> Result<(), NvStatus> {
         // The session owns the framebuffer range. Leave
         // the firmware transport available until it acknowledges detach.
         self.flush_instance()?;
         // GP107 selects gp102_ltc, which uses gf100_ltc_flush in Nouveau.
         self.write_register(LTC_FLUSH, 1)?;
-        super::wait_register(self.aperture.guard, LTC_FLUSH, |value| value & 3 == 0).map_err(
-            |error| {
-                if error == -110 {
-                    pmu_ls_start::TIMEOUT
-                } else {
-                    IO_ERROR
-                }
-            },
-        )?;
-        self.wait_for_ltc_slices()?;
+        super::wait_register(self.aperture.guard, LTC_FLUSH, |value| value & 3 == 0).map_err(wait_error)?;
+        cbc_compbit::run(self, cbc_compbit::CLEAN, cbc_compbit::CLEAN)?;
         if !pmu_unload::detach(self, transport)? {
             return Err(INVALID_STATE);
         }
@@ -7644,13 +7646,7 @@ impl PmuIo<'_, '_> {
             (pmu_ls_start::IDLESTATE, 0xffff),
         ] {
             super::wait_register(self.aperture.guard, register, |value| value & mask == 0)
-                .map_err(|error| {
-                    if error == -110 {
-                        pmu_ls_start::TIMEOUT
-                    } else {
-                        IO_ERROR
-                    }
-                })?;
+                .map_err(wait_error)?;
         }
         Ok(())
     }
@@ -7659,13 +7655,7 @@ impl PmuIo<'_, '_> {
         // The session owns the Falcon. Mask host delivery and reset while
         // every address the Falcon could reach remains reserved.
         let masked = self.write_register(pmu_ls_start::IRQMCLR, pmu_ls_start::IRQMCLR_ALL);
-        let reset = reset_falcon(self.aperture.guard, PMU).map_err(|error| {
-            if error == -110 {
-                pmu_ls_start::TIMEOUT
-            } else {
-                IO_ERROR
-            }
-        });
+        let reset = reset_falcon(self.aperture.guard, PMU).map_err(wait_error);
         masked.and(reset)?;
         self.write_register(pmu_ls_start::IRQMCLR, pmu_ls_start::IRQMCLR_ALL)?;
         let irq_mask = super::read_pri_status(self.aperture.guard, pmu_irq_service::IRQMASK)
@@ -7687,15 +7677,7 @@ impl PmuIo<'_, '_> {
             .read(self.framebuffer.instance + 0x200)
             .map_err(|_| IO_ERROR)?;
         self.write_register(BUS_FLUSH, 1)?;
-        super::wait_register(self.aperture.guard, BUS_FLUSH, |value| value & 3 == 0).map_err(
-            |error| {
-                if error == -110 {
-                    pmu_ls_start::TIMEOUT
-                } else {
-                    IO_ERROR
-                }
-            },
-        )?;
+        super::wait_register(self.aperture.guard, BUS_FLUSH, |value| value & 3 == 0).map_err(wait_error)?;
         Ok(())
     }
 }
@@ -7707,6 +7689,12 @@ impl nv_rs_core::gpu::registers::RegisterIo for PmuIo<'_, '_> {
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
         self.write_register(offset, value)
+    }
+}
+
+impl cbc_compbit::CacheIo for PmuIo<'_, '_> {
+    fn wait_clear(&mut self, register: u32, mask: u32) -> Result<(), NvStatus> {
+        super::wait_register(self.aperture.guard, register, |value| value & mask == 0).map_err(wait_error)
     }
 }
 
@@ -7841,13 +7829,7 @@ impl pmu_ls_start::Io for PmuIo<'_, '_> {
             self.framebuffer.instance + PAGE,
             false,
         )
-        .map_err(|error| {
-            if error == -110 {
-                pmu_ls_start::TIMEOUT
-            } else {
-                IO_ERROR
-            }
-        })?;
+        .map_err(wait_error)?;
         write_image(
             self.aperture,
             address + pmu_ls_start::SURFACE_ADDRESS_OFFSET,

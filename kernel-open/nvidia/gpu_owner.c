@@ -263,6 +263,10 @@ static bool gp10x_load_boost = false;
 module_param(gp10x_load_boost, bool, 0400);
 MODULE_PARM_DESC(gp10x_load_boost, "GP10x: raise the clocks to the CUDA boost point while the graphics and copy engines are busy, and for the seconds that OpenGL and Vulkan ask for when they start, as NVIDIA's driver does. Needs the runtime clock path (gp107_pmu_runtime_clock_control=1, on GP104 also gp104_runtime_boost=1) (default: 0)");
 bool nv_rs_gp10x_load_boost(void) { return gp10x_load_boost; }
+static bool gp10x_compression = false;
+module_param(gp10x_compression, bool, 0400);
+MODULE_PARM_DESC(gp10x_compression, "GP10x: compress the video memory of OpenGL and Vulkan render targets, as NVIDIA's driver does. Needs the runtime with NVIDIA's own PMU firmware. Run on a GTX 1070 only (default: 0)");
+bool nv_rs_gp10x_compression(void) { return gp10x_compression; }
 static unsigned int gp102_events = 7;
 module_param(gp102_events, uint, 0444);
 MODULE_PARM_DESC(gp102_events, "GP102 runtime interrupts on an MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH stall service, bit 2 software methods, which OpenGL and Vulkan need (default: 7; 0 = disabled)");

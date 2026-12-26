@@ -16,6 +16,7 @@ use nv_rs_core::gpu::{
         self, AuxiliaryWprClients, GraphicsFirmware, PmuFirmware, PmuWprClients, Sec2Firmware,
     },
 };
+use nv_rs_core::mmu::placement::{gp10x_compression_store, CompressionStore};
 
 use crate::{
     dma::LinuxDma,
@@ -597,6 +598,13 @@ const BAR_BIND_STATUS: u32 = 0x1710;
 const FIFO_USERD_BAR: u32 = 0x2254;
 const USERD_STRIDE: u64 = 0x200;
 const FB_MMU_CTRL: u32 = 0x100c80;
+/// Bits of `FB_MMU_CTRL`, with the names of NVIDIA's header for the GM20B: large pages have 64 KiB, the instance block
+/// chooses their size instead, and `use_full_comp_tag_line`. The closed driver, whose compressed memory has one tag
+/// line per 64 KiB, keeps the last two clear on a GP104.
+const MMU_BIG_PAGES_64K: u32 = 1 << 0;
+const MMU_BIG_PAGES_BY_INSTANCE: u32 = 1 << 11;
+const MMU_FULL_TAG_LINES: u32 = 1 << 12;
+const MMU_POLICY: u32 = MMU_BIG_PAGES_64K | MMU_BIG_PAGES_BY_INSTANCE | MMU_FULL_TAG_LINES;
 const FB_MMU_BUFFER_SIZE: u32 = 0x100cc4;
 const FB_MMU_WRITE: u32 = 0x100cc8;
 const FB_MMU_READ: u32 = 0x100ccc;
@@ -1675,16 +1683,25 @@ impl ScratchChannel {
     /// buffer before GR copies their addresses. The two 128 KiB buffers and
     /// per-instance big-page policy are the working Nouveau defaults for
     /// this firmware. Do not direct GPU transactions to the prior owner's
-    /// buffers.
+    /// buffers. With compression the policy is the one of the closed driver.
     #[inline(never)]
-    fn configure_mmu(&self, guard: &mut LockedGpuRegisters) -> Result<(), i32> {
+    fn configure_mmu(
+        &self,
+        guard: &mut LockedGpuRegisters,
+        compression: bool,
+    ) -> Result<(), i32> {
         let (write, read) = self.mmu_buffers();
-        masked_write(guard, FB_MMU_CTRL, 0x1800, 0x1800)?;
+        let policy = if compression {
+            MMU_BIG_PAGES_64K
+        } else {
+            MMU_BIG_PAGES_BY_INSTANCE | MMU_FULL_TAG_LINES | self.previous_mmu[0] & MMU_BIG_PAGES_64K
+        };
+        masked_write(guard, FB_MMU_CTRL, MMU_POLICY, policy)?;
         guard.write(FB_MMU_WRITE, (write >> 8) as u32)?;
         guard.write(FB_MMU_READ, (read >> 8) as u32)?;
         let size = ((MMU_BUFFER_BYTES >> 16) as u32) << 17;
         masked_write(guard, FB_MMU_BUFFER_SIZE, 0x60000, size)?;
-        if read_pri_status(guard, FB_MMU_CTRL)? & 0x1800 != 0x1800
+        if read_pri_status(guard, FB_MMU_CTRL)? & MMU_POLICY != policy
             || read_pri_status(guard, FB_MMU_WRITE)? != (write >> 8) as u32
             || read_pri_status(guard, FB_MMU_READ)? != (read >> 8) as u32
             || read_pri_status(guard, FB_MMU_BUFFER_SIZE)? & 0x60000 != size
@@ -1701,9 +1718,9 @@ impl ScratchChannel {
         let write_back = guard.write(FB_MMU_WRITE, write);
         let read_back = guard.write(FB_MMU_READ, read);
         let size_back = masked_write(guard, FB_MMU_BUFFER_SIZE, 0x60000, size);
-        let control_back = masked_write(guard, FB_MMU_CTRL, 0x1800, control);
+        let control_back = masked_write(guard, FB_MMU_CTRL, MMU_POLICY, control);
         write_back.and(read_back).and(size_back).and(control_back)?;
-        if read_pri_status(guard, FB_MMU_CTRL)? & 0x1800 != control & 0x1800
+        if read_pri_status(guard, FB_MMU_CTRL)? & MMU_POLICY != control & MMU_POLICY
             || read_pri_status(guard, FB_MMU_WRITE)? != write
             || read_pri_status(guard, FB_MMU_READ)? != read
             || read_pri_status(guard, FB_MMU_BUFFER_SIZE)? & 0x60000 != size & 0x60000
@@ -2742,6 +2759,29 @@ impl PreparedFirmware {
     }
 }
 
+/// Where the L2 cache can keep the tags of compressed memory, above `used` and below the display's memory. `None`
+/// without the `gp10x_compression` module parameter or without room.
+#[inline(never)]
+fn compression_store(
+    guard: &mut LockedGpuRegisters,
+    fb_bytes: u64,
+    used: u64,
+) -> Option<CompressionStore> {
+    use nv_rs_core::gpu::cbc_compbit::{STORE_GEOMETRY, STORE_LTCS};
+    unsafe extern "C" {
+        fn nv_rs_gp10x_compression() -> bool;
+    }
+    // SAFETY: the accessor only reads a module parameter.
+    if !unsafe { nv_rs_gp10x_compression() } {
+        return None;
+    }
+    let geometry = read_pri_status(guard, STORE_GEOMETRY).ok()?;
+    let ltcs = read_pri_status(guard, STORE_LTCS).ok()?;
+    let top = nv_rs_core::gpu::evo_v0205::evo_display_memory(fb_bytes);
+    // stock divergence SD-285: the closed driver has it 1.5 MiB higher, where our display memory is.
+    gp10x_compression_store(geometry, ltcs, fb_bytes, top).filter(|store| store.base >= used)
+}
+
 fn acr_framebuffer_end(
     shadow: u64,
     scratch: u64,
@@ -2913,6 +2953,8 @@ struct ActiveAcrCycle {
     pmu_running: bool,
     clock: Option<pmu::RuntimeClock>,
     pmu_baseline: Option<pmu::ClockState>,
+    /// Where the tags of compressed memory are; `None`: nothing is compressed.
+    compression: Option<CompressionStore>,
     restore_selector: Option<u32>,
     original_wpr_selector: Option<u32>,
     _owner_lease: GpuLease,
@@ -3006,6 +3048,11 @@ impl ActiveAcrCycle {
             return Err(Gp107ClockRunError::Fatal(-16));
         }
         avoid_protected(aperture, shadow, end)?;
+        let compression = if with_pmu {
+            compression_store(aperture.guard, fb_bytes, end)
+        } else {
+            None
+        };
         let sec2_mask = engine_pmc_mask(aperture.guard, 0x0d)?;
         let sec2_pmc = read_pri_status(aperture.guard, PMC_ENABLE)?;
         let pmu_debug = read_pri_status(aperture.guard, PMU + 0xc08)? & (1 << 20) != 0;
@@ -3068,6 +3115,7 @@ impl ActiveAcrCycle {
             pmu_running: false,
             clock: None,
             pmu_baseline,
+            compression,
             restore_selector: None,
             original_wpr_selector: None,
             _owner_lease: owner_lease,
@@ -3085,7 +3133,7 @@ impl ActiveAcrCycle {
         self.load_acr(aperture).map_err(pmu::StartError::Init)?;
         let session = if let Some(storage) = self.pmu.as_mut() {
             let session = storage.get();
-            session.start(aperture, board.is_none())?;
+            session.start(aperture, board.is_none(), &mut self.compression)?;
             self.pmu_running = true;
             if let Some(board) = board {
                 self.clock = Some(session.start_runtime_clock(aperture, &board.0)?);
@@ -3094,7 +3142,8 @@ impl ActiveAcrCycle {
         } else {
             None
         };
-        start_graphics(aperture, graphics, self.scratch, &mut self.state, session)
+        let compression = self.compression.is_some();
+        start_graphics(aperture, graphics, self.scratch, &mut self.state, session, compression)
             .map_err(pmu::StartError::Init)?;
         if self.state.context_bytes == 0 || self.state.channel.is_none() {
             return Err(pmu::StartError::Init(-5));
@@ -3192,6 +3241,7 @@ impl ActiveAcrCycle {
             template: channel.data + CONTEXT_PREFIX as u64,
             template_bytes: self.state.context_bytes as u64,
             zcull_bytes: self.state.zcull_bytes,
+            tag_lines: self.compression.as_ref().map_or(0, |store| store.lines),
             globals: channel.data + GOLDEN_BUFFER_OFFSET as u64,
             encoder_ready: self.encoder_touched,
             global_bytes: self.state.global_bytes as u64,
@@ -3310,6 +3360,8 @@ pub(crate) struct Gp107RuntimeResources {
     pub(crate) template_bytes: u64,
     /// The save area of a channel's depth-cull memory.
     pub(crate) zcull_bytes: u32,
+    /// The tag lines for compressed memory; 0: nothing is compressed.
+    pub(crate) tag_lines: u32,
     globals: u64,
     pub(crate) encoder_ready: bool,
     global_bytes: u64,
@@ -3326,6 +3378,7 @@ impl Gp107RuntimeResources {
             template: 0,
             template_bytes: 0,
             zcull_bytes: 0,
+            tag_lines: 0,
             globals: 0,
             encoder_ready: false,
             // The two buffers every graphics start has, with no attribute buffer behind them.
@@ -3513,6 +3566,7 @@ fn start_graphics(
     scratch: u64,
     state: &mut AcrState,
     pmu: Option<&mut pmu::Session>,
+    compression: bool,
 ) -> Result<(), i32> {
     let pci = aperture.guard.pci_token();
     let channel = ScratchChannel::locate(aperture.guard, scratch)?;
@@ -3561,7 +3615,7 @@ fn start_graphics(
     channel.stage(aperture)?;
     state.channel = Some(channel);
     let channel = state.channel.as_ref().ok_or(-5)?;
-    channel.configure_mmu(aperture.guard)?;
+    channel.configure_mmu(aperture.guard, compression)?;
     channel.bind_userd_bar(aperture)?;
     channel.publish(aperture.guard)?;
     let (floorsweeping, pes_masks, global_bytes) = graphics.initialize(aperture.guard)?;

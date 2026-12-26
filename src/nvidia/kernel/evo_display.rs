@@ -15,7 +15,7 @@ use nv_rs_core::gpu::chip_arch::ArchFamily;
 use nv_rs_core::gpu::display::DisplayProfile;
 use nv_rs_core::gpu::display_outputs::read_prom_dcb_board_info_into;
 use nv_rs_core::gpu::evo_v0205::{
-    bar1_block_bind_vidmem, bar1_block_unbind, evo_channel_info, evo_inst_mem0_reg,
+    bar1_block_bind_vidmem, bar1_block_unbind, evo_channel_info, evo_display_memory, evo_inst_mem0_reg,
     evo_pbbase_reg, mmu_invalidate_pdb_vidmem, v1_inst_block_words, v1_pde_big_vidmem,
     v1_pte_vidmem, EvoAperture, EvoRuntimeState, EvoVpllCoeffs, GopTakeover, PreGspDisplayTopology,
     EVO_INSTMEM_BYTES, MMU_CTRL_INVALIDATE_DONE, MMU_INVALIDATE_BAR1, REG_PBUS_BAR0_WINDOW,
@@ -1355,7 +1355,7 @@ unsafe fn init_evo_pdisp(pci: *mut c_void, rt: &mut EvoRuntimeState, vram_bytes:
             wr32(pci, 0x6101a0, sys_cap);
         }
 
-        let instmem_phys = (vram_bytes & !0x000f_ffff).saturating_sub(0x0018_0000);
+        let instmem_phys = evo_display_memory(vram_bytes);
         if pramin_zero_vram(pci, instmem_phys, EVO_INSTMEM_BYTES).is_err() {
             return;
         }
