@@ -360,6 +360,15 @@ class TableGeneratorsAndLpwrCheckTest(unittest.TestCase):
         struct.pack_into("<Q", ovf_phoff_ehdr, 32, 0xFFFFFFFFFFFFFFFF)
         with self.assertRaisesRegex(SystemExit, "program header offset is invalid"):
             reader.load_elf64_pt_load_segments(io.BytesIO(bytes(ovf_phoff_ehdr)))
+        eof_phoff_ehdr = bytearray(ehdr)
+        struct.pack_into("<Q", eof_phoff_ehdr, 32, (1 << 63) - 1)
+        with tempfile.TemporaryFile() as reg_file:
+            reg_file.write(bytes(eof_phoff_ehdr))
+            reg_file.seek(0)
+            with self.assertRaisesRegex(
+                SystemExit, "program header offset is invalid|program header table is truncated"
+            ):
+                reader.load_elf64_pt_load_segments(reg_file)
         pn_xnum_ehdr = bytearray(ehdr)
         sh_off = 64 + 112
         struct.pack_into("<Q", pn_xnum_ehdr, 40, sh_off)

@@ -298,7 +298,10 @@ def load_elf64_pt_load_segments(stream) -> list[tuple[int, int, int]]:
     except (OverflowError, OSError) as exc:
         raise SystemExit(f'kcore program header offset is invalid: {e_phoff}') from exc
     for _ in range(e_phnum):
-        ph = stream.read(e_phentsize)
+        try:
+            ph = stream.read(e_phentsize)
+        except (OverflowError, OSError) as exc:
+            raise SystemExit(f'kcore program header offset is invalid: {e_phoff}') from exc
         if len(ph) < e_phentsize:
             raise SystemExit('kcore program header table is truncated')
         p_type, _p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, _p_align = struct.unpack_from(
