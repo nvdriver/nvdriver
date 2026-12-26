@@ -20,13 +20,16 @@ FUNCTIONS = [
     "pmu_write_group",
     "pmu_ask_vfe_vars",
     "pmu_power_read_has_no_time",
+    "pmu_tick_is_short",
     "pmu_power_read_blocked",
     "pmu_power_read",
     "pmu_check_input_limits",
     "pmu_has_input_limits",
     "pmu_inputs_unwatched",
+    "runtime_hbm_temp_and_limit",
     "startup_gpc_within_power_cap",
     "board_inputs_unwatched", "seed_power_cap_gov", "pmu_upload_groups_sequence",
+    "pmu_log_power_floor",
     "pmu_log_halt_icd",
     "pmu_handle_halted_cpuctl",
     "pmu_handle_if_halted",
@@ -49,6 +52,9 @@ FUNCTIONS = [
     "pmu_fan_start_commands",
     "pmu_fan_load_on",
     "teardown_gv100_pmu_fan",
+    "show_fan_in_hwmon",
+    "runtime_pmu_fan_status",
+    "pmu_fan_cooler_status",
     "pmu_surface_at",
     "pmu_read_claimed_surface",
     "runtime_pmu_volt_rail_status",
@@ -125,9 +131,9 @@ def extract_tick(source: str) -> str:
         fields
         + "\n#[allow(unused, clippy::all)]\nfn tick(io: &mut PmuIo<'_, '_>, run: &mut Runtime) {\n"
         "let parts_ptr = io.state;\n"
-        "let Runtime { p0_state, tick_aux, volt_raised: raised, boot_volt_cap } = run;\n"
+        "let Runtime { p0_state, tick_aux, volt_raised: raised, boot_volt_cap, ina3221_loc } = run;\n"
         "let (mut p0_state, mut volt_raised, boot_volt_cap) = (p0_state, *raised, *boot_volt_cap);\n"
-        "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, 0, 0, None);\n"
+        "let (vbios_vf, override_uv, xve_id, ina3221_loc) = (None, 0, 0, *ina3221_loc);\n"
         + on_host_io(body) + "\n*raised = volt_raised;\n}"
     )
 
@@ -143,6 +149,7 @@ def extract_production(bringup_path: Path) -> str:
         body = body.replace("io.parts.fixed.surface_bytes", "io.surface.len() as u64")
         body = body.replace("crate::clock::", "clock::")
         body = body.replace("fan_cooler_words(io.registers)", "fan_cooler_words(&mut io.registers)")
+        body = body.replace("runtime_hbm_temperature(io.registers)", "runtime_hbm_temperature(&mut io.registers)")
         if name in ("pmu_read_vid_pwm", "runtime_pmu_volt_sample_verified_status"):
             # The host fixture owns its registers. The kernel PmuIo borrows them.
             body = body.replace("read_vid0_pwm_pair(io.registers)", "read_vid0_pwm_pair(&mut io.registers)")
@@ -193,9 +200,10 @@ def extract_production(bringup_path: Path) -> str:
     chunks.append(identity.replace(own, "self.state.transport.as_ptr()"))
     assert "(&raw mut (*place).fan).write(None);" in source
     assert "(&raw mut (*place).therm_loaded).write(false);" in source
+    assert "(&raw mut (*place).transport).write(pmu_fbq::Transport::default());" in source
     # A failed fan start raises no clock and skips the runtime. Its error then takes the way of a failed CE set-up.
     for check in ("if runtime_result.is_err() {\n        return false;\n    }\n    if nvlink_ready {",
-                  "if runtime_result.is_ok() { start_gpc } else { 0 },", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),",
+                  "let start_gpc = if runtime_result.is_ok() { req_gpc } else { 0 };", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),",
                   "if goes_on && precharged {\n            init_hbm_snap.ndiv\n        } else {\n            0\n        },"):
         assert source.count(check) == 1, check
     chunks.extend(re.findall(r"^const (?:START_VOLT_TRIES|TICK_PMU_US|POWER_READ_US): \w+ = \w+;$", source, re.M))
@@ -259,16 +267,26 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         self.assertEqual(source.count("volt_raised = true;"), 1)
         # The start-up stores the limits, and the tick gives the governor what they make of the limit.
         self.assertIn("*field!(io, input_limits) = input_limits;", source)
+        # The log says which limited input nobody watches.
+        self.assertIn("22, input.channel.into(), input.limit_mw, (!input.sampled).into()", source)
         check = "tick_limit_mw = pmu_check_input_limits(&mut pio, tick_limit_mw, mw);"
         # Without a reading, a board with input limits gets the floor, at the start and also while it is idle.
-        start = "let start_gpc = startup_gpc_within_power_cap(io, ina3221_loc.is_some(), req_gpc);"
+        start = "let start_gpc = startup_gpc_within_power_cap(io, ina3221_loc.is_some(), start_gpc);"
         self.assertIn(start, source)
         unwatched = (
             "power_not_asked = pmu_power_read_has_no_time(&mut pio); "
             "let reading = if power_not_asked { None } else { pmu_power_read(&mut pio) }; "
-            "inputs_unwatched = board_inputs_unwatched(&mut pio, ina3221_loc.is_some()); let Some(mw) = reading else { "
+            "inputs_unwatched = board_inputs_unwatched(&mut pio, ina3221_loc.is_some()); "
+            "let floor_holds = inputs_unwatched && effective_pl_mw != 0; "
+            "// What is asked for now: while the card is idle, `last_req_gpc` is older. "
+            "let req_gpc = if floor_holds { effective_v100_p0_gpc_ndiv(pio.registers.pci_token(), vbios_vf) } "
+            "else { 0 }; "
+            "pmu_log_power_floor(&mut pio, floor_holds, req_gpc); "
+            "let Some(mw) = reading else { "
             "// Nor is a read that the deadline of the tick cut short, until // the next one (SD-47). "
-            "power_not_asked |= field!(pio, power_pacing).is_cut(); return None; }; "
+            "power_not_asked |= field!(pio, power_pacing).is_cut(); "
+            "read_failed = field!(pio, power_pacing).has_failed() && !field!(pio, power_pacing).is_cut(); "
+            "return None; }; "
         )
         # Asked from the first group on, even if the transport already failed. Each runtime start begins clean.
         asked = (
@@ -276,6 +294,7 @@ class VoltRailStatusCallerTests(unittest.TestCase):
             "|| field!(io, transport).has_failed() { log(7, 0, 0, 0); return None; } let sets ="
         )
         self.assertIn(asked, source)
+        self.assertIn("(&raw mut (*place).power_floor_logged).write(false);", source)
         self.assertIn("(&raw mut (*place).power_pacing).write(Default::default());", source)
         self.assertIn(unwatched + check, source)
         init_aux = source.split("fn runtime_init_tick_aux(", 1)[1].split("struct RuntimeP0State", 1)[0]
@@ -293,8 +312,8 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         self.assertIn(
             "let unwatched_cap = inputs_unwatched .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc)); "
             "let power_cap = if !power_capping { u16::MAX } else if let Some(cap) = unwatched_cap { cap } "
-            "else if power_not_asked { // The cap stays until the next tick reads the power. "
-            "tick_aux.power_cap_gov.ceiling(effective_pl_mw).min(new_gpc) } "
+            "else if power_not_asked { // Not read: the cap stays, unless the last read failed. "
+            "tick_aux.power_cap_gov.skip_read(effective_pl_mw, new_gpc, read_failed) } "
             "else { tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw) };",
             source,
         )
@@ -311,6 +330,11 @@ class VoltRailStatusCallerTests(unittest.TestCase):
         steps = owner[owner.index("void nv_rs_fan_start_log("):].split("steps[] = {", 1)[1].split("}", 1)[0]
         names = "v100_fan_control=0|no VBIOS tables|unknown fan tables|THERM groups|cooler group|policy group|FAN_LOAD"
         self.assertEqual(re.findall(r'"(.*?)"', steps), names.split("|"))
+
+    def test_hwmon_fan_bits(self):
+        header = (Path(__file__).parents[2] / "kernel-open/nvidia/hwmon_adapter.h").read_text(encoding="utf-8")
+        self.assertRegex(header, r"FAN_VALID_PWM +\(1u << 0\)\n#define NV_RS_HWMON_FAN_VALID_RPM +\(1u << 1\)")
+        self.assertIn("const PWM_AND_RPM: u32 = 1 << 0 | 1 << 1;", BRINGUP_RS.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

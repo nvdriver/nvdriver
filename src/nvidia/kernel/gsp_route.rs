@@ -6363,9 +6363,7 @@ pub(crate) fn post(
                 if fired_any && owner == KERNEL_MODESET_OWNER {
                     schedule_engine_events_now();
                 } else if still_waiting {
-                    unsafe extern "C" {
-                        fn nv_rs_rmapi_engine_events_later();
-                    }
+                    // SAFETY: `nv_rs_rmapi_engine_events_later` is provided by the C shim and safe to call under the RMAPI lock.
                     unsafe { nv_rs_rmapi_engine_events_later() };
                 }
             } else if cmd == 0x00da_0002 && st == 0 && params.len() >= 8 && rd(params, 4) > 0 {
@@ -8227,9 +8225,7 @@ fn handle_mem_mapper_ctrl(
         if fired_any && owner == KERNEL_MODESET_OWNER {
             schedule_engine_events_now();
         } else if still_waiting {
-            unsafe extern "C" {
-                fn nv_rs_rmapi_engine_events_later();
-            }
+            // SAFETY: `nv_rs_rmapi_engine_events_later` is provided by the C shim and safe to call under the RMAPI lock.
             unsafe { nv_rs_rmapi_engine_events_later() };
         }
     }
@@ -13907,6 +13903,7 @@ unsafe fn gpu_events(
     mask: u32,
     remaining: &mut usize,
 ) -> u32 {
+    // SAFETY: Caller (`nv_rs_gpu_events`) holds the RMAPI node lock and passes a valid `Node` pointer (null-checked below); FFI shims are safe under the RMAPI lock.
     unsafe {
         if node.is_null() {
             return 0;
@@ -13918,9 +13915,6 @@ unsafe fn gpu_events(
         #[cfg(not(nv_rs_edu_guest))]
         sync_fast_nonstall_table(node);
         if still_waiting {
-            unsafe extern "C" {
-                fn nv_rs_rmapi_engine_events_later();
-            }
             nv_rs_rmapi_engine_events_later();
         }
         let events = &node.classes.events;
@@ -14086,9 +14080,6 @@ unsafe fn gpu_events(
             }
         }
         if kcb_ring_full {
-            unsafe extern "C" {
-                fn nv_rs_rmapi_engine_events_later();
-            }
             nv_rs_rmapi_engine_events_later();
         }
         registered

@@ -216,11 +216,11 @@ a new entry starts at SD-26.
 ### SD-210: a GV100's P-state and VPSTATE groups use what three boards showed for two header bytes and an unusable row
 
 - **Stock**: 580.178.04 `nv-kernel.o_binary`. `_nv050917rm` fills header `+0xd` of the P-state group (PERF class 0x1c) with the row of the level kept at `group+0x1a4` (0x87f589, 0x87f5d8), or `0xff`, and `+0xe` with a size read from the voltage object (0x87f55b..0x87f579). `_nv013055rm` goes to the next row, without an object, for a VPSTATE row whose P-state byte is 0 (P15) or above `0x0f` (0x27ed11, 0x27ed1d). For the board match of VFE equation 4, `_nv037435rm` applies every BIT `i` token of version 0 to 2 from first to last: each replaces the build (0x262d29), and one of version 0 or 1 (0x262e1c) or of `0x40` bytes or less (0x263489, 0x2631c0) clears the names. One of version 2 with more than `0x8a` bytes brings its chip name from `+0x7f` (0x263318), not from `+0x30`.
-- **nvdriver**: Sends the row of the lowest valid P-state in `+0xd` and 1 in `+0xe`. Such a VPSTATE row stays in the group's mask, with level 0. The board match takes the last such `i` token, as stock does, but always reads the chip name at `+0x30`.
+- **nvdriver**: Sends the row of the lowest valid P-state in `+0xd` and 1 in `+0xe`. Such a VPSTATE row stays in the group's mask, with level 0. Both the board match and the PROM chip-SKU reader (`read_prom_chip_sku`, used for the reported part number) take the last such `i` token, as stock does, but always read the chip name at `+0x30`. They differ only for a token without all of its data (a null pointer, or an end past the image): the board match goes back to the one before it, the part number then has no chip SKU.
 - **Why**: The level at `group+0x1a4` and the voltage object are live RM state that the encoder does not have. The values are those of stock's own SETs on two Quadro GV100 and one Tesla V100 PCIe. No GV100 ROM with such a row is known, and the `i` token of all three boards has `0x60` bytes.
 - **Stock's likely reason**: Guess: the PMU is told the level the board is at when the group is sent.
-- **Suspect it when**: The PMU answers the SET of class 0x1c or 0x1b with an error, or picks a wrong P-state, on a board whose ROM has other P-states than those three, or that is not in its lowest one when stock loads. VFE equation 4 differs from stock's on a board with a longer `i` token.
-- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pstate`, `vpstate`, `drops_vfe_equation_4_offsets`).
+- **Suspect it when**: The PMU answers the SET of class 0x1c or 0x1b with an error, or picks a wrong P-state, on a board whose ROM has other P-states than those three, or that is not in its lowest one when stock loads. VFE equation 4 or the reported chip SKU / part number differs from stock's on a board with a longer `i` token (`> 0x8a` bytes).
+- **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pstate`, `vpstate`, `drops_vfe_equation_4_offsets`), `src/nvidia/src/rmapi/nvml_ctrl.rs` (`read_prom_chip_sku`).
 - **Status**: Open. Both groups are byte-identical to stock's on the three boards.
 
 ### SD-107 — GV100 VF status copy requires clean command retirement
@@ -386,6 +386,46 @@ a new entry starts at SD-26.
 ---
 
 ## Clocks and P0 Restore
+
+### SD-281: the clock-domain info of a GV100 names no voltage/frequency points
+
+- **Stock:** `0x20809029` gives two indices per clock domain into a list of voltage/frequency points. `_nv019506rm` sets
+  both to `0xff` (`0x18e813`), `_nv012322rm` replaces them when points are linked (`0x18e0b0` to `0x18e195`), and
+  `_nv012317rm` puts them into the reply (`0x18eea8`).
+- **nvdriver:** both indices are always `0xff`.
+- **Why:** nvdriver has no such list for a GV100 (`0x2080902b`), and NVML's clock-offset calls do not read the indices
+  (`libnvidia-ml.so.580.178.04`, `0x104478` to `0x1044d1` and `0x105257` to `0x105305`).
+- **Stock's likely reason:** guess: with them a caller can look up a domain's voltage/frequency curve.
+- **Suspect it when:** a program that sends `0x20809029` itself finds no voltage/frequency points for a clock on a GV100
+  where stock names some.
+- **Code:** `src/nvidia/src/gpu/gsp_clk_offset.rs` (`gv100_clk_domains_info`).
+- **Status:** open.
+
+### SD-286: 620 userspace on GSP-RM 580 reads a clock's target as its actual clock
+
+- **Stock:** GSP-RM writes RUSD's `clkPublicDomainInfos` (the CPU-RM never does). In 620.85.02 each of the four
+  domains (graphics, memory, video, SM) is `{ targetClkMHz, actualClkKHz }` (620.85.02 `cl00de.h:110-118`, section at
+  `:437`); in 580.178.04 it is `{ targetClkMHz }` only (580.178.04 `cl00de.h:133-140`, `:378`). NVML reads its current
+  clocks (`nvmlDeviceGetClockInfo`, `nvmlDeviceGetClock` current) from that section before any control:
+  `libnvidia-ml.so.620.85.02` answers `actualClkKHz / 1000` (`0xf8130`, read at `0xf81c3`, pick at `0xf81e7`-`0xf8353`),
+  `libnvidia-ml.so.580.178.04` answers `targetClkMHz` itself (`0xe7b30`). When the section is unpublished, or the 620
+  value is `0xffffffff`, NVML asks `CLK_GET_INFO_V2` (`0x2080_9004`) for the domain's measured `actualFreq` instead
+  (`0x128130` falls back to `0x11efe0`). Stock 620.85.02 on an RTX 3090 at P8: graphics and SM 210 MHz.
+- **nvdriver:** in 580 mode for 620 userspace (`ga10x_gsp=1 driver_version=620.85.02`) the 620-layout shadow gets
+  GSP-RM 580's section widened: `targetClkMHz` copied, `actualClkKHz` = `targetClkMHz * 1000`, and `0xffffffff` (the
+  reader then asks the control, as before) for a target of 0 or `0xffffffff`. Before, the section stayed unpublished,
+  NVML asked `CLK_GET_INFO_V2`, whose GPCCLK `actualFreq` from GSP-RM 580 reads 0 on an idle GA102 at P8 (inferred from
+  nvidia-smi's 0 MHz graphics and SM clocks there; the reply itself was not captured), where stock shows 210.
+- **Why:** GSP-RM 580 does not provide the actual clock; its target is what stock 580 userspace reports on the same
+  firmware, and it is the stock mechanism (a RUSD read) with the only value the firmware has.
+- **Stock's likely reason:** not stated; the 620 `actualClkKHz` is presumably GSP-RM 620's measured or effective clock.
+- **Suspect it when:** under 620 userspace on the 580 firmware a current clock differs a little from stock 620 under
+  load (a target where stock shows a measured value), a current clock reads 0 because GSP-RM 580 published a target
+  of 0 for a domain it does clock, or a current clock stays fixed while the GPU's clock moves (GSP-RM 580 stopped
+  updating the section; NVML 620 does not fall back while the section stays published).
+- **Code:** `src/nvidia/src/rmapi/rusd.rs` (`refresh_shadow`, `clk_public_domain_620`), comment `stock divergence
+  SD-286`.
+- **Status:** open.
 
 ### SD-43 — Final post-Phase-3 `LDIV_0/1` and settled `VID0_PWM_0/1` readback in `restore_gv100_p0`
 
@@ -1156,6 +1196,37 @@ a new entry starts at SD-26.
   `nv_rs_uvm_hmm_page_busy`, `NV_RS_UVM_HMM_EVICT_TRIES`, comment `stock divergence SD-114`);
   `kernel-open/nvidia/hmm_adapter.c` (`nv_rs_hmm_devmem_migrate_to_ram`); `src/nvidia/kernel/rmapi_node.rs`
   (`nv_rs_rmapi_gpu_remove`, `HMM_VRAM_CLIENT`).
+- **Status:** open.
+
+### SD-269: a GPU that stops confirming TLB invalidates during its end keeps HMM pages it may still write
+
+- **Stock:** UVM retains the GPU from RM while a VA space uses it, so the GPU never goes before
+  `uvm_hmm_unregister_gpu` (`uvm_hmm.c:322-375`, open-gpu-kernel-modules 615.71.09) unmapped it from every block,
+  with the GPU still running. A CPU invalidation waits for its unmap push without a limit (`uvm_tracker_wait`), ended
+  early only by a global fatal error (SD-92).
+- **nvidia_rs:** a GA10x GPU can end while VA spaces still use it (removal, a suspend's teardown). From before its slot
+  leaves `ACTIVE` until `nv_rs_uvm_vid_area_ending` returns, HMM can still reach it for TLB invalidates
+  (`ga10x::hmm_end_begins`, `nv_rs_uvm_hmm_gpu_flushable`). The fault service is closed first, so HMM maps nothing on it
+  again, then every HMM PTE of the GPU is cleared, a kept tree's and a closed file's block's too, and one TLB invalidate
+  confirmed for all of them (`nv_rs_uvm_hmm_gpu_unmap`), before its device pages move back. From then until its DMA stop
+  is confirmed the GPU holds no translation to a pageable page. A CPU invalidation in that time goes on trying while the
+  GPU is reachable. What differs: an invalidate the GPU does not confirm while still reachable is tried again, 1 ms
+  apart, for about one second in all, each try's own wait for the GPU included, the last one possibly ending after it
+  (`NV_RS_UVM_HMM_END_MS`), by the end's unmap, which holds the RM API node lock and `nv_rs_uvm_lock` meanwhile, and by
+  each callback. Then the callback returns, and the pages stay referenced and DMA-mapped (held) until the GPU's DMA stop
+  is confirmed, or for good. Such a GPU, and one whose hardware is gone, may still write through a translation it
+  cached: into a page the CPU write-protected, or after `fork()` into the copy-on-write page the other process keeps.
+  The log has "GPU ... ends with mappings whose TLB invalidate was not confirmed" or "HMM invalidate: GPU ... is
+  ending".
+- **Why:** the end waits for `nv_rs_uvm_lock` in `nv_rs_uvm_hmm_gpu_unmap`, and a task holding that lock can reclaim
+  into the callback; a callback that waited for the end without a limit could wait for itself. A GPU that answers
+  confirms the first invalidate.
+- **Stock's likely reason:** its GPU outlives every mapping of it, and its fatal error stops all UVM work.
+- **Suspect it when:** a process sees data it did not write after `fork()` or `mprotect()` while a GPU was being
+  removed or suspended, together with one of the log lines above.
+- **Code:** `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_hmm_gpu_unmap`, `nv_rs_uvm_hmm_invalidate`,
+  `NV_RS_UVM_HMM_END_MS`, comment `stock divergence SD-269`); `src/nvidia/kernel/ga10x.rs` (`hmm_end_begins`,
+  `vid_area_ending`, `get_hmm`); `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_hmm_gpu_flushable`).
 - **Status:** open.
 
 ### SD-172: `UVM_MIGRATE` over pageable memory runs after the ioctl's locks, and not to a GPU yet
@@ -2802,6 +2873,8 @@ a new entry starts at SD-26.
   - Without a ROM image the open fails if bit 27 of `0x118f10` is set, or cannot be read. If it is clear, the open
     goes on. The image is missing if the PROM read failed, or if the PMU still ran at that point: the ROM's image was
     asked to stop and did not halt within 10 ms (bring-up note `4143002c`).
+    An unreadable CPUCTL, including a fault word, also skips PROM capture and emits no stage 1 capture-failure note.
+    Selecting the PMU power monitor does not bypass the stopped-PMU check before a PROM read.
   - Each of these cases logs one line. A board that its ROM calls passive logs nothing.
   - It comes after our voltage step, which may fail without failing the open. If that step stops the PMU, the fan
     commands fail too, and the open of a board with a fan now fails. Before, it went on at 1290 MHz.
@@ -2821,6 +2894,40 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_fan_start`, `pmu_fan_start_commands`), comment `stock
   divergence SD-185`. **Status:** open. This starts a fan session, so SD-135's "Nothing starts a fan session yet" is out
   of date.
+
+### SD-187: the PMU is asked for the state of a GV100's fan once a second
+
+- **Stock:** 580.178.04 sends the cooler status query (unit 0x12, class 0x16, copy-out) from `_nv017936rm` (`0x941ef0`)
+  when the control `0x2080852f` (`_nv057639rm` `0x463880`) or `0x20800522` (`_nv057636rm` `0x461ef0`) is called.
+  Clients call them, and its SMBPBI code calls both too (`0x9a389f`, `0x9a2d66`). Its shared-data poller can call
+  `0x2080852f` on a timer as well (`_nv055369rm` `0x60c731`, mask bit 0x40 `0x60b718`, period 100 to 1000 ms), but
+  not on a GV100 by default: a client that asks for polled data gets 0x56 there (`_nv031543rm` `0x5e55a9`). Two
+  properties would let it through: GPU `+0x981`, clear for chip index 0x23 (`_nv005825rm` `0xbfcb8b`), and `+0xe01`,
+  which depends on the kind of RM and not on the chip (`0xbfc7be`). The registry key `RMDebugRusdPolling` = 2 lets it
+  through as well (`0x5e559b`); the poller then runs once a client asks, for what it asks. Only for the RM with `+0xe01`
+  does the key start it at init (`0x5e5922`, `0x5e5987`). No other sender was found in the RM's own init.
+- **nvdriver:** `runtime_pmu_fan_status` sends the same query once a second from the runtime worker while the PMU's fan
+  control is confirmed, and keeps the last answer. A failed query replaces it. It is the last thing that a tick does,
+  after the clock is set and the readings are published: a query without an answer holds the worker once, for the
+  default RM timeout or until 4 s after the start of the tick, whichever ends first. A GR reset or an HSHUB update waits
+  only 5 s for the worker. With 2 s or less left until then, the tick skips the query and keeps the last answer. While
+  any PMU request that timed out has no answer, also one for the voltage or the power, queries are refused with 0x63:
+  they would fill the queue in about 14 s, and then each one would hold the worker. No query goes to a halted PMU, after
+  the fan close, or to a board without a fan session.
+- **Stricter than stock:** a reply that is not complete and clean gives no speed (SD-28); stock takes the row if the
+  status is 0. A row whose type is not the one that was set gives none either; stock copies the type byte unchecked
+  (`0x464a0a`). A reply with a bad checksum or unexpected message number gives back the queue slot but keeps the fan
+  output area unavailable until the next PMU session. The fan reading stays unavailable until then while power control
+  continues. Of several coolers only the first is read.
+- **Why:** only the runtime worker uses the PMU queue, not the control path. An answer is about a second old, or older
+  while ticks skip the query, and the query cannot interrupt a voltage or power step.
+- **Stock's likely reason:** its control calls take the GPU lock and send PMU commands themselves.
+- **Suspect it when:** a trace of the PMU queue has a class 0x16 copy-out command every second, or a fan speed is a
+  second old, or older if the PMU takes more than 2 s for the other answers of a tick. Stage 13 of the power log has the
+  status of the first query and of each change. Or a board with input limits stays at 555 MHz under load: no power is
+  read while a fan query has no answer (SD-186).
+- **Code:** `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_fan_status`, `pmu_fan_cooler_status`), comment `stock
+  divergence SD-187`. **Status:** open.
 
 ## VBIOS thermal channel admission
 
@@ -2953,28 +3060,40 @@ a new entry starts at SD-26.
   to 1.9 s. A warm card started higher. The PMU is read about five times a second, so a shorter peak would not be seen.
 - **Without a reading:** a reading counts only if it has the total and every input with a limit; if one of them is
   missing, the whole reading has failed. Stock's PMU does the same: one channel without a sample ends its policy pass,
-  it keeps its last limits and reads again at the next due time of the rows (`0x15f07`, `0x15fe1`). An input at 0 mW is
+  it keeps its last limits and reads again at the next due time of the rows (`0x15f07`, `0x15fe1`). The driver must have
+  asked for the total (channel 0), and a total of 0 mW counts only if every watched input reads 0 too; the second check
+  is nvdriver's own. An input at 0 mW is
   a sample and lowers nothing, as in stock: if a sensor cannot be read for a status reply, the PMU halts (`0x18fff`) and
   sends no 0. Only a channel that the PMU is told not to poll always reads 0 (`0x19055`). A limit on a channel that the
-  VBIOS does not list for the PMU is not applied, no reading waits for it, and log stage 22 names it with a 1 at the
-  end. Stock's policy pass would get an error for such a channel (`0x19014`) and skip itself, so it applies no limit
-  there either. The ROMs of two Quadro GV100 and a Tesla V100 PCIe have no such row. nvdriver may learn of a failed read
-  only after 4 s, and the cap of the last reading says nothing about the next load. So a board with input limits then
-  gets the lowest cap of the governor, the boot clock of 555 MHz, also while it is idle and if the PMU never gave a
-  reading. A start that got no reading, including when the PMU is already dead or not ready before its power tables are
-  due, does not raise the clock and seeds the governor at that floor. An idle clock set higher (`idle_pstate_gpc_khz` or
-  a clock lock) follows at the next one-second step, in which the governor for idle clocks works. A board whose PMU is
-  not asked, because the driver does not understand its tables, keeps its clock, also when the PMU halts. The clock
-  reason is SW Power Cap. An idle GPU has none, also if the cap lowers its clock. Until the failure is known, the last
-  cap stays. No read is sent while any request that timed out has no answer, also one for the voltage or the fan: that
+  VBIOS does not list for the PMU is not applied, and no reading waits for it. Log stage 22 names such an input, and one
+  that the PMU does not poll, with a 1 at the end. Stock's policy pass would get an error for a channel that the VBIOS
+  does not list (`0x19014`) and skip itself, so it applies no limit there either. The ROMs of two Quadro GV100 and a
+  Tesla V100 PCIe have no such row. The mark comes from the VBIOS alone: while the CPU reads the total from an INA3221,
+  or without power tables in the PMU, nothing checks the other inputs either. nvdriver may learn of a failed read only
+  after 4 s, and the cap of the last reading says nothing about the next load. So a board with input limits then gets
+  the lowest cap of the governor, the boot clock of 555 MHz, also while it is idle and if the PMU never gave a reading.
+  A start that got no reading, including when the PMU is already dead or not ready before its power tables are due, does
+  not raise the clock and seeds the governor at that floor. An idle clock set higher (`idle_pstate_gpc_khz` or a clock
+  lock) follows at the next one-second step, in which the governor for idle clocks works. A board whose PMU is not
+  asked, because the driver does not understand its tables, keeps its clock, also when the PMU halts. The clock reason
+  is SW Power Cap. An idle GPU has none, also if the cap lowers its clock. Until the failure is known, the last cap
+  stays. No read is sent while any request that timed out has no answer, also one for the voltage or the fan: that
   counts as a failed read at once. The driver reads again after 1, 2, 4 and at most 32 s, but only once all of them are
   answered; then the cap rises in the usual steps. A PMU that stays silent, is known to have halted or refused the power
   tables gets no request, and the cap stays until the runtime starts again. A halt that no earlier request has shown is
-  seen after one power request, or at the next try if none may be sent. A board without input limits has no cap at the
-  default limit without a reading, as before, but its readings can come back too. After a start that missed its voltage
-  raise, a tick has one deadline for all PMU waits (SD-47). A read that no longer fits is skipped and is not a failed
-  one: the cap stays, and the next tick reads. On a board with input limits a failure from before still counts: then the
-  cap is the lowest one, also in a tick that skips its read.
+  seen after one power request, or at the next try if none may be sent. On a board without input limits, a tick without
+  a reading keeps the cap of the last reading, within the target. If the power limit alone gives a lower cap (the
+  estimate that a board without any power sensor uses), that one applies, so a lower limit still lowers the clock. It is
+  not stored: with the limit back up the clock returns to the kept cap and no higher. A skipped read after a good one
+  computes no estimate and stays where the clock is; after a failed one the estimate of the current limit applies to it
+  too. With the next reading the cap goes on from there in the usual steps. A late voltage raise that was all that was
+  missing still goes in one step. This needs a tick with a reading in the active clock mode, with a power limit, since
+  the runtime started. A reading at the start or while the board is idle does not count for it. Before that only the
+  estimate applies, and there is none at the default limit. If no reading comes back, the kept cap stays until the
+  runtime starts again. It can be one that a thermal step or a clock lock set, and it stays after those end. After a
+  start that missed its voltage raise, a tick has one deadline for all PMU waits (SD-47). A read that no longer fits is
+  skipped and is not a failed one: after a good read the cap stays, and the next tick reads. On a board with input
+  limits a failure from before still counts: then the cap is the lowest one, also in a tick that skips its read.
 - **A late reply that is irregular**, with a wrong frame number or a bad checksum, still ends the wait for a power
   request that timed out, as in stock, where any matched reply does (`_nv052433rm` `0xa07689`). Only the voltage SET,
   the VF status and the group SETs of the thermal unit and the fan refuse it (SD-36, SD-107, SD-142). Such a reply is no
@@ -2991,17 +3110,22 @@ a new entry starts at SD-26.
   Stock's limits are kept in the PMU and do not depend on this queue.
 - **Boards with a sensor that the CPU reads:** at each start the driver looks for an INA3221 on the GPU's I2C ports. If
   it finds one, the CPU reads the total there, and the input limits are not applied. Only with `v100_pmu_power=1` are
-  they applied, in a tick where that read fails. If the PMU's read fails too, such a board does not get the lowest cap.
-  On two Quadro GV100 and a Tesla V100 PCIe the search finds none. Which boards have one there is not known; the search
-  starts with the ports of a V100-SXM2.
+  they applied, in a tick where that read fails. If the PMU's read fails too, such a board does not get the lowest cap:
+  it keeps the cap of the last reading, as above. On two Quadro GV100 and a Tesla V100 PCIe the search finds none. Which
+  boards have one there is not known; the search starts with the ports of a V100-SXM2.
 - **Why:** nvdriver does not run the PMU's policies. A total within its limit had 196 W on inputs 1 and 2 of a Quadro.
 - **Stock's likely reason:** guess: the balancing lets the board use both inputs up to their limits at the same time.
 - **Suspect it when:** a Quadro GV100 has a lower clock than under stock and SW Power Cap as the reason, although its
   power is well below the limit that `nvidia-smi` shows. Log stage 23 of the PMU power log names the input. Or the clock
-  stays at 555 MHz under load and `nvidia-smi` shows no power: stage 8 has the status of the failed read, or stage 4 if
-  the start-up sent it. 0x63 means that it was not sent, because an earlier request has no answer, and 0x80000000 that
-  the reply was short, or that an irregular or rejected frame came during the call. If the driver could not read a row
-  of a good reply, stage 8 has the status of that.
+  stays at 555 MHz under load and `nvidia-smi` shows no power: the kernel log says `no power reading from the PMU` (on
+  an idle card this is about the clock of its next load), and stage 8 has the status of the failed read, or stage 4 if
+  the start-up sent it. Or a board without input limits, or one whose total the CPU reads, keeps a low GPC clock under
+  load, `nvidia-smi` shows SW Power Cap and no power, until the runtime starts again: the same stages have the status if
+  the PMU reads the power. If the CPU reads the total from an INA3221, a failed read logs nothing, and the PMU is asked,
+  and can log these stages, only with `v100_pmu_power=1`. 0x63 means that it was not sent, because an earlier request
+  has no answer, and 0x80000000 that the reply was short, or that an irregular or rejected frame came during the call.
+  If the driver could not read a row of a good reply, had not asked for channel 0, or got a total of 0 mW next to an
+  input with power, stage 8 has the status of that and a 1 at the end.
 - **Code:** `src/nvidia/src/gpu/thermal_power.rs` (`limit_with_input`, `tick_without_reading`),
   `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`pwr_policy_input_limits`), `src/nvidia/src/gpu/pmu_fbq.rs`
   (`try_settle_timeouts`), `src/nvidia/kernel/pmu_bringup.rs` (`pmu_check_input_limits`, `pmu_power_read`,
@@ -3045,8 +3169,8 @@ a new entry starts at SD-26.
   clear). It holds a PMU mutex (`0x24`, waits up to 50 ms for it) and does the accesses in a critical section. A stack
   that does not answer halts the PMU (`0x86f3`, `0x8baf`). A stack without an enabled partition counts as 0 C. In the
   first 300 ms after its start the PMU can report 0 C without asking (`0x8641`, `0x8737`).
-- **nvdriver:** the runtime worker does the same accesses once a second, takes no mutex and can be interrupted between
-  them. When a stack does not answer there is no reading until the next second. A stack without an enabled partition is
+- **nvdriver:** the runtime worker does the same accesses every 200 ms, takes no mutex and can be interrupted between
+  them. When a stack does not answer there is no reading until the next tick. A stack without an enabled partition is
   left out. Without a reading the reply of `0x2080853b` leaves the memory channel out of its mask, and NVML reports the
   temperature as not supported.
 - **Why:** nvdriver sends the PMU only the GPU's own thermal device, so nothing in the PMU uses the port.
@@ -3055,6 +3179,25 @@ a new entry starts at SD-26.
   HBM2 (class `0x10` to `0x13`): then both would use the port, and the worker's reading has to go.
 - **Code:** `src/nvidia/src/gpu/hbm_temperature.rs`, `runtime_hbm_temperature` in
   `src/nvidia/kernel/pmu_bringup.rs`. **Status:** open.
+
+### SD-231: the worker holds the memory of a GV100 at its temperature limit, five times a second
+
+- **Stock:** 580.178.04 parses the VBIOS thermal policy table (`_nv013046rm` `0x2a1070`, `_nv013096rm` `0x2a0ea0`) and
+  sends its rows to the PMU (`_nv014583rm` `0x8dc0a0`). Every 100 ms the PMU reads the hottest HBM2 stack and evaluates
+  the memory row (85 C on a Tesla V100 PCIe, 95 C on a Quadro GV100; PMU `0x822d`, `0x8452`, `0x84b4`), filing a limit
+  on the total power policy (`0x15615`, `0x156db`) without changing the memory clock: 5 W below measured power above
+  the limit, 15 W below more than 1 C above, hold from 1 C below on, +5 W below that, and release about 5 C below.
+  Recovery waits while a lower limit controls the policy. It steps or releases toward the policy maximum and
+  remembers the memory row's own request (`0x8575`–`0x85d0`). Stock reports `SW_THERMAL` (`0x20`; PMU `0x15b83`, `_nv015017rm` `0x867210`, `_nv050849rm` `0x868b00`).
+  The enforced limit query (`0x2080a61f`, semantic row, `_nv051506rm` `0x9979fe`–`0x997a42`) reports the PMU's
+  arbitrated output, including reductions from the memory row.
+- **nvdriver:** while active with temperature and power readings, the worker applies the memory row every 200 ms through
+  `PowerCapGovernor` (555 MHz floor, `SW_POWER_CAP` `0x4`). The GPU die keeps its fixed thermal steps.
+  The enforced limit query reports the user or board-default limit. The memory cap is applied inside the governor.
+- **Why:** nvdriver sends the PMU neither the HBM2 thermal device (SD-230) nor a thermal policy.
+- **Stock's likely reason:** guess: the PMU keeps regulating even if the host CPU is busy or stalled.
+- **Suspect it when:** hot memory recovers slowly or stays above its limit on copy loads that need GPC below 555 MHz.
+- **Code:** `ThermalPowerLimit`, `runtime_hbm_temp_and_limit` and `publish_vbios_limits_and_vf`. **Status:** open.
 
 ### SD-155: a power limit is refused on a GPU without a power governor
 - **Stock:** `0x2080e61e` (`nvidia-smi -pl`) stores the limit and applies it (`_nv058597rm`, `_nv051704rm`). A limit
@@ -3472,6 +3615,35 @@ a new entry starts at SD-26.
 - **Code:** `src/nvidia/kernel/rmapi_node.rs` (`apply_live_inforom_retired_pages`, `nv_rs_rmapi_gpu_add`).
 - **Status:** open.
 
+### SD-237: an unread ECC mode on first activation excludes both retired-page addresses of each PBL entry
+
+- **Stock:** 580.178.04 `_nv043894rm` (`0x4e9e87..0x4e9f8c`) queries `0x20801322` (`0x4e9f18`, `_nv057676rm`
+  `0x474628..0x47463f` returning the two 28-bit PFNs) and tests the single boolean ECC state byte (`0x4e9f7a`; on
+  GV100 derived from `_nv041619rm` / FECS `0x409660` bits 16/15 in `_nv031834rm` `0x6782ab..0x6782cb`, per SD-113).
+  For each returned row it selects one address for reservation (`+0 << 12` at `0x4e9f50` when nonzero, `+8 << 12` at
+  `0x4e9f81` when zero; `_nv043851rm` `0x4d07b7` -> `_nv035539rm` `0x72de20` handles allocation failure, per SD-125).
+  There is no unknown-mode branch and no fallback to `0x9a050c` bit 0 (SD-113).
+  A page that stock itself retires on a board with HBM gets the same address in both places (`_nv045624rm`
+  `0x492ac4..0x492b21`, stored by `_nv037297rm` `0x774c32..0x774c54`), so such an entry adds no extra page here.
+- **nvdriver:** `refresh_ecc_enabled` reads `0x9a050c` (`NV_PFB_FBPA_ECC_CONTROL`), retrying once if the first read
+  fails or returns a PRI-fault word. If no valid reading has been seen yet (`GpuFacts::known_ecc_enabled() == None`),
+  activation still succeeds and `apply_live_inforom_retired_pages` excludes the deduplicated union of both the ECC-on
+  and ECC-off PFNs of every PBL entry (up to 128 distinct 4 KiB pages for a 64-entry PBL in `rmapi::memory::Table` and
+  in the GV100 downward runtime allocator `mmu::vram::RetiredPages`; the top 48 MiB, UVM, and legacy/Pascal runtime
+  window exceptions of SD-125 still apply). `0x20801322` keeps reporting the original PBL records, and per SD-111 the
+  first nonempty list stays in force until the GPU is removed.
+- **Why:** guessing ECC off when `0x9a050c` cannot be read on first activation leaves ECC-on retired pages allocatable
+  for the whole binding, risking repeated uncorrectable memory errors, whereas failing activation over a transient mode
+  read would refuse to open the card.
+- **Stock's likely reason:** guess: stock reads ECC state once during chip initialization before building the heap and
+  assumes that boolean is known when reserving PBL pages.
+- **Suspect it when:** up to twice as many 4 KiB pages (at most 512 KiB) are held out of the VRAM heap and runtime
+  window after a first activation whose `0x9a050c` reads failed.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`ecc_enabled_known`, `known_ecc_enabled`), `src/nvidia/src/rmapi/memory.rs`
+  (`set_retired_pfn_lists`), `src/nvidia/src/mmu/vram.rs` (`RETIRED_PAGES_MAX`, `RetiredPages`),
+  `src/nvidia/kernel/rmapi_node.rs` (`refresh_ecc_enabled_with`, `apply_live_inforom_retired_pages`), comment
+  `stock divergence SD-237`. **Status:** open.
+
 ### SD-128: a GeForce with a list of retired pages would keep them out of use
 - **Stock:** `_nv043894rm` asks for the list when it builds the heap only on a Tesla and on some Quadro boards
   (`_nv030208rm`, GPU slot `0x3b8`). The query `0x20801322` has no such test, and no test of the chip (`_nv037253rm`).
@@ -3486,6 +3658,16 @@ a new entry starts at SD-26.
 - **Status:** open.
 
 ## RM control translation
+
+### SD-280 — Native RM reports an empty encoder list but does not enumerate live sessions
+
+- **Stock:** 580.178.04 `_nv057827rm` writes zero at `0x5c9c2f` when session reporting is disabled. With session reporting enabled, `0x5c9c50`–`0x5c9cae` returns the actual count for a null pointer or an empty list. The control ignores the count input in those two cases, but a user's call reaches it only with a list that the parameter copy accepts: `_nv026822rm` (`0x9a7a1`) and `_nv054260rm` (`0xa4e50`) return `INVALID_ARGUMENT` if only one of the count and the pointer is zero, or if the list is longer than 1 MiB (32,768 records). With a non-null pointer and active `A0BC` sessions, `_nv016121rm` (`0x5c9aa8`–`0x5c9b8f`) requires capacity 512 and returns the session records; a different capacity returns `INVALID_ARGUMENT`.
+- **nvdriver:** Native `0x2080016e` writes zero to the count if that GPU has no live `A0BC` objects, whatever count and pointer the caller passes. The check of a user's list before that is the one of stock. With a live object it returns `NOT_SUPPORTED` for both count-only queries and requests for records.
+- **Why:** Native RM does not implement the session record list. A count of zero would give applications the wrong result on a GPU with a live encoder session.
+- **Stock's likely reason:** Guess: a count-only query lets applications check occupancy without allocating a record buffer.
+- **Suspect it when:** NVML can query idle encoder sessions, then reports `Not Supported` while an encoder session is active on the same GPU.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`stock divergence SD-280`).
+- **Status:** open.
 
 ### SD-133: the revision in the GPU part number comes from `PMC_BOOT_0`, not `PMC_BOOT_42`
 - **Stock:** `_nv030823rm` takes the major and minor revision from `PMC_BOOT_42` (`0xa00`, bits 19:16 and 15:12) when
@@ -3590,18 +3772,22 @@ a new entry starts at SD-26.
   reference point k from any cause (`_nv050860rm`), not a time for each reason.
 - **nvdriver:** on GV100 bit 0 is set while `PowerCapGovernor` holds the GPC clock below its target, from the first
   power reading above the limit until the cap is at the target again. After a thermal step it is also set while the
-  power is at most 10 W below the limit, because the cap does not rise then. Without a power sensor it is set while
-  the limit is low enough to lower the clock, and without a reading for the input limits (SD-186). Bit 1 (SW Thermal
-  Slowdown) is set while the thermal tier (75 C, 81 C) is the lower cap. An idle GPU has no reason. Of the times, only
-  `+0x68` counts, from 0 at the start of the runtime worker. It counts the time between two ticks of the worker (5 Hz)
-  if at the first only the power held the clock, from a power reading, with a cap below the rated clock, and at the
-  second the clock was still not above that cap. So the reason can be active while the time does not move. The number
-  misses some of the time for which the power holds the clock below the rated clock: a thermal step, a missing reading
-  and an idle GPU add nothing (stock's time is inferred to run on at idle while the limit stays set), one interval adds
-  at most 1 s, and the interval that is open when the worker stops is lost. With no rated clock in the VBIOS nothing
-  counts. The sum moves in steps and `+0x10` does not, so a rate over a short window can pass 100 %. `+0x10` is PTIMER,
-  or 0 if it cannot be read. The times from `+0x1c` stay 0.
-  Other chips without GSP-RM have no governor here, and always show no reason.
+  power is at most 10 W below the limit, because the cap does not rise then. Without a power sensor it is set while the
+  limit is low enough to lower the clock. In a tick whose reading failed after there was one, and in one that skips its
+  read after that, it is set while the cap of that tick is below the target and below the cap of the thermal tier. From
+  such a tick whose estimate lowers the cap, it stays until the cap is at the target again. If the power has lowered the
+  cap (a reading above the limit, or the estimate) and the cap is equal to that of the thermal tier, bits 0 and 1 are
+  both set, and that interval adds no time. It is also set without a reading for the input limits (SD-186). Bit 1 (SW
+  Thermal Slowdown) is set while the thermal tier (75 C, 81 C) is the lower cap. An idle GPU has no reason. Of the
+  times, only `+0x68` counts, from 0 at the start of the runtime worker. It counts the time between two ticks of the
+  worker (5 Hz) if at the first only the power held the clock, from a power reading, with a cap below the rated clock,
+  and at the second the clock was still not above that cap. So the reason can be active while the time does not move.
+  The number misses some of the time for which the power holds the clock below the rated clock: a thermal step, a
+  missing reading and an idle GPU add nothing (stock's time is inferred to run on at idle while the limit stays set),
+  one interval adds at most 1 s, and the interval that is open when the worker stops is lost. With no rated clock in the
+  VBIOS nothing counts. The sum moves in steps and `+0x10` does not, so a rate over a short window can pass 100 %.
+  `+0x10` is PTIMER, or 0 if it cannot be read. The times from `+0x1c` stay 0. Other chips without GSP-RM have no
+  governor here, and always show no reason.
 - **Why:** the reasons must name what lowers the clock, and in nvdriver that is this governor, not a PMU policy.
 - **Stock's likely reason:** not applicable.
 - **Suspect it when:** `nvidia-smi -q -d PERFORMANCE` shows other clock event reasons than stock under the same load, or
@@ -4097,6 +4283,22 @@ a new entry starts at SD-26.
   (`pcie_gen_info_from_caps`).
 - **Status:** open.
 
+### SD-283: a bus-info query for data that nvdriver does not have
+
+- **Stock:** 580.178.04 knows the indices 0 to 0x33 of `0x20801823` (`_nv029319rm`, `0x144a50`) and refuses a larger one
+  with `0x1f` (`0x144d06`). The older form `0x20801802` returns the status of the newer one (`_nv012976rm`, `0xf3f30`
+  to `0xf3f59`). The interrupt number (index 1) is a stored word, given even when it is 0 (`0x144ec0`).
+- **nvdriver:** without GSP-RM it has no data for some of these indices, for example 0x1c. The newer form then answers
+  `0x1f`, the older one `0x56`. The interrupt number is the kernel's at the time of the query. While the GPU has no
+  active engine it is refused in the same way.
+- **Why:** NVML shows "N/A" for `0x56`, which is right for a value the driver does not have. A stored interrupt number
+  could outlive its vector when the GPU recovers from a PCI error.
+- **Stock's likely reason:** guess: it has the data for all of them.
+- **Suspect it when:** a row of the PCIe section of `nvidia-smi -q` shows "N/A" where stock has a value, or NVML has no
+  interrupt number for a GPU whose engines do not run.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`bus_info_lookup`, `bus_info_list`).
+- **Status:** open.
+
 ## Pascal `0xc0e1` ECC controls
 
 ### SD-148 — Volatile GP100 LTC ECC counts, nonzero ECC fault-address logs, and on Pascal the ECC counts of every memory but DRAM fail closed (`NV_ERR_NOT_SUPPORTED`)
@@ -4153,4 +4355,25 @@ a new entry starts at SD-26.
 - **Stock's likely reason:** its UVM and RM come from the same release, so the UVM open needs no release lookup beyond the running module's headers.
 - **Suspect it when:** a 610.43.03 CUDA process's `cuDeviceGetAttribute(88)` reports 0 under a 580 GSP-RM with `driver_version=auto`, or a 610.43.03 build-version query reports the 580 fallback; the `UVM open` runtime log line shows which release and mask were latched.
 - **Code:** `kernel-open/nvidia/rmapi_node.c` (`nv_rs_rmapi_detect_caller_lib_version` exported), `kernel-open/nvidia/uvm_node.c` (`nv_rs_uvm_open`, `nv_rs_uvm_file_init(file, caller_version, len)`), `src/nvidia/kernel/uvm_node.rs` (`nv_rs_uvm_file_init`, `nv_rs_uvm_file_open_module`), `src/nvidia/kernel/rmapi_node.rs` (`negotiated_major_for_pid`), `src/nvidia/src/rmapi/node.rs` (`caller_lib_version_major`, `hint_caller_build_version`), `src/nvidia/src/rmapi/client.rs` (`caller_hint_major_supported`).
+- **Status:** open.
+
+## Thermal instruction list
+
+### SD-238: Native thermal execute v2 has partial opcode and cache coverage
+
+- **Stock:** 580.178.04 `_nv058657rm` answers seven instructions in a first pass (loop at `0x5ce2c0`). Sensor count
+  (`0x500`), target type (`0x101`), target index (`0x520`), provider type (`0x301`), provider index (`0x510`) and sensor
+  range (`0x540`) come from a cache, but only when earlier queries have filled it (`0x5ce568..0x5ce5d0`). The live
+  temperature (`0x1500`) comes from the data page shared with userspace, when the cache knows the sensor's target type
+  and the page has a reading (`0x5ce2e8..0x5ce475`). The execution pass (`_nv058656rm`, `_nv059402rm`) runs the rest.
+  It also handles instructions such as `0x530` and the temperature simulation instructions `0x555`, `0x556` and `0x559`.
+- **nvdriver:** answers the same seven in its first pass, for its one GPU sensor and without earlier queries: the six
+  static ones as from a filled cache, and the temperature from the driver's last reading, if it has one. It executes
+  unimplemented instructions with `INVALID_ARGUMENT`, like unknown instructions.
+- **Why:** the native handler covers the single GPU sensor used by thermal settings. It has no provider cache lifecycle
+  or temperature simulation implementation.
+- **Stock's likely reason:** guess: the same interface serves dynamic providers and clients that request simulation.
+- **Suspect it when:** a caller puts one of the seven after a failing instruction on a cold cache and gets an answer, or
+  requests an unimplemented instruction and sees `INVALID_ARGUMENT`.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_system_execute_v2`).
 - **Status:** open.

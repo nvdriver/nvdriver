@@ -338,6 +338,20 @@ def check_clean_unload(out: str, driver: str) -> bool:
 # writes) inherits them, so the lock lasts as long as a step stuck in the kernel does.
 HOST_STEP_FDS: List[int] = []
 HOST_STEP_KILL_WAIT_S = 5.0
+HOST_STEP_STDERR_MAX = 500
+
+
+class HostStepError(subprocess.CalledProcessError):
+    """CalledProcessError whose string form keeps a bounded stderr excerpt so reports do not lose it."""
+
+    def __str__(self) -> str:
+        base = super().__str__()
+        err = _as_text(self.stderr).strip()
+        if not err:
+            return base
+        if len(err) > HOST_STEP_STDERR_MAX:
+            err = err[:HOST_STEP_STDERR_MAX] + "..."
+        return f"{base} (stderr: {err})"
 
 
 def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) -> subprocess.CompletedProcess:
@@ -358,9 +372,13 @@ def sh(cmd: str, check: bool = True, timeout: int = 60, binary: bool = False) ->
         except subprocess.TimeoutExpired:
             raise HostStepStuck(proc.pid, cmd, group_members(proc.pid)) from exc
         raise
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
     res = subprocess.CompletedProcess(cmd, proc.returncode, out, err)
-    if check:
-        res.check_returncode()
+    if check and res.returncode:
+        raise HostStepError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
     return res
 
 
@@ -845,17 +863,21 @@ def validate_vfio_targets(
     return plans
 
 
+class HostOopsTaintError(RuntimeError):
+    """Raised when the host kernel reports the oops taint bit (128) or its taint file cannot be read."""
+
+
 def check_oops_taint(taint_file: Path, before: str, record: Optional[List[Dict[str, Any]]] = None) -> None:
     """Refuse further GPU work once the host kernel has oopsed (taint bit 128) or the taint cannot be read.
     `record` (the bindings already attempted) is named in the message; the report keeps it as well."""
     try:
         taint = int(taint_file.read_text().strip())
     except (OSError, ValueError) as exc:
-        raise RuntimeError(f"cannot read the host taint before {before}: {exc}; nothing further was touched") from exc
+        raise HostOopsTaintError(f"cannot read the host taint before {before}: {exc}; nothing further was touched") from exc
     if taint & 128:
         done = [f"{r['bdf']} ({r['before']} -> {r['after']})" for r in (record or [])]
-        raise RuntimeError(f"host kernel has oops taint bit set ({taint}) before {before}; nothing further was touched; "
-                           f"devices already switched: {', '.join(done) or 'none'}")
+        raise HostOopsTaintError(f"host kernel has oops taint bit set ({taint}) before {before}; nothing further was touched; "
+                                 f"devices already switched: {', '.join(done) or 'none'}")
 
 
 def ensure_all_vfio_bound(
@@ -1597,7 +1619,14 @@ def publish_json(path: Path, obj: Dict[str, Any]) -> None:
             os.fsync(fh.fileno())
         os.rename(tmp, path.name, src_dir_fd=dfd, dst_dir_fd=dfd)
         tmp = ""
-        os.fsync(dfd)
+        try:
+            os.fsync(dfd)
+        except OSError as exc:
+            detail = exc.strerror or str(exc)
+            raise OSError(
+                exc.errno,
+                f"{path} was already renamed into place (published on disk), but directory fsync failed: {detail}",
+            ) from exc
     finally:
         if tmp:
             try:
@@ -1657,11 +1686,14 @@ def make_out_dir(arg: Optional[str], tag: str, shared: Sequence[str] = (), acpit
             os.close(pfd)
     else:
         base = Path("/var/tmp") if Path("/var/tmp").is_dir() else Path(tempfile.gettempdir())
-        if "," in os.path.realpath(base):
+        base_real = Path(os.path.realpath(base))
+        if "," in str(base_real):
             raise ValueError(f"run directory parent {base} contains a comma; QEMU options cannot carry it, pass --out-dir")
-        if acpitable and ":" in os.path.realpath(base):
+        if acpitable and ":" in str(base_real):
             raise ValueError(f"run directory parent {base} contains a colon; QEMU's -acpitable would split it, pass --out-dir")
-        hit = overlap(Path(os.path.realpath(base)) / "run")
+        # A freshly created mkdtemp child under base_real can only lie inside an export if base_real itself
+        # is equal to or inside that export; sibling directories under base_real (e.g. /var/tmp/run) do not overlap.
+        hit = next((x for x in exports if base_real == x or x in base_real.parents), None)
         if hit is not None:
             raise ValueError(f"run directory parent {base} is inside or around {hit}, which the guest can read; "
                              "pass --out-dir outside every shared directory")
@@ -1727,8 +1759,18 @@ def run_lifecycle(
         out["passed"] = False
     if unconfirmed:
         out["teardown_unconfirmed"] = True  # no PID is known; a reader must not treat the empty live_children as confirmed
+    if isinstance(exc_to_raise, HostOopsTaintError):
+        out["host_oops_or_unknown_taint"] = True
+        out["host_oops_error"] = str(exc_to_raise)
     if signum is not None and state == "interrupted":
-        out["error"] = f"signal {signum}" + (f"; {note}" if note else "")
+        parts = [f"signal {signum}"]
+        if note:
+            parts.append(note)
+        if error:
+            parts.append(error)
+        elif out.get("host_oops_error"):
+            parts.append(str(out["host_oops_error"]))
+        out["error"] = "; ".join(parts)
     elif error:
         out["error"] = error
     elif state == "errored":
@@ -3762,9 +3804,11 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
 
     # The binding plans decide what is passed through, locked and bound: QEMU's companion functions come from
     # the same plans (never a second sysfs read), and ensure_all_vfio_bound re-checks them under the lock.
-    audio_bdfs: Dict[str, str] = {}
-    if args.pass_audio:  # a separately grouped .1 joins the plan (locked, bound, recorded); an in-group one is already in it
-        audio_bdfs = {b: a for b in bdfs if (a := find_audio_sibling_bdf(b, sys_root))}
+    audio_siblings: Dict[str, str] = {}
+    if args.pass_audio or args.with_companions:
+        audio_siblings = {b: a for b in bdfs if (a := find_audio_sibling_bdf(b, sys_root))}
+    # A separately grouped .1 joins the plan only when --pass-audio is given; an in-group one is already in it.
+    audio_bdfs: Dict[str, str] = audio_siblings if args.pass_audio else {}
     plans = validate_vfio_targets(bdfs, force_unbind=args.force_unbind, sys_root=sys_root, audio_bdfs=audio_bdfs or None)
     lock_set = sorted({d for plan in plans for d in plan} | set(bdfs))
     companions: Dict[str, List[str]] = {}
@@ -3776,6 +3820,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
                      "--with-companions; request one function per slot (host phase: nothing was locked or unbound)")
     elif audio_bdfs:  # --pass-audio alone attaches only the HDA function, not the other same-slot functions
         companions = {b: [a] for b, a in audio_bdfs.items()}
+    pass_audio_effective = any(audio_siblings.get(b) in cs for b, cs in companions.items())
     pidfile = run_dir / "qemu.pid"
     rom_copy: Optional[Path] = None
     rom_sha256: Optional[str] = None
@@ -3828,7 +3873,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "modparams": args.modparams,
             "acpi_pr3": bool(args.acpi_pr3),
             "with_companions": bool(args.with_companions),
-            "pass_audio": bool(args.pass_audio),
+            "pass_audio": pass_audio_effective,  # what QEMU was actually given
             "rombar_off": bool(args.rombar_off or acpi_rom_copy),  # what QEMU was actually given
             "romfile": bool(args.romfile),  # the path stays out of the compared configuration; the bytes are hashed
             "romfile_sha256": rom_sha256,  # hash of the private copy QEMU was given
@@ -3923,11 +3968,13 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
         why_not = [n for n, ok in (("tree", tree_unchanged), ("ignored_inputs", ignored_unchanged),
                                    ("host_inputs", host_unchanged)) if not ok]
         inputs_ok = tree_unchanged and ignored_unchanged and host_unchanged  # tree_unchanged stays about the checkout
+        host_oops_error: Optional[str] = None
         try:  # a host oops while the guest ran (an unreadable taint counts) is no pass
             check_oops_taint(taint_file, "publishing the verdict", phase["bindings"])
             host_oops = False
-        except RuntimeError:
+        except RuntimeError as exc:
             host_oops = True
+            host_oops_error = str(exc)
         passed = booted and (not timed_out) and (rc == 0) and (run_rc == 0) and rmmod_ok and clean_unload and (
             suites_passed(summaries)
         ) and inputs_ok and not host_oops
@@ -3950,6 +3997,7 @@ def _main(flag: SignalFlag, sys_root: Path = Path("/sys"), taint_file: Path = Pa
             "host_inputs_after": host_after,
             "host_inputs_unchanged": host_unchanged,
             "host_oops_or_unknown_taint": host_oops,
+            "host_oops_error": host_oops_error,
             "inputs_changed_or_unknown": why_not,  # which identity made the run not pass, when it did not
         }
 
