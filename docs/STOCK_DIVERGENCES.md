@@ -1174,6 +1174,20 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/kernel/uvm_node.rs` (`detach_tables_under_2m`, comment `stock divergence SD-176`).
 - **Status**: Open.
 
+### SD-289: an munmap of a part of a 2 MiB managed block unmaps the rest for a moment, also on a GPU that cannot replay
+
+- **Stock**: 580.178.04 `block_gpu_unmap_split_2m` (`uvm_va_block.c:7314`) clears the 2 MiB PTE, invalidates the TLB
+  and writes the PDE of the 4 KiB table (`block_gpu_pte_finish_split_2m`, `:6636-6677`) [A]. A GPU that uses another
+  page of the block in between takes a replayable fault, and the access is repeated.
+- **nvidia_rs**: the split makes the same steps (`pde0_split`). But a GPU without a replayable fault buffer here gets
+  its managed memory mapped at `mmap`, and there such an access is a fatal MMU fault (Xid 31) of the channel.
+- **Why**: one 2 MiB PTE instead of 512 PTEs of 4 KiB for each whole block. `cudaFree` unmaps whole allocations, and a
+  prefetch or a migrate leaves a page alone that its 2 MiB PTE already maps, so neither splits a block.
+- **Stock's likely reason**: the hardware asks for an invalid entry and an invalidate between two page sizes.
+- **Suspect it when**: Xid 31 on a managed address while the program unmaps a neighbouring part with `munmap` itself.
+- **Code**: `src/nvidia/kernel/uvm_node.rs` (`managed_map_cpu_gpu`, comment `stock divergence SD-289`).
+- **Status**: Open. It ends when the GPU has replayable faults.
+
 ### SD-114: a device page whose address a GPU may still translate is not waited for when it is evicted
 - **Stock:** at a VA space's end and at GPU removal, `uvm_hmm_unregister_gpu` (`uvm_hmm.c:322-375`,
   open-gpu-kernel-modules 615.71.09) migrates every device page of the GPU back to system memory and retries until

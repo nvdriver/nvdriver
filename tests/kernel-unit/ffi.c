@@ -138,8 +138,36 @@ int nv_rs_uvm_alloc_pt_page_for_dev(void *dev, uint64_t *dma, void **cpu, bool *
 static void *test_uvm_freed_pages[64];
 static u32 test_uvm_freed_count;
 
+/* The one block nv_rs_uvm_alloc_window hands out while a test enables it, and its pages not freed yet. */
+static _Alignas(2u << 20) unsigned char test_uvm_window[2u << 20];
+u32 test_uvm_window_live;
+bool test_uvm_window_on;
+
+void nv_rs_uvm_alloc_window(void **cpu_out)
+{
+    if (!test_uvm_window_on || test_uvm_window_live)
+        return;
+    memset(test_uvm_window, 0, sizeof(test_uvm_window));
+    for (u32 i = 0; i < 512; i++) {
+        if (cpu_out[i])
+            abort();
+        cpu_out[i] = test_uvm_window + i * 4096;
+    }
+    test_uvm_window_live = 512;
+}
+
+static bool test_uvm_in_window(const void *cpu)
+{
+    return (uintptr_t)cpu - (uintptr_t)test_uvm_window < sizeof(test_uvm_window);
+}
+
 void nv_rs_uvm_free_pt_page(void *cpu)
 {
+    if (test_uvm_in_window(cpu)) {
+        if (!test_uvm_window_live--)
+            abort();
+        return;
+    }
     if (test_uvm_freed_count < 64)
         test_uvm_freed_pages[test_uvm_freed_count] = cpu;
     test_uvm_freed_count++;
@@ -1419,6 +1447,8 @@ int nv_rs_uvm_alloc_insert_pages(void *vma, u64 addr, void **cpu_out, u32 count)
     if (!vma || (addr & 0xfffULL) || !count || count > 64)
         abort();
     for (i = 0; i < n; i++) {
+        if (cpu_out[i] && test_uvm_in_window(cpu_out[i]))
+            continue;
         if (cpu_out[i] || !(cpu_out[i] = aligned_alloc(4096, 4096)))
             abort();
         memset(cpu_out[i], 0, 4096);
