@@ -581,6 +581,20 @@ const DEFERRED_SLOT_OWNED: u8 = 2;
 const DEFERRED_SLOT_CLOSING: u8 = 3;
 #[cfg(not(nv_rs_edu_guest))]
 const DEFERRED_SLOT_RESERVED: u8 = 4;
+#[cfg(not(nv_rs_edu_guest))]
+const DEFERRED_SLOT_CLEARING: u8 = 5;
+#[cfg(not(nv_rs_edu_guest))]
+const DEFERRED_SLOT_OWNED_DMA_RETAINING: u8 = 6;
+#[cfg(not(nv_rs_edu_guest))]
+const DEFERRED_SLOT_OWNED_DMA_RETAINED: u8 = 7;
+#[cfg(not(nv_rs_edu_guest))]
+const DEFERRED_SLOT_CLOSING_DMA_RETAINING: u8 = 8;
+#[cfg(not(nv_rs_edu_guest))]
+const DEFERRED_SLOT_CLOSING_DMA_RETAINED: u8 = 9;
+#[cfg(not(nv_rs_edu_guest))]
+const DEFERRED_SLOT_DMA_PENDING: u8 = 10;
+#[cfg(not(nv_rs_edu_guest))]
+const DEFERRED_SLOT_DMA_RETIRING: u8 = 11;
 
 #[cfg(not(nv_rs_edu_guest))]
 struct DeferredColdIrqSlot {
@@ -638,9 +652,12 @@ impl ReservedDeferredSlot {
     }
 }
 
-/// Reserves a deferred-close slot for `pci` before entering `LockedGpuRegisters`.
-/// If all 32 slots are occupied, runs one reclamation pass across pending deferred
-/// closes OUTSIDE `LockedGpuRegisters` and `RmapiNodeLockGuard` before returning
+/// Reserves a deferred-close + removed-PCI DMA-retention slot for `pci` before
+/// entering `LockedGpuRegisters`. Because removed-PCI DMA retention stays pinned
+/// in the same 32-slot pool (`DEFERRED_SLOT_DMA_PENDING`) until DMA drain retires,
+/// admitting a cold IRQ owner automatically guarantees removed-PCI retention
+/// capacity for that owner. If all 32 slots are occupied, runs one reclamation
+/// pass OUTSIDE `LockedGpuRegisters` and `RmapiNodeLockGuard` before returning
 /// `Err(-16)` (`-EBUSY`).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn reserve_deferred_close_slot(pci: *mut c_void) -> Result<ReservedDeferredSlot, i32> {
@@ -648,75 +665,115 @@ pub(crate) fn reserve_deferred_close_slot(pci: *mut c_void) -> Result<ReservedDe
         return Ok(slot);
     }
     let _ = retry_all_deferred_cold_irq_closes();
+    #[cfg(not(test))]
+    let _ = crate::rmapi_node::retire_deferred_irq_removed_pcis();
     ReservedDeferredSlot::try_claim(pci).ok_or(-16)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-const REMOVED_PCI_EMPTY: u8 = 0;
-#[cfg(not(nv_rs_edu_guest))]
-const REMOVED_PCI_RETAINED: u8 = 1;
-#[cfg(not(nv_rs_edu_guest))]
-const REMOVED_PCI_RETIRING: u8 = 2;
-
-#[cfg(not(nv_rs_edu_guest))]
-struct DeferredRemovedPciSlot {
-    state: AtomicU8,
-    pci: AtomicPtr<c_void>,
+fn is_dma_retained_slot_state(state: u8) -> bool {
+    matches!(
+        state,
+        DEFERRED_SLOT_OWNED_DMA_RETAINING
+            | DEFERRED_SLOT_OWNED_DMA_RETAINED
+            | DEFERRED_SLOT_CLOSING_DMA_RETAINING
+            | DEFERRED_SLOT_CLOSING_DMA_RETAINED
+            | DEFERRED_SLOT_DMA_PENDING
+            | DEFERRED_SLOT_DMA_RETIRING
+    )
 }
-
-#[cfg(not(nv_rs_edu_guest))]
-impl DeferredRemovedPciSlot {
-    const fn empty() -> Self {
-        Self {
-            state: AtomicU8::new(REMOVED_PCI_EMPTY),
-            pci: AtomicPtr::new(ptr::null_mut()),
-        }
-    }
-}
-
-#[cfg(not(nv_rs_edu_guest))]
-static DEFERRED_IRQ_REMOVED_PCIS: [DeferredRemovedPciSlot; MAX_DEFERRED_COLD_IRQ_CLOSES] =
-    [const { DeferredRemovedPciSlot::empty() }; MAX_DEFERRED_COLD_IRQ_CLOSES];
 
 /// Records a removed `pci` whose DMA unmap must stay deferred while a pending
 /// deferred cold IRQ close still references `pci` (even when `gpu_registry`
-/// already dropped `pci` or no `LiveEngine` was ever activated). Invokes
-/// `retain_dma` at most once per `pci`, strictly BEFORE publishing `pci` into
-/// `DEFERRED_IRQ_REMOVED_PCIS`, so concurrent reclaim can never `put` before
-/// `retain`.
+/// already dropped `pci` or no `LiveEngine` was ever activated). Attaches
+/// directly onto `pci`'s own pre-reserved deferred-close slot so table pressure
+/// from other removed PCIs can never exhaust capacity or return `false` while
+/// `pci` has a pending close. Invokes `retain_dma` at most once per `pci`,
+/// strictly BEFORE publishing `*_DMA_RETAINED`, so concurrent reclaim can never
+/// `put` before `retain`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn defer_removed_pci_for_cold_irq(
     pci: *mut c_void,
     retain_dma: impl FnOnce(),
 ) -> bool {
-    if pci.is_null() || !has_deferred_cold_irq_closes_for_pci(pci) {
+    if pci.is_null() {
         return false;
     }
-    for slot in &DEFERRED_IRQ_REMOVED_PCIS {
-        let st = slot.state.load(Ordering::Acquire);
-        if (st == REMOVED_PCI_RETAINED || st == REMOVED_PCI_RETIRING)
+    for slot in &DEFERRED_COLD_IRQ_CLOSES {
+        let before = slot.state.load(Ordering::Acquire);
+        if is_dma_retained_slot_state(before)
             && slot.pci.load(Ordering::Acquire) == pci
+            && is_dma_retained_slot_state(slot.state.load(Ordering::Acquire))
         {
             return true;
         }
     }
-    // Claim an empty slot into RETIRING first so we hold exclusive ownership
-    // while calling `retain_dma`, then publish as RETAINED.
-    for slot in &DEFERRED_IRQ_REMOVED_PCIS {
-        if slot
-            .state
-            .compare_exchange(
-                REMOVED_PCI_EMPTY,
-                REMOVED_PCI_RETIRING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
-            retain_dma();
-            slot.pci.store(pci, Ordering::Release);
-            slot.state.store(REMOVED_PCI_RETAINED, Ordering::Release);
-            return true;
+    let mut retain_dma = Some(retain_dma);
+    for slot in &DEFERRED_COLD_IRQ_CLOSES {
+        loop {
+            let st = slot.state.load(Ordering::Acquire);
+            if slot.pci.load(Ordering::Acquire) != pci {
+                break;
+            }
+            match st {
+                DEFERRED_SLOT_STORING => {
+                    core::hint::spin_loop();
+                }
+                DEFERRED_SLOT_OWNED => {
+                    if slot
+                        .state
+                        .compare_exchange(
+                            DEFERRED_SLOT_OWNED,
+                            DEFERRED_SLOT_OWNED_DMA_RETAINING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        if slot.pci.load(Ordering::Acquire) != pci {
+                            slot.state.store(DEFERRED_SLOT_OWNED, Ordering::Release);
+                            break;
+                        }
+                        if let Some(f) = retain_dma.take() {
+                            f();
+                        }
+                        slot.state
+                            .store(DEFERRED_SLOT_OWNED_DMA_RETAINED, Ordering::Release);
+                        return true;
+                    }
+                }
+                DEFERRED_SLOT_CLOSING => {
+                    if slot
+                        .state
+                        .compare_exchange(
+                            DEFERRED_SLOT_CLOSING,
+                            DEFERRED_SLOT_CLOSING_DMA_RETAINING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        if slot.pci.load(Ordering::Acquire) != pci {
+                            slot.state.store(DEFERRED_SLOT_CLOSING, Ordering::Release);
+                            break;
+                        }
+                        if let Some(f) = retain_dma.take() {
+                            f();
+                        }
+                        slot.state
+                            .store(DEFERRED_SLOT_CLOSING_DMA_RETAINED, Ordering::Release);
+                        return true;
+                    }
+                }
+                _ if is_dma_retained_slot_state(st) => {
+                    if slot.pci.load(Ordering::Acquire) == pci
+                        && is_dma_retained_slot_state(slot.state.load(Ordering::Acquire))
+                    {
+                        return true;
+                    }
+                }
+                _ => break,
+            }
         }
     }
     false
@@ -724,25 +781,30 @@ pub(crate) fn defer_removed_pci_for_cold_irq(
 
 /// Retires any removed `pci` previously deferred by [`defer_removed_pci_for_cold_irq`]
 /// once all pending deferred cold IRQ closes for that `pci` have completed.
+/// Keeps the slot occupied (`DEFERRED_SLOT_DMA_PENDING`) until `retire(pci)`
+/// succeeds so cold IRQ admission cannot outrun removed-PCI DMA retention capacity.
 /// Returns `true` if any retained removed `pci` still remains pending.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) fn retire_removed_pcis_for_closed_irqs(mut retire: impl FnMut(*mut c_void) -> bool) -> bool {
     let mut pending = false;
-    for slot in &DEFERRED_IRQ_REMOVED_PCIS {
+    for slot in &DEFERRED_COLD_IRQ_CLOSES {
         match slot.state.load(Ordering::Acquire) {
-            REMOVED_PCI_EMPTY => continue,
-            REMOVED_PCI_RETIRING => {
+            DEFERRED_SLOT_DMA_PENDING => {}
+            DEFERRED_SLOT_OWNED_DMA_RETAINING
+            | DEFERRED_SLOT_OWNED_DMA_RETAINED
+            | DEFERRED_SLOT_CLOSING_DMA_RETAINING
+            | DEFERRED_SLOT_CLOSING_DMA_RETAINED
+            | DEFERRED_SLOT_DMA_RETIRING => {
                 pending = true;
                 continue;
             }
-            REMOVED_PCI_RETAINED => {}
             _ => continue,
         }
         if slot
             .state
             .compare_exchange(
-                REMOVED_PCI_RETAINED,
-                REMOVED_PCI_RETIRING,
+                DEFERRED_SLOT_DMA_PENDING,
+                DEFERRED_SLOT_DMA_RETIRING,
                 Ordering::AcqRel,
                 Ordering::Acquire,
             )
@@ -761,9 +823,9 @@ pub(crate) fn retire_removed_pcis_for_closed_irqs(mut retire: impl FnMut(*mut c_
         };
         if done {
             slot.pci.store(ptr::null_mut(), Ordering::Release);
-            slot.state.store(REMOVED_PCI_EMPTY, Ordering::Release);
+            slot.state.store(DEFERRED_SLOT_EMPTY, Ordering::Release);
         } else {
-            slot.state.store(REMOVED_PCI_RETAINED, Ordering::Release);
+            slot.state.store(DEFERRED_SLOT_DMA_PENDING, Ordering::Release);
             pending = true;
         }
     }
@@ -805,7 +867,16 @@ fn finish_storing_deferred_slot(
 
 #[cfg(not(nv_rs_edu_guest))]
 fn is_pending_deferred_slot_state(state: u8) -> bool {
-    state == DEFERRED_SLOT_STORING || state == DEFERRED_SLOT_OWNED || state == DEFERRED_SLOT_CLOSING
+    matches!(
+        state,
+        DEFERRED_SLOT_STORING
+            | DEFERRED_SLOT_OWNED
+            | DEFERRED_SLOT_CLOSING
+            | DEFERRED_SLOT_OWNED_DMA_RETAINING
+            | DEFERRED_SLOT_OWNED_DMA_RETAINED
+            | DEFERRED_SLOT_CLOSING_DMA_RETAINING
+            | DEFERRED_SLOT_CLOSING_DMA_RETAINED
+    )
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -843,20 +914,89 @@ fn defer_failed_irq_close(pci: *mut c_void, raw: NonNull<c_void>, reserved_slot:
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+fn finish_closing_plain_slot(slot: &DeferredColdIrqSlot, closed: bool) {
+    loop {
+        if closed {
+            if slot
+                .state
+                .compare_exchange(
+                    DEFERRED_SLOT_CLOSING,
+                    DEFERRED_SLOT_CLEARING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                slot.raw.store(ptr::null_mut(), Ordering::Release);
+                slot.pci.store(ptr::null_mut(), Ordering::Release);
+                slot.state.store(DEFERRED_SLOT_EMPTY, Ordering::Release);
+                return;
+            }
+            match slot.state.load(Ordering::Acquire) {
+                DEFERRED_SLOT_CLOSING => continue,
+                DEFERRED_SLOT_CLOSING_DMA_RETAINING => core::hint::spin_loop(),
+                DEFERRED_SLOT_CLOSING_DMA_RETAINED => {
+                    slot.raw.store(ptr::null_mut(), Ordering::Release);
+                    slot.state.store(DEFERRED_SLOT_DMA_PENDING, Ordering::Release);
+                    return;
+                }
+                _ => return,
+            }
+        } else {
+            if slot
+                .state
+                .compare_exchange(
+                    DEFERRED_SLOT_CLOSING,
+                    DEFERRED_SLOT_OWNED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                return;
+            }
+            match slot.state.load(Ordering::Acquire) {
+                DEFERRED_SLOT_CLOSING => continue,
+                DEFERRED_SLOT_CLOSING_DMA_RETAINING => core::hint::spin_loop(),
+                DEFERRED_SLOT_CLOSING_DMA_RETAINED => {
+                    slot.state
+                        .store(DEFERRED_SLOT_OWNED_DMA_RETAINED, Ordering::Release);
+                    return;
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 fn retry_deferred_irq_closes_inner(filter_pci: Option<*mut c_void>) -> bool {
     let mut pending = false;
     for slot in &DEFERRED_COLD_IRQ_CLOSES {
-        match slot.state.load(Ordering::Acquire) {
-            DEFERRED_SLOT_EMPTY | DEFERRED_SLOT_RESERVED => continue,
-            DEFERRED_SLOT_STORING | DEFERRED_SLOT_CLOSING => {
+        let (claim_from, claim_to, started_retained) = match slot.state.load(Ordering::Acquire) {
+            DEFERRED_SLOT_EMPTY
+            | DEFERRED_SLOT_RESERVED
+            | DEFERRED_SLOT_CLEARING
+            | DEFERRED_SLOT_DMA_PENDING
+            | DEFERRED_SLOT_DMA_RETIRING => continue,
+            DEFERRED_SLOT_STORING
+            | DEFERRED_SLOT_CLOSING
+            | DEFERRED_SLOT_OWNED_DMA_RETAINING
+            | DEFERRED_SLOT_CLOSING_DMA_RETAINING
+            | DEFERRED_SLOT_CLOSING_DMA_RETAINED => {
                 if deferred_slot_matches_pending(slot, filter_pci) {
                     pending = true;
                 }
                 continue;
             }
-            DEFERRED_SLOT_OWNED => {}
+            DEFERRED_SLOT_OWNED => (DEFERRED_SLOT_OWNED, DEFERRED_SLOT_CLOSING, false),
+            DEFERRED_SLOT_OWNED_DMA_RETAINED => (
+                DEFERRED_SLOT_OWNED_DMA_RETAINED,
+                DEFERRED_SLOT_CLOSING_DMA_RETAINED,
+                true,
+            ),
             _ => continue,
-        }
+        };
         if let Some(target) = filter_pci
             && slot.pci.load(Ordering::Acquire) != target
         {
@@ -864,12 +1004,7 @@ fn retry_deferred_irq_closes_inner(filter_pci: Option<*mut c_void>) -> bool {
         }
         if slot
             .state
-            .compare_exchange(
-                DEFERRED_SLOT_OWNED,
-                DEFERRED_SLOT_CLOSING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
+            .compare_exchange(claim_from, claim_to, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
             if deferred_slot_matches_pending(slot, filter_pci) {
@@ -879,25 +1014,37 @@ fn retry_deferred_irq_closes_inner(filter_pci: Option<*mut c_void>) -> bool {
         }
         let slot_pci = slot.pci.load(Ordering::Acquire);
         if filter_pci.is_some_and(|target| target != slot_pci) {
-            slot.state.store(DEFERRED_SLOT_OWNED, Ordering::Release);
+            if started_retained {
+                slot.state
+                    .store(DEFERRED_SLOT_OWNED_DMA_RETAINED, Ordering::Release);
+            } else {
+                finish_closing_plain_slot(slot, false);
+            }
             continue;
         }
         let raw_ptr = slot.raw.load(Ordering::Acquire);
         let closed = match NonNull::new(raw_ptr) {
             Some(raw) => {
-                // SAFETY: `DEFERRED_SLOT_CLOSING` grants exclusive ownership of `raw`,
-                // which was stored from a valid `LinuxIrq` pointer on deferred drop.
+                // SAFETY: `CLOSING` / `CLOSING_DMA_RETAINED` grants exclusive ownership of
+                // `raw`, which was stored from a valid `LinuxIrq` pointer on deferred drop.
                 unsafe { LinuxIrq::close_raw(raw, slot_pci).is_ok() }
             }
             None => true,
         };
-        if closed {
-            slot.raw.store(ptr::null_mut(), Ordering::Release);
-            slot.pci.store(ptr::null_mut(), Ordering::Release);
-            slot.state.store(DEFERRED_SLOT_EMPTY, Ordering::Release);
+        if started_retained {
+            if closed {
+                slot.raw.store(ptr::null_mut(), Ordering::Release);
+                slot.state.store(DEFERRED_SLOT_DMA_PENDING, Ordering::Release);
+            } else {
+                slot.state
+                    .store(DEFERRED_SLOT_OWNED_DMA_RETAINED, Ordering::Release);
+                pending = true;
+            }
         } else {
-            slot.state.store(DEFERRED_SLOT_OWNED, Ordering::Release);
-            pending = true;
+            finish_closing_plain_slot(slot, closed);
+            if !closed {
+                pending = true;
+            }
         }
     }
     pending
@@ -1167,5 +1314,107 @@ mod deferred_slot_tests {
         let probe = unsafe { alloc_and_arm_flaky_test_irq(&fail_flag) };
         // SAFETY: `probe` was allocated by `alloc_and_arm_flaky_test_irq`.
         unsafe { nv_rs_test_irq_free_raw(probe) };
+    }
+
+    #[test]
+    fn removed_pci_retention_capacity_is_reserved_and_never_unmaps_before_close() {
+        use core::sync::atomic::AtomicBool;
+
+        let _lock = crate::rmapi_node::lock_test_engine_pool();
+        assert!(!retry_all_deferred_cold_irq_closes());
+        assert!(!retire_removed_pcis_for_closed_irqs(|_| true));
+
+        let pci_of = |i: usize| (0x6666_0000usize + (i + 1) * 0x100) as *mut c_void;
+        let fail_others = AtomicBool::new(false);
+        let fail_last = AtomicBool::new(false);
+
+        // Admit 31 PCIs whose deferred closes will finish while DMA drain fails,
+        // plus a 32nd PCI (`pci_31`) whose deferred close stays pending.
+        let mut live_others = [const { None }; MAX_DEFERRED_COLD_IRQ_CLOSES - 1];
+        for (i, entry) in live_others.iter_mut().enumerate() {
+            // SAFETY: `fail_others` outlives all 31 test IRQ owners closed below.
+            let raw = unsafe { alloc_and_arm_flaky_test_irq(&fail_others) };
+            // SAFETY: `raw` is a live test IRQ slot.
+            let irq = unsafe { LinuxIrq::try_from_test_raw(pci_of(i), raw) }
+                .expect("slot free for removed PCI");
+            *entry = Some(irq);
+        }
+        // SAFETY: `fail_last` outlives `last_raw` closed below.
+        let last_raw = unsafe { alloc_and_arm_flaky_test_irq(&fail_last) };
+        let pci_last = pci_of(MAX_DEFERRED_COLD_IRQ_CLOSES - 1);
+        // SAFETY: `last_raw` is a live test IRQ slot.
+        let live_last = unsafe { LinuxIrq::try_from_test_raw(pci_last, last_raw) }
+            .expect("32nd slot free");
+
+        // Fail masks and drop all 32 owners so every slot holds a pending close.
+        fail_others.store(true, Ordering::Release);
+        fail_last.store(true, Ordering::Release);
+        for entry in live_others.iter_mut() {
+            drop(entry.take());
+        }
+        drop(live_last);
+
+        // Remove the first 31 PCIs while their closes are pending, then let their
+        // IRQ closes complete while their DMA drains keep failing -> 31 slots stay
+        // occupied in `DEFERRED_SLOT_DMA_PENDING`.
+        let mut retain_count = 0u32;
+        for i in 0..(MAX_DEFERRED_COLD_IRQ_CLOSES - 1) {
+            assert!(defer_removed_pci_for_cold_irq(pci_of(i), || {
+                retain_count += 1;
+            }));
+        }
+        assert_eq!(retain_count, (MAX_DEFERRED_COLD_IRQ_CLOSES - 1) as u32);
+        fail_others.store(false, Ordering::Release);
+        assert!(retry_all_deferred_cold_irq_closes());
+        assert!(retire_removed_pcis_for_closed_irqs(|_| false));
+        for i in 0..(MAX_DEFERRED_COLD_IRQ_CLOSES - 1) {
+            assert!(!has_deferred_cold_irq_closes_for_pci(pci_of(i)));
+        }
+        assert!(has_deferred_cold_irq_closes_for_pci(pci_last));
+
+        // Remove the 32nd PCI (`pci_last`) while all 31 other entries are stuck in
+        // `DMA_PENDING` and `pci_last`'s close is still pending: its own pre-reserved
+        // slot retains DMA in-place, never returns `false`, and never retires early.
+        let mut last_retained = 0u32;
+        assert!(defer_removed_pci_for_cold_irq(pci_last, || {
+            last_retained += 1;
+        }));
+        assert_eq!(last_retained, 1);
+        let mut last_retired = false;
+        assert!(retire_removed_pcis_for_closed_irqs(|p| {
+            if p == pci_last {
+                last_retired = true;
+            }
+            false
+        }));
+        assert!(!last_retired);
+
+        // Now close `pci_last`'s IRQ while DMA drain still fails -> all 32 slots are
+        // occupied by retained removed PCIs (`DEFERRED_SLOT_DMA_PENDING`).
+        fail_last.store(false, Ordering::Release);
+        assert_eq!(retry_deferred_cold_irq_closes_for_pci(pci_last), Ok(()));
+        assert!(!has_deferred_cold_irq_closes_for_pci(pci_last));
+
+        // With all 32 retained entries full, admitting a 33rd cold IRQ owner MUST
+        // fail with `-EBUSY` (`-16`) rather than admitting an unretainable owner.
+        let pci_extra = pci_of(MAX_DEFERRED_COLD_IRQ_CLOSES);
+        assert_eq!(reserve_deferred_close_slot(pci_extra).err(), Some(-16));
+        assert!(ReservedDeferredSlot::try_claim(pci_extra).is_none());
+
+        // Once DMA drains recover, all 32 retained PCIs (including `pci_last`)
+        // retire cleanly and vacate their slots for new registrations.
+        let mut retired_total = 0u32;
+        assert!(!retire_removed_pcis_for_closed_irqs(|p| {
+            retired_total += 1;
+            if p == pci_last {
+                last_retired = true;
+            }
+            true
+        }));
+        assert_eq!(retired_total, MAX_DEFERRED_COLD_IRQ_CLOSES as u32);
+        assert!(last_retired);
+        let reclaimed = reserve_deferred_close_slot(pci_extra)
+            .expect("slot must be available after all 32 retained PCIs retire");
+        drop(reclaimed);
     }
 }
