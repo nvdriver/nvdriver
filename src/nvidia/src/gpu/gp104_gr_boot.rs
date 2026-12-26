@@ -25,6 +25,7 @@ pub enum NetlistError {
     Parse(gr_netlist::Error),
     MissingRegion(u32),
     InvalidNonCtx,
+    InvalidCtxLoad,
     InvalidRegionAlignment(u32),
 }
 
@@ -37,15 +38,8 @@ pub struct NetlistInitLists<'a> {
     pub sw_veid_bundle_init: &'a [u8],
 }
 
-fn require_aligned<'a>(
-    netlist: &Netlist<'a>,
-    id: u32,
-    stride: usize,
-) -> Result<&'a [u8], NetlistError> {
-    let bytes = netlist
-        .get(id)
-        .ok_or(NetlistError::MissingRegion(id))?
-        .bytes;
+fn require_aligned<'a>(nl: &Netlist<'a>, id: u32, stride: usize) -> Result<&'a [u8], NetlistError> {
+    let bytes = nl.get(id).ok_or(NetlistError::MissingRegion(id))?.bytes;
     if bytes.is_empty() || !bytes.len().is_multiple_of(stride) {
         return Err(NetlistError::InvalidRegionAlignment(id));
     }
@@ -55,15 +49,15 @@ fn require_aligned<'a>(
 impl<'a> NetlistInitLists<'a> {
     /// Parses and validates all GR init lists from a decoded GP104 netlist before any MMIO.
     pub fn parse(netlist_bytes: &'a [u8]) -> Result<Self, NetlistError> {
-        let netlist = Netlist::parse(netlist_bytes, NETLIST_LIMITS).map_err(NetlistError::Parse)?;
-        let sw_nonctx = netlist
+        let nl = Netlist::parse(netlist_bytes, NETLIST_LIMITS).map_err(NetlistError::Parse)?;
+        let sw_nonctx = nl
             .get(REGION_SW_NONCTX)
             .ok_or(NetlistError::MissingRegion(REGION_SW_NONCTX))?
             .bytes;
         if !gp106_gr_init::sw_nonctx_ok(sw_nonctx) {
             return Err(NetlistError::InvalidNonCtx);
         }
-        let sw_veid_bundle_init = match netlist.get(REGION_SW_VEID_BUNDLE_INIT) {
+        let sw_veid_bundle_init = match nl.get(REGION_SW_VEID_BUNDLE_INIT) {
             Some(r) if !r.bytes.len().is_multiple_of(8) => {
                 return Err(NetlistError::InvalidRegionAlignment(
                     REGION_SW_VEID_BUNDLE_INIT,
@@ -72,11 +66,15 @@ impl<'a> NetlistInitLists<'a> {
             Some(r) => r.bytes,
             None => &[],
         };
+        let sw_ctx_load = require_aligned(&nl, REGION_SW_CTX_LOAD, 12)?;
+        if !gr_golden::gp100::sw_ctx_load_ok(sw_ctx_load) {
+            return Err(NetlistError::InvalidCtxLoad);
+        }
         Ok(Self {
             sw_nonctx,
-            sw_bundle_init: require_aligned(&netlist, REGION_SW_BUNDLE_INIT, 8)?,
-            sw_ctx_load: require_aligned(&netlist, REGION_SW_CTX_LOAD, 12)?,
-            sw_method_init: require_aligned(&netlist, REGION_SW_METHOD_INIT, 8)?,
+            sw_bundle_init: require_aligned(&nl, REGION_SW_BUNDLE_INIT, 8)?,
+            sw_ctx_load,
+            sw_method_init: require_aligned(&nl, REGION_SW_METHOD_INIT, 8)?,
             sw_veid_bundle_init,
         })
     }

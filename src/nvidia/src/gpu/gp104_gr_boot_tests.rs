@@ -12,14 +12,13 @@ fn words(list: &[u32]) -> Vec<u8> {
 
 fn netlist(regions: &[(u32, &[u8])]) -> Vec<u8> {
     let mut out = words(&[0, regions.len() as u32]);
-    let mut offset = 8 + regions.len() * 12;
-    let mut payload = Vec::new();
-    for &(id, bytes) in regions {
-        out.extend_from_slice(&words(&[id, bytes.len() as u32, offset as u32]));
-        payload.extend_from_slice(bytes);
-        offset += bytes.len();
+    let (mut off, mut body) = (8 + regions.len() * 12, Vec::new());
+    for &(id, b) in regions {
+        out.extend_from_slice(&words(&[id, b.len() as u32, off as u32]));
+        body.extend_from_slice(b);
+        off += b.len();
     }
-    out.extend_from_slice(&payload);
+    out.extend_from_slice(&body);
     out
 }
 
@@ -34,56 +33,70 @@ fn sample_regions() -> [(u32, Vec<u8>); 4] {
 
 #[test]
 fn parse_valid_netlist_and_reject_malformed_regions() {
+    use NetlistError::*;
     let regs = sample_regions();
     let all: Vec<_> = regs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
     let raw = netlist(&all);
     let p = NetlistInitLists::parse(&raw).unwrap();
-    assert_eq!(p.sw_bundle_init, regs[0].1.as_slice());
-    assert_eq!(p.sw_ctx_load, regs[1].1.as_slice());
-    assert_eq!(p.sw_nonctx, regs[2].1.as_slice());
-    assert_eq!(p.sw_method_init, regs[3].1.as_slice());
+    assert_eq!(
+        (
+            p.sw_bundle_init,
+            p.sw_ctx_load,
+            p.sw_nonctx,
+            p.sw_method_init
+        ),
+        (all[0].1, all[1].1, all[2].1, all[3].1)
+    );
     assert!(p.sw_veid_bundle_init.is_empty());
 
     let veid = words(&[0x20, 0x0102_0304]);
     let with_veid = netlist(&[all[0], all[1], all[2], all[3], (0x1c, &veid)]);
-    let parsed_veid = NetlistInitLists::parse(&with_veid).unwrap();
-    assert_eq!(parsed_veid.sw_veid_bundle_init, veid.as_slice());
+    assert_eq!(
+        NetlistInitLists::parse(&with_veid)
+            .unwrap()
+            .sw_veid_bundle_init,
+        veid.as_slice()
+    );
     assert_eq!(
         NetlistInitLists::parse(&[0u8; 4]),
-        Err(NetlistError::Parse(gr_netlist::Error::Header))
+        Err(Parse(gr_netlist::Error::Header))
     );
     for (drop_idx, &(missing_id, _)) in regs.iter().enumerate() {
-        let partial: Vec<_> = all
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &r)| (i != drop_idx).then_some(r))
-            .collect();
+        let mut partial = all.clone();
+        partial.remove(drop_idx);
         assert_eq!(
             NetlistInitLists::parse(&netlist(&partial)),
-            Err(NetlistError::MissingRegion(missing_id))
+            Err(MissingRegion(missing_id))
         );
     }
 
-    let (bad_nonctx, bad_ctx, bad_veid) = (words(&[0x100, 1]), words(&[0x40_4000, 0]), words(&[1]));
-    for (img, expected) in [
-        (
-            netlist(&[all[0], all[1], (REGION_SW_NONCTX, &bad_nonctx), all[3]]),
-            NetlistError::InvalidNonCtx,
-        ),
-        (
-            netlist(&[all[0], (REGION_SW_CTX_LOAD, &bad_ctx), all[2], all[3]]),
-            NetlistError::InvalidRegionAlignment(REGION_SW_CTX_LOAD),
-        ),
-        (
-            netlist(&[all[0], all[1], all[2], all[3], (0x1c, &bad_veid)]),
-            NetlistError::InvalidRegionAlignment(REGION_SW_VEID_BUNDLE_INIT),
-        ),
-    ] {
-        assert_eq!(NetlistInitLists::parse(&img), Err(expected));
+    let (ctx, nctx, ve) = (
+        REGION_SW_CTX_LOAD,
+        REGION_SW_NONCTX,
+        REGION_SW_VEID_BUNDLE_INIT,
+    );
+    let bad: &[(u32, &[u32], NetlistError)] = &[
+        (nctx, &[0x100, 1], InvalidNonCtx),
+        (ctx, &[0x40_4000, 0], InvalidRegionAlignment(ctx)),
+        (ctx, &[0x100, 0, 1], InvalidCtxLoad),
+        (ctx, &[0x40_4001, 0, 1], InvalidCtxLoad),
+        (ctx, &[0x40_0500, 0, 1], InvalidCtxLoad),
+        (ctx, &[0x40_4000, 1, 1], InvalidCtxLoad),
+        (ve, &[1], InvalidRegionAlignment(ve)),
+    ];
+    for &(id, ws, expected) in bad {
+        let bytes = words(ws);
+        let mut r = all.clone();
+        if let Some(slot) = r.iter_mut().find(|(rid, _)| *rid == id) {
+            slot.1 = &bytes;
+        } else {
+            r.push((id, &bytes));
+        }
+        assert_eq!(NetlistInitLists::parse(&netlist(&r)), Err(expected));
     }
 }
 
-/// Tesla P4 (GP104) mock: 4 GPCs x 5 TPCs = 20 TPCs, 2 PPCs/GPC (3 + 2), 8 ROPs.
+/// Tesla P4 (GP104) mock: 4 GPCs x 5 TPCs = 20 TPCs, 3 PPCs/GPC (2 + 2 + 1), 8 ROPs.
 #[derive(Default)]
 struct MockP4Gr {
     writes: Vec<(u32, u32)>,
@@ -99,20 +112,20 @@ impl Io for MockP4Gr {
                 _ => 0,
             },
             0x40_9604 => 0x0008_0004,
-            0x12_006c => 8,
+            0x12_006c | 0x10_0c80 | 0x10_0cc4 | 0x10_0cc8 | 0x10_0ccc | 0x10_0800 | 0x10_0804 => 8,
             0x40_0500 => 0x0001_0001,
             PMC_ENABLE => PMC_ENABLE_GR,
             GR_CUR_CTX => 0x8000_0100,
             FE_CTXSW_HALT_REG => 0x1800,
             GR_CLK_GATE_CTRL => 0xfe07_bfe7,
             0x41_9a3c => 0xff,
-            0x10_0c80 | 0x10_0cc4 | 0x10_0cc8 | 0x10_0ccc | 0x10_0800 | 0x10_0804 => 8,
             0x40_8850 | 0x40_8958 => 0x1234,
             r if (0x50_0000..0x52_0000).contains(&r) => match (r - 0x50_0000) % 0x8000 {
                 0x2608 => 5,
-                0xc30 => 7,
-                0xc34 => 0x18,
-                0xc50 => 3,
+                0xc30 => 0x03,
+                0xc34 => 0x0c,
+                0xc38 => 0x10,
+                0xc50 => 7,
                 _ => 0,
             },
             _ => 0,
@@ -134,17 +147,28 @@ fn init_gr_and_create_golden_complete_end_to_end_on_tesla_p4() {
     let raw = netlist(&all);
     let lists = NetlistInitLists::parse(&raw).unwrap();
     let cbs = global_ctx_buffers(0x1_0000_6000, 0x1_0020_0000, 0x1_0100_0000).unwrap();
-    assert_eq!(cbs.bundle_cb_size, 0x3000);
-    assert_eq!(cbs.attrib_cb_size, 0x62_7400);
+    assert_eq!(
+        (cbs.bundle_cb_size, cbs.attrib_cb_size),
+        (0x3000, 0x62_7400)
+    );
 
     let mut gr = MockP4Gr::default();
     let topo = init_gr(&mut gr, &lists).unwrap();
     assert_eq!((topo.gpc_count, topo.tpc_count, topo.rop_count), (4, 20, 8));
+    assert_eq!(
+        u32::from(topo.pascal.max_tpc_per_ppc),
+        GP104_FAMILY.chip.id_1e
+    );
+    assert_eq!(topo.pascal.ppc_masks[0], 7);
     assert!(gr.writes.contains(&(0x40_80a0, 7)));
 
     let out = create_golden(&mut gr, 0x10_0000, &topo, &lists, &cbs);
-    assert_eq!(out.status, NvStatus::OK);
-    assert_eq!(out.step, 7);
-    assert!(!out.unload_failed);
+    assert_eq!(
+        (out.status, out.step, out.unload_failed),
+        (NvStatus::OK, 7, false)
+    );
     assert!(gr.writes.contains(&(0x41_9a3c, 0xeb)));
+    for ppc_cb in [0x50_30c0, 0x50_32c0, 0x50_34c0] {
+        assert!(gr.writes.iter().any(|&(reg, _)| reg == ppc_cb));
+    }
 }

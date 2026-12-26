@@ -81,6 +81,19 @@ fn records_ok<const N: usize>(list: &[u8], accept: impl Fn(&[u8]) -> bool) -> bo
         && records.iter().all(|record| accept(record))
 }
 
+/// Whether `sw_ctx_load` is a non-empty bounded list of 12-byte `(addr, index, value)` records
+/// targeting 4-byte-aligned PGRAPH registers (`0x40_0000..0x42_0000`), never `FIFO_ACCESS`,
+/// with `index == 0`.
+pub(crate) fn sw_ctx_load_ok(list: &[u8]) -> bool {
+    records_ok::<12>(list, |record| {
+        let address = idx::u32(record, 0);
+        (0x40_0000..0x42_0000).contains(&address)
+            && address & 3 == 0
+            && address != FIFO_ACCESS
+            && idx::u32(record, 4) == 0
+    })
+}
+
 /// Checks the init lists, the topology and the buffers before the first register access.
 ///
 /// The lists come from a file, so each address must lie where its register sequence can only
@@ -93,13 +106,7 @@ pub fn validate(
     cb: &GlobalCtxBuffers,
 ) -> Result<(), NvStatus> {
     validate_regions_gp10x(regions, pascal)?;
-    let ctx_ok = records_ok::<12>(regions.sw_ctx_load, |record| {
-        let address = idx::u32(record, 0);
-        (0x40_0000..0x42_0000).contains(&address)
-            && address & 3 == 0
-            && address != FIFO_ACCESS
-            && idx::u32(record, 4) == 0
-    });
+    let ctx_ok = sw_ctx_load_ok(regions.sw_ctx_load);
     let bundles_ok = records_ok::<8>(regions.sw_bundle_init, |record| {
         idx::u32(record, 0) < 0x2_0000
     });
