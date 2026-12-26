@@ -1683,6 +1683,13 @@ fn a_bad_active_fan_reply_releases_only_the_command() {
         assert_eq!(field!(io, transport).try_settle_timeouts(io), Ok(NvStatus::OK));
         assert!(io.surface_held(FixedSurface::FanCoolerStatus));
         assert_without_bar2_or_posts(io, fan_rpm, Some(Err(0x63)), 0);
+        // A new start has a new transport, so its queries are answered again.
+        let (state, rpc) = (io.state, io.rpc);
+        *state.transport.borrow_mut() = Transport::default();
+        *state.fan.borrow_mut() = None;
+        *io = PmuIo::started(state, rpc);
+        fan_on(io);
+        assert_eq!(fan_rpm(io), Some(Ok(0x469)));
     });
 }
 

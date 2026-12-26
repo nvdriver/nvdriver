@@ -194,6 +194,7 @@ def extract_production(bringup_path: Path) -> str:
     chunks.append(identity.replace(own, "self.state.transport.as_ptr()"))
     assert "(&raw mut (*place).fan).write(None);" in source
     assert "(&raw mut (*place).therm_loaded).write(false);" in source
+    assert "(&raw mut (*place).transport).write(pmu_fbq::Transport::default());" in source
     # A failed fan start raises no clock and skips the runtime. Its error then takes the way of a failed CE set-up.
     for check in ("if runtime_result.is_err() {\n        return false;\n    }\n    if nvlink_ready {",
                   "if runtime_result.is_ok() { start_gpc } else { 0 },", "live_volt_uv,\n" + " " * 36 + "runtime_result.is_ok(),",

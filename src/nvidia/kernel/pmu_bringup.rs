@@ -4987,16 +4987,19 @@ fn run_runtime_engines(
                                     // is set by now, and its values are published.
                                     #[cfg(not(nv_rs_edu_guest))]
                                     if is_1hz_tick {
-                                        let mut pio = PmuIo {
-                                            registers: &mut *regs,
-                                            // SAFETY: only this worker uses `Parts`, which outlives
-                                            // the runtime, and no other borrow is live here.
-                                            parts: unsafe { &mut *parts_ptr },
-                                        };
-                                        // A query without its full time could end as an open request, which
-                                        // stops the power reads (SD-186).
-                                        if !pmu_power_read_has_no_time(&mut pio) {
-                                            runtime_pmu_fan_status(&mut pio);
+                                        {
+                                            let mut pio = PmuIo {
+                                                registers: &mut *regs,
+                                                // SAFETY: only this worker uses `Parts`, which outlives
+                                                // the runtime. No other borrow is live here, and this one
+                                                // ends with the block.
+                                                parts: unsafe { &mut *parts_ptr },
+                                            };
+                                            // A query without its full time could end as an open request,
+                                            // which stops the power reads (SD-186).
+                                            if !pmu_power_read_has_no_time(&mut pio) {
+                                                runtime_pmu_fan_status(&mut pio);
+                                            }
                                         }
                                         // The query can find the PMU halted.
                                         clear_pmu_volt_if_transport_failed(
