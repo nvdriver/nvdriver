@@ -1148,6 +1148,12 @@ fn locked_ndivs<R: RegisterIo>(regs: &mut R) -> Result<[u16; 4], u32> {
     Ok(ndivs)
 }
 
+/// Whether all four domains are locked at or below what a GPC at `gpc_ndiv` needs.
+fn clocks_at_or_below<R: RegisterIo>(regs: &mut R, gpc_ndiv: u16) -> bool {
+    let limits = p0_targets(gpc_ndiv, u16::MAX);
+    locked_ndivs(regs).is_ok_and(|live| live.into_iter().zip(limits).all(|(ndiv, max)| ndiv <= max))
+}
+
 fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     from: u16,
@@ -1174,7 +1180,8 @@ fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
 /// whether one of the four was left behind.
 /// Up needs all four locked and readable. Down never waits for the three, so that a hot card always steps down:
 /// they go first, but if one cannot be read or moved, the GPC goes down all the same. That needs no lock, only the
-/// GPC's own request to start from, which is never raised here.
+/// GPC's own request to start from, which is never raised here. A write can be lost without an error, so the way
+/// down ends with a look at the requests: what is still too high is tried again on the next tick.
 fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     from: u16,
@@ -1194,9 +1201,13 @@ fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
         }
         let followed =
             ndivs.is_ok_and(|ndivs| ramp_naflls(regs, ndivs, [xbar, nvd, sys, ndivs[3]], delay_us));
-        let (cur, moved) = ramp_single_gpc(regs, live, to, delay_us);
-        *pending = !(followed && moved);
-        return (cur, moved);
+        let (mut cur, moved) = ramp_single_gpc(regs, live, to, delay_us);
+        if moved {
+            cur = ramp_start_ndiv(regs, NAFLL_GPC).unwrap_or(live);
+        }
+        let arrived = moved && cur <= to;
+        *pending = !(followed && arrived && clocks_at_or_below(regs, to));
+        return (cur, arrived);
     }
     let Ok([x, n, s, _]) = ndivs else {
         return (from, false);
@@ -1428,8 +1439,7 @@ fn thermal_vid_write_allowed(regs: &mut impl RegisterIo, duty: u32, target_ndiv:
     }
     // stock divergence SD-200: unknown duty may be a drop. If a request
     // has yet to lock, keep the rail up and check again on the next tick.
-    let limits = p0_targets(target_ndiv, u16::MAX);
-    locked_ndivs(regs).is_ok_and(|live| live.into_iter().zip(limits).all(|(ndiv, max)| ndiv <= max))
+    clocks_at_or_below(regs, target_ndiv)
 }
 
 /// Reads GV100 temperature sensors and computes `(temp_c, next_tier)` with hysteresis.
@@ -4362,6 +4372,58 @@ mod tests {
             gpu.1.clear();
             let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
             assert!(gpu.1.is_empty() && !saved.fabric_pending);
+        }
+    }
+
+    /// The last write of the step is lost without an error, for each of the four clocks, from a start that needs no
+    /// lower rail and from one that does.
+    #[test]
+    fn a_thermal_step_repeats_a_write_that_was_lost() {
+        struct LostWrite(MockGv100, (u32, u16));
+        impl RegisterIo for LostWrite {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if (offset, nafll_request_ndiv(value)) == self.1 {
+                    self.1 = (0, 0);
+                    return Ok(());
+                }
+                self.0.write32(offset, value)
+            }
+        }
+        let hot = p0_targets(HOT_GPC_NDIV, u16::MAX);
+        for start in [BOOT_VOLT_MAX_GPC_NDIV, DEFAULT_P0_GPC_NDIV] {
+            for (base, last) in NAFLLS.into_iter().zip(hot) {
+                let mut gpu = LostWrite(MockGv100::new(BOOT0_GV100), (0, 0));
+                let P0BoostStatus::Boosted { mut saved, .. } =
+                    boost_gv100_p0(&mut gpu, start, |_| {})
+                else {
+                    panic!("expected boost");
+                };
+                gpu.0.regs.insert(THERM_TEMP_C, 82);
+                gpu.1 = (base + NAFLL_OFF_SW_FREQ_REQ, last);
+                let step = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+                assert_eq!(gpu.1, (0, 0), "{start} {base:#x}: no write was lost");
+                assert_eq!(step.is_none(), base == NAFLL_GPC, "{start} {base:#x}");
+                assert!(saved.fabric_pending, "{start} {base:#x}");
+                let left = requested(&mut gpu.0);
+                assert_ne!(left, hot.map(u32::from), "{start} {base:#x}");
+                assert_eq!(u32::from(saved.cur_gpc_ndiv), left[3], "{start} {base:#x}");
+                assert_eq!(rd(&mut gpu, VID0_PWM_1), vid_duty_for_ndiv(start));
+
+                let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+                assert_eq!(
+                    requested(&mut gpu.0),
+                    hot.map(u32::from),
+                    "{start} {base:#x}"
+                );
+                assert_eq!(
+                    (saved.cur_gpc_ndiv, saved.fabric_pending),
+                    (HOT_GPC_NDIV, false)
+                );
+                assert_eq!(rd(&mut gpu, VID0_PWM_1), vid_duty_for_ndiv(HOT_GPC_NDIV));
+            }
         }
     }
 
