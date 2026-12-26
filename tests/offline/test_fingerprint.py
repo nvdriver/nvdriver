@@ -73,7 +73,8 @@ class Fingerprint(unittest.TestCase):
         self.assertNotEqual(fp.fingerprint(LOG_UNITTEST), fp.fingerprint(other))
 
     def test_digits_in_test_names_are_significant(self):
-        for line in ("FAIL: test_v1 (m.C.test_v1)", "test gpu::test_v1 ... FAILED"):
+        for line in ("FAIL: test_v1 (m.C.test_v1)", "FAIL: test_v1 (m.C.test_v1) (i=1)",
+                     "test gpu::test_v1 ... FAILED"):
             with self.subTest(line=line):
                 self.assertNotEqual(fp.fingerprint(line), fp.fingerprint(line.replace("v1", "v2")))
 
@@ -101,7 +102,23 @@ class Fingerprint(unittest.TestCase):
         log = "error[E0425]: missing value in /private/build\nmake: *** [Makefile:84: check] Error 1"
         self.assertEqual(fp.error_lines(log), ["error[E0425]", "make: *** [Makefile:84: check] Error 1"])
         self.assertNotEqual(fp.fingerprint(log), fp.fingerprint(log.replace("E0425", "E0308")))
-        self.assertEqual(fp.fingerprint(log), fp.fingerprint(log.replace("missing value", "other text")))
+        self.assertNotEqual(fp.fingerprint(log), fp.fingerprint(log.replace("missing value", "other text")))
+        self.assertEqual(fp.fingerprint(log), fp.fingerprint(log.replace("/private/build", "/other/path")))
+        self.assertNotIn("missing value", fp.excerpt(log))
+        self.assertNotIn("/private/build", fp.title(log))
+        secret = log.replace("missing value", "token=firstsecret")
+        self.assertEqual(fp.fingerprint(secret), fp.fingerprint(secret.replace("firstsecret", "secondsecret")))
+
+    def test_unittest_fixture_headings_before_make(self):
+        for fixture, qualified in (("setUpClass", "__main__.C"), ("tearDownClass", "m.C"),
+                                   ("setUpModule", "m"), ("tearDownModule", "pkg.m")):
+            with self.subTest(fixture=fixture):
+                heading = f"ERROR: {fixture} ({qualified})"
+                log = heading + "\nmake: *** [Makefile:84: check] Error 1"
+                self.assertEqual(fp.error_lines(log)[0], heading)
+                self.assertIn(heading, fp.title(log))
+        self.assertEqual(fp.error_lines("cargo\tcheck\tERROR: not_a_test (password=secret)\n" + LOG_MAKE),
+                         fp.error_lines(LOG_MAKE))
 
     def test_make_excludes_extraheader_and_preserves_independent_step_errors(self):
         log = "cargo\tcheck\tFAIL: test_a (http.extraheader=private)\n" + LOG_MAKE

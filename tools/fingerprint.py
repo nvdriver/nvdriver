@@ -43,7 +43,9 @@ NOT_ERROR = re.compile(
 NAMED_TEST = re.compile(
     r"^(?:FAIL|ERROR): (?P<method>\w+) \((?:\w+\.)+(?P=method)\)(?= |$)"
     r"|^test (?P<cargo>[\w:]+) \.\.\. FAILED$")
-NAMED_FAILURE = re.compile(NAMED_TEST.pattern + r"|^error\[E\d+\]")
+NAMED_FAILURE = re.compile(NAMED_TEST.pattern
+                           + r"|^ERROR: (?:setUpClass|tearDownClass|setUpModule|tearDownModule) \(\w+(?:\.\w+)*\)(?= |$)"
+                           + r"|^error\[E\d+\]")
 MAKE_ERROR = re.compile(r"^make(\[\d+\])?: \*\*\* ")
 
 SECRETS = [
@@ -121,13 +123,14 @@ def error_lines(log: str, *, for_fingerprint: bool = False) -> list[str]:
             out.append(line)
         elif heading := NAMED_FAILURE.match(line):
             # Keep only identifiers, never the recipe's paths, arguments or message.
-            out.append(heading[0])
+            out.append(line if for_fingerprint and heading[0].startswith("error[") else heading[0])
     return sorted(out, key=lambda x: not NAMED_FAILURE.search(x))  # stable: log order within each group
 
 
 def fingerprint(log: str, jobs: list[str] | None = None) -> str:
     lines = error_lines(log, for_fingerprint=True) or [clean_line(x) for x in log.splitlines() if x.strip()][-10:]
-    norm = sorted({x if NAMED_FAILURE.fullmatch(x) else normalize(x) for x in lines})[:20]
+    norm = sorted({m[0] + normalize(sanitize(x[m.end():])) if (m := NAMED_FAILURE.match(x))
+                   else normalize(sanitize(x)) for x in lines})[:20]
     text = "\n".join(norm) + "|" + "|".join(sorted(jobs or []))
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
