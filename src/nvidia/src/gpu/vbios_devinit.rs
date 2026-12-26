@@ -813,15 +813,15 @@ pub fn pack_devinit_buffers(
 /// Exact `_nv000286rm` 0x54-byte `RM_FLCN_BL_DMEM_DESC` for PMU HS Devinit.
 pub fn build_pmu_bl_desc(packed: &PackedDevinit, code_dma: u64, data_dma: u64) -> [u8; 0x54] {
     let mut desc = [0u8; 0x54];
-    desc[0x20..0x24].copy_from_slice(&4u32.to_le_bytes());
-    desc[0x24..0x2c].copy_from_slice(&code_dma.to_le_bytes());
-    desc[0x2c..0x30].copy_from_slice(&packed.non_sec_code_off.to_le_bytes());
-    desc[0x30..0x34].copy_from_slice(&packed.non_sec_code_size.to_le_bytes());
-    desc[0x34..0x38].copy_from_slice(&packed.sec_code_off.to_le_bytes());
-    desc[0x38..0x3c].copy_from_slice(&packed.sec_code_size.to_le_bytes());
-    desc[0x3c..0x40].copy_from_slice(&0u32.to_le_bytes());
-    desc[0x40..0x48].copy_from_slice(&data_dma.to_le_bytes());
-    desc[0x48..0x4c].copy_from_slice(&packed.data_buf_size.to_le_bytes());
+    crate::le::idx::put_u32(&mut desc, 0x20, 4);
+    crate::le::idx::put_u64(&mut desc, 0x24, code_dma);
+    crate::le::idx::put_u32(&mut desc, 0x2c, packed.non_sec_code_off);
+    crate::le::idx::put_u32(&mut desc, 0x30, packed.non_sec_code_size);
+    crate::le::idx::put_u32(&mut desc, 0x34, packed.sec_code_off);
+    crate::le::idx::put_u32(&mut desc, 0x38, packed.sec_code_size);
+    crate::le::idx::put_u32(&mut desc, 0x3c, 0);
+    crate::le::idx::put_u64(&mut desc, 0x40, data_dma);
+    crate::le::idx::put_u32(&mut desc, 0x48, packed.data_buf_size);
     desc
 }
 
@@ -1091,8 +1091,8 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                     if oi + 8 > out.len() {
                         return Err(NvStatus(0x44));
                     }
-                    out[oi..oi + 4].copy_from_slice(&u32::from(b & 0xf).to_le_bytes());
-                    out[oi + 4..oi + 8].copy_from_slice(&u32::from(b >> 4).to_le_bytes());
+                    crate::le::idx::put_u32(out, oi, u32::from(b & 0xf));
+                    crate::le::idx::put_u32(out, oi + 4, u32::from(b >> 4));
                     oi += 8;
                     rem -= 2;
                 }
@@ -1107,7 +1107,7 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                                 return Err(NvStatus(0x44));
                             }
                             let v = (b as i8) as i32 as u32;
-                            out[oi..oi + 4].copy_from_slice(&v.to_le_bytes());
+                            crate::le::idx::put_u32(out, oi, v);
                             oi += 4;
                         }
                         b'b' => {
@@ -1116,7 +1116,7 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                             if oi + 4 > out.len() {
                                 return Err(NvStatus(0x44));
                             }
-                            out[oi..oi + 4].copy_from_slice(&u32::from(b).to_le_bytes());
+                            crate::le::idx::put_u32(out, oi, u32::from(b));
                             oi += 4;
                         }
                         b'w' => {
@@ -1125,8 +1125,8 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                             if oi + 4 > out.len() {
                                 return Err(NvStatus(0x44));
                             }
-                            let v = u32::from(u16::from_le_bytes([s[0], s[1]]));
-                            out[oi..oi + 4].copy_from_slice(&v.to_le_bytes());
+                            let v = u32::from(crate::le::idx::u16(s, 0));
+                            crate::le::idx::put_u32(out, oi, v);
                             oi += 4;
                         }
                         b't' => {
@@ -1137,7 +1137,7 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                             }
                             let v =
                                 u32::from(s[0]) | (u32::from(s[1]) << 8) | (u32::from(s[2]) << 16);
-                            out[oi..oi + 4].copy_from_slice(&v.to_le_bytes());
+                            crate::le::idx::put_u32(out, oi, v);
                             oi += 4;
                         }
                         b'd' => {
@@ -1146,7 +1146,7 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                             if oi + 4 > out.len() {
                                 return Err(NvStatus(0x44));
                             }
-                            out[oi..oi + 4].copy_from_slice(s);
+                            crate::le::idx::copy(&mut out[oi..oi + 4], s);
                             oi += 4;
                         }
                         b'q' => {
@@ -1155,7 +1155,7 @@ pub fn inforom_unpack_object(fmt: &[u8], packed: &[u8], out: &mut [u8]) -> Resul
                             if oi + 8 > out.len() {
                                 return Err(NvStatus(0x44));
                             }
-                            out[oi..oi + 8].copy_from_slice(s);
+                            crate::le::idx::copy(&mut out[oi..oi + 8], s);
                             oi += 8;
                         }
                         _ => unreachable!(),
