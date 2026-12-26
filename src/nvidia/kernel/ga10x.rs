@@ -4808,7 +4808,10 @@ impl Ga10xGpu {
             }
         };
         // SAFETY: `boot_rm` runs with a live GSP; no other reference to it is held across the call.
-        if unsafe { &mut *self.gsp }.sleep_register_heap(info.client, info.subdevice, KEPT, &mut request) != Ok(0) {
+        let kept = unsafe { &mut *self.gsp }.sleep_register_heap(info.client, info.subdevice, KEPT, &mut request);
+        if kept != Ok(0) {
+            let code = kept.map_or_else(|e| e as u64, u64::from);
+            ga10x_gsp::error(self.pci, b"sleep self-test: object not made, skipped (status or errno)\0", code, 0, 0, 0);
             // the reply may be what was lost
             let _ = self.rm_free(info.client, info.subdevice, KEPT);
             return Ok(());
