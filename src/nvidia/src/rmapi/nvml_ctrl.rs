@@ -2389,7 +2389,7 @@ pub fn thermal_system_execute_v2(temp_celsius: i32, params: &mut [u8]) -> NvStat
     }
     thermal_system_execute_v2_clear_executed(params);
     let mut ok_count = get(params, 16);
-    // stock divergence SD-238: return static sensor information as from a filled cache.
+    // stock divergence SD-238: static answers as from a filled cache, and the temperature that was read last.
     let mut left = false;
     for base in (0..count).map(|i| 24 + 44 * i) {
         let (at, answer) = match (get(params, base + 8), get(params, base + 12)) {

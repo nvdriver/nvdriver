@@ -4132,16 +4132,19 @@ a new entry starts at SD-26.
 
 ### SD-238: Native thermal execute v2 has partial opcode and cache coverage
 
-- **Stock:** 580.178.04 `_nv058657rm` (cache pass at `0x5ce640..0x5ce696` for the sensor range, followed by
-  `_nv058656rm` and `_nv059402rm`) uses the cache for sensor range, GPU provider type and provider index only
-  when earlier queries have filled it. The execution pass also handles instructions such as `0x530` and the
-  temperature simulation instructions `0x555`, `0x556` and `0x559`.
-- **nvdriver:** supplies the static range, provider type and provider index as from a filled cache and executes
+- **Stock:** 580.178.04 `_nv058657rm` answers seven instructions in a first pass (loop at `0x5ce2c0`). Sensor count
+  (`0x500`), target type (`0x101`), target index (`0x520`), provider type (`0x301`), provider index (`0x510`) and sensor
+  range (`0x540`) come from a cache, but only when earlier queries have filled it (`0x5ce568..0x5ce5d0`). The live
+  temperature (`0x1500`) comes from the data page shared with userspace, when the cache knows the sensor's target type
+  and the page has a reading (`0x5ce2e8..0x5ce475`). The execution pass (`_nv058656rm`, `_nv059402rm`) runs the rest.
+  It also handles instructions such as `0x530` and the temperature simulation instructions `0x555`, `0x556` and `0x559`.
+- **nvdriver:** answers the same seven in its first pass, for its one GPU sensor and without earlier queries: the six
+  static ones as from a filled cache, and the temperature from the driver's last reading, if it has one. It executes
   unimplemented instructions with `INVALID_ARGUMENT`, like unknown instructions.
 - **Why:** the native handler covers the single GPU sensor used by thermal settings. It has no provider cache lifecycle
   or temperature simulation implementation.
 - **Stock's likely reason:** guess: the same interface serves dynamic providers and clients that request simulation.
-- **Suspect it when:** a caller puts a static sensor query after a failing instruction on a cold cache, or requests an
-  unimplemented instruction and sees `INVALID_ARGUMENT`.
+- **Suspect it when:** a caller puts one of the seven after a failing instruction on a cold cache and gets an answer, or
+  requests an unimplemented instruction and sees `INVALID_ARGUMENT`.
 - **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`thermal_system_execute_v2`).
 - **Status:** open.
