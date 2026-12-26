@@ -2251,6 +2251,45 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// The GPU and the root page directory of the target space, `(0, 0)` for the GPU's shared default
+    /// root.
+    ///
+    /// P0-3: on a pre-GSP GPU an explicit native space (`native_default_root`) gets its own root page
+    /// directory in VRAM instead of sharing the GPU default root, so two clients cannot collide at
+    /// the same VA (0x51 NO_MEMORY in the shared default root). The caller resolves the root before
+    /// any VA accounting, so records key `(gpu, root)` per space.
+    #[inline(never)]
+    fn space_root_for_map(
+        &self,
+        engine: &mut dyn Engine,
+        client: u32,
+        va_space_handle: u32,
+        dev_handle: u32,
+        dma: u32,
+        space_id: u64,
+    ) -> Result<(u32, u64), NvStatus> {
+        let (dir_gpu, root) = match self.classes.resolve_space_page_dir_checked_with_gpu(
+            client,
+            va_space_handle,
+            dev_handle,
+            dma,
+        )? {
+            Some((_, dir)) if dir.sysmem => return Err(status::NOT_SUPPORTED),
+            Some((dir_gpu, dir)) => (dir_gpu, dir.address),
+            None => (0, 0),
+        };
+        let space = self.classes.space(client, va_space_handle);
+        if root != 0 || va_space_handle == 0 || !space.is_some_and(|s| s.native_default_root) {
+            return Ok((dir_gpu, root));
+        }
+        let entry = self.classes.find(client, va_space_handle);
+        let gpu = entry
+            .or_else(|| self.classes.ancestor_device(client, va_space_handle))
+            .map_or(0, |entry| entry.gpu_id);
+        let root = engine.native_space_pdb(gpu, space_id);
+        root.map(|root| (gpu, root)).ok_or(status::NO_MEMORY)
+    }
+
     /// Upper VA limit of the target space: an explicit space keeps its geometry, a device
     /// default space its `VASPACE_SIZE` limit, otherwise the architecture VA limit.
     #[inline(never)]
@@ -2447,6 +2486,45 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         }
     }
 
+    /// Whether the address range of `plan` stays inside the ranged virtual object, the space and the
+    /// architecture limit, and with GSP-RM out of the ranges it keeps for itself.
+    #[inline(never)]
+    fn mapped_va_in_bounds(
+        &self,
+        plan: &DmaMapExecPlan,
+        va_space_handle: u32,
+        virt_range: Option<memory::Extent>,
+        space_limit: u64,
+    ) -> bool {
+        let va = plan.va_aligned;
+        if plan.map_len_aligned == 0 {
+            return va < crate::mmu::v2_map::VA_LIMIT && va <= space_limit;
+        }
+        let Some(end) = va.checked_add(plan.map_len_aligned) else {
+            return false;
+        };
+        let last = end - 1;
+        if virt_range.is_some_and(|range| va < range.base || last > range.last)
+            || end > crate::mmu::v2_map::VA_LIMIT
+            || last > space_limit
+        {
+            return false;
+        }
+        let facts = self.gpus.facts(plan.gpu);
+        if !facts.is_some_and(|f| f.is_gsp_rm() || f.uses_gsp_rm()) {
+            return true;
+        }
+        if virt_range.is_none() && va <= 0x1_1fff_ffff && last >= 0x1_0000_0000 {
+            return false;
+        }
+        let externally_owned = va_space_handle != 0
+            && self
+                .classes
+                .space(plan.client, va_space_handle)
+                .is_some_and(|s| s.externally_owned);
+        externally_owned || va > 0x0000_00ff_ffff_ffff || last < 0x0000_00f0_0000_0000
+    }
+
     /// `NV_ESC_RM_MAP_MEMORY_DMA` (`_nv000659rm`, NVOS46_PARAMETERS, 64 bytes, [`nvos46`]).
     fn map_memory_dma(
         &mut self,
@@ -2518,42 +2596,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         let space_id = self
             .classes
             .resolve_space_id(client, va_space_handle, dev_handle, dma);
-        let (mut space_dir_gpu, mut space_pdb) = match self
-            .classes
-            .resolve_space_page_dir_checked_with_gpu(client, va_space_handle, dev_handle, dma)
-        {
-            Ok(Some((_, dir))) if dir.sysmem => return status::NOT_SUPPORTED,
-            Ok(Some((dir_gpu, dir))) => (dir_gpu, dir.address),
-            Ok(None) => (0, 0),
+        let (space_dir_gpu, space_pdb) = match self.space_root_for_map(
+            engine,
+            client,
+            va_space_handle,
+            dev_handle,
+            dma,
+            space_id,
+        ) {
+            Ok(root) => root,
             Err(st) => return st,
         };
-        // P0-3: on a pre-GSP GPU an explicit native space (`native_default_root`) gets its own
-        // root page directory in VRAM instead of sharing the GPU default root, so two clients
-        // cannot collide at the same VA (0x51 NO_MEMORY in the shared default root). This runs
-        // before any VA accounting so records key `(gpu, space_pdb)` per space.
-        if space_pdb == 0
-            && va_space_handle != 0
-            && self
-                .classes
-                .space(client, va_space_handle)
-                .is_some_and(|s| s.native_default_root)
-        {
-            let space_gpu = self
-                .classes
-                .find(client, va_space_handle)
-                .map(|e| e.gpu_id)
-                .or_else(|| {
-                    self.classes
-                        .ancestor_device(client, va_space_handle)
-                        .map(|d| d.gpu_id)
-                })
-                .unwrap_or(0);
-            let Some(pdb) = engine.native_space_pdb(space_gpu, space_id) else {
-                return status::NO_MEMORY;
-            };
-            space_dir_gpu = space_gpu;
-            space_pdb = pdb;
-        }
         let (mem_h, ctx_off) = self.classes.resolve_memory_with_offset(client, handle);
         let Some(eff_offset) = mem_offset.checked_add(ctx_off) else {
             return status::INVALID_ARGUMENT;
@@ -2648,10 +2701,6 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let map_len_for_va = map_len_aligned.max(0x1000);
         let space_limit = self.space_limit_for_map(client, va_space_handle, dev_handle, dma);
-        let is_gsp = self
-            .gpus
-            .facts(gpu)
-            .is_some_and(|f| f.is_gsp_rm() || f.uses_gsp_rm());
         if Self::fixed_va_out_of_bounds(
             fixed_va,
             map_len_aligned,
@@ -2713,112 +2762,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         ) else {
             return status::NO_MEMORY;
         };
-        let rollback_va_table = |this: &mut Self| {
-            if let Some((slot, prev)) = dma_va_slot {
-                this.classes.memory.rollback_dma_va(slot, prev);
-            }
-        };
-        if let Some(range) = virt_range {
-            if map_len_aligned != 0 {
-                let Some(va_end) = va_aligned.checked_add(map_len_aligned - 1) else {
-                    rollback_va_table(self);
-                    return status::INVALID_ARGUMENT;
-                };
-                if va_aligned < range.base || va_end > range.last {
-                    rollback_va_table(self);
-                    return status::INVALID_ARGUMENT;
-                }
-            }
-        }
-        if map_len_aligned != 0 {
-            let Some(va_end) = va_aligned.checked_add(map_len_aligned) else {
-                rollback_va_table(self);
-                return status::INVALID_ARGUMENT;
-            };
-            if va_end > crate::mmu::v2_map::VA_LIMIT || va_end.saturating_sub(1) > space_limit {
-                rollback_va_table(self);
-                return status::INVALID_ARGUMENT;
-            }
-        } else if va_aligned >= crate::mmu::v2_map::VA_LIMIT || va_aligned > space_limit {
-            rollback_va_table(self);
-            return status::INVALID_ARGUMENT;
-        }
-        let Some(out_va) = va_aligned.checked_add(pte_adjust) else {
-            rollback_va_table(self);
-            return status::INVALID_ARGUMENT;
-        };
-        if map_len_aligned != 0 && is_gsp {
-            let va_end_incl = va_aligned.saturating_add(map_len_aligned - 1);
-            if virt_range.is_none() && va_aligned <= 0x1_1fff_ffff && va_end_incl >= 0x1_0000_0000 {
-                rollback_va_table(self);
-                return status::INVALID_ARGUMENT;
-            }
-            let externally_owned = va_space_handle != 0
-                && self
-                    .classes
-                    .space(client, va_space_handle)
-                    .is_some_and(|s| s.externally_owned);
-            if !externally_owned
-                && va_aligned <= 0x0000_00ff_ffff_ffff
-                && va_end_incl >= 0x0000_00f0_0000_0000
-            {
-                rollback_va_table(self);
-                return status::INVALID_ARGUMENT;
-            }
-        }
         let turing_plus = self
             .gpus
             .facts_mut(gpu)
             .is_some_and(|f| !f.is_gv100() && f.arch()[0] >= 0x160);
-        // Checked before the VA reservation and the engine call: an empty backing (a compute
-        // object's MMIO page) only ever maps as its own SMSKED_MESSAGE kind.
-        if let Backing::Video { pte_kind, .. } = backing
-            && memory::backing_is_empty(backing)
-            && !memory::empty_backing_kind_ok(
-                turing_plus,
-                flags,
-                kind_override,
-                pte_kind,
-                virt_kind,
-            )
-        {
-            rollback_va_table(self);
-            return status::INVALID_ARGUMENT;
-        }
-        if map_len_aligned != 0 {
-            self.retry_overlapping_pending_dma_cleanups(
-                os,
-                engine,
-                client,
-                dma,
-                gpu,
-                space_pdb,
-                space_id,
-                va_aligned,
-                map_len_aligned,
-            );
-            if let Err(st) = self.classes.reserve_dma_map(
-                client,
-                dma,
-                handle,
-                gpu,
-                space_pdb,
-                space_id,
-                va_aligned,
-                map_len_aligned,
-            ) {
-                rollback_va_table(self);
-                return st;
-            }
-            // A zero-byte backing (a compute object's MMIO page) holds no memory to pin.
-            if !memory::backing_is_empty(backing)
-                && !self.classes.memory.pin_export(phys_gpu, backing)
-            {
-                self.classes.cancel_dma_map(client, dma, va_aligned);
-                rollback_va_table(self);
-                return status::INSUFFICIENT_RESOURCES;
-            }
-        }
         let plan = DmaMapExecPlan {
             client,
             dma,
@@ -2829,7 +2776,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             space_pdb,
             space_id,
             va_aligned,
-            out_va,
+            // Only used once `va_aligned` has passed the check of its limit, so it cannot wrap.
+            out_va: va_aligned.wrapping_add(pte_adjust),
             mem_off_aligned,
             map_len,
             map_len_aligned,
@@ -2842,7 +2790,101 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             mem,
             dma_va_slot,
         };
-        self.finish_map_memory_dma(os, engine, top, &plan)
+        self.reserve_and_map_dma(
+            os,
+            engine,
+            top,
+            &plan,
+            va_space_handle,
+            virt_range,
+            space_limit,
+        )
+    }
+
+    /// The second half of [`Self::map_memory_dma`]: reserves what `plan` describes and maps it. A
+    /// refusal gives the address back.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn reserve_and_map_dma(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        top: &mut [u8],
+        plan: &DmaMapExecPlan,
+        va_space_handle: u32,
+        virt_range: Option<memory::Extent>,
+        space_limit: u64,
+    ) -> NvStatus {
+        let reserved = if self.mapped_va_in_bounds(plan, va_space_handle, virt_range, space_limit) {
+            self.reserve_dma_plan(os, engine, plan)
+        } else {
+            Err(status::INVALID_ARGUMENT)
+        };
+        if let Err(st) = reserved {
+            if let Some((slot, prev)) = plan.dma_va_slot {
+                self.classes.memory.rollback_dma_va(slot, prev);
+            }
+            return st;
+        }
+        self.finish_map_memory_dma(os, engine, top, plan)
+    }
+
+    /// Reserves the DMA map of `plan` and pins its memory.
+    #[inline(never)]
+    fn reserve_dma_plan(
+        &mut self,
+        os: &mut dyn OsMemory,
+        engine: &mut dyn Engine,
+        plan: &DmaMapExecPlan,
+    ) -> Result<(), NvStatus> {
+        let backing = plan.mem.backing;
+        // Checked before the VA reservation and the engine call: an empty backing (a compute
+        // object's MMIO page) only ever maps as its own SMSKED_MESSAGE kind.
+        if let Backing::Video { pte_kind, .. } = backing
+            && memory::backing_is_empty(backing)
+            && !memory::empty_backing_kind_ok(
+                plan.turing_plus,
+                plan.flags,
+                plan.kind_override,
+                pte_kind,
+                plan.virt_kind,
+            )
+        {
+            return Err(status::INVALID_ARGUMENT);
+        }
+        if plan.map_len_aligned == 0 {
+            return Ok(());
+        }
+        self.retry_overlapping_pending_dma_cleanups(
+            os,
+            engine,
+            plan.client,
+            plan.dma,
+            plan.gpu,
+            plan.space_pdb,
+            plan.space_id,
+            plan.va_aligned,
+            plan.map_len_aligned,
+        );
+        self.classes.reserve_dma_map(
+            plan.client,
+            plan.dma,
+            plan.handle,
+            plan.gpu,
+            plan.space_pdb,
+            plan.space_id,
+            plan.va_aligned,
+            plan.map_len_aligned,
+        )?;
+        // A zero-byte backing (a compute object's MMIO page) holds no memory to pin.
+        if !memory::backing_is_empty(backing)
+            && !self.classes.memory.pin_export(plan.phys_gpu, backing)
+        {
+            self.classes
+                .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        Ok(())
     }
 
     /// The stand-in memory object that lets `NV_ESC_RM_MAP_MEMORY_DMA` map a compute object
