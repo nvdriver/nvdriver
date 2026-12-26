@@ -3631,7 +3631,6 @@ fn parse_volt_config_handles_existing_fixture_shapes_and_masked_950mv() {
     vf_rom[0x500..0x504].copy_from_slice(&[0x10, 4, 24, 2]);
     VoltDevSpec {
         raw_op: 1,
-        max_uv: 950_000,
         ..VoltDevSpec::DEFAULT
     }
     .write(&mut vf_rom[0x504..0x504 + 24]);
@@ -3653,24 +3652,19 @@ fn parse_volt_config_handles_existing_fixture_shapes_and_masked_950mv() {
     );
     vf_rom[0x80..0x84].copy_from_slice(&0x600u32.to_le_bytes());
     vf_rom[0x600..0x605].copy_from_slice(&[0x10, 4, 25, 1, 0x07]);
+    vf_rom[0x504 + 11] = 5;
     let vb = Vbios::new(&vf_rom, 0, vf_rom.len() as u32, 0).unwrap();
-    let prof = extract_vbios_vf_profile(&vb).unwrap();
+    assert!(vbios_volt_bounds(&vb).is_none());
     let eq_idx = GROUPS.iter().position(|g| g.class == 0x26).unwrap();
     let mut eq = [0u8; 0x30];
-    let ok = emit(&vb, eq_idx, &mut |o, b| {
-        if let Some(slot) = eq.get_mut(o as usize) {
-            *slot = b;
-        }
-    });
-    assert_eq!((prof.volt_min_uv, prof.volt_max_uv), (650_000, 950_000));
-    assert_eq!((ok, crate::le::u32(&eq, 0x2c)), (Some(()), 950_000));
-    vf_rom[0x504 + 11] = 5;
-    let bad = Vbios::new(&vf_rom, 0, vf_rom.len() as u32, 0).unwrap();
-    assert!(extract_vbios_vf_profile(&bad).is_none());
-    assert_eq!(emit(&bad, eq_idx, &mut |_, _| {}), None);
-    vf_rom[0x604] = 0x06;
-    let ind = Vbios::new(&vf_rom, 0, vf_rom.len() as u32, 0).unwrap();
-    assert_eq!(emit(&ind, eq_idx, &mut |_, _| {}), Some(()));
+    let ok = emit(&vb, eq_idx, &mut |o, b| eq[o as usize] = b);
+    assert_eq!(
+        (ok, crate::le::u32(&eq, 0x2c)),
+        (Some(()), VoltDevSpec::DEFAULT.max_uv)
+    );
+    vf_rom[14] = 0x6c;
+    let short = Vbios::new(&vf_rom, 0, vf_rom.len() as u32, 0).unwrap();
+    assert!(vbios_volt_bounds(&short).is_none());
 }
 
 #[test]

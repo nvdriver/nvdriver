@@ -825,7 +825,7 @@ impl<'a, 'b> PmuIo<'a, 'b> {
         rpc: &'b RefCell<[u8; pmu_volt::RPC_SIZE_VOLT_SET_VOLTAGE]>,
         command_bytes: u16,
     ) -> Self {
-        state.vbios_volt_bounds.replace(gv100_pmu_tables::vbios_volt_bounds(None));
+        state.vbios_volt_bounds.replace(Some((pmu_volt::MIN_SAFE_VOLT_UV, pmu_volt::MAX_SAFE_VOLT_UV)));
         let mut io = Self {
             state,
             parts: Parts { notes: Notes },
@@ -5647,7 +5647,7 @@ fn startup_and_reload_use_the_board_limit_without_clock_tables() {
     ] {
         rom[0xac..0xb0].copy_from_slice(&pointer.to_le_bytes()); (rom[0x180], rom[0x182], rom[0x18f]) = (version, size, op); rom[0x190..0x194].copy_from_slice(&(limit | (1 << 24)).to_le_bytes());
         runtime_case(800_000, |io| {
-            let vb = gv100_pmu_tables::Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap(); let (vf, bounds) = (gv100_pmu_tables::extract_vbios_vf_profile(&vb), gv100_pmu_tables::vbios_volt_bounds(Some(&vb)));
+            let vb = gv100_pmu_tables::Vbios::new(&rom, 0, rom.len() as u32, 0).unwrap(); let (vf, bounds) = (gv100_pmu_tables::extract_vbios_vf_profile(&vb), gv100_pmu_tables::vbios_volt_bounds(&vb));
             assert!(vf.is_none()); io.state.vbios_volt_bounds.replace(bounds); io.state.pmu_vbios.replace(Some(PmuVbios(rom.clone())));
             let target = compute_startup_gpc_and_volt(0, vf, 850_000, true, 172, bounds).1; let start = runtime_pmu_volt_init_and_scale(io, target, None);
             assert_eq!((target, start.loaded, io.set_rpcs.last().copied().unwrap_or(0)), (want, want != 0, want));
@@ -5660,6 +5660,7 @@ fn startup_and_reload_use_the_board_limit_without_clock_tables() {
     for (saved, live, lo, debt, target, ok) in [
         (700_000, 700_000, 650_000, None, 750_000, true), (700_000, 700_000, 700_000, None, 750_000, true), (700_000, 700_000, 718_750, None, 750_000, false),
         (718_750, 718_750, 718_750, None, 750_000, true), (700_000, 718_750, 718_750, None, 750_000, false), (712_500, 718_750, 718_750, None, 750_000, false),
+        (718_750, 712_500, 718_750, None, 750_000, false),
         (718_750, 750_000, 718_750, Some((750_000, 700_000)), 800_000, false), (700_000, 750_000, 718_750, Some((750_000, 725_000)), 800_000, true),
     ] {
         runtime_case(saved, |io| {

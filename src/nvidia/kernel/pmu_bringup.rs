@@ -725,7 +725,7 @@ impl Persist {
                 (&raw mut (*place).power_floor_logged).write(false);
                 (&raw mut (*place).memory_power_limit).write(Default::default());
                 (&raw mut (*place).pmu_vbios).write(None);
-                (&raw mut (*place).vbios_volt_bounds).write(gv100_pmu_tables::vbios_volt_bounds(None));
+                (&raw mut (*place).vbios_volt_bounds).write(None);
                 (&raw mut (*place).fan_channel_row).write(None);
                 (&raw mut (*place).therm_loaded).write(false);
                 (&raw mut (*place).volt_groups_loaded).write(None);
@@ -2309,7 +2309,10 @@ fn capture_pmu_vbios_if_stopped(io: &mut PmuIo<'_, '_>) {
             }
         }
         *field!(io, pmu_vbios) = captured.ok();
-        *field!(io, vbios_volt_bounds) = gv100_pmu_tables::vbios_volt_bounds(field!(io, pmu_vbios).as_ref().and_then(PmuVbios::tables).as_ref());
+        *field!(io, vbios_volt_bounds) = field!(io, pmu_vbios)
+            .as_ref()
+            .and_then(PmuVbios::tables)
+            .and_then(|vb| gv100_pmu_tables::vbios_volt_bounds(&vb));
     }
 }
 
@@ -9263,7 +9266,7 @@ fn runtime_pmu_volt_init_and_scale(
     // 2) Query current boot rail 0 (LOGIC) voltage (`_nv060955rm`, unit=0x0e, func=4)
     //    only when VOLT_LOAD succeeded so a failed setup never risks timing out a GET and
     //    poisoning the shared FBQ transport. Require a verified baseline inside
-    //    `[MIN_SAFE_VOLT_UV, MAX_SAFE_VOLT_UV]` before issuing any `VOLT_SET_VOLTAGE` RPC
+    //    the session's voltage limits before issuing any `VOLT_SET_VOLTAGE` RPC
     //    so the saved rollback target always has a supported inverse.
     let (get_st, boot_rail, measured_boot_uv) = if volt_loaded {
         let (st, rail_res) = runtime_pmu_volt_sample_verified_status(io, gpu_id, None, &mut 0);
