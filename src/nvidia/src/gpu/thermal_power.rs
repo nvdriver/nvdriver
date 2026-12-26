@@ -491,16 +491,16 @@ impl PowerPolicyState {
             return Err(pmgr_status::NV_ERR_NOT_SUPPORTED);
         }
         *out = [0u8; 0x38];
-        out[0..4].copy_from_slice(&self.policy_mask.to_le_bytes());
+        crate::le::idx::put_u32(out, 0, self.policy_mask);
         let mut i = 0usize;
         while i < 10 {
             let off = 4 + i * 4;
-            out[off..off + 4].copy_from_slice(&self.limit_words[i].to_le_bytes());
+            crate::le::idx::put_u32(out, off, self.limit_words[i]);
             i += 1;
         }
         out[0x2c] = self.policy_type;
         out[0x31] = self.target_flag;
-        out[0x34..0x38].copy_from_slice(&self.limit_mw.to_le_bytes());
+        crate::le::idx::put_u32(out, 0x34, self.limit_mw);
         Ok(())
     }
 
@@ -511,15 +511,14 @@ impl PowerPolicyState {
         }
         let policy_type = inp[0x2c];
         let target_flag = inp[0x31];
-        let limit_mw = u32::from_le_bytes([inp[0x34], inp[0x35], inp[0x36], inp[0x37]]);
+        let limit_mw = crate::le::idx::u32(inp, 0x34);
         let rpc = PmuRpcPacket::encode_pwr_policy(policy_type, target_flag, limit_mw)?;
 
-        self.policy_mask = u32::from_le_bytes([inp[0], inp[1], inp[2], inp[3]]);
+        self.policy_mask = crate::le::idx::u32(inp, 0);
         let mut i = 0usize;
         while i < 10 {
             let off = 4 + i * 4;
-            self.limit_words[i] =
-                u32::from_le_bytes([inp[off], inp[off + 1], inp[off + 2], inp[off + 3]]);
+            self.limit_words[i] = crate::le::idx::u32(inp, off);
             i += 1;
         }
         self.policy_type = policy_type;

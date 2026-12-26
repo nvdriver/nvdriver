@@ -66,7 +66,7 @@ impl<'a> Encoder<'a> {
 
     fn put(&mut self, word_index: u64, value: u64) {
         let at = (word_index * 8) as usize;
-        self.buf[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        crate::le::idx::put_u64(self.buf, at, value);
     }
 
     /// Copies `bytes` to word `word_index` onward and zero-fills the rest of `words` words.
@@ -147,7 +147,7 @@ impl<'a> Encoder<'a> {
             self.put(self.index, instruction(OPCODE_ARRAY32, index, key, n));
             let at = ((self.index + 1) * 8) as usize;
             for (i, &v) in values.iter().enumerate() {
-                self.buf[at + i * 4..at + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+                crate::le::idx::put_u32(self.buf, at + i * 4, v);
             }
             for b in &mut self.buf[at + values.len() * 4..at + (words * 8) as usize] {
                 *b = 0;
@@ -226,10 +226,7 @@ pub enum DecodeError {
 }
 
 fn word(kv: &[u8], i: u64) -> u64 {
-    let at = (i * 8) as usize;
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&kv[at..at + 8]);
-    u64::from_le_bytes(b)
+    crate::le::idx::u64(kv, (i * 8) as usize)
 }
 
 /// `nvkvDecode(keyHandler, pKV, maxKVCount, ctx)`: `max_words` is clamped to the buffer; `handler` returns
@@ -269,9 +266,7 @@ pub fn decode<'a>(
                 let base = (i * 8) as usize;
                 for v in 0..count {
                     let at = base + (v * 4) as usize;
-                    let mut b = [0u8; 4];
-                    b.copy_from_slice(&kv[at..at + 4]);
-                    if !handler(call(key + v, Value::U32(u32::from_le_bytes(b)))) {
+                    if !handler(call(key + v, Value::U32(crate::le::idx::u32(kv, at)))) {
                         return Ok(());
                     }
                 }
