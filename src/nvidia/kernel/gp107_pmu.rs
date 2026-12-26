@@ -30,6 +30,8 @@ use super::{
 use crate::{clock::LinuxClock, gpu::LockedGpuRegisters};
 
 const DEADLINE_NS: u64 = 2_000_000_000;
+/// How long a wait looks again after a few microseconds before it goes over to scheduler ticks.
+const CLOSE_WATCH_NS: u64 = 3_000_000;
 const INVALID_STATE: NvStatus = NvStatus(0x40);
 const IO_ERROR: NvStatus = NvStatus(0xffff);
 const BOOT_VECTOR: u32 = 0x5e00;
@@ -221,6 +223,20 @@ unsafe extern "C" {
     fn nv_rs_idle_pcie_gen() -> bool;
     fn nv_rs_pci_gpu_id(pci: *mut c_void) -> u32;
     fn nv_rs_os_busy_us(microseconds: u32);
+}
+
+/// Gives up the CPU between two looks at what the PMU or the voltage regulator is doing. That is mostly over within a few
+/// hundred microseconds, and every RM call waits meanwhile, so the first looks follow each other closely.
+fn rest_between_looks(waited_ns: u64) {
+    // SAFETY: the waits of this file belong to opening the GPU, to its runtime worker and to its teardown. All of them are
+    // in a context that may sleep, and neither function takes a pointer.
+    unsafe {
+        if waited_ns < CLOSE_WATCH_NS {
+            nv_rs_os_sleep_us(20);
+        } else {
+            nv_rs_os_schedule_tick();
+        }
+    }
 }
 
 /// `(note, register)` pairs of the error-only MCLK restore fault snapshot.
@@ -1850,11 +1866,7 @@ impl BoardGroups {
                     Err(status) => Err(status),
                 };
             }
-            // SAFETY: `verify_fll` runs from the PMU runtime service in
-            // sleepable process/kthread context, never from an IRQ or atomic
-            // section; `nv_rs_os_schedule_tick` only yields the current task
-            // for one tick.
-            unsafe { nv_rs_os_schedule_tick() };
+            rest_between_looks(io.clock.monotonic_ns().wrapping_sub(start));
         }
     }
 
@@ -1999,10 +2011,7 @@ impl BoardGroups {
             if io.clock.monotonic_ns().wrapping_sub(start) >= DEADLINE_NS {
                 return Err(pmu_ls_start::TIMEOUT);
             }
-            // SAFETY: the voltage wait runs from the PMU runtime service in
-            // sleepable process/kthread context, never from an IRQ or atomic
-            // section; `nv_rs_os_schedule_tick` yields one tick.
-            unsafe { nv_rs_os_schedule_tick() };
+            rest_between_looks(io.clock.monotonic_ns().wrapping_sub(start));
         }
     }
 
@@ -2039,34 +2048,43 @@ impl BoardGroups {
         Self::read_clock_curve_ex(io, transport, surface, true)
     }
 
+    /// Lets the PMU work out the voltage and frequency of every clock point and reads the results into `surface`.
+    ///
+    /// The surface has room for 2,048 points, of which a board uses about a hundred, and every word passes through the
+    /// register window on its own. So all of it is written only the `first` time, and only the results are read back.
+    /// Copying everything took 55 ms, once a second, and every RM call waited for that.
     fn read_clock_curve_ex(
         io: &mut PmuIo<'_, '_>, transport: &mut pmu_fbq::Transport, surface: &mut [u8],
-        verbose: bool,
+        first: bool,
     ) -> Result<(), NvStatus> {
+        use gp107_clock_points::HEADER_BYTES;
         use pmu_fbq::{Io, Queue};
         const OFFSET: u32 = 0x0b8c50;
         let count = u16::from_le_bytes([surface[4], surface[5]]);
         if count == 0 {
             return Err(INVALID_STATE);
         }
-        io.surface_write(OFFSET, surface)?;
+        let written = if first { surface.len() } else { HEADER_BYTES };
+        io.surface_write(OFFSET, &surface[..written])?;
         // _nv012207rm selects copy-out for the separate class 05 status
         // surface. The request header carries the SET group's object mask.
         let mut request = pmu_volt::build_volt_boardobjgrp_set_rpc(5);
         request[1] = 0x0d;
         request[0x11] = 1;
         let status = transport.execute_with_scratch(io, Queue::Low, &mut request, 0x110)?;
-        if verbose || status != NvStatus::OK {
+        if first || status != NvStatus::OK {
             io.note(0x4c47_019a, status.0);
         }
         if status != NvStatus::OK {
             return Err(status);
         }
-        io.surface_read(OFFSET, surface)?;
+        io.surface_read(OFFSET, &mut surface[..HEADER_BYTES])?;
         for index in 0..usize::from(count) {
+            let result = gp107_clock_points::result_range(index).ok_or(INVALID_STATE)?;
+            io.surface_read(OFFSET + result.start as u32, &mut surface[result])?;
             gp107_clock_points::evaluated_point(surface, index)?;
         }
-        if verbose {
+        if first {
             io.note(0x4c47_019b, u32::from(count));
             let first = gp107_clock_points::evaluated_point(surface, 0)?;
             io.note(0x4c47_019d, u32::from(first.frequency_mhz));
@@ -2586,7 +2604,9 @@ impl Session {
             );
             return Err(status);
         }
-        io.surface_read(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_OFFSET, status_buf.bytes_mut())?;
+        // Five times a second, so only as far as the result is looked at: see `read_clock_curve_ex`.
+        let results = &mut status_buf.bytes_mut()[..gp10x_boost3::PMGR_PWR_CHANNEL_RESULT_BYTES];
+        io.surface_read(gp10x_boost3::PMGR_PWR_CHANNEL_STATUS_OFFSET, results)?;
         Ok(gp10x_boost3::parse_pmgr_channel_status_mw(ina, status_buf.bytes()))
     }
 
@@ -7932,7 +7952,7 @@ impl pmu_fbq::Io for PmuIo<'_, '_> {
     fn timeout_check(&mut self, started: &mut u64, line: u32) -> Result<NvStatus, NvStatus> {
         let status = self.timeout(*started)?;
         if line == pmu_fbq::REPLY_CHECK_LINE && status == NvStatus::OK {
-            unsafe { nv_rs_os_schedule_tick() };
+            rest_between_looks(self.clock.monotonic_ns().wrapping_sub(*started));
         }
         Ok(status)
     }

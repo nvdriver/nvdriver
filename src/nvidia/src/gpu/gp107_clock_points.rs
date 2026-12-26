@@ -7,11 +7,14 @@ use super::{
 };
 use nv_rs_abi::NvStatus;
 
-const HEADER_BYTES: usize = 0x110;
+/// The start of both groups, with the mask of the points that exist.
+pub const HEADER_BYTES: usize = 0x110;
 pub(super) const VF_POINT_CAPACITY: usize = 2048;
 const RECORD_BYTES: usize = 0x20;
 pub const GROUP_BYTES: usize = HEADER_BYTES + VF_POINT_CAPACITY * RECORD_BYTES;
 const STATUS_RECORD_BYTES: usize = 0xa0;
+/// The start of a status record, as far as [`evaluated_point`] looks at it.
+const RESULT_BYTES: usize = 0x14;
 pub const STATUS_BYTES: usize = HEADER_BYTES + VF_POINT_CAPACITY * STATUS_RECORD_BYTES;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,6 +103,12 @@ pub fn serialize_status(request: &[u8], out: &mut [u8]) -> Result<(), NvStatus> 
     Ok(())
 }
 
+/// Where the status surface holds the result of point `index`.
+pub fn result_range(index: usize) -> Option<core::ops::Range<usize>> {
+    let start = HEADER_BYTES + index * STATUS_RECORD_BYTES;
+    (index < VF_POINT_CAPACITY).then_some(start..start + RESULT_BYTES)
+}
+
 /// Read an enabled point from the separate PMU status surface.
 pub fn evaluated_point(status: &[u8], index: usize) -> Result<VfPair, NvStatus> {
     if status.len() != STATUS_BYTES
@@ -111,8 +120,7 @@ pub fn evaluated_point(status: &[u8], index: usize) -> Result<VfPair, NvStatus> 
     if status[8 + index / 8] & (1 << (index % 8)) == 0 {
         return Err(NvStatus::INVALID_ARGUMENT);
     }
-    let start = HEADER_BYTES + index * STATUS_RECORD_BYTES;
-    let row = &status[start..start + STATUS_RECORD_BYTES];
+    let row = &status[result_range(index).ok_or(NvStatus::INVALID_ARGUMENT)?];
     // Both Pascal VF point types return the same pair (Falcon 0x2ada7).
     if !matches!(row[0], 2 | 3) {
         return Err(NvStatus::INVALID_ARGUMENT);
@@ -133,6 +141,44 @@ mod tests {
     extern crate std;
 
     use super::*;
+
+    #[test]
+    fn a_point_is_complete_with_the_header_and_its_result() {
+        let (mut full, mut part) = (std::vec![0u8; STATUS_BYTES], std::vec![0u8; STATUS_BYTES]);
+        full[..3].copy_from_slice(&[5, 0xff, 5]);
+        full[4..6].copy_from_slice(&3u16.to_le_bytes());
+        full[8] = 0b101;
+        for (index, frequency_mhz, voltage_uv) in
+            [(0usize, 607u16, 450_000u32), (2, 1911, 1_043_000)]
+        {
+            let row =
+                &mut full[HEADER_BYTES + index * STATUS_RECORD_BYTES..][..STATUS_RECORD_BYTES];
+            row.fill(0xee);
+            row[0] = 3;
+            row[12..14].copy_from_slice(&frequency_mhz.to_le_bytes());
+            row[16..20].copy_from_slice(&voltage_uv.to_le_bytes());
+        }
+        part[..HEADER_BYTES].copy_from_slice(&full[..HEADER_BYTES]);
+        for index in 0..3 {
+            let range = result_range(index).unwrap();
+            assert_eq!((range.start % 4, range.len() % 4), (0, 0));
+            part[range.clone()].copy_from_slice(&full[range]);
+            assert_eq!(evaluated_point(&part, index), evaluated_point(&full, index));
+        }
+        assert_eq!(
+            evaluated_point(&part, 2),
+            Ok(VfPair {
+                frequency_mhz: 1911,
+                voltage_uv: 1_043_000
+            })
+        );
+        assert_eq!(evaluated_point(&part, 1), Err(NvStatus::INVALID_ARGUMENT));
+        assert_eq!(
+            result_range(VF_POINT_CAPACITY - 1).map(|range| range.end),
+            Some(STATUS_BYTES - 0x8c)
+        );
+        assert_eq!(result_range(VF_POINT_CAPACITY), None);
+    }
 
     #[test]
     #[ignore = "requires the board ROM and the NVIDIA voltage-frequency groups"]

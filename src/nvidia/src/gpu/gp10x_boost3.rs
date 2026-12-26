@@ -85,6 +85,14 @@ pub const PMGR_PWR_CHANNEL_SCRATCH: usize = 0x0150;
 pub const PMGR_PWR_CHANNEL_STATUS_OFFSET: u32 = 0x03_8690;
 pub const PMGR_PWR_CHANNEL_STATUS_BYTES: usize = 0x0e20;
 pub const PMGR_PWR_CHANNEL_STATUS_SCRATCH: usize = 0x60;
+/// The start of the status surface with the records of an INA3221's three channels, all that
+/// [`parse_pmgr_channel_status_mw`] looks at.
+pub const PMGR_PWR_CHANNEL_RESULT_BYTES: usize = pmgr_channel_record(3);
+
+/// Where the status surface holds the record of channel `ch`.
+const fn pmgr_channel_record(ch: usize) -> usize {
+    0x10 + ch * 0x60
+}
 
 /// Live 12 V supply window for an INA3221 bus reading. A channel outside it (or a reply
 /// that has none inside it) is a dead or uninitialized sensor, not a 0 W board.
@@ -1801,7 +1809,7 @@ pub fn parse_pmgr_channel_status_mw(cfg: Ina3221Config, status: &[u8]) -> Option
         return None;
     }
     sum_active_ina3221_channels(&cfg, |ch| {
-        let base = 0x10 + ch * 0x60;
+        let base = pmgr_channel_record(ch);
         Some((
             le::idx::u32(status, base + 0x0c),
             le::idx::u32(status, base + 0x14),
@@ -4093,6 +4101,8 @@ mod tests {
             status[base + 0x0c..base + 0x10].copy_from_slice(&mw.to_le_bytes());
             status[base + 0x14..base + 0x18].copy_from_slice(&uv.to_le_bytes());
         }
+        assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), Some(21_937));
+        status[PMGR_PWR_CHANNEL_RESULT_BYTES..].fill(0xee);
         assert_eq!(parse_pmgr_channel_status_mw(cfg, &status), Some(21_937));
     }
 
