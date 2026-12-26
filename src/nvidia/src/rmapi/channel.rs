@@ -2378,13 +2378,13 @@ fn schedule_param_values(params: &[u8]) -> Option<(bool, bool, bool)> {
 }
 
 fn word(params: &[u8], offset: usize) -> u32 {
-    u32::from_le_bytes(params[offset..offset + 4].try_into().unwrap())
+    crate::le::idx::u32(params, offset)
 }
 fn quad(params: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(params[offset..offset + 8].try_into().unwrap())
+    crate::le::idx::u64(params, offset)
 }
 fn put(params: &mut [u8], offset: usize, value: u32) {
-    params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(params, offset, value);
 }
 
 /// The RAMFC services of `fifo::initialize_ramfc` for a channel that is being built: the
@@ -5853,7 +5853,7 @@ impl<A: RmAlloc> Table<A> {
             // embedded_param_copy.c: rmapiParamsAcquire on paramCopies[0]
             // (pChannelHandleList) zeroes the pointer before returning INVALID_ARGUMENT.
             if params.len() >= 16 {
-                params[8..16].copy_from_slice(&[0; 8]);
+                crate::le::idx::put_u64(params, 8, 0);
             }
             return status::INVALID_ARGUMENT;
         }
@@ -5909,7 +5909,7 @@ impl<A: RmAlloc> Table<A> {
             Err(status) => return status,
         };
         let total = image::context_buffer_total(&buffers[..count]);
-        params[8..16].copy_from_slice(&total.to_le_bytes());
+        crate::le::idx::put_u64(params, 8, total);
         status::OK
     }
 

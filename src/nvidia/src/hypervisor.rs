@@ -167,9 +167,9 @@ pub fn detect_with_passthru_x86(
             base_max_leaf = regs[0];
         }
         let mut signature = [0u8; 12];
-        signature[..4].copy_from_slice(&regs[1].to_le_bytes());
-        signature[4..8].copy_from_slice(&regs[2].to_le_bytes());
-        signature[8..].copy_from_slice(&regs[3].to_le_bytes());
+        crate::le::idx::put_u32(&mut signature, 0, regs[1]);
+        crate::le::idx::put_u32(&mut signature, 4, regs[2]);
+        crate::le::idx::put_u32(&mut signature, 8, regs[3]);
         if let Some(kind) = hypervisor_kind_from_signature(&signature) {
             detected = kind;
         }
@@ -209,9 +209,9 @@ pub fn detect_current_x86(vgx_build: bool) -> HypervisorType {
     detect_x86(vgx_build, |leaf| {
         let registers = core::arch::x86_64::__cpuid_count(leaf, 0);
         let mut signature = [0; 12];
-        signature[..4].copy_from_slice(&registers.ebx.to_le_bytes());
-        signature[4..8].copy_from_slice(&registers.ecx.to_le_bytes());
-        signature[8..].copy_from_slice(&registers.edx.to_le_bytes());
+        crate::le::idx::put_u32(&mut signature, 0, registers.ebx);
+        crate::le::idx::put_u32(&mut signature, 4, registers.ecx);
+        crate::le::idx::put_u32(&mut signature, 8, registers.edx);
         signature
     })
 }

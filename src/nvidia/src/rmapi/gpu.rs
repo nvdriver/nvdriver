@@ -4560,7 +4560,7 @@ impl Default for SystemProps {
 }
 
 fn put(params: &mut [u8], offset: usize, value: u32) {
-    params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(params, offset, value);
 }
 
 /// Serializes the InfoROM `PBL` entries as stock `_nv057676rm` answers
@@ -7119,7 +7119,7 @@ pub fn class_list(gpu: &GpuFacts, stage: Stage, params: &mut [u8]) -> NvStatus {
     let (head, list) = params.split_at_mut(4);
     match gpu.write_classes(stage, class_db::CLASS_LIST_CAPACITY, Some(list)) {
         Ok(count) => {
-            head.copy_from_slice(&count.to_le_bytes());
+            put(head, 0, count);
             status::OK
         }
         Err(status) => status,
@@ -7128,8 +7128,10 @@ pub fn class_list(gpu: &GpuFacts, stage: Stage, params: &mut [u8]) -> NvStatus {
 
 /// 0x801402 `NV0080_CTRL_CMD_HOST_GET_CAPS_V2` (3 bytes) of a one-GPU device.
 pub fn host_caps(system: &SystemProps, gpu: &GpuProps, params: &mut [u8]) -> NvStatus {
-    params[..kernel_bus::HOST_CAPS_BYTES]
-        .copy_from_slice(&kernel_bus::host_caps(&system.chipset, gpu.byte_93f));
+    crate::le::idx::copy(
+        &mut params[..kernel_bus::HOST_CAPS_BYTES],
+        &kernel_bus::host_caps(&system.chipset, gpu.byte_93f),
+    );
     status::OK
 }
 
@@ -8061,12 +8063,12 @@ impl<const N: usize, A: RmAlloc> GpuClasses<N, A> {
             let alloc_kind = get(reply, 4);
             let out_attr = get(reply, 24) & !(3 << 12);
             pte_kind = choose_turing_vram_kind(alloc_kind, out_attr);
-            reply[24..28].copy_from_slice(&out_attr.to_le_bytes());
-            reply[32..36].copy_from_slice(&u32::from(pte_kind).to_le_bytes());
+            put(reply, 24, out_attr);
+            put(reply, 32, u32::from(pte_kind));
             let out_attr2 = get(reply, 28);
             if out_attr2 & 0x2_0000 == 0 {
                 let updated_attr2 = (out_attr2 & !3) | 1; // NVOS32_ATTR2_ZBC_PREFER_NO_ZBC
-                reply[28..32].copy_from_slice(&updated_attr2.to_le_bytes());
+                put(reply, 28, updated_attr2);
             }
             scrub_res = self.memory.visit_video_extents(
                 granted.offset,
@@ -12692,7 +12694,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             let alloc_kind = get(&reply, 4);
             let out_attr = get(&reply, 24);
             pte_kind = choose_turing_vram_kind(alloc_kind, out_attr);
-            reply[32..36].copy_from_slice(&u32::from(pte_kind).to_le_bytes());
+            put(&mut reply, 32, u32::from(pte_kind));
         }
         let rc = self.memory_entry(
             object,
@@ -13083,7 +13085,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             let alloc_kind = get(&reply, 4);
             let out_attr = get(&reply, 24);
             virt_kind = choose_turing_vram_kind(alloc_kind, out_attr);
-            reply[32..36].copy_from_slice(&u32::from(virt_kind).to_le_bytes());
+            put(&mut reply, 32, u32::from(virt_kind));
         }
         let sparse = (get(&reply, 8) & memory::FLAG_SPARSE) != 0;
         copy_block(&mut params[..memory::PARAMS], &reply);
@@ -14754,7 +14756,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                                 0x4_0000_0000
                             }
                         });
-                    params[0..8].copy_from_slice(&fb_bytes.to_le_bytes());
+                    crate::le::idx::put_u64(params, 0, fb_bytes);
                 }
                 st
             }
@@ -15674,7 +15676,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                     Backing::Video { page, .. } => page,
                     _ => 0x1000,
                 });
-            params[0..8].copy_from_slice(&page.to_le_bytes());
+            crate::le::idx::put_u64(params, 0, page);
             return status::OK;
         }
         if matches!(
@@ -16985,11 +16987,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                         else {
                             return status::NOT_SUPPORTED;
                         };
-                        slot.copy_from_slice(&topology.caps(instance as u32, config).to_le_bytes());
+                        crate::le::idx::put_u16(slot, 0, topology.caps(instance as u32, config));
                     }
                 }
                 clear(&mut reply[caps.len()..]);
-                reply[..caps.len()].copy_from_slice(&caps);
+                crate::le::idx::copy(&mut reply[..caps.len()], &caps);
                 reply[0x80] = topology.present;
                 status::OK
             }

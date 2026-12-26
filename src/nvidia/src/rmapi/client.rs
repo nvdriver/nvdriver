@@ -897,8 +897,8 @@ pub fn get_pci_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
         return status::OBJECT_NOT_FOUND;
     };
     put(params, 4, domain);
-    params[8..10].copy_from_slice(&bus.to_le_bytes());
-    params[10..12].copy_from_slice(&slot.to_le_bytes());
+    crate::le::idx::put_u16(params, 8, bus);
+    crate::le::idx::put_u16(params, 10, slot);
     status::OK
 }
 
@@ -1022,7 +1022,7 @@ pub fn detach_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 }
 
 fn put(params: &mut [u8], offset: usize, value: u32) {
-    params[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(params, offset, value);
 }
 
 fn get(params: &[u8], offset: usize) -> u32 {
