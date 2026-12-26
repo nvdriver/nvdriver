@@ -2748,6 +2748,7 @@ class RustHygieneTests(unittest.TestCase):
             'mod t {\n    #![cfg(all(test, not(nv_rs_edu_guest)))]\n    fn h(a: &mut [u8]) { a.fill(0); }\n}\n',
             '#[cfg(all(test, feature = r#"host"#))]\nfn t(a: &mut [u8]) { a.fill(0); }\n',
             '#[cfg(all(test, r#custom_cfg))]\nfn t(a: &mut [u8]) { a.fill(0); }\n',
+            '#[cfg(all(test, a\u00b7b))]\nfn t(a: &mut [u8]) { a.fill(0); }\n',
             '#[cfg(\n    all(\n        test,\n        not(nv_rs_edu_guest),\n    )\n)]\nfn t(a: &mut [u8]) { a.fill(0); }\n',
         ]
         for idx, src in enumerate(skipped_cases):

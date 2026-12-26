@@ -30,7 +30,6 @@ import subprocess
 import sys
 import tempfile
 from typing import TextIO
-import unicodedata
 
 DEFAULT_ROOTS = ("src/nvidia/src", "src/nvidia/kernel")
 
@@ -269,13 +268,15 @@ _IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def _is_rust_ident_start(ch: str) -> bool:
-    cat = unicodedata.category(ch)
-    return ch == "_" or cat[0] == "L" or cat == "Nl"
+    if ch.isascii():
+        return ch.isalpha() or ch == "_"
+    return ch.isidentifier()
 
 
 def _is_rust_ident_continue(ch: str) -> bool:
-    cat = unicodedata.category(ch)
-    return ch == "_" or cat[0] in ("L", "N") or cat in ("Mn", "Mc", "Pc")
+    if ch.isascii():
+        return ch.isalnum() or ch == "_"
+    return ("a" + ch).isidentifier()
 
 
 def _match_rust_ident(text: str, idx: int) -> int | None:
@@ -753,7 +754,7 @@ _CFG_STR_VALUE_RE = re.compile(r'""|r(#*)""\1')
 def _is_valid_cfg_leaf(expr: str) -> bool:
     """Return True iff whitespace-stripped masked `expr` is a valid Rust cfg leaf."""
     end = _match_rust_ident(expr, 0)
-    if end is None or expr[:end] == "_":
+    if end is None or expr[:end] in ("_", "r#_"):
         return False
     if end == len(expr):
         return True
