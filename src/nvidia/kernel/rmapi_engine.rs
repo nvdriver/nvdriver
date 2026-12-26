@@ -29074,6 +29074,9 @@ mod tests {
         fn fixture_gsp_regs(on: bool);
         fn fixture_gsp_regs_of(pci: *mut c_void);
         fn fixture_gsp_read_fails_once(offset: u64, rc: i32);
+        fn fixture_pmc_en_set_ignored(ignored: bool);
+        fn fixture_access_count() -> u32;
+        fn fixture_access(i: u32, kind: *mut u32, offset: *mut u64, value: *mut u32) -> bool;
     }
 
     #[cfg(not(nv_rs_edu_guest))]
@@ -29234,14 +29237,14 @@ mod tests {
         let _guard = crate::rmapi_node::lock_test_engine_pool();
         with_uflush_pci(|_mock, pci| {
             // Case 1: PFIFO is quarantined (`stuck_mask = PMC_BIT_PFIFO`) while PGRAPH stays
-            // healthy (`active_mask = PMC_BIT_PGRAPH`). First-mask readback failure while
-            // armed must restore PGRAPH (without re-enabling PFIFO) and keep armed on `-5`
-            // when `PMC_INTR_EN_0` confirms PGRAPH is back enabled.
+            // healthy (`active_mask = PMC_BIT_PGRAPH`). `0x180` (CLEAR) clears effective `0x140`,
+            // mask readback fails (`-5`), and `0x160` (SET) restores PGRAPH into effective `0x140`
+            // before the restore readback observes `0x140 == PMC_BIT_PGRAPH`.
             // SAFETY: serialized by `lock_test_engine_pool`; `pci` is a live fixture PCI handle.
             unsafe {
                 fixture_gsp_regs(true);
                 fixture_gsp_regs_of(pci);
-                assert_eq!(nv_rs_pci_write32_irq(pci, 0x140, PMC_BIT_PGRAPH), 0);
+                assert_eq!(nv_rs_pci_write32_irq(pci, 0x160, PMC_BIT_PGRAPH), 0);
                 fixture_gsp_read_fails_once(0x140, -5);
             }
             let irq = &LIVE_IRQ_CONTEXTS[0];
@@ -29258,23 +29261,38 @@ mod tests {
 
             let mut clear_written = 0u32;
             let mut enable_restored = 0u32;
+            let mut effective_enable = 0u32;
+            let mut log_entries = [(0u32, 0u64, 0u32); 5];
+            let count;
             // SAFETY: `pci` is registered with `fixture_gsp_regs_of(pci)` above.
             unsafe {
+                count = fixture_access_count();
+                for (i, slot) in log_entries.iter_mut().enumerate() {
+                    assert!(fixture_access(i as u32, &mut slot.0, &mut slot.1, &mut slot.2));
+                }
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x180, &mut clear_written), 0);
                 assert_eq!(nv_rs_pci_read32_irq(pci, 0x160, &mut enable_restored), 0);
+                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective_enable), 0);
                 fixture_gsp_regs(false);
             }
+            assert_eq!(count, 5);
+            assert_eq!(log_entries[1], (u32::from(b'w'), 0x180, PMC_BIT_PFIFO | PMC_BIT_PGRAPH));
+            assert_eq!(log_entries[2], (u32::from(b'w'), u64::from(XVE_EOI), 0));
+            assert_eq!(log_entries[3], (u32::from(b'w'), 0x160, PMC_BIT_PGRAPH));
+            assert_eq!(log_entries[4], (u32::from(b'r'), 0x140, PMC_BIT_PGRAPH));
             assert_eq!(clear_written, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
             assert_eq!(enable_restored, PMC_BIT_PGRAPH);
+            assert_eq!(effective_enable, PMC_BIT_PGRAPH);
 
-            // Case 2: Mask readback fails AND enable restoration readback fails (`0x140 == 0`):
-            // `live_irq_mask` must disarm Rust and return `IRQ_MASK_RESTORE_FAILED` (`-ESTALE`)
-            // so `irq_adapter.c::irq_quiesce` disarms/syncs Linux IRQ lines and latches
-            // `mask_required = true`.
+            // Case 2: Mask readback fails AND hardware drops the restore SET (`0x160`) write
+            // (`fixture_pmc_en_set_ignored(true)`), so effective `0x140` reads back `0` after SET:
+            // `live_irq_mask` must disarm Rust and return `IRQ_MASK_RESTORE_FAILED` (`-ESTALE`).
             // SAFETY: serialized by `lock_test_engine_pool`; `pci` is a live fixture PCI handle.
             unsafe {
                 fixture_gsp_regs(true);
                 fixture_gsp_regs_of(pci);
+                assert_eq!(nv_rs_pci_write32_irq(pci, 0x160, PMC_BIT_PGRAPH), 0);
+                fixture_pmc_en_set_ignored(true);
                 fixture_gsp_read_fails_once(0x140, -5);
             }
             irq.armed.store(true, Ordering::SeqCst);
@@ -29284,8 +29302,23 @@ mod tests {
             assert_eq!(rc_fail, IRQ_MASK_RESTORE_FAILED);
             assert!(!irq.armed.load(Ordering::Acquire));
 
-            // SAFETY: disables fixture register map.
-            unsafe { fixture_gsp_regs(false) };
+            let mut effective_after_fail = u32::MAX;
+            let mut fail_log = [(0u32, 0u64, 0u32); 5];
+            // SAFETY: reads effective `0x140` and access log before closing fixture register map.
+            unsafe {
+                assert_eq!(fixture_access_count(), 5);
+                for (i, slot) in fail_log.iter_mut().enumerate() {
+                    assert!(fixture_access(i as u32, &mut slot.0, &mut slot.1, &mut slot.2));
+                }
+                assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective_after_fail), 0);
+                fixture_gsp_regs(false);
+            }
+            assert_eq!(fail_log[1], (u32::from(b'w'), 0x180, PMC_BIT_PFIFO | PMC_BIT_PGRAPH));
+            assert_eq!(fail_log[2], (u32::from(b'w'), u64::from(XVE_EOI), 0));
+            assert_eq!(fail_log[3], (u32::from(b'w'), 0x160, PMC_BIT_PGRAPH));
+            assert_eq!(fail_log[4], (u32::from(b'r'), 0x140, 0));
+            assert_eq!(effective_after_fail, 0);
+
             irq.stuck_mask.store(0, Ordering::Release);
             irq.pci.store(core::ptr::null_mut(), Ordering::Release);
         });

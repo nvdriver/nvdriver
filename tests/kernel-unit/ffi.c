@@ -1166,6 +1166,12 @@ void fixture_gsp_read_fails_once(u64 offset, int rc)
     gsp_read_fail_rc = rc;
 }
 static bool tlb_inv_stuck;
+static bool pmc_en_set_ignored;
+void fixture_pmc_en_set_ignored(bool ignored);
+void fixture_pmc_en_set_ignored(bool ignored)
+{
+    pmc_en_set_ignored = ignored;
+}
 static unsigned gsp_reg_count;
 static u64 gsp_reg_offsets[NV_RS_TEST_GSP_REGS];
 static u32 gsp_reg_values[NV_RS_TEST_GSP_REGS];
@@ -1242,6 +1248,7 @@ void fixture_gsp_regs(bool on)
 {
     gsp_regs_on = on;
     tlb_inv_stuck = false;
+    pmc_en_set_ignored = false;
     gsp_reg_count = 0;
     access_count = 0;
     if (!on)
@@ -1426,6 +1433,10 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
             value = 0;
         else if (offset == 0x00b830b0u && !tlb_inv_stuck)
             value &= ~(1u << 31);
+        else if (offset == 0x00000160u && !pmc_en_set_ignored)
+            *gsp_reg(0x00000140u) |= value;
+        else if (offset == 0x00000180u)
+            *gsp_reg(0x00000140u) &= ~value;
         *gsp_reg(offset) = value;
         return 0;
     }

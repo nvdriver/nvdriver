@@ -12,7 +12,7 @@ static int unmask(void*x){struct ctx*c=x;c->unmasks++;assert(requested_handlers>
 static unsigned int top(void*x,unsigned int i){struct ctx*c=x;(void)i;c->tops++;return c->top_result;}
 static void thread(void*x,unsigned int i){struct ctx*c=x;(void)i;c->threads++;}
 static const struct nv_rs_irq_ops ops={mask,unmask,top,thread};
-static void reset(void){assert(module_refs==0&&allocated_vectors==0&&requested_handlers==0);memset(handlers,0,sizeof(handlers));syncs=enables=disables=intx_disabled=0;attempt_count=rejected_modes=0;fail_alloc=0;fail_request=-1;vector_result=2;choose_mode=PCI_IRQ_MSIX;module_available=1;runtime_kthread=false;on_enable_irq=NULL;}
+static void reset(void){assert(module_refs==0&&allocated_vectors==0&&requested_handlers==0);memset(handlers,0,sizeof(handlers));syncs=enables=disables=intx_disabled=intx_enabled=0;attempt_count=rejected_modes=0;fail_alloc=0;fail_request=-1;vector_result=2;choose_mode=PCI_IRQ_MSIX;module_available=1;runtime_kthread=false;on_enable_irq=NULL;}
 static void assert_armed_on_enable(int irq){struct handler*h=&handlers[irq-100];assert(h->used&&h->top(irq,h->cookie)==IRQ_WAKE_THREAD);}
 static unsigned int retire_calls;
 
@@ -334,6 +334,31 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!nv_rs_irq_close(irq));
  tests++;
 
+ /* INTx owner on first-mask -ESTALE must inhibit device INTx without disabling
+  * the shared Linux IRQ line, and restore device INTx on successful re-arm or retry quiesce. */
  reset();
- return tests == 33 ? 0 : 1;
+ choose_mode = PCI_IRQ_LEGACY;
+ vector_result = 1;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ assert(!nv_rs_irq_arm(irq));
+ c.mask_error = -ESTALE;
+ syncs = 0;
+ disables = 0;
+ assert(nv_rs_irq_quiesce(irq) == -EIO);
+ assert(!irq->armed && !irq->lines_enabled && irq->mask_required && irq->intx_inhibited);
+ assert(disables == 0 && syncs == 1 && intx_disabled == 1 && intx_enabled == 0);
+ c.mask_error = 0;
+ assert(!nv_rs_irq_arm(irq));
+ assert(irq->armed && !irq->mask_required && !irq->intx_inhibited && intx_enabled == 1);
+ c.mask_error = -ESTALE;
+ assert(nv_rs_irq_quiesce(irq) == -EIO);
+ assert(!irq->armed && irq->mask_required && irq->intx_inhibited && intx_disabled == 2);
+ c.mask_error = 0;
+ assert(!nv_rs_irq_quiesce(irq));
+ assert(!irq->armed && !irq->mask_required && !irq->intx_inhibited && intx_enabled == 2);
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+
+ reset();
+ return tests == 34 ? 0 : 1;
 }

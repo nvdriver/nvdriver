@@ -48,7 +48,7 @@ struct device {int unused;};
 struct pci_dev {struct device dev;bool msix_enabled,msi_enabled;};
 struct nv_rs_pci {struct pci_dev pdev;bool removed;int refs;};
 static struct pci_dev*to_pci_dev(struct device*d){return (struct pci_dev*)d;}
-static int module_refs,allocated_vectors,requested_handlers,syncs,enables,disables,intx_disabled;
+static int module_refs,allocated_vectors,requested_handlers,syncs,enables,disables,intx_disabled,intx_enabled;
 static int fail_alloc,fail_request=-1,vector_result=2,choose_mode=PCI_IRQ_MSIX,module_available=1;
 static bool runtime_kthread;
 static void (*on_enable_irq)(int irq);
@@ -57,7 +57,7 @@ static struct handler handlers[32];
 static bool try_module_get(void*m){(void)m;if(!module_available)return false;module_refs++;return true;}
 static void module_put(void*m){(void)m;module_refs--;assert(module_refs>=0);}
 static bool nv_rs_is_runtime_kthread(void){return runtime_kthread;}
-static void pci_intx(struct pci_dev*p,int enable){(void)p;if(!enable)intx_disabled++;}
+static void pci_intx(struct pci_dev*p,int enable){(void)p;if(!enable)intx_disabled++;else intx_enabled++;}
 static void*kzalloc(size_t n,int f){(void)f;return calloc(1,n);}
 static void kfree(void*p){free(p);}
 static unsigned int rejected_modes, attempt_count;
