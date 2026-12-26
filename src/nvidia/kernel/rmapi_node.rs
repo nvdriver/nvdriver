@@ -9980,6 +9980,9 @@ struct HbmInstabilitySlot {
     /// or `clock_unknown` is true (including bits originally disabled by RC/CE so RC
     /// cannot re-enable a runlist before the HBM clock is verified).
     sched_guard_mask: AtomicU32,
+    /// Runlists held disabled after a GV100 power-balancing or PMU fault (stock divergence
+    /// SD-217); cleared when the next first open reloads the PMU cleanly.
+    sched_fault_mask: AtomicU32,
     clock_unknown: core::sync::atomic::AtomicBool,
 }
 
@@ -9991,6 +9994,7 @@ impl HbmInstabilitySlot {
             reason_mask: AtomicU32::new(0),
             sched_pause_mask: AtomicU32::new(0),
             sched_guard_mask: AtomicU32::new(0),
+            sched_fault_mask: AtomicU32::new(0),
             clock_unknown: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -10056,6 +10060,7 @@ fn reset_hbm_instability_slot(gpu_id: u32) {
             if slot.clock_unknown.load(Ordering::Acquire)
                 || slot.sched_pause_mask.load(Ordering::Acquire) != 0
                 || slot.sched_guard_mask.load(Ordering::Acquire) != 0
+                || slot.sched_fault_mask.load(Ordering::Acquire) != 0
             {
                 slot.epoch.store(0, Ordering::Relaxed);
                 slot.reason_mask.store(0, Ordering::Relaxed);
@@ -10145,16 +10150,96 @@ pub(crate) fn set_hbm_sched_guard_mask(gpu_id: u32, mask: u32) {
     }
 }
 
-/// Union of bits HBM itself added (`sched_pause_mask`) and the full runlist guard held
-/// while an HBM pause or unknown-clock condition is active (`sched_guard_mask`).
 #[inline]
-pub(crate) fn hbm_sched_held_mask(gpu_id: u32) -> u32 {
+fn hbm_sched_mask_inner(gpu_id: u32, with_fault: bool) -> u32 {
     hbm_instability_slot(gpu_id, false)
         .map(|slot| {
-            slot.sched_pause_mask.load(Ordering::Acquire)
-                | slot.sched_guard_mask.load(Ordering::Acquire)
+            let base = slot.sched_pause_mask.load(Ordering::Acquire)
+                | slot.sched_guard_mask.load(Ordering::Acquire);
+            if with_fault {
+                base | slot.sched_fault_mask.load(Ordering::Acquire)
+            } else {
+                base
+            }
         })
         .unwrap_or(0)
+}
+
+/// Union of bits HBM itself added (`sched_pause_mask`), the HBM guard (`sched_guard_mask`),
+/// and any GV100 power-balancing/PMU fault hold (`sched_fault_mask`).
+#[inline]
+pub(crate) fn hbm_sched_held_mask(gpu_id: u32) -> u32 {
+    hbm_sched_mask_inner(gpu_id, true)
+}
+
+/// Runlist bits held by HBM (`sched_pause_mask | sched_guard_mask`), excluding the fault hold.
+#[inline]
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn hbm_sched_non_fault_held_mask(gpu_id: u32) -> u32 {
+    hbm_sched_mask_inner(gpu_id, false)
+}
+
+/// Holds every runlist of `gpu_id` disabled after a GV100 power-balancing or PMU fault and
+/// refuses new channel enables until [`clear_sched_fault_hold`]. Returns `true` on transition
+/// from unheld to held. Wired into the runtime tick by a later change.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn hold_sched_for_fault(gpu_id: u32) -> bool {
+    hbm_instability_slot(gpu_id, true)
+        .is_some_and(|slot| slot.sched_fault_mask.swap(u32::MAX, Ordering::AcqRel) == 0)
+}
+
+/// Clears the fault runlist hold on `gpu_id` after the next first open reloads the PMU cleanly.
+/// Returns `true` if a fault hold was active. Wired into first-open bringup by a later change.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn clear_sched_fault_hold(gpu_id: u32) -> bool {
+    hbm_instability_slot(gpu_id, false)
+        .is_some_and(|slot| slot.sched_fault_mask.swap(0, Ordering::AcqRel) != 0)
+}
+
+/// Whether [`hold_sched_for_fault`] currently holds the runlists of `gpu_id`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn sched_fault_held(gpu_id: u32) -> bool {
+    hbm_instability_slot(gpu_id, false)
+        .is_some_and(|slot| slot.sched_fault_mask.load(Ordering::Acquire) != 0)
+}
+
+/// Hands every running channel group on `gpu_id` to the PGRAPH RC worker as `xid` (62 for PMU
+/// halt). Returns `(scheduled, skipped_no_slot)`, or `None` if `nv_rs_rmapi_lock` is busy.
+/// Wired into the runtime tick by a later change.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn recover_running_groups(gpu_id: u32, xid: u32) -> Option<(u32, u32)> {
+    // SAFETY: the tick holds the GPU register lock, so it acquires the node lock only via trylock.
+    let _guard = unsafe { RmapiNodeLockGuard::try_acquire() }?;
+    // SAFETY: the lock just acquired serializes the node and engine pool; the `runtime_gen` read
+    // completes before the mutable borrow of `RMAPI_NODE_PTR`, which ends before `_guard` drops.
+    let (node, runtime_gen) = unsafe {
+        let rt_gen = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id)?.runtime_gen;
+        (RMAPI_NODE_PTR.as_mut()?, rt_gen)
+    };
+    let (mut taken, mut left) = (0, 0);
+    node.classes.channels.each_running_group(gpu_id, &mut |instance| {
+        // SAFETY: both FFI calls take only scalars and synchronize via their own spinlock.
+        unsafe {
+            let slot = crate::rmapi_engine::nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id, false);
+            if slot == 0 {
+                left += 1;
+                return false;
+            }
+            crate::rmapi_engine::nv_rs_rmapi_schedule_pgraph_rc_fault(
+                gpu_id,
+                runtime_gen,
+                instance,
+                xid,
+                0,
+                0,
+                0,
+                slot,
+            );
+        }
+        taken += 1;
+        true
+    });
+    Some((taken, left))
 }
 
 #[inline]
@@ -10174,9 +10259,14 @@ pub(crate) fn set_hbm_clock_unknown(gpu_id: u32, unknown: bool) {
 }
 
 /// Returns the `NV_PFIFO_SCHED_DISABLE` (`0x2630`) bits currently held by RMAPI/CE
-/// recovery on `gpu_id`. Caller must hold `nv_rs_rmapi_lock`.
+/// recovery on `gpu_id`, or all ones while a fault holds the runlists so a closing engine's
+/// handoff to HBM cannot re-enable them. Caller must hold `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn hbm_other_sched_held_mask(gpu_id: u32) -> u32 {
+    if sched_fault_held(gpu_id) {
+        return u32::MAX;
+    }
+    // SAFETY: caller holds `nv_rs_rmapi_lock`, serializing `LIVE_ENGINES`.
     unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).other_sched_held_mask(gpu_id) }
 }
 

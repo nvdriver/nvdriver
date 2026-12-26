@@ -245,7 +245,7 @@ const NOTE_HBM_PRECHARGE_FAILED: u32 = 0x504d_001f;
 const NOTE_HBM_PFIFO_RESTORE_FAIL: u32 = 0x504d_001d;
 
 #[cfg(not(nv_rs_edu_guest))]
-fn restore_hbm_pfifo_sched(
+pub(crate) fn restore_hbm_pfifo_sched(
     io: &mut impl RegisterIo,
     pci_token: *mut c_void,
     gpu_id: u32,
