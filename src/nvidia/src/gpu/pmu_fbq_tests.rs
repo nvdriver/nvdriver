@@ -46,6 +46,8 @@ struct Model {
     inspect_lpq_post: Option<fn(&[u8])>,
     /// One-shot `(register, result)` overrides consumed in order on matching `read32` calls.
     read_overrides: std::collections::VecDeque<(u32, Result<u32, NvStatus>)>,
+    /// One-shot failure of the next `MSGQ_TAIL` store; no store is issued.
+    fail_tail_write: bool,
 }
 
 impl Model {
@@ -70,6 +72,7 @@ impl Model {
             published_lpq: Vec::new(),
             inspect_lpq_post: None,
             read_overrides: std::collections::VecDeque::new(),
+            fail_tail_write: false,
         }
     }
 
@@ -173,6 +176,9 @@ impl Io for Model {
             }
             self.published_lpq
                 .push((elem[0x15], elem[0x16], elem[0x24]));
+        }
+        if offset == MSGQ_TAIL && core::mem::take(&mut self.fail_tail_write) {
+            return Err(NvStatus(0x999));
         }
         self.trace.push(format!("w:{offset:x}:{value:x}"));
         self.registers.insert(offset, value);
@@ -5345,4 +5351,31 @@ fn publish_and_retire_reject_discordant_occupied_or_out_of_range_command_head() 
     );
     assert_eq!(model.element(0), low0.as_slice());
     assert_eq!(model.registers[&HPQ_HEAD], ELEMENTS);
+}
+
+#[test]
+fn failed_msgq_tail_store_preserves_bookkeeping_for_voltage_reply() {
+    let (mut model, mut transport) = ready();
+    model.replies.push((1, 1, 1, 0, 0, 0, 4));
+    model.fail_tail_write = true;
+    let mut rpc = [0u8; 0x18];
+    rpc[1] = pmu_volt::UNIT_VOLT;
+    rpc[2] = pmu_volt::FUNC_VOLT_SET_VOLTAGE;
+    assert_eq!(
+        transport.execute(&mut model, &mut rpc),
+        Err(NvStatus(0x999))
+    );
+    assert_eq!(model.registers[&MSGQ_TAIL], 1);
+    assert!(transport.has_unretired_voltage_set());
+    assert_eq!(
+        (transport.next_number, transport.irregular_messages),
+        (1, 0)
+    );
+
+    assert_eq!(transport.receive(&mut model, &mut []), Ok(()));
+    assert!(!transport.has_unretired_voltage_set());
+    assert_eq!(
+        (transport.next_number, transport.irregular_messages),
+        (2, 0)
+    );
 }

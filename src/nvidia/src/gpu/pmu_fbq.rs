@@ -1183,6 +1183,7 @@ impl Transport {
             let expected_number = self.next_number;
             let saved_irregular = self.irregular_messages;
             let saved_exec_irregular = self.execute_irregular;
+            let before = (expected_number, saved_irregular, saved_exec_irregular);
             let frame_irregular = message.number != expected_number || !message.checksum_ok;
             if frame_irregular {
                 self.irregular_messages = self.irregular_messages.saturating_add(1);
@@ -1196,7 +1197,7 @@ impl Transport {
                 || (message.unit != 0 && message.bytes > MESSAGE_BYTES_LIMIT);
             if rejected {
                 self.execute_irregular = true;
-                io.write32(MSGQ_TAIL, position)?;
+                self.store_msgq_tail(io, position, before)?;
                 self.rejected_messages = self.rejected_messages.saturating_add(1);
                 return Ok(());
             }
@@ -1232,10 +1233,10 @@ impl Transport {
             }
             let declared = usize::from(message.length) + 4;
             if declared > taken {
-                io.write32(MSGQ_TAIL, position)?;
+                self.store_msgq_tail(io, position, before)?;
                 return Err(NOT_SUPPORTED);
             }
-            io.write32(MSGQ_TAIL, (position + 1) % ELEMENTS)?;
+            self.store_msgq_tail(io, (position + 1) % ELEMENTS, before)?;
             // Stock divergence SD-36: count a bad-checksum frame only after
             // consuming its slot, using the expected number as the basis.
             if !message.checksum_ok {
@@ -1357,6 +1358,23 @@ impl Transport {
             io.surface_read(source, target)?;
             Ok(ReplyCopy::CallerFull)
         }
+    }
+
+    /// A failed store leaves the message queued: restore the expected number and the
+    /// irregularity bookkeeping (`before`), so a retry reads it as the same frame.
+    fn store_msgq_tail<S: Io>(
+        &mut self,
+        io: &mut S,
+        tail: u32,
+        before: (u16, u32, bool),
+    ) -> Result<(), NvStatus> {
+        io.write32(MSGQ_TAIL, tail).inspect_err(|_| {
+            (
+                self.next_number,
+                self.irregular_messages,
+                self.execute_irregular,
+            ) = before;
+        })
     }
 
     /// `_nv028653rm` for a reply, in time or late: the command memory, then
