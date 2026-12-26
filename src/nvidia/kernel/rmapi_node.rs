@@ -5636,6 +5636,9 @@ pub(crate) fn prepare_runtime_start(
         classes
             .channels
             .forget_retired(engines, &mut classes.memory, os, gpu_id);
+        // A forgotten retirable channel can be the last hardware reference to a deferred
+        // native space root of this GPU.
+        classes.retry_pending_native_root_releases(engines);
     }
     Ok(recovered)
 }
