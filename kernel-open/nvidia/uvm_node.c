@@ -3894,7 +3894,7 @@ static struct miscdevice nv_rs_uvm_device = {
  * a failure here does not stop the load (stock divergence SD-252). */
 #define NV_RS_UVM_MINORS 2
 static dev_t nv_rs_uvm_devno;
-static struct cdev nv_rs_uvm_cdev;
+static struct cdev *nv_rs_uvm_cdev;
 static struct device *nv_rs_uvm_chardev; /* NULL: nv_rs_uvm_device is registered instead */
 
 static int nv_rs_uvm_chardev_create(void)
@@ -3912,7 +3912,10 @@ static int nv_rs_uvm_chardev_create(void)
             return 0;
         }
         err = PTR_ERR(dev);
-        cdev_del(&nv_rs_uvm_cdev);
+        if (nv_rs_uvm_cdev) {
+            cdev_del(nv_rs_uvm_cdev);
+            nv_rs_uvm_cdev = NULL;
+        }
         unregister_chrdev_region(nv_rs_uvm_devno, NV_RS_UVM_MINORS);
     }
     pr_warn("nvidia_rs: no nvidia-uvm character device (%d); /dev/%s becomes a misc device\n", err,
@@ -3924,7 +3927,10 @@ static void nv_rs_uvm_chardev_destroy(void)
 {
     device_unregister(nv_rs_uvm_chardev);
     nv_rs_uvm_chardev = NULL;
-    cdev_del(&nv_rs_uvm_cdev);
+    if (nv_rs_uvm_cdev) {
+        cdev_del(nv_rs_uvm_cdev);
+        nv_rs_uvm_cdev = NULL;
+    }
     unregister_chrdev_region(nv_rs_uvm_devno, NV_RS_UVM_MINORS);
 }
 

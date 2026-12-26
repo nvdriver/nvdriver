@@ -59,9 +59,11 @@ bool nv_rs_rmapi_owns_standard_nodes(void);
 u16 nv_rs_device_file_initial_mode(void);
 /* The class of the nodes that are not misc devices ("nvidia-rs-compat"), with that initial mode. */
 struct class *nv_rs_devnode_class(void);
-/* Takes a new major `name` with `minors` minors, from *devno on, and serves the first `served` of them. */
-int nv_rs_chrdev_add(struct cdev *cdev, const struct file_operations *fops, dev_t *devno, unsigned int served,
-                     unsigned int minors, const char *name);
+/* Dynamically allocates a cdev via cdev_alloc() and registers it for `served` minors at `*devno`.
+ * When `name` is non-NULL, also allocates a dynamic major with `minors` minors via alloc_chrdev_region();
+ * when `name` is NULL, the caller already reserved `*devno` via register_chrdev_region(). */
+int nv_rs_chrdev_add(struct cdev **out_cdev, const struct file_operations *fops, dev_t *devno,
+                     unsigned int served, unsigned int minors, const char *name);
 /* A PCI function this driver has bound becomes visible to NV_ESC_CARD_INFO and the
  * probed-GPU controls and gets its device node. `boot0` is PMC_BOOT_0 as the probe read
  * it. Returns the minor number assigned to it or a negative errno. */
