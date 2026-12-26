@@ -991,6 +991,8 @@ static bool nv_rs_std_major_ready;
 static struct cdev nv_rs_rmapi_ctl_cdev;
 static struct cdev nv_rs_rmapi_gpu_cdev;
 static bool nv_rs_sysfs_nvidia_linked;
+/* This module's own version text while /sys/module/nvidia/version shows the driver version. */
+static const char *nv_rs_sysfs_own_version;
 
 static inline bool nv_rs_is_gpu_file(const struct file *file)
 {
@@ -1656,6 +1658,23 @@ static void nv_rs_active_driver_version(char *ver, size_t len)
     if (got == 0 || ver[0] == '\0')
         strscpy(ver, nv_rs_profile_version[0] ? nv_rs_profile_version : (gsp_abi == 580) ? "580.178.04" : "620.73.04",
                 len);
+}
+
+/* Programs take NVIDIA's version from /sys/module/nvidia/version. snap-confine finds the driver's libraries with it, and
+ * a snap has no OpenGL on the GPU when they do not match. So the file shows the version this module serves; modinfo
+ * still tells its own. The module loader frees the new text. The old one stays until the module goes, because somebody
+ * may be reading it. */
+static void nv_rs_sysfs_serve_driver_version(void)
+{
+    char ver[64];
+    const char *served;
+
+    nv_rs_active_driver_version(ver, sizeof(ver));
+    served = kstrdup(ver, GFP_KERNEL);
+    if (!served)
+        return;
+    nv_rs_sysfs_own_version = THIS_MODULE->version;
+    WRITE_ONCE(THIS_MODULE->version, served);
 }
 
 static int nv_rs_proc_params_show(struct seq_file *m, void *v)
@@ -16684,6 +16703,7 @@ int nv_rs_rmapi_node_init(void)
             if (sysfs_create_link_nowarn(THIS_MODULE->mkobj.kobj.parent,
                                          &THIS_MODULE->mkobj.kobj, "nvidia") == 0) {
                 nv_rs_sysfs_nvidia_linked = true;
+                nv_rs_sysfs_serve_driver_version();
             }
         }
         nv_rs_proc_init();
@@ -16767,6 +16787,8 @@ void nv_rs_rmapi_node_exit(void)
     if (nv_rs_sysfs_nvidia_linked && THIS_MODULE->mkobj.kobj.parent) {
         sysfs_remove_link(THIS_MODULE->mkobj.kobj.parent, "nvidia");
         nv_rs_sysfs_nvidia_linked = false;
+        kfree(nv_rs_sysfs_own_version);
+        nv_rs_sysfs_own_version = NULL;
     }
     if (nv_rs_chrdev_gpu_registered) {
         cdev_del(&nv_rs_rmapi_gpu_cdev);
