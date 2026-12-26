@@ -2593,6 +2593,7 @@ mod tests {
             fn fixture_gp104_mmu_pdb_hi_value() -> u32;
             fn fixture_gp104_sec2_irq_value() -> u32;
             fn fixture_gp104_set_display_fuse(word: u32);
+            fn nv_rs_test_pci_gpu_id_set(gpu_id: u32);
         }
 
         static LOCK_HELD: AtomicBool = AtomicBool::new(false);
@@ -4593,6 +4594,8 @@ mod tests {
                             &incomplete_fw,
                             0x1_8000_0000,
                             None,
+                            Some(&[]),
+                            &[],
                         )
                         .err()
                         .map(|e| (e.errno, e.sec2_stopped)),
@@ -4609,6 +4612,8 @@ mod tests {
                             &incomplete_fw,
                             0x1_8000_0000,
                             None,
+                            Some(&[]),
+                            &[],
                         ),
                         Ok(None)
                     ));
@@ -4884,6 +4889,17 @@ mod tests {
             info.boot0 = 0x1360_00a1;
             info.boot42 = 0x1360_0000;
 
+            let _pool = crate::rmapi_node::lock_test_engine_pool();
+            let _rmapi_node = crate::rmapi_node::test_rmapi_node();
+            let test_gpu_id = crate::rmapi_node::add_test_gpu(
+                _rmapi_node.node,
+                1,
+                info.device,
+                info.boot0,
+            );
+            // SAFETY: serialized by `_pool`; binds mock `nv_rs_pci_gpu_id` to `test_gpu_id`.
+            unsafe { nv_rs_test_pci_gpu_id_set(test_gpu_id) };
+
             let files: &[(&[u8], &[u8])] = &[
                 (b"nvidia/gp106/gr/fecs_bl.bin\0", &fecs_bl),
                 (b"nvidia/gp106/gr/fecs_inst.bin\0", &gr_inst),
@@ -5080,6 +5096,8 @@ mod tests {
                     assert_eq!(pins, 0);
                 }
             }
+            // SAFETY: restore thread-local mock GPU ID sentinel before dropping `_rmapi_node`.
+            unsafe { nv_rs_test_pci_gpu_id_set(u32::MAX) };
         }
 
         #[test]

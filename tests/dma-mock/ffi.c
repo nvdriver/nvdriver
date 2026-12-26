@@ -192,6 +192,7 @@ static u32 fixture_gp104_drop_pramin_win,fixture_gp104_last_nonzero_flush;
 static u32 fixture_gp104_stage1_pmu_sctl,fixture_gp104_sec2_sctl,fixture_gp104_pmu_sctl_cur,fixture_gp104_pmc_enable;
 static u64 fixture_gp104_fail_write_off;
 static u32 fixture_gp104_sec2_mb0,fixture_gp104_pmu_mb0,fixture_gp104_pmu_cpuctl,fixture_gp104_pmu_irqstat,fixture_gp104_sec2_irqstat;
+static u32 fixture_gp104_sec2_engctl,fixture_gp104_pmu_engctl;
 static unsigned fixture_gp104_sec2_starts,fixture_gp104_pmu_unloads,fixture_gp104_pmu_pri_resets;
 static unsigned fixture_gp104_sec2_imem_writes,fixture_gp104_sec2_dmem_writes;
 static unsigned fixture_gp104_pmu_imem_writes,fixture_gp104_pmu_dmem_writes;
@@ -199,7 +200,13 @@ static bool fixture_gp104_sec2_tag_seen,fixture_gp104_sec2_bootvec_set;
 static bool fixture_gp104_pmu_tag_seen,fixture_gp104_pmu_bootvec_set;
 static u32 fixture_gp104_sec2_first_tag,fixture_gp104_sec2_bootvec;
 static u32 fixture_gp104_pmu_first_tag,fixture_gp104_pmu_bootvec;
-static struct { bool used; u32 win; u32 words[16]; } fixture_gp104_pramin_head[8];
+#define FIXTURE_GP104_PRAMIN_SLOTS 4u
+#define FIXTURE_GP104_PRAMIN_WORDS (0x100000u / 4u)
+static struct { bool used; u32 win; u32 words[FIXTURE_GP104_PRAMIN_WORDS]; } fixture_gp104_pramin_head[FIXTURE_GP104_PRAMIN_SLOTS];
+static void fixture_gp104_clear_pramin_slots(void)
+{
+ for(unsigned i=0;i<FIXTURE_GP104_PRAMIN_SLOTS;i++){fixture_gp104_pramin_head[i].used=false;fixture_gp104_pramin_head[i].win=0;}
+}
 static u32 fixture_gp104_boot0,fixture_gp104_devinit_word,fixture_gp104_fuse_seed,fixture_gp104_fuse_word;
 static u32 fixture_gp104_display_fuse;
 static u32 fixture_gp104_wpr_idx,fixture_gp104_wpr_words[6],fixture_gp104_sec2_irq,fixture_gp104_pramin_win,fixture_gp104_flush_word;
@@ -230,6 +237,8 @@ void fixture_gp104_enable(u32 boot0,u32 devinit_word,u32 fuse_seed,bool sec2_hal
  fixture_gp104_pmu_cpuctl=0x10;
  fixture_gp104_pmu_irqstat=0;
  fixture_gp104_sec2_irqstat=0;
+ fixture_gp104_sec2_engctl=0;
+ fixture_gp104_pmu_engctl=0;
  fixture_gp104_sec2_starts=0;
  fixture_gp104_pmu_unloads=0;
  fixture_gp104_pmu_pri_resets=0;
@@ -239,7 +248,7 @@ void fixture_gp104_enable(u32 boot0,u32 devinit_word,u32 fuse_seed,bool sec2_hal
  fixture_gp104_pmu_tag_seen=false;fixture_gp104_pmu_bootvec_set=false;
  fixture_gp104_sec2_first_tag=0;fixture_gp104_sec2_bootvec=0;
  fixture_gp104_pmu_first_tag=0;fixture_gp104_pmu_bootvec=0;
- memset(fixture_gp104_pramin_head,0,sizeof(fixture_gp104_pramin_head));
+ fixture_gp104_clear_pramin_slots();
  fixture_gp104_fail_pramin_at=0;
  fixture_gp104_boot0=boot0;
  fixture_gp104_devinit_word=devinit_word;
@@ -287,7 +296,7 @@ void fixture_gp104_set_pramin_drop_data(bool drop,u32 drop_win)
 {
  fixture_gp104_drop_pramin_data=drop;
  fixture_gp104_drop_pramin_win=drop_win;
- memset(fixture_gp104_pramin_head,0,sizeof(fixture_gp104_pramin_head));
+ fixture_gp104_clear_pramin_slots();
 }
 u32 fixture_gp104_pramin_window(void){return fixture_gp104_pramin_win;}
 void fixture_gp104_set_wpr_words(u32 i0,u32 i1,u32 i2,u32 i3)
@@ -310,6 +319,8 @@ void fixture_gp104_set_stage1_sim(bool on,u32 pmu_sctl)
  fixture_gp104_pmu_cpuctl=0x10;
  fixture_gp104_pmu_irqstat=0;
  fixture_gp104_sec2_irqstat=0;
+ fixture_gp104_sec2_engctl=0;
+ fixture_gp104_pmu_engctl=0;
  fixture_gp104_sec2_imem_writes=0;fixture_gp104_sec2_dmem_writes=0;
  fixture_gp104_pmu_imem_writes=0;fixture_gp104_pmu_dmem_writes=0;
  fixture_gp104_sec2_tag_seen=false;fixture_gp104_sec2_bootvec_set=false;
@@ -375,11 +386,13 @@ static int fixture_gp104_read(u64 offset,u32 *value)
   if(offset==0x10a108 || offset==0x87108){*value=0x00020080;return 0;}
   if(offset==0x87008){*value=fixture_gp104_sec2_irqstat;return 0;}
   if(offset==0x87040){*value=fixture_gp104_sec2_mb0;return 0;}
-  if(offset==0x87044 || offset==0x870d0 || offset==0x8710c || offset==0x873c0 || offset==0x87624){*value=0;return 0;}
+  if(offset==0x873c0){*value=fixture_gp104_sec2_engctl;return 0;}
+  if(offset==0x87044 || offset==0x870d0 || offset==0x8710c || offset==0x87624){*value=0;return 0;}
   if(offset==0x87240){*value=fixture_gp104_sec2_sctl;return 0;}
   if(offset==0x10a008){*value=fixture_gp104_pmu_irqstat;return 0;}
   if(offset==0x10a040){*value=fixture_gp104_pmu_mb0;return 0;}
-  if(offset==0x10a044 || offset==0x10a10c || offset==0x10a3c0){*value=0;return 0;}
+  if(offset==0x10a3c0){*value=fixture_gp104_pmu_engctl;return 0;}
+  if(offset==0x10a044 || offset==0x10a10c){*value=0;return 0;}
   if(offset==0x10a100){*value=fixture_gp104_pmu_cpuctl;return 0;}
   if(offset==0x409240 || offset==0x41a240){*value=1;return 0;}
  }
@@ -395,9 +408,9 @@ static int fixture_gp104_read(u64 offset,u32 *value)
  }
  if(offset>=0x700000 && offset<0x800000){
   *value=0;
-  if(offset<0x700040 && ((offset-0x700000)&3u)==0u){
+  if(((offset-0x700000)&3u)==0u){
    unsigned idx=(unsigned)((offset-0x700000)>>2);
-   for(unsigned i=0;i<8;i++){
+   for(unsigned i=0;i<FIXTURE_GP104_PRAMIN_SLOTS;i++){
     if(fixture_gp104_pramin_head[i].used && fixture_gp104_pramin_head[i].win==fixture_gp104_pramin_win){
      *value=fixture_gp104_pramin_head[i].words[idx];
      break;
@@ -422,6 +435,7 @@ static int fixture_gp104_write(u64 offset,u32 value)
   if(offset==0x200){fixture_gp104_pmc_enable=value;return 0;}
   if(offset==0x160){fixture_gp104_stage1_fault_intr_seen=true;return 0;}
   if(offset==0x873c0){
+   fixture_gp104_sec2_engctl=value;
    if(value&1u){
     fixture_gp104_sec2_imem_writes=0;fixture_gp104_sec2_dmem_writes=0;
     fixture_gp104_sec2_tag_seen=false;fixture_gp104_sec2_bootvec_set=false;
@@ -430,6 +444,7 @@ static int fixture_gp104_write(u64 offset,u32 value)
    return 0;
   }
   if(offset==0x10a3c0){
+   fixture_gp104_pmu_engctl=value;
    if(value&1u){
     fixture_gp104_pmu_imem_writes=0;fixture_gp104_pmu_dmem_writes=0;
     fixture_gp104_pmu_tag_seen=false;fixture_gp104_pmu_bootvec_set=false;
@@ -530,20 +545,20 @@ static int fixture_gp104_write(u64 offset,u32 value)
  }
  if((offset>=0x700000 && offset<0x800000) || offset==0x87100 || offset==0x87130){
   fixture_gp104_carve_writes++;
-  if(offset>=0x700000 && offset<0x700040 && ((offset-0x700000)&3u)==0u
+  if(offset>=0x700000 && offset<0x800000 && ((offset-0x700000)&3u)==0u
      && !(fixture_gp104_drop_pramin_data
           && (fixture_gp104_drop_pramin_win==0
               || fixture_gp104_drop_pramin_win==fixture_gp104_pramin_win))){
    unsigned idx=(unsigned)((offset-0x700000)>>2);
    unsigned slot=0;
    bool found=false;
-   for(unsigned i=0;i<8;i++){
+   for(unsigned i=0;i<FIXTURE_GP104_PRAMIN_SLOTS;i++){
     if(fixture_gp104_pramin_head[i].used && fixture_gp104_pramin_head[i].win==fixture_gp104_pramin_win){
      slot=i;found=true;break;
     }
    }
    if(!found){
-    for(unsigned i=0;i<8;i++){
+    for(unsigned i=0;i<FIXTURE_GP104_PRAMIN_SLOTS;i++){
      if(!fixture_gp104_pramin_head[i].used){slot=i;break;}
     }
    }

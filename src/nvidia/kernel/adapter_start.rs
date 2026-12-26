@@ -3226,6 +3226,29 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
         crate::gp100_signed_gr::log_not_started(pci);
     }
 
+    #[cfg(not(nv_rs_edu_guest))]
+    let mut stage1_retired_pages =
+        crate::kernel_vec::AutoKernelVec(crate::kernel_vec::KernelVec::<u64>::new());
+    #[cfg(not(nv_rs_edu_guest))]
+    let mut stage1_reserved_ranges = crate::kernel_vec::AutoKernelVec(
+        crate::kernel_vec::KernelVec::<nv_rs_core::gpu::pmu_i2c::ReservedRange>::new(),
+    );
+    #[cfg(not(nv_rs_edu_guest))]
+    let stage1_constraints_ok = if runtime && profile.id == ChipId::Gp106 {
+        // SAFETY: sleepable first-open context with no register lock held; `pci` is live.
+        let _api = unsafe { ApiGuard::acquire() };
+        // SAFETY: `_api` holds `nv_rs_rm_api_lock` and `pci` belongs to `lease`.
+        unsafe {
+            crate::rmapi_node::stage1_vram_carve_constraints(
+                pci,
+                &mut stage1_retired_pages.0,
+                &mut stage1_reserved_ranges.0,
+            )
+        }
+    } else {
+        false
+    };
+
     let mut guard = unsafe { lease.lock_register_io() }?;
 
     // Opt-in cold POST of a never-started Tesla P100 (GP100) from its own VBIOS DEVINIT
@@ -3466,6 +3489,8 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
                             fw,
                             vram,
                             flush_word,
+                            stage1_constraints_ok.then_some(stage1_retired_pages.0.as_slice()),
+                            stage1_reserved_ranges.0.as_slice(),
                         ) {
                             Ok(Some(res)) => {
                                 gp106_pmu_ls_ready = res.has_pmu && res.pmu_ls_ready;

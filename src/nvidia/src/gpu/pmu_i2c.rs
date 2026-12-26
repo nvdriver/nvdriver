@@ -176,28 +176,48 @@ impl CarveLayout {
         // RM `legacy_vram_window` cursor and below `probed`, aligned to 2 MiB (128 KiB WPR safe).
         let aligned_top = vram_bytes & !0x1f_ffff;
         let base = aligned_top.checked_sub(CARVE_BYTES)?;
-        let end = base.checked_add(CARVE_BYTES)?;
         if base < vram_bytes.saturating_sub(48 * 1024 * 1024) {
             return None;
         }
-        for &page in retired_pages {
-            let page_base = page & !(K4 - 1);
-            let page_end = page_base.checked_add(K4)?;
-            if page_base < end && page_end > base {
-                return None;
-            }
-        }
-        for range in reserved_ranges {
-            if range.bytes == 0 {
-                continue;
-            }
-            let range_end = range.base.checked_add(range.bytes)?;
-            if range.base < end && range_end > base {
-                return None;
-            }
+        if !range_is_clear(base, CARVE_BYTES, retired_pages, reserved_ranges) {
+            return None;
         }
         Some(Self { base })
     }
+}
+
+/// Returns `true` iff `[base, base + bytes)` is non-overflowing and disjoint from
+/// every 4 KiB page in `retired_pages` and every non-empty interval in `reserved_ranges`.
+pub fn range_is_clear(
+    base: u64,
+    bytes: u64,
+    retired_pages: &[u64],
+    reserved_ranges: &[ReservedRange],
+) -> bool {
+    let Some(end) = base.checked_add(bytes) else {
+        return false;
+    };
+    for &page in retired_pages {
+        let page_base = page & !(K4 - 1);
+        let Some(page_end) = page_base.checked_add(K4) else {
+            return false;
+        };
+        if page_base < end && page_end > base {
+            return false;
+        }
+    }
+    for range in reserved_ranges {
+        if range.bytes == 0 {
+            continue;
+        }
+        let Some(range_end) = range.base.checked_add(range.bytes) else {
+            return false;
+        };
+        if range.base < end && range_end > base {
+            return false;
+        }
+    }
+    true
 }
 
 #[cfg(test)]

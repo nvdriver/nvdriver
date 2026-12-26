@@ -18,7 +18,7 @@ use crate::{
     acr_bringup::init_composed_in_place,
     devinit_bringup::HeapBuf,
     firmware_pack::{FirmwareFile, LoadedPack},
-    gp104_pmu_i2c::{is_wpr_unlocked, pramin_zero_range, Bus},
+    gp104_pmu_i2c::{is_wpr_unlocked, Bus},
     gpu::{DevinitProgress, Gp104PmuI2cRecovery, GpuLease, LockedGpuRegisters},
     nvdec_bringup::{Notes, Storage},
 };
@@ -43,6 +43,7 @@ use nv_rs_core::{
         lsf_entry::{BootstrapOwner, Entry, Loader, Policy},
         lsf_image::{Layout, Signature},
         nvdec_hs_run as hs,
+        pmu_i2c::{self, ReservedRange},
         registers::RegisterIo,
         wpr_blob::{self, Client, Composed, Image},
     },
@@ -78,6 +79,7 @@ const ACR_SENTINEL_MB0: u32 = 0xcafe_beef;
 /// (below the top 1 MiB VBIOS/firmware reservation).
 const WPR_PRIMARY_OFFSET_FROM_TOP: u64 = 0x0040_0000;
 const WPR_SHADOW_OFFSET_FROM_TOP: u64 = 0x0060_0000;
+const WPR_MAX_ALLOC_BYTES: u64 = WPR_SHADOW_OFFSET_FROM_TOP - WPR_PRIMARY_OFFSET_FROM_TOP;
 const MIN_STAGE1_VRAM_BYTES: u64 = 0x0400_0000;
 const ZERO_PAGE_BYTES: usize = 0x1000;
 
@@ -203,13 +205,17 @@ impl Gp106Stage1Firmware {
 
     /// Returns the first non-`-ENOENT` acquisition error among required GR boot files (`FECS`/`GPCCS`).
     pub(crate) fn boot_gr_error(&self) -> Option<i32> {
-        let errs = &self.store().errs;
-        for err in &errs[..FW_REQUIRED_COUNT] {
-            if *err != 0 && *err != -2 {
-                return Some(*err);
-            }
-        }
-        None
+        const GR_BOOT_INDICES: [usize; FW_REQUIRED_COUNT] = [
+            FW_FECS_BL,
+            FW_FECS_INST,
+            FW_FECS_DATA,
+            FW_FECS_SIG,
+            FW_GPCCS_BL,
+            FW_GPCCS_INST,
+            FW_GPCCS_DATA,
+            FW_GPCCS_SIG,
+        ];
+        self.first_unexpected_err(&GR_BOOT_INDICES)
     }
 
     fn slot_err(&self, index: usize) -> i32 {
@@ -382,9 +388,17 @@ fn vpr_scrub_needed(vpr_idx2: u32, wpr2_lo: u32, wpr2_hi: u32) -> bool {
     vpr_in_use || wpr2_active
 }
 
-/// Computes `(wpr_primary, wpr_shadow)` below VRAM top only when both lie strictly
-/// above `legacy_vram_window`'s RM allocator cursor (`vram_cursor`).
-fn stage1_wpr_placement(vram_bytes: u64) -> Option<(u64, u64)> {
+/// Computes `(wpr_primary, wpr_shadow)` below VRAM top only when both complete
+/// `WPR_MAX_ALLOC_BYTES` slots lie strictly above `legacy_vram_window`'s RM
+/// allocator cursor (`vram_cursor`) and are disjoint from every InfoROM PBL
+/// retired 4 KiB page and every caller-supplied reserved VRAM range. Fails
+/// closed (`None`) when `retired_pages` is `None` (constraints could not be verified).
+fn stage1_wpr_placement(
+    vram_bytes: u64,
+    retired_pages: Option<&[u64]>,
+    reserved_ranges: &[ReservedRange],
+) -> Option<(u64, u64)> {
+    let retired = retired_pages?;
     if vram_bytes < MIN_STAGE1_VRAM_BYTES {
         return None;
     }
@@ -392,6 +406,11 @@ fn stage1_wpr_placement(vram_bytes: u64) -> Option<(u64, u64)> {
     let wpr_primary = vram_bytes.checked_sub(WPR_PRIMARY_OFFSET_FROM_TOP)?;
     let wpr_shadow = vram_bytes.checked_sub(WPR_SHADOW_OFFSET_FROM_TOP)?;
     if wpr_shadow < vram_cursor || wpr_primary <= wpr_shadow {
+        return None;
+    }
+    if !pmu_i2c::range_is_clear(wpr_primary, WPR_MAX_ALLOC_BYTES, retired, reserved_ranges)
+        || !pmu_i2c::range_is_clear(wpr_shadow, WPR_MAX_ALLOC_BYTES, retired, reserved_ranges)
+    {
         return None;
     }
     Some((wpr_primary, wpr_shadow))
@@ -773,6 +792,8 @@ pub(crate) fn check_wpr1_ownership_under_guard(
 fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
     io: &mut R,
     vram_bytes: u64,
+    retired_pages: Option<&[u64]>,
+    reserved_ranges: &[ReservedRange],
     runtime_pack: Option<&Pack<'a>>,
     acr_pack: Option<&Pack<'a>>,
     sec2_fallback: Option<(&'a [u8], &'a [u8], &'a [u8])>,
@@ -790,7 +811,9 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
     if !has_unload && fw_errs.unload != -2 {
         return Err(fw_errs.unload);
     }
-    let Some((wpr_primary, wpr_shadow)) = stage1_wpr_placement(vram_bytes) else {
+    let Some((wpr_primary, wpr_shadow)) =
+        stage1_wpr_placement(vram_bytes, retired_pages, reserved_ranges)
+    else {
         return Ok(None);
     };
     if acr_pack.is_none() && !has_ucode_load {
@@ -1291,8 +1314,16 @@ fn pulse_falcon_engctl_io<R: RegisterIo>(
 ) -> Result<(), i32> {
     let ctl = read_checked_u32_io(io, base + 0x3c0)?;
     io.write32(base + 0x3c0, ctl | 1).map_err(|_| -5)?;
+    let asserted = read_checked_u32_io(io, base + 0x3c0)?;
+    if (asserted & 1) == 0 {
+        return Err(-5);
+    }
     delay();
     io.write32(base + 0x3c0, ctl & !1).map_err(|_| -5)?;
+    let deasserted = read_checked_u32_io(io, base + 0x3c0)?;
+    if (deasserted & 1) != 0 {
+        return Err(-5);
+    }
     Ok(())
 }
 
@@ -1354,6 +1385,68 @@ fn load_and_start_hs_falcon(
 }
 
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn upload_wpr_pair_io<R: pramin::Registers>(
+    io: &mut R,
+    win: &mut pramin::Window,
+    zero_page: &[u8],
+    readback_buf: &mut [u8],
+    wpr_primary: u64,
+    wpr_shadow: u64,
+    blob: &[u8],
+    alloc_bytes: u32,
+) -> Result<(u32, u32), i32> {
+    let alloc = alloc_bytes as usize;
+    if blob.len() < 4
+        || blob.len() > alloc
+        || zero_page.is_empty()
+        || readback_buf.len() < 4
+        || wpr_primary <= wpr_shadow
+        || u64::from(alloc_bytes) > (wpr_primary - wpr_shadow)
+        || u64::from(alloc_bytes) > WPR_PRIMARY_OFFSET_FROM_TOP
+    {
+        return Err(-22);
+    }
+    let mut readbacks = [0u32; 2];
+    for (slot, addr) in [wpr_primary, wpr_shadow].into_iter().enumerate() {
+        win.write(io, addr, blob).map_err(|_| -5)?;
+        let mut pad_off = blob.len();
+        while pad_off < alloc {
+            let chunk = (alloc - pad_off).min(zero_page.len());
+            win.write(io, addr + pad_off as u64, &zero_page[..chunk])
+                .map_err(|_| -5)?;
+            pad_off += chunk;
+        }
+        // Verify the entire payload AND zero-padded tail in bounded chunks so a
+        // silently dropped PRAMIN write anywhere in either WPR image aborts before SEC2 launch.
+        let mut off = 0usize;
+        while off < blob.len() {
+            let chunk = (blob.len() - off).min(readback_buf.len());
+            win.read(io, addr + off as u64, &mut readback_buf[..chunk])
+                .map_err(|_| -5)?;
+            if !idx::eq(&readback_buf[..chunk], &blob[off..off + chunk]) {
+                return Err(-5);
+            }
+            if off == 0 {
+                readbacks[slot] = idx::u32(readback_buf, 0);
+            }
+            off += chunk;
+        }
+        let max_pad_chunk = readback_buf.len().min(zero_page.len());
+        while off < alloc {
+            let chunk = (alloc - off).min(max_pad_chunk);
+            win.read(io, addr + off as u64, &mut readback_buf[..chunk])
+                .map_err(|_| -5)?;
+            if !idx::eq(&readback_buf[..chunk], &zero_page[..chunk]) {
+                return Err(-5);
+            }
+            off += chunk;
+        }
+    }
+    Ok((readbacks[0], readbacks[1]))
+}
+
+#[inline(never)]
 #[cfg_attr(test, allow(unreachable_pub))]
 pub(crate) fn upload_wpr_pair(
     guard: &mut LockedGpuRegisters,
@@ -1363,7 +1456,6 @@ pub(crate) fn upload_wpr_pair(
     alloc_bytes: u32,
 ) -> Result<(u32, u32), i32> {
     let alloc = alloc_bytes as usize;
-    const WPR_READBACK_BYTES: usize = 64;
     if blob.len() < 4
         || blob.len() > alloc
         || wpr_primary <= wpr_shadow
@@ -1372,41 +1464,23 @@ pub(crate) fn upload_wpr_pair(
     {
         return Err(-22);
     }
-    let check_len = blob.len().min(WPR_READBACK_BYTES);
     let zero_page = HeapBuf::alloc(ZERO_PAGE_BYTES).ok_or(-12)?;
+    let mut readback_buf = HeapBuf::alloc(ZERO_PAGE_BYTES).ok_or(-12)?;
     let mut win = pramin::Window::new();
     crate::gp104_pmu_i2c::refresh_pramin_window(guard, &mut win).map_err(|_| -5)?;
-    let res = (|| -> Result<(u32, u32), i32> {
-        let mut readbacks = [0u32; 2];
-        for (slot, addr) in [wpr_primary, wpr_shadow].into_iter().enumerate() {
-            {
-                let mut bus = Bus(guard);
-                win.write(&mut bus, addr, blob).map_err(|_| -5)?;
-            }
-            let pad = (alloc - blob.len()) as u64;
-            if pad > 0 {
-                pramin_zero_range(
-                    guard,
-                    &mut win,
-                    zero_page.as_slice(),
-                    addr + blob.len() as u64,
-                    pad,
-                )
-                .map_err(|_| -5)?;
-            }
-            let mut rb = [0u8; WPR_READBACK_BYTES];
-            {
-                let mut bus = Bus(guard);
-                win.read(&mut bus, addr, &mut rb[..check_len])
-                    .map_err(|_| -5)?;
-            }
-            if !idx::eq(&rb[..check_len], &blob[..check_len]) {
-                return Err(-5);
-            }
-            readbacks[slot] = idx::u32(&rb, 0);
-        }
-        Ok((readbacks[0], readbacks[1]))
-    })();
+    let res = {
+        let mut bus = Bus(guard);
+        upload_wpr_pair_io(
+            &mut bus,
+            &mut win,
+            zero_page.as_slice(),
+            readback_buf.as_mut_slice(),
+            wpr_primary,
+            wpr_shadow,
+            blob,
+            alloc_bytes,
+        )
+    };
     if win.recovery_required() || win.pending_restore().is_some() {
         let mut bus = Bus(guard);
         let _ = win.recover(&mut bus);
@@ -2369,6 +2443,7 @@ fn resolve_optional_pack<'a>(
 /// when WPR1 is already locked) are unavailable. Hardware failures during scrubbing,
 /// unloading, WPR1 upload, or SEC2 HS execution always propagate as `Err(...)`.
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_stage1_acr(
     guard: &mut LockedGpuRegisters,
     legacy_fw: &Result<LoadedPack, crate::firmware_pack::Error>,
@@ -2376,6 +2451,8 @@ pub(crate) fn run_stage1_acr(
     fw: &Gp106Stage1Firmware,
     vram_bytes: u64,
     flush_word: Option<u32>,
+    retired_pages: Option<&[u64]>,
+    reserved_ranges: &[ReservedRange],
 ) -> Result<Option<Stage1Result>, Stage1Error> {
     // Reject foreign-owned locked WPR1 before any `Ok(None)` fallback (including
     // incomplete GR firmware) so the caller never falls through to legacy ACR
@@ -2437,6 +2514,8 @@ pub(crate) fn run_stage1_acr(
         stage1_preflight_io(
             &mut io,
             vram_bytes,
+            retired_pages,
+            reserved_ranges,
             runtime_pack.as_ref(),
             acr_pack,
             sec2_fallback,
@@ -3380,12 +3459,54 @@ pub(crate) mod tests {
         // Full 6 GiB GP106M VRAM: top guard easily contains shadow & primary above cursor.
         let vram_6g = 0x1_8000_0000u64;
         let (cursor_6g, _, _) = vram::legacy_vram_window(ChipId::Gp106, vram_6g);
-        let (primary, shadow) = stage1_wpr_placement(vram_6g).expect("6 GiB fits WPR1/shadow");
+        let (primary, shadow) =
+            stage1_wpr_placement(vram_6g, Some(&[]), &[]).expect("6 GiB fits WPR1/shadow");
         assert!(shadow >= cursor_6g && primary > shadow && primary < vram_6g);
+
+        // Fail closed when InfoROM PBL / carve constraints could not be verified (`None`).
+        assert_eq!(stage1_wpr_placement(vram_6g, None, &[]), None);
+
+        // Reject any retired 4 KiB page inside either fixed 2 MiB WPR allocation,
+        // while permitting retired pages outside both WPR slots.
+        assert_eq!(
+            stage1_wpr_placement(vram_6g, Some(&[primary + 0x10_0000]), &[]),
+            None
+        );
+        assert_eq!(
+            stage1_wpr_placement(vram_6g, Some(&[shadow + 0x1f_f000]), &[]),
+            None
+        );
+        assert!(stage1_wpr_placement(vram_6g, Some(&[shadow - 0x1000]), &[]).is_some());
+
+        // Reject any reserved range overlapping either WPR slot (or overflowing u64).
+        let overlap_primary = [ReservedRange {
+            base: primary + 0x8_0000,
+            bytes: 0x1000,
+        }];
+        let overlap_shadow = [ReservedRange {
+            base: shadow - 0x1000,
+            bytes: 0x2000,
+        }];
+        let disjoint_user = [ReservedRange {
+            base: 0,
+            bytes: cursor_6g,
+        }];
+        assert_eq!(
+            stage1_wpr_placement(vram_6g, Some(&[]), &overlap_primary),
+            None
+        );
+        assert_eq!(
+            stage1_wpr_placement(vram_6g, Some(&[]), &overlap_shadow),
+            None
+        );
+        assert!(stage1_wpr_placement(vram_6g, Some(&[]), &disjoint_user).is_some());
 
         // Small clamped VRAM (64 MiB): top guard is only 2 MiB, so 4/6 MiB offsets would
         // overlap the RM allocator window and must be rejected.
-        assert_eq!(stage1_wpr_placement(MIN_STAGE1_VRAM_BYTES), None);
+        assert_eq!(
+            stage1_wpr_placement(MIN_STAGE1_VRAM_BYTES, Some(&[]), &[]),
+            None
+        );
     }
 
     #[test]
@@ -3618,6 +3739,8 @@ pub(crate) mod tests {
             stage1_preflight_io(
                 &mut io,
                 vram_6g,
+                Some(&[]),
+                &[],
                 None,
                 None,
                 sec2_fb,
@@ -3641,6 +3764,8 @@ pub(crate) mod tests {
             stage1_preflight_io(
                 &mut io_no_retire,
                 vram_6g,
+                Some(&[]),
+                &[],
                 None,
                 None,
                 sec2_fb,
@@ -3665,6 +3790,8 @@ pub(crate) mod tests {
             stage1_preflight_io(
                 &mut io_unload_io_err,
                 vram_6g,
+                Some(&[]),
+                &[],
                 None,
                 None,
                 sec2_fb,
@@ -3697,6 +3824,8 @@ pub(crate) mod tests {
         let pf_pack_retire = stage1_preflight_io(
             &mut io_pack_retire,
             vram_6g,
+            Some(&[]),
+            &[],
             None,
             None,
             sec2_fb,
@@ -3732,6 +3861,8 @@ pub(crate) mod tests {
             stage1_preflight_io(
                 &mut io_no_pmu,
                 vram_6g,
+                Some(&[]),
+                &[],
                 None,
                 Some(&acr_pack),
                 sec2_fb,
@@ -3768,6 +3899,8 @@ pub(crate) mod tests {
             stage1_preflight_io(
                 &mut io_stub_pack,
                 vram_6g,
+                Some(&[]),
+                &[],
                 Some(&stub_runtime),
                 Some(&acr_pack),
                 sec2_fb,
@@ -3797,6 +3930,8 @@ pub(crate) mod tests {
             stage1_preflight_io(
                 &mut io_no_scrub,
                 vram_6g,
+                Some(&[]),
+                &[],
                 None,
                 None,
                 sec2_fb,
@@ -3836,6 +3971,8 @@ pub(crate) mod tests {
                 stage1_preflight_io(
                     &mut io_foreign,
                     vram_6g,
+                    Some(&[]),
+                    &[],
                     None,
                     None,
                     sec2_fb,
@@ -3913,6 +4050,8 @@ pub(crate) mod tests {
                 stage1_preflight_io(
                     &mut fault_io,
                     vram_6g,
+                    Some(&[]),
+                    &[],
                     None,
                     None,
                     sec2_fb,
@@ -4009,6 +4148,8 @@ pub(crate) mod tests {
             (SEC2_BASE + 0x100, 0xbadf_0010),
             (SEC2_BASE + 0x8, 0x0),
             (SEC2_BASE + 0x240, 0x2),
+            (SEC2_BASE + 0x3c0, 0x10),
+            (SEC2_BASE + 0x3c0, 0x11),
             (SEC2_BASE + 0x3c0, 0x10),
             (SEC2_BASE + 0x10c, 0x0),
             (SEC2_BASE + 0x240, 0x0),
@@ -4126,18 +4267,152 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn pulse_falcon_engctl_rejects_pri_fault_without_writes() {
+    fn pulse_falcon_engctl_rejects_pri_fault_and_unverified_reset_transitions() {
         for fault in [u32::MAX, 0xbadf_5040] {
             let mut io = MockIo::new(&[(SEC2_BASE + 0x3c0, fault)]);
             assert_eq!(pulse_falcon_engctl_io(&mut io, SEC2_BASE, || {}), Err(-5));
             assert!(io.writes.is_empty());
         }
-        let mut ok_io = MockIo::new(&[(SEC2_BASE + 0x3c0, 0x10)]);
+        // Reset assertion write ignored (bit 0 reads back 0) -> must abort before deasserting.
+        let mut stuck_low = MockIo::new(&[(SEC2_BASE + 0x3c0, 0x10), (SEC2_BASE + 0x3c0, 0x10)]);
+        assert_eq!(
+            pulse_falcon_engctl_io(&mut stuck_low, SEC2_BASE, || {}),
+            Err(-5)
+        );
+        assert_eq!(stuck_low.writes, std::vec![(SEC2_BASE + 0x3c0, 0x11)]);
+
+        // Reset deassertion write ignored (bit 0 stays 1) -> must fail closed.
+        let mut stuck_high = MockIo::new(&[
+            (SEC2_BASE + 0x3c0, 0x10),
+            (SEC2_BASE + 0x3c0, 0x11),
+            (SEC2_BASE + 0x3c0, 0x11),
+        ]);
+        assert_eq!(
+            pulse_falcon_engctl_io(&mut stuck_high, SEC2_BASE, || {}),
+            Err(-5)
+        );
+
+        // PRI fault on deassertion readback -> must fail closed.
+        let mut deassert_fault = MockIo::new(&[
+            (SEC2_BASE + 0x3c0, 0x10),
+            (SEC2_BASE + 0x3c0, 0x11),
+            (SEC2_BASE + 0x3c0, 0xbadf_0000),
+        ]);
+        assert_eq!(
+            pulse_falcon_engctl_io(&mut deassert_fault, SEC2_BASE, || {}),
+            Err(-5)
+        );
+
+        let mut ok_io = MockIo::new(&[
+            (SEC2_BASE + 0x3c0, 0x10),
+            (SEC2_BASE + 0x3c0, 0x11),
+            (SEC2_BASE + 0x3c0, 0x10),
+        ]);
         assert_eq!(pulse_falcon_engctl_io(&mut ok_io, SEC2_BASE, || {}), Ok(()));
         assert_eq!(
             ok_io.writes,
             std::vec![(SEC2_BASE + 0x3c0, 0x11), (SEC2_BASE + 0x3c0, 0x10)]
         );
+    }
+
+    #[test]
+    fn upload_wpr_pair_verifies_full_payload_and_pad_past_64_bytes() {
+        struct MockPraminIo {
+            base_reg: u32,
+            vram_base: u64,
+            vram: Vec<u8>,
+            drop_write_vram_addr: Option<u64>,
+        }
+        impl pramin::Registers for MockPraminIo {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == 0x1700 {
+                    return Ok(self.base_reg);
+                }
+                if (0x70_0000..0x80_0000).contains(&offset) {
+                    let vram_addr =
+                        (u64::from(self.base_reg & 0x0fff_ffff) << 16) + u64::from(offset - 0x70_0000);
+                    let rel = (vram_addr.checked_sub(self.vram_base).ok_or(NvStatus(0xffff))?) as usize;
+                    let bytes = self.vram.get(rel..rel + 4).ok_or(NvStatus(0xffff))?;
+                    return Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
+                }
+                Ok(0)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == 0x1700 {
+                    self.base_reg = value;
+                    return Ok(());
+                }
+                if (0x70_0000..0x80_0000).contains(&offset) {
+                    let vram_addr =
+                        (u64::from(self.base_reg & 0x0fff_ffff) << 16) + u64::from(offset - 0x70_0000);
+                    if self.drop_write_vram_addr == Some(vram_addr) {
+                        return Ok(());
+                    }
+                    let rel = (vram_addr.checked_sub(self.vram_base).ok_or(NvStatus(0xffff))?) as usize;
+                    let slot = self.vram.get_mut(rel..rel + 4).ok_or(NvStatus(0xffff))?;
+                    slot.copy_from_slice(&value.to_le_bytes());
+                }
+                Ok(())
+            }
+        }
+
+        let wpr_shadow = 0x0040_0000u64;
+        let wpr_primary = 0x0060_0000u64;
+        let mut blob = std::vec![0u8; 512];
+        for (i, b) in blob.iter_mut().enumerate() {
+            *b = ((i * 7 + 0x13) & 0xff) as u8;
+        }
+        let expected_w0 = u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]);
+        let zero_page = [0u8; 256];
+        let mut rb_buf = [0u8; 256];
+
+        // Healthy upload verifies both full payload (512 B) and zero-padded tail (512 B).
+        let mut ok_io = MockPraminIo {
+            base_reg: 0,
+            vram_base: wpr_shadow,
+            vram: std::vec![0xaa; 0x0021_0000],
+            drop_write_vram_addr: None,
+        };
+        let mut win = pramin::Window::new();
+        assert_eq!(
+            upload_wpr_pair_io(
+                &mut ok_io,
+                &mut win,
+                &zero_page,
+                &mut rb_buf,
+                wpr_primary,
+                wpr_shadow,
+                &blob,
+                1024,
+            ),
+            Ok((expected_w0, expected_w0))
+        );
+
+        // Fault injection: silently dropped PRAMIN write past byte 63 in primary payload,
+        // in shadow payload, and in zero-padded tail must each fail with `Err(-5)`.
+        for bad_addr in [wpr_primary + 128, wpr_shadow + 256, wpr_primary + 700] {
+            let mut bad_io = MockPraminIo {
+                base_reg: 0,
+                vram_base: wpr_shadow,
+                vram: std::vec![0xaa; 0x0021_0000],
+                drop_write_vram_addr: Some(bad_addr),
+            };
+            let mut bad_win = pramin::Window::new();
+            assert_eq!(
+                upload_wpr_pair_io(
+                    &mut bad_io,
+                    &mut bad_win,
+                    &zero_page,
+                    &mut rb_buf,
+                    wpr_primary,
+                    wpr_shadow,
+                    &blob,
+                    1024,
+                ),
+                Err(-5),
+                "dropped write at 0x{bad_addr:x} must fail readback"
+            );
+        }
     }
 
     #[test]
@@ -4405,6 +4680,8 @@ pub(crate) mod tests {
         let pf = stage1_preflight_io(
             &mut io,
             0x1_8000_0000,
+            Some(&[]),
+            &[],
             Some(&runtime_pack),
             Some(&acr_pack),
             None,
@@ -4604,6 +4881,8 @@ pub(crate) mod tests {
             stage1_preflight_io(
                 &mut io_load_err,
                 vram_6g,
+                Some(&[]),
+                &[],
                 None,
                 None,
                 sec2_fb,
@@ -4628,6 +4907,8 @@ pub(crate) mod tests {
             stage1_preflight_io(
                 &mut io_sec2_err,
                 vram_6g,
+                Some(&[]),
+                &[],
                 None,
                 None,
                 None,
@@ -4655,6 +4936,8 @@ pub(crate) mod tests {
             stage1_preflight_io(
                 &mut io_scrub_err,
                 vram_6g,
+                Some(&[]),
+                &[],
                 None,
                 None,
                 sec2_fb,

@@ -34,45 +34,42 @@ int nv_rs_software_manager_lock(void) { return 0; }
 void nv_rs_software_manager_unlock(void) {}
 static const uint8_t *fixture_firmware_data;
 static size_t fixture_firmware_size;
+/* Unified firmware registry: slots [0, NV_RS_TEST_FILES) are indexed by
+ * fixture_firmware_file_set; slots [NV_RS_TEST_FILES, NV_RS_TEST_FILES_CAP)
+ * hold named registrations and error injections via fixture_firmware_register*. */
+#define NV_RS_TEST_FILES 3u
+#define NV_RS_TEST_FILES_CAP 32u
 struct fixture_fw_entry {
-    const char *path;
+    const char *name;
     const uint8_t *data;
     size_t size;
     int err;
 };
-static struct fixture_fw_entry fixture_fw_paths[24];
+static struct fixture_fw_entry fixture_firmware_files[NV_RS_TEST_FILES_CAP];
+static u32 fixture_firmware_open;
 void fixture_firmware_set(const uint8_t *data, size_t size)
 { fixture_firmware_data = data; fixture_firmware_size = size; }
+static void fixture_firmware_set_named(const char *path, const uint8_t *data, size_t size, int err)
+{
+    for (u32 i = NV_RS_TEST_FILES; i < NV_RS_TEST_FILES_CAP; ++i) {
+        if (!fixture_firmware_files[i].name || strcmp(fixture_firmware_files[i].name, path) == 0) {
+            fixture_firmware_files[i].name = path;
+            fixture_firmware_files[i].data = data;
+            fixture_firmware_files[i].size = size;
+            fixture_firmware_files[i].err = err;
+            return;
+        }
+    }
+}
 void fixture_firmware_clear_paths(void)
-{ memset(fixture_fw_paths, 0, sizeof(fixture_fw_paths)); }
+{
+    memset(&fixture_firmware_files[NV_RS_TEST_FILES], 0,
+           sizeof(fixture_firmware_files[0]) * (NV_RS_TEST_FILES_CAP - NV_RS_TEST_FILES));
+}
 void fixture_firmware_register(const char *path, const uint8_t *data, size_t size)
-{
-    for (size_t i = 0; i < 24; i++) {
-        if (!fixture_fw_paths[i].path || strcmp(fixture_fw_paths[i].path, path) == 0) {
-            fixture_fw_paths[i].path = path;
-            fixture_fw_paths[i].data = data;
-            fixture_fw_paths[i].size = size;
-            fixture_fw_paths[i].err = 0;
-            return;
-        }
-    }
-}
+{ fixture_firmware_set_named(path, data, size, 0); }
 void fixture_firmware_register_err(const char *path, int err)
-{
-    for (size_t i = 0; i < 24; i++) {
-        if (!fixture_fw_paths[i].path || strcmp(fixture_fw_paths[i].path, path) == 0) {
-            fixture_fw_paths[i].path = path;
-            fixture_fw_paths[i].data = NULL;
-            fixture_fw_paths[i].size = 0;
-            fixture_fw_paths[i].err = err;
-            return;
-        }
-    }
-}
-/* Files by name come before the one blob that stands for every name. */
-#define NV_RS_TEST_FILES 3u
-static struct { const char *name; const uint8_t *data; size_t size; } fixture_firmware_files[NV_RS_TEST_FILES];
-static u32 fixture_firmware_open;
+{ fixture_firmware_set_named(path, NULL, 0, err); }
 void fixture_firmware_file_set(u32 slot, const char *name, const uint8_t *data, size_t size)
 {
     if (slot >= NV_RS_TEST_FILES)
@@ -80,6 +77,7 @@ void fixture_firmware_file_set(u32 slot, const char *name, const uint8_t *data, 
     fixture_firmware_files[slot].name = name;
     fixture_firmware_files[slot].data = data;
     fixture_firmware_files[slot].size = size;
+    fixture_firmware_files[slot].err = 0;
 }
 /* Requests that were not released yet. */
 u32 fixture_firmware_held(void) { return fixture_firmware_open; }
@@ -90,22 +88,22 @@ int nv_rs_firmware_request(void *pci, const uint8_t *name, const uint8_t **data,
 
     (void)pci;
     if (name) {
-        for (size_t i = 0; i < 24; i++) {
-            if (fixture_fw_paths[i].path &&
-                strcmp(fixture_fw_paths[i].path, (const char *)name) == 0) {
-                if (fixture_fw_paths[i].err != 0)
-                    return fixture_fw_paths[i].err;
-                ++fixture_firmware_open;
-                *data = fixture_fw_paths[i].data;
-                *size = fixture_fw_paths[i].size;
-                *handle = (void *)fixture_fw_paths[i].data;
-                return 0;
-            }
-        }
-        for (u32 i = 0; i < NV_RS_TEST_FILES; ++i) {
-            if (fixture_firmware_files[i].name && !strcmp(fixture_firmware_files[i].name, (const char *)name)) {
+        /* Scan named registrations [NV_RS_TEST_FILES, cap) before indexed slots [0, NV_RS_TEST_FILES). */
+        for (u32 i = NV_RS_TEST_FILES_CAP; i-- > 0; ) {
+            if (fixture_firmware_files[i].name &&
+                strcmp(fixture_firmware_files[i].name, (const char *)name) == 0) {
+                if (fixture_firmware_files[i].err != 0)
+                    return fixture_firmware_files[i].err;
                 found = fixture_firmware_files[i].data;
                 bytes = fixture_firmware_files[i].size;
+                if (i >= NV_RS_TEST_FILES) {
+                    ++fixture_firmware_open;
+                    *data = found;
+                    *size = bytes;
+                    *handle = (void *)found;
+                    return 0;
+                }
+                break;
             }
         }
     }
