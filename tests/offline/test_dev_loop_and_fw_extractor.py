@@ -2070,12 +2070,18 @@ class TestExtractGv100Firmware(unittest.TestCase):
             # Compressed record (flags & 1 != 0, including stock metadata bits like 0xb)
             # must inflate to exactly decoded_size bytes; trailing bytes are ignored.
             deflated_16 = raw_deflate(b"0123456789abcdef")
-            comp_recs = [dict(r) for r in valid_recs]
-            comp_recs[0].update(flags=0xb, decoded_size=16, stored=deflated_16 + b"\x00\x00",
-                                stored_bytes=len(deflated_16) + 2)
-            pack.write_bytes(mod.pack_container(comp_recs))
-            proc = run_verify(pack, "gp104-runtime")
-            self.assertEqual(proc.returncode, 0, proc.stderr)
+            deflated_130k = raw_deflate(b"\x00" * 131072)
+            for label, payload, decoded_sz in (
+                ("small_with_trailing", deflated_16 + b"\x00\x00", 16),
+                ("multi_chunk_exact", deflated_130k + b"\x00", 131072),
+            ):
+                with self.subTest(valid_compressed=label):
+                    comp_recs = [dict(r) for r in valid_recs]
+                    comp_recs[0].update(flags=0xb, decoded_size=decoded_sz, stored=payload,
+                                        stored_bytes=len(payload))
+                    pack.write_bytes(mod.pack_container(comp_recs))
+                    proc = run_verify(pack, "gp104-runtime")
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
 
             for case, payload, decoded_sz, err_pat in (
                 ("invalid_block_type", b"\xff\xff\xff\xff", 16, "invalid compressed payload"),
@@ -2083,6 +2089,8 @@ class TestExtractGv100Firmware(unittest.TestCase):
                 ("truncated_stream", deflated_16[:-2], 16, "compressed size mismatch|invalid compressed payload"),
                 ("decoded_too_short", raw_deflate(b"short12bytes"), 16, "compressed size mismatch"),
                 ("decoded_too_long", raw_deflate(b"0123456789abcdefXXXX"), 16, "compressed size mismatch"),
+                ("multi_chunk_too_long", deflated_130k, 131071, "compressed size mismatch"),
+                ("multi_chunk_exact_boundary_overrun", deflated_130k, 65536, "compressed size mismatch"),
             ):
                 with self.subTest(compressed_case=case):
                     bad_comp = dict(valid_recs[0], flags=1, decoded_size=decoded_sz,

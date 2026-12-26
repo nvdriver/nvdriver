@@ -362,16 +362,26 @@ def verify_pack(pack_path: Path, family: str) -> None:
             # Real 580.178.04 descriptors carry metadata in higher flag bits (e.g. 0x2, 0xa, 0xb);
             # matching firmware_unpack::unpack, bit 0 selects raw DEFLATE and trailing bytes are ignored.
             inflater = zlib.decompressobj(-15)
+            decoded_len = 0
+            pending = payload
             try:
-                decoded = inflater.decompress(payload, decoded_size + 1)
+                while not inflater.eof:
+                    chunk_limit = min(65536, decoded_size - decoded_len + 1)
+                    chunk = inflater.decompress(pending, chunk_limit)
+                    decoded_len += len(chunk)
+                    if decoded_len > decoded_size:
+                        break
+                    pending = inflater.unconsumed_tail
+                    if not pending and not chunk:
+                        break
             except zlib.error as exc:
                 raise SystemExit(
                     f"firmware pack invalid compressed payload at {index}: {pack_path}: {exc}"
                 ) from exc
-            if not inflater.eof or len(decoded) != decoded_size:
+            if not inflater.eof or decoded_len != decoded_size:
                 raise SystemExit(
                     f"firmware pack compressed size mismatch at {index} "
-                    f"(decoded={len(decoded)}, expected={decoded_size}, eof={inflater.eof}): {pack_path}"
+                    f"(decoded={decoded_len}, expected={decoded_size}, eof={inflater.eof}): {pack_path}"
                 )
     missing_bundles = sorted(expected_bundles - seen_bundles)
     # Match Pack::descriptor(), which looks up by descriptor ID regardless of
