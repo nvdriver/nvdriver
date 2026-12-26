@@ -10,12 +10,18 @@ use crate::{
     nvdec_bringup::Storage,
 };
 use nv_rs_abi::NvStatus;
-use nv_rs_core::gpu::{gr_load_sequence as load, memsys_zbc};
+use nv_rs_core::gpu::{
+    gp10x_mclk_p0::PCI_CONFIG_MIRROR, gr_golden, gr_load_sequence as load, memsys_zbc,
+};
 use nv_rs_core::gpu::pascal_sm_order::{
     PesMasks, MAX_DIST_WORDS, MAX_GPCS, MAX_GPC_ID_WORDS, MAX_PES_PER_GPC, MAX_TPCS,
     MAX_TPCS_PER_GPC,
 };
-use nv_rs_core::rmapi::gpu::GrFloorsweeping;
+use nv_rs_core::rmapi::{
+    brand_caps,
+    gpu::GrFloorsweeping,
+    node::{ATTACH_REGISTERS, ATTACH_VGX_FUSE},
+};
 use nv_rs_core::gpu::gp10x_gr_buffers;
 pub(crate) use gp10x_gr_buffers::{BUNDLE_BYTES, PAGEPOOL_BYTES};
 
@@ -361,8 +367,16 @@ impl GoldenInit {
             }
             guard.write(0x404488, 0x8000_0000 | word(&record[..4]))?;
         }
+        let scratch = gr_golden::mme_scratch(card_brand(guard)?, u32::from(topology.gpcs));
+        for (method, data) in gr_golden::MME_SCRATCH.into_iter().zip(scratch) {
+            guard.write(0x40448c, data)?;
+            guard.write(0x404488, 0x8000_0000 | method)?;
+        }
         let value = super::gp107_firmware::read_pri_status(guard, 0x419a3c)?;
         guard.write(0x419a3c, value & !0x14)?;
+        // `_nv031598rm`.
+        let value = super::gp107_firmware::read_pri_status(guard, 0x408804)?;
+        guard.write(0x408804, value | 0x0400_0000)?;
         if chip_gr(self.chip).r408840 {
             let value = guard.read(0x408840)?;
             guard.write(0x408840, value & !3)?;
@@ -404,6 +418,19 @@ impl GoldenInit {
         })();
         guard.write(0x400208, 0).and(result)
     }
+}
+
+/// The brand bits of this Pascal, as the RM API reports them.
+#[inline(never)]
+fn card_brand(guard: &mut LockedGpuRegisters) -> Result<u32, i32> {
+    let device = guard.read(PCI_CONFIG_MIRROR)?;
+    let subsystem = guard.read(PCI_CONFIG_MIRROR + 0x2c)?;
+    let mut words = [0; 4];
+    // The fourth word is the Titan fuse of GV100.
+    for (word, register) in words.iter_mut().zip(&ATTACH_REGISTERS[ATTACH_VGX_FUSE..]).take(3) {
+        *word = guard.read(*register)?;
+    }
+    Ok(brand_caps::from_attach(false, device, subsystem, words))
 }
 
 fn word(bytes: &[u8]) -> u32 {

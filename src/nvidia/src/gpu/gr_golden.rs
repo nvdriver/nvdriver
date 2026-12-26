@@ -26,6 +26,9 @@ pub const FE_BUNDLE_DATA: u32 = 0x40_0204;
 pub const FE_BUNDLE_CONFIG: u32 = 0x40_0208;
 pub const FE_METHOD_ADDR: u32 = 0x40_4488;
 pub const FE_METHOD_DATA: u32 = 0x40_448c;
+/// Shadow scratch words 4 and 5 of the macro engine: methods `0x3410` and `0x3414` of class
+/// `0x902d`, as [`FE_METHOD_ADDR`] takes them.
+pub const MME_SCRATCH: [u32; 2] = [0x0d04_902d, 0x0d05_902d];
 pub const GR_CLK_GATE_CTRL: u32 = 0x40_0088;
 
 pub const FECS_METHOD_DATA: u32 = 0x40_9500;
@@ -835,6 +838,25 @@ fn replay_sw_method_init<I: Io>(io: &mut I, list: &[u8]) {
             first = false;
         }
         io.write32(FE_METHOD_ADDR, addr | 0x8000_0000);
+    }
+}
+
+/// The values of [`MME_SCRATCH`] that stock puts into the golden context after `sw_method_init`
+/// (`_nv033275rm`, from the brand and the GPC count in `_nv033662rm`).
+///
+/// The macros of NVIDIA's OpenGL library that set the polygon mode read them, and the library runs
+/// those macros at every change of the render target. They pass the words on as
+/// `SET_VPC_PERF_KNOB`. With bit 31 of the first word clear they also send method `0x1a24` of the
+/// 3D class, which holds a GTX 1070 up for about 100 us. Only the GP10x path loads them (stock
+/// divergence SD-284).
+pub const fn mme_scratch(brand_caps: u32, gpcs: u32) -> [u32; 2] {
+    use crate::rmapi::brand_caps::{QUADRO, TITAN};
+    if brand_caps & QUADRO != 0 {
+        [0, 0]
+    } else if brand_caps & TITAN != 0 {
+        [0x8000_0000, 0]
+    } else {
+        [0x9e1e_1e00, if gpcs == 1 { 0x38 } else { 0x0c0c_1838 }]
     }
 }
 
@@ -1849,6 +1871,27 @@ pub fn create_golden<I: Io>(
 
 #[cfg(test)]
 mod tests {
+    /// The first two rows are in stock's mmiotraces: a GTX 1070 (four GPCs) and a V100, which has
+    /// the Quadro bit. The others follow `_nv033662rm`.
+    #[test]
+    fn mme_scratch_follows_the_brand_and_the_gpc_count() {
+        use crate::rmapi::brand_caps::{NVS, QUADRO, TITAN};
+        for (brand, gpcs, words) in [
+            (0, 4, [0x9e1e_1e00, 0x0c0c_1838]),
+            (QUADRO, 6, [0, 0]),
+            (NVS, 2, [0x9e1e_1e00, 0x0c0c_1838]),
+            (0, 1, [0x9e1e_1e00, 0x38]),
+            (TITAN, 6, [0x8000_0000, 0]),
+            (TITAN, 1, [0x8000_0000, 0]),
+        ] {
+            assert_eq!(super::mme_scratch(brand, gpcs), words, "{brand:#x} {gpcs}");
+        }
+        // `0x404488` takes the class and the word index of the method.
+        for (method, entry) in [0x3410, 0x3414].into_iter().zip(super::MME_SCRATCH) {
+            assert_eq!(entry, (method >> 2) << 16 | 0x902d);
+        }
+    }
+
     // RC for one client's fault must not reset GR while another client's context is
     // the one resident on FECS.
     #[test]

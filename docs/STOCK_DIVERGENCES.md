@@ -4222,3 +4222,18 @@ a new entry starts at SD-26.
 - **Suspect it when:** such a program tears or runs faster than the monitor's refresh rate with a swap interval of 1.
 - **Code:** `src/nvidia/src/rmapi/disp_sw.rs` (comment `stock divergence SD-283`).
 - **Status:** open.
+
+### SD-284: only the GP10x graphics context has stock's polygon mode tuning words
+
+- **Stock:** ends the command list of the golden context with two words that the driver computes (`_nv033275rm`, methods
+  `0x3410` and `0x3414` of class `0x902d`, values from `_nv033662rm`), then sets bit 26 of `0x408804` (`_nv031598rm`), on
+  every GPU from Maxwell to Volta that supports 3D.
+- **nvdriver:** the live GP10x path does both. The context of GM107, GM20x and GP100 has neither. The one of GV100 has the
+  register bit but not the words, which are 0 on a V100 and `0x80000000`, 0 on a TITAN V.
+- **Why:** OpenGL runs only on GP10x so far, and only there the effect was measured.
+- **Stock's likely reason:** the words are performance settings that the macros of the OpenGL library apply.
+- **Suspect it when:** every change of the render target costs about 100 us, so that mipmaps, shadow maps and blurs are
+  slow while plain drawing runs at full speed.
+- **Code:** `src/nvidia/src/gpu/gr_golden.rs` (`mme_scratch`, comment `stock divergence SD-284`),
+  `src/nvidia/kernel/gp107_gr.rs` (`program`).
+- **Status:** open.
