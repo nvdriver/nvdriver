@@ -93,6 +93,10 @@ static const u32 nv_rs_hwmon_live_bits[NV_RS_HWMON_LIVE_COUNT] = {
 
 static_assert(sizeof(struct nv_rs_hwmon_sample) == 128,
               "nv_rs_hwmon_sample ABI mismatch with Rust HwmonSample");
+static_assert(sizeof(struct nv_rs_llm_health) == 128,
+              "nv_rs_llm_health ABI mismatch with Rust LlmHealth");
+static_assert(sizeof(struct nv_rs_deep_telemetry) == 144,
+              "nv_rs_deep_telemetry ABI mismatch with Rust R620DeepTelemetry");
 
 /*
  * CONFIG_HWMON is optional: Debian's cloud-amd64 kernel ships with it unset, and
@@ -143,6 +147,10 @@ u32 nv_rs_hwmon_poll_ms(void)
 extern void nv_rs_rmapi_node_lock(void);
 extern void nv_rs_rmapi_node_unlock(void);
 extern int nv_rs_ga10x_hwmon_poll(u32 gpu_id, struct nv_rs_hwmon_sample *out);
+extern int nv_rs_ga10x_set_power_limit_mw(u32 gpu_id, u32 limit_mw);
+extern int nv_rs_ga10x_llm_health(u32 gpu_id, struct nv_rs_llm_health *out);
+extern int nv_rs_ga10x_deep_telemetry(u32 gpu_id, u32 query_mask,
+                                      struct nv_rs_deep_telemetry *out);
 /* The GPU's RUSD session (0: none); needs no lock. */
 extern u32 nv_rs_ga10x_hwmon_session(u32 gpu_id);
 
@@ -840,7 +848,8 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
                                       u32 attr,
                                       int channel)
 {
-    (void)drvdata;
+    const struct nv_rs_hwmon_slot *slot = drvdata;
+
     switch (type) {
     case hwmon_temp:
         if (channel == 0) {
@@ -856,9 +865,12 @@ static umode_t nv_rs_hwmon_is_visible(const void *drvdata,
         }
         return 0;
     case hwmon_power:
-        if (channel == 0 &&
-            (attr == hwmon_power_average || attr == hwmon_power_cap))
-            return 0444;
+        if (channel == 0) {
+            if (attr == hwmon_power_average)
+                return 0444;
+            if (attr == hwmon_power_cap)
+                return (slot && !slot->poll_fn) ? 0644 : 0444;
+        }
         return 0;
     case hwmon_in:
         if (channel == 0 && attr == hwmon_in_input)
@@ -1273,9 +1285,44 @@ static const struct hwmon_channel_info *nv_rs_hwmon_info[] = {
     NULL,
 };
 
+static int nv_rs_hwmon_write(struct device *dev,
+                             enum hwmon_sensor_types type,
+                             u32 attr,
+                             int channel,
+                             long val)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    u32 gpu_id;
+    u32 limit_mw;
+    int rc;
+
+    if (!slot || channel != 0 || type != hwmon_power || attr != hwmon_power_cap)
+        return -EOPNOTSUPP;
+    if (slot->poll_fn || READ_ONCE(slot->removing))
+        return -EOPNOTSUPP;
+    /* Let firmware enforce exact board [min, max] (e.g. 55 W laptops); guard uW->mW bounds only. */
+    if (val < 1000000L || val > 1500000000L)
+        return -EINVAL;
+    limit_mw = (u32)(val / 1000L);
+    mutex_lock(&slot->poll_lock);
+    if (READ_ONCE(slot->removing)) {
+        mutex_unlock(&slot->poll_lock);
+        return -ENODEV;
+    }
+    gpu_id = READ_ONCE(slot->gpu_id);
+    nv_rs_rmapi_node_lock();
+    /* Rust reads back firmware's arbitrated limit and publishes via nv_rs_hwmon_set_limits
+     * while holding nv_rs_rmapi_node_lock(), preventing stale post-unlock overwrites. */
+    rc = nv_rs_ga10x_set_power_limit_mw(gpu_id, limit_mw);
+    nv_rs_rmapi_node_unlock();
+    mutex_unlock(&slot->poll_lock);
+    return rc;
+}
+
 static const struct hwmon_ops nv_rs_hwmon_ops = {
     .is_visible = nv_rs_hwmon_is_visible,
     .read = nv_rs_hwmon_read,
+    .write = nv_rs_hwmon_write,
     .read_string = nv_rs_hwmon_read_string,
 };
 
@@ -1374,12 +1421,337 @@ static ssize_t pstate_show(struct device *dev,
 }
 static DEVICE_ATTR_RO(pstate);
 
+static int nv_rs_hwmon_read_llm_health(struct nv_rs_hwmon_slot *slot,
+                                       bool refresh,
+                                       struct nv_rs_llm_health *out)
+{
+    int rc;
+    u32 gpu_id;
+
+    if (!slot || !out || slot->poll_fn || READ_ONCE(slot->removing))
+        return -ENODATA;
+    if (refresh)
+        nv_rs_hwmon_maybe_refresh(slot);
+    memset(out, 0, sizeof(*out));
+    nv_rs_rmapi_node_lock();
+    if (READ_ONCE(slot->removing)) {
+        nv_rs_rmapi_node_unlock();
+        return -ENODATA;
+    }
+    gpu_id = READ_ONCE(slot->gpu_id);
+    rc = nv_rs_ga10x_llm_health(gpu_id, out);
+    nv_rs_rmapi_node_unlock();
+    return rc == 0 ? 0 : -ENODATA;
+}
+
+static ssize_t fan_rpm_show(struct device *dev,
+                            struct device_attribute *attr,
+                            char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    struct nv_rs_llm_health h;
+    int rc;
+    (void)attr;
+
+    rc = nv_rs_hwmon_read_llm_health(slot, true, &h);
+    if (rc || !(h.valid_mask & NV_RS_LLM_VALID_FAN))
+        return -ENODATA;
+    if (h.valid_mask & NV_RS_LLM_VALID_FAN1)
+        return sysfs_emit(buf, "%u %u\n", h.fan_rpm_0, h.fan_rpm_1);
+    return sysfs_emit(buf, "%u\n", h.fan_rpm_0);
+}
+static DEVICE_ATTR_RO(fan_rpm);
+
+static ssize_t nvenc_util_pct_show(struct device *dev,
+                                   struct device_attribute *attr,
+                                   char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    struct nv_rs_llm_health h;
+    int rc;
+    (void)attr;
+
+    rc = nv_rs_hwmon_read_llm_health(slot, true, &h);
+    if (rc || !(h.valid_mask & NV_RS_LLM_VALID_VID_UTIL))
+        return -ENODATA;
+    return sysfs_emit(buf, "%u\n", h.nvenc_util_pct);
+}
+static DEVICE_ATTR_RO(nvenc_util_pct);
+
+static ssize_t nvdec_util_pct_show(struct device *dev,
+                                   struct device_attribute *attr,
+                                   char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    struct nv_rs_llm_health h;
+    int rc;
+    (void)attr;
+
+    rc = nv_rs_hwmon_read_llm_health(slot, true, &h);
+    if (rc || !(h.valid_mask & NV_RS_LLM_VALID_VID_UTIL))
+        return -ENODATA;
+    return sysfs_emit(buf, "%u\n", h.nvdec_util_pct);
+}
+static DEVICE_ATTR_RO(nvdec_util_pct);
+
+static ssize_t throttle_reasons_show(struct device *dev,
+                                     struct device_attribute *attr,
+                                     char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    struct nv_rs_llm_health h;
+    int rc;
+    (void)attr;
+
+    rc = nv_rs_hwmon_read_llm_health(slot, true, &h);
+    if (rc || !(h.valid_mask & NV_RS_LLM_VALID_THROTTLE))
+        return -ENODATA;
+    return sysfs_emit(buf, "0x%x\n", h.throttle_reasons);
+}
+static DEVICE_ATTR_RO(throttle_reasons);
+
+static ssize_t ecc_errors_show(struct device *dev,
+                               struct device_attribute *attr,
+                               char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    struct nv_rs_llm_health h;
+    int rc;
+    (void)attr;
+
+    rc = nv_rs_hwmon_read_llm_health(slot, true, &h);
+    if (rc || !(h.valid_mask & NV_RS_LLM_VALID_ECC))
+        return -ENODATA;
+    return sysfs_emit(buf, "corrected=%llu uncorrected=%llu\n",
+                      (unsigned long long)h.ecc_corrected,
+                      (unsigned long long)h.ecc_uncorrected);
+}
+static DEVICE_ATTR_RO(ecc_errors);
+
+static ssize_t pcie_errors_show(struct device *dev,
+                                struct device_attribute *attr,
+                                char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    struct nv_rs_llm_health h;
+    int rc;
+    (void)attr;
+
+    rc = nv_rs_hwmon_read_llm_health(slot, true, &h);
+    if (rc || !(h.valid_mask & NV_RS_LLM_VALID_PCIE))
+        return -ENODATA;
+    return sysfs_emit(buf, "gen=%u corr=%u fatal=%u\n",
+                      h.pcie_gen, h.pcie_corr_errors, h.pcie_fatal_errors);
+}
+static DEVICE_ATTR_RO(pcie_errors);
+
+static ssize_t gsp_health_show(struct device *dev,
+                               struct device_attribute *attr,
+                               char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    struct nv_rs_llm_health h;
+    int rc;
+    int len;
+    (void)attr;
+
+    rc = nv_rs_hwmon_read_llm_health(slot, false, &h);
+    if (rc)
+        return -ENODATA;
+    len = sysfs_emit(
+        buf,
+        "running=%u gmc=%u rusd=%u lockdown=%u init_ms=%u rpc_ok=%llu rpc_err=%llu "
+        "xids=%u last_xid=%u vram_total=%llu",
+        h.gsp_running, h.gmc_mode, h.rusd_linked, h.in_lockdown,
+        h.gsp_init_ms,
+        (unsigned long long)h.rpc_ok_count, (unsigned long long)h.rpc_err_count,
+        h.xid_count, h.last_xid,
+        (unsigned long long)h.vram_total_bytes);
+    if (h.valid_mask & NV_RS_LLM_VALID_VRAM_FREE)
+        len += sysfs_emit_at(buf, len, " vram_free=%llu",
+                             (unsigned long long)h.vram_free_bytes);
+    len += sysfs_emit_at(buf, len, " bar1=%llu",
+                         (unsigned long long)h.bar1_size_bytes);
+    if (h.valid_mask & NV_RS_LLM_VALID_GPC_BOUNDS)
+        len += sysfs_emit_at(buf, len, " gpc_min_mhz=%d gpc_max_mhz=%d",
+                             h.clk_gpc_min_mhz, h.clk_gpc_max_mhz);
+    if (h.valid_mask & NV_RS_LLM_VALID_MEM_BOUNDS)
+        len += sysfs_emit_at(buf, len, " mem_min_mhz=%d mem_max_mhz=%d",
+                             h.clk_mem_min_mhz, h.clk_mem_max_mhz);
+    len += sysfs_emit_at(buf, len, "\n");
+    return len;
+}
+static DEVICE_ATTR_RO(gsp_health);
+
+static int nv_rs_hwmon_read_deep(struct nv_rs_hwmon_slot *slot,
+                                 u32 query_mask,
+                                 struct nv_rs_deep_telemetry *out)
+{
+    int rc;
+    u32 gpu_id;
+
+    if (!slot || !out || slot->poll_fn || READ_ONCE(slot->removing))
+        return -ENODATA;
+    nv_rs_hwmon_maybe_refresh(slot);
+    memset(out, 0, sizeof(*out));
+    nv_rs_rmapi_node_lock();
+    if (READ_ONCE(slot->removing)) {
+        nv_rs_rmapi_node_unlock();
+        return -ENODATA;
+    }
+    gpu_id = READ_ONCE(slot->gpu_id);
+    rc = nv_rs_ga10x_deep_telemetry(gpu_id, query_mask, out);
+    nv_rs_rmapi_node_unlock();
+    return rc == 0 ? 0 : -ENODATA;
+}
+
+static ssize_t power_rails_show(struct device *dev,
+                                struct device_attribute *attr,
+                                char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    struct nv_rs_deep_telemetry d;
+    int rc;
+    int len = 0;
+    (void)attr;
+
+    rc = nv_rs_hwmon_read_deep(slot, NV_RS_DEEP_VALID_RAILS, &d);
+    if (rc || !(d.valid_mask & NV_RS_DEEP_VALID_RAILS))
+        return -ENODATA;
+    if (d.valid_mask & NV_RS_DEEP_VALID_TOTAL)
+        len += sysfs_emit_at(buf, len, "%stotal_mw=%u total_ma=%u total_mv=%u",
+                             len ? " " : "", d.total_mw, d.total_ma, d.total_mv);
+    if (d.valid_mask & NV_RS_DEEP_VALID_PEX12V)
+        len += sysfs_emit_at(buf, len, "%spex12v_mw=%u pex12v_ma=%u pex12v_mv=%u",
+                             len ? " " : "", d.pex12v_mw, d.pex12v_ma, d.pex12v_mv);
+    if (d.valid_mask & NV_RS_DEEP_VALID_EXT12V)
+        len += sysfs_emit_at(buf, len, "%sext12v_mw=%u ext12v_ma=%u ext12v_mv=%u",
+                             len ? " " : "", d.ext12v_mw, d.ext12v_ma, d.ext12v_mv);
+    if ((d.valid_mask & (NV_RS_DEEP_VALID_PEX12V | NV_RS_DEEP_VALID_EXT12V)) ==
+        (NV_RS_DEEP_VALID_PEX12V | NV_RS_DEEP_VALID_EXT12V)) {
+        int dv_mv = (int)d.pex12v_mv - (int)d.ext12v_mv;
+
+        len += sysfs_emit_at(buf, len, "%sdv_mv=%d", len ? " " : "", dv_mv);
+    }
+    if (d.valid_mask & NV_RS_DEEP_VALID_NVVDD)
+        len += sysfs_emit_at(buf, len, "%snvvdd_mw=%u nvvdd_ma=%u nvvdd_mv=%u",
+                             len ? " " : "", d.nvvdd_mw, d.nvvdd_ma, d.nvvdd_mv);
+    if (d.valid_mask & NV_RS_DEEP_VALID_MSVDD)
+        len += sysfs_emit_at(buf, len, "%smsvdd_mw=%u msvdd_ma=%u msvdd_mv=%u",
+                             len ? " " : "", d.msvdd_mw, d.msvdd_ma, d.msvdd_mv);
+    if (d.valid_mask & NV_RS_DEEP_VALID_INST_PWR)
+        len += sysfs_emit_at(buf, len, "%sinst_mw=%u", len ? " " : "", d.inst_power_mw);
+    if (len == 0)
+        return -ENODATA;
+    len += sysfs_emit_at(buf, len, "\n");
+    return len;
+}
+static DEVICE_ATTR_RO(power_rails);
+
+static ssize_t thermals_show(struct device *dev,
+                             struct device_attribute *attr,
+                             char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    struct nv_rs_deep_telemetry d;
+    int rc;
+    int len = 0;
+    (void)attr;
+
+    rc = nv_rs_hwmon_read_deep(slot, NV_RS_DEEP_VALID_THERMALS, &d);
+    if (rc || !(d.valid_mask & NV_RS_DEEP_VALID_THERMALS))
+        return -ENODATA;
+    if (d.valid_mask & NV_RS_DEEP_VALID_THERM_CORE)
+        len += sysfs_emit_at(buf, len, "%score_mc=%d", len ? " " : "", d.core_mc);
+    if (d.valid_mask & NV_RS_DEEP_VALID_THERM_HOTSPOT)
+        len += sysfs_emit_at(buf, len, "%shotspot_mc=%d", len ? " " : "", d.hotspot_mc);
+    if (d.valid_mask & NV_RS_DEEP_VALID_THERM_MEM)
+        len += sysfs_emit_at(buf, len, "%smem_mc=%d", len ? " " : "", d.mem_mc);
+    if (d.valid_mask & NV_RS_DEEP_VALID_THERM_LIMITS)
+        len += sysfs_emit_at(buf, len, "%starget_mc=%d slowdown_mc=%d shutdown_mc=%d",
+                             len ? " " : "", d.target_mc, d.slowdown_mc, d.shutdown_mc);
+    if (d.valid_mask & NV_RS_DEEP_VALID_HOTSPOT_MAX)
+        len += sysfs_emit_at(buf, len, "%shotspot_max_mc=%d", len ? " " : "", d.hotspot_max_mc);
+    if (d.valid_mask & NV_RS_DEEP_VALID_MEM_MAX)
+        len += sysfs_emit_at(buf, len, "%smem_max_mc=%d", len ? " " : "", d.mem_max_mc);
+    if (len == 0)
+        return -ENODATA;
+    len += sysfs_emit_at(buf, len, "\n");
+    return len;
+}
+static DEVICE_ATTR_RO(thermals);
+
+static ssize_t fan_pwm_pct_show(struct device *dev,
+                                struct device_attribute *attr,
+                                char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    struct nv_rs_deep_telemetry d;
+    int rc;
+    (void)attr;
+
+    rc = nv_rs_hwmon_read_deep(slot, NV_RS_DEEP_VALID_FAN_PWM, &d);
+    if (rc || !(d.valid_mask & NV_RS_DEEP_VALID_FAN_PWM))
+        return -ENODATA;
+    if (d.valid_mask & NV_RS_DEEP_VALID_FAN1_PWM)
+        return sysfs_emit(buf, "%u %u\n", d.fan0_pwm_pct, d.fan1_pwm_pct);
+    return sysfs_emit(buf, "%u\n", d.fan0_pwm_pct);
+}
+static DEVICE_ATTR_RO(fan_pwm_pct);
+
+static ssize_t die_info_show(struct device *dev,
+                             struct device_attribute *attr,
+                             char *buf)
+{
+    struct nv_rs_hwmon_slot *slot = dev_get_drvdata(dev);
+    struct nv_rs_deep_telemetry d;
+    int rc;
+    int len = 0;
+    (void)attr;
+
+    rc = nv_rs_hwmon_read_deep(slot, 0, &d);
+    if (rc || !(d.valid_mask & (NV_RS_DEEP_VALID_DIE_GPC |
+                                NV_RS_DEEP_VALID_DIE_ROP |
+                                NV_RS_DEEP_VALID_DIE_FB)))
+        return -ENODATA;
+    if (d.valid_mask & NV_RS_DEEP_VALID_DIE_GPC)
+        len += sysfs_emit_at(buf, len, "%sphys_gpc_mask=0x%x gpcs=%u",
+                             len ? " " : "", d.phys_gpc_mask, d.gpc_count);
+    if (d.valid_mask & NV_RS_DEEP_VALID_TPC)
+        len += sysfs_emit_at(buf, len, "%stpcs=%u sms=%u cuda_cores=%u",
+                             len ? " " : "", d.tpc_count, d.sm_count, d.sm_count * 128u);
+    if (d.valid_mask & NV_RS_DEEP_VALID_DIE_ROP)
+        len += sysfs_emit_at(buf, len, "%srops=%u",
+                             len ? " " : "", d.rop_count);
+    if (d.valid_mask & NV_RS_DEEP_VALID_DIE_FB)
+        len += sysfs_emit_at(buf, len, "%sl2_kib=%u bus_bits=%u ram_type=%u ram_vendor=%u",
+                             len ? " " : "", d.l2_kib, d.bus_bits,
+                             d.ram_type_vendor & 0xffffu, (d.ram_type_vendor >> 16) & 0xffffu);
+    if (d.valid_mask & NV_RS_DEEP_VALID_VIDEO_CLK)
+        len += sysfs_emit_at(buf, len, "%svideo_mhz=%u",
+                             len ? " " : "", d.video_clock_mhz);
+    len += sysfs_emit_at(buf, len, "\n");
+    return len;
+}
+static DEVICE_ATTR_RO(die_info);
+
 static struct attribute *nv_rs_hwmon_extra_attrs[] = {
     &dev_attr_gpc_clock_mhz.attr,
     &dev_attr_mem_clock_mhz.attr,
     &dev_attr_gpu_util_pct.attr,
     &dev_attr_mem_util_pct.attr,
     &dev_attr_pstate.attr,
+    &dev_attr_fan_rpm.attr,
+    &dev_attr_fan_pwm_pct.attr,
+    &dev_attr_nvenc_util_pct.attr,
+    &dev_attr_nvdec_util_pct.attr,
+    &dev_attr_throttle_reasons.attr,
+    &dev_attr_ecc_errors.attr,
+    &dev_attr_pcie_errors.attr,
+    &dev_attr_gsp_health.attr,
+    &dev_attr_power_rails.attr,
+    &dev_attr_thermals.attr,
+    &dev_attr_die_info.attr,
     NULL,
 };
 ATTRIBUTE_GROUPS(nv_rs_hwmon_extra);

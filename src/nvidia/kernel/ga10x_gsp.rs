@@ -1080,6 +1080,9 @@ pub(crate) struct Ga10xGsp {
     pub running: bool,
     pub in_lockdown: bool,
     pub last_os_error: u32,
+    pub gsp_init_ms: u32,
+    pub rpc_ok_count: u64,
+    pub rpc_err_count: u64,
     /// Saved GA100 factory HBM2e `HbmCoeff` when `ga100_hbm_ndiv` tuned the PLL (`0` = untouched).
     ga100_hbm_baseline: u32,
     seq_mismatch: u32,
@@ -3542,6 +3545,16 @@ impl Ga10xGsp {
         Ok(())
     }
 
+    /// Distinct logical Xid errors observed by this GSP instance (paired notifications counted once).
+    pub(crate) fn xid_count(&self) -> u32 {
+        self.xid.total
+    }
+
+    /// Most recent distinct logical Xid error number observed by this GSP instance (`0` if none).
+    pub(crate) fn last_xid(&self) -> u32 {
+        self.xid.last_xid
+    }
+
     /// Queues an `EVENT_OS_ERROR_LOG` for its `NVRM: Xid` line. A log that gets no such line keeps GSP-RM's text in a
     /// `ga10x:` line, which Xid parsers do not count: the log of an RC whose fallback line already printed (that line
     /// has none of the text), and a log a full ring drops.
@@ -3994,6 +4007,11 @@ impl Ga10xGsp {
                     .map_err(|e| (e, true)),
             }
         };
+        if matches!(r, Ok((0, _))) {
+            self.rpc_ok_count = self.rpc_ok_count.saturating_add(1);
+        } else {
+            self.rpc_err_count = self.rpc_err_count.saturating_add(1);
+        }
         // an `ECC_NOTIFIER_WRITE_ACK` a record read during the wait raised (`_issueRpcAsync` from the handler)
         self.flush_async();
         r
@@ -5459,9 +5477,10 @@ impl Ga10xGsp {
             INIT_DONE_TIMEOUT_MS,
         ) {
             Ok((res, _)) => {
+                let elapsed_ms = now_ns().saturating_sub(t0) / 1_000_000;
                 self.note(
                     b"GSP-RM up: ms after booter-load, result\0",
-                    (now_ns() - t0) / 1_000_000,
+                    elapsed_ms,
                     u64::from(res),
                     0,
                     0,
@@ -5474,6 +5493,7 @@ impl Ga10xGsp {
                     self.dump_libos_logs();
                     return Err(EIO);
                 }
+                self.gsp_init_ms = elapsed_ms.min(u64::from(u32::MAX)) as u32;
             }
             Err(e) => {
                 self.running = false;
@@ -6898,9 +6918,10 @@ impl Ga10xGsp {
             );
             EIO
         })?;
+        let init_ms = now_ns().saturating_sub(t0) / 1_000_000;
         self.note(
             b"gmc: GSP_INIT answered (ms after booter-load, NV_STATUS, static info bytes)\0",
-            (now_ns() - t0) / 1_000_000,
+            init_ms,
             u64::from(status),
             u64::from(len),
             0,
@@ -6911,6 +6932,7 @@ impl Ga10xGsp {
             self.dump_gmc();
             return Err(EIO);
         }
+        self.gsp_init_ms = init_ms.min(u64::from(u32::MAX)) as u32;
         let mut si = unsafe { Heap::<gsp_gmc::StaticInfo>::zeroed() }.ok_or(ENOMEM)?;
         let kv = &elem[ELEM_GMC_DATA..ELEM_GMC_DATA + len as usize];
         if let Err(e) = gsp_gmc::decode_static_info(kv, u64::from(len) / 8, si.get()) {

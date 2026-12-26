@@ -4852,24 +4852,6 @@ impl<A: RmAlloc> Table<A> {
         self.video_cache_valid = true;
         Ok(())
     }
-    #[inline(never)]
-    fn collect_occupied_with_engine(
-        &mut self,
-        engine: &dyn super::channel::Engine,
-        gpu: u32,
-    ) -> Result<usize, NvStatus> {
-        self.ensure_video_cache(gpu)?;
-        self.scratch.clear();
-        for i in 0..self.video_cache_len {
-            let ext = self.video_cache.as_slice()[i];
-            if !self.scratch.try_push(ext) {
-                return Err(status::INSUFFICIENT_RESOURCES);
-            }
-        }
-        self.append_video_pins(engine, gpu)?;
-        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
-        Ok(merge_sorted_extents(self.scratch.as_mut_slice()))
-    }
 
     fn append_video_pins(
         &mut self,
@@ -4896,6 +4878,41 @@ impl<A: RmAlloc> Table<A> {
             return Err(status::INSUFFICIENT_RESOURCES);
         }
         Ok(())
+    }
+
+    #[inline(never)]
+    fn collect_occupied_with_pins(
+        &mut self,
+        gpu: u32,
+        visit_bar1_pins: &mut dyn FnMut(&mut dyn FnMut(u64, u64) -> bool) -> bool,
+    ) -> Result<usize, NvStatus> {
+        self.ensure_video_cache(gpu)?;
+        self.scratch.clear();
+        for i in 0..self.video_cache_len {
+            let ext = self.video_cache.as_slice()[i];
+            if !self.scratch.try_push(ext) {
+                return Err(status::INSUFFICIENT_RESOURCES);
+            }
+        }
+        push_span_extents(
+            &self.scrub_spans,
+            |span| span.gpu == gpu && span.pinned,
+            &mut self.scratch,
+        )?;
+        let scratch = &mut self.scratch;
+        if !visit_bar1_pins(&mut |base, bytes| {
+            if bytes == 0 {
+                return true;
+            }
+            scratch.try_push(Extent {
+                base,
+                last: base.saturating_add(bytes - 1),
+            })
+        }) {
+            return Err(status::INSUFFICIENT_RESOURCES);
+        }
+        sort_extents_for_merge(self.scratch.as_mut_slice(), &mut self.sort_buf);
+        Ok(merge_sorted_extents(self.scratch.as_mut_slice()))
     }
 
     /// Gives the object in `slot` the backing `target`. Both backings are indexed: only the key changes, not the live
@@ -5346,6 +5363,14 @@ impl<A: RmAlloc> Table<A> {
             before = take(&obj, stamp);
         }
         Ok(())
+    }
+    #[inline(never)]
+    fn collect_occupied_with_engine(
+        &mut self,
+        engine: &dyn super::channel::Engine,
+        gpu: u32,
+    ) -> Result<usize, NvStatus> {
+        self.collect_occupied_with_pins(gpu, &mut |visit| engine.visit_bar1_pinned_vram(gpu, visit))
     }
 
     /// Allocates a video-memory extent (or scatter chain for non-contiguous requests) using
@@ -8860,6 +8885,27 @@ impl<A: RmAlloc> Table<A> {
             region,
         ))
     }
+    /// Read-only video-heap stats over `region` including pinned scrub spans and caller-supplied
+    /// dynamic BAR1 pinned ranges, without retrying pending unmaps (zero RPCs).
+    pub fn video_heap_stats_with_pins_no_retry(
+        &mut self,
+        gpu: u32,
+        region: Extent,
+        has_bar1_pins: bool,
+        visit_bar1_pins: &mut dyn FnMut(&mut dyn FnMut(u64, u64) -> bool) -> bool,
+    ) -> Result<(u64, u64), NvStatus> {
+        if region.base > region.last {
+            return Ok((0, 0));
+        }
+        if !has_bar1_pins && !self.has_pinned(gpu) {
+            return self.video_heap_stats(gpu, region);
+        }
+        let merged_len = self.collect_occupied_with_pins(gpu, visit_bar1_pins)?;
+        let (used, largest, _) =
+            Self::heap_stats_for_extents(&self.scratch.as_slice()[..merged_len], region);
+        Ok((used, largest))
+    }
+
     /// Calls `each(pid, bytes, share)` for every video memory object on `gpu`: what
     /// `_gpuCollectMemInfo` adds up for `NV2080_CTRL_CMD_GPU_GET_PID_INFO`. `bytes` is the
     /// object's length (`Memory::Length`). An object is shared when another object holds the

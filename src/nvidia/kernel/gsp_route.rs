@@ -1144,6 +1144,8 @@ struct Mirror {
     descendant_alloc_key: u64,
     /// Per-Device `NV0080_CTRL_CMD_PERF_CUDA_LIMIT_SET_CONTROL` (`0x0080_1909`) refcount.
     cuda_limit_refcnt: u32,
+    /// Active `0x0080_1909` enables accepted locally while `disable_cuda_p2` was set.
+    cuda_limit_bypassed: u32,
     /// True once an ambiguous/timed-out `0x0080_1909` RPC left GSP-RM's refcount unknown;
     /// disables local short-circuiting so subsequent calls forward directly to GSP-RM.
     cuda_limit_desynced: bool,
@@ -1198,6 +1200,7 @@ const EMPTY: Mirror = Mirror {
     engine_id: 0,
     descendant_alloc_key: 0,
     cuda_limit_refcnt: 0,
+    cuda_limit_bypassed: 0,
     cuda_limit_desynced: false,
     default_vaspace_set: false,
     perf_boosts: PerfBoosts::NONE,
@@ -2523,6 +2526,7 @@ fn ensure_client(g: &mut Ga10xGpu, client: u32, owner: u64, process_id: u32) -> 
         engine_id: 0,
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
+        cuda_limit_bypassed: 0,
         cuda_limit_desynced: false,
         default_vaspace_set: false,
         perf_boosts: PerfBoosts::NONE,
@@ -3447,6 +3451,23 @@ pub(crate) fn resume_perf_boosts(g: &mut Ga10xGpu) {
     }
 }
 
+/// Returns `true` iff no mirrored Device currently holds an active or bypassed
+/// `0x0080_1909` CUDA limit reference and no active GPU holds pending teardown
+/// CUDA-limit disable debt, so toggling `disable_cuda_p2` cannot unbalance
+/// refcount accounting or defer firmware cleanup. Caller must hold `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn cuda_p2_toggle_allowed() -> bool {
+    for m in table().iter() {
+        if m.used
+            && m.is_device()
+            && (m.cuda_limit_refcnt != 0 || m.cuda_limit_bypassed != 0 || m.cuda_limit_desynced)
+        {
+            return false;
+        }
+    }
+    !crate::ga10x::any_cuda_limit_pending_disables()
+}
+
 /// Synchronizes `Mirror::cuda_limit_refcnt` when `0x0080_1909` (`CUDA_LIMIT_SET_CONTROL`)
 /// fell back to native CPU-RM (`GpuProps::cuda_limit_refs`) and succeeded.
 #[inline]
@@ -3867,6 +3888,15 @@ pub(crate) fn pre_for_file(
     let is_cuda_limit_ctrl = cmd == 0x0080_1909 && m.is_device() && params.len() == 1;
     if is_cuda_limit_ctrl {
         if disable_cuda_p2() {
+            let prev = table()[m_slot].cuda_limit_bypassed;
+            if params[0] != 0 {
+                table()[m_slot].cuda_limit_bypassed = prev.saturating_add(1);
+            } else if prev > 0 {
+                table()[m_slot].cuda_limit_bypassed = prev - 1;
+            } else {
+                wr(top, 28, nv_rs_core::rmapi::status::INVALID_REQUEST.0);
+                return Some(0);
+            }
             wr(top, 28, 0);
             return Some(0);
         }
@@ -6750,6 +6780,7 @@ fn post_dup_object(
         engine_id: src_m.engine_id,
         descendant_alloc_key: src_m.descendant_alloc_key,
         cuda_limit_refcnt: 0,
+        cuda_limit_bypassed: 0,
         cuda_limit_desynced: false,
         // a duplicate of a device whose default space was set keeps GSP-RM's answer as its source does
         default_vaspace_set: src_m.default_vaspace_set,
@@ -8605,6 +8636,7 @@ fn post_alloc(
         engine_id: 0,
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
+        cuda_limit_bypassed: 0,
         cuda_limit_desynced: false,
         default_vaspace_set: false,
         perf_boosts: PerfBoosts::NONE,
@@ -11669,6 +11701,7 @@ pub(crate) fn test_seed_client_root_and_action(
         engine_id: 0,
         descendant_alloc_key: 0,
         cuda_limit_refcnt: 0,
+        cuda_limit_bypassed: 0,
         cuda_limit_desynced: false,
         default_vaspace_set: false,
         perf_boosts: PerfBoosts::NONE,
@@ -15272,6 +15305,7 @@ pub(crate) fn modeset_gsp_register_mem(
             engine_id: 0,
             descendant_alloc_key: 0,
             cuda_limit_refcnt: 0,
+            cuda_limit_bypassed: 0,
             cuda_limit_desynced: false,
             default_vaspace_set: false,
             perf_boosts: PerfBoosts::NONE,
@@ -15501,9 +15535,12 @@ pub(crate) fn rusd_link(
     // policy; the adapter's `hwmon_poll_ms` only sets how often the host reads the buffer, and its passive setting
     // does not withdraw the request. Values written for an earlier link are not served until they change.
     if g.gmc() {
-        node.classes.rusd.add_kernel_mask(gpu, rusd::hwmon_poll_mask());
+        node.classes
+            .rusd
+            .add_kernel_mask(gpu, rusd::hwmon_poll_mask() | rusd::KERNEL_TELEMETRY_MASK);
     }
-    g.rusd_fresh = nv_rs_core::gpu::hwmon_telemetry::RusdFreshness::new();
+    g.rusd_fresh.reset();
+    g.rusd_ext_fresh.reset();
     // the hwmon adapter drops values it read in an earlier session, however fresh they are
     crate::ga10x::rusd_session_begin(gpu);
     // through `g`, which this path already holds: a lookup (`rusd_send`) would make a second `&mut` to it. GSP-RM
@@ -15513,6 +15550,24 @@ pub(crate) fn rusd_link(
         let with_interval = core::mem::take(&mut first) || !shadow;
         rusd_send_on(g, req, with_interval)
     });
+    // If GSP-RM refused any extended telemetry bit (e.g. fanless/vGPU/R615 firmware), Table::link
+    // cleared kernel_mask to 0 (and with no RUSD objects its final update() returns status::OK);
+    // fall back to the profile-verified core hwmon mask so core RUSD hwmon channels stay live.
+    if g.gmc()
+        && node
+            .classes
+            .rusd
+            .buffer(gpu)
+            .is_some_and(|b| b.kernel_mask == 0)
+    {
+        node.classes
+            .rusd
+            .add_kernel_mask(gpu, rusd::hwmon_poll_mask());
+        let _ = node
+            .classes
+            .rusd
+            .link(gpu, |_, req| rusd_send_on(g, req, true));
+    }
     rusd_refresh_gpu(node, gpu);
 }
 
@@ -15549,7 +15604,37 @@ pub(crate) fn rusd_hwmon_sample(
         len: rusd::shared_data_bytes(),
     };
     let now = crate::ga10x_gsp::now_ns();
+    // Advance extended R620 RUSD freshness on every observe_work tick so slow sysfs scrapes never starve.
+    rusd::observe_r620_telemetry_freshness(&access, &mut g.rusd_ext_fresh, now);
     ht::sample_from_rusd(&mut access, &mut g.rusd_fresh, now, max_age_ns)
+}
+
+/// Reads freshness-checked extended R620 RUSD telemetry directly through the live kernel mapping
+/// into `out` (in place, zero RPCs). Caller holds `nv_rs_rmapi_node_lock`.
+#[inline(never)]
+pub(crate) fn rusd_ext_telemetry(
+    node: &mut Node,
+    os: &mut dyn nv_rs_core::rmapi::memory::OsMemory,
+    g: &mut Ga10xGpu,
+    out: &mut rusd::RusdTelemetry,
+) -> bool {
+    if !g.gmc() || !g.rusd_linked {
+        return false;
+    }
+    let Some(b) = node.classes.rusd.buffer(g.gpu_id) else {
+        return false;
+    };
+    let max_age_ns = (2 * u64::from(b.interval_ms) + 1000) * 1_000_000;
+    let Ok(base) = os.kernel_address(b.pages) else {
+        return false;
+    };
+    let access = RusdKernelView {
+        base,
+        len: rusd::shared_data_bytes(),
+    };
+    let now = crate::ga10x_gsp::now_ns();
+    rusd::read_r620_telemetry_fresh_into(&access, &mut g.rusd_ext_fresh, now, max_age_ns, out);
+    true
 }
 
 /// A GPU's RUSD buffer through its kernel mapping, which GSP-RM writes by DMA while it is read: every load is
@@ -15565,6 +15650,19 @@ impl RusdKernelView {
         let end = offset.checked_add(bytes)?;
         (self.base != 0 && end <= self.len).then(|| self.base + offset)
     }
+}
+
+impl rusd::ShadowIo for RusdKernelView {
+    fn load(&self, offset: usize) -> u64 {
+        let Some(addr) = self.at(offset as u64, 8).filter(|a| a % 8 == 0) else {
+            return 0;
+        };
+        // SAFETY: `addr` is bounds-checked within the live RUSD mapping and 8-byte aligned;
+        // the caller holds `nv_rs_rmapi_node_lock` so the RUSD buffer stays allocated.
+        unsafe { core::ptr::read_volatile(addr as *const u64) }
+    }
+
+    fn store(&mut self, _offset: usize, _value: u64) {}
 }
 
 impl rusd::SectionAccess for RusdKernelView {
