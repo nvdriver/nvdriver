@@ -10,14 +10,20 @@ from unittest.mock import patch
 spec=importlib.util.spec_from_file_location('bench',Path(__file__).resolve().parents[2]/'tools/bench_gsp_sections.py')
 mod=importlib.util.module_from_spec(spec);spec.loader.exec_module(mod)
 SUBPROCESS_TIMEOUT=30
+_REAL_RUN=subprocess.run
+def _bounded_run(command,*args,**kwargs):
+ if kwargs.get('timeout') is None:kwargs['timeout']=SUBPROCESS_TIMEOUT
+ return _REAL_RUN(command,*args,**kwargs)
 def _git(*args):
- return subprocess.run(['git',*args],check=True,timeout=SUBPROCESS_TIMEOUT)
+ return _bounded_run(['git',*args],check=True)
 class ReviewRegressionTests(unittest.TestCase):
  def setUp(self):
   # Fixture Git commands (including those inside the benchmark helper) must
   # not inherit developer hooks, signing, or injected configuration.
   env=patch.dict(os.environ,{'GIT_CONFIG_NOSYSTEM':'1','GIT_CONFIG_GLOBAL':os.devnull,'GIT_CONFIG_COUNT':'0'})
   env.start();self.addCleanup(env.stop)
+  run_patch=patch.object(mod.subprocess,'run',_bounded_run)
+  run_patch.start();self.addCleanup(run_patch.stop)
   for name in subprocess.check_output(['git','rev-parse','--local-env-vars'],text=True,timeout=SUBPROCESS_TIMEOUT).splitlines():
    os.environ.pop(name,None)
   os.environ['GIT_CONFIG_COUNT']='0'
@@ -97,11 +103,9 @@ class ReviewRegressionTests(unittest.TestCase):
 
  def git_fails_with_nul(self,status,message=b''):
   # Stands in for a git that ends with `status` when it is given -z; every other command runs for real.
-  real=subprocess.run
   def run(command,*args,**kwargs):
    if '-z' in command:return subprocess.CompletedProcess(command,status,b'',message)
-   kwargs.setdefault('timeout',SUBPROCESS_TIMEOUT)
-   return real(command,*args,**kwargs)
+   return _bounded_run(command,*args,**kwargs)
   return patch.object(mod.subprocess,'run',run)
 
  def test_git_without_nul_output(self):
