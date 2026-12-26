@@ -3061,8 +3061,8 @@ a new entry starts at SD-26.
   are in order, its maximum is at most 1,000 W and its rated value at least 25 W. Rows of class 5 are not applied:
   stock programs them into the power sensor as hardware thresholds, in mA on the ROMs read. NVML and hwmon still
   report the limit on the total, and the clock reason is SW Power Cap for an input too.
-  If the driver cannot read the VBIOS tables, it treats the input limits as unknown and uses the 555 MHz cap unless
-  the CPU has an INA3221 to read the power.
+  If the runtime has no VBIOS image or cannot open its BIT P v2 data, and found no CPU-side INA3221, it caps the
+  requested graphics clock at 555 MHz. When BIT P opens, the driver proceeds to power-table parsing.
 - **Start of a load:** the cap acts after the first reading over a limit. Until the clock is low enough, a load can be
   above a limit for a short time. In two card runs one of two Quadros read up to 192 W on inputs 1 and 2 and needed up
   to 1.7 s to get below 175 W. With a limit of 200 W on the total, the total of both cards stayed above 200 W for 1.5
@@ -3083,8 +3083,8 @@ a new entry starts at SD-26.
   the lowest cap of the governor, the boot clock of 555 MHz, also while it is idle and if the PMU never gave a reading.
   A start that got no reading, including when the PMU is already dead or not ready before its power tables are due, does
   not raise the clock and seeds the governor at that floor. An idle clock set higher (`idle_pstate_gpc_khz` or a clock
-  lock) follows at the next one-second step, in which the governor for idle clocks works. A board whose PMU is not
-  asked, because the driver does not understand its tables, keeps its clock, also when the PMU halts. The clock reason
+  lock) follows at the next one-second step, in which the governor for idle clocks works. If BIT P v2 opens and gives
+  no usable input limits, a board whose PMU is not asked for a reading keeps its clock, even if the PMU halts. The clock reason
   is SW Power Cap. An idle GPU has none, also if the cap lowers its clock. Until the failure is known, the last cap
   stays. No read is sent while any request that timed out has no answer, also one for the voltage or the fan: that
   counts as a failed read at once. The driver reads again after 1, 2, 4 and at most 32 s, but only once all of them are
