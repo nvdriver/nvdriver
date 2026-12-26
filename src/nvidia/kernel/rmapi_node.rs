@@ -2175,13 +2175,38 @@ pub(crate) unsafe fn pcie_p2p_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
     false
 }
 
+/// Returns `true` when `dma_map_resource`-backed direct BAR1 PCIe P2P is explicitly allowed.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn pcie_direct_bar1_allowed(gpu_a: u32, gpu_b: u32) -> bool {
+    unsafe {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+            return false;
+        }
+        let ptr = RMAPI_NODE_PTR;
+        if ptr.is_null() {
+            return false;
+        }
+        (&*ptr).gpus.pcie_direct_bar1_allowed_pair(gpu_a, gpu_b)
+    }
+}
+
+#[cfg(nv_rs_edu_guest)]
+#[allow(dead_code)]
+pub(crate) unsafe fn pcie_direct_bar1_allowed(_gpu_a: u32, _gpu_b: u32) -> bool {
+    false
+}
+
 /// Returns `true` when P2P transport is permitted between `gpu_a` and `gpu_b` — either via
-/// reciprocal active NVLink 2.0 links or via allowed raw-BAR PCIe P2P.
+/// reciprocal active NVLink 2.0 links, allowed raw-BAR PCIe P2P, or (for non-GA10x pairs)
+/// `dma_map_resource`-backed direct BAR1 PCIe P2P.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn p2p_transport_allowed(gpu_a: u32, gpu_b: u32) -> bool {
     unsafe {
         (nvlink_link_count(gpu_a, gpu_b) > 0 && nvlink_link_count(gpu_b, gpu_a) > 0)
             || pcie_p2p_allowed(gpu_a, gpu_b)
+            || (pcie_direct_bar1_allowed(gpu_a, gpu_b)
+                && !crate::gsp_route::ga10x_gpu(gpu_a)
+                && !crate::gsp_route::ga10x_gpu(gpu_b))
     }
 }
 
@@ -2229,21 +2254,46 @@ pub(crate) fn lacks_p2p_mailbox(_gpu_id: u32) -> bool {
     false
 }
 
-/// Returns the DMA/bus address of `owner_gpu`'s VRAM at `[vram_off, vram_off + len)` via a
-/// direct-BAR1 (`dma_map_resource`) peer slot on `local_gpu`, creating the slot if allowed.
+/// Returns `true` when `local_gpu` currently holds an active direct-BAR1 peer slot for `owner_gpu`.
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) unsafe fn direct_peer_bar1_bus(
+pub(crate) unsafe fn has_direct_bar1_slot(local_gpu: u32, owner_gpu: u32) -> bool {
+    unsafe { (*ptr::addr_of!(LIVE_ENGINES)).has_direct_bar1_slot(local_gpu, owner_gpu) }
+}
+
+/// Returns `true` when `gpu_id` sits behind a translating IOMMU.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn has_translating_iommu(gpu_id: u32) -> bool {
+    unsafe {
+        let ptr = RMAPI_NODE_PTR;
+        !ptr.is_null() && (&*ptr).gpus.has_translating_iommu(gpu_id)
+    }
+}
+
+/// Returns the DMA/bus address of `owner_gpu`'s VRAM at `[vram_off, vram_off + len)` via a
+/// direct-BAR1 (`dma_map_resource`) peer slot on `local_gpu`, returning `(bus, newly_acquired)`.
+/// Never increments a peer refcount on an out-of-window range, and releases any newly acquired
+/// pair if the final lookup fails.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn acquire_direct_peer_bar1_bus(
     local_gpu: u32,
     owner_gpu: u32,
     vram_off: u64,
     len: u64,
-) -> Option<u64> {
+) -> Option<(u64, bool)> {
     unsafe {
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-        if let Some(bus) = engines.direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len) {
-            return Some(bus);
+        if engines.has_direct_bar1_slot(local_gpu, owner_gpu) {
+            return engines
+                .direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len)
+                .map(|bus| (bus, false));
         }
-        if !pcie_p2p_allowed(local_gpu, owner_gpu) {
+        if !(pcie_direct_bar1_allowed(local_gpu, owner_gpu)
+            || pcie_p2p_allowed(local_gpu, owner_gpu))
+        {
+            return None;
+        }
+        let end = vram_off.checked_add(len)?;
+        if end > bar1_identity_bytes(owner_gpu) {
             return None;
         }
         let ptr = RMAPI_NODE_PTR;
@@ -2256,8 +2306,25 @@ pub(crate) unsafe fn direct_peer_bar1_bus(
         let bar0_b = gpus.bar0_phys(owner_gpu)?;
         let bar1_b = gpus.bar1_phys(owner_gpu)?;
         engines.setup_p2p_mailbox(local_gpu, bar0_a, bar1_a, owner_gpu, bar0_b, bar1_b, true)?;
-        engines.direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len)
+        if let Some(bus) = engines.direct_peer_bar1_dma(local_gpu, owner_gpu, vram_off, len) {
+            Some((bus, true))
+        } else {
+            engines.teardown_p2p_mailbox(local_gpu, owner_gpu);
+            None
+        }
     }
+}
+
+/// Returns the DMA/bus address of `owner_gpu`'s VRAM at `[vram_off, vram_off + len)` via a
+/// direct-BAR1 (`dma_map_resource`) peer slot on `local_gpu`, creating the slot if allowed.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn direct_peer_bar1_bus(
+    local_gpu: u32,
+    owner_gpu: u32,
+    vram_off: u64,
+    len: u64,
+) -> Option<u64> {
+    unsafe { acquire_direct_peer_bar1_bus(local_gpu, owner_gpu, vram_off, len).map(|(b, _)| b) }
 }
 
 #[cfg(nv_rs_edu_guest)]
@@ -2300,6 +2367,9 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
             || lacks_p2p_mailbox(remote_gpu)
             || gpus.has_translating_iommu(local_gpu)
             || gpus.has_translating_iommu(remote_gpu);
+        if force_direct {
+            return None;
+        }
         engines
             .setup_p2p_mailbox(
                 local_gpu,
@@ -2308,7 +2378,7 @@ pub(crate) unsafe fn ensure_p2p_peer_id(local_gpu: u32, remote_gpu: u32) -> Opti
                 remote_gpu,
                 bar0_b,
                 bar1_b,
-                force_direct,
+                false,
             )
             .map(|(peer_a, _)| peer_a)
     }
@@ -2388,6 +2458,18 @@ pub(crate) unsafe fn setup_p2p_mailbox_pair(_gpu_a: u32, _gpu_b: u32) -> Option<
     None
 }
 
+/// Decrements refcount and tears down the peer link between `gpu_a` and `gpu_b` when the
+/// caller already holds `nv_rs_rmapi_node_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn teardown_p2p_mailbox_pair_unlocked(gpu_a: u32, gpu_b: u32) {
+    unsafe {
+        if gpu_a == 0 || gpu_b == 0 || gpu_a == gpu_b {
+            return;
+        }
+        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).teardown_p2p_mailbox(gpu_a, gpu_b);
+    }
+}
+
 /// Decrements refcount and tears down the GV100 hardware PCIe P2P Mailbox between
 /// `gpu_a` and `gpu_b` when the last P2P object referencing the pair is destroyed.
 #[cfg(not(nv_rs_edu_guest))]
@@ -2397,7 +2479,7 @@ pub(crate) unsafe fn teardown_p2p_mailbox_pair(gpu_a: u32, gpu_b: u32) {
             return;
         }
         let _node_guard = RmapiNodeLockGuard::acquire();
-        (&mut *ptr::addr_of_mut!(LIVE_ENGINES)).teardown_p2p_mailbox(gpu_a, gpu_b);
+        teardown_p2p_mailbox_pair_unlocked(gpu_a, gpu_b);
     }
 }
 

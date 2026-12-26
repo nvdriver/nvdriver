@@ -8223,18 +8223,51 @@ impl LiveEngine {
                 if slot.remote_gpu_id != 0 {
                     if slot.is_nvlink {
                         nv_rs_core::gpu::nvlink_gv100::clear_hshub_peer(self, peer_id as u8);
+                        unsafe {
+                            core::ptr::write_volatile(
+                                &mut self.p2p_peers[peer_id],
+                                P2pPeerSlot::empty(),
+                            )
+                        };
                     } else if slot.is_direct_bar1 {
-                        if slot.peer_bar1_dma != 0 {
-                            pci_unmap_peer_bar1(self.pci, slot.peer_bar1_dma, slot.peer_bar1_size);
+                        // Retain direct DMA mappings until channel/GR quiescence is confirmed
+                        // so an unstopped channel cannot fault against an unmapped IOVA.
+                        if quiesced {
+                            if slot.peer_bar1_dma != 0 {
+                                pci_unmap_peer_bar1(
+                                    self.pci,
+                                    slot.peer_bar1_dma,
+                                    slot.peer_bar1_size,
+                                );
+                            }
+                            unsafe {
+                                core::ptr::write_volatile(
+                                    &mut self.p2p_peers[peer_id],
+                                    P2pPeerSlot::empty(),
+                                )
+                            };
+                        } else {
+                            let mut retained = slot;
+                            retained.refcount = 0;
+                            unsafe {
+                                core::ptr::write_volatile(&mut self.p2p_peers[peer_id], retained)
+                            };
                         }
                     } else {
                         self.destroy_p2p_mailbox_slot(peer_id as u8);
+                        unsafe {
+                            core::ptr::write_volatile(
+                                &mut self.p2p_peers[peer_id],
+                                P2pPeerSlot::empty(),
+                            )
+                        };
                     }
                 }
             }
-        }
-        for slot in self.p2p_peers.iter_mut() {
-            unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
+        } else {
+            for slot in self.p2p_peers.iter_mut() {
+                unsafe { core::ptr::write_volatile(slot, P2pPeerSlot::empty()) };
+            }
         }
         self.nvlink_ready = false;
         self.nvlink_phy_init_done = false;
@@ -12051,6 +12084,27 @@ impl LiveEnginePool {
                         link.remote_link = 0;
                     }
                 }
+                for peer_id in 0..8usize {
+                    let slot = eng.p2p_peers[peer_id];
+                    if slot.remote_gpu_id == gpu_id && slot.is_direct_bar1 {
+                        // Revoke inbound direct-BAR1 routes pointing at the retiring GPU:
+                        // unmap immediately only if the surviving engine has confirmed
+                        // quiescence (otherwise mark refcount=0 so lookup refuses it while
+                        // preserving DMA metadata for deferred `deactivate()` cleanup).
+                        if !eng.pt_quiescence_unconfirmed() && !eng.pci.is_null() {
+                            if slot.peer_bar1_dma != 0 {
+                                pci_unmap_peer_bar1(
+                                    eng.pci,
+                                    slot.peer_bar1_dma,
+                                    slot.peer_bar1_size,
+                                );
+                            }
+                            eng.p2p_peers[peer_id] = P2pPeerSlot::empty();
+                        } else {
+                            eng.p2p_peers[peer_id].refcount = 0;
+                        }
+                    }
+                }
             }
         }
         for eng in self.engines.iter_mut() {
@@ -13332,12 +13386,22 @@ impl LiveEnginePool {
         let eng = self.by_gpu(local_gpu)?;
         eng.p2p_peers
             .iter()
-            .position(|s| s.remote_gpu_id == remote_gpu && s.refcount > 0)
+            .position(|s| s.remote_gpu_id == remote_gpu && s.refcount > 0 && !s.is_direct_bar1)
             .map(|idx| idx as u8)
     }
 
+    /// Returns `true` when `local_gpu` already holds a live direct-BAR1 peer slot for `owner_gpu`.
+    pub fn has_direct_bar1_slot(&self, local_gpu: u32, owner_gpu: u32) -> bool {
+        let Some(eng) = self.by_gpu(local_gpu) else {
+            return false;
+        };
+        eng.p2p_peers
+            .iter()
+            .any(|s| s.remote_gpu_id == owner_gpu && s.refcount > 0 && s.is_direct_bar1)
+    }
+
     /// Returns the DMA/bus address of `owner_gpu`'s VRAM at `[vram_off, vram_off + len)` if an
-    /// active direct-BAR1 P2P slot is established on `local_gpu`.
+    /// active reciprocal direct-BAR1 P2P slot is established between `local_gpu` and `owner_gpu`.
     pub fn direct_peer_bar1_dma(
         &self,
         local_gpu: u32,
@@ -13346,10 +13410,19 @@ impl LiveEnginePool {
         len: u64,
     ) -> Option<u64> {
         let eng = self.by_gpu(local_gpu)?;
+        let owner = self.by_gpu(owner_gpu)?;
         let slot = eng
             .p2p_peers
             .iter()
             .find(|s| s.remote_gpu_id == owner_gpu && s.refcount > 0 && s.is_direct_bar1)?;
+        let reciprocal = usize::from(slot.remote_peer_id);
+        if reciprocal >= 8 {
+            return None;
+        }
+        let rev = owner.p2p_peers[reciprocal];
+        if rev.remote_gpu_id != local_gpu || rev.refcount == 0 || !rev.is_direct_bar1 {
+            return None;
+        }
         let end = vram_off.checked_add(len)?;
         if slot.peer_bar1_dma == 0 || end > slot.peer_bar1_size {
             return None;

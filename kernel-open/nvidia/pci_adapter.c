@@ -2878,12 +2878,13 @@ u64 nv_rs_pci_map_peer_bar1(struct nv_rs_pci *local, u64 remote_phys, u64 size)
 
 void nv_rs_pci_unmap_peer_bar1(struct nv_rs_pci *local, u64 dma_addr, u64 size)
 {
-    if (!local || !dma_addr || !size)
+    if (!local || !local->pdev || !dma_addr || !size)
         return;
     mutex_lock(&local->access);
-    if (!nv_rs_pci_is_removed(local))
-        dma_unmap_resource(&local->pdev->dev, (dma_addr_t)dma_addr,
-                           (size_t)size, DMA_BIDIRECTIONAL,
-                           DMA_ATTR_SKIP_CPU_SYNC);
+    /* Release existing DMA mappings even if the device was disconnected, as long
+     * as the PCI lease remains valid. */
+    dma_unmap_resource(&local->pdev->dev, (dma_addr_t)dma_addr,
+                       (size_t)size, DMA_BIDIRECTIONAL,
+                       DMA_ATTR_SKIP_CPU_SYNC);
     mutex_unlock(&local->access);
 }

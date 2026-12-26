@@ -5594,6 +5594,7 @@ impl Backend for KernelUvmBackend {
                 return Ok(status::INVALID_ARGUMENT);
             }
             let mut peer_id: Option<u8> = None;
+            let mut acquired_direct_bar1 = false;
             // Preflight all segments before writing any PTE: reject unaligned segments and
             // resolve non-BAR1 peer-ID eligibility up front so a failing later segment cannot
             // leave an earlier BAR1/P2P prefix mapped on this GPU. The tables left in the windows of all segments go
@@ -5614,15 +5615,43 @@ impl Backend for KernelUvmBackend {
                         }
                         if is_peer_vram {
                             #[cfg(not(nv_rs_edu_guest))]
-                            if crate::gsp_route::ga10x_peer_bar1(
-                                tree.gpu_id,
-                                mem_gpu_id,
-                                seg_phys,
-                                seg_len,
-                            )
-                            .is_some()
                             {
-                                return Ok(());
+                                let direct_only = rmapi_node::lacks_p2p_mailbox(tree.gpu_id)
+                                    || rmapi_node::lacks_p2p_mailbox(mem_gpu_id)
+                                    || rmapi_node::direct_bar1_p2p_requested()
+                                    || rmapi_node::has_translating_iommu(tree.gpu_id)
+                                    || rmapi_node::has_translating_iommu(mem_gpu_id)
+                                    || rmapi_node::has_direct_bar1_slot(tree.gpu_id, mem_gpu_id);
+                                if !crate::gsp_route::ga10x_gpu(tree.gpu_id)
+                                    && !crate::gsp_route::ga10x_gpu(mem_gpu_id)
+                                    && direct_only
+                                {
+                                    let Some((_bus, newly)) = rmapi_node::acquire_direct_peer_bar1_bus(
+                                        tree.gpu_id,
+                                        mem_gpu_id,
+                                        seg_phys,
+                                        seg_len,
+                                    ) else {
+                                        return Err(status::NOT_SUPPORTED);
+                                    };
+                                    if newly {
+                                        acquired_direct_bar1 = true;
+                                    }
+                                    return Ok(());
+                                }
+                                if crate::gsp_route::ga10x_peer_bar1(
+                                    tree.gpu_id,
+                                    mem_gpu_id,
+                                    seg_phys,
+                                    seg_len,
+                                )
+                                .is_some()
+                                {
+                                    return Ok(());
+                                }
+                                if direct_only {
+                                    return Err(status::NOT_SUPPORTED);
+                                }
                             }
                             if rmapi_node::lacks_p2p_mailbox(tree.gpu_id)
                                 || rmapi_node::lacks_p2p_mailbox(mem_gpu_id)
@@ -5643,10 +5672,25 @@ impl Backend for KernelUvmBackend {
                     },
                 )
             };
-            if detached && let Err(st) = tree.flush_tlb_or_latch() {
+            if let Err(st) = preflight {
+                #[cfg(not(nv_rs_edu_guest))]
+                if acquired_direct_bar1 {
+                    unsafe {
+                        rmapi_node::teardown_p2p_mailbox_pair_unlocked(tree.gpu_id, mem_gpu_id);
+                    }
+                }
+                if detached && let Err(fl) = tree.flush_tlb_or_latch() {
+                    return Ok(fl);
+                }
                 return Ok(st);
             }
-            if let Err(st) = preflight {
+            if detached && let Err(st) = tree.flush_tlb_or_latch() {
+                #[cfg(not(nv_rs_edu_guest))]
+                if acquired_direct_bar1 {
+                    unsafe {
+                        rmapi_node::teardown_p2p_mailbox_pair_unlocked(tree.gpu_id, mem_gpu_id);
+                    }
+                }
                 return Ok(st);
             }
             let mut mapped_bytes = 0u64;
@@ -5709,12 +5753,15 @@ impl Backend for KernelUvmBackend {
                     },
                 )
             };
-            return Ok(finish_or_rollback_external_map(
-                tree,
-                base,
-                mapped_bytes,
-                map_res.err(),
-            ));
+            let map_err = map_res.err();
+            let final_st = finish_or_rollback_external_map(tree, base, mapped_bytes, map_err);
+            #[cfg(not(nv_rs_edu_guest))]
+            if map_err.is_some() && acquired_direct_bar1 {
+                unsafe {
+                    rmapi_node::teardown_p2p_mailbox_pair_unlocked(tree.gpu_id, mem_gpu_id);
+                }
+            }
+            return Ok(final_st);
         }
         if (base & (PAGE_4K - 1)) != 0
             || (offset & (PAGE_4K - 1)) != 0
@@ -16019,6 +16066,9 @@ mod tests {
             remote_peer_id: 0,
             refcount: 1,
             is_nvlink: false,
+            is_direct_bar1: false,
+            peer_bar1_dma: 0,
+            peer_bar1_size: 0,
         };
         let peer_mem = RmUserObject {
             control_fd: -1,

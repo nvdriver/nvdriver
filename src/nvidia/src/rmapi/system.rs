@@ -290,19 +290,32 @@ impl GpuTable {
             .is_some_and(|slot| self.translating_iommu[slot])
     }
     /// Returns `true` when raw physical BAR0/BAR1 PCIe P2P is permitted between `gpu_a` and
-    /// `gpu_b` (`force_p2p` enabled, and either `FORCE_P2P_BAR1_DIRECT` is set for
-    /// `dma_map_resource`-backed BAR1 P2P, or both chips have the P2P mailbox and neither
-    /// GPU sits behind a translating IOMMU).
+    /// `gpu_b` (`force_p2p` enabled, both chips have the P2P mailbox, and neither GPU sits
+    /// behind a translating IOMMU).
     pub fn pcie_p2p_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        if (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) == 0 {
-            return false;
-        }
-        if (self.force_p2p & crate::rmapi::client::FORCE_P2P_BAR1_DIRECT) != 0 {
-            return true;
-        }
-        !(self.lacks_p2p_mailbox(gpu_a) || self.lacks_p2p_mailbox(gpu_b))
+        (self.force_p2p & crate::rmapi::client::FORCE_P2P_DEFAULT) != 0
+            && !(self.lacks_p2p_mailbox(gpu_a) || self.lacks_p2p_mailbox(gpu_b))
             && !self.has_translating_iommu(gpu_a)
             && !self.has_translating_iommu(gpu_b)
+    }
+    /// Returns `true` when `dma_map_resource`-backed direct BAR1 PCIe P2P is explicitly
+    /// enabled (`FORCE_P2P_DEFAULT | FORCE_P2P_BAR1_DIRECT`) for two non-GSP-RM GPUs.
+    /// GSP-RM (GA10x+) GPUs use the raw BAR1 path in `gsp_route::ga10x_peer_bar1` and must
+    /// never be admitted behind a translating IOMMU by `FORCE_P2P_BAR1_DIRECT`.
+    pub fn pcie_direct_bar1_allowed_pair(&self, gpu_a: u32, gpu_b: u32) -> bool {
+        let required =
+            crate::rmapi::client::FORCE_P2P_DEFAULT | crate::rmapi::client::FORCE_P2P_BAR1_DIRECT;
+        (self.force_p2p & required) == required
+            && !self.uses_gsp_rm_for(gpu_a)
+            && !self.uses_gsp_rm_for(gpu_b)
+    }
+    pub fn uses_gsp_rm_for(&self, gpu_id: u32) -> bool {
+        self.gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)
+            .and_then(|gpu| gpu.facts.as_ref())
+            .is_some_and(|facts| facts.uses_gsp_rm())
     }
     pub fn lacks_p2p_mailbox_for(&self, gpu_id: u32) -> bool {
         self.gpus
@@ -868,7 +881,7 @@ impl SystemView for GpuTable {
             .map(|gpu| gpu.card.pci_info.device_id)
     }
     fn pcie_p2p_allowed(&self, gpu_a: u32, gpu_b: u32) -> bool {
-        self.pcie_p2p_allowed_pair(gpu_a, gpu_b)
+        self.pcie_p2p_allowed_pair(gpu_a, gpu_b) || self.pcie_direct_bar1_allowed_pair(gpu_a, gpu_b)
     }
     fn has_egm_peer_ids(&self, gpu_id: u32) -> bool {
         self.gpus
