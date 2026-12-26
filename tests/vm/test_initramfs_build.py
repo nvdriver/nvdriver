@@ -100,15 +100,17 @@ class ArchiveBuildTests(unittest.TestCase):
         digest = hashlib.sha256(self.module.read_bytes()).hexdigest()
         self.report.write_text(json.dumps({"passed": passed, "module_sha256": digest}))
 
+    @unittest.skipUnless(os.path.isdir("/proc"), "reads /proc")
     def test_a_timeout_also_stops_the_grandchildren(self):
         pid_file = self.root / "child.pid"
         with self.assertRaises(subprocess.TimeoutExpired):
             run(["/bin/sh", "-c", f"sleep 60 & echo $! > '{pid_file}'; wait"], timeout=2)
         child = int(pid_file.read_text())
         for _ in range(100):
-            try:
-                os.kill(child, 0)
-            except ProcessLookupError:
+            try:  # a killed orphan may stay a zombie until it is reaped: that is stopped too
+                if Path(f"/proc/{child}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                    return
+            except (FileNotFoundError, ProcessLookupError):
                 return
             time.sleep(0.05)
         self.fail("the child of the timed-out shell is still running")
