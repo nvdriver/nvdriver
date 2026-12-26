@@ -87,6 +87,7 @@ fn read_strap(
             break;
         };
         let bits = le::idx::u16(field, 1);
+        // _nv000354rm (0x266349..0x26638f) unpacks reg before filtering field[0], breaking on OOB.
         let Some(reg) = registers.record(usize::from(bits >> 10), 13) else {
             break;
         };
@@ -263,6 +264,8 @@ mod tests {
         le::set::u32(&mut rom, 28, fuse);
         assert_eq!(s(&rom, tok, &[(jtag, 0), (fuse, 0b1_0100)]), Ok(5));
         assert_eq!(s(&rom, tok, &[(jtag, 0xbad0_0001)]), Err(INVALID_STATE));
+        le::idx::copy(&mut rom[8..17], &[1, 3, 2, 1, 0x00, 0xfc, 5, 0x80, 0x00]);
+        assert_eq!(s(&rom, tok, &[(STRAP, 7)]), Ok(7));
     }
     #[test]
     fn ram_type_table_mapping_fallback_and_errors() {
