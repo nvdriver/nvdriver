@@ -9181,7 +9181,7 @@ impl LiveEngine {
         self.retired_pages.load(gpu_id, &[]);
         self.free_blocks.clear_and_free();
         // First, as stock does: a TLB invalidate may already flush system memory.
-        if vram_probed && let Err(error) = self.program_maxwell_flush_page() {
+        if let Err(error) = self.program_maxwell_flush_page() {
             self.roll_back_legacy_start();
             return Err(error);
         }
@@ -17088,22 +17088,25 @@ mod tests {
     }
 
     /// The PMU firmware of stock sets bit 0 of `0x88a44` on GM107 to GV100; the activation does it here.
+    #[cfg(not(nv_rs_edu_guest))]
     #[test]
     fn the_activation_starts_the_pcie_throughput_counters() {
         const CONTROL: u64 = 0x88a44;
         let writes = |chip: Option<ChipId>, word: u32| {
-            let mock = MockPraminGuard::install();
-            mock.with(|m| m.plain_regs.insert(CONTROL, word));
-            let mut pool = LiveEnginePool::new();
-            if let Some(chip) = chip {
-                let profile = legacy_hal::chip::profile_for_chip(chip);
-                let active = pool.activate_legacy(TSG_GPU, mock.pci(), profile, 0x1000, 0x1_0000_0000, false);
-                assert_eq!(active, Ok(()));
-            } else {
-                activate_gv100(&mut pool, &mock, &RmTable::new_in());
-            }
-            pool.clear_and_free();
-            mock.with(|m| m.reg_writes.iter().filter(|w| w.0 == CONTROL).map(|w| w.1).collect::<Vec<_>>())
+            let mut writes = Vec::new();
+            with_flush_page_pool(|pool, mock, _| {
+                mock.with(|m| m.plain_regs.insert(CONTROL, word));
+                if let Some(chip) = chip {
+                    assert_eq!(start_legacy(pool, mock.pci(), chip, 0x1_0000_0000), Ok(()));
+                } else {
+                    activate_gv100(pool, mock, &RmTable::new_in());
+                }
+                writes = mock.with(|m| m.reg_writes.iter().filter(|w| w.0 == CONTROL).map(|w| w.1).collect());
+                if chip.is_some() {
+                    assert!(pool.deactivate_gpu(TSG_GPU));
+                }
+            });
+            writes
         };
         for chip in [Some(ChipId::Gm107), Some(ChipId::Gm204), Some(ChipId::Gp100), Some(ChipId::Gp104), None] {
             assert_eq!(writes(chip, 0), [1], "{chip:?}");
@@ -17418,10 +17421,12 @@ mod tests {
         assert_eq!(unsafe { fixture_pci_close(pci) }, 0);
     }
 
+    /// Starts `chip` as the runtime does for a measured size that `vram_limit_mb` clamped to `vram`.
     #[cfg(not(nv_rs_edu_guest))]
     fn start_legacy(pool: &mut LiveEnginePool, pci: *mut c_void, chip: ChipId, vram: u64) -> Result<(), i32> {
         let profile = legacy_hal::chip::profile_for_chip(chip);
-        let started = pool.activate_legacy(TSG_GPU, pci, profile, 0x1000, vram, true);
+        let userd_eligible = nv_rs_core::mmu::vram::legacy_userd_eligible(true, vram);
+        let started = pool.activate_legacy(TSG_GPU, pci, profile, 0x1000, vram, userd_eligible);
         pool.engines[0].pci_generation = 1;
         started
     }
@@ -17447,6 +17452,31 @@ mod tests {
             // SAFETY: as above.
             assert_eq!((live_dma(), unsafe { fixture_dma_unmap_count() }), (0, 1));
         });
+    }
+
+    /// `vram_limit_mb` below 256 rules out USERD in BAR1, not the flush page.
+    #[cfg(not(nv_rs_edu_guest))]
+    #[test]
+    fn a_maxwell_start_with_a_small_vram_limit_has_a_flush_page_or_fails() {
+        unsafe extern "C" {
+            fn fixture_fail_nth_dma(n: u32);
+        }
+        const LIMIT: u64 = 128 << 20;
+        for chip in [ChipId::Gm107, ChipId::Gm204] {
+            with_flush_page_pool(|pool, mock, live_dma| {
+                let pci = mock.pci();
+                // SAFETY: makes the next allocation of the test DMA layer fail.
+                unsafe { fixture_fail_nth_dma(1) };
+                assert_eq!(start_legacy(pool, pci, chip, LIMIT), Err(-12));
+                assert_eq!((mock.with(|m| m.sysmem_flush_addr), live_dma()), (0xff_2240, 0));
+
+                assert_eq!(start_legacy(pool, pci, chip, LIMIT), Ok(()));
+                let address = pool.engines[0].maxwell_flush.as_ref().unwrap().address;
+                assert_eq!(mock.with(|m| m.reg_writes[0]), (0x10_0c10, (address >> 8) as u32));
+                assert!(pool.deactivate_gpu(TSG_GPU));
+                assert_eq!((mock.with(|m| m.sysmem_flush_addr), live_dma()), (0, 0));
+            });
+        }
     }
 
     #[cfg(not(nv_rs_edu_guest))]
