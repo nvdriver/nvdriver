@@ -354,10 +354,13 @@ class Reload620Tests(unittest.TestCase):
         self.assertEqual(self.installed, OLD)
 
     def test_a_rejected_module_that_was_not_installed_before_is_removed(self):
-        installed = {ko: old for ko, old in OLD.items() if ko != "nvidia_rs_drm"}
-        result, _ops = self.reload(["nvidia_rs_modeset", "nvidia_rs"], insmod_reject="nvidia_rs_drm",
-                                   installed=installed)
-        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        # Stage 1, because a Stage 2 reload refuses an incomplete installed set before it loads anything
+        old = OLD | {BRIDGE: "old bridge"}
+        installed = {ko: content for ko, content in old.items() if ko != "nvidia_rs"}
+        result, ops = self.reload(["nvidia_drm", "nvidia_modeset", BRIDGE, "nvidia_rs"], insmod_reject="nvidia_rs",
+                                  installed=installed, running=old)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual([Path(op.split()[1]).name for op in ops if op.startswith("insmod ")], ["nvidia_rs.ko"])
         self.assertEqual(self.installed, installed)
 
     def test_an_installed_set_that_did_not_load_together_is_not_put_back(self):
