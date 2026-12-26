@@ -288,14 +288,21 @@ if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi
     def test_target_binding_is_exact(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            (root / "drivers/nvidia_rs").mkdir(parents=True)
-            (root / "drivers/nvidia").mkdir()
+            pci = root / "bus/pci"
+            for name in ("nvidia_rs", "nvidia"):
+                (root / "module" / name).mkdir(parents=True)
+                driver = pci / "drivers" / name
+                driver.mkdir(parents=True)
+                (driver / "module").symlink_to(root / "module" / name)
             for bdf, driver in (("0000:01:00.0", "nvidia_rs"), ("0000:02:00.0", "nvidia")):
-                d = root / "devices" / bdf
+                d = pci / "devices" / bdf
                 d.mkdir(parents=True)
-                (d / "driver").symlink_to(root / "drivers" / driver)
+                (d / "driver").symlink_to(pci / "drivers" / driver)
             code = 'for bdf in 0000:01:00.0 0000:02:00.0 0000:03:00.0; do if nvdriver_verify_target "$1" "$bdf"; then echo bound; else echo not-bound; fi; done'
             self.assertEqual(self.run_policy(code, root), ["bound", "not-bound", "not-bound"])
+            (pci / "drivers/nvidia/module").unlink()
+            (pci / "drivers/nvidia/module").symlink_to(root / "module/nvidia_rs")
+            self.assertEqual(self.run_policy(code, root), ["bound", "bound", "not-bound"])
 
     def test_ambiguous_live_persistence_fails_before_teardown(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -315,7 +322,7 @@ if nvdriver_finish_udev rollback; then echo accepted; else echo refused; fi
         self.assertLess(source.index('trap release_policy_lock EXIT', early), source.index('nvdriver_finish_udev commit', early))
         self.assertIn('nvdriver_effective_pci_target "'+chr(36)+'{nvdriver_modprobe_args[@]}"', source)
         self.assertIn('sudo modprobe nvidia_rs "'+chr(36)+'{nvdriver_modprobe_args[@]}"', source)
-        self.assertLess(source.index('nvdriver_verify_target /sys/bus/pci'), source.index('echo "nvdriver installed and verified."'))
+        self.assertLess(source.index('nvdriver_verify_target /sys '), source.index('echo "nvdriver installed and verified."'))
 
     def test_no_action_for_missing_or_non_mounts(self):
         with tempfile.TemporaryDirectory() as tmp:

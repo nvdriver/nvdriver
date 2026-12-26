@@ -361,11 +361,12 @@ echo "== unload =="
 sudo systemctl stop nvdriver-tune.service 2>/dev/null || true
 nvdriver_stop_persistenced "$UNLOAD_STOCK"
 nvdriver_detach_install_nodes /dev "$BIND_DEV_NODES" "$UNLOAD_STOCK"
-if [ -d /sys/bus/pci/drivers/nvidia_rs ]; then
-  for dev in /sys/bus/pci/drivers/nvidia_rs/[0-9a-f][0-9a-f][0-9a-f][0-9a-f]:*; do
+if nvdriver_open_pci_driver /sys; then
+  for dev in "$nvdriver_pci_dir"/*:*:*.*; do
     [ -e "$dev" ] || continue
-    echo "$(basename "$dev")" | sudo tee /sys/bus/pci/drivers/nvidia_rs/unbind >/dev/null 2>&1 || true
+    printf '%s\n' "${dev##*/}" | sudo tee -- "$nvdriver_pci_dir/unbind" >/dev/null 2>&1 || true
   done
+  exec 9<&-
 fi
 if [ "$UNLOAD_STOCK" = "1" ]; then
   for m in nvidia_drm nvidia_modeset nvidia_uvm nvidia; do
@@ -836,7 +837,7 @@ echo "built srcversion: $built_src, loaded: $loaded_src"
 if [ "$UNLOAD_STOCK" = "0" ]; then
   target=$(nvdriver_effective_pci_target "${nvdriver_modprobe_args[@]}")
   if [[ "$target" =~ ^[0-9a-fA-F]{4}:[0-9a-fA-F]{2}:[0-1][0-9a-fA-F]\.[0-7]$ ]]; then
-    nvdriver_verify_target /sys/bus/pci "$target" || {
+    nvdriver_verify_target /sys "$target" || {
       echo "ABORT: selected PCI device $target is not bound to nvidia_rs; module identity alone is not GPU verification." >&2
       exit 1
     }
