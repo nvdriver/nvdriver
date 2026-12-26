@@ -133,6 +133,7 @@ struct Reg {
     pwm_reads: Vec<u32>,
     fail_read: Option<u32>,
     half_fault: bool,
+    temp_reads: usize,
     icd_sel: Cell<u32>,
     icd_writes: RefCell<Vec<u32>>,
     fan_source: u32,
@@ -149,6 +150,7 @@ impl RegisterIo for Reg {
             self.half_fault = false;
             return Ok(0xbad0_0001);
         }
+        self.temp_reads += usize::from(offset == gv100_p0_boost::THERM_TEMP_C);
         if self.clocks.contains_key(&offset) || matches!(offset, VID0_PWM_0 | VID0_PWM_1) {
             return Reg::read32(self, offset);
         }
@@ -182,6 +184,7 @@ impl Default for Reg {
             pwm_reads: Vec::new(),
             fail_read: None,
             half_fault: false,
+            temp_reads: 0,
             icd_sel: Cell::new(0),
             icd_writes: RefCell::new(Vec::new()),
             fan_source: 0x0800_0000,
@@ -3841,6 +3844,49 @@ fn elevated_idle_clocks_sample_and_obey_the_thermal_tier() {
         }
         assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
     });
+}
+
+/// With an idle clock above the floor, a busy board reads the temperature once a second, for the thermal guard, also
+/// when a clock lock changes in between. The tick in which the board goes idle has no guard and reads it as well.
+#[test]
+fn an_elevated_idle_clock_adds_no_temperature_read_while_busy_and_none_is_missed_on_entry() {
+    runtime_case(693_750, |io| {
+        let mut run = started(io, 750_000);
+        ask(|a| a.idle_khz = 1_290_000);
+        seconds(io, &mut run, 2);
+        io.registers.temp_reads = 0;
+        tick_once(io, &mut run);
+        assert_eq!(io.registers.temp_reads, 1);
+        io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 82);
+        for _ in 0..4 {
+            ask(|a| a.lock.1 += 1);
+            tick_once(io, &mut run);
+        }
+        assert_eq!((run.p0_state.restore.unwrap().tier, io.registers.temp_reads), (ThermalTier::Full, 1));
+        tick_once(io, &mut run);
+        assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::Active);
+        assert_eq!((run.p0_state.restore.unwrap().tier, io.registers.temp_reads), (ThermalTier::Hot, 2));
+        assert_eq!(io.registers.gpc_ndiv(), 160);
+        // Without load but kept awake by RM activity, the default idle clock adds no read either.
+        for _ in 0..5 {
+            ask(|a| { a.gpu_pct = 0; a.idle_khz = 0; a.activity += 1; });
+            tick_once(io, &mut run);
+        }
+        assert_eq!((run.tick_aux.idle_gov.mode(), io.registers.temp_reads), (pmu_pmgr::IdlePstateMode::Active, 3));
+    });
+    // Cool until just before the board goes idle, in the first tick at all and after a busy second.
+    for busy in [0, 1] {
+        runtime_case(693_750, |io| {
+            let mut run = started(io, 750_000);
+            io.copy_out_power = vec![(0, 50_000)];
+            seconds(io, &mut run, busy);
+            io.registers.clocks.insert(gv100_p0_boost::THERM_TEMP_C, 82);
+            ask(|a| { a.gpu_pct = 0; a.idle_khz = 1_290_000; });
+            tick_once(io, &mut run);
+            assert_eq!(run.tick_aux.idle_gov.mode(), pmu_pmgr::IdlePstateMode::LowPower);
+            assert_eq!((run.p0_state.restore.unwrap().tier, io.registers.gpc_ndiv()), (ThermalTier::Hot, 160));
+        });
+    }
 }
 
 /// The rail carries the full clock and the PMU answers. Only the kept power cap holds the clock in a tick that skips

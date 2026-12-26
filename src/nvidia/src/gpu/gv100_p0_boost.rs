@@ -5220,12 +5220,12 @@ mod tests {
 
     #[test]
     fn partial_thermal_downstep_latches_hot_tier_and_sample_respects_direction() {
-        struct FailAt174(MockGv100, bool);
-        impl RegisterIo for FailAt174 {
+        struct FailAt(MockGv100, Option<u32>);
+        impl RegisterIo for FailAt {
             fn read32(&mut self, o: u32) -> Result<u32, NvStatus> {
                 let gpc = NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ;
-                if o == gpc && self.1 && ((self.0.regs[&gpc] >> 4) & 0x1ff) == 174 {
-                    self.1 = false;
+                if o == gpc && self.1 == Some((self.0.regs[&gpc] >> 4) & 0x1ff) {
+                    self.1 = None;
                     return Ok(0xbad0_0001);
                 }
                 self.0.read32(o)
@@ -5234,7 +5234,7 @@ mod tests {
                 self.0.write32(o, v)
             }
         }
-        let mut gpu = FailAt174(MockGv100::new(BOOT0_GV100), true);
+        let mut gpu = FailAt(MockGv100::new(BOOT0_GV100), Some(174));
         let P0BoostStatus::Boosted { mut saved, .. } = boost_gv100_p0(&mut gpu, 190, |_| {}) else {
             panic!("expected boost");
         };
@@ -5250,6 +5250,13 @@ mod tests {
             sample_gv100_thermal_tier(&mut gpu.0, &mut saved, false),
             ThermalTier::Hot
         );
+        // Cooled down, but the step up fails halfway: still Hot until the clock has followed.
+        gpu.1 = Some(176);
+        assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_none());
+        assert_eq!((gpu.1, saved.tier), (None, ThermalTier::Hot));
+        assert!(thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {}).is_some());
+        assert_eq!((saved.tier, saved.cur_gpc_ndiv), (ThermalTier::Full, 190));
+        saved.tier = ThermalTier::Hot;
         assert_eq!(
             sample_gv100_thermal_tier(&mut gpu.0, &mut saved, true),
             ThermalTier::Full

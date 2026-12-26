@@ -3944,9 +3944,13 @@ fn run_runtime_engines(
                                     let in_low_power = tick_aux.idle_gov.mode()
                                         == pmu_pmgr::IdlePstateMode::LowPower;
                                     let idle_thermal_cap = if let Some(ref mut st) = p0_state.restore {
-                                        if (in_low_power && is_1hz_tick)
-                                            || req_idle_ndiv
-                                                > nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV
+                                        // A board enters LowPower only in a 1 Hz tick without load, and then the
+                                        // thermal guard below skips that tick. A busy board is left to the guard.
+                                        if in_low_power
+                                            || (is_1hz_tick
+                                                && util_pct == 0
+                                                && req_idle_ndiv
+                                                    > nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV)
                                         {
                                             nv_rs_core::gpu::gv100_p0_boost::sample_gv100_thermal_tier(
                                                 regs,
