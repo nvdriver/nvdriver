@@ -43,34 +43,35 @@ def run(argv, *, input=None, timeout=SUBPROCESS_TIMEOUT, check=False, capture_ou
 
 
 def _wait_leader_without_reap(pid, timeout):
-    """Wait up to `timeout` seconds for `pid` to exit without reaping it (retaining PGID ownership)."""
+    """Wait for exit or timeout; return false if the leader is no longer our child."""
     deadline = time.monotonic() + timeout
     while True:
         try:
             if os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None:
-                return
+                return True
         except ChildProcessError:
-            return
+            return False
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return
+            return True
         time.sleep(min(0.02, remaining))
 
 
 def stop_group(proc):
     """TERM first so the build script's EXIT trap can clean up, then KILL before reaping the leader."""
-    if proc.returncode is not None:
-        return  # already reaped: PID/PGID may have been reused
+    # A wait interrupted after waitpid may have reaped the leader before updating returncode.
+    if proc.returncode is not None or not _wait_leader_without_reap(proc.pid, 0):
+        return
     try:
         os.killpg(proc.pid, signal.SIGTERM)
     except OSError:
         pass
     else:
-        _wait_leader_without_reap(proc.pid, TERM_GRACE)
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
+        if _wait_leader_without_reap(proc.pid, TERM_GRACE):
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
     try:
         proc.wait(timeout=TERM_GRACE)
     except subprocess.TimeoutExpired:
@@ -201,12 +202,23 @@ class ArchiveBuildTests(unittest.TestCase):
         self.assertEqual(
             events,
             [
+                ("waitid",),
                 ("killpg", 4242, signal.SIGTERM),
                 ("waitid",),
                 ("killpg", 4242, signal.SIGKILL),
                 ("wait", TERM_GRACE),
             ],
         )
+
+    def test_stop_group_does_not_signal_after_waitid_reports_no_child(self):
+        proc = mock.Mock(pid=4242, returncode=None)
+        for wait_results, expected in (
+            ([ChildProcessError], []),
+            ([None, ChildProcessError], [mock.call(proc.pid, signal.SIGTERM)]),
+        ):
+            with mock.patch("os.waitid", side_effect=wait_results), mock.patch("os.killpg") as killpg:
+                stop_group(proc)
+            self.assertEqual(killpg.call_args_list, expected)
 
     def test_unverified_module_preserves_previous_archive(self):
         self.stub("cpio", 'cat >/dev/null\nprintf "new archive"')
