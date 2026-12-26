@@ -226,16 +226,82 @@ impl Gm107MclkTarget {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MclkError {
-    UnsupportedBoard,
-    InvalidTarget,
-    UnexpectedState { offset: u32, value: u32 },
+pub enum MclkCause {
     Register { offset: u32, status: NvStatus },
     Readback { offset: u32, value: u32 },
     Timeout { offset: u32 },
 }
 
+impl MclkCause {
+    pub const fn offset(&self) -> u32 {
+        match *self {
+            Self::Register { offset, .. }
+            | Self::Readback { offset, .. }
+            | Self::Timeout { offset } => offset,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MclkError {
+    UnsupportedBoard,
+    InvalidTarget,
+    UnexpectedState {
+        offset: u32,
+        value: u32,
+    },
+    Register {
+        offset: u32,
+        status: NvStatus,
+    },
+    Readback {
+        offset: u32,
+        value: u32,
+    },
+    Timeout {
+        offset: u32,
+    },
+    /// Transition failed and rollback did not restore a safe clock/memory state;
+    /// framebuffer exclusion was intentionally withheld whenever clock or
+    /// self-refresh exit could not be confirmed.
+    RecoveryFailed {
+        cause: MclkCause,
+        recovery: MclkCause,
+    },
+}
+
 impl MclkError {
+    pub const fn to_cause(&self) -> Option<MclkCause> {
+        match *self {
+            Self::Register { offset, status } => Some(MclkCause::Register { offset, status }),
+            Self::Readback { offset, value } | Self::UnexpectedState { offset, value } => {
+                Some(MclkCause::Readback { offset, value })
+            }
+            Self::Timeout { offset } => Some(MclkCause::Timeout { offset }),
+            Self::RecoveryFailed { cause, .. } => Some(cause),
+            Self::UnsupportedBoard | Self::InvalidTarget => None,
+        }
+    }
+
+    pub const fn recovery_failed(cause: Self, recovery: Self) -> Self {
+        let c = match cause.to_cause() {
+            Some(v) => v,
+            None => MclkCause::Timeout { offset: 0 },
+        };
+        let r = match recovery.to_cause() {
+            Some(v) => v,
+            None => MclkCause::Timeout { offset: 0 },
+        };
+        Self::RecoveryFailed {
+            cause: c,
+            recovery: r,
+        }
+    }
+
+    pub const fn is_recovery_failed(&self) -> bool {
+        matches!(*self, Self::RecoveryFailed { .. })
+    }
+
     pub const fn to_note_tag(&self) -> u32 {
         match *self {
             Self::UnsupportedBoard => 0x1000_0001,
@@ -244,6 +310,9 @@ impl MclkError {
             Self::Register { offset, .. } => 0x3000_0000 | (offset & 0x00ff_ffff),
             Self::Readback { offset, .. } => 0x4000_0000 | (offset & 0x00ff_ffff),
             Self::Timeout { offset } => 0x5000_0000 | (offset & 0x00ff_ffff),
+            Self::RecoveryFailed { recovery, .. } => {
+                0x6000_0000 | (recovery.offset() & 0x00ff_ffff)
+            }
         }
     }
 }
@@ -259,19 +328,39 @@ pub struct SavedK2200Mclk {
     arb_440: u32,
     arb_444: u32,
     arb_468: u32,
+    dram_cfg: u32,
+    dram_coeff: u32,
+    ref_cfg: u32,
+    ref_cfg2: u32,
+    ref_mode: u32,
+    ref_sync: u32,
     ref_coeff: u32,
     ref_ssd0: u32,
     ref_ssd1: u32,
-    dram_coeff: u32,
+    mclk_ref_src: u32,
+    mclk_div: u32,
+    mclk_mode_sel: u32,
+    mclk_src_sel: u32,
+    fbpa_cfg0: u32,
     timings: [u32; 11],
     r10f250: u32,
+    r10f60c: u32,
     r10f610: u32,
     r10f614: u32,
+    r10f65c: u32,
     r10f698: u32,
     r10f69c: u32,
+    r10f6b8: u32,
+    r10f6bc: u32,
+    r10f800: u32,
     r10f808: u32,
+    r10f824: u32,
+    r10f82c: u32,
+    r10f830: u32,
     r10f870: u32,
     r100778: u32,
+    r10f910: u32,
+    r10f914: u32,
     r10f978: u32,
     mr0: u32,
     mr1: u32,
@@ -291,19 +380,39 @@ impl SavedK2200Mclk {
         arb_440: 0,
         arb_444: 0,
         arb_468: 0,
+        dram_cfg: 0,
+        dram_coeff: 0,
+        ref_cfg: 0,
+        ref_cfg2: 0,
+        ref_mode: 0,
+        ref_sync: 0,
         ref_coeff: 0,
         ref_ssd0: 0,
         ref_ssd1: 0,
-        dram_coeff: 0,
+        mclk_ref_src: 0,
+        mclk_div: 0,
+        mclk_mode_sel: 0,
+        mclk_src_sel: 0,
+        fbpa_cfg0: 0,
         timings: [0; 11],
         r10f250: 0,
+        r10f60c: 0,
         r10f610: 0,
         r10f614: 0,
+        r10f65c: 0,
         r10f698: 0,
         r10f69c: 0,
+        r10f6b8: 0,
+        r10f6bc: 0,
+        r10f800: 0,
         r10f808: 0,
+        r10f824: 0,
+        r10f82c: 0,
+        r10f830: 0,
         r10f870: 0,
         r100778: 0,
+        r10f910: 0,
+        r10f914: 0,
         r10f978: 0,
         mr0: 0,
         mr1: 0,
@@ -430,21 +539,93 @@ fn ram_train(
     Ok(())
 }
 
+fn record_first_err(slot: &mut Option<MclkError>, err: MclkError) {
+    if slot.is_none() {
+        *slot = Some(err);
+    }
+}
+
 #[inline(never)]
 fn enter_self_refresh(
     io: &mut impl RegisterIo,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), MclkError> {
-    wr(io, FBPA_REFCTRL, 0)?;
+    let orig_refctrl = rd(io, FBPA_REFCTRL)?;
+    let restore_refctrl = if orig_refctrl != 0 {
+        orig_refctrl
+    } else {
+        0x8000_0000
+    };
+    let mut refctrl_cleared = false;
+    let mut cfg0_bit31_prev: Option<u32> = None;
+    let mut self_ref_touched = false;
+
+    let res = (|| -> Result<(), MclkError> {
+        wr(io, FBPA_REFCTRL, 0)?;
+        refctrl_cleared = true;
+        delay_us(2);
+        wr(io, FBPA_REFRESH, 1)?;
+        delay_us(2);
+        let prev_cfg0 = mask_wr(io, FBPA_CFG0, 0x8000_0000, 0x8000_0000)?;
+        cfg0_bit31_prev = Some(prev_cfg0 & 0x8000_0000);
+        wr(io, FBPA_PRECHARGE, 1)?;
+        mask_wr(io, FBPA_CFG0, 0x8000_0000, 0)?;
+        cfg0_bit31_prev = None;
+        wr(io, FBPA_SELF_REF, 0x0000_0061)?;
+        self_ref_touched = true;
+        wr(io, FBPA_SELF_REF, 0xc000_007f)?;
+        delay_us(2);
+        Ok(())
+    })();
+
+    if let Err(cause) = res {
+        let mut first_rec_err = None;
+        if let Some(prev_bit31) = cfg0_bit31_prev {
+            if let Err(e) = mask_wr(io, FBPA_CFG0, 0x8000_0000, prev_bit31) {
+                record_first_err(&mut first_rec_err, e);
+            }
+        }
+        if self_ref_touched {
+            if let Err(e) = exit_self_refresh(io, delay_us) {
+                record_first_err(&mut first_rec_err, e);
+            } else if orig_refctrl != 0 && orig_refctrl != 0x8000_0000 {
+                if let Err(e) = wr(io, FBPA_REFCTRL, orig_refctrl) {
+                    record_first_err(&mut first_rec_err, e);
+                }
+            }
+        } else if refctrl_cleared {
+            if let Err(e) = wr(io, FBPA_REFCTRL, restore_refctrl) {
+                record_first_err(&mut first_rec_err, e);
+            }
+        }
+        if let Some(rec_err) = first_rec_err {
+            return Err(MclkError::recovery_failed(cause, rec_err));
+        }
+        return Err(cause);
+    }
+    Ok(())
+}
+
+/// Exits self-refresh. On error, the returned bool is `true` only if the
+/// initial `FBPA_SELF_REF` write failed before leaving self-refresh.
+#[inline(never)]
+fn exit_self_refresh_tracked(
+    io: &mut impl RegisterIo,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), (MclkError, bool)> {
+    if let Err(e) = wr(io, FBPA_SELF_REF, 0x4000_007e) {
+        return Err((e, true));
+    }
     delay_us(2);
-    wr(io, FBPA_REFRESH, 1)?;
-    delay_us(2);
-    mask_wr(io, FBPA_CFG0, 0x8000_0000, 0x8000_0000)?;
-    wr(io, FBPA_PRECHARGE, 1)?;
-    mask_wr(io, FBPA_CFG0, 0x8000_0000, 0)?;
-    wr(io, FBPA_SELF_REF, 0x0000_0061)?;
-    wr(io, FBPA_SELF_REF, 0xc000_007f)?;
-    delay_us(2);
+    if let Err(e) = wr(io, FBPA_PRECHARGE, 1) {
+        return Err((e, false));
+    }
+    if let Err(e) = wr(io, FBPA_REFRESH, 1) {
+        return Err((e, false));
+    }
+    if let Err(e) = wr(io, FBPA_REFCTRL, 0x8000_0000) {
+        return Err((e, false));
+    }
     Ok(())
 }
 
@@ -453,19 +634,19 @@ fn exit_self_refresh(
     io: &mut impl RegisterIo,
     delay_us: &mut impl FnMut(u32),
 ) -> Result<(), MclkError> {
-    wr(io, FBPA_SELF_REF, 0x4000_007e)?;
-    delay_us(2);
-    wr(io, FBPA_PRECHARGE, 1)?;
-    wr(io, FBPA_REFRESH, 1)?;
-    wr(io, FBPA_REFCTRL, 0x8000_0000)?;
-    Ok(())
+    exit_self_refresh_tracked(io, delay_us).map_err(|(e, _)| e)
 }
 
 #[inline(never)]
 fn issue_nop(io: &mut impl RegisterIo, delay_us: &mut impl FnMut(u32)) -> Result<(), MclkError> {
-    mask_wr(io, FBPA_CFG0, 0x8000_0000, 0x8000_0000)?;
-    wr(io, FBPA_NOP, 1)?;
-    mask_wr(io, FBPA_CFG0, 0x8000_0000, 0)?;
+    let prev_bit31 = mask_wr(io, FBPA_CFG0, 0x8000_0000, 0x8000_0000)? & 0x8000_0000;
+    if let Err(cause) = wr(io, FBPA_NOP, 1) {
+        if let Err(rec_err) = mask_wr(io, FBPA_CFG0, 0x8000_0000, prev_bit31) {
+            return Err(MclkError::recovery_failed(cause, rec_err));
+        }
+        return Err(cause);
+    }
+    mask_wr(io, FBPA_CFG0, 0x8000_0000, prev_bit31)?;
     delay_us(2);
     Ok(())
 }
@@ -473,13 +654,29 @@ fn issue_nop(io: &mut impl RegisterIo, delay_us: &mut impl FnMut(u32)) -> Result
 #[inline(never)]
 fn init_k2200_fbpa_tables(io: &mut impl RegisterIo) -> Result<(), MclkError> {
     let old_65c = rd(io, FBIO_SHADOW_SEL)? & 0xf0;
-    for &(mode, tbl) in &[(1u32, &MODE1_SHADOW), (2u32, &MODE2_SHADOW)] {
-        mask_wr(io, FBIO_SHADOW_SEL, 0xf0, mode << 4)?;
-        for &(reg, val) in tbl {
-            wr(io, reg, val)?;
+    let mut selector_changed = false;
+    let shadow_res = (|| -> Result<(), MclkError> {
+        for &(mode, tbl) in &[(1u32, &MODE1_SHADOW), (2u32, &MODE2_SHADOW)] {
+            let cur = rd(io, FBIO_SHADOW_SEL)?;
+            wr(io, FBIO_SHADOW_SEL, (cur & !0xf0) | (mode << 4))?;
+            selector_changed = true;
+            for &(reg, val) in tbl {
+                wr(io, reg, val)?;
+            }
         }
+        Ok(())
+    })();
+    if shadow_res.is_ok() || selector_changed {
+        let restore_res = mask_wr(io, FBIO_SHADOW_SEL, 0xf0, old_65c);
+        match (shadow_res, restore_res) {
+            (Ok(()), Ok(_)) => {}
+            (Ok(()), Err(rec_err)) => return Err(rec_err),
+            (Err(cause), Ok(_)) => return Err(cause),
+            (Err(cause), Err(rec_err)) => return Err(MclkError::recovery_failed(cause, rec_err)),
+        }
+    } else {
+        shadow_res?;
     }
-    mask_wr(io, FBIO_SHADOW_SEL, 0xf0, old_65c)?;
     mask_wr(io, 0x10_f584, 0x1100_0000, 0)?;
     wr(io, 0x10_ecc0, 0xffff_ffff)?;
     mask_wr(io, 0x10_f160, 0x10, 0x10)?;
@@ -509,7 +706,7 @@ fn init_k2200_fbpa_tables(io: &mut impl RegisterIo) -> Result<(), MclkError> {
 }
 
 #[inline(never)]
-fn capture_p8_into(io: &mut impl RegisterIo, out: &mut SavedK2200Mclk) -> Result<(), MclkError> {
+fn capture_state_into(io: &mut impl RegisterIo, out: &mut SavedK2200Mclk) -> Result<(), MclkError> {
     out.fb_pause_acked = false;
     let mut i = 0;
     while i < P0_TIMINGS.len() {
@@ -522,18 +719,38 @@ fn capture_p8_into(io: &mut impl RegisterIo, out: &mut SavedK2200Mclk) -> Result
     out.arb_440 = rd(io, FBPA_ARB_440)?;
     out.arb_444 = rd(io, FBPA_ARB_444)?;
     out.arb_468 = rd(io, FBPA_ARB_468)?;
+    out.dram_cfg = rd(io, DRAMPLL_CFG)?;
+    out.dram_coeff = rd(io, DRAMPLL_COEFF)?;
+    out.ref_cfg = rd(io, REFMPLL_CFG)?;
+    out.ref_cfg2 = rd(io, REFMPLL_CFG2)?;
+    out.ref_mode = rd(io, REFMPLL_MODE)?;
+    out.ref_sync = rd(io, REFMPLL_SYNC)?;
     out.ref_coeff = rd(io, REFMPLL_COEFF)?;
     out.ref_ssd0 = rd(io, REFMPLL_SSD0)?;
     out.ref_ssd1 = rd(io, REFMPLL_SSD1)?;
-    out.dram_coeff = rd(io, DRAMPLL_COEFF)?;
+    out.mclk_ref_src = rd(io, MCLK_REF_SRC)?;
+    out.mclk_div = rd(io, MCLK_DIV)?;
+    out.mclk_mode_sel = rd(io, MCLK_MODE_SEL)?;
+    out.mclk_src_sel = rd(io, MCLK_SRC_SEL)?;
+    out.fbpa_cfg0 = rd(io, FBPA_CFG0)?;
     out.r10f250 = rd(io, FBPA_TIMING11)?;
+    out.r10f60c = rd(io, FBIO_CFG0)?;
     out.r10f610 = rd(io, FBIO_BYTE_610)?;
     out.r10f614 = rd(io, FBIO_BYTE_614)?;
+    out.r10f65c = rd(io, FBIO_SHADOW_SEL)?;
     out.r10f698 = rd(io, FBIO_DELAY_698)?;
     out.r10f69c = rd(io, FBIO_DELAY_69C)?;
+    out.r10f6b8 = rd(io, FBIO_DELAY_6B8)?;
+    out.r10f6bc = rd(io, FBIO_DELAY_6BC)?;
+    out.r10f800 = rd(io, FBIO_SPARE_800)?;
     out.r10f808 = rd(io, FBIO_CFG1)?;
+    out.r10f824 = rd(io, FBIO_CFG2)?;
+    out.r10f82c = rd(io, FBIO_CFG3)?;
+    out.r10f830 = rd(io, FBIO_CFG4)?;
     out.r10f870 = rd(io, FBIO_CFG_870)?;
     out.r100778 = rd(io, LTC_CFG_778)?;
+    out.r10f910 = rd(io, FBIO_TRAIN_910)?;
+    out.r10f914 = rd(io, FBIO_TRAIN_914)?;
     out.r10f978 = rd(io, FBIO_TRAIN_978)?;
     out.mr0 = rd(io, FBPA_MR0)?;
     out.mr1 = rd(io, FBPA_MR1)?;
@@ -542,6 +759,393 @@ fn capture_p8_into(io: &mut impl RegisterIo, out: &mut SavedK2200Mclk) -> Result
     out.mr6 = rd(io, FBPA_MR6)?;
     out.mr7 = rd(io, FBPA_MR7)?;
     out.mr8 = rd(io, FBPA_MR8)?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct BoostProgress {
+    pre_sr_mr1: bool,
+    pre_sr_cfg0: bool,
+    pre_sr_train: bool,
+    in_self_refresh: bool,
+    exit_sr_partial: bool,
+    in_sr_pre_pll: bool,
+    clock_touched: bool,
+    in_sr_post_pll_phy: bool,
+    timings_written: usize,
+    post_sr_active: bool,
+}
+
+#[derive(Default)]
+struct RestoreProgress {
+    arbiter_written: usize,
+    pre_sr_cfg0: bool,
+    pre_sr_train: bool,
+    in_self_refresh: bool,
+    exit_sr_partial: bool,
+    in_sr_pre_pll: bool,
+    clock_touched: bool,
+    in_sr_p8_phy: bool,
+    timings_written: usize,
+    post_sr_active: bool,
+}
+
+#[inline(never)]
+fn recover_p8_clock_in_sr(
+    io: &mut impl RegisterIo,
+    saved: &SavedK2200Mclk,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), MclkError> {
+    wr(io, DRAMPLL_CFG, saved.dram_cfg & !1)?;
+    wr(io, DRAMPLL_COEFF, saved.dram_coeff)?;
+    mask_wr(io, REFMPLL_CFG, 1, 0)?;
+    wr(io, MCLK_REF_SRC, saved.mclk_ref_src)?;
+    wr(io, REFMPLL_SSD0, saved.ref_ssd0)?;
+    wr(io, REFMPLL_SSD1, saved.ref_ssd1)?;
+    wr(io, REFMPLL_COEFF, saved.ref_coeff)?;
+    wr(io, REFMPLL_MODE, 0x0000_0100)?;
+    mask_wr(io, REFMPLL_CFG2, 0x0008_0000, 0x0008_0000)?;
+    mask_wr(io, REFMPLL_CFG, 1, 1)?;
+    // Stop immediately on lock failure: never select an unlocked clock, exit
+    // self-refresh, or release framebuffer exclusion.
+    poll_eq(
+        io,
+        MCLK_PLL_LOCK,
+        PLL_LOCK_REF,
+        PLL_LOCK_REF,
+        PLL_LOCK_WAIT_US,
+        delay_us,
+    )?;
+    wr(io, REFMPLL_MODE, saved.ref_mode)?;
+    wr(io, REFMPLL_CFG2, saved.ref_cfg2)?;
+    mask_wr(io, MCLK_SRC_SEL, 0, 0x0001_0100)?;
+    mask_wr(io, MCLK_SRC_SEL, 0, 0x10)?;
+    mask_wr(io, MCLK_MODE_SEL, 0x2, 0x1)?;
+    wr(io, MCLK_DIV, saved.mclk_div)?;
+    wr(io, MCLK_MODE_SEL, saved.mclk_mode_sel)?;
+    wr(io, MCLK_SRC_SEL, saved.mclk_src_sel)?;
+    wr(io, FBIO_SPARE_800, saved.r10f800)?;
+    Ok(())
+}
+
+#[inline(never)]
+fn restore_p8_in_sr_regs(
+    io: &mut impl RegisterIo,
+    saved: &SavedK2200Mclk,
+    progress: &BoostProgress,
+) -> Result<(), MclkError> {
+    if progress.in_sr_post_pll_phy {
+        wr(io, FBPA_TIMING11, saved.r10f250)?;
+        wr(io, LTC_CFG_778, saved.r100778)?;
+        wr(io, FBIO_CFG_870, saved.r10f870)?;
+        wr(io, FBIO_CFG1, saved.r10f808 | 0x4000_0000)?;
+        wr(io, FBIO_BYTE_610, saved.r10f610)?;
+        wr(io, FBIO_BYTE_614, saved.r10f614)?;
+        let mut i = 0;
+        while i < progress.timings_written {
+            wr(io, P0_TIMINGS[i].0, saved.timings[i])?;
+            i += 1;
+        }
+        wr(io, FBIO_CFG4, saved.r10f830)?;
+        wr(io, FBIO_CFG3, saved.r10f82c)?;
+        wr(io, FBIO_CFG2, saved.r10f824)?;
+        wr(io, FBIO_CFG0, saved.r10f60c)?;
+        wr(io, FBIO_DELAY_6BC, saved.r10f6bc)?;
+        wr(io, FBIO_DELAY_6B8, saved.r10f6b8)?;
+        wr(io, FBIO_SHADOW_SEL, saved.r10f65c)?;
+        wr(io, FBPA_CFG0, saved.fbpa_cfg0 & !0x800)?;
+    }
+    if progress.in_sr_pre_pll {
+        wr(io, FBIO_CFG4, saved.r10f830)?;
+        wr(io, MCLK_MODE_SEL, saved.mclk_mode_sel)?;
+        wr(io, FBIO_SPARE_800, saved.r10f800)?;
+        wr(io, REFMPLL_SYNC, saved.ref_sync)?;
+        wr(io, FBIO_CFG2, saved.r10f824)?;
+        wr(io, FBIO_DELAY_69C, saved.r10f69c)?;
+        wr(io, FBIO_DELAY_698, saved.r10f698)?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn restore_boost_pre_sr_regs(
+    io: &mut impl RegisterIo,
+    saved: &SavedK2200Mclk,
+    mr1: bool,
+    cfg0: bool,
+    train: bool,
+) -> Result<(), MclkError> {
+    if train {
+        wr(io, FBIO_TRAIN_910, saved.r10f910)?;
+        wr(io, FBIO_TRAIN_914, saved.r10f914)?;
+    }
+    if cfg0 {
+        wr(io, FBPA_CFG0, saved.fbpa_cfg0)?;
+    }
+    if mr1 {
+        wr(io, FBPA_MR1, saved.mr1)?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn recover_p0_clock_in_sr(
+    io: &mut impl RegisterIo,
+    p0: &SavedK2200Mclk,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), MclkError> {
+    mask_wr(io, DRAMPLL_CFG, 1, 0)?;
+    mask_wr(io, REFMPLL_CFG, 1, 0)?;
+    wr(io, MCLK_REF_SRC, p0.mclk_ref_src)?;
+    wr(io, REFMPLL_SSD0, p0.ref_ssd0)?;
+    wr(io, REFMPLL_SSD1, p0.ref_ssd1)?;
+    wr(io, REFMPLL_COEFF, p0.ref_coeff)?;
+    wr(io, REFMPLL_MODE, 0x0000_0100)?;
+    mask_wr(io, REFMPLL_CFG2, 0x0008_0000, 0x0008_0000)?;
+    mask_wr(io, REFMPLL_CFG, 1, 1)?;
+    poll_eq(
+        io,
+        MCLK_PLL_LOCK,
+        PLL_LOCK_REF,
+        PLL_LOCK_REF,
+        PLL_LOCK_WAIT_US,
+        delay_us,
+    )?;
+    wr(io, REFMPLL_MODE, p0.ref_mode)?;
+    wr(io, REFMPLL_CFG2, p0.ref_cfg2)?;
+    if p0.dram_cfg & 1 != 0 {
+        wr(io, DRAMPLL_CFG, (p0.dram_cfg & !1) | 0x8000_0000)?;
+        wr(io, DRAMPLL_COEFF, p0.dram_coeff)?;
+        mask_wr(io, DRAMPLL_CFG, 1, 1)?;
+        poll_eq(
+            io,
+            MCLK_PLL_LOCK,
+            PLL_LOCK_DRAM,
+            PLL_LOCK_DRAM,
+            PLL_LOCK_WAIT_US,
+            delay_us,
+        )?;
+    } else {
+        wr(io, DRAMPLL_CFG, p0.dram_cfg & !1)?;
+        wr(io, DRAMPLL_COEFF, p0.dram_coeff)?;
+    }
+    wr(io, MCLK_DIV, p0.mclk_div)?;
+    wr(io, MCLK_MODE_SEL, p0.mclk_mode_sel)?;
+    wr(io, MCLK_SRC_SEL, p0.mclk_src_sel)?;
+    wr(io, FBIO_SPARE_800, p0.r10f800)?;
+    Ok(())
+}
+
+#[inline(never)]
+fn restore_p0_in_sr_regs(
+    io: &mut impl RegisterIo,
+    p0: &SavedK2200Mclk,
+    timings_count: usize,
+    pre_pll: bool,
+    p8_phy: bool,
+) -> Result<(), MclkError> {
+    if p8_phy {
+        wr(io, FBPA_TIMING11, p0.r10f250)?;
+        wr(io, LTC_CFG_778, p0.r100778)?;
+        wr(io, FBIO_CFG1, p0.r10f808)?;
+        wr(io, FBIO_CFG_870, p0.r10f870)?;
+        wr(io, FBIO_BYTE_614, p0.r10f614)?;
+        wr(io, FBIO_BYTE_610, p0.r10f610)?;
+        let mut i = 0;
+        while i < timings_count {
+            wr(io, P0_TIMINGS[i].0, p0.timings[i])?;
+            i += 1;
+        }
+        wr(io, FBIO_CFG4, p0.r10f830)?;
+        wr(io, FBIO_CFG3, p0.r10f82c)?;
+        wr(io, FBIO_CFG2, p0.r10f824)?;
+        wr(io, FBIO_CFG0, p0.r10f60c)?;
+        wr(io, FBIO_DELAY_69C, p0.r10f69c)?;
+        wr(io, FBIO_DELAY_698, p0.r10f698)?;
+        wr(io, FBIO_SHADOW_SEL, p0.r10f65c)?;
+    }
+    if pre_pll {
+        wr(io, FBIO_CFG4, p0.r10f830)?;
+        wr(io, FBIO_SPARE_800, p0.r10f800)?;
+        wr(io, FBPA_CFG0, p0.fbpa_cfg0 & !0x800)?;
+        wr(io, FBIO_CFG1, p0.r10f808)?;
+        wr(io, FBIO_CFG2, p0.r10f824)?;
+        wr(io, FBIO_DELAY_69C, p0.r10f69c)?;
+        wr(io, FBIO_DELAY_698, p0.r10f698)?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn restore_arb_regs(
+    io: &mut impl RegisterIo,
+    state: &SavedK2200Mclk,
+    count: usize,
+) -> Result<(), MclkError> {
+    let vals = [
+        (FBPA_ARB_400, state.arb_400),
+        (FBPA_ARB_410, state.arb_410),
+        (FBPA_ARB_420, state.arb_420),
+        (FBPA_ARB_440, state.arb_440),
+        (FBPA_ARB_444, state.arb_444),
+        (FBPA_ARB_468, state.arb_468),
+    ];
+    let mut i = 0;
+    while i < count {
+        wr(io, vals[i].0, vals[i].1)?;
+        i += 1;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn restore_p0_to_p8_while_fb_blocked(
+    io: &mut impl RegisterIo,
+    saved: &SavedK2200Mclk,
+    progress: &mut RestoreProgress,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), MclkError> {
+    progress.pre_sr_cfg0 = true;
+    mask_wr(io, FBPA_CFG0, 0x800, 0)?;
+    progress.pre_sr_train = true;
+    ram_train(io, 0x0102_0000, 0x000c_0000, delay_us)?;
+    enter_self_refresh(io, delay_us)?;
+    progress.in_self_refresh = true;
+
+    progress.in_sr_pre_pll = true;
+    wr(io, FBIO_DELAY_698, 0)?;
+    wr(io, FBIO_DELAY_69C, 0)?;
+    mask_wr(io, FBIO_CFG2, 0xb70f_07e0, 0x0003_07e0)?;
+
+    // Pre-PLL transition 2 -> 1.
+    mask_wr(io, FBIO_CFG1, 0x0008_0000, 0)?;
+    mask_wr(io, FBPA_CFG0, 0x1800_8000, 0x0000_8000)?;
+    mask_wr(io, FBIO_SPARE_800, 0, 0x4)?;
+    mask_wr(io, FBIO_CFG4, 0x8000, 0x0104_0010)?;
+    mask_wr(io, FBIO_CFG4, 0x0100_0000, 0)?;
+
+    // Prepare MCLK source-select mux (0x1373f4) for transition from DRAMPLL back to ReferencePll.
+    progress.clock_touched = true;
+    mask_wr(io, MCLK_SRC_SEL, 0, 0x1100)?;
+    mask_wr(io, MCLK_SRC_SEL, 0, 0x10)?;
+    mask_wr(io, MCLK_SRC_SEL, 0x3, 0)?;
+    mask_wr(io, MCLK_SRC_SEL, 0x10, 0)?;
+
+    mask_wr(io, DRAMPLL_CFG, 1, 0)?;
+    mask_wr(io, REFMPLL_CFG, 1, 0)?;
+    wr(io, MCLK_REF_SRC, 0)?;
+    wr(io, REFMPLL_SSD0, saved.ref_ssd0)?;
+    wr(io, REFMPLL_SSD1, saved.ref_ssd1)?;
+    wr(io, REFMPLL_COEFF, saved.ref_coeff)?;
+    wr(io, DRAMPLL_COEFF, saved.dram_coeff)?;
+    wr(io, REFMPLL_MODE, 0x0000_0100)?;
+    mask_wr(io, REFMPLL_CFG2, 0x0008_0000, 0x0008_0000)?;
+    mask_wr(io, REFMPLL_CFG, 1, 1)?;
+    poll_eq(
+        io,
+        MCLK_PLL_LOCK,
+        PLL_LOCK_REF,
+        PLL_LOCK_REF,
+        PLL_LOCK_WAIT_US,
+        delay_us,
+    )?;
+    wr(io, REFMPLL_MODE, 0x0000_0300)?;
+    mask_wr(io, REFMPLL_CFG2, 0x0008_0000, 0)?;
+
+    mask_wr(io, MCLK_SRC_SEL, 0, 0x0001_0100)?;
+    mask_wr(io, MCLK_SRC_SEL, 0, 0x10)?;
+
+    mask_wr(io, MCLK_MODE_SEL, 0x2, 0x1)?;
+
+    // Latch final ReferencePll MCLK source-select mux state (0x1373f4).
+    mask_wr(io, MCLK_DIV, 0x0003_0000, 0x0001_0000)?;
+    mask_wr(io, MCLK_MODE_SEL, 0x2, 0)?;
+    mask_wr(io, MCLK_SRC_SEL, 0x3, 0x1)?;
+    mask_wr(io, MCLK_SRC_SEL, 0x0001_0000, 0)?;
+    mask_wr(io, FBIO_SPARE_800, 0x30, 0)?;
+
+    mask_wr(io, FBIO_CFG4, 0x00c0_0000, 0x0024_0001)?;
+
+    // Restore P8 PHY & FBPA timings.
+    progress.in_sr_p8_phy = true;
+    wr(io, FBIO_SHADOW_SEL, 0)?;
+    wr(io, FBIO_DELAY_698, saved.r10f698)?;
+    wr(io, FBIO_DELAY_69C, saved.r10f69c)?;
+    mask_wr(io, FBIO_CFG0, 0x80, 0)?;
+    mask_wr(io, FBIO_CFG2, 0x0007_0000, 0x0000_6003)?;
+    mask_wr(io, FBIO_CFG3, 0x0010_0000, 0x0010_0000)?;
+    mask_wr(io, FBIO_CFG4, 0x7000, 0x4000)?;
+
+    let mut i = 0;
+    while i < P0_TIMINGS.len() {
+        wr(io, P0_TIMINGS[i].0, saved.timings[i])?;
+        i += 1;
+        progress.timings_written = i;
+    }
+    wr(io, FBIO_BYTE_610, saved.r10f610)?;
+    wr(io, FBIO_BYTE_614, saved.r10f614)?;
+    wr(io, FBIO_CFG1, saved.r10f808)?;
+    wr(io, FBIO_CFG_870, saved.r10f870)?;
+    wr(io, LTC_CFG_778, saved.r100778)?;
+    wr(io, FBPA_TIMING11, saved.r10f250)?;
+
+    if let Err((e, still_in_sr)) = exit_self_refresh_tracked(io, delay_us) {
+        if !still_in_sr {
+            progress.in_self_refresh = false;
+            progress.exit_sr_partial = true;
+        }
+        return Err(e);
+    }
+    progress.in_self_refresh = false;
+    progress.post_sr_active = true;
+
+    mask_wr(io, FBPA_MR3, 0xfff, saved.mr3 & 0xfff)?;
+    wr(io, FBPA_MR0, saved.mr0)?;
+    mask_wr(io, FBPA_MR8, 0xfff, saved.mr8 & 0xfff)?;
+    delay_us(2);
+    mask_wr(io, FBPA_MR1, 0xfff, saved.mr1 & 0xfff)?;
+    mask_wr(io, FBPA_MR5, 0xfff, saved.mr5 & 0xfff)?;
+    mask_wr(io, FBPA_MR6, 0xfff, saved.mr6 & 0xfff)?;
+    mask_wr(io, FBPA_MR7, 0xfff, saved.mr7 & 0xfff)?;
+
+    issue_nop(io, delay_us)?;
+
+    wr(io, FBIO_TRAIN_978, saved.r10f978)?;
+    mask_wr(io, FBIO_CFG4, 0, 1)?;
+    ram_train(io, 0xbc0f_0000, 0x880a_0000, delay_us)?;
+    delay_us(2);
+    wr(io, FBIO_TRAIN_910, 0x0802_0000)?;
+    wr(io, FBIO_TRAIN_914, 0x0802_0000)?;
+    mask_wr(io, FBIO_CFG4, 0x0100_0000, 0x0100_0000)?;
+    mask_wr(io, FBIO_CFG4, 0x0100_0000, 0)?;
+    Ok(())
+}
+
+#[inline(never)]
+fn recover_restore_post_sr_to_p0(
+    io: &mut impl RegisterIo,
+    p0: &SavedK2200Mclk,
+    delay_us: &mut impl FnMut(u32),
+) -> Result<(), MclkError> {
+    enter_self_refresh(io, delay_us)?;
+    recover_p0_clock_in_sr(io, p0, delay_us)?;
+    restore_p0_in_sr_regs(io, p0, P0_TIMINGS.len(), true, true)?;
+    exit_self_refresh(io, delay_us)?;
+    wr(io, FBPA_MR3, p0.mr3)?;
+    wr(io, FBPA_MR0, p0.mr0)?;
+    wr(io, FBPA_MR8, p0.mr8)?;
+    delay_us(2);
+    wr(io, FBPA_MR1, p0.mr1)?;
+    wr(io, FBPA_MR5, p0.mr5)?;
+    wr(io, FBPA_MR6, p0.mr6)?;
+    wr(io, FBPA_MR7, p0.mr7)?;
+    issue_nop(io, delay_us)?;
+    wr(io, FBIO_TRAIN_978, p0.r10f978)?;
+    ram_train(io, 0xbc0f_0000, 0xa40e_0000, delay_us)?;
+    delay_us(2);
+    wr(io, FBIO_SPARE_800, p0.r10f800)?;
+    wr(io, FBIO_TRAIN_910, p0.r10f910)?;
+    wr(io, FBIO_TRAIN_914, p0.r10f914)?;
     Ok(())
 }
 
@@ -617,6 +1221,7 @@ pub fn probe_gm107_k2200_mclk_stage(
     };
 
     let mut in_self_refresh = false;
+    let mut exit_sr_partial = false;
     let body = (|| -> Result<(), MclkError> {
         diag.pmu_out_during = rd(io, PMU_OUTPUT)?;
         diag.r10f200_during = rd(io, FBPA_CFG0)?;
@@ -624,18 +1229,41 @@ pub fn probe_gm107_k2200_mclk_stage(
             enter_self_refresh(io, &mut delay_us)?;
             in_self_refresh = true;
             delay_us(2);
-            exit_self_refresh(io, &mut delay_us)?;
+            if let Err((e, still_in_sr)) = exit_self_refresh_tracked(io, &mut delay_us) {
+                if !still_in_sr {
+                    in_self_refresh = false;
+                    exit_sr_partial = true;
+                }
+                return Err(e);
+            }
             in_self_refresh = false;
         }
         Ok(())
     })();
 
-    if body.is_err() && in_self_refresh {
-        let _ = exit_self_refresh(io, &mut delay_us);
+    if let Err(cause) = body {
+        if cause.is_recovery_failed() {
+            // `enter_self_refresh` failed to restore self-refresh/REFCTRL; keep
+            // framebuffer exclusion held.
+            return Err(cause);
+        }
+        if exit_sr_partial {
+            if let Err(rec_err) = enter_self_refresh(io, &mut delay_us) {
+                return Err(MclkError::recovery_failed(cause, rec_err));
+            }
+            in_self_refresh = true;
+        }
+        if in_self_refresh {
+            if let Err(rec_err) = exit_self_refresh(io, &mut delay_us) {
+                return Err(MclkError::recovery_failed(cause, rec_err));
+            }
+        }
+        if let Err(rec_err) = fb_unblock(io, block, &mut delay_us) {
+            return Err(MclkError::recovery_failed(cause, rec_err));
+        }
+        return Err(cause);
     }
-    let unblock_res = fb_unblock(io, block, &mut delay_us);
-    body?;
-    unblock_res?;
+    fb_unblock(io, block, &mut delay_us)?;
     Ok(diag)
 }
 
@@ -676,21 +1304,33 @@ pub fn boost_gm107_k2200_mclk(
         });
     }
 
-    capture_p8_into(io, saved)?;
+    capture_state_into(io, saved)?;
     init_k2200_fbpa_tables(io)?;
     mask_wr(io, FBIO_CFG1, 0x4000_0000, 0x4000_0000)?;
 
-    let block = fb_block(io, &mut delay_us)?;
+    let block = match fb_block(io, &mut delay_us) {
+        Ok(b) => b,
+        Err(cause) => {
+            if let Err(rec_err) = wr(io, FBIO_CFG1, saved.r10f808) {
+                return Err(MclkError::recovery_failed(cause, rec_err));
+            }
+            return Err(cause);
+        }
+    };
     saved.fb_pause_acked = block.fb_pause_acked;
 
-    let mut in_self_refresh = false;
+    let mut progress = BoostProgress::default();
     let body = (|| -> Result<(), MclkError> {
+        progress.pre_sr_mr1 = true;
         mask_wr(io, FBPA_MR1, 0x03c, 0x024)?;
+        progress.pre_sr_cfg0 = true;
         mask_wr(io, FBPA_CFG0, 0x0000_0800, 0)?;
+        progress.pre_sr_train = true;
         ram_train(io, 0x0102_0000, 0x000c_0000, &mut delay_us)?;
         enter_self_refresh(io, &mut delay_us)?;
-        in_self_refresh = true;
+        progress.in_self_refresh = true;
 
+        progress.in_sr_pre_pll = true;
         wr(io, FBIO_DELAY_698, 0)?;
         wr(io, FBIO_DELAY_69C, 0)?;
         mask_wr(io, FBIO_CFG2, 0x800f_07e3, 0x800b_0780)?;
@@ -702,6 +1342,7 @@ pub fn boost_gm107_k2200_mclk(
         mask_wr(io, FBIO_CFG4, 0x0080_0001, 0x0040_8010)?;
 
         // Prepare MCLK source-select mux (0x1373f4) for transition from ReferencePll to DRAMPLL.
+        progress.clock_touched = true;
         wr(io, MCLK_SRC_SEL, 0x0001_0011)?;
         wr(io, MCLK_SRC_SEL, 0x0001_0010)?;
         wr(io, MCLK_SRC_SEL, 0x0001_0000)?;
@@ -758,6 +1399,7 @@ pub fn boost_gm107_k2200_mclk(
         mask_wr(io, FBIO_SPARE_800, 0x30, 0)?;
 
         // Post-PLL transition 1 -> 2.
+        progress.in_sr_post_pll_phy = true;
         mask_wr(io, FBIO_CFG1, 0, 0x0008_0000)?;
         mask_wr(io, FBPA_CFG0, 0x0080_8000, 0x0080_0000)?;
 
@@ -771,8 +1413,11 @@ pub fn boost_gm107_k2200_mclk(
         mask_wr(io, FBIO_CFG3, 0x0010_0000, 0)?;
         mask_wr(io, FBIO_CFG4, 0x7000, 0x2000)?;
 
-        for &(reg, val) in &P0_TIMINGS {
-            wr(io, reg, val)?;
+        let mut i = 0;
+        while i < P0_TIMINGS.len() {
+            wr(io, P0_TIMINGS[i].0, P0_TIMINGS[i].1)?;
+            i += 1;
+            progress.timings_written = i;
         }
         mask_wr(io, FBIO_BYTE_614, 0x7000_0000, 0x6000_0000)?;
         mask_wr(io, FBIO_BYTE_610, 0x7000_0000, 0x6000_0000)?;
@@ -781,8 +1426,15 @@ pub fn boost_gm107_k2200_mclk(
         mask_wr(io, LTC_CFG_778, 0x700, 0x600)?;
         mask_wr(io, FBPA_TIMING11, 0x3f0, 0x0c0)?;
 
-        exit_self_refresh(io, &mut delay_us)?;
-        in_self_refresh = false;
+        if let Err((e, still_in_sr)) = exit_self_refresh_tracked(io, &mut delay_us) {
+            if !still_in_sr {
+                progress.in_self_refresh = false;
+                progress.exit_sr_partial = true;
+            }
+            return Err(e);
+        }
+        progress.in_self_refresh = false;
+        progress.post_sr_active = true;
 
         // Pre-MR training (ramcfg_11_08_10 == 1).
         ram_train(io, 0xbc0e_0000, 0xa401_0000, &mut delay_us)?;
@@ -809,40 +1461,77 @@ pub fn boost_gm107_k2200_mclk(
         Ok(())
     })();
 
-    if body.is_err() && in_self_refresh {
-        if let Ok(cur_sel) = rd(io, MCLK_SRC_SEL) {
-            if (cur_sel & 0xf) != 1 {
-                let _ = mask_wr(io, DRAMPLL_CFG, 1, 0);
-                let _ = mask_wr(io, REFMPLL_CFG, 1, 0);
-                let _ = wr(io, MCLK_REF_SRC, 0);
-                let _ = wr(io, REFMPLL_SSD0, saved.ref_ssd0);
-                let _ = wr(io, REFMPLL_SSD1, saved.ref_ssd1);
-                let _ = wr(io, REFMPLL_COEFF, saved.ref_coeff);
-                let _ = wr(io, REFMPLL_MODE, 0x0000_0100);
-                let _ = mask_wr(io, REFMPLL_CFG2, 0x0008_0000, 0x0008_0000);
-                let _ = mask_wr(io, REFMPLL_CFG, 1, 1);
-                let _ = poll_eq(
-                    io,
-                    MCLK_PLL_LOCK,
-                    PLL_LOCK_REF,
-                    PLL_LOCK_REF,
-                    PLL_LOCK_WAIT_US,
-                    &mut delay_us,
-                );
-                let _ = wr(io, REFMPLL_MODE, 0x0000_0300);
-                let _ = mask_wr(io, REFMPLL_CFG2, 0x0008_0000, 0);
-                let _ = wr(io, MCLK_SRC_SEL, 0x0000_1111);
-            }
+    if let Err(cause) = body {
+        if cause.is_recovery_failed() {
+            // `enter_self_refresh` or `issue_nop` failed to unwind itself;
+            // keep framebuffer exclusion held.
+            return Err(cause);
         }
-        let _ = exit_self_refresh(io, &mut delay_us);
+        let rec_res = (|| -> Result<(), MclkError> {
+            if progress.post_sr_active {
+                let mut rp = RestoreProgress::default();
+                restore_p0_to_p8_while_fb_blocked(io, saved, &mut rp, &mut delay_us)?;
+                fb_unblock(io, block, &mut delay_us)?;
+                wr(io, FBPA_CFG0, saved.fbpa_cfg0)?;
+                return Ok(());
+            }
+            if progress.in_self_refresh || progress.exit_sr_partial {
+                if progress.exit_sr_partial {
+                    enter_self_refresh(io, &mut delay_us)?;
+                }
+                if progress.clock_touched {
+                    recover_p8_clock_in_sr(io, saved, &mut delay_us)?;
+                }
+                restore_p8_in_sr_regs(io, saved, &progress)?;
+                exit_self_refresh(io, &mut delay_us)?;
+                restore_boost_pre_sr_regs(
+                    io,
+                    saved,
+                    progress.pre_sr_mr1,
+                    progress.pre_sr_cfg0,
+                    progress.pre_sr_train,
+                )?;
+                wr(io, FBIO_CFG1, saved.r10f808)?;
+                fb_unblock(io, block, &mut delay_us)?;
+                return Ok(());
+            }
+            restore_boost_pre_sr_regs(
+                io,
+                saved,
+                progress.pre_sr_mr1,
+                progress.pre_sr_cfg0,
+                progress.pre_sr_train,
+            )?;
+            fb_unblock(io, block, &mut delay_us)?;
+            wr(io, FBIO_CFG1, saved.r10f808)?;
+            Ok(())
+        })();
+        if let Err(rec_err) = rec_res {
+            return Err(MclkError::recovery_failed(cause, rec_err));
+        }
+        return Err(cause);
     }
-    let unblock_res = fb_unblock(io, block, &mut delay_us);
-    body?;
-    unblock_res?;
 
-    mask_wr(io, FBPA_CFG0, 0x800, 0x800)?;
-    for &(reg, val) in &P0_ARBITER {
-        wr(io, reg, val)?;
+    if let Err(unblock_err) = fb_unblock(io, block, &mut delay_us) {
+        let mut rp = RestoreProgress::default();
+        let rec_err = restore_p0_to_p8_while_fb_blocked(io, saved, &mut rp, &mut delay_us)
+            .err()
+            .unwrap_or(unblock_err);
+        return Err(MclkError::recovery_failed(unblock_err, rec_err));
+    }
+
+    let post_res = (|| -> Result<(), MclkError> {
+        mask_wr(io, FBPA_CFG0, 0x800, 0x800)?;
+        for &(reg, val) in &P0_ARBITER {
+            wr(io, reg, val)?;
+        }
+        Ok(())
+    })();
+    if let Err(cause) = post_res {
+        if let Err(rec_err) = restore_gm107_k2200_mclk(io, saved, &mut delay_us) {
+            return Err(MclkError::recovery_failed(cause, rec_err));
+        }
+        return Err(cause);
     }
     Ok(())
 }
@@ -854,122 +1543,177 @@ pub fn restore_gm107_k2200_mclk(
     saved: &SavedK2200Mclk,
     mut delay_us: impl FnMut(u32),
 ) -> Result<(), MclkError> {
-    wr(io, FBPA_ARB_400, saved.arb_400)?;
-    wr(io, FBPA_ARB_410, saved.arb_410)?;
-    wr(io, FBPA_ARB_420, saved.arb_420)?;
-    wr(io, FBPA_ARB_440, saved.arb_440)?;
-    wr(io, FBPA_ARB_444, saved.arb_444)?;
-    wr(io, FBPA_ARB_468, saved.arb_468)?;
+    let mut p0_timings = [0u32; 11];
+    let mut ti = 0;
+    while ti < P0_TIMINGS.len() {
+        p0_timings[ti] = rd(io, P0_TIMINGS[ti].0)?;
+        ti += 1;
+    }
+    let p0 = SavedK2200Mclk {
+        fb_pause_acked: false,
+        arb_400: rd(io, FBPA_ARB_400)?,
+        arb_410: rd(io, FBPA_ARB_410)?,
+        arb_420: rd(io, FBPA_ARB_420)?,
+        arb_440: rd(io, FBPA_ARB_440)?,
+        arb_444: rd(io, FBPA_ARB_444)?,
+        arb_468: rd(io, FBPA_ARB_468)?,
+        dram_cfg: rd(io, DRAMPLL_CFG)?,
+        dram_coeff: rd(io, DRAMPLL_COEFF)?,
+        ref_cfg: rd(io, REFMPLL_CFG)?,
+        ref_cfg2: rd(io, REFMPLL_CFG2)?,
+        ref_mode: rd(io, REFMPLL_MODE)?,
+        ref_sync: rd(io, REFMPLL_SYNC)?,
+        ref_coeff: rd(io, REFMPLL_COEFF)?,
+        ref_ssd0: rd(io, REFMPLL_SSD0)?,
+        ref_ssd1: rd(io, REFMPLL_SSD1)?,
+        mclk_ref_src: rd(io, MCLK_REF_SRC)?,
+        mclk_div: rd(io, MCLK_DIV)?,
+        mclk_mode_sel: rd(io, MCLK_MODE_SEL)?,
+        mclk_src_sel: rd(io, MCLK_SRC_SEL)?,
+        fbpa_cfg0: rd(io, FBPA_CFG0)?,
+        timings: p0_timings,
+        r10f250: rd(io, FBPA_TIMING11)?,
+        r10f60c: rd(io, FBIO_CFG0)?,
+        r10f610: rd(io, FBIO_BYTE_610)?,
+        r10f614: rd(io, FBIO_BYTE_614)?,
+        r10f65c: rd(io, FBIO_SHADOW_SEL)?,
+        r10f698: rd(io, FBIO_DELAY_698)?,
+        r10f69c: rd(io, FBIO_DELAY_69C)?,
+        r10f6b8: rd(io, FBIO_DELAY_6B8)?,
+        r10f6bc: rd(io, FBIO_DELAY_6BC)?,
+        r10f800: rd(io, FBIO_SPARE_800)?,
+        r10f808: rd(io, FBIO_CFG1)?,
+        r10f824: rd(io, FBIO_CFG2)?,
+        r10f82c: rd(io, FBIO_CFG3)?,
+        r10f830: rd(io, FBIO_CFG4)?,
+        r10f870: rd(io, FBIO_CFG_870)?,
+        r100778: rd(io, LTC_CFG_778)?,
+        r10f910: rd(io, FBIO_TRAIN_910)?,
+        r10f914: rd(io, FBIO_TRAIN_914)?,
+        r10f978: rd(io, FBIO_TRAIN_978)?,
+        mr0: rd(io, FBPA_MR0)?,
+        mr1: rd(io, FBPA_MR1)?,
+        mr3: rd(io, FBPA_MR3)?,
+        mr5: rd(io, FBPA_MR5)?,
+        mr6: rd(io, FBPA_MR6)?,
+        mr7: rd(io, FBPA_MR7)?,
+        mr8: rd(io, FBPA_MR8)?,
+    };
 
-    let block = fb_block(io, &mut delay_us)?;
-
-    let body = (|| -> Result<(), MclkError> {
-        mask_wr(io, FBPA_CFG0, 0x800, 0)?;
-        ram_train(io, 0x0102_0000, 0x000c_0000, &mut delay_us)?;
-        enter_self_refresh(io, &mut delay_us)?;
-
-        wr(io, FBIO_DELAY_698, 0)?;
-        wr(io, FBIO_DELAY_69C, 0)?;
-        mask_wr(io, FBIO_CFG2, 0xb70f_07e0, 0x0003_07e0)?;
-
-        // Pre-PLL transition 2 -> 1.
-        mask_wr(io, FBIO_CFG1, 0x0008_0000, 0)?;
-        mask_wr(io, FBPA_CFG0, 0x1800_8000, 0x0000_8000)?;
-        mask_wr(io, FBIO_SPARE_800, 0, 0x4)?;
-        mask_wr(io, FBIO_CFG4, 0x8000, 0x0104_0010)?;
-        mask_wr(io, FBIO_CFG4, 0x0100_0000, 0)?;
-
-        // Prepare MCLK source-select mux (0x1373f4) for transition from DRAMPLL back to ReferencePll.
-        mask_wr(io, MCLK_SRC_SEL, 0, 0x1100)?;
-        mask_wr(io, MCLK_SRC_SEL, 0, 0x10)?;
-        mask_wr(io, MCLK_SRC_SEL, 0x3, 0)?;
-        mask_wr(io, MCLK_SRC_SEL, 0x10, 0)?;
-
-        mask_wr(io, DRAMPLL_CFG, 1, 0)?;
-        mask_wr(io, REFMPLL_CFG, 1, 0)?;
-        wr(io, MCLK_REF_SRC, 0)?;
-        wr(io, REFMPLL_SSD0, saved.ref_ssd0)?;
-        wr(io, REFMPLL_SSD1, saved.ref_ssd1)?;
-        wr(io, REFMPLL_COEFF, saved.ref_coeff)?;
-        wr(io, DRAMPLL_COEFF, saved.dram_coeff)?;
-        wr(io, REFMPLL_MODE, 0x0000_0100)?;
-        mask_wr(io, REFMPLL_CFG2, 0x0008_0000, 0x0008_0000)?;
-        mask_wr(io, REFMPLL_CFG, 1, 1)?;
-        poll_eq(
-            io,
-            MCLK_PLL_LOCK,
-            PLL_LOCK_REF,
-            PLL_LOCK_REF,
-            PLL_LOCK_WAIT_US,
-            &mut delay_us,
-        )?;
-        wr(io, REFMPLL_MODE, 0x0000_0300)?;
-        mask_wr(io, REFMPLL_CFG2, 0x0008_0000, 0)?;
-
-        mask_wr(io, MCLK_SRC_SEL, 0, 0x0001_0100)?;
-        mask_wr(io, MCLK_SRC_SEL, 0, 0x10)?;
-
-        mask_wr(io, MCLK_MODE_SEL, 0x2, 0x1)?;
-
-        // Latch final ReferencePll MCLK source-select mux state (0x1373f4).
-        mask_wr(io, MCLK_DIV, 0x0003_0000, 0x0001_0000)?;
-        mask_wr(io, MCLK_MODE_SEL, 0x2, 0)?;
-        mask_wr(io, MCLK_SRC_SEL, 0x3, 0x1)?;
-        mask_wr(io, MCLK_SRC_SEL, 0x0001_0000, 0)?;
-        mask_wr(io, FBIO_SPARE_800, 0x30, 0)?;
-
-        mask_wr(io, FBIO_CFG4, 0x00c0_0000, 0x0024_0001)?;
-
-        // Restore P8 PHY & FBPA timings.
-        wr(io, FBIO_SHADOW_SEL, 0)?;
-        wr(io, FBIO_DELAY_698, saved.r10f698)?;
-        wr(io, FBIO_DELAY_69C, saved.r10f69c)?;
-        mask_wr(io, FBIO_CFG0, 0x80, 0)?;
-        mask_wr(io, FBIO_CFG2, 0x0007_0000, 0x0000_6003)?;
-        mask_wr(io, FBIO_CFG3, 0x0010_0000, 0x0010_0000)?;
-        mask_wr(io, FBIO_CFG4, 0x7000, 0x4000)?;
-
+    let mut progress = RestoreProgress::default();
+    let arb_res = (|| -> Result<(), MclkError> {
+        let saved_arbs = [
+            (FBPA_ARB_400, saved.arb_400),
+            (FBPA_ARB_410, saved.arb_410),
+            (FBPA_ARB_420, saved.arb_420),
+            (FBPA_ARB_440, saved.arb_440),
+            (FBPA_ARB_444, saved.arb_444),
+            (FBPA_ARB_468, saved.arb_468),
+        ];
         let mut i = 0;
-        while i < P0_TIMINGS.len() {
-            wr(io, P0_TIMINGS[i].0, saved.timings[i])?;
+        while i < saved_arbs.len() {
+            wr(io, saved_arbs[i].0, saved_arbs[i].1)?;
             i += 1;
+            progress.arbiter_written = i;
         }
-        wr(io, FBIO_BYTE_610, saved.r10f610)?;
-        wr(io, FBIO_BYTE_614, saved.r10f614)?;
-        wr(io, FBIO_CFG1, saved.r10f808)?;
-        wr(io, FBIO_CFG_870, saved.r10f870)?;
-        wr(io, LTC_CFG_778, saved.r100778)?;
-        wr(io, FBPA_TIMING11, saved.r10f250)?;
-
-        exit_self_refresh(io, &mut delay_us)?;
-
-        mask_wr(io, FBPA_MR3, 0xfff, saved.mr3 & 0xfff)?;
-        wr(io, FBPA_MR0, saved.mr0)?;
-        mask_wr(io, FBPA_MR8, 0xfff, saved.mr8 & 0xfff)?;
-        delay_us(2);
-        mask_wr(io, FBPA_MR1, 0xfff, saved.mr1 & 0xfff)?;
-        mask_wr(io, FBPA_MR5, 0xfff, saved.mr5 & 0xfff)?;
-        mask_wr(io, FBPA_MR6, 0xfff, saved.mr6 & 0xfff)?;
-        mask_wr(io, FBPA_MR7, 0xfff, saved.mr7 & 0xfff)?;
-
-        issue_nop(io, &mut delay_us)?;
-
-        wr(io, FBIO_TRAIN_978, saved.r10f978)?;
-        mask_wr(io, FBIO_CFG4, 0, 1)?;
-        ram_train(io, 0xbc0f_0000, 0x880a_0000, &mut delay_us)?;
-        delay_us(2);
-        wr(io, FBIO_TRAIN_910, 0x0802_0000)?;
-        wr(io, FBIO_TRAIN_914, 0x0802_0000)?;
-        mask_wr(io, FBIO_CFG4, 0x0100_0000, 0x0100_0000)?;
-        mask_wr(io, FBIO_CFG4, 0x0100_0000, 0)?;
         Ok(())
     })();
+    if let Err(cause) = arb_res {
+        if let Err(rec_err) = restore_arb_regs(io, &p0, progress.arbiter_written) {
+            return Err(MclkError::recovery_failed(cause, rec_err));
+        }
+        return Err(cause);
+    }
 
-    let unblock_res = fb_unblock(io, block, &mut delay_us);
-    body?;
-    unblock_res?;
+    let block = match fb_block(io, &mut delay_us) {
+        Ok(b) => b,
+        Err(cause) => {
+            if let Err(rec_err) = restore_arb_regs(io, &p0, progress.arbiter_written) {
+                return Err(MclkError::recovery_failed(cause, rec_err));
+            }
+            return Err(cause);
+        }
+    };
 
-    mask_wr(io, FBPA_CFG0, 0x800, 0x800)?;
+    let body = restore_p0_to_p8_while_fb_blocked(io, saved, &mut progress, &mut delay_us);
+    if let Err(cause) = body {
+        if cause.is_recovery_failed() {
+            // `enter_self_refresh` or `issue_nop` failed to unwind itself;
+            // keep framebuffer exclusion held.
+            return Err(cause);
+        }
+        let rec_res = (|| -> Result<(), MclkError> {
+            if progress.post_sr_active {
+                recover_restore_post_sr_to_p0(io, &p0, &mut delay_us)?;
+                wr(io, FBPA_CFG0, p0.fbpa_cfg0)?;
+                fb_unblock(io, block, &mut delay_us)?;
+                restore_arb_regs(io, &p0, progress.arbiter_written)?;
+                return Ok(());
+            }
+            if progress.in_self_refresh || progress.exit_sr_partial {
+                if progress.exit_sr_partial {
+                    enter_self_refresh(io, &mut delay_us)?;
+                }
+                if progress.clock_touched {
+                    recover_p0_clock_in_sr(io, &p0, &mut delay_us)?;
+                }
+                restore_p0_in_sr_regs(
+                    io,
+                    &p0,
+                    progress.timings_written,
+                    progress.in_sr_pre_pll,
+                    progress.in_sr_p8_phy,
+                )?;
+                exit_self_refresh(io, &mut delay_us)?;
+                if progress.pre_sr_train {
+                    wr(io, FBIO_TRAIN_910, p0.r10f910)?;
+                    wr(io, FBIO_TRAIN_914, p0.r10f914)?;
+                }
+                if progress.pre_sr_cfg0 {
+                    wr(io, FBPA_CFG0, p0.fbpa_cfg0)?;
+                }
+                fb_unblock(io, block, &mut delay_us)?;
+                restore_arb_regs(io, &p0, progress.arbiter_written)?;
+                return Ok(());
+            }
+            if progress.pre_sr_train {
+                wr(io, FBIO_TRAIN_910, p0.r10f910)?;
+                wr(io, FBIO_TRAIN_914, p0.r10f914)?;
+            }
+            if progress.pre_sr_cfg0 {
+                wr(io, FBPA_CFG0, p0.fbpa_cfg0)?;
+            }
+            fb_unblock(io, block, &mut delay_us)?;
+            restore_arb_regs(io, &p0, progress.arbiter_written)?;
+            Ok(())
+        })();
+        if let Err(rec_err) = rec_res {
+            return Err(MclkError::recovery_failed(cause, rec_err));
+        }
+        return Err(cause);
+    }
+
+    if let Err(unblock_err) = fb_unblock(io, block, &mut delay_us) {
+        let rec_err = recover_restore_post_sr_to_p0(io, &p0, &mut delay_us)
+            .err()
+            .unwrap_or(unblock_err);
+        return Err(MclkError::recovery_failed(unblock_err, rec_err));
+    }
+
+    if let Err(cause) = mask_wr(io, FBPA_CFG0, 0x800, 0x800) {
+        let rec_res = (|| -> Result<(), MclkError> {
+            let blk = fb_block(io, &mut delay_us)?;
+            recover_restore_post_sr_to_p0(io, &p0, &mut delay_us)?;
+            wr(io, FBPA_CFG0, p0.fbpa_cfg0)?;
+            fb_unblock(io, blk, &mut delay_us)?;
+            restore_arb_regs(io, &p0, progress.arbiter_written)?;
+            Ok(())
+        })();
+        if let Err(rec_err) = rec_res {
+            return Err(MclkError::recovery_failed(cause, rec_err));
+        }
+        return Err(cause);
+    }
     Ok(())
 }
 
@@ -977,11 +1721,19 @@ pub fn restore_gm107_k2200_mclk(
 mod tests {
     use super::*;
     extern crate std;
+    use crate::rmapi::status;
     use std::collections::BTreeMap;
 
     struct MockK2200 {
         regs: BTreeMap<u32, u32>,
         writes: usize,
+        fail_write: Option<(u32, usize, NvStatus)>,
+        fail_write_matches: BTreeMap<u32, usize>,
+        fail_read: Option<(u32, usize, NvStatus)>,
+        fail_read_matches: BTreeMap<u32, usize>,
+        fail_ref_lock: bool,
+        fail_dram_lock: bool,
+        fail_train_once: Option<u32>,
     }
 
     impl MockK2200 {
@@ -1000,7 +1752,6 @@ mod tests {
                 (REFMPLL_COEFF, 0x0003_2c01),
                 (REFMPLL_MODE, 0x0000_0300),
                 (REFMPLL_CFG2, 0xf000_0000),
-                (REFMPLL_MODE, 0x0000_0300),
                 (REFMPLL_SSD0, 0x1000_1009),
                 (REFMPLL_SSD1, 0x08cd_1000),
                 (REFMPLL_SYNC, 0),
@@ -1064,16 +1815,52 @@ mod tests {
             for &(k, v) in init {
                 regs.insert(k, v);
             }
-            Self { regs, writes: 0 }
+            Self {
+                regs,
+                writes: 0,
+                fail_write: None,
+                fail_write_matches: BTreeMap::new(),
+                fail_read: None,
+                fail_read_matches: BTreeMap::new(),
+                fail_ref_lock: false,
+                fail_dram_lock: false,
+                fail_train_once: None,
+            }
         }
     }
 
     impl RegisterIo for MockK2200 {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if let Some((target, nth, status)) = self.fail_read {
+                if offset == target {
+                    let count = self.fail_read_matches.entry(offset).or_insert(0);
+                    *count += 1;
+                    if *count == nth {
+                        return Err(status);
+                    }
+                }
+            }
+            if offset == FBIO_TRAIN_STATUS0 && self.fail_train_once == Some(offset) {
+                if self.regs.get(&FBIO_TRAIN_910).copied().unwrap_or(0) & 0x8000_0000 != 0 {
+                    // Trigger timeout only during the pre-MR training write.
+                    if self.regs.get(&FBIO_TRAIN_910).copied().unwrap_or(0) == 0xa401_0000 {
+                        return Ok(0x1);
+                    }
+                }
+            }
             Ok(*self.regs.get(&offset).unwrap_or(&0))
         }
 
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+            if let Some((target, nth, status)) = self.fail_write {
+                if offset == target {
+                    let count = self.fail_write_matches.entry(offset).or_insert(0);
+                    *count += 1;
+                    if *count == nth {
+                        return Err(status);
+                    }
+                }
+            }
             self.writes += 1;
             match offset {
                 PMU_OUTPUT_SET => {
@@ -1087,7 +1874,7 @@ mod tests {
                 REFMPLL_CFG => {
                     self.regs.insert(offset, value);
                     let lock = *self.regs.get(&MCLK_PLL_LOCK).unwrap_or(&0);
-                    let lock = if value & 1 != 0 {
+                    let lock = if value & 1 != 0 && !self.fail_ref_lock {
                         lock | PLL_LOCK_REF
                     } else {
                         lock & !PLL_LOCK_REF
@@ -1095,14 +1882,14 @@ mod tests {
                     self.regs.insert(MCLK_PLL_LOCK, lock);
                 }
                 DRAMPLL_CFG => {
-                    let hw_val = if value & 1 != 0 {
+                    let hw_val = if value & 1 != 0 && !self.fail_dram_lock {
                         value | (1 << 17)
                     } else {
                         value & !(1 << 17)
                     };
                     self.regs.insert(offset, hw_val);
                     let lock = *self.regs.get(&MCLK_PLL_LOCK).unwrap_or(&0);
-                    let lock = if value & 1 != 0 {
+                    let lock = if value & 1 != 0 && !self.fail_dram_lock {
                         lock | PLL_LOCK_DRAM
                     } else {
                         lock & !PLL_LOCK_DRAM
@@ -1350,5 +2137,291 @@ mod tests {
             assert_eq!(io.regs[&DRAMPLL_CFG] & 1, 0);
             assert_eq!(io.regs[&PMU_OUTPUT] & PMU_FB_PAUSE_BIT, 0);
         }
+    }
+
+    #[test]
+    fn enter_self_refresh_undoes_partial_entry_on_error() {
+        let mut io = MockK2200::new_p8();
+        io.fail_write = Some((FBPA_REFRESH, 1, status::GENERIC));
+        let mut saved = SavedK2200Mclk::EMPTY;
+        let err = boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            MclkError::Register {
+                offset: FBPA_REFRESH,
+                status: status::GENERIC,
+            }
+        );
+        assert_eq!(io.regs[&FBPA_REFCTRL], 0x8000_7676);
+        assert_eq!(io.regs[&FBPA_CFG0], 0x02cf_9800);
+        assert_eq!(io.regs[&FBIO_CFG1], 0x4800_0070);
+        assert_eq!(io.regs[&DISP_FB_LOCK], 0x00ff_ffff);
+
+        // Double fault inside enter_self_refresh withholds fb_unblock.
+        let mut io2 = MockK2200::new_p8();
+        io2.fail_write = Some((FBPA_PRECHARGE, 1, status::GENERIC));
+        io2.fail_read = Some((FBPA_CFG0, 4, status::TIMEOUT));
+        let mut saved2 = SavedK2200Mclk::EMPTY;
+        let err2 = boost_gm107_k2200_mclk(
+            &mut io2,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved2,
+            |_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err2,
+            MclkError::RecoveryFailed {
+                cause: MclkCause::Register {
+                    offset: FBPA_PRECHARGE,
+                    ..
+                },
+                ..
+            }
+        ));
+        assert_eq!(io2.regs[&DISP_FB_LOCK], 0x0f0f_0000);
+    }
+
+    #[test]
+    fn init_fbpa_tables_restores_shadow_selector_on_write_failure() {
+        let mut io = MockK2200::new_p8();
+        io.fail_write = Some((MODE1_SHADOW[0].0, 1, status::GENERIC));
+        let err = init_k2200_fbpa_tables(&mut io).unwrap_err();
+        assert_eq!(
+            err,
+            MclkError::Register {
+                offset: MODE1_SHADOW[0].0,
+                status: status::GENERIC,
+            }
+        );
+        assert_eq!(io.regs[&FBIO_SHADOW_SEL], 0);
+
+        // Retry succeeds cleanly with original selector preserved.
+        io.fail_write = None;
+        init_k2200_fbpa_tables(&mut io).expect("retry should succeed");
+        assert_eq!(io.regs[&FBIO_SHADOW_SEL], 0);
+
+        // Double fault surfaces RecoveryFailed.
+        let mut io2 = MockK2200::new_p8();
+        io2.fail_write = Some((MODE1_SHADOW[0].0, 1, status::GENERIC));
+        io2.fail_read = Some((FBIO_SHADOW_SEL, 3, status::TIMEOUT));
+        let err2 = init_k2200_fbpa_tables(&mut io2).unwrap_err();
+        assert!(matches!(
+            err2,
+            MclkError::RecoveryFailed {
+                cause: MclkCause::Register { offset, .. },
+                recovery: MclkCause::Register {
+                    offset: FBIO_SHADOW_SEL,
+                    ..
+                },
+            } if offset == MODE1_SHADOW[0].0
+        ));
+    }
+
+    #[test]
+    fn boost_mid_timing_failure_restores_p8_baseline_for_retry() {
+        let mut io = MockK2200::new_p8();
+        io.fail_write = Some((FBPA_TIMING1, 1, status::GENERIC));
+        let mut saved = SavedK2200Mclk::EMPTY;
+        let err = boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            MclkError::Register {
+                offset: FBPA_TIMING1,
+                status: status::GENERIC,
+            }
+        );
+        assert_eq!(io.regs[&FBPA_TIMING0], 0x040e_1409);
+        assert_eq!(io.regs[&MCLK_SRC_SEL], 0x0000_1111);
+        assert_eq!(io.regs[&FBPA_SELF_REF], 0x4000_007e);
+        assert_eq!(io.regs[&DISP_FB_LOCK], 0x00ff_ffff);
+
+        // Retry captures factory P8 timing and later restore preserves it.
+        io.fail_write = None;
+        boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .expect("retry should succeed");
+        assert_eq!(io.regs[&FBPA_TIMING0], 0x144a_7e37);
+        restore_gm107_k2200_mclk(&mut io, &saved, |_| {}).expect("restore should succeed");
+        assert_eq!(io.regs[&FBPA_TIMING0], 0x040e_1409);
+    }
+
+    #[test]
+    fn boost_post_sr_training_and_arbiter_failures_roll_back_to_p8() {
+        // Pre-MR training timeout after exit_self_refresh (`in_self_refresh == false`).
+        let mut io = MockK2200::new_p8();
+        io.fail_train_once = Some(FBIO_TRAIN_STATUS0);
+        let mut saved = SavedK2200Mclk::EMPTY;
+        let err = boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            MclkError::Timeout {
+                offset: FBIO_TRAIN_STATUS0,
+            }
+        );
+        assert_eq!(io.regs[&MCLK_SRC_SEL], 0x0000_1111);
+        assert_eq!(io.regs[&FBPA_TIMING0], 0x040e_1409);
+        assert_eq!(io.regs[&DISP_FB_LOCK], 0x00ff_ffff);
+        assert_eq!(io.regs[&FBPA_CFG0], 0x02cf_9800);
+
+        // Post-unblock P0_ARBITER write failure rolls back cleanly to P8.
+        let mut io2 = MockK2200::new_p8();
+        io2.fail_write = Some((FBPA_ARB_420, 1, status::GENERIC));
+        let mut saved2 = SavedK2200Mclk::EMPTY;
+        let err2 = boost_gm107_k2200_mclk(
+            &mut io2,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved2,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            err2,
+            MclkError::Register {
+                offset: FBPA_ARB_420,
+                status: status::GENERIC,
+            }
+        );
+        assert_eq!(io2.regs[&MCLK_SRC_SEL], 0x0000_1111);
+        assert_eq!(io2.regs[&FBPA_TIMING0], 0x040e_1409);
+        assert_eq!(io2.regs[&FBPA_ARB_468], 0x0000_1005);
+        assert_eq!(io2.regs[&DISP_FB_LOCK], 0x00ff_ffff);
+    }
+
+    #[test]
+    fn boost_rollback_stops_when_refmpll_lock_fails() {
+        let mut io = MockK2200::new_p8();
+        io.fail_dram_lock = true;
+        // First REFMPLL lock succeeds during boost; fail lock once DRAMPLL fails.
+        let mut saved = SavedK2200Mclk::EMPTY;
+        // Use a custom wrapper so REFMPLL lock fails specifically on the rollback lock.
+        struct LockFailOnSecondRef {
+            inner: MockK2200,
+            ref_enables: usize,
+        }
+        impl RegisterIo for LockFailOnSecondRef {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                self.inner.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == REFMPLL_CFG && value & 1 != 0 {
+                    self.ref_enables += 1;
+                    if self.ref_enables >= 2 {
+                        self.inner.fail_ref_lock = true;
+                    }
+                }
+                self.inner.write32(offset, value)
+            }
+        }
+        let mut wrapped = LockFailOnSecondRef {
+            inner: io,
+            ref_enables: 0,
+        };
+        let err = boost_gm107_k2200_mclk(
+            &mut wrapped,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            MclkError::RecoveryFailed {
+                cause: MclkCause::Timeout {
+                    offset: MCLK_PLL_LOCK,
+                },
+                recovery: MclkCause::Timeout {
+                    offset: MCLK_PLL_LOCK,
+                },
+            }
+        );
+        assert_ne!(wrapped.inner.regs[&MCLK_SRC_SEL] & 0xf, 1);
+        assert_eq!(wrapped.inner.regs[&FBPA_SELF_REF], 0xc000_007f);
+        assert_eq!(wrapped.inner.regs[&DISP_FB_LOCK], 0x0f0f_0000);
+    }
+
+    #[test]
+    fn restore_failures_recover_p0_or_withhold_fb_unblock() {
+        let mut io = MockK2200::new_p8();
+        let mut saved = SavedK2200Mclk::EMPTY;
+        boost_gm107_k2200_mclk(
+            &mut io,
+            K2200_PCI_DEVICE,
+            K2200_SUBSYSTEM_ID,
+            Gm107MclkTarget::STOCK_P0,
+            &mut saved,
+            |_| {},
+        )
+        .expect("boost should succeed");
+
+        // Failure right after enter_self_refresh recovers cleanly back to P0.
+        io.fail_write = Some((FBIO_DELAY_698, 1, status::GENERIC));
+        let err = restore_gm107_k2200_mclk(&mut io, &saved, |_| {}).unwrap_err();
+        assert_eq!(
+            err,
+            MclkError::Register {
+                offset: FBIO_DELAY_698,
+                status: status::GENERIC,
+            }
+        );
+        assert_eq!(io.regs[&FBPA_SELF_REF], 0x4000_007e);
+        assert_eq!(io.regs[&FBPA_REFCTRL], 0x8000_0000);
+        assert_eq!(io.regs[&DISP_FB_LOCK], 0x00ff_ffff);
+        assert_eq!(io.regs[&MCLK_SRC_SEL] & 0xf, 2);
+        assert_eq!(io.regs[&FBPA_ARB_468], 0x0005_0050);
+
+        // Retry restore after REFMPLL lock failure withholds fb_unblock.
+        io.fail_write = None;
+        io.fail_ref_lock = true;
+        let err2 = restore_gm107_k2200_mclk(&mut io, &saved, |_| {}).unwrap_err();
+        assert_eq!(
+            err2,
+            MclkError::RecoveryFailed {
+                cause: MclkCause::Timeout {
+                    offset: MCLK_PLL_LOCK,
+                },
+                recovery: MclkCause::Timeout {
+                    offset: MCLK_PLL_LOCK,
+                },
+            }
+        );
+        assert_eq!(io.regs[&FBPA_SELF_REF], 0xc000_007f);
+        assert_eq!(io.regs[&DISP_FB_LOCK], 0x0f0f_0000);
     }
 }
