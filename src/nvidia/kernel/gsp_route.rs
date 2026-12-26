@@ -44,6 +44,7 @@ unsafe extern "C" {
     fn nv_rs_rmapi_os_put_pid(handle: u64);
     fn nv_rs_rmapi_os_pid_ns_nr(handle: u64) -> u32;
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma: *mut u64) -> u32;
+    fn nv_rs_rmapi_os_pages_cpu_uncached(token: u64) -> bool;
     fn nv_rs_rmapi_os_kernel_address(token: u64) -> u64;
     fn nv_rs_rmapi_reclaimable_pool_pages() -> u64;
     fn nv_rs_rusd_schedule(ms: u32);
@@ -7127,6 +7128,7 @@ fn map_dma_ga10x(
         }
         nv_rs_core::rmapi::memory::Backing::System {
             pages,
+            cache,
             gpu_cacheable,
             shared,
             pte_kind,
@@ -7146,9 +7148,14 @@ fn map_dma_ga10x(
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
             let kind = gpu_pte_kind(g, kind);
+            if !volatile && g.prepare_cached_sysmem_map().is_err() {
+                // `virt_mem_allocator_gm107.c:2410` + `kmemsysNeedInvalidateGpuCacheOnMap_GV100`
+                // (NVIDIA Bug 3342220): evict stale GPU L2 sysmem lines before installing VOL=0 PTEs.
+                return Err((ST_TIMEOUT, 0, true));
+            }
             // shared pages and a GPU's RUSD buffer (written by GSP-RM, read by every 0xde object) map read-only
-            let eff_ro =
-                read_only || shared || access_ro || node.classes.rusd.is_buffer(mem.gpu, pages);
+            let is_rusd = node.classes.rusd.is_buffer(mem.gpu, pages);
+            let eff_ro = read_only || shared || access_ro || is_rusd;
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());
@@ -7167,6 +7174,12 @@ fn map_dma_ga10x(
                     break;
                 }
                 let dmas = unsafe { core::slice::from_raw_parts(ptr, n as usize) };
+                // only now is it known whether this batch is bounced; earlier pages keep their DMA addresses
+                let eff_cache =
+                    if unsafe { nv_rs_rmapi_os_pages_cpu_uncached(pages) } { cache } else { 0 };
+                let coherent = nv_rs_core::rmapi::memory::resolve_sysmem_coherent(
+                    flags, eff_cache, shared, is_rusd,
+                );
                 if let Err((_, partial)) = g.mem.map4k_range_sysmem_flags_tracked(
                     root,
                     va + (mapped_pages << 12),
@@ -7174,6 +7187,7 @@ fn map_dma_ga10x(
                     kind,
                     eff_ro,
                     volatile,
+                    coherent,
                 ) {
                     written_pages = mapped_pages.saturating_add(partial);
                     r = Err(ST_NO_MEMORY);
@@ -7203,6 +7217,11 @@ fn map_dma_ga10x(
                 return Err((ST_INVALID_ARGUMENT, 0, true));
             };
             let kind = gpu_pte_kind(g, kind);
+            if !volatile && g.prepare_cached_sysmem_map().is_err() {
+                // `virt_mem_allocator_gm107.c:2410` + `kmemsysNeedInvalidateGpuCacheOnMap_GV100`
+                // (NVIDIA Bug 3342220): evict stale GPU L2 sysmem lines before installing VOL=0 PTEs.
+                return Err((ST_TIMEOUT, 0, true));
+            }
             let start_pg = aligned_off >> 12;
             let mut batch = core::mem::MaybeUninit::<[u64; 64]>::uninit();
             let mut r = Ok(());
@@ -7228,6 +7247,7 @@ fn map_dma_ga10x(
                     kind,
                     read_only || access_ro,
                     volatile,
+                    true,
                 ) {
                     written_pages = mapped_pages.saturating_add(partial);
                     r = Err(ST_NO_MEMORY);
@@ -7629,10 +7649,8 @@ fn pre_unmap_memory_dma(node: &Node, owner: u64, top: &[u8]) -> Option<u32> {
         effective_sz,
     )?;
     if unmap_dma_ga10x_no_flush(g, &unmap).is_err() {
-        let flush_ok = g.flush_pt_writes().is_ok();
-        let tlb_ok = g.mem.tlb_invalidate(unmap.root).is_ok();
-        // tables the unmap detached are reused only once the GPU's TLB has dropped them
-        g.settle_unmaps(unmap.root, flush_ok && tlb_ok);
+        // best-effort drain after a failed unmap; the error is already returned and nothing is freed
+        let _ = sync_dma_vas(g, unmap.root); // preflight-allow: best-effort drain, see above
         return Some(ST_NO_MEMORY);
     }
     if let Err(st) = sync_dma_vas(g, unmap.root) {
@@ -7732,10 +7750,13 @@ fn post_alloc_mem_mapper(
 }
 
 #[inline(never)]
-/// Flushes FB and invalidates `root`'s TLB after its entries changed, then [`Ga10xGpu::settle_unmaps`].
+/// Flushes FB and invalidates `root`'s TLB after its entries changed, then [`Ga10xGpu::settle_unmaps`]. A failed flush
+/// does not skip the invalidate. An error: the GPU may still reach what was unmapped, through the TLB or the L2.
 fn sync_dma_vas(g: &mut Ga10xGpu, root: u64) -> Result<(), u32> {
-    let res = g.flush_pt_writes().and_then(|()| g.mem.tlb_invalidate(root));
-    g.settle_unmaps(root, res.is_ok());
+    let flushed = g.flush_pt_writes();
+    let res = flushed.and(g.mem.tlb_invalidate(root));
+    let settled = g.settle_unmaps(root, res.is_ok());
+    let res = res.and(settled);
     res.map_err(|_| ST_TIMEOUT)
 }
 
@@ -8522,24 +8543,19 @@ fn pre_free_virtual_sparse(
     }
     let len = range.last.saturating_sub(range.base).saturating_add(1);
     let res = g.mem.unsparsify_range(root, range.base, len);
+    // Any error leaves the GPU possibly still walking the cleared entries, so the reservation is retained.
     let flush_ok = g.flush_pt_writes().is_ok();
     let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
     // tables the free detached are reused only once the GPU's TLB has dropped them
-    g.settle_unmaps(root, flush_ok && tlb_ok);
-    if res.is_err() || !flush_ok || !tlb_ok {
+    let settled = g.settle_unmaps(root, flush_ok && tlb_ok).is_ok();
+    if res.is_err() || !flush_ok || !tlb_ok || !settled {
         // Restore sparse PDE/PTE entries on the retained `FLAG_SPARSE` object so subsequent
         // GPU accesses continue to receive sparse zero-fill rather than faulting while the
         // reservation remains live awaiting a retry.
-        let _ = g.mem.sparsify_range(root, range.base, len);
-        let reflushed = if flush_ok {
-            g.flush_pt_writes().is_ok()
-        } else {
-            g.mem.drain_bar1_wc();
-            false
-        };
-        let reinvalidated = tlb_ok && g.mem.tlb_invalidate(root).is_ok();
-        // the sparsify may have detached a PD0 table it found empty
-        g.settle_unmaps(root, reflushed && reinvalidated);
+        let _ = g.mem.sparsify_range(root, range.base, len); // preflight-allow: best-effort restore; failure already returned, reservation retained
+        let republished = g.republish_restored(root, flush_ok, tlb_ok);
+        // The sparsify may have detached a PD0 table it found empty. A failed evict stays owed.
+        let _ = g.settle_unmaps(root, republished); // preflight-allow: failure already returned, reservation retained
         Some(if res.is_err() {
             ST_NO_MEMORY
         } else {
@@ -14303,9 +14319,8 @@ pub(crate) fn ga10x_unmap_root(
             g.mem.unsparsify_range(root, va, size).is_err()
         };
         if failed {
-            let flush_ok = g.flush_pt_writes().is_ok();
-            let tlb_ok = g.mem.tlb_invalidate(root).is_ok();
-            g.settle_unmaps(root, flush_ok && tlb_ok);
+            // best-effort drain; the error is already returned and the space is kept
+            let _ = sync_dma_vas(g, root); // preflight-allow: best-effort drain, see above
             return Some(nv_rs_core::rmapi::status::NO_MEMORY);
         }
         return Some(
@@ -14484,10 +14499,19 @@ pub(crate) fn scrub_retire(gpu: u32) {
 /// TLB invalidate of a GA10x GPU (all PDBs), after the posted BAR1 writes of video memory page tables are drained.
 /// `None`: not one; `Some(false)`: the flush or the invalidate timed out. `membar`: `Ga10xMem::tlb_invalidate_with`.
 pub(crate) fn ga10x_flush(gpu: u32, membar: InvalidateMembar) -> Option<bool> {
+    ga10x_flush_by(gpu, membar, false)
+}
+
+/// [`ga10x_flush`] with the limits of `Ga10xGpu::flush_for_release`, for a caller that keeps the pages it failed for.
+pub(crate) fn ga10x_flush_for_release(gpu: u32) -> Option<bool> {
+    ga10x_flush_by(gpu, InvalidateMembar::Sys, true)
+}
+
+fn ga10x_flush_by(gpu: u32, membar: InvalidateMembar, retry: bool) -> Option<bool> {
     let g = ga10x::get(gpu)?;
-    let ok = g.fb_flush().is_ok() & g.mem.tlb_invalidate_with(0, membar).is_ok();
+    let ok = g.flush_within(0, membar, retry).is_ok();
     if !ok {
-        crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
+        crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate failed\0", 0, 0, 0, 0);
     }
     Some(ok)
 }
@@ -14500,9 +14524,9 @@ pub(crate) fn ga10x_flush_all() -> (bool, bool) {
     let mut completed = true;
     ga10x::each_active(|g| {
         issued = true;
-        if !(g.fb_flush().is_ok() & g.mem.tlb_invalidate(0).is_ok()) {
+        if g.flush_within(0, InvalidateMembar::Sys, false).is_err() {
             completed = false;
-            crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate timed out\0", 0, 0, 0, 0);
+            crate::ga10x_gsp::error(g.pci, b"FB flush or TLB invalidate failed\0", 0, 0, 0, 0);
         }
     });
     (issued, completed)
@@ -19021,6 +19045,522 @@ mod tests {
         // `gpu`'s event, none for `other_gpu`'s, and none for the hEvent-0 record
         assert!(take_posted_files().is_empty());
         assert_eq!(take_posted_event_data(), [(file_ours, live, 0, 0, 0)]);
+    }
+
+    /// A bounce buffer is write-back memory: a batch that may hold one is mapped snooped, earlier ones are unaffected.
+    #[test]
+    fn a_bounced_batch_is_mapped_snooped() {
+        use nv_rs_core::rmapi::memory::Object;
+        unsafe extern "C" {
+            fn nv_rs_test_dma(on: bool, bounce_from: u64);
+            fn nv_rs_test_pte_writes(flags: *mut [u64; 4]) -> u32;
+        }
+        const GPU: u32 = 0x0007_0023;
+        const ROOT: u64 = 0x1000_0000;
+        const COH: u64 = 2;
+        const NONCOH: u64 = 3;
+        for (cache, flags, bounce_from, want) in [
+            (2, 0, u64::MAX, [NONCOH, NONCOH]),
+            (2, 0, 64, [NONCOH, COH]),
+            (2, 0, 0, [COH, COH]),
+            (2, 1 << 4, u64::MAX, [COH, COH]),
+            (0, 0, u64::MAX, [COH, COH]),
+        ] {
+            let mem = Object {
+                client: 1,
+                handle: 5,
+                gpu: GPU,
+                size: 128 << 12,
+                backing: Backing::System {
+                    pages: 7,
+                    contiguous: false,
+                    cache,
+                    gpu_cacheable: false,
+                    kernel_mapped: false,
+                    shared: false,
+                    pte_kind: 0,
+                    spilled: false,
+                },
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            let map = Ga10xDmaMap {
+                binding: (ROOT, 0, None),
+                mem,
+                va: 0x2000_0000,
+                aligned_off: 0,
+                map_len: 128 << 12,
+                span: 128 << 12,
+                dma_pte_kind: 0,
+                dma_sparse: false,
+                space: 0,
+                access_ro: false,
+            };
+            let mut ptes = [0; 4];
+            crate::ga10x_mem::test_regs::with_regs(|| {
+                crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                    ga10x::with_test_control_gpu(GPU, gsp, || {
+                        let g = ga10x::get(GPU).unwrap();
+                        let mut used = [1; 1];
+                        g.mem.use_test_area(&mut used, ROOT);
+                        g.mem.test_register_vas_pages(ROOT, &[ROOT]).unwrap();
+                        unsafe { nv_rs_test_dma(true, bounce_from) };
+                        assert!(map_dma_ga10x(&Node::new(), g, &map, 5, flags, 0).is_ok());
+                        assert_eq!(unsafe { nv_rs_test_pte_writes(&mut ptes) }, 2);
+                        unsafe { nv_rs_test_dma(false, 0) };
+                    })
+                })
+            });
+            assert_eq!([ptes[0], ptes[1]].map(|p| p >> 1 & 3), want, "{cache} {flags:#x} {bounce_from}");
+        }
+    }
+
+    /// GPU-cached system memory is mapped only after L2 was evicted: a failed evict writes no PTE.
+    #[test]
+    fn a_gpu_cached_map_evicts_l2_before_its_first_pte() {
+        use crate::ga10x_mem::test_regs::{evicts, set_stuck, with_regs};
+        use nv_rs_core::rmapi::memory::Object;
+        unsafe extern "C" {
+            fn nv_rs_test_dma(on: bool, bounce_from: u64);
+            fn nv_rs_test_pte_writes(flags: *mut [u64; 4]) -> u32;
+        }
+        const GPU: u32 = 0x0007_0024;
+        const ROOT: u64 = 0x1000_0000;
+        const L2: u32 = nv_rs_core::gpu::ga10x_gsp::NV_VF_PRIV_L2_SYSMEM_INVALIDATE;
+        let system = |gpu_cacheable| Backing::System {
+            pages: 7,
+            contiguous: false,
+            cache: 0,
+            gpu_cacheable,
+            kernel_mapped: false,
+            shared: false,
+            pte_kind: 0,
+            spilled: false,
+        };
+        let user = |gpu_cacheable| Backing::UserPages { lock: 7, pages: 7, writable: true, gpu_cacheable };
+        for (backing, stuck, want, evicted, writes) in [
+            (system(true), 0, Ok(true), 1, 1),
+            (system(true), L2, Err((ST_TIMEOUT, 0, true)), 1, 0),
+            (system(false), L2, Ok(true), 0, 1),
+            (user(true), 0, Ok(true), 1, 1),
+            (user(true), L2, Err((ST_TIMEOUT, 0, true)), 1, 0),
+            (user(false), L2, Ok(true), 0, 1),
+        ] {
+            let mem = Object {
+                client: 1,
+                handle: 5,
+                gpu: GPU,
+                size: 1 << 12,
+                backing,
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            let map = Ga10xDmaMap {
+                binding: (ROOT, 0, None),
+                mem,
+                va: 0x2000_0000,
+                aligned_off: 0,
+                map_len: 1 << 12,
+                span: 1 << 12,
+                dma_pte_kind: 0,
+                dma_sparse: false,
+                space: 0,
+                access_ro: false,
+            };
+            with_regs(|| {
+                crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                    ga10x::with_test_control_gpu(GPU, gsp, || {
+                        let g = ga10x::get(GPU).unwrap();
+                        let mut used = [1; 1];
+                        g.mem.use_test_area(&mut used, ROOT);
+                        g.mem.test_register_vas_pages(ROOT, &[ROOT]).unwrap();
+                        // SAFETY: these set and read the DMA stubs of the C fixture; the tests run on one thread.
+                        unsafe { nv_rs_test_dma(true, u64::MAX) };
+                        set_stuck(stuck);
+                        assert_eq!(map_dma_ga10x(&Node::new(), g, &map, 5, 0, 0), want, "{backing:?} {stuck:#x}");
+                        assert_eq!(evicts(), evicted, "{backing:?} {stuck:#x}");
+                        // SAFETY: as above; the array is live and of the size the stub writes.
+                        assert_eq!(unsafe { nv_rs_test_pte_writes(&mut [0; 4]) }, writes, "{backing:?} {stuck:#x}");
+                        // SAFETY: as above.
+                        unsafe { nv_rs_test_dma(false, 0) };
+                    })
+                })
+            });
+        }
+    }
+
+    #[test]
+    fn a_failed_sparse_vid_heap_alloc_keeps_the_object_only_while_entries_may_be_live() {
+        use crate::ga10x_mem::test_regs::{invalidates, set_read_fail, set_stuck, with_regs};
+        use nv_rs_core::gpu::ga10x_gsp as fw;
+        use nv_rs_core::rmapi::{
+            channel::NoEngine,
+            memory::{Extent, Object},
+            server::{Alloc, Caller, NoObjects},
+            status,
+        };
+        const GPU: u32 = 0x0007_0022;
+        const CLIENT: u32 = 0xc1e0_0022;
+        const SPACE: u32 = 0x90f1_0022;
+        const ROOT: u64 = 0x1000_0000;
+        const PRAMIN: u32 = 0x70_0000;
+        // `issued`: one invalidate for the allocation, one after its entries were taken back
+        for (used, stuck, want, issued, kept) in [
+            (0xff, 0, 0, 1, true),
+            (0xff, fw::VF_MMU_INVALIDATE, ST_INVALID_STATE, 0, true),
+            // a page table is not handed out unflushed; the entries are taken back with a read back and an invalidate
+            (0xff, fw::UFLUSH_FB_FLUSH, ST_NO_MEMORY, 1, false),
+            (0xff, PRAMIN, ST_NO_MEMORY, 1, true), // that read back fails too
+            (!0, 0, ST_NO_MEMORY, 1, false),
+        ] {
+            let mut node = Node::new();
+            let caller = Caller { owner: 1, pid: 0, admin: false, gpu_access: 0, pinned: false };
+            let mut root = Alloc { root: CLIENT, parent: 0, new: CLIENT, class: 0x41, flags: 0 };
+            let st = node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects);
+            assert_eq!(st, status::OK);
+            let mut handle = 5;
+            node.server.alloc_internal_resource(CLIENT, CLIENT, &mut handle, 0x50a0).unwrap();
+            let backing = Backing::Virtual {
+                space: SPACE,
+                range: Some(Extent { base: 0x2000_0000, last: 0x3fff_ffff }),
+                pte_kind: 0,
+                page_size: 0x1000,
+                sparse: true,
+            };
+            let object = Object {
+                client: CLIENT,
+                handle,
+                gpu: GPU,
+                size: 0x2000_0000,
+                backing,
+                p2p: 0,
+                device_read_only: false,
+                duped: false,
+            };
+            node.classes.memory.insert(object).unwrap();
+            let mut top = [0u8; 0xb8];
+            for (at, v) in [(0, CLIENT), (4, 0x80), (8, 2), (0x2c, handle)] {
+                wr(&mut top, at, v);
+            }
+            let flushes = with_regs(|| {
+                crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                    ga10x::with_test_control_gpu(GPU, gsp, || {
+                        let mut map = [used; 1];
+                        let g = ga10x::get(GPU).unwrap();
+                        g.mem.use_test_area(&mut map, ROOT);
+                        objs::test_space(g, CLIENT, SPACE, ROOT);
+                        if stuck == PRAMIN {
+                            set_read_fail(0, PRAMIN);
+                        } else {
+                            set_stuck(stuck);
+                        }
+                        let os = &mut crate::rmapi_node::memory_os::KernelOs;
+                        post(&mut node, os, &mut NoEngine, 0x4a, &mut top, &mut [], 1, 0);
+                        let n = invalidates();
+                        set_stuck(0);
+                        // `post` borrowed the GPU again, which ended `g`
+                        objs::release_all(ga10x::get(GPU).unwrap());
+                        n
+                    })
+                })
+            });
+            assert_eq!(rd(&top, 0x14), want, "{stuck:#x}");
+            assert_eq!(node.classes.memory.find(CLIENT, handle).is_some(), kept, "{stuck:#x}");
+            assert_eq!(node.server.resource_instance_id(CLIENT, handle).is_some(), kept, "{stuck:#x}");
+            assert_eq!(flushes, issued, "{stuck:#x}");
+        }
+    }
+
+    /// The step that never completes in the tests below: the TLB invalidate, or the L2 evict an unmap can owe.
+    const TLB_STUCK: u32 = nv_rs_core::gpu::ga10x_gsp::VF_MMU_INVALIDATE;
+    const L2_STUCK: u32 = nv_rs_core::gpu::ga10x_gsp::NV_VF_PRIV_L2_SYSMEM_INVALIDATE;
+
+    /// Runs `body(root)` for a VA space `vas` of `client`. `body` looks the GPU up for every step.
+    fn with_dma_space(gpu: u32, client: u32, vas: u32, space_id: u64, body: impl FnOnce(u64)) {
+        objs::tests::with_ram_backed_test_pool(gpu, 0x940_0000, 64, false, || {
+            let g = ga10x::get(gpu).unwrap();
+            let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).expect("vas_server_pdes");
+            objs::seed_test_vas(g, 0, client, 0, vas, root, space_id);
+            body(root);
+        });
+    }
+
+    /// Leaves one page table detached that mapped the 2 MiB at `va`, and the PD0 table above it empty.
+    fn detach_table(gpu: u32, root: u64, va: u64) {
+        let mem = &mut ga10x::get(gpu).unwrap().mem;
+        let before = mem.test_detached_count(root).unwrap();
+        mem.map4k(root, va, 0x2000_0000, false).expect("map 4 KiB");
+        mem.unmap4k_range(root, va, 512).expect("unmap 2 MiB");
+        assert_eq!(mem.test_detached_count(root), Some(before + 1));
+    }
+
+    fn detached(gpu: u32, root: u64) -> usize {
+        ga10x::get(gpu).unwrap().mem.test_detached_count(root).unwrap()
+    }
+
+    fn virtual_object(
+        gpu: u32,
+        client: u32,
+        handle: u32,
+        space: u32,
+        base: u64,
+        size: u64,
+        sparse: bool,
+    ) -> nv_rs_core::rmapi::memory::Object {
+        nv_rs_core::rmapi::memory::Object {
+            client,
+            handle,
+            gpu,
+            size,
+            backing: Backing::Virtual {
+                space,
+                range: Some(nv_rs_core::rmapi::memory::Extent { base, last: base + size - 1 }),
+                pte_kind: 0,
+                page_size: 0x1000,
+                sparse,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        }
+    }
+
+    /// Every sync frees the detached tables once the flush and the invalidate completed. An L2 evict that was owed and
+    /// fails makes the sync fail and stays owed.
+    #[test]
+    fn dma_syncs_free_detached_tables_after_the_invalidate_and_report_a_failed_evict() {
+        use crate::ga10x_mem::test_regs::set_stuck;
+        unsafe extern "C" {
+            fn nv_rs_test_dma(on: bool, bounce_from: u64);
+        }
+        const VA: u64 = 0x2_0000_0000;
+        let (gpu, client, vas) = (0x0007_0031u32, 0xc1d0_7001u32, 0x7001_0001u32);
+        with_dma_space(gpu, client, vas, 9401, |root| {
+            let g = || ga10x::get(gpu).unwrap();
+            for (owed, stuck, want) in [
+                (true, L2_STUCK, Err(ST_TIMEOUT)),
+                (true, TLB_STUCK, Err(ST_TIMEOUT)),
+                (true, 0, Ok(())),
+                (false, TLB_STUCK, Err(ST_TIMEOUT)),
+                (false, L2_STUCK, Ok(())),
+            ] {
+                detach_table(gpu, root, VA);
+                let before = detached(gpu, root);
+                set_stuck(stuck);
+                if owed {
+                    g().mem.set_l2_stale(root);
+                }
+                assert_eq!(sync_dma_vas(g(), root), want, "{owed} {stuck:#x}");
+                let left = if stuck == TLB_STUCK { before } else { 0 };
+                assert_eq!(detached(gpu, root), left, "{owed} {stuck:#x}");
+                assert_eq!(g().mem.test_l2_stale(root), owed && want.is_err(), "{owed} {stuck:#x}");
+                set_stuck(0);
+            }
+
+            // Two pages across a 2 MiB boundary with no room for the second one's table: the first is taken back.
+            detach_table(gpu, root, VA);
+            g().mem.set_l2_stale(root);
+            g().mem.map4k(root, VA + 0x1000, 0x2000_0000, false).expect("map 4 KiB");
+            let mut full = Vec::new();
+            let mut mem = virtual_object(gpu, client, 5, vas, 0, 0x2000, false);
+            mem.backing = Backing::UserPages { lock: 7, pages: 7, writable: true, gpu_cacheable: false };
+            let map = Ga10xDmaMap {
+                binding: (root, 0, None),
+                mem,
+                va: VA + 0x1f_f000,
+                aligned_off: 0,
+                map_len: 0x2000,
+                span: 0x2000,
+                dma_pte_kind: 0,
+                dma_sparse: false,
+                space: vas,
+                access_ro: false,
+            };
+            // SAFETY: this sets the DMA stubs of the C fixture; the tests run on one thread.
+            unsafe { nv_rs_test_dma(true, u64::MAX) };
+            for (stuck, confirmed, left) in [(TLB_STUCK, false, 1), (L2_STUCK, false, 0), (0, true, 0)] {
+                full.extend(core::iter::from_fn(|| g().mem.alloc(0x1000, 0x1000))); // also what the last round freed
+                set_stuck(stuck);
+                assert_eq!(
+                    map_dma_ga10x(&Node::new(), g(), &map, 5, 0, 0),
+                    Err((ST_NO_MEMORY, 0x1000, confirmed)),
+                    "{stuck:#x}"
+                );
+                assert_eq!(detached(gpu, root), left, "{stuck:#x}");
+            }
+            // SAFETY: as above.
+            unsafe { nv_rs_test_dma(false, 0) };
+            for p in full {
+                g().mem.free(p, 0x1000);
+            }
+        });
+    }
+
+    /// `NV_ESC_RM_UNMAP_MEMORY_DMA` and the memory mapper's unmap keep the tables they detach until the TLB invalidate
+    /// completes, and then free them themselves. They fail until the L2 evict owed by an unmap completed too.
+    #[test]
+    fn dma_unmaps_keep_their_tables_until_the_invalidate_and_fail_until_l2_was_evicted() {
+        use crate::ga10x_mem::test_regs::set_stuck;
+        const VA: u64 = 0x2_0000_0000;
+        const HUGE: u64 = 0x20_0000;
+        const OWNER: u64 = 0x1736_0031;
+        let (gpu, client, vas, h_dma) = (0x0007_0032u32, 0xc1d0_7002u32, 0x7002_0001u32, 0x7002_0002u32);
+        with_dma_space(gpu, client, vas, 9402, |root| {
+            let mut node = Node::new();
+            node.classes.memory.insert(virtual_object(gpu, client, h_dma, vas, VA, 2 * HUGE, false)).unwrap();
+            assert!(node.classes.memory.record_dma_va(client, vas, h_dma, 0, VA, HUGE, false));
+            assert!(add(Mirror { used: true, gpu, owner: OWNER, client, object: client, class: CLASS_ROOT, ..EMPTY }));
+            let mut top = [0u8; 0x30];
+            wr(&mut top, 0, client);
+            wr(&mut top, 8, h_dma);
+            top[0x18..0x20].copy_from_slice(&VA.to_le_bytes());
+
+            let map = |va| {
+                let mem = &mut ga10x::get(gpu).unwrap().mem;
+                mem.map4k(root, va, 0x2000_0000, false).expect("map 4 KiB");
+                mem.set_l2_stale(root);
+            };
+            map(VA);
+            for (stuck, want, left) in [(TLB_STUCK, Some(ST_TIMEOUT), 1), (L2_STUCK, Some(ST_TIMEOUT), 0), (0, None, 0)] {
+                set_stuck(stuck);
+                assert_eq!(pre_unmap_memory_dma(&node, OWNER, &top), want, "{stuck:#x}");
+                assert_eq!(detached(gpu, root), left, "{stuck:#x}");
+            }
+            assert!(take_pre_unmapped_dma(gpu, root, 0, VA, HUGE));
+
+            // An unmap that finds no room for a split still settles the tables an earlier one detached: they are
+            // freed once the invalidate completes (and give the next split its room, so that is the last step).
+            detach_table(gpu, root, VA + HUGE);
+            let g = || ga10x::get(gpu).unwrap();
+            g().mem.map4k_range_vram(root, VA, 0x2000_0000, 512, 0).expect("map 2 MiB");
+            let full: Vec<u64> = core::iter::from_fn(|| g().mem.alloc(0x1000, 0x1000)).collect();
+            top[0x20..0x28].copy_from_slice(&0x1000u64.to_le_bytes());
+            for (stuck, left) in [(TLB_STUCK, 1), (0, 0)] {
+                set_stuck(stuck);
+                assert_eq!(pre_unmap_memory_dma(&node, OWNER, &top), Some(ST_NO_MEMORY), "{stuck:#x}");
+                assert_eq!(detached(gpu, root), left, "{stuck:#x}");
+            }
+            for p in full {
+                g().mem.free(p, 0x1000);
+            }
+
+            let mm = MemMapper { gpu, client, ..EMPTY_MEM_MAPPER };
+            let mut op = MemMapperNode { op_type: 2, h_virt: h_dma, virt_off: HUGE, size: HUGE, ..MemMapperNode::EMPTY };
+            node.classes.stamp_mem_mapper_op(client, 0, &mut op);
+            map(VA + HUGE);
+            for (stuck, want, left) in [(TLB_STUCK, Err(ST_TIMEOUT), 1), (L2_STUCK, Err(ST_TIMEOUT), 0), (0, Ok(true), 0)] {
+                set_stuck(stuck);
+                let engine = &mut nv_rs_core::rmapi::channel::NoEngine;
+                assert_eq!(exec_mm_op(&mut node, engine, mm, &op, &mut false), want, "{stuck:#x}");
+                assert_eq!(detached(gpu, root), left, "{stuck:#x}");
+            }
+
+            // The unmap by address space: first with no room for a split, then the ordinary one.
+            let unmap = |size| ga10x_unmap_root(gpu, root, 9402, VA, size, false).map(|s| s.0);
+            detach_table(gpu, root, VA + HUGE);
+            let full: Vec<u64> = core::iter::from_fn(|| g().mem.alloc(0x1000, 0x1000)).collect();
+            for (stuck, left) in [(TLB_STUCK, 1), (0, 0)] {
+                set_stuck(stuck);
+                assert_eq!(unmap(0x1000), Some(ST_NO_MEMORY), "{stuck:#x}");
+                assert_eq!(detached(gpu, root), left, "{stuck:#x}");
+            }
+            for p in full {
+                g().mem.free(p, 0x1000);
+            }
+            assert_eq!(unmap(HUGE), Some(0));
+            map(VA);
+            for (stuck, want, left) in [(TLB_STUCK, ST_TIMEOUT, 1), (L2_STUCK, ST_TIMEOUT, 0), (0, 0, 0)] {
+                set_stuck(stuck);
+                assert_eq!(unmap(HUGE), Some(want), "{stuck:#x}");
+                assert_eq!(detached(gpu, root), left, "{stuck:#x}");
+            }
+            forget_gpu(gpu, None);
+        });
+    }
+
+    /// The tables a sparse reservation, taking it back and freeing it detach stay allocated until the flush of that step
+    /// completes. An owed L2 evict that fails keeps the range reserved.
+    #[test]
+    fn sparse_reservations_keep_detached_tables_until_their_flush_completes() {
+        use crate::ga10x_mem::test_regs::set_stuck;
+        const REGION: u64 = 0x2_0000_0000;
+        const SIZE: u64 = 0x2000_0000;
+        const HUGE: u64 = 0x20_0000;
+        const OWNER: u64 = 0x1736_0033;
+        let (gpu, client, vas) = (0x0007_0033u32, 0xc1d0_7003u32, 0x7003_0001u32);
+        let (whole, longer) = (0x7003_0002u32, 0x7003_0003u32);
+        with_dma_space(gpu, client, vas, 9403, |root| {
+            let g = || ga10x::get(gpu).unwrap();
+            let mut node = Node::new();
+            assert!(add(Mirror { used: true, gpu, owner: OWNER, client, object: client, class: CLASS_ROOT, ..EMPTY }));
+
+            // no room for the PD0 table of the second region: the first region's was detached
+            node.classes.memory.insert(virtual_object(gpu, client, longer, vas, REGION, SIZE + HUGE, true)).unwrap();
+            for last in [(L2_STUCK, false, 0), (0, true, 0)] {
+                detach_table(gpu, root, REGION);
+                g().mem.set_l2_stale(root);
+                let full: Vec<u64> = core::iter::from_fn(|| g().mem.alloc(0x1000, 0x1000)).collect();
+                for (stuck, dropped, left) in [(TLB_STUCK, false, 2), last] {
+                    set_stuck(stuck);
+                    assert_eq!(
+                        post_alloc_virtual_sparse(&mut node, client, 0, longer),
+                        Some((ST_NO_MEMORY, dropped)),
+                        "{stuck:#x}"
+                    );
+                    assert_eq!(detached(gpu, root), left, "{stuck:#x}");
+                }
+                set_stuck(0);
+                for p in full {
+                    g().mem.free(p, 0x1000);
+                }
+                sync_dma_vas(g(), root).expect("settle");
+            }
+            node.classes.memory.remove(client, longer).unwrap();
+
+            node.classes.memory.insert(virtual_object(gpu, client, whole, vas, REGION, SIZE, true)).unwrap();
+            for (stuck, want, left) in
+                [(TLB_STUCK, (ST_INVALID_STATE, false), 2), (0, (0, true), 0), (L2_STUCK, (0, true), 0)]
+            {
+                g().mem.unsparsify_range(root, REGION, SIZE).expect("empty region");
+                detach_table(gpu, root, REGION);
+                set_stuck(stuck);
+                assert_eq!(post_alloc_virtual_sparse(&mut node, client, 0, whole), Some(want), "{stuck:#x}");
+                assert_eq!(detached(gpu, root), left, "{stuck:#x}");
+                set_stuck(0);
+                sync_dma_vas(g(), root).expect("settle");
+            }
+
+            // the free detaches the PD0 table the reservation was written through
+            g().mem.unsparsify_range(root, REGION, SIZE).expect("empty region");
+            detach_table(gpu, root, REGION);
+            g().mem.set_l2_stale(root);
+            for (stuck, want, left) in [(TLB_STUCK, Some(ST_TIMEOUT), 2), (L2_STUCK, Some(ST_TIMEOUT), 0), (0, None, 0)] {
+                set_stuck(stuck);
+                assert_eq!(pre_free_virtual_sparse(&node, client, 0, whole, OWNER), want, "{stuck:#x}");
+                assert_eq!(detached(gpu, root), left, "{stuck:#x}");
+            }
+            assert!(take_pre_unmapped_dma(gpu, root, 9403, REGION, SIZE));
+            node.classes.memory.remove(client, whole).unwrap();
+
+            // The free stops at its first slot, which it has no room to split. Putting the entries back detaches the
+            // second region's empty PD0 table, and the completed flush and invalidate free it.
+            node.classes
+                .memory
+                .insert(virtual_object(gpu, client, longer, vas, REGION + 0x1000, 2 * SIZE - 0x1000, true))
+                .unwrap();
+            g().mem.sparsify_range(root, REGION, HUGE).expect("sparse 2 MiB");
+            detach_table(gpu, root, REGION + SIZE);
+            let full: Vec<u64> = core::iter::from_fn(|| g().mem.alloc(0x1000, 0x1000)).collect();
+            assert_eq!(pre_free_virtual_sparse(&node, client, 0, longer, OWNER), Some(ST_NO_MEMORY));
+            assert_eq!(g().mem.test_find_pd0(root, REGION + SIZE), None, "the region is one sparse entry");
+            assert_eq!(detached(gpu, root), 0);
+            for p in full {
+                g().mem.free(p, 0x1000);
+            }
+            forget_gpu(gpu, None);
+        });
     }
 
     #[test]
@@ -25549,7 +26089,8 @@ mod tests {
             (fw::function::FREE, &free_reply[..]),
             (fw::function::FREE, &free_reply[..]),
         ];
-        crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
+        // idle registers: `Ga10xMem::alloc` flushes the zeroing of each page
+        crate::ga10x_mem::test_regs::with_regs(|| crate::ga10x_gsp::with_test_rm_replies(&replies, |gsp| {
             drop_client(gpu_id, cl_a);
             drop_client(gpu_id, cl_b);
             drop_client(gpu_id, cl_c);
@@ -25728,7 +26269,7 @@ mod tests {
             drop_client(gpu_id, cl_a);
             drop_client(gpu_id, cl_b);
             drop_client(gpu_id, cl_c);
-        });
+        }));
     }
 
     /// Both callers unmap a range of more than 4 GiB in one call. When there is no room for the table that the large
@@ -25812,7 +26353,8 @@ mod tests {
             let sync_and_evict = [&SYNC[..], &L2_EVICT].concat();
             let map_sys_in = |root, va, volatile| {
                 let dmas = [0x3000_0000u64, 0x3000_1000];
-                g().mem.map4k_range_sysmem_flags_tracked(root, va, &dmas, 6, false, volatile).unwrap();
+                g().mem.map4k_range_sysmem_flags_tracked(root, va, &dmas, 6, false, volatile, true).unwrap();
+                take_cache_ops(); // the flushes of new tables
             };
             let map_sys = |va, volatile| map_sys_in(root, va, volatile);
             let unmap_in = |root| {
@@ -25834,7 +26376,7 @@ mod tests {
             g().mem.flush_mode = SysmembarFlush::GspControl;
             assert_eq!(sync_dma_vas(g(), root), Err(ST_TIMEOUT));
             assert!(owed(root));
-            assert!(take_cache_ops().is_empty());
+            assert_eq!(take_cache_ops(), [TLB_INVALIDATE]); // the invalidate goes on, and does not count
             g().mem.flush_mode = SysmembarFlush::LegacyUflush;
 
             // Until then the GPU can bring lines back, so what other VA spaces and UVM evict does not count. The unmap
@@ -25844,7 +26386,7 @@ mod tests {
             unmap_in(other);
             assert_eq!(sync_dma_vas(g(), other), Ok(()));
             assert_eq!(take_cache_ops(), sync_and_evict);
-            g().invalidate_l2_after_unmap();
+            g().invalidate_l2_after_unmap().unwrap();
             assert_eq!(take_cache_ops(), L2_EVICT);
             assert!(owed(root) && !owed(other));
             unmap();
@@ -25873,6 +26415,7 @@ mod tests {
 
             // Video memory in a 2 MiB page and in 4 KiB pages, uncached system memory, and a range without a mapping.
             g().mem.map4k_range_vram(root, VA, 0x2000_0000, 512, 0).unwrap();
+            take_cache_ops(); // the flushes of new tables
             assert_eq!(free(0x20_0000, false), SYNC);
             g().mem.map4k_range_vram(root, VA, 0x2000_0000, 2, 0).unwrap();
             unmap();
@@ -25885,7 +26428,9 @@ mod tests {
             // A free without room for the table that splits a 2 MiB page fails, and settles what was owed before it.
             let large = VA + 0x100_0000;
             g().mem.map4k_range_vram(root, large, 0x2000_0000, 512, 0).unwrap();
-            while g().mem.alloc(0x1000, 0x1000).is_some() {}
+            while g().mem.alloc(0x1000, 0x1000).is_some() {
+                take_cache_ops(); // the flushes of new pages
+            }
             g().mem.set_l2_stale(root);
             let st = ga10x_unmap_root(gpu, root, space_id, large, 0x1000, true);
             assert_eq!(st, Some(nv_rs_core::rmapi::status::NO_MEMORY));
@@ -26754,6 +27299,7 @@ mod tests {
                         6,
                         false,
                         false,
+                        true,
                     )
                     .expect("map cached system memory");
                 // SAFETY: Test-only register fixture toggle. The restart forgets the registers touched above.
@@ -26796,8 +27342,10 @@ mod tests {
                         6,
                         false,
                         false,
+                        true,
                     )
                     .expect("bind cached system memory");
+                take_cache_ops(); // the flushes of new tables
                 let mm = MemMapper { gpu, owner, client, h_device: dev_h, ..EMPTY_MEM_MAPPER };
                 let mut op = MemMapperNode { op_type: 2, h_virt: mem_h, size: len, ..MemMapperNode::EMPTY };
                 node.classes.stamp_mem_mapper_op(client, 0, &mut op);

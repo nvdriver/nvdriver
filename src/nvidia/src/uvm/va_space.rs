@@ -572,8 +572,11 @@ pub trait Backend {
         false
     }
     /// `uvm_mmu_l2_invalidate` for system memory, on a GPU whose RM sets `bNeedL2InvalidateAtUnmap` for such a
-    /// mapping. Stock ignores its status in release builds, so none is returned.
-    fn invalidate_l2_after_unmap(&mut self, _gpu_va_space: u64) {}
+    /// mapping. Stock ignores its status in release builds; here the memory is kept after an error (stock divergence
+    /// SD-25).
+    fn invalidate_l2_after_unmap(&mut self, _gpu_va_space: u64) -> Result<(), NvStatus> {
+        Ok(())
+    }
     /// Pre-splits any huge/large page-table entries covering the partial boundaries of the exact
     /// interval `[base, base + length)` so an immediate `unmap_external` of that exact interval
     /// (with no intervening mapping changes) cannot fail on split OOM. Preparing a larger aligned
@@ -1047,7 +1050,8 @@ impl ExternalMap {
     /// Unmaps `[base, end]` of this mapping, then invalidates the L2 if system memory was cached there, as
     /// `uvm_ext_gpu_map_destroy` does (580.178.04 `uvm_map_external.c:1279-1295`). Stock invalidates before it clears
     /// the PTEs; here the TLB invalidate is confirmed first, so no line can come back (stock divergence SD-25). An
-    /// unconfirmed unmap keeps the memory until the page tree goes ([`Backend::destroy_gpu_va_space`]).
+    /// unconfirmed unmap or L2 invalidate keeps the memory until the page tree goes
+    /// ([`Backend::destroy_gpu_va_space`]).
     fn unmap_piece(
         &self,
         backend: &mut impl Backend,
@@ -1056,8 +1060,11 @@ impl ExternalMap {
         end: u64,
     ) -> Result<UnmapOutcome, Unavailable> {
         let outcome = backend.unmap_external_checked(token, base, end - base + 1)?;
-        if outcome == UnmapOutcome::Ok && self.cached_sysmem {
-            backend.invalidate_l2_after_unmap(token);
+        if outcome == UnmapOutcome::Ok
+            && self.cached_sysmem
+            && let Err(st) = backend.invalidate_l2_after_unmap(token)
+        {
+            return Ok(UnmapOutcome::PostUnmapUnconfirmed(st));
         }
         Ok(outcome)
     }
@@ -2689,16 +2696,15 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
                 result = backend.map_external(token, &memory, base, length, offset, &attributes)?;
                 let cached_sysmem = backend.last_map_cached_sysmem();
                 if result != status::OK {
-                    if backend.external_map_rollback_pending(token) {
-                        // Rollback TLB invalidation was not confirmed: quarantine the GPU VA
+                    if backend.external_map_rollback_pending(token)
+                        || cached_sysmem && backend.invalidate_l2_after_unmap(token).is_err()
+                    {
+                        // Rollback TLB or L2 invalidation was not confirmed: quarantine the GPU VA
                         // space and retain the pin so backing cannot be freed while cached GPU
                         // translations may survive. The page tree releases it when it is destroyed.
                         backend.defer_external_pin_on_va_space_destroy(token, pin)?;
                         self.quarantine_gpu_va_space(backend, gpu.id, Some(token))?;
                     } else {
-                        if cached_sysmem {
-                            backend.invalidate_l2_after_unmap(token);
-                        }
                         backend.unpin_external(pin)?;
                     }
                     break;

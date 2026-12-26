@@ -8662,17 +8662,35 @@ pub(crate) unsafe fn flush_gpu_tlb_checked_with(
     }
 }
 
-/// Evicts GPU L2 system-memory lines for a pre-GSP GPU (`gpu_id`) before mapping GPU-cacheable
+/// [`flush_gpu_tlb_checked`] for a caller that unmaps many ranges in a row and frees no page on it: a stuck GSP GPU
+/// costs the full limits once, except on GH100, GB100 and GB102 (`Ga10xGpu::flush_for_release`). A native GPU keeps its
+/// limits.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn flush_gpu_tlb_for_release(
+    gpu_id: u32,
+    pdb_phys: u64,
+) -> Result<(), nv_rs_abi::NvStatus> {
+    match crate::gsp_route::ga10x_flush_for_release(gpu_id) {
+        Some(true) => Ok(()),
+        Some(false) => Err(nv_rs_core::rmapi::status::TIMEOUT),
+        None => unsafe { flush_gpu_tlb_checked(gpu_id, pdb_phys) },
+    }
+}
+
+/// Evicts GPU L2 system-memory lines of `gpu_id` before mapping GPU-cacheable
 /// external system memory (`nvUvmInterfaceGetExternalAllocPtes` -> `_nv046777rm` -> `_nv041642rm`
-/// -> `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_EVICT)` on Maxwell–Volta). Returns `Ok(())`
-/// for GSP-RM GPUs (tracked separately in `#1941`/`#1010`) and fails closed with
-/// `status::INVALID_STATE` when a pre-GSP engine is absent. Caller must hold `nv_rs_rmapi_lock`
+/// -> `kmemsysCacheOp(FB_CACHE_SYSTEM_MEMORY, FB_CACHE_EVICT)` on Maxwell–Volta). A GSP-RM GPU goes
+/// through `ga10x::prepare_cached_sysmem_map`. Fails closed: `status::TIMEOUT` when that eviction fails
+/// or the GPU is quarantined, `status::INVALID_STATE` when a pre-GSP engine is absent. Caller must hold `nv_rs_rmapi_lock`
 /// with no active borrow of `LIVE_ENGINES`.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn evict_sysmem_from_l2(gpu_id: u32) -> Result<(), nv_rs_abi::NvStatus> {
     use nv_rs_core::rmapi::status;
 
+    if !crate::ga10x::prepare_cached_sysmem_map(gpu_id) {
+        return Err(status::TIMEOUT);
+    }
     if crate::gsp_route::ga10x_gpu(gpu_id) {
         return Ok(());
     }
@@ -11349,6 +11367,23 @@ impl Drop for TestRmapiNode {
             drop(std::boxed::Box::from_raw(self.node));
         }
     }
+}
+
+/// Registers one page of user memory on GPU `gpu`, not GPU-cached by default, for a new client: `(client, handle)`.
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+pub(crate) fn test_user_page(node: &TestRmapiNode, gpu: u32) -> (u32, u32) {
+    use nv_rs_core::rmapi::{
+        server::{Alloc, NoObjects},
+        status,
+    };
+    let caller = Caller { owner: 1, pid: std::process::id(), admin: true, gpu_access: u32::MAX, pinned: false };
+    let mut root = Alloc { root: 0, parent: 0, new: 0, class: 0x41, flags: 0 };
+    // SAFETY: `node` owns the node, and the test holds no other reference to it.
+    let node = unsafe { &mut *node.node };
+    assert_eq!(node.server.alloc(&caller, &mut root, false, &mut [], &mut NoObjects), status::OK);
+    node.server.import_resource(&caller, root.new, root.new, &mut { 0x2000 }, 0x80, 0xe0ac20, false).unwrap();
+    assert_eq!(node.register_external_user_pages(root.new, 0x2000, 0x3000, gpu, 0x9000_0000, 0x1000), status::OK);
+    (root.new, 0x3000)
 }
 
 /// Checks a UVM path that maps memory on GPU `target`: `kind_on(client, handle)` maps the object there and returns the

@@ -913,7 +913,7 @@ fn reconcile_retained_vas_inner(
         let (parent, old_gsp) = (g.objs.vas[i].parent, g.objs.vas[i].gsp_handle);
         match g.rm_free(client, parent, old_gsp) {
             Ok(0 | ST_OBJECT_NOT_FOUND) => {
-                let _ = vas_release(g, i);
+                let _ = vas_release(g, i); // preflight-allow: a failed retire is recorded by record_unretired_vas (quarantine)
             }
             _ => return Err(EBUSY),
         }
@@ -1161,20 +1161,20 @@ std::thread_local! {
     static TEST_TLB_INVAL_CALLS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
 }
 
+/// What a test makes [`Ga10xGpu::flush_for_release`] return; counts the calls.
 #[cfg(test)]
-fn take_test_tlb_inval_override() -> Option<bool> {
+pub(crate) fn take_test_tlb_inval_override() -> Option<bool> {
     let ok = TEST_TLB_INVAL_OK.with(|c| c.get())?;
     TEST_TLB_INVAL_CALLS.with(|c| c.set(c.get().saturating_add(1)));
     Some(ok)
 }
 
+/// The GPU reaches nothing through the VA space `root` (0: every one) any more: its translations are out of the TLB and,
+/// when RM ever mapped system memory cached in the L2, no line of that is left there. `false`: the space stays
+/// quarantined, its pages may still be read or written.
 #[inline(never)]
-fn flush_and_invalidate_tlb(g: &mut Ga10xGpu, root: u64) -> bool {
-    #[cfg(test)]
-    if let Some(ok) = take_test_tlb_inval_override() {
-        return ok;
-    }
-    g.fb_flush().is_ok() && g.mem.tlb_invalidate(root).is_ok()
+fn confirm_vas_release(g: &mut Ga10xGpu, root: u64) -> bool {
+    g.flush_for_release(root).is_ok() && (!g.mem.cached_sysmem || g.invalidate_l2_after_unmap().is_ok())
 }
 
 /// Retries FB flush + TLB invalidation for a quarantined `(root, space_id)` whose `vas_release`
@@ -1187,7 +1187,7 @@ pub(crate) fn retry_unretired_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) ->
     }
     let global = g.objs.unretired_vas_oom || root == 0;
     let inv_root = if global { 0 } else { root };
-    if !flush_and_invalidate_tlb(g, inv_root) {
+    if !confirm_vas_release(g, inv_root) {
         return Some(false);
     }
     let n = g.objs.unretired_vas.len();
@@ -1227,7 +1227,7 @@ pub(crate) fn retry_unretired_vas_scoped(g: &mut Ga10xGpu, root: u64, space_id: 
     if root == 0 {
         return false;
     }
-    if g.fb_flush().is_err() || g.mem.tlb_invalidate(root).is_err() {
+    if !confirm_vas_release(g, root) {
         return false;
     }
     let n = g.objs.unretired_vas.len();
@@ -1380,7 +1380,7 @@ pub(crate) fn ensure_device_vas_kernel_side(
                 Ok(0 | ST_OBJECT_NOT_FOUND)
             );
             if freed {
-                release_kernel_vas(g, client, gsp_handle);
+                let _ = release_kernel_vas(g, client, gsp_handle); // preflight-allow: best-effort, a failure quarantines the root
             } else if published {
                 if let Some(v) = g
                     .objs
@@ -1456,7 +1456,9 @@ pub(crate) fn vas_dup(
 
 /// Keeps the GR context buffers of a released TSG, or a channel's Falcon context buffer, until `root` retires. Stock
 /// frees them although the unmap or the TLB invalidation failed (stock divergence SD-91). `false`: no room, the caller
-/// leaves GR buffers on the dead TSG slot.
+/// leaves GR buffers on the dead TSG slot. `true` for `root == 0`: UVM maps the buffers, there is no space here whose
+/// retirement could free them, so after a failed flush they stay allocated until the session ends (stock divergence
+/// SD-61).
 #[inline(never)]
 fn record_unretired_gr_backing(
     g: &mut Ga10xGpu,
@@ -1531,12 +1533,10 @@ fn drain_unretired_gr_backing_for_root(g: &mut Ga10xGpu, root: u64) {
     }
 }
 
-/// The TLB invalidate of `root` completed: nothing walks it any more.
+/// Frees the space `root` after [`confirm_vas_release`]: first the context buffers kept for it, then its tables. Channels
+/// and groups whose context buffers were mapped in it forget it: nothing walks it any more, and its pages can become
+/// another space's root.
 fn retire_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
-    // RM DMA mappings still in it go with it: their own unmaps come later and find the VA space gone.
-    if g.mem.cached_sysmem {
-        g.invalidate_l2_after_unmap();
-    }
     drain_unretired_gr_backing_for_root(g, root);
     free_space(g, root);
     if space_id != 0 {
@@ -1547,6 +1547,7 @@ fn retire_vas(g: &mut Ga10xGpu, root: u64, space_id: u64) {
     crate::ga10x_scrub::on_vas_retired(g, root, space_id);
 }
 
+/// `false`: the root is quarantined, so the GPU may still reach what the space maps.
 #[inline(never)]
 fn vas_release(g: &mut Ga10xGpu, i: usize) -> bool {
     let root = g.objs.vas[i].root;
@@ -1557,8 +1558,9 @@ fn vas_release(g: &mut Ga10xGpu, i: usize) -> bool {
         g.mem.invalidate_pd0_cache_root(root);
         // Only recycle `root` back into `g.mem`'s first-fit pool after confirming FB flush and
         // TLB invalidation; otherwise quarantine `(root, space_id)` so hardware cannot walk
-        // stale PTEs in a reused root page.
-        if flush_and_invalidate_tlb(g, root) {
+        // stale PTEs in a reused root page. RM DMA mappings still in it go with it: their own unmaps come later and
+        // find the VA space gone.
+        if confirm_vas_release(g, root) {
             retire_vas(g, root, space_id);
         } else {
             record_unretired_vas(g, root, space_id);
@@ -1601,9 +1603,10 @@ pub(crate) fn release_kernel_vas_returning_quarantined(
 
 /// Releases all kernel-managed VA space entries (live or retained) tracked under
 /// `(client, handle)`, flushing FB and invalidating each root's TLB entries (or quarantining
-/// its root on invalidation failure). Returns `true` iff every released entry retired cleanly
-/// without entering quarantine.
+/// its root on invalidation failure). `false`: a root was quarantined, so the caller must not free
+/// memory the space maps.
 #[inline(never)]
+#[must_use]
 pub(crate) fn release_kernel_vas(g: &mut Ga10xGpu, client: u32, handle: u32) -> bool {
     release_kernel_vas_returning_quarantined(g, client, handle).is_ok()
 }
@@ -1638,12 +1641,17 @@ fn inst_aperture(g: &Ga10xGpu) -> nv_rs_core::uvm::r620_faults::Aperture {
     }
 }
 
-/// Unmaps the first `len` bytes of the Falcon context buffer `pages` at `va` in `root` (0: it is not mapped). Returns
-/// the pages for the caller to free: none when the unmap or the TLB invalidation failed, then they wait for `root` to
-/// retire, in the slot reserved before they were mapped (stock divergence SD-91).
+/// Unmaps the first `len` bytes of the Falcon context buffer `pages` at `va` in `root` (0: RM has no mapping of it,
+/// `retire_vas` cleared the root or UVM mapped it; the flush is still issued). Returns the pages for the caller to free:
+/// none when the unmap or the TLB invalidation failed, then they wait for `root` to retire, in the slot reserved before
+/// they were mapped (stock divergence SD-91).
 #[inline(never)]
 fn unmap_falcon(g: &mut Ga10xGpu, root: u64, va: u64, len: u64, pages: (u64, u64)) -> (u64, u64) {
-    if root == 0 || unmap_ctx_bufs(g, root, &[va], &[len], root) {
+    if pages.0 == 0 || pages.1 == 0 {
+        return pages;
+    }
+    let va = if root == 0 { 0 } else { va };
+    if unmap_ctx_bufs(g, root, &[va], &[len], root) {
         return pages;
     }
     let _ = record_unretired_gr_backing(g, root, [pages.0, 0, 0], [pages.1, 0, 0]);
@@ -1740,34 +1748,47 @@ fn chan_release(g: &mut Ga10xGpu, i: usize) {
     g.objs.shrink_chan_end();
     g.mem.retire_channel_pages(&pages);
 }
+/// Clears the PTEs of the `(va, len)` ranges under `root` (0 entries: not mapped) and retires them with
+/// [`Ga10xGpu::flush_for_release`] of `invalidate_pdb`, also after a failed unmap: other ranges may be cleared.
+/// `false` when an unmap or the flush failed: the GPU may still reach the buffers, the caller keeps them (logged; stock
+/// divergences SD-61 and SD-91). `root` is live or quarantined (its tables exist), or 0 with no mapped range: the space
+/// went first and was retired ([`retire_vas`]), or RM mapped nothing (UVM did: the flush is still issued).
+/// Known limit: `true` does not cover PTEs that UVM wrote for these buffers. They stay valid until
+/// UVM unregisters the channel, so the GPU may still reach the memory when RM frees the channel first.
 #[inline(never)]
+#[must_use]
 fn unmap_ctx_bufs(
     g: &mut Ga10xGpu, root: u64, vas: &[u64], lens: &[u64], invalidate_pdb: u64,
 ) -> bool {
-    let mut any = false;
-    let mut unmap_ok = true;
+    let mut unmapped = Ok(());
     for (&va, &len) in vas.iter().zip(lens) {
         if va == 0 || len == 0 {
             continue;
         }
-        if root == 0 {
-            unmap_ok = false;
-            break;
-        }
-        any = true;
-        let page_off = va & 0xfff;
-        let page_va = va & !0xfff;
-        let pages_n = page_off.saturating_add(len).div_ceil(0x1000);
-        if g.mem.unmap4k_range(root, page_va, pages_n).is_err() {
-            unmap_ok = false;
-        }
+        let res = if root == 0 {
+            Err(EINVAL)
+        } else {
+            let pages = (va & 0xfff).saturating_add(len).div_ceil(0x1000);
+            g.mem.unmap4k_range(root, va & !0xfff, pages)
+        };
+        unmapped = unmapped.and(res);
     }
-    if !any {
-        return unmap_ok;
+    let flushed = g.flush_for_release(invalidate_pdb);
+    let settled = g.settle_unmaps(invalidate_pdb, flushed.is_ok());
+    let retired = flushed.and(settled).and(unmapped);
+    if let Err(err) = retired {
+        // Not rate limited: each line is memory kept, some of it until the session ends, and the journal of an RC
+        // error would use up the shared limit.
+        ga10x_gsp::error(
+            g.pci,
+            b"context buffers not retired, they stay allocated (first va, bytes, root, errno)\0",
+            vas.first().copied().unwrap_or(0),
+            lens.iter().sum(),
+            root,
+            u64::from(err.unsigned_abs()),
+        );
     }
-    let invalidated = flush_and_invalidate_tlb(g, invalidate_pdb);
-    g.settle_unmaps(invalidate_pdb, invalidated);
-    unmap_ok && invalidated
+    retired.is_ok()
 }
 
 // Only unpublished backing can bypass eviction. Pages whose invalidation
@@ -1797,6 +1818,9 @@ fn release_gr_backing(
     g: &mut Ga10xGpu, pa: &[u64; 3], sizes: &[u64; 3], root: u64,
     va: &[u64; 3], len: &[u64; 3], published: bool,
 ) -> bool {
+    if pa.iter().zip(sizes).all(|(&pa, &size)| pa == 0 || size == 0) {
+        return true;
+    }
     if unmap_ctx_bufs(g, root, va, len, 0) {
         release_gr_pages(g, *pa, *sizes, published);
         true
@@ -2569,12 +2593,22 @@ fn free_internal_gr_channel(g: &mut Ga10xGpu, h: GrHandles, t: GoldenTemps) -> O
 /// no such client.
 #[inline(never)]
 fn golden_release(g: &mut Ga10xGpu, h: GrHandles, t: GoldenTemps) {
-    release_kernel_vas(g, h.client, h.vas);
+    let retired = release_kernel_vas(g, h.client, h.vas);
     if t.chid != 0 {
         g.objs.chid_set(t.chid as usize, false);
     }
     // A confirmed client free, including a retry, does not evict ZERO_FB lines from GPU L2.
-    if t.held {
+    if !retired {
+        // a quarantined root: the GPU may still reach the buffers through the space, keep them
+        ga10x_gsp::error(
+            g.pci,
+            b"golden: VA space not retired, buffers kept (first pa, size)\0",
+            t.pages[0].0,
+            t.pages[0].1,
+            0,
+            0,
+        );
+    } else if t.held {
         g.mem.retire_channel_pages(&t.pages);
     } else {
         for (pa, sz) in t.pages {
@@ -2583,6 +2617,7 @@ fn golden_release(g: &mut Ga10xGpu, h: GrHandles, t: GoldenTemps) {
             }
         }
     }
+    // GSP-RM reaches the method buffer by its physical address, not through the space
     if t.mthd != 0 {
         g.sys.free(t.mthd, t.mthd_size);
     }
@@ -2695,6 +2730,7 @@ fn internal_gr_channel_run(
             off += 0x1000;
         }
     }
+    g.fb_flush()?;
     g.mem.tlb_invalidate(0)?;
     // the channel (as NVIDIA's: GPFIFO none, 0x20 entries, flags PAGE_FIXED + ChID, PRIVILEGED; engine GR0)
     {
@@ -3038,7 +3074,7 @@ pub(crate) fn gr_object_alloc(
             // Stores have already reached the page tables. A failed publication
             // cannot prove that the GPU stopped using the mappings. Keep the
             // fixed VA ranges and pages on the TSG until teardown.
-            if let Err(err) = g.fb_flush().and_then(|()| g.mem.tlb_invalidate(root)) {
+            if let Err(err) = g.flush_and_invalidate(root) {
                 g.objs.tsg[t].retain_gr_backing(pa, ctx, mapped_root, mapped_va, mapped_len);
                 return Err(err);
             }
@@ -3200,7 +3236,11 @@ pub(crate) fn media_object_alloc(
                     }
                     off += 0x1000;
                 }
-                let _ = g.mem.tlb_invalidate(vas_root);
+                if let Err(err) = g.flush_and_invalidate(vas_root) {
+                    let (pa, sz) = unmap_falcon(g, vas_root, va, sz, (pa, sz));
+                    g.mem.free(pa, sz);
+                    return Err(err);
+                }
             }
             (pa, vas_root, va, sz)
         };
@@ -4533,7 +4573,7 @@ pub(crate) fn obj_free(g: &mut Ga10xGpu, client: u32, object: u32) {
     if let Some(t) = g.objs.tsg(client, object) {
         tsg_release(g, t);
     }
-    release_kernel_vas(g, client, object);
+    let _ = release_kernel_vas(g, client, object); // preflight-allow: best-effort, a failure quarantines the root
 }
 
 /// A client went away in GSP-RM (with everything below it).
@@ -4595,6 +4635,8 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
             vas_release(g, i);
         }
     }
+    // What is still quarantined goes without a confirmed flush: nothing is allocated from the area between here and
+    // `mem.fini`, and a system-memory pool is freed only once GSP-RM stopped (`Ga10xGpu::teardown`).
     let unretired_n = g.objs.unretired_vas.len();
     for i in 0..unretired_n {
         let r = g.objs.unretired_vas.as_slice()[i].0;
@@ -4610,6 +4652,22 @@ pub(crate) fn release_all(g: &mut Ga10xGpu) {
     let fecs = g.gr_global_pa[9];
     g.sys.free(fecs, g.gr_global_size[9]);
     g.gr_global_pa[9] = 0;
+}
+
+/// A live kernel-managed space in slot 0.
+#[cfg(test)]
+pub(crate) fn test_space(g: &mut Ga10xGpu, client: u32, handle: u32, root: u64) {
+    g.mem.test_register_vas_pages(root, &[root]).unwrap();
+    g.objs.vas[0] = Vas {
+        client,
+        parent: 1,
+        handle,
+        gsp_handle: handle,
+        retained: false,
+        root,
+        space_id: 7,
+    };
+    g.objs.note_vas_used(0);
 }
 
 #[cfg(test)]
@@ -4726,7 +4784,10 @@ pub(crate) mod tests {
                 assert!(!pci.is_null());
                 g.sys.open(pci, 0x1000).unwrap();
                 g.mem.init_zero_fb(pci, fw::StaticInfo::default(), true, false, &mut g.sys).unwrap();
-                test(g);
+                // BAR0 (flushes, invalidates) goes to the idle register fixture, the pool stays on the mock PCI handle
+                g.mem.regs.0 = core::ptr::null_mut();
+                crate::ga10x_mem::test_regs::with_regs(|| test(g));
+                g.mem.regs.0 = pci;
                 g.mem.fini();
                 g.mem.free_sys_pool_after_gsp_stop(&mut g.sys);
                 assert!(g.sys.close());
@@ -5327,6 +5388,272 @@ pub(crate) mod tests {
         assert_eq!(free_res, Err(crate::ga10x_gsp::EIO));
         assert_eq!(alloc_res, Err(EBUSY));
         assert!(still_retained);
+    }
+
+    const AREA: u64 = 0x1000_0000;
+    const ROOT: u64 = AREA;
+    const BUF: u64 = AREA + 0x4000;
+    const CTX_VA: u64 = 0xf0_0000_0000;
+    const CLIENT: u32 = 0xc1e0_0003;
+    const SPACE: u32 = 0x90f1_0001;
+
+    /// `f` on a GPU with idle registers, a kernel-side area in use and one live space at [`ROOT`].
+    fn with_space(gpu_id: u32, f: impl FnOnce(&mut Ga10xGpu)) {
+        with_space_unborrowed(gpu_id, || f(crate::ga10x::get(gpu_id).unwrap()));
+    }
+
+    /// [`with_space`] for an `f` that looks the GPU up itself: no `&mut Ga10xGpu` is live during the call.
+    fn with_space_unborrowed(gpu_id: u32, f: impl FnOnce()) {
+        crate::ga10x_mem::test_regs::with_regs(|| {
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    let mut map = [u64::MAX; 1];
+                    let g = crate::ga10x::get(gpu_id).unwrap();
+                    g.mem.use_test_area(&mut map, AREA);
+                    test_space(g, CLIENT, SPACE, ROOT);
+                    f();
+                    release_all(crate::ga10x::get(gpu_id).unwrap());
+                })
+            })
+        });
+    }
+
+    fn media_chan(g: &mut Ga10xGpu) {
+        let c = &mut g.objs.chan[0];
+        c.handle = 1;
+        c.client = CLIENT;
+        c.flcn_ctx_pa = BUF;
+        c.flcn_ctx_va = CTX_VA;
+        c.flcn_ctx_root = ROOT;
+        c.flcn_ctx_size = 0x2000;
+        g.objs.note_chan_used(0);
+    }
+
+    #[test]
+    fn ctx_buffers_are_freed_only_once_their_ptes_are_retired() {
+        use crate::ga10x_mem::test_regs::set_stuck;
+        for stuck in [0, fw::UFLUSH_FB_FLUSH, fw::VF_MMU_INVALIDATE] {
+            with_space(0x0007_0011, |g| {
+                media_chan(g);
+                set_stuck(stuck);
+                chan_release(g, 0);
+                let leaked = stuck != 0;
+                assert_eq!(g.mem.test_page_used(BUF), leaked, "{stuck:#x}");
+                assert_eq!(g.mem.test_page_used(BUF + 0x1000), leaked, "{stuck:#x}");
+                assert_eq!(g.objs.chan[0].flcn_ctx_pa, 0);
+                set_stuck(0);
+            });
+            with_space(0x0007_0012, |g| {
+                let t = &mut g.objs.tsg[0];
+                t.handle = 1;
+                t.client = CLIENT;
+                t.ctx_promoted = true;
+                t.ctx = [BUF, 0, BUF + 0x1000];
+                t.ctx_size = [0x1000, 0, 0x1000];
+                t.ctx_map_root = ROOT;
+                t.ctx_map_va = [CTX_VA, 0, CTX_VA + 0x1000];
+                t.ctx_map_len = [0x1000, 0, 0x1000];
+                set_stuck(stuck);
+                tsg_release(g, 0);
+                assert_eq!(g.mem.test_page_used(BUF), stuck != 0, "{stuck:#x}");
+                assert_eq!(g.mem.test_page_used(BUF + 0x1000), stuck != 0, "{stuck:#x}");
+                set_stuck(0);
+            });
+        }
+    }
+
+    #[test]
+    fn an_unmap_whose_fb_flush_failed_still_invalidates_and_fails() {
+        use crate::ga10x_mem::test_regs::{invalidates, set_stuck};
+        use nv_rs_core::rmapi::status::{OK, TIMEOUT};
+        with_space_unborrowed(0x0007_0016, || {
+            // a chip whose page-table flush is the sysmembar (GB20x)
+            crate::ga10x::get(0x0007_0016).unwrap().mem.flush_mode = fw::SysmembarFlush::XalUflush;
+            for (stuck, st) in [(fw::XAL_UFLUSH_FB_FLUSH_COMPLETED, TIMEOUT), (0, OK)] {
+                for restore_sparse in [false, true] {
+                    set_stuck(stuck);
+                    let got = crate::gsp_route::ga10x_unmap_root(0x0007_0016, ROOT, 0, CTX_VA, 0x1000, restore_sparse);
+                    assert_eq!((got, invalidates()), (Some(st), 1), "{stuck:#x}");
+                }
+            }
+        });
+    }
+
+    /// No page for the split of a large page: the unmap fails, what it may have cleared is still drained.
+    #[test]
+    fn an_unmap_that_failed_itself_still_invalidates_and_fails() {
+        use crate::ga10x_mem::test_regs::{invalidates, set_stuck};
+        const GPU: u32 = 0x0007_0092;
+        with_ram_backed_test_pool(GPU, 0xa80_0000, 64, false, || {
+            let g = crate::ga10x::get(GPU).unwrap();
+            let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).unwrap();
+            seed_test_vas(g, 0, CLIENT, 0, SPACE, root, 0);
+            g.mem.map4k_range_vram(root, 0x1_0000_0000, 0x2000_0000, 512, 0).unwrap();
+            while g.mem.alloc(0x1000, 0x1000).is_some() {}
+            for restore_sparse in [false, true] {
+                set_stuck(0);
+                let got = crate::gsp_route::ga10x_unmap_root(GPU, root, 0, 0x1_0000_0000, 0x1000, restore_sparse);
+                assert_eq!((got, invalidates()), (Some(nv_rs_core::rmapi::status::NO_MEMORY), 1));
+            }
+        });
+    }
+
+    /// In an externally owned space UVM maps the buffers, so RM has no root for them.
+    #[test]
+    fn ctx_buffers_uvm_mapped_are_freed_only_after_an_invalidate() {
+        use crate::ga10x_mem::test_regs::{invalidates, set_stuck};
+        for stuck in [0, fw::UFLUSH_FB_FLUSH, fw::VF_MMU_INVALIDATE] {
+            with_space(0x0007_0015, |g| {
+                let t = &mut g.objs.tsg[0];
+                (t.handle, t.client, t.ctx_promoted) = (1, CLIENT, true);
+                (t.ctx, t.ctx_size) = ([BUF, 0, 0], [0x1000, 0, 0]);
+                set_stuck(stuck);
+                tsg_release(g, 0);
+                assert_eq!(invalidates() == 1, stuck != fw::VF_MMU_INVALIDATE, "{stuck:#x}");
+                assert_eq!(g.mem.test_page_used(BUF), stuck != 0, "{stuck:#x}");
+                set_stuck(0);
+                // once the GPU answers again, the next release frees its buffers
+                let t = &mut g.objs.tsg[0];
+                (t.handle, t.client, t.ctx_promoted) = (1, CLIENT, true);
+                (t.ctx, t.ctx_size) = ([BUF + 0x1000, 0, 0], [0x1000, 0, 0]);
+                tsg_release(g, 0);
+                assert!(!g.mem.test_page_used(BUF + 0x1000), "{stuck:#x}");
+            });
+        }
+    }
+
+    #[test]
+    fn a_scoped_retry_evicts_l2_like_the_release_it_retries() {
+        use crate::ga10x_mem::test_regs::{evicts, set_stuck};
+        with_space(0x0007_0014, |g| {
+            media_chan(g);
+            g.mem.cached_sysmem = true;
+            set_stuck(fw::VF_MMU_INVALIDATE);
+            assert!(!release_kernel_vas(g, CLIENT, SPACE));
+            set_stuck(0);
+            assert!(retry_unretired_vas_scoped(g, ROOT, 0));
+            assert_eq!(evicts(), 1);
+            assert!(!g.mem.test_page_used(ROOT));
+        });
+    }
+
+    #[test]
+    fn a_space_released_first_is_forgotten_once_retired_and_kept_while_quarantined() {
+        use crate::ga10x_mem::test_regs::set_stuck;
+        // retired: its root page is free for reuse, so the channel must not walk it any more
+        with_space(0x0007_0013, |g| {
+            media_chan(g);
+            g.objs.tsg[0].handle = 1;
+            g.objs.tsg[0].ctx_map_root = ROOT;
+            g.objs.note_tsg_used(0);
+            assert!(release_kernel_vas(g, CLIENT, SPACE));
+            assert!(!g.mem.test_page_used(ROOT));
+            assert_eq!(g.objs.chan[0].flcn_ctx_root, 0);
+            assert_eq!(g.objs.tsg[0].ctx_map_root, 0);
+            chan_release(g, 0);
+            assert!(!g.mem.test_page_used(BUF));
+        });
+        // quarantined: tables and buffers stay until an invalidate completes
+        with_space(0x0007_0014, |g| {
+            media_chan(g);
+            set_stuck(fw::VF_MMU_INVALIDATE);
+            assert!(!release_kernel_vas(g, CLIENT, SPACE));
+            assert!(g.mem.test_page_used(ROOT));
+            assert_eq!(g.objs.chan[0].flcn_ctx_root, ROOT);
+            assert_eq!(retry_unretired_vas(g, ROOT, 0), Some(false));
+            set_stuck(0);
+            assert_eq!(retry_unretired_vas(g, ROOT, 0), Some(true));
+            assert!(!g.mem.test_page_used(ROOT));
+            assert_eq!(g.objs.chan[0].flcn_ctx_root, 0);
+        });
+    }
+
+    /// Each step of the strict flush, stuck on its own, keeps a retiring space's tables and the GR buffers kept for it.
+    /// The first complete flush frees each page once.
+    #[test]
+    fn a_failed_flush_keeps_a_retiring_spaces_tables_and_gr_buffers_until_a_later_one_completes() {
+        use crate::ga10x_mem::test_regs::{evicts, set_stuck};
+        use crate::ga10x_mem::{test_double_free_calls, test_free_calls, test_reset_pt_counters};
+        for reg in [fw::UFLUSH_FB_FLUSH, fw::VF_MMU_INVALIDATE, fw::NV_VF_PRIV_L2_SYSMEM_INVALIDATE] {
+            with_ram_backed_test_gpu(0x0007_0090, 0xa00_0000, 64, false, |g| {
+                let (vas_h, space_id) = (0x5005_0001, 9301);
+                let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).unwrap();
+                seed_test_vas(g, 0, CLIENT, 0, vas_h, root, space_id);
+                let backing = seed_tsg_with_gr_backing(g, CLIENT, 0x5005_0002, vas_h, root);
+                g.mem.cached_sysmem = true;
+                g.mem.set_l2_stale(root);
+                let used = g.mem.int_used;
+                test_reset_pt_counters();
+
+                set_stuck(reg);
+                tsg_release(g, 0);
+                assert!(g.objs.unretired_gr_backing.iter().any(|e| (e.root, e.pages[0]) == (root, backing)));
+                assert!(!release_kernel_vas(g, CLIENT, vas_h), "{reg:#x}");
+                assert_eq!(retry_unretired_vas(g, root, space_id), Some(false), "{reg:#x}");
+                assert!(!retry_unretired_vas_scoped(g, root, space_id), "{reg:#x}");
+                assert_eq!((test_free_calls(), g.mem.int_used), (0, used), "{reg:#x}");
+
+                set_stuck(0);
+                // the pages of this fixture's sysmem pool go back through the XAL eviction (`retire_channel_pages`)
+                g.mem.flush_mode = fw::SysmembarFlush::XalUflush;
+                assert_eq!(retry_unretired_vas(g, root, space_id), Some(true), "{reg:#x}");
+                assert_eq!(evicts(), 1);
+                assert_eq!((test_free_calls(), test_double_free_calls()), (used / 0x1000, 0));
+                assert_eq!(g.mem.int_used, 0);
+                assert_eq!(retry_unretired_vas(g, root, space_id), None);
+                release_all(g);
+                assert_eq!((test_free_calls(), test_double_free_calls()), (used / 0x1000, 0));
+            });
+        }
+    }
+
+    /// The unmap alone fails (no page for the split of a large page), the flush completes: the buffer is kept, and freed
+    /// once with the space.
+    #[test]
+    fn a_failed_unmap_alone_keeps_the_gr_buffer_until_the_space_retires() {
+        use crate::ga10x_mem::test_regs::{invalidates, set_stuck};
+        use crate::ga10x_mem::{test_double_free_calls, test_free_calls, test_reset_pt_counters};
+        with_ram_backed_test_gpu(0x0007_0091, 0xa40_0000, 64, false, |g| {
+            let vas_h = 0x5006_0001;
+            let root = g.mem.vas_server_pdes(&mut [0u8; 0xb8]).unwrap();
+            seed_test_vas(g, 0, CLIENT, 0, vas_h, root, 0);
+            let backing = seed_tsg_with_gr_backing(g, CLIENT, 0x5006_0002, vas_h, root);
+            // the buffer's range lies in a large page
+            let va = KERNEL_CTX_TSG_VA_BASE + 0x20_0000;
+            g.mem.map4k_range_vram(root, va, 0x2000_0000, 512, 0).unwrap();
+            g.objs.tsg[0].ctx_map_va[0] = va;
+            let used = g.mem.int_used;
+            let filler: Vec<u64> = core::iter::from_fn(|| g.mem.alloc(0x1000, 0x1000)).collect();
+
+            set_stuck(0);
+            test_reset_pt_counters();
+            tsg_release(g, 0);
+            assert_eq!(invalidates(), 1, "the flush is still issued");
+            assert_eq!(test_free_calls(), 0);
+            assert!(g.objs.unretired_gr_backing.iter().any(|e| (e.root, e.pages[0]) == (root, backing)));
+            assert_eq!((g.objs.tsg[0].ctx[0], g.objs.tsg_end), (0, 0));
+
+            for p in filler {
+                g.mem.free(p, 0x1000);
+            }
+            test_reset_pt_counters();
+            g.mem.flush_mode = fw::SysmembarFlush::XalUflush; // as above
+            assert!(release_kernel_vas(g, CLIENT, vas_h));
+            assert_eq!((test_free_calls(), test_double_free_calls()), (used / 0x1000, 0));
+            assert_eq!(g.mem.int_used, 0);
+        });
+    }
+
+    #[test]
+    fn only_a_promote_gsp_rm_refused_releases_its_buffers() {
+        for (st, unconfirmed) in [
+            (Err((EINVAL, true)), true),
+            (Ok(nv_rs_core::rmapi::status::TIMEOUT.0), true),
+            (Err((EINVAL, false)), false),
+            (Ok(ST_INVALID_ARGUMENT), false),
+        ] {
+            assert_eq!(promotion_may_own_backing(st), unconfirmed, "{st:?}");
+        }
     }
 
     #[test]
@@ -6470,32 +6797,35 @@ pub(crate) mod tests {
         body: impl FnOnce(),
     ) {
         assert_eq!(pool_pages % 64, 0, "pool_pages must be a multiple of 64");
-        crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
-            crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
-                struct ResetOnDrop(u32);
-                impl Drop for ResetOnDrop {
-                    fn drop(&mut self) {
-                        TEST_TLB_INVAL_OK.with(|c| c.set(None));
-                        crate::ga10x::get(self.0).unwrap().mem.test_set_ram_backing(
-                            0,
-                            0,
-                            core::ptr::null_mut(),
-                            core::ptr::null_mut(),
-                            false,
-                        );
+        // `Ga10xMem::alloc` hands out a page only after the flush of its zeroing completed: idle registers.
+        crate::ga10x_mem::test_regs::with_regs(|| {
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| {
+                crate::ga10x::with_test_control_gpu(gpu_id, gsp, || {
+                    struct ResetOnDrop(u32);
+                    impl Drop for ResetOnDrop {
+                        fn drop(&mut self) {
+                            TEST_TLB_INVAL_OK.with(|c| c.set(None));
+                            crate::ga10x::get(self.0).unwrap().mem.test_set_ram_backing(
+                                0,
+                                0,
+                                core::ptr::null_mut(),
+                                core::ptr::null_mut(),
+                                false,
+                            );
+                        }
                     }
-                }
-                let mut bitmap = vec![0u64; pool_pages / 64];
-                let mut ram = vec![0u8; pool_pages * 0x1000];
-                crate::ga10x::get(gpu_id).unwrap().mem.test_set_ram_backing(
-                    base,
-                    pool_pages,
-                    bitmap.as_mut_ptr(),
-                    ram.as_mut_ptr(),
-                    v3,
-                );
-                let _reset = ResetOnDrop(gpu_id);
-                body();
+                    let mut bitmap = vec![0u64; pool_pages / 64];
+                    let mut ram = vec![0u8; pool_pages * 0x1000];
+                    crate::ga10x::get(gpu_id).unwrap().mem.test_set_ram_backing(
+                        base,
+                        pool_pages,
+                        bitmap.as_mut_ptr(),
+                        ram.as_mut_ptr(),
+                        v3,
+                    );
+                    let _reset = ResetOnDrop(gpu_id);
+                    body();
+                });
             });
         });
     }
@@ -7621,6 +7951,7 @@ pub(crate) mod tests {
                 if owed {
                     g.mem.set_l2_stale(root);
                 }
+                take_cache_ops(); // the flushes of new tables
                 assert!(unmap_ctx_bufs(g, root, &[VA], &[0x2000], root));
                 let evict = if owed { &L2_EVICT[..] } else { &[] };
                 assert_eq!(take_cache_ops(), [&[FB_FLUSH, TLB_INVALIDATE], evict].concat());
@@ -7640,6 +7971,7 @@ pub(crate) mod tests {
                 seed_test_vas(g, 0, 0xc1d0_6003, 0, 0x6003_0001, root, 9303);
                 g.mem.cached_sysmem = cached;
                 TEST_TLB_INVAL_OK.with(|c| c.set(Some(tlb_ok)));
+                take_cache_ops(); // the flushes of new tables
                 assert_eq!(vas_release(g, 0), tlb_ok);
                 assert_eq!(take_cache_ops(), if cached && tlb_ok { &L2_EVICT[..] } else { &[] });
                 if !tlb_ok {

@@ -325,6 +325,18 @@ void nv_rs_ga10x_error(struct nv_rs_pci *pci, const char *what, u64 a, u64 b, u6
         pr_err("nvidia_rs: ga10x: %s %llx %llx %llx %llx\n", what, a, b, c, d);
 }
 
+/* nv_rs_ga10x_error for bulk per-event detail (RC diag journal entries): one ratelimit for the call site */
+void nv_rs_ga10x_error_ratelimited(struct nv_rs_pci *pci, const char *what, u64 a, u64 b, u64 c, u64 d);
+void nv_rs_ga10x_error_ratelimited(struct nv_rs_pci *pci, const char *what, u64 a, u64 b, u64 c, u64 d)
+{
+    struct device *dev = pci ? nv_rs_pci_device(pci) : NULL;
+
+    if (dev)
+        dev_err_ratelimited(dev, "ga10x: %s %llx %llx %llx %llx\n", what, a, b, c, d);
+    else
+        pr_err_ratelimited("nvidia_rs: ga10x: %s %llx %llx %llx %llx\n", what, a, b, c, d);
+}
+
 /* a message with three numbers and a text from the GPU (GSP-RM's error log) */
 void nv_rs_ga10x_text(struct nv_rs_pci *pci, const char *what, u32 a, u32 b, u32 c, const u8 *text, u32 len);
 void nv_rs_ga10x_text(struct nv_rs_pci *pci, const char *what, u32 a, u32 b, u32 c, const u8 *text, u32 len)

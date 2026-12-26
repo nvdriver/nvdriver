@@ -3,6 +3,7 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -161,12 +162,112 @@ static u32 fixture_gp102_events_mask;
 void fixture_gp102_events_set(u32 mask) { fixture_gp102_events_mask = mask; }
 u32 nv_rs_gp102_events(void) { return fixture_gp102_events_mask; }
 
+// BAR0 of a test that calls nv_rs_test_regs(): every register reads 0 (idle) except `stuck`, which
+// reads TEST_REGS_BUSY, and the clock only moves by 1 ms with each read of it. The tests run on one thread.
+// Busy in every register that a wait polls: bits 0 and 1 (FB flush, L2), bit 31 (TLB invalidate, tickets), and as a
+// ticket 5 behind 0. Not all ones: that is a GPU off the bus.
+#define TEST_REGS_BUSY 0xfffffffb
+static bool test_regs_on;
+static struct { u32 reg, reads; } test_regs_busy[2];
+static u32 test_regs_stuck, test_regs_word, test_fb_flushes, test_l2_evicts, test_tlb_invalidates, test_tlb_word;
+static u64 test_clock_ns;
+static int test_wc_read_rc;
+static u32 test_regs_fail;
+
+void nv_rs_test_regs(bool on, u32 stuck)
+{
+    test_regs_on = on;
+    test_regs_stuck = stuck;
+    test_regs_word = TEST_REGS_BUSY;
+    test_regs_busy[0].reads = test_regs_busy[1].reads = 0;
+    test_fb_flushes = 0;
+    test_l2_evicts = 0;
+    test_tlb_invalidates = 0;
+    test_wc_read_rc = 0;
+    test_regs_fail = 0;
+}
+// The BAR1 WC read back returns `wc_rc`, a read of `reg` (0: none) fails, until the next nv_rs_test_regs().
+void nv_rs_test_regs_fail(int wc_rc, u32 reg)
+{
+    test_wc_read_rc = wc_rc;
+    test_regs_fail = reg;
+}
+// What a stuck or busy register reads, until the next nv_rs_test_regs().
+void nv_rs_test_regs_word(u32 word) { test_regs_word = word; }
+void nv_rs_test_regs_busy(u32 reg, u32 reads)
+{
+    const int i = test_regs_busy[0].reads != 0;
+    test_regs_busy[i].reg = reg;
+    test_regs_busy[i].reads = reads;
+}
+static bool test_reg_busy(u64 reg)
+{
+    for (int i = 0; i < 2; i++)
+        if (test_regs_busy[i].reg == reg && test_regs_busy[i].reads) {
+            test_regs_busy[i].reads--;
+            return true;
+        }
+    return reg == test_regs_stuck;
+}
+u32 nv_rs_test_fb_flushes(void) { return test_fb_flushes; }
+u32 nv_rs_test_l2_evicts(void) { return test_l2_evicts; }
+u32 nv_rs_test_tlb_invalidates(void) { return test_tlb_invalidates; }
+u32 nv_rs_test_tlb_word(void) { return test_tlb_word; }
+
+// DMA maps of a test that calls nv_rs_test_dma(): page n is at (n + 1) << 12, and the allocation counts as bounced once
+// a batch with page `bounce_from` or a later one is mapped.
+static bool test_dma_on, test_dma_bounced;
+static u64 test_bounce_from, test_pte_flags[4];
+static u32 test_pte_writes;
+static _Thread_local bool test_page_dma_batch;
+
+void nv_rs_test_dma(bool on, u64 bounce_from)
+{
+    test_dma_on = on;
+    test_dma_bounced = false;
+    test_bounce_from = bounce_from;
+    test_pte_writes = 0;
+}
+u32 nv_rs_test_pte_writes(u64 *flags)
+{
+    memcpy(flags, test_pte_flags, sizeof(test_pte_flags));
+    return test_pte_writes;
+}
+u32 nv_rs_rmapi_os_page_dma_batch(u32 gpu, u64 pages, u64 start, u64 count, u64 *dmas)
+{
+    (void)gpu;
+    if (test_page_dma_batch) {
+        for (u64 i = 0; i < count; i++)
+            dmas[i] = pages + (start + i) * 0x1000;
+        return 0;
+    }
+    if (!test_dma_on) {
+        fputs("unexpected kernel call: nv_rs_rmapi_os_page_dma_batch\n", stderr);
+        abort();
+    }
+    test_dma_bounced |= start + count > test_bounce_from;
+    for (u64 i = 0; i < count; i++)
+        dmas[i] = (start + i + 1) << 12;
+    return 0;
+}
+bool nv_rs_rmapi_os_pages_cpu_uncached(u64 pages) { (void)pages; return test_dma_on && !test_dma_bounced; }
+int nv_rs_ga10x_bar0_write_sysmem_ptes(void *pci, u64 at, const u64 *dmas, u64 flags, u32 count)
+{
+    (void)pci, (void)at, (void)dmas, (void)count;
+    if (!test_dma_on || test_pte_writes == 4)
+        abort();
+    test_pte_flags[test_pte_writes++] = flags;
+    return 0;
+}
+
 /* The waits of the code under test do not sleep; the clock counts them as if they had. */
 static u64 fixture_waited_ns;
 void fixture_clock_advance(u64 ns) { fixture_waited_ns += ns; }
 static u64 fixture_host_ns(void)
 {
     struct timespec now;
+    if (test_regs_on)
+        return test_clock_ns += 1000000;
     if (clock_gettime(CLOCK_MONOTONIC, &now))
         abort();
     return (u64)now.tv_sec * 1000000000 + (u64)now.tv_nsec;
@@ -278,6 +379,7 @@ void nv_rs_rmapi_kvfree(void *ptr) { free(ptr); }
 
 void nv_rs_acpi_invalidate_gpu(u32) {}
 void nv_rs_uvm_vid_area_ending(u32) {}
+void nv_rs_ga10x_error_ratelimited(void *, const uint8_t *, u64, u64, u64, u64) {}
 bool nv_rs_gsp_sleep_selftest(void) { return false; }
 void *nv_rs_uvm_dev_get(u32) { return NULL; }
 void nv_rs_uvm_write32(void *cpu, u32 offset, u32 value)
@@ -1075,7 +1177,6 @@ int nv_rs_runtime_request_gr_reset(void *pci)
     test_gr_reset_calls++;
     return test_gr_reset_rc;
 }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_sysmem_ptes, void *, u64, const u64 *, u64, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_ga10x_bar0_write_vram_ptes, void *, u64, u64, u64, u64, u32)
 /* Armed: a port without PCIe link registers. Every word reads 0, which the callers take as "not known". */
 static bool test_link_caps_armed = false;
@@ -1333,6 +1434,10 @@ int nv_rs_pci_bar1_wc_read64(void *pci, u64 rel_off, u64 *value)
 {
     if (bar1_read_rc)
         return bar1_read_rc;
+    if (test_regs_on && !gsp_regs_on) {
+        *value = 0;
+        return test_wc_read_rc;
+    }
     bar1_check("nv_rs_pci_bar1_wc_read64", pci, rel_off, 8);
     bar1_get(rel_off, value, 8);
     log_access('R', rel_off, (u32)*value);
@@ -1388,6 +1493,8 @@ int nv_rs_pci_bar1_wc_zero64_batch(void *pci, u64 rel_off, u32 count)
 }
 int nv_rs_pci_bar1_wc_fill32(void *pci, u64 rel_off, u32 value, u32 count)
 {
+    if (test_regs_on && !gsp_regs_on)
+        return 0;
     bar1_check("nv_rs_pci_bar1_wc_fill32", pci, rel_off, 4ull * count);
     for (u32 i = 0; i < count; i++)
         bar1_put(rel_off + 4ull * i, &value, 4);
@@ -1462,6 +1569,8 @@ int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
     (void)offset;
     (void)value;
     (void)count;
+    if (!pci && test_regs_on) // writes are dropped, as for single registers
+        return 0;
     if (pci || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_ga10x_bar0_fill32\n", stderr);
         abort();
@@ -1470,6 +1579,13 @@ int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
 }
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
+    if (!pci && test_regs_on && !gsp_regs_on) {
+        if (test_regs_fail && offset == test_regs_fail)
+            return -19; // -ENODEV
+        test_fb_flushes += offset == 0x10f800; // the ticket read starts the sysmembar from Hopper on
+        *value = test_reg_busy(offset) ? test_regs_word : 0;
+        return 0;
+    }
     if (gsp_regs_refuse(pci) || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
@@ -1500,6 +1616,14 @@ int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
         abort();
     if (gsp_regs_removed(pci))
         return -ENODEV;
+    if (test_regs_on && !gsp_regs_on) {
+        test_fb_flushes += offset == 0x70000 && value == 1;
+        test_l2_evicts += offset == 0xb80f00 && value == 1;
+        test_tlb_invalidates += offset == 0xb830b0 && (value >> 31);
+        if (offset == 0xb830b0)
+            test_tlb_word = value;
+        return 0;
+    }
     if (gsp_regs_on) {
         log_access('w', offset, value);
         /* The fixture's FB flush, L2 dirty flush, L2 system-memory invalidate and TLB invalidate finish at once. */
@@ -1569,22 +1693,12 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_note_kernel_status, u32, u32, u32)
 UNEXPECTED_KERNEL_CALL(bool, nv_rs_rmapi_dyn_bar1_is_live, u32)
 UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_drop_revoked_dmabuf_pins, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_rmapi_os_acquire_kms_pages, u64, u64, void **, u32 *, u32 *, u64 *)
-static _Thread_local bool test_page_dma_batch;
 void nv_rs_test_page_dma_batch(bool on) { test_page_dma_batch = on; }
-u32 nv_rs_rmapi_os_page_dma_batch(u32, u64 token, u64 start, u64 count, u64 *out)
-{
-    if (!test_page_dma_batch) {
-        fputs("unexpected kernel call: nv_rs_rmapi_os_page_dma_batch\n", stderr);
-        abort();
-    }
-    for (u64 i = 0; i < count; i++)
-        out[i] = token + (start + i) * 0x1000;
-    return 0;
-}
-/* The same contiguous addresses as the batch above, in one answer. */
+/* The addresses of the batch above, in one answer. */
 u32 nv_rs_rmapi_os_dma_single_seg(u32 gpu, u64 token, u64 start, u64 count, u64 *base)
 {
-    (void)count;
+    if (test_dma_on)
+        test_dma_bounced |= start + count > test_bounce_from;
     return nv_rs_rmapi_os_page_dma_batch(gpu, token, start, 1, base);
 }
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_page_dma_peek_batch, u32, u64, u64, u64, u64 *)

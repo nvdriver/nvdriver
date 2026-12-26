@@ -23304,7 +23304,7 @@ mod tests {
     fn uvm_bridge_returns_the_kind_for_the_mapping_gpu() {
         use crate::uvm_interface_ffi::{
             nv_rs_uvm_iface_dup_memory, nv_rs_uvm_iface_free_duped_handle,
-            nv_rs_uvm_iface_get_external_alloc_ptes,
+            nv_rs_uvm_iface_get_external_alloc_ptes_v2,
         };
         use core::ptr::null_mut;
 
@@ -23314,6 +23314,7 @@ mod tests {
         crate::rmapi_node::check_uvm_kinds(UvmFfiFixture::GPU_ID, 0xfe, Some(0x11), |client, handle| {
             let (mut duped, mut kind, mut pte) = (0, 0, 0u64);
             let (mut written, mut remaining) = (0, 0);
+            let mut l2_at_unmap = false;
             // SAFETY: every pointer is null, which these functions skip, or a live local of the size they write.
             unsafe {
                 assert_eq!(
@@ -23324,8 +23325,9 @@ mod tests {
                     status::OK.0
                 );
                 assert_eq!(
-                    nv_rs_uvm_iface_get_external_alloc_ptes(
+                    nv_rs_uvm_iface_get_external_alloc_ptes_v2(
                         vas, duped, 0, 0x1000, 0, 0, 0, 0x1000, &mut pte, 8, &mut written, &mut remaining,
+                        &mut l2_at_unmap,
                     ),
                     status::OK.0
                 );
@@ -23335,6 +23337,66 @@ mod tests {
             assert_eq!(kind, (pte >> 56) as u32, "the reply of dup_memory and the PTE");
             Some(kind as u8)
         });
+    }
+
+    /// The bridge hands out GPU-cached system-memory PTEs only after it evicted L2: a failed evict returns none.
+    #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
+    #[test]
+    fn uvm_bridge_evicts_l2_before_it_returns_gpu_cached_sysmem_ptes() {
+        use crate::ga10x_mem::test_regs::{evicts, set_stuck, with_regs};
+        use crate::uvm_interface_ffi::{
+            nv_rs_uvm_iface_dup_memory, nv_rs_uvm_iface_free_duped_handle,
+            nv_rs_uvm_iface_get_external_alloc_ptes_v2,
+        };
+        use core::ptr::null_mut;
+        unsafe extern "C" {
+            fn nv_rs_test_page_dma_batch(on: bool);
+        }
+        const GPU: u32 = UvmFfiFixture::GPU_ID;
+        const L2: u32 = nv_rs_core::gpu::ga10x_gsp::NV_VF_PRIV_L2_SYSMEM_INVALIDATE;
+
+        let fixture = UvmFfiFixture::new();
+        let rm_node = crate::rmapi_node::test_rmapi_node();
+        let (client, handle) = crate::rmapi_node::test_user_page(&rm_node, GPU);
+        let (vas, dev, _) = fixture.create_vas_with_parents(0x2000_0000, 0x2000_1000);
+        // SAFETY: sets a flag of this thread in the C test stubs.
+        unsafe { nv_rs_test_page_dma_batch(true) };
+        with_regs(|| {
+            crate::ga10x_gsp::with_test_enodev_transport(false, |gsp| { // preflight-allow: the test is gated above
+                crate::ga10x::with_test_control_gpu(GPU, gsp, || { // preflight-allow: the test is gated above
+                    let (mut duped, mut kind) = (0, 0);
+                    // SAFETY: every pointer is null, which this function skips, or a live local of the size it writes.
+                    let st = unsafe {
+                        nv_rs_uvm_iface_dup_memory(
+                            dev, client, handle, &mut duped, &mut kind, null_mut(), null_mut(), null_mut(),
+                            null_mut(), null_mut(), null_mut(), null_mut(),
+                        )
+                    };
+                    assert_eq!(st, status::OK.0);
+                    // caching type 1 is forced uncached, 2 forced cached
+                    for (caching, stuck, want) in
+                        [(2, L2, status::TIMEOUT.0), (1, L2, status::OK.0), (2, 0, status::OK.0)]
+                    {
+                        let (mut pte, mut written, mut remaining, mut l2_at_unmap) = (0u64, 0, 0, false);
+                        set_stuck(stuck);
+                        // SAFETY: every pointer is to a live local of the size the function writes.
+                        let st = unsafe {
+                            nv_rs_uvm_iface_get_external_alloc_ptes_v2(
+                                vas, duped, 0, 0x1000, caching, 0, 0, 0x1000, &mut pte, 8, &mut written,
+                                &mut remaining, &mut l2_at_unmap,
+                            )
+                        };
+                        let ok = u64::from(want == status::OK.0);
+                        assert_eq!((st, written, pte & 1), (want, ok, ok), "{caching} {stuck:#x}");
+                        assert_eq!(evicts(), u32::from(caching == 2), "{caching} {stuck:#x}");
+                    }
+                    // SAFETY: takes no pointers.
+                    assert_eq!(unsafe { nv_rs_uvm_iface_free_duped_handle(dev, duped) }, status::OK.0);
+                })
+            })
+        });
+        // SAFETY: as above.
+        unsafe { nv_rs_test_page_dma_batch(false) };
     }
 
     #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
