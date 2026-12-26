@@ -30391,12 +30391,18 @@ mod tests {
 
     /// The poll and the graphics interrupt of a GP102 both end in `service_interrupts`. An error of a
     /// PBDMA or a switch timeout that finds no room stays pending there, also after the end of a
-    /// recovery, and the worker is asked to poll again. With room it gets its Xid.
+    /// recovery, and the worker is asked to poll again. With room it gets its Xid. Both paths run here,
+    /// the graphics interrupt through its own thread.
     #[test]
     fn a_gp102_poll_keeps_a_pfifo_error_until_it_can_report_it() {
         const GPU: u32 = 0x0b00;
         let _lock = crate::rmapi_node::lock_test_engine_pool();
-        for (intr, xid, context) in [(1u32 << 29, 32, 0x300), (1 << 8, 8, 0x200)] {
+        for (intr, xid, context, thread) in [
+            (1u32 << 29, 32, 0x300, false),
+            (1 << 29, 32, 0x300, true),
+            (1 << 8, 8, 0x200, false),
+            (1 << 8, 8, 0x200, true),
+        ] {
             let mock = MockPraminGuard::install();
             mock.with(|m| m.fecs_golden_ok = true);
             let node = crate::rmapi_node::test_rmapi_node();
@@ -30420,23 +30426,26 @@ mod tests {
             });
             SCHEDULED_RC.take();
             POLL_REQUESTS.take();
+            let serve = || match thread {
+                true => crate::gp102_events::run_stall_thread_for_test(mock.pci(), GPU),
+                // SAFETY: the test holds the pool lock; no borrow of the pool is used again before it
+                // returns.
+                false => unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(GPU) },
+            };
             RC_RING_FULL.set(true);
-            // SAFETY: the test holds the pool lock; the borrows of the pool above are not used again
-            // before it returns.
-            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(GPU) };
+            serve();
             // SAFETY: as above.
             let engine = unsafe { (*crate::rmapi_node::test_engine_pool()).by_gpu_mut(GPU) }.unwrap();
             LIVE_PCI_IRQ.set(true);
             engine.arm_pgraph_irq_capturing(Some(&mut FatalFaultBatch::new(GPU)));
             LIVE_PCI_IRQ.set(false);
-            assert!(SCHEDULED_RC.take().is_empty(), "{xid}");
-            assert!(mock_writes_to(0x2100).is_empty(), "{xid}");
-            assert!(mock_writes_to(0x4_2108).is_empty(), "{xid}");
-            assert_eq!(POLL_REQUESTS.take(), [GPU, GPU], "{xid}");
-            assert_eq!(mock_writes_to(0x2a00).first(), Some(&1), "{xid}");
+            assert!(SCHEDULED_RC.take().is_empty(), "{xid} {thread}");
+            assert!(mock_writes_to(0x2100).is_empty(), "{xid} {thread}");
+            assert!(mock_writes_to(0x4_2108).is_empty(), "{xid} {thread}");
+            assert_eq!(POLL_REQUESTS.take(), [GPU, GPU], "{xid} {thread}");
+            assert_eq!(mock_writes_to(0x2a00).first(), Some(&1), "{xid} {thread}");
             RC_RING_FULL.set(false);
-            // SAFETY: as above.
-            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(GPU) };
+            serve();
             let queued: Vec<_> = SCHEDULED_RC.take().iter().map(|f| (f.0, f.1)).collect();
             assert_eq!(queued, [(context << 12, xid)]);
             let cleared = if xid == 32 {
@@ -30444,7 +30453,7 @@ mod tests {
             } else {
                 mock_writes_to(0x2100).iter().any(|&w| w & intr != 0)
             };
-            assert!(cleared && POLL_REQUESTS.take().is_empty(), "{xid}");
+            assert!(cleared && POLL_REQUESTS.take().is_empty(), "{xid} {thread}");
             crate::gp102_events::own_enables_for_test(mock.pci(), false);
             // SAFETY: as above.
             unsafe { (*crate::rmapi_node::test_engine_pool()).clear_test_engine() };
