@@ -127,6 +127,16 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/pmu_volt.rs` (`write_volt_policy_single_rail_entry`, comment `stock divergence SD-292`).
 - **Status**: Open.
 
+### SD-219 — GV100 no-raise startup PMU VOLT groups and `VOLT_LOAD` run only when `v100_power_balance=1`
+
+- **Stock**: 580.178.04 uploads `VOLT_DEVICE`, `VOLT_RAIL`, and `VOLT_POLICY` in `_nv060700rm` (`0x9d6cc7..0x9d6d61`) and issues `VOLT_LOAD` in `_nv060702rm` (`0x9d7259..0x9d727c`) without gating on a startup voltage raise.
+- **nvdriver**: Without a startup voltage raise, `runtime_pmu_volt_load_for_power` runs only when `v100_power_balance=1` (default off). Starts that raise voltage still load VOLT groups unconditionally.
+- **Why**: Keeps no-raise starts free of optional VOLT RPCs whose silence would hold the outstanding-request guard, block PMGR power reads, and floor clocks (`SD-186`) until a consumer opts in.
+- **Stock's likely reason**: guess: stock runs the PMU's VF/AVFS and power-balancing stack during PMU init and treats a VOLT init failure as fatal to GPU init.
+- **Suspect it when**: With `v100_power_balance=0` and no startup voltage raise, stage 27 step 1 is absent and `volt_groups_loaded` stays `None`.
+- **Code**: `src/nvidia/kernel/pmu_bringup.rs` (`runtime_pmu_volt_load_for_power`, comment `stock divergence SD-219`), `kernel-open/nvidia/gpu_owner.c` (`v100_power_balance`).
+- **Status**: Open.
+
 ### SD-54 — GV100 PMGR encoder admission and host routing state
 
 - **Stock**: The 580.178.04 `nv-kernel.o_binary` builds the I²C host group in `_nv060134rm` and `_nv015177rm` selects eligible slots for PMU upload. The SET callbacks `_nv015175rm` and `_nv015176rm` use configured OBJI2C routing, speed flags and registry overrides. `_nv000252rm` dispatches PWR_DEVICE table layouts v1, v2 and v3. The v2 parser `_nv013043rm` accepts additional row descriptors and sensor classes, including translated I²C types `0x30` and `0x4c`. `_nv051512rm` checks the effective PMU subclass capability. `_nv059375rm` resolves the INA3221 selector through the configured GPIO domains, including event `0x800` and dynamically installed routes.
@@ -2889,9 +2899,9 @@ a new entry starts at SD-26.
 
 - **Stock:** 580.178.04 answers `0x2080852e` with the cooler mask and `0x2080852f` with the speed that it asks the PMU
   for (`_nv057639rm` `0x463880`). On two Quadro GV100 NVML shows one fan at 27 to 45 %, 1,010 to 1,699 rpm.
-- **nvdriver:** answers `0x2080852e` with an empty mask and `0x2080852f` with NOT_SUPPORTED, as stock does for a board
-  without a fan. NVML and `nvidia-smi` show no fan. The register pair `0x200d8`/`0x200dc`, which gives the fan speed of
-  other chips here, is not read on GV100.
+- **nvdriver:** answers `0x2080852e` with OK and writes nothing for a 580 client, and `0x2080852f` with NOT_SUPPORTED,
+  as stock does for a board without a fan. NVML and `nvidia-smi` show no fan. The register pair `0x200d8`/`0x200dc`,
+  which gives the fan speed of other chips here, is not read on GV100.
 - **Why:** the pair is not the GV100 fan's. On both boards it stayed at `0x010000d8`/0, "active, 0 %", while stock
   turned the fan; a passive Tesla V100 holds the same words. No answer is better than a wrong speed, and the speed
   from the PMU is not wired yet.
@@ -2899,6 +2909,19 @@ a new entry starts at SD-26.
 - **Suspect it when:** `nvidia-smi` shows `N/A` as the fan speed of a Quadro GV100.
 - **Code:** `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`), comment `stock divergence SD-145`.
 - **Status:** open until the PMU's cooler status is published.
+
+### SD-232: the fan info reply of a Maxwell or Pascal clears the client's buffer
+
+- **Stock:** 580.178.04 never clears the buffer of `0x2080852e`. It writes the fields of the coolers in the ROM, or
+  nothing (`_nv057638rm` `0x463800`), on every chip.
+- **nvdriver:** on a Maxwell or Pascal it knows a fan by its PWM output only. It clears the 528 bytes, then sets the two
+  cooler masks and cooler type 3. Stock's reply can only hold type 1 or 2 (`_nv027003rm` `0x4629da`, `0x4629df`). Byte
+  0, the index bytes and the cooler's fields, which stock writes for a cooler, stay zero.
+- **Why:** what stock's fan object holds on these chips is not established, and zeros are better than guessed fields.
+- **Stock's likely reason:** not applicable: it has read the board's cooler table.
+- **Suspect it when:** a client that does not send zeros gets other bytes than from stock outside the known fields, or
+  any client reads cooler type 3 or zero fields for a Maxwell or Pascal fan.
+- **Code:** `src/nvidia/src/rmapi/nvml_ctrl.rs` (`fan_cooler_get_info_with_pmu`). **Status:** open.
 
 ### SD-94 — Fan Policy ROM inspection preflights the last token and entire table
 
