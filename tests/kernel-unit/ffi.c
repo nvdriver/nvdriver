@@ -311,7 +311,11 @@ u64 fixture_ga10x_error_code(void)
     return ga10x_error_code;
 }
 bool nv_rs_ga10x_gsp_enabled(void) { return true; }
-bool nv_rs_ga10x_events_enabled(void) { return false; }
+/* While set, GA10x events are on and the hard interrupt's register accesses go to this model of a test. */
+typedef int (*fixture_irq_regs_fn)(void *pci, u64 offset, u32 *value, bool write);
+static fixture_irq_regs_fn irq_regs;
+void fixture_irq_regs(fixture_irq_regs_fn model) { irq_regs = model; }
+bool nv_rs_ga10x_events_enabled(void) { return irq_regs != NULL; }
 bool nv_rs_uvm_kchan_enabled(void) { return false; }
 static pthread_mutex_t uvm_kchan_lock[8] = {
     PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER, PTHREAD_MUTEX_INITIALIZER,
@@ -1173,8 +1177,19 @@ int nv_rs_irq_prepare(void *pci, u32 allowed, u32 max_vectors, const struct nv_r
         *out = &fixture_gp102_irq_sentinel;
     return fixture_gp102_irq_prepare_rc;
 }
+/* The interrupt as a test with a model (`irq_regs`) binds and arms it; the test is the interrupt. */
+struct fixture_irq_ops { int (*mask)(void *); int (*unmask)(void *); u32 (*top)(void *, u32); void (*thread)(void *, u32); };
+static const struct fixture_irq_ops *irq_ops;
+static void *irq_ctx;
+int nv_rs_irq_bind(void *irq, const struct nv_rs_irq_ops *ops, void *ctx)
+{ (void)irq; if (!irq_regs) abort(); irq_ops = (const void *)ops; irq_ctx = ctx; return 0; }
+int nv_rs_irq_quiesce(void *irq) { (void)irq; if (!irq_regs) abort(); return irq_ops->mask(irq_ctx); }
+u32 fixture_irq_top(void) { return irq_ops->top(irq_ctx, 0); }
+void fixture_irq_thread(void) { irq_ops->thread(irq_ctx, 0); }
 int nv_rs_irq_arm(void *irq)
 {
+    if (irq_regs)
+        return irq_ops->unmask(irq_ctx);
     if (!fixture_gp102_irq_on) {
         fputs("unexpected kernel call: nv_rs_irq_arm\n", stderr);
         abort();
@@ -1190,7 +1205,6 @@ int nv_rs_irq_arm(void *irq)
     }
     return 0;
 }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
 int nv_rs_irq_close(void *irq)
 {
     if (!fixture_gp102_irq_on) {
@@ -1217,7 +1231,6 @@ int nv_rs_irq_close_lost(void *irq)
     fixture_gp102_irq_closes_lost++;
     return fixture_gp102_irq_close_rc;
 }
-UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_quiesce, void *)
 UNEXPECTED_KERNEL_CALL(u64, nv_rs_os_cpu_clock, u32)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_map, void *, u64, u64)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_pci_bar1_read32, void *, u64, u32 *)
@@ -1470,6 +1483,8 @@ int nv_rs_ga10x_bar0_fill32(void *pci, u64 offset, u32 value, u32 count)
 }
 int nv_rs_pci_read32_irq(void *pci, u64 offset, u32 *value)
 {
+    if (irq_regs)
+        return irq_regs(pci, offset, value, false);
     if (gsp_regs_refuse(pci) || !gsp_regs_on) {
         fputs("unexpected kernel call: nv_rs_pci_read32_irq\n", stderr);
         abort();
@@ -1496,6 +1511,8 @@ void nv_rs_pci_mmu_invalidate_unlock(void *pci)
 }
 int nv_rs_pci_write32_irq(void *pci, u64 offset, u32 value)
 {
+    if (irq_regs)
+        return irq_regs(pci, offset, &value, true);
     if (gsp_regs_refuse(pci))
         abort();
     if (gsp_regs_removed(pci))
