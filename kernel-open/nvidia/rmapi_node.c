@@ -13046,14 +13046,18 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
              * benign libnvcuvid.so.620 teardown bug passing ATTACH_IDS instead of DETACH_IDS (0x216).
              * 0x2080012f (NV2080_CTRL_CMD_GPU_QUERY_ECC_STATUS) and 0x20808546
              * (NV2080_CTRL_CMD_THERMAL_EVENT_TEMP) returning 0x56 (NV_ERR_NOT_SUPPORTED) are
-             * expected on non-ECC / VBIOS-subset SKUs, so suppress their routine dmesg chatter. */
+             * expected on non-ECC / VBIOS-subset SKUs, so suppress their routine dmesg chatter.
+             * The same holds for what every NVML poll asks of a GPU without MIG (classes 0xc639 and
+             * 0xc640) or without these power and fan interfaces (0x2080a61d, 0x2080852f). */
             if (st != 0 && request.command == 0x2b &&
-                !(id == 0x83deu && st == 0x19u))
+                !(id == 0x83deu && st == 0x19u) &&
+                !((id == 0xc639u || id == 0xc640u) && st == 0x56u))
                 pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_ALLOC class=0x%x status=0x%x\n", current->comm, current->pid, id, st);
             else if (st != 0 && request.command == 0x2a && id != 0x2080182a && id != 0x00de0001 &&
                      id != 0x2080a637 && id != 0x20808165 &&
                      !(id == 0x00000215u && st == 0x1fu && *(u32 *)(top + 24) == 128u) &&
-                     !((id == 0x2080012fu || id == 0x20808546u) && st == 0x56u) &&
+                     !((id == 0x2080012fu || id == 0x20808546u || id == 0x2080a61du ||
+                        id == 0x2080852fu) && st == 0x56u) &&
                      !((id == 0x90960101u || id == 0x90960102u ||
                         id == 0x90960104u || id == 0x90960105u) && st == 0x80u))
                 pr_info_ratelimited("nvidia_rs: rt %s[%d] RM_CONTROL cmd=0x%x status=0x%x size=%u\n", current->comm, current->pid,
