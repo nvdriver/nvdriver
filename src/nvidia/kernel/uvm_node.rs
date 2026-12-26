@@ -5623,6 +5623,93 @@ impl Backend for KernelUvmBackend {
                 .is_some_and(|g| tree.direct_bar1_peers.contains(&(mem_gpu_id, g)));
             #[cfg(not(nv_rs_edu_guest))]
             let mut retained_direct_bar1: Option<u64> = None;
+            #[cfg(not(nv_rs_edu_guest))]
+            let mut use_direct_bar1 = false;
+            #[cfg(not(nv_rs_edu_guest))]
+            let is_ga10x_pair = is_peer_vram
+                && (crate::gsp_route::ga10x_gpu(tree.gpu_id)
+                    || crate::gsp_route::ga10x_gpu(mem_gpu_id));
+            #[cfg(not(nv_rs_edu_guest))]
+            if is_peer_vram && !is_ga10x_pair {
+                let has_nvlink = unsafe {
+                    rmapi_node::nvlink_link_count(tree.gpu_id, mem_gpu_id) > 0
+                        && rmapi_node::nvlink_link_count(mem_gpu_id, tree.gpu_id) > 0
+                };
+                let had_direct_slot =
+                    unsafe { rmapi_node::has_direct_bar1_slot(tree.gpu_id, mem_gpu_id) };
+                let direct_required = !has_nvlink
+                    && (rmapi_node::lacks_p2p_mailbox(tree.gpu_id)
+                        || rmapi_node::lacks_p2p_mailbox(mem_gpu_id)
+                        || unsafe { rmapi_node::has_translating_iommu(tree.gpu_id) }
+                        || unsafe { rmapi_node::has_translating_iommu(mem_gpu_id) }
+                        || had_direct_slot);
+                let mailbox_already_active = !has_nvlink
+                    && !had_direct_slot
+                    && unsafe { rmapi_node::p2p_peer_ids(tree.gpu_id, mem_gpu_id).is_some() };
+                let direct_preferred = !has_nvlink
+                    && !mailbox_already_active
+                    && (direct_required
+                        || unsafe { rmapi_node::pcie_direct_bar1_allowed(tree.gpu_id, mem_gpu_id) });
+                if direct_preferred {
+                    // Decide direct vs mailbox once for the entire range before retaining any slot.
+                    let bar1_limit = rmapi_node::bar1_identity_bytes(mem_gpu_id);
+                    let mut all_fit_direct = true;
+                    let mut first_seg: Option<(u64, u64)> = None;
+                    let fit_check = unsafe {
+                        rmapi_node::visit_video_range(
+                            memory.client,
+                            memory.object,
+                            offset,
+                            length,
+                            |cur, seg_phys, seg_len| {
+                                if (cur & (PAGE_4K - 1)) != 0
+                                    || (seg_phys & (PAGE_4K - 1)) != 0
+                                    || (seg_len & (PAGE_4K - 1)) != 0
+                                {
+                                    return Err(status::INVALID_ARGUMENT);
+                                }
+                                if first_seg.is_none() {
+                                    first_seg = Some((seg_phys, seg_len));
+                                }
+                                if !seg_phys.checked_add(seg_len).is_some_and(|e| e <= bar1_limit) {
+                                    all_fit_direct = false;
+                                }
+                                Ok(())
+                            },
+                        )
+                    };
+                    if let Err(st) = fit_check {
+                        return Ok(st);
+                    }
+                    if all_fit_direct {
+                        if peer_already_held {
+                            use_direct_bar1 = true;
+                        } else if !tree.direct_bar1_peers.iter().any(|p| p.0 == 0) {
+                            if direct_required {
+                                return Ok(status::INSUFFICIENT_RESOURCES);
+                            }
+                        } else if let Some((first_phys, first_len)) = first_seg {
+                            if let Some((_, slot_gen)) = unsafe {
+                                rmapi_node::retain_direct_peer_bar1_bus(
+                                    tree.gpu_id,
+                                    mem_gpu_id,
+                                    first_phys,
+                                    first_len,
+                                )
+                            } {
+                                retained_direct_bar1 = Some(slot_gen);
+                                use_direct_bar1 = true;
+                            } else if direct_required {
+                                return Ok(status::NOT_SUPPORTED);
+                            }
+                        } else {
+                            use_direct_bar1 = true;
+                        }
+                    } else if direct_required {
+                        return Ok(status::NOT_SUPPORTED);
+                    }
+                }
+            }
             // Preflight all segments before writing any PTE: reject unaligned segments and
             // resolve non-BAR1 peer-ID eligibility up front so a failing later segment cannot
             // leave an earlier BAR1/P2P prefix mapped on this GPU. The tables left in the windows of all segments go
@@ -5644,51 +5731,8 @@ impl Backend for KernelUvmBackend {
                         if is_peer_vram && peer_id.is_none() {
                             #[cfg(not(nv_rs_edu_guest))]
                             {
-                                let has_nvlink =
-                                    rmapi_node::nvlink_link_count(tree.gpu_id, mem_gpu_id) > 0
-                                        && rmapi_node::nvlink_link_count(mem_gpu_id, tree.gpu_id)
-                                            > 0;
-                                let has_direct_slot =
-                                    rmapi_node::has_direct_bar1_slot(tree.gpu_id, mem_gpu_id);
-                                let direct_required = !has_nvlink
-                                    && (rmapi_node::lacks_p2p_mailbox(tree.gpu_id)
-                                        || rmapi_node::lacks_p2p_mailbox(mem_gpu_id)
-                                        || rmapi_node::has_translating_iommu(tree.gpu_id)
-                                        || rmapi_node::has_translating_iommu(mem_gpu_id)
-                                        || has_direct_slot);
-                                let mailbox_already_active = !has_nvlink
-                                    && !has_direct_slot
-                                    && rmapi_node::p2p_peer_ids(tree.gpu_id, mem_gpu_id).is_some();
-                                let try_direct = !has_nvlink
-                                    && !mailbox_already_active
-                                    && (direct_required
-                                        || rmapi_node::pcie_direct_bar1_allowed(
-                                            tree.gpu_id,
-                                            mem_gpu_id,
-                                        ));
-                                if !crate::gsp_route::ga10x_gpu(tree.gpu_id)
-                                    && !crate::gsp_route::ga10x_gpu(mem_gpu_id)
-                                    && try_direct
-                                {
-                                    if !peer_already_held && retained_direct_bar1.is_none() {
-                                        if !tree.direct_bar1_peers.iter().any(|p| p.0 == 0) {
-                                            if direct_required {
-                                                return Err(status::INSUFFICIENT_RESOURCES);
-                                            }
-                                        } else if let Some((_, slot_gen)) =
-                                            rmapi_node::retain_direct_peer_bar1_bus(
-                                                tree.gpu_id,
-                                                mem_gpu_id,
-                                                seg_phys,
-                                                seg_len,
-                                            )
-                                        {
-                                            retained_direct_bar1 = Some(slot_gen);
-                                            return Ok(());
-                                        } else if direct_required {
-                                            return Err(status::NOT_SUPPORTED);
-                                        }
-                                    } else if rmapi_node::lookup_direct_peer_bar1_bus(
+                                if use_direct_bar1 {
+                                    if rmapi_node::lookup_direct_peer_bar1_bus(
                                         tree.gpu_id,
                                         mem_gpu_id,
                                         seg_phys,
@@ -5697,20 +5741,10 @@ impl Backend for KernelUvmBackend {
                                     .is_some()
                                     {
                                         return Ok(());
-                                    } else if direct_required {
-                                        return Err(status::NOT_SUPPORTED);
-                                    } else if let Some(slot_gen) = retained_direct_bar1.take() {
-                                        rmapi_node::teardown_p2p_mailbox_pair_gen_unlocked(
-                                            tree.gpu_id,
-                                            mem_gpu_id,
-                                            slot_gen,
-                                        );
                                     }
+                                    return Err(status::NOT_SUPPORTED);
                                 }
-                                if !mailbox_already_active
-                                    && (crate::gsp_route::ga10x_gpu(tree.gpu_id)
-                                        || crate::gsp_route::ga10x_gpu(mem_gpu_id)
-                                        || try_direct)
+                                if is_ga10x_pair
                                     && crate::gsp_route::ga10x_peer_bar1(
                                         tree.gpu_id,
                                         mem_gpu_id,
@@ -5720,9 +5754,6 @@ impl Backend for KernelUvmBackend {
                                     .is_some()
                                 {
                                     return Ok(());
-                                }
-                                if direct_required {
-                                    return Err(status::NOT_SUPPORTED);
                                 }
                             }
                             if rmapi_node::lacks_p2p_mailbox(tree.gpu_id)
@@ -5786,13 +5817,23 @@ impl Backend for KernelUvmBackend {
                         // a peer pair with a GA10x GPU: the owner's video memory through its BAR1 window,
                         // system-memory PTEs (uncached, no atomics): a PCIe write to the peer's BAR; no mailbox
                         #[cfg(not(nv_rs_edu_guest))]
-                        if is_peer_vram && peer_id.is_none() {
-                            if let Some(bus) = crate::gsp_route::ga10x_peer_bar1(
-                                tree.gpu_id,
-                                mem_gpu_id,
-                                seg_phys,
-                                seg_len,
-                            ) {
+                        if is_peer_vram && (use_direct_bar1 || (is_ga10x_pair && peer_id.is_none())) {
+                            let bus = if use_direct_bar1 {
+                                rmapi_node::lookup_direct_peer_bar1_bus(
+                                    tree.gpu_id,
+                                    mem_gpu_id,
+                                    seg_phys,
+                                    seg_len,
+                                )
+                            } else {
+                                crate::gsp_route::ga10x_peer_bar1(
+                                    tree.gpu_id,
+                                    mem_gpu_id,
+                                    seg_phys,
+                                    seg_len,
+                                )
+                            };
+                            if let Some(bus) = bus {
                                 match map_peer_bar1(tree, base + cur, bus, seg_len, prot) {
                                     Ok(()) => {
                                         mapped_bytes = mapped_bytes.saturating_add(seg_len);
