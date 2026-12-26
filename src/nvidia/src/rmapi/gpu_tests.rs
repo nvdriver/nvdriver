@@ -17302,15 +17302,37 @@ fn nvlink_caps_and_status_without_kernel_nvlink_on_pre_gsp_chips() {
         assert!(status.iter().all(|&b| b == 0), "boot0 {boot0:#x}");
     }
 
-    // GV100 keeps its KernelNvlink child: the existing reply (6-link mask 0x3f) is unchanged.
-    let (st, caps) = subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_CAPS, std::vec![0; 48]);
-    assert_eq!(st, 0);
-    assert_eq!(word(&caps, 0x00), 0x111f);
-    assert_eq!(word(&caps, 0x0c), 0x3f);
     let (st, status) =
         subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_STATUS, std::vec![0; 13344]);
     assert_eq!(st, 0);
     assert_eq!(word(&status, 0x00), 0x3f);
+}
+
+#[test]
+fn gv100_nvlink_caps_do_not_invent_links_without_discovery() {
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db1_10de);
+    sub.facts().gv100_nvlink_caps = Some(Default::default());
+    let mut caps = std::vec![0xa5; crate::gpu::nvlink::CAPS_PARAMS_BYTES];
+    assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
+    assert_eq!(&caps[..8], &[0xa5; 8]);
+    assert!(caps[8..].iter().all(|&byte| byte == 0));
+
+    sub.facts().gv100_nvlink_caps = Some(crate::gpu::nvlink_gv100::Gv100NvlinkCaps {
+        discovered: 0xf,
+        enabled: 0,
+        bridge_sensable: 0x3,
+        bridged: 0x1,
+    });
+    assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
+    assert_eq!((word(&caps, 8), word(&caps, 12)), (0xf, 0));
+    assert_eq!([0x10, 0x20].map(|at| word(&caps, at)), [1, 1]);
+    assert_eq!(crate::le::idx::u64(&caps, 0x18), 0xf);
+    assert_eq!(crate::le::idx::u64(&caps, 0x28), 0);
+    assert_eq!(&caps[2..4], &[0xa5, 0xa5]);
+    assert_eq!(caps[0] & 0xc0, 0xc0);
+    sub.facts().gv100_nvlink_caps = None;
+    assert_eq!(sub.control(CMD_NVLINK_CAPS, &mut caps), status::OK.0);
+    assert!(caps.iter().all(|&byte| byte == 0));
 }
 
 /// `subdeviceCtrlCmdNvlinkGetLocalDeviceInfo_IMPL` (620.85.02 `kernel_nvlinkapi.c:475-523`): the GPU's PCI
@@ -19369,6 +19391,60 @@ fn utilisation_samples_come_from_the_log_of_the_live_telemetry() {
     // A GPU using GSP-RM does not answer from this ring.
     let mut gsp = Gp100Subdevice::with_chip(0x1720_00a1, 0x2204_10de);
     assert_eq!(gsp.control(CMD, &mut std::vec![0; 55888]), 0x56);
+}
+
+#[test]
+fn gv100_board_power_samples_answer_an_empty_ring_before_the_first_reading() {
+    use crate::le::idx;
+    use crate::rmapi::ctrl_ext4::CMD_PMGR_A60B;
+
+    let mut sub = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    // All three stock GV100 captures return unsigned-milliwatt samples via this
+    // 1,928-byte control. An initialized but empty ring leaves the first word.
+    let mut reply = std::vec![0xa5; 1928];
+    assert_eq!(sub.control(CMD_PMGR_A60B, &mut reply), status::OK.0);
+    assert_eq!(word(&reply, 0), 0xa5a5_a5a5);
+    assert!(reply[4..].iter().all(|&byte| byte == 0));
+
+    // The 04 stock capture reported 41,760 mW idle and 71,404 mW under load.
+    // The record timestamps are synthetic.
+    let log = sub.node.gpus.power_log_mut(sub.gpu_id).unwrap();
+    log.note(0x7_1000_0000, 41_760);
+    log.note(0x7_2000_0000, 71_404);
+    assert_eq!(sub.control(CMD_PMGR_A60B, &mut reply), status::OK.0);
+    assert_eq!(word(&reply, 4), 32);
+    assert_eq!(
+        (idx::u64(&reply, 8), word(&reply, 16), word(&reply, 20)),
+        (0x7_1000_0000, 1, 41_760)
+    );
+    assert_eq!(
+        (idx::u64(&reply, 24), word(&reply, 32), word(&reply, 36)),
+        (0x7_2000_0000, 1, 71_404)
+    );
+    assert!(reply[40..].iter().all(|&byte| byte == 0));
+
+    let log = sub.node.gpus.power_log_mut(sub.gpu_id).unwrap();
+    log.clear();
+    for i in 1..=121 {
+        log.note(0x8_0000_0000 + u64::from(i), 41_760 + i);
+    }
+    assert_eq!(sub.control(CMD_PMGR_A60B, &mut reply), status::OK.0);
+    assert_eq!(
+        (word(&reply, 4), word(&reply, 20), word(&reply, 36)),
+        (16, 41_881, 41_762)
+    );
+    // RM_CONTROL enforces the fixed method size before the ring encoder.
+    let mut short = std::vec![0; 1920];
+    assert_eq!(
+        sub.control(CMD_PMGR_A60B, &mut short),
+        status::INVALID_ARGUMENT.0
+    );
+
+    let mut pascal = Gp100Subdevice::new();
+    assert_eq!(
+        pascal.control(CMD_PMGR_A60B, &mut reply),
+        status::NOT_SUPPORTED.0
+    );
 }
 
 /// Expected replies: stock 580.178.04 `_nv057612rm` executed offline on GM107, GP102 and GV100: status 0x56
@@ -37351,14 +37427,6 @@ fn tu102_nvlink_caps_and_status_match_stock_without_a_bridge() {
     complete_nvlink_status(&tu104, 0xb300, &mut other);
     assert!(other.iter().all(|&b| b == 0));
 
-    // GV100 keeps its six NVLink 2.0 links.
-    let (st, caps) = subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_CAPS, std::vec![0; 48]);
-    assert_eq!(st, 0);
-    assert_eq!(
-        [word(&caps, 0x00), word(&caps, 0x04)],
-        [0x111f, 0x0202_0202]
-    );
-    assert_eq!(word(&caps, 0x0c), 0x3f);
     let (st, status) =
         subdevice_control_on(0x1400_00a1, 0x1db5, CMD_NVLINK_STATUS, std::vec![0; 13344]);
     assert_eq!(st, 0);

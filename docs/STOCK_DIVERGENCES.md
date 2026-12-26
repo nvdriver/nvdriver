@@ -107,6 +107,26 @@ a new entry starts at SD-26.
 - **Code**: `src/nvidia/src/gpu/gv100_pmu_tables.rs` (`volt_rail_equations`, comment `stock divergence SD-214`), `src/nvidia/src/gpu/pmu_volt.rs` (`VoltRailEquations::NONE`).
 - **Status**: Open.
 
+### SD-215 — GV100 `VOLT_DEVICE` PWM limits are clamped to 650–1,050 mV instead of stock's 300–1,300 mV
+
+- **Stock**: 580.178.04 `_nv060674rm` (`0x9cfe55..0x9cfe68`) writes `voltageMinuV = 300,000` and `voltageMaxuV = 1,300,000` in the `VOLT_DEVICE` (`0x0e/0x00` class `0x13`) row (observed in recorded starts on Quadro GV100 and V100 PCIe). PMU `voltDeviceRoundVoltage` (`0x22783`, `0x227ce..0x227e6`) clamps rounded voltages into `[voltageMinuV, voltageMaxuV]`.
+- **nvdriver**: Writes `650,000` and `1,050,000` (`MIN_SAFE_VOLT_UV..MAX_SAFE_VOLT_UV`) while keeping the hardware PWM base and offset scale (`300 mV` / `1,000 mV`).
+- **Why**: Keeps a hard floor and ceiling on the PWM rail inside the PMU even if a limit calculation underflows or requests a higher voltage.
+- **Stock's likely reason**: Guess: stock exposes the full hardware PWM range so lower idle V/F points and higher boost bins round inside the device range without clamping.
+- **Suspect it when**: V/F points computed by `PERF LOAD` below 650 mV round up to 650 mV (producing equal voltages on adjacent low-clock points), or a voltage above 1,050 mV is clamped.
+- **Code**: `src/nvidia/src/gpu/pmu_volt.rs` (`write_volt_device_pwm_entry`, comment `stock divergence SD-215`).
+- **Status**: Open.
+
+### SD-292 — GV100 `VOLT_POLICY` sends single-rail type 1 instead of stock's multi-step type 4
+
+- **Stock**: 580.178.04 `_nv060722rm` (`0x9d5400..0x9d5460`) builds `VOLT_POLICY` (`0x0e/0x00` class `0x14`) as type `4` (`VOLT_POLICY_TYPE_SINGLE_RAIL_MULTI_STEP`, PMU `0x25f70..0x25f92`), with `interSwitchDelayus = 200` and `rampUpStepSizeuV = 50,000` (observed on Quadro GV100 and V100 PCIe).
+- **nvdriver**: Sends type `1` (`VOLT_POLICY_TYPE_SINGLE_RAIL`, `_nv060721rm` `0x9d4bb0`, PMU `0x25f37`) with `railIdx = 0`.
+- **Why**: The driver already steps the rail in increments of at most 25 mV (`next_volt_step_uv`) with settle waits between RPCs.
+- **Stock's likely reason**: Guess: stock delegates multi-step voltage ramps to the PMU policy in a single `VOLT_SET_VOLTAGE` RPC.
+- **Suspect it when**: A single `VOLT_SET_VOLTAGE` jump larger than 50 mV is issued without host-side stepping, or a PMU consumer inspects `VOLT_POLICY` type `4` ramp fields (none observed after `PMGR LOAD`).
+- **Code**: `src/nvidia/src/gpu/pmu_volt.rs` (`write_volt_policy_single_rail_entry`, comment `stock divergence SD-292`).
+- **Status**: Open.
+
 ### SD-54 — GV100 PMGR encoder admission and host routing state
 
 - **Stock**: The 580.178.04 `nv-kernel.o_binary` builds the I²C host group in `_nv060134rm` and `_nv015177rm` selects eligible slots for PMU upload. The SET callbacks `_nv015175rm` and `_nv015176rm` use configured OBJI2C routing, speed flags and registry overrides. `_nv000252rm` dispatches PWR_DEVICE table layouts v1, v2 and v3. The v2 parser `_nv013043rm` accepts additional row descriptors and sensor classes, including translated I²C types `0x30` and `0x4c`. `_nv051512rm` checks the effective PMU subclass capability. `_nv059375rm` resolves the INA3221 selector through the configured GPIO domains, including event `0x800` and dynamically installed routes.
@@ -182,6 +202,19 @@ a new entry starts at SD-26.
   display was not tested.
 - **Code:** `src/nvidia/src/gpu/hbm_clock.rs` (`pause_gv100_runlists`), `src/nvidia/kernel/pmu_bringup.rs`
   (`restore_hbm_pfifo_sched`). **Status:** open.
+
+### SD-322: GV100 fault handling requests preemption with graphics last
+
+- **Stock:** 580.178.04 uses `0x2630` in `_nv028277rm` at `0x54e698` and `0x2638` in
+  `_nv028063rm` at `0x5438c3`. These sites establish the individual operations only.
+- **nvdriver:** After pausing scheduling, request preemption in descending runlist order.
+  Later ticks retry failed writes and preempt newly paused lists. A successful write
+  does not establish that the engine is idle.
+- **Why:** The helper must work when the PMU cannot respond.
+- **Stock's likely reason:** Unknown. The two sites do not establish stock's fault policy.
+- **Suspect it when:** Graphics stays busy after a fault despite scheduling being disabled.
+- **Code:** `src/nvidia/src/gpu/fault_stop.rs` (`stop_runlists`).
+- **Status:** Open. Tested with simulated registers only.
 
 ### SD-74 — GV100 class 0x28 polling membership comes from the ROM
 
@@ -1701,6 +1734,16 @@ a new entry starts at SD-26.
 - **Status:** open. Not measured: nvdriver's power beside stock's at the same clocks, nvdriver's power with two GV100s
   open, and a V100 PCIe or SXM2 on stock.
 
+### SD-235: GV100 NVLink queries read direct bridge sense inputs and the VBIOS disable mask
+
+- **Stock:** `_nv047699rm` (`0x7dbba5`) removes both VBIOS and registry masks from the discovered links. `_nv030091rm` (`0x9e7ff1`) selects the GPIO backend. A failed sense read stops the sweep with earlier results intact. The `0xcd` input applies separately, then `0xc3` and `0xc4` apply to the enabled mask together (`_nv041969rm` and `_nv041968rm`).
+- **nvdriver:** no registry strip mask. A bridge sense pin with a nonzero input mux is treated as a failed read. Direct input reads use bit 14, including for a successful all-ones word. A failed read or PRI fault during GPIO lookup or sampling stops the sweep before committing the current group. An absent pin still permits the group to commit. Unreadable discovery returns zeroed capabilities and masks.
+- **Why:** the other GPIO input backends and the stock registry override are not implemented for these queries.
+- **Stock's likely reason:** guess: other board layouts and administrator overrides can change which links should be enabled.
+- **Suspect it when:** a bridge plugged into a board with a non-direct sense input, or a link disabled by a stock registry setting, gives a different NVLink capability.
+- **Code:** `read_gv100_nvlink_caps` in `src/nvidia/src/rmapi/nvml_ctrl.rs` (both comments name SD-235).
+- **Status:** open.
+
 ## Channel preemption
 
 ### SD-96: a GV100 group preempt waits 100 ms by default, not 4 s
@@ -2950,10 +2993,11 @@ a new entry starts at SD-26.
   control is confirmed, and keeps the last answer. A failed query replaces it. It is the last thing that a tick does,
   after the clock is set and the readings are published: a query without an answer holds the worker once, for the
   default RM timeout or until 4 s after the start of the tick, whichever ends first. A GR reset or an HSHUB update waits
-  only 5 s for the worker. With 2 s or less left until then, the tick skips the query and keeps the last answer. While
-  any PMU request that timed out has no answer, also one for the voltage or the power, queries are refused with 0x63:
-  they would fill the queue in about 14 s, and then each one would hold the worker. No query goes to a halted PMU, after
-  the fan close, or to a board without a fan session.
+  only 5 s for the worker. With 2 s or less left until then, the tick skips the query and keeps the last answer. After
+  2 s without a new answer the last one is dropped, in hwmon and in the RM node. While any PMU request that timed out
+  has no answer, also one for the voltage or the power, queries are refused with 0x63: they would fill the queue in
+  about 14 s, and then each one would hold the worker. No query goes to a halted PMU, after the fan close, or to a board
+  without a fan session.
 - **Stricter than stock:** a reply that is not complete and clean gives no speed (SD-28); stock takes the row if the
   status is 0. A row whose type is not the one that was set gives none either; stock copies the type byte unchecked
   (`0x464a0a`). A reply with a bad checksum or unexpected message number gives back the queue slot but keeps the fan
@@ -2991,6 +3035,16 @@ a new entry starts at SD-26.
 - **Suspect it when:** `nvidia-smi -q -d CLOCK` shows one clock sample and a duration of 0.00 sec, or "Not Found".
 - **Code:** `src/nvidia/src/rmapi/clock_log.rs` (`ClockLog`, comment `stock divergence SD-168`),
   `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`).
+- **Status:** open.
+
+### SD-282: GV100 board-power samples come from the runtime worker
+
+- **Stock:** 580.178.04 returns `0x2080a60b` from a 120-record PMU ring (`_nv058571rm` at `0x94e630`, `_nv052318rm`, `_nv052317rm`). Each record has a PTIMER timestamp, a validity word and power in milliwatts. The Falcon power policy code writes it after an evaluation.
+- **nvdriver:** records the valid board-power measurements of the GV100 runtime tick using its existing PTIMER reading. It leaves an empty ring before a usable reading. The driver adds no reading if board power or PTIMER could not be read.
+- **Why:** we do not send PMGR LOAD (SD-213), so stock's PMU ring is not populated. The available data is the board-power reading used in our telemetry.
+- **Stock's likely reason:** guess: recording each firmware evaluation keeps the times and the power-policy samples together.
+- **Suspect it when:** the sample rate differs from stock or a card with no valid measurement returns an empty history.
+- **Code:** `src/nvidia/src/rmapi/power_log.rs`, stock divergence SD-282.
 - **Status:** open.
 
 ### SD-254: Maxwell, Pascal and GV100 report utilisation readings from the runtime worker
