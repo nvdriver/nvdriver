@@ -473,6 +473,25 @@ a new entry starts at SD-26.
 
 ---
 
+### SD-273: the memory clock of a GP104 changes without stock's display steps, also while a monitor is lit
+
+- **Stock:** 580.178.04 puts display steps around the part of each PMU script in which memory is stopped
+  (`_nv056276rm` before, `_nv056274rm` after). With a lit head it asks the display hub for permission
+  (`_nv038790rm`: `0x62522c + head * 0x800`, then `0x625008` bit 1), lets the script wait for the answer (signal
+  `0x200`), and writes `0x62c000 = 0x0f0f0000`; some options wait for a vertical blank instead (`_nv056271rm`). After
+  the stop it writes `0x62c000 = 0x0f0f0f00`. Without a lit head (mmiotrace of a GTX 1070, `10de:1b81`) only the last
+  write is left, and stock stores the line counters `0x62c040` and `0x616340` before the stop.
+- **nvdriver:** sends the captured scripts without any of these steps, whether or not a head is lit.
+- **Why:** they were captured without a lit head, and no trouble was seen with one: a GTX 1070 with 1280x1024 at 60 Hz
+  over DisplayPort went from P8 to P0 and back 8 times, and no head reported an underflow (`0x616308` bit 4). That is
+  weak evidence for other monitors: the bit was never seen set, and this mode reads only about 0.4 GB/s.
+- **Stock's likely reason:** Guess: the display reads its picture from the memory that is stopped, and lives on its
+  buffer meanwhile. A mode with a higher pixel rate empties that buffer sooner.
+- **Suspect it when:** the picture flickers, jumps or goes black for a moment when a program starts or ends on the GPU,
+  most likely with a high resolution or refresh rate. `gp10x_mclk_p0=0` keeps the memory clock as it is.
+- **Code:** `src/nvidia/src/gpu/gp104_mclk.rs` (module comment `stock divergence SD-273`).
+- **Status:** open.
+
 ## Memory and BAR1
 
 ### SD-26: Prepend a 4 KiB guard page to large AMD-Vi translating scatterlists to avoid `NextLevel=7` IOTLB cliffs

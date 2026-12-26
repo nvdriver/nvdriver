@@ -6,8 +6,10 @@
 //! disassembled for this module. The PMU SEQ opcodes, the super-surface offset and the RPC
 //! are shared with [`super::gp10x_mclk_p0`] (same format seen on GP104).
 //!
-//! Headless scripts drop the PDISP vblank preamble (everything before `FB_STOP(1)`), every
-//! opcode `0x34`, and display writes (`0x61xxxx..0x63xxxx`), the rule the GP102 module used.
+//! Headless scripts drop the PDISP preamble (everything before `FB_STOP(1)`; called "vblank preamble"
+//! below, but it only stores two line counters and waits for nothing), every opcode `0x34`, and
+//! display writes (`0x61xxxx..0x63xxxx`), the rule the GP102 module used. They also run while a
+//! monitor is lit (stock divergence SD-273).
 //!
 //! Scope: the stock driver had initialised the FBIO state at its own cold load before every
 //! traced switch, and nvidia_rs is only loaded after the stock driver on the test machine.
