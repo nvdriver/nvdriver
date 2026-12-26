@@ -114,6 +114,8 @@ ps() { return 0; }
             "Devices:\n"
             "========\n"
             "GPU0:\n"
+            "\tapiVersion = 1.4.310\n"
+            "\tvendorID = 0x10de\n"
             "\tdeviceName = NVIDIA GeForce RTX 4060\n"
         )
         for sample, expected_rc in ((fake_llvmpipe, 1), (fake_nvidia, 0)):
@@ -122,6 +124,34 @@ ps() { return 0; }
                 capture_output=True, text=True, check=False,
             )
             self.assertEqual(proc.returncode, expected_rc, proc.stderr)
+
+    def test_vulkan_probe_requires_api_and_vendor_on_the_matching_device(self) -> None:
+        helpers = _source_helpers_snippet()
+        prefix = "Vulkan Instance Version: 1.4.370\nDevices:\n========\n"
+        gpu = "GPU0:\n\tapiVersion = 1.4.0\n\tvendorID = 0x10de\n\tdeviceName = NVIDIA RTX\n"
+        other = "GPU1:\n\tdeviceName = Other GPU\n\tvendorID = 0x1234\n\tapiVersion = 1.4.357\n"
+        old = gpu.replace("1.4.0", "1.3.299")
+        for record, pattern, ok in (
+            (old, "NVIDIA", False),
+            (old + other, "NVIDIA", False),
+            (other + old, "NVIDIA", False),
+            (gpu.replace("0x10de", "0x8086"), "NVIDIA", False),
+            (gpu.replace("1.4.0", "1.4x0"), "NVIDIA", False),
+            (gpu.replace("1.4.0", ""), "NVIDIA", False),
+            (other, ".*", False),
+            (gpu, "Other", False),
+            (other + gpu, "^NVIDIA RTX$", True),
+            (gpu + other, "NVIDIA", True),
+            (gpu.replace("1.4.0", "1.10.0"), "NVIDIA", True),
+        ):
+            with self.subTest(record=record, pattern=pattern):
+                run = subprocess.run(
+                    ["bash", "-c", helpers + '\nsample=$1\nEXPECTED_GPU_PATTERN=$2\n'
+                     'timeout() { printf "%s" "$sample"; }\nrun_vulkan_probe',
+                     "test", prefix + record, pattern],
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(run.returncode, 0 if ok else 1, run.stderr)
 
     def test_connected_mode_probe_scopes_to_nvidia_card_and_no_shell_eval(self) -> None:
         helpers = _source_helpers_snippet()
