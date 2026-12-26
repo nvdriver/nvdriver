@@ -8941,7 +8941,7 @@ fn explicit_native_group_free(
     object: u32,
 ) -> Option<u32> {
     let group = find(root, object)?;
-    if group.class != 0xa06c || !native_endpoint(gpus, group.gpu) {
+    if group.class != 0xa06c || !gpus.native_teardown(group.gpu) {
         return None;
     }
     // NVOS00 ignores hObjectParent. Use the authenticated mirror.
@@ -8967,7 +8967,7 @@ fn rm_free_object(
     explicit_group: bool,
 ) -> Option<Result<u32, i32>> {
     if let Some(group) = find(root, object)
-        .filter(|m| m.class == 0xa06c && native_endpoint(gpus, m.gpu))
+        .filter(|m| m.class == 0xa06c && gpus.native_teardown(m.gpu))
     {
         let mut freed = false;
         // The RM lock excludes slot reuse. Each confirmed free can remove
@@ -11275,16 +11275,6 @@ fn close_native_channels(
     true
 }
 
-fn native_endpoint(gpus: &nv_rs_core::rmapi::system::GpuTable, gpu: u32) -> bool {
-    if gpu == 0x2900 {
-        [0x2100, 0x2500, 0x2600, 0x2700, 0x2800]
-            .iter()
-            .any(|&other| gpus.native_pair(other, gpu))
-    } else {
-        gpus.native_pair(gpu, 0x2900)
-    }
-}
-
 /// Final file close has exhausted its retries. Preserve any lost reply or
 /// untracked channel before removing its last mirror. A tracked channel
 /// with a definite failure still blocks its own space via the local slot.
@@ -11359,10 +11349,7 @@ fn free_client(
     let mut native = [false; 8];
     let mut retry = false;
     for (i, &gpu) in authorized.iter().enumerate() {
-        native[i] = native_endpoint(gpus, gpu)
-            || (peer_session_slot(gpu).is_some() && table()[..mirror_hi()].iter().any(|m| {
-                m.is_device_of(gpu) && m.client == client && m.owner == owner && m.detached_device != 0
-            }));
+        native[i] = gpus.native_teardown(gpu);
         if native[i] {
             if let Some(g) = ga10x::get(gpu) {
                 close_native_channels(gpu_nice, g, client, None);
@@ -11808,7 +11795,7 @@ pub(crate) fn sync_gpu(node: &mut Node, gpu: u32) {
         let m = table()[i];
         if m.is_device_of(gpu) && !live_host_device(node, m) {
             detached_any = true;
-            if m.detached_device == 0 && native_endpoint(&node.gpus, gpu) {
+            if m.detached_device == 0 && node.gpus.native_teardown(gpu) {
                 detach_device_tree(i, m);
             }
             // Read back the tag written by detach_device_tree on the first pass.
@@ -18730,7 +18717,7 @@ mod tests {
             }).unwrap();
         }
         node.gpus.native_mask = 16;
-        assert!(native_endpoint(&node.gpus, gpu));
+        assert!(node.gpus.native_teardown(gpu));
         ga10x::with_two_test_control_gpus(gpu, 0x2900, gsp, || {
             peer_session_published(gpu);
             let root = Mirror { gpu, owner, client, object: client, class: CLASS_ROOT, ..EMPTY };
@@ -18824,17 +18811,28 @@ mod tests {
         rd(&top, 40)
     }
 
+    enum PeerRemoval {
+        Never,
+        BeforeClose,
+        AfterRefusal,
+    }
+
     #[test]
     fn detached_device_reopen_retries_before_alloc_and_rolls_back_on_refusal() {
-        check_detached_device_reopen(false);
+        check_detached_device_reopen(PeerRemoval::Never);
     }
 
     #[test]
     fn detached_device_reopen_keeps_refused_free_after_peer_removal() {
-        check_detached_device_reopen(true);
+        check_detached_device_reopen(PeerRemoval::AfterRefusal);
     }
 
-    fn check_detached_device_reopen(remove_peer: bool) {
+    #[test]
+    fn detached_device_reopen_keeps_refused_free_when_peer_left_before_close() {
+        check_detached_device_reopen(PeerRemoval::BeforeClose);
+    }
+
+    fn check_detached_device_reopen(removal: PeerRemoval) {
         use fw::function::{FREE, GSP_RM_ALLOC};
         use nv_rs_core::rmapi::{channel::NoEngine, memory::NoOs};
         let mut busy = [0; 16];
@@ -18846,11 +18844,14 @@ mod tests {
         crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
             with_peer_close_gpu(gsp, false, |node, gpu, client, owner| {
                 assert_eq!(open_peer_device(node, client, owner, 0, true), 0);
+                if matches!(removal, PeerRemoval::BeforeClose) {
+                    node.gpus.remove(0x2900).unwrap();
+                }
                 assert_eq!(node.gpu_release(0), 1);
                 sync_gpu(node, gpu);
-                if remove_peer {
+                assert!(find_slot_matching(client, 5, |m| m.detached_device == 5).is_some());
+                if matches!(removal, PeerRemoval::AfterRefusal) {
                     node.gpus.remove(0x2900).unwrap();
-                    assert!(!native_endpoint(&node.gpus, gpu));
                 }
                 assert_eq!(open_peer_device(node, client, owner, 0, false), ST_BUSY_RETRY);
                 assert!(node.classes.find(client, 5).is_none());
@@ -18875,6 +18876,22 @@ mod tests {
     }
 
     #[test]
+    fn final_close_frees_live_channel_when_peer_left_before_close() {
+        let replies: &[(u32, &[u8])] = &[(fw::function::FREE, &[0; 16]), (fw::function::FREE, &[0; 16])];
+        crate::ga10x_gsp::with_test_rm_replies(replies, |gsp| {
+            with_peer_close_gpu(gsp, true, |node, gpu, client, owner| {
+                node.gpus.remove(0x2900).unwrap();
+                close(&mut node.gpu_nice, &node.gpus, owner);
+                assert!(find_root(gpu, client).is_none());
+                assert!(peer_evidence_ready(gpu));
+            });
+            assert_eq!(gsp.test_cmdq_writes(), 2);
+            assert_eq!(rd(&gsp.test_cmdq_payload(0, 12), 8), 42);
+            assert_eq!(rd(&gsp.test_cmdq_payload(1, 12), 4), 0);
+        });
+    }
+
+    #[test]
     fn final_close_retries_detached_channel_after_peer_removal() {
         let mut busy = [0; 16];
         wr(&mut busy, 12, ST_BUSY_RETRY);
@@ -18885,7 +18902,7 @@ mod tests {
                 sync_gpu(node, gpu);
                 assert!(find_slot_matching(client, 42, |m| m.detached_device == 5).is_some());
                 node.gpus.remove(0x2900).unwrap();
-                assert!(!native_endpoint(&node.gpus, gpu));
+                assert!(!node.gpus.native_pair(gpu, 0x2900));
                 close(&mut node.gpu_nice, &node.gpus, owner);
                 assert!(find_root(gpu, client).is_none());
                 assert!(peer_evidence_ready(gpu));
