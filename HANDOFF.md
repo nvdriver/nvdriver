@@ -56,15 +56,28 @@ machine as in the next section.
   Fill rates and blends are equal. A clear of 1920x1080 takes 9.2 us in colour (stock 2.1) and 35.6 us in 32-bit depth
   (stock 1.5), a full-screen blit 78 us (stock 28). Memory bandwidth is the limit there: stock compresses these surfaces.
 - **Power limit (9159eecb):** `nvidia-smi -pl` was refused with `gp10x_boost3=1`, because the request did not come from a
-  client that the reset value is for. It sets the target of the Boost 3.0 power loop now. Not run on hardware yet.
+  client that the reset value is for. It sets the target of the Boost 3.0 power loop now. On the card `nvidia-smi -pl 120`
+  (root) is accepted and reported. The loop works in ticks: single samples reached 144 W in glmark2.
 - **Memory compression (96eee938, 9634d0ca), off by default (`gp10x_compression=1`, SD-285):** tag lines, their store in
   video memory, clear on allocation, PTEs of RM and UVM. All 77 recorded requests of the stock libraries get the closed
-  driver's reply. Not run on hardware yet.
-- **Next run:** 9634d0ca with `gp10x_load_boost=1 gp10x_compression=1` and a limit of 120 W. Expected first: note
-  `4c4703a0` = 0 and `4c4703a1` = `0x0007fba0` in the log, `0x100c80` = `0x00208001`. Then wrong values in `kinds`,
-  single operations, glmark2, the desktop and CUDA.
-- **Offline (9634d0ca):** core tests 5552 pass, kernel unit tests 1085 of 1085, clippy clean. The full offline gate has
-  not run on this branch yet.
+  driver's reply.
+- **Fifth hardware run (b6b9ad74, `gp10x_load_boost=1 gp10x_compression=1`, limit 120 W), no Xid, health fine:** the tag
+  store is where it was computed (note `4c4703a1` = `0x0007fba0`, `0x100c80` = `0x00208001`).
+  - Off-screen glmark2 at 1920x1080 gives 14850 (5338 without compression, stock 17060). Clears and blits of the whole
+    screen take as long as on stock: colour 2.0 us (stock 2.1), blit 28.1 us (27.9).
+  - No wrong value in `kinds`. GNOME, four programs in windows, vkmark (8020), three programs in parallel and CUDA
+    (SGEMM 5.79 TFLOPS, 21 GB of `vramtest` without a wrong word) are fine, and the display had no underflow.
+  - Multisampled targets with 8, 10 or 16 bits per channel can differ from the picture without compression in single
+    steps, in about 2 % of the cases and not the same ones each time. The OpenGL library asks for that: it sets
+    `SET_REDUCE_COLOR_THRESHOLDS` (class 0xc197, methods 0x10cc to 0x10f0) at its start, which lets the hardware merge
+    samples that are nearly equal. With the library's compression switched off the pictures are the same.
+- **Fast clear entries (36e3228c, SD-286):** what is left to stock in light scenes is the clear. Every OpenGL program
+  asks for entries of its own clear colours and depths (`0x90960101`, `0x90960102`), which were refused with 0x56. They are
+  taken now, with the closed driver's sequences (108 recorded calls of its instructions in
+  `memsys_zbc_client_vectors.txt`), and only with `gp10x_compression=1`. Not run on hardware yet.
+- **Next run:** same options and limit. `small` (clears), `kinds` and `comp` for wrong values, glmark2, the desktop.
+- **Offline:** core tests 5555 pass, kernel unit tests 1088 of 1088, clippy clean. The full offline gate has not run on
+  this branch yet.
 
 ## 0-GTX1070. GTX 1070 (GP104, `10de:1b81`): cold start, Boost 3.0, memory P0, fan and DisplayPort in one module load (2026-12-26, branch `gtx1070-all`)
 
