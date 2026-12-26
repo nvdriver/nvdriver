@@ -3850,6 +3850,159 @@ fn rc_retry_delivers_the_latest_recovery_record() {
     assert_eq!(world.os.stored[&(pages, 14)], 0xffffu16.to_le_bytes());
 }
 
+/// Xid 48 stays in the error notifier of a stopped channel, whichever error comes later, also if the
+/// program writes over the notifier or the writes wait.
+#[test]
+fn an_ecc_error_stays_in_the_notifier_of_a_stopped_channel() {
+    let cases = [
+        (&[13, 48][..], 48),
+        (&[48, 13], 48),
+        (&[48, 31], 48),
+        (&[31, 13], 13),
+    ];
+    for (codes, kept) in cases {
+        for busy in [false, true] {
+            let (mut world, code) = notifier_world();
+            world.os.busy_write = busy;
+            for &xid in codes {
+                world.os.stored.insert(code, vec![0; 4]);
+                recover_ch0(&mut world, xid);
+            }
+            if busy {
+                assert_eq!(world.os.stored[&code], [0; 4]);
+                world.os.busy_write = false;
+                let channels = &mut world.node.classes.channels;
+                channels.retry_xid_notifications(&mut world.os);
+            }
+            let written = &world.os.stored[&code];
+            assert_eq!(*written, u32::to_le_bytes(kept), "{codes:?} {busy}");
+        }
+    }
+}
+
+/// The next start of the channel, or a new channel in its place, ends the rule for Xid 48.
+#[test]
+fn an_ecc_error_does_not_outlive_the_stop_of_the_channel() {
+    for freed in [false, true] {
+        let (mut world, _) = notifier_world();
+        recover_ch0(&mut world, 48);
+        if freed {
+            assert_eq!(world.free(CH0), 0);
+            let params = ChannelParams::workload(0, NOTIFIER, SHARE);
+            assert_eq!(world.channel(TSG, CH0, &params).0, 0);
+        } else {
+            assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+        }
+        recover_ch0(&mut world, 13);
+        let channel = world
+            .node
+            .classes
+            .channels
+            .channel(world.client, CH0)
+            .unwrap();
+        let code = (channel.notifier.unwrap().pages, 8);
+        assert_eq!(world.os.stored[&code], 13u32.to_le_bytes(), "{freed}");
+    }
+}
+
+/// A scheduled group with the channels [`CH0`] and [`CH1`], and the place of the Xid in the notifier
+/// of the first.
+fn notifier_world() -> (World, (OsToken, u64)) {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    for (n, ch, notifier) in [(0, CH0, NOTIFIER), (1, CH1, 0)] {
+        let params = ChannelParams::workload(n, notifier, SHARE);
+        assert_eq!(world.channel(TSG, ch, &params).0, 0);
+        let object = 0x5c00_0050 + n as u32;
+        let class = channel::CLASS_COMPUTE;
+        assert_eq!(world.alloc(ch, object, class, &[0; 16]).0, 0);
+        let channels = &mut world.node.classes.channels;
+        assert!(channels.set_context_bound(world.client, ch, true));
+    }
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let channels = &world.node.classes.channels;
+    let channel = channels.channel(world.client, CH0).unwrap();
+    (world, (channel.notifier.unwrap().pages, 8))
+}
+
+fn recover_ch0(world: &mut World, xid: u32) {
+    let (engine, os) = (&mut world.engine, &mut world.os);
+    let channels = &mut world.node.classes.channels;
+    let channel = channels.channel(world.client, CH0).unwrap();
+    let (gpu, inst) = (channel.gpu, channel.instance.address);
+    let recovered = channels.rc_recover_by_instance(engine, os, gpu, inst, xid, 1);
+    assert!(recovered.is_some());
+}
+
+/// The confirmed stop ends with the next start of the channel: a later stop that the hardware
+/// refuses does not count as it.
+#[test]
+fn a_confirmed_stop_does_not_outlive_the_next_start() {
+    let (mut world, _) = notifier_world();
+    let channels = &mut world.node.classes.channels;
+    let ch = channels.channel(world.client, CH0).unwrap();
+    let stopped = |world: &World| {
+        let channels = &world.node.classes.channels;
+        channels.stop_confirmed(ch.gpu, ch.instance.address)
+    };
+    channels.keep_mmu_fault(ch.gpu, ch.instance.address, 0);
+    recover_ch0(&mut world, 31);
+    assert!(stopped(&world));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    assert!(!stopped(&world));
+    // UVM's stop, which marks the channel before the eviction that can fail.
+    assert!(world.node.classes.channels.mark_stopped(world.client, CH0));
+    assert!(!stopped(&world));
+}
+
+/// One channel of the group that is not confirmed to be off the hardware is enough: no channel of
+/// the group counts as stopped.
+#[test]
+fn a_stop_counts_only_if_each_channel_of_the_group_is_confirmed() {
+    for refused in [false, true] {
+        let (mut world, _) = notifier_world();
+        let channels = &world.node.classes.channels;
+        let [ch, other] = [CH0, CH1].map(|h| channels.channel(world.client, h).unwrap());
+        world.engine.fail_unbind = refused.then_some(other.id);
+        recover_ch0(&mut world, 31);
+        let channels = &world.node.classes.channels;
+        for ch in [ch, other] {
+            assert_eq!(
+                channels.stop_confirmed(ch.gpu, ch.instance.address),
+                !refused
+            );
+        }
+    }
+}
+
+/// A stopped channel gets only a report as long as its whole group is off. After two recoveries the
+/// next schedule of the group starts a new channel, but not yet the stopped ones.
+#[test]
+fn a_stopped_channel_gets_no_mere_report_while_another_of_its_group_runs() {
+    const NEW: u32 = CH1 + 0x100;
+    let (mut world, _) = notifier_world();
+    let report = |world: &mut World| {
+        let (engine, os) = (&mut world.engine, &mut world.os);
+        let channels = &mut world.node.classes.channels;
+        let ch = channels.channel(world.client, CH0).unwrap();
+        channels.report_stopped_instance(engine, os, ch.gpu, ch.instance.address, 48, 1)
+    };
+    recover_ch0(&mut world, 13);
+    recover_ch0(&mut world, 13);
+    assert!(report(&mut world).is_some());
+    let params = ChannelParams::workload(2, 0, SHARE);
+    assert_eq!(world.channel(TSG, NEW, &params).0, 0);
+    let channels = &mut world.node.classes.channels;
+    assert!(channels.set_context_bound(world.client, NEW, true));
+    assert_eq!(world.control(TSG, channel::CMD_SCHEDULE, &[1, 0, 0]).0, 0);
+    let channels = &world.node.classes.channels;
+    let [old, new] = [CH0, NEW].map(|h| channels.channel(world.client, h).unwrap());
+    assert_eq!((old.enabled, new.enabled), (false, true));
+    assert!(report(&mut world).is_none());
+    let channels = &world.node.classes.channels;
+    assert!(!channels.stop_confirmed(new.gpu, new.instance.address));
+}
+
 /// A channel whose disable failed can be loaded again after the preempt. The recovery does not
 /// confirm the stop of its group: nothing is unbound, and a later recovery completes it.
 #[test]

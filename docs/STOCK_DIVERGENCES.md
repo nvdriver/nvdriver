@@ -1859,6 +1859,110 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`PREEMPT_LIMIT_US`).
 - **Status**: Open.
 
+## Graphics exceptions
+
+### SD-2825: a TEX exception of Maxwell and Pascal is not reported, and its error register is not reset
+
+- **Stock:** 580.178.04 stops the channel with Xid 13 for bit 0 (TEX, `_nv032540rm`) and bit 3 (`_nv032522rm`) of
+  `TPC+0x508` on Maxwell and Pascal. It sets bit 30 of `TPC+0x224` (for each of two pipes, chosen with `TPC+0x2c4`) or
+  `TPC+0x48c`. GV100 has a stub for both. On a GP102 its start-up enables both registers.
+- **nvdriver:** both bits only name the TPC in the exception log. The channel goes on and neither register is reset,
+  so the error can stay pending. The start of a Pascal card does not enable either one (`gp100_gr_init::init` and
+  `gp106_gr_init::init` would, but have no caller). PE, MPC and the SM errors are handled on all these chips.
+- **Why:** not built yet.
+- **Stock's likely reason:** not applicable.
+- **Suspect it when:** a Maxwell or Pascal program waits for ever and the exception detail names a TPC without a warp ESR, or
+  graphics interrupts are masked as stuck after such an exception.
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`TPC_EX_UNITS`, comment `stock divergence SD-2825`).
+- **Status:** open.
+
+### SD-2825b: a graphics error register that can't be read is no error, is read again and is not written back
+
+- **Stock:** 580.178.04 reads a graphics error register once and takes the word as it is, without a test for a fault
+  word: each set bit is an error, and the word goes back with bit 30 set (`_nv032471rm` and its handlers).
+- **nvdriver:** a failed read, all ones and a PRI fault word (`0xbad0xxxx` to `0xbadfxxxx`) all count as "unread", never
+  as 0 or as error bits (`read_word`). So does a chip id that names no Maxwell, Pascal or Volta chip,
+  for example 0 (`read_chip`); the note then gives `0xa00`.
+  - The scan goes on around the unread register. Without the mask of the GPCs (`0x400118`) or the word of a GPC
+    (`GPC+0x2c90`) it reads all that is behind it. Without the word of a TPC (`TPC+0x508`) it reads the SM registers.
+  - The sweep is tried again while a register is unread, up to four times (`SWEEP_ATTEMPTS`). Each attempt reports the
+    errors that it read, with the context that it read, and clears only those. Without the context or the chip it
+    reads, reports and clears no error, unless it is the last one. An SM of a GV100 has a warp ESR and a global ESR. If
+    one of them is unread and the other one can be just an MMU_NACK (warp ESR `0x20`, or of the fatal global bits only
+    "multiple warp errors"), the attempt reports nothing of the two and clears neither. The last attempt reports and
+    clears what it has. Else the read one is reported and cleared at once. If the chip id is still unread then, no SM register
+    and no MPC error register (`TPC+0x430`, `0x419c30`) is written, as each chip has others or another start-up value.
+    Their errors keep the exception up, and the same interrupt sweeps again, up to 64 times, with a new read of the chip
+    id. If the id does not answer in that time (a few milliseconds), the storm breaker turns the PGRAPH interrupt off
+    until the next recovery of a channel or start of the GPU. The MSI thread of a GP102 (`gp102_events.rs`) serves the
+    error eight times and then leaves PGRAPH off until a check, every 200 ms, finds the error gone. The forced sweep of
+    a recovery writes none of them either. That recovery does not reset the graphics engine of a shared GPU while bit 21 of `PGRAPH_INTR` is up, but the reset
+    for a channel that is alone on it takes the error with it, and only the note below names the chip id. A later
+    attempt of the interrupt that finds `PGRAPH_INTR` at 0 turns the front end's FIFO access (`0x400500` bit 0) on,
+    which the failed one did not reach.
+    If `0x400500` itself is unread, it is not written: the next attempt tries again, and after the last one the access
+    can stay off, with the note below for `0x400500`.
+  - The last attempt reports without a context if that is still unread, and no channel is stopped then. It also clears
+    what can't be read, so that the storm breaker does not turn the interrupt of the whole GPU off. Note `0x49520006`
+    gives the address of an unread register.
+  - The function that resets the error register of a unit first adds the error that it shows to the report
+    (`reset_hww`). So an error of a unit behind an unread word is an Xid 13, as long as its own register can be read.
+    The forced sweep of a recovery resets every unit; there a readable `PGRAPH_EXCEPTION` decides which unit outside
+    the GPCs has an error.
+  - The recovery of a channel leaves what it can't read to the interrupt, and does not reset the graphics engine then.
+    Its last attempt clears everything if the context that it reads is of the channel or group that it recovers, or
+    if it reads that no context is loaded (a channel with an SM error does not switch out, so what is left is of a
+    channel that is torn down; else the next channel is stopped for it), or without a bound interrupt (Maxwell,
+    Pascal, `live_pci_irq=0`). It does not count on the MSI thread of a GP102, which can be off. A context that can't be read leaves the error. Each attempt reports its errors with its
+    own context. The last attempt's context decides only for what is still unread, so an error of another channel that
+    stayed unread until then is cleared without an Xid.
+  - An unread register is not written back. In the last attempt it gets its start-up value with bit 30, if its unit is
+    known to exist. The two ECC status words of a GP100's TPC (`TPC+0x6b8`, `TPC+0x4a0`) are the exception: only their
+    own bits are known to clear them, so an unread one gets no write. If it can never be read and keeps the exception
+    up, the storm breaker turns the PGRAPH interrupt off.
+- **Why:** the word is an error code of the bus. Taken as it is, it stops a channel that did nothing wrong. Written back,
+  it sets unrelated bits. We also visit three PPCs of each GPC with a PES error, and a GPC can have fewer.
+- **Stock's likely reason:** guess: it visits only units that exist and does not expect the read to fail.
+- **Suspect it when:** a graphics exception comes back at once and its error register could not be read before, or a
+  program waits for ever after note `0x49520006`.
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`read_word`, `reset_hww` and
+  `clear_pgraph_exceptions_capturing`, comments `Stock divergence SD-2825b`).
+
+### SD-2825c: a shader trap stops the channel with Xid 13, not Xid 43
+
+- **Stock:** for the global ESR bit 5 (`BPT_PAUSE`) alone, the SM handler of 580.178.04 (`_nv032533rm`, `_nv032714rm`)
+  logs nothing and stops nothing. It tells the debugger session of the program. libcuda has one and asks for a reset of
+  its channel (control `0x906f0102`), and `_nv019340rm` logs that as Xid 43. On a V100 a `trap` gave one Xid 43 in three
+  of three runs.
+- **nvdriver:** the interrupt itself stops the channel, with Xid 13. It sends no event to the debugger session, and
+  `0x906f0102` is `NOT_SUPPORTED`. The error notifier of the channel gets 13. CUDA returns 719 with both drivers.
+- **Why:** the events and the reset control are not there yet. The number 43 alone would say that a program asked for the
+  reset. Without the stop the kernel never ends, because no one is told.
+- **Stock's likely reason:** guess: a debugger must be able to look at the SM and let it run on.
+- **Suspect it when:** a tool that reads the Xid or the error notifier expects 43, or a debugger waits for a trap event.
+- **Code:** `src/nvidia/src/gpu/gv100_irq_service.rs` (`SM_HWW_GLOBAL_ESR_FATAL_MASK`, comment
+  `stock divergence SD-2825c`).
+- **Status:** open.
+
+### SD-2825d: a later error of a stopped channel does not replace Xid 48 in the error notifier
+
+- **Stock:** the last error wins. The error recovery of 580.178.04 (`_nv053789rm`, then `_nv053785rm`) does not ask if
+  the channel already had an error. It writes the error notifier of each channel of the group again (`_nv042146rm`,
+  `_nv042148rm`, `_nv046720rm`), and `_nv046736rm` stores the new code over the old one.
+- **nvdriver:** after an Xid 48 (uncorrectable ECC error) the notifier keeps 48 until the channel starts again. The time
+  and the engine are those of the later error. The log has a line for each error. An Xid 13 and an Xid 48 of one context
+  that wait together for the recovery are one request: Xid 48, with the place of the ECC error (the first one, if
+  several TPCs have one; stock logs each). When the sweep of a
+  recovery for another Xid finds an uncorrectable ECC error in the channel that it stops, it queues an Xid 48 for that
+  channel: the log gets a second line, and the notifier changes from the first code to 48. If the first recovery
+  confirmed the stop and no channel of the group started since, the Xid 48 is only reported: it does not stop, preempt
+  or reset anything again, and does not turn on a PGRAPH interrupt that the storm breaker turned off.
+- **Why:** the ECC error is the one that a program must not run on after. A shader error that follows it can be its result.
+- **Stock's likely reason:** guess: a stopped channel seldom has a second error, so no rule was made for it.
+- **Suspect it when:** the error notifier of a channel says 48 and the last Xid of that channel in the log is another one.
+- **Code:** `src/nvidia/src/rmapi/channel.rs` (`notify_xid`, comment `Stock divergence SD-2825d`).
+- **Status:** open.
+
 ## Timer
 
 ### SD-71: a GPU time that cannot be read is an error, except in the time correlation

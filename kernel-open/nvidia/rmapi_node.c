@@ -15433,9 +15433,35 @@ static inline bool nv_rs_pgraph_rc_inflight_is_stale(void)
 }
 #endif
 
+/* For a queued fault with no channel to stop: no context was read, or the channel or start of the GPU went. */
+static void nv_rs_pgraph_rc_log_gone(u32 gpu_id, u32 xid_code, u64 inst_ptr, u64 fault_info,
+                                     u32 warp_esr)
+{
+    char fault[64];
+
+    /* Only MMU_NACK: the answer of the SM to the cancel of an MMU fault. Xid 31 reports the fault. */
+    if (xid_code == 13u && warp_esr == 0x20u) {
+        pr_info_ratelimited("NVRM: GPU %04x:%02x:%02x.0: inst=0x%llx warp_esr=0x%x: MMU_NACK, the answer to a cancelled MMU fault, stops no channel\n",
+                            (gpu_id >> 16) & 0xffffu, (gpu_id >> 8) & 0xffu, gpu_id & 0xffu,
+                            (unsigned long long)inst_ptr, warp_esr);
+        return;
+    }
+
+    /* What the request holds for each Xid: see nv_rs_pgraph_rc_merge_slot. */
+    if (xid_code == 32u)
+        snprintf(fault, sizeof(fault), "pbdma_mask=0x%x intr0=0x%x intr1=0x%x", warp_esr,
+                 (u32)(fault_info >> 32), (u32)fault_info);
+    else
+        snprintf(fault, sizeof(fault), xid_code == 31u ? "VA 0x%llx INFO 0x%x"
+                                                       : "ExDetail 0x%llx warp_esr=0x%x",
+                 (unsigned long long)fault_info, warp_esr);
+    pr_err_ratelimited("NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, no channel to stop, %s\n",
+                       (gpu_id >> 16) & 0xffffu, (gpu_id >> 8) & 0xffu, gpu_id & 0xffu, xid_code, fault);
+}
+
 static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime_gen, u64 inst_ptr,
                                           u64 fault_info, u32 xid_code, u32 warp_esr,
-                                          bool *retry_out)
+                                          bool *retry_out, bool *wait_out)
 {
     u32 chid = 0;
     u32 tsg_id = 0;
@@ -15448,6 +15474,8 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
 
     if (retry_out)
         *retry_out = false;
+    if (!inst_ptr && deferred)
+        nv_rs_pgraph_rc_log_gone(gpu_id, xid_code, inst_ptr, fault_info, warp_esr);
     if (!nv_rs_rmapi_state || !inst_ptr)
         return 0;
     snprintf(bdf, sizeof(bdf), "%04x:%02x:%02x.0",
@@ -15469,11 +15497,15 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
                                                 &chid, &tsg_id, diag, &retry);
     }
     mutex_unlock(&nv_rs_rmapi_lock);
-    if (stale)
-        return 0;
     if (retry) {
         if (retry_out)
             *retry_out = true;
+        if (wait_out)
+            *wait_out = stale; /* both: see nv_rs_rmapi_rc_recover_pgraph_fault */
+        return 0;
+    }
+    if (stale) {
+        nv_rs_pgraph_rc_log_gone(gpu_id, xid_code, inst_ptr, fault_info, warp_esr);
         return 0;
     }
     if (deferred) {
@@ -15509,7 +15541,7 @@ static u32 nv_rs_rmapi_handle_rc_fault_ex(u32 gpu_id, bool deferred, u64 runtime
 
 u32 nv_rs_rmapi_handle_rc_fault(u32 gpu_id, u64 inst_ptr, u64 fault_va, u32 xid_code)
 {
-    return nv_rs_rmapi_handle_rc_fault_ex(gpu_id, false, 0, inst_ptr, fault_va, xid_code, 0, NULL);
+    return nv_rs_rmapi_handle_rc_fault_ex(gpu_id, false, 0, inst_ptr, fault_va, xid_code, 0, NULL, NULL);
 }
 
 void nv_rs_gv100_irq_diag_log(u32 gpu_id, u32 kind, u32 a, u32 b, u32 c, u32 d)
@@ -15603,24 +15635,38 @@ static bool nv_rs_pgraph_rc_inflight_is_stale(void)
 static void nv_rs_pgraph_rc_work_fn(struct work_struct *work);
 static DECLARE_WORK(nv_rs_pgraph_rc_work, nv_rs_pgraph_rc_work_fn);
 
-/* Folds another request for the same runtime, instance and Xid into a queued one. An Xid 31
- * (Pascal MMU fault) record is one fault: VA_HI:VA_LO in ex_mask:detail and INFO in warp_esr, so
- * the first record is kept whole rather than combining address words of different faults. */
-static void nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot,
-                                       u32 ex_mask, u32 detail, u32 warp_esr)
+/* Folds another request for the same runtime and instance into a queued one, if the Xid is the same
+ * or both are graphics errors (13 and 48). An Xid 31 (Pascal MMU fault) record is one fault:
+ * VA_HI:VA_LO in ex_mask:detail and INFO in warp_esr, so the first record is kept whole rather than
+ * combining address words of different faults. */
+static bool nv_rs_pgraph_rc_merge_slot(struct nv_rs_pgraph_rc_req *slot, u64 runtime_gen,
+                                       u64 inst_ptr, u32 xid_code, u32 ex_mask, u32 detail,
+                                       u32 warp_esr)
 {
+    bool ecc = slot->xid_code == 13u && xid_code == 48u;
+
+    if (slot->runtime_gen != runtime_gen || slot->inst_ptr != inst_ptr ||
+        (slot->xid_code != xid_code && !ecc && !(slot->xid_code == 48u && xid_code == 13u)))
+        return false;
     if (slot->xid_code == 31u)
-        return;
+        return true;
     slot->ex_mask |= ex_mask;
     if (slot->xid_code == 32u) {
         slot->detail |= detail;
         slot->warp_esr |= warp_esr;
-        return;
+        return true;
     }
-    if (!slot->detail)
+    /* Xid 48 stays with the place of its error, whichever came first, also if that is GPC 0, TPC 0
+     * (0). An MMU_NACK (0x20) gives its place to any other error, and takes none. */
+    if (ecc || (slot->xid_code == 13u && xid_code == 13u && warp_esr != 0x20u &&
+                (!slot->detail || slot->warp_esr == 0x20u)))
         slot->detail = detail;
-    if (!slot->warp_esr)
+    if (ecc)
+        slot->xid_code = xid_code;
+    /* MMU_NACK stays only if nothing else is there. 0 is an error without a warp ESR. */
+    if (slot->warp_esr == 0x20u || (!slot->warp_esr && warp_esr != 0x20u))
         slot->warp_esr = warp_esr;
+    return true;
 }
 
 static void nv_rs_pgraph_rc_fill_req(struct nv_rs_pgraph_rc_req *dst,
@@ -15785,20 +15831,17 @@ static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req,
             break;
         }
     }
-    if (!q) {
-        /* Queue was purged/deactivated while this retry slept; discard cleanly without
-         * touching a reactivated GPU runtime's reservation count. */
-        spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
-        return true;
-    }
     /* Consume the worker's retained slot reservation before re-inserting so
      * distinct producers cannot steal retry capacity across msleep(). */
-    if (q->reserved > 0)
+    if (q && q->reserved > 0)
         q->reserved--;
-    if (nv_rs_pgraph_rc_inflight_stale) {
-        /* Channel instance was freed while this retry slept: drop the reservation
-         * without re-inserting so a recycled instance cannot inherit this fault. */
-        if (nv_rs_pgraph_rc_gpu_idle_locked(q))
+    if (!q || nv_rs_pgraph_rc_inflight_stale) {
+        /* While this retry slept, its queue was purged with the GPU runtime (then a new queue keeps
+         * its reservations: `q` is NULL), or its channel instance was freed. Drop it, so a recycled
+         * instance cannot inherit this fault. */
+        nv_rs_pgraph_rc_log_gone(req->gpu_id, req->xid_code, req->inst_ptr,
+                                 ((u64)req->ex_mask << 32) | (u64)req->detail, req->warp_esr);
+        if (q && nv_rs_pgraph_rc_gpu_idle_locked(q))
             q->gpu_id = 0;
         spin_unlock_irqrestore(&nv_rs_pgraph_rc_lock, flags);
         return true;
@@ -15806,9 +15849,8 @@ static bool nv_rs_pgraph_rc_requeue_retry(const struct nv_rs_pgraph_rc_req *req,
     for (i = 0; i < q->count; i++) {
         u32 idx = (q->head + i) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
         struct nv_rs_pgraph_rc_req *slot = &q->ring[idx];
-        if (slot->runtime_gen == req->runtime_gen && slot->inst_ptr == req->inst_ptr &&
-            slot->xid_code == req->xid_code) {
-            nv_rs_pgraph_rc_merge_slot(slot, req->ex_mask, req->detail, req->warp_esr);
+        if (nv_rs_pgraph_rc_merge_slot(slot, req->runtime_gen, req->inst_ptr, req->xid_code,
+                                       req->ex_mask, req->detail, req->warp_esr)) {
             if (req->retries > slot->retries)
                 slot->retries = req->retries;
             queued = true;
@@ -15922,6 +15964,8 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
                     (diag_req.gpu_id >> 16) & 0xffffu, (diag_req.gpu_id >> 8) & 0xffu,
                     diag_req.gpu_id & 0xffu, diag_req.xid_code, diag_req.warp_esr,
                     diag_req.ex_mask, diag_req.detail);
+            } else if (diag_req.xid_code == 13u && diag_req.warp_esr == 0x20u) {
+                nv_rs_pgraph_rc_log_gone(diag_req.gpu_id, 13u, 0, 0, diag_req.warp_esr);
             } else {
                 pr_err_ratelimited(
                     "NVRM: Xid (PCI:%04x:%02x:%02x.0): %u, PGRAPH fatal exception without valid FECS_CURRENT_CTX (ex=0x%x detail=0x%x warp_esr=0x%x)\n",
@@ -15945,13 +15989,17 @@ static void nv_rs_pgraph_rc_work_fn(struct work_struct *work)
         }
         if (have_req) {
             bool worker_slot_released = false;
+            bool waits = false;
             bool abandoned = false;
             nv_rs_rmapi_handle_rc_fault_ex(req.gpu_id, true, req.runtime_gen, req.inst_ptr,
                                            ((u64)req.ex_mask << 32) | (u64)req.detail,
-                                           req.xid_code, req.warp_esr, &retry_needed);
+                                           req.xid_code, req.warp_esr, &retry_needed, &waits);
             if (retry_needed) {
-                if (req.retries < NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES) {
-                    req.retries++;
+                /* A wait for the recovery of a cancelled MMU fault is no try of the IRQ quiesce: it ends
+                 * with that recovery, another confirmed stop, the GPU, the channel or the fault ring. */
+                if (waits || req.retries < NV_RS_PGRAPH_RC_MAX_QUIESCE_RETRIES) {
+                    if (!waits)
+                        req.retries++;
                     msleep(5);
                     worker_slot_released = true;
                     if (!nv_rs_pgraph_rc_requeue_retry(&req, req_epoch)) {
@@ -16083,10 +16131,8 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
         /* Diagnostic-only records (no valid FECS_CURRENT_CTX) use the GPU's dedicated
          * slot so they never consume actionable recovery capacity or overwrite another GPU. */
         if (inst_ptr == 0) {
-            if (q->diag_valid && q->diag_req.runtime_gen == runtime_gen &&
-                q->diag_req.xid_code == xid_code) {
-                nv_rs_pgraph_rc_merge_slot(&q->diag_req, ex_mask, detail, warp_esr);
-            } else {
+            if (!q->diag_valid || !nv_rs_pgraph_rc_merge_slot(&q->diag_req, runtime_gen, 0, xid_code,
+                                                              ex_mask, detail, warp_esr)) {
                 nv_rs_pgraph_rc_fill_req(&q->diag_req, gpu_id, runtime_gen, 0, xid_code,
                                          ex_mask, detail, warp_esr, 0);
                 q->diag_valid = true;
@@ -16097,10 +16143,8 @@ void nv_rs_rmapi_schedule_pgraph_rc_fault(u32 gpu_id, u64 runtime_gen, u64 inst_
         }
         for (i = 0; i < q->count; i++) {
             u32 idx = (q->head + i) % NV_RS_PGRAPH_RC_GPU_RING_CAP;
-            struct nv_rs_pgraph_rc_req *slot = &q->ring[idx];
-            if (slot->runtime_gen == runtime_gen && slot->inst_ptr == inst_ptr &&
-                slot->xid_code == xid_code) {
-                nv_rs_pgraph_rc_merge_slot(slot, ex_mask, detail, warp_esr);
+            if (nv_rs_pgraph_rc_merge_slot(&q->ring[idx], runtime_gen, inst_ptr, xid_code, ex_mask,
+                                           detail, warp_esr)) {
                 queued = true;
                 break;
             }

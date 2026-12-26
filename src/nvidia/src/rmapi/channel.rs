@@ -28,6 +28,7 @@
 //! Storage is fixed-size; a full table answers INSUFFICIENT_RESOURCES where the original
 //! would allocate.
 use crate::fifo::{self, RamfcParameters, RamfcServices};
+use crate::gpu::rc_recovery::xid;
 use crate::gpu::sm_errors::{self, SmError, SmErrorWords};
 use crate::mmu::ramin::Aperture;
 use crate::rmapi::channel_image::{self as image, Op, PdbWords};
@@ -2120,6 +2121,13 @@ pub struct Channel {
     pub(super) roots: Option<usize>,
     pub notifier: Option<Notifier>,
     pending_xid: Option<XidNotification>,
+    /// A recovery wrote Xid 48 to the notifier, and the channel did not start again since. Each later
+    /// error of the stopped channel writes 48 again (stock divergence SD-2825d).
+    ecc_error: bool,
+    /// A recovery turned the channel off and confirmed that its whole group left the hardware, and
+    /// the channel did not start again since. `enabled` alone does not say that: a recovery clears
+    /// it first.
+    pub stop_confirmed: bool,
     /// Notifier index written by `0xc36f0108` (`GET_WORK_SUBMIT_TOKEN`), configured by
     /// `0xc36f010a` (`SET_WORK_SUBMIT_TOKEN_NOTIF_INDEX`; default `NOTIFY_WORK_SUBMIT_TOKEN` = 1).
     pub token_notif_index: u32,
@@ -2198,9 +2206,14 @@ pub struct Channel {
 
 impl Channel {
     /// Records that the channel was switched on or off. Either way no enable is owed any more.
+    /// The errors of the time before a start say nothing about the channel after it.
     fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         self.enable_owed = false;
+        if enabled {
+            self.ecc_error = false;
+            self.stop_confirmed = false;
+        }
     }
 }
 
@@ -3594,6 +3607,8 @@ impl<A: RmAlloc> Table<A> {
             roots,
             notifier,
             pending_xid: None,
+            ecc_error: false,
+            stop_confirmed: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             userd_memory,
             internal_userd: userd_memory == 0,
@@ -5565,6 +5580,12 @@ impl<A: RmAlloc> Table<A> {
         }
     }
 
+    /// [`Channel::stop_confirmed`] of the live channel with this instance block.
+    pub fn stop_confirmed(&self, gpu: u32, instance_address: u64) -> bool {
+        let mut live = self.channels.iter().flatten();
+        live.any(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.stop_confirmed)
+    }
+
     /// Moves the errors that the interrupt found on the SMs from the engine into the group of the
     /// live channel with this instance block. The recovery does this again after it has cleared the
     /// engine, because that can find more errors.
@@ -5748,16 +5769,77 @@ impl<A: RmAlloc> Table<A> {
         }
         self.keep_sm_errors(engine, gpu, instance_address);
         // 3. Write Xid error notifier (index 0) on every channel in the faulting TSG.
-        let xid = XidNotification {
+        let notified = self.notify_xid(
+            engine,
+            os,
+            gpu,
+            (client, group_handle),
+            xid_code,
+            engine_type,
+        );
+        Some((fault_chid, group_id, runlist, notified))
+    }
+
+    /// Reports `xid_code` for a channel that a recovery already stopped, as the end of
+    /// [`Self::rc_recover_by_instance`] does, and leaves the hardware alone: there is nothing left to
+    /// stop, and other channels can run on the engine by now. `None` if the stop of its group is not
+    /// confirmed or a channel of the group started again.
+    pub fn report_stopped_instance(
+        &mut self,
+        engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        instance_address: u64,
+        xid_code: u32,
+        engine_type: u16,
+    ) -> Option<(u32, u32, u32, u32)> {
+        let (client, group, chid, runlist) = self
+            .channels
+            .iter()
+            .flatten()
+            .find(|ch| Self::is_live_rc_channel(ch, gpu, instance_address) && ch.stop_confirmed)
+            .map(|ch| (ch.client, ch.group, ch.id, ch.runlist))?;
+        // Another channel of the group can have started again without this one.
+        if !self.members(client, group).all(|ch| ch.stop_confirmed) {
+            return None;
+        }
+        let group_id = self.group(client, group)?.id;
+        self.keep_sm_errors(engine, gpu, instance_address);
+        let notified = self.notify_xid(engine, os, gpu, (client, group), xid_code, engine_type);
+        Some((chid, group_id, runlist, notified))
+    }
+
+    /// Writes the error notifier of each channel of a group. Returns how many got it.
+    fn notify_xid(
+        &mut self,
+        engine: &mut dyn Engine,
+        os: &mut dyn OsMemory,
+        gpu: u32,
+        (client, group_handle): (u32, u32),
+        xid_code: u32,
+        engine_type: u16,
+    ) -> u32 {
+        let mut xid = XidNotification {
             time: engine.timestamp(gpu),
             code: xid_code,
             engine_type,
         };
         let mut notified = 0u32;
+        let stop_confirmed = self
+            .group(client, group_handle)
+            .is_some_and(|group| !self.recovery_unconfirmed(&group));
         for ch in self.channels.iter_mut().flatten() {
             if ch.retire_pending || ch.client != client || ch.group != group_handle {
                 continue;
             }
+            ch.stop_confirmed |= stop_confirmed;
+            // Stock divergence SD-2825d: a later error of a stopped channel does not hide its ECC error.
+            ch.ecc_error |= xid_code == xid::DOUBLE_BIT_ECC;
+            xid.code = if ch.ecc_error {
+                xid::DOUBLE_BIT_ECC
+            } else {
+                xid_code
+            };
             let Some(notifier) = ch.notifier else {
                 continue;
             };
@@ -5787,7 +5869,7 @@ impl<A: RmAlloc> Table<A> {
                 }
             }
         }
-        Some((fault_chid, group_id, runlist, notified))
+        notified
     }
 
     pub fn retry_xid_notifications(&mut self, os: &mut dyn OsMemory) {
@@ -7248,6 +7330,8 @@ mod unit_tests {
                 roots: None,
                 notifier: None,
                 pending_xid: None,
+                ecc_error: false,
+                stop_confirmed: false,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: false,
@@ -7586,6 +7670,8 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
+            stop_confirmed: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -7837,6 +7923,8 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
+            stop_confirmed: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: false,
@@ -8077,6 +8165,8 @@ mod unit_tests {
                 roots: None,
                 notifier: None,
                 pending_xid: None,
+                ecc_error: false,
+                stop_confirmed: false,
                 token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                 disables: 0,
                 bound: true,
@@ -8329,6 +8419,8 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
+            stop_confirmed: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8413,6 +8505,8 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
+            stop_confirmed: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8769,6 +8863,8 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
+            stop_confirmed: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8818,6 +8914,8 @@ mod unit_tests {
             roots: None,
             notifier: None,
             pending_xid: None,
+            ecc_error: false,
+            stop_confirmed: false,
             token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
             disables: 0,
             bound: true,
@@ -8946,6 +9044,8 @@ mod unit_tests {
                     entries: 16,
                     notifier: None,
                     pending_xid: None,
+                    ecc_error: false,
+                    stop_confirmed: false,
                     token_notif_index: NOTIFY_WORK_SUBMIT_TOKEN,
                     disables: 0,
                     bound: true,

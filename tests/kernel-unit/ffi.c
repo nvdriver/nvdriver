@@ -883,7 +883,6 @@ u32 nv_rs_rmapi_os_pid_ns_nr(u64 handle) { return (u32)handle; }
 long nv_rs_test_pid_refs(void) { return test_pid_refs; }
 void nv_rs_rmapi_os_sleep_us(u32) {}
 bool nv_rs_rmapi_userd_block_available(u32, u32, u64) { return false; }
-void nv_rs_uvm_fault_poll_start(void) {}
 void nv_rs_uvm_fault_poll_r620(bool on) { (void)on; }
 static _Thread_local bool fail_next_uvm_procfs_add;
 static _Thread_local bool skip_uvm_procfs_add;
@@ -1425,8 +1424,11 @@ void fixture_gsp_regs_of(void *pci) { gsp_regs_pci = pci; }
 static bool gsp_regs_refuse(void *pci) { return pci && pci != gsp_regs_pci; }
 struct nv_rs_pci;
 bool nv_rs_pci_is_removed(struct nv_rs_pci *pci);
+/* A test's mark for a GPU, which is no adapter: it is never removed. */
+static void *gsp_regs_mark;
+void fixture_gsp_regs_of_mark(void *mark) { gsp_regs_pci = gsp_regs_mark = mark; }
 /* As nv_rs_pci_irq_access of the adapter, which reaches no register of a removed GPU. */
-static bool gsp_regs_removed(void *pci) { return pci && nv_rs_pci_is_removed(pci); }
+static bool gsp_regs_removed(void *pci) { return pci && pci != gsp_regs_mark && nv_rs_pci_is_removed(pci); }
 void fixture_tlb_invalidate_stuck(bool stuck)
 {
     tlb_inv_stuck = stuck;
