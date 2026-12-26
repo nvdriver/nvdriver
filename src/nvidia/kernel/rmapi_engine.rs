@@ -29169,43 +29169,7 @@ mod tests {
     }
 
     #[cfg(not(nv_rs_edu_guest))]
-    unsafe fn alloc_and_arm_flaky_test_irq(fail_flag: &AtomicBool) -> *mut c_void {
-        unsafe extern "C" fn ok_unmask(_ctx: *mut c_void) -> i32 {
-            0
-        }
-        unsafe extern "C" fn ok_top(_ctx: *mut c_void, _vec: u32) -> u32 {
-            NONE
-        }
-        unsafe extern "C" fn ok_thread(_ctx: *mut c_void, _vec: u32) {}
-        unsafe extern "C" fn flaky_mask(ctx: *mut c_void) -> i32 {
-            // SAFETY: `ctx` points to the caller's `AtomicBool` fail-flag.
-            let fail = unsafe { &*ctx.cast::<AtomicBool>() };
-            if fail.load(Ordering::Acquire) { -5 } else { 0 }
-        }
-        static FLAKY_OPS: IrqCallbacks = IrqCallbacks {
-            mask: flaky_mask,
-            unmask: ok_unmask,
-            top: ok_top,
-            thread: ok_thread,
-        };
-        // SAFETY: test IRQ slot simulator in `tests/kernel-unit/ffi.c`.
-        let owner = unsafe { nv_rs_test_irq_alloc() };
-        assert!(!owner.is_null());
-        // SAFETY: `owner` is freshly allocated and `fail_flag` outlives the IRQ owner.
-        assert_eq!(
-            unsafe {
-                nv_rs_irq_bind(
-                    owner,
-                    &FLAKY_OPS,
-                    (fail_flag as *const AtomicBool).cast_mut().cast::<c_void>(),
-                )
-            },
-            0
-        );
-        // SAFETY: `owner` is bound above.
-        assert_eq!(unsafe { nv_rs_irq_arm(owner) }, 0);
-        owner
-    }
+    use crate::irq::alloc_and_arm_flaky_test_irq;
 
     #[cfg(not(nv_rs_edu_guest))]
     #[test]
@@ -29408,6 +29372,56 @@ mod tests {
             assert_eq!(fail_log[4], (u32::from(b'r'), 0x140, 0));
             assert_eq!(effective_after_fail, 0);
 
+            // Case 3: C/Rust armed-state sync when `nv_rs_irq_arm` fails both real
+            // `live_irq_unmask` (which clears `irq.armed = false`) and its first rollback
+            // `mask`: both C and Rust end disarmed with `mask_required` latched, and
+            // quiesce succeeds cleanly once masking recovers.
+            static FAIL_ROLLBACK_MASK: AtomicBool = AtomicBool::new(false);
+            unsafe extern "C" fn sync_test_mask(ctx: *mut c_void) -> i32 {
+                if FAIL_ROLLBACK_MASK.load(Ordering::Acquire) {
+                    return -5;
+                }
+                // SAFETY: delegates to production `live_irq_mask` with valid `LiveIrqContext`.
+                unsafe { live_irq_mask(ctx) }
+            }
+            static SYNC_TEST_OPS: IrqCallbacks = IrqCallbacks {
+                mask: sync_test_mask,
+                unmask: live_irq_unmask,
+                top: live_irq_top,
+                thread: live_irq_thread,
+            };
+            irq.active_mask.store(PMC_BIT_PGRAPH, Ordering::Release);
+            irq.stuck_mask.store(0, Ordering::Release);
+            irq.armed.store(false, Ordering::Release);
+            let ctx_ptr = (irq as *const LiveIrqContext).cast_mut().cast::<c_void>();
+            FAIL_ROLLBACK_MASK.store(false, Ordering::Release);
+            // SAFETY: serialized by `lock_test_engine_pool`; `pci` is a live fixture PCI handle.
+            let owner = unsafe {
+                fixture_gsp_regs(true);
+                fixture_gsp_regs_of(pci);
+                fixture_pmc_en_set_ignored(true);
+                let p = nv_rs_test_irq_alloc();
+                assert!(!p.is_null());
+                assert_eq!(nv_rs_irq_bind(p, &SYNC_TEST_OPS, ctx_ptr), 0);
+                p
+            };
+            irq.irq_owner.store(owner, Ordering::Release);
+            FAIL_ROLLBACK_MASK.store(true, Ordering::Release);
+            // SAFETY: `owner` is live and bound to `SYNC_TEST_OPS`.
+            unsafe {
+                assert_eq!(nv_rs_irq_arm(owner), -5);
+                assert!(!irq.armed.load(Ordering::Acquire));
+                assert_eq!(nv_rs_irq_quiesce(owner), -5);
+            }
+            FAIL_ROLLBACK_MASK.store(false, Ordering::Release);
+            // SAFETY: `owner` is live and freed once here; restores global GSP fixture flag.
+            unsafe {
+                assert_eq!(nv_rs_irq_quiesce(owner), 0);
+                nv_rs_test_irq_free_raw(owner);
+                fixture_pmc_en_set_ignored(false);
+                fixture_gsp_regs(false);
+            }
+            irq.irq_owner.store(core::ptr::null_mut(), Ordering::Release);
             irq.stuck_mask.store(0, Ordering::Release);
             irq.pci.store(core::ptr::null_mut(), Ordering::Release);
         });

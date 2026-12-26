@@ -1062,9 +1062,9 @@ int nv_rs_irq_bind(void *ptr, const struct nv_rs_irq_ops *ops, void *context)
  * kernel-unit C fixture compiles without Linux kernel headers and defines its own
  * `nv_rs_pci_*` host stubs that collide with `tests/irq-mock/irq_mock.h`, so it
  * cannot directly `#include "irq_adapter.c"`). Transitions here are kept aligned
- * with production `kernel-open/nvidia/irq_adapter.c` (`-ESTALE` first-mask disarm +
- * `mask_required = true` -> `-EIO`, rollback unmask failure -> disarm + latch
- * `mask_required = true`).
+ * with production `kernel-open/nvidia/irq_adapter.c` (unified fail-closed disarm +
+ * `mask_required = true` on `nv_rs_irq_arm` rollback mask failures, `-ESTALE`
+ * first-mask disarm -> `-EIO`, and rollback unmask failures).
  */
 int nv_rs_irq_arm(void *ptr)
 {
@@ -1080,8 +1080,11 @@ int nv_rs_irq_arm(void *ptr)
         return 0;
     }
     int merr = s->ops.mask(s->context);
-    if (merr)
+    if (merr) {
+        s->armed = false;
+        s->mask_required = true;
         return merr;
+    }
     s->armed = false;
     merr = s->ops.mask(s->context);
     if (merr) {
@@ -1740,6 +1743,8 @@ u32 nv_rs_registry_msi_options(const char **global, const char **per_device)
         *per_device = NULL;
     return 0;
 }
+/* Cold-PCI registration runtime stubs: live cold-PCI registration is exercised in
+ * `tests/irq-mock/test.c` and the QEMU EDU guest rather than `tests/kernel-unit`. */
 int nv_rs_irq_cold_capabilities(void *pci, bool query_msix, u32 *msix_vectors,
     bool *msi_capable, bool *legacy_irq_present)
 {

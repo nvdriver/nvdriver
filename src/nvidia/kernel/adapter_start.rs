@@ -3439,8 +3439,10 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         }
                     },
                     Err(err) => {
+                        // Cannot lock register IO to confirm Pascal's replayable-fault
+                        // interrupt is masked: fail closed instead of activating runtime.
                         nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
-                        None
+                        return Err(err);
                     }
                 }
             } else {

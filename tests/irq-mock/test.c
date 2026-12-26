@@ -46,7 +46,7 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(retire_calls == 1 && pci.refs == 1);
  tests++;
  reset();assert(!nv_rs_irq_prepare(&pci,7,4,&ops,&c,&irq));c.unmask_error=-EIO;assert(nv_rs_irq_arm(irq)==-EIO&&enables==2&&disables==2);c.unmask_error=0;assert(!nv_rs_irq_arm(irq)&&enables==4);assert(!nv_rs_irq_close(irq));tests++;
- reset();assert(!nv_rs_irq_prepare(&pci,7,4,&ops,&c,&irq));c.unmask_error=-EIO;c.mask_error=-EBUSY;assert(nv_rs_irq_arm(irq)==-EBUSY&&disables==0&&requested_handlers==2);c.unmask_error=c.mask_error=0;assert(!nv_rs_irq_close(irq));tests++;
+ reset();assert(!nv_rs_irq_prepare(&pci,7,4,&ops,&c,&irq));c.unmask_error=-EIO;c.mask_error=-EBUSY;assert(nv_rs_irq_arm(irq)==-EBUSY&&!irq->armed&&!irq->lines_enabled&&irq->mask_required&&disables==2&&syncs==2&&requested_handlers==2);c.unmask_error=c.mask_error=0;assert(!nv_rs_irq_close(irq));tests++;
  reset();assert(!nv_rs_irq_prepare(&pci,7,4,&ops,&c,&irq));assert(!nv_rs_irq_arm(irq));pci.removed=true;assert(handlers[0].top(100,handlers[0].cookie)==IRQ_NONE);c.mask_error=-EIO;assert(!nv_rs_irq_close(irq));pci.removed=false;c.mask_error=0;tests++;
  reset();module_available=0;assert(nv_rs_irq_prepare(&pci,7,4,&ops,&c,&irq)==-ENODEV&&pci.refs==1);tests++;
  reset();assert(nv_rs_irq_prepare(&pci,0,4,&ops,&c,&irq)==-EINVAL);assert(nv_rs_irq_prepare(&pci,7,9,&ops,&c,&irq)==-EINVAL);assert(nv_rs_irq_prepare(&pci,7,4,&ops,NULL,&irq)==-EINVAL);tests++;
@@ -381,6 +381,29 @@ int main(void){unsigned tests=0;struct nv_rs_pci pci={.refs=1};struct ctx c={.to
  assert(!nv_rs_irq_close(irq));
  tests++;
 
+ /* INTx owner in nv_rs_irq_arm when unmask fails AND first rollback mask fails must
+  * also use the unified fail-closed disarm helper: inhibit device INTx without touching
+  * the shared Linux IRQ line, keep C/Rust disarmed, latch mask_required, and restore
+  * device INTx cleanly on recovery. */
  reset();
- return tests == 35 ? 0 : 1;
+ choose_mode = PCI_IRQ_LEGACY;
+ vector_result = 1;
+ assert(!nv_rs_irq_prepare(&pci, 7, 4, &ops, &c, &irq));
+ c.masks = 0;
+ c.unmask_error = -EIO;
+ c.mask_error = -EBUSY;
+ disables = 0;
+ syncs = 0;
+ assert(nv_rs_irq_arm(irq) == -EBUSY);
+ assert(!irq->armed && !irq->lines_enabled && irq->mask_required && irq->intx_inhibited);
+ assert(disables == 0 && syncs == 1 && intx_disabled == 1 && intx_enabled == 0);
+ c.unmask_error = 0;
+ c.mask_error = 0;
+ assert(!nv_rs_irq_arm(irq));
+ assert(irq->armed && !irq->mask_required && !irq->intx_inhibited && intx_enabled == 1);
+ assert(!nv_rs_irq_close(irq));
+ tests++;
+
+ reset();
+ return tests == 36 ? 0 : 1;
 }
