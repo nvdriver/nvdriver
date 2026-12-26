@@ -315,6 +315,82 @@ class BoundDriverTests(unittest.TestCase):
             self.assertEqual(vfio.bound_driver("0000:01:00.0", sys_root=root), "vfio-pci")
 
 
+class StageHostKernelTests(unittest.TestCase):
+    """The guest boots the host's running kernel, so the runner needs that kernel's image.
+
+    Debian, Ubuntu and Fedora install it as `/boot/vmlinuz-<release>`. Arch and CachyOS name the file
+    in `/boot` after the package, not the release, and keep the release's image only next to its
+    modules; on such a host the runner used to stop with a bare FileNotFoundError for the `/boot` path.
+    """
+
+    KVER = "7.3.9-arch1-1"
+
+    @staticmethod
+    def _image(root: Path, rel: str, data: bytes) -> Path:
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def test_boot_image_is_read_first(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            boot = self._image(root, f"boot/vmlinuz-{self.KVER}", b"boot")
+            self._image(root, f"usr/lib/modules/{self.KVER}/vmlinuz", b"modules")
+            self.assertEqual(vfio.stage_host_kernel(self.KVER, root / "k", host_root=root), boot)
+            self.assertEqual((root / "k").read_bytes(), b"boot")
+
+    def test_image_next_to_the_modules_is_read_when_boot_has_none(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._image(root, "boot/vmlinuz-linux", b"named after the package")
+            (root / "boot" / f"vmlinuz-{self.KVER}").symlink_to(root / "gone")  # a dangling link is no image
+            modules = self._image(root, f"usr/lib/modules/{self.KVER}/vmlinuz", b"modules")
+            self.assertEqual(vfio.stage_host_kernel(self.KVER, root / "k", host_root=root), modules)
+            self.assertEqual((root / "k").read_bytes(), b"modules")
+
+    def test_no_image_names_the_release_and_both_places(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._image(root, "usr/lib/modules/6.1.0-other/vmlinuz", b"another release")
+            with self.assertRaises(FileNotFoundError) as ctx:
+                vfio.stage_host_kernel(self.KVER, root / "k", host_root=root)
+            for part in (self.KVER, str(root / "boot" / f"vmlinuz-{self.KVER}"),
+                         str(root / "usr/lib/modules" / self.KVER / "vmlinuz")):
+                self.assertIn(part, str(ctx.exception))
+            self.assertFalse((root / "k").exists())
+
+    def test_missing_destination_is_not_reported_as_a_missing_image(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._image(root, f"boot/vmlinuz-{self.KVER}", b"boot")
+            self._image(root, f"usr/lib/modules/{self.KVER}/vmlinuz", b"modules")
+            dst = root / "no-such-dir" / "k"
+            with self.assertRaises(FileNotFoundError) as ctx:
+                vfio.stage_host_kernel(self.KVER, dst, host_root=root)
+            self.assertEqual(ctx.exception.filename, str(dst))
+            self.assertNotIn("no kernel image", str(ctx.exception))
+
+    def test_build_initramfs_boots_the_image_next_to_the_modules(self) -> None:
+        kver = os.uname().release
+        modules_image = f"/usr/lib/modules/{kver}/vmlinuz"
+        copied = []
+
+        def copyfile(src, dst):  # a host with no /boot/vmlinuz-<release>
+            if str(src) == f"/boot/vmlinuz-{kver}":
+                raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(src))
+            copied.append((str(src), Path(dst)))
+
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td)
+            with mock.patch.object(vfio, "sh"), mock.patch.object(vfio, "stage_busybox"), \
+                    mock.patch.object(vfio.shutil, "copy2"), mock.patch.object(vfio.shutil, "copyfile", copyfile), \
+                    mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
+                    mock.patch.object(vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)):
+                vfio.build_initramfs("true", "", "rust", out, out / "i.gz", out / "vmlinuz", rust_ko=out / "k.ko")
+            self.assertIn((modules_image, out / "vmlinuz"), copied)
+
+
 class IommuGroupValidationTests(unittest.TestCase):
     """Desktop/laptop Intel chipsets commonly put the GPU's root port (`00:01.0`) in the
     same IOMMU group as the GPU's own slot (`01:00.x`). That root port is a different
