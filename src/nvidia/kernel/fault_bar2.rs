@@ -143,6 +143,8 @@ impl<R, const N: usize> FaultBar2<R, N> {
     /// The target fault buffer has never been activated or published elsewhere.
     /// This creates actual coherent tables but does not authorize hardware use.
     pub unsafe fn initialize(&mut self, pci: *mut c_void, bits: u32) -> Result<(), Error> {
+        // SAFETY: Caller upholds `initialize`'s `# Safety` contract (owned PCI/removal/module
+        // serialization, unpublished hidden BAR2 range), forwarded to `self.build`.
         unsafe {
             if self.phase != Phase::New {
                 return Err(Error::State);
@@ -166,6 +168,8 @@ impl<R, const N: usize> FaultBar2<R, N> {
         bits: u32,
         plan: BoardPlan,
     ) -> Result<(), Error> {
+        // SAFETY: Caller upholds `initialize_board`'s `# Safety` contract (same PCI/module
+        // serialization as `initialize` plus genuine complete `BoardPlan`), forwarded to `build`.
         unsafe {
             if self.phase != Phase::New {
                 return Err(Error::State);
@@ -196,6 +200,8 @@ impl<R, const N: usize> FaultBar2<R, N> {
         }
     }
     unsafe fn build(&mut self, pci: *mut c_void, bits: u32) -> Result<(), Error> {
+        // SAFETY: Called only from `initialize`/`initialize_board`, whose callers uphold the
+        // owned PCI/DMA-mask/module-context contract required by `bar2_table_backend`.
         unsafe {
             let fault = self.fault.as_ref().ok_or(Error::State)?;
             let extent = fault.unpublished_extent().map_err(Error::Fault)?;
@@ -289,6 +295,8 @@ impl<R, const N: usize> FaultBar2<R, N> {
     /// coherent, GPU-volatile system-memory PDB backing (not a VRAM descriptor).
     /// The actual format object and complete board plan must already be present.
     pub unsafe fn prepare_instance(&mut self, pci: *mut c_void, bits: u32) -> Result<(), Error> {
+        // SAFETY: Caller upholds `prepare_instance`'s `# Safety` contract (owned PCI/module
+        // serialization, unpublished root, valid board plan), forwarded to `build_instance`.
         unsafe {
             if self.phase != Phase::Staged || self.instance.is_some() {
                 return Err(Error::State);
@@ -301,6 +309,8 @@ impl<R, const N: usize> FaultBar2<R, N> {
         }
     }
     unsafe fn build_instance(&mut self, pci: *mut c_void, bits: u32) -> Result<(), Error> {
+        // SAFETY: Called only from `prepare_instance`, whose caller upholds the owned
+        // PCI/DMA-mask/module-context contract required by `bar2_table_backend`.
         unsafe {
             let plan = self.board.ok_or(Error::State)?;
             let root_address = self
@@ -422,6 +432,9 @@ impl<R, const N: usize> FaultBar2<R, N> {
     /// TLB/sysmembar/CPU-visible scratch setup. Keep this owner on this task while
     /// its operation guard is retained; do not recursively acquire that lock.
     pub unsafe fn issue_bind(&mut self, mode: BindMode, gpu: GpuId) -> Result<(), Error> {
+        // SAFETY: Caller upholds `issue_bind`'s `# Safety` contract (quiesced competing BAR2
+        // users, real runtime identity, complete board plan/instance, stays on acquiring task
+        // without recursive operation mutex acquisition).
         unsafe {
             if self.phase != Phase::Frozen
                 || self.board.is_none()
@@ -592,6 +605,9 @@ impl<R, const N: usize> FaultBar2<R, N> {
         timing: &mut T,
         session: &mut Session,
     ) -> Result<(), Error> {
+        // SAFETY: Caller upholds `begin_tlb_completion`'s `# Safety` contract (monolithic GV100
+        // path, no concurrent invalidates, same-GPU identity, stays on acquiring task without
+        // recursive operation mutex acquisition, all pins retained).
         unsafe {
             let bind = self.bind.ok_or(Error::State)?;
             if self.phase != Phase::Frozen
@@ -757,6 +773,8 @@ impl<R, const N: usize> FaultBar2<R, N> {
     /// fault producer reference before thaw. IRQ/deferred users must be joined.
     /// A CPU fence, BAR2 bind issuance or soft removal flag is not completion.
     pub unsafe fn thaw_after_gpu_quiescence(&mut self) -> Result<(), Error> {
+        // SAFETY: Caller upholds `thaw_after_gpu_quiescence`'s `# Safety` contract (every GPU
+        // root/walk/translation, fault producer, and IRQ/deferred consumer has been quiesced).
         unsafe {
             self.bind_registers = None;
             self.tlb_registers = None;

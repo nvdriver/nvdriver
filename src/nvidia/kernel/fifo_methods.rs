@@ -108,6 +108,8 @@ impl<M: Bar2Mapper> MethodBuffers<M> {
         pce_mask: u16,
         mapper: M,
     ) -> Result<Self, Failure<M>> {
+        // SAFETY: Caller upholds `prepare_system`'s `# Safety` contract (retained driver PCI
+        // lease, module context, non-recursive operation mutex), forwarded to `owner.prepare`.
         unsafe {
             let mut owner = Self {
                 pool: None,
@@ -132,6 +134,9 @@ impl<M: Bar2Mapper> MethodBuffers<M> {
         }
     }
     unsafe fn prepare(&mut self, pci: *mut c_void, bits: u8) -> Result<(), Error> {
+        // SAFETY: Called only from `prepare_system` with verified PCI/GPU ownership and
+        // non-recursive sleepable context; `_operation` is dropped before returning on this
+        // task, and `pci` is checked against `gpu` before `LinuxDma::from_owned_pci`.
         unsafe {
             let gpu = self.gpu.as_ref().ok_or(Error::State)?;
             if !gpu.matches_pci(pci) || !self.mapper.as_ref().ok_or(Error::State)?.matches_gpu(gpu)
@@ -183,6 +188,9 @@ impl<M: Bar2Mapper> MethodBuffers<M> {
     /// buffers. Caller must not already hold the GPU operation lock.
     pub fn map_queue(&mut self, queue: usize) -> Result<(), Error> {
         let gpu = self.gpu.as_ref().ok_or(Error::State)?;
+        // SAFETY: This owner was admitted by `prepare_system` in module context; per this
+        // method's contract, caller runs in sleepable context without holding this GPU's
+        // operation mutex, and `operation` is dropped on this task before returning.
         let mut operation = unsafe { gpu.lock_register_io() }.map_err(Error::Gpu)?;
         self.map_queue_with_operation(queue, &mut operation)
     }
@@ -225,6 +233,9 @@ impl<M: Bar2Mapper> MethodBuffers<M> {
             self.pins[queue] = Some(pool.pin(handle, PinKind::GpuMapping).map_err(Error::Dma)?);
         }
         let mapper = self.mapper.as_mut().ok_or(Error::State)?;
+        // SAFETY: `descriptor` is this GPU's coherent DMA mapping from `self.pool`,
+        // `self.pins[queue]` retains a `PinKind::GpuMapping` pin until `remove` succeeds in
+        // `close_inner`, and `operation`/`mapper` were verified to match `gpu`.
         let attempt = unsafe { mapper.insert_system_coherent(descriptor, operation) };
         self.mappings[queue] = attempt.mapping;
         attempt.status.map_err(Error::Mapping)?;
@@ -296,6 +307,9 @@ impl<M: Bar2Mapper> MethodBuffers<M> {
             return Err(Error::State);
         }
         let mut operation = match self.gpu.as_ref() {
+            // SAFETY: This owner was admitted by `prepare_system` in module context; per `close`'s
+            // contract, caller runs in sleepable context without holding this GPU's operation
+            // mutex, and `operation` is dropped on this task before returning.
             Some(gpu) => match unsafe { gpu.lock_register_io() } {
                 Ok(operation) => Some(operation),
                 Err(-19) => None,
@@ -332,6 +346,8 @@ impl<M: Bar2Mapper> MethodBuffers<M> {
         self.allocated = false;
         for queue in (0..policy::RUNQUEUES).rev() {
             if let Some(mapping) = self.mappings[queue].as_mut() {
+                // SAFETY: `self.published` was verified `false` above (either never published or
+                // caller proved hardware quiescence via `mark_quiescent`), satisfying `remove`.
                 unsafe {
                     self.mapper
                         .as_mut()
@@ -363,12 +379,16 @@ impl<M: Bar2Mapper> MethodBuffers<M> {
         }
         if let Some(mapper) = self.mapper.as_mut() {
             mapper.close().map_err(Error::Mapping)?;
+            // SAFETY: `mapper.close()` succeeded above and `self.mapper` is cleared immediately
+            // below, so the `ManuallyDrop` value is dropped at most once.
             unsafe {
                 ManuallyDrop::drop(mapper);
             }
             self.mapper = None;
         }
         if let Some(mut gpu) = self.gpu.take() {
+            // SAFETY: `gpu` was moved out via `take()` after all mappings, DMA pools, and
+            // `mapper` closed, and is dropped at most once.
             unsafe {
                 ManuallyDrop::drop(&mut gpu);
             }
