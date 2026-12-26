@@ -82,10 +82,7 @@ pub struct Loader {
     pub data_size: u32,
 }
 fn field(bytes: &[u8], offset: usize) -> Result<u32, Error> {
-    bytes
-        .get(offset..offset + 4)
-        .map(|word| u32::from_le_bytes([word[0], word[1], word[2], word[3]]))
-        .ok_or(Error::Descriptor)
+    crate::le::get::u32(bytes, offset).ok_or(Error::Descriptor)
 }
 impl Loader {
     /// A descriptor record as the driver object stores it. A record whose
