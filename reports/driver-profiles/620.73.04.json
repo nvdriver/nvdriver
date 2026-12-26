@@ -221,10 +221,10 @@
   {
    "section": "hardware",
    "id": "hardware:class-db-coverage",
-   "text": "Class database coverage: 615.71.09: AD102, AD103, AD104, AD106, AD107; 620.73.04: AD102, AD103, AD104, AD106, AD107, GB202, GB203, GB205, GB206, GB207. Only extracted chip definitions are compared; unlisted chips are unknown.",
+   "text": "Class database coverage: 615.71.09: AD102, AD103, AD104, AD106, AD107, TU102, TU104, TU106, TU116, TU117; 620.73.04: AD102, AD103, AD104, AD106, AD107, GB202, GB203, GB205, GB206, GB207, TU102, TU104, TU106, TU116, TU117. Only extracted chip definitions are compared; unlisted chips are unknown.",
    "blocking": false,
    "detail": "",
-   "evidence": "005c3a41addabdce"
+   "evidence": "bdfd1d8f293a8025"
   },
   {
    "section": "hardware",
@@ -265,6 +265,46 @@
    "blocking": true,
    "detail": "analysis/driver-profiles/615.71.09/class-db.json -> analysis/driver-profiles/620.73.04/class-db.json",
    "evidence": "c29098c31e68baf3"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:chip-id:GB202",
+   "text": "Chip identity `GB202`: None -> 434; review admission and routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "1076dfd143eeaab5"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:chip-id:GB203",
+   "text": "Chip identity `GB203`: None -> 435; review admission and routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "45098e7686b627a3"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:chip-id:GB205",
+   "text": "Chip identity `GB205`: None -> 437; review admission and routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "e738f18bf2b9ebd1"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:chip-id:GB206",
+   "text": "Chip identity `GB206`: None -> 438; review admission and routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "1cb3269ed96a0ea0"
+  },
+  {
+   "section": "hardware",
+   "id": "hardware:chip-id:GB207",
+   "text": "Chip identity `GB207`: None -> 439; review admission and routing.",
+   "blocking": true,
+   "detail": "",
+   "evidence": "85f3fc69490bed7e"
   },
   {
    "section": "vectors",
@@ -532,6 +572,14 @@
   },
   {
    "section": "functions",
+   "id": "function:channelAllocate",
+   "text": "`channelAllocate` body changed (src/nvidia/src/kernel/rmapi/nv_gpu_ops.c); cited in src/nvidia/src/gpu/kchan.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "d7850fa85163a5cb"
+  },
+  {
+   "section": "functions",
    "id": "function:embeddedParamCopyIn",
    "text": "`embeddedParamCopyIn` body changed (src/nvidia/src/kernel/rmapi/embedded_param_copy.c); cited in src/nvidia/src/gpu/gsp_pointer_controls.rs, src/nvidia/src/rmapi/gpu_tests.rs, src/nvidia/src/rmapi/node.rs, src/nvidia/src/rmapi/server.rs",
    "blocking": true,
@@ -548,6 +596,22 @@
   },
   {
    "section": "functions",
+   "id": "function:nvGpuOpsDupAddressSpace",
+   "text": "`nvGpuOpsDupAddressSpace` body changed (src/nvidia/src/kernel/rmapi/nv_gpu_ops.c); cited in src/nvidia/src/rmapi/gpu.rs, src/nvidia/src/rmapi/gpu_tests.rs, src/nvidia/src/rmapi/node.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "2cd1680622a31958"
+  },
+  {
+   "section": "functions",
+   "id": "function:nvGpuOpsGetChannelResourcePtes",
+   "text": "`nvGpuOpsGetChannelResourcePtes` body changed (src/nvidia/src/kernel/rmapi/nv_gpu_ops.c); cited in src/nvidia/src/uvm/mmu_v2.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "1f3b2a71b98d6615"
+  },
+  {
+   "section": "functions",
    "id": "function:nvGpuOpsRetainChannel",
    "text": "`nvGpuOpsRetainChannel` body changed (src/nvidia/src/kernel/rmapi/nv_gpu_ops.c); cited in src/nvidia/kernel/ga10x_objects.rs, src/nvidia/src/rmapi/channel.rs",
    "blocking": true,
@@ -561,6 +625,22 @@
    "blocking": true,
    "detail": "",
    "evidence": "e0ab6b58d1672f75"
+  },
+  {
+   "section": "functions",
+   "id": "function:osGetTimeoutParams",
+   "text": "`osGetTimeoutParams` body changed (src/nvidia/arch/nvalloc/unix/src/os.c); cited in src/nvidia/kernel/ga10x_scrub.rs, src/nvidia/kernel/uvm_kchan.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "dc90d4cf6a19fcc7"
+  },
+  {
+   "section": "functions",
+   "id": "function:osRmInitRm",
+   "text": "`osRmInitRm` body changed (src/nvidia/arch/nvalloc/unix/src/osinit.c); cited in src/nvidia/src/gpu/ga10x_gsp.rs, src/nvidia/src/gpu/gsp_gmc.rs",
+   "blocking": true,
+   "detail": "",
+   "evidence": "cb451b87c47dbea7"
   },
   {
    "section": "functions",

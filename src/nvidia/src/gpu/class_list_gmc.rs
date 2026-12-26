@@ -1,4 +1,4 @@
-//! `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` as the 615.71.09 CPU-RM answers it on an AD10x GPU run by GSP-RM
+//! `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` as the 615.71.09 CPU-RM answers it on a TU10x/TU11x or AD10x GPU run by GSP-RM
 //! (`deviceCtrlCmdGpuGetClasslistV2_IMPL` -> `gpuGetClassList(pGpu, .., ENG_INVALID)`, device_ctrl.c,
 //! gpu_resource_desc.c), from the chip's class database ([`super::class_db_615`]).
 //!
@@ -246,7 +246,13 @@ pub fn chip_db(
 /// Exact chips whose existing local class-list route is retained. This
 /// records dispatch policy, not a physical qualification certificate. New
 /// entries require review of class/report semantics and normal validation.
-pub const LOCAL_CLASS_CHIPS: &[u32] = &[0x192, 0x193, 0x194, 0x196, 0x197];
+pub const LOCAL_CLASS_CHIPS: &[u32] = &[
+    // AD102, AD103, AD104, AD106, AD107
+    0x192, 0x193, 0x194, 0x196, 0x197,
+    // TU102, TU104, TU106, TU117, TU116: same removal rules (`gpuCheckEngineWithOrderList_KERNEL` and
+    // `kfifoCheckEngine` bind the same implementations on TU10x/TU11x as on AD10x in 615.71.09)
+    0x162, 0x164, 0x166, 0x167, 0x168,
+];
 
 /// Metadata and dispatch permission are intentionally separate. The caller
 /// supplies the reviewed allowlist; no chip is admitted by metadata alone.
