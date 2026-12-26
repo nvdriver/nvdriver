@@ -1270,6 +1270,11 @@ pub trait ScrubCeHw {
     fn defer_sched_enable(&self, _runlist: u32) -> bool {
         false
     }
+    /// Returns `true` while nothing may end the journaled hold of `runlist`, whoever owns the bit and
+    /// whatever its original state: the retry of the hold is also what ends a halt of the SMs.
+    fn hold_sched_restore(&self, _runlist: u32) -> bool {
+        false
+    }
     /// Returns `true` when `runlist`'s current hardware `NV_PFIFO_SCHED_DISABLE` bit is a
     /// temporary HBM-owned pause (rather than a genuinely pre-disabled runlist), so RC
     /// captures `orig_disabled = false` instead of treating HBM's pause as the original state.
@@ -1330,6 +1335,9 @@ pub fn restore_or_release_sched_bit<H: ScrubCeHw>(
     runlist: u32,
     orig_disabled: bool,
 ) -> bool {
+    if hw.hold_sched_restore(runlist) {
+        return false;
+    }
     let rl_bit = 1u32 << (runlist & 31);
     let cur_sched = hw.rd32(REG_PFIFO_SCHED_DISABLE);
     if is_invalid_pri_word(cur_sched) {
@@ -2651,6 +2659,7 @@ mod tests {
         pending_sched_restore_mask: u32,
         pending_sched_orig_mask: u32,
         keep_sched_disabled_mask: u32,
+        hold_sched_restore_mask: u32,
     }
 
     impl MockCeHw {
@@ -2689,6 +2698,7 @@ mod tests {
                 pending_sched_restore_mask: 0,
                 pending_sched_orig_mask: 0,
                 keep_sched_disabled_mask: 0,
+                hold_sched_restore_mask: 0,
             }
         }
     }
@@ -2760,6 +2770,29 @@ mod tests {
         }
         fn keep_sched_disabled(&self, runlist: u32) -> bool {
             (self.keep_sched_disabled_mask & (1u32 << (runlist & 31))) != 0
+        }
+        fn hold_sched_restore(&self, runlist: u32) -> bool {
+            (self.hold_sched_restore_mask & (1u32 << (runlist & 31))) != 0
+        }
+    }
+
+    /// A held restore writes nothing and stays in the journal, also when another owner keeps the runlist
+    /// off or when it was off before.
+    #[test]
+    fn a_held_restore_stays_in_the_journal() {
+        for (keep, orig_disabled) in [(0, false), (0, true), (1, false), (1, true)] {
+            let mut hw = MockCeHw::new();
+            hw.regs.insert(REG_PFIFO_SCHED_DISABLE, 1);
+            hw.pending_sched_restore_mask = 1;
+            hw.pending_sched_orig_mask = u32::from(orig_disabled);
+            hw.keep_sched_disabled_mask = keep;
+            hw.hold_sched_restore_mask = 1;
+            assert!(!retry_pending_sched_restore(&mut hw, 0));
+            assert_eq!(hw.pending_sched_restore_mask, 1, "{keep} {orig_disabled}");
+            assert!(hw.writes.is_empty());
+            hw.hold_sched_restore_mask = 0;
+            assert!(retry_pending_sched_restore(&mut hw, 0));
+            assert_eq!(hw.pending_sched_restore_mask, 0, "{keep} {orig_disabled}");
         }
     }
 

@@ -158,6 +158,7 @@ pub mod gsp_ucode;
 pub mod gsp_xid;
 pub mod gv100_adc_fuses;
 pub mod gv100_ce_scrub;
+pub mod gv100_gr_halt;
 pub mod gv100_irq_service;
 pub mod gv100_p0_boost;
 pub mod gv100_pmu_tables;

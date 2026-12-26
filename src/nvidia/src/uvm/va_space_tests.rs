@@ -59,6 +59,8 @@ struct Mock {
     /// `channel_stop::gsp_stop_channel` as for a graphics channel with a subdevice. `None`:
     /// the stop is confirmed without any control.
     stop_replies: Option<[Result<u32, i32>; 2]>,
+    /// Channels stopped through `stop_channel_for_teardown`, in order.
+    teardown_stops: Vec<u64>,
     /// Injected flag simulating an unconfirmed rollback TLB invalidate after `map_external`.
     rollback_pending: bool,
     rollback_settles: bool,
@@ -569,6 +571,16 @@ impl Backend for Mock {
             "bind_channel",
             format!("bind_channel {channel:x} {}", pairs.join(",")),
         ))
+    }
+    fn stop_channel_for_teardown(
+        &mut self,
+        gpu_va_space: u64,
+        channel: u64,
+        immediate: bool,
+    ) -> Result<ChannelStop, Unavailable> {
+        assert!(self.instance_table.contains(&(gpu_va_space, channel)));
+        self.teardown_stops.push(channel);
+        self.stop_channel(channel, immediate)
     }
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable> {
         // stock passes va_space->user_channel_stops_are_immediate, which is 0 outside a test
@@ -1666,6 +1678,23 @@ fn an_unconfirmed_pageable_takeover_refuses_the_external_range() {
 
 /// `uvm_va_space_mm_shutdown` ([OGKM 615] `uvm_va_space_mm.c:328-427`): channels stopped, then detached; no
 /// GPU or channel is registered afterwards, and the mm is released.
+/// A backend may reset the engine for a teardown stop, which ends every context of the channel's group:
+/// UVM_UNREGISTER_CHANNEL, after which the program goes on, never asks for one.
+#[test]
+fn only_a_stop_of_the_whole_gpu_va_space_is_a_teardown_stop() {
+    let (mut file, mut mock) = ready();
+    for object in [0x84, 0x85, 0x86] {
+        assert_eq!(
+            register_channel(&mut file, &mut mock, &UUID_A, object, 0, 0),
+            0
+        );
+    }
+    assert_eq!(unregister_channel(&mut file, &mut mock, 0x84), 0);
+    assert!(mock.teardown_stops.is_empty());
+    file.release(&mut mock).unwrap();
+    assert_eq!(mock.teardown_stops, [0x9085, 0x9086]);
+}
+
 #[test]
 fn mm_shutdown_stops_and_detaches_the_channels_and_closes_registration() {
     let (mut file, mut mock) = ready();
@@ -1676,6 +1705,7 @@ fn mm_shutdown_stops_and_detaches_the_channels_and_closes_registration() {
     mock.taken();
     file.mm_shutdown(&mut mock).unwrap();
     assert_eq!(mock.taken(), ["stop_channel 9084", "release_channel 9084"]);
+    assert_eq!(mock.teardown_stops, [0x9084]);
     // The mm is released: it cannot be bound again (UVM_VA_SPACE_MM_STATE_RELEASED).
     let mut block = [9u8, 0, 0, 0, 0xee, 0xee, 0xee, 0xee];
     let mut caller = TestFile::open();

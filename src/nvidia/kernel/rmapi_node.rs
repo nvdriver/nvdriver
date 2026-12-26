@@ -3992,11 +3992,15 @@ fn live_stop_unconfirmed(evict: NvStatus) -> bool {
 /// stock, whose UVM unmaps whatever RM answered: unmapping makes a channel that still runs fault, and RC stops it.
 /// Keeping its mappings instead let such a kernel run on into the preempt-timeout recovery, which lost a GV100
 /// (#2107: a killed kernel storing to memory).
+///
+/// With `teardown`, the GPU and the RM VA space of a GPU VA space whose channels all stop for good, a preempt that
+/// timed out is followed by [`recover_stuck_group`], so that the kernel is gone before UVM unmaps (#2143).
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn stop_channel_context(
     client: u32,
     handle: u32,
     immediate: bool,
+    teardown: Option<(u32, u64)>,
 ) -> nv_rs_core::uvm::channel_stop::ChannelStop {
     use nv_rs_core::uvm::channel_stop::ChannelStop;
     unsafe {
@@ -4011,11 +4015,95 @@ pub(crate) unsafe fn stop_channel_context(
         let node = &mut *ptr;
         let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
         let evict = stop_live_channel(&mut node.classes.channels, engines, client, handle);
+        if let Some(going) = teardown.filter(|_| evict == Some(NvStatus(0x65))) {
+            recover_stuck_group(client, handle, going);
+        }
         // Only a stop that could not be made is unconfirmed; a preempt timeout is a stop.
         if evict.is_some_and(live_stop_unconfirmed) {
             return ChannelStop::Unconfirmed;
         }
         ChannelStop::Stopped
+    }
+}
+
+/// Ends the kernel of a group that did not leave GR0 in time, while its memory is still mapped: turns the
+/// group off for good, halts the SMs and resets GR0 (`LiveEngine::rc_reset_stuck_gr0`). Without it the
+/// kernel runs on until it faults on what UVM unmapped (Xid 31). When the SMs do not halt there is no
+/// reset, and the unmap and RC end the kernel as before (stock divergence SD-2960).
+/// `going` is the GPU and the RM VA space that UVM tears down. A channel that does not run there is left alone:
+/// its group may live on.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn recover_stuck_group(client: u32, handle: u32, going: (u32, u64)) {
+    // SAFETY: the caller holds `nv_rs_rmapi_node_lock`, which guards the RM node and the live engines.
+    // The IRQ handle is quiesced before the engine is borrowed and rearmed after its last use.
+    unsafe {
+        let node = &mut *RMAPI_NODE_PTR;
+        let info = node.classes.channels.channel_info(client, handle);
+        let Some(info) = info.filter(|info| info.runlist == 0) else {
+            return;
+        };
+        let space = node.classes.resolve_space_id(client, info.space, info.space, handle);
+        if info.gpu != going.0
+            || nv_rs_core::uvm::va_space::verify_channel_va_space(Some(going), (info.gpu, space))
+                != nv_rs_core::uvm::status::OK
+        {
+            return;
+        }
+        let channels = &mut node.classes.channels;
+        // Only a GV100 can halt and reset GR0 here; on another GPU nothing is touched.
+        let halts_gr0 = (*ptr::addr_of!(LIVE_ENGINES))
+            .by_gpu(info.gpu)
+            .is_some_and(|eng| eng.active && eng.arch_mode == crate::rmapi_engine::EngineArchMode::VoltaGv100);
+        if !halts_gr0 {
+            return;
+        }
+        let irq = crate::rmapi_engine::lookup_live_irq_handle(info.gpu);
+        if !irq.is_null() && crate::rmapi_engine::quiesce_irq_handle(irq) != 0 {
+            return;
+        }
+        let mut faults = crate::rmapi_engine::FatalFaultBatch::new(info.gpu);
+        let mut generation = 0;
+        let mut pci = ptr::null_mut();
+        // Kept from the check that skipped the refresh: the reset may end before the next one.
+        let mut reset_in_flight = false;
+        let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
+        if let Some(eng) = engines.by_gpu_mut(info.gpu).filter(|eng| eng.active) {
+            generation = eng.runtime_gen;
+            pci = eng.pci;
+            // Without the group off there is no reset, but the IRQ below still needs the refresh.
+            if channels.disable_group_for_reset(eng, client, info.group, info.space)
+                == nv_rs_core::rmapi::status::OK
+            {
+                let instance = info.instance.address;
+                let sole = channels.can_reset_shared_gr0_for_instance(info.gpu, instance);
+                let table = &*channels;
+                let _ = eng.rc_reset_stuck_gr0(sole, &|inst| {
+                    table.group_owns_instance(info.gpu, client, info.group, instance, inst)
+                });
+            }
+            reset_in_flight = crate::rmapi_engine::is_gr_reset_in_flight(pci);
+            if !irq.is_null() && !reset_in_flight {
+                eng.refresh_pgraph_irq_servicer(false, &mut faults);
+            }
+        }
+        // As in `nv_rs_rmapi_rc_recover_fault`: captured faults first, then the IRQ, which waits for a
+        // GR0 reset that the runtime thread still owns.
+        crate::rmapi_engine::schedule_pgraph_rc_batch(info.gpu, generation, &mut faults);
+        if irq.is_null() {
+            return;
+        }
+        if reset_in_flight || crate::rmapi_engine::is_gr_reset_in_flight(pci) {
+            crate::rmapi_engine::mark_irq_rearm_after_gr_reset(info.gpu, pci);
+            if !crate::rmapi_engine::is_gr_reset_in_flight(pci) {
+                crate::rmapi_engine::notify_gr_reset_complete(pci);
+            }
+        } else {
+            let err = crate::rmapi_engine::rearm_irq_handle(irq);
+            if err != 0 {
+                crate::rmapi_engine::note_irq_rearm_failure(pci, err);
+            }
+        }
     }
 }
 

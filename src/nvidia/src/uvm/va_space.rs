@@ -756,6 +756,18 @@ pub trait Backend {
     /// `va_space->user_channel_stops_are_immediate` (`uvm_user_channel.c:787-788`), and
     /// whether anything confirms that the channel stopped.
     fn stop_channel(&mut self, channel: u64, immediate: bool) -> Result<ChannelStop, Unavailable>;
+    /// [`Self::stop_channel`] when every channel of the GPU VA space stops for good. A backend whose
+    /// GPU can't stop a running kernel in time may then reset the engine: no channel of the group is
+    /// to run again, and only if the channel does run in `gpu_va_space`, the one that goes. Not for
+    /// `UVM_UNREGISTER_CHANNEL`, whose program and other channels live on.
+    fn stop_channel_for_teardown(
+        &mut self,
+        _gpu_va_space: u64,
+        channel: u64,
+        immediate: bool,
+    ) -> Result<ChannelStop, Unavailable> {
+        self.stop_channel(channel, immediate)
+    }
     /// The deferred channel free: fault buffer flush and `ReleaseChannel`.
     fn release_channel(&mut self, channel: u64) -> Result<(), Unavailable>;
     /// `uvm_mem_alloc` of zeroed system memory and its kernel CPU mapping.
@@ -2329,7 +2341,11 @@ impl<const R: usize, const C: usize> VaSpace<R, C> {
         else {
             return Ok(());
         };
-        let stop = backend.stop_channel(channel, self.user_channel_stops_are_immediate)?;
+        let immediate = self.user_channel_stops_are_immediate;
+        let stop = match self.gpu_va_space(gpu) {
+            Some(space) => backend.stop_channel_for_teardown(space, channel, immediate)?,
+            None => backend.stop_channel(channel, immediate)?,
+        };
         if stop == ChannelStop::Unconfirmed {
             self.hold_unstopped(backend, gpu)?;
         }

@@ -1842,6 +1842,16 @@ Existing entries keep their original numbers.
 - **Code**: `src/nvidia/kernel/rmapi_engine.rs` (`PREEMPT_LIMIT_US`).
 - **Status**: Open.
 
+### SD-2960: a GV100 kernel that outlives its program is ended by a GR0 reset, not by a compute preempt
+
+- **Stock**: 580.178.04 runs CUDA on a V100 with compute-instruction-level preemption (CILP): the group preempt of UVM's channel stop saves the kernel in the middle of an instruction stream and completes, and UVM then unmaps (`docs/FIELD-REPORT-v100-sxm2-stock-baseline.md`; no Xid after a kill [O]).
+- **nvdriver**: without CILP a running kernel does not leave GR0 in 100 ms (TIMEOUT 0x65). When all channels of the GPU VA space stop for good, `recover_stuck_group` checks that the channel runs in the RM VA space of that GPU VA space, turns the group off, preempts runlist 0, raises the stop trigger of all SMs, and resets GR0 once every SM reports `LOCKED_DOWN`, no PBDMA of the runlist has a context loaded and GR0 still has a context of the group. Without that confirmation there is no reset, and UVM unmaps under the running kernel as before. The recovery of a channel halts the SMs too, but resets GR0 also when they do not halt (with an MMU fault pending they never do); while a PBDMA has a context loaded it resets GR0 only if no other group is on the runlist.
+- **Why**: the kernel must be gone before its memory is unmapped, or it faults (Xid 31, #2143), and the GR0 reset that followed took down another program whose context a PBDMA had already loaded (Xid 32). A reset with SMs still storing to memory lost the GPU (#2107). The registers and the order are nvgpu's (`gv11b_gr_suspend_all_sms`, `gv11b_fifo_teardown_ch_tsg`).
+- **Stock's likely reason**: Guess: with CILP a preempt always completes, so stock needs a reset only for a hung engine.
+- **Suspect it when**: a program on a GV100 fails with 719 at the moment another one is killed, or GR0 is lost after a kill.
+- **Code**: `src/nvidia/kernel/rmapi_node.rs` (`recover_stuck_group`), `src/nvidia/kernel/rmapi_engine.rs` (`gv100_halt_gr0`), `src/nvidia/src/gpu/gv100_gr_halt.rs`.
+- **Status**: Open; CILP (#2373) removes the need.
+
 ## Timer
 
 ### SD-71: a GPU time that cannot be read is an error, except in the time correlation

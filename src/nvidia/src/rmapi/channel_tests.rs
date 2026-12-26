@@ -9666,6 +9666,50 @@ fn the_retry_of_a_start_leaves_the_other_channels_alone() {
     }
 }
 
+/// A group may have channels in more than one address space. When one space goes, a channel of the
+/// other may live on, so the group is not turned off for an engine reset.
+#[test]
+fn a_group_is_turned_off_for_a_reset_only_when_all_of_it_is_in_the_space_that_goes() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    let (client, space) = (world.client, record(&world, CH0).space);
+    world.engine.take();
+    let channels = &mut world.node.classes.channels;
+    let other = channels.disable_group_for_reset(&mut world.engine, client, COPY_TSG, space + 1);
+    assert_eq!(other, status::INVALID_STATE);
+    assert!(world.engine.take().is_empty());
+    assert!(record(&world, CH0).enabled);
+    let channels = &mut world.node.classes.channels;
+    let same = channels.disable_group_for_reset(&mut world.engine, client, COPY_TSG, space);
+    assert_eq!(same, status::OK);
+    assert!(!record(&world, CH0).enabled);
+}
+
+/// A group whose first member is in the space that goes, but whose sibling is not, is left alone.
+#[test]
+fn a_group_with_a_sibling_in_another_space_is_not_turned_off_for_a_reset() {
+    let mut world = World::new();
+    running_copy_group(&mut world);
+    assert_eq!(
+        world
+            .channel(COPY_TSG, CH1, &ChannelParams::workload(0, 0, 0))
+            .0,
+        0
+    );
+    let (client, space) = (world.client, record(&world, CH0).space);
+    let channels = &mut world.node.classes.channels;
+    let mut members = channels.channels.iter_mut().flatten();
+    let sibling = members.find(|member| member.handle == CH1).unwrap();
+    sibling.space = space + 1;
+    sibling.enabled = true;
+    world.engine.take();
+    let channels = &mut world.node.classes.channels;
+    let result = channels.disable_group_for_reset(&mut world.engine, client, COPY_TSG, space);
+    assert_eq!(result, status::INVALID_STATE);
+    assert!(world.engine.take().is_empty());
+    assert!(record(&world, CH0).enabled && record(&world, CH1).enabled);
+}
+
 /// The block after a recovery that was not confirmed ends with the confirmed teardown of the
 /// members that ran: for a delayed channel that waited, and for one in the emptied group.
 #[test]
