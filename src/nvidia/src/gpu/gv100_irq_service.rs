@@ -4587,69 +4587,29 @@ mod tests {
             })
             .collect();
         assert_eq!(due, [5, 13, 29, 61, 121]);
-        struct Io<'a>(&'a [(u32, Result<u32, NvStatus>)], usize, usize);
-        impl RegisterIo for Io<'_> {
-            fn read32(&mut self, o: u32) -> Result<u32, NvStatus> {
-                self.1 += 1;
-                let d = Ok(if o == 0 { 0x1400_00a1 } else { 0 });
-                self.0.iter().find(|x| x.0 == o).map_or(d, |x| x.1)
-            }
-            fn write32(&mut self, _: u32, _: u32) -> Result<(), NvStatus> {
-                self.2 += 1;
-                Ok(())
-            }
-        }
-        let mut z = Io(&[], 0, 0);
-        assert!(!storm_retry_precheck(&mut z, 0) && z.1 == 0 && z.2 == 0);
         let (f, g) = (PMC_BIT_PFIFO, PMC_BIT_PGRAPH);
-        let (e, bf) = (Err(NvStatus(0x65)), Ok(0xbadf_1300));
-        let ck = |rows: &[(u32, Result<u32, NvStatus>)], m, w| {
-            let mut io = Io(rows, 0, 0);
-            assert_eq!((storm_retry_precheck(&mut io, m), io.2), (w, 0));
-        };
-        for v in [Ok(0), Ok(u32::MAX), bf, e] {
-            ck(&[(0, v)], f, false);
-        }
-        for (r, v, m) in [
-            (PMC_INTR_0, bf, f),
-            (PFIFO_INTR_0, bf, f),
+        let (e, pri) = (Err(NvStatus(0x65)), Ok(0xbadf_1300));
+        for (reg, value, stuck) in [
+            (PMC_BOOT_0, e, 0),
+            (PMC_BOOT_0, Ok(0), f),
+            (PMC_BOOT_0, Ok(u32::MAX), f),
+            (PMC_BOOT_0, pri, f),
+            (PMC_BOOT_0, e, f),
+            (PMC_INTR_0, pri, f),
+            (PFIFO_INTR_0, pri, f),
             (PGRAPH_INTR, e, g),
+            (PMC_INTR_0, Ok(f), f),
+            (PMC_INTR_0, Ok(g), g),
+            (PMC_INTR_0, Ok(PMC_BIT_HUB), PMC_BIT_HUB),
         ] {
-            ck(&[(r, v)], m, false);
+            let mut io = mk_pri(&[], Some((reg, value, 1)));
+            assert!(!storm_retry_precheck(&mut io, stuck) && io.2.is_empty());
         }
-        for m in [f, g, PMC_BIT_HUB] {
-            ck(&[(PMC_INTR_0, Ok(m))], m, false);
-        }
-        ck(&[(PMC_INTR_0, Ok(0)), (PFIFO_INTR_0, Ok(0))], f, true);
-        ck(&[(PMC_INTR_0, Ok(f)), (PFIFO_INTR_0, Ok(1))], f, true);
-        ck(&[(PMC_INTR_0, Ok(g)), (PGRAPH_INTR, Ok(0x10))], g, true);
-        // Quiesced partial recovery must not write EOI or PMC_INTR_EN_SET_0; ordinary IRQ thread still rearms sibling.
-        for quiesced in [true, false] {
-            let mut gpu = FakeGpu::new();
-            gpu.stuck_pmc = f;
-            gpu.regs.insert(PMC_INTR_0, f);
-            gpu.regs.insert(PFIFO_INTR_0, 1);
-            let mut s = StormGuardedServicer::new(f | g);
-            let mut o = ServiceOutcome::default();
-            let mut noop = ();
-            let res = if quiesced {
-                s.quiesced_refresh_into_with_sink(&mut gpu, &mut o, &mut noop)
-            } else {
-                s.thread_service_into_with_sink(&mut gpu, &mut o, &mut noop)
-            };
-            assert!(res.is_ok() && o.stuck_mask == f);
-            assert_eq!(
-                (
-                    o.rearmed_mask,
-                    gpu.get(PMC_INTR_EN_0),
-                    gpu.regs.contains_key(&XVE_EOI)
-                ),
-                if quiesced {
-                    (0, 0, false)
-                } else {
-                    (g, g, true)
-                }
-            );
-        }
+        let mut io = mk_pri(&[(PFIFO_INTR_0, 1)], None);
+        assert!(storm_retry_precheck(&mut io, f) && io.2.is_empty());
+        let mut gpu = FakeGpu::new();
+        gpu.set(PMC_BOOT_0, 0x1400_00a1);
+        gpu.set(PGRAPH_INTR, PGRAPH_INTR_SW_METHOD);
+        assert!(storm_retry_precheck(&mut gpu, g));
     }
 }

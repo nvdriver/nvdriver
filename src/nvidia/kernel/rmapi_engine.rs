@@ -99,13 +99,13 @@ unsafe extern "C" {
     fn nv_rs_uvm_fault_poll_start();
     fn nv_rs_uvm_fault_poll_stop();
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id: u32, mark_poll_retry: bool) -> u64;
+    pub(crate) fn nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id: u32, mark_poll_retry: bool) -> u64;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_pgraph_rc_release_slots(gpu_id: u32, reservation_epoch: u64, slots: u32);
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_pgraph_rc_request_poll(gpu_id: u32);
+    fn nv_rs_rmapi_pgraph_rc_request_poll(gpu_id: u32, work: u8);
     #[cfg(not(nv_rs_edu_guest))]
-    fn nv_rs_rmapi_schedule_pgraph_rc_fault(
+    pub(crate) fn nv_rs_rmapi_schedule_pgraph_rc_fault(
         gpu_id: u32,
         runtime_gen: u64,
         inst_ptr: u64,
@@ -792,8 +792,6 @@ static LIVE_IRQ_HANDLE: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
 const GR_RESET_DEFER_POLL: u32 = 1 << 0;
 #[cfg(not(nv_rs_edu_guest))]
 const GR_RESET_DEFER_IRQ_REARM: u32 = 1 << 1;
-#[cfg(not(nv_rs_edu_guest))]
-const DEFER_STORM_IRQ_RETRY: u32 = 1 << 2;
 static GR_RESET_DEFER_GPU: [AtomicU32; MAX_LIVE_GPUS] = [const { AtomicU32::new(0) }; MAX_LIVE_GPUS];
 static GR_RESET_DEFER_PCI: [AtomicPtr<c_void>; MAX_LIVE_GPUS] =
     [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_LIVE_GPUS];
@@ -842,13 +840,21 @@ pub(crate) fn mark_poll_after_gr_reset(gpu_id: u32, pci: *mut c_void) {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-pub(crate) fn take_deferred_irq_refresh(gpu_id: u32) -> Option<bool> {
-    let i = (gpu_id != 0).then(|| {
-        (0..MAX_LIVE_GPUS).find(|&i| GR_RESET_DEFER_GPU[i].load(Ordering::Acquire) == gpu_id)
-    })??;
-    let prev = GR_RESET_DEFER_FLAGS[i].swap(0, Ordering::AcqRel);
-    if (prev & GR_RESET_DEFER_IRQ_REARM) != 0 { Some(false) } else { ((prev & DEFER_STORM_IRQ_RETRY) != 0).then_some(true) }
+pub(crate) fn take_irq_rearm_after_gr_reset(gpu_id: u32) -> bool {
+    if gpu_id == 0 {
+        return false;
+    }
+    for i in 0..MAX_LIVE_GPUS {
+        if GR_RESET_DEFER_GPU[i].load(Ordering::Acquire) == gpu_id {
+            let prev = GR_RESET_DEFER_FLAGS[i].swap(0, Ordering::AcqRel);
+            return (prev & GR_RESET_DEFER_IRQ_REARM) != 0;
+        }
+    }
+    false
 }
+
+pub(crate) const IRQ_WORK_POLL: u8 = 1;
+pub(crate) const IRQ_WORK_STORM: u8 = 2;
 
 /// 1 Hz `nvidia_rs_rtN` retry (no `nv_rs_rmapi_lock`, `stock divergence SD-291`).
 #[cfg(not(nv_rs_edu_guest))]
@@ -863,9 +869,8 @@ pub(crate) fn tick_stuck_irq_retry(gpu_id: u32, pci: *mut c_void, io: &mut impl 
     let (next, due) = storm_retry_backoff_step(ctx.retry_backoff.load(Ordering::Acquire));
     ctx.retry_backoff.store(next, Ordering::Release);
     if due && storm_retry_precheck(io, stuck) {
-        mark_gr_reset_deferred(gpu_id, pci, GR_RESET_DEFER_POLL | DEFER_STORM_IRQ_RETRY);
         // SAFETY: `nv_rs_rmapi_pgraph_rc_request_poll` takes only its spinlock and queues work.
-        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id) };
+        unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id, IRQ_WORK_STORM) };
     }
 }
 
@@ -898,7 +903,8 @@ pub(crate) fn notify_gr_reset_complete(pci: *mut c_void) {
         {
             let gpu_id = GR_RESET_DEFER_GPU[i].load(Ordering::Acquire);
             if gpu_id != 0 {
-                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id) };
+                // SAFETY: the queue accepts a GPU ID and an ordinary poll bit.
+                unsafe { nv_rs_rmapi_pgraph_rc_request_poll(gpu_id, IRQ_WORK_POLL) };
             }
             return;
         }
@@ -9816,10 +9822,15 @@ impl LiveEngine {
     /// `0x023c` `_nv033593rm`, `0x0238` `_nv033606rm`, `0x0250` `_nv033585rm`).
     #[inline(never)]
     pub fn service_interrupts(&mut self) {
+        self.service_interrupts_with_pfifo(true);
+    }
+
+    #[inline(never)]
+    pub(crate) fn service_interrupts_with_pfifo(&mut self, include_pfifo: bool) {
         if !self.active || self.pci.is_null() {
             return;
         }
-        let fifo = self.rd32(0x2100);
+        let fifo = if include_pfifo { self.rd32(0x2100) } else { 0 };
         if fifo == u32::MAX {
             return;
         }
@@ -10987,6 +10998,10 @@ impl Engine for LiveEngine {
     }
 
     fn enable(&mut self, _gpu: u32, channel: u32) -> NvStatus {
+        #[cfg(not(nv_rs_edu_guest))]
+        if crate::rmapi_node::sched_fault_held(self.gpu_id) {
+            return status::INVALID_STATE;
+        }
         if !self.record_channel(channel) {
             return status::NO_MEMORY;
         }
@@ -14930,8 +14945,8 @@ mod tests {
     }
 
     #[unsafe(no_mangle)]
-    extern "C" fn nv_rs_rmapi_pgraph_rc_request_poll(gpu_id: u32) {
-        POLL_REQUESTS.with(|v| v.borrow_mut().push(gpu_id));
+    extern "C" fn nv_rs_rmapi_pgraph_rc_request_poll(gpu_id: u32, work: u8) {
+        POLL_REQUESTS.with(|v| v.borrow_mut().push((gpu_id, work)));
     }
 
     #[unsafe(no_mangle)]
@@ -14951,8 +14966,7 @@ mod tests {
     std::thread_local! {
         /// RC faults the engine queued, as `(inst_ptr, xid, ex_mask, detail, warp_esr)`.
         static SCHEDULED_RC: RefCell<Vec<(u64, u32, u32, u32, u32)>> = const { RefCell::new(Vec::new()) };
-        /// GPUs queued for deferred poll/refresh via `nv_rs_rmapi_pgraph_rc_request_poll`.
-        static POLL_REQUESTS: RefCell<Vec<u32>> = const { RefCell::new(Vec::new()) };
+        static POLL_REQUESTS: RefCell<Vec<(u32, u8)>> = const { RefCell::new(Vec::new()) };
         /// Makes the RC slot reservation fail, as with a full per-GPU ring.
         static RC_RING_FULL: Cell<bool> = const { Cell::new(false) };
         /// The notes that the engine logged, as `(code, value)`.
@@ -29024,14 +29038,14 @@ mod tests {
         ctx.sync_from_engine(pci, GPU, 1, part);
         assert_eq!(ctx.retry_backoff.load(Ordering::Acquire), saved);
         io.0 = 0; step(7, &mut io); assert!(polls().is_empty());
-        step(1, &mut io); assert_eq!((polls(), take_deferred_irq_refresh(GPU)), (std::vec![GPU], Some(true)));
-        let mock = MockPraminGuard::install();
-        let mut eng = LiveEngine::new();
+        step(1, &mut io);
+        assert_eq!(polls(), std::vec![(GPU, IRQ_WORK_STORM)]);
+        assert!(!GR_RESET_DEFER_GPU.iter().any(|slot| slot.load(Ordering::Acquire) == GPU));
+        let (mock, mut eng) = (MockPraminGuard::install(), LiveEngine::new());
         (eng.active, eng.gpu_id, eng.pci, eng.irq_ctx_slot) = (true, GPU, mock.pci(), (MAX_LIVE_GPUS - 1) as u8);
         let mut batch = FatalFaultBatch::new(GPU);
         LIVE_PCI_IRQ.set(true);
-        let saved2 = ctx.retry_backoff.load(Ordering::Acquire);
-        let set_reg = u64::from(PMC_INTR_EN_SET_0);
+        let (saved2, set_reg) = (ctx.retry_backoff.load(Ordering::Acquire), u64::from(PMC_INTR_EN_SET_0));
         for (pmc, fail, want_stuck, want_set) in [
             (PMC_BIT_PFIFO, None, PMC_BIT_PFIFO, false),
             (0, Some(0x184u64), PMC_BIT_PFIFO | PMC_BIT_PGRAPH, false),
@@ -29052,15 +29066,108 @@ mod tests {
             if fail.is_some() {
                 // SAFETY: The static context has no active sources and cannot issue MMIO.
                 assert_eq!(unsafe { live_irq_unmask(core::ptr::from_ref(ctx).cast_mut().cast()) }, -5);
+                mock.with(|m| {
+                    m.plain_regs.insert(0x2100, 1);
+                    m.read_seq.insert(0x40_0100, [0x20, 0].into());
+                });
+                eng.service_interrupts_with_pfifo(false);
+                assert_eq!((mock_writes_to(0x2100), mock_writes_to(0x40_0100)), (std::vec![], std::vec![0x20]));
             }
         }
-        mock.with(|m| { m.reg_writes.clear(); m.fail_reg_writes.clear(); m.plain_regs.insert(u64::from(PMC_INTR_0), 0); });
+        mock.with(|m| { m.reg_writes.clear(); m.fail_reg_writes.clear(); m.plain_regs.insert(0x2100, 0); m.plain_regs.insert(u64::from(PMC_INTR_0), 0); });
         eng.refresh_pgraph_irq_servicer(true, &mut batch);
         LIVE_PCI_IRQ.set(false);
         assert!(mock.with(|m| m.reg_writes.contains(&(set_reg, PMC_BIT_PFIFO | PMC_BIT_PGRAPH))));
         assert_eq!((eng.irq_servicer.stuck_mask, ctx.retry_backoff.load(Ordering::Acquire)), (0, 0));
-        mark_gr_reset_deferred(GPU, pci, DEFER_STORM_IRQ_RETRY | GR_RESET_DEFER_IRQ_REARM);
-        assert_eq!(take_deferred_irq_refresh(GPU), Some(false));
         eng.disarm_pgraph_irq();
+    }
+
+    #[test]
+    fn fault_hold_keeps_runlists_off_refuses_enable_and_clear_restores() {
+        use crate::rmapi_node as rn;
+        let (_lock, mock) = (rn::lock_test_engine_pool(), MockPraminGuard::install());
+        for (gpu, fault) in [(0x6100, false), (0x6200, true)] {
+            let mut eng = LiveEngine::new();
+            (eng.pci, eng.gpu_id) = (mock.pci(), gpu);
+            mock.with(|m| m.sched_disabled = 1);
+            if fault {
+                assert!(rn::hold_sched_for_fault(gpu) && !rn::hold_sched_for_fault(gpu));
+                assert_eq!(eng.enable(gpu, 0), status::INVALID_STATE);
+            } else {
+                rn::set_hbm_sched_guard_mask(gpu, 1);
+            }
+            assert!(eng.clear_sched_disable_mask(1));
+            assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu)), (1, 1));
+            crate::pmu_bringup::restore_hbm_pfifo_sched(&mut eng, mock.pci(), gpu, 3);
+            assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu), eng.hbm_sched_held() != 0), (u32::from(fault), u32::from(fault), fault));
+            if fault {
+                assert!(rn::clear_sched_fault_hold(gpu) && !rn::clear_sched_fault_hold(gpu) && !rn::sched_fault_held(gpu));
+                crate::pmu_bringup::restore_hbm_pfifo_sched(&mut eng, mock.pci(), gpu, 3);
+                assert_eq!((mock.with(|m| m.sched_disabled), rn::hbm_sched_pause_mask(gpu), eng.hbm_sched_held()), (0, 0, 0));
+                assert_eq!(eng.enable(gpu, 0), status::OK);
+                assert!(rn::hold_sched_for_fault(gpu) && eng.enable(gpu, 1) == status::INVALID_STATE && rn::clear_sched_fault_hold(gpu));
+            }
+        }
+    }
+
+    #[test]
+    fn fault_recover_running_groups_handles_busy_lock_full_ring_and_xid_62() {
+        use crate::rmapi_node as rn;
+        use nv_rs_core::rmapi::channel as ch;
+        const GPU: u32 = 0x6300;
+        let (_lock, mock, node) = (rn::lock_test_engine_pool(), MockPraminGuard::install(), rn::test_rmapi_node());
+        mock.with(|m| m.fecs_golden_ok = true);
+        let rec = || rn::recover_running_groups(GPU, 62);
+        let (rt_gen, i1, i1_sib, i2) = {
+            // SAFETY: test holds pool lock and owns `node`; borrows end before recovery calls.
+            let (pool, table) = unsafe { (&mut *rn::test_engine_pool(), &mut (*node.node).classes.channels) };
+            let (golden, plan) = (nv_rs_core::gpu::gr_golden::GoldenRegions::default(), test_gv100_bar2_plan());
+            assert_eq!(pool.activate(GPU, mock.pci(), 0x1000, 0, 0, false, 0x4_0000_0000, &golden, &plan, &[], table), Ok(()));
+            let (next, mut os) = (Cell::new(0xcbf0_0000), nv_rs_core::rmapi::memory::NoOs);
+            let internal = |_: u32, _: u32| { next.set(next.get() + 1); Some(next.get()) };
+            for (group, chans, sched) in [(0x100u32, &[0x101u32, 0x102][..], true), (0x200, &[0x201], true), (0x300, &[0x301], false)] {
+                let mut gp = [0u8; ch::GROUP_PARAMS];
+                gp[12] = 1;
+                let gr = ch::GroupRequest { client: 1, handle: group, gpu: GPU, va_mode: 0, params: &gp, internal: &internal };
+                assert_eq!(table.group_alloc(pool, &RcResolver, &gr), status::OK);
+                for &chan in chans {
+                    let mut cp = [0u8; ch::CHANNEL_PARAMS];
+                    cp[0x10..0x14].copy_from_slice(&0x400u32.to_le_bytes());
+                    cp[0x20] = 9;
+                    cp[0x40..0x48].copy_from_slice(&u64::from(chan * 8).to_le_bytes());
+                    let mut cr = ch::ChannelRequest {
+                        class: ch::CLASS_CHANNEL, client: 1, handle: chan, parent: group, parent_is_group: true,
+                        va_mode: 0, gpu: GPU, admin: false, allow_sysmem_userd: false,
+                        owner: ch::IsolationId(1), userd_owner: ch::UserdFileOwner(1), params: &mut cp, internal: &internal,
+                    };
+                    assert_eq!(table.channel_alloc(pool, &mut os, &RcResolver, &|_| Some(1), &mut cr), status::OK);
+                    assert!(table.set_context_bound(1, chan, true));
+                }
+                assert!(!sched || table.schedule(pool, &RcResolver, 1, group, &[1, 0, 0]) == status::OK);
+            }
+            let addr = |h| table.channel(1, h).unwrap().instance.address;
+            (pool.by_gpu(GPU).unwrap().runtime_gen, addr(0x101), addr(0x102), addr(0x201))
+        };
+        SCHEDULED_RC.with(|v| v.borrow_mut().clear());
+        rn::test_locks::TRYLOCK_BUSY.set(true);
+        assert_eq!(rec(), None);
+        RC_RING_FULL.with(|f| f.set(true));
+        assert_eq!(rec(), Some((0, 2)));
+        RC_RING_FULL.with(|f| f.set(false));
+        assert!(SCHEDULED_RC.with(|v| v.borrow().is_empty()));
+        assert_eq!((rec(), rec()), (Some((2, 0)), Some((0, 0))));
+        // SAFETY: test holds pool lock and owns `node`; borrows end before subsequent `rec()` calls.
+        unsafe {
+            assert_eq!(rn::stop_live_channel(&mut (*node.node).classes.channels, &mut *rn::test_engine_pool(), 1, 0x101), Some(status::OK));
+            for (g, x) in [(0, 62), (rt_gen + 1, 62), (rt_gen, 13)] {
+                rn::nv_rs_rmapi_rc_abandon_pgraph_fault(GPU, g, i1, x);
+            }
+            assert_eq!(rec(), Some((0, 0)));
+            rn::nv_rs_rmapi_rc_abandon_pgraph_fault(GPU, rt_gen, i1, 62);
+        }
+        assert_eq!((rec(), rec()), (Some((1, 0)), Some((0, 0))));
+        assert_eq!(SCHEDULED_RC.with(|v| v.borrow().clone()), std::vec![(i1, 62, 0, 0, 0), (i2, 62, 0, 0, 0), (i1_sib, 62, 0, 0, 0)]);
+        // SAFETY: test holds pool lock with no remaining borrows of the engine pool.
+        unsafe { (*rn::test_engine_pool()).clear_test_engine() };
     }
 }

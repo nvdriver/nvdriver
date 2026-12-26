@@ -10090,6 +10090,9 @@ struct HbmInstabilitySlot {
     /// or `clock_unknown` is true (including bits originally disabled by RC/CE so RC
     /// cannot re-enable a runlist before the HBM clock is verified).
     sched_guard_mask: AtomicU32,
+    /// Runlists held disabled after a GV100 power-balancing or PMU fault (stock divergence
+    /// SD-3224); nothing sets or clears the hold at runtime yet.
+    sched_fault_mask: AtomicU32,
     clock_unknown: core::sync::atomic::AtomicBool,
 }
 
@@ -10101,6 +10104,7 @@ impl HbmInstabilitySlot {
             reason_mask: AtomicU32::new(0),
             sched_pause_mask: AtomicU32::new(0),
             sched_guard_mask: AtomicU32::new(0),
+            sched_fault_mask: AtomicU32::new(0),
             clock_unknown: core::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -10166,6 +10170,7 @@ fn reset_hbm_instability_slot(gpu_id: u32) {
             if slot.clock_unknown.load(Ordering::Acquire)
                 || slot.sched_pause_mask.load(Ordering::Acquire) != 0
                 || slot.sched_guard_mask.load(Ordering::Acquire) != 0
+                || slot.sched_fault_mask.load(Ordering::Acquire) != 0
             {
                 slot.epoch.store(0, Ordering::Relaxed);
                 slot.reason_mask.store(0, Ordering::Relaxed);
@@ -10255,16 +10260,65 @@ pub(crate) fn set_hbm_sched_guard_mask(gpu_id: u32, mask: u32) {
     }
 }
 
-/// Union of bits HBM itself added (`sched_pause_mask`) and the full runlist guard held
-/// while an HBM pause or unknown-clock condition is active (`sched_guard_mask`).
+#[inline]
+fn hbm_sched_mask_inner(gpu_id: u32, with_fault: bool) -> u32 {
+    hbm_instability_slot(gpu_id, false).map_or(0, |s| {
+        s.sched_pause_mask.load(Ordering::Acquire)
+            | s.sched_guard_mask.load(Ordering::Acquire)
+            | if with_fault { s.sched_fault_mask.load(Ordering::Acquire) } else { 0 }
+    })
+}
 #[inline]
 pub(crate) fn hbm_sched_held_mask(gpu_id: u32) -> u32 {
+    hbm_sched_mask_inner(gpu_id, true)
+}
+#[inline]
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn hbm_sched_non_fault_held_mask(gpu_id: u32) -> u32 {
+    hbm_sched_mask_inner(gpu_id, false)
+}
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn hold_sched_for_fault(gpu_id: u32) -> bool {
+    hbm_instability_slot(gpu_id, true)
+        .is_some_and(|s| s.sched_fault_mask.swap(u32::MAX, Ordering::AcqRel) == 0)
+}
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn clear_sched_fault_hold(gpu_id: u32) -> bool {
     hbm_instability_slot(gpu_id, false)
-        .map(|slot| {
-            slot.sched_pause_mask.load(Ordering::Acquire)
-                | slot.sched_guard_mask.load(Ordering::Acquire)
-        })
-        .unwrap_or(0)
+        .is_some_and(|s| s.sched_fault_mask.swap(0, Ordering::AcqRel) != 0)
+}
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn sched_fault_held(gpu_id: u32) -> bool {
+    hbm_instability_slot(gpu_id, false)
+        .is_some_and(|s| s.sched_fault_mask.load(Ordering::Acquire) != 0)
+}
+/// Hands every running channel group on `gpu_id` to the PGRAPH RC worker as `xid`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn recover_running_groups(gpu_id: u32, xid: u32) -> Option<(u32, u32)> {
+    // SAFETY: the tick holds the GPU register lock, so it acquires the node lock only via trylock.
+    let _guard = unsafe { RmapiNodeLockGuard::try_acquire() }?;
+    // SAFETY: the lock serializes the node and engine pool; `rt_gen` is read before borrowing node.
+    let (node, rt_gen) = unsafe {
+        let rt_gen = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id)?.runtime_gen;
+        (RMAPI_NODE_PTR.as_mut()?, rt_gen)
+    };
+    let (mut taken, mut left) = (0, 0);
+    node.classes.channels.each_running_group(gpu_id, xid, &mut |inst| {
+        // SAFETY: both FFI calls take only scalars and synchronize via their own spinlock.
+        unsafe {
+            let slot = crate::rmapi_engine::nv_rs_rmapi_pgraph_rc_reserve_slot(gpu_id, false);
+            if slot == 0 {
+                left += 1;
+                return false;
+            }
+            crate::rmapi_engine::nv_rs_rmapi_schedule_pgraph_rc_fault(
+                gpu_id, rt_gen, inst, xid, 0, 0, 0, slot,
+            );
+        }
+        taken += 1;
+        true
+    });
+    Some((taken, left))
 }
 
 #[inline]
@@ -10287,6 +10341,7 @@ pub(crate) fn set_hbm_clock_unknown(gpu_id: u32, unknown: bool) {
 /// recovery on `gpu_id`. Caller must hold `nv_rs_rmapi_lock`.
 #[cfg(not(nv_rs_edu_guest))]
 pub(crate) unsafe fn hbm_other_sched_held_mask(gpu_id: u32) -> u32 {
+    // SAFETY: caller holds `nv_rs_rmapi_lock`, serializing `LIVE_ENGINES`.
     unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).other_sched_held_mask(gpu_id) }
 }
 
@@ -11008,6 +11063,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_requeue_replayable_cancelled(
     }
 }
 
+/// Clears `fault_rc_queued` on terminal RC worker abandonment (caller holds `nv_rs_rmapi_lock`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_rmapi_rc_abandon_pgraph_fault(gpu_id: u32, runtime_gen: u64, inst_ptr: u64, xid_code: u32) {
+    #[cfg(nv_rs_edu_guest)]
+    let _ = (gpu_id, runtime_gen, inst_ptr, xid_code);
+    #[cfg(not(nv_rs_edu_guest))]
+    // SAFETY: caller holds `nv_rs_rmapi_lock`, serializing `LIVE_ENGINES` and `RMAPI_NODE_PTR`.
+    unsafe {
+        let live = (&*ptr::addr_of!(LIVE_ENGINES)).by_gpu(gpu_id).is_some_and(|e| e.runtime_gen == runtime_gen);
+        if runtime_gen != 0 && live && let Some(node) = RMAPI_NODE_PTR.as_mut() {
+            node.classes.channels.clear_fault_rc_queued(gpu_id, inst_ptr, xid_code);
+        }
+    }
+}
+
 /// `mmu_fault_info` is the INFO word of the fault for an Xid 31; the other Xids do not use it.
 ///
 /// # Safety
@@ -11111,10 +11182,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_mmu_fault_text(
 /// Caller holds `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
+pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32, work: u8) {
     #[cfg(nv_rs_edu_guest)]
     {
-        let _ = gpu_id;
+        let _ = (gpu_id, work);
     }
     #[cfg(not(nv_rs_edu_guest))]
     // SAFETY: caller holds `nv_rs_rmapi_lock` per the function contract.
@@ -11122,6 +11193,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         if gpu_id == 0 {
             return;
         }
+        let poll = work & crate::rmapi_engine::IRQ_WORK_POLL != 0;
         let pci_precheck = {
             let engines = &*ptr::addr_of!(LIVE_ENGINES);
             engines
@@ -11131,9 +11203,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         if !pci_precheck.is_null() && crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
             // Do not silently drop `0x2080_1702` / deferred poll requests while the runtime
             // kthread owns GR0: record a deferred poll and replay as soon as GR0 reset ends.
-            crate::rmapi_engine::mark_poll_after_gr_reset(gpu_id, pci_precheck);
-            if !crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
-                crate::rmapi_engine::notify_gr_reset_complete(pci_precheck);
+            if poll {
+                crate::rmapi_engine::mark_poll_after_gr_reset(gpu_id, pci_precheck);
+                if !crate::rmapi_engine::is_gr_reset_in_flight(pci_precheck) {
+                    crate::rmapi_engine::notify_gr_reset_complete(pci_precheck);
+                }
             }
             return;
         }
@@ -11149,18 +11223,22 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
         let mut follow_up_faults = crate::rmapi_engine::FatalFaultBatch::new(gpu_id);
         let (eng_runtime_gen, pci_for_note) = {
             let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
-            let deferred_refresh = crate::rmapi_engine::take_deferred_irq_refresh(gpu_id);
-            let mut skip_poll = false;
+            let deferred_rearm = poll && crate::rmapi_engine::take_irq_rearm_after_gr_reset(gpu_id);
+            let storm = irq_quiesced && work & crate::rmapi_engine::IRQ_WORK_STORM != 0;
             if let Some(eng) = engines.by_gpu_mut(gpu_id) {
                 if eng.retry_pending_rc_sched_restores() {
                     crate::uvm_interface_ffi::queue_backing_reclaim();
                 }
-                if let Some(only_if_stuck) = deferred_refresh.filter(|&retry| !retry || irq_quiesced) {
-                    eng.refresh_pgraph_irq_servicer(only_if_stuck, &mut follow_up_faults);
-                    skip_poll = only_if_stuck && eng.irq_servicer.stuck_mask != 0;
+                if deferred_rearm || storm {
+                    eng.refresh_pgraph_irq_servicer(!deferred_rearm, &mut follow_up_faults);
+                }
+                if poll && storm {
+                    // Preserve the accepted PGRAPH poll without acknowledging quarantined PFIFO.
+                    let pfifo_safe = eng.irq_servicer.stuck_mask & nv_rs_core::gpu::gv100_irq_service::PMC_BIT_PFIFO == 0;
+                    eng.service_interrupts_with_pfifo(pfifo_safe);
                 }
             }
-            if !skip_poll {
+            if poll && !storm {
                 engines.service_interrupts_for_gpu(gpu_id);
             }
             engines
@@ -16648,7 +16726,7 @@ unsafe fn execute(
                             // Service pending PFIFO/PGRAPH interrupts only AFTER full RMAPI
                             // client/object/class/param validation succeeded in `execute_full`,
                             // quiescing any live IRQ handle so polling never aliases the IRQ thread.
-                            nv_rs_rmapi_service_interrupts_for_gpu(gid);
+                            nv_rs_rmapi_service_interrupts_for_gpu(gid, crate::rmapi_engine::IRQ_WORK_POLL);
                         } else if cmd == 0x2080_e61e {
                             if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
                                 set_gpu_power_limit_request_mw(gid, f.power_limit_request_mw);

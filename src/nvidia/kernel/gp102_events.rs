@@ -499,7 +499,7 @@ fn service_stall(ctx: *mut c_void) {
                     return;
                 }
                 // SAFETY: `_node_guard` holds `nv_rs_rmapi_lock` and the entry is still active.
-                unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu) };
+                unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu, crate::rmapi_engine::IRQ_WORK_POLL) };
                 break;
             }
             tries += 1;
@@ -1191,7 +1191,7 @@ pub(crate) fn retry(post_now: &mut dyn FnMut(u32, u32)) {
         }
         if do_stall {
             // SAFETY: `retry` is called under `nv_rs_rmapi_lock` (and outside `EventsLock`).
-            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu) };
+            unsafe { crate::rmapi_node::nv_rs_rmapi_service_interrupts_for_gpu(gpu, crate::rmapi_engine::IRQ_WORK_POLL) };
             let schedule_later = {
                 let lock = EventsLock::acquire();
                 // SAFETY: `lock` is held and `idx < MAX_GP102`.
