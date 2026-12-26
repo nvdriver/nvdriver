@@ -131,17 +131,18 @@ impl Guard {
         let same = look.total_mw == last.total_mw && look.input0_mw == last.input0_mw;
         self.same_ms = run(last.same_ms, loaded, same);
         (self.total_mw, self.input0_mw, self.duty) = (look.total_mw, look.input0_mw, look.duty);
-        let asked_ok = (MIN_GPC_NDIV..=MAX_GPC_NDIV).contains(&look.asked_ndiv);
-        let snap = self.clock_ceiling == 0
-            || look.asked_ndiv >= self.clock_ceiling
-            || look.ndiv <= look.asked_ndiv;
-        self.clock_drop_ms = since(self.clock_drop_ms, asked_ok && !snap);
-        if asked_ok && (snap || lasts(self.clock_drop_ms, 1_000)) {
-            (self.clock_ceiling, self.clock_drop_ms) = (look.asked_ndiv, 0);
+        let ok_ndiv = |n| (MIN_GPC_NDIV..=MAX_GPC_NDIV).contains(&n);
+        let (asked_ok, ndiv_ok) = (ok_ndiv(look.asked_ndiv), ok_ndiv(look.ndiv));
+        if asked_ok {
+            let snap = self.clock_ceiling == 0
+                || look.asked_ndiv >= self.clock_ceiling
+                || (ndiv_ok && look.ndiv <= look.asked_ndiv);
+            self.clock_drop_ms = since(self.clock_drop_ms, !snap);
+            if snap || lasts(self.clock_drop_ms, 1_000) {
+                (self.clock_ceiling, self.clock_drop_ms) = (look.asked_ndiv, 0);
+            }
         }
-        let clock_bad = !asked_ok
-            || !(MIN_GPC_NDIV..=MAX_GPC_NDIV).contains(&look.ndiv)
-            || look.ndiv > self.clock_ceiling;
+        let clock_bad = !asked_ok || !ndiv_ok || look.ndiv > self.clock_ceiling;
         let fault = match () {
             () if !pwm_ok => Some(Fault::Pwm),
             () if look.failed => Some(Fault::Silent),
@@ -167,9 +168,7 @@ impl Guard {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use Fault::*;
-
+    use super::{Fault::*, *};
     const Q: Limits = Limits {
         input0_rated_mw: 66_000,
         input0_max_mw: 78_000,
@@ -178,19 +177,11 @@ mod tests {
         max_rail_mv: 760,
         max_celsius: 75,
     };
-    const fn lk(total_mw: u32, input0_mw: u32, duty: u32) -> Look {
-        Look {
-            total_mw,
-            input0_mw,
-            duty,
-            period: PWM_PERIOD,
-            rail_mv: 750,
-            ndiv: 126,
-            asked_ndiv: 126,
-            celsius: 50,
-            messages: 3,
-            failed: false,
-        }
+    fn lk(t: u32, i0: u32, d: u32) -> Look {
+        let mut l = Look::default();
+        (l.total_mw, l.input0_mw, l.duty, l.period) = (t, i0, d, PWM_PERIOD);
+        (l.rail_mv, l.ndiv, l.asked_ndiv, l.celsius, l.messages) = (750, 126, 126, 50, 3);
+        l
     }
     fn first(e: u64, lim: &Limits, it: impl IntoIterator<Item = Look>) -> Option<(u64, Fault)> {
         let mut g = Guard::default();
@@ -208,7 +199,7 @@ mod tests {
         for e in [50u64, 200] {
             let dn = (0..18).map(|i| lk(45_400, 14_000, 270 - 15 * i));
             let up = (0..12).map(|i| {
-                let n = if i % 2 == 0 { 142 } else { 146 + i };
+                let n = 142 + (i % 2) * (4 + i);
                 clk(lk(180_000 + i, 49_300 + 20 * i, 480 + 5 * i), 158, n)
             });
             let hd =
@@ -224,19 +215,12 @@ mod tests {
             assert_eq!([f0(x), f0(y)], [None, Some((0, f))]);
         };
         pair(|l| l.rail_mv = 760, |l| l.rail_mv = 761, Rail);
-        pair(|l| l.ndiv = 74, |l| l.ndiv = 73, Clock);
-        pair(|_| {}, |l| l.ndiv = 127, Clock);
-        pair(|_| {}, |l| l.asked_ndiv = 73, Clock);
         pair(|l| l.celsius = 74, |l| l.celsius = 75, Hot);
         pair(|l| l.messages = 14, |l| l.messages = 15, Messages);
         pair(|_| {}, |l| l.failed = true, Silent);
         pair(|l| l.duty = 540, |l| l.duty = 541, Pwm);
         pair(|_| {}, |l| l.period = 0, Pwm);
         pair(|_| {}, |l| (l.duty, l.period) = (u32::MAX, u32::MAX), Pwm);
-        assert_eq!(f0(clk(ok, 204, 204)), None);
-        for (a, n) in [(205, 205), (204, 205), (205, 126), (u32::MAX, u32::MAX)] {
-            assert_eq!(f0(clk(ok, a, n)), Some((0, Clock)));
-        }
         let v = |i: u32, t, i0, d| lk(t + i % 2, i0, d);
         for e in [50u64, 200] {
             let af = |ms: u64| ms.div_ceil(e) * e;
@@ -286,14 +270,30 @@ mod tests {
         ca(200, 20, 185_000, 79_000, Some((400, Share)));
         ca(50, 2, 200_000, 95_000, None);
         ca(50, 2, 200_000, 95_001, Some((50, Input0Max)));
-        let s = [clk(ok, 158, 158), clk(ok, 74, 74), clk(ok, 74, 126)];
-        assert_eq!(first(50, &Q, s), Some((100, Clock)));
-        for (p, a, n) in [(204, 74, 205), (158, 205, 158)] {
-            let s = [clk(ok, p, p), clk(ok, a, n)];
-            assert_eq!(first(50, &Q, s), Some((50, Clock)));
+        let run = |rows: &[&[(u64, u32, u32)]]| -> u32 {
+            let (mut g, mut b) = (Guard::default(), 0u32);
+            for (i, &(t, a, n)) in rows.iter().flat_map(|s| s.iter()).enumerate() {
+                let f = g.check(clk(ok, a, n), &Q, t).fault;
+                assert!(f.is_none() || f == Some(Clock));
+                b |= u32::from(f.is_some()) << i;
+            }
+            b
+        };
+        assert_eq!([f0(clk(ok, 126, 74)), f0(clk(ok, 204, 204))], [None, None]);
+        let bad = [(126, 73), (126, 127), (73, 126), (205, 205)];
+        let high = [(204, 205), (205, 126), (u32::MAX, u32::MAX)];
+        for (a, n) in bad.into_iter().chain(high) {
+            assert_eq!(f0(clk(ok, a, n)), Some((0, Clock)));
         }
-        let mut g = Guard::default();
-        assert_eq!(g.check(clk(ok, 205, 204), &Q, 0).fault, Some(Clock));
-        assert_eq!(g.check(clk(ok, 74, 204), &Q, 50).fault, Some(Clock));
+        assert_eq!(run(&[&[(0, 158, 158), (50, 74, 74), (100, 74, 126)]]), 4);
+        assert_eq!(run(&[&[(0, 204, 204), (50, 74, 205)]]), 2);
+        assert_eq!(run(&[&[(0, 158, 158), (50, 205, 158)]]), 2);
+        assert_eq!(run(&[&[(0, 205, 204), (50, 74, 204)]]), 3);
+        let q1 = [(0, 158, 158), (50, 126, 158), (100, 205, 158)];
+        let q2 = [(150, 126, 158), (1049, 126, 158), (1050, 126, 158)];
+        assert_eq!(run(&[&q1, &q2]), 0b10_0100);
+        let r1 = [(0, 158, 158), (50, 74, 0), (100, 74, 158), (150, 74, 0)];
+        let r2 = [(200, 74, 158), (1049, 74, 158), (1050, 74, 158)];
+        assert_eq!(run(&[&r1, &r2]), 0b100_1010);
     }
 }
