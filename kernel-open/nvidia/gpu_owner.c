@@ -258,6 +258,11 @@ static bool gp104_runtime_boost = false;
 module_param(gp104_runtime_boost, bool, 0400);
 MODULE_PARM_DESC(gp104_runtime_boost, "Opt the GP104 GTX 1070 Ti (10de:1b82), GTX 1080 (10de:1b80) and GTX 1070 (10de:1b81) into the signed-PMU CUDA boost path (default: 0)");
 bool nv_rs_gp104_runtime_boost(void) { return gp104_runtime_boost; }
+
+static bool gp10x_load_boost = false;
+module_param(gp10x_load_boost, bool, 0400);
+MODULE_PARM_DESC(gp10x_load_boost, "GP10x: raise the clocks to the CUDA boost point while the graphics and copy engines are busy, and for the seconds that OpenGL and Vulkan ask for when they start, as NVIDIA's driver does. Needs the runtime clock path (gp107_pmu_runtime_clock_control=1, on GP104 also gp104_runtime_boost=1) (default: 0)");
+bool nv_rs_gp10x_load_boost(void) { return gp10x_load_boost; }
 static unsigned int gp102_events = 7;
 module_param(gp102_events, uint, 0444);
 MODULE_PARM_DESC(gp102_events, "GP102 runtime interrupts on an MSI vector: bit 0 non-stall RM events, bit 1 PGRAPH stall service, bit 2 software methods, which OpenGL and Vulkan need (default: 7; 0 = disabled)");
@@ -2056,7 +2061,7 @@ bool nv_rs_runtime_clock_tick_due(struct nv_rs_pci *pci)
     if (owner->runtime_clock_available && !READ_ONCE(owner->runtime_stop_req) &&
         time_after_eq(jiffies, owner->runtime_clock_tick)) {
         unsigned int period_ms = READ_ONCE(owner->runtime_wake_tick) ? 20 :
-                                 (READ_ONCE(owner->runtime_fast_tick) ? 200 : 1000);
+                                 (gp10x_load_boost || READ_ONCE(owner->runtime_fast_tick) ? 200 : 1000);
         owner->runtime_clock_tick = jiffies + msecs_to_jiffies(period_ms);
         due = true;
     }

@@ -103,6 +103,7 @@ pub(super) struct RecordingEngine {
     pascal_pool: Option<u64>,
     pub(super) gp107_ramfc: bool,
     pub(super) cuda_boost_provider: bool,
+    pub(super) graphics_boost: bool,
     ce2_runlist: Option<u32>,
     encoder_runlist: Option<u32>,
     unavailable_userd_block: Option<u32>,
@@ -158,6 +159,7 @@ impl Default for RecordingEngine {
             pascal_pool: None,
             gp107_ramfc: false,
             cuda_boost_provider: false,
+            graphics_boost: false,
             ce2_runlist: None,
             encoder_runlist: None,
             unavailable_userd_block: None,
@@ -217,6 +219,9 @@ impl Engine for RecordingEngine {
     }
     fn has_cuda_boost_provider(&self, _: u32) -> bool {
         self.cuda_boost_provider
+    }
+    fn serves_graphics_boost(&self, _: u32) -> bool {
+        self.graphics_boost
     }
     fn gp107_cuda_boost(
         &mut self,
@@ -6312,9 +6317,9 @@ fn perf_boost_reaches_the_clock_provider_only_where_one_exists() {
 }
 
 /// OpenGL and Vulkan ask for the highest level for two seconds without the CUDA bit. Stock accepts
-/// it on a GTX 1070, and it must not reach the provider, which refuses flags it does not know.
+/// it on a GTX 1070. It reaches the provider only where that serves such requests.
 #[test]
-fn a_graphics_boost_request_does_not_reach_the_cuda_clock_provider() {
+fn a_graphics_boost_request_reaches_only_a_provider_that_serves_it() {
     let mut world = World::new();
     world.node.gpus.facts_mut(GPU).unwrap().boot0 = 0x1340_00a1;
     world.engine.cuda_boost_provider = true;
@@ -6325,6 +6330,13 @@ fn a_graphics_boost_request_does_not_reach_the_cuda_clock_provider() {
         (0, params.to_vec())
     );
     assert!(world.engine.take().is_empty());
+
+    world.engine.graphics_boost = true;
+    assert_eq!(world.control(SUBDEVICE, gpu::CMD_PERF_BOOST, &params).0, 0);
+    assert_eq!(
+        world.engine.take(),
+        [format!("cuda boost {SUBDEVICE:x} 2 2 false")]
+    );
 }
 
 /// Every chip on the GP107 retire path keeps a caller's USERD buffer reserved while a channel

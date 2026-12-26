@@ -5837,7 +5837,7 @@ mod tests {
 
         // 3. Next demand tick calls raise() while permanent CUDA ref is still held:
         //    must keep the latch set and fast tick off.
-        let demand = boost.tick(&mut policy).unwrap();
+        let demand = boost.tick(&mut policy, None).unwrap();
         assert!(demand.highest_target.is_some());
         assert!(policy.raised);
         assert_eq!(policy.current, rated);
@@ -5865,11 +5865,19 @@ mod tests {
         boost
             .control(&mut owner, &mut policy, CLEAR_CUDA, 0)
             .unwrap();
-        assert!(boost.tick(&mut policy).unwrap().highest_target.is_some());
+        assert!(boost
+            .tick(&mut policy, None)
+            .unwrap()
+            .highest_target
+            .is_some());
         assert!(policy.gov.is_latched());
         assert!(!policy.fast_tick_on);
 
-        assert!(boost.tick(&mut policy).unwrap().highest_target.is_none());
+        assert!(boost
+            .tick(&mut policy, None)
+            .unwrap()
+            .highest_target
+            .is_none());
         assert!(!policy.raised);
         assert!(!policy.gov.is_latched());
         assert!(!policy.fast_tick_on);
@@ -5902,7 +5910,11 @@ mod tests {
         policy.current = cur;
         policy.gov.record_transition_failure_at(rated_idx);
         policy.fast_tick_on = false;
-        assert!(boost.tick(&mut policy).unwrap().highest_target.is_some());
+        assert!(boost
+            .tick(&mut policy, None)
+            .unwrap()
+            .highest_target
+            .is_some());
         assert!(policy.gov.is_latched());
         assert!(!policy.fast_tick_on);
     }

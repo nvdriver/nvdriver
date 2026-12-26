@@ -11497,6 +11497,12 @@ impl Engine for LiveEngine {
         self.arch_mode.has_cuda_boost_provider(crate::adapter_start::gp104_runtime_boost())
     }
 
+    fn serves_graphics_boost(&self, gpu: u32) -> bool {
+        self.has_cuda_boost_provider(gpu)
+            && self.has_gp107_graphics()
+            && crate::adapter_start::gp10x_load_boost()
+    }
+
     fn gp107_cuda_boost(
         &mut self, gpu: u32, client: u32, handle: u32, flags: u32, duration: u32, destroy: bool,
     ) -> NvStatus {
@@ -15238,6 +15244,10 @@ impl Engine for LiveEnginePool {
 
     fn has_cuda_boost_provider(&self, gpu: u32) -> bool {
         self.by_gpu(gpu).is_some_and(|engine| engine.has_cuda_boost_provider(gpu))
+    }
+
+    fn serves_graphics_boost(&self, gpu: u32) -> bool {
+        self.by_gpu(gpu).is_some_and(|engine| engine.serves_graphics_boost(gpu))
     }
 
     fn gp107_has_gr_main(&self, gpu: u32, group: u32) -> Result<bool, NvStatus> {

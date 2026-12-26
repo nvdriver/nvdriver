@@ -451,7 +451,12 @@ pub trait Engine {
         false
     }
 
-    /// Route a CUDA boost acquire, clear or subdevice destruction to the live GP107 PMU.
+    /// Whether `gp107_cuda_boost` also serves the timed requests of clients without the CUDA bit.
+    fn serves_graphics_boost(&self, _gpu: u32) -> bool {
+        false
+    }
+
+    /// Route a boost request, clear or subdevice destruction to the live GP107 PMU.
     fn gp107_cuda_boost(
         &mut self,
         _gpu: u32,

@@ -361,6 +361,9 @@ struct RuntimeClockData {
     hardware: ClockHardware,
     boost: gp107_boost::State,
     owners: KernelVec<Option<BoostOwner>>,
+    clients: gp107_boost::ClientSlots,
+    load: gp107_boost::LoadMonitor,
+    load_counters_started: bool,
 }
 
 struct BoostOwner {
@@ -3180,6 +3183,9 @@ impl Session {
                 policy.io.note(0x4c47_0203, handle);
                 policy.io.note(0x4c47_0204, flags);
             }
+            if flags & gp107_boost::CUDA == 0 && crate::adapter_start::gp10x_load_boost() {
+                return clock.clients.control(&mut policy, client, flags, duration);
+            }
             let existing = clock.owners.iter().position(|slot| {
                 slot.as_ref()
                     .is_some_and(|owner| owner.client == client && owner.handle == handle)
@@ -3227,21 +3233,28 @@ impl Session {
                     .service_idle_park(policy.io, policy.transport);
             }
             policy.hardware.service_boost3(policy.io, policy.transport);
-            let fast_tick = policy.hardware.boost3_fast_tick();
-            let now = if policy.hardware.gp102 { policy.io.clock.monotonic_ns() } else { 0 };
-            let run_boost_tick = if !policy.hardware.gp102 && !fast_tick {
-                policy.hardware.boost_tick_last_ns = now;
-                true
-            } else if policy.hardware.boost_tick_last_ns == 0
+            let now = policy.io.clock.monotonic_ns();
+            let was_busy = clock.load.is_busy();
+            let busy = crate::adapter_start::gp10x_load_boost()
+                && sample_load(
+                    policy.io,
+                    &mut clock.load,
+                    &mut clock.load_counters_started,
+                    now,
+                    policy.hardware.raised,
+                );
+            let other = (busy || clock.clients.is_live()).then_some(policy.hardware.highest_target);
+            // Requests count in seconds, whatever the interval of these calls is.
+            let tick_res = if policy.hardware.boost_tick_last_ns == 0
                 || now.wrapping_sub(policy.hardware.boost_tick_last_ns) >= 950_000_000
             {
                 policy.hardware.boost_tick_last_ns = now;
-                true
-            } else {
-                false
-            };
-            let tick_res = if run_boost_tick {
-                clock.boost.tick(&mut policy).map(|_| ())
+                clock.clients.count_down();
+                clock.boost.tick(&mut policy, other).map(|_| ())
+            } else if busy && !was_busy {
+                let demand = clock.boost.demand(other);
+                gp107_boost::Policy::update_demand(&mut policy, demand)
+                    .map_err(gp107_boost::DemandError::status)
             } else {
                 Ok(())
             };
@@ -3386,6 +3399,7 @@ impl RuntimeClock {
                 .destroy(&mut slot.as_mut().ok_or(INVALID_STATE)?.state)?;
             *slot = None;
         }
+        clock.clients.destroy(client);
         Ok(())
     }
 
@@ -3434,7 +3448,8 @@ impl RuntimeClock {
         // place once below (no field is read or dropped before this write), the
         // allocation is not aliased while initialized, and later typed access goes
         // only through `RuntimeClock::data` for as long as the owner lives; `Drop`
-        // runs the destructor once before freeing the buffer.
+        // runs the destructor once before freeing the buffer. The fields after `owners` stay as
+        // allocated: all-zero bytes are valid for them and mean "nothing asked for".
         unsafe {
             let hardware = core::ptr::addr_of_mut!((*data).hardware);
             core::ptr::addr_of_mut!((*hardware).gp102).write(gp102);
@@ -5646,10 +5661,6 @@ impl ClockHardware {
         res
     }
 
-    fn boost3_fast_tick(&self) -> bool {
-        self.boost3.as_ref().is_some_and(|b3| b3.fast_tick_on)
-    }
-
     fn clear_boost3_session_latch(&mut self) {
         if let Some(b3) = self.boost3.as_mut() {
             let rated_idx = b3.ladder().rated_idx();
@@ -7318,6 +7329,23 @@ impl ClockHardware {
         Self::log_mclk_snapshot(io, 0x0101);
         Ok(())
     }
+}
+
+/// Gives the load since the last call to `monitor`. A failed read tells it nothing.
+#[inline(never)]
+fn sample_load(
+    io: &mut PmuIo<'_, '_>,
+    monitor: &mut gp107_boost::LoadMonitor,
+    started: &mut bool,
+    now: u64,
+    raised: bool,
+) -> bool {
+    if !*started {
+        *started = pmu_pmgr::init_gp10x_load_counters(io).is_ok();
+        return false;
+    }
+    let [busy, total] = pmu_pmgr::take_gp10x_load(io).unwrap_or_default();
+    monitor.sample(now, busy, total, raised)
 }
 
 struct RuntimeClockPolicy<'a, 'io, 'regs> {

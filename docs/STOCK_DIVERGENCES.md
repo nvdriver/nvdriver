@@ -4183,15 +4183,22 @@ a new entry starts at SD-26.
 
 ## GP10x graphics programs
 
-### SD-281: the boost request of an OpenGL or Vulkan program on a GP10x changes no clock
+### SD-281: the clocks of a GP10x follow graphics work only with `gp10x_load_boost=1`, and between two levels
 
 - **Stock:** `PERF_BOOST` (`0x2080200a`, `_nv058209rm`) with flags 2 (highest level, without the CUDA bit) raises the
   clocks for the given time. OpenGL and Vulkan of 580.178.04 send it with a duration of 2 seconds when they start.
-- **nvdriver:** answers OK and changes nothing. Only the CUDA requests (flags 0x12 and 0x10) reach the clock provider.
-- **Why:** the provider counts CUDA contexts and has no timed request.
-- **Stock's likely reason:** the first frames of a program do not wait until the load has raised the clocks.
-- **Suspect it when:** an OpenGL or Vulkan program runs at idle clocks, or its first seconds are slower than on stock.
-- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_PERF_BOOST`, comment `stock divergence SD-281`).
+  Apart from that the PMU samples the load every 167 ms. It asks for a higher level when the graphics and copy engines
+  are 40 % busy or the memory load passes a limit of its own, and for the next lower one after 15 samples below 35 %. A
+  GTX 1070 has four levels, and within the highest one the core clock follows the load too.
+- **nvdriver:** by default the request is answered with OK and changes nothing, and nothing watches the load. With
+  `gp10x_load_boost=1` the request is served and the runtime worker samples the engine load every 200 ms. There are only
+  the idle level and the boost point, so the clocks go from one to the other at once. The memory load does not count.
+- **Why:** the runtime has two verified operating points. The parameter is off because only a GTX 1070 was tested.
+- **Stock's likely reason:** a program runs at full speed without asking, and a light one does not cost the power of the
+  highest level.
+- **Suspect it when:** an OpenGL or Vulkan program runs at idle clocks, or a light one keeps the card at full clocks.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`CMD_PERF_BOOST`, comment `stock divergence SD-281`),
+  `src/nvidia/src/gpu/gp107_boost.rs` (`ClientSlots`, `LoadMonitor`), `src/nvidia/kernel/gp107_pmu.rs` (`sample_load`).
 - **Status:** open.
 
 ### SD-282: the first 64 MiB of BAR1 are a fixed map on Pascal

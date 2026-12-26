@@ -417,6 +417,7 @@ void *nv_rs_rmapi_current_tgid(bool retain)
 /* gp10x_mclk_p0 module parameter (gpu_owner.c): off in the host fixture. */
 u32 nv_rs_gp10x_mclk_p0(void) { return 0; }
 bool nv_rs_gp104_runtime_boost(void) { return false; }
+bool nv_rs_gp10x_load_boost(void) { return false; }
 /* GP102 power-limit rejection logging (gpu_owner.c): no-op in the host fixture. */
 void nv_rs_gp10x_power_limit_reject_log(u32 gpu_id, u32 req_mw, u32 min_mw, u32 max_mw)
 {

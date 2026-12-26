@@ -32,6 +32,9 @@ pub const fn runtime_clock_chip(
 pub const ACQUIRE_CUDA: u32 = 0x12;
 pub const CLEAR_CUDA: u32 = 0x10;
 pub const PERMANENT: u32 = u32::MAX;
+/// The request belongs to CUDA.
+pub const CUDA: u32 = 0x10;
+const ASYNCHRONOUS: u32 = 0x20;
 /// NV_ERR_RESET_REQUIRED: the runtime retains an unverified operating point.
 pub const RESET_REQUIRED: NvStatus = NvStatus(0x62);
 
@@ -237,17 +240,27 @@ impl State {
         Ok(())
     }
 
-    pub fn tick<P: Policy>(&mut self, policy: &mut P) -> Result<Demand, NvStatus> {
-        let highest_target = self
-            .slots
-            .iter()
-            .filter(|slot| slot.countdown != 0)
-            .map(|slot| slot.target)
-            .max();
-        let demand = Demand {
-            highest_target,
+    /// The demand of this tick. `other` is the target of everything that has no CUDA slot:
+    /// [`ClientSlots`] and [`LoadMonitor`].
+    pub fn demand(&self, other: Option<u32>) -> Demand {
+        Demand {
+            highest_target: self
+                .slots
+                .iter()
+                .filter(|slot| slot.countdown != 0)
+                .map(|slot| slot.target)
+                .chain(other)
+                .max(),
             slot_zero_active: self.slots[0].countdown != 0,
-        };
+        }
+    }
+
+    pub fn tick<P: Policy>(
+        &mut self,
+        policy: &mut P,
+        other: Option<u32>,
+    ) -> Result<Demand, NvStatus> {
+        let demand = self.demand(other);
         let result = policy.update_demand(demand);
         if matches!(result, Ok(()) | Err(DemandError::SuppressedAtBaseline(_))) {
             for slot in &mut self.slots {
@@ -260,6 +273,156 @@ impl State {
             Ok(()) => Ok(demand),
             Err(error) => Err(error.status()),
         }
+    }
+}
+
+/// Slots 2 to 511 of `_nv058095rm`: one request for each client without the CUDA bit. OpenGL and
+/// Vulkan ask for the highest level for two seconds when they start.
+const CLIENT_SLOTS: usize = 510;
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ClientSlot {
+    client: u32,
+    countdown: u32,
+    permanent: bool,
+}
+
+impl ClientSlot {
+    /// `_nv050336rm`.
+    fn clear(&mut self) {
+        *self = if self.permanent {
+            ClientSlot {
+                countdown: 1,
+                permanent: false,
+                ..*self
+            }
+        } else {
+            ClientSlot::default()
+        };
+    }
+}
+
+/// All-zero bytes are an empty table.
+#[derive(Debug)]
+pub struct ClientSlots([ClientSlot; CLIENT_SLOTS]);
+
+impl ClientSlots {
+    /// `_nv058095rm` without the CUDA bit. The asynchronous bit only decides whether stock waits
+    /// for the transition, and one level up is the highest one, because there are two.
+    pub fn control<P: Policy>(
+        &mut self,
+        policy: &mut P,
+        client: u32,
+        flags: u32,
+        duration: u32,
+    ) -> Result<(), NvStatus> {
+        const CLEAR: u32 = 0;
+        const INVALID: u32 = 3;
+        if flags & !(3 | ASYNCHRONOUS) != 0 {
+            return Err(NvStatus::NOT_SUPPORTED);
+        }
+        let slot = match self.0.iter().position(|slot| slot.client == client) {
+            Some(index) => index,
+            None => self
+                .0
+                .iter()
+                .position(|slot| slot.countdown == 0)
+                .ok_or(super::pmu_fbq::INVALID_STATE)?,
+        };
+        let slot = &mut self.0[slot];
+        match flags & 3 {
+            CLEAR => {
+                if slot.client == client {
+                    slot.clear();
+                }
+                return Ok(());
+            }
+            INVALID => return Err(NvStatus::INVALID_ARGUMENT),
+            _ => {}
+        }
+        if duration > MAX_FINITE_SECONDS && duration != PERMANENT {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        let target = policy.admit_cuda()?.highest_target;
+        slot.client = client;
+        if duration == PERMANENT {
+            slot.countdown = PERMANENT;
+            slot.permanent = true;
+        } else if !slot.permanent {
+            slot.countdown = duration + 1;
+        }
+        // As in stock, the request stays when the transition fails: the next tick tries again.
+        let _ = policy.acquire_cuda(target);
+        Ok(())
+    }
+
+    /// Drops the request of a client that closes.
+    pub fn destroy(&mut self, client: u32) {
+        for slot in self.0.iter_mut().filter(|slot| slot.client == client) {
+            slot.clear();
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.0.iter().any(|slot| slot.countdown != 0)
+    }
+
+    /// One second has passed (`_nv050332rm`).
+    pub fn count_down(&mut self) {
+        for slot in &mut self.0 {
+            if !slot.permanent {
+                slot.countdown = slot.countdown.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// Raises the clocks while the graphics and copy engines are busy.
+///
+/// The PMU of stock samples their busy share every 167 ms (`_nv050960rm`). At 40 % it asks for a
+/// higher level at once, and below 35 % for a lower one after 15 samples in a row. A GTX 1070 under
+/// stock kept a level that the load had raised for 43 to 46 s, counted from the raise. There are two
+/// levels here, and stock also looks at the memory load (stock divergence SD-281).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LoadMonitor {
+    busy: bool,
+    /// Not lowered before this time.
+    hold_until_ns: u64,
+    /// When the present run of low samples began, 0 outside of one.
+    low_since_ns: u64,
+}
+
+impl LoadMonitor {
+    const RAISE_PERCENT: u64 = 40;
+    const LOWER_PERCENT: u64 = 35;
+    const LOW_NS: u64 = 2_500_000_000;
+    const HOLD_NS: u64 = 43_000_000_000;
+
+    /// Takes the counts since the last sample and returns whether the load needs the highest level.
+    /// `raised`: something else holds that level already, which starts no hold time.
+    pub fn sample(&mut self, now_ns: u64, busy: u32, total: u32, raised: bool) -> bool {
+        if total == 0 {
+            return self.busy;
+        }
+        let percent = u64::from(busy) * 100 / u64::from(total);
+        if percent >= Self::LOWER_PERCENT {
+            self.low_since_ns = 0;
+        } else if self.low_since_ns == 0 {
+            self.low_since_ns = now_ns;
+        }
+        if self.busy {
+            self.busy = self.low_since_ns == 0
+                || now_ns < self.hold_until_ns
+                || now_ns - self.low_since_ns < Self::LOW_NS;
+        } else if percent >= Self::RAISE_PERCENT {
+            self.busy = true;
+            self.hold_until_ns = if raised { 0 } else { now_ns + Self::HOLD_NS };
+        }
+        self.busy
+    }
+
+    pub fn is_busy(&self) -> bool {
+        self.busy
     }
 }
 
@@ -386,6 +549,180 @@ mod tests {
         assert!(!transport_failed && retries < 2);
     }
 
+    fn no_clients() -> ClientSlots {
+        ClientSlots([ClientSlot::default(); CLIENT_SLOTS])
+    }
+
+    /// OpenGL's request at start: highest level, two seconds. Stock's timer sees it three times.
+    #[test]
+    fn a_timed_request_lasts_one_tick_longer_than_its_seconds() {
+        let mut clients = no_clients();
+        let mut policy = Model::default();
+        assert!(!clients.is_live());
+        clients.control(&mut policy, 0xc1d0_0025, 2, 2).unwrap();
+        assert_eq!(policy.applied, Some(4));
+        for live in [true, true, true, false, false] {
+            assert_eq!(clients.is_live(), live);
+            clients.count_down();
+        }
+        // The asynchronous form, and one level up.
+        for flags in [0x22, 1] {
+            clients.control(&mut policy, 0xc1d0_0025, flags, 0).unwrap();
+            assert!(clients.is_live());
+            clients.count_down();
+            assert!(!clients.is_live());
+        }
+    }
+
+    #[test]
+    fn clients_have_their_own_requests_and_a_clear_ends_only_one() {
+        let mut clients = no_clients();
+        let mut policy = Model::default();
+        clients.control(&mut policy, 1, 2, 10).unwrap();
+        clients.control(&mut policy, 2, 2, 20).unwrap();
+        clients.control(&mut policy, 1, 2, 5).unwrap();
+        assert_eq!(clients.0[0].countdown, 6);
+        assert_eq!(clients.0[1].countdown, 21);
+        clients.control(&mut policy, 1, 0, 0).unwrap();
+        assert_eq!(clients.0[0], ClientSlot::default());
+        assert!(clients.is_live());
+        clients.destroy(2);
+        assert!(!clients.is_live());
+        // A clear of a client that asked for nothing is accepted.
+        clients.control(&mut policy, 3, 0, 0).unwrap();
+        assert!(!clients.is_live());
+    }
+
+    /// A permanent request ignores later finite ones and leaves one tick (`_nv050336rm`).
+    #[test]
+    fn a_permanent_client_request_ends_with_one_tick() {
+        let mut clients = no_clients();
+        let mut policy = Model::default();
+        clients.control(&mut policy, 7, 2, PERMANENT).unwrap();
+        clients.control(&mut policy, 7, 2, 1).unwrap();
+        for _ in 0..5 {
+            clients.count_down();
+        }
+        assert_eq!(clients.0[0].countdown, PERMANENT);
+        clients.destroy(7);
+        assert!(clients.is_live());
+        clients.count_down();
+        assert!(!clients.is_live());
+    }
+
+    #[test]
+    fn client_requests_refuse_what_stock_refuses() {
+        let mut clients = no_clients();
+        let mut policy = Model::default();
+        for (flags, duration, status) in [
+            (3, 0, NvStatus::INVALID_ARGUMENT),
+            (2, 3601, NvStatus::INVALID_ARGUMENT),
+            (1, PERMANENT - 1, NvStatus::INVALID_ARGUMENT),
+            (0x42, 1, NvStatus::NOT_SUPPORTED),
+            (0x102, 1, NvStatus::NOT_SUPPORTED),
+        ] {
+            let result = clients.control(&mut policy, 1, flags, duration);
+            assert_eq!(result, Err(status), "{flags:#x} {duration:#x}");
+        }
+        assert_eq!(policy.applied, None);
+        clients.control(&mut policy, 1, 2, 3600).unwrap();
+        for client in 2..=CLIENT_SLOTS as u32 {
+            clients.control(&mut policy, client, 2, 1).unwrap();
+        }
+        let full = CLIENT_SLOTS as u32 + 1;
+        let full = clients.control(&mut policy, full, 2, 1);
+        assert_eq!(full, Err(NvStatus(0x40)));
+        clients.control(&mut policy, 1, 2, 1).unwrap();
+    }
+
+    /// The slot stays, so the next tick asks for the clocks again.
+    #[test]
+    fn a_client_request_outlives_a_failed_transition() {
+        let mut clients = no_clients();
+        let mut policy = Model {
+            fail_acquire: true,
+            ..Model::default()
+        };
+        clients.control(&mut policy, 1, 2, 2).unwrap();
+        assert!(clients.is_live());
+    }
+
+    #[test]
+    fn requests_and_load_count_like_the_cuda_slots() {
+        let mut state = State::default();
+        let mut policy = Model::default();
+        assert_eq!(state.demand(None).highest_target, None);
+        assert_eq!(state.demand(Some(4)).highest_target, Some(4));
+        assert_eq!(
+            state.tick(&mut policy, Some(4)).unwrap(),
+            state.demand(Some(4))
+        );
+        assert_eq!(policy.demand, Some(state.demand(Some(4))));
+        assert!(!state.demand(Some(4)).slot_zero_active);
+        state
+            .control(&mut Owner::default(), &mut policy, ACQUIRE_CUDA, PERMANENT)
+            .unwrap();
+        assert_eq!(state.demand(Some(2)).highest_target, Some(4));
+        assert_eq!(state.demand(Some(6)).highest_target, Some(6));
+    }
+
+    const MS: u64 = 1_000_000;
+
+    /// Feeds samples of `percent` every 200 ms from `from` to `to` ms; returns the answers.
+    fn feed(load: &mut LoadMonitor, percent: u32, from: u64, to: u64) -> (bool, bool) {
+        let (mut any, mut all) = (false, true);
+        for ms in (from..to).step_by(200) {
+            let busy = load.sample(ms * MS, percent * 1000, 100_000, false);
+            any |= busy;
+            all &= busy;
+        }
+        (any, all)
+    }
+
+    #[test]
+    fn load_raises_at_forty_percent_and_holds_for_43_seconds() {
+        let mut load = LoadMonitor::default();
+        assert_eq!(feed(&mut load, 39, 1000, 60_000), (false, false));
+        // One sample is enough.
+        assert!(load.sample(60_000 * MS, 40, 100, false));
+        assert_eq!(feed(&mut load, 0, 60_200, 103_000), (true, true));
+        assert!(!load.sample(103_000 * MS, 0, 100, false));
+        assert_eq!(feed(&mut load, 39, 103_200, 110_000), (false, false));
+    }
+
+    #[test]
+    fn load_lowers_only_after_low_samples_in_a_row() {
+        let mut load = LoadMonitor::default();
+        assert!(load.sample(1000 * MS, 90, 100, false));
+        // Past the hold time, 35 % still counts as busy.
+        assert_eq!(feed(&mut load, 35, 1200, 60_000), (true, true));
+        assert_eq!(feed(&mut load, 34, 60_000, 62_400), (true, true));
+        assert!(load.sample(62_400 * MS, 35, 100, false));
+        assert_eq!(feed(&mut load, 34, 62_600, 65_100), (true, true));
+        assert!(!load.sample(65_200 * MS, 34, 100, false));
+    }
+
+    /// CUDA holds the clocks. When it ends, its load does not keep them for another 43 s.
+    #[test]
+    fn load_under_clocks_that_are_up_already_starts_no_hold_time() {
+        let mut load = LoadMonitor::default();
+        assert!(load.sample(1000 * MS, 100, 100, true));
+        assert_eq!(feed(&mut load, 0, 1200, 3700), (true, true));
+        assert!(!load.sample(3800 * MS, 0, 100, true));
+    }
+
+    /// A failed read of the counters gives no cycles at all.
+    #[test]
+    fn an_empty_load_sample_changes_nothing() {
+        let mut load = LoadMonitor::default();
+        assert!(!load.sample(1000 * MS, 0, 0, false));
+        assert!(load.sample(1200 * MS, 1, 1, false));
+        assert!(load.sample(100_000 * MS, 0, 0, false));
+        assert!(load.is_busy());
+        // Full counters do not overflow.
+        assert!(load.sample(100_200 * MS, 0x7fff_ffff, 0x7fff_ffff, false));
+    }
+
     #[test]
     fn stock_acquire_clear_and_final_tick() {
         let mut state = State::default();
@@ -397,14 +734,20 @@ mod tests {
             .unwrap();
         assert_eq!(policy.applied, Some(4));
         assert_eq!(state.slots[0].countdown, PERMANENT);
-        assert_eq!(state.tick(&mut policy).unwrap().highest_target, Some(4));
+        assert_eq!(
+            state.tick(&mut policy, None).unwrap().highest_target,
+            Some(4)
+        );
         state
             .control(&mut subdevice, &mut policy, CLEAR_CUDA, 0)
             .unwrap();
         assert!(!state.slots[0].permanent);
         assert_eq!(state.slots[0].countdown, 1);
-        assert_eq!(state.tick(&mut policy).unwrap().highest_target, Some(4));
-        assert_eq!(state.tick(&mut policy).unwrap().highest_target, None);
+        assert_eq!(
+            state.tick(&mut policy, None).unwrap().highest_target,
+            Some(4)
+        );
+        assert_eq!(state.tick(&mut policy, None).unwrap().highest_target, None);
         assert_eq!(
             state.control(&mut subdevice, &mut policy, CLEAR_CUDA, 0),
             Ok(())
@@ -452,7 +795,7 @@ mod tests {
         state
             .control(&mut second, &mut policy, ACQUIRE_CUDA, PERMANENT)
             .unwrap();
-        let demand = state.tick(&mut policy).unwrap();
+        let demand = state.tick(&mut policy, None).unwrap();
         assert_eq!(demand.highest_target, Some(6));
         assert!(demand.slot_zero_active);
         assert_eq!(state.slots[0].references, 1);
@@ -530,11 +873,14 @@ mod tests {
             .unwrap();
         state.destroy(&mut owner).unwrap();
         policy.fail_update = Some(DemandError::Unverified(NvStatus::NOT_SUPPORTED));
-        assert_eq!(state.tick(&mut policy), Err(NvStatus::NOT_SUPPORTED));
+        assert_eq!(state.tick(&mut policy, None), Err(NvStatus::NOT_SUPPORTED));
         assert_eq!(state.slots[0].countdown, 1);
         policy.fail_update = None;
-        assert_eq!(state.tick(&mut policy).unwrap().highest_target, Some(4));
-        assert_eq!(state.tick(&mut policy).unwrap().highest_target, None);
+        assert_eq!(
+            state.tick(&mut policy, None).unwrap().highest_target,
+            Some(4)
+        );
+        assert_eq!(state.tick(&mut policy, None).unwrap().highest_target, None);
     }
 
     #[test]
@@ -583,7 +929,7 @@ mod tests {
         assert_eq!(state.slots[0].countdown, 1);
 
         policy.fail_raise = Some(latched_demand_error(invalid_state, true, true));
-        assert_eq!(state.tick(&mut policy), Err(invalid_state));
+        assert_eq!(state.tick(&mut policy, None), Err(invalid_state));
         assert_eq!(state.slots[0].countdown, 0);
         assert_eq!(policy.raise_requests, 1);
 
@@ -591,8 +937,8 @@ mod tests {
             highest_target: None,
             slot_zero_active: false,
         };
-        assert_eq!(state.tick(&mut policy), Ok(idle));
-        assert_eq!(state.tick(&mut policy), Ok(idle));
+        assert_eq!(state.tick(&mut policy, None), Ok(idle));
+        assert_eq!(state.tick(&mut policy, None), Ok(idle));
         assert_eq!(policy.raise_requests, 1);
     }
 
@@ -611,9 +957,9 @@ mod tests {
         assert_eq!(state.slots[0].countdown, 1);
 
         policy.fail_raise = Some(latched_demand_error(invalid_state, true, false));
-        assert_eq!(state.tick(&mut policy), Err(invalid_state));
+        assert_eq!(state.tick(&mut policy, None), Err(invalid_state));
         assert_eq!(state.slots[0].countdown, 1);
-        assert_eq!(state.tick(&mut policy), Err(invalid_state));
+        assert_eq!(state.tick(&mut policy, None), Err(invalid_state));
         assert_eq!(state.slots[0].countdown, 1);
         assert_eq!(policy.raise_requests, 2);
     }
@@ -629,17 +975,17 @@ mod tests {
             .unwrap();
 
         policy.fail_raise = Some(latched_demand_error(invalid_state, true, true));
-        assert_eq!(state.tick(&mut policy), Err(invalid_state));
+        assert_eq!(state.tick(&mut policy, None), Err(invalid_state));
         assert!(state.slots[0].permanent);
         assert_eq!(state.slots[0].countdown, PERMANENT);
 
         state
             .control(&mut owner, &mut policy, CLEAR_CUDA, 0)
             .unwrap();
-        assert_eq!(state.tick(&mut policy), Err(invalid_state));
+        assert_eq!(state.tick(&mut policy, None), Err(invalid_state));
         assert_eq!(state.slots[0].countdown, 0);
         assert_eq!(policy.raise_requests, 2);
-        assert_eq!(state.tick(&mut policy).unwrap().highest_target, None);
+        assert_eq!(state.tick(&mut policy, None).unwrap().highest_target, None);
         assert_eq!(policy.raise_requests, 2);
     }
 }

@@ -16,6 +16,7 @@
 //!   - `NV_PPWR_PMU_IDLE_COUNT(i) = 0x10a508 + i * 0x10` (read `& 0x7fff_ffff`, write `0x8000_0000` to reset)
 //!   - `NV_PPWR_PMU_IDLE_CTRL(i)  = 0x10a50c + i * 0x10` (`1` = busy, `3` = always)
 use crate::gpu::registers::RegisterIo;
+use nv_rs_abi::NvStatus;
 
 /// `RM_PMU_UNIT_PMGR` (`0x18`).
 pub const UNIT_PMGR: u8 = 0x18;
@@ -649,6 +650,42 @@ pub fn init_video_idle_counters<R: RegisterIo>(regs: &mut R, present: [bool; 4])
     }
 }
 
+/// Stock's counters for the load of a GP10x: number 3 counts while the graphics engine or a copy engine is busy, number
+/// 7 counts always (`_nv050960rm`). The masks are the ones in an mmiotrace of a GTX 1070.
+const GP10X_BUSY: u32 = 3;
+const GP10X_TOTAL: u32 = 7;
+const GP10X_BUSY_MASK: u32 = 0x0038_0001;
+const GP10X_BUSY_MASK_1: u32 = 0x0010_0000;
+
+/// Starts the load counters of a GP10x at zero.
+pub fn init_gp10x_load_counters<R: RegisterIo>(regs: &mut R) -> Result<(), NvStatus> {
+    let busy = GP10X_BUSY * PMU_IDLE_STRIDE;
+    let total = GP10X_TOTAL * PMU_IDLE_STRIDE;
+    regs.write32(PMU_IDLE_MASK_BASE + busy, GP10X_BUSY_MASK)?;
+    regs.write32(
+        PMU_IDLE_MASK_1_BASE + GP10X_BUSY * PMU_IDLE_MASK_1_STRIDE,
+        GP10X_BUSY_MASK_1,
+    )?;
+    regs.write32(PMU_IDLE_CTRL_BASE + busy, PMU_IDLE_CTRL_BUSY)?;
+    regs.write32(PMU_IDLE_CTRL_BASE + total, PMU_IDLE_CTRL_ALWAYS)?;
+    take_gp10x_load(regs).map(|_| ())
+}
+
+/// The busy cycles and all cycles of a GP10x since the last call.
+pub fn take_gp10x_load<R: RegisterIo>(regs: &mut R) -> Result<[u32; 2], NvStatus> {
+    let mut counts = [0; 2];
+    for (count, counter) in counts.iter_mut().zip([GP10X_BUSY, GP10X_TOTAL]) {
+        let register = PMU_IDLE_COUNT_BASE + counter * PMU_IDLE_STRIDE;
+        let raw = regs.read32(register)?;
+        if is_bad_read(raw) {
+            return Err(NvStatus::INVALID_ARGUMENT);
+        }
+        *count = raw & PMU_IDLE_COUNT_MASK;
+        regs.write32(register, PMU_IDLE_COUNT_RESET)?;
+    }
+    Ok(counts)
+}
+
 /// Busy percentage of the video engines in the last sample; `None` = not measured.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VideoUtil {
@@ -824,6 +861,36 @@ mod tests {
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
             self.map.insert(offset, value);
             Ok(())
+        }
+    }
+
+    /// The registers and words are the ones in stock's mmiotrace of a GTX 1070.
+    #[test]
+    fn gp10x_load_counters_start_like_stock_and_restart_after_each_read() {
+        let mut regs = MockRegs {
+            map: BTreeMap::new(),
+        };
+        init_gp10x_load_counters(&mut regs).unwrap();
+        for (register, value) in [
+            (0x10_a534, 0x38_0001),
+            (0x10_aa4c, 0x10_0000),
+            (0x10_a53c, 2),
+            (0x10_a57c, 3),
+            (0x10_a538, 0x8000_0000),
+            (0x10_a578, 0x8000_0000),
+        ] {
+            assert_eq!(regs.map.remove(&register), Some(value), "{register:#x}");
+        }
+        assert!(regs.map.is_empty());
+
+        regs.map.insert(0x10_a538, 0x8000_1234);
+        regs.map.insert(0x10_a578, 0x20_0000);
+        assert_eq!(take_gp10x_load(&mut regs), Ok([0x1234, 0x20_0000]));
+        assert_eq!(regs.map[&0x10_a538], 0x8000_0000);
+        assert_eq!(regs.map[&0x10_a578], 0x8000_0000);
+        for bad in [u32::MAX, 0xbadf_1100] {
+            regs.map.insert(0x10_a538, bad);
+            assert!(take_gp10x_load(&mut regs).is_err(), "{bad:#x}");
         }
     }
 

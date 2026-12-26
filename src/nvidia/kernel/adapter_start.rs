@@ -3580,6 +3580,15 @@ pub(crate) fn gp104_runtime_boost() -> bool {
     unsafe { nv_rs_gp104_runtime_boost() }
 }
 
+/// The `gp10x_load_boost` module parameter.
+pub(crate) fn gp10x_load_boost() -> bool {
+    unsafe extern "C" {
+        fn nv_rs_gp10x_load_boost() -> bool;
+    }
+    // SAFETY: reads a load-time (0400) module parameter of gpu_owner.c.
+    unsafe { nv_rs_gp10x_load_boost() }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn try_gp107_signed_runtime(
