@@ -94,6 +94,8 @@ unsafe extern "C" {
     fn nv_rs_rmapi_node_unlock();
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_bringup_note(pci: *mut c_void, code: u32, value: u32);
+    #[cfg(not(nv_rs_edu_guest))]
+    fn nv_rs_runtime_set_short_wait(pci: *mut c_void, fast: bool);
     fn nv_rs_v100_hbm_ndiv() -> u32;
     fn nv_rs_v100_hbm_ndiv_gen() -> u32;
     fn nv_rs_v100_hbm_ndiv_map_gen() -> u32;
@@ -137,6 +139,7 @@ unsafe extern "C" {
     fn nv_rs_v100_pmu_volt() -> bool;
     fn nv_rs_v100_fan_control() -> bool;
     fn nv_rs_fan_start_log(gpu_id: u32, step: u32, status: u32, open_fails: bool);
+    fn nv_rs_hwmon_update_fan(gpu_id: u32, fan_mask: u32, pwm_0_255: u32, rpm: u32);
     fn nv_rs_idle_pstate() -> bool;
     fn nv_rs_idle_pstate_delay_s() -> u32;
     fn nv_rs_idle_pstate_gpc_khz() -> u32;
@@ -164,7 +167,7 @@ unsafe extern "C" {
         applied_ndiv: u32,
         applied_khz: u32,
     );
-    fn nv_rs_power_floor_log(gpu_id: u32, floor_khz: u32, held: bool);
+    fn nv_rs_power_floor_log(gpu_id: u32, floor_khz: u32, held: bool, input_limits_unknown: bool);
     fn nv_rs_volt_scale_log(
         gpu_id: u32,
         load_st: u32,
@@ -177,6 +180,7 @@ unsafe extern "C" {
     );
     fn nv_rs_pmgr_power_log(gpu_id: u32, load_st: u32, poll_st: u32, ch0_mw: u32, ch7_mw: u32);
     fn nv_rs_v100_pmu_power() -> bool;
+    fn nv_rs_v100_power_balance() -> bool;
     fn nv_rs_pmu_power_log(gpu_id: u32, stage: u32, a: u32, b: u32, c: u32);
     fn nv_rs_nvlink_enabled() -> bool;
     fn nv_rs_nvlink_boot_log(
@@ -601,7 +605,7 @@ struct Persist {
     gpccs_start: Option<u32>,
     /// The budget of the starts while they run (`level_guard::Budget`):
     /// every wait started meanwhile ends no later. `None` in teardown and in runtime, except in the ticks
-    /// that `RuntimeP0State::tick_budget` limits.
+    /// that `RuntimeP0State::tick_budget` limits, and in the fan query at the end of a tick.
     budget: Option<level_guard::Budget>,
     /// Set when entering the optional NVDEC start, cleared on LPQ publication or exit.
     #[cfg(not(nv_rs_edu_guest))]
@@ -629,6 +633,9 @@ struct Persist {
     /// The VBIOS limits of single power inputs, from `publish_vbios_limits_and_vf`.
     #[cfg(not(nv_rs_edu_guest))]
     input_limits: gv100_pmu_tables::PwrInputLimits,
+    /// The runtime could not read the VBIOS tables (stock divergence SD-186).
+    #[cfg(not(nv_rs_edu_guest))]
+    input_limits_unknown: bool,
     /// The power (mW) of the inputs in `input_limits`, from the last `pmu_power_record`.
     #[cfg(not(nv_rs_edu_guest))]
     input_power_mw: [u32; 4],
@@ -638,6 +645,8 @@ struct Persist {
     /// The last `nv_rs_power_floor_log` said that the driver limits the clock.
     #[cfg(not(nv_rs_edu_guest))]
     power_floor_logged: bool,
+    #[cfg(not(nv_rs_edu_guest))]
+    memory_power_limit: nv_rs_core::gpu::thermal_power::ThermalPowerLimit,
     /// #136: this GPU's VBIOS, captured in `init_locked` before the PMU starts. The
     /// start-up drops it unless a fan session needs it, `cleanup` drops what is left.
     #[cfg(not(nv_rs_edu_guest))]
@@ -648,6 +657,12 @@ struct Persist {
     /// The PMU accepted both THERM groups in this session.
     #[cfg(not(nv_rs_edu_guest))]
     therm_loaded: bool,
+    /// Startup VOLT groups (`0x13`, `0x12` twice, `0x14`) and `VOLT_LOAD` (`0x0e/0x03`) in this
+    /// PMU session: `None` = not tried, `Some(true)` = THERM and all five VOLT posts got full
+    /// clean `AckOk` replies, `Some(false)` = failed, unclean, or PMU halted. Kept separate from
+    /// `start_volt_missed`.
+    #[cfg(not(nv_rs_edu_guest))]
+    volt_groups_loaded: Option<bool>,
     /// Who owns the fan. `cleanup` clears it once the PMU is confirmed stopped.
     #[cfg(not(nv_rs_edu_guest))]
     fan: Option<FanSession>,
@@ -702,12 +717,15 @@ impl Persist {
                 (&raw mut (*place).replies_clean).write(false);
                 (&raw mut (*place).power_pacing).write(Default::default());
                 (&raw mut (*place).input_limits).write(Default::default());
+                (&raw mut (*place).input_limits_unknown).write(true);
                 (&raw mut (*place).input_power_mw).write([0; 4]);
                 (&raw mut (*place).input_limit_logged).write(false);
                 (&raw mut (*place).power_floor_logged).write(false);
+                (&raw mut (*place).memory_power_limit).write(Default::default());
                 (&raw mut (*place).pmu_vbios).write(None);
                 (&raw mut (*place).fan_channel_row).write(None);
                 (&raw mut (*place).therm_loaded).write(false);
+                (&raw mut (*place).volt_groups_loaded).write(None);
                 (&raw mut (*place).fan).write(None);
             }
             Self::initialise_rpc_scratch(place);
@@ -3159,7 +3177,14 @@ fn run_runtime_engines(
                                 // through `tick_aux` for the remainder of `run_runtime_engines`.
                                 let tick_aux: &mut TickAux =
                                     unsafe { (*io.parts.persist.as_ptr()).tick_aux.assume_init_mut() };
+                                // SAFETY: the locked registers hold a live PCI lease.
+                                let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+                                let hbm_unknown = crate::rmapi_node::hbm_clock_unknown(gpu_id);
+                                let hbm_verified = tick_aux.hbm_session.is_clock_verified(hbm_unknown)
+                                    && io.registers.retained_gv100_hbm().is_none();
                                 let mut on_tick = |regs: &mut LockedGpuRegisters| {
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    let tick_start_ns = crate::clock::LinuxClock.monotonic_ns();
                                     #[cfg(not(nv_rs_edu_guest))]
                                     set_parts_budget(parts_ptr, p0_state.tick_budget());
                                     let this_gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
@@ -3180,8 +3205,8 @@ fn run_runtime_engines(
                                     if lock_changed {
                                         tick_aux.last_clock_lock_epoch = cur_lock_epoch;
                                     }
-                                    let is_1hz_tick = tick_aux.slow_tick_div == 0;
-                                    tick_aux.slow_tick_div = (tick_aux.slow_tick_div + 1) % 5;
+                                    let is_1hz_tick = tick_aux.tick_pace.start();
+                                    let mut work_us = tick_aux.busy_watch.work_us_since_last(regs);
                                     let target_pl_mw =
                                         crate::rmapi_node::gpu_power_limit_mw(this_gpu_id);
                                     let reported_pl_mw =
@@ -3545,7 +3570,6 @@ fn run_runtime_engines(
                                             video: pmu_pmgr::peek_video_idle_counters(regs),
                                         });
                                         tick_aux.last_hw_util = u;
-                                        runtime_hbm_temperature(regs);
                                         (sample, u)
                                     } else {
                                         (None, tick_aux.last_hw_util)
@@ -3776,7 +3800,7 @@ fn run_runtime_engines(
                                                     unsafe { nv_rs_os_busy_us(100) };
                                                 }
                                                 if ok {
-                                                    pmu_pmgr::reset_hw_idle_counters(regs);
+                                                    work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));
                                                     unsafe { nv_rs_os_busy_us(100) };
                                                 }
                                                 ok
@@ -3880,9 +3904,6 @@ fn run_runtime_engines(
                                     } else if deferred_out.is_some() || !active_quiesce {
                                         tick_aux.hbm_deferred.clear_quiesce_abort();
                                     }
-                                    if hw_idle_sample.is_some() {
-                                        pmu_pmgr::reset_hw_idle_counters(regs);
-                                    }
                                     tick_aux.live_mclk_khz = tick_aux.hbm_session.current_khz;
                                     // A live step that did not end in a verified new clock, and a
                                     // sysfs write dropped by a write-inhibited session, are logged
@@ -3937,6 +3958,9 @@ fn run_runtime_engines(
                                         &mut tick_aux.pending_idle_volt_ndiv,
                                         &mut tick_aux.pending_volt_drop_uv,
                                     );
+                                    if hw_idle_sample.is_some() {
+                                        work_us = work_us.saturating_add(tick_aux.busy_watch.reset_hw_idle_counters(regs));
+                                    }
                                     // Built-in headless idle P-state governor (#169/#397): step
                                     // GPC (and LOGIC rail when PMU VOLT is active) down to P8
                                     // low-power idle (`300 MHz / 650 mV` w/ V/F, or `555 MHz`
@@ -3952,10 +3976,35 @@ fn run_runtime_engines(
                                     // The parameter or a clock lock may ask for more than the cap
                                     // allows (SD-186). A cap that falls between two of these
                                     // one-second steps counts from the next one.
-                                    let idle_ndiv = tick_aux.power_cap_gov.power_capped_idle_ndiv(
-                                        effective_pl_mw,
-                                        gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active),
-                                    );
+                                    let req_idle_ndiv =
+                                        gpc_lock.clamp_idle_ndiv(base_idle_ndiv, vf_active);
+                                    let in_low_power = tick_aux.idle_gov.mode()
+                                        == pmu_pmgr::IdlePstateMode::LowPower;
+                                    let idle_thermal_cap = if let Some(ref mut st) = p0_state.restore {
+                                        // A board enters LowPower only in a 1 Hz tick without load, and then the
+                                        // thermal guard below skips that tick. A busy board is left to the guard.
+                                        if in_low_power
+                                            || (is_1hz_tick
+                                                && util_pct == 0
+                                                && req_idle_ndiv
+                                                    > nv_rs_core::gpu::gv100_p0_boost::MIN_SAFE_GPC_NDIV)
+                                        {
+                                            nv_rs_core::gpu::gv100_p0_boost::sample_gv100_thermal_tier(
+                                                regs,
+                                                st,
+                                                in_low_power,
+                                            )
+                                            .max_gpc_ndiv()
+                                        } else {
+                                            st.tier.max_gpc_ndiv()
+                                        }
+                                    } else {
+                                        u16::MAX
+                                    };
+                                    let idle_ndiv = tick_aux
+                                        .power_cap_gov
+                                        .power_capped_idle_ndiv(effective_pl_mw, req_idle_ndiv)
+                                        .min(idle_thermal_cap);
                                     let wake_cap = active_safety_ndiv_cap(
                                         tick_aux.power_cap_gov.ceiling(effective_pl_mw),
                                         p0_state.restore.as_ref(),
@@ -4651,19 +4700,38 @@ fn run_runtime_engines(
                                     let thermal_cap = p0_state.restore
                                         .as_ref()
                                         .map_or(u16::MAX, |st| st.tier.max_gpc_ndiv());
+                                    #[cfg(not(nv_rs_edu_guest))]
+                                    {
+                                        let mut pio = PmuIo {
+                                            registers: &mut *regs,
+                                            // SAFETY: `parts_ptr` points to this worker's live `Parts`.
+                                            parts: unsafe { &mut *parts_ptr },
+                                        };
+                                        tick_limit_mw = runtime_hbm_temp_and_limit(
+                                            &mut pio,
+                                            tick_limit_mw,
+                                            hw_power_mw,
+                                            power_capping && !inputs_unwatched && !power_not_asked,
+                                        );
+                                    }
                                     // Also while idle: the next wake starts at this cap, and a
                                     // retry can block this thread for seconds (SD-186).
                                     let unwatched_cap = inputs_unwatched
                                         .then(|| tick_aux.power_cap_gov.tick_without_reading(new_gpc));
+                                    let read_err = if power_not_asked { read_failed } else { hw_power_mw.is_none() };
+                                    let gov = &mut tick_aux.power_cap_gov;
                                     let power_cap = if !power_capping {
+                                        if effective_pl_mw != 0 && unwatched_cap.is_none() && read_err {
+                                            gov.skip_read_with_work(effective_pl_mw, new_gpc, true, 0);
+                                        }
                                         u16::MAX
                                     } else if let Some(cap) = unwatched_cap {
                                         cap
                                     } else if power_not_asked {
                                         // Not read: the cap stays, unless the last read failed.
-                                        tick_aux.power_cap_gov.skip_read(effective_pl_mw, new_gpc, read_failed)
+                                        gov.skip_read_with_work(effective_pl_mw, new_gpc, read_failed, work_us)
                                     } else {
-                                        tick_aux.power_cap_gov.tick(tick_limit_mw, new_gpc, hw_power_mw)
+                                        gov.tick_with_work(tick_limit_mw, new_gpc, hw_power_mw, work_us)
                                     };
                                     #[cfg(not(nv_rs_edu_guest))]
                                     {
@@ -4995,6 +5063,14 @@ fn run_runtime_engines(
                                             }
                                         }
                                     }
+                                    // Over the limit: the next tick comes after 50 ms (stock
+                                    // divergence SD-186).
+                                    let fast = power_capping && tick_aux.power_cap_gov.wants_fast_tick();
+                                    if tick_aux.tick_pace.set_fast(fast) {
+                                        // SAFETY: `regs` retains the live PCI handle, and this is the
+                                        // runtime worker.
+                                        unsafe { nv_rs_runtime_set_short_wait(regs.pci_token(), fast) };
+                                    }
                                     // SAFETY: `regs` retains the live PCI handle. Parked ticks
                                     // use trylock so an RM ioctl waiting for this worker can proceed.
                                     unsafe {
@@ -5011,6 +5087,10 @@ fn run_runtime_engines(
                                     // is set by now, and its values are published.
                                     #[cfg(not(nv_rs_edu_guest))]
                                     if is_1hz_tick {
+                                        // The query adds nothing to a tick that has already waited for a slow PMU: a GR
+                                        // reset or an HSHUB update waits 5 s for this thread.
+                                        let budget = level_guard::Budget::lasting(tick_start_ns, TICK_PMU_US);
+                                        set_parts_budget(parts_ptr, Some(budget));
                                         {
                                             let mut pio = PmuIo {
                                                 registers: &mut *regs,
@@ -5021,7 +5101,7 @@ fn run_runtime_engines(
                                             };
                                             // A query without its full time could end as an open request,
                                             // which stops the power reads (SD-186).
-                                            if !pmu_power_read_has_no_time(&mut pio) {
+                                            if !pmu_tick_is_short(&mut pio) {
                                                 runtime_pmu_fan_status(&mut pio);
                                             }
                                         }
@@ -5049,6 +5129,7 @@ fn run_runtime_engines(
                                     io,
                                     nvlink_ready,
                                     skip_nvdec,
+                                    hbm_verified,
                                     runtime_result,
                                 );
                                 if ce_ready {
@@ -5115,7 +5196,8 @@ fn run_runtime_engines(
 
 #[cfg(not(nv_rs_edu_guest))]
 struct TickAux {
-    slow_tick_div: u8,
+    tick_pace: nv_rs_core::gpu::thermal_power::TickPace,
+    busy_watch: pmu_pmgr::BusyWatch,
     wake_pending: bool,
     wake_fallback_cap: u16,
     pending_idle_volt_ndiv: u16,
@@ -5145,13 +5227,31 @@ struct TickAux {
 /// Reads and publishes the temperature of the HBM2. stock divergence SD-230: from the CPU.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-fn runtime_hbm_temperature(regs: &mut LockedGpuRegisters) {
+fn runtime_hbm_temperature(regs: &mut LockedGpuRegisters) -> Option<u8> {
     use nv_rs_core::gpu::hbm_temperature as hbm;
     // SAFETY: a busy wait of a few microseconds in process context.
     let celsius = hbm::hottest_stack(regs, || unsafe { nv_rs_os_busy_us(hbm::READ_PAUSE_US) });
     // SAFETY: the locked GPU registers provide the live PCI token.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(regs.pci_token()) };
     crate::rmapi_node::set_live_hbm_celsius(gpu_id, celsius);
+    celsius
+}
+
+/// Reads HBM2 temperature once per tick (normally 200 ms, and 50 ms during a power downstep)
+/// and applies the memory power limit while active (stock divergence SD-231).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_hbm_temp_and_limit(
+    io: &mut PmuIo<'_, '_>,
+    limit_mw: u32,
+    power_mw: Option<u32>,
+    active: bool,
+) -> u32 {
+    let celsius = runtime_hbm_temperature(io.registers);
+    if !active {
+        return limit_mw;
+    }
+    field!(io, memory_power_limit).tick(limit_mw, power_mw, celsius)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -5165,7 +5265,7 @@ fn runtime_init_tick_aux(
     live_volt_uv: Option<u32>,
     goes_on: bool,
 ) {
-    let precharged = !goes_on || runtime_hbm_precharge(io, (xve_id >> 16) as u16);
+    let precharged = goes_on && io.registers.device_id().is_ok_and(|id| runtime_hbm_precharge(io, id));
     let (hbm_session, hbm_write_tracker) =
         runtime_hbm_startup(io.registers, goes_on, precharged);
     let init_power_mw = ina3221_loc
@@ -5192,7 +5292,8 @@ fn runtime_init_tick_aux(
     // Stock's sum is 0 after GPU init (stock divergence SD-136); ours starts with the governor.
     crate::rmapi_node::reset_live_power_cap_time(init_gpu_id);
     let aux = field!(io, tick_aux).write(TickAux {
-        slow_tick_div: 0,
+        tick_pace: nv_rs_core::gpu::thermal_power::TickPace::default(),
+        busy_watch: pmu_pmgr::BusyWatch::default(),
         wake_pending: false,
         wake_fallback_cap: u16::MAX,
         pending_idle_volt_ndiv: 0,
@@ -5319,6 +5420,9 @@ fn runtime_startup_pmu_volt_and_pmgr(
         power = runtime_pmu_power_upload_groups(io);
     }
     log_card_rail(io, power.is_some());
+    if power.is_some() {
+        runtime_pmu_volt_load_for_power(io);
+    }
     // stock divergence SD-135: the fan close stages its groups from the image again.
     if field!(io, fan).is_none() {
         drop(field!(io, pmu_vbios).take());
@@ -5335,9 +5439,15 @@ fn runtime_prepare_ce_and_video(
     io: &mut PmuIo<'_, '_>,
     nvlink_ready: bool,
     skip_nvdec: bool,
+    hbm_verified: bool,
     runtime_result: &mut Result<(), crate::bar1_bringup::RuntimeHoldError>,
 ) -> bool {
-    // A failed fan start: only the teardown is left.
+    // No client can use the GPU before this check. The video and NVLink processors run by then, as after a
+    // failed fan start: they load from the memory that the PMU and the graphics engine already use.
+    if runtime_result.is_ok() && !hbm_verified {
+        *runtime_result = Err(crate::bar1_bringup::RuntimeHoldError::Startup(-5));
+    }
+    // A failed start leaves the existing teardown to restore the saved clocks.
     if runtime_result.is_err() {
         return false;
     }
@@ -5384,6 +5494,11 @@ fn run_pmu_sequence(io: &mut PmuIo<'_, '_>, words: &[u32], variable_bytes: u8) -
     let Ok(size) = u8::try_from(bytes) else {
         return false;
     };
+    // SAFETY: `io.registers` holds the locked live PCI handle for this GPU.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    if pmu_acquire_fixed_surface(io, gpu_id, pmu_fbq::FixedSurface::SeqScript) != 0 {
+        return false;
+    }
     let stored = io.surface_at(0x0020_6f60, bytes).and_then(|at| {
         io.bar2_bytes(at, bytes, |i| (words[i >> 2] >> ((i & 3) * 8)) as u8)
     });
@@ -5394,8 +5509,22 @@ fn run_pmu_sequence(io: &mut PmuIo<'_, '_>, words: &[u32], variable_bytes: u8) -
     rpc[1] = 0x02; // RM_PMU_UNIT_SEQ
     rpc[0x18] = size;
     rpc[0x1c] = variable_bytes;
-    let transport = field!(io, transport);
-    matches!(transport.execute(io, &mut rpc), Ok(NvStatus::OK))
+    let (outcome, failed) = {
+        let transport = field!(io, transport);
+        let outcome = transport.execute_with_scratch_outcome(
+            io,
+            pmu_fbq::Queue::Low,
+            &mut rpc,
+            0,
+            Some(pmu_fbq::FixedSurface::SeqScript),
+        );
+        (outcome, transport.has_failed())
+    };
+    pmu_finish_rpc_status(io, gpu_id, outcome.status) == 0
+        && !failed
+        && outcome.has_clean_caller_reply()
+        && rpc[0x10] == 0
+        && nv_rs_core::le::idx::u32(&rpc, 0x14) == 0
 }
 
 /// Raises the precharge time of the HBM2 to stock's 20 clocks on the 16 GB Tesla V100 boards
@@ -5596,20 +5725,40 @@ fn runtime_hbm_startup(
     nv_rs_core::gpu::hbm_clock::HbmSession,
     nv_rs_core::gpu::hbm_clock::HbmWriteTracker,
 ) {
+    use nv_rs_core::gpu::hbm_clock::{HbmSession, HbmUnlockStatus};
+
     let init_hbm_snap = effective_v100_hbm_ndiv(registers.pci_token());
-    let (mut hbm_session, init_hbm_st) = nv_rs_core::gpu::hbm_clock::HbmSession::begin(
-        registers,
-        if goes_on && precharged {
-            init_hbm_snap.ndiv
-        } else {
-            0
-        },
-        |us| unsafe { nv_rs_os_busy_us(us) },
-    );
+    // SAFETY: the locked GPU registers provide the live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
+    let retained = registers.retained_gv100_hbm();
+    let target = if goes_on && precharged { init_hbm_snap.ndiv } else { 0 };
+    // SAFETY: this callback runs in the runtime worker and only busy-waits.
+    let delay = |us| unsafe { nv_rs_os_busy_us(us) };
+    let first_target = if retained.is_some() { 0 } else { target };
+    let (mut hbm_session, mut init_hbm_st) = HbmSession::begin(registers, first_target, delay);
+    if let (true, Some(base)) = (precharged, retained) {
+        hbm_session.baseline = Some(base);
+        // Precharge is only confirmed on starts that go on; restore the original
+        // coefficient before applying any new request.
+        if goes_on {
+            if hbm_session.restore(registers, delay) {
+                registers.set_retained_gv100_hbm(None);
+                // The restore read the original clock back. If the next survey fails, it changed nothing.
+                crate::rmapi_node::set_hbm_clock_unknown(gpu_id, false);
+                let partitions = hbm_session.enabled_fbpa_mask;
+                (hbm_session, init_hbm_st) = HbmSession::begin(registers, target, delay);
+                hbm_session.baseline = Some(base);
+                // The teardown restores the clock on these partitions if it cannot read the fuses.
+                hbm_session.enabled_fbpa_mask = hbm_session.enabled_fbpa_mask.or(partitions);
+            } else {
+                init_hbm_st = HbmUnlockStatus::FailedUnverified { from: base };
+            }
+        }
+    }
     if !precharged {
         hbm_session.refuse_unconfirmed_precharge();
     }
-    if let nv_rs_core::gpu::hbm_clock::HbmUnlockStatus::Unlocked {
+    if let HbmUnlockStatus::Unlocked {
         from,
         to,
         lock_us,
@@ -5632,9 +5781,7 @@ fn runtime_hbm_startup(
             init_hbm_snap.ndiv,
         );
     }
-    // SAFETY: the locked GPU registers provide the live PCI token.
-    let gpu_id = unsafe { nv_rs_pci_gpu_id(registers.pci_token()) };
-    if !goes_on && !crate::rmapi_node::hbm_clock_unknown(gpu_id) {
+    if !goes_on && retained.is_none() && !crate::rmapi_node::hbm_clock_unknown(gpu_id) {
         // This open wrote no memory clock, so its teardown must not write one either. If an
         // earlier runtime left the clock unknown, the teardown still restores and checks it.
         hbm_session.baseline = None;
@@ -5653,6 +5800,7 @@ fn runtime_hbm_teardown(
     let inherited_clock_unknown = crate::rmapi_node::hbm_clock_unknown(teardown_gpu_id);
     let hbm_verified = if let Some(base) = hbm_session.baseline {
         let restored = hbm_session.restore(registers, |us| unsafe { nv_rs_os_busy_us(us) });
+        registers.set_retained_gv100_hbm((!restored).then_some(base));
         if !restored {
             log_hbm_outcome(
                 hbm_session,
@@ -5662,7 +5810,8 @@ fn runtime_hbm_teardown(
         }
         restored
     } else {
-        hbm_session.is_clock_verified(inherited_clock_unknown)
+        registers.retained_gv100_hbm().is_none()
+            && hbm_session.is_clock_verified(inherited_clock_unknown)
     };
     crate::rmapi_node::set_hbm_clock_unknown(teardown_gpu_id, !hbm_verified);
     if hbm_verified
@@ -5726,7 +5875,14 @@ fn publish_vbios_limits_and_vf(
         })
         .unwrap_or((false, None, None, Default::default()));
     *field!(io, input_limits) = input_limits;
+    *field!(io, input_limits_unknown) = !has_tables;
     *field!(io, input_limit_logged) = false;
+    let memory_policy = vbios_limits.and_then(|_| {
+        crate::rmapi_node::vbios_memory_power_policy(field!(io, pmu_vbios).as_ref()?.bytes())
+    });
+    let (min_mw, _, max_mw) = vbios_limits.unwrap_or_default();
+    *field!(io, memory_power_limit) =
+        nv_rs_core::gpu::thermal_power::ThermalPowerLimit::new(memory_policy, min_mw, max_mw);
     for input in input_limits.iter().filter(|input| input.is_set()) {
         // SAFETY: the logger consumes only scalar values.
         unsafe {
@@ -6449,6 +6605,7 @@ fn cleanup(
         let persist = parts.persist.as_ptr();
         drop((*persist).pmu_vbios.take());
         (*persist).status_shape = None;
+        (*persist).volt_groups_loaded = None;
         // stock divergence SD-135: a PMU that may still run keeps its fan session.
         if pmu_stopped {
             (*persist).fan = None;
@@ -6829,6 +6986,8 @@ fn runtime_ina3221_poll(regs: &mut LockedGpuRegisters, port: u32, addr: u8) -> O
 // Stage 25 (fuse bits, scaled value, version with bit 8 for a wrong one): the speed fuse as the PMU read it. No line:
 // the PMU was not asked or gave no answer, and stage 24 uses the VBIOS default.
 // Stage 26 (status, DMEM address of the write positions): the PMU's sample rings.
+// Stage 27 (step, status, detail): GV100 power-balance groundwork (step 1 = startup VOLT
+// groups and VOLT_LOAD sent without a voltage raise).
 // Stage 11 (channel, provider): both THERM SETs got a clean acknowledgment, and the
 // THERM_CHANNEL group had the fan policy's ROM row. Stage 12 (FAN_LOAD(0), SET 0x16,
 // SET 0x17): the fan close; 0 = accepted, all ones = not tried, else the status. Not sent, for example: 0x40 (no
@@ -7082,26 +7241,42 @@ fn pmu_status_record(io: &mut PmuIo<'_, '_>, channel: u8) -> Result<(u32, u32), 
 
 /// The (mW, mA) of the total from the last copy-out, and the power of each input with a limit in `input_power_mw`.
 /// All of them or none, as in stock's own policy pass, which one channel without a sample ends (`0x15f07`). A row of
-/// 0 mW is a sample: the PMU halts if it cannot read a sensor (`0x18fff`). An input that is not in `mask`, the
-/// channels that the PMU was asked for, is not watched. Stock divergence SD-186.
+/// 0 mW is a sample: the PMU halts if it cannot read a sensor (`0x18fff`). Channel 0 must be in `mask`, and a 0 mW
+/// total is refused when any watched input reports positive power. An input that is not in `mask`, the channels that
+/// the PMU was asked for, is not watched. Stock divergence SD-186.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_power_record(io: &mut PmuIo<'_, '_>, mask: u32) -> Result<(u32, u32), NvStatus> {
+    if !gv100_pmu_tables::e32_contains(mask, 0) {
+        return Err(pmu_fbq::INVALID_STATE);
+    }
+    let total = pmu_status_record(io, 0)?;
     let limits = *field!(io, input_limits);
+    let mut watched = [0u32; 4];
     for (i, input) in limits.iter().enumerate().filter(|(_, input)| input.is_set()) {
         let asked = gv100_pmu_tables::e32_contains(mask, input.channel);
         let mw = if asked { pmu_status_record(io, input.channel)?.0 } else { 0 };
-        field!(io, input_power_mw)[i] = mw;
+        if total.0 == 0 && mw != 0 {
+            return Err(pmu_fbq::INVALID_STATE);
+        }
+        watched[i] = mw;
     }
-    pmu_status_record(io, 0)
+    *field!(io, input_power_mw) = watched;
+    Ok(total)
 }
 
 /// Whether the voltage work of this tick left too little time for a power read. A read that then got no answer
 /// would count as failed and could take the clock to the floor (stock divergence SD-186), so the next tick asks.
 #[cfg(not(nv_rs_edu_guest))]
 fn pmu_power_read_has_no_time(io: &mut PmuIo<'_, '_>) -> bool {
+    field!(io, status_shape).is_some() && pmu_tick_is_short(io)
+}
+
+/// Whether a tick with a deadline has less time left than a PMU command should have.
+#[cfg(not(nv_rs_edu_guest))]
+fn pmu_tick_is_short(io: &mut PmuIo<'_, '_>) -> bool {
     let needed_ns = crate::clock::LinuxClock.monotonic_ns() + POWER_READ_US * 1000;
-    field!(io, status_shape).is_some() && field!(io, budget).is_some_and(|budget| budget.spent(needed_ns))
+    field!(io, budget).is_some_and(|budget| budget.spent(needed_ns))
 }
 
 /// The (status, CPUCTL) for the log if no power read may be sent now: a request that timed out, whoever
@@ -7196,7 +7371,8 @@ fn pmu_has_input_limits(io: &mut PmuIo<'_, '_>) -> bool {
 /// Whether nothing watches the input limits of this board (stock divergence SD-186).
 #[cfg(not(nv_rs_edu_guest))]
 fn pmu_inputs_unwatched(io: &mut PmuIo<'_, '_>) -> bool {
-    field!(io, power_pacing).is_unwatched() && pmu_has_input_limits(io)
+    *field!(io, input_limits_unknown)
+        || (field!(io, power_pacing).is_unwatched() && pmu_has_input_limits(io))
 }
 
 /// Whether no sensor watches this board's input limits (stock divergence SD-186).
@@ -7219,7 +7395,7 @@ fn pmu_log_power_floor(io: &mut PmuIo<'_, '_>, unwatched: bool, req_gpc: u16) {
         *field!(io, power_floor_logged) = held;
         let floor_khz = nv_rs_core::gpu::gv100_p0_boost::ndiv_to_khz(floor);
         // SAFETY: the logger consumes only scalar values.
-        unsafe { nv_rs_power_floor_log(gpu_id, floor_khz, held) };
+        unsafe { nv_rs_power_floor_log(gpu_id, floor_khz, held, *field!(io, input_limits_unknown)) };
     }
 }
 
@@ -7560,6 +7736,7 @@ fn pmu_handle_halted_cpuctl(io: &mut PmuIo<'_, '_>, gpu_id: u32, cpuctl: u32) ->
     }
     field!(io, transport).mark_falcon_halted();
     *field!(io, status_shape) = None;
+    *field!(io, volt_groups_loaded) = Some(false);
     field!(io, power_pacing).record(crate::clock::LinuxClock.monotonic_ns(), false);
     true
 }
@@ -7696,7 +7873,7 @@ fn pmu_read_vid_pwm(io: &mut PmuIo<'_, '_>) -> Option<(u32, u32)> {
 fn pmu_exec_boardobjgrp_rpc(
     io: &mut PmuIo<'_, '_>,
     gpu_id: u32,
-    rpc: &mut [u8; pmu_volt::RPC_SIZE_BOARDOBJGRP_CMD],
+    rpc: &mut [u8],
     scratch_bytes: usize,
     fixed_surface: Option<pmu_fbq::FixedSurface>,
 ) -> (u32, pmu_fbq::PmuFanLoadReply) {
@@ -7713,6 +7890,33 @@ fn pmu_exec_boardobjgrp_rpc(
         (outcome.status, reply)
     };
     (pmu_finish_rpc_status(io, gpu_id, result), reply)
+}
+
+/// Requires a published, full, regular `AckOk` reply from the PMU. An unclean
+/// or private short reply whose untouched caller status stayed `0` becomes
+/// `0xc0` (`Err(INVALID_STATE)`) and checks for a PMU halt (stock divergence SD-28).
+#[cfg(not(nv_rs_edu_guest))]
+fn pmu_require_clean_reply(
+    io: &mut PmuIo<'_, '_>,
+    gpu_id: u32,
+    st: u32,
+    reply: pmu_fbq::PmuFanLoadReply,
+) -> u32 {
+    if st != 0 {
+        return st;
+    }
+    if reply == pmu_fbq::PmuFanLoadReply::AckOk {
+        return 0;
+    }
+    pmu_finish_rpc_status(io, gpu_id, Err(pmu_fbq::INVALID_STATE))
+}
+
+/// Executes one low-queue RPC and requires a full, regular `AckOk` reply (SD-28).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn pmu_exec_clean_rpc(io: &mut PmuIo<'_, '_>, gpu_id: u32, rpc: &mut [u8]) -> u32 {
+    let (st, reply) = pmu_exec_boardobjgrp_rpc(io, gpu_id, rpc, 0, None);
+    pmu_require_clean_reply(io, gpu_id, st, reply)
 }
 
 /// Sends one board object group RPC. Returns the status, and whether the reply
@@ -7745,15 +7949,15 @@ fn pmu_exec_volt_grp_rpc(
     copy_out: bool,
     scratch_bytes: usize,
 ) -> u32 {
-    pmu_exec_unit_grp_rpc(
+    let (st, reply) = pmu_exec_unit_grp_rpc(
         io,
         gpu_id,
         pmu_volt::UNIT_VOLT,
         class_id,
         copy_out,
         scratch_bytes,
-    )
-    .0
+    );
+    pmu_require_clean_reply(io, gpu_id, st, reply)
 }
 
 /// Uploads `THERM_DEVICE[0]` (internal GPU TSENSE, `0x22`) and `THERM_CHANNEL[0..16]`
@@ -7895,8 +8099,10 @@ struct FanSession {
 enum NoFanSession {
     /// The ROM says that the board has no fan.
     Passive,
-    /// The ROM tables or the fan registers are not ones that we can use (SD-144).
+    /// The ROM tables are not ones that we can use (SD-144).
     Unknown,
+    /// The ROM names a usable fan, but its registers could not be read or rejected it (SD-185).
+    RegisterUnreadable,
     /// Nothing is known: no ROM tables in memory, or a transport that is not ours.
     Missing,
 }
@@ -7907,7 +8113,7 @@ enum NoFanSession {
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn pmu_fan_session_open(io: &mut PmuIo<'_, '_>) -> Result<(), NoFanSession> {
-    use NoFanSession::{Missing, Passive, Unknown};
+    use NoFanSession::{Missing, Passive, RegisterUnreadable, Unknown};
     use fan_cooler::VbiosCoolingConfig::{self, Active, ConfirmedPassive};
     use gv100_pmu_tables::{Gv100FanCoolerWords, Vbios};
     let usable = |vb: &Vbios<'_>, mut words: Gv100FanCoolerWords| {
@@ -7925,8 +8131,11 @@ fn pmu_fan_session_open(io: &mut PmuIo<'_, '_>) -> Result<(), NoFanSession> {
     let image = field!(io, pmu_vbios);
     let vb = image.as_ref().and_then(PmuVbios::tables).ok_or(Missing)?;
     usable(&vb, Gv100FanCoolerWords::ASSUMED)?;
-    let words = vb.read_gv100_fan_cooler_words(io.registers).flatten().ok_or(Unknown)?;
-    let (words, summary) = usable(&vb, words)?;
+    let words = vb
+        .read_gv100_fan_cooler_words(io.registers)
+        .flatten()
+        .ok_or(RegisterUnreadable)?;
+    let (words, summary) = usable(&vb, words).map_err(|_| RegisterUnreadable)?;
     let transport = field!(io, transport);
     let mut cooling = fan_cooler::Gv100CoolingSession::new(transport, io).ok_or(Missing)?;
     cooling.set_vbios(transport, io, summary).map_err(|_| Missing)?;
@@ -7960,7 +8169,8 @@ fn runtime_pmu_fan_start(io: &mut PmuIo<'_, '_>) -> bool {
             let on = source & fan_cooler::SCI_FAN_CFG0_ENABLE != 0;
             (1, if on { pmu_fbq::INVALID_STATE.0 } else { pmu_fbq::NOT_SUPPORTED.0 })
         }
-        Err(_) => (2, pmu_fbq::NOT_SUPPORTED.0),
+        Err(NoFanSession::RegisterUnreadable) => (2, pmu_fbq::INVALID_STATE.0),
+        Err(NoFanSession::Unknown | NoFanSession::Passive) => (2, pmu_fbq::NOT_SUPPORTED.0),
     };
     let goes_on = status == 0 || status == pmu_fbq::NOT_SUPPORTED.0;
     if !goes_on {
@@ -8061,9 +8271,23 @@ fn pmu_fan_group_set(
     reply
 }
 
-/// Asks the PMU for the state of the cooler and keeps the answer in the fan session.
-/// Without a session there is nothing to ask. Runs once a second, where stock asks when a
-/// client does; its timer poller is off on a GV100 (stock divergence SD-187).
+/// Shows the state of the fan in hwmon, as `fan1_input` and `pwm1`. `None` clears both.
+#[cfg(not(nv_rs_edu_guest))]
+fn show_fan_in_hwmon(gpu_id: u32, cooler: Option<gv100_pmu_tables::Gv100FanCoolerStatus>) {
+    // NV_RS_HWMON_FAN_VALID_PWM and _RPM of hwmon_adapter.h.
+    const PWM_AND_RPM: u32 = 1 << 0 | 1 << 1;
+    // The current duty. Stock's fan level is another number on a board whose policy sets a speed:
+    // rpm / maximum rpm (`_nv013269rm` `0x466238`).
+    let (mask, pwm, rpm) = cooler.map_or((0, 0, 0), |cooler| {
+        (PWM_AND_RPM, fan_cooler::fxp16_to_hwmon_pwm(cooler.pwm_current), cooler.rpm)
+    });
+    // SAFETY: the C side takes scalars, finds the sensor by the ID and holds only its own spinlocks.
+    unsafe { nv_rs_hwmon_update_fan(gpu_id, mask, pwm, rpm) };
+}
+
+/// Asks the PMU for the state of the cooler, keeps the answer in the fan session and shows it
+/// in hwmon. Without a session there is nothing to ask. Runs once a second, where stock asks
+/// when a client does; its timer poller is off on a GV100 (stock divergence SD-187).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_fan_status(io: &mut PmuIo<'_, '_>) {
@@ -8073,6 +8297,7 @@ fn runtime_pmu_fan_status(io: &mut PmuIo<'_, '_>) {
     // SAFETY: the locked GPU registers provide the live PCI token.
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let status = pmu_fan_cooler_status(io, gpu_id, &fan);
+    show_fan_in_hwmon(gpu_id, status.ok());
     if fan.status.map(Result::err) != Some(status.err()) {
         let (rpm, pwm) = status.map_or((0, 0), |cooler| (cooler.rpm, cooler.pwm_requested));
         // SAFETY: the logger consumes only scalar values.
@@ -8140,10 +8365,12 @@ fn teardown_gv100_pmu_fan(io: &mut PmuIo<'_, '_>) {
     let Some(mut fan) = field!(io, fan).take() else {
         return;
     };
+    // SAFETY: the locked GPU registers provide the live PCI token.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    // No query follows, so the last speed must not stay.
+    show_fan_in_hwmon(gpu_id, None);
     // stock divergence SD-135: also after a GPU open that failed later than the fan session's.
     if fan.posted || fan.cooling.requires_unload(field!(io, transport), io) {
-        // SAFETY: the locked GPU registers provide the live PCI token.
-        let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
         let mut sets = [u32::MAX; 2];
         let unloaded = {
             let transport = field!(io, transport);
@@ -8542,7 +8769,7 @@ const START_VOLT_TRIES: u8 = 8;
 /// tick; a clock goes up only after the rail was measured, and down before the rail.
 #[cfg(not(nv_rs_edu_guest))]
 const TICK_PMU_US: u64 = 4_000_000;
-/// The least time that such a tick must have left for a power read.
+/// The least time that such a tick must have left for a power read, and any tick for its fan query.
 #[cfg(not(nv_rs_edu_guest))]
 const POWER_READ_US: u64 = 2_000_000;
 
@@ -8871,6 +9098,7 @@ fn runtime_pmu_volt_ask(
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> (u32, u32) {
+    *field!(io, volt_groups_loaded) = Some(false);
     let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
     let Some(initial_pwm) = pmu_read_vid_pwm(io) else {
         return (0x80, 0x80);
@@ -9003,12 +9231,40 @@ fn runtime_pmu_volt_load(io: &mut PmuIo<'_, '_>, floor_boot_uv: Option<u32>) -> 
     }
 
     let mut load_rpc = pmu_volt::build_volt_load_rpc();
-    let load_res = {
-        let transport = field!(io, transport);
-        transport.execute(io, &mut load_rpc)
-    };
-    let load_st = pmu_finish_rpc_status(io, gpu_id, load_res);
+    let load_st = pmu_exec_clean_rpc(io, gpu_id, &mut load_rpc);
+    if load_st == 0 && *field!(io, therm_loaded) {
+        *field!(io, volt_groups_loaded) = Some(true);
+    }
     (load_st, load_st)
+}
+
+/// Sends the VOLT groups (`0x13`, `0x12`, `0x14`) and `VOLT_LOAD` (`0x0e/0x03`) when the
+/// power groups ran without a startup voltage raise and `v100_power_balance=1` is enabled
+/// (`_nv060700rm` `0x9d6cc7..0x9d6d61`, `_nv060702rm` `0x9d7259..0x9d727c`), so later
+/// `PERF LOAD` has a `VOLT_RAIL` group (PMU `0x204b1`).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+fn runtime_pmu_volt_load_for_power(io: &mut PmuIo<'_, '_>) {
+    // stock divergence SD-219: no-raise startup VOLT groups run only behind v100_power_balance.
+    // SAFETY: the parameter getter takes no arguments and only reads a module flag.
+    if !unsafe { nv_rs_v100_power_balance() } || field!(io, volt_groups_loaded).is_some() {
+        return;
+    }
+    // SAFETY: `io.registers.pci_token()` is the active GPU's live `nv_rs_pci` token for this call.
+    let gpu_id = unsafe { nv_rs_pci_gpu_id(io.registers.pci_token()) };
+    let saved_budget = *field!(io, budget);
+    *field!(io, budget) = None;
+    let (load_st, diag_load_st) = runtime_pmu_volt_load(io, None);
+    let st = if load_st != 0 {
+        load_st
+    } else if *field!(io, volt_groups_loaded) != Some(true) {
+        0x20b
+    } else {
+        0
+    };
+    *field!(io, budget) = saved_budget;
+    // SAFETY: the logger consumes only scalar diagnostic values.
+    unsafe { nv_rs_pmu_power_log(gpu_id, 27, 1, st, diag_load_st) };
 }
 
 #[cfg(not(nv_rs_edu_guest))]

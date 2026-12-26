@@ -381,13 +381,13 @@ fn names_guest_heap(top: &[u8]) -> bool {
 }
 
 fn quad(bytes: &[u8], offset: usize) -> u64 {
-    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+    crate::le::idx::u64(bytes, offset)
 }
 fn set_word(bytes: &mut [u8], offset: usize, value: u32) {
-    bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u32(bytes, offset, value);
 }
 fn set_quad(bytes: &mut [u8], offset: usize, value: u64) {
-    bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    crate::le::idx::put_u64(bytes, offset, value);
 }
 
 fn parse_version_major(bytes: &[u8]) -> Option<u32> {
@@ -915,16 +915,40 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         len
     }
 
+    /// The negotiated userspace major of the issuing file: `file_owner`'s record first (the
+    /// physical issuing fd), then `caller_owner`'s (e.g. a control fd registered via
+    /// `NV_ESC_REGISTER_FD`), then the per-PID record / build major from the caller's
+    /// `0x101`/`0x13e` probe. `None` for a caller that negotiated nothing.
+    fn caller_negotiated_major(
+        &self,
+        file_owner: u64,
+        caller_owner: u64,
+        pid: u32,
+        build_major: Option<u32>,
+    ) -> Option<u32> {
+        let mut buf = [0u8; 64];
+        let len = self.copy_negotiated_version_for(file_owner, caller_owner, &mut buf);
+        if len > 0 {
+            return parse_version_major(&buf[..len]);
+        }
+        if pid == 0 {
+            return None;
+        }
+        self.negotiated_major_for_pid(pid, build_major)
+    }
+
     /// `true` when the issuing file explicitly negotiated R620 or later (`620.x`, `630.x`, ...),
-    /// the first release line whose `NV_CHANNEL_ALLOC_PARAMS` carries `hHandleVASpace`.
+    /// the release lines whose *controls* carry the R620 resized layouts
+    /// (`server::r620_resized_control`, the RUSD shadow buffer). Channel allocation is different:
+    /// R610 already has the 376-byte `NV_CHANNEL_ALLOC_PARAMS` (`hHandleVASpace`) — see
+    /// [`Self::userspace_from_r610_for_caller`].
     ///
     /// Inspects `file_owner` (the physical issuing fd) first so a registered control file that
     /// negotiated R580 does not inherit a different version from `caller_owner`. When `file_owner`
     /// never negotiated (e.g. a device node fd `/dev/nvidia0` registered via `NV_ESC_REGISTER_FD`
     /// to a control fd, which cannot run `0xd2` itself), falls back to `caller_owner`'s explicit
-    /// negotiation ([`Self::copy_negotiated_version_for`]). Never falls back to the driver's
-    /// advertised version, so an unnegotiated legacy caller keeps the 368-byte R580 layout even on
-    /// a host advertising R620.
+    /// negotiation. Never falls back to the driver's advertised version, so an unnegotiated legacy
+    /// caller keeps the 368-byte R580 layout even on a host advertising R620.
     pub fn userspace_from_r620_for_caller(
         &self,
         file_owner: u64,
@@ -932,15 +956,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         pid: u32,
         build_major: Option<u32>,
     ) -> bool {
-        let mut buf = [0u8; 64];
-        let len = self.copy_negotiated_version_for(file_owner, caller_owner, &mut buf);
-        if len > 0 {
-            return parse_version_major(&buf[..len]).is_some_and(|major| major >= 620);
-        }
-        pid != 0
-            && self
-                .negotiated_major_for_pid(pid, build_major)
-                .is_some_and(|major| major >= 620)
+        self.caller_negotiated_major(file_owner, caller_owner, pid, build_major)
+            .is_some_and(|major| major >= 620)
     }
 
     pub fn userspace_from_r620_for(&self, file_owner: u64, caller_owner: u64) -> bool {
@@ -950,6 +967,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     /// `true` when this file explicitly negotiated R620 or later (`620.x`, `630.x`, ...).
     pub fn userspace_from_r620(&self, owner: u64) -> bool {
         self.userspace_from_r620_for(owner, owner)
+    }
+
+    /// `true` when the issuing file negotiated R610 or later (`610.x`, `615.x`, `620.x`, ...): the
+    /// first release line whose `NV_CHANNEL_ALLOC_PARAMS` carries `hHandleVASpace`
+    /// (610.43.02/610.43.03 `alloc_channel.h`, open-gpu-kernel-modules), which makes the struct
+    /// 376 bytes (`hUserdMemory[]` at +0x24, `userdOffset[]` at +0x48, tail +0x88, `cid` at +0x8c).
+    /// A 610 userspace sends that block exactly as 615/620 do; its *controls* keep their R580/R610
+    /// sizes (`r620_translate::target_580_size` matches those by `(cmd, params_len)`), so this is
+    /// the channel-allocation gate only and R620 control resizing stays on
+    /// [`Self::userspace_from_r620_for_caller`].
+    pub fn userspace_from_r610_for_caller(
+        &self,
+        file_owner: u64,
+        caller_owner: u64,
+        pid: u32,
+        build_major: Option<u32>,
+    ) -> bool {
+        self.caller_negotiated_major(file_owner, caller_owner, pid, build_major)
+            .is_some_and(|major| major >= 610)
     }
 
     /// `true` when the `NV_ESC_RM_ALLOC` in `top` names a parent on a GPU whose objects GSP-RM builds,
@@ -1166,15 +1202,19 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 let address = quad(top, 16);
                 match crate::rmapi::abi::parameter_size(class, address != 0) {
                     Ok(len) => {
-                        // R620 userspace sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS` (it inserted
-                        // `hHandleVASpace` at +0x20); on a GSP-RM GPU ask for the whole struct so
-                        // `gsp_route` can translate it instead of reading the caller's fields at R580
-                        // offsets. A user that negotiated no version, or a GPU whose objects the
-                        // native server builds, keeps the table's R580 size. Under the 615 interface
-                        // the table size is already 376 and nothing is translated.
+                        // R610+ userspace sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS`: 610.43.02/
+                        // 610.43.03 already carry `hHandleVASpace` at +0x20 (as do 615/620), which
+                        // shifts `hUserdMemory[]` to +0x24 and the tail by 8. On a GSP-RM GPU ask
+                        // for the whole struct so `gsp_route` can translate it instead of reading
+                        // the caller's fields at R580 offsets (`rd(+0x20)` would take
+                        // `hHandleVASpace` for `hUserdMemory[0]` and refuse the channel with
+                        // INVALID_ARGUMENT). A user that negotiated no version (e.g. a 580
+                        // caller), or a GPU whose objects the native server builds, keeps the
+                        // table's R580 size. Under the 615 interface the table size is already
+                        // 376 and nothing is translated.
                         let len = if len as usize == r620_translate::SIZE_580_CHANNEL_ALLOC
                             && r620_translate::is_channel_alloc_class(class)
-                            && self.userspace_from_r620_for_caller(
+                            && self.userspace_from_r610_for_caller(
                                 file_owner,
                                 caller.owner,
                                 caller.pid,
@@ -1697,6 +1737,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if let Some(mut mem) = src_mem {
             mem.client = obj.client;
             mem.handle = obj.handle;
+            // the registration is of the source's handle (`CliAddThirdPartyP2PVidmemInfo`)
+            mem.p2p = 0;
             mem.duped = true;
             if self.classes.memory.insert(mem).is_err() {
                 rollback(self);
@@ -1952,7 +1994,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Ok(address) => address,
                         Err(status) => return status,
                     };
-                    top[32..40].copy_from_slice(&address.to_le_bytes());
+                    set_quad(top, 32, address);
                     set_word(top, 44, flags);
                     let _ = self.classes.memory.add_mapping(memory::Mapping {
                         client,
@@ -1986,7 +2028,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     Ok(address) => address,
                     Err(status) => return status,
                 };
-                top[32..40].copy_from_slice(&address.to_le_bytes());
+                set_quad(top, 32, address);
                 set_word(top, 44, flags);
                 // rm_create_mmap_context: the page of the allocation behind the address,
                 // then the context the later mmap consumes.
@@ -2180,7 +2222,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         Err(status) => return status,
                     }
                 };
-                top[32..40].copy_from_slice(&address.to_le_bytes());
+                set_quad(top, 32, address);
                 // Register mappings return caching type 6 (default/uncached; observed on
                 // 0xc361 and 0x90e6 in rmapi-userspace.md).
                 set_word(top, 44, flags & !(7 << 23) | (6 << 23));
@@ -4277,7 +4319,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status::INVALID_FLAGS;
             }
             crate::le::idx::zero(&mut top[24..32]);
-            top[32..40].copy_from_slice(&0xffff_ffffu64.to_le_bytes());
+            set_quad(top, 32, 0xffff_ffff);
             let mut alloc = Alloc {
                 root,
                 parent,
@@ -4329,7 +4371,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             if result == status::OK {
                 set_word(top, 8, alloc.new);
                 let fb_len = quad(&p, 0);
-                top[32..40].copy_from_slice(&fb_len.saturating_sub(1).to_le_bytes());
+                set_quad(top, 32, fb_len.saturating_sub(1));
                 return result;
             }
             if result == status::INSUFFICIENT_PERMISSIONS {
@@ -4395,8 +4437,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if (flags & 0x80000) != 0 {
             set_word(&mut block, 8, 0x2000000);
         }
-        block[64..72].copy_from_slice(&size.to_le_bytes());
-        block[88..96].copy_from_slice(&limit.to_le_bytes());
+        set_quad(&mut block, 64, size);
+        set_quad(&mut block, 88, limit);
         crate::le::idx::zero(&mut top[24..32]);
         let mut alloc = Alloc {
             root,
@@ -4418,7 +4460,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if result != status::OK {
             return result;
         }
-        top[32..40].copy_from_slice(&block[88..96]);
+        crate::le::idx::copy(&mut top[32..40], &block[88..96]);
         if class != memory::CLASS_SYSTEM || (flags >> 30) != 0 {
             return status::OK;
         }
@@ -4454,7 +4496,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return status;
                 }
             };
-            top[24..32].copy_from_slice(&address.to_le_bytes());
+            set_quad(top, 24, address);
             let _ = self.classes.memory.add_mapping(memory::Mapping {
                 client: root,
                 memory: alloc.new,
@@ -4484,7 +4526,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 return status;
             }
         };
-        top[24..32].copy_from_slice(&address.to_le_bytes());
+        set_quad(top, 24, address);
         let base = address & !0xfff;
         let Some(page_index) = os.match_offset(pages, base) else {
             os.user_unmap(pages, address);
@@ -4585,7 +4627,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 Some(Backing::Virtual { space, .. }) => space,
                 _ => 0,
             };
-            vparams[16..20].copy_from_slice(&source_space.to_le_bytes());
+            set_word(&mut vparams, 16, source_space);
             let mut req = Alloc {
                 root: h_client,
                 parent: h_parent,
@@ -4603,8 +4645,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             set_word(&mut block, 0, h_subdev);
             set_word(&mut block, 4, flags);
             set_word(&mut block, 8, h_memory);
-            block[16..24].copy_from_slice(&offset.to_le_bytes());
-            block[24..32].copy_from_slice(&limit.to_le_bytes());
+            set_quad(&mut block, 16, offset);
+            set_quad(&mut block, 24, limit);
             let mut alloc = Alloc {
                 root: h_client,
                 parent: h_parent,
@@ -4671,7 +4713,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return status::INVALID_FLAGS;
         }
         crate::le::idx::zero(&mut top[24..32]);
-        top[32..40].copy_from_slice(&0xffff_ffffu64.to_le_bytes());
+        set_quad(top, 32, 0xffff_ffff);
         let mut alloc = Alloc {
             root,
             parent,
@@ -4766,7 +4808,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .alloc(caller, &mut alloc, true, &mut virt_params, &mut bound);
         if st == status::OK {
             set_word(top, 8, alloc.new);
-            top[32..40].copy_from_slice(&mem_size.saturating_sub(1).to_le_bytes());
+            set_quad(top, 32, mem_size.saturating_sub(1));
         }
         st
     }
@@ -4832,8 +4874,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 | read_only
                 | if request.unprotected { 2 << 25 } else { 0 },
         );
-        block[16..24].copy_from_slice(&lock.to_le_bytes());
-        block[24..32].copy_from_slice(&limit.to_le_bytes());
+        set_quad(&mut block, 16, lock);
+        set_quad(&mut block, 24, limit);
         set_word(&mut block, 32, 1);
         let pinned = Caller {
             pinned: true,
@@ -5260,7 +5302,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 if rc == status::OK {
                     self.record_client_object_gpus(alloc.root, alloc.new);
                     set_word(top, 8, alloc.new);
-                    top[32..40].copy_from_slice(&0xffff_ffff_ffff_ffffu64.to_le_bytes());
+                    set_quad(top, 32, 0xffff_ffff_ffff_ffff);
                 }
                 rc
             }
@@ -6623,7 +6665,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 gpu: mem_ref.gpu,
                 size: mem_ref.size,
                 backing: mem_ref.backing,
-                p2p: mem_ref.p2p,
+                p2p: 0,
                 device_read_only: mem_ref.device_read_only,
                 duped: true,
             };
@@ -7268,10 +7310,8 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         } else {
             0
         };
-        let mut words = [0u32; kernel_ce::REGISTERS.len()];
-        words.copy_from_slice(&values[2..2 + kernel_ce::REGISTERS.len()]);
-        let mut fs_words = [0u32; 9];
-        fs_words.copy_from_slice(&values[13..22]);
+        let words: [u32; kernel_ce::REGISTERS.len()] = core::array::from_fn(|i| values[2 + i]);
+        let fs_words: [u32; 9] = core::array::from_fn(|i| values[13 + i]);
         facts.gr_fs = crate::rmapi::gpu::GrFloorsweeping::from_read(&fs_words).or(facts.gr_fs);
         let gpc_mask = crate::rmapi::gpu::GrFloorsweeping::read_gpc_mask(fs_words[0], fs_words[2]);
         facts.gpc_mask = gpc_mask.or(facts.gpc_mask);
@@ -7812,13 +7852,15 @@ mod version_negotiation_tests {
     }
 
     /// The `NV_ESC_RM_ALLOC` copy length of a channel class follows the caller's negotiated userspace
-    /// version: R620+ sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS` (it has `hHandleVASpace`), R580 a
-    /// 368-byte one, and every other class keeps the size its table entry names.
+    /// version: R610+ (610.43.02/610.43.03, 615, 620) sends a 376-byte `NV_CHANNEL_ALLOC_PARAMS`
+    /// (it has `hHandleVASpace`), R580 a 368-byte one, and every other class keeps the size its
+    /// table entry names.
     #[test]
     fn rm_alloc_channel_params_size_follows_negotiated_userspace_version() {
         let mut node: ControlNode<0, 0> = ControlNode::new();
         node.configure_version_for_test(false, true, b"580.178.04");
-        let (r620_owner, r580_owner, plain_owner) = (0x6001u64, 0x6002u64, 0x6003u64);
+        let (r620_owner, r580_owner, plain_owner, r610_owner) =
+            (0x6001u64, 0x6002u64, 0x6003u64, 0x6004u64);
         // A file that opened a device node reaches the GPU's allocs (gpu_access bit 0).
         let caller_for = |owner: u64| Caller {
             owner,
@@ -7835,11 +7877,20 @@ mod version_negotiation_tests {
             run_version_ioctl(&mut node, r580_owner, true, 0, b"580.178.04").0,
             0
         );
+        assert_eq!(
+            run_version_ioctl(&mut node, r610_owner, true, 0, b"610.43.03").0,
+            0
+        );
 
         assert_eq!(node.negotiated_major(r620_owner), Some(620));
         assert!(node.userspace_from_r620(r620_owner));
         assert_eq!(node.negotiated_major(r580_owner), Some(580));
         assert!(!node.userspace_from_r620(r580_owner));
+        // A 610 caller has the 376-byte channel params but keeps the R580 control layouts:
+        // it is an R610 channel caller, not an R620 control caller.
+        assert_eq!(node.negotiated_major(r610_owner), Some(610));
+        assert!(node.userspace_from_r610_for_caller(r610_owner, r610_owner, 0, None));
+        assert!(!node.userspace_from_r620(r610_owner));
         // A file that never ran `NV_ESC_CHECK_VERSION_STR` is served the driver's active version
         // (here the `driver_version` the test configured), so it is not mistaken for R620.
         assert_eq!(node.negotiated_major(plain_owner), Some(580));
@@ -7907,6 +7958,7 @@ mod version_negotiation_tests {
         // Every channel class shares `NV_CHANNEL_ALLOC_PARAMS` (368 bytes in R580).
         for class in [0x906f, 0xa06f, 0xc36f, 0xc56f, 0xca6f] {
             assert_eq!(alloc_on_device(class, r620_owner), 376, "class {class:#x}");
+            assert_eq!(alloc_on_device(class, r610_owner), 376, "class {class:#x}");
             assert_eq!(alloc_on_device(class, r580_owner), 368, "class {class:#x}");
             assert_eq!(alloc_on_device(class, plain_owner), 368, "class {class:#x}");
         }
@@ -8281,6 +8333,18 @@ mod version_negotiation_tests {
         assert_eq!(major_580, 580);
         node.close(probe_580);
 
+        // 3b. Non-negotiating R610 libcuda process hints 610.43.03 on its probe fd: its channel
+        // block is the 376-byte layout (610.43.02/610.43.03 already carry `hHandleVASpace`), but
+        // the process is not an R620 control caller (610 keeps R580/R610 control sizes).
+        let (pid_610, probe_610, main_610) = (6101u32, 0x9211u64, 0x9212u64);
+        assert_eq!(
+            node.hint_caller_build_version(probe_610, pid_610, b"610.43.03"),
+            0
+        );
+        let major_610 = probe_0x101(&mut node, probe_610, pid_610, 0xc100_0610);
+        assert_eq!(major_610, 610);
+        node.close(probe_610);
+
         // 4. Unhinted process still sees the untouched R580 booted fallback.
         let (pid_fallback, probe_fb) = (5802u32, 0x9401u64);
         assert_eq!(
@@ -8300,6 +8364,16 @@ mod version_negotiation_tests {
         );
         assert_eq!(
             channel_alloc_size(&mut node, main_620, pid_620, 0xc100_0621, Some(major_620)),
+            376
+        );
+        assert_eq!(
+            node.negotiated_major_for_pid(pid_610, Some(major_610)),
+            Some(610)
+        );
+        assert!(node.userspace_from_r610_for_caller(main_610, main_610, pid_610, Some(major_610)));
+        assert!(!node.userspace_from_r620_for_caller(main_610, main_610, pid_610, Some(major_610)));
+        assert_eq!(
+            channel_alloc_size(&mut node, main_610, pid_610, 0xc100_0611, Some(major_610)),
             376
         );
         assert_eq!(
@@ -8379,13 +8453,15 @@ mod version_negotiation_tests {
             );
         }
         // The 0x101/0x13e probe hint records 610 like 580/620 do, without making the process an
-        // R620-layout caller (610 is below 620: its controls are 580/610 sizes).
+        // R620-layout caller (610 is below 620: its controls are 580/610 sizes) — but its channel
+        // block is the 376-byte R610+ layout (`hHandleVASpace` at +0x20).
         assert_eq!(
             node.hint_caller_build_version(0x9701, 6101, b"610.43.03"),
             0
         );
         assert_eq!(node.negotiated_major(0x9701), Some(610));
         assert!(!node.userspace_from_r620_for(0x9701, 0x9701));
+        assert!(node.userspace_from_r610_for_caller(0x9701, 0x9701, 6101, None));
         node.close(0x9701);
 
         // Pinned driver_version and strict_version_check=1 ignore the caller release.
@@ -9615,6 +9691,18 @@ mod version_negotiation_tests {
         set_word(&mut top, 16, 0x4000_1010);
         set_quad(&mut top, 24, DESCRIPTOR_ADDRESS + 1);
         assert!(memory::os_desc_prepin(escape::RM_ALLOC_MEMORY, &top).is_none());
+    }
+
+    /// Stock's dispatcher refuses the control node and other sizes before any page is pinned.
+    #[test]
+    fn a_refused_descriptor_ioctl_does_not_pin() {
+        let top = descriptor_top();
+        let pins = |top: &[u8], control_node| {
+            memory::os_desc_prepin_ioctl(escape::RM_ALLOC_MEMORY, top, control_node).is_some()
+        };
+        assert!(pins(&top, false));
+        assert!(!pins(&top, true));
+        assert!(!pins(&top[..40], false));
     }
 
     #[test]

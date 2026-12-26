@@ -17,8 +17,8 @@
 use crate::{
     acr_bringup::init_composed_in_place,
     devinit_bringup::HeapBuf,
-    firmware_pack::{LoadedPack, OwnedFirmware},
-    gp104_pmu_i2c::{Bus, is_wpr_unlocked, pramin_zero_range},
+    firmware_pack::{FirmwareFile, LoadedPack},
+    gp104_pmu_i2c::{is_wpr_unlocked, pramin_zero_range, Bus},
     gpu::{DevinitProgress, Gp104PmuI2cRecovery, GpuLease, LockedGpuRegisters},
     nvdec_bringup::{Notes, Storage},
 };
@@ -116,33 +116,38 @@ const FW_PATHS: [&[u8]; FW_COUNT] = [
     b"nvidia/gp106/sec2/sig-1.bin\0",
 ];
 
-type SlotArray = [Option<OwnedFirmware>; FW_COUNT];
+type SlotArray = [Option<FirmwareFile>; FW_COUNT];
 
-/// Heap-backed Stage 1 GP106 firmware handles (`Storage` avoids moving `[Option<OwnedFirmware>; 14]`
-/// across the kernel stack), preserving the exact acquisition error of `FW_ACR_UNLOAD` so recovery
-/// distinguishes genuine absence (`-ENOENT`) from I/O or loader failures.
+struct SlotStore {
+    slots: SlotArray,
+    errs: [i32; FW_COUNT],
+}
+
+/// Heap-backed Stage 1 GP106 firmware handles (`Storage` avoids moving `[Option<FirmwareFile>; 14]`
+/// and per-slot acquisition errors across the kernel stack), preserving the exact acquisition error
+/// of every slot so startup and recovery distinguish genuine absence (`-ENOENT`) from operational
+/// failures (`-ENOMEM`, `-EIO`, etc.).
 pub(crate) struct Gp106Stage1Firmware {
     storage: Storage,
-    unload_err: i32,
 }
 
 impl Gp106Stage1Firmware {
     fn empty() -> Result<Self, i32> {
-        let storage = Storage::zeroed(mem::size_of::<SlotArray>())
-            .filter(|s| s.aligned_for::<SlotArray>())
+        let storage = Storage::zeroed(mem::size_of::<SlotStore>())
+            .filter(|s| s.aligned_for::<SlotStore>())
             .ok_or(-12)?;
-        let ptr = storage.pointer.cast::<SlotArray>().as_ptr();
-        // SAFETY: `storage` is exclusively owned, aligned, and sized for `SlotArray`; initialize
-        // every slot to `None` before creating `Self` so `Drop` always sees valid `Option`s.
+        let ptr = storage.pointer.cast::<SlotStore>().as_ptr();
+        // SAFETY: `storage` is exclusively owned, aligned, and sized for `SlotStore`; initialize
+        // every slot to `None` and every error to `-ENOENT` (`-2`) before creating `Self`.
         unsafe {
+            let slots_ptr = ptr::addr_of_mut!((*ptr).slots).cast::<Option<FirmwareFile>>();
+            let errs_ptr = ptr::addr_of_mut!((*ptr).errs).cast::<i32>();
             for i in 0..FW_COUNT {
-                ptr::write(ptr.cast::<Option<OwnedFirmware>>().add(i), None);
+                ptr::write(slots_ptr.add(i), None);
+                ptr::write(errs_ptr.add(i), -2);
             }
         }
-        Ok(Self {
-            storage,
-            unload_err: -2,
-        })
+        Ok(Self { storage })
     }
 
     /// Request the required GP106 GR firmware files plus optional NVDEC/ACR/SEC2 files
@@ -158,21 +163,19 @@ impl Gp106Stage1Firmware {
     pub(crate) unsafe fn request(pci: *mut c_void) -> Result<Self, i32> {
         let mut fw = Self::empty()?;
         for (idx_slot, path) in FW_PATHS.iter().enumerate() {
-            // SAFETY: caller upholds `OwnedFirmware::request_cstr` preconditions and `path` is NUL-terminated.
-            match unsafe { OwnedFirmware::request_cstr(pci, path) } {
+            // SAFETY: caller upholds `FirmwareFile::request` preconditions and `path` is NUL-terminated.
+            match unsafe { FirmwareFile::request(pci, path.as_ptr()) } {
                 Ok(owned) => {
-                    fw.slots_mut()[idx_slot] = Some(owned);
-                    if idx_slot == FW_ACR_UNLOAD {
-                        fw.unload_err = 0;
-                    }
+                    let store = fw.store_mut();
+                    store.slots[idx_slot] = Some(owned);
+                    store.errs[idx_slot] = 0;
                 }
-                Err(err) if idx_slot == FW_ACR_UNLOAD => {
-                    fw.unload_err = match err {
+                Err(err) => {
+                    fw.store_mut().errs[idx_slot] = match err {
                         crate::firmware_pack::RequestError::Loader(code) => code,
                         crate::firmware_pack::RequestError::NoData => -5,
                     };
                 }
-                Err(_) => {}
             }
         }
         Ok(fw)
@@ -184,6 +187,35 @@ impl Gp106Stage1Firmware {
         (0..FW_REQUIRED_COUNT).all(|i| self.slots()[i].is_some())
     }
 
+    /// Returns the first non-`-ENOENT` acquisition error across the given firmware slots.
+    fn first_unexpected_err(&self, indices: &[usize]) -> Option<i32> {
+        let errs = &self.store().errs;
+        for &i in indices {
+            if let Some(&err) = errs.get(i)
+                && err != 0
+                && err != -2
+            {
+                return Some(err);
+            }
+        }
+        None
+    }
+
+    /// Returns the first non-`-ENOENT` acquisition error among required GR boot files (`FECS`/`GPCCS`).
+    pub(crate) fn boot_gr_error(&self) -> Option<i32> {
+        let errs = &self.store().errs;
+        for err in &errs[..FW_REQUIRED_COUNT] {
+            if *err != 0 && *err != -2 {
+                return Some(*err);
+            }
+        }
+        None
+    }
+
+    fn slot_err(&self, index: usize) -> i32 {
+        self.store().errs.get(index).copied().unwrap_or(-2)
+    }
+
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
         Self::empty().expect("test firmware storage")
@@ -191,30 +223,71 @@ impl Gp106Stage1Firmware {
 
     #[cfg(test)]
     pub(crate) fn with_unload_err_for_test(mut self, err: i32) -> Self {
-        self.unload_err = err;
+        self.store_mut().errs[FW_ACR_UNLOAD] = err;
         self
     }
 
-    fn slots(&self) -> &SlotArray {
-        // SAFETY: `storage` was initialized as a valid `SlotArray` in `request` and stays alive until `Drop`.
-        unsafe { self.storage.pointer.cast::<SlotArray>().as_ref() }
+    fn store(&self) -> &SlotStore {
+        // SAFETY: `storage` was initialized as a valid `SlotStore` in `empty` and stays alive until `Drop`.
+        unsafe { self.storage.pointer.cast::<SlotStore>().as_ref() }
     }
 
-    fn slots_mut(&mut self) -> &mut SlotArray {
-        // SAFETY: `self` has exclusive access to the initialized `SlotArray` inside `storage`.
-        unsafe { self.storage.pointer.cast::<SlotArray>().as_mut() }
+    fn store_mut(&mut self) -> &mut SlotStore {
+        // SAFETY: `self` has exclusive access to the initialized `SlotStore` inside `storage`.
+        unsafe { self.storage.pointer.cast::<SlotStore>().as_mut() }
+    }
+
+    fn slots(&self) -> &SlotArray {
+        &self.store().slots
     }
 
     fn bytes(&self, index: usize) -> Option<&[u8]> {
-        self.slots().get(index)?.as_ref().map(OwnedFirmware::bytes)
+        self.slots().get(index)?.as_ref().map(FirmwareFile::bytes)
     }
 }
 
 impl Drop for Gp106Stage1Firmware {
     fn drop(&mut self) {
-        let ptr = self.storage.pointer.cast::<SlotArray>().as_ptr();
-        // SAFETY: `storage` holds an initialized `SlotArray`; drop it once before `Storage::drop` frees memory.
+        let ptr = self.storage.pointer.cast::<SlotStore>().as_ptr();
+        // SAFETY: `storage` holds an initialized `SlotStore`; drop it once before `Storage::drop` frees memory.
         unsafe { ptr::drop_in_place(ptr) };
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Stage1FwErrors {
+    scrubber: i32,
+    ucode_load: i32,
+    unload: i32,
+    sec2_fallback: Option<i32>,
+}
+
+impl Stage1FwErrors {
+    fn from_fw(fw: &Gp106Stage1Firmware) -> Self {
+        Self {
+            scrubber: fw.slot_err(FW_NVDEC_SCRUBBER),
+            ucode_load: fw.slot_err(FW_ACR_LOAD),
+            unload: fw.slot_err(FW_ACR_UNLOAD),
+            sec2_fallback: fw.first_unexpected_err(&[FW_SEC2_DESC, FW_SEC2_IMAGE, FW_SEC2_SIG]),
+        }
+    }
+
+    #[cfg(test)]
+    const fn enoent() -> Self {
+        Self {
+            scrubber: -2,
+            ucode_load: -2,
+            unload: -2,
+            sec2_fallback: None,
+        }
+    }
+
+    #[cfg(test)]
+    const fn with_unload(unload: i32) -> Self {
+        Self {
+            unload,
+            ..Self::enoent()
+        }
     }
 }
 
@@ -241,7 +314,9 @@ impl RegisterIo for LockedIo<'_> {
     }
 
     fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-        self.guard.write(offset, value).map_err(|_| NvStatus(0xffff))
+        self.guard
+            .write(offset, value)
+            .map_err(|_| NvStatus(0xffff))
     }
 }
 
@@ -412,9 +487,10 @@ fn resolve_stage1_clients_into<'a>(
     out: &mut MaybeUninit<Stage1Clients<'a>>,
 ) -> Result<Option<bool>, i32> {
     let ptr = out.as_mut_ptr();
-    if let (Some(pmu_dmem), Some(sec2_dmem)) =
-        (checked_dmem_bytes(pmu_hwcfg), checked_dmem_bytes(sec2_hwcfg))
-    {
+    if let (Some(pmu_dmem), Some(sec2_dmem)) = (
+        checked_dmem_bytes(pmu_hwcfg),
+        checked_dmem_bytes(sec2_hwcfg),
+    ) {
         if pmu_dmem >= 0x30 && sec2_dmem >= 0x78 {
             if let Some(pack) = runtime_pack {
                 if let Ok(scratch_len) = gp106_wpr::scratch_bytes(pack)
@@ -669,7 +745,7 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
     has_ucode_load: bool,
     has_scrubber: bool,
     has_unload: bool,
-    unload_err: i32,
+    fw_errs: Stage1FwErrors,
     has_pack_unload: bool,
     recovery: crate::gpu::Gp104PmuI2cRecovery,
     ws: &mut Workspace,
@@ -677,13 +753,20 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
 ) -> Result<Option<Stage1Preflight>, i32> {
     // Propagate any non-`-ENOENT` standalone `ucode_unload.bin` acquisition error
     // before declining to legacy ACR (even when the runtime pack has no unloader).
-    if !has_unload && unload_err != -2 {
-        return Err(unload_err);
+    if !has_unload && fw_errs.unload != -2 {
+        return Err(fw_errs.unload);
     }
     let Some((wpr_primary, wpr_shadow)) = stage1_wpr_placement(vram_bytes) else {
         return Ok(None);
     };
-    if (acr_pack.is_none() && !has_ucode_load) || (!has_unload && !has_pack_unload) {
+    if acr_pack.is_none() && !has_ucode_load {
+        return if fw_errs.ucode_load != -2 {
+            Err(fw_errs.ucode_load)
+        } else {
+            Ok(None)
+        };
+    }
+    if !has_unload && !has_pack_unload {
         return Ok(None);
     }
     let pmu_hwcfg = read_checked_u32_io(io, PMU_BASE + 0x108)?;
@@ -695,16 +778,28 @@ fn stage1_preflight_io<'a, R: RegisterIo + acr_wpr_region::Services>(
         sec2_fallback,
         ws,
         clients_out,
-    )? else {
-        return Ok(None);
+    )?
+    else {
+        return match fw_errs.sec2_fallback {
+            Some(err) => Err(err),
+            None => Ok(None),
+        };
     };
     if !stage1_firmware_ready(has_pmu, acr_pack.is_some(), has_ucode_load) {
-        return Ok(None);
+        return if !has_ucode_load && fw_errs.ucode_load != -2 {
+            Err(fw_errs.ucode_load)
+        } else {
+            Ok(None)
+        };
     }
     let (vpr_idx2, wpr2_lo, wpr2_hi) = read_vpr_wpr2_state_io(io)?;
     let need_scrub = vpr_scrub_needed(vpr_idx2, wpr2_lo, wpr2_hi);
     if need_scrub && !has_scrubber {
-        return Ok(None);
+        return if fw_errs.scrubber != -2 {
+            Err(fw_errs.scrubber)
+        } else {
+            Ok(None)
+        };
     }
     let need_unload = match check_wpr1_ownership_io(io, recovery)? {
         crate::gp104_pmu_i2c::ExistingWpr::Unlocked => false,
@@ -1551,7 +1646,11 @@ fn compose_with_sec2<'a>(
         &mut *ptr
     };
 
-    let blob_cap = if pmu_client.is_some() { 0xc_0000 } else { 0x5_0000 };
+    let blob_cap = if pmu_client.is_some() {
+        0xc_0000
+    } else {
+        0x5_0000
+    };
     let mut blob_buf = HeapBuf::alloc(blob_cap).ok_or(-12)?;
     let res = if let Some(pmu) = pmu_client {
         wpr_blob::compose_into(
@@ -1928,7 +2027,8 @@ fn run_sec2_hs_acr(
     has_pmu: bool,
 ) -> Result<Stage1Result, Stage1Error> {
     let notes = Notes(guard.pci_token());
-    let sec2_hwcfg = read_checked_u32_guard(guard, SEC2_BASE + 0x108).map_err(Stage1Error::stopped)?;
+    let sec2_hwcfg =
+        read_checked_u32_guard(guard, SEC2_BASE + 0x108).map_err(Stage1Error::stopped)?;
     let _ = validate_hs_layout_for_hwcfg(layout, img_bytes.len(), sec2_hwcfg)
         .map_err(Stage1Error::stopped)?;
     if use_580_acr {
@@ -2004,8 +2104,12 @@ fn run_sec2_hs_acr(
     let (wpr1, wpr2, wpr_verify) = {
         let mut raw_io = LockedIo { guard };
         let mut io = PriCheckedIo(&mut raw_io);
-        let r1 = acr_wpr_region::read_region(&mut io, 1).ok().and_then(Result::ok);
-        let r2 = acr_wpr_region::read_region(&mut io, 2).ok().and_then(Result::ok);
+        let r1 = acr_wpr_region::read_region(&mut io, 1)
+            .ok()
+            .and_then(Result::ok);
+        let r2 = acr_wpr_region::read_region(&mut io, 2)
+            .ok()
+            .and_then(Result::ok);
         let st = gp106_acr_verify::check_regions(
             &mut io,
             WprExpectation {
@@ -2206,10 +2310,23 @@ pub(crate) fn run_stage1_acr(
     // writes against a foreign WPR1.
     let _ = check_wpr1_ownership_under_guard(guard).map_err(Stage1Error::stopped)?;
     let recovery = guard.gp104_pmu_i2c_recovery();
+    // Propagate operational firmware-loader failures (`-ENOMEM`, `-EIO`, etc.) on
+    // required GR boot files or standalone unload instead of silently falling back
+    // to legacy ACR. Only genuine `-ENOENT` absence permits fallback.
+    if let Some(err) = fw.boot_gr_error() {
+        return Err(Stage1Error::stopped(err));
+    }
+    let unload_err = fw.slot_err(FW_ACR_UNLOAD);
+    if fw.bytes(FW_ACR_UNLOAD).is_none() && unload_err != -2 {
+        return Err(Stage1Error::stopped(unload_err));
+    }
     if !fw.has_boot_gr_fw() {
         return Ok(None);
     }
-    let legacy_pack = legacy_fw.as_ref().ok().and_then(|loaded| loaded.pack().ok());
+    let legacy_pack = legacy_fw
+        .as_ref()
+        .ok()
+        .and_then(|loaded| loaded.pack().ok());
     let runtime_pack = gp104_runtime_fw
         .and_then(|res| res.as_ref().ok())
         .and_then(|loaded| loaded.pack().ok());
@@ -2259,7 +2376,7 @@ pub(crate) fn run_stage1_acr(
             has_ucode_load,
             has_scrubber,
             has_unload,
-            fw.unload_err,
+            Stage1FwErrors::from_fw(fw),
             has_pack_unload,
             recovery,
             ws,
@@ -2299,7 +2416,8 @@ pub(crate) fn run_stage1_acr(
 
     let scrubber_hs = if need_scrub {
         let (buf, lay) = prepare_hs_bin(
-            fw.bytes(FW_NVDEC_SCRUBBER).ok_or(Stage1Error::stopped(-2))?,
+            fw.bytes(FW_NVDEC_SCRUBBER)
+                .ok_or(Stage1Error::stopped(-2))?,
             debug_mode,
         )
         .map_err(Stage1Error::stopped)?;
@@ -2317,7 +2435,7 @@ pub(crate) fn run_stage1_acr(
     let unload_hs = if need_unload {
         let (buf, lay) = prepare_hs_bin(
             fw.bytes(FW_ACR_UNLOAD)
-                .ok_or(Stage1Error::stopped(fw.unload_err))?,
+                .ok_or(Stage1Error::stopped(unload_err))?,
             debug_mode,
         )
         .map_err(Stage1Error::stopped)?;
@@ -2327,7 +2445,7 @@ pub(crate) fn run_stage1_acr(
     } else {
         validate_standalone_unload_if_present(
             fw.bytes(FW_ACR_UNLOAD),
-            fw.unload_err,
+            unload_err,
             has_pack_unload,
             debug_mode,
             pmu_hwcfg,
@@ -2475,8 +2593,41 @@ fn reconcile_stage1_falcon_under_guard(
     Ok(())
 }
 
-/// Confirms a previously unconfirmed Stage 1 NVDEC VPR scrubber falcon has stopped
-/// and exited HS mode before any subsequent start or WPR1 unload may proceed.
+#[inline(never)]
+fn reconcile_stage1_nvdec_io<R: RegisterIo>(
+    io: &mut R,
+    mut delay_5us: impl FnMut(),
+) -> Result<(), i32> {
+    // Only skip the NVDEC PMC reset pulse when `PMC_ENABLE_NVDEC` (bit 15) is
+    // confirmed enabled AND NVDEC explicitly reports HALTED (bit 4) with STARTCPU
+    // clear and NS mode. If a prior failed re-enable left NVDEC gated off, always
+    // pulse/re-enable and confirm `PMC_ENABLE_NVDEC` before clearing the obligation.
+    let pmc_enabled =
+        read_checked_u32_io(io, PMC_ENABLE).is_ok_and(|w| (w & PMC_ENABLE_NVDEC) != 0);
+    let already_halted = pmc_enabled
+        && io
+            .read32(NVDEC_BASE + 0x100)
+            .is_ok_and(falcon_cpuctl_halted)
+        && verify_falcon_exited_hs(io.read32(NVDEC_BASE + 0x240).map_err(|_| -5)).is_ok();
+    if !already_halted {
+        pulse_nvdec_pmc_reset_io(io, &mut delay_5us).map_err(|_| -16)?;
+        delay_5us();
+        let pmc_after = read_checked_u32_io(io, PMC_ENABLE).map_err(|_| -16)?;
+        if (pmc_after & PMC_ENABLE_NVDEC) == 0 {
+            return Err(-16);
+        }
+        let cpuctl = io.read32(NVDEC_BASE + 0x100).map_err(|_| -16)?;
+        if !falcon_cpuctl_stopped(cpuctl) {
+            return Err(-16);
+        }
+        verify_falcon_exited_hs(io.read32(NVDEC_BASE + 0x240).map_err(|_| -5)).map_err(|_| -16)?;
+    }
+    Ok(())
+}
+
+/// Confirms a previously unconfirmed Stage 1 NVDEC VPR scrubber falcon is enabled in
+/// `PMC_ENABLE`, has stopped, and has exited HS mode before any subsequent start or
+/// WPR1 unload may proceed.
 #[inline(never)]
 pub(crate) fn reconcile_stage1_nvdec_under_guard(
     guard: &mut LockedGpuRegisters,
@@ -2485,17 +2636,13 @@ pub(crate) fn reconcile_stage1_nvdec_under_guard(
     if !rec.stage1_nvdec_unresolved() {
         return Ok(());
     }
-    reconcile_stage1_falcon_under_guard(guard, NVDEC_BASE, |g| {
-        let mut io = LockedIo { guard: g };
-        pulse_nvdec_pmc_reset_io(&mut io, || {
-            // SAFETY: bounded 5 us post-HS NVDEC PMC reset hold.
+    {
+        let mut io = LockedIo { guard };
+        reconcile_stage1_nvdec_io(&mut io, || {
+            // SAFETY: bounded 5 us NVDEC PMC reset hold / post-reset settle delay.
             unsafe { nv_rs_os_busy_us(5) };
-        })
-        .map_err(|err| err.errno)?;
-        // SAFETY: bounded 5 us post-reset settle delay before reading NVDEC `CPUCTL`/`SCTL`.
-        unsafe { nv_rs_os_busy_us(5) };
-        Ok(())
-    })?;
+        })?;
+    }
     rec.set_stage1_nvdec_unresolved(false);
     guard.set_gp104_pmu_i2c_recovery(rec);
     Ok(())
@@ -2504,9 +2651,7 @@ pub(crate) fn reconcile_stage1_nvdec_under_guard(
 /// Confirms a previously unconfirmed Stage 1 SEC2 HS ACR falcon has stopped and exited
 /// HS mode before any subsequent WPR1 unload or start may proceed.
 #[inline(never)]
-pub(crate) fn reconcile_stage1_sec2_under_guard(
-    guard: &mut LockedGpuRegisters,
-) -> Result<(), i32> {
+pub(crate) fn reconcile_stage1_sec2_under_guard(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     let mut rec = guard.gp104_pmu_i2c_recovery();
     if !rec.stage1_sec2_unresolved() {
         return Ok(());
@@ -2521,9 +2666,7 @@ pub(crate) fn reconcile_stage1_sec2_under_guard(
 
 /// Confirms PMU has exited HS mode (`SCTL.HSMODE == 0` and not a PRI fault)
 /// before `reconcile_non_wpr_under_guard` clears a pending `pmu_unresolved` flag.
-pub(crate) fn verify_pmu_exited_hs_under_guard(
-    guard: &mut LockedGpuRegisters,
-) -> Result<(), i32> {
+pub(crate) fn verify_pmu_exited_hs_under_guard(guard: &mut LockedGpuRegisters) -> Result<(), i32> {
     verify_falcon_exited_hs(guard.read(PMU_BASE + 0x240)).map(|_| ())
 }
 
@@ -2548,10 +2691,11 @@ pub(crate) fn unload_wpr1_with_fw(
         return Ok(true);
     }
     let Some(blob) = fw.bytes(FW_ACR_UNLOAD) else {
-        return if fw.unload_err == -2 {
+        let unload_err = fw.slot_err(FW_ACR_UNLOAD);
+        return if unload_err == -2 {
             Ok(false)
         } else {
-            Err(fw.unload_err)
+            Err(unload_err)
         };
     };
     let fuse_word = read_checked_fuse_word(guard)?;
@@ -2698,10 +2842,7 @@ pub(crate) fn retire_stage1_wpr1(
     if let Some(Ok(loaded)) = gp104_runtime_fw {
         if let Ok(pack) = loaded.pack() {
             unloaded = crate::gp104_pmu_i2c::unload_owned_wpr1_with_pack(
-                lease,
-                sec2_root,
-                &pack,
-                fuse_word,
+                lease, sec2_root, &pack, fuse_word,
             );
         }
     }
@@ -2819,7 +2960,12 @@ pub(crate) mod tests {
         blob
     }
 
-    pub(crate) fn make_hs_blob(sig_dbg: &[u8; 16], sig_prod: &[u8; 16], patch_loc: u32, data_sz: usize) -> Vec<u8> {
+    pub(crate) fn make_hs_blob(
+        sig_dbg: &[u8; 16],
+        sig_prod: &[u8; 16],
+        patch_loc: u32,
+        data_sz: usize,
+    ) -> Vec<u8> {
         let h_off = 0x20usize;
         let sig_dbg_off = 0x50usize;
         let sig_prod_off = 0x60usize;
@@ -2880,9 +3026,15 @@ pub(crate) mod tests {
 
         let mut bad_magic = bl.clone();
         bad_magic[0] = 0;
-        assert_eq!(assemble_gr_ls_image(&bad_magic, &inst, &data).err(), Some(-22));
+        assert_eq!(
+            assemble_gr_ls_image(&bad_magic, &inst, &data).err(),
+            Some(-22)
+        );
         let zero_bl = make_bl_blob(0x12, 0, &bl_payload);
-        assert_eq!(assemble_gr_ls_image(&zero_bl, &inst, &data).err(), Some(-22));
+        assert_eq!(
+            assemble_gr_ls_image(&zero_bl, &inst, &data).err(),
+            Some(-22)
+        );
     }
 
     #[test]
@@ -2917,12 +3069,21 @@ pub(crate) mod tests {
         let mut io = MockIo::new(&[
             (SEC2_BASE + 0x100, 0x0),
             (SEC2_BASE + 0x8, 0x0),
-            (SEC2_BASE + 0x100, 0x0),  // SCTL.HSMODE hides CPUCTL as 0
-            (SEC2_BASE + 0x8, 0x10),   // IRQSTAT.HALT still signals completion
+            (SEC2_BASE + 0x100, 0x0), // SCTL.HSMODE hides CPUCTL as 0
+            (SEC2_BASE + 0x8, 0x10),  // IRQSTAT.HALT still signals completion
         ]);
         let code = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
-        load_falcon_imem_io(&mut io, SEC2_BASE, &code, 0x100, 0, code.len(), true, 0x1_0000)
-            .unwrap();
+        load_falcon_imem_io(
+            &mut io,
+            SEC2_BASE,
+            &code,
+            0x100,
+            0,
+            code.len(),
+            true,
+            0x1_0000,
+        )
+        .unwrap();
         assert_eq!(
             io.writes,
             std::vec![
@@ -2959,8 +3120,10 @@ pub(crate) mod tests {
         bl_payload[0] = 0x55;
         let fecs_bl = make_bl_blob(1, 256, &bl_payload);
         let gpccs_bl = make_bl_blob(2, 256, &bl_payload);
-        let (fecs_layout, fecs_buf) = assemble_gr_ls_image(&fecs_bl, &[0x11; 256], &[0x22; 256]).unwrap();
-        let (gpccs_layout, gpccs_buf) = assemble_gr_ls_image(&gpccs_bl, &[0x33; 256], &[0x44; 256]).unwrap();
+        let (fecs_layout, fecs_buf) =
+            assemble_gr_ls_image(&fecs_bl, &[0x11; 256], &[0x22; 256]).unwrap();
+        let (gpccs_layout, gpccs_buf) =
+            assemble_gr_ls_image(&gpccs_bl, &[0x33; 256], &[0x44; 256]).unwrap();
         let fecs_sig_raw = make_lsf_sig(wpr_blob::FALCON_FECS);
         let gpccs_sig_raw = make_lsf_sig(wpr_blob::FALCON_GPCCS);
         let sec2_sig_raw = make_lsf_sig(wpr_blob::FALCON_SEC2);
@@ -3117,13 +3280,7 @@ pub(crate) mod tests {
         oversized_dmem[0x80 + 12..0x80 + 16].copy_from_slice(&0x1_0100u32.to_le_bytes());
         let hwcfg_max = 0x1ffu32 | (0x1ffu32 << 9);
         assert_eq!(
-            validate_standalone_unload_if_present(
-                Some(&oversized_dmem),
-                0,
-                true,
-                false,
-                hwcfg_max
-            ),
+            validate_standalone_unload_if_present(Some(&oversized_dmem), 0, true, false, hwcfg_max),
             Err(-22)
         );
         // PRI-fault PMU `HWCFG` must fail closed with `-EIO`.
@@ -3300,9 +3457,15 @@ pub(crate) mod tests {
 
     #[test]
     fn vpr_scrub_failure_propagates_error_without_silent_fallback() {
-        assert_eq!(verify_nvdec_vpr_scrub_outcome(false, Ok((0, 0, 0))), Err(-110));
+        assert_eq!(
+            verify_nvdec_vpr_scrub_outcome(false, Ok((0, 0, 0))),
+            Err(-110)
+        );
         assert_eq!(verify_nvdec_vpr_scrub_outcome(true, Err(-5)), Err(-5));
-        assert_eq!(verify_nvdec_vpr_scrub_outcome(true, Ok((0x10, 0, 0))), Err(-5));
+        assert_eq!(
+            verify_nvdec_vpr_scrub_outcome(true, Ok((0x10, 0, 0))),
+            Err(-5)
+        );
         assert_eq!(
             verify_nvdec_vpr_scrub_outcome(true, Ok((0, 0x100, 0x200))),
             Err(-5)
@@ -3323,7 +3486,8 @@ pub(crate) mod tests {
         let ws_store = Storage::zeroed(mem::size_of::<Workspace>()).unwrap();
         // SAFETY: test owns `ws_store` exclusively.
         let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
-        let clients_store = Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
+        let clients_store =
+            Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
         // SAFETY: test owns `clients_store` exclusively.
         let clients_uninit = unsafe {
             clients_store
@@ -3350,7 +3514,7 @@ pub(crate) mod tests {
                 false,
                 true,
                 true,
-                0,
+                Stage1FwErrors::with_unload(0),
                 false,
                 clean_rec,
                 ws,
@@ -3373,7 +3537,7 @@ pub(crate) mod tests {
                 true,
                 true,
                 false,
-                -2,
+                Stage1FwErrors::enoent(),
                 false,
                 clean_rec,
                 ws,
@@ -3397,7 +3561,7 @@ pub(crate) mod tests {
                 true,
                 true,
                 false,
-                -5,
+                Stage1FwErrors::with_unload(-5),
                 false,
                 clean_rec,
                 ws,
@@ -3429,7 +3593,7 @@ pub(crate) mod tests {
             true,
             false,
             false,
-            -2,
+            Stage1FwErrors::enoent(),
             true,
             clean_rec,
             ws,
@@ -3464,7 +3628,7 @@ pub(crate) mod tests {
                 false,
                 true,
                 true,
-                0,
+                Stage1FwErrors::with_unload(0),
                 false,
                 clean_rec,
                 ws,
@@ -3500,7 +3664,7 @@ pub(crate) mod tests {
                 false,
                 true,
                 true,
-                0,
+                Stage1FwErrors::with_unload(0),
                 false,
                 clean_rec,
                 ws,
@@ -3529,7 +3693,7 @@ pub(crate) mod tests {
                 true,
                 false,
                 true,
-                0,
+                Stage1FwErrors::with_unload(0),
                 false,
                 clean_rec,
                 ws,
@@ -3537,12 +3701,10 @@ pub(crate) mod tests {
             ),
             Ok(None)
         );
-        assert!(
-            io_no_scrub
-                .writes
-                .iter()
-                .all(|&(reg, _)| reg == VPR_INDEX_REG || reg == WPR_INDEX_REG)
-        );
+        assert!(io_no_scrub
+            .writes
+            .iter()
+            .all(|&(reg, _)| reg == VPR_INDEX_REG || reg == WPR_INDEX_REG));
 
         // Pre-existing/foreign locked WPR1 without `WPR_OWNED` must be refused with `-EBUSY`
         // (`-16`) even when `ucode_unload.bin` is present, with zero unload/upload MMIO writes.
@@ -3570,7 +3732,7 @@ pub(crate) mod tests {
                     true,
                     true,
                     true,
-                    0,
+                    Stage1FwErrors::with_unload(0),
                     true,
                     rec,
                     ws,
@@ -3578,12 +3740,10 @@ pub(crate) mod tests {
                 ),
                 Err(-16)
             );
-            assert!(
-                io_foreign
-                    .writes
-                    .iter()
-                    .all(|&(reg, _)| reg == VPR_INDEX_REG || reg == WPR_INDEX_REG)
-            );
+            assert!(io_foreign
+                .writes
+                .iter()
+                .all(|&(reg, _)| reg == VPR_INDEX_REG || reg == WPR_INDEX_REG));
         }
     }
 
@@ -3593,7 +3753,8 @@ pub(crate) mod tests {
         let ws_store = Storage::zeroed(mem::size_of::<Workspace>()).unwrap();
         // SAFETY: test owns `ws_store` exclusively.
         let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
-        let clients_store = Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
+        let clients_store =
+            Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
         // SAFETY: test owns `clients_store` exclusively.
         let clients_uninit = unsafe {
             clients_store
@@ -3613,7 +3774,9 @@ pub(crate) mod tests {
             (WPR_INDEX_REG, 0),
             (WPR_INDEX_REG, 0),
         ]);
-        assert!(is_wpr_unlocked(read_wpr1_region_checked_io(&mut unlocked_io).unwrap()));
+        assert!(is_wpr_unlocked(
+            read_wpr1_region_checked_io(&mut unlocked_io).unwrap()
+        ));
 
         let mut locked_io = MockIo::new(&[
             (WPR_INDEX_REG, 0x017f_c000 << 4),
@@ -3621,7 +3784,9 @@ pub(crate) mod tests {
             (WPR_INDEX_REG, 0xf0),
             (WPR_INDEX_REG, 0xc0),
         ]);
-        assert!(!is_wpr_unlocked(read_wpr1_region_checked_io(&mut locked_io).unwrap()));
+        assert!(!is_wpr_unlocked(
+            read_wpr1_region_checked_io(&mut locked_io).unwrap()
+        ));
 
         // PRI-fault words on WPR1 index 2 or 3 fail closed with `Err(-5)` in preflight.
         for &(idx2, idx3) in &[(u32::MAX, 0), (0, u32::MAX), (0xbadf_0000, 0x10)] {
@@ -3644,7 +3809,7 @@ pub(crate) mod tests {
                     true,
                     true,
                     true,
-                    0,
+                    Stage1FwErrors::with_unload(0),
                     false,
                     crate::gpu::Gp104PmuI2cRecovery::default(),
                     ws,
@@ -3745,8 +3910,13 @@ pub(crate) mod tests {
             4,
             || {},
             |io, sctl| {
-                sec2_cleanup_res =
-                    Some(reset_falcon_engctl_if_hs_mode_io(io, SEC2_BASE, sctl, || {}, || {}));
+                sec2_cleanup_res = Some(reset_falcon_engctl_if_hs_mode_io(
+                    io,
+                    SEC2_BASE,
+                    sctl,
+                    || {},
+                    || {},
+                ));
             },
         );
         assert_eq!(sec2_err, Err(-5));
@@ -4098,7 +4268,8 @@ pub(crate) mod tests {
         let ws_store = Storage::zeroed(mem::size_of::<Workspace>()).unwrap();
         // SAFETY: test owns `ws_store` exclusively.
         let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
-        let clients_store = Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
+        let clients_store =
+            Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
         // SAFETY: test owns `clients_store` exclusively.
         let clients_uninit = unsafe {
             clients_store
@@ -4130,7 +4301,7 @@ pub(crate) mod tests {
             false,
             false,
             true,
-            0,
+            Stage1FwErrors::with_unload(0),
             false,
             owned_rec,
             ws,
@@ -4244,5 +4415,211 @@ pub(crate) mod tests {
             Err(-5)
         );
         assert!(fault_hwcfg_io.writes.is_empty());
+    }
+
+    #[test]
+    fn gp106_fw_request_propagates_non_enoent_gr_scrubber_and_fallback_errors() {
+        unsafe extern "C" {
+            fn fixture_firmware_set(data: *const u8, size: usize);
+            fn fixture_firmware_clear_paths();
+            fn fixture_firmware_register(path: *const u8, data: *const u8, size: usize);
+            fn fixture_firmware_register_err(path: *const u8, err: i32);
+            safe fn fixture_firmware_held() -> u32;
+        }
+        let dummy = [0x5au8; 64];
+        let held_before = fixture_firmware_held();
+        // SAFETY: host unit test uses the single-threaded C firmware fixture.
+        unsafe {
+            fixture_firmware_clear_paths();
+            fixture_firmware_set(core::ptr::null(), 0);
+            for path in &FW_PATHS[..FW_REQUIRED_COUNT] {
+                fixture_firmware_register(path.as_ptr(), dummy.as_ptr(), dummy.len());
+            }
+            fixture_firmware_register(
+                FW_PATHS[FW_ACR_UNLOAD].as_ptr(),
+                dummy.as_ptr(),
+                dummy.len(),
+            );
+            // Inject `-ENOMEM` on `fecs_inst.bin` (required GR boot firmware).
+            fixture_firmware_register_err(FW_PATHS[FW_FECS_INST].as_ptr(), -12);
+        }
+        // SAFETY: host test fixture ignores `pci` and returns registered error codes.
+        let fw_gr_oom = unsafe { Gp106Stage1Firmware::request(core::ptr::null_mut()) }.unwrap();
+        assert!(!fw_gr_oom.has_boot_gr_fw());
+        assert_eq!(fw_gr_oom.boot_gr_error(), Some(-12));
+        drop(fw_gr_oom);
+        assert_eq!(fixture_firmware_held(), held_before);
+
+        // Restore `fecs_inst.bin`, inject `-EIO` on `scrubber.bin`, `-ENOMEM` on `ucode_load.bin`,
+        // and `-EIO` on `sec2/desc-1.bin`, and confirm `stage1_preflight_io` propagates each
+        // operational failure instead of returning `Ok(None)` when that firmware is needed.
+        // SAFETY: host test fixture updates path overrides before requesting.
+        unsafe {
+            fixture_firmware_register(FW_PATHS[FW_FECS_INST].as_ptr(), dummy.as_ptr(), dummy.len());
+            fixture_firmware_register_err(FW_PATHS[FW_NVDEC_SCRUBBER].as_ptr(), -5);
+            fixture_firmware_register_err(FW_PATHS[FW_ACR_LOAD].as_ptr(), -12);
+            fixture_firmware_register_err(FW_PATHS[FW_SEC2_DESC].as_ptr(), -5);
+        }
+        // SAFETY: host test fixture ignores `pci`.
+        let fw_opt_errs = unsafe { Gp106Stage1Firmware::request(core::ptr::null_mut()) }.unwrap();
+        assert!(fw_opt_errs.has_boot_gr_fw());
+        assert_eq!(fw_opt_errs.boot_gr_error(), None);
+        let errs = Stage1FwErrors::from_fw(&fw_opt_errs);
+        assert_eq!(errs.scrubber, -5);
+        assert_eq!(errs.ucode_load, -12);
+        assert_eq!(errs.sec2_fallback, Some(-5));
+
+        let vram_6g = 0x1_8000_0000u64;
+        let ws_store = Storage::zeroed(mem::size_of::<Workspace>()).unwrap();
+        // SAFETY: test owns `ws_store` exclusively.
+        let ws = unsafe { ws_store.pointer.cast::<Workspace>().as_mut() };
+        let clients_store =
+            Storage::zeroed(mem::size_of::<MaybeUninit<Stage1Clients<'_>>>()).unwrap();
+        // SAFETY: test owns `clients_store` exclusively.
+        let clients_uninit = unsafe {
+            clients_store
+                .pointer
+                .cast::<MaybeUninit<Stage1Clients<'_>>>()
+                .as_mut()
+        };
+        let sec2_desc = [0u8; 0x88];
+        let sec2_img = [0x77u8; 512];
+        let sec2_sig = make_lsf_sig(wpr_blob::FALCON_SEC2);
+        let sec2_fb = Some((&sec2_desc[..], &sec2_img[..], &sec2_sig[..]));
+        let clean_rec = crate::gpu::Gp104PmuI2cRecovery::default();
+
+        // Missing ACR pack + `-ENOMEM` loading `ucode_load.bin` -> `Err(-12)` (not `Ok(None)`).
+        let mut io_load_err = MockIo::new(&[]);
+        assert_eq!(
+            stage1_preflight_io(
+                &mut io_load_err,
+                vram_6g,
+                None,
+                None,
+                sec2_fb,
+                false,
+                false,
+                true,
+                errs,
+                false,
+                clean_rec,
+                ws,
+                clients_uninit,
+            ),
+            Err(-12)
+        );
+
+        // No runtime pack SEC2 + `-EIO` loading `sec2/desc-1.bin` -> `Err(-5)` (not `Ok(None)`).
+        let mut io_sec2_err = MockIo::new(&[
+            (PMU_BASE + 0x108, 0x0001_0000),
+            (SEC2_BASE + 0x108, 0x0001_0000),
+        ]);
+        assert_eq!(
+            stage1_preflight_io(
+                &mut io_sec2_err,
+                vram_6g,
+                None,
+                None,
+                None,
+                true,
+                false,
+                true,
+                errs,
+                false,
+                clean_rec,
+                ws,
+                clients_uninit,
+            ),
+            Err(-5)
+        );
+
+        // Active VPR (`need_scrub == true`) + `-EIO` loading `scrubber.bin` -> `Err(-5)`.
+        let mut io_scrub_err = MockIo::new(&[
+            (PMU_BASE + 0x108, 0x0001_0000),
+            (SEC2_BASE + 0x108, 0x0001_0000),
+            (VPR_INDEX_REG, 0x10),
+            (WPR_INDEX_REG, 0),
+            (WPR_INDEX_REG, 0),
+        ]);
+        assert_eq!(
+            stage1_preflight_io(
+                &mut io_scrub_err,
+                vram_6g,
+                None,
+                None,
+                sec2_fb,
+                true,
+                false,
+                true,
+                errs,
+                false,
+                clean_rec,
+                ws,
+                clients_uninit,
+            ),
+            Err(-5)
+        );
+
+        drop(fw_opt_errs);
+        // SAFETY: clean up fixture state for subsequent tests.
+        unsafe { fixture_firmware_clear_paths() };
+        assert_eq!(fixture_firmware_held(), held_before);
+    }
+
+    #[test]
+    fn reconcile_stage1_nvdec_requires_confirmed_pmc_enable_across_opens() {
+        // Open 1: pre-scrub NVDEC reset disables bit 15, then re-enable fails leaving bit 15 clear
+        // and latching `stage1_nvdec_unresolved = true`.
+        let mut rec = crate::gpu::Gp104PmuI2cRecovery::default();
+        let mut open1_io = MockIo::new(&[
+            (PMC_ENABLE, 0x5c6c_f1e1 | PMC_ENABLE_NVDEC),
+            (PMC_ENABLE, 0x5c6c_f1e1 & !PMC_ENABLE_NVDEC),
+            // Re-enable flush still reads bit 15 clear.
+            (PMC_ENABLE, 0x5c6c_f1e1 & !PMC_ENABLE_NVDEC),
+        ]);
+        assert_eq!(
+            run_pre_scrub_nvdec_reset_io(&mut open1_io, &mut rec, || {}),
+            Err(-5)
+        );
+        assert!(rec.stage1_nvdec_unresolved());
+
+        // Open 2: NVDEC is still gated off (`PMC_ENABLE_NVDEC == 0`) while `CPUCTL` reports `0x10`
+        // (halted) and `SCTL == 0` (NS), and the retry re-enable STILL reads back bit 15 clear.
+        // Reconciliation must NOT skip the reset pulse and must keep `stage1_nvdec_unresolved`.
+        let gated_pmc = 0x5c6c_f1e1 & !PMC_ENABLE_NVDEC;
+        let mut open2_io = MockIo::new(&[
+            (PMC_ENABLE, gated_pmc),
+            // Inside `pulse_nvdec_pmc_reset_io`:
+            (PMC_ENABLE, gated_pmc),
+            (PMC_ENABLE, gated_pmc),
+            (PMC_ENABLE, gated_pmc),
+        ]);
+        assert_eq!(reconcile_stage1_nvdec_io(&mut open2_io, || {}), Err(-16));
+        assert!(
+            open2_io
+                .writes
+                .iter()
+                .any(|&(reg, val)| reg == PMC_ENABLE && (val & PMC_ENABLE_NVDEC) != 0),
+            "reconcile must attempt PMC_ENABLE_NVDEC re-enable instead of skipping on halted CPUCTL"
+        );
+        assert!(rec.stage1_nvdec_unresolved());
+
+        // Open 3: `PMC_ENABLE_NVDEC` starts clear, pulse re-enables bit 15 and reads it back set,
+        // settle check confirms bit 15 still set, `CPUCTL == 0x10`, `SCTL == 0` -> clears obligation.
+        let enabled_pmc = gated_pmc | PMC_ENABLE_NVDEC;
+        let mut open3_io = MockIo::new(&[
+            (PMC_ENABLE, gated_pmc),
+            // Inside `pulse_nvdec_pmc_reset_io`:
+            (PMC_ENABLE, gated_pmc),
+            (PMC_ENABLE, gated_pmc),
+            (PMC_ENABLE, enabled_pmc),
+            // Post-settle verification:
+            (PMC_ENABLE, enabled_pmc),
+            (NVDEC_BASE + 0x100, 0x10),
+            (NVDEC_BASE + 0x240, 0x0),
+        ]);
+        assert_eq!(reconcile_stage1_nvdec_io(&mut open3_io, || {}), Ok(()));
+        rec.set_stage1_nvdec_unresolved(false);
+        assert!(!rec.stage1_nvdec_unresolved());
     }
 }

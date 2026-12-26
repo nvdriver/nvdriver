@@ -57,6 +57,22 @@ unsafe extern "C" {
     fn nv_rs_rmapi_gpu_dma_bits(gpu_id: u32) -> u32;
     #[cfg(not(nv_rs_edu_guest))]
     fn nv_rs_rmapi_os_page_dma(gpu_id: u32, token: u64, page_index: u64, dma_out: *mut u64) -> u32;
+    #[cfg(all(not(test), not(nv_rs_edu_guest)))]
+    fn nv_rs_uvm_free_pages_exact(ptr: usize, size: usize);
+    #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+    fn nv_rs_uvm_pin_system_root(
+        gpu_id: u32,
+        phys: u64,
+        dev: *mut *mut c_void,
+        dma: *mut u64,
+    ) -> u32;
+    #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+    fn nv_rs_uvm_unpin_system_root(dev: *mut c_void, phys: u64, dma: u64);
+    #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
+    fn nv_rs_uvm_queue_backing_reclaim(retry: bool);
+    #[cfg(not(test))]
+    fn nv_rs_disable_ecc() -> bool;
+    fn nv_rs_uvm_kvfree(ptr: *mut core::ffi::c_void);
 }
 
 pub(crate) const UVM_INST_SCRATCH_LEN: usize =
@@ -142,9 +158,7 @@ impl RetainedBridgeChanPages {
 
 #[cfg(all(not(test), not(nv_rs_edu_guest)))]
 fn free_bridge_pages(ptr: usize, size: usize) {
-    unsafe extern "C" {
-        fn nv_rs_uvm_free_pages_exact(ptr: usize, size: usize);
-    }
+    // SAFETY: `ptr` and `size` identify bridge channel pages allocated by the kernel UVM shim.
     unsafe { nv_rs_uvm_free_pages_exact(ptr, size) };
 }
 
@@ -259,14 +273,10 @@ impl PageDirectoryBacking {
 
     fn pin_system(phys: u64, _gpu_id: u32) -> Result<(*mut c_void, u64), NvStatus> {
         #[cfg(not(feature = "host"))]
+        // SAFETY: `dev` and `dma` are valid stack out-pointers passed to the kernel UVM shim.
         unsafe {
             let mut dev = ptr::null_mut();
             let mut dma = 0;
-            unsafe extern "C" {
-                fn nv_rs_uvm_pin_system_root(
-                    gpu_id: u32, phys: u64, dev: *mut *mut c_void, dma: *mut u64,
-                ) -> u32;
-            }
             let status = NvStatus(nv_rs_uvm_pin_system_root(_gpu_id, phys, &mut dev, &mut dma));
             if status != NvStatus::OK {
                 return Err(status);
@@ -380,10 +390,8 @@ impl Drop for PageDirectoryBacking {
             return;
         }
         #[cfg(not(feature = "host"))]
+        // SAFETY: `self.dev`, `self.phys`, and `self.root.phys` were produced by `pin_system`.
         unsafe {
-            unsafe extern "C" {
-                fn nv_rs_uvm_unpin_system_root(dev: *mut c_void, phys: u64, dma: u64);
-            }
             nv_rs_uvm_unpin_system_root(self.dev, self.phys, self.root.phys);
         }
         #[cfg(feature = "host")]
@@ -824,9 +832,7 @@ pub(crate) fn queue_backing_reclaim() {
 
 #[cfg(all(not(nv_rs_edu_guest), not(feature = "host")))]
 fn schedule_backing_reclaim(retry: bool) {
-    unsafe extern "C" {
-        fn nv_rs_uvm_queue_backing_reclaim(retry: bool);
-    }
+    // SAFETY: `nv_rs_uvm_queue_backing_reclaim` is a kernel C shim safe to schedule with any boolean flag.
     unsafe { nv_rs_uvm_queue_backing_reclaim(retry) };
 }
 
@@ -1245,6 +1251,7 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_ecc_info(
     device: u64,
     out_info: *mut UvmGpuEccInfo,
 ) -> u32 {
+    // SAFETY: `out_info` is null-checked below; `LockGuard` serializes `iface_mut()` access.
     unsafe {
         if out_info.is_null() {
             return NvStatus::INVALID_ARGUMENT.0;
@@ -1255,9 +1262,6 @@ pub unsafe extern "C" fn nv_rs_uvm_iface_get_ecc_info(
                 #[cfg(not(test))]
                 let info = {
                     let mut info = info;
-                    unsafe extern "C" {
-                        fn nv_rs_disable_ecc() -> bool;
-                    }
                     if nv_rs_disable_ecc() {
                         info.b_ecc_enabled = 0;
                     }
@@ -1372,9 +1376,7 @@ fn free_owned_sysmem(cpu_ptr: usize) {
     if cpu_ptr != 0 {
         #[cfg(all(test, not(nv_rs_edu_guest)))]
         TEST_FREED_OWNED_SYSMEM.with_borrow_mut(|freed| freed.push(cpu_ptr));
-        unsafe extern "C" {
-            fn nv_rs_uvm_kvfree(ptr: *mut core::ffi::c_void);
-        }
+        // SAFETY: `cpu_ptr` is a non-zero kernel sysmem allocation owned by this UVM entry and freed once.
         unsafe { nv_rs_uvm_kvfree(cpu_ptr as *mut core::ffi::c_void) };
     }
 }
@@ -4215,6 +4217,16 @@ impl Sha256State {
             i += 1;
         }
     }
+}
+
+/// SHA-256 for the tests of other modules.
+#[cfg(test)]
+pub(crate) fn sha256(bytes: &[u8]) -> [u8; 32] {
+    let (mut block, mut words, mut hash) = ([0; 64], [0; 64], [0; 32]);
+    let mut state = Sha256State::new();
+    state.update(bytes, &mut block, &mut words);
+    state.finalize(&mut block, &mut words, &mut hash);
+    hash
 }
 
 /// Computes HMAC-SHA256(key[32], msg1 || msg2) matching `_nv018792rm` (`_nv042553rm`..`_nv042551rm`).

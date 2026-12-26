@@ -832,7 +832,7 @@ pub(super) fn small<const N: usize>(
     }
     decode(record, buffer, bytes, workspace)?;
     let mut field = [0u8; N];
-    field.copy_from_slice(&buffer[..N]);
+    crate::le::idx::copy(&mut field, &buffer[..N]);
     Ok(field)
 }
 
