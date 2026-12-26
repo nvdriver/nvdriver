@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -291,7 +292,19 @@ class ArchiveBuildTests(unittest.TestCase):
         src = self.root / "prog.c"
         src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
         busybox_elf = self.root / "busybox"
-        subprocess.run([cc, str(src), "-o", str(busybox_elf)], check=True, timeout=SUBPROCESS_TIMEOUT)
+        cc_argv = [cc, str(src), "-o", str(busybox_elf)]
+        with subprocess.Popen(cc_argv, start_new_session=True) as proc:
+            try:
+                rc = proc.wait(timeout=SUBPROCESS_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    proc.kill()
+                proc.wait()
+                raise
+            if rc != 0:
+                raise subprocess.CalledProcessError(rc, cc_argv)
         # Keep rmapi_user_test as a plain non-dynamic fixture so this also proves
         # busybox itself triggers staging of its dynamic loader and libraries.
         ldd_out = subprocess.run(
