@@ -3159,8 +3159,9 @@ pub struct GpuFacts {
     pub thermal_event_regs: Option<crate::rmapi::nvml_ctrl::ThermalEventRegs>,
     /// The same on Maxwell. `None`: not read, or no engine; `0x20808546` then has no answer.
     pub maxwell_thermal_limits: Option<super::maxwell_therm::MaxwellThermalLimits>,
-    /// Active-low polarity for Maxwell `PGC6_SCI_FAN` (`0x10eb10`/`0x10eb14`).
-    pub maxwell_sci_fan_inverted: bool,
+    /// Active-low polarity for Maxwell `PGC6_SCI_FAN` (`0x10eb10`/`0x10eb14`) decoded from
+    /// VBIOS DCB 4.1 GPIO `FAN_PWM` (`None` when unknown/unreadable).
+    pub maxwell_sci_fan_inverted: Option<bool>,
     /// The VBIOS PERF TEST SPEC record (`nvml_ctrl::read_prom_perf_test_spec`) that
     /// `0x2080a034` returns; `None` keeps the zero fields.
     pub perf_test_spec: Option<crate::rmapi::nvml_ctrl::PerfTestSpec>,
@@ -3602,7 +3603,7 @@ impl GpuFacts {
             vbios_tesla_clocks: None,
             thermal_event_regs: None,
             maxwell_thermal_limits: None,
-            maxwell_sci_fan_inverted: false,
+            maxwell_sci_fan_inverted: None,
             perf_test_spec: None,
             vbios_load_record: None,
             vbios_ecc_capable: None,

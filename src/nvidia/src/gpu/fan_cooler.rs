@@ -237,6 +237,34 @@ pub fn read_live_sci_fan_pwm_fxp16(cfg0: u32, cfg1: u32, inverted: bool) -> Opti
     pwm_ratio_to_fxp16(duty, period)
 }
 
+/// Selects live fan PWM telemetry for Maxwell and non-Maxwell GPUs.
+///
+/// Returns `(pwm_fxp16, from_maxwell_sci)`:
+/// - On passive cards (`cooler_built == Some(false)`), returns `(None, false)`.
+/// - On Maxwell (`is_maxwell`), prefers `PGC6_SCI_FAN` only when VBIOS DCB 4.1 GPIO
+///   polarity (`sci_polarity`) is known (`Some(inverted)`), otherwise falls back to
+///   `NV_THERM_PWM0/1_SHARED` without claiming the Maxwell SCI hwmon slot.
+pub fn select_maxwell_fan_pwm_fxp16(
+    is_maxwell: bool,
+    cooler_built: Option<bool>,
+    sci_polarity: Option<bool>,
+    sci_regs: Option<(u32, u32)>,
+    therm_regs: Option<(u32, u32)>,
+) -> (Option<u32>, bool) {
+    if cooler_built == Some(false) {
+        return (None, false);
+    }
+    if is_maxwell
+        && let Some(inverted) = sci_polarity
+        && let Some((cfg0, cfg1)) = sci_regs
+        && let Some(fxp16) = read_live_sci_fan_pwm_fxp16(cfg0, cfg1, inverted)
+    {
+        return (Some(fxp16), true);
+    }
+    let therm = therm_regs.and_then(|(pwm0, pwm1)| read_live_pwm_fxp16(pwm0, pwm1));
+    (therm, false)
+}
+
 /// Thermal word that stock hands to the PMU as the `MAXFAN` event mask, whole
 /// and unmasked (`_nv059084rm` `0xa8a610`). The name is ours.
 pub const THERM_MAX_FAN_EVENTS: u32 = 0x0002_04b0;
@@ -969,6 +997,63 @@ mod tests {
         assert_eq!(k2200, 0x4c8b);
         assert_eq!((k2200 * 100 + 0x8000) >> 16, 30);
         assert_eq!(fxp16_to_hwmon_pwm(k2200), 76);
+    }
+
+    #[test]
+    fn select_maxwell_fan_pwm_respects_polarity_and_source() {
+        let sci_cfg0 = 0x1a00_03e8; // period=1000, enabled
+        let sci_cfg1 = 300;
+        let therm = Some((0x0100_00d8, 0x0000_006c)); // 50% (0x8000)
+
+        // Active-high Maxwell uses SCI and marks from_maxwell_sci = true.
+        assert_eq!(
+            select_maxwell_fan_pwm_fxp16(
+                true,
+                Some(true),
+                Some(false),
+                Some((sci_cfg0, sci_cfg1)),
+                therm
+            ),
+            (Some(0x4ccd), true)
+        );
+        // Active-low Maxwell inverts duty (1000 - 300 = 700 -> 70% = 0xb333).
+        assert_eq!(
+            select_maxwell_fan_pwm_fxp16(
+                true,
+                Some(true),
+                Some(true),
+                Some((sci_cfg0, sci_cfg1)),
+                therm
+            ),
+            (Some(0xb333), true)
+        );
+        // Unknown polarity falls back to NV_THERM without claiming SCI hwmon slot.
+        assert_eq!(
+            select_maxwell_fan_pwm_fxp16(true, Some(true), None, Some((sci_cfg0, sci_cfg1)), therm),
+            (Some(0x8000), false)
+        );
+        // Non-Maxwell ignores SCI and does not set from_maxwell_sci.
+        assert_eq!(
+            select_maxwell_fan_pwm_fxp16(
+                false,
+                Some(true),
+                Some(false),
+                Some((sci_cfg0, sci_cfg1)),
+                therm
+            ),
+            (Some(0x8000), false)
+        );
+        // Passive card suppresses both sources.
+        assert_eq!(
+            select_maxwell_fan_pwm_fxp16(
+                true,
+                Some(false),
+                Some(false),
+                Some((sci_cfg0, sci_cfg1)),
+                therm
+            ),
+            (None, false)
+        );
     }
 }
 
