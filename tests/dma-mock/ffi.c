@@ -193,6 +193,12 @@ static u32 fixture_gp104_stage1_pmu_sctl,fixture_gp104_sec2_sctl,fixture_gp104_p
 static u64 fixture_gp104_fail_write_off;
 static u32 fixture_gp104_sec2_mb0,fixture_gp104_pmu_mb0,fixture_gp104_pmu_cpuctl,fixture_gp104_pmu_irqstat,fixture_gp104_sec2_irqstat;
 static unsigned fixture_gp104_sec2_starts,fixture_gp104_pmu_unloads,fixture_gp104_pmu_pri_resets;
+static unsigned fixture_gp104_sec2_imem_writes,fixture_gp104_sec2_dmem_writes;
+static unsigned fixture_gp104_pmu_imem_writes,fixture_gp104_pmu_dmem_writes;
+static bool fixture_gp104_sec2_tag_seen,fixture_gp104_sec2_bootvec_set;
+static bool fixture_gp104_pmu_tag_seen,fixture_gp104_pmu_bootvec_set;
+static u32 fixture_gp104_sec2_first_tag,fixture_gp104_sec2_bootvec;
+static u32 fixture_gp104_pmu_first_tag,fixture_gp104_pmu_bootvec;
 static struct { bool used; u32 win; u32 words[16]; } fixture_gp104_pramin_head[8];
 static u32 fixture_gp104_boot0,fixture_gp104_devinit_word,fixture_gp104_fuse_seed,fixture_gp104_fuse_word;
 static u32 fixture_gp104_wpr_idx,fixture_gp104_wpr_words[6],fixture_gp104_sec2_irq,fixture_gp104_pramin_win,fixture_gp104_flush_word;
@@ -226,6 +232,12 @@ void fixture_gp104_enable(u32 boot0,u32 devinit_word,u32 fuse_seed,bool sec2_hal
  fixture_gp104_sec2_starts=0;
  fixture_gp104_pmu_unloads=0;
  fixture_gp104_pmu_pri_resets=0;
+ fixture_gp104_sec2_imem_writes=0;fixture_gp104_sec2_dmem_writes=0;
+ fixture_gp104_pmu_imem_writes=0;fixture_gp104_pmu_dmem_writes=0;
+ fixture_gp104_sec2_tag_seen=false;fixture_gp104_sec2_bootvec_set=false;
+ fixture_gp104_pmu_tag_seen=false;fixture_gp104_pmu_bootvec_set=false;
+ fixture_gp104_sec2_first_tag=0;fixture_gp104_sec2_bootvec=0;
+ fixture_gp104_pmu_first_tag=0;fixture_gp104_pmu_bootvec=0;
  memset(fixture_gp104_pramin_head,0,sizeof(fixture_gp104_pramin_head));
  fixture_gp104_fail_pramin_at=0;
  fixture_gp104_boot0=boot0;
@@ -295,7 +307,14 @@ void fixture_gp104_set_stage1_sim(bool on,u32 pmu_sctl)
  fixture_gp104_pmu_cpuctl=0x10;
  fixture_gp104_pmu_irqstat=0;
  fixture_gp104_sec2_irqstat=0;
+ fixture_gp104_sec2_imem_writes=0;fixture_gp104_sec2_dmem_writes=0;
+ fixture_gp104_pmu_imem_writes=0;fixture_gp104_pmu_dmem_writes=0;
+ fixture_gp104_sec2_tag_seen=false;fixture_gp104_sec2_bootvec_set=false;
+ fixture_gp104_pmu_tag_seen=false;fixture_gp104_pmu_bootvec_set=false;
+ fixture_gp104_sec2_first_tag=0;fixture_gp104_sec2_bootvec=0;
+ fixture_gp104_pmu_first_tag=0;fixture_gp104_pmu_bootvec=0;
 }
+void fixture_gp104_set_pmu_sctl(u32 sctl){fixture_gp104_pmu_sctl_cur=sctl;}
 void fixture_gp104_set_fail_write_offset(u64 off){fixture_gp104_fail_write_off=off;}
 unsigned fixture_gp104_sec2_starts_count(void){return fixture_gp104_sec2_starts;}
 unsigned fixture_gp104_pmu_unloads_count(void){return fixture_gp104_pmu_unloads;}
@@ -357,9 +376,9 @@ static int fixture_gp104_read(u64 offset,u32 *value)
   if(offset==0x10a040){*value=fixture_gp104_pmu_mb0;return 0;}
   if(offset==0x10a044 || offset==0x10a10c || offset==0x10a3c0){*value=0;return 0;}
   if(offset==0x10a100){*value=fixture_gp104_pmu_cpuctl;return 0;}
-  if(offset==0x10a240){*value=fixture_gp104_pmu_sctl_cur;return 0;}
   if(offset==0x409240 || offset==0x41a240){*value=1;return 0;}
  }
+ if(offset==0x10a240){*value=fixture_gp104_pmu_sctl_cur;return 0;}
  if(offset==0x1700){
   unsigned n=fixture_gp104_pramin_reads++;
   if(fixture_gp104_pramin_fault_after && n>=fixture_gp104_pramin_fault_after){
@@ -397,41 +416,80 @@ static int fixture_gp104_write(u64 offset,u32 value)
   if(fixture_gp104_fail_write_off && offset==fixture_gp104_fail_write_off){return -EIO;}
   if(offset==0x200){fixture_gp104_pmc_enable=value;return 0;}
   if(offset==0x160){fixture_gp104_stage1_fault_intr_seen=true;return 0;}
+  if(offset==0x873c0){
+   if(value&1u){
+    fixture_gp104_sec2_imem_writes=0;fixture_gp104_sec2_dmem_writes=0;
+    fixture_gp104_sec2_tag_seen=false;fixture_gp104_sec2_bootvec_set=false;
+    fixture_gp104_sec2_first_tag=0;fixture_gp104_sec2_bootvec=0;
+   }
+   return 0;
+  }
   if(offset==0x10a3c0){
+   if(value&1u){
+    fixture_gp104_pmu_imem_writes=0;fixture_gp104_pmu_dmem_writes=0;
+    fixture_gp104_pmu_tag_seen=false;fixture_gp104_pmu_bootvec_set=false;
+    fixture_gp104_pmu_first_tag=0;fixture_gp104_pmu_bootvec=0;
+   }
    if(value==0 && fixture_gp104_sec2_starts>0 && !fixture_gp104_stage1_fault_intr_seen){
     fixture_gp104_pmu_pri_resets++;
    }
    return 0;
   }
+  if(offset==0x87188){
+   if(!fixture_gp104_sec2_tag_seen){fixture_gp104_sec2_tag_seen=true;fixture_gp104_sec2_first_tag=value&0xffffu;}
+   return 0;
+  }
+  if(offset==0x87184){fixture_gp104_sec2_imem_writes++;return 0;}
+  if(offset==0x871c4){fixture_gp104_sec2_dmem_writes++;return 0;}
+  if(offset==0x87104){fixture_gp104_sec2_bootvec_set=true;fixture_gp104_sec2_bootvec=value;return 0;}
+  if(offset==0x10a188){
+   if(!fixture_gp104_pmu_tag_seen){fixture_gp104_pmu_tag_seen=true;fixture_gp104_pmu_first_tag=value&0xffffu;}
+   return 0;
+  }
+  if(offset==0x10a184){fixture_gp104_pmu_imem_writes++;return 0;}
+  if(offset==0x10a1c4){fixture_gp104_pmu_dmem_writes++;return 0;}
+  if(offset==0x10a104){fixture_gp104_pmu_bootvec_set=true;fixture_gp104_pmu_bootvec=value;return 0;}
   if(offset==0x87040){fixture_gp104_sec2_mb0=value;return 0;}
   if(offset==0x10a040){fixture_gp104_pmu_mb0=value;return 0;}
   if(offset==0x87100 && value==0x2){
-   fixture_gp104_sec2_starts++;
    fixture_gp104_sec2_halted=true;
    fixture_gp104_sec2_irqstat=0x10;
-   fixture_gp104_sec2_mb0=0;
-   fixture_gp104_sec2_sctl=1;
-   fixture_gp104_pmu_sctl_cur=fixture_gp104_stage1_pmu_sctl;
-   fixture_gp104_wpr_words[0]=0xf0;
-   fixture_gp104_wpr_words[1]=0xc0;
-   fixture_gp104_wpr_words[2]=0x017fc000;
-   fixture_gp104_wpr_words[3]=0x017fc000;
-   fixture_gp104_wpr_words[4]=0x00fffe00;
-   fixture_gp104_wpr_words[5]=0;
+   if(fixture_gp104_sec2_imem_writes>0 && fixture_gp104_sec2_dmem_writes>0 &&
+      fixture_gp104_sec2_tag_seen && fixture_gp104_sec2_bootvec_set &&
+      ((fixture_gp104_sec2_bootvec>>8)&0xffffu)==fixture_gp104_sec2_first_tag){
+    fixture_gp104_sec2_starts++;
+    fixture_gp104_sec2_mb0=0;
+    fixture_gp104_sec2_sctl=1;
+    fixture_gp104_pmu_sctl_cur=fixture_gp104_stage1_pmu_sctl;
+    fixture_gp104_wpr_words[0]=0xf0;
+    fixture_gp104_wpr_words[1]=0xc0;
+    fixture_gp104_wpr_words[2]=0x017fc000;
+    fixture_gp104_wpr_words[3]=0x017fc000;
+    fixture_gp104_wpr_words[4]=0x00fffe00;
+    fixture_gp104_wpr_words[5]=0;
+   }else{
+    fixture_gp104_sec2_mb0=0xdead0001u;
+   }
    return 0;
   }
   if(offset==0x10a100 && value==0x2){
-   fixture_gp104_pmu_unloads++;
    fixture_gp104_pmu_cpuctl=0x10;
    fixture_gp104_pmu_irqstat=0x10;
-   fixture_gp104_pmu_mb0=0;
-   fixture_gp104_pmu_sctl_cur=0;
-   fixture_gp104_wpr_words[0]=0;
-   fixture_gp104_wpr_words[1]=0;
-   fixture_gp104_wpr_words[2]=0x00fffe00;
-   fixture_gp104_wpr_words[3]=0;
-   fixture_gp104_wpr_words[4]=0x00fffe00;
-   fixture_gp104_wpr_words[5]=0;
+   if(fixture_gp104_pmu_imem_writes>0 && fixture_gp104_pmu_dmem_writes>0 &&
+      fixture_gp104_pmu_tag_seen && fixture_gp104_pmu_bootvec_set &&
+      ((fixture_gp104_pmu_bootvec>>8)&0xffffu)==fixture_gp104_pmu_first_tag){
+    fixture_gp104_pmu_unloads++;
+    fixture_gp104_pmu_mb0=0;
+    fixture_gp104_pmu_sctl_cur=0;
+    fixture_gp104_wpr_words[0]=0;
+    fixture_gp104_wpr_words[1]=0;
+    fixture_gp104_wpr_words[2]=0x00fffe00;
+    fixture_gp104_wpr_words[3]=0;
+    fixture_gp104_wpr_words[4]=0x00fffe00;
+    fixture_gp104_wpr_words[5]=0;
+   }else{
+    fixture_gp104_pmu_mb0=0xdead0002u;
+   }
    return 0;
   }
  }

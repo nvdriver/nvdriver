@@ -119,15 +119,18 @@ const FW_PATHS: [&[u8]; FW_COUNT] = [
 type SlotArray = [Option<OwnedFirmware>; FW_COUNT];
 
 /// Heap-backed Stage 1 GP106 firmware handles (`Storage` avoids moving `[Option<OwnedFirmware>; 14]`
-/// across the kernel stack).
+/// across the kernel stack), preserving the exact acquisition error of `FW_ACR_UNLOAD` so recovery
+/// distinguishes genuine absence (`-ENOENT`) from I/O or loader failures.
 pub(crate) struct Gp106Stage1Firmware {
     storage: Storage,
+    unload_err: i32,
 }
 
 impl Gp106Stage1Firmware {
-    fn empty() -> Option<Self> {
-        let storage =
-            Storage::zeroed(mem::size_of::<SlotArray>()).filter(|s| s.aligned_for::<SlotArray>())?;
+    fn empty() -> Result<Self, i32> {
+        let storage = Storage::zeroed(mem::size_of::<SlotArray>())
+            .filter(|s| s.aligned_for::<SlotArray>())
+            .ok_or(-12)?;
         let ptr = storage.pointer.cast::<SlotArray>().as_ptr();
         // SAFETY: `storage` is exclusively owned, aligned, and sized for `SlotArray`; initialize
         // every slot to `None` before creating `Self` so `Drop` always sees valid `Option`s.
@@ -136,27 +139,43 @@ impl Gp106Stage1Firmware {
                 ptr::write(ptr.cast::<Option<OwnedFirmware>>().add(i), None);
             }
         }
-        Some(Self { storage })
+        Ok(Self {
+            storage,
+            unload_err: -2,
+        })
     }
 
     /// Request the required GP106 GR firmware files plus optional NVDEC/ACR/SEC2 files
     /// in sleepable process context before taking the BAR0 register lock.
     ///
+    /// Returns `Err(-12)` if the heap slot array cannot be allocated so recovery does not
+    /// misclassify allocation failure as an absent standalone unloader.
+    ///
     /// # Safety
     /// `pci` must be the live adapter token of the calling owner, and the caller must be
     /// in sleepable process context without spinlocks held.
     #[inline(never)]
-    pub(crate) unsafe fn request(pci: *mut c_void) -> Option<Self> {
+    pub(crate) unsafe fn request(pci: *mut c_void) -> Result<Self, i32> {
         let mut fw = Self::empty()?;
-        let mut loaded_any = false;
         for (idx_slot, path) in FW_PATHS.iter().enumerate() {
             // SAFETY: caller upholds `OwnedFirmware::request_cstr` preconditions and `path` is NUL-terminated.
-            if let Ok(owned) = unsafe { OwnedFirmware::request_cstr(pci, path) } {
-                fw.slots_mut()[idx_slot] = Some(owned);
-                loaded_any = true;
+            match unsafe { OwnedFirmware::request_cstr(pci, path) } {
+                Ok(owned) => {
+                    fw.slots_mut()[idx_slot] = Some(owned);
+                    if idx_slot == FW_ACR_UNLOAD {
+                        fw.unload_err = 0;
+                    }
+                }
+                Err(err) if idx_slot == FW_ACR_UNLOAD => {
+                    fw.unload_err = match err {
+                        crate::firmware_pack::RequestError::Loader(code) => code,
+                        crate::firmware_pack::RequestError::NoData => -5,
+                    };
+                }
+                Err(_) => {}
             }
         }
-        loaded_any.then_some(fw)
+        Ok(fw)
     }
 
     /// True when all required GP106 GR Falcon boot images (`FECS`/`GPCCS`) were loaded.
@@ -168,6 +187,12 @@ impl Gp106Stage1Firmware {
     #[cfg(test)]
     pub(crate) fn empty_for_test() -> Self {
         Self::empty().expect("test firmware storage")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_unload_err_for_test(mut self, err: i32) -> Self {
+        self.unload_err = err;
+        self
     }
 
     fn slots(&self) -> &SlotArray {
@@ -744,8 +769,21 @@ fn assemble_gr_ls_image(
     ))
 }
 
-/// Validates HS IMEM/DMEM transfer offsets, sizes, and alignments against `img_len`
-/// before any destructive Falcon reset or hardware mutation.
+/// Virtual `BOOTVEC` entry address for an HS Falcon layout: matches the virtual
+/// IMEM tag loaded for the non-secure OS trampoline (`l[0]`), or the secure code
+/// segment (`l[5]`) for secure-only images with `l[1] == 0`.
+#[inline]
+const fn hs_bootvec(layout: hs::Layout) -> u32 {
+    if layout.0[1] != 0 {
+        layout.0[0]
+    } else {
+        layout.0[5]
+    }
+}
+
+/// Validates HS IMEM/DMEM transfer offsets, sizes, physical placement, and virtual
+/// IMEM tag disjointness against `img_len` before any destructive Falcon reset or
+/// hardware mutation.
 fn validate_hs_layout_bounds(layout: hs::Layout, img_len: usize) -> Result<(), i32> {
     let l = layout.0;
     let imem_total = (l[1] as usize).checked_add(l[6] as usize).ok_or(-22)?;
@@ -768,8 +806,29 @@ fn validate_hs_layout_bounds(layout: hs::Layout, img_len: usize) -> Result<(), i
             return Err(-22);
         }
     }
-    if l[1] != 0 && align256(l[1] as usize).is_none() {
-        return Err(-22);
+    let os_aligned = if l[1] != 0 {
+        align256(l[1] as usize).ok_or(-22)?
+    } else {
+        0
+    };
+    let sec_aligned = if l[6] != 0 {
+        align256(l[6] as usize).ok_or(-22)?
+    } else {
+        0
+    };
+    os_aligned.checked_add(sec_aligned).ok_or(-22)?;
+    if l[1] != 0 {
+        l[0].checked_add(os_aligned).ok_or(-22)?;
+    }
+    if l[6] != 0 {
+        l[5].checked_add(sec_aligned).ok_or(-22)?;
+    }
+    if l[1] != 0 && l[6] != 0 {
+        let os_end = l[0] + os_aligned;
+        let sec_end = l[5] + sec_aligned;
+        if l[0] < sec_end && l[5] < os_end {
+            return Err(-22);
+        }
     }
     Ok(())
 }
@@ -843,12 +902,13 @@ fn load_falcon_imem_io<R: RegisterIo>(
     if len == 0 {
         return Ok(());
     }
-    if (dst_off & 0xff) != 0 || (len & 3) != 0 {
+    if (dst_off & 0xff) != 0 || (src_off & 0xff) != 0 || (len & 3) != 0 {
         return Err(-22);
     }
     let end = src_off.checked_add(len).ok_or(-22)?;
     let slice = img.get(src_off..end).ok_or(-22)?;
     let dst_u32 = u32::try_from(dst_off).map_err(|_| -22)?;
+    let tag_u32 = u32::try_from(src_off).map_err(|_| -22)?;
     let len_u32 = u32::try_from(len).map_err(|_| -22)?;
     let mut rel = RelativeIo { inner: io, base };
     falcon_imem::load(
@@ -858,7 +918,7 @@ fn load_falcon_imem_io<R: RegisterIo>(
             destination: dst_u32,
             bytes: len_u32,
             secure: u32::from(sec),
-            tag: dst_u32,
+            tag: tag_u32,
             port: 0,
         },
         u32::MAX,
@@ -868,6 +928,30 @@ fn load_falcon_imem_io<R: RegisterIo>(
         falcon_imem::Error::Transport { .. } => -5,
         _ => -22,
     })
+}
+
+/// Shared stock `_nv028570rm` IMEM/DMEM segment loader across NVDEC VPR scrubber,
+/// PMU ACR unload, and SEC2 HS ACR: places non-secure OS code at physical IMEM `0`
+/// (virtual tag `l[0]`), secure code at physical IMEM `align256(l[1])` (virtual tag
+/// `l[5]`), and DMEM at offset `0`.
+#[inline(never)]
+fn load_hs_falcon_segments_io<R: RegisterIo>(
+    io: &mut R,
+    base: u32,
+    img_bytes: &[u8],
+    layout: hs::Layout,
+) -> Result<(), i32> {
+    validate_hs_layout_bounds(layout, img_bytes.len())?;
+    let l = layout.0;
+    let sec_dst = if l[1] != 0 {
+        align256(l[1] as usize).ok_or(-22)? as usize
+    } else {
+        0
+    };
+    load_falcon_imem_io(io, base, img_bytes, 0, l[0] as usize, l[1] as usize, false)?;
+    load_falcon_imem_io(io, base, img_bytes, sec_dst, l[5] as usize, l[6] as usize, true)?;
+    load_falcon_dmem_io(io, base, img_bytes, l[2] as usize, l[3] as usize)?;
+    Ok(())
 }
 
 #[inline(never)]
@@ -1045,28 +1129,27 @@ fn reset_falcon_engctl(
 }
 
 /// Shared layout-driven HS IMEM/DMEM load and Falcon launch for PMU ACR unload and SEC2 HS ACR.
-/// (NVDEC VPR scrubber uses `dst=0`/`sec_dst=align256(os_code_sz)` and `CPUCTL_ALIAS`, per stock parity.)
+/// Invokes `after_start` strictly after `STARTCPU` (`base + 0x100 = 0x2`) succeeds so
+/// pre-launch transfer or `STARTCPU` write errors never latch post-start ownership/recovery
+/// obligations (`nv_rs_pci_write32` returns errors only before issuing `writel`).
 #[inline(never)]
 fn load_and_start_hs_falcon(
     guard: &mut LockedGpuRegisters,
     base: u32,
     img_bytes: &[u8],
     layout: hs::Layout,
-    before_start: impl FnOnce(&mut LockedGpuRegisters),
+    after_start: impl FnOnce(&mut LockedGpuRegisters),
 ) -> Result<(), i32> {
-    let l = layout.0;
     {
         let mut io = LockedIo { guard };
-        load_falcon_imem_io(&mut io, base, img_bytes, l[0] as usize, l[0] as usize, l[1] as usize, false)?;
-        load_falcon_imem_io(&mut io, base, img_bytes, l[5] as usize, l[5] as usize, l[6] as usize, true)?;
-        load_falcon_dmem_io(&mut io, base, img_bytes, l[2] as usize, l[3] as usize)?;
+        load_hs_falcon_segments_io(&mut io, base, img_bytes, layout)?;
     }
     guard.write(base + 0x4, u32::MAX)?;
     guard.write(base + 0x40, ACR_SENTINEL_MB0)?;
     guard.write(base + 0x44, 0)?;
-    guard.write(base + 0x104, 0)?;
-    before_start(guard);
+    guard.write(base + 0x104, hs_bootvec(layout))?;
     guard.write(base + 0x100, 0x2)?;
+    after_start(guard);
     Ok(())
 }
 
@@ -1435,13 +1518,7 @@ fn run_nvdec_vpr_scrubber(
     layout: hs::Layout,
 ) -> Result<(), i32> {
     let notes = Notes(guard.pci_token());
-    let l = layout.0;
-    let os_code_off = l[0] as usize;
-    let os_code_sz = l[1] as usize;
-    let os_data_off = l[2] as usize;
-    let os_data_sz = l[3] as usize;
-    let app_code_off = l[5] as usize;
-    let app_code_sz = l[6] as usize;
+    validate_hs_layout_bounds(layout, img_bytes.len())?;
 
     // Reset NVDEC through PMC_ENABLE bit 15 (`_nv028467rm` / `gp102_flcn_reset_eng`).
     {
@@ -1467,29 +1544,26 @@ fn run_nvdec_vpr_scrubber(
         guard.write(NVDEC_BASE + 0x600 + i * 4, 0x4)?;
     }
 
-    let sec_dst = align256(os_code_sz).ok_or(-22)? as usize;
     {
         let mut io = LockedIo { guard };
-        load_falcon_imem_io(&mut io, NVDEC_BASE, img_bytes, 0, os_code_off, os_code_sz, false)?;
-        load_falcon_imem_io(&mut io, NVDEC_BASE, img_bytes, sec_dst, app_code_off, app_code_sz, true)?;
-        load_falcon_dmem_io(&mut io, NVDEC_BASE, img_bytes, os_data_off, os_data_sz)?;
+        load_hs_falcon_segments_io(&mut io, NVDEC_BASE, img_bytes, layout)?;
     }
 
     guard.write(NVDEC_BASE + 0x40, ACR_SENTINEL_MB0)?;
     guard.write(NVDEC_BASE + 0x44, 0)?;
-    guard.write(NVDEC_BASE + 0x104, 0)?;
+    guard.write(NVDEC_BASE + 0x104, hs_bootvec(layout))?;
     let pre_ctl = read_checked_u32_guard(guard, NVDEC_BASE + 0x100)?;
-    // Persist unresolved NVDEC state before starting the HS scrubber so any start/poll
+    if (pre_ctl & 0x40) != 0 {
+        guard.write(NVDEC_BASE + 0x130, 0x2)?;
+    } else {
+        guard.write(NVDEC_BASE + 0x100, 0x2)?;
+    }
+    // Persist unresolved NVDEC state strictly after `STARTCPU` succeeds so any poll
     // error, timeout, or failed HS exit requires confirmed NVDEC quiescence on the next open.
     {
         let mut rec = guard.gp104_pmu_i2c_recovery();
         rec.set_stage1_nvdec_unresolved(true);
         guard.set_gp104_pmu_i2c_recovery(rec);
-    }
-    if (pre_ctl & 0x40) != 0 {
-        guard.write(NVDEC_BASE + 0x130, 0x2)?;
-    } else {
-        guard.write(NVDEC_BASE + 0x100, 0x2)?;
     }
 
     let (elapsed_10us, cpuctl, irqstat, halted) = {
@@ -1608,11 +1682,12 @@ fn run_pmu_hs_acr_unload(
         return Ok(());
     }
 
+    validate_hs_layout_bounds(layout, img_bytes.len())?;
     reset_falcon_engctl(guard, PMU_BASE, 10)?;
     guard.write(PMU_BASE + 0x10c, 0)?;
-    // Track standalone PMU execution immediately before the `STARTCPU` write (after
-    // IMEM/DMEM transfer succeeds) so pre-launch transfer failures never latch
-    // `pmu_unresolved`, while any failure once started retains it until confirmed.
+    // Track standalone PMU execution strictly after `STARTCPU` succeeds so pre-launch
+    // transfer or `STARTCPU` write errors never latch `pmu_unresolved`, while any
+    // post-launch failure retains it until halt + HS exit are confirmed.
     load_and_start_hs_falcon(guard, PMU_BASE, img_bytes, layout, |g| {
         let mut rec = g.gp104_pmu_i2c_recovery();
         rec.set_pmu_unresolved(true);
@@ -1733,6 +1808,7 @@ fn run_sec2_hs_acr(
     has_pmu: bool,
 ) -> Result<Stage1Result, Stage1Error> {
     let notes = Notes(guard.pci_token());
+    validate_hs_layout_bounds(layout, img_bytes.len()).map_err(Stage1Error::stopped)?;
     if use_580_acr {
         // Scrub cold-boot Devinit state off PMU before SEC2 HS ACR loads PMU LS.
         reset_falcon_engctl(guard, PMU_BASE, 10).map_err(Stage1Error::stopped)?;
@@ -1762,25 +1838,17 @@ fn run_sec2_hs_acr(
         guard.write(SEC2_EMEMD0, 0).map_err(Stage1Error::stopped)?;
     }
 
-    // Record WPR1 ownership and unconfirmed SEC2 execution immediately before the
-    // `STARTCPU` write (after IMEM/DMEM/mailbox/BOOTVEC transfers succeed) so a
-    // pre-launch transfer error never fabricates `wpr_owned = true`, while any
-    // failure once `STARTCPU` is issued retains both obligations until confirmed.
-    let mut started = false;
+    // Record WPR1 ownership and unconfirmed SEC2 execution strictly after
+    // `STARTCPU` succeeds so pre-launch transfer or `STARTCPU` write errors
+    // never fabricate `wpr_owned = true`, while any post-launch failure retains
+    // both obligations until confirmed.
     load_and_start_hs_falcon(guard, SEC2_BASE, img_bytes, layout, |g| {
         let mut rec = g.gp104_pmu_i2c_recovery();
         rec.set_wpr_obligation(true);
         rec.set_stage1_sec2_unresolved(true);
         g.set_gp104_pmu_i2c_recovery(rec);
-        started = true;
     })
-    .map_err(|errno| {
-        if started {
-            Stage1Error::unconfirmed_sec2(errno)
-        } else {
-            Stage1Error::stopped(errno)
-        }
-    })?;
+    .map_err(Stage1Error::stopped)?;
 
     let (elapsed_us, cpuctl, irqstat, halted) = {
         let mut io = LockedIo { guard };
@@ -2303,9 +2371,18 @@ pub(crate) fn reconcile_stage1_sec2_under_guard(
     Ok(())
 }
 
+/// Confirms PMU has exited HS mode (`SCTL.HSMODE == 0` and not a PRI fault)
+/// before `reconcile_non_wpr_under_guard` clears a pending `pmu_unresolved` flag.
+pub(crate) fn verify_pmu_exited_hs_under_guard(
+    guard: &mut LockedGpuRegisters,
+) -> Result<(), i32> {
+    verify_falcon_exited_hs(guard.read(PMU_BASE + 0x240)).map(|_| ())
+}
+
 /// Unloads WPR1 under an already-held register guard using `nvidia/gp106/acr/ucode_unload.bin`.
-/// Returns `Ok(true)` when WPR1 is confirmed unlocked, `Ok(false)` when `ucode_unload.bin` is
-/// absent (caller may fall back to the 580 runtime pack), or `Err(...)` on hardware/image failure.
+/// Returns `Ok(true)` when WPR1 is confirmed unlocked, `Ok(false)` ONLY when `ucode_unload.bin`
+/// is genuinely absent (`-ENOENT`, allowing packed fallback), or `Err(...)` on acquisition,
+/// hardware, or image failure.
 #[inline(never)]
 pub(crate) fn unload_wpr1_with_fw(
     guard: &mut LockedGpuRegisters,
@@ -2323,7 +2400,11 @@ pub(crate) fn unload_wpr1_with_fw(
         return Ok(true);
     }
     let Some(blob) = fw.bytes(FW_ACR_UNLOAD) else {
-        return Ok(false);
+        return if fw.unload_err == -2 {
+            Ok(false)
+        } else {
+            Err(fw.unload_err)
+        };
     };
     let fuse_word = read_checked_fuse_word(guard)?;
     let debug_mode = (fuse_word >> 20) & 1 != 0;
@@ -2366,7 +2447,7 @@ fn retain_wpr1_obligation(lease: &GpuLease) {
 #[inline(never)]
 pub(crate) fn retire_stage1_wpr1(
     lease: &GpuLease,
-    gp106_fw: Option<&Gp106Stage1Firmware>,
+    gp106_fw: Option<&Result<Gp106Stage1Firmware, i32>>,
     gp104_runtime_fw: Option<&Result<LoadedPack, crate::firmware_pack::Error>>,
     allow_hw_unload: bool,
 ) -> Result<(), i32> {
@@ -2425,8 +2506,11 @@ pub(crate) fn retire_stage1_wpr1(
     };
     let standalone_res = if already_unlocked {
         Ok(true)
-    } else if let Some(fw) = gp106_fw {
-        unload_wpr1_with_fw(&mut guard, fw)
+    } else if let Some(fw_res) = gp106_fw {
+        match fw_res {
+            Ok(fw) => unload_wpr1_with_fw(&mut guard, fw),
+            Err(err) => Err(*err),
+        }
     } else {
         Ok(false)
     };
@@ -2445,13 +2529,14 @@ pub(crate) fn retire_stage1_wpr1(
         }
         Ok(false) => {}
         Err(err) => {
-            // Propagate hardware/read/image errors from `unload_wpr1_with_fw` instead of
-            // falling through to the packed unload path.
+            // Propagate hardware/read/image/acquisition errors from `unload_wpr1_with_fw`
+            // instead of falling through to the packed unload path.
             retain_wpr1_under_guard(&mut guard, false);
             drop(guard);
             return Err(err);
         }
     }
+    let sec2_root = guard.gp104_pmu_i2c_recovery().sec2_root;
     let fuse_word = match read_checked_fuse_word(&mut guard) {
         Ok(word) => word,
         Err(err) => {
@@ -2464,7 +2549,12 @@ pub(crate) fn retire_stage1_wpr1(
     let mut unloaded = false;
     if let Some(Ok(loaded)) = gp104_runtime_fw {
         if let Ok(pack) = loaded.pack() {
-            unloaded = crate::gp104_pmu_i2c::unload_owned_wpr1_with_pack(lease, &pack, fuse_word);
+            unloaded = crate::gp104_pmu_i2c::unload_owned_wpr1_with_pack(
+                lease,
+                sec2_root,
+                &pack,
+                fuse_word,
+            );
         }
     }
     if unloaded {
@@ -2688,7 +2778,7 @@ pub(crate) mod tests {
             io.writes,
             std::vec![
                 (SEC2_BASE + 0x180, (1 << 28) | 0x100 | 0x0100_0000),
-                (SEC2_BASE + 0x188, 1),
+                (SEC2_BASE + 0x188, 0),
                 (SEC2_BASE + 0x184, 0x4433_2211),
                 (SEC2_BASE + 0x184, 0x8877_6655),
             ]
@@ -3703,32 +3793,14 @@ pub(crate) mod tests {
         let pmu_img = [0x33u8; 512];
         let sec2_img = [0x44u8; 512];
 
-        let payloads: &[(u32, &[u8])] = &[
-            (gp106_wpr::PMU_SIGNATURE, &pmu_sig),
-            (gp106_wpr::PMU_LOADER, &pmu_desc),
-            (gp106_wpr::PMU_IMAGE, &pmu_img),
-            (gp106_wpr::SEC2_SIGNATURE, &sec2_sig),
-            (gp106_wpr::SEC2_LOADER, &sec2_desc),
-            (gp106_wpr::SEC2_IMAGE, &sec2_img),
-        ];
-        let prefix = 48usize;
-        let rec_sz = 64usize;
-        let mut cursor = prefix + rec_sz * payloads.len();
-        let total_len: usize = cursor + payloads.iter().map(|(_, p)| p.len()).sum::<usize>();
-        let mut pack_buf = std::vec![0u8; total_len];
-        pack_buf[0..8].copy_from_slice(&nv_rs_core::gpu::firmware_pack::MAGIC);
-        pack_buf[8..12].copy_from_slice(&nv_rs_core::gpu::firmware_pack::VERSION.to_le_bytes());
-        pack_buf[12..16].copy_from_slice(&(payloads.len() as u32).to_le_bytes());
-        for (i, &(desc, data)) in payloads.iter().enumerate() {
-            let base = prefix + i * rec_sz;
-            let len = data.len() as u32;
-            pack_buf[base..base + 4].copy_from_slice(&desc.to_le_bytes());
-            pack_buf[base + 12..base + 16].copy_from_slice(&len.to_le_bytes());
-            pack_buf[base + 16..base + 20].copy_from_slice(&len.to_le_bytes());
-            pack_buf[base + 24..base + 28].copy_from_slice(&(cursor as u32).to_le_bytes());
-            pack_buf[cursor..cursor + data.len()].copy_from_slice(data);
-            cursor += data.len();
-        }
+        let pack_buf = make_test_pack_with_payloads(&[
+            (gp106_wpr::PMU_SIGNATURE, 0, 0, &pmu_sig),
+            (gp106_wpr::PMU_LOADER, 0, 0, &pmu_desc),
+            (gp106_wpr::PMU_IMAGE, 0, 0, &pmu_img),
+            (gp106_wpr::SEC2_SIGNATURE, 0, 0, &sec2_sig),
+            (gp106_wpr::SEC2_LOADER, 0, 0, &sec2_desc),
+            (gp106_wpr::SEC2_IMAGE, 0, 0, &sec2_img),
+        ]);
 
         let runtime_pack = Pack::parse(&pack_buf).unwrap();
         let acr_bytes = make_test_pack(&[
@@ -3789,5 +3861,73 @@ pub(crate) mod tests {
         let clients = unsafe { clients_uninit.assume_init_ref() };
         assert!(clients.pmu_sig.is_some());
         assert_eq!(clients.sec2_sig.falcon_id(), wpr_blob::FALCON_SEC2);
+    }
+
+    #[test]
+    fn hs_loader_nonzero_offsets_program_matching_tags_and_bootvec() {
+        // Nonzero OS offset (`l[0] = 0x100`, `l[1] = 0x100`) with non-contiguous
+        // secure code (`l[5] = 0x400`, `l[6] = 0x100`): physical IMEM destinations
+        // are `0` and `0x100` (`align256(l[1])`), virtual `IMEMT` tags are `1` and `4`,
+        // and `hs_bootvec` selects `0x100` (matching the NS entry tag, not hardcoded `0`).
+        let mut img = std::vec![0u8; 0x600];
+        img[0x100..0x104].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        img[0x400..0x404].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+        img[0x200..0x204].copy_from_slice(&0x99aa_bbccu32.to_le_bytes());
+        let layout = hs::Layout([0x100, 0x100, 0x200, 0x100, 0, 0x400, 0x100, 0, 0]);
+        assert_eq!(hs_bootvec(layout), 0x100);
+        let mut io = MockIo::new(&[]);
+        assert_eq!(
+            load_hs_falcon_segments_io(&mut io, SEC2_BASE, &img, layout),
+            Ok(())
+        );
+        let imemc: Vec<u32> = io
+            .writes
+            .iter()
+            .filter(|&&(r, _)| r == SEC2_BASE + 0x180)
+            .map(|&(_, v)| v)
+            .collect();
+        let imemt: Vec<u32> = io
+            .writes
+            .iter()
+            .filter(|&&(r, _)| r == SEC2_BASE + 0x188)
+            .map(|&(_, v)| v)
+            .collect();
+        // NS: dst=0, secure=0, auto-inc (0x0100_0000); SEC: dst=0x100, secure=1 (0x1100_0100).
+        assert_eq!(imemc, std::vec![0x0100_0000, 0x1100_0100]);
+        assert_eq!(imemt, std::vec![1, 4]);
+
+        // Secure-only image (`l[1] == 0`, `l[5] = 0x200`, `l[6] = 0x100`):
+        // loads secure code at physical IMEM `0` with virtual tag `2` and `BOOTVEC = 0x200`.
+        let sec_only = hs::Layout([0, 0, 0x100, 0x100, 0, 0x200, 0x100, 0, 0]);
+        assert_eq!(hs_bootvec(sec_only), 0x200);
+        let mut sec_io = MockIo::new(&[]);
+        assert_eq!(
+            load_hs_falcon_segments_io(&mut sec_io, PMU_BASE, &img, sec_only),
+            Ok(())
+        );
+        let sec_imemc: Vec<u32> = sec_io
+            .writes
+            .iter()
+            .filter(|&&(r, _)| r == PMU_BASE + 0x180)
+            .map(|&(_, v)| v)
+            .collect();
+        let sec_imemt: Vec<u32> = sec_io
+            .writes
+            .iter()
+            .filter(|&&(r, _)| r == PMU_BASE + 0x188)
+            .map(|&(_, v)| v)
+            .collect();
+        assert_eq!(sec_imemc, std::vec![0x1100_0000]);
+        assert_eq!(sec_imemt, std::vec![2]);
+
+        // Overlapping virtual IMEM tag ranges (`[0x100, 0x300)` vs `[0x200, 0x300)`)
+        // must be rejected with `-EINVAL` before issuing any register writes.
+        let overlap = hs::Layout([0x100, 0x200, 0x300, 0x100, 0, 0x200, 0x100, 0, 0]);
+        let mut bad_io = MockIo::new(&[]);
+        assert_eq!(
+            load_hs_falcon_segments_io(&mut bad_io, SEC2_BASE, &img, overlap),
+            Err(-22)
+        );
+        assert!(bad_io.writes.is_empty());
     }
 }

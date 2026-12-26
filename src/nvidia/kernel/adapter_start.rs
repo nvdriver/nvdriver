@@ -3081,7 +3081,7 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
     let gp106_stage1_fw =
         if (runtime || lease.has_gp104_recovery_or_waiting()) && profile.id == ChipId::Gp106 {
             // SAFETY: called in sleepable first-open context with no register lock held and a valid `pci` token.
-            unsafe { crate::gp106_acr_boot::Gp106Stage1Firmware::request(pci) }
+            Some(unsafe { crate::gp106_acr_boot::Gp106Stage1Firmware::request(pci) })
         } else {
             None
         };
@@ -3345,7 +3345,7 @@ pub(crate) fn boot_maxwell_pascal_pre_gsp_inner(
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 let ran_gp106_stage1 = if runtime && profile.id == ChipId::Gp106 {
-                    if let (Some(fw), Some(vram)) = (gp106_stage1_fw.as_ref(), vram_bytes) {
+                    if let (Some(Ok(fw)), Some(vram)) = (gp106_stage1_fw.as_ref(), vram_bytes) {
                         match crate::gp106_acr_boot::run_stage1_acr(
                             &mut guard,
                             &legacy_fw,
