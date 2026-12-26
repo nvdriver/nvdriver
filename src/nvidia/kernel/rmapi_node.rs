@@ -13985,6 +13985,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_prepare(
 /// `top` and `params` are readable for their lengths; output pointers are writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
+    escape: u32,
     top: *const u8,
     top_length: usize,
     params: *const u8,
@@ -14012,12 +14013,12 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
         } else {
             slice::from_raw_parts(params, params_length)
         };
-        match Node::nested_plan(top_slice, params_slice) {
+        match Node::nested_plan_for(escape, top_slice, params_slice) {
             Some(plan) => {
                 ptr::write(input, plan.input);
                 ptr::write(output, plan.output);
                 ptr::write(length, plan.len);
-                1
+                if Node::nested_zero_in(top_slice) { 2 } else { 1 }
             }
             None => 0,
         }
@@ -15470,7 +15471,7 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         } else {
             &mut []
         };
-        let nested = match Node::nested_plan(top, params) {
+        let nested = match Node::nested_plan_for(escape, top, params) {
             Some(plan) if plan.input != 0 && plan.len != 0 => {
                 slice::from_raw_parts_mut(plan.input as *mut u8, plan.len)
             }

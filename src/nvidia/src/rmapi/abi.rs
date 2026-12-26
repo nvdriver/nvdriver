@@ -156,9 +156,9 @@ pub fn gpu_info_max_list_size() -> usize {
     }
 }
 
-/// Longest list of 4-byte entries behind a pointer in a control's parameters: the parameter copy of
-/// stock (`_nv026822rm` -> `_nv054260rm`) takes at most 1 MiB.
-pub const EMBEDDED_WORDS_MAX: u32 = 0x10_0000 / 4;
+/// Most bytes behind a pointer in a control's parameters: the parameter copy of stock
+/// (`_nv026822rm` -> `_nv054260rm`) takes at most 1 MiB.
+pub const EMBEDDED_COPY_MAX: u32 = 0x10_0000;
 
 /// Whether that copy refuses the list with `INVALID_ARGUMENT` before the control runs: a count
 /// without a list, a list without a count, or a list that is too long.
@@ -168,9 +168,10 @@ pub const fn embedded_words_refused(count: u32, list: u64) -> bool {
 
 /// [`embedded_words_refused`] for a list of `entry_bytes`-byte entries. `rmapiParamsAcquire` refuses a size
 /// without a pointer, a pointer without a size, a size that wrapped (`count * entry_bytes` in 32 bits divided by
-/// `count` is not `entry_bytes`) and a size above 1 MiB; a count above `0x10_0000 / entry_bytes` covers the last two.
+/// `count` is not `entry_bytes`) and a size above 1 MiB; a count above [`EMBEDDED_COPY_MAX`] / `entry_bytes` covers
+/// the last two.
 pub const fn embedded_entries_refused(count: u32, list: u64, entry_bytes: u32) -> bool {
-    (count == 0) != (list == 0) || count > 0x10_0000 / entry_bytes
+    (count == 0) != (list == 0) || count > EMBEDDED_COPY_MAX / entry_bytes
 }
 
 /// Parameter-block size of `NV0073_CTRL_CMD_DP_GET_CAPS` (`0x0073_1369`) under `abi`:
