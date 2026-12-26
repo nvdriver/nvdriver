@@ -475,16 +475,19 @@ struct HeapWorkspace(NonNull<GspWorkspace>);
 
 const _: () = assert!(!mem::needs_drop::<GspWorkspace>());
 
+/// Allocates zeroed kernel storage suitable for a `T` via `nv_rs_clock_store_alloc`.
+fn alloc_zeroed<T>() -> Result<NonNull<T>, i32> {
+    // SAFETY: `nv_rs_clock_store_alloc` returns zeroed (`kvzalloc`), suitably
+    // aligned storage of at least `size_of::<T>()` bytes, or null on OOM.
+    let raw = unsafe { nv_rs_clock_store_alloc(mem::size_of::<T>()) }.cast::<T>();
+    NonNull::new(raw).ok_or(-12)
+}
+
 impl HeapWorkspace {
     fn allocate() -> Result<Self, i32> {
-        // SAFETY: `nv_rs_clock_store_alloc` returns zeroed (`kvzalloc`),
-        // suitably aligned storage for `GspWorkspace` or null.
-        let raw = unsafe { nv_rs_clock_store_alloc(mem::size_of::<GspWorkspace>()) }
-            .cast::<GspWorkspace>();
-        let Some(ptr) = NonNull::new(raw) else {
-            return Err(-12);
-        };
-        // SAFETY: `nv_rs_clock_store_alloc` zeroed all integer/array fields
+        let ptr = alloc_zeroed::<GspWorkspace>()?;
+        let raw = ptr.as_ptr();
+        // SAFETY: `alloc_zeroed` zeroed all integer/array fields
         // (`GspFwWprMeta`, byte/dword arrays, `PageRun`, `LegacyObjectTable`,
         // `GspCeScrubWorkspace`), for which all-zeroes is a valid state.
         // `Option<DmaBuffer>` uses `Backing::coherent: bool`'s niche so

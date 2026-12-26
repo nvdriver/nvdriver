@@ -726,16 +726,11 @@ const _: () = assert!(!mem::needs_drop::<Ga102BootWorkspace>());
 
 impl HeapGa102Workspace {
     fn allocate() -> Result<Self, i32> {
-        // SAFETY: `nv_rs_clock_store_alloc` returns zeroed (`kvzalloc`),
-        // suitably aligned storage for `Ga102BootWorkspace` or null.
-        let raw = unsafe { nv_rs_clock_store_alloc(mem::size_of::<Ga102BootWorkspace>()) }
-            .cast::<Ga102BootWorkspace>();
-        let Some(ptr) = NonNull::new(raw) else {
-            return Err(-12);
-        };
+        let ptr = super::alloc_zeroed::<Ga102BootWorkspace>()?;
+        let raw = ptr.as_ptr();
         // SAFETY: All integer/array fields (`GspFwWprMeta`, byte buffers,
         // `GspPciInfo`, `bl_img_len`, `libos_args_dma`, `boot_app_version`)
-        // are valid all-zero from `nv_rs_clock_store_alloc`. Explicitly write
+        // are valid all-zero from `alloc_zeroed`. Explicitly write
         // the `#[repr(Rust)]` `Option` fields via raw pointer writes before
         // forming `&mut`.
         unsafe {
@@ -815,16 +810,11 @@ impl HeapGa102Session {
         fw_radix3: Radix3Owned,
         ucodes_radix3: Option<Radix3Owned>,
     ) -> Result<Self, i32> {
-        // SAFETY: `nv_rs_clock_store_alloc` returns zeroed (`kvzalloc`),
-        // suitably aligned storage for `Ga102BootSession` or null.
-        let raw = unsafe { nv_rs_clock_store_alloc(mem::size_of::<Ga102BootSession>()) }
-            .cast::<Ga102BootSession>();
-        let Some(ptr) = NonNull::new(raw) else {
-            return Err(-12);
-        };
+        let ptr = super::alloc_zeroed::<Ga102BootSession>()?;
+        let raw = ptr.as_ptr();
         // SAFETY: `static_info` (`GspStaticInfo`) and `static_info_620`
         // (`R620GspStaticConfig`) consist solely of integer/array fields whose
-        // all-zero state from `nv_rs_clock_store_alloc` equals `empty()`. Every
+        // all-zero state from `alloc_zeroed` equals `empty()`. Every
         // remaining field — including enums, `SysmemGspQueue`, `SharedQueueOwned`,
         // `Option<Radix3Owned>`, `Option<DmaBuffer>`, and `Option<HsFalconExecParams>`
         // — is initialized via raw pointer writes without forming `&mut` over
@@ -4170,18 +4160,22 @@ mod tests {
         assert!(ws.booter_load_params.is_none());
         assert!(ws.bl_desc.is_none());
 
+        let mut queue_buf = [0u8; 64];
         let mut sess_heap = HeapGa102Session::allocate(
             ptr::null_mut(),
             7,
             ArchFamily::Ampere,
             GspAbiVersion::R620,
             GspFwRelease::V620_73_04,
-            SharedQueueOwned::empty(),
+            SharedQueueOwned::from_test_slice(&mut queue_buf),
             Radix3Owned {
                 handle: ptr::null_mut(),
                 lvl0_dma: 0x1000,
             },
-            None,
+            Some(Radix3Owned {
+                handle: ptr::null_mut(),
+                lvl0_dma: 0x2000,
+            }),
         )
         .unwrap();
         let s = sess_heap.as_mut();
@@ -4189,8 +4183,9 @@ mod tests {
         assert_eq!(s.family, ArchFamily::Ampere);
         assert_eq!(s.abi, GspAbiVersion::R620);
         assert_eq!(s.fw_release, GspFwRelease::V620_73_04);
+        assert_eq!(s.shared.total_bytes, queue_buf.len());
         assert_eq!(s.fw_radix3.as_ref().map(|r| r.lvl0_dma), Some(0x1000));
-        assert!(s.ucodes_radix3.is_none());
+        assert_eq!(s.ucodes_radix3.as_ref().map(|r| r.lvl0_dma), Some(0x2000));
         assert!(s.wpr_dma.is_none());
         assert!(s.rmargs_dma.is_none());
         assert!(s.libos_args_dma.is_none());
@@ -4213,5 +4208,11 @@ mod tests {
         assert!(s.booter_unload_dma.is_none());
         assert!(s.booter_unload_params.is_none());
         assert!(!s.has_static_info);
+        // Transfer out one `Option<Radix3Owned>` and leave `fw_radix3` + `shared`
+        // to be dropped in place when `sess_heap` drops.
+        let taken_ucodes = s.ucodes_radix3.take().unwrap();
+        assert_eq!(taken_ucodes.lvl0_dma, 0x2000);
+        drop(taken_ucodes);
+        drop(sess_heap);
     }
 }
