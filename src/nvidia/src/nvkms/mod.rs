@@ -527,7 +527,9 @@ impl SurfaceRegistry {
         if plane0_size == 0 || (plane0_offset & 1023) != 0 || plane0_offset >= plane0_size {
             return Err(EINVAL);
         }
-        if plane0_pitch == 0 || (layout == 1 && (plane0_pitch & 255) != 0) {
+        // R580 ValidatePlaneProperties checks byte coverage for pitch-linear
+        // surfaces. Scanout restrictions belong to the selected display channel.
+        if plane0_pitch == 0 {
             return Err(EINVAL);
         }
         // Validate pixel row fits byte pitch and complete plane extent fits plane0_size.
@@ -1931,6 +1933,22 @@ mod tests {
         assert_eq!(tbl.grab(0, 2, 9), Ok(()));
         tbl.release_all_for_file(2);
         assert!(!tbl.is_owner(0, 2, 9));
+    }
+
+    #[test]
+    fn register_pitch_linear_surface_checks_extent_without_scanout_alignment() {
+        let mut reg = SurfaceRegistry::new();
+        // 3440 pixels at four bytes each. The stride is 64-byte aligned but not 256.
+        let stride = 3440 * 4;
+        let size = 1024 + u64::from(stride) * 1440;
+        let mut register =
+            |pitch, bytes| reg.register(1, 10, 0, true, 3, 1024, pitch, bytes, 3440, 1440, 1, 4);
+        assert_eq!(register(0, size), Err(EINVAL));
+        assert_eq!(register(stride - 1, size), Err(EINVAL));
+        assert_eq!(register(stride, size - 1), Err(EINVAL));
+        assert_eq!(register(stride + 1, size), Err(EINVAL));
+        assert!(register(stride, size).is_ok());
+        assert!(register(stride + 1, size + 1440).is_ok());
     }
 
     #[test]
