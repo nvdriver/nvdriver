@@ -16001,22 +16001,25 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
                 self.gpus.pbl_status(entry.gpu_id)
             }
-            ctrl_ext7::CMD_SUBDEV_9040 if gpu.maxwell_pascal_chip().is_some() => {
-                // The domain and rate of `0x20809064`.
-                let (domain, scale) = if uses_2x_clock_domains(gpu) {
-                    (GP100_GPC2CLK, 2)
+            ctrl_ext7::CMD_SUBDEV_9040 | ctrl_ext6::CMD_PERF20_2096
+                if gpu.maxwell_pascal_chip().is_some() || (gpu.is_gv100() && gpu.is_physical()) =>
+            {
+                if method.id == ctrl_ext6::CMD_PERF20_2096 {
+                    match self.gpus.util_log(entry.gpu_id) {
+                        Some(log) => log.reply(params),
+                        None => status::INVALID_STATE,
+                    }
                 } else {
-                    (1, 1)
-                };
-                match self.gpus.clock_log(entry.gpu_id) {
-                    Some(log) => log.reply(domain, scale, params),
-                    None => status::INVALID_STATE,
-                }
-            }
-            ctrl_ext6::CMD_PERF20_2096 if gpu.maxwell_pascal_chip().is_some() => {
-                match self.gpus.util_log(entry.gpu_id) {
-                    Some(log) => log.reply(params),
-                    None => status::INVALID_STATE,
+                    // The domain and rate of 0x20809064.
+                    let (domain, scale) = if uses_2x_clock_domains(gpu) {
+                        (GP100_GPC2CLK, 2)
+                    } else {
+                        (1, 1)
+                    };
+                    match self.gpus.clock_log(entry.gpu_id) {
+                        Some(log) => log.reply(domain, scale, params),
+                        None => status::INVALID_STATE,
+                    }
                 }
             }
             CMD_NVLINK_GET_PLATFORM_INFO => {

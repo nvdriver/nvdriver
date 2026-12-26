@@ -2824,7 +2824,7 @@ a new entry starts at SD-26.
 
 ## VBIOS thermal channel admission
 
-### SD-168: the clock samples of Maxwell and Pascal are clocks that were read, not programmed
+### SD-168: the clock samples of Maxwell, Pascal and GV100 are clocks that were read
 
 - **Stock:** 580.178.04 adds a record to a ring of 100 for each clock change that it programs (`_nv021137rm`, called
   from `_nv050280rm`). `0x20809040` (`_nv057543rm`) returns the ring. A record has the PTIMER time, and flags and a
@@ -2836,7 +2836,7 @@ a new entry starts at SD-26.
   be missed, and the time is the time of the reading. The flags and the source are 0. There is no record if one of the
   two clocks cannot be read, so GP104 and GP108, whose memory clock nvdriver cannot read, have an empty log. The log
   starts empty at each activation. The graphics clock has the domain of `0x20809064`: plain on GM107, where stock's captures (Tesla M10, Quadro K1200) have the doubled one.
-  GV100 and GV11B keep `INVALID_STATE`; the telemetry still fills a log for GV100 that no control returns.
+  On GV100 the log uses the sampled GPC clock and the HBM session's memory clock. GV11B still returns `INVALID_STATE`.
 - **Why:** nvdriver does not program the clocks of Maxwell and Pascal, so there is no change to log. The samples are what
   the driver reads: on Maxwell the graphics clock of the PLL, on Pascal the graphics clock that is requested (`0x132a58`).
   The clock that a Pascal card runs at can be lower than the request.
@@ -2846,20 +2846,21 @@ a new entry starts at SD-26.
   `src/nvidia/kernel/rmapi_node.rs` (`update_live_telemetry`).
 - **Status:** open.
 
-### SD-254: the utilisation samples of Maxwell and Pascal are the driver's own readings, about five per second
+### SD-254: Maxwell, Pascal and GV100 report utilisation readings from the runtime worker
 
 - **Stock:** `0x20802096` returns a ring of 72 samples. A sample has a time in ns and, for each of FB, GR, NVENC, NVDEC,
   NVJPG and NVOFA, the share of time that the engine was busy, the scale of a vGPU and the process on it
   (`ctrl2080perf.h`, `ctrl2080gpumon.h`, public source). Observed on two Tesla P100 (580.178.04, 2026-12-25), one busy
   and one idle: one sample every 167 ms, shares in 1/100 %, `count` 0, the tracker as the byte offset of the oldest
   sample, scale 1 in every block. A busy engine has a process and process 0 in the vGPU, an idle one has -1 for both. A ring that is not full
-  was not observed. On GV100 the control gives `NOT_SUPPORTED`.
+  was not observed there. On started GV100s the same control returned samples through NVML on stock 580.178.04.
 - **nvdriver:** the live telemetry (`update_live_telemetry`) adds a sample about every 200 ms, with the PTIMER time and the
   shares that `0x2080a097` answers. The unit is 1/100 % as on stock, but the readings are whole percents: 42 % is 4200.
   Without a PMU sample the GR share is a running mean of "busy" and "not busy" at each tick, and the FB share is 0. A sample less than 1/71 of 10 seconds after the last one is left out. No
-  process is named, also for a busy engine (-1 for both), the other engines are 0, and `bufSize` of the request is not
+  process is named, also for a busy engine (-1 for both). GV100 uses the latest NVENC and NVDEC readings from its
+  existing one-second PMU counter sample. An unavailable engine reading is 0. The request's `bufSize` is not
   checked. The ring starts empty at each activation; until it is full, the tracker is at a zeroed sample, as
-  `ctrl2080perf.h` says, and `count` is 0 then too. GV100, GV11B and GPUs with GSP-RM keep their answer.
+  `ctrl2080perf.h` describes, and `count` is 0 then too. GV11B and GPUs with GSP-RM keep their answer.
 - **Why:** the readings exist, and the tools that ask for samples get the numbers of the plain query.
 - **Stock's likely reason:** guess: a sample per process needs the PMU's own sampling.
 - **Suspect it when:** the samples of one GPU show no process, no video engine, or a memory share of 0 under load.

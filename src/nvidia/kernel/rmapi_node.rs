@@ -7308,6 +7308,7 @@ pub(crate) unsafe fn update_live_telemetry(
         let mclk = (mclk_state == nv_rs_core::gpu::telemetry_validity::State::Valid)
             .then_some(f.live_mclk_khz);
         let (mem_pct, gpu_pct) = (f.live_mem_util_pct, f.live_gpu_util_pct);
+        let video_util = f.live_video_util;
         let now = nv_rs_core::rmapi::providers::tmr::time_ns(|reg| {
             let mut v = 0;
             (nv_rs_pci_read32(pci, u64::from(reg), &mut v) == 0).then_some(v)
@@ -7319,7 +7320,7 @@ pub(crate) unsafe fn update_live_telemetry(
             log.note(gpc_khz, mclk_khz, || now);
         }
         if let (Some(now), Some(log)) = (now, node.gpus.util_log_mut(gpu_id)) {
-            log.note(mem_pct, gpu_pct, now);
+            log.note(mem_pct, gpu_pct, video_util, now);
         }
         drop(node_guard);
         #[cfg(not(test))]
@@ -7405,6 +7406,7 @@ fn the_clock_log_takes_only_changed_clocks_that_were_read() {
 #[cfg(all(not(nv_rs_edu_guest), feature = "host"))]
 #[test]
 fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
+    use nv_rs_core::gpu::pmu_pmgr::{HwUtil, VideoUtil};
     use nv_rs_core::le::idx;
     unsafe extern "C" {
         fn fixture_pci_create() -> *mut core::ffi::c_void;
@@ -7460,6 +7462,29 @@ fn the_utilisation_log_takes_a_sample_of_each_tick_with_a_time() {
             let (fb, gr) = (idx::u32(&reply, at + 8), idx::u32(&reply, at + 136));
             assert_eq!((idx::u64(&reply, at), fb, gr), sample);
         }
+        let gv100 = add_test_gpu(node, 6, 0x1db5, 0x1400_00a1);
+        nv_rs_test_pci_gpu_id_set(gv100);
+        fixture_mmio_set(0x9400, 0x5000_0000);
+        fixture_mmio_set(0x13_2a58, (172 << 4) | 0xc);
+        let sample = HwUtil {
+            gpu_pct: 42,
+            mem_pct: 7,
+            video: VideoUtil { encoder: Some(9), decoder: Some(19) },
+        };
+        update_live_telemetry(pci, 850_000, Some(sample), None, None, true);
+        let log = (*node).gpus.util_log(gv100).unwrap();
+        assert_eq!(log.reply(&mut reply).0, 0);
+        assert_eq!(idx::u32(&reply, 12), 776);
+        assert_eq!(idx::u64(&reply, 16), 0x7_5000_0000);
+        let shares = std::array::from_fn(|i| idx::u32(&reply, 24 + i * 128));
+        assert_eq!(shares, [700, 4200, 900, 1900, 0, 0]);
+        let mut clocks = [0u8; 4808];
+        let log = (*node).gpus.clock_log(gv100).unwrap();
+        assert_eq!(log.reply(1, 1, &mut clocks).0, 0);
+        assert_eq!(idx::u64(&clocks, 8), 0x7_5000_0000);
+        assert_eq!(idx::u32(&clocks, 8 + 0x10), 1_290_000);
+        assert_eq!(idx::u32(&clocks, 8 + 0x24), 850_000);
+
         nv_rs_test_link_caps_arm(false);
         nv_rs_test_pci_gpu_id_set(u32::MAX);
         fixture_mmio_disable();

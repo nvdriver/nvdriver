@@ -19056,11 +19056,28 @@ fn clock_samples_answer_like_the_stock_captures() {
         );
         assert_eq!(ask(&[]), [0; 1201]);
     }
-    for boot0 in [0x1400_00a1, 0x15b0_00a2] {
-        let mut sub = Gp100Subdevice::with_chip(boot0, 0x15f8_10de);
-        let mut params = std::vec![0; 4808];
-        assert_eq!(sub.control(0x2080_9040, &mut params), 0x40, "{boot0:#x}");
+
+    // The 580.178.04 Quadro GV100 query capture reported 712 MHz idle and 1132 MHz
+    // under load. PROC_CLK returned unsigned MHz samples in both phases. Use
+    // synthetic times to exercise conversion from the undoubled clock record.
+    let mut gv100 = Gp100Subdevice::with_chip(0x1400_00a1, 0x1db5_10de);
+    let log = gv100.node.gpus.clock_log_mut(gv100.gpu_id).unwrap();
+    log.note(712_000, 850_000, || Some(1_000_000));
+    log.note(1_132_000, 850_000, || Some(201_000_000));
+    let mut reply = std::vec![0; 4808];
+    assert_eq!(gv100.control(0x2080_9040, &mut reply), status::OK.0);
+    assert_eq!(word(&reply, 4), 2 * 0x30);
+    for (record, mhz) in [712, 1132].into_iter().enumerate() {
+        let at = 8 + record * 0x30;
+        assert_eq!(
+            (word(&reply, at + 0xc), word(&reply, at + 0x10)),
+            (1, mhz * 1000)
+        );
+        assert_eq!(word(&reply, at + 0x24), 850_000);
     }
+
+    let mut gv11b = Gp100Subdevice::with_chip(0x15b0_00a2, 0x15f8_10de);
+    assert_eq!(gv11b.control(0x2080_9040, &mut std::vec![0; 4808]), 0x40);
 }
 
 /// The utilisation samples of Maxwell and Pascal, by the layout and the ring rules of `ctrl2080perf.h` and
@@ -19069,6 +19086,7 @@ fn clock_samples_answer_like_the_stock_captures() {
 /// `[0, 1, -1, -1]`. A ring that is not full was not observed there.
 #[test]
 fn utilisation_samples_come_from_the_log_of_the_live_telemetry() {
+    use crate::gpu::pmu_pmgr::VideoUtil;
     use crate::le::idx;
 
     const CMD: u32 = 0x2080_2096;
@@ -19077,6 +19095,7 @@ fn utilisation_samples_come_from_the_log_of_the_live_telemetry() {
         (0x1170_00a2, 0x1380_10de),
         (0x1300_00a1, 0x15f8_10de),
         (0x1320_00a1, 0x1b38_10de),
+        (0x1400_00a1, 0x1db5_10de),
     ] {
         let mut sub = Gp100Subdevice::with_chip(boot0, pci);
         let ask = |sub: &mut Gp100Subdevice| {
@@ -19087,9 +19106,17 @@ fn utilisation_samples_come_from_the_log_of_the_live_telemetry() {
             assert_eq!(head, [2, 55872, 0]);
             params
         };
+        let video = if boot0 == 0x1400_00a1 {
+            VideoUtil {
+                encoder: Some(9),
+                decoder: Some(19),
+            }
+        } else {
+            VideoUtil::default()
+        };
         let log = |sub: &mut Gp100Subdevice, fb, gr, time| {
             let log = sub.node.gpus.util_log_mut(sub.gpu_id).unwrap();
-            log.note(fb, gr, time);
+            log.note(fb, gr, video, time);
         };
         // nothing was read yet
         assert!(ask(&mut sub)[12..].iter().all(|&byte| byte == 0));
@@ -19103,7 +19130,9 @@ fn utilisation_samples_come_from_the_log_of_the_live_telemetry() {
             let sample = &params[16 + i * 776..][..776];
             assert_eq!(idx::u64(sample, 0), (i as u64 + 1) * TICK);
             for (engine, block) in sample[8..].chunks(128).enumerate() {
-                let share = [fb, gr, 0, 0, 0, 0][engine];
+                let enc = video.encoder.unwrap_or(0) * 100;
+                let dec = video.decoder.unwrap_or(0) * 100;
+                let share = [fb, gr, enc, dec, 0, 0][engine];
                 // share, vGPU scale, process and process in a vGPU, then its name and the kernel's pointer
                 let words = [0, 4, 8, 12].map(|at| word(block, at));
                 assert_eq!(words, [share, 1, u32::MAX, u32::MAX], "engine {engine}");
@@ -19127,12 +19156,9 @@ fn utilisation_samples_come_from_the_log_of_the_live_telemetry() {
         assert!(params[16 + 776..].iter().all(|&byte| byte == 0));
         assert_ne!(sub.control(CMD, &mut std::vec![0; 55880]), 0);
     }
-    // stock's answer on GV100, and that of a GPU with GSP-RM here
-    for (boot0, pci) in [(0x1400_00a1, 0x1db5_10de), (0x1720_00a1, 0x2204_10de)] {
-        let mut sub = Gp100Subdevice::with_chip(boot0, pci);
-        let rc = sub.control(CMD, &mut std::vec![0; 55888]);
-        assert_eq!(rc, 0x56, "{pci:#x}");
-    }
+    // A GPU using GSP-RM does not answer from this ring.
+    let mut gsp = Gp100Subdevice::with_chip(0x1720_00a1, 0x2204_10de);
+    assert_eq!(gsp.control(CMD, &mut std::vec![0; 55888]), 0x56);
 }
 
 /// Expected replies: stock 580.178.04 `_nv057612rm` executed offline on GM107, GP102 and GV100: status 0x56
