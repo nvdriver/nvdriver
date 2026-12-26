@@ -1785,6 +1785,7 @@ mod tests {
 
     struct MockGv100 {
         regs: BTreeMap<u32, u32>,
+        fail_read: Option<u32>,
     }
 
     impl MockGv100 {
@@ -1801,12 +1802,18 @@ mod tests {
                 regs.insert(base + NAFLL_OFF_DEBUG2, 0x0000_4a20);
                 regs.insert(base + NAFLL_OFF_SW_FREQ_REQ, 0x3020_04ac);
             }
-            Self { regs }
+            Self {
+                regs,
+                fail_read: None,
+            }
         }
     }
 
     impl RegisterIo for MockGv100 {
         fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+            if self.fail_read == Some(offset) {
+                return Err(NvStatus(0x40));
+            }
             Ok(*self.regs.get(&offset).unwrap_or(&0))
         }
         fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
@@ -3934,12 +3941,18 @@ mod tests {
     fn an_unlocked_or_unreadable_clock_stops_the_boost_before_any_write() {
         for base in NAFLLS {
             for (offset, word) in [
-                (NAFLL_OFF_CTRL, 0),
-                (NAFLL_OFF_CTRL, 0xbad0_0000 | NAFLL_LOCKED_MASK),
-                (NAFLL_OFF_SW_FREQ_REQ, 0xbad0_0001),
+                (NAFLL_OFF_CTRL, Some(0)),
+                (NAFLL_OFF_CTRL, Some(0xbad0_0000 | NAFLL_LOCKED_MASK)),
+                (NAFLL_OFF_SW_FREQ_REQ, Some(0xbad0_0001)),
+                (NAFLL_OFF_CTRL, None),
+                (NAFLL_OFF_SW_FREQ_REQ, None),
             ] {
                 let mut gpu = MockGv100::new(BOOT0_GV100);
-                gpu.regs.insert(base + offset, word);
+                if let Some(word) = word {
+                    gpu.regs.insert(base + offset, word);
+                } else {
+                    gpu.fail_read = Some(base + offset);
+                }
                 let before = gpu.regs.clone();
                 let mut gpu = Written(gpu, Vec::new(), 0);
                 assert_eq!(locked_ndivs(&mut gpu), Err(base), "{base:#x} + {offset:#x}");
