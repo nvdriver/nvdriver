@@ -1876,6 +1876,9 @@ pub(crate) fn retry(
     crate::ga10x::each_active(|g| {
         let e = &g.ev;
         if e.on.load(Ordering::Acquire) {
+            // The GPU is read before the swap and `on` checked again after it: a concurrent
+            // `stop` clears `on` and releases the slot, so a word taken then is not posted.
+            let gpu = e.gpu.load(Ordering::Acquire);
             let mut p = e.pending.swap(0, Ordering::AcqRel);
             if g.has_posted_events()
                 || g.ecc_ack_owed()
@@ -1886,8 +1889,13 @@ pub(crate) fn retry(
                 p |= 1 << SLOT_GSP;
             }
             if p != 0 {
-                post_now(e.gpu.load(Ordering::Relaxed), p);
-                e.posts.fetch_add(1, Ordering::Relaxed);
+                if e.on.load(Ordering::Acquire) {
+                    post_now(gpu, p);
+                    e.posts.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    // Paused (or stopping, which clears the table afterwards): keep the word.
+                    e.pending.fetch_or(p, Ordering::AcqRel);
+                }
             }
             let pm = e.take_pending_modeset();
             if (pm.vblank_heads != 0
@@ -1944,12 +1952,17 @@ pub(crate) fn retry(
         let (gpu, p) = {
             let e = unsafe { &*cell.get() };
             if e.on.load(Ordering::Acquire) {
-                let gpu = e.gpu.load(Ordering::Relaxed);
+                let gpu = e.gpu.load(Ordering::Acquire);
                 let p = e.pending.swap(0, Ordering::AcqRel);
-                if p != 0 {
+                if p != 0 && e.on.load(Ordering::Acquire) {
                     e.posts.fetch_add(1, Ordering::Relaxed);
+                    (gpu, p)
+                } else {
+                    if p != 0 {
+                        e.pending.fetch_or(p, Ordering::AcqRel);
+                    }
+                    (0, 0)
                 }
-                (gpu, p)
             } else {
                 (0, 0)
             }
@@ -1972,15 +1985,15 @@ pub(crate) fn retry(
     }
     for cell in GV100.0.iter() {
         let e = unsafe { &*cell.get() };
-        if e.pci.load(Ordering::Acquire).is_null() || !e.on.load(Ordering::Acquire) {
+        if e.pci.load(Ordering::Acquire).is_null() {
             continue;
         }
-        let p = e.pending.swap(0, Ordering::AcqRel);
-        if p != 0 {
-            post_now(e.gpu.load(Ordering::Acquire), p);
+        if let Some((gpu, p)) = crate::gp100_events::take_pending(&e.gpu, &e.on, &e.pending) {
+            post_now(gpu, p);
             e.posts.fetch_add(1, Ordering::Relaxed);
         }
     }
+    crate::gp100_events::retry(&mut post_now);
     modeset_n
 }
 
@@ -2853,5 +2866,32 @@ mod tests {
         });
         assert_eq!(accepted.into_inner(), CALLERS * ROUNDS);
         assert_eq!(exactly_one.into_inner(), ROUNDS);
+    }
+}
+
+#[cfg(test)]
+mod retry_race_tests {
+    use super::*;
+    use core::sync::atomic::AtomicU32;
+
+    #[test]
+    fn take_pending_posts_only_while_events_are_on() {
+        let gpu = AtomicU32::new(7);
+        let on = AtomicBool::new(true);
+        let pending = AtomicU32::new(0x3);
+        assert_eq!(
+            crate::gp100_events::take_pending(&gpu, &on, &pending),
+            Some((7, 0x3))
+        );
+        assert_eq!(pending.load(Ordering::Acquire), 0);
+        // Events off (a stop raced the swap): the word is not handed to post on GPU 0.
+        on.store(false, Ordering::Release);
+        pending.store(0x5, Ordering::Release);
+        assert_eq!(crate::gp100_events::take_pending(&gpu, &on, &pending), None);
+        assert_eq!(
+            pending.load(Ordering::Acquire),
+            0x5,
+            "an off path must not discard the word"
+        );
     }
 }

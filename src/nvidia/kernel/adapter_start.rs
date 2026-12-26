@@ -3482,6 +3482,11 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                 if let Some(what) = profile.id.no_compute_log() {
                     nv_rs_legacy_fw_log(pci, what.as_ptr(), -95);
                 }
+                if profile.id == ChipId::Gp100 {
+                    // GP100 runtime interrupts (`gp100_events`): take an MSI vector of the GPU's
+                    // own so non-stall engine interrupts become the RM events libcuda waits on.
+                    crate::gp100_events::start(pci);
+                }
                 loop {
                     match nv_rs_runtime_park_wait(pci) {
                         0 => break,
@@ -3579,6 +3584,9 @@ fn boot_maxwell_pascal_pre_gsp_inner(
                         }
                     }
                 }
+            }
+            if profile.id == ChipId::Gp100 {
+                crate::gp100_events::stop(pci);
             }
             let retired = crate::rmapi_node::deactivate_runtime(pci);
             // Only reset PGRAPH to unload the netlist Falcons after RMAPI confirms engines

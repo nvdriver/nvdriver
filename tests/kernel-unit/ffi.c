@@ -981,6 +981,7 @@ void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status,
     if (irq)
         *irq = 0;
 }
+UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_prepare, void *, unsigned int, unsigned int, const struct nv_rs_irq_ops *, void *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_close, void *)
@@ -1530,6 +1531,7 @@ static bool fixture_gp100_cold_post;
 void fixture_gp100_cold_post_set(bool value) { fixture_gp100_cold_post = value; }
 bool nv_rs_gp100_cold_post(void) { return fixture_gp100_cold_post; }
 u32 nv_rs_gp100_cold_fb(void) { return 0; }
+u32 nv_rs_gp100_events(void) { return 0; }
 bool nv_rs_uvm_pma_window_enabled(void) { return false; }
 int nv_rs_open_trace_enabled(void) { return 0; }
 u32 nv_rs_vram_limit_mb(void) { return 0; }

@@ -11063,6 +11063,18 @@ pub unsafe extern "C" fn nv_rs_rmapi_mmu_fault_text(
     }
 }
 
+/// Services pending PFIFO/PGRAPH interrupts on `gpu_id` under the RM API node lock, without
+/// the IRQ quiesce of `nv_rs_rmapi_service_interrupts_for_gpu`: the GP100 IRQ thread already
+/// owns the stall service (`gp100_events.rs`) and only needs the engine-side service.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
+    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+    engines.service_interrupts_for_gpu(gpu_id);
+}
+
 /// Services pending PFIFO/PGRAPH interrupts on `gpu_id` (used by the deferred PGRAPH RC
 /// worker to drain a polling-mode exception once ring capacity becomes available).
 /// Quiesces any bound live PCI IRQ handle before borrowing `LIVE_ENGINES` and rearms it
@@ -16540,6 +16552,9 @@ unsafe fn execute(
                             // client/object/class/param validation succeeded in `execute_full`,
                             // quiescing any live IRQ handle so polling never aliases the IRQ thread.
                             nv_rs_rmapi_service_interrupts_for_gpu(gid);
+                            // a GP100 GR stall bit left masked goes on again (report 34)
+                            #[cfg(not(nv_rs_edu_guest))]
+                            crate::gp100_events::kick_parked(gid);
                         } else if cmd == 0x2080_e61e {
                             if let Some(f) = (&mut *node).gpus.facts_mut(gid) {
                                 set_gpu_power_limit_request_mw(gid, f.power_limit_request_mw);
