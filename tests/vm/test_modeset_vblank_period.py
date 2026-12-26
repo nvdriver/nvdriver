@@ -44,6 +44,7 @@ static bool running;
 #define container_of(p, t, f) ((t *)((char *)(p) - offsetof(t, f)))
 #define EINVAL 22
 #define nv_rs_kms_wq 1
+#define kms_evo_vblank_poll_start(dev, hs) ((void)0) /* a Volta or later display */
 #define hrtimer_init(t, clock, mode) ((void)0)
 #define hrtimer_setup(t, fn, clock, mode) ((t)->function = (fn))
 #define hrtimer_cancel(t) ((t)->expires = 0)

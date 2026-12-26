@@ -72,6 +72,7 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
 
         funcs = "\n".join(
             [
+                extract_function(source, "static inline bool kms_is_evo("),
                 extract_function(source, "static bool kms_rm_free_done("),
                 extract_function(source, "static bool kms_rm_free_confirmed("),
                 extract_function(source, "static void kms_rm_free("),
@@ -80,6 +81,7 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_retain_mem_entry("),
                 extract_function(source, "static void kms_release_retained_mem_list("),
+                extract_function(source, "static void kms_unmap_mem_entry("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static bool kms_bind_fb_ctxdma("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_alloc_memory("),
@@ -216,10 +218,10 @@ struct nv_rs_kms_mem_entry {
     bool consumer_held;
 };
 static spinlock_t nv_rs_kms_disowned_lock;
-struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; };
+struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; u32 core_channel_class; u32 disp_class; };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
-    bool rm_open; bool rm_disp_ready; bool hw_channels_ready;
+    bool rm_open; bool rm_disp_ready; bool hw_channels_ready; bool has_physical_connectors;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
@@ -287,6 +289,7 @@ static void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) {
     kvfree(e->mem.pages);
     e->mem.pages = NULL;
 }
+#define pr_info_once(...) ((void)0)
 static void iounmap(void __iomem *p) { (void)p; }
 static void vunmap(void *p) { (void)p; }
 static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {

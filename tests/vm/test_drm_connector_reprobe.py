@@ -43,7 +43,7 @@ static int query(void *dev, struct nv_rs_kms_connector_info *out, u32 capacity, 
 }
 static const struct { __typeof__(&query) query_connectors; } nv_kms = { query };
 struct nv_rs_kms_device;
-static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *d, int *idx) { *idx = 0; return d->kms_dev; }
+static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *d, int *idx) { *idx = 0; return d ? d->kms_dev : NULL; }
 static void nv_rs_kms_exit(int idx) { (void)idx; }
 '''
 CASES = r'''

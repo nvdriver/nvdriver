@@ -35,6 +35,7 @@ typedef uint64_t u64;
 #define NV_RS_GEM_NVKMS 0
 #define NV_RS_GEM_DMABUF 1
 #define NV_RS_GEM_USERMEMORY 2
+#define nv_rs_evo_primary_atomic_check(plane, state) 0 /* a Volta or later display */
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 { u32 width, height, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };

@@ -2265,6 +2265,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
         source = MODESET_SOURCE.read_text(encoding="utf-8")
         funcs = "\n".join(
             [
+                extract_function(source, "static inline bool kms_is_evo("),
                 extract_function(source, "static bool kms_rm_free_done("),
                 extract_function(source, "static bool kms_rm_free_confirmed("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
@@ -2274,6 +2275,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static void kms_release_sysmem_pages("),
                 extract_function(source, "static void kms_release_sysmem_dma("),
                 extract_function(source, "static void kms_retain_mem_entry("),
+                extract_function(source, "static void kms_unmap_mem_entry("),
                 extract_function(source, "static void kms_free_memory_entry("),
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd_ex("),
@@ -2384,7 +2386,7 @@ static inline void iounmap(void *p) { (void)p; }
 static inline void vunmap(void *p) { (void)p; }
 static inline void put_page(struct page *p) { (void)p; }
 
-struct nv_rs_kms_gpu_caps { u32 window_channel_class; };
+struct nv_rs_kms_gpu_caps { u32 window_channel_class; u32 core_channel_class; u32 disp_class; };
 struct nv_rs_modeset_vram_alloc {
     u64 vram_offset; u64 bar1_phys; u64 size; u64 token;
     u8 pte_kind; u8 bar1_mappable; u8 pad[6];
@@ -2434,6 +2436,8 @@ struct nv_rs_kms_device {
     struct mutex scanout_bind_lock;
 };
 
+/* An EVO import names the memory to the resource server first; the devices here are Volta or later. */
+#define nv_rs_modeset_gsp_register_mem(...) (assert(!"EVO only"), 1U)
 static int live_mem_handles = 0;
 static int live_ctx_handles = 0;
 static int alloc_ctx_calls = 0;

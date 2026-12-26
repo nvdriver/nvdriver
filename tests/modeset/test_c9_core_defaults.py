@@ -19,7 +19,7 @@ class C9CoreDefaults(unittest.TestCase):
         cls.src = SRC.read_text()
 
     def test_no_crc_notifier_on_c9(self):
-        self.assertRegex(self.src, r"if \(!nvdisp_core_is_c9_plus\(dev\) &&\s*nv_rs_modeset_dma_alloc\("
+        self.assertRegex(self.src, r"if \(!kms_is_evo\(dev\) && !nvdisp_core_is_c9_plus\(dev\) &&\s*nv_rs_modeset_dma_alloc\("
                                    r"\s*dev->gpu_id, PAGE_SIZE,\s*&dev->heads\[h\]\.crc_notifier_buf\)")
         for m in re.finditer(r"hbase \+ NVDISP_HEAD_SET_CONTEXT_DMA_CRC", self.src):
             self.assertIn("if (hs->crc_notifier_ready", self.src[max(0, m.start() - 900):m.start()])
@@ -43,7 +43,8 @@ class C9CoreDefaults(unittest.TestCase):
 
     def test_every_recorded_offset_is_marked_resolved(self):
         offsets = re.findall(r"entry->mem\.vram_offset = ", self.src)
-        marks = re.findall(r"entry->scanout_vram_valid = 1;", self.src)
+        # A surface allocated with the no-scanout flag has an offset too, but nothing may scan it out.
+        marks = re.findall(r"entry->scanout_vram_valid = (?:1|\(flags & 1U\) \? 0 : 1);", self.src)
         self.assertEqual(len(offsets), len(marks))
 
 

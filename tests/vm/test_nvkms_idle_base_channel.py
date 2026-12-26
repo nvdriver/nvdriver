@@ -29,6 +29,7 @@ typedef long long ktime_t;
 #define mutex_lock(l) assert((*(l))++ == 0)
 #define mutex_unlock(l) assert(--(*(l)) == 0)
 #define NV_UDISP_CHANNEL_STRIDE 0x1000U
+#define kms_is_evo(dev) ((void)(dev), false) /* a Volta or later display */
 #define readl(a) (*(volatile u32 *)(a))
 static u32 *drain; /* channel control block that goes idle while the ioctl sleeps */
 static ktime_t now_us, step_us = 700000;
