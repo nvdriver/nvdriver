@@ -3483,6 +3483,8 @@ a new entry starts at SD-26.
   (`v100_pmu_volt=0`, a failed load, a halt), the driver can't set this rail; clocks are then limited by the boot
   rail as before, also for a request. Only the GPC clock is looked at. XBAR, SYS and NVD follow it at 95, 93 and 90 %
   as in stock (SD-200), and by the VBIOS they then need no higher rail than the GPC.
+  On a board that does not lock the PWM of the rail, the driver's own write sets the voltage of the fixed line, not that
+  of the curve (SD-200). No such V100 is known.
 - **A request after a start that needed no voltage:** the driver uses the voltage control of the PMU only if the clock
   of the start needs it. A start with the defaults at a boot rail of 718.75 mV does not load it. With
   `v100_power_balance=1` (SD-219) such a start loads it for the PMU, but the driver still sends no voltage. A later
@@ -3547,7 +3549,8 @@ a new entry starts at SD-26.
   A line `GV100 GPC clock lowered` has the clock or the range asked for, the clock used and the reason: the voltage limit (also
   that of a fixed `v100_p0_volt_uv`), a
   voltage control that is not in use or has failed, or a PMU that has not confirmed a higher voltage. It does not name a
-  power or thermal limit; those are clock event reasons. With a fixed
+  power or thermal limit; those are clock event reasons. A power cap that waits at idle for work shows neither (SD-186).
+  With a fixed
   `v100_p0_volt_uv` below what a start parameter needs, the line `GV100 P0 GPC NDIV request capped` can name 1290 MHz,
   and the clock then goes up to what that voltage allows. The parameter files
   give back what was written; `nvidia-smi --query-gpu=clocks.gr` and hwmon `gpc_clock_mhz` show the clock that is set.
