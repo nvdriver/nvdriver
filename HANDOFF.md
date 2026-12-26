@@ -109,8 +109,18 @@ machine as in the next section.
   was refused with 0x56. The OpenGL library goes on without the map, and nothing is logged. The closed driver maps whole
   pages of the size that the memory has (`_nv026096rm`, 0x44e0c5), and now compressed memory is mapped so here (SD-285,
   SD-288).
-- **Next run:** the commit after d3d5aa6d, same options. `winflick.sh` and `wincmp.sh` with windows of several sizes, then
-  `check-gl.sh`.
+- **Tenth hardware run (7752eea4, same options and limit), no Xid, health fine:** `vkcube` at 300x300 shows no white frame in
+  five screenshots (before: all of them). `wincmp.sh` compares the screen with and without compressed memory: the same
+  picture for OpenGL and Vulkan in windows from 200x200 to 1280x900, odd sizes included. A Vulkan window goes to full
+  screen (direct scan-out) and back. `vkmark --fullscreen` ends with `ErrorOutOfDateKHR` when compression is on: the
+  compositor asks for a new swapchain, which vkmark cannot make. Whether stock does the same has not been looked at.
+- **Page tables were lost with every program (seen in the tenth run):** note `0x49570002` (KiB of the 384 MiB table window
+  in use) was 6296 at the start, 10904 after 62 runs of a small OpenGL program and 42316 at the end of the session. Each
+  program has a page directory of its own (1428aaf6), and nothing freed it. After some thousand program starts none could
+  have started any more. The engine lists the pages of these directories now and frees them with the space, as stock
+  does (SD-289). It keeps them while a channel's stop or an invalidation of the MMU is not confirmed.
+- **Next run:** the commit with that change, same options. `soak.sh` with OpenGL and Vulkan programs, note `0x49570002` at the
+  unload, FECS's current context (`0x409b00`) after a program has ended, then `check-gl.sh`, `wincmp.sh` and CUDA.
 - **Offline (d3d5aa6d):** full offline gate, 84 steps pass. `test_bind_dev_nodes` and `test_dev_reload` fail since #2180.
   Skipped: `parity_ledger_strict`, `test_native_compute`, `gsp_620_headers` and `live`.
 
