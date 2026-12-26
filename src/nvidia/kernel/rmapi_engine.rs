@@ -3026,44 +3026,59 @@ impl LiveEngine {
 
     #[inline(never)]
     fn disarm_pgraph_irq_inner(&mut self, clear_deferred: bool) -> bool {
-        let mut quiesce_ok = true;
-        if !self.irq_handle.is_null() {
-            let handle = self.irq_handle;
+        let handle = self.irq_handle;
+        let quiesce_ok = if !handle.is_null() {
             // SAFETY: `handle` is the live cold IRQ owner bound to this engine.
-            quiesce_ok = unsafe { nv_rs_irq_quiesce(handle) } == 0;
-            if quiesce_ok {
-                self.irq_handle = core::ptr::null_mut();
-            }
-        }
-        if let Some(irq_ctx) = self.live_irq_ctx() {
-            self.irq_servicer = irq_ctx.load_servicer();
-            if quiesce_ok {
-                self.irq_armed = irq_ctx.armed.swap(false, Ordering::AcqRel) || self.irq_armed;
-                irq_ctx
-                    .irq_owner
-                    .store(core::ptr::null_mut(), Ordering::Release);
-                irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
-            } else {
+            unsafe { nv_rs_irq_quiesce(handle) == 0 }
+        } else {
+            true
+        };
+        if !quiesce_ok {
+            if let Some(irq_ctx) = self.live_irq_ctx() {
+                self.irq_servicer = irq_ctx.load_servicer();
                 self.irq_armed = irq_ctx.armed.load(Ordering::Acquire) || self.irq_armed;
             }
+            return false;
         }
-        if quiesce_ok {
-            register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
-            if clear_deferred {
-                clear_gr_reset_deferred(self.gpu_id);
-            }
-            if self.irq_armed
-                && !self.pci.is_null()
-                && !pci_is_removed(self.pci)
-                && StormGuardedServicer::mask_all(self).is_err()
-                && !pci_is_removed(self.pci)
-            {
-                return false;
-            }
-            self.irq_armed = false;
-            self.pascal_fault_intr_restore_pending = false;
+        let was_armed = if let Some(irq_ctx) = self.live_irq_ctx() {
+            self.irq_servicer = irq_ctx.load_servicer();
+            irq_ctx.armed.load(Ordering::Acquire) || self.irq_armed
+        } else {
+            self.irq_armed
+        };
+        // Verify all PMC interrupt enable banks (including Pascal `PMC_BIT_HUB`)
+        // are masked BEFORE clearing `self.irq_handle`, live lookup, or `irq_ctx`.
+        // On mask verification failure, fail-close the C owner (`mask_required = true`
+        // + shared-INTx inhibit) and retain `self.irq_handle` / `self.irq_armed` so
+        // `deactivate()` and `retry_deferred_retirement_with_pci` never skip deferred
+        // teardown while HUB or another PMC bank may remain enabled.
+        let need_mask_verify = was_armed
+            || (self.pascal_fault_intr_restore_pending && (clear_deferred || !handle.is_null()));
+        if need_mask_verify
+            && !self.pci.is_null()
+            && !pci_is_removed(self.pci)
+            && StormGuardedServicer::mask_all(self).is_err()
+            && !pci_is_removed(self.pci)
+        {
+            self.fail_closed_cold_owner_if_present(handle);
+            self.irq_armed = was_armed;
+            return false;
         }
-        quiesce_ok
+        self.irq_handle = core::ptr::null_mut();
+        if let Some(irq_ctx) = self.live_irq_ctx() {
+            irq_ctx.armed.store(false, Ordering::Release);
+            irq_ctx
+                .irq_owner
+                .store(core::ptr::null_mut(), Ordering::Release);
+            irq_ctx.pci.store(core::ptr::null_mut(), Ordering::Release);
+        }
+        register_live_irq_handle(self.gpu_id, core::ptr::null_mut());
+        if clear_deferred {
+            clear_gr_reset_deferred(self.gpu_id);
+        }
+        self.irq_armed = false;
+        self.pascal_fault_intr_restore_pending = false;
+        true
     }
 
     /// Rebuilds the storm-guarded PGRAPH servicer state while the Linux IRQ line is
@@ -30581,12 +30596,16 @@ mod tests {
             assert_eq!(effective, PMC_BIT_PFIFO | PMC_BIT_PGRAPH);
 
             // Disarm `mask_all` verification failure inside re-arm (`0x144` fails once)
-            // must preserve `pascal_fault_intr_restore_pending` and return `false` so a
-            // subsequent arm succeeds and restores `PMC_BIT_HUB`.
+            // must fail-close `cold`, retain `irq_handle`/`irq_armed`, preserve
+            // `pascal_fault_intr_restore_pending`, and return `false` so a subsequent
+            // arm (or `deactivate()` retry) completes masking and restores `PMC_BIT_HUB`.
             // SAFETY: `pci` is registered with `fixture_gsp_regs_of(pci)` above.
             unsafe { fixture_gsp_read_fails_once(0x144, -5) };
             assert!(!eng.arm_pgraph_irq());
-            assert!(!eng.irq_armed || eng.irq_handle.is_null());
+            assert_eq!(eng.irq_handle, cold.raw_ptr());
+            assert!(eng.irq_armed);
+            // SAFETY: `cold` is live; `disarm_pgraph_irq_inner` must fail-close on mask error.
+            assert!(unsafe { nv_rs_test_irq_mask_required(cold.raw_ptr()) });
             assert!(eng.pascal_fault_intr_restore_pending);
 
             // Next arm attempt succeeds cleanly: restores `PFIFO | PGRAPH | PMC_BIT_HUB`
@@ -31001,6 +31020,97 @@ mod tests {
             clear_gr_reset_deferred(0x778a);
             set_cold_irq_handle(pci, core::ptr::null_mut());
             drop(cold5b);
+
+            // Case 7 (Round 6): When `nv_rs_irq_quiesce` succeeds inside `disarm_pgraph_irq`
+            // during `deactivate()` but follow-up all-bank `mask_all` verification fails on
+            // `0x144` (leaving Pascal `PMC_BIT_HUB` enabled in `0x140`), `disarm_pgraph_irq`
+            // must fail-close `cold7_raw`, retain `irq_handle`/`irq_armed`, mark
+            // `pt_quiescence_unconfirmed`, keep `retry_deferred_retirement_with_pci` active,
+            // and complete teardown + clear `PMC_BIT_HUB` once BAR0 recovers.
+            let cold7 = new_cold();
+            let cold7_raw = cold7.raw_ptr();
+            let mut pascal_eng3 = LiveEngine::new();
+            pascal_eng3.irq_ctx_slot = 0;
+            assert_eq!(
+                pascal_eng3.activate_legacy(0x778b, pci, gp106, 0x1000, 0x1_0000_0000, false),
+                Ok(())
+            );
+            assert!(pascal_eng3.irq_armed);
+            assert_eq!(pascal_eng3.irq_handle, cold7_raw);
+            // SAFETY: `nv_rs_irq_quiesce` only reads `0x140`; failing `0x144` fails the
+            // post-quiesce `StormGuardedServicer::mask_all` verification inside `disarm_pgraph_irq_inner`.
+            unsafe { fixture_gsp_read_fails_once(0x144, -5) };
+            assert!(!pascal_eng3.deactivate());
+            assert_eq!(pascal_eng3.irq_handle, cold7_raw);
+            assert!(pascal_eng3.irq_armed);
+            assert!(pascal_eng3.pt_quiescence_unconfirmed());
+            assert!(pascal_eng3.has_retirement_work());
+            // SAFETY: `cold7_raw` must be fail-closed (`mask_required == true`) on mask failure.
+            assert!(unsafe { nv_rs_test_irq_mask_required(cold7_raw) });
+            // Retry while `0x144` still fails must NOT early-return `true`.
+            // SAFETY: fail `0x144` again during retry.
+            unsafe { fixture_gsp_read_fails_once(0x144, -5) };
+            assert!(!pascal_eng3.retry_deferred_retirement_with_pci(pci));
+            assert_eq!(pascal_eng3.irq_handle, cold7_raw);
+            // Once BAR0 recovers, deferred retirement completes, clears `irq_handle`, and masks HUB.
+            assert!(pascal_eng3.retry_deferred_retirement_with_pci(pci));
+            assert!(pascal_eng3.irq_handle.is_null());
+            assert!(!pascal_eng3.irq_armed);
+            assert!(!pascal_eng3.has_retirement_work());
+            // SAFETY: confirms `0x140` (including `PMC_BIT_HUB`) is now `0`.
+            unsafe { assert_eq!(nv_rs_pci_read32_irq(pci, 0x140, &mut effective), 0) };
+            assert_eq!(effective, 0);
+            clear_gr_reset_deferred(0x778b);
+            set_cold_irq_handle(pci, core::ptr::null_mut());
+            drop(cold7);
+
+            // Case 8 (Round 6): Table exhaustion through the `ColdRegistration` path must
+            // NOT reclaim deferred closes while `LockedGpuRegisters` is held; reclamation
+            // runs via `reserve_deferred_close_slot` outside `LockedGpuRegisters`, followed
+            // by `ColdRegistration::register_with_slot`.
+            let other_pci = 0x5555_4000usize as *mut c_void;
+            let fail_flag = core::sync::atomic::AtomicBool::new(false);
+            let mut held_irqs = [const { None }; 32];
+            for entry in held_irqs.iter_mut() {
+                // SAFETY: `fail_flag` outlives all 32 test IRQ owners drained below.
+                let raw = unsafe { crate::irq::alloc_and_arm_flaky_test_irq(&fail_flag) };
+                // SAFETY: `raw` is a live test IRQ slot.
+                *entry = Some(
+                    unsafe { crate::irq::LinuxIrq::try_from_test_raw(other_pci, raw) }
+                        .expect("slot available"),
+                );
+            }
+            fail_flag.store(true, Ordering::Release);
+            for entry in held_irqs.iter_mut() {
+                drop(entry.take());
+            }
+            assert!(crate::irq::has_deferred_cold_irq_closes_for_pci(other_pci));
+            // Hardware recovers, but `ColdRegistration::register` holds `LockedGpuRegisters`
+            // and must refuse `-EBUSY` (`-16`) without calling deferred-close reclamation.
+            fail_flag.store(false, Ordering::Release);
+            {
+                // SAFETY: test owns `lease` exclusively with no register lock held.
+                let mut reg = unsafe { lease.lock_register_io() }.expect("register lock");
+                // SAFETY: test PCI fixture is live.
+                assert_eq!(
+                    unsafe { crate::irq::ColdRegistration::register(&mut reg) }.err(),
+                    Some(-16)
+                );
+            }
+            assert!(crate::irq::has_deferred_cold_irq_closes_for_pci(other_pci));
+            // Outside `LockedGpuRegisters`, `reserve_deferred_close_slot` reclaims recovered
+            // slots and `ColdRegistration::register_with_slot` succeeds cleanly.
+            let slot = crate::irq::reserve_deferred_close_slot(pci)
+                .expect("outside-lock reserve_deferred_close_slot must reclaim recovered slots");
+            assert!(!crate::irq::has_deferred_cold_irq_closes_for_pci(other_pci));
+            let cold8 = {
+                // SAFETY: test owns `lease` exclusively with no register lock held.
+                let mut reg = unsafe { lease.lock_register_io() }.expect("register lock");
+                // SAFETY: test PCI fixture is live and `slot` was reserved for `pci`.
+                unsafe { crate::irq::ColdRegistration::register_with_slot(&mut reg, slot) }
+                    .expect("register_with_slot must succeed with pre-reserved slot")
+            };
+            drop(cold8);
         });
     }
 }

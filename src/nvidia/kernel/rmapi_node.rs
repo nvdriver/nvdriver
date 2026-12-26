@@ -4044,21 +4044,56 @@ pub(crate) fn stop_live_channel(
 #[cfg(not(nv_rs_edu_guest))]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_void) -> bool {
+    // SAFETY: Caller passes a live PCI handle during removal; node lock serializes LIVE_ENGINES.
     let _guard = unsafe { RmapiNodeLockGuard::acquire() };
-    if crate::irq::has_deferred_cold_irq_closes_for_pci(pci) {
+    let deferred_by_engine = if let Some(generation) = crate::gpu_registry::generation_for_pci(pci)
+    {
+        // SAFETY: `pci` is valid while `nv_rs_rmapi_defer_pci_dma_unmap` runs.
+        let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
+        // SAFETY: `RmapiNodeLockGuard` serializes `LIVE_ENGINES` access.
+        let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
+        engines.defer_pci_removal(gpu_id, generation, pci)
+    } else {
+        false
+    };
+    if deferred_by_engine {
+        if crate::irq::has_deferred_cold_irq_closes_for_pci(pci) {
+            #[cfg(not(feature = "host"))]
+            crate::uvm_interface_ffi::queue_backing_reclaim();
+        }
+        // SAFETY: `pci` stays retained until `retire_removed_pci_engine` drains and puts it.
+        unsafe { nv_rs_pci_retain_removed_dma(pci) };
+        return true;
+    }
+    if crate::irq::defer_removed_pci_for_cold_irq(pci, || {
+        // SAFETY: `pci` stays retained until `retire_deferred_irq_removed_pcis` drains and puts it.
+        unsafe { nv_rs_pci_retain_removed_dma(pci) };
+    }) {
         #[cfg(not(feature = "host"))]
         crate::uvm_interface_ffi::queue_backing_reclaim();
+        return true;
     }
-    let Some(generation) = crate::gpu_registry::generation_for_pci(pci) else {
-        return false;
-    };
-    let gpu_id = unsafe { nv_rs_pci_gpu_id(pci) };
-    let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
-    if !engines.defer_pci_removal(gpu_id, generation, pci) {
-        return false;
-    }
-    unsafe { nv_rs_pci_retain_removed_dma(pci) };
-    true
+    false
+}
+
+/// Retires any removed PCI handles whose DMA unmap was deferred solely due to a
+/// pending deferred cold IRQ close (after `retry_all_deferred_cold_irq_closes`
+/// has closed that PCI's IRQ owners). Returns `true` if any remain pending.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn retire_deferred_irq_removed_pcis() -> bool {
+    crate::irq::retire_removed_pcis_for_closed_irqs(|pci| {
+        // SAFETY: `pci` was retained by `nv_rs_pci_retain_removed_dma` before publication.
+        if unsafe { nv_rs_pci_drain_removed_dma(pci) } != 0 {
+            return false;
+        }
+        // SAFETY: `pci` is removed and drained; unmap remaining DMA and drop our ref.
+        unsafe {
+            nv_rs_rmapi_retire_pci_dma(pci);
+            nv_rs_pci_put(pci);
+        }
+        true
+    })
 }
 
 #[cfg(not(nv_rs_edu_guest))]
@@ -4066,6 +4101,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_defer_pci_dma_unmap(pci: *mut core::ffi::c_
 pub(crate) fn retire_removed_pci_engine(gpu_id: u32) -> bool {
     let engines = unsafe { &mut *ptr::addr_of_mut!(LIVE_ENGINES) };
     engines.retire_removed_pci(gpu_id, |pci| {
+        if crate::irq::has_deferred_cold_irq_closes_for_pci(pci) {
+            return false;
+        }
         if unsafe { nv_rs_pci_drain_removed_dma(pci) } != 0 {
             return false;
         }
@@ -17179,7 +17217,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_close(node: *mut Node, owner: u64) -> i32 {
             nv_rs_rmapi_drain_uvm_unpins();
             #[cfg(not(nv_rs_edu_guest))]
             {
-                if crate::irq::retry_all_deferred_cold_irq_closes() {
+                if crate::irq::retry_all_deferred_cold_irq_closes()
+                    || retire_deferred_irq_removed_pcis()
+                {
                     return EBUSY;
                 }
                 let engines = &mut *ptr::addr_of_mut!(LIVE_ENGINES);

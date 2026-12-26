@@ -3475,40 +3475,50 @@ fn boot_maxwell_pascal_pre_gsp_inner(
             // so teardown runs `deactivate_runtime` -> drop `_api` -> clear
             // `COLD_IRQ_HANDLE` -> `nv_rs_irq_close_notify`.
             let _pascal_irq = if profile.id.is_pascal() {
+                // Reserve the deferred-close slot OUTSIDE `LockedGpuRegisters` so any
+                // table-full reclamation runs without violating the register-lock order.
+                let reserved_slot = crate::irq::reserve_deferred_close_slot(pci);
                 match lease.lock_register_io() {
-                    Ok(mut g) => match ColdRegistration::register(&mut g) {
-                        Ok(irq) => {
-                            drop(g);
-                            Some(PublishedColdIrq::new(pci, irq))
-                        }
-                        Err(err) => {
-                            nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
-                            if let Err(mask_status) =
-                                nv_rs_core::gpu::gv100_irq_service::StormGuardedServicer::mask_stall(
-                                    &mut g,
-                                    nv_rs_core::gpu::gv100_irq_service::PMC_BIT_HUB,
-                                )
-                            {
-                                // Cannot confirm unowned `PMC_BIT_HUB` is masked: fail closed
-                                // instead of entering degraded polled-only mode.
-                                restore_retained_memory_baselines(lease, pci, &mut g);
+                    Ok(mut g) => {
+                        let reg_res = match reserved_slot {
+                            Ok(slot) => ColdRegistration::register_with_slot(&mut g, slot),
+                            Err(err) => Err(err),
+                        };
+                        match reg_res {
+                            Ok(irq) => {
                                 drop(g);
-                                return Err(if mask_status == NvStatus(0xf) {
-                                    -19
-                                } else {
-                                    status_errno(mask_status)
-                                });
+                                Some(PublishedColdIrq::new(pci, irq))
                             }
-                            // Degraded polled-only fallback: `NOTE_LEGACY_IRQ_FAIL` is recorded,
-                            // `PMC_BIT_HUB` is verified masked (`0x180 = 0x200` + `0x140` readback)
-                            // so no unowned replayable-fault interrupt can fire, no cold IRQ owner
-                            // is published, and activation continues with polled PFIFO/PGRAPH
-                            // servicing (`0x2080_1702` / deferred poll) and replayable-fault IRQ
-                            // service disabled.
-                            drop(g);
-                            None
+                            Err(err) => {
+                                nv_rs_bringup_note(pci, NOTE_LEGACY_IRQ_FAIL, err as u32);
+                                // Verify ALL PMC interrupt enable banks (bank 0 including
+                                // PFIFO/PGRAPH/HUB AND bank 1) are masked before entering
+                                // degraded polled-only fallback without a cold IRQ owner.
+                                if let Err(mask_status) =
+                                    nv_rs_core::gpu::gv100_irq_service::StormGuardedServicer::mask_all(
+                                        &mut g,
+                                    )
+                                {
+                                    // Cannot confirm all PMC interrupt banks are masked: fail
+                                    // closed instead of entering degraded polled-only mode.
+                                    restore_retained_memory_baselines(lease, pci, &mut g);
+                                    drop(g);
+                                    return Err(if mask_status == NvStatus(0xf) {
+                                        -19
+                                    } else {
+                                        status_errno(mask_status)
+                                    });
+                                }
+                                // Degraded polled-only fallback: `NOTE_LEGACY_IRQ_FAIL` is recorded,
+                                // all PMC enable banks (`0x140 == 0 && 0x144 == 0`) are verified
+                                // masked so no unowned interrupt can fire, no cold IRQ owner is
+                                // published, and activation continues with polled PFIFO/PGRAPH
+                                // servicing (`0x2080_1702` / deferred poll).
+                                drop(g);
+                                None
+                            }
                         }
-                    },
+                    }
                     Err(err) => {
                         // Cannot lock register IO to confirm Pascal's replayable-fault
                         // interrupt is masked: fail closed instead of activating runtime.
@@ -4185,10 +4195,15 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                 }
                 #[cfg(not(nv_rs_edu_guest))]
                 crate::irq::retry_deferred_cold_irq_closes_for_pci(lease.pci_token())?;
+                #[cfg(not(nv_rs_edu_guest))]
+                let reserved_slot = crate::irq::reserve_deferred_close_slot(lease.pci_token())?;
                 let (pci_token, _irq) = {
                     let mut guard = lease.lock_register_io()?;
                     let pci_token = guard.pci_token();
                     device_software::admit_cold_irq(&lease, &mut guard)?;
+                    #[cfg(not(nv_rs_edu_guest))]
+                    let irq = ColdRegistration::register_with_slot(&mut guard, reserved_slot)?;
+                    #[cfg(nv_rs_edu_guest)]
                     let irq = ColdRegistration::register(&mut guard)?;
                     #[cfg(nv_rs_edu_guest)]
                     if vm_verify_open_irq(guard.pci_token(), irq.mode()) != 0 {
