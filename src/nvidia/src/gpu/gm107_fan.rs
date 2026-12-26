@@ -164,9 +164,23 @@ pub fn apply_k2200_fan_pct<I: RegisterIo>(
     Ok(true)
 }
 
-/// Restores the exact boot `orig_duty_raw` and `orig_cfg0` via `_nv051333rm`.
+/// Restores the exact boot `orig_duty_raw` and `orig_cfg0` via `_nv051333rm`
+/// and verifies both registers by readback (ignoring self-clearing update bit 31).
 pub fn restore_k2200_fan<I: RegisterIo>(io: &mut I, saved: &SavedK2200Fan) -> Result<(), NvStatus> {
-    write_sci_fan_raw(io, saved.orig_cfg0 & DUTY_PERIOD_MASK, saved.orig_duty_raw)
+    let want_period = saved.orig_cfg0 & DUTY_PERIOD_MASK;
+    let want_duty = saved.orig_duty_raw & DUTY_PERIOD_MASK;
+    write_sci_fan_raw(io, want_period, want_duty)?;
+    let rb_cfg0 = io.read32(NV_PGC6_SCI_FAN_CFG0_MAXWELL)?;
+    let rb_cfg1 = io.read32(NV_PGC6_SCI_FAN_CFG1_MAXWELL)?;
+    if is_bus_error(rb_cfg0)
+        || is_bus_error(rb_cfg1)
+        || (rb_cfg0 & SCI_FAN_CFG0_ENABLE) == 0
+        || (rb_cfg0 & DUTY_PERIOD_MASK) != want_period
+        || (rb_cfg1 & DUTY_PERIOD_MASK) != want_duty
+    {
+        return Err(NvStatus(0x0f));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -298,5 +312,63 @@ mod tests {
         assert_eq!(io.cfg1 & DUTY_PERIOD_MASK, 250);
         assert_eq!(restore_k2200_fan(&mut io, &saved), Ok(()));
         assert_eq!(io.cfg1 & DUTY_PERIOD_MASK, 700);
+    }
+
+    #[test]
+    fn restore_detects_readback_mismatch() {
+        struct StaleFan {
+            cfg0: u32,
+            cfg1: u32,
+            read_cfg1_override: Option<u32>,
+            writes: usize,
+        }
+        impl RegisterIo for StaleFan {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                match offset {
+                    NV_PGC6_SCI_FAN_CFG0_MAXWELL => Ok(self.cfg0),
+                    NV_PGC6_SCI_FAN_CFG1_MAXWELL => Ok(self
+                        .read_cfg1_override
+                        .filter(|_| self.writes >= 2)
+                        .unwrap_or(self.cfg1)),
+                    _ => Err(NvStatus::INVALID_ARGUMENT),
+                }
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                self.writes += 1;
+                match offset {
+                    NV_PGC6_SCI_FAN_CFG0_MAXWELL => {
+                        self.cfg0 = value;
+                        Ok(())
+                    }
+                    NV_PGC6_SCI_FAN_CFG1_MAXWELL => {
+                        self.cfg1 = value;
+                        Ok(())
+                    }
+                    _ => Err(NvStatus::INVALID_ARGUMENT),
+                }
+            }
+        }
+        let saved = SavedK2200Fan {
+            orig_cfg0: 0x1a00_03e8,
+            period: 1000,
+            orig_duty_raw: 0x12b,
+            inverted: false,
+            last_pct: 60,
+        };
+        let mut stale = StaleFan {
+            cfg0: 0x1a00_03e8,
+            cfg1: 600,
+            read_cfg1_override: Some(600),
+            writes: 0,
+        };
+        assert!(restore_k2200_fan(&mut stale, &saved).is_err());
+
+        let mut fault = StaleFan {
+            cfg0: 0x1a00_03e8,
+            cfg1: 600,
+            read_cfg1_override: Some(0xbadf_5040),
+            writes: 0,
+        };
+        assert!(restore_k2200_fan(&mut fault, &saved).is_err());
     }
 }
