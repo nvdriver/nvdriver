@@ -1818,6 +1818,49 @@ fn gp104_engine_queries_match_p4_native_hello() {
     expected[..8].copy_from_slice(&[0xe1, 3, 0xe1, 3, 0xe2, 3, 0xe2, 3]);
     assert_eq!(caps, expected);
     assert!(os.ce_reads.is_empty());
+
+    // CE_GET_CAPS_V2 asks for one engine: one read, whatever the other engines would answer.
+    request[8..12].copy_from_slice(&CMD_CE_CAPS_V2.to_le_bytes());
+    request[24..28].copy_from_slice(&8u32.to_le_bytes());
+    let mut one = |os: &mut super::channel_tests::TestOs, engine: u32| {
+        let mut top = request;
+        let mut params = std::vec![0xa5; 8];
+        params[..4].copy_from_slice(&engine.to_le_bytes());
+        assert!(matches!(
+            node.prepare(&call, &mut top),
+            Step::Copy { len: 8, .. }
+        ));
+        let mut writes = UserWrites::default();
+        let rc = node.execute_with(os, &call, &mut top, &mut params, &mut writes);
+        (rc, word(&top, 28), [params[4], params[5]])
+    };
+    let refused = (0, status::NOT_SUPPORTED.0, [0xa5; 2]);
+    for (config, caps) in [
+        (9, [0xe3, 0xe3, 0xe0, 0xe0]),
+        (0x302, [0xe1, 0xe1, 0xe2, 0xe2]),
+    ] {
+        for (engine, low) in (9..).zip(caps) {
+            // `ce_reads` gives its last word first: the unreadable one is left for a second read.
+            os.ce_reads.extend([(0xb300, u32::MAX), (0xb300, config)]);
+            assert_eq!(one(&mut os, engine), (0, 0, [low, 3]));
+            assert_eq!(os.ce_reads.pop(), Some((0xb300, u32::MAX)));
+            assert!(os.ce_reads.is_empty());
+        }
+    }
+    for engine in 9..13 {
+        assert_eq!(one(&mut os, engine), refused);
+        for unreadable in [u32::MAX, 0xbad0_0009] {
+            os.ce_reads.push((0xb300, unreadable));
+            assert_eq!(one(&mut os, engine), refused);
+            assert!(os.ce_reads.is_empty());
+        }
+    }
+    // An engine that this GPU does not have, or that is no copy engine, costs no read.
+    os.ce_reads.push((0xb300, 9));
+    for engine in [0, 8, 13, 14, 15, 18, 19, u32::MAX] {
+        assert_eq!(one(&mut os, engine), refused);
+    }
+    assert_eq!(os.ce_reads.len(), 1);
 }
 
 #[test]
@@ -4821,6 +4864,95 @@ fn ce_all_caps_volta_derives_from_programmed_mapping() {
     assert_eq!(u16::from_le_bytes([params[0], params[1]]), 0x01e3);
     assert_eq!(u16::from_le_bytes([params[8], params[9]]), 0x01f2);
     assert_eq!(u16::from_le_bytes([params[14], params[15]]), 0x03f0);
+}
+
+/// `0x20802a01` (CE_GET_CAPS) and `0x20802a03` (CE_GET_CAPS_V2) give one copy engine of `0x20802a0a` (CE_GET_ALL_CAPS).
+/// An engine that is no copy engine, or that the chip does not have, is NOT_SUPPORTED. Another table size than two bytes,
+/// or a null pointer, is INVALID_ARGUMENT for every engine: the open source looks at them first.
+#[test]
+fn ce_caps_of_one_engine_are_those_of_ce_all_caps() {
+    for (boot0, pci, first) in [
+        // The Tesla P100 PCIe answer to CE_GET_ALL_CAPS is recorded (#286).
+        (0x1300_00a1, 0x15f8_10de, &[0x0364u16, 0x0368, 0x0361][..]),
+        (0x1400_00a1, 0x1db5_10de, &[]),
+        (0x1170_00a2, 0x1380_10de, &[0x0360]),
+    ] {
+        let mut gpu = Gp100Subdevice::with_chip(boot0, pci);
+        if boot0 == 0x1400_00a1 {
+            // Volta has no default mapping: the one of a V100 without NVLink.
+            gpu.facts().ce = CeState::Loaded(CeMapping::from_present_mask(0x0f, 0x03));
+        }
+        let mut all = std::vec![0u8; 136];
+        assert_eq!(gpu.control(CMD_CE_ALL_CAPS, &mut all), 0);
+        for (instance, caps) in first.iter().enumerate() {
+            assert_eq!(all[2 * instance..][..2], caps.to_le_bytes(), "{boot0:#x}");
+        }
+        let call = Call {
+            caller: gpu.who,
+            escape: escape::RM_CONTROL,
+            control_node: true,
+        };
+        for engine in 0..0x60u32 {
+            // COPY0 is 9, COMP_DECOMP_COPY0 is 0x40.
+            let instance = engine.wrapping_sub(if engine < 0x40 { 9 } else { 0x40 });
+            let present = instance < 8 && all[0x80] & (1 << instance) != 0;
+            let expected = if present {
+                (0, [0, 1].map(|byte| all[2 * instance as usize + byte]))
+            } else {
+                (status::NOT_SUPPORTED.0, [0xa5; 2])
+            };
+
+            let mut v2 = std::vec![0xa5u8; 8];
+            v2[..4].copy_from_slice(&engine.to_le_bytes());
+            let rc = gpu.control(CMD_CE_CAPS_V2, &mut v2);
+            assert_eq!((rc, [v2[4], v2[5]]), expected, "{boot0:#x} {engine:#x}");
+
+            let mut run = |size: u32, pointer: u64| {
+                let mut params = [0u8; 16];
+                params[..4].copy_from_slice(&engine.to_le_bytes());
+                params[4..8].copy_from_slice(&size.to_le_bytes());
+                params[8..].copy_from_slice(&pointer.to_le_bytes());
+                let mut top = [0u8; 32];
+                top[8..12].copy_from_slice(&CMD_CE_CAPS.to_le_bytes());
+                let len = Node::nested_plan(&top, &params).map_or(0, |plan| plan.len);
+                let mut table = std::vec![0xa5u8; len];
+                let rc = capability_control(
+                    &mut gpu.node,
+                    &mut super::channel::NoEngine,
+                    &call,
+                    [gpu.client, gpu.subdevice],
+                    CMD_CE_CAPS,
+                    &mut params,
+                    &mut table,
+                );
+                (rc, table)
+            };
+            let (rc, table) = run(2, 0x2000);
+            assert_eq!((rc, &table[..]), (expected.0, &expected.1[..]));
+            let refused = (status::INVALID_ARGUMENT.0, std::vec![]);
+            for (size, pointer) in [(0, 0x2000), (1, 0x2000), (3, 0x2000), (2, 0), (0, 0)] {
+                assert_eq!(run(size, pointer), refused, "{engine:#x} {size}");
+            }
+        }
+        // The whole block of 8 bytes must be there, also for an engine that the chip has. The size check
+        // that all controls share refuses another size.
+        for len in [4, 6, 7] {
+            let mut v2 = std::vec![0xa5u8; len];
+            v2[..4].copy_from_slice(&9u32.to_le_bytes());
+            let rc = gpu.control(CMD_CE_CAPS_V2, &mut v2);
+            assert_eq!(rc, status::INVALID_ARGUMENT.0, "{boot0:#x} {len}");
+            assert!(v2[4..].iter().all(|&byte| byte == 0xa5));
+        }
+        // Without a valid map: the same for a copy engine, for GR0 and for no engine.
+        gpu.facts().ce = CeState::Invalidated;
+        for engine in [9u32, 0x40, 1, 0] {
+            let mut v2 = std::vec![0xa5u8; 8];
+            v2[..4].copy_from_slice(&engine.to_le_bytes());
+            let rc = gpu.control(CMD_CE_CAPS_V2, &mut v2);
+            assert_eq!(rc, status::INVALID_STATE.0, "{boot0:#x} {engine:#x}");
+            assert_eq!(v2[4..], [0xa5; 4]);
+        }
+    }
 }
 
 #[test]
@@ -40807,13 +40939,13 @@ fn ce_caps_v2_gives_one_engine_of_the_all_caps_reply() {
     const GV100: (u32, u32) = (0x1400_00a1, 0x1db1_10de);
     const GP100: (u32, u32) = (0x1300_00a1, 0x15f8_10de);
     // the copy engine load has run; this node has no registers to read the map from, so GV100
-    // gets a made-up one (the other chips have a default)
+    // gets a made-up one, and GP100 the three engines of the PCIe board (the other chips have a default)
     let loaded = |(boot0, pci): (u32, u32)| {
         let mut built = pre_gsp_caps_node(boot0, pci);
-        built.0.gpus.facts_mut(0xb300).unwrap().ce = if (boot0, pci) == GV100 {
-            CeState::Loaded(CeMapping::from_present_mask(0x0f, 0x03))
-        } else {
-            CeState::Unknown
+        built.0.gpus.facts_mut(0xb300).unwrap().ce = match (boot0, pci) {
+            GV100 => CeState::Loaded(CeMapping::from_present_mask(0x0f, 0x03)),
+            GP100 => CeState::Loaded(CeMapping::from_present_mask(0x07, 0)),
+            _ => CeState::Unknown,
         };
         built
     };
@@ -40872,6 +41004,12 @@ fn ce_caps_v2_gives_one_engine_of_the_all_caps_reply() {
         };
         assert_eq!(ask(GV100, 9 + lce as u32), expected, "{lce}");
     }
-    // not run offline: GP100 keeps the refusal
-    assert_eq!(ask(GP100, 9), refused);
+    // GP100: from a Tesla P100 PCIe with stock 580.178.04. Both numbers of an engine give its word.
+    for (engine_type, word) in [(9, 0x0364), (10, 0x0368), (11, 0x0361)] {
+        assert_eq!(ask(GP100, engine_type), Ok(word), "{engine_type}");
+        assert_eq!(ask(GP100, engine_type - 9 + 64), Ok(word), "{engine_type}");
+    }
+    for engine_type in [0, 8, 12, 18, 19, 63, 67, 73, 84] {
+        assert_eq!(ask(GP100, engine_type), refused, "{engine_type}");
+    }
 }
