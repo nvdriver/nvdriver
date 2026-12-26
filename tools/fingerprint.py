@@ -41,7 +41,7 @@ NOT_ERROR = re.compile(
 # Lines that name what failed: a unittest heading, a cargo test, a rustc error code.
 # A passing test may print the error text it expects, so these decide when the log has any.
 NAMED_TEST = re.compile(
-    r"^(?:FAIL|ERROR): (?P<method>\w+) \((?:\w+\.)+(?P=method)\)(?= |$)"
+    r"^(?:FAIL|ERROR): (?P<method>\w+) \((?:\w+\.)+\w+\)(?= |$)"
     r"|^test (?P<cargo>[\w:]+) \.\.\. FAILED$")
 NAMED_FAILURE = re.compile(NAMED_TEST.pattern
                            + r"|^ERROR: (?:setUpClass|tearDownClass|setUpModule|tearDownModule) \(\w+(?:\.\w+)*\)(?= |$)"
@@ -83,7 +83,9 @@ def sanitize(line: str, limit: int | None = MAX_LINE) -> str:
             line = rx.sub("[redacted]", line)
     test = NAMED_TEST.match(line)
     name = (test["method"] or test["cargo"].split("::")[-1]) if test else None
-    line = BLOB.sub(lambda m: m[0] if test and m.end() <= test.end() and m[0] == name and SNAKE_CASE.fullmatch(m[0])
+    # An abbreviated Python 3.9 heading does not independently confirm a long arbitrary method name.
+    trusted_name = test and (test["cargo"] or test[0].endswith(f".{name})"))
+    line = BLOB.sub(lambda m: m[0] if trusted_name and m.end() <= test.end() and m[0] == name and SNAKE_CASE.fullmatch(m[0])
                     else "[redacted]", line)
     line = line.replace("```", "'''").replace("@", "@​")
     return line[:limit]
@@ -134,7 +136,15 @@ def fingerprint(log: str, jobs: list[str] | None = None) -> str:
         # Paths go first, so the blob pass cannot cut one in half. No length limit: nothing here is published.
         return normalize(sanitize(PATH.sub("<path>", text), limit=None))
 
-    norm = sorted({m[0] + key(x[m.end():]) if (m := NAMED_FAILURE.match(x)) else key(x) for x in lines})[:20]
+    def heading(match: re.Match[str]) -> str:
+        text = match[0]
+        test = NAMED_TEST.match(text)
+        if test and test["method"] and not text.endswith(f".{test['method']})"):
+            # shortcut: ambiguous long Python 3.9 names can coalesce; use trusted test metadata to distinguish them.
+            return sanitize(text, limit=None)
+        return text
+
+    norm = sorted({heading(m) + key(x[m.end():]) if (m := NAMED_FAILURE.match(x)) else key(x) for x in lines})[:20]
     text = "\n".join(norm) + "|" + "|".join(sorted(jobs or []))
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 

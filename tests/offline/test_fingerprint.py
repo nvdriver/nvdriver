@@ -73,6 +73,16 @@ class Fingerprint(unittest.TestCase):
         other = LOG_UNITTEST.replace("test_ids", "test_names")
         self.assertNotEqual(fp.fingerprint(LOG_UNITTEST), fp.fingerprint(other))
 
+    def test_python39_unittest_heading_before_make(self):
+        heading = "FAIL: test_v1 (__main__.CaseA)"
+        log = f"cargo\tcheck\t{heading} (path='/private/build')\n" + LOG_MAKE
+        self.assertEqual(fp.error_lines(log)[0], heading)
+        self.assertNotEqual(fp.fingerprint(log), fp.fingerprint(log.replace("v1", "v2")))
+        self.assertNotEqual(fp.fingerprint(log), fp.fingerprint(log.replace("CaseA", "CaseB")))
+        self.assertNotIn("/private/build", fp.title(log))
+        self.assertEqual(fp.error_lines("cargo\tcheck\tFAIL: test_v1 (invalid)\n" + LOG_MAKE),
+                         fp.error_lines(LOG_MAKE))
+
     def test_digits_in_test_names_are_significant(self):
         for line in ("FAIL: test_v1 (m.C.test_v1)", "FAIL: test_v1 (m.C.test_v1) (i=1)",
                      "test gpu::test_v1 ... FAILED"):
@@ -220,6 +230,9 @@ class Sanitize(unittest.TestCase):
     def test_long_test_names_are_not_redacted(self):
         name = "test_clock_store_with_non_pie_compiler_default"
         self.assertEqual(fp.sanitize(f"FAIL: {name} (a.B.{name})"), f"FAIL: {name} (a.B.{name})")
+        self.assertNotIn(name, fp.sanitize(f"FAIL: {name} (a.B)"))
+        self.assertEqual(fp.fingerprint(f"FAIL: {name} (a.B)"),
+                         fp.fingerprint(f"FAIL: {name}_other (a.B)"))
         for blob in ("a1b2c3d4e5" * 4, "abcdefghijklmnopqrst_" * 3, name + "/" + "Q" * 8, name.upper(),
                      "x_y_z_" + "a1b2c3d4e5" * 4):
             with self.subTest(blob=blob):
@@ -231,6 +244,10 @@ class Sanitize(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertNotIn(token, fp.title(line))
                 self.assertNotIn(token, fp.excerpt(line))
+        self.assertNotIn(token, fp.sanitize(f"ERROR: {token} (a.B)"))
+        self.assertNotIn("test_" + token, fp.sanitize(f"ERROR: test_{token} (a.B)"))
+        self.assertEqual(fp.fingerprint(f"ERROR: {token} (a.B)"),
+                         fp.fingerprint(f"ERROR: {token.replace('m7', 'm8')} (a.B)"))
         self.assertNotIn(token, fp.sanitize(f"FAIL: test_a (a.B.test_a) {token}"))
 
     def test_quoted_json_keys_are_redacted(self):
