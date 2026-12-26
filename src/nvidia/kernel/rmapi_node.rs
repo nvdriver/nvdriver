@@ -10113,7 +10113,7 @@ pub(crate) fn clear_gpu_vbios_power_limits(gpu_id: u32, arch: [u32; 3], pci_devi
 }
 
 /// Release the power slot under the node lock after the startup drain and worker join,
-/// or while undoing a failed add that has admitted no worker.
+/// or while undoing registration for a platform GPU with no runtime owner.
 #[unsafe(no_mangle)]
 pub extern "C" fn nv_rs_rmapi_gpu_release_power_slot(gpu_id: u32) {
     if let Some(slot) = power_limit_slot(gpu_id, false) {
