@@ -43,6 +43,7 @@ pub const LIB_RM_VERSION_MISMATCH: NvStatus = NvStatus(0x6a);
 /// Return value of `_nv000800rm` for an escape number it does not know.
 pub const UNKNOWN_ESCAPE: NvStatus = NvStatus(0xffff);
 pub const INVALID_BASE: NvStatus = NvStatus(0x20);
+pub const INVALID_INDEX: NvStatus = NvStatus(0x25);
 pub const INVALID_FLAGS: NvStatus = NvStatus(0x29);
 pub const INVALID_LIMIT: NvStatus = NvStatus(0x2e);
 pub const INVALID_OBJECT: NvStatus = NvStatus(0x31);
