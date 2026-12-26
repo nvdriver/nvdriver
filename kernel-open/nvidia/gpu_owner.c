@@ -59,11 +59,12 @@ struct nv_rs_gpu_owner {
     bool runtime_started;
     bool runtime_parked;
     bool runtime_pm_parked;
+    bool runtime_short_wait;
     bool runtime_stop_req;
     bool runtime_stopping;
     bool aer_recovering;
     struct mutex runtime_gr_reset_lock;
-    spinlock_t runtime_gr_reset_spin;
+    spinlock_t runtime_gr_reset_spin; /* also held while either request is posted */
     atomic_t runtime_gr_reset_state; /* 0=idle, 1=pending, 2=in_flight, 3=preparing */
     int runtime_gr_reset_rc;
     bool runtime_hshub_req;
@@ -71,6 +72,9 @@ struct nv_rs_gpu_owner {
     int runtime_hshub_rc;
     int runtime_error;
 };
+/* TickPace::FAST_TICKS (thermal_power.rs) is the ratio of the two. */
+#define NV_RS_RUNTIME_TICK_MS 200
+#define NV_RS_RUNTIME_FAST_TICK_MS 50
 static DEFINE_SPINLOCK(registry_lock);
 static DEFINE_MUTEX(rm_api);
 static DEFINE_MUTEX(gsp_sessions_lock);
@@ -780,6 +784,17 @@ void nv_rs_p0_gpc_clamp_log(u32 gpu_id, u32 req_ndiv, u32 req_khz, u32 applied_n
             gpu_id,
             req_ndiv, req_khz / 1000, (req_khz % 1000) / 100,
             applied_ndiv, applied_khz / 1000, (applied_khz % 1000) / 100);
+}
+void nv_rs_power_floor_log(u32 gpu_id, u32 floor_khz, bool held, bool input_limits_unknown)
+{
+    if (held)
+        pr_warn("nvidia_rs: GV100 gpu=0x%08x: no power reading from the PMU, so the driver limits the GPC clock to %u MHz (%s)\n",
+                gpu_id, floor_khz / 1000,
+                input_limits_unknown ? "the driver could not read the power limits of this board" :
+                                       "the power inputs of this board have limits");
+    else
+        pr_info("nvidia_rs: GV100 gpu=0x%08x: the driver no longer limits the GPC clock to %u MHz for want of a power reading\n",
+                gpu_id, floor_khz / 1000);
 }
 void nv_rs_volt_scale_log(u32 gpu_id, u32 load_st, u32 get_st, u32 set_st,
                           u32 boot_uv, u32 target_uv, u32 pwm_before, u32 pwm_after)
@@ -1571,6 +1586,25 @@ static void nv_rs_runtime_publish_ready_cb(void *ctx)
     complete(&owner->runtime_ready);
 }
 
+/* The worker leaves its loop for good, so nobody else will answer a request that it has not taken.
+ * The requester holds nv_rs_rmapi_lock, which the teardown needs next, and would wait out its 5 s.
+ * Requests are posted under runtime_gr_reset_spin after another look at runtime_stop_req: one that
+ * comes too late to be seen here sees the stop there. */
+static void nv_rs_runtime_refuse_requests(struct nv_rs_gpu_owner *owner)
+{
+    bool gr_reset, hshub;
+
+    spin_lock(&owner->runtime_gr_reset_spin);
+    gr_reset = atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1;
+    hshub = owner->runtime_hshub_req;
+    WRITE_ONCE(owner->runtime_hshub_req, false);
+    spin_unlock(&owner->runtime_gr_reset_spin);
+    if (gr_reset)
+        nv_rs_runtime_gr_reset_complete(owner->pci, -ENODEV);
+    if (hshub)
+        nv_rs_runtime_hshub_complete(owner->pci, -ENODEV);
+}
+
 int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
 {
     struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
@@ -1604,12 +1638,15 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     }
     /* Park in TASK_IDLE (TASK_UNINTERRUPTIBLE | TASK_NOLOAD) at 5 Hz (200 ms) so
      * live power-cap enforcement (#853) converges within <= 2 s while idle
-     * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks. */
+     * nvidia_rs_rtN workers do not inflate load average or appear as D-state tasks.
+     * nv_rs_runtime_set_short_wait() makes it 50 ms. */
     wait_event_idle_timeout(owner->runtime_wq,
                             READ_ONCE(owner->runtime_stop_req) ||
                                 atomic_read(&owner->runtime_gr_reset_state) == 1 ||
                                 READ_ONCE(owner->runtime_hshub_req),
-                            msecs_to_jiffies(200));
+                            msecs_to_jiffies(owner->runtime_short_wait ?
+                                                 NV_RS_RUNTIME_FAST_TICK_MS :
+                                                 NV_RS_RUNTIME_TICK_MS));
     if (!READ_ONCE(owner->runtime_stop_req) &&
         atomic_cmpxchg(&owner->runtime_gr_reset_state, 1, 2) == 1) {
         return 1;
@@ -1620,12 +1657,23 @@ int nv_rs_runtime_park_wait(struct nv_rs_pci *pci)
     }
     if (!READ_ONCE(owner->runtime_stop_req))
         return 2;
+    nv_rs_runtime_refuse_requests(owner);
     if (owner->runtime_pm_parked) {
         nv_rs_pci_power_get_noresume(pci);
         smp_store_release(&owner->runtime_pm_parked, false);
     }
     nv_rs_rm_api_lock();
     return 0;
+}
+
+/* Shortens the waits of nv_rs_runtime_park_wait() while the GV100 power governor steps the clock
+ * down (stock divergence SD-186). Only the runtime worker itself sets and reads the flag. */
+void nv_rs_runtime_set_short_wait(struct nv_rs_pci *pci, bool fast)
+{
+    struct nv_rs_gpu_owner *owner = find_runtime_owner(pci);
+
+    if (owner && READ_ONCE(owner->runtime_task) == current)
+        owner->runtime_short_wait = fast;
 }
 
 int nv_rs_runtime_park(struct nv_rs_pci *pci)
@@ -1682,8 +1730,10 @@ void nv_rs_runtime_wait_stop(struct nv_rs_pci *pci)
             nv_rs_runtime_hshub_complete(pci, -ENOSYS);
             continue;
         }
-        if (READ_ONCE(owner->runtime_stop_req))
+        if (READ_ONCE(owner->runtime_stop_req)) {
+            nv_rs_runtime_refuse_requests(owner);
             return;
+        }
     }
 }
 
@@ -1713,6 +1763,11 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     unsigned long left;
     if (!owner || !owner->runtime_parked || READ_ONCE(owner->runtime_stop_req))
         return -ENODEV;
+    spin_lock(&owner->runtime_gr_reset_spin);
+    if (READ_ONCE(owner->runtime_stop_req)) {
+        spin_unlock(&owner->runtime_gr_reset_spin);
+        return -ENODEV;
+    }
     reinit_completion(&owner->runtime_hshub_done);
     owner->runtime_hshub_cfg[0] = cfg0;
     owner->runtime_hshub_cfg[1] = cfg1;
@@ -1720,6 +1775,7 @@ int nv_rs_runtime_request_hshub_update(struct nv_rs_pci *pci, u32 cfg0, u32 cfg1
     owner->runtime_hshub_cfg[3] = cfg6;
     owner->runtime_hshub_rc = -EIO;
     WRITE_ONCE(owner->runtime_hshub_req, true);
+    spin_unlock(&owner->runtime_gr_reset_spin);
     wake_up(&owner->runtime_wq);
     left = wait_for_completion_timeout(&owner->runtime_hshub_done, msecs_to_jiffies(5000));
     if (NV_RS_WAIT_TIMEOUT("nvidia_rs", left == 0, 5000, "HSHUB reprogram by the runtime thread"))
@@ -1765,10 +1821,14 @@ int nv_rs_runtime_request_gr_reset(struct nv_rs_pci *pci)
      * cannot claim an uninitialized request and a prior worker completion
      * cannot race with reinit_completion(). */
     spin_lock(&owner->runtime_gr_reset_spin);
-    if (atomic_cmpxchg(&owner->runtime_gr_reset_state, 0, 3) != 0) {
+    if (READ_ONCE(owner->runtime_stop_req))
+        rc = -ENODEV;
+    else
+        rc = atomic_cmpxchg(&owner->runtime_gr_reset_state, 0, 3) != 0 ? -EBUSY : 0;
+    if (rc) {
         spin_unlock(&owner->runtime_gr_reset_spin);
         mutex_unlock(&owner->runtime_gr_reset_lock);
-        return -EBUSY;
+        return rc;
     }
     reinit_completion(&owner->runtime_gr_reset_done);
     owner->runtime_gr_reset_rc = -EIO;
@@ -1889,6 +1949,7 @@ int nv_rs_gpu_owner_runtime_start(struct nv_rs_gpu_owner *owner)
     init_completion(&owner->runtime_hshub_done);
     init_waitqueue_head(&owner->runtime_wq);
     owner->runtime_parked = false;
+    owner->runtime_short_wait = false;
     owner->runtime_stop_req = false;
     WRITE_ONCE(owner->runtime_stopping, false);
     atomic_set(&owner->runtime_gr_reset_state, 0);

@@ -3920,9 +3920,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         if status != NvStatus::OK {
             return status;
         }
-        for (o, &i) in output.iter_mut().zip(input.iter()) {
-            *o = core::hint::black_box(i);
-        }
+        crate::le::idx::copy(output, input);
         NvStatus::OK
     }
 
@@ -3939,9 +3937,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
-        for (o, &i) in output.iter_mut().zip(input.iter()) {
-            *o = core::hint::black_box(i);
-        }
+        crate::le::idx::copy(output, input);
         NvStatus::OK
     }
 
@@ -3955,9 +3951,7 @@ impl<S: PmaStorage> UvmInterfaceRegistry<S> {
         {
             return NV_ERR_INVALID_OBJECT_HANDLE;
         }
-        for b in auth_tag.iter_mut() {
-            *b = core::hint::black_box(0);
-        }
+        crate::le::idx::zero(auth_tag);
         NvStatus::OK
     }
 

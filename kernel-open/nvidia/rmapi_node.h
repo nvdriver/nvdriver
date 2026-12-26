@@ -83,6 +83,7 @@ int nv_rs_rmapi_node_gpu_reader_by_bdf(u32 domain, u8 bus, u8 slot,
 int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *owner);
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot);
 void nv_rs_rmapi_node_gpu_remove(struct pci_dev *pdev);
+void nv_rs_rmapi_node_release_power_slot(u32 gpu_id);
 void nv_rs_rmapi_unmap_pci_dma(struct nv_rs_pci *pci);
 #ifndef NV_RS_PCI_TEST_EDU
 void nv_rs_rmapi_retire_pci_dma(struct nv_rs_pci *pci);
@@ -139,5 +140,6 @@ void nv_rs_rmapi_fail_user_mappings(u32 gpu_id);
 bool nv_rs_rmapi_gtt_evict_enabled(void);
 /* gtt_evict_mapped is in effect: mapped video memory may move to system memory. */
 bool nv_rs_rmapi_evict_mapped_enabled(void);
+size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap);
 
 #endif

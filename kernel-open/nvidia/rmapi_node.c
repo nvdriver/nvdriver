@@ -137,6 +137,7 @@ extern size_t nv_rs_rmapi_state_align(void);
 extern int nv_rs_rmapi_init(void *node);
 extern int nv_rs_rmapi_gpu_add(void *node, const struct nv_rs_rmapi_gpu *gpu);
 extern int nv_rs_rmapi_gpu_remove(void *node, u32 domain, u8 bus, u8 slot);
+extern void nv_rs_rmapi_gpu_release_power_slot(u32 gpu_id);
 #ifndef NV_RS_PCI_TEST_EDU
 extern void nv_rs_rmapi_gpu_inforom_remove(u32 gpu_id, u8 function);
 #endif
@@ -151,7 +152,7 @@ extern int nv_rs_rmapi_prepare_alloc(bool control_node, const u8 *top, size_t to
                                      u64 *address, size_t *length);
 extern int nv_rs_rmapi_nested_plan(const u8 *top, size_t top_length, const u8 *params,
                                    size_t params_length, u64 *input, u64 *output, size_t *length);
-extern bool nv_rs_rmapi_os_desc_request(u32 escape, const u8 *top, size_t len,
+extern bool nv_rs_rmapi_os_desc_request(u32 escape, const u8 *top, size_t len, bool control_node,
                                         struct nv_rs_os_desc_pin *out);
 extern int nv_rs_rmapi_execute(void *node, u64 owner, u64 file_owner, bool admin, bool control_node,
                                u32 gpu_access, u32 escape, u8 *top, size_t top_length,
@@ -11645,6 +11646,13 @@ static void nv_rs_rmapi_start_done(struct nv_rs_rmapi_gpu_node *node)
         wake_up_all(&nv_rs_rmapi_owner_wq);
 }
 
+/* Wait after unpublishing the node and dropping nv_rs_rmapi_lock. */
+static void nv_rs_rmapi_drain_starts(int minor)
+{
+    wait_event(nv_rs_rmapi_owner_wq,
+               atomic_read(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users) == 0);
+}
+
 /* Whether `node` still is the GPU sampled as `owner` and `generation`: its slot may have gone to
  * another one while nv_rs_rmapi_lock was dropped. */
 static bool nv_rs_rmapi_node_is_same(const struct nv_rs_rmapi_gpu_node *node,
@@ -12480,8 +12488,10 @@ static size_t nv_rs_rmapi_parse_libcuda_version(const char *name, size_t len,
 /* Detect the mapped libcuda.so.<ver> release of the calling process before
  * taking nv_rs_rmapi_lock (so mmap_read_lock never nests inside it). Returns 0
  * when no libcuda.so.<ver> mapping exists or when two different releases are
- * mapped in the same process (#1592). */
-static size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap)
+ * mapped in the same process (#1592). Also exported for the UVM open path
+ * (uvm_node.c), which calls it before nv_rs_rmapi_node_lock for the same
+ * reason: a 610.43.03 libcuda can open /dev/nvidia-uvm before (or without) its 0x101 probe. */
+size_t nv_rs_rmapi_detect_caller_lib_version(char *out, size_t out_cap)
 {
     struct mm_struct *mm = current->mm;
     struct vm_area_struct *vma;
@@ -12894,7 +12904,8 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
             }
         }
     }
-    if (nv_rs_rmapi_os_desc_request(request.command, top, request.size, &pp)) {
+    if (nv_rs_rmapi_os_desc_request(request.command, top, request.size, control_node,
+                                    &pp)) {
         pp.status = nv_rs_rmapi_os_lock_user_pages(pp.address, pp.pages, pp.writable, &pp.token);
         /* Rejections need only ordinary copyout, including to writable I/O mappings.
          * Successful imports must secure the reply before RM can take the token. */
@@ -12932,6 +12943,7 @@ static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned 
     if (request.command == 0x2a || request.command == 0x2b)
         nv_rs_gpu_nice_apply_params_locked(false);
     gpu_access = nv_rs_rmapi_gpu_access(&access);
+    /* An allocation of video memory may release nv_rs_rmapi_lock in here for a while (stock divergence SD-278). */
     result = nv_rs_rmapi_execute(nv_rs_rmapi_state, owner, file_owner, admin, control_node,
                                  gpu_access, request.command, top, request.size, params, length,
                                  nested, nested_len, writes, &write_count, &pp, &build_major);
@@ -14637,12 +14649,23 @@ static u8 nv_rs_rmapi_primary_device(struct pci_dev *pdev)
     return nv_rs_rmapi_primary_vga(pdev) || nv_rs_rmapi_console_size(pdev) != 0;
 }
 
+static void nv_rs_rmapi_gpu_rollback_add_locked(const struct nv_rs_rmapi_gpu *gpu, u32 gpu_id, bool has_owner)
+{
+    lockdep_assert_held(&nv_rs_rmapi_lock);
+    nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, gpu->domain, gpu->bus, gpu->slot);
+    /* PCI probe has already registered the diagnostic device. Its worker can
+     * hold the slot independently of this RMAPI node. PCI removal releases it. */
+    if (!has_owner)
+        nv_rs_rmapi_gpu_release_power_slot(gpu_id);
+}
+
 /* Lists the GPU on the control node and creates its device node
  * /dev/nvidia-rs-rmapi-gpu<minor>. Returns the minor number or a negative errno. */
 int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
 {
     struct nv_rs_rmapi_gpu gpu;
     struct nv_rs_rmapi_gpu_node *node;
+    u32 gpu_id;
     int minor, result;
     if (!nv_rs_rmapi_state)
         return -ENODEV;
@@ -14661,10 +14684,11 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         .revision = desc->revision, .boot0 = desc->boot0,
         .pci_class = desc->pci_class,
     };
+    gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
     nv_rs_rmapi_lock_acquire();
     minor = nv_rs_rmapi_gpu_add(nv_rs_rmapi_state, &gpu);
     if (minor >= NV_RS_RMAPI_MAX_GPUS || (minor >= 0 && nv_rs_rmapi_gpu_nodes[minor].live)) {
-        nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, gpu.domain, gpu.bus, gpu.slot);
+        nv_rs_rmapi_gpu_rollback_add_locked(&gpu, gpu_id, desc->owner);
         minor = -ENOSPC;
     }
     mutex_unlock(&nv_rs_rmapi_lock);
@@ -14686,7 +14710,6 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
     {
         unsigned long flags;
         bool added_gsp_gpu;
-        u32 gpu_id = (((u32)gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot;
         u8 init_tgp_state = NV_RS_LAPTOP_TGP_STATUS_UNSET;
         u32 init_tgp_last_st = 0u;
 #ifdef CONFIG_PCI
@@ -14770,8 +14793,11 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
         node->owner = NULL;
         spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
         node->generation = nv_rs_gpu_slot_deactivate((u32)minor);
-        nv_rs_rmapi_gpu_remove(nv_rs_rmapi_state, gpu.domain, gpu.bus, gpu.slot);
+        nv_rs_rmapi_gpu_rollback_add_locked(&gpu, gpu_id, desc->owner);
         mutex_unlock(&nv_rs_rmapi_lock);
+        /* A compat open could already have reserved a start. Drain it before
+         * probe returns, so no such start can outlive PCI's removal join. */
+        nv_rs_rmapi_drain_starts(minor);
         if (dropped_wb_ho)
             nv_rs_wb_ho_note_gpu_change(dropped_gsp_gpu, -1);
         return result;
@@ -14784,7 +14810,7 @@ int nv_rs_rmapi_node_gpu_add_desc(const struct nv_rs_rmapi_gpu_desc *desc)
             pr_warn("nvidia_rs: compat /dev/nvidia%d device_create failed (%ld)\n",
                     minor, PTR_ERR(cdev_dev));
     }
-    nv_rs_modeset_register_gpu(((gpu.domain & 0xffffU) << 16) | ((u32)gpu.bus << 8) | (u32)gpu.slot,
+    nv_rs_modeset_register_gpu(gpu_id,
                                gpu.domain, gpu.bus, gpu.slot, gpu.function, desc->dev);
 #ifdef CONFIG_PROC_FS
     if (nv_rs_proc_gpus) {
@@ -15001,11 +15027,6 @@ int nv_rs_rmapi_node_gpu_runtime(struct pci_dev *pdev, struct nv_rs_gpu_owner *o
     return minor;
 }
 
-static bool nv_rs_rmapi_node_start_idle(int minor)
-{
-    return atomic_read(&nv_rs_rmapi_gpu_nodes[minor].runtime_start_users) == 0;
-}
-
 /* The GPU is leaving. Files of its device node may still be open: they keep
  * working as files (their clients are freed at release), but the GPU is gone from the
  * table, its devices are freed here and new opens fail. */
@@ -15118,7 +15139,7 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         nv_rs_rmapi_revoke_gpu_userd(minor, generation);
         nv_rs_rmapi_revoke_gpu_plat_io(minor, generation);
         nv_rs_rmapi_revoke_gpu_dyn_bar1(minor, generation, remove_gpu_id);
-        wait_event(nv_rs_rmapi_owner_wq, nv_rs_rmapi_node_start_idle(minor));
+        nv_rs_rmapi_drain_starts(minor);
     }
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_pgraph_rc_drain_gpu(remove_gpu_id, false);
@@ -15135,13 +15156,18 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_pgraph_rc_drain_gpu(remove_gpu_id, true);
 #endif
-    /* The worker is joined on every return from the unbounded removal stop, even when its
-     * recorded runtime error is nonzero. Facts were removed under this lock above; release the
-     * InfoROM bytes only now, after no activation writer can still touch them. */
+    /* Facts were removed under this lock above (or never added if registration failed), and every
+     * InfoROM reader or activation publisher rechecks the node's facts under this lock after its
+     * private staging. Retire the InfoROM slot now; live-state and power slots wait for the final
+     * owner join on PCI removal. */
     nv_rs_rmapi_lock_acquire();
 #ifndef NV_RS_PCI_TEST_EDU
     nv_rs_rmapi_gpu_inforom_remove(remove_gpu_id, pdev ? PCI_FUNC(pdev->devfn) : 0);
 #endif
+    /* PCI removal releases its slot after joining the PCI owner, even when
+     * RMAPI registration earlier failed and this node has no owner. */
+    if (!pdev)
+        nv_rs_rmapi_gpu_release_power_slot(remove_gpu_id);
     if (stop_err == 0)
         nv_rs_rmapi_hbm_slot_reclaim(nv_rs_rmapi_state, remove_gpu_id);
     mutex_unlock(&nv_rs_rmapi_lock);
@@ -15172,6 +15198,14 @@ static void nv_rs_rmapi_node_gpu_remove_dev(u32 domain, u8 bus, u8 slot, struct 
         release(cookie);
     if (pdev)
         nv_rs_dmabuf_removal_done(&dmabuf_removal);
+}
+
+/* Called by PCI removal after the final owner join. */
+void nv_rs_rmapi_node_release_power_slot(u32 gpu_id)
+{
+    nv_rs_rmapi_lock_acquire();
+    nv_rs_rmapi_gpu_release_power_slot(gpu_id);
+    mutex_unlock(&nv_rs_rmapi_lock);
 }
 
 void nv_rs_rmapi_node_gpu_remove_by_bdf(u32 domain, u8 bus, u8 slot)

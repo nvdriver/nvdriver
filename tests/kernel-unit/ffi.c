@@ -970,7 +970,16 @@ void nv_rs_ga10x_link_caps(void *pci, u32 *gpu, u32 *root, u32 *gpu_ctrl_status,
         fputs("unexpected kernel call: nv_rs_ga10x_link_caps\n", stderr);
         abort();
     }
-    *gpu = *root = *gpu_ctrl_status = *root_ctrl_status = *irq = 0;
+    if (gpu)
+        *gpu = 0;
+    if (root)
+        *root = 0;
+    if (gpu_ctrl_status)
+        *gpu_ctrl_status = 0;
+    if (root_ctrl_status)
+        *root_ctrl_status = 0;
+    if (irq)
+        *irq = 0;
 }
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_arm, void *)
 UNEXPECTED_KERNEL_CALL(int, nv_rs_irq_bind, void *, const struct nv_rs_irq_ops *, void *)
@@ -1279,7 +1288,10 @@ UNEXPECTED_KERNEL_CALL(void, nv_rs_rmapi_engine_events_now, void)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_add_context, int, u32, u64, u64, u32, u64)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_pages, u64, u64, bool, u32, u64 *)
 UNEXPECTED_KERNEL_CALL(u32, nv_rs_rmapi_os_alloc_gtt, u32, u64, u64 *)
-bool nv_rs_rmapi_gtt_evict_enabled(void) { return false; }
+static _Thread_local bool gtt_evict;
+void fixture_gtt_evict(bool on);
+void fixture_gtt_evict(bool on) { gtt_evict = on; }
+bool nv_rs_rmapi_gtt_evict_enabled(void) { return gtt_evict; }
 bool nv_rs_rmapi_evict_mapped_enabled(void) { return false; }
 bool nv_rs_uvm_trylock(void) { return true; }
 void nv_rs_uvm_unlock(void) {}
