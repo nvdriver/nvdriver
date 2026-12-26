@@ -2522,17 +2522,8 @@ def evaluate_clean_unload(driver: str, serial_log: str) -> bool:
     return True
 
 
-def _vmlinuz_release(path: Path) -> Optional[str]:
-    """Extract the kernel release token from an x86 bzImage setup header (`HdrS` + `kernel_version`).
-
-    Returns None if the file cannot be read, lacks the Linux x86 boot header, or carries no
-    valid version string.
-    """
-    try:
-        with open(path, "rb") as fh:
-            hdr = fh.read(65536)
-    except OSError:
-        return None
+def _vmlinuz_release_from_header(hdr: bytes) -> Optional[str]:
+    """Extract the kernel release token from an x86 bzImage setup header (`HdrS` + `kernel_version`)."""
     if len(hdr) < 0x210 or hdr[0x202:0x206] != b"HdrS":
         return None
     ver_ptr = int.from_bytes(hdr[0x20E:0x210], "little")
@@ -2546,6 +2537,36 @@ def _vmlinuz_release(path: Path) -> Optional[str]:
         return None
     text = hdr[off:end].decode("ascii", errors="ignore").strip()
     return text.split()[0] if text else None
+
+
+def _vmlinuz_release(path: Path) -> Optional[str]:
+    """Read an x86 bzImage header from `path` and return its kernel release token, or None."""
+    try:
+        with open(path, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
+            hdr = fh.read(65536)
+    except OSError:
+        return None
+    return _vmlinuz_release_from_header(hdr)
+
+
+def _fallback_guest_kernel(
+    kver: str,
+    *,
+    boot_dir: Path = Path("/boot"),
+    usr_modules: Path = Path("/usr/lib/modules"),
+    lib_modules: Path = Path("/lib/modules"),
+) -> Path:
+    """Locate the host kernel image under `/boot` or modules trees for `kver`."""
+    for candidate in (
+        boot_dir / f"vmlinuz-{kver}",
+        usr_modules / kver / "vmlinuz",
+        lib_modules / kver / "vmlinuz",
+    ):
+        if candidate.is_file():
+            return candidate
+    return boot_dir / f"vmlinuz-{kver}"
 
 
 def resolve_guest_kernel(
@@ -2565,16 +2586,46 @@ def resolve_guest_kernel(
     `/boot/vmlinuz-<kver>` when none exists so the copy step reports the expected path.
     """
     staged_path = staged if staged is not None else ROOT / "target/vm/vmlinuz"
-    if staged_path.is_file() and _vmlinuz_release(staged_path) == kver:
+    if _vmlinuz_release(staged_path) == kver:
         return staged_path
-    for candidate in (
-        boot_dir / f"vmlinuz-{kver}",
-        usr_modules / kver / "vmlinuz",
-        lib_modules / kver / "vmlinuz",
-    ):
-        if candidate.is_file():
-            return candidate
-    return boot_dir / f"vmlinuz-{kver}"
+    return _fallback_guest_kernel(kver, boot_dir=boot_dir, usr_modules=usr_modules, lib_modules=lib_modules)
+
+
+def stage_guest_kernel(
+    kver: str,
+    dst: Path,
+    *,
+    staged: Optional[Path] = None,
+    boot_dir: Path = Path("/boot"),
+    usr_modules: Path = Path("/usr/lib/modules"),
+    lib_modules: Path = Path("/lib/modules"),
+) -> Path:
+    """Copy the host kernel image for `kver` into `dst` from a single open descriptor on `target/vm/vmlinuz`.
+
+    Validates the staged image's bzImage release and streams the copy from that same file
+    descriptor so a concurrent atomic replacement of `target/vm/vmlinuz` cannot slip a
+    mismatched kernel past the check. Falls back to the version-specific host paths otherwise.
+    """
+    staged_path = staged if staged is not None else ROOT / "target/vm/vmlinuz"
+    try:
+        src = open(staged_path, "rb")
+    except OSError:
+        src = None
+    if src is not None:
+        with src:
+            try:
+                is_reg = stat.S_ISREG(os.fstat(src.fileno()).st_mode)
+                hdr = src.read(65536) if is_reg else b""
+            except OSError:
+                hdr = b""
+            if _vmlinuz_release_from_header(hdr) == kver:
+                with open(dst, "wb") as out:
+                    out.write(hdr)
+                    shutil.copyfileobj(src, out)
+                return staged_path
+    fallback = _fallback_guest_kernel(kver, boot_dir=boot_dir, usr_modules=usr_modules, lib_modules=lib_modules)
+    shutil.copyfile(fallback, dst)
+    return fallback
 
 
 def build_initramfs(
@@ -2636,7 +2687,7 @@ def build_initramfs(
             if kind not in ("builtin", "missing") and src is not None:
                 stage_host_kmod(kind, src, fs / "kmods" / f"{mod_name}.ko")
 
-    shutil.copyfile(resolve_guest_kernel(kver), vmlinuz_path)
+    stage_guest_kernel(kver, vmlinuz_path)
 
     kmod_insmod_lines = "\n".join(f"insmod /kmods/{name}" for name in staged_kmods)
     stock = stage_stock_modules(stock_kmods_dir, kver, fs / "kmods/stock", require_uvm) if driver == "stock" else None

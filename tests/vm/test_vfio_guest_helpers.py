@@ -787,21 +787,56 @@ class BuildQemuCmdTests(unittest.TestCase):
                 staged,
             )
 
-            # build_initramfs copies the matching staged kernel from ROOT/target/vm/vmlinuz.
-            staged.write_bytes(self._fake_bzimage(os.uname().release))
+            # build_initramfs stages the matching kernel from ROOT/target/vm/vmlinuz (including bytes past 64 KiB).
+            expected_kernel = self._fake_bzimage(os.uname().release) + (b"K" * 70000)
+            staged.write_bytes(expected_kernel)
             work = root / "work"
             work.mkdir()
             ko = root / "nvidia_rs.ko"
             ko.write_bytes(b"KO")
-            copied: list[tuple[Path, Path]] = []
             with mock.patch.object(vfio, "ROOT", root), mock.patch.object(vfio, "sh"), \
                     mock.patch.object(vfio, "stage_busybox"), \
                     mock.patch.object(vfio.shutil, "copy2"), \
-                    mock.patch.object(vfio.shutil, "copyfile", side_effect=lambda s, d: copied.append((Path(s), Path(d)))), \
                     mock.patch.object(vfio.shutil, "which", lambda n: "/usr/bin/" + n), \
                     mock.patch.object(vfio, "resolve_host_kmod_kind", lambda *a, **k: ("builtin", None)):
                 vfio.build_initramfs("true", "", "rust", work, work / "i.gz", work / "vmlinuz", rust_ko=ko)
-            self.assertIn((staged, work / "vmlinuz"), copied)
+            self.assertEqual((work / "vmlinuz").read_bytes(), expected_kernel)
+
+    def test_stage_guest_kernel_copies_same_descriptor_across_atomic_replace(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            kver = "6.12.0-test"
+            staged = root / "target/vm/vmlinuz"
+            staged.parent.mkdir(parents=True)
+            original = self._fake_bzimage(kver) + (b"A" * 70000)
+            replacement = self._fake_bzimage("6.11.0-other") + (b"B" * 70000)
+            staged.write_bytes(original)
+            boot_dir = root / "boot"
+            boot_dir.mkdir()
+            (boot_dir / f"vmlinuz-{kver}").write_bytes(b"boot-fallback")
+            dst = root / "out-vmlinuz"
+
+            real_parse = vfio._vmlinuz_release_from_header
+
+            def replace_after_check(hdr: bytes):
+                res = real_parse(hdr)
+                tmp = staged.with_suffix(".new")
+                tmp.write_bytes(replacement)
+                os.replace(tmp, staged)
+                return res
+
+            with mock.patch.object(vfio, "_vmlinuz_release_from_header", side_effect=replace_after_check):
+                picked = vfio.stage_guest_kernel(kver, dst, staged=staged, boot_dir=boot_dir,
+                                                 usr_modules=root / "u", lib_modules=root / "l")
+            self.assertEqual(picked, staged)
+            self.assertEqual(dst.read_bytes(), original)
+
+            # A subsequent call sees the mismatched replacement and falls back to /boot/vmlinuz-<kver>.
+            dst2 = root / "out-vmlinuz-2"
+            picked2 = vfio.stage_guest_kernel(kver, dst2, staged=staged, boot_dir=boot_dir,
+                                              usr_modules=root / "u", lib_modules=root / "l")
+            self.assertEqual(picked2, boot_dir / f"vmlinuz-{kver}")
+            self.assertEqual(dst2.read_bytes(), b"boot-fallback")
 
     def test_explicit_cpu_wins(self) -> None:
         cmd = self._cmd(["0000:01:00.0"], cpu="host,host-phys-bits=on")
