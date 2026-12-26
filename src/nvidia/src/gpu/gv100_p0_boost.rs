@@ -8,7 +8,7 @@
 //! Includes a 1 Hz on-die thermal guard (`NV_THERM_TEMPENC_TEMP_FIXED_POINT` `0x20400`)
 //! with hysteresis that smoothly steps GPC clock & voltage down at `>= 75 C` (`1380 MHz`)
 //! and `>= 81 C` (`1200 MHz`), and cleanly restores boot clocks/voltage on teardown.
-use crate::gpu::{pmu_volt, registers::RegisterIo};
+use crate::gpu::{nafll_clock::MAX_NAFLL_NDIV, pmu_volt, registers::RegisterIo};
 
 /// `NV_PMC_BOOT_0` chip-ID canary (`0x000000`).
 pub const PMC_BOOT_0: u32 = 0x0000_0000;
@@ -1125,12 +1125,12 @@ fn ramp_naflls<R: RegisterIo, D: FnMut(u32)>(
     true
 }
 
-/// The NDIV that a software ramp of the NAFLL at `base` can start from: the requested one, if it can be read and is
-/// not below the P8 floor.
+/// The NDIV that a software ramp of the NAFLL at `base` can start from: the requested one, if it can be read, is
+/// not below the P8 floor and is a clock at all.
 fn ramp_start_ndiv<R: RegisterIo>(regs: &mut R, base: u32) -> Option<u16> {
     let req = rd(regs, base + NAFLL_OFF_SW_FREQ_REQ);
     let ndiv = nafll_request_ndiv(req);
-    (!is_bus_error(req) && ndiv >= MIN_IDLE_GPC_NDIV).then_some(ndiv)
+    (!is_bus_error(req) && (MIN_IDLE_GPC_NDIV..=MAX_NAFLL_NDIV).contains(&ndiv)).then_some(ndiv)
 }
 
 /// The requested NDIVs in [`NAFLLS`] order, or the base of the first domain without a valid locked request.
@@ -1180,8 +1180,8 @@ fn ramp_single_gpc<R: RegisterIo, D: FnMut(u32)>(
 /// whether one of the four was left behind.
 /// Up needs all four locked and readable. Down never waits for the three, so that a hot card always steps down:
 /// they go first, but if one cannot be read or moved, the GPC goes down all the same. That needs no lock, only the
-/// GPC's own request to start from, which is never raised here. A write can be lost without an error, so the way
-/// down ends with a look at the requests: what is still too high is tried again on the next tick.
+/// GPC's own request to start from, which is never raised here. A write can be lost without an error, so a ramp
+/// ends with a look at the requests: what is still too high is tried again on the next tick.
 fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
     regs: &mut R,
     from: u16,
@@ -1193,7 +1193,7 @@ fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
     let ndivs = locked_ndivs(regs);
     *pending = true;
     if to < from {
-        let Some(live) = ramp_start_ndiv(regs, NAFLL_GPC) else {
+        let Some(live) = ramp_start_ndiv(regs, NAFLL_GPC).map(|live| live.min(from)) else {
             return (from, false);
         };
         if live < to {
@@ -1214,7 +1214,7 @@ fn ramp_gpc_with_fabric<R: RegisterIo, D: FnMut(u32)>(
     };
     let (cur, moved) = ramp_single_gpc(regs, from, to, delay_us);
     let arrived = moved && ramp_naflls(regs, [x, n, s, to], [xbar, nvd, sys, to], delay_us);
-    *pending = !arrived;
+    *pending = !(arrived && clocks_at_or_below(regs, to));
     (cur, arrived)
 }
 
@@ -1582,20 +1582,25 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
         if !ok {
             return None;
         }
-    } else if next_ndiv < state.cur_gpc_ndiv {
-        // Lowering clock: ramp clock DOWN first; only lower voltage once the
-        // clock ramp completed cleanly so GPC is never undervolted.
-        let (reached, ok) = ramp_gpc_with_fabric(
-            regs,
-            state.cur_gpc_ndiv,
-            next_ndiv,
-            &mut state.fabric_pending,
-            &mut delay_us,
-        );
-        state.cur_gpc_ndiv = reached;
-        if !ok {
-            return None;
+    } else {
+        let lowering = next_ndiv < state.cur_gpc_ndiv;
+        if lowering {
+            // Lowering clock: ramp clock DOWN first; only lower voltage once the
+            // clock ramp completed cleanly so GPC is never undervolted.
+            let (reached, ok) = ramp_gpc_with_fabric(
+                regs,
+                state.cur_gpc_ndiv,
+                next_ndiv,
+                &mut state.fabric_pending,
+                &mut delay_us,
+            );
+            state.cur_gpc_ndiv = reached;
+            if !ok {
+                return None;
+            }
         }
+        // Also when the clock already matches target NDIV, but a previous voltage write failed,
+        // became ambiguous or had to wait: reconcile VID PWM on this tick.
         if !volt_synced && thermal_vid_write_allowed(regs, state.cur_vid_duty, next_ndiv) {
             match write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
                 VidWriteResult::Applied => {
@@ -1615,31 +1620,9 @@ fn thermal_tick_gv100_p0<R: RegisterIo, D: FnMut(u32)>(
                 }
             }
         }
-    } else if !volt_synced && thermal_vid_write_allowed(regs, state.cur_vid_duty, next_ndiv) {
-        // Clock already matches target NDIV, but a previous voltage write failed or
-        // became ambiguous: reconcile VID PWM on this tick without changing clocks.
-        match write_vid_pwm(regs, P0_VID_PERIOD, next_duty, &mut delay_us) {
-            VidWriteResult::Applied => {
-                delay_us(VR_SETTLE_US);
-                state.cur_vid_duty = next_duty;
-            }
-            VidWriteResult::Unchanged => {
-                if live_rail_supports_ndiv(regs, next_ndiv) {
-                    state.cur_vid_duty = next_duty;
-                } else {
-                    state.cur_vid_duty = VID_DUTY_UNKNOWN;
-                }
-            }
-            VidWriteResult::PreWriteFailed => {}
-            VidWriteResult::PostWriteAmbiguous => {
-                state.cur_vid_duty = VID_DUTY_UNKNOWN;
-            }
-        }
-        if !tier_changed {
+        if !lowering && !tier_changed {
             return None;
         }
-    } else if !tier_changed {
-        return None;
     }
     state.tier = next_tier;
     Some((temp_c, ndiv_to_khz(next_ndiv)))
@@ -4031,6 +4014,10 @@ mod tests {
                     NAFLL_OFF_SW_FREQ_REQ,
                     Some(0x3020_000c | (u32::from(MIN_IDLE_GPC_NDIV - 1) << 4)),
                 ),
+                (
+                    NAFLL_OFF_SW_FREQ_REQ,
+                    Some(0x3020_000c | (u32::from(MAX_NAFLL_NDIV + 1) << 4)),
+                ),
                 (NAFLL_OFF_CTRL, None),
                 (NAFLL_OFF_SW_FREQ_REQ, None),
             ] {
@@ -4050,12 +4037,12 @@ mod tests {
             }
         }
 
-        let mut gpu = MockGv100::new(BOOT0_GV100);
-        gpu.regs.insert(
-            NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ,
-            u32::from(MIN_IDLE_GPC_NDIV) << 4,
-        );
-        assert_eq!(locked_ndivs(&mut gpu), Ok([74, 74, 74, MIN_IDLE_GPC_NDIV]));
+        for ndiv in [MIN_IDLE_GPC_NDIV, MAX_NAFLL_NDIV] {
+            let mut gpu = MockGv100::new(BOOT0_GV100);
+            gpu.regs
+                .insert(NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ, u32::from(ndiv) << 4);
+            assert_eq!(locked_ndivs(&mut gpu), Ok([74, 74, 74, ndiv]));
+        }
     }
 
     /// The writes so far, and a register that refuses them.
@@ -4375,55 +4362,104 @@ mod tests {
         }
     }
 
-    /// The last write of the step is lost without an error, for each of the four clocks, from a start that needs no
-    /// lower rail and from one that does.
+    /// Writes to one of the four clocks are lost without an error: only the last one of the step, or all of them until
+    /// the next try is over too. From a start that needs no lower rail and from one that does.
     #[test]
     fn a_thermal_step_repeats_a_write_that_was_lost() {
-        struct LostWrite(MockGv100, (u32, u16));
+        struct LostWrite(MockGv100, u32, Option<u16>);
         impl RegisterIo for LostWrite {
             fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
                 self.0.read32(offset)
             }
             fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
-                if (offset, nafll_request_ndiv(value)) == self.1 {
-                    self.1 = (0, 0);
-                    return Ok(());
+                let lost = |ndiv| ndiv == nafll_request_ndiv(value);
+                if offset != self.1 || !self.2.is_none_or(lost) {
+                    return self.0.write32(offset, value);
                 }
-                self.0.write32(offset, value)
+                if self.2.is_some() {
+                    self.1 = 0;
+                }
+                Ok(())
             }
         }
         let hot = p0_targets(HOT_GPC_NDIV, u16::MAX);
         for start in [BOOT_VOLT_MAX_GPC_NDIV, DEFAULT_P0_GPC_NDIV] {
             for (base, last) in NAFLLS.into_iter().zip(hot) {
-                let mut gpu = LostWrite(MockGv100::new(BOOT0_GV100), (0, 0));
-                let P0BoostStatus::Boosted { mut saved, .. } =
-                    boost_gv100_p0(&mut gpu, start, |_| {})
-                else {
-                    panic!("expected boost");
-                };
-                gpu.0.regs.insert(THERM_TEMP_C, 82);
-                gpu.1 = (base + NAFLL_OFF_SW_FREQ_REQ, last);
-                let step = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
-                assert_eq!(gpu.1, (0, 0), "{start} {base:#x}: no write was lost");
-                assert_eq!(step.is_none(), base == NAFLL_GPC, "{start} {base:#x}");
-                assert!(saved.fabric_pending, "{start} {base:#x}");
-                let left = requested(&mut gpu.0);
-                assert_ne!(left, hot.map(u32::from), "{start} {base:#x}");
-                assert_eq!(u32::from(saved.cur_gpc_ndiv), left[3], "{start} {base:#x}");
-                assert_eq!(rd(&mut gpu, VID0_PWM_1), vid_duty_for_ndiv(start));
+                for only in [Some(last), None] {
+                    let at = std::format!("{start} {base:#x} {only:?}");
+                    let mut gpu = LostWrite(MockGv100::new(BOOT0_GV100), 0, only);
+                    let P0BoostStatus::Boosted { mut saved, .. } =
+                        boost_gv100_p0(&mut gpu, start, |_| {})
+                    else {
+                        panic!("expected boost");
+                    };
+                    gpu.0.regs.insert(THERM_TEMP_C, 82);
+                    gpu.1 = base + NAFLL_OFF_SW_FREQ_REQ;
+                    let step = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+                    assert_eq!(step.is_none(), base == NAFLL_GPC, "{at}");
+                    if only.is_some() {
+                        assert_eq!(gpu.1, 0, "{at}: no write was lost");
+                    } else {
+                        let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+                    }
+                    assert!(saved.fabric_pending, "{at}");
+                    let left = requested(&mut gpu.0);
+                    assert_ne!(left, hot.map(u32::from), "{at}");
+                    assert_eq!(u32::from(saved.cur_gpc_ndiv), left[3], "{at}");
+                    assert_eq!(rd(&mut gpu, VID0_PWM_1), vid_duty_for_ndiv(start), "{at}");
 
-                let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
-                assert_eq!(
-                    requested(&mut gpu.0),
-                    hot.map(u32::from),
-                    "{start} {base:#x}"
-                );
-                assert_eq!(
-                    (saved.cur_gpc_ndiv, saved.fabric_pending),
-                    (HOT_GPC_NDIV, false)
-                );
-                assert_eq!(rd(&mut gpu, VID0_PWM_1), vid_duty_for_ndiv(HOT_GPC_NDIV));
+                    gpu.1 = 0;
+                    let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+                    assert_eq!(requested(&mut gpu.0), hot.map(u32::from), "{at}");
+                    let now = (saved.cur_gpc_ndiv, saved.fabric_pending);
+                    assert_eq!(now, (HOT_GPC_NDIV, false), "{at}");
+                    let duty = vid_duty_for_ndiv(HOT_GPC_NDIV);
+                    assert_eq!(rd(&mut gpu, VID0_PWM_1), duty, "{at}");
+                }
             }
+        }
+    }
+
+    /// One read of the GPC's request gives another word: 428 is not a clock, 290 could be one.
+    #[test]
+    fn a_misread_request_does_not_raise_a_hot_gpc() {
+        struct OddRead(MockGv100, u32, u16, u16);
+        impl RegisterIo for OddRead {
+            fn read32(&mut self, offset: u32) -> Result<u32, NvStatus> {
+                if offset == NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ && self.1 != 0 {
+                    self.1 -= 1;
+                    if self.1 == 0 {
+                        return Ok(0x3020_000c | (u32::from(self.2) << 4));
+                    }
+                }
+                self.0.read32(offset)
+            }
+            fn write32(&mut self, offset: u32, value: u32) -> Result<(), NvStatus> {
+                if offset == NAFLL_GPC + NAFLL_OFF_SW_FREQ_REQ {
+                    self.3 = self.3.max(nafll_request_ndiv(value));
+                }
+                self.0.write32(offset, value)
+            }
+        }
+        for (odd, nth) in [428, 290]
+            .into_iter()
+            .flat_map(|odd| (1..=5).map(move |nth| (odd, nth)))
+        {
+            let mut gpu = OddRead(MockGv100::new(BOOT0_GV100), 0, odd, 0);
+            let P0BoostStatus::Boosted { mut saved, .. } =
+                boost_gv100_p0(&mut gpu, BOOT_VOLT_MAX_GPC_NDIV, |_| {})
+            else {
+                panic!("expected boost");
+            };
+            gpu.0.regs.insert(THERM_TEMP_C, 82);
+            (gpu.1, gpu.3) = (nth, 0);
+            for _ in 0..2 {
+                let _ = thermal_tick_gv100_p0(&mut gpu, &mut saved, |_| {});
+            }
+            assert_eq!((gpu.1, gpu.3), (0, HOT_GPC_NDIV), "{odd} at read {nth}");
+            let hot = p0_targets(HOT_GPC_NDIV, u16::MAX).map(u32::from);
+            assert_eq!(requested(&mut gpu.0), hot, "{odd} at read {nth}");
+            assert_eq!(saved.cur_gpc_ndiv, HOT_GPC_NDIV, "{odd} at read {nth}");
         }
     }
 
