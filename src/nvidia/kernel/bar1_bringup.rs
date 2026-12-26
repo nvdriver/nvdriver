@@ -273,7 +273,7 @@ impl bar1_setup::Io for Bar1Io<'_, '_> {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
         for (index, word) in bytes.chunks_exact(4).enumerate() {
-            let value = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            let value = nv_rs_core::le::idx::u32(word, 0);
             bar2_setup::Io::bar2_write32(self, offset + 4 * index as u32, value)?;
         }
         Ok(())
@@ -285,7 +285,7 @@ impl bar1_setup::Io for Bar1Io<'_, '_> {
         if offset.checked_add(bytes).is_none() {
             return Err(NvStatus::INVALID_ARGUMENT);
         }
-        let word = u32::from_le_bytes([value; 4]);
+        let word = u32::from(value) * 0x0101_0101;
         let mut done = 0;
         while done < bytes {
             bar2_setup::Io::bar2_write32(self, offset + done, word)?;
@@ -1070,11 +1070,21 @@ impl bar1_setup::Io for PraminBar1Io<'_> {
     }
 
     fn bar2_copy_to(&mut self, offset: u32, bytes: &[u8]) -> Result<(), NvStatus> {
-        self.write_words(offset, bytes.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes))
+        self.write_words(
+            offset,
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|word| nv_rs_core::le::idx::u32(word, 0)),
+        )
     }
 
     fn bar2_fill(&mut self, offset: u32, value: u8, bytes: u32) -> Result<(), NvStatus> {
-        self.write_words(offset, core::iter::repeat_n(u32::from_le_bytes([value; 4]), (bytes / 4) as usize))
+        self.write_words(
+            offset,
+            core::iter::repeat_n(u32::from(value) * 0x0101_0101, (bytes / 4) as usize),
+        )
     }
 
     fn bar2_write64(&mut self, offset: u32, value: u64) -> Result<(), NvStatus> {

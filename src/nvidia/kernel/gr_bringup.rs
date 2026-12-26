@@ -261,6 +261,8 @@ struct Software {
 #[inline(never)]
 fn software(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Software, i32> {
     let pci = guard.pci_token();
+    // SAFETY: caller holds `guard` (the GPU operation mutex) and the callback only reads
+    // retained software/registry views without re-acquiring the GPU operation mutex.
     unsafe {
         device_software::with(lease, guard, |mut view| {
             let default_us = view
@@ -270,7 +272,7 @@ fn software(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Software
                 let dword = |at: usize| {
                     image
                         .get(at..at + 4)
-                        .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+                        .map(|bytes| nv_rs_core::le::idx::u32(bytes, 0))
                 };
                 let byte = |at: usize| image.get(at).is_some_and(|value| *value != 0);
                 Software {
@@ -286,7 +288,7 @@ fn software(lease: &GpuLease, guard: &mut LockedGpuRegisters) -> Result<Software
                     gpu_e00: byte(0xe00),
                     gpu_90c: byte(0x90c),
                     gpu_91d: byte(0x91d),
-                    gpu_4de4: u16::from_le_bytes([image[0x4de4], image[0x4de5]]),
+                    gpu_4de4: nv_rs_core::le::idx::u16(image, 0x4de4),
                     gpu_cac: dword(0xcac).unwrap_or(0),
                     gpu_d2c: dword(0xd2c).unwrap_or(0),
                     gpu_d30: dword(0xd30).unwrap_or(0),
